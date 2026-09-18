@@ -29,11 +29,15 @@ Parquet 落地 + DuckDB 视图入口。本目录（`F:\A-data`）自包含：数
 
 | 内容 | 路径 |
 |:--|:--|
-| 数据 | `F:\A-data\parquet\{1min,5min,15min,30min,60min}\<ts_code 替换.为_>.parquet` |
-| 查询入口 | `F:\A-data\minute.duckdb`（视图 `minute_1/5/15/30/60` + `basic_stock`/`trade_calendar`/`pull_plan`）|
-| 运行状态 | `F:\A-data\_state\`（`progress.json`=已完成, `failed.json`=失败及原因, `run*.log`=日志）|
-| 元数据 | `F:\A-data\元数据\`（交易日历 / 全量标的_含退市 / 拉取计划）|
-| 脚本 | `F:\A-data\scripts\{拉取,聚合,校验,监控}\` |
+| 数据（v1 事实层） | `F:\A-data\parquet\{1min,5min,15min,30min,60min}\<ts_code 替换.为_>.parquet` |
+| 数据（v2 事实层） | `F:\A-data\parquet_v2\{1min\<月或日>,adj_factor\<年>}.parquet`（月分区 + 当月按日）|
+| 查询入口（v1） | `F:\A-data\minute.duckdb`（视图 `minute_1/5/15/30/60` + `basic_stock`/`trade_calendar`/`pull_plan`）|
+| 查询入口（v2 业务层） | `F:\A-data\minute_v2.duckdb`（表 `minute_1_adj` 复权 K 线 / `import_log` / `stock_universe` / `factor_gap`；视图 `raw_1min`、`raw_adj_factor`）|
+| 运行状态 | `F:\A-data\_state\`（`progress.json`=已完成, `failed.json`=失败及原因, `run*.log`=日志, `质检\`=质检与性能产物）|
+| 元数据 | `F:\A-data\元数据\`（交易日历 / 全量标的_含退市 / 拉取计划 / **标的可用性 / 缺因子清单**；`_备份\`=改前备份）|
+| 脚本（v1） | `F:\A-data\scripts\{拉取,聚合,校验,监控}\` |
+| 脚本（v2） | `F:\A-data\scripts\v2\{落地,元数据,质检}\`；Rust 引擎 `scripts\md_tools\` |
+| 文档 | `F:\A-data\docs\`（`迁移_20260917\` 方案与调研；`质检\` 验收报告）|
 | 工作区 | `F:\A-data\工作区\<任务名>_<YYYYMMDD>\`（临时脚本 / 过程文件 / 交付物，见下节）|
 
 ## 临时与过程文件存放约定
@@ -58,6 +62,12 @@ F:\A-data\工作区\<任务名>_<YYYYMMDD>\
 - **任务名用中文**；需区分批次时加日期后缀：`分钟库体检_20260917`、`数据源探测_202607`
 - 同一任务的**全部**产物都在其目录内 —— **目录即交付边界**
 - 正式脚本（`scripts\` 下的运维脚本）不进工作区；工作区只放**一次性/探查性**代码
+- **判据（写代码前先问自己）**：这段代码**需要第二次运行吗**？
+  - 需要 → 正式资产 → `scripts\`（v1 用 `scripts\<职能>\`；v2 用 `scripts\v2\<职能>\`）
+  - 不需要（看完就完）→ 工作区任务目录
+- **反例（2026-09-18 踩过）**：T1 日更脚本、T3 因子脚本、Rust 复权引擎最初写进
+  `工作区\架构迁移_20260917\`。工作区目录名带日期 = 可归档可清理，
+  **一旦清理，日更链路与复权引擎会一起消失**。已归置到 `scripts\v2\` 与 `scripts\md_tools\`
 
 ### 二、命名规则
 
@@ -132,6 +142,39 @@ D:\CHESHI\.venv\Scripts\python.exe F:\A-data\scripts\聚合\建立查询入口.p
 D:\CHESHI\.venv\Scripts\python.exe F:\A-data\scripts\校验\59_停电后完整性校验.py    # 断电/中断后
 D:\CHESHI\.venv\Scripts\python.exe F:\A-data\scripts\校验\67_聚合准确性验证.py      # 聚合后（双路径：独立重算+外部真值）
 ```
+
+### v2 管线（parquet_v2 事实层 → minute_v2 业务层）
+
+```bash
+# v2 用自包含环境（含 duckdb / pyarrow / pandas / tushare，不依赖 D:\CHESHI\.venv）
+set PY=F:\A-data\.venv\Scripts\python.exe
+
+# ① 日更落地：拉当日 → 写 parquet_v2\1min\<月>\<日>.parquet（全市场单日一文件）
+%PY% F:\A-data\scripts\v2\落地\日切片落地.py
+%PY% F:\A-data\scripts\v2\落地\日切片落地.py --dry-run       # 只看缺哪些交易日
+
+# ② 复权因子：按日增量（1 请求拉全市场当日，合并进年文件；原子写）
+%PY% F:\A-data\scripts\v2\落地\复权因子落地.py --日期 20260918
+%PY% F:\A-data\scripts\v2\落地\复权因子落地.py --补漏          # 只拉因子表里缺的标的
+
+# ③ 复权入库（业务层，Rust 引擎；import_log 幂等，重复跑自动跳过）
+F:\A-data\scripts\md_tools\target\release\md_tools.exe build-biz --date 20260918
+F:\A-data\scripts\md_tools\target\release\md_tools.exe build-biz --full   # 全量 32 分钟，逐月提交可续跑
+#    改了 Rust 源码后：%PY% F:\A-data\scripts\md_tools\build.py build --release（增量约 20 秒）
+
+# ④ 质检与健康检查（改完数据必跑）
+%PY% F:\A-data\scripts\v2\质检\run_all.py      # T1~T5 全套，约 50 秒
+%PY% F:\A-data\scripts\v2\质检\健康检查.py      # 3 秒；状态写 _state\质检\v2_health.json
+%PY% F:\A-data\scripts\v2\质检\性能验收.py      # 业务层 vs 事实层 × 6 类查询矩阵
+
+# ⑤ 元数据变更后同步到业务库（stock_universe / factor_gap）
+%PY% F:\A-data\scripts\v2\元数据\同步元数据表.py
+```
+
+- ⚠️ **同一 token 的拉取任务永不并行**（互相限频，失败会成片出现，实测 1547 只）
+- ⚠️ **业务库写时独占**：`build-biz` 运行期间，其他进程连只读都打不开（报 `另一个程序正在使用此文件`）
+- ⚠️ v2 业务的性能取舍：**单只/短窗口查业务层**（快 2~34 倍）；
+  **大时间窗全市场扫描查事实层**（快 10 倍，按月/日分区天然剪枝）
 
 ## 已知陷阱（历史踩过，勿重蹈）
 

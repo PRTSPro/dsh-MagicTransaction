@@ -1,0 +1,217 @@
+# -*- coding: utf-8 -*-
+"""
+T1 · 落地_日切片
+=================
+日更拉取:检测事实层缺失的交易日 → 按标的拉取区间 → 按日聚合 →
+写入事实层日切片(parquet_v2/1min/<YYYY-MM>/<YYYY-MM-DD>.parquet,全市场单日)
+
+与旧拉取器的差异:输出从「按标的全历史文件」改为「按日切片」,
+判断缺失也从 footer 上限改为「日文件存在性 + 月文件覆盖」。
+
+用法:
+    python v2_落地_日切片.py --dry-run      # 预览缺失日
+    python v2_落地_日切片.py                # 正式落地
+    python v2_落地_日切片.py --回溯天数 1   # 重拉最后 1 个交易日(合并去重)
+    python v2_落地_日切片.py --limit 50     # 试跑(只拉前 50 只)
+"""
+import os, sys, time, threading, argparse
+from datetime import datetime
+from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import pandas as pd
+
+for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]:
+    os.environ.pop(k, None)
+
+TOKEN = "***REMOVED_SECRET***"
+URL = "https://t.xiaodefa.top/"
+ROOT = Path(r"F:\A-data")
+OUT_DIR = ROOT / "parquet_v2" / "1min"
+META_DIR = ROOT / "元数据"
+CODE_DIR = ROOT / "parquet" / "1min"        # 标的全集来源(旧结构文件名)
+JOBS = 8
+COLS = ["ts_code", "trade_time", "open", "high", "low", "close", "vol", "amount"]
+MAX_MISSING = 40                             # 缺失日超过此数视为异常
+
+_tls = threading.local()
+
+
+def log(msg):
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def get_pro():
+    if not hasattr(_tls, "pro"):
+        import tushare as ts
+        p = ts.pro_api(TOKEN)
+        p._DataApi__http_url = URL
+        _tls.pro = p
+    return _tls.pro
+
+
+def trade_days():
+    """完整交易日(YYYYMMDD);15:30 前不含当日,避免把未走完的行情当完整日"""
+    cal = pd.read_csv(META_DIR / "交易日历.csv", dtype={"cal_date": str})
+    days = sorted(cal[cal["is_open"] == 1]["cal_date"].astype(str).tolist())
+    now = datetime.now()
+    today = now.strftime("%Y%m%d")
+    if now.hour < 15 or (now.hour == 15 and now.minute < 30):
+        days = [d for d in days if d < today]
+    else:
+        days = [d for d in days if d <= today]
+    return days
+
+
+def coverage():
+    """事实层已覆盖的交易日:
+    子目录含 data.parquet(月归档)= 整月覆盖;否则按日文件逐日计"""
+    month_cover, day_have = set(), set()
+    for d_dir in OUT_DIR.glob("*"):
+        if not d_dir.is_dir():
+            continue
+        ym = d_dir.name.replace("-", "")
+        if len(ym) != 6 or not ym.isdigit():
+            continue
+        if (d_dir / "data.parquet").exists():
+            month_cover.add(ym)
+        else:
+            for f in d_dir.glob("*.parquet"):
+                d = f.stem.replace("-", "")
+                if len(d) == 8 and d.isdigit():
+                    day_have.add(d)
+    return month_cover, day_have
+
+
+def missing_days(days, back_days=0):
+    month_cover, day_have = coverage()
+    missing = [d for d in days if d[:6] not in month_cover and d not in day_have]
+    if back_days > 0 and missing:
+        idx = days.index(missing[0])
+        for d in days[max(0, idx - back_days):idx]:
+            if d not in missing:
+                missing = [d] + missing
+    return missing
+
+
+def fetch_code(code, s, e):
+    """拉单只标的区间;失败重试(限频加倍等待)"""
+    pro = get_pro()
+    last = ""
+    for attempt in range(3):
+        try:
+            d = pro.stk_mins(ts_code=code, freq="1min", start_date=s, end_date=e)
+            time.sleep(0.02)
+            return d
+        except Exception as ex:
+            last = str(ex)[:100]
+            wait = 4 * (attempt + 1) if ("频率" in last or "超限" in last) else 1.5 * (attempt + 1)
+            time.sleep(wait)
+    return None
+
+
+def write_day(d, df):
+    """写单个日切片(原子;已存在则合并去重)"""
+    ym, dd = d[:4] + "-" + d[4:6], f"{d[:4]}-{d[4:6]}-{d[6:]}"
+    out_dir = OUT_DIR / ym
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out = out_dir / f"{dd}.parquet"
+    tmp = str(out) + ".tmp"
+    if out.exists():
+        old = pd.read_parquet(out)
+        df = pd.concat([old, df], ignore_index=True).drop_duplicates(
+            subset=["ts_code", "trade_time"])
+    df.sort_values("trade_time").to_parquet(tmp, index=False, compression="snappy")
+    os.replace(tmp, out)
+    return len(df)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--回溯天数", dest="back_days", type=int, default=0)
+    ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--codes-file", type=str, default="",
+                    help="只拉清单里的标的(用于失败补拉)")
+    ap.add_argument("--强制日", type=str, default="",
+                    help="强制重拉指定交易日(逗号分隔 YYYYMMDD,写时合并去重)")
+    args = ap.parse_args()
+
+    days = trade_days()
+    if not days:
+        log("交易日历为空,退出")
+        sys.exit(1)
+    missing = missing_days(days, args.back_days)
+    if args.强制日:
+        for d in args.强制日.split(","):
+            d = d.strip()
+            if d and d not in missing:
+                missing.append(d)
+        missing.sort()
+    codes = sorted({
+        f.stem.replace("_", ".") for f in CODE_DIR.glob("?????????.parquet")
+    })
+    if args.limit:
+        codes = codes[:args.limit]
+    if args.codes_file:
+        want = {l.strip() for l in open(args.codes_file, encoding="utf-8") if l.strip()}
+        codes = [c for c in codes if c in want]
+        log(f"补拉模式:指定标的 {len(codes)} 只")
+
+    log(f"事实层覆盖:月文件+日文件;交易日 {len(days)} 天;标的 {len(codes)} 只")
+    if not missing:
+        log("无缺失交易日,事实层已是最新 ✓")
+        return
+    if len(missing) > MAX_MISSING:
+        log(f"！缺失 {len(missing)} 天(>{MAX_MISSING}),疑似异常,退出人工检查")
+        sys.exit(1)
+    log(f"缺失 {len(missing)} 个交易日:{missing[:3]}{'…' if len(missing) > 3 else ''}")
+    if args.dry_run:
+        log("dry-run 结束")
+        return
+
+    s = f"{missing[0][:4]}-{missing[0][4:6]}-{missing[0][6:]} 09:00:00"
+    e = f"{missing[-1][:4]}-{missing[-1][4:6]}-{missing[-1][6:]} 15:00:00"
+    log(f"拉取区间 {s} ~ {e}")
+
+    t0 = time.time()
+    by_day, fails = {}, []
+    with ThreadPoolExecutor(JOBS) as ex:
+        futs = {ex.submit(fetch_code, c, s, e): c for c in codes}
+        for k, fut in enumerate(as_completed(futs), 1):
+            code = futs[fut]
+            df = fut.result()
+            if df is None or not len(df):
+                if df is None:
+                    fails.append(code)
+                continue
+            df = df[COLS].copy()
+            df["trade_time"] = pd.to_datetime(df["trade_time"])
+            df["_d"] = df["trade_time"].dt.strftime("%Y%m%d")
+            for d, g in df.groupby("_d"):
+                by_day.setdefault(d, []).append(g.drop(columns=["_d"]))
+            if k % 500 == 0:
+                log(f"  拉取 {k}/{len(codes)}  已用 {time.time()-t0:.0f}s")
+
+    log(f"拉取完成:失败 {len(fails)} 只;有数据日 {len(by_day)} 个;耗时 {time.time()-t0:.0f}s")
+
+    written = 0
+    for d, frames in sorted(by_day.items()):
+        if d not in missing:
+            continue
+        df = pd.concat(frames, ignore_index=True)
+        n = write_day(d, df)
+        written += 1
+        log(f"  落地 {d}: {n:,} 行")
+    log(f"T1 DONE ✓ 落地 {written} 个日文件 / 拉取失败 {len(fails)} 只")
+    if fails:
+        fdir = OUT_DIR / "_fails"
+        fdir.mkdir(exist_ok=True)
+        for d in missing:
+            fp = fdir / f"{d}.txt"
+            fp.write_text("\n".join(fails), encoding="utf-8")
+        log(f"  失败清单已存: {fdir}\\{missing[-1]}.txt(可用 --codes-file 补拉)")
+        log(f"  失败清单: {fails[:10]}{'…' if len(fails) > 10 else ''}")
+
+
+if __name__ == "__main__":
+    main()

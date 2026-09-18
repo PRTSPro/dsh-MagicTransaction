@@ -1,0 +1,11 @@
+[package]
+name = "md_tools"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "md_tools"
+path = "src/main.rs"
+
+[dependencies]
+duckdb = { version = "1.10505.0", features = ["bundled", "parquet"] }

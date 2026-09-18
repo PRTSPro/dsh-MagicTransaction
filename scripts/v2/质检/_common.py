@@ -9,7 +9,7 @@ OLD_GLOB = "F:/A-data/parquet/1min/?????????.parquet"
 V2_GLOB = "F:/A-data/parquet_v2/1min/**/*.parquet"
 ADJ_DIR = V2 / "adj_factor"
 STATE = Path(r"F:\A-data\_state")
-RESULT_DIR = Path(r"F:\A-data\工作区\架构迁移_20260917\质检结果")
+RESULT_DIR = Path(r"F:\A-data\_state\质检")
 SEED = 20260918
 
 

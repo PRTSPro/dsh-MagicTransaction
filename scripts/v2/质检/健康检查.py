@@ -12,7 +12,7 @@ from _common import (V2, V2_GLOB, ADJ_DIR, STATE, duck, out,
                      scan_parquet_files, pullers_running)
 
 JUNK_DIRS = [
-    ("迁移临时库 t0_work", Path(r"F:\A-data\工作区\架构迁移_20260917\md_tools\t0_work.duckdb")),
+    ("T0 迁移临时库", Path(r"F:\A-data\工作区\架构迁移_20260917\_T0临时库")),
     ("试跑区 parquet_v2_test", Path(r"F:\A-data\parquet_v2_test")),
     ("实验区(架构审视)", Path(r"F:\A-data\工作区\架构审视_20260917\实验区")),
     ("溢写缓冲 _tmp", Path(r"F:\A-data\_tmp")),
