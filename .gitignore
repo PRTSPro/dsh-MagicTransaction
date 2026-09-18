@@ -20,3 +20,6 @@ md_tools/target/
 # ---- 系统 ----
 Thumbs.db
 desktop.ini
+
+# ---- 安装器等二进制 ----
+*.exe
