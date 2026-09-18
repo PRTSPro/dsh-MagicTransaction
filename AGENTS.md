@@ -1,0 +1,163 @@
+# AGENTS.md — A-data 分钟库 AI 协作指引
+
+> 本文件供 AI Agent 在本数据库上工作时使用。**动任何东西之前先读完本文件。**
+> 数据与脚本概览 → 同级 `README.md`（人读版）。
+
+## 定位
+
+A 股分钟级行情库：**5 频率（1/5/15/30/60min）× 5841 只 × 2009-01-05 ~ 2026-09-16**，
+Parquet 落地 + DuckDB 视图入口。本目录（`F:\A-data`）自包含：数据/脚本/元数据/文档。
+
+## 硬约束（违反会出错或损坏数据）
+
+1. **查询一律 `read_only=True` 打开 duckdb**：
+   `duckdb.connect(r'F:\A-data\minute.duckdb', read_only=True)`
+2. **glob 禁用 `*.parquet`**：写盘临时文件可能被匹配（IO Error 或读到半成品）。
+   用 `?????????.parquet`，或 `*.parquet` + 过滤文件名含 `.tmp.` 的。
+3. **禁止直接写 `parquet\` 目录**：写入必须走脚本（原子落盘 `.tmp` → `os.replace`）。
+   自造写入绕过原子性，断电时会损坏数据。
+4. **`stk_mins` 单次上限 8000 行，超限静默截断不报错** → 任何拉取必须按 ≤31 交易日分段。
+5. **失败标的不自动重试**（失败码写进 `progress.json` 的 `done`）→ 重试前先从 `done` 移除该代码。
+6. **两套 tushare token 不通用**：本库 = 代理 `t.xiaodefa.top` + 拉取器内硬编码 token；
+   `quant_db` 主库 = 官方 `api.tushare.pro` + `.env` token。别混用，验证前先读脚本头部确认。
+7. **Python 解释器必须 `D:\CHESHI\.venv\Scripts\python.exe`**（系统 python 无 duckdb/tushare）。
+8. **并发上限 8**（16/24 无收益，32 触发限流）；拉取运行时禁止另开并发测速（连接数硬上限，
+   超限表现为快速拒绝而非变慢）。
+9. **改完 1min 数据必须重新聚合**（5/15/30/60min 是派生物，不会自动更新），然后重建视图。
+
+## 关键路径
+
+| 内容 | 路径 |
+|:--|:--|
+| 数据 | `F:\A-data\parquet\{1min,5min,15min,30min,60min}\<ts_code 替换.为_>.parquet` |
+| 查询入口 | `F:\A-data\minute.duckdb`（视图 `minute_1/5/15/30/60` + `basic_stock`/`trade_calendar`/`pull_plan`）|
+| 运行状态 | `F:\A-data\_state\`（`progress.json`=已完成, `failed.json`=失败及原因, `run*.log`=日志）|
+| 元数据 | `F:\A-data\元数据\`（交易日历 / 全量标的_含退市 / 拉取计划）|
+| 脚本 | `F:\A-data\scripts\{拉取,聚合,校验,监控}\` |
+| 工作区 | `F:\A-data\工作区\<任务名>_<YYYYMMDD>\`（临时脚本 / 过程文件 / 交付物，见下节）|
+
+## 临时与过程文件存放约定
+
+> 参照 `D:\CHESHI\工作区` 的既有惯例提炼。**凡在本库产生的临时脚本、中间数据、过程记录，
+> 一律落到任务目录内，不得散落在库根、`parquet\`、`scripts\`、`元数据\` 等正式目录下。**
+
+### 一、目录规则：一任务一目录
+
+```
+F:\A-data\工作区\<任务名>_<YYYYMMDD>\
+├── <主题>_<YYYYMMDD>.md            ← 正式交付物（报告 / 清单）
+├── <主题>_<YYYYMMDD>.csv           ← 交付数据，与 md 成对产出
+├── 01_<步骤名>.py                  ← 过程脚本，两位序号 = 执行顺序
+├── 01_<步骤名>_结果.txt            ← 该脚本的输出，与脚本同名配对
+├── 02_<步骤名>.py
+├── 02_<步骤名>_结果.txt
+├── _<中间数据>.json                ← 过程文件：`_` 前缀，可整体清理
+└── 过程记录\                        ← 过程文件多时归拢（其内可再分 `中间数据\`）
+```
+
+- **任务名用中文**；需区分批次时加日期后缀：`分钟库体检_20260917`、`数据源探测_202607`
+- 同一任务的**全部**产物都在其目录内 —— **目录即交付边界**
+- 正式脚本（`scripts\` 下的运维脚本）不进工作区；工作区只放**一次性/探查性**代码
+
+### 二、命名规则
+
+| 类别 | 规则 | 示例 |
+|:--|:--|:--|
+| 过程脚本 | `NN_<中文动作>.py`，两位序号，序号即执行顺序 | `01_通道能力探测.py` |
+| 脚本输出 | `<同序号>_<同步骤名>_结果.txt`，与脚本配对 | `01_通道能力探测_结果.txt` |
+| 分支步骤 | 序号后追加小写字母 | `05b_收益归因.py` |
+| 过程 / 中间文件 | **`_` 前缀**，标记「可清理、非交付」 | `_图表数据.json`、`_进度快照.txt` |
+| 正式交付物 | 无前缀，**中文主题 + 日期**，csv / md 成对 | `A股T0ETF全清单_20260917.md` |
+| 进度 / 汇报 | `<主题>_YYYYMMDD_HHMM.md`，天然可排序 | `拉取进度汇报_20260917_1133.md` |
+
+**一句话判据**：文件名以 `_` 开头 = 过程文件；不带 `_` 且带日期 = 交付物。
+
+### 三、存放边界
+
+- ✅ 合格：任务目录内自由放置
+- 📁 需归拢：同一任务的文件超过 ~30 个 → 按类分 `过程记录\`、`中间数据\` 子目录
+- ❌ 禁止：在 `F:\A-data\` 根、`scripts\`、`元数据\`、`parquet\`、`docs\` 下新增临时文件
+- 🧹 收尾：任务完成后交付物留在任务目录；确认无用后 `_` 前缀文件可**整体删除**
+
+### 四、反例（历史遗留，勿效仿）
+
+- `D:\CHESHI\工作区\ETF轮动回测\`：121 个文件全平铺，`_` 与正式文件混杂，无子目录
+- `复核.py / 复核2.py / 复核3.py`：用数字后缀迭代版本 → 应改用 `01_ / 02_` 序号
+- 顶层散落 `.zip`、孤立 `.txt`：不属于任何任务却堆在容器根
+
+## 数据规格速查
+
+- 字段：`ts_code, trade_time, open, high, low, close, vol, amount`
+- 每日根数：1min=241、5min=48、15min=16、30min=8、60min=4（09:30~11:30 / 13:00~15:00）
+- 时间戳 = K 线**起始**时刻（15min 首根 label=09:45，覆盖 09:30~09:45，含 09:30 集合竞价根）
+- 不复权；`vol/amount` 为 tushare 原始单位**未换算**（⚠️ 股/手未验证）
+- 截止 2026-09-16 15:00；63 只确认无数据（62 只 2009 前退市 + `832317.BJ`）
+- 北交所部分标的含 15:01~15:30 盘后固定价格分钟根（会话外），聚合时并入 15:00 根
+
+## 高频任务配方
+
+### 查询
+```python
+import duckdb
+con = duckdb.connect(r'F:\A-data\minute.duckdb', read_only=True)
+con.execute("PRAGMA preserve_insertion_order=false")   # 大结果集必加
+con.execute("SELECT * FROM minute_15 WHERE ts_code='600519.SH' ORDER BY trade_time").fetchdf()
+```
+
+### 日更（交易日 15:40 后）
+```bash
+D:\CHESHI\.venv\Scripts\python.exe F:\A-data\scripts\拉取\尾部增量补拉.py --workers 8 --stocks-in-flight 4
+```
+- 幂等：按每只自身 footer 上限决定补什么；拉取终点自动封顶到退市日
+- ⚠️ 跑早了（tushare 当日数据未发布）会漏当日 → **事后重跑一次即补上**
+- 跑完跑 `scripts\校验\完整性校验_断电中断.py` 抽检
+
+### 补拉指定标的
+```bash
+# 若该标的曾在 failed.json 里：先从 progress.json 的 done 移除，再：
+D:\CHESHI\.venv\Scripts\python.exe F:\A-data\scripts\拉取\pull_1min_v2_段级并发.py --codes "600519.SH"
+```
+
+### 数据对齐到统一截止日
+改 `scripts\校验\对齐截止日_裁剪.py` 里的 `CUTOFF` 后运行（幂等，可重复跑）。
+
+### 1min 变更后重建派生数据
+```bash
+D:\CHESHI\.venv\Scripts\python.exe F:\A-data\scripts\聚合\由1min生成多频率.py   # ~75 分钟
+D:\CHESHI\.venv\Scripts\python.exe F:\A-data\scripts\聚合\建立查询入口.py       # 秒级，幂等
+```
+
+### 验证（改完数据/怀疑数据问题时必跑）
+```bash
+D:\CHESHI\.venv\Scripts\python.exe F:\A-data\scripts\校验\59_停电后完整性校验.py    # 断电/中断后
+D:\CHESHI\.venv\Scripts\python.exe F:\A-data\scripts\校验\67_聚合准确性验证.py      # 聚合后（双路径：独立重算+外部真值）
+```
+
+## 已知陷阱（历史踩过，勿重蹈）
+
+- `progress.json` 与磁盘文件命名不同（点 vs 下划线）→ 校验前先归一化，否则报出上千条假差异
+- 交易日池在**脚本启动时冻结** → 长跑必有尾部缺口 → 跑完必须做增量补拉
+- 拉取终点须**封顶到退市日**，否则退市股产生大量空请求（曾浪费 69% 容量）
+- 判限速：单次读数噪声极大（实测 0.85~29.9s）；用 `trade_cal`（轻量）做探针、
+  `54_测速追踪.py` 三取中位、`65_限速趋势.py` 看趋势；系统刚重启后的窗口不可判定
+- 断电/重启归因看事件日志：`ID=1074`+`TrustedInstaller`=更新重启；
+  `ID=41` 且 `BugcheckCode=0`+`PowerButtonTimestamp=0`=纯硬断电（查 UPS/供电）
+- 本机 PowerShell 不回传 stdout → `| Out-File` 落盘再读；bash 的 `tasklist` 恒返回空 →
+  判进程存活用 PowerShell `Get-Process`
+- **「上限落后」≠「数据缺口」**（2026-09-17 逐只定性）→ 293 只上限落后的标的实测
+  **全部**为退市 / 停牌 / 未上市，**真缺口 0 只**。`delist_date` 是**摘牌日**、晚于最后交易日，
+  退市股「上限比 delist_date 早 1~3 天」属正常。**别按 delist_date 去补拉。**
+- **判缺口必须带成交量**（同日踩坑，曾误报 14 只）→ 停牌股会返回**零成交占位 K 线**
+  （通达信 `Volume=0`；tushare daily 有记录但 `vol=0`）。只看「某日有没有记录」会把停牌当缺口。
+  ✅ 正确判据：**库内上限之后是否存在 `vol > 0` 的交易日**。
+- **上限一致 ≠ 数据完整**（同日普查）→ 13 只标的 footer 上限都是最新日、看似完好，
+  实则 2026-09-11 整日 `close=NULL`（241 根空壳）且已传染 5/15/30/60min。
+  **上限扫描查不出来，必须查 parquet 的 `null_count`**。
+  ⚠️ 陷阱里还有陷阱：整列全 null 时 `statistics` 可能为 `None`，会漏检（`301686.SZ` 即如此）。
+
+## 环境与运行
+
+- 解释器：`D:\CHESHI\.venv\Scripts\python.exe`（系统 python 无 duckdb/tushare）
+- 代理环境变量 `HTTP_PROXY/HTTPS_PROXY` 本机不可用 → 脚本已内置清空，勿在外部设置
+- 全部脚本使用 `F:\A-data` 内的**绝对路径**，可在任意工作目录运行
+- 完整建设过程存档：`D:\CHESHI\工作区\分钟库建设\`（探针/排查/16 份进度汇报，只读历史）

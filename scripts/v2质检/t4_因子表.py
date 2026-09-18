@@ -1,0 +1,95 @@
+"""T4 因子表:结构(重复/正数/单调不减) + 覆盖(对照 5841 只标的)
+- 重复 (ts_code, trade_date)
+- adj_factor <= 0
+- 每标的因子按日期单调不减(tushare 累计因子性质),抽样 300 码
+- 覆盖差集:标的文件名集合 - 因子码集合
+拉取进行中时可用 --allow-partial 把覆盖不足降级为 WARN。
+"""
+import sys
+from pathlib import Path
+
+from _common import V2, V1_1MIN, ADJ_DIR, RESULT_DIR, duck, out, pullers_running
+
+SAMPLE_CODES = 300
+
+
+def main(allow_partial=False):
+    out("【T4 因子表】")
+    files = sorted(ADJ_DIR.glob("*.parquet")) if ADJ_DIR.exists() else []
+    if not files:
+        out("  因子目录为空")
+        return "FAIL", ["因子目录为空"]
+    lst = "[" + ", ".join(f"'{p.as_posix()}'" for p in files) + "]"
+    con = duck()
+    fails, warns = [], []
+
+    total = con.execute(f"SELECT COUNT(*) FROM read_parquet({lst})").fetchone()[0]
+    out(f"  总行数: {total:,}({len(files)} 个年文件)")
+
+    dup = con.execute(f"""
+        SELECT COALESCE(SUM(c-1),0) FROM (
+          SELECT COUNT(*) AS c FROM read_parquet({lst})
+          GROUP BY ts_code, trade_date HAVING COUNT(*) > 1)""").fetchone()[0]
+    nonpos = con.execute(
+        f"SELECT COUNT(*) FROM read_parquet({lst}) WHERE adj_factor <= 0").fetchone()[0]
+    out(f"  重复键: {dup} | 非正因子: {nonpos}")
+    if dup:
+        fails.append(f"因子重复键 {dup}")
+    if nonpos:
+        fails.append(f"非正因子 {nonpos}")
+
+    codes = [r[0] for r in con.execute(
+        f"SELECT DISTINCT ts_code FROM read_parquet('{files[0].as_posix()}') "
+        f"LIMIT {SAMPLE_CODES}").fetchall()]
+    if codes:
+        ph = ", ".join(f"'{c}'" for c in codes)
+        drops = con.execute(f"""
+            WITH s AS (SELECT ts_code, trade_date, adj_factor FROM read_parquet({lst})),
+                 d AS (SELECT *, adj_factor - LAG(adj_factor) OVER (
+                         PARTITION BY ts_code ORDER BY trade_date) AS delta FROM s)
+            SELECT ts_code, trade_date, adj_factor, delta FROM d
+             WHERE delta < -1e-9 ORDER BY ABS(delta) DESC""").fetchall()
+        # 实测定性(2026-09-18):tushare 因子并非严格单调——重组停牌复牌、
+        # 北交所换码等场景会出现基准重置(如 600069.SH 6.415→0.6604)。
+        # 单调性只作报告留档,供 T4 复权模块设计时规避"假设单调"的坑。
+        n_drop_codes = len({r[0] for r in drops})
+        out(f"  因子下降点: {len(drops)} 个 / {n_drop_codes} 个标的"
+            f"(抽样 {len(codes)} 码;含源端基准重置,非管道错误)")
+        if drops:
+            out(f"    最大降幅示例: {drops[0][:3]}")
+            RESULT_DIR.mkdir(parents=True, exist_ok=True)
+            csv = RESULT_DIR / "因子下降点_抽样.csv"
+            with open(csv, "w", encoding="utf-8") as f:
+                f.write("ts_code,trade_date,adj_factor,delta\n")
+                for r in drops[:2000]:
+                    f.write(",".join(map(str, r)) + "\n")
+            out(f"    已留档: {csv.name}")
+        warns.append(f"因子下降点 {len(drops)} 个(源端基准重置,复权模块须按逐段处理)")
+
+    src_codes = {p.stem.replace("_", ".") for p in V1_1MIN.glob("?????????.parquet")}
+    fac_codes = {r[0] for r in con.execute(
+        f"SELECT DISTINCT ts_code FROM read_parquet({lst})").fetchall()}
+    missing = src_codes - fac_codes
+    extra_c = fac_codes - src_codes
+    out(f"  覆盖: 因子 {len(fac_codes)} 码 / 标的 {len(src_codes)} 码,缺 {len(missing)},多 {len(extra_c)}")
+    if missing:
+        out(f"    缺示例: {sorted(missing)[:5]}")
+    if extra_c:
+        warns.append(f"因子含未知标的 {len(extra_c)} 个")
+    con.close()
+
+    if missing:
+        if allow_partial or len(missing) <= 5:
+            warns.append(f"因子缺 {len(missing)} 码: {sorted(missing)}(源端无数据)")
+        else:
+            fails.append(f"因子缺 {len(missing)} 码")
+
+    for w in warns:
+        out(f"  WARN: {w}")
+    verdict = "FAIL" if fails else ("WARN" if warns else "PASS")
+    out(f"  ==> T4 {verdict}")
+    return verdict, fails + warns
+
+
+if __name__ == "__main__":
+    main("--allow-partial" in sys.argv or pullers_running() > 0)

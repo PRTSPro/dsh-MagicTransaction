@@ -1,0 +1,22 @@
+# ---- 数据文件(体积大,不入库) ----
+*.parquet
+*.duckdb
+*.duckdb.wal
+*.bin
+*.gz
+parquet/
+parquet_v2/
+parquet_v2_test/
+
+# ---- 大体积产物目录 ----
+.venv/
+_state/
+_tmp/
+__pycache__/
+md_tools/target/
+工作区/架构审视_20260917/实验区/
+工作区/架构迁移_20260917/质检结果/
+
+# ---- 系统 ----
+Thumbs.db
+desktop.ini
