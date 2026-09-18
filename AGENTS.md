@@ -32,7 +32,7 @@ Parquet 落地 + DuckDB 视图入口。本目录（`F:\A-data`）自包含：数
 | 数据（v1 事实层） | `F:\A-data\parquet\{1min,5min,15min,30min,60min}\<ts_code 替换.为_>.parquet` |
 | 数据（v2 事实层） | `F:\A-data\parquet_v2\{1min\<月或日>,adj_factor\<年>}.parquet`（月分区 + 当月按日）|
 | 查询入口（v1） | `F:\A-data\minute.duckdb`（视图 `minute_1/5/15/30/60` + `basic_stock`/`trade_calendar`/`pull_plan`）|
-| 查询入口（v2 业务层） | `F:\A-data\minute_v2.duckdb`（表 `minute_1_adj` 复权 K 线 / `import_log` / `stock_universe` / `factor_gap`；视图 `raw_1min`、`raw_adj_factor`）|
+| 查询入口（v2 业务层） | `F:\A-data\minute_v2.duckdb`（表 `minute_1_adj` 后复权1min / `minute_5_adj`·`minute_15_adj`·`minute_30_adj`·`day_adj` 派生频率 / `import_log` / `stock_universe` / `factor_gap`；视图 `raw_1min`、`raw_adj_factor`、`week_adj` 周K）|
 | 运行状态 | `F:\A-data\_state\`（`progress.json`=已完成, `failed.json`=失败及原因, `run*.log`=日志, `质检\`=质检与性能产物）|
 | 元数据 | `F:\A-data\元数据\`（交易日历 / 全量标的_含退市 / 拉取计划 / **标的可用性 / 缺因子清单**；`_备份\`=改前备份）|
 | 脚本（v1） | `F:\A-data\scripts\{拉取,聚合,校验,监控}\` |
@@ -162,6 +162,10 @@ F:\A-data\scripts\md_tools\target\release\md_tools.exe build-biz --date 20260918
 F:\A-data\scripts\md_tools\target\release\md_tools.exe build-biz --full   # 全量 32 分钟，逐月提交可续跑
 #    改了 Rust 源码后：%PY% F:\A-data\scripts\md_tools\build.py build --release（增量约 20 秒）
 
+# ③b 派生频率（5/15/30min + 日K 物化表 + week_adj 周K视图；无参数=对账自动补缺，幂等可续跑）
+%PY% F:\A-data\scripts\v2\落地\派生频率落地.py            # 日更秒级；首跑全量约 10 分钟
+%PY% F:\A-data\scripts\v2\落地\派生频率落地.py --date 20260918 --force   # 单日重算(修复用)
+
 # ④ 质检与健康检查（改完数据必跑）
 %PY% F:\A-data\scripts\v2\质检\run_all.py      # T1~T5 全套，约 50 秒
 %PY% F:\A-data\scripts\v2\质检\健康检查.py      # 3 秒；状态写 _state\质检\v2_health.json
@@ -172,6 +176,9 @@ F:\A-data\scripts\md_tools\target\release\md_tools.exe build-biz --full   # 全�
 ```
 
 - ⚠️ **同一 token 的拉取任务永不并行**（互相限频，失败会成片出现，实测 1547 只）
+- 派生频率口径：后复权、时间戳=**桶结束时刻**（5min 首根 label=09:35 含集合竞价根；
+  尾根 15:00 含北交所盘后折入），与 v1 聚合线及 tushare 原生多分钟线一致。
+  日更顺序 `build-biz` → `派生频率落地`，漏跑派生会被 T5/健康检查告警
 - ⚠️ **业务库写时独占**：`build-biz` 运行期间，其他进程连只读都打不开（报 `另一个程序正在使用此文件`）
 - ⚠️ v2 业务的性能取舍：**单只/短窗口查业务层**（快 2~34 倍）；
   **大时间窗全市场扫描查事实层**（快 10 倍，按月/日分区天然剪枝）

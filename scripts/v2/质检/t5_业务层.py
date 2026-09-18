@@ -1,5 +1,6 @@
-"""T5 业务层:import_log 对账 + 复权抽样 + 元数据表检查
-成本受控:只查最近 5 个交易日对账;复权抽样用固定 3 只 × 1 日(小切片),不做全表抽样。
+"""T5 业务层:import_log 对账 + 复权抽样 + 派生频率核对 + 元数据表检查
+成本受控:只查最近 5 个交易日对账;复权抽样用固定 3 只 × 1 日(小切片),不做全表抽样;
+派生频率(5/15/30min/日K)对最近 1 日做重算往返。
 """
 from pathlib import Path
 
@@ -12,6 +13,8 @@ DAY = "F:/A-data/parquet_v2/1min/2026-09/2026-09-17.parquet"
 FAC = "F:/A-data/parquet_v2/adj_factor/2026.parquet"
 CHECK_CODES = ["600519.SH", "000001.SZ", "000014.SZ"]
 N_DATES = 5
+DERIVED = [("5min", "minute_5_adj"), ("15min", "minute_15_adj"),
+           ("30min", "minute_30_adj"), ("1day", "day_adj")]
 
 
 def find_biz():
@@ -39,9 +42,10 @@ def main():
     out(f"  表: {sorted(tabs)}")
     out(f"  视图: {sorted(views)}")
 
-    # --- 1 import_log 对账(最近 N 日) ---
+    # --- 1 import_log 对账(最近 N 日,1min) ---
     rows = con.execute(
-        f"SELECT trade_date, rows FROM biz.import_log ORDER BY trade_date DESC LIMIT {N_DATES}"
+        f"SELECT trade_date, rows FROM biz.import_log WHERE freq='1min' "
+        f"ORDER BY trade_date DESC LIMIT {N_DATES}"
     ).fetchall()
     bad = 0
     for d, n_log in rows:
@@ -73,7 +77,35 @@ def main():
     if r[1] != r[0]:
         fails.append(f"复权抽样不匹配 {r[0] - r[1]} 行")
 
-    # --- 3 元数据表 ---
+    # --- 3 派生频率(5/15/30min/日K):滞后检查 + 最近共同日重算往返 ---
+    one_max = con.execute(
+        "SELECT MAX(trade_date) FROM biz.import_log WHERE freq='1min'").fetchone()[0]
+    for freq, tab in DERIVED:
+        dmax = con.execute(
+            "SELECT MAX(trade_date) FROM biz.import_log WHERE freq=?", [freq]).fetchone()[0]
+        if dmax is None:
+            fails.append(f"{tab} 未建成")
+            continue
+        if dmax < one_max:
+            fails.append(f"{tab} 落后 1min(至 {dmax},1min 至 {one_max})")
+        d = min(dmax, one_max)
+        key = "trade_date" if freq == "1day" else "trade_time"
+        lo, hi = f"DATE '{d}'", f"DATE '{d}' + INTERVAL 1 DAY"
+        w = f"{key} >= {lo} AND {key} < {hi}"
+        exp_vol, exp_amt = con.execute(
+            f"SELECT SUM(vol), SUM(amount) FROM biz.minute_1_adj "
+            f"WHERE trade_time >= {lo} AND trade_time < {hi}").fetchone()
+        got_n, got_vol, got_amt = con.execute(
+            f"SELECT COUNT(*), SUM(vol), SUM(amount) FROM biz.{tab} WHERE {w}").fetchone()
+        bad = (got_vol != exp_vol or got_n is None
+               or abs((got_amt or 0) - (exp_amt or 0)) > 1e-6 * max(abs(exp_amt or 0), 1.0))
+        if bad:
+            fails.append(f"{tab} {d} 往返不一致")
+        lag = "落后!" if dmax < one_max else "同步"
+        out(f"  派生 {tab:<14}{got_n:,} 行 @{d} vs 1min 重算: "
+            f"{'不一致!' if bad else '一致 ✓'}({lag})")
+
+    # --- 4 元数据表 ---
     if "stock_universe" in tabs:
         n_u, n_d = con.execute(
             "SELECT COUNT(*), SUM(CASE WHEN has_data THEN 1 ELSE 0 END) "

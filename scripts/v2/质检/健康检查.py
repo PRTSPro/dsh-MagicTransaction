@@ -122,6 +122,28 @@ def main():
     biz = Path(r"F:\A-data\minute_v2.duckdb")
     report["checks"]["业务层"] = fmt_gb(biz.stat().st_size) if biz.exists() else "未建成"
 
+    # --- 7 派生频率(5/15/30min/日K)滞后 ---
+    if biz.exists():
+        try:
+            con = duck()
+            con.execute(f"ATTACH '{biz.as_posix()}' AS bizck (READ_ONLY)")
+            rows = con.execute(
+                "SELECT freq, MAX(trade_date) FROM bizck.import_log GROUP BY freq").fetchall()
+            con.close()
+            dmax = dict(rows)
+            one = dmax.get("1min")
+            report["checks"]["派生最新日"] = ", ".join(
+                f"{f}:{dmax.get(f) or '缺'}" for f in ("5min", "15min", "30min", "1day"))
+            miss = [f for f in ("5min", "15min", "30min", "1day") if not dmax.get(f)]
+            lag = [f for f in ("5min", "15min", "30min", "1day")
+                   if one and dmax.get(f) and dmax[f] < one]
+            if miss:
+                report["warns"].append(f"派生表未建成:{miss}")
+            if lag:
+                report["warns"].append(f"派生表落后 1min:{lag}(跑 派生频率落地.py 补齐)")
+        except Exception as e:
+            report["checks"]["派生最新日"] = f"无法读取(库占用? {str(e)[:40]})"
+
     # --- 结论 ---
     status = "FAIL" if report["fails"] else ("WARN" if report["warns"] else "HEALTHY")
     report["status"] = status
