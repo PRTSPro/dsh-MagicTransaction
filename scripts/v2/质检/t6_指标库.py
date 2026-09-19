@@ -1,0 +1,234 @@
+"""T6 指标库:ind_log 对账 + 滞后检查 + oracle 数值抽验
+成本受控:逐股全历史抽验 3 只(含一字板边界 688121.SH);day 全市场抽最新共同日 1 日
+(预热窗口 ROW_NUMBER 取数);30min 抽 20 只样本同日比对。15/5/1min 指标表按需未建 → 仅备注。
+指标口径冻结:md_tools/src/ind.rs 头注释;深度 ad-hoc 互验用 工作区\指标库_20260919\01_指标互验.py。
+"""
+import numpy as np
+import pandas as pd
+
+from _common import duck, out
+
+BIZ = "F:/A-data/minute_v2.duckdb"
+IND = "F:/A-data/indicators.duckdb"
+# freq: (业务层输入表, 时间列, 每日根数)
+FREQS = {"day": ("day_adj", "trade_date", 1), "30min": ("minute_30_adj", "trade_time", 8),
+         "15min": ("minute_15_adj", "trade_time", 16), "5min": ("minute_5_adj", "trade_time", 48),
+         "1min": ("minute_1_adj", "trade_time", 240)}
+BUILT = ("day", "30min")                     # 当前应存在的指标表(其余按需)
+INDS = ["macd_dif", "macd_dea", "macd_hist", "kdj_k", "kdj_d", "kdj_j",
+        "rsi_6", "rsi_12", "rsi_24", "atr_14"]
+TOL = 1e-9
+WARMUP = 900
+STOCKS_FULL = ["600519.SH", "000001.SZ", "688121.SH"]   # 688121=一字板/hhv==llv 边界
+N_DATES = 3                                   # 记账对账最近 N 日
+SAMPLE_N = 20                                 # 30min 单日抽验样本数
+
+
+def ewm(s, a):
+    return s.ewm(alpha=a, adjust=False).mean()
+
+
+def oracle_one(df):
+    """单指标 oracle(单标的,与 md_tools/src/ind.rs 冻结口径一致)"""
+    h, l, c = df["high"].astype(float), df["low"].astype(float), df["close"].astype(float)
+    pc = c.shift(1)
+    ema12, ema26 = ewm(c, 2 / 13), ewm(c, 2 / 27)
+    dif = ema12 - ema26
+    dea = ewm(dif, 2 / 10)
+    hhv = h.rolling(9, min_periods=1).max()
+    llv = l.rolling(9, min_periods=1).min()
+    rsv = (c - llv) / (hhv - llv) * 100
+    k = ewm(rsv, 1 / 3)
+    d = ewm(k, 1 / 3)
+    diff = c - pc
+    up, dn = diff.clip(lower=0), (-diff).clip(lower=0)
+    out_ = {"macd_dif": dif, "macd_dea": dea, "macd_hist": (dif - dea) * 2,
+            "kdj_k": k, "kdj_d": d, "kdj_j": 3 * k - 2 * d}
+    for n in (6, 12, 24):
+        au, ad = ewm(up, 1 / n), ewm(dn, 1 / n)
+        out_[f"rsi_{n}"] = 100 - 100 / (1 + au / ad)
+    tr = pd.concat([(h - l).abs(), (h - pc).abs(), (l - pc).abs()], axis=1).max(axis=1)
+    out_["atr_14"] = ewm(tr, 1 / 14)
+    return pd.DataFrame(out_)[INDS]
+
+
+def rel_worst(m, cols):
+    """merge 结果逐列相对差(both_nan 视为一致),返回 (最差值, 是否超限)"""
+    worst = 0.0
+    bad = False
+    for col in cols:
+        a = m[f"{col}_o"].to_numpy(dtype=float)
+        b = m[f"{col}_r"].to_numpy(dtype=float)
+        both_nan = np.isnan(a) & np.isnan(b)
+        with np.errstate(invalid="ignore"):
+            dv = np.abs(np.nan_to_num(a) - np.nan_to_num(b))
+            rel = np.where(both_nan, 0.0, dv / np.maximum(1.0, np.abs(np.nan_to_num(b))))
+        if rel.max() > TOL:
+            bad = True
+        worst = max(worst, rel.max())
+    return worst, bad
+
+
+def compare_stocks(con, freq, tab, tcol, stocks):
+    """逐股全历史:oracle vs ind 表"""
+    fails, worst_all = [], 0.0
+    for code in stocks:
+        b = con.execute(
+            f"SELECT CAST({tcol} AS VARCHAR) AS t, high, low, close FROM biz.{tab} "
+            f"WHERE ts_code = ? ORDER BY {tcol}", [code]).fetchdf()
+        o = oracle_one(b)
+        o.insert(0, "t", b["t"].values)
+        r = con.execute(
+            f"SELECT CAST({tcol} AS VARCHAR) AS t, {','.join(INDS)} FROM ind.ind_{freq} "
+            f"WHERE ts_code = ? ORDER BY {tcol}", [code]).fetchdf()
+        m = o.merge(r, on="t", suffixes=("_o", "_r"), how="outer", indicator=True)
+        miss = int((m["_merge"] != "both").sum())
+        if miss:
+            fails.append(f"{code} 行不对齐缺 {miss}")
+            continue
+        worst, bad = rel_worst(m[m["_merge"] == "both"], INDS)
+        worst_all = max(worst_all, worst)
+        if bad:
+            fails.append(f"{code} 数值超差 {worst:.1e}")
+    return fails, worst_all
+
+
+def compare_market_day(con, freq, tab, tcol, d):
+    """全市场单日:预热窗口 ROW_NUMBER 取数 → 分组 oracle → 过滤回目标日"""
+    b = con.execute(f"""
+        SELECT ts_code, CAST({tcol} AS VARCHAR) AS t, high, low, close
+          FROM (SELECT ts_code, {tcol}, high, low, close,
+                       ROW_NUMBER() OVER (PARTITION BY ts_code ORDER BY {tcol} DESC) AS rn
+                  FROM biz.{tab}
+                 WHERE {tcol} < DATE '{d}' + INTERVAL 1 DAY)
+         WHERE rn <= {WARMUP} + 8
+         ORDER BY ts_code, {tcol}""").fetchdf()
+    g = b.groupby("ts_code", sort=False, observed=True)
+    close, high, low = b["close"], b["high"], b["low"]
+    pc = g["close"].shift(1).reset_index(level=0, drop=True)
+
+    def gewm(s, a):
+        return s.groupby(b["ts_code"], sort=False, observed=True) \
+                .ewm(alpha=a, adjust=False).mean().reset_index(level=0, drop=True)
+
+    ema12, ema26 = gewm(close, 2 / 13), gewm(close, 2 / 27)
+    dif = ema12 - ema26
+    dea = gewm(dif, 2 / 10)
+    hist = (dif - dea) * 2
+    hhv = g["high"].rolling(9, min_periods=1).max().reset_index(level=0, drop=True)
+    llv = g["low"].rolling(9, min_periods=1).min().reset_index(level=0, drop=True)
+    rsv = (close - llv) / (hhv - llv) * 100
+    k = gewm(rsv, 1 / 3)
+    dd = gewm(k, 1 / 3)
+    j = 3 * k - 2 * dd
+    diff = close - pc
+    up, dn = diff.clip(lower=0), (-diff).clip(lower=0)
+    o = pd.DataFrame({"ts_code": b["ts_code"].values, "t": b["t"].values,
+                      "macd_dif": dif.to_numpy(), "macd_dea": dea.to_numpy(),
+                      "macd_hist": hist.to_numpy(), "kdj_k": k.to_numpy(),
+                      "kdj_d": dd.to_numpy(), "kdj_j": j.to_numpy()})
+    for n in (6, 12, 24):
+        au, ad = gewm(up, 1 / n), gewm(dn, 1 / n)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            o[f"rsi_{n}"] = (100 - 100 / (1 + au / ad)).to_numpy()
+    tr = pd.concat([(high - low).abs(), (high - pc).abs(), (low - pc).abs()],
+                   axis=1).max(axis=1)
+    o["atr_14"] = gewm(tr, 1 / 14).to_numpy()
+    o = o[o["t"].str[:10] == d]                      # 预热段只作状态输入
+    r = con.execute(
+        f"SELECT ts_code, CAST({tcol} AS VARCHAR) AS t, {','.join(INDS)} FROM ind.ind_{freq} "
+        f"WHERE {tcol} >= DATE '{d}' AND {tcol} < DATE '{d}' + INTERVAL 1 DAY").fetchdf()
+    m = o.merge(r, on=["ts_code", "t"], suffixes=("_o", "_r"), how="outer", indicator=True)
+    miss = int((m["_merge"] != "both").sum())
+    mm = m[m["_merge"] == "both"]
+    worst, bad = rel_worst(mm, INDS)
+    return len(b), len(mm), miss, worst, bad
+
+
+def main(allow_partial=False):
+    out("【T6 指标库】")
+    from pathlib import Path
+    if not Path(IND).exists():
+        out("  indicators.duckdb 不存在 ==> SKIP")
+        return "SKIP", []
+    fails, warns = [], []
+    con = duck()
+    con.execute(f"ATTACH '{BIZ}' AS biz (READ_ONLY)")
+    con.execute(f"ATTACH '{IND}' AS ind (READ_ONLY)")
+
+    # --- 1 各频率:存在性 + 记账对账 + 滞后 ---
+    for freq, (tab, tcol, _) in FREQS.items():
+        exists = con.execute(
+            "SELECT COUNT(*) FROM duckdb_tables() WHERE database_name='ind' AND table_name=?",
+            [f"ind_{freq}"]).fetchone()[0] > 0
+        if not exists:
+            if freq in BUILT:
+                fails.append(f"ind_{freq} 未建成(应建)")
+            else:
+                out(f"  ind_{freq:<5}: 未建(按需) ")
+            continue
+        logged = {str(d): int(n) for d, n in con.execute(
+            "SELECT trade_date, rows FROM ind.ind_log WHERE freq=?", [freq]).fetchall()}
+        dmax_ind = max(logged) if logged else None
+        dmax_biz = str(con.execute(f"SELECT MAX({tcol}) FROM biz.{tab}").fetchone()[0])[:10]
+        if dmax_ind is None:
+            fails.append(f"ind_{freq} 表存在但 ind_log 无记账")
+            continue
+        note = f"ind_{freq:<5}: 记账 {len(logged)} 日(至 {dmax_ind})"
+        if dmax_ind < dmax_biz:
+            msg = f"ind_{freq} 落后业务层(指标至 {dmax_ind},业务至 {dmax_biz})"
+            (warns if allow_partial else fails).append(msg)
+            note += " [滞后]"
+        # 最近 N 日三方对账:ind_log.rows == ind 实际 == biz 实际
+        bad_cnt = 0
+        for d in sorted(logged)[-N_DATES:]:
+            n_ind = con.execute(
+                f"SELECT COUNT(*) FROM ind.ind_{freq} WHERE {tcol} >= DATE '{d}' "
+                f"AND {tcol} < DATE '{d}' + INTERVAL 1 DAY").fetchone()[0]
+            n_biz = con.execute(
+                f"SELECT COUNT(*) FROM biz.{tab} WHERE {tcol} >= DATE '{d}' "
+                f"AND {tcol} < DATE '{d}' + INTERVAL 1 DAY").fetchone()[0]
+            if not (logged[d] == n_ind == n_biz):
+                bad_cnt += 1
+                out(f"    [!] {d}: 记账 {logged[d]:,} / ind {n_ind:,} / biz {n_biz:,}")
+        if bad_cnt:
+            fails.append(f"ind_{freq} 记账对账不一致 {bad_cnt} 日")
+        out(note + f",最近 {N_DATES} 日三方对账 {'OK' if not bad_cnt else 'FAIL'}")
+
+    # --- 2 数值抽验:逐股全历史(含一字板边界) ---
+    for freq in [f for f in BUILT if con.execute(
+            "SELECT COUNT(*) FROM duckdb_tables() WHERE database_name='ind' AND table_name=?",
+            [f"ind_{f}"]).fetchone()[0] > 0]:
+        tab, tcol, _ = FREQS[freq]
+        fails_h, worst = compare_stocks(con, freq, tab, tcol, STOCKS_FULL)
+        if fails_h:
+            fails += [f"ind_{freq} 逐股抽验: {x}" for x in fails_h]
+        out(f"  数值抽验 {freq} 逐股全历史({len(STOCKS_FULL)} 只): "
+            f"{'FAIL ' + str(fails_h) if fails_h else f'OK(最差 {worst:.1e})'}")
+
+    # --- 3 数值抽验:全市场单日(day 全量 / 30min 样本) ---
+    d_day = str(con.execute("SELECT MAX(trade_date) FROM biz.day_adj").fetchone()[0])[:10]
+    n_biz, n_align, miss, worst, bad = compare_market_day(con, "day", "day_adj", "trade_date", d_day)
+    if miss or bad:
+        fails.append(f"ind_day 全市场单日抽验失败({d_day})")
+    out(f"  数值抽验 day 全市场 @{d_day}: biz {n_biz:,} 根, 对齐 {n_align:,}, 缺 {miss}, "
+        f"最差 {worst:.1e} → {'FAIL' if (miss or bad) else 'OK'}")
+
+    d30 = str(con.execute("SELECT MAX(trade_time) FROM biz.minute_30_adj").fetchone()[0])[:10]
+    sample = [r[0] for r in con.execute(
+        f"SELECT ts_code FROM ind.ind_30min WHERE CAST(trade_time AS DATE)=DATE '{d30}' "
+        f"ORDER BY hash(ts_code) LIMIT {SAMPLE_N}").fetchall()]
+    fl, worst = compare_stocks(con, "30min", "minute_30_adj", "trade_time", sample)
+    if fl:
+        fails += [f"ind_30min 单日样本抽验: {x}" for x in fl]
+    out(f"  数值抽验 30min 单日样本 @{d30}({len(sample)} 只): "
+        f"{'FAIL ' + str(fl) if fl else f'OK(最差 {worst:.1e})'}")
+    con.close()
+
+    verdict = "FAIL" if fails else ("WARN" if warns else "PASS")
+    out(f"  ==> T6 {verdict}")
+    return verdict, fails + warns
+
+
+if __name__ == "__main__":
+    main()

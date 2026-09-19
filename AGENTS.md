@@ -219,7 +219,7 @@ md_tools.exe query-ind --freq day --start 20240101 --end 20260918 --out r.duckdb
 #    单只短窗毫秒级；全市场 1min 长区间可达数亿行，务必 --out 落盘
 
 # ④ 质检与健康检查（改完数据必跑）
-%PY% F:\A-data\scripts\v2\质检\run_all.py      # T1~T5 全套，约 50 秒
+%PY% F:\A-data\scripts\v2\质检\run_all.py      # T1~T6 全套，约 80 秒
 %PY% F:\A-data\scripts\v2\质检\健康检查.py      # 3 秒；状态写 _state\质检\v2_health.json
 %PY% F:\A-data\scripts\v2\质检\性能验收.py      # 业务层 vs 事实层 × 6 类查询矩阵
 
