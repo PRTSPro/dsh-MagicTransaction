@@ -1,8 +1,10 @@
+mod ind;
+
 use duckdb::Connection;
 use std::io::Write;
 use std::path::Path;
 
-fn out(s: &str) {
+pub(crate) fn out(s: &str) {
     let mut f = std::io::stderr().lock();
     writeln!(f, "{}", s).unwrap();
     f.flush().unwrap();
@@ -552,8 +554,10 @@ fn main() {
         "export-parallel" => cmd_export_parallel(&rest),
         "export-months" => cmd_export_months(&rest),
         "build-biz" => cmd_build_biz(&rest),
+        "build-ind" => ind::cmd_build_ind(&rest),
+        "query-ind" => ind::cmd_query_ind(&rest),
         _ => {
-            out("usage: md_tools <migrate-history | export-parallel | export-months | build-biz> [...]");
+            out("usage: md_tools <migrate-history | export-parallel | export-months | build-biz | build-ind | query-ind> [...]");
             Ok(())
         }
     };

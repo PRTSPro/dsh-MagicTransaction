@@ -25,6 +25,42 @@ Parquet 落地 + DuckDB 视图入口。本目录（`F:\A-data`）自包含：数
    超限表现为快速拒绝而非变慢）。
 9. **改完 1min 数据必须重新聚合**（5/15/30/60min 是派生物，不会自动更新），然后重建视图。
 
+## 技术栈与分层约束（2026-09-19 定稿）
+
+> **正式技术栈 = Rust；Python 只负责拉取、测试、临时。** 判据一句话：
+> **这段逻辑要长期重复运行吗？** 是 → Rust（`scripts\md_tools\`）；
+> 否 → Python（拉取 / 质检 / 工作区）。两侧结果必须可互验。
+
+### 一、Rust —— 正式计算引擎（唯一正式计算资产）
+
+- 位置：`scripts\md_tools\`，单二进制制品模式：编译一次反复运行，日更运维**永不触发编译**
+- 职责：一切长期重复运行的计算与写入——复权入库（`build-biz`）、指标计算（`build-ind`），
+  以及后续新增的派生/聚合/导出类正式计算
+- 新计算需求一律以子命令形式加入，照抄 `build-biz` 模式
+  （全量/日更/对账三模式 + import_log 幂等 + 事务原子落库）
+- 编译：增量 release 实测 **~11 秒**；冷编译（bundled duckdb 首次拉起）只发生一次，
+  `target\` 常驻**不清理**；bash 中 cargo 不在 PATH，构建一律走 `build.py` 包装
+
+### 二、Python —— 拉取 / 测试 / 临时（越界即违例）
+
+只允许三类：
+1. **拉取**：tushare 仅有 Python SDK，落地拉取链路（`scripts\v2\落地\` 的 T1 日切片 / T3 因子）维持 Python
+2. **测试与质检**：口径原型、正确性 oracle、`scripts\v2\质检\` 全套（验证属于测试范畴）
+3. **临时探查**：工作区任务目录内的 `_` 前缀脚本，一次性，可整体清理
+
+- 禁止把 Python 计算逻辑固化为新正式资产：`scripts\` 下**不再新增** Python 正式计算脚本
+- 存量例外：`派生频率落地.py` 等 SQL 编排脚本维持运行，**需要实质修改时优先迁移为 md_tools 子命令**
+
+### 三、栈分层原则
+
+1. **口径在 Python，实现在 Rust，验证在 Python**：公式先在 Python 打样并冻结数值口径
+   （pandas / DuckDB SQL 均可），Rust 实现后与 oracle 比对（逐位或 ≤1e-9），一致才上线——
+   「Python 打样 → Rust 转正 → 两侧互验」三步缺一不可
+2. **制品模式**：编译频率 = 引擎改动频率，与数据规模、日更频率无关；
+   性能优化先实测（同机对比）再动手，不凭感觉
+3. **性能敏感路径禁用 Python 循环**：递归指标等 O(n) 全库扫描必须在 Rust 或 DuckDB SQL 内完成；
+   Python 只做一次性、小数据、分钟级以内的活
+
 ## 关键路径
 
 | 内容 | 路径 |
@@ -33,10 +69,11 @@ Parquet 落地 + DuckDB 视图入口。本目录（`F:\A-data`）自包含：数
 | 数据（v2 事实层） | `F:\A-data\parquet_v2\{1min\<月或日>,adj_factor\<年>}.parquet`（月分区 + 当月按日）|
 | 查询入口（v1） | `F:\A-data\minute.duckdb`（视图 `minute_1/5/15/30/60` + `basic_stock`/`trade_calendar`/`pull_plan`）|
 | 查询入口（v2 业务层） | `F:\A-data\minute_v2.duckdb`（表 `minute_1_adj` 后复权1min / `minute_5_adj`·`minute_15_adj`·`minute_30_adj`·`day_adj` 派生频率 / `import_log` / `stock_universe` / `factor_gap`；视图 `raw_1min`、`raw_adj_factor`、`week_adj` 周K）|
+| 指标库（v2） | `F:\A-data\indicators.duckdb`（表 `ind_day`/`ind_30min`/`ind_15min`/`ind_5min`/`ind_1min` + `ind_log`；由 `md_tools build-ind` 生成，时间列与业务库同名同义，指标列 MACD/KDJ/RSI/ATR）|
 | 运行状态 | `F:\A-data\_state\`（`progress.json`=已完成, `failed.json`=失败及原因, `run*.log`=日志, `质检\`=质检与性能产物）|
 | 元数据 | `F:\A-data\元数据\`（交易日历 / 全量标的_含退市 / 拉取计划 / **标的可用性 / 缺因子清单**；`_备份\`=改前备份）|
 | 脚本（v1） | `F:\A-data\scripts\{拉取,聚合,校验,监控}\` |
-| 脚本（v2） | `F:\A-data\scripts\v2\{落地,元数据,质检}\`；Rust 引擎 `scripts\md_tools\` |
+| 脚本（v2） | `F:\A-data\scripts\v2\{落地,元数据,质检}\`；Rust 引擎 `scripts\md_tools\`（`main.rs`=分发/T0迁移/build-biz，`ind.rs`=指标域 build-ind/query-ind）|
 | 文档 | `F:\A-data\docs\`（`迁移_20260917\` 方案与调研；`质检\` 验收报告）|
 | 工作区 | `F:\A-data\工作区\<任务名>_<YYYYMMDD>\`（临时脚本 / 过程文件 / 交付物，见下节）|
 
@@ -160,11 +197,26 @@ set PY=F:\A-data\.venv\Scripts\python.exe
 # ③ 复权入库（业务层，Rust 引擎；import_log 幂等，重复跑自动跳过）
 F:\A-data\scripts\md_tools\target\release\md_tools.exe build-biz --date 20260918
 F:\A-data\scripts\md_tools\target\release\md_tools.exe build-biz --full   # 全量 32 分钟，逐月提交可续跑
-#    改了 Rust 源码后：%PY% F:\A-data\scripts\md_tools\build.py build --release（增量约 20 秒）
+#    改了 Rust 源码后：%PY% F:\A-data\scripts\md_tools\build.py build --release（增量实测 ~11 秒）
 
 # ③b 派生频率（5/15/30min + 日K 物化表 + week_adj 周K视图；无参数=对账自动补缺，幂等可续跑）
 %PY% F:\A-data\scripts\v2\落地\派生频率落地.py            # 日更秒级；首跑全量约 10 分钟
 %PY% F:\A-data\scripts\v2\落地\派生频率落地.py --date 20260918 --force   # 单日重算(修复用)
+
+# ⑥ 指标计算（Rust 引擎 build-ind；MACD(12,26,9)/KDJ(9,3,3)/RSI(6,12,24)/ATR(14)，幂等）
+md_tools.exe build-ind --freq day --date 20260919         # 日更（秒级，900 根预热接力）
+md_tools.exe build-ind --freq 30min --date 20260919       # 30min 同；day/30min 已建，15/5/1min 按需
+md_tools.exe build-ind --freq day --full                  # 全量（day ~45 秒 / 30min ~9 分钟）
+#    参数：--freq day|30min|15min|5min|1min、--full/--date/--start+--end、--codes、
+#          --warmup(默认900)、--force、--dry-run、--out、--biz
+#    口径 oracle 互验：工作区\指标库_20260919\01_指标互验.py（实测最差相对差 ~5e-14）
+
+# ⑦ 指标现算查询（query-ind；不进指标库、不记账，任意频率/标的集/区间）
+md_tools.exe query-ind --freq 1min --codes 601138.SH --date 20260803              # 直接打印 CSV
+md_tools.exe query-ind --freq 5min --codes A,B --start 20260101 --end 20260918 --out r.parquet
+md_tools.exe query-ind --freq day --start 20240101 --end 20260918 --out r.duckdb  # 落库可查
+#    输出按扩展名：无 --out=stdout；.csv/.parquet/.duckdb；区间值由 900 根预热接力，与全量差 ≤1e-9
+#    单只短窗毫秒级；全市场 1min 长区间可达数亿行，务必 --out 落盘
 
 # ④ 质检与健康检查（改完数据必跑）
 %PY% F:\A-data\scripts\v2\质检\run_all.py      # T1~T5 全套，约 50 秒
@@ -178,7 +230,10 @@ F:\A-data\scripts\md_tools\target\release\md_tools.exe build-biz --full   # 全�
 - ⚠️ **同一 token 的拉取任务永不并行**（互相限频，失败会成片出现，实测 1547 只）
 - 派生频率口径：后复权、时间戳=**桶结束时刻**（5min 首根 label=09:35 含集合竞价根；
   尾根 15:00 含北交所盘后折入），与 v1 聚合线及 tushare 原生多分钟线一致。
-  日更顺序 `build-biz` → `派生频率落地`，漏跑派生会被 T5/健康检查告警
+  日更顺序 `build-biz` → `派生频率落地` → `build-ind`，漏跑派生会被 T5/健康检查告警
+- 指标口径：ewm 严格对齐 **pandas 默认（adjust=False + ignore_na=False）**——含 NaN 间隙时
+  old_wt 每根衰减、有效根归一化混合（详见 `md_tools` build-ind 注释与互验脚本）；
+  增量以 900 根预热接力，与全量重算差 ≤1e-9（实测 ~5e-14）
 - ⚠️ **业务库写时独占**：`build-biz` 运行期间，其他进程连只读都打不开（报 `另一个程序正在使用此文件`）
 - ⚠️ v2 业务的性能取舍：**单只/短窗口查业务层**（快 2~34 倍）；
   **大时间窗全市场扫描查事实层**（快 10 倍，按月/日分区天然剪枝）
