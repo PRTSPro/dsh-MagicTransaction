@@ -1,0 +1,172 @@
+# -*- coding: utf-8 -*-
+"""
+⑨ 落地_财务免费源日更(通达信 gpcw 期文件 → financial.duckdb)
+=============================================================
+代理月租到期后的财务数据主力链路(免费、TCP 7709、不封不限频)。
+
+数据流:行情服务器 TCP → gpcw<期>.zip(全市场单期打包) → 解析(列位 c001..c581)
+      → financial.duckdb.src_gpcw(原始层) → 视图 v_gpcw_core(按 dic_gpcw_item 字典出核心字段)
+
+幂等设计:Affair.files() 一次 TCP 调用返回全部期文件的 filename+hash;
+与 fin_import_log 比对,hash 变化(含老期文件被更正后的重打包)才重新下载导入。
+
+用法:
+    python 财务免费源日更.py            # 日更:仅导入 hash 变化/新增的期文件
+    python 财务免费源日更.py --回填     # 全量回填全部 147 期(首次建库用,断点续跑)
+    python 财务免费源日更.py --重建视图 # 按 dic_gpcw_item 重建 v_gpcw_core
+    python 财务免费源日更.py --期 20260630,20260331   # 强制重导指定期
+"""
+import os, sys, time
+
+for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]:
+    os.environ.pop(k, None)
+
+FDB = r"F:\A-data\financial.duckdb"
+DOWNDIR = r"F:\A-data\_state\财务\gpcw"
+os.makedirs(DOWNDIR, exist_ok=True)
+
+
+def log(msg):
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def suffix(code: str) -> str:
+    return "SH" if code.startswith(("6", "9")) else \
+           ("BJ" if code.startswith(("8", "4")) else "SZ")
+
+
+def parse_period_file(zip_path):
+    """解析 gpcw zip → 列位命名的 DataFrame(period, code, ts_code, report_date, c001..cN)
+    列位与 mootdx financial/columns.py 顺序一一对应;老期文件列少则后面为 NULL"""
+    from mootdx.financial.columns import columns as CN
+    from mootdx.affair import Affair
+    df = Affair.parse(downdir=os.path.dirname(zip_path),
+                      filename=os.path.basename(zip_path))
+    if df is None or len(df) == 0:
+        return None
+    df = df.copy()
+    df.insert(0, "code", df.index.astype(str))     # 代码在 index
+    df = df.reset_index(drop=True)
+    n_names = len(df.columns) - 2                  # 除 code/report_date 外的科目数
+    df.columns = ["code", "report_date"] + [f"c{i:03d}" for i in range(1, n_names + 1)]
+    period = os.path.basename(zip_path).replace("gpcw", "").replace(".zip", "")
+    df.insert(0, "period", period)
+    df.insert(2, "ts_code", df["code"].map(lambda c: f"{c}.{suffix(c)}"))
+    # 字典里登记了但本文件没有的列 → 补 NULL,保证 INSERT 列序一致
+    for i in range(n_names + 1, len(CN) + 1):
+        df[f"c{i:03d}"] = float("nan")
+    return df
+
+
+def import_period(con, filename, filehash, force=False):
+    """导入单个期文件(事务:先删后插);返回导入行数"""
+    from mootdx.affair import Affair
+    period = filename.replace("gpcw", "").replace(".zip", "")
+    done = con.execute(
+        "SELECT md5, rows FROM fin_import_log WHERE source='gpcw' AND filename=? "
+        "AND status='ok' ORDER BY imported_at DESC LIMIT 1", [filename]).fetchone()
+    if done and not force:
+        if done[0] == filehash:
+            return -1                          # hash 未变,跳过
+        log(f"  {filename} hash 变化({done[0][:8]}→{filehash[:8]}),重导")
+    t0 = time.time()
+    zp = os.path.join(DOWNDIR, filename)
+    for attempt in range(3):
+        try:
+            if not (os.path.exists(zp) and os.path.getsize(zp) > 1024):
+                Affair.fetch(downdir=DOWNDIR, filename=filename)
+            df = parse_period_file(zp)
+            break
+        except Exception as e:
+            if attempt == 2:
+                log(f"  {filename} FAIL {str(e)[:80]}")
+                con.execute("INSERT INTO fin_import_log VALUES (?,?,?,?,?,now(),?)",
+                            ("gpcw", filename, period, filehash or "", 0, "fail"))
+                return 0
+            log(f"  {filename} 重试 {attempt+1}/2: {str(e)[:60]}")
+            if os.path.exists(zp):
+                os.remove(zp)                  # 坏包删除重下
+    if df is None or os.path.getsize(zp) < 1024:   # 预建空壳期文件(未到披露季)
+        con.execute("INSERT INTO fin_import_log VALUES (?,?,?,?,?,now(),?)",
+                    ("gpcw", filename, period, filehash or "", 0, "empty"))
+        return 0
+    con.register("df_new", df)
+    # 期文件新增科目列 → 自动扩表(原始层永丢不数据,字典层负责映射)
+    tbl_cols = {r[0] for r in con.execute(
+        "SELECT column_name FROM information_schema.columns "
+        "WHERE table_name='src_gpcw'").fetchall()}
+    for c in [c for c in df.columns if c not in tbl_cols]:
+        con.execute(f"ALTER TABLE src_gpcw ADD COLUMN {c} DOUBLE")
+        log(f"  扩表:{c}(字典未映射,待人工锚定)")
+    con.execute("BEGIN")
+    con.execute("DELETE FROM src_gpcw WHERE period=?", [period])
+    cols = ", ".join(df.columns)
+    con.execute(f"INSERT INTO src_gpcw ({cols}) SELECT {cols} FROM df_new")
+    con.execute("COMMIT")
+    con.unregister("df_new")
+    con.execute("INSERT INTO fin_import_log VALUES (?,?,?,?,?,now(),?)",
+                ("gpcw", filename, period, filehash or "", len(df), "ok"))
+    log(f"  {filename}: {len(df):,} 行,{time.time()-t0:.0f}s")
+    return len(df)
+
+
+def rebuild_core_view(con):
+    """按 dic_gpcw_item(verified) 重建 v_gpcw_core:核心科目命名视图"""
+    rows = con.execute("""
+        SELECT colidx, tsh_table, tsh_field FROM dic_gpcw_item
+        WHERE verified AND tsh_field IS NOT NULL ORDER BY colidx""").fetchall()
+    cols = ", ".join(f"c{ci:03d} AS {t}_{f}" for ci, t, f in rows)
+    con.execute(f"""
+        CREATE OR REPLACE VIEW v_gpcw_core AS
+        SELECT period, code, ts_code, report_date{"," if cols else ""}{cols}
+        FROM src_gpcw""")
+    log(f"v_gpcw_core 重建:{len(rows)} 个已验证科目")
+
+
+def main():
+    import duckdb
+    con = duckdb.connect(FDB)
+    from mootdx.affair import Affair
+
+    if "--重建视图" in sys.argv:
+        rebuild_core_view(con)
+        con.close()
+        return
+
+    # 清单:一次 TCP 调用拿全部期文件 filename+hash
+    t0 = time.time()
+    files = [f for f in Affair.files()
+             if str(f.get("filename", "")).startswith("gpcw")]
+    log(f"清单 {len(files)} 个期文件,{time.time()-t0:.1f}s")
+
+    if "--期" in sys.argv:
+        want = set(sys.argv[sys.argv.index("--期") + 1].split(","))
+        todo = [f for f in files
+                if f["filename"].replace("gpcw", "").replace(".zip", "") in want]
+    elif "--回填" in sys.argv:
+        todo = files                        # 全部(hash 已变的自动跳过 → 断点续跑)
+    else:
+        todo = files                        # 日更同全量比对,hash 拦截重复导入
+
+    log(f"待处理 {len(todo)} 个(hash 未变的自动跳过)")
+    n_new, n_skip = 0, 0
+    for i, f in enumerate(todo, 1):
+        r = import_period(con, f["filename"], f.get("hash", ""))
+        if r < 0:
+            n_skip += 1
+        else:
+            n_new += 1
+        if i % 20 == 0:
+            log(f"  进度 {i}/{len(todo)}(导入 {n_new} 跳过 {n_skip})")
+    log(f"完成:导入 {n_new} 个,hash 跳过 {n_skip} 个")
+
+    if n_new > 0:
+        rebuild_core_view(con)
+        n = con.execute("SELECT COUNT(*) FROM src_gpcw").fetchone()[0]
+        p = con.execute("SELECT COUNT(DISTINCT period) FROM src_gpcw").fetchone()[0]
+        log(f"src_gpcw 现状:{n:,} 行 / {p} 期")
+    con.close()
+
+
+if __name__ == "__main__":
+    main()

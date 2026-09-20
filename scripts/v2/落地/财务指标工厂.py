@@ -1,0 +1,166 @@
+# -*- coding: utf-8 -*-
+"""
+⑩ 财务指标工厂:gpcw 三大报表 → fina_indicator 派生指标(ind_calc 表)
+====================================================================
+公式来源 = dic_ind_formula 注册表(由工作区 09_指标工厂校准.py 用 tushare 冻结基线
+13.3 万键暴力校准得出,tier∈{精确,可用});本脚本持有各候选公式的 SQL 实现,
+按注册表物化 ind_calc。gpcw 日更后重跑本脚本即可再生全部指标(秒级)。
+
+口径要点(校准实证):
+  - 比率/增长类 tushare 存百分数(×100),周转/每股类存原值
+  - roe = 2×归母净利/(期末归母权益+期初归母权益)×100(99.0% 键精确)
+  - adminexp_of_gr = (管理费用+研发费用)/营收×100
+  - yoy = (本期-去年同期)/|去年同期|×100(必须按去年同期对齐,不能 lag 错位)
+  - q_ 单季 = 本期累计 - 同年上季累计(Q1=累计本身)
+
+用法:
+    python 财务指标工厂.py            # 按 dic_ind_formula 重建 ind_calc
+    python 财务指标工厂.py --报表     # 打印各指标校准质量
+"""
+import os, sys, time
+
+FDB = r"F:\A-data\financial.duckdb"
+
+# 基座视图:gpcw 去重 + 去年同期(_ly)/期初(_bop)/同年上季(_pq) 对齐列
+VIEW_SQL = """
+CREATE OR REPLACE VIEW v_ind_base AS
+WITH dedup AS (
+    SELECT DISTINCT ON (code, period) * FROM v_gpcw_core ORDER BY code, period
+),
+pq AS (
+    SELECT code, period,
+        CASE WHEN SUBSTR(period,1,4)=SUBSTR(LAG(period) OVER w,1,4)
+             THEN LAG(period) OVER w END AS pq_period,
+        CASE WHEN SUBSTR(period,1,4)=SUBSTR(LAG(period) OVER w,1,4)
+             THEN LAG(income_revenue) OVER w END AS revenue_pq,
+        CASE WHEN SUBSTR(period,1,4)=SUBSTR(LAG(period) OVER w,1,4)
+             THEN LAG(income_n_income) OVER w END AS n_income_pq,
+        CASE WHEN SUBSTR(period,1,4)=SUBSTR(LAG(period) OVER w,1,4)
+             THEN LAG(income_n_income_attr_p) OVER w END AS n_income_attr_p_pq,
+        CASE WHEN SUBSTR(period,1,4)=SUBSTR(LAG(period) OVER w,1,4)
+             THEN LAG(income_oper_cost) OVER w END AS oper_cost_pq,
+        CASE WHEN SUBSTR(period,1,4)=SUBSTR(LAG(period) OVER w,1,4)
+             THEN LAG(income_sell_exp) OVER w END AS sell_exp_pq,
+        CASE WHEN SUBSTR(period,1,4)=SUBSTR(LAG(period) OVER w,1,4)
+             THEN LAG(income_admin_exp) OVER w END AS admin_exp_pq,
+        CASE WHEN SUBSTR(period,1,4)=SUBSTR(LAG(period) OVER w,1,4)
+             THEN LAG(income_rd_exp) OVER w END AS rd_exp_pq,
+        CASE WHEN SUBSTR(period,1,4)=SUBSTR(LAG(period) OVER w,1,4)
+             THEN LAG(income_fin_exp) OVER w END AS fin_exp_pq,
+        CASE WHEN SUBSTR(period,1,4)=SUBSTR(LAG(period) OVER w,1,4)
+             THEN LAG(cashflow_n_cashflow_act) OVER w END AS ocf_pq,
+        CASE WHEN SUBSTR(period,1,4)=SUBSTR(LAG(period) OVER w,1,4)
+             THEN LAG(fina_indicator_profit_dedt) OVER w END AS pdt_pq
+    FROM dedup
+    WINDOW w AS (PARTITION BY code ORDER BY period)
+)
+SELECT d.*,
+    ly.income_revenue AS revenue_ly,
+    ly.income_n_income AS n_income_ly,
+    ly.income_n_income_attr_p AS n_income_attr_p_ly,
+    ly.cashflow_n_cashflow_act AS ocf_ly,
+    ly.balancesheet_total_assets AS total_assets_ly,
+    ly.balancesheet_total_hldr_eqy_exc_min_int AS eqe_ly,
+    ly.balancesheet_total_share AS total_share_ly,
+    bop.balancesheet_total_assets AS total_assets_bop,
+    bop.balancesheet_inventories AS inventories_bop,
+    bop.balancesheet_accounts_receiv AS accounts_receiv_bop,
+    bop.balancesheet_total_cur_assets AS total_cur_assets_bop,
+    bop.balancesheet_fix_assets AS fix_assets_bop,
+    bop.balancesheet_total_share AS total_share_bop,
+    bop.balancesheet_total_hldr_eqy_exc_min_int AS eqe_bop,
+    bop.balancesheet_total_hldr_eqy_inc_min_int AS eqi_bop,
+    pq.revenue_pq, pq.n_income_pq, pq.n_income_attr_p_pq, pq.oper_cost_pq,
+    pq.sell_exp_pq, pq.admin_exp_pq, pq.rd_exp_pq, pq.fin_exp_pq, pq.ocf_pq, pq.pdt_pq
+FROM dedup d
+LEFT JOIN dedup ly ON ly.code = d.code
+    AND ly.period = CAST(CAST(SUBSTR(d.period,1,4) AS INT)-1 AS VARCHAR)||SUBSTR(d.period,5)
+LEFT JOIN dedup bop ON bop.code = d.code
+    AND bop.period = CAST(CAST(SUBSTR(d.period,1,4) AS INT)-1 AS VARCHAR)||'1231'
+LEFT JOIN pq ON pq.code = d.code AND pq.period = d.period
+"""
+
+# 获胜公式的 SQL 实现(与校准脚本候选一一对应;NULLIF 防除零)
+CO = lambda n: f"COALESCE({n}, 0)"                    # 单季差分用
+FIELD_SQL = {
+    # ── 比率/结构(×100) ──
+    "debt_to_assets":       "balancesheet_total_liab / NULLIF(balancesheet_total_assets,0) * 100",
+    "current_ratio":        "balancesheet_total_cur_assets / NULLIF(balancesheet_total_cur_liab,0)",
+    "quick_ratio":          "(balancesheet_total_cur_assets - balancesheet_inventories) / NULLIF(balancesheet_total_cur_liab,0)",
+    "grossprofit_margin":   "(income_revenue - income_oper_cost) / NULLIF(income_revenue,0) * 100",
+    "netprofit_margin":     "income_n_income / NULLIF(income_revenue,0) * 100",
+    "cogs_of_sales":        "income_oper_cost / NULLIF(income_revenue,0) * 100",
+    "saleexp_to_gr":        "income_sell_exp / NULLIF(income_revenue,0) * 100",
+    "adminexp_of_gr":       "(income_admin_exp + income_rd_exp) / NULLIF(income_revenue,0) * 100",
+    "finaexp_of_gr":        "income_fin_exp / NULLIF(income_revenue,0) * 100",
+    "debt_to_eqt":          "balancesheet_total_liab / NULLIF(balancesheet_total_hldr_eqy_inc_min_int,0)",
+    "eqt_to_debt":          "balancesheet_total_hldr_eqy_exc_min_int / NULLIF(balancesheet_total_liab,0)",
+    "ca_to_assets":         "balancesheet_total_cur_assets / NULLIF(balancesheet_total_assets,0) * 100",
+    "nca_to_assets":        "(balancesheet_total_assets - balancesheet_total_cur_assets) / NULLIF(balancesheet_total_assets,0) * 100",
+    "currentdebt_to_debt":  "balancesheet_total_cur_liab / NULLIF(balancesheet_total_liab,0) * 100",
+    # ── 同比(去年同期对齐 + |基数|,×100) ──
+    "netprofit_yoy":        "(income_n_income_attr_p - n_income_attr_p_ly) / NULLIF(abs(n_income_attr_p_ly),0) * 100",
+    "or_yoy":               "(income_revenue - revenue_ly) / NULLIF(abs(revenue_ly),0) * 100",
+    "ocf_yoy":              "(cashflow_n_cashflow_act - ocf_ly) / NULLIF(abs(ocf_ly),0) * 100",
+    # ── 比年初(tushare 名为 yoy 实为年初口径,二轮校准确认) ──
+    "eqt_yoy":              "(balancesheet_total_hldr_eqy_exc_min_int - eqe_bop) / NULLIF(abs(eqe_bop),0) * 100",
+    "assets_yoy":           "(balancesheet_total_assets - total_assets_bop) / NULLIF(abs(total_assets_bop),0) * 100",
+    "bps_yoy":              "((balancesheet_total_hldr_eqy_exc_min_int / NULLIF(balancesheet_total_share,0)) - (eqe_bop / NULLIF(total_share_bop,0))) / NULLIF(abs(eqe_bop / NULLIF(total_share_bop,0)),0) * 100",
+    # ── 每股(原值) ──
+    "ocfps":                "fina_indicator_ocfps",
+    "cfps":                 "cashflow_n_incr_cash_cash_equ / NULLIF(balancesheet_total_share,0)",
+    "bps":                  "balancesheet_total_hldr_eqy_exc_min_int / NULLIF(balancesheet_total_share,0)",
+    "q_eps":                f"(income_n_income_attr_p - {CO('n_income_attr_p_pq')}) / NULLIF(balancesheet_total_share,0)",
+    # ── 周转(原值) ──
+    "assets_turn":          "income_revenue / NULLIF((balancesheet_total_assets + total_assets_bop)/2, 0)",
+    "ar_turn":              "income_revenue / NULLIF((balancesheet_accounts_receiv + accounts_receiv_bop)/2, 0)",
+    "ca_turn":              "income_revenue / NULLIF((balancesheet_total_cur_assets + total_cur_assets_bop)/2, 0)",
+    "fa_turn":              "income_revenue / NULLIF((balancesheet_fix_assets + fix_assets_bop)/2, 0)",
+    "inv_turn":             "income_oper_cost / NULLIF((balancesheet_inventories + inventories_bop)/2, 0)",
+    # ── roe 家族 ──
+    "roe":                  "2 * income_n_income_attr_p / NULLIF(balancesheet_total_hldr_eqy_exc_min_int + eqe_bop, 0) * 100",
+    "roe_waa":              "fina_indicator_roe_waa",
+    # ── 单季 q_ 家族(×100) ──
+    "q_netprofit_margin":   f"({CO('income_n_income')} - {CO('n_income_pq')}) / NULLIF({CO('income_revenue')} - {CO('revenue_pq')}, 0) * 100",
+    "q_gsprofit_margin":    f"(({CO('income_revenue')} - {CO('revenue_pq')}) - ({CO('income_oper_cost')} - {CO('oper_cost_pq')})) / NULLIF({CO('income_revenue')} - {CO('revenue_pq')}, 0) * 100",
+    "q_saleexp_to_gr":      f"({CO('income_sell_exp')} - {CO('sell_exp_pq')}) / NULLIF({CO('income_revenue')} - {CO('revenue_pq')}, 0) * 100",
+    "q_adminexp_to_gr":     f"(({CO('income_admin_exp')} - {CO('admin_exp_pq')}) + ({CO('income_rd_exp')} - {CO('rd_exp_pq')})) / NULLIF({CO('income_revenue')} - {CO('revenue_pq')}, 0) * 100",
+    "q_finaexp_to_gr":      f"({CO('income_fin_exp')} - {CO('fin_exp_pq')}) / NULLIF({CO('income_revenue')} - {CO('revenue_pq')}, 0) * 100",
+    "q_ocf_to_sales":       f"({CO('cashflow_n_cashflow_act')} - {CO('ocf_pq')}) / NULLIF({CO('income_revenue')} - {CO('revenue_pq')}, 0) * 100",
+    # ── 倍率(原值) ──
+    "ocf_to_or":            "cashflow_n_cashflow_act / NULLIF(income_revenue, 0)",
+}
+
+
+def log(msg):
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def main():
+    import duckdb
+    con = duckdb.connect(FDB)
+    con.execute(VIEW_SQL)
+    reg = con.execute("""
+        SELECT field, match_exact, match_5pct, n, tier FROM dic_ind_formula
+        WHERE tier IN ('精确', '可用') ORDER BY field""").df()
+    missing = [f for f in reg["field"] if f not in FIELD_SQL]
+    if missing:
+        sys.exit(f"注册表中有字段缺 SQL 实现: {missing}")
+    cols = ",\n       ".join(f"{FIELD_SQL[f]} AS {f}" for f in reg["field"])
+    t0 = time.time()
+    con.execute(f"""
+        CREATE OR REPLACE TABLE ind_calc AS
+        SELECT code, ts_code, period, report_date,
+       {cols}
+        FROM v_ind_base""")
+    n, c = con.execute("SELECT COUNT(*), COUNT(DISTINCT period) FROM ind_calc").fetchone()
+    log(f"ind_calc 物化:{n:,} 行 × {len(reg)} 指标 / {c} 期,{time.time()-t0:.0f}s")
+    log(f"质量:精确 {int((reg['tier']=='精确').sum())} 个 / 可用 {int((reg['tier']=='可用').sum())} 个"
+        f"(明细见 dic_ind_formula)")
+    if "--报表" in sys.argv:
+        print(reg.to_string(index=False))
+    con.close()
+
+
+if __name__ == "__main__":
+    main()

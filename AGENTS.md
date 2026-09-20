@@ -66,10 +66,11 @@ Parquet 落地 + DuckDB 视图入口。本目录（`F:\A-data`）自包含：数
 | 内容 | 路径 |
 |:--|:--|
 | 数据（v1 事实层） | `F:\A-data\parquet\{1min,5min,15min,30min,60min}\<ts_code 替换.为_>.parquet` |
-| 数据（v2 事实层） | `F:\A-data\parquet_v2\{1min\<月或日>,adj_factor\<年>}.parquet`（月分区 + 当月按日）|
+| 数据（v2 事实层） | `F:\A-data\parquet_v2\{1min\<月或日>,adj_factor\<年>,<财务表>\<年>}.parquet`（月分区 + 当月按日；财务九表 income/balancesheet/cashflow/fina_indicator/express/forecast/fina_audit/fina_mainbz/disclosure_date 按报告期年分区，约 311 万行）|
 | 查询入口（v1） | `F:\A-data\minute.duckdb`（视图 `minute_1/5/15/30/60` + `basic_stock`/`trade_calendar`/`pull_plan`）|
-| 查询入口（v2 业务层） | `F:\A-data\minute_v2.duckdb`（表 `minute_1_adj` 后复权1min / `minute_5_adj`·`minute_15_adj`·`minute_30_adj`·`day_adj` 派生频率 / `import_log` / `stock_universe` / `factor_gap`；视图 `raw_1min`、`raw_adj_factor`、`week_adj` 周K）|
+| 查询入口（v2 业务层） | `F:\A-data\minute_v2.duckdb`（表 `minute_1_adj` 后复权1min / `minute_5_adj`·`minute_15_adj`·`minute_30_adj`·`day_adj` 派生频率 / `import_log` / `stock_universe` / `factor_gap`；视图 `raw_1min`、`raw_adj_factor`、`week_adj` 周K + 财务九表同名视图）|
 | 指标库（v2） | `F:\A-data\indicators.duckdb`（表 `ind_day`/`ind_30min`/`ind_15min`/`ind_5min`/`ind_1min` + `ind_log`；由 `md_tools build-ind` 生成，时间列与业务库同名同义，指标列 MACD/KDJ/RSI/ATR）|
+| 财务库（v2） | `F:\A-data\financial.duckdb`（`tsh_*`=tushare 九表冻结基线约 311 万行 / `src_gpcw`=通达信期文件列位原始层 c001.. / `dic_gpcw_item`=科目映射字典 / `v_gpcw_core`=核心科目视图 151 列 / `v_ind_base`=指标基座(含同期对齐列) / `ind_calc`=自产派生指标表 38 个(roe/yoy/周转/单季等，公式注册 `dic_ind_formula`) / `fin_import_log`=导入记账；由 `scripts\v2\落地\财务免费源日更.py`+`财务指标工厂.py` 维护，代理 2026-09 到期后为财务主力库）|
 | 运行状态 | `F:\A-data\_state\`（`progress.json`=已完成, `failed.json`=失败及原因, `run*.log`=日志, `质检\`=质检与性能产物）|
 | 元数据 | `F:\A-data\元数据\`（交易日历 / 全量标的_含退市 / 拉取计划 / **标的可用性 / 缺因子清单**；`_备份\`=改前备份）|
 | 脚本（v1） | `F:\A-data\scripts\{拉取,聚合,校验,监控}\` |
@@ -225,6 +226,26 @@ md_tools.exe query-ind --freq day --start 20240101 --end 20260918 --out r.duckdb
 
 # ⑤ 元数据变更后同步到业务库（stock_universe / factor_gap）
 %PY% F:\A-data\scripts\v2\元数据\同步元数据表.py
+
+# ⑧ 财务数据九表（tushare 代理链路；代理 2026-09 月租到期后停更，数据已冻结为 financial.duckdb 的 tsh_* 基线）
+%PY% F:\A-data\scripts\v2\落地\财务数据落地.py --增量     # 日更：vip 按报告期拉当期+上期全市场，约 5~15 分钟（幂等）
+%PY% F:\A-data\scripts\v2\落地\财务数据落地.py --force   # 月度滚动全量（约9小时）：九表逐只全历史，兜底远期更正/audit/mainbz
+%PY% F:\A-data\scripts\v2\落地\财务数据落地.py --补漏    # 只重拉各表 failed 标的（全历史）
+#    vip 实测（工作区 06/07/08 探针）：六表 *_vip(period=) 在代理网关放行，9000 行/页需 offset 翻页；
+#    四大报表无标的普通查询被拒（必填参数,标的）；fina_indicator_vip 不带 update_flag——
+#    去重键必须含 uf+ann 双层身份（同日双版本靠 uf 区分、vip 缺 uf 行让位给富行），
+#    见脚本 KEYS 注释与 dedupe_versions（2026-09-19 踩过 -4,908 与 -151,655 两次折叠，已恢复至 50.8 万）
+
+# ⑨ 财务免费源日更（通达信 gpcw 期文件 → financial.duckdb；代理到期后的财务主力链路，免费 TCP 7709 不限频）
+%PY% F:\A-data\scripts\v2\落地\财务免费源日更.py          # 日更：1 次 TCP 拿全清单 hash，只导有变化的期文件（含老期更正）
+%PY% F:\A-data\scripts\v2\落地\财务免费源日更.py --回填   # 全量回填 147 期（1988~最新，幂等，断点续跑）
+%PY% F:\A-data\scripts\v2\落地\财务免费源日更.py --重建视图  # 按 dic_gpcw_item 重建 v_gpcw_core
+%PY% F:\A-data\scripts\v2\落地\财务指标工厂.py            # gpcw 三大报表 → ind_calc 派生指标表（38 指标，秒级，公式注册在 dic_ind_formula）
+#    原始层按列位存储（c001..），期文件新增列自动扩表；映射错位改字典后重建视图，永不用重下
+#    ⚠️ columns.py[0]='report_date'，c001=CN[1]（建字典时偏移一位会全表错行，踩过）；
+#    ⚠️ 个别列名错位（"营业利润"列实测装的是单季值），字典 verified=false 的列禁用，用前先锚点校验
+#    指标口径（校准实证）：比率类存百分数、周转/每股类存原值；roe=2×归母净利/(期末+期初权益)×100；
+#    adminexp_of_gr=(管理+研发)/营收；yoy 必须按去年同期对齐（不能 lag 错位）
 ```
 
 - ⚠️ **同一 token 的拉取任务永不并行**（互相限频，失败会成片出现，实测 1547 只）
@@ -266,6 +287,10 @@ md_tools.exe query-ind --freq day --start 20240101 --end 20260918 --out r.duckdb
 - **判"源端无数据"必须在无竞争环境下验证**（同日）→ 限频墙上的失败与
   "真没数据"症状难分；000787/000805/301686 三只此前反复 FAIL，
   无竞争下干净返回空 → 确认源端无因子。
+- **tushare 财务接口"默认不显示"字段必须显式传 fields**（2026-09-19）→
+  income/balancesheet/fina_indicator/express 默认仅返回 85/137/99/15 列
+  （文档全量 91/157/168/32，缺的含 q_roe/roe_avg/roic_yearly 等常用指标），
+  不传 fields 静默缺列；全字段清单内置在 `财务数据落地.py` 的 FIELDS
 
 ## 环境与运行
 
