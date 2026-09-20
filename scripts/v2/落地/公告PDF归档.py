@@ -1,18 +1,23 @@
 # -*- coding: utf-8 -*-
-"""
+r"""
 ⑬ 落地_公告PDF归档(巨潮静态服务器 → F:\A-data\ann_pdf\)
-========================================================
+====================================================
 深度解析攻坚项目(审计意见/主营构成/预告数值区间)的源料层。
 从 ann_* 表读取公告 PDF 路径,归档原文 + 索引表 ann_pdf_files。
 
 存储:ann_pdf\<ann_date>\<ann_id>.PDF(原子写;ann_id 取 adjunctUrl 文件名数字)
 索引:ann_pdf_files(ann_id, ts_code, ann_date, kind, title, url, path,
-                    size_bytes, sha256, fetched_at);url 唯一,已存在自动跳过
+                    size_bytes, sha256, status, fetched_at);url 唯一,已存在自动跳过
+
+⚠️ 存储策略(按季滚动):当季 PDF 供解析使用,季度更替时执行
+   `--清理 --止 <上季末>` 删除过期文件(索引永久保留,status 改 purged)。
+   硬盘扩容、空间富裕后再考虑取消滚动、批量长期存储。
 
 用法:
     python 公告PDF归档.py                # 增量:归档 ann_* 中未下载的 PDF(默认 50 个/批)
     python 公告PDF归档.py --limit 200   # 提高批量
     python 公告PDF归档.py --补漏        # 只重试 failed 的
+    python 公告PDF归档.py --清理 --止 20260930   # 删除 ann_date ≤ 上季末的文件(索引保留)
 ⚠️ 限速 1.5 秒/个(巨潮低风险但不失礼);年报全文单文件可达数 MB
 """
 import os, sys, time, hashlib
@@ -89,6 +94,25 @@ def archive_one(rec):
         return ("failed", out, 0)
 
 
+def purge(con, cutoff):
+    """按季滚动清理:删除 ann_date ≤ cutoff 的 PDF 文件,索引保留(status='purged')"""
+    rows = con.execute("""
+        SELECT ann_id, path, size_bytes FROM ann_pdf_files
+        WHERE status = 'ok' AND ann_date <= ? AND path != ''""", [cutoff]).fetchall()
+    freed = 0
+    for ann_id, path, size in rows:
+        try:
+            if path and os.path.exists(path):
+                os.remove(path)
+                freed += size
+            con.execute("UPDATE ann_pdf_files SET status='purged', path='' "
+                        "WHERE ann_id=?", [ann_id])
+        except OSError as e:
+            log(f"  清理失败 {ann_id}: {str(e)[:60]}")
+    log(f"清理完成:ann_date ≤ {cutoff} 共 {len(rows)} 个文件,"
+        f"释放 {freed/1024**3:.2f} GB(索引保留)")
+
+
 def main():
     limit = 50
     if "--limit" in sys.argv:
@@ -98,6 +122,13 @@ def main():
     import duckdb
     con = duckdb.connect(FDB)
     con.execute(DDL)
+
+    if "--清理" in sys.argv:
+        cutoff = sys.argv[sys.argv.index("--止") + 1]
+        purge(con, cutoff)
+        con.close()
+        return
+
     batch = fetch_batch(con, limit, only_failed)
     log(f"待归档 {len(batch)} 个(限速 1.5s/个,预计 {len(batch)*2/60:.0f} 分钟)")
     ok = fail = skip = 0
