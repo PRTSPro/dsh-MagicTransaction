@@ -245,6 +245,14 @@ md_tools.exe query-ind --freq day --start 20240101 --end 20260918 --out r.duckdb
 %PY% F:\A-data\scripts\v2\落地\财务公告流.py             # 巨潮公告事件日更（业绩预告/快报/定期报告 → ann_*；验证门 94% 命中基线）
 %PY% F:\A-data\scripts\v2\落地\公告PDF归档.py            # 公告原文 PDF 归档 → ann_pdf\（限速 1.5s/个，深度解析源料层）
 %PY% F:\A-data\scripts\v2\落地\公告PDF归档.py --清理 --止 20260930   # 季度更替时清理上季 PDF（索引永久保留）
+
+# ⑩ 分钟数据免费增量（沪深在市标的；北交所与 amount 为已知缺口，见开发计划表第五章）
+%PY% F:\A-data\scripts\v2\落地\分钟腾讯日更.py       # 腾讯 m1 日更：缺失日自动回补（800 根≈3.3 日深度，幂等）
+%PY% F:\A-data\scripts\v2\落地\分钟腾讯日更.py --验证 20260916   # 重拉指定日与已入库切片逐值比对
+%PY% F:\A-data\scripts\v2\落地\复权因子xdxr.py --校准  # 因子公式校准（vs tushare 基线 96.6%@1e-3，分红源差 3.4% 已知）
+%PY% F:\A-data\scripts\v2\质检\通道巡检.py           # 四通道探活（腾讯/东财/tdx bars/xdxr）→ _state\分钟\通道健康.json
+#    ⚠️ 腾讯请求必须 trust_env=False；深度 800 根容忍漏拉 3 天；vol 手×100=股；无 amount(估算 vol×close)
+#    ⚠️ xdxr 公式 96.6% 命中（分红数值源差），自动延续被校准门拒绝，10 月起作降级源用前先复核
 #    ⚠️ 巨潮混有港股 5 位码须过滤；北交所 920 段须先于 9 开头 SH 判断
 #    ⚠️ PDF 按季滚动存储（当季解析用，下季清理；索引永久，扩容后再议批量存储）
 #    📋 文本解析系统的开发计划表：docs\开发计划_文本解析与财务系统.md（P0=预告/快报数值解析）

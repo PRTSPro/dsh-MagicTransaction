@@ -1,0 +1,87 @@
+# -*- coding: utf-8 -*-
+"""
+⑭ 分钟数据通道巡检(保底体系的眼睛)
+==================================
+每日探活四通道,写 _state\分钟\通道健康.json;主通道(腾讯 m1)失活退出码 1。
+用法:python 通道巡检.py          # 建议每日收盘后随日更链路运行
+"""
+import os, sys, json, time
+from datetime import datetime
+
+for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]:
+    os.environ.pop(k, None)
+sys.path.insert(0, r"F:\A-data\scripts\v2\落地")
+
+OUT = r"F:\A-data\_state\分钟\通道健康.json"
+TODAY = datetime.now().strftime("%Y%m%d")
+
+
+def _last_trade_day():
+    import pandas as pd
+    cal = pd.read_csv(r"F:\A-data\元数据\交易日历.csv", dtype={"cal_date": str})
+    days = sorted(cal[cal["is_open"] == 1]["cal_date"].astype(str))
+    return [d for d in days if d < TODAY][-1]
+
+
+def probe_tencent():
+    from 分钟备用通道 import _tencent_m1
+    d = _last_trade_day()
+    rows = _tencent_m1("600519.SH", [d])
+    return {"ok": len(rows) > 0, "detail": f"{d} {len(rows)} 条"}
+
+
+def probe_east():
+    from 分钟备用通道 import _east_m1
+    d = _last_trade_day()
+    for _ in range(2):                  # 东财住宅 IP 间歇风控,重试一次
+        rows = _east_m1("600519.SH", [d])
+        if rows:
+            return {"ok": True, "detail": f"{d} {len(rows)} 条"}
+        time.sleep(3)
+    return {"ok": False, "detail": f"{d} 0 条"}
+
+
+def probe_tdx_bars():
+    from tdxpy.hq import TdxHq_API
+    api = TdxHq_API()
+    api.connect("119.97.185.59", 7709)
+    bars = api.get_security_bars(7, 1, "600519", 0, 10)
+    api.disconnect()
+    n = len(bars) if bars else 0
+    return {"ok": n > 0, "detail": f"{n} 根(2026-09 起协议失效观察中)"}
+
+
+def probe_xdxr():
+    from tdxpy.hq import TdxHq_API
+    api = TdxHq_API()
+    api.connect("119.97.185.59", 7709)
+    d = api.get_xdxr_info(1, "600519")
+    api.disconnect()
+    return {"ok": bool(d), "detail": f"{len(d) if d else 0} 条事件"}
+
+
+PROBES = [("tencent_m1", probe_tencent), ("east_m1", probe_east),
+          ("tdx_bars", probe_tdx_bars), ("tdx_xdxr", probe_xdxr)]
+
+
+def main():
+    result, primary_alive = {}, False
+    for name, fn in PROBES:
+        try:
+            r = fn()
+        except Exception as e:
+            r = {"ok": False, "detail": str(e)[:80]}
+        result[name] = r
+        if name == "tencent_m1":
+            primary_alive = r["ok"]
+        print(f"  {name:12s} {'✓' if r['ok'] else '✗'} {r['detail']}", flush=True)
+    result["_meta"] = {"checked_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                       "primary_alive": primary_alive}
+    os.makedirs(os.path.dirname(OUT), exist_ok=True)
+    json.dump(result, open(OUT, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    print(f"主通道({'腾讯 m1'})" + ("存活 ✓" if primary_alive else "失活 ✗ → 启用备用通道,检查巡检详情"))
+    sys.exit(0 if primary_alive else 1)
+
+
+if __name__ == "__main__":
+    main()
