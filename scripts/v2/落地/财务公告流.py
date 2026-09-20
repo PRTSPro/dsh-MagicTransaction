@@ -1,0 +1,241 @@
+# -*- coding: utf-8 -*-
+"""
+⑪ 落地_财务公告流(巨潮资讯 → financial.duckdb)
+====================================================
+免费源五表重建的基础设施。架构:tsh_* 冻结基线管历史(至 2026-09),
+本管线管未来增量——按关键词拉巨潮全市场公告事件,解析后入 ann_* 表。
+
+表:
+    ann_forecast    业绩预告事件(ts_code, ann_date, end_date, ftype 预增/预减/...,
+                    is_correction, title, pdf)→ 对应 tsh_forecast 的未来增量
+    ann_express     业绩快报事件 → 对应 tsh_express
+    ann_disclosure  定期报告披露事件(实际披露日=ann_date)→ 对应 tsh_disclosure_date
+                    (⚠️ pre_date 预约日巨潮公告流拿不到,交易所预约接口待接)
+    fina_audit / fina_mainbz 依赖年报 PDF 深度解析,缓建(见调研报告)
+
+数值区间(净利润 min/max):标题通常不含,需 PDF 文本解析,后续版本接入。
+
+用法:
+    python 财务公告流.py                # 日更:上次成功日~今天(幂等,窗口内先删后插)
+    python 财务公告流.py --起 20260919 --止 20260920   # 手工窗口
+    python 财务公告流.py --验证 20260715 --止 20260731 # 回填历史窗口并对照冻结基线做质量门
+"""
+import os, re, sys, time, json
+from datetime import datetime, timedelta
+
+import requests
+
+FDB = r"F:\A-data\financial.duckdb"
+STATE = r"F:\A-data\_state\财务\公告流_状态.json"
+BASELINE_DATE = "20260919"          # tsh_* 冻结基线日;免费增量从此日起
+URL = "http://www.cninfo.com.cn/new/fulltextSearch/full"
+
+KEYWORDS = {
+    "业绩预告": "ann_forecast",
+    "业绩快报": "ann_express",
+    "第一季度报告": "ann_disclosure",
+    "半年度报告": "ann_disclosure",
+    "第三季度报告": "ann_disclosure",
+    "年度报告": "ann_disclosure",
+}
+NOISE = re.compile(r"说明会|英文|取消了?|撤回")
+SESSION = requests.Session()
+SESSION.headers.update({"User-Agent": "Mozilla/5.0", "Referer": "http://www.cninfo.com.cn/"})
+_last_call = [0.0]
+
+
+def throttle():
+    wait = 1.0 - (time.time() - _last_call[0])
+    if wait > 0:
+        time.sleep(wait)
+
+
+def log(msg):
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def suffix(code: str) -> str:
+    return "SH" if code.startswith(("6", "9")) else \
+           ("BJ" if code.startswith(("4", "8")) else "SZ")
+
+
+def ts_to_date(ms) -> str:
+    return datetime.fromtimestamp(int(ms) / 1000 + 8 * 3600).strftime("%Y%m%d")
+
+
+def clean_title(t: str) -> str:
+    return re.sub(r"</?em>", "", t or "").strip()
+
+
+def parse_period(title: str):
+    """标题 → 报告期 end_date:2026年半年度报告 → 20260630"""
+    m = re.search(r"(20\d{2})年?(第[一二三四]季度|半年度|中期|年度)", title)
+    if not m:
+        return None, None
+    y, kw = m.group(1), m.group(2)
+    if "一" in kw or "Q1" in kw:
+        end = f"{y}0331"; name = "一季报"
+    elif "半" in kw or "中期" in kw:
+        end = f"{y}0630"; name = "半年报"
+    elif "三" in kw:
+        end = f"{y}0930"; name = "三季报"
+    else:
+        end = f"{y}1231"; name = "年报"
+    return end, name
+
+
+def ftype_of(title: str):
+    m = re.search(r"(扭亏为盈|预增|预减|扭亏|首亏|续盈|续亏|略增|略减)", title)
+    return m.group(1) if m else None
+
+
+def fetch_keyword(kw: str, ws: str, we: str):
+    """拉一个关键词的日期窗口,返回事件行列表(多页翻页)"""
+    rows, page = [], 1
+    sdate = f"{ws[:4]}-{ws[4:6]}-{ws[6:]}"
+    edate = f"{we[:4]}-{we[4:6]}-{we[6:]}"
+    while True:
+        throttle()
+        r = SESSION.get(URL, params={
+            "searchkey": kw, "sdate": sdate, "edate": edate,
+            "isfulltext": "false", "sortName": "pubdate", "sortType": "desc",
+            "pageNum": str(page), "pageSize": "30"}, timeout=20)
+        d = r.json()
+        anns = d.get("announcements") or []
+        for a in anns:
+            code = (a.get("secCode") or "").strip()
+            title = clean_title(a.get("announcementTitle"))
+            if not code or not title or NOISE.search(title):
+                continue
+            rows.append({
+                "sec_code": code, "ts_code": f"{code}.{suffix(code)}",
+                "ann_date": ts_to_date(a.get("announcementTime")),
+                "title": title, "pdf": a.get("adjunctUrl") or "",
+            })
+        totalpage = int(d.get("totalpages") or 1)
+        if page >= totalpage or not anns:
+            break
+        page += 1
+    return rows
+
+
+def build_df(kw, rows):
+    import pandas as pd
+    if not rows:
+        return None
+    df = pd.DataFrame(rows).drop_duplicates(subset=["sec_code", "ann_date", "title"])
+    df["fetched_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    if kw == "业绩预告":
+        ft = df["title"].map(ftype_of)
+        pp = df["title"].map(lambda t: parse_period(t)[0])
+        df["end_date"] = pp
+        df["ftype"] = ft
+        df["is_correction"] = df["title"].str.contains("更正")
+        return df[["ts_code", "ann_date", "end_date", "ftype", "is_correction",
+                   "title", "pdf", "fetched_at"]]
+    if kw == "业绩快报":
+        df["end_date"] = df["title"].map(lambda t: parse_period(t)[0])
+        df["is_correction"] = df["title"].str.contains("更正")
+        return df[["ts_code", "ann_date", "end_date", "is_correction",
+                   "title", "pdf", "fetched_at"]]
+    # 定期报告:区分四类报表期
+    pe = df["title"].map(parse_period)
+    df["end_date"] = pe.map(lambda x: x[0])
+    df["report_type"] = pe.map(lambda x: x[1])
+    df = df[df["end_date"].notna()]
+    return df[["ts_code", "ann_date", "end_date", "report_type",
+               "title", "pdf", "fetched_at"]]
+
+
+TABLE_DDL = {
+    "ann_forecast": """(ts_code VARCHAR, ann_date VARCHAR, end_date VARCHAR,
+        ftype VARCHAR, is_correction BOOLEAN, title VARCHAR, pdf VARCHAR,
+        fetched_at VARCHAR)""",
+    "ann_express": """(ts_code VARCHAR, ann_date VARCHAR, end_date VARCHAR,
+        is_correction BOOLEAN, title VARCHAR, pdf VARCHAR, fetched_at VARCHAR)""",
+    "ann_disclosure": """(ts_code VARCHAR, ann_date VARCHAR, end_date VARCHAR,
+        report_type VARCHAR, title VARCHAR, pdf VARCHAR, fetched_at VARCHAR)""",
+}
+
+
+def merge(con, table, df, ws, we):
+    if df is None or df.empty:
+        log(f"  {table}: 窗口 {ws}~{we} 无事件")
+        return 0
+    con.register("ann_df", df)
+    con.execute("BEGIN")
+    con.execute(f"DELETE FROM {table} WHERE ann_date BETWEEN ? AND ?", [ws, we])
+    con.execute(f"INSERT INTO {table} SELECT * FROM ann_df")
+    con.execute("COMMIT")
+    con.unregister("ann_df")
+    log(f"  {table}: {ws}~{we} 写入 {len(df)} 事件")
+    return len(df)
+
+
+def run_window(con, ws, we, verify=False):
+    counts = {}
+    for kw, table in KEYWORDS.items():
+        rows = fetch_keyword(kw, ws, we)
+        df = build_df(kw, rows)
+        if verify and table in ("ann_forecast", "ann_express"):
+            # 质量门:对照冻结基线的公告日覆盖
+            base_table = "tsh_forecast" if table == "ann_forecast" else "tsh_express"
+            con.register("chk_df", df)
+            hit = con.execute(f"""
+                SELECT COUNT(*) FROM chk_df c
+                WHERE EXISTS (SELECT 1 FROM {base_table} t
+                              WHERE t.ts_code=c.ts_code AND t.ann_date=c.ann_date)""").fetchone()[0]
+            con.unregister("chk_df")
+            log(f"  [验证] {kw}: 事件 {len(df)},命中基线公告日 {hit} ({hit/max(len(df),1):.0%})")
+        counts[table] = counts.get(table, 0) + merge(con, table, df, ws, we)
+    return counts
+
+
+def load_state():
+    if os.path.exists(STATE):
+        return json.load(open(STATE, encoding="utf-8"))
+    return {}
+
+
+def save_state(st):
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    tmp = STATE + ".tmp"
+    json.dump(st, open(tmp, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    os.replace(tmp, STATE)
+
+
+def main():
+    import duckdb
+    con = duckdb.connect(FDB)
+    for t, ddl in TABLE_DDL.items():
+        con.execute(f"CREATE TABLE IF NOT EXISTS {t} {ddl}")
+
+    ws = sys.argv[sys.argv.index("--起") + 1] if "--起" in sys.argv else None
+    we = sys.argv[sys.argv.index("--止") + 1] if "--止" in sys.argv else None
+    verify = "--验证" in sys.argv
+    if ws is None:
+        st = load_state()
+        last = st.get("last_success", BASELINE_DATE)
+        ws = time.strftime("%Y%m%d", time.localtime(
+            time.mktime(time.strptime(last, "%Y%m%d")) - 1 * 86400))
+    we = we or time.strftime("%Y%m%d")
+    log(f"公告流窗口 {ws}~{we}" + ("(验证模式,对照基线)" if verify else ""))
+
+    counts = run_window(con, ws, we, verify)
+
+    if not verify:                     # 验证模式不推进状态,避免污染日更窗口
+        st = load_state()
+        st["last_success"] = max(st.get("last_success", BASELINE_DATE), we)
+        st.setdefault("history", []).append(
+            {"run": time.strftime("%Y-%m-%d %H:%M"), "window": [ws, we],
+             "events": counts})
+        save_state(st)
+    for t in TABLE_DDL:
+        n = con.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+        log(f"{t} 现状 {n:,} 行")
+    con.close()
+    log("公告流完成")
+
+
+if __name__ == "__main__":
+    main()

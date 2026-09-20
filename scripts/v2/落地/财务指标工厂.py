@@ -110,6 +110,7 @@ FIELD_SQL = {
     "ocfps":                "fina_indicator_ocfps",
     "cfps":                 "cashflow_n_incr_cash_cash_equ / NULLIF(balancesheet_total_share,0)",
     "bps":                  "balancesheet_total_hldr_eqy_exc_min_int / NULLIF(balancesheet_total_share,0)",
+    "eps":                  "income_basic_eps",
     "q_eps":                f"(income_n_income_attr_p - {CO('n_income_attr_p_pq')}) / NULLIF(balancesheet_total_share,0)",
     # ── 周转(原值) ──
     "assets_turn":          "income_revenue / NULLIF((balancesheet_total_assets + total_assets_bop)/2, 0)",
