@@ -23,3 +23,11 @@ desktop.ini
 
 # ---- 安装器等二进制 ----
 *.exe
+
+# ---- 公告 PDF 数据目录与工具状态 ----
+ann_pdf/
+.workbuddy/
+
+# ---- 过程二进制(gpcw 期文件样本) ----
+*.zip
+*.dat
