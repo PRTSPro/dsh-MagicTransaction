@@ -246,10 +246,14 @@ md_tools.exe query-ind --freq day --start 20240101 --end 20260918 --out r.duckdb
 %PY% F:\A-data\scripts\v2\落地\公告PDF归档.py            # 公告原文 PDF 归档 → ann_pdf\（限速 1.5s/个，深度解析源料层）
 %PY% F:\A-data\scripts\v2\落地\公告PDF归档.py --清理 --止 20260930   # 季度更替时清理上季 PDF（索引永久保留）
 
-# ⑩ 分钟数据免费增量（沪深在市标的；北交所与 amount 为已知缺口，见开发计划表第五章）
+# ⑩ 分钟数据免费增量 + 全链路日更（沪深在市；北交所与 amount 为已知缺口，见开发计划表第五章）
+#    日更顺序（已挂工作日 16:35 自动化，八步串行）：分钟腾讯日更 → 通道巡检 → 因子(tushare --日期,代理到期降级 xdxr 延续)
+#    → build-biz --date → 派生频率落地(对账) → build-ind day/30min → 财务域四步 → 财务质检
+#    ⚠️ 复权因子落地.py 参数是「--日期」（传成 --date 不识别会误触全量逐只拉取，踩过）
 %PY% F:\A-data\scripts\v2\落地\分钟腾讯日更.py       # 腾讯 m1 日更：缺失日自动回补（800 根≈3.3 日深度，幂等）
 %PY% F:\A-data\scripts\v2\落地\分钟腾讯日更.py --验证 20260916   # 重拉指定日与已入库切片逐值比对
 %PY% F:\A-data\scripts\v2\落地\复权因子xdxr.py --校准  # 因子公式校准（vs tushare 基线 96.6%@1e-3，分红源差 3.4% 已知）
+%PY% F:\A-data\scripts\v2\落地\复权因子xdxr.py             # 延续模式：基线末值起累乘新除权事件（接缝连续由构造保证）
 %PY% F:\A-data\scripts\v2\质检\通道巡检.py           # 四通道探活（腾讯/东财/tdx bars/xdxr）→ _state\分钟\通道健康.json
 #    ⚠️ 腾讯请求必须 trust_env=False；深度 800 根容忍漏拉 3 天；vol 手×100=股；无 amount(估算 vol×close)
 #    ⚠️ xdxr 公式 96.6% 命中（分红数值源差），自动延续被校准门拒绝，10 月起作降级源用前先复核
