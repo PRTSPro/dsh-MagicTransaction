@@ -1,0 +1,128 @@
+# -*- coding: utf-8 -*-
+"""
+⑬ 落地_公告PDF归档(巨潮静态服务器 → F:\A-data\ann_pdf\)
+========================================================
+深度解析攻坚项目(审计意见/主营构成/预告数值区间)的源料层。
+从 ann_* 表读取公告 PDF 路径,归档原文 + 索引表 ann_pdf_files。
+
+存储:ann_pdf\<ann_date>\<ann_id>.PDF(原子写;ann_id 取 adjunctUrl 文件名数字)
+索引:ann_pdf_files(ann_id, ts_code, ann_date, kind, title, url, path,
+                    size_bytes, sha256, fetched_at);url 唯一,已存在自动跳过
+
+用法:
+    python 公告PDF归档.py                # 增量:归档 ann_* 中未下载的 PDF(默认 50 个/批)
+    python 公告PDF归档.py --limit 200   # 提高批量
+    python 公告PDF归档.py --补漏        # 只重试 failed 的
+⚠️ 限速 1.5 秒/个(巨潮低风险但不失礼);年报全文单文件可达数 MB
+"""
+import os, sys, time, hashlib
+from pathlib import Path
+
+import requests
+
+FDB = r"F:\A-data\financial.duckdb"
+PDF_DIR = Path(r"F:\A-data\ann_pdf")
+BASE = "http://static.cninfo.com.cn/"
+S = requests.Session()
+S.headers.update({"User-Agent": "Mozilla/5.0", "Referer": "http://www.cninfo.com.cn/"})
+_last = [0.0]
+
+
+def throttle():
+    wait = 1.5 - (time.time() - _last[0])
+    if wait > 0:
+        time.sleep(wait)
+
+
+def log(msg):
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+DDL = """
+CREATE TABLE IF NOT EXISTS ann_pdf_files(
+    ann_id VARCHAR PRIMARY KEY, ts_code VARCHAR, ann_date VARCHAR, kind VARCHAR,
+    title VARCHAR, url VARCHAR, path VARCHAR, size_bytes BIGINT, sha256 VARCHAR,
+    status VARCHAR, fetched_at VARCHAR)"""
+
+
+def fetch_batch(con, limit, only_failed=False):
+    """取待归档清单:ann_* 表中 url 尚未成功归档的行(增量=从未尝试;补漏=曾失败)"""
+    cond = "p.status = 'failed'" if only_failed else "p.ann_id IS NULL"
+    return con.execute(f"""
+        SELECT a.ann_id, a.ts_code, a.ann_date, a.kind, a.title, a.url
+        FROM (
+            SELECT regexp_extract(pdf, '([0-9]+)\\.PDF$', 1) AS ann_id,
+                   ts_code, ann_date, 'forecast' AS kind, title,
+                   pdf AS url
+            FROM ann_forecast
+            UNION ALL
+            SELECT regexp_extract(pdf, '([0-9]+)\\.PDF$', 1), ts_code, ann_date,
+                   'express', title, pdf FROM ann_express
+            UNION ALL
+            SELECT regexp_extract(pdf, '([0-9]+)\\.PDF$', 1), ts_code, ann_date,
+                   'disclosure', title, pdf FROM ann_disclosure
+        ) a
+        LEFT JOIN ann_pdf_files p ON a.ann_id = p.ann_id
+        WHERE a.ann_id != '' AND {cond}
+        LIMIT ?""", [limit]).fetchall()
+
+
+def archive_one(rec):
+    ann_id, ts_code, ann_date, kind, title, url = rec
+    out = PDF_DIR / ann_date / f"{ann_id}.PDF"
+    if out.exists() and out.stat().st_size > 0:
+        return ("exists", out, out.stat().st_size)
+    throttle()
+    try:
+        r = S.get(BASE + url, timeout=120)
+        r.raise_for_status()
+        content = r.content
+        if len(content) < 512 or not content[:4] == b"%PDF":
+            return ("bad", out, len(content))
+        out.parent.mkdir(parents=True, exist_ok=True)
+        tmp = Path(str(out) + ".tmp")
+        tmp.write_bytes(content)
+        os.replace(tmp, out)
+        return ("ok", out, len(content))
+    except Exception as e:
+        log(f"  下载失败 {ann_id}: {str(e)[:80]}")
+        return ("failed", out, 0)
+
+
+def main():
+    limit = 50
+    if "--limit" in sys.argv:
+        limit = int(sys.argv[sys.argv.index("--limit") + 1])
+    only_failed = "--补漏" in sys.argv
+
+    import duckdb
+    con = duckdb.connect(FDB)
+    con.execute(DDL)
+    batch = fetch_batch(con, limit, only_failed)
+    log(f"待归档 {len(batch)} 个(限速 1.5s/个,预计 {len(batch)*2/60:.0f} 分钟)")
+    ok = fail = skip = 0
+    for rec in batch:
+        ann_id, ts_code, ann_date, kind, title, url = rec
+        st, path, size = archive_one(rec)
+        sha = hashlib.sha256(path.read_bytes()).hexdigest() if st in ("ok", "exists") else ""
+        full = str(path)
+        con.execute("""
+            INSERT OR REPLACE INTO ann_pdf_files VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            (ann_id, ts_code, ann_date, kind, title[:200], url, full,
+             size, sha, "ok" if st in ("ok", "exists") else "failed",
+             time.strftime("%Y-%m-%d %H:%M:%S")))
+        if st == "failed":
+            fail += 1
+        elif st == "exists":
+            skip += 1
+        else:
+            ok += 1
+    n, total = con.execute("""SELECT COUNT(*), SUM(size_bytes) FROM ann_pdf_files
+                              WHERE status='ok'""").fetchone()
+    log(f"本批:成功 {ok} / 已存在 {skip} / 失败 {fail}")
+    log(f"归档库现状:{n:,} 个 PDF,共 {(total or 0)/1024**2:.1f} MB")
+    con.close()
+
+
+if __name__ == "__main__":
+    main()

@@ -55,6 +55,8 @@ def log(msg):
 
 
 def suffix(code: str) -> str:
+    if code.startswith("92"):
+        return "BJ"                     # 北交所新段 920xxx(先于 SH 9 开头判断)
     return "SH" if code.startswith(("6", "9")) else \
            ("BJ" if code.startswith(("4", "8")) else "SZ")
 
@@ -107,6 +109,8 @@ def fetch_keyword(kw: str, ws: str, we: str):
             title = clean_title(a.get("announcementTitle"))
             if not code or not title or NOISE.search(title):
                 continue
+            if len(code) != 6 or not code.isdigit():
+                continue                     # 只收 A 股(6 位);巨潮混有港股 5 位码
             rows.append({
                 "sec_code": code, "ts_code": f"{code}.{suffix(code)}",
                 "ann_date": ts_to_date(a.get("announcementTime")),

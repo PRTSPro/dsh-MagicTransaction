@@ -70,7 +70,8 @@ Parquet 落地 + DuckDB 视图入口。本目录（`F:\A-data`）自包含：数
 | 查询入口（v1） | `F:\A-data\minute.duckdb`（视图 `minute_1/5/15/30/60` + `basic_stock`/`trade_calendar`/`pull_plan`）|
 | 查询入口（v2 业务层） | `F:\A-data\minute_v2.duckdb`（表 `minute_1_adj` 后复权1min / `minute_5_adj`·`minute_15_adj`·`minute_30_adj`·`day_adj` 派生频率 / `import_log` / `stock_universe` / `factor_gap`；视图 `raw_1min`、`raw_adj_factor`、`week_adj` 周K + 财务九表同名视图）|
 | 指标库（v2） | `F:\A-data\indicators.duckdb`（表 `ind_day`/`ind_30min`/`ind_15min`/`ind_5min`/`ind_1min` + `ind_log`；由 `md_tools build-ind` 生成，时间列与业务库同名同义，指标列 MACD/KDJ/RSI/ATR）|
-| 财务库（v2） | `F:\A-data\financial.duckdb`（`tsh_*`=tushare 九表冻结基线约 311 万行 / `src_gpcw`=通达信期文件列位原始层 c001.. / `dic_gpcw_item`=科目映射字典 / `v_gpcw_core`=核心科目视图 151 列 / `v_ind_base`=指标基座(含同期对齐列) / `ind_calc`=自产派生指标表 38 个(roe/yoy/周转/单季等，公式注册 `dic_ind_formula`) / `fin_import_log`=导入记账；由 `scripts\v2\落地\财务免费源日更.py`+`财务指标工厂.py` 维护，代理 2026-09 到期后为财务主力库）|
+| 财务库（v2） | `F:\A-data\financial.duckdb`（`tsh_*`=tushare 九表冻结基线约 311 万行 / `src_gpcw`=通达信期文件列位原始层 c001.. / `dic_gpcw_item`=科目映射字典 / `v_gpcw_core`=核心科目视图 151 列 / `v_ind_base`=指标基座(含同期对齐列) / `ind_calc`=自产派生指标表 39 个(roe/yoy/周转/单季等，公式注册 `dic_ind_formula`) / `ann_*`=公告事件(预告/快报/定期报告) / `ann_pdf_files`=公告 PDF 索引 / `fin_import_log`=导入记账；由 `scripts\v2\落地\财务免费源日更.py`+`财务指标工厂.py`+`财务公告流.py` 维护，代理 2026-09 到期后为财务主力库）|
+| 公告 PDF | `F:\A-data\ann_pdf\<日期>\<id>.PDF`（巨潮公告原文归档，深度解析攻坚的源料层；索引在 financial.duckdb 的 `ann_pdf_files`）|
 | 运行状态 | `F:\A-data\_state\`（`progress.json`=已完成, `failed.json`=失败及原因, `run*.log`=日志, `质检\`=质检与性能产物）|
 | 元数据 | `F:\A-data\元数据\`（交易日历 / 全量标的_含退市 / 拉取计划 / **标的可用性 / 缺因子清单**；`_备份\`=改前备份）|
 | 脚本（v1） | `F:\A-data\scripts\{拉取,聚合,校验,监控}\` |
@@ -240,7 +241,10 @@ md_tools.exe query-ind --freq day --start 20240101 --end 20260918 --out r.duckdb
 %PY% F:\A-data\scripts\v2\落地\财务免费源日更.py          # 日更：1 次 TCP 拿全清单 hash，只导有变化的期文件（含老期更正）
 %PY% F:\A-data\scripts\v2\落地\财务免费源日更.py --回填   # 全量回填 147 期（1988~最新，幂等，断点续跑）
 %PY% F:\A-data\scripts\v2\落地\财务免费源日更.py --重建视图  # 按 dic_gpcw_item 重建 v_gpcw_core
-%PY% F:\A-data\scripts\v2\落地\财务指标工厂.py            # gpcw 三大报表 → ind_calc 派生指标表（38 指标，秒级，公式注册在 dic_ind_formula）
+%PY% F:\A-data\scripts\v2\落地\财务指标工厂.py            # gpcw 三大报表 → ind_calc 派生指标表（39 指标，秒级，公式注册在 dic_ind_formula）
+%PY% F:\A-data\scripts\v2\落地\财务公告流.py             # 巨潮公告事件日更（业绩预告/快报/定期报告 → ann_*；验证门 94% 命中基线）
+%PY% F:\A-data\scripts\v2\落地\公告PDF归档.py            # 公告原文 PDF 归档 → ann_pdf\（限速 1.5s/个，深度解析源料层）
+#    ⚠️ 巨潮混有港股 5 位码须过滤；北交所 920 段须先于 9 开头 SH 判断；PDF 归档全年约 40~50 GB
 #    原始层按列位存储（c001..），期文件新增列自动扩表；映射错位改字典后重建视图，永不用重下
 #    ⚠️ columns.py[0]='report_date'，c001=CN[1]（建字典时偏移一位会全表错行，踩过）；
 #    ⚠️ 个别列名错位（"营业利润"列实测装的是单季值），字典 verified=false 的列禁用，用前先锚点校验
