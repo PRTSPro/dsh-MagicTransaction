@@ -15,8 +15,7 @@ from datetime import datetime
 import pandas as pd
 
 DIR = os.path.dirname(os.path.abspath(__file__))
-OUT = os.path.join(DIR, "..", "尾部增量补拉_自检.txt")
-OUT = os.path.abspath(OUT)
+OUT = os.path.abspath(os.path.join(DIR, "..", "..", "_state", "尾部增量补拉_自检.txt"))
 
 L = []
 def w(s=""):

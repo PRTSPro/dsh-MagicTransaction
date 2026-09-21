@@ -14,4 +14,5 @@
 - 技能文件格式：YAML frontmatter（name/description 触发条件）+ 结构化正文 + 内嵌 Python
 - 新增技能放 `skills/<名称>/SKILL.md`；内容必须经过实测，结论标注验证日期
 - 相关沉淀入口：`AGENTS.md`（协作指令）、`docs\开发计划_文本解析与财务系统.md`（任务总账）、
-  `C:\Users/<user>\.zcode\cli\memories\`（跨会话记忆）
+  `docs\决策留档_20260917-18.md`（架构决策与教训）、
+  `工作区\开发收敛盘点_20260921\`（2026-09-21 收敛盘点/执行/备份记录）

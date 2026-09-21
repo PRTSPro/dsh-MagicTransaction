@@ -44,14 +44,22 @@ def duck():
     return con
 
 
+PULLER_MARKS = ("日切片落地", "分钟腾讯日更", "复权因子落地", "复权因子xdxr",
+                "财务数据落地", "财务免费源日更")
+
+
 def pullers_running():
-    """正在运行的 v2 落地拉取任务进程数(含日切片与因子)"""
+    """正在运行的落地拉取任务进程数(日切片/分钟/因子/财务拉取)
+
+    注:曾按旧名 "v2_落地" 匹配,脚本改名后恒为 0(2026-09-21 修复)。
+    """
     import psutil
     n = 0
     for p in psutil.process_iter(["cmdline", "name"]):
         try:
             cl = " ".join(p.info["cmdline"] or [])
-            if "v2_落地" in cl and "python" in (p.info.get("name") or "").lower():
+            if "python" in (p.info.get("name") or "").lower() and any(
+                    m in cl for m in PULLER_MARKS):
                 n += 1
         except Exception:
             pass

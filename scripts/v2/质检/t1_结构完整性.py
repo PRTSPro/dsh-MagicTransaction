@@ -1,8 +1,10 @@
 """T1 结构完整性:事实层文件级体检
 - 1min 全部 parquet footer 可读
-- 月目录 2009-01..2026-08 齐全,每月恰好 data.parquet
-- 当前月目录只允许日文件(YYYY-MM-DD.parquet)
-- adj_factor 年文件 2009..2026 齐全且可读
+- 月目录自 2009-01 起连续齐全(缺失即 FAIL)
+- 形态规则(不依赖归档进度):含 data.parquet 的月目录只准有 data.parquet;
+  无 data.parquet 的月目录只准有日文件(YYYY-MM-DD.parquet)
+- adj_factor 年文件 2009..最新数据年 齐全且可读
+(2026-09-21 去硬编码:原先写死 2009-01..2026-08 / 2009..2026,10 月起误判)
 """
 import re
 from _common import V2, ADJ_DIR, scan_parquet_files, out
@@ -34,23 +36,33 @@ def main():
 
     months = sorted(d.name for d in root.iterdir()
                     if d.is_dir() and re.fullmatch(r"\d{4}-\d{2}", d.name))
-    expect_hist = month_range(2009, 1, 2026, 8)          # 应为完整月文件
-    missing = [x for x in expect_hist if x not in months]
-    out(f"  历史月目录: 期望 {len(expect_hist)},实有 {len([m for m in months if m in set(expect_hist)])},"
+    day_dates = sorted(p.stem for mo in months for p in (root / mo).glob("*.parquet")
+                       if re.fullmatch(r"\d{4}-\d{2}-\d{2}", p.stem))
+    if day_dates:
+        latest = day_dates[-1]                            # YYYY-MM-DD
+    elif months:
+        latest = months[-1] + "-01"
+    else:
+        latest = "2009-01-01"
+    latest_y, latest_m = int(latest[:4]), int(latest[5:7])
+    expect_months = month_range(2009, 1, latest_y, latest_m)
+    missing = [x for x in expect_months if x not in months]
+    out(f"  月目录: 期望 2009-01~{latest_y}-{latest_m:02d} 共 {len(expect_months)},"
+        f"实有 {len([m for m in months if m in set(expect_months)])},"
         f"缺 {missing[:5]}{'…' if len(missing) > 5 else ''}")
     if missing:
-        fails.append(f"缺历史月目录 {len(missing)} 个")
+        fails.append(f"缺月目录 {len(missing)} 个")
 
-    # 历史月内只准有 data.parquet;当月及以后只准有日文件
+    # 形态规则:有 data.parquet 的月只准有 data.parquet;无 data.parquet 的月只准有日文件
     stray_files, stray_dirs = [], []
     for mo in months:
         dd = root / mo
-        if mo in set(expect_hist):
-            names = {f.name for f in dd.iterdir()}
+        names = {f.name for f in dd.iterdir()}
+        if "data.parquet" in names:
             if names != {"data.parquet"}:
                 stray_files.append((mo, sorted(names)))
         else:
-            bad_names = [f.name for f in dd.iterdir() if not re.fullmatch(r"\d{4}-\d{2}-\d{2}\.parquet", f.name)]
+            bad_names = [n for n in names if not re.fullmatch(r"\d{4}-\d{2}-\d{2}\.parquet", n)]
             if bad_names:
                 stray_files.append((mo, bad_names))
     for f in root.iterdir():
@@ -67,9 +79,9 @@ def main():
 
     # --- adj_factor ---
     years = sorted(p.stem for p in ADJ_DIR.glob("*.parquet")) if ADJ_DIR.exists() else []
-    expect_years = [str(y) for y in range(2009, 2027)]
+    expect_years = [str(y) for y in range(2009, latest_y + 1)]
     miss_y = [y for y in expect_years if y not in years]
-    out(f"  因子年文件: {len(years)}/18,缺 {miss_y}")
+    out(f"  因子年文件: {len(years)}/{len(expect_years)},缺 {miss_y}")
     if miss_y:
         fails.append(f"缺因子年文件 {miss_y}")
     _, adj_bad = scan_parquet_files(ADJ_DIR) if ADJ_DIR.exists() else ([], [])

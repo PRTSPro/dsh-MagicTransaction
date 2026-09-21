@@ -6,7 +6,8 @@
 
 ## 定位
 
-A 股分钟级行情库：**5 频率（1/5/15/30/60min）× 5841 只 × 2009-01-05 ~ 2026-09-16**，
+A 股分钟级行情库：**v1 冻结层（1min × 5841 只 × 2009-01-05 ~ 2026-09-16，派生目录已移回收站待处置）
+＋ v2 活层（后复权 1min、5/15/30min 物化 + 60min 视图，活水至最新交易日）**，
 Parquet 落地 + DuckDB 视图入口。本目录（`F:\A-data`）自包含：数据/脚本/元数据/文档。
 
 ## 硬约束（违反会出错或损坏数据）
@@ -24,7 +25,9 @@ Parquet 落地 + DuckDB 视图入口。本目录（`F:\A-data`）自包含：数
 7. **Python 解释器必须 `D:\CHESHI\.venv\Scripts\python.exe`**（系统 python 无 duckdb/tushare）。
 8. **并发上限 8**（16/24 无收益，32 触发限流）；拉取运行时禁止另开并发测速（连接数硬上限，
    超限表现为快速拒绝而非变慢）。
-9. **改完 1min 数据必须重新聚合**（5/15/30/60min 是派生物，不会自动更新），然后重建视图。
+9. **改完 v2 事实层 1min 数据必须重跑下游**：`build-biz`（复权入库）→ `派生频率落地`
+   （5/15/30min+日K 物化、60min 视图）→ `build-ind`（指标），不会自动更新；
+   v1（`parquet\1min`）已冻结，不再聚合。
 
 ## 技术栈与分层约束（2026-09-19 定稿）
 
@@ -66,12 +69,12 @@ Parquet 落地 + DuckDB 视图入口。本目录（`F:\A-data`）自包含：数
 
 | 内容 | 路径 |
 |:--|:--|
-| 数据（v1 事实层） | `F:\A-data\parquet\{1min,5min,15min,30min,60min}\<ts_code 替换.为_>.parquet` |
+| 数据（v1 事实层，已冻结） | `F:\A-data\parquet\1min\<ts_code 替换.为_>.parquet`（止 2026-09-16；5/15/30/60min 派生目录已移入 F 盘回收站待处置，`minute_5/15/30/60` 四个视图当前不可用）|
 | 数据（v2 事实层） | `F:\A-data\parquet_v2\{1min\<月或日>,adj_factor\<年>,<财务表>\<年>}.parquet`（月分区 + 当月按日；财务九表 income/balancesheet/cashflow/fina_indicator/express/forecast/fina_audit/fina_mainbz/disclosure_date 按报告期年分区，约 311 万行）|
 | 查询入口（v1） | `F:\A-data\minute.duckdb`（视图 `minute_1/5/15/30/60` + `basic_stock`/`trade_calendar`/`pull_plan`）|
-| 查询入口（v2 业务层） | `F:\A-data\minute_v2.duckdb`（表 `minute_1_adj` 后复权1min / `minute_5_adj`·`minute_15_adj`·`minute_30_adj`·`day_adj` 派生频率 / `import_log` / `stock_universe` / `factor_gap`；视图 `raw_1min`、`raw_adj_factor`、`week_adj` 周K + 财务九表同名视图）|
-| 指标库（v2） | `F:\A-data\indicators.duckdb`（表 `ind_day`/`ind_30min`/`ind_15min`/`ind_5min`/`ind_1min` + `ind_log`；由 `md_tools build-ind` 生成，时间列与业务库同名同义，指标列 MACD/KDJ/RSI/ATR）|
-| 财务库（v2） | `F:\A-data\financial.duckdb`（`tsh_*`=tushare 九表冻结基线约 311 万行 / `src_gpcw`=通达信期文件列位原始层 c001.. / `dic_gpcw_item`=科目映射字典 / `v_gpcw_core`=核心科目视图 151 列 / `v_ind_base`=指标基座(含同期对齐列) / `ind_calc`=自产派生指标表 39 个(roe/yoy/周转/单季等，公式注册 `dic_ind_formula`) / `ann_*`=公告事件(预告/快报/定期报告) / `ann_pdf_files`=公告 PDF 索引 / `fin_import_log`=导入记账；由 `scripts\v2\落地\财务免费源日更.py`+`财务指标工厂.py`+`财务公告流.py` 维护，代理 2026-09 到期后为财务主力库）|
+| 查询入口（v2 业务层） | `F:\A-data\minute_v2.duckdb`（表 `minute_1_adj` 后复权1min / `minute_5_adj`·`minute_15_adj`·`minute_30_adj`·`day_adj` 派生频率 / `import_log` / `stock_universe` / `factor_gap`；视图 `raw_1min`、`raw_adj_factor`、`week_adj` 周K、`minute_60_adj` 60min(30min 两桶合成) + 财务九表同名视图）|
+| 指标库（v2） | `F:\A-data\indicators.duckdb`（表 `ind_day`/`ind_30min`（15/5/1min 按需构建）+ `ind_log`；由 `md_tools build-ind` 生成，时间列与业务库同名同义，指标列 MACD/KDJ/RSI/ATR）|
+| 财务库（v2） | `F:\A-data\financial.duckdb`（`tsh_*`=tushare 九表冻结基线约 311 万行 / `src_gpcw`=通达信期文件列位原始层 c001.. / `dic_gpcw_item`=科目映射字典 / `v_gpcw_core`=核心科目视图 155 列(151 科目+4 key 列) / `v_ind_base`=指标基座(含同期对齐列) / `ind_calc`=自产派生指标表 39 个(roe/yoy/周转/单季等，公式注册 `dic_ind_formula`) / `ann_*`=公告事件(预告/快报/定期报告) / `ann_pdf_files`=公告 PDF 索引 / `fin_import_log`=导入记账；由 `scripts\v2\落地\财务免费源日更.py`+`财务指标工厂.py`+`财务公告流.py` 维护，代理 2026-09 到期后为财务主力库）|
 | 公告 PDF | `F:\A-data\ann_pdf\<日期>\<id>.PDF`（巨潮公告原文归档，深度解析攻坚的源料层；索引在 financial.duckdb 的 `ann_pdf_files`）|
 | 运行状态 | `F:\A-data\_state\`（`progress.json`=已完成, `failed.json`=失败及原因, `run*.log`=日志, `质检\`=质检与性能产物）|
 | 元数据 | `F:\A-data\元数据\`（交易日历 / 全量标的_含退市 / 拉取计划 / **标的可用性 / 缺因子清单**；`_备份\`=改前备份）|
@@ -160,7 +163,7 @@ D:\CHESHI\.venv\Scripts\python.exe F:\A-data\scripts\拉取\尾部增量补拉.p
 ```
 - 幂等：按每只自身 footer 上限决定补什么；拉取终点自动封顶到退市日
 - ⚠️ 跑早了（tushare 当日数据未发布）会漏当日 → **事后重跑一次即补上**
-- 跑完跑 `scripts\校验\完整性校验_断电中断.py` 抽检
+- 跑完跑 `scripts\校验\59_停电后完整性校验.py` 抽检
 
 ### 补拉指定标的
 ```bash
@@ -169,7 +172,7 @@ D:\CHESHI\.venv\Scripts\python.exe F:\A-data\scripts\拉取\pull_1min_v2_段级�
 ```
 
 ### 数据对齐到统一截止日
-改 `scripts\校验\对齐截止日_裁剪.py` 里的 `CUTOFF` 后运行（幂等，可重复跑）。
+改 `scripts\校验\66_对齐截止日.py` 里的 `CUTOFF` 后运行（幂等，可重复跑；仅供 v1 冻结层收尾用）。
 
 ### 1min 变更后重建派生数据
 ```bash
@@ -199,12 +202,18 @@ set PY=F:\A-data\.venv\Scripts\python.exe
 
 # ③ 复权入库（业务层，Rust 引擎；import_log 幂等，重复跑自动跳过）
 F:\A-data\scripts\md_tools\target\release\md_tools.exe build-biz --date 20260918
+F:\A-data\scripts\md_tools\target\release\md_tools.exe build-biz --date 20260918 --force  # 重拉已入库日的重导(先删该日旧数据)
 F:\A-data\scripts\md_tools\target\release\md_tools.exe build-biz --full   # 全量 32 分钟，逐月提交可续跑
 #    改了 Rust 源码后：%PY% F:\A-data\scripts\md_tools\build.py build --release（增量实测 ~11 秒）
 
-# ③b 派生频率（5/15/30min + 日K 物化表 + week_adj 周K视图；无参数=对账自动补缺，幂等可续跑）
-%PY% F:\A-data\scripts\v2\落地\派生频率落地.py            # 日更秒级；首跑全量约 10 分钟
+# ③b 派生频率（5/15/30min + 日K 物化表 + week_adj 周K视图 + minute_60_adj 60min视图；无参数=对账自动补缺，幂等可续跑）
+%PY% F:\A-data\scripts\v2\落地\派生频率落地.py            # 日更秒级；首跑全量约 20~40 分钟
 %PY% F:\A-data\scripts\v2\落地\派生频率落地.py --date 20260918 --force   # 单日重算(修复用)
+
+# ③c 月归档（M2：日切片 → 月文件；先写月文件、校验行数/量/区间、再删日文件）
+F:\A-data\scripts\md_tools\target\release\md_tools.exe archive-month --ym 202609 --dry-run
+F:\A-data\scripts\md_tools\target\release\md_tools.exe archive-month --ym 202609
+#    次月首个交易日执行一次（当月被拒：日更仍在写）；例：2026-10 首个交易日归档 2026-09
 
 # ⑥ 指标计算（Rust 引擎 build-ind；MACD(12,26,9)/KDJ(9,3,3)/RSI(6,12,24)/ATR(14)，幂等）
 md_tools.exe build-ind --freq day --date 20260919         # 日更（秒级，900 根预热接力）
@@ -223,7 +232,7 @@ md_tools.exe query-ind --freq day --start 20240101 --end 20260918 --out r.duckdb
 
 # ④ 质检与健康检查（改完数据必跑）
 %PY% F:\A-data\scripts\v2\质检\run_all.py      # T1~T6 全套，约 80 秒
-%PY% F:\A-data\scripts\v2\质检\健康检查.py      # 3 秒；状态写 _state\质检\v2_health.json
+%PY% F:\A-data\scripts\v2\质检\健康检查.py      # 3 秒；状态写 _state\v2_health.json
 %PY% F:\A-data\scripts\v2\质检\性能验收.py      # 业务层 vs 事实层 × 6 类查询矩阵
 
 # ⑤ 元数据变更后同步到业务库（stock_universe / factor_gap）
@@ -240,15 +249,16 @@ md_tools.exe query-ind --freq day --start 20240101 --end 20260918 --out r.duckdb
 
 # ⑨ 财务免费源日更（通达信 gpcw 期文件 → financial.duckdb；代理到期后的财务主力链路，免费 TCP 7709 不限频）
 %PY% F:\A-data\scripts\v2\落地\财务免费源日更.py          # 日更：1 次 TCP 拿全清单 hash，只导有变化的期文件（含老期更正）
-%PY% F:\A-data\scripts\v2\落地\财务免费源日更.py --回填   # 全量回填 147 期（1988~最新，幂等，断点续跑）
+%PY% F:\A-data\scripts\v2\落地\财务免费源日更.py --回填   # 全量回填 120 期（实测可用期数，1990~最新，幂等，断点续跑）
 %PY% F:\A-data\scripts\v2\落地\财务免费源日更.py --重建视图  # 按 dic_gpcw_item 重建 v_gpcw_core
 %PY% F:\A-data\scripts\v2\落地\财务指标工厂.py            # gpcw 三大报表 → ind_calc 派生指标表（39 指标，秒级，公式注册在 dic_ind_formula）
 %PY% F:\A-data\scripts\v2\落地\财务公告流.py             # 巨潮公告事件日更（业绩预告/快报/定期报告 → ann_*；验证门 94% 命中基线）
 %PY% F:\A-data\scripts\v2\落地\公告PDF归档.py            # 公告原文 PDF 归档 → ann_pdf\（限速 1.5s/个，深度解析源料层）
-%PY% F:\A-data\scripts\v2\落地\公告PDF归档.py --清理 --止 20260930   # 季度更替时清理上季 PDF（索引永久保留）
+%PY% F:\A-data\scripts\v2\落地\公告PDF归档.py --清理 --止 20260630   # 季度更替时清理上季 PDF（索引永久保留）
 
 # ⑩ 分钟数据免费增量 + 全链路日更（沪深在市；北交所与 amount 为已知缺口，见开发计划表第五章）
-#    日更顺序（已挂工作日 16:35 自动化，八步串行）：分钟腾讯日更 → 通道巡检 → 因子(tushare --日期,代理到期降级 xdxr 延续)
+#    ⚠️ 本机计划任务中未挂此自动化（2026-09-21 核验 370 个任务无一指向）；当前靠人工按序执行
+#    日更顺序（八步串行）：分钟腾讯日更 → 通道巡检 → 因子(tushare --日期,代理到期降级 xdxr 延续)
 #    → build-biz --date → 派生频率落地(对账) → build-ind day/30min → 财务域四步 → 财务质检
 #    ⚠️ 复权因子落地.py 参数是「--日期」（传成 --date 不识别会误触全量逐只拉取，踩过）
 %PY% F:\A-data\scripts\v2\落地\分钟腾讯日更.py       # 腾讯 m1 日更：缺失日自动回补（800 根≈3.3 日深度，幂等）
@@ -303,18 +313,24 @@ md_tools.exe query-ind --freq day --start 20240101 --end 20260918 --out r.duckdb
 - **tushare 限频窗口是分钟级**（v2 迁移期，2026-09-18）→ 重试退避 1~3s 全部落回
   同一个耗尽的窗口，3 次重试全灭记 FAIL（首轮 1547 只、重拉 307 只）。
   ✅ 修法：全局限速（令牌桶）+ 撞"您请求速度过快"退避 30~45s；已修入
-  `v2_落地_复权因子.py`。同 token 的多个拉取任务并行会互相限频，**永不并行**。
+  `scripts\v2\落地\复权因子落地.py`。同 token 的多个拉取任务并行会互相限频，**永不并行**。
 - **判"源端无数据"必须在无竞争环境下验证**（同日）→ 限频墙上的失败与
   "真没数据"症状难分；000787/000805/301686 三只此前反复 FAIL，
   无竞争下干净返回空 → 确认源端无因子。
 - **tushare 财务接口"默认不显示"字段必须显式传 fields**（2026-09-19）→
-  income/balancesheet/fina_indicator/express 默认仅返回 85/137/99/15 列
+  income/balancesheet/financial_indicator/express 默认仅返回 85/137/99/15 列
   （文档全量 91/157/168/32，缺的含 q_roe/roe_avg/roic_yearly 等常用指标），
   不传 fields 静默缺列；全字段清单内置在 `财务数据落地.py` 的 FIELDS
+- **重拉「已入库」的日切片不会自动进业务层**（2026-09-21 实锤）→ 腾讯补拉救回 9/17 的
+  65 只失败码（事实层 +15,664 行），但 `build-biz` 见 `import_log` 已记账直接跳过，
+  业务层静默落后一天。✅ 修复配方：`build-biz --date YYYYMMDD --force`（先删该日旧数据重导）
+  → `派生频率落地 --date YYYYMMDD --force` → `build-ind --start … --end … --force`；
+  日常自检用 `质检\缺口归因.py`（差额是否对平）
 
 ## 环境与运行
 
-- 解释器：`D:\CHESHI\.venv\Scripts\python.exe`（系统 python 无 duckdb/tushare）
+- 解释器：v1 链路用 `D:\CHESHI\.venv\Scripts\python.exe`；v2 自包含环境
+  `F:\A-data\.venv\Scripts\python.exe`（含 duckdb/pyarrow/pandas/tushare，v2 配方统一用 %PY%）
 - 代理环境变量 `HTTP_PROXY/HTTPS_PROXY` 本机不可用 → 脚本已内置清空，勿在外部设置
 - 全部脚本使用 `F:\A-data` 内的**绝对路径**，可在任意工作目录运行
 - 完整建设过程存档：`D:\CHESHI\工作区\分钟库建设\`（探针/排查/16 份进度汇报，只读历史）

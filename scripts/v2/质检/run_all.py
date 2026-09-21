@@ -1,7 +1,7 @@
-"""v2 质检汇总:顺序执行 T1~T5,汇总 PASS/WARN/FAIL/SKIP
+"""v2 质检汇总:顺序执行 T1~T6,汇总 PASS/WARN/FAIL/SKIP
 用法:
     F:/A-data/.venv/Scripts/python.exe run_all.py
-结果打印 + 归档到 质检结果\run_all_<时间戳>.txt
+结果打印 + 归档到 _state\质检\run_all_<时间戳>.txt
 任一 FAIL 时退出码 1。
 """
 import io

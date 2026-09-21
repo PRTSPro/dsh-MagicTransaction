@@ -6,10 +6,11 @@ T3 · 落地_复权因子
 (年文件,合并去重 + 原子写;全局限速 + 分钟级限频退避)
 
 用法:
-    python v2_落地_复权因子.py --limit 20     # 试跑
-    python v2_落地_复权因子.py                # 全量(5841 只,8 并发约 40 分钟)
-    python v2_落地_复权因子.py --补漏         # 只拉因子表里缺的标的
-    python v2_落地_复权因子.py --日期 20260918 # 按日增量:1 请求拉全市场当日
+    python 复权因子落地.py --limit 20     # 试跑
+    python 复权因子落地.py                # 全量(5841 只,8 并发约 40 分钟)
+    python 复权因子落地.py --补漏         # 只拉因子表里缺的标的
+    python 复权因子落地.py --日期 20260918 # 按日增量:1 请求拉全市场当日
+                                           # ⚠ 参数名是 --日期,传 --date 会误触全量
 """
 import os, sys, time, random, threading
 from concurrent.futures import ThreadPoolExecutor, as_completed

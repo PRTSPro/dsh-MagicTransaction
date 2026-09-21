@@ -8,8 +8,11 @@ T3b · 落地_派生频率
 产出:
     minute_5_adj / minute_15_adj / minute_30_adj   同构 minute_1_adj
     day_adj                                        日K(trade_date DATE)
+    minute_60_adj                                  60min视图(由 minute_30_adj 两桶合成,
+                                                   桶结束时刻:10:30/11:30/14:00/15:00)
     week_adj                                       周K视图(day_adj 按 ISO 周现算)
     import_log                                     复用,freq='5min'/'15min'/'30min'/'1day'
+                                                   (60min 为视图,不记账不物化)
 
 分桶规则(与 v1 聚合及 tushare 原生多分钟线口径一致):
     原始 1min 根的时间戳 = 该根覆盖区间的结束时刻(09:35 根覆盖 09:34~09:35),
@@ -139,6 +142,24 @@ def ensure_objects(con):
                CAST(sum(vol) AS BIGINT) AS vol, sum(amount) AS amount
           FROM day_adj
          GROUP BY ts_code, date_trunc('week', trade_date)""")
+    # 60min 视图:minute_30_adj 两桶合成(30min 标签=桶结束时刻)
+    # 10:00+10:30→10:30 / 11:00+11:30→11:30 / 13:30+14:00→14:00 / 14:30+15:00→15:00
+    con.execute("""
+        CREATE OR REPLACE VIEW minute_60_adj AS
+        WITH x AS (
+            SELECT *,
+                   CASE WHEN hour(trade_time) * 60 + minute(trade_time) <= 630 THEN 630
+                        WHEN hour(trade_time) * 60 + minute(trade_time) <= 690 THEN 690
+                        WHEN hour(trade_time) * 60 + minute(trade_time) <= 840 THEN 840
+                        ELSE 900 END AS bl
+              FROM minute_30_adj)
+        SELECT ts_code,
+               CAST(trade_time AS DATE) + make_time(bl // 60, bl % 60, 0) AS trade_time,
+               arg_min(open, trade_time) AS open, max(high) AS high,
+               min(low) AS low, arg_max(close, trade_time) AS close,
+               CAST(sum(vol) AS BIGINT) AS vol, sum(amount) AS amount
+          FROM x
+         GROUP BY ts_code, 2""")
 
 
 def main():

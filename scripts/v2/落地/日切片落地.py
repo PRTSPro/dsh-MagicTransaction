@@ -9,10 +9,12 @@ T1 · 落地_日切片
 判断缺失也从 footer 上限改为「日文件存在性 + 月文件覆盖」。
 
 用法:
-    python v2_落地_日切片.py --dry-run      # 预览缺失日
-    python v2_落地_日切片.py                # 正式落地
-    python v2_落地_日切片.py --回溯天数 1   # 重拉最后 1 个交易日(合并去重)
-    python v2_落地_日切片.py --limit 50     # 试跑(只拉前 50 只)
+    python 日切片落地.py --dry-run      # 预览缺失日
+    python 日切片落地.py                # 正式落地
+    python 日切片落地.py --回溯天数 1   # 重拉最后 1 个交易日(合并去重)
+    python 日切片落地.py --limit 50     # 试跑(只拉前 50 只)
+注:重拉「已入库(import_log)」的日切片后,业务层不会自动跟上——
+   需删除该日 minute_1_adj + import_log 记录再 build-biz --date(见 AGENTS 已知陷阱)。
 """
 import os, sys, time, threading, argparse
 from datetime import datetime

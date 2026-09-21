@@ -2,9 +2,12 @@
 """数据清洗(全做版)
 1) 备份元数据 → 修正 5 只假上市日(19700101)
 2) 生成 元数据/标的可用性.csv(5,904 只:是否有数据/数据区间/是否有因子/无数据原因)
-3) 生成 元数据/缺因子清单.csv(27 只退市股缺口明细)
+3) 生成 元数据/缺因子清单.csv(退市股等缺口明细)
 4) 写入业务库:stock_universe 表 + factor_gap 表
 事实层数据一律不动。
+
+口径(2026-09-21 统一):数据区间/行数一律以 **v2 事实层**(parquet_v2\\1min)为准;
+原实现读 v1 按标的文件 footer,曾与 v2 口径产物混存(9/17 vs 9/16),且 v1 已冻结。
 """
 import shutil
 import time
@@ -12,11 +15,10 @@ from pathlib import Path
 
 import duckdb
 import pandas as pd
-import pyarrow.parquet as pq
 
 META_DIR = Path(r"F:\A-data\元数据")
 META = META_DIR / "全量标的_含退市.csv"
-V1 = Path(r"F:\A-data\parquet\1min")
+V2_RAW = "F:/A-data/parquet_v2/1min/**/*.parquet"
 DB = r"F:/A-data/minute_v2.duckdb"
 t0 = time.time()
 
@@ -34,24 +36,21 @@ log(f"备份: {bak.name}")
 
 meta = pd.read_csv(META, dtype=str).fillna("")
 
-# ---------- 2) 每标的真实数据区间(读 v1 按标的文件的 parquet 元数据,不扫数据) ----------
-log("读取 5,841 个标的文件的行数与时间区间…")
-inv = []
-for f in V1.glob("?????????.parquet"):
-    try:
-        md = pq.ParquetFile(f).metadata
-        n = md.num_rows
-        mn = mx = None
-        for gi in range(md.num_row_groups):
-            st = md.row_group(gi).column(1).statistics   # 第 2 列 = trade_time
-            if st is not None and st.has_min_max:
-                mn = st.min if mn is None else min(mn, st.min)
-                mx = st.max if mx is None else max(mx, st.max)
-        inv.append((f.stem.replace("_", "."), n,
-                    str(mn)[:10] if mn else "", str(mx)[:10] if mx else ""))
-    except Exception as e:
-        inv.append((f.stem.replace("_", "."), -1, "", ""))
-data = pd.DataFrame(inv, columns=["ts_code", "rows", "data_first", "data_last"])
+# ---------- 2) 每标的真实数据区间(聚合 v2 事实层,全历史扫) ----------
+log("聚合 v2 事实层每标的数据区间(全历史,约 1~2 分钟)…")
+con = duckdb.connect()
+con.execute("SET threads=6")
+con.execute("SET memory_limit='20GB'")
+con.execute("SET preserve_insertion_order=false")
+data = con.execute(f"""
+    SELECT ts_code,
+           COUNT(*) AS rows,
+           CAST(MIN(trade_time) AS DATE) AS data_first,
+           CAST(MAX(trade_time) AS DATE) AS data_last
+      FROM read_parquet('{V2_RAW}')
+     GROUP BY 1""").fetchdf()
+data["data_first"] = data["data_first"].astype(str)
+data["data_last"] = data["data_last"].astype(str)
 log(f"  完成:{len(data):,} 只,总行数 {data['rows'].sum():,}")
 
 # ---------- 3) 修正 5 只假上市日 ----------
@@ -72,10 +71,7 @@ log(f"已写回 {META.name}")
 u = meta.merge(data, on="ts_code", how="left")
 u["rows"] = u["rows"].fillna(0).astype("int64")
 u["has_data"] = u["rows"] > 0
-u["has_factor"] = u["ts_code"].isin(
-    pd.read_parquet(r"F:\A-data\parquet_v2\adj_factor\2025.parquet", columns=["ts_code"])
-    ["ts_code"].unique().tolist()) if False else False
-# 因子覆盖:直接从因子 parquet 取全集(18 个年文件)
+# 因子覆盖:直接从因子 parquet 取全集
 fac_codes = set()
 for f in Path(r"F:\A-data\parquet_v2\adj_factor").glob("*.parquet"):
     fac_codes.update(pd.read_parquet(f, columns=["ts_code"])["ts_code"].unique().tolist())
@@ -104,10 +100,6 @@ log(f"  无数据 {len(u[~u['has_data']])} 只;无因子(有数据) "
     f"{len(u[u['has_data'] & ~u['has_factor']])} 只")
 
 # ---------- 5) 缺因子清单 ----------
-con = duckdb.connect()
-con.execute("SET threads=6")
-con.execute("SET memory_limit='20GB'")
-con.execute("SET preserve_insertion_order=false")
 log("统计缺因子明细(约 1 分钟)…")
 gap = con.execute("""
     WITH fac AS (SELECT DISTINCT ts_code,
@@ -127,6 +119,8 @@ log(f"缺因子清单.csv: {len(gap)} 只 / {gap['gap_rows'].sum():,} 行")
 # ---------- 6) 写入业务库 ----------
 u_path = (META_DIR / "标的可用性.csv").as_posix()
 g_path = (META_DIR / "缺因子清单.csv").as_posix()
+con.close()
+con = duckdb.connect(DB)            # 显式连业务库(此前误连内存库)
 con.execute(f"""CREATE OR REPLACE TABLE stock_universe AS
                 SELECT * FROM read_csv_auto('{u_path}')""")
 con.execute(f"""CREATE OR REPLACE TABLE factor_gap AS

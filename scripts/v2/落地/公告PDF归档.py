@@ -17,7 +17,7 @@ r"""
     python 公告PDF归档.py                # 增量:归档 ann_* 中未下载的 PDF(默认 50 个/批)
     python 公告PDF归档.py --limit 200   # 提高批量
     python 公告PDF归档.py --补漏        # 只重试 failed 的
-    python 公告PDF归档.py --清理 --止 20260930   # 删除 ann_date ≤ 上季末的文件(索引保留)
+    python 公告PDF归档.py --清理 --止 20260630   # 删除 ann_date ≤ 上季末的文件(索引保留)
 ⚠️ 限速 1.5 秒/个(巨潮低风险但不失礼);年报全文单文件可达数 MB
 """
 import os, sys, time, hashlib

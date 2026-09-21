@@ -413,6 +413,7 @@ fn cmd_build_biz(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut fac = String::from("F:/A-data/parquet_v2/adj_factor/*.parquet");
     let mut full = false;
     let mut date = String::new();
+    let mut force = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -421,11 +422,15 @@ fn cmd_build_biz(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "--fac" => { i += 1; fac = args.get(i).cloned().unwrap_or(fac); }
             "--full" => full = true,
             "--date" => { i += 1; date = args.get(i).cloned().unwrap_or_default(); }
+            "--force" => force = true,
             _ => {}
         }
         i += 1;
     }
-    out(&format!("[build-biz] db={db} full={full} date={date}"));
+    if force && (full || date.is_empty()) {
+        return Err("--force 仅配合 --date 使用(重拉已入库日的重导)".into());
+    }
+    out(&format!("[build-biz] db={db} full={full} date={date} force={force}"));
 
     let conn = Connection::open(&db)?;
     conn.execute("SET threads=6", [])?;
@@ -524,13 +529,21 @@ fn cmd_build_biz(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         let done: i64 = conn.query_row(
             &format!("SELECT COUNT(*) FROM import_log WHERE freq='1min' AND trade_date=DATE '{}-{}-{}'", y, m, dd),
             [], |r| r.get(0))?;
-        if done > 0 {
-            out(&format!("{} {} 已导入过(import_log),跳过", ts(), date));
+        if done > 0 && !force {
+            out(&format!("{} {} 已导入过(import_log),跳过(--force 可重导)", ts(), date));
             return Ok(());
         }
         let t0 = std::time::Instant::now();
         let src = raw_src(&[slice.clone()]);
         conn.execute("BEGIN TRANSACTION", [])?;
+        if force && done > 0 {
+            conn.execute(
+                &format!("DELETE FROM minute_1_adj WHERE trade_time >= DATE '{}-{}-{}' \
+                          AND trade_time < DATE '{}-{}-{}' + INTERVAL 1 DAY", y, m, dd, y, m, dd), [])?;
+            conn.execute(
+                &format!("DELETE FROM import_log WHERE freq='1min' AND trade_date=DATE '{}-{}-{}'", y, m, dd), [])?;
+            out(&format!("{} [force] {} 已删旧数据后重导", ts(), date));
+        }
         let n: i64 = conn.query_row(
             &format!("SELECT COUNT(*) FROM ({})", select_sql(&src)), [], |r| r.get(0))?;
         conn.execute(
@@ -545,6 +558,107 @@ fn cmd_build_biz(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// M2 月归档:日切片 → 月文件(先写月文件、校验行数/量/区间、再删日文件)
+/// 参数:--ym YYYY-MM(必填,拒绝当月) --raw DIR --dry-run
+fn cmd_archive_month(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut raw = String::from("F:/A-data/parquet_v2/1min");
+    let mut ym = String::new();
+    let mut dry = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--raw" => { i += 1; raw = args.get(i).cloned().unwrap_or(raw); }
+            "--ym" => { i += 1; ym = args.get(i).cloned().unwrap_or_default(); }
+            "--dry-run" => dry = true,
+            _ => {}
+        }
+        i += 1;
+    }
+    if ym.len() != 7 || ym.as_bytes()[4] != b'-' {
+        return Err("--ym 须为 YYYY-MM".into());
+    }
+    let dir = Path::new(&raw).join(&ym);
+    if !dir.is_dir() {
+        return Err(format!("月目录不存在: {}", dir.display()).into());
+    }
+    let target = dir.join("data.parquet");
+    if target.exists() {
+        return Err(format!("已存在月文件,无需归档: {}", target.display()).into());
+    }
+    let mut days: Vec<String> = Vec::new();
+    for e in std::fs::read_dir(&dir)? {
+        let p = e?.path();
+        if p.extension().and_then(|x| x.to_str()) != Some("parquet") {
+            continue;
+        }
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
+        let b = stem.as_bytes();
+        if b.len() == 10 && b[4] == b'-' && b[7] == b'-' && stem.starts_with(&ym) {
+            days.push(p.to_string_lossy().replace('\\', "/"));
+        }
+    }
+    days.sort();
+    if days.is_empty() {
+        return Err(format!("{} 无日文件", ym).into());
+    }
+    let conn = Connection::open_in_memory()?;
+    conn.execute("SET threads=6", [])?;
+    conn.execute("SET memory_limit='10GB'", [])?;
+    conn.execute("SET temp_directory='F:/A-data/_tmp'", [])?;
+    let cur: String = conn.query_row("SELECT strftime(now(), '%Y-%m')", [], |r| r.get(0))?;
+    if ym == cur && !dry {
+        return Err(format!("{ym} 是当月,日更仍在写入,拒绝归档(次月首日后再执行)").into());
+    }
+    let list = format!(
+        "[{}]",
+        days.iter().map(|p| format!("'{p}'")).collect::<Vec<_>>().join(",")
+    );
+    let q = "SELECT COUNT(*), COALESCE(SUM(vol),0), CAST(MIN(trade_time) AS VARCHAR), \
+             CAST(MAX(trade_time) AS VARCHAR)";
+    let (n_src, v_src, t0, t1): (i64, f64, String, String) =
+        conn.query_row(&format!("{q} FROM read_parquet({list})"), [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?;
+    out(&format!(
+        "[archive] {}: {} 个日文件 / {} 行 / {} ~ {}",
+        ym, days.len(), n_src, &t0[..10], &t1[..10]
+    ));
+    if dry {
+        out(&format!("[dry-run] 将写出 {} 并删除 {} 个日文件", target.display(), days.len()));
+        return Ok(());
+    }
+    let tmp = format!("{}.tmp", target.to_string_lossy()).replace('\\', "/");
+    let _ = std::fs::remove_file(&tmp);
+    conn.execute(
+        &format!(
+            "COPY (SELECT * FROM read_parquet({list}) ORDER BY ts_code, trade_time) \
+             TO '{tmp}' (FORMAT PARQUET, COMPRESSION SNAPPY)"
+        ),
+        [],
+    )?;
+    let (n_dst, v_dst, t0d, t1d): (i64, f64, String, String) =
+        conn.query_row(&format!("{q} FROM read_parquet('{tmp}')"), [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?;
+    if n_dst != n_src || (v_dst - v_src).abs() > 1e-6 || t0d != t0 || t1d != t1 {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!(
+            "归档校验失败(行 {n_dst}/{n_src} / 量 {v_dst}/{v_src} / {t0d}~{t1d} vs {t0}~{t1}),临时文件已删"
+        ).into());
+    }
+    std::fs::rename(&tmp, &target)?;
+    let mut removed = 0usize;
+    for p in &days {
+        std::fs::remove_file(p)?;
+        removed += 1;
+    }
+    out(&format!(
+        "[archive] 完成: {} ({} 行) 已写入并校验, {} 个日文件已删",
+        target.display(), n_dst, removed
+    ));
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("");
@@ -556,8 +670,11 @@ fn main() {
         "build-biz" => cmd_build_biz(&rest),
         "build-ind" => ind::cmd_build_ind(&rest),
         "query-ind" => ind::cmd_query_ind(&rest),
+        "archive-month" => cmd_archive_month(&rest),
         _ => {
-            out("usage: md_tools <migrate-history | export-parallel | export-months | build-biz | build-ind | query-ind> [...]");
+            out("usage: md_tools <build-biz | build-ind | query-ind | archive-month> [...]");
+            out("  legacy(2026-09 T0 迁移留档,内部 current=\"2026-09\" 硬编码,勿用于新月份):");
+            out("    migrate-history | export-parallel | export-months");
             Ok(())
         }
     };

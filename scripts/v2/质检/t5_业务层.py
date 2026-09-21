@@ -1,6 +1,7 @@
-"""T5 业务层:import_log 对账 + 复权抽样 + 派生频率核对 + 元数据表检查
-成本受控:只查最近 5 个交易日对账;复权抽样用固定 3 只 × 1 日(小切片),不做全表抽样;
-派生频率(5/15/30min/日K)对最近 1 日做重算往返。
+"""T5 业务层:import_log 对账 + 复权抽样 + 派生频率核对 + 60min 视图 + 元数据表检查
+成本受控:只查最近 5 个交易日对账;复权抽样用固定 3 只 × 最新日(小切片),不做全表抽样;
+派生频率(5/15/30min/日K)对最近 1 日做重算往返;60min 视图按 30min 汇总核对。
+(2026-09-21:抽验日/因子年文件改为按事实层最新日动态推导)
 """
 from pathlib import Path
 
@@ -9,12 +10,33 @@ from _common import duck, out
 BIZ_CANDIDATES = [
     Path(r"F:\A-data\minute_v2.duckdb"),
 ]
-DAY = "F:/A-data/parquet_v2/1min/2026-09/2026-09-17.parquet"
-FAC = "F:/A-data/parquet_v2/adj_factor/2026.parquet"
+V2_1MIN = Path(r"F:\A-data\parquet_v2\1min")
+FAC_DIR = Path(r"F:\A-data\parquet_v2\adj_factor")
 CHECK_CODES = ["600519.SH", "000001.SZ", "000014.SZ"]
 N_DATES = 5
 DERIVED = [("5min", "minute_5_adj"), ("15min", "minute_15_adj"),
            ("30min", "minute_30_adj"), ("1day", "day_adj")]
+
+
+def latest_day_file():
+    days = sorted(p for p in V2_1MIN.glob("*/*.parquet") if p.stem.count("-") == 2)
+    if days:
+        return days[-1]
+    months = sorted(d for d in V2_1MIN.iterdir()
+                    if d.is_dir() and (d / "data.parquet").exists())
+    return months[-1] / "data.parquet"
+
+
+DAY_F = latest_day_file()
+if DAY_F.stem.count("-") == 2:
+    DAY_DATE = DAY_F.stem                 # 日文件 YYYY-MM-DD
+    DAY_YEAR = DAY_DATE[:4]
+else:
+    DAY_DATE = None                       # 月文件:整月抽验
+    DAY_YEAR = DAY_F.parent.name[:4]
+DAY = DAY_F.as_posix()
+DAY_LABEL = DAY_DATE if DAY_DATE else f"{DAY_F.parent.name} 全月"
+FAC = (FAC_DIR / f"{DAY_YEAR}.parquet").as_posix()
 
 
 def find_biz():
@@ -73,7 +95,7 @@ def main():
           FROM raw
           JOIN f ON f.ts_code = raw.c AND f.d = CAST(raw.t AS DATE)
           JOIN biz.minute_1_adj b ON b.ts_code = raw.c AND b.trade_time = raw.t""").fetchone()
-    out(f"  复权抽样({len(CHECK_CODES)} 只 × 2026-09-17): {r[1]}/{r[0]} 精确匹配")
+    out(f"  复权抽样({len(CHECK_CODES)} 只 × {DAY_LABEL}): {r[1]}/{r[0]} 精确匹配")
     if r[1] != r[0]:
         fails.append(f"复权抽样不匹配 {r[0] - r[1]} 行")
 
@@ -104,6 +126,26 @@ def main():
         lag = "落后!" if dmax < one_max else "同步"
         out(f"  派生 {tab:<14}{got_n:,} 行 @{d} vs 1min 重算: "
             f"{'不一致!' if bad else '一致 ✓'}({lag})")
+
+    # --- 3b 60min 视图(30min 两桶合成,不物化不记账) ---
+    if "minute_60_adj" in views:
+        d = min(one_max, con.execute(
+            "SELECT MAX(trade_date) FROM biz.import_log WHERE freq='30min'").fetchone()[0])
+        lo, hi = f"DATE '{d}'", f"DATE '{d}' + INTERVAL 1 DAY"
+        n30, v30, a30 = con.execute(
+            f"SELECT COUNT(*), SUM(vol), SUM(amount) FROM biz.minute_30_adj "
+            f"WHERE trade_time >= {lo} AND trade_time < {hi}").fetchone()
+        n60, v60, a60 = con.execute(
+            f"SELECT COUNT(*), SUM(vol), SUM(amount) FROM biz.minute_60_adj "
+            f"WHERE trade_time >= {lo} AND trade_time < {hi}").fetchone()
+        ok = (v60 == v30 and n60 * 2 == n30
+              and abs((a60 or 0) - (a30 or 0)) <= 1e-6 * max(abs(a30 or 0), 1.0))
+        if not ok:
+            fails.append(f"minute_60_adj {d} 与 30min 汇总不一致")
+        out(f"  视图 minute_60_adj @{d}: {n60:,} 行 vs 30min {n30:,}/2: "
+            f"{'一致 ✓' if ok else '不一致!'}")
+    else:
+        out("  视图 minute_60_adj: 未创建(跑 派生频率落地.py 生成)")
 
     # --- 4 元数据表 ---
     if "stock_universe" in tabs:

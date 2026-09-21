@@ -21,11 +21,16 @@ def main():
 
     extra = 0
     extra_files = 0
+    old_ym = old_last[:7]
     for r, _, fs in os.walk(V2 / "1min"):
         for f in fs:
             stem = Path(f).stem
+            p = Path(r) / f
             if is_daily(stem) and stem.replace("-", "") > old_last.replace("-", ""):
-                extra += pq.ParquetFile(Path(r) / f).metadata.num_rows
+                extra += pq.ParquetFile(p).metadata.num_rows
+                extra_files += 1
+            elif stem == "data" and Path(r).name > old_ym:
+                extra += pq.ParquetFile(p).metadata.num_rows
                 extra_files += 1
 
     expected = n_old + extra

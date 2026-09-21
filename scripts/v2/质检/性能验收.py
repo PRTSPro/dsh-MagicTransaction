@@ -4,21 +4,42 @@
 验收:行数对账 / import_log 完整性 / 复权值抽查
 矩阵:6 类查询 × 2 层,各跑 2 轮(第一轮冷、第二轮热),报告命中行数
 
-用法: F:/A-data/.venv/Scripts/python.exe -u bench_matrix.py
+用法: F:/A-data/.venv/Scripts/python.exe -u 性能验收.py
+(2026-09-21 去硬编码:抽验日/查询窗口/年窗口改为按事实层最新日动态推导)
 """
 import time
+from datetime import date, timedelta
 from pathlib import Path
 
 import duckdb
 
 BIZ = "F:/A-data/minute_v2.duckdb"
 RAW_ALL = "F:/A-data/parquet_v2/1min/**/*.parquet"
-RAW_DAY = "F:/A-data/parquet_v2/1min/2026-09/2026-09-17.parquet"
-M2026 = ("[" + ", ".join(
-    f"'F:/A-data/parquet_v2/1min/2026-{m:02d}/data.parquet'" for m in range(1, 9)) + "]")
-FAC26 = "['F:/A-data/parquet_v2/adj_factor/2026.parquet']"
+V2 = Path(r"F:\A-data\parquet_v2\1min")
+FAC_DIR = Path(r"F:\A-data\parquet_v2\adj_factor")
 CODE = "000014.SZ"          # 长历史标的(103 万根)
 OUT = Path(r"F:\A-data\_state\质检")
+
+
+def latest_files():
+    """事实层最新日文件(无日文件则退最新月文件),返回(路径, 该文件最大交易日)"""
+    days = sorted(p for p in V2.glob("*/*.parquet") if p.stem.count("-") == 2)
+    if days:
+        p = days[-1]
+        return p, date(*map(int, p.stem.split("-")))
+    months = sorted(d for d in V2.iterdir()
+                    if d.is_dir() and (d / "data.parquet").exists())
+    p = months[-1] / "data.parquet"
+    c0 = duckdb.connect()
+    mx = c0.execute(
+        f"SELECT max(trade_time) FROM read_parquet('{p.as_posix()}')").fetchone()[0]
+    c0.close()
+    return p, date(*map(int, str(mx)[:10].split("-")))
+
+
+RAW_DAY_F, D = latest_files()
+RAW_DAY = RAW_DAY_F.as_posix()
+FAC_YEAR = FAC_DIR / f"{D.year}.parquet"
 
 lines = []
 
@@ -80,16 +101,19 @@ w(f"  业务层 minute_1_adj: {biz_n:,} 行 / {biz_codes:,} 标的 / {t_min} ~ {
 
 raw_n = c.execute(f"SELECT COUNT(*) FROM read_parquet('{RAW_ALL}')").fetchone()[0]
 w(f"  事实层 原始:        {raw_n:,} 行")
-w(f"  差额:               {raw_n - biz_n:,} 行(预期 = NULL价占位 3,133 + 无因子标的行)")
+w(f"  差额:               {raw_n - biz_n:,} 行(构成见下:NULL价占位 + 无因子标的行)")
 
 
 def diff_check():
     nullp = c.execute(f"SELECT COUNT(*) FROM read_parquet('{RAW_ALL}') "
                       f"WHERE open IS NULL OR close IS NULL").fetchone()[0]
     nofac = c.execute(f"""
+        WITH fac AS (SELECT DISTINCT ts_code,
+                            CAST(strptime(trade_date,'%Y%m%d') AS DATE) AS d
+                       FROM read_parquet('F:/A-data/parquet_v2/adj_factor/*.parquet'))
         SELECT COUNT(*) FROM read_parquet('{RAW_ALL}') m
-         WHERE m.open IS NOT NULL AND m.ts_code NOT IN (
-               SELECT DISTINCT ts_code FROM read_parquet('F:/A-data/parquet_v2/adj_factor/*.parquet'))""").fetchone()[0]
+          LEFT JOIN fac f ON m.ts_code=f.ts_code AND CAST(m.trade_time AS DATE)=f.d
+         WHERE m.open IS NOT NULL AND m.close IS NOT NULL AND f.d IS NULL""").fetchone()[0]
     return nullp, nofac
 
 
@@ -97,32 +121,35 @@ nullp, nofac = diff_check()
 w(f"  差额构成:           NULL占位 {nullp:,} + 无因子标的 {nofac:,} = {nullp + nofac:,}")
 w(f"  对账判定:           {'✓ 完全一致' if nullp + nofac == raw_n - biz_n else '✗ 不一致!'}")
 
-log_n, log_sum = c.execute("SELECT COUNT(*), SUM(rows) FROM biz.import_log").fetchone()
-w(f"  import_log:         {log_n:,} 条 / 合计 {log_sum:,} 行 "
+log_n, log_sum = c.execute(
+    "SELECT COUNT(*), SUM(rows) FROM biz.import_log WHERE freq='1min'").fetchone()
+w(f"  import_log(1min):   {log_n:,} 条 / 合计 {log_sum:,} 行 "
   f"({'✓ 与表一致' if log_sum == biz_n else '✗ 与表不一致'})")
 
-# 复权值抽查
+# 复权值抽查(用事实层最新日文件)
 sp = c.execute(f"""
     WITH raw AS (SELECT * FROM read_parquet('{RAW_DAY}')
-                  WHERE ts_code='600519.SH' AND trade_time >= '2026-09-17 09:30:00' LIMIT 3),
+                  WHERE ts_code='600519.SH' AND CAST(trade_time AS DATE)=DATE '{D}' LIMIT 3),
          f AS (SELECT CAST(strptime(trade_date,'%Y%m%d') AS DATE) AS d, adj_factor
-                 FROM read_parquet('F:/A-data/parquet_v2/adj_factor/2026.parquet')
+                 FROM read_parquet('{FAC_YEAR.as_posix()}')
                 WHERE ts_code='600519.SH')
     SELECT COUNT(*) FROM raw JOIN f ON CAST(raw.trade_time AS DATE)=f.d
       JOIN biz.minute_1_adj b USING (ts_code, trade_time)
      WHERE ABS(raw.close*f.adj_factor - b.close) < 1e-9""").fetchone()[0]
-w(f"  复权值抽查:          {sp}/3 精确匹配({'✓' if sp == 3 else '✗'})")
+w(f"  复权值抽查:          {sp}/3 精确匹配({D}) ({'✓' if sp == 3 else '✗'})")
 
 # ============ 二、性能矩阵 ============
 w("\n【二、性能矩阵】(threads=6 / 10GB;每类查两轮,取第 2 轮为稳定值)")
 
+_D20 = (D - timedelta(days=20)).isoformat()
+_D5 = (D - timedelta(days=5)).isoformat()
 PAIRS = [
     ("单只·全历史", f"SELECT * FROM {{T}} WHERE ts_code='{CODE}'", None),
-    ("单只·近20日", f"SELECT * FROM {{T}} WHERE ts_code='{CODE}' AND trade_time >= '2026-08-19'", None),
-    ("某日·全市场截面", "SELECT * FROM {T} WHERE CAST(trade_time AS DATE)=DATE '2026-09-17'", None),
-    ("某分钟·全市场", "SELECT * FROM {T} WHERE trade_time = TIMESTAMP '2026-09-17 10:00:00'", None),
-    ("近5日·全市场", "SELECT * FROM {T} WHERE trade_time >= TIMESTAMP '2026-09-10'", None),
-    ("单年·全市场扫描", "SELECT COUNT(*), AVG(close) FROM {T} WHERE CAST(trade_time AS DATE) >= DATE '2026-01-01' AND CAST(trade_time AS DATE) < DATE '2026-09-01'", None),
+    ("单只·近20日", f"SELECT * FROM {{T}} WHERE ts_code='{CODE}' AND trade_time >= '{_D20}'", None),
+    ("某日·全市场截面", f"SELECT * FROM {{T}} WHERE CAST(trade_time AS DATE)=DATE '{D}'", None),
+    ("某分钟·全市场", f"SELECT * FROM {{T}} WHERE trade_time = TIMESTAMP '{D} 10:00:00'", None),
+    ("近5日·全市场", f"SELECT * FROM {{T}} WHERE trade_time >= TIMESTAMP '{_D5}'", None),
+    ("单年·全市场扫描", f"SELECT COUNT(*), AVG(close) FROM {{T}} WHERE CAST(trade_time AS DATE) >= DATE '{D.year}-01-01' AND CAST(trade_time AS DATE) < DATE '{D}' + INTERVAL 1 DAY", None),
 ]
 
 BIZ_T = "biz.minute_1_adj"

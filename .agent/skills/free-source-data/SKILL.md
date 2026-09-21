@@ -22,7 +22,7 @@ description: A 股数据免费源工程实战手册 — 通达信财务期文件
 
 | 源 | 通道 | 能力 | 关键限制 | 状态 |
 |:--|:--|:--|:--|:--|
-| 通达信 gpcw 期文件 | TCP 7709 `Affair` | 三大报表+指标 584 科目，147 期全历史(1988~)，全市场单期 5.75MB/8s | 按报告期打包；无公告日/无版本链；退市股不含 | ✅ 主力 |
+| 通达信 gpcw 期文件 | TCP 7709 `Affair` | 三大报表+指标 585 列，120 期全历史(1990~，实测可用期数)，全市场单期 5.75MB/8s | 按报告期打包；无公告日/无版本链；退市股不含 | ✅ 主力 |
 | 通达信 xdxr | TCP `get_xdxr_info` | 除权除息事件全历史（复权因子源头） | float32 精度；分红数值与 tushare 有 3.4% 源差 | ✅ 可用 |
 | 通达信 bars/quotes | TCP | K线/行情 | 协议失效（见铁律 3） | ❌ 攻坚中 |
 | 通达信快照 finance | TCP `client.finance` | 37 字段最新一期 | 数值疑似 ×10 系数；仅最新期 | ⚠️ 仅作披露探测 |
@@ -129,13 +129,13 @@ r = s.get("http://www.cninfo.com.cn/new/fulltextSearch/full",
 
 | 资产 | 位置 |
 |:--|:--|
-| 财务主力库 | `financial.duckdb`（tsh_* 基线 / src_gpcw 列位层 / dic_gpcw_item 字典 / v_gpcw_core 151 列 / ind_calc 39 指标 / ann_* 公告事件 / ann_pdf_files PDF 索引 / fin_import_log） |
+| 财务主力库 | `financial.duckdb`（tsh_* 基线 / src_gpcw 列位层 / dic_gpcw_item 字典 / v_gpcw_core 155 列 / ind_calc 39 指标 / ann_* 公告事件 / ann_pdf_files PDF 索引 / fin_import_log） |
 | 事实层切片 | `parquet_v2\1min\<月>\<日>.parquet` + `adj_factor\<年>.parquet` |
-| 业务层/指标 | `minute_v2.duckdb`（build-biz 产出）+ `indicators.duckdb`（build-ind 产出） |
+| 业务层/指标 | `minute_v2.duckdb`（build-biz 产出；派生表 5/15/30min+日K、视图 60min/周K）+ `indicators.duckdb`（build-ind 产出） |
 | 日更脚本 | `scripts\v2\落地\{分钟腾讯日更, 复权因子xdxr, 财务免费源日更, 财务指标工厂, 财务公告流, 公告PDF归档, 分钟备用通道}.py` |
 | 巡检/质检 | `scripts\v2\质检\{通道巡检, 财务质检}.py` |
 | 冻结基线(行情) | `parquet\1min\` 每标的一文件 + `minute.duckdb`（止 2026-09-16,勿写） |
-| 自动化 | 每交易日 16:35 八步链路（分钟→巡检→因子→build-biz→派生→ind→财务域→简报） |
+| 自动化 | 每交易日 16:35 八步链路（分钟→巡检→因子→build-biz→派生→ind→财务域→质检）；⚠ 2026-09-21 核验本机计划任务未实装，当前人工执行 |
 | 任务档案 | `工作区\{财务数据拉取_20260918, 免费源财务数据调研_20260919, 分钟免费源探测_20260920}\` |
 
 ## 8. 已知坑速查
