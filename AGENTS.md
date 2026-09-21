@@ -47,10 +47,13 @@ Parquet 落地 + DuckDB 视图入口。本目录（`F:\A-data`）自包含：数
 
 ### 二、Python —— 拉取 / 测试 / 临时（越界即违例）
 
-只允许三类：
+只允许四类：
 1. **拉取**：tushare 仅有 Python SDK，落地拉取链路（`scripts\v2\落地\` 的 T1 日切片 / T3 因子）维持 Python
 2. **测试与质检**：口径原型、正确性 oracle、`scripts\v2\质检\` 全套（验证属于测试范畴）
 3. **临时探查**：工作区任务目录内的 `_` 前缀脚本，一次性，可整体清理
+4. **应用**（2026-09-21 用户决策新增）：`apps\` 下的交互式工具——交易模拟训练
+   `apps\sim_train\`（CLI + Python 库）；只读业务库/指标库，重计算走 DuckDB SQL，
+   用户数据在各自 `data\`（不入 git）
 
 - 禁止把 Python 计算逻辑固化为新正式资产：`scripts\` 下**不再新增** Python 正式计算脚本
 - 存量例外：`派生频率落地.py` 等 SQL 编排脚本维持运行，**需要实质修改时优先迁移为 md_tools 子命令**
@@ -79,7 +82,8 @@ Parquet 落地 + DuckDB 视图入口。本目录（`F:\A-data`）自包含：数
 | 运行状态 | `F:\A-data\_state\`（`progress.json`=已完成, `failed.json`=失败及原因, `run*.log`=日志, `质检\`=质检与性能产物）|
 | 元数据 | `F:\A-data\元数据\`（交易日历 / 全量标的_含退市 / 拉取计划 / **标的可用性 / 缺因子清单**；`_备份\`=改前备份）|
 | 脚本（v1） | `F:\A-data\scripts\{拉取,聚合,校验,监控}\` |
-| 脚本（v2） | `F:\A-data\scripts\v2\{落地,元数据,质检}\`；Rust 引擎 `scripts\md_tools\`（`main.rs`=分发/T0迁移/build-biz，`ind.rs`=指标域 build-ind/query-ind）|
+| 脚本（v2） | `F:\A-data\scripts\v2\{落地,元数据,质检}\`；Rust 引擎 `scripts\md_tools\`（`main.rs`=分发/T0迁移/build-biz/archive-month，`ind.rs`=指标域 build-ind/query-ind）|
+| 应用 | `F:\A-data\apps\sim_train\`（交易模拟训练 CLI+库：逐日/分钟回放、同行情重练、指标形态训练；只读业务库/指标库，会话数据在 `apps\sim_train\data\` 不入 git）|
 | 文档 | `F:\A-data\docs\`（`迁移_20260917\` 方案与调研；`质检\` 验收报告）|
 | 工作区 | `F:\A-data\工作区\<任务名>_<YYYYMMDD>\`（临时脚本 / 过程文件 / 交付物，见下节）|
 
