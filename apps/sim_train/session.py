@@ -3,14 +3,18 @@
 交易约束（v0.2，见 rules.py）：零成交（停牌）不可成交、涨停封板买不到、跌停封板卖不出；
 默认开启，可在 new 时用 --ignore-suspension / --ignore-price-limit 关闭。
 结算终态：finish 后本尝试锁定（next/buy/sell 拒绝），replay 重练解锁。
+一致性（v0.5.0 加固）：每次落盘 rev +1；save() 做 CAS —— 盘上 rev 与本次加载基线不一致
+即拒绝写入（别的通道先改了这份会话），写入走 .tmp + os.replace 原子替换；
+读/写的瞬间用 locking 的文件锁串行化，杜绝「同时保存互相覆盖」。
 异常均为 errors.SimError 子类（同时是 ValueError），带稳定 code 供 --json 分流。
 """
 import json
+import os
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 
-from . import errors
+from . import errors, locking
 from .config import CURRENT_FILE, DEFAULT_FEES, DEFAULT_RULES, FREQ_SRC, SESSION_DIR
 from .market import MarketData, iso_time, norm_time
 from .portfolio import Portfolio
@@ -55,12 +59,51 @@ def _safe(name):
 
 
 class Session:
-    def __init__(self, name, cfg: SimConfig, state: dict):
+    def __init__(self, name, cfg: SimConfig, state: dict, base_rev=None):
         self.name = name
         self.cfg = cfg
         self.state = state
         self._md = None
         self._portfolio = None
+        # 一致性基线：加载时的盘上版本，save() 据此做 CAS；"new" = 新建，不做基线校验
+        self._base_rev = base_rev
+
+    # ---------- 一致性（rev / CAS） ----------
+    @property
+    def rev(self):
+        """会话内容版本号：每次落盘 +1（老会话无 rev 字段时按 0 计）"""
+        return int(self.state.get("rev") or 0)
+
+    @staticmethod
+    def path_of(name):
+        return SESSION_DIR / f"{_safe(name)}.json"
+
+    @staticmethod
+    def _disk_rev(path):
+        """盘上现状（锁内调用）：是否存在 + rev"""
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {"exists": False, "rev": 0}
+        except (OSError, ValueError):
+            raise errors.ConflictError(f"会话文件不可读（可能正被写入）：{path}")
+        return {"exists": True, "rev": int((data.get("state") or {}).get("rev") or 0)}
+
+    def check_rev(self, expected):
+        """前置版本校验：expected 为 None / "" 时跳过
+
+        这不提供保证，只让冲突**早一点**被发现（真正保证在 save() 的 CAS）。
+        """
+        if expected is None or str(expected) == "":
+            return
+        try:
+            want = int(expected)
+        except (TypeError, ValueError):
+            raise errors.BadArgsError(f"rev 必须是整数：{expected!r}")
+        if want != self.rev:
+            raise errors.ConflictError(
+                f"会话 {self.name} 已被其他通道修改（你基于 rev {want}，当前 rev {self.rev}）："
+                f"请刷新后重试")
 
     # ---------- 构造/加载/保存 ----------
     @classmethod
@@ -81,41 +124,66 @@ class Session:
         state = {"attempt": 1, "clock": None, "revealed": 0,
                  "first_close": None, "last_close": None,
                  "equity_curve": [], "history": [], "finished": False,
+                 "rev": 1,
                  "created_at": datetime.now().isoformat(timespec="seconds")}
-        s = cls(name, cfg, state)
+        s = cls(name, cfg, state, base_rev="new")
         s.save()
         s.set_current()
         return s
 
     @classmethod
     def load(cls, name):
-        path = SESSION_DIR / f"{_safe(name)}.json"
-        if not path.exists():
-            raise FileNotFoundError(f"会话不存在: {name}（用 list 查看）")
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return cls(name, SimConfig(**data["config"]), data["state"])
+        path = cls.path_of(name)
+        with locking.exclusive("sessions"):
+            if not path.exists():
+                raise FileNotFoundError(f"会话不存在: {name}（用 list 查看）")
+            data = json.loads(path.read_text(encoding="utf-8"))
+        state = data["state"]
+        return cls(name, SimConfig(**data["config"]), state,
+                   base_rev=int(state.get("rev") or 0))
 
     @classmethod
     def delete(cls, name):
         """删除会话文件；若删的是当前会话则一并清空 current"""
-        path = SESSION_DIR / f"{_safe(name)}.json"
-        if not path.exists():
-            raise FileNotFoundError(f"会话不存在: {name}（用 list 查看）")
-        path.unlink()
-        if cls.current_name() == name:
-            CURRENT_FILE.unlink(missing_ok=True)
+        path = cls.path_of(name)
+        with locking.exclusive("sessions"):
+            if not path.exists():
+                raise FileNotFoundError(f"会话不存在: {name}（用 list 查看）")
+            path.unlink()
+            if cls.current_name() == name:
+                CURRENT_FILE.unlink(missing_ok=True)
         return path
 
     def save(self):
+        """落盘 = 一次内容变更（rev +1）；CAS 失败即拒绝覆盖别人的改动"""
         SESSION_DIR.mkdir(parents=True, exist_ok=True)
-        data = {"name": self.name, "config": self.cfg.to_dict(), "state": self.state,
-                "updated_at": datetime.now().isoformat(timespec="seconds")}
-        (SESSION_DIR / f"{_safe(self.name)}.json").write_text(
-            json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+        path = self.path_of(self.name)
+        with locking.exclusive("sessions"):
+            disk = self._disk_rev(path)
+            if self._base_rev != "new":
+                if not disk["exists"]:
+                    raise errors.ConflictError(
+                        f"会话 {self.name} 已被删除（本次操作未写盘）")
+                if int(disk["rev"]) != int(self._base_rev or 0):
+                    raise errors.ConflictError(
+                        f"会话 {self.name} 已被其他通道修改（基线 rev {self._base_rev or 0}，"
+                        f"盘上 rev {disk['rev']}）：本次操作未写盘，请刷新后重试")
+            if self._base_rev == "new" and not disk["exists"]:
+                self.state["rev"] = 1
+            else:
+                self.state["rev"] = max(int(disk["rev"]), self.rev) + 1
+            data = {"name": self.name, "config": self.cfg.to_dict(), "state": self.state,
+                    "updated_at": datetime.now().isoformat(timespec="seconds")}
+            tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+            os.replace(tmp, path)
+            self._base_rev = self.rev
+        return self.rev
 
     def set_current(self):
         CURRENT_FILE.parent.mkdir(parents=True, exist_ok=True)
-        CURRENT_FILE.write_text(self.name, encoding="utf-8")
+        with locking.exclusive("sessions"):
+            CURRENT_FILE.write_text(self.name, encoding="utf-8")
 
     @staticmethod
     def current_name():
@@ -403,7 +471,8 @@ class Session:
                                    start=norm_time(self.cfg.start, self._tcol(self.cfg.freq)))
         bar = self.md.bar_at(self.cfg.code, self.cfg.freq, cur) if cur else None
         return {
-            "name": self.name, "attempt": self.state["attempt"], "clock": clock,
+            "name": self.name, "rev": self.rev,
+            "attempt": self.state["attempt"], "clock": clock,
             "revealed": self.state["revealed"], "total_bars": total_bars,
             "finished": self.finished,
             "cash": round(pf.cash, 2), "qty": pos.qty,

@@ -1,8 +1,10 @@
 # sim_train — 交易模拟训练
 
+> **v0.5.0（2026-09-22）**：**基础设施三件套** —— ① 一致性（会话 `rev` + 写盘 CAS + 跨进程文件锁，
+> 网页与 CLI 同时操作不再丢失更新）② 安全（Web API 令牌鉴权 `X-Sim-Token`）③ **Agent 感知推送**
+> （`watch`：使用者在网页一操作，Agent 挂的后台任务立刻被唤醒）。
 > **v0.4.0（2026-09-22）**：新增 **本地 Web 控制台**（`serve`，零依赖单页）+ **操作台账**
 > （`journal.jsonl`，使用者与 Agent 双向可见）。人读视图现有三形态：CLI 表格 / 终端控制台 / Web。
-> 本版是**框架初版**——形态已定，细节待迭代（见路线图）。
 > **v0.3.0（2026-09-22）**：双接口落地 —— 人读表格化输出、`--json` 机器接口（schema=1）、
 > `tui` 交互面板（textual），非 tty 自动降级。
 > **v0.2.0**：交易约束（停牌/涨跌停封板不可成交）、`finish` 终态锁、`rm`、`report`。
@@ -43,13 +45,19 @@ $PY = F:\A-data\.venv\Scripts\python.exe
 & $PY -m sim_train rm mx1 -y          # 删除会话
 
 # ④ 本地 Web 控制台（使用者界面：与 Agent 对话同屏）
-& $PY -m sim_train serve --port 8770  # 浏览器打开 http://127.0.0.1:8770/
+& $PY -m sim_train serve --token      # 打印令牌与「带令牌的地址」（不启服务）
+& $PY -m sim_train serve --port 8770  # 启动；日志里给出带令牌地址，浏览器打开即可
 & $PY -m sim_train journal --limit 20 # 操作台账：谁在哪个通道做了什么
 
 # ③ 机器接口（Agent / 脚本：JSON 契约）
 & $PY -m sim_train status --json
 & $PY -m sim_train next -n 5 --json
+& $PY -m sim_train next -n 5 --json --if-rev 42   # 乐观锁：会话被人改过就拒绝，不写盘
 & $PY -m sim_train buy 100 --json
+
+# ⑤ Agent 感知：等使用者的下一步操作（人一操作，后台任务立刻返回并唤醒 Agent）
+& $PY -m sim_train watch --once --json --timeout 900 --actor user
+& $PY -m sim_train watch --follow --actor user    # 人读模式：一行一条，流过终端也不花屏
 
 # 指标形态训练（交互答题）
 & $PY -m sim_train ind -c 000001.SZ -f day -e 20240614 --window 10 --ahead 3 --limit 50
@@ -99,8 +107,14 @@ $PY = F:\A-data\.venv\Scripts\python.exe
 ### Web 控制台（`serve`）
 
 - 只监听 `127.0.0.1`（`--host`/`--port` 可改，但不建议暴露到局域网）；所有 API 带 CORS 头
-- **每个请求从磁盘重载会话**（无内存缓存）→ 与 CLI 行为一致，网页与 Agent **不会互相覆盖**
-- 页面每 1.5 秒自动刷新 → **Agent 在 CLI 的操作会实时出现在页面上**
+- **令牌鉴权（v0.5）**：`/api/*` 一律要令牌 —— 头 `X-Sim-Token`（或 `Authorization: Bearer`）、
+  首次打开可用 `?token=…`。页面本身不含数据，无令牌也能加载（会弹出令牌输入框）。
+  `serve --token` 打印令牌与带令牌地址；`serve --rotate-token` 轮换（旧令牌立即失效）；
+  `serve --no-auth` 可关闭（不建议）。
+  令牌落 `data/web_token.txt`，`hmac.compare_digest` 比较，连续失败递增延迟。
+- **一致性（v0.5）**：每个请求从磁盘重载会话并做 CAS —— 请求携带的 `rev` 过期即
+  `409 conflict` 并附最新快照，页面就地刷新后重试；**不会出现「我点一下把你刚做的覆盖掉」**
+- 页面每 1.5 秒自动刷新 → **Agent 在 CLI 的操作会实时出现在页面上**，并标出「新 N 条」
 - 面板：账户状态 / 最近 20 根 K 线（含停牌·涨停标记）/ 成交 / 操作台（按钮 + 命令框）/ 尝试对比 / 操作台账
 - **开进 DSH 侧边栏需要白名单**：设置 → 侧边卡片 → 浏览器卡片 → 「允许访问的本机地址」填
   `127.0.0.1:8770`（插件默认封禁本机地址，是防护设计；沙箱仍生效，故页面必须带 CORS 头）
@@ -119,15 +133,47 @@ $PY = F:\A-data\.venv\Scripts\python.exe
 
 ### 操作台账（`journal`）
 
-`data/journal.jsonl`，只追加，**不入 git**。每次操作一行，带操作者与通道：
+`data/journal.jsonl`，只追加，**不入 git**。每次操作一行，带**单调序号 `seq`**、操作后的
+`rev`、操作者与通道：
 
 ```json
-{"ts":"2026-09-22T10:43:25","session":"demo","actor":"user","source":"web","cmd":"r","ok":true,"summary":"第 2 次结算 +0.02% → 已重置为第 3 次尝试"}
+{"ts":"2026-09-22T10:43:25","seq":128,"rev":17,"session":"demo","actor":"user","source":"web","cmd":"r","ok":true,"summary":"第 2 次结算 +0.02% → 已重置为第 3 次尝试"}
 ```
 
 - `actor`：`user`（Web / 控制台）或 `agent`（CLI）；环境变量 `SIM_TRAIN_ACTOR` 可覆盖
-- **Agent 用 `sim_train journal --json --since <ts>` 即可知道「使用者刚做了什么」**——
-  这是「使用者 ↔ Agent 双向感知」的载体，也是「人机双接口」缺的那一环
+- `seq` 跨进程唯一（锁 + 序号文件），是**增量拉取与推送的游标**：
+  `journal --since-seq N`（拉）、`watch`（推）
+- Agent 读历史：`sim_train journal --json --since-seq <N> --actor user`
+
+### 感知：拉与推（`journal` / `watch`）
+
+| 方式 | 命令 | 语义 |
+|:--|:--|:--|
+| 拉 | `journal --json --since-seq N` | 「你在我不在时做了什么」——一次取回 |
+| 推 | `watch --once --json --timeout 900 --actor user` | **挂起等待，使用者一操作立即返回** |
+
+推的落地方式不依赖任何插件：DSH 的**后台任务在进程结束时会给 Agent 一条完成通知**，
+所以 Agent 把 `watch` 挂成后台任务即可被唤醒 ——
+	extit{使用者在网页点了买入 → watch 打印该条并退出 → Agent 收到通知并读取该事件}。
+`--follow` 是持续流式版本（一行一条，只追加，放进终端面板也不会花屏）。
+
+## 一致性与安全（v0.5）
+
+**为什么会冲突**：Web 控制台是常驻进程，CLI / TUI 各自是新进程，两边都能改同一份会话。
+只靠「每次重新读盘」只能缩小窗口，不能消除丢失更新（两个进程都基于 rev=N 读、各自写回）。
+
+| 机制 | 在哪 | 保证 |
+|:--|:--|:--|
+| `rev`（内容版本号） | `session.py`，每次落盘 +1，随 `status` 返回 | 任何一端都能判断「我看到的是不是最新的」 |
+| **CAS 写盘** | `Session.save()`：盘上 rev ≠ 加载基线 → 拒写 | 旧句柄永远覆盖不掉新改动（`conflict`） |
+| 跨进程文件锁 | `locking.py`（Windows `msvcrt.locking` / POSIX `fcntl`） | 读、写、台账追加互不穿插；进程被杀由内核释放，无陈旧锁 |
+| 原子落盘 | `.tmp` + `os.replace` | 断电/并发也不会读到半截 JSON |
+| 删除守卫 | 盘上文件消失 → 拒写 | 已删会话不会被旧句柄「复活」 |
+| 令牌鉴权 | `auth.py` + `web.py` | 本机其他进程/网页无法操作你的会话 |
+| `--if-rev` | CLI 写命令 | 脚本/Agent 可显式要求「只在这个版本上操作」 |
+
+实测（`工作区\交易模拟器基础设施_20260922\`）：4 进程 × 25 次读改写**恰好 100**（无锁对照仅 224/400）；
+双线程同时写**恰好一成功一冲突**；陈旧 rev 的 Web 请求 `409` 且盘上未被污染。
 
 ## 口径与机制（务必知悉）
 
@@ -174,7 +220,10 @@ print(s.report_rows())      # 尝试对比数据
 - [x] 尝试对比报表（`report`，含 csv/md 导出）—— v0.2
 - [x] 结算终态锁 / 会话删除 —— v0.2
 - [x] **TUI 化 + `--json` 机器接口**（textual 打样）—— v0.3
-- [x] **本地 Web 控制台（框架初版）+ 操作台账** —— v0.4（后续：K 线图/指标面板/快捷键/鉴权/revision 并发保护）
+- [x] **本地 Web 控制台（框架初版）+ 操作台账** —— v0.4
+- [x] **一致性（rev/CAS/跨进程锁）+ 安全（令牌鉴权）+ Agent 感知（watch 推送）** —— v0.5
+- [ ] 界面深化：K 线图 / 指标面板（MACD·KDJ·RSI·ATR）/ 键盘快捷键 / 移动端（**需先设计**）
+- [ ] 功能深化：多标的组合、次日开盘成交、复盘导出、更细交易约束（**需先设计**）
 - [ ] 按同一 JSON 契约迁 Rust（`ratatui`）并两侧互验（AGENTS.md「产品方向」）
 - [ ] 多标的组合（当前单标的）
 - [ ] 逐日模式的"次日开盘成交"选项（更贴近真实下单流程）
@@ -187,6 +236,7 @@ print(s.report_rows())      # 尝试对比数据
 
 | 版本 | 日期 | 内容 |
 |:--|:--|:--|
+| v0.5.0 | 2026-09-22 | **基础设施三件套**：一致性（`state.rev` + `Session.save` CAS + `locking.py` 跨进程文件锁 + 原子落盘 + 删除守卫 + `--if-rev`）、安全（`auth.py` 令牌：头/查询参数、`hmac` 比较、失败延迟；`/api/*` 全部鉴权；Web 陈旧 rev → `409` 附最新快照）、Agent 感知（`watch`：`--once`/`--follow`/`--actor` 过滤 + 游标；台账加 `seq`/`rev` 与增量 `Tailer`）；冒烟 83 → 114 项 |
 | v0.4.0 | 2026-09-22 | **本地 Web 控制台**（`serve`，stdlib 单页：状态/K线/成交/操作台/报表/台账）+ **操作台账**（`journal`）+ `finish` 未推进守卫 + 前端输入框修复；冒烟 75 → 83 项 |
 | v0.3.1 | 2026-09-22 | 交互面板默认改为**只追加控制台**（滚动安全：只追加、不做屏幕级重绘）；全屏版降级为 `tui --full`；三端命令语义统一走 `console.dispatch`；冒烟 68 → 75 项 |
 | v0.3.0 | 2026-09-22 | 双接口：`render`/`views` 渲染层（显示宽度对齐、表格、着色）、`--json` schema=1 契约、`tui` 面板（textual）、`errors.py` 错误码、非 tty 降级 |
@@ -199,9 +249,13 @@ print(s.report_rows())      # 尝试对比数据
 F:\A-data\.venv\Scripts\python.exe F:\A-data\apps\sim_train\tests\smoke_test.py
 ```
 
-覆盖（**83 项**）：交易约束纯函数（10）→ 渲染原语（7）→ 核心链路（18：防前视、买入定价、
+覆盖（**114 项**）：交易约束纯函数（10）→ 渲染原语（7）→ 核心链路（18：防前视、买入定价、
 T+1、结算、重练、持久化）→ 终态锁（7）→ 对比报表（3）→ 删除与参数校验（6）→
 真实样本集成（6：涨停封板拒买、停牌拒买、关闭约束后可成交）→
-**`--json` 契约（5：list 契约、错误码与退出码、无会话、缺参、无表格噪声）** →
-**TUI 无头驱动（5：推进/买入/结算/重练/错误命令不崩）**。 
-**结算守卫（3：未推进拒结算 / 重练不留空记录 / 推进后可结算）** → **Web 接口（5：首页 / 状态 / 命令 / 台账记使用者 / 非法命令）**。
+`--json` 契约与 `--if-rev` 乐观锁（8）→ TUI 无头驱动（5）→ 控制台（7）→
+结算守卫（3）→ **一致性（13：rev 递增 / CAS 拒并发写 / 不覆盖新版本 / 前置校验 /
+删除守卫 / 双线程竞争 / 4 进程 × 25 次读改写 = 100）** →
+**Web 令牌与冲突（13：无令牌 401 / 错误令牌 401 / 查询参数令牌 / 状态带 rev /
+命令接口 / 返回新 rev / 陈旧 rev 409 附快照 / 不带 rev 兼容 / 无令牌写操作 401 /
+台账带 seq+rev / whoami 只回掩码 / 非法命令 / 指定会话冲突）** →
+**Agent 感知（4：watch 被唤醒退出 0 / 事件内容 / 超时退出 2 / journal 过滤）**。

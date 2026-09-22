@@ -7,8 +7,10 @@
 - 双接口（AGENTS.md「产品方向」）：CLI 人读表格 / --json 机器接口 / TUI 面板，
   三者共用同一 Session 核心与同一份会话状态
 - 会话状态存本目录 data/（不入库），同一行情可反复重练对比
+- 一致性/安全/感知（v0.5）：state.rev + save() 的 CAS + locking 文件锁；
+  Web API 令牌鉴权（auth.py）；台账 seq + watch 推送（人操作 → Agent 被唤醒）
 """
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 from .config import DATA_DIR, DB_IND, DB_V2, DEFAULT_FEES, DEFAULT_RULES
 from .market import MarketData

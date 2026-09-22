@@ -48,13 +48,25 @@ A 股分钟级行情库：**后复权 1min（35.3 亿行 × 4304 交易日）、
   （常驻共享操作台：浏览器窗口或 DSH 侧边栏内嵌浏览器，与 Agent 对话同屏）。
   三者 + `--json` 共用同一份会话状态与同一套命令语义（`console.dispatch`），界面层零业务逻辑；
   「使用者操作 → Agent 感知」由**操作台账** `data/journal.jsonl`（`sim_train journal --json`）承载。
+- **交互态基础设施三件套（2026-09-22 用户要求先做，v0.5.0 落地；界面/功能深化须先设计）**：
+  ① **一致性**：会话 `state.rev` 每次落盘 +1；`Session.save()` 做 **CAS**（盘上 rev ≠ 加载基线即
+  拒写，报 `conflict`）；`locking.py` 跨进程文件锁串行化读/写瞬间；`.tmp`+`os.replace` 原子落盘；
+  已删会话拒绝复活；CLI 写命令支持 `--if-rev`。—— **多端共写同一份状态的前提**。
+  ② **安全**：Web `/api/*` 一律要令牌（`auth.py`：`X-Sim-Token` 头 / `Bearer` / `?token=`，
+  `hmac.compare_digest`，失败递增延迟）；`serve --token` 打印、`--rotate-token` 轮换、`--no-auth` 关闭。
+  ③ **感知（推）**：`sim_train watch --once --json --timeout 900 --actor user` ——
+  Agent 把它挂成**后台任务**，使用者在 Web/控制台一操作即返回并唤醒 Agent（DSH 后台任务结束时会给
+  Agent 完成通知，无需任何插件）；`--follow` 为持续流式（一行一条，只追加，滚动安全）。
+  台账条目带 **`seq`（跨进程单调）** 与 `rev`，`journal --since-seq` 增量拉取。
 - 归属：交互式界面仍归 `apps\`（Python 第四类职责）；长期重复运行的计算/写入仍归
   `scripts\md_tools\` 子命令 —— TUI 只是外壳，不新增计算资产
 
 ### 推进顺序（先易后难，每步三条约定全绿才算完成）
 
 1. `apps\sim_train\`：输出可读性改造 → `--json` 契约 → 交易 TUI（K 线 / 持仓 / 下单 / 复盘面板）
-   —— **v0.4.0 已完成框架初版（CLI + 终端控制台 + Web 控制台 + 操作台账）**；形态定型后再按同一 JSON 契约迁 Rust；后续迭代见 sim_train README 路线图
+   —— **v0.4.0 框架初版（CLI + 终端控制台 + Web 控制台 + 操作台账）；v0.5.0 补齐
+   一致性 / 安全 / 感知三件套**；界面与功能深化**先设计再动手**；形态定型后再按同一 JSON
+   契约迁 Rust；后续迭代见 sim_train README 路线图
 2. 数据库侧：查询、巡检、日更的 TUI 面板（进度、健康、缺口），与 `_state\` 状态联动
 3. 财务域：财报 / 公告浏览与指标核对面板
 4. Agent 通道：以结构化 CLI 为主驱动上述界面；PTY 仅用于必须交互的场景
@@ -127,7 +139,7 @@ A 股分钟级行情库：**后复权 1min（35.3 亿行 × 4304 交易日）、
 | 运行状态 | `F:\A-data\_state\`（`v2_health.json`=健康检查, `质检\`=质检与性能产物, `分钟\`=通道健康, `财务\`=财务链路状态与日志）|
 | 元数据 | `F:\A-data\元数据\`（**交易日历**（日更脚本依赖）/ 全量标的_含退市 / **标的可用性 / 缺因子清单**；`_备份\`=改前备份）|
 | 脚本（v2） | `F:\A-data\scripts\v2\{落地,元数据,质检}\`；Rust 引擎 `scripts\md_tools\`（`main.rs`=分发/build-biz/archive-month，`ind.rs`=指标域 build-ind/query-ind）|
-| 应用 | `F:\A-data\apps\sim_train\`（交易模拟训练：CLI + 终端控制台 + **本地 Web 控制台** + Python 库；逐日/分钟回放、同行情重练、指标形态训练、尝试对比报表；交易约束（停牌/涨跌停封板不可成交，可 --ignore-* 关闭）；人读三形态 + `--json` 机器接口 + 操作台账；只读业务库/指标库，会话数据在 `apps\sim_train\data\` 不入 git）|
+| 应用 | `F:\A-data\apps\sim_train\`（交易模拟训练：CLI + 终端控制台 + **本地 Web 控制台** + Python 库；逐日/分钟回放、同行情重练、指标形态训练、尝试对比报表；交易约束（停牌/涨跌停封板不可成交，可 --ignore-* 关闭）；人读三形态 + `--json` 机器接口 + 操作台账（`seq`/`rev`）；**rev+CAS 一致性 / 令牌鉴权 / `watch` 推送感知**；只读业务库/指标库，会话数据在 `apps\sim_train\data\` 不入 git）|
 | 文档 | `F:\A-data\docs\`（`迁移_20260917\` 方案与调研；`质检\` 验收报告）|
 | 工作区 | `F:\A-data\工作区\<任务名>_<YYYYMMDD>\`（临时脚本 / 过程文件 / 交付物，见下节）|
 
@@ -349,8 +361,21 @@ md_tools.exe query-ind --freq day --start 20240101 --end 20260918 --out r.duckdb
   ✅ 能不进 pty 的活就别进：单次命令用 `pwsh` 工具，只有需要**常驻交互**时才用终端。
 - **常驻服务不能跑在 Agent 终端里**（2026-09-22 踩过）→ DSH 侧边栏终端一关，跑在其中的服务
   （如 `sim_train serve`）随 pty 一起终止，浏览器侧表现为「服务未响应」。
-  ✅ 用 `Start-Process -WindowStyle Hidden` 起成独立进程（日志重定向到
-  `apps\sim_train\data\web.log`）；停止按端口找 PID：`Get-NetTCPConnection -LocalPort <port> -State Listen`。
+  ✅ **`Start-Process` 也不够**（2026-09-22 二次踩过）：pwsh 工具返回时会回收整条进程树，
+  用 `Start-Process` 起的子进程**在调用结束的那一刻就被杀**（表现为：同一命令内探测正常，
+  下一次工具调用就端口没了）。真正的独立进程要用 **WMI 创建**（父进程是 WMI，不在我们的树里）：
+  `$res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = 'cmd.exe /c C:\...\sim_train_serve.cmd'; CurrentDirectory = 'F:\A-data\apps' }`
+  （启动器 .cmd 里写 `cd /d F:\A-data\apps` + 带 `1>>…log 2>>…err` 的 python 命令）。
+  另一种等效做法：把服务挂成 `pwsh` 工具的**后台任务**（`run_in_background`）。
+  停止按端口找 PID：`Get-NetTCPConnection -LocalPort <port> -State Listen`。
+- **Web 控制台 API 要令牌（v0.5.0 起）**（2026-09-22）→ 裸调 `http://127.0.0.1:8770/api/…` 一律 401。
+  取令牌：`sim_train serve --token`；带令牌打开页面：地址后拼 `?token=<令牌>`
+  （`sidebar_open` 直接把带令牌的地址推给用户，省得他自己填）；令牌文件
+  `apps\sim_train\data\web_token.txt`，轮换用 `serve --rotate-token`。
+- **要「被使用者的操作唤醒」就挂 watch 后台任务，别轮询**（2026-09-22，v0.5.0）→
+  `sim_train watch --once --json --timeout 900 --actor user` 挂成后台任务：
+  使用者在 Web / 控制台一动，任务立即结束并触发完成通知（这正是后台任务通知的用法）；
+  轮询 `journal` 又慢又会漏。注意带 `--actor user`，否则自己的 CLI 操作会把自己唤醒。
 - **ConPTY 会用 `ESC[K`/`ESC[nX`/`ESC[nC` 替我省略空格**（2026-09-22 踩过）→ 从终端转录回读时
   这些「行内优化」被去掉后，表格对齐看起来会错位（如 `收益+0.00%`），**但那只是回读假象**；
   校验对齐要在非 tty 下抓原始输出（本仓库 `smoke_test.py` 的渲染断言即如此）。

@@ -6,7 +6,9 @@
   失败：{"schema":1,"ok":false,"command":"...","error":{"code":"...","message":"..."}}
 非交互降级（约定二）：颜色自动关闭（非 tty / NO_COLOR / --no-color）；
 tui 在非 tty 下退化为一次性状态输出。
-退出码：0 成功 / 1 业务拒绝 / 2 用法错误 / 3 内部错误
+一致性（v0.5.0）：--if-rev 做乐观锁（rev 过期 → conflict，退出码 1，不写盘）；
+感知（v0.5.0）：watch 等使用者的下一步操作（人操作 → Agent 被唤醒），见 watch.py。
+退出码：0 成功 / 1 业务拒绝 / 2 用法错误或 watch 超时 / 3 内部错误
 """
 import argparse
 import csv
@@ -70,11 +72,13 @@ def norm_date(s):
     return s[:10]
 
 
-def pick(name):
+def pick(name, expect_rev=None):
     name = name or Session.current_name()
     if not name:
         raise errors.NoSessionError("没有当前会话：先 new，或用 --name 指定")
-    return Session.load(name)
+    s = Session.load(name)
+    s.check_rev(expect_rev)
+    return s
 
 
 # ---------- 报表导出 ----------
@@ -135,7 +139,7 @@ def cmd_new(a, out):
 
 
 def cmd_next(a, out):
-    s = pick(a.name)
+    s = pick(a.name, getattr(a, "if_rev", ""))
     bars = s.next(a.n)
     st = s.status()
     if bars:
@@ -148,7 +152,7 @@ def cmd_next(a, out):
 
 
 def cmd_buy(a, out):
-    s = pick(a.name)
+    s = pick(a.name, getattr(a, "if_rev", ""))
     if a.amount:
         tr = s.buy_amount(a.amount, a.note or "")
     elif a.qty:
@@ -163,7 +167,7 @@ def cmd_buy(a, out):
 
 
 def cmd_sell(a, out):
-    s = pick(a.name)
+    s = pick(a.name, getattr(a, "if_rev", ""))
     tr = s.sell(a.qty, a.note or "")
     st = s.status()
     text = (out.pal.green(f"卖出 {tr['qty']:,} 股 @ {tr['price']:,.4f}") +
@@ -180,13 +184,13 @@ def cmd_status(a, out):
 
 
 def cmd_finish(a, out):
-    s = pick(a.name)
+    s = pick(a.name, getattr(a, "if_rev", ""))
     r = s.finish()
     out.emit("finish", {"result": r, "status": s.status()}, views.result_view(r, out.pal))
 
 
 def cmd_replay(a, out):
-    s = pick(a.name)
+    s = pick(a.name, getattr(a, "if_rev", ""))
     prev = s.replay()
     st = s.status()
     if prev.get("settled", True):
@@ -276,19 +280,39 @@ def cmd_tui(a, out):
         mode = "console"
     out.emit("tui", {"session": s.name, "mode": mode, "started": True}, "")
 def cmd_serve(a, out):
-    """本地 Web 控制台（使用者界面；与 CLI 共用同一份会话状态）"""
+    """本地 Web 控制台（使用者界面；与 CLI 共用同一份会话状态）
+
+    API 一律要令牌（auth.py）；--token 只打印令牌与带令牌地址后退出（不启服务）。
+    """
+    from . import auth
     from .web import serve
     if out.as_json:
         raise errors.BadArgsError("serve 是常驻服务，不支持 --json；机器接口请用其他子命令")
+    token = auth.ensure_token(rotate=bool(a.rotate_token))
+    if a.token:
+        out.note(f"访问令牌：{token}")
+        out.note(f"带令牌的地址：{auth.url_with_token(a.host, a.port, token)}")
+        out.note(f"令牌文件：{auth.path()}")
+        out.emit("serve", {"token": token, "url": auth.url_with_token(a.host, a.port, token),
+                           "path": str(auth.path()), "started": False}, "")
+        return
     if a.name:
         Session.load(a.name).set_current()
+    if a.no_auth:
+        out.note("⚠ 已关闭令牌鉴权（--no-auth）：本机任何进程都能操作这份会话")
+    else:
+        out.note(f"（令牌 {auth.mask(token)}；完整令牌：{auth.path()}）")
+        out.note(f"（带令牌直接打开：{auth.url_with_token(a.host, a.port, token)}）")
     out.note(f"（服务监听 {a.host}:{a.port}，只对本机可见）")
-    serve(host=a.host, port=a.port)
+    serve(host=a.host, port=a.port, use_auth=not a.no_auth,
+          token=None if a.no_auth else token)
 
 
 def cmd_journal(a, out):
-    """操作台账：谁（使用者 / Agent）在哪个通道做了什么"""
-    entries = journal.read(since=a.since or None, limit=a.limit, session=a.session or None)
+    """操作台账：谁（使用者 / Agent）在哪个通道做了什么（可按 seq 增量拉取）"""
+    entries = journal.read(since=a.since or None, limit=a.limit, session=a.session or None,
+                           since_seq=a.since_seq or None, actor=a.actor or None,
+                           source=a.source or None)
     data = {"entries": entries, "path": str(journal.path()), "count": len(entries)}
     if out.as_json:
         out.emit("journal", data)
@@ -298,18 +322,35 @@ def cmd_journal(a, out):
         return
     rows = []
     for e in entries:
-        rows.append([str(e.get("ts", ""))[11:],
+        rows.append([str(e.get("seq", "-")), str(e.get("ts", ""))[11:],
                      "Agent" if e.get("actor") == "agent" else "使用者",
                      str(e.get("source", "")), str(e.get("session", "")), str(e.get("cmd", "")),
-                     "OK" if e.get("ok") else "FAIL", str(e.get("summary", ""))[:44]])
+                     "-" if e.get("rev") is None else f"rev{e['rev']}",
+                     "OK" if e.get("ok") else "FAIL", str(e.get("summary", ""))[:40]])
     text = out.pal.bold(f"操作台账 {journal.path()}") + "\n" + table(
-        ["时间", "操作者", "通道", "会话", "命令", "结果", "摘要"], rows,
-        aligns=["left", "left", "left", "left", "left", "left", "left"])
+        ["seq", "时间", "操作者", "通道", "会话", "命令", "版本", "结果", "摘要"], rows,
+        aligns=["right", "left", "left", "left", "left", "left", "right", "left", "left"])
     out.emit("journal", data, text)
 
 
+def cmd_watch(a, out):
+    """等使用者的下一步操作（Agent 感知的推送通道）
+
+    Agent 用法：把这条命令挂成后台任务，进程结束时后台任务的通知会唤醒 Agent ——
+        sim_train watch --once --timeout 900 --json --actor user
+    使用者在 Web / 控制台一操作，本命令立即输出该条并退出（0）；超时退出 2。
+    """
+    from .watch import watch as watch_run
+    rc = watch_run(session=a.session or None, since_seq=a.since_seq or None,
+                   timeout=a.timeout, follow=a.follow, cursor=a.cursor or "default",
+                   actor=a.actor or None, source=a.source or None,
+                   as_json=out.as_json, out=lambda s: print(s, flush=True))
+    out.last = ("watch", {"exit": rc})
+    return rc
+
+
 # ---------- 台账（CLI 侧记录） ----------
-_SKIP_JOURNAL = ("journal", "serve", "tui", "ind")
+_SKIP_JOURNAL = ("journal", "serve", "tui", "ind", "watch")
 
 
 def _cmdline(args):
@@ -355,11 +396,12 @@ def _journal_cli(args, out, ok=True, summary=""):
     if cmd in _SKIP_JOURNAL:
         return
     try:
+        command, data = out.last if out.last else (cmd, {})
         if not summary:
-            command, data = out.last if out.last else (cmd, {})
             summary = _summarize(command, data)
+        rev = (data.get("status") or {}).get("rev") if isinstance(data, dict) else None
         name = getattr(args, "name", "") or Session.current_name() or ""
-        journal.record(name, _cmdline(args), ok=ok, summary=summary, source="cli")
+        journal.record(name, _cmdline(args), ok=ok, summary=summary, source="cli", rev=rev)
     except Exception:
         pass
 def cmd_ind(a, out):
@@ -433,6 +475,8 @@ def build_parser():
                         default=argparse.SUPPRESS, help="机器接口：输出 JSON（schema=1）")
     common.add_argument("--no-color", action="store_true", default=argparse.SUPPRESS,
                         help="禁用 ANSI 颜色")
+    common.add_argument("--if-rev", default=argparse.SUPPRESS,
+                        help="乐观锁：仅当会话仍是该 rev 时才执行（过期报 conflict 且不写盘）")
 
     ap = argparse.ArgumentParser(prog="sim_train", description="A-data 交易模拟训练",
                                  parents=[common])
@@ -497,13 +541,32 @@ def build_parser():
     sv.add_argument("--host", default="127.0.0.1")
     sv.add_argument("--port", type=int, default=8770)
     sv.add_argument("--name", default="")
+    sv.add_argument("--token", action="store_true", help="只打印令牌与带令牌地址（不启服务）")
+    sv.add_argument("--rotate-token", action="store_true", help="轮换令牌（旧令牌立即失效）")
+    sv.add_argument("--no-auth", action="store_true", help="关闭令牌鉴权（不建议）")
     sv.set_defaults(fn=cmd_serve)
 
     jn = sub.add_parser("journal", help="操作台账：谁在哪个通道做了什么", parents=[common])
     jn.add_argument("--since", default="", help="只取该时间戳之后的记录（ISO）")
     jn.add_argument("--limit", type=int, default=50)
     jn.add_argument("--session", default="")
+    jn.add_argument("--since-seq", default="", help="只取 seq 大于它的记录（增量拉取）")
+    jn.add_argument("--actor", default="", help="按操作者过滤：user / agent（逗号分隔）")
+    jn.add_argument("--source", default="", help="按通道过滤：web / console / cli")
     jn.set_defaults(fn=cmd_journal)
+
+    wt = sub.add_parser("watch", parents=[common],
+                        help="等使用者的下一步操作（人操作 → Agent 被唤醒）")
+    wt.add_argument("--session", default="", help="只看某个会话")
+    wt.add_argument("--since-seq", default="", help="起点序号：整数 / now / last（默认=游标）")
+    wt.add_argument("--cursor", default="default", help="游标名（记在 data/cursor.<名>.json）")
+    wt.add_argument("--actor", default="", help="按操作者过滤，Agent 建议用 user")
+    wt.add_argument("--source", default="", help="按通道过滤：web / console / cli")
+    wt.add_argument("--timeout", type=float, default=300.0, help="等待秒数（0=一直等）")
+    wt.add_argument("--once", action="store_true",
+                    help="等到一条即退出（默认行为；显式写出便于后台任务自解释）")
+    wt.add_argument("--follow", action="store_true", help="持续输出（不退出）")
+    wt.set_defaults(fn=cmd_watch)
     t = sub.add_parser("ind", help="指标形态训练（不下单，交互答题）", parents=[common])
     t.add_argument("-c", "--code", required=True)
     t.add_argument("-f", "--freq", default="day", choices=("day", "30min"))
@@ -525,7 +588,7 @@ def main(argv=None):
     out = Output(as_json=as_json, color=color_enabled(force_off=no_color))
     cmd = getattr(args, "cmd", "unknown")
     try:
-        args.fn(args, out)
+        rc = args.fn(args, out) or 0
     except errors.SimError as e:
         out.fail(cmd, e.code, str(e))
         _journal_cli(args, out, ok=False, summary=str(e))
@@ -542,6 +605,6 @@ def main(argv=None):
         _journal_cli(args, out, ok=False, summary=f"内部错误 {type(e).__name__}")
         return 3
     _journal_cli(args, out, ok=True)
-    return 0
+    return rc
 if __name__ == "__main__":
     raise SystemExit(main())

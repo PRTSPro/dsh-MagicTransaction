@@ -2,6 +2,7 @@ r"""端到端冒烟测试：建会话 → 推进 → 防前视 → 买入 → T+
 
 v0.2 追加：停牌/涨跌停不可成交（含真实样本集成）、finish 终态锁、会话删除、尝试对比报表。
 v0.3 追加：渲染原语（显示宽度/表格）、--json 机器接口契约、TUI 面板无头驱动。
+v0.5 追加：一致性（rev/CAS/跨进程锁）、安全（Web 令牌鉴权）、Agent 感知（watch 推送）。
 
 运行：F:\A-data\.venv\Scripts\python.exe apps/sim_train/tests/smoke_test.py
 （数据目录指向临时目录，不污染真实训练记录）
@@ -29,7 +30,7 @@ sys.path.insert(0, str(APPS))
 
 import duckdb  # noqa: E402
 
-from sim_train import Session, SimConfig  # noqa: E402
+from sim_train import Session, SimConfig, errors  # noqa: E402
 from sim_train import render, views  # noqa: E402
 from sim_train.config import DEFAULT_FEES, DEFAULT_RULES  # noqa: E402
 from sim_train.rules import bar_flags, block_reason, limit_pct  # noqa: E402
@@ -268,6 +269,22 @@ r_txt = run_cli("list")
 ok("默认输出为表格（含边框）", "┌" in r_txt.stdout and "名称" in r_txt.stdout)
 ok("--json 输出无表格噪声", "┌" not in r_list.stdout)
 
+rev_now = Session.load("smoke").rev
+r_ir = run_cli("next", "--json", "--name", "smoke", "--if-rev", str(rev_now + 500), "-n", "1")
+try:
+    p_ir = json.loads(r_ir.stdout)
+    ok("--if-rev：过期 rev → conflict + 退出 1",
+       p_ir["ok"] is False and p_ir["error"]["code"] == "conflict" and r_ir.returncode == 1,
+       f"code={p_ir['error']['code']} exit={r_ir.returncode}")
+except Exception as e:
+    ok("--if-rev：过期 rev → conflict + 退出 1", False, f"{type(e).__name__}: {e}")
+ok("--if-rev：过期时不写盘", Session.load("smoke").rev == rev_now, "rev 未变")
+r_ir2 = run_cli("next", "--json", "--name", "smoke", "--if-rev", str(rev_now), "-n", "1")
+p_ir2 = json.loads(r_ir2.stdout)
+ok("--if-rev：正确 rev 放行且 rev+1",
+   p_ir2["ok"] is True and p_ir2["data"]["status"]["rev"] == rev_now + 1 and r_ir2.returncode == 0,
+   f"rev {rev_now} → {p_ir2['data']['status']['rev']}")
+
 # ================= 十、TUI 面板（无头驱动，v0.3） =================
 try:
     import textual  # noqa: F401
@@ -352,49 +369,213 @@ r_e = s_e.finish()
 ok("推进后可正常结算", r_e["bars"] == 2 and len(s_e.state["history"]) == 1)
 s_e.close()
 
+# ---------- 一致性：rev / CAS / 跨进程锁（v0.5.0） ----------
+s_r = Session.create("smoke_rev", SimConfig(CODE, "day", START, END, CAP))
+ok("rev：新建会话为 1", s_r.rev == 1, str(s_r.rev))
+s_r.next(2)
+ok("rev：每次落盘 +1", s_r.rev == 2, str(s_r.rev))
+ok("rev：重新加载读到同一版本", Session.load("smoke_rev").rev == 2)
+ok("rev：status 带 rev", s_r.status()["rev"] == 2)
+
+A = Session.load("smoke_rev")
+B = Session.load("smoke_rev")
+A.next(1)
+try:
+    B.next(1)
+    ok("rev：并发写被 CAS 拒绝", False, "旧句柄竟然写成功（丢失更新）")
+except errors.ConflictError as e:
+    ok("rev：并发写被 CAS 拒绝", e.code == "conflict", e.code)
+ok("rev：盘上未被旧句柄覆盖", Session.load("smoke_rev").rev == A.rev, f"rev={A.rev}")
+F = Session.load("smoke_rev")
+F.check_rev(F.rev)
+ok("rev：前置校验放行正确版本", True)
+try:
+    F.check_rev(F.rev - 1)
+    ok("rev：前置校验拒绝陈旧版本", False, "陈旧 rev 竟然通过")
+except errors.ConflictError as e:
+    ok("rev：前置校验拒绝陈旧版本", e.code == "conflict", e.code)
+D = Session.load("smoke_rev")
+Session.delete("smoke_rev")
+try:
+    D.next(1)
+    ok("rev：已删除会话不可复活", False, "删除后旧句柄仍写入")
+except errors.ConflictError as e:
+    ok("rev：已删除会话不可复活", e.code == "conflict", e.code)
+
+# 同进程双线程：barrier 保证两边都先 load 再写 → 恰好一个成功
 import threading  # noqa: E402
+
+Session.create("smoke_conc", SimConfig(CODE, "day", START, END, CAP))
+bar = threading.Barrier(2)
+conc = {"ok": 0, "conflict": 0}
+
+
+def _race():
+    s = Session.load("smoke_conc")
+    bar.wait()
+    try:
+        s.next(1)
+        conc["ok"] += 1
+    except errors.ConflictError:
+        conc["conflict"] += 1
+
+
+_th = [threading.Thread(target=_race) for _ in range(2)]
+for t in _th:
+    t.start()
+for t in _th:
+    t.join()
+ok("并发：两线程同时写恰好一成功一冲突", conc == {"ok": 1, "conflict": 1}, str(conc))
+ok("并发：最终 rev 只 +1", Session.load("smoke_conc").rev == 2, str(Session.load("smoke_conc").rev))
+
+# 跨进程：文件锁保证 read-modify-write 不丢（不加锁的对照见工作区记录：8×50 只到 224）
+import time  # noqa: E402
+
+CNT = Path(TMP) / "cnt.txt"
+CHILD = Path(TMP) / "lock_child.py"
+CHILD.write_text(
+    "import sys\n"
+    "sys.path.insert(0, r'%s')\n"
+    "import os\n"
+    "os.environ['SIM_TRAIN_DATA'] = sys.argv[2]\n"
+    "from sim_train import locking\n"
+    "p = sys.argv[1]\n"
+    "for _ in range(25):\n"
+    "    with locking.exclusive('sessions'):\n"
+    "        v = int(open(p).read())\n"
+    "        open(p, 'w').write(str(v + 1))\n" % str(APPS).replace("\\", "/"),
+    encoding="utf-8")
+CNT.write_text("0", encoding="utf-8")
+_env_c = {**os.environ, "SIM_TRAIN_DATA": TMP}
+_ps = [subprocess.Popen([sys.executable, str(CHILD), str(CNT), TMP], env=_env_c,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for _ in range(4)]
+for p in _ps:
+    p.wait()
+ok("跨进程锁：4 进程 × 25 次读改写 = 100", CNT.read_text(encoding="utf-8") == "100",
+   CNT.read_text(encoding="utf-8"))
+
+# ---------- Web 控制台：令牌 + rev 冲突（v0.5.0） ----------
+import urllib.error  # noqa: E402
 import urllib.request  # noqa: E402
 from http.server import ThreadingHTTPServer  # noqa: E402
 
+from sim_train import auth  # noqa: E402
 from sim_train import journal as journal_mod  # noqa: E402
 from sim_train.web import _Handler  # noqa: E402
 
 journal_mod.JOURNAL = Path(TMP) / "journal.jsonl"
+TOKEN = auth.ensure_token()
+ok("令牌：32 位十六进制", len(TOKEN) == 32 and all(c in "0123456789abcdef" for c in TOKEN))
+ok("令牌：掩码不泄露全量", auth.mask(TOKEN) != TOKEN and TOKEN[:4] in auth.mask(TOKEN))
+ok("令牌：常量时间比较可用", auth.verify(TOKEN) and not auth.verify(TOKEN[:-1] + "0"))
+
 Session.create("smoke_web", SimConfig(CODE, "day", START, END, CAP))
 srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+srv.sim_auth = True
+srv.sim_token = TOKEN
 PORT = srv.server_address[1]
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 BASE = f"http://127.0.0.1:{PORT}"
 
 
-def _get(path):
-    with urllib.request.urlopen(BASE + path, timeout=10) as r:
-        return r.status, r.read().decode("utf-8")
+def _req(path, obj=None, token=None):
+    data = None if obj is None else json.dumps(obj).encode("utf-8")
+    req = urllib.request.Request(BASE + path, data=data)
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    if token:
+        req.add_header("X-Sim-Token", token)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return r.status, r.read().decode("utf-8")
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode("utf-8")
 
 
-def _post(path, obj):
-    req = urllib.request.Request(BASE + path, data=json.dumps(obj).encode("utf-8"),
-                                 headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=10) as r:
-        return r.status, r.read().decode("utf-8")
+def _get(path, token=None):
+    return _req(path, None, token)
+
+
+def _post(path, obj, token=None):
+    return _req(path, obj, token)
 
 
 try:
     st_w, html = _get("/")
-    ok("Web：首页可服务", st_w == 200 and "sim_train 控制台" in html, f"{len(html)} 字节")
+    ok("Web：首页可服务（页面本身不含数据）",
+       st_w == 200 and "sim_train 控制台" in html, f"{len(html)} 字节")
     st_w, body = _get("/api/state")
-    ok("Web：状态接口", st_w == 200 and json.loads(body)["ok"] is True)
-    st_w, body = _post("/api/cmd", {"cmd": "n 2"})
+    ok("Web：无令牌 → 401",
+       st_w == 401 and json.loads(body)["error"]["code"] == "unauthorized", f"HTTP {st_w}")
+    st_w, body = _get("/api/state", token="0" * 32)
+    ok("Web：错误令牌 → 401", st_w == 401, f"HTTP {st_w}")
+    st_w, body = _get("/api/state?token=" + TOKEN)
+    ok("Web：查询参数令牌可通（页面首次打开用）",
+       st_w == 200 and json.loads(body)["ok"] is True)
+    st_w, body = _get("/api/state", token=TOKEN)
+    d_w = json.loads(body)["data"]
+    rev0 = d_w["status"]["rev"]
+    ok("Web：状态带 rev", isinstance(rev0, int) and rev0 > 0, f"rev={rev0}")
+    st_w, body = _post("/api/cmd", {"cmd": "n 2", "rev": rev0}, token=TOKEN)
     j_w = json.loads(body)
     ok("Web：命令接口", bool(j_w.get("ok")) and "推进 2 根" in j_w.get("message", ""),
        j_w.get("message"))
-    st_w, body = _get("/api/journal?limit=5")
+    ok("Web：返回新 rev", j_w.get("rev") == rev0 + 1, f"rev {rev0} → {j_w.get('rev')}")
+    st_w, body = _post("/api/cmd", {"cmd": "n 1", "rev": rev0}, token=TOKEN)
+    j_c = json.loads(body)
+    ok("Web：陈旧 rev → 409 conflict + 附最新快照",
+       st_w == 409 and j_c["error"]["code"] == "conflict"
+       and j_c["data"]["status"]["rev"] == j_w["rev"], f"HTTP {st_w}")
+    st_w, body = _post("/api/cmd", {"cmd": "n 1", "rev": None}, token=TOKEN)
+    ok("Web：不带 rev 不做前置校验（兼容旧前端）", json.loads(body)["ok"] is True)
+    st_w, body = _post("/api/cmd", {"cmd": "n 1"}, token=None)
+    ok("Web：无令牌写操作 → 401", st_w == 401)
+    st_w, body = _get("/api/journal?limit=5&actor=user", token=TOKEN)
     entries_w = json.loads(body)["data"]["entries"]
-    ok("Web：台账记录使用者操作",
-       any(e.get("actor") == "user" and e.get("source") == "web" for e in entries_w),
+    ok("Web：台账记录使用者操作且带 seq/rev",
+       bool(entries_w) and all(e.get("seq", 0) > 0 for e in entries_w)
+       and entries_w[-1].get("rev") is not None,
        f"{len(entries_w)} 条")
-    st_w, body = _post("/api/cmd", {"cmd": "zzz"})
+    st_w, body = _get("/api/whoami", token=TOKEN)
+    ok("Web：whoami 只回掩码", TOKEN not in body and json.loads(body)["data"]["auth"] is True)
+    st_w, body = _post("/api/cmd", {"cmd": "zzz"}, token=TOKEN)
     ok("Web：非法命令 ok=false", json.loads(body)["ok"] is False)
+    st_w, body = _post("/api/cmd", {"cmd": "n 1", "rev": rev0, "session": "smoke_web"}, token=TOKEN)
+    ok("Web：指定会话 + 陈旧 rev 仍 409", st_w == 409, f"HTTP {st_w}")
+
+    # ---------- Agent 感知：watch 推送（v0.5.0） ----------
+    _env_w = {**os.environ, "SIM_TRAIN_DATA": TMP, "PYTHONIOENCODING": "utf-8"}
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "sim_train", "watch", "--once", "--json",
+         "--timeout", "25", "--since-seq", "now", "--actor", "user"],
+        cwd=str(APPS), env=_env_w, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding="utf-8")
+    time.sleep(1.5)                       # 等它挂上游标
+    _post("/api/cmd", {"cmd": "st"}, token=TOKEN)     # 使用者在网页上的一次操作
+    try:
+        out_w, err_w = proc.communicate(timeout=25)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        out_w, err_w = proc.communicate()
+    lines_w = [json.loads(x) for x in out_w.strip().splitlines() if x.strip()]
+    ok("watch：被使用者操作唤醒并退出 0", proc.returncode == 0,
+       f"rc={proc.returncode} err={err_w[:60]}")
+    ev_w = lines_w[0]["data"]["event"] if lines_w else {}
+    ok("watch：事件内容正确（web/使用者/st）",
+       ev_w.get("source") == "web" and ev_w.get("actor") == "user" and ev_w.get("cmd") == "st",
+       str(ev_w.get("cmd")))
+    t0_w = time.time()
+    r_to = run_cli("watch", "--once", "--json", "--timeout", "1", "--since-seq", "now")
+    try:
+        p_to = json.loads(r_to.stdout)
+        ok("watch：超时退出 2 且 code=timeout",
+           r_to.returncode == 2 and p_to["error"]["code"] == "timeout",
+           f"rc={r_to.returncode} code={p_to['error']['code']}")
+    except Exception as e:
+        ok("watch：超时退出 2 且 code=timeout", False, f"{type(e).__name__}: {e}")
+    r_h = run_cli("journal", "--json", "--since-seq", "0", "--actor", "user", "--limit", "3")
+    ok("journal：--since-seq/--actor 过滤可用",
+       json.loads(r_h.stdout)["data"]["count"] > 0)
 finally:
     srv.shutdown()
     srv.server_close()

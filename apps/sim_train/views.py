@@ -21,7 +21,7 @@ def status_view(st, cfg=None, pal=None):
     lines = [
         pal.bold(head),
         f"  第 {st['attempt']} 次尝试 · {state} · 时钟 {st.get('clock') or '-'} · "
-        f"已揭示 {st['revealed']}/{st['total_bars']} 根{tag}",
+        f"已揭示 {st['revealed']}/{st['total_bars']} 根{tag} · rev {st.get('rev', 0)}",
         grid([
             ("现金", fmt_money(st.get("cash"))),
             ("持仓", f"{fmt_int(st.get('qty'))} 股"),
