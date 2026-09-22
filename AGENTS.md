@@ -327,7 +327,16 @@ md_tools.exe query-ind --freq day --start 20240101 --end 20260918 --out r.duckdb
   全屏版只作 `tui --full` 备选。判据：**不做屏幕级重绘** —— 控制台模式每条命令只追加新内容
   （实测 3 条命令共 8 次绝对定位，且全部来自 ConPTY 的输入行处理）；
   全屏模式同场景 27 次，且写的是「屏幕帧」而非日志（倍率不是重点，形态才是）。
-- **ConPTY 会用 `ESC[K`/`ESC[nX`/`ESC[nC` 替我省略空格**（2026-09-22 踩过）→ 从终端转录回读时
+- **我（Agent）创建的终端只能落在「底部工作台」**（2026-09-22 查证）→ dsh-better-sidebar 的
+  `reconcileAgentTerminals` 只遍历 `state.bottomSplits`，新增 agent 终端一律
+  `openTabInBottomPane`；右侧栏那条路是 DSH 原生侧边栏的 page 类型（用户在「+」菜单自己开），
+  与 `terminal_create` 不是同一条链路。工具签名也只有 `title`/`command`，没有落点参数。
+- **终端每会话上限 3（UI + Agent 共用同一个 pty 池）**（2026-09-22 查证）→ `PtyManager` 按 sessionId
+  统计**全部** pty，`>= maxPerSession`（默认 3）直接抛 `terminal limit reached (3) for this session`；
+  而侧卡片「+」菜单的可用性只数 UI 终端（`uiTerminalCount` 显式排除 agent tab）——
+  **菜单显示可用 ≠ 真能开**。
+  ✅ 开新终端前先 `terminal_close` 不用的；同一会话内「我的终端 + 用户 UI 终端」合计 ≤ 3。
+  ✅ 能不进 pty 的活就别进：单次命令用 `pwsh` 工具，只有需要**常驻交互**时才用终端。- **ConPTY 会用 `ESC[K`/`ESC[nX`/`ESC[nC` 替我省略空格**（2026-09-22 踩过）→ 从终端转录回读时
   这些「行内优化」被去掉后，表格对齐看起来会错位（如 `收益+0.00%`），**但那只是回读假象**；
   校验对齐要在非 tty 下抓原始输出（本仓库 `smoke_test.py` 的渲染断言即如此）。
 - **判缺口必须带成交量**：停牌股返回**零成交占位 K 线**（`vol=0`，价格列可能仍有值）——
