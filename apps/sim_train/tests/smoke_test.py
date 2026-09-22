@@ -23,7 +23,11 @@ for _s in (sys.stdout, sys.stderr):
     except Exception:
         pass
 
-TMP = tempfile.mkdtemp(prefix="sim_train_test_")
+
+# 沙箱改为 workspace-write 后，%TEMP% 里无法再建子目录（WinError 5）→ 测试数据放工作区内（data/ 已忽略）
+TMP = str(Path(__file__).resolve().parents[1] / "data" / "smoketest")
+shutil.rmtree(TMP, ignore_errors=True)
+os.makedirs(TMP, exist_ok=True)
 os.environ["SIM_TRAIN_DATA"] = TMP
 APPS = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(APPS))
@@ -251,7 +255,7 @@ try:
 except Exception as e:
     ok("--json：错误契约（code/exit）", False, f"{type(e).__name__}: {e}")
 
-r_ns = run_cli("status", "--json", data_dir=tempfile.mkdtemp(prefix="sim_empty_"))
+r_ns = run_cli("status", "--json", data_dir=os.path.join(TMP, "empty_data"))
 try:
     p_ns = json.loads(r_ns.stdout)
     ok("--json：无会话错误码", p_ns["error"]["code"] == "no_session", p_ns["error"]["code"])
@@ -457,7 +461,7 @@ ok("跨进程锁：4 进程 × 25 次读改写 = 100", CNT.read_text(encoding="u
 # ---------- Web 控制台：令牌 + rev 冲突（v0.5.0） ----------
 import urllib.error  # noqa: E402
 import urllib.request  # noqa: E402
-from http.server import ThreadingHTTPServer  # noqa: E402
+from sim_train.web import make_server  # noqa: E402
 
 from sim_train import auth  # noqa: E402
 from sim_train import journal as journal_mod  # noqa: E402
@@ -470,7 +474,7 @@ ok("令牌：掩码不泄露全量", auth.mask(TOKEN) != TOKEN and TOKEN[:4] in 
 ok("令牌：常量时间比较可用", auth.verify(TOKEN) and not auth.verify(TOKEN[:-1] + "0"))
 
 Session.create("smoke_web", SimConfig(CODE, "day", START, END, CAP))
-srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+srv = make_server("127.0.0.1", 0)
 srv.sim_auth = True
 srv.sim_token = TOKEN
 PORT = srv.server_address[1]

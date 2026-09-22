@@ -18,7 +18,7 @@ import subprocess
 import sys
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 from . import auth, console, errors, journal
@@ -371,7 +371,9 @@ def _journal_payload(query):
 
 
 class _Handler(BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
+    # 单线程服务器：不能用 HTTP/1.1 keep-alive，否则一条长连接会把整个服务占死
+    protocol_version = "HTTP/1.0"
+    timeout = 30          # 客户端连上不发言也不会把服务器挂住
     server_version = "sim_train-web/0.5"
 
     def log_message(self, fmt, *args):  # 精简日志
@@ -473,6 +475,15 @@ class _Handler(BaseHTTPRequestHandler):
             self._send({"ok": False, "error": {"code": "not_found", "message": path}}, status=404)
 
 
+
+# 单线程 HTTP 服务器（2026-09-22 稳定性实验）
+# 服务多次以 0xC0000005 原生崩溃，faulthandler 显示崩在主线程空闲于 select()（内存损坏特征）。
+# 请求处理此前已整体串行化（_REQ_LOCK），唯一剩下的并发就是 ThreadingHTTPServer 的每连接一线程。
+# 代价：请求不再并行 —— 单用户控制台，1.5 秒轮询一次、毫秒级响应，可接受。
+# 配套：_Handler.protocol_version = HTTP/1.0，否则浏览器长连接会占死单线程。
+def make_server(host="127.0.0.1", port=8770, handler=None):
+    return HTTPServer((host, port), handler or _Handler)
+
 def serve_daemon(host="127.0.0.1", port=8770, use_auth=True, backoff=3.0):
     """看门狗：真正的服务跑在子进程里，崩了（含原生崩溃）自动拉起
 
@@ -513,8 +524,7 @@ def serve(host="127.0.0.1", port=8770, quiet=False, use_auth=True, token=None):
     except Exception:
         pass
     Session.shared_market = True      # 复用进程级行情连接（配合 _REQ_LOCK 串行化）
-    httpd = ThreadingHTTPServer((host, port), _Handler)
-    httpd.daemon_threads = True
+    httpd = make_server(host, port)
     httpd.sim_auth = bool(use_auth)
     httpd.sim_token = token
     url = "http://%s:%d/" % (host, port)

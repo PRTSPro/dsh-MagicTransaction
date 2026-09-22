@@ -359,6 +359,13 @@ md_tools.exe query-ind --freq day --start 20240101 --end 20260918 --out r.duckdb
   都读不了）→ 造成过一次事故：技能放进去后 /mtw 失效、git 无法读取该路径、分支错乱（强推才修好）。
   ✅ 项目级技能的正确位置是 **<项目根>/.agents/skills/<名>/SKILL.md**（DSH 的另一个项目级根，读写正常）。
   另：F: 为 exFAT → DSH 的 write/edit 原子写会失败，须先在 %TEMP% 暂存再拷入（用完即删）。
+- **workspace-write 沙箱下 CIM/schtasks 全被拒**（2026-09-22 实测）：
+  Get-CimInstance / Invoke-CimMethod / Get-NetTCPConnection / schtasks 一律失败——
+  其中 Get-NetTCPConnection 是 **静默返回空**，会把「服务在跑」误判成「未监听」（踩过）。
+  ✅ 存活判据一律用 socket："python -c "import socket;socket.create_connection((chr(39)+chr(39)占位))"" 或直接跑 
+  apps/sim_train/tests/soak_probe.py（它用 socket 探活并写 soak.log）。
+  ✅ 服务改由 **pwsh 后台任务** 拉起（沙箱内唯一能跨轮次存活的通道）；
+  keeper 计划任务仍能自愈（它跑在我沙箱之外，WMI 可用），但我无法查询/触发它。
 - **F 盘为 exFAT（不支持硬链接）**（2026-09-22 踩过）→ DSH 的 `write`/`edit` 工具原子写
   在 `F:\A-data` 下**一律失败**（报 `EISDIR ... link`）；改法：先写系统临时目录（%TEMP%，C 盘 NTFS）
   再用 `Copy-Item` 落盘，或直接用 Python 写。
