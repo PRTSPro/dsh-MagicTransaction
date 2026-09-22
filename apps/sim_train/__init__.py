@@ -8,7 +8,7 @@
   三者共用同一 Session 核心与同一份会话状态
 - 会话状态存本目录 data/（不入库），同一行情可反复重练对比
 """
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 from .config import DATA_DIR, DB_IND, DB_V2, DEFAULT_FEES, DEFAULT_RULES
 from .market import MarketData

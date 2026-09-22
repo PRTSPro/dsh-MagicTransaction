@@ -339,6 +339,66 @@ _panel = console.panel(s_c, _p)
 ok("控制台：面板块自洽（状态 + K 线）", "会话 smoke_console" in _panel and "K 线" in _panel)
 s_c.close()
 
+# ================= 十二、结算守卫与 Web 控制台（v0.3.2） =================
+s_e = Session.create("smoke_empty", SimConfig(CODE, "day", START, END, CAP))
+expect_error("未推进即结算被拒", lambda: s_e.finish(), "尚未推进")
+prev_e = s_e.replay()
+ok("未推进重练不产生结算记录",
+   prev_e.get("settled") is False and len(s_e.state["history"]) == 0
+   and s_e.state["attempt"] == 2,
+   f"settled={prev_e.get('settled')} attempt={s_e.state['attempt']}")
+s_e.next(2)
+r_e = s_e.finish()
+ok("推进后可正常结算", r_e["bars"] == 2 and len(s_e.state["history"]) == 1)
+s_e.close()
+
+import threading  # noqa: E402
+import urllib.request  # noqa: E402
+from http.server import ThreadingHTTPServer  # noqa: E402
+
+from sim_train import journal as journal_mod  # noqa: E402
+from sim_train.web import _Handler  # noqa: E402
+
+journal_mod.JOURNAL = Path(TMP) / "journal.jsonl"
+Session.create("smoke_web", SimConfig(CODE, "day", START, END, CAP))
+srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+PORT = srv.server_address[1]
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+BASE = f"http://127.0.0.1:{PORT}"
+
+
+def _get(path):
+    with urllib.request.urlopen(BASE + path, timeout=10) as r:
+        return r.status, r.read().decode("utf-8")
+
+
+def _post(path, obj):
+    req = urllib.request.Request(BASE + path, data=json.dumps(obj).encode("utf-8"),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return r.status, r.read().decode("utf-8")
+
+
+try:
+    st_w, html = _get("/")
+    ok("Web：首页可服务", st_w == 200 and "sim_train 控制台" in html, f"{len(html)} 字节")
+    st_w, body = _get("/api/state")
+    ok("Web：状态接口", st_w == 200 and json.loads(body)["ok"] is True)
+    st_w, body = _post("/api/cmd", {"cmd": "n 2"})
+    j_w = json.loads(body)
+    ok("Web：命令接口", bool(j_w.get("ok")) and "推进 2 根" in j_w.get("message", ""),
+       j_w.get("message"))
+    st_w, body = _get("/api/journal?limit=5")
+    entries_w = json.loads(body)["data"]["entries"]
+    ok("Web：台账记录使用者操作",
+       any(e.get("actor") == "user" and e.get("source") == "web" for e in entries_w),
+       f"{len(entries_w)} 条")
+    st_w, body = _post("/api/cmd", {"cmd": "zzz"})
+    ok("Web：非法命令 ok=false", json.loads(body)["ok"] is False)
+finally:
+    srv.shutdown()
+    srv.server_close()
+
 # ================= 汇总 =================
 print()
 fails = [c for c in checks if not c[1]]

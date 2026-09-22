@@ -316,10 +316,16 @@ class Session:
         }
 
     def finish(self):
-        """结算本尝试并锁定（幂等：重复调用返回同一份记录）"""
+        """结算本尝试并锁定（幂等：重复调用返回同一份记录；尚未推进则拒绝）
+
+        尚未推进（0 根）时结算会产生空壳记录（收益/基准全 0），故直接拒绝 ——
+        replay() 对此另有容忍（见下）。
+        """
         hist = self.state["history"]
         if self.finished and hist and hist[-1].get("attempt") == self.state["attempt"]:
             return hist[-1]
+        if self.state["revealed"] == 0:
+            raise errors.NotStartedError("本次尝试尚未推进（0 根 K 线），先 next 再 finish")
         res = self._result()
         if hist and hist[-1].get("attempt") == self.state["attempt"]:
             hist[-1] = res
@@ -330,8 +336,18 @@ class Session:
         return res
 
     def replay(self):
-        """同一行情重练：结算当前尝试并入历史，状态重置，尝试次数 +1"""
-        prev = self.finish()
+        """同一行情重练：有进展则结算入历史，然后重置、尝试次数 +1
+
+        未推进过（0 根）时不产生结算记录，返回 settled=False 的占位信息。
+        """
+        hist = self.state["history"]
+        if self.finished and hist and hist[-1].get("attempt") == self.state["attempt"]:
+            prev = hist[-1]
+        elif self.state["revealed"] > 0:
+            prev = self.finish()
+        else:
+            prev = {"attempt": self.state["attempt"], "total_return": 0.0,
+                    "buy_hold_return": 0.0, "trades": 0, "settled": False}
         self.state.update({"attempt": self.state["attempt"] + 1, "clock": None,
                            "revealed": 0, "first_close": None, "last_close": None,
                            "equity_curve": [], "finished": False})

@@ -14,10 +14,10 @@ import json
 import sys
 from pathlib import Path
 
-from . import errors, views
+from . import errors, journal, views
 from .config import DEFAULT_FEES, DEFAULT_RULES, FREQS
 from .market import MarketData, norm_time
-from .render import color_enabled, Palette
+from .render import Palette, color_enabled, table
 from .session import Session, SimConfig
 from .training import IndTrainer, save_summary
 
@@ -40,8 +40,10 @@ class Output:
     def __init__(self, as_json=False, color=False):
         self.as_json = bool(as_json)
         self.pal = Palette(False if self.as_json else bool(color))
+        self.last = None
 
     def emit(self, command, data, text=""):
+        self.last = (command, data)
         if self.as_json:
             print(json.dumps({"schema": SCHEMA, "ok": True, "command": command,
                               "data": _jsonable(data)}, ensure_ascii=False))
@@ -187,9 +189,12 @@ def cmd_replay(a, out):
     s = pick(a.name)
     prev = s.replay()
     st = s.status()
-    text = (f"第 {prev['attempt']} 次结算：收益 {prev['total_return']:+.2%}"
-            f"（买入持有 {prev['buy_hold_return']:+.2%}，成交 {prev['trades']} 笔）\n"
-            f"已重置为第 {st['attempt']} 次尝试，同一行情重练。next 开始。")
+    if prev.get("settled", True):
+        head = (f"第 {prev['attempt']} 次结算：收益 {prev['total_return']:+.2%}"
+                f"（买入持有 {prev['buy_hold_return']:+.2%}，成交 {prev['trades']} 笔）")
+    else:
+        head = f"第 {prev['attempt']} 次尝试尚未推进（0 根），未产生结算记录"
+    text = head + f"\n已重置为第 {st['attempt']} 次尝试，同一行情重练。next 开始。"
     out.emit("replay", {"previous": prev, "status": st}, text)
 
 
@@ -270,6 +275,93 @@ def cmd_tui(a, out):
         run_console(s, clear_between=a.clear, pal=out.pal)
         mode = "console"
     out.emit("tui", {"session": s.name, "mode": mode, "started": True}, "")
+def cmd_serve(a, out):
+    """本地 Web 控制台（使用者界面；与 CLI 共用同一份会话状态）"""
+    from .web import serve
+    if out.as_json:
+        raise errors.BadArgsError("serve 是常驻服务，不支持 --json；机器接口请用其他子命令")
+    if a.name:
+        Session.load(a.name).set_current()
+    out.note(f"（服务监听 {a.host}:{a.port}，只对本机可见）")
+    serve(host=a.host, port=a.port)
+
+
+def cmd_journal(a, out):
+    """操作台账：谁（使用者 / Agent）在哪个通道做了什么"""
+    entries = journal.read(since=a.since or None, limit=a.limit, session=a.session or None)
+    data = {"entries": entries, "path": str(journal.path()), "count": len(entries)}
+    if out.as_json:
+        out.emit("journal", data)
+        return
+    if not entries:
+        out.emit("journal", data, "（台账为空）")
+        return
+    rows = []
+    for e in entries:
+        rows.append([str(e.get("ts", ""))[11:],
+                     "Agent" if e.get("actor") == "agent" else "使用者",
+                     str(e.get("source", "")), str(e.get("session", "")), str(e.get("cmd", "")),
+                     "OK" if e.get("ok") else "FAIL", str(e.get("summary", ""))[:44]])
+    text = out.pal.bold(f"操作台账 {journal.path()}") + "\n" + table(
+        ["时间", "操作者", "通道", "会话", "命令", "结果", "摘要"], rows,
+        aligns=["left", "left", "left", "left", "left", "left", "left"])
+    out.emit("journal", data, text)
+
+
+# ---------- 台账（CLI 侧记录） ----------
+_SKIP_JOURNAL = ("journal", "serve", "tui", "ind")
+
+
+def _cmdline(args):
+    parts = [str(getattr(args, "cmd", "?"))]
+    for key in ("name", "qty", "amount", "n", "code", "freq", "start", "end", "out", "session"):
+        v = getattr(args, key, None)
+        if v not in (None, "", 0, False):
+            parts.append(f"{key}={v}")
+    return " ".join(parts)
+
+
+def _summarize(command, data):
+    if not isinstance(data, dict):
+        return ""
+    if command == "status":
+        st = data.get("status") or {}
+        return f"收益 {st.get('return', 0):+.2%} 持仓 {st.get('qty', 0)} 股"
+    if command == "next":
+        st = data.get("status") or {}
+        return f"推进 {len(data.get('bars') or [])} 根 → 时钟 {st.get('clock') or '-'}"
+    if command in ("buy", "sell"):
+        tr = data.get("trade") or {}
+        return f"{'买入' if command == 'buy' else '卖出'} {tr.get('qty')} 股 @ {tr.get('price')}"
+    if command == "finish":
+        r = data.get("result") or {}
+        return f"结算：收益 {r.get('total_return', 0):+.2%}"
+    if command == "replay":
+        st = data.get("status") or {}
+        return f"重练 → 第 {st.get('attempt')} 次尝试"
+    if command == "new":
+        return f"新建会话 {data.get('session')}"
+    if command == "rm":
+        return f"删除会话 {data.get('name')}"
+    if command == "list":
+        return f"会话 {len((data.get('sessions') or []))} 个"
+    if command == "report":
+        return f"报表 {len(data.get('rows') or [])} 行"
+    return ""
+
+
+def _journal_cli(args, out, ok=True, summary=""):
+    cmd = str(getattr(args, "cmd", "?"))
+    if cmd in _SKIP_JOURNAL:
+        return
+    try:
+        if not summary:
+            command, data = out.last if out.last else (cmd, {})
+            summary = _summarize(command, data)
+        name = getattr(args, "name", "") or Session.current_name() or ""
+        journal.record(name, _cmdline(args), ok=ok, summary=summary, source="cli")
+    except Exception:
+        pass
 def cmd_ind(a, out):
     if out.as_json:
         raise errors.BadArgsError("ind 是交互式答题训练，不支持 --json")
@@ -401,6 +493,17 @@ def build_parser():
     tu.add_argument("--clear", action="store_true", help="控制台模式每条命令清屏")
     tu.add_argument("--no-tui", action="store_true", help="强制降级为一次性状态输出")
     tu.set_defaults(fn=cmd_tui)
+    sv = sub.add_parser("serve", help="启动本地 Web 控制台（使用者界面）", parents=[common])
+    sv.add_argument("--host", default="127.0.0.1")
+    sv.add_argument("--port", type=int, default=8770)
+    sv.add_argument("--name", default="")
+    sv.set_defaults(fn=cmd_serve)
+
+    jn = sub.add_parser("journal", help="操作台账：谁在哪个通道做了什么", parents=[common])
+    jn.add_argument("--since", default="", help="只取该时间戳之后的记录（ISO）")
+    jn.add_argument("--limit", type=int, default=50)
+    jn.add_argument("--session", default="")
+    jn.set_defaults(fn=cmd_journal)
     t = sub.add_parser("ind", help="指标形态训练（不下单，交互答题）", parents=[common])
     t.add_argument("-c", "--code", required=True)
     t.add_argument("-f", "--freq", default="day", choices=("day", "30min"))
@@ -423,20 +526,22 @@ def main(argv=None):
     cmd = getattr(args, "cmd", "unknown")
     try:
         args.fn(args, out)
-        return 0
     except errors.SimError as e:
         out.fail(cmd, e.code, str(e))
+        _journal_cli(args, out, ok=False, summary=str(e))
         return 1
     except FileNotFoundError as e:
         out.fail(cmd, "not_found", str(e))
+        _journal_cli(args, out, ok=False, summary=str(e))
         return 1
     except KeyboardInterrupt:
         out.fail(cmd, "interrupted", "已中断")
         return 130
     except Exception as e:  # noqa: BLE001 —— 兜底：内部错误与业务错误分开报告
         out.fail(cmd, "internal", f"{type(e).__name__}: {e}")
+        _journal_cli(args, out, ok=False, summary=f"内部错误 {type(e).__name__}")
         return 3
-
-
+    _journal_cli(args, out, ok=True)
+    return 0
 if __name__ == "__main__":
     raise SystemExit(main())

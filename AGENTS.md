@@ -43,13 +43,18 @@ A 股分钟级行情库：**后复权 1min（35.3 亿行 × 4304 交易日）、
   （`ratatui`，单二进制制品模式）；**机器接口（JSON 契约）先行冻结**，迁移时两侧互验
 - 参照实现：`apps\sim_train\` v0.3.0 已按三条约定落地（人读表格 + `--json` schema=1 +
   TUI 面板 + 非 tty 降级）—— 迁 Rust 时以它为准绳
+- **人读视图三形态（2026-09-22 用户确认，v0.4.0 落地框架）**：
+  ① CLI 表格（单步/脚本化）② 终端控制台 `tui`（只追加、滚动安全）③ **本地 Web 控制台** `serve`
+  （常驻共享操作台：浏览器窗口或 DSH 侧边栏内嵌浏览器，与 Agent 对话同屏）。
+  三者 + `--json` 共用同一份会话状态与同一套命令语义（`console.dispatch`），界面层零业务逻辑；
+  「使用者操作 → Agent 感知」由**操作台账** `data/journal.jsonl`（`sim_train journal --json`）承载。
 - 归属：交互式界面仍归 `apps\`（Python 第四类职责）；长期重复运行的计算/写入仍归
   `scripts\md_tools\` 子命令 —— TUI 只是外壳，不新增计算资产
 
 ### 推进顺序（先易后难，每步三条约定全绿才算完成）
 
 1. `apps\sim_train\`：输出可读性改造 → `--json` 契约 → 交易 TUI（K 线 / 持仓 / 下单 / 复盘面板）
-   —— **v0.3.0 已完成（Python/textual 打样）**；下一步按同一 JSON 契约迁 Rust 并两侧互验
+   —— **v0.4.0 已完成框架初版（CLI + 终端控制台 + Web 控制台 + 操作台账）**；形态定型后再按同一 JSON 契约迁 Rust；后续迭代见 sim_train README 路线图
 2. 数据库侧：查询、巡检、日更的 TUI 面板（进度、健康、缺口），与 `_state\` 状态联动
 3. 财务域：财报 / 公告浏览与指标核对面板
 4. Agent 通道：以结构化 CLI 为主驱动上述界面；PTY 仅用于必须交互的场景
@@ -122,7 +127,7 @@ A 股分钟级行情库：**后复权 1min（35.3 亿行 × 4304 交易日）、
 | 运行状态 | `F:\A-data\_state\`（`v2_health.json`=健康检查, `质检\`=质检与性能产物, `分钟\`=通道健康, `财务\`=财务链路状态与日志）|
 | 元数据 | `F:\A-data\元数据\`（**交易日历**（日更脚本依赖）/ 全量标的_含退市 / **标的可用性 / 缺因子清单**；`_备份\`=改前备份）|
 | 脚本（v2） | `F:\A-data\scripts\v2\{落地,元数据,质检}\`；Rust 引擎 `scripts\md_tools\`（`main.rs`=分发/build-biz/archive-month，`ind.rs`=指标域 build-ind/query-ind）|
-| 应用 | `F:\A-data\apps\sim_train\`（交易模拟训练 CLI+库：逐日/分钟回放、同行情重练、指标形态训练、尝试对比报表；交易约束（停牌/涨跌停封板不可成交，可 --ignore-* 关闭）；只读业务库/指标库，会话数据在 `apps\sim_train\data\` 不入 git）|
+| 应用 | `F:\A-data\apps\sim_train\`（交易模拟训练：CLI + 终端控制台 + **本地 Web 控制台** + Python 库；逐日/分钟回放、同行情重练、指标形态训练、尝试对比报表；交易约束（停牌/涨跌停封板不可成交，可 --ignore-* 关闭）；人读三形态 + `--json` 机器接口 + 操作台账；只读业务库/指标库，会话数据在 `apps\sim_train\data\` 不入 git）|
 | 文档 | `F:\A-data\docs\`（`迁移_20260917\` 方案与调研；`质检\` 验收报告）|
 | 工作区 | `F:\A-data\工作区\<任务名>_<YYYYMMDD>\`（临时脚本 / 过程文件 / 交付物，见下节）|
 
@@ -327,6 +332,11 @@ md_tools.exe query-ind --freq day --start 20240101 --end 20260918 --out r.duckdb
   全屏版只作 `tui --full` 备选。判据：**不做屏幕级重绘** —— 控制台模式每条命令只追加新内容
   （实测 3 条命令共 8 次绝对定位，且全部来自 ConPTY 的输入行处理）；
   全屏模式同场景 27 次，且写的是「屏幕帧」而非日志（倍率不是重点，形态才是）。
+- **DSH 侧边栏内嵌浏览器默认封禁本机地址**（2026-09-22 踩过）→ 插件 `browserAllowedLoopback`
+  白名单默认为空（防护设计：免被浏览页面探测本机服务），报「已阻止：不允许在浏览器中访问本机或内部地址」。
+  ✅ 设置 → 侧边卡片 → 浏览器卡片 →「允许访问的本机地址」填 `127.0.0.1:<port>`（逗号分隔多个）；
+  或写 `~/.dsh/settings.yaml` 的 `dsh-better-sidebar.browserAllowedLoopback`（可能需重载生效）。
+  沙箱仍生效（不透明源 iframe）→ 本机页面**必须带 CORS 头**才通。
 - **我（Agent）创建的终端只能落在「底部工作台」**（2026-09-22 查证）→ dsh-better-sidebar 的
   `reconcileAgentTerminals` 只遍历 `state.bottomSplits`，新增 agent 终端一律
   `openTabInBottomPane`；右侧栏那条路是 DSH 原生侧边栏的 page 类型（用户在「+」菜单自己开），

@@ -12,7 +12,7 @@
 """
 import sys
 
-from . import errors, views
+from . import errors, journal, views
 from .render import Palette, color_enabled
 
 HELP = """命令：
@@ -51,6 +51,8 @@ def dispatch(session, text, pal=None):
 
     if cmd == "n":
         bars = session.next(need(0) if args else 1)
+        if not bars:
+            return ("已到区间末尾（无新 K 线），可 f 结算或 r 重练", None)
         return (f"推进 {len(bars)} 根 → 时钟 {session.state['clock'] or '区间末尾'}", None)
     if cmd == "b":
         tr = session.buy(need(0))
@@ -69,8 +71,10 @@ def dispatch(session, text, pal=None):
                 views.result_view(r, pal))
     if cmd == "r":
         prev = session.replay()
-        return (f"第 {prev['attempt']} 次结算 {prev['total_return']:+.2%} → "
-                f"已重置为第 {session.state['attempt']} 次尝试", None)
+        if prev.get("settled", True):
+            return (f"第 {prev['attempt']} 次结算 {prev['total_return']:+.2%} → "
+                    f"已重置为第 {session.state['attempt']} 次尝试", None)
+        return (f"本次尝试尚未推进，已直接重置为第 {session.state['attempt']} 次尝试", None)
     if cmd == "rep":
         rows = session.report_rows()
         if not rows:
@@ -131,7 +135,9 @@ def run_console(session, clear_between=False, pal=None, show_panel=True):
             print("\033[2J\033[H", end="")
         try:
             msg, extra = dispatch(session, line, pal)
+            journal.record(session.name, line, ok=True, summary=msg, source="console")
         except errors.SimError as e:
+            journal.record(session.name, line, ok=False, summary=str(e), source="console")
             print(pal.red(f"✗ {e}"))
             continue
         except (ValueError, IndexError) as e:
