@@ -65,7 +65,7 @@ set PY=F:\A-data\.venv\Scripts\python.exe
 F:\A-data\scripts\md_tools\target\release\md_tools.exe build-biz --date 20260918   # ④ 复权入库
 F:\A-data\scripts\md_tools\target\release\md_tools.exe build-biz --date 20260918 --force   # 重拉已入库日的重导
 %PY% F:\A-data\scripts\v2\落地\派生频率落地.py            # ⑤ 派生频率对账补齐（幂等）
-F:\A-data\scripts\md_tools\target\release\md_tools.exe archive-month --ym 202609   # ⑤b 月归档（次月首日执行，2026-10-01 归档 202609）
+F:\A-data\scripts\md_tools\target\release\md_tools.exe archive-month --ym 202609   # ⑤b 月归档（次月首个交易日执行，2026-10-08 归档 202609）
 F:\A-data\scripts\md_tools\target\release\md_tools.exe build-ind --freq day --date 20260918    # ⑥ 指标
 F:\A-data\scripts\md_tools\target\release\md_tools.exe build-ind --freq 30min --date 20260918
 %PY% F:\A-data\scripts\v2\落地\财务免费源日更.py          # ⑦a 财务免费源（gpcw）
@@ -86,7 +86,7 @@ F:\A-data\scripts\md_tools\target\release\md_tools.exe build-ind --freq 30min --
 | v2 元数据 | `scripts\v2\元数据\` | 元数据清洗（v2 口径）/ 同步元数据表 |
 | v2 质检 | `scripts\v2\质检\` | run_all + t1~t6 + 健康检查 / 性能验收 / 缺口归因 / 财务质检 / 通道巡检 |
 | Rust 引擎 | `scripts\md_tools\` | `build-biz`（复权入库）/ `build-ind`（指标）/ `query-ind`（现算）/ `archive-month`（月归档）|
-| 应用 | `apps\sim_train\` | 交易模拟训练（CLI+库）：逐日/分钟回放、同行情重练、指标形态训练；只读业务库/指标库 |
+| 应用 | `apps\sim_train\` | 交易模拟训练（CLI+终端控制台+Web 控制台 serve+操作台账 journal/watch+监督器 supervise.py）：逐日/分钟回放、同行情重练、指标形态训练；只读业务库/指标库（⚠ Web 常驻会阻塞 build-biz/build-ind 写入）|
 
 Rust 引擎源码改动后：`%PY% scripts\md_tools\build.py build --release`（增量 ~11 秒）。
 
@@ -99,6 +99,7 @@ Rust 引擎源码改动后：`%PY% scripts\md_tools\build.py build --release`（
 4. **重拉已入库日不会被 build-biz 重导**（`import_log` 幂等跳过）→ 修复配方
    `build-biz --date YYYYMMDD --force`（详见 AGENTS.md 已知陷阱）。
 5. **腾讯分钟源**：深度 800 根（≈3.3 交易日）；`vol` 手×100=股；无 amount（`vol×close` 估算）；不覆盖北交所。
+%d. **serve 常驻只读连接会阻塞写入方**：Web 控制台常驻持有 minute_v2.duckdb / indicators.duckdb 的只读连接，`build-biz`/`build-ind` 写入窗口内会被挡住（2026-09-22 踩过，日更第 4~6 步被卡）。日更前先停控制台（job_kill 监督器任务）。
 
 ## 6. 数据质量与验证记录
 

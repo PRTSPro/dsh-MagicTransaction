@@ -2,8 +2,7 @@
 
 > 本文件供 AI Agent 在本数据库上工作时使用。**动任何东西之前先读完本文件。**
 > 数据与脚本概览 → 同级 `README.md`（人读版）。
-> 可复用技能库 → `.agent\skills
-ree-source-data\SKILL.md`（免费数据源工程实战手册：接入配方/校准方法论/陷阱表）
+> 可复用技能库 → `.agent\skills\free-source-data\SKILL.md`（免费数据源工程实战手册：接入配方/校准方法论/陷阱表；⚠️ 该根目录 DSH 不热加载，如需被识别要先迁至 `.agents\skills\`）
 
 ## 定位
 
@@ -65,11 +64,11 @@ A 股分钟级行情库：**后复权 1min（35.3 亿行 × 4304 交易日）、
   ① `sim_train watch --once --json --timeout 2 --actor user --cursor agent` ——
   立刻回放「你不在时使用者做了什么」（`backlog` 字段是积压条数，`waited_s≈0` 表示这是回放）；
   ② 先把结果告诉用户（他做了哪几件事）；
-  ③ 再挂长监听 `sim_train watch --once --json --timeout 1800 --actor user --since-seq now`。
+  ③ 再挂长监听 `sim_train watch --once --json --timeout 1800 --actor user --since-seq now --cursor agent`。
   这样即使我 / DSH / 电脑都重启过也**一条不漏**，只是「实时性」从我回来那刻起才恢复。
 - **一键入口 `/mtw`（2026-09-22 用户要求）**：用户输入 `/mtw` 后 Agent 一次做完 ——
   ① 确保服务在跑（`netstat -ano` 探活；没有就把 `supervise.py` 挂成 DSH **后台任务**，形态见下一条）
-  ② 取令牌并把带令牌地址推进侧边栏 ③ 回放「你不在时的操作」④ 挂 30 分钟实时监听。
+  ② 取令牌并把带令牌地址推进侧边栏 ③ 回放「你不在时的操作」④ 挂 2 小时实时监听（以 SKILL 步骤4 的 --timeout 7200 为准）。
   生效副本 `<项目根>/.agents/skills/mtw/SKILL.md`（DSH 热加载，改完即生效）；仓库副本
   `apps\sim_train\mtw.skill.md`（双生地要同步）。会话级监听的边界与开场协议见上一条。
 - **服务运行形态（2026-09-22 用户定稿）：DSH 后台任务 + 监督器 `supervise.py`** ——
@@ -375,7 +374,7 @@ md_tools.exe query-ind --freq day --start 20240101 --end 20260918 --out r.duckdb
 - **workspace-write 沙箱下 CIM/schtasks 被拒，且是静默的**（2026-09-22 实测）：
   Get-CimInstance / Invoke-CimMethod / Get-NetTCPConnection / schtasks 一律 exit=1、
   **stdout/stderr 全空**、连 `sandbox.denied` 都写 false —— 静默失败会把「服务在跑」误判成
-  「未监听」，**自己的工具也会骗自己**：`sim_train keeper status` 曾报「任务未安装」，而任务 XML
+  「未监听」，**自己的工具也会骗自己**：`sim_train keeper status`（该子命令已在 2026-09-22 摘除）曾报「任务未安装」，而任务 XML
   就在 `C:\Windows\System32\Tasks\` 下（实测 **文件层读取不受限**）。
   ✅ **替代通道（每条实测过）**：① 端口→PID 用 `netstat -ano | Select-String ':8770.*LISTENING'`
   （实测可用，被拦的只是 `Get-NetTCPConnection` 这个 cmdlet）；② 端口活性用 socket 直连

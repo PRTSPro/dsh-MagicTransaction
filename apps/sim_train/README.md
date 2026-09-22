@@ -46,10 +46,11 @@ $PY = F:\A-data\.venv\Scripts\python.exe
 
 # ④ 本地 Web 控制台（使用者界面：与 Agent 对话同屏）
 & $PY -m sim_train serve --token      # 打印令牌与「带令牌的地址」（不启服务）
-& $PY -m sim_train serve --port 8770  # 启动；日志里给出带令牌地址，浏览器打开即可
+& $PY -m sim_train serve --port 8770  # 只供前台调试（直启会被 pwsh/终端回收）；常驻用下面监督器形态
 # 常驻推荐（keeper 自愈已退役 2026-09-22）：监督器挂成 DSH 后台任务
 #   cd F:\A-data\apps; & $PY -X utf8 -u F:\A-data\apps\sim_train\supervise.py --port 8770
 #   崩溃 → 监督器退出 → 后台任务结束 → Agent 收到通知；退出码记进 data/crash.log
+#   人用入口（双击）：serve.cmd；⚠️ serve --daemon / supervise.py --restart 是遗留开关（会掩盖崩溃），勿用
 & $PY -m sim_train journal --limit 20 # 操作台账：谁在哪个通道做了什么
 
 # ③ 机器接口（Agent / 脚本：JSON 契约）
