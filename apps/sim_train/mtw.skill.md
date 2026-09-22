@@ -53,6 +53,12 @@ cd F:\A-data\apps; F:\A-data\.venv\Scripts\python.exe -m sim_train serve --token
 3) 若标签页打开是空白：请用户按一次 F5 重载 DSH 页面（客户端白名单在页面加载时读入），再推一次；
    侧边栏仍不可用时兜底开浮窗：powershell -File F:\A-data\apps\sim_train\float_console.ps1 -Topmost
 
+**双保险（2026-09-22 起默认执行）**：侧边栏推送在本机插件 v0.19.1 下**不可靠** —— 标签页能建出来，但 URL 会被丢掉（空白，需手动粘贴才显示）。因此步骤 2 之后**同时**执行：
+    powershell -File F:\A-data\apps\sim_train\float_console.ps1 -Topmost
+并在回报里说明：侧边栏那份可能空白，浮窗这份一定能用。
+（根因与两次尝试见 AGENTS.md「侧边栏 URL 推送丢失」条。）
+
+
 
 ## 步骤 3：补课（你不在时使用者做了什么）
 
