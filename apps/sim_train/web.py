@@ -12,12 +12,39 @@
 - **感知（v0.5.0）**：台账条目带 seq，页面把「上次看之后的新操作」高亮出来，
   Agent 侧对应 sim_train watch（人操作 → Agent 被唤醒）。
 """
+import functools
 import json
+import subprocess
+import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 from . import auth, console, errors, journal
 from .session import Session
+
+# 请求串行化：控制台是单用户，用「排队」换稳定性 —— 消除 duckdb 连接/目录枚举的跨线程并发
+_REQ_LOCK = threading.RLock()
+_LIST_CACHE = {"at": 0.0, "names": []}
+APPS_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _serialized(fn):
+    @functools.wraps(fn)
+    def wrapper(*a, **kw):
+        with _REQ_LOCK:
+            return fn(*a, **kw)
+    return wrapper
+
+
+def _sessions_cached(ttl=2.0):
+    """会话列表 2 秒缓存：页面每 1.5 秒轮询一次，没必要每次都扫目录"""
+    now = time.monotonic()
+    if now - _LIST_CACHE["at"] > ttl:
+        _LIST_CACHE["names"] = Session.list_sessions()
+        _LIST_CACHE["at"] = now
+    return list(_LIST_CACHE["names"])
 
 PAGE = """<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
@@ -255,10 +282,11 @@ refresh(); timer = setInterval(refresh, 1500);
 """
 
 
+@_serialized
 def _session_payload(name=None):
-    """一次请求的完整状态快照（每个请求都从磁盘重载，无内存缓存）"""
+    """一次请求的完整状态快照（每个请求都从磁盘重载会话文件，无内存缓存）"""
     current = name or Session.current_name()
-    sessions = Session.list_sessions()
+    sessions = _sessions_cached()
     if current is None and sessions:
         current = sessions[0]
     if current is None:
@@ -298,6 +326,7 @@ def _current_rev(name):
         s.close()
 
 
+@_serialized
 def _run_cmd(text, session_name=None, rev=None):
     """执行一条命令 → (HTTP 状态码, 响应体)
 
@@ -329,6 +358,16 @@ def _run_cmd(text, session_name=None, rev=None):
         return 200, {"ok": False, "error": {"code": "bad_args", "message": str(e)}}
     finally:
         s.close()
+
+
+@_serialized
+def _journal_payload(query):
+    return {"entries": journal.read(since=query.get("since"),
+                                    limit=int(query.get("limit", 100)),
+                                    session=query.get("session"),
+                                    since_seq=query.get("since_seq"),
+                                    actor=query.get("actor"), source=query.get("source")),
+            "last_seq": journal.last_seq()}
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -398,13 +437,7 @@ class _Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 self._send({"ok": False, "error": {"code": "internal", "message": str(e)}})
         elif path == "/api/journal":
-            self._send({"ok": True, "data": {
-                "entries": journal.read(since=query.get("since"),
-                                        limit=int(query.get("limit", 100)),
-                                        session=query.get("session"),
-                                        since_seq=query.get("since_seq"),
-                                        actor=query.get("actor"), source=query.get("source")),
-                "last_seq": journal.last_seq()}})
+            self._send({"ok": True, "data": _journal_payload(query)})
         elif path == "/api/whoami":
             self._send({"ok": True, "data": {"auth": True, "token": auth.mask(
                 getattr(self.server, "sim_token", None) or auth.load_token())}})
@@ -440,7 +473,46 @@ class _Handler(BaseHTTPRequestHandler):
             self._send({"ok": False, "error": {"code": "not_found", "message": path}}, status=404)
 
 
+def serve_daemon(host="127.0.0.1", port=8770, use_auth=True, backoff=3.0):
+    """看门狗：真正的服务跑在子进程里，崩了（含原生崩溃）自动拉起
+
+    为什么需要：2026-09-22 实测服务出现过 0xC0000005 原生崩溃（整进程消失，Python 层无异常可捕）。
+    控制台是常驻操作台，不能靠「崩了再手工启动」，故加一层守护进程。
+    """
+    args = [sys.executable, "-m", "sim_train", "serve", "--host", host, "--port", str(port)]
+    if not use_auth:
+        args.append("--no-auth")
+    print("[watchdog] 守护启动 %s（子进程崩溃会自动重启）" % " ".join(args), flush=True)
+    child = None
+    try:
+        while True:
+            t0 = time.time()
+            child = subprocess.Popen(args, cwd=str(APPS_ROOT))
+            rc = child.wait()
+            dt = time.time() - t0
+            print("[watchdog] 子进程退出 rc=%s，存活 %.0f 秒，%.0f 秒后重启"
+                  % (rc, dt, backoff), flush=True)
+            child = None
+            if rc == 0 and dt < 5:
+                print("[watchdog] 视为正常停止，退出守护", flush=True)
+                break
+            time.sleep(backoff)
+    except KeyboardInterrupt:
+        print("\n[watchdog] 收到中断，停止子进程与守护", flush=True)
+    finally:
+        if child is not None:
+            child.terminate()
+
+
 def serve(host="127.0.0.1", port=8770, quiet=False, use_auth=True, token=None):
+    # 原生崩溃（如 0xc0000005）在 Python 层没有 traceback，日志里只剩 Windows 事件日志的裸信息；
+    # 打开 faulthandler 后崩溃会打印各线程的 Python 堆栈到 stderr（即 web.err.log）。
+    try:
+        import faulthandler
+        faulthandler.enable()
+    except Exception:
+        pass
+    Session.shared_market = True      # 复用进程级行情连接（配合 _REQ_LOCK 串行化）
     httpd = ThreadingHTTPServer((host, port), _Handler)
     httpd.daemon_threads = True
     httpd.sim_auth = bool(use_auth)

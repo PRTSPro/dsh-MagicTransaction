@@ -285,7 +285,7 @@ def cmd_serve(a, out):
     API 一律要令牌（auth.py）；--token 只打印令牌与带令牌地址后退出（不启服务）。
     """
     from . import auth
-    from .web import serve
+    from .web import serve, serve_daemon
     if out.as_json:
         raise errors.BadArgsError("serve 是常驻服务，不支持 --json；机器接口请用其他子命令")
     token = auth.ensure_token(rotate=bool(a.rotate_token))
@@ -304,8 +304,12 @@ def cmd_serve(a, out):
         out.note(f"（令牌 {auth.mask(token)}；完整令牌：{auth.path()}）")
         out.note(f"（带令牌直接打开：{auth.url_with_token(a.host, a.port, token)}）")
     out.note(f"（服务监听 {a.host}:{a.port}，只对本机可见）")
-    serve(host=a.host, port=a.port, use_auth=not a.no_auth,
-          token=None if a.no_auth else token)
+    if a.daemon:
+        out.note("（守护模式：服务跑在子进程里，崩溃自动重启）")
+        serve_daemon(host=a.host, port=a.port, use_auth=not a.no_auth)
+    else:
+        serve(host=a.host, port=a.port, use_auth=not a.no_auth,
+              token=None if a.no_auth else token)
 
 
 def cmd_journal(a, out):
@@ -544,6 +548,7 @@ def build_parser():
     sv.add_argument("--token", action="store_true", help="只打印令牌与带令牌地址（不启服务）")
     sv.add_argument("--rotate-token", action="store_true", help="轮换令牌（旧令牌立即失效）")
     sv.add_argument("--no-auth", action="store_true", help="关闭令牌鉴权（不建议）")
+    sv.add_argument("--daemon", action="store_true", help="守护模式：服务跑子进程，崩溃自动重启")
     sv.set_defaults(fn=cmd_serve)
 
     jn = sub.add_parser("journal", help="操作台账：谁在哪个通道做了什么", parents=[common])

@@ -3,11 +3,28 @@
 防前视约定：所有公开读取方法都必须传 asof（截止时刻），SQL 一律加
 「时间列 <= asof」；引擎推进只能通过 next_bar（严格晚于当前时钟）。
 """
+import threading
 from datetime import date, datetime
 
 import duckdb
 
 from .config import DB_IND, DB_V2, FREQ_SRC, IND_COLS, IND_SRC
+
+_SHARED = None
+_SHARED_LOCK = threading.RLock()
+
+
+def shared():
+    """进程级共享 MarketData（Web 控制台用：连接只开一次，不再每请求 connect/close）
+
+    ⚠️ duckdb 连接**不可跨线程并发使用** —— 调用方必须持锁串行化
+    （web 层已把请求处理整体串行化，见 web._serialized）。
+    """
+    global _SHARED
+    with _SHARED_LOCK:
+        if _SHARED is None:
+            _SHARED = MarketData()
+        return _SHARED
 
 
 def norm_time(v, tcol):

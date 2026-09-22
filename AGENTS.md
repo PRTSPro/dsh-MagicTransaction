@@ -58,6 +58,15 @@ A 股分钟级行情库：**后复权 1min（35.3 亿行 × 4304 交易日）、
   Agent 把它挂成**后台任务**，使用者在 Web/控制台一操作即返回并唤醒 Agent（DSH 后台任务结束时会给
   Agent 完成通知，无需任何插件）；`--follow` 为持续流式（一行一条，只追加，滚动安全）。
   台账条目带 **`seq`（跨进程单调）** 与 `rev`，`journal --since-seq` 增量拉取。
+  ⚠️ **实时性是会话级的，记忆是磁盘级的**：`watch` 挂在**本会话**的后台任务上 ——
+  关掉 DSH / 重启电脑它就没了（网页服务也可能没在跑）。但**台账与游标在磁盘上**：
+  `data\journal.jsonl`（带 seq）+ `data\cursor.agent.json`（记着我读到哪）。
+  ✅ **开场协议（每个新会话/每次接手先做）**：
+  ① `sim_train watch --once --json --timeout 2 --actor user --cursor agent` ——
+  立刻回放「你不在时使用者做了什么」（`backlog` 字段是积压条数，`waited_s≈0` 表示这是回放）；
+  ② 先把结果告诉用户（他做了哪几件事）；
+  ③ 再挂长监听 `sim_train watch --once --json --timeout 1800 --actor user --since-seq now`。
+  这样即使我 / DSH / 电脑都重启过也**一条不漏**，只是「实时性」从我回来那刻起才恢复。
 - 归属：交互式界面仍归 `apps\`（Python 第四类职责）；长期重复运行的计算/写入仍归
   `scripts\md_tools\` 子命令 —— TUI 只是外壳，不新增计算资产
 

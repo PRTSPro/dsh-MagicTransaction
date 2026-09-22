@@ -14,7 +14,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 
-from . import errors, locking
+from . import errors, locking, market
 from .config import CURRENT_FILE, DEFAULT_FEES, DEFAULT_RULES, FREQ_SRC, SESSION_DIR
 from .market import MarketData, iso_time, norm_time
 from .portfolio import Portfolio
@@ -59,6 +59,9 @@ def _safe(name):
 
 
 class Session:
+    # Web 控制台进程置 True：行情连接走 market.shared()（只开一次），close() 不再真关连接
+    shared_market = False
+
     def __init__(self, name, cfg: SimConfig, state: dict, base_rev=None):
         self.name = name
         self.cfg = cfg
@@ -193,24 +196,32 @@ class Session:
 
     @staticmethod
     def list_sessions():
-        if not SESSION_DIR.exists():
+        """会话名列表
+
+        用 os.listdir 而**不用** Path.glob —— 2026-09-22 实测：Web 控制台多线程轮询下，
+        glob/os.scandir 路径出现过原生访问冲突（0xC0000005，faulthandler 栈顶即 glob.select_wildcard）。
+        listdir 是单次系统调用，且不产生迭代器对象。
+        """
+        try:
+            names = os.listdir(SESSION_DIR)
+        except OSError:
             return []
-        return sorted(p.stem for p in SESSION_DIR.glob("*.json"))
+        return sorted(n[:-5] for n in names if n.endswith(".json"))
 
     @staticmethod
     def _tcol(freq):
         return FREQ_SRC[freq][2]
 
     def close(self):
-        if self._md is not None:
+        if self._md is not None and not type(self).shared_market:
             self._md.close()
-            self._md = None
+        self._md = None
 
     # ---------- 运行时 ----------
     @property
     def md(self):
         if self._md is None:
-            self._md = MarketData()
+            self._md = market.shared() if type(self).shared_market else MarketData()
         return self._md
 
     @property
