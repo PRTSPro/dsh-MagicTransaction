@@ -262,6 +262,8 @@ set PY=F:\A-data\.venv\Scripts\python.exe
 %PY% F:\A-data\scripts\v2\落地\日切片落地.py
 %PY% F:\A-data\scripts\v2\落地\日切片落地.py --dry-run       # 只看缺哪些交易日
 
+# ①b 分钟备用通道（主通道失效时的独立备用源，统一接口 fetch_m1_any 主备依次尝试）
+#     %PY% F:\A-data\scripts\v2\落地\分钟备用通道.py <ts_code> <日期8>   # 手动自测（tencent/east 双源，有限速勿并发）
 # ② 复权因子：按日增量（1 请求拉全市场当日，合并进年文件；原子写）
 %PY% F:\A-data\scripts\v2\落地\复权因子落地.py --日期 20260918
 %PY% F:\A-data\scripts\v2\落地\复权因子落地.py --补漏          # 只拉因子表里缺的标的
@@ -303,6 +305,7 @@ md_tools.exe query-ind --freq day --start 20240101 --end 20260918 --out r.duckdb
 
 # ⑤ 元数据变更后同步到业务库（stock_universe / factor_gap）
 %PY% F:\A-data\scripts\v2\元数据\同步元数据表.py
+#     上游（变更元数据时先跑）：%PY% F:\A-data\scripts\v2\元数据\元数据清洗.py —— 备份元数据→生成 标的可用性.csv/缺因子清单.csv→写 stock_universe/factor_gap（事实层口径）
 
 # ⑧ 财务数据九表（tushare 代理链路；代理 2026-09 月租到期后停更，数据已冻结为 financial.duckdb 的 tsh_* 基线）
 %PY% F:\A-data\scripts\v2\落地\财务数据落地.py --增量     # 日更：vip 按报告期拉当期+上期全市场，约 5~15 分钟（幂等）
