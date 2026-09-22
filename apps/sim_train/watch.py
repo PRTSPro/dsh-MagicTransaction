@@ -47,7 +47,7 @@ def resolve_start(since_seq=None, cursor="default"):
         return since_seq
     if isinstance(since_seq, str) and since_seq.strip():
         s = since_seq.strip().lower()
-        if s in ("now", "end", "tail"):
+        if s in ("now", "end", "tail", "last"):   # last = 跳过回放，只看接下来
             return journal.last_seq()
         if s in ("start", "head", "all"):
             return 0
@@ -73,7 +73,12 @@ def watch(session=None, since_seq=None, timeout=300.0, follow=False, cursor="def
     if base < 0:                              # 首次运行：从当前末尾起算，不回放历史
         base = journal.last_seq()
     last_at_start = journal.last_seq()
-    backlog = max(0, last_at_start - base)    # 游标落后多少条（>0 = 这次会先回放积压）
+    if base < last_at_start:
+        # 积压按过滤条件数（不能按裸 seq 差：会把 Agent 自己的操作也算进去）
+        backlog = len(journal.read(since_seq=base, session=session, actor=actor,
+                                   source=source, limit=0))
+    else:
+        backlog = 0
     start = "end" if base >= last_at_start else 0
     tailer = journal.Tailer(start=start)
     t0 = time.monotonic()
@@ -94,6 +99,10 @@ def watch(session=None, since_seq=None, timeout=300.0, follow=False, cursor="def
             if not follow and limit and len(batch) > limit:   # 回放有界：只取最近 limit 条
                 dropped = len(batch) - limit
                 batch = batch[-limit:]
+                if dropped:
+                    emit("⚠️ 积压超过 %d 条：更早的 %d 条未回放（完整历史用 journal --since-seq）" % (limit, dropped))
+                if dropped:
+                    emit("⚠️ 积压超过 %d 条：更早的 %d 条未回放（完整历史用 journal --since-seq）" % (limit, dropped))
             seen = max(seen, max(int(e.get("seq") or 0) for e in batch))
             sent += len(batch)
             if as_json:

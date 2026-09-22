@@ -5,7 +5,7 @@
 - 32 位十六进制随机令牌，落在 DATA_DIR/web_token.txt（首次启动自动生成）；
 - 候选令牌取三处：X-Sim-Token 头 / Authorization: Bearer / 查询参数 token=；
 - hmac.compare_digest 常量时间比较，失败递增延迟（本地暴力破解无性价比）；
-- 支持 rotate：旧令牌立即失效。
+- 支持 rotate（须重启服务生效：运行中的服务仍持旧令牌）。
 
 页面本身（GET /）不含任何数据，可无令牌加载；数据全在 /api/* 后面。
 """
@@ -91,8 +91,7 @@ def check(headers, query_token=None, token=None):
     return False
 
 
-def failures():
-    return _FAILS["n"]
+# failures() 已摘除（2026-09-22）：无调用者
 
 
 def url_with_token(host, port, token=None, path="/"):

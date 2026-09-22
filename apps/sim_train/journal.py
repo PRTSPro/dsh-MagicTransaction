@@ -158,6 +158,14 @@ def read(since=None, limit=DEFAULT_LIMIT, session=None, since_seq=None, actor=No
         first = int(entries[0].get("seq") or 0)
         if first > int(since_seq) + 1:       # 窗口把要的记录截掉了 → 全量重读
             entries = _iter_entries(full=True)
+    elif since and entries and not full:
+        first_ts = str(entries[0].get("ts") or "")
+        if first_ts and str(since) < first_ts:
+            entries = _iter_entries(full=True)
+    elif since and entries and not full:     # since= 同样的窗口截断问题（同步修复）
+        first_ts = str(entries[0].get("ts") or "")
+        if first_ts and str(since) < first_ts:
+            entries = _iter_entries(full=True)
     actors, sources = _as_set(actor), _as_set(source)
     out = []
     for e in entries:

@@ -116,6 +116,10 @@ class Session:
         cfg.start, cfg.end = _iso_date(cfg.start), _iso_date(cfg.end)
         if cfg.start > cfg.end:
             raise errors.BadArgsError(f"起始日 {cfg.start} 晚于结束日 {cfg.end}")
+        if cls.path_of(name).exists():
+            raise errors.BadArgsError(f"会话 {name} 已存在：新建会覆盖旧会话，先 rm {name} -y 或换名")
+        if cls.path_of(name).exists():
+            raise errors.BadArgsError(f"会话 {name} 已存在：新建会覆盖旧会话，先 rm {name} -y 或换名")
         md = MarketData()
         try:
             n = md.count(cfg.code, cfg.freq, asof=norm_time(cfg.end, cls._tcol(cfg.freq)),
@@ -163,7 +167,12 @@ class Session:
         path = self.path_of(self.name)
         with locking.exclusive("sessions"):
             disk = self._disk_rev(path)
-            if self._base_rev != "new":
+            if self._base_rev == "new":
+                if disk["exists"]:                 # 新建=覆盖旧会话 → 拒绝（不破坏 CAS 承诺）
+                    raise errors.ConflictError(
+                        f"会话 {self.name} 已存在：新建被拒（不会覆盖旧会话，先 rm -y 或换名）")
+                self.state["rev"] = 1
+            else:
                 if not disk["exists"]:
                     raise errors.ConflictError(
                         f"会话 {self.name} 已被删除（本次操作未写盘）")
@@ -171,9 +180,6 @@ class Session:
                     raise errors.ConflictError(
                         f"会话 {self.name} 已被其他通道修改（基线 rev {self._base_rev or 0}，"
                         f"盘上 rev {disk['rev']}）：本次操作未写盘，请刷新后重试")
-            if self._base_rev == "new" and not disk["exists"]:
-                self.state["rev"] = 1
-            else:
                 self.state["rev"] = max(int(disk["rev"]), self.rev) + 1
             data = {"name": self.name, "config": self.cfg.to_dict(), "state": self.state,
                     "updated_at": datetime.now().isoformat(timespec="seconds")}
@@ -307,8 +313,9 @@ class Session:
                 self.state["first_close"] = bar["close"]
             self._mark(bar["close"], bar["time"])
             out.append(bar)
-        self._flush_pf()
-        self.save()
+        if out:                      # 未推进到新 K 线：状态未变，不写盘（避 rev 空转）
+            self._flush_pf()
+            self.save()
         return out
 
     def _require_clock(self):

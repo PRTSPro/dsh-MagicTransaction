@@ -32,9 +32,17 @@ def log(line):
 
 
 def port_alive(port):
-    with socket.socket() as s:
-        s.settimeout(1.0)
-        return s.connect_ex(("127.0.0.1", port)) == 0
+    # 双栈探测：占用者若只监听 IPv6 也会被拦下来，不误判空闲
+    for host in ("127.0.0.1", "::1"):
+        try:
+            fam = socket.AF_INET6 if ":" in host else socket.AF_INET
+            with socket.socket(fam) as s:
+                s.settimeout(1.0)
+                if s.connect_ex((host, port)) == 0:
+                    return True
+        except OSError:
+            continue
+    return False
 
 
 def port_owner(port):
@@ -56,6 +64,11 @@ def main():
     ap.add_argument("--port", type=int, default=8770)
     ap.add_argument("--restart", action="store_true", help="崩溃后自动重启（会掩盖崩溃，仅调试用）")
     args = ap.parse_args()
+    for s in (sys.stdout, sys.stderr):      # GBK 控制台下中文不被打乱（P2-7）
+        try:
+            s.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
 
     if port_alive(args.port):
         print("[supervise] 端口 %d 已被占用（PID %s）——拒绝重复启动。" % (args.port, port_owner(args.port)), flush=True)
@@ -67,10 +80,16 @@ def main():
         t0 = time.time()
         proc = subprocess.run(cmd, cwd=str(APPS_DIR))
         rc = proc.returncode
-        kind = "clean" if rc == 0 else "crash"
+        if rc == 0:
+            kind = "clean"
+        elif rc in (1, 2, 0xC000013A) or rc < 0:   # 1/2=Python 主动退出；Ctrl+C/被杀=中断
+            kind = "interrupted"
+        else:
+            kind = "crash"
         log("exit rc=%d (0x%08X) %s uptime=%ds" % (rc, rc & 0xFFFFFFFF, kind, int(time.time() - t0)))
         if not args.restart or rc == 0:
             return rc
+        time.sleep(2.0)                            # 崩溃循环退避，防刷爆 crash.log
 
 
 if __name__ == "__main__":

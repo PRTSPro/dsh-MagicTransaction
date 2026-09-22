@@ -14,6 +14,13 @@ import sys
 
 from . import errors, journal, views
 from .render import Palette, color_enabled
+def _record(session, line, ok, summary):
+    # 台账记录（隔离异常：磁盘故障不打断交互循环，且命令已执行仍要落账）
+    try:
+        journal.record(session, line, ok=ok, summary=summary, source="console")
+    except Exception as e:
+        print("\u26a0 \u8d26\u53f0\u5199\u5165\u5931\u8d25\uff08\u4e0d\u5f71\u54cd\u672c\u6b21\u64cd\u4f5c\uff09\uff1a%s" % e, flush=True)
+
 
 HELP = """命令：
   n [k]      推进 k 根 K 线（默认 1）

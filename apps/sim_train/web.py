@@ -16,6 +16,7 @@ import functools
 import json
 import subprocess
 import sys
+import urllib.parse
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -381,12 +382,13 @@ class _Handler(BaseHTTPRequestHandler):
 
     # ---------- 基础设施 ----------
     def _query(self):
+        # URL 解码（中文/转义/加号）：?session=<名字> 这类值必须 unquote，
+        # 否则非 ASCII 会话名永远匹配不上磁盘文件。
         out = {}
         if "?" in self.path:
-            for kv in self.path.split("?", 1)[1].split("&"):
-                if "=" in kv:
-                    k, v = kv.split("=", 1)
-                    out[k] = v
+            for kv in urllib.parse.parse_qsl(self.path.split("?", 1)[1], keep_blank_values=True):
+                k, v = kv
+                out[k] = v
         return out
 
     def _auth_ok(self, query):
@@ -481,38 +483,14 @@ class _Handler(BaseHTTPRequestHandler):
 # 请求处理此前已整体串行化（_REQ_LOCK），唯一剩下的并发就是 ThreadingHTTPServer 的每连接一线程。
 # 代价：请求不再并行 —— 单用户控制台，1.5 秒轮询一次、毫秒级响应，可接受。
 # 配套：_Handler.protocol_version = HTTP/1.0，否则浏览器长连接会占死单线程。
+class _SingleHTTPServer(HTTPServer):
+    # 禁止 SO_REUSEADDR：同端口双实例同时 LISTEN 会造成连接归属不确定（2026-09-22 踩过）；
+    # 宁可重启窗口内短暂拒绝绑定，也不要两个服务抢一个端口。
+    allow_reuse_address = False
+
+
 def make_server(host="127.0.0.1", port=8770, handler=None):
-    return HTTPServer((host, port), handler or _Handler)
-
-def serve_daemon(host="127.0.0.1", port=8770, use_auth=True, backoff=3.0):
-    """看门狗：真正的服务跑在子进程里，崩了（含原生崩溃）自动拉起
-
-    为什么需要：2026-09-22 实测服务出现过 0xC0000005 原生崩溃（整进程消失，Python 层无异常可捕）。
-    控制台是常驻操作台，不能靠「崩了再手工启动」，故加一层守护进程。
-    """
-    args = [sys.executable, "-m", "sim_train", "serve", "--host", host, "--port", str(port)]
-    if not use_auth:
-        args.append("--no-auth")
-    print("[watchdog] 守护启动 %s（子进程崩溃会自动重启）" % " ".join(args), flush=True)
-    child = None
-    try:
-        while True:
-            t0 = time.time()
-            child = subprocess.Popen(args, cwd=str(APPS_ROOT))
-            rc = child.wait()
-            dt = time.time() - t0
-            print("[watchdog] 子进程退出 rc=%s，存活 %.0f 秒，%.0f 秒后重启"
-                  % (rc, dt, backoff), flush=True)
-            child = None
-            if rc == 0 and dt < 5:
-                print("[watchdog] 视为正常停止，退出守护", flush=True)
-                break
-            time.sleep(backoff)
-    except KeyboardInterrupt:
-        print("\n[watchdog] 收到中断，停止子进程与守护", flush=True)
-    finally:
-        if child is not None:
-            child.terminate()
+    return _SingleHTTPServer((host, port), handler or _Handler)
 
 
 def serve(host="127.0.0.1", port=8770, quiet=False, use_auth=True, token=None):

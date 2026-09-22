@@ -72,7 +72,7 @@ def _acquire(name, timeout):
     try:
         if os.fstat(fd).st_size == 0:
             os.write(fd, b"\0")                 # 锁 1 字节，文件至少要有 1 字节
-        end = time.monotonic() + (timeout or DEFAULT_TIMEOUT)
+        end = time.monotonic() + (DEFAULT_TIMEOUT if timeout is None else timeout)
         while True:
             try:
                 _lock_fd(fd)
@@ -80,7 +80,7 @@ def _acquire(name, timeout):
             except OSError:
                 if time.monotonic() >= end:
                     raise LockTimeout("等待锁超时（%.1fs）：%s"
-                                      % (timeout or DEFAULT_TIMEOUT, path))
+                                      % (DEFAULT_TIMEOUT if timeout is None else timeout, path))
                 time.sleep(POLL)
     except BaseException:
         os.close(fd)
@@ -97,9 +97,10 @@ def exclusive(name, timeout=DEFAULT_TIMEOUT):
         depth = held.get(name, 0)
         fd = _acquire(name, timeout) if depth == 0 else None
         held[name] = depth + 1
-        try:
-            yield
-        finally:
+    try:
+        yield
+    finally:
+        with _GUARD:
             held[name] = depth
-            if fd is not None:
-                _unlock_fd(fd)
+        if fd is not None:
+            _unlock_fd(fd)

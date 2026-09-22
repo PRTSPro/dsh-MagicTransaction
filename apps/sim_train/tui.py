@@ -10,7 +10,7 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.widgets import DataTable, Footer, Header, Input, RichLog, Static
 
-from . import console, errors, views
+from . import console, errors, journal, views
 from .render import Palette
 from .session import Session
 
@@ -131,66 +131,24 @@ class SimTrainApp(App):
         try:
             msg, extra = console.dispatch(self.session, text, self.pal)
         except errors.SimError as e:
+            self._record(text, False, str(e))
             self.log_line(f"✗ {e}")
         except (IndexError, ValueError) as e:
             self.log_line(f"✗ 参数错误：{text!r} → {e}")
         else:
+            self._record(text, True, msg)
             self.log_line(msg)
             if extra:
                 for line in extra.splitlines():
                     self.log_line(line)
         self.refresh_panels()
 
-    def _legacy_run_command(self, text: str):
-        if not text:
-            return
-        parts = text.split()
-        cmd, args = parts[0].lower(), parts[1:]
+    def _record(self, text, ok, summary):
+        # 账台记录（隔离异常：账台失败不影响交互）
         try:
-            if cmd in ("q", "quit", "exit"):
-                self.exit()
-                return
-            if cmd in ("?", "help"):
-                self.log_line(views.help_view())
-            elif cmd == "n":
-                k = int(args[0]) if args else 1
-                bars = self.session.next(k)
-                self.log_line(f"推进 {len(bars)} 根 → 时钟 {self.session.state['clock'] or '区间末尾'}")
-            elif cmd == "b":
-                tr = self.session.buy(int(args[0]))
-                self.log_line(f"买入 {tr['qty']:,} 股 @ {tr['price']:,.4f}   费用 {tr['fee']:,.2f}")
-            elif cmd == "ba":
-                tr = self.session.buy_amount(float(args[0]))
-                self.log_line(f"买入 {tr['qty']:,} 股 @ {tr['price']:,.4f}   费用 {tr['fee']:,.2f}")
-            elif cmd == "s":
-                tr = self.session.sell(int(args[0]))
-                self.log_line(f"卖出 {tr['qty']:,} 股 @ {tr['price']:,.4f}   "
-                              f"本笔盈亏 {tr['pnl']:+,.2f}   费用 {tr['fee']:,.2f}")
-            elif cmd in ("f", "finish"):
-                r = self.session.finish()
-                self.log_line(f"结算（第 {r['attempt']} 次）：收益 {r['total_return']:+.2%}   "
-                              f"买入持有 {r['buy_hold_return']:+.2%}   超额 {r['excess']:+.2%}   "
-                              f"回撤 {r['max_drawdown']:.2%}   费用 {r['total_fees']:,.2f}")
-            elif cmd in ("r", "replay"):
-                prev = self.session.replay()
-                self.log_line(f"第 {prev['attempt']} 次结算 {prev['total_return']:+.2%} → "
-                              f"已重置为第 {self.session.state['attempt']} 次尝试")
-            elif cmd in ("rep", "report"):
-                rows = self.session.report_rows()
-                if rows:
-                    self.log_line(views.report_view(rows, name=self.session.name,
-                                                    cfg=self.session.cfg))
-                else:
-                    self.log_line("尚无记录：先 n 推进、f 结算")
-            elif cmd in ("st", "status"):
-                self.log_line("状态已刷新")
-            else:
-                self.log_line(f"未知命令：{cmd}（? 看帮助）")
-        except errors.SimError as e:
-            self.log_line(f"✗ {e}")
-        except (IndexError, ValueError) as e:
-            self.log_line(f"✗ 参数错误：{text!r} → {e}")
-        self.refresh_panels()
+            journal.record(self.session.name, text, ok=ok, summary=summary, source="tui")
+        except Exception:
+            pass
 
 
 def run_tui(session: Session):
