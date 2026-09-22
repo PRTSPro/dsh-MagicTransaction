@@ -1,0 +1,146 @@
+"""滚动安全的交互控制台（tui 的默认形态）
+
+为什么不做全屏重绘（2026-09-22 实测结论）：
+- textual 全屏模式**不使用备用屏**（包内无 ?1049h 序列），靠光标定位在普通缓冲区原地重绘；
+- 本机终端（DSH 侧边栏 xterm.js + 转录回放）会把每一帧写进滚动区 ——
+  向上滚动就露出半截帧（用户实测反馈「花」）；
+- textual 的 inline 模式在 Windows 上被硬禁用（app.py: elif inline and not WINDOWS）。
+
+本模块因此改为**只追加、不重绘**：每条命令打印一个完整自洽的面板块，
+任何滚动位置看到的都是完整历史；同时天然适配 Agent 读取（转录即历史）。
+全屏版保留在 tui.py（`sim_train tui --full`），限支持全屏重绘的终端。
+"""
+import sys
+
+from . import errors, views
+from .render import Palette, color_enabled
+
+HELP = """命令：
+  n [k]      推进 k 根 K 线（默认 1）
+  b <股数>    买入（整手，100 股起）
+  ba <金额>   按金额买入（自动整手）
+  s <股数>    卖出（T+1：当日买入次日可卖）
+  f          结算并锁定本尝试
+  r          同行情重练（尝试 +1，解锁）
+  rep        尝试对比报表
+  st         重印状态面板
+  bars [k]   只看最近 k 根 K 线
+  ?          帮助
+  q          退出"""
+
+
+def dispatch(session, text, pal=None):
+    """执行一条命令 → (提示信息, 附加视图文本|None)
+
+    业务逻辑全在 Session（AGENTS.md 产品方向约定一：界面层不得藏业务逻辑）；
+    本函数是 CLI/控制台/全屏 TUI 三端共用的命令语义。
+    """
+    pal = pal or Palette(False)
+    parts = text.split()
+    if not parts:
+        raise errors.BadArgsError("空命令")
+    cmd, args = parts[0].lower(), parts[1:]
+
+    def need(i, cast=int):
+        if len(args) <= i:
+            raise errors.BadArgsError(f"{cmd} 缺少参数")
+        try:
+            return cast(args[i])
+        except ValueError as e:
+            raise errors.BadArgsError(f"{cmd} 参数无效：{args[i]!r}（{e}）")
+
+    if cmd == "n":
+        bars = session.next(need(0) if args else 1)
+        return (f"推进 {len(bars)} 根 → 时钟 {session.state['clock'] or '区间末尾'}", None)
+    if cmd == "b":
+        tr = session.buy(need(0))
+        return (f"买入 {tr['qty']:,} 股 @ {tr['price']:,.4f}   费用 {tr['fee']:,.2f}", None)
+    if cmd == "ba":
+        tr = session.buy_amount(need(0, float))
+        return (f"买入 {tr['qty']:,} 股 @ {tr['price']:,.4f}   费用 {tr['fee']:,.2f}", None)
+    if cmd == "s":
+        tr = session.sell(need(0))
+        return (f"卖出 {tr['qty']:,} 股 @ {tr['price']:,.4f}   本笔盈亏 {tr['pnl']:+,.2f}"
+                f"   费用 {tr['fee']:,.2f}", None)
+    if cmd == "f":
+        r = session.finish()
+        return (f"结算（第 {r['attempt']} 次）：收益 {r['total_return']:+.2%}   "
+                f"买入持有 {r['buy_hold_return']:+.2%}   超额 {r['excess']:+.2%}",
+                views.result_view(r, pal))
+    if cmd == "r":
+        prev = session.replay()
+        return (f"第 {prev['attempt']} 次结算 {prev['total_return']:+.2%} → "
+                f"已重置为第 {session.state['attempt']} 次尝试", None)
+    if cmd == "rep":
+        rows = session.report_rows()
+        if not rows:
+            return ("尚无记录：先 n 推进、f 结算", None)
+        return ("尝试对比", views.report_view(rows, name=session.name, cfg=session.cfg, pal=pal))
+    if cmd == "st":
+        return ("状态", None)
+    if cmd == "bars":
+        bars = session.recent_bars(limit=need(0) if args else 20)
+        if not bars:
+            return ("尚未开始（先 n 推进）", None)
+        return (f"最近 {len(bars)} 根", views.bars_view(bars, flags_of=session.bar_flags,
+                                                        pal=pal, limit=len(bars)))
+    raise errors.BadArgsError(f"未知命令：{cmd}（? 看帮助）")
+
+
+def panel(session, pal=None, bars=12, with_trades=True):
+    """完整面板块：状态 + 最近 K 线 + 成交（自洽，可独立阅读）"""
+    pal = pal or Palette(False)
+    blocks = [views.status_view(session.status(), session.cfg, pal)]
+    rb = session.recent_bars(limit=bars)
+    if rb:
+        blocks.append(views.bars_view(rb, flags_of=session.bar_flags, pal=pal,
+                                      limit=len(rb), title=f"最近 {len(rb)} 根 K 线"))
+    elif session.state["clock"] is None:
+        blocks.append(pal.dim("  （尚未开始：输入 n 揭示第一根 K 线）"))
+    if with_trades:
+        trades = session.trades()
+        if trades:
+            blocks.append(views.trades_view(trades, pal=pal))
+    return "\n".join(blocks)
+
+
+def run_console(session, clear_between=False, pal=None, show_panel=True):
+    """交互控制台主循环（只追加输出；q / Ctrl-D / Ctrl-C 退出）"""
+    pal = pal or Palette(color_enabled())
+    print(pal.bold(f"=== sim_train 控制台 · {session.name} ==="))
+    print(pal.dim("只追加输出，不重绘 —— 上下滚动看到的是完整历史。"))
+    print(HELP)
+    if show_panel:
+        print()
+        print(panel(session, pal))
+    while True:
+        try:
+            line = input(f"{session.name}> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        if not line:
+            line = "st"
+        cmd = line.split()[0].lower()
+        if cmd in ("q", "quit", "exit"):
+            break
+        if cmd in ("?", "help"):
+            print(HELP)
+            continue
+        if clear_between and sys.stdout.isatty():
+            print("\033[2J\033[H", end="")
+        try:
+            msg, extra = dispatch(session, line, pal)
+        except errors.SimError as e:
+            print(pal.red(f"✗ {e}"))
+            continue
+        except (ValueError, IndexError) as e:
+            print(pal.red(f"✗ 参数错误：{line!r} → {e}"))
+            continue
+        print()
+        print(pal.bold("── " + msg))
+        if extra:
+            print(extra)
+        print(panel(session, pal))
+    print(pal.dim(f"（已退出控制台；会话 {session.name} 已落盘，可用 CLI/--json 继续）"))
+    return session.name

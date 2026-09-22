@@ -10,7 +10,7 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.widgets import DataTable, Footer, Header, Input, RichLog, Static
 
-from . import errors, views
+from . import console, errors, views
 from .render import Palette
 from .session import Session
 
@@ -117,6 +117,31 @@ class SimTrainApp(App):
         self.run_command(value)
 
     def run_command(self, text: str):
+        """命令分发：语义统一走 console.dispatch（本类只负责渲染与按键）"""
+        if not text:
+            return
+        first = text.split()[0].lower()
+        if first in ("q", "quit", "exit"):
+            self.exit()
+            return
+        if first in ("?", "help"):
+            self.log_line(views.help_view())
+            self.refresh_panels()
+            return
+        try:
+            msg, extra = console.dispatch(self.session, text, self.pal)
+        except errors.SimError as e:
+            self.log_line(f"✗ {e}")
+        except (IndexError, ValueError) as e:
+            self.log_line(f"✗ 参数错误：{text!r} → {e}")
+        else:
+            self.log_line(msg)
+            if extra:
+                for line in extra.splitlines():
+                    self.log_line(line)
+        self.refresh_panels()
+
+    def _legacy_run_command(self, text: str):
         if not text:
             return
         parts = text.split()

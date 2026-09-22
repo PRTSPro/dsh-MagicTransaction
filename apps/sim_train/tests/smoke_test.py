@@ -312,6 +312,33 @@ if HAVE_TUI:
 else:
     ok("TUI：textual 可用", False, TUI_ERR)
 
+# ================= 十一、滚动安全控制台（v0.3.1） =================
+from sim_train import console  # noqa: E402
+
+s_c = Session.create("smoke_console", SimConfig(CODE, "day", START, END, CAP))
+_p = views.Palette(False)
+msg, _extra = console.dispatch(s_c, "n 5", _p)
+ok("控制台：n 5 推进", "推进 5 根" in msg, msg)
+msg, _extra = console.dispatch(s_c, "b 100", _p)
+ok("控制台：b 100 买入", "买入 100 股" in msg, msg)
+msg, _extra = console.dispatch(s_c, "f", _p)
+ok("控制台：f 结算", "结算（第 1 次）" in msg, msg)
+msg, extra = console.dispatch(s_c, "rep", _p)
+ok("控制台：rep 报表", extra is not None and "尝试对比" in msg)
+try:
+    console.dispatch(s_c, "zzz", _p)
+    ok("控制台：未知命令被拒", False)
+except ValueError as e:
+    ok("控制台：未知命令被拒", "未知命令" in str(e), str(e))
+try:
+    console.dispatch(s_c, "b", _p)
+    ok("控制台：缺参被拒", False)
+except ValueError as e:
+    ok("控制台：缺参被拒", "缺少参数" in str(e), str(e))
+_panel = console.panel(s_c, _p)
+ok("控制台：面板块自洽（状态 + K 线）", "会话 smoke_console" in _panel and "K 线" in _panel)
+s_c.close()
+
 # ================= 汇总 =================
 print()
 fails = [c for c in checks if not c[1]]

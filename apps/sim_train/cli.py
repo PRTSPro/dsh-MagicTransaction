@@ -247,23 +247,29 @@ def cmd_report(a, out):
 
 
 def cmd_tui(a, out):
+    """交互面板：默认「只追加」控制台（滚动安全）；--full 为 textual 全屏版"""
     if out.as_json:
         raise errors.BadArgsError("tui 是人读界面，不支持 --json；机器接口请用具体子命令")
     s = pick(a.name)
     if a.no_tui or not sys.stdout.isatty():
-        out.note("（非 tty 或 --no-tui：TUI 降级为一次性状态输出；"
-                 "交互面板请在真实终端运行）")
+        out.note("（非 tty 或 --no-tui：TUI 降级为一次性状态输出；交互面板请在真实终端运行）")
         print(views.status_view(s.status(), s.cfg, out.pal))
         out.emit("tui", {"session": s.name, "mode": "fallback", "started": False}, "")
         return
-    try:
-        from .tui import run_tui
-    except ImportError as e:
-        raise errors.SimError(f"缺少 textual 依赖：{e}（F:\\A-data\\.venv\\Scripts\\python.exe -m pip install textual）")
-    run_tui(s)
-    out.emit("tui", {"session": s.name, "mode": "panel", "started": True}, "")
-
-
+    if a.full:
+        try:
+            from .tui import run_tui
+        except ImportError as e:
+            raise errors.SimError("缺少 textual 依赖：%s（%s -m pip install textual）"
+                                  % (e, sys.executable))
+        out.note("（全屏模式：本机终端滚动会出现半截帧，建议用默认控制台模式）")
+        run_tui(s)
+        mode = "fullscreen"
+    else:
+        from .console import run_console
+        run_console(s, clear_between=a.clear, pal=out.pal)
+        mode = "console"
+    out.emit("tui", {"session": s.name, "mode": mode, "started": True}, "")
 def cmd_ind(a, out):
     if out.as_json:
         raise errors.BadArgsError("ind 是交互式答题训练，不支持 --json")
@@ -387,12 +393,14 @@ def build_parser():
     rp.add_argument("--out", default="", help="导出路径：.csv 或 .md")
     rp.set_defaults(fn=cmd_report)
 
-    tu = sub.add_parser("tui", help="TUI 交互面板（非 tty 自动降级为状态输出）",
+    tu = sub.add_parser("tui", help="交互面板（默认只追加/滚动安全；--full 全屏）",
                         parents=[common])
     tu.add_argument("--name", default="")
+    tu.add_argument("--full", action="store_true",
+                    help="textual 全屏模式（需终端支持全屏重绘；本机滚动会花）")
+    tu.add_argument("--clear", action="store_true", help="控制台模式每条命令清屏")
     tu.add_argument("--no-tui", action="store_true", help="强制降级为一次性状态输出")
     tu.set_defaults(fn=cmd_tui)
-
     t = sub.add_parser("ind", help="指标形态训练（不下单，交互答题）", parents=[common])
     t.add_argument("-c", "--code", required=True)
     t.add_argument("-f", "--freq", default="day", choices=("day", "30min"))
