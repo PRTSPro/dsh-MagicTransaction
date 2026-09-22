@@ -12,6 +12,14 @@ from pathlib import Path
 
 from _common import RESULT_DIR, pullers_running, out
 
+# Windows 控制台/管道常为 GBK 代码页:模块输出含 ✓ 等符号时 stdout 会 UnicodeEncodeError
+# (2026-09-22 实测: T5 正常输出 "一致 ✓" → run_all 汇总打印时崩)
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import t1_结构完整性 as t1
