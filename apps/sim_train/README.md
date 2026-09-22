@@ -1,10 +1,11 @@
 # sim_train — 交易模拟训练
 
-> **v0.2.0（2026-09-22）**：新增交易约束（停牌/涨跌停封板不可成交）、`finish` 终态锁、
-> 会话删除 `rm`、尝试对比报表 `report`（可导出 csv/md）。
+> **v0.3.0（2026-09-22）**：双接口落地 —— 人读表格化输出、`--json` 机器接口（schema=1）、
+> `tui` 交互面板（textual），非 tty 自动降级。
+> **v0.2.0**：交易约束（停牌/涨跌停封板不可成交）、`finish` 终态锁、`rm`、`report`。
 
 基于 A-data v2 业务层（后复权 1/5/15/30/60min + 日K）与指标库（MACD/KDJ/RSI/ATR）的
-**交易模拟训练器**：CLI 操作 + Python 库可编程。
+**交易模拟训练器**：CLI + TUI + Python 库，三者共用同一 `Session` 核心与同一份会话状态。
 
 ## 四种训练模式
 
@@ -21,23 +22,55 @@
 cd F:\A-data\apps
 $PY = F:\A-data\.venv\Scripts\python.exe
 
-# ① 新建训练（后复权价偏高，资金建议按标的量级给足；不足 1 手会即时告警）
+# ① TUI 面板（推荐：K线 / 账户 / 成交 三面板 + 命令输入）
+& $PY -m sim_train tui
+
+# ② CLI（单步操作 / 脚本化）
 & $PY -m sim_train new -c 600519.SH -f day -s 20240603 -e 20240628 -k 3000000 --name mx1
-& $PY -m sim_train next -n 5          # 推进 5 根（每根揭示 OHLCV，停牌/涨跌停带标签）
-& $PY -m sim_train buy --amount 600000 --note "试仓"   # 或 buy 100（整手）
+& $PY -m sim_train next -n 5          # 推进 5 根（停牌/涨跌停带标记）
+& $PY -m sim_train buy --amount 1300000 --note "试仓"   # 或 buy 100（整手）
 & $PY -m sim_train next -n 1          # 次日才可卖（T+1）
 & $PY -m sim_train sell 100
-& $PY -m sim_train status             # 现金/持仓/可卖/总资产/收益
+& $PY -m sim_train status
 & $PY -m sim_train finish             # 结算并锁定本尝试
 & $PY -m sim_train replay             # 同一行情第 2 次尝试
 & $PY -m sim_train report             # 尝试对比报表
-& $PY -m sim_train report --out r.md  # 导出 .csv / .md（复盘用）
-& $PY -m sim_train list               # 会话列表（* = 当前，含进度/收益/状态）
+& $PY -m sim_train report --out r.md  # 导出 .csv / .md
+& $PY -m sim_train list               # 会话列表
 & $PY -m sim_train rm mx1 -y          # 删除会话
 
-# 指标形态训练（交互）
+# ③ 机器接口（Agent / 脚本：JSON 契约）
+& $PY -m sim_train status --json
+& $PY -m sim_train next -n 5 --json
+& $PY -m sim_train buy 100 --json
+
+# 指标形态训练（交互答题）
 & $PY -m sim_train ind -c 000001.SZ -f day -e 20240614 --window 10 --ahead 3 --limit 50
 ```
+
+## 双接口契约（v0.3，AGENTS.md「产品方向」约定一 / 二）
+
+**人读视图（默认）**：带边框表格 + 千分位/百分号 + 红绿着色；中文按**显示宽度**对齐
+（`render.disp_width`，ANSI 序列不参与测宽）。颜色在非 tty、`NO_COLOR`、`--no-color`
+下自动关闭。
+
+**机器接口（`--json`，可置于子命令前或后）**：
+
+```json
+{"schema": 1, "ok": true, "command": "status", "data": {"status": {}, "config": {}, "trades": []}}
+{"schema": 1, "ok": false, "command": "buy", "error": {"code": "rejected", "message": "2024-01-03 收盘涨停封板，买不到"}}
+```
+
+- 错误码（`errors.py`）：`no_session` / `not_found` / `finished` / `not_started` /
+  `rejected` / `bad_args` / `internal`
+- 退出码：`0` 成功 · `1` 业务拒绝 · `2` 用法错误 · `3` 内部错误
+- `--json` 下 stdout 只有一行 JSON（附注走 stderr），可直接 `json.loads`
+
+**TUI 面板（`tui` 命令）**：左列 K 线（已揭示窗口，防前视）+ 消息日志；右列账户面板 + 成交明细；
+底部命令行。命令：`n [k]` 推进 · `b <股数>` / `ba <金额>` 买入 · `s <股数>` 卖出 ·
+`f` 结算 · `r` 重练 · `rep` 对比报表 · `st` 状态 · `?` 帮助 · `q` 退出。
+**非 tty 或 `--no-tui` 自动降级**为一次性状态输出（Agent / 管道场景不会被阻塞）。
+依赖：`textual>=8.2`（见 `requirements.txt`）；只用 CLI / 库时不装也能跑。
 
 ## 口径与机制（务必知悉）
 
@@ -50,15 +83,12 @@ $PY = F:\A-data\.venv\Scripts\python.exe
   - 零成交（`vol` 为空或 0）→ **停牌，买卖都不可成交**
   - 收盘涨幅 ≥ 限幅 → **涨停封板，买不到**（卖仍可）；收盘跌幅 ≤ -限幅 → **跌停封板，卖不出**
   - 限幅按板块推断：主板 10% / 创业板·科创板 20% / 北交所 30%；**ST 的 5% 未建模**
-    （`stock_universe` 只有当前名称，训练区间的历史 ST 状态不可得，误判风险大于收益）
   - 关闭开关：`new --ignore-suspension`、`new --ignore-price-limit`、`--limit-tol`
-  - 口径边界：以**当根收盘价**判定封板（与"按收盘成交"假设一致）；价格为后复权价，
-    除权日比值含分红效应，极端情况可能误判
 - **费用模型**：佣金万 2.5（最低 5 元，双边）+ 印花税卖出千 0.5 + 滑点 1bp
 - **T+1**：当日买入次日才可卖；买入须整手（100 股）
 - **基准**：同期"买入持有"同一标的（库内无指数数据，暂用此法）
 - **结算终态**：`finish` 后本尝试锁定（`next`/`buy`/`sell` 拒绝），`replay` 重练解锁；
-  `finish` 幂等（重复调用返回同一份记录）
+  `finish` 幂等
 - 指标训练评分：看涨/看跌按前瞻 N 根方向判对错；观望按 |涨跌| < 0.2% 判对
 
 ## 数据与状态
@@ -79,14 +109,15 @@ print(s.finish())
 print(s.report_rows())      # 尝试对比数据
 ```
 
-回测式脚本（不开会话、不落盘）可用 `MarketData` 直接取数（强制 asof）；
-`sim_train.rules` 的 `limit_pct / bar_flags / block_reason` 可单独复用。
+渲染层可单独复用：`sim_train.render`（显示宽度/表格/颜色/数值格式）、
+`sim_train.views`（状态/结算/报表/K线/成交视图）、`sim_train.errors`（带错误码异常）。
 
 ## 路线图（下一阶段）
 
 - [x] 尝试对比报表（`report`，含 csv/md 导出）—— v0.2
 - [x] 结算终态锁 / 会话删除 —— v0.2
-- [ ] **TUI 化 + --json 机器接口**（长期主线：见 AGENTS.md「产品方向：TUI 化 + Agent 可驱动」）
+- [x] **TUI 化 + `--json` 机器接口**（textual 打样）—— v0.3
+- [ ] 按同一 JSON 契约迁 Rust（`ratatui`）并两侧互验（AGENTS.md「产品方向」）
 - [ ] 多标的组合（当前单标的）
 - [ ] 逐日模式的"次日开盘成交"选项（更贴近真实下单流程）
 - [ ] 指标训练题库式随机抽题（`shuffle` 已有，待扩到多标的/多时段随机）
@@ -98,7 +129,8 @@ print(s.report_rows())      # 尝试对比数据
 
 | 版本 | 日期 | 内容 |
 |:--|:--|:--|
-| v0.2.0 | 2026-09-22 | 交易约束（停牌/涨跌停）、`finish` 终态锁、`rm`、`report`（csv/md 导出）、`list` 增强、`new` 资金与日期校验、`MarketData.info/prev_close` |
+| v0.3.0 | 2026-09-22 | 双接口：`render`/`views` 渲染层（显示宽度对齐、表格、着色）、`--json` schema=1 契约、`tui` 面板（textual）、`errors.py` 错误码、非 tty 降级 |
+| v0.2.0 | 2026-09-22 | 交易约束（停牌/涨跌停）、`finish` 终态锁、`rm`、`report`（csv/md 导出）、`list` 增强、`new` 资金与日期校验 |
 | v0.1.0 | 2026-09-21 | 首个版本：逐日/分钟回放、T+1、费用模型、同行情重练、指标形态训练、会话持久化 |
 
 ## 测试
@@ -107,7 +139,8 @@ print(s.report_rows())      # 尝试对比数据
 F:\A-data\.venv\Scripts\python.exe F:\A-data\apps\sim_train\tests\smoke_test.py
 ```
 
-覆盖（49 项）：规则纯函数（限幅推断/标签/拒单方向）→ 建会话 → 推进 → 防前视 →
-买入定价/扣款 → T+1 拒单/解锁 → 卖出 → 结算 → 重练 → 持久化 → 终态锁 →
-对比报表 → 会话删除 → 参数校验 → **真实样本集成**（涨停封板买入被拒、停牌买入被拒，
-以及关闭约束后可成交）。
+覆盖（**68 项**）：交易约束纯函数（10）→ 渲染原语（7）→ 核心链路（18：防前视、买入定价、
+T+1、结算、重练、持久化）→ 终态锁（7）→ 对比报表（3）→ 删除与参数校验（6）→
+真实样本集成（6：涨停封板拒买、停牌拒买、关闭约束后可成交）→
+**`--json` 契约（5：list 契约、错误码与退出码、无会话、缺参、无表格噪声）** →
+**TUI 无头驱动（5：推进/买入/结算/重练/错误命令不崩）**。

@@ -3,12 +3,14 @@
 交易约束（v0.2，见 rules.py）：零成交（停牌）不可成交、涨停封板买不到、跌停封板卖不出；
 默认开启，可在 new 时用 --ignore-suspension / --ignore-price-limit 关闭。
 结算终态：finish 后本尝试锁定（next/buy/sell 拒绝），replay 重练解锁。
+异常均为 errors.SimError 子类（同时是 ValueError），带稳定 code 供 --json 分流。
 """
 import json
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 
+from . import errors
 from .config import CURRENT_FILE, DEFAULT_FEES, DEFAULT_RULES, FREQ_SRC, SESSION_DIR
 from .market import MarketData, iso_time, norm_time
 from .portfolio import Portfolio
@@ -64,10 +66,10 @@ class Session:
     @classmethod
     def create(cls, name, cfg: SimConfig):
         if cfg.freq not in FREQ_SRC:
-            raise ValueError(f"未知频率 {cfg.freq}（可用: {sorted(FREQ_SRC)}）")
+            raise errors.BadArgsError(f"未知频率 {cfg.freq}（可用: {sorted(FREQ_SRC)}）")
         cfg.start, cfg.end = _iso_date(cfg.start), _iso_date(cfg.end)
         if cfg.start > cfg.end:
-            raise ValueError(f"起始日 {cfg.start} 晚于结束日 {cfg.end}")
+            raise errors.BadArgsError(f"起始日 {cfg.start} 晚于结束日 {cfg.end}")
         md = MarketData()
         try:
             n = md.count(cfg.code, cfg.freq, asof=norm_time(cfg.end, cls._tcol(cfg.freq)),
@@ -75,7 +77,7 @@ class Session:
         finally:
             md.close()
         if n == 0:
-            raise ValueError(f"{cfg.code} 在 {cfg.start}~{cfg.end} 无 {cfg.freq} 数据")
+            raise errors.BadArgsError(f"{cfg.code} 在 {cfg.start}~{cfg.end} 无 {cfg.freq} 数据")
         state = {"attempt": 1, "clock": None, "revealed": 0,
                  "first_close": None, "last_close": None,
                  "equity_curve": [], "history": [], "finished": False,
@@ -153,8 +155,9 @@ class Session:
 
     def _require_active(self):
         if self.finished:
-            raise ValueError(f"第 {self.state['attempt']} 次尝试已结算"
-                             f"（replay 可同行情重练，report 可看对比）")
+            raise errors.SessionFinishedError(
+                f"第 {self.state['attempt']} 次尝试已结算"
+                f"（replay 可同行情重练，report 可看对比）")
 
     def clock_dt(self):
         c = self.state["clock"]
@@ -180,7 +183,7 @@ class Session:
             flags = [f for f in flags if f not in ("涨停", "跌停")]
         reason = block_reason(side, flags)
         if reason:
-            raise ValueError(f"{iso_time(bar['time'])} {reason}")
+            raise errors.TradeRejectedError(f"{iso_time(bar['time'])} {reason}")
 
     def _mark(self, close, at):
         eq = self.md_position_equity(close)
@@ -203,6 +206,10 @@ class Session:
 
     def _flush_pf(self):
         self.state["portfolio"] = self._pf().snapshot()
+
+    def trades(self):
+        """成交明细（只读副本，供视图/导出使用）"""
+        return list(self._pf().trades)
 
     # ---------- 引擎 ----------
     def next(self, n=1):
@@ -227,7 +234,7 @@ class Session:
 
     def _require_clock(self):
         if self.state["clock"] is None:
-            raise ValueError("尚未开始：先 next 揭示第一根 K 线")
+            raise errors.NotStartedError("尚未开始：先 next 揭示第一根 K 线")
         return self.md.bar_at(self.cfg.code, self.cfg.freq, self.clock_dt())
 
     def buy(self, qty, note=""):
@@ -249,7 +256,8 @@ class Session:
         eff = bar["close"] * (1 + self.cfg.fees.get("slippage_bp", 0.0) / 10000.0)
         qty = int(amount / eff / lot) * lot
         if qty <= 0:
-            raise ValueError(f"金额 {amount:,.0f} 不足以买入 1 手（现价约 {eff:,.2f}）")
+            raise errors.TradeRejectedError(
+                f"金额 {amount:,.0f} 不足以买入 1 手（现价约 {eff:,.2f}）")
         return self.buy(qty, note)
 
     def sell(self, qty, note=""):
@@ -261,6 +269,14 @@ class Session:
         self._flush_pf()
         self.save()
         return tr
+
+    def recent_bars(self, limit=20):
+        """已揭示窗口内的最近 limit 根（asof=时钟，防前视）"""
+        if self.state["clock"] is None:
+            return []
+        return self.md.bars(self.cfg.code, self.cfg.freq, asof=self.clock_dt(),
+                            start=norm_time(self.cfg.start, self._tcol(self.cfg.freq)),
+                            limit=limit, ascending=False)[::-1]
 
     # ---------- 结算 ----------
     @staticmethod

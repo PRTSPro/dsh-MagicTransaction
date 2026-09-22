@@ -1,12 +1,16 @@
 r"""端到端冒烟测试：建会话 → 推进 → 防前视 → 买入 → T+1 → 卖出 → 结算 → 重练 → 持久化
 
 v0.2 追加：停牌/涨跌停不可成交（含真实样本集成）、finish 终态锁、会话删除、尝试对比报表。
+v0.3 追加：渲染原语（显示宽度/表格）、--json 机器接口契约、TUI 面板无头驱动。
 
 运行：F:\A-data\.venv\Scripts\python.exe apps/sim_train/tests/smoke_test.py
 （数据目录指向临时目录，不污染真实训练记录）
 """
+import asyncio
+import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 from datetime import date, timedelta
@@ -20,11 +24,13 @@ for _s in (sys.stdout, sys.stderr):
 
 TMP = tempfile.mkdtemp(prefix="sim_train_test_")
 os.environ["SIM_TRAIN_DATA"] = TMP
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+APPS = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(APPS))
 
 import duckdb  # noqa: E402
 
 from sim_train import Session, SimConfig  # noqa: E402
+from sim_train import render, views  # noqa: E402
 from sim_train.config import DEFAULT_FEES, DEFAULT_RULES  # noqa: E402
 from sim_train.rules import bar_flags, block_reason, limit_pct  # noqa: E402
 
@@ -46,6 +52,12 @@ def expect_error(name, fn, needle=""):
     ok(name, False, "未抛 ValueError")
 
 
+def run_cli(*args, data_dir=None):
+    env = {**os.environ, "SIM_TRAIN_DATA": data_dir or TMP, "PYTHONIOENCODING": "utf-8"}
+    return subprocess.run([sys.executable, "-m", "sim_train", *args], cwd=str(APPS),
+                          env=env, capture_output=True, text=True, encoding="utf-8")
+
+
 # ================= 一、交易约束纯函数 =================
 ok("限幅：主板 10%", limit_pct("600519.SH", "主板") == 0.10)
 ok("限幅：创业板 20%", limit_pct("300750.SZ", "创业板") == 0.20)
@@ -58,7 +70,20 @@ ok("涨停：可卖不可买", bool(block_reason("buy", ["涨停"])) and not blo
 ok("跌停：可买不可卖", bool(block_reason("sell", ["跌停"])) and not block_reason("buy", ["跌停"]))
 ok("停牌：买卖都不可", bool(block_reason("buy", ["停牌"])) and bool(block_reason("sell", ["停牌"])))
 
-# ================= 二、基准数据与真实样本 =================
+# ================= 二、渲染原语（v0.3） =================
+ok("显示宽度：中文算 2", render.disp_width("会话") == 4 and render.disp_width("ab") == 2)
+ok("补位：中文列补到目标宽", render.disp_width(render.pad("名称", 10)) == 10)
+ok("ANSI 不参与测宽", render.disp_width("\033[31m红色\033[0m") == 4)
+_t = render.table(["名称", "值"], [["甲", "1"], ["abc", "22"]])
+_lines = _t.splitlines()
+ok("表格：行数 = 边框3 + 表头1 + 数据2", len(_lines) == 6, str(len(_lines)))
+ok("表格：各行显示宽度一致", len({render.disp_width(x) for x in _lines}) == 1,
+   str(sorted({render.disp_width(x) for x in _lines})))
+ok("截断：按显示宽度不超限", render.disp_width(render.truncate("很长的中文标题内容", 8)) <= 8)
+ok("数值格式：千分位/百分号/亿", render.fmt_money(1234567.891) == "1,234,567.89"
+   and render.fmt_pct(0.0123) == "+1.23%" and render.fmt_vol(2.5e8) == "2.50亿")
+
+# ================= 三、基准数据与真实样本 =================
 con = duckdb.connect(r"F:\A-data\minute_v2.duckdb", read_only=True)
 con.execute("PRAGMA preserve_insertion_order=false")
 base = con.execute(
@@ -88,7 +113,7 @@ SUS_SAMPLE = con.execute("""
     WHERE vol = 0 AND pv > 0 ORDER BY trade_date LIMIT 1""").fetchone()
 con.close()
 
-# ================= 三、核心链路（原 18 项） =================
+# ================= 四、核心链路（原 18 项） =================
 CAP = 2_000_000
 s = Session.create("smoke", SimConfig(CODE, "day", START, END, CAP))
 ok("初始状态", s.state["clock"] is None and s.state["revealed"] == 0)
@@ -136,7 +161,7 @@ s2 = Session.load("smoke")
 ok("持久化 round-trip", s2.state["attempt"] == 2 and s2.cfg.code == CODE)
 s2.close()
 
-# ================= 四、finish 终态锁 =================
+# ================= 五、finish 终态锁 =================
 s3 = Session.create("smoke_lock", SimConfig(CODE, "day", START, END, CAP))
 s3.next(3)
 r_l = s3.finish()
@@ -149,15 +174,16 @@ ok("replay 解除终态锁", s3.finished is False and s3.state["attempt"] == 2)
 s3.next(1)
 ok("重练后可继续推进", s3.state["revealed"] == 1)
 
-# ================= 五、尝试对比报表 =================
+# ================= 六、尝试对比报表 =================
 rows = s3.report_rows()
 ok("报表：已结算 + 进行中两行",
    len(rows) == 2 and rows[0]["attempt"] == 1 and rows[1]["live"] is True,
    f"{[(r['attempt'], r['live']) for r in rows]}")
 ok("报表：字段齐全", all(k in rows[0] for k in
    ("return", "buy_hold", "excess", "mdd", "win_rate", "fees", "finished_at")))
+ok("报表视图：表头与数据行齐", views.report_view(rows).count("\n") >= 5)
 
-# ================= 六、会话删除与参数校验 =================
+# ================= 七、会话删除与参数校验 =================
 ok("列表含 smoke_lock", "smoke_lock" in Session.list_sessions())
 Session.create("smoke_del", SimConfig(CODE, "day", START, END, CAP))
 ok("新建会话成为当前", Session.current_name() == "smoke_del")
@@ -168,7 +194,7 @@ expect_error("start>end 被拒",
              lambda: Session.create("smoke_bad", SimConfig(CODE, "day", END, START, CAP)),
              "晚于")
 
-# ================= 七、真实样本：停牌 / 涨停 =================
+# ================= 八、真实样本：停牌 / 涨停 =================
 if LIM_SAMPLE:
     c, d = LIM_SAMPLE
     st = (d - timedelta(days=10)).isoformat()
@@ -205,6 +231,86 @@ if SUS_SAMPLE:
     s_sus_off.close()
 else:
     ok("停牌样本可用", False, "未找到 2024 年「前一日有量、当日零成交」样本")
+
+# ================= 九、--json 机器接口契约（v0.3） =================
+r_list = run_cli("list", "--json")
+try:
+    p_list = json.loads(r_list.stdout)
+    ok("--json：list 契约", p_list["schema"] == 1 and p_list["ok"] is True
+       and p_list["command"] == "list" and isinstance(p_list["data"]["sessions"], list))
+except Exception as e:
+    ok("--json：list 契约", False, f"{type(e).__name__}: {e}")
+
+r_bad = run_cli("status", "--json", "--name", "不存在的会话")
+try:
+    p_bad = json.loads(r_bad.stdout)
+    ok("--json：错误契约（code/exit）",
+       p_bad["ok"] is False and p_bad["error"]["code"] == "not_found" and r_bad.returncode == 1,
+       f"code={p_bad['error']['code']} exit={r_bad.returncode}")
+except Exception as e:
+    ok("--json：错误契约（code/exit）", False, f"{type(e).__name__}: {e}")
+
+r_ns = run_cli("status", "--json", data_dir=tempfile.mkdtemp(prefix="sim_empty_"))
+try:
+    p_ns = json.loads(r_ns.stdout)
+    ok("--json：无会话错误码", p_ns["error"]["code"] == "no_session", p_ns["error"]["code"])
+except Exception as e:
+    ok("--json：无会话错误码", False, f"{type(e).__name__}: {e}")
+
+r_ba = run_cli("buy", "--json")
+try:
+    p_ba = json.loads(r_ba.stdout)
+    ok("--json：缺参错误码", p_ba["error"]["code"] == "bad_args", p_ba["error"]["code"])
+except Exception as e:
+    ok("--json：缺参错误码", False, f"{type(e).__name__}: {e}")
+
+r_txt = run_cli("list")
+ok("默认输出为表格（含边框）", "┌" in r_txt.stdout and "名称" in r_txt.stdout)
+ok("--json 输出无表格噪声", "┌" not in r_list.stdout)
+
+# ================= 十、TUI 面板（无头驱动，v0.3） =================
+try:
+    import textual  # noqa: F401
+    from sim_train.tui import SimTrainApp
+    HAVE_TUI = True
+except ImportError as e:
+    HAVE_TUI = False
+    TUI_ERR = str(e)
+
+if HAVE_TUI:
+    async def tui_run():
+        s_t = Session.create("smoke_tui", SimConfig(CODE, "day", START, END, CAP))
+        app = SimTrainApp(s_t)
+        out = {}
+        async with app.run_test(size=(120, 42)) as pilot:
+            await pilot.pause()
+            app.run_command("n 5")
+            await pilot.pause()
+            out["bars"] = app.query_one("#bars").row_count
+            app.run_command("b 100")
+            await pilot.pause()
+            out["qty"] = s_t.status()["qty"]
+            app.run_command("f")
+            await pilot.pause()
+            out["finished"] = s_t.finished
+            app.run_command("r")
+            await pilot.pause()
+            out["attempt"] = s_t.state["attempt"]
+            app.run_command("zzz")      # 未知命令不应崩
+            await pilot.pause()
+            app.run_command("b")        # 缺参数不应崩
+            await pilot.pause()
+            out["survived"] = True
+        return out
+
+    res = asyncio.run(tui_run())
+    ok("TUI：推进后 K 线面板 5 行", res["bars"] == 5, str(res["bars"]))
+    ok("TUI：买入生效", res["qty"] == 100, str(res["qty"]))
+    ok("TUI：结算生效", res["finished"] is True)
+    ok("TUI：重练后 attempt=2", res["attempt"] == 2, str(res["attempt"]))
+    ok("TUI：错误命令不崩", res["survived"] is True)
+else:
+    ok("TUI：textual 可用", False, TUI_ERR)
 
 # ================= 汇总 =================
 print()
