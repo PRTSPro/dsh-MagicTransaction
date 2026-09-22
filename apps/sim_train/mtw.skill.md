@@ -63,7 +63,7 @@ F:\A-data\.venv\Scripts\python.exe -X utf8 -m sim_train watch --once --json --ti
 用 `pwsh` 工具的**后台任务**（`run_in_background: true`）：
 
 ```powershell
-cd F:\A-data\apps; F:\A-data\.venv\Scripts\python.exe -X utf8 -m sim_train watch --once --json --timeout 1800 --since-seq now --actor user --cursor agent
+cd F:\A-data\apps; F:\A-data\.venv\Scripts\python.exe -X utf8 -m sim_train watch --once --json --timeout 7200 --since-seq now --actor user --cursor agent
 ```
 
 - `--since-seq now`：只看接下来的操作（回放已在步骤 3 做过）
@@ -78,7 +78,7 @@ cd F:\A-data\apps; F:\A-data\.venv\Scripts\python.exe -X utf8 -m sim_train watch
 - 服务：127.0.0.1:8770（在跑 / 刚拉起，看门狗守护）
 - 页面：已推到侧边栏（带令牌，直接可用）
 - 补课：你不在时 N 件事 / 没有漏掉的操作
-- 监听：已挂 30 分钟（你在页面上点任何按钮我立刻知道）
+- 监听：已挂 2 小时（你在页面上点任何按钮我立刻知道）
 ```
 
 ## 故障处置
