@@ -1,12 +1,18 @@
-"""训练会话引擎：时钟推进、下单、结算、反复重练、JSON 持久化"""
+"""训练会话引擎：时钟推进、下单、结算、反复重练、JSON 持久化
+
+交易约束（v0.2，见 rules.py）：零成交（停牌）不可成交、涨停封板买不到、跌停封板卖不出；
+默认开启，可在 new 时用 --ignore-suspension / --ignore-price-limit 关闭。
+结算终态：finish 后本尝试锁定（next/buy/sell 拒绝），replay 重练解锁。
+"""
 import json
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 
-from .config import CURRENT_FILE, DEFAULT_FEES, SESSION_DIR
+from .config import CURRENT_FILE, DEFAULT_FEES, DEFAULT_RULES, FREQ_SRC, SESSION_DIR
 from .market import MarketData, iso_time, norm_time
 from .portfolio import Portfolio
+from .rules import LIMIT_TOL, bar_flags, block_reason, limit_pct
 
 
 @dataclass
@@ -17,6 +23,7 @@ class SimConfig:
     end: str
     capital: float
     fees: dict = field(default_factory=lambda: dict(DEFAULT_FEES))
+    rules: dict = field(default_factory=lambda: dict(DEFAULT_RULES))
     note: str = ""
 
     def to_dict(self):
@@ -27,6 +34,16 @@ def _iso(v):
     if v is None:
         return None
     return v.isoformat() if hasattr(v, "isoformat") else str(v)
+
+
+def _iso_date(v):
+    """YYYYMMDD / YYYY-MM-DD / date 统一为 YYYY-MM-DD"""
+    if isinstance(v, (date, datetime)):
+        return v.isoformat()[:10]
+    s = str(v).strip()
+    if len(s) == 8 and s.isdigit():
+        return f"{s[:4]}-{s[4:6]}-{s[6:]}"
+    return s[:10]
 
 
 def _safe(name):
@@ -41,19 +58,27 @@ class Session:
         self.cfg = cfg
         self.state = state
         self._md = None
+        self._portfolio = None
 
     # ---------- 构造/加载/保存 ----------
     @classmethod
     def create(cls, name, cfg: SimConfig):
+        if cfg.freq not in FREQ_SRC:
+            raise ValueError(f"未知频率 {cfg.freq}（可用: {sorted(FREQ_SRC)}）")
+        cfg.start, cfg.end = _iso_date(cfg.start), _iso_date(cfg.end)
+        if cfg.start > cfg.end:
+            raise ValueError(f"起始日 {cfg.start} 晚于结束日 {cfg.end}")
         md = MarketData()
-        n = md.count(cfg.code, cfg.freq, asof=norm_time(cfg.end, cls._tcol(cfg.freq)),
-                     start=norm_time(cfg.start, cls._tcol(cfg.freq)))
-        md.close()
+        try:
+            n = md.count(cfg.code, cfg.freq, asof=norm_time(cfg.end, cls._tcol(cfg.freq)),
+                         start=norm_time(cfg.start, cls._tcol(cfg.freq)))
+        finally:
+            md.close()
         if n == 0:
             raise ValueError(f"{cfg.code} 在 {cfg.start}~{cfg.end} 无 {cfg.freq} 数据")
         state = {"attempt": 1, "clock": None, "revealed": 0,
                  "first_close": None, "last_close": None,
-                 "equity_curve": [], "history": [],
+                 "equity_curve": [], "history": [], "finished": False,
                  "created_at": datetime.now().isoformat(timespec="seconds")}
         s = cls(name, cfg, state)
         s.save()
@@ -67,6 +92,17 @@ class Session:
             raise FileNotFoundError(f"会话不存在: {name}（用 list 查看）")
         data = json.loads(path.read_text(encoding="utf-8"))
         return cls(name, SimConfig(**data["config"]), data["state"])
+
+    @classmethod
+    def delete(cls, name):
+        """删除会话文件；若删的是当前会话则一并清空 current"""
+        path = SESSION_DIR / f"{_safe(name)}.json"
+        if not path.exists():
+            raise FileNotFoundError(f"会话不存在: {name}（用 list 查看）")
+        path.unlink()
+        if cls.current_name() == name:
+            CURRENT_FILE.unlink(missing_ok=True)
+        return path
 
     def save(self):
         SESSION_DIR.mkdir(parents=True, exist_ok=True)
@@ -93,8 +129,12 @@ class Session:
 
     @staticmethod
     def _tcol(freq):
-        from .config import FREQ_SRC
         return FREQ_SRC[freq][2]
+
+    def close(self):
+        if self._md is not None:
+            self._md.close()
+            self._md = None
 
     # ---------- 运行时 ----------
     @property
@@ -103,11 +143,44 @@ class Session:
             self._md = MarketData()
         return self._md
 
+    @property
+    def finished(self):
+        """本尝试是否已结算（老会话无 finished 字段时按 history 推断）"""
+        if "finished" in self.state:
+            return bool(self.state["finished"])
+        hist = self.state.get("history") or []
+        return bool(hist and hist[-1].get("attempt") == self.state["attempt"])
+
+    def _require_active(self):
+        if self.finished:
+            raise ValueError(f"第 {self.state['attempt']} 次尝试已结算"
+                             f"（replay 可同行情重练，report 可看对比）")
+
     def clock_dt(self):
         c = self.state["clock"]
         if c is None:
             return None
         return norm_time(c, self._tcol(self.cfg.freq))
+
+    # ---------- 交易约束 ----------
+    def bar_flags(self, bar):
+        """该根 K 线的约束标签（停牌/涨停/跌停），供展示与下单校验"""
+        if bar is None:
+            return []
+        market = self.md.info(self.cfg.code).get("market")
+        prev = self.md.prev_close(self.cfg.code, self.cfg.freq, bar["time"])
+        return bar_flags(bar, prev, limit_pct(self.cfg.code, market),
+                         self.cfg.rules.get("limit_tol", LIMIT_TOL))
+
+    def _check_tradable(self, bar, side):
+        flags = self.bar_flags(bar)
+        if not self.cfg.rules.get("zero_vol", True):
+            flags = [f for f in flags if f != "停牌"]
+        if not self.cfg.rules.get("limit", True):
+            flags = [f for f in flags if f not in ("涨停", "跌停")]
+        reason = block_reason(side, flags)
+        if reason:
+            raise ValueError(f"{iso_time(bar['time'])} {reason}")
 
     def _mark(self, close, at):
         eq = self.md_position_equity(close)
@@ -122,7 +195,7 @@ class Session:
         return self._pf().equity({self.cfg.code: close})
 
     def _pf(self):
-        if getattr(self, "_portfolio", None) is None:
+        if self._portfolio is None:
             self._portfolio = Portfolio.from_snapshot(
                 self.state["portfolio"], self.cfg.fees) if "portfolio" in self.state \
                 else Portfolio(self.cfg.capital, self.cfg.fees)
@@ -134,6 +207,7 @@ class Session:
     # ---------- 引擎 ----------
     def next(self, n=1):
         """推进 n 根 K 线（逐根揭示），返回揭示的 K 线列表"""
+        self._require_active()
         out = []
         for _ in range(n):
             bar = self.md.next_bar(self.cfg.code, self.cfg.freq, after=self.clock_dt(),
@@ -157,7 +231,9 @@ class Session:
         return self.md.bar_at(self.cfg.code, self.cfg.freq, self.clock_dt())
 
     def buy(self, qty, note=""):
+        self._require_active()
         bar = self._require_clock()
+        self._check_tradable(bar, "buy")
         tr = self._pf().buy(self.cfg.code, bar["close"], qty, bar["time"], note)
         self._mark(bar["close"], bar["time"])
         self._flush_pf()
@@ -166,7 +242,9 @@ class Session:
 
     def buy_amount(self, amount, note=""):
         """按金额买入：自动折算整手数量（后复权价偏高时更方便）"""
+        self._require_active()
         bar = self._require_clock()
+        self._check_tradable(bar, "buy")
         lot = self.cfg.fees.get("lot", 100)
         eff = bar["close"] * (1 + self.cfg.fees.get("slippage_bp", 0.0) / 10000.0)
         qty = int(amount / eff / lot) * lot
@@ -175,7 +253,9 @@ class Session:
         return self.buy(qty, note)
 
     def sell(self, qty, note=""):
+        self._require_active()
         bar = self._require_clock()
+        self._check_tradable(bar, "sell")
         tr = self._pf().sell(self.cfg.code, bar["close"], qty, bar["time"], note)
         self._mark(bar["close"], bar["time"])
         self._flush_pf()
@@ -183,15 +263,19 @@ class Session:
         return tr
 
     # ---------- 结算 ----------
-    def _result(self):
-        pf = self._pf()
-        curve = self.state["equity_curve"]
-        final = curve[-1][1] if curve else self.cfg.capital
+    @staticmethod
+    def _mdd(curve):
         peak, mdd = -1e18, 0.0
         for _, v in curve:
             peak = max(peak, v)
             if peak > 0:
                 mdd = max(mdd, (peak - v) / peak)
+        return mdd
+
+    def _result(self):
+        pf = self._pf()
+        curve = self.state["equity_curve"]
+        final = curve[-1][1] if curve else self.cfg.capital
         first, last = self.state["first_close"], self.state["last_close"]
         bh = (last / first - 1) if first else 0.0
         sells = [t for t in pf.trades if t["side"] == "sell"]
@@ -206,7 +290,7 @@ class Session:
             "total_return": round(final / self.cfg.capital - 1, 6),
             "buy_hold_return": round(bh, 6),
             "excess": round(final / self.cfg.capital - 1 - bh, 6),
-            "max_drawdown": round(mdd, 6),
+            "max_drawdown": round(self._mdd(curve), 6),
             "trades": len(pf.trades),
             "round_trips": len(sells),
             "win_rate": round(len(wins) / len(sells), 4) if sells else None,
@@ -216,12 +300,16 @@ class Session:
         }
 
     def finish(self):
-        res = self._result()
+        """结算本尝试并锁定（幂等：重复调用返回同一份记录）"""
         hist = self.state["history"]
+        if self.finished and hist and hist[-1].get("attempt") == self.state["attempt"]:
+            return hist[-1]
+        res = self._result()
         if hist and hist[-1].get("attempt") == self.state["attempt"]:
             hist[-1] = res
         else:
             hist.append(res)
+        self.state["finished"] = True
         self.save()
         return res
 
@@ -230,11 +318,46 @@ class Session:
         prev = self.finish()
         self.state.update({"attempt": self.state["attempt"] + 1, "clock": None,
                            "revealed": 0, "first_close": None, "last_close": None,
-                           "equity_curve": []})
+                           "equity_curve": [], "finished": False})
         self.state.pop("portfolio", None)
         self._portfolio = None
         self.save()
         return prev
+
+    # ---------- 对比报表 ----------
+    def report_rows(self):
+        """尝试对比：已结算各次 + 进行中一次（若有），供 CLI/导出使用"""
+        rows = []
+        for h in self.state.get("history") or []:
+            rows.append({
+                "attempt": h.get("attempt"), "period": h.get("period"),
+                "bars": h.get("bars"), "return": h.get("total_return"),
+                "buy_hold": h.get("buy_hold_return"), "excess": h.get("excess"),
+                "mdd": h.get("max_drawdown"), "trades": h.get("trades"),
+                "round_trips": h.get("round_trips"), "win_rate": h.get("win_rate"),
+                "fees": h.get("total_fees"), "finished_at": h.get("finished_at"),
+                "live": False,
+            })
+        if not self.finished:
+            st = self.status()
+            curve = self.state["equity_curve"]
+            first, last = self.state.get("first_close"), self.state.get("last_close")
+            bh = (last / first - 1) if first else None
+            pf = self._pf()
+            sells = [t for t in pf.trades if t["side"] == "sell"]
+            wins = [t for t in sells if t.get("pnl", 0) > 0]
+            rows.append({
+                "attempt": st["attempt"],
+                "period": [curve[0][0] if curve else None, st["clock"]],
+                "bars": st["revealed"], "return": st["return"],
+                "buy_hold": round(bh, 6) if bh is not None else None,
+                "excess": round(st["return"] - bh, 6) if bh is not None else None,
+                "mdd": round(self._mdd(curve), 6),
+                "trades": len(pf.trades), "round_trips": len(sells),
+                "win_rate": round(len(wins) / len(sells), 4) if sells else None,
+                "fees": round(pf.total_fees, 2), "finished_at": None, "live": True,
+            })
+        return rows
 
     def status(self):
         pf = self._pf()
@@ -246,13 +369,16 @@ class Session:
         total_bars = self.md.count(self.cfg.code, self.cfg.freq,
                                    asof=norm_time(self.cfg.end, self._tcol(self.cfg.freq)),
                                    start=norm_time(self.cfg.start, self._tcol(self.cfg.freq)))
+        bar = self.md.bar_at(self.cfg.code, self.cfg.freq, cur) if cur else None
         return {
             "name": self.name, "attempt": self.state["attempt"], "clock": clock,
             "revealed": self.state["revealed"], "total_bars": total_bars,
+            "finished": self.finished,
             "cash": round(pf.cash, 2), "qty": pos.qty,
             "sellable": pos.sellable(cur) if cur else 0,
             "avg_cost": round(pos.avg_cost, 4) if pos.qty else None,
             "last_close": last, "equity": round(eq, 2),
             "return": round(eq / self.cfg.capital - 1, 6),
+            "flags": self.bar_flags(bar) if bar else [],
             "trades": len(pf.trades),
         }

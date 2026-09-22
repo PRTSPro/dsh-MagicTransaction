@@ -83,7 +83,7 @@ A 股分钟级行情库：**后复权 1min（35.3 亿行 × 4304 交易日）、
 | 运行状态 | `F:\A-data\_state\`（`v2_health.json`=健康检查, `质检\`=质检与性能产物, `分钟\`=通道健康, `财务\`=财务链路状态与日志）|
 | 元数据 | `F:\A-data\元数据\`（**交易日历**（日更脚本依赖）/ 全量标的_含退市 / **标的可用性 / 缺因子清单**；`_备份\`=改前备份）|
 | 脚本（v2） | `F:\A-data\scripts\v2\{落地,元数据,质检}\`；Rust 引擎 `scripts\md_tools\`（`main.rs`=分发/build-biz/archive-month，`ind.rs`=指标域 build-ind/query-ind）|
-| 应用 | `F:\A-data\apps\sim_train\`（交易模拟训练 CLI+库：逐日/分钟回放、同行情重练、指标形态训练；只读业务库/指标库，会话数据在 `apps\sim_train\data\` 不入 git）|
+| 应用 | `F:\A-data\apps\sim_train\`（交易模拟训练 CLI+库：逐日/分钟回放、同行情重练、指标形态训练、尝试对比报表；交易约束（停牌/涨跌停封板不可成交，可 --ignore-* 关闭）；只读业务库/指标库，会话数据在 `apps\sim_train\data\` 不入 git）|
 | 文档 | `F:\A-data\docs\`（`迁移_20260917\` 方案与调研；`质检\` 验收报告）|
 | 工作区 | `F:\A-data\工作区\<任务名>_<YYYYMMDD>\`（临时脚本 / 过程文件 / 交付物，见下节）|
 
@@ -276,6 +276,9 @@ md_tools.exe query-ind --freq day --start 20240101 --end 20260918 --out r.duckdb
   `ID=41` 且 `BugcheckCode=0`+`PowerButtonTimestamp=0`=纯硬断电（查 UPS/供电）
 - 本机 PowerShell 不回传 stdout → `| Out-File` 落盘再读；判进程存活用 PowerShell `Get-Process`
   （bash 的 `tasklist` 恒返回空）
+- **F 盘为 exFAT（不支持硬链接）**（2026-09-22 踩过）→ DSH 的 `write`/`edit` 工具原子写
+  在 `F:\A-data` 下**一律失败**（报 `EISDIR ... link`）；改法：先写系统临时目录（%TEMP%，C 盘 NTFS）
+  再用 `Copy-Item` 落盘，或直接用 Python 写。
 - **判缺口必须带成交量**：停牌股返回**零成交占位 K 线**（`vol=0`，价格列可能仍有值）——
   只看「某日有没有记录」会把停牌当缺口。✅ 判据：**上限之后是否存在 `vol > 0` 的交易日**。
 - **「有记录」≠「数据完整」**：2026-09-11 曾有 13 只标的整日 `close=NULL`（241 根空壳）并传染

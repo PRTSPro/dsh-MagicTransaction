@@ -39,3 +39,10 @@ DEFAULT_FEES = {
     "slippage_bp": 1.0,           # 滑点 1bp（单边，买入抬价/卖出压价）
     "lot": 100,                   # 一手 = 100 股
 }
+
+# 交易约束（v0.2 起默认开启；new 时可用 --ignore-suspension / --ignore-price-limit 关闭）
+DEFAULT_RULES = {
+    "zero_vol": True,      # 零成交（停牌）不可成交
+    "limit": True,         # 涨跌停封板不可成交（买@涨停 / 卖@跌停）
+    "limit_tol": 0.002,    # 限幅判定容差（真实限价按 0.01 元取整）
+}

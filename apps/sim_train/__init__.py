@@ -3,14 +3,17 @@
 设计底线：
 - 只读访问生产库（minute_v2.duckdb / indicators.duckdb），绝不写入
 - 所有行情读取强制 asof 截止，杜绝未来数据泄漏（防前视）
+- 交易约束：停牌（零成交）不可成交、涨跌停封板不可成交（v0.2 起默认开启）
 - 会话状态存本目录 data/（不入库），同一行情可反复重练对比
 """
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
-from .config import DATA_DIR, DB_IND, DB_V2, DEFAULT_FEES
+from .config import DATA_DIR, DB_IND, DB_V2, DEFAULT_FEES, DEFAULT_RULES
 from .market import MarketData
 from .portfolio import Portfolio
+from .rules import bar_flags, block_reason, limit_pct
 from .session import Session, SimConfig
 
-__all__ = ["DATA_DIR", "DB_IND", "DB_V2", "DEFAULT_FEES",
-           "MarketData", "Portfolio", "Session", "SimConfig", "__version__"]
+__all__ = ["DATA_DIR", "DB_IND", "DB_V2", "DEFAULT_FEES", "DEFAULT_RULES",
+           "MarketData", "Portfolio", "Session", "SimConfig",
+           "bar_flags", "block_reason", "limit_pct", "__version__"]

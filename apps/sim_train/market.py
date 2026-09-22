@@ -1,7 +1,7 @@
 """只读行情/指标访问层
 
 防前视约定：所有公开读取方法都必须传 asof（截止时刻），SQL 一律加
-`时间列 <= asof`；引擎推进只能通过 next_bar（严格晚于当前时钟）。
+「时间列 <= asof」；引擎推进只能通过 next_bar（严格晚于当前时钟）。
 """
 from datetime import date, datetime
 
@@ -31,10 +31,33 @@ class MarketData:
     def __init__(self, db_v2=DB_V2, db_ind=DB_IND):
         self._v2 = duckdb.connect(str(db_v2), read_only=True)
         self._ind = duckdb.connect(str(db_ind), read_only=True)
+        self._info = {}
 
     def close(self):
         self._v2.close()
         self._ind.close()
+
+    # ---------- 标的静态信息 ----------
+    def info(self, code):
+        """标的名称/板块（stock_universe，带缓存）；表不可用时返回空值"""
+        if code not in self._info:
+            try:
+                r = self._v2.execute(
+                    "SELECT name, market FROM stock_universe WHERE ts_code = ?",
+                    [code]).fetchone()
+            except Exception:
+                r = None
+            self._info[code] = {"name": r[0] if r else None,
+                                "market": r[1] if r else None}
+        return self._info[code]
+
+    def prev_close(self, code, freq, at):
+        """上一交易日收盘（涨跌停判定基准）：严格早于 at 所在交易日的最后一根日K"""
+        d = norm_time(at, "trade_date")
+        r = self._v2.execute(
+            "SELECT close FROM day_adj WHERE ts_code = ? AND trade_date < ? "
+            "ORDER BY trade_date DESC LIMIT 1", [code, d]).fetchone()
+        return float(r[0]) if r and r[0] is not None else None
 
     # ---------- K 线 ----------
     def bars(self, code, freq, asof, start=None, limit=None, ascending=True):
@@ -94,12 +117,6 @@ class MarketData:
             q += f" AND {tcol} >= ?"
             p.append(norm_time(start, tcol))
         return self._v2.execute(q, p).fetchone()[0]
-
-    def remaining(self, code, freq, after, until):
-        _, tab, tcol = FREQ_SRC[freq]
-        q = (f"SELECT count(*) FROM {tab} WHERE ts_code = ? AND {tcol} > ? AND {tcol} <= ?")
-        return self._v2.execute(q, [code, norm_time(after, tcol),
-                                    norm_time(until, tcol)]).fetchone()[0]
 
     # ---------- 指标 ----------
     def indicators(self, code, freq, asof, lookback=1):

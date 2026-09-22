@@ -1,5 +1,7 @@
 r"""端到端冒烟测试：建会话 → 推进 → 防前视 → 买入 → T+1 → 卖出 → 结算 → 重练 → 持久化
 
+v0.2 追加：停牌/涨跌停不可成交（含真实样本集成）、finish 终态锁、会话删除、尝试对比报表。
+
 运行：F:\A-data\.venv\Scripts\python.exe apps/sim_train/tests/smoke_test.py
 （数据目录指向临时目录，不污染真实训练记录）
 """
@@ -7,7 +9,14 @@ import os
 import shutil
 import sys
 import tempfile
+from datetime import date, timedelta
 from pathlib import Path
+
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 
 TMP = tempfile.mkdtemp(prefix="sim_train_test_")
 os.environ["SIM_TRAIN_DATA"] = TMP
@@ -16,7 +25,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import duckdb  # noqa: E402
 
 from sim_train import Session, SimConfig  # noqa: E402
-from sim_train.config import DEFAULT_FEES  # noqa: E402
+from sim_train.config import DEFAULT_FEES, DEFAULT_RULES  # noqa: E402
+from sim_train.rules import bar_flags, block_reason, limit_pct  # noqa: E402
 
 CODE, START, END = "600519.SH", "2024-06-03", "2024-06-28"
 checks = []
@@ -27,16 +37,58 @@ def ok(name, cond, extra=""):
     print(("PASS " if cond else "FAIL ") + name + (f"  [{extra}]" if extra else ""))
 
 
-con = duckdb.connect(r"F:\A-data\minute_v2.duckdb", read_only=True)
-from datetime import date  # noqa: E402
+def expect_error(name, fn, needle=""):
+    try:
+        fn()
+    except ValueError as e:
+        ok(name, needle in str(e), str(e))
+        return
+    ok(name, False, "未抛 ValueError")
 
+
+# ================= 一、交易约束纯函数 =================
+ok("限幅：主板 10%", limit_pct("600519.SH", "主板") == 0.10)
+ok("限幅：创业板 20%", limit_pct("300750.SZ", "创业板") == 0.20)
+ok("限幅：科创板 20%（按代码推断）", limit_pct("688981.SH") == 0.20)
+ok("限幅：北交所 30%（按代码推断）", limit_pct("920002.BJ") == 0.30)
+ok("标签：停牌", bar_flags({"vol": 0, "close": 10.0}) == ["停牌"])
+ok("标签：涨停", bar_flags({"vol": 100, "close": 11.0}, prev_close=10.0, limit=0.10) == ["涨停"])
+ok("标签：跌停", bar_flags({"vol": 100, "close": 9.0}, prev_close=10.0, limit=0.10) == ["跌停"])
+ok("涨停：可卖不可买", bool(block_reason("buy", ["涨停"])) and not block_reason("sell", ["涨停"]))
+ok("跌停：可买不可卖", bool(block_reason("sell", ["跌停"])) and not block_reason("buy", ["跌停"]))
+ok("停牌：买卖都不可", bool(block_reason("buy", ["停牌"])) and bool(block_reason("sell", ["停牌"])))
+
+# ================= 二、基准数据与真实样本 =================
+con = duckdb.connect(r"F:\A-data\minute_v2.duckdb", read_only=True)
+con.execute("PRAGMA preserve_insertion_order=false")
 base = con.execute(
     "SELECT CAST(trade_date AS VARCHAR), close FROM day_adj "
     "WHERE ts_code = ? AND trade_date BETWEEN ? AND ? ORDER BY trade_date",
     [CODE, date.fromisoformat(START), date.fromisoformat(END)]).fetchall()
-con.close()
 ok("基准数据可用", len(base) >= 7, f"{len(base)} 根")
 
+LIM_SAMPLE = con.execute("""
+    WITH t AS (
+      SELECT ts_code, trade_date, close, vol,
+             lag(close) OVER (PARTITION BY ts_code ORDER BY trade_date) AS pc
+      FROM day_adj
+      WHERE trade_date BETWEEN DATE '2024-01-01' AND DATE '2024-12-31'
+        AND (ts_code LIKE '600%' OR ts_code LIKE '601%' OR ts_code LIKE '603%'
+             OR ts_code LIKE '000%' OR ts_code LIKE '001%' OR ts_code LIKE '002%'))
+    SELECT ts_code, trade_date FROM t
+    WHERE pc IS NOT NULL AND vol > 0 AND close / pc - 1 >= 0.098
+    ORDER BY trade_date LIMIT 1""").fetchone()
+
+SUS_SAMPLE = con.execute("""
+    WITH t AS (
+      SELECT ts_code, trade_date, vol,
+             lag(vol) OVER (PARTITION BY ts_code ORDER BY trade_date) AS pv
+      FROM day_adj WHERE trade_date BETWEEN DATE '2024-01-01' AND DATE '2024-12-31')
+    SELECT ts_code, trade_date FROM t
+    WHERE vol = 0 AND pv > 0 ORDER BY trade_date LIMIT 1""").fetchone()
+con.close()
+
+# ================= 三、核心链路（原 18 项） =================
 CAP = 2_000_000
 s = Session.create("smoke", SimConfig(CODE, "day", START, END, CAP))
 ok("初始状态", s.state["clock"] is None and s.state["revealed"] == 0)
@@ -61,11 +113,7 @@ ok("买入价 = 收盘×(1+滑点)", abs(tr["price"] - round(exp_eff, 4)) < 1e-9
    f"{tr['price']} vs {exp_eff}")
 ok("现金扣减正确", abs(s._pf().cash - (CAP - exp_eff * 100 - comm)) < 0.01)
 ok("T+1 当日不可卖", s._pf().position(CODE).sellable(s.clock_dt()) == 0)
-try:
-    s.sell(100)
-    ok("当日卖出被拒", False)
-except ValueError:
-    ok("当日卖出被拒", True)
+expect_error("当日卖出被拒", lambda: s.sell(100))
 
 s.next(1)
 ok("次日可卖", s._pf().position(CODE).sellable(s.clock_dt()) == 100)
@@ -86,9 +134,84 @@ ok("重练重置", s.state["attempt"] == 2 and s.state["clock"] is None
 
 s2 = Session.load("smoke")
 ok("持久化 round-trip", s2.state["attempt"] == 2 and s2.cfg.code == CODE)
+s2.close()
 
+# ================= 四、finish 终态锁 =================
+s3 = Session.create("smoke_lock", SimConfig(CODE, "day", START, END, CAP))
+s3.next(3)
+r_l = s3.finish()
+expect_error("结算后禁止推进", lambda: s3.next(1), "已结算")
+expect_error("结算后禁止买入", lambda: s3.buy(100), "已结算")
+expect_error("结算后禁止卖出", lambda: s3.sell(100), "已结算")
+ok("重复 finish 幂等", s3.finish() == r_l)
+s3.replay()
+ok("replay 解除终态锁", s3.finished is False and s3.state["attempt"] == 2)
+s3.next(1)
+ok("重练后可继续推进", s3.state["revealed"] == 1)
+
+# ================= 五、尝试对比报表 =================
+rows = s3.report_rows()
+ok("报表：已结算 + 进行中两行",
+   len(rows) == 2 and rows[0]["attempt"] == 1 and rows[1]["live"] is True,
+   f"{[(r['attempt'], r['live']) for r in rows]}")
+ok("报表：字段齐全", all(k in rows[0] for k in
+   ("return", "buy_hold", "excess", "mdd", "win_rate", "fees", "finished_at")))
+
+# ================= 六、会话删除与参数校验 =================
+ok("列表含 smoke_lock", "smoke_lock" in Session.list_sessions())
+Session.create("smoke_del", SimConfig(CODE, "day", START, END, CAP))
+ok("新建会话成为当前", Session.current_name() == "smoke_del")
+Session.delete("smoke_del")
+ok("删除会话", "smoke_del" not in Session.list_sessions())
+ok("删除当前会话后 current 清空", Session.current_name() is None)
+expect_error("start>end 被拒",
+             lambda: Session.create("smoke_bad", SimConfig(CODE, "day", END, START, CAP)),
+             "晚于")
+
+# ================= 七、真实样本：停牌 / 涨停 =================
+if LIM_SAMPLE:
+    c, d = LIM_SAMPLE
+    st = (d - timedelta(days=10)).isoformat()
+    s_lim = Session.create("smoke_limit", SimConfig(c, "day", st, d.isoformat(), 1e8))
+    s_lim.next(30)
+    ok("涨停样本推进到目标日", str(s_lim.state["clock"]) == d.isoformat(), f"{c} {d}")
+    ok("涨停样本带涨停标签", "涨停" in s_lim.status()["flags"])
+    expect_error("涨停封板买入被拒", lambda: s_lim.buy(100), "涨停")
+    s_lim2 = Session.create("smoke_limit_off", SimConfig(
+        c, "day", st, d.isoformat(), 1e8, rules={**DEFAULT_RULES, "limit": False}))
+    s_lim2.next(30)
+    tr_lim = s_lim2.buy(100)
+    ok("关闭限价约束后可买入", tr_lim["side"] == "buy" and tr_lim["qty"] == 100)
+    s_lim.close()
+    s_lim2.close()
+else:
+    ok("涨停样本可用", False, "未找到 2024 年主板涨停样本")
+
+if SUS_SAMPLE:
+    c, d = SUS_SAMPLE
+    st = (d - timedelta(days=10)).isoformat()
+    s_sus = Session.create("smoke_sus", SimConfig(c, "day", st, d.isoformat(), 1e8))
+    s_sus.next(30)
+    ok("停牌样本推进到目标日", str(s_sus.state["clock"]) == d.isoformat(), f"{c} {d}")
+    ok("停牌样本带停牌标签", "停牌" in s_sus.status()["flags"])
+    expect_error("零成交（停牌）买入被拒", lambda: s_sus.buy(100), "停牌")
+    s_sus_off = Session.create("smoke_sus_off", SimConfig(
+        c, "day", st, d.isoformat(), 1e8,
+        rules={**DEFAULT_RULES, "zero_vol": False, "limit": False}))
+    s_sus_off.next(30)
+    tr_sus = s_sus_off.buy(100)
+    ok("关闭停牌约束后可买入", tr_sus["side"] == "buy")
+    s_sus.close()
+    s_sus_off.close()
+else:
+    ok("停牌样本可用", False, "未找到 2024 年「前一日有量、当日零成交」样本")
+
+# ================= 汇总 =================
 print()
 fails = [c for c in checks if not c[1]]
 print(f"smoke: {len(checks) - len(fails)}/{len(checks)} 通过")
+if fails:
+    for name, _ in fails:
+        print("  FAIL " + name)
 shutil.rmtree(TMP, ignore_errors=True)
 sys.exit(1 if fails else 0)
