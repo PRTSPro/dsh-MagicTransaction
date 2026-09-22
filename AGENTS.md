@@ -402,10 +402,10 @@ md_tools.exe query-ind --freq day --start 20240101 --end 20260918 --out r.duckdb
   沙箱仍生效（不透明源 iframe）→ 本机页面**必须带 CORS 头**才通。
 - **侧边栏 URL 推送会丢 URL（插件缺陷，2026-09-22 实测）**：`sidebar_open` 传 URL 时，标签页能建出来但**地址栏空白**（手动粘贴同一 URL 就能显示 → 说明 URL 本身没问题）。插件源码自证：`src/client/service.ts:214-222` 注释 ——「the id safety net focuses the existing tab and **the new URL is not applied**」。已知两次尝试均无效：① 把白名单补全（含 localhost）；② 给推送加唯一 id（`browser:agent:<id>`，改 `lib/client.js`，备份 `client.js.bak-mtw`）。✅ 可用替代：`apps\sim_train\float_console.ps1`（Edge 应用窗口模式浮窗，无地址栏无标签页，`-Topmost` 可置顶）——`/mtw` 已改为「推侧边栏 + 同时开浮窗」双保险。根治方向：已提上游 issue #745（https://github.com/omdsh-dev/DSH-better-sidebar/issues/745，含行级根因 service.ts:892-935 + 3 个候选修法）。根因：native 分支用 kind=browser 作页面身份且 revealIfOpened=false → 首次建页后每次 open 都是 focus，新 params.url 被丢弃。待上游选定修法后可提 PR。
   ✅ **2026-09-22 实测确认**：白名单按 `host:port` **精确匹配** —— 配了 `127.0.0.1:8770` 就能开，`localhost:8770` 仍被拦（要另配，已补）。客户端白名单在**页面加载时**读入：改完配置需用户 **F5 重载**才生效，否则标签页开成**空白**（`BrowserView.tsx:127` → `normalizeBrowserUrl(..., prefs.browserAllowedLoopback)`，白名单空/不匹配 → 本机 URL 判 blocked → 空白且地址栏不报错）。
-- **我（Agent）创建的终端只能落在「底部工作台」**（2026-09-22 查证）→ dsh-better-sidebar 的
-  `reconcileAgentTerminals` 只遍历 `state.bottomSplits`，新增 agent 终端一律
-  `openTabInBottomPane`；右侧栏那条路是 DSH 原生侧边栏的 page 类型（用户在「+」菜单自己开），
-  与 `terminal_create` 不是同一条链路。工具签名也只有 `title`/`command`，没有落点参数。
+- **Agent 终端落点（2026-09-22 晚，用户已改造插件）**：`terminal_create` 支持 `target: "right"`，
+  Agent 现在可以把终端开在**右侧栏**（实测 `terminal_list` 回报 target=right、命令正常执行）——
+  不再只能落「底部工作台」。⚠️ 仍要注意：① 每会话 pty 上限 3（UI + Agent 共用同一个池），开新终端前先 `terminal_close` 不用的；
+  ② 常驻服务依然不能跑在终端里（关标签即终止），服务仍走 pwsh 后台任务 + supervise.py（见「常驻服务不能跑在 Agent 终端里」条）。
 - **终端每会话上限 3（UI + Agent 共用同一个 pty 池）**（2026-09-22 查证）→ `PtyManager` 按 sessionId
   统计**全部** pty，`>= maxPerSession`（默认 3）直接抛 `terminal limit reached (3) for this session`；
   而侧卡片「+」菜单的可用性只数 UI 终端（`uiTerminalCount` 显式排除 agent tab）——
