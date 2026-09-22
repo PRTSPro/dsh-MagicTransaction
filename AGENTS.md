@@ -368,6 +368,7 @@ md_tools.exe query-ind --freq day --start 20240101 --end 20260918 --out r.duckdb
   ✅ 设置 → 侧边卡片 → 浏览器卡片 →「允许访问的本机地址」填 `127.0.0.1:<port>`（逗号分隔多个）；
   或写 `~/.dsh/settings.yaml` 的 `dsh-better-sidebar.browserAllowedLoopback`（可能需重载生效）。
   沙箱仍生效（不透明源 iframe）→ 本机页面**必须带 CORS 头**才通。
+  ✅ **2026-09-22 实测确认**：白名单按 `host:port` **精确匹配** —— 配了 `127.0.0.1:8770` 就能开，`localhost:8770` 仍被拦（要另配，已补）。客户端白名单在**页面加载时**读入：改完配置需用户 **F5 重载**才生效，否则标签页开成**空白**（`BrowserView.tsx:127` → `normalizeBrowserUrl(..., prefs.browserAllowedLoopback)`，白名单空/不匹配 → 本机 URL 判 blocked → 空白且地址栏不报错）。
 - **我（Agent）创建的终端只能落在「底部工作台」**（2026-09-22 查证）→ dsh-better-sidebar 的
   `reconcileAgentTerminals` 只遍历 `state.bottomSplits`，新增 agent 终端一律
   `openTabInBottomPane`；右侧栏那条路是 DSH 原生侧边栏的 page 类型（用户在「+」菜单自己开），

@@ -47,6 +47,13 @@ cd F:\A-data\apps; F:\A-data\.venv\Scripts\python.exe -m sim_train serve --token
 拿到带令牌地址后调 `sidebar_open`（标题写 `sim_train 控制台`）。**每次都要现取令牌**
 （可能被 `--rotate-token` 换过），不要把旧地址硬编码。
 
+注意三条实测经验：
+1) 必须用 127.0.0.1，不要用 localhost —— 侧边栏浏览器的白名单按 host:port 精确匹配，只配了 127.0.0.1:8770；
+2) 只推一次 —— 该标签类型不去重，重复推会开出一排重复标签；
+3) 若标签页打开是空白：请用户按一次 F5 重载 DSH 页面（客户端白名单在页面加载时读入），再推一次；
+   侧边栏仍不可用时兜底开浮窗：powershell -File F:\A-data\apps\sim_train\float_console.ps1 -Topmost
+
+
 ## 步骤 3：补课（你不在时使用者做了什么）
 
 ```powershell
