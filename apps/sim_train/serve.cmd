@@ -1,8 +1,9 @@
 @echo off
-rem sim_train web console launcher (repo asset).
-rem Purpose: stable entry point for the WMI-detached daemon (see AGENTS.md), and double-click use.
-rem Start via WMI:  Invoke-CimMethod Win32_Process Create -Arguments @{ CommandLine = 'cmd.exe /c "<copy of this file>"'; CurrentDirectory = 'F:\A-data\apps' }
-rem Start manually: double-click this file (a console window stays open; closing it stops the console).
-rem Stop:           Get-NetTCPConnection -LocalPort 8770 -State Listen ^| ForEach-Object { Stop-Process -Id $_.OwningProcess }
+rem sim_train Web 控制台 - 手动/双击启动器（与 /mtw 的 DSH 后台任务同一形态）
+rem 2026-09-22：keeper 计划任务已退役；监督器拉起 serve 子进程，崩溃记进 data\crash.log
+rem 停止：Ctrl+C 或关窗口（或 netstat -ano 找 PID 后 Stop-Process）
 cd /d F:\A-data\apps
-"F:\A-data\.venv\Scripts\python.exe" -m sim_train serve --port 8770 --daemon 1>>"F:\A-data\apps\sim_train\data\wd.log" 2>>"F:\A-data\apps\sim_train\data\wd.err.log"
+"F:\A-data\.venv\Scripts\python.exe" -X utf8 -u F:\A-data\apps\sim_train\supervise.py --port 8770
+echo.
+echo [serve.cmd] supervise exit=%ERRORLEVEL%  (详情见 data\crash.log)
+pause

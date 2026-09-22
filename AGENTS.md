@@ -68,15 +68,21 @@ A 股分钟级行情库：**后复权 1min（35.3 亿行 × 4304 交易日）、
   ③ 再挂长监听 `sim_train watch --once --json --timeout 1800 --actor user --since-seq now`。
   这样即使我 / DSH / 电脑都重启过也**一条不漏**，只是「实时性」从我回来那刻起才恢复。
 - **一键入口 `/mtw`（2026-09-22 用户要求）**：用户输入 `/mtw` 后 Agent 一次做完 ——
-  ① 确保控制台服务在跑（WMI 拉起 `apps\sim_train\serve.cmd`，自带看门狗 `--daemon`）
+  ① 确保服务在跑（`netstat -ano` 探活；没有就把 `supervise.py` 挂成 DSH **后台任务**，形态见下一条）
   ② 取令牌并把带令牌地址推进侧边栏 ③ 回放「你不在时的操作」④ 挂 30 分钟实时监听。
-  生效副本 `~/.dsh/skills/mtw/SKILL.md`（DSH 热加载，改完即生效）；仓库副本
+  生效副本 `<项目根>/.agents/skills/mtw/SKILL.md`（DSH 热加载，改完即生效）；仓库副本
   `apps\sim_train\mtw.skill.md`（双生地要同步）。会话级监听的边界与开场协议见上一条。
-- **服务自愈兜底（2026-09-22 实锤后补）**：Web 服务出现过**整条链（含看门狗）一起消失**
-  → 看门狗救不了这种情况。已加 Windows **计划任务** `sim_train_console_keeper`（每 5 分钟跑
-  `apps\sim_train\keeper.cmd` → `keeper.ps1`：端口没监听就 WMI 拉起；日志 `data\keeper.log`）。
-  实测：服务在跑时不动作；整条链杀光后 **1 秒恢复**。
-  开关（2026-09-22 用户要求）：`sim_train keeper status|on|off|remove` —— `off` 写标志 `data/keeper.off` + 禁用任务（服务崩了不再自动拉起），`on` 恢复，`remove` 彻底删除。计划任务动作走 `wscript.exe //B keeper_hidden.vbs`（窗口样式 0）—— 直接指向 .cmd 会每 5 分钟弹一次控制台窗口（踩过）。⚠️ 仍未治本 —— 服务仍会周期性原生崩溃
+- **服务运行形态（2026-09-22 用户定稿）：DSH 后台任务 + 监督器 `supervise.py`** ——
+  `pwsh` 工具 `run_in_background` 挂 `supervise.py --port 8770`；监督器拉起 `serve` 子进程，
+  **故意不自动重启**：服务一死它就退出 → 后台任务结束 → **Agent 收到完成通知**，
+  退出码（`0x…` = 原生崩溃）连同存活时长落进 `data/crash.log`；端口被占时拒绝起第二个实例
+  （`SO_REUSEADDR` 会让两个实例同时 LISTENING 同一端口 —— 2026-09-22 实测踩过）。
+  ⚠️ 旧自愈链已按用户要求**退役删除**（2026-09-22）：计划任务 `sim_train_console_keeper` +
+  `keeper.ps1`/`keeper_hidden.vbs`/`serve_hidden.vbs`/`keeper.py` 全部移除（任务已从系统里删掉，实测 `Test-Path`=False），
+  `sim_train keeper` 子命令从 CLI 摘掉。代价要清楚：控制台现在**跟着 DSH 会话走**，
+  DSH 关掉/重启后不自启，由 `/mtw` 重新拉起。保留的历史教训：① 整条链（含看门狗）一起消失时
+  看门狗救不了自己；② `--daemon` 看门狗秒级重启会**掩盖崩溃**（60 秒粒度探针看不见）
+  —— 这正是改用监督器的原因。⚠️ 崩溃根因仍未定：服务仍会原生崩溃
   （0xC0000005，主线程空闲在 select 时崩，疑似他线程写坏内存）。
 - 归属：交互式界面仍归 `apps\`（Python 第四类职责）；长期重复运行的计算/写入仍归
   `scripts\md_tools\` 子命令 —— TUI 只是外壳，不新增计算资产
@@ -99,8 +105,12 @@ A 股分钟级行情库：**后复权 1min（35.3 亿行 × 4304 交易日）、
    用 `?????????.parquet`，或 `*.parquet` + 过滤文件名含 `.tmp.` 的。
 3. **禁止直接写事实层 `parquet_v2\` 目录**：写入必须走脚本（原子落盘 `.tmp` → `os.replace`）。
    自造写入绕过原子性，断电时会损坏数据。
-4. **业务库写时独占**：`build-biz` / `派生频率落地` 运行期间，其他进程连只读都打不开
-   （报 `另一个程序正在使用此文件`）——质检与查询请避开写入窗口。
+4. **业务库读写互斥（双向）**：`build-biz` / `派生频率落地` 运行期间，其他进程连只读都打不开
+   （报 `另一个程序正在使用此文件`）——质检与查询请避开写入窗口。**反向同样成立**：
+   任何进程常驻只读连接（如 `apps\sim_train` Web 控制台 serve）会阻塞 `build-biz` /
+   `build-ind` 的写入方，直到该进程退出（2026-09-22 踩过：全链路日更第 4~6 步被卡住）。
+   日更写入窗口前先确认无只读持有者；被锁时**不杀他人进程**，记「未入库」，
+   下次运行按待处理日集合 `P = D ∪ (事实层有 − import_log 缺)` 自愈补做。
 5. **改完 v2 事实层 1min 数据必须重跑下游**：`build-biz`（复权入库）→ `派生频率落地`
    （5/15/30min+日K 物化、60min/周K 视图）→ `build-ind`（指标），不会自动更新。
 6. **Python 解释器一律 `F:\A-data\.venv\Scripts\python.exe`**（自包含 duckdb/pyarrow/pandas/
@@ -159,7 +169,7 @@ A 股分钟级行情库：**后复权 1min（35.3 亿行 × 4304 交易日）、
 | 运行状态 | `F:\A-data\_state\`（`v2_health.json`=健康检查, `质检\`=质检与性能产物, `分钟\`=通道健康, `财务\`=财务链路状态与日志）|
 | 元数据 | `F:\A-data\元数据\`（**交易日历**（日更脚本依赖）/ 全量标的_含退市 / **标的可用性 / 缺因子清单**；`_备份\`=改前备份）|
 | 脚本（v2） | `F:\A-data\scripts\v2\{落地,元数据,质检}\`；Rust 引擎 `scripts\md_tools\`（`main.rs`=分发/build-biz/archive-month，`ind.rs`=指标域 build-ind/query-ind）|
-| 应用 | `F:\A-data\apps\sim_train\`（交易模拟训练：CLI + 终端控制台 + **本地 Web 控制台** + Python 库；逐日/分钟回放、同行情重练、指标形态训练、尝试对比报表；交易约束（停牌/涨跌停封板不可成交，可 --ignore-* 关闭）；人读三形态 + `--json` 机器接口 + 操作台账（`seq`/`rev`）；**rev+CAS 一致性 / 令牌鉴权 / `watch` 推送感知**；只读业务库/指标库，会话数据在 `apps\sim_train\data\` 不入 git）|
+| 应用 | `F:\A-data\apps\sim_train\`（交易模拟训练：CLI + 终端控制台 + **本地 Web 控制台** + Python 库；逐日/分钟回放、同行情重练、指标形态训练、尝试对比报表；交易约束（停牌/涨跌停封板不可成交，可 --ignore-* 关闭）；人读三形态 + `--json` 机器接口 + 操作台账（`seq`/`rev`）；**rev+CAS 一致性 / 令牌鉴权 / `watch` 推送感知**；只读业务库/指标库，会话数据在 `apps\sim_train\data\` 不入 git；⚠️ Web 控制台 serve 常驻持有两库只读连接，会阻塞 `build-biz`/`build-ind`，日更写入窗口需先停控制台）|
 | 文档 | `F:\A-data\docs\`（`迁移_20260917\` 方案与调研；`质检\` 验收报告）|
 | 工作区 | `F:\A-data\工作区\<任务名>_<YYYYMMDD>\`（临时脚本 / 过程文件 / 交付物，见下节）|
 
@@ -343,7 +353,10 @@ md_tools.exe query-ind --freq day --start 20240101 --end 20260918 --out r.duckdb
 - 指标口径：ewm 严格对齐 **pandas 默认（adjust=False + ignore_na=False）**——含 NaN 间隙时
   old_wt 每根衰减、有效根归一化混合（详见 `md_tools` build-ind 注释与互验脚本）；
   增量以 900 根预热接力，与全量重算差 ≤1e-9（实测 ~5e-14）
-- ⚠️ **业务库写时独占**：`build-biz` 运行期间，其他进程连只读都打不开（报 `另一个程序正在使用此文件`）
+- ⚠️ **业务库读写互斥（双向）**：`build-biz` 运行期间，其他进程连只读都打不开（报 `另一个程序正在使用此文件`）；
+  反之，`apps\sim_train` Web 控制台（serve）这类常驻只读连接也会把 `build-biz`/`build-ind` 写入方
+  挡在门外（2026-09-22 踩过，日更第 4~6 步被卡）——写入前先确认控制台已停；
+  被锁时不杀他人进程，记为未入库，靠日更链路第 1.5 步的待处理日集合自愈补做
 - ⚠️ v2 业务的性能取舍：**单只/短窗口查业务层**（快 2~34 倍）；
   **大时间窗全市场扫描查事实层**（快 10 倍，按月/日分区天然剪枝）
 
@@ -359,12 +372,15 @@ md_tools.exe query-ind --freq day --start 20240101 --end 20260918 --out r.duckdb
   都读不了）→ 造成过一次事故：技能放进去后 /mtw 失效、git 无法读取该路径、分支错乱（强推才修好）。
   ✅ 项目级技能的正确位置是 **<项目根>/.agents/skills/<名>/SKILL.md**（DSH 的另一个项目级根，读写正常）。
   另：F: 为 exFAT → DSH 的 write/edit 原子写会失败，须先在 %TEMP% 暂存再拷入（用完即删）。
-- **workspace-write 沙箱下 CIM/schtasks 全被拒**（2026-09-22 实测）：
-  Get-CimInstance / Invoke-CimMethod / Get-NetTCPConnection / schtasks 一律失败——
-  其中 Get-NetTCPConnection 是 **静默返回空**，会把「服务在跑」误判成「未监听」（踩过）。
-  ✅ 存活判据一律用 socket 直连（apps/sim_train/tests/soak_probe.py 就是这么做的，并写 data/soak.log）。
-  ✅ 服务改由 **pwsh 后台任务** 拉起（沙箱内唯一能跨轮次存活的通道）；
-  keeper 计划任务仍能自愈（它跑在我沙箱之外，WMI 可用），但我无法查询/触发它。
+- **workspace-write 沙箱下 CIM/schtasks 被拒，且是静默的**（2026-09-22 实测）：
+  Get-CimInstance / Invoke-CimMethod / Get-NetTCPConnection / schtasks 一律 exit=1、
+  **stdout/stderr 全空**、连 `sandbox.denied` 都写 false —— 静默失败会把「服务在跑」误判成
+  「未监听」，**自己的工具也会骗自己**：`sim_train keeper status` 曾报「任务未安装」，而任务 XML
+  就在 `C:\Windows\System32\Tasks\` 下（实测 **文件层读取不受限**）。
+  ✅ **替代通道（每条实测过）**：① 端口→PID 用 `netstat -ano | Select-String ':8770.*LISTENING'`
+  （实测可用，被拦的只是 `Get-NetTCPConnection` 这个 cmdlet）；② 端口活性用 socket 直连
+  （`tests\soak_probe.py` → `data/soak.log`）；③ 判文件/任务是否存在用 `Test-Path`/`Get-Content`。
+  ✅ 服务由 **pwsh 后台任务** 拉起（沙箱内唯一能跨轮次存活的通道）+ `supervise.py` 监督器。
 - **F 盘为 exFAT（不支持硬链接）**（2026-09-22 踩过）→ DSH 的 `write`/`edit` 工具原子写
   在 `F:\A-data` 下**一律失败**（报 `EISDIR ... link`）；改法：先写系统临时目录（%TEMP%，C 盘 NTFS）
   再用 `Copy-Item` 落盘，或直接用 Python 写。
@@ -397,11 +413,13 @@ md_tools.exe query-ind --freq day --start 20240101 --end 20260918 --out r.duckdb
   （如 `sim_train serve`）随 pty 一起终止，浏览器侧表现为「服务未响应」。
   ✅ **`Start-Process` 也不够**（2026-09-22 二次踩过）：pwsh 工具返回时会回收整条进程树，
   用 `Start-Process` 起的子进程**在调用结束的那一刻就被杀**（表现为：同一命令内探测正常，
-  下一次工具调用就端口没了）。真正的独立进程要用 **WMI 创建**（父进程是 WMI，不在我们的树里）：
-  `$res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = 'cmd.exe /c C:\...\sim_train_serve.cmd'; CurrentDirectory = 'F:\A-data\apps' }`
-  （启动器 .cmd 里写 `cd /d F:\A-data\apps` + 带 `1>>…log 2>>…err` 的 python 命令）。
-  另一种等效做法：把服务挂成 `pwsh` 工具的**后台任务**（`run_in_background`）。
-  停止按端口找 PID：`Get-NetTCPConnection -LocalPort <port> -State Listen`。
+  下一次工具调用就端口没了）。
+  ✅ **定稿（2026-09-22）：服务挂成 `pwsh` 后台任务**（`run_in_background`），由
+  `apps\sim_train\supervise.py` 拉起 `serve` 子进程——服务死了监督器就退出，
+  任务结束**通知 Agent**，退出码记进 `data\crash.log`。
+  ⚠️ 旧写法「WMI 创建独立进程」在 workspace-write 下**不可用**（`Invoke-CimMethod` 被静默拒绝），
+  keeper 计划任务链一并退役，故不再依赖它。
+  停止按端口找 PID：`netstat -ano | Select-String ':8770'`（`Get-NetTCPConnection` 静默返回空）。
 - **Web 控制台 API 要令牌（v0.5.0 起）**（2026-09-22）→ 裸调 `http://127.0.0.1:8770/api/…` 一律 401。
   取令牌：`sim_train serve --token`；带令牌打开页面：地址后拼 `?token=<令牌>`
   （`sidebar_open` 直接把带令牌的地址推给用户，省得他自己填）；令牌文件

@@ -1,15 +1,16 @@
 ---
 name: mtw
-description: "打开交易模拟器 Web 控制台并挂上实时监听 / Open the sim_train web console and arm live listening. 用户输入 /mtw 触发；一次回复内完成：确保服务在跑 → 把带令牌的地址推到侧边栏 → 回放你不在时的操作 → 挂上实时监听。"
+description: "打开交易模拟器 Web 控制台并挂上实时监听 / Open the sim_train web console and arm live listening. 用户输入 /mtw 触发；一次回复内完成：确保监督器后台任务在跑 → 把带令牌的地址推到侧边栏 → 回放你不在时的操作 → 挂上实时监听。"
 whenToUse: "当用户输入 /mtw，或说「打开控制台 / 打开交易模拟器网页 / 开监听 / 我要开始练了」时使用。"
 ---
 
 # /mtw — 打开交易模拟器控制台 + 开启监听
 
-**给用户的承诺**：一条回复内完成 ① 服务在跑 ② 侧边栏出现控制台 ③ 先补课（你不在时发生了什么）
+**给用户的承诺**：一条回复内完成 ① 监督器在跑 ② 侧边栏出现控制台 ③ 先补课（你不在时发生了什么）
 ④ 挂上实时监听（你动一下我就知道）。**照做，不要反问；只在出故障时报告。**
 
-> 本技能位于**工作区内**：`<项目根>/.dsh/skills/mtw/SKILL.md`（DSH 的项目级 skill 根，热加载）。2026-09-22 从用户级 `~/.dsh/skills/` 迁入，避免在工作区外留文件。
+> 本技能位于**工作区内**：`<项目根>/.agents/skills/mtw/SKILL.md`（DSH 项目级 skill 根之一，热加载）；仓库副本 `apps/sim_train/mtw.skill.md`，改了两边同步。
+> （2026-09-22 从 `~/.dsh/skills/` 迁入 `.agents/` —— 项目根的 `.dsh/` 对本环境返回 WinError 5，禁止写入。）
 > 生效不需要重启 DSH（skill 目录带 watcher，改完即热加载）。
 
 ## 固定事实（不要现查）
@@ -17,26 +18,27 @@ whenToUse: "当用户输入 /mtw，或说「打开控制台 / 打开交易模拟
 - 解释器 `F:\A-data\.venv\Scripts\python.exe`；工作目录 `F:\A-data\apps`（`-m sim_train` 依赖它）
 - 端口 **8770**；页面地址 `http://127.0.0.1:8770/?token=<令牌>`
 - 令牌文件 `F:\A-data\apps\sim_train\data\web_token.txt`（`sim_train serve --token` 可打印）
-- 服务日志 `apps\sim_train\data\wd.log`（看门狗）+ `wd.err.log`（崩溃栈）
-- 启动器（已入库）`F:\A-data\apps\sim_train\serve.cmd`
+- **监督器** `F:\A-data\apps\sim_train\supervise.py`：拉起服务子进程 + 记录崩溃
+- **崩溃台账** `data\crash.log`（`start …` / `exit rc=… (0x…) crash uptime=…s`）；服务日志看后台任务输出（`job_output`）
+- ⚠️ `Get-NetTCPConnection` 在 workspace-write 沙箱下**静默失败**（返回空、不报错）→ 端口一律用 `netstat -ano`
+- ❌ keeper 自愈（Windows 计划任务 `sim_train_console_keeper`）已按用户要求退役，不再有离线兜底
 
-## 步骤 1：确保服务在跑
-
-```powershell
-Get-NetTCPConnection -LocalPort 8770 -State Listen -ErrorAction SilentlyContinue
-```
-
-有监听 → 进步骤 2。**没有** → 用 WMI 拉起（⚠️ `Start-Process` 会被工具回收，必须用 WMI）：
+## 步骤 1：确保监督器在跑（DSH 后台任务形态）
 
 ```powershell
-Copy-Item -LiteralPath 'F:\A-data\apps\sim_train\serve.cmd' -Destination "$env:TEMP\sim_train_serve.cmd" -Force
-$res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
-  CommandLine = 'cmd.exe /c "' + $env:TEMP + '\sim_train_serve.cmd"'
-  CurrentDirectory = 'F:\A-data\apps'
-}
+netstat -ano | Select-String ':8770\s.*LISTENING'
 ```
 
-然后轮询端口就绪（最多 15 秒）再往下。服务自带看门狗（`serve --daemon`）：崩了 3 秒自动重启。
+有输出 → 进步骤 2。**没有** → 用 `pwsh` 工具挂**后台任务**（`run_in_background: true`）：
+
+```powershell
+cd F:\A-data\apps; $env:PYTHONIOENCODING="utf-8"; & "F:\A-data\.venv\Scripts\python.exe" -X utf8 -u F:\A-data\apps\sim_train\supervise.py --port 8770
+```
+
+等 2~3 秒再用 `netstat` 确认，然后进步骤 2。
+
+- 监督器**故意不自动重启**：服务一死它就退出 → 后台任务结束 → **Agent 收到完成通知**（设计意图就是「别把崩溃瞒着我」），退出码落进 `data\crash.log`。
+- 端口被占时监督器**拒绝启动**（退出码 3）并打印占用者 PID。别硬起第二个实例 —— `SO_REUSEADDR` 会让两个实例同时 LISTENING 同一端口、连接落到谁手里不确定（2026-09-22 踩过）。
 
 ## 步骤 2：取令牌 + 打开页面
 
@@ -57,8 +59,6 @@ cd F:\A-data\apps; F:\A-data\.venv\Scripts\python.exe -m sim_train serve --token
     powershell -File F:\A-data\apps\sim_train\float_console.ps1 -Topmost
 并在回报里说明：侧边栏那份可能空白，浮窗这份一定能用。
 （根因与两次尝试见 AGENTS.md「侧边栏 URL 推送丢失」条。）
-
-
 
 ## 步骤 3：补课（你不在时使用者做了什么）
 
@@ -88,8 +88,8 @@ cd F:\A-data\apps; F:\A-data\.venv\Scripts\python.exe -X utf8 -m sim_train watch
 
 ```
 控制台已就绪
-- 服务：127.0.0.1:8770（在跑 / 刚拉起，看门狗守护）
-- 页面：已推到侧边栏（带令牌，直接可用）
+- 服务：127.0.0.1:8770（DSH 后台任务 + 监督器，崩了我立刻收到通知）
+- 页面：已推到侧边栏（带令牌，直接可用）+ 浮窗兜底
 - 补课：你不在时 N 件事 / 没有漏掉的操作
 - 监听：已挂 2 小时（你在页面上点任何按钮我立刻知道）
 ```
@@ -98,14 +98,17 @@ cd F:\A-data\apps; F:\A-data\.venv\Scripts\python.exe -X utf8 -m sim_train watch
 
 | 现象 | 处置 |
 |:--|:--|
-| 端口没起来 | 看 `wd.err.log` 末 20 行，把栈贴给用户并说明 |
+| 端口没起来 | `job_output` 读监督器任务输出；再看 `data\crash.log` 末 5 行 |
+| 后台任务已结束（收到通知） | 服务死过一次：读 `data\crash.log` + 任务输出定位（`0x…` 退出码 = 原生崩溃），再按用户意愿重挂 |
 | 页面「需要访问令牌」 | 用步骤 2 的带令牌地址重新 `sidebar_open` |
-| 页面「服务未响应」 | 服务不在跑 → 回步骤 1；若反复崩，读 `wd.err.log` 找 `Windows fatal exception` |
+| 页面「服务未响应」 | 服务不在跑 → 回步骤 1 重挂监督器 |
 | `watch` 立刻返回且 `backlog>0` | 正常（回放积压）；汇报后按步骤 4 重新挂 |
-| 要停服务 | `Get-NetTCPConnection -LocalPort 8770 -State Listen | ForEach-Object { Stop-Process -Id $_.OwningProcess }` |
+| 要停服务 | `job_kill` 掉监督器任务；找不到任务时 `netstat -ano` 取 PID 再 `Stop-Process -Id <PID>` |
 
 ## 边界（要主动告诉用户）
 
 - 监听是**会话级**的：关掉 DSH 或重启电脑就没了；但台账 + 游标在磁盘上，
   下次接手时步骤 3 会把漏掉的操作全部回放出来。
-- 服务**没有开机自启**：重启电脑后需要本技能（或手工跑启动器）重新拉起。
+- 服务现在**跟着 DSH 会话走**（后台任务形态）：DSH 关掉/重启后控制台就没了，重新输入 `/mtw` 即可。
+  按用户 2026-09-22 决定，keeper 计划任务（离线自愈）已退役，不再有开机自启。
+- 崩溃不再被掩盖：监督器一退出 Agent 就收到通知，`data\crash.log` 留了退出码现场。

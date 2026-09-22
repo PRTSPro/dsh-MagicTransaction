@@ -47,8 +47,9 @@ $PY = F:\A-data\.venv\Scripts\python.exe
 # ④ 本地 Web 控制台（使用者界面：与 Agent 对话同屏）
 & $PY -m sim_train serve --token      # 打印令牌与「带令牌的地址」（不启服务）
 & $PY -m sim_train serve --port 8770  # 启动；日志里给出带令牌地址，浏览器打开即可
-& $PY -m sim_train keeper status   # 控制台自愈开关（计划任务）：status/on/off/remove
-& $PY -m sim_train keeper off      # 不用 Web 了：停掉自愈（服务崩了不再自动拉起）
+# 常驻推荐（keeper 自愈已退役 2026-09-22）：监督器挂成 DSH 后台任务
+#   cd F:\A-data\apps; & $PY -X utf8 -u F:\A-data\apps\sim_train\supervise.py --port 8770
+#   崩溃 → 监督器退出 → 后台任务结束 → Agent 收到通知；退出码记进 data/crash.log
 & $PY -m sim_train journal --limit 20 # 操作台账：谁在哪个通道做了什么
 
 # ③ 机器接口（Agent / 脚本：JSON 契约）
@@ -120,18 +121,18 @@ $PY = F:\A-data\.venv\Scripts\python.exe
 - 面板：账户状态 / 最近 20 根 K 线（含停牌·涨停标记）/ 成交 / 操作台（按钮 + 命令框）/ 尝试对比 / 操作台账
 - **开进 DSH 侧边栏需要白名单**：设置 → 侧边卡片 → 浏览器卡片 → 「允许访问的本机地址」填
   `127.0.0.1:8770`（插件默认封禁本机地址，是防护设计；沙箱仍生效，故页面必须带 CORS 头）
-- **服务要脱离终端启动**（踩过）：跑在 DSH 侧边栏终端里的服务会**随该标签关闭而终止**。
-  建议起成独立进程，例如：
+- **服务要脱离终端启动**（踩过）：跑在 DSH 侧边栏终端里的服务会**随该标签关闭而终止**；
+  `Start-Process` 也会在 pwsh 工具调用结束时被回收整条进程树。**定稿形态 = DSH 后台任务 + 监督器**：
 
   ```powershell
-  Start-Process F:\A-data\.venv\Scripts\python.exe `
-    -ArgumentList '-m','sim_train','serve','--port','8770' `
-    -WorkingDirectory F:\A-data\apps -WindowStyle Hidden `
-    -RedirectStandardOutput F:\A-data\apps\sim_train\data\web.log
-  # 停止：按端口找 PID 再结束
-  Get-NetTCPConnection -LocalPort 8770 -State Listen |
-    ForEach-Object { Stop-Process -Id $_.OwningProcess }
+  # 探活（Get-NetTCPConnection 在 workspace-write 沙箱下静默返回空，用 netstat）
+  netstat -ano | Select-String ':8770.*LISTENING'
+  # 没在跑 → 用 pwsh 工具 run_in_background: true 挂上：
+  cd F:\A-data\apps; & F:\A-data\.venv\Scripts\python.exe -X utf8 -u F:\A-data\apps\sim_train\supervise.py --port 8770
   ```
+
+  服务崩了 → 监督器退出 → 后台任务结束 → **Agent 收到通知**；退出码记进 `data/crash.log`。
+  停止：`job_kill` 掉该任务，或 `netstat -ano` 取 PID 后 `Stop-Process -Id <PID>`。
 
 ### 操作台账（`journal`）
 
