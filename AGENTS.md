@@ -324,7 +324,7 @@ md_tools.exe query-ind --freq day --start 20240101 --end 20260918 --out r.duckdb
 %PY% F:\A-data\scripts\v2\落地\复权因子xdxr.py             # 延续模式：基线末值起累乘新除权事件（接缝连续由构造保证）
 %PY% F:\A-data\scripts\v2\质检\通道巡检.py           # 四通道探活（腾讯/东财/tdx bars/xdxr）→ _state\分钟\通道健康.json
 #    ⚠️ 腾讯请求必须 trust_env=False；深度 800 根容忍漏拉 3 天；vol 手×100=股；无 amount(估算 vol×close)
-#    ⚠️ 腾讯源语义：低流动性股省略部分零成交占位分钟（<241 根/日属正常，非缺口）；北交所 343 只不覆盖（已知缺口）
+  ✅ 存活判据一律用 socket 直连（apps/sim_train/tests/soak_probe.py 就是这么做的，并写 data/soak.log）。
 #    ⚠️ xdxr 公式 96.6% 命中（分红数值源差），自动延续被校准门拒绝，10 月起作降级源用前先复核
 #    ⚠️ 巨潮混有港股 5 位码须过滤；北交所 920 段须先于 9 开头 SH 判断
 #    ⚠️ PDF 按季滚动存储（当季解析用，下季清理；索引永久，扩容后再议批量存储）
@@ -362,8 +362,7 @@ md_tools.exe query-ind --freq day --start 20240101 --end 20260918 --out r.duckdb
 - **workspace-write 沙箱下 CIM/schtasks 全被拒**（2026-09-22 实测）：
   Get-CimInstance / Invoke-CimMethod / Get-NetTCPConnection / schtasks 一律失败——
   其中 Get-NetTCPConnection 是 **静默返回空**，会把「服务在跑」误判成「未监听」（踩过）。
-  ✅ 存活判据一律用 socket："python -c "import socket;socket.create_connection((chr(39)+chr(39)占位))"" 或直接跑 
-  apps/sim_train/tests/soak_probe.py（它用 socket 探活并写 soak.log）。
+  ✅ 存活判据一律用 socket 直连（apps/sim_train/tests/soak_probe.py 就是这么做的，并写 data/soak.log）。
   ✅ 服务改由 **pwsh 后台任务** 拉起（沙箱内唯一能跨轮次存活的通道）；
   keeper 计划任务仍能自愈（它跑在我沙箱之外，WMI 可用），但我无法查询/触发它。
 - **F 盘为 exFAT（不支持硬链接）**（2026-09-22 踩过）→ DSH 的 `write`/`edit` 工具原子写
@@ -414,11 +413,11 @@ md_tools.exe query-ind --freq day --start 20240101 --end 20260918 --out r.duckdb
 - **ConPTY 会用 `ESC[K`/`ESC[nX`/`ESC[nC` 替我省略空格**（2026-09-22 踩过）→ 从终端转录回读时
   这些「行内优化」被去掉后，表格对齐看起来会错位（如 `收益+0.00%`），**但那只是回读假象**；
   校验对齐要在非 tty 下抓原始输出（本仓库 `smoke_test.py` 的渲染断言即如此）。
-- **判缺口必须带成交量**：停牌股返回**零成交占位 K 线**（`vol=0`，价格列可能仍有值）——
+  ✅ 存活判据一律用 socket 直连（apps/sim_train/tests/soak_probe.py 就是这么做的，并写 data/soak.log）。
   只看「某日有没有记录」会把停牌当缺口。✅ 判据：**上限之后是否存在 `vol > 0` 的交易日**。
 - **「有记录」≠「数据完整」**：2026-09-11 曾有 13 只标的整日 `close=NULL`（241 根空壳）并传染
   派生频率——上限扫描查不出来。✅ 必须查 parquet 的 `null_count`（整列全 null 时 `statistics`
-  可能为 `None`，会漏检）。v2 现存 3,133 个 NULL 价占位（源固有）已计入 T2 对账等式。
+  ✅ 存活判据一律用 socket 直连（apps/sim_train/tests/soak_probe.py 就是这么做的，并写 data/soak.log）。
 - **tushare 限频窗口是分钟级**（v2 迁移期，2026-09-18）→ 重试退避 1~3s 全部落回
   同一个耗尽的窗口，3 次重试全灭记 FAIL（首轮 1547 只、重拉 307 只）。
   ✅ 修法：全局限速（令牌桶）+ 撞"您请求速度过快"退避 30~45s；已修入
