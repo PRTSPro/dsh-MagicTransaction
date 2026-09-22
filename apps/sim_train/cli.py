@@ -337,6 +337,35 @@ def cmd_journal(a, out):
     out.emit("journal", data, text)
 
 
+def cmd_keeper(a, out):
+    """控制台自愈开关：status / on / off / remove"""
+    from . import keeper as K
+    action = a.action or "status"
+    if action == "status":
+        st = K.status()
+        text = ("控制台自愈（计划任务 " + K.TASK + "）\n"
+                "  任务：{}（{}）\n  自愈开关：{}\n  标志文件：{}\n  启动器：{}"
+                .format("已安装" if st["installed"] else "未安装", st["state"],
+                        "开" if st["wanted"] else "关", st["flag"],
+                        "在" if st["launcher_exists"] else "缺失"))
+        out.emit("keeper", st, text)
+        return
+    if action == "on":
+        st = K.set_wanted(True)
+        out.emit("keeper", st, "已恢复自愈：服务崩了会在 5 分钟内自动拉起")
+        return
+    if action == "off":
+        st = K.set_wanted(False)
+        out.emit("keeper", st, "已关闭自愈：服务崩了不会自动拉起（任务已禁用，随时 keeper on 回来）")
+        return
+    if action == "remove":
+        rc, msg = K.remove()
+        out.emit("keeper", {"removed": rc == 0, "detail": msg},
+                 "已彻底移除计划任务与标志" if rc == 0 else ("移除失败：" + msg))
+        return
+    raise errors.BadArgsError("keeper 动作只有 status / on / off / remove")
+
+
 def cmd_watch(a, out):
     """等使用者的下一步操作（Agent 感知的推送通道）
 
@@ -550,6 +579,12 @@ def build_parser():
     sv.add_argument("--no-auth", action="store_true", help="关闭令牌鉴权（不建议）")
     sv.add_argument("--daemon", action="store_true", help="守护模式：服务跑子进程，崩溃自动重启")
     sv.set_defaults(fn=cmd_serve)
+    kp = sub.add_parser("keeper", help="控制台自愈开关（计划任务 status/on/off/remove）",
+                        parents=[common])
+    kp.add_argument("action", nargs="?", default="status",
+                    choices=("status", "on", "off", "remove"))
+    kp.set_defaults(fn=cmd_keeper)
+
 
     jn = sub.add_parser("journal", help="操作台账：谁在哪个通道做了什么", parents=[common])
     jn.add_argument("--since", default="", help="只取该时间戳之后的记录（ISO）")

@@ -75,7 +75,8 @@ A 股分钟级行情库：**后复权 1min（35.3 亿行 × 4304 交易日）、
 - **服务自愈兜底（2026-09-22 实锤后补）**：Web 服务出现过**整条链（含看门狗）一起消失**
   → 看门狗救不了这种情况。已加 Windows **计划任务** `sim_train_console_keeper`（每 5 分钟跑
   `apps\sim_train\keeper.cmd` → `keeper.ps1`：端口没监听就 WMI 拉起；日志 `data\keeper.log`）。
-  实测：服务在跑时不动作；整条链杀光后 **1 秒恢复**。⚠️ 仍未治本 —— 服务仍会周期性原生崩溃
+  实测：服务在跑时不动作；整条链杀光后 **1 秒恢复**。
+  开关（2026-09-22 用户要求）：`sim_train keeper status|on|off|remove` —— `off` 写标志 `data/keeper.off` + 禁用任务（服务崩了不再自动拉起），`on` 恢复，`remove` 彻底删除。计划任务动作走 `wscript.exe //B keeper_hidden.vbs`（窗口样式 0）—— 直接指向 .cmd 会每 5 分钟弹一次控制台窗口（踩过）。⚠️ 仍未治本 —— 服务仍会周期性原生崩溃
   （0xC0000005，主线程空闲在 select 时崩，疑似他线程写坏内存）。
 - 归属：交互式界面仍归 `apps\`（Python 第四类职责）；长期重复运行的计算/写入仍归
   `scripts\md_tools\` 子命令 —— TUI 只是外壳，不新增计算资产

@@ -47,6 +47,8 @@ $PY = F:\A-data\.venv\Scripts\python.exe
 # ④ 本地 Web 控制台（使用者界面：与 Agent 对话同屏）
 & $PY -m sim_train serve --token      # 打印令牌与「带令牌的地址」（不启服务）
 & $PY -m sim_train serve --port 8770  # 启动；日志里给出带令牌地址，浏览器打开即可
+& $PY -m sim_train keeper status   # 控制台自愈开关（计划任务）：status/on/off/remove
+& $PY -m sim_train keeper off      # 不用 Web 了：停掉自愈（服务崩了不再自动拉起）
 & $PY -m sim_train journal --limit 20 # 操作台账：谁在哪个通道做了什么
 
 # ③ 机器接口（Agent / 脚本：JSON 契约）
