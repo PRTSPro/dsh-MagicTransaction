@@ -417,7 +417,7 @@ md_tools.exe query-ind --freq day --start 20240101 --end 20260918 --out r.duckdb
   只看「某日有没有记录」会把停牌当缺口。✅ 判据：**上限之后是否存在 `vol > 0` 的交易日**。
 - **「有记录」≠「数据完整」**：2026-09-11 曾有 13 只标的整日 `close=NULL`（241 根空壳）并传染
   派生频率——上限扫描查不出来。✅ 必须查 parquet 的 `null_count`（整列全 null 时 `statistics`
-  ✅ 存活判据一律用 socket 直连（apps/sim_train/tests/soak_probe.py 就是这么做的，并写 data/soak.log）。
+  可能为 None，会漏检）。v2 现存 3,133 个 NULL 价占位（源固有）已计入 T2 对账等式。
 - **tushare 限频窗口是分钟级**（v2 迁移期，2026-09-18）→ 重试退避 1~3s 全部落回
   同一个耗尽的窗口，3 次重试全灭记 FAIL（首轮 1547 只、重拉 307 只）。
   ✅ 修法：全局限速（令牌桶）+ 撞"您请求速度过快"退避 30~45s；已修入
