@@ -70,17 +70,20 @@ def watch(session=None, since_seq=None, timeout=300.0, follow=False, cursor="def
     base = resolve_start(since_seq, cursor)
     if base < 0:                              # 首次运行：从当前末尾起算，不回放历史
         base = journal.last_seq()
-    start = "end" if base >= journal.last_seq() else 0
+    last_at_start = journal.last_seq()
+    backlog = max(0, last_at_start - base)    # 游标落后多少条（>0 = 这次会先回放积压）
+    start = "end" if base >= last_at_start else 0
     tailer = journal.Tailer(start=start)
     t0 = time.monotonic()
     seen = base
     sent = 0
     shown = False
     if not as_json:
-        emit("（已挂上监听：%s%s；超时 %.0fs%s）"
+        emit("（已挂上监听：%s%s；超时 %.0fs%s%s）"
              % ("全部通道" if not actor else "actor=%s" % actor,
                 "" if not session else " session=%s" % session,
-                timeout or 0, "，Ctrl-C 停止" if follow else ""))
+                timeout or 0, "，Ctrl-C 停止" if follow else "",
+                "；积压 %d 条会先回放" % backlog if backlog else ""))
     while True:
         batch = [e for e in tailer.poll()
                  if int(e.get("seq") or 0) > seen and _match(e, session, actor, source)]
@@ -101,6 +104,7 @@ def watch(session=None, since_seq=None, timeout=300.0, follow=False, cursor="def
                 if as_json:
                     emit(json.dumps({"schema": 1, "ok": True, "command": "watch",
                                      "data": {"events": sent, "cursor": seen,
+                                              "backlog": backlog,
                                               "waited_s": round(time.monotonic() - t0, 1)}},
                                     ensure_ascii=False))
                 return 0
@@ -110,7 +114,8 @@ def watch(session=None, since_seq=None, timeout=300.0, follow=False, cursor="def
                 emit(json.dumps({"schema": 1, "ok": False, "command": "watch",
                                  "error": {"code": "timeout",
                                            "message": "%.0fs 内没有新操作" % timeout},
-                                 "data": {"cursor": seen}}, ensure_ascii=False))
+                                 "data": {"cursor": seen, "backlog": backlog}},
+                                ensure_ascii=False))
             else:
                 print("（%.0fs 内没有新操作，退出）" % timeout, file=sys.stderr)
             return 2 if not shown else 0

@@ -152,6 +152,12 @@ $PY = F:\A-data\.venv\Scripts\python.exe
 | 拉 | `journal --json --since-seq N` | 「你在我不在时做了什么」——一次取回 |
 | 推 | `watch --once --json --timeout 900 --actor user` | **挂起等待，使用者一操作立即返回** |
 
+`--since-seq` 决定起点：整数（从某条之后）/ `now`（只看接下来的）/ 缺省 = 游标（续上次）。
+游标落后时这次会**先回放积压**，输出里的 `backlog` 字段就是积压条数 ——
+`waited_s ≈ 0` 且 `backlog > 0` 表示你看到的不是「刚发生」而是「你不在时发生的」。
+⚠️ 脚本直接调 Web API 也会被记成 `使用者`（除非服务进程设了 `SIM_TRAIN_ACTOR`）：
+做验证时别把自己的测试流量当用户操作。
+
 推的落地方式不依赖任何插件：DSH 的**后台任务在进程结束时会给 Agent 一条完成通知**，
 所以 Agent 把 `watch` 挂成后台任务即可被唤醒 ——
 	extit{使用者在网页点了买入 → watch 打印该条并退出 → Agent 收到通知并读取该事件}。
