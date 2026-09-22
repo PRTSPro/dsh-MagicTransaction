@@ -353,6 +353,12 @@ md_tools.exe query-ind --freq day --start 20240101 --end 20260918 --out r.duckdb
   `ID=41` 且 `BugcheckCode=0`+`PowerButtonTimestamp=0`=纯硬断电（查 UPS/供电）
 - 本机 PowerShell 不回传 stdout → `| Out-File` 落盘再读；判进程存活用 PowerShell `Get-Process`
   （bash 的 `tasklist` 恒返回空）
+- **Agent 产物只写工作区内**（2026-09-22 用户指出后确立）：默认一切脚本/中间文件落在任务目录；
+  确需写到工作区外时（插件配置 ~/.dsh/settings.yaml、Windows 计划任务）**必须在回复里明确列出**。
+  ⚠️ **禁止写 <项目根>/.dsh/**：该目录在本环境对 Agent 进程返回 WinError 5（拒绝访问，连 Python/icacls
+  都读不了）→ 造成过一次事故：技能放进去后 /mtw 失效、git 无法读取该路径、分支错乱（强推才修好）。
+  ✅ 项目级技能的正确位置是 **<项目根>/.agents/skills/<名>/SKILL.md**（DSH 的另一个项目级根，读写正常）。
+  另：F: 为 exFAT → DSH 的 write/edit 原子写会失败，须先在 %TEMP% 暂存再拷入（用完即删）。
 - **F 盘为 exFAT（不支持硬链接）**（2026-09-22 踩过）→ DSH 的 `write`/`edit` 工具原子写
   在 `F:\A-data` 下**一律失败**（报 `EISDIR ... link`）；改法：先写系统临时目录（%TEMP%，C 盘 NTFS）
   再用 `Copy-Item` 落盘，或直接用 Python 写。
