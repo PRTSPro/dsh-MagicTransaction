@@ -95,12 +95,26 @@ def exclusive(name, timeout=DEFAULT_TIMEOUT):
         held = _TLS.held = {}
     with _GUARD:
         depth = held.get(name, 0)
-        fd = _acquire(name, timeout) if depth == 0 else None
-        held[name] = depth + 1
+    if depth == 0:
+        # 首次进入本线程才抢 OS 锁；等待期间不能持 _GUARD —— Windows 字节区间锁
+        # 同进程不同句柄也互斥，等锁线程若攥住全局锁，持锁线程的释放路径会被堵死（踩过）。
+        fd = _acquire(name, timeout)
+        with _GUARD:
+            held[name] = 1
+    else:
+        fd = None
+        with _GUARD:
+            held[name] = depth + 1
     try:
         yield
     finally:
         with _GUARD:
-            held[name] = depth
-        if fd is not None:
+            cur = held.get(name, 0)
+            if cur and cur > 1:
+                held[name] = cur - 1
+                unlock = False
+            else:
+                held.pop(name, None)
+                unlock = fd is not None
+        if unlock:
             _unlock_fd(fd)
