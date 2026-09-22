@@ -347,6 +347,10 @@ md_tools.exe query-ind --freq day --start 20240101 --end 20260918 --out r.duckdb
   **菜单显示可用 ≠ 真能开**。
   ✅ 开新终端前先 `terminal_close` 不用的；同一会话内「我的终端 + 用户 UI 终端」合计 ≤ 3。
   ✅ 能不进 pty 的活就别进：单次命令用 `pwsh` 工具，只有需要**常驻交互**时才用终端。
+- **常驻服务不能跑在 Agent 终端里**（2026-09-22 踩过）→ DSH 侧边栏终端一关，跑在其中的服务
+  （如 `sim_train serve`）随 pty 一起终止，浏览器侧表现为「服务未响应」。
+  ✅ 用 `Start-Process -WindowStyle Hidden` 起成独立进程（日志重定向到
+  `apps\sim_train\data\web.log`）；停止按端口找 PID：`Get-NetTCPConnection -LocalPort <port> -State Listen`。
 - **ConPTY 会用 `ESC[K`/`ESC[nX`/`ESC[nC` 替我省略空格**（2026-09-22 踩过）→ 从终端转录回读时
   这些「行内优化」被去掉后，表格对齐看起来会错位（如 `收益+0.00%`），**但那只是回读假象**；
   校验对齐要在非 tty 下抓原始输出（本仓库 `smoke_test.py` 的渲染断言即如此）。

@@ -104,6 +104,18 @@ $PY = F:\A-data\.venv\Scripts\python.exe
 - 面板：账户状态 / 最近 20 根 K 线（含停牌·涨停标记）/ 成交 / 操作台（按钮 + 命令框）/ 尝试对比 / 操作台账
 - **开进 DSH 侧边栏需要白名单**：设置 → 侧边卡片 → 浏览器卡片 → 「允许访问的本机地址」填
   `127.0.0.1:8770`（插件默认封禁本机地址，是防护设计；沙箱仍生效，故页面必须带 CORS 头）
+- **服务要脱离终端启动**（踩过）：跑在 DSH 侧边栏终端里的服务会**随该标签关闭而终止**。
+  建议起成独立进程，例如：
+
+  ```powershell
+  Start-Process F:\A-data\.venv\Scripts\python.exe `
+    -ArgumentList '-m','sim_train','serve','--port','8770' `
+    -WorkingDirectory F:\A-data\apps -WindowStyle Hidden `
+    -RedirectStandardOutput F:\A-data\apps\sim_train\data\web.log
+  # 停止：按端口找 PID 再结束
+  Get-NetTCPConnection -LocalPort 8770 -State Listen |
+    ForEach-Object { Stop-Process -Id $_.OwningProcess }
+  ```
 
 ### 操作台账（`journal`）
 
