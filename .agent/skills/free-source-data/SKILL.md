@@ -130,11 +130,11 @@ r = s.get("http://www.cninfo.com.cn/new/fulltextSearch/full",
 | 资产 | 位置 |
 |:--|:--|
 | 财务主力库 | `financial.duckdb`（tsh_* 基线 / src_gpcw 列位层 / dic_gpcw_item 字典 / v_gpcw_core 155 列 / ind_calc 39 指标 / ann_* 公告事件 / ann_pdf_files PDF 索引 / fin_import_log） |
-| 事实层切片 | `parquet_v2\1min\<月>\<日>.parquet` + `adj_factor\<年>.parquet` |
+| 事实层 | `parquet_v2\1min\`（历史月 `data.parquet` + 当月日切片）+ `adj_factor\<年>.parquet` |
 | 业务层/指标 | `minute_v2.duckdb`（build-biz 产出；派生表 5/15/30min+日K、视图 60min/周K）+ `indicators.duckdb`（build-ind 产出） |
 | 日更脚本 | `scripts\v2\落地\{分钟腾讯日更, 复权因子xdxr, 财务免费源日更, 财务指标工厂, 财务公告流, 公告PDF归档, 分钟备用通道}.py` |
 | 巡检/质检 | `scripts\v2\质检\{通道巡检, 财务质检}.py` |
-| 冻结基线(行情) | `parquet\1min\` 每标的一文件 + `minute.duckdb`（止 2026-09-16,勿写） |
+| v1 冻结层(已退役) | `parquet\1min\` + `minute.duckdb`（止 2026-09-16）已于 2026-09-22 删除；全量备份 `E:\A-data_backup\v1_退役_20260922\` |
 | 自动化 | 每交易日 16:35 八步链路（分钟→巡检→因子→build-biz→派生→ind→财务域→质检）；⚠ 2026-09-21 核验本机计划任务未实装，当前人工执行 |
 | 任务档案 | `工作区\{财务数据拉取_20260918, 免费源财务数据调研_20260919, 分钟免费源探测_20260920}\` |
 

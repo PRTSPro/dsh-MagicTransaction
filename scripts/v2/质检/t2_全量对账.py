@@ -1,5 +1,6 @@
-"""T2 全量对账:v2 总行数 = v1 源行数 + v2 源覆盖之后新增的日切片行数
-源(v1)已冻结,是行数基准;日切片按文件名日期与源最大交易日比较。
+"""T2 全量对账:v2 总行数 = v1 冻结基准行数 + v2 源覆盖之后新增的切片行数
+v1 源已于 2026-09-22 退役删除,行数/末日以常量固化在 _common(V1_ROWS/V1_LAST);
+切片按文件名日期与该冻结末日比较。
 """
 import os
 import re
@@ -7,17 +8,16 @@ from pathlib import Path
 
 import pyarrow.parquet as pq
 
-from _common import V2, V2_GLOB, OLD_GLOB, duck, out, is_daily
+from _common import V2, V2_GLOB, V1_ROWS, V1_LAST, duck, out, is_daily
 
 
 def main():
     out("【T2 全量行数对账】")
     con = duck()
     n_v2 = con.execute(f"SELECT COUNT(*) FROM read_parquet('{V2_GLOB}')").fetchone()[0]
-    n_old = con.execute(f"SELECT COUNT(*) FROM read_parquet('{OLD_GLOB}')").fetchone()[0]
-    old_last = str(con.execute(
-        f"SELECT max(trade_time) FROM read_parquet('{OLD_GLOB}')").fetchone()[0])[:10]
     con.close()
+    n_old = V1_ROWS
+    old_last = V1_LAST
 
     extra = 0
     extra_files = 0

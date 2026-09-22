@@ -4,7 +4,6 @@
 *.duckdb.wal
 *.bin
 *.gz
-parquet/
 parquet_v2/
 parquet_v2_test/
 

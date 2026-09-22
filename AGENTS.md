@@ -6,28 +6,31 @@
 
 ## 定位
 
-A 股分钟级行情库：**v1 冻结层（1min × 5841 只 × 2009-01-05 ~ 2026-09-16，派生目录已移回收站待处置）
-＋ v2 活层（后复权 1min、5/15/30min 物化 + 60min 视图，活水至最新交易日）**，
-Parquet 落地 + DuckDB 视图入口。本目录（`F:\A-data`）自包含：数据/脚本/元数据/文档。
+A 股分钟级行情库：**后复权 1min（35.3 亿行 × 4304 交易日）、5/15/30min 物化
++ 60min/周K 视图**，活水至最新交易日；Parquet 落地 + DuckDB 视图入口。
+本目录（`F:\A-data`）自包含：数据/脚本/元数据/文档。
+
+> **v1 冻结层已于 2026-09-22 退役删除**（`parquet\1min` 62.3 GB / 5841 文件 / 3,529,767,283 行、
+> `minute.duckdb`、`scripts\{拉取,聚合,校验,监控}`、建设期进度汇报与拉取状态；v1 派生目录 9/19 已删）。
+> 全量备份 `E:\A-data_backup\v1_退役_20260922\`（校验记录见 `工作区\v1退役_20260922\`）。
+> **现行系统只有 v2 一层**；下文路径与配方均为 v2，任何 v1 路径引用均已失效。
 
 ## 硬约束（违反会出错或损坏数据）
 
-1. **查询一律 `read_only=True` 打开 duckdb**：
-   `duckdb.connect(r'F:\A-data\minute.duckdb', read_only=True)`
+1. **查询一律 `read_only=True` 打开 duckdb**（业务库/指标库/财务库都一样）：
+   `duckdb.connect(r'F:\A-data\minute_v2.duckdb', read_only=True)`
 2. **glob 禁用 `*.parquet`**：写盘临时文件可能被匹配（IO Error 或读到半成品）。
    用 `?????????.parquet`，或 `*.parquet` + 过滤文件名含 `.tmp.` 的。
-3. **禁止直接写 `parquet\` 目录**：写入必须走脚本（原子落盘 `.tmp` → `os.replace`）。
+3. **禁止直接写事实层 `parquet_v2\` 目录**：写入必须走脚本（原子落盘 `.tmp` → `os.replace`）。
    自造写入绕过原子性，断电时会损坏数据。
-4. **`stk_mins` 单次上限 8000 行，超限静默截断不报错** → 任何拉取必须按 ≤31 交易日分段。
-5. **失败标的不自动重试**（失败码写进 `progress.json` 的 `done`）→ 重试前先从 `done` 移除该代码。
-6. **两套 tushare token 不通用**：本库 = 代理 `t.xiaodefa.top` + 拉取器内硬编码 token；
-   `quant_db` 主库 = 官方 `api.tushare.pro` + `.env` token。别混用，验证前先读脚本头部确认。
-7. **Python 解释器必须 `D:\CHESHI\.venv\Scripts\python.exe`**（系统 python 无 duckdb/tushare）。
-8. **并发上限 8**（16/24 无收益，32 触发限流）；拉取运行时禁止另开并发测速（连接数硬上限，
-   超限表现为快速拒绝而非变慢）。
-9. **改完 v2 事实层 1min 数据必须重跑下游**：`build-biz`（复权入库）→ `派生频率落地`
-   （5/15/30min+日K 物化、60min 视图）→ `build-ind`（指标），不会自动更新；
-   v1（`parquet\1min`）已冻结，不再聚合。
+4. **业务库写时独占**：`build-biz` / `派生频率落地` 运行期间，其他进程连只读都打不开
+   （报 `另一个程序正在使用此文件`）——质检与查询请避开写入窗口。
+5. **改完 v2 事实层 1min 数据必须重跑下游**：`build-biz`（复权入库）→ `派生频率落地`
+   （5/15/30min+日K 物化、60min/周K 视图）→ `build-ind`（指标），不会自动更新。
+6. **Python 解释器一律 `F:\A-data\.venv\Scripts\python.exe`**（自包含 duckdb/pyarrow/pandas/
+   tushare/mootdx/tdxpy；系统 python 无这些包，本项目已无 D 盘依赖）。
+7. **同一 token 的拉取任务永不并行**（tushare 财务链路互相限频，失败会成片出现，实测 1547 只）；
+   拉取运行时禁止另开并发测速。
 
 ## 技术栈与分层约束（2026-09-19 定稿）
 
@@ -72,17 +75,14 @@ Parquet 落地 + DuckDB 视图入口。本目录（`F:\A-data`）自包含：数
 
 | 内容 | 路径 |
 |:--|:--|
-| 数据（v1 事实层，已冻结） | `F:\A-data\parquet\1min\<ts_code 替换.为_>.parquet`（止 2026-09-16；5/15/30/60min 派生目录已移入 F 盘回收站待处置，`minute_5/15/30/60` 四个视图当前不可用）|
 | 数据（v2 事实层） | `F:\A-data\parquet_v2\{1min\<月或日>,adj_factor\<年>,<财务表>\<年>}.parquet`（月分区 + 当月按日；财务九表 income/balancesheet/cashflow/fina_indicator/express/forecast/fina_audit/fina_mainbz/disclosure_date 按报告期年分区，约 311 万行）|
-| 查询入口（v1） | `F:\A-data\minute.duckdb`（视图 `minute_1/5/15/30/60` + `basic_stock`/`trade_calendar`/`pull_plan`）|
 | 查询入口（v2 业务层） | `F:\A-data\minute_v2.duckdb`（表 `minute_1_adj` 后复权1min / `minute_5_adj`·`minute_15_adj`·`minute_30_adj`·`day_adj` 派生频率 / `import_log` / `stock_universe` / `factor_gap`；视图 `raw_1min`、`raw_adj_factor`、`week_adj` 周K、`minute_60_adj` 60min(30min 两桶合成) + 财务九表同名视图）|
 | 指标库（v2） | `F:\A-data\indicators.duckdb`（表 `ind_day`/`ind_30min`（15/5/1min 按需构建）+ `ind_log`；由 `md_tools build-ind` 生成，时间列与业务库同名同义，指标列 MACD/KDJ/RSI/ATR）|
 | 财务库（v2） | `F:\A-data\financial.duckdb`（`tsh_*`=tushare 九表冻结基线约 311 万行 / `src_gpcw`=通达信期文件列位原始层 c001.. / `dic_gpcw_item`=科目映射字典 / `v_gpcw_core`=核心科目视图 155 列(151 科目+4 key 列) / `v_ind_base`=指标基座(含同期对齐列) / `ind_calc`=自产派生指标表 39 个(roe/yoy/周转/单季等，公式注册 `dic_ind_formula`) / `ann_*`=公告事件(预告/快报/定期报告) / `ann_pdf_files`=公告 PDF 索引 / `fin_import_log`=导入记账；由 `scripts\v2\落地\财务免费源日更.py`+`财务指标工厂.py`+`财务公告流.py` 维护，代理 2026-09 到期后为财务主力库）|
 | 公告 PDF | `F:\A-data\ann_pdf\<日期>\<id>.PDF`（巨潮公告原文归档，深度解析攻坚的源料层；索引在 financial.duckdb 的 `ann_pdf_files`）|
-| 运行状态 | `F:\A-data\_state\`（`progress.json`=已完成, `failed.json`=失败及原因, `run*.log`=日志, `质检\`=质检与性能产物）|
-| 元数据 | `F:\A-data\元数据\`（交易日历 / 全量标的_含退市 / 拉取计划 / **标的可用性 / 缺因子清单**；`_备份\`=改前备份）|
-| 脚本（v1） | `F:\A-data\scripts\{拉取,聚合,校验,监控}\` |
-| 脚本（v2） | `F:\A-data\scripts\v2\{落地,元数据,质检}\`；Rust 引擎 `scripts\md_tools\`（`main.rs`=分发/T0迁移/build-biz/archive-month，`ind.rs`=指标域 build-ind/query-ind）|
+| 运行状态 | `F:\A-data\_state\`（`v2_health.json`=健康检查, `质检\`=质检与性能产物, `分钟\`=通道健康, `财务\`=财务链路状态与日志）|
+| 元数据 | `F:\A-data\元数据\`（**交易日历**（日更脚本依赖）/ 全量标的_含退市 / **标的可用性 / 缺因子清单**；`_备份\`=改前备份）|
+| 脚本（v2） | `F:\A-data\scripts\v2\{落地,元数据,质检}\`；Rust 引擎 `scripts\md_tools\`（`main.rs`=分发/build-biz/archive-month，`ind.rs`=指标域 build-ind/query-ind）|
 | 应用 | `F:\A-data\apps\sim_train\`（交易模拟训练 CLI+库：逐日/分钟回放、同行情重练、指标形态训练；只读业务库/指标库，会话数据在 `apps\sim_train\data\` 不入 git）|
 | 文档 | `F:\A-data\docs\`（`迁移_20260917\` 方案与调研；`质检\` 验收报告）|
 | 工作区 | `F:\A-data\工作区\<任务名>_<YYYYMMDD>\`（临时脚本 / 过程文件 / 交付物，见下节）|
@@ -90,7 +90,7 @@ Parquet 落地 + DuckDB 视图入口。本目录（`F:\A-data`）自包含：数
 ## 临时与过程文件存放约定
 
 > 参照 `D:\CHESHI\工作区` 的既有惯例提炼。**凡在本库产生的临时脚本、中间数据、过程记录，
-> 一律落到任务目录内，不得散落在库根、`parquet\`、`scripts\`、`元数据\` 等正式目录下。**
+> 一律落到任务目录内，不得散落在库根、`parquet_v2\`、`scripts\`、`元数据\` 等正式目录下。**
 
 ### 一、目录规则：一任务一目录
 
@@ -110,7 +110,7 @@ F:\A-data\工作区\<任务名>_<YYYYMMDD>\
 - 同一任务的**全部**产物都在其目录内 —— **目录即交付边界**
 - 正式脚本（`scripts\` 下的运维脚本）不进工作区；工作区只放**一次性/探查性**代码
 - **判据（写代码前先问自己）**：这段代码**需要第二次运行吗**？
-  - 需要 → 正式资产 → `scripts\`（v1 用 `scripts\<职能>\`；v2 用 `scripts\v2\<职能>\`）
+  - 需要 → 正式资产 → `scripts\`（v2 用 `scripts\v2\<职能>\`；长期重复运行的计算用 Rust `scripts\md_tools\`）
   - 不需要（看完就完）→ 工作区任务目录
 - **反例（2026-09-18 踩过）**：T1 日更脚本、T3 因子脚本、Rust 复权引擎最初写进
   `工作区\架构迁移_20260917\`。工作区目录名带日期 = 可归档可清理，
@@ -133,7 +133,7 @@ F:\A-data\工作区\<任务名>_<YYYYMMDD>\
 
 - ✅ 合格：任务目录内自由放置
 - 📁 需归拢：同一任务的文件超过 ~30 个 → 按类分 `过程记录\`、`中间数据\` 子目录
-- ❌ 禁止：在 `F:\A-data\` 根、`scripts\`、`元数据\`、`parquet\`、`docs\` 下新增临时文件
+- ❌ 禁止：在 `F:\A-data\` 根、`scripts\`、`元数据\`、`parquet_v2\`、`docs\` 下新增临时文件
 - 🧹 收尾：任务完成后交付物留在任务目录；确认无用后 `_` 前缀文件可**整体删除**
 
 ### 四、反例（历史遗留，勿效仿）
@@ -145,50 +145,27 @@ F:\A-data\工作区\<任务名>_<YYYYMMDD>\
 ## 数据规格速查
 
 - 字段：`ts_code, trade_time, open, high, low, close, vol, amount`
+- 价格 = **后复权**（原始价 × adj_factor；因子来自 tushare 基线，代理到期后由 xdxr 自算延续）
 - 每日根数：1min=241、5min=48、15min=16、30min=8、60min=4（09:30~11:30 / 13:00~15:00）
-- 时间戳 = K 线**起始**时刻（15min 首根 label=09:45，覆盖 09:30~09:45，含 09:30 集合竞价根）
-- 不复权；`vol/amount` 为 tushare 原始单位**未换算**（⚠️ 股/手未验证）
-- 截止 2026-09-16 15:00；63 只确认无数据（62 只 2009 前退市 + `832317.BJ`）
-- 北交所部分标的含 15:01~15:30 盘后固定价格分钟根（会话外），聚合时并入 15:00 根
+- 派生频率时间戳 = K 线**桶结束**时刻（5min 首根 label=09:35 含 09:30 集合竞价根；
+  60min=10:30/11:30/14:00/15:00）
+- 北交所部分标的含 15:01~15:30 盘后固定价格分钟根，折入当日尾根；amount 为 NULL/负时归 0
+- 分钟源：腾讯 m1（沪深；深度 800 根≈3.3 交易日，vol 手×100=股，无 amount 用 vol×close 估算，
+  **不覆盖北交所**）
+- 事实层形态：历史月 `1min\<YYYY-MM>\data.parquet`，当月按日 `<YYYY-MM-DD>.parquet`，
+  次月首个交易日 `archive-month` 归档
 
 ## 高频任务配方
 
 ### 查询
 ```python
 import duckdb
-con = duckdb.connect(r'F:\A-data\minute.duckdb', read_only=True)
+con = duckdb.connect(r'F:\A-data\minute_v2.duckdb', read_only=True)
 con.execute("PRAGMA preserve_insertion_order=false")   # 大结果集必加
-con.execute("SELECT * FROM minute_15 WHERE ts_code='600519.SH' ORDER BY trade_time").fetchdf()
+con.execute("SELECT * FROM minute_15_adj WHERE ts_code='600519.SH' ORDER BY trade_time").fetchdf()
 ```
-
-### 日更（交易日 15:40 后）
-```bash
-D:\CHESHI\.venv\Scripts\python.exe F:\A-data\scripts\拉取\尾部增量补拉.py --workers 8 --stocks-in-flight 4
-```
-- 幂等：按每只自身 footer 上限决定补什么；拉取终点自动封顶到退市日
-- ⚠️ 跑早了（tushare 当日数据未发布）会漏当日 → **事后重跑一次即补上**
-- 跑完跑 `scripts\校验\59_停电后完整性校验.py` 抽检
-
-### 补拉指定标的
-```bash
-# 若该标的曾在 failed.json 里：先从 progress.json 的 done 移除，再：
-D:\CHESHI\.venv\Scripts\python.exe F:\A-data\scripts\拉取\pull_1min_v2_段级并发.py --codes "600519.SH"
-```
-
-### 数据对齐到统一截止日
-改 `scripts\校验\66_对齐截止日.py` 里的 `CUTOFF` 后运行（幂等，可重复跑；仅供 v1 冻结层收尾用）。
-
-### 1min 变更后重建派生数据
-```bash
-D:\CHESHI\.venv\Scripts\python.exe F:\A-data\scripts\聚合\由1min生成多频率.py   # ~75 分钟
-D:\CHESHI\.venv\Scripts\python.exe F:\A-data\scripts\聚合\建立查询入口.py       # 秒级，幂等
-```
-
-### 验证（改完数据/怀疑数据问题时必跑）
-```bash
-D:\CHESHI\.venv\Scripts\python.exe F:\A-data\scripts\校验\59_停电后完整性校验.py    # 断电/中断后
-D:\CHESHI\.venv\Scripts\python.exe F:\A-data\scripts\校验\67_聚合准确性验证.py      # 聚合后（双路径：独立重算+外部真值）
-```
+- 单只/短窗口查业务层（快 2~34 倍）；大时间窗全市场扫描查事实层 `parquet_v2\1min\`
+  （快 ~10 倍，按月/日分区天然剪枝）；指标现算用 ⑦ `query-ind`（不进库）
 
 ### v2 管线（parquet_v2 事实层 → minute_v2 业务层）
 
@@ -295,25 +272,15 @@ md_tools.exe query-ind --freq day --start 20240101 --end 20260918 --out r.duckdb
 
 ## 已知陷阱（历史踩过，勿重蹈）
 
-- `progress.json` 与磁盘文件命名不同（点 vs 下划线）→ 校验前先归一化，否则报出上千条假差异
-- 交易日池在**脚本启动时冻结** → 长跑必有尾部缺口 → 跑完必须做增量补拉
-- 拉取终点须**封顶到退市日**，否则退市股产生大量空请求（曾浪费 69% 容量）
-- 判限速：单次读数噪声极大（实测 0.85~29.9s）；用 `trade_cal`（轻量）做探针、
-  `54_测速追踪.py` 三取中位、`65_限速趋势.py` 看趋势；系统刚重启后的窗口不可判定
 - 断电/重启归因看事件日志：`ID=1074`+`TrustedInstaller`=更新重启；
   `ID=41` 且 `BugcheckCode=0`+`PowerButtonTimestamp=0`=纯硬断电（查 UPS/供电）
-- 本机 PowerShell 不回传 stdout → `| Out-File` 落盘再读；bash 的 `tasklist` 恒返回空 →
-  判进程存活用 PowerShell `Get-Process`
-- **「上限落后」≠「数据缺口」**（2026-09-17 逐只定性）→ 293 只上限落后的标的实测
-  **全部**为退市 / 停牌 / 未上市，**真缺口 0 只**。`delist_date` 是**摘牌日**、晚于最后交易日，
-  退市股「上限比 delist_date 早 1~3 天」属正常。**别按 delist_date 去补拉。**
-- **判缺口必须带成交量**（同日踩坑，曾误报 14 只）→ 停牌股会返回**零成交占位 K 线**
-  （通达信 `Volume=0`；tushare daily 有记录但 `vol=0`）。只看「某日有没有记录」会把停牌当缺口。
-  ✅ 正确判据：**库内上限之后是否存在 `vol > 0` 的交易日**。
-- **上限一致 ≠ 数据完整**（同日普查）→ 13 只标的 footer 上限都是最新日、看似完好，
-  实则 2026-09-11 整日 `close=NULL`（241 根空壳）且已传染 5/15/30/60min。
-  **上限扫描查不出来，必须查 parquet 的 `null_count`**。
-  ⚠️ 陷阱里还有陷阱：整列全 null 时 `statistics` 可能为 `None`，会漏检（`301686.SZ` 即如此）。
+- 本机 PowerShell 不回传 stdout → `| Out-File` 落盘再读；判进程存活用 PowerShell `Get-Process`
+  （bash 的 `tasklist` 恒返回空）
+- **判缺口必须带成交量**：停牌股返回**零成交占位 K 线**（`vol=0`，价格列可能仍有值）——
+  只看「某日有没有记录」会把停牌当缺口。✅ 判据：**上限之后是否存在 `vol > 0` 的交易日**。
+- **「有记录」≠「数据完整」**：2026-09-11 曾有 13 只标的整日 `close=NULL`（241 根空壳）并传染
+  派生频率——上限扫描查不出来。✅ 必须查 parquet 的 `null_count`（整列全 null 时 `statistics`
+  可能为 `None`，会漏检）。v2 现存 3,133 个 NULL 价占位（源固有）已计入 T2 对账等式。
 - **tushare 限频窗口是分钟级**（v2 迁移期，2026-09-18）→ 重试退避 1~3s 全部落回
   同一个耗尽的窗口，3 次重试全灭记 FAIL（首轮 1547 只、重拉 307 只）。
   ✅ 修法：全局限速（令牌桶）+ 撞"您请求速度过快"退避 30~45s；已修入
@@ -333,8 +300,12 @@ md_tools.exe query-ind --freq day --start 20240101 --end 20260918 --out r.duckdb
 
 ## 环境与运行
 
-- 解释器：v1 链路用 `D:\CHESHI\.venv\Scripts\python.exe`；v2 自包含环境
-  `F:\A-data\.venv\Scripts\python.exe`（含 duckdb/pyarrow/pandas/tushare，v2 配方统一用 %PY%）
-- 代理环境变量 `HTTP_PROXY/HTTPS_PROXY` 本机不可用 → 脚本已内置清空，勿在外部设置
+- 解释器：`F:\A-data\.venv\Scripts\python.exe`（自包含；本项目已无 D 盘依赖，v2 配方统一用 %PY%）
+- 代理环境变量 `HTTP_PROXY/HTTPS_PROXY` 本机不可用 → 脚本已内置清空；requests 还会读注册表
+  代理，故 https 请求必须 `Session().trust_env = False`（见 SKILL.md 铁律 1）
 - 全部脚本使用 `F:\A-data` 内的**绝对路径**，可在任意工作目录运行
-- 完整建设过程存档：`D:\CHESHI\工作区\分钟库建设\`（探针/排查/16 份进度汇报，只读历史）
+- ⚠️ **本机没有 PowerShell 7**：工具与自动化跑的是 Windows PowerShell 5.1，`pwsh -File` 会报
+  「不是可识别的命令」；PS 5.1 读**无 BOM** 的 UTF-8 脚本会按 GBK 解析 → 含中文的 .ps1
+  必须存成 UTF-8 with BOM（2026-09-22 踩过）
+- 完整建设过程存档：`D:\CHESHI\工作区\分钟库建设\`（历史，只读）；
+  v1 退役备份 `E:\A-data_backup\v1_退役_20260922\`

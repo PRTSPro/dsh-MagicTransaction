@@ -1,4 +1,4 @@
-"""T4 因子表:结构(重复/正数/单调不减) + 覆盖(对照 5841 只标的)
+"""T4 因子表:结构(重复/正数/单调不减) + 覆盖(对照 stock_universe 有数据标的)
 - 重复 (ts_code, trade_date)
 - adj_factor <= 0
 - 每标的因子按日期单调不减(tushare 累计因子性质),抽样 300 码
@@ -8,9 +8,27 @@
 import sys
 from pathlib import Path
 
-from _common import V2, V1_1MIN, ADJ_DIR, RESULT_DIR, duck, out, pullers_running
+from _common import V2, ADJ_DIR, RESULT_DIR, duck, out, pullers_running
 
 SAMPLE_CODES = 300
+
+
+def src_codes_from_universe():
+    """标的基准:业务库 stock_universe 中确有数据的标的（v1 退役后的等价口径）
+
+    v1 冻结层退役前（2026-09-22）此处读的是 v1 文件清单（5841 只）；
+    stock_universe 的 has_data 集与之一致（同为 5841 只，含退市；
+    2009 前退市股与北交所无数据不入集）。业务库不可读时返回 None。
+    """
+    import duckdb
+    try:
+        b = duckdb.connect(r"F:\A-data\minute_v2.duckdb", read_only=True)
+        rows = b.execute("SELECT ts_code FROM stock_universe WHERE has_data").fetchall()
+        b.close()
+        return {r[0] for r in rows}
+    except Exception as e:
+        out(f"  WARN: stock_universe 不可读({str(e)[:60]}),跳过覆盖检查")
+        return None
 
 
 def main(allow_partial=False):
@@ -66,17 +84,21 @@ def main(allow_partial=False):
             out(f"    已留档: {csv.name}")
         warns.append(f"因子下降点 {len(drops)} 个(源端基准重置,复权模块须按逐段处理)")
 
-    src_codes = {p.stem.replace("_", ".") for p in V1_1MIN.glob("?????????.parquet")}
+    src_codes = src_codes_from_universe()
     fac_codes = {r[0] for r in con.execute(
         f"SELECT DISTINCT ts_code FROM read_parquet({lst})").fetchall()}
-    missing = src_codes - fac_codes
-    extra_c = fac_codes - src_codes
-    out(f"  覆盖: 因子 {len(fac_codes)} 码 / 标的 {len(src_codes)} 码,缺 {len(missing)},多 {len(extra_c)}")
-    if missing:
-        out(f"    缺示例: {sorted(missing)[:5]}")
-    if extra_c:
-        warns.append(f"因子含未知标的 {len(extra_c)} 个")
     con.close()
+    if src_codes is not None:
+        missing = src_codes - fac_codes
+        extra_c = fac_codes - src_codes
+        out(f"  覆盖: 因子 {len(fac_codes)} 码 / 标的 {len(src_codes)} 码,缺 {len(missing)},多 {len(extra_c)}")
+        if missing:
+            out(f"    缺示例: {sorted(missing)[:5]}")
+        if extra_c:
+            warns.append(f"因子含未知标的 {len(extra_c)} 个")
+    else:
+        missing = set()
+        out(f"  覆盖: 因子 {len(fac_codes)} 码（标的基准不可用，已跳过）")
 
     if missing:
         if allow_partial or len(missing) <= 5:

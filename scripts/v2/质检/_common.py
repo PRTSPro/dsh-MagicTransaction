@@ -4,9 +4,12 @@ import re
 from pathlib import Path
 
 V2 = Path(r"F:\A-data\parquet_v2")                 # v2 事实层根
-V1_1MIN = Path(r"F:\A-data\parquet\1min")          # v1 源(冻结,只读)
-OLD_GLOB = "F:/A-data/parquet/1min/?????????.parquet"
 V2_GLOB = "F:/A-data/parquet_v2/1min/**/*.parquet"
+
+# v1 冻结层已于 2026-09-22 退役（数据删除，备份 E:\A-data_backup\v1_退役_20260922）。
+# 行数/末日以常量固化——v1 已冻结，数字不再变化，对账不必再扫 62 GB 源。
+V1_ROWS = 3_529_767_283        # v1 事实层 1min 总行数（5841 文件）
+V1_LAST = "2026-09-16"         # v1 覆盖的最后交易日
 ADJ_DIR = V2 / "adj_factor"
 STATE = Path(r"F:\A-data\_state")
 RESULT_DIR = Path(r"F:\A-data\_state\质检")

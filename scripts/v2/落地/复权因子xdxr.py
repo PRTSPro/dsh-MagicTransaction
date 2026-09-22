@@ -22,8 +22,8 @@ for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]:
 
 ROOT = Path(r"F:\A-data")
 AF_DIR = ROOT / "parquet_v2" / "adj_factor"
+FACT_DIR = ROOT / "parquet_v2" / "1min"        # v2 事实层（v1 退役后的前收来源）
 META_DIR = ROOT / "元数据"
-V1_DIR = ROOT / "parquet" / "1min"
 SERVERS = [("119.97.185.59", 7709), ("124.70.133.119", 7709), ("123.60.73.44", 7709)]
 
 
@@ -75,21 +75,39 @@ def baseline_factors(codes):
             for c, v in out.items()}
 
 
+_CONN = None
+
+
+def _con():
+    """复用的 DuckDB 连接（只读 parquet 文件，不碰业务库）"""
+    global _CONN
+    if _CONN is None:
+        import duckdb
+        _CONN = duckdb.connect()
+        _CONN.execute("SET threads=4")
+    return _CONN
+
+
 def prev_close_from_1min(code: str, date: str):
-    """v1 分钟库取该股 date 当日最后一根 1min 的收盘(=当日未复权收盘)"""
-    f = V1_DIR / f"{code.replace('.', '_')}.parquet"
-    if not f.exists():
+    """取该股 date 当日最后一根 1min 的收盘(=当日未复权收盘)
+
+    v1 冻结层退役(2026-09-22)后改读 v2 事实层：同为不复权口径，且活水至最新交易日。
+    当月文件形态：归档月为 data.parquet，当月为 <yyyy-mm-dd>.parquet。
+    """
+    ym = f"{date[:4]}-{date[4:6]}"
+    day = f"{date[:4]}-{date[4:6]}-{date[6:]}"
+    f = None
+    for cand in (FACT_DIR / ym / "data.parquet", FACT_DIR / ym / f"{day}.parquet"):
+        if cand.exists():
+            f = cand
+            break
+    if f is None:
         return None
-    import duckdb
-    con = duckdb.connect()
-    try:
-        r = con.execute(f"""
-            SELECT close FROM read_parquet('{f.as_posix()}')
-            WHERE CAST(trade_time AS DATE) = DATE '{date[:4]}-{date[4:6]}-{date[6:]}'
-            ORDER BY trade_time DESC LIMIT 1""").fetchone()
-        return float(r[0]) if r else None
-    finally:
-        con.close()
+    r = _con().execute(f"""
+        SELECT close FROM read_parquet('{f.as_posix()}')
+        WHERE ts_code = '{code}' AND CAST(trade_time AS DATE) = DATE '{day}'
+        ORDER BY trade_time DESC LIMIT 1""").fetchone()
+    return float(r[0]) if r else None
 
 
 def event_ratio(ev, prev_close: float):

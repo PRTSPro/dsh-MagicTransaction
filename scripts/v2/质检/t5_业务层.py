@@ -2,6 +2,8 @@
 成本受控:只查最近 5 个交易日对账;复权抽样用固定 3 只 × 最新日(小切片),不做全表抽样;
 派生频率(5/15/30min/日K)对最近 1 日做重算往返;60min 视图按 30min 汇总核对。
 (2026-09-21:抽验日/因子年文件改为按事实层最新日动态推导)
+(2026-09-22:抽验日改为"事实层 ∩ 业务层"共同覆盖的最新日——事实层领先时不再崩;
+ 业务层落后事实层单列为 FAIL 提示,属未跑日更而非数据错误)
 """
 from pathlib import Path
 
@@ -18,8 +20,12 @@ DERIVED = [("5min", "minute_5_adj"), ("15min", "minute_15_adj"),
            ("30min", "minute_30_adj"), ("1day", "day_adj")]
 
 
-def latest_day_file():
+def latest_day_file(biz_max=None):
+    """事实层最新切片;给定业务层最新日时取 <= 该日 的最新切片(保证两侧可比)"""
     days = sorted(p for p in V2_1MIN.glob("*/*.parquet") if p.stem.count("-") == 2)
+    if biz_max is not None:
+        bd = biz_max.strftime("%Y-%m-%d")
+        days = [p for p in days if p.stem <= bd]
     if days:
         return days[-1]
     months = sorted(d for d in V2_1MIN.iterdir()
@@ -27,16 +33,10 @@ def latest_day_file():
     return months[-1] / "data.parquet"
 
 
-DAY_F = latest_day_file()
-if DAY_F.stem.count("-") == 2:
-    DAY_DATE = DAY_F.stem                 # 日文件 YYYY-MM-DD
-    DAY_YEAR = DAY_DATE[:4]
-else:
-    DAY_DATE = None                       # 月文件:整月抽验
-    DAY_YEAR = DAY_F.parent.name[:4]
-DAY = DAY_F.as_posix()
-DAY_LABEL = DAY_DATE if DAY_DATE else f"{DAY_F.parent.name} 全月"
-FAC = (FAC_DIR / f"{DAY_YEAR}.parquet").as_posix()
+def fact_last_day():
+    """事实层最新日切片日期(YYYY-MM-DD);无日切片时返回 None"""
+    days = sorted(p.stem for p in V2_1MIN.glob("*/*.parquet") if p.stem.count("-") == 2)
+    return days[-1] if days else None
 
 
 def find_biz():
@@ -55,6 +55,23 @@ def main():
     fails = []
     con = duck()
     con.execute(f"ATTACH '{biz.as_posix()}' AS biz (READ_ONLY)")
+
+    # --- 0 抽验日:取事实层 ∩ 业务层的共同最新日(事实层领先时不崩) ---
+    one_max = con.execute(
+        "SELECT MAX(trade_date) FROM biz.import_log WHERE freq='1min'").fetchone()[0]
+    fl = fact_last_day()
+    if fl and one_max and fl > one_max.strftime("%Y-%m-%d"):
+        out(f"  [!] 事实层领先业务层: 事实层 {fl} vs 业务层已入库 {one_max}"
+            f"(该日未跑 build-biz,抽验退到共同日)")
+        fails.append(f"业务层落后事实层({fl} > {one_max}),需 build-biz --date {fl.replace('-', '')}")
+    DAY_F = latest_day_file(one_max)
+    if DAY_F.stem.count("-") == 2:
+        DAY_DATE, DAY_YEAR = DAY_F.stem, DAY_F.stem[:4]
+    else:
+        DAY_DATE, DAY_YEAR = None, DAY_F.parent.name[:4]
+    DAY = DAY_F.as_posix()
+    DAY_LABEL = DAY_DATE if DAY_DATE else f"{DAY_F.parent.name} 全月"
+    FAC = (FAC_DIR / f"{DAY_YEAR}.parquet").as_posix()
 
     tabs = {r[0] for r in con.execute(
         "SELECT table_name FROM duckdb_tables() WHERE database_name='biz'").fetchall()}
@@ -95,13 +112,14 @@ def main():
           FROM raw
           JOIN f ON f.ts_code = raw.c AND f.d = CAST(raw.t AS DATE)
           JOIN biz.minute_1_adj b ON b.ts_code = raw.c AND b.trade_time = raw.t""").fetchone()
-    out(f"  复权抽样({len(CHECK_CODES)} 只 × {DAY_LABEL}): {r[1]}/{r[0]} 精确匹配")
-    if r[1] != r[0]:
-        fails.append(f"复权抽样不匹配 {r[0] - r[1]} 行")
+    n_s, ok_s = (r[0] or 0), (r[1] or 0)
+    out(f"  复权抽样({len(CHECK_CODES)} 只 × {DAY_LABEL}): {ok_s}/{n_s} 精确匹配")
+    if n_s == 0:
+        fails.append(f"复权抽样无交集({DAY_LABEL} 业务层无数据?)")
+    elif ok_s != n_s:
+        fails.append(f"复权抽样不匹配 {n_s - ok_s} 行")
 
     # --- 3 派生频率(5/15/30min/日K):滞后检查 + 最近共同日重算往返 ---
-    one_max = con.execute(
-        "SELECT MAX(trade_date) FROM biz.import_log WHERE freq='1min'").fetchone()[0]
     for freq, tab in DERIVED:
         dmax = con.execute(
             "SELECT MAX(trade_date) FROM biz.import_log WHERE freq=?", [freq]).fetchone()[0]
