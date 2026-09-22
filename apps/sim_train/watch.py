@@ -56,11 +56,13 @@ def resolve_start(since_seq=None, cursor="default"):
         except ValueError:
             pass
     got = journal.get_cursor(cursor)
-    return -1 if got is None else got
+    # 无游标 = 本 Agent 从没读过 → **从头回放**（否则会静默漏掉历史操作；
+    # 只需要「从现在起」时显式传 --since-seq now）
+    return 0 if got is None else got
 
 
 def watch(session=None, since_seq=None, timeout=300.0, follow=False, cursor="default",
-          actor=None, source=None, as_json=False, out=None, poll=0.3):
+          actor=None, source=None, as_json=False, out=None, poll=0.3, limit=50):
     """等台账新条目 → 返回退出码（0=有事件并已输出 / 2=超时 / 130=中断）"""
     out = out or (lambda s: print(s, flush=True))
 
@@ -83,11 +85,15 @@ def watch(session=None, since_seq=None, timeout=300.0, follow=False, cursor="def
              % ("全部通道" if not actor else "actor=%s" % actor,
                 "" if not session else " session=%s" % session,
                 timeout or 0, "，Ctrl-C 停止" if follow else "",
-                "；积压 %d 条会先回放" % backlog if backlog else ""))
+                "；积压 %d 条会先回放（最多 %d 条）" % (backlog, limit) if backlog else ""))
     while True:
         batch = [e for e in tailer.poll()
                  if int(e.get("seq") or 0) > seen and _match(e, session, actor, source)]
         if batch:
+            dropped = 0
+            if not follow and limit and len(batch) > limit:   # 回放有界：只取最近 limit 条
+                dropped = len(batch) - limit
+                batch = batch[-limit:]
             seen = max(seen, max(int(e.get("seq") or 0) for e in batch))
             sent += len(batch)
             if as_json:
@@ -104,7 +110,7 @@ def watch(session=None, since_seq=None, timeout=300.0, follow=False, cursor="def
                 if as_json:
                     emit(json.dumps({"schema": 1, "ok": True, "command": "watch",
                                      "data": {"events": sent, "cursor": seen,
-                                              "backlog": backlog,
+                                              "backlog": backlog, "dropped_old": dropped,
                                               "waited_s": round(time.monotonic() - t0, 1)}},
                                     ensure_ascii=False))
                 return 0

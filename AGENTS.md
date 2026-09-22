@@ -67,6 +67,11 @@ A 股分钟级行情库：**后复权 1min（35.3 亿行 × 4304 交易日）、
   ② 先把结果告诉用户（他做了哪几件事）；
   ③ 再挂长监听 `sim_train watch --once --json --timeout 1800 --actor user --since-seq now`。
   这样即使我 / DSH / 电脑都重启过也**一条不漏**，只是「实时性」从我回来那刻起才恢复。
+- **一键入口 `/mtw`（2026-09-22 用户要求）**：用户输入 `/mtw` 后 Agent 一次做完 ——
+  ① 确保控制台服务在跑（WMI 拉起 `apps\sim_train\serve.cmd`，自带看门狗 `--daemon`）
+  ② 取令牌并把带令牌地址推进侧边栏 ③ 回放「你不在时的操作」④ 挂 30 分钟实时监听。
+  生效副本 `~/.dsh/skills/mtw/SKILL.md`（DSH 热加载，改完即生效）；仓库副本
+  `apps\sim_train\mtw.skill.md`（双生地要同步）。会话级监听的边界与开场协议见上一条。
 - 归属：交互式界面仍归 `apps\`（Python 第四类职责）；长期重复运行的计算/写入仍归
   `scripts\md_tools\` 子命令 —— TUI 只是外壳，不新增计算资产
 
