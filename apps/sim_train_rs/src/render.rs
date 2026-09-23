@@ -189,8 +189,10 @@ pub fn term_cols() -> usize {
         // CONSOLE_SCREEN_BUFFER_INFO: 4+4+SMALL_RECT(8)+dwSize(4)... 稳定布局
         let mut buf = [0u8; 40];
         if h != 0 && h != -1 && GetConsoleScreenBufferInfo(h as usize, buf.as_mut_ptr()) != 0 {
-            // srWindow 在偏移 12：Left(i16) Right(i16)
-            let left = i16::from_le_bytes([buf[12], buf[13]]);
+            // CONSOLE_SCREEN_BUFFER_INFO = COORD(4)+COORD(4)+WORD(2)+SMALL_RECT@10（SHORTx4，
+            // sizeof=22 无填充）：Left@10 Top@12 Right@14 Bottom@16。教训（2026-09-23 三试定案，
+            // 凭记忆试错两次）：结构体布局必须对照 Win32 权威定义 —— 侧边栏实测 Right=102（103 列）。
+            let left = i16::from_le_bytes([buf[10], buf[11]]);
             let right = i16::from_le_bytes([buf[14], buf[15]]);
             let cols = right - left + 1;
             if cols > 0 {
