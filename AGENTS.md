@@ -8,7 +8,7 @@
 
 > 本文件供 AI Agent 在本数据库上工作时使用。**动任何东西之前先读完本文件。**
 > 数据与脚本概览 → 同级 `README.md`（人读版）。
-> 可复用技能库 → `.agent\skills\free-source-data\SKILL.md`（免费数据源工程实战手册：接入配方/校准方法论/陷阱表；⚠️ 该根目录 DSH 不热加载，如需被识别要先迁至 `.agents\skills\`）
+> 可复用技能库 → `.agents\skills\<名字>\SKILL.md`（DSH 项目级技能根，**热加载**，改完即生效）：`free-source-data`（免费数据源工程实战手册）、`mtw`（交易模拟器控制台，输入 `/mtw`；仓库副本 `apps/sim_train/mtw.skill.md`，改完两边同步）。
 
 
 ## 索引（详情按需读）
@@ -21,6 +21,8 @@
 | v2 管线配方（日更十步 / 质检 / 财务） | .agents/docs/高频任务配方.md |
 | 已知陷阱全集（动手前命中场景先查） | .agents/docs/已知陷阱.md |
 | 工作区目录 / 命名 / 存放边界细则 | .agents/docs/文件与工作区约定.md |
+| sim_train 迁移进度 / 契约映射（Python→Rust） | .agents/docs/sim_train迁Rust契约映射.md |
+| 技能库（`/mtw` 控制台、免费数据源手册） | .agents/skills/<名字>/SKILL.md |
 
 ## 定位
 
@@ -104,7 +106,7 @@ A 股分钟级行情库：**后复权 1min（35.3 亿行 × 4304 交易日）、
   lint 门 clippy --release + 格式门 fmt -- --check → 交付环 build --release（增量 6.6 秒 / no-op 0.6 秒）
 - **dev profile 全面禁用**：碰 dev = DuckDB C++ 冷编 10~30 分钟 + 7.4 GB —— build.py 硬性拦截
   （强制注入 --release、拒绝 --profile dev、拒绝 cargo clean、锁死 CARGO_TARGET_DIR）
-- Cargo workspace：库根 Cargo.toml（成员 scripts/md_tools + 预留 apps/sim_train_rs），Cargo.lock 权威在库根
+- Cargo workspace：库根 Cargo.toml（成员 scripts/md_tools + apps/sim_train_rs 两个已落地成员），Cargo.lock 权威在库根
 - 冷编触发清单（动前先告知用户）：新增/升级依赖、改 features、升级 rustc、删 target/release —— 均 30 分钟级
 
 ## Git 与远端边界（2026-09-23 用户定稿）
