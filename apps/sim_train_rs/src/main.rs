@@ -17,6 +17,7 @@ mod timefmt;
 mod tui;
 mod views;
 mod watch;
+mod web;
 
 use std::process::ExitCode;
 
@@ -114,8 +115,9 @@ fn main() -> ExitCode {
         "replay" => cmd_replay(rest),
         "watch" => watch::cmd(rest),
         "tui" => tui::cmd(rest),
+        "serve" => web::cmd(rest),
         other => Err(usage(format!(
-            "未知命令：{other}（已实现：list journal status report curve rm new next buy sell finish replay watch）"
+            "未知命令：{other}（已实现：list journal status report curve rm new next buy sell finish replay watch tui serve）"
         ))),
     };
 
@@ -144,7 +146,8 @@ fn out(cmd: &str, data: &Value, text: &str, as_json: bool) {
     if as_json {
         println!("{envelope}");
     } else {
-        println!("{text}");
+        // P0：单块人读输出硬上限 60 行（正常块恒不触发）
+        println!("{}", render::cap_block(text, 60));
     }
 }
 
@@ -247,7 +250,7 @@ fn cmd_journal(rest: &[String]) -> CmdResult {
     let mut as_json = false;
     let mut no_color = false;
     let mut since: Option<String> = None;
-    let mut limit: i64 = 50;
+    let mut limit: Option<i64> = None;
     let mut sess: Option<String> = None;
     let mut since_seq: Option<i64> = None;
     let mut actor: Option<String> = None;
@@ -284,7 +287,7 @@ fn cmd_journal(rest: &[String]) -> CmdResult {
             },
             "--limit" => match take(&mut i) {
                 Some(v) => match v.parse::<i64>() {
-                    Ok(n) => limit = n,
+                    Ok(n) => limit = Some(n),
                     Err(_) => return Err(usage(format!("--limit 须为整数：{v}"))),
                 },
                 None => missing = true,
@@ -310,7 +313,7 @@ fn cmd_journal(rest: &[String]) -> CmdResult {
     let source = source.filter(|s| !s.is_empty());
     let entries = journal::read(
         since.as_deref(),
-        limit,
+        limit.unwrap_or(if render::sidebar_compact() { 20 } else { 50 }),
         sess.as_deref(),
         since_seq,
         actor.as_deref(),
@@ -474,6 +477,12 @@ fn cmd_report(rest: &[String]) -> CmdResult {
         .unwrap_or("")
         .to_string();
     let code_name = mkt.info(&code).0.unwrap_or_default();
+    // P0：侧边栏档报表最多显示最近 10 次尝试
+    let mut rows = rows;
+    if render::sidebar_compact() && rows.len() > 10 {
+        let n = rows.len() - 10;
+        rows.drain(..n);
+    }
     let pal = pal_of(no_color);
     let cfg_ref = if config.is_null() {
         None
@@ -500,7 +509,7 @@ fn cmd_curve(rest: &[String]) -> CmdResult {
     let mut start = String::new();
     let mut end = String::new();
     let mut smooth: i64 = 5;
-    let mut height: usize = 16;
+    let mut height: Option<usize> = None;
     let mut width_arg: usize = 0;
     let mut stacked = false;
     let mut style = String::from("braille");
@@ -549,7 +558,7 @@ fn cmd_curve(rest: &[String]) -> CmdResult {
             },
             "--height" => match take(&mut i) {
                 Some(v) => match v.parse::<usize>() {
-                    Ok(n) => height = n,
+                    Ok(n) => height = Some(n),
                     Err(_) => return Err(usage(format!("--height 须为整数：{v}"))),
                 },
                 None => missing = true,
@@ -651,7 +660,7 @@ fn cmd_curve(rest: &[String]) -> CmdResult {
     let mut text = views::curve_view(
         &read_series,
         &pal,
-        height,
+        height.unwrap_or(if render::sidebar_compact() { 10 } else { 16 }),
         width,
         &title,
         1.0,

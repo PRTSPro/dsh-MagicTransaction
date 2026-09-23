@@ -155,6 +155,12 @@ pub fn dispatch(
             if rows.is_empty() {
                 return Ok(("尚无记录：先 n 推进、f 结算".to_string(), None));
             }
+            // P0：侧边栏档报表最多显示最近 10 次尝试
+            let mut rows = rows;
+            if crate::render::sidebar_compact() && rows.len() > 10 {
+                let n = rows.len() - 10;
+                rows.drain(..n);
+            }
             // console.dispatch 的 rep 不传 code_name（head = 纯代码，对齐 Python 调用）
             let extra = views::report_view(&rows, Some(&eng.name), Some(&eng.config), pal, "");
             Ok(("尝试对比".to_string(), Some(extra)))
@@ -163,7 +169,13 @@ pub fn dispatch(
         "bars" => {
             let k = match args.first() {
                 Some(v) => parse_int("bars", v)?,
-                None => 20,
+                None => {
+                    if crate::render::sidebar_compact() {
+                        10
+                    } else {
+                        20
+                    }
+                }
             } as usize;
             let bars = eng.recent_bars(k, mkt).map_err(clean_err)?;
             if bars.is_empty() {
@@ -176,7 +188,13 @@ pub fn dispatch(
         "k" | "candle" | "candles" => {
             let k = match args.first() {
                 Some(v) => parse_int("k", v)?,
-                None => 15,
+                None => {
+                    if crate::render::sidebar_compact() {
+                        8
+                    } else {
+                        15
+                    }
+                }
             } as usize;
             let bars = eng.recent_bars(k, mkt).map_err(clean_err)?;
             if bars.is_empty() {
@@ -290,7 +308,11 @@ fn cv_cmd(
     let mut text = views::curve_view(
         &read_series,
         pal,
-        16,
+        if crate::render::sidebar_compact() {
+            10
+        } else {
+            16
+        },
         auto_width(72, 12, 40, 200),
         &title,
         1.0,
@@ -393,7 +415,11 @@ pub fn panel(eng: &Engine, mkt: &market::Market, pal: &Palette) -> String {
             pal,
             rb.len(),
             &title,
-            9,
+            if crate::render::sidebar_compact() {
+                6
+            } else {
+                9
+            },
             200,
         ));
     } else if eng.state.get("clock").map(Value::is_null).unwrap_or(true) {
@@ -463,7 +489,11 @@ pub fn run_console(eng: &mut Engine, mkt: &market::Market, pal: &Palette, clear_
                 if let Some(x) = extra {
                     println!("{x}");
                 }
-                println!("{}", panel(eng, mkt, pal));
+                // 对齐 console.py:187 —— cv/curve 是会话外视图，不叠会话面板
+                let no_panel = matches!(first.as_str(), "cv" | "curve");
+                if !no_panel {
+                    println!("{}", panel(eng, mkt, pal));
+                }
             }
             Err(e) => {
                 let _ = journal::record(&name, effective, false, &e, None, "console");

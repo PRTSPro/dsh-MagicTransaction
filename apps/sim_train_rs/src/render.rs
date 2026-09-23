@@ -408,3 +408,25 @@ pub fn fmt_py_float(v: f64) -> String {
         format!("{v}")
     }
 }
+
+/// 侧边栏密度档：宿主特征 DSH_LAUNCHER 且 stdout 为 tty —— 双条件保证
+/// 管道/测试环境永不触发（golden 默认值零影响；2026-09-23 侧边栏开发 P1）
+pub fn sidebar_compact() -> bool {
+    std::env::var_os("DSH_LAUNCHER").is_some()
+        && std::io::IsTerminal::is_terminal(&std::io::stdout())
+}
+
+/// P0 块高度硬上限（保险丝）：单块人读输出超 cap 行截断并标注。
+/// 现状最大块 journal 52 行 < 60 恒不触发 —— 防未来新视图爆屏/转录膨胀。
+pub fn cap_block(text: &str, cap: usize) -> String {
+    let total = text.lines().count();
+    if total <= cap {
+        return text.to_string();
+    }
+    let kept: Vec<&str> = text.lines().take(cap).collect();
+    let nl = String::from(char::from_u32(10).unwrap());
+    let mut out = kept.join(&nl);
+    out.push(char::from_u32(10).unwrap());
+    out.push_str(&format!("…（共 {total} 行已截断；完整数据用 --json）"));
+    out
+}

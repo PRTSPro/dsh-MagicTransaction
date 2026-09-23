@@ -296,7 +296,7 @@ pub fn record(
     summary: &str,
     rev: Option<i64>,
     source: &str,
-) -> Result<(), String> {
+) -> Result<i64, String> {
     let _lk = Lock::acquire("journal")?;
     let seq = next_seq()?;
     let entry = json!({
@@ -316,7 +316,8 @@ pub fn record(
         .append(true)
         .open(path())
         .map_err(|e| format!("journal open 失败：{e}"))?;
-    writeln!(f, "{}", entry).map_err(|e| format!("journal write 失败：{e}"))
+    writeln!(f, "{}", entry).map_err(|e| format!("journal write 失败：{e}"))?;
+    Ok(seq)
 }
 
 /// 对齐 next_seq：序号文件快路径 + 台账尾部兜底（不重号），写文件失败不阻断
