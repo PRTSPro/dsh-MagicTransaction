@@ -1,0 +1,178 @@
+//! 只读行情访问层 —— 对齐 market.py 的 info/prev_close/bar_at/count。
+//! 硬约束：业务库一律 read_only 打开（AGENTS.md 硬约束 1）；只连 v2，不碰 indicators。
+use duckdb::{AccessMode, Config, Connection};
+
+const DB_V2: &str = "F:/A-data/minute_v2.duckdb";
+
+/// 对齐 market.norm_time 的字符串分支：<=10 字符视作日期（YYYY-MM-DD 或 YYYYMMDD，
+/// 8 位插横线归一 —— duckdb 的 CAST 不认 8 位，Python 侧由 fromisoformat 转 date 对象）；
+/// DATE 列遇带时间参数截日期（对齐 norm_time 的 datetime -> date 分支）；
+/// 更长的 datetime 参数原样下传（非标准格式报转换错 -> 同 Python ValueError 兜底 3）。
+fn norm_param(s: &str, is_date: bool) -> Result<String, String> {
+    let count = s.chars().count();
+    if is_date && count > 10 {
+        let head: String = s.chars().take(10).collect();
+        return norm_param(&head, false);
+    }
+    if count <= 10 {
+        let head: String = s.chars().take(10).collect();
+        if head.len() == 8 && head.bytes().all(|b| b.is_ascii_digit()) {
+            return Ok(format!("{}-{}-{}", &head[0..4], &head[4..6], &head[6..8]));
+        }
+        let b = head.as_bytes();
+        let ok = head.len() == 10
+            && b[0..4].iter().all(|x| x.is_ascii_digit())
+            && b[4] == b'-'
+            && b[5..7].iter().all(|x| x.is_ascii_digit())
+            && b[7] == b'-'
+            && b[8..10].iter().all(|x| x.is_ascii_digit());
+        if ok {
+            return Ok(head);
+        }
+        return Err(format!("ValueError: 日期格式无效：{s}"));
+    }
+    Ok(s.to_string())
+}
+
+pub struct Market {
+    conn: Connection,
+}
+
+/// bar_at 的最小列集（time 以 VARCHAR 取出，避免 chrono 依赖；SQL 侧 CAST 对齐 date/datetime）
+pub struct Bar {
+    pub time: String,
+    pub close: Option<f64>,
+    pub vol: Option<i64>,
+}
+
+impl Market {
+    pub fn open() -> Result<Self, String> {
+        let config = Config::default()
+            .access_mode(AccessMode::ReadOnly)
+            .map_err(|e| format!("业务库只读配置失败：{e}"))?;
+        let conn = Connection::open_with_flags(DB_V2, config)
+            .map_err(|e| format!("打开业务库失败：{e}"))?;
+        Ok(Self { conn })
+    }
+
+    /// (表, 时间列, 是否 DATE 列) —— 对齐 config.py FREQ_SRC
+    pub fn freq_src(freq: &str) -> Result<(&'static str, &'static str, bool), String> {
+        Ok(match freq {
+            "1min" => ("minute_1_adj", "trade_time", false),
+            "5min" => ("minute_5_adj", "trade_time", false),
+            "15min" => ("minute_15_adj", "trade_time", false),
+            "30min" => ("minute_30_adj", "trade_time", false),
+            "60min" => ("minute_60_adj", "trade_time", false),
+            "day" => ("day_adj", "trade_date", true),
+            other => return Err(format!("未知频率 {other}")),
+        })
+    }
+
+    /// (名称, 板块) —— 对齐 info()：任何异常回 (None, None)（表不可用返回空值）
+    pub fn info(&self, code: &str) -> (Option<String>, Option<String>) {
+        self.conn
+            .query_row(
+                "SELECT name, market FROM stock_universe WHERE ts_code = ?",
+                [code],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                    ))
+                },
+            )
+            .unwrap_or((None, None))
+    }
+
+    /// 区间 K 线总数 —— 对齐 MarketData.count（参数为 ISO 日期字符串，按列类型 CAST；
+    /// TIMESTAMP 列 CAST 成当日 00:00，对齐 Python datetime(date) 的既有行为）
+    pub fn count(&self, code: &str, freq: &str, asof: &str, start: &str) -> Result<i64, String> {
+        let (tab, tcol, is_date) = Self::freq_src(freq)?;
+        let asof = norm_param(asof, is_date)?;
+        let start = norm_param(start, is_date)?;
+        let cast = if is_date {
+            "CAST(? AS DATE)"
+        } else {
+            "CAST(? AS TIMESTAMP)"
+        };
+        let q = format!(
+            "SELECT count(*) FROM {tab} WHERE ts_code = ? AND {tcol} <= {cast} AND {tcol} >= {cast}"
+        );
+        self.conn
+            .query_row(&q, [code, &asof, &start], |r| r.get::<_, i64>(0))
+            .map_err(|e| format!("DbError: count({freq}) 失败：{e}"))
+    }
+
+    /// 上一交易日收盘 —— 对齐 prev_close（恒查 day_adj/trade_date，freq 参数在 Python 侧亦未用；
+    /// at 为 bar_at 取出的 YYYY-MM-DD 字符串）
+    pub fn prev_close(&self, code: &str, at: &str) -> Option<f64> {
+        self.conn
+            .query_row(
+                "SELECT close FROM day_adj WHERE ts_code = ? AND trade_date < CAST(? AS DATE) ORDER BY trade_date DESC LIMIT 1",
+                [code, at],
+                |r| r.get::<_, Option<f64>>(0),
+            )
+            .ok()
+            .flatten()
+    }
+
+    /// 指定时刻的那根 K 线 —— 对齐 bar_at（必须是已揭示的时钟）
+    pub fn bar_at(&self, code: &str, freq: &str, at: &str) -> Result<Option<Bar>, String> {
+        let (tab, tcol, is_date) = Self::freq_src(freq)?;
+        let at = norm_param(at, is_date)?;
+        let cast = if is_date {
+            "CAST(? AS DATE)"
+        } else {
+            "CAST(? AS TIMESTAMP)"
+        };
+        let q = format!(
+            "SELECT CAST({tcol} AS VARCHAR) AS time, close, vol FROM {tab} WHERE ts_code = ? AND {tcol} = {cast} LIMIT 1"
+        );
+        match self.conn.query_row(&q, [code, &at], |r| {
+            Ok(Bar {
+                time: r.get(0)?,
+                close: r.get(1)?,
+                vol: r.get(2)?,
+            })
+        }) {
+            Ok(b) => Ok(Some(b)),
+            Err(duckdb::Error::QueryReturnedNoRows) => Ok(None), // 对齐 bar_at 未命中 -> None
+            Err(e) => Err(format!("DbError: bar_at({freq}) 失败：{e}")),
+        }
+    }
+
+    /// 区间 K 线 (time, close) 升序 —— 对齐 MarketData.bars（curve 专用最小列集）
+    pub fn bars(
+        &self,
+        code: &str,
+        freq: &str,
+        asof: &str,
+        start: &str,
+    ) -> Result<Vec<(String, Option<f64>)>, String> {
+        let (tab, tcol, is_date) = Self::freq_src(freq)?;
+        let asof = norm_param(asof, is_date)?;
+        let start = norm_param(start, is_date)?;
+        let cast = if is_date {
+            "CAST(? AS DATE)"
+        } else {
+            "CAST(? AS TIMESTAMP)"
+        };
+        let q = format!(
+            "SELECT CAST({tcol} AS VARCHAR) AS time, close FROM {tab} WHERE ts_code = ? AND {tcol} <= {cast} AND {tcol} >= {cast} ORDER BY {tcol} ASC"
+        );
+        let mut stmt = self
+            .conn
+            .prepare(&q)
+            .map_err(|e| format!("DbError: bars prepare 失败：{e}"))?;
+        let rows = stmt
+            .query_map([code, &asof, &start], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<f64>>(1)?))
+            })
+            .map_err(|e| format!("DbError: bars 失败：{e}"))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| format!("DbError: bars 行失败：{e}"))?);
+        }
+        Ok(out)
+    }
+}

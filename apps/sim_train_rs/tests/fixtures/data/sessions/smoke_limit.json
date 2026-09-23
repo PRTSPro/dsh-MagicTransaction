@@ -1,0 +1,72 @@
+{
+ "name": "smoke_limit",
+ "config": {
+  "code": "600593.SH",
+  "freq": "day",
+  "start": "2023-12-24",
+  "end": "2024-01-03",
+  "capital": 100000000.0,
+  "fees": {
+   "commission_rate": 0.00025,
+   "min_commission": 5.0,
+   "stamp_tax": 0.0005,
+   "slippage_bp": 1.0,
+   "lot": 100
+  },
+  "rules": {
+   "zero_vol": true,
+   "limit": true,
+   "limit_tol": 0.002
+  },
+  "note": ""
+ },
+ "state": {
+  "attempt": 1,
+  "clock": "2024-01-03",
+  "revealed": 7,
+  "first_close": 35.67297,
+  "last_close": 43.51065,
+  "equity_curve": [
+   [
+    "2023-12-25",
+    100000000.0
+   ],
+   [
+    "2023-12-26",
+    100000000.0
+   ],
+   [
+    "2023-12-27",
+    100000000.0
+   ],
+   [
+    "2023-12-28",
+    100000000.0
+   ],
+   [
+    "2023-12-29",
+    100000000.0
+   ],
+   [
+    "2024-01-02",
+    100000000.0
+   ],
+   [
+    "2024-01-03",
+    100000000.0
+   ]
+  ],
+  "history": [],
+  "finished": false,
+  "rev": 2,
+  "created_at": "2026-09-22T19:05:41",
+  "portfolio": {
+   "cash": 100000000.0,
+   "total_fees": 0.0,
+   "realized_pnl": 0.0,
+   "positions": {},
+   "trades": []
+  }
+ },
+ "updated_at": "2026-09-22T19:05:41"
+}

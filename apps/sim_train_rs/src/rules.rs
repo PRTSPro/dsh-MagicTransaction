@@ -1,0 +1,60 @@
+//! A 股交易约束判定 —— 对齐 rules.py（口径见源文件头：零成交=停牌、
+//! 收盘涨跌幅触限=封板、限幅按板块/代码段推断，ST 5% 未建模）。
+pub const LIMIT_TOL: f64 = 0.002;
+
+/// 对齐 limit_pct：优先 stock_universe.market，缺失时按代码段推断
+pub fn limit_pct(code: &str, market: Option<&str>) -> f64 {
+    const BOARD: [(&str, f64); 5] = [
+        ("主板", 0.10),
+        ("中小板", 0.10),
+        ("创业板", 0.20),
+        ("科创板", 0.20),
+        ("北交所", 0.30),
+    ];
+    if let Some(m) = market
+        && let Some((_, p)) = BOARD.iter().find(|(k, _)| *k == m)
+    {
+        return *p;
+    }
+    let num = code.split('.').next().unwrap_or(code);
+    if code.to_ascii_uppercase().ends_with(".BJ")
+        || ["43", "83", "87", "88", "92"]
+            .iter()
+            .any(|p| num.starts_with(p))
+    {
+        return 0.30;
+    }
+    if ["300", "301", "688", "689"]
+        .iter()
+        .any(|p| num.starts_with(p))
+    {
+        return 0.20;
+    }
+    0.10
+}
+
+/// 对齐 bar_flags：停牌/涨停/跌停标签（停牌可与涨跌停叠加）；
+/// Python 的 prev_close 真值且 close 非 None 才判涨跌停 —— 对应 prev 为 None/0 时跳过
+pub fn bar_flags(
+    vol: Option<i64>,
+    close: Option<f64>,
+    prev: Option<f64>,
+    limit: f64,
+    tol: f64,
+) -> Vec<&'static str> {
+    let mut flags = Vec::new();
+    if vol.is_none_or(|v| v == 0) {
+        flags.push("停牌");
+    }
+    if let (Some(p), Some(c)) = (prev, close)
+        && p != 0.0
+    {
+        let ret = c / p - 1.0;
+        if ret >= limit - tol {
+            flags.push("涨停");
+        } else if ret <= -(limit - tol) {
+            flags.push("跌停");
+        }
+    }
+    flags
+}

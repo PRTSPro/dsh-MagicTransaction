@@ -1,0 +1,69 @@
+{
+ "name": "smoke_lock",
+ "config": {
+  "code": "600519.SH",
+  "freq": "day",
+  "start": "2024-06-03",
+  "end": "2024-06-28",
+  "capital": 2000000,
+  "fees": {
+   "commission_rate": 0.00025,
+   "min_commission": 5.0,
+   "stamp_tax": 0.0005,
+   "slippage_bp": 1.0,
+   "lot": 100
+  },
+  "rules": {
+   "zero_vol": true,
+   "limit": true,
+   "limit_tol": 0.002
+  },
+  "note": ""
+ },
+ "state": {
+  "attempt": 2,
+  "clock": "2024-06-03",
+  "revealed": 1,
+  "first_close": 12881.670864,
+  "last_close": 12881.670864,
+  "equity_curve": [
+   [
+    "2024-06-03",
+    2000000.0
+   ]
+  ],
+  "history": [
+   {
+    "attempt": 1,
+    "period": [
+     "2024-06-03",
+     "2024-06-05"
+    ],
+    "bars": 3,
+    "capital": 2000000,
+    "final_equity": 2000000.0,
+    "total_return": 0.0,
+    "buy_hold_return": 0.002812,
+    "excess": -0.002812,
+    "max_drawdown": 0.0,
+    "trades": 0,
+    "round_trips": 0,
+    "win_rate": null,
+    "realized_pnl": 0.0,
+    "total_fees": 0.0,
+    "finished_at": "2026-09-22T19:05:41"
+   }
+  ],
+  "finished": false,
+  "rev": 5,
+  "created_at": "2026-09-22T19:05:41",
+  "portfolio": {
+   "cash": 2000000.0,
+   "total_fees": 0.0,
+   "realized_pnl": 0.0,
+   "positions": {},
+   "trades": []
+  }
+ },
+ "updated_at": "2026-09-22T19:05:41"
+}

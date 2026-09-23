@@ -1,0 +1,115 @@
+{
+ "name": "web_demo",
+ "config": {
+  "code": "600519.SH",
+  "freq": "day",
+  "start": "2024-06-03",
+  "end": "2024-06-28",
+  "capital": 3000000.0,
+  "fees": {
+   "commission_rate": 0.00025,
+   "min_commission": 5.0,
+   "stamp_tax": 0.0005,
+   "slippage_bp": 1.0,
+   "lot": 100
+  },
+  "rules": {
+   "zero_vol": true,
+   "limit": true,
+   "limit_tol": 0.002
+  },
+  "note": ""
+ },
+ "state": {
+  "attempt": 2,
+  "clock": "2024-06-06",
+  "revealed": 4,
+  "first_close": 12881.670864,
+  "last_close": 12884.971055999998,
+  "equity_curve": [
+   [
+    "2024-06-03",
+    3000000.0
+   ],
+   [
+    "2024-06-04",
+    3000000.0
+   ],
+   [
+    "2024-06-05",
+    2999095.68
+   ],
+   [
+    "2024-06-06",
+    2992511.01
+   ]
+  ],
+  "history": [
+   {
+    "attempt": 1,
+    "period": [
+     "2024-06-03",
+     "2024-06-18"
+    ],
+    "bars": 11,
+    "capital": 3000000.0,
+    "final_equity": 2940939.51,
+    "total_return": -0.019687,
+    "buy_hold_return": -0.071911,
+    "excess": 0.052224,
+    "max_drawdown": 0.019687,
+    "trades": 2,
+    "round_trips": 1,
+    "win_rate": 0.0,
+    "realized_pnl": -20461.3,
+    "total_fees": 780.38,
+    "finished_at": "2026-09-22T10:46:50"
+   }
+  ],
+  "finished": false,
+  "created_at": "2026-09-22T10:39:52",
+  "portfolio": {
+   "cash": 415516.8,
+   "total_fees": 645.96,
+   "realized_pnl": 0.0,
+   "positions": {
+    "600519.SH": {
+     "lots": [
+      [
+       "2024-06-05",
+       100,
+       12922.415986
+      ],
+      [
+       "2024-06-05",
+       100,
+       12922.415986
+      ]
+     ]
+    }
+   },
+   "trades": [
+    {
+     "time": "2024-06-05",
+     "side": "buy",
+     "qty": 100,
+     "price": 12919.1862,
+     "gross": 1291918.62,
+     "fee": 322.98,
+     "note": ""
+    },
+    {
+     "time": "2024-06-05",
+     "side": "buy",
+     "qty": 100,
+     "price": 12919.1862,
+     "gross": 1291918.62,
+     "fee": 322.98,
+     "note": ""
+    }
+   ]
+  },
+  "rev": 1
+ },
+ "updated_at": "2026-09-22T11:28:06"
+}

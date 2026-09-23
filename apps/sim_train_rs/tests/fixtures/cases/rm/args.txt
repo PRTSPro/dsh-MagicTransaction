@@ -1,0 +1,1 @@
+rm seed_rm -y --json

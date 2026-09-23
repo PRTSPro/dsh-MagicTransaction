@@ -1,0 +1,17 @@
+[package]
+name = "sim_train_rs"
+version = "0.1.0"
+edition = "2024"
+
+# sim_train 迁 Rust（Python 打样 -> Rust 转正 -> 两侧互验）；契约见
+# 工作区/sim_train迁Rust_20260923/契约盘点与迁移映射_20260923.md
+# 依赖铁律：duckdb features 必须与 md_tools 完全一致（bundled, parquet），
+# 否则 libduckdb-sys 另编一份 C++（30 分钟冷编）；一致则复用共享 target 缓存。
+
+[[bin]]
+name = "sim_train"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = "1"
+duckdb = { version = "1.10505.0", features = ["bundled", "parquet"] }

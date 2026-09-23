@@ -1,0 +1,121 @@
+{
+ "name": "smoke",
+ "config": {
+  "code": "600519.SH",
+  "freq": "day",
+  "start": "2024-06-03",
+  "end": "2024-06-28",
+  "capital": 2000000,
+  "fees": {
+   "commission_rate": 0.00025,
+   "min_commission": 5.0,
+   "stamp_tax": 0.0005,
+   "slippage_bp": 1.0,
+   "lot": 100
+  },
+  "rules": {
+   "zero_vol": true,
+   "limit": true,
+   "limit_tol": 0.002
+  },
+  "note": ""
+ },
+ "state": {
+  "attempt": 2,
+  "clock": "2024-06-13",
+  "revealed": 8,
+  "first_close": 12881.670864,
+  "last_close": 12218.646576,
+  "equity_curve": [
+   [
+    "2024-06-03",
+    2000000.0
+   ],
+   [
+    "2024-06-04",
+    2000000.0
+   ],
+   [
+    "2024-06-05",
+    2000000.0
+   ],
+   [
+    "2024-06-06",
+    2000000.0
+   ],
+   [
+    "2024-06-07",
+    1999554.67
+   ],
+   [
+    "2024-06-11",
+    1960125.23
+   ],
+   [
+    "2024-06-12",
+    1962231.07
+   ],
+   [
+    "2024-06-13",
+    1948093.96
+   ]
+  ],
+  "history": [
+   {
+    "attempt": 1,
+    "period": [
+     "2024-06-03",
+     "2024-06-11"
+    ],
+    "bars": 6,
+    "capital": 2000000,
+    "final_equity": 1959077.39,
+    "total_return": -0.020461,
+    "buy_hold_return": -0.042937,
+    "excess": 0.022475,
+    "max_drawdown": 0.020461,
+    "trades": 2,
+    "round_trips": 1,
+    "win_rate": 0.0,
+    "realized_pnl": -40922.61,
+    "total_fees": 1242.65,
+    "finished_at": "2026-09-22T19:05:41"
+   }
+  ],
+  "finished": false,
+  "rev": 11,
+  "created_at": "2026-09-22T19:05:41",
+  "portfolio": {
+   "cash": 1948093.96,
+   "total_fees": 1234.41,
+   "realized_pnl": -51906.04,
+   "positions": {
+    "600519.SH": {
+     "lots": []
+    }
+   },
+   "trades": [
+    {
+     "time": "2024-06-07",
+     "side": "buy",
+     "qty": 100,
+     "price": 12724.1411,
+     "gross": 1272414.11,
+     "fee": 318.1,
+     "note": ""
+    },
+    {
+     "time": "2024-06-13",
+     "side": "sell",
+     "qty": 100,
+     "price": 12217.4247,
+     "gross": 1221742.47,
+     "fee": 916.31,
+     "pnl": -51906.04,
+     "note": ""
+    }
+   ]
+  }
+ },
+ "updated_at": "2026-09-22T22:09:55"
+}

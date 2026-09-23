@@ -1,0 +1,1 @@
+new -c 600519.SH -f day -s 20240603 -e 20240628 -k 2000000 --name seed_new --json

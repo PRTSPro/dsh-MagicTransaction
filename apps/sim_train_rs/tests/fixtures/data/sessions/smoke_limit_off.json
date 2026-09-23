@@ -1,0 +1,92 @@
+{
+ "name": "smoke_limit_off",
+ "config": {
+  "code": "600593.SH",
+  "freq": "day",
+  "start": "2023-12-24",
+  "end": "2024-01-03",
+  "capital": 100000000.0,
+  "fees": {
+   "commission_rate": 0.00025,
+   "min_commission": 5.0,
+   "stamp_tax": 0.0005,
+   "slippage_bp": 1.0,
+   "lot": 100
+  },
+  "rules": {
+   "zero_vol": true,
+   "limit": false,
+   "limit_tol": 0.002
+  },
+  "note": ""
+ },
+ "state": {
+  "attempt": 1,
+  "clock": "2024-01-03",
+  "revealed": 7,
+  "first_close": 35.67297,
+  "last_close": 43.51065,
+  "equity_curve": [
+   [
+    "2023-12-25",
+    100000000.0
+   ],
+   [
+    "2023-12-26",
+    100000000.0
+   ],
+   [
+    "2023-12-27",
+    100000000.0
+   ],
+   [
+    "2023-12-28",
+    100000000.0
+   ],
+   [
+    "2023-12-29",
+    100000000.0
+   ],
+   [
+    "2024-01-02",
+    100000000.0
+   ],
+   [
+    "2024-01-03",
+    99999994.56
+   ]
+  ],
+  "history": [],
+  "finished": false,
+  "rev": 3,
+  "created_at": "2026-09-22T19:05:41",
+  "portfolio": {
+   "cash": 99995643.5,
+   "total_fees": 5.0,
+   "realized_pnl": 0.0,
+   "positions": {
+    "600593.SH": {
+     "lots": [
+      [
+       "2024-01-03",
+       100,
+       43.565001
+      ]
+     ]
+    }
+   },
+   "trades": [
+    {
+     "time": "2024-01-03",
+     "side": "buy",
+     "qty": 100,
+     "price": 43.515,
+     "gross": 4351.5,
+     "fee": 5.0,
+     "note": ""
+    }
+   ]
+  }
+ },
+ "updated_at": "2026-09-22T19:05:41"
+}

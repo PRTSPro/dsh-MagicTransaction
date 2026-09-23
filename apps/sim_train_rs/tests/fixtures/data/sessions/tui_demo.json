@@ -1,0 +1,140 @@
+{
+ "name": "tui_demo",
+ "config": {
+  "code": "600519.SH",
+  "freq": "day",
+  "start": "2024-06-03",
+  "end": "2024-06-28",
+  "capital": 3000000.0,
+  "fees": {
+   "commission_rate": 0.00025,
+   "min_commission": 5.0,
+   "stamp_tax": 0.0005,
+   "slippage_bp": 1.0,
+   "lot": 100
+  },
+  "rules": {
+   "zero_vol": true,
+   "limit": true,
+   "limit_tol": 0.002
+  },
+  "note": ""
+ },
+ "state": {
+  "attempt": 2,
+  "clock": "2024-06-14",
+  "revealed": 9,
+  "first_close": 12881.670864,
+  "last_close": 12218.568,
+  "equity_curve": [
+   [
+    "2024-06-03",
+    3000000.0
+   ],
+   [
+    "2024-06-04",
+    3000000.0
+   ],
+   [
+    "2024-06-05",
+    3000000.0
+   ],
+   [
+    "2024-06-06",
+    3000000.0
+   ],
+   [
+    "2024-06-07",
+    3000000.0
+   ],
+   [
+    "2024-06-11",
+    3000000.0
+   ],
+   [
+    "2024-06-12",
+    3000000.0
+   ],
+   [
+    "2024-06-13",
+    2999572.32
+   ],
+   [
+    "2024-06-14",
+    2999564.46
+   ]
+  ],
+  "history": [
+   {
+    "attempt": 1,
+    "period": [
+     "2024-06-03",
+     "2024-06-11"
+    ],
+    "bars": 6,
+    "capital": 3000000.0,
+    "final_equity": 2960125.23,
+    "total_return": -0.013292,
+    "buy_hold_return": -0.042937,
+    "excess": 0.029645,
+    "max_drawdown": 0.013292,
+    "trades": 1,
+    "round_trips": 0,
+    "win_rate": null,
+    "realized_pnl": 0.0,
+    "total_fees": 318.1,
+    "finished_at": "2026-09-22T10:02:21"
+   },
+   {
+    "attempt": 2,
+    "period": [
+     "2024-06-03",
+     "2024-06-14"
+    ],
+    "bars": 9,
+    "capital": 3000000.0,
+    "final_equity": 2999564.46,
+    "total_return": -0.000145,
+    "buy_hold_return": -0.051476,
+    "excess": 0.051331,
+    "max_drawdown": 0.000145,
+    "trades": 1,
+    "round_trips": 0,
+    "win_rate": null,
+    "realized_pnl": 0.0,
+    "total_fees": 305.5,
+    "finished_at": "2026-09-22T10:10:50"
+   }
+  ],
+  "finished": true,
+  "created_at": "2026-09-22T10:01:41",
+  "portfolio": {
+   "cash": 1777707.66,
+   "total_fees": 305.5,
+   "realized_pnl": 0.0,
+   "positions": {
+    "600519.SH": {
+     "lots": [
+      [
+       "2024-06-13",
+       100,
+       12222.923408
+      ]
+     ]
+    }
+   },
+   "trades": [
+    {
+     "time": "2024-06-13",
+     "side": "buy",
+     "qty": 100,
+     "price": 12219.8684,
+     "gross": 1221986.84,
+     "fee": 305.5,
+     "note": ""
+    }
+   ]
+  }
+ },
+ "updated_at": "2026-09-22T10:10:50"
+}
