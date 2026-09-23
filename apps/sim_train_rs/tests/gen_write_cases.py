@@ -1,10 +1,12 @@
 # -*- coding: utf-8 -*-
-"""写命令黄金生成器 v2（多命令链）：seed -> Python 版顺序执行 -> 归一 stdout 数组 + 终态文件集。
-
+"""写命令黄金生成器 v3：每 case 双模式 —— JSON（--json，隔离 work）+ human（人读文本，
+隔离 work/<case>_h）；另生成只读命令的人读黄金（expect/<cmd>.human）。
+时间戳归一：文本中 ISO 时间 -> <TS>（双侧同抹，结算时间/动态 ts 不参与逐字节）。
 用法：F:/A-data/.venv/Scripts/python.exe tests/gen_write_cases.py [case...]
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -18,11 +20,19 @@ APPS = Path("F:/A-data/apps")
 PY = sys.executable
 
 TIME_KEYS = {"updated_at", "created_at", "finished_at", "ts"}
+TS_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}")
+
+
+def norm_ts(text: str) -> str:
+    # 双层 CR：print 管道翻译 + 文本写入翻译 —— 剥掉全部 CR 统一到 LF
+    text = text.replace(chr(13), "")
+    return TS_RE.sub("<TS>", text)
 
 
 def norm(o):
     if isinstance(o, dict):
-        return {k: ("" if k in TIME_KEYS else norm(v)) for k, v in o.items()}
+        return {k: (0.0 if k == "waited_s" else ("" if k in TIME_KEYS else norm(v)))
+                for k, v in o.items()}
     if isinstance(o, list):
         return [norm(x) for x in o]
     return o
@@ -61,7 +71,6 @@ def build_state(work: Path):
 
 
 def build_seed_eng():
-    """在隔离目录用 Python 版 new 生成干净初始会话（不污染 seed 的 journal/current）"""
     tmp = WORK / "_seedgen"
     shutil.rmtree(tmp, ignore_errors=True)
     tmp.mkdir(parents=True)
@@ -72,32 +81,78 @@ def build_seed_eng():
     shutil.copy(tmp / "sessions" / "seed_eng.json",
                 SEED / "sessions" / "seed_eng.json")
     shutil.rmtree(tmp, ignore_errors=True)
-    print("[seed_eng] generated (isolated tmp, seed journal untouched)")
+    print("[seed_eng] regenerated")
+
+
+def fresh(case: str, suffix: str = "") -> Path:
+    work = WORK / (case + suffix)
+    shutil.rmtree(work, ignore_errors=True)
+    shutil.copytree(SEED, work)
+    return work
 
 
 def gen(case, cmds, expect_rc=0):
-    work = WORK / case
-    shutil.rmtree(work, ignore_errors=True)
-    shutil.copytree(SEED, work)
+    # --- JSON 模式（隔离 work）---
+    work = fresh(case)
     outs = []
     rcs = []
     for args in cmds:
         r = run_py(args, work)
         rcs.append(r.returncode)
         out = r.stdout.decode("utf-8", errors="replace")
-        if r.returncode != expect_rc and not (expect_rc == 1 and r.returncode == 1):
+        if r.returncode != expect_rc:
             raise SystemExit(
                 f"[{case}] rc={r.returncode} (expect {expect_rc}) args={args} "
                 f"stdout={out} stderr={r.stderr.decode('utf-8', 'replace')}")
-        outs.append(json.loads(out))
+        # 多行输出（watch NDJSON）逐行收集；裸文本行（⚠️ 提示）记 __raw
+        for ln in out.splitlines():
+            if not ln.strip():
+                continue
+            try:
+                outs.append(json.loads(ln))
+            except json.JSONDecodeError:
+                outs.append({"__raw": ln})
     d = CASES / case
     d.mkdir(parents=True, exist_ok=True)
-    (d / "args.txt").write_text(
-        chr(10).join(" ".join(a) for a in cmds), encoding="utf-8")
+    (d / "args.txt").write_text(chr(10).join(" ".join(a) for a in cmds), encoding="utf-8")
     (d / "stdout.golden").write_text(canon(outs), encoding="utf-8")
     (d / "files.golden").write_text(canon(build_state(work)), encoding="utf-8")
-    print(f"[{case}] OK rcs={rcs} cmds={len(cmds)} "
-          f"stdout={len(canon(outs))}B files={len(canon(build_state(work)))}B")
+    # --- human 模式（独立 work/<case>_h，命令去 --json，文本拼接 + 时间戳归一）---
+    hw = fresh(case, "_h")
+    buf = ""
+    hrcs = []
+    for args in cmds:
+        ha = [x for x in args if x != "--json"]
+        r = run_py(ha, hw)
+        hrcs.append(r.returncode)
+        buf += r.stdout.decode("utf-8", errors="replace")
+        buf += r.stderr.decode("utf-8", errors="replace")
+    golden_h = norm_ts(buf)
+    (d / "stdout.human.golden").write_text(golden_h, encoding="utf-8")
+    print(f"[{case}] OK json(rcs={rcs}) human(rcs={hrcs}) "
+          f"goldens={len(canon(outs))}B/{len(golden_h)}B")
+
+
+READ_HUMAN = [
+    ("list", ["list"]),
+    ("journal", ["journal"]),
+    ("status", ["status", "--name", "smoke_sus_off"]),
+    ("report", ["report", "--name", "smoke"]),
+    ("curve", ["curve", "-c", "601138.SH,601398.SH", "-f", "day",
+               "-s", "20260101", "-e", "20260921", "--smooth", "5"]),
+]
+
+
+def gen_read_human():
+    """只读命令人读黄金（fixture data；曲线记账被只读锁拦截，双侧同语义）"""
+    for name, args in READ_HUMAN:
+        r = run_py(args, FX / "data")
+        if r.returncode != 0:
+            raise SystemExit(f"[human:{name}] rc={r.returncode} "
+                             f"stderr={r.stderr.decode('utf-8', 'replace')}")
+        text = r.stdout.decode("utf-8", errors="replace")
+        (FX / "expect" / f"{name}.human").write_text(norm_ts(text), encoding="utf-8")
+        print(f"[human:{name}] OK {len(text)}B")
 
 
 CHAIN = ["--name", "seed_eng", "--json"]
@@ -120,6 +175,9 @@ CASES_DEF = [
         ["replay", *CHAIN],
     ], 0),
     ("conflict", [["next", "--if-rev", "999", *CHAIN]], 1),
+    ("watch", [["watch", "--once", "--since-seq", "45",
+                "--json", "--cursor", "cw", "--timeout", "2"]], 0),
+    ("tui", [["tui", "--name", "seed_eng"]], 0),
 ]
 
 if __name__ == "__main__":
@@ -129,3 +187,5 @@ if __name__ == "__main__":
         if only and case not in only:
             continue
         gen(case, cmds, rc)
+    gen_read_human()
+    print("ALL DONE")

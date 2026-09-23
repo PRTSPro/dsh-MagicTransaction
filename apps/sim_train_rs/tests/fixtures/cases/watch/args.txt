@@ -1,0 +1,1 @@
+watch --once --since-seq 45 --json --cursor cw --timeout 2

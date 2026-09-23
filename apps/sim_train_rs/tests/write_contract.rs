@@ -16,6 +16,8 @@ fn norm(v: &mut Value) {
             for (k, val) in map.iter_mut() {
                 if TIME_KEYS.contains(&k.as_str()) {
                     *val = Value::String(String::new());
+                } else if k == "waited_s" {
+                    *val = json!(0.0);
                 } else {
                     norm(val);
                 }
@@ -101,8 +103,17 @@ fn run_case(case: &str) {
             "[{case}] empty stdout for {line:?} stderr: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let v: Value = serde_json::from_slice(&out.stdout).expect(&format!("stdout json: {line}"));
-        gots.push(v);
+        // 逐行解析（watch = NDJSON 多行；裸文本行记 __raw，与 gen 同规则）
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut any = false;
+        for ln in text.lines().filter(|l| !l.trim().is_empty()) {
+            match serde_json::from_str::<Value>(ln) {
+                Ok(v) => gots.push(v),
+                Err(_) => gots.push(json!({"__raw": ln})),
+            }
+            any = true;
+        }
+        assert!(any, "[{case}] empty stdout for {line:?}");
     }
 
     let exp_stdout: Value = serde_json::from_str(

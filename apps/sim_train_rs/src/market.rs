@@ -214,6 +214,51 @@ impl Market {
     }
 
     /// 对齐 next_bar：严格晚于 after（缺省则从 start 起）且不晚于 until 的下一根，全列
+    /// 已揭示窗口全列 K 线（asof 内、倒序取 limit 再翻正）—— tui recent_bars 用
+    pub fn bars_full(
+        &self,
+        code: &str,
+        freq: &str,
+        asof: &str,
+        start: &str,
+        limit: usize,
+    ) -> Result<Vec<serde_json::Value>, String> {
+        let (tab, tcol, is_date) = Self::freq_src(freq).map_err(|m| format!("bad_args: {m}"))?;
+        let sql = format!(
+            "SELECT ts_code, CAST({tcol} AS VARCHAR) AS time, open, high, low, close, vol, amount FROM {tab} WHERE ts_code = ? AND {tcol} <= ? AND {tcol} >= ? ORDER BY {tcol} DESC LIMIT ?"
+        );
+        let s_b = norm_param(asof, is_date)?;
+        let s_a = norm_param(start, is_date)?;
+        let conn = &self.conn;
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| format!("DbError: prepare {e}"))?;
+        let rows = stmt
+            .query_map(
+                [code, s_b.as_str(), s_a.as_str(), &limit.to_string()],
+                |r| {
+                    Ok(BarFull {
+                        ts_code: r.get(0)?,
+                        time: r.get(1)?,
+                        open: r.get(2)?,
+                        high: r.get(3)?,
+                        low: r.get(4)?,
+                        close: r.get(5)?,
+                        vol: r.get(6)?,
+                        amount: r.get(7)?,
+                    })
+                },
+            )
+            .map_err(|e| format!("DbError: bars_full {e}"))?;
+        let mut out: Vec<serde_json::Value> = Vec::new();
+        for row in rows {
+            let b = row.map_err(|e| format!("DbError: bars_full 行失败：{e}"))?;
+            out.push(b.to_json());
+        }
+        out.reverse(); // DESC + LIMIT -> 升序（对齐 [::-1]）
+        Ok(out)
+    }
+
     pub fn next_bar(
         &self,
         code: &str,

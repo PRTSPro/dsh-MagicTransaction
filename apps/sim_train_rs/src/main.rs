@@ -1,16 +1,8 @@
-//! sim_train 迁 Rust —— 批次 1 只读五命令 + 批次 2 首批写命令 rm/new。
-//! 分发照抄 md_tools build-biz 的手写 while 模式（零新依赖，不引 clap）。
-//!
-//! 退出码与记账对齐 cli.main + _journal_cli：
-//!   - argparse 等价用法错 -> 2（SystemExit(2) 在 try 外 -> **不记账**）
-//!   - SimError 全体 / not_found -> 1（记账 ok=false，summary = 错误消息）
-//!   - 兜底内部错误 -> 3 code "internal"（记账 summary = "内部错误"，Python 侧
-//!     带异常类型名 —— 跨语言类型名不同，fixture 不覆盖该路径）
-//!   - 成功 -> 记账 ok=true，summary = _summarize(last.data)，rev = data.status.rev
-//!   - _SKIP_JOURNAL = journal/serve/tui/ind/watch/status/list/report 不记账；
-//!     curve 是记账的（Python 侧不在 SKIP —— 2026-09-23 实测踩过 fixture 污染）。
-//!
-//! 批次 1 只读命令的 --if-rev 接受但不校验（check_rev 仅写命令用，随命令迁移）。
+//! sim_train 迁 Rust —— 12 命令：JSON 机器接口 + 人读视图双分支（批次 3）。
+//! 输出结构对齐 Python Output：业务执行 → data 恒 set_last（供记账）→
+//! as_json 打 envelope、人读打 text（color_enabled 决定上色；非 tty 自动无色）。
+//! 退出码：argparse 用法错 -> 2；SimError 族/not_found -> 1；兜底 -> 3（code=internal）。
+//! 记账对齐 _journal_cli：_SKIP_JOURNAL 跳过；exit 2 不记；LAST 缺失不记。
 #![allow(linker_messages)] // MSVC link.exe stdout noise
 mod curve;
 mod emit;
@@ -18,22 +10,26 @@ mod engine;
 mod journal;
 mod locking;
 mod market;
+mod render;
 mod rules;
 mod session;
 mod timefmt;
+mod tui;
+mod views;
+mod watch;
 
 use std::process::ExitCode;
 
 use serde_json::{Value, json};
 
-/// 命令失败载体（code 对齐 envelope.error.code，exit 对齐 cli.main 分支）
+use crate::render::{Palette, color_enabled, group_fixed};
+
 struct Fail {
     code: &'static str,
     msg: String,
     exit: u8,
 }
 
-/// argparse 等价用法错 -> 2（Python 侧 SystemExit 不进 try -> 不记账）
 fn usage(msg: impl Into<String>) -> Fail {
     Fail {
         code: "bad_args",
@@ -42,7 +38,6 @@ fn usage(msg: impl Into<String>) -> Fail {
     }
 }
 
-/// SimError 全体 -> 1（bad_args 业务分支 / no_session / conflict / not_found / error）
 fn biz(code: &'static str, msg: impl Into<String>) -> Fail {
     Fail {
         code,
@@ -51,7 +46,6 @@ fn biz(code: &'static str, msg: impl Into<String>) -> Fail {
     }
 }
 
-/// 兜底内部错误 -> 3（code = "internal"）
 fn internal(msg: impl Into<String>) -> Fail {
     Fail {
         code: "internal",
@@ -60,29 +54,25 @@ fn internal(msg: impl Into<String>) -> Fail {
     }
 }
 
-/// session/journal 写侧的 String 错误按前缀分流到对应 code（统一错误分派入口）：
-/// bad_args/not_found/conflict/error 前缀 -> SimError 族(1)；LockTimeout 保留类型名
-/// 前缀 -> internal(3)（对齐 Python 兜底 fail 的 f"{type}: {e}"）；"internal: " 去前缀。
 impl From<String> for Fail {
     fn from(msg: String) -> Fail {
-        if let Some(m) = msg.strip_prefix("bad_args: ") {
+        if msg.starts_with("OSError: NotFound") {
+            biz("not_found", msg)
+        } else if let Some(m) = msg.strip_prefix("bad_args: ") {
             biz("bad_args", m)
         } else if let Some(m) = msg.strip_prefix("not_found: ") {
             biz("not_found", m)
-        } else if msg.starts_with("OSError: NotFound") {
-            biz("not_found", msg)
         } else if let Some(m) = msg.strip_prefix("conflict: ") {
             biz("conflict", m)
-        } else if let Some(m) = msg.strip_prefix("error: ") {
-            biz("error", m)
         } else if let Some(m) = msg.strip_prefix("finished: ") {
             biz("finished", m)
         } else if let Some(m) = msg.strip_prefix("not_started: ") {
             biz("not_started", m)
         } else if let Some(m) = msg.strip_prefix("rejected: ") {
             biz("rejected", m)
+        } else if let Some(m) = msg.strip_prefix("error: ") {
+            biz("error", m)
         } else if msg.starts_with("ValueError: ") || msg.starts_with("TypeError: ") {
-            // Python 兜底：fail(cmd, "internal", f"{type}: {e}") —— 保留类型名前缀、exit 3
             internal(msg)
         } else if let Some(m) = msg.strip_prefix("internal: ") {
             internal(m)
@@ -97,21 +87,16 @@ type CmdResult = Result<(), Fail>;
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.is_empty() {
-        let as_json = false;
-        print_fail(
-            "",
-            &Fail {
-                code: "bad_args",
-                msg: "缺少命令".into(),
-                exit: 2,
-            },
-            as_json,
-        );
+        let f = Fail {
+            code: "bad_args",
+            msg: "缺少命令".into(),
+            exit: 2,
+        };
+        print_fail("", &f, false);
         return ExitCode::from(2);
     }
     let cmd = argv[0].clone();
     let rest = &argv[1..];
-    // 对齐 argparse：顶层或子命令处的 --json 都算（失败出口按此分流 stdout/stderr）
     let as_json = rest.iter().any(|a| a == "--json");
 
     let res: CmdResult = match cmd.as_str() {
@@ -120,19 +105,20 @@ fn main() -> ExitCode {
         "status" => cmd_status(rest),
         "report" => cmd_report(rest),
         "curve" => cmd_curve(rest),
+        "rm" => cmd_rm(rest),
+        "new" => cmd_new(rest),
         "next" => cmd_next(rest),
         "buy" => cmd_buy(rest),
         "sell" => cmd_sell(rest),
         "finish" => cmd_finish(rest),
         "replay" => cmd_replay(rest),
-        "rm" => cmd_rm(rest),
-        "new" => cmd_new(rest),
+        "watch" => watch::cmd(rest),
+        "tui" => tui::cmd(rest),
         other => Err(usage(format!(
-            "未知命令：{other}（迁移中，已实现：list journal status report curve rm new）"
+            "未知命令：{other}（已实现：list journal status report curve rm new next buy sell finish replay watch）"
         ))),
     };
 
-    // 输出失败出口（对齐：fail 先打印，记账在后）
     let exit = match &res {
         Ok(()) => 0u8,
         Err(f) => {
@@ -140,7 +126,7 @@ fn main() -> ExitCode {
             f.exit
         }
     };
-    record_cli(&cmd, &res, exit);
+    record_cli(&cmd, &res);
     ExitCode::from(exit)
 }
 
@@ -152,9 +138,17 @@ fn print_fail(cmd: &str, f: &Fail, as_json: bool) {
     }
 }
 
-/// 对齐 _journal_cli：cmd 不在 SKIP 且非 argparse 失败(exit 2) 才记；
-/// LAST 缺失（人读占位分支未走 emit）时跳过 —— 人读视图迁移时随 views 一并收口。
-fn record_cli(cmd: &str, res: &CmdResult, _exit: u8) {
+/// 统一出口：data 恒入 LAST（记账），按 as_json 分流打印
+fn out(cmd: &str, data: &Value, text: &str, as_json: bool) {
+    let envelope = emit::ok(cmd, data); // 内部 set_last
+    if as_json {
+        println!("{envelope}");
+    } else {
+        println!("{text}");
+    }
+}
+
+fn record_cli(cmd: &str, res: &CmdResult) {
     const SKIP: &[&str] = &[
         "journal", "serve", "tui", "ind", "watch", "status", "list", "report",
     ];
@@ -171,47 +165,30 @@ fn record_cli(cmd: &str, res: &CmdResult, _exit: u8) {
     match res {
         Ok(()) => {
             let Some((command, data)) = emit::take_last() else {
-                return; // 人读占位分支：未走 emit，无数据可记（见文件头）
+                return;
             };
             let summary = journal::summarize_of(&command, &data);
             let rev = data
                 .get("status")
                 .and_then(|s| s.get("rev"))
                 .and_then(Value::as_i64);
-            let _ = journal::record(&name, &cmdline, true, &summary, rev);
+            let _ = journal::record(&name, &cmdline, true, &summary, rev, "cli");
         }
         Err(f) => {
             let _ = emit::take_last();
             if f.exit == 3 {
-                // Python: summary = f"内部错误 {type(e).__name__}"（类型名跨语言不同）
-                let _ = journal::record(&name, &cmdline, false, "内部错误", None);
+                let _ = journal::record(&name, &cmdline, false, "内部错误", None, "cli");
             } else {
-                let _ = journal::record(&name, &cmdline, false, &f.msg, None);
+                let _ = journal::record(&name, &cmdline, false, &f.msg, None, "cli");
             }
         }
     }
 }
 
-fn human_hint(cmd: &str) -> CmdResult {
-    println!("{cmd} 人读视图迁移中（Python 版为正主）；机器接口：sim_train {cmd} --json");
-    Ok(())
+fn pal_of(no_color: bool) -> Palette {
+    Palette::new(color_enabled(no_color))
 }
 
-/// 读会话文件的统一错误分派：NotFound -> not_found(1)；其余 -> internal(3)
-fn open_or_fail(cmd: &str, name: &str) -> Result<Value, Fail> {
-    match session::open_file(name) {
-        Ok(f) => Ok(f),
-        Err(e) => {
-            if e.starts_with("OSError: NotFound") {
-                Err(biz("not_found", format!("{cmd}: {e}")))
-            } else {
-                Err(internal(e))
-            }
-        }
-    }
-}
-
-/// pick：name 缺省取当前会话；皆无 -> no_session（对齐 cli.py pick + NoSessionError）
 fn pick_target(name: Option<&str>) -> Result<String, Fail> {
     let target = name
         .filter(|s| !s.is_empty())
@@ -220,36 +197,55 @@ fn pick_target(name: Option<&str>) -> Result<String, Fail> {
     target.ok_or_else(|| biz("no_session", "没有当前会话：先 new，或用 --name 指定"))
 }
 
-/// sim_train list [--json]
+fn open_or_fail(_cmd: &str, name: &str) -> Result<Value, Fail> {
+    match session::open_file(name) {
+        Ok(f) => Ok(f),
+        Err(e) => {
+            if e.starts_with("OSError: NotFound") || e.starts_with("not_found: ") {
+                let m = e
+                    .strip_prefix("not_found: ")
+                    .map(|x| x.to_string())
+                    .unwrap_or(e);
+                Err(biz("not_found", m))
+            } else {
+                Err(internal(e))
+            }
+        }
+    }
+}
+
 fn cmd_list(rest: &[String]) -> CmdResult {
-    let mut as_json = false;
+    let (mut as_json, mut no_color) = (false, false);
     for a in rest {
         match a.as_str() {
             "--json" => as_json = true,
-            "--no-color" | "--if-rev" => {}
+            "--no-color" => no_color = true,
+            "--if-rev" => {}
             s if s.starts_with("--") => return Err(usage(format!("未知参数：{s}"))),
             s => return Err(usage(format!("list 不接受位置参数：{s}"))),
         }
     }
-    if !as_json {
-        return human_hint("list");
-    }
     let cur = session::current_name();
     let mkt = market::Market::open().map_err(internal)?;
     let names = session::list_names();
-    let items: Vec<_> = names
+    let items: Vec<Value> = names
         .iter()
         .map(|n| session::list_item(n, cur.as_deref(), &mkt))
         .collect();
+    let pal = pal_of(no_color);
+    let text = if items.is_empty() {
+        "（暂无会话）".to_string()
+    } else {
+        views::sessions_view(&items, cur.as_deref(), &pal)
+    };
     let data = json!({"sessions": items, "current": cur});
-    println!("{}", emit::ok("list", &data));
+    out("list", &data, &text, as_json);
     Ok(())
 }
 
-/// sim_train journal [--json] [--since S] [--limit N] [--session S]
-///                     [--since-seq N] [--actor A] [--source SRC]
 fn cmd_journal(rest: &[String]) -> CmdResult {
     let mut as_json = false;
+    let mut no_color = false;
     let mut since: Option<String> = None;
     let mut limit: i64 = 50;
     let mut sess: Option<String> = None;
@@ -266,7 +262,7 @@ fn cmd_journal(rest: &[String]) -> CmdResult {
         let mut missing = false;
         match a.as_str() {
             "--json" => as_json = true,
-            "--no-color" => {}
+            "--no-color" => no_color = true,
             "--if-rev" => {
                 i += 1;
             }
@@ -296,7 +292,6 @@ fn cmd_journal(rest: &[String]) -> CmdResult {
             "--since-seq" => match take(&mut i) {
                 Some(v) => match v.parse::<i64>() {
                     Ok(n) => since_seq = Some(n),
-                    // Python type=str -> read() 内 int() ValueError -> 兜底 exit 3
                     Err(_) => return Err(internal(format!("ValueError: since-seq 须为整数：{v}"))),
                 },
                 None => missing = true,
@@ -308,9 +303,6 @@ fn cmd_journal(rest: &[String]) -> CmdResult {
             return Err(usage(format!("{a} 缺少值")));
         }
         i += 1;
-    }
-    if !as_json {
-        return human_hint("journal");
     }
     let since = since.filter(|s| !s.is_empty());
     let sess = sess.filter(|s| !s.is_empty());
@@ -325,22 +317,86 @@ fn cmd_journal(rest: &[String]) -> CmdResult {
         source.as_deref(),
     )
     .map_err(internal)?;
+    let pal = pal_of(no_color);
+    let path = journal::path_str();
+    let text = if entries.is_empty() {
+        "（台账为空）".to_string()
+    } else {
+        let mut rows: Vec<Vec<String>> = Vec::new();
+        for e in &entries {
+            let seq = e
+                .get("seq")
+                .map(Value::to_string)
+                .unwrap_or_else(|| "-".into());
+            let ts = e.get("ts").and_then(Value::as_str).unwrap_or("");
+            let tshort: String = ts.chars().skip(11).collect();
+            let actor_cn = if e.get("actor").and_then(Value::as_str) == Some("agent") {
+                "Agent"
+            } else {
+                "使用者"
+            };
+            let src = e.get("source").and_then(Value::as_str).unwrap_or("");
+            let sn = e.get("session").and_then(Value::as_str).unwrap_or("");
+            let c = e.get("cmd").and_then(Value::as_str).unwrap_or("");
+            let rev = match e.get("rev") {
+                None | Some(Value::Null) => "-".to_string(),
+                Some(v) => format!("rev{v}"),
+            };
+            let ok = if e.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+                "OK"
+            } else {
+                "FAIL"
+            };
+            let summary = e.get("summary").and_then(Value::as_str).unwrap_or("");
+            let summ: String = summary.chars().take(40).collect();
+            rows.push(vec![
+                seq,
+                tshort,
+                actor_cn.to_string(),
+                src.to_string(),
+                sn.to_string(),
+                c.to_string(),
+                rev,
+                ok.to_string(),
+                summ,
+            ]);
+        }
+        let table = render::table(
+            &[
+                "seq",
+                "时间",
+                "操作者",
+                "通道",
+                "会话",
+                "命令",
+                "版本",
+                "结果",
+                "摘要",
+            ],
+            &rows,
+            &[
+                "right", "left", "left", "left", "left", "left", "right", "left", "left",
+            ],
+            None,
+            None,
+        );
+        format!("{}{}{}", pal.bold(&format!("操作台账 {path}")), "\n", table)
+    };
     let count = entries.len();
-    let data = json!({"entries": entries, "path": journal::path_str(), "count": count});
-    println!("{}", emit::ok("journal", &data));
+    let data = json!({"entries": entries, "path": path, "count": count});
+    out("journal", &data, &text, as_json);
     Ok(())
 }
 
-/// sim_train status [--json] [--name N]
 fn cmd_status(rest: &[String]) -> CmdResult {
-    let mut as_json = false;
+    let (mut as_json, mut no_color) = (false, false);
     let mut name: Option<String> = None;
     let mut i = 0;
     while i < rest.len() {
         let mut missing = false;
         match rest[i].as_str() {
             "--json" => as_json = true,
-            "--no-color" => {}
+            "--no-color" => no_color = true,
             "--if-rev" => {
                 i += 1;
             }
@@ -359,30 +415,33 @@ fn cmd_status(rest: &[String]) -> CmdResult {
         }
         i += 1;
     }
-    if !as_json {
-        return human_hint("status");
-    }
     let target = pick_target(name.as_deref())?;
     let file = open_or_fail("status", &target)?;
     let mkt = market::Market::open().map_err(internal)?;
     let st = session::status_of(&target, &file, &mkt).map_err(internal)?;
     let config = session::config_of(&file).unwrap_or(Value::Null);
     let trades = session::trades_of(&file).unwrap_or_default();
+    let pal = pal_of(no_color);
+    let cfg_ref = if config.is_null() {
+        None
+    } else {
+        Some(&config)
+    };
+    let text = views::status_view(&st, cfg_ref, &pal);
     let data = json!({"status": st, "config": config, "trades": trades});
-    println!("{}", emit::ok("status", &data));
+    out("status", &data, &text, as_json);
     Ok(())
 }
 
-/// sim_train report [--json] [--name N] [--out PATH]
 fn cmd_report(rest: &[String]) -> CmdResult {
-    let mut as_json = false;
+    let (mut as_json, mut no_color) = (false, false);
     let mut name: Option<String> = None;
     let mut i = 0;
     while i < rest.len() {
         let mut missing = false;
         match rest[i].as_str() {
             "--json" => as_json = true,
-            "--no-color" => {}
+            "--no-color" => no_color = true,
             "--if-rev" => {
                 i += 1;
             }
@@ -404,32 +463,47 @@ fn cmd_report(rest: &[String]) -> CmdResult {
         }
         i += 1;
     }
-    if !as_json {
-        return human_hint("report");
-    }
     let target = pick_target(name.as_deref())?;
     let file = open_or_fail("report", &target)?;
     let mkt = market::Market::open().map_err(internal)?;
     let rows = session::report_rows_of(&target, &file, &mkt).map_err(internal)?;
-    // 对齐 cmd_report：空行集无 exported 键，非空才有（值 null）
+    let config = session::config_of(&file).unwrap_or(Value::Null);
+    let code = config
+        .get("code")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let code_name = mkt.info(&code).0.unwrap_or_default();
+    let pal = pal_of(no_color);
+    let cfg_ref = if config.is_null() {
+        None
+    } else {
+        Some(&config)
+    };
+    let text = if rows.is_empty() {
+        "尚无记录：先 next 推进、finish 结算，再来看对比".to_string()
+    } else {
+        views::report_view(&rows, Some(&target), cfg_ref, &pal, &code_name)
+    };
     let data = if rows.is_empty() {
         json!({"session": target, "rows": rows})
     } else {
         json!({"session": target, "rows": rows, "exported": Value::Null})
     };
-    println!("{}", emit::ok("report", &data));
+    out("report", &data, &text, as_json);
     Ok(())
 }
-
-/// sim_train curve -c CODES [-f FREQ] [-s START] [-e END]
-///                  [--height N] [--width N] [--stacked] [--style S] [--smooth N]
 fn cmd_curve(rest: &[String]) -> CmdResult {
-    let mut as_json = false;
+    let (mut as_json, mut no_color) = (false, false);
     let mut codes: Option<String> = None;
     let mut freq = String::from("day");
     let mut start = String::new();
     let mut end = String::new();
     let mut smooth: i64 = 5;
+    let mut height: usize = 16;
+    let mut width_arg: usize = 0;
+    let mut stacked = false;
+    let mut style = String::from("braille");
     let mut i = 0;
     while i < rest.len() {
         let mut missing = false;
@@ -440,11 +514,11 @@ fn cmd_curve(rest: &[String]) -> CmdResult {
         };
         match a.as_str() {
             "--json" => as_json = true,
-            "--no-color" => {}
+            "--no-color" => no_color = true,
             "--if-rev" => {
                 i += 1;
             }
-            "--stacked" => {}
+            "--stacked" => stacked = true,
             "-c" | "--codes" => match take(&mut i) {
                 Some(v) => codes = Some(v),
                 None => missing = true,
@@ -473,12 +547,18 @@ fn cmd_curve(rest: &[String]) -> CmdResult {
                 },
                 None => missing = true,
             },
-            "--height" | "--width" => match take(&mut i) {
-                Some(v) => {
-                    if v.parse::<i64>().is_err() {
-                        return Err(usage(format!("{a} 须为整数：{v}")));
-                    }
-                }
+            "--height" => match take(&mut i) {
+                Some(v) => match v.parse::<usize>() {
+                    Ok(n) => height = n,
+                    Err(_) => return Err(usage(format!("--height 须为整数：{v}"))),
+                },
+                None => missing = true,
+            },
+            "--width" => match take(&mut i) {
+                Some(v) => match v.parse::<usize>() {
+                    Ok(n) => width_arg = n,
+                    Err(_) => return Err(usage(format!("--width 须为整数：{v}"))),
+                },
                 None => missing = true,
             },
             "--style" => match take(&mut i) {
@@ -486,6 +566,7 @@ fn cmd_curve(rest: &[String]) -> CmdResult {
                     if !["braille", "line", "quarter"].contains(&v.as_str()) {
                         return Err(usage(format!("--style 无效：{v}（braille/line/quarter）")));
                     }
+                    style = v;
                 }
                 None => missing = true,
             },
@@ -499,13 +580,9 @@ fn cmd_curve(rest: &[String]) -> CmdResult {
         }
         i += 1;
     }
-    if !as_json {
-        return human_hint("curve");
-    }
     let Some(codes_raw) = codes else {
         return Err(usage("the following arguments are required: -c/--codes"));
     };
-    // curve 是记账命令（不在 _SKIP_JOURNAL）；_cmdline keys 无 codes -> 只填 freq/start/end
     journal::set_fields(journal::Fields {
         freq: freq.clone(),
         start: start.clone(),
@@ -524,13 +601,161 @@ fn cmd_curve(rest: &[String]) -> CmdResult {
                 internal(msg)
             }
         })?;
+    let pal = pal_of(no_color);
+    let range = meta
+        .get("range")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let d0 = range
+        .first()
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let d1 = range
+        .get(1)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let freq_cn = views::freq_cn(&freq);
+    let mut title = format!("净值曲线对比 · {freq_cn}   {d0} ~ {d1}   起点=1.000");
+    if smooth > 1 {
+        title.push_str(&format!("   {smooth} 点均线"));
+    }
+    let width = if width_arg > 0 {
+        width_arg
+    } else {
+        render::auto_width(72, 12, 40, 200)
+    };
+    // 人读路把 points 对象转为 [time, nav]（对齐 Python curve.py 的 zip 产出）
+    let read_series: Vec<Value> = series
+        .iter()
+        .map(|s| {
+            let mut t = s.clone();
+            if let Some(o) = t.as_object_mut()
+                && let Some(pts) = o.get("points").and_then(Value::as_array)
+            {
+                let arr: Vec<Value> = pts
+                    .iter()
+                    .map(|p| {
+                        let time = p.get("time").cloned().unwrap_or(Value::Null);
+                        let nav = p.get("nav").cloned().unwrap_or(Value::Null);
+                        json!([time, nav])
+                    })
+                    .collect();
+                o.insert("points".into(), Value::Array(arr));
+            }
+            t
+        })
+        .collect();
+    let mut text = views::curve_view(
+        &read_series,
+        &pal,
+        height,
+        width,
+        &title,
+        1.0,
+        stacked,
+        &style,
+    );
+    if series.len() > 1 {
+        let headers = [
+            "",
+            "代码",
+            "简称",
+            "起价",
+            "终价",
+            "期间收益",
+            "最大回撤",
+            "净值高",
+            "净值低",
+        ];
+        let aligns = [
+            "left", "left", "left", "right", "right", "right", "right", "right", "right",
+        ];
+        let rows: Vec<Vec<String>> = series
+            .iter()
+            .map(|s| {
+                let name = s.get("name").and_then(Value::as_str).unwrap_or("");
+                vec![
+                    s.get("mark")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    s.get("code")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    if name.is_empty() {
+                        "-".to_string()
+                    } else {
+                        name.to_string()
+                    },
+                    group_fixed(
+                        s.get("base_price").and_then(Value::as_f64).unwrap_or(0.0),
+                        2,
+                    ),
+                    group_fixed(
+                        s.get("last_price").and_then(Value::as_f64).unwrap_or(0.0),
+                        2,
+                    ),
+                    render::fmt_pct(s.get("total_return").and_then(Value::as_f64), 2, true),
+                    render::fmt_pct(s.get("max_drawdown").and_then(Value::as_f64), 2, false),
+                    format!(
+                        "{:.3}",
+                        s.get("high").and_then(Value::as_f64).unwrap_or(0.0)
+                    ),
+                    format!("{:.3}", s.get("low").and_then(Value::as_f64).unwrap_or(0.0)),
+                ]
+            })
+            .collect();
+        text.push('\n');
+        text.push_str(&render::table(&headers, &rows, &aligns, None, None));
+        text.push_str(&format!(
+            "{}  口径：起价/终价 = 后复权收盘价（元）；净值 = 终价 ÷ 起价（起点 1.000）；净值高/低 = 区间内净值极值",
+            "\n"
+        ));
+        let lead = &series[0];
+        let lead_ret = lead
+            .get("total_return")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let lead_code = lead.get("code").and_then(Value::as_str).unwrap_or("");
+        for s in series.iter().skip(1) {
+            let other = s.get("code").and_then(Value::as_str).unwrap_or("");
+            let r = s.get("total_return").and_then(Value::as_f64).unwrap_or(0.0);
+            let diff = lead_ret - r;
+            let (who, whom) = if diff >= 0.0 {
+                (lead_code, other)
+            } else {
+                (other, lead_code)
+            };
+            text.push_str(&format!(
+                "{}  相对强弱：{} 领先 {} {}",
+                "\n",
+                who,
+                whom,
+                render::fmt_pct(Some(diff.abs()), 2, false)
+            ));
+        }
+    }
+    let trimmed: Vec<Value> = series
+        .iter()
+        .map(|s| {
+            let mut t = s.clone();
+            if let Some(o) = t.as_object_mut() {
+                o.remove("mark");
+                o.remove("color");
+            }
+            t
+        })
+        .collect();
     let mut data = meta;
-    data["series"] = Value::Array(series);
-    println!("{}", emit::ok("curve", &data));
+    data["series"] = Value::Array(trimmed);
+    out("curve", &data, &text, as_json);
     Ok(())
 }
 
-/// sim_train rm [name] [-y/--yes] [--json]
 fn cmd_rm(rest: &[String]) -> CmdResult {
     let mut as_json = false;
     let mut yes = false;
@@ -538,10 +763,12 @@ fn cmd_rm(rest: &[String]) -> CmdResult {
     for a in rest {
         match a.as_str() {
             "--json" => as_json = true,
-            "--no-color" | "--if-rev" => {}
+            "--no-color" => {}
+            "--if-rev" => {}
             "-y" | "--yes" => yes = true,
-            s if s.starts_with("--") => return Err(usage(format!("未知参数：{s}"))),
-            s if s.starts_with('-') => return Err(usage(format!("未知参数：{s}"))),
+            s if s.starts_with("--") || s.starts_with('-') => {
+                return Err(usage(format!("未知参数：{s}")));
+            }
             s => {
                 if name.is_some() {
                     return Err(usage(format!("rm 不接受多个位置参数：{s}")));
@@ -549,9 +776,6 @@ fn cmd_rm(rest: &[String]) -> CmdResult {
                 name = Some(s.to_string());
             }
         }
-    }
-    if !as_json {
-        return human_hint("rm");
     }
     let target = name
         .clone()
@@ -565,18 +789,17 @@ fn cmd_rm(rest: &[String]) -> CmdResult {
         ..Default::default()
     });
     if !yes {
-        // Python 在 tty 下交互确认；非 tty -> BadArgsError（1）。Rust 不实现交互：无 -y 一律拒
         return Err(biz("bad_args", "非交互环境请加 -y/--yes 确认"));
     }
     let removed = session::delete_session(&target)?;
+    let text = format!("已删除 {removed}");
     let data = json!({"name": target, "removed": removed});
-    println!("{}", emit::ok("rm", &data));
+    out("rm", &data, &text, as_json);
     Ok(())
 }
 
-/// sim_train new -c CODE -f FREQ -s START -e END [-k CAPITAL] [--name N] ...
 fn cmd_new(rest: &[String]) -> CmdResult {
-    let mut as_json = false;
+    let (mut as_json, mut no_color) = (false, false);
     let mut code: Option<String> = None;
     let mut freq = String::from("day");
     let mut start: Option<String> = None;
@@ -599,7 +822,8 @@ fn cmd_new(rest: &[String]) -> CmdResult {
         };
         match a.as_str() {
             "--json" => as_json = true,
-            "--no-color" | "--if-rev" => {
+            "--no-color" => no_color = true,
+            "--if-rev" => {
                 i += 1;
             }
             "-c" | "--code" => match take(&mut i) {
@@ -671,15 +895,11 @@ fn cmd_new(rest: &[String]) -> CmdResult {
         }
         i += 1;
     }
-    if !as_json {
-        return human_hint("new");
-    }
     let (Some(code), Some(start_raw), Some(end_raw)) = (code, start, end) else {
         return Err(usage(
             "the following arguments are required: -c/--code, -s/--start, -e/--end",
         ));
     };
-    // _cmdline 记 argparse 原始值（start/end 未归一）
     journal::set_fields(journal::Fields {
         name: name.clone().unwrap_or_default(),
         code: code.clone(),
@@ -710,37 +930,67 @@ fn cmd_new(rest: &[String]) -> CmdResult {
     let mkt = market::Market::open().map_err(internal)?;
     let file = session::open_file(&sname).map_err(internal)?;
     let st = session::status_of(&sname, &file, &mkt).map_err(internal)?;
-    // 首根 1 手资金预警（对齐 cmd_new 121-129）
     let mut warnings: Vec<String> = Vec::new();
-    let first = mkt
+    let bars = mkt
         .bars(&code, &freq, &cfg.end, &cfg.start)
-        .map_err(internal)?
-        .into_iter()
-        .find(|(_, c)| c.is_some() && c.unwrap_or(0.0) != 0.0);
-    if let Some((_, Some(close))) = first {
+        .map_err(internal)?;
+    if let Some((_, Some(close))) = bars.into_iter().next() {
         let lot = cfg.fees.lot;
         let need = close * (1.0 + cfg.fees.slippage_bp / 10000.0) * lot as f64;
         if cfg.capital < need {
             warnings.push(format!(
-                "资金 {:.0} 不足 1 手（首根收盘约 {:.2}，1 手约需 {:.0}）：买入会失败，建议提高 -k",
-                cfg.capital, close, need
+                "资金 {} 不足 1 手（首根收盘约 {:.2}，1 手约需 {}）：买入会失败，建议提高 -k",
+                group_fixed(cfg.capital, 0),
+                close,
+                group_fixed(need, 0)
             ));
         }
     }
     let config = cfg.to_value();
+    let pal = pal_of(no_color);
+    let cons_zero = if cfg.rules.zero_vol {
+        "停牌不可成交"
+    } else {
+        "停牌可成交（约束已关闭）"
+    };
+    let cons_limit = if cfg.rules.limit {
+        format!(
+            "涨跌停不可成交(tol {})",
+            render::fmt_pct(Some(cfg.rules.limit_tol), 2, false)
+        )
+    } else {
+        "涨跌停不限制（约束已关闭）".to_string()
+    };
+    let mut text_lines = vec![
+        pal.bold(&format!("已创建会话 {sname}")),
+        format!(
+            "  {}  {}  {}~{}   资金 {}   佣金 {:.5} / 滑点 {}bp",
+            cfg.code,
+            cfg.freq,
+            cfg.start,
+            cfg.end,
+            group_fixed(cfg.capital, 0),
+            commission,
+            render::fmt_py_float(slippage)
+        ),
+        format!("  约束：{cons_zero} / {cons_limit}"),
+    ];
+    for w in &warnings {
+        text_lines.push(pal.yellow(&format!("  ⚠ {w}")));
+    }
+    text_lines.push(views::status_view(&st, Some(&config), &pal));
+    let text = text_lines.join("\n");
     let data = json!({
         "session": sname,
         "config": config,
         "status": st,
         "warnings": warnings,
     });
-    println!("{}", emit::ok("new", &data));
+    out("new", &data, &text, as_json);
     Ok(())
 }
-
-/// sim_train next [-n K] [--name N] [--if-rev R] [--json]
 fn cmd_next(rest: &[String]) -> CmdResult {
-    let mut as_json = false;
+    let (mut as_json, mut no_color) = (false, false);
     let mut name: Option<String> = None;
     let mut expect_rev: Option<String> = None;
     let mut n: i64 = 1;
@@ -754,7 +1004,7 @@ fn cmd_next(rest: &[String]) -> CmdResult {
         };
         match a.as_str() {
             "--json" => as_json = true,
-            "--no-color" => {}
+            "--no-color" => no_color = true,
             "--if-rev" => match take(&mut i) {
                 Some(v) => expect_rev = Some(v),
                 None => missing = true,
@@ -780,9 +1030,6 @@ fn cmd_next(rest: &[String]) -> CmdResult {
         }
         i += 1;
     }
-    if !as_json {
-        return human_hint("next");
-    }
     journal::set_fields(journal::Fields {
         name: name.clone().unwrap_or_default(),
         n: Some(n),
@@ -793,14 +1040,29 @@ fn cmd_next(rest: &[String]) -> CmdResult {
     let mkt = market::Market::open().map_err(internal)?;
     let bars = eng.next(n, &mkt).map_err(Fail::from)?;
     let st = eng.status(&mkt).map_err(Fail::from)?;
+    let config = eng.config.clone();
+    let pal = pal_of(no_color);
+    let text = if bars.is_empty() {
+        format!(
+            "{}\n{}",
+            pal.yellow("已到区间末尾，没有新 K 线（可 finish 结算）"),
+            views::status_view(&st, Some(&config), &pal)
+        )
+    } else {
+        let flags_fn = |b: &Value| eng.flags_for(b, &mkt);
+        format!(
+            "{}\n{}",
+            views::bars_view(&bars, Some(&flags_fn), &pal, 5, "K 线（已揭示）"),
+            views::status_view(&st, Some(&config), &pal)
+        )
+    };
     let data = json!({"bars": bars, "status": st});
-    println!("{}", emit::ok("next", &data));
+    out("next", &data, &text, as_json);
     Ok(())
 }
 
-/// sim_train buy [qty] [--amount A] [--note S] [--name N] [--if-rev R] [--json]
 fn cmd_buy(rest: &[String]) -> CmdResult {
-    let mut as_json = false;
+    let (mut as_json, mut no_color) = (false, false);
     let mut name: Option<String> = None;
     let mut expect_rev: Option<String> = None;
     let mut qty: Option<i64> = None;
@@ -816,7 +1078,7 @@ fn cmd_buy(rest: &[String]) -> CmdResult {
         };
         match a.as_str() {
             "--json" => as_json = true,
-            "--no-color" => {}
+            "--no-color" => no_color = true,
             "--if-rev" => match take(&mut i) {
                 Some(v) => expect_rev = Some(v),
                 None => missing = true,
@@ -854,9 +1116,6 @@ fn cmd_buy(rest: &[String]) -> CmdResult {
         }
         i += 1;
     }
-    if !as_json {
-        return human_hint("buy");
-    }
     journal::set_fields(journal::Fields {
         name: name.clone().unwrap_or_default(),
         qty,
@@ -866,7 +1125,6 @@ fn cmd_buy(rest: &[String]) -> CmdResult {
     let target = pick_target(name.as_deref())?;
     let mut eng = engine::Engine::load(&target, expect_rev.as_deref()).map_err(Fail::from)?;
     let mkt = market::Market::open().map_err(internal)?;
-    // 对齐 cmd_buy：amount 真值优先，其次 qty 真值，否则 bad_args
     let tr = if let Some(am) = amount.filter(|x| *x > 0.0) {
         eng.buy_amount(am, &note, &mkt).map_err(Fail::from)?
     } else if let Some(q) = qty.filter(|q| *q != 0) {
@@ -875,14 +1133,25 @@ fn cmd_buy(rest: &[String]) -> CmdResult {
         return Err(biz("bad_args", "买入需给 qty 或 --amount"));
     };
     let st = eng.status(&mkt).map_err(Fail::from)?;
+    let config = eng.config.clone();
+    let pal = pal_of(no_color);
+    let qty_s = group_fixed(tr.get("qty").and_then(Value::as_f64).unwrap_or(0.0), 0);
+    let price = tr.get("price").and_then(Value::as_f64).unwrap_or(0.0);
+    let fee = tr.get("fee").and_then(Value::as_f64).unwrap_or(0.0);
+    let time = tr.get("time").and_then(Value::as_str).unwrap_or("");
+    let text = format!(
+        "{}   费用 {}   于 {time}\n{}",
+        pal.red(&format!("买入 {qty_s} 股 @ {}", group_fixed(price, 4))),
+        group_fixed(fee, 2),
+        views::status_view(&st, Some(&config), &pal)
+    );
     let data = json!({"trade": tr, "status": st});
-    println!("{}", emit::ok("buy", &data));
+    out("buy", &data, &text, as_json);
     Ok(())
 }
 
-/// sim_train sell QTY [--note S] [--name N] [--if-rev R] [--json]
 fn cmd_sell(rest: &[String]) -> CmdResult {
-    let mut as_json = false;
+    let (mut as_json, mut no_color) = (false, false);
     let mut name: Option<String> = None;
     let mut expect_rev: Option<String> = None;
     let mut qty: Option<i64> = None;
@@ -897,7 +1166,7 @@ fn cmd_sell(rest: &[String]) -> CmdResult {
         };
         match a.as_str() {
             "--json" => as_json = true,
-            "--no-color" => {}
+            "--no-color" => no_color = true,
             "--if-rev" => match take(&mut i) {
                 Some(v) => expect_rev = Some(v),
                 None => missing = true,
@@ -928,11 +1197,7 @@ fn cmd_sell(rest: &[String]) -> CmdResult {
         }
         i += 1;
     }
-    if !as_json {
-        return human_hint("sell");
-    }
     let Some(q) = qty else {
-        // argparse required positional -> exit 2
         return Err(usage("the following arguments are required: qty"));
     };
     journal::set_fields(journal::Fields {
@@ -945,14 +1210,32 @@ fn cmd_sell(rest: &[String]) -> CmdResult {
     let mkt = market::Market::open().map_err(internal)?;
     let tr = eng.sell(q, &note, &mkt).map_err(Fail::from)?;
     let st = eng.status(&mkt).map_err(Fail::from)?;
+    let config = eng.config.clone();
+    let pal = pal_of(no_color);
+    let qty_s = group_fixed(tr.get("qty").and_then(Value::as_f64).unwrap_or(0.0), 0);
+    let price = tr.get("price").and_then(Value::as_f64).unwrap_or(0.0);
+    let fee = tr.get("fee").and_then(Value::as_f64).unwrap_or(0.0);
+    let pnl = tr.get("pnl").and_then(Value::as_f64).unwrap_or(0.0);
+    let time = tr.get("time").and_then(Value::as_str).unwrap_or("");
+    let pnl_txt = format!(
+        "{}{}",
+        if pnl >= 0.0 { "+" } else { "" },
+        group_fixed(pnl, 2)
+    );
+    let text = format!(
+        "{}   费用 {}   本笔盈亏 {}   于 {time}\n{}",
+        pal.green(&format!("卖出 {qty_s} 股 @ {}", group_fixed(price, 4))),
+        group_fixed(fee, 2),
+        pnl_txt,
+        views::status_view(&st, Some(&config), &pal)
+    );
     let data = json!({"trade": tr, "status": st});
-    println!("{}", emit::ok("sell", &data));
+    out("sell", &data, &text, as_json);
     Ok(())
 }
 
-/// sim_train finish [--name N] [--if-rev R] [--json]
 fn cmd_finish(rest: &[String]) -> CmdResult {
-    let mut as_json = false;
+    let (mut as_json, mut no_color) = (false, false);
     let mut name: Option<String> = None;
     let mut expect_rev: Option<String> = None;
     let mut i = 0;
@@ -965,7 +1248,7 @@ fn cmd_finish(rest: &[String]) -> CmdResult {
         };
         match a.as_str() {
             "--json" => as_json = true,
-            "--no-color" => {}
+            "--no-color" => no_color = true,
             "--if-rev" => match take(&mut i) {
                 Some(v) => expect_rev = Some(v),
                 None => missing = true,
@@ -984,9 +1267,6 @@ fn cmd_finish(rest: &[String]) -> CmdResult {
         }
         i += 1;
     }
-    if !as_json {
-        return human_hint("finish");
-    }
     journal::set_fields(journal::Fields {
         name: name.clone().unwrap_or_default(),
         ..Default::default()
@@ -996,14 +1276,15 @@ fn cmd_finish(rest: &[String]) -> CmdResult {
     let mkt = market::Market::open().map_err(internal)?;
     let result = eng.finish().map_err(Fail::from)?;
     let st = eng.status(&mkt).map_err(Fail::from)?;
+    let pal = pal_of(no_color);
+    let text = views::result_view(&result, &pal);
     let data = json!({"result": result, "status": st});
-    println!("{}", emit::ok("finish", &data));
+    out("finish", &data, &text, as_json);
     Ok(())
 }
 
-/// sim_train replay [--name N] [--if-rev R] [--json]
 fn cmd_replay(rest: &[String]) -> CmdResult {
-    let mut as_json = false;
+    let (mut as_json, mut no_color) = (false, false);
     let mut name: Option<String> = None;
     let mut expect_rev: Option<String> = None;
     let mut i = 0;
@@ -1016,7 +1297,7 @@ fn cmd_replay(rest: &[String]) -> CmdResult {
         };
         match a.as_str() {
             "--json" => as_json = true,
-            "--no-color" => {}
+            "--no-color" => no_color = true,
             "--if-rev" => match take(&mut i) {
                 Some(v) => expect_rev = Some(v),
                 None => missing = true,
@@ -1035,9 +1316,6 @@ fn cmd_replay(rest: &[String]) -> CmdResult {
         }
         i += 1;
     }
-    if !as_json {
-        return human_hint("replay");
-    }
     journal::set_fields(journal::Fields {
         name: name.clone().unwrap_or_default(),
         ..Default::default()
@@ -1047,7 +1325,38 @@ fn cmd_replay(rest: &[String]) -> CmdResult {
     let mkt = market::Market::open().map_err(internal)?;
     let previous = eng.replay().map_err(Fail::from)?;
     let st = eng.status(&mkt).map_err(Fail::from)?;
+    let _ = no_color;
+    let settled = previous
+        .get("settled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let head = if settled {
+        format!(
+            "第 {} 次结算：收益 {}（买入持有 {}，成交 {} 笔）",
+            previous.get("attempt").and_then(Value::as_i64).unwrap_or(0),
+            render::fmt_pct(
+                previous.get("total_return").and_then(Value::as_f64),
+                2,
+                true
+            ),
+            render::fmt_pct(
+                previous.get("buy_hold_return").and_then(Value::as_f64),
+                2,
+                true
+            ),
+            previous.get("trades").and_then(Value::as_i64).unwrap_or(0),
+        )
+    } else {
+        format!(
+            "第 {} 次尝试尚未推进（0 根），未产生结算记录",
+            previous.get("attempt").and_then(Value::as_i64).unwrap_or(0),
+        )
+    };
+    let text = format!(
+        "{head}\n已重置为第 {} 次尝试，同一行情重练。next 开始。",
+        st.get("attempt").and_then(Value::as_i64).unwrap_or(0)
+    );
     let data = json!({"previous": previous, "status": st});
-    println!("{}", emit::ok("replay", &data));
+    out("replay", &data, &text, as_json);
     Ok(())
 }

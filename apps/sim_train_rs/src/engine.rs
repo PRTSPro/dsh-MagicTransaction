@@ -66,14 +66,14 @@ impl Engine {
             .unwrap_or(0)
     }
 
-    fn code(&self) -> Result<&str, String> {
+    pub fn code(&self) -> Result<&str, String> {
         self.config
             .get("code")
             .and_then(Value::as_str)
             .ok_or_else(|| "KeyError: code".to_string())
     }
 
-    fn freq(&self) -> Result<&str, String> {
+    pub fn freq(&self) -> Result<&str, String> {
         self.config
             .get("freq")
             .and_then(Value::as_str)
@@ -201,6 +201,45 @@ impl Engine {
         Ok(())
     }
 
+    /// 已揭示窗口内最近 limit 根（asof=时钟防前视；对齐 Session.recent_bars）
+    pub fn recent_bars(&self, limit: usize, mkt: &Market) -> Result<Vec<Value>, String> {
+        let Some(clock) = self.state.get("clock").and_then(Value::as_str) else {
+            return Ok(vec![]);
+        };
+        let code = self.code()?;
+        let freq = self.freq()?;
+        let start = self
+            .config
+            .get("start")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        mkt.bars_full(code, freq, clock, start, limit)
+    }
+    /// 对齐 Session.bar_flags：单根 K 线的约束标签（停牌/涨跌停）—— 人读视图用
+    pub fn flags_for(&self, b: &Value, mkt: &Market) -> Vec<String> {
+        let Ok(code) = self.code() else { return vec![] };
+        let (_name, market) = mkt.info(code);
+        let time = b.get("time").and_then(Value::as_str).unwrap_or("");
+        let prev = mkt.prev_close(code, time);
+        let tol = self
+            .config
+            .get("rules")
+            .and_then(|r| r.get("limit_tol"))
+            .and_then(Value::as_f64)
+            .unwrap_or(rules::LIMIT_TOL);
+        let limit = rules::limit_pct(code, market.as_deref());
+        rules::bar_flags(
+            b.get("vol").and_then(Value::as_i64),
+            b.get("close").and_then(Value::as_f64),
+            prev,
+            limit,
+            tol,
+        )
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+    }
+
     /// 落盘（CAS：基线 = load 时 rev；save 后基线跟进 —— 对齐 Python _base_rev）
     pub fn commit(&mut self) -> Result<i64, String> {
         let rev = session::save_session(
@@ -305,8 +344,8 @@ impl Engine {
         if qty <= 0 {
             return Err(format!(
                 "rejected: 金额 {} 不足以买入 1 手（现价约 {}）",
-                session::group_fixed(amount, 0),
-                session::group_fixed(eff, 2)
+                crate::render::group_fixed(amount, 0),
+                crate::render::group_fixed(eff, 2)
             ));
         }
         self.do_buy(qty, note, mkt)

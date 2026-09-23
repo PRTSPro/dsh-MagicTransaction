@@ -105,7 +105,7 @@ pub fn build_series(
     let times: Vec<String> = set.into_iter().collect();
 
     let mut series: Vec<Value> = Vec::new();
-    for d in &got {
+    for (i, d) in got.iter().enumerate() {
         let m: HashMap<&str, f64> = d.pts.iter().map(|(t, v)| (t.as_str(), *v)).collect();
         // 前值填充（起始缺口 last=None 保留）
         let mut vals: Vec<Option<f64>> = Vec::with_capacity(times.len());
@@ -170,6 +170,8 @@ pub fn build_series(
             "max_drawdown": round_n(mdd, 6),
             "high": round_n(high, 6),
             "low": round_n(low, 6),
+            "mark": crate::views::CURVE_LINES[i % crate::views::CURVE_LINES.len()].0,
+            "color": crate::views::CURVE_COLORS[i % crate::views::CURVE_COLORS.len()],
             "points": points,
         }));
     }

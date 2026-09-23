@@ -278,8 +278,14 @@ fn fmt_json_str(v: Value) -> String {
 }
 
 /// 对齐 actor_for(source="cli")：SIM_TRAIN_ACTOR 覆盖，否则 agent
-fn actor_now() -> String {
-    std::env::var("SIM_TRAIN_ACTOR").unwrap_or_else(|_| "agent".to_string())
+fn actor_now(source: &str) -> String {
+    std::env::var("SIM_TRAIN_ACTOR").unwrap_or_else(|_| {
+        if source == "cli" {
+            "agent".to_string()
+        } else {
+            "user".to_string()
+        }
+    })
 }
 
 /// 对齐 journal.record（锁内分配 seq + 追加一行）；错误上抛由调用方静默
@@ -289,6 +295,7 @@ pub fn record(
     ok: bool,
     summary: &str,
     rev: Option<i64>,
+    source: &str,
 ) -> Result<(), String> {
     let _lk = Lock::acquire("journal")?;
     let seq = next_seq()?;
@@ -297,8 +304,8 @@ pub fn record(
         "seq": seq,
         "rev": rev.map_or(Value::Null, |r| json!(r)),
         "session": session_name,
-        "actor": actor_now(),
-        "source": "cli",
+        "actor": actor_now(source),
+        "source": source,
         "cmd": cmd,
         "ok": ok,
         "summary": summary,
@@ -361,4 +368,38 @@ pub fn record_session_name() -> String {
         return g.name.clone();
     }
     crate::session::current_name().unwrap_or_default()
+}
+
+/// 台账末条 seq（无台账/解析失败 = 0）
+pub fn last_seq() -> i64 {
+    read(None, 0, None, None, None, None)
+        .ok()
+        .and_then(|es| {
+            es.last()
+                .map(|e| e.get("seq").and_then(Value::as_i64).unwrap_or(0))
+        })
+        .unwrap_or(0)
+}
+
+fn cursor_path(name: &str) -> PathBuf {
+    data_dir().join(format!("cursor.{name}.json"))
+}
+
+/// Agent 游标（上次看到哪儿）；解析失败 = None（= 从头回放）
+pub fn get_cursor(name: &str) -> Option<i64> {
+    let txt = std::fs::read_to_string(cursor_path(name)).ok()?;
+    let v: Value = serde_json::from_str(&txt).ok()?;
+    v.get("seq").and_then(Value::as_i64)
+}
+
+pub fn set_cursor(seq: i64, name: &str) {
+    let p = cursor_path(name);
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = p.with_extension("json.tmp");
+    let body = json!({"seq": seq, "ts": crate::timefmt::now_iso_seconds()});
+    if std::fs::write(&tmp, body.to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, &p);
+    }
 }
