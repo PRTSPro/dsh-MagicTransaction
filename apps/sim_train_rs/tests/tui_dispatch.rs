@@ -47,15 +47,6 @@ fn normalize(s: &str) -> String {
     out
 }
 
-fn norm_val(v: &mut Value) {
-    match v {
-        Value::String(s) => *s = normalize(s),
-        Value::Array(a) => a.iter_mut().for_each(norm_val),
-        Value::Object(m) => m.values_mut().for_each(norm_val),
-        _ => {}
-    }
-}
-
 /// 通过 stdin 把整条命令序列喂给二进制（tty 才进循环 —— 测试环境非 tty 走降级，
 /// 故本用例验证降级输出 + golden 结构自身一致性；dispatch 全文互验以 Python 侧
 /// golden 为 oracle、由 Rust 单测在循环内覆盖 —— 见 src/tui.rs #[cfg(test)]）。

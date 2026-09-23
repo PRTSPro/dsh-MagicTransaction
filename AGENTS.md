@@ -58,8 +58,9 @@ A 股分钟级行情库：**后复权 1min（35.3 亿行 × 4304 交易日）、
    自造写入绕过原子性，断电时会损坏数据。
 4. **业务库读写互斥（双向）**：`build-biz` / `派生频率落地` 运行期间，其他进程连只读都打不开
    （报 `另一个程序正在使用此文件`）——质检与查询请避开写入窗口。**反向同样成立**：
-   任何进程常驻只读连接（如 `apps\sim_train` Web 控制台 serve）会阻塞 `build-biz` /
-   `build-ind` 的写入方，直到该进程退出（2026-09-22 踩过：全链路日更第 4~6 步被卡住）。
+   任何进程常驻只读连接（如 **Python 版** `apps\sim_train` 控制台 serve）会阻塞 `build-biz` /
+   `build-ind` 的写入方，直到该进程退出（2026-09-22 踩过：全链路日更第 4~6 步被卡住；
+   2026-09-23 Rust 版 serve 已改为每请求开连接，控制台常开不再互斥）。
    日更写入窗口前先确认无只读持有者；被锁时**不杀他人进程**，记「未入库」，
    下次运行按待处理日集合 `P = D ∪ (事实层有 − import_log 缺)` 自愈补做。
 5. **改完 v2 事实层 1min 数据必须重跑下游**：`build-biz`（复权入库）→ `派生频率落地`
@@ -107,6 +108,7 @@ A 股分钟级行情库：**后复权 1min（35.3 亿行 × 4304 交易日）、
 - **dev profile 全面禁用**：碰 dev = DuckDB C++ 冷编 10~30 分钟 + 7.4 GB —— build.py 硬性拦截
   （强制注入 --release、拒绝 --profile dev、拒绝 cargo clean、锁死 CARGO_TARGET_DIR）
 - Cargo workspace：库根 Cargo.toml（成员 scripts/md_tools + apps/sim_train_rs 两个已落地成员），Cargo.lock 权威在库根
+- sim_train_rs 已接管 `serve` / `watch` / `tui`（**`/mtw` 控制台 2026-09-23 起走 Rust 二进制**；契约互验 = 25 项测试 + 27 例 HTTP golden）
 - 冷编触发清单（动前先告知用户）：新增/升级依赖、改 features、升级 rustc、删 target/release —— 均 30 分钟级
 
 ## Git 与远端边界（2026-09-23 用户定稿）
@@ -153,5 +155,5 @@ A 股分钟级行情库：**后复权 1min（35.3 亿行 × 4304 交易日）、
 - **cargo 碰 dev profile = DuckDB C++ 冷编黑洞**（10~30 分钟 + 7.4 GB/份）→ 一切构建走 build.py（已硬性防呆）
 - **F 盘 exFAT**：DSH 的 write/edit 原子写必失败（EISDIR link）→ 用 Python/pwsh 写文件；
   查询 duckdb 一律 read_only=True（硬约束 1）
-- **业务库读写互斥双向**：serve 常驻只读连接会挡住 build-biz/build-ind 写入方；
+- **业务库读写互斥双向**：常驻只读连接会挡住 build-biz/build-ind 写入方（Rust serve 已不持有，Python 版仍会）；
   日更写入窗口前先确认无持有者，被锁不杀进程、记未入库待自愈（硬约束 4）

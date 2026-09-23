@@ -329,24 +329,28 @@ fn build_state(name_opt: Option<&str>) -> Result<serde_json::Value, String> {
             "journal_seq": crate::journal::last_seq(),
         }));
     };
-    let eng = crate::engine::Engine::load(&current, None)?;
+    let eng = crate::engine::Engine::load(&current, None)
+        .map_err(|e| e.strip_prefix("not_found: ").unwrap_or(&e).to_string())?;
     let mkt = crate::market::Market::open().map_err(|e| e.to_string())?;
     let st = eng.status(&mkt).map_err(|e| e.to_string())?;
     let cfg = &eng.config;
     let mut bars = Vec::new();
     for b in eng.recent_bars(20, &mkt).map_err(|e| e.to_string())? {
-        let mut o = b.clone();
         let flags: Vec<String> = eng.flags_for(&b, &mkt);
-        if let Some(obj) = o.as_object_mut() {
-            obj.insert("flags".into(), serde_json::json!(flags));
-            // time 以 str 呈现（web.py: str(b["time"])）
-            if let Some(t) = obj.get("time").and_then(serde_json::Value::as_str) {
-                obj.insert("time".into(), serde_json::Value::String(t.to_string()));
-            }
-        }
-        bars.push(o);
+        // 严格对齐 web.py:302-304 的七键形态：多一个字段都是互验失败
+        let f = |k: &str| b.get(k).cloned().unwrap_or(serde_json::Value::Null);
+        bars.push(serde_json::json!({
+            "time": b.get("time").and_then(serde_json::Value::as_str).unwrap_or_default(),
+            "open": f("open"),
+            "high": f("high"),
+            "low": f("low"),
+            "close": f("close"),
+            "vol": f("vol"),
+            "flags": flags,
+        }));
     }
-    let file_v = crate::session::open_file(&current)?;
+    let file_v = crate::session::open_file(&current)
+        .map_err(|e| e.strip_prefix("not_found: ").unwrap_or(&e).to_string())?;
     let trades = crate::session::trades_of(&file_v).unwrap_or_default();
     let report = crate::session::report_rows_of(&current, &file_v, &mkt)?;
     let journal =
@@ -383,12 +387,14 @@ fn run_cmd(text: &str, session_opt: Option<&str>, rev_opt: Option<i64>) -> (u16,
             // 对齐 web.py:342-353：FileNotFound 族直接返回（不记账）；
             // conflict 记账（ok=false, source=web, rev=当前磁盘 rev）+ 409 + 最新快照
             if f.code == "conflict" {
-                let data = build_state(Some(&name)).unwrap_or(serde_json::Value::Null);
-                let rev_now = data
-                    .get("status")
-                    .and_then(|s| s.get("rev"))
-                    .and_then(serde_json::Value::as_i64);
+                // 对齐 web.py:349-353：先记账（rev=当前磁盘 rev）再取快照 —— 快照里必须含这条失败记录
+                let rev_now = crate::session::open_file(&name).ok().and_then(|v| {
+                    v.get("state")
+                        .and_then(|s| s.get("rev"))
+                        .and_then(serde_json::Value::as_i64)
+                });
                 let _ = crate::journal::record(&name, text, false, &f.msg, rev_now, "web");
+                let data = build_state(Some(&name)).unwrap_or(serde_json::Value::Null);
                 let body = serde_json::json!({
                     "ok": false,
                     "error": {"code": f.code, "message": f.msg},
@@ -584,6 +590,7 @@ fn handle(mut stream: TcpStream, token: &str, use_auth: bool) {
 
 /// serve CLI（对齐 cli.cmd_serve：--token/--rotate-token 只打印带令牌地址后退出、不启服务）
 pub fn cmd(rest: &[String]) -> Result<(), crate::Fail> {
+    let mut host = String::from("127.0.0.1");
     let mut port: u16 = 8770;
     let mut use_auth = true;
     let mut print_only = false;
@@ -607,6 +614,16 @@ pub fn cmd(rest: &[String]) -> Result<(), crate::Fail> {
             }
             "--no-color" | "--if-rev" => {
                 i += 1;
+            }
+            "--host" => match take(&mut i) {
+                Some(v) => host = v,
+                None => missing = true,
+            },
+            // Python 侧接受 --name 但 serve 不使用：接受并忽略，保持 CLI 子集兼容
+            "--name" => {
+                if take(&mut i).is_none() {
+                    missing = true;
+                }
             }
             "--port" => match take(&mut i) {
                 Some(v) => match v.parse::<u16>() {
@@ -634,15 +651,15 @@ pub fn cmd(rest: &[String]) -> Result<(), crate::Fail> {
         i += 1;
     }
     let token = ensure_token(rotate);
-    let url = format!("http://127.0.0.1:{port}/?token={token}");
+    let url = format!("http://{host}:{port}/?token={token}");
     if print_only {
         // 对齐 url_with_token：只打印后退出（不启服务）
         println!("{url}");
         return Ok(());
     }
-    let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| crate::Fail {
+    let listener = TcpListener::bind((host.as_str(), port)).map_err(|e| crate::Fail {
         code: "bad_args",
-        msg: format!("端口 {port} 绑定失败：{e}（可能已有实例在跑）"),
+        msg: format!("{host}:{port} 绑定失败：{e}（可能已有实例在跑）"),
         exit: 1,
     })?;
     if !quiet {
@@ -652,7 +669,7 @@ pub fn cmd(rest: &[String]) -> Result<(), crate::Fail> {
             "-".into()
         };
         eprintln!(
-            "[serve] http://127.0.0.1:{port}/  令牌 {masked}  auth={}",
+            "[serve] http://{host}:{port}/  令牌 {masked}  auth={}",
             if use_auth { "on" } else { "off" }
         );
         eprintln!("[serve] 带令牌地址 {url}");

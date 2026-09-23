@@ -16,7 +16,8 @@ whenToUse: "当用户输入 /mtw，或说「打开控制台 / 打开交易模拟
 
 ## 固定事实（不要现查）
 
-- 解释器 `F:\A-data\.venv\Scripts\python.exe`；工作目录 `F:\A-data\apps`（`-m sim_train` 依赖它）
+- **服务/监听二进制（2026-09-23 起转正）**：`F:\A-data\scripts\md_tools\target\release\sim_train.exe`（不依赖工作目录）
+- 回退路径（Python）：解释器 `F:\A-data\.venv\Scripts\python.exe` + 工作目录 `F:\A-data\apps`（`-m sim_train` 依赖它）
 - 端口 **8770**；页面地址 `http://127.0.0.1:8770/?token=<令牌>`
 - 令牌文件 `F:\A-data\apps\sim_train\data\web_token.txt`（`sim_train serve --token` 可打印）
 - **监督器** `F:\A-data\apps\sim_train\supervise.py`：拉起服务子进程 + 记录崩溃
@@ -24,9 +25,10 @@ whenToUse: "当用户输入 /mtw，或说「打开控制台 / 打开交易模拟
 - **侧边栏白名单已配好**（`~/.dsh/settings.yaml` → `dsh-better-sidebar`）：`browserAllowedLoopback: "127.0.0.1:8770, localhost:8770"`、`agentOpenTools: true` —— 别删
 - ⚠️ `Get-NetTCPConnection` 在 workspace-write 沙箱下**静默失败**（返回空、不报错）→ 端口一律用 `netstat -ano`
 - ❌ keeper 自愈（Windows 计划任务 `sim_train_console_keeper`）已按用户要求退役，不再有离线兜底
-- 🔒 **控制台与日更互斥（Python 实现）**：serve 的常驻只读连接会挡住 `build-biz` / `build-ind` 写入方（AGENTS.md 硬约束 4）→ 跑日更前先 `job_kill` 停控制台，跑完重新 `/mtw`；Rust 实现无此限制（每请求开连接，见末节）
+- ✅ **日更不再互斥（Rust 转正后）**：Rust serve 每请求开连接、不持常驻只读连接 → 控制台常开也能跑 `build-biz` / `build-ind`；只有回退到 Python 路径时才需先停控制台（AGENTS.md 硬约束 4）
+- ⚠️ **Rust 常驻会锁住 exe**：控制台跑着时 `build.py build` 会因 `failed to remove sim_train.exe`（os error 5）失败 → 改 Rust 代码前先停控制台，build 完重新 `/mtw`
 
-> 下面步骤 1~4 的命令**当前走 Python 实现**；Rust 版已就位但未接动线 —— 替换清单与切换条件见文末「Rust 迁移与切换点」。
+> 下面步骤 1~4 的命令**走 Rust 实现**（2026-09-23 波3 三项验收通过后转正）；要回退见文末「Rust 转正与回退」。
 
 ## 步骤 1：确保监督器在跑（DSH 后台任务形态）
 
@@ -37,7 +39,7 @@ netstat -ano | Select-String ':8770\s.*LISTENING'
 有输出 → 进步骤 2。**没有** → 用 `pwsh` 工具挂**后台任务**（`run_in_background: true`）：
 
 ```powershell
-cd F:\A-data\apps; $env:PYTHONIOENCODING="utf-8"; & "F:\A-data\.venv\Scripts\python.exe" -X utf8 -u F:\A-data\apps\sim_train\supervise.py --port 8770
+& "F:\A-data\.venv\Scripts\python.exe" -X utf8 -u F:\A-data\apps\sim_train\supervise.py --port 8770 --cmd "F:\A-data\scripts\md_tools\target\release\sim_train.exe serve --port 8770"
 ```
 
 等 2~3 秒再用 `netstat` 确认，然后进步骤 2。
@@ -48,7 +50,7 @@ cd F:\A-data\apps; $env:PYTHONIOENCODING="utf-8"; & "F:\A-data\.venv\Scripts\pyt
 ## 步骤 2：取令牌 + 打开页面
 
 ```powershell
-cd F:\A-data\apps; F:\A-data\.venv\Scripts\python.exe -m sim_train serve --token
+F:\A-data\scripts\md_tools\target\release\sim_train.exe serve --token
 ```
 
 拿到带令牌地址后调 `sidebar_open`（标题写 `sim_train 控制台`）。**每次都要现取令牌**
@@ -68,7 +70,7 @@ cd F:\A-data\apps; F:\A-data\.venv\Scripts\python.exe -m sim_train serve --token
 ## 步骤 3：补课（你不在时使用者做了什么）
 
 ```powershell
-F:\A-data\.venv\Scripts\python.exe -X utf8 -m sim_train watch --once --json --timeout 2 --actor user --cursor agent
+F:\A-data\scripts\md_tools\target\release\sim_train.exe watch --once --json --timeout 2 --actor user --cursor agent
 ```
 
 - 输出里 `data.event` 有内容 → 用中文一句话汇报「你不在时做了 N 件事：…」（挑关键几条，别贴 JSON）
@@ -81,7 +83,7 @@ F:\A-data\.venv\Scripts\python.exe -X utf8 -m sim_train watch --once --json --ti
 用 `pwsh` 工具的**后台任务**（`run_in_background: true`）：
 
 ```powershell
-cd F:\A-data\apps; F:\A-data\.venv\Scripts\python.exe -X utf8 -m sim_train watch --once --json --timeout 7200 --since-seq now --actor user --cursor agent
+F:\A-data\scripts\md_tools\target\release\sim_train.exe watch --once --json --timeout 7200 --since-seq now --actor user --cursor agent
 ```
 
 - `--since-seq now`：只看接下来的操作（回放已在步骤 3 做过）
@@ -109,29 +111,28 @@ cd F:\A-data\apps; F:\A-data\.venv\Scripts\python.exe -X utf8 -m sim_train watch
 | 页面「服务未响应」 | 服务不在跑 → 回步骤 1 重挂监督器 |
 | `sidebar_open` 没建出标签 | 查 `~/.dsh/settings.yaml` 的 `dsh-better-sidebar.agentOpenTools: true`；再按 F5 重载 DSH 页面 |
 | `watch` 立刻返回且 `backlog>0` | 正常（回放积压）；汇报后按步骤 4 重新挂 |
-| 要跑日更（build-biz / build-ind） | 先 `job_kill` 停控制台（Python serve 的常驻只读连接会挡住写入方）；跑完重新 `/mtw` |
+| 要跑日更（build-biz / build-ind） | Rust 转正后可直接跑（无互斥）；回退到 Python 路径时先 `job_kill` 停控制台，跑完重新 `/mtw` |
+| `build.py build` 报 `failed to remove sim_train.exe`（os error 5） | 控制台（Rust serve）常驻锁着 exe → 先 `job_kill` 停控制台，build 完重新 `/mtw` |
 | 要停服务 | `job_kill` 掉监督器任务；找不到任务时 `netstat -ano` 取 PID 再 `Stop-Process -Id <PID>` |
 
-## Rust 迁移与切换点（2026-09-23 核对）
+## Rust 转正与回退（2026-09-23）
 
-Rust 侧二进制 `F:\A-data\scripts\md_tools\target\release\sim_train.exe` 已实现 **15 个命令**
-（list / journal / status / report / curve / rm / new / next / buy / sell / finish / replay / **watch** / **tui** / **serve**；测试全绿 24 项），
-serve 波1（HTTP 基座 + 令牌鉴权 + CORS + 静态页）与波2（state / journal / cmd / select 业务接线）已完成。
+波3 三项已全部验收通过，控制台动线**已切到 Rust**（15 命令 + 25 项测试全绿）：
 
-**但 /mtw 的日常动线仍走 Python** —— 波3 三项没做完之前不动用户动线：
-① 真浏览器联调（侧边栏 iframe 内渲染与交互实测）；② `supervise.py` 加 `--cmd`（现在它写死拉 Python 子进程）；
-③ S2 双实现 HTTP 互验 golden（Python serve vs Rust serve 同请求集逐字段比对）。
+| 验收项 | 做法与结论 |
+|:--|:--|
+| ② `supervise.py --cmd` | 已实现（shlex 解析、缺 `--port` 自动补）；实测 `--cmd "<exe> serve --no-auth --port 8899"` 起服务并正常应答 |
+| ③ S2 双实现互验 | `tests/gen_web_cases.py` 用 Python serve 采 27 条请求做黄金（静态页字节 / state / journal / whoami / cmd 成功+409+bad_args / select / 401+三候选令牌 / 404 / OPTIONS），`tests/web_contract.rs` 回放比对**全绿** |
+| ① 真浏览器联调 | headless Chrome 153 实渲：账户/K线/成交/对比/台账全渲染；CDP 真点击「推进 1 根」→ rev 11→12、seq 59→60、时钟 06-13→06-14、台账现 `#60 … [web] n 1`；iframe 内渲染正常（无 X-Frame-Options/CSP 阻断，侧边栏可用） |
 
-三项全绿后一次性替换（其余步骤不变）：
+S2 过程中修掉 6 处真差异（都已进 golden 回归）：页面缺首行 `<!doctype html>`、bars 多出 `amount/ts_code`、
+错误消息多 `not_found: ` 前缀、409 快照缺那条失败记录（Python 是先记账后快照）、no-auth 阶段掩码不可比、
+Rust `serve` 未兼容 `--host/--name`。
 
-| 步骤 | 现在（Python） | 切换后（Rust） |
-|:--|:--|:--|
-| 1 监督器 | `supervise.py --port 8770` | `supervise.py --port 8770 --cmd "<exe> serve --port 8770"` |
-| 2 取令牌 | `python -m sim_train serve --token` | `<exe> serve --token`（只打印裸 URL，无中文前缀） |
-| 3/4 监听 | `python -m sim_train watch …` | `<exe> watch …`（参数同签名；游标 `data\cursor.agent.json` 两实现共用 → 切换不丢进度） |
-
-- **两实现共用同一 data 目录、同一令牌文件、同一端口** → 迁移不用重配，但**绝不能同时起**：同端口抢绑 + `--rotate-token` 会让另一侧全 401。
-- Rust serve 顺带解决一件事：**不持常驻只读连接** → 控制台开着也能跑日更（AGENTS.md 硬约束 4 的反向阻塞被根治）。
+- **回退一行**：步骤 1 去掉 `--cmd …` 即回 Python（`supervise.py --port 8770`），步骤 2~4 换回 `python -m sim_train …`；
+  两实现共用同一 data 目录、同一令牌文件、同一端口，游标 `data\cursor.agent.json` 共用 → 切换不丢进度。**绝不能两个实现同时起**（抢端口 + `--rotate-token` 让另一侧全 401）。
+- 已知 Python 侧缺陷（不再跟进）：`POST /api/select {}` 让 Python 服务抛 AttributeError 直接断连；
+  Rust 侧返回 `200 {"ok":false,"error":{"code":"bad_args",…}}`，`tests/web_contract.rs` 对该差异单列断言。
 - 迁移进度与契约映射：`.agents/docs/产品方向与推进.md`、`.agents/docs/sim_train迁Rust契约映射.md`。
 
 ## 边界（要主动告诉用户）
@@ -141,7 +142,7 @@ serve 波1（HTTP 基座 + 令牌鉴权 + CORS + 静态页）与波2（state / j
 - 服务现在**跟着 DSH 会话走**（后台任务形态）：DSH 关掉/重启后控制台就没了，重新输入 `/mtw` 即可。
   按用户 2026-09-22 决定，keeper 计划任务（离线自愈）已退役，不再有开机自启。
 - 崩溃不再被掩盖：监督器一退出 Agent 就收到通知，`data\crash.log` 留了退出码现场。
-- **控制台常开 = 日更不能跑**（Python 实现）；日更窗口前先停控制台，或等 Rust 实现切换后不再互斥。
+- **控制台常开不再挡日更**（Rust 转正）；但控制台跑着时改 Rust 代码要先停它 —— 常驻进程锁着 `sim_train.exe`。
 
 ## 改完同步（本技能是双副本）
 

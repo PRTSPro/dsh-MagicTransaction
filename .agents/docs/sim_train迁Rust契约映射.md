@@ -134,3 +134,25 @@ console.rs；三端（CLI/控制台/TUI）共用同一 Session 方法面。
 - [ ] journal.jsonl 双语言并发追加：文件锁格式与 seq 单调性如何跨语言互斥？（批次 2 前定）
 - [ ] fixture 冻结副本放 git 吗？与「会话数据不入 git」约定的豁免边界（建议：仅 fixtures 子目录豁免）
 - [ ] watch --follow NDJSON 流的时序互验方式（快照 diff 还是事件序列比对）
+## serve（HTTP 层）—— 波1 / 波2 / 波3 全部完成，2026-09-23 转正
+
+契约源：`apps/sim_train/web.py`（Python 实现，oracle）+ `auth.py`（令牌/掩码/失败延迟）。
+
+| 波次 | 内容 | 验收 |
+|:--|:--|:--|
+| 波1 | HTTP/1.1 基座（手写零依赖、单线程顺序 accept ≡ `_serialized`）、令牌鉴权三候选（X-Sim-Token / Bearer / `?token=`，常量时间比较 + 失败递增延迟）、CORS 三头、静态页、`serve` CLI | socket 层 CRLF 计数 11/0 + .NET HttpWebRequest 200 + IRM 链 |
+| 波2 | `/api/state`、`/api/journal`、`/api/whoami`、`POST /api/cmd`（CAS rev → 409+快照）、`POST /api/select` | 27 例请求集链条全绿 |
+| 波3 | `supervise.py --cmd` + S2 双实现 HTTP 互验 golden + 真浏览器联调 + 动线切换 | `tests/web_contract.rs` 27 例全绿；headless Chrome 153 真渲染 + CDP 真点击 |
+
+S2 黄金：`tests/gen_web_cases.py`（Python serve 采集）→ `tests/fixtures/expect/web_http.json`（56 KB，两阶段 27 例）→ `tests/web_contract.rs` 回放（Rust serve 独立端口/独立 work 目录，同一归一规则：ISO 整值→""、waited_s→0.0、JSON 按值比较）。
+
+首轮暴露并修掉的 6 处真差异（全部进回归）：
+
+1. 静态页缺首行 `<!doctype html>`（13,002 → 13,018 B，`src/web_page.html` 按 Python 侧字节重写）；
+2. `/api/state` 的 bars 多出 `amount`/`ts_code` 两个字段（Python 是七键白名单）；
+3. `/api/state?session=不存在` 的错误消息多了 `not_found: ` 前缀；
+4. 409 冲突快照里缺那条失败记录 —— Python `_run_cmd` 是**先记账再取快照**，Rust 原实现顺序相反；
+5. no-auth 阶段 `whoami` 掩码不可比（两侧都得预写同一 `web_token.txt`）；
+6. Rust `serve` 未兼容 `--host`/`--name`（Python 有这两个参数）。
+
+已知 Python 侧缺陷（不跟进）：`POST /api/select {}` → `session._safe(None)` AttributeError → 连接被直接关闭、无响应体；Rust 侧返回 `200 {"ok":false,"error":{"code":"bad_args","message":"select 缺少 name"}}`，由 `tests/web_contract.rs` 单列断言。
