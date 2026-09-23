@@ -1,3 +1,4 @@
+#![allow(linker_messages)] // MSVC link.exe stdout noise
 mod ind;
 
 use duckdb::Connection;
@@ -23,8 +24,11 @@ fn raw_src(paths: &[String]) -> String {
     if paths.len() == 1 {
         format!("read_parquet('{}')", paths[0])
     } else {
-        let list = paths.iter().map(|p| format!("'{p}'"))
-            .collect::<Vec<_>>().join(", ");
+        let list = paths
+            .iter()
+            .map(|p| format!("'{p}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
         format!("read_parquet([{list}])")
     }
 }
@@ -34,28 +38,37 @@ fn raw_src(paths: &[String]) -> String {
 fn raw_months(root: &str) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
     let mut res: Vec<(String, String)> = Vec::new();
     let mut dirs: Vec<std::path::PathBuf> = std::fs::read_dir(root)?
-        .filter_map(|e| e.ok()).map(|e| e.path())
-        .filter(|p| p.is_dir()).collect();
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
     dirs.sort();
     for d in dirs {
-        let name = d.file_name().unwrap_or_default().to_string_lossy().to_string();
+        let name = d
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
         if name.len() != 7 || !name.as_bytes()[4].eq(&b'-') {
-            continue;                                  // 只认 YYYY-MM
+            continue; // 只认 YYYY-MM
         }
         let mf = d.join("data.parquet");
         if mf.exists() {
             res.push((name, raw_src(&[mf.to_string_lossy().replace('\\', "/")])));
         } else {
             let mut days: Vec<std::path::PathBuf> = std::fs::read_dir(&d)?
-                .filter_map(|e| e.ok()).map(|e| e.path())
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
                 .filter(|p| p.extension().map(|x| x == "parquet").unwrap_or(false))
                 .collect();
             days.sort();
             if days.is_empty() {
                 continue;
             }
-            let paths: Vec<String> = days.iter()
-                .map(|p| p.to_string_lossy().replace('\\', "/")).collect();
+            let paths: Vec<String> = days
+                .iter()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .collect();
             res.push((name, raw_src(&paths)));
         }
     }
@@ -64,7 +77,7 @@ fn raw_months(root: &str) -> Result<Vec<(String, String)>, Box<dyn std::error::E
 
 fn cmd_build_biz(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut db = String::from("F:/A-data/minute_v2.duckdb");
-    let mut raw = String::from("F:/A-data/parquet_v2/1min");   // 事实层目录(按月/按日)
+    let mut raw = String::from("F:/A-data/parquet_v2/1min"); // 事实层目录(按月/按日)
     let mut fac = String::from("F:/A-data/parquet_v2/adj_factor/*.parquet");
     let mut full = false;
     let mut date = String::new();
@@ -72,11 +85,23 @@ fn cmd_build_biz(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--db" => { i += 1; db = args.get(i).cloned().unwrap_or(db); }
-            "--raw" => { i += 1; raw = args.get(i).cloned().unwrap_or(raw); }
-            "--fac" => { i += 1; fac = args.get(i).cloned().unwrap_or(fac); }
+            "--db" => {
+                i += 1;
+                db = args.get(i).cloned().unwrap_or(db);
+            }
+            "--raw" => {
+                i += 1;
+                raw = args.get(i).cloned().unwrap_or(raw);
+            }
+            "--fac" => {
+                i += 1;
+                fac = args.get(i).cloned().unwrap_or(fac);
+            }
             "--full" => full = true,
-            "--date" => { i += 1; date = args.get(i).cloned().unwrap_or_default(); }
+            "--date" => {
+                i += 1;
+                date = args.get(i).cloned().unwrap_or_default();
+            }
             "--force" => force = true,
             _ => {}
         }
@@ -85,7 +110,9 @@ fn cmd_build_biz(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if force && (full || date.is_empty()) {
         return Err("--force 仅配合 --date 使用(重拉已入库日的重导)".into());
     }
-    out(&format!("[build-biz] db={db} full={full} date={date} force={force}"));
+    out(&format!(
+        "[build-biz] db={db} full={full} date={date} force={force}"
+    ));
 
     let conn = Connection::open(&db)?;
     conn.execute("SET threads=6", [])?;
@@ -98,7 +125,9 @@ fn cmd_build_biz(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             trade_time TIMESTAMP NOT NULL,
             open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE,
             vol BIGINT, amount DOUBLE
-        )", [])?;
+        )",
+        [],
+    )?;
     conn.execute(
         "CREATE TABLE IF NOT EXISTS import_log (
             freq VARCHAR NOT NULL,
@@ -106,15 +135,28 @@ fn cmd_build_biz(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             rows BIGINT,
             imported_at TIMESTAMP,
             PRIMARY KEY (freq, trade_date)
-        )", [])?;
+        )",
+        [],
+    )?;
     conn.execute(
-        &format!("CREATE VIEW IF NOT EXISTS raw_1min AS SELECT * FROM read_parquet('{}')", raw), [])?;
+        &format!(
+            "CREATE VIEW IF NOT EXISTS raw_1min AS SELECT * FROM read_parquet('{}')",
+            raw
+        ),
+        [],
+    )?;
     conn.execute(
-        &format!("CREATE VIEW IF NOT EXISTS raw_adj_factor AS SELECT * FROM read_parquet('{}')", fac), [])?;
+        &format!(
+            "CREATE VIEW IF NOT EXISTS raw_adj_factor AS SELECT * FROM read_parquet('{}')",
+            fac
+        ),
+        [],
+    )?;
 
     // 复权 SELECT 主体(join 键:因子 trade_date 是 'YYYYMMDD' 字符串,须 strptime)
-    let select_sql = |src: &str| format!(
-        r#"SELECT m.ts_code, m.trade_time,
+    let select_sql = |src: &str| {
+        format!(
+            r#"SELECT m.ts_code, m.trade_time,
                   m.open * f.adj_factor, m.high * f.adj_factor,
                   m.low * f.adj_factor, m.close * f.adj_factor,
                   m.vol,
@@ -128,17 +170,27 @@ fn cmd_build_biz(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                      FROM read_parquet('{fac}')) f
                ON m.ts_code = f.ts_code AND CAST(m.trade_time AS DATE) = f.d
             WHERE m.open IS NOT NULL AND m.close IS NOT NULL"#,
-        src = src, fac = fac);
+            src = src,
+            fac = fac
+        )
+    };
 
     if full {
-        out(&format!("{} [bootstrap] 逐月流式写入(无全局排序;每月一事务,完成即提交,可断点续传)", ts()));
+        out(&format!(
+            "{} [bootstrap] 逐月流式写入(无全局排序;每月一事务,完成即提交,可断点续传)",
+            ts()
+        ));
         let t0 = std::time::Instant::now();
         let months = raw_months(&raw)?;
         let mut total: i64 = 0;
         for (ym, src) in &months {
             let y = &ym[0..4];
             let m: u32 = ym[5..7].parse().unwrap_or(1);
-            let (ny, nm) = if m == 12 { (y.parse::<u32>().unwrap_or(2026) + 1, 1) } else { (y.parse().unwrap_or(2026), m + 1) };
+            let (ny, nm) = if m == 12 {
+                (y.parse::<u32>().unwrap_or(2026) + 1, 1)
+            } else {
+                (y.parse().unwrap_or(2026), m + 1)
+            };
             let lo = format!("DATE '{ym}-01'");
             let hi = format!("DATE '{ny}-{nm:02}-01'");
             let done: i64 = conn.query_row(
@@ -150,28 +202,60 @@ fn cmd_build_biz(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             conn.execute("BEGIN TRANSACTION", [])?;
             conn.execute(&format!("INSERT INTO minute_1_adj {}", select_sql(src)), [])?;
-            conn.execute(&format!(
-                "INSERT INTO import_log (freq, trade_date, rows, imported_at)
+            conn.execute(
+                &format!(
+                    "INSERT INTO import_log (freq, trade_date, rows, imported_at)
                  SELECT '1min', CAST(trade_time AS DATE), COUNT(*), now()
                    FROM minute_1_adj WHERE trade_time >= {lo} AND trade_time < {hi}
-                  GROUP BY CAST(trade_time AS DATE)"), [])?;
+                  GROUP BY CAST(trade_time AS DATE)"
+                ),
+                [],
+            )?;
             conn.execute("COMMIT", [])?;
             let n: i64 = conn.query_row(
                 &format!("SELECT COALESCE(SUM(rows),0) FROM import_log WHERE trade_date >= {lo} AND trade_date < {hi}"),
                 [], |r| r.get(0))?;
             total += n;
-            out(&format!("{} [{}] {} 行,累计 {} 行,耗时 {:.0}s",
-                         ts(), ym, n, total, t0.elapsed().as_secs_f64()));
+            out(&format!(
+                "{} [{}] {} 行,累计 {} 行,耗时 {:.0}s",
+                ts(),
+                ym,
+                n,
+                total,
+                t0.elapsed().as_secs_f64()
+            ));
         }
         let n: i64 = conn.query_row("SELECT COUNT(*) FROM minute_1_adj", [], |r| r.get(0))?;
-        let d: i64 = conn.query_row("SELECT COUNT(DISTINCT CAST(trade_time AS DATE)) FROM minute_1_adj", [], |r| r.get(0))?;
-        let c: i64 = conn.query_row("SELECT COUNT(DISTINCT ts_code) FROM minute_1_adj", [], |r| r.get(0))?;
-        out(&format!("{} [bootstrap] 完成:{} 行 / {} 交易日 / {} 标的,耗时 {:.0}s",
-                     ts(), n, d, c, t0.elapsed().as_secs_f64()));
+        let d: i64 = conn.query_row(
+            "SELECT COUNT(DISTINCT CAST(trade_time AS DATE)) FROM minute_1_adj",
+            [],
+            |r| r.get(0),
+        )?;
+        let c: i64 = conn.query_row(
+            "SELECT COUNT(DISTINCT ts_code) FROM minute_1_adj",
+            [],
+            |r| r.get(0),
+        )?;
+        out(&format!(
+            "{} [bootstrap] 完成:{} 行 / {} 交易日 / {} 标的,耗时 {:.0}s",
+            ts(),
+            n,
+            d,
+            c,
+            t0.elapsed().as_secs_f64()
+        ));
         let raw_n: i64 = conn.query_row(
-            &format!("SELECT COUNT(*) FROM read_parquet('{raw}/**/*.parquet')"), [], |r| r.get(0))?;
-        out(&format!("{} [coverage] 事实层 {} → 业务层 {},差 {}(NULL占位 + 无因子标的)",
-                     ts(), raw_n, n, raw_n - n));
+            &format!("SELECT COUNT(*) FROM read_parquet('{raw}/**/*.parquet')"),
+            [],
+            |r| r.get(0),
+        )?;
+        out(&format!(
+            "{} [coverage] 事实层 {} → 业务层 {},差 {}(NULL占位 + 无因子标的)",
+            ts(),
+            raw_n,
+            n,
+            raw_n - n
+        ));
     } else if !date.is_empty() {
         if date.len() != 8 || !date.chars().all(|c| c.is_ascii_digit()) {
             return Err("--date 须为 YYYYMMDD".into());
@@ -182,31 +266,66 @@ fn cmd_build_biz(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             return Err(format!("日切片不存在: {}", slice).into());
         }
         let done: i64 = conn.query_row(
-            &format!("SELECT COUNT(*) FROM import_log WHERE freq='1min' AND trade_date=DATE '{}-{}-{}'", y, m, dd),
-            [], |r| r.get(0))?;
+            &format!(
+                "SELECT COUNT(*) FROM import_log WHERE freq='1min' AND trade_date=DATE '{}-{}-{}'",
+                y, m, dd
+            ),
+            [],
+            |r| r.get(0),
+        )?;
         if done > 0 && !force {
-            out(&format!("{} {} 已导入过(import_log),跳过(--force 可重导)", ts(), date));
+            out(&format!(
+                "{} {} 已导入过(import_log),跳过(--force 可重导)",
+                ts(),
+                date
+            ));
             return Ok(());
         }
         let t0 = std::time::Instant::now();
-        let src = raw_src(&[slice.clone()]);
+        let src = raw_src(std::slice::from_ref(&slice));
         conn.execute("BEGIN TRANSACTION", [])?;
         if force && done > 0 {
             conn.execute(
-                &format!("DELETE FROM minute_1_adj WHERE trade_time >= DATE '{}-{}-{}' \
-                          AND trade_time < DATE '{}-{}-{}' + INTERVAL 1 DAY", y, m, dd, y, m, dd), [])?;
+                &format!(
+                    "DELETE FROM minute_1_adj WHERE trade_time >= DATE '{}-{}-{}' \
+                          AND trade_time < DATE '{}-{}-{}' + INTERVAL 1 DAY",
+                    y, m, dd, y, m, dd
+                ),
+                [],
+            )?;
             conn.execute(
-                &format!("DELETE FROM import_log WHERE freq='1min' AND trade_date=DATE '{}-{}-{}'", y, m, dd), [])?;
+                &format!(
+                    "DELETE FROM import_log WHERE freq='1min' AND trade_date=DATE '{}-{}-{}'",
+                    y, m, dd
+                ),
+                [],
+            )?;
             out(&format!("{} [force] {} 已删旧数据后重导", ts(), date));
         }
         let n: i64 = conn.query_row(
-            &format!("SELECT COUNT(*) FROM ({})", select_sql(&src)), [], |r| r.get(0))?;
+            &format!("SELECT COUNT(*) FROM ({})", select_sql(&src)),
+            [],
+            |r| r.get(0),
+        )?;
         conn.execute(
-            &format!("INSERT INTO minute_1_adj {}", select_sql(&src)), [])?;
+            &format!("INSERT INTO minute_1_adj {}", select_sql(&src)),
+            [],
+        )?;
         conn.execute(
-            &format!("INSERT INTO import_log VALUES ('1min', DATE '{}-{}-{}', {}, now())", y, m, dd, n), [])?;
+            &format!(
+                "INSERT INTO import_log VALUES ('1min', DATE '{}-{}-{}', {}, now())",
+                y, m, dd, n
+            ),
+            [],
+        )?;
         conn.execute("COMMIT", [])?;
-        out(&format!("{} [daily] {} 复权入库 {} 行,耗时 {:.1}s", ts(), date, n, t0.elapsed().as_secs_f64()));
+        out(&format!(
+            "{} [daily] {} 复权入库 {} 行,耗时 {:.1}s",
+            ts(),
+            date,
+            n,
+            t0.elapsed().as_secs_f64()
+        ));
     } else {
         return Err("须指定 --full 或 --date YYYYMMDD".into());
     }
@@ -222,8 +341,14 @@ fn cmd_archive_month(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--raw" => { i += 1; raw = args.get(i).cloned().unwrap_or(raw); }
-            "--ym" => { i += 1; ym = args.get(i).cloned().unwrap_or_default(); }
+            "--raw" => {
+                i += 1;
+                raw = args.get(i).cloned().unwrap_or(raw);
+            }
+            "--ym" => {
+                i += 1;
+                ym = args.get(i).cloned().unwrap_or_default();
+            }
             "--dry-run" => dry = true,
             _ => {}
         }
@@ -246,7 +371,11 @@ fn cmd_archive_month(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         if p.extension().and_then(|x| x.to_str()) != Some("parquet") {
             continue;
         }
-        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
+        let stem = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
         let b = stem.as_bytes();
         if b.len() == 10 && b[4] == b'-' && b[7] == b'-' && stem.starts_with(&ym) {
             days.push(p.to_string_lossy().replace('\\', "/"));
@@ -266,7 +395,10 @@ fn cmd_archive_month(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     }
     let list = format!(
         "[{}]",
-        days.iter().map(|p| format!("'{p}'")).collect::<Vec<_>>().join(",")
+        days.iter()
+            .map(|p| format!("'{p}'"))
+            .collect::<Vec<_>>()
+            .join(",")
     );
     let q = "SELECT COUNT(*), COALESCE(SUM(vol),0), CAST(MIN(trade_time) AS VARCHAR), \
              CAST(MAX(trade_time) AS VARCHAR)";
@@ -276,10 +408,18 @@ fn cmd_archive_month(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         })?;
     out(&format!(
         "[archive] {}: {} 个日文件 / {} 行 / {} ~ {}",
-        ym, days.len(), n_src, &t0[..10], &t1[..10]
+        ym,
+        days.len(),
+        n_src,
+        &t0[..10],
+        &t1[..10]
     ));
     if dry {
-        out(&format!("[dry-run] 将写出 {} 并删除 {} 个日文件", target.display(), days.len()));
+        out(&format!(
+            "[dry-run] 将写出 {} 并删除 {} 个日文件",
+            target.display(),
+            days.len()
+        ));
         return Ok(());
     }
     let tmp = format!("{}.tmp", target.to_string_lossy()).replace('\\', "/");
@@ -309,7 +449,9 @@ fn cmd_archive_month(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     }
     out(&format!(
         "[archive] 完成: {} ({} 行) 已写入并校验, {} 个日文件已删",
-        target.display(), n_dst, removed
+        target.display(),
+        n_dst,
+        removed
     ));
     Ok(())
 }

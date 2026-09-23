@@ -131,8 +131,17 @@ A 股分钟级行情库：**后复权 1min（35.3 亿行 × 4304 交易日）、
   以及后续新增的派生/聚合/导出类正式计算
 - 新计算需求一律以子命令形式加入，照抄 `build-biz` 模式
   （全量/日更/对账三模式 + import_log 幂等 + 事务原子落库）
-- 编译：增量 release 实测 **~11 秒**；冷编译（bundled duckdb 首次拉起）只发生一次，
-  `target\` 常驻**不清理**；bash 中 cargo 不在 PATH，构建一律走 `build.py` 包装
+- **开发工作流（2026-09-23 定稿；全文见 `工作区/Rust工作流_20260923/Rust开发工作流_20260923.md`）：单 profile 制 + 四环 + 三重防呆（实测 rustc 1.98.1）：
+  ① 编辑环 `build.py check`（自动注入 --release，0.5~0.8 秒）；② 验证环 `build.py test --release`（~1.7 秒）；
+  ③ lint 门 `build.py clippy --release`（~1.2 秒）+ 格式门 `build.py fmt -- --check`（存量未 rustfmt 化，首次全量 fmt 待拍板）；
+  ④ 交付环 `build.py build --release`（增量 6.6 秒 / no-op 0.6 秒）。冷编（bundled DuckDB C++ 首次拉起）只发生一次；
+  **dev profile 全面禁用**（debug/release 各存一份 C++，碰 dev = 10~30 分钟 + 7.4 GB）—— `build.py` 硬性拦截：
+  强制注入 --release、拒绝 --profile dev、拒绝 cargo clean、CARGO_TARGET_DIR 锁定原位。
+  `target/release` **永不清理**（5.4 GB；`target/debug` 为纯残渣可删）；bash 中 cargo 不在 PATH，构建一律走 `build.py` 包装。
+- **Cargo workspace（2026-09-23 库根落地）**：`F:/A-data/Cargo.toml`（resolver=3，成员 `scripts/md_tools`，预留
+  `apps/sim_train_rs` = sim_train 迁 Rust 落点）+ `F:/A-data/.cargo/config.toml` 兜底 target-dir；全项目共享
+  一份 DuckDB C++ 缓存（新成员免二次冷编）。`Cargo.lock` 权威在库根（成员目录旧 lock 勿改）；新增成员两步 =
+  建 crate（edition 2024）→ 加进根 members。冷编触发清单（动前先告知用户）：新增/升级依赖、改 features、升级 rustc、删 target/release，均 30 分钟级。
 
 ### 二、Python —— 拉取 / 测试 / 临时（越界即违例）
 
@@ -365,6 +374,14 @@ md_tools.exe query-ind --freq day --start 20240101 --end 20260918 --out r.duckdb
 
 ## 已知陷阱（历史踩过，勿重蹈）
 
+- **cargo 碰 dev profile = DuckDB C++ 冷编黑洞**（2026-09-23 踩过）：`cargo check/build/test/clippy` 不带
+  `--release` 即 dev → `target/debug/build/libduckdb-sys-*` 另编一份 C++（10~30 分钟 + 7.4 GB/份；当日一次
+  超时任务留 12.82 GB 双份残渣已删）。`build.py` 已硬性防呆（强制 --release / 拒 --profile dev / 拒 cargo clean /
+  锁 CARGO_TARGET_DIR）。伴生坑：① 本机 cargo **联网坏**（`cargo search` 37ms 秒败，`SEC_E_NO_CREDENTIALS (0x8009030e)`）——
+  本地构建不受影响，**新增依赖**（ratatui 等）须先攻坚网络（--offline 优先 / path 依赖绕道）；② 沙箱首装 rustup 组件会留
+  **0 字节** `.cargo/bin/cargo-{clippy,fmt,miri}.exe` 代理 → cargo 报 193「不是有效的 Win32 应用程序」→ 修复 =
+  重建为 rustup.exe 硬链接；**cargo 找子命令先 CARGO_HOME/bin 后 PATH**，PATH 注入救不了坏代理；③ DSH 沙箱提权参数
+  只对「刚被拒的同一条命令」的重试生效（enforcement: partial 时子操作 Access denied 但命令 exit 0 —— 看子错误）。
 - 断电/重启归因看事件日志：`ID=1074`+`TrustedInstaller`=更新重启；
   `ID=41` 且 `BugcheckCode=0`+`PowerButtonTimestamp=0`=纯硬断电（查 UPS/供电）
 - 本机 PowerShell 不回传 stdout → `| Out-File` 落盘再读；判进程存活用 PowerShell `Get-Process`

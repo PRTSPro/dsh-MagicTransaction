@@ -9,7 +9,7 @@
 //   ATR(14):      tr=max(h-l,|h-pc|,|l-pc|)(首根 h-l), atr=ewm(tr,1/14)
 //   全部基于后复权价;ewm 对齐 pandas 默认(adjust=False + ignore_na=False,见 Ema 注释)
 use crate::out;
-use duckdb::{params, Appender, Connection};
+use duckdb::{Appender, Connection, params};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 
@@ -17,15 +17,18 @@ const IND_COLS: &str =
     "macd_dif, macd_dea, macd_hist, kdj_k, kdj_d, kdj_j, rsi_6, rsi_12, rsi_24, atr_14";
 const IND_DEFS: &str = "macd_dif DOUBLE, macd_dea DOUBLE, macd_hist DOUBLE, kdj_k DOUBLE, \
                         kdj_d DOUBLE, kdj_j DOUBLE, rsi_6 DOUBLE, rsi_12 DOUBLE, rsi_24 DOUBLE, atr_14 DOUBLE";
-const IND_HEADER: &str =
-    "macd_dif,macd_dea,macd_hist,kdj_k,kdj_d,kdj_j,rsi_6,rsi_12,rsi_24,atr_14";
+const IND_HEADER: &str = "macd_dif,macd_dea,macd_hist,kdj_k,kdj_d,kdj_j,rsi_6,rsi_12,rsi_24,atr_14";
 
 // ---- 历法(纯整数,无外部依赖) ----
 fn parse_ymd(s: &str) -> Result<(i64, i64, i64), String> {
     if s.len() != 8 || !s.chars().all(|c| c.is_ascii_digit()) {
         return Err(format!("日期须为 YYYYMMDD: {s}"));
     }
-    Ok((s[0..4].parse().unwrap(), s[4..6].parse().unwrap(), s[6..8].parse().unwrap()))
+    Ok((
+        s[0..4].parse().unwrap(),
+        s[4..6].parse().unwrap(),
+        s[6..8].parse().unwrap(),
+    ))
 }
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
@@ -82,7 +85,11 @@ struct Ema {
 }
 impl Ema {
     fn new(a: f64) -> Self {
-        Ema { y: f64::NAN, old_wt: 1.0, a }
+        Ema {
+            y: f64::NAN,
+            old_wt: 1.0,
+            a,
+        }
     }
     fn step(&mut self, x: f64) -> f64 {
         if self.y.is_nan() {
@@ -133,8 +140,11 @@ fn emit_stock(
         return Ok(0); // 区间内无数据
     }
     let wi = oi.saturating_sub(warmup);
-    let (mut e12, mut e26, mut edea) =
-        (Ema::new(2.0 / 13.0), Ema::new(2.0 / 27.0), Ema::new(2.0 / 10.0));
+    let (mut e12, mut e26, mut edea) = (
+        Ema::new(2.0 / 13.0),
+        Ema::new(2.0 / 27.0),
+        Ema::new(2.0 / 10.0),
+    );
     let (mut ek, mut ed) = (Ema::new(1.0 / 3.0), Ema::new(1.0 / 3.0));
     let (mut au6, mut ad6) = (Ema::new(1.0 / 6.0), Ema::new(1.0 / 6.0));
     let (mut au12, mut ad12) = (Ema::new(1.0 / 12.0), Ema::new(1.0 / 12.0));
@@ -165,8 +175,20 @@ fn emit_stock(
         let j = 3.0 * kv - 2.0 * dv;
         // RSI
         let diff = c - pc;
-        let up = if diff.is_nan() { f64::NAN } else if diff > 0.0 { diff } else { 0.0 };
-        let dn = if diff.is_nan() { f64::NAN } else if diff < 0.0 { -diff } else { 0.0 };
+        let up = if diff.is_nan() {
+            f64::NAN
+        } else if diff > 0.0 {
+            diff
+        } else {
+            0.0
+        };
+        let dn = if diff.is_nan() {
+            f64::NAN
+        } else if diff < 0.0 {
+            -diff
+        } else {
+            0.0
+        };
         let (au_6, ad_6) = (au6.step(up), ad6.step(dn));
         let (au_12, ad_12) = (au12.step(up), ad12.step(dn));
         let (au_24, ad_24) = (au24.step(up), ad24.step(dn));
@@ -175,8 +197,16 @@ fn emit_stock(
         let r24 = 100.0 - 100.0 / (1.0 + au_24 / ad_24);
         // ATR
         let t1 = h - l;
-        let t2 = if pc.is_nan() { f64::NAN } else { (h - pc).abs() };
-        let t3 = if pc.is_nan() { f64::NAN } else { (l - pc).abs() };
+        let t2 = if pc.is_nan() {
+            f64::NAN
+        } else {
+            (h - pc).abs()
+        };
+        let t3 = if pc.is_nan() {
+            f64::NAN
+        } else {
+            (l - pc).abs()
+        };
         let mut tr = t1;
         if !t2.is_nan() && t2 > tr {
             tr = t2;
@@ -301,15 +331,39 @@ pub fn cmd_build_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--freq" => { i += 1; freq = args.get(i).cloned().unwrap_or(freq.clone()); }
+            "--freq" => {
+                i += 1;
+                freq = args.get(i).cloned().unwrap_or(freq.clone());
+            }
             "--full" => full = true,
-            "--date" => { i += 1; date = args.get(i).cloned().unwrap_or_default(); }
-            "--start" => { i += 1; start = args.get(i).cloned().unwrap_or_default(); }
-            "--end" => { i += 1; end = args.get(i).cloned().unwrap_or_default(); }
-            "--codes" => { i += 1; codes = args.get(i).cloned().unwrap_or_default(); }
-            "--warmup" => { i += 1; warmup = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(900); }
-            "--out" => { i += 1; out_db = args.get(i).cloned().unwrap_or(out_db.clone()); }
-            "--biz" => { i += 1; biz_db = args.get(i).cloned().unwrap_or(biz_db.clone()); }
+            "--date" => {
+                i += 1;
+                date = args.get(i).cloned().unwrap_or_default();
+            }
+            "--start" => {
+                i += 1;
+                start = args.get(i).cloned().unwrap_or_default();
+            }
+            "--end" => {
+                i += 1;
+                end = args.get(i).cloned().unwrap_or_default();
+            }
+            "--codes" => {
+                i += 1;
+                codes = args.get(i).cloned().unwrap_or_default();
+            }
+            "--warmup" => {
+                i += 1;
+                warmup = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(900);
+            }
+            "--out" => {
+                i += 1;
+                out_db = args.get(i).cloned().unwrap_or(out_db.clone());
+            }
+            "--biz" => {
+                i += 1;
+                biz_db = args.get(i).cloned().unwrap_or(biz_db.clone());
+            }
             "--force" => force = true,
             "--dry-run" => dry = true,
             _ => {}
@@ -318,8 +372,10 @@ pub fn cmd_build_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     }
     let (tab, tcol, ty, bars_per_day) = freq_map(&freq)?;
     let ind_tab = format!("ind_{freq}");
-    out(&format!("[build-ind] freq={freq} full={full} date={date} start={start} end={end} \
-                  codes={codes} warmup={warmup} force={force} out={out_db}"));
+    out(&format!(
+        "[build-ind] freq={freq} full={full} date={date} start={start} end={end} \
+                  codes={codes} warmup={warmup} force={force} out={out_db}"
+    ));
 
     // 区间解析
     let (start_d, end_d): (i64, i64);
@@ -331,7 +387,11 @@ pub fn cmd_build_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
             [], |r| Ok((r.get(0)?, r.get(1)?)))?;
         start_d = to_days(&day_part(&mn).replace('-', ""))?;
         end_d = to_days(&day_part(&mx).replace('-', ""))?;
-        out(&format!("[range] 全量:{} ~ {}", fmt_days(start_d), fmt_days(end_d)));
+        out(&format!(
+            "[range] 全量:{} ~ {}",
+            fmt_days(start_d),
+            fmt_days(end_d)
+        ));
         drop(conn_chk);
     } else if !date.is_empty() {
         let d = to_days(&date)?;
@@ -355,26 +415,37 @@ pub fn cmd_build_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     conn.execute("SET temp_directory='F:/A-data/_tmp'", [])?;
     conn.execute(&format!("ATTACH '{biz_db}' AS bizread (READ_ONLY)"), [])?;
 
-    conn.execute(&format!(
-        "CREATE TABLE IF NOT EXISTS {ind_tab} (
+    conn.execute(
+        &format!(
+            "CREATE TABLE IF NOT EXISTS {ind_tab} (
             ts_code VARCHAR NOT NULL,
             {tcol} {ty} NOT NULL,
             {IND_DEFS}
-        )"), [])?;
+        )"
+        ),
+        [],
+    )?;
     conn.execute(
         "CREATE TABLE IF NOT EXISTS ind_log (
             freq VARCHAR NOT NULL, trade_date DATE NOT NULL,
             rows BIGINT, imported_at TIMESTAMP,
-            PRIMARY KEY (freq, trade_date))", [])?;
+            PRIMARY KEY (freq, trade_date))",
+        [],
+    )?;
 
     // 跳过判断(幂等)
     if !force && !dry {
         if !date.is_empty() {
             let n: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM ind_log WHERE freq=? AND trade_date=CAST(? AS DATE)",
-                [freq.as_str(), &start_ymd], |r| r.get(0))?;
+                [freq.as_str(), &start_ymd],
+                |r| r.get(0),
+            )?;
             if n > 0 {
-                out(&format!("[skip] {freq} {} 已入库(ind_log),--force 可重算", start_ymd));
+                out(&format!(
+                    "[skip] {freq} {} 已入库(ind_log),--force 可重算",
+                    start_ymd
+                ));
                 return Ok(());
             }
         } else if full && codes.is_empty() {
@@ -383,53 +454,87 @@ pub fn cmd_build_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                  FROM ind_log WHERE freq=?", [freq.as_str()], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?))
                 })?;
-            if cnt > 0 {
-                if let (Some(lo), Some(hi)) = (lo, hi) {
-                    if to_days(&lo)? <= start_d && to_days(&hi)? >= end_d {
-                        out(&format!("[skip] {freq} 全量已覆盖({lo} ~ {hi}),--force 可重建"));
-                        return Ok(());
-                    }
-                }
+            if cnt > 0
+                && let (Some(lo), Some(hi)) = (lo, hi)
+                && to_days(&lo)? <= start_d
+                && to_days(&hi)? >= end_d
+            {
+                out(&format!(
+                    "[skip] {freq} 全量已覆盖({lo} ~ {hi}),--force 可重建"
+                ));
+                return Ok(());
             }
         }
     }
 
     let cal_back = ((warmup as f64 / bars_per_day as f64) * 1.5).ceil() as i64 + 2;
     let lo_d = start_d - cal_back;
-    out(&format!("[plan] 输出 {} ~ {},预热回溯 {} 日({} 根),stock 过滤 {}",
-                 start_ymd, fmt_days(end_d), cal_back, warmup,
-                 if codes.is_empty() { "无" } else { &codes }));
+    out(&format!(
+        "[plan] 输出 {} ~ {},预热回溯 {} 日({} 根),stock 过滤 {}",
+        start_ymd,
+        fmt_days(end_d),
+        cal_back,
+        warmup,
+        if codes.is_empty() { "无" } else { &codes }
+    ));
     if dry {
         out("dry-run 结束,未写库");
         return Ok(());
     }
 
-    let code_set: HashSet<String> = codes.split(',')
-        .map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    let code_set: HashSet<String> = codes
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
 
     // staging(纯 VARCHAR/DOUBLE;事务内 CAST 入正式表)
     conn.execute("DROP TABLE IF EXISTS ind_stg_buildind", [])?;
-    conn.execute(&format!(
-        "CREATE TABLE ind_stg_buildind (ts_code VARCHAR, t VARCHAR, {IND_DEFS})"), [])?;
-    let mut sink = BuildSink { app: conn.appender("ind_stg_buildind")?, dates: HashMap::new() };
-    let sql = fetch_sql(tab, tcol, ty, if full { None } else { Some(lo_d) }, end_next, &code_set)?;
+    conn.execute(
+        &format!("CREATE TABLE ind_stg_buildind (ts_code VARCHAR, t VARCHAR, {IND_DEFS})"),
+        [],
+    )?;
+    let mut sink = BuildSink {
+        app: conn.appender("ind_stg_buildind")?,
+        dates: HashMap::new(),
+    };
+    let sql = fetch_sql(
+        tab,
+        tcol,
+        ty,
+        if full { None } else { Some(lo_d) },
+        end_next,
+        &code_set,
+    )?;
     let t0 = std::time::Instant::now();
-    let (n_stocks, n_out, n_skip) = run_stream(&conn, &sql, &code_set, &start_ymd, warmup, &mut sink)?;
+    let (n_stocks, n_out, n_skip) =
+        run_stream(&conn, &sql, &code_set, &start_ymd, warmup, &mut sink)?;
     let date_rows = std::mem::take(&mut sink.dates);
     drop(sink);
 
     // 事务提交:先删后插 + ind_log 记账(子集模式不记账,保持记账=全市场覆盖语义)
     let rng = if ty == "DATE" {
-        format!("{tcol} >= DATE '{}' AND {tcol} < DATE '{}'", start_ymd, fmt_days(end_next))
+        format!(
+            "{tcol} >= DATE '{}' AND {tcol} < DATE '{}'",
+            start_ymd,
+            fmt_days(end_next)
+        )
     } else {
-        format!("{tcol} >= TIMESTAMP '{} 00:00:00' AND {tcol} < TIMESTAMP '{} 00:00:00'",
-                start_ymd, fmt_days(end_next))
+        format!(
+            "{tcol} >= TIMESTAMP '{} 00:00:00' AND {tcol} < TIMESTAMP '{} 00:00:00'",
+            start_ymd,
+            fmt_days(end_next)
+        )
     };
     conn.execute("BEGIN TRANSACTION", [])?;
     conn.execute(&format!("DELETE FROM {ind_tab} WHERE {rng}"), [])?;
-    conn.execute(&format!(
-        "INSERT INTO {ind_tab} SELECT ts_code, CAST(t AS {ty}) AS {tcol}, {IND_COLS} \
-         FROM ind_stg_buildind"), [])?;
+    conn.execute(
+        &format!(
+            "INSERT INTO {ind_tab} SELECT ts_code, CAST(t AS {ty}) AS {tcol}, {IND_COLS} \
+         FROM ind_stg_buildind"
+        ),
+        [],
+    )?;
     if code_set.is_empty() {
         conn.execute(
             "DELETE FROM ind_log WHERE freq=? AND trade_date >= CAST(? AS DATE) AND trade_date < CAST(? AS DATE)",
@@ -443,10 +548,13 @@ pub fn cmd_build_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     conn.execute("DROP TABLE ind_stg_buildind", [])?;
     conn.execute("CHECKPOINT", [])?;
 
-    let total: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM {ind_tab}"), [], |r| r.get(0))?;
+    let total: i64 =
+        conn.query_row(&format!("SELECT COUNT(*) FROM {ind_tab}"), [], |r| r.get(0))?;
     out(&format!(
         "[done] 标的 {n_stocks}(跳过 {n_skip}),输出 {n_out} 行,{ind_tab} 表累计 {total} 行,记账 {} 日,耗时 {:.1}s",
-        date_rows.len(), t0.elapsed().as_secs_f64()));
+        date_rows.len(),
+        t0.elapsed().as_secs_f64()
+    ));
     Ok(())
 }
 
@@ -456,7 +564,9 @@ struct BuildSink<'a> {
 }
 impl IndSink for BuildSink<'_> {
     fn emit(&mut self, ts: &str, t: &str, v: &[f64; 10]) -> Result<(), Box<dyn std::error::Error>> {
-        self.app.append_row(params![ts, t, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9]])?;
+        self.app.append_row(params![
+            ts, t, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9]
+        ])?;
         *self.dates.entry(t[..10].to_string()).or_insert(0) += 1;
         Ok(())
     }
@@ -484,14 +594,38 @@ pub fn cmd_query_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--freq" => { i += 1; freq = args.get(i).cloned().unwrap_or(freq.clone()); }
-            "--date" => { i += 1; date = args.get(i).cloned().unwrap_or_default(); }
-            "--start" => { i += 1; start = args.get(i).cloned().unwrap_or_default(); }
-            "--end" => { i += 1; end = args.get(i).cloned().unwrap_or_default(); }
-            "--codes" => { i += 1; codes = args.get(i).cloned().unwrap_or_default(); }
-            "--warmup" => { i += 1; warmup = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(900); }
-            "--out" => { i += 1; out_path = args.get(i).cloned().unwrap_or_default(); }
-            "--biz" => { i += 1; biz_db = args.get(i).cloned().unwrap_or(biz_db.clone()); }
+            "--freq" => {
+                i += 1;
+                freq = args.get(i).cloned().unwrap_or(freq.clone());
+            }
+            "--date" => {
+                i += 1;
+                date = args.get(i).cloned().unwrap_or_default();
+            }
+            "--start" => {
+                i += 1;
+                start = args.get(i).cloned().unwrap_or_default();
+            }
+            "--end" => {
+                i += 1;
+                end = args.get(i).cloned().unwrap_or_default();
+            }
+            "--codes" => {
+                i += 1;
+                codes = args.get(i).cloned().unwrap_or_default();
+            }
+            "--warmup" => {
+                i += 1;
+                warmup = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(900);
+            }
+            "--out" => {
+                i += 1;
+                out_path = args.get(i).cloned().unwrap_or_default();
+            }
+            "--biz" => {
+                i += 1;
+                biz_db = args.get(i).cloned().unwrap_or(biz_db.clone());
+            }
             _ => {}
         }
         i += 1;
@@ -512,13 +646,27 @@ pub fn cmd_query_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     };
     let start_ymd = fmt_days(start_d);
     let cal_back = ((warmup as f64 / bars_per_day as f64) * 1.5).ceil() as i64 + 2;
-    let code_set: HashSet<String> = codes.split(',')
-        .map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    let code_set: HashSet<String> = codes
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
 
-    out(&format!("[query-ind] freq={freq} {} ~ {} codes={} warmup={warmup} out={}",
-                 start_ymd, fmt_days(end_d),
-                 if codes.is_empty() { "全市场" } else { &codes },
-                 if out_path.is_empty() { "stdout" } else { &out_path }));
+    out(&format!(
+        "[query-ind] freq={freq} {} ~ {} codes={} warmup={warmup} out={}",
+        start_ymd,
+        fmt_days(end_d),
+        if codes.is_empty() {
+            "全市场"
+        } else {
+            &codes
+        },
+        if out_path.is_empty() {
+            "stdout"
+        } else {
+            &out_path
+        }
+    ));
     if code_set.is_empty() && freq == "1min" {
         out("[warn] 全市场 1min 现算:输出可达数亿行,建议加 --codes/缩小区间,或 --out 落盘");
     }
@@ -557,47 +705,61 @@ pub fn cmd_query_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     let lo_d = start_d - cal_back;
     let sql = fetch_sql(tab, tcol, ty, Some(lo_d), end_d + 1, &code_set)?;
 
-    let (n_stocks, n_out, n_skip) = match mode {
-        Mode::Print(mut w) => {
-            writeln!(w, "ts_code,{tcol},{IND_HEADER}")?;
-            let mut sink = WriteSink { w: &mut *w };
-            let r = run_stream(&conn, &sql, &code_set, &start_ymd, warmup, &mut sink)?;
-            w.flush()?;
-            r
-        }
-        Mode::Parquet(ref p) => {
-            conn.execute(&format!(
-                "CREATE TABLE ind_result (ts_code VARCHAR, t VARCHAR, {IND_DEFS})"), [])?;
-            let mut sink = AppendSink { app: conn.appender("ind_result")? };
-            let r = run_stream(&conn, &sql, &code_set, &start_ymd, warmup, &mut sink)?;
-            drop(sink);
-            conn.execute(&format!(
+    let (n_stocks, n_out, n_skip) =
+        match mode {
+            Mode::Print(mut w) => {
+                writeln!(w, "ts_code,{tcol},{IND_HEADER}")?;
+                let mut sink = WriteSink { w: &mut *w };
+                let r = run_stream(&conn, &sql, &code_set, &start_ymd, warmup, &mut sink)?;
+                w.flush()?;
+                r
+            }
+            Mode::Parquet(ref p) => {
+                conn.execute(
+                    &format!("CREATE TABLE ind_result (ts_code VARCHAR, t VARCHAR, {IND_DEFS})"),
+                    [],
+                )?;
+                let mut sink = AppendSink {
+                    app: conn.appender("ind_result")?,
+                };
+                let r = run_stream(&conn, &sql, &code_set, &start_ymd, warmup, &mut sink)?;
+                drop(sink);
+                conn.execute(&format!(
                 "COPY (SELECT ts_code, CAST(t AS {ty}) AS {tcol}, {IND_COLS} FROM ind_result \
                  ORDER BY ts_code, t) TO '{p}' (FORMAT PARQUET)"), [])?;
-            r
-        }
-        Mode::DuckDb => {
-            conn.execute("DROP TABLE IF EXISTS ind_stg", [])?;
-            conn.execute(&format!(
-                "CREATE TABLE ind_stg (ts_code VARCHAR, t VARCHAR, {IND_DEFS})"), [])?;
-            let mut sink = AppendSink { app: conn.appender("ind_stg")? };
-            let r = run_stream(&conn, &sql, &code_set, &start_ymd, warmup, &mut sink)?;
-            drop(sink);
-            conn.execute(&format!(
-                "CREATE OR REPLACE TABLE ind_result AS \
-                 SELECT ts_code, CAST(t AS {ty}) AS {tcol}, {IND_COLS} FROM ind_stg"), [])?;
-            conn.execute("DROP TABLE ind_stg", [])?;
-            conn.execute("CHECKPOINT", [])?;
-            r
-        }
-    };
+                r
+            }
+            Mode::DuckDb => {
+                conn.execute("DROP TABLE IF EXISTS ind_stg", [])?;
+                conn.execute(
+                    &format!("CREATE TABLE ind_stg (ts_code VARCHAR, t VARCHAR, {IND_DEFS})"),
+                    [],
+                )?;
+                let mut sink = AppendSink {
+                    app: conn.appender("ind_stg")?,
+                };
+                let r = run_stream(&conn, &sql, &code_set, &start_ymd, warmup, &mut sink)?;
+                drop(sink);
+                conn.execute(
+                    &format!(
+                        "CREATE OR REPLACE TABLE ind_result AS \
+                 SELECT ts_code, CAST(t AS {ty}) AS {tcol}, {IND_COLS} FROM ind_stg"
+                    ),
+                    [],
+                )?;
+                conn.execute("DROP TABLE ind_stg", [])?;
+                conn.execute("CHECKPOINT", [])?;
+                r
+            }
+        };
     drop(conn);
     if out_path.ends_with(".parquet") {
         let _ = std::fs::remove_file(stg_path);
     }
     out(&format!(
         "[done] 标的 {n_stocks}(跳过 {n_skip}),输出 {n_out} 行,耗时 {:.1}s",
-        t0.elapsed().as_secs_f64()));
+        t0.elapsed().as_secs_f64()
+    ));
     Ok(())
 }
 
@@ -607,7 +769,8 @@ struct WriteSink<'a> {
 impl IndSink for WriteSink<'_> {
     fn emit(&mut self, ts: &str, t: &str, v: &[f64; 10]) -> Result<(), Box<dyn std::error::Error>> {
         writeln!(
-            self.w, "{ts},{t},{},{},{},{},{},{},{},{},{},{}",
+            self.w,
+            "{ts},{t},{},{},{},{},{},{},{},{},{},{}",
             v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9]
         )?;
         Ok(())
@@ -619,7 +782,9 @@ struct AppendSink<'a> {
 }
 impl IndSink for AppendSink<'_> {
     fn emit(&mut self, ts: &str, t: &str, v: &[f64; 10]) -> Result<(), Box<dyn std::error::Error>> {
-        self.app.append_row(params![ts, t, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9]])?;
+        self.app.append_row(params![
+            ts, t, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9]
+        ])?;
         Ok(())
     }
 }

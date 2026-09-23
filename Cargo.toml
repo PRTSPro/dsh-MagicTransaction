@@ -1,0 +1,5 @@
+[workspace]
+resolver = "3"
+members = ["scripts/md_tools", "apps/sim_train_rs"]
+# workspace 结构与四环工作流见：工作区/Rust工作流_20260923/Rust开发工作流_20260923.md
+# 迁移映射见：工作区/sim_train迁Rust_20260923/契约盘点与迁移映射_20260923.md
