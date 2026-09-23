@@ -87,15 +87,29 @@ class Palette:
         return self._wrap("36", s)
 
     def sign(self, v, s=None):
-        """按正负着色：正绿 / 负红 / 零灰（A 股以外的通用口径）"""
+        """按正负着色：**A 股口径 —— 正(涨/盈)红 / 负(跌/亏)绿 / 零灰**
+        （2026-09-22 用户拍板，全项目统一；原「正绿负红」通用口径废止）"""
         s = str(v) if s is None else s
         if not isinstance(v, (int, float)):
             return s
         if v > 0:
-            return self.green(s)
-        if v < 0:
             return self.red(s)
+        if v < 0:
+            return self.green(s)
         return self.dim(s)
+
+
+def auto_width(fallback=72, reserve=12, low=40, high=200):
+    """按终端实际列数算图表宽度（拿不到时回退 fallback）
+
+    2026-09-22：曲线图在窄宽度下会挤成一团，改为自动适配终端宽度。
+    """
+    try:
+        import shutil
+        cols = shutil.get_terminal_size().columns
+        return max(low, min(cols - reserve, high))
+    except Exception:
+        return fallback
 
 
 def color_enabled(stream=None, force_off=False):

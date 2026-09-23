@@ -12,8 +12,8 @@
 """
 import sys
 
-from . import errors, journal, views
-from .render import Palette, color_enabled
+from . import curve, errors, journal, views
+from .render import Palette, auto_width, color_enabled, table
 def _record(session, line, ok, summary):
     # 台账记录（隔离异常：磁盘故障不打断交互循环，且命令已执行仍要落账）
     try:
@@ -31,7 +31,9 @@ HELP = """命令：
   r          同行情重练（尝试 +1，解锁）
   rep        尝试对比报表
   st         重印状态面板
-  bars [k]   只看最近 k 根 K 线
+  bars [k]   只看最近 k 根 K 线（表格，看精确数值）
+  k [k]      最近 k 根 K 线蜡烛图（默认 15 根）
+  cv <代码>  净值曲线对比（逗号分隔多只，如 cv 601138.SH,601398.SH [频率] [起日]）
   ?          帮助
   q          退出"""
 
@@ -95,6 +97,54 @@ def dispatch(session, text, pal=None):
             return ("尚未开始（先 n 推进）", None)
         return (f"最近 {len(bars)} 根", views.bars_view(bars, flags_of=session.bar_flags,
                                                         pal=pal, limit=len(bars)))
+    if cmd in ("k", "candle", "candles"):
+        bars = session.recent_bars(limit=need(0) if args else 15)
+        if not bars:
+            return ("尚未开始（先 n 推进）", None)
+        return (f"最近 {len(bars)} 根（蜡烛图）",
+                views.candles_view(bars, flags_of=session.bar_flags, pal=pal,
+                                   limit=len(bars),
+                                   title="K 线蜡烛图 · "
+                                         + views.title_of(session.cfg, session.code_name),
+                                   height=14))
+    if cmd in ("cv", "curve"):
+        stacked = any(x in ("--stack", "--stacked") for x in args)
+        style = "braille"
+        for x in args:
+            if x in ("--line", "--quarter", "--braille"):
+                style = x[2:]
+            elif x.startswith("--style="):
+                style = x.split("=", 1)[1]
+        if style not in views.CURVE_STYLES:
+            raise errors.BadArgsError("风格可选：" + " / ".join(views.CURVE_STYLES))
+
+        args = [x for x in args if not x.startswith("-")]
+        if not args:
+            raise errors.BadArgsError(                "cv 需要代码：cv 601138.SH,601398.SH [频率] [起日] [--stack]")
+        freq = args[1].lower() if len(args) > 1 else "day"
+        if freq not in views.FREQ_CN:
+            raise errors.BadArgsError(f"频率无效：{freq}（可选 {'/'.join(views.FREQ_CN)}）")
+        start = args[2] if len(args) > 2 else ""
+        series, meta = curve.build_series(curve.parse_codes(args[0]), freq=freq,
+                                          start=start, smooth=5, md=session.md)
+        d0, d1 = meta["range"]
+        text = views.curve_view(
+            series, pal=pal, height=16, width=auto_width(), stacked=stacked,
+            style=style,
+            title=(f"净值曲线对比 · {views.FREQ_CN.get(freq, freq)}   {d0} ~ {d1}   "
+                   f"起点=1.000"))
+        if len(series) > 1:
+            text += "\n" + table(curve.SUMMARY_HEADERS, curve.summary_rows(series),
+                                 aligns=curve.SUMMARY_ALIGNS)
+            text += (chr(10) + "  口径：起价/终价 = 后复权收盘价（元）；净值 = 终价 ÷ 起价（起点 1.000）")
+            lead = series[0]
+            for s in series[1:]:
+                diff = lead["total_return"] - s["total_return"]
+                who = lead if diff >= 0 else s
+                text += (f"\n  相对强弱：{who['code']} 领先 "
+                         f"{s['code'] if who is lead else lead['code']} "
+                         f"{views.fmt_pct(abs(diff), signed=False)}")
+        return (f"净值对比 {len(series)} 只（{d0} ~ {d1}）", text)
     raise errors.BadArgsError(f"未知命令：{cmd}（? 看帮助）")
 
 
@@ -104,8 +154,9 @@ def panel(session, pal=None, bars=12, with_trades=True):
     blocks = [views.status_view(session.status(), session.cfg, pal)]
     rb = session.recent_bars(limit=bars)
     if rb:
-        blocks.append(views.bars_view(rb, flags_of=session.bar_flags, pal=pal,
-                                      limit=len(rb), title=f"最近 {len(rb)} 根 K 线"))
+        blocks.append(views.candles_view(rb, flags_of=session.bar_flags, pal=pal,
+                                         limit=len(rb), title=f"最近 {len(rb)} 根 K 线",
+                                         height=9))
     elif session.state["clock"] is None:
         blocks.append(pal.dim("  （尚未开始：输入 n 揭示第一根 K 线）"))
     if with_trades:
@@ -133,6 +184,7 @@ def run_console(session, clear_between=False, pal=None, show_panel=True):
         if not line:
             line = "st"
         cmd = line.split()[0].lower()
+        no_panel = cmd in ("cv", "curve")     # 曲线对比是会话外视图，不叠会话面板
         if cmd in ("q", "quit", "exit"):
             break
         if cmd in ("?", "help"):
@@ -154,6 +206,7 @@ def run_console(session, clear_between=False, pal=None, show_panel=True):
         print(pal.bold("── " + msg))
         if extra:
             print(extra)
-        print(panel(session, pal))
+        if not no_panel:
+            print(panel(session, pal))
     print(pal.dim(f"（已退出控制台；会话 {session.name} 已落盘，可用 CLI/--json 继续）"))
     return session.name

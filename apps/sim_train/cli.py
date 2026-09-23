@@ -13,13 +13,15 @@ tui 在非 tty 下退化为一次性状态输出。
 import argparse
 import csv
 import json
+import re
 import sys
+from datetime import date
 from pathlib import Path
 
-from . import errors, journal, views
+from . import curve, errors, journal, views
 from .config import DEFAULT_FEES, DEFAULT_RULES, FREQS
 from .market import MarketData, norm_time
-from .render import Palette, color_enabled, table
+from .render import Palette, auto_width, color_enabled, table
 from .session import Session, SimConfig
 from .training import IndTrainer, save_summary
 
@@ -210,7 +212,8 @@ def cmd_list(a, out):
             s = Session.load(n)
             st = s.status()
             items.append({
-                "name": n, "code": s.cfg.code, "freq": s.cfg.freq,
+                "name": n, "code": s.cfg.code,
+                "code_name": st.get("code_name") or "", "freq": s.cfg.freq,
                 "attempt": st["attempt"], "revealed": st["revealed"],
                 "total_bars": st["total_bars"], "return": st["return"],
                 "finished": st["finished"],
@@ -247,7 +250,8 @@ def cmd_report(a, out):
         out.emit("report", {"session": s.name, "rows": []},
                  "尚无记录：先 next 推进、finish 结算，再来看对比")
         return
-    text = views.report_view(rows, name=s.name, cfg=s.cfg, pal=out.pal)
+    text = views.report_view(rows, name=s.name, cfg=s.cfg, pal=out.pal,
+                             code_name=s.code_name)
     exported = None
     if a.out:
         exported = str(export_report(a.out, rows))
@@ -405,6 +409,45 @@ def _journal_cli(args, out, ok=True, summary=""):
         journal.record(name, _cmdline(args), ok=ok, summary=summary, source="cli", rev=rev)
     except Exception:
         pass
+def cmd_curve(a, out):
+    """净值曲线对比：多标的叠加（起点归一），不依赖训练会话（用户 2026-09-22 需求）"""
+    series, meta = curve.build_series(curve.parse_codes(a.codes), freq=a.freq,
+                                      start=a.start, end=a.end, smooth=a.smooth,
+                                      note=out.note)
+    d0, d1 = meta["range"]
+    title = (f"净值曲线对比 · {views.FREQ_CN.get(meta['freq'], meta['freq'])}   "
+             f"{d0} ~ {d1}   起点=1.000"
+             + (f"   {meta['smooth']} 点均线" if meta["smooth"] > 1 else ""))
+    width = a.width or auto_width()
+    text = views.curve_view(series, pal=out.pal, height=a.height, width=width,
+                            title=title, stacked=a.stacked, style=a.style)
+    if len(series) > 1:
+        text += "\n" + table(curve.SUMMARY_HEADERS, curve.summary_rows(series),
+                             aligns=curve.SUMMARY_ALIGNS)
+        text += (chr(10) + "  口径：起价/终价 = 后复权收盘价（元）；净值 = 终价 ÷ 起价（起点 1.000）；"
+                           "净值高/低 = 区间内净值极值")
+        lead = series[0]
+        for s in series[1:]:
+            diff = lead["total_return"] - s["total_return"]
+            who = lead if diff >= 0 else s
+            text += (f"\n  相对强弱：{who['code']} 领先 "
+                     f"{s['code'] if who is lead else lead['code']} "
+                     f"{views.fmt_pct(abs(diff), signed=False)}")
+    out.emit("curve", {
+        "freq": meta["freq"], "start": meta["start"], "end": meta["end"],
+        "range": meta["range"], "base": meta["base"], "smooth": meta["smooth"],
+        "series": [{"code": s["code"], "name": s["name"],
+                    "base_price": round(s["base_price"], 4),
+                    "last": round(s["last"], 6),
+                    "total_return": round(s["total_return"], 6),
+                    "last_price": round(s["last_price"], 4),
+                    "max_drawdown": round(s["max_drawdown"], 6),
+                    "high": round(s["high"], 6), "low": round(s["low"], 6),
+                    "points": [{"time": str(t), "nav": round(v, 6)}
+                               for t, v in s["points"]]} for s in series],
+    }, text)
+
+
 def cmd_ind(a, out):
     if out.as_json:
         raise errors.BadArgsError("ind 是交互式答题训练，不支持 --json")
@@ -529,6 +572,22 @@ def build_parser():
     rp.add_argument("--name", default="")
     rp.add_argument("--out", default="", help="导出路径：.csv 或 .md")
     rp.set_defaults(fn=cmd_report)
+
+    cv = sub.add_parser("curve", parents=[common],
+                        help="净值曲线对比（多标的叠加，起点归一）")
+    cv.add_argument("-c", "--codes", required=True, help="标的代码，逗号分隔（最多 5 只）")
+    cv.add_argument("-f", "--freq", default="day", choices=FREQS)
+    cv.add_argument("-s", "--start", default="", help="YYYYMMDD（缺省=当年年初）")
+    cv.add_argument("-e", "--end", default="", help="YYYYMMDD（缺省=今天）")
+    cv.add_argument("--height", type=int, default=16, help="图高（行）")
+    cv.add_argument("--stacked", action="store_true",
+                    help="分栏显示：每只一条独立曲线（叠加看不清时用）")
+    cv.add_argument("--style", default="braille", choices=views.CURVE_STYLES,
+                    help="图形风格：braille(点阵+线宽2) / line(线框) / quarter(实心块)")
+    cv.add_argument("--width", type=int, default=0, help="图宽（列；0 = 按终端宽度自动）")
+    cv.add_argument("--smooth", type=int, default=5,
+                    help="移动平均点数（默认 5，看趋势；0/1=原始日线）")
+    cv.set_defaults(fn=cmd_curve)
 
     tu = sub.add_parser("tui", help="交互面板（默认只追加/滚动安全；--full 全屏）",
                         parents=[common])

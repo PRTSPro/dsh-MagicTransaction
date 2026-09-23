@@ -63,6 +63,20 @@ $PY = F:\A-data\.venv\Scripts\python.exe
 & $PY -m sim_train watch --once --json --timeout 900 --actor user
 & $PY -m sim_train watch --follow --actor user    # 人读模式：一行一条，流过终端也不花屏
 
+# ⑥ 净值曲线对比（多标的叠加，起点归一；**不依赖训练会话**，2026-09-22 新增）
+& $PY -m sim_train curve -c 601138.SH,601398.SH -s 20260101        # 缺省到「今天」，当年年初起算
+& $PY -m sim_train curve -c 601138.SH,601398.SH --width 110 --height 18 --smooth 10
+& $PY -m sim_train curve -c A,B,C --freq 30min -s 20260901 --json  # 机器接口：序列 + 点集 + 统计
+#    参数：-c 代码（逗号分隔，最多 5 只）/ -f 频率 / -s 起 / -e 止 /
+#          --smooth 移动平均点数（默认 5，只影响形状；统计恒用原始）/ --width（0=按终端宽度自动）--height
+#    图形：**Braille 点阵 + 线宽 2 点**（2×4 点/字符，插值连线 → 连续曲线，默认）；
+           --style line（线框 ─ ╱ ╲ │）/ --style quarter（2×2 实心块，线条最粗）；
+           颜色区分序列；
+#          每列一个采样点（降采样），宽度自动适配终端（拖宽即变宽，--width 可覆盖）
+#    三种形态：默认叠加对比 / --stacked 分栏（每只一条独立曲线，叠加看不清时用）/
+#              单只（-c 只给一个代码，最清楚）；非 tty / NO_COLOR 多标的时自动分栏
+#    控制台内等价命令：cv <代码> [频率] [起日] [--stack] [--line | --quarter]
+
 # 指标形态训练（交互答题）
 & $PY -m sim_train ind -c 000001.SZ -f day -e 20240614 --window 10 --ahead 3 --limit 50
 ```
@@ -88,7 +102,7 @@ $PY = F:\A-data\.venv\Scripts\python.exe
 **交互面板（`tui` 命令）**：默认是**只追加、不重绘**的控制台 —— 每条命令打印一个完整面板块
 （状态 + 最近 K 线 + 成交），上下滚动看到的永远是完整历史，也天然适配 Agent 阅读转录。
 命令：`n [k]` 推进 · `b <股数>` / `ba <金额>` 买入 · `s <股数>` 卖出 · `f` 结算 ·
-`r` 重练 · `rep` 对比报表 · `st` 状态 · `bars [k]` 看最近 K 线 · `?` 帮助 · `q` 退出。
+`r` 重练 · `rep` 对比报表 · `st` 状态 · `bars [k]` K 线表格（精确数值）· `k [k]` K 线蜡烛图 · `?` 帮助 · `q` 退出。
 
 > ⚠️ **`--full`（textual 全屏）在本机终端不可用**（2026-09-22 实测）：textual 不启用备用屏，
 > 靠**绝对光标定位原地重绘**；而 DSH 侧边栏终端是 xterm.js + 转录回放，会把每一帧都写进滚动区

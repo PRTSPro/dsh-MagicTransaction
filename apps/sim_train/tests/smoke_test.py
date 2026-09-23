@@ -270,7 +270,7 @@ except Exception as e:
     ok("--json：缺参错误码", False, f"{type(e).__name__}: {e}")
 
 r_txt = run_cli("list")
-ok("默认输出为表格（含边框）", "┌" in r_txt.stdout and "名称" in r_txt.stdout)
+ok("默认输出为表格（含边框）", "┌" in r_txt.stdout and "简称" in r_txt.stdout)
 ok("--json 输出无表格噪声", "┌" not in r_list.stdout)
 
 rev_now = Session.load("smoke").rev
@@ -358,7 +358,47 @@ except ValueError as e:
     ok("控制台：缺参被拒", "缺少参数" in str(e), str(e))
 _panel = console.panel(s_c, _p)
 ok("控制台：面板块自洽（状态 + K 线）", "会话 smoke_console" in _panel and "K 线" in _panel)
+ok("控制台：面板 K 线块是蜡烛图", "│" in _panel and ("▓" in _panel or "█" in _panel),
+   "面板缺蜡烛图字符")
+_cand = console.dispatch(s_c, "k 10", _p)[1]
+ok("控制台：k 命令渲染蜡烛图",
+   _cand is not None and "K 线蜡烛图" in _cand and "▓" in _cand, str(_cand)[:60])
+_cand2 = console.dispatch(s_c, "bars 10", _p)[1]
+ok("控制台：bars 仍是表格（数值）", _cand2 is not None and "开" in _cand2 and "高" in _cand2,
+   str(_cand2)[:60])
+_cv_msg, _cv_txt = console.dispatch(s_c, f"cv {CODE},600593.SH day 20240102", _p)
+ok("控制台：cv 净值对比（图 + 对比表 + 相对强弱）",
+   "净值曲线对比" in _cv_txt and "相对强弱" in _cv_txt and "最大回撤" in _cv_txt,
+   str(_cv_msg))
+try:
+    console.dispatch(s_c, "cv", _p)
+    ok("控制台：cv 缺参被拒", False)
+except ValueError as e:
+    ok("控制台：cv 缺参被拒", "需要代码" in str(e), str(e))
 s_c.close()
+
+# ---------- 净值曲线对比（curve，2026-09-22 新增） ----------
+r_cv = run_cli("curve", "-c", f"{CODE},600593.SH", "-s", "20240102", "-e", "20240131",
+               "--smooth", "0")
+ok("curve：人读含曲线/图例/相对强弱",
+   "净值曲线对比" in r_cv.stdout and "相对强弱" in r_cv.stdout and "└" in r_cv.stdout,
+   r_cv.stdout[:50])
+r_cvj = run_cli("curve", "-c", f"{CODE},600593.SH", "-s", "20240102", "-e", "20240131", "--json")
+try:
+    p_cvj = json.loads(r_cvj.stdout)
+    ok("curve：--json 契约（2 序列 + 点集 + 简称）",
+       p_cvj["schema"] == 1 and p_cvj["ok"] and p_cvj["command"] == "curve"
+       and len(p_cvj["data"]["series"]) == 2
+       and all(s["points"] and s["name"] for s in p_cvj["data"]["series"]),
+       str([(s["code"], len(s["points"])) for s in p_cvj["data"]["series"]]))
+except Exception as e:
+    ok("curve：--json 契约（2 序列 + 点集 + 简称）", False, f"{type(e).__name__}: {e}")
+p_dd = json.loads(run_cli("curve", "-c", f"{CODE},{CODE},600593.SH",
+                          "-s", "20240102", "--json").stdout)
+ok("curve：重复代码去重", len(p_dd["data"]["series"]) == 2, str(len(p_dd["data"]["series"])))
+r_bad = run_cli("curve", "-c", "999999.SZ", "-s", "20240102")
+ok("curve：无数据区间报错/跳过", r_bad.returncode != 0
+   or "无数据" in (r_bad.stdout + r_bad.stderr), f"rc={r_bad.returncode}")
 
 # ================= 十二、结算守卫与 Web 控制台（v0.3.2） =================
 s_e = Session.create("smoke_empty", SimConfig(CODE, "day", START, END, CAP))

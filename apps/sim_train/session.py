@@ -231,6 +231,17 @@ class Session:
         return self._md
 
     @property
+    def code_name(self):
+        """标的简称（stock_universe；market.info 内部有缓存，表缺失时回空串）
+
+        2026-09-22 用户反馈：界面不要只给代码，要带名字。
+        """
+        try:
+            return self.md.info(self.cfg.code).get("name") or ""
+        except Exception:
+            return ""
+
+    @property
     def finished(self):
         """本尝试是否已结算（老会话无 finished 字段时按 history 推断）"""
         if "finished" in self.state:
@@ -490,6 +501,7 @@ class Session:
         bar = self.md.bar_at(self.cfg.code, self.cfg.freq, cur) if cur else None
         return {
             "name": self.name, "rev": self.rev,
+            "code_name": self.code_name,
             "attempt": self.state["attempt"], "clock": clock,
             "revealed": self.state["revealed"], "total_bars": total_bars,
             "finished": self.finished,
