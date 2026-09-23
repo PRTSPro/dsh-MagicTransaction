@@ -1,8 +1,5 @@
-//! 批次 2 写命令状态迁移互验：seed -> 真实二进制执行 -> 归一比对 stdout + 终态文件集。
-//!
-//! 归一化 = 抹除时间字段（updated_at/created_at/finished_at/ts）+ canonical 序列化；
-//! golden 经 serde roundtrip 统一数值格式（Python 1e-07 与 serde 1e-7 的表示差被抹平）。
-//! 两用例各用独立 work 子目录，cargo test 并行安全。
+//! 批次 2 写命令状态迁移互验 v2：seed -> 按 args.txt 顺序执行命令链 ->
+//! 归一比对 stdout 数组 + 终态文件集（对齐 gen_write_cases.py 同名流程）。
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -13,7 +10,6 @@ fn fixtures() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
 }
 
-/// 递归抹时间字段（对齐 gen_write_cases.norm）
 fn norm(v: &mut Value) {
     match v {
         Value::Object(map) => {
@@ -53,7 +49,6 @@ fn copy_dir(src: &Path, dst: &Path) {
     }
 }
 
-/// 终态文件集（对齐 gen_write_cases.build_state：sessions/current/journal/seq 四类）
 fn build_state(work: &Path) -> Value {
     let mut sess = serde_json::Map::new();
     let sd = work.join("sessions");
@@ -82,37 +77,45 @@ fn build_state(work: &Path) -> Value {
     json!({"sessions": sess, "current": current, "journal": entries, "seq": seq})
 }
 
-fn run_case(case: &str, args: &[&str]) {
+/// 执行 case 的命令链（args.txt 每行一条），比对 stdout 数组与终态文件集
+fn run_case(case: &str) {
     let fx = fixtures();
     let seed = fx.join("seed");
     let work = fx.join("work").join(case);
     let _ = std::fs::remove_dir_all(&work);
     copy_dir(&seed, &work);
 
+    let args_txt = std::fs::read_to_string(fx.join("cases").join(case).join("args.txt"))
+        .expect("read args.txt");
     let bin = env!("CARGO_BIN_EXE_sim_train");
-    let out = Command::new(bin)
-        .env("SIM_TRAIN_DATA", &work)
-        .args(args)
-        .output()
-        .expect("spawn sim_train");
-    assert!(
-        out.status.success(),
-        "[{case}] exit {:?} stderr: {} stdout: {}",
-        out.status.code(),
-        String::from_utf8_lossy(&out.stderr),
-        String::from_utf8_lossy(&out.stdout)
-    );
+    let mut gots: Vec<Value> = Vec::new();
+    for line in args_txt.lines().filter(|l| !l.trim().is_empty()) {
+        let argv: Vec<&str> = line.split_whitespace().collect();
+        let out = Command::new(bin)
+            .env("SIM_TRAIN_DATA", &work)
+            .args(&argv)
+            .output()
+            .expect("spawn sim_train");
+        assert!(
+            !out.stdout.is_empty(),
+            "[{case}] empty stdout for {line:?} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v: Value = serde_json::from_slice(&out.stdout).expect(&format!("stdout json: {line}"));
+        gots.push(v);
+    }
 
-    // stdout 比对
-    let got: Value = serde_json::from_slice(&out.stdout).expect("stdout json");
-    let exp: Value = serde_json::from_str(
+    let exp_stdout: Value = serde_json::from_str(
         &std::fs::read_to_string(fx.join("cases").join(case).join("stdout.golden"))
             .expect("read stdout.golden"),
     )
     .expect("stdout.golden json");
-    assert_eq!(canon(got), exp.to_string(), "[{case}] stdout diff");
+    assert_eq!(
+        canon(Value::Array(gots)),
+        exp_stdout.to_string(),
+        "[{case}] stdout diff"
+    );
 
-    // 终态文件集比对
     let got_f = canon(build_state(&work));
     let exp_f: Value = serde_json::from_str(
         &std::fs::read_to_string(fx.join("cases").join(case).join("files.golden"))
@@ -124,28 +127,30 @@ fn run_case(case: &str, args: &[&str]) {
 
 #[test]
 fn rm_transitions_state() {
-    run_case("rm", &["rm", "seed_rm", "-y", "--json"]);
+    run_case("rm");
 }
 
 #[test]
 fn new_transitions_state() {
-    run_case(
-        "new",
-        &[
-            "new",
-            "-c",
-            "600519.SH",
-            "-f",
-            "day",
-            "-s",
-            "20240603",
-            "-e",
-            "20240628",
-            "-k",
-            "2000000",
-            "--name",
-            "seed_new",
-            "--json",
-        ],
-    );
+    run_case("new");
+}
+
+#[test]
+fn next_transitions_state() {
+    run_case("next");
+}
+
+#[test]
+fn trade_chain_transitions_state() {
+    run_case("trade");
+}
+
+#[test]
+fn replay_transitions_state() {
+    run_case("replay");
+}
+
+#[test]
+fn conflict_rejects_without_write() {
+    run_case("conflict");
 }

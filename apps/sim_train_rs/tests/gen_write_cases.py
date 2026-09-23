@@ -1,9 +1,7 @@
 # -*- coding: utf-8 -*-
-"""写命令黄金生成器（批次 2）：seed -> Python 版执行 -> 归一化 stdout + 终态文件集。
+"""写命令黄金生成器 v2（多命令链）：seed -> Python 版顺序执行 -> 归一 stdout 数组 + 终态文件集。
 
-归一化：抹除时间字段（updated_at / created_at / finished_at / ts）后 sort_keys canonical ——
-Rust 侧 test 对同一 work 流程跑真实二进制，比对时 golden 经 serde roundtrip 统一数值格式。
-用法：F:/A-data/.venv/Scripts/python.exe tests/gen_write_cases.py
+用法：F:/A-data/.venv/Scripts/python.exe tests/gen_write_cases.py [case...]
 """
 import json
 import os
@@ -34,6 +32,14 @@ def canon(o):
     return json.dumps(norm(o), sort_keys=True, ensure_ascii=False)
 
 
+def run_py(args, work):
+    env = dict(os.environ)
+    env["SIM_TRAIN_DATA"] = str(work)
+    env["PYTHONIOENCODING"] = "utf-8"
+    return subprocess.run([PY, "-m", "sim_train", *args],
+                          cwd=str(APPS), env=env, capture_output=True)
+
+
 def build_state(work: Path):
     sess = {}
     sd = work / "sessions"
@@ -54,38 +60,72 @@ def build_state(work: Path):
     return {"sessions": sess, "current": current, "journal": entries, "seq": seq}
 
 
-def gen(case, args):
+def build_seed_eng():
+    """在隔离目录用 Python 版 new 生成干净初始会话（不污染 seed 的 journal/current）"""
+    tmp = WORK / "_seedgen"
+    shutil.rmtree(tmp, ignore_errors=True)
+    tmp.mkdir(parents=True)
+    r = run_py(["new", "-c", "600519.SH", "-f", "day", "-s", "20240603",
+                "-e", "20240628", "-k", "5000000", "--name", "seed_eng", "--json"], tmp)
+    if r.returncode != 0:
+        raise SystemExit(f"seed_eng gen failed: {r.stderr.decode('utf-8', 'replace')}")
+    shutil.copy(tmp / "sessions" / "seed_eng.json",
+                SEED / "sessions" / "seed_eng.json")
+    shutil.rmtree(tmp, ignore_errors=True)
+    print("[seed_eng] generated (isolated tmp, seed journal untouched)")
+
+
+def gen(case, cmds, expect_rc=0):
     work = WORK / case
     shutil.rmtree(work, ignore_errors=True)
     shutil.copytree(SEED, work)
-    env = dict(os.environ)
-    env["SIM_TRAIN_DATA"] = str(work)
-    env["PYTHONIOENCODING"] = "utf-8"
-    r = subprocess.run([PY, "-m", "sim_train", *args],
-                       cwd=str(APPS), env=env, capture_output=True)
-    out = r.stdout.decode("utf-8", errors="replace")
-    err = r.stderr.decode("utf-8", errors="replace")
-    if r.returncode != 0:
-        raise SystemExit(f"[{case}] exit={r.returncode} stdout={out} stderr={err}")
-    stdout_obj = json.loads(out)
-    state = build_state(work)
+    outs = []
+    rcs = []
+    for args in cmds:
+        r = run_py(args, work)
+        rcs.append(r.returncode)
+        out = r.stdout.decode("utf-8", errors="replace")
+        if r.returncode != expect_rc and not (expect_rc == 1 and r.returncode == 1):
+            raise SystemExit(
+                f"[{case}] rc={r.returncode} (expect {expect_rc}) args={args} "
+                f"stdout={out} stderr={r.stderr.decode('utf-8', 'replace')}")
+        outs.append(json.loads(out))
     d = CASES / case
     d.mkdir(parents=True, exist_ok=True)
-    (d / "args.txt").write_text(" ".join(args), encoding="utf-8")
-    (d / "stdout.golden").write_text(canon(stdout_obj), encoding="utf-8")
-    (d / "files.golden").write_text(canon(state), encoding="utf-8")
-    print(f"[{case}] OK  stdout={len(canon(stdout_obj))}B  files={len(canon(state))}B")
-    return stdout_obj, state
+    (d / "args.txt").write_text(
+        chr(10).join(" ".join(a) for a in cmds), encoding="utf-8")
+    (d / "stdout.golden").write_text(canon(outs), encoding="utf-8")
+    (d / "files.golden").write_text(canon(build_state(work)), encoding="utf-8")
+    print(f"[{case}] OK rcs={rcs} cmds={len(cmds)} "
+          f"stdout={len(canon(outs))}B files={len(canon(build_state(work)))}B")
 
+
+CHAIN = ["--name", "seed_eng", "--json"]
+CASES_DEF = [
+    ("rm", [["rm", "seed_rm", "-y", "--json"]], 0),
+    ("new", [["new", "-c", "600519.SH", "-f", "day", "-s", "20240603",
+              "-e", "20240628", "-k", "2000000", "--name", "seed_new", "--json"]], 0),
+    ("next", [["next", "-n", "3", *CHAIN]], 0),
+    ("trade", [
+        ["next", "-n", "2", *CHAIN],
+        ["buy", "100", *CHAIN],
+        ["buy", "--amount", "1500000", *CHAIN],
+        ["next", "-n", "3", *CHAIN],
+        ["sell", "100", *CHAIN],
+        ["finish", *CHAIN],
+    ], 0),
+    ("replay", [
+        ["next", "-n", "1", *CHAIN],
+        ["replay", *CHAIN],
+        ["replay", *CHAIN],
+    ], 0),
+    ("conflict", [["next", "--if-rev", "999", *CHAIN]], 1),
+]
 
 if __name__ == "__main__":
-    so1, st1 = gen("rm", ["rm", "seed_rm", "-y", "--json"])
-    so2, st2 = gen("new", ["new", "-c", "600519.SH", "-f", "day",
-                           "-s", "20240603", "-e", "20240628", "-k", "2000000",
-                           "--name", "seed_new", "--json"])
-    print("rm stdout:", json.dumps(so1, ensure_ascii=False)[:300])
-    print("rm journal tail:", json.dumps(st1["journal"][-1], ensure_ascii=False)[:400])
-    print("rm seq:", st1["seq"], " current:", st1["current"], " sessions:", list(st1["sessions"]))
-    print("new stdout:", json.dumps(so2, ensure_ascii=False)[:400])
-    print("new journal tail:", json.dumps(st2["journal"][-1], ensure_ascii=False)[:400])
-    print("new seq:", st2["seq"], " current:", st2["current"], " sessions:", list(st2["sessions"]))
+    only = sys.argv[1:]
+    build_seed_eng()
+    for case, cmds, rc in CASES_DEF:
+        if only and case not in only:
+            continue
+        gen(case, cmds, rc)

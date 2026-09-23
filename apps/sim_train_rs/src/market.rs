@@ -4,6 +4,43 @@ use duckdb::{AccessMode, Config, Connection};
 
 const DB_V2: &str = "F:/A-data/minute_v2.duckdb";
 
+/// 对齐 _iso()/datetime.isoformat()：datetime 用 T 分隔（DATE 无差别）
+pub fn py_iso_time(v: &str) -> String {
+    if v.len() > 10 {
+        v.replacen(' ', "T", 1)
+    } else {
+        v.to_string()
+    }
+}
+
+/// next_bar 的全列行（对齐 market.next_bar 返回的 dict 8 列）
+pub struct BarFull {
+    pub ts_code: String,
+    pub time: String,
+    pub open: Option<f64>,
+    pub high: Option<f64>,
+    pub low: Option<f64>,
+    pub close: Option<f64>,
+    pub vol: Option<i64>,
+    pub amount: Option<f64>,
+}
+
+impl BarFull {
+    /// _jsonable 序列化：time 走 isoformat（T 分隔），NULL -> null
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "ts_code": self.ts_code,
+            "time": py_iso_time(&self.time),
+            "open": self.open,
+            "high": self.high,
+            "low": self.low,
+            "close": self.close,
+            "vol": self.vol,
+            "amount": self.amount,
+        })
+    }
+}
+
 /// 对齐 market.norm_time 的字符串分支：<=10 字符视作日期（YYYY-MM-DD 或 YYYYMMDD，
 /// 8 位插横线归一 —— duckdb 的 CAST 不认 8 位，Python 侧由 fromisoformat 转 date 对象）；
 /// DATE 列遇带时间参数截日期（对齐 norm_time 的 datetime -> date 分支）；
@@ -174,5 +211,63 @@ impl Market {
             out.push(row.map_err(|e| format!("DbError: bars 行失败：{e}"))?);
         }
         Ok(out)
+    }
+
+    /// 对齐 next_bar：严格晚于 after（缺省则从 start 起）且不晚于 until 的下一根，全列
+    pub fn next_bar(
+        &self,
+        code: &str,
+        freq: &str,
+        after: Option<&str>,
+        start: &str,
+        until: &str,
+    ) -> Result<Option<BarFull>, String> {
+        let (tab, tcol, is_date) = Self::freq_src(freq)?;
+        let cast = if is_date {
+            "CAST(? AS DATE)"
+        } else {
+            "CAST(? AS TIMESTAMP)"
+        };
+        // 对齐 next_bar：after 非空 -> 严格晚于；否则从 start 起；until 恒 <=
+        let a_n = after.map(|a| norm_param(a, is_date)).transpose()?;
+        let s_n = if a_n.is_none() {
+            Some(norm_param(start, is_date)?)
+        } else {
+            None
+        };
+        let un = norm_param(until, is_date)?;
+        let (cmp, bound) = match (a_n.as_deref(), s_n.as_deref()) {
+            (Some(a), _) => (">", a),
+            (None, Some(s)) => (">=", s),
+            _ => unreachable!("a_n/s_n 恰有一个"),
+        };
+        let q = format!(
+            "SELECT ts_code, CAST({tcol} AS VARCHAR) AS time, open, high, low, close, vol, amount FROM {tab} WHERE ts_code = ? AND {tcol} {cmp} {cast} AND {tcol} <= {cast} ORDER BY {tcol} ASC LIMIT 1"
+        );
+        let mut stmt = self
+            .conn
+            .prepare(&q)
+            .map_err(|e| format!("DbError: next_bar prepare 失败：{e}"))?;
+        let params = [code, bound, un.as_str()];
+        let mut rows = stmt
+            .query_map(params, |r| {
+                Ok(BarFull {
+                    ts_code: r.get(0)?,
+                    time: r.get(1)?,
+                    open: r.get(2)?,
+                    high: r.get(3)?,
+                    low: r.get(4)?,
+                    close: r.get(5)?,
+                    vol: r.get(6)?,
+                    amount: r.get(7)?,
+                })
+            })
+            .map_err(|e| format!("DbError: next_bar 失败：{e}"))?;
+        if let Some(row) = rows.next() {
+            return Ok(Some(
+                row.map_err(|e| format!("DbError: next_bar 行失败：{e}"))?,
+            ));
+        }
+        Ok(None)
     }
 }

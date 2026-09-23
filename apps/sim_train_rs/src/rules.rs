@@ -58,3 +58,17 @@ pub fn bar_flags(
     }
     flags
 }
+
+/// 对齐 block_reason：按方向给出拒单原因；可成交返回 None
+pub fn block_reason(side: &str, flags: &[&str]) -> Option<&'static str> {
+    if flags.contains(&"停牌") {
+        return Some("零成交（停牌/无成交），无法成交");
+    }
+    if side == "buy" && flags.contains(&"涨停") {
+        return Some("收盘涨停封板，买不到");
+    }
+    if side == "sell" && flags.contains(&"跌停") {
+        return Some("收盘跌停封板，卖不出");
+    }
+    None
+}

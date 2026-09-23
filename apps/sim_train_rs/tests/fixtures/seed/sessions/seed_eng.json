@@ -1,0 +1,36 @@
+{
+ "name": "seed_eng",
+ "config": {
+  "code": "600519.SH",
+  "freq": "day",
+  "start": "2024-06-03",
+  "end": "2024-06-28",
+  "capital": 5000000.0,
+  "fees": {
+   "commission_rate": 0.00025,
+   "min_commission": 5.0,
+   "stamp_tax": 0.0005,
+   "slippage_bp": 1.0,
+   "lot": 100
+  },
+  "rules": {
+   "zero_vol": true,
+   "limit": true,
+   "limit_tol": 0.002
+  },
+  "note": ""
+ },
+ "state": {
+  "attempt": 1,
+  "clock": null,
+  "revealed": 0,
+  "first_close": null,
+  "last_close": null,
+  "equity_curve": [],
+  "history": [],
+  "finished": false,
+  "rev": 1,
+  "created_at": "2026-09-23T11:28:06"
+ },
+ "updated_at": "2026-09-23T11:28:06"
+}

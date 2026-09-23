@@ -14,6 +14,7 @@
 #![allow(linker_messages)] // MSVC link.exe stdout noise
 mod curve;
 mod emit;
+mod engine;
 mod journal;
 mod locking;
 mod market;
@@ -68,10 +69,21 @@ impl From<String> for Fail {
             biz("bad_args", m)
         } else if let Some(m) = msg.strip_prefix("not_found: ") {
             biz("not_found", m)
+        } else if msg.starts_with("OSError: NotFound") {
+            biz("not_found", msg)
         } else if let Some(m) = msg.strip_prefix("conflict: ") {
             biz("conflict", m)
         } else if let Some(m) = msg.strip_prefix("error: ") {
             biz("error", m)
+        } else if let Some(m) = msg.strip_prefix("finished: ") {
+            biz("finished", m)
+        } else if let Some(m) = msg.strip_prefix("not_started: ") {
+            biz("not_started", m)
+        } else if let Some(m) = msg.strip_prefix("rejected: ") {
+            biz("rejected", m)
+        } else if msg.starts_with("ValueError: ") || msg.starts_with("TypeError: ") {
+            // Python 兜底：fail(cmd, "internal", f"{type}: {e}") —— 保留类型名前缀、exit 3
+            internal(msg)
         } else if let Some(m) = msg.strip_prefix("internal: ") {
             internal(m)
         } else {
@@ -108,6 +120,11 @@ fn main() -> ExitCode {
         "status" => cmd_status(rest),
         "report" => cmd_report(rest),
         "curve" => cmd_curve(rest),
+        "next" => cmd_next(rest),
+        "buy" => cmd_buy(rest),
+        "sell" => cmd_sell(rest),
+        "finish" => cmd_finish(rest),
+        "replay" => cmd_replay(rest),
         "rm" => cmd_rm(rest),
         "new" => cmd_new(rest),
         other => Err(usage(format!(
@@ -718,5 +735,319 @@ fn cmd_new(rest: &[String]) -> CmdResult {
         "warnings": warnings,
     });
     println!("{}", emit::ok("new", &data));
+    Ok(())
+}
+
+/// sim_train next [-n K] [--name N] [--if-rev R] [--json]
+fn cmd_next(rest: &[String]) -> CmdResult {
+    let mut as_json = false;
+    let mut name: Option<String> = None;
+    let mut expect_rev: Option<String> = None;
+    let mut n: i64 = 1;
+    let mut i = 0;
+    while i < rest.len() {
+        let mut missing = false;
+        let a = rest[i].clone();
+        let take = |i: &mut usize| -> Option<String> {
+            *i += 1;
+            rest.get(*i).cloned()
+        };
+        match a.as_str() {
+            "--json" => as_json = true,
+            "--no-color" => {}
+            "--if-rev" => match take(&mut i) {
+                Some(v) => expect_rev = Some(v),
+                None => missing = true,
+            },
+            "--name" => match take(&mut i) {
+                Some(v) => name = Some(v),
+                None => missing = true,
+            },
+            "-n" => match take(&mut i) {
+                Some(v) => match v.parse::<i64>() {
+                    Ok(k) => n = k,
+                    Err(_) => return Err(usage(format!("-n 须为整数：{v}"))),
+                },
+                None => missing = true,
+            },
+            s if s.starts_with("--") || s.starts_with('-') => {
+                return Err(usage(format!("未知参数：{s}")));
+            }
+            s => return Err(usage(format!("next 不接受位置参数：{s}"))),
+        }
+        if missing {
+            return Err(usage(format!("{a} 缺少值")));
+        }
+        i += 1;
+    }
+    if !as_json {
+        return human_hint("next");
+    }
+    journal::set_fields(journal::Fields {
+        name: name.clone().unwrap_or_default(),
+        n: Some(n),
+        ..Default::default()
+    });
+    let target = pick_target(name.as_deref())?;
+    let mut eng = engine::Engine::load(&target, expect_rev.as_deref()).map_err(Fail::from)?;
+    let mkt = market::Market::open().map_err(internal)?;
+    let bars = eng.next(n, &mkt).map_err(Fail::from)?;
+    let st = eng.status(&mkt).map_err(Fail::from)?;
+    let data = json!({"bars": bars, "status": st});
+    println!("{}", emit::ok("next", &data));
+    Ok(())
+}
+
+/// sim_train buy [qty] [--amount A] [--note S] [--name N] [--if-rev R] [--json]
+fn cmd_buy(rest: &[String]) -> CmdResult {
+    let mut as_json = false;
+    let mut name: Option<String> = None;
+    let mut expect_rev: Option<String> = None;
+    let mut qty: Option<i64> = None;
+    let mut amount: Option<f64> = None;
+    let mut note = String::new();
+    let mut i = 0;
+    while i < rest.len() {
+        let mut missing = false;
+        let a = rest[i].clone();
+        let take = |i: &mut usize| -> Option<String> {
+            *i += 1;
+            rest.get(*i).cloned()
+        };
+        match a.as_str() {
+            "--json" => as_json = true,
+            "--no-color" => {}
+            "--if-rev" => match take(&mut i) {
+                Some(v) => expect_rev = Some(v),
+                None => missing = true,
+            },
+            "--name" => match take(&mut i) {
+                Some(v) => name = Some(v),
+                None => missing = true,
+            },
+            "--note" => match take(&mut i) {
+                Some(v) => note = v,
+                None => missing = true,
+            },
+            "--amount" => match take(&mut i) {
+                Some(v) => match v.parse::<f64>() {
+                    Ok(x) => amount = Some(x),
+                    Err(_) => return Err(usage(format!("--amount 须为数值：{v}"))),
+                },
+                None => missing = true,
+            },
+            s if s.starts_with("--") || s.starts_with('-') => {
+                return Err(usage(format!("未知参数：{s}")));
+            }
+            s => {
+                if qty.is_some() {
+                    return Err(usage(format!("buy 不接受多个位置参数：{s}")));
+                }
+                match s.parse::<i64>() {
+                    Ok(q) => qty = Some(q),
+                    Err(_) => return Err(usage(format!("qty 须为整数：{s}"))),
+                }
+            }
+        }
+        if missing {
+            return Err(usage(format!("{a} 缺少值")));
+        }
+        i += 1;
+    }
+    if !as_json {
+        return human_hint("buy");
+    }
+    journal::set_fields(journal::Fields {
+        name: name.clone().unwrap_or_default(),
+        qty,
+        amount,
+        ..Default::default()
+    });
+    let target = pick_target(name.as_deref())?;
+    let mut eng = engine::Engine::load(&target, expect_rev.as_deref()).map_err(Fail::from)?;
+    let mkt = market::Market::open().map_err(internal)?;
+    // 对齐 cmd_buy：amount 真值优先，其次 qty 真值，否则 bad_args
+    let tr = if let Some(am) = amount.filter(|x| *x > 0.0) {
+        eng.buy_amount(am, &note, &mkt).map_err(Fail::from)?
+    } else if let Some(q) = qty.filter(|q| *q != 0) {
+        eng.buy(q, &note, &mkt).map_err(Fail::from)?
+    } else {
+        return Err(biz("bad_args", "买入需给 qty 或 --amount"));
+    };
+    let st = eng.status(&mkt).map_err(Fail::from)?;
+    let data = json!({"trade": tr, "status": st});
+    println!("{}", emit::ok("buy", &data));
+    Ok(())
+}
+
+/// sim_train sell QTY [--note S] [--name N] [--if-rev R] [--json]
+fn cmd_sell(rest: &[String]) -> CmdResult {
+    let mut as_json = false;
+    let mut name: Option<String> = None;
+    let mut expect_rev: Option<String> = None;
+    let mut qty: Option<i64> = None;
+    let mut note = String::new();
+    let mut i = 0;
+    while i < rest.len() {
+        let mut missing = false;
+        let a = rest[i].clone();
+        let take = |i: &mut usize| -> Option<String> {
+            *i += 1;
+            rest.get(*i).cloned()
+        };
+        match a.as_str() {
+            "--json" => as_json = true,
+            "--no-color" => {}
+            "--if-rev" => match take(&mut i) {
+                Some(v) => expect_rev = Some(v),
+                None => missing = true,
+            },
+            "--name" => match take(&mut i) {
+                Some(v) => name = Some(v),
+                None => missing = true,
+            },
+            "--note" => match take(&mut i) {
+                Some(v) => note = v,
+                None => missing = true,
+            },
+            s if s.starts_with("--") || s.starts_with('-') => {
+                return Err(usage(format!("未知参数：{s}")));
+            }
+            s => {
+                if qty.is_some() {
+                    return Err(usage(format!("sell 不接受多个位置参数：{s}")));
+                }
+                match s.parse::<i64>() {
+                    Ok(q) => qty = Some(q),
+                    Err(_) => return Err(usage(format!("qty 须为整数：{s}"))),
+                }
+            }
+        }
+        if missing {
+            return Err(usage(format!("{a} 缺少值")));
+        }
+        i += 1;
+    }
+    if !as_json {
+        return human_hint("sell");
+    }
+    let Some(q) = qty else {
+        // argparse required positional -> exit 2
+        return Err(usage("the following arguments are required: qty"));
+    };
+    journal::set_fields(journal::Fields {
+        name: name.clone().unwrap_or_default(),
+        qty: Some(q),
+        ..Default::default()
+    });
+    let target = pick_target(name.as_deref())?;
+    let mut eng = engine::Engine::load(&target, expect_rev.as_deref()).map_err(Fail::from)?;
+    let mkt = market::Market::open().map_err(internal)?;
+    let tr = eng.sell(q, &note, &mkt).map_err(Fail::from)?;
+    let st = eng.status(&mkt).map_err(Fail::from)?;
+    let data = json!({"trade": tr, "status": st});
+    println!("{}", emit::ok("sell", &data));
+    Ok(())
+}
+
+/// sim_train finish [--name N] [--if-rev R] [--json]
+fn cmd_finish(rest: &[String]) -> CmdResult {
+    let mut as_json = false;
+    let mut name: Option<String> = None;
+    let mut expect_rev: Option<String> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        let mut missing = false;
+        let a = rest[i].clone();
+        let take = |i: &mut usize| -> Option<String> {
+            *i += 1;
+            rest.get(*i).cloned()
+        };
+        match a.as_str() {
+            "--json" => as_json = true,
+            "--no-color" => {}
+            "--if-rev" => match take(&mut i) {
+                Some(v) => expect_rev = Some(v),
+                None => missing = true,
+            },
+            "--name" => match take(&mut i) {
+                Some(v) => name = Some(v),
+                None => missing = true,
+            },
+            s if s.starts_with("--") || s.starts_with('-') => {
+                return Err(usage(format!("未知参数：{s}")));
+            }
+            s => return Err(usage(format!("finish 不接受位置参数：{s}"))),
+        }
+        if missing {
+            return Err(usage(format!("{a} 缺少值")));
+        }
+        i += 1;
+    }
+    if !as_json {
+        return human_hint("finish");
+    }
+    journal::set_fields(journal::Fields {
+        name: name.clone().unwrap_or_default(),
+        ..Default::default()
+    });
+    let target = pick_target(name.as_deref())?;
+    let mut eng = engine::Engine::load(&target, expect_rev.as_deref()).map_err(Fail::from)?;
+    let mkt = market::Market::open().map_err(internal)?;
+    let result = eng.finish().map_err(Fail::from)?;
+    let st = eng.status(&mkt).map_err(Fail::from)?;
+    let data = json!({"result": result, "status": st});
+    println!("{}", emit::ok("finish", &data));
+    Ok(())
+}
+
+/// sim_train replay [--name N] [--if-rev R] [--json]
+fn cmd_replay(rest: &[String]) -> CmdResult {
+    let mut as_json = false;
+    let mut name: Option<String> = None;
+    let mut expect_rev: Option<String> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        let mut missing = false;
+        let a = rest[i].clone();
+        let take = |i: &mut usize| -> Option<String> {
+            *i += 1;
+            rest.get(*i).cloned()
+        };
+        match a.as_str() {
+            "--json" => as_json = true,
+            "--no-color" => {}
+            "--if-rev" => match take(&mut i) {
+                Some(v) => expect_rev = Some(v),
+                None => missing = true,
+            },
+            "--name" => match take(&mut i) {
+                Some(v) => name = Some(v),
+                None => missing = true,
+            },
+            s if s.starts_with("--") || s.starts_with('-') => {
+                return Err(usage(format!("未知参数：{s}")));
+            }
+            s => return Err(usage(format!("replay 不接受位置参数：{s}"))),
+        }
+        if missing {
+            return Err(usage(format!("{a} 缺少值")));
+        }
+        i += 1;
+    }
+    if !as_json {
+        return human_hint("replay");
+    }
+    journal::set_fields(journal::Fields {
+        name: name.clone().unwrap_or_default(),
+        ..Default::default()
+    });
+    let target = pick_target(name.as_deref())?;
+    let mut eng = engine::Engine::load(&target, expect_rev.as_deref()).map_err(Fail::from)?;
+    let mkt = market::Market::open().map_err(internal)?;
+    let previous = eng.replay().map_err(Fail::from)?;
+    let st = eng.status(&mkt).map_err(Fail::from)?;
+    let data = json!({"previous": previous, "status": st});
+    println!("{}", emit::ok("replay", &data));
     Ok(())
 }

@@ -1,1 +1,1 @@
-{"command": "rm", "data": {"name": "seed_rm", "removed": "F:\\A-data\\apps\\sim_train_rs\\tests\\fixtures\\work\\rm\\sessions\\seed_rm.json"}, "ok": true, "schema": 1}
+[{"command": "rm", "data": {"name": "seed_rm", "removed": "F:\\A-data\\apps\\sim_train_rs\\tests\\fixtures\\work\\rm\\sessions\\seed_rm.json"}, "ok": true, "schema": 1}]

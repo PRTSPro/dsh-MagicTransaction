@@ -1,0 +1,6 @@
+next -n 2 --name seed_eng --json
+buy 100 --name seed_eng --json
+buy --amount 1500000 --name seed_eng --json
+next -n 3 --name seed_eng --json
+sell 100 --name seed_eng --json
+finish --name seed_eng --json
