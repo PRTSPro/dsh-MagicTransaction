@@ -46,3 +46,6 @@ _probe*
 元数据/_备份/
 # ---- sim_train_rs 写命令互验执行现场（gen/test 每次重建，勿入库）----
 apps/sim_train_rs/tests/fixtures/work/
+
+# ---- 过程性 Python（模拟交易过渡实现，最终重构为 Rust）：独立本地仓管理，不入远端 ----
+apps/sim_train/
