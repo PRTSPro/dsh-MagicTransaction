@@ -109,11 +109,26 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
 
     keep = {k: v for k, v in pl.items()
             if k in ("strategy", "bars", "out_dir", "fill_mode", "defer_max")}
+    # 回测区间过滤（可选）：快照可向前多备预热余量（指标预热），下单窗口用 start/end 界定
+    start, end = pl.get("start"), pl.get("end")
+
+    def _clip(df):
+        if not start and not end:
+            return df
+        ts = df["time"].astype(str).str[:10]
+        m = pd.Series(True, index=df.index)
+        if start:
+            m &= ts >= str(start)
+        if end:
+            m &= ts <= str(end)
+        return df.loc[m].reset_index(drop=True)
     # 仓位口径（policy 在策略 CONFIG）：params.size_fraction / params.pct_per_position → 引擎
     _sf = (strat.params or {}).get("size_fraction") or (strat.params or {}).get("pct_per_position")
     size_extra = ["--size-fraction", str(float(_sf))] if _sf else []
     if pl.get("capital"):                    # 同资金对照用（lot 取整粒度受资金规模影响）
         size_extra += ["--capital", str(float(pl["capital"]))]
+    if pl.get("sell_fill"):                  # 分侧成交时点（对齐 CHESHI：买 T+1 开盘 / 卖触发日收盘）
+        size_extra += ["--sell-fill", str(pl["sell_fill"])]
 
     # ---------- 单遍路径（无 manage：零回归） ----------
     if strat.manage is None:
@@ -135,7 +150,7 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
 
     entries = str(out_dir / "entries.parquet")
     info = run_to_parquet(strat, bars, entries)
-    entries_df = pd.read_parquet(entries)
+    entries_df = _clip(pd.read_parquet(entries))
     # 试跑只喂**买入**（manage 接管出场：信号下跌沿不进试跑，否则试跑持仓被信号卖平）
     buys = entries_df.loc[entries_df["action"] == "buy"]
     if buys.empty:

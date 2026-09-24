@@ -44,8 +44,11 @@ CONFIG = {
         "partial_take": 0.12,      # 12% 部分止盈（卖半）
         "trail_atr": 1.5,          # ATR 追踪倍数
         "trail_arm": 0.03,         # 盈利 >3% 才启动追踪
-        "hard_stop": 0.95,         # entry×0.95 硬止损
+        "hard_stop": 0.95,         # entry×0.95（与 ATR 止损取 min —— 原版语义：取更低者）
         "atr_stop_mult": 2.0,      # entry − 2×ATR
+        "stop_loss": -0.10,        # **原版引擎级硬止损**（CHESHI config，引擎在收盘独立执行，
+                                   #   比 min(e×0.95, e−2ATR) 更紧 → 原版实际亏损分界在 -10%~-11%；
+                                   #   2026-09-24 逐笔归因证实）
         "expire_bars": 15,         # 15 根到期
         # ---- 风控（原版 on_risk）----
         "dd_peak_window": 250,
@@ -132,6 +135,7 @@ def _plan_anchor(ctx, code, entry_date, entry_price, p):
     atr = ctx.field(code, "atr_14", at=entry_date) or 0.0
     pct_stop = entry * p["hard_stop"]
     stop = min(pct_stop, entry - p["atr_stop_mult"] * atr) if atr > 0 else pct_stop
+    engine_stop = entry * (1.0 + p["stop_loss"])   # 原版引擎级 -10% 硬止损（更紧者生效）
     peak, partial, partial_date = entry, False, None
     exit_i, reason = None, "持有中"
     for i, r in enumerate(b.itertuples()):
@@ -142,7 +146,7 @@ def _plan_anchor(ctx, code, entry_date, entry_price, p):
             partial, partial_date, stop = True, str(r.t), entry     # 保本抬损
         if pnl > p["trail_arm"] and atr > 0:
             stop = max(stop, max(peak - p["trail_atr"] * atr, pct_stop))
-        if close < stop:
+        if close < stop or close < engine_stop:
             exit_i, reason = i, f"止损 {pnl*100:+.1f}%"
             break
         if i >= int(p["expire_bars"]):
@@ -150,7 +154,9 @@ def _plan_anchor(ctx, code, entry_date, entry_price, p):
             break
     exit_dates = []
     if exit_i is not None:
-        exit_dates = [str(b.loc[j, "t"]) for j in range(exit_i, min(exit_i + 4, len(b)))]
+        # 触发日 + 后续 15 根重试窗：跌停/停牌连环封板时逐日重试（对齐原版"不卖，明天再试"；
+        # 3 日窗实测在连续跌停下会滞留仓位、放大亏损 —— 2026-09-24 定因）
+        exit_dates = [str(b.loc[j, "t"]) for j in range(exit_i, min(exit_i + 16, len(b)))]
     # 持有期不加仓的 block 左端 = **入场日之后的下一根**（含入场日会连锚点自身买入一起滤掉）
     block_from = str(b.loc[1, "t"]) if len(b) > 1 and exit_dates else None
     return {"partial_date": partial_date, "exit_dates": exit_dates, "reason": reason,
