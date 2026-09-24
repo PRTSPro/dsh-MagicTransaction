@@ -22,6 +22,7 @@
 | 已知陷阱全集（动手前命中场景先查） | .agents/docs/已知陷阱.md |
 | 工作区目录 / 命名 / 存放边界细则 | .agents/docs/文件与工作区约定.md |
 | sim_train 迁移进度 / 契约映射（Python→Rust） | .agents/docs/sim_train迁Rust契约映射.md |
+| 回测产物规范（策略层，参照 CHESHI 规则） | .agents/docs/回测产物规范.md |
 | 技能库（`/mtw` 控制台、免费数据源手册） | .agents/skills/<名字>/SKILL.md |
 
 ## 定位

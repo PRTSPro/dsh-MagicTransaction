@@ -6,6 +6,7 @@
 *.gz
 parquet_v2/
 parquet_v2_test/
+报告/
 
 # ---- 大体积产物目录 ----
 .venv/
