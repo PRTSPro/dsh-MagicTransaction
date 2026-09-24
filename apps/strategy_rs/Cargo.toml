@@ -1,0 +1,19 @@
+[package]
+name = "strategy_rs"
+version = "0.1.0"
+edition = "2024"
+
+# 策略层撮合引擎（阶段 3，2026-09-24）：消费 Python 运行器产出的决策序列 parquet，
+# 在 bar 快照上撮合（lot 账本/停牌涨跌停/费用/T+1/顺延），产出交易明细与绩效。
+# 口径全部复用 crates/sim_core（rules/portfolio/perf/fmt）—— 不得在本 crate 重算这些。
+# 设计契约：工作区/策略层设计_20260923/策略层设计方案_20260923.md（v2 已批准）
+# 依赖铁律：duckdb features 必须与 md_tools 完全一致（bundled, parquet），否则冷编 30 分钟。
+
+[[bin]]
+name = "strategy"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = "1"
+duckdb = { version = "1.10505.0", features = ["bundled", "parquet"] }
+sim_core = { path = "../../crates/sim_core" }
