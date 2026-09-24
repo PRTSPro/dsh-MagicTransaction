@@ -7,9 +7,9 @@
 use serde_json::{Value, json};
 
 use crate::market::{self, Bar, Market};
-use crate::rules;
 use crate::session::{self, round_n};
 use crate::timefmt::now_iso_seconds;
+use sim_core::rules;
 
 pub struct Engine {
     pub name: String,

@@ -4,12 +4,13 @@
 //! 只读不加锁的依据：写端 save() 是 .tmp + os.replace 原子替换，读端永远看到完整
 //! 旧版或新版（批次 2 迁写命令时再实现同格式跨进程锁）。
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crate::market::Market;
-use crate::render::group_fixed;
-use crate::rules::{self, LIMIT_TOL};
+pub use sim_core::fmt::round_n;
+pub use sim_core::perf::mdd_of;
+pub use sim_core::portfolio::{defaults, f, pf_of};
+use sim_core::rules::{self, LIMIT_TOL};
 
 /// 与 Python config.py 同名同义：环境变量优先，默认 = 活数据目录
 pub fn data_dir() -> PathBuf {
@@ -64,22 +65,10 @@ fn s<'a>(v: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("KeyError: {key}"))
 }
 
-fn f(v: &Value, key: &str) -> Result<f64, String> {
-    v.get(key)
-        .and_then(Value::as_f64)
-        .ok_or_else(|| format!("KeyError: {key}"))
-}
-
 fn i(v: &Value, key: &str) -> Result<i64, String> {
     v.get(key)
         .and_then(Value::as_i64)
         .ok_or_else(|| format!("KeyError: {key}"))
-}
-
-/// 舍入 —— Python round(x, n)；half-away-from-zero（与 banker's 仅在恰好 .5 边界不同，互验是裁判）
-pub fn round_n(x: f64, n: i32) -> f64 {
-    let f = 10f64.powi(n);
-    (x * f).round() / f
 }
 
 /// 对齐 Session.finished：state.finished 优先（bool() 真值）；老会话缺失按 history 推断
@@ -98,276 +87,6 @@ pub fn finished_of(state: &Value, attempt: i64) -> bool {
             .unwrap_or(false),
     }
 }
-
-// ---------- portfolio（对齐 portfolio.py from_snapshot/equity + Session._pf 回退） ----------
-pub struct Pf {
-    pub cash: f64,
-    pub total_fees: f64,
-    pub realized_pnl: f64,
-    pub commission_rate: f64,
-    pub min_commission: f64,
-    pub stamp_tax: f64,
-    pub slippage_bp: f64,
-    pub lot: i64,
-    pub trades: Vec<Value>,
-    /// code -> [(date_iso, qty, unit_cost)]；空 lots 条目不收录（对齐 from_snapshot）
-    positions: BTreeMap<String, Vec<(String, f64, f64)>>,
-}
-
-pub fn pf_of(state: &Value, capital: f64, fees: Option<&Value>) -> Result<Pf, String> {
-    // 费率取自 config.fees（缺省回落 DEFAULT —— 对齐 Portfolio(capital, cfg.fees)）
-    let d = |k: &str, dv: f64| {
-        fees.and_then(|f| f.get(k))
-            .and_then(Value::as_f64)
-            .unwrap_or(dv)
-    };
-    let di = |k: &str, dv: i64| {
-        fees.and_then(|f| f.get(k))
-            .and_then(Value::as_i64)
-            .unwrap_or(dv)
-    };
-    let Some(pf) = state.get("portfolio") else {
-        // 对齐 Session._pf()：老会话无 portfolio 字段 -> 初始 Portfolio(capital)
-        return Ok(Pf {
-            cash: capital,
-            total_fees: 0.0,
-            realized_pnl: 0.0,
-            commission_rate: d("commission_rate", defaults::COMMISSION_RATE),
-            min_commission: d("min_commission", defaults::MIN_COMMISSION),
-            stamp_tax: d("stamp_tax", defaults::STAMP_TAX),
-            slippage_bp: d("slippage_bp", defaults::SLIPPAGE_BP),
-            lot: di("lot", defaults::LOT),
-            trades: vec![],
-            positions: BTreeMap::new(),
-        });
-    };
-    let cash = f(pf, "cash")?;
-    let total_fees = pf.get("total_fees").and_then(Value::as_f64).unwrap_or(0.0);
-    let trades = pf
-        .get("trades")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut positions = BTreeMap::new();
-    if let Some(obj) = pf.get("positions").and_then(Value::as_object) {
-        for (code, p) in obj {
-            let mut lots = Vec::new();
-            if let Some(ls) = p.get("lots").and_then(Value::as_array) {
-                for lot in ls {
-                    let d = lot.get(0).and_then(Value::as_str).unwrap_or("").to_string();
-                    let q = lot.get(1).and_then(Value::as_f64).unwrap_or(0.0);
-                    let c = lot.get(2).and_then(Value::as_f64).unwrap_or(0.0);
-                    lots.push((d, q, c));
-                }
-            }
-            if !lots.is_empty() {
-                positions.insert(code.clone(), lots);
-            }
-        }
-    }
-    Ok(Pf {
-        cash,
-        total_fees,
-        realized_pnl: pf
-            .get("realized_pnl")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0),
-        commission_rate: d("commission_rate", defaults::COMMISSION_RATE),
-        min_commission: d("min_commission", defaults::MIN_COMMISSION),
-        stamp_tax: d("stamp_tax", defaults::STAMP_TAX),
-        slippage_bp: d("slippage_bp", defaults::SLIPPAGE_BP),
-        lot: di("lot", defaults::LOT),
-        trades,
-        positions,
-    })
-}
-
-impl Pf {
-    fn lots_of(&self, code: &str) -> &[(String, f64, f64)] {
-        self.positions
-            .get(code)
-            .map(|v| v.as_slice())
-            .unwrap_or(&[])
-    }
-
-    /// 单标的持仓量（Position.qty = 各批之和）
-    fn qty(&self, code: &str) -> f64 {
-        self.lots_of(code).iter().map(|l| l.1).sum()
-    }
-
-    /// 加权平均成本（含买入费用）；空仓 0.0
-    fn avg_cost(&self, code: &str) -> f64 {
-        let lots = self.lots_of(code);
-        let q: f64 = lots.iter().map(|l| l.1).sum();
-        if q == 0.0 {
-            0.0
-        } else {
-            lots.iter().map(|l| l.1 * l.2).sum::<f64>() / q
-        }
-    }
-
-    /// T+1 可卖：严格早于 cur_date 的批次（ISO 日期字符串比较 == date 比较）；
-    /// cur 为 None（未揭示时钟）→ 0（对齐 pos.sellable(cur) if cur else 0）
-    fn sellable(&self, code: &str, cur: Option<&str>) -> i64 {
-        let Some(cur) = cur else { return 0 };
-        let q: f64 = self
-            .lots_of(code)
-            .iter()
-            .filter(|l| l.0.as_str() < cur)
-            .map(|l| l.1)
-            .sum();
-        q as i64
-    }
-
-    /// 对齐 equity(marks)：只给 cfg.code 标记，其余持仓按 0 估值（marks.get(code, 0.0)）
-    pub fn equity(&self, code: &str, mark: f64) -> f64 {
-        let mut v = self.cash;
-        for (c, lots) in &self.positions {
-            let q: f64 = lots.iter().map(|l| l.1).sum();
-            if q != 0.0 {
-                v += q * if c == code { mark } else { 0.0 };
-            }
-        }
-        v
-    }
-}
-
-impl Pf {
-    /// 对齐 Portfolio.snapshot：现金/费用/浮盈 round2、批次 qty 输出 int、cost round6
-    pub fn snapshot(&self) -> Value {
-        let mut positions = serde_json::Map::new();
-        for (code, lots) in &self.positions {
-            let ls: Vec<Value> = lots
-                .iter()
-                .map(|(d, q, c)| json!([d, *q as i64, round_n(*c, 6)]))
-                .collect();
-            positions.insert(code.clone(), json!({"lots": ls}));
-        }
-        json!({
-            "cash": round_n(self.cash, 2),
-            "total_fees": round_n(self.total_fees, 2),
-            "realized_pnl": round_n(self.realized_pnl, 2),
-            "positions": serde_json::Value::Object(positions),
-            "trades": self.trades,
-        })
-    }
-
-    /// 对齐 Portfolio.buy：滑点抬价、佣金取 max(比例, 最低)、批次入仓
-    pub fn buy(
-        &mut self,
-        code: &str,
-        price: f64,
-        qty: i64,
-        at: &str,
-        note: &str,
-    ) -> Result<Value, String> {
-        if qty <= 0 {
-            return Err("ValueError: 数量必须为正".into());
-        }
-        let lot = self.lot;
-        if qty % lot != 0 {
-            return Err(format!("ValueError: 买入数量须为 {lot} 的整数倍"));
-        }
-        let eff = price * (1.0 + self.slippage_bp / 10000.0);
-        let gross = eff * qty as f64;
-        let comm = (gross * self.commission_rate).max(self.min_commission);
-        let cost = gross + comm;
-        if cost > self.cash + 1e-9 {
-            return Err(format!(
-                "ValueError: 资金不足：需 {}，现金 {}",
-                group_fixed(cost, 2),
-                group_fixed(self.cash, 2)
-            ));
-        }
-        self.cash -= cost;
-        self.total_fees += comm;
-        let unit = cost / qty as f64;
-        self.positions.entry(code.to_string()).or_default().push((
-            at.to_string(),
-            qty as f64,
-            unit,
-        ));
-        let tr = json!({
-            "time": at,
-            "side": "buy",
-            "qty": qty,
-            "price": round_n(eff, 4),
-            "gross": round_n(gross, 2),
-            "fee": round_n(comm, 2),
-            "note": note,
-        });
-        self.trades.push(tr.clone());
-        Ok(tr)
-    }
-
-    /// 对齐 Position.reduce_fifo：批次成本先出（返回成本基数）
-    fn reduce_fifo(lots: &mut Vec<(String, f64, f64)>, mut qty: f64) -> f64 {
-        let mut cost = 0.0;
-        while qty > 0.0 && !lots.is_empty() {
-            let (_, q, c) = lots[0];
-            let take = q.min(qty);
-            cost += take * c;
-            qty -= take;
-            if take == q {
-                lots.remove(0);
-            } else {
-                lots[0].1 = q - take;
-            }
-        }
-        cost
-    }
-
-    /// 对齐 Portfolio.sell：T+1 可卖校验（批次日期 < 当日）、滑点压价、印花税、FIFO 减仓
-    pub fn sell(
-        &mut self,
-        code: &str,
-        price: f64,
-        qty: i64,
-        at: &str,
-        note: &str,
-    ) -> Result<Value, String> {
-        if qty <= 0 {
-            return Err("ValueError: 数量必须为正".into());
-        }
-        let cur_date = &at[..at.len().min(10)];
-        let avail: f64 = self
-            .lots_of(code)
-            .iter()
-            .filter(|l| l.0.as_str() < cur_date)
-            .map(|l| l.1)
-            .sum();
-        if (qty as f64) > avail {
-            return Err(format!(
-                "ValueError: 可卖不足（T+1）：可卖 {}，请求 {qty}",
-                avail as i64
-            ));
-        }
-        let eff = price * (1.0 - self.slippage_bp / 10000.0);
-        let gross = eff * qty as f64;
-        let comm = (gross * self.commission_rate).max(self.min_commission);
-        let stamp = gross * self.stamp_tax;
-        let lots = self.positions.entry(code.to_string()).or_default();
-        let cost_basis = Self::reduce_fifo(lots, qty as f64);
-        let net = gross - comm - stamp;
-        self.cash += net;
-        self.total_fees += comm + stamp;
-        let pnl = net - cost_basis;
-        self.realized_pnl += pnl;
-        let tr = json!({
-            "time": at,
-            "side": "sell",
-            "qty": qty,
-            "price": round_n(eff, 4),
-            "gross": round_n(gross, 2),
-            "fee": round_n(comm + stamp, 2),
-            "pnl": round_n(pnl, 2),
-            "note": note,
-        });
-        self.trades.push(tr.clone());
-        Ok(tr)
-    }
-}
-
 // ---------- 共用配置/状态上下文 ----------
 fn ctx(file: &Value) -> Result<(&Value, &Value), String> {
     let cfg = file
@@ -541,22 +260,6 @@ fn list_item_inner(name: &str, cur: Option<&str>, mkt: &Market) -> Result<Value,
 }
 
 // ---------- report（对齐 session.py report_rows） ----------
-pub fn mdd_of(curve: &[Value]) -> f64 {
-    let mut peak = -1e18f64;
-    let mut mdd = 0.0;
-    for pt in curve {
-        let Some(v) = pt.get(1).and_then(Value::as_f64) else {
-            continue;
-        };
-        if v > peak {
-            peak = v;
-        }
-        if peak > 0.0 {
-            mdd = ((peak - v) / peak).max(mdd);
-        }
-    }
-    mdd
-}
 
 /// 尝试对比行：已结算 history 逐条 + 进行中一次（若有）
 pub fn report_rows_of(name: &str, file: &Value, mkt: &Market) -> Result<Vec<Value>, String> {
@@ -722,18 +425,6 @@ pub struct Rules {
     pub zero_vol: bool,
     pub limit: bool,
     pub limit_tol: f64,
-}
-
-#[allow(dead_code)] // 对照值：与 config.DEFAULT_RULES 一一对应（实际经 new_config 参数传入）
-pub mod defaults {
-    pub const COMMISSION_RATE: f64 = 0.00025;
-    pub const MIN_COMMISSION: f64 = 5.0;
-    pub const STAMP_TAX: f64 = 0.0005;
-    pub const SLIPPAGE_BP: f64 = 1.0;
-    pub const LOT: i64 = 100;
-    pub const ZERO_VOL: bool = true;
-    pub const LIMIT: bool = true;
-    pub const LIMIT_TOL: f64 = 0.002;
 }
 
 impl Fees {

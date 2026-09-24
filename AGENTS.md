@@ -107,7 +107,9 @@ A 股分钟级行情库：**后复权 1min（35.3 亿行 × 4304 交易日）、
   lint 门 clippy --release + 格式门 fmt -- --check → 交付环 build --release（增量 6.6 秒 / no-op 0.6 秒）
 - **dev profile 全面禁用**：碰 dev = DuckDB C++ 冷编 10~30 分钟 + 7.4 GB —— build.py 硬性拦截
   （强制注入 --release、拒绝 --profile dev、拒绝 cargo clean、锁死 CARGO_TARGET_DIR）
-- Cargo workspace：库根 Cargo.toml（成员 scripts/md_tools + apps/sim_train_rs 两个已落地成员），Cargo.lock 权威在库根
+- Cargo workspace：库根 Cargo.toml（成员 scripts/md_tools + apps/sim_train_rs + **crates/sim_core** 三个已落地成员），Cargo.lock 权威在库根；
+  `sim_core` = **策略层口径层**（2026-09-24 抽自 sim_train_rs：rules 停牌·涨跌停 / portfolio 组合会计·费用·T+1 批次账本 / perf 回撤 / fmt 舍入·千分位），
+  供 sim_train_rs 与后续策略层 strategy_rs 共用，**防口径分裂**（设计见 工作区/策略层设计_20260923/策略层设计方案_20260923.md）
 - sim_train_rs 已接管 `serve` / `watch` / `tui`（**`/mtw` 控制台 2026-09-23 起走 Rust 二进制**；契约互验 = 25 项测试 + 27 例 HTTP golden）
 - 冷编触发清单（动前先告知用户）：新增/升级依赖、改 features、升级 rustc、删 target/release —— 均 30 分钟级
 
