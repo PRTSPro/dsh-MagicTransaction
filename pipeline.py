@@ -45,6 +45,27 @@ def _tstr(times: "Any", t_ty: str) -> "Any":
     return fmt_times(times, t_ty)
 
 
+def _rejected_manage_keys(data: dict[str, Any], mgr_decisions, t_ty: str) -> set:
+    """本轮被拒的 manage 决策键集合（(time, code, side)）——剪枝用。"""
+    if mgr_decisions is None or len(mgr_decisions) == 0:
+        return set()
+    keys = set(zip(_tstr(mgr_decisions["time"], t_ty),
+                   mgr_decisions["ts_code"], mgr_decisions["action"]))
+    return {(r["decision_time"], r["ts_code"], r["side"]) for r in data.get("rejects", [])
+            if (r["decision_time"], r["ts_code"], r["side"]) in keys}
+
+
+def _drop_manage_decisions(final, keys: set, t_ty: str):
+    """删除被拒的 manage 决策（空操作：它们未产生任何成交/资金影响）——
+    只删 manage 侧（entries 的时间/代码不在 keys 里），删除后重跑结果逐位不变，仅拒单清零。"""
+    if not keys:
+        return final
+    d = final.copy()
+    k = list(zip(_tstr(d["time"], t_ty), d["ts_code"], d["action"]))
+    keep = [i for i, kk in enumerate(k) if kk not in keys]
+    return d.iloc[keep].reset_index(drop=True)
+
+
 def _count_manage_rejects(data: dict[str, Any], mgr_decisions, t_ty: str) -> int:
     """终跑拒单中归属 manage 决策的数量（按 (time, code, side) 匹配，契约 §4 上报口径）。"""
     if mgr_decisions is None or len(mgr_decisions) == 0:
@@ -53,6 +74,17 @@ def _count_manage_rejects(data: dict[str, Any], mgr_decisions, t_ty: str) -> int
                    mgr_decisions["ts_code"], mgr_decisions["action"]))
     return sum(1 for r in data.get("rejects", [])
                if (r["decision_time"], r["ts_code"], r["side"]) in keys)
+
+
+def _decisions_digest(final) -> str:
+    """最终决策集指纹（收敛判据：相邻两轮决策集一致 → 不动点）。"""
+    import hashlib
+    import pandas as pd
+    d = final.copy()
+    d["_t"] = pd.to_datetime(d["time"]).astype(str)
+    sub = d[["_t", "action", "ts_code", "qty"]]
+    lines = ["|".join(str(v) for v in row) for row in sub.itertuples(index=False, name=None)]
+    return hashlib.sha1("\n".join(sorted(lines)).encode("utf-8")).hexdigest()
 
 
 def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
@@ -77,12 +109,15 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
 
     keep = {k: v for k, v in pl.items()
             if k in ("strategy", "bars", "out_dir", "fill_mode", "defer_max")}
+    # 仓位口径（policy 在策略 CONFIG）：params.size_fraction / params.pct_per_position → 引擎
+    _sf = (strat.params or {}).get("size_fraction") or (strat.params or {}).get("pct_per_position")
+    size_extra = ["--size-fraction", str(float(_sf))] if _sf else []
 
     # ---------- 单遍路径（无 manage：零回归） ----------
     if strat.manage is None:
         dec = str(out_dir / "decisions.parquet")
         info = run_to_parquet(strat, bars, dec)
-        d = _run_exe(exe, bars, dec, fill_mode, defer_max)
+        d = _run_exe(exe, bars, dec, fill_mode, defer_max, size_extra)
         return {
             **keep,
             "decisions": dec,
@@ -109,32 +144,52 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
 
     max_pos = int((strat.params or {}).get("max_positions")
                   or pl.get("max_positions") or 0)
-    converge = max(1, int(pl.get("converge", 1)))
-    extra = ["--max-positions", str(max_pos)] if max_pos else []
+    # 收敛默认 3 轮（契约 §4 修订）：试跑无出场 → manage 首轮决策基于"未出场"状态，
+    # 需至少两轮才到不动点（相邻两轮决策集一致 + manage_rejects=0）
+    converge = max(1, int(pl.get("converge", 4)))
+    extra = size_extra + (["--max-positions", str(max_pos)] if max_pos else [])
 
-    # 试跑（pass 1）：产出状态三件套
+    # 试跑（pass 1）= **幻想撮合**（契约 §4 修订）：巨大资金 + 极小仓位 + 不限槽位 →
+    # 每笔入场决策都得到"若成交"事实（价格/日期与终跑同规则），且权益近乎平坦（风控自然惰性，
+    # 由后续轮次用真实权益接管）；只喂买入（出场由 manage 接管）
     state_dir = out_dir / "manage_state"
     _run_exe(exe, bars, entries_buy, fill_mode, defer_max,
-             extra + ["--trial", "--emit-state", str(state_dir)])
+             ["--capital", "1000000000", "--size-fraction", "0.0001",
+              "--trial", "--emit-state", str(state_dir)])
 
     mgr = None
     rounds: list[dict[str, Any]] = []
     cur_state = str(state_dir)
     d: dict[str, Any] = {}
     final_path = str(out_dir / "decisions_final.parquet")
+    prev_sig = None
+    converged = False
     for i in range(converge):
-        mgr = run_manage(strat, cur_state)
+        # 锚点固定取幻想试跑（不随轮次漂移）；状态/权益/持仓取当前轮
+        mgr = run_manage(strat, cur_state, bars_path=bars, anchors_dir=str(state_dir))
         final = merge(entries_df, mgr)
-        write_decisions(final, bars, final_path)
-        more = i + 1 < converge
+        more = (i + 1 < converge)
         nxt_state = str(out_dir / f"manage_state_r{i + 1}")
-        d = _run_exe(exe, bars, final_path, fill_mode, defer_max,
-                     extra + (["--trial", "--emit-state", nxt_state] if more else []))
+        run_extra = extra + (["--trial", "--emit-state", nxt_state] if more else [])
+        write_decisions(final, bars, final_path)
+        d = _run_exe(exe, bars, final_path, fill_mode, defer_max, run_extra)
+        # 剪枝：被拒的 manage 决策（未成交锚点/已被风控先行卖出）是空操作 → 删除后重跑
+        keys = _rejected_manage_keys(d, mgr.decisions, t_ty)
+        if keys:
+            final = _drop_manage_decisions(final, keys, t_ty)
+            write_decisions(final, bars, final_path)
+            d = _run_exe(exe, bars, final_path, fill_mode, defer_max, run_extra)
+        sig = _decisions_digest(final)
+        stable = sig == prev_sig
         mr = _count_manage_rejects(d, mgr.decisions, t_ty)
-        rounds.append({"round": i + 1, "manage_rejects": mr})
-        cur_state = nxt_state
-        if mr == 0:
+        rounds.append({"round": i + 1, "manage_rejects": mr, "pruned": len(keys),
+                       "stable": bool(stable)})
+        prev_sig = sig
+        more = (i + 1 < converge) and not stable
+        if stable and mr == 0:
+            converged = True
             break
+        cur_state = nxt_state
 
     mr = rounds[-1]["manage_rejects"]
     return {
@@ -152,7 +207,8 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
             "blocks": len(mgr.blocks),
             "scales": len(mgr.scales),
             "rounds": len(rounds),
-            "converged": mr == 0,
+            "rounds_detail": rounds,
+            "converged": converged,
             "manage_rejects": mr,
             "state_dir": cur_state,
             "seconds": round(mgr.seconds, 3),

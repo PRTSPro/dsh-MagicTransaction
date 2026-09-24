@@ -79,11 +79,16 @@ def signals(ctx):
 
 def manage(ctx):
     for c in ctx.held:
-        st = ctx.st.setdefault(c, {"n": 0, "done": False})
-        st["n"] += 1
-        if st["n"] >= 2 and not st["done"]:
-            ctx.sell(c, reason="持有两事件后卖出")
-            st["done"] = True
+        pos = ctx.pos(c)
+        st = ctx.st.get(c)
+        if st is not None and st.get("entry_date") == str(pos["entry_date"]):
+            continue
+        ctx.st[c] = {"entry_date": str(pos["entry_date"])}
+        bars = ctx.bars()
+        b = bars.loc[bars["ts_code"] == c].sort_values("t")
+        fwd = b.loc[b["t"] >= str(pos["entry_date"])]
+        if len(fwd) >= 2:                       # 前瞻：入场后第 2 根 bar 卖出（契约 §4 推荐形态）
+            ctx.sell(c, at=str(fwd.iloc[1]["t"]), reason="持有两根后卖出")
 """
 
 # 收敛用例：对不存在的标的发卖单 → 每轮必被拒（1 条），用于验证 --converge 与上报
@@ -144,9 +149,13 @@ def main() -> int:
     ctx.sell_all(reason="清")
     ok("sell 登记（at 缺省 today）",
        ctx._decisions[0] == {"ts_code": "600000.SH", "time": "2024-01-03", "action": "sell",
-                             "qty": 400, "note": "部分"})
+                             "qty": 400, "frac": None, "note": "部分"})
     ok("sell_all 覆盖全部持仓", len(ctx._decisions) == 2 and ctx._decisions[1]["ts_code"] == "600000.SH")
+    ctx.sell("600000.SH", frac=0.5, reason="按比例")
+    ok("frac 登记（相对真实持仓）", ctx._decisions[2]["frac"] == 0.5 and ctx._decisions[2]["qty"] is None)
     expect_bad("qty<=0 拒绝", lambda: ctx.sell("600000.SH", qty=0), "须为正整数")
+    expect_bad("frac 越界拒绝", lambda: ctx.sell("600000.SH", frac=1.5), "frac 须在 (0,1]")
+    expect_bad("qty 与 frac 互斥", lambda: ctx.sell("600000.SH", qty=100, frac=0.5), "只能给一个")
     ctx.block_entries("2024-02-01", codes=["600000.SH"])
     ctx.entry_scale("2024-02-01", None, 0.5)
     ok("block/scale 登记", len(ctx._blocks) == 1 and len(ctx._scales) == 1)
@@ -158,13 +167,16 @@ def main() -> int:
         _pos_df().to_parquet(os.path.join(d, "positions.parquet"))
         pd.DataFrame({"date": ["2024-01-02"], "cash": [1.0], "equity": [1.0]}).to_parquet(
             os.path.join(d, "equity.parquet"))
+        bars_path = _write_bars(d)
         strat = loads(MANAGED_SRC, "t")
-        mgr = run_manage(strat, d)
-        # 事件 = 持仓时刻去重：2024-01-02（两标的）、2024-01-03 → 2 个事件
-        ok("事件数 = 持仓时刻去重", mgr.events == 2, mgr.events)
-        # st 持久：600000 在事件2 达 n=2 → 卖出决策 1 条
-        ok("st 跨事件持久触发卖出", len(mgr.decisions) == 1
-           and mgr.decisions.iloc[0]["ts_code"] == "600000.SH", mgr.decisions)
+        mgr = run_manage(strat, d, bars_path=bars_path)
+        # 事件 = 持仓时刻 ∪ 权益日期 = {01-02, 01-03}
+        ok("事件数 = 持仓时刻∪日结", mgr.events == 2, mgr.events)
+        # 前瞻规划只登记一次/仓：两标的各一条卖出（at=入场后第 2 根；快照为 TIMESTAMP → 带时刻）
+        ok("首见仓前瞻规划（每仓一条，不重复）",
+           len(mgr.decisions) == 2
+           and set(mgr.decisions["ts_code"]) == {"600000.SH", "600001.SH"}
+           and set(mgr.decisions["time"]) == {"2024-01-03 00:00:00"}, mgr.decisions)
     expect_bad("未定义 manage 的策略调用 run_manage",
                lambda: run_manage(loads(MANAGED_SRC.replace("def manage(ctx):", "def _m(ctx):"), "t"), "."),
                "未定义 manage")
@@ -177,8 +189,10 @@ def main() -> int:
         ("600001.SH", pd.Timestamp("2024-01-05"), 0, "hold", "", None),
     ], columns=["ts_code", "time", "signal", "action", "note", "qty"])
     mg = ManageResult(decisions=pd.DataFrame([
-        {"ts_code": "600000.SH", "time": "2024-01-03", "action": "sell", "qty": None, "note": "卖"},
-        {"ts_code": "600001.SH", "time": "2024-01-03", "action": "buy", "qty": None, "note": "重复买"},
+        {"ts_code": "600000.SH", "time": "2024-01-03", "action": "sell", "qty": None,
+         "frac": 0.5, "note": "卖半"},
+        {"ts_code": "600001.SH", "time": "2024-01-03", "action": "buy", "qty": None,
+         "frac": None, "note": "重复买"},
     ]))
     m = merge(entries, mg)
     # 时间序：buy@01-02 → 同刻(01-03) sell 先于 buy
@@ -186,6 +200,9 @@ def main() -> int:
     ok("同刻卖先于买",
        m.iloc[1]["action"] == "sell" and m.iloc[2]["action"] == "buy"
        and m.iloc[1]["time"] == m.iloc[2]["time"] == pd.Timestamp("2024-01-03"))
+    ok("frac 直通（entries 侧为空）",
+       float(m.loc[m["action"] == "sell", "frac"].iloc[0]) == 0.5
+       and m.loc[m["action"] == "buy", "frac"].isna().all())
 
     mg2 = ManageResult(decisions=pd.DataFrame(columns=["ts_code", "time", "action", "qty", "note"]),
                        blocks=[{"from": "2024-01-03", "to": "2024-01-03 23:59:59", "codes": ["600001.SH"]}])
@@ -219,9 +236,10 @@ def main() -> int:
                 f.write(MANAGED_SRC)
             res = run_backtest_pipeline({"strategy": spath, "bars": bars, "out_dir": d})
             mg = res["manage"]
-            # 试跑（只喂买）：买入成交 D2 → 持仓 D2~D5 → 事件 4 次；manage 第 2 次事件各卖一次
-            ok("manage 元数据上报", mg["events"] == 4 and mg["decisions"] == 2
-               and mg["rounds"] == 1 and mg["manage_rejects"] == 0, mg)
+            # 前瞻规划：每仓一条卖出决策；round2 状态（持仓仅 D2）事件 = 1 持仓日 ∪ 5 交易日 = 6
+            ok("manage 元数据上报", mg["events"] == 6 and mg["decisions"] == 2
+               and mg["rounds"] == 2 and mg["converged"] is True
+               and mg["manage_rejects"] == 0, mg)
             ok("成交 = 2 买 + 2 manage 卖（4 笔）", res["stats"]["trades"] == 4, res["stats"])
             ok("试跑三件套存在", all(os.path.exists(os.path.join(d, "manage_state", f))
                                      for f in ("trades.parquet", "positions.parquet", "equity.parquet")))
@@ -234,9 +252,11 @@ def main() -> int:
                 f.write(CONVERGE_SRC)
             res2 = run_backtest_pipeline({"strategy": bpath, "bars": bars, "out_dir": d,
                                           "converge": 2})
-            ok("converge 迭代与 manage_rejects 上报",
-               res2["manage"]["rounds"] == 2 and res2["manage"]["manage_rejects"] == 1
-               and res2["manage"]["converged"] is False, res2["manage"])
+            # 幽灵卖单（未持有标的）首轮被剪（空操作）→ 重跑拒单清零 → 次轮稳定收敛
+            ok("剪枝 + converge 收敛（幽灵卖单按 pruned 上报）",
+               res2["manage"]["rounds"] == 2 and res2["manage"]["manage_rejects"] == 0
+               and res2["manage"]["converged"] is True
+               and res2["manage"]["rounds_detail"][0]["pruned"] == 1, res2["manage"])
 
             # 无 manage → 单遍（零回归路径）
             plain = MANAGED_SRC.replace("def manage(ctx):", "def _m(ctx):")

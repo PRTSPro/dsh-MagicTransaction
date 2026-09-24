@@ -49,6 +49,8 @@ class TrialState:
             equity=pd.read_parquet(os.path.join(d, "equity.parquet")),
         )
         st.positions["_t"] = st.positions["time"].astype(str)
+        if "date" in st.equity.columns:
+            st.equity["_d"] = st.equity["date"].astype(str)
         return st
 
     def events(self) -> list[str]:
@@ -65,9 +67,15 @@ class ManageCtx:
     """manage(ctx) 的上下文（契约 §3）：只读视图 + 决策原语 + 跨调用状态 st。
 
     决策原语只**登记**决策（不直接改账本），统一由 merge → 终跑执行。
+    数据视图：试跑三件套（持仓/权益/成交）+ bars 快照字段（`bars()/field()`，
+    持仓标的的 REQUIRES.fields 列，含指标如 atr_14 —— 惰性加载、跨事件缓存）。
     """
 
-    def __init__(self, state: TrialState, today: str, held: pd.DataFrame, st: dict[str, Any]):
+    def __init__(self, state: TrialState, today: str, held: pd.DataFrame, st: dict[str, Any],
+                 bars_path: str | os.PathLike | None = None,
+                 fields: list[str] | None = None,
+                 cache: dict[str, Any] | None = None,
+                 anchors_state: "TrialState | None" = None):
         self._state = state
         self.today = today
         self.held = sorted(held["ts_code"].tolist())
@@ -76,6 +84,12 @@ class ManageCtx:
         self._decisions: list[dict[str, Any]] = []
         self._blocks: list[dict[str, Any]] = []
         self._scales: list[dict[str, Any]] = []
+        self._bars_path = os.fspath(bars_path) if bars_path is not None else None
+        self._fields = [f for f in (fields or []) if f not in ("ts_code", "time")]
+        self._cache = cache if cache is not None else {}
+        # 锚点来源（契约 §3 修订）：**固定为幻想试跑**，不随迭代轮次漂移（否则锚点集合
+        # 依赖上一轮结果 → 震荡不收敛）。默认与 state 相同（单状态调用场景）。
+        self._anchors_state = anchors_state if anchors_state is not None else state
 
     # ---------- 只读视图 ----------
 
@@ -95,20 +109,94 @@ class ManageCtx:
         return self._state.positions.copy()
 
     def equity(self) -> pd.DataFrame:
+        """日级权益表（date/cash/equity + 预格式化 `_d` 日期串，供字符串比较）。"""
         return self._state.equity.copy()
 
     def trades(self) -> pd.DataFrame:
         return self._state.trades.copy()
 
+    def anchors(self) -> pd.DataFrame:
+        """入场锚点 = 试跑成交的**每一笔买入**（ts_code, time, date, price, qty）。
+
+        契约 §3 修订：一次试跑买入 = 一个独立持有期（多笔买入不合并为一条持仓）——
+        引擎的成交 bar 只由市场规则决定（与槽位/资金无关），因此锚点的日期/价格在终跑里恒等；
+        出场规划以锚点为单位，终跑只会执行"真实成交了的那部分锚点"的出场计划。
+        """
+        t = self._anchors_state.trades
+        if t.empty or "side" not in t.columns:
+            return pd.DataFrame(columns=["ts_code", "time", "date", "price", "qty"])
+        b = t.loc[t["side"] == "buy", ["ts_code", "time", "date", "price", "qty"]].copy()
+        b["time"] = b["time"].astype(str)
+        b["date"] = b["date"].astype(str)
+        return b.sort_values(["time", "ts_code"]).reset_index(drop=True)
+
+    # ---------- bars 快照字段（含指标列，惰性 + 跨事件缓存） ----------
+
+    def _ensure_bars(self) -> dict[str, Any]:
+        if "idx" in self._cache:
+            return self._cache
+        if self._bars_path is None:
+            raise BadArgs("ctx.bars()/field() 需要 bars 快照路径（pipeline 自动传入）")
+        import duckdb
+        # 标的范围 = 当前状态 ∪ **锚点来源**（幻想试跑全量）——只按当前状态加载会让
+        # 未在状态中的标的取不到 bars、计划被静默丢弃（2026-09-24 实测：计划集随轮次漂移）
+        codes = set(self._state.positions["ts_code"].unique().tolist())
+        codes |= set(self._anchors_state.positions["ts_code"].unique().tolist())
+        codes = sorted(codes)
+        if not codes:
+            self._cache["df"] = pd.DataFrame()
+            self._cache["idx"] = pd.DataFrame().set_index([])
+            self._cache["cols"] = set()
+            return self._cache
+        sel = ", ".join(["ts_code", "CAST(time AS VARCHAR) AS t"] + self._fields)
+        lit = ",".join("'" + c.replace("'", "''") + "'" for c in codes)
+        con = duckdb.connect(":memory:")
+        try:
+            con.execute(
+                f"CREATE VIEW bars AS SELECT * FROM read_parquet('{self._bars_path.replace(chr(39), chr(39) * 2)}')")
+            df = con.execute(
+                f"SELECT {sel} FROM bars WHERE ts_code IN ({lit})").df()
+        except duckdb.Error as e:
+            raise BadArgs(f"ctx.bars() 读取快照失败（REQUIRES.fields 列齐？）：{e}") from e
+        finally:
+            con.close()
+        self._cache["df"] = df
+        self._cache["idx"] = df.set_index(["ts_code", "t"])
+        self._cache["cols"] = set(df.columns) - {"ts_code", "t"}
+        return self._cache
+
+    def bars(self) -> pd.DataFrame:
+        """持仓标的的 bars 快照字段表（ts_code,t,<REQUIRES.fields>；跨事件缓存）。"""
+        return self._ensure_bars()["df"].copy()
+
+    def field(self, code: str, name: str, at: str | None = None) -> Any:
+        """单标的字段值（默认 ctx.today 时刻；无该行/NaN → None；列未声明 → bad_args）。"""
+        c = self._ensure_bars()
+        if name not in c["cols"]:
+            raise BadArgs(f"ctx.field 列未在 REQUIRES.fields 声明或快照中不存在：{name!r}")
+        t = at or self.today
+        try:
+            v = c["idx"].loc[(code, t), name]
+        except KeyError:
+            return None
+        return None if pd.isna(v) else v
+
     # ---------- 决策原语 ----------
 
-    def sell(self, code: str, qty: int | None = None, reason: str = "", at: str | None = None) -> None:
-        """卖出决策：qty=None 全部可卖；显式 qty = 部分卖出（引擎 lot 取整、上限可卖）。"""
+    def sell(self, code: str, qty: int | None = None, reason: str = "", at: str | None = None,
+             frac: float | None = None) -> None:
+        """卖出决策：缺省全部可卖；qty = 显式股数；**frac = 可卖量比例**（相对真实持仓，
+        部分止盈/缩仓的推荐表达 —— 不依赖试跑 qty）。qty 与 frac 二选一。"""
+        if qty is not None and frac is not None:
+            raise BadArgs("ctx.sell 的 qty 与 frac 只能给一个")
         if qty is not None and (not isinstance(qty, (int, float)) or qty <= 0):
             raise BadArgs(f"ctx.sell qty 须为正整数或 None：{qty!r}")
+        if frac is not None and not (isinstance(frac, (int, float)) and 0.0 < frac <= 1.0):
+            raise BadArgs(f"ctx.sell frac 须在 (0,1]：{frac!r}")
         self._decisions.append({
             "ts_code": code, "time": at or self.today, "action": "sell",
-            "qty": int(qty) if qty is not None else None, "note": reason,
+            "qty": int(qty) if qty is not None else None,
+            "frac": float(frac) if frac is not None else None, "note": reason,
         })
 
     def sell_all(self, reason: str = "", at: str | None = None) -> None:
@@ -121,8 +209,15 @@ class ManageCtx:
 
     def block_entries(self, from_t: str, to_t: str | None = None,
                       codes: list[str] | None = None) -> None:
-        """滤除 [from_t, to_t] 窗口内的买单（暂停开新仓）；codes=None 表示全部标的。"""
-        self._blocks.append({"from": from_t, "to": to_t or "9999-12-31 23:59:59",
+        """滤除 [from_t, to_t] 窗口内的买单（暂停开新仓）；codes=None 表示全部标的。
+
+        to_t 缺省 = 远未来；**只给日期（无时刻）时自动补 23:59:59** —— 分钟频下
+        日期窗口须覆盖当日全部 bar 时刻（字符串比较）。
+        """
+        to = to_t or "9999-12-31 23:59:59"
+        if to and " " not in to:
+            to = to + " 23:59:59"
+        self._blocks.append({"from": from_t, "to": to,
                              "codes": list(codes) if codes else None})
 
     def entry_scale(self, from_t: str, to_t: str | None, factor: float,
@@ -143,19 +238,34 @@ class ManageResult:
     seconds: float = 0.0
 
 
-def run_manage(strategy: LoadedStrategy, state_dir: str | os.PathLike) -> ManageResult:
-    """逐事件驱动 manage(ctx)：每个「有持仓 bar 的时刻」调用一次；st 跨调用持久。"""
+def run_manage(strategy: LoadedStrategy, state_dir: str | os.PathLike,
+               bars_path: str | os.PathLike | None = None,
+               anchors_dir: str | os.PathLike | None = None) -> ManageResult:
+    """逐事件驱动 manage(ctx)：**持仓时刻 ∪ 全部交易日（日结）**各调用一次；st 跨调用持久。
+
+    日结事件的理由（契约 §3 修订）：组合风控在**空仓期**仍需推进 —— 清仓后暂停开仓
+    必须持续发 block、滚动回撤收窄后才恢复；只按持仓时刻调用会让"暂停"失去载体。
+    bars_path 供 ctx.bars()/ctx.field()（REQUIRES.fields 声明的指标列）使用。
+    """
     if strategy.manage is None:
         raise BadArgs("策略未定义 manage(ctx)")
     t0 = time.perf_counter()
     state = TrialState.load(state_dir)
+    anchors_state = TrialState.load(anchors_dir) if anchors_dir else None
     st: dict[str, Any] = {}
+    cache: dict[str, Any] = {}
+    fields = list((strategy.requires or {}).get("fields") or [])
     decisions: list[dict[str, Any]] = []
     blocks: list[dict[str, Any]] = []
     scales: list[dict[str, Any]] = []
-    events = state.events()
+    ev = set(state.events())
+    if "date" in state.equity.columns:
+        ev |= set(state.equity["date"].astype(str).tolist())
+    events = sorted(ev)
     for t in events:
-        ctx = ManageCtx(state, t, state.held_at(t), st)
+        ctx = ManageCtx(state, t, state.held_at(t), st,
+                        bars_path=bars_path, fields=fields, cache=cache,
+                        anchors_state=anchors_state)
         try:
             strategy.manage(ctx)
         except BadArgs:
@@ -165,7 +275,7 @@ def run_manage(strategy: LoadedStrategy, state_dir: str | os.PathLike) -> Manage
         decisions.extend(ctx._decisions)  # noqa: SLF001 —— 同一模块内的收集
         blocks.extend(ctx._blocks)
         scales.extend(ctx._scales)
-    dec = pd.DataFrame(decisions, columns=["ts_code", "time", "action", "qty", "note"])
+    dec = pd.DataFrame(decisions, columns=["ts_code", "time", "action", "qty", "frac", "note"])
     return ManageResult(decisions=dec, blocks=blocks, scales=scales,
                         events=len(events), seconds=time.perf_counter() - t0)
 
@@ -203,12 +313,16 @@ def write_decisions(df: pd.DataFrame, bars_path: str | os.PathLike,
         d["qty"] = d["qty"].astype("Int64")
     else:
         d["qty"] = pd.Series([pd.NA] * len(d), dtype="Int64")
+    if "frac" in d.columns:
+        d["frac"] = d["frac"].astype("Float64")
+    else:
+        d["frac"] = pd.Series([pd.NA] * len(d), dtype="Float64")
     con = duckdb.connect(":memory:")
     try:
         con.register("dec", d)
         p = os.fspath(out).replace("'", "''")
         con.execute(
-            f"COPY (SELECT ts_code, CAST(time AS {t_ty}) AS time, action, qty, note "
+            f"COPY (SELECT ts_code, CAST(time AS {t_ty}) AS time, action, qty, frac, note "
             f"FROM dec ORDER BY time, action, ts_code) TO '{p}' (FORMAT PARQUET)")
     finally:
         con.close()
@@ -243,6 +357,7 @@ def merge(entries: pd.DataFrame, mgr: ManageResult,
     if "qty" not in df.columns:
         df["qty"] = pd.NA
     df["qty"] = df["qty"].astype("Int64")
+    df["frac"] = pd.NA
 
     # blocks / scales（按时间窗与代码集合作用在 entry 行）
     t_str = df["time"].astype(str)
@@ -264,16 +379,20 @@ def merge(entries: pd.DataFrame, mgr: ManageResult,
                     "（信号 SQL 输出 qty 列；缺省 size-fraction 口径无法缩放）")
             df.loc[mask, "qty"] = (df.loc[mask, "qty"].astype("float64") * s["factor"]).astype("Int64")
 
-    parts = [df[["ts_code", "time", "action", "qty", "note"]]]
+    parts = [df[["ts_code", "time", "action", "qty", "frac", "note"]]]
     if not mgr.decisions.empty:
         mg = mgr.decisions.copy()
+        for col in ("qty", "frac", "note"):
+            if col not in mg.columns:
+                mg[col] = pd.NA
         mg["time"] = mg["time"].map(_to_td)
         mg["qty"] = mg["qty"].astype("Int64")
-        parts.append(mg[["ts_code", "time", "action", "qty", "note"]])
+        mg["frac"] = mg["frac"].astype("Float64")
+        parts.append(mg[["ts_code", "time", "action", "qty", "frac", "note"]])
     out = pd.concat(parts, ignore_index=True)
     out["_rank"] = out["action"].map(_side_rank)
     out = (out.sort_values(["time", "_rank", "ts_code"], kind="stable")
               .drop(columns="_rank")
               .drop_duplicates(subset=["time", "ts_code", "action"], keep="first")
               .reset_index(drop=True))
-    return out[["ts_code", "time", "action", "qty", "note"]]
+    return out[["ts_code", "time", "action", "qty", "frac", "note"]]
