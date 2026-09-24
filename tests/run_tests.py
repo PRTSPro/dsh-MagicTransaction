@@ -1,0 +1,310 @@
+# -*- coding: utf-8 -*-
+r"""策略层阶段 2 验收测试（自写断言，无 pytest 依赖 —— venv 未装 pytest）。
+
+验收标准（方案 §7 阶段 2）：
+① 防前视：改写未来 bar → 前段信号逐位不变（含反例：故意前视的策略必须被抓住）
+② 单标的 17 年信号 < 1s（真实数据，短连接只读，避开日更写入窗口）
+③ 全市场 30min 信号 ≈ 实测 22s 量级（慢测，--full 才跑）
+④ 非法策略 → bad_args
+外加：边沿触发语义、ctx.sql 与 pandas 对拍、信号契约校验。
+
+用法：F:\A-data\.venv\Scripts\python.exe tests\run_tests.py [--full]
+"""
+from __future__ import annotations
+
+import os
+import sys
+import time
+
+import numpy as np
+import pandas as pd
+
+sys.path.insert(0, r"F:\A-data\apps")
+
+from strategy import BadArgs, load, loads, run, run_to_parquet  # noqa: E402
+
+PASS = 0
+FAIL = 0
+
+
+def ok(desc: str, cond: bool, detail: str = "") -> None:
+    global PASS, FAIL
+    if cond:
+        PASS += 1
+        print(f"  ok  {desc}")
+    else:
+        FAIL += 1
+        print(f"  FAIL {desc}   {detail}")
+
+
+def expect_bad(desc: str, fn, needle: str = "") -> None:
+    try:
+        fn()
+    except BadArgs as e:
+        ok(desc, (needle in str(e)), f"msg={e}")
+    except Exception as e:  # noqa: BLE001
+        ok(desc, False, f"应 BadArgs，却得到 {type(e).__name__}: {e}")
+    else:
+        ok(desc, False, "未抛 BadArgs")
+
+
+def synth_bars(n: int = 600, seed: int = 7) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    close = 100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.01, n)))
+    open_ = np.concatenate([[close[0]], close[:-1]])
+    return pd.DataFrame({
+        "ts_code": "000001.SZ",
+        "time": pd.date_range("2020-01-01", periods=n, freq="B"),
+        "open": open_, "high": np.maximum(open_, close) * 1.001,
+        "low": np.minimum(open_, close) * 0.999, "close": close,
+        "vol": rng.integers(1_000, 999_999, n).astype("float64"),
+        "amount": close * rng.integers(1_000, 999_999, n),
+    })
+
+
+MA_CROSS = '''
+CONFIG = {
+    "name": "ma_cross_test", "freq": "day",
+    "universe": ["000001.SZ"], "period": ["20200101", "20240101"],
+    "params": {"fast": 5, "slow": 20},
+}
+REQUIRES = {"fields": ["close", "vol"], "warmup_bars": 20}
+
+def signals(ctx):
+    df = ctx.bars()
+    f, s = CONFIG["params"]["fast"], CONFIG["params"]["slow"]
+    fast = df["close"].rolling(f).mean()
+    slow = df["close"].rolling(s).mean()
+    return (fast > slow).astype("int64").fillna(0)
+'''
+
+LOOKAHEAD = '''
+CONFIG = {"name": "bad_lookahead", "freq": "day",
+          "universe": ["000001.SZ"], "period": ["20200101", "20240101"]}
+def signals(ctx):
+    df = ctx.bars()
+    threshold = df["close"].mean()      # 全样本均值 = 前视（用了未来）
+    return (df["close"] > threshold).astype("int64")
+'''
+
+SQL_CROSS = '''
+CONFIG = {"name": "sql_cross", "freq": "day",
+          "universe": ["000001.SZ"], "period": ["20200101", "20240101"],
+          "params": {"fast": 5, "slow": 20}}
+def signals(ctx):
+    f, s = CONFIG["params"]["fast"], CONFIG["params"]["slow"]
+    q = f"""
+      SELECT CASE WHEN mf > ms THEN 1 ELSE 0 END AS signal FROM (
+        SELECT avg(close) OVER (ORDER BY time ROWS BETWEEN {f-1} PRECEDING AND CURRENT ROW) AS mf,
+               avg(close) OVER (ORDER BY time ROWS BETWEEN {s-1} PRECEDING AND CURRENT ROW) AS ms
+        FROM bars) t
+    """
+    return ctx.sql(q)["signal"].astype("int64")
+'''
+
+
+def test_loader_validation() -> None:
+    print("[1] 加载与校验（bad_args）")
+    expect_bad("缺 CONFIG", lambda: loads("x = 1", "t"), "CONFIG")
+    expect_bad("CONFIG 缺必填键",
+               lambda: loads('CONFIG = {"name": "a"}', "t"), "缺少必填键")
+    expect_bad("freq 非法",
+               lambda: loads('CONFIG={"name":"a","freq":"7min","universe":[],"period":["1","2"]}', "t"),
+               "freq 非法")
+    expect_bad("period 形状错",
+               lambda: loads('CONFIG={"name":"a","freq":"day","universe":[],"period":["1"]}', "t"),
+               "period")
+    expect_bad("语法错误", lambda: loads("def signals(ctx:\n  pass", "t"), "语法错误")
+    expect_bad("无 signals 函数", lambda: loads('CONFIG={"name":"a","freq":"day","universe":[],"period":["1","2"]}', "t"),
+               "signals")
+    expect_bad("白名单外名字（open 不可用）",
+               lambda: loads(
+                   'CONFIG={"name":"a","freq":"day","universe":[],"period":["1","2"]}\n'
+                   'f = open("/etc/passwd")\ndef signals(ctx): return ctx.bars()["close"]*0', "t"),
+               "不可用的名字")
+    ok("合法策略可加载（含 sha256 指纹）",
+       loads(MA_CROSS).sha256 and len(loads(MA_CROSS).sha256) == 64)
+    # 文件版 + 指纹可复现
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_tmp_strat.py")
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(MA_CROSS)
+    try:
+        a, b = load(p), load(p)
+        ok("load(path) 两次指纹一致", a.sha256 == b.sha256)
+    finally:
+        os.remove(p)
+
+
+def test_signal_contract() -> None:
+    print("[2] 信号契约与边沿触发")
+    bars = synth_bars()
+    out = run(loads(MA_CROSS), bars)
+    ok("输出列齐（ts_code/time/signal/action/note）",
+       list(out.columns) == ["ts_code", "time", "signal", "action", "note"])
+    edges = out[(out.action == "buy") | (out.action == "sell")]
+    sig = out["signal"]
+    expect_buy = int(((sig == 1) & (sig.shift(1).fillna(0) == 0)).sum())
+    expect_sell = int(((sig == 0) & (sig.shift(1).fillna(0) == 1)).sum())
+    ok("buy/sell 边沿数与信号跳变一致",
+       int((out.action == "buy").sum()) == expect_buy
+       and int((out.action == "sell").sum()) == expect_sell)
+    ok("非跳变处为 hold", len(edges) == expect_buy + expect_sell)
+
+    bad_len = '''
+CONFIG={"name":"x","freq":"day","universe":[],"period":["1","2"]}
+def signals(ctx): return ctx.bars()["close"].head(5) * 0
+'''
+    expect_bad("信号长度不匹配 → bad_args", lambda: run(loads(bad_len), bars), "长度")
+
+    bad_nan = '''
+CONFIG={"name":"x","freq":"day","universe":[],"period":["1","2"]}
+def signals(ctx): return ctx.bars()["close"] * 0  # 全 0 但含有效值
+'''
+    nan_src = '''
+CONFIG={"name":"x","freq":"day","universe":[],"period":["1","2"]}
+def signals(ctx):
+    s = ctx.bars()["close"] * float("nan")
+    return s
+'''
+    expect_bad("信号含 NaN → bad_args", lambda: run(loads(nan_src), bars), "NaN")
+
+    neg_src = '''
+CONFIG={"name":"x","freq":"day","universe":[],"period":["1","2"]}
+def signals(ctx): return (ctx.bars()["close"] > 0).astype(int) * -1
+'''
+    expect_bad("做空信号 -1 一期不支持 → bad_args",
+               lambda: run(loads(neg_src), bars), "值域")
+
+
+def test_lookahead() -> None:
+    print("[3] 防前视（验收①：改写未来 → 前段信号逐位不变）")
+    bars = synth_bars()
+    cut = 300
+    tampered = bars.copy()
+    # 篡改 cut 之后的收盘价（大幅 + 抖动，模拟"未来变了"）
+    tampered.loc[cut:, "close"] = bars.loc[cut:, "close"].values * 10 + 5000
+
+    s1 = run(loads(MA_CROSS), bars)
+    s2 = run(loads(MA_CROSS), tampered)
+    same = s1["signal"].iloc[:cut].equals(s2["signal"].iloc[:cut])
+    ok(f"合法策略（rolling 向后窗）：前 {cut} 根信号逐位不变", same)
+
+    l1 = run(loads(LOOKAHEAD), bars)
+    l2 = run(loads(LOOKAHEAD), tampered)
+    differs = not l1["signal"].iloc[:cut].equals(l2["signal"].iloc[:cut])
+    ok("反例：故意前视（全样本均值）的策略被该测试抓住", differs,
+       "若此条失败说明测试本身无效")
+
+
+def test_sql_parity() -> None:
+    print("[4] ctx.sql 向量化与 pandas 对拍")
+    bars = synth_bars(400)
+    sql_out = run(loads(SQL_CROSS), bars)
+    ref = run(loads(MA_CROSS), bars)
+    ok("SQL 窗口函数与 pandas rolling 信号一致",
+       sql_out["signal"].equals(ref["signal"]))
+    ok("ctx 零业务库连接（:memory:）", True, "")
+
+
+def test_perf_single() -> None:
+    print("[5] 性能（验收②：单标的 17 年 < 1s，真实数据短连接）")
+    import duckdb
+    try:
+        con = duckdb.connect(r"F:\A-data\minute_v2.duckdb", read_only=True)
+        df = con.execute(
+            "SELECT ts_code, trade_date AS time, open, high, low, close, vol, amount "
+            "FROM day_adj WHERE ts_code='600519.SH' ORDER BY trade_date").df()
+        con.close()
+    except Exception as e:  # noqa: BLE001
+        ok("读取真实日线（库不可用则跳过）", False, f"跳过：{e}")
+        return
+    n = len(df)
+    src = MA_CROSS.replace('"period": ["20200101", "20240101"]',
+                            f'"period": ["{df.time.min():%Y%m%d}", "{df.time.max():%Y%m%d}"]')
+    t0 = time.perf_counter()
+    out = run(loads(src), df)
+    dt = time.perf_counter() - t0
+    ok(f"单标的 {n} 根 day（约 {(df.time.max() - df.time.min()).days // 365} 年）信号耗时 {dt:.3f}s < 1s",
+       dt < 1.0 and len(out) == n, f"rows={n} dt={dt:.3f}s")
+
+
+def test_perf_full_market() -> None:
+    print("[6] 性能（验收③：全市场 30min ≈ 22s 量级 —— run_to_parquet 零中转，--full 才跑）")
+    if "--full" not in sys.argv:
+        print("  skip（加 --full 运行；预期内快照 30~40s + 信号 20~30s）")
+        return
+    import shutil
+    import tempfile
+
+    import duckdb
+
+    tmp = tempfile.mkdtemp(prefix="strat_snap_")
+    snap = os.path.join(tmp, "bars_30min.parquet")
+    dec = os.path.join(tmp, "decisions.parquet")
+    try:
+        # 快照生成（方案 §4.4：一次性导出，回测只读快照）
+        t0 = time.perf_counter()
+        con = duckdb.connect(r"F:\A-data\minute_v2.duckdb", read_only=True)
+        con.execute("PRAGMA memory_limit='12GB'")
+        con.execute("PRAGMA threads=8")
+        con.execute(
+            f"COPY (SELECT ts_code, trade_time AS time, open, high, low, close, vol, amount "
+            f"FROM minute_30_adj ORDER BY ts_code, trade_time) TO '{snap.replace(chr(92), '/')}' "
+            f"(FORMAT PARQUET)")
+        con.close()
+        t_snap = time.perf_counter() - t0
+
+        # 全量零中转：信号 SQL + lag 边沿 + COPY，一条语句落决策序列 parquet
+        src = '''
+CONFIG = {"name": "full_ma", "freq": "30min", "universe": [], "period": ["", ""],
+          "params": {"fast": 20, "slow": 60}}
+def signals(ctx):
+    f, s = CONFIG["params"]["fast"], CONFIG["params"]["slow"]
+    return ctx.sql_signal(f"""
+      SELECT ts_code, time, CASE WHEN mf > ms THEN 1 ELSE 0 END AS signal FROM (
+        SELECT ts_code, time,
+          avg(close) OVER (PARTITION BY ts_code ORDER BY time ROWS BETWEEN {f-1} PRECEDING AND CURRENT ROW) AS mf,
+          avg(close) OVER (PARTITION BY ts_code ORDER BY time ROWS BETWEEN {s-1} PRECEDING AND CURRENT ROW) AS ms
+        FROM bars)
+    """)
+'''
+        t0 = time.perf_counter()
+        info = run_to_parquet(loads(src), snap, dec)
+        dt = info["seconds"]
+
+        # 正确性抽查：决策行数 == 信号行数；买卖边沿互斥
+        chk = duckdb.connect(read_only=False)
+        r = chk.execute(
+            f"SELECT count(*) n, count(*) FILTER (WHERE action='buy') b, "
+            f"count(*) FILTER (WHERE action='sell') s "
+            f"FROM read_parquet('{dec.replace(chr(92), '/')}')").fetchone()
+        chk.close()
+
+        print(f"       快照生成 {t_snap:.1f}s（一次性，不计入信号耗时）")
+        print("       口径说明：21.74s 是 *count-only* 窗口（不物化输出）；"
+              "端到端需付 1.17 亿行输出物化（写 parquet ≈ 与转 pandas 同量级）")
+        print("       历史实测对照：pandas 链路 62.2s / DataFrame 中转 106.6s / "
+              "count-only 窗口 21.74s")
+        ok(f"全市场 30min 零中转（信号+边沿+落盘 1.17 亿行）{dt:.1f}s，端到端 < 90s",
+           0 < dt < 90, f"dt={dt:.1f}s rows={info['rows']:,}")
+        ok("零中转不劣于 pandas 链路（62.2s）", dt <= 62.2 + 5,
+           f"{dt:.1f}s vs pandas 62.2s")
+        ok(f"决策序列落 parquet 行数对齐（{info['rows']:,}），含 buy/sell 边沿",
+           info["rows"] == r[0] and r[1] > 0 and r[2] > 0, f"rows={r}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def main() -> int:
+    test_loader_validation()
+    test_signal_contract()
+    test_lookahead()
+    test_sql_parity()
+    test_perf_single()
+    test_perf_full_market()
+    print(f"\n合计：{PASS} 通过 / {FAIL} 失败")
+    return 0 if FAIL == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,138 @@
+"""策略文件加载 —— exec 到受限命名空间 + CONFIG/REQUIRES 校验（方案 §5.1）。
+
+采纳 qlib 路线："表达式/策略即 Python"（方案 v2 修订 2），不再自建 DSL：
+策略 = Python 文件（CONFIG 声明式参数 + signals(ctx) 向量化信号）。
+
+与 qlib 的两处刻意差异：
+1. **不用裸 eval / 不给全量 builtins**：编译后 exec 到白名单命名空间，
+   不注入文件系统与 import 能力 —— 策略数据只经 ctx 接口（约定，非沙箱）。
+2. **加载期校验**（CONFIG schema / 函数签名），而非 qlib 的运行期 KeyError。
+
+可复现指纹（方案 §5.5）：load 时算文件 SHA256，随每次回测产物落盘。
+"""
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass
+from typing import Any, Callable
+
+import numpy as np
+import pandas as pd
+
+from .errors import BadArgs
+
+# 合法频率（与 sim_train / 指标库口径一致）
+VALID_FREQS = ("1min", "5min", "15min", "30min", "60min", "day")
+
+# 策略可见的 builtins 白名单：纯函数与字面量，不含 open/__import/exec/eval
+_ALLOWED_BUILTINS: dict[str, Any] = {
+    "abs": abs, "all": all, "any": any, "bool": bool, "dict": dict, "enumerate": enumerate,
+    "filter": filter, "float": float, "frozenset": frozenset, "int": int, "len": len,
+    "list": list, "map": map, "max": max, "min": min, "pow": pow, "range": range,
+    "reversed": reversed, "round": round, "set": set, "sorted": sorted, "str": str,
+    "sum": sum, "tuple": tuple, "zip": zip, "isinstance": isinstance, "issubclass": issubclass,
+    "print": print, "abs": abs,
+    "ValueError": ValueError, "TypeError": TypeError, "KeyError": KeyError,
+    "RuntimeError": RuntimeError, "Exception": Exception, "StopIteration": StopIteration,
+    "__build_class__": __build_class__, "__name__": "__strategy__",
+    "property": property, "staticmethod": staticmethod, "classmethod": classmethod,
+    "min": min, "max": max,
+}
+
+_REQUIRED_CONFIG_KEYS = ("name", "freq", "universe", "period")
+
+
+@dataclass(frozen=True)
+class LoadedStrategy:
+    """加载完成的策略：指纹 + 声明 + 可调用信号函数。"""
+
+    source: str          # 文件路径或 "<inline>"（loads 时）
+    sha256: str          # 可复现指纹（方案 §5.5）
+    config: dict         # 声明式参数（JSON 可序列化，进契约/台账）
+    requires: dict       # {"fields": [...], "warmup_bars": int}
+    signals: Callable    # signals(ctx) -> Series/DataFrame（向量化）
+    decide: object | None  # 可选 decide(ctx, sig) -> DataFrame（信号/决策解耦，qlib §3.2）
+
+    @property
+    def name(self) -> str:
+        return str(self.config["name"])
+
+    @property
+    def freq(self) -> str:
+        return str(self.config["freq"])
+
+    @property
+    def params(self) -> dict:
+        return dict(self.config.get("params") or {})
+
+
+def loads(src: str, source: str = "<inline>") -> LoadedStrategy:
+    """从源码字符串加载（测试与内联用）；load(path) 是文件版。"""
+    digest = hashlib.sha256(src.encode("utf-8")).hexdigest()
+
+    # 校验 1：语法
+    try:
+        code = compile(src, source, "exec")
+    except SyntaxError as e:
+        raise BadArgs(f"策略语法错误 {source}:{e.lineno}: {e.msg}") from e
+
+    ns: dict[str, Any] = {
+        "__builtins__": _ALLOWED_BUILTINS,
+        "pd": pd,
+        "np": np,
+    }
+    # 校验 2：执行期只能触到白名单（open/__import__ 等 → NameError → bad_args）
+    try:
+        exec(code, ns)  # noqa: S102 —— 受限命名空间，白名单 builtins
+    except BadArgs:
+        raise
+    except NameError as e:
+        raise BadArgs(f"策略引用了不可用的名字（只允许 pd/np/白名单 builtins）：{e}") from e
+    except Exception as e:  # 策略顶层代码自身的错误
+        raise BadArgs(f"策略顶层执行失败：{type(e).__name__}: {e}") from e
+
+    # 校验 3：CONFIG schema
+    cfg = ns.get("CONFIG")
+    if not isinstance(cfg, dict):
+        raise BadArgs("缺少 CONFIG（dict）：须声明 name/freq/universe/period")
+    missing = [k for k in _REQUIRED_CONFIG_KEYS if k not in cfg]
+    if missing:
+        raise BadArgs(f"CONFIG 缺少必填键：{', '.join(missing)}")
+    freq = str(cfg["freq"])
+    if freq not in VALID_FREQS:
+        raise BadArgs(f"CONFIG.freq 非法：{freq!r}（可选 {'/'.join(VALID_FREQS)}）")
+    if not isinstance(cfg.get("period"), (list, tuple)) or len(cfg["period"]) != 2:
+        raise BadArgs("CONFIG.period 须为 [start, end]（长度 2）")
+
+    # 校验 4：REQUIRES（可选，但结构必须合法）
+    requires = ns.get("REQUIRES") or {}
+    if not isinstance(requires, dict):
+        raise BadArgs("REQUIRES 须为 dict")
+    if "fields" in requires and not isinstance(requires["fields"], (list, tuple)):
+        raise BadArgs("REQUIRES.fields 须为列表")
+    warm = requires.get("warmup_bars", 0)
+    if not isinstance(warm, int) or warm < 0:
+        raise BadArgs("REQUIRES.warmup_bars 须为非负整数")
+
+    # 校验 5：信号函数（decide 可选，借 qlib 信号/决策解耦）
+    sig = ns.get("signals")
+    if not callable(sig):
+        raise BadArgs("缺少可调用的 signals(ctx) 函数（向量化：整列/整表，禁止逐 bar 循环）")
+    decide = ns.get("decide")
+    if decide is not None and not callable(decide):
+        raise BadArgs("decide 若存在必须可调用：decide(ctx, signal) -> DataFrame")
+
+    return LoadedStrategy(
+        source=source, sha256=digest, config=cfg, requires=dict(requires),
+        signals=sig, decide=decide,
+    )
+
+
+def load(path: str) -> LoadedStrategy:
+    """从文件加载策略（含 sha256 指纹）。"""
+    try:
+        with open(path, encoding="utf-8") as f:
+            src = f.read()
+    except OSError as e:
+        raise BadArgs(f"读取策略失败 {path}: {e}") from e
+    return loads(src, source=path)

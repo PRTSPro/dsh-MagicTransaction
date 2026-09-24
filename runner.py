@@ -1,0 +1,159 @@
+"""策略运行器 —— signals(ctx) → 决策序列（借 qlib 的信号/决策解耦，方案 §3.2）。
+
+职责边界：
+- **信号**：策略代码 + ctx 向量化原语（Python，研究迭代快）；
+- **决策序列**：本模块把信号映射为 buy/sell/hold 事件（边沿触发，用 shift(1) 向后看，防前视）；
+- **撮合**：**不在这里** —— 阶段 3 由 Rust 撮合层消费本模块的输出（lot 账本/T+1/约束/费用全走 sim_core 口径）。
+
+输出（阶段 3 撮合层的输入契约）：
+    DataFrame[ts_code, time, signal, action, note]
+    action ∈ {buy, sell, hold}；qty/资金分配由撮合层按 CONFIG.sizing 决定。
+"""
+from __future__ import annotations
+
+import os
+import time
+from typing import Any
+
+import duckdb
+import numpy as np
+import pandas as pd
+
+from .ctx import SqlSignal, StrategyContext
+from .errors import BadArgs
+from .loader import LoadedStrategy
+
+__all__ = ["run", "run_to_parquet"]
+
+
+def run(
+    strategy: LoadedStrategy,
+    bars: "pd.DataFrame | str | os.PathLike",
+    ind: "pd.DataFrame | str | os.PathLike | None" = None,
+) -> pd.DataFrame:
+    """执行策略信号，返回决策序列（含 hold 行，便于调试与落盘）。
+
+    bars 支持 **parquet 快照路径（推荐，零中转，方案 §4.4）** 或 DataFrame；
+    若策略全程用 ctx.sql()，parquet 路径不会物化到内存。
+    """
+    ctx = StrategyContext(
+        bars, ind, freq=str(strategy.config["freq"]), requires=strategy.requires
+    )
+
+    # 执行信号（受限命名空间里加载的纯函数 + 向量化数据）
+    try:
+        raw = strategy.signals(ctx)
+    except BadArgs:
+        raise
+    except Exception as e:
+        raise BadArgs(f"signals(ctx) 执行失败：{type(e).__name__}: {e}") from e
+
+    sig = _normalize_signal(raw, ctx.row_count(), ctx)
+
+    if strategy.decide is not None:
+        try:
+            out = strategy.decide(ctx, sig)
+        except Exception as e:
+            raise BadArgs(f"decide(ctx, sig) 执行失败：{type(e).__name__}: {e}") from e
+        if not isinstance(out, pd.DataFrame) or "action" not in out.columns:
+            raise BadArgs("decide(ctx, sig) 须返回带 action 列的 DataFrame")
+        out = out.reset_index(drop=True)
+    else:
+        out = _edges_to_actions(sig)
+
+    base = ctx.sql("SELECT ts_code, time FROM bars")  # 走 SQL：parquet 模式不物化全列
+    res = pd.concat([base.reset_index(drop=True),
+                     sig.rename("signal").reset_index(drop=True),
+                     out.reset_index(drop=True)], axis=1)
+    if "note" not in res.columns:
+        res["note"] = ""
+    return res[["ts_code", "time", "signal", "action", "note"]]
+
+
+def _normalize_signal(raw: Any, n: int, ctx: StrategyContext) -> pd.Series:
+    """信号归一为长度 n、值域 {0,1} 的整型 Series（越界/长度错 → bad_args）。"""
+    if isinstance(raw, pd.DataFrame):
+        if "signal" in raw.columns:
+            raw = raw["signal"]
+        elif raw.shape[1] == 1:
+            raw = raw.iloc[:, 0]
+        else:
+            raise BadArgs("signals(ctx) 返回 DataFrame 时须含 signal 列（或单列）")
+    if not isinstance(raw, (pd.Series, pd.DataFrame, np.ndarray, list)):
+        raise BadArgs(f"signals(ctx) 须返回 Series/array，得到 {type(raw).__name__}")
+
+    s = pd.Series(np.asarray(raw).reshape(-1), name="signal")
+    if len(s) != n:
+        raise BadArgs(f"信号长度 {len(s)} != bars 行数 {n}（信号须与 bars 同序对齐）")
+    if s.isna().any():
+        raise BadArgs("信号含 NaN（策略需自行填 0：如预热期用 .fillna(0)）")
+    vals = set(pd.unique(s.astype(np.int64) if np.isclose(s % 1, 0).all() else s))
+    if not vals.issubset({0, 1}):
+        raise BadArgs(f"信号值域须为 {{0,1}}，出现：{sorted(vals)[:6]}（一期不支持做空 -1）")
+    return s.astype(np.int64).reset_index(drop=True)
+
+
+def _edges_to_actions(sig: pd.Series) -> pd.DataFrame:
+    """缺省映射：0→1 边沿 = buy、1→0 边沿 = sell、其余 hold（shift(1) 只向后看）。"""
+    prev = sig.shift(1).fillna(0).astype(np.int64)
+    action = np.where((sig == 1) & (prev == 0), "buy",
+              np.where((sig == 0) & (prev == 1), "sell", "hold"))
+    return pd.DataFrame({"action": action, "note": ""})
+
+
+def run_to_parquet(
+    strategy: LoadedStrategy,
+    bars: "str | os.PathLike",
+    out: "str | os.PathLike",
+    ind: "pd.DataFrame | str | os.PathLike | None" = None,
+) -> dict:
+    """全量链路（方案 §4：决策序列 = parquet）：信号 SQL + 边沿动作 + 输出，一条 DuckDB 语句完成。
+
+    **零 pandas 中转** —— 全市场 30min 实测：pandas 链路 62s（信号 .df() 41.5s +
+    base 17.6s），本链路预期回到原生窗口量级（~22s，count-only 参照 21.7s）。
+
+    要求：strategy.signals 必须返回 ctx.sql_signal(...) 声明的 SQL（输出
+    ts_code/time/signal 三列）。返回 {path, rows, seconds}。
+    """
+    bars_path = os.fspath(bars)
+    out_path = os.fspath(out)
+    ctx = StrategyContext(
+        bars_path, ind, freq=str(strategy.config["freq"]), requires=strategy.requires
+    )
+    try:
+        sig = strategy.signals(ctx)
+    except BadArgs:
+        raise
+    except Exception as e:
+        raise BadArgs(f"signals(ctx) 执行失败：{type(e).__name__}: {e}") from e
+    if not isinstance(sig, SqlSignal):
+        raise BadArgs(
+            "run_to_parquet 要求 signals(ctx) 返回 ctx.sql_signal(...)（全量零中转）；"
+            "pandas 链路请用 run()")
+
+    # 策略 SQL → 边沿动作（lag 只向后看，防前视）→ 直接 COPY，全程不进 pandas
+    full = f"""
+    COPY (
+      SELECT ts_code, time, signal,
+             CASE WHEN signal = 1 AND prev = 0 THEN 'buy'
+                  WHEN signal = 0 AND prev = 1 THEN 'sell'
+                  ELSE 'hold' END AS action,
+             '' AS note
+      FROM (
+        SELECT *, lag(signal, 1) OVER (PARTITION BY ts_code ORDER BY time) AS prev
+        FROM ({sig.sql}) s
+      ) e
+    ) TO '{out_path.replace(chr(39), chr(39) * 2)}' (FORMAT PARQUET)
+    """
+    t0 = time.perf_counter()
+    con = ctx._duck()  # noqa: SLF001 — 复用 ctx 的视图与连接
+    try:
+        con.execute(full)
+        rows = int(con.execute(
+            f"SELECT count(*) FROM read_parquet('{out_path.replace(chr(39), chr(39) * 2)}')"
+        ).fetchone()[0])
+    except duckdb.Error as e:
+        raise BadArgs(f"全量信号链路执行失败：{e}") from e
+    finally:
+        con.close()
+    return {"path": out_path, "rows": rows, "seconds": time.perf_counter() - t0}
