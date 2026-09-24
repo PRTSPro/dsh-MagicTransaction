@@ -234,7 +234,7 @@ def main() -> int:
             spath = os.path.join(d, "s.py")
             with open(spath, "w", encoding="utf-8", newline="") as f:
                 f.write(MANAGED_SRC)
-            res = run_backtest_pipeline({"strategy": spath, "bars": bars, "out_dir": d})
+            res = run_backtest_pipeline({"strategy": spath, "bars": bars, "out_dir": d, "report_root": None})
             mg = res["manage"]
             # 前瞻规划：每仓一条卖出决策；round2 状态（持仓仅 D2）事件 = 1 持仓日 ∪ 5 交易日 = 6
             ok("manage 元数据上报", mg["events"] == 6 and mg["decisions"] == 2
@@ -250,7 +250,7 @@ def main() -> int:
             bpath = os.path.join(d, "bad.py")
             with open(bpath, "w", encoding="utf-8", newline="") as f:
                 f.write(CONVERGE_SRC)
-            res2 = run_backtest_pipeline({"strategy": bpath, "bars": bars, "out_dir": d,
+            res2 = run_backtest_pipeline({"strategy": bpath, "bars": bars, "out_dir": d, "report_root": None,
                                           "converge": 2})
             # 幽灵卖单（未持有标的）首轮被剪（空操作）→ 重跑拒单清零 → 次轮稳定收敛
             ok("剪枝 + converge 收敛（幽灵卖单按 pruned 上报）",
@@ -263,7 +263,7 @@ def main() -> int:
             ppath = os.path.join(d, "p.py")
             with open(ppath, "w", encoding="utf-8", newline="") as f:
                 f.write(plain)
-            res3 = run_backtest_pipeline({"strategy": ppath, "bars": bars, "out_dir": d})
+            res3 = run_backtest_pipeline({"strategy": ppath, "bars": bars, "out_dir": d, "report_root": None})
             ok("无 manage 走单遍（无 manage 键）", "manage" not in res3)
             ok("无 manage：信号下跌沿自动卖", res3["stats"]["trades"] == 4, res3["stats"])
 

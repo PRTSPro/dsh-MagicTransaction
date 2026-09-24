@@ -1,0 +1,247 @@
+# -*- coding: utf-8 -*-
+"""回测产物存放规范 —— 命名与落盘正本（对齐 CHESHI `backtest_reports` 规则并适配本仓）。
+
+**命名正本 = 本模块 build_run_dir_name / parse_run_dir_name；改命名先改这里。**
+
+产物区（默认）: `F:\\A-data\\报告\\回测\\<策略名>\\<运行时刻>_<区间起>-<区间止>_<模式>\\`
+- 运行时刻 = 报告生成时间（`YYYYMMDD_HHMMSS`，字典序即时间序）
+- 区间 = **实际交易日首末**（与 metrics.json 的 start/end 一致）
+- 模式 ∈ `full` | `rolling` | `signal`
+
+每轮目录固定文件（8 件）:
+    metrics.json            机器接口（run 元数据 + perf/stats/manage）
+    run.json                run 元数据摘录（检索快取，内容 = metrics.json 的 run 段）
+    report.md               人读报告（绩效表 + 参数 + 池指纹 + 数据窗口）
+    trades.json             成交明细
+    equity_curve.csv        权益曲线
+    benchmark_curve.csv     基准曲线（口径：同池等权 buy&hold，文件内注明）
+    decisions_final.parquet 决策序列（复核核心；含 qty/frac/note）
+    state/                  试跑/终跑状态三件套（manage 审计：trades/positions/equity）
+
+批量/调试产物: `<策略名>\\_debug\\<批次>\\`（下划线机制目录，检索不展示，可整体删）
+策略级结论正本: `<策略名>\\NOTES.md`
+检索: `python -m strategy runs list [策略名] [--json]`
+
+规范正本（人读）: `.agents\\docs\\回测产物规范.md`（tracked）；产物区 README 由本模块自动写。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+from datetime import datetime
+from pathlib import Path
+
+__all__ = ["DEFAULT_ROOT", "build_run_dir_name", "parse_run_dir_name", "write_run_artifacts",
+           "list_runs", "ensure_root_readme"]
+
+DEFAULT_ROOT = r"F:\A-data\报告\回测"
+_RUN_RE = re.compile(r"^(\d{8}_\d{6})_(\d{8})-(\d{8})_(full|rolling|signal)$")
+_LEGACY_RE = re.compile(r"^(\d{8}_\d{6})_(full|rolling|signal)$")
+
+
+def build_run_dir_name(when: datetime, start: str, end: str, mode: str) -> str:
+    """`<运行时刻>_<区间起>-<区间止>_<模式>`（区间为 YYYYMMDD 实际交易日首末）。"""
+    if mode not in ("full", "rolling", "signal"):
+        raise ValueError(f"模式须为 full|rolling|signal：{mode}")
+    return f"{when:%Y%m%d_%H%M%S}_{start}-{end}_{mode}"
+
+
+def parse_run_dir_name(name: str) -> dict | None:
+    """反解运行目录名；兼容旧式 `<时刻>_<模式>`（CHESHI 同规：旧名不迁移只兼容）。"""
+    m = _RUN_RE.match(name)
+    if m:
+        return {"when": m.group(1), "start": m.group(2), "end": m.group(3), "mode": m.group(4)}
+    m = _LEGACY_RE.match(name)
+    if m:
+        return {"when": m.group(1), "start": None, "end": None, "mode": m.group(2)}
+    return None
+
+
+def _sha256_file(path: str | os.PathLike, chunk: int = 1 << 20) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(chunk), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def _benchmark_curve(bars_path: str, start: str, end: str) -> list[tuple[str, float]]:
+    """同池等权 buy&hold 基准曲线（口径：池内标的等权、以区间首日收盘归一）。
+
+    不是指数（本仓暂无成分/指数序列）——文件头注记口径，避免误读。
+    """
+    import duckdb
+    con = duckdb.connect(":memory:")
+    try:
+        rows = con.execute(
+            f"""SELECT CAST(time AS VARCHAR) t, avg(close / first_close) - 1 AS r FROM (
+                  SELECT ts_code, time, close,
+                         first(close) OVER (PARTITION BY ts_code ORDER BY time) AS first_close
+                  FROM read_parquet('{bars_path.replace(chr(39), chr(39) * 2)}')
+                  WHERE CAST(time AS VARCHAR) >= '{start}' AND CAST(time AS VARCHAR) <= '{end}'
+                ) GROUP BY 1 ORDER BY 1""").fetchall()
+    finally:
+        con.close()
+    return [(r[0][:10], round(float(r[1]), 6)) for r in rows]
+
+
+def write_run_artifacts(
+    result: dict, *, strategy_path: str, strategy_name: str, out_dir: str,
+    report_root: str | None = None, bars_path: str | None = None,
+    start: str | None = None, end: str | None = None, mode: str = "full",
+    params: dict | None = None, pool: dict | None = None,
+    fill_mode: str | None = None, sell_fill: str | None = None,
+    capital: float | None = None, converge: int | None = None,
+    comparison_md: str | None = None,
+) -> str:
+    """落一轮规范产物，返回运行目录路径。
+
+    `result` = pipeline 返回值（含 perf/stats/manage；trades/equity 从引擎 data 重算 json 由调用方打包）。
+    """
+    root = Path(report_root or DEFAULT_ROOT)
+    run_start = (start or (result.get("equity") or [["", ""]])[0][0] or "00000000").replace("-", "")
+    run_end = (end or (result.get("equity") or [["", ""]])[-1][0] or "00000000").replace("-", "")
+    run_dir = root / strategy_name / build_run_dir_name(datetime.now(), run_start, run_end, mode)
+    if run_dir.exists():
+        run_dir = run_dir.with_name(run_dir.name + "_r2")   # 同秒重跑避让（罕见）
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    # ---- run 元数据（可复现指纹全套）----
+    exe = os.environ.get("STRATEGY_EXE", r"F:\A-data\scripts\md_tools\target\release\strategy.exe")
+    run_meta = {
+        "strategy": os.path.basename(strategy_path),
+        "strategy_sha256": _sha256_file(strategy_path) if os.path.exists(strategy_path) else None,
+        "start": run_start, "end": run_end, "mode": mode,
+        "bars": os.path.basename(bars_path) if bars_path else None,
+        "bars_sha256": _sha256_file(bars_path) if bars_path and os.path.exists(bars_path) else None,
+        "engine": os.path.basename(exe),
+        "engine_sha256": _sha256_file(exe) if os.path.exists(exe) else None,
+        "fill_mode": fill_mode, "sell_fill": sell_fill, "capital": capital, "converge": converge,
+        "params": params or {}, "pool": pool or {},
+        "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    metrics = {**(result or {}), "run": run_meta}
+    (run_dir / "metrics.json").write_text(json.dumps(metrics, ensure_ascii=False, indent=1),
+                                          encoding="utf-8", newline="")
+    (run_dir / "run.json").write_text(json.dumps(run_meta, ensure_ascii=False, indent=1),
+                                      encoding="utf-8", newline="")
+
+    # ---- trades / equity / 基准 ----
+    (run_dir / "trades.json").write_text(
+        json.dumps(result.get("trades_all", []), ensure_ascii=False, indent=1),
+        encoding="utf-8", newline="")
+    eq = result.get("equity") or []
+    with open(run_dir / "equity_curve.csv", "w", encoding="utf-8", newline="") as f:
+        f.write("date,equity\n")
+        for d, v in eq:
+            f.write(f"{d},{v}\n")
+    if bars_path and os.path.exists(bars_path):
+        try:
+            bc = _benchmark_curve(bars_path, run_start, run_end)
+            with open(run_dir / "benchmark_curve.csv", "w", encoding="utf-8", newline="") as f:
+                f.write("# 口径：同池等权 buy&hold（池内标的等权、区间首日归一），非指数\n# date,return\n")
+                for d, v in bc:
+                    f.write(f"{d},{v}\n")
+        except Exception:  # noqa: BLE001 —— 基准失败不阻断产物
+            pass
+
+    # ---- 决策序列 + 状态三件套（manage 审计）----
+    dec = result.get("decisions")
+    if dec and os.path.exists(dec):
+        shutil.copy2(dec, run_dir / "decisions_final.parquet")
+    st = os.path.join(out_dir, "manage_state")
+    if os.path.isdir(st):
+        dst = run_dir / "state"
+        dst.mkdir(exist_ok=True)
+        for fn in ("trades.parquet", "positions.parquet", "equity.parquet"):
+            if os.path.exists(os.path.join(st, fn)):
+                shutil.copy2(os.path.join(st, fn), dst / fn)
+
+    # ---- 人读报告 ----
+    perf = result.get("perf") or {}
+    stats = result.get("stats") or {}
+    mg = result.get("manage") or {}
+    pct = lambda v: f"{v * 100:+.2f}%" if isinstance(v, (int, float)) else "—"  # noqa: E731
+    lines = [
+        f"# 回测报告：{strategy_name}", "",
+        f"> 生成时间: {run_meta['created_at']}　区间: {run_start} ~ {run_end}　模式: {mode}",
+        f"> 策略: `{run_meta['strategy']}`（sha256 {str(run_meta['strategy_sha256'])[:12]}…）",
+        f"> 数据: `{run_meta['bars']}`（sha256 {str(run_meta['bars_sha256'])[:12]}…）",
+        f"> 成交口径: fill={fill_mode} / sell_fill={sell_fill or fill_mode}　"
+        f"资金: {capital}　收敛: converge={converge}", "",
+        "## 绩效摘要", "", "| 指标 | 数值 |", "|:--|--:|",
+        f"| 总收益 | {pct(perf.get('total_return'))} |",
+        f"| 年化（244 日） | {pct(perf.get('annualized'))} |",
+        f"| 最大回撤 | {pct(-(perf.get('max_drawdown') or 0))} |",
+        f"| 夏普 | {perf.get('sharpe')} |",
+        f"| 成交 / 拒单 | {stats.get('trades')} / {stats.get('rejects')} |",
+        f"| 胜率（卖出口径） | {pct(stats.get('win_rate'))} |",
+        f"| 期末权益 | {stats.get('equity_final')} |",
+        f"| 总费用 | {stats.get('total_fees')} |", "",
+    ]
+    if mg:
+        lines += ["## manage（两遍管线）", "",
+                  f"- 事件 {mg.get('events')}　决策 {mg.get('decisions')}　block {mg.get('blocks')}　scale {mg.get('scales')}",
+                  f"- 迭代 {mg.get('rounds')} 轮　收敛 {'✅' if mg.get('converged') else '❌'}　manage_rejects {mg.get('manage_rejects')}",
+                  ""]
+    if pool:
+        lines += ["## 股票池指纹", "", "```json",
+                  json.dumps(pool, ensure_ascii=False, indent=1), "```", ""]
+    lines += ["## 参数", "", "```json", json.dumps(params or {}, ensure_ascii=False, indent=1), "```", ""]
+    if comparison_md:
+        lines += ["## 对照", "", comparison_md, ""]
+    (run_dir / "report.md").write_text("\n".join(lines), encoding="utf-8", newline="")
+    return str(run_dir)
+
+
+def list_runs(root: str | None = None, strategy: str | None = None) -> list[dict]:
+    """扫描产物区（跳过 `_` 机制目录），返回按运行时刻倒序的记录。"""
+    root = Path(root or DEFAULT_ROOT)
+    out: list[dict] = []
+    if not root.is_dir():
+        return out
+    for sd in sorted(p for p in root.iterdir() if p.is_dir() and not p.name.startswith("_")):
+        if strategy and sd.name != strategy:
+            continue
+        for rd in sd.iterdir():
+            if not rd.is_dir() or rd.name.startswith("_"):
+                continue
+            meta = parse_run_dir_name(rd.name)
+            if not meta:
+                continue
+            rec = {"strategy": sd.name, "run": rd.name, **meta}
+            mj = rd / "metrics.json"
+            if mj.exists():
+                try:
+                    m = json.loads(mj.read_text(encoding="utf-8"))
+                    rec.update({k: (m.get("perf") or {}).get(k)
+                                for k in ("total_return", "annualized", "max_drawdown", "sharpe")})
+                    rec["trades"] = (m.get("stats") or {}).get("trades")
+                    rec["converged"] = (m.get("manage") or {}).get("converged")
+                except Exception:  # noqa: BLE001
+                    pass
+            out.append(rec)
+    return sorted(out, key=lambda r: (r["strategy"], r["when"]), reverse=True)
+
+
+def ensure_root_readme(root: str | None = None) -> str:
+    """在产物区写规范说明（README 副本；正本在 .agents/docs/回测产物规范.md）。"""
+    root = Path(root or DEFAULT_ROOT)
+    root.mkdir(parents=True, exist_ok=True)
+    p = root / "README.md"
+    p.write_text(
+        "# 回测产物存放规范（自动生成副本；正本：.agents/docs/回测产物规范.md）\n\n"
+        "```\n报告/回测/<策略名>/<运行时刻>_<区间起>-<区间止>_<模式>/\n"
+        "  例: b2_managed/20260924_224530_20240116-20260828_full/\n```\n\n"
+        "- 运行时刻 = 报告生成时间（字典序即时间序）；区间 = 实际交易日首末；模式 ∈ full|rolling|signal\n"
+        "- 每轮 8 件：metrics.json / run.json / report.md / trades.json / equity_curve.csv /\n"
+        "  benchmark_curve.csv / decisions_final.parquet / state/（manage 三件套）\n"
+        "- 批量调试产物放 `<策略名>/_debug/`（可整体删）；策略级结论正本 `<策略名>/NOTES.md`\n"
+        "- 命名正本在代码 `apps/strategy/reports.py`（build_run_dir_name/parse_run_dir_name），改命名先改代码\n"
+        "- 检索：`python -m strategy runs list [策略名] [--json]`\n"
+        "- 本目录不入 git（体积大），只有结论性文档才有留档价值\n",
+        encoding="utf-8", newline="")
+    return str(p)

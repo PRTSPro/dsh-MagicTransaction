@@ -118,7 +118,7 @@ def main() -> int:
         strat_p = write_strategy(work)
         if Path(STRATEGY_EXE).exists():
             out_b = l2.step("backtest", {"strategy": strat_p, "bars": bars_p,
-                                         "out_dir": str(work)})
+                                         "out_dir": str(work), "report_root": None})
             ok("backtest 自动管线产出窄指标（perf/stats）",
                "backtest" in out_b and "total_return" in out_b["backtest"]["perf"],
                json.dumps(out_b.get("backtest"))[:120])

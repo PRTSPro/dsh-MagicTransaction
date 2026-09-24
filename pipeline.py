@@ -76,6 +76,41 @@ def _count_manage_rejects(data: dict[str, Any], mgr_decisions, t_ty: str) -> int
                if (r["decision_time"], r["ts_code"], r["side"]) in keys)
 
 
+def _emit_report(res: dict, *, strat, strategy_path: str, bars: str, out_dir, pl: dict,
+                 start, end, fill_mode: str) -> None:
+    """按规范落盘回测产物（正本 apps/strategy/reports.py）；`report_root=None` 显式跳过。
+
+    默认写入 F:\A-data\报告\回测\<策略名>\<时刻>_<区间>_<模式>\；
+    测试传 report_root=None 避免污染产物区。
+    """
+    if "report_root" in pl and pl["report_root"] is None:
+        return
+    from . import reports as _reports
+    pool_fp = None
+    try:
+        from .universe import resolve as _uresolve
+        spec = strat.config.get("universe") or []
+        if spec:
+            s0 = start or str(strat.config["period"][0])
+            e0 = end or str(strat.config["period"][1])
+            pool_fp = _uresolve(spec, s0, e0)
+            pool_fp.pop("codes", None)          # 指纹不存全量代码
+    except Exception:                            # noqa: BLE001 —— 池指纹失败不阻断
+        pool_fp = None
+    try:
+        run_dir = _reports.write_run_artifacts(
+            res, strategy_path=strategy_path, strategy_name=strat.name, out_dir=str(out_dir),
+            report_root=pl.get("report_root"), bars_path=bars,
+            start=start, end=end, mode=str(pl.get("mode", "full")),
+            params=strat.params, pool=pool_fp, fill_mode=fill_mode,
+            sell_fill=pl.get("sell_fill"), capital=pl.get("capital"),
+            converge=int(pl.get("converge", 4)) if strat.manage is not None else None,
+            comparison_md=pl.get("comparison_md"))
+        res["run_dir"] = run_dir
+    except Exception as e:                       # noqa: BLE001 —— 产物失败不阻断回测结果
+        res["report_error"] = f"{type(e).__name__}: {e}"
+
+
 def _decisions_digest(final) -> str:
     """最终决策集指纹（收敛判据：相邻两轮决策集一致 → 不动点）。"""
     import hashlib
@@ -135,7 +170,7 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         dec = str(out_dir / "decisions.parquet")
         info = run_to_parquet(strat, bars, dec)
         d = _run_exe(exe, bars, dec, fill_mode, defer_max, size_extra)
-        return {
+        res = {
             **keep,
             "decisions": dec,
             "decision_rows": info["rows"],
@@ -143,7 +178,12 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
             "perf": d["perf"],
             "stats": d["stats"],
             "trades_head": d["trades"][:5],
+            "trades_all": d["trades"],
+            "equity": d["equity"],
         }
+        _emit_report(res, strat=strat, strategy_path=strategy_path, bars=bars, out_dir=out_dir,
+                     pl=pl, start=start, end=end, fill_mode=fill_mode)
+        return res
 
     # ---------- 两遍路径（manage 契约 §4） ----------
     from .managed import bars_time_type, merge, run_manage, write_decisions
@@ -215,7 +255,7 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         cur_state = nxt_state
 
     mr = rounds[-1]["manage_rejects"]
-    return {
+    res = {
         **keep,
         "decisions": final_path,
         "entries": entries,
@@ -236,4 +276,9 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
             "state_dir": cur_state,
             "seconds": round(mgr.seconds, 3),
         },
+        "trades_all": d["trades"],
+        "equity": d["equity"],
     }
+    _emit_report(res, strat=strat, strategy_path=strategy_path, bars=bars, out_dir=out_dir,
+                 pl=pl, start=start, end=end, fill_mode=fill_mode)
+    return res

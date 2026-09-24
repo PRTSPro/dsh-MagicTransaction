@@ -18,7 +18,7 @@ from .loop import REVIEW_POINTS, STEPS, Loop
 from .pipeline import STRATEGY_EXE
 
 SCHEMA = 1
-USAGE = """\
+USAGE = r"""\
 strategy —— A-data 策略层 CLI（阶段 5：研发循环）
 
 用法：
@@ -38,6 +38,10 @@ strategy —— A-data 策略层 CLI（阶段 5：研发循环）
 
 step backtest 自动管线（payload 带 strategy/bars 时）：
   loader → run_to_parquet → strategy.exe backtest（close 模式 + defer0）→ 摘 perf/stats 存快照/台账
+
+回测产物（规范正本 apps/strategy/reports.py；产物区 F:\A-data\报告\回测）：
+  python -m strategy runs list [策略名] [--root DIR] [--json]
+                                列出运行记录（名称/模式/区间/收益/回撤/夏普/成交）
 """
 
 
@@ -98,6 +102,24 @@ def _print_human(cmd: str, data: dict[str, Any]) -> None:
     elif cmd == "loop review":
         print(f"审阅已回应：#{data.get('id')} 点={data.get('point')} → {data.get('action')}"
               + (f"  备注：{data.get('note')}" if data.get("note") else ""))
+    elif cmd == "runs list":
+        rows = data.get("runs") or []
+        print(f"产物区 {data.get('root')}"
+              f"{('（策略 ' + data['strategy'] + '）') if data.get('strategy') else ''}：{data.get('count')} 条")
+        for r in rows:
+            def _p(k, _r=r):
+                v = _r.get(k)
+                return f"{v * 100:+.2f}%" if isinstance(v, (int, float)) else "—"
+
+            def _dd(_r=r):
+                v = _r.get("max_drawdown")
+                return f"-{v * 100:.2f}%" if isinstance(v, (int, float)) else "—"
+
+            print(f"  {r['strategy']:<16} {r['when']} {r['mode']:<7} "
+                  f"{r.get('start') or '?'}-{r.get('end') or '?'} "
+                  f"收益 {_p('total_return'):>9} 回撤 {_dd():>9} "
+                  f"夏普 {r.get('sharpe') if r.get('sharpe') is not None else '—':>6} "
+                  f"成交 {r.get('trades') if r.get('trades') is not None else '—':>5}")
     elif cmd == "loop journal":
         rows = data.get("entries") or []
         print(f"台账 {len(rows)} 条（自 seq {data.get('since_seq')}，最新 {data.get('seq')}）")
@@ -128,10 +150,13 @@ def main(argv: list[str] | None = None) -> int:
         print(USAGE)
         return 0 if argv else 2
 
-    cmd = " ".join(argv[:2]) if len(argv) >= 2 and argv[0] == "loop" else (argv[0] if argv else "")
+    cmd = (" ".join(argv[:2]) if len(argv) >= 2 and argv[0] in ("loop", "runs")
+           else (argv[0] if argv else ""))
     try:
         if len(argv) >= 2 and argv[0] == "loop":
             return _loop(argv[1:], cmd, as_json)
+        if len(argv) >= 2 and argv[0] == "runs":
+            return _runs(argv[1:], cmd, as_json)
         raise BadArgs(f"未知命令 {argv[0]}（python -m strategy --help）")
     except BadArgs as e:
         return _err(cmd or "strategy", e.code, e.message, as_json, 2)
@@ -139,6 +164,29 @@ def main(argv: list[str] | None = None) -> int:
         return _err(cmd or "strategy", e.code, e.message, as_json, 1)
     except Exception as e:  # noqa: BLE001 —— 兜底对齐退出码 3
         return _err(cmd or "strategy", "error", f"{type(e).__name__}: {e}", as_json, 3)
+
+
+def _runs(args: list[str], cmd: str, as_json: bool) -> int:
+    """runs 命令组：list（产物区检索；命名与落盘正本见 apps/strategy/reports.py）。"""
+    if not args or args[0] != "list":
+        raise BadArgs("runs 缺少子命令（list）")
+    name, root = "", ""
+    i = 1
+    while i < len(args):
+        k = args[i]
+        if k == "--root":
+            root = _get(args, "--root", i)
+            i += 2
+        elif k.startswith("-"):
+            raise BadArgs(f"未知参数 {k}")
+        else:
+            name = k
+            i += 1
+    from .reports import DEFAULT_ROOT, list_runs
+    rows = list_runs(root or None, name or None)
+    _ok(cmd, {"root": root or DEFAULT_ROOT, "strategy": name or None,
+              "count": len(rows), "runs": rows}, as_json)
+    return 0
 
 
 def _loop(args: list[str], cmd: str, as_json: bool) -> int:
