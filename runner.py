@@ -50,19 +50,31 @@ def run(
 
     sig = _normalize_signal(raw, ctx.row_count(), ctx)
 
+    # 边沿(0→1/1→0)必须在**时间序**上算：bars 原序不保证 (code,time) 序 ——
+    # 2026-09-24 B2 对拍抓到：乱序下 groupby.shift 的"前一行"不是前一交易日，产生假边沿。
+    _b = ctx.bars()[["ts_code", "time"]].reset_index(drop=True)
+    _ord_t = _b.sort_values(["ts_code", "time"], kind="stable").index        # 时间序位置
+    _back = pd.Series(np.arange(len(_b)), index=_ord_t).sort_index()         # 时间序 → 原序 映射
+    sig_t = sig.loc[_ord_t].reset_index(drop=True)
+
     if strategy.decide is not None:
         try:
-            out = strategy.decide(ctx, sig)
+            out = strategy.decide(ctx, sig_t)
         except Exception as e:
             raise BadArgs(f"decide(ctx, sig) 执行失败：{type(e).__name__}: {e}") from e
         if not isinstance(out, pd.DataFrame) or "action" not in out.columns:
             raise BadArgs("decide(ctx, sig) 须返回带 action 列的 DataFrame")
         out = out.reset_index(drop=True)
     else:
-        out = _edges_to_actions(sig)
+        out = _edges_to_actions(sig_t)
+    # 结果回 bars 原序（契约：按位置对齐）
+    sig = sig_t.loc[_back.to_numpy()].reset_index(drop=True)
+    out = out.loc[_back.to_numpy()].reset_index(drop=True)
 
-    base = ctx.sql("SELECT ts_code, time FROM bars")  # 走 SQL：parquet 模式不物化全列
-    res = pd.concat([base.reset_index(drop=True),
+    # 与信号严格同源同序：取自 ctx.bars()（勿用无 ORDER BY 的 SQL —— 多标的下返回序不稳，
+    # 2026-09-24 B2 迁移对拍抓到过按位置 concat 全错位）。
+    base = ctx.bars()[["ts_code", "time"]].reset_index(drop=True)
+    res = pd.concat([base,
                      sig.rename("signal").reset_index(drop=True),
                      out.reset_index(drop=True)], axis=1)
     if "note" not in res.columns:
