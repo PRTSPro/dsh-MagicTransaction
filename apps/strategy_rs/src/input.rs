@@ -154,7 +154,7 @@ impl Store {
                 }
             }
             for v in day_close.values_mut() {
-                v.sort_by(|a, b| a.0.cmp(&b.0));   // 防御：确保按日升序（二分前提）
+                v.sort_by(|a, b| a.0.cmp(&b.0)); // 防御：确保按日升序（二分前提）
             }
         }
 
@@ -257,11 +257,7 @@ impl Store {
     pub fn prev_day_close(&self, code: &str, date: &str) -> Option<f64> {
         let v = self.day_close.get(code)?;
         let i = v.partition_point(|(d, _)| d.as_str() < date);
-        if i == 0 {
-            None
-        } else {
-            Some(v[i - 1].1)
-        }
+        if i == 0 { None } else { Some(v[i - 1].1) }
     }
 
     /// 权益曲线横轴：bars 覆盖的全部交易日（升序；日级采样 —— 1min 全量的逐 bar 曲线不现实，方案 §7）

@@ -905,7 +905,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("strategy_rs_f{}_{}", std::process::id(), n));
         std::fs::create_dir_all(&dir).unwrap();
         let rows = |rs: &[&str]| -> String {
-            rs.iter().map(|r| format!("({r})")).collect::<Vec<_>>().join(",")
+            rs.iter()
+                .map(|r| format!("({r})"))
+                .collect::<Vec<_>>()
+                .join(",")
         };
         let b = dir.join("b.parquet").to_string_lossy().to_string();
         let d = dir.join("d.parquet").to_string_lossy().to_string();
@@ -979,7 +982,11 @@ mod tests {
         let s2 = run(&store2, &F).expect("run");
         assert_eq!(s2.trades.len(), 0);
         assert_eq!(s2.rejects.len(), 1);
-        assert!(s2.rejects[0].reason.contains("frac 非法"), "{}", s2.rejects[0].reason);
+        assert!(
+            s2.rejects[0].reason.contains("frac 非法"),
+            "{}",
+            s2.rejects[0].reason
+        );
         let _ = std::fs::remove_dir_all(&dir2);
     }
 
@@ -1039,9 +1046,7 @@ mod tests {
                     "SELECT date, equity FROM read_parquet('{sdir_s}/equity.parquet') ORDER BY date"
                 ))
                 .unwrap();
-            let it = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-                .unwrap();
+            let it = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
             it.flatten().collect()
         };
         assert_eq!(eq.len(), s.equity.len());
