@@ -26,17 +26,20 @@ pub struct Decision {
     pub ts_code: String,
     pub time: String,
     pub action: String, // "buy" | "sell"（hold 已被过滤）
-    /// 显式股数（契约 v2，manage 部分卖出/显式买入用）；缺列或 NULL = 旧语义
+    /// 显式股数（契约 v2，manage 用）；缺列或 NULL = 旧语义
     pub qty: Option<i64>,
+    /// 比例（契约 v2 修订：部分卖出/缩仓相对**真实持仓**；0<frac<=1）；与 qty 二选一（qty 优先）
+    pub frac: Option<f64>,
 }
 
 pub struct Store {
     con: Connection,
-    /// (code, date) -> 该日最后一根收盘 → 用于 prev_close（涨跌停判定）
-    day_close: HashMap<(String, String), f64>,
+    /// 每标的 [(date, 该日最后一根收盘)]（按日升序）→ prev_close 二分（涨跌停判定）
+    day_close: HashMap<String, Vec<(String, f64)>>,
     codes: Vec<String>,
-    /// decisions 快照是否带 qty 列（旧决策文件无此列 → 全空，逐字节兼容）
+    /// decisions 快照列存在性（旧决策文件无 qty/frac 列 → 全空，逐字节兼容）
     dec_has_qty: bool,
+    dec_has_frac: bool,
 }
 
 impl Store {
@@ -63,6 +66,7 @@ impl Store {
 
         // 列校验（防错格式晚发现）；DESCRIBE 不接受预处理参数 → view 名是内部常量，format! 拼接
         let mut dec_has_qty = false;
+        let mut dec_has_frac = false;
         for (view, req) in [
             ("bars", "ts_code,time,open,high,low,close,vol,amount"),
             ("decisions", "ts_code,time,action"),
@@ -81,6 +85,7 @@ impl Store {
             }
             if view == "decisions" {
                 dec_has_qty = n.split(',').any(|x| x == "qty");
+                dec_has_frac = n.split(',').any(|x| x == "frac");
             }
         }
 
@@ -117,7 +122,7 @@ impl Store {
             return Err("rejected: 决策序列里没有 buy/sell 事件（先跑策略运行器）".into());
         }
 
-        let mut day_close: HashMap<(String, String), f64> = HashMap::new();
+        let mut day_close: HashMap<String, Vec<(String, f64)>> = HashMap::new();
         {
             let mut st = con
                 .prepare(
@@ -138,9 +143,18 @@ impl Store {
             for row in rows.flatten() {
                 let (code, t, close) = row;
                 if t.len() >= 10 {
-                    // 同日取最后一根（遍历序按输入，覆盖式写入即"最后一根"，需按 time 升序保证 —— 查询带排序）
-                    day_close.insert((code, t[..10].to_string()), close);
+                    // 同日取最后一根（查询按 time 升序；同键覆盖即"最后一根"）
+                    let v = day_close.entry(code).or_default();
+                    let d = t[..10].to_string();
+                    if v.last().is_some_and(|(ld, _)| *ld == d) {
+                        v.last_mut().unwrap().1 = close;
+                    } else {
+                        v.push((d, close));
+                    }
                 }
+            }
+            for v in day_close.values_mut() {
+                v.sort_by(|a, b| a.0.cmp(&b.0));   // 防御：确保按日升序（二分前提）
             }
         }
 
@@ -149,6 +163,7 @@ impl Store {
             day_close,
             codes,
             dec_has_qty,
+            dec_has_frac,
         })
     }
 
@@ -164,10 +179,15 @@ impl Store {
         } else {
             "NULL::BIGINT AS qty"
         };
+        let frac_expr = if self.dec_has_frac {
+            "frac"
+        } else {
+            "NULL::DOUBLE AS frac"
+        };
         let mut st = self
             .con
             .prepare(&format!(
-                "SELECT ts_code, CAST(time AS VARCHAR), action, {qty_expr} FROM decisions \
+                "SELECT ts_code, CAST(time AS VARCHAR), action, {qty_expr}, {frac_expr} FROM decisions \
                  WHERE action IN ('buy','sell') ORDER BY time, ts_code, action DESC"
             ))
             .map_err(|e| format!("bad_args: 读决策失败: {e}"))?;
@@ -178,6 +198,7 @@ impl Store {
                     time: r.get(1)?,
                     action: r.get(2)?,
                     qty: r.get(3)?,
+                    frac: r.get(4)?,
                 })
             })
             .map_err(|e| format!("bad_args: 读决策失败: {e}"))?;
@@ -231,18 +252,16 @@ impl Store {
         Ok(out)
     }
 
-    /// 成交 bar 当日的前一交易日收盘（涨跌停判定基准；口径对齐 sim_train prev_close）
+    /// 成交 bar 当日的前一交易日收盘（涨跌停判定基准；口径对齐 sim_train prev_close）。
+    /// 每标的分桶 + 二分 —— 决策多（如试跑 800 笔）× 全表线性扫描曾是 500s 级热点（2026-09-24 实测）。
     pub fn prev_day_close(&self, code: &str, date: &str) -> Option<f64> {
-        let mut best: Option<(&String, f64)> = None;
-        for ((c, d), close) in &self.day_close {
-            if c != code || d.as_str() >= date {
-                continue;
-            }
-            if best.is_none_or(|(bd, _)| d > bd) {
-                best = Some((d, *close));
-            }
+        let v = self.day_close.get(code)?;
+        let i = v.partition_point(|(d, _)| d.as_str() < date);
+        if i == 0 {
+            None
+        } else {
+            Some(v[i - 1].1)
         }
-        best.map(|(_, v)| v)
     }
 
     /// 权益曲线横轴：bars 覆盖的全部交易日（升序；日级采样 —— 1min 全量的逐 bar 曲线不现实，方案 §7）
@@ -259,8 +278,12 @@ impl Store {
 
     /// 指定标的某交易日的收盘（涨跌停判定基准 = 前一交易日收盘；此处取当日用于权益）
     pub fn day_close_of(&self, code: &str, date: &str) -> Option<f64> {
-        self.day_close
-            .get(&(code.to_string(), date.to_string()))
-            .copied()
+        let v = self.day_close.get(code)?;
+        let i = v.partition_point(|(d, _)| d.as_str() < date);
+        if i < v.len() && v[i].0 == date {
+            Some(v[i].1)
+        } else {
+            None
+        }
     }
 }

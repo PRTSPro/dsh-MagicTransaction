@@ -247,7 +247,22 @@ pub fn run(store: &Store, cfg: &Cfg) -> Result<Summary, String> {
                     q
                 }
                 None => {
-                    let budget = pf.cash * cfg.size_fraction;
+                    // frac（契约 v2 修订）= 现金比例（策略化 size）；缺省 = cfg.size_fraction
+                    let budget = match p.d.frac {
+                        Some(f) => {
+                            if !(0.0 < f && f <= 1.0) {
+                                rejects.push(Reject {
+                                    decision_time: p.d.time.clone(),
+                                    ts_code: p.d.ts_code.clone(),
+                                    side: "buy".into(),
+                                    reason: format!("frac 非法（须在 (0,1]，实际 {f}）"),
+                                });
+                                continue;
+                            }
+                            pf.cash * f
+                        }
+                        None => pf.cash * cfg.size_fraction,
+                    };
                     let q = ((budget / price / pf.lot as f64).floor() as i64) * pf.lot as i64;
                     if q <= 0 {
                         rejects.push(Reject {
@@ -256,7 +271,9 @@ pub fn run(store: &Store, cfg: &Cfg) -> Result<Summary, String> {
                             side: "buy".into(),
                             reason: format!(
                                 "资金不足：可用 {:.2} × {:.2} 不足一手（价格 {:.4}）",
-                                pf.cash, cfg.size_fraction, price
+                                pf.cash,
+                                p.d.frac.unwrap_or(cfg.size_fraction),
+                                price
                             ),
                         });
                         continue;
@@ -288,9 +305,38 @@ pub fn run(store: &Store, cfg: &Cfg) -> Result<Summary, String> {
                 });
                 continue;
             }
-            // qty 协议（契约 v2）：显式股数 = 部分卖出（lot 取整、上限可卖）；缺省 = 全卖
+            // qty 协议（契约 v2）：显式股数 = 部分卖出（lot 取整、上限可卖）；
+            // frac = 可卖量比例（相对**真实持仓** —— 部分止盈/缩仓的推荐表达）；缺省 = 全卖
             let qty = match p.d.qty {
-                None => avail,
+                None => match p.d.frac {
+                    None => avail,
+                    Some(f) => {
+                        if !(0.0 < f && f <= 1.0) {
+                            rejects.push(Reject {
+                                decision_time: p.d.time.clone(),
+                                ts_code: p.d.ts_code.clone(),
+                                side: "sell".into(),
+                                reason: format!("frac 非法（须在 (0,1]，实际 {f}）"),
+                            });
+                            continue;
+                        }
+                        let q =
+                            (((avail as f64) * f / pf.lot as f64).floor() as i64) * pf.lot as i64;
+                        if q <= 0 {
+                            rejects.push(Reject {
+                                decision_time: p.d.time.clone(),
+                                ts_code: p.d.ts_code.clone(),
+                                side: "sell".into(),
+                                reason: format!(
+                                    "frac 非法（{avail} 股 × {f} 不足一手 {}）",
+                                    pf.lot
+                                ),
+                            });
+                            continue;
+                        }
+                        q.min(avail)
+                    }
+                },
                 Some(n) => {
                     if n <= 0 {
                         rejects.push(Reject {
@@ -832,6 +878,97 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// frac 协议（契约 v2 修订）：买入按现金比例 / 卖出按可卖量比例（相对真实持仓）；非法 frac 拒单
+    #[test]
+    fn frac_protocol_partial_and_buy() {
+        let bars = [
+            "'000001.SZ','2024-01-02',10.0,10.6,9.9,10.5,1000.0,10000.0",
+            "'000001.SZ','2024-01-03',11.0,11.3,10.9,11.2,1000.0,11000.0",
+            "'000001.SZ','2024-01-04',12.0,12.6,11.9,12.5,1000.0,12000.0",
+            "'000001.SZ','2024-01-05',13.0,13.2,12.8,13.1,1000.0,13000.0",
+        ];
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("strategy_rs_f{}_{}", std::process::id(), n));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rows = |rs: &[&str]| -> String {
+            rs.iter().map(|r| format!("({r})")).collect::<Vec<_>>().join(",")
+        };
+        let b = dir.join("b.parquet").to_string_lossy().to_string();
+        let d = dir.join("d.parquet").to_string_lossy().to_string();
+        let con = duckdb::Connection::open(":memory:").unwrap();
+        con.execute(
+            &format!(
+                "COPY (SELECT * FROM (VALUES {}) AS v\
+                 (ts_code, time, open, high, low, close, vol, amount)) TO '{}' (FORMAT PARQUET)",
+                rows(&bars),
+                b.replace('\'', "''")
+            ),
+            [],
+        )
+        .unwrap();
+        con.execute(
+            &format!(
+                "COPY (SELECT * FROM (VALUES {}) AS v(ts_code, time, action, qty, frac)) \
+                 TO '{}' (FORMAT PARQUET)",
+                rows(&[
+                    "'000001.SZ','2024-01-02','buy',NULL,0.5",
+                    "'000001.SZ','2024-01-03','sell',NULL,0.5",
+                    "'000001.SZ','2024-01-04','sell',NULL,NULL",
+                ]),
+                d.replace('\'', "''")
+            ),
+            [],
+        )
+        .unwrap();
+        let store = Store::open(&b, &d).expect("open");
+        let s = run(&store, &F).expect("run");
+        assert!(s.rejects.is_empty(), "不应有拒单: {:?}", s.rejects);
+        assert_eq!(s.trades.len(), 3);
+        // buy frac=0.5：budget = 1e6×0.5 = 500000 → 11.0011 价 → floor(500000/11.0011/100)*100
+        let exp_buy =
+            ((500_000.0f64 / (11.0f64 * (1.0 + 1.0 / 10_000.0)) / 100.0).floor() as i64) * 100;
+        assert_eq!(s.trades[0].qty, exp_buy, "frac 买入按现金比例");
+        // sell frac=0.5：卖可卖量的一半（lot 取整）
+        let exp_half = ((exp_buy / 2) / 100) * 100;
+        assert_eq!(s.trades[1].qty, exp_half, "frac 卖出按可卖量比例");
+        assert_eq!(s.trades[2].qty, exp_buy - exp_half, "剩余全卖");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 非法 frac → 拒单（同一 bars，非法 frac=1.5 的买单）
+        let n2 = SEQ.fetch_add(1, Ordering::SeqCst);
+        let dir2 = std::env::temp_dir().join(format!("strategy_rs_f{}_{}", std::process::id(), n2));
+        std::fs::create_dir_all(&dir2).unwrap();
+        let b2 = dir2.join("b.parquet").to_string_lossy().to_string();
+        let d2 = dir2.join("d.parquet").to_string_lossy().to_string();
+        let con2 = duckdb::Connection::open(":memory:").unwrap();
+        con2.execute(
+            &format!(
+                "COPY (SELECT * FROM (VALUES {}) AS v\
+                 (ts_code, time, open, high, low, close, vol, amount)) TO '{}' (FORMAT PARQUET)",
+                rows(&bars),
+                b2.replace('\'', "''")
+            ),
+            [],
+        )
+        .unwrap();
+        con2.execute(
+            &format!(
+                "COPY (SELECT * FROM (VALUES {}) AS v(ts_code, time, action, qty, frac)) \
+                 TO '{}' (FORMAT PARQUET)",
+                rows(&["'000001.SZ','2024-01-02','buy',NULL,1.5"]),
+                d2.replace('\'', "''")
+            ),
+            [],
+        )
+        .unwrap();
+        let store2 = Store::open(&b2, &d2).expect("open");
+        let s2 = run(&store2, &F).expect("run");
+        assert_eq!(s2.trades.len(), 0);
+        assert_eq!(s2.rejects.len(), 1);
+        assert!(s2.rejects[0].reason.contains("frac 非法"), "{}", s2.rejects[0].reason);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
     /// 状态三件套：positions 逐 bar 重放（entry_price/entry_date）、equity 与权益一致
     #[test]
     fn emit_state_three_files() {
@@ -888,7 +1025,9 @@ mod tests {
                     "SELECT date, equity FROM read_parquet('{sdir_s}/equity.parquet') ORDER BY date"
                 ))
                 .unwrap();
-            let it = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            let it = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap();
             it.flatten().collect()
         };
         assert_eq!(eq.len(), s.equity.len());
