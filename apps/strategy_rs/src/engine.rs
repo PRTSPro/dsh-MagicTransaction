@@ -36,6 +36,8 @@ pub struct Cfg {
     pub defer_max: u32,
     pub limit_tol: f64,
     pub fill_mode: FillMode,
+    /// 卖出侧成交时点（None = 跟随 fill_mode）——对齐 CHESHI 口径：买 T+1 开盘、卖触发日收盘
+    pub sell_fill: Option<FillMode>,
     /// 持仓槽位上限（机制：0 = 不限；数字由策略给 —— manage 契约 §2）
     pub max_positions: usize,
     /// 状态三件套输出目录（Some 即输出：trades/positions/equity parquet）
@@ -50,6 +52,7 @@ impl Default for Cfg {
             defer_max: 3,
             limit_tol: rules::LIMIT_TOL,
             fill_mode: FillMode::NextOpen,
+            sell_fill: None,
             max_positions: 0,
             emit_state: None,
         }
@@ -115,7 +118,12 @@ pub fn run(store: &Store, cfg: &Cfg) -> Result<Summary, String> {
         let bars = bars_mem.get(&d.ts_code).unwrap_or(&empty);
         // 二分取候选起点（String 比较与原生类型在 ISO 格式下同序）：
         // close = 决策时点即 bar 时点 → 取含当根（>=）；next_open = 严格晚于（>）
-        let start = match cfg.fill_mode {
+        let fm = if d.action == "sell" {
+            cfg.sell_fill.unwrap_or(cfg.fill_mode)
+        } else {
+            cfg.fill_mode
+        };
+        let start = match fm {
             FillMode::Close => bars.partition_point(|b| b.time.as_str() < d.time.as_str()),
             FillMode::NextOpen => bars.partition_point(|b| b.time.as_str() <= d.time.as_str()),
         };
@@ -203,7 +211,12 @@ pub fn run(store: &Store, cfg: &Cfg) -> Result<Summary, String> {
             continue;
         };
         let code = p.d.ts_code.as_str();
-        let price = match cfg.fill_mode {
+        let fm = if p.d.action == "sell" {
+            cfg.sell_fill.unwrap_or(cfg.fill_mode)
+        } else {
+            cfg.fill_mode
+        };
+        let price = match fm {
             FillMode::Close => bar.close, // 当根收盘（滑点在 Pf 内）——对齐 sim_train buy/sell
             FillMode::NextOpen => bar.open, // 次根开盘（方案 §5.3 默认最保守）
         };
@@ -531,6 +544,7 @@ mod tests {
         defer_max: 3,
         limit_tol: 0.002,
         fill_mode: FillMode::NextOpen,
+        sell_fill: None,
         max_positions: 0,
         emit_state: None,
     };

@@ -27,7 +27,7 @@ strategy —— A-data 策略层（阶段 3：撮合引擎）
 用法：
   strategy backtest --bars <bars.parquet> --decisions <decisions.parquet>
                     [--capital N] [--size-fraction F] [--defer-max N] [--limit-tol T]
-                    [--fill-mode next_open|close] [--max-positions N]
+                    [--fill-mode next_open|close] [--sell-fill next_open|close] [--max-positions N]
                     [--trial --emit-state <dir>] [--top N] [--json]
   strategy pool <子命令> [--json]    股票池独立区块（pools.duckdb）—— 详情 strategy pool --help
 
@@ -89,6 +89,7 @@ struct BacktestArgs {
     defer_max: u32,
     limit_tol: f64,
     fill_mode: FillMode,
+    sell_fill: Option<FillMode>,
     top: usize,
     json: bool,
     max_positions: usize,
@@ -137,6 +138,7 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
         defer_max: 3,
         limit_tol: sim_core::rules::LIMIT_TOL,
         fill_mode: FillMode::NextOpen,
+        sell_fill: None,
         top: 20,
         json: false,
         max_positions: 0,
@@ -194,6 +196,18 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
                     }
                 };
             }
+            "--sell-fill" => {
+                let v = take(&mut i, "--sell-fill")?;
+                a.sell_fill = Some(match v.as_str() {
+                    "next_open" => FillMode::NextOpen,
+                    "close" => FillMode::Close,
+                    other => {
+                        return Err(format!(
+                            "bad_args: --sell-fill 须为 next_open|close: {other}"
+                        ));
+                    }
+                });
+            }
             "--top" => {
                 let v = take(&mut i, "--top")?;
                 a.top = v
@@ -239,6 +253,7 @@ fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
         defer_max: a.defer_max,
         limit_tol: a.limit_tol,
         fill_mode: a.fill_mode,
+        sell_fill: a.sell_fill,
         max_positions: a.max_positions,
         emit_state: if a.emit_state.is_empty() {
             None
