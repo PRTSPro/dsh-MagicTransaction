@@ -26,6 +26,8 @@ pub struct Decision {
     pub ts_code: String,
     pub time: String,
     pub action: String, // "buy" | "sell"（hold 已被过滤）
+    /// 显式股数（契约 v2，manage 部分卖出/显式买入用）；缺列或 NULL = 旧语义
+    pub qty: Option<i64>,
 }
 
 pub struct Store {
@@ -33,6 +35,8 @@ pub struct Store {
     /// (code, date) -> 该日最后一根收盘 → 用于 prev_close（涨跌停判定）
     day_close: HashMap<(String, String), f64>,
     codes: Vec<String>,
+    /// decisions 快照是否带 qty 列（旧决策文件无此列 → 全空，逐字节兼容）
+    dec_has_qty: bool,
 }
 
 impl Store {
@@ -58,6 +62,7 @@ impl Store {
         .map_err(|e| format!("bad_args: 打开 decisions 快照失败 {decisions_path}: {e}"))?;
 
         // 列校验（防错格式晚发现）；DESCRIBE 不接受预处理参数 → view 名是内部常量，format! 拼接
+        let mut dec_has_qty = false;
         for (view, req) in [
             ("bars", "ts_code,time,open,high,low,close,vol,amount"),
             ("decisions", "ts_code,time,action"),
@@ -73,6 +78,9 @@ impl Store {
                 if !n.split(',').any(|x| x == c) {
                     return Err(format!("bad_args: {view} 缺少列 {c}（现有: {n}）"));
                 }
+            }
+            if view == "decisions" {
+                dec_has_qty = n.split(',').any(|x| x == "qty");
             }
         }
 
@@ -140,6 +148,7 @@ impl Store {
             con,
             day_close,
             codes,
+            dec_has_qty,
         })
     }
 
@@ -147,14 +156,20 @@ impl Store {
         &self.codes
     }
 
-    /// 决策（非 hold），按 (time, ts_code, action) 升序 —— 全局时序（原生 time 排序，与候选批量查询同键）
+    /// 决策（非 hold），按 (time, ts_code, action DESC=卖先于买) 升序 —— 全局时序
+    ///（原生 time 排序，与候选批量查询同键；同刻卖先买后 = 契约 v2 时序规则）
     pub fn decisions(&self) -> Result<Vec<Decision>, String> {
+        let qty_expr = if self.dec_has_qty {
+            "qty"
+        } else {
+            "NULL::BIGINT AS qty"
+        };
         let mut st = self
             .con
-            .prepare(
-                "SELECT ts_code, CAST(time AS VARCHAR), action FROM decisions \
-                 WHERE action IN ('buy','sell') ORDER BY time, ts_code, action",
-            )
+            .prepare(&format!(
+                "SELECT ts_code, CAST(time AS VARCHAR), action, {qty_expr} FROM decisions \
+                 WHERE action IN ('buy','sell') ORDER BY time, ts_code, action DESC"
+            ))
             .map_err(|e| format!("bad_args: 读决策失败: {e}"))?;
         let rows = st
             .query_map([], |r| {
@@ -162,6 +177,7 @@ impl Store {
                     ts_code: r.get(0)?,
                     time: r.get(1)?,
                     action: r.get(2)?,
+                    qty: r.get(3)?,
                 })
             })
             .map_err(|e| format!("bad_args: 读决策失败: {e}"))?;

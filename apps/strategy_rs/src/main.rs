@@ -11,6 +11,7 @@ mod emit;
 mod engine;
 mod input;
 mod pool;
+mod state;
 
 use std::process::ExitCode;
 
@@ -26,21 +27,27 @@ strategy —— A-data 策略层（阶段 3：撮合引擎）
 用法：
   strategy backtest --bars <bars.parquet> --decisions <decisions.parquet>
                     [--capital N] [--size-fraction F] [--defer-max N] [--limit-tol T]
-                    [--fill-mode next_open|close] [--top N] [--json]
+                    [--fill-mode next_open|close] [--max-positions N]
+                    [--trial --emit-state <dir>] [--top N] [--json]
   strategy pool <子命令> [--json]    股票池独立区块（pools.duckdb）—— 详情 strategy pool --help
 
 参数：
   --bars          bar 快照 parquet（列：ts_code,time,open,high,low,close,vol,amount）
-  --decisions     决策序列 parquet（策略运行器 run_to_parquet 产出：ts_code,time,signal,action,note）
+  --decisions     决策序列 parquet（策略运行器 run_to_parquet 产出：ts_code,time,signal,action,note；
+                  可选 qty 列 = 显式股数，manage 契约 v2 —— 缺列/NULL 即旧语义）
   --capital       初始资金（默认 1000000）
-  --size-fraction 每次买入投入现金比例（默认 0.95；卖出 = 卖该标的全部可卖）
+  --size-fraction 每次买入投入现金比例（默认 0.95；卖出 = 卖该标的全部可卖）——qty 缺省时生效
   --defer-max     停牌/涨跌停顺延上限（默认 3；对齐 sim_train 时设 0 —— 它是拒单不是顺延）
   --limit-tol     涨跌停判定容差（默认 0.002，对齐 sim_train）
   --fill-mode     成交时点：next_open（默认，次根开盘）| close（当根收盘，**对齐 sim_train**）
+  --max-positions 持仓槽位上限（机制：0=不限；数字由策略给 —— 加仓不占新槽）
+  --trial         试跑模式（须配合 --emit-state）
+  --emit-state    状态三件套输出目录（trades/positions/equity parquet —— manage 契约 §2）
   --top           人读输出展示的前 N 笔交易（默认 20）
   --json          机器接口（envelope schema=1）
 
 口径：费用/T+1/停牌涨跌停/绩效全部来自 sim_core（与 sim_train 同一实现，防口径分裂）。
+时序：全部决策按成交时点排序；**同刻卖先于买**（契约 v2 —— 先释放现金与可卖量）。
 
 示例：
   strategy backtest --bars snap/bars_30min.parquet --decisions snap/dec.parquet --json
@@ -84,6 +91,9 @@ struct BacktestArgs {
     fill_mode: FillMode,
     top: usize,
     json: bool,
+    max_positions: usize,
+    trial: bool,
+    emit_state: String,
 }
 
 fn cmd_backtest(args: &[String]) -> ExitCode {
@@ -129,6 +139,9 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
         fill_mode: FillMode::NextOpen,
         top: 20,
         json: false,
+        max_positions: 0,
+        trial: false,
+        emit_state: String::new(),
     };
     let mut i = 0usize;
     let take = |i: &mut usize, name: &str| -> Result<String, String> {
@@ -187,6 +200,14 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
                     .parse()
                     .map_err(|_| format!("bad_args: --top 非整数: {v}"))?;
             }
+            "--max-positions" => {
+                let v = take(&mut i, "--max-positions")?;
+                a.max_positions = v
+                    .parse()
+                    .map_err(|_| format!("bad_args: --max-positions 非整数: {v}"))?;
+            }
+            "--trial" => a.trial = true,
+            "--emit-state" => a.emit_state = take(&mut i, "--emit-state")?,
             "--json" => a.json = true,
             other if other.starts_with('-') => {
                 return Err(format!("bad_args: 未知参数 {other}"));
@@ -204,6 +225,9 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
     if a.capital <= 0.0 {
         return Err("bad_args: --capital 须为正".into());
     }
+    if a.trial && a.emit_state.is_empty() {
+        return Err("bad_args: --trial 须配合 --emit-state <dir>".into());
+    }
     Ok(a)
 }
 
@@ -215,10 +239,16 @@ fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
         defer_max: a.defer_max,
         limit_tol: a.limit_tol,
         fill_mode: a.fill_mode,
+        max_positions: a.max_positions,
+        emit_state: if a.emit_state.is_empty() {
+            None
+        } else {
+            Some(a.emit_state.clone())
+        },
     };
     let s = engine::run(&store, &cfg)?;
 
-    let eq_vals: Vec<f64> = s.equity.iter().map(|(_, v)| *v).collect();
+    let eq_vals: Vec<f64> = s.equity.iter().map(|(_, _, v)| *v).collect();
     let m = sim_core::perf::metrics(&eq_vals, a.capital);
 
     // 交易统计（与绩效互补：胜率/盈亏比属"交易口径"，仍由本层基于明细算，不与 sim_train 报表冲突）
@@ -262,13 +292,18 @@ fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
     let equity_json: Vec<serde_json::Value> = s
         .equity
         .iter()
-        .map(|(d, v)| json!([d, sim_core::fmt::round_n(*v, 4)]))
+        .map(|(d, _, v)| json!([d, sim_core::fmt::round_n(*v, 4)]))
         .collect();
 
+    let state_json = s.state.as_ref().map(|st| {
+        json!({"dir": st.dir, "trades": st.trades, "positions": st.positions,
+               "equity_days": st.equity_days})
+    });
     let final_eq = eq_vals.last().copied().unwrap_or(a.capital);
     Ok(json!({
         "config": {"capital": a.capital, "size_fraction": a.size_fraction,
-                   "defer_max": a.defer_max, "limit_tol": a.limit_tol},
+                   "defer_max": a.defer_max, "limit_tol": a.limit_tol,
+                   "max_positions": a.max_positions, "trial": a.trial},
         "perf": {
             "total_return": sim_core::fmt::round_n(m.total_return, 6),
             "annualized": sim_core::fmt::round_n(m.annualized, 6),
@@ -288,6 +323,7 @@ fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             "equity_points": s.equity.len() as u64,
             "codes": store.codes().len() as u64,
         },
+        "state": state_json,
         "trades": trades_json,
         "rejects": rejects_json,
         "equity": equity_json,
@@ -328,6 +364,15 @@ fn human_view(data: &serde_json::Value, top: usize) -> String {
         g(&stats, "win_rate") * 100.0,
         group_fixed(g(&stats, "total_fees"), 2),
     ));
+    if let Some(st) = data.get("state").filter(|v| !v.is_null()) {
+        out.push_str(&format!(
+            "  试跑状态：trades {}  positions {}  equity {} 日 → {}\n",
+            st["trades"],
+            st["positions"],
+            st["equity_days"],
+            st["dir"].as_str().unwrap_or("")
+        ));
+    }
 
     let trades = data
         .get("trades")

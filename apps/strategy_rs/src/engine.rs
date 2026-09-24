@@ -36,6 +36,10 @@ pub struct Cfg {
     pub defer_max: u32,
     pub limit_tol: f64,
     pub fill_mode: FillMode,
+    /// 持仓槽位上限（机制：0 = 不限；数字由策略给 —— manage 契约 §2）
+    pub max_positions: usize,
+    /// 状态三件套输出目录（Some 即输出：trades/positions/equity parquet）
+    pub emit_state: Option<String>,
 }
 
 impl Default for Cfg {
@@ -46,6 +50,8 @@ impl Default for Cfg {
             defer_max: 3,
             limit_tol: rules::LIMIT_TOL,
             fill_mode: FillMode::NextOpen,
+            max_positions: 0,
+            emit_state: None,
         }
     }
 }
@@ -78,9 +84,12 @@ pub struct Reject {
 pub struct Summary {
     pub trades: Vec<Trade>,
     pub rejects: Vec<Reject>,
-    pub equity: Vec<(String, f64)>, // 日级 [(date, 组合权益)]
+    /// 日级 [(date, 现金, 组合权益)]（全精度；manage 风控的权益输入）
+    pub equity: Vec<(String, f64, f64)>,
     pub cash_final: f64,
     pub pf_fees: f64,
+    /// 状态三件套输出信息（emit_state 时）
+    pub state: Option<crate::state::StateInfo>,
 }
 
 struct Planned {
@@ -153,7 +162,8 @@ pub fn run(store: &Store, cfg: &Cfg) -> Result<Summary, String> {
         });
     }
 
-    // ---------- B 按成交时点排序（无成交 bar 的放弃单排最后） ----------
+    // ---------- B 按成交时点排序（无成交 bar 的放弃单排最后；同刻卖先于买 = 契约 v2） ----------
+    let side_rank = |p: &Planned| -> u8 { if p.d.action == "sell" { 0 } else { 1 } };
     plans.sort_by(|a, b| {
         let ka = a
             .fill
@@ -166,6 +176,7 @@ pub fn run(store: &Store, cfg: &Cfg) -> Result<Summary, String> {
             .map(|f| f.time.clone())
             .unwrap_or_else(|| "\u{ffff}".to_string());
         ka.cmp(&kb)
+            .then_with(|| side_rank(a).cmp(&side_rank(b)))
             .then_with(|| a.d.time.cmp(&b.d.time))
             .then_with(|| a.d.ts_code.cmp(&b.d.ts_code))
     });
@@ -177,6 +188,8 @@ pub fn run(store: &Store, cfg: &Cfg) -> Result<Summary, String> {
     let mut rejects: Vec<Reject> = Vec::new();
     // 每笔成功成交后的**全精度**现金快照（权益曲线用它，不用 trades 的 round 值累计）
     let mut cash_log: Vec<(String, f64)> = Vec::new();
+    // 撮合期净持仓（槽位判定用；与 Pf 账本独立，sim_core 零改动）
+    let mut held: HashMap<String, i64> = HashMap::new();
 
     for p in &plans {
         // fill 是权威：有成交 bar 就执行；giveup 仅在无 fill 时作为拒单原因
@@ -196,22 +209,64 @@ pub fn run(store: &Store, cfg: &Cfg) -> Result<Summary, String> {
         };
 
         if p.d.action == "buy" {
-            let budget = pf.cash * cfg.size_fraction;
-            let qty = ((budget / price / pf.lot as f64).floor() as i64) * pf.lot;
-            if qty <= 0 {
+            // 槽位机制（--max-positions；加仓不占新槽 —— 对齐 CHESHI「已在池不重复占位」语义）
+            if cfg.max_positions > 0
+                && held.get(code).copied().unwrap_or(0) <= 0
+                && held_count(&held) >= cfg.max_positions
+            {
                 rejects.push(Reject {
                     decision_time: p.d.time.clone(),
                     ts_code: p.d.ts_code.clone(),
                     side: "buy".into(),
-                    reason: format!(
-                        "资金不足：可用 {:.2} × {:.2} 不足一手（价格 {:.4}）",
-                        pf.cash, cfg.size_fraction, price
-                    ),
+                    reason: format!("仓位已满（max-positions={}）", cfg.max_positions),
                 });
                 continue;
             }
+            // qty 协议（契约 v2）：显式股数走 lot 取整；缺省 = 旧语义（size_fraction × 可用现金）
+            let qty = match p.d.qty {
+                Some(n) => {
+                    if n <= 0 {
+                        rejects.push(Reject {
+                            decision_time: p.d.time.clone(),
+                            ts_code: p.d.ts_code.clone(),
+                            side: "buy".into(),
+                            reason: format!("qty 非法（须为正整数，实际 {n}）"),
+                        });
+                        continue;
+                    }
+                    let q = (n / pf.lot as i64) * pf.lot as i64;
+                    if q <= 0 {
+                        rejects.push(Reject {
+                            decision_time: p.d.time.clone(),
+                            ts_code: p.d.ts_code.clone(),
+                            side: "buy".into(),
+                            reason: format!("qty 非法（{n} 不足一手 {}）", pf.lot),
+                        });
+                        continue;
+                    }
+                    q
+                }
+                None => {
+                    let budget = pf.cash * cfg.size_fraction;
+                    let q = ((budget / price / pf.lot as f64).floor() as i64) * pf.lot as i64;
+                    if q <= 0 {
+                        rejects.push(Reject {
+                            decision_time: p.d.time.clone(),
+                            ts_code: p.d.ts_code.clone(),
+                            side: "buy".into(),
+                            reason: format!(
+                                "资金不足：可用 {:.2} × {:.2} 不足一手（价格 {:.4}）",
+                                pf.cash, cfg.size_fraction, price
+                            ),
+                        });
+                        continue;
+                    }
+                    q
+                }
+            };
             match pf.buy(code, price, qty, &bar.time, "") {
                 Ok(tr) => {
+                    *held.entry(p.d.ts_code.clone()).or_insert(0) += qty;
                     trades.push(trade_from(&p.d, bar, p.defers, &tr));
                     cash_log.push((bar.date.clone(), pf.cash)); // 全精度现金
                 }
@@ -233,8 +288,35 @@ pub fn run(store: &Store, cfg: &Cfg) -> Result<Summary, String> {
                 });
                 continue;
             }
-            match pf.sell(code, price, avail, &bar.time, "") {
+            // qty 协议（契约 v2）：显式股数 = 部分卖出（lot 取整、上限可卖）；缺省 = 全卖
+            let qty = match p.d.qty {
+                None => avail,
+                Some(n) => {
+                    if n <= 0 {
+                        rejects.push(Reject {
+                            decision_time: p.d.time.clone(),
+                            ts_code: p.d.ts_code.clone(),
+                            side: "sell".into(),
+                            reason: format!("qty 非法（须为正整数，实际 {n}）"),
+                        });
+                        continue;
+                    }
+                    let q = ((n / pf.lot as i64) * pf.lot as i64).min(avail);
+                    if q <= 0 {
+                        rejects.push(Reject {
+                            decision_time: p.d.time.clone(),
+                            ts_code: p.d.ts_code.clone(),
+                            side: "sell".into(),
+                            reason: format!("qty 非法（{n} 不足一手 {}）", pf.lot),
+                        });
+                        continue;
+                    }
+                    q
+                }
+            };
+            match pf.sell(code, price, qty, &bar.time, "") {
                 Ok(tr) => {
+                    *held.entry(p.d.ts_code.clone()).or_insert(0) -= qty;
                     trades.push(trade_from(&p.d, bar, p.defers, &tr));
                     cash_log.push((bar.date.clone(), pf.cash)); // 全精度现金
                 }
@@ -253,13 +335,25 @@ pub fn run(store: &Store, cfg: &Cfg) -> Result<Summary, String> {
     let cash_final = pf.cash;
     let pf_fees = pf.total_fees;
 
+    // ---------- 状态三件套（试跑输出，manage 契约 §2） ----------
+    let state = match &cfg.emit_state {
+        Some(dir) => Some(crate::state::emit(&bars_mem, &trades, &equity, dir)?),
+        None => None,
+    };
+
     Ok(Summary {
         trades,
         rejects,
         equity,
         cash_final,
         pf_fees,
+        state,
     })
+}
+
+/// 撮合期持仓标的数（净 qty > 0 的标的；槽位机制用 —— 不用 Pf 内部账本，保持 sim_core 零改动）
+fn held_count(held: &HashMap<String, i64>) -> usize {
+    held.values().filter(|q| **q > 0).count()
 }
 
 fn trade_from(d: &Decision, bar: &Bar, defers: u32, tr: &serde_json::Value) -> Trade {
@@ -286,7 +380,7 @@ fn trade_from(d: &Decision, bar: &Bar, defers: u32, tr: &serde_json::Value) -> T
     }
 }
 
-/// 日级权益曲线。
+/// 日级权益曲线（manage 契约 §2 的权益输入：日级 (date, 现金, 权益) 三元组）。
 ///
 /// **现金用全精度快照（cash_log）**，不能用 trades 的 gross/fee 累计 —— 那些是
 /// round 后的显示值，266 笔累计舍入会与 sim_train 的全精度 `pf.cash` 差几分
@@ -296,7 +390,7 @@ fn daily_equity(
     cash_log: &[(String, f64)],
     trades: &[Trade],
     cfg: &Cfg,
-) -> Result<Vec<(String, f64)>, String> {
+) -> Result<Vec<(String, f64, f64)>, String> {
     let days = store.trading_days()?;
     if days.is_empty() {
         return Ok(Vec::new());
@@ -324,7 +418,7 @@ fn daily_equity(
                 pos += (*q as f64) * close;
             }
         }
-        out.push((day.clone(), cash + pos));
+        out.push((day.clone(), cash, cash + pos));
     }
     Ok(out)
 }
@@ -391,6 +485,8 @@ mod tests {
         defer_max: 3,
         limit_tol: 0.002,
         fill_mode: FillMode::NextOpen,
+        max_positions: 0,
+        emit_state: None,
     };
 
     /// 验收①：正常回合一轮，逐笔独立公式对拍（费用/滑点/整手/T+1/权益）
@@ -473,14 +569,14 @@ mod tests {
         // --- 日级权益曲线：3 点（3 交易日）；末点 = 清仓后现金；中点含持仓 mark ---
         assert_eq!(s.equity.len(), 3, "日级权益点数 = 交易日数: {:?}", s.equity);
         assert!(
-            (s.equity.last().unwrap().1 - exp_cash).abs() < 0.01,
+            (s.equity.last().unwrap().2 - exp_cash).abs() < 0.01,
             "末点权益"
         );
         let mid = F.capital - (gross_buy + fee_buy) + qty as f64 * 11.2;
         assert!(
-            (s.equity[1].1 - mid).abs() < 0.01,
+            (s.equity[1].2 - mid).abs() < 0.01,
             "D2 权益 {} vs 手算 {}",
-            s.equity[1].1,
+            s.equity[1].2,
             mid
         );
 
@@ -582,6 +678,224 @@ mod tests {
         let store = Store::open(&b, &d).expect("open");
         let s = run(&store, &F).expect("run");
         assert_eq!(s.trades[0].defers, 1, "顺延 1 次（停牌）");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -----------------------------------------------------------------------
+    // manage 契约 v2（2026-09-24）：qty 协议 / 槽位 / 同刻卖先买 / 状态三件套
+    // -----------------------------------------------------------------------
+
+    /// 带 qty 列的决策 fixture（qty 可为 NULL）
+    fn fixture_qty(bars_rows: &[&str], dec_rows: &[&str]) -> (String, String, String) {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("strategy_rs_q{}_{}", std::process::id(), n));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rows = |rs: &[&str]| -> String {
+            rs.iter()
+                .map(|r| format!("({r})"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let bars = dir
+            .join(format!("b{n}.parquet"))
+            .to_string_lossy()
+            .to_string();
+        let dec = dir
+            .join(format!("d{n}.parquet"))
+            .to_string_lossy()
+            .to_string();
+        let con = duckdb::Connection::open(":memory:").unwrap();
+        con.execute(
+            &format!(
+                "COPY (SELECT * FROM (VALUES {}) AS v\
+                 (ts_code, time, open, high, low, close, vol, amount)) \
+                 TO '{}' (FORMAT PARQUET)",
+                rows(bars_rows),
+                bars.replace('\'', "''")
+            ),
+            [],
+        )
+        .unwrap();
+        con.execute(
+            &format!(
+                "COPY (SELECT * FROM (VALUES {}) AS v(ts_code, time, action, qty)) \
+                 TO '{}' (FORMAT PARQUET)",
+                rows(dec_rows),
+                dec.replace('\'', "''")
+            ),
+            [],
+        )
+        .unwrap();
+        (bars, dec, dir.to_string_lossy().to_string())
+    }
+
+    /// qty 协议：显式买入（lot 取整）/ 部分卖出（剩余持仓）+ 非法 qty 拒单
+    #[test]
+    fn qty_protocol_partial_sell_and_explicit_buy() {
+        let bars = [
+            "'000001.SZ','2024-01-02',10.0,10.6,9.9,10.5,1000.0,10000.0",
+            "'000001.SZ','2024-01-03',11.0,11.3,10.9,11.2,1000.0,11000.0",
+            "'000001.SZ','2024-01-04',12.0,12.6,11.9,12.5,1000.0,12000.0",
+            "'000001.SZ','2024-01-05',13.0,13.2,12.8,13.1,1000.0,13000.0",
+        ];
+        // 显式买入 1050 股 → lot 取整 1000；D3 部分卖 400 → D4 卖剩余
+        let dec = [
+            "'000001.SZ','2024-01-02','buy',1050",
+            "'000001.SZ','2024-01-03','sell',400",
+            "'000001.SZ','2024-01-04','sell',NULL",
+        ];
+        let (b, d, dir) = fixture_qty(&bars, &dec);
+        let store = Store::open(&b, &d).expect("open");
+        let s = run(&store, &F).expect("run");
+        assert!(s.rejects.is_empty(), "不应有拒单: {:?}", s.rejects);
+        assert_eq!(s.trades.len(), 3, "买 + 部分卖 + 全卖");
+        assert_eq!(s.trades[0].qty, 1000, "显式 1050 → lot 取整 1000");
+        assert_eq!(s.trades[1].qty, 400, "部分卖出 400");
+        assert_eq!(s.trades[2].qty, 600, "剩余 600 全卖");
+
+        // 非法 qty：0 与 不足一手 → 拒单（原因含 qty 非法）
+        let dec2 = [
+            "'000001.SZ','2024-01-02','buy',0",
+            "'000001.SZ','2024-01-02','buy',50",
+        ];
+        let (b2, d2, dir2) = fixture_qty(&bars, &dec2);
+        let store2 = Store::open(&b2, &d2).expect("open");
+        let s2 = run(&store2, &F).expect("run");
+        assert_eq!(s2.trades.len(), 0, "全部拒单");
+        assert_eq!(s2.rejects.len(), 2);
+        assert!(s2.rejects.iter().all(|r| r.reason.contains("qty 非法")));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    /// 槽位机制：--max-positions 拦截新标的，加仓不占新槽
+    #[test]
+    fn max_positions_slots() {
+        let bars = [
+            "'000001.SZ','2024-01-02',10.0,10.6,9.9,10.5,1000.0,10000.0",
+            "'000001.SZ','2024-01-03',10.0,10.6,9.9,10.5,1000.0,10000.0",
+            "'000002.SZ','2024-01-02',10.0,10.6,9.9,10.5,1000.0,10000.0",
+            "'000002.SZ','2024-01-03',10.0,10.6,9.9,10.5,1000.0,10000.0",
+            "'000003.SZ','2024-01-02',10.0,10.6,9.9,10.5,1000.0,10000.0",
+            "'000003.SZ','2024-01-03',10.0,10.6,9.9,10.5,1000.0,10000.0",
+        ];
+        // 三只同刻决策 + 000001 再加仓一次 → max=2：001/002 成交、003 拒、001 加仓放行
+        let dec = [
+            "'000001.SZ','2024-01-02','buy',1000",
+            "'000001.SZ','2024-01-02','buy',1000",
+            "'000002.SZ','2024-01-02','buy',1000",
+            "'000003.SZ','2024-01-02','buy',1000",
+        ];
+        let (b, d, dir) = fixture_qty(&bars, &dec);
+        let cfg = Cfg {
+            max_positions: 2,
+            ..F
+        };
+        let store = Store::open(&b, &d).expect("open");
+        let s = run(&store, &cfg).expect("run");
+        assert_eq!(s.trades.len(), 3, "001×2 + 002: {:?}", s.rejects);
+        assert_eq!(s.rejects.len(), 1, "003 应被槽位拦截");
+        assert!(
+            s.rejects[0].reason.contains("仓位已满"),
+            "{}",
+            s.rejects[0].reason
+        );
+        assert_eq!(s.rejects[0].ts_code, "000003.SZ");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 同刻卖先于买：卖出释放现金供同刻买入（close 模式，成交时点相同）
+    #[test]
+    fn same_instant_sell_before_buy() {
+        let bars = [
+            "'000001.SZ','2024-01-02',10.0,10.6,9.9,10.0,1000.0,10000.0",
+            "'000001.SZ','2024-01-03',10.0,10.6,9.9,10.0,1000.0,10000.0",
+            "'000002.SZ','2024-01-02',10.0,10.6,9.9,10.0,1000.0,10000.0",
+            "'000002.SZ','2024-01-03',10.0,10.6,9.9,10.0,1000.0,10000.0",
+        ];
+        // D1 买 001（95% 现金）；D2 同刻 卖 001 + 买 002 —— 不先卖则 002 资金不足
+        let dec = [
+            "'000001.SZ','2024-01-02','buy',NULL",
+            "'000001.SZ','2024-01-03','sell',NULL",
+            "'000002.SZ','2024-01-03','buy',NULL",
+        ];
+        let (b, d, dir) = fixture_qty(&bars, &dec);
+        let cfg = Cfg {
+            fill_mode: FillMode::Close,
+            defer_max: 0,
+            ..F
+        };
+        let store = Store::open(&b, &d).expect("open");
+        let s = run(&store, &cfg).expect("run");
+        assert_eq!(s.trades.len(), 3, "三笔全成交: {:?}", s.rejects);
+        assert!(s.rejects.is_empty(), "无拒单（卖先于买释放现金）");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 状态三件套：positions 逐 bar 重放（entry_price/entry_date）、equity 与权益一致
+    #[test]
+    fn emit_state_three_files() {
+        let bars = [
+            "'000001.SZ','2024-01-02',10.0,10.6,9.9,10.5,1000.0,10000.0",
+            "'000001.SZ','2024-01-03',11.0,11.3,10.9,11.2,1000.0,11000.0",
+            "'000001.SZ','2024-01-04',12.0,12.6,11.9,12.5,1000.0,12000.0",
+        ];
+        let dec = [
+            "'000001.SZ','2024-01-02','buy',1000",
+            "'000001.SZ','2024-01-03','sell',NULL",
+        ];
+        let (b, d, dir) = fixture_qty(&bars, &dec);
+        let sdir = std::path::Path::new(&dir).join("state");
+        let sdir_s = sdir.to_string_lossy().replace('\\', "/");
+        let cfg = Cfg {
+            emit_state: Some(sdir_s.clone()),
+            ..F
+        };
+        let store = Store::open(&b, &d).expect("open");
+        let s = run(&store, &cfg).expect("run");
+        let st = s.state.expect("state info");
+        assert_eq!(st.trades, 2);
+        assert_eq!(st.equity_days, 3);
+
+        let con = duckdb::Connection::open(":memory:").unwrap();
+        // positions：买入成交 D2 → 仅 D2 一行持仓（D3 卖出成交后清空）
+        let (n, qty, eprice, edate, close): (i64, i64, f64, String, f64) = con
+            .query_row(
+                &format!(
+                    "SELECT count(*), any_value(qty), any_value(entry_price), \
+                     any_value(entry_date), any_value(close) \
+                     FROM read_parquet('{sdir_s}/positions.parquet')"
+                ),
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(n, 1, "仅买入成交日一行持仓");
+        assert_eq!(qty, 1000);
+        assert_eq!(edate, "2024-01-03", "entry_date = 成交日");
+        let eff_buy = 11.0 * (1.0 + 1.0 / 10_000.0);
+        assert!(
+            (eprice - eff_buy).abs() < 1e-6,
+            "entry_price {} vs {}",
+            eprice,
+            eff_buy
+        );
+        assert!((close - 11.2).abs() < 1e-9, "close = D2 收盘");
+        // equity：与 Summary 权益逐点一致
+        let eq: Vec<(String, f64)> = {
+            let mut stmt = con
+                .prepare(&format!(
+                    "SELECT date, equity FROM read_parquet('{sdir_s}/equity.parquet') ORDER BY date"
+                ))
+                .unwrap();
+            let it = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            it.flatten().collect()
+        };
+        assert_eq!(eq.len(), s.equity.len());
+        for ((d1, v1), (d2, _, v2)) in eq.iter().zip(s.equity.iter()) {
+            assert_eq!(d1, d2);
+            assert!((v1 - v2).abs() < 1e-9, "equity {v1} vs {v2}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
