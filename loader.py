@@ -53,6 +53,7 @@ class LoadedStrategy:
     requires: dict       # {"fields": [...], "warmup_bars": int}
     signals: Callable    # signals(ctx) -> Series/DataFrame（向量化）
     decide: object | None  # 可选 decide(ctx, sig) -> DataFrame（信号/决策解耦，qlib §3.2）
+    manage: object | None = None  # 可选 manage(ctx)：持仓管理（manage 契约 §3，存在即两遍管线）
 
     @property
     def name(self) -> str:
@@ -124,10 +125,13 @@ def loads(src: str, source: str = "<inline>") -> LoadedStrategy:
     decide = ns.get("decide")
     if decide is not None and not callable(decide):
         raise BadArgs("decide 若存在必须可调用：decide(ctx, signal) -> DataFrame")
+    manage = ns.get("manage")
+    if manage is not None and not callable(manage):
+        raise BadArgs("manage 若存在必须可调用：manage(ctx)（持仓管理，manage 契约 §3）")
 
     return LoadedStrategy(
         source=source, sha256=digest, config=cfg, requires=dict(requires),
-        signals=sig, decide=decide,
+        signals=sig, decide=decide, manage=manage,
     )
 
 

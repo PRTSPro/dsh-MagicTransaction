@@ -144,13 +144,22 @@ def run_to_parquet(
             "pandas 链路请用 run()")
 
     # 策略 SQL → 边沿动作（lag 只向后看，防前视）→ 直接 COPY，全程不进 pandas
+    con = ctx._duck()  # noqa: SLF001 — 复用 ctx 的视图与连接
+    # 可选 qty 列（manage 契约 v2）：信号 SQL 输出 qty 即直通（买入显式股数）；缺列写 NULL
+    try:
+        cols = [r[0] for r in con.execute(
+            f"SELECT column_name FROM (DESCRIBE ({sig.sql}))").fetchall()]
+    except duckdb.Error as e:
+        raise BadArgs(f"信号 SQL 无法编译：{e}") from e
+    qty_expr = "qty" if "qty" in cols else "NULL::BIGINT"
     full = f"""
     COPY (
       SELECT ts_code, time, signal,
              CASE WHEN signal = 1 AND prev = 0 THEN 'buy'
                   WHEN signal = 0 AND prev = 1 THEN 'sell'
                   ELSE 'hold' END AS action,
-             '' AS note
+             '' AS note,
+             {qty_expr} AS qty
       FROM (
         SELECT *, lag(signal, 1) OVER (PARTITION BY ts_code ORDER BY time) AS prev
         FROM ({sig.sql}) s
@@ -158,7 +167,6 @@ def run_to_parquet(
     ) TO '{out_path.replace(chr(39), chr(39) * 2)}' (FORMAT PARQUET)
     """
     t0 = time.perf_counter()
-    con = ctx._duck()  # noqa: SLF001 — 复用 ctx 的视图与连接
     try:
         con.execute(full)
         rows = int(con.execute(
