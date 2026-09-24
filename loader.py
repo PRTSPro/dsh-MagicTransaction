@@ -20,6 +20,7 @@ import numpy as np
 import pandas as pd
 
 from .errors import BadArgs
+from .universe import validate_universe
 
 # 合法频率（与 sim_train / 指标库口径一致）
 VALID_FREQS = ("1min", "5min", "15min", "30min", "60min", "day")
@@ -103,6 +104,8 @@ def loads(src: str, source: str = "<inline>") -> LoadedStrategy:
         raise BadArgs(f"CONFIG.freq 非法：{freq!r}（可选 {'/'.join(VALID_FREQS)}）")
     if not isinstance(cfg.get("period"), (list, tuple)) or len(cfg["period"]) != 2:
         raise BadArgs("CONFIG.period 须为 [start, end]（长度 2）")
+    # 校验 3b：universe 语法（方案 §5.7 —— pool:/csv:/裸 ts_code；解析由 resolve() 延后执行）
+    validate_universe(cfg["universe"])
 
     # 校验 4：REQUIRES（可选，但结构必须合法）
     requires = ns.get("REQUIRES") or {}

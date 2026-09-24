@@ -1,0 +1,137 @@
+# -*- coding: utf-8 -*-
+r"""universe 测试（方案 §5.7）：语法校验 / 解析与指纹 / loader 集成 / Rust 规则对拍。
+
+跑法：%PY% F:\A-data\apps\strategy\tests\test_universe.py
+pools.duckdb 缺席时相关用例打印 SKIP（语法用例不依赖库）。
+"""
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+
+sys.path.insert(0, r"F:\A-data\apps")
+
+from strategy.errors import BadArgs  # noqa: E402
+from strategy.loader import loads  # noqa: E402
+from strategy.universe import (  # noqa: E402
+    POOLS_DB,
+    _norm_code,
+    pool_join_sql,
+    resolve,
+    validate_universe,
+)
+
+PASS = FAIL = 0
+
+
+def ok(desc: str, cond: bool, detail: object = "") -> None:
+    global PASS, FAIL
+    if cond:
+        PASS += 1
+        print(f"  [PASS] {desc}")
+    else:
+        FAIL += 1
+        print(f"  [FAIL] {desc}  {detail}")
+
+
+def expect_bad(desc: str, fn, needle: str) -> None:
+    try:
+        fn()
+        ok(desc, False, "未抛错")
+    except BadArgs as e:
+        ok(desc, needle in str(e), f"实际: {e}")
+    except Exception as e:  # noqa: BLE001
+        ok(desc, False, f"错类型 {type(e).__name__}: {e}")
+
+
+def _strategy_src(universe: str) -> str:
+    """universe 传入 list 的字面量文本，如 '["pool:csi800_real"]'。"""
+    return (
+        'CONFIG = {"name": "t", "freq": "day", "universe": '
+        + universe
+        + ', "period": ["20200101", "20240101"]}\n'
+        "def signals(ctx):\n    return ctx.bars()['close'] * 0\n"
+    )
+
+
+def main() -> int:
+    print("[1] 语法校验")
+    ok("list 归一", validate_universe(["pool:csi800_real", "600000.SH"])
+       == ["pool:csi800_real", "600000.SH"])
+    ok("裸 str 归一为单元素列表", validate_universe("pool:all_listed") == ["pool:all_listed"])
+    ok("空列表放行（以快照为准）", validate_universe([]) == [])
+    expect_bad("非 str 元素", lambda: validate_universe([123]), "元素须为非空 str")
+    expect_bad("裸6位无后缀", lambda: validate_universe(["600000"]), "语法非法")
+    expect_bad("池名带空格", lambda: validate_universe(["pool:a b"]), "语法非法")
+    expect_bad("未知前缀", lambda: validate_universe(["index:csi800"]), "语法非法")
+    expect_bad("None", lambda: validate_universe(None), "须为 str 或 list")
+
+    print("[2] _norm_code —— 与 Rust to_ts_code 对拍（Excel 剥零恢复）")
+    for raw, want in [
+        ("600000.SH", "600000.SH"), ("600000.sz", "600000.SZ"),
+        ("2371", "002371.SZ"), ("333", "000333.SZ"), ("1", "000001.SZ"),
+        ("688", "000688.SZ"), ("60000", "060000.SZ"),
+        ("601288", "601288.SH"), ("510300", "510300.SH"), ("159792", "159792.SZ"),
+        ("920099", "920099.BJ"), ("832000", "832000.BJ"), ("900901", "900901.SH"),
+    ]:
+        ok(f"norm {raw!r} -> {want}", _norm_code(raw) == want, _norm_code(raw))
+    expect_bad("7位数字", lambda: _norm_code("1234567"), "非法代码")
+    expect_bad("坏后缀", lambda: _norm_code("600000.XX"), "非法代码")
+
+    print("[3] resolve 真池（pools.duckdb）")
+    has_db = os.path.exists(POOLS_DB)
+    if not has_db:
+        print("  [SKIP] pools.duckdb 不存在（先 strategy pool init + 种子）")
+    else:
+        r1 = resolve(["pool:csi800_real"], "20090105", "20260923")
+        ok("csi800 = 800 只", len(r1["codes"]) == 800, len(r1["codes"]))
+        ok("csi800 pit=False（静态无时点）", r1["members"][0]["pit"] is False)
+        ok("指纹稳定（两次解析一致）",
+           r1 == resolve(["pool:csi800_real"], "20090105", "20260923"))
+        ok("指纹字段齐（source/n/sha256）",
+           set(r1["members"][0]) == {"source", "pit", "n", "sha256"}
+           and len(r1["members"][0]["sha256"]) == 64)
+
+        a15 = resolve(["pool:all_listed"], "20150101", "20151231")
+        anow = resolve(["pool:all_listed"], "20260101", "20260923")
+        ok("all_listed pit=True（时点正确）", a15["members"][0]["pit"] is True)
+        ok(f"时点语义 2015({len(a15['codes'])}) < 2026({len(anow['codes'])})",
+           0 < len(a15["codes"]) < len(anow["codes"]))
+
+        expect_bad("池不存在", lambda: resolve(["pool:ghost"], "20200101", "20210101"), "池不存在")
+
+    print("[4] resolve csv / 裸代码 / 混排并集")
+    with tempfile.NamedTemporaryFile("w", suffix=".csv", delete=False, encoding="utf-8-sig") as f:
+        f.write("# asof: 2026-07-14\nrank_idx,symbol,name\n1,600000,浦发\n2,000001.SZ,平安\n3,2371,剥零\n")
+        path = f.name
+    try:
+        rc = resolve([f"csv:{path}"], "20090105", "20260923")
+        ok("csv 解析 3 只（含剥零）", rc["codes"] == ["000001.SZ", "002371.SZ", "600000.SH"],
+           rc["codes"])
+        ok("csv 视为静态 pit=False", rc["members"][0]["pit"] is False)
+    finally:
+        os.unlink(path)
+
+    mix = resolve(["600519.SH", "600519.SH"], "20200101", "20210101")
+    ok("裸代码去重", mix["codes"] == ["600519.SH"])
+    expect_bad("空 universe 解析拒绝", lambda: resolve([], "20200101", "20210101"), "为空")
+
+    print("[5] loader 集成")
+    loads(_strategy_src('["pool:csi800_real"]'), "t")  # 不抛即过
+    ok("loader 接受 pool 引用", True)
+    expect_bad("loader 拒绝裸6位", lambda: loads(_strategy_src('["600000"]'), "t"), "语法非法")
+    expect_bad("loader 拒绝空元素", lambda: loads(_strategy_src('[""]'), "t"), "元素须为非空 str")
+
+    print("[6] pool_join_sql（导出用区间 JOIN 片段）")
+    j = pool_join_sql("csi800_real", "d", "trade_date")
+    ok("JOIN 片段含区间条件",
+       "pm.pool = 'csi800_real'" in j and "BETWEEN pm.valid_from" in j and "COALESCE(pm.valid_to" in j, j)
+    expect_bad("非法池名拒绝", lambda: pool_join_sql("a b", "d", "t"), "非法池名")
+
+    print(f"\n结果：PASS={PASS} FAIL={FAIL}")
+    return 1 if FAIL else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
