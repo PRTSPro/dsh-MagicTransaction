@@ -25,6 +25,7 @@ A 股分钟级行情数据库（Parquet 落地 + DuckDB 查询入口）。**现�
 | `indicators.duckdb` | `ind_day` / `ind_30min`（15/5/1min 按需）＋ `ind_log`；指标 MACD(12,26,9)/KDJ(9,3,3)/RSI(6,12,24)/ATR(14) | 17.9 GB，至 9/18 |
 | `financial.duckdb` | `tsh_*` tushare 九表冻结基线（~311 万行，止 2026-09-19）；`src_gpcw` 通达信期文件 120 期原始层；`dic_gpcw_item` 字典；`v_gpcw_core` 核心视图；`ind_calc` 39 个自产指标；`ann_*` 公告事件；`ann_pdf_files` PDF 索引 | 1.6 GB |
 | `pools.duckdb` | 股票池独立区块：`pools`（池元数据 kind=static/rule + provenance）/ `pool_members`（**区间制成员** valid_from~valid_to）/ `pool_log`（变更留痕）/ 视图 `v_pool_now`；由 `strategy pool` CLI 管理（init/import/create/refresh/add/rm/resolve），策略 `CONFIG.universe = ["pool:<名>"]` 一行引用 | 2026-09-24 新增 |
+| `报告\回测\` | 回测产物区：`<策略名>\<运行时刻>_<区间>_<模式>\` 每轮 8 件套（metrics/run/report/trades/equity/benchmark/decisions/state），检索 `python -m strategy runs list [策略名] [--json]`；规范正本 `.agents\docs\回测产物规范.md`；不入 git | 2026-09-24 新增 |
 | `ann_pdf\` | 公告原文 PDF 滚动归档（按季清理文件，索引永久） | — |
 
 **v2 口径**：
@@ -88,6 +89,7 @@ F:\A-data\scripts\md_tools\target\release\md_tools.exe build-ind --freq 30min --
 | v2 质检 | `scripts\v2\质检\` | run_all + t1~t6 + 健康检查 / 性能验收 / 缺口归因 / 财务质检 / 通道巡检 |
 | Rust 引擎 | `scripts\md_tools\` | `build-biz`（复权入库）/ `build-ind`（指标）/ `query-ind`（现算）/ `archive-month`（月归档）|
 | 应用 | `apps\sim_train\` | 交易模拟训练（CLI+终端控制台+Web 控制台 serve+操作台账 journal/watch+监督器 supervise.py）：逐日/分钟回放、同行情重练、指标形态训练；只读业务库/指标库（⚠ Web 常驻会阻塞 build-biz/build-ind 写入）|
+| 应用（策略层） | `apps\strategy\`（独立仓）+ `apps\strategy_rs\` | 策略层：Python 运行器（loader/ctx/runner + manage 两遍管线 + 回测产物 reports + 股票池 universe）+ Rust 撮合引擎/股票池 CLI（binary `strategy`，workspace 第四成员）；策略样例 `apps\strategy\examples\`，产物区 `报告\回测\` |
 
 Rust 引擎源码改动后：`%PY% scripts\md_tools\build.py build --release`（增量 ~11 秒）。
 
