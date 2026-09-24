@@ -68,12 +68,23 @@ def _sha256_file(path: str | os.PathLike, chunk: int = 1 << 20) -> str:
     return h.hexdigest()
 
 
+def _norm_iso(s: str) -> str:
+    """YYYYMMDD / YYYY-MM-DD → YYYY-MM-DD（SQL 内与 CAST(time AS VARCHAR) 同格式比较）。
+
+    2026-09-24 review 实测：run_meta 的区间是无横线格式（目录名口径），直接进 SQL
+    字符串比较会把 '2024-…' 全滤掉（'-' < '0'）——官方首跑丢过 2024 全年，教训固化在此。
+    """
+    s = str(s).replace("-", "")
+    return f"{s[:4]}-{s[4:6]}-{s[6:8]}" if len(s) == 8 else s
+
+
 def _benchmark_curve(bars_path: str, start: str, end: str) -> list[tuple[str, float]]:
     """同池等权 buy&hold 基准曲线（口径：池内标的等权、以区间首日收盘归一）。
 
     不是指数（本仓暂无成分/指数序列）——文件头注记口径，避免误读。
     """
     import duckdb
+    start, end = _norm_iso(start), _norm_iso(end)
     con = duckdb.connect(":memory:")
     try:
         rows = con.execute(
@@ -94,6 +105,7 @@ def write_run_artifacts(
     start: str | None = None, end: str | None = None, mode: str = "full",
     params: dict | None = None, pool: dict | None = None,
     fill_mode: str | None = None, sell_fill: str | None = None,
+    defer_max: str | int | None = None,
     capital: float | None = None, converge: int | None = None,
     comparison_md: str | None = None,
 ) -> str:
@@ -111,6 +123,14 @@ def write_run_artifacts(
 
     # ---- run 元数据（可复现指纹全套）----
     exe = os.environ.get("STRATEGY_EXE", r"F:\A-data\scripts\md_tools\target\release\strategy.exe")
+    # 2026-09-24 review：快照常带预热余量（区间早于 start）→ 曲线按目录声称的区间裁剪
+    def _in_range(d: str) -> bool:
+        k = str(d).replace("-", "")
+        return (not run_start or run_start == "00000000" or k >= run_start) and \
+               (not run_end or run_end == "00000000" or k <= run_end)
+    eq = [(d, v) for d, v in (result.get("equity") or []) if _in_range(d)]
+    slim = {k: v for k, v in (result or {}).items()
+            if k not in ("trades_all", "trades_head", "equity")}   # 逐笔/曲线各归其位（见 8 件套）
     run_meta = {
         "strategy": os.path.basename(strategy_path),
         "strategy_sha256": _sha256_file(strategy_path) if os.path.exists(strategy_path) else None,
@@ -119,11 +139,12 @@ def write_run_artifacts(
         "bars_sha256": _sha256_file(bars_path) if bars_path and os.path.exists(bars_path) else None,
         "engine": os.path.basename(exe),
         "engine_sha256": _sha256_file(exe) if os.path.exists(exe) else None,
-        "fill_mode": fill_mode, "sell_fill": sell_fill, "capital": capital, "converge": converge,
+        "fill_mode": fill_mode, "sell_fill": sell_fill, "defer_max": defer_max,
+        "capital": capital, "converge": converge,
         "params": params or {}, "pool": pool or {},
         "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
-    metrics = {**(result or {}), "run": run_meta}
+    metrics = {**slim, "run": run_meta}
     (run_dir / "metrics.json").write_text(json.dumps(metrics, ensure_ascii=False, indent=1),
                                           encoding="utf-8", newline="")
     (run_dir / "run.json").write_text(json.dumps(run_meta, ensure_ascii=False, indent=1),
@@ -133,7 +154,6 @@ def write_run_artifacts(
     (run_dir / "trades.json").write_text(
         json.dumps(result.get("trades_all", []), ensure_ascii=False, indent=1),
         encoding="utf-8", newline="")
-    eq = result.get("equity") or []
     with open(run_dir / "equity_curve.csv", "w", encoding="utf-8", newline="") as f:
         f.write("date,equity\n")
         for d, v in eq:

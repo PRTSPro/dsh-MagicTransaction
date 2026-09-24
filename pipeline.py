@@ -78,7 +78,7 @@ def _count_manage_rejects(data: dict[str, Any], mgr_decisions, t_ty: str) -> int
 
 def _emit_report(res: dict, *, strat, strategy_path: str, bars: str, out_dir, pl: dict,
                  start, end, fill_mode: str) -> None:
-    """按规范落盘回测产物（正本 apps/strategy/reports.py）；`report_root=None` 显式跳过。
+    r"""按规范落盘回测产物（正本 apps/strategy/reports.py）；`report_root=None` 显式跳过。
 
     默认写入 F:\A-data\报告\回测\<策略名>\<时刻>_<区间>_<模式>\；
     测试传 report_root=None 避免污染产物区。
@@ -103,7 +103,8 @@ def _emit_report(res: dict, *, strat, strategy_path: str, bars: str, out_dir, pl
             report_root=pl.get("report_root"), bars_path=bars,
             start=start, end=end, mode=str(pl.get("mode", "full")),
             params=strat.params, pool=pool_fp, fill_mode=fill_mode,
-            sell_fill=pl.get("sell_fill"), capital=pl.get("capital"),
+            sell_fill=pl.get("sell_fill"), defer_max=str(pl.get("defer_max", 0)),
+            capital=pl.get("capital"),
             converge=int(pl.get("converge", 4)) if strat.manage is not None else None,
             comparison_md=pl.get("comparison_md"))
         res["run_dir"] = run_dir
@@ -150,12 +151,14 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     def _clip(df):
         if not start and not end:
             return df
-        ts = df["time"].astype(str).str[:10]
+        # 日期格式归一（YYYYMMDD / YYYY-MM-DD 均可）：去横线后比较，
+        # 防止 '2024-…' 与 '20240116' 字典序失配把全区间滤空（2026-09-24 review 加固）
+        ts = df["time"].astype(str).str[:10].str.replace("-", "", regex=False)
         m = pd.Series(True, index=df.index)
         if start:
-            m &= ts >= str(start)
+            m &= ts >= str(start).replace("-", "")
         if end:
-            m &= ts <= str(end)
+            m &= ts <= str(end).replace("-", "")
         return df.loc[m].reset_index(drop=True)
     # 仓位口径（policy 在策略 CONFIG）：params.size_fraction / params.pct_per_position → 引擎
     _sf = (strat.params or {}).get("size_fraction") or (strat.params or {}).get("pct_per_position")

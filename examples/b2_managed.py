@@ -19,7 +19,9 @@ v1 迁移（b2_foundation.py）只搬了入场 + 15 根到期（无状态部分�
     - pct_per_position=0.30 → 引擎 --size-fraction（CHESHI 口径：cash×ratio×0.95，我们取 cash×0.30）
 
 口径差异（已知、如实记录）：
-  - 部分卖出取整：原版 int(shares×0.5)，本版按 lot(100) 取整（更贴近 A 股零股规则）
+  - 部分卖出取整：原版 int(shares×0.5)；本版按 lot(100) floor、不足一手**拒单**
+    （A 股卖出余股规则未建模）——高价股卖半可能被拒，出场由后续出场计划接管
+    （2026-09-24 review 注记：这是自洽的模拟口径，并非"更贴近 A 股规则"）
   - 加仓抑制：原版持仓期 `if code in positions: continue`；本版 manage 每事件对持仓标的
     发当日 block（成交首日除外），语义等价
   - regime_filter_strong：原版 A/B 关闭态（False），未实现（缺 regime 数据）
