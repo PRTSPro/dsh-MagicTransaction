@@ -17,14 +17,25 @@ use sim_core::rules;
 
 use crate::input::{Bar, Decision, Store};
 
+/// 成交时点口径（方案 §5.3）。批量默认 NextOpen（最保守）；Close = 对齐 sim_train：
+/// 它的 buy/sell 用「当前已揭示 bar 的 close」定价并对**当根**做约束判定。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FillMode {
+    /// 决策 T → T+1 首根 open 成交（默认）
+    NextOpen,
+    /// 决策 T → 当根 close 成交 + 当根约束判定（与 sim_train 单标的回放同口径）
+    Close,
+}
+
 #[derive(Debug, Clone)]
 pub struct Cfg {
     pub capital: f64,
     /// 每次买入投入现金的比例（0<fr<1）；卖出 = 卖出该标的全部可卖（T+1 后）
     pub size_fraction: f64,
-    /// 停牌/涨跌停顺延上限（默认 3，方案 §5.3）
+    /// 停牌/涨跌停顺延上限（默认 3，方案 §5.3；对齐 sim_train 时应设 0 —— 它是拒单而非顺延）
     pub defer_max: u32,
     pub limit_tol: f64,
+    pub fill_mode: FillMode,
 }
 
 impl Default for Cfg {
@@ -34,6 +45,7 @@ impl Default for Cfg {
             size_fraction: 0.95,
             defer_max: 3,
             limit_tol: rules::LIMIT_TOL,
+            fill_mode: FillMode::NextOpen,
         }
     }
 }
@@ -92,8 +104,12 @@ pub fn run(store: &Store, cfg: &Cfg) -> Result<Summary, String> {
     let mut plans: Vec<Planned> = Vec::with_capacity(decisions.len());
     for d in decisions {
         let bars = bars_mem.get(&d.ts_code).unwrap_or(&empty);
-        // 二分：第一个 time > 决策时点的 bar（String 比较与原生类型在 ISO 格式下同序）
-        let start = bars.partition_point(|b| b.time.as_str() <= d.time.as_str());
+        // 二分取候选起点（String 比较与原生类型在 ISO 格式下同序）：
+        // close = 决策时点即 bar 时点 → 取含当根（>=）；next_open = 严格晚于（>）
+        let start = match cfg.fill_mode {
+            FillMode::Close => bars.partition_point(|b| b.time.as_str() < d.time.as_str()),
+            FillMode::NextOpen => bars.partition_point(|b| b.time.as_str() <= d.time.as_str()),
+        };
         let cands = &bars[start..(start + cfg.defer_max as usize + 1).min(bars.len())];
         let mut fill: Option<Bar> = None;
         let mut defers = 0u32;
@@ -159,6 +175,8 @@ pub fn run(store: &Store, cfg: &Cfg) -> Result<Summary, String> {
     let mut pf: Pf = sim_core::portfolio::pf_of(&json!({}), cfg.capital, fees)?;
     let mut trades: Vec<Trade> = Vec::new();
     let mut rejects: Vec<Reject> = Vec::new();
+    // 每笔成功成交后的**全精度**现金快照（权益曲线用它，不用 trades 的 round 值累计）
+    let mut cash_log: Vec<(String, f64)> = Vec::new();
 
     for p in &plans {
         // fill 是权威：有成交 bar 就执行；giveup 仅在无 fill 时作为拒单原因
@@ -172,7 +190,10 @@ pub fn run(store: &Store, cfg: &Cfg) -> Result<Summary, String> {
             continue;
         };
         let code = p.d.ts_code.as_str();
-        let price = bar.open; // T+1 开盘成交（买卖同取下一根 open，方案 §5.3）
+        let price = match cfg.fill_mode {
+            FillMode::Close => bar.close, // 当根收盘（滑点在 Pf 内）——对齐 sim_train buy/sell
+            FillMode::NextOpen => bar.open, // 次根开盘（方案 §5.3 默认最保守）
+        };
 
         if p.d.action == "buy" {
             let budget = pf.cash * cfg.size_fraction;
@@ -190,7 +211,10 @@ pub fn run(store: &Store, cfg: &Cfg) -> Result<Summary, String> {
                 continue;
             }
             match pf.buy(code, price, qty, &bar.time, "") {
-                Ok(tr) => trades.push(trade_from(&p.d, bar, p.defers, &tr)),
+                Ok(tr) => {
+                    trades.push(trade_from(&p.d, bar, p.defers, &tr));
+                    cash_log.push((bar.date.clone(), pf.cash)); // 全精度现金
+                }
                 Err(e) => rejects.push(Reject {
                     decision_time: p.d.time.clone(),
                     ts_code: p.d.ts_code.clone(),
@@ -210,7 +234,10 @@ pub fn run(store: &Store, cfg: &Cfg) -> Result<Summary, String> {
                 continue;
             }
             match pf.sell(code, price, avail, &bar.time, "") {
-                Ok(tr) => trades.push(trade_from(&p.d, bar, p.defers, &tr)),
+                Ok(tr) => {
+                    trades.push(trade_from(&p.d, bar, p.defers, &tr));
+                    cash_log.push((bar.date.clone(), pf.cash)); // 全精度现金
+                }
                 Err(e) => rejects.push(Reject {
                     decision_time: p.d.time.clone(),
                     ts_code: p.d.ts_code.clone(),
@@ -221,8 +248,8 @@ pub fn run(store: &Store, cfg: &Cfg) -> Result<Summary, String> {
         }
     }
 
-    // ---------- 日级权益曲线（稀疏：只对交易过的 code 按日 mark） ----------
-    let equity = equity_from_trades(store, &trades, cfg)?;
+    // ---------- 日级权益曲线（现金 = 全精度快照；持仓 = trades 的整数 qty 按日 mark） ----------
+    let equity = daily_equity(store, &cash_log, &trades, cfg)?;
     let cash_final = pf.cash;
     let pf_fees = pf.total_fees;
 
@@ -259,9 +286,14 @@ fn trade_from(d: &Decision, bar: &Bar, defers: u32, tr: &serde_json::Value) -> T
     }
 }
 
-/// 权益曲线（由 trades 计算：每笔的现金流与净持仓，按日 mark）。
-pub fn equity_from_trades(
+/// 日级权益曲线。
+///
+/// **现金用全精度快照（cash_log）**，不能用 trades 的 gross/fee 累计 —— 那些是
+/// round 后的显示值，266 笔累计舍入会与 sim_train 的全精度 `pf.cash` 差几分
+///（2026-09-24 黄金比对实测差 6 分）。持仓 qty 为整数无舍入，可直接由 trades 累计。
+fn daily_equity(
     store: &Store,
+    cash_log: &[(String, f64)],
     trades: &[Trade],
     cfg: &Cfg,
 ) -> Result<Vec<(String, f64)>, String> {
@@ -269,21 +301,19 @@ pub fn equity_from_trades(
     if days.is_empty() {
         return Ok(Vec::new());
     }
-    // 维护 (code, net_qty) 与 cash，按成交顺序（trades 已按时点有序）逐日推进
     let mut cash = cfg.capital;
     let mut net: HashMap<&str, i64> = HashMap::new();
-    let mut ti = 0usize;
+    let (mut ci, mut ti) = (0usize, 0usize);
     let mut out = Vec::with_capacity(days.len());
     for day in &days {
+        while ci < cash_log.len() && cash_log[ci].0.as_str() <= day.as_str() {
+            cash = cash_log[ci].1;
+            ci += 1;
+        }
         while ti < trades.len() && trades[ti].date.as_str() <= day.as_str() {
             let t = &trades[ti];
-            if t.side == "buy" {
-                cash -= t.gross + t.fee;
-                *net.entry(t.ts_code.as_str()).or_insert(0) += t.qty;
-            } else {
-                cash += t.gross - t.fee;
-                *net.entry(t.ts_code.as_str()).or_insert(0) -= t.qty;
-            }
+            let q = net.entry(t.ts_code.as_str()).or_insert(0);
+            *q += if t.side == "buy" { t.qty } else { -t.qty };
             ti += 1;
         }
         let mut pos = 0.0;
@@ -360,6 +390,7 @@ mod tests {
         size_fraction: 0.95,
         defer_max: 3,
         limit_tol: 0.002,
+        fill_mode: FillMode::NextOpen,
     };
 
     /// 验收①：正常回合一轮，逐笔独立公式对拍（费用/滑点/整手/T+1/权益）
@@ -453,6 +484,41 @@ mod tests {
             mid
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 验收①附：close 模式 —— 对齐 sim_train：决策时点那根 bar 当根成交、按 close 定价
+    #[test]
+    fn close_mode_fills_at_decision_bar() {
+        let bars = [
+            "'000001.SZ','2024-01-02',10.0,10.6,9.9,10.5,1000.0,10000.0",
+            "'000001.SZ','2024-01-03',11.0,11.3,10.9,11.2,1000.0,11000.0",
+            "'000001.SZ','2024-01-04',12.0,12.6,11.9,12.5,1000.0,12000.0",
+        ];
+        let dec = ["'000001.SZ','2024-01-02','buy'"];
+        let (b, d, dir) = fixture(&bars, &dec);
+        let cfg = Cfg {
+            fill_mode: FillMode::Close,
+            defer_max: 0, // 对齐 sim_train：约束不过即拒单，不顺延
+            ..F
+        };
+        let store = Store::open(&b, &d).expect("open");
+        let s = run(&store, &cfg).expect("run");
+        assert_eq!(s.trades.len(), 1, "应 1 笔成交: {:?}", s.rejects);
+        let t = &s.trades[0];
+        assert_eq!(
+            t.time, "2024-01-02",
+            "close 模式 = 决策时点当根成交（非次根）"
+        );
+        // 定价 = 当根 close 10.5（滑点在 Pf 内 +1bp）；trade.price 是 round_n(_,4) 后的值
+        let eff = sim_core::fmt::round_n(10.5 * (1.0 + 1.0 / 10_000.0), 4);
+        assert!(
+            (t.price - eff).abs() < 1e-9,
+            "price {} vs round4(close×(1+slip)) {}",
+            t.price,
+            eff
+        );
+        assert_eq!(t.defers, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

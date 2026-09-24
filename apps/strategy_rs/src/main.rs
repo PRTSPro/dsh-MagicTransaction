@@ -16,7 +16,7 @@ use std::process::ExitCode;
 use serde_json::json;
 use sim_core::fmt::group_fixed;
 
-use crate::engine::Cfg;
+use crate::engine::{Cfg, FillMode};
 use crate::input::Store;
 
 const USAGE: &str = "\
@@ -25,15 +25,16 @@ strategy —— A-data 策略层（阶段 3：撮合引擎）
 用法：
   strategy backtest --bars <bars.parquet> --decisions <decisions.parquet>
                     [--capital N] [--size-fraction F] [--defer-max N] [--limit-tol T]
-                    [--top N] [--json]
+                    [--fill-mode next_open|close] [--top N] [--json]
 
 参数：
   --bars          bar 快照 parquet（列：ts_code,time,open,high,low,close,vol,amount）
   --decisions     决策序列 parquet（策略运行器 run_to_parquet 产出：ts_code,time,signal,action,note）
   --capital       初始资金（默认 1000000）
   --size-fraction 每次买入投入现金比例（默认 0.95；卖出 = 卖该标的全部可卖）
-  --defer-max     停牌/涨跌停顺延上限（默认 3，方案 §5.3）
+  --defer-max     停牌/涨跌停顺延上限（默认 3；对齐 sim_train 时设 0 —— 它是拒单不是顺延）
   --limit-tol     涨跌停判定容差（默认 0.002，对齐 sim_train）
+  --fill-mode     成交时点：next_open（默认，次根开盘）| close（当根收盘，**对齐 sim_train**）
   --top           人读输出展示的前 N 笔交易（默认 20）
   --json          机器接口（envelope schema=1）
 
@@ -77,6 +78,7 @@ struct BacktestArgs {
     size_fraction: f64,
     defer_max: u32,
     limit_tol: f64,
+    fill_mode: FillMode,
     top: usize,
     json: bool,
 }
@@ -121,6 +123,7 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
         size_fraction: 0.95,
         defer_max: 3,
         limit_tol: sim_core::rules::LIMIT_TOL,
+        fill_mode: FillMode::NextOpen,
         top: 20,
         json: false,
     };
@@ -163,6 +166,18 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
                     .parse()
                     .map_err(|_| format!("bad_args: --limit-tol 非数字: {v}"))?;
             }
+            "--fill-mode" => {
+                let v = take(&mut i, "--fill-mode")?;
+                a.fill_mode = match v.as_str() {
+                    "next_open" => FillMode::NextOpen,
+                    "close" => FillMode::Close,
+                    other => {
+                        return Err(format!(
+                            "bad_args: --fill-mode 须为 next_open|close: {other}"
+                        ));
+                    }
+                };
+            }
             "--top" => {
                 let v = take(&mut i, "--top")?;
                 a.top = v
@@ -196,6 +211,7 @@ fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
         size_fraction: a.size_fraction,
         defer_max: a.defer_max,
         limit_tol: a.limit_tol,
+        fill_mode: a.fill_mode,
     };
     let s = engine::run(&store, &cfg)?;
 
