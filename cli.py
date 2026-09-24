@@ -1,0 +1,247 @@
+"""strategy CLI —— 策略层人机双接口（方案 §6.3：终端优先，--json 走 envelope schema=1）。
+
+一期覆盖研发循环（loop）命令组；回测执行由 loop step backtest 自动接通完整管线：
+  策略文件 → loader.load → runner.run_to_parquet → strategy.exe backtest（阶段 3 撮合）
+结果只摘"窄指标"（perf/stats —— 方案 §6.4：**代码算数，Agent 解读**）。
+
+退出码对齐 sim_train：0 成功 / 1 业务拒绝 / 2 用法错误 / 3 内部错误。
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+from typing import Any
+
+from .errors import BadArgs, StrategyError
+from .loop import REVIEW_POINTS, STEPS, Loop
+from .pipeline import STRATEGY_EXE
+
+SCHEMA = 1
+USAGE = """\
+strategy —— A-data 策略层 CLI（阶段 5：研发循环）
+
+用法：
+  python -m strategy loop init    --work <dir> --name <n> [--baseline-id ID] [--json]
+  python -m strategy loop status  --work <dir> [--json]
+  python -m strategy loop resume  --work <dir> [--json]
+  python -m strategy loop step    --work <dir> <step> [--payload JSON | --payload-file F]
+                                  [--ttl MIN] [--json]
+  python -m strategy loop review  --work <dir> --action confirm|rewrite|reject [--note TEXT] [--json]
+  python -m strategy loop journal --work <dir> [--since-seq N] [--json]
+
+步序（线性，含审阅门）：
+  hypothesis →[审阅A]→ code → backtest → feedback →[审阅B]→ done | iterate
+
+审阅点超时默认（非交互可降级）：
+  hypothesis=confirm（放行假设）  conclusion=iterate（再迭代）  candidate=reject（上线须人显式确认）
+
+step backtest 自动管线（payload 带 strategy/bars 时）：
+  loader → run_to_parquet → strategy.exe backtest（close 模式 + defer0）→ 摘 perf/stats 存快照/台账
+"""
+
+
+def _ok(cmd: str, data: dict[str, Any], as_json: bool) -> None:
+    if as_json:
+        print(json.dumps({"schema": SCHEMA, "ok": True, "command": cmd, "data": data},
+                         ensure_ascii=False))
+    else:
+        _print_human(cmd, data)
+
+
+def _err(cmd: str, code: str, msg: str, as_json: bool, exit_code: int) -> int:
+    if as_json:
+        print(json.dumps({"schema": SCHEMA, "ok": False, "command": cmd,
+                          "error": {"code": code, "message": msg}}, ensure_ascii=False))
+    else:
+        print(f"[{code}] {msg}", file=sys.stderr)
+    return exit_code
+
+
+def _print_human(cmd: str, data: dict[str, Any]) -> None:
+    if cmd == "loop status" or cmd == "loop resume":
+        print(f"循环 {data.get('name')}  第 {data.get('round')} 轮  "
+              f"最后步={data.get('last_step') or '—'}  下一步={data.get('next_step') or '—'}  "
+              f"{'✅ 已完成' if data.get('finished') else '进行中'}")
+        b = data.get("baseline") or {}
+        print(f"  基线：{b.get('id')}（{b.get('kind', '')}）  台账 seq={data.get('seq')}")
+        if data.get("last_snapshot"):
+            print(f"  最近快照：{data['last_snapshot']}")
+        pr = data.get("pending_review")
+        if pr:
+            mark = "（已超时，按默认处理）" if pr.get("expired") else ""
+            print(f"  ⏳ 待审阅 #{pr['id']} 点={pr['point']} 到期={pr['expires']}{mark}")
+            print(f"     回应：python -m strategy loop review --work <dir> --action confirm|rewrite|reject")
+    elif cmd == "loop step":
+        print(f"步完成：第 {data.get('round')} 轮 {data.get('step')}（seq={data.get('seq')}）")
+        rv = data.get("review")
+        if rv:
+            print(f"  ⏳ 审阅点已提交 #{rv['id']} 点={rv['point']} 到期={rv['expires']}"
+                  f"（超时默认 {rv['default_on_timeout']}）")
+            print(f"     回应：python -m strategy loop review --work <dir> --action confirm|rewrite|reject")
+        if data.get("finished"):
+            print("  ✅ 本轮闭环完成")
+        bt = data.get("backtest")
+        if bt:
+            p = bt.get("perf", {})
+            s = bt.get("stats", {})
+            print(f"  📊 回测（代码算数）：总收益 {p.get('total_return', 0) * 100:+.2f}%"
+                  f"  年化 {p.get('annualized', 0) * 100:+.2f}%"
+                  f"  回撤 {-(p.get('max_drawdown') or 0) * 100:.2f}%"
+                  f"  夏普 {p.get('sharpe')}")
+            print(f"     成交 {s.get('trades')} 拒单 {s.get('rejects')}  期末 {s.get('equity_final')}"
+                  f"  费用 {s.get('total_fees')}  决策 {s.get('decisions')}")
+    elif cmd == "loop init":
+        b = data.get("baseline") or {}
+        print(f"循环已创建：{data.get('name')} @ {data.get('work')}")
+        print(f"  基线：{b.get('id')}（{b.get('kind', '')}）")
+    elif cmd == "loop review":
+        print(f"审阅已回应：#{data.get('id')} 点={data.get('point')} → {data.get('action')}"
+              + (f"  备注：{data.get('note')}" if data.get("note") else ""))
+    elif cmd == "loop journal":
+        rows = data.get("entries") or []
+        print(f"台账 {len(rows)} 条（自 seq {data.get('since_seq')}，最新 {data.get('seq')}）")
+        for r in rows:
+            print(f"  #{r['seq']:>4} r{r.get('round')} {r.get('actor')}/{r.get('source'):<6} "
+                  f"{r.get('kind'):<20} {_short(r.get('payload'))}")
+    else:
+        print(json.dumps(data, ensure_ascii=False, indent=1))
+
+
+def _short(v: Any) -> str:
+    s = json.dumps(v, ensure_ascii=False) if not isinstance(v, str) else v
+    return s if len(s) <= 90 else s[:87] + "..."
+
+
+def _get(data: list[str], key: str, i: int) -> str:
+    if i + 1 >= len(data):
+        raise BadArgs(f"{key} 缺少值")
+    return data[i + 1]
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    as_json = "--json" in argv
+    argv = [a for a in argv if a != "--json"]
+
+    if not argv or argv[0] in {"-h", "--help", "help"}:
+        print(USAGE)
+        return 0 if argv else 2
+
+    cmd = " ".join(argv[:2]) if len(argv) >= 2 and argv[0] == "loop" else (argv[0] if argv else "")
+    try:
+        if len(argv) >= 2 and argv[0] == "loop":
+            return _loop(argv[1:], cmd, as_json)
+        raise BadArgs(f"未知命令 {argv[0]}（python -m strategy --help）")
+    except BadArgs as e:
+        return _err(cmd or "strategy", e.code, e.message, as_json, 2)
+    except StrategyError as e:
+        return _err(cmd or "strategy", e.code, e.message, as_json, 1)
+    except Exception as e:  # noqa: BLE001 —— 兜底对齐退出码 3
+        return _err(cmd or "strategy", "error", f"{type(e).__name__}: {e}", as_json, 3)
+
+
+def _loop(args: list[str], cmd: str, as_json: bool) -> int:
+    if not args:
+        raise BadArgs("loop 缺少子命令（init/status/step/review/journal/resume）")
+    act = args[0]
+    rest = args[1:]
+
+    # 参数解析（手写，项目惯例）
+    work = name = action = note = payload_json = payload_file = ""
+    baseline_id = ""
+    ttl = 30
+    since_seq = 0
+    step_name = ""
+    pos: list[str] = []
+    i = 0
+    while i < len(rest):
+        k = rest[i]
+        if k == "--work":
+            work = _get(rest, "--work", i)
+            i += 2
+        elif k == "--name":
+            name = _get(rest, "--name", i)
+            i += 2
+        elif k == "--baseline-id":
+            baseline_id = _get(rest, "--baseline-id", i)
+            i += 2
+        elif k == "--action":
+            action = _get(rest, "--action", i)
+            i += 2
+        elif k == "--note":
+            note = _get(rest, "--note", i)
+            i += 2
+        elif k == "--payload":
+            payload_json = _get(rest, "--payload", i)
+            i += 2
+        elif k == "--payload-file":
+            payload_file = _get(rest, "--payload-file", i)
+            i += 2
+        elif k == "--ttl":
+            ttl = int(_get(rest, "--ttl", i))
+            i += 2
+        elif k == "--since-seq":
+            since_seq = int(_get(rest, "--since-seq", i))
+            i += 2
+        elif k.startswith("-"):
+            raise BadArgs(f"未知参数 {k}")
+        else:
+            pos.append(k)
+            i += 1
+
+    if not work:
+        raise BadArgs("缺少 --work <目录>")
+
+    def payload() -> dict[str, Any]:
+        if payload_file:
+            with open(payload_file, encoding="utf-8") as f:
+                return json.load(f)
+        if payload_json:
+            try:
+                return json.loads(payload_json)
+            except json.JSONDecodeError as e:
+                raise BadArgs(f"--payload 不是合法 JSON: {e}") from e
+        return {}
+
+    if act == "init":
+        loop = Loop.init(work, name, {"id": baseline_id or "buy_and_hold", "kind": "买入持有"})
+        _ok(cmd, {"name": loop.state.name, "work": str(loop.work),
+                  "baseline": loop.state.baseline}, as_json)
+        return 0
+
+    loop = Loop.load(work)
+
+    if act == "status":
+        _ok(cmd, loop.resume_info(), as_json)
+        return 0
+    if act == "resume":
+        info = loop.resume_info()
+        _ok(cmd, info, as_json)
+        return 0
+    if act == "journal":
+        entries = loop.journal(since_seq)
+        _ok(cmd, {"since_seq": since_seq, "seq": loop.state.seq, "entries": entries}, as_json)
+        return 0
+    if act == "review":
+        if not action:
+            raise BadArgs("缺少 --action confirm|rewrite|reject")
+        rv = loop.respond(action, note=note)
+        _ok(cmd, {"id": rv.id, "point": rv.point, "status": rv.status,
+                  "action": (rv.response or {}).get("action"), "note": note}, as_json)
+        return 0
+    if act == "step":
+        if not pos:
+            raise BadArgs(f"step 缺少步名（顺序：{' → '.join(STEPS)}）")
+        step_name = pos[0]
+        pl = payload()
+        # —— backtest 步自动管线（payload 带 strategy+bars 时）——
+        out = loop.step(step_name, pl, ttl_minutes=ttl)
+        _ok(cmd, out, as_json)
+        return 0
+
+    raise BadArgs(f"未知 loop 子命令 {act}")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
