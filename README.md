@@ -24,6 +24,7 @@ A 股分钟级行情数据库（Parquet 落地 + DuckDB 查询入口）。**现�
 | `minute_v2.duckdb` | `minute_1_adj`（后复权）＋ `minute_5/15/30_adj`、`day_adj` 物化表；视图 `minute_60_adj`（60min）、`week_adj`（周K）、`raw_1min`、`raw_adj_factor`；`import_log` 记账；`stock_universe` / `factor_gap` 元数据表 | 151.1 GB，至 9/18 |
 | `indicators.duckdb` | `ind_day` / `ind_30min`（15/5/1min 按需）＋ `ind_log`；指标 MACD(12,26,9)/KDJ(9,3,3)/RSI(6,12,24)/ATR(14) | 17.9 GB，至 9/18 |
 | `financial.duckdb` | `tsh_*` tushare 九表冻结基线（~311 万行，止 2026-09-19）；`src_gpcw` 通达信期文件 120 期原始层；`dic_gpcw_item` 字典；`v_gpcw_core` 核心视图；`ind_calc` 39 个自产指标；`ann_*` 公告事件；`ann_pdf_files` PDF 索引 | 1.6 GB |
+| `pools.duckdb` | 股票池独立区块：`pools`（池元数据 kind=static/rule + provenance）/ `pool_members`（**区间制成员** valid_from~valid_to）/ `pool_log`（变更留痕）/ 视图 `v_pool_now`；由 `strategy pool` CLI 管理（init/import/create/refresh/add/rm/resolve），策略 `CONFIG.universe = ["pool:<名>"]` 一行引用 | 2026-09-24 新增 |
 | `ann_pdf\` | 公告原文 PDF 滚动归档（按季清理文件，索引永久） | — |
 
 **v2 口径**：

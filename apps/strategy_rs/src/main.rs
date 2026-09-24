@@ -10,6 +10,7 @@
 mod emit;
 mod engine;
 mod input;
+mod pool;
 
 use std::process::ExitCode;
 
@@ -26,6 +27,7 @@ strategy —— A-data 策略层（阶段 3：撮合引擎）
   strategy backtest --bars <bars.parquet> --decisions <decisions.parquet>
                     [--capital N] [--size-fraction F] [--defer-max N] [--limit-tol T]
                     [--fill-mode next_open|close] [--top N] [--json]
+  strategy pool <子命令> [--json]    股票池独立区块（pools.duckdb）—— 详情 strategy pool --help
 
 参数：
   --bars          bar 快照 parquet（列：ts_code,time,open,high,low,close,vol,amount）
@@ -52,6 +54,7 @@ fn main() -> ExitCode {
     };
     match cmd {
         "backtest" => cmd_backtest(&args[1..]),
+        "pool" => pool::cmd_pool(&args[1..]),
         "help" | "--help" | "-h" => {
             println!("{USAGE}");
             ExitCode::SUCCESS
