@@ -112,6 +112,8 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     # 仓位口径（policy 在策略 CONFIG）：params.size_fraction / params.pct_per_position → 引擎
     _sf = (strat.params or {}).get("size_fraction") or (strat.params or {}).get("pct_per_position")
     size_extra = ["--size-fraction", str(float(_sf))] if _sf else []
+    if pl.get("capital"):                    # 同资金对照用（lot 取整粒度受资金规模影响）
+        size_extra += ["--capital", str(float(pl["capital"]))]
 
     # ---------- 单遍路径（无 manage：零回归） ----------
     if strat.manage is None:
@@ -164,13 +166,17 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     final_path = str(out_dir / "decisions_final.parquet")
     prev_sig = None
     converged = False
+    # 管理输入状态（契约 §4 修订）：**首轮用幻想试跑（风控惰性），此后固定为第一轮产物**
+    # —— 即"无风控覆盖的真实路径"参考状态。风控决策由它计算后不再随轮次反馈，
+    # 决策集按构造确定 → 迭代必然收敛（否则"风控→状态→风控"相互反馈会持续震荡）。
+    ref_state: str | None = None
     for i in range(converge):
-        # 锚点固定取幻想试跑（不随轮次漂移）；状态/权益/持仓取当前轮
-        mgr = run_manage(strat, cur_state, bars_path=bars, anchors_dir=str(state_dir))
+        state_in = ref_state if ref_state is not None else cur_state
+        mgr = run_manage(strat, state_in, bars_path=bars, anchors_dir=str(state_dir))
         final = merge(entries_df, mgr)
-        more = (i + 1 < converge)
+        more_first = i == 0 or (i + 1 < converge)
         nxt_state = str(out_dir / f"manage_state_r{i + 1}")
-        run_extra = extra + (["--trial", "--emit-state", nxt_state] if more else [])
+        run_extra = extra + (["--trial", "--emit-state", nxt_state] if more_first else [])
         write_decisions(final, bars, final_path)
         d = _run_exe(exe, bars, final_path, fill_mode, defer_max, run_extra)
         # 剪枝：被拒的 manage 决策（未成交锚点/已被风控先行卖出）是空操作 → 删除后重跑
@@ -185,6 +191,8 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         rounds.append({"round": i + 1, "manage_rejects": mr, "pruned": len(keys),
                        "stable": bool(stable)})
         prev_sig = sig
+        if ref_state is None and more_first:
+            ref_state = nxt_state          # 第一轮产物 = 参考状态（无风控覆盖的真实路径）
         more = (i + 1 < converge) and not stable
         if stable and mr == 0:
             converged = True
