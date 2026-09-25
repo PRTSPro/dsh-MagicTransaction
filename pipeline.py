@@ -160,8 +160,8 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         raise BadArgs(f"strategy 可执行不存在：{exe}（先 build.py build --release）")
 
     keep = {k: v for k, v in pl.items()
-            if k in ("strategy", "bars", "bars_intraday", "out_dir", "fill_mode", "defer_max",
-                     "params_override")}
+            if k in ("strategy", "bars", "ind", "bars_intraday", "out_dir", "fill_mode",
+                     "defer_max", "params_override")}
     # 回测区间过滤（可选）：快照可向前多备预热余量（指标预热），下单窗口用 start/end 界定
     start, end = pl.get("start"), pl.get("end")
 
@@ -193,7 +193,15 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     # ---------- 单遍路径（无 manage：零回归） ----------
     if strat.manage is None:
         dec = str(out_dir / "decisions.parquet")
-        info = run_to_parquet(strat, bars, dec)
+        info = run_to_parquet(strat, bars, dec, ind=pl.get("ind"))
+        if start or end:
+            # 单遍路径决策裁剪（2026-09-25 补齐，对齐两遍 _clip 语义）：信号 SQL 仍可
+            # 全量算（含预热状态演化），窗外决策不进引擎；冷启动语义由策略信号自己声明
+            # （如 pe_gap 的 ev 窗外置 NULL → 起点重置）。裁剪是幂等 no-op 当快照=窗口。
+            import pandas as pd
+            d0 = pd.read_parquet(dec)
+            _clip(d0).to_parquet(dec)
+            info["rows"] = int(len(_clip(d0)))
         d = _run_exe(exe, bars, dec, fill_mode, defer_max, size_extra)
         res = {
             **keep,
@@ -218,7 +226,7 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     t_ty = bars_time_type(pl["bars_intraday"]) if pl.get("bars_intraday") else None
 
     entries = str(out_dir / "entries.parquet")
-    info = run_to_parquet(strat, bars, entries)
+    info = run_to_parquet(strat, bars, entries, ind=pl.get("ind"))
     entries_df = _clip(pd.read_parquet(entries))
     if pl.get("bars_intraday"):
         # 双快照语义：日线信号在 T 收盘确认 → 决策时刻标 **T 日 15:00**（收盘确认时刻），

@@ -78,15 +78,7 @@ class StrategyContext:
         else:
             raise BadArgs(f"bars 须为 DataFrame 或 parquet 路径，得到 {type(bars).__name__}")
 
-        # REQUIRES.fields：数据到位即校验（加载期数据未给，只能在此校验）—— bad_args
-        for fld in self._requires.get("fields") or ():
-            if self._path is not None:
-                if fld not in self._parquet_columns(self._path):
-                    raise BadArgs(f"REQUIRES.fields 声明的列不可用：{fld!r}")
-            elif self._bars is not None and fld not in self._bars.columns:
-                raise BadArgs(f"REQUIRES.fields 声明的列不可用：{fld!r}")
-
-        # ind：可选（路径或 DataFrame）
+        # ind：可选（路径或 DataFrame）—— 先归一化，fields 校验要 union 它的列
         self._ind_src: str | pd.DataFrame | None
         if ind is None:
             self._ind_src = None
@@ -96,6 +88,23 @@ class StrategyContext:
             self._ind_src = ind
         else:
             raise BadArgs(f"ind 须为 DataFrame / parquet 路径 / None，得到 {type(ind).__name__}")
+
+        # REQUIRES.fields：数据到位即校验（加载期数据未给，只能在此校验）—— bad_args
+        # 可用列 = bars ∪ ind（2026-09-25 拆层：衍生列在 ind 快照，与 bars 同名校验放行）
+        avail: set[str] | None = None
+        if self._path is not None:
+            avail = set(self._parquet_columns(self._path))
+        elif self._bars is not None:
+            avail = set(self._bars.columns)
+        if self._ind_src is not None:
+            if isinstance(self._ind_src, str):
+                ind_cols = set(self._parquet_columns(self._ind_src))
+            else:
+                ind_cols = set(self._ind_src.columns)
+            avail = (avail or set()) | ind_cols
+        for fld in self._requires.get("fields") or ():
+            if avail is not None and fld not in avail:
+                raise BadArgs(f"REQUIRES.fields 声明的列不可用：{fld!r}")
 
     # ---------- 列校验（parquet 走 schema，不读数据） ----------
 

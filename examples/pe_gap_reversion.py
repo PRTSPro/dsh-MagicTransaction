@@ -47,17 +47,24 @@ def signals(ctx):
     """滞回状态机信号（全量化 SQL）：
     ev=1 买入事件（diff 底部分位 + TTM 同比>0 + PE 有效）
     ev=0 卖出事件（diff 顶部分位，与增长过滤无关——回归完成即卖）
-    状态 = 最近一次事件（last_value IGNORE NULLS），0→1 边沿 buy、1→0 边沿 sell（runner）。"""
+    状态 = 最近一次事件（last_value IGNORE NULLS），0→1 边沿 buy、1→0 边沿 sell（runner）。
+
+    数据形态（2026-09-25 拆层）：bars = 基础层（行情定格），ind = 衍生层（pe/diff/ttm_yoy，
+    strategy snapshot --fin-sql fin_sql/pe_gap.sql 生成）—— LEFT JOIN 保 bars 全行，
+    衍生层缺行（次新股无 TTM 事件等）= NULL = 信号安全置 0。"""
     p = CONFIG["params"]
     lb = int(p["lookback"])
     lo_q, hi_q = float(p["low_q"]), float(p["high_q"])
     t_start = str(CONFIG["period"][0])          # 下单窗口起点（窗外信号 0，仅作分位预热）
     q = f"""
-    WITH w AS (
+    WITH j AS (
+      SELECT b.ts_code, b.time, i.pe_now, i.pe_lag, i.diff, i.ttm_yoy
+      FROM bars b LEFT JOIN ind i ON i.ts_code = b.ts_code AND i.time = b.time
+    ), w AS (
       SELECT ts_code, time, diff, pe_now, pe_lag, ttm_yoy,
              quantile_cont(diff, {lo_q}) OVER w AS q_lo,
              quantile_cont(diff, {hi_q}) OVER w AS q_hi
-      FROM bars
+      FROM j
       WINDOW w AS (PARTITION BY ts_code ORDER BY time
                    ROWS BETWEEN {lb} PRECEDING AND 1 PRECEDING)
     ), st AS (

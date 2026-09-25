@@ -42,6 +42,14 @@ step backtest 自动管线（payload 带 strategy/bars 时）：
 回测产物（规范正本 apps/strategy/reports.py；产物区 F:\A-data\报告\回测）：
   python -m strategy runs list [策略名] [--root DIR] [--json]
                                 列出运行记录（名称/模式/区间/收益/回撤/夏普/成交）
+
+快照导出（2026-09-25 固化；基础层=行情定格 / 衍生层=fin-sql 插件，两件套成对）：
+  python -m strategy snapshot --pool pool:csi800_mainboard
+                              --start 20220101 --end 20260828 --out base.parquet
+                              [--ind-out ind.parquet --fin-sql f.sql]
+                              [--limit N] [--manifest m.json] [--json]
+  fin-sql 占位符：{codes} / {start} / {end} / {bars}（显式 replace，SQL 内 {} 不受影响）；
+  运行时 ATTACH financial.duckdb AS fin2；内置配方见 apps\strategy\fin_sql\
 """
 
 
@@ -102,6 +110,16 @@ def _print_human(cmd: str, data: dict[str, Any]) -> None:
     elif cmd == "loop review":
         print(f"审阅已回应：#{data.get('id')} 点={data.get('point')} → {data.get('action')}"
               + (f"  备注：{data.get('note')}" if data.get("note") else ""))
+    elif cmd == "snapshot":
+        b = data.get("base") or {}
+        print(f"基础层 {b.get('path')}  {b.get('rows'):,} 行 × {b.get('codes')} 码  "
+              f"sha256={str(b.get('sha256'))[:16]}…")
+        ind = data.get("ind")
+        if ind:
+            print(f"衍生层 {ind.get('path')}  {ind.get('rows'):,} 行 × {ind.get('codes')} 码  "
+                  f"列 {','.join(ind.get('columns') or [])}")
+        print(f"区间 {data.get('period')}  耗时 {data.get('seconds')}s  "
+              f"manifest {data.get('manifest')}")
     elif cmd == "runs list":
         rows = data.get("runs") or []
         print(f"产物区 {data.get('root')}"
@@ -157,6 +175,8 @@ def main(argv: list[str] | None = None) -> int:
             return _loop(argv[1:], cmd, as_json)
         if len(argv) >= 2 and argv[0] == "runs":
             return _runs(argv[1:], cmd, as_json)
+        if argv and argv[0] == "snapshot":
+            return _snapshot(argv[1:], cmd, as_json)
         raise BadArgs(f"未知命令 {argv[0]}（python -m strategy --help）")
     except BadArgs as e:
         return _err(cmd or "strategy", e.code, e.message, as_json, 2)
@@ -164,6 +184,37 @@ def main(argv: list[str] | None = None) -> int:
         return _err(cmd or "strategy", e.code, e.message, as_json, 1)
     except Exception as e:  # noqa: BLE001 —— 兜底对齐退出码 3
         return _err(cmd or "strategy", "error", f"{type(e).__name__}: {e}", as_json, 3)
+
+
+def _snapshot(args: list[str], cmd: str, as_json: bool) -> int:
+    """snapshot 命令组：基础层（行情定格）+ 衍生层（fin-sql 插件）两件套导出。"""
+    opts = {"--pool": "", "--start": "", "--end": "", "--out": "",
+            "--ind-out": "", "--fin-sql": "", "--manifest": ""}
+    limit = 0
+    i = 0
+    while i < len(args):
+        k = args[i]
+        if k in opts:
+            opts[k] = _get(args, k, i)
+            i += 2
+        elif k == "--limit":
+            limit = int(_get(args, "--limit", i))
+            i += 2
+        elif k.startswith("-"):
+            raise BadArgs(f"未知参数 {k}")
+        else:
+            raise BadArgs(f"多余的位置参数 {k!r}")
+    missing = [k for k in ("--pool", "--start", "--end", "--out") if not opts[k]]
+    if missing:
+        raise BadArgs(f"snapshot 缺少参数：{', '.join(missing)}")
+    from .snapshot import run_snapshot
+    data = run_snapshot(
+        spec=[s.strip() for s in opts["--pool"].split(",") if s.strip()],
+        start=opts["--start"], end=opts["--end"], out=opts["--out"],
+        ind_out=opts["--ind-out"] or None, fin_sql=opts["--fin-sql"] or None,
+        limit=limit, manifest_path=opts["--manifest"] or None)
+    _ok(cmd, data, as_json)
+    return 0
 
 
 def _runs(args: list[str], cmd: str, as_json: bool) -> int:
