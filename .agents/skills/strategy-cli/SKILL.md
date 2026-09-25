@@ -28,6 +28,33 @@ whenToUse: "当用户说「跑回测/迭代策略/建股票池/查回测结果/�
    日线快照生成于日更前、日更会更新 adj_factor 末行（除息），两体系差每码常数
    （001287 实测 1.0108、极端码 88.9%），止损线两侧错位（B2 分钟化 M3 实锤）。
    配方见 工作区\B2分钟化_20260925\_m1b_导出5min窗口快照.py。
+7. **重放对拍是参数漏传的唯一可靠探针**（2026-09-25 实锤抓出单遍路径 max_positions
+   漏传）：同一 `decisions_final.parquet` + 同引擎参数重放 `strategy.exe backtest` 必须
+   **逐位复现** perf——不一致 = 管线实际传参与 run.json 声明不符（单/两遍路径参数组装
+   分裂是惯犯，改 pipeline 后必做重放对照）。
+
+## 0.5 新策略从零到回测（2026-09-25 市盈回归轮沉淀）
+
+1. **探数据**：先读 关键路径与数据规格.md「基本面策略字段速查」+ 已知陷阱.md；
+   库根四库（financial / minute_v2 / pools / indicators）SHOW TABLES + information_schema 查列
+2. **打样 oracle**：口径锚点对拍（已知数值逐位对）+ PIT 验证 + 切换方向验证，
+   全过才准导快照（模板：`工作区\市盈回归策略_20260925\_01_口径打样.py`）
+3. **池**：先 `strategy pool list` 看现有池（csi800_mainboard=800∩主板 578 只等）；
+   新规则池 `create` + `refresh`（避日更写入窗口）
+4. **快照**：`strategy snapshot` 两件套（基础层+衍生层）；衍生列写 fin-sql 配方
+   存 `apps\strategy\fin_sql\`（口径正本引用打样脚本）
+5. **策略文件**：`examples\<名>.py`；signals 用 ctx.sql_signal 全量 SQL；衍生列
+   `LEFT JOIN ind`（缺行=NULL=信号 0）；双条件进出场用滞回状态机（见模式库）
+6. **回测**：pipeline 直跑（五件套）或 loop；解读用同窗口径（产物规范「perf 口径提示」）
+7. **收尾**：结论入 `<策略名>\NOTES.md`；对照实验用 params_override；口径变更先打样再互验
+
+信号形态模式库（单列 signal；runner 边沿 0→1=buy、1→0=sell，lag 只向后看）：
+- **单条件入场**：`signal = 条件::INT`（出场交 manage 或到期）
+- **双条件进出场（滞回状态机）**：`ev = CASE 买入条件 THEN 1 WHEN 卖出条件 THEN 0 ELSE NULL END`；
+  `state = coalesce(last_value(ev IGNORE NULLS) OVER (PARTITION BY ts_code ORDER BY time
+  ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), 0)` —— 底部进顶部出，卖出后可重入
+- **事件驱动（财报/公告）**：PIT 列在快照导出时对齐（fin-sql + ASOF），信号只读列不做财务计算；
+  事件生效 = f_ann_date 次一交易日（8 位日期串比较，字节序陷阱见已知陷阱.md）
 
 ## 1. 研发循环（`python -m strategy loop …`，工作目录 `F:\A-data\apps`）
 
@@ -95,6 +122,26 @@ strategy.exe backtest --bars <日线快照> --bars-intraday <5min窗口快照> -
 - 策略一行引用：`CONFIG.universe = ["pool:csi800_real"]`（可混 `csv:<路径>` 与裸 ts_code）；
   解析在快照导出时执行，产出代码集 + 指纹进快照 manifest。
 - 迁移池 provenance：CHESHI `csi*_real` 为 2026-07-14 腾讯市值快照（无时点）。
+
+## 3.5 快照导出（`strategy snapshot`，2026-09-25 固化）
+
+基础层（bars=行情定格）+ 衍生层（ind=fin-sql 插件）两件套；正本 `apps/strategy/snapshot.py`，
+内置配方 `apps/strategy/fin_sql/`（现为 pe_gap）。**取代**工作区一次性导出脚本
+（B2 `_export_b2_snapshot.py` / pe_gap `_02_导出快照.py` 勿再复制骨架）。
+
+```bat
+python -m strategy snapshot --pool pool:csi800_mainboard --start 20220101 --end 20260828
+    --out base.parquet --ind-out ind.parquet --fin-sql apps\strategy\fin_sql\pe_gap.sql
+    [--limit N] [--manifest m.json] [--json]
+```
+
+- 基础层列：`ts_code, time(DATE), d8(8位日串), open, high, low, close(前复权), vol, amount,
+  close_raw(真实价)` —— 前复权化按 B2 正本（÷期末因子），close_raw 供市值/PE 绝对值口径
+- fin-sql 占位符 `{codes}/{start}/{end}/{bars}`（显式 replace，SQL 内 {} 安全）；输出前两列
+  须 `ts_code, time(DATE)`；行数可少于基础层（策略 SQL LEFT JOIN ind，缺行=衍生列 NULL）；
+  运行时 ATTACH `financial.duckdb AS fin2`
+- 分工：口径常变 → 只重写衍生层（小文件）；行情/区间/池变 → 重导基础层；
+  `--out` 已存在即拒绝（快照即版本）；manifest 记 sha256，官方 run 快照长期保留（见产物规范）
 
 ## 4. 新增/修改本域 CLI 时
 
