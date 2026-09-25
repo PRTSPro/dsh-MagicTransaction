@@ -11,7 +11,6 @@ mod journal;
 mod locking;
 mod market;
 mod render;
-mod rules;
 mod session;
 mod timefmt;
 mod tui;

@@ -1,0 +1,13 @@
+[package]
+name = "sim_core"
+version = "0.1.0"
+edition = "2024"
+
+# A-data 口径层（策略层阶段 1 抽取，2026-09-24）：交易约束 / 组合会计 / 绩效，
+# sim_train_rs（训练器）与 strategy_rs（策略层，后续）共用同一份实现 —— 防止口径分裂。
+# 契约：工作区/策略层设计_20260923/策略层设计方案_20260923.md
+# 铁律：不得新增 sim_train_rs / md_tools 之外的依赖（新依赖可能触发 DuckDB C++ 冷编 30 分钟）；
+# 若需要 duckdb，features 必须与 md_tools 完全一致（bundled, parquet）才能复用共享缓存。
+
+[dependencies]
+serde_json = "1"

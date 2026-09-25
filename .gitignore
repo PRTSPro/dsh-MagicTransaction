@@ -6,6 +6,7 @@
 *.gz
 parquet_v2/
 parquet_v2_test/
+报告/
 
 # ---- 大体积产物目录 ----
 .venv/
@@ -49,6 +50,11 @@ apps/sim_train_rs/tests/fixtures/work/
 
 # ---- 过程性 Python（模拟交易过渡实现，最终重构为 Rust）：独立本地仓管理，不入远端 ----
 apps/sim_train/
+# ---- 策略层 Python 运行器（阶段 2 打样，Rust 转正走阶段 3；方案 工作区/策略层设计_20260923）----
+apps/strategy/
 
 # 全测里 curve 的 next_seq 会推进 data/ 的 seq（journal 只读拦不住 seq 文件）——零消费，untrack 止脏
 apps/sim_train_rs/tests/fixtures/data/journal.jsonl.seq
+
+# ZCode 会话工具目录（plans 等，过程文件）
+.zcode/

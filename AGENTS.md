@@ -22,6 +22,7 @@
 | 已知陷阱全集（动手前命中场景先查） | .agents/docs/已知陷阱.md |
 | 工作区目录 / 命名 / 存放边界细则 | .agents/docs/文件与工作区约定.md |
 | sim_train 迁移进度 / 契约映射（Python→Rust） | .agents/docs/sim_train迁Rust契约映射.md |
+| 回测产物规范（策略层，参照 CHESHI 规则） | .agents/docs/回测产物规范.md |
 | 技能库（`/mtw` 控制台、免费数据源手册） | .agents/skills/<名字>/SKILL.md |
 
 ## 定位
@@ -86,7 +87,9 @@ A 股分钟级行情库：**后复权 1min（35.3 亿行 × 4304 交易日）、
 3. **临时探查**：工作区任务目录内的 `_` 前缀脚本，一次性，可整体清理
 4. **应用**（2026-09-21 用户决策新增）：`apps\` 下的交互式工具——交易模拟训练
    `apps\sim_train\`（CLI + Python 库）；只读业务库/指标库，重计算走 DuckDB SQL，
-   用户数据在各自 `data\`（不入 git）；2026-09-23 起 apps/sim_train 为独立本地仓、永不入远端 —— 见 Git 边界节
+   用户数据在各自 `data\`（不入 git）；2026-09-23 起 apps/sim_train 为独立本地仓、永不入远端 —— 见 Git 边界节。
+   2026-09-24 新增**策略层 Python 运行器** `apps\strategy\`（loader/ctx/runner + manage 两遍管线 +
+   回测产物 reports + 股票池 universe；独立本地仓永不推送；Rust 侧 = `apps\strategy_rs`）
 
 - 禁止把 Python 计算逻辑固化为新正式资产：`scripts\` 下**不再新增** Python 正式计算脚本
 - 存量例外：`派生频率落地.py` 等 SQL 编排脚本维持运行，**需要实质修改时优先迁移为 md_tools 子命令**
@@ -109,7 +112,12 @@ A 股分钟级行情库：**后复权 1min（35.3 亿行 × 4304 交易日）、
   lint 门 clippy --release + 格式门 fmt -- --check → 交付环 build --release（增量 6.6 秒 / no-op 0.6 秒）
 - **dev profile 全面禁用**：碰 dev = DuckDB C++ 冷编 10~30 分钟 + 7.4 GB —— build.py 硬性拦截
   （强制注入 --release、拒绝 --profile dev、拒绝 cargo clean、锁死 CARGO_TARGET_DIR）
-- Cargo workspace：库根 Cargo.toml（成员 scripts/md_tools + apps/sim_train_rs 两个已落地成员），Cargo.lock 权威在库根
+- Cargo workspace：库根 Cargo.toml（成员 scripts/md_tools + apps/sim_train_rs + crates/sim_core +
+  apps/strategy_rs **四个已落地成员**），Cargo.lock 权威在库根；
+  `sim_core` = **策略层口径层**（2026-09-24 抽自 sim_train_rs：rules 停牌·涨跌停 / portfolio 组合会计·费用·T+1 批次账本 / perf 回撤 / fmt 舍入·千分位），
+  供 sim_train_rs 与 strategy_rs 共用，**防口径分裂**（设计见 工作区/策略层设计_20260923/策略层设计方案_20260923.md）；
+  `apps/strategy_rs` = 策略层 Rust 侧（撮合引擎 binary `strategy` + 股票池 CLI `strategy pool`，2026-09-24 落地；
+  策略文件在 `apps\strategy\examples\`，回测产物区 `报告\回测\` 见 .agents/docs/回测产物规范.md）
 - sim_train_rs 已接管 `serve` / `watch` / `tui`（**`/mtw` 控制台 2026-09-23 起走 Rust 二进制**；契约互验 = 25 项测试 + 27 例 HTTP golden）
 - 冷编触发清单（动前先告知用户）：新增/升级依赖、改 features、升级 rustc、删 target/release —— 均 30 分钟级
 
@@ -120,7 +128,7 @@ A 股分钟级行情库：**后复权 1min（35.3 亿行 × 4304 交易日）、
 | 类别 | 归属 | 做法 |
 |:--|:--|:--|
 | 数据层拉取/质检/元数据脚本、Rust 引擎、文档与技能 | **资产 → 入远端** | 正常 track 于主仓（`scripts/`、`docs/`、`.agents/` 等） |
-| 过程性/过渡性 Python（如 `apps/sim_train` 模拟交易，最终整体重构 Rust） | **不入远端** | 独立本地仓管理 + 主仓 ignore，永不推送 |
+| 过程性/过渡性 Python（如 `apps/sim_train` 模拟交易、`apps/strategy` 策略层运行器，最终整体重构 Rust） | **不入远端** | 独立本地仓管理 + 主仓 ignore，永不推送 |
 | 会话数据 / 令牌 / 工作区过程文件 | 不入远端 | 既有 ignore（`工作区/`、`*web_token*`、`apps/sim_train/` 等） |
 
 - **主仓（推 origin）永远零 `apps/sim_train`**：2026-09-23 已树上剥离（`git rm -r --cached` + ignore，
@@ -159,3 +167,7 @@ A 股分钟级行情库：**后复权 1min（35.3 亿行 × 4304 交易日）、
   查询 duckdb 一律 read_only=True（硬约束 1）
 - **业务库读写互斥双向**：常驻只读连接会挡住 build-biz/build-ind 写入方（Rust serve 已不持有，Python 版仍会）；
   日更写入窗口前先确认无持有者，被锁不杀进程、记未入库待自愈（硬约束 4）
+- **Rust duckdb 里 `current_date`/时区函数触发 icu 联网 autoload → 本机坏代理下无限挂死**（2026-09-24 踩过）
+  → 连接先 `SET autoinstall/autoload_known_extensions = false`（pool.rs `harden()`），日期用 `CAST(now() AS DATE)`
+- **管道 `| tail` 会吞四环退出码**：`build.py fmt -- --check | tail` 恒 rc=0，格式门形同虚设
+  （2026-09-24 review 抓到 fmt 门破防）→ 每环单独跑并看退出码，或用 `PIPESTATUS`

@@ -1,0 +1,285 @@
+//! 数据访问 —— bar 快照与决策序列的**按需读取**（方案 §4.4 快照模式 + 稀疏事件）。
+//!
+//! 关键取舍：**不把 bar 全量装进内存**。1min 全市场 35.3 亿行 × 8 列根本放不下，
+//! 但撮合是稀疏的（只有决策事件处要 bar）→ 按 (code, time) 现查。
+//! 权益曲线用一条 SQL 批量算（trades 少 → asof 到 bars 走窗口函数），同样零全量装载。
+//!
+//! 涨跌停的 prev_close 口径对齐 sim_train：**始终用同标的前一交易日的日线收盘**
+//! （sim_train 的 market.prev_close 恒查 day_adj；此处从快照按日聚合推导，等价）。
+use std::collections::HashMap;
+
+use duckdb::Connection;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bar {
+    pub time: String, // ISO（date 或 timestamp 字符串）
+    pub open: f64,
+    pub high: f64,
+    pub low: f64,
+    pub close: f64,
+    pub vol: Option<f64>, // NULL/0 = 停牌（对齐 rules）
+    pub date: String,     // time[..10]：交易日（T+1 校验用）
+}
+
+#[derive(Debug, Clone)]
+pub struct Decision {
+    pub ts_code: String,
+    pub time: String,
+    pub action: String, // "buy" | "sell"（hold 已被过滤）
+    /// 显式股数（契约 v2，manage 用）；缺列或 NULL = 旧语义
+    pub qty: Option<i64>,
+    /// 比例（契约 v2 修订：部分卖出/缩仓相对**真实持仓**；0<frac<=1）；与 qty 二选一（qty 优先）
+    pub frac: Option<f64>,
+}
+
+pub struct Store {
+    con: Connection,
+    /// 每标的 [(date, 该日最后一根收盘)]（按日升序）→ prev_close 二分（涨跌停判定）
+    day_close: HashMap<String, Vec<(String, f64)>>,
+    codes: Vec<String>,
+    /// decisions 快照列存在性（旧决策文件无 qty/frac 列 → 全空，逐字节兼容）
+    dec_has_qty: bool,
+    dec_has_frac: bool,
+}
+
+impl Store {
+    /// 打开 bar 快照与决策快照（parquet），并在内存连接上建视图。
+    pub fn open(bars_path: &str, decisions_path: &str) -> Result<Store, String> {
+        let con =
+            Connection::open(":memory:").map_err(|e| format!("bad_args: 打开内存库失败: {e}"))?;
+        con.execute(
+            &format!(
+                "CREATE VIEW bars AS SELECT * FROM read_parquet('{}')",
+                bars_path.replace('\'', "''")
+            ),
+            [],
+        )
+        .map_err(|e| format!("bad_args: 打开 bars 快照失败 {bars_path}: {e}"))?;
+        con.execute(
+            &format!(
+                "CREATE VIEW decisions AS SELECT * FROM read_parquet('{}')",
+                decisions_path.replace('\'', "''")
+            ),
+            [],
+        )
+        .map_err(|e| format!("bad_args: 打开 decisions 快照失败 {decisions_path}: {e}"))?;
+
+        // 列校验（防错格式晚发现）；DESCRIBE 不接受预处理参数 → view 名是内部常量，format! 拼接
+        let mut dec_has_qty = false;
+        let mut dec_has_frac = false;
+        for (view, req) in [
+            ("bars", "ts_code,time,open,high,low,close,vol,amount"),
+            ("decisions", "ts_code,time,action"),
+        ] {
+            let n: String = con
+                .query_row(
+                    &format!("SELECT group_concat(column_name) FROM (DESCRIBE {view})"),
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| format!("bad_args: 读取 {view} schema 失败: {e}"))?;
+            for c in req.split(',') {
+                if !n.split(',').any(|x| x == c) {
+                    return Err(format!("bad_args: {view} 缺少列 {c}（现有: {n}）"));
+                }
+            }
+            if view == "decisions" {
+                dec_has_qty = n.split(',').any(|x| x == "qty");
+                dec_has_frac = n.split(',').any(|x| x == "frac");
+            }
+        }
+
+        // time 类型：bars 与 decisions 必须一致（否则 "决策日 00:00" CAST 会让
+        // 当天 bar 被误选中 —— 破坏 T+1「决策收盘后、下一根成交」语义）
+        let ty_of = |view: &str| -> Result<String, String> {
+            con.query_row(
+                // DuckDB DESCRIBE 的类型列叫 column_type（不是 information_schema 的 data_type）
+                &format!("SELECT column_type FROM (DESCRIBE {view}) WHERE column_name = 'time'"),
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .map_err(|e| format!("bad_args: 读取 {view}.time 类型失败: {e}"))
+        };
+        let time_ty = ty_of("bars")?;
+        let dec_ty = ty_of("decisions")?;
+        if time_ty != dec_ty {
+            return Err(format!(
+                "bad_args: time 类型不一致 — bars={time_ty}, decisions={dec_ty}（导出快照时请统一 CAST）"
+            ));
+        }
+
+        // 决策涉及的标的 + 每日收盘（用于 prev_close）
+        let codes: Vec<String> = {
+            let mut st = con
+                .prepare("SELECT DISTINCT ts_code FROM decisions ORDER BY ts_code")
+                .map_err(|e| format!("bad_args: 读决策标的失败: {e}"))?;
+            let it = st
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| format!("bad_args: 读决策标的失败: {e}"))?;
+            it.filter_map(|r| r.ok()).collect()
+        };
+        if codes.is_empty() {
+            return Err("rejected: 决策序列里没有 buy/sell 事件（先跑策略运行器）".into());
+        }
+
+        let mut day_close: HashMap<String, Vec<(String, f64)>> = HashMap::new();
+        {
+            let mut st = con
+                .prepare(
+                    "SELECT ts_code, CAST(time AS VARCHAR) t, close FROM bars \
+                     WHERE ts_code IN (SELECT DISTINCT ts_code FROM decisions) \
+                     ORDER BY ts_code, t",
+                )
+                .map_err(|e| format!("bad_args: 聚合日收盘失败: {e}"))?;
+            let rows = st
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, f64>(2)?,
+                    ))
+                })
+                .map_err(|e| format!("bad_args: 聚合日收盘失败: {e}"))?;
+            for row in rows.flatten() {
+                let (code, t, close) = row;
+                if t.len() >= 10 {
+                    // 同日取最后一根（查询按 time 升序；同键覆盖即"最后一根"）
+                    let v = day_close.entry(code).or_default();
+                    let d = t[..10].to_string();
+                    if v.last().is_some_and(|(ld, _)| *ld == d) {
+                        v.last_mut().unwrap().1 = close;
+                    } else {
+                        v.push((d, close));
+                    }
+                }
+            }
+            for v in day_close.values_mut() {
+                v.sort_by(|a, b| a.0.cmp(&b.0)); // 防御：确保按日升序（二分前提）
+            }
+        }
+
+        Ok(Store {
+            con,
+            day_close,
+            codes,
+            dec_has_qty,
+            dec_has_frac,
+        })
+    }
+
+    pub fn codes(&self) -> &[String] {
+        &self.codes
+    }
+
+    /// 决策（非 hold），按 (time, ts_code, action DESC=卖先于买) 升序 —— 全局时序
+    ///（原生 time 排序，与候选批量查询同键；同刻卖先买后 = 契约 v2 时序规则）
+    pub fn decisions(&self) -> Result<Vec<Decision>, String> {
+        let qty_expr = if self.dec_has_qty {
+            "qty"
+        } else {
+            "NULL::BIGINT AS qty"
+        };
+        let frac_expr = if self.dec_has_frac {
+            "frac"
+        } else {
+            "NULL::DOUBLE AS frac"
+        };
+        let mut st = self
+            .con
+            .prepare(&format!(
+                "SELECT ts_code, CAST(time AS VARCHAR), action, {qty_expr}, {frac_expr} FROM decisions \
+                 WHERE action IN ('buy','sell') ORDER BY time, ts_code, action DESC"
+            ))
+            .map_err(|e| format!("bad_args: 读决策失败: {e}"))?;
+        let rows = st
+            .query_map([], |r| {
+                Ok(Decision {
+                    ts_code: r.get(0)?,
+                    time: r.get(1)?,
+                    action: r.get(2)?,
+                    qty: r.get(3)?,
+                    frac: r.get(4)?,
+                })
+            })
+            .map_err(|e| format!("bad_args: 读决策失败: {e}"))?;
+        Ok(rows.flatten().collect())
+    }
+
+    /// **一次载入**决策涉及标的的全部 bar 到内存（替换 range-join 批量方案：
+    /// join + QUALIFY 的中间结果在 1min 上会爆炸到 GB 级 —— 实测 9.5 GB）。
+    /// 内存查找（partition_point 二分）反而快且可预测。
+    /// 超过 `limit_rows` 明确拒绝：分块/流式撮合属二期（方案 §7 验收③的"分块"路径）。
+    pub fn load_bars_inmem(&self, limit_rows: u64) -> Result<HashMap<String, Vec<Bar>>, String> {
+        let n: i64 = self.con.query_row(
+            "SELECT count(*) FROM bars WHERE ts_code IN (SELECT DISTINCT ts_code FROM decisions)",
+            [],
+            |r| r.get(0),
+        ).map_err(|e| format!("bad_args: 统计 bar 行数失败: {e}"))?;
+        if (n as u64) > limit_rows {
+            return Err(format!(
+                "rejected: 决策涉及 {n} 行 bar 超过内存上限 {limit_rows}（分块撮合属二期；可先缩小区间/池或用更高频率）"
+            ));
+        }
+        let mut st = self
+            .con
+            .prepare(
+                "SELECT ts_code, CAST(time AS VARCHAR), open, high, low, close, vol \
+                 FROM bars WHERE ts_code IN (SELECT DISTINCT ts_code FROM decisions) \
+                 ORDER BY ts_code, time",
+            )
+            .map_err(|e| format!("bad_args: 载入 bar 失败: {e}"))?;
+        let rows = st
+            .query_map([], |r| {
+                let time: String = r.get(1)?;
+                Ok((
+                    r.get::<_, String>(0)?,
+                    Bar {
+                        date: time[..10.min(time.len())].to_string(),
+                        time,
+                        open: r.get(2)?,
+                        high: r.get(3)?,
+                        low: r.get(4)?,
+                        close: r.get(5)?,
+                        vol: r.get(6)?,
+                    },
+                ))
+            })
+            .map_err(|e| format!("bad_args: 载入 bar 失败: {e}"))?;
+        let mut out: HashMap<String, Vec<Bar>> = HashMap::new();
+        for (code, bar) in rows.flatten() {
+            out.entry(code).or_default().push(bar);
+        }
+        Ok(out)
+    }
+
+    /// 成交 bar 当日的前一交易日收盘（涨跌停判定基准；口径对齐 sim_train prev_close）。
+    /// 每标的分桶 + 二分 —— 决策多（如试跑 800 笔）× 全表线性扫描曾是 500s 级热点（2026-09-24 实测）。
+    pub fn prev_day_close(&self, code: &str, date: &str) -> Option<f64> {
+        let v = self.day_close.get(code)?;
+        let i = v.partition_point(|(d, _)| d.as_str() < date);
+        if i == 0 { None } else { Some(v[i - 1].1) }
+    }
+
+    /// 权益曲线横轴：bars 覆盖的全部交易日（升序；日级采样 —— 1min 全量的逐 bar 曲线不现实，方案 §7）
+    pub fn trading_days(&self) -> Result<Vec<String>, String> {
+        let mut st = self
+            .con
+            .prepare("SELECT DISTINCT substr(CAST(time AS VARCHAR),1,10) d FROM bars ORDER BY d")
+            .map_err(|e| format!("bad_args: 读交易日失败: {e}"))?;
+        let rows = st
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("bad_args: 读交易日失败: {e}"))?;
+        Ok(rows.flatten().collect())
+    }
+
+    /// 指定标的某交易日的收盘（涨跌停判定基准 = 前一交易日收盘；此处取当日用于权益）
+    pub fn day_close_of(&self, code: &str, date: &str) -> Option<f64> {
+        let v = self.day_close.get(code)?;
+        let i = v.partition_point(|(d, _)| d.as_str() < date);
+        if i < v.len() && v[i].0 == date {
+            Some(v[i].1)
+        } else {
+            None
+        }
+    }
+}

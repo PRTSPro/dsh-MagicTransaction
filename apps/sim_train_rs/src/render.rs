@@ -210,33 +210,8 @@ pub fn auto_width(_fallback: usize, reserve: usize, low: usize, high: usize) -> 
     v.min(high).max(low)
 }
 
-/// 千分位定点格式（对齐 Python f"{v:,.2f}" —— Rust 格式化无内置千分位）
-pub fn group_fixed(v: f64, decimals: usize) -> String {
-    let s = format!("{v:.decimals$}");
-    let (sign, body) = match s.strip_prefix('-') {
-        Some(r) => ("-", r),
-        None => ("", s.as_str()),
-    };
-    let (ip, fp) = match body.split_once('.') {
-        Some((a, b)) => (a, Some(b)),
-        None => (body, None),
-    };
-    let mut grouped = String::new();
-    let n = ip.len();
-    for (i, c) in ip.chars().enumerate() {
-        if i > 0 && (n - i) % 3 == 0 {
-            grouped.push(',');
-        }
-        grouped.push(c);
-    }
-    let mut out = String::from(sign);
-    out.push_str(&grouped);
-    if let Some(f) = fp {
-        out.push('.');
-        out.push_str(f);
-    }
-    out
-}
+/// 千分位定点格式（口径归 sim_core，见 crate::fmt）
+pub use sim_core::fmt::group_fixed;
 
 pub fn fmt_int(v: Option<i64>) -> String {
     match v {

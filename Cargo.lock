@@ -1064,11 +1064,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
+name = "sim_core"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "sim_train_rs"
 version = "0.1.0"
 dependencies = [
  "duckdb",
  "serde_json",
+ "sim_core",
 ]
 
 [[package]]
@@ -1088,6 +1096,15 @@ name = "smallvec"
 version = "1.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba467056f1b547ed52077911161fc86985becbc60e8e1857c8a144dab0def891"
+
+[[package]]
+name = "strategy_rs"
+version = "0.1.0"
+dependencies = [
+ "duckdb",
+ "serde_json",
+ "sim_core",
+]
 
 [[package]]
 name = "strum"

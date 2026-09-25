@@ -11,7 +11,7 @@ use crate::render::{Palette, auto_width, color_enabled, group_fixed};
 use crate::views;
 use crate::{Fail, journal, market, session};
 
-pub const HELP: &str = "命令：\n  n [k]      推进 k 根 K 线（默认 1）\n  b <股数>    买入（整手，100 股起）\n  ba <金额>   按金额买入（自动整手）\n  s <股数>    卖出（T+1：当日买入次日可卖）\n  f          结算并锁定本尝试\n  r          同行情重练（尝试 +1，解锁）\n  rep        尝试对比报表\n  st         重印状态面板\n  bars [k]   只看最近 k 根 K 线（表格，看精确数值）\n  k [k]      最近 k 根 K 线蜡烛图（默认 15 根）\n  cv <代码>  净值曲线对比（逗号分隔多只，如 cv 601138.SH,601398.SH [频率] [起日]）\n  ?          帮助\n  q          退出";
+pub const HELP: &str = "命令：\n  n [k]      推进 k 根 K 线（默认 1）\n  b <股数>    买入（整手，100 股起）\n  ba <金额>   按金额买入（自动整手）\n  s <股数>    卖出（T+1：当日买入次日可卖）\n  f          结算并锁定本尝试\n  r          同行情重练（尝试 +1，解锁）\n  rep        尝试对比报表\n  st         重印状态面板\n  bars [k]   只看最近 k 根 K 线（表格，看精确数值）\n  k [k]      最近 k 根 K 线蜡烛图（默认 15 根）\n  cv <代码>  净值曲线对比（逗号分隔多只，如 cv 601138.SH,601398.SH [频率] [起日] [止日]）\n  ?          帮助\n  q          退出";
 
 /// SimError 的 str(e) = 消息本体 —— 剥 Engine/journal 的错误前缀
 fn clean_err(e: String) -> String {
@@ -250,7 +250,9 @@ fn cv_cmd(
         return Err(format!("风格可选：{}", views::CURVE_STYLES.join(" / ")));
     }
     if pos.is_empty() {
-        return Err("cv 需要代码：cv 601138.SH,601398.SH [频率] [起日] [--stack]".to_string());
+        return Err(
+            "cv 需要代码：cv 601138.SH,601398.SH [频率] [起日] [止日] [--stack]".to_string(),
+        );
     }
     let freq = if pos.len() > 1 {
         pos[1].to_lowercase()
@@ -262,9 +264,10 @@ fn cv_cmd(
         return Err(format!("频率无效：{freq}（可选 {}）", keys.join("/")));
     }
     let start = pos.get(2).copied().unwrap_or("");
+    let end = pos.get(3).copied().unwrap_or("");
     let parsed = crate::curve::parse_codes(pos[0]);
     let (series, meta) =
-        crate::curve::build_series(&parsed, &freq, start, "", 5, mkt).map_err(clean_err)?;
+        crate::curve::build_series(&parsed, &freq, start, end, 5, mkt).map_err(clean_err)?;
     let range = meta
         .get("range")
         .and_then(Value::as_array)
