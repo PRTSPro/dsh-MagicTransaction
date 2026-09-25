@@ -78,7 +78,9 @@ strategy.exe backtest --bars <日线快照> --bars-intraday <5min窗口快照> -
 - B2 实测结论：**止损分钟化（5min low touch 即时卖）负优化**（+125.7%→+76.9%，早盘假止损）；
   **止盈分钟化（12% 盘中 touch 锁盈）风险调整正优化**（夏普 1.74→1.80、回撤 -12.9%→-11.2%、
   收益 -18pp）；入场"收盘买 vs 开盘买"空间 +10pp（B2 强势股次日开盘溢价）
-- 策略样例 `apps\strategy\examples\`（B2 = `b2_managed.py`）；官方 run 复现实录见产物规范.md。
+- 策略样例 `apps\strategy\examples\`（B2 = `b2_managed.py`；市盈错位回归 = `pe_gap_reversion.py`，
+  2026-09-25：财务衍生列在快照导出时 PIT 对齐（ASOF 公告日次一交易日生效）+ 分位滞回状态机信号，
+  run 20260925_210445 +86.6%/夏普1.45）；官方 run 复现实录见产物规范.md。
 
 ## 3. 股票池（`strategy pool …`，pools.duckdb）
 
