@@ -55,3 +55,6 @@ apps/strategy/
 
 # 全测里 curve 的 next_seq 会推进 data/ 的 seq（journal 只读拦不住 seq 文件）——零消费，untrack 止脏
 apps/sim_train_rs/tests/fixtures/data/journal.jsonl.seq
+
+# ZCode 会话工具目录（plans 等，过程文件）
+.zcode/
