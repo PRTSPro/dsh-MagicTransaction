@@ -186,6 +186,9 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         size_extra += ["--sell-fill", str(pl["sell_fill"])]
     if pl.get("bars_intraday"):              # 双快照模式（分钟撮合）：成交 bar 查找走分钟快照
         size_extra += ["--bars-intraday", str(pl["bars_intraday"])]
+    _mp = int((strat.params or {}).get("max_positions") or pl.get("max_positions") or 0)
+    if _mp:                                  # 单/两遍路径都必须带上（2026-09-25 修复：单遍漏传
+        size_extra += ["--max-positions", str(_mp)]   #   致仓位上限静默失效，重放同决策集结果不一致）
 
     # ---------- 单遍路径（无 manage：零回归） ----------
     if strat.manage is None:
