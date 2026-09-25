@@ -208,8 +208,17 @@ def save_state(st):
     os.replace(tmp, STATE)
 
 
-def main():
+def main() -> int:
     import duckdb
+    as_json = "--json" in sys.argv
+
+    def emit(ok, data=None, code="", msg=""):
+        if not as_json:
+            return
+        env = {"schema": 1, "ok": ok, "command": "财务公告流"}
+        env["data" if ok else "error"] = data if ok else {"code": code, "message": msg}
+        print(json.dumps(env, default=str), flush=True)
+
     con = duckdb.connect(FDB)
     for t, ddl in TABLE_DDL.items():
         con.execute(f"CREATE TABLE IF NOT EXISTS {t} {ddl}")
@@ -225,7 +234,13 @@ def main():
     we = we or time.strftime("%Y%m%d")
     log(f"公告流窗口 {ws}~{we}" + ("(验证模式,对照基线)" if verify else ""))
 
-    counts = run_window(con, ws, we, verify)
+    try:
+        counts = run_window(con, ws, we, verify)
+    except Exception as e:
+        log(f"公告流失败: {str(e)[:120]}")
+        emit(False, code="fetch_fail", msg=f"窗口 {ws}~{we} 拉取失败: {str(e)[:200]}")
+        con.close()
+        return 1
 
     if not verify:                     # 验证模式不推进状态,避免污染日更窗口
         st = load_state()
@@ -239,7 +254,9 @@ def main():
         log(f"{t} 现状 {n:,} 行")
     con.close()
     log("公告流完成")
+    emit(True, {"window": [ws, we], "events": counts, "verify": verify})
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

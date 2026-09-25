@@ -12,7 +12,7 @@ T3 · 落地_复权因子
     python 复权因子落地.py --日期 20260918 # 按日增量:1 请求拉全市场当日
                                            # ⚠ 参数名是 --日期,传 --date 会误触全量
 """
-import os, sys, time, random, threading
+import os, sys, time, json, random, threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 import pandas as pd
@@ -70,6 +70,15 @@ def log(msg):
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
+def emit_json(as_json, ok, data=None, code="", msg=""):
+    """机器接口:--json 时末尾输出 envelope schema=1(参数名零改动,只加不改)"""
+    if not as_json:
+        return
+    env = {"schema": 1, "ok": ok, "command": "复权因子落地"}
+    env["data" if ok else "error"] = data if ok else {"code": code, "message": msg}
+    print(json.dumps(env, default=str), flush=True)
+
+
 def get_pro():
     if not hasattr(_tls, "pro"):
         import tushare as ts
@@ -104,7 +113,8 @@ def fetch_one(code, retry=RETRY):
 
 
 def main_by_date(dates):
-    """增量模式:按交易日拉全市场因子(每日 1 个请求),合并进当年文件"""
+    """增量模式:按交易日拉全市场因子(每日 1 个请求),合并进当年文件;返回 (成功日, 空日)"""
+    ok_days, empty_days = [], []
     for date in dates:
         date = date.strip()
         if not date:
@@ -115,6 +125,7 @@ def main_by_date(dates):
         df = get_pro().adj_factor(trade_date=date)
         if df is None or df.empty:
             log(f"  {date}: 无数据(非交易日或未发布)")
+            empty_days.append(date)
             continue
         g = df.copy()
         if f.exists():
@@ -122,14 +133,20 @@ def main_by_date(dates):
             g = pd.concat([old, g], ignore_index=True).drop_duplicates(
                 subset=["ts_code", "trade_date"])
         atomic_parquet(g.sort_values(["ts_code", "trade_date"]), f)
+        ok_days.append(date)
         log(f"  {date}: 合并后 {len(g):,} 行 → {f.name}")
     log("BY-DATE DONE ✓")
+    return ok_days, empty_days
 
 
-def main(limit=0, patch=False, by_date=""):
+def main(limit=0, patch=False, by_date="", as_json=False):
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     if by_date:
-        return main_by_date(by_date.split(","))
+        ok_days, empty_days = main_by_date(by_date.split(","))
+        emit_json(as_json, bool(ok_days), {
+            "mode": "by_date", "ok_days": ok_days, "empty_days": empty_days,
+        }, code="no_data", msg=f"全部 {len(empty_days)} 日无数据(非交易日或未发布)")
+        return 0 if ok_days else 1
     codes = sorted({
         f.stem.replace("_", ".")
         for f in (ROOT / "parquet" / "1min").glob("?????????.parquet")
@@ -163,7 +180,8 @@ def main(limit=0, patch=False, by_date=""):
 
     if not frames:
         log("！未取到任何因子数据,终止")
-        sys.exit(1)
+        emit_json(as_json, False, code="no_data", msg="未取到任何因子数据,终止")
+        return 1
     all_df = pd.concat(frames, ignore_index=True)
     all_df["year"] = all_df["trade_date"].astype(str).str[:4]
     log(f"拉取完成 {len(all_df):,} 行 / 失败 {len(fails)} 只 / 耗时 {time.time()-t0:.0f}s")
@@ -180,14 +198,21 @@ def main(limit=0, patch=False, by_date=""):
         atomic_parquet(g.sort_values(["ts_code", "trade_date"]), f)
         log(f"  {y}.parquet  {len(g):,} 行  {f.stat().st_size/1024**2:.1f} MB")
     log("T3 DONE ✓")
+    emit_json(as_json, not fails, {
+        "mode": "full", "rows": len(all_df), "codes": len(codes),
+        "failed_codes": len(fails), "elapsed_s": round(time.time() - t0),
+    }, code="partial_fail",
+        msg=f"{len(fails)} 只拉取失败(前 10: {fails[:10]})")
+    return 1 if fails else 0
 
 
 if __name__ == "__main__":
     limit = 0
     patch = "--补漏" in sys.argv
+    as_json = "--json" in sys.argv
     by_date = ""
     if "--日期" in sys.argv:
         by_date = sys.argv[sys.argv.index("--日期") + 1]
     if "--limit" in sys.argv:
         limit = int(sys.argv[sys.argv.index("--limit") + 1])
-    main(limit, patch, by_date)
+    sys.exit(main(limit, patch, by_date, as_json))

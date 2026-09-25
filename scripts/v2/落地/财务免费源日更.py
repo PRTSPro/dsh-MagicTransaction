@@ -16,7 +16,7 @@
     python 财务免费源日更.py --重建视图 # 按 dic_gpcw_item 重建 v_gpcw_core
     python 财务免费源日更.py --期 20260630,20260331   # 强制重导指定期
 """
-import os, sys, time
+import os, sys, time, json
 
 for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]:
     os.environ.pop(k, None)
@@ -123,15 +123,24 @@ def rebuild_core_view(con):
     log(f"v_gpcw_core 重建:{len(rows)} 个已验证科目")
 
 
-def main():
+def main() -> int:
     import duckdb
     con = duckdb.connect(FDB)
-    from mootdx.affair import Affair
+
+    def emit(ok, data=None, code="", msg=""):
+        if "--json" not in sys.argv:
+            return
+        env = {"schema": 1, "ok": ok, "command": "财务免费源日更"}
+        env["data" if ok else "error"] = data if ok else {"code": code, "message": msg}
+        print(json.dumps(env, default=str), flush=True)
 
     if "--重建视图" in sys.argv:
         rebuild_core_view(con)
         con.close()
-        return
+        emit(True, {"mode": "rebuild_view"})
+        return 0
+
+    from mootdx.affair import Affair
 
     # 清单:一次 TCP 调用拿全部期文件 filename+hash
     t0 = time.time()
@@ -149,7 +158,7 @@ def main():
         todo = files                        # 日更同全量比对,hash 拦截重复导入
 
     log(f"待处理 {len(todo)} 个(hash 未变的自动跳过)")
-    n_new, n_skip = 0, 0
+    n_new, n_skip, n_fail = 0, 0, 0
     for i, f in enumerate(todo, 1):
         r = import_period(con, f["filename"], f.get("hash", ""))
         if r < 0:
@@ -158,7 +167,9 @@ def main():
             n_new += 1
         if i % 20 == 0:
             log(f"  进度 {i}/{len(todo)}(导入 {n_new} 跳过 {n_skip})")
-    log(f"完成:导入 {n_new} 个,hash 跳过 {n_skip} 个")
+    fail_total = con.execute(
+        "SELECT COUNT(*) FROM fin_import_log WHERE status='fail'").fetchone()[0]
+    log(f"完成:导入 {n_new} 个,hash 跳过 {n_skip} 个(累计 fail {fail_total} 期待补)")
 
     if n_new > 0:
         rebuild_core_view(con)
@@ -166,7 +177,14 @@ def main():
         p = con.execute("SELECT COUNT(DISTINCT period) FROM src_gpcw").fetchone()[0]
         log(f"src_gpcw 现状:{n:,} 行 / {p} 期")
     con.close()
+    emit(not fail_total, {
+        "mode": "rebuild_view" if "--重建视图" in sys.argv else "daily",
+        "imported": n_new, "skipped": n_skip, "fail_total": fail_total,
+        "elapsed_s": round(time.time() - t0),
+    }, code="period_fail",
+        msg=f"累计 {fail_total} 个期文件 fail(重跑本脚本或排查网络)")
+    return 1 if fail_total else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

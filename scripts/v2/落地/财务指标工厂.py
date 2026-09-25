@@ -17,7 +17,7 @@
     python 财务指标工厂.py            # 按 dic_ind_formula 重建 ind_calc
     python 财务指标工厂.py --报表     # 打印各指标校准质量
 """
-import os, sys, time
+import os, sys, time, json
 
 FDB = r"F:\A-data\financial.duckdb"
 
@@ -137,8 +137,17 @@ def log(msg):
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
-def main():
+def main() -> int:
     import duckdb
+    as_json = "--json" in sys.argv
+
+    def emit(ok, data=None, code="", msg=""):
+        if not as_json:
+            return
+        env = {"schema": 1, "ok": ok, "command": "财务指标工厂"}
+        env["data" if ok else "error"] = data if ok else {"code": code, "message": msg}
+        print(json.dumps(env, default=str), flush=True)
+
     con = duckdb.connect(FDB)
     con.execute(VIEW_SQL)
     reg = con.execute("""
@@ -146,7 +155,9 @@ def main():
         WHERE tier IN ('精确', '可用') ORDER BY field""").df()
     missing = [f for f in reg["field"] if f not in FIELD_SQL]
     if missing:
-        sys.exit(f"注册表中有字段缺 SQL 实现: {missing}")
+        log(f"注册表中有字段缺 SQL 实现: {missing}")
+        emit(False, code="missing_sql", msg=f"注册表中有字段缺 SQL 实现: {missing}")
+        return 1
     cols = ",\n       ".join(f"{FIELD_SQL[f]} AS {f}" for f in reg["field"])
     t0 = time.time()
     con.execute(f"""
@@ -161,7 +172,12 @@ def main():
     if "--报表" in sys.argv:
         print(reg.to_string(index=False))
     con.close()
+    emit(True, {"rows": n, "periods": c, "indicators": len(reg),
+                "precise": int((reg['tier'] == '精确').sum()),
+                "usable": int((reg['tier'] == '可用').sum()),
+                "elapsed_s": round(time.time() - t0)})
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

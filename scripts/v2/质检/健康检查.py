@@ -1,10 +1,11 @@
 """v2 健康检查:日更后跑一条命令,30 秒内给出全库健康结论
 检查项:磁盘/内存、数据新鲜度、坏文件、因子新鲜度、残留与重复拉取进程、
 垃圾体积(临时库/实验区/试跑区)、业务层状态。
-输出:控制台报告 + _state 目录下 v2_health.json
-用法: F:/A-data/.venv/Scripts/python.exe 健康检查.py
+输出:控制台报告 + _state 目录下 v2_health.json;--json 末尾输出 envelope schema=1
+用法: F:/A-data/.venv/Scripts/python.exe 健康检查.py [--json]
 """
 import json
+import sys
 import time
 from pathlib import Path
 
@@ -161,6 +162,12 @@ def main():
     STATE.mkdir(parents=True, exist_ok=True)
     (STATE / "v2_health.json").write_text(
         json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    if "--json" in sys.argv:
+        env = {"schema": 1, "ok": status == "HEALTHY", "command": "健康检查",
+               "data": {"status": status, "time": report["time"],
+                        "checks": report["checks"],
+                        "warns": report["warns"], "fails": report["fails"]}}
+        print(json.dumps(env, default=str))
     return 0 if status == "HEALTHY" else 1
 
 

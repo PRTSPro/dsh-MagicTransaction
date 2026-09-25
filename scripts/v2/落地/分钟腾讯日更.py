@@ -16,7 +16,7 @@ T1c · 落地_分钟腾讯日更(免费源)
     python 分钟腾讯日更.py                    # 增量:事实层缺失日自动回补(幂等)
     python 分钟腾讯日更.py --验证 20260916    # 重拉指定日与已入库切片逐值比对
 """
-import os, sys, time, threading, argparse
+import os, sys, time, threading, argparse, json
 from datetime import datetime
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -49,6 +49,17 @@ def throttle():
 
 def log(msg):
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def emit_json(args, ok, data=None, code="", msg=""):
+    """机器接口:--json 时末尾输出 envelope schema=1(与 apps 侧逐字段对齐,退出码由调用方定)"""
+    if not getattr(args, "json", False):
+        return
+    env = {"schema": 1, "ok": ok, "command": "分钟腾讯日更"}
+    env["data" if ok else "error"] = (
+        data if ok else {"code": code, "message": msg}
+    )
+    print(json.dumps(env, default=str), flush=True)
 
 
 def session():
@@ -196,16 +207,18 @@ def verify(day):
         f"vol 一致 {v_ok}/{len(om)}" + (" ✓" if c_ok == len(om) and len(om) == 241 else " ⚠️"))
 
 
-def main():
+def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--日期", type=str, default="", help="强制回补指定交易日(逗号分隔)")
     ap.add_argument("--验证", type=str, default="", help="与已入库切片逐值比对")
+    ap.add_argument("--json", action="store_true", help="机器接口:末尾输出 JSON envelope")
     args = ap.parse_args()
 
     if args.验证:
         verify(args.验证.replace("-", ""))
-        return
+        emit_json(args, True, {"verified": args.验证.replace("-", "")})
+        return 0
 
     days = trade_days()
     missing = missing_days(days)
@@ -217,13 +230,17 @@ def main():
         missing.sort()
     if not missing:
         log("无缺失交易日 ✓")
-        return
+        emit_json(args, True, {"missing": 0})
+        return 0
     log(f"缺失 {len(missing)} 个交易日: {missing}")
     if args.dry_run:
-        return
+        emit_json(args, True, {"missing_days": missing, "dry_run": True})
+        return 0
     if len(missing) > 8:
         log(f"！缺失 {len(missing)} 天 > 8(腾讯深度仅 3.3 日),更早缺口需 TDX 攻坚或代理,退出")
-        sys.exit(1)
+        emit_json(args, False, code="rejected",
+                  msg=f"缺失 {len(missing)} 天超过腾讯深度 8 天,需 TDX 攻坚或代理")
+        return 1
 
     codes = universe()
     log(f"沪深在市 {len(codes)} 只,并发 {JOBS} × {PAUSE}s")
@@ -244,14 +261,22 @@ def main():
             if k % 500 == 0:
                 log(f"  拉取 {k}/{len(codes)}  已用 {time.time()-t0:.0f}s")
 
+    n_rows = 0
     for d, frames in sorted(by_day.items()):
         df = pd.concat(frames, ignore_index=True)
         n = write_day(d, df)
+        n_rows += n
         log(f"  落地 {d}: {n:,} 行")
     log(f"完成:落地 {len(by_day)} 日 / 失败 {len(fails)} 只 / 耗时 {time.time()-t0:.0f}s")
     if fails:
         log(f"  失败(前 10): {fails[:10]}")
+    emit_json(args, not fails, {
+        "landed_days": len(by_day), "rows": n_rows,
+        "failed_codes": len(fails), "elapsed_s": round(time.time() - t0),
+    }, code="partial_fail",
+        msg=f"{len(fails)} 只拉取失败(前 10: {fails[:10]})")
+    return 1 if fails else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

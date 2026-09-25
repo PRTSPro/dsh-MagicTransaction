@@ -8,8 +8,10 @@
 //   RSI(6/12/24): SMA(1/N) 口径, rsi=100-100/(1+au/ad)
 //   ATR(14):      tr=max(h-l,|h-pc|,|l-pc|)(首根 h-l), atr=ewm(tr,1/14)
 //   全部基于后复权价;ewm 对齐 pandas 默认(adjust=False + ignore_na=False,见 Ema 注释)
+use crate::emit;
 use crate::out;
 use duckdb::{Appender, Connection, params};
+use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 
@@ -22,7 +24,7 @@ const IND_HEADER: &str = "macd_dif,macd_dea,macd_hist,kdj_k,kdj_d,kdj_j,rsi_6,rs
 // ---- 历法(纯整数,无外部依赖) ----
 fn parse_ymd(s: &str) -> Result<(i64, i64, i64), String> {
     if s.len() != 8 || !s.chars().all(|c| c.is_ascii_digit()) {
-        return Err(format!("日期须为 YYYYMMDD: {s}"));
+        return Err(format!("bad_args: 日期须为 YYYYMMDD: {s}"));
     }
     Ok((
         s[0..4].parse().unwrap(),
@@ -70,7 +72,7 @@ fn freq_map(freq: &str) -> Result<(&'static str, &'static str, &'static str, usi
         "15min" => Ok(("minute_15_adj", "trade_time", "TIMESTAMP", 16)),
         "5min" => Ok(("minute_5_adj", "trade_time", "TIMESTAMP", 48)),
         "1min" => Ok(("minute_1_adj", "trade_time", "TIMESTAMP", 240)),
-        _ => Err("--freq 须为 day|30min|15min|5min|1min".into()),
+        _ => Err("bad_args: --freq 须为 day|30min|15min|5min|1min".into()),
     }
 }
 
@@ -288,7 +290,7 @@ fn fetch_sql(
     } else {
         for c in code_set {
             if c.len() > 12 || !c.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '.') {
-                return Err(format!("非法标的代码: {c}"));
+                return Err(format!("bad_args: 非法标的代码: {c}"));
             }
         }
         let list: Vec<String> = code_set.iter().map(|c| format!("'{c}'")).collect();
@@ -328,45 +330,49 @@ pub fn cmd_build_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     let mut biz_db = String::from("F:/A-data/minute_v2.duckdb");
     let mut force = false;
     let mut dry = false;
+    let mut as_json = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--freq" => {
                 i += 1;
-                freq = args.get(i).cloned().unwrap_or(freq.clone());
+                freq = crate::take_val(args, i, "--freq")?;
             }
             "--full" => full = true,
             "--date" => {
                 i += 1;
-                date = args.get(i).cloned().unwrap_or_default();
+                date = crate::take_val(args, i, "--date")?;
             }
             "--start" => {
                 i += 1;
-                start = args.get(i).cloned().unwrap_or_default();
+                start = crate::take_val(args, i, "--start")?;
             }
             "--end" => {
                 i += 1;
-                end = args.get(i).cloned().unwrap_or_default();
+                end = crate::take_val(args, i, "--end")?;
             }
             "--codes" => {
                 i += 1;
-                codes = args.get(i).cloned().unwrap_or_default();
+                codes = crate::take_val(args, i, "--codes")?;
             }
             "--warmup" => {
                 i += 1;
-                warmup = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(900);
+                warmup = crate::take_val(args, i, "--warmup")?
+                    .parse()
+                    .map_err(|_| "bad_args: --warmup 须为整数".to_string())?;
             }
             "--out" => {
                 i += 1;
-                out_db = args.get(i).cloned().unwrap_or(out_db.clone());
+                out_db = crate::take_val(args, i, "--out")?;
             }
             "--biz" => {
                 i += 1;
-                biz_db = args.get(i).cloned().unwrap_or(biz_db.clone());
+                biz_db = crate::take_val(args, i, "--biz")?;
             }
             "--force" => force = true,
             "--dry-run" => dry = true,
-            _ => {}
+            "--json" => as_json = true,
+            other => return Err(format!("bad_args: build-ind 未知参数 {other}").into()),
         }
         i += 1;
     }
@@ -377,6 +383,13 @@ pub fn cmd_build_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                   codes={codes} warmup={warmup} force={force} out={out_db}"
     ));
 
+    let mode = if full {
+        "full"
+    } else if !date.is_empty() {
+        "date"
+    } else {
+        "range"
+    };
     // 区间解析
     let (start_d, end_d): (i64, i64);
     if full {
@@ -401,10 +414,10 @@ pub fn cmd_build_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         start_d = to_days(&start)?;
         end_d = to_days(&end)?;
         if start_d > end_d {
-            return Err("--start 不得晚于 --end".into());
+            return Err("bad_args: --start 不得晚于 --end".into());
         }
     } else {
-        return Err("须指定 --full 或 --date 或 --start+--end".into());
+        return Err("bad_args: 须指定 --full 或 --date 或 --start+--end".into());
     }
     let end_next = end_d + 1;
     let start_ymd = fmt_days(start_d);
@@ -446,6 +459,12 @@ pub fn cmd_build_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                     "[skip] {freq} {} 已入库(ind_log),--force 可重算",
                     start_ymd
                 ));
+                if as_json {
+                    let data = json!({
+                        "freq": freq, "mode": mode, "skipped": true, "date": start_ymd,
+                    });
+                    println!("{}", emit::ok("build-ind", &data));
+                }
                 return Ok(());
             }
         } else if full && codes.is_empty() {
@@ -462,6 +481,13 @@ pub fn cmd_build_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                 out(&format!(
                     "[skip] {freq} 全量已覆盖({lo} ~ {hi}),--force 可重建"
                 ));
+                if as_json {
+                    let data = json!({
+                        "freq": freq, "mode": mode, "skipped": true,
+                        "covered": {"lo": lo, "hi": hi},
+                    });
+                    println!("{}", emit::ok("build-ind", &data));
+                }
                 return Ok(());
             }
         }
@@ -479,6 +505,14 @@ pub fn cmd_build_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     ));
     if dry {
         out("dry-run 结束,未写库");
+        if as_json {
+            let data = json!({
+                "freq": freq, "mode": mode, "dry_run": true,
+                "start": start_ymd, "end": fmt_days(end_d), "warmup": warmup,
+                "codes": if codes.is_empty() { json!(null) } else { json!(codes) },
+            });
+            println!("{}", emit::ok("build-ind", &data));
+        }
         return Ok(());
     }
 
@@ -555,6 +589,15 @@ pub fn cmd_build_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         date_rows.len(),
         t0.elapsed().as_secs_f64()
     ));
+    if as_json {
+        let data = json!({
+            "freq": freq, "mode": mode, "start": start_ymd, "end": fmt_days(end_d),
+            "stocks": n_stocks, "skipped": n_skip, "out_rows": n_out,
+            "table_rows": total, "booked_days": date_rows.len(),
+            "elapsed_ms": t0.elapsed().as_millis() as i64,
+        });
+        println!("{}", emit::ok("build-ind", &data));
+    }
     Ok(())
 }
 
@@ -591,44 +634,53 @@ pub fn cmd_query_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     let mut warmup: usize = 900;
     let mut out_path = String::new();
     let mut biz_db = String::from("F:/A-data/minute_v2.duckdb");
+    let mut as_json = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--freq" => {
                 i += 1;
-                freq = args.get(i).cloned().unwrap_or(freq.clone());
+                freq = crate::take_val(args, i, "--freq")?;
             }
             "--date" => {
                 i += 1;
-                date = args.get(i).cloned().unwrap_or_default();
+                date = crate::take_val(args, i, "--date")?;
             }
             "--start" => {
                 i += 1;
-                start = args.get(i).cloned().unwrap_or_default();
+                start = crate::take_val(args, i, "--start")?;
             }
             "--end" => {
                 i += 1;
-                end = args.get(i).cloned().unwrap_or_default();
+                end = crate::take_val(args, i, "--end")?;
             }
             "--codes" => {
                 i += 1;
-                codes = args.get(i).cloned().unwrap_or_default();
+                codes = crate::take_val(args, i, "--codes")?;
             }
             "--warmup" => {
                 i += 1;
-                warmup = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(900);
+                warmup = crate::take_val(args, i, "--warmup")?
+                    .parse()
+                    .map_err(|_| "bad_args: --warmup 须为整数".to_string())?;
             }
             "--out" => {
                 i += 1;
-                out_path = args.get(i).cloned().unwrap_or_default();
+                out_path = crate::take_val(args, i, "--out")?;
             }
             "--biz" => {
                 i += 1;
-                biz_db = args.get(i).cloned().unwrap_or(biz_db.clone());
+                biz_db = crate::take_val(args, i, "--biz")?;
             }
-            _ => {}
+            "--json" => as_json = true,
+            other => return Err(format!("bad_args: query-ind 未知参数 {other}").into()),
         }
         i += 1;
+    }
+    if as_json && out_path.is_empty() {
+        return Err(
+            "bad_args: query-ind --json 须配合 --out(stdout 数据流与 envelope 冲突)".into(),
+        );
     }
     let (tab, tcol, ty, bars_per_day) = freq_map(&freq)?;
     if date.is_empty() && (start.is_empty() || end.is_empty()) {
@@ -640,7 +692,7 @@ pub fn cmd_query_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     } else {
         let (s, e) = (to_days(&start)?, to_days(&end)?);
         if s > e {
-            return Err("--start 不得晚于 --end".into());
+            return Err("bad_args: --start 不得晚于 --end".into());
         }
         (s, e)
     };
@@ -760,6 +812,16 @@ pub fn cmd_query_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         "[done] 标的 {n_stocks}(跳过 {n_skip}),输出 {n_out} 行,耗时 {:.1}s",
         t0.elapsed().as_secs_f64()
     ));
+    if as_json {
+        let data = json!({
+            "freq": freq, "start": start_ymd, "end": fmt_days(end_d),
+            "codes": if codes.is_empty() { json!("全市场") } else { json!(codes) },
+            "out": if out_path.is_empty() { json!("stdout") } else { json!(out_path) },
+            "stocks": n_stocks, "skipped": n_skip, "rows": n_out,
+            "elapsed_ms": t0.elapsed().as_millis() as i64,
+        });
+        println!("{}", emit::ok("query-ind", &data));
+    }
     Ok(())
 }
 

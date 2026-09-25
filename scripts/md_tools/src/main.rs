@@ -1,7 +1,10 @@
 #![allow(linker_messages)] // MSVC link.exe stdout noise
+mod emit;
 mod ind;
+mod status;
 
 use duckdb::Connection;
+use serde_json::json;
 use std::io::Write;
 use std::path::Path;
 
@@ -16,6 +19,46 @@ fn ts() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap();
     format!("[{}.{:03}s]", d.as_secs(), d.subsec_millis())
+}
+
+/// 带值参数取值：缺值即用法错误（bad_args → 退出码 2），不再静默用默认
+pub(crate) fn take_val(
+    args: &[String],
+    i: usize,
+    name: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    args.get(i)
+        .cloned()
+        .ok_or_else(|| format!("bad_args: {name} 缺少值").into())
+}
+
+/// 错误分类：bad_args: → 用法错误(2)；rejected: → 业务失败(1)；库锁 → 业务失败(1)；其余 → 内部错误(3)
+fn classify(msg: &str) -> (&'static str, u8) {
+    if msg.starts_with("bad_args:") {
+        ("bad_args", 2)
+    } else if msg.starts_with("rejected:") {
+        ("rejected", 1)
+    } else {
+        let low = msg.to_ascii_lowercase();
+        if msg.contains("另一个程序") || low.contains("lock") {
+            ("db_locked", 1)
+        } else {
+            ("error", 3)
+        }
+    }
+}
+
+fn usage_text() -> String {
+    "usage: md_tools <build-biz | build-ind | query-ind | archive-month | status> [...]
+  build-biz     --full | --date YYYYMMDD [--force] [--db DB] [--raw DIR] [--fac GLOB] [--json]
+  build-ind     --full | --date D | --start D --end D [--freq day|30min|15min|5min|1min]
+                [--codes A,B] [--warmup N] [--out DB] [--biz DB] [--force] [--dry-run] [--json]
+  query-ind     --date D | --start D --end D [--freq ...] [--codes A,B] [--warmup N]
+                [--out FILE.parquet|.duckdb|.csv] [--biz DB] [--json]  (--json 须配 --out)
+  archive-month --ym YYYY-MM [--raw DIR] [--dry-run] [--json]
+  status        [--json]  全链路数据新鲜度（只读，秒级）
+退出码：0 成功 / 1 业务失败 / 2 用法错误 / 3 内部错误；--json 走 envelope schema=1（stdout）"
+        .into()
 }
 
 /// T0 历史迁移:按标的 5841 个 parquet → 月分区 + 当月按日
@@ -82,33 +125,35 @@ fn cmd_build_biz(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut full = false;
     let mut date = String::new();
     let mut force = false;
+    let mut as_json = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--db" => {
                 i += 1;
-                db = args.get(i).cloned().unwrap_or(db);
+                db = take_val(args, i, "--db")?;
             }
             "--raw" => {
                 i += 1;
-                raw = args.get(i).cloned().unwrap_or(raw);
+                raw = take_val(args, i, "--raw")?;
             }
             "--fac" => {
                 i += 1;
-                fac = args.get(i).cloned().unwrap_or(fac);
+                fac = take_val(args, i, "--fac")?;
             }
             "--full" => full = true,
             "--date" => {
                 i += 1;
-                date = args.get(i).cloned().unwrap_or_default();
+                date = take_val(args, i, "--date")?;
             }
             "--force" => force = true,
-            _ => {}
+            "--json" => as_json = true,
+            other => return Err(format!("bad_args: build-biz 未知参数 {other}").into()),
         }
         i += 1;
     }
     if force && (full || date.is_empty()) {
-        return Err("--force 仅配合 --date 使用(重拉已入库日的重导)".into());
+        return Err("bad_args: --force 仅配合 --date 使用(重拉已入库日的重导)".into());
     }
     out(&format!(
         "[build-biz] db={db} full={full} date={date} force={force}"
@@ -256,22 +301,31 @@ fn cmd_build_biz(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             n,
             raw_n - n
         ));
+        if as_json {
+            let data = json!({
+                "mode": "full", "months": months.len(), "rows": n,
+                "trade_days": d, "stocks": c,
+                "coverage": {"fact": raw_n, "biz": n, "delta": raw_n - n},
+                "elapsed_ms": t0.elapsed().as_millis() as i64,
+            });
+            println!("{}", emit::ok("build-biz", &data));
+        }
     } else if !date.is_empty() {
         if date.len() != 8 || !date.chars().all(|c| c.is_ascii_digit()) {
-            return Err("--date 须为 YYYYMMDD".into());
+            return Err("bad_args: --date 须为 YYYYMMDD".into());
         }
         let (y, m, dd) = (&date[0..4], &date[4..6], &date[6..8]);
         let slice = format!("F:/A-data/parquet_v2/1min/{y}-{m}/{y}-{m}-{dd}.parquet");
         if !Path::new(&slice).exists() {
-            return Err(format!("日切片不存在: {}", slice).into());
+            return Err(format!("rejected: 日切片不存在: {}", slice).into());
         }
-        let done: i64 = conn.query_row(
+        let (done, log_rows): (i64, i64) = conn.query_row(
             &format!(
-                "SELECT COUNT(*) FROM import_log WHERE freq='1min' AND trade_date=DATE '{}-{}-{}'",
+                "SELECT COUNT(*), COALESCE(MAX(rows),0) FROM import_log WHERE freq='1min' AND trade_date=DATE '{}-{}-{}'",
                 y, m, dd
             ),
             [],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         if done > 0 && !force {
             out(&format!(
@@ -279,6 +333,12 @@ fn cmd_build_biz(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 ts(),
                 date
             ));
+            if as_json {
+                let data = json!({
+                    "mode": "date", "date": date, "skipped": true, "rows": log_rows,
+                });
+                println!("{}", emit::ok("build-biz", &data));
+            }
             return Ok(());
         }
         let t0 = std::time::Instant::now();
@@ -326,8 +386,15 @@ fn cmd_build_biz(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             n,
             t0.elapsed().as_secs_f64()
         ));
+        if as_json {
+            let data = json!({
+                "mode": "date", "date": date, "forced": force && done > 0, "rows": n,
+                "elapsed_ms": t0.elapsed().as_millis() as i64,
+            });
+            println!("{}", emit::ok("build-biz", &data));
+        }
     } else {
-        return Err("须指定 --full 或 --date YYYYMMDD".into());
+        return Err("bad_args: 须指定 --full 或 --date YYYYMMDD".into());
     }
     Ok(())
 }
@@ -338,32 +405,34 @@ fn cmd_archive_month(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     let mut raw = String::from("F:/A-data/parquet_v2/1min");
     let mut ym = String::new();
     let mut dry = false;
+    let mut as_json = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--raw" => {
                 i += 1;
-                raw = args.get(i).cloned().unwrap_or(raw);
+                raw = take_val(args, i, "--raw")?;
             }
             "--ym" => {
                 i += 1;
-                ym = args.get(i).cloned().unwrap_or_default();
+                ym = take_val(args, i, "--ym")?;
             }
             "--dry-run" => dry = true,
-            _ => {}
+            "--json" => as_json = true,
+            other => return Err(format!("bad_args: archive-month 未知参数 {other}").into()),
         }
         i += 1;
     }
     if ym.len() != 7 || ym.as_bytes()[4] != b'-' {
-        return Err("--ym 须为 YYYY-MM".into());
+        return Err("bad_args: --ym 须为 YYYY-MM".into());
     }
     let dir = Path::new(&raw).join(&ym);
     if !dir.is_dir() {
-        return Err(format!("月目录不存在: {}", dir.display()).into());
+        return Err(format!("rejected: 月目录不存在: {}", dir.display()).into());
     }
     let target = dir.join("data.parquet");
     if target.exists() {
-        return Err(format!("已存在月文件,无需归档: {}", target.display()).into());
+        return Err(format!("rejected: 已存在月文件,无需归档: {}", target.display()).into());
     }
     let mut days: Vec<String> = Vec::new();
     for e in std::fs::read_dir(&dir)? {
@@ -383,7 +452,7 @@ fn cmd_archive_month(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     }
     days.sort();
     if days.is_empty() {
-        return Err(format!("{} 无日文件", ym).into());
+        return Err(format!("rejected: {ym} 无日文件").into());
     }
     let conn = Connection::open_in_memory()?;
     conn.execute("SET threads=6", [])?;
@@ -391,7 +460,9 @@ fn cmd_archive_month(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     conn.execute("SET temp_directory='F:/A-data/_tmp'", [])?;
     let cur: String = conn.query_row("SELECT strftime(now(), '%Y-%m')", [], |r| r.get(0))?;
     if ym == cur && !dry {
-        return Err(format!("{ym} 是当月,日更仍在写入,拒绝归档(次月首日后再执行)").into());
+        return Err(
+            format!("rejected: {ym} 是当月,日更仍在写入,拒绝归档(次月首日后再执行)").into(),
+        );
     }
     let list = format!(
         "[{}]",
@@ -420,6 +491,12 @@ fn cmd_archive_month(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
             target.display(),
             days.len()
         ));
+        if as_json {
+            let data = json!({
+                "ym": ym, "dry_run": true, "files": days.len(), "rows": n_src,
+            });
+            println!("{}", emit::ok("archive-month", &data));
+        }
         return Ok(());
     }
     let tmp = format!("{}.tmp", target.to_string_lossy()).replace('\\', "/");
@@ -438,7 +515,7 @@ fn cmd_archive_month(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     if n_dst != n_src || (v_dst - v_src).abs() > 1e-6 || t0d != t0 || t1d != t1 {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!(
-            "归档校验失败(行 {n_dst}/{n_src} / 量 {v_dst}/{v_src} / {t0d}~{t1d} vs {t0}~{t1}),临时文件已删"
+            "rejected: 归档校验失败(行 {n_dst}/{n_src} / 量 {v_dst}/{v_src} / {t0d}~{t1d} vs {t0}~{t1}),临时文件已删"
         ).into());
     }
     std::fs::rename(&tmp, &target)?;
@@ -453,25 +530,49 @@ fn cmd_archive_month(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         n_dst,
         removed
     ));
+    if as_json {
+        let data = json!({
+            "ym": ym, "dry_run": false, "files": days.len(), "rows": n_dst,
+            "deleted": removed, "out": target.to_string_lossy(),
+        });
+        println!("{}", emit::ok("archive-month", &data));
+    }
     Ok(())
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("");
+    let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("").to_string();
     let rest: Vec<String> = args.iter().skip(2).cloned().collect();
-    let r = match cmd {
+    let as_json = rest.iter().any(|a| a == "--json");
+    let r = match cmd.as_str() {
         "build-biz" => cmd_build_biz(&rest),
         "build-ind" => ind::cmd_build_ind(&rest),
         "query-ind" => ind::cmd_query_ind(&rest),
         "archive-month" => cmd_archive_month(&rest),
-        _ => {
-            out("usage: md_tools <build-biz | build-ind | query-ind | archive-month> [...]");
+        "status" => status::cmd_status(&rest),
+        "" | "help" | "--help" | "-h" => {
+            out(&usage_text());
             Ok(())
+        }
+        _ => {
+            out(&format!("bad_args: 未知子命令 {cmd}\n{}", usage_text()));
+            if as_json {
+                println!(
+                    "{}",
+                    emit::fail(&cmd, "bad_args", &format!("未知子命令 {cmd}"))
+                );
+            }
+            std::process::exit(2);
         }
     };
     if let Err(e) = r {
-        out(&format!("ERROR: {}", e));
-        std::process::exit(1);
+        let msg = e.to_string();
+        let (code, exit) = classify(&msg);
+        out(&format!("ERROR: {msg}"));
+        if as_json {
+            println!("{}", emit::fail(&cmd, code, &msg));
+        }
+        std::process::exit(exit as i32);
     }
 }

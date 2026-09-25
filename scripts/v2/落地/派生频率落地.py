@@ -32,6 +32,7 @@ T3b · 落地_派生频率
     python 派生频率落地.py --date 20260918 --force      # 该日先删后重算(修复用)
 """
 import argparse
+import json
 import time
 from pathlib import Path
 
@@ -167,7 +168,15 @@ def main():
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--date", type=str, default="", help="只处理该日 YYYYMMDD")
     ap.add_argument("--force", action="store_true", help="配合 --date:先删后重算")
+    ap.add_argument("--json", action="store_true", help="机器接口:末尾输出 JSON envelope")
     args = ap.parse_args()
+
+    def emit(ok, data=None, code="", msg=""):
+        if not args.json:
+            return
+        env = {"schema": 1, "ok": ok, "command": "派生频率落地"}
+        env["data" if ok else "error"] = data if ok else {"code": code, "message": msg}
+        print(json.dumps(env, default=str), flush=True)
 
     t0 = time.time()
     only = None
@@ -184,6 +193,7 @@ def main():
     n1 = con.execute("SELECT COUNT(*) FROM import_log WHERE freq='1min'").fetchone()[0]
     if n1 == 0:
         log("import_log 无 1min 记录,业务层未建成,退出")
+        emit(False, code="no_data", msg="import_log 无 1min 记录,业务层未建成")
         return 1
     ensure_objects(con)
 
@@ -238,17 +248,24 @@ def main():
 
     if args.dry_run:
         log(f"dry-run 结束:共缺 {plan_total} 日块 × 4 频率")
+        emit(True, {"dry_run": True, "planned_days": plan_total,
+                    "elapsed_s": round(time.time() - t0)})
         con.close()
         return 0
 
     log("== 产出核对 ==")
+    produced = {}
     for freq, tab, n in FREQS:
         key = "trade_date" if n is None else "trade_time"
         r = con.execute(f"SELECT COUNT(*), MIN({key}), MAX({key}) FROM {tab}").fetchone()
+        produced[tab] = {"rows": r[0], "min": str(r[1]), "max": str(r[2])}
         log(f"  {tab:<14}{r[0]:>13,} 行  {r[1]} ~ {r[2]}")
     nw = con.execute("SELECT COUNT(*) FROM week_adj").fetchone()[0]
     log(f"  {'week_adj(视图)':<14}{nw:>13,} 行")
     log(f"DONE ✓ 耗时 {time.time() - t0:.0f}s")
+    emit(True, {"mode": "force" if args.force else "reconcile",
+                "date": args.date or None, "produced": produced,
+                "elapsed_s": round(time.time() - t0)})
     con.close()
     return 0
 

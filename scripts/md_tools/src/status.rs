@@ -1,0 +1,658 @@
+// src/status.rs —— 全链路数据新鲜度只读聚合(一命令看各库最新日,全部小表/元数据查询,秒级)
+//
+// 判定口径(层间相对比较,基准=事实层最新日;不用"今天"——非交易日/未到日更时间会误报):
+//   biz_1min 落后 fact → stale;indicators 落后 biz → stale;index 落后 fact → stale;
+//   finance 是独立期节奏,只报最新值不判 stale;通道健康 primary_alive=false → stale;
+//   v2_health 状态 FAIL → stale。库被锁(日更写入中)→ busy,不计入失败退出码。
+// 派生 5/15/30min 大表不做 max 扫描(可能慢)——新鲜度由 派生频率落地.py 幂等对账与健康检查兜底。
+use crate::{emit, out};
+use duckdb::{AccessMode, Config, Connection};
+use serde_json::{Value, json};
+use std::path::Path;
+
+#[derive(PartialEq, Clone, Copy)]
+enum St {
+    Ok,
+    Stale,
+    Missing,
+    Busy,
+    Unknown,
+}
+
+impl St {
+    fn mark(self) -> &'static str {
+        match self {
+            St::Ok => "✓",
+            St::Stale => "✗",
+            St::Missing => "∅",
+            St::Busy => "⧗",
+            St::Unknown => "?",
+        }
+    }
+    fn tag(self) -> &'static str {
+        match self {
+            St::Ok => "ok",
+            St::Stale => "stale",
+            St::Missing => "missing",
+            St::Busy => "busy",
+            St::Unknown => "unknown",
+        }
+    }
+}
+
+struct Section {
+    name: &'static str,
+    st: St,
+    latest: String,
+    note: String,
+    detail: Value,
+}
+
+impl Section {
+    fn to_json(&self) -> Value {
+        json!({
+            "name": self.name, "status": self.st.tag(),
+            "latest": self.latest, "note": self.note, "detail": self.detail,
+        })
+    }
+}
+
+fn is_lock_err(e: &duckdb::Error) -> bool {
+    let s = e.to_string();
+    s.contains("另一个程序") || s.to_ascii_lowercase().contains("lock")
+}
+
+fn is_missing_err(e: &duckdb::Error) -> bool {
+    let s = e.to_string().to_ascii_lowercase();
+    s.contains("no such file") || s.contains("不存在")
+}
+
+fn ro_open(path: &str) -> Result<Connection, duckdb::Error> {
+    let cfg = Config::default().access_mode(AccessMode::ReadOnly)?;
+    let conn = Connection::open_with_flags(path, cfg)?;
+    // 防 icu 等扩展联网 autoload(坏代理下无限挂死,2026-09-24 实锤)
+    conn.execute("SET autoinstall_known_extensions = false", [])?;
+    conn.execute("SET autoload_known_extensions = false", [])?;
+    Ok(conn)
+}
+
+/// 事实层:parquet_v2\1min 最新月目录里的最新日切片(glob 规避 *.parquet,硬约束 2)
+fn sec_fact() -> Section {
+    let root = Path::new("F:/A-data/parquet_v2/1min");
+    let mut months: Vec<String> = Vec::new();
+    if root.is_dir() {
+        for e in root.read_dir().into_iter().flatten().flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            let b = n.as_bytes();
+            if n.len() == 7
+                && b[4] == b'-'
+                && n[..4].chars().all(|c| c.is_ascii_digit())
+                && n[5..7].chars().all(|c| c.is_ascii_digit())
+            {
+                months.push(n);
+            }
+        }
+    }
+    months.sort();
+    months.dedup();
+    // 从最新月往前找第一个有内容的月(日文件或 data.parquet 归档)
+    for ym in months.iter().rev() {
+        let dir = root.join(ym);
+        let mut days: Vec<String> = Vec::new();
+        if let Ok(rd) = dir.read_dir() {
+            for e in rd.flatten() {
+                let stem = e
+                    .path()
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string();
+                let b = stem.as_bytes();
+                if stem.len() == 10 && b[4] == b'-' && b[7] == b'-' && stem.starts_with(ym.as_str())
+                {
+                    days.push(stem);
+                }
+            }
+        }
+        days.sort();
+        if let Some(last) = days.last() {
+            return Section {
+                name: "fact_1min",
+                st: St::Ok,
+                latest: last.clone(),
+                note: format!("事实层最新日切片(月 {ym},{} 个日文件)", days.len()),
+                detail: json!({"month": ym, "day_files": days.len(), "latest_day": last}),
+            };
+        }
+        if dir.join("data.parquet").exists() {
+            return Section {
+                name: "fact_1min",
+                st: St::Ok,
+                latest: format!("{ym} (归档)"),
+                note: format!("月 {ym} 已归档为 data.parquet"),
+                detail: json!({"month": ym, "archived": true}),
+            };
+        }
+    }
+    Section {
+        name: "fact_1min",
+        st: St::Missing,
+        latest: String::new(),
+        note: "事实层目录缺失或无月数据".into(),
+        detail: json!(null),
+    }
+}
+
+/// 业务库 import_log(freq 固定):[日数, 最新日, 最新日 rows]
+fn log_stat(conn: &Connection, freq: &str) -> Result<(i64, Option<String>, i64), duckdb::Error> {
+    let (days, mx): (i64, Option<String>) = conn.query_row(
+        "SELECT COUNT(*), CAST(MAX(trade_date) AS VARCHAR) FROM import_log WHERE freq=?",
+        [freq],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let rows = match &mx {
+        Some(d) => conn.query_row(
+            "SELECT COALESCE(rows,0) FROM import_log WHERE freq=? AND trade_date=CAST(? AS DATE)",
+            [freq, d],
+            |r| r.get(0),
+        )?,
+        None => 0,
+    };
+    Ok((days, mx, rows))
+}
+
+fn cmp_status(latest: &str, basis: Option<&str>) -> (St, String) {
+    match basis {
+        Some(b) if !latest.is_empty() && latest < b => (St::Stale, format!("落后基准 {b}")),
+        _ => (St::Ok, String::new()),
+    }
+}
+/// 业务层:minute_v2.duckdb import_log(1min)
+fn sec_biz(basis_fact: Option<&str>) -> Section {
+    let name = "biz_1min";
+    let conn = match ro_open("F:/A-data/minute_v2.duckdb") {
+        Ok(c) => c,
+        Err(e) if is_lock_err(&e) => {
+            return Section {
+                name,
+                st: St::Busy,
+                latest: String::new(),
+                note: "业务库被占用(日更写入中?)".into(),
+                detail: json!(null),
+            };
+        }
+        Err(e) if is_missing_err(&e) => {
+            return Section {
+                name,
+                st: St::Missing,
+                latest: String::new(),
+                note: "业务库文件不存在".into(),
+                detail: json!(null),
+            };
+        }
+        Err(e) => {
+            return Section {
+                name,
+                st: St::Unknown,
+                latest: String::new(),
+                note: format!("打开失败: {e}"),
+                detail: json!(null),
+            };
+        }
+    };
+    let (days, mx, rows) = match log_stat(&conn, "1min") {
+        Ok(v) => v,
+        Err(e) => {
+            return Section {
+                name,
+                st: St::Unknown,
+                latest: String::new(),
+                note: format!("查询失败: {e}"),
+                detail: json!(null),
+            };
+        }
+    };
+    let latest = mx.unwrap_or_default();
+    let (st, note) = if latest.is_empty() {
+        (St::Missing, "import_log 无 1min 记录".to_string())
+    } else {
+        let (s, n) = cmp_status(&latest, basis_fact);
+        (
+            s,
+            if n.is_empty() {
+                format!("import_log 1min:{days} 日,最新日 {rows} 行")
+            } else {
+                n
+            },
+        )
+    };
+    Section {
+        name,
+        st,
+        latest: latest.clone(),
+        note,
+        detail: json!({"days": days, "latest_day": latest, "latest_rows": rows}),
+    }
+}
+
+/// 指标库:indicators.duckdb ind_log 逐 freq(基准=业务层 1min 最新日)
+fn sec_ind(basis_biz: Option<&str>) -> Section {
+    let name = "indicators";
+    let conn = match ro_open("F:/A-data/indicators.duckdb") {
+        Ok(c) => c,
+        Err(e) if is_lock_err(&e) => {
+            return Section {
+                name,
+                st: St::Busy,
+                latest: String::new(),
+                note: "指标库被占用(写入中?)".into(),
+                detail: json!(null),
+            };
+        }
+        Err(e) if is_missing_err(&e) => {
+            return Section {
+                name,
+                st: St::Missing,
+                latest: String::new(),
+                note: "指标库文件不存在".into(),
+                detail: json!(null),
+            };
+        }
+        Err(e) => {
+            return Section {
+                name,
+                st: St::Unknown,
+                latest: String::new(),
+                note: format!("打开失败: {e}"),
+                detail: json!(null),
+            };
+        }
+    };
+    let rows: Vec<(String, i64, Option<String>)> = match conn
+        .prepare("SELECT freq, COUNT(*), CAST(MAX(trade_date) AS VARCHAR) FROM ind_log GROUP BY freq ORDER BY freq")
+        .and_then(|mut s| {
+            s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map(|it| it.filter_map(|x| x.ok()).collect())
+        }) {
+        Ok(v) => v,
+        Err(e) => {
+            return Section {
+                name,
+                st: St::Unknown,
+                latest: String::new(),
+                note: format!("查询失败: {e}"),
+                detail: json!(null),
+            };
+        }
+    };
+    if rows.is_empty() {
+        return Section {
+            name,
+            st: St::Missing,
+            latest: String::new(),
+            note: "ind_log 无记录".into(),
+            detail: json!(null),
+        };
+    }
+    let mut per = serde_json::Map::new();
+    let mut latest = String::new();
+    let mut note = String::new();
+    let mut st = St::Ok;
+    for (freq, days, mx) in &rows {
+        let d = mx.clone().unwrap_or_default();
+        per.insert(freq.clone(), json!({"days": days, "latest_day": d}));
+        if !note.is_empty() {
+            note.push_str(", ");
+        }
+        note.push_str(&format!("{freq}={d}({days} 日)"));
+        if d.as_str() > latest.as_str() {
+            latest = d.clone();
+        }
+        if let Some(b) = basis_biz
+            && !d.is_empty()
+            && d.as_str() < b
+        {
+            st = St::Stale;
+            note.push_str(&format!(" ← {freq} 落后业务层 {b}"));
+        }
+    }
+    Section {
+        name,
+        st,
+        latest,
+        note,
+        detail: Value::Object(
+            per.into_iter()
+                .fold(serde_json::Map::new(), |mut m, (k, v)| {
+                    m.insert(k, v);
+                    m
+                }),
+        ),
+    }
+}
+
+/// 指数库:index.duckdb import_log(基准=事实层)
+fn sec_index(basis_fact: Option<&str>) -> Section {
+    let name = "index_db";
+    let conn = match ro_open("F:/A-data/index.duckdb") {
+        Ok(c) => c,
+        Err(e) if is_lock_err(&e) => {
+            return Section {
+                name,
+                st: St::Busy,
+                latest: String::new(),
+                note: "指数库被占用(写入中?)".into(),
+                detail: json!(null),
+            };
+        }
+        Err(e) if is_missing_err(&e) => {
+            return Section {
+                name,
+                st: St::Missing,
+                latest: String::new(),
+                note: "指数库文件不存在".into(),
+                detail: json!(null),
+            };
+        }
+        Err(e) => {
+            return Section {
+                name,
+                st: St::Unknown,
+                latest: String::new(),
+                note: format!("打开失败: {e}"),
+                detail: json!(null),
+            };
+        }
+    };
+    let (days, mx): (i64, Option<String>) = match conn.query_row(
+        "SELECT COUNT(*), CAST(MAX(trade_date) AS VARCHAR) FROM import_log",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            return Section {
+                name,
+                st: St::Unknown,
+                latest: String::new(),
+                note: format!("查询失败: {e}"),
+                detail: json!(null),
+            };
+        }
+    };
+    let n_idx: i64 = conn
+        .query_row("SELECT COUNT(*) FROM index_universe", [], |r| r.get(0))
+        .unwrap_or(0);
+    let latest = mx.unwrap_or_default();
+    let (st, note) = if latest.is_empty() {
+        (St::Missing, "import_log 无记录".to_string())
+    } else {
+        let (s, n) = cmp_status(&latest, basis_fact);
+        (
+            s,
+            if n.is_empty() {
+                format!("指数日线:{n_idx} 只,{days} 日")
+            } else {
+                n
+            },
+        )
+    };
+    Section {
+        name,
+        st,
+        latest: latest.clone(),
+        note,
+        detail: json!({"indices": n_idx, "days": days, "latest_day": latest}),
+    }
+}
+
+/// 财务库:financial.duckdb(fin_import_log 状态计数 + src_gpcw 最新期;独立期节奏不判 stale)
+fn sec_finance() -> Section {
+    let name = "finance";
+    let conn = match ro_open("F:/A-data/financial.duckdb") {
+        Ok(c) => c,
+        Err(e) if is_lock_err(&e) => {
+            return Section {
+                name,
+                st: St::Busy,
+                latest: String::new(),
+                note: "财务库被占用(写入中?)".into(),
+                detail: json!(null),
+            };
+        }
+        Err(e) if is_missing_err(&e) => {
+            return Section {
+                name,
+                st: St::Missing,
+                latest: String::new(),
+                note: "财务库文件不存在".into(),
+                detail: json!(null),
+            };
+        }
+        Err(e) => {
+            return Section {
+                name,
+                st: St::Unknown,
+                latest: String::new(),
+                note: format!("打开失败: {e}"),
+                detail: json!(null),
+            };
+        }
+    };
+    let mut status_cnt = serde_json::Map::new();
+    let mut status_txt = String::new();
+    let mut fail_n = 0i64;
+    if let Ok(rows) = conn
+        .prepare("SELECT status, COUNT(*) FROM fin_import_log GROUP BY status ORDER BY status")
+        .and_then(|mut s| {
+            s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+                .map(|it| it.filter_map(|x| x.ok()).collect::<Vec<_>>())
+        })
+    {
+        for (k, v) in rows {
+            if k == "fail" {
+                fail_n = v;
+            }
+            if !status_txt.is_empty() {
+                status_txt.push(' ');
+            }
+            status_txt.push_str(&format!("{k}={v}"));
+            status_cnt.insert(k, json!(v));
+        }
+    }
+    let period: Option<i64> = conn
+        .query_row(
+            "SELECT CAST(MAX(report_date) AS BIGINT) FROM src_gpcw",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    let latest = period.map(|p| p.to_string()).unwrap_or_default();
+    let (st, note) = if fail_n > 0 {
+        (
+            St::Stale,
+            format!("src_gpcw 最新期 {latest};fin_import_log 有 {fail_n} 个 fail 待补漏"),
+        )
+    } else {
+        (
+            St::Ok,
+            format!("src_gpcw 最新期 {latest};导入状态 {status_txt}"),
+        )
+    };
+    Section {
+        name,
+        st,
+        latest,
+        note,
+        detail: json!({"latest_period": period, "import_status": status_cnt}),
+    }
+}
+
+/// _state 汇读:通道健康.json + v2_health.json(只读文件,不碰网络)
+fn sec_state() -> (Section, Section) {
+    let ch_path = "F:/A-data/_state/分钟/通道健康.json";
+    let channel = match std::fs::read_to_string(ch_path) {
+        Err(_) => Section {
+            name: "channel",
+            st: St::Missing,
+            latest: String::new(),
+            note: "通道健康.json 不存在(通道巡检未跑?)".into(),
+            detail: json!(null),
+        },
+        Ok(s) => match serde_json::from_str::<Value>(&s) {
+            Err(e) => Section {
+                name: "channel",
+                st: St::Unknown,
+                latest: String::new(),
+                note: format!("解析失败: {e}"),
+                detail: json!(null),
+            },
+            Ok(v) => {
+                let meta = &v["_meta"];
+                let alive = meta["primary_alive"].as_bool().unwrap_or(false);
+                let checked = meta["checked_at"].as_str().unwrap_or("").to_string();
+                let probes: Vec<String> = v
+                    .as_object()
+                    .map(|o| {
+                        o.keys()
+                            .filter(|k| k.as_str() != "_meta")
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let alive_n = v
+                    .as_object()
+                    .map(|o| {
+                        o.iter()
+                            .filter(|(k, x)| {
+                                k.as_str() != "_meta" && x["ok"].as_bool() == Some(true)
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0);
+                Section {
+                    name: "channel",
+                    st: if alive { St::Ok } else { St::Stale },
+                    latest: checked,
+                    note: format!(
+                        "主通道{};探活 {}/{}",
+                        if alive { "存活" } else { "失活" },
+                        alive_n,
+                        probes.len()
+                    ),
+                    detail: v,
+                }
+            }
+        },
+    };
+    let h_path = "F:/A-data/_state/v2_health.json";
+    let health = match std::fs::read_to_string(h_path) {
+        Err(_) => Section {
+            name: "v2_health",
+            st: St::Missing,
+            latest: String::new(),
+            note: "v2_health.json 不存在(健康检查未跑?)".into(),
+            detail: json!(null),
+        },
+        Ok(s) => match serde_json::from_str::<Value>(&s) {
+            Err(e) => Section {
+                name: "v2_health",
+                st: St::Unknown,
+                latest: String::new(),
+                note: format!("解析失败: {e}"),
+                detail: json!(null),
+            },
+            Ok(v) => {
+                let status = v["status"].as_str().unwrap_or("?").to_string();
+                let time = v["time"].as_str().unwrap_or("").to_string();
+                let warns = v["warns"].as_array().map(|a| a.len()).unwrap_or(0);
+                let fails = v["fails"].as_array().map(|a| a.len()).unwrap_or(0);
+                Section {
+                    name: "v2_health",
+                    st: if status == "FAIL" { St::Stale } else { St::Ok },
+                    latest: time,
+                    note: format!("健康检查 {status}(warn {warns} / fail {fails})"),
+                    detail: json!({"status": status, "warns": warns, "fails": fails}),
+                }
+            }
+        },
+    };
+    (channel, health)
+}
+
+pub fn cmd_status(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut as_json = false;
+    for a in args {
+        match a.as_str() {
+            "--json" => as_json = true,
+            other => return Err(format!("bad_args: status 未知参数 {other}").into()),
+        }
+    }
+    let t0 = std::time::Instant::now();
+    let fact = sec_fact();
+    let basis_fact = if fact.latest.len() == 10 && fact.st == St::Ok {
+        Some(fact.latest.clone())
+    } else {
+        None
+    };
+    let biz = sec_biz(basis_fact.as_deref());
+    let basis_biz = if biz.latest.len() == 10 && biz.st == St::Ok {
+        Some(biz.latest.clone())
+    } else {
+        None
+    };
+    let ind = sec_ind(basis_biz.as_deref());
+    let index = sec_index(basis_fact.as_deref());
+    let finance = sec_finance();
+    let (channel, health) = sec_state();
+    let sections = vec![fact, biz, ind, index, finance, channel, health];
+    let (mut n_stale, mut n_missing, mut n_busy) = (0, 0, 0);
+    for s in &sections {
+        match s.st {
+            St::Stale => n_stale += 1,
+            St::Missing => n_missing += 1,
+            St::Busy => n_busy += 1,
+            _ => {}
+        }
+    }
+    out(&format!(
+        "[status] 全链路数据新鲜度(基准:事实层 {}){}",
+        sections[0].latest,
+        if n_busy > 0 {
+            format!(";{n_busy} 库被占用(busy 不计失败)")
+        } else {
+            String::new()
+        }
+    ));
+    for s in &sections {
+        out(&format!(
+            "  {:<11} {} {:<16} {}",
+            s.name,
+            s.st.mark(),
+            s.latest,
+            s.note
+        ));
+    }
+    let verdict = if n_stale + n_missing > 0 {
+        format!("FAIL:{n_stale} stale / {n_missing} missing")
+    } else {
+        "OK".to_string()
+    };
+    out(&format!(
+        "  结论 {} 耗时 {:.1}s",
+        verdict,
+        t0.elapsed().as_secs_f64()
+    ));
+    if as_json {
+        let data = json!({
+            "basis": sections[0].latest,
+            "sections": sections.iter().map(|s| s.to_json()).collect::<Vec<_>>(),
+            "summary": {"stale": n_stale, "missing": n_missing, "busy": n_busy},
+        });
+        println!("{}", emit::ok("status", &data));
+    }
+    if n_stale + n_missing > 0 {
+        std::process::exit(1);
+    }
+    Ok(())
+}

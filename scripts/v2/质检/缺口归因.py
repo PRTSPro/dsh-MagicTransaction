@@ -7,6 +7,8 @@
 判定:① + ② == 事实层行数 − 业务层行数 即完全对平。
 (2026-09-21 去硬编码:原 3133/546,588 为 9/18 快照,数据前进后失效)
 """
+import json
+import sys
 import time
 
 import duckdb
@@ -62,3 +64,12 @@ print("无因子分布(前 10 只):")
 for x in rows:
     print(f"   {x[0]:<12}{x[1]:>8,} 行   {x[2]} ~ {x[3]}")
 con.close()
+matched = comp == diff
+if "--json" in sys.argv:
+    print(json.dumps({
+        "schema": 1, "ok": matched, "command": "缺口归因",
+        "data": {"fact_rows": n_all, "biz_rows": n_adj, "delta": diff,
+                 "null_price": n_nullp, "no_factor": n_nofac,
+                 "matched": matched, "elapsed_s": round(time.time() - t0)},
+    }, ensure_ascii=False))
+sys.exit(0 if matched else 1)

@@ -20,7 +20,7 @@ r"""
     python 公告PDF归档.py --清理 --止 20260630   # 删除 ann_date ≤ 上季末的文件(索引保留)
 ⚠️ 限速 1.5 秒/个(巨潮低风险但不失礼);年报全文单文件可达数 MB
 """
-import os, sys, time, hashlib
+import os, sys, time, hashlib, json
 from pathlib import Path
 
 import requests
@@ -113,11 +113,19 @@ def purge(con, cutoff):
         f"释放 {freed/1024**3:.2f} GB(索引保留)")
 
 
-def main():
+def main() -> int:
     limit = 50
     if "--limit" in sys.argv:
         limit = int(sys.argv[sys.argv.index("--limit") + 1])
     only_failed = "--补漏" in sys.argv
+    as_json = "--json" in sys.argv
+
+    def emit(ok_, data=None, code="", msg=""):
+        if not as_json:
+            return
+        env = {"schema": 1, "ok": ok_, "command": "公告PDF归档"}
+        env["data" if ok_ else "error"] = data if ok_ else {"code": code, "message": msg}
+        print(json.dumps(env, default=str), flush=True)
 
     import duckdb
     con = duckdb.connect(FDB)
@@ -127,7 +135,8 @@ def main():
         cutoff = sys.argv[sys.argv.index("--止") + 1]
         purge(con, cutoff)
         con.close()
-        return
+        emit(True, {"mode": "purge", "cutoff": cutoff})
+        return 0
 
     batch = fetch_batch(con, limit, only_failed)
     log(f"待归档 {len(batch)} 个(限速 1.5s/个,预计 {len(batch)*2/60:.0f} 分钟)")
@@ -153,7 +162,13 @@ def main():
     log(f"本批:成功 {ok} / 已存在 {skip} / 失败 {fail}")
     log(f"归档库现状:{n:,} 个 PDF,共 {(total or 0)/1024**2:.1f} MB")
     con.close()
+    emit(not fail, {
+        "mode": "purge" if "--清理" in sys.argv else "archive",
+        "batch": len(batch), "ok": ok, "exists": skip, "failed": fail,
+        "library": n, "total_mb": round((total or 0) / 1024**2, 1),
+    }, code="partial_fail", msg=f"本批 {fail} 个归档失败(--补漏 可重试)")
+    return 1 if fail else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

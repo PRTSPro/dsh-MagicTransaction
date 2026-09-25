@@ -19,6 +19,7 @@
 | Rust 四环工作流详情 / workspace / 冷编清单 | .agents/docs/Rust工作流与分层.md |
 | 关键路径 / 数据规格速查 | .agents/docs/关键路径与数据规格.md |
 | v2 管线配方（日更十步 / 质检 / 财务） | .agents/docs/高频任务配方.md |
+| CLI 接口规范（envelope schema=1 / 退出码 0-3 / status 口径） | .agents/docs/CLI接口规范.md |
 | 已知陷阱全集（动手前命中场景先查） | .agents/docs/已知陷阱.md |
 | 工作区目录 / 命名 / 存放边界细则 | .agents/docs/文件与工作区约定.md |
 | sim_train 迁移进度 / 契约映射（Python→Rust） | .agents/docs/sim_train迁Rust契约映射.md |
@@ -108,6 +109,11 @@ A 股分钟级行情库：**后复权 1min（35.3 亿行 × 4304 交易日）、
 ### Rust 引擎速查（四环详情：.agents/docs/Rust工作流与分层.md）
 
 - 判据：长期重复运行的计算/写入 → Rust（scripts/md_tools），单二进制制品模式，日更运维永不触发编译
+- 子命令（2026-09-25 起全量 CLI 化，接口契约见 .agents/docs/CLI接口规范.md）：
+  `build-biz`（复权入库）/ `build-ind`（指标）/ `query-ind`（现算）/ `archive-month`（月归档）/
+  `status`（全链路新鲜度只读聚合，基准=事实层最新日，busy 不计失败）——
+  全部支持 `--json`（envelope schema=1 走 stdout）+ 退出码 0/1/2/3（bad_args→2 / rejected·db_locked→1）；
+  未知参数 fail fast（不再静默忽略）
 - 四环（全部经 build.py 包装，实测基线）：编辑环 check（0.5~0.8 秒）→ 验证环 test --release（约 1.7 秒）→
   lint 门 clippy --release + 格式门 fmt -- --check → 交付环 build --release（增量 6.6 秒 / no-op 0.6 秒）
 - **dev profile 全面禁用**：碰 dev = DuckDB C++ 冷编 10~30 分钟 + 7.4 GB —— build.py 硬性拦截

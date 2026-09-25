@@ -80,6 +80,12 @@ def main():
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     json.dump(result, open(OUT, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
     print(f"主通道({'腾讯 m1'})" + ("存活 ✓" if primary_alive else "失活 ✗ → 启用备用通道,检查巡检详情"))
+    if "--json" in sys.argv:
+        env = {"schema": 1, "ok": primary_alive, "command": "通道巡检",
+               "data": {"probes": {k: v for k, v in result.items() if k != "_meta"},
+                        "primary_alive": primary_alive,
+                        "checked_at": result["_meta"]["checked_at"]}}
+        print(json.dumps(env))
     sys.exit(0 if primary_alive else 1)
 
 

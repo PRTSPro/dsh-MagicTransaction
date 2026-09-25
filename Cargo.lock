@@ -750,6 +750,7 @@ name = "md_tools"
 version = "0.1.0"
 dependencies = [
  "duckdb",
+ "serde_json",
 ]
 
 [[package]]
