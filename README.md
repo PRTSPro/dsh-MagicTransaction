@@ -4,7 +4,7 @@ A 股分钟级行情数据库（Parquet 落地 + DuckDB 查询入口）。**现�
 
 | 层 | 定位 | 内容 | 覆盖 |
 |:--|:--|:--|:--|
-| **v2 活层** | 生产主线 | `parquet_v2\`（月分区事实层）+ `minute_v2.duckdb`（后复权/派生）+ `indicators.duckdb` + `financial.duckdb` | 至最新交易日 |
+| **v2 活层** | 生产主线 | `parquet_v2\`（月分区事实层）+ `minute_v2.duckdb`（后复权/派生）+ `indicators.duckdb` + `financial.duckdb` + `index.duckdb`（指数日线） | 至最新交易日 |
 
 > 🗄️ **v1 冻结层已于 2026-09-22 退役删除**（`parquet\1min\` 62.3 GB / 5841 文件 / 3,529,767,283 行、
 > `minute.duckdb`、`scripts\{拉取,聚合,校验,监控}\`、建设期进度汇报与拉取状态；5/15/30/60min 派生目录 9/19 已删）。
@@ -24,6 +24,7 @@ A 股分钟级行情数据库（Parquet 落地 + DuckDB 查询入口）。**现�
 | `minute_v2.duckdb` | `minute_1_adj`（后复权）＋ `minute_5/15/30_adj`、`day_adj` 物化表；视图 `minute_60_adj`（60min）、`week_adj`（周K）、`raw_1min`、`raw_adj_factor`；`import_log` 记账；`stock_universe` / `factor_gap` 元数据表 | 151.1 GB，至 9/18 |
 | `indicators.duckdb` | `ind_day` / `ind_30min`（15/5/1min 按需）＋ `ind_log`；指标 MACD(12,26,9)/KDJ(9,3,3)/RSI(6,12,24)/ATR(14) | 17.9 GB，至 9/18 |
 | `financial.duckdb` | `tsh_*` tushare 九表冻结基线（~311 万行，止 2026-09-19）；`src_gpcw` 通达信期文件 120 期原始层；`dic_gpcw_item` 字典；`v_gpcw_core` 核心视图；`ind_calc` 39 个自产指标；`ann_*` 公告事件；`ann_pdf_files` PDF 索引 | 1.6 GB |
+| `index.duckdb` + `parquet_v2\index_day\` | **指数日线库**（2026-09-25 新增）：19 只宽基+中证行业（上证指数 1990-12-19 起）；`idx_day` + `index_universe` + `import_log`；视图 `raw_index_day`、`week_idx` 周K；腾讯 fqkline 免费源，独立库不与 minute_v2 互斥 | 97,114 行，至 9/24 |
 | `ann_pdf\` | 公告原文 PDF 滚动归档（按季清理文件，索引永久） | — |
 
 **v2 口径**：
@@ -106,7 +107,7 @@ Rust 引擎源码改动后：`%PY% scripts\md_tools\build.py build --release`（
 - **v1 退役（2026-09-22）**：退役前实测五频率每日根数精确一致（241/48/16/8/4）、行数守恒，
   聚合数值与 DuckDB 独立重算及 tushare 外部真值全部一致；3 次整机硬断电期间原子落盘零损坏。
   数据已全量备份至 `E:\A-data_backup\v1_退役_20260922\`（5841 文件 / 3,529,767,283 行 / 抽样哈希 20-20 一致）
-- **v2 质检体系**：T1 结构 / T2 全量对账 / T3 质量抽查 / T4 因子 / T5 业务层 / T6 指标库；
+- **v2 质检体系**：T1 结构 / T2 全量对账 / T3 质量抽查 / T4 因子 / T5 业务层 / T6 指标库 / T7 指数库；
   差额 546,588 行构成完全对平（NULL 价占位 3,133 + 无因子 543,455，2026-09-21 实测）
 - **指标口径**：ewm 严格对齐 pandas 默认（adjust=False + ignore_na=False）；增量以 900 根预热接力，
   与全量重算差 ≤1e-9（oracle 互验见 `工作区\指标库_20260919\01_指标互验.py`）

@@ -1,0 +1,485 @@
+# -*- coding: utf-8 -*-
+r"""
+T4i · 落地_指数日线腾讯(免费源)
+================================
+指数库日线链路:腾讯 fqkline(免费 HTTP)→ parquet_v2\index_day\<年>.parquet
++ index.duckdb(idx_day / index_universe / import_log)。独立库,不触碰 minute_v2。
+
+实测依据(工作区\指数数据库_20260925\_打样报告.md,口径已冻结):
+- 网关 https://proxy.finance.qq.com/ifzqgtimg/appstock/app/fqkline/get(⚠️ 必须 trust_env=False)
+- param=<代码>,day,<start>,<end>,<count>,bfq;单次上限 2000 根;date 带横线
+- 行序 [date, open, close, high, low, vol手](O/C/H/L;24 排列穷举 183/183 唯一全命中)
+- vol 单位=手(×100=股,新浪 volume 互证);无 amount(置 NULL,不估算)
+- 指数无复权概念;源第三位小数有毛刺(官方两位)→ 对账容差 0.01
+- 已知源瑕疵:≈0.15% H/L 互串(2015 年前),原样入库不修正,质检门对近 2 年零容忍
+
+用法:
+    python 指数日线腾讯.py --dry-run           # 预览缺失交易日
+    python 指数日线腾讯.py                     # 日更:import_log 缺日自动补(幂等)
+    python 指数日线腾讯.py --日期 20260925     # 强制重跑指定交易日(逗号分隔)
+    python 指数日线腾讯.py --回补 [--force]    # 全历史回补(建库用;库非空需 --force 清空重建)
+    python 指数日线腾讯.py --验证 sh000001     # 重拉近 250 根与库内逐值比对
+    python 指数日线腾讯.py --json ...          # 机器接口:末尾输出 JSON 摘要
+"""
+import os
+import sys
+import time
+import json
+import argparse
+from datetime import datetime, date, timedelta
+
+import pandas as pd
+import requests
+
+for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]:
+    os.environ.pop(k, None)
+
+from pathlib import Path
+ROOT = Path(r"F:\A-data")
+OUT_DIR = ROOT / "parquet_v2" / "index_day"
+META_DIR = ROOT / "元数据"
+DB_PATH = ROOT / "index.duckdb"
+GW = "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/fqkline/get"
+PAUSE = 0.3                      # 礼貌间隔(秒/请求)
+TOL = 0.01                       # 对账容差(腾讯两位 vs 三位小数口径差)
+
+# 冻结清单(打样报告 19/19 可用):腾讯代码, ts_code, 名称
+INDEXES = [
+    ("sh000001", "000001.SH", "上证指数"),
+    ("sz399001", "399001.SZ", "深证成指"),
+    ("sz399006", "399006.SZ", "创业板指"),
+    ("sh000016", "000016.SH", "上证50"),
+    ("sh000688", "000688.SH", "科创50"),
+    ("sh000300", "000300.SH", "沪深300"),
+    ("sh000905", "000905.SH", "中证500"),
+    ("sh000852", "000852.SH", "中证1000"),
+    ("sz399102", "399102.SZ", "创业板综"),
+    ("sh000910", "000910.SH", "300能源"),
+    ("sh000911", "000911.SH", "300材料"),
+    ("sh000912", "000912.SH", "300工业"),
+    ("sh000913", "000913.SH", "300可选"),
+    ("sh000914", "000914.SH", "300消费"),
+    ("sh000915", "000915.SH", "300医药"),
+    ("sh000916", "000916.SH", "300金融"),
+    ("sh000917", "000917.SH", "300信息"),
+    ("sh000918", "000918.SH", "300电信"),
+    ("sh000919", "000919.SH", "300公用"),
+]
+COLS = ["ts_code", "trade_date", "open", "high", "low", "close", "vol", "amount"]
+
+_next = [0.0]
+JSON_MODE = False
+_json_events = []
+
+
+def throttle():
+    now = time.monotonic()
+    t = max(now, _next[0])
+    _next[0] = t + PAUSE
+    if t > now:
+        time.sleep(t - now)
+
+
+def log(msg):
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def jemit(event):
+    if JSON_MODE:
+        _json_events.append(event)
+
+
+_session = None
+
+
+def session():
+    global _session
+    if _session is None:
+        _session = requests.Session()
+        _session.trust_env = False      # 绕开 Windows 系统代理(关键)
+        _session.headers.update({"User-Agent": "Mozilla/5.0", "Referer": "https://gu.qq.com/"})
+    return _session
+
+
+def renew():
+    global _session
+    try:
+        _session.close()
+    except Exception:
+        pass
+    _session = None
+
+
+def fetch_day(key, start, end, count=2000):
+    """腾讯日线窗口:[start,end] 内最近 min(count,窗口根数) 根,升序返回。
+    空返回与异常均重试并换新连接(网关节点粘性);返回 [] / None(最终失败)"""
+    for attempt in range(4):
+        if attempt:
+            renew()
+        try:
+            throttle()
+            r = session().get(GW, params={
+                "param": f"{key},day,{start},{end},{count},bfq"}, timeout=20)
+            node = r.json().get("data", {}).get(key, {})
+            bars = node.get("day") or []
+            if bars:
+                return bars
+            if attempt == 3:
+                return []
+            time.sleep(0.5 * (attempt + 1))
+        except Exception as e:
+            if attempt == 3:
+                log(f"  {key} 拉取失败: {str(e)[:100]}")
+                return None
+            time.sleep(2 * (attempt + 1))
+    return None
+
+
+def backfill(key):
+    """双游标回溯全历史:返回 (升序原始行, 翻页数)"""
+    seen, end, pages = {}, "2030-01-01", 0
+    while pages < 30:
+        bars = fetch_day(key, "1990-01-01", end, 2000)
+        pages += 1
+        if bars is None:
+            return None, pages
+        if not bars:
+            break
+        for b in bars:
+            seen[b[0]] = b
+        if len(bars) < 2000:
+            break
+        first = bars[0][0].replace("-", "")
+        end = (datetime.strptime(first, "%Y%m%d") - timedelta(days=1)).strftime("%Y-%m-%d")
+    return [seen[k] for k in sorted(seen)], pages
+
+
+def to_rows(ts_code, bars):
+    """原始行 → 库行:(ts_code, date, O, H, L, C, vol股, None)
+    腾讯序 [date, O, C, H, L, vol手] → 取 [1],[3],[4],[2];vol ×100 存股"""
+    out = []
+    for b in bars:
+        d = b[0].replace("-", "")
+        out.append((ts_code,
+                    date(int(d[:4]), int(d[4:6]), int(d[6:8])),
+                    float(b[1]), float(b[3]), float(b[4]), float(b[2]),
+                    int(round(float(b[5]) * 100)), None))
+    return out
+
+
+def sanity_bad(rows):
+    """O/C/H/L 解析一致性:返回违例行数(源毛刺,记录不阻断)"""
+    n = 0
+    for _, _, o, h, l, c, _, _ in rows:
+        if not (h >= max(o, c) - TOL and l <= min(o, c) + TOL and h >= l - TOL):
+            n += 1
+    return n
+
+
+def trade_days():
+    """交易日历(is_open==1);15:30 前不含当日"""
+    cal = pd.read_csv(META_DIR / "交易日历.csv", dtype={"cal_date": str})
+    days = sorted(set(cal[cal["is_open"] == 1]["cal_date"].tolist()))
+    now = datetime.now()
+    today = now.strftime("%Y%m%d")
+    if now.hour < 15 or (now.hour == 15 and now.minute < 30):
+        return [d for d in days if d < today]
+    return [d for d in days if d <= today]
+
+
+def write_year(rows):
+    """按年落事实层年文件(读旧合并 → tmp → os.replace 原子换名)"""
+    if not rows:
+        return
+    by_year = {}
+    for r in rows:
+        by_year.setdefault(r[1].year, []).append(r)
+    for y, part in sorted(by_year.items()):
+        out = OUT_DIR / f"{y}.parquet"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        df = pd.DataFrame(part, columns=COLS)
+        if out.exists():
+            old = pd.read_parquet(out)
+            old["trade_date"] = pd.to_datetime(old["trade_date"]).dt.date
+            df = pd.concat([old, df], ignore_index=True).drop_duplicates(
+                subset=["ts_code", "trade_date"])
+        df.sort_values(["ts_code", "trade_date"]).to_parquet(
+            str(out) + ".tmp", index=False, compression="snappy")
+        os.replace(str(out) + ".tmp", out)
+
+
+def ensure_db(con):
+    con.execute("""CREATE TABLE IF NOT EXISTS idx_day(
+        ts_code VARCHAR, trade_date DATE, open DOUBLE, high DOUBLE,
+        low DOUBLE, close DOUBLE, vol BIGINT, amount DOUBLE)""")
+    con.execute("""CREATE TABLE IF NOT EXISTS index_universe(
+        ts_code VARCHAR, tx_code VARCHAR, name VARCHAR, market VARCHAR,
+        first_date DATE, last_date DATE, rows BIGINT, source VARCHAR)""")
+    con.execute("""CREATE TABLE IF NOT EXISTS import_log(
+        freq VARCHAR, trade_date DATE, rows BIGINT, imported_at TIMESTAMP)""")
+    # 视图挂事实层目录(目录扫描不认 .tmp 半成品,绕开 glob 陷阱);
+    # 目录尚不存在(未回补)时跳过,下次运行 ensure_db 自愈补建
+    try:
+        con.execute(f"""CREATE VIEW IF NOT EXISTS raw_index_day AS
+            SELECT * FROM read_parquet('{OUT_DIR.as_posix()}')""")
+    except Exception:
+        pass
+    con.execute("""CREATE VIEW IF NOT EXISTS week_idx AS
+        SELECT ts_code, date_trunc('week', trade_date)::DATE AS week_start,
+               first(open ORDER BY trade_date) AS open, max(high) AS high,
+               min(low) AS low, last(close ORDER BY trade_date) AS close,
+               sum(vol) AS vol, sum(amount) AS amount
+        FROM idx_day GROUP BY ts_code, week_start""")
+
+
+def refresh_universe(con):
+    con.execute("DELETE FROM index_universe")
+    vals = ", ".join(f"('{tx}','{ts}','{nm}','{ts[-2:]}')"
+                     for tx, ts, nm in INDEXES)
+    con.execute(f"""INSERT INTO index_universe
+        SELECT i.ts, i.tx, i.nm, i.mkt, MIN(d.trade_date), MAX(d.trade_date),
+               COUNT(*), 'tencent'
+        FROM (VALUES {vals}
+              ) AS i(tx, ts, nm, mkt)
+        LEFT JOIN idx_day d ON d.ts_code = i.ts
+        GROUP BY i.tx, i.ts, i.nm, i.mkt""")
+
+
+def load_days(con, days, rows_by_date, force=False):
+    """入库 + import_log 记账(同事务,断电零残账);返回 (落库日数, sanity违例行)"""
+    bad = 0
+    n_days = 0
+    now = datetime.now()
+    for d in days:
+        rows = rows_by_date.get(d, [])
+        if not rows and not force:
+            continue
+        bad += sanity_bad(rows)
+        dd = date(int(d[:4]), int(d[4:6]), int(d[6:]))
+        con.execute("BEGIN TRANSACTION")
+        try:
+            con.execute("DELETE FROM idx_day WHERE trade_date = ?", [dd])
+            if rows:
+                con.executemany(
+                    "INSERT INTO idx_day VALUES (?, ?, ?, ?, ?, ?, ?, ?)", rows)
+            con.execute("DELETE FROM import_log WHERE freq='day' AND trade_date = ?", [dd])
+            con.execute("INSERT INTO import_log VALUES ('day', ?, ?, ?)",
+                        [dd, len(rows), now])
+            con.execute("COMMIT")
+        except Exception:
+            con.execute("ROLLBACK")
+            raise
+        n_days += 1
+    return n_days, bad
+
+
+def missing_from_log(con):
+    """日更缺日 = 交易日历 ∩ (import_log.max(freq='day'), today]
+    交易日历仅 2009 起;若库里已有更早数据(回补过),缺口以 import_log 为准"""
+    row = con.execute(
+        "SELECT MAX(trade_date) FROM import_log WHERE freq='day'").fetchone()
+    days = trade_days()
+    if row[0] is None:
+        return days, None
+    last = row[0].strftime("%Y%m%d")
+    return [d for d in days if d > last], last
+
+
+def pull_window(keys, start_day, end_day, count):
+    """按清单窗口拉取 → {YYYYMMDD: [(行)…]};返回 (rows_by_date, fails)"""
+    rows_by_date, fails = {}, []
+    for tx, ts, _ in keys:
+        bars = fetch_day(tx, start_day, end_day, count)
+        if bars is None:
+            fails.append(tx)
+            continue
+        if not bars:
+            log(f"  {tx} 窗口空返回(网关),跳过")
+            fails.append(tx)
+            continue
+        for r in to_rows(ts, bars):
+            d = r[1].strftime("%Y%m%d")
+            rows_by_date.setdefault(d, []).append(r)
+    return rows_by_date, fails
+
+
+def write_and_load(con, days, rows_by_date, force=False):
+    """事实层落盘 → 业务库入库;返回 (落盘日, 落库日, 违例行)"""
+    all_rows = [r for d in days for r in rows_by_date.get(d, [])]
+    write_year(all_rows)
+    n_file = sum(1 for d in days if rows_by_date.get(d))
+    n_db, bad = load_days(con, days, rows_by_date, force)
+    return n_file, n_db, bad
+
+
+def run_backfill(args):
+    import duckdb
+    con = duckdb.connect(str(DB_PATH))
+    ensure_db(con)
+    n = con.execute("SELECT COUNT(*) FROM idx_day").fetchone()[0]
+    if n and not args.force:
+        con.close()
+        log(f"idx_day 已有 {n:,} 行;重建请加 --force(清空 idx_day/import_log 后重拉)")
+        return 2
+    if args.force:
+        con.execute("DELETE FROM idx_day")
+        con.execute("DELETE FROM import_log WHERE freq='day'")
+    log(f"全历史回补 {len(INDEXES)} 只(单次 2000 根,双游标翻页,节流 {PAUSE}s)")
+    t0 = time.time()
+    all_rows, stat = [], []
+    for i, (tx, ts, nm) in enumerate(INDEXES, 1):
+        bars, pages = backfill(tx)
+        if bars is None:
+            log(f"  [{i}/{len(INDEXES)}] {tx} {nm} 拉取失败,中止(可重跑,幂等)")
+            con.close()
+            return 1
+        rows = to_rows(ts, bars)
+        bad = sanity_bad(rows)
+        stat.append((ts, nm, len(rows), rows[0][1], rows[-1][1], bad))
+        all_rows.extend(rows)
+        log(f"  [{i}/{len(INDEXES)}] {nm}({ts}) {len(rows):,} 根 "
+            f"{rows[0][1]} ~ {rows[-1][1]},违例 {bad}")
+    log("落事实层年文件…")
+    write_year(all_rows)
+    log("入库 idx_day(单事务)+ import_log 按日记账…")
+    rows_by_date = {}
+    for r in all_rows:
+        rows_by_date.setdefault(r[1].strftime("%Y%m%d"), []).append(r)
+    days = sorted(rows_by_date)
+    con.execute("BEGIN TRANSACTION")
+    try:
+        con.executemany("INSERT INTO idx_day VALUES (?, ?, ?, ?, ?, ?, ?, ?)", all_rows)
+        now = datetime.now()
+        con.executemany("INSERT INTO import_log VALUES ('day', ?, ?, ?)",
+                        [(date(int(d[:4]), int(d[4:6]), int(d[6:])),
+                          len(rows_by_date[d]), now) for d in days])
+        con.execute("COMMIT")
+    except Exception:
+        con.execute("ROLLBACK")
+        raise
+    refresh_universe(con)
+    total_bad = sum(s[5] for s in stat)
+    log(f"回补完成:{len(stat)} 只 / {len(all_rows):,} 行 / {len(days):,} 个交易日 / "
+        f"sanity 违例 {total_bad}(2015 前源毛刺)/ 耗时 {time.time()-t0:.0f}s")
+    jemit({"event": "backfill", "indexes": len(stat), "rows": len(all_rows),
+           "days": len(days), "sanity_bad": total_bad,
+           "stat": [{"ts_code": s[0], "name": s[1], "rows": s[2],
+                     "first": str(s[3]), "last": str(s[4]), "bad": s[5]}
+                    for s in stat]})
+    con.close()
+    return 0
+
+
+def run_daily(args):
+    import duckdb
+    con = duckdb.connect(str(DB_PATH))
+    ensure_db(con)
+    if con.execute("SELECT COUNT(*) FROM idx_day").fetchone()[0] == 0 and not args.日期:
+        con.close()
+        log("index.duckdb 为空:先执行 --回补 建库")
+        return 2
+    days, last = missing_from_log(con)
+    if args.日期:
+        for d in args.日期.split(","):
+            d = d.strip().replace("-", "")
+            if d and d not in days:
+                days.append(d)
+        days.sort()
+    if last is None and not args.日期:
+        con.close()
+        log("index.duckdb 为空:先执行 --回补 建库")
+        return 2
+    if not days:
+        log(f"无缺失交易日 ✓(已至 {last})")
+        jemit({"event": "daily", "days": 0, "note": f"已至 {last}"})
+        con.close()
+        return 0
+    if args.dry_run:
+        log(f"缺失 {len(days)} 个交易日: {days}")
+        con.close()
+        return 0
+    log(f"缺失 {len(days)} 个交易日({days[0]} ~ {days[-1]}),窗口拉取 {len(INDEXES)} 只")
+    t0 = time.time()
+    start, end = days[0], days[-1]
+    start_s = f"{start[:4]}-{start[4:6]}-{start[6:]}"
+    end_s = f"{end[:4]}-{end[4:6]}-{end[6:]}"
+    rows_by_date, fails = pull_window(INDEXES, start_s, end_s, len(days) + 5)
+    n_file, n_db, bad = write_and_load(con, days, rows_by_date, force=bool(args.日期))
+    if args.日期:
+        refresh_universe(con)
+    log(f"日更完成:事实层 {n_file} 日 / 入库 {n_db} 日 / sanity 违例 {bad} / "
+        f"失败 {len(fails)} 只 / 耗时 {time.time()-t0:.0f}s")
+    if fails:
+        log(f"  失败: {fails}(下次运行按缺日集合自愈)")
+    jemit({"event": "daily", "days": n_db, "sanity_bad": bad, "fails": fails,
+           "range": [start, end]})
+    con.close()
+    return 1 if fails else 0
+
+
+def run_verify(key):
+    import duckdb
+    tx, ts, nm = next(((tx, ts, nm) for tx, ts, nm in INDEXES
+                       if key in (tx, ts)), (None, None, None))
+    if tx is None:
+        log(f"{key} 不在冻结清单内")
+        return 2
+    con = duckdb.connect(str(DB_PATH), read_only=True)
+    old = con.execute(
+        "SELECT trade_date, open, high, low, close, vol FROM idx_day "
+        "WHERE ts_code = ? ORDER BY trade_date DESC LIMIT 250", [ts]).fetchall()
+    con.close()
+    if not old:
+        log(f"{nm}: 库内无数据,先 --回补")
+        return 2
+    bars = fetch_day(tx, "1990-01-01", "2030-01-01", 250)
+    if not bars:
+        log("腾讯拉取为空,无法验证")
+        return 1
+    new = {b[0].replace("-", ""): (float(b[1]), float(b[3]), float(b[4]),
+                                   float(b[2]), int(round(float(b[5]) * 100)))
+           for b in bars}
+    hit = v_hit = 0
+    miss = []
+    for d, o, h, l, c, v in old:
+        k = d.strftime("%Y%m%d")
+        if k not in new:
+            continue
+        no, nh, nl, nc, nv = new[k]
+        if abs(o - no) <= TOL and abs(h - nh) <= TOL \
+           and abs(l - nl) <= TOL and abs(c - nc) <= TOL:
+            hit += 1
+        else:
+            miss.append(k)
+        if v == nv:
+            v_hit += 1
+    n = len(old)
+    ok = hit == n and v_hit == n
+    log(f"验证 {nm}({ts}): 最近 {n} 根,OHLC 一致 {hit}/{n},vol 一致 {v_hit}/{n}"
+        + (" ✓" if ok else f" ⚠️ 不一致样例 {miss[:5]}"))
+    jemit({"event": "verify", "ts_code": ts, "n": n, "ohlc_hit": hit,
+           "vol_hit": v_hit, "ok": ok})
+    return 0 if ok else 1
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--日期", type=str, default="", help="强制重跑指定交易日(逗号分隔)")
+    ap.add_argument("--回补", action="store_true", help="全历史回补(建库)")
+    ap.add_argument("--force", action="store_true", help="回补时清空重建")
+    ap.add_argument("--验证", type=str, default="", help="重拉近 250 根与库内比对")
+    ap.add_argument("--json", action="store_true", help="机器接口:末尾输出 JSON")
+    args = ap.parse_args()
+    JSON_MODE = args.json
+
+    if args.验证:
+        code = args.验证.strip().lower()
+        sys.exit(run_verify(code))
+    if args.回补:
+        sys.exit(run_backfill(args))
+    sys.exit(run_daily(args))
+
+
+if __name__ == "__main__":
+    main()

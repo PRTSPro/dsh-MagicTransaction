@@ -27,6 +27,7 @@ description: A 股数据免费源工程实战手册 — 通达信财务期文件
 | 通达信 bars/quotes | TCP | K线/行情 | 协议失效（见铁律 3） | ❌ 攻坚中 |
 | 通达信快照 finance | TCP `client.finance` | 37 字段最新一期 | 数值疑似 ×10 系数；仅最新期 | ⚠️ 仅作披露探测 |
 | 腾讯 mkline | HTTP 网关 | 1/5/15/30/60min K线 | 深度 800 根硬顶（m1≈3.3 交易日）；无 amount；北交所不覆盖 | ✅ 分钟增量主力 |
+| 腾讯 fqkline | HTTP 网关 | **指数日线全历史**（1990~，单次 2000 根翻页回溯） | 无 amount；北证50 899050 不覆盖（仅新浪有，日线≈4 年）；中证 300 行业系列可用 | ✅ 指数日线主力（2026-09-25 实测） |
 | 巨潮 fulltextSearch | HTTP | 全市场公告事件+PDF 原文 | 标题级（数值需 PDF 解析）；混港股 5 位码 | ✅ 公告流主力 |
 | 新浪财报三表 | HTTP | 39/61/37 科目×100 期 | 科目窄、逐股请求慢 | 备用 |
 | 东财 datacenter | HTTP | 分红送转/审计意见等 | **会封 IP**（>5/s、200/分），必须串行限速 1s+ | 备用 |
@@ -52,6 +53,27 @@ bars = r.json()["data"]["sh600519"]["m1"]
 ```
 
 落地参考实现：`F:\A-data\scripts\v2\落地\分钟腾讯日更.py`（缺失日自动回补+幂等合并+验证模式）。
+
+### 2b. 腾讯指数日线（指数库主力，2026-09-25 实测）
+
+```python
+GW = "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/fqkline/get"
+r = s.get(GW, params={"param": "sh000001,day,1990-01-01,2030-01-01,2000,bfq"}, timeout=20)
+bars = r.json()["data"]["sh000001"]["day"]
+# 条目: ["2025-09-12", open, close, high, low, vol(手)]  ⚠️ O/C/H/L 腾讯怪序 + date 带横线
+# ⚠️ 第 6 段复权参数必须带（5 段式一律 bad params）；指数 bfq/qfq 同值（无复权概念）
+# ⚠️ 单次上限 2000 根（2001+ 静默空返回）；窗口语义=[start,end] 内最近 N 根（升序）
+#    全历史回溯：双游标，end=首根日期-1天 翻页，len<2000 即到头（上证指数 5 页 8,560 根）
+# 对账容差 0.01：腾讯两位小数（官方口径）vs 新浪三位小数，1e-6 会全灭（踩过）
+# vol 手×100=股（新浪 volume 互证恰 ×100）；无 amount（新浪指数接口实测也没有），置 NULL 不估算
+```
+
+- 排列判定方法论：拿新浪（字段名无歧义）做基准，24 种列排列穷举同日 OHLC，
+  上证指数 183/183 唯一全命中 (0,2,3,1)=列 x1→O,x3→H,x4→L,x2→C——**列序必须程序化判定，不能目测**。
+- 已知源毛刺：2015-03-27 腾讯对全部指数把 low 填成 high（18/19 只同日），≈0.15% 集中 2015 前；
+  原样入库不修正，质检近期零容忍 + 全历史计数容忍。
+- 落地参考实现：`scripts\v2\落地\指数日线腾讯.py`（T4i；日更/`--回补`/`--验证` 三模式，
+  独立 `index.duckdb`，import_log 按日记账）；任务档案 `工作区\指数数据库_20260925\`。
 
 ## 3. 通达信财务期文件（财务主力源）
 
@@ -132,10 +154,11 @@ r = s.get("http://www.cninfo.com.cn/new/fulltextSearch/full",
 | 资产 | 位置 |
 |:--|:--|
 | 财务主力库 | `financial.duckdb`（tsh_* 基线 / src_gpcw 列位层 / dic_gpcw_item 字典 / v_gpcw_core 155 列 / ind_calc 39 指标 / ann_* 公告事件 / ann_pdf_files PDF 索引 / fin_import_log） |
-| 事实层 | `parquet_v2\1min\`（历史月 `data.parquet` + 当月日切片）+ `adj_factor\<年>.parquet` |
+| 事实层 | `parquet_v2\1min\`（历史月 `data.parquet` + 当月日切片）+ `adj_factor\<年>.parquet` + `index_day\<年>.parquet`（指数日线） |
 | 业务层/指标 | `minute_v2.duckdb`（build-biz 产出；派生表 5/15/30min+日K、视图 60min/周K）+ `indicators.duckdb`（build-ind 产出） |
-| 日更脚本 | `scripts\v2\落地\{分钟腾讯日更, 复权因子xdxr, 财务免费源日更, 财务指标工厂, 财务公告流, 公告PDF归档, 分钟备用通道}.py` |
-| 巡检/质检 | `scripts\v2\质检\{通道巡检, 财务质检}.py` |
+| 指数库 | `index.duckdb`（idx_day 19 只日线 1990~ / index_universe / import_log；视图 raw_index_day、week_idx；指数日线腾讯.py 维护） |
+| 日更脚本 | `scripts\v2\落地\{分钟腾讯日更, 指数日线腾讯, 复权因子xdxr, 财务免费源日更, 财务指标工厂, 财务公告流, 公告PDF归档, 分钟备用通道}.py` |
+| 巡检/质检 | `scripts\v2\质检\{通道巡检, 财务质检, t7_指数}.py` |
 | v1 冻结层(已退役) | `parquet\1min\` + `minute.duckdb`（止 2026-09-16）已于 2026-09-22 删除；全量备份 `E:\A-data_backup\v1_退役_20260922\` |
 | 自动化 | 每交易日 16:35 八步链路（分钟→巡检→因子→build-biz→派生→ind→财务域→质检）；⚠ 2026-09-21 核验本机计划任务未实装，当前人工执行 |
 | 任务档案 | `工作区\{财务数据拉取_20260918, 免费源财务数据调研_20260919, 分钟免费源探测_20260920}\` |
@@ -146,6 +169,8 @@ r = s.get("http://www.cninfo.com.cn/new/fulltextSearch/full",
 |:--|:--|:--|
 | 系统代理劫持 https | ConnectionAborted 10053 | `trust_env=False`（清环境变量不够） |
 | 腾讯网关空返回 | m1 键缺失(status 200) | 空结果重试+换连接 |
+| 腾讯指数日线列序 | OHLC 全错位 | [date,O,C,H,L] 怪序；24 排列穷举程序化判定（183/183），别目测；date 带横线 |
+| 腾讯指数小数毛刺 | 对账 0% 命中 | 腾讯两位 vs 新浪三位小数，容差用 0.01（1e-6 全灭踩过） |
 | columns.py 偏移 | 全表错行 | c001=CN[1]，跳过表头元素 |
 | 营业利润列错位 | 值=单季净利 | 按值锚定，别信列名 |
 | 复权因子落地参数 | 误触全量拉取 | 参数是 `--日期` 不是 `--date` |

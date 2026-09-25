@@ -28,6 +28,7 @@ import t3_数据质量抽查 as t3
 import t4_因子表 as t4
 import t5_业务层 as t5
 import t6_指标库 as t6
+import t7_指数 as t7
 
 
 def main():
@@ -42,6 +43,7 @@ def main():
         ("T4 因子表", lambda: t4.main(allow_partial=partial)),
         ("T5 业务层", lambda: t5.main()),
         ("T6 指标库", lambda: t6.main(allow_partial=partial)),
+        ("T7 指数库", lambda: t7.main()),
     ]:
         buf = io.StringIO()
         try:
