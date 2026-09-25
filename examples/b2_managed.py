@@ -31,6 +31,11 @@ v1 迁移（b2_foundation.py）只搬了入场 + 15 根到期（无状态部分�
   - 加仓抑制：原版持仓期 `if code in positions: continue`；本版 manage 每事件对持仓标的
     发当日 block（成交首日除外），语义等价
   - regime_filter_strong：原版 A/B 关闭态（False），未实现（缺 regime 数据）
+  - **出场确认粒度（2026-09-25 分支 feat/b2-minute，双快照模式实测）**：params
+    `stop_touch` / `partial_touch`（缺省 "day"）—— min = 5min 桶 touch 即时触发、
+    day = 收盘确认（原版口径）。B2 实测：止盈分钟化（partial_touch=min）夏普 1.74→1.80、
+    回撤 -12.9%→-11.2%（收益 -18pp）；**止损分钟化负优化**（+125.7%→+76.9%，超跌反弹
+    策略早盘假止损密集）。双快照（bars_intraday）下出场成交=确认后下一根 5min 桶开盘。
 """
 
 CONFIG = {
@@ -171,6 +176,114 @@ def _plan_anchor(ctx, code, entry_date, entry_price, p):
             "block_from": block_from}
 
 
+def _plan_anchor_min(ctx, code, entry_date, entry_price, p, m5):
+    """锚点前瞻（分钟版，双快照模式）：止损/止盈在 **5min 桶上即时 touch** ——
+    盘中击穿即触发（原版等日线收盘确认），到期仍日线粒度。
+
+    推演状态机（口径对齐 _plan_anchor，差异见各注释）：
+      - stop 初始 = min(entry×0.95, entry − 2×ATR14)；engine_stop = entry×0.90（引擎级）
+      - ATR 追踪：peak 用盘中 **high** 更新（日线版只能看到 close —— 盘中新高在
+        日线粒度不可见，追踪会滞后）；peak 自入场涨幅 > trail_arm 后每桶
+        stop = max(stop, peak − 1.5×ATR, entry×0.95)
+      - 12% 部分止盈：桶 high 触及 entry×1.12 → 卖半（触发桶 label 时刻）+ 保本抬损；
+        当日剩余桶续发重试（卖半被拒场景 = 跌停，罕见）；**同桶若同时触发止损 →
+        只发全卖**（merge 同键去重保首个，全卖涵盖卖半）
+      - 止损：桶 low 击穿 stop/engine_stop → 全卖（触发桶）+ 当日剩余桶 +
+        后续 15 交易日每日开盘重试（跌停封板逐日重试，对齐原版"不卖明天再试"）
+      - 到期：持有满 expire_bars 个交易日的**收盘**（15:00 决策）→ 次根开盘卖 + 15 日开盘重试
+    """
+    bars = ctx.bars()
+    b = bars.loc[bars["ts_code"] == code].sort_values("t").reset_index(drop=True)
+    idx = b.index[b["t"] >= entry_date]
+    if len(idx) == 0:
+        return None
+    b = b.loc[idx[0]:].reset_index(drop=True)
+    if m5 is None or not len(m5):
+        return None          # 分钟快照缺该码（理论上不会：快照按锚点窗导出）
+    m = m5
+    # 确认粒度（拆分定位用）：min = 盘中 5min touch 即时触发；day = 收盘确认（原版口径）。
+    # 缺省 day —— 不动 CONFIG 时的行为 = "确认时点原版 + 下一桶成交"的分钟模式基准。
+    stop_touch = p.get("stop_touch", "day")
+    partial_touch = p.get("partial_touch", "day")
+    entry = float(entry_price)
+    atr = ctx.field(code, "atr_14", at=entry_date) or 0.0
+    pct_stop = entry * p["hard_stop"]
+    stop = min(pct_stop, entry - p["atr_stop_mult"] * atr) if atr > 0 else pct_stop
+    engine_stop = entry * (1.0 + p["stop_loss"])
+    pt_level = entry * (1.0 + p["partial_take"])
+    arm_level = entry * (1.0 + p["trail_arm"])
+    peak, partial = entry, False
+    partial_at: list[str] = []
+    exit_ats: list[str] = []
+    reason = "持有中"
+    exit_i = None
+
+    def _retries(d: str, i: int, trigger_at: str) -> list[str]:
+        """触发桶 + 当日剩余桶 + 后续 15 交易日每日 09:30:00（跌停重试）。"""
+        out = [trigger_at]
+        labels = m.loc[m["d"] == d, "t"].tolist()
+        out += [t for t in labels if t > trigger_at]
+        for j in range(i + 1, min(i + 16, len(b))):
+            out.append(f"{b.loc[j, 't']} 09:30:00")
+        return out
+
+    for i, r in enumerate(b.itertuples(index=False)):
+        d = str(r.t)
+        # ---- 盘中段（任一粒度为 min 才走；touch 判定用 5min 桶）----
+        if stop_touch == "min" or partial_touch == "min":
+            for row in m.loc[m["d"] == d].itertuples(index=False):
+                if peak < row.high:
+                    peak = row.high
+                if atr > 0 and peak >= arm_level:
+                    stop = max(stop, peak - p["trail_atr"] * atr, pct_stop)
+                if not partial and partial_touch == "min" and row.high >= pt_level:
+                    partial = True
+                    stop = max(stop, entry)          # 保本抬损
+                    partial_at.append(str(row.t))
+                if stop_touch == "min" and (row.low < stop or row.low < engine_stop):
+                    exit_i, reason = i, "止损"
+                    exit_ats = _retries(d, i, str(row.t))
+                    # 同桶既 touch 止盈又 touch 止损 → 全卖取代卖半（merge 同键 (time,code,sell)
+                    # 去重保首个，若留同刻 partial 卖半会把全卖顶掉）
+                    partial_at = [t for t in partial_at if t < str(row.t)]
+                    break
+            if exit_i is not None:
+                break
+        # ---- 收盘段（day 粒度部分；逐条对齐原版 _plan_anchor 的日线顺序）----
+        close = float(r.close)
+        if stop_touch == "day":
+            if close > peak:
+                peak = close
+            pnl = (close - entry) / entry
+            if not partial and partial_touch == "day" and pnl > p["partial_take"]:
+                partial = True
+                stop = max(stop, entry)
+                partial_at.append(d + " 15:00:00")
+            if pnl > p["trail_arm"] and atr > 0:
+                stop = max(stop, max(peak - p["trail_atr"] * atr, pct_stop))
+            if close < stop or close < engine_stop:
+                exit_i, reason = i, "止损"
+                exit_ats = _retries(d, i, d + " 15:00:00")
+                partial_at = [t for t in partial_at if t < d + " 15:00:00"]
+                break
+        elif partial_touch == "day" and not partial and (close - entry) / entry > p["partial_take"]:
+            partial = True
+            stop = max(stop, entry)
+            partial_at.append(d + " 15:00:00")
+        if i >= int(p["expire_bars"]):
+            exit_i, reason = i, "到期"
+            exit_ats = _retries(d, i, d + " 15:00:00")   # 收盘确认 → 次根开盘卖
+            break
+    if exit_i is None:
+        return None
+    # 持有期不加仓：block 左端 = **成交日**（决策刻度 = 信号日 15:00，锚点自身
+    # 决策早于成交日不会被滤；日线版用成交日次日起是决策无时刻刻度下的折中）
+    block_from = str(b.loc[0, "t"])
+    return {"partial_at": partial_at, "exit_ats": exit_ats, "reason": reason,
+            "block_from": block_from,
+            "block_to": exit_ats[-1] if exit_ats else None}
+
+
 def manage(ctx):
     """① 锚点出场规划（一次性，每笔试跑买入一个独立持有期）
     ② 组合风控（逐事件，用当前轮真实状态；首轮为幻想状态 → 权益平坦、风控自然惰性）。"""
@@ -180,18 +293,36 @@ def manage(ctx):
     # ---------- ① 锚点出场规划（只需一次；anchors 在整轮内不变）----------
     if not ctx.st.get("__planned__"):
         ctx.st["__planned__"] = True
+        m5 = ctx.intraday()
+        m5_by_code = {c: g for c, g in m5.groupby("ts_code")} if m5 is not None else None
         for a in ctx.anchors().itertuples(index=False):
-            plan = _plan_anchor(ctx, a.ts_code, a.date, a.price, p)
-            if plan is None or not plan["exit_dates"]:
-                continue
-            if plan["partial_date"]:
-                ctx.sell(a.ts_code, frac=0.5, at=plan["partial_date"],
-                         reason=f"部分止盈（{plan['partial_date']}）")
-            for j, d in enumerate(plan["exit_dates"]):
-                ctx.sell(a.ts_code, at=d, reason=plan["reason"] + ("（重试）" if j else ""))
-            # 持有期不加仓（原版 `if code in positions: continue`）——窗口 = 入场日之后~出场（含重试窗）
-            if plan["block_from"]:
-                ctx.block_entries(plan["block_from"], plan["exit_dates"][-1], codes=[a.ts_code])
+            if m5_by_code is not None:
+                # 双快照模式：分钟 touch 推演（出场决策 = 分钟时刻，引擎在 5min 层撮合）
+                plan = _plan_anchor_min(ctx, a.ts_code, a.date, a.price, p,
+                                        m5_by_code.get(a.ts_code))
+                if plan is None:
+                    continue
+                for k, at in enumerate(plan["partial_at"]):
+                    ctx.sell(a.ts_code, frac=0.5, at=at,
+                             reason=f"部分止盈（{at}{'（重试）' if k else ''}）")
+                for k, at in enumerate(plan["exit_ats"]):
+                    ctx.sell(a.ts_code, at=at,
+                             reason=f"{plan['reason']}{'' if k == 0 else '（重试）'}")
+                if plan["block_from"]:
+                    ctx.block_entries(plan["block_from"], plan["block_to"],
+                                      codes=[a.ts_code])
+            else:
+                plan = _plan_anchor(ctx, a.ts_code, a.date, a.price, p)
+                if plan is None or not plan["exit_dates"]:
+                    continue
+                if plan["partial_date"]:
+                    ctx.sell(a.ts_code, frac=0.5, at=plan["partial_date"],
+                             reason=f"部分止盈（{plan['partial_date']}）")
+                for j, d in enumerate(plan["exit_dates"]):
+                    ctx.sell(a.ts_code, at=d, reason=plan["reason"] + ("（重试）" if j else ""))
+                # 持有期不加仓（原版 `if code in positions: continue`）——窗口 = 入场日之后~出场（含重试窗）
+                if plan["block_from"]:
+                    ctx.block_entries(plan["block_from"], plan["exit_dates"][-1], codes=[a.ts_code])
 
     # ---------- ② 组合风控（原版 on_risk；空仓日事件也推进 —— 清仓后暂停需持续生效）----------
     E = ctx.st.get("__eq__")

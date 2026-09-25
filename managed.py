@@ -75,16 +75,18 @@ class ManageCtx:
                  bars_path: str | os.PathLike | None = None,
                  fields: list[str] | None = None,
                  cache: dict[str, Any] | None = None,
-                 anchors_state: "TrialState | None" = None):
+                 anchors_state: "TrialState | None" = None,
+                 intraday_path: str | os.PathLike | None = None):
         self._state = state
         self.today = today
         self.held = sorted(held["ts_code"].tolist())
-        self.st = st  # 跨事件持久（策略自由使用，如每标的峰值/已部分止盈标记）
+        self.st = st  # 跨调用状态（策略自由使用，如每标的峰值/已部分止盈标记）
         self._held = held
         self._decisions: list[dict[str, Any]] = []
         self._blocks: list[dict[str, Any]] = []
         self._scales: list[dict[str, Any]] = []
         self._bars_path = os.fspath(bars_path) if bars_path is not None else None
+        self._intraday_path = os.fspath(intraday_path) if intraday_path is not None else None
         self._fields = [f for f in (fields or []) if f not in ("ts_code", "time")]
         self._cache = cache if cache is not None else {}
         # 锚点来源（契约 §3 修订）：**固定为幻想试跑**，不随迭代轮次漂移（否则锚点集合
@@ -131,6 +133,30 @@ class ManageCtx:
         return b.sort_values(["time", "ts_code"]).reset_index(drop=True)
 
     # ---------- bars 快照字段（含指标列，惰性 + 跨事件缓存） ----------
+
+    def intraday(self) -> pd.DataFrame:
+        """分钟成交快照（双快照模式；未提供 → None）—— 锚点规划的盘中 touch 推演用。
+
+        窗口化快照（每 buy 决策日 +N 交易日），列 ts_code,time,open,high,low,close,vol,amount；
+        时间列 t（字符串 "YYYY-MM-DD HH:MM:SS"，桶**结束**时刻标签）、d（YYYY-MM-DD）。
+        与日线快照同因子前复权化 —— 价格同尺度，止损线可直接比较。
+        """
+        if self._intraday_path is None:
+            return None
+        if "m5" not in self._cache:
+            import duckdb
+            con = duckdb.connect(":memory:")
+            try:
+                p = self._intraday_path.replace("'", "''")
+                self._cache["m5"] = con.execute(
+                    f"SELECT ts_code, CAST(time AS VARCHAR) AS t, "
+                    f"CAST(substr(CAST(time AS VARCHAR),1,10) AS VARCHAR) AS d, "
+                    f"open, high, low, close, vol FROM read_parquet('{p}')").df()
+            except duckdb.Error as e:
+                raise BadArgs(f"ctx.intraday() 读取分钟快照失败：{e}") from e
+            finally:
+                con.close()
+        return self._cache["m5"]
 
     def _ensure_bars(self) -> dict[str, Any]:
         if "idx" in self._cache:
@@ -240,12 +266,14 @@ class ManageResult:
 
 def run_manage(strategy: LoadedStrategy, state_dir: str | os.PathLike,
                bars_path: str | os.PathLike | None = None,
-               anchors_dir: str | os.PathLike | None = None) -> ManageResult:
+               anchors_dir: str | os.PathLike | None = None,
+               bars_intraday_path: str | os.PathLike | None = None) -> ManageResult:
     """逐事件驱动 manage(ctx)：**持仓时刻 ∪ 全部交易日（日结）**各调用一次；st 跨调用持久。
 
     日结事件的理由（契约 §3 修订）：组合风控在**空仓期**仍需推进 —— 清仓后暂停开仓
     必须持续发 block、滚动回撤收窄后才恢复；只按持仓时刻调用会让"暂停"失去载体。
-    bars_path 供 ctx.bars()/ctx.field()（REQUIRES.fields 声明的指标列）使用。
+    bars_path 供 ctx.bars()/ctx.field()（REQUIRES.fields 声明的指标列）使用；
+    bars_intraday_path 供 ctx.intraday()（锚点规划的分钟 touch 推演，双快照模式）。
     """
     if strategy.manage is None:
         raise BadArgs("策略未定义 manage(ctx)")
@@ -265,7 +293,8 @@ def run_manage(strategy: LoadedStrategy, state_dir: str | os.PathLike,
     for t in events:
         ctx = ManageCtx(state, t, state.held_at(t), st,
                         bars_path=bars_path, fields=fields, cache=cache,
-                        anchors_state=anchors_state)
+                        anchors_state=anchors_state,
+                        intraday_path=bars_intraday_path)
         try:
             strategy.manage(ctx)
         except BadArgs:
@@ -282,6 +311,21 @@ def run_manage(strategy: LoadedStrategy, state_dir: str | os.PathLike,
 
 def _side_rank(action: str) -> int:
     return 0 if action == "sell" else 1
+
+
+def _to_td_scalar(s: str, is_ts: bool):
+    """manage 决策的 ISO 字符串 → entries.time 同 dtype（带时刻模式保留时刻）。
+
+    **纯日期补 15:00**（带时刻模式专属）：日结/风控决策以日期串发出（DD 用当日
+    收盘权益算出）——不补会 CAST 成当日 00:00，分钟层在**当日开盘**成交 = 前视；
+    补 15:00（收盘确认时刻）→ 下一根成交 = 次日开盘，与日线 NextOpen 语义一致。
+    """
+    ts = pd.to_datetime(s)
+    if is_ts:
+        if isinstance(s, str) and len(s) == 10:
+            ts = ts + pd.Timedelta(hours=15)
+        return ts
+    return ts.normalize() if hasattr(ts, "normalize") else ts
 
 
 def bars_time_type(bars_path: str | os.PathLike) -> str:
@@ -303,10 +347,15 @@ def fmt_times(times: "Any", t_ty: str) -> "Any":
 
 
 def write_decisions(df: pd.DataFrame, bars_path: str | os.PathLike,
-                    out: str | os.PathLike) -> str:
-    """最终决策序列落盘：time 列按 **bars 快照类型** CAST（引擎的 bars/decisions 类型一致性检查）。"""
+                    out: str | os.PathLike, t_ty: str | None = None) -> str:
+    """最终决策序列落盘：time 列按 **bars 快照类型** CAST（引擎的 bars/decisions 类型一致性检查）。
+
+    t_ty 显式给定时跳过探测（双快照模式：决策 CAST 成 intraday 的 TIMESTAMP 类型，
+    而非 --bars 日线的 DATE —— 引擎在有 intraday 时按 decisions↔intraday 检查一致性）。
+    """
+    if t_ty is None:
+        t_ty = bars_time_type(bars_path)
     import duckdb
-    t_ty = bars_time_type(bars_path)
     d = df.copy()
     d["time"] = fmt_times(d["time"], t_ty)
     if "qty" in d.columns:
@@ -347,11 +396,8 @@ def merge(entries: pd.DataFrame, mgr: ManageResult,
     is_ts = bool((entries["time"].dt.normalize() != entries["time"]).any())
 
     def _to_td(s: str) -> Any:
-        """manage 的 ISO 字符串时间 → entries.time 同 dtype。"""
-        ts = pd.to_datetime(s)
-        if is_ts:
-            return ts
-        return ts.normalize() if hasattr(ts, "normalize") else ts
+        """manage 的 ISO 字符串时间 → entries.time 同 dtype（纯日期补 15:00，见 _to_td_scalar）。"""
+        return _to_td_scalar(s, is_ts)
 
     df = entries.loc[entries["action"] == "buy"].copy()
     if "qty" not in df.columns:

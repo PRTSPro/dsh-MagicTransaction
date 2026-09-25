@@ -45,12 +45,24 @@ def _tstr(times: "Any", t_ty: str) -> "Any":
     return fmt_times(times, t_ty)
 
 
+def _mgr_time_keys(mgr_decisions, t_ty: str):
+    """manage 决策的 (time, code, side) 键集合（time 与引擎 decision_time 同格式）。
+
+    双快照模式（t_ty=TIMESTAMP）：纯日期决策须先补 15:00（_to_td_scalar 同规则）
+    ——引擎侧 decision_time 是补齐后的 "… 15:00:00"，两侧不同变换会匹配不上，
+    剪枝与拒单计数全部失效。
+    """
+    from .managed import _to_td_scalar
+    is_ts = "DATE" != t_ty.upper()
+    t = mgr_decisions["time"].map(lambda s: _to_td_scalar(str(s), is_ts))
+    return set(zip(_tstr(t, t_ty), mgr_decisions["ts_code"], mgr_decisions["action"]))
+
+
 def _rejected_manage_keys(data: dict[str, Any], mgr_decisions, t_ty: str) -> set:
     """本轮被拒的 manage 决策键集合（(time, code, side)）——剪枝用。"""
     if mgr_decisions is None or len(mgr_decisions) == 0:
         return set()
-    keys = set(zip(_tstr(mgr_decisions["time"], t_ty),
-                   mgr_decisions["ts_code"], mgr_decisions["action"]))
+    keys = _mgr_time_keys(mgr_decisions, t_ty)
     return {(r["decision_time"], r["ts_code"], r["side"]) for r in data.get("rejects", [])
             if (r["decision_time"], r["ts_code"], r["side"]) in keys}
 
@@ -70,8 +82,7 @@ def _count_manage_rejects(data: dict[str, Any], mgr_decisions, t_ty: str) -> int
     """终跑拒单中归属 manage 决策的数量（按 (time, code, side) 匹配，契约 §4 上报口径）。"""
     if mgr_decisions is None or len(mgr_decisions) == 0:
         return 0
-    keys = set(zip(_tstr(mgr_decisions["time"], t_ty),
-                   mgr_decisions["ts_code"], mgr_decisions["action"]))
+    keys = _mgr_time_keys(mgr_decisions, t_ty)
     return sum(1 for r in data.get("rejects", [])
                if (r["decision_time"], r["ts_code"], r["side"]) in keys)
 
@@ -138,6 +149,10 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     strat = load(strategy_path)
+    if pl.get("params_override"):
+        # 参数覆盖（对照实验/寻优用）：写回 **config['params'] 本体**（manage/signals 读的是
+        # 模块全局 CONFIG["params"] 同一 dict；strat.params property 每次返回副本，改它无效）
+        strat.config.setdefault("params", {}).update(dict(pl["params_override"]))
     fill_mode = str(pl.get("fill_mode", "close"))  # 闭环默认对齐 sim_train
     defer_max = str(pl.get("defer_max", 0))
     exe = str(pl.get("exe") or STRATEGY_EXE)
@@ -145,7 +160,8 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         raise BadArgs(f"strategy 可执行不存在：{exe}（先 build.py build --release）")
 
     keep = {k: v for k, v in pl.items()
-            if k in ("strategy", "bars", "out_dir", "fill_mode", "defer_max")}
+            if k in ("strategy", "bars", "bars_intraday", "out_dir", "fill_mode", "defer_max",
+                     "params_override")}
     # 回测区间过滤（可选）：快照可向前多备预热余量（指标预热），下单窗口用 start/end 界定
     start, end = pl.get("start"), pl.get("end")
 
@@ -168,6 +184,8 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         size_extra += ["--capital", str(float(pl["capital"]))]
     if pl.get("sell_fill"):                  # 分侧成交时点（对齐 CHESHI：买 T+1 开盘 / 卖触发日收盘）
         size_extra += ["--sell-fill", str(pl["sell_fill"])]
+    if pl.get("bars_intraday"):              # 双快照模式（分钟撮合）：成交 bar 查找走分钟快照
+        size_extra += ["--bars-intraday", str(pl["bars_intraday"])]
 
     # ---------- 单遍路径（无 manage：零回归） ----------
     if strat.manage is None:
@@ -192,16 +210,27 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     # ---------- 两遍路径（manage 契约 §4） ----------
     from .managed import bars_time_type, merge, run_manage, write_decisions
 
+    # 双快照模式下决策 time 的 CAST 基准 = intraday 快照类型（TIMESTAMP）——
+    # 引擎的类型一致性检查按「有 intraday 时 decisions↔intraday」执行
+    t_ty = bars_time_type(pl["bars_intraday"]) if pl.get("bars_intraday") else None
+
     entries = str(out_dir / "entries.parquet")
     info = run_to_parquet(strat, bars, entries)
     entries_df = _clip(pd.read_parquet(entries))
+    if pl.get("bars_intraday"):
+        # 双快照语义：日线信号在 T 收盘确认 → 决策时刻标 **T 日 15:00**（收盘确认时刻），
+        # 5min 撮合层 NextOpen 找 > 15:00 的首根 = T+1 09:35 桶 —— T+1 开盘语义在分钟层保持。
+        # entries.time 带时刻后 merge 的 _to_td 不再 normalize，manage 的分钟卖出决策可直达引擎。
+        entries_df["time"] = (pd.to_datetime(entries_df["time"])
+                              + pd.Timedelta(hours=15))
     # 试跑只喂**买入**（manage 接管出场：信号下跌沿不进试跑，否则试跑持仓被信号卖平）
     buys = entries_df.loc[entries_df["action"] == "buy"]
     if buys.empty:
         raise BadArgs("信号未产生任何买入边沿（entries 无 buy 行）")
     entries_buy = str(out_dir / "entries_buy.parquet")
-    write_decisions(buys, bars, entries_buy)
-    t_ty = bars_time_type(bars)
+    write_decisions(buys, bars, entries_buy, t_ty=t_ty)
+    if t_ty is None:
+        t_ty = bars_time_type(bars)
 
     max_pos = int((strat.params or {}).get("max_positions")
                   or pl.get("max_positions") or 0)
@@ -214,9 +243,11 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     # 每笔入场决策都得到"若成交"事实（价格/日期与终跑同规则），且权益近乎平坦（风控自然惰性，
     # 由后续轮次用真实权益接管）；只喂买入（出场由 manage 接管）
     state_dir = out_dir / "manage_state"
+    trial_extra = (["--bars-intraday", str(pl["bars_intraday"])]
+                   if pl.get("bars_intraday") else [])
     _run_exe(exe, bars, entries_buy, fill_mode, defer_max,
              ["--capital", "1000000000", "--size-fraction", "0.0001",
-              "--trial", "--emit-state", str(state_dir)])
+              "--trial", "--emit-state", str(state_dir)] + trial_extra)
 
     mgr = None
     rounds: list[dict[str, Any]] = []
@@ -231,18 +262,19 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     ref_state: str | None = None
     for i in range(converge):
         state_in = ref_state if ref_state is not None else cur_state
-        mgr = run_manage(strat, state_in, bars_path=bars, anchors_dir=str(state_dir))
+        mgr = run_manage(strat, state_in, bars_path=bars, anchors_dir=str(state_dir),
+                         bars_intraday_path=pl.get("bars_intraday"))
         final = merge(entries_df, mgr)
         more_first = i == 0 or (i + 1 < converge)
         nxt_state = str(out_dir / f"manage_state_r{i + 1}")
         run_extra = extra + (["--trial", "--emit-state", nxt_state] if more_first else [])
-        write_decisions(final, bars, final_path)
+        write_decisions(final, bars, final_path, t_ty=t_ty)
         d = _run_exe(exe, bars, final_path, fill_mode, defer_max, run_extra)
         # 剪枝：被拒的 manage 决策（未成交锚点/已被风控先行卖出）是空操作 → 删除后重跑
         keys = _rejected_manage_keys(d, mgr.decisions, t_ty)
         if keys:
             final = _drop_manage_decisions(final, keys, t_ty)
-            write_decisions(final, bars, final_path)
+            write_decisions(final, bars, final_path, t_ty=t_ty)
             d = _run_exe(exe, bars, final_path, fill_mode, defer_max, run_extra)
         sig = _decisions_digest(final)
         stable = sig == prev_sig
