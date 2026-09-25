@@ -8,7 +8,7 @@
 
 > 本文件供 AI Agent 在本数据库上工作时使用。**动任何东西之前先读完本文件。**
 > 数据与脚本概览 → 同级 `README.md`（人读版）。
-> 可复用技能库 → `.agents\skills\<名字>\SKILL.md`（DSH 项目级技能根，**热加载**，改完即生效）：`free-source-data`（免费数据源工程实战手册）、`mtw`（交易模拟器控制台，输入 `/mtw`；仓库副本 `apps/sim_train/mtw.skill.md`，改完两边同步）。
+> 可复用技能库 → `.agents\skills\<名字>\SKILL.md`（DSH 项目级技能根，**热加载**，改完即生效）：`data-cli`（数据层 CLI 驱动：日更九步/md_tools 五子命令/status 判读/查询三路径）、`strategy-cli`（策略层 CLI 驱动：loop 研发循环/回测五件套/股票池/产物区）、`free-source-data`（免费数据源工程实战手册）、`mtw`（交易模拟器控制台，输入 `/mtw`；仓库副本 `apps/sim_train/mtw.skill.md`，改完两边同步）。
 
 
 ## 索引（详情按需读）
