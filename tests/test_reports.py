@@ -55,6 +55,22 @@ def main() -> int:
         sfile = os.path.join(root, "s.py")
         with open(sfile, "w", encoding="utf-8", newline="") as f:
             f.write("CONFIG={}\n")
+        # 临时指数库（3 行合成数据）——测试不依赖真实 index.duckdb
+        idb = os.path.join(root, "idx.duckdb")
+        import duckdb as _dq
+        _c = _dq.connect(idb)
+        _c.execute("CREATE TABLE idx_day(ts_code VARCHAR, trade_date DATE, close DOUBLE)")
+        _c.execute("INSERT INTO idx_day VALUES ('000300.SH', DATE '2024-01-16', 3000.0), "
+                   "('000300.SH', DATE '2024-01-17', 3060.0), "
+                   "('000300.SH', DATE '2026-08-28', 5000.0)")
+        _c.close()
+        # 迷你 bars 快照（benchmark 段需要读快照算等权曲线）
+        bars_pq = os.path.join(root, "b.parquet")
+        _c2 = _dq.connect(":memory:")
+        _c2.execute("COPY (SELECT * FROM (VALUES ('600000.SH', DATE '2024-01-16', 10.0), "
+                    "('600000.SH', DATE '2024-01-17', 10.5)) AS t(ts_code, time, close)) "
+                    f"TO '{bars_pq}' (FORMAT PARQUET)")
+        _c2.close()
         res = {
             "perf": {"total_return": 0.5, "annualized": 0.2, "max_drawdown": 0.1, "sharpe": 1.2},
             "stats": {"trades": 10, "rejects": 2, "win_rate": 0.6, "equity_final": 150000.0, "total_fees": 12.5},
@@ -67,11 +83,17 @@ def main() -> int:
         rd = write_run_artifacts(res, strategy_path=sfile, strategy_name="t_strat", out_dir=root,
                                  report_root=root, start="20240116", end="20260828",
                                  mode="full", params={"k": 1}, capital=100000.0,
-                                 fill_mode="next_open", sell_fill="close", converge=4)
+                                 fill_mode="next_open", sell_fill="close", converge=4,
+                                 bars_path=bars_pq,
+                                 index_code="000300.SH", index_db=idb)
         files = sorted(os.listdir(rd))
         ok("目录名规范", os.path.basename(rd).endswith("_20240116-20260828_full"), rd)
         for fn in ("metrics.json", "run.json", "report.md", "trades.json", "equity_curve.csv"):
             ok(f"产物 {fn}", fn in files, files)
+        btxt = open(os.path.join(rd, "benchmark_curve.csv"), encoding="utf-8").read()
+        ok("benchmark 三列（等权+指数）",
+           "date,equal_weight,index_000300.SH" in btxt and "0.05" in btxt,
+           btxt.splitlines()[:4])
         m = json.load(open(os.path.join(rd, "metrics.json"), encoding="utf-8"))
         ok("metrics.run 指纹字段齐",
            all(k in m["run"] for k in ("strategy_sha256", "bars_sha256", "engine_sha256",
@@ -88,6 +110,15 @@ def main() -> int:
             print("  skip performance.png（venv 无 matplotlib）")
         ok("run.json 含 defer_max（复现指纹）",
            "defer_max" in json.load(open(os.path.join(rd, "run.json"), encoding="utf-8")))
+        ok("run.json 含 index_code",
+           json.load(open(os.path.join(rd, "run.json"), encoding="utf-8")).get("index_code") == "000300.SH")
+        # 缺指数库 → 回归两列（不阻断）
+        rd2 = write_run_artifacts(res, strategy_path=sfile, strategy_name="t_strat", out_dir=root,
+                                  report_root=root, start="20240116", end="20260828",
+                                  mode="full", bars_path=bars_pq,
+                                  index_db=os.path.join(root, "缺失.duckdb"))
+        b2 = open(os.path.join(rd2, "benchmark_curve.csv"), encoding="utf-8").read()
+        ok("无指数库 → 两列回归", "# date,return\n" in b2, b2.splitlines()[:2])
 
     print("[3] 检索（list_runs + CLI runs list）")
     with tempfile.TemporaryDirectory() as root:

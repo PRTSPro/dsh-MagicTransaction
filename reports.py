@@ -14,7 +14,8 @@
     report.md               人读报告（绩效表 + 参数 + 池指纹 + 数据窗口）
     trades.json             成交明细
     equity_curve.csv        权益曲线
-    benchmark_curve.csv     基准曲线（口径：同池等权 buy&hold，文件内注明）
+    benchmark_curve.csv     基准曲线（date,equal_weight[,index_<代码>]：同池等权 buy&hold
+                            + 指数收盘归一（index.duckdb，缺省沪深300；价格指数不含分红），文件头注明）
     performance.png         绩效曲线图（策略 vs 基准，区间首日归一；matplotlib 缺失则跳过）
     decisions_final.parquet 决策序列（复核核心；含 qty/frac/note）
     state/                  试跑/终跑状态三件套（manage 审计：trades/positions/equity）
@@ -39,6 +40,8 @@ __all__ = ["DEFAULT_ROOT", "build_run_dir_name", "parse_run_dir_name", "write_ru
            "list_runs", "ensure_root_readme"]
 
 DEFAULT_ROOT = r"F:\A-data\报告\回测"
+INDEX_DB = r"F:\A-data\index.duckdb"     # 指数日线库（2026-09-25 用户建：19 指数，腾讯源）
+DEFAULT_INDEX = "000300.SH"              # 缺省指数基准：沪深300（库内无中证800/000906）
 _RUN_RE = re.compile(r"^(\d{8}_\d{6})_(\d{8})-(\d{8})_(full|rolling|signal)$")
 _LEGACY_RE = re.compile(r"^(\d{8}_\d{6})_(full|rolling|signal)$")
 
@@ -101,9 +104,11 @@ def _benchmark_curve(bars_path: str, start: str, end: str) -> list[tuple[str, fl
 
 
 def _render_chart(eq: list, bc: list, out_path: Path, strategy: str,
-                  start: str, end: str) -> None:
-    """绩效曲线图 performance.png：策略权益与基准都按区间首日归一成收益率（同轴可比）。
+                  start: str, end: str, ic: list | None = None,
+                  index_code: str | None = None) -> None:
+    """绩效曲线图 performance.png：三条线同轴可比（均区间首日归一为收益率）。
 
+    策略权益（蓝实线）/ 同池等权 buy&hold（灰虚线）/ 指数（红细实线，可选）。
     Agg 无头后端；eq 为空直接跳过（调用方再兜一层 try，绘图失败永不阻断产物）。
     """
     if not eq:
@@ -125,6 +130,10 @@ def _render_chart(eq: list, bc: list, out_path: Path, strategy: str,
         ax.plot([_dt.strptime(str(d)[:10], "%Y-%m-%d") for d, _ in bc],
                 [float(v) for _, v in bc],
                 lw=1.2, color="#9e9e9e", ls="--", label="同池等权 buy&hold")
+    if ic:
+        ax.plot([_dt.strptime(str(d)[:10], "%Y-%m-%d") for d, _ in ic],
+                [float(v) for _, v in ic],
+                lw=1.0, color="#d62728", label=f"指数 {index_code or ''}")
     ax.axhline(0.0, lw=0.8, color="#666666")
     ax.set_title(f"{strategy}　{_norm_iso(start)} ~ {_norm_iso(end)}　归一收益")
     ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"{v:+.0%}"))
@@ -137,6 +146,31 @@ def _render_chart(eq: list, bc: list, out_path: Path, strategy: str,
     plt.close(fig)
 
 
+def _index_curve(index_db: str, ts_code: str, start: str, end: str) -> list[tuple[str, float]]:
+    """指数归一收益曲线（首日收盘归一；index.duckdb 只读，缺库/缺指数/缺表 → []，不阻断）。
+
+    ⚠️ 指数点位不含分红（价格指数），与等权基准的后复权口径略有差异——文件头注记。
+    """
+    import duckdb
+    if not (index_db and ts_code and os.path.exists(index_db)):
+        return []
+    start, end = _norm_iso(start), _norm_iso(end)
+    con = duckdb.connect(index_db, read_only=True)   # 硬约束 1：只读
+    try:
+        rows = con.execute(
+            "SELECT CAST(trade_date AS VARCHAR), close FROM idx_day "
+            "WHERE ts_code = ? AND trade_date BETWEEN CAST(? AS DATE) AND CAST(? AS DATE) "
+            "ORDER BY trade_date", [ts_code, start, end]).fetchall()
+    except duckdb.Error:                             # 表不存在等 → 视为无指数基准
+        return []
+    finally:
+        con.close()
+    if not rows:
+        return []
+    base = float(rows[0][1]) or 1.0
+    return [(r[0][:10], round(float(r[1]) / base - 1.0, 6)) for r in rows]
+
+
 def write_run_artifacts(
     result: dict, *, strategy_path: str, strategy_name: str, out_dir: str,
     report_root: str | None = None, bars_path: str | None = None,
@@ -145,6 +179,7 @@ def write_run_artifacts(
     fill_mode: str | None = None, sell_fill: str | None = None,
     defer_max: str | int | None = None,
     capital: float | None = None, converge: int | None = None,
+    index_code: str | None = DEFAULT_INDEX, index_db: str = INDEX_DB,
     comparison_md: str | None = None,
 ) -> str:
     """落一轮规范产物，返回运行目录路径。
@@ -178,7 +213,7 @@ def write_run_artifacts(
         "engine": os.path.basename(exe),
         "engine_sha256": _sha256_file(exe) if os.path.exists(exe) else None,
         "fill_mode": fill_mode, "sell_fill": sell_fill, "defer_max": defer_max,
-        "capital": capital, "converge": converge,
+        "capital": capital, "converge": converge, "index_code": index_code,
         "params": params or {}, "pool": pool or {},
         "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
@@ -197,17 +232,28 @@ def write_run_artifacts(
         for d, v in eq:
             f.write(f"{d},{v}\n")
     bc: list = []
+    ic: list = []
     if bars_path and os.path.exists(bars_path):
         try:
             bc = _benchmark_curve(bars_path, run_start, run_end)
+            ic = _index_curve(index_db, index_code or "", run_start, run_end)
             with open(run_dir / "benchmark_curve.csv", "w", encoding="utf-8", newline="") as f:
-                f.write("# 口径：同池等权 buy&hold（池内标的等权、区间首日归一），非指数\n# date,return\n")
-                for d, v in bc:
-                    f.write(f"{d},{v}\n")
+                if ic:
+                    f.write("# 两列基准：equal_weight=同池等权 buy&hold（首日归一，后复权含分红）；\n"
+                            f"# index_{index_code}=指数收盘归一（价格指数，不含分红）\n"
+                            f"# date,equal_weight,index_{index_code}\n")
+                    m = dict(ic)
+                    for d, v in bc:
+                        f.write(f"{d},{v},{m.get(d, '')}\n")
+                else:
+                    f.write("# 口径：同池等权 buy&hold（池内标的等权、区间首日归一），非指数\n# date,return\n")
+                    for d, v in bc:
+                        f.write(f"{d},{v}\n")
         except Exception:  # noqa: BLE001 —— 基准失败不阻断产物
-            bc = []
+            bc, ic = [], []
     try:
-        _render_chart(eq, bc, run_dir / "performance.png", strategy_name, run_start, run_end)
+        _render_chart(eq, bc, run_dir / "performance.png", strategy_name,
+                      run_start, run_end, ic=ic, index_code=index_code)
     except Exception:  # noqa: BLE001 —— 绘图失败不阻断产物
         pass
 

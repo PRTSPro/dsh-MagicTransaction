@@ -104,6 +104,7 @@ def _emit_report(res: dict, *, strat, strategy_path: str, bars: str, out_dir, pl
             start=start, end=end, mode=str(pl.get("mode", "full")),
             params=strat.params, pool=pool_fp, fill_mode=fill_mode,
             sell_fill=pl.get("sell_fill"), defer_max=str(pl.get("defer_max", 0)),
+            index_code=pl.get("index_code", "000300.SH"),
             capital=pl.get("capital"),
             converge=int(pl.get("converge", 4)) if strat.manage is not None else None,
             comparison_md=pl.get("comparison_md"))
