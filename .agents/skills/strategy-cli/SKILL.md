@@ -23,6 +23,11 @@ whenToUse: "当用户说「跑回测/迭代策略/建股票池/查回测结果/�
 4. **pool refresh / 快照导出会 ATTACH 业务库只读**——避开 `build-biz`/`build-ind` 日更写入窗口；
    被锁报 rejected 不杀进程，等窗口过再跑。
 5. 产物区 `报告\回测\` **不入 git**；策略级结论写 `<策略名>\NOTES.md`。
+6. **分钟双快照（2026-09-25 新增）：分钟快照的前复权系数 k 必须从日线 qfq 快照反推**
+   （k = day_qfq.close / day_adj.close 每码常数），**不得**用当前 adj_factor 的 f_end——
+   日线快照生成于日更前、日更会更新 adj_factor 末行（除息），两体系差每码常数
+   （001287 实测 1.0108、极端码 88.9%），止损线两侧错位（B2 分钟化 M3 实锤）。
+   配方见 工作区\B2分钟化_20260925\_m1b_导出5min窗口快照.py。
 
 ## 1. 研发循环（`python -m strategy loop …`，工作目录 `F:\A-data\apps`）
 
@@ -52,6 +57,27 @@ python -m strategy runs list [策略名] [--root DIR] [--json]   :: 产物区检
   "当时用了什么"；复现 = 五件套 + 同一策略/快照/引擎 sha。
 - `benchmark_curve.csv` 三列（等权 buy&hold + 指数 000300.SH）；**指数库无中证800/000906**，
   000300 为价格指数不含分红；换基准传 `pl["index_code"]`。
+
+### 2.1 分钟双快照撮合（2026-09-25，feat/b2-minute）
+
+日线信号不动，成交挪到 5min 层（详见 工作区\B2分钟化_20260925\B2分钟化对照报告_20260925.md）：
+
+```bat
+strategy.exe backtest --bars <日线快照> --bars-intraday <5min窗口快照> --decisions <决策parquet>
+                      --fill-mode next_open|next_close|close --defer-max 3 [--json]
+```
+
+- `--bars-intraday`：分钟成交快照（**窗口化**：每 buy 决策日 +41 交易日 (码,日) 白名单，
+  ≈锚点数×41×48 行）——成交 bar 只从它找，权益/prev_close/持仓重放仍走日线 `--bars`；
+  决策 time 须为分钟刻度（日线信号标 **T 日 15:00**，NextOpen → T+1 09:35 桶）
+- `next_close`：决策 T → T+1 收盘成交（择时双基准的"收盘买"端）
+- **顺延按交易日计数**（分钟频同日多根只计 1 天，defer_max 语义恒为天数）
+- pipeline 侧：`pl["bars_intraday"]` 贯穿试跑/终跑/manage（entries 自动标 15:00、
+  manage 纯日期决策自动补 15:00 防当日开盘成交前视）、`pl["params_override"]` 写回
+  CONFIG 本体（manage/signals 读模块全局 CONFIG["params"]，改 strat.params 副本无效）
+- B2 实测结论：**止损分钟化（5min low touch 即时卖）负优化**（+125.7%→+76.9%，早盘假止损）；
+  **止盈分钟化（12% 盘中 touch 锁盈）风险调整正优化**（夏普 1.74→1.80、回撤 -12.9%→-11.2%、
+  收益 -18pp）；入场"收盘买 vs 开盘买"空间 +10pp（B2 强势股次日开盘溢价）
 - 策略样例 `apps\strategy\examples\`（B2 = `b2_managed.py`）；官方 run 复现实录见产物规范.md。
 
 ## 3. 股票池（`strategy pool …`，pools.duckdb）

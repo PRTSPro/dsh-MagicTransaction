@@ -40,11 +40,18 @@ pub struct Store {
     /// decisions 快照列存在性（旧决策文件无 qty/frac 列 → 全空，逐字节兼容）
     dec_has_qty: bool,
     dec_has_frac: bool,
+    /// 分钟成交快照是否挂载（--bars-intraday；挂载时成交 bar 查找走它）
+    has_intraday: bool,
 }
 
 impl Store {
-    /// 打开 bar 快照与决策快照（parquet），并在内存连接上建视图。
-    pub fn open(bars_path: &str, decisions_path: &str) -> Result<Store, String> {
+    /// 打开快照（parquet）并建内存视图。双快照模式（分钟撮合）时 bars = 日线快照
+    /// （权益/prev_close/持仓重放），intraday = 分钟快照（成交 bar 查找，决策 time 须为其同频刻度）。
+    pub fn open_ex(
+        bars_path: &str,
+        decisions_path: &str,
+        intraday_path: Option<&str>,
+    ) -> Result<Store, String> {
         let con =
             Connection::open(":memory:").map_err(|e| format!("bad_args: 打开内存库失败: {e}"))?;
         con.execute(
@@ -89,8 +96,10 @@ impl Store {
             }
         }
 
-        // time 类型：bars 与 decisions 必须一致（否则 "决策日 00:00" CAST 会让
-        // 当天 bar 被误选中 —— 破坏 T+1「决策收盘后、下一根成交」语义）
+        // time 类型：无 intraday 时 bars 与 decisions 必须一致；有 intraday 时决策须与
+        // **intraday** 一致（成交查找的序列；bars 降级为纯数据供给，不与决策 time 比较）
+        // ——否则 "决策日 00:00" CAST 会让当天 bar 被误选中，破坏 T+1「决策收盘后、
+        // 下一根成交」语义。
         let ty_of = |view: &str| -> Result<String, String> {
             con.query_row(
                 // DuckDB DESCRIBE 的类型列叫 column_type（不是 information_schema 的 data_type）
@@ -102,7 +111,23 @@ impl Store {
         };
         let time_ty = ty_of("bars")?;
         let dec_ty = ty_of("decisions")?;
-        if time_ty != dec_ty {
+        let has_intraday = intraday_path.is_some();
+        if let Some(ip) = intraday_path {
+            con.execute(
+                &format!(
+                    "CREATE VIEW intraday AS SELECT * FROM read_parquet('{}')",
+                    ip.replace('\'', "''")
+                ),
+                [],
+            )
+            .map_err(|e| format!("bad_args: 打开 intraday 快照失败 {ip}: {e}"))?;
+            let ity = ty_of("intraday")?;
+            if ity != dec_ty {
+                return Err(format!(
+                    "bad_args: time 类型不一致 — decisions={dec_ty}, intraday={ity}（导出快照时请统一 CAST）"
+                ));
+            }
+        } else if time_ty != dec_ty {
             return Err(format!(
                 "bad_args: time 类型不一致 — bars={time_ty}, decisions={dec_ty}（导出快照时请统一 CAST）"
             ));
@@ -164,6 +189,7 @@ impl Store {
             codes,
             dec_has_qty,
             dec_has_frac,
+            has_intraday,
         })
     }
 
@@ -208,25 +234,45 @@ impl Store {
     /// **一次载入**决策涉及标的的全部 bar 到内存（替换 range-join 批量方案：
     /// join + QUALIFY 的中间结果在 1min 上会爆炸到 GB 级 —— 实测 9.5 GB）。
     /// 内存查找（partition_point 二分）反而快且可预测。
-    /// 超过 `limit_rows` 明确拒绝：分块/流式撮合属二期（方案 §7 验收③的"分块"路径）。
+    /// 超过 `limit_rows` 明确拒绝：分钟频配合 `load_intraday_inmem`（窗口化小快照）。
     pub fn load_bars_inmem(&self, limit_rows: u64) -> Result<HashMap<String, Vec<Bar>>, String> {
+        self.load_view_inmem("bars", limit_rows)
+    }
+
+    /// 分钟成交快照装载（--bars-intraday 双快照模式）：快照本身已按决策日期窗
+    /// 窗口化导出（行数 = 决策窗并集），同样受 `limit_rows` 内存阀保护。
+    pub fn load_intraday_inmem(
+        &self,
+        limit_rows: u64,
+    ) -> Result<HashMap<String, Vec<Bar>>, String> {
+        if !self.has_intraday {
+            return Err("bad_args: 未挂载 intraday 快照（--bars-intraday）".into());
+        }
+        self.load_view_inmem("intraday", limit_rows)
+    }
+
+    fn load_view_inmem(
+        &self,
+        view: &str,
+        limit_rows: u64,
+    ) -> Result<HashMap<String, Vec<Bar>>, String> {
         let n: i64 = self.con.query_row(
-            "SELECT count(*) FROM bars WHERE ts_code IN (SELECT DISTINCT ts_code FROM decisions)",
+            &format!("SELECT count(*) FROM {view} WHERE ts_code IN (SELECT DISTINCT ts_code FROM decisions)"),
             [],
             |r| r.get(0),
         ).map_err(|e| format!("bad_args: 统计 bar 行数失败: {e}"))?;
         if (n as u64) > limit_rows {
             return Err(format!(
-                "rejected: 决策涉及 {n} 行 bar 超过内存上限 {limit_rows}（分块撮合属二期；可先缩小区间/池或用更高频率）"
+                "rejected: 决策涉及 {n} 行 bar 超过内存上限 {limit_rows}（请缩小区间/池，或对分钟频改用窗口化快照）"
             ));
         }
         let mut st = self
             .con
-            .prepare(
+            .prepare(&format!(
                 "SELECT ts_code, CAST(time AS VARCHAR), open, high, low, close, vol \
-                 FROM bars WHERE ts_code IN (SELECT DISTINCT ts_code FROM decisions) \
-                 ORDER BY ts_code, time",
-            )
+                     FROM {view} WHERE ts_code IN (SELECT DISTINCT ts_code FROM decisions) \
+                     ORDER BY ts_code, time"
+            ))
             .map_err(|e| format!("bad_args: 载入 bar 失败: {e}"))?;
         let rows = st
             .query_map([], |r| {

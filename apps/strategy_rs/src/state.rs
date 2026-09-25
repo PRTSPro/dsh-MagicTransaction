@@ -146,7 +146,10 @@ fn build_positions(bars_mem: &HashMap<String, Vec<Bar>>, trades: &[Trade]) -> Ve
         let mut qty: i64 = 0;
         let mut fi = 0usize;
         for bar in bars {
-            while fi < fills.len() && fills[fi].time.as_str() <= bar.time.as_str() {
+            // 按**成交日**对齐（fill.date）：分钟频的 fill.time（如 "…09:35:00"）与日线
+            // bar.time（"…"）字符串比较会错位一天；date 恒为 YYYY-MM-DD，两侧同键。
+            // 日线版 fill.date == fill.time，行为不变。
+            while fi < fills.len() && fills[fi].date.as_str() <= bar.date.as_str() {
                 let t = fills[fi];
                 if t.side == "buy" {
                     batches.push_back((t.date.clone(), t.qty, t.price));
