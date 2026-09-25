@@ -79,6 +79,15 @@ def main() -> int:
         rep = open(os.path.join(rd, "report.md"), encoding="utf-8").read()
         ok("report.md 含绩效与指纹", "+50.00%" in rep and "策略回落" not in rep and "sha256" in rep)
         ok("equity_curve.csv 表头", open(os.path.join(rd, "equity_curve.csv"), encoding="utf-8").readline().strip() == "date,equity")
+        import importlib.util
+        if importlib.util.find_spec("matplotlib"):
+            png = os.path.join(rd, "performance.png")
+            ok("performance.png 生成（9 件套）", os.path.exists(png) and os.path.getsize(png) > 1000,
+               os.path.getsize(png) if os.path.exists(png) else "缺文件")
+        else:
+            print("  skip performance.png（venv 无 matplotlib）")
+        ok("run.json 含 defer_max（复现指纹）",
+           "defer_max" in json.load(open(os.path.join(rd, "run.json"), encoding="utf-8")))
 
     print("[3] 检索（list_runs + CLI runs list）")
     with tempfile.TemporaryDirectory() as root:

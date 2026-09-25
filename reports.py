@@ -8,13 +8,14 @@
 - 区间 = **实际交易日首末**（与 metrics.json 的 start/end 一致）
 - 模式 ∈ `full` | `rolling` | `signal`
 
-每轮目录固定文件（8 件）:
+每轮目录固定文件（9 件）:
     metrics.json            机器接口（run 元数据 + perf/stats/manage）
     run.json                run 元数据摘录（检索快取，内容 = metrics.json 的 run 段）
     report.md               人读报告（绩效表 + 参数 + 池指纹 + 数据窗口）
     trades.json             成交明细
     equity_curve.csv        权益曲线
     benchmark_curve.csv     基准曲线（口径：同池等权 buy&hold，文件内注明）
+    performance.png         绩效曲线图（策略 vs 基准，区间首日归一；matplotlib 缺失则跳过）
     decisions_final.parquet 决策序列（复核核心；含 qty/frac/note）
     state/                  试跑/终跑状态三件套（manage 审计：trades/positions/equity）
 
@@ -99,6 +100,43 @@ def _benchmark_curve(bars_path: str, start: str, end: str) -> list[tuple[str, fl
     return [(r[0][:10], round(float(r[1]), 6)) for r in rows]
 
 
+def _render_chart(eq: list, bc: list, out_path: Path, strategy: str,
+                  start: str, end: str) -> None:
+    """绩效曲线图 performance.png：策略权益与基准都按区间首日归一成收益率（同轴可比）。
+
+    Agg 无头后端；eq 为空直接跳过（调用方再兜一层 try，绘图失败永不阻断产物）。
+    """
+    if not eq:
+        return
+    import matplotlib
+    matplotlib.use("Agg")                    # 无头环境（服务器/自动化）不出窗
+    import matplotlib.dates as mdates
+    import matplotlib.pyplot as plt
+    plt.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei", "sans-serif"]
+    plt.rcParams["axes.unicode_minus"] = False
+    from datetime import datetime as _dt
+
+    e0 = float(eq[0][1]) or 1.0
+    fig, ax = plt.subplots(figsize=(10, 4.8), dpi=110)
+    ax.plot([_dt.strptime(str(d)[:10], "%Y-%m-%d") for d, _ in eq],
+            [float(v) / e0 - 1.0 for _, v in eq],
+            lw=1.4, color="#1f6feb", label=f"策略权益（{strategy}）")
+    if bc:
+        ax.plot([_dt.strptime(str(d)[:10], "%Y-%m-%d") for d, _ in bc],
+                [float(v) for _, v in bc],
+                lw=1.2, color="#9e9e9e", ls="--", label="同池等权 buy&hold")
+    ax.axhline(0.0, lw=0.8, color="#666666")
+    ax.set_title(f"{strategy}　{_norm_iso(start)} ~ {_norm_iso(end)}　归一收益")
+    ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"{v:+.0%}"))
+    ax.xaxis.set_major_locator(mdates.AutoDateLocator())
+    ax.xaxis.set_major_formatter(mdates.ConciseDateFormatter(mdates.AutoDateLocator()))
+    ax.grid(alpha=0.25)
+    ax.legend(loc="upper left", framealpha=0.9)
+    fig.tight_layout()
+    fig.savefig(out_path)
+    plt.close(fig)
+
+
 def write_run_artifacts(
     result: dict, *, strategy_path: str, strategy_name: str, out_dir: str,
     report_root: str | None = None, bars_path: str | None = None,
@@ -158,6 +196,7 @@ def write_run_artifacts(
         f.write("date,equity\n")
         for d, v in eq:
             f.write(f"{d},{v}\n")
+    bc: list = []
     if bars_path and os.path.exists(bars_path):
         try:
             bc = _benchmark_curve(bars_path, run_start, run_end)
@@ -166,7 +205,11 @@ def write_run_artifacts(
                 for d, v in bc:
                     f.write(f"{d},{v}\n")
         except Exception:  # noqa: BLE001 —— 基准失败不阻断产物
-            pass
+            bc = []
+    try:
+        _render_chart(eq, bc, run_dir / "performance.png", strategy_name, run_start, run_end)
+    except Exception:  # noqa: BLE001 —— 绘图失败不阻断产物
+        pass
 
     # ---- 决策序列 + 状态三件套（manage 审计）----
     dec = result.get("decisions")
@@ -257,8 +300,8 @@ def ensure_root_readme(root: str | None = None) -> str:
         "```\n报告/回测/<策略名>/<运行时刻>_<区间起>-<区间止>_<模式>/\n"
         "  例: b2_managed/20260924_224530_20240116-20260828_full/\n```\n\n"
         "- 运行时刻 = 报告生成时间（字典序即时间序）；区间 = 实际交易日首末；模式 ∈ full|rolling|signal\n"
-        "- 每轮 8 件：metrics.json / run.json / report.md / trades.json / equity_curve.csv /\n"
-        "  benchmark_curve.csv / decisions_final.parquet / state/（manage 三件套）\n"
+        "- 每轮 9 件：metrics.json / run.json / report.md / trades.json / equity_curve.csv /\n"
+        "  benchmark_curve.csv / performance.png / decisions_final.parquet / state/（manage 三件套）\n"
         "- 批量调试产物放 `<策略名>/_debug/`（可整体删）；策略级结论正本 `<策略名>/NOTES.md`\n"
         "- 命名正本在代码 `apps/strategy/reports.py`（build_run_dir_name/parse_run_dir_name），改命名先改代码\n"
         "- 检索：`python -m strategy runs list [策略名] [--json]`\n"
