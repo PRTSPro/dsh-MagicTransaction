@@ -1,0 +1,475 @@
+# -*- coding: utf-8 -*-
+"""
+中证成分区间重建(调样公告链 → pools.duckdb.index_cons_history)
+================================================================
+数据源:元数据/中证调样公告/(中证调样公告落地.py 的归档产物,免费源 csindex 官网)。
+口径:
+  - 事件 = 调样公告的 调入/调出 名单(附件 xlsx/xls/PDF + 正文表格),生效日取公告正文
+    (『于X日收市后生效』等),语义:调入自生效日次一自然日起在池,调出至生效日止。
+  - 中证800 = 沪深300 ∪ 中证500(官方定义,800 不单独发布定期调样名单)——800 区间 =
+    300 链 ∪ 500 链 的区间并集;000906 直接事件(临时调整等)用于交叉核对。
+  - 锚点:pools.duckdb 的 csi300_real / csi500_real(2026-07-14 快照,免费源)反向滚动。
+  - 可靠起点 floor:逐年对拍 index_weight_monthly oracle(tushare 冻结基线,仅校验用),
+    取年命中率 ≥0.995 的最早一年,区间在其之前截断(诚实呈现覆盖边界)。
+用法:
+    python 中证成分区间重建.py               # 重建+校验+落库
+    python 中证成分区间重建.py --no-write    # 只看校验报告,不落库
+"""
+import json, re, sys, argparse
+from pathlib import Path
+from datetime import date, timedelta
+
+import pandas as pd
+import duckdb
+
+ROOT = Path(r"F:\A-data")
+META = ROOT / "元数据" / "中证调样公告"
+POOL_DB = ROOT / "pools.duckdb"
+ORACLE_DB = ROOT / "minute_v2.duckdb"
+
+TARGETS = {"000906": "中证800", "000300": "沪深300", "000905": "中证500"}
+NAME2CODE = {"中证800": "000906", "沪深300": "000300", "中证500": "000905"}
+ANCHOR_POOL = {"000300": "csi300_real", "000905": "csi500_real", "000906": "csi800_real"}
+HIT_GATE = 0.995
+
+# ---------------- 生效日 ----------------
+DATE_PATS = [
+    re.compile(r"于(\d{4})年(\d{1,2})月(\d{1,2})日[^。]{0,40}?(?:收市后|收盘后)?(?:生效|实施)"),
+    re.compile(r"(\d{4})年(\d{1,2})月(\d{1,2})日[^。]{0,30}(?:生效|实施)"),
+    re.compile(r"决定于(\d{4})年(\d{1,2})月(\d{1,2})日"),
+    re.compile(r"生效日期[:：]?(\d{4})年(\d{1,2})月(\d{1,2})日"),
+    re.compile(r"生效日期[:：]?(\d{4})年(\d{1,2})月第一个交易日"),
+    re.compile(r"自(\d{4})年(\d{1,2})月(\d{1,2})日起"),
+    re.compile(r"(\d{4})年(\d{1,2})月(\d{1,2})日收市后"),
+]
+
+
+def parse_effective(text):
+    """先剥 HTML 实体与标签再压空白(&nbsp;/<font> 会把日期数字切碎)。"""
+    import html as _html
+    t = _html.unescape(text)
+    t = re.sub(r"<[^>]+>", "", t)
+    t = re.sub(r"[\s\u3000]+", "", t)
+    for pat in DATE_PATS:
+        m = pat.search(t)
+        if not m:
+            continue
+        y, mo, *rest = m.groups()
+        d = (date(int(y), int(mo), 1) if not rest or not rest[0]
+             else date(int(y), int(mo), int(rest[0])))
+        return d
+    return None
+
+
+def _clean_code(v):
+    s = re.sub(r"\.0$", "", str(v).strip())
+    return s.zfill(6) if s.isdigit() and len(s) <= 6 else None
+
+
+# ---------------- 附件解析(xlsx/xls) ----------------
+def parse_attachment(path):
+    xl = pd.ExcelFile(path)
+    res = {}
+
+    def _col(df, kw):
+        for c in df.columns:
+            if kw in str(c).replace("\n", ""):
+                return c
+        return None
+
+    for sheet, direction in (("调入", "in"), ("调出", "out"), ("Addition", "in"), ("Deletion", "out")):
+        if sheet in xl.sheet_names:
+            df = xl.parse(sheet, header=0)
+            df.columns = [str(c).replace("\n", "") for c in df.columns]
+            ci, cc = _col(df, "指数代码"), _col(df, "证券代码")
+            if ci is None or cc is None:
+                continue
+            idx = df[ci].astype(str).str.strip().str.replace(r"\.0$", "", regex=True).str.zfill(6)
+            for tgt in TARGETS:
+                codes = set(df.loc[idx == tgt, cc].astype(str)
+                            .str.strip().str.replace(r"\.0$", "", regex=True).str.zfill(6))
+                if codes:
+                    res.setdefault(tgt, {})[direction] = codes
+
+    if not res:                                   # 单表宽格式(临时调整)
+        df = xl.parse(xl.sheet_names[0], header=None)
+        if len(df) >= 3 and "调出" in set(df.iloc[0].astype(str)):
+            row0 = df.iloc[0].ffill().astype(str)
+            row1 = df.iloc[1].astype(str)
+            cols = {"out": [], "in": []}
+            cur = None
+            for j in range(df.shape[1]):
+                g = row0.iloc[j]
+                if g in ("调出", "调入"):
+                    cur = "out" if g == "调出" else "in"
+                if cur and "证券代码" in row1.iloc[j]:
+                    cols[cur].append(j)
+            for direction, js in cols.items():
+                for tgt in TARGETS:
+                    codes = set()
+                    for _, r in df.iloc[2:].iterrows():
+                        if _clean_code(r.iloc[0]) != tgt:
+                            continue
+                        for j in js:
+                            v = _clean_code(r.iloc[j])
+                            if v and len(v) == 6:
+                                codes.add(v)
+                    if codes:
+                        res.setdefault(tgt, {})[direction] = codes
+    return res
+
+
+# ---------------- PDF 附件 ----------------
+SEC_PAT = re.compile(r"(沪深300|中证800|中证500|中证1000|中证100|中证A500|中证A100|中证A50)"
+                     r"[^:\n]{0,12}?名单")
+CODE_PAT = re.compile(r"(?<!\d)(\d{6})(?!\d)")
+
+
+def parse_pdf(path):
+    import pypdf
+    pdf = pypdf.PdfReader(str(path))
+    text = "\n".join((p.extract_text() or "") for p in pdf.pages)
+    t = re.sub(r"[\s\u3000]+", "", text)
+    res = {}
+    heads = [(m.start(), m.group(1)) for m in SEC_PAT.finditer(t)]
+    for k, (pos, name) in enumerate(heads):
+        code = NAME2CODE.get(name)
+        if not code:
+            continue
+        seg = t[pos: heads[k + 1][0] if k + 1 < len(heads) else len(t)]
+        mo = re.search(r"调出名单调入名单", seg)
+        if not mo:
+            continue
+        codes = CODE_PAT.findall(seg[mo.end():])
+        out, inn = set(), set()
+        for i in range(0, len(codes) - 1, 2):
+            out.add(codes[i]); inn.add(codes[i + 1])
+        if out or inn:
+            res[code] = {"out": out, "in": inn}
+    return res
+
+
+# ---------------- 正文表格 ----------------
+def parse_body(html_text):
+    import html as _html
+    text = _html.unescape(html_text)
+    text = re.sub(r"<[^>]+>", "|", text)
+    text = re.sub(r"\|+", "|", text)
+    res = {}
+    for m in re.finditer(r"(中证800|沪深300|中证500)[^|]{0,20}?名单", text):
+        code = NAME2CODE[m.group(1)]
+        seg = text[m.start(): m.start() + 15000]
+        got = {}
+        for direction, key in (("out", "调出名单"), ("in", "调入名单")):
+            mm = re.search(key, seg)
+            if not mm:
+                continue
+            nxt = re.search(r"(调出名单|调入名单|备选名单)", seg[mm.end():])
+            block = seg[mm.end(): mm.end() + (nxt.start() if nxt else 8000)]
+            codes = set(re.findall(r"\|(\d{6})\|", block))
+            if codes:
+                got[direction] = codes
+        if got:
+            res[code] = got
+    return res
+
+
+# ---------------- 事件收集 ----------------
+def collect_events():
+    rows = []
+    for f in sorted((META / "详情").glob("*.json")):
+        d = json.loads(f.read_text(encoding="utf-8"))
+        aid, pub = str(d["id"]), d.get("publishDate")
+        eff = parse_effective((d.get("title") or "") + " " + (d.get("content") or ""))
+        got, src = {}, None
+        for a in (META / "附件").glob(f"{aid}__*"):
+            try:
+                if a.suffix.lower() in (".xlsx", ".xls"):
+                    g = parse_attachment(a)
+                elif a.suffix.lower() == ".pdf":
+                    g = parse_pdf(a)
+                else:
+                    continue
+            except Exception as e:
+                print(f"⚠ 附件解析失败 {a.name}: {e}")
+                continue
+            if g:
+                got, src = g, a.suffix.lstrip(".").lower()
+        for tgt in TARGETS:
+            if tgt not in got:
+                b = parse_body(d.get("content") or "")
+                if b.get(tgt):
+                    got[tgt] = b[tgt]
+                    src = src or "body"
+        for tgt, dirs in got.items():
+            for direction, codes in dirs.items():
+                for c in codes:
+                    rows.append((tgt, aid, pub, src or "body", direction, c, eff))
+    df = pd.DataFrame(rows, columns=["index_code", "aid", "publish", "source",
+                                     "direction", "code", "eff"])
+    if len(df):
+        df = df.drop_duplicates(["index_code", "aid", "direction", "code"])
+        dup = df.groupby(["index_code", "eff", "code"])["direction"].nunique()
+        bad = dup[dup > 1].index.tolist()
+        if bad:
+            print(f"⚠ 同日同票双向事件 {len(bad)} 例,剔除:", bad[:5])
+            key = df.set_index(["index_code", "eff", "code"]).index
+            df = df[~key.isin(pd.MultiIndex.from_tuples(
+                [(i, e, c) for i, e, c in bad]))]
+    return df
+
+
+# ---------------- 区间重建 ----------------
+def bare_to_ts_map():
+    con = duckdb.connect(str(ORACLE_DB), read_only=True)
+    try:
+        rows = con.execute("SELECT ts_code FROM stock_universe").fetchall()
+    finally:
+        con.close()
+    return {ts.split(".")[0]: ts for (ts,) in rows}
+
+
+def infer_ts(bare, mapping):
+    if bare in mapping:
+        return mapping[bare]
+    if bare.startswith(("60", "68", "90")):
+        suf = "SH"
+    elif bare.startswith(("00", "30")):
+        suf = "SZ"
+    else:
+        suf = "BJ"
+    return f"{bare}.{suf}"
+
+
+def load_anchor_official(index_code):
+    """官方锚点:csindex autofile cons.xls(当前样本名单,免费)。
+    缓存于 元数据/中证调样公告/锚点/<code>cons.xls,不存在则下载。返回 (codes, anchor_date)。"""
+    import requests
+    p = META / "锚点" / f"{index_code}cons.xls"
+    if not p.exists():
+        p.parent.mkdir(parents=True, exist_ok=True)
+        s = requests.Session()
+        s.trust_env = False
+        s.headers.update({"User-Agent": "Mozilla/5.0",
+                          "Referer": "https://www.csindex.com.cn/"})
+        u = (f"https://oss-ch.csindex.com.cn/static/html/csindex/public/"
+             f"uploads/file/autofile/cons/{index_code}cons.xls")
+        r = s.get(u, timeout=60)
+        r.raise_for_status()
+        p.write_bytes(r.content)
+        print(f"  下载官方锚点 {index_code}cons.xls: {len(r.content)}B")
+    xl = pd.ExcelFile(p)
+    df = xl.parse(xl.sheet_names[0], header=0)
+    df.columns = [str(c) for c in df.columns]
+    col_date = df.columns[0]                                   # 日期Date
+    col_code = next(c for c in df.columns if "成份券代码" in c or "券代码" in c)
+    d = str(df[col_date].iloc[0])[:8]
+    anchor_date = date(int(d[:4]), int(d[4:6]), int(d[6:8]))
+    codes = set(df[col_code].astype(str).str.strip()
+                .str.replace(r"\.0$", "", regex=True).str.zfill(6))
+    return codes, anchor_date
+
+
+def reconstruct(events_df, index_code, anchor_ts_codes, anchor_date):
+    """锚点(2026-07-14)反向滚动 + 锚点后事件正向处理 → [(code, valid_from, valid_to)]。
+    - 调入@d → 成员自 d+1 起;调出@d → 成员日至 d;
+    - 锚点成员:锚点日后仍是成员,直到锚点后的调出事件;无任何事件的锚点成员
+      用 open 区间(1900-01-01 ~ 至今),由 floor 截断兜住覆盖边界;
+    - valid_to=None 表示至今。"""
+    FLOOR = date(2005, 1, 1)
+    anchor_bare = {t.split(".")[0] for t in anchor_ts_codes}
+    global ANCHOR_DATE
+    ANCHOR_DATE = anchor_date
+    ev = {}
+    sub = events_df[events_df.index_code == index_code]
+    for r in sub.itertuples(index=False):
+        ev.setdefault(r.code, []).append((r.eff, r.direction))
+    out = []
+    for code, lst in ev.items():
+        lst = sorted(set(lst), key=lambda x: x[0])
+        pre = [(d, dr) for d, dr in lst if d <= ANCHOR_DATE]      # 反向段
+        post = [(d, dr) for d, dr in lst if d > ANCHOR_DATE]      # 锚点后正向
+        status = code in anchor_bare
+        segs, cur_start = [], ANCHOR_DATE
+        for d, direction in reversed(pre):
+            segs.append((d + timedelta(days=1), cur_start, status))
+            status = (direction == "out")
+            cur_start = d
+            if cur_start < FLOOR:
+                break
+        segs.append((FLOOR, cur_start, status))
+        # 锚点后:先算最近的锚点后调出日
+        post_out = min((d for d, dr in post if dr == "out"), default=None)
+        post_in = min((d for d, dr in post if dr == "in"), default=None)
+        if status:                                                 # 锚点日是成员
+            end = post_out if post_out else None                   # None=至今
+            top_to = (post_out - timedelta(days=1)) if post_out else ANCHOR_DATE
+            for i, (f, t, s) in enumerate(segs):
+                if s and f <= ANCHOR_DATE <= t:
+                    segs[i] = (f, top_to, True)
+                    break
+        for f, t, s in segs:
+            if s and f <= t:
+                out.append((code, max(f, FLOOR), t))
+        if post_in and not status:                                 # 锚点后才调入
+            out.append((code, post_in + timedelta(days=1), None))
+        elif post_in and status and post_out and post_in > post_out:
+            out.append((code, post_in + timedelta(days=1), None))  # 调出后又调回
+    # 无任何事件的锚点成员:open 区间(floor 截断兜边界)
+    for code in anchor_bare - set(ev):
+        out.append((code, date(1900, 1, 1), None))
+    return pd.DataFrame(out, columns=["code", "valid_from", "valid_to"])
+
+
+def merge_union(iv_a, iv_b):
+    """两个区间集的按票并集(800 = 300 ∪ 500)。None=至今 视为 9999-12-31。"""
+    END = date(9999, 12, 31)
+    norm = lambda df: pd.DataFrame({
+        "code": df.code,
+        "valid_from": df.valid_from,
+        "valid_to": df.valid_to.map(lambda t: END if t is None or pd.isna(t) else t)})
+    comb = pd.concat([norm(iv_a), norm(iv_b)], ignore_index=True)
+    res = []
+    for code, g in comb.groupby("code"):
+        g = g.sort_values("valid_from")
+        cf, ct = None, None
+        for f, t in zip(g.valid_from, g.valid_to):
+            if cf is None:
+                cf, ct = f, t
+            elif (f - ct) <= timedelta(days=1):
+                ct = max(ct, t)
+            else:
+                res.append((code, cf, ct))
+                cf, ct = f, t
+        if cf is not None:
+            res.append((code, cf, ct))
+    out = pd.DataFrame(res, columns=["code", "valid_from", "valid_to"])
+    out["valid_to"] = out.valid_to.map(lambda t: None if t == END else t)
+    return out
+
+
+# ---------------- 校验 ----------------
+def oracle_sets():
+    con = duckdb.connect(str(POOL_DB), read_only=True)
+    try:
+        rows = con.execute(
+            "SELECT CAST(strptime(trade_date, '%Y%m%d') AS DATE), con_code "
+            "FROM index_weight_monthly WHERE index_code='000906.SH'").fetchall()
+    finally:
+        con.close()
+    og = {}
+    for d, c in rows:
+        og.setdefault(d, set()).add(c.split(".")[0])
+    return og
+
+
+def _iv_covers(iv_by_code, code, d):
+    for f, t in iv_by_code.get(code, ()):
+        if f <= d and (t is None or d <= t):
+            return True
+    return False
+
+
+def validate(iv_df, og, label):
+    iv_by_code = {}
+    for r in iv_df.itertuples(index=False):
+        iv_by_code.setdefault(r.code, []).append((r.valid_from, r.valid_to))
+    rows = []
+    for d in sorted(og):
+        recon = {c for c in iv_by_code if _iv_covers(iv_by_code, c, d)}
+        inter = len(og[d] & recon)
+        rows.append((d, len(og[d]), len(recon), inter / max(len(og[d]), 1)))
+    va = pd.DataFrame(rows, columns=["月末", "oracle", "recon", "命中率"])
+    va["年"] = va["月末"].astype(str).str.slice(0, 4)
+    yearly = va.groupby("年")["命中率"].mean()
+    print(f"--- {label} 逐年命中率(vs tushare 月末快照)")
+    print(yearly.round(4).to_string())
+    return yearly
+
+
+# ---------------- 主流程 ----------------
+ANCHOR_DATE = date(2026, 7, 14)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--no-write", action="store_true")
+    args = ap.parse_args()
+
+    events = collect_events()
+    print(f"事件行: {len(events)}"
+          f"({events.index_code.value_counts().to_dict() if len(events) else '无'})")
+    if not len(events):
+        return
+    missing_eff = int(events.eff.isna().sum())
+    if missing_eff:
+        print(f"⚠ 生效日缺失事件 {missing_eff} 行(剔除,对应公告需人工核查)")
+        events = events[events.eff.notna()]
+    mapping = bare_to_ts_map()
+    events["ts_code"] = events.code.map(lambda c: infer_ts(c, mapping))
+
+    chains, anchor_dates = {}, {}
+    for idx in ("000300", "000905", "000906"):
+        codes, adate = load_anchor_official(idx)
+        anchor_dates[idx] = adate
+        chains[idx] = reconstruct(events, idx, {f"{c}.SZ" for c in codes}, adate)
+        print(f"{idx} 链(官方锚点 {adate}): {len(chains[idx])} 段 / {chains[idx].code.nunique()} 只")
+
+    iv800 = merge_union(chains["000300"], chains["000905"])
+    print(f"800 合成(300∪500): {len(iv800)} 段 / {iv800.code.nunique()} 只")
+
+    og = oracle_sets()
+    yearly800 = validate(iv800, og, "000906 合成")
+    validate(chains["000906"], og, "000906 直接事件")
+    yearly300 = validate(chains["000300"], og, "000300")
+    yearly500 = validate(chains["000905"], og, "000905")
+
+    # floor:合成链年命中率 ≥0.995 的最早一年
+    floor = None
+    for y in sorted(yearly800.index):
+        if yearly800[y] >= HIT_GATE:
+            floor = date(int(y), 1, 1)
+            break
+    print(f"可靠起点 floor: {floor}(此前年份命中率不足,区间截断)")
+    if floor is None:
+        print("!! 无任何年份达标,拒绝落库 —— 先检查事件覆盖/锚点/口径")
+        return
+
+    iv800 = iv800[(iv800.valid_to.isna()) | (iv800.valid_to >= floor)].copy()
+    iv800["valid_from"] = iv800.valid_from.map(lambda d: max(d, floor))
+    clipped = {}
+    for name, iv in (("000300", chains["000300"]), ("000905", chains["000905"]),
+                     ("000906", iv800)):
+        iv = iv[(iv.valid_to.isna()) | (iv.valid_to >= floor)].copy()
+        iv["valid_from"] = iv.valid_from.map(lambda d: max(d, floor))
+        clipped[name] = iv
+
+    if args.no_write:
+        print("(--no-write,不落库)")
+        return
+
+    con = duckdb.connect(str(POOL_DB))
+    try:
+        con.execute("""CREATE TABLE IF NOT EXISTS index_cons_history (
+            index_code VARCHAR NOT NULL, ts_code VARCHAR NOT NULL,
+            valid_from DATE NOT NULL, valid_to DATE)""")
+        con.execute("BEGIN TRANSACTION")
+        for idx in ("000300", "000905", "000906"):
+            iv = clipped[idx]
+            con.execute("DELETE FROM index_cons_history WHERE index_code=?", [idx])
+            ins = pd.DataFrame({
+                "index_code": idx,
+                "ts_code": iv.code.map(lambda c: infer_ts(c, mapping)),
+                "valid_from": iv.valid_from,
+                "valid_to": iv.valid_to})
+            con.register("ins_df", ins)
+            con.execute("INSERT INTO index_cons_history SELECT * FROM ins_df")
+            print(f"落库 {idx}: {len(ins)} 段")
+        con.execute("COMMIT")
+    finally:
+        con.close()
+    print("完成。pool 规则 SQL 消费 index_cons_history(index_code='000906')。")
+
+
+if __name__ == "__main__":
+    main()

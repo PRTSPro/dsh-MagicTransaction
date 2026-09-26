@@ -1,0 +1,96 @@
+---
+name: pool-cli
+description: A-data 股票池 CLI 驱动手册(pools.duckdb)。本技能应在用户要求"建股票池/建个池子"、"刷新池/refresh 成分"、"查池/池里有哪些票/成分股列表"、"加票/删票/导出池"、"时点解析/区间解析(resolve)",或问"这池有没有前视偏差/静态池还是规则池/时点正不正确",或提到 strategy pool、pool_members、csi800、中证800、沪深300、all_listed、universe、pit 时点、区间制成员时使用;给策略配 CONFIG.universe、快照导出选池、判池真伪也应使用本技能。回测与快照命令本身走 strategy-cli。
+whenToUse: "当用户说「建股票池/刷新池/查池/池里有哪些票/中证800/成分股/成分前视/universe/池 resolve/加票/删票/静态池/规则池/时点正确」等,或 Agent 需要驱动 pools.duckdb、给策略配 universe 时。"
+---
+
+# A-data 股票池 CLI 驱动手册(pool-cli)
+
+> 代码正本 `apps\strategy_rs\src\pool.rs`(Rust 引擎 12 子命令 + 11 组内嵌测试)+
+> `apps\strategy\universe.py`(Python 消费端:universe 校验/解析/指纹);
+> envelope 与退出码契约 `.agents\docs\CLI接口规范.md`(与数据层同契约)。
+> 本技能渐进披露,按需读 `references\`:**命令手册**(逐命令参数/envelope/失败处置)、
+> **池语义与设计**(区间制/pit/指纹/快照衔接)、**已知问题与陷阱**(动手前命中场景先查)。
+
+## 0. 铁律(违反必错或必翻车)
+
+1. **二进制与成败判据**:`F:\A-data\scripts\md_tools\target\release\strategy.exe pool <子命令>`;
+   全局旗标 `--json`(envelope schema=1)/ `--db <路径>`(默认 `F:\A-data\pools.duckdb`)。
+   退出码 0 成功 / 1 rejected(池已存在·空规则结果·**库被占用**)/ 2 bad_args / 3 error;
+   先看退出码再看 JSON。**禁止 `| tail` 收尾**(吞退出码,2026-09-24 fmt 门破防同款)。
+2. **库锁不杀进程**:池库与业务库读写互斥双向;`refresh`(规则含 `biz.` 时 ATTACH 业务库只读)
+   撞上日更写入窗口必报 rejected——等窗口过再跑。纯读子命令(list/show/resolve/log)只读短连接,
+   不产生互斥;连接已 `harden()`(禁扩展 autoload,icu 联网挂死同款防呆)。
+3. **静态池 pit=0 无时点**(回测全程可用、成分前视偏差知情使用);**pit=1 才时点正确**。
+   但 pit 标志按"规则 SQL 是否返回区间列"**机制判定**,不保证语义——`csi800_mainboard` 标
+   时点正确、实为静态成分(2026-09-26 实测 2022/2026 双时点均 578,反例见 已知问题与陷阱.md)。
+   判池真伪:看 `pool list` 的 kind/pit → 用 `resolve --at` 双时点对拍实测 → `show` 看规则 SQL
+   的区间来源。
+4. **规则 SQL 契约**:单条 SELECT(可含 `--` 注释),首列须名 `ts_code`,列形 1 列(全区间常量)
+   或 3 列 `ts_code, valid_from, valid_to`(真实区间);引用业务库表加 `biz.` 前缀;
+   返回 0 行拒绝覆盖(空池保护)。池名仅 ascii 字母数字与 `_ -`(≤64 字符)。
+5. **写操作语义**:`refresh`=覆盖重物化(先删后插,单事务+pool_log 留痕,每次会把 pit 重算为
+   机制判定值——手工改 pools.pit 会被下次 refresh 打回);静态池不能 refresh(用 add/rm 调整);
+   `import` 同名须 `--replace`;`rm` 缺省保历史(区间关到前一日),`--all` 才整只抹除;
+   `drop` 必须显式 `--yes`(级联删成员)。
+6. **解析语义两模式,别混用**:`resolve --at D` 单时点在池;`resolve --from A --to B` 区间重叠
+   并集。**快照导出/回测 universe 走的是区间重叠并集**,池区间不进引擎逐日过滤
+   (逐日可交易性由 bar 存在性+引擎规则决定,详见 池语义与设计.md §4)。
+
+## 1. 命令速查(逐命令参数/envelope 字段/失败处置见 references\命令手册.md)
+
+| 命令 | 一句话 | 关键点 |
+|:--|:--|:--|
+| `init` | 建库建表(幂等) | 库已存在,一般无需手动 |
+| `list` | 池清单 | kind(static/rule)+pit+asof+成员数/区间数 |
+| `show <名> [--limit N]` | 元数据+规则SQL+成员样本 | 样本区间 NULL 显示为 9999-12-31 |
+| `import <名> <csv>` | 导静态池 | 1~6 位码自动补后缀;CSV `# asof:` 注释自动取;同名须 `--replace` |
+| `create <名>` | 登记规则池 | `--sql S` 或 `--sql-file F`;**只登记不物化**,须再 refresh |
+| `refresh <名>` | 规则物化 | 覆盖重写;`biz.` 自动 ATTACH;避日更写入窗口 |
+| `add <名> <码...>` | 加票 | `--from` 缺省全区间起点;该时点已覆盖自动跳过 |
+| `rm <名> <码...>` | 除票 | `--from` 缺省今日、历史保留;`--all` 整只抹除 |
+| `resolve <名>` | 解析代码集 | `--at` 单时点 / `--from --to` 区间;`--count` 只数;缺省逐行码可管道 |
+| `drop <名> --yes` | 删池 | 级联删成员,危险操作 |
+| `export <名> --out f.csv` | 导出 CSV | 含 valid_from/valid_to 两列;原子 .tmp→改名 |
+| `log <名> [--limit N]` | 变更留痕 | seq 倒序;每次写操作一条 |
+
+## 2. 典型任务配方
+
+```bat
+:: 建规则池(两步:登记 → 物化;物化避开日更写入窗口)
+strategy.exe pool create mypool --sql-file rule.sql --desc "一句话说明(别留空)"
+strategy.exe pool refresh mypool --json
+
+:: 查池:先清单 → 下钻 → 时点/区间解析(直接管道给下游)
+strategy.exe pool list
+strategy.exe pool show csi800_mainboard --limit 5
+strategy.exe pool resolve mypool --at 20240104 --count
+strategy.exe pool resolve mypool --from 20220101 --to 20260828
+
+:: 策略引用:CONFIG["universe"] = ["pool:mypool"](可混 csv:<路径> 与裸 ts_code)
+:: loader 只做语法校验;解析在快照导出时执行,代码集+逐来源指纹进快照 manifest
+python -m strategy snapshot --pool pool:mypool --start 20220101 --end 20260828 --out base.parquet
+```
+
+## 3. pools.duckdb 现状(2026-09-26 实测,以 `pool list` 实时为准)
+
+32 个池 = **3 个真时点规则池**(`all_listed` 在市底池 5841 只含退市、`mainboard` 主板 3425 只,
+区间来自业务库 stock_universe 的 list/delist;**`csi800_mainboard` 2026-09-26 起真时点**——
+csindex 调样公告链免费重建,区间表 index_cons_history,官方锚点 cons.xls,覆盖起点
+floor=2025-01-01,早于 floor 的 resolve 返回空,见 已知问题与陷阱.md §1)+ **29 个静态迁移池**
+(CHESHI provenance:csi*_real/csi300_manual/liquid_top500~2000/fyp_* 16 个/research_250·800/
+market_all/live_800/etf_rotation_21,asof 2026-07-13~09-24 无时点)。
+
+注意口径:`list`/`show` 的成员数 = 全历史区间数(含已退市与调样往复);`resolve --at 今日`
+才是当前在池数(all_listed 5841 vs 5551)。
+
+**csi800_mainboard 新鲜度**:每年 6/12 中证调样后,重跑 `scripts/v2/落地/中证调样公告落地.py`
+→ `中证成分区间重建.py`(校准报告含逐年命中率)→ `strategy pool refresh csi800_mainboard`。
+
+## 4. 何时读哪个 reference
+
+| 场景 | 读 |
+|:--|:--|
+| 写命令要精确参数、envelope data 字段、失败处置、CSV/代码规范化规则 | references\命令手册.md |
+| 判池是否时点正确、写规则 SQL、理解指纹与 universe 解析、改池层设计 | references\池语义与设计.md |
+| 动 csi800_mainboard、建池前、评估前视偏差对结论的影响 | references\已知问题与陷阱.md |
