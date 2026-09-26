@@ -20,10 +20,35 @@ import pandas as pd
 for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]:
     os.environ.pop(k, None)
 
-TOKEN = "***REMOVED_SECRET***"
 URL = "https://t.xiaodefa.top/"
 ROOT = Path(r"F:\A-data")
 OUT_DIR = ROOT / "parquet_v2" / "adj_factor"
+
+
+def _token():
+    """tushare token(2026-09-26 审查 P0-3 出库):本地不入库文件 *.local 优先,其次环境变量"""
+    p = ROOT / "tushare_token.local"
+    if p.exists():
+        return p.read_text(encoding="utf-8").strip()
+    t = os.environ.get("TUSHARE_TOKEN", "").strip()
+    if t:
+        return t
+    raise SystemExit("缺少 tushare token:写 F:/A-data/tushare_token.local 或设 TUSHARE_TOKEN")
+
+
+TOKEN = _token()
+
+
+def all_codes():
+    """标的全集(含退市):minute_v2.duckdb.stock_universe。
+    2026-09-26 审查 P0-5:原来源 parquet/1min 已随 v1 退役删除,glob 得空集 → 静默零拉取。"""
+    import duckdb
+    con = duckdb.connect(str(ROOT / "minute_v2.duckdb"), read_only=True)
+    try:
+        rows = con.execute("SELECT ts_code FROM stock_universe").fetchall()
+    finally:
+        con.close()
+    return sorted(r[0] for r in rows)
 JOBS = 8
 RETRY = 4
 RATE0 = 240.0        # 起始全局限速(请求/分钟);撞限频自适应下调
@@ -147,10 +172,7 @@ def main(limit=0, patch=False, by_date="", as_json=False):
             "mode": "by_date", "ok_days": ok_days, "empty_days": empty_days,
         }, code="no_data", msg=f"全部 {len(empty_days)} 日无数据(非交易日或未发布)")
         return 0 if ok_days else 1
-    codes = sorted({
-        f.stem.replace("_", ".")
-        for f in (ROOT / "parquet" / "1min").glob("?????????.parquet")
-    })
+    codes = all_codes()
     if limit:
         codes = codes[:limit]
     if patch:
