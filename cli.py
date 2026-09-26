@@ -50,6 +50,16 @@ step backtest 自动管线（payload 带 strategy/bars 时）：
                               [--limit N] [--manifest m.json] [--json]
   fin-sql 占位符：{codes} / {start} / {end} / {bars}（显式 replace，SQL 内 {} 不受影响）；
   运行时 ATTACH financial.duckdb AS fin2；内置配方见 apps\strategy\fin_sql\
+
+研究统计（2026-09-26 固化；代码算数，Agent 解读）：
+  python -m strategy study events --bars base.parquet --ind ind.parquet
+                                  --start 20240116 --end 20260828
+                                  [--windows 21,63] [--yoy-min 0] [--diff-q 0]
+                                  [--index 000300.SH] [--out events.csv] [--json]
+      事件=衍生层 ttm_yoy 跳变首日且>--yoy-min；T+1开盘买入→T+N收盘；超额=同期指数；
+      --diff-q 0.1 = 事件日 diff ≤ 该股近250日 10% 分位才入选（0=关闭）
+  python -m strategy study trades --run <run目录> [--bars base.parquet] [--out x.csv] [--json]
+      run 产物 trades.json → FIFO 买卖对（持有时间/盈亏清单/胜率）
 """
 
 
@@ -110,6 +120,31 @@ def _print_human(cmd: str, data: dict[str, Any]) -> None:
     elif cmd == "loop review":
         print(f"审阅已回应：#{data.get('id')} 点={data.get('point')} → {data.get('action')}"
               + (f"  备注：{data.get('note')}" if data.get("note") else ""))
+    elif cmd.startswith("study"):
+        for key, label in (("abs", "绝对"), ("excess", "超额")):
+            for k, v in data.items():
+                if k.startswith(f"{key}_") and isinstance(v, dict):
+                    w = k.split("_")[1]
+                    print(f"  {label} {w}: 均值 {v['mean']:+.2f}%  中位 {v['median']:+.2f}%  "
+                          f"胜率 {v['win_rate']*100:.1f}%  25~75分位 "
+                          f"[{v['p25']:+.2f}%, {v['p75']:+.2f}%]  n={v['n']}")
+        g = data.get("by_yoy_bucket") or {}
+        if g:
+            print("  按 TTM 同比分组（超额口径）:")
+            for name, gv in g.items():
+                ex = next(iter(gv.values()))
+                print(f"    {name:8s} n={ex['n']:4d}  均值 {ex['mean']:+.2f}%  "
+                      f"胜率 {ex['win_rate']*100:.1f}%")
+        if data.get("ret_pct"):
+            r = data["ret_pct"]
+            print(f"  已平仓 {data['closed']} 笔：盈亏 均值 {r['mean']:+.2f}%  "
+                  f"中位 {r['median']:+.2f}%  胜率 {r['win_rate']*100:.1f}%")
+        if data.get("hold_days"):
+            h = data["hold_days"]
+            print(f"  持有交易日：均值 {h['mean']}  中位 {h['median']}  "
+                  f"最短 {h['min']}  最长 {h['max']}")
+        if data.get("out_csv"):
+            print(f"  明细 {data['out_csv']}")
     elif cmd == "snapshot":
         b = data.get("base") or {}
         print(f"基础层 {b.get('path')}  {b.get('rows'):,} 行 × {b.get('codes')} 码  "
@@ -168,13 +203,15 @@ def main(argv: list[str] | None = None) -> int:
         print(USAGE)
         return 0 if argv else 2
 
-    cmd = (" ".join(argv[:2]) if len(argv) >= 2 and argv[0] in ("loop", "runs")
+    cmd = (" ".join(argv[:2]) if len(argv) >= 2 and argv[0] in ("loop", "runs", "study")
            else (argv[0] if argv else ""))
     try:
         if len(argv) >= 2 and argv[0] == "loop":
             return _loop(argv[1:], cmd, as_json)
         if len(argv) >= 2 and argv[0] == "runs":
             return _runs(argv[1:], cmd, as_json)
+        if len(argv) >= 2 and argv[0] == "study":
+            return _study(argv[1:], cmd, as_json)
         if argv and argv[0] == "snapshot":
             return _snapshot(argv[1:], cmd, as_json)
         raise BadArgs(f"未知命令 {argv[0]}（python -m strategy --help）")
@@ -213,6 +250,48 @@ def _snapshot(args: list[str], cmd: str, as_json: bool) -> int:
         start=opts["--start"], end=opts["--end"], out=opts["--out"],
         ind_out=opts["--ind-out"] or None, fin_sql=opts["--fin-sql"] or None,
         limit=limit, manifest_path=opts["--manifest"] or None)
+    _ok(cmd, data, as_json)
+    return 0
+
+
+def _study(args: list[str], cmd: str, as_json: bool) -> int:
+    """study 命令组：events（事件研究）/ trades（成交配对）——口径正本 study.py。"""
+    if not args:
+        raise BadArgs("study 缺少子命令（events/trades）")
+    act, rest = args[0], args[1:]
+    opts: dict[str, str] = {}
+    i = 0
+    while i < len(rest):
+        k = rest[i]
+        if k in ("--bars", "--ind", "--start", "--end", "--windows", "--yoy-min",
+                 "--diff-q", "--index", "--out", "--run"):
+            opts[k] = _get(rest, k, i)
+            i += 2
+        elif k.startswith("-"):
+            raise BadArgs(f"未知参数 {k}")
+        else:
+            raise BadArgs(f"多余的位置参数 {k!r}")
+
+    from . import study as S
+    if act == "events":
+        for need in ("--bars", "--ind", "--start", "--end"):
+            if not opts.get(need):
+                raise BadArgs(f"study events 缺少 {need}")
+        data = S.study_events(
+            bars=opts["--bars"], ind=opts["--ind"], start=opts["--start"], end=opts["--end"],
+            windows=S._windows_arg(opts.get("--windows", "21,63")),
+            yoy_min=float(opts.get("--yoy-min", "0")),
+            diff_q=float(opts.get("--diff-q", "0")),
+            index_code=opts.get("--index", "000300.SH"),
+            out_csv=opts.get("--out"))
+    elif act == "trades":
+        if not opts.get("--run"):
+            raise BadArgs("study trades 缺少 --run <run目录>")
+        data = S.study_trades(run_dir=opts["--run"], bars=opts.get("--bars") or None,
+                              out_csv=opts.get("--out"))
+        data.pop("pairs", None)          # 人读/JSON 不带全量明细（CSV 里有）
+    else:
+        raise BadArgs(f"未知 study 子命令 {act}（events/trades）")
     _ok(cmd, data, as_json)
     return 0
 
