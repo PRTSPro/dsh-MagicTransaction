@@ -27,19 +27,23 @@ strategy —— A-data 策略层（阶段 3：撮合引擎）
 用法：
   strategy backtest --bars <bars.parquet> --decisions <decisions.parquet>
                     [--capital N] [--size-fraction F] [--defer-max N] [--limit-tol T]
-                    [--fill-mode next_open|close] [--sell-fill next_open|close] [--max-positions N]
+                    [--fill-mode next_open|next_close|close] [--sell-fill next_open|next_close|close] [--max-positions N]
                     [--trial --emit-state <dir>] [--top N] [--json]
   strategy pool <子命令> [--json]    股票池独立区块（pools.duckdb）—— 详情 strategy pool --help
 
 参数：
   --bars          bar 快照 parquet（列：ts_code,time,open,high,low,close,vol,amount）
+  --bars-intraday 分钟成交快照（可选，双快照模式）：成交 bar 查找走它（决策 time 须为
+                  分钟刻度），权益/prev_close/持仓重放仍走 --bars 日线快照；快照须已按
+                  决策日期窗窗口化导出
   --decisions     决策序列 parquet（策略运行器 run_to_parquet 产出：ts_code,time,signal,action,note；
                   可选 qty 列 = 显式股数，manage 契约 v2 —— 缺列/NULL 即旧语义）
   --capital       初始资金（默认 1000000）
   --size-fraction 每次买入投入现金比例（默认 0.95；卖出 = 卖该标的全部可卖）——qty 缺省时生效
   --defer-max     停牌/涨跌停顺延上限（默认 3；对齐 sim_train 时设 0 —— 它是拒单不是顺延）
   --limit-tol     涨跌停判定容差（默认 0.002，对齐 sim_train）
-  --fill-mode     成交时点：next_open（默认，次根开盘）| close（当根收盘，**对齐 sim_train**）
+  --fill-mode     成交时点：next_open（默认，次根开盘）| next_close（次根收盘，择时双基准的
+                  「收盘买」端）| close（当根收盘，**对齐 sim_train**）
   --max-positions 持仓槽位上限（机制：0=不限；数字由策略给 —— 加仓不占新槽）
   --trial         试跑模式（须配合 --emit-state）
   --emit-state    状态三件套输出目录（trades/positions/equity parquet —— manage 契约 §2）
@@ -83,6 +87,8 @@ fn main() -> ExitCode {
 
 struct BacktestArgs {
     bars: String,
+    /// 分钟成交快照（可选；双快照模式 —— 成交 bar 查找走它，其余仍用日线 bars）
+    bars_intraday: String,
     decisions: String,
     capital: f64,
     size_fraction: f64,
@@ -132,6 +138,7 @@ fn cmd_backtest(args: &[String]) -> ExitCode {
 fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
     let mut a = BacktestArgs {
         bars: String::new(),
+        bars_intraday: String::new(),
         decisions: String::new(),
         capital: 1_000_000.0,
         size_fraction: 0.95,
@@ -188,10 +195,11 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
                 let v = take(&mut i, "--fill-mode")?;
                 a.fill_mode = match v.as_str() {
                     "next_open" => FillMode::NextOpen,
+                    "next_close" => FillMode::NextClose,
                     "close" => FillMode::Close,
                     other => {
                         return Err(format!(
-                            "bad_args: --fill-mode 须为 next_open|close: {other}"
+                            "bad_args: --fill-mode 须为 next_open|next_close|close: {other}"
                         ));
                     }
                 };
@@ -200,13 +208,17 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
                 let v = take(&mut i, "--sell-fill")?;
                 a.sell_fill = Some(match v.as_str() {
                     "next_open" => FillMode::NextOpen,
+                    "next_close" => FillMode::NextClose,
                     "close" => FillMode::Close,
                     other => {
                         return Err(format!(
-                            "bad_args: --sell-fill 须为 next_open|close: {other}"
+                            "bad_args: --sell-fill 须为 next_open|next_close|close: {other}"
                         ));
                     }
                 });
+            }
+            "--bars-intraday" => {
+                a.bars_intraday = take(&mut i, "--bars-intraday")?;
             }
             "--top" => {
                 let v = take(&mut i, "--top")?;
@@ -246,7 +258,16 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
 }
 
 fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
-    let store = Store::open(&a.bars, &a.decisions)?;
+    let intraday_path = if a.bars_intraday.is_empty() {
+        None
+    } else {
+        Some(a.bars_intraday.as_str())
+    };
+    let store = Store::open_ex(&a.bars, &a.decisions, intraday_path)?;
+    let intraday = match intraday_path {
+        None => None,
+        Some(_) => Some(store.load_intraday_inmem(15_000_000)?),
+    };
     let cfg = Cfg {
         capital: a.capital,
         size_fraction: a.size_fraction,
@@ -261,7 +282,7 @@ fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             Some(a.emit_state.clone())
         },
     };
-    let s = engine::run(&store, &cfg)?;
+    let s = engine::run(&store, intraday.as_ref(), &cfg)?;
 
     let eq_vals: Vec<f64> = s.equity.iter().map(|(_, _, v)| *v).collect();
     let m = sim_core::perf::metrics(&eq_vals, a.capital);

@@ -167,6 +167,68 @@ fn cmp_status(latest: &str, basis: Option<&str>) -> (St, String) {
         _ => (St::Ok, String::new()),
     }
 }
+/// 中段缺日对账(2026-09-26 审查 P0-4):此前 status 只比 MAX(trade_date),
+/// "事实层有而 import_log 缺"的历史中段缺口(重拉已入库日,2026-09-21 实锤)完全不可见。
+/// 口径:最近 months_back 个月的日文件(归档月有 archive 校验兜底,不扫) vs import_log。
+fn fact_missing_days(conn: &Connection, months_back: usize) -> Result<Vec<String>, duckdb::Error> {
+    let root = Path::new("F:/A-data/parquet_v2/1min");
+    let mut months: Vec<String> = Vec::new();
+    if let Ok(rd) = root.read_dir() {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            let b = n.as_bytes();
+            if n.len() == 7
+                && b[4] == b'-'
+                && n[..4].chars().all(|c| c.is_ascii_digit())
+                && n[5..7].chars().all(|c| c.is_ascii_digit())
+            {
+                months.push(n);
+            }
+        }
+    }
+    months.sort();
+    let recent: Vec<String> = months.iter().rev().take(months_back).cloned().collect();
+    let mut fact_days: Vec<String> = Vec::new();
+    for ym in &recent {
+        let dir = root.join(ym);
+        if dir.join("data.parquet").exists() {
+            continue; // 归档月:月包行数已过 archive-month 校验,不参与文件级对账
+        }
+        if let Ok(rd) = dir.read_dir() {
+            for e in rd.flatten() {
+                let stem = e
+                    .path()
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string();
+                let b = stem.as_bytes();
+                if stem.len() == 10 && b[4] == b'-' && b[7] == b'-' && stem.starts_with(ym.as_str())
+                {
+                    fact_days.push(stem);
+                }
+            }
+        }
+    }
+    if fact_days.is_empty() {
+        return Ok(Vec::new());
+    }
+    let lo_date = format!("{}-01", recent.iter().min().cloned().unwrap_or_default());
+    let mut logged: Vec<String> = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT CAST(trade_date AS VARCHAR) FROM import_log \
+             WHERE freq='1min' AND trade_date >= CAST(? AS DATE)",
+        )?;
+        let rows = stmt.query_map([&lo_date], |r| r.get::<_, String>(0))?;
+        for r in rows {
+            logged.push(r?);
+        }
+    }
+    fact_days.retain(|d| !logged.contains(d));
+    Ok(fact_days)
+}
+
 /// 业务层:minute_v2.duckdb import_log(1min)
 fn sec_biz(basis_fact: Option<&str>) -> Section {
     let name = "biz_1min";
@@ -213,7 +275,7 @@ fn sec_biz(basis_fact: Option<&str>) -> Section {
         }
     };
     let latest = mx.unwrap_or_default();
-    let (st, note) = if latest.is_empty() {
+    let (mut st, mut note) = if latest.is_empty() {
         (St::Missing, "import_log 无 1min 记录".to_string())
     } else {
         let (s, n) = cmp_status(&latest, basis_fact);
@@ -226,12 +288,30 @@ fn sec_biz(basis_fact: Option<&str>) -> Section {
             },
         )
     };
+    let mut missing_days: Vec<String> = Vec::new();
+    if !latest.is_empty() {
+        missing_days = fact_missing_days(&conn, 2).unwrap_or_default();
+    }
+    if !missing_days.is_empty() {
+        st = St::Stale;
+        note.push_str(&format!(
+            ";事实层有而业务层缺 {} 日:{}(build-biz --auto 可自愈)",
+            missing_days.len(),
+            missing_days
+                .iter()
+                .take(5)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(",")
+        ));
+    }
     Section {
         name,
         st,
         latest: latest.clone(),
         note,
-        detail: json!({"days": days, "latest_day": latest, "latest_rows": rows}),
+        detail: json!({"days": days, "latest_day": latest, "latest_rows": rows,
+                       "missing_days": missing_days}),
     }
 }
 

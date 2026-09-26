@@ -25,15 +25,40 @@ import pandas as pd
 for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]:
     os.environ.pop(k, None)
 
-TOKEN = "***REMOVED_SECRET***"
 URL = "https://t.xiaodefa.top/"
 ROOT = Path(r"F:\A-data")
 OUT_DIR = ROOT / "parquet_v2" / "1min"
 META_DIR = ROOT / "元数据"
-CODE_DIR = ROOT / "parquet" / "1min"        # 标的全集来源(旧结构文件名)
 JOBS = 8
 COLS = ["ts_code", "trade_time", "open", "high", "low", "close", "vol", "amount"]
 MAX_MISSING = 40                             # 缺失日超过此数视为异常
+
+
+def _token():
+    """tushare token(2026-09-26 审查 P0-3 出库):本地不入库文件 *.local 优先,其次环境变量"""
+    p = ROOT / "tushare_token.local"
+    if p.exists():
+        return p.read_text(encoding="utf-8").strip()
+    t = os.environ.get("TUSHARE_TOKEN", "").strip()
+    if t:
+        return t
+    raise SystemExit("缺少 tushare token:写 F:/A-data/tushare_token.local 或设 TUSHARE_TOKEN")
+
+
+TOKEN = _token()
+
+
+def all_codes():
+    """标的全集(含退市):minute_v2.duckdb.stock_universe。
+    2026-09-26 审查 P0-5:原来源 parquet/1min 文件名已随 v1 退役删除,glob 得空集
+    → 补历史日时静默零拉取。stock_universe 5904 只(含退市 341)与 v1 全集等价。"""
+    import duckdb
+    con = duckdb.connect(str(ROOT / "minute_v2.duckdb"), read_only=True)
+    try:
+        rows = con.execute("SELECT ts_code FROM stock_universe").fetchall()
+    finally:
+        con.close()
+    return sorted(r[0] for r in rows)
 
 _tls = threading.local()
 
@@ -149,9 +174,7 @@ def main():
             if d and d not in missing:
                 missing.append(d)
         missing.sort()
-    codes = sorted({
-        f.stem.replace("_", ".") for f in CODE_DIR.glob("?????????.parquet")
-    })
+    codes = all_codes()
     if args.limit:
         codes = codes[:args.limit]
     if args.codes_file:

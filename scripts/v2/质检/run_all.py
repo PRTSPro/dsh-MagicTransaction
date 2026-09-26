@@ -29,6 +29,7 @@ import t4_因子表 as t4
 import t5_业务层 as t5
 import t6_指标库 as t6
 import t7_指数 as t7
+import 缺口归因 as t8
 
 
 def main():
@@ -44,6 +45,7 @@ def main():
         ("T5 业务层", lambda: t5.main()),
         ("T6 指标库", lambda: t6.main(allow_partial=partial)),
         ("T7 指数库", lambda: t7.main()),
+        ("T8 缺口归因", lambda: t8._run_all_entry()),
     ]:
         buf = io.StringIO()
         try:

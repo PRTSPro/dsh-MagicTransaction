@@ -89,6 +89,11 @@ impl Market {
             .map_err(|e| format!("业务库只读配置失败：{e}"))?;
         let conn = Connection::open_with_flags(DB_V2, config)
             .map_err(|e| format!("打开业务库失败：{e}"))?;
+        // 防 icu 等扩展联网 autoload(坏代理下无限挂死,2026-09-24 实锤);
+        // 2026-09-26 审查 P1-R2:此前长驻 serve/tui 的行情连接未设防
+        conn.execute("SET autoinstall_known_extensions = false", [])
+            .and_then(|_| conn.execute("SET autoload_known_extensions = false", []))
+            .map_err(|e| format!("设置扩展防护失败：{e}"))?;
         Ok(Self { conn })
     }
 

@@ -23,6 +23,9 @@ use crate::input::{Bar, Decision, Store};
 pub enum FillMode {
     /// 决策 T → T+1 首根 open 成交（默认）
     NextOpen,
+    /// 决策 T → T+1 首根 close 成交（日线 bars 上 = T+1 收盘价；择时空间双基准的
+    /// 「收盘买」端 —— 与 NextOpen 的差别只在成交价，成交 bar 查找口径相同）
+    NextClose,
     /// 决策 T → 当根 close 成交 + 当根约束判定（与 sim_train 单标的回放同口径）
     Close,
 }
@@ -103,21 +106,32 @@ struct Planned {
 }
 
 /// 撮合主循环（A 计划 → B 排序 → C 执行）。
-pub fn run(store: &Store, cfg: &Cfg) -> Result<Summary, String> {
+///
+/// `intraday`（双快照模式，Some 时启用）：分钟成交快照的内存序列 —— 成交 bar 只从它找
+/// （决策 time 为分钟刻度；日线序列仅供权益/prev_close/持仓重放）。查不到即拒单，
+/// 不静默回退日线（混价失真难发现，宁可显性拒单补窗）。
+pub fn run(
+    store: &Store,
+    intraday: Option<&HashMap<String, Vec<Bar>>>,
+    cfg: &Cfg,
+) -> Result<Summary, String> {
     let decisions = store.decisions()?;
     if decisions.is_empty() {
         return Err("rejected: 决策序列里没有 buy/sell 事件".into());
     }
-    // 一次载入决策涉及标的的 bar（内存二分找候选；上限 = 内存安全阀，超限报"分块属二期"）
+    // 一次载入决策涉及标的的 bar（内存二分找候选；上限 = 内存安全阀）
     let bars_mem = store.load_bars_inmem(15_000_000)?;
     let empty: Vec<Bar> = Vec::new();
 
     // ---------- A 计划：找成交 bar（含顺延） ----------
     let mut plans: Vec<Planned> = Vec::with_capacity(decisions.len());
     for d in decisions {
-        let bars = bars_mem.get(&d.ts_code).unwrap_or(&empty);
+        let bars: &Vec<Bar> = match intraday {
+            Some(m) => m.get(&d.ts_code).unwrap_or(&empty),
+            None => bars_mem.get(&d.ts_code).unwrap_or(&empty),
+        };
         // 二分取候选起点（String 比较与原生类型在 ISO 格式下同序）：
-        // close = 决策时点即 bar 时点 → 取含当根（>=）；next_open = 严格晚于（>）
+        // close = 决策时点即 bar 时点 → 取含当根（>=）；next_open/next_close = 严格晚于（>）
         let fm = if d.action == "sell" {
             cfg.sell_fill.unwrap_or(cfg.fill_mode)
         } else {
@@ -125,13 +139,38 @@ pub fn run(store: &Store, cfg: &Cfg) -> Result<Summary, String> {
         };
         let start = match fm {
             FillMode::Close => bars.partition_point(|b| b.time.as_str() < d.time.as_str()),
-            FillMode::NextOpen => bars.partition_point(|b| b.time.as_str() <= d.time.as_str()),
+            FillMode::NextOpen | FillMode::NextClose => {
+                bars.partition_point(|b| b.time.as_str() <= d.time.as_str())
+            }
         };
-        let cands = &bars[start..(start + cfg.defer_max as usize + 1).min(bars.len())];
+        // 候选窗截断到「决策次日起 defer_max+1 个**不同交易日**」：
+        // defer_max 语义恒为顺延**天数**（日线一天一根 = 旧行为逐位一致；
+        // 分钟频同日多根全窗可试，跨日才 +1 —— 按根数计会把 3 天缩成 15 分钟）。
+        let mut end = start;
+        let mut days = 0usize;
+        let mut last_date = String::new();
+        while end < bars.len() {
+            if bars[end].date != last_date {
+                days += 1;
+                last_date = bars[end].date.clone();
+                if days > cfg.defer_max as usize + 1 {
+                    break;
+                }
+            }
+            end += 1;
+        }
+        let cands = &bars[start..end];
         let mut fill: Option<Bar> = None;
         let mut defers = 0u32;
         let mut giveup: Option<String> = None;
-        for (i, bar) in cands.iter().enumerate() {
+        let mut last_reason: Option<String> = None;
+        let mut day_idx = 0usize;
+        let mut last_date = "";
+        for bar in cands.iter() {
+            if bar.date != last_date {
+                day_idx += 1;
+                last_date = &bar.date;
+            }
             let prev = store.prev_day_close(&d.ts_code, &bar.date);
             let limit = rules::limit_pct(&d.ts_code, None);
             let flags = rules::bar_flags(
@@ -144,23 +183,28 @@ pub fn run(store: &Store, cfg: &Cfg) -> Result<Summary, String> {
             match rules::block_reason(&d.action, &flags) {
                 None => {
                     fill = Some(bar.clone());
-                    defers = i as u32;
-                    giveup = None; // 成功即清空（先前只是暂存最后失败原因）
+                    defers = day_idx as u32 - 1; // 跨日数-1：当日成交=0（与旧根数口径日线一致）
+                    last_reason = None;
                     break;
-                }
-                Some(reason) if (i as u32) < cfg.defer_max => {
-                    defers = i as u32 + 1;
-                    giveup = Some(reason.to_string());
-                    // 继续试下一根
                 }
                 Some(reason) => {
-                    giveup = Some(format!("{reason}（顺延 {i} 次后放序）"));
-                    break;
+                    last_reason = Some(reason.to_string()); // 窗内继续试下一根（同日不计数）
                 }
             }
         }
-        if fill.is_none() && giveup.is_none() {
-            giveup = Some("决策后无可用 bar（区间末端）".into());
+        if fill.is_none() {
+            // 拒单消息三分（与旧实现逐字对齐）：无候选 / 窗被区间末端截断 / 满窗全挡
+            giveup = Some(if cands.is_empty() {
+                "决策后无可用 bar（区间末端）".to_string()
+            } else if days < cfg.defer_max as usize + 1 {
+                last_reason.unwrap_or_else(|| "约束不过".into())
+            } else {
+                format!(
+                    "{}（顺延 {} 次后放序）",
+                    last_reason.unwrap_or_else(|| "约束不过".into()),
+                    cfg.defer_max
+                )
+            });
         }
         plans.push(Planned {
             d,
@@ -219,6 +263,7 @@ pub fn run(store: &Store, cfg: &Cfg) -> Result<Summary, String> {
         let price = match fm {
             FillMode::Close => bar.close, // 当根收盘（滑点在 Pf 内）——对齐 sim_train buy/sell
             FillMode::NextOpen => bar.open, // 次根开盘（方案 §5.3 默认最保守）
+            FillMode::NextClose => bar.close, // 次根收盘（双基准的「收盘买」端）
         };
 
         if p.d.action == "buy" {
@@ -562,8 +607,8 @@ mod tests {
             "'000001.SZ','2024-01-03','sell'",
         ];
         let (b, d, dir) = fixture(&bars, &dec);
-        let store = Store::open(&b, &d).expect("open");
-        let s = run(&store, &F).expect("run");
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let s = run(&store, None, &F).expect("run");
 
         assert_eq!(s.trades.len(), 2, "应 2 笔成交: {:?}", s.rejects);
         assert!(s.rejects.is_empty(), "不应有拒单: {:?}", s.rejects);
@@ -658,8 +703,8 @@ mod tests {
             defer_max: 0, // 对齐 sim_train：约束不过即拒单，不顺延
             ..F
         };
-        let store = Store::open(&b, &d).expect("open");
-        let s = run(&store, &cfg).expect("run");
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let s = run(&store, None, &cfg).expect("run");
         assert_eq!(s.trades.len(), 1, "应 1 笔成交: {:?}", s.rejects);
         let t = &s.trades[0];
         assert_eq!(
@@ -689,8 +734,8 @@ mod tests {
         ];
         let dec = ["'000001.SZ','2024-01-02','buy'"];
         let (b, d, dir) = fixture(&bars, &dec);
-        let store = Store::open(&b, &d).expect("open");
-        let s = run(&store, &F).expect("run");
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let s = run(&store, None, &F).expect("run");
         assert_eq!(s.trades.len(), 1, "应有 1 笔成交: {:?}", s.rejects);
         let t = &s.trades[0];
         assert_eq!(t.time, "2024-01-04", "顺延后的成交 bar");
@@ -712,8 +757,8 @@ mod tests {
             "'000001.SZ','2024-01-02','sell'",
         ];
         let (b, d, dir) = fixture(&bars, &dec);
-        let store = Store::open(&b, &d).expect("open");
-        let s = run(&store, &F).expect("run");
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let s = run(&store, None, &F).expect("run");
         assert_eq!(s.trades.len(), 1, "仅买成交: {:?}", s.trades);
         assert_eq!(s.rejects.len(), 1, "卖应拒单: {:?}", s.rejects);
         assert!(
@@ -735,8 +780,8 @@ mod tests {
         ];
         let dec = ["'000001.SZ','2024-01-02','buy'"];
         let (b, d, dir) = fixture(&bars, &dec);
-        let store = Store::open(&b, &d).expect("open");
-        let s = run(&store, &F).expect("run");
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let s = run(&store, None, &F).expect("run");
         assert_eq!(s.trades[0].defers, 1, "顺延 1 次（停牌）");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -805,8 +850,8 @@ mod tests {
             "'000001.SZ','2024-01-04','sell',NULL",
         ];
         let (b, d, dir) = fixture_qty(&bars, &dec);
-        let store = Store::open(&b, &d).expect("open");
-        let s = run(&store, &F).expect("run");
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let s = run(&store, None, &F).expect("run");
         assert!(s.rejects.is_empty(), "不应有拒单: {:?}", s.rejects);
         assert_eq!(s.trades.len(), 3, "买 + 部分卖 + 全卖");
         assert_eq!(s.trades[0].qty, 1000, "显式 1050 → lot 取整 1000");
@@ -819,8 +864,8 @@ mod tests {
             "'000001.SZ','2024-01-02','buy',50",
         ];
         let (b2, d2, dir2) = fixture_qty(&bars, &dec2);
-        let store2 = Store::open(&b2, &d2).expect("open");
-        let s2 = run(&store2, &F).expect("run");
+        let store2 = Store::open_ex(&b2, &d2, None).expect("open");
+        let s2 = run(&store2, None, &F).expect("run");
         assert_eq!(s2.trades.len(), 0, "全部拒单");
         assert_eq!(s2.rejects.len(), 2);
         assert!(s2.rejects.iter().all(|r| r.reason.contains("qty 非法")));
@@ -851,8 +896,8 @@ mod tests {
             max_positions: 2,
             ..F
         };
-        let store = Store::open(&b, &d).expect("open");
-        let s = run(&store, &cfg).expect("run");
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let s = run(&store, None, &cfg).expect("run");
         assert_eq!(s.trades.len(), 3, "001×2 + 002: {:?}", s.rejects);
         assert_eq!(s.rejects.len(), 1, "003 应被槽位拦截");
         assert!(
@@ -885,8 +930,8 @@ mod tests {
             defer_max: 0,
             ..F
         };
-        let store = Store::open(&b, &d).expect("open");
-        let s = run(&store, &cfg).expect("run");
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let s = run(&store, None, &cfg).expect("run");
         assert_eq!(s.trades.len(), 3, "三笔全成交: {:?}", s.rejects);
         assert!(s.rejects.is_empty(), "无拒单（卖先于买释放现金）");
         let _ = std::fs::remove_dir_all(&dir);
@@ -937,8 +982,8 @@ mod tests {
             [],
         )
         .unwrap();
-        let store = Store::open(&b, &d).expect("open");
-        let s = run(&store, &F).expect("run");
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let s = run(&store, None, &F).expect("run");
         assert!(s.rejects.is_empty(), "不应有拒单: {:?}", s.rejects);
         assert_eq!(s.trades.len(), 3);
         // buy frac=0.5：budget = 1e6×0.5 = 500000 → 11.0011 价 → floor(500000/11.0011/100)*100
@@ -978,8 +1023,8 @@ mod tests {
             [],
         )
         .unwrap();
-        let store2 = Store::open(&b2, &d2).expect("open");
-        let s2 = run(&store2, &F).expect("run");
+        let store2 = Store::open_ex(&b2, &d2, None).expect("open");
+        let s2 = run(&store2, None, &F).expect("run");
         assert_eq!(s2.trades.len(), 0);
         assert_eq!(s2.rejects.len(), 1);
         assert!(
@@ -1009,8 +1054,8 @@ mod tests {
             emit_state: Some(sdir_s.clone()),
             ..F
         };
-        let store = Store::open(&b, &d).expect("open");
-        let s = run(&store, &cfg).expect("run");
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let s = run(&store, None, &cfg).expect("run");
         let st = s.state.expect("state info");
         assert_eq!(st.trades, 2);
         assert_eq!(st.equity_days, 3);
@@ -1054,6 +1099,150 @@ mod tests {
             assert_eq!(d1, d2);
             assert!((v1 - v2).abs() < 1e-9, "equity {v1} vs {v2}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 三文件 fixture（双快照）：bars（日线）+ intraday（分钟）+ decisions（time=VARCHAR 时刻）
+    fn fixture3(
+        bars_rows: &[&str],
+        intra_rows: &[&str],
+        dec_rows: &[&str],
+    ) -> (String, String, String, String) {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("strategy_rs_t{}_{}", std::process::id(), n));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rows = |rs: &[&str]| -> String {
+            rs.iter()
+                .map(|r| format!("({r})"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let p = |name: &str| -> String {
+            dir.join(format!("{name}{n}.parquet"))
+                .to_string_lossy()
+                .to_string()
+        };
+        let (bars, intra, dec) = (p("b"), p("i"), p("d"));
+        let con = duckdb::Connection::open(":memory:").unwrap();
+        con.execute(
+            &format!(
+                "COPY (SELECT * FROM (VALUES {}) AS v\
+                 (ts_code, time, open, high, low, close, vol, amount)) \
+                 TO '{}' (FORMAT PARQUET)",
+                rows(bars_rows),
+                bars.replace('\'', "''")
+            ),
+            [],
+        )
+        .unwrap();
+        con.execute(
+            &format!(
+                "COPY (SELECT * FROM (VALUES {}) AS v\
+                 (ts_code, time, open, high, low, close, vol, amount)) \
+                 TO '{}' (FORMAT PARQUET)",
+                rows(intra_rows),
+                intra.replace('\'', "''")
+            ),
+            [],
+        )
+        .unwrap();
+        con.execute(
+            &format!(
+                "COPY (SELECT * FROM (VALUES {}) AS v(ts_code, time, action)) \
+                 TO '{}' (FORMAT PARQUET)",
+                rows(dec_rows),
+                dec.replace('\'', "''")
+            ),
+            [],
+        )
+        .unwrap();
+        (bars, intra, dec, dir.to_string_lossy().to_string())
+    }
+
+    /// 双快照分钟撮合算例：决策刻度 = 分钟（信号日 15:00 / 触发桶 label），
+    /// 成交只在 intraday 序列上找；日线 bars 仅供权益/prev_close/持仓重放。
+    #[test]
+    fn intraday_dual_snapshot_fills_on_minute_bars() {
+        let bars = [
+            "'000001.SZ','2024-01-02',10.0,10.6,9.9,10.5,1000.0,10000.0",
+            "'000001.SZ','2024-01-03',11.0,11.3,10.9,11.2,1000.0,11000.0",
+            "'000001.SZ','2024-01-04',12.0,12.6,11.9,12.5,1000.0,12000.0",
+        ];
+        let intra = [
+            // 01-03 尾桶（决策 01-02 15:00 → 下一根 = 01-03 09:35）
+            "'000001.SZ','2024-01-03 09:35:00',11.0,11.1,10.9,11.0,100.0,1100.0",
+            "'000001.SZ','2024-01-03 15:00:00',11.1,11.2,11.0,11.2,100.0,1120.0",
+            // 01-04：卖出决策 10:05 → 下一根 = 10:10 桶
+            "'000001.SZ','2024-01-04 09:35:00',12.0,12.1,11.9,12.0,100.0,1200.0",
+            "'000001.SZ','2024-01-04 10:05:00',12.1,12.2,12.0,12.1,100.0,1210.0",
+            "'000001.SZ','2024-01-04 10:10:00',12.3,12.4,12.2,12.3,100.0,1230.0",
+            "'000001.SZ','2024-01-04 15:00:00',12.4,12.5,12.3,12.5,100.0,1250.0",
+        ];
+        let dec = [
+            "'000001.SZ','2024-01-02 15:00:00','buy'",
+            "'000001.SZ','2024-01-04 10:05:00','sell'",
+        ];
+        let (b, i, d, dir) = fixture3(&bars, &intra, &dec);
+        let store = Store::open_ex(&b, &d, Some(&i)).expect("open");
+        let s = run(
+            &store,
+            Some(&store.load_intraday_inmem(1_000_000).unwrap()),
+            &F,
+        )
+        .expect("run");
+
+        assert!(s.rejects.is_empty(), "不应有拒单: {:?}", s.rejects);
+        assert_eq!(s.trades.len(), 2);
+        let buy = &s.trades[0];
+        assert_eq!(buy.side, "buy");
+        assert_eq!(buy.time, "2024-01-03 09:35:00", "buy = T+1 首根 5min 桶");
+        // trade.price 是 round_n(_,4) 后的成交价(对齐实盘 0.0001 精度;见 limit_up_defers_to_next_bar)
+        // —— 断言须比 round_n 后的期望,裸值会差 3e-5(f1102f5 遗留,2026-09-26 审查修复)
+        let eff_buy = sim_core::fmt::round_n(11.0 * (1.0 + 1.0 / 10_000.0), 4);
+        assert!((buy.price - eff_buy).abs() < 1e-9);
+        let sell = &s.trades[1];
+        assert_eq!(sell.side, "sell");
+        assert_eq!(
+            sell.time, "2024-01-04 10:10:00",
+            "sell = 决策桶的下一根 5min 桶"
+        );
+        let eff_sell = sim_core::fmt::round_n(12.3 * (1.0 - 1.0 / 10_000.0), 4);
+        assert!((sell.price - eff_sell).abs() < 1e-9);
+        // 权益曲线仍按日线（trading_days 来自日线 bars）
+        assert_eq!(s.equity.len(), 3, "权益按日线 3 个交易日采样");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 分钟频顺延按**交易日**计数：同日多根 block 只算 1 天（defer_max 语义恒为天数）。
+    #[test]
+    fn intraday_defer_counts_by_trading_day() {
+        let bars = [
+            "'000001.SZ','2024-01-02',10.0,10.6,9.9,10.5,1000.0,10000.0",
+            "'000001.SZ','2024-01-03',11.55,11.55,11.55,11.55,1000.0,11000.0",
+            "'000001.SZ','2024-01-04',12.0,12.6,11.9,12.5,1000.0,12000.0",
+        ];
+        // 01-03 全天一字涨停（close = prev_close×1.1 = 11.55）→ 4 根全 block，只算 1 天；
+        // 01-04 首根正常 → 成交，defers = 1（跨 1 日）
+        let intra = [
+            "'000001.SZ','2024-01-03 09:35:00',11.55,11.55,11.55,11.55,100.0,1155.0",
+            "'000001.SZ','2024-01-03 10:00:00',11.55,11.55,11.55,11.55,100.0,1155.0",
+            "'000001.SZ','2024-01-03 14:55:00',11.55,11.55,11.55,11.55,100.0,1155.0",
+            "'000001.SZ','2024-01-03 15:00:00',11.55,11.55,11.55,11.55,100.0,1155.0",
+            "'000001.SZ','2024-01-04 09:35:00',12.0,12.1,11.9,12.0,100.0,1200.0",
+        ];
+        let dec = ["'000001.SZ','2024-01-02 15:00:00','buy'"];
+        let (b, i, d, dir) = fixture3(&bars, &intra, &dec);
+        let store = Store::open_ex(&b, &d, Some(&i)).expect("open");
+        let s = run(
+            &store,
+            Some(&store.load_intraday_inmem(1_000_000).unwrap()),
+            &F,
+        )
+        .expect("run");
+        assert!(s.rejects.is_empty(), "次日即应成交: {:?}", s.rejects);
+        let buy = &s.trades[0];
+        assert_eq!(buy.time, "2024-01-04 09:35:00");
+        assert_eq!(buy.defers, 1, "同日 4 根 block 只计 1 天顺延");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

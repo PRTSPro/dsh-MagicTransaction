@@ -9,6 +9,7 @@
 //   ATR(14):      tr=max(h-l,|h-pc|,|l-pc|)(首根 h-l), atr=ewm(tr,1/14)
 //   全部基于后复权价;ewm 对齐 pandas 默认(adjust=False + ignore_na=False,见 Ema 注释)
 use crate::emit;
+use crate::harden;
 use crate::out;
 use duckdb::{Appender, Connection, params};
 use serde_json::json;
@@ -41,7 +42,7 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146097 + doe - 719468
 }
-fn civil_from_days(z: i64) -> (i64, i64, i64) {
+pub(crate) fn civil_from_days(z: i64) -> (i64, i64, i64) {
     let z = z + 719468;
     let era = if z >= 0 { z } else { z - 146096 } / 146097;
     let doe = z - era * 146097;
@@ -276,6 +277,26 @@ fn run_stream(
     Ok((n_stocks, n_out, n_skip))
 }
 
+/// 标的 IN 子句(仅接受字母数字与点,防注入);空集返回空串
+fn code_in_clause(code_set: &HashSet<String>) -> Result<String, String> {
+    if code_set.is_empty() {
+        return Ok(String::new());
+    }
+    for c in code_set {
+        if c.len() > 12 || !c.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '.') {
+            return Err(format!("bad_args: 非法标的代码: {c}"));
+        }
+    }
+    let list: Vec<String> = code_set.iter().map(|c| format!("'{c}'")).collect();
+    Ok(format!(" AND ts_code IN ({})", list.join(",")))
+}
+
+/// build-ind 事务内 DELETE 的完整作用域:日期区间 + (子集模式的)标的过滤。
+/// 单测锁定:子集模式绝不允许出现"删全市场、插回子集"的账实分裂。
+fn delete_scope_sql(rng: &str, code_set: &HashSet<String>) -> Result<String, String> {
+    Ok(format!("{rng}{}", code_in_clause(code_set)?))
+}
+
 fn fetch_sql(
     tab: &str,
     tcol: &str,
@@ -284,18 +305,7 @@ fn fetch_sql(
     end_next: i64,
     code_set: &HashSet<String>,
 ) -> Result<String, String> {
-    // 标的过滤下推 SQL(仅接受字母数字与点,防注入)
-    let in_cond = if code_set.is_empty() {
-        String::new()
-    } else {
-        for c in code_set {
-            if c.len() > 12 || !c.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '.') {
-                return Err(format!("bad_args: 非法标的代码: {c}"));
-            }
-        }
-        let list: Vec<String> = code_set.iter().map(|c| format!("'{c}'")).collect();
-        format!(" AND ts_code IN ({})", list.join(","))
-    };
+    let in_cond = code_in_clause(code_set)?;
     let tsel = if ty == "DATE" {
         format!("CAST({tcol} AS VARCHAR)")
     } else {
@@ -394,6 +404,7 @@ pub fn cmd_build_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     let (start_d, end_d): (i64, i64);
     if full {
         let conn_chk = Connection::open(&out_db)?;
+        harden(&conn_chk)?;
         conn_chk.execute(&format!("ATTACH '{biz_db}' AS bizread (READ_ONLY)"), [])?;
         let (mn, mx): (String, String) = conn_chk.query_row(
             &format!("SELECT CAST(MIN({tcol}) AS VARCHAR), CAST(MAX({tcol}) AS VARCHAR) FROM bizread.{tab}"),
@@ -423,6 +434,7 @@ pub fn cmd_build_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     let start_ymd = fmt_days(start_d);
 
     let conn = Connection::open(&out_db)?;
+    harden(&conn)?;
     conn.execute("SET threads=6", [])?;
     conn.execute("SET memory_limit='10GB'", [])?;
     conn.execute("SET temp_directory='F:/A-data/_tmp'", [])?;
@@ -475,8 +487,10 @@ pub fn cmd_build_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                 })?;
             if cnt > 0
                 && let (Some(lo), Some(hi)) = (lo, hi)
-                && to_days(&lo)? <= start_d
-                && to_days(&hi)? >= end_d
+                // ind_log 的 CAST(DATE AS VARCHAR) 带 '-',须剥掉再进 to_days
+                // (2026-09-26 审查 P1-R1:此前 --full 幂等检查在 ind_log 有账时必报错 exit 2)
+                && to_days(&lo.replace('-', ""))? <= start_d
+                && to_days(&hi.replace('-', ""))? >= end_d
             {
                 out(&format!(
                     "[skip] {freq} 全量已覆盖({lo} ~ {hi}),--force 可重建"
@@ -546,7 +560,9 @@ pub fn cmd_build_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     let date_rows = std::mem::take(&mut sink.dates);
     drop(sink);
 
-    // 事务提交:先删后插 + ind_log 记账(子集模式不记账,保持记账=全市场覆盖语义)
+    // 事务提交:先删后插 + ind_log 记账(子集模式不记账,保持记账=全市场覆盖语义)。
+    // 2026-09-26 审查 P0-2:子集(--codes)模式 DELETE 此前只按日期、会删掉区间内全部标的
+    // 再只插回子集,静默毁数据;现 DELETE 作用域跟随 code_set。
     let rng = if ty == "DATE" {
         format!(
             "{tcol} >= DATE '{}' AND {tcol} < DATE '{}'",
@@ -560,8 +576,9 @@ pub fn cmd_build_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
             fmt_days(end_next)
         )
     };
+    let scope = delete_scope_sql(&rng, &code_set)?;
     conn.execute("BEGIN TRANSACTION", [])?;
-    conn.execute(&format!("DELETE FROM {ind_tab} WHERE {rng}"), [])?;
+    conn.execute(&format!("DELETE FROM {ind_tab} WHERE {scope}"), [])?;
     conn.execute(
         &format!(
             "INSERT INTO {ind_tab} SELECT ts_code, CAST(t AS {ty}) AS {tcol}, {IND_COLS} \
@@ -684,7 +701,7 @@ pub fn cmd_query_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     }
     let (tab, tcol, ty, bars_per_day) = freq_map(&freq)?;
     if date.is_empty() && (start.is_empty() || end.is_empty()) {
-        return Err("须指定 --date 或 --start+--end".into());
+        return Err("bad_args: 须指定 --date 或 --start+--end".into());
     }
     let (start_d, end_d) = if !date.is_empty() {
         let d = to_days(&date)?;
@@ -748,6 +765,7 @@ pub fn cmd_query_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         }
         Mode::DuckDb => Connection::open(out_path.replace('\\', "/"))?,
     };
+    harden(&conn)?;
     conn.execute("SET threads=6", [])?;
     conn.execute("SET memory_limit='10GB'", [])?;
     conn.execute("SET temp_directory='F:/A-data/_tmp'", [])?;
@@ -848,5 +866,58 @@ impl IndSink for AppendSink<'_> {
             ts, t, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9]
         ])?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delete_scope_full_market_covers_all_codes() {
+        let set: HashSet<String> = HashSet::new();
+        let sql =
+            delete_scope_sql("t >= DATE '2026-01-01' AND t < DATE '2026-01-02'", &set).unwrap();
+        assert_eq!(sql, "t >= DATE '2026-01-01' AND t < DATE '2026-01-02'");
+    }
+
+    // P0-2 回归锁定:子集模式的 DELETE 必须带上标的过滤——否则先删全市场再插回子集,
+    // 区间内其他标的的指标行被静默销毁且 ind_log 不记账(2026-09-26 审查)
+    #[test]
+    fn delete_scope_subset_restricts_to_codes() {
+        let set: HashSet<String> = ["600519.SH".to_string(), "000001.SZ".to_string()]
+            .into_iter()
+            .collect();
+        let sql = delete_scope_sql("trade_date >= DATE '2026-01-01'", &set).unwrap();
+        assert!(sql.contains("AND ts_code IN ("), "{sql}");
+        assert!(sql.contains("'600519.SH'"), "{sql}");
+        assert!(sql.contains("'000001.SZ'"), "{sql}");
+    }
+
+    #[test]
+    fn code_in_clause_rejects_injection() {
+        let set: HashSet<String> = ["x'; DROP TABLE t;--".to_string()].into_iter().collect();
+        assert!(code_in_clause(&set).is_err());
+        let set2: HashSet<String> = ["600519.SH".to_string()].into_iter().collect();
+        assert!(code_in_clause(&set2).is_ok());
+    }
+
+    #[test]
+    fn to_days_accepts_plain_and_stripped_dash() {
+        // P1-R1 回归:ind_log CAST(DATE AS VARCHAR) 产出 '2024-01-02',幂等检查必须可解析
+        assert_eq!(
+            to_days("20240102").unwrap(),
+            to_days("2024-01-02".replace('-', "").as_str()).unwrap()
+        );
+        assert_eq!(to_days("19700101").unwrap(), 0);
+        assert!(to_days("2024-01-02").is_err()); // 原样带横线仍拒绝(口径不变)
+    }
+
+    #[test]
+    fn civil_roundtrip() {
+        for (y, m, d) in [(2026u32 as i64, 9, 26), (1990, 12, 19), (2000, 2, 29)] {
+            let days = days_from_civil(y, m, d);
+            assert_eq!(civil_from_days(days), (y, m, d));
+        }
     }
 }
