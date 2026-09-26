@@ -143,6 +143,27 @@ python -m strategy snapshot --pool pool:csi800_mainboard --start 20220101 --end 
 - 分工：口径常变 → 只重写衍生层（小文件）；行情/区间/池变 → 重导基础层；
   `--out` 已存在即拒绝（快照即版本）；manifest 记 sha256，官方 run 快照长期保留（见产物规范）
 
+## 3.6 研究统计（`strategy study`，2026-09-26 固化）
+
+事件研究与成交配对的**口径正本** `apps/strategy/study.py`（代码算数，Agent 解读）——
+禁止再手写事件研究 SQL（三轮踩坑：8 位日串、ASOF 语法、把未成交决策当买点），口径
+（1M=21交易日、T+1开盘买入、超额=同期指数、停牌 ffill）已固化不漂移：
+
+```bat
+:: 事件研究：增长财报生效日 → T+N 前瞻收益（绝对+超额+分位）；--diff-q 0.1 限策略买点特征
+python -m strategy study events --bars base.parquet --ind ind.parquet
+    --start 20240116 --end 20260828 [--windows 21,63] [--yoy-min 0] [--diff-q 0] [--out x.csv]
+:: 成交配对：官方 run → FIFO 买卖对（持有时间/盈亏清单，CSV 可进 Excel 看图对照）
+python -m strategy study trades --run <run目录> [--bars base.parquet] [--out x.csv]
+```
+
+- 常用工作流：策略问"信号触发后短窗有没有肉"→ `study events`（全事件基线）+ `--diff-q`
+  （买点特征子集）+ `study trades`（实际成交配对）三件套；相关性与自定义分组拿
+  `--out` 明细 CSV 自算（明细含每事件 r/x/窗口收益）
+- 实测基线（pe_gap 快照 2024~2026）：全事件 n=2861 超额 21d≈0/63d +2.77%；
+  diff≤10% n=606；策略买点 21d 超额 -2.4%（买后首月逆风）——**结论：PEAD 第 2~3 月
+  才启动，1 个月持有无 alpha**，与 已知陷阱 同级的重要机制事实
+
 ## 4. 新增/修改本域 CLI 时
 
 同 `.agents/docs/CLI接口规范.md`；Python 侧退出码映射 `BadArgs→2 / StrategyError→1 / 兜底→3`，
