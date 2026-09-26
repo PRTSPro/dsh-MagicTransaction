@@ -5,6 +5,7 @@ mod status;
 
 use duckdb::Connection;
 use serde_json::json;
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::Path;
 
@@ -48,9 +49,19 @@ fn classify(msg: &str) -> (&'static str, u8) {
     }
 }
 
+/// 关闭扩展 auto-install/autoload：本机代理坏，任何触发联网的 duckdb 特性
+/// （TIMESTAMPTZ 格式化 → icu autoload 即实例，2026-09-24 实锤）都会无限挂死。
+/// 所有连接打开后先走这里（2026-09-26 审查 P1-R2：此前仅 status/pool 有防线，写路径裸奔）。
+pub(crate) fn harden(conn: &Connection) -> Result<(), duckdb::Error> {
+    conn.execute("SET autoinstall_known_extensions = false", [])?;
+    conn.execute("SET autoload_known_extensions = false", [])?;
+    Ok(())
+}
+
 fn usage_text() -> String {
     "usage: md_tools <build-biz | build-ind | query-ind | archive-month | status> [...]
-  build-biz     --full | --date YYYYMMDD [--force] [--db DB] [--raw DIR] [--fac GLOB] [--json]
+  build-biz     --full | --date YYYYMMDD | --auto [--force] [--db DB] [--raw DIR] [--fac GLOB] [--json]
+                (--auto: 自愈补做 P = 事实层日期 − import_log 日期,幂等)
   build-ind     --full | --date D | --start D --end D [--freq day|30min|15min|5min|1min]
                 [--codes A,B] [--warmup N] [--out DB] [--biz DB] [--force] [--dry-run] [--json]
   query-ind     --date D | --start D --end D [--freq ...] [--codes A,B] [--warmup N]
@@ -118,12 +129,192 @@ fn raw_months(root: &str) -> Result<Vec<(String, String)>, Box<dyn std::error::E
     Ok(res)
 }
 
+/// 复权 SELECT 主体(join 键:因子 trade_date 是 'YYYYMMDD' 字符串,须 strptime)
+fn adj_select_sql(src: &str, fac: &str) -> String {
+    format!(
+        r#"SELECT m.ts_code, m.trade_time,
+              m.open * f.adj_factor, m.high * f.adj_factor,
+              m.low * f.adj_factor, m.close * f.adj_factor,
+              m.vol,
+              CASE WHEN m.amount IS NULL THEN 0.0
+                   WHEN m.amount < 0 THEN 0.0
+                   ELSE m.amount END
+         FROM {src} m
+         JOIN (SELECT ts_code,
+                      CAST(strptime(trade_date, '%Y%m%d') AS DATE) AS d,
+                      adj_factor
+                 FROM read_parquet('{fac}')) f
+           ON m.ts_code = f.ts_code AND CAST(m.trade_time AS DATE) = f.d
+        WHERE m.open IS NOT NULL AND m.close IS NOT NULL"#,
+        src = src,
+        fac = fac
+    )
+}
+
+/// 单日复权导入(--date 与 --auto 共用):幂等跳过 → 丢行对账 → 事务(删旧重导/插入+记账)
+/// 返回 (rows, dropped):dropped = 事实层有效行 − 入库行(无因子 join 丢弃/NULL 占位)
+fn import_one_day(
+    conn: &Connection,
+    raw: &str,
+    fac: &str,
+    date: &str,
+    force: bool,
+    as_json: bool,
+) -> Result<(i64, i64), Box<dyn std::error::Error>> {
+    if date.len() != 8 || !date.chars().all(|c| c.is_ascii_digit()) {
+        return Err("bad_args: --date 须为 YYYYMMDD".into());
+    }
+    let (y, m, dd) = (&date[0..4], &date[4..6], &date[6..8]);
+    // 2026-09-26 审查 P1-R3:此前硬编码 F:/A-data 前缀,--raw 指向镜像目录时被静默忽略
+    let slice = format!("{}/{y}-{m}/{y}-{m}-{dd}.parquet", raw.trim_end_matches('/'));
+    if !Path::new(&slice).exists() {
+        return Err(format!("rejected: 日切片不存在: {}", slice).into());
+    }
+    let (done, log_rows): (i64, i64) = conn.query_row(
+        &format!(
+            "SELECT COUNT(*), COALESCE(MAX(rows),0) FROM import_log WHERE freq='1min' AND trade_date=DATE '{}-{}-{}'",
+            y, m, dd
+        ),
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if done > 0 && !force {
+        out(&format!(
+            "{} {} 已导入过(import_log),跳过(--force 可重导)",
+            ts(),
+            date
+        ));
+        if as_json {
+            let data = json!({
+                "mode": "date", "date": date, "skipped": true, "rows": log_rows,
+            });
+            println!("{}", emit::ok("build-biz", &data));
+        }
+        return Ok((0, 0));
+    }
+    let t0 = std::time::Instant::now();
+    let src = raw_src(std::slice::from_ref(&slice));
+    // 丢行对账(2026-09-26 审查 P0-8):INNER JOIN 把无因子行静默丢弃,因子断供时成片丢
+    // 且 import_log 照常记账,一切健康检查显示"一致"。超过 5% 视为因子断供,拒绝记账。
+    let fact_valid: i64 = conn.query_row(
+        &format!(
+            "SELECT COUNT(*) FROM read_parquet('{slice}') WHERE open IS NOT NULL AND close IS NOT NULL"
+        ),
+        [],
+        |r| r.get(0),
+    )?;
+    conn.execute("BEGIN TRANSACTION", [])?;
+    if force && done > 0 {
+        conn.execute(
+            &format!(
+                "DELETE FROM minute_1_adj WHERE trade_time >= DATE '{}-{}-{}' \
+                      AND trade_time < DATE '{}-{}-{}' + INTERVAL 1 DAY",
+                y, m, dd, y, m, dd
+            ),
+            [],
+        )?;
+        conn.execute(
+            &format!(
+                "DELETE FROM import_log WHERE freq='1min' AND trade_date=DATE '{}-{}-{}'",
+                y, m, dd
+            ),
+            [],
+        )?;
+        out(&format!("{} [force] {} 已删旧数据后重导", ts(), date));
+    }
+    let n: i64 = conn.query_row(
+        &format!("SELECT COUNT(*) FROM ({})", adj_select_sql(&src, fac)),
+        [],
+        |r| r.get(0),
+    )?;
+    let dropped = fact_valid - n;
+    if fact_valid > 0 && dropped > 0 && (dropped as f64) / (fact_valid as f64) > 0.05 {
+        conn.execute("ROLLBACK", [])?;
+        return Err(format!(
+            "rejected: {date} 丢行 {dropped}/{fact_valid}({:.1}%) 超阈值 5%——复权因子大面积缺失,先补因子或通道巡检",
+            100.0 * dropped as f64 / fact_valid as f64
+        ).into());
+    }
+    if dropped > 0 {
+        out(&format!(
+            "{} [warn] {} 无因子/占位丢行 {}(事实层有效 {fact_valid})",
+            ts(),
+            date,
+            dropped
+        ));
+    }
+    conn.execute(
+        &format!("INSERT INTO minute_1_adj {}", adj_select_sql(&src, fac)),
+        [],
+    )?;
+    conn.execute(
+        &format!(
+            "INSERT INTO import_log VALUES ('1min', DATE '{}-{}-{}', {}, now())",
+            y, m, dd, n
+        ),
+        [],
+    )?;
+    conn.execute("COMMIT", [])?;
+    out(&format!(
+        "{} [daily] {} 复权入库 {} 行(丢行 {dropped}),耗时 {:.1}s",
+        ts(),
+        date,
+        n,
+        t0.elapsed().as_secs_f64()
+    ));
+    if as_json {
+        let data = json!({
+            "mode": "date", "date": date, "forced": force && done > 0, "rows": n,
+            "dropped": dropped, "elapsed_ms": t0.elapsed().as_millis() as i64,
+        });
+        println!("{}", emit::ok("build-biz", &data));
+    }
+    Ok((n, dropped))
+}
+
+/// 事实层日期集合(--auto 自愈用):日文件 stem + 归档月 data.parquet 的 DISTINCT 日期
+fn fact_dates(root: &str) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let mut days: Vec<String> = Vec::new();
+    let conn = Connection::open_in_memory()?;
+    harden(&conn)?;
+    for (ym, src) in raw_months(root)? {
+        let dir = Path::new(root).join(&ym);
+        if dir.join("data.parquet").exists() {
+            // read_parquet 是表函数,裸用;包括号会报 Parser Error
+            let sql =
+                format!("SELECT DISTINCT CAST(CAST(trade_time AS DATE) AS VARCHAR) FROM {src}");
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for r in rows {
+                days.push(r?);
+            }
+        } else {
+            for e in std::fs::read_dir(&dir)? {
+                let p = e?.path();
+                let stem = p
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string();
+                let b = stem.as_bytes();
+                if b.len() == 10 && b[4] == b'-' && b[7] == b'-' {
+                    days.push(stem);
+                }
+            }
+        }
+    }
+    days.sort();
+    days.dedup();
+    Ok(days)
+}
+
 fn cmd_build_biz(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut db = String::from("F:/A-data/minute_v2.duckdb");
     let mut raw = String::from("F:/A-data/parquet_v2/1min"); // 事实层目录(按月/按日)
     let mut fac = String::from("F:/A-data/parquet_v2/adj_factor/*.parquet");
     let mut full = false;
     let mut date = String::new();
+    let mut auto = false;
     let mut force = false;
     let mut as_json = false;
     let mut i = 0;
@@ -146,6 +337,7 @@ fn cmd_build_biz(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 i += 1;
                 date = take_val(args, i, "--date")?;
             }
+            "--auto" => auto = true,
             "--force" => force = true,
             "--json" => as_json = true,
             other => return Err(format!("bad_args: build-biz 未知参数 {other}").into()),
@@ -155,11 +347,15 @@ fn cmd_build_biz(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if force && (full || date.is_empty()) {
         return Err("bad_args: --force 仅配合 --date 使用(重拉已入库日的重导)".into());
     }
+    if auto && (full || !date.is_empty()) {
+        return Err("bad_args: --auto 与 --full/--date 互斥".into());
+    }
     out(&format!(
-        "[build-biz] db={db} full={full} date={date} force={force}"
+        "[build-biz] db={db} full={full} date={date} auto={auto} force={force}"
     ));
 
     let conn = Connection::open(&db)?;
+    harden(&conn)?;
     conn.execute("SET threads=6", [])?;
     conn.execute("SET memory_limit='10GB'", [])?;
     conn.execute("SET temp_directory='D:/_duckdb_tmp'", [])?;
@@ -198,28 +394,6 @@ fn cmd_build_biz(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         [],
     )?;
 
-    // 复权 SELECT 主体(join 键:因子 trade_date 是 'YYYYMMDD' 字符串,须 strptime)
-    let select_sql = |src: &str| {
-        format!(
-            r#"SELECT m.ts_code, m.trade_time,
-                  m.open * f.adj_factor, m.high * f.adj_factor,
-                  m.low * f.adj_factor, m.close * f.adj_factor,
-                  m.vol,
-                  CASE WHEN m.amount IS NULL THEN 0.0
-                       WHEN m.amount < 0 THEN 0.0
-                       ELSE m.amount END
-             FROM {src} m
-             JOIN (SELECT ts_code,
-                          CAST(strptime(trade_date, '%Y%m%d') AS DATE) AS d,
-                          adj_factor
-                     FROM read_parquet('{fac}')) f
-               ON m.ts_code = f.ts_code AND CAST(m.trade_time AS DATE) = f.d
-            WHERE m.open IS NOT NULL AND m.close IS NOT NULL"#,
-            src = src,
-            fac = fac
-        )
-    };
-
     if full {
         out(&format!(
             "{} [bootstrap] 逐月流式写入(无全局排序;每月一事务,完成即提交,可断点续传)",
@@ -246,7 +420,10 @@ fn cmd_build_biz(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 continue;
             }
             conn.execute("BEGIN TRANSACTION", [])?;
-            conn.execute(&format!("INSERT INTO minute_1_adj {}", select_sql(src)), [])?;
+            conn.execute(
+                &format!("INSERT INTO minute_1_adj {}", adj_select_sql(src, &fac)),
+                [],
+            )?;
             conn.execute(
                 &format!(
                     "INSERT INTO import_log (freq, trade_date, rows, imported_at)
@@ -311,92 +488,92 @@ fn cmd_build_biz(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", emit::ok("build-biz", &data));
         }
     } else if !date.is_empty() {
-        if date.len() != 8 || !date.chars().all(|c| c.is_ascii_digit()) {
-            return Err("bad_args: --date 须为 YYYYMMDD".into());
+        import_one_day(&conn, &raw, &fac, &date, force, as_json)?;
+    } else if auto {
+        // 自愈(2026-09-26 审查 P0-4 落地):P = 事实层日期集合 − import_log 日期集合,逐日补做。
+        // 场景:重拉已入库日(事实层更新而业务层静默落后,2026-09-21 实锤事故)。
+        // 幂等:import_log 已有的日自动跳过;中断重跑 --auto 即续。
+        let t0 = std::time::Instant::now();
+        let fact = fact_dates(&raw)?;
+        let mut logged: HashSet<String> = HashSet::new();
+        {
+            let mut stmt = conn
+                .prepare("SELECT CAST(trade_date AS VARCHAR) FROM import_log WHERE freq='1min'")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for r in rows {
+                logged.insert(r?);
+            }
         }
-        let (y, m, dd) = (&date[0..4], &date[4..6], &date[6..8]);
-        let slice = format!("F:/A-data/parquet_v2/1min/{y}-{m}/{y}-{m}-{dd}.parquet");
-        if !Path::new(&slice).exists() {
-            return Err(format!("rejected: 日切片不存在: {}", slice).into());
-        }
-        let (done, log_rows): (i64, i64) = conn.query_row(
-            &format!(
-                "SELECT COUNT(*), COALESCE(MAX(rows),0) FROM import_log WHERE freq='1min' AND trade_date=DATE '{}-{}-{}'",
-                y, m, dd
-            ),
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        if done > 0 && !force {
-            out(&format!(
-                "{} {} 已导入过(import_log),跳过(--force 可重导)",
-                ts(),
-                date
-            ));
+        let pending: Vec<String> = fact
+            .iter()
+            .filter(|d| !logged.contains(d.as_str()))
+            .cloned()
+            .collect();
+        out(&format!(
+            "{} [auto] 事实层 {} 日 / import_log {} 日,待补 {} 日",
+            ts(),
+            fact.len(),
+            logged.len(),
+            pending.len()
+        ));
+        if pending.is_empty() {
             if as_json {
                 let data = json!({
-                    "mode": "date", "date": date, "skipped": true, "rows": log_rows,
+                    "mode": "auto", "fact_days": fact.len(), "logged_days": logged.len(),
+                    "pending": 0, "skipped": true,
                 });
                 println!("{}", emit::ok("build-biz", &data));
             }
             return Ok(());
         }
-        let t0 = std::time::Instant::now();
-        let src = raw_src(std::slice::from_ref(&slice));
-        conn.execute("BEGIN TRANSACTION", [])?;
-        if force && done > 0 {
-            conn.execute(
-                &format!(
-                    "DELETE FROM minute_1_adj WHERE trade_time >= DATE '{}-{}-{}' \
-                          AND trade_time < DATE '{}-{}-{}' + INTERVAL 1 DAY",
-                    y, m, dd, y, m, dd
-                ),
-                [],
-            )?;
-            conn.execute(
-                &format!(
-                    "DELETE FROM import_log WHERE freq='1min' AND trade_date=DATE '{}-{}-{}'",
-                    y, m, dd
-                ),
-                [],
-            )?;
-            out(&format!("{} [force] {} 已删旧数据后重导", ts(), date));
+        let mut done_rows = 0i64;
+        for d in &pending {
+            let (n, _) = import_one_day(&conn, &raw, &fac, d, false, false)?;
+            done_rows += n;
         }
-        let n: i64 = conn.query_row(
-            &format!("SELECT COUNT(*) FROM ({})", select_sql(&src)),
-            [],
-            |r| r.get(0),
-        )?;
-        conn.execute(
-            &format!("INSERT INTO minute_1_adj {}", select_sql(&src)),
-            [],
-        )?;
-        conn.execute(
-            &format!(
-                "INSERT INTO import_log VALUES ('1min', DATE '{}-{}-{}', {}, now())",
-                y, m, dd, n
-            ),
-            [],
-        )?;
-        conn.execute("COMMIT", [])?;
         out(&format!(
-            "{} [daily] {} 复权入库 {} 行,耗时 {:.1}s",
+            "{} [auto] 补做 {} 日 / {} 行,耗时 {:.1}s",
             ts(),
-            date,
-            n,
+            pending.len(),
+            done_rows,
             t0.elapsed().as_secs_f64()
         ));
         if as_json {
             let data = json!({
-                "mode": "date", "date": date, "forced": force && done > 0, "rows": n,
-                "elapsed_ms": t0.elapsed().as_millis() as i64,
+                "mode": "auto", "fact_days": fact.len(), "logged_days": logged.len(),
+                "pending": pending.len(), "rows": done_rows,
+                "dates": pending, "elapsed_ms": t0.elapsed().as_millis() as i64,
             });
             println!("{}", emit::ok("build-biz", &data));
         }
     } else {
-        return Err("bad_args: 须指定 --full 或 --date YYYYMMDD".into());
+        return Err("bad_args: 须指定 --full 或 --date YYYYMMDD 或 --auto".into());
     }
     Ok(())
+}
+
+/// 收集月目录下的日切片文件路径(YYYY-MM-DD.parquet),排序返回
+fn collect_day_files(dir: &Path, ym: &str) -> Vec<String> {
+    let mut days: Vec<String> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) != Some("parquet") {
+                continue;
+            }
+            let stem = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            let b = stem.as_bytes();
+            if b.len() == 10 && b[4] == b'-' && b[7] == b'-' && stem.starts_with(ym) {
+                days.push(p.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    days.sort();
+    days
 }
 
 /// M2 月归档:日切片 → 月文件(先写月文件、校验行数/量/区间、再删日文件)
@@ -432,33 +609,92 @@ fn cmd_archive_month(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     }
     let target = dir.join("data.parquet");
     if target.exists() {
-        return Err(format!("rejected: 已存在月文件,无需归档: {}", target.display()).into());
-    }
-    let mut days: Vec<String> = Vec::new();
-    for e in std::fs::read_dir(&dir)? {
-        let p = e?.path();
-        if p.extension().and_then(|x| x.to_str()) != Some("parquet") {
-            continue;
+        // 已归档:若目录仍有残留日文件(上次删除中断),对账月包后清理;否则才是真正的重复归档
+        // (2026-09-26 审查 P1-D1:此前遇残留永久 rejected,混合态无法用官方命令自愈)
+        let residual_days = collect_day_files(&dir, &ym);
+        if residual_days.is_empty() {
+            return Err(format!("rejected: 已存在月文件,无需归档: {}", target.display()).into());
         }
-        let stem = p
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_string();
-        let b = stem.as_bytes();
-        if b.len() == 10 && b[4] == b'-' && b[7] == b'-' && stem.starts_with(&ym) {
-            days.push(p.to_string_lossy().replace('\\', "/"));
+        if dry {
+            out(&format!(
+                "[dry-run] {} 已归档,发现 {} 个残留日文件,将逐日对账月包后删除",
+                ym,
+                residual_days.len()
+            ));
+            return Ok(());
         }
+        let rconn = Connection::open_in_memory()?;
+        harden(&rconn)?;
+        rconn.execute("SET threads=6", [])?;
+        rconn.execute("SET memory_limit='10GB'", [])?;
+        let tgt = target.to_string_lossy().replace('\\', "/");
+        let mut removed = 0usize;
+        let mut diffs: Vec<String> = Vec::new();
+        for p in &residual_days {
+            let stem = Path::new(p)
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string();
+            let (n_day, v_day): (i64, f64) = rconn.query_row(
+                &format!("SELECT COUNT(*), COALESCE(SUM(vol),0) FROM read_parquet('{p}')"),
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let (n_pkg, v_pkg): (i64, f64) = rconn.query_row(
+                &format!(
+                    "SELECT COUNT(*), COALESCE(SUM(vol),0) FROM read_parquet('{tgt}') \
+                     WHERE CAST(trade_time AS DATE) = DATE '{stem}'"
+                ),
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            if n_day == n_pkg && (v_day - v_pkg).abs() <= 1e-6 {
+                std::fs::remove_file(p)?;
+                removed += 1;
+            } else {
+                diffs.push(format!(
+                    "{stem}: 日文件 {n_day}/{v_day} vs 月包 {n_pkg}/{v_pkg}"
+                ));
+            }
+        }
+        if !diffs.is_empty() {
+            return Err(format!(
+                "rejected: 残留日文件与月包对账不一致({} 个),人工核后再删:\n{}",
+                diffs.len(),
+                diffs.join("\n")
+            )
+            .into());
+        }
+        out(&format!(
+            "[archive] {ym} 残留清理完成: {removed} 个日文件已对账删除,月包 {} 未动",
+            target.display()
+        ));
+        if as_json {
+            let data = json!({
+                "ym": ym, "mode": "residual_cleanup", "removed": removed,
+                "out": target.to_string_lossy(),
+            });
+            println!("{}", emit::ok("archive-month", &data));
+        }
+        return Ok(());
     }
-    days.sort();
+    let days = collect_day_files(&dir, &ym);
     if days.is_empty() {
         return Err(format!("rejected: {ym} 无日文件").into());
     }
     let conn = Connection::open_in_memory()?;
+    harden(&conn)?;
     conn.execute("SET threads=6", [])?;
     conn.execute("SET memory_limit='10GB'", [])?;
     conn.execute("SET temp_directory='F:/A-data/_tmp'", [])?;
-    let cur: String = conn.query_row("SELECT strftime(now(), '%Y-%m')", [], |r| r.get(0))?;
+    // 当月判断用纯 Rust 历法(UTC+8):strftime(now()) 是 TIMESTAMPTZ 格式化,恰是触发
+    // icu autoload 联网挂死的那类函数(2026-09-26 审查 P1-R2)
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs() as i64;
+    let (cy, cm, _) = crate::ind::civil_from_days((secs + 8 * 3600) / 86400);
+    let cur = format!("{cy:04}-{cm:02}");
     if ym == cur && !dry {
         return Err(
             format!("rejected: {ym} 是当月,日更仍在写入,拒绝归档(次月首日后再执行)").into(),
@@ -518,11 +754,34 @@ fn cmd_archive_month(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
             "rejected: 归档校验失败(行 {n_dst}/{n_src} / 量 {v_dst}/{v_src} / {t0d}~{t1d} vs {t0}~{t1}),临时文件已删"
         ).into());
     }
+    // rename 前强制落盘(exFAT 无日志,断电窗口只剩这一道防线;Windows 上 sync_all 需写句柄)
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&tmp)?
+        .sync_all()?;
     std::fs::rename(&tmp, &target)?;
+    // 删除日文件失败不再中断(2026-09-26 审查 P1-D1):月包已校验成功,删除中断留混合态时
+    // 重跑本命令会走残留清理模式;失败清单落 _tmp 供人工核查
     let mut removed = 0usize;
+    let mut residual: Vec<String> = Vec::new();
     for p in &days {
-        std::fs::remove_file(p)?;
-        removed += 1;
+        match std::fs::remove_file(p) {
+            Ok(()) => removed += 1,
+            Err(e) => residual.push(format!("{p}: {e}")),
+        }
+    }
+    if !residual.is_empty() {
+        let _ = std::fs::create_dir_all("F:/A-data/_tmp");
+        let list = format!("F:/A-data/_tmp/archive_residual_{ym}.json");
+        let _ = std::fs::write(
+            &list,
+            serde_json::to_string_pretty(&json!({"ym": ym, "residual": residual}))
+                .unwrap_or_default(),
+        );
+        out(&format!(
+            "[warn] {} 个日文件删除失败(月包完好),清单已写 {list};重跑本命令可对账清理",
+            residual.len()
+        ));
     }
     out(&format!(
         "[archive] 完成: {} ({} 行) 已写入并校验, {} 个日文件已删",
@@ -533,7 +792,7 @@ fn cmd_archive_month(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     if as_json {
         let data = json!({
             "ym": ym, "dry_run": false, "files": days.len(), "rows": n_dst,
-            "deleted": removed, "out": target.to_string_lossy(),
+            "deleted": removed, "residual": residual.len(), "out": target.to_string_lossy(),
         });
         println!("{}", emit::ok("archive-month", &data));
     }

@@ -1196,14 +1196,18 @@ mod tests {
         let buy = &s.trades[0];
         assert_eq!(buy.side, "buy");
         assert_eq!(buy.time, "2024-01-03 09:35:00", "buy = T+1 首根 5min 桶");
-        assert!((buy.price - 11.0 * (1.0 + 1.0 / 10_000.0)).abs() < 1e-6);
+        // trade.price 是 round_n(_,4) 后的成交价(对齐实盘 0.0001 精度;见 limit_up_defers_to_next_bar)
+        // —— 断言须比 round_n 后的期望,裸值会差 3e-5(f1102f5 遗留,2026-09-26 审查修复)
+        let eff_buy = sim_core::fmt::round_n(11.0 * (1.0 + 1.0 / 10_000.0), 4);
+        assert!((buy.price - eff_buy).abs() < 1e-9);
         let sell = &s.trades[1];
         assert_eq!(sell.side, "sell");
         assert_eq!(
             sell.time, "2024-01-04 10:10:00",
             "sell = 决策桶的下一根 5min 桶"
         );
-        assert!((sell.price - 12.3 * (1.0 - 1.0 / 10_000.0)).abs() < 1e-6);
+        let eff_sell = sim_core::fmt::round_n(12.3 * (1.0 - 1.0 / 10_000.0), 4);
+        assert!((sell.price - eff_sell).abs() < 1e-9);
         // 权益曲线仍按日线（trading_days 来自日线 bars）
         assert_eq!(s.equity.len(), 3, "权益按日线 3 个交易日采样");
         let _ = std::fs::remove_dir_all(&dir);
