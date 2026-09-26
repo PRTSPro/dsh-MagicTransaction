@@ -238,15 +238,17 @@ def write_run_artifacts(
             bc = _benchmark_curve(bars_path, run_start, run_end)
             ic = _index_curve(index_db, index_code or "", run_start, run_end)
             with open(run_dir / "benchmark_curve.csv", "w", encoding="utf-8", newline="") as f:
+                # 表头真行必须有:此前表头只在 # 注释行里,read_csv(comment='#') 会把
+                # 首个数据行当表头,静默错位一行(2026-09-26 审查 P0-7)
                 if ic:
                     f.write("# 两列基准：equal_weight=同池等权 buy&hold（首日归一，后复权含分红）；\n"
-                            f"# index_{index_code}=指数收盘归一（价格指数，不含分红）\n"
-                            f"# date,equal_weight,index_{index_code}\n")
+                            f"# index_{index_code}=指数收盘归一（价格指数，不含分红）\n")
+                    f.write(f"date,equal_weight,index_{index_code}\n")
                     m = dict(ic)
                     for d, v in bc:
                         f.write(f"{d},{v},{m.get(d, '')}\n")
                 else:
-                    f.write("# 口径：同池等权 buy&hold（池内标的等权、区间首日归一），非指数\n# date,return\n")
+                    f.write("# 口径：同池等权 buy&hold（池内标的等权、区间首日归一），非指数\ndate,return\n")
                     for d, v in bc:
                         f.write(f"{d},{v}\n")
         except Exception:  # noqa: BLE001 —— 基准失败不阻断产物
