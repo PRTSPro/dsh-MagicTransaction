@@ -61,3 +61,6 @@ apps/sim_train_rs/tests/fixtures/data/journal.jsonl.seq
 
 # ---- 本地令牌(2026-09-26 审查 P0-3 出库;*.local 永不入库) ----
 *.local
+
+# ---- 元数据/中证调样公告(2026-09-26 用户定:抓取数据产物 41MB 不入 git,留盘) ----
+元数据/中证调样公告/
