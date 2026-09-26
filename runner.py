@@ -66,7 +66,8 @@ def run(
             raise BadArgs("decide(ctx, sig) 须返回带 action 列的 DataFrame")
         out = out.reset_index(drop=True)
     else:
-        out = _edges_to_actions(sig_t)
+        # 时间序下的 code 序列(与 sig_t 同构造方式):分组边沿防跨标的串扰(P0-6)
+        out = _edges_to_actions(sig_t, _b["ts_code"].loc[_ord_t].reset_index(drop=True))
     # 结果回 bars 原序（契约：按位置对齐）
     sig = sig_t.loc[_back.to_numpy()].reset_index(drop=True)
     out = out.loc[_back.to_numpy()].reset_index(drop=True)
@@ -105,9 +106,17 @@ def _normalize_signal(raw: Any, n: int, ctx: StrategyContext) -> pd.Series:
     return s.astype(np.int64).reset_index(drop=True)
 
 
-def _edges_to_actions(sig: pd.Series) -> pd.DataFrame:
-    """缺省映射：0→1 边沿 = buy、1→0 边沿 = sell、其余 hold（shift(1) 只向后看）。"""
-    prev = sig.shift(1).fillna(0).astype(np.int64)
+def _edges_to_actions(sig: pd.Series, codes: "pd.Series | None" = None) -> pd.DataFrame:
+    """缺省映射：0→1 边沿 = buy、1→0 边沿 = sell、其余 hold（shift(1) 只向后看）。
+
+    多标的必须传 codes（与 sig 同序同 index）：按标的分组算边沿——整列 shift 会让
+    后一标的的首行继承前一标的的末行信号，产生幻影买卖单（2026-09-26 审查 P0-6；
+    SQL 路 run_to_parquet 的 lag OVER (PARTITION BY ts_code) 一直是正确口径）。"""
+    if codes is None:
+        prev = sig.shift(1)
+    else:
+        prev = sig.groupby(codes.reset_index(drop=True)).shift(1)
+    prev = prev.fillna(0).astype(np.int64)
     action = np.where((sig == 1) & (prev == 0), "buy",
               np.where((sig == 0) & (prev == 1), "sell", "hold"))
     return pd.DataFrame({"action": action, "note": ""})

@@ -176,6 +176,28 @@ def signals(ctx): return (ctx.bars()["close"] > 0).astype(int) * -1
                lambda: run(loads(neg_src), bars), "值域")
 
 
+# 多标的用例:两标的同时间轴,signal=标的内后半段置 1 → 各有一个 0→1 边沿。
+# 整列 shift(修复前)会让第二标的的首行继承第一标的末行的 1 → 幻影 sell。
+EDGE2 = '''
+CONFIG={"name":"x","freq":"day","universe":[],"period":["1","2"]}
+def signals(ctx):
+    b = ctx.bars()
+    half = b.groupby("ts_code")["time"].transform("size") // 2
+    pos = b.groupby("ts_code").cumcount()
+    return (pos >= half).astype(int)
+'''
+
+
+def test_multi_code_edges() -> None:
+    print("[2b] 多标的边沿分组（P0-6 回归）")
+    a, b = synth_bars(6, seed=7), synth_bars(6, seed=11)
+    b["ts_code"] = "000002.SZ"
+    out = run(loads(EDGE2), pd.concat([a, b], ignore_index=True))
+    n_buy, n_sell = int((out.action == "buy").sum()), int((out.action == "sell").sum())
+    ok("多标的:各标的独立边沿（无跨标的幻影单）", n_buy == 2 and n_sell == 0,
+       f"buy={n_buy} sell={n_sell}(修复前会出现幻影 sell)")
+
+
 def test_lookahead() -> None:
     print("[3] 防前视（验收①：改写未来 → 前段信号逐位不变）")
     bars = synth_bars()
@@ -298,6 +320,7 @@ def signals(ctx):
 def main() -> int:
     test_loader_validation()
     test_signal_contract()
+    test_multi_code_edges()
     test_lookahead()
     test_sql_parity()
     test_perf_single()
