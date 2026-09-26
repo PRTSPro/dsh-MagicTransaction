@@ -77,7 +77,8 @@ python -m strategy snapshot --pool pool:mypool --start 20220101 --end 20260828 -
 32 个池 = **3 个真时点规则池**(`all_listed` 在市底池 5841 只含退市、`mainboard` 主板 3425 只,
 区间来自业务库 stock_universe 的 list/delist;**`csi800_mainboard` 2026-09-26 起真时点**——
 csindex 调样公告链免费重建,区间表 index_cons_history,官方锚点 cons.xls,覆盖起点
-floor=2025-01-01,早于 floor 的 resolve 返回空,见 已知问题与陷阱.md §1)+ **29 个静态迁移池**
+floor=2022-01-01(2022~2026 命中率均 ≥0.996,回测主区间全覆盖),
+早于 floor 的 resolve 返回空,见 已知问题与陷阱.md §1)+ **29 个静态迁移池**
 (CHESHI provenance:csi*_real/csi300_manual/liquid_top500~2000/fyp_* 16 个/research_250·800/
 market_all/live_800/etf_rotation_21,asof 2026-07-13~09-24 无时点)。
 

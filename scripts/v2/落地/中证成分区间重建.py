@@ -424,13 +424,18 @@ def main():
     yearly300 = validate(chains["000300"], og, "000300")
     yearly500 = validate(chains["000905"], og, "000905")
 
-    # floor:合成链年命中率 ≥0.995 的最早一年
+    # floor:合成链年命中率 ≥0.995 的最早一年(经验门,月末逐月对拍背书);
+    # 事件链起点仅作参考 —— 门内月份的期中状态由事件逻辑确定性导出,
+    # 起点之前属于无事件背书的外推,即便经验上吻合也只在报告中提示。
     floor = None
     for y in sorted(yearly800.index):
         if yearly800[y] >= HIT_GATE:
             floor = date(int(y), 1, 1)
             break
-    print(f"可靠起点 floor: {floor}(此前年份命中率不足,区间截断)")
+    ev_min = events.eff.min()
+    chain_floor = ev_min + timedelta(days=1)
+    print(f"可靠起点 floor: {floor}(命中率门 {HIT_GATE};事件链起点 {chain_floor},"
+          f"门内起始年之前的月份已获月末对拍背书)")
     if floor is None:
         print("!! 无任何年份达标,拒绝落库 —— 先检查事件覆盖/锚点/口径")
         return
