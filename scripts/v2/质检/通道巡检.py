@@ -60,8 +60,26 @@ def probe_xdxr():
     return {"ok": bool(d), "detail": f"{len(d) if d else 0} 条事件"}
 
 
+def probe_factor_proxy():
+    """复权因子代理(t.xiaodefa.top)——因子日更唯一通道,此前无人探活
+    (2026-09-26 审查 P0-8:代理失活 → 新交易日因子断供 → build-biz 静默丢行)"""
+    from pathlib import Path
+    import tushare as ts
+    tok_p = Path(r"F:\A-data\tushare_token.local")
+    tok = tok_p.read_text(encoding="utf-8").strip() if tok_p.exists() else ""
+    if not tok:
+        return {"ok": False, "detail": "无 token(tushare_token.local)"}
+    d = _last_trade_day()
+    p = ts.pro_api(tok)
+    p._DataApi__http_url = "https://t.xiaodefa.top/"
+    df = p.adj_factor(ts_code="600519.SH", trade_date=d)
+    n = len(df) if df is not None else 0
+    return {"ok": n > 0, "detail": f"{d} {n} 条"}
+
+
 PROBES = [("tencent_m1", probe_tencent), ("east_m1", probe_east),
-          ("tdx_bars", probe_tdx_bars), ("tdx_xdxr", probe_xdxr)]
+          ("tdx_bars", probe_tdx_bars), ("tdx_xdxr", probe_xdxr),
+          ("factor_proxy", probe_factor_proxy)]
 
 
 def main():
