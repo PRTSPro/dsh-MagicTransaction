@@ -4,16 +4,22 @@
 --   {codes} → '600519.SH',…   {start}/{end} → 8 位日期   {bars} → 基础层 parquet 路径
 -- 输出：ts_code, time(DATE), pe_now, pe_lag, diff, ttm_yoy
 -- 陷阱备忘（已知陷阱.md）：公告日 8 位串与带横线日期串严禁直接比较 —— 本配方全链路 8 位（d8）
+-- 2026-09-26 审查 P0-9（财报重述前视）：inc/sh 去重此前取全史最新版本，end 之后发布的
+--   更正公告会改写历史段 TTM/PE（且同一 {end} 重导结果随时间漂移、不可复现）。
+--   现去重窗口加 f_ann_date <= {end}：同一 {end} 重导恒定，end 之后的更正不再前视。
+--   残留（已知）：区间 [start,end] **内**发生的更正仍会让更正前的历史行用到更正版——
+--   完整修复需多版本事件流 + TTM 三段按公告日 PIT 对齐，留待策略轮口径重构。
 WITH cal AS (
   SELECT DISTINCT d8 FROM read_parquet('{bars}')
 ),
-inc AS (                 -- 利润表去重：同报告期取实际公告日最新版本（合并报表，限池内码）
+inc AS (                 -- 利润表去重：同报告期取 {end} 前实际公告日最新版本（合并报表，限池内码）
   SELECT ts_code, end_date, n_income_attr_p AS np, f_ann_date
   FROM (
     SELECT t.*, row_number() OVER (PARTITION BY ts_code, end_date
              ORDER BY f_ann_date DESC, update_flag DESC) rn
     FROM fin2.tsh_income t
     WHERE report_type = '1' AND ts_code IN ({codes})
+      AND f_ann_date <= '{end}'
   ) WHERE rn = 1
 ),
 ttm AS (                 -- 三段式 TTM：累计归母 + 上年年报 − 去年同期累计（三段齐全才算）
@@ -42,13 +48,14 @@ ev AS (                  -- 财报事件：生效日 = 公告日次一交易日�
   FROM ttmsq t JOIN cal c ON c.d8 > t.f_ann_date
   GROUP BY t.ts_code, t.f_ann_date
 ),
-sh AS (                  -- 股本事件（资产负债表总股本，同去重口径）
+sh AS (                  -- 股本事件（资产负债表总股本，同去重口径 + PIT 上界）
   SELECT ts_code, end_date, total_share, f_ann_date
   FROM (
     SELECT t.*, row_number() OVER (PARTITION BY ts_code, end_date
              ORDER BY f_ann_date DESC, update_flag DESC) rn
     FROM fin2.tsh_balancesheet t
     WHERE ts_code IN ({codes})
+      AND f_ann_date <= '{end}'
   ) WHERE rn = 1 AND total_share IS NOT NULL
 ),
 sh_ev AS (
