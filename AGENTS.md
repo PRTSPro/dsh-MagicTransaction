@@ -8,7 +8,9 @@
 
 > 本文件供 AI Agent 在本数据库上工作时使用。**动任何东西之前先读完本文件。**
 > 数据与脚本概览 → 同级 `README.md`（人读版）。
-> 可复用技能库 → `.agents\skills\<名字>\SKILL.md`（DSH 项目级技能根，**热加载**，改完即生效）：`data-cli`（数据层 CLI 驱动：日更九步/md_tools 五子命令/status 判读/查询三路径）、`strategy-cli`（策略层 CLI 驱动：loop 研发循环/回测五件套/股票池/产物区）、`free-source-data`（免费数据源工程实战手册）、`mtw`（交易模拟器控制台，输入 `/mtw`；仓库副本 `apps/sim_train/mtw.skill.md`，改完两边同步）。
+> 可复用技能库 → `.agents\skills\<名字>\SKILL.md`（DSH 项目级技能根，**热加载**，改完即生效；
+> **统一结构 2026-09-26 起**：SKILL.md=铁律+任务路由（≤100 行），细节在各自 `references\` 按需读）：
+> `data-cli`（数据层：日更九步/五子命令/status 判读/查询与质检）、`strategy-cli`（策略层：loop 研发循环/快照导出/回测与产物/研究统计）、`pool-cli`（股票池：pool 十二子命令/区间制时点语义/pit 真伪判定/已知问题）、`free-source-data`（免费数据源：源地图路由/四源接入配方/方法论与资产索引）、`mtw`（交易模拟器控制台，输入 `/mtw`；仓库副本 `apps/sim_train/mtw.skill.md`，改完两边同步）。
 
 
 ## 索引（详情按需读）
@@ -171,8 +173,9 @@ A 股分钟级行情库：**后复权 1min（35.3 亿行 × 4304 交易日）、
 ## 已知陷阱（全集：.agents/docs/已知陷阱.md —— 动手前命中场景先查）
 
 - **cargo 碰 dev profile = DuckDB C++ 冷编黑洞**（10~30 分钟 + 7.4 GB/份）→ 一切构建走 build.py（已硬性防呆）
-- **F 盘 exFAT**：DSH 的 write/edit 原子写必失败（EISDIR link）→ 用 Python/pwsh 写文件；
-  查询 duckdb 一律 read_only=True（硬约束 1）
+- **F 盘 exFAT**：write/edit 工具原子写 2026-09-22 曾必失败（EISDIR link）→ **2026-09-26 复测已不复现**
+  （新建+编辑共 7 次全成功），当前可直接用；若复发改用 Python/pwsh 写文件（bash heredoc 大段写盘
+  仍有截断风险，见 已知陷阱.md）。查询 duckdb 一律 read_only=True（硬约束 1）
 - **业务库读写互斥双向**：常驻只读连接会挡住 build-biz/build-ind 写入方（Rust serve 已不持有，Python 版仍会）；
   日更写入窗口前先确认无持有者，被锁不杀进程、记未入库待自愈（硬约束 4）
 - **Rust duckdb 里 `current_date`/时区函数触发 icu 联网 autoload → 本机坏代理下无限挂死**（2026-09-24 踩过）
