@@ -10,7 +10,7 @@
 """
 from .ctx import SqlSignal, StrategyContext
 from .errors import BadArgs, Rejected, StrategyError
-from .loader import LoadedStrategy, load, loads
+from .loader import LoadedStrategy, apply_params_override, load, loads
 from .runner import run, run_to_parquet
 
 __all__ = [
@@ -22,6 +22,7 @@ __all__ = [
     "LoadedStrategy",
     "load",
     "loads",
+    "apply_params_override",
     "run",
     "run_to_parquet",
 ]

@@ -21,7 +21,7 @@ import pandas as pd
 
 sys.path.insert(0, r"F:\A-data\apps")
 
-from strategy import BadArgs, load, loads, run, run_to_parquet  # noqa: E402
+from strategy import BadArgs, apply_params_override, load, loads, run, run_to_parquet  # noqa: E402
 
 PASS = 0
 FAIL = 0
@@ -267,8 +267,9 @@ def test_perf_full_market() -> None:
         # 快照生成（方案 §4.4：一次性导出，回测只读快照）
         t0 = time.perf_counter()
         con = duckdb.connect(r"F:\A-data\minute_v2.duckdb", read_only=True)
-        con.execute("PRAGMA memory_limit='12GB'")
-        con.execute("PRAGMA threads=8")
+        con.execute("PRAGMA memory_limit='4GB'")     # AGENTS.md 硬约束 8：测试脚本 4GB 级起步
+        con.execute("PRAGMA threads=4")
+        con.execute(f"PRAGMA temp_directory='{tmp}'")
         con.execute(
             f"COPY (SELECT ts_code, trade_time AS time, open, high, low, close, vol, amount "
             f"FROM minute_30_adj ORDER BY ts_code, trade_time) TO '{snap.replace(chr(92), '/')}' "
@@ -317,6 +318,31 @@ def signals(ctx):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_params_override() -> None:
+    print("[7] 参数覆盖（params_override：调参不改文件；未知键 bad_args）")
+    st = loads(MA_CROSS)
+    applied = apply_params_override(st, {"fast": 10})
+    ok("合法覆盖写回 CONFIG 本体并返回生效集",
+       st.config["params"]["fast"] == 10 and applied == {"fast": 10},
+       f"params={st.config['params']}")
+    ok("空覆盖 no-op（None/{}）",
+       apply_params_override(st, None) == {} and apply_params_override(st, {}) == {})
+    expect_bad("未知键 → bad_args（防拼错静默失效）",
+               lambda: apply_params_override(loads(MA_CROSS), {"Fast": 10}), "未声明")
+    expect_bad("非 dict → bad_args",
+               lambda: apply_params_override(loads(MA_CROSS), ["fast"]), "dict")
+
+    # 官方 run 兼容回归：B2 day_min 覆盖集必须仍在已声明键内
+    # （2026-09-27 把 stop_touch/partial_touch 从 .get 隐式默认补入 params）
+    ex = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                      "examples", "b2_managed.py")
+    b2 = load(ex)
+    applied2 = apply_params_override(b2, {"stop_touch": "day", "partial_touch": "min"})
+    ok("B2 day_min 官方覆盖集可用（stop_touch/partial_touch 已声明为默认值）",
+       applied2 == {"stop_touch": "day", "partial_touch": "min"},
+       f"applied={applied2}")
+
+
 def main() -> int:
     test_loader_validation()
     test_signal_contract()
@@ -325,6 +351,7 @@ def main() -> int:
     test_sql_parity()
     test_perf_single()
     test_perf_full_market()
+    test_params_override()
     print(f"\n合计：{PASS} 通过 / {FAIL} 失败")
     return 0 if FAIL == 0 else 1
 

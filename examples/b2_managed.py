@@ -71,6 +71,9 @@ CONFIG = {
         # ---- 仓位（pipeline → 引擎机制）----
         "max_positions": 3,
         "pct_per_position": 0.30,
+        # ---- 双快照确认粒度开关（2026-09-27 补入 params：调参不改文件，params_override 可覆盖）----
+        "stop_touch": "day",       # min = 5min 桶即时 touch；day = 收盘确认（原版口径）
+        "partial_touch": "day",    # 官方 day_min 口径 = partial_touch:"min"（止盈分钟化）
     },
 }
 

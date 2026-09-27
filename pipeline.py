@@ -140,7 +140,7 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     converge（manage 迭代上限）/max_positions（缺省读策略 params）。"""
     import pandas as pd
 
-    from .loader import load
+    from .loader import apply_params_override, load
     from .runner import run_to_parquet
 
     strategy_path = str(pl["strategy"])
@@ -149,9 +149,9 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
 
     strat = load(strategy_path)
     if pl.get("params_override"):
-        # 参数覆盖（对照实验/寻优用）：写回 **config['params'] 本体**（manage/signals 读的是
-        # 模块全局 CONFIG["params"] 同一 dict；strat.params property 每次返回副本，改它无效）
-        strat.config.setdefault("params", {}).update(dict(pl["params_override"]))
+        # 参数覆盖（对照实验/寻优/调参用）：写回 **CONFIG["params"] 本体**；
+        # 键未在 params 声明 → bad_args（2026-09-27 参数规范，防拼错静默失效）
+        apply_params_override(strat, pl["params_override"])
     if pl.get("universe"):
         # 池覆盖（2026-09-27）：换池 = 调用侧一行参数（kline 源按此解析成分；快照源不受影响）
         strat.config["universe"] = list(pl["universe"])

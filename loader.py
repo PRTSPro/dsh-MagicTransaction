@@ -68,6 +68,36 @@ class LoadedStrategy:
         return dict(self.config.get("params") or {})
 
 
+def apply_params_override(strat: "LoadedStrategy",
+                          overrides: "dict[str, Any] | None") -> dict[str, Any]:
+    """参数覆盖（2026-09-27 参数规范正本）：写回 **CONFIG["params"] 本体**（调参不改文件）。
+
+    manage/signals 读的是模块全局 `CONFIG["params"]` 同一 dict（`strat.params` 返回副本，
+    改它无效——踩过）；本函数是唯一合法覆盖通道（pipeline / loop payload 共用）。
+
+    校验：
+    - overrides 须为 dict（None/空 dict = no-op）；
+    - **键必须已存在于 CONFIG["params"]**，未知键 → bad_args（防拼错静默失效）；
+      ⇒ 规范要求：所有可调参数（含开关/模式选择）必须在 CONFIG["params"] 给默认值，
+        逻辑体内零散可调字面量禁止（新增调参点 = 先加默认值，仅在"新增"时改文件）。
+    返回实际生效的覆盖（供产物审计）。
+    """
+    if not overrides:
+        return {}
+    if not isinstance(overrides, dict):
+        raise BadArgs(f"params_override 须为 dict，得到 {type(overrides).__name__}")
+    params = strat.config.setdefault("params", {})
+    if not isinstance(params, dict):
+        raise BadArgs("CONFIG['params'] 须为 dict")
+    unknown = sorted(k for k in overrides if k not in params)
+    if unknown:
+        raise BadArgs(
+            f"params_override 含未声明参数：{unknown}（可用：{sorted(params)}）；"
+            "可调参数须先在 CONFIG['params'] 给默认值")
+    params.update(dict(overrides))
+    return {k: params[k] for k in overrides}
+
+
 def loads(src: str, source: str = "<inline>") -> LoadedStrategy:
     """从源码字符串加载（测试与内联用）；load(path) 是文件版。"""
     digest = hashlib.sha256(src.encode("utf-8")).hexdigest()
