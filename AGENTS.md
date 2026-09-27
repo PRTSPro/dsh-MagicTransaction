@@ -10,7 +10,7 @@
 > 数据与脚本概览 → 同级 `README.md`（人读版）。
 > 可复用技能库 → `.agents\skills\<名字>\SKILL.md`（DSH 项目级技能根，**热加载**，改完即生效；
 > **统一结构 2026-09-26 起**：SKILL.md=铁律+任务路由（≤100 行），细节在各自 `references\` 按需读）：
-> `data-cli`（数据层：日更九步/五子命令/status 判读/查询与质检）、`strategy-dev`（策略文件：建/改/迭代、loop 研发循环、信号模式与契约）、`backtest-cli`（回测规范：数据源 kline/快照、五件套、产物与复现、研究统计）、`pool-cli`（股票池：pool 十二子命令/区间制时点语义/pit 真伪判定/已知问题）、`free-source-data`（免费数据源：源地图路由/四源接入配方/方法论与资产索引）、`doc-sync`（文档同步：事实基线探针/过期十三类处置/核验与提交）、`mtw`（交易模拟器控制台，输入 `/mtw`；仓库副本 `apps/sim_train/mtw.skill.md`，改完两边同步）。
+> `data-cli`（数据层：日更九步/六子命令/status 判读/查询与质检/整仓快照备份）、`strategy-dev`（策略文件：建/改/迭代、loop 研发循环、信号模式与契约）、`backtest-cli`（回测规范：数据源 kline/快照、五件套、产物与复现、研究统计）、`pool-cli`（股票池：pool 十二子命令/区间制时点语义/pit 真伪判定/已知问题）、`free-source-data`（免费数据源：源地图路由/四源接入配方/方法论与资产索引）、`doc-sync`（文档同步：事实基线探针/过期十三类处置/核验与提交）、`mtw`（交易模拟器控制台，输入 `/mtw`；仓库副本 `apps/sim_train/mtw.skill.md`，改完两边同步）。
 
 
 ## 索引（详情按需读）
@@ -41,6 +41,11 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4308 交易日，202
 策略 `CONFIG.universe=["pool:<名>"]` 一行引用；在役 34 池——真时点规则池 all_listed/mainboard/
 csi800_mainboard + 预增池 np_growth2_mainboard·np_growth2v2_mainboard，另有 29 个 CHESHI 静态迁移池
 （无时点、成分前视知情使用）；池语义与陷阱见 pool-cli 技能）。
+配套**整仓快照备份** `G:\A-data_snapshots\`（2026-09-27 新增，G 盘 3 TB 到位后启用）：
+`md_tools backup snapshot|list|prune|verify` —— 硬链接去重（内容未变零成本）+ 时间桶保留
+（7 天全留/30 天每天 1/180 天每周 1/更久每月 1）+ 空间守卫（水位 150 GB）；双档
+light（≈63 GB，含事实层与**不可重建**的 `financial.duckdb` tsh_* 基线）/ full（≈264 GB，
+另含三大可重建库）；方案正本 `工作区\数据库审计与备份_20260927\快照备份方案_20260927.md`。
 本目录（`F:\A-data`）自包含：数据/脚本/元数据/文档。
 
 > **v1 冻结层已于 2026-09-22 退役删除**（`parquet\1min` 62.3 GB / 5841 文件 / 3,529,767,283 行、
@@ -138,7 +143,8 @@ csi800_mainboard + 预增池 np_growth2_mainboard·np_growth2v2_mainboard，另�
 - 判据：长期重复运行的计算/写入 → Rust（scripts/md_tools），单二进制制品模式，日更运维永不触发编译
 - 子命令（2026-09-25 起全量 CLI 化，接口契约见 .agents/docs/CLI接口规范.md）：
   `build-biz`（复权入库）/ `build-ind`（指标）/ `query-ind`（现算）/ `archive-month`（月归档）/
-  `status`（全链路新鲜度只读聚合，基准=事实层最新日，busy 不计失败）——
+  `status`（全链路新鲜度只读聚合，基准=事实层最新日，busy 不计失败）/
+  `backup`（整仓快照：`snapshot|list|prune|verify`，硬链接去重 + 时间桶保留 + 空间守卫）——
   全部支持 `--json`（envelope schema=1 走 stdout）+ 退出码 0/1/2/3（bad_args→2 / rejected·db_locked→1）；
   未知参数 fail fast（不再静默忽略）
 - 四环（全部经 build.py 包装，实测基线）：编辑环 check（0.5~0.8 秒）→ 验证环 test --release（约 1.7 秒）→
@@ -205,3 +211,10 @@ csi800_mainboard + 预增池 np_growth2_mainboard·np_growth2v2_mainboard，另�
   → 连接先 `SET autoinstall/autoload_known_extensions = false`（pool.rs `harden()`），日期用 `CAST(now() AS DATE)`
 - **管道 `| tail` 会吞四环退出码**：`build.py fmt -- --check | tail` 恒 rc=0，格式门形同虚设
   （2026-09-24 review 抓到 fmt 门破防）→ 每环单独跑并看退出码，或用 `PIPESTATUS`
+- **DuckDB `CHECKPOINT` 不回收主文件空间**：反复 DELETE+INSERT 的库会死块堆积
+  （2026-09-27 审计实测 `indicators.duckdb` 46.6% / 8.37 GB 空洞）→ 判定看
+  `pragma_database_size()` 的 free_blocks 占比；只追加的库（minute_v2/backtest_kline）死块率 0.0% 是干净基线
+- **快照硬链接的边界**：`*.duckdb`/`*.wal`/`*.local`/`_state` 的 json·log/`.git` 小文件都是**就地改写**
+  → 永不硬链接（共享 inode 会让旧快照跟着变）；parquet 事实层走 `.tmp`+`os.replace`（新 inode）可安全硬链接
+- **DuckDB 1.5.5 里 `rows` 是保留字**：`count(*) rows` 报 Parser Error；被 try/except 包住时**静默失败**
+  （2026-09-27 探针 213 个月全灭却只打印空结果）→ 别名用 `n_rows`，探针 except 分支必须打印错误

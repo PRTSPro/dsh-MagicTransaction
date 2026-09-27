@@ -1,4 +1,5 @@
 #![allow(linker_messages)] // MSVC link.exe stdout noise
+mod backup;
 mod emit;
 mod ind;
 mod status;
@@ -59,7 +60,7 @@ pub(crate) fn harden(conn: &Connection) -> Result<(), duckdb::Error> {
 }
 
 fn usage_text() -> String {
-    "usage: md_tools <build-biz | build-ind | query-ind | archive-month | status> [...]
+    "usage: md_tools <build-biz | build-ind | query-ind | archive-month | status | backup> [...]
   build-biz     --full | --date YYYYMMDD | --auto [--force] [--db DB] [--raw DIR] [--fac GLOB] [--json]
                 (--auto: 自愈补做 P = 事实层日期 − import_log 日期,幂等)
   build-ind     --full | --date D | --start D --end D [--freq day|30min|15min|5min|1min]
@@ -68,6 +69,12 @@ fn usage_text() -> String {
                 [--out FILE.parquet|.duckdb|.csv] [--biz DB] [--json]  (--json 须配 --out)
   archive-month --ym YYYY-MM [--raw DIR] [--dry-run] [--json]
   status        [--json]  全链路数据新鲜度（只读，秒级）
+  backup        snapshot [--tier light|full] [--label S] [--dry-run] [--no-prune]
+                         [--dest DIR] [--reserve-gb N] [--keep-full N] [--json]
+                list [--dest DIR] [--json]
+                prune [--dry-run] [--include-labeled] [--keep-full N] [--dest DIR] [--json]
+                verify <stamp> [--deep] [--dest DIR] [--json]
+                (整仓快照：硬链接去重 + 时间桶保留 + 空间守卫；默认 G:/A-data_snapshots)
 退出码：0 成功 / 1 业务失败 / 2 用法错误 / 3 内部错误；--json 走 envelope schema=1（stdout）"
         .into()
 }
@@ -810,6 +817,20 @@ fn main() {
         "query-ind" => ind::cmd_query_ind(&rest),
         "archive-month" => cmd_archive_month(&rest),
         "status" => status::cmd_status(&rest),
+        "backup" => {
+            let sub = rest.first().map(|s| s.as_str()).unwrap_or("");
+            let sub_rest: Vec<String> = rest.iter().skip(1).cloned().collect();
+            match sub {
+                "snapshot" => backup::cmd_snapshot(&sub_rest),
+                "list" => backup::cmd_list(&sub_rest),
+                "prune" => backup::cmd_prune(&sub_rest),
+                "verify" => backup::cmd_verify(&sub_rest),
+                _ => Err(format!(
+                    "bad_args: backup 未知子命令 '{sub}'（snapshot|list|prune|verify）"
+                )
+                .into()),
+            }
+        }
         "" | "help" | "--help" | "-h" => {
             out(&usage_text());
             Ok(())

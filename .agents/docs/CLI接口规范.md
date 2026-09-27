@@ -46,6 +46,10 @@
 | `md_tools query-ind` | freq、start/end、codes、out、stocks、skipped、rows、elapsed_ms;⚠ **--json 必须配 --out**(stdout 数据流与 envelope 冲突 → 否则 bad_args) |
 | `md_tools archive-month` | ym、dry_run、files、rows、deleted、out |
 | `md_tools status` | basis(基准日)、sections[{name,status,latest,note,detail}]、summary{stale,missing,busy} |
+| `md_tools backup snapshot` | stamp、tier(light/full)、files、dirs、bytes_total、files_copied、bytes_copied、files_linked、bytes_linked、free_before/after、git_head、skipped_big_dbs[]、unreadable[]、pruned_before/pruned_after |
+| `md_tools backup list` | dest、count、bytes_logical、bytes_real、free、snapshots[{stamp,tier,label,complete,files,bytes_total,bytes_copied,seconds}] |
+| `md_tools backup prune` | dry_run、deleted[]、kept、bytes_logical_freed、free_before/after |
+| `md_tools backup verify` | stamp、complete、ok、files、bytes、expected_files/bytes、duckdb[{file,ok,tables,database_size}]、parquet_sample[{file,ok,rows}]、deep[]、issues[];⚠ **核验不过 → 退出码 1**(issues 非空) |
 | 落地/质检 Python 脚本 | 各自统计(landed_days/rows/failed_codes、planned_days、produced、fail_total、matched 等),结构见各脚本 emit 调用处 |
 
 ## 4. status 判定口径(全链路数据新鲜度)

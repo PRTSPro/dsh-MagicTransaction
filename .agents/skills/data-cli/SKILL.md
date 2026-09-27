@@ -1,15 +1,16 @@
 ---
 name: data-cli
-description: A-data 数据层(F:\A-data)CLI 驱动手册。本技能应在用户要求"跑日更"、"数据更新/补数据/回补"、"查数据/查行情/查K线/查某只票"、"算指标/MACD/KDJ"、"数据状态/新鲜度/缺哪天/数据落后了吗"、"健康检查/质检/对账不过",或提到 md_tools、build-biz、build-ind、query-ind、archive-month、import_log、minute_v2、parquet_v2,或需要解析这些 CLI 的 --json/退出码/失败处置时使用——涉及驱动 DuckDB 行情库与日更链路的一切操作,即使没点明"数据层"也应使用。股票池(pools.duckdb)走 pool-cli;回测规范(数据源/产物/复现)走 backtest-cli,策略文件开发走 strategy-dev;数据源协议与接入配方走 free-source-data。
-whenToUse: "当用户说「跑日更/今天数据更了吗/补数据/回补/缺日/查行情/查K线/查茅台/算指标/数据状态/新鲜度/健康检查/质检/T几挂了/build-biz 报错/query-ind」等,或 Agent 要读写 minute_v2/indicators/index/financial 库、跑 md_tools 或 v2 落地/质检脚本时。"
+description: A-data 数据层(F:\A-data)CLI 驱动手册。本技能应在用户要求"跑日更"、"数据更新/补数据/回补"、"查数据/查行情/查K线/查某只票"、"算指标/MACD/KDJ"、"数据状态/新鲜度/缺哪天/数据落后了吗"、"健康检查/质检/对账不过"、"备份/快照/灾备/恢复整仓",或提到 md_tools、build-biz、build-ind、query-ind、archive-month、backup、import_log、minute_v2、parquet_v2,或需要解析这些 CLI 的 --json/退出码/失败处置时使用——涉及驱动 DuckDB 行情库与日更链路的一切操作,即使没点明"数据层"也应使用。股票池(pools.duckdb)走 pool-cli;回测规范(数据源/产物/复现)走 backtest-cli,策略文件开发走 strategy-dev;数据源协议与接入配方走 free-source-data。
+whenToUse: "当用户说「跑日更/今天数据更了吗/补数据/回补/缺日/查行情/查K线/查茅台/算指标/数据状态/新鲜度/健康检查/质检/T几挂了/build-biz 报错/query-ind/建快照/备份/恢复/核验快照/清快照」等,或 Agent 要读写 minute_v2/indicators/index/financial 库、跑 md_tools 或 v2 落地/质检脚本、建或清理整仓快照时。"
 ---
 
 # A-data 数据层 CLI 驱动手册
 
 > 契约正本 `.agents\docs\CLI接口规范.md`(envelope schema=1 / 退出码 / data 字段);
 > 命令正本 `.agents\docs\高频任务配方.md`;坑集 `.agents\docs\已知陷阱.md`。
-> 本文件=铁律+机器接口+五子命令+status 判读(高频热路径);
-> **日更九步逐步操作** → `references\日更九步.md`;**查询三路径与质检** → `references\查询与质检.md`。
+> 本文件=铁律+机器接口+六子命令+status 判读(高频热路径);
+> **日更九步逐步操作** → `references\日更九步.md`;**查询三路径与质检** → `references\查询与质检.md`;
+> **整仓快照备份/核验/清理/恢复** → `references\备份快照.md`。
 
 ## 0. 铁律(违反必翻车)
 
@@ -33,7 +34,7 @@ whenToUse: "当用户说「跑日更/今天数据更了吗/补数据/回补/缺�
 - 退出码优先于 JSON 判断成败;`error.code`:`bad_args`(2) / `rejected`·`partial_fail`·`no_data`·
   `period_fail`·`db_locked`(1) / `error`(3)。
 
-## 2. md_tools 五子命令(`F:\A-data\scripts\md_tools\target\release\md_tools.exe`)
+## 2. md_tools 六子命令(`F:\A-data\scripts\md_tools\target\release\md_tools.exe`)
 
 | 子命令 | 关键参数 | 幂等载体 | data 关键字段 |
 |:--|:--|:--|:--|
@@ -42,6 +43,7 @@ whenToUse: "当用户说「跑日更/今天数据更了吗/补数据/回补/缺�
 | `query-ind` | `--codes A,B --date/--start+--end --out x.parquet`(现算不进库) | —(无副作用) | rows、out;⚠ `--json` 必须配 `--out` |
 | `archive-month` | `--ym YYYY-MM`(次月首个交易日跑;当月拒绝) | 月文件存在性 | files、rows、deleted |
 | `status` | 无参(只读,秒级) | — | sections[{name,status,latest}]、summary |
+| `backup` | `snapshot [--tier light\|full]` / `list` / `prune` / `verify <stamp>` | 快照目录+`_COMPLETE` | snapshot:stamp、files、bytes_copied/linked、skipped_big_dbs、link_fallbacks;verify 不过→退出码 1 |
 
 ## 3. `md_tools status` 判读(日更前先跑,一命令看全链路)
 
@@ -64,6 +66,7 @@ whenToUse: "当用户说「跑日更/今天数据更了吗/补数据/回补/缺�
 | 跑质检 / 健康检查 / 判读 FAIL 项 | references\查询与质检.md §2 |
 | 元数据变更(退市/新上市/缺因子) | 高频任务配方.md ⑤ 元数据段(元数据清洗.py) |
 | 月归档时点与操作 | references\日更九步.md 第⑨步后收尾段 |
+| 建快照 / 核验 / 清理 / 恢复整仓 | references\备份快照.md |
 
 ## 5. 新增/修改本域 CLI 时
 

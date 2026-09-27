@@ -30,6 +30,7 @@ A 股分钟级行情数据库（Parquet 落地 + DuckDB 查询入口）。**现�
 | `backtest_kline.duckdb` | **回测冻结 K 线库**（2026-09-27 新增，静态不参与日更）：`day_qfq`（2009 起供预热）/ `min5/15/30/60_qfq`（2016 起）+ `qfq_factor` + `stock_universe` + `meta`；口径 `qfq = 后复权 ÷ f_end`（每码全年份因子末值），vol/amount 不缩放；再锚定 = 换 f_end 每码常数乘 | 34.6 GB（日线 1,467 万行 / 5min 5.35 亿行）；锚定 2026-09-24 |
 | `报告\回测\` | 回测产物区：`<策略名>\<运行时刻>_<区间>_<模式>\` 每轮 9 件套（metrics/run/report/trades/equity/benchmark/performance.png/decisions/state），检索 `python -m strategy runs list [策略名] [--json]`；规范正本 `.agents\docs\回测产物规范.md`；不入 git | 2026-09-24 新增 |
 | `ann_pdf\` | 公告原文 PDF 滚动归档（按季清理文件，索引永久） | — |
+| `G:\A-data_snapshots\` | **整仓快照备份区**（2026-09-27 新增，G 盘 3 TB）：`<stamp>\repo\` 仓库树镜像 + `_snapshot.json` 清单 + `_COMPLETE` 标记；由 `md_tools backup snapshot\|list\|prune\|verify` 维护——硬链接去重（内容未变零成本）+ 时间桶保留 + 空间守卫；light 档 ≈63 GB（事实层 + 不可重建的 `financial.duckdb`）/ full 档 ≈264 GB（另含三大可重建库）；方案正本 `工作区\数据库审计与备份_20260927\快照备份方案_20260927.md` | 2026-09-27 新增 |
 
 **v2 口径**：
 - 价格为**后复权**（`原始价 × adj_factor`）；派生频率时间戳 = **桶结束时刻**
@@ -82,6 +83,7 @@ F:\A-data\scripts\md_tools\target\release\md_tools.exe build-ind --freq 30min --
 %PY% F:\A-data\scripts\v2\质检\run_all.py                # ⑨a 质检 T1~T8（~3 分钟）
 %PY% F:\A-data\scripts\v2\质检\健康检查.py                # ⑨b 健康检查（3 秒）
 %PY% F:\A-data\scripts\v2\质检\财务质检.py                # ⑨c 财务链路巡检
+F:\A-data\scripts\md_tools\target\release\md_tools.exe backup snapshot   # ⑩ 整仓快照（light ≈2 GB/份；建议日更后跑）
 ```
 
 - 质检：`run_all.py`（T1~T8，~3 分钟，T8 缺口归因为全库对账）→ 结果写 `_state\质检\`；`健康检查.py`（3 秒）→ `_state\v2_health.json`；`财务质检.py` → `_state\财务\质检.json`
@@ -95,7 +97,7 @@ F:\A-data\scripts\md_tools\target\release\md_tools.exe build-ind --freq 30min --
 | v2 落地 | `scripts\v2\落地\` | 日切片落地 / 分钟腾讯日更 / 分钟备用通道 / 复权因子落地 / 复权因子xdxr / 派生频率落地 / 指数日线腾讯 / 中证调样公告落地 / 中证成分区间重建 / 指数成分月度落地 / 财务数据落地 / 财务免费源日更 / 财务指标工厂 / 财务公告流 / 公告PDF归档 / 回测冻结库落地 / 回测冻结库验证 |
 | v2 元数据 | `scripts\v2\元数据\` | 元数据清洗（v2 口径）/ 同步元数据表 |
 | v2 质检 | `scripts\v2\质检\` | run_all + t1~t8 + 健康检查 / 性能验收 / 缺口归因 / 财务质检 / 通道巡检 |
-| Rust 引擎 | `scripts\md_tools\` | `build-biz`（复权入库）/ `build-ind`（指标）/ `query-ind`（现算）/ `archive-month`（月归档）/ `status`（全链路新鲜度聚合）——全部支持 `--json`（envelope schema=1）+ 退出码 0/1/2/3，契约见 `.agents\docs\CLI接口规范.md` |
+| Rust 引擎 | `scripts\md_tools\` | `build-biz`（复权入库）/ `build-ind`（指标）/ `query-ind`（现算）/ `archive-month`（月归档）/ `status`（全链路新鲜度聚合）/ `backup`（整仓快照：`snapshot\|list\|prune\|verify`，硬链接去重 + 时间桶保留 + 空间守卫）——全部支持 `--json`（envelope schema=1）+ 退出码 0/1/2/3，契约见 `.agents\docs\CLI接口规范.md` |
 | 应用 | `apps\sim_train\` | 交易模拟训练（CLI+终端控制台+Web 控制台 serve+操作台账 journal/watch+监督器 supervise.py）：逐日/分钟回放、同行情重练、指标形态训练；只读业务库/指标库（⚠ 仅 Python 版 serve 常驻会阻塞 build-biz/build-ind 写入；Rust 版 2026-09-23 起每请求开连接，不互斥）|
 | 应用（策略层） | `apps\strategy\`（独立仓）+ `apps\strategy_rs\` | 策略层：Python 运行器（loader/ctx/runner + manage 两遍管线 + 回测产物 reports + 股票池 universe）+ Rust 撮合引擎/股票池 CLI（binary `strategy`，workspace 第四成员）；策略样例 `apps\strategy\examples\`，产物区 `报告\回测\`；数据源首选 **kline 冻结库直连**（`pl["bars"]="kline"`，快照两件套降为遗留） |
 
