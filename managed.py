@@ -19,6 +19,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from .errors import BadArgs
@@ -164,7 +165,7 @@ class ManageCtx:
         return self._intraday_cache["m5"]
 
     def _ensure_bars(self) -> dict[str, Any]:
-        if "idx" in self._cache:
+        if "runs" in self._cache:
             return self._cache
         if self._bars_path is None:
             raise BadArgs("ctx.bars()/field() 需要 bars 快照路径（pipeline 自动传入）")
@@ -176,7 +177,8 @@ class ManageCtx:
         codes = sorted(codes)
         if not codes:
             self._cache["df"] = pd.DataFrame()
-            self._cache["idx"] = pd.DataFrame().set_index([])
+            self._cache["runs"] = {}
+            self._cache["tarr"] = np.array([], dtype=object)
             self._cache["cols"] = set()
             return self._cache
         sel = ", ".join(["ts_code", "CAST(time AS VARCHAR) AS t"] + self._fields)
@@ -191,8 +193,24 @@ class ManageCtx:
             raise BadArgs(f"ctx.bars() 读取快照失败（REQUIRES.fields 列齐？）：{e}") from e
         finally:
             con.close()
+        # 查找结构（2026-09-27 性能）：pandas3 的 MultiIndex `.loc` 每次触发 is_unique 全量
+        # 扫描（760 万行 ×27ms × 5,653 次 ≈ 单轮 195s 热点）→ 换成"每码连续段 + 段内二分"。
+        # 契约不变：缺行/NaN → None。bars 物化本就 ORDER BY ts_code,time；非有序时兜底排序。
+        codes_all = df["ts_code"].to_numpy()
+        if len(codes_all) and not bool((codes_all[1:] >= codes_all[:-1]).all()):
+            df = df.sort_values(["ts_code", "t"], kind="stable").reset_index(drop=True)
+            codes_all = df["ts_code"].to_numpy()
+        t_all = df["t"].to_numpy()
+        if len(codes_all):
+            b = np.flatnonzero(codes_all[1:] != codes_all[:-1]) + 1
+            starts = np.concatenate([[0], b])
+            ends = np.concatenate([b, [len(codes_all)]])
+            runs = {c: (int(s), int(e)) for c, s, e in zip(codes_all[starts], starts, ends)}
+        else:
+            runs = {}
         self._cache["df"] = df
-        self._cache["idx"] = df.set_index(["ts_code", "t"])
+        self._cache["runs"] = runs
+        self._cache["tarr"] = t_all
         self._cache["cols"] = set(df.columns) - {"ts_code", "t"}
         return self._cache
 
@@ -200,16 +218,37 @@ class ManageCtx:
         """持仓标的的 bars 快照字段表（ts_code,t,<REQUIRES.fields>；跨事件缓存）。"""
         return self._ensure_bars()["df"].copy()
 
+    def code_bars(self, code: str) -> pd.DataFrame:
+        """单标的 bars 切片（按 t 升序；**只读视图**——需要修改请先 .copy()）。
+
+        缺该码 → 空 DataFrame（列同 bars，调用方按空处理）。
+        2026-09-27 性能：锚点规划逐锚点需要单标的序列，旧写法 ctx.bars()（深拷贝 760 万行）
+        + 全表过滤 + 排序 ≈ 30ms × 锚点数（单轮 42s+ 热点）；本 API 用缓存里的每码连续段
+        O(1) 零拷贝返回。口径不变：同一批行（物化本按 ts_code,time 有序）。
+        """
+        c = self._ensure_bars()
+        sl = c["runs"].get(code)
+        if sl is None:
+            return c["df"].iloc[0:0]
+        return c["df"].iloc[sl[0]:sl[1]]
+
     def field(self, code: str, name: str, at: str | None = None) -> Any:
-        """单标的字段值（默认 ctx.today 时刻；无该行/NaN → None；列未声明 → bad_args）。"""
+        """单标的字段值（默认 ctx.today 时刻；无该行/NaN → None；列未声明 → bad_args）。
+
+        查找 = 每码连续段内二分（2026-09-27：替代 MultiIndex .loc 的 is_unique 全量扫描）。
+        """
         c = self._ensure_bars()
         if name not in c["cols"]:
             raise BadArgs(f"ctx.field 列未在 REQUIRES.fields 声明或快照中不存在：{name!r}")
         t = at or self.today
-        try:
-            v = c["idx"].loc[(code, t), name]
-        except KeyError:
+        sl = c["runs"].get(code)
+        if sl is None:
             return None
+        s, e = sl
+        i = s + int(np.searchsorted(c["tarr"][s:e], t, side="left"))
+        if i >= e or c["tarr"][i] != t:
+            return None
+        v = c["df"][name].iat[i]
         return None if pd.isna(v) else v
 
     # ---------- 决策原语 ----------

@@ -138,8 +138,8 @@ def _plan_anchor(ctx, code, entry_date, entry_price, p):
     返回 {partial_date, exit_dates(含 3 日重试窗), reason}；exit_dates 空 = 未触发（持有至今）。
     重试窗理由：跌停/停牌被引擎拒单后，同一出场计划在随后数日重试（对齐原版"不卖，明天再试"）。
     """
-    bars = ctx.bars()
-    b = bars.loc[bars["ts_code"] == code].sort_values("t").reset_index(drop=True)
+    bars = ctx.code_bars(code)               # 单标的切片（零拷贝；2026-09-27 性能）
+    b = bars.sort_values("t").reset_index(drop=True)
     idx = b.index[b["t"] >= entry_date]
     if len(idx) == 0:
         return None
@@ -192,8 +192,8 @@ def _plan_anchor_min(ctx, code, entry_date, entry_price, p, m5):
         后续 15 交易日每日开盘重试（跌停封板逐日重试，对齐原版"不卖明天再试"）
       - 到期：持有满 expire_bars 个交易日的**收盘**（15:00 决策）→ 次根开盘卖 + 15 日开盘重试
     """
-    bars = ctx.bars()
-    b = bars.loc[bars["ts_code"] == code].sort_values("t").reset_index(drop=True)
+    bars = ctx.code_bars(code)               # 单标的切片（零拷贝；2026-09-27 性能）
+    b = bars.sort_values("t").reset_index(drop=True)
     idx = b.index[b["t"] >= entry_date]
     if len(idx) == 0:
         return None
