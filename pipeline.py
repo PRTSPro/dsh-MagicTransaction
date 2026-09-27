@@ -144,7 +144,6 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     from .runner import run_to_parquet
 
     strategy_path = str(pl["strategy"])
-    bars = str(pl["bars"])
     out_dir = Path(pl.get("out_dir") or Path(strategy_path).parent)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -153,6 +152,9 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         # 参数覆盖（对照实验/寻优用）：写回 **config['params'] 本体**（manage/signals 读的是
         # 模块全局 CONFIG["params"] 同一 dict；strat.params property 每次返回副本，改它无效）
         strat.config.setdefault("params", {}).update(dict(pl["params_override"]))
+    if pl.get("universe"):
+        # 池覆盖（2026-09-27）：换池 = 调用侧一行参数（kline 源按此解析成分；快照源不受影响）
+        strat.config["universe"] = list(pl["universe"])
     fill_mode = str(pl.get("fill_mode", "close"))  # 闭环默认对齐 sim_train
     defer_max = str(pl.get("defer_max", 0))
     exe = str(pl.get("exe") or STRATEGY_EXE)
@@ -161,9 +163,21 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
 
     keep = {k: v for k, v in pl.items()
             if k in ("strategy", "bars", "ind", "bars_intraday", "out_dir", "fill_mode",
-                     "defer_max", "params_override")}
+                     "defer_max", "params_override", "universe")}
     # 回测区间过滤（可选）：快照可向前多备预热余量（指标预热），下单窗口用 start/end 界定
     start, end = pl.get("start"), pl.get("end")
+
+    # ---- 数据源解析（2026-09-27）：bars="kline[:db]" → 冻结库现场装配并物化到 out_dir/inputs/；
+    # 否则沿用既有快照路径。bars_intraday="kline[:5min]" 推迟到决策产生后物化（白名单依赖决策日）。
+    from .sources import is_kline_spec, materialize_bars, materialize_intraday
+    bars_in = pl["bars"]
+    bars_src_meta = None
+    if is_kline_spec(bars_in):
+        bars, bars_src_meta = materialize_bars(strat, str(bars_in), out_dir)
+    else:
+        bars = str(bars_in)
+    intraday_in = pl.get("bars_intraday")
+    bars_intraday = None if (intraday_in is None or is_kline_spec(intraday_in)) else str(intraday_in)
 
     def _clip(df):
         if not start and not end:
@@ -184,8 +198,6 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         size_extra += ["--capital", str(float(pl["capital"]))]
     if pl.get("sell_fill"):                  # 分侧成交时点（对齐 CHESHI：买 T+1 开盘 / 卖触发日收盘）
         size_extra += ["--sell-fill", str(pl["sell_fill"])]
-    if pl.get("bars_intraday"):              # 双快照模式（分钟撮合）：成交 bar 查找走分钟快照
-        size_extra += ["--bars-intraday", str(pl["bars_intraday"])]
     _mp = int((strat.params or {}).get("max_positions") or pl.get("max_positions") or 0)
     if _mp:                                  # 单/两遍路径都必须带上（2026-09-25 修复：单遍漏传
         size_extra += ["--max-positions", str(_mp)]   #   致仓位上限静默失效，重放同决策集结果不一致）
@@ -202,12 +214,20 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
             d0 = pd.read_parquet(dec)
             _clip(d0).to_parquet(dec)
             info["rows"] = int(len(_clip(d0)))
+        if is_kline_spec(intraday_in):
+            import pandas as pd
+            _d = pd.read_parquet(dec)
+            bars_intraday, _m = materialize_intraday(
+                _d[["ts_code", "time"]], str(intraday_in), out_dir)
+        if bars_intraday:                    # 双快照模式：成交 bar 查找走分钟快照
+            size_extra = size_extra + ["--bars-intraday", bars_intraday]
         d = _run_exe(exe, bars, dec, fill_mode, defer_max, size_extra)
         res = {
             **keep,
             "decisions": dec,
             "decision_rows": info["rows"],
             "signal_seconds": round(info["seconds"], 3),
+            "bars_source": bars_src_meta,
             "perf": d["perf"],
             "stats": d["stats"],
             "trades_head": d["trades"][:5],
@@ -221,14 +241,17 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     # ---------- 两遍路径（manage 契约 §4） ----------
     from .managed import bars_time_type, merge, run_manage, write_decisions
 
-    # 双快照模式下决策 time 的 CAST 基准 = intraday 快照类型（TIMESTAMP）——
-    # 引擎的类型一致性检查按「有 intraday 时 decisions↔intraday」执行
-    t_ty = bars_time_type(pl["bars_intraday"]) if pl.get("bars_intraday") else None
-
     entries = str(out_dir / "entries.parquet")
     info = run_to_parquet(strat, bars, entries, ind=pl.get("ind"))
     entries_df = _clip(pd.read_parquet(entries))
-    if pl.get("bars_intraday"):
+    if is_kline_spec(intraday_in):           # 分钟快照：种子=buy 边沿 (码,日) 对（出场/重试/defer 由 41 日窗覆盖）
+        bars_intraday, _m = materialize_intraday(
+            entries_df.loc[entries_df["action"] == "buy", ["ts_code", "time"]],
+            str(intraday_in), out_dir)
+    # 双快照模式下决策 time 的 CAST 基准 = intraday 快照类型（TIMESTAMP）——
+    # 引擎的类型一致性检查按「有 intraday 时 decisions↔intraday」执行
+    t_ty = bars_time_type(bars_intraday) if bars_intraday else None
+    if bars_intraday:
         # 双快照语义：日线信号在 T 收盘确认 → 决策时刻标 **T 日 15:00**（收盘确认时刻），
         # 5min 撮合层 NextOpen 找 > 15:00 的首根 = T+1 09:35 桶 —— T+1 开盘语义在分钟层保持。
         # entries.time 带时刻后 merge 的 _to_td 不再 normalize，manage 的分钟卖出决策可直达引擎。
@@ -248,14 +271,15 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     # 收敛默认 3 轮（契约 §4 修订）：试跑无出场 → manage 首轮决策基于"未出场"状态，
     # 需至少两轮才到不动点（相邻两轮决策集一致 + manage_rejects=0）
     converge = max(1, int(pl.get("converge", 4)))
-    extra = size_extra + (["--max-positions", str(max_pos)] if max_pos else [])
+    extra = size_extra + (["--bars-intraday", bars_intraday] if bars_intraday else []) \
+        + (["--max-positions", str(max_pos)] if max_pos else [])
 
     # 试跑（pass 1）= **幻想撮合**（契约 §4 修订）：巨大资金 + 极小仓位 + 不限槽位 →
     # 每笔入场决策都得到"若成交"事实（价格/日期与终跑同规则），且权益近乎平坦（风控自然惰性，
     # 由后续轮次用真实权益接管）；只喂买入（出场由 manage 接管）
     state_dir = out_dir / "manage_state"
-    trial_extra = (["--bars-intraday", str(pl["bars_intraday"])]
-                   if pl.get("bars_intraday") else [])
+    trial_extra = (["--bars-intraday", bars_intraday]
+                   if bars_intraday else [])
     _run_exe(exe, bars, entries_buy, fill_mode, defer_max,
              ["--capital", "1000000000", "--size-fraction", "0.0001",
               "--trial", "--emit-state", str(state_dir)] + trial_extra)
@@ -271,10 +295,12 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     # —— 即"无风控覆盖的真实路径"参考状态。风控决策由它计算后不再随轮次反馈，
     # 决策集按构造确定 → 迭代必然收敛（否则"风控→状态→风控"相互反馈会持续震荡）。
     ref_state: str | None = None
+    mgr_intraday_cache: dict = {}            # 分钟 df 跨轮共享（与轮次/持仓无关，2026-09-27 性能优化）
     for i in range(converge):
         state_in = ref_state if ref_state is not None else cur_state
         mgr = run_manage(strat, state_in, bars_path=bars, anchors_dir=str(state_dir),
-                         bars_intraday_path=pl.get("bars_intraday"))
+                         bars_intraday_path=bars_intraday,
+                         intraday_cache=mgr_intraday_cache)
         final = merge(entries_df, mgr)
         more_first = i == 0 or (i + 1 < converge)
         nxt_state = str(out_dir / f"manage_state_r{i + 1}")
@@ -308,6 +334,7 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         "entries": entries,
         "decision_rows": info["rows"],
         "signal_seconds": round(info["seconds"], 3),
+        "bars_source": bars_src_meta,
         "perf": d["perf"],
         "stats": d["stats"],
         "trades_head": d["trades"][:5],

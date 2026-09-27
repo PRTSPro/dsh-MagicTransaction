@@ -76,7 +76,8 @@ class ManageCtx:
                  fields: list[str] | None = None,
                  cache: dict[str, Any] | None = None,
                  anchors_state: "TrialState | None" = None,
-                 intraday_path: str | os.PathLike | None = None):
+                 intraday_path: str | os.PathLike | None = None,
+                 intraday_cache: dict[str, Any] | None = None):
         self._state = state
         self.today = today
         self.held = sorted(held["ts_code"].tolist())
@@ -87,6 +88,10 @@ class ManageCtx:
         self._scales: list[dict[str, Any]] = []
         self._bars_path = os.fspath(bars_path) if bars_path is not None else None
         self._intraday_path = os.fspath(intraday_path) if intraday_path is not None else None
+        # 分钟 df 与轮次/持仓无关（整文件读取）→ 可安全跨轮共享（2026-09-27 性能优化：
+        # manage 每轮重读 274MB/919 万行转 pandas ≈30s×轮数；bars df 仍按状态∪锚点缓存，
+        # 不跨轮共享——标的集合随轮次变化，共享会静默丢计划，见 _ensure_bars 注释）
+        self._intraday_cache = intraday_cache if intraday_cache is not None else {}
         self._fields = [f for f in (fields or []) if f not in ("ts_code", "time")]
         self._cache = cache if cache is not None else {}
         # 锚点来源（契约 §3 修订）：**固定为幻想试跑**，不随迭代轮次漂移（否则锚点集合
@@ -143,12 +148,12 @@ class ManageCtx:
         """
         if self._intraday_path is None:
             return None
-        if "m5" not in self._cache:
+        if "m5" not in self._intraday_cache:
             import duckdb
             con = duckdb.connect(":memory:")
             try:
                 p = self._intraday_path.replace("'", "''")
-                self._cache["m5"] = con.execute(
+                self._intraday_cache["m5"] = con.execute(
                     f"SELECT ts_code, CAST(time AS VARCHAR) AS t, "
                     f"CAST(substr(CAST(time AS VARCHAR),1,10) AS VARCHAR) AS d, "
                     f"open, high, low, close, vol FROM read_parquet('{p}')").df()
@@ -156,7 +161,7 @@ class ManageCtx:
                 raise BadArgs(f"ctx.intraday() 读取分钟快照失败：{e}") from e
             finally:
                 con.close()
-        return self._cache["m5"]
+        return self._intraday_cache["m5"]
 
     def _ensure_bars(self) -> dict[str, Any]:
         if "idx" in self._cache:
@@ -267,7 +272,8 @@ class ManageResult:
 def run_manage(strategy: LoadedStrategy, state_dir: str | os.PathLike,
                bars_path: str | os.PathLike | None = None,
                anchors_dir: str | os.PathLike | None = None,
-               bars_intraday_path: str | os.PathLike | None = None) -> ManageResult:
+               bars_intraday_path: str | os.PathLike | None = None,
+               intraday_cache: dict[str, Any] | None = None) -> ManageResult:
     """逐事件驱动 manage(ctx)：**持仓时刻 ∪ 全部交易日（日结）**各调用一次；st 跨调用持久。
 
     日结事件的理由（契约 §3 修订）：组合风控在**空仓期**仍需推进 —— 清仓后暂停开仓
@@ -294,7 +300,8 @@ def run_manage(strategy: LoadedStrategy, state_dir: str | os.PathLike,
         ctx = ManageCtx(state, t, state.held_at(t), st,
                         bars_path=bars_path, fields=fields, cache=cache,
                         anchors_state=anchors_state,
-                        intraday_path=bars_intraday_path)
+                        intraday_path=bars_intraday_path,
+                        intraday_cache=intraday_cache)
         try:
             strategy.manage(ctx)
         except BadArgs:
