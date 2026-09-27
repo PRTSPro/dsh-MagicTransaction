@@ -28,7 +28,7 @@
 //!
 //! 保留（时间桶稀疏化，自动适应频率，无需用户管 class）：
 //!   age < 7 天 → 全留；7~30 天 → 每天留最新 1 份；30~180 天 → 每 7 天留最新 1 份；≥180 天 → 每月留最新 1 份
-//!   带 --label 的快照永不自动删；full 档额外限最近 N 份（默认 4）；永远保留最新一份。
+//!   带 --label 的快照永不自动删；full 档额外限最近 N 份（**默认 1**，2026-09-27 用户定）；永远保留最新一份。
 //! 空间守卫：预估实拷字节；G 盘余量 < 预估 + 保留水位（默认 150 GB）→ 先按桶删最老，仍不够则拒绝（rc=1）。
 
 use crate::{emit, out, take_val};
@@ -551,7 +551,11 @@ fn parse_argv(rest: &[String], default_tier: &str) -> Result<Argv, Box<dyn std::
         label: None,
         dry_run: false,
         reserve_gb: 150,
-        keep_full: 4,
+        // 2026-09-27 用户定：full 档不 scale（三大库不能硬链接 → 每份实拷 ~203 GB，
+        // keep_full=4 就是 4 份完整副本）。三大库全是可重建的派生数据，不可重建的三样
+        // （parquet_v2 事实层 / tsh_* 冻结基线 / 元数据·代码·池存档）light 档已全部保住
+        // → 默认只保 light，full 档降到 1 份，需要时手工 `--tier full --label` 再打。
+        keep_full: 1,
         no_prune: false,
         include_labeled: false,
         deep: false,
@@ -750,21 +754,31 @@ pub fn cmd_snapshot(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut bytes_done = 0u64;
     let mut fallbacks = 0u64;
     let mut fallback_first_err: Option<String> = None;
+    let mut drift = 0u64;
+    let mut bytes_total_actual = 0u64;
     let mut last_tick = Instant::now();
     for it in &plan.items {
         let dst = mirror.join(it.rel.replace('/', std::path::MAIN_SEPARATOR_STR));
         let (used_link, fell_back) = materialize(it, &dst, &mut fallback_first_err)?;
+        // ⚠️ 统计一律以**落盘后的实际大小**为准，不用扫描时刻的 it.size：
+        // full 档要跑 30 分钟，源文件在这期间被改（size 变化）会让清单与实际树对不上，
+        // 而 verify 的自洽检查（树 vs 清单）就会报假警——2026-09-27 实测踩到（文档编辑期并发）。
+        let actual = fs::metadata(&dst).map(|m| m.len()).unwrap_or(it.size);
+        if actual != it.size {
+            drift += 1;
+        }
         if used_link {
             linked += 1;
-            linked_bytes += it.size;
+            linked_bytes += actual;
         } else {
             copied += 1;
-            copied_bytes += it.size;
+            copied_bytes += actual;
         }
         if fell_back {
             fallbacks += 1;
         }
-        bytes_done += it.size;
+        bytes_total_actual += actual;
+        bytes_done += actual;
         if last_tick.elapsed() >= std::time::Duration::from_secs(5) {
             out(&format!(
                 "[backup] {}/{} ({}) 实拷 {} 链接 {}",
@@ -788,6 +802,12 @@ pub fn cmd_snapshot(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let secs = t0.elapsed().as_secs_f64();
     let free_after = free_space(&a.dest.to_string_lossy()).unwrap_or(0);
     // 护栏：实拷若远超计划，说明硬链接去重没生效（父目录漏建/不支持），必须吼出来
+    if drift > 0 {
+        out(&format!(
+            "[warn] {} 个文件在快照期间被改写（落盘大小 ≠ 扫描大小）—— 快照是各文件各自时刻的混合态；             清单按实际落盘大小记账，下次快照会因 size 不同而重拷这些文件",
+            thousands(drift)
+        ));
+    }
     if fallbacks > 0 {
         out(&format!(
             "[warn] 硬链接回退实拷 {} 个文件（{}）—— 去重未完全生效，首例: {}",
@@ -821,7 +841,9 @@ pub fn cmd_snapshot(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "dest": a.dest.to_string_lossy(),
         "files": plan.items.len(),
         "dirs": plan.dirs,
-        "bytes_total": plan.bytes_total(),
+        "bytes_total": bytes_total_actual,
+        "planned_bytes_total": plan.bytes_total(),
+        "drift_files": drift,
         "files_copied": copied,
         "bytes_copied": copied_bytes,
         "files_linked": linked,
@@ -1395,6 +1417,19 @@ mod tests {
 
     fn snap(stamp: &str, tier: &str, label: Option<&str>, complete: bool) -> Snap {
         snap_stamp(stamp, tier, label, complete)
+    }
+
+    /// 2026-09-27 用户定：full 档不 scale → 默认只保 1 份；默认档位必须是 light
+    #[test]
+    fn defaults_are_light_and_single_full() {
+        let a = parse_argv(&[], "light").unwrap();
+        assert_eq!(
+            a.tier, "light",
+            "默认档位必须是 light（full 每份实拷 ~203 GB）"
+        );
+        assert_eq!(a.keep_full, 1, "full 档默认只保 1 份");
+        assert_eq!(a.reserve_gb, 150, "空间守卫默认水位 150 GB");
+        assert!(!a.dry_run && !a.no_prune);
     }
 
     #[test]

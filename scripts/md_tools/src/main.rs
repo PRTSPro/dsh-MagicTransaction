@@ -75,6 +75,7 @@ fn usage_text() -> String {
                 prune [--dry-run] [--include-labeled] [--keep-full N] [--dest DIR] [--json]
                 verify <stamp> [--deep] [--dest DIR] [--json]
                 (整仓快照：硬链接去重 + 时间桶保留 + 空间守卫；默认 G:/A-data_snapshots)
+                (full 档三大库不能硬链接 → 每份实拷 ~203 GB，默认只保 1 份；日常用 light)
 退出码：0 成功 / 1 业务失败 / 2 用法错误 / 3 内部错误；--json 走 envelope schema=1（stdout）"
         .into()
 }

@@ -57,9 +57,9 @@ con.execute("SELECT * FROM minute_60_adj WHERE ts_code='600519.SH' AND trade_tim
 
 > 完整顺序与参数见 `.agents\docs\高频任务配方.md`。**自动化尚未挂计划任务，当前人工按序执行。**
 
-九步串行：`分钟腾讯日更` → `通道巡检` → 因子（`复权因子落地.py --日期` / 到期降级 `复权因子xdxr.py`）
+十步串行：`分钟腾讯日更` → `通道巡检` → 因子（`复权因子落地.py --日期` / 到期降级 `复权因子xdxr.py`）
 → `build-biz --date` → `派生频率落地` → `指数日线腾讯` → `build-ind day/30min` → 财务域四步
-→ 质检（`run_all` T1~T8 + `健康检查` + `财务质检`）。
+→ **整仓快照**（`backup snapshot` + `backup verify`，**固定在 ⑧ 之后**）→ 质检（`run_all` T1~T8 + `健康检查` + `财务质检`）。
 
 关键命令（v2 自包含环境 `F:\A-data\.venv\Scripts\python.exe`）：
 
@@ -80,10 +80,11 @@ F:\A-data\scripts\md_tools\target\release\md_tools.exe build-ind --freq 30min --
 %PY% F:\A-data\scripts\v2\落地\财务指标工厂.py            # ⑧b 自产指标
 %PY% F:\A-data\scripts\v2\落地\财务公告流.py              # ⑧c 公告事件
 %PY% F:\A-data\scripts\v2\落地\公告PDF归档.py             # ⑧d 公告 PDF 归档
-%PY% F:\A-data\scripts\v2\质检\run_all.py                # ⑨a 质检 T1~T8（~3 分钟）
-%PY% F:\A-data\scripts\v2\质检\健康检查.py                # ⑨b 健康检查（3 秒）
-%PY% F:\A-data\scripts\v2\质检\财务质检.py                # ⑨c 财务链路巡检
-F:\A-data\scripts\md_tools\target\release\md_tools.exe backup snapshot   # ⑩ 整仓快照（light ≈2 GB/份；建议日更后跑）
+F:\A-data\scripts\md_tools\target\release\md_tools.exe backup snapshot   # ⑨ 整仓快照（light 档 ≈10~20 秒）
+F:\A-data\scripts\md_tools\target\release\md_tools.exe backup verify <stamp>   # ⑨ 紧随核验（不过 → 非零退出码）
+%PY% F:\A-data\scripts\v2\质检\run_all.py                # ⑩a 质检 T1~T8（~3 分钟）
+%PY% F:\A-data\scripts\v2\质检\健康检查.py                # ⑩b 健康检查（3 秒）
+%PY% F:\A-data\scripts\v2\质检\财务质检.py                # ⑩c 财务链路巡检
 ```
 
 - 质检：`run_all.py`（T1~T8，~3 分钟，T8 缺口归因为全库对账）→ 结果写 `_state\质检\`；`健康检查.py`（3 秒）→ `_state\v2_health.json`；`财务质检.py` → `_state\财务\质检.json`
