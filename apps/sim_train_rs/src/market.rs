@@ -1,8 +1,9 @@
 //! 只读行情访问层 —— 对齐 market.py 的 info/prev_close/bar_at/count。
 //! 硬约束：业务库一律 read_only 打开（AGENTS.md 硬约束 1）；只连 v2，不碰 indicators。
+//! 2026-09-27 下游升级：默认连只读镜像（日更 ⑨b mirror 刷新），与写窗口解耦。
 use duckdb::{AccessMode, Config, Connection};
 
-const DB_V2: &str = "F:/A-data/minute_v2.duckdb";
+const DB_V2: &str = "F:/A-data/mirror/minute_v2.duckdb";
 
 /// 对齐 _iso()/datetime.isoformat()：datetime 用 T 分隔（DATE 无差别）
 pub fn py_iso_time(v: &str) -> String {

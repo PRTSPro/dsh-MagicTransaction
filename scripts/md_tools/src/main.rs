@@ -923,11 +923,35 @@ fn cmd_mirror(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
     let _ = std::fs::remove_file(&bak);
     let _ = std::fs::remove_file(format!("{bak}.wal"));
+    // 指标库镜像(2026-09-27 下游升级):同目录 indicators.duckdb 一并刷新,
+    // sim_train/strategy 的只读长连接从此与 build-ind 写入解耦;源不存在则跳过。
+    let mut ind_bytes: u64 = 0;
+    let ind_src = Path::new(&db)
+        .parent()
+        .map(|p| p.join("indicators.duckdb"))
+        .unwrap_or_default();
+    let ind_out = Path::new(&outp)
+        .parent()
+        .map(|p| p.join("indicators.duckdb"))
+        .unwrap_or_default();
+    if ind_src.exists() {
+        let ind_tmp = format!("{}.tmp", ind_out.to_string_lossy());
+        let ind_bak = format!("{}.bak", ind_out.to_string_lossy());
+        let _ = std::fs::remove_file(&ind_tmp);
+        let _ = std::fs::remove_file(&ind_bak);
+        if ind_out.exists() {
+            std::fs::rename(&ind_out, &ind_bak)?;
+        }
+        ind_bytes = std::fs::copy(&ind_src, &ind_tmp)?;
+        std::fs::rename(&ind_tmp, &ind_out)?;
+        let _ = std::fs::remove_file(&ind_bak);
+    }
     let secs = t0.elapsed().as_secs_f64();
     out(&format!(
-        "{} [mirror] {db} -> {outp} ({:.1} GB, {secs:.0}s, wal={wal_bytes}B)",
+        "{} [mirror] {db} -> {outp} ({:.1} GB) + indicators({:.1} GB), {secs:.0}s, wal={wal_bytes}B",
         ts(),
-        bytes as f64 / 2f64.powf(30.0)
+        bytes as f64 / 2f64.powf(30.0),
+        ind_bytes as f64 / 2f64.powf(30.0)
     ));
     let rows = if verify {
         let cfg = duckdb::Config::default().access_mode(duckdb::AccessMode::ReadOnly)?;
@@ -957,6 +981,7 @@ fn cmd_mirror(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if as_json {
         let data = json!({
             "mode": "mirror", "out": outp, "bytes": bytes as i64,
+            "ind_bytes": ind_bytes as i64,
             "wal_bytes": wal_bytes as i64, "seconds": secs, "verified": verify,
             "rows_minute_1_adj": rows,
             "elapsed_ms": t0.elapsed().as_millis() as i64,

@@ -3,6 +3,8 @@
 # 例外:质检 golden fixture(口径冻结值,~100KB,须入库)
 !scripts/v2/质检/fixtures/*.parquet
 *.duckdb
+# 只读镜像(2026-09-27 下游升级:整目录不入库)
+mirror/
 *.duckdb.wal
 *.bin
 *.gz
