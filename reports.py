@@ -346,7 +346,7 @@ def ensure_root_readme(root: str | None = None) -> str:
     p.write_text(
         "# 回测产物存放规范（自动生成副本；正本：.agents/docs/回测产物规范.md）\n\n"
         "```\n报告/回测/<策略名>/<运行时刻>_<区间起>-<区间止>_<模式>/\n"
-        "  例: b2_managed/20260924_224530_20240116-20260828_full/\n```\n\n"
+        "  例: b2_managed/20260925_125738_20240116-20260828_full/\n```\n\n"
         "- 运行时刻 = 报告生成时间（字典序即时间序）；区间 = 实际交易日首末；模式 ∈ full|rolling|signal\n"
         "- 每轮 9 件：metrics.json / run.json / report.md / trades.json / equity_curve.csv /\n"
         "  benchmark_curve.csv / performance.png / decisions_final.parquet / state/（manage 三件套）\n"
