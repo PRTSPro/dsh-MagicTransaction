@@ -47,6 +47,9 @@ csi800_mainboard + 预增池 np_growth2_mainboard·np_growth2v2_mainboard，另�
 light（≈63 GB，含事实层与**不可重建**的 `financial.duckdb` tsh_* 基线）/ full（≈264 GB，
 另含三大可重建库；**默认只保 1 份**——三大库不能硬链接、每份实拷 ~203 GB 不 scale，日常只跑 light）；
 **挂日更序列第 ⑨ 步**（⑧ 财务四步之后）；方案正本 `工作区\数据库审计与备份_20260927\快照备份方案_20260927.md`。
+**恢复演练已实演（2026-09-27 首演 PASS）**：快照实拷恢复 62GB/14.7 分钟 + 914 parquet/18 表
+行数逐一一致；季度演练流程与最坏恢复时间基线（恢复 15 分钟 + 三大库重建 ~2 小时）见
+`docs\质检\恢复演练_20260927.md`。
 本目录（`F:\A-data`）自包含：数据/脚本/元数据/文档。
 
 > **v1 冻结层已于 2026-09-22 退役删除**（`parquet\1min` 62.3 GB / 5841 文件 / 3,529,767,283 行、
@@ -70,7 +73,9 @@ light（≈63 GB，含事实层与**不可重建**的 `financial.duckdb` tsh_* �
 ## 硬约束（违反会出错或损坏数据）
 
 1. **查询一律 `read_only=True` 打开 duckdb**（业务库/指标库/财务库/指数库都一样）：
-   `duckdb.connect(r'F:\A-data\minute_v2.duckdb', read_only=True)`
+   `duckdb.connect(r'F:\A-data\minute_v2.duckdb', read_only=True)`。
+   ** minute_v2 优先连只读镜像 `F:\A-data\mirror\minute_v2.duckdb`**（2026-09-27 优化：
+   日更 ⑨b `md_tools mirror --verify` 后刷新，写时互斥不再波及消费查询；确认无写窗口才直连主库）
 2. **glob 禁用 `*.parquet`**：写盘临时文件可能被匹配（IO Error 或读到半成品）。
    用 `?????????.parquet`，或 `*.parquet` + 过滤文件名含 `.tmp.` 的。
 3. **禁止直接写事实层 `parquet_v2\` 目录**：写入必须走脚本（原子落盘 `.tmp` → `os.replace`）。
@@ -144,8 +149,11 @@ light（≈63 GB，含事实层与**不可重建**的 `financial.duckdb` tsh_* �
 - 判据：长期重复运行的计算/写入 → Rust（scripts/md_tools），单二进制制品模式，日更运维永不触发编译
 - 子命令（2026-09-25 起全量 CLI 化，接口契约见 .agents/docs/CLI接口规范.md）：
   `build-biz`（复权入库；**2026-09-27 起过滤"不可能值"**：任一价 ≤0 或 vol<0 的 bar 不进业务层，
-  与 NULL 占位同一 WHERE，fact_valid 对账口径同步——事故与修复见 工作区\无效价修复_20260927\）/
+  与 NULL 占位同一 WHERE，fact_valid 对账口径同步——事故与修复见 工作区\无效价修复_20260927\；
+  被过滤坏值按 码×日×问题 记入 `quality_events` 台账，`import_log.dropped` 记无因子丢行）/
   `build-ind`（指标）/ `query-ind`（现算）/ `archive-month`（月归档）/
+  `mirror`（只读镜像：`md_tools mirror --verify` 整库拷贝 ~152GB/18 分钟到
+  `F:\A-data\mirror\`，解耦写时互斥与消费查询）/
   `status`（全链路新鲜度只读聚合，基准=事实层最新日，busy 不计失败）/
   `backup`（整仓快照：`snapshot|list|prune|verify`，硬链接去重 + 时间桶保留 + 空间守卫）——
   全部支持 `--json`（envelope schema=1 走 stdout）+ 退出码 0/1/2/3（bad_args→2 / rejected·db_locked→1）；

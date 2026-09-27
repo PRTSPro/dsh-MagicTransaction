@@ -68,6 +68,8 @@ fn usage_text() -> String {
   query-ind     --date D | --start D --end D [--freq ...] [--codes A,B] [--warmup N]
                 [--out FILE.parquet|.duckdb|.csv] [--biz DB] [--json]  (--json 须配 --out)
   archive-month --ym YYYY-MM [--raw DIR] [--dry-run] [--json]
+  mirror        [--db DB] [--out PATH] [--verify] [--json]
+                (只读镜像:独占窗口内 checkpoint 后整库拷贝,解耦写时互斥与消费查询)
   status        [--json]  全链路数据新鲜度（只读，秒级）
   backup        snapshot [--tier light|full] [--label S] [--dry-run] [--no-prune]
                          [--dest DIR] [--reserve-gb N] [--keep-full N] [--json]
@@ -262,10 +264,35 @@ fn import_one_day(
         &format!("INSERT INTO minute_1_adj {}", adj_select_sql(&src, fac)),
         [],
     )?;
+    // dropped 显式列名记账(2026-09-27 优化 P1;历史行为 0 仅 date 模式有效)
     conn.execute(
         &format!(
-            "INSERT INTO import_log VALUES ('1min', DATE '{}-{}-{}', {}, now())",
+            "INSERT INTO import_log (freq, trade_date, rows, imported_at, dropped) \
+             VALUES ('1min', DATE '{}-{}-{}', {}, now(), {dropped})",
             y, m, dd, n
+        ),
+        [],
+    )?;
+    // 质量事件台账(2026-09-27 优化 P1):被过滤的不可能值/占位行按 码×日×问题 记账,
+    // force 重导幂等(先删当日旧事件);--full 引导路径不经过此处,历史事件由回填负责。
+    conn.execute(
+        &format!(
+            "DELETE FROM quality_events WHERE layer='minute_1_adj' AND trade_date=DATE '{y}-{m}-{dd}'"
+        ),
+        [],
+    )?;
+    conn.execute(
+        &format!(
+            "INSERT INTO quality_events (layer, ts_code, trade_date, issue, action) \
+             SELECT 'minute_1_adj', ts_code, CAST(trade_time AS DATE), \
+                    CASE WHEN vol < 0 THEN 'negative_vol' \
+                         WHEN open IS NULL OR close IS NULL THEN 'null_price' \
+                         ELSE 'invalid_price' END, \
+                    'dropped_at_build_biz' \
+             FROM read_parquet('{slice}') \
+             WHERE open IS NULL OR close IS NULL \
+                OR open <= 0 OR high <= 0 OR low <= 0 OR close <= 0 OR vol < 0 \
+             GROUP BY 1, 2, 3, 4, 5"
         ),
         [],
     )?;
@@ -392,6 +419,24 @@ fn cmd_build_biz(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             imported_at TIMESTAMP,
             PRIMARY KEY (freq, trade_date)
         )",
+        [],
+    )?;
+    // 2026-09-27 优化 P1:质量事件台账 + 丢行记账列(均幂等,存量库补列带 DEFAULT 0 回填)
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS quality_events (
+            layer VARCHAR NOT NULL,
+            ts_code VARCHAR NOT NULL,
+            trade_date DATE NOT NULL,
+            issue VARCHAR NOT NULL,
+            action VARCHAR NOT NULL,
+            detail VARCHAR,
+            logged_at TIMESTAMP DEFAULT now(),
+            PRIMARY KEY (layer, ts_code, trade_date, issue)
+        )",
+        [],
+    )?;
+    conn.execute(
+        "ALTER TABLE import_log ADD COLUMN IF NOT EXISTS dropped BIGINT DEFAULT 0",
         [],
     )?;
     conn.execute(
@@ -814,6 +859,113 @@ fn cmd_archive_month(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     Ok(())
 }
 
+/// mirror:生成业务库只读镜像,解耦"写时独占"与消费查询(2026-09-27 数据库优化 P0-1)。
+/// 独占窗口内 CHECKPOINT 落盘 → 持连接拷贝 .duckdb(.wal 残留则一并) → 原子上位;
+/// --verify 对拍 minute_1_adj 行数。镜像期间独占源库(连接全程持有),完成后立刻释放。
+fn cmd_mirror(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut db = String::from("F:/A-data/minute_v2.duckdb");
+    let mut outp = String::from("F:/A-data/mirror/minute_v2.duckdb");
+    let mut verify = false;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--db" => {
+                i += 1;
+                db = take_val(args, i, "--db")?;
+            }
+            "--out" => {
+                i += 1;
+                outp = take_val(args, i, "--out")?;
+            }
+            "--verify" => verify = true,
+            "--json" => as_json = true,
+            other => return Err(format!("bad_args: mirror 未知参数 {other}").into()),
+        }
+        i += 1;
+    }
+    if !Path::new(&db).exists() {
+        return Err(format!("rejected: 源库不存在: {db}").into());
+    }
+    let t0 = std::time::Instant::now();
+    // 独占检测:若源库被其他进程占用,open 即报锁错(db_locked)
+    let conn = Connection::open(&db)?;
+    harden(&conn)?;
+    conn.execute("CHECKPOINT", [])?;
+    // 必须先关连接再拷贝:rw 连接持有期间 DuckDB 的 Windows 文件句柄无共享位,
+    // 同进程 fs::copy 也会报 error 32(2026-09-27 实测)。拷贝窗口内若有写者闯入,
+    // --verify 的行数对拍会以不一致暴露 → 重跑即可。
+    drop(conn);
+    let parent = Path::new(&outp)
+        .parent()
+        .ok_or_else(|| format!("bad_args: --out 无父目录: {outp}"))?
+        .to_path_buf();
+    std::fs::create_dir_all(&parent)?;
+    let tmp = format!("{outp}.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let _ = std::fs::remove_file(format!("{tmp}.wal"));
+    let bytes = std::fs::copy(&db, &tmp)?;
+    let mut wal_bytes: u64 = 0;
+    let src_wal = format!("{db}.wal");
+    if Path::new(&src_wal).exists() {
+        wal_bytes = std::fs::copy(&src_wal, format!("{tmp}.wal"))?;
+    }
+    // 原子上位:旧镜像先挪 .bak → tmp 上正 → 清 .bak(镜像被只读占用时 rename 报错 → db_locked)
+    let bak = format!("{outp}.bak");
+    let _ = std::fs::remove_file(&bak);
+    let _ = std::fs::remove_file(format!("{bak}.wal"));
+    if Path::new(&outp).exists() {
+        std::fs::rename(&outp, &bak)?;
+    }
+    std::fs::rename(&tmp, &outp)?;
+    if wal_bytes > 0 {
+        std::fs::rename(format!("{tmp}.wal"), format!("{outp}.wal"))?;
+    }
+    let _ = std::fs::remove_file(&bak);
+    let _ = std::fs::remove_file(format!("{bak}.wal"));
+    let secs = t0.elapsed().as_secs_f64();
+    out(&format!(
+        "{} [mirror] {db} -> {outp} ({:.1} GB, {secs:.0}s, wal={wal_bytes}B)",
+        ts(),
+        bytes as f64 / 2f64.powf(30.0)
+    ));
+    let rows = if verify {
+        let cfg = duckdb::Config::default().access_mode(duckdb::AccessMode::ReadOnly)?;
+        let m = Connection::open_with_flags(&outp, cfg)?;
+        harden(&m)?;
+        let n_mir: i64 = m.query_row("SELECT COUNT(*) FROM minute_1_adj", [], |r| r.get(0))?;
+        drop(m);
+        let cfg2 = duckdb::Config::default().access_mode(duckdb::AccessMode::ReadOnly)?;
+        let s = Connection::open_with_flags(&db, cfg2)?;
+        harden(&s)?;
+        let n_src: i64 = s.query_row("SELECT COUNT(*) FROM minute_1_adj", [], |r| r.get(0))?;
+        drop(s);
+        if n_mir != n_src {
+            return Err(format!(
+                "rejected: 镜像对拍不一致 mirror={n_mir} src={n_src}(源库在镜像后有新写入?重跑 mirror)"
+            )
+            .into());
+        }
+        out(&format!(
+            "{} [mirror] verify: minute_1_adj {n_mir} 行一致",
+            ts()
+        ));
+        n_mir
+    } else {
+        0
+    };
+    if as_json {
+        let data = json!({
+            "mode": "mirror", "out": outp, "bytes": bytes as i64,
+            "wal_bytes": wal_bytes as i64, "seconds": secs, "verified": verify,
+            "rows_minute_1_adj": rows,
+            "elapsed_ms": t0.elapsed().as_millis() as i64,
+        });
+        println!("{}", emit::ok("mirror", &data));
+    }
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("").to_string();
@@ -824,6 +976,7 @@ fn main() {
         "build-ind" => ind::cmd_build_ind(&rest),
         "query-ind" => ind::cmd_query_ind(&rest),
         "archive-month" => cmd_archive_month(&rest),
+        "mirror" => cmd_mirror(&rest),
         "status" => status::cmd_status(&rest),
         "backup" => {
             let sub = rest.first().map(|s| s.as_str()).unwrap_or("");

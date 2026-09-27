@@ -129,9 +129,12 @@ def delete_day(con, tab, n, d):
 
 
 def ensure_objects(con):
+    # 2026-09-27 优化 P1:CHECK 约束对「未来新建的表」生效(存量表 ALTER 不支持 CHECK,
+    # 由 t5 不可能值护栏兜底);day_adj 已于 2026-09-27 重建激活。
     cols = """ts_code VARCHAR NOT NULL, {k} NOT NULL,
               open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE,
-              vol BIGINT, amount DOUBLE"""
+              vol BIGINT, amount DOUBLE,
+              CHECK (open > 0 AND high > 0 AND low > 0 AND close > 0 AND vol >= 0)"""
     for _, tab, n in FREQS:
         key = "trade_time TIMESTAMP" if n is not None else "trade_date DATE"
         con.execute(f"CREATE TABLE IF NOT EXISTS {tab} ({cols.format(k=key)})")

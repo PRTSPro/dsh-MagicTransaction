@@ -1,6 +1,8 @@
 """v2 质检汇总:顺序执行 T1~T6,汇总 PASS/WARN/FAIL/SKIP
 用法:
-    F:/A-data/.venv/Scripts/python.exe run_all.py
+    F:/A-data/.venv/Scripts/python.exe run_all.py [--only T5,T6] [--no-archive]
+    --only 按模块号逗号分隔跑子集(门禁用:日更各步后只跑对应 T 检查,FAIL 退出码 1 阻断)
+    --no-archive 不归档 _state\质检(高频门禁避免刷屏)
 结果打印 + 归档到 _state\质检\run_all_<时间戳>.txt
 任一 FAIL 时退出码 1。
 """
@@ -37,6 +39,24 @@ def main():
     partial = pullers_running() > 0
     results = []
 
+    # --only T5,T6 门禁子集;--no-archive 高频门禁不归档
+    only, no_archive = set(), False
+    args = sys.argv[1:]
+    i = 0
+    while i < len(args):
+        if args[i] == "--only":
+            i += 1
+            if i >= len(args):
+                out("bad_args: --only 缺少模块号(如 --only T5,T6)")
+                return 2
+            only = {x.strip().upper() for x in args[i].split(",") if x.strip()}
+        elif args[i] == "--no-archive":
+            no_archive = True
+        else:
+            out(f"bad_args: run_all 未知参数 {args[i]}")
+            return 2
+        i += 1
+
     for name, fn in [
         ("T1 结构完整性", lambda: t1.main()),
         ("T2 全量对账", lambda: t2.main()),
@@ -47,6 +67,8 @@ def main():
         ("T7 指数库", lambda: t7.main()),
         ("T8 缺口归因", lambda: t8._run_all_entry()),
     ]:
+        if only and name.split()[0] not in only:
+            continue
         buf = io.StringIO()
         try:
             with redirect_stdout(buf):
@@ -57,6 +79,10 @@ def main():
         detail = buf.getvalue().rstrip()
         print(detail)
         print("-" * 72, flush=True)
+
+    if only and not results:
+        out(f"bad_args: --only {','.join(sorted(only))} 未命中任何模块(T1~T8)")
+        return 2
 
     dt = time.time() - t0
     out("")
@@ -70,17 +96,18 @@ def main():
     out(f"总体: {overall}   耗时 {dt:.0f}s"
         + (f"   (拉取进行中,因子覆盖按 WARN 处理)" if partial else ""))
 
-    RESULT_DIR.mkdir(parents=True, exist_ok=True)
-    stamp = time.strftime("%Y%m%d_%H%M")
-    fp = RESULT_DIR / f"run_all_{stamp}.txt"
-    with open(fp, "w", encoding="utf-8") as f:
-        f.write(f"v2 质检 run_all  {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
-        f.write(f"总体: {overall}\n\n")
-        for name, verdict, notes in results:
-            f.write(f"[{verdict}] {name}\n")
-            for n in notes:
-                f.write(f"    - {n}\n")
-    out(f"已归档: {fp}")
+    if not no_archive:
+        RESULT_DIR.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d_%H%M")
+        fp = RESULT_DIR / f"run_all_{stamp}.txt"
+        with open(fp, "w", encoding="utf-8") as f:
+            f.write(f"v2 质检 run_all  {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+            f.write(f"总体: {overall}\n\n")
+            for name, verdict, notes in results:
+                f.write(f"[{verdict}] {name}\n")
+                for n in notes:
+                    f.write(f"    - {n}\n")
+        out(f"已归档: {fp}")
     return 1 if hard else 0
 
 
