@@ -68,6 +68,7 @@ python -m strategy loop journal --work <dir> [--since-seq N] [--json]
   的 `_ok()/_err()` 不改 schema;**口径变更(费用/舍入/撮合规则)必须走 `crates\sim_core`**
   (sim_train_rs 与 strategy_rs 共用,防口径分裂),两侧 golden 互验后才能动引擎;改完四环必过。
 - 任何策略层代码改动后:跑 `apps\strategy\tests\run_tests.py`(当前 26 例);改了管线**必做
-  重放对拍**(执行规范走技能 backtest-cli)。
+  重放对拍** —— 同一 decisions parquet + 同引擎参数重放 `strategy.exe backtest` 必须
+  **逐位复现** perf(实现正本 `apps\strategy\pipeline.py`;改完参数组装先自查再交付)。
 - `apps\strategy` 是**独立本地仓**(主仓 ignore、永不推送);提交带
   `git -c safe.directory=...`(exFAT 不记录所有权)。
