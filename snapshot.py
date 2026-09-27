@@ -38,7 +38,8 @@ import duckdb
 from .errors import BadArgs
 
 FIN_DUCKDB = r"F:\A-data\financial.duckdb"
-BIZ_DUCKDB = r"F:\A-data\minute_v2.duckdb"
+# 2026-09-27 下游升级:默认连只读镜像(日更 ⑨b mirror 刷新)
+BIZ_DUCKDB = r"F:\A-data\mirror\minute_v2.duckdb"
 
 
 def _sha256(path: str) -> str:

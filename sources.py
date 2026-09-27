@@ -28,7 +28,8 @@ import duckdb
 from .errors import BadArgs
 
 KLINE_DB = os.environ.get("STRATEGY_KLINE_DB", r"F:\A-data\backtest_kline.duckdb")
-INDICATORS_DB = os.environ.get("STRATEGY_IND_DB", r"F:\A-data\indicators.duckdb")
+# 2026-09-27 下游升级:默认连指标镜像(日更 ⑨b mirror 刷新);回测期长连接不再阻塞 build-ind
+INDICATORS_DB = os.environ.get("STRATEGY_IND_DB", r"F:\A-data\mirror\indicators.duckdb")
 
 KLINE_TABLES = {
     "day": "day_qfq", "5min": "min5_qfq", "15min": "min15_qfq",
