@@ -1,6 +1,6 @@
 ---
 name: pool-cli
-description: A-data 股票池 CLI 驱动手册(pools.duckdb)。本技能应在用户要求"建股票池/建个池子"、"刷新池/refresh 成分"、"查池/池里有哪些票/成分股列表"、"加票/删票/导出池"、"时点解析/区间解析(resolve)",或问"这池有没有前视偏差/静态池还是规则池/时点正不正确",或提到 strategy pool、pool_members、csi800、中证800、沪深300、all_listed、universe、pit 时点、区间制成员时使用;给策略配 CONFIG.universe、快照导出选池、判池真伪也应使用本技能。回测与快照命令本身走 strategy-cli。
+description: A-data 股票池 CLI 驱动手册(pools.duckdb)。本技能应在用户要求"建股票池/建个池子"、"刷新池/refresh 成分"、"查池/池里有哪些票/成分股列表"、"加票/删票/导出池"、"时点解析/区间解析(resolve)",或问"这池有没有前视偏差/静态池还是规则池/时点正不正确",或提到 strategy pool、pool_members、csi800、中证800、沪深300、all_listed、universe、pit 时点、区间制成员时使用;给策略配 CONFIG.universe、数据源选池、判池真伪也应使用本技能。回测执行与数据源命令走 backtest-cli;策略文件开发走 strategy-dev。
 whenToUse: "当用户说「建股票池/刷新池/查池/池里有哪些票/中证800/成分股/成分前视/universe/池 resolve/加票/删票/静态池/规则池/时点正确」等,或 Agent 需要驱动 pools.duckdb、给策略配 universe 时。"
 ---
 

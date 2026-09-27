@@ -1,6 +1,6 @@
 ---
 name: data-cli
-description: A-data 数据层(F:\A-data)CLI 驱动手册。本技能应在用户要求"跑日更"、"数据更新/补数据/回补"、"查数据/查行情/查K线/查某只票"、"算指标/MACD/KDJ"、"数据状态/新鲜度/缺哪天/数据落后了吗"、"健康检查/质检/对账不过",或提到 md_tools、build-biz、build-ind、query-ind、archive-month、import_log、minute_v2、parquet_v2,或需要解析这些 CLI 的 --json/退出码/失败处置时使用——涉及驱动 DuckDB 行情库与日更链路的一切操作,即使没点明"数据层"也应使用。股票池(pools.duckdb)走 pool-cli;回测/策略走 strategy-cli;数据源协议与接入配方走 free-source-data。
+description: A-data 数据层(F:\A-data)CLI 驱动手册。本技能应在用户要求"跑日更"、"数据更新/补数据/回补"、"查数据/查行情/查K线/查某只票"、"算指标/MACD/KDJ"、"数据状态/新鲜度/缺哪天/数据落后了吗"、"健康检查/质检/对账不过",或提到 md_tools、build-biz、build-ind、query-ind、archive-month、import_log、minute_v2、parquet_v2,或需要解析这些 CLI 的 --json/退出码/失败处置时使用——涉及驱动 DuckDB 行情库与日更链路的一切操作,即使没点明"数据层"也应使用。股票池(pools.duckdb)走 pool-cli;回测规范(数据源/产物/复现)走 backtest-cli,策略文件开发走 strategy-dev;数据源协议与接入配方走 free-source-data。
 whenToUse: "当用户说「跑日更/今天数据更了吗/补数据/回补/缺日/查行情/查K线/查茅台/算指标/数据状态/新鲜度/健康检查/质检/T几挂了/build-biz 报错/query-ind」等,或 Agent 要读写 minute_v2/indicators/index/financial 库、跑 md_tools 或 v2 落地/质检脚本时。"
 ---
 
