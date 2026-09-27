@@ -8,6 +8,9 @@
 //   RSI(6/12/24): SMA(1/N) 口径, rsi=100-100/(1+au/ad)
 //   ATR(14):      tr=max(h-l,|h-pc|,|l-pc|)(首根 h-l), atr=ewm(tr,1/14)
 //   全部基于后复权价;ewm 对齐 pandas 默认(adjust=False + ignore_na=False,见 Ema 注释)
+//   NaN 边界(2026-09-27 用户裁定,合法值非缺陷):①每标的第 1 根(无前收盘 pc=NaN,
+//     沿 ewm 传播至 ②消失)②连续零波动段(au=ad=0 → rsi=NaN,atr=0)。
+//     全库 ~8,162 行 rsi NaN 属此二类;下游消费须自行过滤,勿当坏数据上报。
 use crate::emit;
 use crate::harden;
 use crate::out;

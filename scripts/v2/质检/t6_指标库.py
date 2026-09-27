@@ -2,6 +2,8 @@
 成本受控:逐股全历史抽验 3 只(含一字板边界 688121.SH);day 全市场抽最新共同日 1 日
 (预热窗口 ROW_NUMBER 取数);30min 抽 20 只样本同日比对。15/5/1min 指标表按需未建 → 仅备注。
 指标口径冻结:md_tools/src/ind.rs 头注释;深度 ad-hoc 互验用 工作区\指标库_20260919\01_指标互验.py。
+NaN 边界(2026-09-27 裁定):rsi NaN=合法边界(上市首日 pc=NaN / 长期一字板 au=ad=0,全库
+~8,162 行),rel_worst 已按 both_nan 一致处理;下游消费须自行过滤。口径冻结值回归见 T9。
 """
 import numpy as np
 import pandas as pd

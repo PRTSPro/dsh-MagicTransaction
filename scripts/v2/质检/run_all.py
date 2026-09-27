@@ -1,4 +1,4 @@
-"""v2 质检汇总:顺序执行 T1~T6,汇总 PASS/WARN/FAIL/SKIP
+"""v2 质检汇总:顺序执行 T1~T10,汇总 PASS/WARN/FAIL/SKIP
 用法:
     F:/A-data/.venv/Scripts/python.exe run_all.py [--only T5,T6] [--no-archive]
     --only 按模块号逗号分隔跑子集(门禁用:日更各步后只跑对应 T 检查,FAIL 退出码 1 阻断)
@@ -32,6 +32,8 @@ import t5_业务层 as t5
 import t6_指标库 as t6
 import t7_指数 as t7
 import 缺口归因 as t8
+import t9_口径回归 as t9
+import t10_统计异常 as t10
 
 
 def main():
@@ -66,6 +68,8 @@ def main():
         ("T6 指标库", lambda: t6.main(allow_partial=partial)),
         ("T7 指数库", lambda: t7.main()),
         ("T8 缺口归因", lambda: t8._run_all_entry()),
+        ("T9 口径回归", lambda: t9.main()),
+        ("T10 统计异常", lambda: t10.main()),
     ]:
         if only and name.split()[0] not in only:
             continue

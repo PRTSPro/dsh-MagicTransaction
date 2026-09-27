@@ -43,13 +43,19 @@ def main(as_json=False):
 
     con.execute(f"ATTACH '{BIZ}' AS biz (READ_ONLY)")
     n_adj = con.execute("SELECT COUNT(*) FROM biz.minute_1_adj").fetchone()[0]
+    # 第三桶(2026-09-27):build-biz 过滤的"不可能值"(价<=0/vol<0),台账按 码×日×问题 记账
+    has_qe = con.execute("SELECT COUNT(*) FROM duckdb_tables() WHERE database_name='biz' "
+                         "AND table_name='quality_events'").fetchone()[0] > 0
+    n_bad = (con.execute("SELECT COUNT(*) FROM biz.quality_events "
+                         "WHERE layer='minute_1_adj'").fetchone()[0] if has_qe else 0)
 
     diff = n_all - n_adj
-    comp = n_nullp + n_nofac
+    comp = n_nullp + n_nofac + n_bad
     print(f"事实层 1min      : {n_all:,} 行")
     print(f"业务层 minute_1_adj: {n_adj:,} 行")
     print(f"差额             : {diff:,} 行")
-    print(f"差额构成         : NULL价占位 {n_nullp:,} + 无因子 {n_nofac:,} = {comp:,} 行"
+    print(f"差额构成         : NULL价占位 {n_nullp:,} + 无因子 {n_nofac:,} + 不可能值(台账) {n_bad:,}"
+          f" = {comp:,} 行"
           f" / {codes} 只标的 / {pairs:,} 个(标的,日期)组合")
     matched = comp == diff
     print(f"对账判定         : {'✓ 完全对平' if matched else f'✗ 未对平,残差 {diff - comp:+,}'}"
@@ -73,7 +79,7 @@ def main(as_json=False):
         print(json.dumps({
             "schema": 1, "ok": matched, "command": "缺口归因",
             "data": {"fact_rows": n_all, "biz_rows": n_adj, "delta": diff,
-                     "null_price": n_nullp, "no_factor": n_nofac,
+                     "null_price": n_nullp, "no_factor": n_nofac, "invalid_value": n_bad,
                      "matched": matched, "elapsed_s": round(time.time() - t0)},
         }, ensure_ascii=False))
     return matched
