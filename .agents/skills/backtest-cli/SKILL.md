@@ -73,6 +73,7 @@ res = run_backtest_pipeline({
     "defer_max": 3, "capital": 100000.0, "converge": 4,
     "start": "20240116", "end": "20260828",
     "params_override": {"stop_touch": "day", "partial_touch": "min"},
+    # ↑ 调参不改文件:键须已在策略 CONFIG["params"] 声明(未知键 → bad_args,防拼错静默失效)
 })
 ```
 

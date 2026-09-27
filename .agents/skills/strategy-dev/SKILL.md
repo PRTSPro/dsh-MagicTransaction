@@ -21,8 +21,11 @@ whenToUse: "当用户说「写个策略/改策略/迭代策略/新策略上机/�
    conclusion=iterate);**Agent 不得代替人 confirm 上线**。
 3. **信号/出场分离**:`signals(ctx)` 只出 0/1 边沿(0→1=buy、1→0=sell);有状态的出场/风控/仓位
    写 `manage(ctx)`(决策原语只登记,统一 merge → 终跑执行)。
-4. **`params_override` 写回 CONFIG 本体**:manage/signals 读的是模块全局 `CONFIG["params"]`,
-   改 `strat.params` 副本无效(踩过)。
+4. **参数规范（2026-09-27 定）：可调点全在 `CONFIG["params"]` 且给默认值，调参走
+   `params_override` 不改文件** —— 覆盖写回 CONFIG 本体（manage/signals 读的就是它；
+   改 `strat.params` 副本无效，踩过）；**未知键 → bad_args**（`loader.apply_params_override`
+   校验，防拼错静默失效）；逻辑体内零散可调字面量禁止（开关/模式选择同规；新增调参点 =
+   先在 params 加默认值——仅"新增"时才动文件）。
 5. **阈值边沿对 ulp 敏感**:数值恰好落在门槛(如 pct_chg=4.00%)时,末位 2e-16 差即翻转信号
    (2026-09-27 实锤:等价数据源重构翻转 1 条边沿)。跨数据源对拍策略时,刀锋差异须留痕。
 6. **策略内禁止逐事件全表操作**:单标的序列用 `ctx.code_bars(code)`(零拷贝切片)、单点取值用
