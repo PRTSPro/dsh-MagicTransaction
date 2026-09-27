@@ -148,8 +148,13 @@ def run_snapshot(*, spec: list[str], start: str, end: str, out: str,
     t0 = time.perf_counter()
     biz = duckdb.connect(BIZ_DUCKDB, read_only=True)
     try:
-        biz.execute("PRAGMA memory_limit='14GB'")
-        biz.execute("PRAGMA threads=8")
+        # 资源纪律（2026-09-27，AGENTS.md 硬约束 8）：温和上限 + 溢写目录；
+        # 遗留快照路径勿再抄历史 14GB 惯例（交互机 32GB 会被顶满）
+        biz.execute("PRAGMA memory_limit='4GB'")
+        biz.execute("PRAGMA threads=4")
+        _tmp = os.path.join(os.path.dirname(out) or ".", "_snapshot_tmp")
+        os.makedirs(_tmp, exist_ok=True)
+        biz.execute(f"PRAGMA temp_directory='{_tmp}'")
         base_rows = _export_base(biz, codes, start, end, out)
         ind_info: dict[str, Any] | None = None
         if fin_sql:
