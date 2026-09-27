@@ -43,13 +43,15 @@ A 股分钟级行情数据库（Parquet 落地 + DuckDB 查询入口）。**现�
 import duckdb
 
 # 业务层：后复权 1min / 派生频率 / 60min / 周K
-con = duckdb.connect(r'F:\A-data\minute_v2.duckdb', read_only=True)
+# 消费查询默认连只读镜像（AGENTS 硬约束1：minute_v2 消费查询默认连镜像）
+# 需最新未镜像数据时用环境变量指回主库；主库仅日更/落地/质检使用
+con = duckdb.connect(r'F:\A-data\mirror\minute_v2.duckdb', read_only=True)
 con.execute("PRAGMA preserve_insertion_order=false")
 con.execute("SELECT * FROM minute_15_adj WHERE ts_code='600519.SH' ORDER BY trade_time").fetchdf()
 con.execute("SELECT * FROM minute_60_adj WHERE ts_code='600519.SH' AND trade_time >= '2026-09-17'").fetchdf()
 ```
 
-- 单只/短窗口查**业务层**（快 2~34 倍）；大时间窗全市场扫描查**事实层** `parquet_v2\1min\`（快 ~10 倍，分区剪枝）
+- 单只/短窗口查**业务层**（快 2~34 倍，默认连 `F:\A-data\mirror\minute_v2.duckdb` 只读镜像；主库仅日更/落地/质检用）；大时间窗全市场扫描查**事实层** `parquet_v2\1min\`（快 ~10 倍，分区剪枝）
 - 指标现算（任意频率/标的/区间，不进库）：`md_tools.exe query-ind --freq 5min --codes 600519.SH --start 20260901 --end 20260918`
 - 大结果集先 `PRAGMA preserve_insertion_order=false` 并设 `memory_limit`
 
@@ -59,7 +61,7 @@ con.execute("SELECT * FROM minute_60_adj WHERE ts_code='600519.SH' AND trade_tim
 
 十步串行：`分钟腾讯日更` → `通道巡检` → 因子（`复权因子落地.py --日期` / 到期降级 `复权因子xdxr.py`）
 → `build-biz --date` → `派生频率落地` → `指数日线腾讯` → `build-ind day/30min` → 财务域四步
-→ **整仓快照**（`backup snapshot` + `backup verify`，**固定在 ⑧ 之后**）→ 质检（`run_all` T1~T8 + `健康检查` + `财务质检`）。
+→ **整仓快照**（`backup snapshot` + `backup verify`，**固定在 ⑧ 之后**）→ 质检（`run_all` T1~T10 + `健康检查` + `财务质检`）。
 
 关键命令（v2 自包含环境 `F:\A-data\.venv\Scripts\python.exe`）：
 
@@ -82,12 +84,12 @@ F:\A-data\scripts\md_tools\target\release\md_tools.exe build-ind --freq 30min --
 %PY% F:\A-data\scripts\v2\落地\公告PDF归档.py             # ⑧d 公告 PDF 归档
 F:\A-data\scripts\md_tools\target\release\md_tools.exe backup snapshot   # ⑨ 整仓快照（light 档 ≈10~20 秒）
 F:\A-data\scripts\md_tools\target\release\md_tools.exe backup verify <stamp>   # ⑨ 紧随核验（不过 → 非零退出码）
-%PY% F:\A-data\scripts\v2\质检\run_all.py                # ⑩a 质检 T1~T8（~3 分钟）
+%PY% F:\A-data\scripts\v2\质检\run_all.py                # ⑩a 质检 T1~T10（~3 分钟）
 %PY% F:\A-data\scripts\v2\质检\健康检查.py                # ⑩b 健康检查（3 秒）
 %PY% F:\A-data\scripts\v2\质检\财务质检.py                # ⑩c 财务链路巡检
 ```
 
-- 质检：`run_all.py`（T1~T8，~3 分钟，T8 缺口归因为全库对账）→ 结果写 `_state\质检\`；`健康检查.py`（3 秒）→ `_state\v2_health.json`；`财务质检.py` → `_state\财务\质检.json`
+- 质检：`run_all.py`（T1~T10，~3 分钟，T8 缺口归因 + T9 口径回归 + T10 统计异常写质量台账）→ 结果写 `_state\质检\`；`健康检查.py`（3 秒）→ `_state\v2_health.json`；`财务质检.py` → `_state\财务\质检.json`
 - 故障自检：`质检\缺口归因.py`（事实层 − 业务层差额是否对平）
 - ⚠️ **重拉已入库日**（腾讯补拉/回溯）后业务层不会自动跟上，修复配方见 `AGENTS.md` 已知陷阱
 
@@ -97,9 +99,9 @@ F:\A-data\scripts\md_tools\target\release\md_tools.exe backup verify <stamp>   #
 |:--|:--|:--|
 | v2 落地 | `scripts\v2\落地\` | 日切片落地 / 分钟腾讯日更 / 分钟备用通道 / 复权因子落地 / 复权因子xdxr / 派生频率落地 / 指数日线腾讯 / 中证调样公告落地 / 中证成分区间重建 / 指数成分月度落地 / 财务数据落地 / 财务免费源日更 / 财务指标工厂 / 财务公告流 / 公告PDF归档 / 回测冻结库落地 / 回测冻结库验证 |
 | v2 元数据 | `scripts\v2\元数据\` | 元数据清洗（v2 口径）/ 同步元数据表 |
-| v2 质检 | `scripts\v2\质检\` | run_all + t1~t8 + 健康检查 / 性能验收 / 缺口归因 / 财务质检 / 通道巡检 |
+| v2 质检 | `scripts\v2\质检\` | run_all + t1~t10 + 健康检查 / 性能验收 / 缺口归因 / 财务质检 / 通道巡检 |
 | Rust 引擎 | `scripts\md_tools\` | `build-biz`（复权入库）/ `build-ind`（指标）/ `query-ind`（现算）/ `archive-month`（月归档）/ `status`（全链路新鲜度聚合）/ `backup`（整仓快照：`snapshot\|list\|prune\|verify`，硬链接去重 + 时间桶保留 + 空间守卫）——全部支持 `--json`（envelope schema=1）+ 退出码 0/1/2/3，契约见 `.agents\docs\CLI接口规范.md` |
-| 应用 | `apps\sim_train\` | 交易模拟训练（CLI+终端控制台+Web 控制台 serve+操作台账 journal/watch+监督器 supervise.py）：逐日/分钟回放、同行情重练、指标形态训练；只读业务库/指标库（⚠ 仅 Python 版 serve 常驻会阻塞 build-biz/build-ind 写入；Rust 版 2026-09-23 起每请求开连接，不互斥）|
+| 应用 | `apps\sim_train\` | 交易模拟训练（CLI+终端控制台+Web 控制台 serve+操作台账 journal/watch+监督器 supervise.py）：逐日/分钟回放、同行情重练、指标形态训练；只读镜像业务库/指标库（默认连 `F:\A-data\mirror\`，env SIM_TRAIN_DB_V2/IND 可覆盖指回主库；⚠ 仅 Python 版 serve 常驻会阻塞 build-biz/build-ind 写入；Rust 版 2026-09-23 起每请求开连接，不互斥）|
 | 应用（策略层） | `apps\strategy\`（独立仓）+ `apps\strategy_rs\` | 策略层：Python 运行器（loader/ctx/runner + manage 两遍管线 + 回测产物 reports + 股票池 universe）+ Rust 撮合引擎/股票池 CLI（binary `strategy`，workspace 第四成员）；策略样例 `apps\strategy\examples\`，产物区 `报告\回测\`；数据源首选 **kline 冻结库直连**（`pl["bars"]="kline"`，快照两件套降为遗留） |
 
 Rust 引擎源码改动后：`%PY% scripts\md_tools\build.py build --release`（增量 6.6 秒 / no-op 0.6 秒）。
@@ -120,7 +122,7 @@ Rust 引擎源码改动后：`%PY% scripts\md_tools\build.py build --release`（
 - **v1 退役（2026-09-22）**：退役前实测五频率每日根数精确一致（241/48/16/8/4）、行数守恒，
   聚合数值与 DuckDB 独立重算及 tushare 外部真值全部一致；3 次整机硬断电期间原子落盘零损坏。
   数据已全量备份至 `E:\A-data_backup\v1_退役_20260922\`（5841 文件 / 3,529,767,283 行 / 抽样哈希 20-20 一致）
-- **v2 质检体系**：T1 结构 / T2 全量对账 / T3 质量抽查 / T4 因子 / T5 业务层 / T6 指标库 / T7 指数库 / T8 缺口归因；
+- **v2 质检体系**：T1 结构 / T2 全量对账 / T3 质量抽查 / T4 因子 / T5 业务层 / T6 指标库 / T7 指数库 / T8 缺口归因 / T9 口径回归 / T10 统计异常；
   差额 546,588 行构成完全对平（NULL 价占位 3,133 + 无因子 543,455，2026-09-21 实测）
 - **指标口径**：ewm 严格对齐 pandas 默认（adjust=False + ignore_na=False）；增量以 900 根预热接力，
   与全量重算差 ≤1e-9（oracle 互验见 `工作区\指标库_20260919\01_指标互验.py`）

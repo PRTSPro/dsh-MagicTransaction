@@ -31,6 +31,11 @@ whenToUse: "当用户说「写个策略/改策略/迭代策略/新策略上机/�
 6. **策略内禁止逐事件全表操作**:单标的序列用 `ctx.code_bars(code)`(零拷贝切片)、单点取值用
    `ctx.field(...)`(段内二分);旧式"每事件 filter/copy 全表"是单轮数百秒级性能事故源。
    资源与性能纪律见 AGENTS.md 硬约束 8。
+7. **消费查询默认连镜像,写路径连主库**:读行情/指标默认连只读镜像
+   `F:\A-data\mirror\minute_v2.duckdb` + `indicators.duckdb`(日更 ⑨b 步 `md_tools mirror --verify`
+   刷新,~20 分钟);需最新数据用 env 指回主库 `STRATEGY_IND_DB`(strategy)/
+   `SIM_TRAIN_DB_V2`/`SIM_TRAIN_DB_IND`(sim_train,覆盖点见 `apps\strategy\sources.py`/`snapshot.py`);
+   **质检/落地/写路径必须连主库**(镜像只读不可写,详 已知陷阱.md「下游库路径配置点」条)。
 
 ## 1. 命令面(loop 研发循环)
 
