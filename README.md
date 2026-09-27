@@ -4,7 +4,8 @@ A 股分钟级行情数据库（Parquet 落地 + DuckDB 查询入口）。**现�
 
 | 层 | 定位 | 内容 | 覆盖 |
 |:--|:--|:--|:--|
-| **v2 活层** | 生产主线 | `parquet_v2\`（月分区事实层）+ `minute_v2.duckdb`（后复权/派生）+ `indicators.duckdb` + `financial.duckdb` + `index.duckdb`（指数日线） | 至最新交易日 |
+| **v2 活层** | 生产主线 | `parquet_v2\`（月分区事实层）+ `minute_v2.duckdb`（后复权/派生）+ `indicators.duckdb` + `financial.duckdb` + `index.duckdb`（指数日线）+ `pools.duckdb`（股票池）| 至最新交易日 |
+| **回测冻结层** | 静态冻结（不参与日更） | `backtest_kline.duckdb`（前复权 5/15/30/60min + 日线）| 锚定 2026-09-24 |
 
 > 🗄️ **v1 冻结层已于 2026-09-22 退役删除**（`parquet\1min\` 62.3 GB / 5841 文件 / 3,529,767,283 行、
 > `minute.duckdb`、`scripts\{拉取,聚合,校验,监控}\`、建设期进度汇报与拉取状态；5/15/30/60min 派生目录 9/19 已删）。
@@ -15,17 +16,18 @@ A 股分钟级行情数据库（Parquet 落地 + DuckDB 查询入口）。**现�
 
 ## 1. 数据资产
 
-### v2 活层（唯一现存数据层）
+### v2 活层（现行生产层）
 
-| 库 / 目录 | 内容 | 规模（2026-09-25 实测） |
+| 库 / 目录 | 内容 | 规模（2026-09-27 实测） |
 |:--|:--|:--|
 | `parquet_v2\1min\` | 事实层原始 1min：历史月 `data.parquet` + 当月日切片 | 3,537,458,835 行，至 9/24 |
 | `parquet_v2\adj_factor\` | 复权因子年文件 | 15,465,112 行，至 20260924 |
-| `minute_v2.duckdb` | `minute_1_adj`（后复权）＋ `minute_5/15/30_adj`、`day_adj` 物化表；视图 `minute_60_adj`（60min）、`week_adj`（周K）、`raw_1min`、`raw_adj_factor`；`import_log` 记账；`stock_universe` / `factor_gap` 元数据表 | 库文件 162.5 GB（2026-09-26 实测），数据至 9/24 |
-| `indicators.duckdb` | `ind_day` / `ind_30min`（15/5/1min 按需）＋ `ind_log`；指标 MACD(12,26,9)/KDJ(9,3,3)/RSI(6,12,24)/ATR(14) | 19.3 GB（2026-09-26 实测），数据至 9/24 |
-| `financial.duckdb` | `tsh_*` tushare 九表冻结基线（~311 万行，止 2026-09-19）；`src_gpcw` 通达信期文件 120 期原始层；`dic_gpcw_item` 字典；`v_gpcw_core` 核心视图；`ind_calc` 39 个自产指标；`ann_*` 公告事件；`ann_pdf_files` PDF 索引 | 1.6 GB |
-| `pools.duckdb` | 股票池独立区块：`pools`（池元数据 kind=static/rule + provenance）/ `pool_members`（**区间制成员** valid_from~valid_to）/ `pool_log`（变更留痕）/ 视图 `v_pool_now`；由 `strategy pool` CLI 管理（init/import/create/refresh/add/rm/resolve），策略 `CONFIG.universe = ["pool:<名>"]` 一行引用 | 2026-09-24 新增 |
+| `minute_v2.duckdb` | `minute_1_adj`（后复权）＋ `minute_5/15/30_adj`、`day_adj` 物化表；视图 `minute_60_adj`（60min）、`week_adj`（周K）、`raw_1min`、`raw_adj_factor`；`import_log` 记账；`stock_universe` / `factor_gap` 元数据表 | 库文件 162.5 GB，数据至 9/24 |
+| `indicators.duckdb` | `ind_day` / `ind_30min`（15/5/1min 按需）＋ `ind_log`；指标 MACD(12,26,9)/KDJ(9,3,3)/RSI(6,12,24)/ATR(14) | 19.3 GB，数据至 9/24 |
+| `financial.duckdb` | `tsh_*` tushare 九表冻结基线（~311 万行，止 2026-09-19）；`src_gpcw` 通达信期文件 120 期原始层；`dic_gpcw_item` 字典；`v_gpcw_core` 核心视图；`ind_calc` 39 个自产指标；`ann_*` 公告事件；`ann_pdf_files` PDF 索引 | 2.0 GB |
+| `pools.duckdb` | 股票池独立区块：`pools`（池元数据 kind=static/rule + provenance）/ `pool_members`（**区间制成员** valid_from~valid_to）/ `pool_log`（变更留痕）/ 视图 `v_pool_now`；由 `strategy pool` CLI 管理（12 子命令），策略 `CONFIG.universe = ["pool:<名>"]` 一行引用；在役 34 池（含真时点 `all_listed`/`mainboard`/`csi800_mainboard` 与预增池 `np_growth2_mainboard`/`np_growth2v2_mainboard`） | 7.9 MB；2026-09-24 新增 |
 | `index.duckdb` + `parquet_v2\index_day\` | **指数日线库**（2026-09-25 新增）：19 只宽基+中证行业（上证指数 1990-12-19 起）；`idx_day` + `index_universe` + `import_log`；视图 `raw_index_day`、`week_idx` 周K；腾讯 fqkline 免费源，独立库不与 minute_v2 互斥 | 97,114 行，至 9/24 |
+| `backtest_kline.duckdb` | **回测冻结 K 线库**（2026-09-27 新增，静态不参与日更）：`day_qfq`（2009 起供预热）/ `min5/15/30/60_qfq`（2016 起）+ `qfq_factor` + `stock_universe` + `meta`；口径 `qfq = 后复权 ÷ f_end`（每码全年份因子末值），vol/amount 不缩放；再锚定 = 换 f_end 每码常数乘 | 34.6 GB（日线 1,467 万行 / 5min 5.35 亿行）；锚定 2026-09-24 |
 | `报告\回测\` | 回测产物区：`<策略名>\<运行时刻>_<区间>_<模式>\` 每轮 9 件套（metrics/run/report/trades/equity/benchmark/performance.png/decisions/state），检索 `python -m strategy runs list [策略名] [--json]`；规范正本 `.agents\docs\回测产物规范.md`；不入 git | 2026-09-24 新增 |
 | `ann_pdf\` | 公告原文 PDF 滚动归档（按季清理文件，索引永久） | — |
 
@@ -55,7 +57,8 @@ con.execute("SELECT * FROM minute_60_adj WHERE ts_code='600519.SH' AND trade_tim
 > 完整顺序与参数见 `.agents\docs\高频任务配方.md`。**自动化尚未挂计划任务，当前人工按序执行。**
 
 九步串行：`分钟腾讯日更` → `通道巡检` → 因子（`复权因子落地.py --日期` / 到期降级 `复权因子xdxr.py`）
-→ `build-biz --date` → `派生频率落地` → `build-ind day/30min` → 财务域四步 → `指数日线` → `财务质检`。
+→ `build-biz --date` → `派生频率落地` → `指数日线腾讯` → `build-ind day/30min` → 财务域四步
+→ 质检（`run_all` T1~T8 + `健康检查` + `财务质检`）。
 
 关键命令（v2 自包含环境 `F:\A-data\.venv\Scripts\python.exe`）：
 
@@ -69,15 +72,19 @@ F:\A-data\scripts\md_tools\target\release\md_tools.exe build-biz --date 20260918
 F:\A-data\scripts\md_tools\target\release\md_tools.exe build-biz --date 20260918 --force   # 重拉已入库日的重导
 %PY% F:\A-data\scripts\v2\落地\派生频率落地.py            # ⑤ 派生频率对账补齐（幂等）
 F:\A-data\scripts\md_tools\target\release\md_tools.exe archive-month --ym 202609   # ⑤b 月归档（次月首个交易日执行，2026-10-08 归档 202609）
-F:\A-data\scripts\md_tools\target\release\md_tools.exe build-ind --freq day --date 20260918    # ⑥ 指标
+%PY% F:\A-data\scripts\v2\落地\指数日线腾讯.py            # ⑥ 指数日线（独立 index.duckdb，缺日自动回补）
+F:\A-data\scripts\md_tools\target\release\md_tools.exe build-ind --freq day --date 20260918    # ⑦ 指标
 F:\A-data\scripts\md_tools\target\release\md_tools.exe build-ind --freq 30min --date 20260918
-%PY% F:\A-data\scripts\v2\落地\财务免费源日更.py          # ⑦a 财务免费源（gpcw）
-%PY% F:\A-data\scripts\v2\落地\财务指标工厂.py            # ⑦b 自产指标
-%PY% F:\A-data\scripts\v2\落地\财务公告流.py              # ⑦c 公告事件
-%PY% F:\A-data\scripts\v2\质检\财务质检.py                # ⑧ 财务质检
+%PY% F:\A-data\scripts\v2\落地\财务免费源日更.py          # ⑧a 财务免费源（gpcw）
+%PY% F:\A-data\scripts\v2\落地\财务指标工厂.py            # ⑧b 自产指标
+%PY% F:\A-data\scripts\v2\落地\财务公告流.py              # ⑧c 公告事件
+%PY% F:\A-data\scripts\v2\落地\公告PDF归档.py             # ⑧d 公告 PDF 归档
+%PY% F:\A-data\scripts\v2\质检\run_all.py                # ⑨a 质检 T1~T8（~3 分钟）
+%PY% F:\A-data\scripts\v2\质检\健康检查.py                # ⑨b 健康检查（3 秒）
+%PY% F:\A-data\scripts\v2\质检\财务质检.py                # ⑨c 财务链路巡检
 ```
 
-- 质检：`run_all.py`（T1~T8，~3 分钟，T8 缺口归因为全库对账）→ 结果写 `_state\质检\`；`健康检查.py`（3 秒）→ `_state\v2_health.json`
+- 质检：`run_all.py`（T1~T8，~3 分钟，T8 缺口归因为全库对账）→ 结果写 `_state\质检\`；`健康检查.py`（3 秒）→ `_state\v2_health.json`；`财务质检.py` → `_state\财务\质检.json`
 - 故障自检：`质检\缺口归因.py`（事实层 − 业务层差额是否对平）
 - ⚠️ **重拉已入库日**（腾讯补拉/回溯）后业务层不会自动跟上，修复配方见 `AGENTS.md` 已知陷阱
 
@@ -85,14 +92,14 @@ F:\A-data\scripts\md_tools\target\release\md_tools.exe build-ind --freq 30min --
 
 | 层 | 目录 | 说明 |
 |:--|:--|:--|
-| v2 落地 | `scripts\v2\落地\` | 日切片落地 / 分钟腾讯日更 / 复权因子落地 / 复权因子xdxr / 派生频率落地 / 财务数据落地 / 财务免费源日更 / 财务指标工厂 / 财务公告流 / 公告PDF归档 / 分钟备用通道 |
+| v2 落地 | `scripts\v2\落地\` | 日切片落地 / 分钟腾讯日更 / 分钟备用通道 / 复权因子落地 / 复权因子xdxr / 派生频率落地 / 指数日线腾讯 / 中证调样公告落地 / 中证成分区间重建 / 指数成分月度落地 / 财务数据落地 / 财务免费源日更 / 财务指标工厂 / 财务公告流 / 公告PDF归档 / 回测冻结库落地 / 回测冻结库验证 |
 | v2 元数据 | `scripts\v2\元数据\` | 元数据清洗（v2 口径）/ 同步元数据表 |
-| v2 质检 | `scripts\v2\质检\` | run_all + t1~t6 + 健康检查 / 性能验收 / 缺口归因 / 财务质检 / 通道巡检 |
+| v2 质检 | `scripts\v2\质检\` | run_all + t1~t8 + 健康检查 / 性能验收 / 缺口归因 / 财务质检 / 通道巡检 |
 | Rust 引擎 | `scripts\md_tools\` | `build-biz`（复权入库）/ `build-ind`（指标）/ `query-ind`（现算）/ `archive-month`（月归档）/ `status`（全链路新鲜度聚合）——全部支持 `--json`（envelope schema=1）+ 退出码 0/1/2/3，契约见 `.agents\docs\CLI接口规范.md` |
 | 应用 | `apps\sim_train\` | 交易模拟训练（CLI+终端控制台+Web 控制台 serve+操作台账 journal/watch+监督器 supervise.py）：逐日/分钟回放、同行情重练、指标形态训练；只读业务库/指标库（⚠ 仅 Python 版 serve 常驻会阻塞 build-biz/build-ind 写入；Rust 版 2026-09-23 起每请求开连接，不互斥）|
-| 应用（策略层） | `apps\strategy\`（独立仓）+ `apps\strategy_rs\` | 策略层：Python 运行器（loader/ctx/runner + manage 两遍管线 + 回测产物 reports + 股票池 universe）+ Rust 撮合引擎/股票池 CLI（binary `strategy`，workspace 第四成员）；策略样例 `apps\strategy\examples\`，产物区 `报告\回测\` |
+| 应用（策略层） | `apps\strategy\`（独立仓）+ `apps\strategy_rs\` | 策略层：Python 运行器（loader/ctx/runner + manage 两遍管线 + 回测产物 reports + 股票池 universe）+ Rust 撮合引擎/股票池 CLI（binary `strategy`，workspace 第四成员）；策略样例 `apps\strategy\examples\`，产物区 `报告\回测\`；数据源首选 **kline 冻结库直连**（`pl["bars"]="kline"`，快照两件套降为遗留） |
 
-Rust 引擎源码改动后：`%PY% scripts\md_tools\build.py build --release`（增量 ~11 秒）。
+Rust 引擎源码改动后：`%PY% scripts\md_tools\build.py build --release`（增量 6.6 秒 / no-op 0.6 秒）。
 
 ## 5. 已知坑（务必阅读）
 
@@ -103,14 +110,14 @@ Rust 引擎源码改动后：`%PY% scripts\md_tools\build.py build --release`（
 4. **重拉已入库日不会被 build-biz 重导**（`import_log` 幂等跳过）→ 修复配方
    `build-biz --date YYYYMMDD --force`（详见 AGENTS.md 已知陷阱）。
 5. **腾讯分钟源**：深度 800 根（≈3.3 交易日）；`vol` 手×100=股；无 amount（`vol×close` 估算）；不覆盖北交所。
-%d. **serve 常驻只读连接会阻塞写入方（仅 Python 版）**：Python 版控制台常驻持有 minute_v2.duckdb / indicators.duckdb 的只读连接，`build-biz`/`build-ind` 写入窗口内会被挡住（2026-09-22 踩过）；**Rust 版 serve（现行 /mtw）已改为每请求开连接，不互斥**，无需为日更停控制台。
+6. **serve 常驻只读连接会阻塞写入方（仅 Python 版）**：Python 版控制台常驻持有 minute_v2.duckdb / indicators.duckdb 的只读连接，`build-biz`/`build-ind` 写入窗口内会被挡住（2026-09-22 踩过）；**Rust 版 serve（现行 /mtw）已改为每请求开连接，不互斥**，无需为日更停控制台。
 
 ## 6. 数据质量与验证记录
 
 - **v1 退役（2026-09-22）**：退役前实测五频率每日根数精确一致（241/48/16/8/4）、行数守恒，
   聚合数值与 DuckDB 独立重算及 tushare 外部真值全部一致；3 次整机硬断电期间原子落盘零损坏。
   数据已全量备份至 `E:\A-data_backup\v1_退役_20260922\`（5841 文件 / 3,529,767,283 行 / 抽样哈希 20-20 一致）
-- **v2 质检体系**：T1 结构 / T2 全量对账 / T3 质量抽查 / T4 因子 / T5 业务层 / T6 指标库 / T7 指数库；
+- **v2 质检体系**：T1 结构 / T2 全量对账 / T3 质量抽查 / T4 因子 / T5 业务层 / T6 指标库 / T7 指数库 / T8 缺口归因；
   差额 546,588 行构成完全对平（NULL 价占位 3,133 + 无因子 543,455，2026-09-21 实测）
 - **指标口径**：ewm 严格对齐 pandas 默认（adjust=False + ignore_na=False）；增量以 900 根预热接力，
   与全量重算差 ≤1e-9（oracle 互验见 `工作区\指标库_20260919\01_指标互验.py`）

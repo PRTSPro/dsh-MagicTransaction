@@ -22,10 +22,11 @@ whenToUse: "当用户说「建股票池/刷新池/查池/池里有哪些票/中�
    撞上日更写入窗口必报 rejected——等窗口过再跑。纯读子命令(list/show/resolve/log)只读短连接,
    不产生互斥;连接已 `harden()`(禁扩展 autoload,icu 联网挂死同款防呆)。
 3. **静态池 pit=0 无时点**(回测全程可用、成分前视偏差知情使用);**pit=1 才时点正确**。
-   但 pit 标志按"规则 SQL 是否返回区间列"**机制判定**,不保证语义——`csi800_mainboard` 标
-   时点正确、实为静态成分(2026-09-26 实测 2022/2026 双时点均 578,反例见 已知问题与陷阱.md)。
-   判池真伪:看 `pool list` 的 kind/pit → 用 `resolve --at` 双时点对拍实测 → `show` 看规则 SQL
-   的区间来源。
+   但 pit 标志按"规则 SQL 是否返回区间列"**机制判定**,不保证语义——历史上 `csi800_mainboard`
+   曾标时点正确而实为静态成分(区间继承静态池);2026-09-26 起已按 csindex 公告链重建为**真时点**
+   (区间表 `index_cons_history`,floor=2022-01,区间随调样真变化)。判池真伪仍须三步实测:
+   看 `pool list` 的 kind/pit → 用 `resolve --at` 双时点对拍 → `show` 看规则 SQL 的区间来源
+   (继承静态池 = 失真;细节见 已知问题与陷阱.md §1)。
 4. **规则 SQL 契约**:单条 SELECT(可含 `--` 注释),首列须名 `ts_code`,列形 1 列(全区间常量)
    或 3 列 `ts_code, valid_from, valid_to`(真实区间);引用业务库表加 `biz.` 前缀;
    返回 0 行拒绝覆盖(空池保护)。池名仅 ascii 字母数字与 `_ -`(≤64 字符)。
@@ -72,21 +73,29 @@ strategy.exe pool resolve mypool --from 20220101 --to 20260828
 python -m strategy snapshot --pool pool:mypool --start 20220101 --end 20260828 --out base.parquet
 ```
 
-## 3. pools.duckdb 现状(2026-09-26 实测,以 `pool list` 实时为准)
+## 3. pools.duckdb 现状(2026-09-27 实测,以 `pool list` 实时为准)
 
-32 个池 = **3 个真时点规则池**(`all_listed` 在市底池 5841 只含退市、`mainboard` 主板 3425 只,
-区间来自业务库 stock_universe 的 list/delist;**`csi800_mainboard` 2026-09-26 起真时点**——
-csindex 调样公告链免费重建,区间表 index_cons_history,官方锚点 cons.xls,覆盖起点
-floor=2022-01-01(2022~2026 命中率均 ≥0.996,回测主区间全覆盖),
-早于 floor 的 resolve 返回空,见 已知问题与陷阱.md §1)+ **29 个静态迁移池**
-(CHESHI provenance:csi*_real/csi300_manual/liquid_top500~2000/fyp_* 16 个/research_250·800/
-market_all/live_800/etf_rotation_21,asof 2026-07-13~09-24 无时点)。
+34 个池 = **5 个规则池** + **29 个静态迁移池**。
+规则池:① `all_listed` 在市底池 5,841 只含退市、② `mainboard` 主板 3,425 只(区间继承
+all_listed→业务库 stock_universe 的 list/delist)、③ **`csi800_mainboard` 2026-09-26 起真时点**
+(csindex 调样公告链免费重建,区间表 `index_cons_history`,官方锚点 cons.xls,覆盖起点
+floor=2022-01-01,2022~2026 命中率均 ≥0.996,回测主区间全覆盖;早于 floor 的 resolve 返回空,
+见 已知问题与陷阱.md §1)、④ `np_growth2_mainboard` 预增池 v1(连续两期双增;侧表
+`np_growth2_intervals`,4,234 条,floor 2022-01)、⑤ `np_growth2v2_mainboard` 预增池 v2
+(两段式预告前置;侧表 `np_growth2v2_intervals`,4,264 条,floor 2022-01;十年 +227.4%/夏普 0.60;
+两池并存,存档 `元数据\预增池_*_20260926\`)。
+静态迁移池 29 个(CHESHI provenance:csi*_real/csi300_manual/liquid_top500~2000/fyp_* 16 个/
+research_250·800/market_all/live_800/etf_rotation_21,asof 2026-07-13~09-24 无时点)。
 
 注意口径:`list`/`show` 的成员数 = 全历史区间数(含已退市与调样往复);`resolve --at 今日`
-才是当前在池数(all_listed 5841 vs 5551)。
+才是当前在池数(all_listed 区间行 5,841 vs 20260924 单时点 5,563;mainboard 3,425 vs 3,195)。
+⚠️ `csi800_mainboard` 在锚点日(cons.xls 快照日,今为 2026-09-24)**之后**有断崖,单时点消费
+会少计(605→345)——回测用的区间重叠并集不受影响,详见 已知问题与陷阱.md §9(待修)。
 
-**csi800_mainboard 新鲜度**:每年 6/12 中证调样后,重跑 `scripts/v2/落地/中证调样公告落地.py`
-→ `中证成分区间重建.py`(校准报告含逐年命中率)→ `strategy pool refresh csi800_mainboard`。
+**规则池刷新节奏**:`csi800_mainboard` 每年 6/12 中证调样后,重跑 `scripts/v2/落地/中证调样公告落地.py`
+→ `中证成分区间重建.py`(校准报告含逐年命中率)→ `strategy pool refresh csi800_mainboard`;
+预增池在财报季(4/8/10 月披露后)按 `元数据\预增池_*_20260926\README_启用与刷新.md` 重跑存档脚本
+→ `pool refresh`。带区间的池一律**侧表模式**,别用 import/read_csv(见 已知问题与陷阱.md §8)。
 
 ## 4. 何时读哪个 reference
 

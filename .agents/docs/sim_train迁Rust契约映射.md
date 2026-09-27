@@ -11,7 +11,7 @@
 |:--|:--|:--|:--|
 | 批次 1（只读，零写盘） | 读会话 + 读库 | list / status / report / curve / journal + console 的 st·bars·k·cv·rep | 冻结 fixture 字节级互验 + 四环全绿 |
 | 批次 2（写入） | rev+CAS+文件锁 | new / next / buy / sell / finish / replay / rm | 追加冲突用例（--if-rev → conflict）互验 |
-| 批次 3（长驻/交互） | 阻塞等待/交互 | watch / tui | watch --once JSON 时序互验；serve 另议 |
+| 批次 3（长驻/交互） | 阻塞等待/交互 | watch / tui / serve | ✅ watch --once JSON 时序互验；tui 已落地；**serve 已迁并转正（2026-09-23）** |
 
 ## 1. 契约总闸（两侧必须逐字节一致）
 
@@ -46,7 +46,7 @@
 
 tui（人读界面）/ serve（常驻服务）/ ind（交互答题）—— 机器接口请用其他子命令。
 
-## 2. CLI 命令全清单（16 个 cmd_*，emit data 顶层字段为实读）
+## 2. CLI 命令全清单（16 个 cmd_*，emit data 顶层字段为实读；Rust 侧已实现 15 个，`ind` 未迁）
 
 | 命令 | data 顶层 | 读写 | 批次 | 备注 |
 |:--|:--|:--|--:|:--|
@@ -128,12 +128,18 @@ console.rs；三端（CLI/控制台/TUI）共用同一 Session 方法面。
 3) cargo test --release 字节互验      4) 四环全绿 + 人读视图肉眼过一遍（可读性约定 3）
 5) 下一个命令
 
-## 8. 开放问题（待拍板）
+## 8. 开放问题（本节 2026-09-27 核：四项均已闭环/落地）
 
-- [ ] serve（Web 控制台）迁不迁？建议：长期留 Python 或最后一批（HTTP+令牌+watch 推送链路重）
-- [ ] journal.jsonl 双语言并发追加：文件锁格式与 seq 单调性如何跨语言互斥？（批次 2 前定）
-- [ ] fixture 冻结副本放 git 吗？与「会话数据不入 git」约定的豁免边界（建议：仅 fixtures 子目录豁免）
-- [ ] watch --follow NDJSON 流的时序互验方式（快照 diff 还是事件序列比对）
+| 问题 | 现状 |
+|:--|:--|
+| serve（Web 控制台）迁不迁？ | ✅ 已迁并转正（2026-09-23 波3 三项验收，见文末 serve 节；27 例 HTTP golden 全绿） |
+| journal.jsonl 双语言并发追加的锁与 seq 单调性 | ✅ 已落地：跨进程文件锁按 Python `msvcrt.locking` 同源实现（`locking.rs`，`data/locks/<name>.lock` 1 字节区间锁），seq 单点分配；写侧契约测试 `write_contract.rs` |
+| fixture 冻结副本放 git 吗？ | ✅ 是：`apps/sim_train_rs/tests/fixtures/` 随仓 track（仅该子目录豁免"会话数据不入 git"） |
+| watch --follow NDJSON 流式时序互验方式 | ◐ 实现已落地（`--follow` 一行一条，只追加）；**流式时序无 golden 回归**（`--once` 有契约测试与 HTTP golden 覆盖）——留作后续按需补 |
+
+> 迁移总状态（2026-09-23 起）：Rust 侧接管 **15 个命令**（list/journal/status/report/curve/rm/new/
+> next/buy/sell/finish/replay/watch/tui/serve），Python 版保留为回退实现；**唯一未迁命令 = `ind`**
+> （交互答题，仍在 Python 侧，`--json` 在用法层已拒）。
 ## serve（HTTP 层）—— 波1 / 波2 / 波3 全部完成，2026-09-23 转正
 
 契约源：`apps/sim_train/web.py`（Python 实现，oracle）+ `auth.py`（令牌/掩码/失败延迟）。

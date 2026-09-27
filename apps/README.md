@@ -1,16 +1,21 @@
 # apps — 应用层
 
-与 `scripts\`（数据管道/运维）不同，本目录放**交互式应用与训练工具**。
+与 `scripts\`（数据管道/运维）不同，本目录放**交互式应用与策略层**。
 
 | 应用 | 说明 |
 |:--|:--|
-| `sim_train\` | 交易模拟训练（CLI + Python 库）：逐根/逐日回放、下单、结算、同行情重练、指标形态训练、尝试对比报表、**本地 Web 控制台（serve）+ 操作台账**；交易约束（停牌/涨跌停封板不可成交，可 `--ignore-*` 关闭） |
+| `sim_train\` | 交易模拟训练（Python：CLI + Python 库）：逐根/逐日回放、下单、结算、同行情重练、指标形态训练、尝试对比报表、**本地 Web 控制台（serve）+ 操作台账**；交易约束（停牌/涨跌停封板不可成交，可 `--ignore-*` 关闭）。⚠️ 2026-09-23 起为独立本地仓（主仓 ignore、永不推送）；Rust 版转正后保留为**回退实现** |
+| `sim_train_rs\` | sim_train 的 Rust 侧（workspace 成员）：接管 `serve` / `watch` / `tui` 等 **15 命令**（仅 `ind` 未迁）；二进制 `F:\A-data\scripts\md_tools\target\release\sim_train.exe`；跨语言契约互验 25 项测试 + 27 例 HTTP golden；`/mtw` 控制台走它 |
+| `strategy\` | **策略层 Python 运行器**（独立本地仓、永不推送）：loader/ctx/runner + manage 两遍管线 + 回测产物 `reports` + 股票池 universe + 快照/研究统计；数据源首选 `bars="kline"`（直连回测冻结库）；策略文件在 `examples\` |
+| `strategy_rs\` | 策略层 Rust 侧（workspace 成员）：撮合引擎 binary `strategy`（含 `backtest` / `runs list`）+ 股票池 CLI `strategy pool`（12 子命令） |
 
 ## 约定
 
-1. **只读生产库**：应用一律 `duckdb.connect(..., read_only=True)` 读 `minute_v2.duckdb` / `indicators.duckdb`，不写、不锁
+1. **只读生产库**：应用一律 `duckdb.connect(..., read_only=True)` 读 `minute_v2.duckdb` / `indicators.duckdb` 等，不写、不锁
+   （唯一例外与互斥语义见 AGENTS.md 硬约束 4：常驻只读连接会挡写入方；Rust 版 serve 每请求开连接，不互斥）
 2. **用户数据与本目录分离**：应用运行产生的会话/训练记录放各自 `data\` 子目录（已 gitignore），不入库
 3. **技术栈例外说明**（2026-09-21 用户决策）：AGENTS 约定"Python 只做拉取/测试/临时"，
    交互式训练应用属新类别，采用 Python（CLI + 库）；**重计算仍走 DuckDB SQL**，
-   不固化批量计算逻辑
+   不固化批量计算逻辑；策略层与 sim_train 的长期实现均已/正在迁 Rust（`*_rs`）
 4. 运行环境：`F:\A-data\.venv\Scripts\python.exe`（含 duckdb）
+5. **Git 边界**：`sim_train\` 与 `strategy\` 为独立本地仓，主仓 ignore、**永不推送**；`sim_train_rs\` / `strategy_rs\` 随主仓入远端

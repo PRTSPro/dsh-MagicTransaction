@@ -39,7 +39,7 @@ whenToUse: "当用户说「跑回测/回测一下/复现上次 run/重放对拍/
 | `run_backtest_pipeline(pl)`(python,**apps 下**执行) | 全管线:数据源 → 信号 → manage 两遍收敛 → 引擎撮合 → 9 件套产物 |
 | `python -m strategy snapshot` | 快照两件套(遗留;fin-sql 财务衍生列仍走此路) |
 | `strategy.exe backtest` | 单次撮合(重放对拍/参数实验;decisions 由管线产出) |
-| `strategy.exe runs list [策略名]` | 产物区检索 |
+| `python -m strategy runs list [策略名]`（apps 下执行） | 产物区检索（Rust 二进制无此子命令） |
 | `python -m strategy study events\|trades` | 研究统计(事件研究 / 成交配对) |
 
 - 退出码同契约:BadArgs→2 / 业务拒绝→1 / 兜底→3;`--json` envelope schema=1。

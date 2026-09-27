@@ -10,7 +10,7 @@
 > 数据与脚本概览 → 同级 `README.md`（人读版）。
 > 可复用技能库 → `.agents\skills\<名字>\SKILL.md`（DSH 项目级技能根，**热加载**，改完即生效；
 > **统一结构 2026-09-26 起**：SKILL.md=铁律+任务路由（≤100 行），细节在各自 `references\` 按需读）：
-> `data-cli`（数据层：日更九步/五子命令/status 判读/查询与质检）、`strategy-dev`（策略文件：建/改/迭代、loop 研发循环、信号模式与契约）、`backtest-cli`（回测规范：数据源 kline/快照、五件套、产物与复现、研究统计）、`pool-cli`（股票池：pool 十二子命令/区间制时点语义/pit 真伪判定/已知问题）、`free-source-data`（免费数据源：源地图路由/四源接入配方/方法论与资产索引）、`mtw`（交易模拟器控制台，输入 `/mtw`；仓库副本 `apps/sim_train/mtw.skill.md`，改完两边同步）。
+> `data-cli`（数据层：日更九步/五子命令/status 判读/查询与质检）、`strategy-dev`（策略文件：建/改/迭代、loop 研发循环、信号模式与契约）、`backtest-cli`（回测规范：数据源 kline/快照、五件套、产物与复现、研究统计）、`pool-cli`（股票池：pool 十二子命令/区间制时点语义/pit 真伪判定/已知问题）、`free-source-data`（免费数据源：源地图路由/四源接入配方/方法论与资产索引）、`doc-sync`（文档同步：事实基线探针/过期十三类处置/核验与提交）、`mtw`（交易模拟器控制台，输入 `/mtw`；仓库副本 `apps/sim_train/mtw.skill.md`，改完两边同步）。
 
 
 ## 索引（详情按需读）
@@ -26,17 +26,21 @@
 | 工作区目录 / 命名 / 存放边界细则 | .agents/docs/文件与工作区约定.md |
 | sim_train 迁移进度 / 契约映射（Python→Rust） | .agents/docs/sim_train迁Rust契约映射.md |
 | 回测产物规范（策略层，参照 CHESHI 规则） | .agents/docs/回测产物规范.md |
-| 技能库（`/mtw` 控制台、免费数据源手册） | .agents/skills/<名字>/SKILL.md |
+| 技能库（按域：数据 / 策略文件 / 回测 / 股票池 / 数据源 / 文档同步 / `/mtw`） | .agents/skills/<名字>/SKILL.md |
 
 ## 定位
 
-A 股分钟级行情库：**后复权 1min（35.3 亿行 × 4304 交易日）、5/15/30min 物化
+A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4308 交易日，2026-09-27 实测）、5/15/30min 物化
 + 60min/周K 视图**，活水至最新交易日；Parquet 落地 + DuckDB 视图入口。
 配套**指数日线库** `index.duckdb`（2026-09-25 新增：19 只宽基+中证行业，上证指数 1990-12-19 起，
 独立库不与 minute_v2 互斥，腾讯免费源日更）。
 配套**回测冻结 K 线库** `backtest_kline.duckdb`（2026-09-27 新增：2016~2026 前复权
 5/15/30/60min + 日线 2009 起供预热；独立静态、不参与日更，直接用于回测；建库/验证正本
 `scripts\v2\落地\回测冻结库{落地,验证}.py`，消费侧 `apps\strategy\sources.py` 的 `bars="kline"`）。
+配套**股票池库** `pools.duckdb`（2026-09-24 新增：区间制成员 + pit 语义，`strategy pool` CLI 12 子命令；
+策略 `CONFIG.universe=["pool:<名>"]` 一行引用；在役 34 池——真时点规则池 all_listed/mainboard/
+csi800_mainboard + 预增池 np_growth2_mainboard·np_growth2v2_mainboard，另有 29 个 CHESHI 静态迁移池
+（无时点、成分前视知情使用）；池语义与陷阱见 pool-cli 技能）。
 本目录（`F:\A-data`）自包含：数据/脚本/元数据/文档。
 
 > **v1 冻结层已于 2026-09-22 退役删除**（`parquet\1min` 62.3 GB / 5841 文件 / 3,529,767,283 行、
