@@ -119,6 +119,28 @@ def main():
     elif ok_s != n_s:
         fails.append(f"复权抽样不匹配 {n_s - ok_s} 行")
 
+    # --- 2b 不可能值护栏(2026-09-27):价<=0 或 vol<0 不得存在于业务层 ---
+    # 事故背景:事实层 101 行 low=0 + 6 行 vol<0 曾被 build-biz 原样透传,污染 day_adj/ind_day
+    # (600355.SH 2026-04-27 rsi_6 跳 0.30)。修复后 build-biz 过滤,此处全量兜底;计数查询实测秒级。
+    guard = con.execute("""
+        SELECT
+          (SELECT COUNT(*) FROM biz.minute_1_adj
+            WHERE open<=0 OR high<=0 OR low<=0 OR close<=0 OR vol<0) AS m1,
+          (SELECT COUNT(*) FROM biz.day_adj
+            WHERE open<=0 OR high<=0 OR low<=0 OR close<=0 OR vol<0) AS d1,
+          (SELECT COUNT(*) FROM biz.minute_5_adj
+            WHERE open<=0 OR high<=0 OR low<=0 OR close<=0 OR vol<0) AS m5,
+          (SELECT COUNT(*) FROM biz.minute_15_adj
+            WHERE open<=0 OR high<=0 OR low<=0 OR close<=0 OR vol<0) AS m15,
+          (SELECT COUNT(*) FROM biz.minute_30_adj
+            WHERE open<=0 OR high<=0 OR low<=0 OR close<=0 OR vol<0) AS m30""").fetchone()
+    out(f"  不可能值护栏(价<=0/vol<0): 1min={guard[0]} 日K={guard[1]} "
+        f"5min={guard[2]} 15min={guard[3]} 30min={guard[4]}")
+    names = ["minute_1_adj", "day_adj", "minute_5_adj", "minute_15_adj", "minute_30_adj"]
+    for tab, n in zip(names, guard):
+        if n:
+            fails.append(f"{tab} 存在不可能值 {n} 行(价<=0/vol<0)")
+
     # --- 3 派生频率(5/15/30min/日K):滞后检查 + 最近共同日重算往返 ---
     for freq, tab in DERIVED:
         dmax = con.execute(

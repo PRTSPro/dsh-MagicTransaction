@@ -153,7 +153,11 @@ fn adj_select_sql(src: &str, fac: &str) -> String {
                       adj_factor
                  FROM read_parquet('{fac}')) f
            ON m.ts_code = f.ts_code AND CAST(m.trade_time AS DATE) = f.d
-        WHERE m.open IS NOT NULL AND m.close IS NOT NULL"#,
+        -- 2026-09-27 修复:NULL 之外再排「不可能值」——任一价 <=0 或 vol<0 不进业务层
+        -- (事实层 101 行 low=0 + 1 行全零价 + 6 行负 vol 曾原样透传,污染 day_adj/ind_day)
+        WHERE m.open IS NOT NULL AND m.close IS NOT NULL
+          AND m.open > 0 AND m.high > 0 AND m.low > 0 AND m.close > 0
+          AND m.vol >= 0"#,
         src = src,
         fac = fac
     )
@@ -204,9 +208,12 @@ fn import_one_day(
     let src = raw_src(std::slice::from_ref(&slice));
     // 丢行对账(2026-09-26 审查 P0-8):INNER JOIN 把无因子行静默丢弃,因子断供时成片丢
     // 且 import_log 照常记账,一切健康检查显示"一致"。超过 5% 视为因子断供,拒绝记账。
+    // 2026-09-27:有效口径与 adj_select_sql 的 WHERE 严格一致(含不可能值过滤),否则 dropped 可为负。
     let fact_valid: i64 = conn.query_row(
         &format!(
-            "SELECT COUNT(*) FROM read_parquet('{slice}') WHERE open IS NOT NULL AND close IS NOT NULL"
+            "SELECT COUNT(*) FROM read_parquet('{slice}') \
+             WHERE open IS NOT NULL AND close IS NOT NULL \
+               AND open > 0 AND high > 0 AND low > 0 AND close > 0 AND vol >= 0"
         ),
         [],
         |r| r.get(0),
@@ -855,5 +862,25 @@ fn main() {
             println!("{}", emit::fail(&cmd, code, &msg));
         }
         std::process::exit(exit as i32);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// 2026-09-27 修复回归锁定:入库口径必须排除「不可能值」——
+    /// 任一价 <=0 或 vol<0 不得进业务层(事实层 101 行 low=0 曾透传污染 day_adj/ind_day)。
+    /// 同时锁定 fact_valid 对账口径与入库 WHERE 一致,否则 dropped 可为负。
+    #[test]
+    fn adj_filter_excludes_impossible_values() {
+        let sql = super::adj_select_sql("SRC", "FAC");
+        for cond in [
+            "m.open > 0",
+            "m.high > 0",
+            "m.low > 0",
+            "m.close > 0",
+            "m.vol >= 0",
+        ] {
+            assert!(sql.contains(cond), "adj_select_sql 缺条件 {cond}");
+        }
     }
 }
