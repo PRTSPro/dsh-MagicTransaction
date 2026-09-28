@@ -1,0 +1,75 @@
+# -*- coding: utf-8 -*-
+r"""财务时点事件落地 —— 把口径正本 fin_point_views.sql 物化进 financial.duckdb。
+
+口径正本：apps/strategy/fin_sql/fin_point_views.sql（视图形态，事件溯源 PIT）。
+本脚本 = 正本重放（VIEW→TABLE 关键字替换，不做任何口径改写）：
+  tsh_income/tsh_balancesheet 版本流 → fin_ttm_ev / fin_share_ev 事件表 + fin_point_meta 水位。
+
+为什么物化（2026-09-28 直连改造定版）：
+  - 事件 = 「公告当时已知」的不可变事实，新更正只追加新事件、不改写旧事件 →
+    物化不破坏可重放性（与"清洗规则可重放"分层原则一致）；
+  - 纯视图形态每次现算 ~45s（ASOF 链 × 字符串键排序），物化后消费侧零重复算力。
+触发时机：**财务日更/落地之后必须重跑**（消费侧 dblink.check_point_freshness 按
+水位守门，过期即报错，绝不静默用旧口径）。运行前确认无其他财务库写入方（写时独占）。
+
+SQL 编排脚本（同 派生频率落地.py 家族；口径变更一律改正本 SQL，勿在此处改算式）。
+"""
+import time
+
+import duckdb
+
+FIN_DB = r"F:\A-data\financial.duckdb"
+LAKE_CATALOG = r"F:/A-data/ducklake/catalog.db"
+LAKE_DATA = r"F:/A-data/ducklake/data"
+POINT_VIEWS_SQL = r"F:\A-data\apps\strategy\fin_sql\fin_point_views.sql"
+
+# 资源纪律（AGENTS.md 硬约束 8）：温和上限
+MEM_LIMIT = "4GB"
+THREADS = 4
+
+
+def main() -> None:
+    sql = open(POINT_VIEWS_SQL, encoding="utf-8").read()
+    # 正本重放：视图 → fin2 内物化表（限定 catalog 名，避免落进内存库）
+    sql = (sql
+           .replace("CREATE OR REPLACE VIEW fin_ttm_ev AS",
+                    "CREATE OR REPLACE TABLE fin2.fin_ttm_ev AS")
+           .replace("CREATE OR REPLACE VIEW fin_share_ev AS",
+                    "CREATE OR REPLACE TABLE fin2.fin_share_ev AS"))
+
+    con = duckdb.connect()
+    con.execute(f"SET memory_limit='{MEM_LIMIT}'; SET threads={THREADS}")
+    con.execute("LOAD ducklake")
+    con.execute("LOAD sqlite")
+    con.execute(f"ATTACH '{FIN_DB}' AS fin2")            # 读写挂载（写时独占，冲突即失败）
+    con.execute(
+        f"ATTACH 'ducklake:sqlite:{LAKE_CATALOG}' AS biz "
+        f"(DATA_PATH '{LAKE_DATA}', READ_ONLY)")
+
+    t0 = time.perf_counter()
+    con.execute(sql)
+    seconds = time.perf_counter() - t0
+
+    n_ttm, n_share = con.execute(
+        "SELECT (SELECT count(*) FROM fin2.fin_ttm_ev), "
+        "       (SELECT count(*) FROM fin2.fin_share_ev)").fetchone()
+    if n_ttm <= 0 or n_share <= 0:
+        con.close()
+        raise SystemExit("事件表为空，禁止落库（检查 tsh_* 与正本 SQL）")
+    watermark = con.execute(
+        "SELECT greatest((SELECT max(f_ann_date) FROM fin2.tsh_income), "
+        "                (SELECT max(f_ann_date) FROM fin2.tsh_balancesheet))"
+    ).fetchone()[0]
+    con.execute("""
+        CREATE OR REPLACE TABLE fin2.fin_point_meta AS
+        SELECT current_localtimestamp()::VARCHAR AS built_at,
+               ? AS watermark,
+               ? AS rows_ttm, ? AS rows_share, ? AS seconds
+    """, [watermark, n_ttm, n_share, round(seconds, 1)])
+    con.close()
+    print(f"事件表落地完成：fin_ttm_ev={n_ttm:,}  fin_share_ev={n_share:,}  "
+          f"水位={watermark}  耗时={seconds:.1f}s")
+
+
+if __name__ == "__main__":
+    main()

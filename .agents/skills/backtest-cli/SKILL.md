@@ -17,9 +17,11 @@ whenToUse: "当用户说「跑回测/回测一下/复现上次 run/重放对拍/
 1. **复现五件套缺一不可**:`fill_mode=next_open / sell_fill=close / defer_max=3 / capital=1e5 /
    converge=4` —— 少一个结果就不同(defer_max 曾漏出 run.json 致 236 vs 244 笔)。
    个别策略有官方口径变体(如 B2 day_min 用 `sell_fill=next_open`),复现时以该 run.json 为准。
-2. **数据源首选 kline 冻结库直连**(`bars="kline"` + `pl["universe"]` 一行换池,2026-09-27 起):
-   全链路 ~203s、内存 4GB 封顶、免快照;快照两件套降为遗留路径(仅 fin-sql 财务衍生列等需用)。
-3. **价格一律前复权**:kline 库已内置(`qfq = 后复权 ÷ f_end`,锚定 2026-09-24);自建快照必须
+2. **数据源正本 lake 直连**(`bars="lake"`,2026-09-28 直连改造定;此前 2026-09-27 起为 kline):
+   业务层现场前复权化装配 + `CONFIG["fin_sql"]` 财务衍生视图,挂载与事件表水位由 `dblink.py` 守门;
+   **快照机制退役**(fin-sql 财务衍生列走 `fin_sql` 口径正本 `fin_sql\fin_point_views.sql` 事件表);
+   分钟级需求用 `bars="kline[:5min]"` 冻结库。全链路 ~203s、内存 4GB 封顶。
+3. **价格一律前复权**:kline 库已内置(`qfq = 后复权 ÷ f_end`,锚定 2026-09-24);自建快照(如仍用遗留路径)必须
    每码 ×1/f_end —— 后复权价把老股放大到数千元/股 → "一手 100 股"预算失真 → 系统性拒单
    (2026-09-25 B2 实锤 +52% vs +126%,比例类指标看不出、成交数/拒单暴露);
    自建分钟快照的 k 系数只能从日线 qfq 反推(见 references\数据源.md §3)。
@@ -37,7 +39,7 @@ whenToUse: "当用户说「跑回测/回测一下/复现上次 run/重放对拍/
 | 入口 | 用途 |
 |:--|:--|
 | `run_backtest_pipeline(pl)`(python,**apps 下**执行) | 全管线:数据源 → 信号 → manage 两遍收敛 → 引擎撮合 → 9 件套产物 |
-| `python -m strategy snapshot` | 快照两件套(遗留;fin-sql 财务衍生列仍走此路) |
+| `python -m strategy snapshot` | 快照两件套(**已退役**,2026-09-28;存档) |
 | `strategy.exe backtest` | 单次撮合(重放对拍/参数实验;decisions 由管线产出) |
 | `python -m strategy runs list [策略名]`（apps 下执行） | 产物区检索（Rust 二进制无此子命令） |
 | `python -m strategy study events\|trades` | 研究统计(事件研究 / 成交配对) |
@@ -48,8 +50,8 @@ whenToUse: "当用户说「跑回测/回测一下/复现上次 run/重放对拍/
 
 | 任务 | 读 |
 |:--|:--|
-| kline 直连跑回测 / 一行换池 / 全链路模板与组件基线 | references\数据源.md §1 + §3 |
-| 快照两件套 / fin-sql 衍生列配方 | references\数据源.md §2 |
+| lake 直连跑回测 / 一行换池 / 全链路模板与组件基线 | references\数据源.md §1 + §3 |
+| fin_sql 财务衍生列(口径正本 fin_point_views.sql) / 快照退役说明 | references\数据源.md §2 |
 | 自建分钟快照的 k 系数(反推铁律) | references\数据源.md §3 |
 | 引擎参数与五件套展开 / 重放对拍 | references\回测与产物.md §1~3 |
 | 分钟撮合(--bars-intraday)与实测结论 | references\回测与产物.md §4 |

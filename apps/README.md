@@ -6,7 +6,7 @@
 |:--|:--|
 | `sim_train\` | 交易模拟训练（Python：CLI + Python 库）：逐根/逐日回放、下单、结算、同行情重练、指标形态训练、尝试对比报表、**本地 Web 控制台（serve）+ 操作台账**；交易约束（停牌/涨跌停封板不可成交，可 `--ignore-*` 关闭）。⚠️ 2026-09-23 起为独立本地仓（主仓 ignore、永不推送）；Rust 版转正后保留为**回退实现** |
 | `sim_train_rs\` | sim_train 的 Rust 侧（workspace 成员）：接管 `serve` / `watch` / `tui` 等 **15 命令**（仅 `ind` 未迁）；二进制 `F:\A-data\scripts\md_tools\target\release\sim_train.exe`；跨语言契约互验 25 项测试 + 27 例 HTTP golden；`/mtw` 控制台走它 |
-| `strategy\` | **策略层 Python 运行器**（独立本地仓、永不推送）：loader/ctx/runner + manage 两遍管线 + 回测产物 `reports` + 股票池 universe + 快照/研究统计；数据源首选 `bars="kline"`（直连回测冻结库）；策略文件在 `examples\` |
+| `strategy\` | **策略层 Python 运行器**（独立本地仓、永不推送）：loader/ctx/runner + manage 两遍管线 + 回测产物 `reports` + 股票池 universe + 快照（已退役）/研究统计；数据源正本 `bars="lake"` 直连（2026-09-28 定，财务 PIT 走 `fin_sql\fin_point_views.sql` 口径正本），分钟级需求 `bars="kline[:5min]"`；策略文件在 `examples\` |
 | `strategy_rs\` | 策略层 Rust 侧（workspace 成员）：撮合引擎 binary `strategy`（含 `backtest` / `runs list`）+ 股票池 CLI `strategy pool`（12 子命令） |
 
 ## 约定

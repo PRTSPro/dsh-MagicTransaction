@@ -15,8 +15,10 @@ whenToUse: "当用户说「写个策略/改策略/迭代策略/新策略上机/�
 
 1. **防前视三机制**:①策略只允许向后窗口(rolling/`shift` 负向)——改未来 bar,前段信号必须
    **逐位不变**(tests 验收①有反例测试);②信号→成交错位强制在撮合层(T+1 开盘);
-   ③逐 bar 交互回放走 sim_train 的 asof 截断。财务/公告类 PIT 列在快照期对齐(fin-sql),
-   **信号 SQL 只读列、不做财务计算**。
+   ③逐 bar 交互回放走 sim_train 的 asof 截断。财务/公告类 PIT 列不得在信号 SQL 现算:
+   直连模式用口径正本 `apps\strategy\fin_sql\fin_point_views.sql` 的事件表
+   (`fin2.fin_ttm_ev`/`fin_share_ev`,事件溯源 PIT,由 `scripts\v2\落地\财务时点事件落地.py`
+   在财务日更后重建),**信号 SQL 只读列、不做财务计算**。
 2. **上线须人显式确认**:loop 审阅点 `candidate` 超时默认 **reject**(hypothesis=confirm /
    conclusion=iterate);**Agent 不得代替人 confirm 上线**。
 3. **信号/出场分离**:`signals(ctx)` 只出 0/1 边沿(0→1=buy、1→0=sell);有状态的出场/风控/仓位
@@ -36,6 +38,11 @@ whenToUse: "当用户说「写个策略/改策略/迭代策略/新策略上机/�
    刷新,~20 分钟);需最新数据用 env 指回主库 `STRATEGY_IND_DB`(strategy)/
    `SIM_TRAIN_DB_V2`/`SIM_TRAIN_DB_IND`(sim_train,覆盖点见 `apps\strategy\sources.py`/`snapshot.py`);
    **质检/落地/写路径必须连主库**(镜像只读不可写,详 已知陷阱.md「下游库路径配置点」条)。
+8. **数据源选择（2026-09-28 直连改造定）**:回测 bars 一律 `bars="lake"`（业务层现场
+   前复权化装配,预热起点写 `CONFIG["bars_start"]`,衍生列走 `CONFIG["fin_sql"]` 视图 SQL,
+   挂载与事件表新鲜度由 `apps\strategy\dblink.py` 守门）——**快照机制退役**,
+   旧 pe_gap 快照链路仅存档;分钟级需求用 `bars="kline[:5min]"`（冻结库）。
+   事件表过期会在消费时报错并给出重建命令,**禁止绕过水位检查**。
 
 ## 1. 命令面(loop 研发循环)
 

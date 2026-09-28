@@ -10,7 +10,7 @@
 > 数据与脚本概览 → 同级 `README.md`（人读版）。
 > 可复用技能库 → `.agents\skills\<名字>\SKILL.md`（DSH 项目级技能根，**热加载**，改完即生效；
 > **统一结构 2026-09-26 起**：SKILL.md=铁律+任务路由（≤100 行），细节在各自 `references\` 按需读）：
-> `data-cli`（数据层：日更十步/六子命令/status 判读/查询与质检/整仓快照备份）、`strategy-dev`（策略文件：建/改/迭代、loop 研发循环、信号模式与契约）、`backtest-cli`（回测规范：数据源 kline/快照、五件套、产物与复现、研究统计）、`pool-cli`（股票池：pool 十二子命令/区间制时点语义/pit 真伪判定/已知问题）、`free-source-data`（免费数据源：源地图路由/四源接入配方/方法论与资产索引）、`doc-sync`（文档同步：事实基线探针/过期十三类处置/核验与提交）、`mtw`（交易模拟器控制台，输入 `/mtw`；仓库副本 `apps/sim_train/mtw.skill.md`，改完两边同步）。
+> `data-cli`（数据层：日更十步/六子命令/status 判读/查询与质检/整仓快照备份）、`strategy-dev`（策略文件：建/改/迭代、loop 研发循环、信号模式与契约）、`backtest-cli`（回测规范：数据源 lake 直连/kline 冻结库（快照已退役）、五件套、产物与复现、研究统计）、`pool-cli`（股票池：pool 十二子命令/区间制时点语义/pit 真伪判定/已知问题）、`free-source-data`（免费数据源：源地图路由/四源接入配方/方法论与资产索引）、`doc-sync`（文档同步：事实基线探针/过期十三类处置/核验与提交）、`mtw`（交易模拟器控制台，输入 `/mtw`；仓库副本 `apps/sim_train/mtw.skill.md`，改完两边同步）。
 
 
 ## 索引（详情按需读）
@@ -30,12 +30,12 @@
 
 ## 定位
 
-A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4308 交易日，2026-09-27 实测）、5/15/30min 物化
+A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4309 交易日，2026-09-29 实测）、5/15/30min 物化
 + 60min/周K 视图**，活水至最新交易日；事实层 Parquet + **业务层 DuckLake**
-（`ducklake\` 82.1 GB：SQLite catalog + parquet 数据文件；2026-09-28 自 minute_v2.duckdb
+（`ducklake\` 88.2 GB（2026-09-29 实测）：SQLite catalog + parquet 数据文件；2026-09-28 自 minute_v2.duckdb
 152 GB 单文件全量迁移并删除原库——MVCC 读写并发，业务层读写互斥自此解除）。
 配套**指数日线库** `index.duckdb`（2026-09-25 新增：19 只宽基+中证行业，上证指数 1990-12-19 起，
-独立库不与 minute_v2 互斥，腾讯免费源日更）。
+独立库与业务层并行互不影响，腾讯免费源日更）。
 配套**回测冻结 K 线库** `backtest_kline.duckdb`（2026-09-27 新增：2016~2026 前复权
 5/15/30/60min + 日线 2009 起供预热；独立静态、不参与日更，直接用于回测；建库/验证正本
 `scripts\v2\落地\回测冻结库{落地,验证}.py`，消费侧 `apps\strategy\sources.py` 的 `bars="kline"`）。
@@ -46,9 +46,11 @@ csi800_mainboard + 预增池 np_growth2_mainboard·np_growth2v2_mainboard，另�
 配套**整仓快照备份** `G:\A-data_snapshots\`（2026-09-27 新增，G 盘 3 TB 到位后启用）：
 `md_tools backup snapshot|list|prune|verify` —— 硬链接去重（内容未变零成本）+ 时间桶保留
 （7 天全留/30 天每天 1/180 天每周 1/更久每月 1）+ 空间守卫（水位 150 GB）；双档
-light（≈63 GB，含事实层与**不可重建**的 `financial.duckdb` tsh_* 基线）/ full（≈264 GB，
-另含三大可重建库；**默认只保 1 份**——三大库不能硬链接、每份实拷 ~203 GB 不 scale，日常只跑 light）；
-**挂日更序列第 ⑨ 步**（⑧ 财务四步之后）；方案正本 `工作区\数据库审计与备份_20260927\快照备份方案_20260927.md`。
+light（≈155 GB，含 ducklake 业务层、事实层与**不可重建**的 `financial.duckdb` tsh_* 基线；
+2026-09-28 迁移后首档实测 155.10 GB / 实拷 94.11 GB / 859s，此后增量 ≈10 秒级）/
+full（≈200 GB，另含两大可重建库 indicators+backtest_kline；**默认只保 1 份**——两大库不能硬链接、
+每份实拷 ~45 GB 不 scale，日常只跑 light）；
+**挂日更序列第 ⑨ 步**（⑧ 财务四步＋财务时点事件落地之后）；方案正本 `工作区\数据库审计与备份_20260927\快照备份方案_20260927.md`。
 **恢复演练已实演（2026-09-27 首演 PASS）**：快照实拷恢复 62GB/14.7 分钟 + 914 parquet/18 表
 行数逐一一致；季度演练流程与最坏恢复时间基线（恢复 15 分钟 + 三大库重建 ~2 小时）见
 `docs\质检\恢复演练_20260927.md`。
@@ -139,7 +141,15 @@ light（≈63 GB，含事实层与**不可重建**的 `financial.duckdb` tsh_* �
    `apps\sim_train\`（CLI + Python 库）；只读业务库/指标库，重计算走 DuckDB SQL，
    用户数据在各自 `data\`（不入 git）；2026-09-23 起 apps/sim_train 为独立本地仓、永不入远端 —— 见 Git 边界节。
    2026-09-24 新增**策略层 Python 运行器** `apps\strategy\`（loader/ctx/runner + manage 两遍管线 +
-   回测产物 reports + 股票池 universe；独立本地仓永不推送；Rust 侧 = `apps\strategy_rs`）
+   回测产物 reports + 股票池 universe；独立本地仓永不推送；Rust 侧 = `apps\strategy_rs`）。
+   **2026-09-28 直连改造（快照机制退役）**：回测数据源改 `bars="lake"`（业务层现场前复权化
+   装配 + `CONFIG["fin_sql"]` 衍生视图现算，`dblink.py` 统一挂载与事件表水位守门）；
+   财务 PIT 口径下推为**口径正本** `apps\strategy\fin_sql\fin_point_views.sql`（事件溯源，
+   消除旧快照的更正公告/年报晚公告/窗口起点塌缩/生效日平局四类前视与任意性），
+   物化于 `financial.duckdb` 的 `fin_ttm_ev/fin_share_ev`——重建脚本
+   `scripts\v2\落地\财务时点事件落地.py` **已挂日更序列固定步骤**（⑧ 财务数据落地之后、
+   整仓快照之前；2026-09-29，幂等 ~47s；消费侧水位过期即报错兜底）。改造记录与对拍：
+   `工作区\策略直连改造_20260928\`
 
 - 禁止把 Python 计算逻辑固化为新正式资产：`scripts\` 下**不再新增** Python 正式计算脚本
 - 存量例外：`派生频率落地.py` 等 SQL 编排脚本维持运行，**需要实质修改时优先迁移为 md_tools 子命令**
