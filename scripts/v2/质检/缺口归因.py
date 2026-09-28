@@ -15,7 +15,7 @@ import time
 
 import duckdb
 
-BIZ = "F:/A-data/minute_v2.duckdb"
+# 业务层(2026-09-28 DuckLake 切换):catalog=SQLite + 数据=parquet,ATTACH 见 main
 RAW = "F:/A-data/parquet_v2/1min/**/*.parquet"
 FAC = "F:/A-data/parquet_v2/adj_factor/*.parquet"
 
@@ -41,7 +41,10 @@ def main(as_json=False):
           LEFT JOIN fac f ON m.ts_code = f.ts_code AND CAST(m.trade_time AS DATE) = f.d
          WHERE m.open IS NOT NULL AND m.close IS NOT NULL AND f.d IS NULL""").fetchone()
 
-    con.execute(f"ATTACH '{BIZ}' AS biz (READ_ONLY)")
+    con.execute("LOAD ducklake")
+    con.execute("LOAD sqlite")
+    con.execute("ATTACH 'ducklake:sqlite:F:/A-data/ducklake/catalog.db' AS biz "
+                "(DATA_PATH 'F:/A-data/ducklake/data', READ_ONLY)")
     n_adj = con.execute("SELECT COUNT(*) FROM biz.minute_1_adj").fetchone()[0]
     # 第三桶(2026-09-27):build-biz 过滤的"不可能值"(价<=0/vol<0),台账按 码×日×问题 记账
     has_qe = con.execute("SELECT COUNT(*) FROM duckdb_tables() WHERE database_name='biz' "

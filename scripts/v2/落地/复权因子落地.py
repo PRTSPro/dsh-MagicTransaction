@@ -40,12 +40,17 @@ TOKEN = _token()
 
 
 def all_codes():
-    """标的全集(含退市):minute_v2.duckdb.stock_universe。
-    2026-09-26 审查 P0-5:原来源 parquet/1min 已随 v1 退役删除,glob 得空集 → 静默零拉取。"""
+    """标的全集(含退市):业务层 lake 的 stock_universe。
+    2026-09-26 审查 P0-5:原来源 parquet/1min 已随 v1 退役删除,glob 得空集 → 静默零拉取。
+    2026-09-28 起:业务层 = ducklake(minute_v2.duckdb 已退役)。"""
     import duckdb
-    con = duckdb.connect(str(ROOT / "minute_v2.duckdb"), read_only=True)
+    con = duckdb.connect()
+    con.execute("LOAD ducklake")
+    con.execute("LOAD sqlite")
+    con.execute("ATTACH 'ducklake:sqlite:F:/A-data/ducklake/catalog.db' "
+                "AS bizck (DATA_PATH 'F:/A-data/ducklake/data', READ_ONLY)")
     try:
-        rows = con.execute("SELECT ts_code FROM stock_universe").fetchall()
+        rows = con.execute("SELECT ts_code FROM bizck.stock_universe").fetchall()
     finally:
         con.close()
     return sorted(r[0] for r in rows)

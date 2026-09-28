@@ -1,17 +1,18 @@
-"""T5 业务层:import_log 对账 + 复权抽样 + 派生频率核对 + 60min 视图 + 元数据表检查
+"""T5 业务层:import_log 对账 + 复权抽样 + 不可能值护栏 + 派生频率核对 + 60min 视图 + 元数据表检查
 成本受控:只查最近 5 个交易日对账;复权抽样用固定 3 只 × 最新日(小切片),不做全表抽样;
 派生频率(5/15/30min/日K)对最近 1 日做重算往返;60min 视图按 30min 汇总核对。
 (2026-09-21:抽验日/因子年文件改为按事实层最新日动态推导)
 (2026-09-22:抽验日改为"事实层 ∩ 业务层"共同覆盖的最新日——事实层领先时不再崩;
  业务层落后事实层单列为 FAIL 提示,属未跑日更而非数据错误)
+(2026-09-28:DuckLake 切换——业务层 = ducklake catalog+data,原 minute_v2 退役)
 """
 from pathlib import Path
 
 from _common import duck, out
 
-BIZ_CANDIDATES = [
-    Path(r"F:\A-data\minute_v2.duckdb"),
-]
+# 业务层 = DuckLake(2026-09-28 切换):catalog + parquet 数据目录;须 LOAD ducklake 后 ATTACH
+LAKE_ATTACH = "ducklake:sqlite:F:/A-data/ducklake/catalog.db"
+LAKE_DATA = "F:/A-data/ducklake/data"
 V2_1MIN = Path(r"F:\A-data\parquet_v2\1min")
 FAC_DIR = Path(r"F:\A-data\parquet_v2\adj_factor")
 CHECK_CODES = ["600519.SH", "000001.SZ", "000014.SZ"]
@@ -39,22 +40,13 @@ def fact_last_day():
     return days[-1] if days else None
 
 
-def find_biz():
-    for p in BIZ_CANDIDATES:
-        if p.exists() and p.stat().st_size > 100 * 1024 * 1024:
-            return p
-    return None
-
-
 def main():
     out("【T5 业务层】")
-    biz = find_biz()
-    if biz is None:
-        out("  业务层库不存在 ==> SKIP")
-        return "SKIP", []
     fails = []
     con = duck()
-    con.execute(f"ATTACH '{biz.as_posix()}' AS biz (READ_ONLY)")
+    con.execute("LOAD ducklake")
+    con.execute("LOAD sqlite")
+    con.execute(f"ATTACH '{LAKE_ATTACH}' AS biz (DATA_PATH '{LAKE_DATA}', READ_ONLY)")
 
     # --- 0 抽验日:取事实层 ∩ 业务层的共同最新日(事实层领先时不崩) ---
     one_max = con.execute(
@@ -77,7 +69,7 @@ def main():
         "SELECT table_name FROM duckdb_tables() WHERE database_name='biz'").fetchall()}
     views = {r[0] for r in con.execute(
         "SELECT view_name FROM duckdb_views() WHERE database_name='biz'").fetchall()}
-    out(f"  业务库: {biz.name} {biz.stat().st_size / 1024**3:.1f} GB")
+    out("  业务层: DuckLake(catalog=SQLite + parquet 数据,2026-09-28 切换)")
     out(f"  表: {sorted(tabs)}")
     out(f"  视图: {sorted(views)}")
 

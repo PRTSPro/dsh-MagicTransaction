@@ -36,7 +36,11 @@ t0 = time.time()
 con = duckdb.connect(NEW)
 con.execute("SET threads=4; SET memory_limit='4GB'")
 con.execute(f"SET temp_directory='{TMP}'")
-con.execute("ATTACH 'F:/A-data/minute_v2.duckdb' AS src (READ_ONLY)")
+# 2026-09-28 起:业务层 = ducklake(minute_v2.duckdb 已退役)
+con.execute("LOAD ducklake")
+con.execute("LOAD sqlite")
+con.execute("ATTACH 'ducklake:sqlite:F:/A-data/ducklake/catalog.db' "
+            "AS src (DATA_PATH 'F:/A-data/ducklake/data', READ_ONLY)")
 
 # ---- 1. qfq_factor：每码锚定因子（全年份末值 + 锚定日） ----
 con.execute(f"""
@@ -99,7 +103,7 @@ CREATE TABLE meta AS SELECT * FROM (VALUES
   ('built_at', '{time.strftime("%Y-%m-%d %H:%M")}' ),
   ('anchor_date', '{DATA_END}'),
   ('qfq_formula', 'close = 后复权 / f_end（qfq_factor 表）'),
-  ('source', 'minute_v2.duckdb(day_adj/minute_*_adj 视图与表) × parquet_v2/adj_factor(2009-2026)'),
+  ('source', 'DuckLake 业务层(day_adj/minute_*_adj) × parquet_v2/adj_factor(2009-2026)'),
   ('update_policy', '静态冻结，不参与日更；再锚定=每码常数乘法(qfq_factor 换 f_end)'),
   ('vol_amount', '不缩放（原始口径，与 B2 分钟快照约定一致）'),
   ('landed_by', 'scripts/v2/落地/回测冻结库落地.py（正本）；消费 apps/strategy/sources.py')

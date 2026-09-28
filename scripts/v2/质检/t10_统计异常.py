@@ -8,9 +8,8 @@
          action='flagged_review'),新增异常才值得人工介入;ulp 级(≤1e-6)为浮点聚合
          边界,信息级不记账。
 """
-from _common import duck, out
+from _common import duck, out, attach_lake
 
-BIZ = "F:/A-data/minute_v2.duckdb"
 WARN_PCT = 0.305    # 北交所 ±30% 涨停的浮点边界(实测 0.30000000/0.3016)不报警
 ULP = 1e-6
 
@@ -18,7 +17,7 @@ ULP = 1e-6
 def main():
     out("【T10 统计异常】")
     con = duck()
-    con.execute(f"ATTACH '{BIZ}' AS biz (READ_ONLY)")
+    attach_lake(con)   # 业务层 lake(2026-09-28 起;READ_ONLY 只够扫描)
     con.execute("SET memory_limit='4GB'")
     fails, warns = [], []
 
@@ -60,7 +59,7 @@ def main():
         warns.append(f"OHLC 越界 {n_viol} 行(源头质量/聚合,台账 flagged_review)")
 
     # 3) 异常入台账(对账式:ledger 的 flagged_review 集合 == 当前异常集;
-    #    best-effort:rw 连 minute_v2,被写窗口占用则跳过本次记账)
+    #    best-effort:lake 写连接,写入失败则跳过本次记账)
     import duckdb
     anom = [(c, d, "return_jump") for c, d in con.execute(
         "SELECT ts_code, trade_date FROM _pct_anom").fetchall()] + [
@@ -68,13 +67,18 @@ def main():
             f"SELECT ts_code, trade_date FROM _ohlc_anom WHERE viol > {ULP}").fetchall()]
     con.close()
     try:
-        led = duckdb.connect(BIZ)
+        led = duckdb.connect()
+        attach_lake(led, read_only=False)
+        led.execute("USE biz")
         led.execute("BEGIN TRANSACTION")
+        # lake 无 PK/UNIQUE 约束(2026-09-28 迁移实锤)→ ON CONFLICT 不可用,应用层查重
         for ts_code, d, issue in anom:
             led.execute(
                 "INSERT INTO quality_events (layer, ts_code, trade_date, issue, action) "
-                "VALUES ('day_adj', ?, ?, ?, 'flagged_review') "
-                "ON CONFLICT DO NOTHING", [ts_code, d, issue])
+                "SELECT 'day_adj', ?, ?, ?, 'flagged_review' "
+                "WHERE NOT EXISTS (SELECT 1 FROM quality_events WHERE layer='day_adj' "
+                "AND ts_code=? AND trade_date=? AND issue=?)",
+                [ts_code, d, issue, ts_code, d, issue])
         # 对账清理:历史 bar 修复/阈值调整后不再 qualifying 的 flagged_review 行移除
         keep = {(c, str(d), i) for c, d, i in anom}
         stale = [(c, str(d), i) for c, d, i in led.execute(

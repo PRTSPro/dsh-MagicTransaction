@@ -15,7 +15,11 @@ DB = r"F:\A-data\backtest_kline.duckdb"
 REF_B2 = r"F:\A-data\工作区\预增池v2_B2回测_20260926\b2v2_wide_qfq.parquet"
 
 con = duckdb.connect(DB, read_only=True)
-con.execute("ATTACH 'F:/A-data/minute_v2.duckdb' AS src (READ_ONLY)")
+# 2026-09-28 起:业务层 = ducklake(minute_v2.duckdb 已退役)
+con.execute("LOAD ducklake")
+con.execute("LOAD sqlite")
+con.execute("ATTACH 'ducklake:sqlite:F:/A-data/ducklake/catalog.db' "
+            "AS src (DATA_PATH 'F:/A-data/ducklake/data', READ_ONLY)")
 con.execute("ATTACH 'F:/A-data/indicators.duckdb' AS ind (READ_ONLY)")
 con.execute("SET threads=4; SET memory_limit='4GB'")
 

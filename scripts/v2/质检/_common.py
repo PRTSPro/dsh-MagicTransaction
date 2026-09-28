@@ -47,6 +47,19 @@ def duck():
     return con
 
 
+# 业务层 = DuckLake(2026-09-28 起;minute_v2.duckdb 已退役删除)
+LAKE_ATTACH = "ducklake:sqlite:F:/A-data/ducklake/catalog.db"
+LAKE_DATA = "F:/A-data/ducklake/data"
+
+
+def attach_lake(con, alias: str = "biz", read_only: bool = True):
+    """把业务层 lake 挂到已有连接(con 来自 duck());MVCC 下读写可并发"""
+    con.execute("LOAD ducklake")
+    con.execute("LOAD sqlite")
+    ro = ", READ_ONLY" if read_only else ""
+    con.execute(f"ATTACH '{LAKE_ATTACH}' AS {alias} (DATA_PATH '{LAKE_DATA}'{ro})")
+
+
 PULLER_MARKS = ("日切片落地", "分钟腾讯日更", "复权因子落地", "复权因子xdxr",
                 "财务数据落地", "财务免费源日更")
 

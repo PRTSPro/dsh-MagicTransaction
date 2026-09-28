@@ -31,7 +31,9 @@
 ## 定位
 
 A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4308 交易日，2026-09-27 实测）、5/15/30min 物化
-+ 60min/周K 视图**，活水至最新交易日；Parquet 落地 + DuckDB 视图入口。
++ 60min/周K 视图**，活水至最新交易日；事实层 Parquet + **业务层 DuckLake**
+（`ducklake\` 82.1 GB：SQLite catalog + parquet 数据文件；2026-09-28 自 minute_v2.duckdb
+152 GB 单文件全量迁移并删除原库——MVCC 读写并发，业务层读写互斥自此解除）。
 配套**指数日线库** `index.duckdb`（2026-09-25 新增：19 只宽基+中证行业，上证指数 1990-12-19 起，
 独立库不与 minute_v2 互斥，腾讯免费源日更）。
 配套**回测冻结 K 线库** `backtest_kline.duckdb`（2026-09-27 新增：2016~2026 前复权
@@ -72,21 +74,30 @@ light（≈63 GB，含事实层与**不可重建**的 `financial.duckdb` tsh_* �
 
 ## 硬约束（违反会出错或损坏数据）
 
-1. **查询一律 `read_only=True` 打开 duckdb**（业务库/指标库/财务库/指数库都一样）：
-   `duckdb.connect(r'F:\A-data\minute_v2.duckdb', read_only=True)`。
-   ** minute_v2 优先连只读镜像 `F:\A-data\mirror\minute_v2.duckdb`**（2026-09-27 优化：
-   日更 ⑨b `md_tools mirror --verify` 后刷新，写时互斥不再波及消费查询；确认无写窗口才直连主库）
+1. **查询一律 `read_only=True` 打开 duckdb**（指标库/财务库/指数库/股票池库都一样）；
+   **业务层 = DuckLake（2026-09-28 起，minute_v2.duckdb 已退役删除）**：连接走
+   内存库 + LOAD 扩展 + ATTACH（READ_ONLY），Python/Rust 同构：
+   ```python
+   con = duckdb.connect()
+   con.execute("LOAD ducklake"); con.execute("LOAD sqlite")
+   con.execute("ATTACH 'ducklake:sqlite:F:/A-data/ducklake/catalog.db' AS biz "
+               "(DATA_PATH 'F:/A-data/ducklake/data', READ_ONLY)")
+   con.execute("USE biz")   # 表/视图不带 biz. 前缀时必须 USE
+   ```
+   指标库消费查询默认连只读镜像 `F:\A-data\mirror\indicators.duckdb`（⑨b 刷新）；
+   lake 原生 MVCC：`build-biz` 写入期间读者可并发查询，无需再绕写窗口。
 2. **glob 禁用 `*.parquet`**：写盘临时文件可能被匹配（IO Error 或读到半成品）。
    用 `?????????.parquet`，或 `*.parquet` + 过滤文件名含 `.tmp.` 的。
 3. **禁止直接写事实层 `parquet_v2\` 目录**：写入必须走脚本（原子落盘 `.tmp` → `os.replace`）。
    自造写入绕过原子性，断电时会损坏数据。
-4. **业务库读写互斥（双向）**：`build-biz` / `派生频率落地` 运行期间，其他进程连只读都打不开
-   （报 `另一个程序正在使用此文件`）——质检与查询请避开写入窗口。**反向同样成立**：
-   任何进程常驻只读连接（如 **Python 版** `apps\sim_train` 控制台 serve）会阻塞 `build-biz` /
-   `build-ind` 的写入方，直到该进程退出（2026-09-22 踩过：全链路日更第 4~6 步被卡住；
-   2026-09-23 Rust 版 serve 已改为每请求开连接，控制台常开不再互斥）。
-   日更写入窗口前先确认无只读持有者；被锁时**不杀他人进程**，记「未入库」，
-   下次运行按待处理日集合 `P = D ∪ (事实层有 − import_log 缺)` 自愈补做
+4. **独立 duckdb 文件读写互斥（双向）仍然成立**（指标库/财务库/指数库/股票池库）：
+   写入方运行期间其他进程连只读都打不开；任何进程常驻只读连接（如 **Python 版**
+   `apps\sim_train` 控制台 serve）也会阻塞写入方（2026-09-22 踩过：全链路日更第 4~6 步被卡；
+   2026-09-23 Rust 版 serve 已改为每请求开连接）。**业务层 lake 无此问题**（MVCC 并发，
+   2026-09-28 起），但 lake 的 catalog.db 是 SQLite WAL **单写者**——两个写入方
+   （`build-biz` × `派生频率落地`）不要并发跑。
+   被锁时**不杀他人进程**，记「未入库」，下次运行按待处理日集合
+   `P = D ∪ (事实层有 − import_log 缺)` 自愈补做
    （2026-09-26 已实现：`build-biz --auto` 幂等补做"事实层有 − import_log 缺"，
    `status` 报中段缺日并提示；"D 日历缺日"仍由拉取层配方覆盖）。
 5. **改完 v2 事实层 1min 数据必须重跑下游**：`build-biz`（复权入库）→ `派生频率落地`
@@ -152,8 +163,9 @@ light（≈63 GB，含事实层与**不可重建**的 `financial.duckdb` tsh_* �
   与 NULL 占位同一 WHERE，fact_valid 对账口径同步——事故与修复见 工作区\无效价修复_20260927\；
   被过滤坏值按 码×日×问题 记入 `quality_events` 台账，`import_log.dropped` 记无因子丢行）/
   `build-ind`（指标）/ `query-ind`（现算）/ `archive-month`（月归档）/
-  `mirror`（只读镜像：`md_tools mirror --verify` 整库拷贝 ~152GB/18 分钟到
-  `F:\A-data\mirror\`，解耦写时互斥与消费查询）/
+  `mirror`（只读镜像：`md_tools mirror --verify` 整库拷贝 `indicators.duckdb` 9.95GB 到
+  `F:\A-data\mirror\`，解耦 build-ind 写窗口与消费查询；minute_v2 镜像已随 2026-09-28
+  lake 迁移退役——lake MVCC 并发不再需要业务层副本）/
   `status`（全链路新鲜度只读聚合，基准=事实层最新日，busy 不计失败）/
   `backup`（整仓快照：`snapshot|list|prune|verify`，硬链接去重 + 时间桶保留 + 空间守卫）——
   全部支持 `--json`（envelope schema=1 走 stdout）+ 退出码 0/1/2/3（bad_args→2 / rejected·db_locked→1）；
@@ -229,3 +241,9 @@ light（≈63 GB，含事实层与**不可重建**的 `financial.duckdb` tsh_* �
   → 永不硬链接（共享 inode 会让旧快照跟着变）；parquet 事实层走 `.tmp`+`os.replace`（新 inode）可安全硬链接
 - **DuckDB 1.5.5 里 `rows` 是保留字**：`count(*) rows` 报 Parser Error；被 try/except 包住时**静默失败**
   （2026-09-27 探针 213 个月全灭却只打印空结果）→ 别名用 `n_rows`，探针 except 分支必须打印错误
+- **DuckLake（业务层 lake，2026-09-28 起）四大坑**：① catalog.db 必须 **WAL 模式**
+  （否则读者共享锁阻塞写者提交，POC 写者 0 成功 5 错误实锤）；② **不支持 PRIMARY KEY/UNIQUE**
+  （quality_events 去重改应用层 NOT EXISTS，ON CONFLICT 会报错且可能被 try/except 静默吞掉）；
+  ③ 分区语法 `ALTER TABLE t SET PARTITIONED BY (month(trade_time))`（不是 PARTITIONED BY 子句）；
+  ④ 连接模式固定 `内存库 → LOAD ducklake → LOAD sqlite → ATTACH … (DATA_PATH …) → USE`，
+  扩展需手动装在 `~\.duckdb\extensions\v1.5.5\windows_amd64\`（直连 CDN 限速挂死）。全集见 已知陷阱.md

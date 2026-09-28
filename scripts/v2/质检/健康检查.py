@@ -120,14 +120,19 @@ def main():
     report["checks"]["垃圾体积"] = junk
 
     # --- 6 业务层 ---
-    biz = Path(r"F:\A-data\minute_v2.duckdb")
-    report["checks"]["业务层"] = fmt_gb(biz.stat().st_size) if biz.exists() else "未建成"
+    # 2026-09-28 起 = DuckLake 目录(catalog + data);minute_v2.duckdb 已退役
+    biz = Path(r"F:\A-data\ducklake")
+    biz_gb = dir_size(biz)
+    report["checks"]["业务层"] = fmt_gb(biz_gb) if biz.exists() else "未建成"
 
     # --- 7 派生频率(5/15/30min/日K)滞后 ---
     if biz.exists():
         try:
             con = duck()
-            con.execute(f"ATTACH '{biz.as_posix()}' AS bizck (READ_ONLY)")
+            con.execute("LOAD ducklake")
+            con.execute("LOAD sqlite")
+            con.execute("ATTACH 'ducklake:sqlite:F:/A-data/ducklake/catalog.db' "
+                        "AS bizck (DATA_PATH 'F:/A-data/ducklake/data', READ_ONLY)")
             rows = con.execute(
                 "SELECT freq, MAX(trade_date) FROM bizck.import_log GROUP BY freq").fetchall()
             con.close()

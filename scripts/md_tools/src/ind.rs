@@ -340,7 +340,6 @@ pub fn cmd_build_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     let mut codes = String::new();
     let mut warmup: usize = 900;
     let mut out_db = String::from("F:/A-data/indicators.duckdb");
-    let mut biz_db = String::from("F:/A-data/minute_v2.duckdb");
     let mut force = false;
     let mut dry = false;
     let mut as_json = false;
@@ -378,10 +377,6 @@ pub fn cmd_build_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                 i += 1;
                 out_db = crate::take_val(args, i, "--out")?;
             }
-            "--biz" => {
-                i += 1;
-                biz_db = crate::take_val(args, i, "--biz")?;
-            }
             "--force" => force = true,
             "--dry-run" => dry = true,
             "--json" => as_json = true,
@@ -408,7 +403,7 @@ pub fn cmd_build_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     if full {
         let conn_chk = Connection::open(&out_db)?;
         harden(&conn_chk)?;
-        conn_chk.execute(&format!("ATTACH '{biz_db}' AS bizread (READ_ONLY)"), [])?;
+        crate::ducklake_attach(&conn_chk, "bizread", true)?;
         let (mn, mx): (String, String) = conn_chk.query_row(
             &format!("SELECT CAST(MIN({tcol}) AS VARCHAR), CAST(MAX({tcol}) AS VARCHAR) FROM bizread.{tab}"),
             [], |r| Ok((r.get(0)?, r.get(1)?)))?;
@@ -441,7 +436,7 @@ pub fn cmd_build_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     conn.execute("SET threads=6", [])?;
     conn.execute("SET memory_limit='10GB'", [])?;
     conn.execute("SET temp_directory='F:/A-data/_tmp'", [])?;
-    conn.execute(&format!("ATTACH '{biz_db}' AS bizread (READ_ONLY)"), [])?;
+    crate::ducklake_attach(&conn, "bizread", true)?;
 
     conn.execute(
         &format!(
@@ -653,7 +648,6 @@ pub fn cmd_query_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     let mut codes = String::new();
     let mut warmup: usize = 900;
     let mut out_path = String::new();
-    let mut biz_db = String::from("F:/A-data/minute_v2.duckdb");
     let mut as_json = false;
     let mut i = 0;
     while i < args.len() {
@@ -687,10 +681,6 @@ pub fn cmd_query_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
             "--out" => {
                 i += 1;
                 out_path = crate::take_val(args, i, "--out")?;
-            }
-            "--biz" => {
-                i += 1;
-                biz_db = crate::take_val(args, i, "--biz")?;
             }
             "--json" => as_json = true,
             other => return Err(format!("bad_args: query-ind 未知参数 {other}").into()),
@@ -772,7 +762,7 @@ pub fn cmd_query_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     conn.execute("SET threads=6", [])?;
     conn.execute("SET memory_limit='10GB'", [])?;
     conn.execute("SET temp_directory='F:/A-data/_tmp'", [])?;
-    conn.execute(&format!("ATTACH '{biz_db}' AS bizread (READ_ONLY)"), [])?;
+    crate::ducklake_attach(&conn, "bizread", true)?;
 
     let t0 = std::time::Instant::now();
     let lo_d = start_d - cal_back;

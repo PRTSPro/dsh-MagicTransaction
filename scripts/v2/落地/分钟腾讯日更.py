@@ -73,11 +73,15 @@ def session():
 
 def universe():
     """沪深在市标的(排除北交所——腾讯不覆盖;排除退市)"""
-    con_path = ROOT / "minute_v2.duckdb"
     import duckdb
-    con = duckdb.connect(str(con_path), read_only=True)
+    # 2026-09-28 起:业务层 = ducklake(minute_v2.duckdb 已退役)
+    con = duckdb.connect()
+    con.execute("LOAD ducklake")
+    con.execute("LOAD sqlite")
+    con.execute("ATTACH 'ducklake:sqlite:F:/A-data/ducklake/catalog.db' "
+                "AS bizck (DATA_PATH 'F:/A-data/ducklake/data', READ_ONLY)")
     rows = con.execute("""
-        SELECT ts_code FROM stock_universe
+        SELECT ts_code FROM bizck.stock_universe
         WHERE is_delisted = FALSE AND NOT ts_code LIKE '%.BJ'""").fetchall()
     con.close()
     return sorted(r[0] for r in rows)

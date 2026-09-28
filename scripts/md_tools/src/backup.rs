@@ -17,14 +17,20 @@
 //!      （DuckDB 会在文件内部复用块、`write_text` 直写），实拷是纵深防御：
 //!      - `*.duckdb` / `*.duckdb.wal`：DuckDB 主文件就地增长（DELETE+INSERT），--force 重导会在内部复用块
 //!      - `*.local`：令牌等小配置，轮换是就地覆盖
+//!      - `catalog.db*`（DuckLake 的 SQLite catalog，2026-09-28 起业务层=lake）：WAL 模式下 checkpoint
+//!        就地回写主库文件，硬链接共享 inode 会污染旧快照；`catalog.db-wal`/`-shm` 同理
 //!      - `_state/**` 的 json/log/txt/csv：`write_text`/`json.dump` 直写，非原子替换（实测 健康检查.py:163）
 //!      - `.git/` 下 <1 MiB 的小文件：index/refs/reflog/config 均就地改写（大 pack 对象不可变，可硬链接）
 //!
-//! parquet 事实层安全：落盘走 `.tmp` + `os.replace`（新 inode），旧快照的硬链接保留旧内容。
+//! parquet 事实层安全：落盘走 `.tmp` + `os.replace`（新 inode），旧快照的硬链接保留旧内容；
+//! lake 数据文件 `ducklake/data/*.parquet` 由 DuckLake 以「新文件 + catalog 登记」方式追加，
+//! 写后不改 → 同样可安全硬链接（2026-09-28 审定）。
 //!
 //! 双档（大库可重建 → 不必每日全拷）：
-//!   light（默认，可日跑）权威源 + 不可重建资产 + 全部代码/文档/元数据；排除三大可重建库
-//!   full  light + minute_v2.duckdb + indicators.duckdb + backtest_kline.duckdb
+//!   light（默认，可日跑）权威源 + 不可重建资产（含 ducklake\ 整目录——catalog 损坏即业务层表结构/文件清单全丢）
+//!        + 全部代码/文档/元数据；排除两大可重建库；首份 ≈145 GB（lake 82 GB 走硬链接，此后增量 ≈2 GB/份）
+//!   full  light + indicators.duckdb + backtest_kline.duckdb
+//!         （minute_v2.duckdb 已随 2026-09-28 DuckLake 迁移退役删除）
 //!
 //! 保留（时间桶稀疏化，自动适应频率，无需用户管 class）：
 //!   age < 7 天 → 全留；7~30 天 → 每天留最新 1 份；30~180 天 → 每 7 天留最新 1 份；≥180 天 → 每月留最新 1 份
@@ -54,11 +60,9 @@ const EXCLUDE_PREFIXES: &[&str] = &[
 ];
 
 /// light 档排除的大库（可重建；恢复配方见 .agents/docs/关键路径与数据规格.md 与备份清单）
-const BIG_DBS: &[&str] = &[
-    "minute_v2.duckdb",
-    "indicators.duckdb",
-    "backtest_kline.duckdb",
-];
+/// 2026-09-28 起 minute_v2.duckdb 已随 DuckLake 迁移退役删除；
+/// 业务层 lake（ducklake\ 82 GB）**不排除**——catalog.db 不可重建，随 light 档走
+const BIG_DBS: &[&str] = &["indicators.duckdb", "backtest_kline.duckdb"];
 
 // ---------------------------------------------------------------- Windows 系统调用
 // 零依赖取「本地时间」与「磁盘余量」：std 在 stable 上既无 available_space，
@@ -259,6 +263,15 @@ fn always_copy(rel: &str, size: u64) -> bool {
     if matches!(e, "duckdb" | "wal" | "local") {
         return true;
     }
+    // DuckLake 的 SQLite catalog（2026-09-28 起）：catalog.db / catalog.db-wal / catalog.db-shm
+    // 均为 WAL 模式就地改写文件；basename 前缀匹配覆盖三兄弟
+    if rel
+        .rsplit(['/', '\\'])
+        .next()
+        .is_some_and(|b| b.starts_with("catalog.db"))
+    {
+        return true;
+    }
     if rel.starts_with("_state/") && matches!(e, "json" | "log" | "txt" | "csv") {
         return true;
     }
@@ -410,7 +423,8 @@ fn materialize(
     }
 }
 
-/// 大文件实拷期间每 10 秒报一次进度：full 档要拷 151 GB 的 `minute_v2.duckdb`，
+/// 大文件实拷期间每 10 秒报一次进度：full 档要拷 34.6 GB 的 `backtest_kline.duckdb`，
+/// light 档首份也有 82 GB 的 lake 数据（硬链接后趋近零），静默 20 分钟像挂死
 /// 逐文件打点会让日志静默 25 分钟（2026-09-27 实测）→ 可读性硬约束 3 要求有反馈。
 const BIG_FILE_TICK: u64 = 512 * 1024 * 1024;
 
@@ -1460,6 +1474,12 @@ mod tests {
         assert!(always_copy("minute_v2.duckdb", 1));
         assert!(always_copy("x/min5_qfq.duckdb", 1));
         assert!(always_copy("minute_v2.duckdb.wal", 1));
+        // DuckLake SQLite catalog 三兄弟：就地改写 → 一律实拷（2026-09-28）
+        assert!(always_copy("ducklake/catalog.db", 1));
+        assert!(always_copy("ducklake/catalog.db-wal", 1));
+        assert!(always_copy("ducklake/catalog.db-shm", 1));
+        // lake 数据文件写后不改（新文件 + catalog 登记）→ 可安全硬链接
+        assert!(!always_copy("ducklake/data/2026-09/data.parquet", 1 << 20));
         assert!(always_copy("tushare_token.local", 56));
         assert!(always_copy("_state/v2_health.json", 100));
         assert!(always_copy("_state/财务/质检.json", 100));

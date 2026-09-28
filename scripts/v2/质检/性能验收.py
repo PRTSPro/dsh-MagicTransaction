@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""T4 验收 + 性能矩阵:业务层(minute_v2.duckdb) vs 事实层(parquet_v2)
+"""T4 验收 + 性能矩阵:业务层(DuckLake) vs 事实层(parquet_v2)
 
 验收:行数对账 / import_log 完整性 / 复权值抽查
 矩阵:6 类查询 × 2 层,各跑 2 轮(第一轮冷、第二轮热),报告命中行数
@@ -12,8 +12,9 @@ from datetime import date, timedelta
 from pathlib import Path
 
 import duckdb
+from _common import LAKE_ATTACH, LAKE_DATA
 
-BIZ = "F:/A-data/minute_v2.duckdb"
+LAKE_DESC = "ducklake(catalog+data, 2026-09-28 起)"
 RAW_ALL = "F:/A-data/parquet_v2/1min/**/*.parquet"
 V2 = Path(r"F:\A-data\parquet_v2\1min")
 FAC_DIR = Path(r"F:\A-data\parquet_v2\adj_factor")
@@ -54,7 +55,9 @@ def conn(attach_biz=False):
     c.execute("SET threads=6")
     c.execute("SET memory_limit='10GB'")
     if attach_biz:
-        c.execute(f"ATTACH '{BIZ}' AS biz (READ_ONLY)")
+        c.execute("LOAD ducklake")
+        c.execute("LOAD sqlite")
+        c.execute(f"ATTACH '{LAKE_ATTACH}' AS biz (DATA_PATH '{LAKE_DATA}', READ_ONLY)")
     return c
 
 
@@ -73,7 +76,9 @@ w("=" * 78)
 # ============ 〇、库内容(到底存了什么) ============
 w("\n【〇、业务库内容】")
 c = conn(attach_biz=True)
-w(f"  文件: {BIZ}  {Path(BIZ).stat().st_size / 1024**3:.2f} GB")
+_lake_root = Path(r"F:\A-data\ducklake")
+_lake_gb = sum(p.stat().st_size for p in _lake_root.rglob("*") if p.is_file()) / 1024**3
+w(f"  库: {LAKE_DESC}  {_lake_gb:.2f} GB")
 objs = c.execute("""
     SELECT table_name, estimated_size FROM duckdb_tables()
      WHERE database_name='biz' ORDER BY table_name""").fetchall()
@@ -101,7 +106,7 @@ w(f"  业务层 minute_1_adj: {biz_n:,} 行 / {biz_codes:,} 标的 / {t_min} ~ {
 
 raw_n = c.execute(f"SELECT COUNT(*) FROM read_parquet('{RAW_ALL}')").fetchone()[0]
 w(f"  事实层 原始:        {raw_n:,} 行")
-w(f"  差额:               {raw_n - biz_n:,} 行(构成见下:NULL价占位 + 无因子标的行)")
+w(f"  差额:               {raw_n - biz_n:,} 行(构成见下:NULL价占位 + 无因子标的行 + 过滤坏值)")
 
 
 def diff_check():
@@ -114,12 +119,15 @@ def diff_check():
         SELECT COUNT(*) FROM read_parquet('{RAW_ALL}') m
           LEFT JOIN fac f ON m.ts_code=f.ts_code AND CAST(m.trade_time AS DATE)=f.d
          WHERE m.open IS NOT NULL AND m.close IS NOT NULL AND f.d IS NULL""").fetchone()[0]
-    return nullp, nofac
+    # 第三桶:build-biz 过滤的"不可能值"(任一价≤0 或 vol<0),记 quality_events(2026-09-27 起)
+    bad = c.execute("SELECT COUNT(*) FROM biz.quality_events "
+                    "WHERE layer='minute_1_adj' AND action='dropped_at_build_biz'").fetchone()[0]
+    return nullp, nofac, bad
 
 
-nullp, nofac = diff_check()
-w(f"  差额构成:           NULL占位 {nullp:,} + 无因子标的 {nofac:,} = {nullp + nofac:,}")
-w(f"  对账判定:           {'✓ 完全一致' if nullp + nofac == raw_n - biz_n else '✗ 不一致!'}")
+nullp, nofac, bad = diff_check()
+w(f"  差额构成:           NULL占位 {nullp:,} + 无因子标的 {nofac:,} + 过滤坏值 {bad:,} = {nullp + nofac + bad:,}")
+w(f"  对账判定:           {'✓ 完全一致' if nullp + nofac + bad == raw_n - biz_n else '✗ 不一致!'}")
 
 log_n, log_sum = c.execute(
     "SELECT COUNT(*), SUM(rows) FROM biz.import_log WHERE freq='1min'").fetchone()

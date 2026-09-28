@@ -229,10 +229,23 @@ fn fact_missing_days(conn: &Connection, months_back: usize) -> Result<Vec<String
     Ok(fact_days)
 }
 
-/// 业务层:minute_v2.duckdb import_log(1min)
+/// 业务层:DuckLake(catalog=SQLite,数据=parquet)import_log(1min)
 fn sec_biz(basis_fact: Option<&str>) -> Section {
     let name = "biz_1min";
-    let conn = match ro_open("F:/A-data/minute_v2.duckdb") {
+    let conn = match (|| -> Result<Connection, duckdb::Error> {
+        let c = Connection::open_in_memory()?;
+        c.execute("SET autoinstall_known_extensions = false", [])?;
+        c.execute("SET autoload_known_extensions = false", [])?;
+        c.execute("LOAD ducklake", [])?;
+        c.execute("LOAD sqlite", [])?;
+        c.execute(
+            "ATTACH 'ducklake:sqlite:F:/A-data/ducklake/catalog.db' AS dkl \
+             (DATA_PATH 'F:/A-data/ducklake/data', READ_ONLY)",
+            [],
+        )?;
+        c.execute("USE dkl", [])?;
+        Ok(c)
+    })() {
         Ok(c) => c,
         Err(e) if is_lock_err(&e) => {
             return Section {

@@ -10,7 +10,8 @@ import pandas as pd
 
 from _common import duck, out
 
-BIZ = "F:/A-data/minute_v2.duckdb"
+LAKE_ATTACH = "ducklake:sqlite:F:/A-data/ducklake/catalog.db"   # 业务层(2026-09-28 DuckLake 切换)
+LAKE_DATA = "F:/A-data/ducklake/data"
 IND = "F:/A-data/indicators.duckdb"
 # freq: (业务层输入表, 时间列, 每日根数)
 FREQS = {"day": ("day_adj", "trade_date", 1), "30min": ("minute_30_adj", "trade_time", 8),
@@ -155,7 +156,9 @@ def main(allow_partial=False):
         return "SKIP", []
     fails, warns = [], []
     con = duck()
-    con.execute(f"ATTACH '{BIZ}' AS biz (READ_ONLY)")
+    con.execute("LOAD ducklake")
+    con.execute("LOAD sqlite")
+    con.execute(f"ATTACH '{LAKE_ATTACH}' AS biz (DATA_PATH '{LAKE_DATA}', READ_ONLY)")
     con.execute(f"ATTACH '{IND}' AS ind (READ_ONLY)")
 
     # --- 1 各频率:存在性 + 记账对账 + 滞后 ---

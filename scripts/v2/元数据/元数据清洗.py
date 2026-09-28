@@ -19,7 +19,7 @@ import pandas as pd
 META_DIR = Path(r"F:\A-data\元数据")
 META = META_DIR / "全量标的_含退市.csv"
 V2_RAW = "F:/A-data/parquet_v2/1min/**/*.parquet"
-DB = r"F:/A-data/minute_v2.duckdb"
+# 2026-09-28 DuckLake 切换:业务层 = ducklake(catalog+data),连接见下方 ATTACH 段
 t0 = time.time()
 
 
@@ -120,7 +120,12 @@ log(f"缺因子清单.csv: {len(gap)} 只 / {gap['gap_rows'].sum():,} 行")
 u_path = (META_DIR / "标的可用性.csv").as_posix()
 g_path = (META_DIR / "缺因子清单.csv").as_posix()
 con.close()
-con = duckdb.connect(DB)            # 显式连业务库(此前误连内存库)
+con = duckdb.connect()              # 2026-09-28 DuckLake 切换:业务层 = ducklake
+con.execute("LOAD ducklake")
+con.execute("LOAD sqlite")
+con.execute("ATTACH 'ducklake:sqlite:F:/A-data/ducklake/catalog.db' AS biz "
+            "(DATA_PATH 'F:/A-data/ducklake/data')")
+con.execute("USE biz")
 con.execute(f"""CREATE OR REPLACE TABLE stock_universe AS
                 SELECT * FROM read_csv_auto('{u_path}')""")
 con.execute(f"""CREATE OR REPLACE TABLE factor_gap AS

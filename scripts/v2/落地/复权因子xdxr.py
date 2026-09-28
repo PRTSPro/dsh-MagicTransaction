@@ -56,8 +56,14 @@ def market_of(code: str) -> int:
 def universe_all():
     """全部标的(含北交所——因子需要全市场;腾讯分钟不覆盖 BSE 但因子仍需)"""
     import duckdb
-    con = duckdb.connect(str(ROOT / "minute_v2.duckdb"), read_only=True)
-    rows = con.execute("SELECT ts_code FROM stock_universe WHERE is_delisted = FALSE").fetchall()
+    # 2026-09-28 起:业务层 = ducklake(minute_v2.duckdb 已退役)
+    con = duckdb.connect()
+    con.execute("LOAD ducklake")
+    con.execute("LOAD sqlite")
+    con.execute("ATTACH 'ducklake:sqlite:F:/A-data/ducklake/catalog.db' "
+                "AS bizck (DATA_PATH 'F:/A-data/ducklake/data', READ_ONLY)")
+    rows = con.execute(
+        "SELECT ts_code FROM bizck.stock_universe WHERE is_delisted = FALSE").fetchall()
     con.close()
     return sorted(r[0] for r in rows)
 

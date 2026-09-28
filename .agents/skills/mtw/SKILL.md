@@ -27,10 +27,10 @@ whenToUse: "当用户输入 /mtw，或说「打开控制台 / 打开交易模拟
 - ❌ keeper 自愈（Windows 计划任务 `sim_train_console_keeper`）已按用户要求退役，不再有离线兜底
 - ✅ **日更不再互斥（Rust 转正后）**：Rust serve 每请求开连接、不持常驻只读连接 → 控制台常开也能跑 `build-biz` / `build-ind`；只有回退到 Python 路径时才需先停控制台（AGENTS.md 硬约束 4）
 - ⚠️ **Rust 常驻会锁住 exe**：控制台跑着时 `build.py build` 会因 `failed to remove sim_train.exe`（os error 5）失败 → 改 Rust 代码前先停控制台，build 完重新 `/mtw`
-- ⚠️ **sim_train 消费查询默认连只读镜像**（2026-09-27 本轮）：读行情/指标默认连
-  `F:\A-data\mirror\minute_v2.duckdb` + `indicators.duckdb`（日更 ⑨b 步 `md_tools mirror --verify`
-  刷新,~20 分钟）；控制台开着看的是镜像数据,可能滞后主库最多一个日更周期；
-  要最新数据用 env `SIM_TRAIN_DB_V2`/`SIM_TRAIN_DB_IND` 指回主库。
+- ⚠️ **sim_train 数据源（2026-09-28 lake 切换）**：行情读业务层 lake（`ducklake:sqlite:F:/A-data/ducklake/catalog.db`，
+  market/config 均已切，镜像 `mirror\minute_v2.duckdb` 退役）；指标仍读只读镜像
+  `F:\A-data\mirror\indicators.duckdb`（日更 ⑨b `md_tools mirror --verify` 刷新）；
+  要最新行情 lake 本就 MVCC 并发、指标用 env `SIM_TRAIN_DB_IND` 指回主库。
 
 > 下面步骤 1~4 的命令**走 Rust 实现**（2026-09-23 波3 三项验收通过后转正）；要回退见文末「Rust 转正与回退」。
 

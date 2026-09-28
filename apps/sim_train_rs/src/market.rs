@@ -1,9 +1,11 @@
 //! 只读行情访问层 —— 对齐 market.py 的 info/prev_close/bar_at/count。
 //! 硬约束：业务库一律 read_only 打开（AGENTS.md 硬约束 1）；只连 v2，不碰 indicators。
-//! 2026-09-27 下游升级：默认连只读镜像（日更 ⑨b mirror 刷新），与写窗口解耦。
-use duckdb::{AccessMode, Config, Connection};
+//! 2026-09-28 DuckLake 切换：业务层 = lake（ducklake\，SQLite catalog + parquet），
+//! mirror\minute_v2.duckdb 镜像退役；只读语义由 ATTACH ... (READ_ONLY) 保证。
+use duckdb::Connection;
 
-const DB_V2: &str = "F:/A-data/mirror/minute_v2.duckdb";
+const DUCKLAKE_ATTACH: &str = "ducklake:sqlite:F:/A-data/ducklake/catalog.db";
+const DUCKLAKE_DATA: &str = "F:/A-data/ducklake/data";
 
 /// 对齐 _iso()/datetime.isoformat()：datetime 用 T 分隔（DATE 无差别）
 pub fn py_iso_time(v: &str) -> String {
@@ -85,16 +87,24 @@ pub struct Bar {
 
 impl Market {
     pub fn open() -> Result<Self, String> {
-        let config = Config::default()
-            .access_mode(AccessMode::ReadOnly)
-            .map_err(|e| format!("业务库只读配置失败：{e}"))?;
-        let conn = Connection::open_with_flags(DB_V2, config)
-            .map_err(|e| format!("打开业务库失败：{e}"))?;
+        let conn = Connection::open_in_memory().map_err(|e| format!("打开内存库失败：{e}"))?;
         // 防 icu 等扩展联网 autoload(坏代理下无限挂死,2026-09-24 实锤);
         // 2026-09-26 审查 P1-R2:此前长驻 serve/tui 的行情连接未设防
         conn.execute("SET autoinstall_known_extensions = false", [])
             .and_then(|_| conn.execute("SET autoload_known_extensions = false", []))
             .map_err(|e| format!("设置扩展防护失败：{e}"))?;
+        // 2026-09-28 DuckLake 切换：内存库 + LOAD 扩展 + ATTACH(READ_ONLY) + USE
+        // 与 apps\sim_train\config.py connect_v2 / md_tools ducklake_attach 同构
+        conn.execute("LOAD ducklake", [])
+            .and_then(|_| conn.execute("LOAD sqlite", []))
+            .map_err(|e| format!("加载 lake 扩展失败：{e}"))?;
+        conn.execute(
+            &format!("ATTACH '{DUCKLAKE_ATTACH}' AS v2 (DATA_PATH '{DUCKLAKE_DATA}', READ_ONLY)"),
+            [],
+        )
+        .map_err(|e| format!("挂载业务层 lake 失败：{e}"))?;
+        conn.execute("USE v2", [])
+            .map_err(|e| format!("切换默认库失败：{e}"))?;
         Ok(Self { conn })
     }
 

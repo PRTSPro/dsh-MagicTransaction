@@ -22,8 +22,12 @@ def src_codes_from_universe():
     """
     import duckdb
     try:
-        b = duckdb.connect(r"F:\A-data\minute_v2.duckdb", read_only=True)
-        rows = b.execute("SELECT ts_code FROM stock_universe WHERE has_data").fetchall()
+        b = duckdb.connect()
+        b.execute("LOAD ducklake")
+        b.execute("LOAD sqlite")
+        b.execute("ATTACH 'ducklake:sqlite:F:/A-data/ducklake/catalog.db' "
+                  "AS bizck (DATA_PATH 'F:/A-data/ducklake/data', READ_ONLY)")
+        rows = b.execute("SELECT ts_code FROM bizck.stock_universe WHERE has_data").fetchall()
         b.close()
         return {r[0] for r in rows}
     except Exception as e:

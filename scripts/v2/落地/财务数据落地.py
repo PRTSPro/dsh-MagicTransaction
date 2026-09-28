@@ -72,12 +72,17 @@ TOKEN = _token()
 
 
 def all_codes():
-    """标的全集(含退市):minute_v2.duckdb.stock_universe。
-    2026-09-26 审查 P0-5:原来源 parquet/1min 已随 v1 退役删除,glob 得空集 → 静默零拉取。"""
+    """标的全集(含退市):业务层 lake 的 stock_universe。
+    2026-09-26 审查 P0-5:原来源 parquet/1min 已随 v1 退役删除,glob 得空集 → 静默零拉取。
+    2026-09-28 起:业务层 = ducklake(minute_v2.duckdb 已退役)。"""
     import duckdb
-    con = duckdb.connect(str(ROOT / "minute_v2.duckdb"), read_only=True)
+    con = duckdb.connect()
+    con.execute("LOAD ducklake")
+    con.execute("LOAD sqlite")
+    con.execute("ATTACH 'ducklake:sqlite:F:/A-data/ducklake/catalog.db' "
+                "AS bizck (DATA_PATH 'F:/A-data/ducklake/data', READ_ONLY)")
     try:
-        rows = con.execute("SELECT ts_code FROM stock_universe").fetchall()
+        rows = con.execute("SELECT ts_code FROM bizck.stock_universe").fetchall()
     finally:
         con.close()
     return sorted(r[0] for r in rows)
@@ -684,9 +689,8 @@ def run_incremental(codes, apis, dry_run=False, ws=None, we=None):
 
 
 def register_views():
-    """把 parquet 注册为 minute_v2.duckdb 视图(幂等;库被占用则跳过)"""
+    """把 parquet 注册为业务层 lake 视图(幂等;2026-09-28 起原 minute_v2.duckdb 已退役)"""
     import duckdb
-    db = ROOT / "minute_v2.duckdb"
     for api in FIELDS:
         files = sorted((ROOT / "parquet_v2" / api).glob("????.parquet"))
         if not files:
@@ -694,14 +698,19 @@ def register_views():
             continue
         lst = ", ".join(f"'{p.as_posix()}'" for p in files)
         try:
-            con = duckdb.connect(str(db))
+            con = duckdb.connect()
+            con.execute("LOAD ducklake")
+            con.execute("LOAD sqlite")
+            con.execute("ATTACH 'ducklake:sqlite:F:/A-data/ducklake/catalog.db' "
+                        "AS bizck (DATA_PATH 'F:/A-data/ducklake/data')")
+            con.execute("USE bizck")
             con.execute(f"CREATE OR REPLACE VIEW {api} AS "
                         f"SELECT * FROM read_parquet([{lst}], union_by_name=true)")
             n = con.execute(f"SELECT COUNT(*) FROM {api}").fetchone()[0]
             con.close()
             log(f"[视图] {api}: {len(files)} 个年文件,{n:,} 行 ✓")
         except Exception as e:
-            log(f"[视图] {api}: 注册失败(库被占用?) {str(e)[:80]}")
+            log(f"[视图] {api}: 注册失败(lake 写入冲突?) {str(e)[:80]}")
             return
 
 

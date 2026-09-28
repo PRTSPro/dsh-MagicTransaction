@@ -22,7 +22,9 @@ use serde_json::{Value, json};
 use crate::emit;
 
 pub const DEFAULT_DB: &str = "F:/A-data/pools.duckdb";
-const BIZ_DB: &str = "F:/A-data/minute_v2.duckdb";
+/// 业务层 = DuckLake(2026-09-28 切换):ATTACH 前须 LOAD ducklake/sqlite
+const BIZ_ATTACH: &str = "ducklake:sqlite:F:/A-data/ducklake/catalog.db";
+const BIZ_DATA: &str = "F:/A-data/ducklake/data";
 /// 静态池全区间起点（远早于任何回测区间；asof 另存 pools 表作 provenance）
 const FULL_FROM: &str = "1900-01-01";
 const FULL_TO: &str = "9999-12-31";
@@ -710,10 +712,18 @@ fn do_refresh(db: &str, name: &str) -> Result<Value, String> {
     };
     let rule = rule.trim().trim_end_matches(';').trim().to_string();
 
-    // 规则引用业务库（biz. 前缀）才 ATTACH —— 日更写入窗口内报 rejected，不杀进程
+    // 规则引用业务库（biz. 前缀）才 ATTACH —— 业务层为 DuckLake,ATTACH 前须 LOAD 扩展
     if rule.to_lowercase().contains("biz.") {
+        conn.execute("LOAD ducklake", [])
+            .map_err(|e| map_dd(e, "ducklake 扩展"))?;
+        conn.execute("LOAD sqlite", [])
+            .map_err(|e| map_dd(e, "sqlite 扩展"))?;
         conn.execute(
-            &format!("ATTACH '{}' AS biz (READ_ONLY)", BIZ_DB.replace('\'', "''")),
+            &format!(
+                "ATTACH '{}' AS biz (DATA_PATH '{}', READ_ONLY)",
+                BIZ_ATTACH.replace('\'', "''"),
+                BIZ_DATA
+            ),
             [],
         )
         .map_err(|e| map_dd(e, "业务库"))?;

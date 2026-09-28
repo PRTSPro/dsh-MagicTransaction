@@ -50,7 +50,7 @@
 | `md_tools backup list` | dest、count、bytes_logical、bytes_real、free、snapshots[{stamp,tier,label,complete,files,bytes_total,bytes_copied,seconds}] |
 | `md_tools backup prune` | dry_run、deleted[]、kept、bytes_logical_freed、free_before/after |
 | `md_tools backup verify` | stamp、complete、ok、files、bytes、expected_files/bytes、duckdb[{file,ok,tables,database_size}]、parquet_sample[{file,ok,rows}]、deep[]、issues[];⚠ **核验不过 → 退出码 1**(issues 非空) |
-| `md_tools mirror` | mode(verify)、dst(镜像目录,默认 `F:\A-data\mirror\`)、src(主库 `minute_v2.duckdb`/`indicators.duckdb`)、files、bytes、elapsed_ms、ok;⚠ 仅 `mirror --verify` 在日更第 ⑨b 步整库拷贝刷新（~20 分钟），退出码 0/1；消费查询默认连镜像，env 可覆盖指回主库 |
+| `md_tools mirror` | mode(verify)、dst(镜像目录,默认 `F:\A-data\mirror\`)、src(主库 `indicators.duckdb`)、files、bytes、elapsed_ms、ok;⚠ 仅 `mirror --verify` 在日更第 ⑨b 步整库拷贝刷新（9.95 GB，约 1~2 分钟），退出码 0/1；指标消费查询默认连镜像，env 可覆盖指回主库（minute_v2 镜像已随 2026-09-28 lake 迁移退役） |
 | 落地/质检 Python 脚本 | 各自统计(landed_days/rows/failed_codes、planned_days、produced、fail_total、matched 等),结构见各脚本 emit 调用处 |
 
 ## 4. status 判定口径(全链路数据新鲜度)
@@ -69,7 +69,7 @@
 
 - **只加不改**:存量参数名永不改名(如 复权因子落地.py 的 `--日期`,传 `--date`
   会误触全量——已知陷阱);人读输出格式不变,JSON 只追加在末尾
-- 新增 `md_tools mirror` 子命令（只读镜像整库拷贝）：日更第 ⑨b 步 `mirror --verify` 刷新 `F:\A-data\mirror\`（minute_v2 152 GB + indicators 9.95 GB）；消费查询默认连镜像（AGENTS 硬约束 1），需最新数据用 env 指回主库；下游 sim_train/strategy 已切镜像（env 可覆盖）
+- 新增 `md_tools mirror` 子命令（只读镜像整库拷贝）：日更第 ⑨b 步 `mirror --verify` 刷新 `F:\A-data\mirror\indicators.duckdb`（9.95 GB）；指标消费查询默认连镜像（AGENTS 硬约束 1），需最新数据用 env 指回主库；2026-09-28 起业务层 = DuckLake（MVCC 并发，minute_v2 镜像退役，下游业务层连接全部走 lake ATTACH）
 - 新增 md_tools 子命令照 build-biz 模式:手写 argv 解析 + take_val 缺值报 bad_args +
   未知参数 fail fast(不静默忽略)+ 成功收尾构造 data + `--json` 分支
 - 帮助:md_tools 无参数或 `help/--help/-h` 打 usage(退出 0);未知子命令打 usage

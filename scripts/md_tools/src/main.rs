@@ -61,15 +61,15 @@ pub(crate) fn harden(conn: &Connection) -> Result<(), duckdb::Error> {
 
 fn usage_text() -> String {
     "usage: md_tools <build-biz | build-ind | query-ind | archive-month | status | backup> [...]
-  build-biz     --full | --date YYYYMMDD | --auto [--force] [--db DB] [--raw DIR] [--fac GLOB] [--json]
-                (--auto: 自愈补做 P = 事实层日期 − import_log 日期,幂等)
+  build-biz     --full | --date YYYYMMDD | --auto [--force] [--lake] [--db DB] [--raw DIR] [--fac GLOB] [--json]
+                (--auto: 自愈补做 P = 事实层日期 − import_log 日期,幂等;--lake: 双写 DuckLake 并行观察期)
   build-ind     --full | --date D | --start D --end D [--freq day|30min|15min|5min|1min]
                 [--codes A,B] [--warmup N] [--out DB] [--biz DB] [--force] [--dry-run] [--json]
   query-ind     --date D | --start D --end D [--freq ...] [--codes A,B] [--warmup N]
                 [--out FILE.parquet|.duckdb|.csv] [--biz DB] [--json]  (--json 须配 --out)
   archive-month --ym YYYY-MM [--raw DIR] [--dry-run] [--json]
   mirror        [--db DB] [--out PATH] [--verify] [--json]
-                (只读镜像:独占窗口内 checkpoint 后整库拷贝,解耦写时互斥与消费查询)
+                (指标库镜像:indicators.duckdb → mirror 目录,秒级;sim_train/strategy 只读解耦用)
   status        [--json]  全链路数据新鲜度（只读，秒级）
   backup        snapshot [--tier light|full] [--label S] [--dry-run] [--no-prune]
                          [--dest DIR] [--reserve-gb N] [--keep-full N] [--json]
@@ -307,7 +307,8 @@ fn import_one_day(
     if as_json {
         let data = json!({
             "mode": "date", "date": date, "forced": force && done > 0, "rows": n,
-            "dropped": dropped, "elapsed_ms": t0.elapsed().as_millis() as i64,
+            "dropped": dropped,
+            "elapsed_ms": t0.elapsed().as_millis() as i64,
         });
         println!("{}", emit::ok("build-biz", &data));
     }
@@ -350,8 +351,28 @@ fn fact_dates(root: &str) -> Result<Vec<String>, Box<dyn std::error::Error>> {
     Ok(days)
 }
 
+/// DuckLake 连接(2026-09-28 Phase 2 切换):业务层主库 = F:\A-data\ducklake\
+/// (SQLite catalog + parquet 数据,目录必须 WAL——POC 结论,见 工作区\ducklake_poc\POC报告.md)。
+pub(crate) const DUCKLAKE_ATTACH: &str = "ducklake:sqlite:F:/A-data/ducklake/catalog.db";
+pub(crate) const DUCKLAKE_DATA: &str = "F:/A-data/ducklake/data";
+
+/// 在既有连接上 LOAD ducklake 并以指定别名附加 lake(配 USE 使用)
+pub(crate) fn ducklake_attach(
+    conn: &Connection,
+    alias: &str,
+    read_only: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    conn.execute("LOAD ducklake", [])?;
+    conn.execute("LOAD sqlite", [])?;
+    let ro = if read_only { ", READ_ONLY" } else { "" };
+    conn.execute(
+        &format!("ATTACH '{DUCKLAKE_ATTACH}' AS {alias} (DATA_PATH '{DUCKLAKE_DATA}'{ro})"),
+        [],
+    )?;
+    Ok(())
+}
+
 fn cmd_build_biz(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let mut db = String::from("F:/A-data/minute_v2.duckdb");
     let mut raw = String::from("F:/A-data/parquet_v2/1min"); // 事实层目录(按月/按日)
     let mut fac = String::from("F:/A-data/parquet_v2/adj_factor/*.parquet");
     let mut full = false;
@@ -362,10 +383,6 @@ fn cmd_build_biz(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--db" => {
-                i += 1;
-                db = take_val(args, i, "--db")?;
-            }
             "--raw" => {
                 i += 1;
                 raw = take_val(args, i, "--raw")?;
@@ -393,11 +410,13 @@ fn cmd_build_biz(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         return Err("bad_args: --auto 与 --full/--date 互斥".into());
     }
     out(&format!(
-        "[build-biz] db={db} full={full} date={date} auto={auto} force={force}"
+        "[build-biz] lake={DUCKLAKE_ATTACH} full={full} date={date} auto={auto} force={force}"
     ));
 
-    let conn = Connection::open(&db)?;
+    let conn = Connection::open_in_memory()?;
     harden(&conn)?;
+    ducklake_attach(&conn, "biz", false)?;
+    conn.execute("USE biz", [])?;
     conn.execute("SET threads=6", [])?;
     conn.execute("SET memory_limit='10GB'", [])?;
     conn.execute("SET temp_directory='D:/_duckdb_tmp'", [])?;
@@ -863,8 +882,10 @@ fn cmd_archive_month(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
 /// 独占窗口内 CHECKPOINT 落盘 → 持连接拷贝 .duckdb(.wal 残留则一并) → 原子上位;
 /// --verify 对拍 minute_1_adj 行数。镜像期间独占源库(连接全程持有),完成后立刻释放。
 fn cmd_mirror(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let mut db = String::from("F:/A-data/minute_v2.duckdb");
-    let mut outp = String::from("F:/A-data/mirror/minute_v2.duckdb");
+    // 2026-09-28 DuckLake 切换:minute_v2 镜像退役(lake 原生并发,无需副本);
+    // mirror 保留唯一职责 = indicators.duckdb 镜像(sim_train/strategy 只读长连接解耦 build-ind 写窗口)
+    let mut db = String::from("F:/A-data/indicators.duckdb");
+    let mut outp = String::from("F:/A-data/mirror/indicators.duckdb");
     let mut verify = false;
     let mut as_json = false;
     let mut i = 0;
@@ -924,7 +945,7 @@ fn cmd_mirror(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let _ = std::fs::remove_file(&bak);
     let _ = std::fs::remove_file(format!("{bak}.wal"));
     // 指标库镜像(2026-09-27 下游升级):同目录 indicators.duckdb 一并刷新,
-    // sim_train/strategy 的只读长连接从此与 build-ind 写入解耦;源不存在则跳过。
+    // sim_train/strategy 的只读长连接从此与 build-ind 写入解耦;源不存在或源即指标库则跳过。
     let mut ind_bytes: u64 = 0;
     let ind_src = Path::new(&db)
         .parent()
@@ -934,7 +955,7 @@ fn cmd_mirror(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         .parent()
         .map(|p| p.join("indicators.duckdb"))
         .unwrap_or_default();
-    if ind_src.exists() {
+    if ind_src.exists() && ind_src != Path::new(&db) {
         let ind_tmp = format!("{}.tmp", ind_out.to_string_lossy());
         let ind_bak = format!("{}.bak", ind_out.to_string_lossy());
         let _ = std::fs::remove_file(&ind_tmp);
@@ -954,15 +975,21 @@ fn cmd_mirror(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         ind_bytes as f64 / 2f64.powf(30.0)
     ));
     let rows = if verify {
+        // 对拍表随源库选择:indicators → ind_day,其余(如历史 minute_v2)→ minute_1_adj
+        let vtab = if db.ends_with("indicators.duckdb") {
+            "ind_day"
+        } else {
+            "minute_1_adj"
+        };
         let cfg = duckdb::Config::default().access_mode(duckdb::AccessMode::ReadOnly)?;
         let m = Connection::open_with_flags(&outp, cfg)?;
         harden(&m)?;
-        let n_mir: i64 = m.query_row("SELECT COUNT(*) FROM minute_1_adj", [], |r| r.get(0))?;
+        let n_mir: i64 = m.query_row(&format!("SELECT COUNT(*) FROM {vtab}"), [], |r| r.get(0))?;
         drop(m);
         let cfg2 = duckdb::Config::default().access_mode(duckdb::AccessMode::ReadOnly)?;
         let s = Connection::open_with_flags(&db, cfg2)?;
         harden(&s)?;
-        let n_src: i64 = s.query_row("SELECT COUNT(*) FROM minute_1_adj", [], |r| r.get(0))?;
+        let n_src: i64 = s.query_row(&format!("SELECT COUNT(*) FROM {vtab}"), [], |r| r.get(0))?;
         drop(s);
         if n_mir != n_src {
             return Err(format!(
@@ -970,10 +997,7 @@ fn cmd_mirror(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             )
             .into());
         }
-        out(&format!(
-            "{} [mirror] verify: minute_1_adj {n_mir} 行一致",
-            ts()
-        ));
+        out(&format!("{} [mirror] verify: {vtab} {n_mir} 行一致", ts()));
         n_mir
     } else {
         0
@@ -983,7 +1007,7 @@ fn cmd_mirror(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "mode": "mirror", "out": outp, "bytes": bytes as i64,
             "ind_bytes": ind_bytes as i64,
             "wal_bytes": wal_bytes as i64, "seconds": secs, "verified": verify,
-            "rows_minute_1_adj": rows,
+            "rows_verified": rows,
             "elapsed_ms": t0.elapsed().as_millis() as i64,
         });
         println!("{}", emit::ok("mirror", &data));

@@ -25,7 +25,7 @@ import duckdb
 ROOT = Path(r"F:\A-data")
 META = ROOT / "元数据" / "中证调样公告"
 POOL_DB = ROOT / "pools.duckdb"
-ORACLE_DB = ROOT / "minute_v2.duckdb"
+# 2026-09-28 起:业务层 = ducklake(ORACLE_DB 常量退役,连接改 ATTACH 模式,见 bare_to_ts_map)
 
 TARGETS = {"000906": "中证800", "000300": "沪深300", "000905": "中证500"}
 NAME2CODE = {"中证800": "000906", "沪深300": "000300", "中证500": "000905"}
@@ -221,9 +221,14 @@ def collect_events():
 
 # ---------------- 区间重建 ----------------
 def bare_to_ts_map():
-    con = duckdb.connect(str(ORACLE_DB), read_only=True)
+    # 2026-09-28 起:业务层 = ducklake(minute_v2.duckdb 已退役)
+    con = duckdb.connect()
+    con.execute("LOAD ducklake")
+    con.execute("LOAD sqlite")
+    con.execute("ATTACH 'ducklake:sqlite:F:/A-data/ducklake/catalog.db' "
+                "AS bizck (DATA_PATH 'F:/A-data/ducklake/data', READ_ONLY)")
     try:
-        rows = con.execute("SELECT ts_code FROM stock_universe").fetchall()
+        rows = con.execute("SELECT ts_code FROM bizck.stock_universe").fetchall()
     finally:
         con.close()
     return {ts.split(".")[0]: ts for (ts,) in rows}

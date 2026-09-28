@@ -5,6 +5,8 @@
 *.duckdb
 # 只读镜像(2026-09-27 下游升级:整目录不入库)
 mirror/
+# DuckLake 业务层(2026-09-28:82GB SQLite catalog + parquet,数据资产不入 git;备份走 G 盘快照)
+ducklake/
 *.duckdb.wal
 *.bin
 *.gz
