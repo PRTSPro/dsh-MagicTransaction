@@ -607,7 +607,10 @@ fn cmd_build_biz(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
         let mut done_rows = 0i64;
         for d in &pending {
-            let (n, _) = import_one_day(&conn, &raw, &fac, d, false, false)?;
+            // 2026-09-28 修复:fact_dates 与 import_log 均产出带连字符日期(2026-09-28),
+            // import_one_day 须 YYYYMMDD 紧凑格式——此前有真实待补日时必报
+            // "bad_args: --date 须为 YYYYMMDD"(无待补日静默跳过,故未早暴露)
+            let (n, _) = import_one_day(&conn, &raw, &fac, &d.replace('-', ""), false, false)?;
             done_rows += n;
         }
         out(&format!(

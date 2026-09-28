@@ -156,6 +156,10 @@ def main(allow_partial=False):
         return "SKIP", []
     fails, warns = [], []
     con = duck()
+    # lake 化后 day_adj 全表窗口(compare_market_day)在 threads=6 下超 6GB OOM
+    # (2026-09-28 首个 lake 日更实测;探针实测 threads=2 + 关顺序保持 5.8s 通过)
+    con.execute("SET threads=2")
+    con.execute("SET preserve_insertion_order=false")
     con.execute("LOAD ducklake")
     con.execute("LOAD sqlite")
     con.execute(f"ATTACH '{LAKE_ATTACH}' AS biz (DATA_PATH '{LAKE_DATA}', READ_ONLY)")

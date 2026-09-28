@@ -44,6 +44,9 @@ def duck():
     con = duckdb.connect()
     con.execute("SET threads=6")
     con.execute("SET memory_limit='6GB'")
+    # 溢写目录(AGENTS.md 硬约束8):内存库连接不设 temp_directory 时,
+    # 大窗口排序超限直接 OOM 而非溢写(2026-09-28 lake 化后 day_adj 全表窗口实测触发)
+    con.execute("SET temp_directory='F:/A-data/_tmp/duck_spill'")
     return con
 
 

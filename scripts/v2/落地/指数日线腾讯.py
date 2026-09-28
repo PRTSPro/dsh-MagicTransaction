@@ -405,8 +405,9 @@ def run_daily(args):
     end_s = f"{end[:4]}-{end[4:6]}-{end[6:]}"
     rows_by_date, fails = pull_window(INDEXES, start_s, end_s, len(days) + 5)
     n_file, n_db, bad = write_and_load(con, days, rows_by_date, force=bool(args.日期))
-    if args.日期:
-        refresh_universe(con)
+    # 日更路径同样刷新 index_universe(2026-09-28 修复:原先仅 --日期 路径刷新,
+    # 导致日更后 universe.last_date 滞后,T7 一致性检查 FAIL)
+    refresh_universe(con)
     log(f"日更完成:事实层 {n_file} 日 / 入库 {n_db} 日 / sanity 违例 {bad} / "
         f"失败 {len(fails)} 只 / 耗时 {time.time()-t0:.0f}s")
     if fails:
