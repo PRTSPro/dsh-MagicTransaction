@@ -232,10 +232,15 @@ def test_perf_single() -> None:
     print("[5] 性能（验收②：单标的 17 年 < 1s，真实数据短连接）")
     import duckdb
     try:
-        con = duckdb.connect(r"F:\A-data\minute_v2.duckdb", read_only=True)
+        # 2026-09-28 起:业务层 = ducklake(minute_v2.duckdb 已退役)
+        con = duckdb.connect()
+        con.execute("LOAD ducklake")
+        con.execute("LOAD sqlite")
+        con.execute("ATTACH 'ducklake:sqlite:F:/A-data/ducklake/catalog.db' "
+                    "AS bizck (DATA_PATH 'F:/A-data/ducklake/data', READ_ONLY)")
         df = con.execute(
             "SELECT ts_code, trade_date AS time, open, high, low, close, vol, amount "
-            "FROM day_adj WHERE ts_code='600519.SH' ORDER BY trade_date").df()
+            "FROM bizck.day_adj WHERE ts_code='600519.SH' ORDER BY trade_date").df()
         con.close()
     except Exception as e:  # noqa: BLE001
         ok("读取真实日线（库不可用则跳过）", False, f"跳过：{e}")
@@ -266,13 +271,18 @@ def test_perf_full_market() -> None:
     try:
         # 快照生成（方案 §4.4：一次性导出，回测只读快照）
         t0 = time.perf_counter()
-        con = duckdb.connect(r"F:\A-data\minute_v2.duckdb", read_only=True)
+        # 2026-09-28 起:业务层 = ducklake(minute_v2.duckdb 已退役)
+        con = duckdb.connect()
+        con.execute("LOAD ducklake")
+        con.execute("LOAD sqlite")
+        con.execute("ATTACH 'ducklake:sqlite:F:/A-data/ducklake/catalog.db' "
+                    "AS bizck (DATA_PATH 'F:/A-data/ducklake/data', READ_ONLY)")
         con.execute("PRAGMA memory_limit='4GB'")     # AGENTS.md 硬约束 8：测试脚本 4GB 级起步
         con.execute("PRAGMA threads=4")
         con.execute(f"PRAGMA temp_directory='{tmp}'")
         con.execute(
             f"COPY (SELECT ts_code, trade_time AS time, open, high, low, close, vol, amount "
-            f"FROM minute_30_adj ORDER BY ts_code, trade_time) TO '{snap.replace(chr(92), '/')}' "
+            f"FROM bizck.minute_30_adj ORDER BY ts_code, trade_time) TO '{snap.replace(chr(92), '/')}' "
             f"(FORMAT PARQUET)")
         con.close()
         t_snap = time.perf_counter() - t0

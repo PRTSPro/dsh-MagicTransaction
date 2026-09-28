@@ -38,8 +38,17 @@ import duckdb
 from .errors import BadArgs
 
 FIN_DUCKDB = r"F:\A-data\financial.duckdb"
-# 2026-09-27 下游升级:默认连只读镜像(日更 ⑨b mirror 刷新)
-BIZ_DUCKDB = r"F:\A-data\mirror\minute_v2.duckdb"
+
+
+def _connect_biz():
+    """业务层(DuckLake)只读连接:USE biz 后表名无前缀(2026-09-28 切换)"""
+    con = duckdb.connect()
+    con.execute("LOAD ducklake")
+    con.execute("LOAD sqlite")
+    con.execute("ATTACH 'ducklake:sqlite:F:/A-data/ducklake/catalog.db' AS biz "
+                "(DATA_PATH 'F:/A-data/ducklake/data', READ_ONLY)")
+    con.execute("USE biz")
+    return con
 
 
 def _sha256(path: str) -> str:
@@ -147,7 +156,7 @@ def run_snapshot(*, spec: list[str], start: str, end: str, out: str,
         raise BadArgs(f"池解析为空：{spec}（检查池名与区间）")
 
     t0 = time.perf_counter()
-    biz = duckdb.connect(BIZ_DUCKDB, read_only=True)
+    biz = _connect_biz()
     try:
         # 资源纪律（2026-09-27，AGENTS.md 硬约束 8）：温和上限 + 溢写目录；
         # 遗留快照路径勿再抄历史 14GB 惯例（交互机 32GB 会被顶满）
