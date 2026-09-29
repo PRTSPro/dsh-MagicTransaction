@@ -26,6 +26,7 @@
 | 工作区目录 / 命名 / 存放边界细则 | .agents/docs/文件与工作区约定.md |
 | sim_train 迁移进度 / 契约映射（Python→Rust） | .agents/docs/sim_train迁Rust契约映射.md |
 | 回测产物规范（策略层，参照 CHESHI 规则） | .agents/docs/回测产物规范.md |
+| **对拍验收**（改动配可证伪的对拍 / 四种形式判据 / 留痕与例外登记） | .agents/docs/对拍规范.md |
 | 备份 / 灾备 / 快照 / 自动备份 hook / 恢复演练 | .agents/docs/备份体系.md |
 | 技能库（按域：数据 / 备份 / 策略文件 / 回测 / 股票池 / 数据源 / 文档同步 / `/mtw`） | .agents/skills/<名字>/SKILL.md |
 
