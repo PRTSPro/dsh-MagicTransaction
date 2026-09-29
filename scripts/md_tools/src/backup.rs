@@ -57,12 +57,27 @@ const EXCLUDE_PREFIXES: &[&str] = &[
     "_tmp",                    // 溢写与临时产物
     "scripts/md_tools/target", // Rust 构建产物 7.15 GB，可重建（build.py build --release）
     "parquet_v2_test",         // 测试事实层
+    "mirror",                  // 指标只读镜像（2026-09-29 已退役删除；条目保留以防再被建出）
+    "apps/sim_train_rs/tests/fixtures/work", // Rust 端测试现场（journal/lock/seed 运行产物，可重建）
+                                             // ⚠ 2026-09-29 修正：ducklake_ind / ducklake_bt 曾误列于此 —— 本列表是"任何档都不进"，
+                                             //   导致 full 档名不副实（dry-run 与 light 同值）。现两个 lake 一律**随 light 档走**：
+                                             //   bt 静态冻结（文件不再改写 → 首拷后全走硬链接，零增量）；
+                                             //   ind 为日更产物（每次 build 新增 data 文件，日常增量百 MB 级）。
+                                             //   六个 lake（biz/fin/idx/pools/ind/bt）自此全部纳入 light 档。
 ];
 
 /// light 档排除的大库（可重建；恢复配方见 .agents/docs/关键路径与数据规格.md 与备份清单）
 /// 2026-09-28 起 minute_v2.duckdb 已随 DuckLake 迁移退役删除；
 /// 业务层 lake（ducklake\ 82 GB）**不排除**——catalog.db 不可重建，随 light 档走
-const BIG_DBS: &[&str] = &["indicators.duckdb", "backtest_kline.duckdb"];
+///
+/// 2026-09-29 五库 DuckLake 化后：indicators/index/financial/pools 的数据已进各自 lake
+/// （ind 走 EXCLUDE_PREFIXES，fin/idx/pools 随 light 档）；这两个单体 .duckdb 只剩
+/// "迁移前回滚副本"身份，删旧库前仍需跳过（避免把 ~42 GB 回滚副本当权威资产备份）。
+/// 2026-09-29：五个旧单体库已按"仓库只留最前沿、冗余交给快照"删除 → 本列表暂无跳过对象。
+/// 机制保留：将来若再出现"可重建的大文件/目录"，仍可用它做 light 档豁免（记指纹不拷内容）。
+/// 注意与 EXCLUDE_PREFIXES 的区别：本列表**只豁免 light 档**（full 档会纳入），
+/// 后者是任何档都不进 —— 需要"能重建但 full 想留一份"的东西放这里。
+const BIG_DBS: &[&str] = &[];
 
 // ---------------------------------------------------------------- Windows 系统调用
 // 零依赖取「本地时间」与「磁盘余量」：std 在 stable 上既无 available_space，
@@ -843,9 +858,11 @@ pub fn cmd_snapshot(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             human_bytes(need)
         ));
     }
+    let data_anchor_value = data_anchor().unwrap_or(json!(null));
     let manifest = json!({
         "schema": 1,
         "stamp": stamp,
+        "data_anchor": data_anchor_value,
         "tier": a.tier,
         "label": a.label,
         "started_at": started_at,
@@ -872,7 +889,7 @@ pub fn cmd_snapshot(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "skipped_big_dbs": plan.skipped_big,
         "unreadable": plan.unreadable,
         "symlinks_skipped": plan.symlinks,
-        "restore": "把 <快照>/repo/* 回拷到 F:/A-data 即为该时刻整仓；light 档另需按 skipped_big_dbs 重建三大库",
+        "restore": "把 <快照>/repo/* 回拷到 F:/A-data 即为该时刻整仓（六个 lake 全在 light 档内，无需重建）；skipped_big_dbs 现为空",
     });
     fs::write(
         root.join(MANIFEST),
@@ -1090,6 +1107,7 @@ pub fn cmd_verify(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut bytes = 0u64;
     let mut stack = vec![mirror.clone()];
     let mut dbs: Vec<PathBuf> = Vec::new();
+    let mut lakes: Vec<PathBuf> = Vec::new();
     let mut parquets: Vec<PathBuf> = Vec::new();
     while let Some(d) = stack.pop() {
         for e in fs::read_dir(&d)?.flatten() {
@@ -1107,6 +1125,9 @@ pub fn cmd_verify(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     .to_string();
                 if n.ends_with(".duckdb") {
                     dbs.push(p);
+                } else if n == "catalog.db" {
+                    // DuckLake catalog（2026-09-29 五库 lake 化）：其同目录下应有 data/
+                    lakes.push(p);
                 } else if n.ends_with(".parquet") {
                     parquets.push(p);
                 }
@@ -1150,6 +1171,45 @@ pub fn cmd_verify(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             Err(e) => {
                 db_report.push(json!({"file": name, "ok": false, "error": e.to_string()}));
                 issues.push(format!("{name} 只读打开失败: {e}"));
+            }
+        }
+    }
+
+    // 2b) DuckLake catalog 引用完整性（2026-09-29 五库 lake 化）
+    // catalog 记录的是**源侧绝对路径**，因此无法把快照副本挂起来做逐表行数核验；
+    // 改为核验「catalog 引用的每个 data/delete 文件在快照内存在且大小一致」——
+    // 这能抓住"恢复时缺文件"这类致命损坏。
+    let mut lake_report: Vec<Value> = Vec::new();
+    lakes.sort();
+    for cat in &lakes {
+        let rel = cat
+            .strip_prefix(&mirror)
+            .unwrap_or(cat)
+            .to_string_lossy()
+            .replace('\\', "/");
+        match verify_lake_catalog(cat) {
+            Ok((nref, missing, bytes)) => {
+                let ok = missing.is_empty();
+                if !ok {
+                    issues.push(format!(
+                        "DuckLake catalog {rel} 引用缺失 {} 个文件（示例：{}）",
+                        missing.len(),
+                        missing
+                            .iter()
+                            .take(2)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    ));
+                }
+                lake_report.push(json!({
+                    "catalog": rel, "ok": ok, "refs": nref,
+                    "bytes": bytes, "missing": missing.iter().take(3).collect::<Vec<_>>(),
+                }));
+            }
+            Err(e) => {
+                lake_report.push(json!({"catalog": rel, "ok": false, "error": e.to_string()}));
+                issues.push(format!("DuckLake catalog {rel} 打开失败: {e}"));
             }
         }
     }
@@ -1250,6 +1310,21 @@ pub fn cmd_verify(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             thousands(exp_files),
             human_bytes(exp_bytes)
         ));
+        for l in &lake_report {
+            out(&format!(
+                "  lake {}: {}",
+                l["catalog"].as_str().unwrap_or("?"),
+                if l["ok"].as_bool().unwrap_or(false) {
+                    format!(
+                        "✓ 引用 {} 个文件 / {}",
+                        thousands(l["refs"].as_u64().unwrap_or(0)),
+                        human_bytes(l["bytes"].as_u64().unwrap_or(0))
+                    )
+                } else {
+                    format!("✗ {}", l["error"].as_str().unwrap_or(""))
+                }
+            ));
+        }
         for d in &db_report {
             out(&format!(
                 "  库 {}: {}",
@@ -1301,7 +1376,7 @@ pub fn cmd_verify(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     "files": files, "bytes": bytes,
                     "expected_files": exp_files, "expected_bytes": exp_bytes,
                     "duckdb": db_report, "parquet_sample": pq_report,
-                    "deep": deep_report, "issues": issues,
+                    "lakes": lake_report, "deep": deep_report, "issues": issues,
                 })
             )
         );
@@ -1310,6 +1385,601 @@ pub fn cmd_verify(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(1);
     }
     Ok(())
+}
+
+/// 递归收集目录下所有 .parquet 的 (文件名, 字节数)。
+/// DuckLake 的 data_file.path 只存**文件名**（`path_is_relative`），真实位置是
+/// `<lake>/data/<schema>/<table>[/<分区>]/<文件名>`，故按文件名匹配最稳。
+// ---------------------------------------------------------------- 数据层锚点 / 自动备份
+
+/// 六个 lake 的注册表（key → 目录名），与 lakedb.py 的 LAKES 同构
+const LAKE_DIRS: &[(&str, &str)] = &[
+    ("biz", "ducklake"),
+    ("fin", "ducklake_fin"),
+    ("idx", "ducklake_idx"),
+    ("pools", "ducklake_pools"),
+    ("ind", "ducklake_ind"),
+    ("bt", "ducklake_bt"),
+];
+
+/// 读一个 lake catalog 的 (快照数, 最大 snapshot_id)；库不存在返回 (-1,-1)。
+/// DuckLake 的一切数据变更都会在 catalog 里留下新 snapshot → 这就是"数据层锚点"的原子。
+fn lake_snapshot_stat(cat: &Path) -> Result<(i64, i64), Box<dyn std::error::Error>> {
+    if !cat.exists() {
+        return Ok((-1, -1));
+    }
+    let conn = duckdb::Connection::open_in_memory()?;
+    conn.execute("SET autoinstall_known_extensions = false", [])?;
+    conn.execute("SET autoload_known_extensions = false", [])?;
+    conn.execute("LOAD sqlite", [])?;
+    let cat_s = cat.to_string_lossy().replace('\\', "/").replace('\'', "''");
+    conn.execute(
+        &format!("ATTACH '{cat_s}' AS c (TYPE SQLITE, READ_ONLY)"),
+        [],
+    )?;
+    let row = conn.query_row(
+        "SELECT count(*), coalesce(max(snapshot_id), -1) FROM c.ducklake_snapshot",
+        [],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+    )?;
+    Ok(row)
+}
+
+/// 目录递归统计 → (文件数, 字节数, 最新 mtime 秒)
+fn dir_stat(dir: &Path) -> (usize, u64, u64) {
+    fn go(d: &Path, n: &mut usize, b: &mut u64, m: &mut u64) {
+        if let Ok(rd) = fs::read_dir(d) {
+            for e in rd.flatten() {
+                if let Ok(md) = e.metadata() {
+                    if md.is_dir() {
+                        go(&e.path(), n, b, m);
+                    } else {
+                        *n += 1;
+                        *b += md.len();
+                        let t = mtime_of(&md)
+                            .duration_since(UNIX_EPOCH)
+                            .map(|x| x.as_secs())
+                            .unwrap_or(0);
+                        if t > *m {
+                            *m = t;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let (mut n, mut b, mut m) = (0usize, 0u64, 0u64);
+    go(dir, &mut n, &mut b, &mut m);
+    (n, b, m)
+}
+
+/// **数据层锚点**：只反映"数据内容是否变化"，不含代码/文档。
+/// 组成 = 六个 lake 的 catalog 快照水位 + 事实层最新月（文件数/字节/最新 mtime）
+///        + 元数据目录（交易日历等）指纹。
+/// 用途：`backup auto` 据此判断"要不要打新快照"；快照清单里记一份，供下次比对。
+fn data_anchor() -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let root = Path::new(SRC_ROOT);
+    let mut lakes = serde_json::Map::new();
+    for (key, dir) in LAKE_DIRS {
+        let cat = root.join(dir).join("catalog.db");
+        let (n, mx) = lake_snapshot_stat(&cat).unwrap_or((-1, -1));
+        lakes.insert((*key).to_string(), json!({ "snapshots": n, "max_id": mx }));
+    }
+    // 事实层（一）：**整个 `parquet_v2`** 都要进锚点。
+    // 只盯 `1min\<最新月>` 会漏掉 adj_factor / 财务九表 / 补写的历史月份
+    // （2026-09-29 由写方插桩 agent 反查发现：那三类写入锚点不变 → 钩子空转不备份）。
+    // 递归统计数百个文件 = 毫秒级，成本可忽略。
+    let (pv2_files, pv2_bytes, pv2_mtime) = dir_stat(&root.join("parquet_v2"));
+    // 事实层（二）：1min 最新月另记一份，供人读与排障（月目录名形如 2026-09）
+    let fact_root = root.join("parquet_v2").join("1min");
+    let mut latest: Option<(String, PathBuf)> = None;
+    if let Ok(rd) = fs::read_dir(&fact_root) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            // 只认 YYYY-MM 月份目录：`_fails` 之类辅助目录的字典序反而更大
+            // （`_` > `2`），不排除会把锚点永远钉在辅助目录上、事实层维度失效。
+            let b = name.as_bytes();
+            let is_month = b.len() == 7 && b[0].is_ascii_digit() && b[4] == b'-';
+            if e.path().is_dir()
+                && is_month
+                && (latest.is_none() || name > latest.as_ref().unwrap().0)
+            {
+                latest = Some((name, e.path()));
+            }
+        }
+    }
+    let (month, ff, fb, fm) = match &latest {
+        Some((n, p)) => {
+            let (a, b, c) = dir_stat(p);
+            (n.clone(), a, b, c)
+        }
+        None => (String::new(), 0, 0, 0),
+    };
+    let (mf, mb, mm) = dir_stat(&root.join("元数据"));
+    Ok(json!({
+        "lakes": lakes,
+        "parquet_v2": { "files": pv2_files, "bytes": pv2_bytes, "mtime": pv2_mtime },
+        "fact_1min": { "month": month, "files": ff, "bytes": fb, "mtime": fm },
+        "meta": { "files": mf, "bytes": mb, "mtime": mm },
+    }))
+}
+
+/// 从快照目录读回它记录的 data_anchor（旧快照没有此字段 → None）
+fn snap_anchor(dir: &Path) -> Option<serde_json::Value> {
+    let txt = fs::read_to_string(dir.join(MANIFEST)).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&txt).ok()?;
+    v.get("data_anchor").cloned()
+}
+
+/// `backup anchor` —— 打印当前数据层锚点（排障/编排用）
+pub fn cmd_anchor(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut as_json = false;
+    for x in rest {
+        match x.as_str() {
+            "--json" => as_json = true,
+            other => return Err(format!("bad_args: anchor 未知参数 {other}").into()),
+        }
+    }
+    let a = data_anchor()?;
+    if as_json {
+        println!(
+            "{}",
+            json!({"schema": 1, "ok": true, "command": "anchor", "data": a})
+        );
+    } else {
+        let lakes = a.get("lakes").and_then(|v| v.as_object());
+        if let Some(m) = lakes {
+            let mut parts = Vec::new();
+            for (k, v) in m {
+                let n = v.get("snapshots").and_then(|x| x.as_i64()).unwrap_or(-1);
+                let mx = v.get("max_id").and_then(|x| x.as_i64()).unwrap_or(-1);
+                parts.push(format!("{k}={n}/{mx}"));
+            }
+            out(&format!("[anchor] lake 快照水位: {}", parts.join("  ")));
+        }
+        let f = a.get("fact_1min").cloned().unwrap_or(json!({}));
+        out(&format!(
+            "[anchor] 事实层最新月 {}: {} 文件 / {} / mtime {}",
+            f.get("month").and_then(|v| v.as_str()).unwrap_or("-"),
+            f.get("files").and_then(|v| v.as_u64()).unwrap_or(0),
+            human_bytes(f.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0)),
+            f.get("mtime").and_then(|v| v.as_u64()).unwrap_or(0),
+        ));
+        let p2 = a.get("parquet_v2").cloned().unwrap_or(json!({}));
+        out(&format!(
+            "[anchor] 事实层 parquet_v2 全量: {} 文件 / {}",
+            p2.get("files").and_then(|v| v.as_u64()).unwrap_or(0),
+            human_bytes(p2.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0)),
+        ));
+        let m = a.get("meta").cloned().unwrap_or(json!({}));
+        out(&format!(
+            "[anchor] 元数据目录: {} 文件 / {}",
+            m.get("files").and_then(|v| v.as_u64()).unwrap_or(0),
+            human_bytes(m.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0)),
+        ));
+    }
+    Ok(())
+}
+
+/// `backup auto` —— **数据层锚点变化才打快照**（幂等，可挂计划任务/日更收尾）。
+/// 无变化 → 立即返回（秒级），不产生任何快照；`--min-interval` 另加最小间隔节流。
+pub fn cmd_auto(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut dest = PathBuf::from(DEFAULT_DEST);
+    let mut tier = "light".to_string();
+    let mut label: Option<String> = None;
+    let mut dry_run = false;
+    let mut as_json = false;
+    let mut min_interval: u64 = 0;
+    let mut passthru: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--dest" => {
+                dest = PathBuf::from(take_val(rest, i + 1, "--dest")?);
+                i += 2;
+            }
+            "--tier" => {
+                tier = take_val(rest, i + 1, "--tier")?.to_string();
+                i += 2;
+            }
+            "--label" => {
+                label = Some(take_val(rest, i + 1, "--label")?.to_string());
+                i += 2;
+            }
+            "--min-interval" => {
+                min_interval = take_val(rest, i + 1, "--min-interval")?
+                    .parse()
+                    .map_err(|_| "bad_args: --min-interval 需为分钟数")?;
+                i += 2;
+            }
+            "--dry-run" => {
+                dry_run = true;
+                i += 1;
+            }
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            other => return Err(format!("bad_args: auto 未知参数 {other}").into()),
+        }
+    }
+    let cur = data_anchor()?;
+    // 最近一份完整快照
+    // list_snaps 是「新 → 旧」降序，故取 first() 才是最近一份完整快照
+    let snaps: Vec<Snap> = list_snaps(&dest)
+        .into_iter()
+        .filter(|s| s.complete)
+        .collect();
+    let last = snaps.first();
+    let last_anchor = last.and_then(|s| snap_anchor(&dest.join(&s.stamp)));
+    let unchanged = last_anchor.as_ref() == Some(&cur);
+    // 节流：距上次快照不足 min_interval 分钟
+    let throttled = if min_interval == 0 {
+        false
+    } else {
+        match last {
+            Some(s) => {
+                // 快照目录 mtime（写完 _COMPLETE 后落定）作为"上次快照时刻"
+                let then = fs::metadata(&s.dir)
+                    .ok()
+                    .and_then(|md| mtime_of(&md).duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                now.saturating_sub(then) < min_interval * 60
+            }
+            None => false,
+        }
+    };
+    if unchanged || throttled {
+        let reason = if unchanged { "unchanged" } else { "throttled" };
+        let msg = if unchanged {
+            "数据层锚点与最近快照一致 → 跳过（无需备份）"
+        } else {
+            "距上次快照未满最小间隔 → 跳过"
+        };
+        if as_json {
+            println!(
+                "{}",
+                json!({"schema": 1, "ok": true, "command": "auto",
+                       "data": {"action": "skip", "reason": reason,
+                                "last": last.map(|s| s.stamp.clone()),
+                                "min_interval": min_interval}})
+            );
+        } else {
+            out(&format!("[backup auto] {msg}"));
+        }
+        return Ok(());
+    }
+    if dry_run {
+        if as_json {
+            println!(
+                "{}",
+                json!({"schema": 1, "ok": true, "command": "auto",
+                       "data": {"action": "snapshot", "dry_run": true,
+                                "last": last.map(|s| s.stamp.clone())}})
+            );
+        } else {
+            out("[backup auto] 数据层已变化 → 将打快照（--dry-run，未执行）");
+        }
+        return Ok(());
+    }
+    // 数据层变了 → 抢锁后走正常快照流程（抢不到说明已有 auto 在打，直接放行）
+    let lock_path = dest.join(".auto.lock");
+    let _guard = match AutoLock::acquire(&lock_path) {
+        Some(g) => g,
+        None => {
+            if as_json {
+                println!(
+                    "{}",
+                    json!({"schema": 1, "ok": true, "command": "auto",
+                           "data": {"action": "skip", "reason": "locked"}})
+                );
+            } else {
+                out("[backup auto] 另一个 auto 正在打快照 → 跳过（锚点由它记录）");
+            }
+            return Ok(());
+        }
+    };
+    passthru.push("--tier".into());
+    passthru.push(tier);
+    passthru.push("--dest".into());
+    passthru.push(dest.to_string_lossy().to_string());
+    if let Some(l) = &label {
+        passthru.push("--label".into());
+        passthru.push(l.clone());
+    }
+    if as_json {
+        passthru.push("--json".into());
+    }
+    cmd_snapshot(&passthru)
+}
+
+/// `backup auto` 的进程间互斥锁（`.auto.lock`，陈旧 >30 分钟自动回收）。
+/// 为什么需要：数据写方（build-biz/build-ind/落地脚本…）收尾时各自 spawn 一个 auto，
+/// 而"读锚点 → 判定 → 打快照"是读后写；不加锁会两个进程同时判定"数据变了"、
+/// 各打一份快照（既浪费又互相干扰硬链接基线）。
+struct AutoLock(PathBuf);
+impl AutoLock {
+    fn acquire(path: &Path) -> Option<AutoLock> {
+        if let Ok(md) = fs::metadata(path) {
+            let stale = mtime_of(&md)
+                .elapsed()
+                .map(|d| d.as_secs() > 1800)
+                .unwrap_or(true);
+            if stale {
+                fs::remove_file(path).ok();
+            }
+        }
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+        {
+            Ok(mut f) => {
+                use std::io::Write as _;
+                let _ = write!(f, "{}", std::process::id());
+                Some(AutoLock(path.to_path_buf()))
+            }
+            Err(_) => None,
+        }
+    }
+}
+impl Drop for AutoLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// 数据写方收尾时的**异步触发**：spawn 一个后台 `backup auto` 就返回，不阻塞写方、
+/// 失败也不影响写方（备份是兜底，不是数据链路的强依赖）。
+///
+/// 幂等性由**数据层锚点**保证：日更十步各自触发一次也没关系 —— 第一次真打快照，
+/// 后面的发现锚点已一致就秒退；并发由 `AutoLock` 兜住。
+pub fn spawn_auto_backup() {
+    // 与 lakedb.notify_backup() / pool.rs::notify_backup() 同一开关：跑大批量重建时
+    // 可整体禁用自动触发（`ADATA_NO_AUTO_BACKUP=1`），免得每步都去判一次锚点。
+    if std::env::var("ADATA_NO_AUTO_BACKUP")
+        .map(|v| v == "1" || v == "true")
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let _ = std::process::Command::new(exe)
+        .args(["backup", "auto"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+/// `backup hook` —— 把 `backup auto` 注册为 Windows 计划任务（数据层变化的自动兜底）。
+/// hook 只做"注册/查询/注销"，判定与执行都在 `backup auto` 里（单一实现，避免两份逻辑）。
+pub fn cmd_hook(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    const TASK: &str = "A-data backup auto";
+    let action = rest.first().map(|s| s.as_str()).unwrap_or("");
+    let mut every: u64 = 60;
+    let mut min_interval: u64 = 30;
+    let mut as_json = false;
+    let mut i = 1;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--every" => {
+                every = take_val(rest, i + 1, "--every")?
+                    .parse()
+                    .map_err(|_| "bad_args: --every 需为分钟数")?;
+                i += 2;
+            }
+            "--min-interval" => {
+                min_interval = take_val(rest, i + 1, "--min-interval")?
+                    .parse()
+                    .map_err(|_| "bad_args: --min-interval 需为分钟数")?;
+                i += 2;
+            }
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            other => return Err(format!("bad_args: hook 未知参数 {other}").into()),
+        }
+    }
+    let exe = std::env::current_exe()?
+        .to_string_lossy()
+        .replace('/', "\\");
+    match action {
+        "install" => {
+            let tr = format!("\"{exe}\" backup auto --min-interval {min_interval}");
+            let st = std::process::Command::new("schtasks")
+                .args([
+                    "/Create",
+                    "/TN",
+                    TASK,
+                    "/TR",
+                    &tr,
+                    "/SC",
+                    "MINUTE",
+                    "/MO",
+                    &every.to_string(),
+                    "/F",
+                ])
+                .output()?;
+            let ok = st.status.success();
+            let text = String::from_utf8_lossy(&st.stdout).trim().to_string();
+            let err = String::from_utf8_lossy(&st.stderr).trim().to_string();
+            if as_json {
+                println!(
+                    "{}",
+                    json!({"schema": 1, "ok": ok, "command": "hook",
+                           "data": {"action": "install", "task": TASK, "every_min": every,
+                                    "min_interval": min_interval, "cmd": tr,
+                                    "stdout": text, "stderr": err}})
+                );
+            } else if ok {
+                out(&format!(
+                    "[hook] 已注册计划任务「{TASK}」：每 {every} 分钟跑一次 backup auto（最小间隔 {min_interval} 分钟）"
+                ));
+                out(&format!("[hook] 命令: {tr}"));
+            } else {
+                return Err(format!("rejected: schtasks 注册失败: {err}").into());
+            }
+            if !ok {
+                return Err("rejected: schtasks 注册失败".into());
+            }
+        }
+        "uninstall" | "remove" => {
+            let st = std::process::Command::new("schtasks")
+                .args(["/Delete", "/TN", TASK, "/F"])
+                .output()?;
+            let ok = st.status.success();
+            let text = if ok {
+                String::from_utf8_lossy(&st.stdout).trim().to_string()
+            } else {
+                String::from_utf8_lossy(&st.stderr).trim().to_string()
+            };
+            if as_json {
+                println!(
+                    "{}",
+                    json!({"schema": 1, "ok": ok, "command": "hook",
+                           "data": {"action": "uninstall", "task": TASK, "detail": text}})
+                );
+            } else {
+                out(&format!(
+                    "[hook] 注销「{TASK}」: {}",
+                    if ok { "完成" } else { &text }
+                ));
+            }
+        }
+        "status" => {
+            let st = std::process::Command::new("schtasks")
+                .args(["/Query", "/TN", TASK, "/FO", "LIST", "/V"])
+                .output()?;
+            let ok = st.status.success();
+            let text = if ok {
+                String::from_utf8_lossy(&st.stdout).to_string()
+            } else {
+                String::from_utf8_lossy(&st.stderr).trim().to_string()
+            };
+            let installed = ok;
+            if as_json {
+                println!(
+                    "{}",
+                    json!({"schema": 1, "ok": true, "command": "hook",
+                           "data": {"action": "status", "task": TASK,
+                                    "installed": installed, "detail": text.trim()}})
+                );
+            } else if ok {
+                out(&format!("[hook] 「{TASK}」已注册："));
+                for line in text.lines() {
+                    let l = line.trim();
+                    if l.starts_with("任务名")
+                        || l.starts_with("TaskName")
+                        || l.starts_with("下次运行")
+                        || l.starts_with("Next Run")
+                        || l.starts_with("状态")
+                        || l.starts_with("Status")
+                        || l.starts_with("要运行的任务")
+                        || l.starts_with("Task To Run")
+                    {
+                        out(&format!("  {l}"));
+                    }
+                }
+            } else {
+                out(&format!(
+                    "[hook] 「{TASK}」未注册（{text}）—— 用 `backup hook install` 注册"
+                ));
+            }
+        }
+        "" | "--help" | "-h" => {
+            out("backup hook install [--every MIN=60] [--min-interval MIN=30] [--json]");
+            out("backup hook status|uninstall [--json]");
+            out("  把 `backup auto`（数据层锚点变化才打快照）注册为 Windows 计划任务");
+        }
+        other => return Err(format!("bad_args: hook 未知动作 {other}").into()),
+    }
+    Ok(())
+}
+
+fn collect_lake_files(dir: &Path, out: &mut Vec<(String, u64)>) {
+    if let Ok(rd) = fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if let Ok(md) = e.metadata() {
+                if md.is_dir() {
+                    collect_lake_files(&p, out);
+                } else if p.extension().map(|x| x == "parquet").unwrap_or(false) {
+                    out.push((
+                        p.file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .to_string(),
+                        md.len(),
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// 核验快照内 DuckLake catalog 的引用完整性：
+/// 用 sqlite 扩展只读挂 catalog → 取 ducklake_data_file/ducklake_delete_file 的文件名，
+/// 与快照副本 `<lake>/data/**` 下的实际文件按**文件名 + 大小**核对。
+/// （catalog 记录的是源侧路径，无法把快照副本挂起来做逐表行数核验；本核验能抓住
+///  "恢复时缺文件/文件被截断"这类致命损坏。）
+fn verify_lake_catalog(
+    cat: &Path,
+) -> Result<(usize, Vec<String>, u64), Box<dyn std::error::Error>> {
+    let conn = duckdb::Connection::open_in_memory()?;
+    conn.execute("SET autoinstall_known_extensions = false", [])?;
+    conn.execute("SET autoload_known_extensions = false", [])?;
+    conn.execute("LOAD sqlite", [])?;
+    let cat_s = cat.to_string_lossy().replace('\\', "/").replace('\'', "''");
+    conn.execute(
+        &format!("ATTACH '{cat_s}' AS c (TYPE SQLITE, READ_ONLY)"),
+        [],
+    )?;
+    let mut refs: Vec<(String, u64)> = Vec::new();
+    for q in [
+        "SELECT path, file_size_bytes FROM c.ducklake_data_file",
+        "SELECT path, NULL FROM c.ducklake_delete_file",
+    ] {
+        let mut stmt = conn.prepare(q)?;
+        let it = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<i64>>(1)?.unwrap_or(0).max(0) as u64,
+            ))
+        })?;
+        for x in it {
+            refs.push(x?);
+        }
+    }
+    // 快照副本里的实际文件（(文件名, 大小)）
+    let mut avail: Vec<(String, u64)> = Vec::new();
+    if let Some(root) = cat.parent() {
+        collect_lake_files(&root.join("data"), &mut avail);
+    }
+    let mut missing: Vec<String> = Vec::new();
+    let mut bytes = 0u64;
+    for (p, sz) in &refs {
+        let norm = p.replace('\\', "/");
+        let base = norm.rsplit('/').next().unwrap_or(norm.as_str()).to_string();
+        match avail.iter().find(|(n, _)| *n == base) {
+            Some((_, got)) => {
+                bytes += *got;
+                if *sz > 0 && *got != *sz {
+                    missing.push(format!("{base} 大小不符({got} vs {sz})"));
+                }
+            }
+            None => missing.push(format!("{base} 缺失")),
+        }
+    }
+    Ok((refs.len(), missing, bytes))
 }
 
 fn verify_db(p: &Path) -> Result<(usize, String), Box<dyn std::error::Error>> {
@@ -1514,14 +2184,21 @@ mod tests {
         let mk = |ago: i64, hhmmss: &str, tier: &str, label: Option<&str>| {
             snap(&format!("{}_{hhmmss}", ymd(today - ago)), tier, label, true)
         };
+        // 7 天桶按 days/7 分：若 (today-40) 恰为 7 的倍数，则 40/41 天前跨桶，
+        // "同周更旧应删"会假失败（2026-09-29 实测踩中，约 1/7 的日子）→ 整体前移一天。
+        let (a_new, a_old) = if (today - 40).rem_euclid(7) == 0 {
+            (41, 42)
+        } else {
+            (40, 41)
+        };
         let snaps = vec![
             mk(0, "120000", "light", None),           // 最新 → 必留
             mk(1, "120000", "light", None),           // <7 天 → 全留
             mk(3, "120000", "light", None),           // <7 天 → 全留
             mk(10, "120000", "light", None),          // 每天留 1
             mk(10, "110000", "light", None),          // 同日更旧 → 应删（桶已被占）
-            mk(40, "120000", "light", None),          // 每 7 天留 1
-            mk(41, "120000", "light", None),          // 同周更旧 → 应删
+            mk(a_new, "120000", "light", None),       // 每 7 天留 1
+            mk(a_old, "120000", "light", None),       // 同周更旧 → 应删
             mk(200, "120000", "light", None),         // 每月留 1
             mk(0, "130000", "full", None),            // full 限 4 份 → 留
             mk(5, "130000", "full", None),            // 第 2 份 full → 留

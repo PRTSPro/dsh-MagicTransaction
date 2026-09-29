@@ -1,0 +1,218 @@
+# -*- coding: utf-8 -*-
+r"""v2 共享层 —— 路径常量 + DuckLake 挂载正本（2026-09-29 数据库 DuckLake 化）。
+
+分 catalog 形态：每类库独立 catalog + data 目录。
+
+    key    库                catalog/data 目录                  形态              备份
+    biz    业务层            F:\A-data\ducklake\                DuckLake(9-28起)   ✓
+    fin    financial         F:\A-data\ducklake_fin\            DuckLake(新)       ✓ 不可重建
+    idx    index 指数日线     F:\A-data\ducklake_idx\            DuckLake(新)       ✓ 权威
+    pools  股票池            F:\A-data\ducklake_pools\          DuckLake(新)       ✓ 权威
+    ind    indicators        F:\A-data\ducklake_ind\            DuckLake(新)       ✗ 可重建
+    bt     backtest_kline    F:\A-data\ducklake_bt\             DuckLake(新)       ✗ 可重建
+
+挂载模板（AGENTS.md 硬约束 1，Python/Rust 同构）：
+    内存库 → LOAD ducklake → LOAD sqlite → ATTACH 'ducklake:sqlite:<catalog>'
+    (DATA_PATH '<data>'[, READ_ONLY]) → USE <别名>
+写方去 READ_ONLY 并 USE（无前缀 DDL 落该库）；读方加 READ_ONLY，用 <别名>.<表> 前缀。
+
+**DuckLake 硬限制（2026-09-29 实测，迁移必须遵守）**：
+  ① 不支持 PRIMARY KEY / UNIQUE / CHECK；② 不支持 SEQUENCE / nextval
+  → 唯一性与取值约束一律上移到应用层（NOT EXISTS 预检；序号用 MAX+1），
+    参照 quality_events 去重改应用层的既有先例。ENUM 类型不支持（五库实测无 ENUM 列）。
+
+形态开关：环境变量 ADATA_DB_MODE=lake（默认）| legacy。**五个旧单体库已于 2026-09-29
+迁移验收完成后删除**（仓库只保留最前沿状态，冗余与历史形态交给 G 盘快照承担）；
+`LAKES[*].legacy` 保留为历史路径记录，legacy 模式仅在"从快照恢复出旧库"时才可用。
+"""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+ROOT = Path(r"F:\A-data")
+
+
+@dataclass(frozen=True)
+class Lake:
+    key: str
+    catalog: Path            # 新 lake 的 SQLite catalog
+    data: Path               # 新 lake 的 parquet 数据目录
+    alias: str               # 默认别名
+    legacy: Path | None      # 迁移前单体库（回滚 / 对拍）
+    rebuildable: bool        # 可重建 → 不进快照备份
+
+
+LAKES: dict[str, Lake] = {
+    "biz": Lake("biz", ROOT / "ducklake" / "catalog.db", ROOT / "ducklake" / "data",
+                "biz", None, False),
+    "fin": Lake("fin", ROOT / "ducklake_fin" / "catalog.db", ROOT / "ducklake_fin" / "data",
+                "fin", ROOT / "financial.duckdb", False),
+    "idx": Lake("idx", ROOT / "ducklake_idx" / "catalog.db", ROOT / "ducklake_idx" / "data",
+                "idx", ROOT / "index.duckdb", False),
+    "pools": Lake("pools", ROOT / "ducklake_pools" / "catalog.db", ROOT / "ducklake_pools" / "data",
+                  "pool", ROOT / "pools.duckdb", False),
+    "ind": Lake("ind", ROOT / "ducklake_ind" / "catalog.db", ROOT / "ducklake_ind" / "data",
+                "ind", ROOT / "indicators.duckdb", True),
+    "bt": Lake("bt", ROOT / "ducklake_bt" / "catalog.db", ROOT / "ducklake_bt" / "data",
+               "bt", ROOT / "backtest_kline.duckdb", True),
+}
+
+# 数据库形态；ADATA_DB_MODE=legacy 时所有 lake_attach 回落旧单体库（回滚一行）
+MODE_ENV = "ADATA_DB_MODE"
+
+
+def db_mode(mode: str | None = None) -> str:
+    m = (mode or os.environ.get(MODE_ENV) or "lake").strip().lower()
+    if m not in ("lake", "legacy"):
+        raise ValueError(f"{MODE_ENV} 只能是 lake|legacy，收到 {m!r}")
+    return m
+
+
+def ensure_catalog_wal(catalog: Path) -> str:
+    """确保 DuckLake catalog 是 SQLite **WAL** 模式并返回最终模式。
+
+    为什么必须（2026-09-29 实测）：delete 模式下写者提交需排他锁，读者共享锁会阻塞写者
+    —— 与"MVCC 读写并发"的收益直接冲突（biz 湖 2026-09-28 即为 WAL，新迁五库默认 delete）。
+    journal_mode 是持久属性，设一次即可；本函数幂等，可在建库/迁移/运维脚本里安全调用。
+    """
+    import sqlite3
+
+    catalog.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(str(catalog))
+    try:
+        cur = str(con.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+        if cur != "wal":
+            con.execute("PRAGMA journal_mode=WAL")
+            cur = str(con.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+        return cur
+    finally:
+        con.close()
+
+
+def _attached(con, alias: str) -> bool:
+    try:
+        return bool(con.execute(
+            "SELECT count(*) FROM duckdb_databases() WHERE database_name = ?",
+            [alias]).fetchone()[0])
+    except Exception:
+        return False
+
+
+def lake_attach(con, key: str, alias: str | None = None, ro: bool = True,
+                use: bool | None = None, mode: str | None = None,
+                create: bool = False) -> str:
+    """把 key 对应的库挂到 con，返回实际别名（幂等：已挂则跳过）。
+
+    ro=True 只读挂载；写方用 ro=False（并默认 USE 之，让无前缀 DDL 落该库）。
+    mode 显式指定 'lake'|'legacy' 覆盖环境变量（对拍脚本用 legacy 挂旧库）。
+    create=True 才允许首次初始化 catalog（回填脚本用）；默认拒绝未迁移库，
+    避免消费脚本误建空目录、留下"看似已迁移"的假象。
+    """
+    lake = LAKES[key]
+    m = db_mode(mode)
+    alias = alias or lake.alias
+    if use is None:
+        use = not ro
+    if _attached(con, alias):
+        if use:
+            con.execute(f"USE {alias}")
+        return alias
+    con.execute("LOAD ducklake")
+    con.execute("LOAD sqlite")
+    if m == "legacy" and lake.legacy is not None:
+        if not lake.legacy.exists():
+            raise RuntimeError(
+                f"{key}: 旧单体库已删除（{lake.legacy}）——2026-09-29 迁移验收后按"
+                f"'仓库只留最前沿、冗余交给快照'清理；如需该形态请从快照恢复"
+                f"（G:\\A-data_snapshots\\<stamp>\\repo\\），或把 ADATA_DB_MODE 设回 lake")
+        target = str(lake.legacy).replace("\\", "/")
+        sql = f"ATTACH '{target}' AS {alias}"
+        if ro:
+            sql += " (READ_ONLY)"
+    else:
+        if not lake.catalog.exists() and not create:
+            raise RuntimeError(
+                f"{key}: DuckLake catalog 不存在（{lake.catalog}）——该库尚未迁移；"
+                f"回填/初始化请显式传 create=True，或设 ADATA_DB_MODE=legacy 走旧库")
+        if create and not ro:
+            # 首次建库先落一个 WAL 模式的空 sqlite，DuckLake 会在其上初始化 schema
+            mode = ensure_catalog_wal(lake.catalog)
+            if mode != "wal":
+                raise RuntimeError(f"{key}: catalog 未能切换到 WAL（当前 {mode}）")
+        lake.catalog.parent.mkdir(parents=True, exist_ok=True)
+        cat = str(lake.catalog).replace("\\", "/")
+        dat = str(lake.data).replace("\\", "/")
+        sql = (f"ATTACH 'ducklake:sqlite:{cat}' AS {alias} "
+               f"(DATA_PATH '{dat}'{', READ_ONLY' if ro else ''})")
+    con.execute(sql)
+    if use:
+        con.execute(f"USE {alias}")
+    return alias
+
+
+def attach_legacy(con, key: str, alias: str | None = None, ro: bool = True,
+                  use: bool = False) -> str:
+    """显式挂"迁移前单体库"（新旧对拍用，与 ADATA_DB_MODE 无关）。"""
+    return lake_attach(con, key, alias=alias, ro=ro, use=use, mode="legacy")
+
+
+def lake_root(key: str) -> Path:
+    """新 lake 的目录（catalog 的父目录），回填/运维脚本用。"""
+    return LAKES[key].catalog.parent
+
+
+# ---------------------------------------------------------------- 旧名兼容
+# 2026-09-28 直连改造时业务层挂载落在这里，既有调用方（质检 t5/t9 等）保持可用。
+LAKE_ATTACH = str(LAKES["biz"].catalog).replace("\\", "/")
+LAKE_DATA = str(LAKES["biz"].data).replace("\\", "/")
+
+
+def attach_lake(con, alias: str = "biz", read_only: bool = True):
+    """业务层 lake 挂载（旧签名兼容；新代码请用 lake_attach(con, 'biz', ...)）。"""
+    return lake_attach(con, "biz", alias=alias, ro=read_only)
+
+# ---------------------------------------------------------------- 数据写方钩子
+
+MD_TOOLS = Path(r"F:\A-data\scripts\md_tools\target\release\md_tools.exe")
+
+
+def notify_backup() -> bool:
+    """**数据写方收尾钩子**：异步触发 `md_tools backup auto` 后立即返回。
+
+    设计要点（2026-09-29 用户定：hook 要挂在"数据层写入"这个事件上，而不是定时轮询）：
+    - **不阻塞**：fire-and-forget 子进程，写方不等它；备份失败也绝不影响数据链路。
+    - **幂等**：判定权在 `backup auto` 的数据层锚点里 —— 日更十步各触发一次也没关系，
+      第一次真打快照，后面的发现锚点已一致就秒退（实测 skip 在 1 秒内）。
+    - **防并发**：`backup auto` 自带 `.auto.lock`，抢不到的进程直接放行。
+    - **可关**：设 `ADATA_NO_AUTO_BACKUP=1` 可整体禁用（跑大批量重建时避免频繁触发）。
+
+    在写方脚本里这样用（**只在真的写入成功后**调，失败/提前 return 的路径不要调）::
+
+        from lakedb import lake_attach, notify_backup
+        ...                      # 写库
+        notify_backup()          # 收尾：让备份自己判断要不要打快照
+    """
+    import os
+    import subprocess
+
+    if os.environ.get("ADATA_NO_AUTO_BACKUP", "").strip() in ("1", "true", "yes"):
+        return False
+    try:
+        if not MD_TOOLS.exists():
+            return False
+        flags = 0
+        if os.name == "nt":
+            flags = 0x00000008 | 0x00000200 | 0x08000000  # DETACHED|NEW_GROUP|NO_WINDOW
+        subprocess.Popen(
+            [str(MD_TOOLS), "backup", "auto"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=flags,
+            close_fds=True,
+        )
+        return True
+    except Exception:
+        return False  # 备份是兜底，任何异常都不该冒泡到数据链路

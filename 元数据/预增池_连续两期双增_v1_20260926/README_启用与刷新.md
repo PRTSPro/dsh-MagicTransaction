@@ -1,7 +1,8 @@
 # 预增池 v1 固化存档 —— 连续两期双增（2026-09-26 定版）
 
 > **版本**：v1 = 连续两期单季归母净利润 同比>0 且 环比>0（滚动最新两期），仅主板，公告次日生效。
-> **状态**：已启用（pools.duckdb 在役池 `np_growth2_mainboard`）。本存档保证：后续研究随便折腾，
+> **状态**：已启用（`ducklake_pools` 在役池 `np_growth2_mainboard`；2026-09-29 由 pools.duckdb 迁入
+> DuckLake，旧单体库留作回滚副本）。本存档保证：后续研究随便折腾，
 > 若无更优结果，本版本**随时可立刻启用、可完全重建**。**未入 git**（untracked，留盘区）。
 
 ## 一、当前在役状态（2026-09-26 核验）
@@ -10,20 +11,22 @@
 |:--|:--|
 | 池名 / 类型 | `np_growth2_mainboard`，规则池，**pit=true**（3 列真实区间） |
 | 规则 SQL | `SELECT ts_code, valid_from, valid_to FROM np_growth2_intervals`（侧表模式） |
-| 侧表 | `pools.duckdb.np_growth2_intervals`：4,234 条 / 2,371 只，floor=2022-01-01 |
+| 侧表 | `ducklake_pools.np_growth2_intervals`：4,234 条 / 2,371 只，floor=2022-01-01 |
 | 期末成员 | 503 只（2026-09-24；`resolve --at 20260924 --count` 实测 ✓） |
 | 策略引用 | `CONFIG["universe"] = ["pool:np_growth2_mainboard"]` |
 | 证据 | 十年 +211.1%（年化 12.0%，夏普 0.58，回撤 -34.0%），胜主板等权 143.8pp，8/11 年正超额；三年 +52.8%/夏普 0.68 |
 
 ## 二、立刻启用 / 灾难重建
 
-**场景 A：pools.duckdb 存在、池在役** → 无需任何操作，策略直接引用即可。
+**场景 A：`ducklake_pools` 存在、池在役** → 无需任何操作，策略直接引用即可。
+（池库丢失但只丢了单体 `pools.duckdb` 不影响——现行形态是 lake 目录。）
 
-**场景 B：pools.duckdb 丢失或池被误删**，按序重建（全部命令在库根执行）：
+**场景 B：`ducklake_pools` 丢失或池被误删**，按序重建（全部命令在库根执行）：
 
 ```
-:: 1) 重建侧表（从本存档 CSV，单事务）
-python -c "import duckdb,pandas as pd; c=duckdb.connect(r'F:\A-data\pools.duckdb'); \
+:: 1) 重建侧表（从本存档 CSV；2026-09-29 起池库为 DuckLake，须经 lakedb 挂载后写）
+python -c "import sys; sys.path.insert(0,r'F:\A-data\scripts\v2'); import duckdb,pandas as pd; \
+  from lakedb import lake_attach; c=duckdb.connect(); lake_attach(c,'pools',ro=False,use=True); \
   df=pd.read_csv(r'F:\A-data\元数据\预增池_连续两期双增_v1_20260926\池备份\侧表_np_growth2_intervals.csv',parse_dates=['valid_from','valid_to']); \
   c.register('df',df); c.execute('CREATE OR REPLACE TABLE np_growth2_intervals AS SELECT * FROM df'); c.close()"
 
@@ -36,13 +39,15 @@ strategy.exe pool resolve np_growth2_mainboard --at 20260924 --count --json
 strategy.exe pool resolve np_growth2_mainboard --at 20211231 --count --json
 ```
 
-极端兜底：连侧表 CSV 都丢了时，`池成员_np_growth2_mainboard.csv`（4,234 条成员区间）可经
-静态方式人工恢复成员（但会丢 pit 语义，仅作最后手段）。
+> 极端兜底：连侧表 CSV 都丢了时，`池成员_np_growth2_mainboard.csv`（4,234 条成员区间）可经
+> 静态方式人工恢复成员（但会丢 pit 语义，仅作最后手段）。
+> ⚠️ lake 写入前确认没有别的写方在跑（catalog.db 是 SQLite WAL 单写者）；旧单体库回滚用
+> `ADATA_DB_MODE=legacy`。
 
 ## 三、财报季刷新（每年 4/8/10 月披露后）
 
 ```
-python  scripts/00_准备数据.py           # 重建事件/价格 parquet（读 financial.duckdb + minute_v2.duckdb + pools.duckdb）
+python  scripts/00_准备数据.py           # 重建事件/价格 parquet（读 ducklake_fin + ducklake（业务层）+ ducklake_pools）
 python  scripts/01_生成区间与指数.py      # 重算全史区间 CSV + 指数图
 python  scripts/02_落地区间表.py          # floor 2022-01 后写侧表
 strategy.exe pool refresh np_growth2_mainboard --json

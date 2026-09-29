@@ -1,5 +1,5 @@
 // src/ind.rs —— 指标域:口径常量、Ema(逐句对齐 pandas)、流式计算核心、
-//   build-ind(物化进 indicators.duckdb,ind_log 记账幂等)
+//   build-ind(物化进 ducklake_ind,ind_log 记账幂等;2026-09-29 由 indicators.duckdb 迁入)
 //   query-ind(现算,不落指标库:stdout/csv 直接输出,parquet/duckdb 落临时盘)
 //
 // 口径(2026-09-19 冻结,oracle=工作区/指标库_20260919/01_指标互验.py):
@@ -339,7 +339,9 @@ pub fn cmd_build_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     let mut end = String::new();
     let mut codes = String::new();
     let mut warmup: usize = 900;
-    let mut out_db = String::from("F:/A-data/indicators.duckdb");
+    // 2026-09-29 DuckLake 化：指标库 = ducklake_ind（catalog.db + parquet 数据目录）；
+    // 旧 indicators.duckdb 保留作回滚（见 AGENTS.md 迁移节）
+    let mut out_db = String::from("F:/A-data/ducklake_ind");
     let mut force = false;
     let mut dry = false;
     let mut as_json = false;
@@ -376,6 +378,13 @@ pub fn cmd_build_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
             "--out" => {
                 i += 1;
                 out_db = crate::take_val(args, i, "--out")?;
+                if out_db.ends_with(".duckdb") {
+                    return Err(format!(
+                        "bad_args: --out 现为 DuckLake 目录（默认 F:/A-data/ducklake_ind），\
+                         不再是单体 .duckdb 文件：{out_db}"
+                    )
+                    .into());
+                }
             }
             "--force" => force = true,
             "--dry-run" => dry = true,
@@ -401,7 +410,7 @@ pub fn cmd_build_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     // 区间解析
     let (start_d, end_d): (i64, i64);
     if full {
-        let conn_chk = Connection::open(&out_db)?;
+        let conn_chk = Connection::open_in_memory()?;
         harden(&conn_chk)?;
         crate::ducklake_attach(&conn_chk, "bizread", true)?;
         let (mn, mx): (String, String) = conn_chk.query_row(
@@ -431,11 +440,13 @@ pub fn cmd_build_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     let end_next = end_d + 1;
     let start_ymd = fmt_days(start_d);
 
-    let conn = Connection::open(&out_db)?;
+    let conn = Connection::open_in_memory()?;
     harden(&conn)?;
     conn.execute("SET threads=6", [])?;
-    conn.execute("SET memory_limit='10GB'", [])?;
+    conn.execute("SET memory_limit='10GB'", [])?; // 存量管线实测调优值(AGENTS.md 硬约束 8)
     conn.execute("SET temp_directory='F:/A-data/_tmp'", [])?;
+    crate::lake_attach(&conn, "ind", "ind", false)?; // 写指标库（DuckLake）
+    conn.execute("USE ind", [])?;
     crate::ducklake_attach(&conn, "bizread", true)?;
 
     conn.execute(
@@ -449,10 +460,11 @@ pub fn cmd_build_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         [],
     )?;
     conn.execute(
+        // DuckLake 不支持 PRIMARY KEY（2026-09-29 实测）→ 约束上移：
+        // 记账幂等由本函数的"先查 ind_log 再写"与事务内 DELETE+INSERT 保证
         "CREATE TABLE IF NOT EXISTS ind_log (
             freq VARCHAR NOT NULL, trade_date DATE NOT NULL,
-            rows BIGINT, imported_at TIMESTAMP,
-            PRIMARY KEY (freq, trade_date))",
+            rows BIGINT, imported_at TIMESTAMP)",
         [],
     )?;
 
@@ -535,9 +547,10 @@ pub fn cmd_build_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         .collect();
 
     // staging(纯 VARCHAR/DOUBLE;事务内 CAST 入正式表)
+    // staging 用 TEMP 表：中间结果不落 lake 数据文件（DuckLake 下普通表会每轮产生 parquet 垃圾）
     conn.execute("DROP TABLE IF EXISTS ind_stg_buildind", [])?;
     conn.execute(
-        &format!("CREATE TABLE ind_stg_buildind (ts_code VARCHAR, t VARCHAR, {IND_DEFS})"),
+        &format!("CREATE TEMP TABLE ind_stg_buildind (ts_code VARCHAR, t VARCHAR, {IND_DEFS})"),
         [],
     )?;
     let mut sink = BuildSink {
@@ -613,6 +626,8 @@ pub fn cmd_build_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         });
         println!("{}", emit::ok("build-ind", &data));
     }
+    // 数据写方收尾钩子：异步触发 `backup auto`（锚点变了才真打；不阻塞本命令）
+    crate::backup::spawn_auto_backup();
     Ok(())
 }
 
@@ -638,7 +653,7 @@ impl IndSink for BuildSink<'_> {
 //   md_tools query-ind --freq day --start ... --end ... --out r.duckdb           # 落库可查
 //   md_tools query-ind --freq 1min --codes X --start ... --end ... --out r.csv
 // 语义:区间 [start,end] 内每根 K 线的指标 = warmup 根预热接力算出,与全量重算差 ≤1e-9;
-//      不写 indicators.duckdb、不记账。stdout/csv 流式(内存恒定);parquet 经临时 staging
+//      不写 ducklake_ind、不记账。stdout/csv 流式(内存恒定);parquet 经临时 staging
 //      文件落盘(可溢写,大范围不爆内存);duckdb 直接落目标文件。
 pub fn cmd_query_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut freq = String::from("day");

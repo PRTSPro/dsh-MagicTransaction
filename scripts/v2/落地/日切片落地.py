@@ -25,6 +25,9 @@ import pandas as pd
 for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]:
     os.environ.pop(k, None)
 
+sys.path.insert(0, r"F:\A-data\scripts\v2")
+from lakedb import notify_backup                         # noqa: E402
+
 URL = "https://t.xiaodefa.top/"
 ROOT = Path(r"F:\A-data")
 OUT_DIR = ROOT / "parquet_v2" / "1min"
@@ -241,6 +244,9 @@ def main():
             fp.write_text("\n".join(fails), encoding="utf-8")
         log(f"  失败清单已存: {fdir}\\{missing[-1]}.txt(可用 --codes-file 补拉)")
         log(f"  失败清单: {fails[:10]}{'…' if len(fails) > 10 else ''}")
+
+    # 数据写方钩子：让 backup auto 判断要不要打快照（锚点变了才打）
+    notify_backup()
 
 
 if __name__ == "__main__":

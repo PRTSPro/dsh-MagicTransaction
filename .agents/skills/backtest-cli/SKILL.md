@@ -1,6 +1,6 @@
 ---
 name: backtest-cli
-description: A-data 回测规范手册(F:\A-data,把策略跑成回测并解读产物)。本技能应在用户要求"跑回测/回测一下这个策略"、"复现历史 run/两次结果不一样"、"重放对拍/改完管线验证"、"查回测结果/上次的 run 在哪/产物在哪/绩效怎么解读/基准怎么算"、"事件研究/信号有没有肉/成交配对",或提到 pipeline、复现五件套、fill_mode、decisions_final、bars-intraday、runs list、9 件套、快照导出、fin-sql、kline 冻结库、backtest_kline.duckdb 时使用。策略文件的建/改/迭代走 strategy-dev;股票池走 pool-cli;行情数据本身走 data-cli。
+description: A-data 回测规范手册(F:\A-data,把策略跑成回测并解读产物)。本技能应在用户要求"跑回测/回测一下这个策略"、"复现历史 run/两次结果不一样"、"重放对拍/改完管线验证"、"查回测结果/上次的 run 在哪/产物在哪/绩效怎么解读/基准怎么算"、"事件研究/信号有没有肉/成交配对",或提到 pipeline、复现五件套、fill_mode、decisions_final、bars-intraday、runs list、9 件套、快照导出、fin-sql、kline 冻结库、ducklake_bt 时使用。策略文件的建/改/迭代走 strategy-dev;股票池走 pool-cli;行情数据本身走 data-cli。
 whenToUse: "当用户说「跑回测/回测一下/复现上次 run/重放对拍/绩效解读/基准怎么算/事件研究/成交配对/数据源怎么导/快照/fin-sql/分钟撮合/kline」等,或 Agent 需要驱动 F:\A-data 的回测管线与产物区时。策略文件本身的开发走 strategy-dev。"
 ---
 
@@ -60,7 +60,10 @@ whenToUse: "当用户说「跑回测/回测一下/复现上次 run/重放对拍/
 | 策略文件怎么建/改/迭代(loop/防前视/契约) | 技能 **strategy-dev** |
 | 股票池(选池/区间语义/pit) | 技能 **pool-cli** |
 
-## 3. 高频模板(kline 直跑,推荐;全参数与失败处置见 references\)
+## 3. 高频模板(kline 直跑;全参数与失败处置见 references\)
+
+> 数据源正本见铁律 2：`bars="lake"`（业务层现场前复权化）为准；下表模板用 `bars="kline"`
+> 只是分钟级/冻结口径的现成例子，换 `"lake"` 即走正本路径（`kline` 库现为 `ducklake_bt`）。
 
 ```python
 # 在 F:\A-data\apps 下执行;换池 = 一行 pl["universe"];五件套见铁律 1

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-r"""财务时点事件落地 —— 把口径正本 fin_point_views.sql 物化进 financial.duckdb。
+r"""财务时点事件落地 —— 把口径正本 fin_point_views.sql 物化进 ducklake_fin。
 
 口径正本：apps/strategy/fin_sql/fin_point_views.sql（视图形态，事件溯源 PIT）。
 本脚本 = 正本重放（VIEW→TABLE 关键字替换，不做任何口径改写）：
@@ -14,11 +14,17 @@ r"""财务时点事件落地 —— 把口径正本 fin_point_views.sql 物化�
 
 SQL 编排脚本（同 派生频率落地.py 家族；口径变更一律改正本 SQL，勿在此处改算式）。
 """
+import sys
 import time
 
 import duckdb
 
-FIN_DB = r"F:\A-data\financial.duckdb"
+sys.path.insert(0, r"F:\A-data\scripts\v2")
+from lakedb import LAKES, lake_attach, notify_backup                    # noqa: E402
+
+# 2026-09-29 DuckLake 化：财务库 = ducklake_fin；旧 financial.duckdb 留作回滚
+FIN_DIR = LAKES["fin"].catalog.parent
+FIN_DB = LAKES["fin"].legacy
 LAKE_CATALOG = r"F:/A-data/ducklake/catalog.db"
 LAKE_DATA = r"F:/A-data/ducklake/data"
 POINT_VIEWS_SQL = r"F:\A-data\apps\strategy\fin_sql\fin_point_views.sql"
@@ -41,7 +47,7 @@ def main() -> None:
     con.execute(f"SET memory_limit='{MEM_LIMIT}'; SET threads={THREADS}")
     con.execute("LOAD ducklake")
     con.execute("LOAD sqlite")
-    con.execute(f"ATTACH '{FIN_DB}' AS fin2")            # 读写挂载（写时独占，冲突即失败）
+    lake_attach(con, "fin", alias="fin2", ro=False)      # DuckLake 写挂载：MVCC，无写时独占
     con.execute(
         f"ATTACH 'ducklake:sqlite:{LAKE_CATALOG}' AS biz "
         f"(DATA_PATH '{LAKE_DATA}', READ_ONLY)")
@@ -67,6 +73,8 @@ def main() -> None:
                ? AS rows_ttm, ? AS rows_share, ? AS seconds
     """, [watermark, n_ttm, n_share, round(seconds, 1)])
     con.close()
+    # 数据写方钩子：让 backup auto 判断要不要打快照（锚点变了才打）
+    notify_backup()
     print(f"事件表落地完成：fin_ttm_ev={n_ttm:,}  fin_share_ev={n_share:,}  "
           f"水位={watermark}  耗时={seconds:.1f}s")
 

@@ -20,6 +20,9 @@ import pandas as pd
 for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]:
     os.environ.pop(k, None)
 
+sys.path.insert(0, r"F:\A-data\scripts\v2")
+from lakedb import notify_backup                         # noqa: E402
+
 URL = "https://t.xiaodefa.top/"
 ROOT = Path(r"F:\A-data")
 OUT_DIR = ROOT / "parquet_v2" / "adj_factor"
@@ -166,6 +169,8 @@ def main_by_date(dates):
         ok_days.append(date)
         log(f"  {date}: 合并后 {len(g):,} 行 → {f.name}")
     log("BY-DATE DONE ✓")
+    # 数据写方钩子：让 backup auto 判断要不要打快照（锚点变了才打）
+    notify_backup()
     return ok_days, empty_days
 
 
@@ -225,6 +230,8 @@ def main(limit=0, patch=False, by_date="", as_json=False):
         atomic_parquet(g.sort_values(["ts_code", "trade_date"]), f)
         log(f"  {y}.parquet  {len(g):,} 行  {f.stat().st_size/1024**2:.1f} MB")
     log("T3 DONE ✓")
+    # 数据写方钩子：让 backup auto 判断要不要打快照（锚点变了才打）
+    notify_backup()
     emit_json(as_json, not fails, {
         "mode": "full", "rows": len(all_df), "codes": len(codes),
         "failed_codes": len(fails), "elapsed_s": round(time.time() - t0),

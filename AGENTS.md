@@ -10,7 +10,7 @@
 > 数据与脚本概览 → 同级 `README.md`（人读版）。
 > 可复用技能库 → `.agents\skills\<名字>\SKILL.md`（DSH 项目级技能根，**热加载**，改完即生效；
 > **统一结构 2026-09-26 起**：SKILL.md=铁律+任务路由（≤100 行），细节在各自 `references\` 按需读）：
-> `data-cli`（数据层：日更十步/六子命令/status 判读/查询与质检/整仓快照备份）、`strategy-dev`（策略文件：建/改/迭代、loop 研发循环、信号模式与契约）、`backtest-cli`（回测规范：数据源 lake 直连/kline 冻结库（快照已退役）、五件套、产物与复现、研究统计）、`pool-cli`（股票池：pool 十二子命令/区间制时点语义/pit 真伪判定/已知问题）、`free-source-data`（免费数据源：源地图路由/四源接入配方/方法论与资产索引）、`doc-sync`（文档同步：事实基线探针/过期十三类处置/核验与提交）、`mtw`（交易模拟器控制台，输入 `/mtw`；仓库副本 `apps/sim_train/mtw.skill.md`，改完两边同步）。
+> `data-cli`（数据层：日更十步/七子命令/status 判读/查询与质检）、`backup-cli`（备份：快照子命令/数据层锚点/auto 自动备份/hook 计划任务/恢复与演练）、`strategy-dev`（策略文件：建/改/迭代、loop 研发循环、信号模式与契约）、`backtest-cli`（回测规范：数据源 lake 直连/kline 冻结库（快照已退役）、五件套、产物与复现、研究统计）、`pool-cli`（股票池：pool 十二子命令/区间制时点语义/pit 真伪判定/已知问题）、`free-source-data`（免费数据源：源地图路由/四源接入配方/方法论与资产索引）、`doc-sync`（文档同步：事实基线探针/过期十四类处置/核验与提交）、`mtw`（交易模拟器控制台，输入 `/mtw`；仓库副本 `apps/sim_train/mtw.skill.md`，改完两边同步）。
 
 
 ## 索引（详情按需读）
@@ -26,7 +26,8 @@
 | 工作区目录 / 命名 / 存放边界细则 | .agents/docs/文件与工作区约定.md |
 | sim_train 迁移进度 / 契约映射（Python→Rust） | .agents/docs/sim_train迁Rust契约映射.md |
 | 回测产物规范（策略层，参照 CHESHI 规则） | .agents/docs/回测产物规范.md |
-| 技能库（按域：数据 / 策略文件 / 回测 / 股票池 / 数据源 / 文档同步 / `/mtw`） | .agents/skills/<名字>/SKILL.md |
+| 备份 / 灾备 / 快照 / 自动备份 hook / 恢复演练 | .agents/docs/备份体系.md |
+| 技能库（按域：数据 / 备份 / 策略文件 / 回测 / 股票池 / 数据源 / 文档同步 / `/mtw`） | .agents/skills/<名字>/SKILL.md |
 
 ## 定位
 
@@ -34,25 +35,40 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4309 交易日，202
 + 60min/周K 视图**，活水至最新交易日；事实层 Parquet + **业务层 DuckLake**
 （`ducklake\` 88.2 GB（2026-09-29 实测）：SQLite catalog + parquet 数据文件；2026-09-28 自 minute_v2.duckdb
 152 GB 单文件全量迁移并删除原库——MVCC 读写并发，业务层读写互斥自此解除）。
-配套**指数日线库** `index.duckdb`（2026-09-25 新增：19 只宽基+中证行业，上证指数 1990-12-19 起，
-独立库与业务层并行互不影响，腾讯免费源日更）。
-配套**回测冻结 K 线库** `backtest_kline.duckdb`（2026-09-27 新增：2016~2026 前复权
+> **五库 DuckLake 化（2026-09-29）**：financial / index / pools / indicators / backtest_kline 已全部
+> 由单体 `.duckdb` 迁为**分 catalog 的 DuckLake**（各自目录含 `catalog.db` + `data\*.parquet`），
+> 旧单体库**已于 2026-09-29 迁移验收后删除**（仓库只留最前沿；历史形态与冗余由 G 盘快照承担）；统一挂载层 `scripts\v2\lakedb.py` +
+> Rust `main.rs::LakeSpec`（同构注册表），`ADATA_DB_MODE=legacy` 为形态开关（旧库已删，仅当从快照恢复出旧库时可用）。
+
+配套**指数日线库** `ducklake_idx\`（2026-09-25 新增，2026-09-29 迁 lake：19 只宽基+中证行业，
+上证指数 1990-12-19 起，独立库与业务层并行互不影响，腾讯免费源日更；旧 `index.duckdb` 已于 2026-09-29 删除）。
+配套**回测冻结 K 线库** `ducklake_bt\`（2026-09-27 新增，2026-09-29 迁 lake **完成**并逐表对拍 PASS：8 表 /
+`day_qfq` 1,467 万行 · `min5_qfq` 5.35 亿行等与旧库全等；2016~2026 前复权
 5/15/30/60min + 日线 2009 起供预热；独立静态、不参与日更，直接用于回测；建库/验证正本
-`scripts\v2\落地\回测冻结库{落地,验证}.py`，消费侧 `apps\strategy\sources.py` 的 `bars="kline"`）。
-配套**股票池库** `pools.duckdb`（2026-09-24 新增：区间制成员 + pit 语义，`strategy pool` CLI 12 子命令；
-策略 `CONFIG.universe=["pool:<名>"]` 一行引用；在役 34 池——真时点规则池 all_listed/mainboard/
+`scripts\v2\落地\回测冻结库{落地,验证}.py`，消费侧 `apps\strategy\sources.py` 的 `bars="kline"`；
+旧 `backtest_kline.duckdb` 已于 2026-09-29 删除）。
+配套**股票池库** `ducklake_pools\`（2026-09-24 新增，2026-09-29 迁 lake：区间制成员 + pit 语义，
+`strategy pool` CLI 12 子命令，`--db` 默认即该目录；策略 `CONFIG.universe=["pool:<名>"]` 一行引用；
+在役 34 池——真时点规则池 all_listed/mainboard/
 csi800_mainboard + 预增池 np_growth2_mainboard·np_growth2v2_mainboard，另有 29 个 CHESHI 静态迁移池
 （无时点、成分前视知情使用）；池语义与陷阱见 pool-cli 技能）。
 配套**整仓快照备份** `G:\A-data_snapshots\`（2026-09-27 新增，G 盘 3 TB 到位后启用）：
 `md_tools backup snapshot|list|prune|verify` —— 硬链接去重（内容未变零成本）+ 时间桶保留
 （7 天全留/30 天每天 1/180 天每周 1/更久每月 1）+ 空间守卫（水位 150 GB）；双档
-light（≈155 GB，含 ducklake 业务层、事实层与**不可重建**的 `financial.duckdb` tsh_* 基线；
-2026-09-28 迁移后首档实测 155.10 GB / 实拷 94.11 GB / 859s，此后增量 ≈10 秒级）/
-full（≈200 GB，另含两大可重建库 indicators+backtest_kline；**默认只保 1 份**——两大库不能硬链接、
-每份实拷 ~45 GB 不 scale，日常只跑 light）；
-**挂日更序列第 ⑨ 步**（⑧ 财务四步＋财务时点事件落地之后）；方案正本 `工作区\数据库审计与备份_20260927\快照备份方案_20260927.md`。
+light（**2026-09-29 实测 4,814 文件 / 178.55 GB 逻辑**：含**六个 lake 全部**、事实层与 `tsh_*` 基线；
+首次纳入 ind/bt 实拷 32.6 GB / 5 分钟，**其后每份增量 MB 级**——DuckLake 的 data 文件 append-only，
+未改写即走硬链接，故“大 lake 每份实拷 42 GB”的旧判断有误；`mirror/` 只读镜像走 EXCLUDE 不进档；
+`ducklake_ind`·`ducklake_bt` 两个可重建 lake **也随 light 档**（2026-09-29 修正：曾误列 EXCLUDE 致 full 名不副实））/ 
+full（**与 light 等同** —— 六个 lake 已全部纳入 light 档，full 不再有额外内容）；
+**挂日更序列第 ⑨ 步**（⑧ 财务四步＋财务时点事件落地之后）；**数据层锚点自动备份已改为「写方挂钩为主 + 计划任务兜底」**：
+**数据写方收尾即自动触发**（Rust `build-biz`/`build-ind`/`strategy pool` 写命令；Python 16 个落地脚本
+21 处 `notify_backup()`）→ `backup auto` 按数据层锚点判定（锚点=六 lake catalog 快照水位＋`parquet_v2` 全量＋
+元数据目录），变了才打；另有 `backup hook install` 注册的 Windows 计划任务「A-data backup auto」逐时兜底
+（**每 60 分钟、最小间隔 30 分钟**）；**不替代日更 ⑨ 步**；细节见
+`.agents/docs/备份体系.md` 与 `backup-cli` 技能；方案正本 `工作区\数据库审计与备份_20260927\快照备份方案_20260927.md`。
 **恢复演练已实演（2026-09-27 首演 PASS）**：快照实拷恢复 62GB/14.7 分钟 + 914 parquet/18 表
-行数逐一一致；季度演练流程与最坏恢复时间基线（恢复 15 分钟 + 三大库重建 ~2 小时）见
+行数逐一一致；季度演练流程与时间基线（六 lake 全在快照内 → **恢复=纯回拷**，完整份约 40 分钟级外推；
+重建链路只在极端场景才用）见
 `docs\质检\恢复演练_20260927.md`。
 本目录（`F:\A-data`）自包含：数据/脚本/元数据/文档。
 
@@ -76,28 +92,33 @@ full（≈200 GB，另含两大可重建库 indicators+backtest_kline；**默认
 
 ## 硬约束（违反会出错或损坏数据）
 
-1. **查询一律 `read_only=True` 打开 duckdb**（指标库/财务库/指数库/股票池库都一样）；
-   **业务层 = DuckLake（2026-09-28 起，minute_v2.duckdb 已退役删除）**：连接走
-   内存库 + LOAD 扩展 + ATTACH（READ_ONLY），Python/Rust 同构：
+1. **查询一律 `read_only=True` 打开 duckdb**（**全线已 lake 化，2026-09-29**：业务层 biz +
+   fin/idx/pools/ind/bt 五库都是 DuckLake；旧单体 `.duckdb` 已于 2026-09-29 删除，
+   仓库只留最前沿、冗余与历史交给 G 盘快照）。统一挂载层 **`scripts\v2\lakedb.py`（Python）/ `main.rs::LakeSpec`（Rust）**：
    ```python
-   con = duckdb.connect()
-   con.execute("LOAD ducklake"); con.execute("LOAD sqlite")
-   con.execute("ATTACH 'ducklake:sqlite:F:/A-data/ducklake/catalog.db' AS biz "
-               "(DATA_PATH 'F:/A-data/ducklake/data', READ_ONLY)")
-   con.execute("USE biz")   # 表/视图不带 biz. 前缀时必须 USE
+   import sys; sys.path.insert(0, r"F:\A-data\scripts\v2")
+   from lakedb import lake_attach                    # LAKES 注册表 biz/fin/idx/pools/ind/bt
+   con = duckdb.connect()                            # 内部 LOAD ducklake + LOAD sqlite
+   lake_attach(con, "biz", ro=True, use=True)        # 业务层 → USE biz
+   lake_attach(con, "ind", ro=True, use=False)       # 指标库 → ind.<表> 前缀访问
+   # 等价手写（biz 为例；fin/idx/pools/ind/bt 换 catalog/data 路径即可）：
+   # ATTACH 'ducklake:sqlite:F:/A-data/ducklake/catalog.db' AS biz
+   #        (DATA_PATH 'F:/A-data/ducklake/data', READ_ONLY)  → USE biz
    ```
-   指标库消费查询默认连只读镜像 `F:\A-data\mirror\indicators.duckdb`（⑨b 刷新）；
-   lake 原生 MVCC：`build-biz` 写入期间读者可并发查询，无需再绕写窗口。
+   ⚠️ **指标库消费查询现直连 `ducklake_ind\`（MVCC 并发）——`mirror\` 只读镜像已退役**
+   （2026-09-29；`md_tools mirror` 子命令本体暂留但不再是日更步骤）；
+   lake 原生 MVCC：写入期间读者可并发查询，无需再绕写窗口；
+   `ADATA_DB_MODE=legacy` 为形态开关：旧库已于 2026-09-29 删除，仅当从快照恢复出旧库时可用。
 2. **glob 禁用 `*.parquet`**：写盘临时文件可能被匹配（IO Error 或读到半成品）。
    用 `?????????.parquet`，或 `*.parquet` + 过滤文件名含 `.tmp.` 的。
 3. **禁止直接写事实层 `parquet_v2\` 目录**：写入必须走脚本（原子落盘 `.tmp` → `os.replace`）。
    自造写入绕过原子性，断电时会损坏数据。
-4. **独立 duckdb 文件读写互斥（双向）仍然成立**（指标库/财务库/指数库/股票池库）：
-   写入方运行期间其他进程连只读都打不开；任何进程常驻只读连接（如 **Python 版**
-   `apps\sim_train` 控制台 serve）也会阻塞写入方（2026-09-22 踩过：全链路日更第 4~6 步被卡；
-   2026-09-23 Rust 版 serve 已改为每请求开连接）。**业务层 lake 无此问题**（MVCC 并发，
-   2026-09-28 起），但 lake 的 catalog.db 是 SQLite WAL **单写者**——两个写入方
-   （`build-biz` × `派生频率落地`）不要并发跑。
+4. **文件级读写互斥只对 legacy 单体库成立；六个 lake 走 MVCC（2026-09-29 起）**：
+   biz/fin/idx/pools/ind/bt 全部 DuckLake 化后，**读者可在写入期间并发查询**，
+   产线不再需要「避开写入窗口」；唯一残留约束是 **catalog.db 是 SQLite WAL 单写者**——
+   **两个写入方不要并发跑**（如 `build-biz` × `派生频率落地`、`strategy pool refresh` × 池库维护）。
+   独立 `.duckdb` 文件的「写时独占、常驻只读挡写方」语义随旧库删除一并失效
+   （legacy 仅在从快照恢复出旧库时可用；2026-09-22 踩过：Python 版 serve 常驻只读卡住日更第 4~6 步）。
    被锁时**不杀他人进程**，记「未入库」，下次运行按待处理日集合
    `P = D ∪ (事实层有 − import_log 缺)` 自愈补做
    （2026-09-26 已实现：`build-biz --auto` 幂等补做"事实层有 − import_log 缺"，
@@ -146,7 +167,7 @@ full（≈200 GB，另含两大可重建库 indicators+backtest_kline；**默认
    装配 + `CONFIG["fin_sql"]` 衍生视图现算，`dblink.py` 统一挂载与事件表水位守门）；
    财务 PIT 口径下推为**口径正本** `apps\strategy\fin_sql\fin_point_views.sql`（事件溯源，
    消除旧快照的更正公告/年报晚公告/窗口起点塌缩/生效日平局四类前视与任意性），
-   物化于 `financial.duckdb` 的 `fin_ttm_ev/fin_share_ev`——重建脚本
+   物化于 `ducklake_fin` 的 `fin_ttm_ev/fin_share_ev`——重建脚本
    `scripts\v2\落地\财务时点事件落地.py` **已挂日更序列固定步骤**（⑧ 财务数据落地之后、
    整仓快照之前；2026-09-29，幂等 ~47s；消费侧水位过期即报错兜底）。改造记录与对拍：
    `工作区\策略直连改造_20260928\`
@@ -172,12 +193,14 @@ full（≈200 GB，另含两大可重建库 indicators+backtest_kline；**默认
   `build-biz`（复权入库；**2026-09-27 起过滤"不可能值"**：任一价 ≤0 或 vol<0 的 bar 不进业务层，
   与 NULL 占位同一 WHERE，fact_valid 对账口径同步——事故与修复见 工作区\无效价修复_20260927\；
   被过滤坏值按 码×日×问题 记入 `quality_events` 台账，`import_log.dropped` 记无因子丢行）/
-  `build-ind`（指标）/ `query-ind`（现算）/ `archive-month`（月归档）/
-  `mirror`（只读镜像：`md_tools mirror --verify` 整库拷贝 `indicators.duckdb` 9.95GB 到
-  `F:\A-data\mirror\`，解耦 build-ind 写窗口与消费查询；minute_v2 镜像已随 2026-09-28
-  lake 迁移退役——lake MVCC 并发不再需要业务层副本）/
+  `build-ind`（指标；**2026-09-29 起输出为 lake**：默认 `F:/A-data/ducklake_ind`，`--out` 传的是
+  **lake 目录**，传 `.duckdb` 报 bad_args）/ `query-ind`（现算）/ `archive-month`（月归档）/
+  `lake-maintain`（**日更收尾步**：`[--key biz|fin|idx|pools|ind|bt|all] [--keep-snapshots N]
+  [--dry-run] [--json]`，过期旧快照 + 清理无引用数据文件；实测 ind 快照 12→8、清理 3 文件、行数不变）/
   `status`（全链路新鲜度只读聚合，基准=事实层最新日，busy 不计失败）/
-  `backup`（整仓快照：`snapshot|list|prune|verify`，硬链接去重 + 时间桶保留 + 空间守卫）——
+  `backup`（整仓快照：`snapshot|list|prune|verify` + **`anchor`**（数据层锚点）/ **`auto`**（锚点变了才打）/ **`hook`**（注册为 Windows 计划任务，`install|status|uninstall`），硬链接去重 + 时间桶保留 + 空间守卫）/
+  `mirror`（**已退役**：只读镜像 `indicators.duckdb` → `F:\A-data\mirror\`；lake 化后指标消费直连
+  `ducklake_ind\`（MVCC），子命令本体暂留但不再是日更步骤，`mirror\` 也自 2026-09-29 起排除出所有备份档）——
   全部支持 `--json`（envelope schema=1 走 stdout）+ 退出码 0/1/2/3（bad_args→2 / rejected·db_locked→1）；
   未知参数 fail fast（不再静默忽略）
 - 四环（全部经 build.py 包装，实测基线）：编辑环 check（0.5~0.8 秒）→ 验证环 test --release（约 1.7 秒）→
@@ -235,25 +258,38 @@ full（≈200 GB，另含两大可重建库 indicators+backtest_kline；**默认
 ## 已知陷阱（全集：.agents/docs/已知陷阱.md —— 动手前命中场景先查）
 
 - **cargo 碰 dev profile = DuckDB C++ 冷编黑洞**（10~30 分钟 + 7.4 GB/份）→ 一切构建走 build.py（已硬性防呆）
-- **F 盘 exFAT**：write/edit 工具原子写 2026-09-22 曾必失败（EISDIR link）→ **2026-09-26 复测已不复现**
-  （新建+编辑共 7 次全成功），当前可直接用；若复发改用 Python/pwsh 写文件（bash heredoc 大段写盘
-  仍有截断风险，见 已知陷阱.md）。查询 duckdb 一律 read_only=True（硬约束 1）
-- **业务库读写互斥双向**：常驻只读连接会挡住 build-biz/build-ind 写入方（Rust serve 已不持有，Python 版仍会）；
-  日更写入窗口前先确认无持有者，被锁不杀进程、记未入库待自愈（硬约束 4）
+- **F 盘 exFAT**：write/edit 工具原子写 2026-09-22 曾必失败（EISDIR link）→ 2026-09-26 曾复测不复现，
+  **但 2026-09-29 又复现一次**：`write` **新建**文件仍报 `EISDIR ... link`，`edit` 改**已存在**文件正常 →
+  **新建文件先落一个占位（pwsh `Set-Content`）再用 write/edit 填**；若仍失败改用 Python/pwsh 写文件
+  （bash heredoc 大段写盘仍有截断风险，见 已知陷阱.md）。查询 duckdb 一律只读（硬约束 1）
+- **读写互斥现状**：六个 lake（biz/fin/idx/pools/ind/bt）MVCC 并发，读者不再挡写方；
+  单体 `.duckdb` 的「写时独占 / 常驻只读挡写方」随旧库删除一并失效（legacy 仅在从快照恢复出旧库时可用）；
+  任何模式下**同一 catalog 的写方永不并发**（SQLite WAL 单写者），被锁不杀进程、记未入库待自愈（硬约束 4）
 - **Rust duckdb 里 `current_date`/时区函数触发 icu 联网 autoload → 本机坏代理下无限挂死**（2026-09-24 踩过）
   → 连接先 `SET autoinstall/autoload_known_extensions = false`（pool.rs `harden()`），日期用 `CAST(now() AS DATE)`
 - **管道 `| tail` 会吞四环退出码**：`build.py fmt -- --check | tail` 恒 rc=0，格式门形同虚设
   （2026-09-24 review 抓到 fmt 门破防）→ 每环单独跑并看退出码，或用 `PIPESTATUS`
 - **DuckDB `CHECKPOINT` 不回收主文件空间**：反复 DELETE+INSERT 的库会死块堆积
-  （2026-09-27 审计实测 `indicators.duckdb` 46.6% / 8.37 GB 空洞）→ 判定看
+  （2026-09-27 审计实测 `indicators.duckdb` 46.6% / 8.37 GB 空洞；该库 2026-09-29 已迁 `ducklake_ind`，本条为 legacy 历史）→ 判定看
   `pragma_database_size()` 的 free_blocks 占比；只追加的库（minute_v2/backtest_kline）死块率 0.0% 是干净基线
 - **快照硬链接的边界**：`*.duckdb`/`*.wal`/`*.local`/`_state` 的 json·log/`.git` 小文件都是**就地改写**
   → 永不硬链接（共享 inode 会让旧快照跟着变）；parquet 事实层走 `.tmp`+`os.replace`（新 inode）可安全硬链接
 - **DuckDB 1.5.5 里 `rows` 是保留字**：`count(*) rows` 报 Parser Error；被 try/except 包住时**静默失败**
   （2026-09-27 探针 213 个月全灭却只打印空结果）→ 别名用 `n_rows`，探针 except 分支必须打印错误
-- **DuckLake（业务层 lake，2026-09-28 起）四大坑**：① catalog.db 必须 **WAL 模式**
-  （否则读者共享锁阻塞写者提交，POC 写者 0 成功 5 错误实锤）；② **不支持 PRIMARY KEY/UNIQUE**
-  （quality_events 去重改应用层 NOT EXISTS，ON CONFLICT 会报错且可能被 try/except 静默吞掉）；
-  ③ 分区语法 `ALTER TABLE t SET PARTITIONED BY (month(trade_time))`（不是 PARTITIONED BY 子句）；
-  ④ 连接模式固定 `内存库 → LOAD ducklake → LOAD sqlite → ATTACH … (DATA_PATH …) → USE`，
-  扩展需手动装在 `~\.duckdb\extensions\v1.5.5\windows_amd64\`（直连 CDN 限速挂死）。全集见 已知陷阱.md
+- **DuckLake（六库全 lake，2026-09-29）硬限制与坑**：① catalog.db 必须 **WAL 模式**
+  （否则读者共享锁阻塞写者提交，POC 写者 0 成功 5 错误实锤；**新迁库默认 `delete` 模式**——
+  2026-09-29 收尾实测五个新 lake 全是 delete 并已全改 WAL）→ **建库后必查
+  `PRAGMA journal_mode`（lake 模板固定验收项）**，防复发用 `lakedb.ensure_catalog_wal()`
+  （`lake_attach(create=True, ro=False)` 首次建库即落 WAL）；② **不支持 PRIMARY KEY / UNIQUE /
+  CHECK / SEQUENCE / nextval**（建表即报 `constraints are not implemented`）→ 唯一性与取值约束
+  **一律上移应用层**（`NOT EXISTS` 守卫、序号 `MAX+1`），`ON CONFLICT` 会报错且可能被 try/except 静默吞掉；
+  ③ 更隐蔽：**`INSERT OR IGNORE` / `INSERT OR REPLACE` 不报错但静默退化为普通 INSERT（不再去重）**；
+  ④ 小表数据默认**内联进 `catalog.db`**（不能靠"扫 data/*.parquet"核对数据，要看 catalog）；
+  ⑤ 分区语法 `ALTER TABLE t SET PARTITIONED BY (month(trade_time))`（不是 PARTITIONED BY 子句）；
+  ⑥ 连接模式固定 `内存库 → LOAD ducklake → LOAD sqlite → ATTACH … (DATA_PATH …[, READ_ONLY]) → USE`，
+  ATTACH 选项**逗号分隔**，扩展需手动装在 `~\.duckdb\extensions\v1.5.5\windows_amd64\`（直连 CDN 限速挂死）；
+  ⑦ 生命周期维护 `md_tools lake-maintain`（过期旧快照 + 清无引用数据文件，日更收尾跑）；
+  ⑧ **catalog 硬绑定原始绝对路径**：快照副本恢复到异路径后直接挂载会被拒，`OVERRIDE_DATA_PATH true`
+  只是绕过校验（**实测删掉副本 data\ 仍能查出结果 = 读的是源路径**）→ 恢复到原路径 `F:\A-data\ducklake*\`
+  才「回拷即用」，跨盘恢复必须先改写 catalog 内的路径（见 `docs\质检\恢复演练_20260927.md`）。
+  全集见 已知陷阱.md

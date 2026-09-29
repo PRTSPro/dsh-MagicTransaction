@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
 """
-⑨ 落地_财务免费源日更(通达信 gpcw 期文件 → financial.duckdb)
+⑨ 落地_财务免费源日更(通达信 gpcw 期文件 → ducklake_fin)
 =============================================================
 代理月租到期后的财务数据主力链路(免费、TCP 7709、不封不限频)。
 
 数据流:行情服务器 TCP → gpcw<期>.zip(全市场单期打包) → 解析(列位 c001..c581)
-      → financial.duckdb.src_gpcw(原始层) → 视图 v_gpcw_core(按 dic_gpcw_item 字典出核心字段)
+      → ducklake_fin.src_gpcw(原始层) → 视图 v_gpcw_core(按 dic_gpcw_item 字典出核心字段)
 
 幂等设计:Affair.files() 一次 TCP 调用返回全部期文件的 filename+hash;
 与 fin_import_log 比对,hash 变化(含老期文件被更正后的重打包)才重新下载导入。
@@ -21,7 +21,13 @@ import os, sys, time, json
 for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]:
     os.environ.pop(k, None)
 
-FDB = r"F:\A-data\financial.duckdb"
+sys.path.insert(0, r"F:\A-data\scripts\v2")
+from lakedb import LAKES, lake_attach, notify_backup                    # noqa: E402
+
+# 2026-09-29 DuckLake 化：财务库 = ducklake_fin（catalog.db + parquet 数据）；
+# 旧 financial.duckdb 保留作回滚（ADATA_DB_MODE=legacy 可一键切回）
+FIN_DIR = LAKES["fin"].catalog.parent
+FDB = LAKES["fin"].legacy
 DOWNDIR = r"F:\A-data\_state\财务\gpcw"
 os.makedirs(DOWNDIR, exist_ok=True)
 
@@ -125,7 +131,10 @@ def rebuild_core_view(con):
 
 def main() -> int:
     import duckdb
-    con = duckdb.connect(FDB)
+    con = duckdb.connect()
+    con.execute("SET threads=4")
+    con.execute("SET memory_limit='4GB'")
+    lake_attach(con, "fin", alias="fin2", ro=False)      # 写方：自动 USE fin2
 
     def emit(ok, data=None, code="", msg=""):
         if "--json" not in sys.argv:
@@ -137,6 +146,8 @@ def main() -> int:
     if "--重建视图" in sys.argv:
         rebuild_core_view(con)
         con.close()
+        # 数据写方钩子：让 backup auto 判断要不要打快照（锚点变了才打）
+        notify_backup()
         emit(True, {"mode": "rebuild_view"})
         return 0
 
@@ -177,6 +188,8 @@ def main() -> int:
         p = con.execute("SELECT COUNT(DISTINCT period) FROM src_gpcw").fetchone()[0]
         log(f"src_gpcw 现状:{n:,} 行 / {p} 期")
     con.close()
+    # 数据写方钩子：让 backup auto 判断要不要打快照（锚点变了才打）
+    notify_backup()
     emit(not fail_total, {
         "mode": "rebuild_view" if "--重建视图" in sys.argv else "daily",
         "imported": n_new, "skipped": n_skip, "fail_total": fail_total,

@@ -33,10 +33,14 @@ T3b · 落地_派生频率
 """
 import argparse
 import json
+import sys
 import time
 from pathlib import Path
 
 import duckdb
+
+sys.path.insert(0, r"F:\A-data\scripts\v2")
+from lakedb import notify_backup                         # noqa: E402
 
 # 2026-09-28 DuckLake 切换:业务层 = ducklake(catalog+data),连接见 main 内 ATTACH 段
 TMP_DIR = r"F:\A-data\_tmp"
@@ -276,6 +280,8 @@ def main():
                 "date": args.date or None, "produced": produced,
                 "elapsed_s": round(time.time() - t0)})
     con.close()
+    # 数据写方钩子：让 backup auto 判断要不要打快照（锚点变了才打）
+    notify_backup()
     return 0
 
 

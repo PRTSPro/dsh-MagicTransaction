@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-⑪ 落地_财务公告流(巨潮资讯 → financial.duckdb)
+⑪ 落地_财务公告流(巨潮资讯 → ducklake_fin)
 ====================================================
 免费源五表重建的基础设施。架构:tsh_* 冻结基线管历史(至 2026-09),
 本管线管未来增量——按关键词拉巨潮全市场公告事件,解析后入 ann_* 表。
@@ -25,7 +25,13 @@ from datetime import datetime, timedelta
 
 import requests
 
-FDB = r"F:\A-data\financial.duckdb"
+sys.path.insert(0, r"F:\A-data\scripts\v2")
+from lakedb import LAKES, lake_attach, notify_backup                    # noqa: E402
+
+# 2026-09-29 DuckLake 化：财务库 = ducklake_fin（catalog.db + parquet 数据）；
+# 旧 financial.duckdb 保留作回滚（ADATA_DB_MODE=legacy 可一键切回）
+FIN_DIR = LAKES["fin"].catalog.parent
+FDB = LAKES["fin"].legacy
 STATE = r"F:\A-data\_state\财务\公告流_状态.json"
 BASELINE_DATE = "20260919"          # tsh_* 冻结基线日;免费增量从此日起
 URL = "http://www.cninfo.com.cn/new/fulltextSearch/full"
@@ -219,7 +225,10 @@ def main() -> int:
         env["data" if ok else "error"] = data if ok else {"code": code, "message": msg}
         print(json.dumps(env, default=str), flush=True)
 
-    con = duckdb.connect(FDB)
+    con = duckdb.connect()
+    con.execute("SET threads=4")
+    con.execute("SET memory_limit='4GB'")
+    lake_attach(con, "fin", alias="fin2", ro=False)      # 写方：自动 USE fin2
     for t, ddl in TABLE_DDL.items():
         con.execute(f"CREATE TABLE IF NOT EXISTS {t} {ddl}")
 
@@ -253,6 +262,8 @@ def main() -> int:
         n = con.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
         log(f"{t} 现状 {n:,} 行")
     con.close()
+    # 数据写方钩子：让 backup auto 判断要不要打快照（锚点变了才打）
+    notify_backup()
     log("公告流完成")
     emit(True, {"window": [ws, we], "events": counts, "verify": verify})
     return 0

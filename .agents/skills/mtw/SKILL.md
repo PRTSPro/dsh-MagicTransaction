@@ -27,10 +27,11 @@ whenToUse: "当用户输入 /mtw，或说「打开控制台 / 打开交易模拟
 - ❌ keeper 自愈（Windows 计划任务 `sim_train_console_keeper`）已按用户要求退役，不再有离线兜底
 - ✅ **日更不再互斥（Rust 转正后）**：Rust serve 每请求开连接、不持常驻只读连接 → 控制台常开也能跑 `build-biz` / `build-ind`；只有回退到 Python 路径时才需先停控制台（AGENTS.md 硬约束 4）
 - ⚠️ **Rust 常驻会锁住 exe**：控制台跑着时 `build.py build` 会因 `failed to remove sim_train.exe`（os error 5）失败 → 改 Rust 代码前先停控制台，build 完重新 `/mtw`
-- ⚠️ **sim_train 数据源（2026-09-28 lake 切换）**：行情读业务层 lake（`ducklake:sqlite:F:/A-data/ducklake/catalog.db`，
-  market/config 均已切，镜像 `mirror\minute_v2.duckdb` 退役）；指标仍读只读镜像
-  `F:\A-data\mirror\indicators.duckdb`（日更 ⑨b `md_tools mirror --verify` 刷新）；
-  要最新行情 lake 本就 MVCC 并发、指标用 env `SIM_TRAIN_DB_IND` 指回主库。
+- ⚠️ **sim_train 数据源（2026-09-28 lake 切换；指标库 2026-09-29 跟进）**：行情读业务层 lake（`ducklake:sqlite:F:/A-data/ducklake/catalog.db`，
+  market/config 均已切，镜像 `mirror\minute_v2.duckdb` 退役）；指标库默认读 DuckLake
+  `F:\A-data\ducklake_ind\`（`config.connect_ind()`；镜像 `mirror\indicators.duckdb` 随之退役）——
+  Python serve 的两个常驻句柄（业务层 + 指标库）现均为 DuckLake MVCC，不再持单体库只读句柄；
+  回滚/对拍用 env `SIM_TRAIN_DB_IND` 指旧单体库 `F:\A-data\indicators.duckdb`（`*.duckdb` 后缀走旧形态）。
 
 > 下面步骤 1~4 的命令**走 Rust 实现**（2026-09-23 波3 三项验收通过后转正）；要回退见文末「Rust 转正与回退」。
 

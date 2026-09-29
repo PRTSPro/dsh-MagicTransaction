@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""回测冻结库验证 —— backtest_kline.duckdb（正本，2026-09-27 固化自工作区草稿）
+"""回测冻结库验证 —— ducklake_bt（正本，2026-09-27 固化自工作区草稿；2026-09-29 迁 DuckLake）
 
 三项检查（重建后必跑）：
   1) 数学抽检：qfq × f_end == 源后复权（随机 500 样本，应 0 不符）
@@ -8,19 +8,29 @@
 资源：按 AGENTS.md 硬约束 8，4GB 级上限。
 """
 import os
+import sys
 
 import duckdb
 
-DB = r"F:\A-data\backtest_kline.duckdb"
+sys.path.insert(0, r"F:\A-data\scripts\v2")
+from lakedb import LAKES, lake_attach                    # noqa: E402
+
+# 2026-09-29 DuckLake 化：冻结库 = ducklake_bt（catalog.db + parquet）；
+# 旧 backtest_kline.duckdb 保留作回滚（ADATA_DB_MODE=legacy 可一键切回）
+DB = LAKES["bt"].legacy
 REF_B2 = r"F:\A-data\工作区\预增池v2_B2回测_20260926\b2v2_wide_qfq.parquet"
 
-con = duckdb.connect(DB, read_only=True)
+con = duckdb.connect()
+lake_attach(con, "bt", alias="bt", ro=True, use=True)   # 原代码用无前缀表名
+con.execute("LOAD ducklake")
 # 2026-09-28 起:业务层 = ducklake(minute_v2.duckdb 已退役)
 con.execute("LOAD ducklake")
 con.execute("LOAD sqlite")
 con.execute("ATTACH 'ducklake:sqlite:F:/A-data/ducklake/catalog.db' "
             "AS src (DATA_PATH 'F:/A-data/ducklake/data', READ_ONLY)")
-con.execute("ATTACH 'F:/A-data/indicators.duckdb' AS ind (READ_ONLY)")
+# 2026-09-29 指标库 DuckLake 化（旧 indicators.duckdb 留作回滚）
+con.execute("ATTACH 'ducklake:sqlite:F:/A-data/ducklake_ind/catalog.db' AS ind "
+            "(DATA_PATH 'F:/A-data/ducklake_ind/data', READ_ONLY)")
 con.execute("SET threads=4; SET memory_limit='4GB'")
 
 # 1) 数学抽检：qfq × f_end == 源后复权（随机 500 样本）

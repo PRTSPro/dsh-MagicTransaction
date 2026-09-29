@@ -3,7 +3,8 @@ r"""
 T4i · 落地_指数日线腾讯(免费源)
 ================================
 指数库日线链路:腾讯 fqkline(免费 HTTP)→ parquet_v2\index_day\<年>.parquet
-+ index.duckdb(idx_day / index_universe / import_log)。独立库,不触碰 minute_v2。
++ ducklake_idx(catalog + parquet;2026-09-29 由 index.duckdb 迁入的 DuckLake 库:
+idx_day / index_universe / import_log)。独立库,不触碰业务层。
 
 实测依据(工作区\指数数据库_20260925\_打样报告.md,口径已冻结):
 - 网关 https://proxy.finance.qq.com/ifzqgtimg/appstock/app/fqkline/get(⚠️ 必须 trust_env=False)
@@ -36,9 +37,26 @@ for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]:
 
 from pathlib import Path
 ROOT = Path(r"F:\A-data")
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))     # scripts\v2
+from lakedb import LAKES, lake_attach, notify_backup                              # noqa: E402
+
 OUT_DIR = ROOT / "parquet_v2" / "index_day"
 META_DIR = ROOT / "元数据"
-DB_PATH = ROOT / "index.duckdb"
+# 2026-09-29 DuckLake 化：权威库 = ducklake_idx\（catalog.db + data/ parquet）；
+# 旧 index.duckdb 保留作回滚（ADATA_DB_MODE=legacy 可切回），不删除。
+LAKE_DIR = LAKES["idx"].catalog.parent
+DB_PATH = LAKES["idx"].legacy          # 迁移前的单体库路径（仅留档/回滚）
+
+
+def connect_db(read_only: bool = False, create: bool = False):
+    """指数库连接：写方自动 USE idx（无前缀 DDL 落 ducklake_idx），读方 READ_ONLY。"""
+    import duckdb
+    con = duckdb.connect()
+    con.execute("SET threads=4")
+    con.execute("SET memory_limit='4GB'")
+    con.execute("SET temp_directory='F:/A-data/_tmp/duck_spill'")
+    lake_attach(con, "idx", ro=read_only, create=create)
+    return con
 GW = "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/fqkline/get"
 PAUSE = 0.3                      # 礼貌间隔(秒/请求)
 TOL = 0.01                       # 对账容差(腾讯两位 vs 三位小数口径差)
@@ -313,8 +331,7 @@ def write_and_load(con, days, rows_by_date, force=False):
 
 
 def run_backfill(args):
-    import duckdb
-    con = duckdb.connect(str(DB_PATH))
+    con = connect_db(create=True)
     ensure_db(con)
     n = con.execute("SELECT COUNT(*) FROM idx_day").fetchone()[0]
     if n and not args.force:
@@ -367,16 +384,17 @@ def run_backfill(args):
                      "first": str(s[3]), "last": str(s[4]), "bad": s[5]}
                     for s in stat]})
     con.close()
+    # 数据写方钩子：让 backup auto 判断要不要打快照（锚点变了才打）
+    notify_backup()
     return 0
 
 
 def run_daily(args):
-    import duckdb
-    con = duckdb.connect(str(DB_PATH))
+    con = connect_db()
     ensure_db(con)
     if con.execute("SELECT COUNT(*) FROM idx_day").fetchone()[0] == 0 and not args.日期:
         con.close()
-        log("index.duckdb 为空:先执行 --回补 建库")
+        log(f"指数库为空({LAKE_DIR}):先执行 --回补 建库")
         return 2
     days, last = missing_from_log(con)
     if args.日期:
@@ -387,7 +405,7 @@ def run_daily(args):
         days.sort()
     if last is None and not args.日期:
         con.close()
-        log("index.duckdb 为空:先执行 --回补 建库")
+        log(f"指数库为空({LAKE_DIR}):先执行 --回补 建库")
         return 2
     if not days:
         log(f"无缺失交易日 ✓(已至 {last})")
@@ -415,17 +433,18 @@ def run_daily(args):
     jemit({"event": "daily", "days": n_db, "sanity_bad": bad, "fails": fails,
            "range": [start, end]})
     con.close()
+    # 数据写方钩子：让 backup auto 判断要不要打快照（锚点变了才打）
+    notify_backup()
     return 1 if fails else 0
 
 
 def run_verify(key):
-    import duckdb
     tx, ts, nm = next(((tx, ts, nm) for tx, ts, nm in INDEXES
                        if key in (tx, ts)), (None, None, None))
     if tx is None:
         log(f"{key} 不在冻结清单内")
         return 2
-    con = duckdb.connect(str(DB_PATH), read_only=True)
+    con = connect_db(read_only=True)
     old = con.execute(
         "SELECT trade_date, open, high, low, close, vol FROM idx_day "
         "WHERE ts_code = ? ORDER BY trade_date DESC LIMIT 250", [ts]).fetchall()

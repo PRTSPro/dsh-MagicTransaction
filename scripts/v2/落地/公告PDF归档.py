@@ -25,7 +25,13 @@ from pathlib import Path
 
 import requests
 
-FDB = r"F:\A-data\financial.duckdb"
+sys.path.insert(0, r"F:\A-data\scripts\v2")
+from lakedb import LAKES, lake_attach, notify_backup                    # noqa: E402
+
+# 2026-09-29 DuckLake 化：财务库 = ducklake_fin（catalog.db + parquet 数据）；
+# 旧 financial.duckdb 保留作回滚（ADATA_DB_MODE=legacy 可一键切回）
+FIN_DIR = LAKES["fin"].catalog.parent
+FDB = LAKES["fin"].legacy
 PDF_DIR = Path(r"F:\A-data\ann_pdf")
 BASE = "http://static.cninfo.com.cn/"
 S = requests.Session()
@@ -45,7 +51,7 @@ def log(msg):
 
 DDL = """
 CREATE TABLE IF NOT EXISTS ann_pdf_files(
-    ann_id VARCHAR PRIMARY KEY, ts_code VARCHAR, ann_date VARCHAR, kind VARCHAR,
+    ann_id VARCHAR NOT NULL, ts_code VARCHAR, ann_date VARCHAR, kind VARCHAR,
     title VARCHAR, url VARCHAR, path VARCHAR, size_bytes BIGINT, sha256 VARCHAR,
     status VARCHAR, fetched_at VARCHAR)"""
 
@@ -128,13 +134,18 @@ def main() -> int:
         print(json.dumps(env, default=str), flush=True)
 
     import duckdb
-    con = duckdb.connect(FDB)
+    con = duckdb.connect()
+    con.execute("SET threads=4")
+    con.execute("SET memory_limit='4GB'")
+    lake_attach(con, "fin", alias="fin2", ro=False)      # 写方：自动 USE fin2
     con.execute(DDL)
 
     if "--清理" in sys.argv:
         cutoff = sys.argv[sys.argv.index("--止") + 1]
         purge(con, cutoff)
         con.close()
+        # 数据写方钩子：让 backup auto 判断要不要打快照（锚点变了才打）
+        notify_backup()
         emit(True, {"mode": "purge", "cutoff": cutoff})
         return 0
 
@@ -146,8 +157,11 @@ def main() -> int:
         st, path, size = archive_one(rec)
         sha = hashlib.sha256(path.read_bytes()).hexdigest() if st in ("ok", "exists") else ""
         full = str(path)
+        # DuckLake 无 PK/UNIQUE（2026-09-29）：INSERT OR REPLACE 会静默退化为普通 INSERT
+        # 并累积重复行 → 以 DELETE+INSERT 实现"替换"语义
+        con.execute("DELETE FROM ann_pdf_files WHERE ann_id = ?", (ann_id,))
         con.execute("""
-            INSERT OR REPLACE INTO ann_pdf_files VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            INSERT INTO ann_pdf_files VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
             (ann_id, ts_code, ann_date, kind, title[:200], url, full,
              size, sha, "ok" if st in ("ok", "exists") else "failed",
              time.strftime("%Y-%m-%d %H:%M:%S")))
@@ -162,6 +176,8 @@ def main() -> int:
     log(f"本批:成功 {ok} / 已存在 {skip} / 失败 {fail}")
     log(f"归档库现状:{n:,} 个 PDF,共 {(total or 0)/1024**2:.1f} MB")
     con.close()
+    # 数据写方钩子：让 backup auto 判断要不要打快照（锚点变了才打）
+    notify_backup()
     emit(not fail, {
         "mode": "purge" if "--清理" in sys.argv else "archive",
         "batch": len(batch), "ok": ok, "exists": skip, "failed": fail,

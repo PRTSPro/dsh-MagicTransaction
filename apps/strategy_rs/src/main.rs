@@ -29,7 +29,7 @@ strategy —— A-data 策略层（阶段 3：撮合引擎）
                     [--capital N] [--size-fraction F] [--defer-max N] [--limit-tol T]
                     [--fill-mode next_open|next_close|close] [--sell-fill next_open|next_close|close] [--max-positions N]
                     [--trial --emit-state <dir>] [--top N] [--json]
-  strategy pool <子命令> [--json]    股票池独立区块（pools.duckdb）—— 详情 strategy pool --help
+  strategy pool <子命令> [--json]    股票池独立区块（ducklake_pools）—— 详情 strategy pool --help
 
 参数：
   --bars          bar 快照 parquet（列：ts_code,time,open,high,low,close,vol,amount）

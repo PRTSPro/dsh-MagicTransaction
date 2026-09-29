@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-指数成分月度快照落地(tushare index_weight → pools.duckdb)
+指数成分月度快照落地(tushare index_weight → ducklake_pools)
 =============================================================
-拉中证系列指数的**月末成分快照**(每月约 800 行),落 pools.duckdb.index_weight_monthly。
+拉中证系列指数的**月末成分快照**(每月约 800 行),落 ducklake_pools.index_weight_monthly。
 
 ⚠ 定位(2026-09-26):tushare 月租 2026-09 底到期,本表按「冻结基线作 oracle」家法拉满
    一次作为**历史对账基准**(校准 csindex 调样公告免费链的重建结果);
@@ -16,7 +16,7 @@
 注:
   - limit/offset 翻页(6000 行/页,服务端上限),从最新往回翻,单页 ~4.5s;
   - 同 token 拉取任务不并行(AGENTS 硬约束 7),本脚本单线程;
-  - pools.duckdb 被占用时直接报错退出,不重试不杀进程。
+  - ducklake_pools 被占用时直接报错退出,不重试不杀进程。
 """
 import os, sys, time, argparse
 from datetime import date
@@ -28,7 +28,12 @@ for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]:
     os.environ.pop(k, None)
 
 ROOT = Path(r"F:\A-data")
-POOL_DB = ROOT / "pools.duckdb"
+sys.path.insert(0, str(ROOT / "scripts" / "v2"))
+from lakedb import LAKES, lake_attach, notify_backup                    # noqa: E402
+
+# 2026-09-29 DuckLake 化：池库 = ducklake_pools（catalog.db + parquet）；旧 pools.duckdb 留作回滚
+POOL_DIR = LAKES["pools"].catalog.parent
+POOL_DB = LAKES["pools"].legacy
 URL = "https://t.xiaodefa.top/"
 PAGE = 6000
 RETRY = 3
@@ -226,7 +231,10 @@ def main():
     import duckdb
     import tushare as ts
 
-    con = duckdb.connect(str(POOL_DB))       # pools.duckdb 池层自有库;被占用时直接报错
+    con = duckdb.connect()                   # DuckLake：MVCC 并发，无"被占用"独占
+    con.execute("SET threads=4")
+    con.execute("SET memory_limit='4GB'")
+    lake_attach(con, "pools", ro=False)      # 写方：自动 USE pool
     con.execute("CREATE TABLE IF NOT EXISTS index_weight_monthly ("
                 "index_code VARCHAR NOT NULL, con_code VARCHAR NOT NULL, "
                 "trade_date VARCHAR NOT NULL, weight DOUBLE)")
@@ -245,6 +253,8 @@ def main():
                 pull_index(pro, con, idx, args.full)
     finally:
         con.close()
+    # 数据写方钩子：让 backup auto 判断要不要打快照（锚点变了才打）
+    notify_backup()
 
 
 if __name__ == "__main__":

@@ -230,6 +230,13 @@ pub fn run(
         ka.cmp(&kb)
             .then_with(|| side_rank(a).cmp(&side_rank(b)))
             .then_with(|| a.d.time.cmp(&b.d.time))
+            // 契约 v3（2026-09-29）：prio 深度选股 —— 同刻多买按 prio 升序先执行
+            //（None=最后；决策文件无 prio 列/全 NULL 时与旧序逐位一致，向后兼容）
+            .then_with(|| {
+                a.d.prio
+                    .unwrap_or(f64::INFINITY)
+                    .total_cmp(&b.d.prio.unwrap_or(f64::INFINITY))
+            })
             .then_with(|| a.d.ts_code.cmp(&b.d.ts_code))
     });
 
@@ -906,6 +913,89 @@ mod tests {
             s.rejects[0].reason
         );
         assert_eq!(s.rejects[0].ts_code, "000003.SZ");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 带 prio 列的决策 fixture（ts_code, time, action, qty, prio）
+    fn fixture_prio(bars_rows: &[&str], dec_rows: &[&str]) -> (String, String, String) {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("strategy_rs_p{}_{}", std::process::id(), n));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rows = |rs: &[&str]| -> String {
+            rs.iter()
+                .map(|r| format!("({r})"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let bars = dir
+            .join(format!("b{n}.parquet"))
+            .to_string_lossy()
+            .to_string();
+        let dec = dir
+            .join(format!("d{n}.parquet"))
+            .to_string_lossy()
+            .to_string();
+        let con = duckdb::Connection::open(":memory:").unwrap();
+        con.execute(
+            &format!(
+                "COPY (SELECT * FROM (VALUES {}) AS v\
+                 (ts_code, time, open, high, low, close, vol, amount)) \
+                 TO '{}' (FORMAT PARQUET)",
+                rows(bars_rows),
+                bars.replace('\'', "''")
+            ),
+            [],
+        )
+        .unwrap();
+        con.execute(
+            &format!(
+                "COPY (SELECT * FROM (VALUES {}) AS v(ts_code, time, action, qty, prio)) \
+                 TO '{}' (FORMAT PARQUET)",
+                rows(dec_rows),
+                dec.replace('\'', "''")
+            ),
+            [],
+        )
+        .unwrap();
+        (bars, dec, dir.to_string_lossy().to_string())
+    }
+
+    /// prio 深度选股：同刻多买 + 槽位限制 → 按 prio 升序成交（003 最优先）
+    #[test]
+    fn prio_ranking_same_day() {
+        let bars = [
+            "'000001.SZ','2024-01-02',10.0,10.6,9.9,10.5,1000.0,10000.0",
+            "'000001.SZ','2024-01-03',10.0,10.6,9.9,10.5,1000.0,10000.0",
+            "'000002.SZ','2024-01-02',10.0,10.6,9.9,10.5,1000.0,10000.0",
+            "'000002.SZ','2024-01-03',10.0,10.6,9.9,10.5,1000.0,10000.0",
+            "'000003.SZ','2024-01-02',10.0,10.6,9.9,10.5,1000.0,10000.0",
+            "'000003.SZ','2024-01-03',10.0,10.6,9.9,10.5,1000.0,10000.0",
+        ];
+        // 同刻三买，prio：003(0.5) < 002(1.5) < 001(2.5)；max=2 → 成交 003/002。
+        // 若排序仍按 ts_code 字母序则会成交 001/002 —— 本测试恰好区分两种序。
+        let dec = [
+            "'000001.SZ','2024-01-02','buy',NULL,2.5",
+            "'000002.SZ','2024-01-02','buy',NULL,1.5",
+            "'000003.SZ','2024-01-02','buy',NULL,0.5",
+        ];
+        let (b, d, dir) = fixture_prio(&bars, &dec);
+        let cfg = Cfg {
+            max_positions: 2,
+            ..F
+        };
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let s = run(&store, None, &cfg).expect("run");
+        let bought: Vec<&str> = s.trades.iter().map(|t| t.ts_code.as_str()).collect();
+        assert!(
+            bought.contains(&"000003.SZ") && bought.contains(&"000002.SZ"),
+            "prio 升序应先成交 003/002: {:?}",
+            s.trades
+        );
+        assert!(
+            !bought.contains(&"000001.SZ"),
+            "001 prio 最大应被槽位拦截: {:?}",
+            s.trades
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

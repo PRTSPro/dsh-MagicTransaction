@@ -50,15 +50,19 @@
 | `md_tools backup list` | dest、count、bytes_logical、bytes_real、free、snapshots[{stamp,tier,label,complete,files,bytes_total,bytes_copied,seconds}] |
 | `md_tools backup prune` | dry_run、deleted[]、kept、bytes_logical_freed、free_before/after |
 | `md_tools backup verify` | stamp、complete、ok、files、bytes、expected_files/bytes、duckdb[{file,ok,tables,database_size}]、parquet_sample[{file,ok,rows}]、deep[]、issues[];⚠ **核验不过 → 退出码 1**(issues 非空) |
-| `md_tools mirror` | mode(verify)、dst(镜像目录,默认 `F:\A-data\mirror\`)、src(主库 `indicators.duckdb`)、files、bytes、elapsed_ms、ok;⚠ 仅 `mirror --verify` 在日更第 ⑨b 步整库拷贝刷新（10.7 GB，约 1~2 分钟），退出码 0/1；指标消费查询默认连镜像，env 可覆盖指回主库（minute_v2 镜像已随 2026-09-28 lake 迁移退役） |
+| `md_tools lake-maintain` | **2026-09-29 新增**：key(单库或 all)、keep_snapshots、dry_run、lakes[{key,snapshots_before/after,expired,pending_before,deleted_files,deleted_sample}]、total_deleted_files；⚠ 日更收尾步（过期旧快照 + 清理无引用数据文件）|
+| `md_tools mirror` | mode(verify)、dst(镜像目录,默认 `F:\A-data\mirror\`)、src(主库 `indicators.duckdb`)、files、bytes、elapsed_ms、ok；⚠ **已退役（2026-09-29）**：不再作为日更步骤，指标消费改直连 `ducklake_ind`（MVCC）；子命令本体暂留，`mirror\` 目录已排除出所有备份档 |
 | 落地/质检 Python 脚本 | 各自统计(landed_days/rows/failed_codes、planned_days、produced、fail_total、matched 等),结构见各脚本 emit 调用处 |
 
 ## 4. status 判定口径(全链路数据新鲜度)
 
 - `md_tools status [--json]`:只读聚合各库最新日,秒级;基准=**事实层最新日**
   (链条起点;不用"今天"——非交易日/未到日更时间会误报)
+- 节名固定七节:`fact_1min` / `biz_1min` / `indicators` / `index_db` / `finance` / `channel` / `v2_health`
+  （2026-09-29 起 `indicators`/`index_db`/`finance` 三节已切 lake 直读,实跑全绿:
+  `indicators ✓ 2026-09-28`、`index_db ✓ 19 只,8562 日`、`finance ✓ 20260630`）
 - 层间比较:biz_1min 落后 fact → stale;indicators 落后 biz → stale;
-  index 落后 fact → stale;**finance 独立期节奏只报不判**;通道健康 primary_alive
+  index_db 落后 fact → stale;**finance 独立期节奏只报不判**;通道健康 primary_alive
   失活 → stale;v2_health 状态 FAIL → stale
 - 库被锁(日更写入中)→ 该节 `busy`,不计入失败退出码;退出码 0=无 stale/missing,1=有
 - 派生 5/15/30min 大表**不做** max 扫描(可能慢)——新鲜度由 派生频率落地.py
@@ -67,9 +71,14 @@
 
 ## 5. 兼容约定
 
-- **只加不改**:存量参数名永不改名(如 复权因子落地.py 的 `--日期`,传 `--date`
-  会误触全量——已知陷阱);人读输出格式不变,JSON 只追加在末尾
-- 新增 `md_tools mirror` 子命令（只读镜像整库拷贝）：日更第 ⑨b 步 `mirror --verify` 刷新 `F:\A-data\mirror\indicators.duckdb`（10.7 GB）；指标消费查询默认连镜像（AGENTS 硬约束 1），需最新数据用 env 指回主库；2026-09-28 起业务层 = DuckLake（MVCC 并发，minute_v2 镜像退役，下游业务层连接全部走 lake ATTACH）
+- **只加不改**：存量参数名永不改名（如 复权因子落地.py 的 `--日期`，传 `--date`
+  会误触全量——已知陷阱）；人读输出格式不变，JSON 只追加在末尾
+- **`md_tools mirror` 已退役（2026-09-29）**：原日更第 ⑨b 步「`mirror --verify` 刷新
+  `F:\A-data\mirror\indicators.duckdb`」取消——五库 lake 化后指标消费直连 `ducklake_ind`
+  （lake MVCC，读者不再被写窗口挡住），子命令本体暂留但不再调用；
+  新增子命令 `lake-maintain` 接管日更收尾（DuckLake 生命周期维护）
+- **md_tools build-ind 的 `--out` 语义变更（2026-09-29）**：传 **lake 目录**（默认 `F:/A-data/ducklake_ind`），
+  传 `.duckdb` 报 `bad_args: --out 现为 DuckLake 目录…`
 - 新增 md_tools 子命令照 build-biz 模式:手写 argv 解析 + take_val 缺值报 bad_args +
   未知参数 fail fast(不静默忽略)+ 成功收尾构造 data + `--json` 分支
 - 帮助:md_tools 无参数或 `help/--help/-h` 打 usage(退出 0);未知子命令打 usage

@@ -26,6 +26,9 @@ import requests
 for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]:
     os.environ.pop(k, None)
 
+sys.path.insert(0, r"F:\A-data\scripts\v2")
+from lakedb import notify_backup                         # noqa: E402
+
 ROOT = Path(r"F:\A-data")
 OUT_DIR = ROOT / "parquet_v2" / "1min"
 META_DIR = ROOT / "元数据"
@@ -274,6 +277,8 @@ def main() -> int:
     log(f"完成:落地 {len(by_day)} 日 / 失败 {len(fails)} 只 / 耗时 {time.time()-t0:.0f}s")
     if fails:
         log(f"  失败(前 10): {fails[:10]}")
+    # 数据写方钩子：让 backup auto 判断要不要打快照（锚点变了才打）
+    notify_backup()
     emit_json(args, not fails, {
         "landed_days": len(by_day), "rows": n_rows,
         "failed_codes": len(fails), "elapsed_s": round(time.time() - t0),

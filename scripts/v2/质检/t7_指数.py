@@ -1,4 +1,4 @@
-r"""T7 指数库:index.duckdb 三方对账 + import_log 日粒度 + 日历连续性
+r"""T7 指数库:ducklake_idx(2026-09-29 由 index.duckdb 迁入)三方对账 + import_log 日粒度 + 日历连续性
           + OHLC 一致性 + universe 一致性 + 新浪对账(联网,容错 SKIP)
 成本受控:idx_day 全表 <10 万行,结构类检查全量;新浪对账 3 只 × 近 60 交易日。
 口径依据:工作区\指数数据库_20260925\_打样报告.md(容差 0.01 = 腾讯两位小数
@@ -9,9 +9,11 @@ from pathlib import Path
 
 import pandas as pd
 
-from _common import duck, out
+from _common import LAKES, duck, lake_attach, out
 
-IDX_DB = Path(r"F:\A-data\index.duckdb")
+# 2026-09-29 DuckLake 化：权威库 = ducklake_idx\（catalog.db + parquet 数据）；
+# 迁移前的 index.duckdb 保留作回滚（ADATA_DB_MODE=legacy）
+IDX_LAKE = LAKES["idx"].catalog
 IDX_DIR = Path(r"F:\A-data\parquet_v2\index_day")
 CAL = Path(r"F:\A-data\元数据\交易日历.csv")
 TOL = 0.01
@@ -52,12 +54,12 @@ def sina_kline(key):
 
 def main():
     out("【T7 指数库】")
-    if not IDX_DB.exists() or not IDX_DIR.exists():
-        out("  index.duckdb / 事实层不存在 ==> SKIP(未建设)")
+    if not IDX_LAKE.exists() or not IDX_DIR.exists():
+        out("  ducklake_idx / 事实层不存在 ==> SKIP(未建设)")
         return "SKIP", []
     fails, warns = [], []
     con = duck()
-    con.execute(f"ATTACH '{IDX_DB.as_posix()}' AS idx (READ_ONLY)")
+    lake_attach(con, "idx", alias="idx", ro=True)
 
     # --- 1 三方对账:idx_day vs import_log vs 事实层 parquet ---
     n_db = con.execute("SELECT COUNT(*) FROM idx.idx_day").fetchone()[0]

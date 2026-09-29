@@ -2,6 +2,7 @@
 mod backup;
 mod emit;
 mod ind;
+mod lake;
 mod status;
 
 use duckdb::Connection;
@@ -68,16 +69,22 @@ fn usage_text() -> String {
   query-ind     --date D | --start D --end D [--freq ...] [--codes A,B] [--warmup N]
                 [--out FILE.parquet|.duckdb|.csv] [--biz DB] [--json]  (--json 须配 --out)
   archive-month --ym YYYY-MM [--raw DIR] [--dry-run] [--json]
-  mirror        [--db DB] [--out PATH] [--verify] [--json]
-                (指标库镜像:indicators.duckdb → mirror 目录,秒级;sim_train/strategy 只读解耦用)
+  mirror        (已退役 2026-09-29:指标库 lake 化后消费侧直连 ducklake_ind(MVCC),调用即 rejected)
   status        [--json]  全链路数据新鲜度（只读，秒级）
+  lake-maintain [--key biz|fin|idx|pools|ind|bt|all] [--keep-snapshots N] [--dry-run] [--json]
+                (DuckLake 生命周期维护：过期旧快照 + 清理无引用数据文件；日更收尾跑)
   backup        snapshot [--tier light|full] [--label S] [--dry-run] [--no-prune]
                          [--dest DIR] [--reserve-gb N] [--keep-full N] [--json]
                 list [--dest DIR] [--json]
                 prune [--dry-run] [--include-labeled] [--keep-full N] [--dest DIR] [--json]
                 verify <stamp> [--deep] [--dest DIR] [--json]
+                anchor [--json]              数据层锚点(六 lake 快照水位 + 事实层最新月 + 元数据)
+                auto [--min-interval N] [--tier T] [--dry-run] [--json]
+                                             锚点变了才打快照(幂等,可挂计划任务/日更收尾)
+                hook install|status|uninstall [--every N] [--min-interval N] [--json]
+                                             把 auto 注册为 Windows 计划任务
                 (整仓快照：硬链接去重 + 时间桶保留 + 空间守卫；默认 G:/A-data_snapshots)
-                (full 档三大库不能硬链接 → 每份实拷 ~203 GB，默认只保 1 份；日常用 light)
+                (六个 lake 全部随 light 档；full 现与 light 等同。catalog.db 实拷、data/*.parquet 可硬链接)
 退出码：0 成功 / 1 业务失败 / 2 用法错误 / 3 内部错误；--json 走 envelope schema=1（stdout）"
         .into()
 }
@@ -356,20 +363,123 @@ fn fact_dates(root: &str) -> Result<Vec<String>, Box<dyn std::error::Error>> {
 pub(crate) const DUCKLAKE_ATTACH: &str = "ducklake:sqlite:F:/A-data/ducklake/catalog.db";
 pub(crate) const DUCKLAKE_DATA: &str = "F:/A-data/ducklake/data";
 
-/// 在既有连接上 LOAD ducklake 并以指定别名附加 lake(配 USE 使用)
+/// 分 catalog 形态的库注册表（与 scripts\v2\lakedb.py 的 LAKES 同构，2026-09-29 DuckLake 化）。
+/// `legacy` = 迁移前的单体 .duckdb；ADATA_DB_MODE=legacy 时回落到它（回滚开关）。
+pub(crate) struct LakeSpec {
+    pub key: &'static str,
+    pub catalog: &'static str,
+    pub data: &'static str,
+    pub alias: &'static str,
+    pub legacy: Option<&'static str>,
+}
+
+pub(crate) const LAKES: &[LakeSpec] = &[
+    LakeSpec {
+        key: "biz",
+        catalog: DUCKLAKE_ATTACH,
+        data: DUCKLAKE_DATA,
+        alias: "biz",
+        legacy: None,
+    },
+    LakeSpec {
+        key: "fin",
+        catalog: "ducklake:sqlite:F:/A-data/ducklake_fin/catalog.db",
+        data: "F:/A-data/ducklake_fin/data",
+        alias: "fin",
+        legacy: Some("F:/A-data/financial.duckdb"),
+    },
+    LakeSpec {
+        key: "idx",
+        catalog: "ducklake:sqlite:F:/A-data/ducklake_idx/catalog.db",
+        data: "F:/A-data/ducklake_idx/data",
+        alias: "idx",
+        legacy: Some("F:/A-data/index.duckdb"),
+    },
+    LakeSpec {
+        key: "pools",
+        catalog: "ducklake:sqlite:F:/A-data/ducklake_pools/catalog.db",
+        data: "F:/A-data/ducklake_pools/data",
+        alias: "pool",
+        legacy: Some("F:/A-data/pools.duckdb"),
+    },
+    LakeSpec {
+        key: "ind",
+        catalog: "ducklake:sqlite:F:/A-data/ducklake_ind/catalog.db",
+        data: "F:/A-data/ducklake_ind/data",
+        alias: "ind",
+        legacy: Some("F:/A-data/indicators.duckdb"),
+    },
+    LakeSpec {
+        key: "bt",
+        catalog: "ducklake:sqlite:F:/A-data/ducklake_bt/catalog.db",
+        data: "F:/A-data/ducklake_bt/data",
+        alias: "bt",
+        legacy: Some("F:/A-data/backtest_kline.duckdb"),
+    },
+];
+
+pub(crate) fn lake_spec(key: &str) -> Result<&'static LakeSpec, Box<dyn std::error::Error>> {
+    LAKES
+        .iter()
+        .find(|l| l.key == key)
+        .ok_or_else(|| format!("bad_args: 未知库 {key}(可选 biz/fin/idx/pools/ind/bt)").into())
+}
+
+/// 数据库形态开关：ADATA_DB_MODE=legacy → 回落迁移前单体库
+pub(crate) fn db_mode() -> &'static str {
+    match std::env::var("ADATA_DB_MODE") {
+        Ok(v) if v.eq_ignore_ascii_case("legacy") => "legacy",
+        _ => "lake",
+    }
+}
+
+/// 在既有连接上 LOAD ducklake 并按 key 附加对应 lake(配 USE 使用)
+pub(crate) fn lake_attach(
+    conn: &Connection,
+    key: &str,
+    alias: &str,
+    read_only: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let spec = lake_spec(key)?;
+    let alias = if alias.is_empty() { spec.alias } else { alias };
+    conn.execute("LOAD ducklake", [])?;
+    conn.execute("LOAD sqlite", [])?;
+    if db_mode() == "legacy"
+        && let Some(p) = spec.legacy
+    {
+        let ro = if read_only { " (READ_ONLY)" } else { "" };
+        conn.execute(&format!("ATTACH '{p}' AS {alias}{ro}"), [])?;
+        return Ok(());
+    }
+    let ro = if read_only { ", READ_ONLY" } else { "" };
+    conn.execute(
+        &format!(
+            "ATTACH '{}' AS {alias} (DATA_PATH '{}'{ro})",
+            spec.catalog, spec.data
+        ),
+        [],
+    )?;
+    Ok(())
+}
+
+/// 内存库 + harden + 只读挂 lake：供只读查询用（不持有单体文件句柄）
+pub(crate) fn lake_ro_open(
+    key: &str,
+    alias: &str,
+) -> Result<Connection, Box<dyn std::error::Error>> {
+    let conn = Connection::open_in_memory()?;
+    harden(&conn)?;
+    lake_attach(&conn, key, alias, true)?;
+    Ok(conn)
+}
+
+/// 业务层 lake 挂载（兼容旧签名；等价 lake_attach(conn, "biz", alias, read_only)）
 pub(crate) fn ducklake_attach(
     conn: &Connection,
     alias: &str,
     read_only: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    conn.execute("LOAD ducklake", [])?;
-    conn.execute("LOAD sqlite", [])?;
-    let ro = if read_only { ", READ_ONLY" } else { "" };
-    conn.execute(
-        &format!("ATTACH '{DUCKLAKE_ATTACH}' AS {alias} (DATA_PATH '{DUCKLAKE_DATA}'{ro})"),
-        [],
-    )?;
-    Ok(())
+    lake_attach(conn, "biz", alias, read_only)
 }
 
 fn cmd_build_biz(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
@@ -631,6 +741,8 @@ fn cmd_build_biz(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         return Err("bad_args: 须指定 --full 或 --date YYYYMMDD 或 --auto".into());
     }
+    // 数据写方收尾钩子：异步触发 `backup auto`（锚点变了才真打；不阻塞本命令）
+    backup::spawn_auto_backup();
     Ok(())
 }
 
@@ -884,7 +996,27 @@ fn cmd_archive_month(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
 /// mirror:生成业务库只读镜像,解耦"写时独占"与消费查询(2026-09-27 数据库优化 P0-1)。
 /// 独占窗口内 CHECKPOINT 落盘 → 持连接拷贝 .duckdb(.wal 残留则一并) → 原子上位;
 /// --verify 对拍 minute_1_adj 行数。镜像期间独占源库(连接全程持有),完成后立刻释放。
+/// 2026-09-29 退役：指标库已 DuckLake 化，消费侧直连 `ducklake_ind`（MVCC 并发读），
+/// 只读镜像失去存在理由。子命令名保留（旧脚本/文档仍可能调用），但一律 fail fast、
+/// 不再读写任何文件；退役前的实现保留在 `cmd_mirror_legacy` 备查（不参与分发）。
 fn cmd_mirror(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        out(
+            "mirror: 已退役(2026-09-29 指标库 DuckLake 化)。消费侧直连 ducklake_ind \
+(MVCC 并发),无需只读镜像;指标库生命周期维护请用 md_tools lake-maintain。",
+        );
+        return Ok(());
+    }
+    Err(
+        "rejected: mirror 子命令已退役(2026-09-29 指标库 DuckLake 化;消费侧直连 ducklake_ind)\
+。指标库维护请用 md_tools lake-maintain,如需强制重建镜像请说明用途"
+            .into(),
+    )
+}
+
+/// 退役前的 mirror 实现（2026-09-29 起不再分发调用，保留备查）
+#[allow(dead_code)]
+fn cmd_mirror_legacy(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     // 2026-09-28 DuckLake 切换:minute_v2 镜像退役(lake 原生并发,无需副本);
     // mirror 保留唯一职责 = indicators.duckdb 镜像(sim_train/strategy 只读长连接解耦 build-ind 写窗口)
     let mut db = String::from("F:/A-data/indicators.duckdb");
@@ -1030,6 +1162,7 @@ fn main() {
         "archive-month" => cmd_archive_month(&rest),
         "mirror" => cmd_mirror(&rest),
         "status" => status::cmd_status(&rest),
+        "lake-maintain" => lake::cmd_lake_maintain(&rest),
         "backup" => {
             let sub = rest.first().map(|s| s.as_str()).unwrap_or("");
             let sub_rest: Vec<String> = rest.iter().skip(1).cloned().collect();
@@ -1038,8 +1171,11 @@ fn main() {
                 "list" => backup::cmd_list(&sub_rest),
                 "prune" => backup::cmd_prune(&sub_rest),
                 "verify" => backup::cmd_verify(&sub_rest),
+                "anchor" => backup::cmd_anchor(&sub_rest),
+                "auto" => backup::cmd_auto(&sub_rest),
+                "hook" => backup::cmd_hook(&sub_rest),
                 _ => Err(format!(
-                    "bad_args: backup 未知子命令 '{sub}'（snapshot|list|prune|verify）"
+                    "bad_args: backup 未知子命令 '{sub}'（snapshot|list|prune|verify|anchor|auto|hook）"
                 )
                 .into()),
             }

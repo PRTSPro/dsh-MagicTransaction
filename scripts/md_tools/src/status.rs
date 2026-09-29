@@ -6,7 +6,7 @@
 //   v2_health 状态 FAIL → stale。库被锁(日更写入中)→ busy,不计入失败退出码。
 // 派生 5/15/30min 大表不做 max 扫描(可能慢)——新鲜度由 派生频率落地.py 幂等对账与健康检查兜底。
 use crate::{emit, out};
-use duckdb::{AccessMode, Config, Connection};
+use duckdb::Connection;
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -57,24 +57,26 @@ impl Section {
     }
 }
 
-fn is_lock_err(e: &duckdb::Error) -> bool {
-    let s = e.to_string();
+fn is_lock_msg(s: &str) -> bool {
     s.contains("另一个程序") || s.to_ascii_lowercase().contains("lock")
 }
 
-fn is_missing_err(e: &duckdb::Error) -> bool {
-    let s = e.to_string().to_ascii_lowercase();
+fn is_missing_msg(s: &str) -> bool {
+    let s = s.to_ascii_lowercase();
     s.contains("no such file") || s.contains("不存在")
 }
 
-fn ro_open(path: &str) -> Result<Connection, duckdb::Error> {
-    let cfg = Config::default().access_mode(AccessMode::ReadOnly)?;
-    let conn = Connection::open_with_flags(path, cfg)?;
-    // 防 icu 等扩展联网 autoload(坏代理下无限挂死,2026-09-24 实锤)
-    conn.execute("SET autoinstall_known_extensions = false", [])?;
-    conn.execute("SET autoload_known_extensions = false", [])?;
-    Ok(conn)
+fn is_lock_err(e: &duckdb::Error) -> bool {
+    is_lock_msg(&e.to_string())
 }
+
+fn is_missing_err(e: &duckdb::Error) -> bool {
+    is_missing_msg(&e.to_string())
+}
+
+// 2026-09-29：ro_open（单体 .duckdb 只读打开）随 indicators/index/financial 三库
+// DuckLake 化退役；只读查询统一走 crate::lake_ro_open(key, alias)
+// （内存库 + READ_ONLY ATTACH，不持有单体文件句柄）。
 
 /// 事实层:parquet_v2\1min 最新月目录里的最新日切片(glob 规避 *.parquet,硬约束 2)
 fn sec_fact() -> Section {
@@ -328,41 +330,31 @@ fn sec_biz(basis_fact: Option<&str>) -> Section {
     }
 }
 
-/// 指标库:indicators.duckdb ind_log 逐 freq(基准=业务层 1min 最新日)
+/// 指标库:ducklake_ind（2026-09-29 由 indicators.duckdb 迁入）ind_log 逐 freq(基准=业务层 1min 最新日)
 fn sec_ind(basis_biz: Option<&str>) -> Section {
     let name = "indicators";
-    let conn = match ro_open("F:/A-data/indicators.duckdb") {
+    let conn = match crate::lake_ro_open("ind", "ind") {
         Ok(c) => c,
-        Err(e) if is_lock_err(&e) => {
-            return Section {
-                name,
-                st: St::Busy,
-                latest: String::new(),
-                note: "指标库被占用(写入中?)".into(),
-                detail: json!(null),
-            };
-        }
-        Err(e) if is_missing_err(&e) => {
-            return Section {
-                name,
-                st: St::Missing,
-                latest: String::new(),
-                note: "指标库文件不存在".into(),
-                detail: json!(null),
-            };
-        }
         Err(e) => {
+            let msg = e.to_string();
+            let (st, note) = if is_lock_msg(&msg) {
+                (St::Busy, "指标库被占用(写入中?)".to_string())
+            } else if is_missing_msg(&msg) {
+                (St::Missing, format!("指标库(lake)不存在或未迁移: {msg}"))
+            } else {
+                (St::Unknown, format!("打开失败: {msg}"))
+            };
             return Section {
                 name,
-                st: St::Unknown,
+                st,
                 latest: String::new(),
-                note: format!("打开失败: {e}"),
+                note,
                 detail: json!(null),
             };
         }
     };
     let rows: Vec<(String, i64, Option<String>)> = match conn
-        .prepare("SELECT freq, COUNT(*), CAST(MAX(trade_date) AS VARCHAR) FROM ind_log GROUP BY freq ORDER BY freq")
+        .prepare("SELECT freq, COUNT(*), CAST(MAX(trade_date) AS VARCHAR) FROM ind.ind_log GROUP BY freq ORDER BY freq")
         .and_then(|mut s| {
             s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                 .map(|it| it.filter_map(|x| x.ok()).collect())
@@ -424,41 +416,31 @@ fn sec_ind(basis_biz: Option<&str>) -> Section {
     }
 }
 
-/// 指数库:index.duckdb import_log(基准=事实层)
+/// 指数库:ducklake_idx(2026-09-29 由 index.duckdb 迁入)import_log(基准=事实层)
 fn sec_index(basis_fact: Option<&str>) -> Section {
     let name = "index_db";
-    let conn = match ro_open("F:/A-data/index.duckdb") {
+    let conn = match crate::lake_ro_open("idx", "idx") {
         Ok(c) => c,
-        Err(e) if is_lock_err(&e) => {
-            return Section {
-                name,
-                st: St::Busy,
-                latest: String::new(),
-                note: "指数库被占用(写入中?)".into(),
-                detail: json!(null),
-            };
-        }
-        Err(e) if is_missing_err(&e) => {
-            return Section {
-                name,
-                st: St::Missing,
-                latest: String::new(),
-                note: "指数库文件不存在".into(),
-                detail: json!(null),
-            };
-        }
         Err(e) => {
+            let msg = e.to_string();
+            let (st, note) = if is_lock_msg(&msg) {
+                (St::Busy, "指数库被占用(写入中?)".to_string())
+            } else if is_missing_msg(&msg) {
+                (St::Missing, format!("指数库(lake)不存在或未迁移: {msg}"))
+            } else {
+                (St::Unknown, format!("打开失败: {msg}"))
+            };
             return Section {
                 name,
-                st: St::Unknown,
+                st,
                 latest: String::new(),
-                note: format!("打开失败: {e}"),
+                note,
                 detail: json!(null),
             };
         }
     };
     let (days, mx): (i64, Option<String>) = match conn.query_row(
-        "SELECT COUNT(*), CAST(MAX(trade_date) AS VARCHAR) FROM import_log",
+        "SELECT COUNT(*), CAST(MAX(trade_date) AS VARCHAR) FROM idx.import_log",
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     ) {
@@ -474,7 +456,7 @@ fn sec_index(basis_fact: Option<&str>) -> Section {
         }
     };
     let n_idx: i64 = conn
-        .query_row("SELECT COUNT(*) FROM index_universe", [], |r| r.get(0))
+        .query_row("SELECT COUNT(*) FROM idx.index_universe", [], |r| r.get(0))
         .unwrap_or(0);
     let latest = mx.unwrap_or_default();
     let (st, note) = if latest.is_empty() {
@@ -499,35 +481,25 @@ fn sec_index(basis_fact: Option<&str>) -> Section {
     }
 }
 
-/// 财务库:financial.duckdb(fin_import_log 状态计数 + src_gpcw 最新期;独立期节奏不判 stale)
+/// 财务库:ducklake_fin(2026-09-29 由 financial.duckdb 迁入;fin_import_log 状态计数 + src_gpcw 最新期)
 fn sec_finance() -> Section {
     let name = "finance";
-    let conn = match ro_open("F:/A-data/financial.duckdb") {
+    let conn = match crate::lake_ro_open("fin", "fin2") {
         Ok(c) => c,
-        Err(e) if is_lock_err(&e) => {
-            return Section {
-                name,
-                st: St::Busy,
-                latest: String::new(),
-                note: "财务库被占用(写入中?)".into(),
-                detail: json!(null),
-            };
-        }
-        Err(e) if is_missing_err(&e) => {
-            return Section {
-                name,
-                st: St::Missing,
-                latest: String::new(),
-                note: "财务库文件不存在".into(),
-                detail: json!(null),
-            };
-        }
         Err(e) => {
+            let msg = e.to_string();
+            let (st, note) = if is_lock_msg(&msg) {
+                (St::Busy, "财务库被占用(写入中?)".to_string())
+            } else if is_missing_msg(&msg) {
+                (St::Missing, format!("财务库(lake)不存在或未迁移: {msg}"))
+            } else {
+                (St::Unknown, format!("打开失败: {msg}"))
+            };
             return Section {
                 name,
-                st: St::Unknown,
+                st,
                 latest: String::new(),
-                note: format!("打开失败: {e}"),
+                note,
                 detail: json!(null),
             };
         }
@@ -536,7 +508,7 @@ fn sec_finance() -> Section {
     let mut status_txt = String::new();
     let mut fail_n = 0i64;
     if let Ok(rows) = conn
-        .prepare("SELECT status, COUNT(*) FROM fin_import_log GROUP BY status ORDER BY status")
+        .prepare("SELECT status, COUNT(*) FROM fin2.fin_import_log GROUP BY status ORDER BY status")
         .and_then(|mut s| {
             s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
                 .map(|it| it.filter_map(|x| x.ok()).collect::<Vec<_>>())
@@ -555,7 +527,7 @@ fn sec_finance() -> Section {
     }
     let period: Option<i64> = conn
         .query_row(
-            "SELECT CAST(MAX(report_date) AS BIGINT) FROM src_gpcw",
+            "SELECT CAST(MAX(report_date) AS BIGINT) FROM fin2.src_gpcw",
             [],
             |r| r.get(0),
         )

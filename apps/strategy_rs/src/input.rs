@@ -30,6 +30,9 @@ pub struct Decision {
     pub qty: Option<i64>,
     /// 比例（契约 v2 修订：部分卖出/缩仓相对**真实持仓**；0<frac<=1）；与 qty 二选一（qty 优先）
     pub frac: Option<f64>,
+    /// 排序优先级（契约 v3，2026-09-29）：可选列；同成交时点+同决策时点的 buy 按 prio
+    /// 升序先执行（None=最后，其后仍按 ts_code）——深度选股协议；缺列/NULL=现行为
+    pub prio: Option<f64>,
 }
 
 pub struct Store {
@@ -40,6 +43,7 @@ pub struct Store {
     /// decisions 快照列存在性（旧决策文件无 qty/frac 列 → 全空，逐字节兼容）
     dec_has_qty: bool,
     dec_has_frac: bool,
+    dec_has_prio: bool,
     /// 分钟成交快照是否挂载（--bars-intraday；挂载时成交 bar 查找走它）
     has_intraday: bool,
 }
@@ -74,6 +78,7 @@ impl Store {
         // 列校验（防错格式晚发现）；DESCRIBE 不接受预处理参数 → view 名是内部常量，format! 拼接
         let mut dec_has_qty = false;
         let mut dec_has_frac = false;
+        let mut dec_has_prio = false;
         for (view, req) in [
             ("bars", "ts_code,time,open,high,low,close,vol,amount"),
             ("decisions", "ts_code,time,action"),
@@ -93,6 +98,7 @@ impl Store {
             if view == "decisions" {
                 dec_has_qty = n.split(',').any(|x| x == "qty");
                 dec_has_frac = n.split(',').any(|x| x == "frac");
+                dec_has_prio = n.split(',').any(|x| x == "prio");
             }
         }
 
@@ -189,6 +195,7 @@ impl Store {
             codes,
             dec_has_qty,
             dec_has_frac,
+            dec_has_prio,
             has_intraday,
         })
     }
@@ -210,10 +217,15 @@ impl Store {
         } else {
             "NULL::DOUBLE AS frac"
         };
+        let prio_expr = if self.dec_has_prio {
+            "prio"
+        } else {
+            "NULL::DOUBLE AS prio"
+        };
         let mut st = self
             .con
             .prepare(&format!(
-                "SELECT ts_code, CAST(time AS VARCHAR), action, {qty_expr}, {frac_expr} FROM decisions \
+                "SELECT ts_code, CAST(time AS VARCHAR), action, {qty_expr}, {frac_expr}, {prio_expr} FROM decisions \
                  WHERE action IN ('buy','sell') ORDER BY time, ts_code, action DESC"
             ))
             .map_err(|e| format!("bad_args: 读决策失败: {e}"))?;
@@ -225,6 +237,7 @@ impl Store {
                     action: r.get(2)?,
                     qty: r.get(3)?,
                     frac: r.get(4)?,
+                    prio: r.get(5)?,
                 })
             })
             .map_err(|e| format!("bad_args: 读决策失败: {e}"))?;

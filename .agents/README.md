@@ -7,10 +7,10 @@
 
 | 技能 | 入口 | 用途 |
 |:--|:--|:--|
-| data-cli | [skills/data-cli/SKILL.md](skills/data-cli/SKILL.md) | 数据层：日更十步、六子命令（build-biz/build-ind/query-ind/archive-month/status/backup）、status 判读、查询与质检、整仓快照备份 |
+| data-cli | [skills/data-cli/SKILL.md](skills/data-cli/SKILL.md) | 数据层：日更十步、七子命令（build-biz/build-ind/query-ind/archive-month/lake-maintain/status/backup）、status 判读、查询与质检、整仓快照备份 |
 | strategy-dev | [skills/strategy-dev/SKILL.md](skills/strategy-dev/SKILL.md) | 策略文件本身：CONFIG/REQUIRES 契约、信号形态、manage、loop 研发循环、参数规范（params_override） |
-| backtest-cli | [skills/backtest-cli/SKILL.md](skills/backtest-cli/SKILL.md) | 回测规范：kline 冻结库数据源、复现五件套、重放对拍、9 件套产物、研究统计（study） |
-| pool-cli | [skills/pool-cli/SKILL.md](skills/pool-cli/SKILL.md) | 股票池（pools.duckdb）：12 子命令、区间制语义、pit 真伪判定、csi800/预增池刷新 |
+| backtest-cli | [skills/backtest-cli/SKILL.md](skills/backtest-cli/SKILL.md) | 回测规范：lake 直连正本/kline 冻结库（`ducklake_bt`）数据源、复现五件套、重放对拍、9 件套产物、研究统计（study） |
+| pool-cli | [skills/pool-cli/SKILL.md](skills/pool-cli/SKILL.md) | 股票池（`ducklake_pools`，2026-09-29 由 pools.duckdb 迁入）：12 子命令、区间制语义、pit 真伪判定、csi800/预增池刷新 |
 | free-source-data | [skills/free-source-data/SKILL.md](skills/free-source-data/SKILL.md) | A 股免费数据源工程：通达信/腾讯/巨潮/csindex 接入配方、按值锚定、验证门、幂等日更、单位陷阱表 |
 | mtw | [skills/mtw/SKILL.md](skills/mtw/SKILL.md) | `/mtw`：打开交易模拟器 Web 控制台 + 挂实时监听（仓库副本 `apps/sim_train/mtw.skill.md`，改完两边同步） |
 | doc-sync | [skills/doc-sync/SKILL.md](skills/doc-sync/SKILL.md) | 文档同步：事实基线探针 → 过期十三类清单处置（改/补/标史/登记待修）→ 终检核验与提交 |

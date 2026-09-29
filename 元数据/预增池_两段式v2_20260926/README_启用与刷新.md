@@ -11,7 +11,7 @@
 |:--|:--|
 | 池名 / 类型 | `np_growth2v2_mainboard`，规则池，**pit=true**（3 列真实区间） |
 | 规则 SQL | `SELECT ts_code, valid_from, valid_to FROM np_growth2v2_intervals`（侧表模式，正本 `rule.sql`） |
-| 侧表 | `pools.duckdb.np_growth2v2_intervals`：4,264 条 / 2,385 只，floor=2022-01-01 |
+| 侧表 | `ducklake_pools.np_growth2v2_intervals`：4,264 条 / 2,385 只，floor=2022-01-01 |
 | 期末成员 | 504 只（20260924）；floor 前 0（20211231 ✓）；预告季时点可见预入池增量（20260215：v2=373 vs v1=353） |
 | 策略引用 | `CONFIG["universe"] = ["pool:np_growth2v2_mainboard"]` |
 | 对照池 | `np_growth2_mainboard`（v1）原样在役，两池并存可任选/并行 |
@@ -30,11 +30,12 @@
     b) 等池区间下推引擎的 P2 落地；
   - 本存档的十年对拍指数是**逐日消费区间**构建的，+16.3pp 为真实机制收益。
 
-## 三、灾难重建（pools.duckdb 丢失时，库根执行）
+## 三、灾难重建（`ducklake_pools` 丢失时，库根执行；2026-09-29 池库已迁 DuckLake）
 
 ```
-:: 1) 侧表重建
-python -c "import duckdb,pandas as pd; c=duckdb.connect(r'F:\A-data\pools.duckdb'); \
+:: 1) 侧表重建（经 lakedb 挂载池 lake 后写；确认无其它写方在跑）
+python -c "import sys; sys.path.insert(0,r'F:\A-data\scripts\v2'); import duckdb,pandas as pd; \
+  from lakedb import lake_attach; c=duckdb.connect(); lake_attach(c,'pools',ro=False,use=True); \
   df=pd.read_csv(r'F:\A-data\元数据\预增池_两段式v2_20260926\池备份\侧表_np_growth2v2_intervals.csv',parse_dates=['valid_from','valid_to']); \
   c.register('df',df); c.execute('CREATE OR REPLACE TABLE np_growth2v2_intervals AS SELECT * FROM df'); c.close()"
 :: 2) 登记规则池
@@ -47,7 +48,7 @@ strategy.exe pool resolve np_growth2v2_mainboard --at 20260924 --count --json
 ## 四、财报季刷新（4/8/10 月披露后 + 1/7/10 月预告季后均可跑）
 
 ```
-python scripts/00_准备数据.py            # 事件/价格 parquet（依赖 financial.duckdb / minute_v2.duckdb / pools.duckdb）
+python scripts/00_准备数据.py            # 事件/价格 parquet（依赖 ducklake_fin / ducklake（业务层）/ ducklake_pools）
 python scripts/01_构建v2区间.py          # 下限法判定 + 前置窗口 + v2 全史区间
 python scripts/03_落池.py               # floor 2022-01 写侧表 np_growth2v2_intervals
 strategy.exe pool refresh np_growth2v2_mainboard --json

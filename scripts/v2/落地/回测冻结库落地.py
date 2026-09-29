@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""回测冻结库落地 —— backtest_kline.duckdb（正本，2026-09-27 固化自工作区草稿）
+"""回测冻结库落地 —— ducklake_bt（正本，2026-09-27 固化自工作区草稿；2026-09-29 迁 DuckLake）
 
 用途：回测专用**冻结前复权 K 线库**（2016~2026 5/15/30/60min + 日线 2009 起供预热）。
 用户定版（2026-09-26）：弃按实验打快照 → 一次冻结独立库，不参与日常更新，直接用于回测；
@@ -18,24 +18,32 @@
 """
 import os
 import shutil
+import sys
 import time
 
 import duckdb
 
-NEW = r"F:\A-data\backtest_kline.duckdb"
+sys.path.insert(0, r"F:\A-data\scripts\v2")
+from lakedb import LAKES, lake_attach, notify_backup                    # noqa: E402
+
+# 2026-09-29 DuckLake 化：回测冻结库 = ducklake_bt（catalog.db + parquet 数据）；
+# 旧 backtest_kline.duckdb 保留作回滚（ADATA_DB_MODE=legacy 可一键切回）
+BT_CATALOG = LAKES["bt"].catalog
+NEW = LAKES["bt"].legacy
 TMP = r"F:\A-data\.duckdb_tmp"
 AF = "F:/A-data/parquet_v2/adj_factor/*.parquet"
 DATA_END = "2026-09-24"
 INTRADAY_FROM = "2016-01-01"
 
-if os.path.exists(NEW):
-    raise SystemExit(f"{NEW} 已存在——先人工确认再删，防误覆盖")
+if BT_CATALOG.exists():
+    raise SystemExit(f"{BT_CATALOG} 已存在——先人工确认再删，防误覆盖")
 os.makedirs(TMP, exist_ok=True)
 t0 = time.time()
 
-con = duckdb.connect(NEW)
+con = duckdb.connect()
 con.execute("SET threads=4; SET memory_limit='4GB'")
 con.execute(f"SET temp_directory='{TMP}'")
+lake_attach(con, "bt", alias="bt", ro=False, create=True)  # 写方：自动 USE bt；首次建库
 # 2026-09-28 起:业务层 = ducklake(minute_v2.duckdb 已退役)
 con.execute("LOAD ducklake")
 con.execute("LOAD sqlite")
@@ -110,5 +118,7 @@ CREATE TABLE meta AS SELECT * FROM (VALUES
 ) AS t(k, v)
 """)
 con.close()
+# 数据写方钩子：让 backup auto 判断要不要打快照（锚点变了才打）
+notify_backup()
 shutil.rmtree(TMP, ignore_errors=True)
 print(f"[5] 建库完成 {time.time()-t0:.0f}s")

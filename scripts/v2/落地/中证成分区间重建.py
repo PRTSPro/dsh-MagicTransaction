@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-中证成分区间重建(调样公告链 → pools.duckdb.index_cons_history)
+中证成分区间重建(调样公告链 → ducklake_pools.index_cons_history)
 ================================================================
 数据源:元数据/中证调样公告/(中证调样公告落地.py 的归档产物,免费源 csindex 官网)。
 口径:
@@ -8,7 +8,7 @@
     (『于X日收市后生效』等),语义:调入自生效日次一自然日起在池,调出至生效日止。
   - 中证800 = 沪深300 ∪ 中证500(官方定义,800 不单独发布定期调样名单)——800 区间 =
     300 链 ∪ 500 链 的区间并集;000906 直接事件(临时调整等)用于交叉核对。
-  - 锚点:pools.duckdb 的 csi300_real / csi500_real(2026-07-14 快照,免费源)反向滚动。
+  - 锚点:ducklake_pools 的 csi300_real / csi500_real(2026-07-14 快照,免费源)反向滚动。
   - 可靠起点 floor:逐年对拍 index_weight_monthly oracle(tushare 冻结基线,仅校验用),
     取年命中率 ≥0.995 的最早一年,区间在其之前截断(诚实呈现覆盖边界)。
 用法:
@@ -20,11 +20,18 @@ from pathlib import Path
 from datetime import date, timedelta
 
 import pandas as pd
+import sys
+
 import duckdb
 
 ROOT = Path(r"F:\A-data")
 META = ROOT / "元数据" / "中证调样公告"
-POOL_DB = ROOT / "pools.duckdb"
+sys.path.insert(0, str(ROOT / "scripts" / "v2"))
+from lakedb import LAKES, lake_attach, notify_backup                    # noqa: E402
+
+# 2026-09-29 DuckLake 化：池库 = ducklake_pools；旧 pools.duckdb 留作回滚
+POOL_DIR = LAKES["pools"].catalog.parent
+POOL_DB = LAKES["pools"].legacy
 # 2026-09-28 起:业务层 = ducklake(ORACLE_DB 常量退役,连接改 ATTACH 模式,见 bare_to_ts_map)
 
 TARGETS = {"000906": "中证800", "000300": "沪深300", "000905": "中证500"}
@@ -355,7 +362,9 @@ def merge_union(iv_a, iv_b):
 
 # ---------------- 校验 ----------------
 def oracle_sets():
-    con = duckdb.connect(str(POOL_DB), read_only=True)
+    con = duckdb.connect()
+    lake_attach(con, "pools", ro=True, use=True)   # 原代码用无前缀表名
+
     try:
         rows = con.execute(
             "SELECT CAST(strptime(trade_date, '%Y%m%d') AS DATE), con_code "
@@ -458,7 +467,10 @@ def main():
         print("(--no-write,不落库)")
         return
 
-    con = duckdb.connect(str(POOL_DB))
+    con = duckdb.connect()
+    con.execute("SET threads=4")
+    con.execute("SET memory_limit='4GB'")
+    lake_attach(con, "pools", ro=False)
     try:
         con.execute("""CREATE TABLE IF NOT EXISTS index_cons_history (
             index_code VARCHAR NOT NULL, ts_code VARCHAR NOT NULL,
@@ -478,6 +490,8 @@ def main():
         con.execute("COMMIT")
     finally:
         con.close()
+    # 数据写方钩子：让 backup auto 判断要不要打快照（锚点变了才打）
+    notify_backup()
     print("完成。pool 规则 SQL 消费 index_cons_history(index_code='000906')。")
 
 

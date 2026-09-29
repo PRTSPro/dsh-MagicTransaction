@@ -52,6 +52,9 @@ import pandas as pd
 for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]:
     os.environ.pop(k, None)
 
+sys.path.insert(0, r"F:\A-data\scripts\v2")
+from lakedb import notify_backup                         # noqa: E402
+
 URL = "https://t.xiaodefa.top/"
 ROOT = Path(r"F:\A-data")
 STATE_DIR = ROOT / "_state" / "财务"
@@ -724,6 +727,8 @@ def main():
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     if "--注册视图" in sys.argv:
         register_views()
+        # 数据写方钩子：让 backup auto 判断要不要打快照（锚点变了才打）
+        notify_backup()
         return
     apis = list(FIELDS)
     if "--表" in sys.argv:
@@ -746,6 +751,8 @@ def main():
                       patch="--补漏" in sys.argv, force="--force" in sys.argv)
     register_views()
     log(f"全部完成,总耗时 {time.time()-t0:.0f}s")
+    # 数据写方钩子：让 backup auto 判断要不要打快照（锚点变了才打）
+    notify_backup()
 
 
 if __name__ == "__main__":

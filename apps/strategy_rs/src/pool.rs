@@ -1,6 +1,6 @@
-//! pool —— 股票池独立区块（方案 §5.7）：pools.duckdb 的管理命令组。
+//! pool —— 股票池独立区块（方案 §5.7）：池库的管理命令组。
 //!
-//! 存储（默认 F:/A-data/pools.duckdb，init 幂等建库）：
+//! 存储（默认 F:/A-data/ducklake_pools；2026-09-29 由 pools.duckdb 单体库迁入 DuckLake）：
 //!   pools        池元数据（kind=static/rule + provenance：source/asof/pit/描述/规则SQL）
 //!   pool_members **区间制**成员（ts_code, valid_from ~ valid_to）
 //!   pool_log     变更留痕（每次写操作一条）
@@ -13,15 +13,18 @@
 //!
 //! 人机双接口（硬性约定一）：缺省人读表格（中文按显示宽度对齐），--json 走 emit envelope
 //! （schema=1）；退出码经 emit::classify：0 成功 / 1 业务拒绝 / 2 用法错误 / 3 内部错误。
-//! 纯读子命令以 AccessMode::ReadOnly 打开（与硬约束 1 同精神）；写操作单事务 + pool_log 留痕。
+//! 纯读子命令以 DuckLake READ_ONLY ATTACH 挂载（与硬约束 1 同精神）；写操作单事务 + pool_log 留痕。
+//! DuckLake 约束上移（2026-09-29 实测：无 PK/UNIQUE/CHECK/SEQUENCE）：唯一性靠应用层
+//! NOT EXISTS 守卫（原先 INSERT OR IGNORE 在无 PK 下会静默插入重复行），序号用 MAX+1。
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use duckdb::{AccessMode, Config, Connection, params};
+use duckdb::{Connection, params};
 use serde_json::{Value, json};
 
 use crate::emit;
 
-pub const DEFAULT_DB: &str = "F:/A-data/pools.duckdb";
+/// 池库目录（DuckLake：catalog.db + data/）。db 参数一律是"目录"，catalog = <db>/catalog.db。
+pub const DEFAULT_DB: &str = "F:/A-data/ducklake_pools";
 /// 业务层 = DuckLake(2026-09-28 切换):ATTACH 前须 LOAD ducklake/sqlite
 const BIZ_ATTACH: &str = "ducklake:sqlite:F:/A-data/ducklake/catalog.db";
 const BIZ_DATA: &str = "F:/A-data/ducklake/data";
@@ -30,7 +33,7 @@ const FULL_FROM: &str = "1900-01-01";
 const FULL_TO: &str = "9999-12-31";
 
 const USAGE: &str = "\
-strategy pool —— 股票池独立区块（pools.duckdb，方案 §5.7）
+strategy pool —— 股票池独立区块（ducklake_pools；2026-09-29 由 pools.duckdb 迁入 DuckLake）
 
 用法（全局旗标可放任意位置）：
   strategy pool init                                    建库建表（幂等）
@@ -50,7 +53,7 @@ strategy pool —— 股票池独立区块（pools.duckdb，方案 §5.7）
   strategy pool export <名> --out <csv>                 成员导出 CSV（原子 .tmp → 改名）
   strategy pool log <名> [--limit N]                    变更留痕
   strategy pool --help                                  本帮助
-  全局：--json（机器接口 envelope schema=1）、--db <路径>（默认 F:\\A-data\\pools.duckdb）
+  全局：--json（机器接口 envelope schema=1）、--db <池库目录>（默认 F:\\A-data\\ducklake_pools）
 
 区间语义：d BETWEEN valid_from AND COALESCE(valid_to, d) ——
 静态池=全区间常量成员（asof 仅 provenance，无时点）；规则池 refresh 写真实区间（时点正确）。
@@ -354,34 +357,57 @@ fn parse_pool_csv(text: &str) -> Result<ParsedCsv, String> {
 // 连接与公共查询
 // ---------------------------------------------------------------------------
 
+/// db 参数 = 池库目录（DuckLake）；catalog 固定为 <db>/catalog.db
+fn catalog_path(db: &str) -> String {
+    format!("{}/catalog.db", db.trim_end_matches('/'))
+}
+
 fn ensure_exists(db: &str) -> Result<(), String> {
-    if !std::path::Path::new(db).exists() {
+    if !std::path::Path::new(&catalog_path(db)).exists() {
         return Err(rej("池库不存在，先 strategy pool init"));
     }
     Ok(())
 }
 
+/// 挂池库 lake（LOAD ducklake/sqlite → ATTACH → USE pool）。
+/// 连接用内存库：池库已是 DuckLake，"单文件写时独占"约束不再适用。
+fn attach_pool(conn: &Connection, db: &str, read_only: bool) -> Result<(), String> {
+    let dir = db.trim_end_matches('/');
+    conn.execute("LOAD ducklake", [])
+        .and_then(|_| conn.execute("LOAD sqlite", []))
+        .map_err(|e| map_dd(e, "池库"))?;
+    let ro = if read_only { ", READ_ONLY" } else { "" };
+    conn.execute(
+        &format!("ATTACH 'ducklake:sqlite:{dir}/catalog.db' AS pool (DATA_PATH '{dir}/data'{ro})"),
+        [],
+    )
+    .map_err(|e| map_dd(e, "池库"))?;
+    conn.execute("USE pool", [])
+        .map_err(|e| map_dd(e, "池库"))?;
+    Ok(())
+}
+
 fn open_rw(db: &str) -> Result<Connection, String> {
     ensure_exists(db)?;
-    let conn = Connection::open(db).map_err(|e| map_dd(e, "池库"))?;
+    let conn = Connection::open_in_memory().map_err(|e| map_dd(e, "池库"))?;
     harden(&conn)?;
+    attach_pool(&conn, db, false)?;
     Ok(conn)
 }
 
 fn open_ro(db: &str) -> Result<Connection, String> {
     ensure_exists(db)?;
-    let cfg = Config::default()
-        .access_mode(AccessMode::ReadOnly)
-        .map_err(|e| format!("error: 只读配置失败：{e}"))?;
-    let conn = Connection::open_with_flags(db, cfg).map_err(|e| map_dd(e, "池库"))?;
+    let conn = Connection::open_in_memory().map_err(|e| map_dd(e, "池库"))?;
     harden(&conn)?;
+    attach_pool(&conn, db, true)?;
     Ok(conn)
 }
 
 fn log(conn: &Connection, pool: &str, action: &str, detail: &str) -> Result<(), String> {
     let at = now_stamp();
     conn.execute(
-        "INSERT INTO pool_log (pool, action, detail, at_time) VALUES (?, ?, ?, ?)",
+        "INSERT INTO pool_log (seq, pool, action, detail, at_time) \
+         SELECT COALESCE(MAX(seq), 0) + 1, ?, ?, ?, ? FROM pool_log",
         params![pool, action, detail, at.as_str()],
     )
     .map(|_| ())
@@ -404,9 +430,11 @@ fn pool_exists(conn: &Connection, name: &str) -> Result<bool, String> {
 // ---------------------------------------------------------------------------
 
 const SCHEMA_SQL: &str = "\
+-- DuckLake 约束上移（2026-09-29）：PK/UNIQUE/CHECK/SEQUENCE 一律不支持 →
+-- name 唯一性由 do_import/do_create 的存在性预检保证；kind 仅由本文件写 'static'/'rule'
 CREATE TABLE IF NOT EXISTS pools (
-  name VARCHAR PRIMARY KEY,
-  kind VARCHAR NOT NULL CHECK (kind IN ('static','rule')),
+  name VARCHAR NOT NULL,
+  kind VARCHAR NOT NULL,
   description VARCHAR NOT NULL DEFAULT '',
   source VARCHAR NOT NULL DEFAULT '',
   rule_sql VARCHAR,
@@ -419,12 +447,10 @@ CREATE TABLE IF NOT EXISTS pool_members (
   pool VARCHAR NOT NULL,
   ts_code VARCHAR NOT NULL,
   valid_from DATE NOT NULL,
-  valid_to DATE,
-  PRIMARY KEY (pool, ts_code, valid_from)
+  valid_to DATE
 );
-CREATE SEQUENCE IF NOT EXISTS pool_log_seq;
 CREATE TABLE IF NOT EXISTS pool_log (
-  seq BIGINT PRIMARY KEY DEFAULT nextval('pool_log_seq'),
+  seq BIGINT NOT NULL,
   pool VARCHAR NOT NULL,
   action VARCHAR NOT NULL,
   detail VARCHAR NOT NULL DEFAULT '',
@@ -448,9 +474,35 @@ fn harden(conn: &Connection) -> Result<(), String> {
         .map_err(|e| map_dd(e, "池库"))
 }
 
+/// 数据写方钩子（2026-09-29）：写池命令成功后异步触发 `md_tools backup auto`。
+/// 判定权在数据层锚点里（六个 lake 的 catalog 快照水位 + 事实层最新月 + 元数据）——
+/// 写完真有变化才打快照，没变秒退；并发由 backup 自带的 `.auto.lock` 兜住。
+/// 备份是兜底、不是池操作的强依赖，故一律 fire-and-forget、失败静默。
+fn notify_backup() {
+    if std::env::var("ADATA_NO_AUTO_BACKUP")
+        .map(|v| v == "1" || v == "true")
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let exe = r"F:\A-data\scripts\md_tools\target\release\md_tools.exe";
+    if !std::path::Path::new(exe).exists() {
+        return;
+    }
+    let _ = std::process::Command::new(exe)
+        .args(["backup", "auto"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
 fn do_init(db: &str) -> Result<Value, String> {
-    let conn = Connection::open(db).map_err(|e| map_dd(e, "池库"))?;
+    let dir = db.trim_end_matches('/');
+    std::fs::create_dir_all(dir).map_err(|e| format!("error: 建池库目录失败：{e}"))?;
+    let conn = Connection::open_in_memory().map_err(|e| map_dd(e, "池库"))?;
     harden(&conn)?;
+    attach_pool(&conn, db, false)?;
     conn.execute_batch(SCHEMA_SQL)
         .map_err(|e| map_dd(e, "池库"))?;
     let pools: i64 = conn
@@ -621,13 +673,22 @@ fn do_import(db: &str, a: &ImportArgs) -> Result<Value, String> {
         .map_err(|e| map_dd(e, "池库"))?;
         let mut ins = conn
             .prepare(
-                "INSERT OR IGNORE INTO pool_members (pool, ts_code, valid_from, valid_to) \
-                 VALUES (?, ?, CAST(? AS DATE), NULL)",
+                "INSERT INTO pool_members (pool, ts_code, valid_from, valid_to) \
+                 SELECT ?, ?, CAST(? AS DATE), NULL WHERE NOT EXISTS (\
+                   SELECT 1 FROM pool_members \
+                   WHERE pool = ? AND ts_code = ? AND valid_from = CAST(? AS DATE))",
             )
             .map_err(|e| map_dd(e, "池库"))?;
         for c in &parsed.codes {
-            ins.execute(params![a.name.as_str(), c.as_str(), FULL_FROM])
-                .map_err(|e| map_dd(e, "池库"))?;
+            ins.execute(params![
+                a.name.as_str(),
+                c.as_str(),
+                FULL_FROM,
+                a.name.as_str(),
+                c.as_str(),
+                FULL_FROM
+            ])
+            .map_err(|e| map_dd(e, "池库"))?;
         }
         log(
             &conn,
@@ -818,14 +879,24 @@ fn do_refresh(db: &str, name: &str) -> Result<Value, String> {
         let mut n = 0usize;
         let mut ins = conn
             .prepare(
-                "INSERT OR IGNORE INTO pool_members (pool, ts_code, valid_from, valid_to) \
-                 VALUES (?, ?, CAST(? AS DATE), CAST(? AS DATE))",
+                "INSERT INTO pool_members (pool, ts_code, valid_from, valid_to) \
+                 SELECT ?, ?, CAST(? AS DATE), CAST(? AS DATE) WHERE NOT EXISTS (\
+                   SELECT 1 FROM pool_members \
+                   WHERE pool = ? AND ts_code = ? AND valid_from = CAST(? AS DATE))",
             )
             .map_err(|e| map_dd(e, "池库"))?;
         for (c, f, t) in &rows_data {
             let ff = f.clone().unwrap_or_else(|| FULL_FROM.to_string());
-            ins.execute(params![name, c.as_str(), ff.as_str(), t.as_deref()])
-                .map_err(|e| map_dd(e, "池库"))?;
+            ins.execute(params![
+                name,
+                c.as_str(),
+                ff.as_str(),
+                t.as_deref(),
+                name,
+                c.as_str(),
+                ff.as_str()
+            ])
+            .map_err(|e| map_dd(e, "池库"))?;
             n += 1;
         }
         conn.execute(
@@ -892,9 +963,18 @@ fn do_add(db: &str, a: &AddArgs) -> Result<Value, String> {
                 continue;
             }
             conn.execute(
-                "INSERT OR IGNORE INTO pool_members (pool, ts_code, valid_from, valid_to) \
-                 VALUES (?, ?, CAST(? AS DATE), NULL)",
-                params![a.name.as_str(), c.as_str(), from.as_str()],
+                "INSERT INTO pool_members (pool, ts_code, valid_from, valid_to) \
+                 SELECT ?, ?, CAST(? AS DATE), NULL WHERE NOT EXISTS (\
+                   SELECT 1 FROM pool_members \
+                   WHERE pool = ? AND ts_code = ? AND valid_from = CAST(? AS DATE))",
+                params![
+                    a.name.as_str(),
+                    c.as_str(),
+                    from.as_str(),
+                    a.name.as_str(),
+                    c.as_str(),
+                    from.as_str()
+                ],
             )
             .map_err(|e| map_dd(e, "池库"))?;
             added.push(c.clone());
@@ -1258,7 +1338,7 @@ fn run(db: &str, sub: &str, args: &[String]) -> Result<Value, String> {
             .ok_or_else(|| bad(format!("{sub} 缺少池名")))
     };
 
-    match sub {
+    let __r = match sub {
         "init" => do_init(db),
         "list" => do_list(db),
         "show" => {
@@ -1385,7 +1465,17 @@ fn run(db: &str, sub: &str, args: &[String]) -> Result<Value, String> {
         other => Err(bad(format!(
             "未知 pool 子命令 {other}（strategy pool --help）"
         ))),
+    };
+    // 数据写方钩子：只有写命令成功才触发（list/show/resolve/export/log 是只读，不触发）
+    if __r.is_ok()
+        && matches!(
+            sub,
+            "init" | "import" | "create" | "refresh" | "add" | "rm" | "drop"
+        )
+    {
+        notify_backup();
     }
+    __r
 }
 
 /// 人读渲染（与 --json 同一数据源）。resolve 特殊：缺省逐行代码，便于管道。

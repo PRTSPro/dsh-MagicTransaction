@@ -7,6 +7,8 @@
 mirror/
 # DuckLake 业务层(2026-09-28:82GB SQLite catalog + parquet,数据资产不入 git;备份走 G 盘快照)
 ducklake/
+# 五库 DuckLake 化(2026-09-29):fin/idx/pools/ind/bt 各自 catalog+parquet,同为数据资产不入 git
+ducklake_*/
 *.duckdb.wal
 *.bin
 *.gz

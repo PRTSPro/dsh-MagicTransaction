@@ -1,6 +1,7 @@
 """v2 质检公共库:路径常量、输出、parquet 扫描、DuckDB 连接"""
 import os
 import re
+import sys
 from pathlib import Path
 
 V2 = Path(r"F:\A-data\parquet_v2")                 # v2 事实层根
@@ -50,17 +51,20 @@ def duck():
     return con
 
 
-# 业务层 = DuckLake(2026-09-28 起;minute_v2.duckdb 已退役删除)
-LAKE_ATTACH = "ducklake:sqlite:F:/A-data/ducklake/catalog.db"
-LAKE_DATA = "F:/A-data/ducklake/data"
+# 统一挂载正本 = scripts\v2\lakedb.py（2026-09-29 数据库 DuckLake 化）：
+# 业务层 biz 与 fin/idx/pools/ind/bt 五库共用一张注册表；本文件只做转发与兼容。
+_sys_path_root = str(Path(__file__).resolve().parent.parent)
+if _sys_path_root not in sys.path:
+    sys.path.insert(0, _sys_path_root)
+from lakedb import LAKES, attach_legacy, db_mode, lake_attach  # noqa: E402,F401
+
+LAKE_ATTACH = str(LAKES["biz"].catalog).replace("\\", "/")
+LAKE_DATA = str(LAKES["biz"].data).replace("\\", "/")
 
 
 def attach_lake(con, alias: str = "biz", read_only: bool = True):
-    """把业务层 lake 挂到已有连接(con 来自 duck());MVCC 下读写可并发"""
-    con.execute("LOAD ducklake")
-    con.execute("LOAD sqlite")
-    ro = ", READ_ONLY" if read_only else ""
-    con.execute(f"ATTACH '{LAKE_ATTACH}' AS {alias} (DATA_PATH '{LAKE_DATA}'{ro})")
+    """业务层 lake 挂载（兼容旧签名；新代码用 lakedb.lake_attach(con, key, ...)）"""
+    return lake_attach(con, "biz", alias=alias, ro=read_only)
 
 
 PULLER_MARKS = ("日切片落地", "分钟腾讯日更", "复权因子落地", "复权因子xdxr",

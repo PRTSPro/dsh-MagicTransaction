@@ -30,6 +30,9 @@ import requests
 for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]:
     os.environ.pop(k, None)
 
+sys.path.insert(0, r"F:\A-data\scripts\v2")
+from lakedb import notify_backup                         # noqa: E402
+
 ROOT = Path(r"F:\A-data")
 OUT = ROOT / "元数据" / "中证调样公告"
 LIST_URL = "https://www.csindex.com.cn/csindex-home/announcement/queryAnnouncementByVo"
@@ -169,6 +172,8 @@ def main():
         pending = failed
 
     print(f"完成:库内累计 详情 {n_total} / 附件 {n_att_total}")
+    # 数据写方钩子：让 backup auto 判断要不要打快照（锚点变了才打）
+    notify_backup()
 
 
 if __name__ == "__main__":

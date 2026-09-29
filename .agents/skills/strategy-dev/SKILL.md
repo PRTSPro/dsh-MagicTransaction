@@ -33,11 +33,13 @@ whenToUse: "当用户说「写个策略/改策略/迭代策略/新策略上机/�
 6. **策略内禁止逐事件全表操作**:单标的序列用 `ctx.code_bars(code)`(零拷贝切片)、单点取值用
    `ctx.field(...)`(段内二分);旧式"每事件 filter/copy 全表"是单轮数百秒级性能事故源。
    资源与性能纪律见 AGENTS.md 硬约束 8。
-7. **消费查询默认连镜像,写路径连主库**:读行情/指标默认连只读镜像
-   `F:\A-data\mirror\minute_v2.duckdb` + `indicators.duckdb`(日更 ⑨b 步 `md_tools mirror --verify`
-   刷新,~20 分钟);需最新数据用 env 指回主库 `STRATEGY_IND_DB`(strategy)/
-   `SIM_TRAIN_DB_V2`/`SIM_TRAIN_DB_IND`(sim_train,覆盖点见 `apps\strategy\sources.py`/`snapshot.py`);
-   **质检/落地/写路径必须连主库**(镜像只读不可写,详 已知陷阱.md「下游库路径配置点」条)。
+7. **消费查询直连 lake,不再有镜像层**（2026-09-29 六库全 lake）:读行情/指标一律走
+   `scripts\v2\lakedb.py` 的 `lake_attach`（biz/ind/… ）或 `apps\strategy\dblink.py`，
+   **`mirror\minute_v2.duckdb` 与 `mirror\indicators.duckdb` 都已退役**（原日更 ⑨b `md_tools mirror --verify`
+   步骤取消）;lake MVCC 下常驻只读不再阻塞写入方,**读写都是同一份 lake,无需双通道**;
+   回滚/对拍用 `ADATA_DB_MODE=legacy`（全局）或各消费点 env（`STRATEGY_IND_DB`/`STRATEGY_KLINE_DB`/
+   `SIM_TRAIN_DB_IND`,指回旧单体 `.duckdb` 即走旧形态,覆盖点见 `apps\strategy\sources.py`/`dblink.py`
+   与 `apps\sim_train\config.py`）。
 8. **数据源选择（2026-09-28 直连改造定）**:回测 bars 一律 `bars="lake"`（业务层现场
    前复权化装配,预热起点写 `CONFIG["bars_start"]`,衍生列走 `CONFIG["fin_sql"]` 视图 SQL,
    挂载与事件表新鲜度由 `apps\strategy\dblink.py` 守门）——**快照机制退役**,

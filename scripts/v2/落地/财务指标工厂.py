@@ -19,7 +19,13 @@
 """
 import os, sys, time, json
 
-FDB = r"F:\A-data\financial.duckdb"
+sys.path.insert(0, r"F:\A-data\scripts\v2")
+from lakedb import LAKES, lake_attach, notify_backup                    # noqa: E402
+
+# 2026-09-29 DuckLake 化：财务库 = ducklake_fin（catalog.db + parquet 数据）；
+# 旧 financial.duckdb 保留作回滚（ADATA_DB_MODE=legacy 可一键切回）
+FIN_DIR = LAKES["fin"].catalog.parent
+FDB = LAKES["fin"].legacy
 
 # 基座视图:gpcw 去重 + 去年同期(_ly)/期初(_bop)/同年上季(_pq) 对齐列
 VIEW_SQL = """
@@ -148,7 +154,10 @@ def main() -> int:
         env["data" if ok else "error"] = data if ok else {"code": code, "message": msg}
         print(json.dumps(env, default=str), flush=True)
 
-    con = duckdb.connect(FDB)
+    con = duckdb.connect()
+    con.execute("SET threads=4")
+    con.execute("SET memory_limit='4GB'")
+    lake_attach(con, "fin", alias="fin2", ro=False)      # 写方：自动 USE fin2
     con.execute(VIEW_SQL)
     reg = con.execute("""
         SELECT field, match_exact, match_5pct, n, tier FROM dic_ind_formula
@@ -172,6 +181,8 @@ def main() -> int:
     if "--报表" in sys.argv:
         print(reg.to_string(index=False))
     con.close()
+    # 数据写方钩子：让 backup auto 判断要不要打快照（锚点变了才打）
+    notify_backup()
     emit(True, {"rows": n, "periods": c, "indicators": len(reg),
                 "precise": int((reg['tier'] == '精确').sum()),
                 "usable": int((reg['tier'] == '可用').sum()),

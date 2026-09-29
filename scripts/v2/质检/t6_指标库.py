@@ -8,11 +8,12 @@ NaN 边界(2026-09-27 裁定):rsi NaN=合法边界(上市首日 pc=NaN / 长期�
 import numpy as np
 import pandas as pd
 
-from _common import duck, out
+from _common import LAKES, duck, lake_attach, out
 
 LAKE_ATTACH = "ducklake:sqlite:F:/A-data/ducklake/catalog.db"   # 业务层(2026-09-28 DuckLake 切换)
 LAKE_DATA = "F:/A-data/ducklake/data"
-IND = "F:/A-data/indicators.duckdb"
+# 2026-09-29 DuckLake 化：指标库 = ducklake_ind（旧 indicators.duckdb 留作回滚）
+IND = LAKES["ind"].catalog
 # freq: (业务层输入表, 时间列, 每日根数)
 FREQS = {"day": ("day_adj", "trade_date", 1), "30min": ("minute_30_adj", "trade_time", 8),
          "15min": ("minute_15_adj", "trade_time", 16), "5min": ("minute_5_adj", "trade_time", 48),
@@ -152,7 +153,7 @@ def main(allow_partial=False):
     out("【T6 指标库】")
     from pathlib import Path
     if not Path(IND).exists():
-        out("  indicators.duckdb 不存在 ==> SKIP")
+        out("  ducklake_ind 不存在 ==> SKIP")
         return "SKIP", []
     fails, warns = [], []
     con = duck()
@@ -163,7 +164,7 @@ def main(allow_partial=False):
     con.execute("LOAD ducklake")
     con.execute("LOAD sqlite")
     con.execute(f"ATTACH '{LAKE_ATTACH}' AS biz (DATA_PATH '{LAKE_DATA}', READ_ONLY)")
-    con.execute(f"ATTACH '{IND}' AS ind (READ_ONLY)")
+    lake_attach(con, "ind", alias="ind", ro=True)
 
     # --- 1 各频率:存在性 + 记账对账 + 滞后 ---
     for freq, (tab, tcol, _) in FREQS.items():

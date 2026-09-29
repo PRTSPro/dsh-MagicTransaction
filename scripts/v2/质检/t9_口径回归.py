@@ -8,11 +8,12 @@ from pathlib import Path
 
 import numpy as np
 
-from _common import duck, out
+from _common import LAKES, duck, lake_attach, out
 
 F = r"F:\A-data"
 FIX = Path(F) / "scripts" / "v2" / "质检" / "fixtures" / "golden_ind_day.parquet"
-IND = f"{F}/indicators.duckdb"
+# 2026-09-29 DuckLake 化：指标库 = ducklake_ind（旧 indicators.duckdb 留作回滚）
+IND = LAKES["ind"].catalog
 # ind_day 仅含指标列;fixture 中的 bar 列(open~vol)作溯源上下文,不参与比对
 VAL_COLS = ["macd_dif", "macd_dea", "macd_hist", "kdj_k", "kdj_d", "kdj_j",
             "rsi_6", "rsi_12", "rsi_24", "atr_14"]
@@ -25,7 +26,7 @@ def main():
         out(f"  fixture 不存在({FIX}) ==> SKIP")
         return "SKIP", []
     con = duck()
-    con.execute(f"ATTACH '{IND}' AS ind (READ_ONLY)")
+    lake_attach(con, "ind", alias="ind", ro=True)
     fx = con.execute(f"SELECT * FROM read_parquet('{FIX.as_posix()}')").fetchdf()
     n_fx = len(fx)
     codes = ",".join(f"'{c}'" for c in fx["ts_code"].unique())

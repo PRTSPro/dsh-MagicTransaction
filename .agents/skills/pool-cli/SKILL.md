@@ -1,7 +1,7 @@
 ---
 name: pool-cli
-description: A-data 股票池 CLI 驱动手册(pools.duckdb)。本技能应在用户要求"建股票池/建个池子"、"刷新池/refresh 成分"、"查池/池里有哪些票/成分股列表"、"加票/删票/导出池"、"时点解析/区间解析(resolve)",或问"这池有没有前视偏差/静态池还是规则池/时点正不正确",或提到 strategy pool、pool_members、csi800、中证800、沪深300、all_listed、universe、pit 时点、区间制成员时使用;给策略配 CONFIG.universe、数据源选池、判池真伪也应使用本技能。回测执行与数据源命令走 backtest-cli;策略文件开发走 strategy-dev。
-whenToUse: "当用户说「建股票池/刷新池/查池/池里有哪些票/中证800/成分股/成分前视/universe/池 resolve/加票/删票/静态池/规则池/时点正确」等,或 Agent 需要驱动 pools.duckdb、给策略配 universe 时。"
+description: A-data 股票池 CLI 驱动手册(ducklake_pools)。本技能应在用户要求"建股票池/建个池子"、"刷新池/refresh 成分"、"查池/池里有哪些票/成分股列表"、"加票/删票/导出池"、"时点解析/区间解析(resolve)",或问"这池有没有前视偏差/静态池还是规则池/时点正不正确",或提到 strategy pool、pool_members、csi800、中证800、沪深300、all_listed、universe、pit 时点、区间制成员时使用;给策略配 CONFIG.universe、数据源选池、判池真伪也应使用本技能。回测执行与数据源命令走 backtest-cli;策略文件开发走 strategy-dev。
+whenToUse: "当用户说「建股票池/刷新池/查池/池里有哪些票/中证800/成分股/成分前视/universe/池 resolve/加票/删票/静态池/规则池/时点正确」等,或 Agent 需要驱动 ducklake_pools（2026-09-29 由 pools.duckdb 迁入）、给策略配 universe 时。"
 ---
 
 # A-data 股票池 CLI 驱动手册(pool-cli)
@@ -15,12 +15,15 @@ whenToUse: "当用户说「建股票池/刷新池/查池/池里有哪些票/中�
 ## 0. 铁律(违反必错或必翻车)
 
 1. **二进制与成败判据**:`F:\A-data\scripts\md_tools\target\release\strategy.exe pool <子命令>`;
-   全局旗标 `--json`(envelope schema=1)/ `--db <路径>`(默认 `F:\A-data\pools.duckdb`)。
-   退出码 0 成功 / 1 rejected(池已存在·空规则结果·**库被占用**)/ 2 bad_args / 3 error;
+   全局旗标 `--json`(envelope schema=1)/ `--db <目录>`(默认 `F:\A-data\ducklake_pools`——**2026-09-29 起是 lake 目录**,
+   不是 `.duckdb` 文件)。
+   退出码 0 成功 / 1 rejected(池已存在·空规则结果·**写方冲突**)/ 2 bad_args / 3 error;
    先看退出码再看 JSON。**禁止 `| tail` 收尾**(吞退出码,2026-09-24 fmt 门破防同款)。
-2. **库锁不杀进程**:池库与业务库读写互斥双向;`refresh`(规则含 `biz.` 时 ATTACH 业务库只读)
-   撞上日更写入窗口必报 rejected——等窗口过再跑。纯读子命令(list/show/resolve/log)只读短连接,
-   不产生互斥;连接已 `harden()`(禁扩展 autoload,icu 联网挂死同款防呆)。
+2. **锁语义(2026-09-29 lake 化后)**:池库是 DuckLake(`ducklake_pools\`),**MVCC——没有"写时独占",
+   读者(含常驻只读)不再挡住写方,`refresh` 也不再需要避日更写入窗口**。唯一约束是
+   catalog.db 为 SQLite WAL **单写者**:两个**写方**不要并发(如 `refresh` 与另一个 `pool` 写命令、
+   或与池库回填脚本)。纯读子命令(list/show/resolve/log)只读短连接。
+   连接已 `harden()`(禁扩展 autoload,icu 联网挂死同款防呆)。
 3. **静态池 pit=0 无时点**(回测全程可用、成分前视偏差知情使用);**pit=1 才时点正确**。
    但 pit 标志按"规则 SQL 是否返回区间列"**机制判定**,不保证语义——历史上 `csi800_mainboard`
    曾标时点正确而实为静态成分(区间继承静态池);2026-09-26 起已按 csindex 公告链重建为**真时点**
@@ -47,7 +50,7 @@ whenToUse: "当用户说「建股票池/刷新池/查池/池里有哪些票/中�
 | `show <名> [--limit N]` | 元数据+规则SQL+成员样本 | 样本区间 NULL 显示为 9999-12-31 |
 | `import <名> <csv>` | 导静态池 | 1~6 位码自动补后缀;CSV `# asof:` 注释自动取;同名须 `--replace` |
 | `create <名>` | 登记规则池 | `--sql S` 或 `--sql-file F`;**只登记不物化**,须再 refresh |
-| `refresh <名>` | 规则物化 | 覆盖重写;`biz.` 自动 ATTACH;避日更写入窗口 |
+| `refresh <名>` | 规则物化 | 覆盖重写;`biz.` 自动 ATTACH;只须避开其它写方(lake MVCC 读者不挡) |
 | `add <名> <码...>` | 加票 | `--from` 缺省全区间起点;该时点已覆盖自动跳过 |
 | `rm <名> <码...>` | 除票 | `--from` 缺省今日、历史保留;`--all` 整只抹除 |
 | `resolve <名>` | 解析代码集 | `--at` 单时点 / `--from --to` 区间;`--count` 只数;缺省逐行码可管道 |
@@ -58,7 +61,7 @@ whenToUse: "当用户说「建股票池/刷新池/查池/池里有哪些票/中�
 ## 2. 典型任务配方
 
 ```bat
-:: 建规则池(两步:登记 → 物化;物化避开日更写入窗口)
+:: 建规则池(两步:登记 → 物化;物化时只要没有别的写方在跑即可)
 strategy.exe pool create mypool --sql-file rule.sql --desc "一句话说明(别留空)"
 strategy.exe pool refresh mypool --json
 
@@ -73,7 +76,10 @@ strategy.exe pool resolve mypool --from 20220101 --to 20260828
 python -m strategy snapshot --pool pool:mypool --start 20220101 --end 20260828 --out base.parquet
 ```
 
-## 3. pools.duckdb 现状(2026-09-27 实测,以 `pool list` 实时为准)
+## 3. ducklake_pools 现状(2026-09-27 实测,以 `pool list` 实时为准)
+
+> 形态:`F:\A-data\ducklake_pools\`(2026-09-29 由 `pools.duckdb` 迁入 DuckLake:catalog.db + data\*.parquet;
+> 旧单体库已于 2026-09-29 删除,`ADATA_DB_MODE=legacy` 回落)。小表数据多内联在 catalog.db 里,别去扫 parquet 核对。
 
 34 个池 = **5 个规则池** + **29 个静态迁移池**。
 规则池:① `all_listed` 在市底池 5,841 只含退市、② `mainboard` 主板 3,425 只(区间继承

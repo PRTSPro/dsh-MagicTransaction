@@ -11,9 +11,10 @@
 
 ## 约定
 
-1. **只读生产库**：应用读 `ducklake`（业务层 lake，2026-09-28 起）与 `indicators.duckdb`（或其镜像）等，
-   挂载一律 `ATTACH ... READ_ONLY` / `read_only=True`，不写、不锁
-   （lake 原生 MVCC 读写可并发；独立 duckdb 文件的互斥语义见 AGENTS.md 硬约束 4）
+1. **只读生产库**：应用读 `ducklake`（业务层 lake）、`ducklake_ind`（指标 lake）等六个 DuckLake
+   （统一挂载层 `scripts\v2\lakedb.py`，2026-09-29 五库全部 lake 化），
+   一律以 `READ_ONLY` / 只读方式挂载，不写
+   （lake 原生 MVCC 读写可并发；只有 `ADATA_DB_MODE=legacy` 回落单体 `.duckdb` 才有互斥语义，见 AGENTS.md 硬约束 4）
 2. **用户数据与本目录分离**：应用运行产生的会话/训练记录放各自 `data\` 子目录（已 gitignore），不入库
 3. **技术栈例外说明**（2026-09-21 用户决策）：AGENTS 约定"Python 只做拉取/测试/临时"，
    交互式训练应用属新类别，采用 Python（CLI + 库）；**重计算仍走 DuckDB SQL**，

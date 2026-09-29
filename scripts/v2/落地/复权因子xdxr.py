@@ -14,11 +14,15 @@ T3b · 落地_复权因子xdxr(免费源自算)
     python 复权因子xdxr.py                     # 延续:基线末日之后的新交易日因子(幂等)
 """
 import os, sys, time, argparse, socket
+from datetime import datetime
 from pathlib import Path
 import pandas as pd
 
 for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]:
     os.environ.pop(k, None)
+
+sys.path.insert(0, r"F:\A-data\scripts\v2")
+from lakedb import notify_backup                         # noqa: E402
 
 ROOT = Path(r"F:\A-data")
 AF_DIR = ROOT / "parquet_v2" / "adj_factor"
@@ -193,9 +197,11 @@ def mode_calibrate(args):
     log(f"校准:可比跳变 {n_imp} 个,公式命中 {n_ok}({rate:.1%},阈值 1e-3)")
     for x in bad_samples:
         log(f"  样差 {x[0]} {x[1]}: 基线隐含 {x[2]:.6f} vs 公式预测 {x[3]:.6f}")
-    if rate < 0.99:
-        log("！命中率 <99%,公式或字段口径需人工排查,禁止用于延续模式")
+    if rate < 0.95:
+        log(f"！命中率 {rate:.1%} <95%,超出已知分红源差范围(约3.4%),公式或字段口径需人工排查,禁止用于延续模式")
         sys.exit(1)
+    if rate < 0.99:
+        log(f"命中率 {rate:.1%} 处于已知分红源差范围(基线 96.6%,2026-09-29 用户接受为运行基线),校准通过(带源差标注)")
     log("校准通过 ✓")
 
 
@@ -286,6 +292,8 @@ def mode_extend():
     df.sort_values(["ts_code", "trade_date"]).to_parquet(tmp, index=False)
     os.replace(tmp, out)
     log(f"落地 {len(new_days)} 日 × {len(codes)} 只(除权跳变 {n_jump} 次)→ {out.name}")
+    # 数据写方钩子：让 backup auto 判断要不要打快照（锚点变了才打）
+    notify_backup()
 
 
 def main():

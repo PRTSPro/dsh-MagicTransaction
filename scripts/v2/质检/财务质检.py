@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-⑫ 财务质检(financial.duckdb 全链路巡检)
+⑫ 财务质检(ducklake_fin 全链路巡检)
 ========================================
 检查项:T1 表齐全与行数水位 / T2 gpcw 期文件新鲜度 / T3 指标互验抽样
       (ind_calc vs tsh_* 冻结基线,跨源一致性) / T4 公告流新鲜度
@@ -10,7 +10,13 @@ import os, sys, json, time
 from datetime import datetime
 import duckdb
 
-FDB = r"F:\A-data\financial.duckdb"
+sys.path.insert(0, r"F:\A-data\scripts\v2")
+from lakedb import LAKES, lake_attach                    # noqa: E402
+
+# 2026-09-29 DuckLake 化：财务库 = ducklake_fin（catalog.db + parquet 数据）；
+# 旧 financial.duckdb 保留作回滚（ADATA_DB_MODE=legacy 可一键切回）
+FIN_DIR = LAKES["fin"].catalog.parent
+FDB = LAKES["fin"].legacy
 OUT = r"F:\A-data\_state\财务\质检.json"
 TODAY = time.strftime("%Y%m%d")
 
@@ -25,7 +31,8 @@ def check(name, ok, detail):
     print(f"  [{'✓' if ok else '✗'}] {name}: {detail}", flush=True)
 
 
-con = duckdb.connect(FDB, read_only=True)
+con = duckdb.connect()
+lake_attach(con, "fin", alias="fin2", ro=True, use=True)   # 只读；原代码用无前缀表名
 print(f"财务质检 {TODAY}", flush=True)
 
 # T1 表齐全与水位
