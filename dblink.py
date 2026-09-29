@@ -183,54 +183,6 @@ _BT = _lakedb().LAKES["bt"]
 BT_CATALOG = str(_BT.catalog).replace("\\", "/")
 BT_DATA = str(_BT.data).replace("\\", "/")
 BT_DB_ENV = "STRATEGY_KLINE_DB"
-def bt_spec(raw: str | None = None) -> tuple[str, str, str | None]:
-    """回测冻结 K 线库形态**运行时**解析 → (mode, target, data)；mode ∈ {"lake", "legacy"}。
-
-    - `raw`（策略侧 `bars="kline:<路径>"` 的路径部分）非空 → 按它解析；
-    - `raw` 为空/None → 读 `STRATEGY_KLINE_DB`：未设 → 权威 lake `ducklake_bt`
-      （`ADATA_DB_MODE=legacy` 时回落旧单体库）；
-    - 以 `.duckdb` 结尾 → 单体库文件（旧形态，只读挂载；回滚/对拍用，如 backtest_kline.duckdb）；
-    - 其它 → 视为 DuckLake 目录（目录内须有 `catalog.db` + `data\\`）。
-
-    环境变量每次调用读（不缓存），进程内后设也生效。
-    """
-    env = os.environ.get(BT_DB_ENV) if raw is None else raw
-    env = (env or "").strip()
-    if env:
-        if env.lower().endswith(".duckdb"):
-            return "legacy", os.fspath(env).replace("\\", "/"), None
-        p = os.fspath(env).replace("\\", "/").rstrip("/")
-        return "lake", f"{p}/catalog.db", f"{p}/data"
-    if _lakedb().db_mode() == "legacy":
-        return "legacy", BT_LEGACY, None
-    return "lake", BT_CATALOG, BT_DATA
-def attach_bt(con, alias: str = "kline", use: bool = False,
-              spec: tuple[str, str, str | None] | None = None) -> str:
-    """回测冻结 K 线库只读挂载（AS kline；下游 SQL 用 `kline.day_qfq` / `kline.<表>` 前缀）。
-
-    2026-09-29 起默认 DuckLake `ducklake_bt`（迁移前后同为前复权冻结数据，口径不变）；
-    形态见 bt_spec()（`STRATEGY_KLINE_DB=<旧 .duckdb>` 一行回滚）。已挂则跳过（幂等）。
-    spec 传已解析的三元组时优先于环境变量（策略侧显式 `kline:<路径>` 用）。
-    """
-    mode, target, data = spec if spec is not None else bt_spec()
-    if not _attached(con, alias):
-        if mode == "legacy":
-            if not os.path.exists(target):
-                raise BadArgs(f"冻结 K 线库单体文件不存在：{target}（{BT_DB_ENV} 指向的 .duckdb）")
-            con.execute(f"ATTACH {_q(target)} AS {alias} (READ_ONLY)")
-        else:
-            if not os.path.exists(target):
-                raise BadArgs(
-                    f"冻结 K 线库 DuckLake catalog 不存在：{target}"
-                    f"（{BT_DB_ENV} 若指目录，目录内须有 catalog.db + data\\；"
-                    f"回滚可设 {BT_DB_ENV}={BT_LEGACY} 走旧单体库）")
-            con.execute("LOAD ducklake")
-            con.execute("LOAD sqlite")
-            con.execute(f"ATTACH 'ducklake:sqlite:{target}' AS {alias} "
-                        f"(DATA_PATH {_q(data)}, READ_ONLY)")
-    if use:
-        con.execute(f"USE {alias}")
-    return alias
 
 
 def fin_point_alias_sql() -> str:
