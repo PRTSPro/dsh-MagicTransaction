@@ -167,12 +167,19 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     # 回测区间过滤（可选）：快照可向前多备预热余量（指标预热），下单窗口用 start/end 界定
     start, end = pl.get("start"), pl.get("end")
 
-    # ---- 数据源解析（2026-09-27）：bars="kline[:db]" → 冻结库现场装配并物化到 out_dir/inputs/；
+    # ---- 数据源解析（2026-09-27）：bars="kline[:<lake目录|旧库.duckdb>]" → 冻结库现场装配并
+    # 物化到 out_dir/inputs/（2026-09-29 起默认 DuckLake `ducklake_bt`；STRATEGY_KLINE_DB 可回落
+    # 旧 backtest_kline.duckdb，见 sources._db_path / dblink.bt_spec）；
+    # bars="lake"（2026-09-28 直连改造）→ 业务层现场前复权化装配 + fin_sql 衍生视图现算；
     # 否则沿用既有快照路径。bars_intraday="kline[:5min]" 推迟到决策产生后物化（白名单依赖决策日）。
-    from .sources import is_kline_spec, materialize_bars, materialize_intraday
+    from .sources import is_kline_spec, is_lake_spec, lake_ind_sql, materialize_bars, materialize_bars_lake, materialize_intraday
     bars_in = pl["bars"]
     bars_src_meta = None
-    if is_kline_spec(bars_in):
+    ind_sql = None
+    if is_lake_spec(bars_in):
+        bars, bars_src_meta = materialize_bars_lake(strat, out_dir, period=(start, end))
+        ind_sql = lake_ind_sql(strat)          # 衍生视图 SQL（ctx 现场建 ind）
+    elif is_kline_spec(bars_in):
         bars, bars_src_meta = materialize_bars(strat, str(bars_in), out_dir)
     else:
         bars = str(bars_in)
@@ -205,7 +212,7 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     # ---------- 单遍路径（无 manage：零回归） ----------
     if strat.manage is None:
         dec = str(out_dir / "decisions.parquet")
-        info = run_to_parquet(strat, bars, dec, ind=pl.get("ind"))
+        info = run_to_parquet(strat, bars, dec, ind=pl.get("ind"), ind_sql=ind_sql)
         if start or end:
             # 单遍路径决策裁剪（2026-09-25 补齐，对齐两遍 _clip 语义）：信号 SQL 仍可
             # 全量算（含预热状态演化），窗外决策不进引擎；冷启动语义由策略信号自己声明
@@ -242,7 +249,7 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     from .managed import bars_time_type, merge, run_manage, write_decisions
 
     entries = str(out_dir / "entries.parquet")
-    info = run_to_parquet(strat, bars, entries, ind=pl.get("ind"))
+    info = run_to_parquet(strat, bars, entries, ind=pl.get("ind"), ind_sql=ind_sql)
     entries_df = _clip(pd.read_parquet(entries))
     if is_kline_spec(intraday_in):           # 分钟快照：种子=buy 边沿 (码,日) 对（出场/重试/defer 由 41 日窗覆盖）
         bars_intraday, _m = materialize_intraday(

@@ -54,10 +54,18 @@ class StrategyContext:
         *,
         freq: str,
         requires: dict[str, Any] | None = None,
+        ind_sql: str | None = None,
     ):
+        """ind_sql（2026-09-28 直连改造）：衍生视图 SQL 原文（CREATE OR REPLACE VIEW ind AS …）。
+
+        与 ind（parquet/DataFrame）互斥；连接打开时现场建视图（lake 直连模式，零中转），
+        REQUIRES.fields 校验顺延到视图建好后（DESCRIBE ind）。"""
         self._requires = requires or {}
         self._freq = freq
         self._con: duckdb.DuckDBPyConnection | None = None
+        if ind is not None and ind_sql:
+            raise BadArgs("ind 与 ind_sql 互斥（快照层与直连层不可混用）")
+        self._ind_sql = ind_sql
 
         # bars：parquet 路径（惰性，零中转）或 DataFrame
         self._path: str | None = None
@@ -96,15 +104,18 @@ class StrategyContext:
             avail = set(self._parquet_columns(self._path))
         elif self._bars is not None:
             avail = set(self._bars.columns)
-        if self._ind_src is not None:
+        if self._ind_sql is not None:
+            pass  # 直连模式：REQUIRES 校验顺延到 _open_con（ind 视图建好后 DESCRIBE）
+        elif self._ind_src is not None:
             if isinstance(self._ind_src, str):
                 ind_cols = set(self._parquet_columns(self._ind_src))
             else:
                 ind_cols = set(self._ind_src.columns)
             avail = (avail or set()) | ind_cols
-        for fld in self._requires.get("fields") or ():
-            if avail is not None and fld not in avail:
-                raise BadArgs(f"REQUIRES.fields 声明的列不可用：{fld!r}")
+        if self._ind_sql is None:
+            for fld in self._requires.get("fields") or ():
+                if avail is not None and fld not in avail:
+                    raise BadArgs(f"REQUIRES.fields 声明的列不可用：{fld!r}")
 
     # ---------- 列校验（parquet 走 schema，不读数据） ----------
 
@@ -171,7 +182,19 @@ class StrategyContext:
                 f"CREATE VIEW bars AS SELECT * FROM read_parquet('{self._path.replace(chr(39), chr(39)*2)}')")
         else:
             con.register("bars", self._bars)
-        if isinstance(self._ind_src, str):
+        if self._ind_sql is not None:
+            # 直连模式（2026-09-28）：挂财务库 → 事件表别名视图 → 衍生视图 → 字段校验
+            from .dblink import attach_fin, check_point_freshness, fin_point_alias_sql
+            attach_fin(con)
+            check_point_freshness(con)
+            con.execute(fin_point_alias_sql())
+            con.execute(self._ind_sql)
+            ind_cols = {r[0] for r in con.execute("DESCRIBE ind").fetchall()}
+            missing = [f for f in self._requires.get("fields") or ()
+                       if f not in ind_cols]
+            if missing:
+                raise BadArgs(f"REQUIRES.fields 声明的列不在 ind 视图中：{missing}")
+        elif isinstance(self._ind_src, str):
             con.execute(
                 f"CREATE VIEW ind AS SELECT * FROM read_parquet('{self._ind_src.replace(chr(39), chr(39)*2)}')")
         elif isinstance(self._ind_src, pd.DataFrame):

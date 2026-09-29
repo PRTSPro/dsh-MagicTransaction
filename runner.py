@@ -127,11 +127,13 @@ def run_to_parquet(
     bars: "str | os.PathLike",
     out: "str | os.PathLike",
     ind: "pd.DataFrame | str | os.PathLike | None" = None,
+    ind_sql: str | None = None,
 ) -> dict:
     """全量链路（方案 §4：决策序列 = parquet）：信号 SQL + 边沿动作 + 输出，一条 DuckDB 语句完成。
 
     **零 pandas 中转** —— 全市场 30min 实测：pandas 链路 62s（信号 .df() 41.5s +
     base 17.6s），本链路预期回到原生窗口量级（~22s，count-only 参照 21.7s）。
+    ind_sql（2026-09-28 直连改造）：衍生视图 SQL 原文，与 ind 互斥（直连模式）。
 
     要求：strategy.signals 必须返回 ctx.sql_signal(...) 声明的 SQL（输出
     ts_code/time/signal 三列）。返回 {path, rows, seconds}。
@@ -139,7 +141,8 @@ def run_to_parquet(
     bars_path = os.fspath(bars)
     out_path = os.fspath(out)
     ctx = StrategyContext(
-        bars_path, ind, freq=str(strategy.config["freq"]), requires=strategy.requires
+        bars_path, ind, freq=str(strategy.config["freq"]),
+        requires=strategy.requires, ind_sql=ind_sql,
     )
     try:
         sig = strategy.signals(ctx)
@@ -161,6 +164,8 @@ def run_to_parquet(
     except duckdb.Error as e:
         raise BadArgs(f"信号 SQL 无法编译：{e}") from e
     qty_expr = "qty" if "qty" in cols else "NULL::BIGINT"
+    # 可选 prio 列（契约 v3，2026-09-29）：信号 SQL 输出 prio 即直通（深度选股排序键）
+    prio_expr = "prio" if "prio" in cols else "NULL::DOUBLE"
     full = f"""
     COPY (
       SELECT ts_code, time, signal,
@@ -168,7 +173,8 @@ def run_to_parquet(
                   WHEN signal = 0 AND prev = 1 THEN 'sell'
                   ELSE 'hold' END AS action,
              '' AS note,
-             {qty_expr} AS qty
+             {qty_expr} AS qty,
+             {prio_expr} AS prio
       FROM (
         SELECT *, lag(signal, 1) OVER (PARTITION BY ts_code ORDER BY time) AS prev
         FROM ({sig.sql}) s

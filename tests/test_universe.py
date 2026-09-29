@@ -2,7 +2,8 @@
 r"""universe 测试（方案 §5.7）：语法校验 / 解析与指纹 / loader 集成 / Rust 规则对拍。
 
 跑法：%PY% F:\A-data\apps\strategy\tests\test_universe.py
-pools.duckdb 缺席时相关用例打印 SKIP（语法用例不依赖库）。
+池库（2026-09-29 起 DuckLake：F:\A-data\ducklake_pools\catalog.db；ADATA_DB_MODE=legacy
+回落旧 pools.duckdb）缺席时相关用例打印 SKIP（语法用例不依赖库）。
 """
 from __future__ import annotations
 
@@ -10,14 +11,19 @@ import os
 import sys
 import tempfile
 
+import duckdb
+
 sys.path.insert(0, r"F:\A-data\apps")
 
 from strategy.errors import BadArgs  # noqa: E402
 from strategy.loader import loads  # noqa: E402
 from strategy.universe import (  # noqa: E402
-    POOLS_DB,
+    POOLS_CATALOG,
+    POOLS_LEGACY,
     _norm_code,
+    pool_attach_sql,
     pool_join_sql,
+    pools_db_path,
     resolve,
     validate_universe,
 )
@@ -79,11 +85,13 @@ def main() -> int:
     expect_bad("7位数字", lambda: _norm_code("1234567"), "非法代码")
     expect_bad("坏后缀", lambda: _norm_code("600000.XX"), "非法代码")
 
-    print("[3] resolve 真池（pools.duckdb）")
-    has_db = os.path.exists(POOLS_DB)
+    print("[3] resolve 真池（ducklake_pools）")
+    has_db = os.path.exists(pools_db_path())
     if not has_db:
-        print("  [SKIP] pools.duckdb 不存在（先 strategy pool init + 种子）")
+        print(f"  [SKIP] 池库不存在（{pools_db_path()}；先 strategy pool init + 种子/迁移）")
     else:
+        ok("lake 形态判据 = ducklake_pools\\catalog.db",
+           pools_db_path() == POOLS_CATALOG, pools_db_path())
         r1 = resolve(["pool:csi800_real"], "20090105", "20260923")
         ok("csi800 = 800 只", len(r1["codes"]) == 800, len(r1["codes"]))
         ok("csi800 pit=False（静态无时点）", r1["members"][0]["pit"] is False)
@@ -100,6 +108,21 @@ def main() -> int:
            0 < len(a15["codes"]) < len(anow["codes"]))
 
         expect_bad("池不存在", lambda: resolve(["pool:ghost"], "20200101", "20210101"), "池不存在")
+
+    print("[3b] legacy 回落对拍（ADATA_DB_MODE=legacy 走旧 pools.duckdb）")
+    if not (has_db and os.path.exists(POOLS_LEGACY)):
+        print(f"  [SKIP] 旧池库不存在：{POOLS_LEGACY}")
+    else:
+        ref = resolve(["pool:all_listed"], "20260101", "20260923")
+        os.environ["ADATA_DB_MODE"] = "legacy"
+        try:
+            leg = resolve(["pool:all_listed"], "20260101", "20260923")
+            judged = pools_db_path()
+        finally:
+            os.environ.pop("ADATA_DB_MODE", None)
+        ok("legacy 形态判据 = 旧 pools.duckdb", judged == POOLS_LEGACY, judged)
+        ok(f"legacy 对拍逐位一致（codes+指纹，n={len(leg['codes'])}）", leg == ref,
+           f"legacy n={len(leg['codes'])} vs lake n={len(ref['codes'])}")
 
     print("[4] resolve csv / 裸代码 / 混排并集")
     with tempfile.NamedTemporaryFile("w", suffix=".csv", delete=False, encoding="utf-8-sig") as f:
@@ -127,7 +150,25 @@ def main() -> int:
     j = pool_join_sql("csi800_real", "d", "trade_date")
     ok("JOIN 片段含区间条件",
        "pm.pool = 'csi800_real'" in j and "BETWEEN pm.valid_from" in j and "COALESCE(pm.valid_to" in j, j)
+    ok("默认别名 poolsdb（契约不变）", j.startswith("JOIN poolsdb.pool_members"), j)
+    ok("别名可换", pool_join_sql("x", "d", "t", alias="pdb").startswith("JOIN pdb.pool_members"))
     expect_bad("非法池名拒绝", lambda: pool_join_sql("a b", "d", "t"), "非法池名")
+    expect_bad("非法别名拒绝", lambda: pool_join_sql("x", "d", "t", alias="a b"), "非法别名")
+    expect_bad("挂载串非法别名拒绝", lambda: pool_attach_sql("a;DROP"), "非法别名")
+
+    print("[6b] pool_attach_sql 契约冒烟（挂载串 + JOIN 片段在另一连接真跑）")
+    if not has_db:
+        print(f"  [SKIP] 池库不存在：{pools_db_path()}")
+    else:
+        con = duckdb.connect()
+        try:
+            con.execute(pool_attach_sql("poolsdb"))
+            n = con.execute(
+                "SELECT count(*) FROM (SELECT DATE '2020-01-02' AS trade_date) b "
+                + pool_join_sql("csi800_real", "b", "trade_date")).fetchone()[0]
+            ok("挂载串可执行且 JOIN 片段命中（2020-01-02）", n > 0, n)
+        finally:
+            con.close()
 
     print(f"\n结果：PASS={PASS} FAIL={FAIL}")
     return 1 if FAIL else 0

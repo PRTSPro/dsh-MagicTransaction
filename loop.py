@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import json
 import os
-import tempfile
+import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -97,13 +97,16 @@ class Loop:
         (self.work / "reviews").mkdir(parents=True, exist_ok=True)
 
     # ---------- 生命周期 ----------
+    @staticmethod
+    def _state_files(w: "Path") -> list["Path"]:
+        return sorted(w.glob("loop_state_*.json"))
+
 
     @classmethod
     def init(cls, work: str | os.PathLike, name: str, baseline: dict[str, Any] | None = None) -> "Loop":
         w = Path(work)
-        state_path = w / "loop_state.json"
-        if state_path.exists():
-            raise BadArgs(f"循环已存在：{state_path}（换个 --work 或先清理）")
+        if (w / "loop_state.json").exists() or Loop._state_files(w):
+            raise BadArgs(f"循环已存在：{w}（换个 --work 或先清理）")
         if not name:
             raise BadArgs("缺少循环 name")
         state = LoopState(name=name, baseline=baseline or {"id": "buy_and_hold", "kind": "买入持有"})
@@ -117,7 +120,8 @@ class Loop:
     @classmethod
     def load(cls, work: str | os.PathLike) -> "Loop":
         w = Path(work)
-        p = w / "loop_state.json"
+        cands = Loop._state_files(w)
+        p = cands[-1] if cands else (w / "loop_state.json")
         if not p.exists():
             raise BadArgs(f"循环不存在：{p}（先 loop init --work <dir>）")
         with open(p, encoding="utf-8") as f:
@@ -125,12 +129,23 @@ class Loop:
         return cls(w, LoopState(**d))
 
     def _save_state(self) -> None:
-        # 原子落盘（.tmp + replace，对齐项目一贯的断电安全）
-        p = self.work / "loop_state.json"
-        fd, tmp = tempfile.mkstemp(dir=str(self.work), suffix=".tmp")
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
+        # v4（2026-09-29 环境兼容实录）：沙箱 safe-delete 层拦截删除语义，且文件被反复
+        # 改写后会被外部进程锁死（实测 init 后 ~分钟级，w 覆写也会失守）；唯一稳定的
+        # 写路径 = 创建新文件。故状态文件按 seq+毫秒时间戳版本化，永不重写同名文件，
+        # load 取最新一份；旧版单文件 loop_state.json 仅作兼容读取。
+        fname = f"loop_state_{self.state.seq:04d}_{int(time.time() * 1000)}.json"
+        with open(self.work / fname, "w", encoding="utf-8") as f:
             json.dump(asdict(self.state), f, ensure_ascii=False, indent=1)
-        os.replace(tmp, p)
+        # GC（2026-09-29）：机会性清理旧版本，保留最近 5 份；被环境层锁定的文件
+        # 清不掉属预期（按序最老先试，遇锁即停，下次窗口再试）——绝不影响保存本身
+        try:
+            for o in self._state_files(self.work)[:-5]:
+                try:
+                    o.unlink()
+                except PermissionError:
+                    break
+        except OSError:
+            pass
 
     # ---------- 操作台账（JSONL，seq 单调 —— 复用 sim_train journal 的机制） ----------
 

@@ -15,7 +15,9 @@
     trades.json             成交明细
     equity_curve.csv        权益曲线
     benchmark_curve.csv     基准曲线（date,equal_weight[,index_<代码>]：同池等权 buy&hold
-                            + 指数收盘归一（index.duckdb，缺省沪深300；价格指数不含分红），文件头注明）
+                            + 指数收盘归一（指数日线库 ducklake_idx，2026-09-29 由
+                            index.duckdb 迁入，旧库留作回滚；缺省沪深300；价格指数不含分红），
+                            文件头注明）
     performance.png         绩效曲线图（策略 vs 基准，区间首日归一；matplotlib 缺失则跳过）
     decisions_final.parquet 决策序列（复核核心；含 qty/frac/note）
     state/                  试跑/终跑状态三件套（manage 审计：trades/positions/equity）
@@ -40,7 +42,8 @@ __all__ = ["DEFAULT_ROOT", "build_run_dir_name", "parse_run_dir_name", "write_ru
            "list_runs", "ensure_root_readme"]
 
 DEFAULT_ROOT = r"F:\A-data\报告\回测"
-INDEX_DB = r"F:\A-data\index.duckdb"     # 指数日线库（2026-09-25 用户建：19 指数，腾讯源）
+INDEX_DB = r"F:\A-data\ducklake_idx"     # 指数日线库（2026-09-29 DuckLake 化：catalog.db + parquet 数据）
+# 旧单体库 F:\A-data\index.duckdb 保留作回滚（_index_curve 仍认 *.duckdb 路径形态）
 DEFAULT_INDEX = "000300.SH"              # 缺省指数基准：沪深300（库内无中证800/000906）
 _RUN_RE = re.compile(r"^(\d{8}_\d{6})_(\d{8})-(\d{8})_(full|rolling|signal)$")
 _LEGACY_RE = re.compile(r"^(\d{8}_\d{6})_(full|rolling|signal)$")
@@ -146,8 +149,21 @@ def _render_chart(eq: list, bc: list, out_path: Path, strategy: str,
     plt.close(fig)
 
 
+def _idx_lake_paths(index_db: str) -> tuple[str, str]:
+    """DuckLake 形态的指数库路径 → (catalog, data)：兼容库目录或其 catalog.db。"""
+    p = Path(index_db)
+    if p.name.lower() == "catalog.db":
+        return str(p), str(p.parent / "data")
+    return str(p / "catalog.db"), str(p / "data")
+
+
 def _index_curve(index_db: str, ts_code: str, start: str, end: str) -> list[tuple[str, float]]:
-    """指数归一收益曲线（首日收盘归一；index.duckdb 只读，缺库/缺指数/缺表 → []，不阻断）。
+    """指数归一收益曲线（首日收盘归一；缺库/缺指数/缺表 → []，不阻断）。
+
+    index_db 两种形态（2026-09-29 DuckLake 化；测试注入的临时 .duckdb 夹具仍走老路）：
+      - `*.duckdb` 路径 → 单体库直连（旧 index.duckdb，回滚形态）
+      - 其它 → DuckLake 只读挂载（`ducklake_idx` 目录路径或其 catalog.db 路径均可）
+    两种形态一律只读打开（硬约束 1）。
 
     ⚠️ 指数点位不含分红（价格指数），与等权基准的后复权口径略有差异——文件头注记。
     """
@@ -155,16 +171,28 @@ def _index_curve(index_db: str, ts_code: str, start: str, end: str) -> list[tupl
     if not (index_db and ts_code and os.path.exists(index_db)):
         return []
     start, end = _norm_iso(start), _norm_iso(end)
-    con = duckdb.connect(index_db, read_only=True)   # 硬约束 1：只读
+    path = os.fspath(index_db)
+    tbl, con = "idx_day", None
     try:
+        if path.lower().endswith(".duckdb"):
+            con = duckdb.connect(path, read_only=True)   # 硬约束 1：只读
+        else:
+            from .dblink import index_attach_sql
+            cat, dat = _idx_lake_paths(path)
+            if not os.path.exists(cat):
+                return []
+            con = duckdb.connect()
+            con.execute(index_attach_sql("idx", catalog=cat, data=dat))
+            tbl = "idx.idx_day"
         rows = con.execute(
-            "SELECT CAST(trade_date AS VARCHAR), close FROM idx_day "
+            f"SELECT CAST(trade_date AS VARCHAR), close FROM {tbl} "
             "WHERE ts_code = ? AND trade_date BETWEEN CAST(? AS DATE) AND CAST(? AS DATE) "
             "ORDER BY trade_date", [ts_code, start, end]).fetchall()
-    except duckdb.Error:                             # 表不存在等 → 视为无指数基准
+    except duckdb.Error:                             # 表不存在/挂载失败等 → 视为无指数基准
         return []
     finally:
-        con.close()
+        if con is not None:
+            con.close()
     if not rows:
         return []
     base = float(rows[0][1]) or 1.0

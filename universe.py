@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""股票池引用解析 —— CONFIG.universe 的语法、解析与指纹（方案 §5.7，2026-09-24）。
+r"""股票池引用解析 —— CONFIG.universe 的语法、解析与指纹（方案 §5.7，2026-09-24）。
 
 策略一行引用（loader 只做语法校验，解析发生在快照导出/回测前）：
 
-    CONFIG["universe"] = ["pool:csi800_real"]          # pools.duckdb（推荐）
-                            "csv:D:\\...\\csi800_real.csv"   # CHESHI 文件级互操作
+    CONFIG["universe"] = ["pool:csi800_real"]          # 股票池库（推荐）
+                            "csv:D:\...\csi800_real.csv"     # CHESHI 文件级互操作
                             "600519.SH"                      # 裸代码（常量）
 
 - **区间制统一语义**（与 `strategy pool` 同一 SQL）：
@@ -12,7 +12,14 @@
   静态池全区间常量成员（pit=0，asof 仅 provenance）；规则池真实区间（pit=1，时点正确）。
 - **指纹**（方案 §5.5 可复现）：每个来源给出 {source, pit, n, sha256(排序代码集)}，
   随快照 manifest 落盘 —— 回测报告能回答"当时池是什么"。
-- pools.duckdb **只读短连接**（打开→查→关，不驻留，规避硬约束 4 的读写互斥窗口）。
+- **池库 = DuckLake `F:\A-data\ducklake_pools\`**（2026-09-29 由单体 `pools.duckdb` 迁入）：
+  解析走 v2 共享层 `scripts\v2\lakedb.py` 的 `LAKES["pools"]`（元数据单一来源，勿另抄路径）——
+  内存库 → LOAD ducklake/sqlite → 只读 ATTACH → `USE pool`（无前缀表名，AGENTS.md 硬约束 1）；
+  连接打开→查→关，**不驻留**。
+  `ADATA_DB_MODE=legacy` 时由 lakedb 回落旧 `F:\A-data\pools.duckdb`（回滚/新旧对拍用，**勿删**）。
+- **只读、只查不写**：DuckLake 不支持 PRIMARY KEY/UNIQUE/CHECK/SEQUENCE，
+  `pools` / `pool_members`（pool,ts_code,valid_from）/ `pool_log.seq` 的唯一性由应用层
+  （Rust `strategy pool` CLI，已改造）保证；本模块没有任何池写逻辑。
 """
 from __future__ import annotations
 
@@ -25,7 +32,33 @@ import duckdb
 
 from .errors import BadArgs
 
-POOLS_DB = r"F:\A-data\pools.duckdb"
+
+# ---- 池库路径（元数据单一来源 = v2 共享层 lakedb；2026-09-29 DuckLake 化）----
+# 路径写两处必然有一处漏改，故只从 lakedb.LAKES["pools"] 取；顺带继承它的
+# ADATA_DB_MODE=legacy 回落开关（回滚一行）。_lakedb() 与 dblink 同构（不改 dblink）。
+def _lakedb():
+    """取 v2 共享层 lakedb（该目录不在包路径内，按需入 sys.path；import 有模块缓存）。"""
+    import sys
+    v2 = r"F:\A-data\scripts\v2"
+    if v2 not in sys.path:
+        sys.path.insert(0, v2)
+    import lakedb
+    return lakedb
+
+
+_POOLS = _lakedb().LAKES["pools"]
+POOLS_LAKE_DIR = str(_POOLS.catalog.parent).replace("\\", "/")   # F:/A-data/ducklake_pools
+POOLS_CATALOG = str(_POOLS.catalog).replace("\\", "/")           # …/ducklake_pools/catalog.db
+POOLS_DATA = str(_POOLS.data).replace("\\", "/")                 # …/ducklake_pools/data
+# 旧单体库 F:/A-data/pools.duckdb —— ADATA_DB_MODE=legacy 回落到它，保留作回滚，勿删
+POOLS_LEGACY = str(_POOLS.legacy).replace("\\", "/")
+POOLS_DB = POOLS_LEGACY   # 旧名兼容（注意：语义 = legacy 回落库，非在用库）
+
+
+def pools_db_path() -> str:
+    """当前形态下池库的存在性判据路径：lake → catalog.db；legacy → 旧 pools.duckdb。"""
+    return POOLS_LEGACY if _lakedb().db_mode() == "legacy" else POOLS_CATALOG
+
 
 # 语法（validate_universe 的唯一权威）
 _POOL_RE = re.compile(r"^pool:([A-Za-z0-9_\-]{1,64})$")
@@ -82,14 +115,24 @@ def _sha256_codes(codes: list[str]) -> str:
 
 
 def _resolve_pool(name: str, start: str, end: str) -> tuple[list[str], bool]:
-    """区间重叠解析（与 strategy pool resolve --from/--to 同一 SQL）→ (排序代码, pit)。"""
-    if not os.path.exists(POOLS_DB):
-        raise BadArgs(f"池库不存在，先 strategy pool init：{POOLS_DB}")
+    """区间重叠解析（与 strategy pool resolve --from/--to 同一 SQL）→ (排序代码, pit)。
+
+    2026-09-29 起池库 = DuckLake（内存库 + 只读挂 lake + `USE pool`，无前缀表名）；
+    只读查询，不驻留连接。ADATA_DB_MODE=legacy 时由 lakedb 回落旧 pools.duckdb。
+    """
+    mode = _lakedb().db_mode()
+    need = pools_db_path()
+    if not os.path.exists(need):
+        raise BadArgs(
+            f"池库不存在（{mode} 形态）：{need}"
+            f" —— lake 形态先迁移/strategy pool init；回滚可设 ADATA_DB_MODE=legacy"
+            f" 走旧库 {POOLS_LEGACY}")
+    con = duckdb.connect()
     try:
-        con = duckdb.connect(POOLS_DB, read_only=True)
-    except Exception as e:  # noqa: BLE001 —— 被占用/损坏都要转成语义错误
-        raise BadArgs(f"打开池库失败（被占用？）：{e}") from e
-    try:
+        try:
+            _lakedb().lake_attach(con, "pools", alias="pool", ro=True, use=True)
+        except Exception as e:  # noqa: BLE001 —— 扩展缺失/catalog 损坏都要转成语义错误
+            raise BadArgs(f"挂载池库失败（{mode} 形态）：{e}") from e
         row = con.execute(
             "SELECT kind, pit FROM pools WHERE name = ?", [name]
         ).fetchone()
@@ -183,16 +226,44 @@ def resolve(universe: object, start: str, end: str) -> dict:
     return {"codes": sorted(all_codes), "members": members, "period": [start, end]}
 
 
-def pool_join_sql(pool: str, bars_alias: str, date_col: str) -> str:
+def _check_alias(alias: str) -> str:
+    """别名要内插进 SQL，按标识符规则白名单校验（防拼串注入）。"""
+    if not isinstance(alias, str) or not re.match(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$", alias):
+        raise BadArgs(f"非法别名：{alias!r}（须标识符 [A-Za-z_][A-Za-z0-9_]*）")
+    return alias
+
+
+def pool_attach_sql(alias: str = "poolsdb") -> str:
+    """池库只读挂载 SQL 串（自带 LOAD ducklake/sqlite，可拼进多语句 SQL 串）。
+
+    与 `pool_join_sql` 配套：片段里的 `poolsdb.` 前缀由本函数挂出的别名提供。
+    形态随 lakedb：默认挂 `ducklake_pools`（DATA_PATH + READ_ONLY），
+    `ADATA_DB_MODE=legacy` 时回落旧 `pools.duckdb`（回滚一行）。
+    """
+    _check_alias(alias)
+    if _lakedb().db_mode() == "legacy":
+        return (f"LOAD ducklake;\nLOAD sqlite;\n"
+                f"ATTACH '{POOLS_LEGACY}' AS {alias} (READ_ONLY);")
+    return (f"LOAD ducklake;\nLOAD sqlite;\n"
+            f"ATTACH 'ducklake:sqlite:{POOLS_CATALOG}' AS {alias} "
+            f"(DATA_PATH '{POOLS_DATA}', READ_ONLY);")
+
+
+def pool_join_sql(pool: str, bars_alias: str, date_col: str,
+                  alias: str = "poolsdb") -> str:
     """导出 SQL 用的区间 JOIN 片段（时点正确；静态池等价于全表 IN）。
 
-    使用前先 `ATTACH '<POOLS_DB>' AS poolsdb (READ_ONLY)`，且 pool 名已过 validate
-    （[A-Za-z0-9_-]，可安全内插）。
+    契约不变：片段引用 `<alias>.pool_members`，执行方须先把池库只读挂到该别名
+    （2026-09-29 起池库是 DuckLake —— 挂载 SQL 取 `pool_attach_sql(alias)`；
+    ADATA_DB_MODE=legacy 时它回落旧 pools.duckdb，片段本身两种形态通用）。
+    pool 名已过 validate（[A-Za-z0-9_-]，可安全内插）；alias 走 _check_alias 白名单。
+    （当前仓内无生产调用方，仅 tests 调用 —— 保留既有契约不动。）
     """
     if not _POOL_RE.match(f"pool:{pool}"):
         raise BadArgs(f"非法池名：{pool!r}")
+    _check_alias(alias)
     b, d = bars_alias, date_col
     return (
-        f"JOIN poolsdb.pool_members pm ON pm.pool = '{pool}' "
+        f"JOIN {alias}.pool_members pm ON pm.pool = '{pool}' "
         f"AND {b}.{d} BETWEEN pm.valid_from AND COALESCE(pm.valid_to, {b}.{d})"
     )

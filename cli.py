@@ -26,6 +26,7 @@ strategy —— A-data 策略层 CLI（阶段 5：研发循环）
   python -m strategy loop status  --work <dir> [--json]
   python -m strategy loop resume  --work <dir> [--json]
   python -m strategy loop step    --work <dir> <step> [--payload JSON | --payload-file F]
+  python -m strategy loop iterate --work <dir>   # 审阅B 回应后开下一轮（round+1）
                                   [--ttl MIN] [--json]
   python -m strategy loop review  --work <dir> --action confirm|rewrite|reject [--note TEXT] [--json]
   python -m strategy loop journal --work <dir> [--since-seq N] [--json]
@@ -415,6 +416,12 @@ def _loop(args: list[str], cmd: str, as_json: bool) -> int:
         pl = payload()
         # —— backtest 步自动管线（payload 带 strategy+bars 时）——
         out = loop.step(step_name, pl, ttl_minutes=ttl)
+        _ok(cmd, out, as_json)
+        return 0
+
+    if act == "iterate":
+        # 2026-09-29 补缺：loop.iterate() 一直存在但 CLI 未接（round3 实战踩到）
+        out = loop.iterate()
         _ok(cmd, out, as_json)
         return 0
 

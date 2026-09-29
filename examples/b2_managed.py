@@ -41,7 +41,7 @@ v1 迁移（b2_foundation.py）只搬了入场 + 15 根到期（无状态部分�
 CONFIG = {
     "name": "b2_managed",
     "freq": "day",
-    "universe": ["pool:csi800_real"],   # §5.7 一行真实引用（pools.duckdb）
+    "universe": ["pool:csi800_real"],   # §5.7 一行真实引用（股票池库 = F:\A-data\ducklake_pools\，2026-09-29 DuckLake 化）
     "period": ["20090105", "20260924"],
     "params": {
         # ---- 入场旋钮（继承 v1 / 原版 config，含寻优结果）----

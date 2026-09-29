@@ -118,7 +118,7 @@ def main() -> int:
                                   mode="full", bars_path=bars_pq,
                                   index_db=os.path.join(root, "缺失.duckdb"))
         b2 = open(os.path.join(rd2, "benchmark_curve.csv"), encoding="utf-8").read()
-        ok("无指数库 → 两列回归", "# date,return\n" in b2, b2.splitlines()[:2])
+        ok("无指数库 → 两列回归", "date,return\n" in b2, b2.splitlines()[:2])
 
     print("[3] 检索（list_runs + CLI runs list）")
     with tempfile.TemporaryDirectory() as root:

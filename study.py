@@ -14,7 +14,8 @@ r"""研究统计（strategy study）—— 策略研发的高频统计固化（2
   - 事件生效日 = 衍生层 time（导出时已按公告日次一交易日 PIT 对齐）
   - 买入价 = T+1 开盘（精确 join，无开盘价 = 不可执行，事件剔除）；
     T+N 收盘 = ASOF（停牌顺延 ffill）；窗口 = 全局交易日历 21/63/… 天
-  - 超额 = 个股收益 − 同窗口指数（open→close 同口径）；指数读 index.duckdb
+  - 超额 = 个股收益 − 同窗口指数（open→close 同口径）；指数读 ducklake_idx
+    （2026-09-29 由单体 index.duckdb 迁入；旧库保留作回滚，挂载语句走 dblink 正本）
   - 全链路 8 位日期串（字节序陷阱见 已知陷阱.md）
 """
 from __future__ import annotations
@@ -27,9 +28,8 @@ from typing import Any
 import duckdb
 import pandas as pd
 
+from .dblink import index_attach_sql
 from .errors import BadArgs
-
-INDEX_DUCKDB = r"F:\A-data\index.duckdb"
 
 
 def _windows_arg(windows: str) -> list[int]:
@@ -58,7 +58,7 @@ def study_events(*, bars: str, ind: str, start: str, end: str,
     con = duckdb.connect()
     b, i = os.fspath(bars).replace("\\", "/"), os.fspath(ind).replace("\\", "/")
     con.execute(f"""
-    ATTACH '{INDEX_DUCKDB}' AS idx (READ_ONLY);
+    {index_attach_sql('idx')}
     CREATE VIEW px  AS SELECT ts_code, d8, open, close FROM read_parquet('{b}');
     CREATE VIEW cal AS SELECT d8, row_number() OVER (ORDER BY d8) - 1 AS ix
       FROM (SELECT DISTINCT d8 FROM read_parquet('{b}'));
