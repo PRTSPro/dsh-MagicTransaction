@@ -1,21 +1,25 @@
 # -*- coding: utf-8 -*-
-"""策略数据源 —— kline 模式：直连回测冻结库（DuckLake `ducklake_bt`），替代按实验打快照。
+"""策略数据源 —— 数据源全线切业务层（bars / bars_intraday 都是）。
 
-设计（2026-09-27，用户定：放弃快照机制，冻结库直接用于回测；2026-09-29 冻结库迁 DuckLake）：
-- `bars="kline"`（默认 `ducklake_bt`；或 "kline:<lake目录>" / "kline:<旧库.duckdb>"）：
-  按策略 **REQUIRES.fields** 现场装配宽表 →
-  物化到 `<out_dir>/inputs/bars.<freq>.parquet` 供 Rust 引擎消费（引擎仍吃 parquet 文件，
-  本模块把它变成自动化内部环节，不再有 bespoke 导出脚本）。
-- `bars_intraday="kline"`（或 "kline:5min"）：从**决策日**出发自动生成 41 交易日窗口的
-  5min 成交快照（沿用 B2 分钟化的窗口化配方），物化到 `<out_dir>/inputs/`。
-
-装配口径（与既有快照链路逐位对拍过，2026-09-27）：
-- 基础列 ← 冻结库 `day_qfq`/`min5_qfq`/…（**已是前复权**，无需再缩放 —— kfq 环节整体消失）；
+装配口径（2026-09-29 双视图定稿，`bars="lake"` = `"lake2"` 等价别名）：
+- **日线** `bars="lake"` ← `biz.day_adj` × `biz.raw_adj_factor`：`open/high/low/close` = **后复权**
+  （信号/指标，历史不变可复现）、`raw_*` = **原始价**（撮合/涨跌停/手数/资金）、`adj_factor`
+  —— 事后前复权（f_end 缩放）环节整体消失，见 materialize_bars_lake；
+- **分钟** `bars_intraday="lake[:5min|:15min|:30min]"` ← `biz.minute_5_adj` 等 × `biz.raw_adj_factor`：
+  同一双视图口径，从**决策日**出发自动生成 41 交易日窗口的成交快照（沿用 B2 分钟化配方，
+  窗口逻辑不变），见 materialize_intraday；
+- **`bars="kline"` / `bars_intraday="kline:…"` 已退役并 fail fast**（bad_args）——
+  冻结库 `ducklake_bt` 退役中；`is_kline_spec` 判定函数保留，`materialize_bars` /
+  冻结库相关实现（`_db_path` / `_materialize_bars_kline` / `_legacy_qfq_bars` / `KLINE_TABLES`）
+已于 2026-09-29 统一清理，仅保留判定函数与 fail-fast 文案。
+  按策略 **REQUIRES.fields** 现场装配宽表 → 物化到 `<out_dir>/inputs/bars.<freq>.parquet`
+  供 Rust 引擎消费（引擎仍吃 parquet 文件，本模块把它变成自动化内部环节，不再有 bespoke
+  导出脚本）——这条通路现在只服务业务层源。
 - 派生列：ma5/10/20/30、pct_chg 按 REQUIRES 需求现场窗口计算（与 B2 导出脚本同配方）；
-- 指标列（kdj_j/atr_14/…）：LEFT JOIN 指标库 `ind_day`（2026-09-29 起 = DuckLake
-  `ducklake_ind`，别名 `ind`；形态与回落见 INDICATORS_DB / dblink.attach_ind）；
-  **价格量纲指标**（PRICE_SCALE_IND_COLS）须 ÷f_end（冻结库 qfq_factor）与价格同尺度
-  —— kdj/macd/rsi 无量纲不缩放（2026-09-25 B2 实锤：atr 缩放口径错一方，止损线两侧错位）。
+- 指标列（kdj_j/atr_14/…）：LEFT JOIN 指标库 `ind_day`（DuckLake `ducklake_ind`，别名 `ind`；
+  形态与回落见 INDICATORS_DB / dblink.attach_ind）；**价格量纲指标**（PRICE_SCALE_IND_COLS）
+  须与价格同尺度 —— kdj/macd/rsi 无量纲不缩放（2026-09-25 B2 实锤：atr 缩放口径错一方，
+  止损线两侧错位）。
 """
 from __future__ import annotations
 
@@ -37,12 +41,6 @@ from .errors import BadArgs
 #   目录 → 该 DuckLake 目录;未设 → 权威 lake(ADATA_DB_MODE=legacy 回落旧单体库)。
 # 本常量 = import 时的"有效默认目标"（自省/兼容引用用）；真正解析以 dblink.bt_spec() 为准
 # （每次调用读环境变量，进程内后设也生效）。
-KLINE_DB = os.environ.get("STRATEGY_KLINE_DB") or dblink.BT_LAKE_DIR
-# 2026-09-29 指标库消费切 lake:默认连 ducklake_ind(别名 ind;DuckLake 原生 MVCC,
-# 读者不再阻塞 build-ind → ⑨b 只读镜像 F:\A-data\mirror\indicators.duckdb 退役)。
-# STRATEGY_IND_DB 覆盖形态(运行时解析,见 dblink.ind_spec/attach_ind):
-#   F:\A-data\indicators.duckdb 等 *.duckdb → 旧单体库只读连接(回滚/对拍);
-#   目录 → 该 DuckLake 目录;未设 → 权威 lake(ADATA_DB_MODE=legacy 回落旧单体库)。
 INDICATORS_DB = os.environ.get("STRATEGY_IND_DB") or None
 
 # ---- lake 直连源（2026-09-28 直连改造：快照退役，bars/ind 现场从大库装配） ----
@@ -51,24 +49,42 @@ INDICATORS_DB = os.environ.get("STRATEGY_IND_DB") or None
 # ind：由策略 CONFIG["fin_sql"] 指定的衍生视图 SQL 现算（fin_ttm_ev/fin_share_ev 事件表
 #   来自口径正本 fin_point_views.sql 的物化，新鲜度由 dblink.check_point_freshness 守门）。
 
-KLINE_TABLES = {
-    "day": "day_qfq", "5min": "min5_qfq", "15min": "min15_qfq",
-    "30min": "min30_qfq", "60min": "min60_qfq",
+INTRADAY_LAKE_TABLES = {
+    "5min": "minute_5_adj", "15min": "minute_15_adj", "30min": "minute_30_adj",
 }
 BASE_COLS = ("ts_code", "time", "open", "high", "low", "close", "vol", "amount")
 DERIVED_WINDOWS = {"ma5": 5, "ma10": 10, "ma20": 20, "ma30": 30}  # 收盘均线（与 B2 导出同配方）
 """价格量纲指标列：必须 ÷f_end 与冻结库前复权价同尺度（其余 kdj/macd/rsi 无量纲）"""
 PRICE_SCALE_IND_COLS = {"atr_14"}
 
+# kline 源退役文案（2026-09-29 起 fail fast；冻结库 ducklake_bt 退役中）
+KLINE_RETIRED_MSG = ('bars="kline" 已退役（冻结库 ducklake_bt 退役中）：'
+                     '请改用 bars="lake"（双视图现场装配）')
+INTRADAY_KLINE_RETIRED_MSG = ('bars_intraday="kline…" 已退役（冻结库 ducklake_bt 退役中）：'
+                              '请改用 bars_intraday="lake[:5min|:15min|:30min]"'
+                              '（业务层 biz.minute_*_adj 双视图现场装配）')
+
 
 def is_kline_spec(x: Any) -> bool:
+    """kline（冻结库）源判定 —— 判定保留，入口已 fail fast（退役中）。"""
     return isinstance(x, str) and (x == "kline" or x.startswith("kline:"))
 
 
 def is_lake_spec(x: Any) -> bool:
-    return isinstance(x, str) and x == "lake"
+    """业务层日线源判定（`"lake"` 与历史别名 `"lake2"` 语义相同）。"""
+    return isinstance(x, str) and x.strip().lower() in ("lake", "lake2")
 
 
+def is_intraday_lake_spec(x: Any) -> bool:
+    """业务层分钟源判定：`"lake"`（缺省 5min）或 `"lake:<5min|15min|30min>"`。
+
+    与日线 `bars="lake"` 同名同源（业务层），只是粒度后缀区分；真正的粒度校验在
+    materialize_intraday 内（非法粒度报 bad_args，与既有 kline 粒度校验同款）。
+    """
+    if not isinstance(x, str):
+        return False
+    s = x.strip().lower()
+    return s == "lake" or s.startswith("lake:")
 def _db_path(spec: str) -> tuple[str, str, str | None]:
     """kline 源目标解析（**形态感知**）→ (mode, target, data)；mode ∈ {"lake", "legacy"}。
 
@@ -125,7 +141,17 @@ def _q(s: str) -> str:
 
 def materialize_bars(strat, spec: str, out_dir: Path, *, period: tuple[str | None, str | None] | None = None
                      ) -> tuple[str, dict]:
-    """按策略装配宽表 bars 并物化 parquet。返回 (path, meta)。
+    """【已退役入口】kline 日线装配 —— 立即 bad_args，指向业务层 `bars="lake"`。
+
+    2026-09-29：分钟侧切业务层后，冻结库 `ducklake_bt` 的**最后一个消费方也走了**，
+    本入口按用户指示改为 fail fast（不再静默回退旧库）。函数体与 `_db_path` / `_legacy_qfq_bars`
+    等冻结库实现**暂留**，由后续退役步骤统一删除（本步只封入口）。
+    """
+    raise BadArgs(KLINE_RETIRED_MSG)
+def _materialize_bars_kline(strat, spec: str, out_dir: Path, *,
+                            period: tuple[str | None, str | None] | None = None
+                            ) -> tuple[str, dict]:
+    """【冻结库实现·已封入口】按策略装配宽表 bars 并物化 parquet。返回 (path, meta)。
 
     codes = universe.resolve(CONFIG.universe, CONFIG.period) —— 与既有快照链路同口径
     （区间重叠并集；period 用策略 CONFIG.period，含预热余量，2026-09-27 对拍锁定）。
@@ -220,25 +246,43 @@ def materialize_bars(strat, spec: str, out_dir: Path, *, period: tuple[str | Non
 
 def materialize_intraday(seeds, spec: str, out_dir: Path, *,
                          win_days: int = 41) -> tuple[str, dict]:
-    """从**决策边沿的 (代码, 日) 对**生成分钟成交快照（冻结库 min5/…）。
+    """从**决策边沿的 (代码, 日) 对**生成分钟成交快照（**业务层** biz.minute_*_adj 双视图）。
 
     seeds：DataFrame(ts_code, time) 或 (ts_code, time) 列表 —— manage 模式传 buy 边沿行；
     单遍模式传全部决策行。窗口 = 每个 (代码, 决策日) + 后续 win_days 个交易日
-    （15 到期 + 15 重试 + 3 defer + 8 缓冲，与 B2 分钟化 m1b 同配方）。
-    ⚠ 必须带 ts_code 维度：只按"日"过滤会把全市场股票装进来（2026-09-27 実锤：
+    （15 到期 + 15 重试 + 3 defer + 8 缓冲，与 B2 分钟化 m1b 同配方）—— **窗口逻辑未改**。
+    ⚠ 必须带 ts_code 维度：只按"日"过滤会把全市场股票装进来（2026-09-27 实锤：
     4.6GB/1.68 亿行 vs 正确 274MB/919 万行，引擎每组轮全读 → 单次回测十几分钟）。
-    冻结库分钟表**已是前复权**，不再有 k 反推环节。
+
+    数据源（2026-09-29 切业务层，冻结库 ducklake_bt 消费方清零）：
+    - 粒度 `spec = "lake"`（缺省 5min）或 `"lake:<5min|15min|30min>"` → `biz.minute_<N>_adj`；
+    - `"kline…"` → **fail fast**（bad_args，指向 `bars_intraday="lake:…"`）；其它 → bad_args；
+      **显式 parquet 路径透传不走本函数**（pipeline 直接当既有快照用，见 pipeline 分流）。
+    - 日历窗口仍按 `biz.day_adj` 交易日历推（业务层同源，与日线 bars 天然对齐）。
+
+    输出（**双视图**，口径同日线 materialize_bars_lake；列对齐既有 bars_intraday 契约）：
+      `ts_code/time/open/high/low/close/vol/amount`（基础列；`time` 仍 TIMESTAMP —— 与
+      decisions 的 time 类型一致，`input.rs` 的 time_ty 校验要求）
+      + `raw_open/raw_high/raw_low/raw_close`（原始价 = 后复权 ÷ 当日因子，撮合/涨跌停用）
+      + `close_raw` 别名（fin_sql 衍生视图按此名取原始价）+ `adj_factor` + `d8`。
+    —— 日线与分钟**两侧都有 raw_* 四列**，引擎的双快照口径守门（一侧有一侧没有 → bad_args）不再触发。
     """
     import pandas as pd
 
-    db_mode, db, db_data = _db_path(spec)
-    if spec == "kline":
-        table = "min5_qfq"
+    s_spec = str(spec).strip().lower()
+    if is_kline_spec(s_spec):
+        raise BadArgs(INTRADAY_KLINE_RETIRED_MSG)
+    if s_spec == "lake":
+        gran = "5min"                     # 与既有 `bars_intraday="kline"` 缺省 5min 的语义一致
+    elif s_spec.startswith("lake:"):
+        gran = s_spec.split(":", 1)[1].strip()
     else:
-        gran = spec.split(":", 1)[1]
-        if gran not in KLINE_TABLES or gran == "day":
-            raise BadArgs(f"intraday kline 源须为 5min/15min/30min/60min，得到 {gran!r}")
-        table = KLINE_TABLES[gran]
+        raise BadArgs(f'bars_intraday 源不支持 {spec!r}：'
+                      f'可用 "lake"（缺省 5min）/ "lake:5min|15min|30min"，或显式 parquet 快照路径')
+    if gran not in INTRADAY_LAKE_TABLES:
+        raise BadArgs(f"intraday lake 源须为 {'/'.join(INTRADAY_LAKE_TABLES)}，得到 {gran!r}"
+                      f"（业务层无 60min 物化表；60min/周K 为视图形态）")
+    table = INTRADAY_LAKE_TABLES[gran]
 
     if isinstance(seeds, pd.DataFrame):
         s = seeds[["ts_code", "time"]].copy()
@@ -254,7 +298,7 @@ def materialize_intraday(seeds, spec: str, out_dir: Path, *,
     from datetime import datetime, timedelta
     d_first = s["d8"].min()
     # 41 交易日窗 ≤ 约 62 自然日，取 92 天上界：预过滤让分钟表走 zonemap 裁剪，
-    # 避免在 5.3 亿行全表上做 CAST 连接（2026-09-27 内存事件修复）
+    # 避免在 7 亿行全表上做 CAST 连接（2026-09-27 内存事件修复；业务层 5min 表同为亿级）
     d_ub = (datetime.strptime(s["d8"].max(), "%Y%m%d") + timedelta(days=92)).strftime("%Y%m%d")
     d_first_s = f"{d_first[:4]}-{d_first[4:6]}-{d_first[6:8]}"
     d_ub_s = f"{d_ub[:4]}-{d_ub[4:6]}-{d_ub[6:8]}"
@@ -269,11 +313,11 @@ def materialize_intraday(seeds, spec: str, out_dir: Path, *,
     con.execute(f"SET temp_directory='{tmp}'")
     try:
         con.register("seeds_df", s)
-        dblink.attach_bt(con, spec=(db_mode, db, db_data))   # 只读；别名仍是 kline（下游 SQL 用 kline.<表>）
+        dblink.attach_biz(con)                              # 只读；业务层（biz 前缀）
         codes_lit = ",".join(_q(c) for c in sorted(s["ts_code"].unique()))
         con.execute(f"""
         COPY (
-          WITH daycal AS (SELECT DISTINCT time AS d FROM kline.day_qfq WHERE time <= DATE '{d_ub_s}'),
+          WITH daycal AS (SELECT DISTINCT trade_date AS d FROM biz.day_adj WHERE trade_date <= DATE '{d_ub_s}'),
                cal AS (SELECT d, row_number() OVER (ORDER BY d) - 1 AS idx FROM daycal),
                seed0 AS (SELECT DISTINCT p.ts_code, c.idx AS idx0
                          FROM seeds_df p
@@ -281,20 +325,47 @@ def materialize_intraday(seeds, spec: str, out_dir: Path, *,
                win AS (SELECT w.ts_code, c2.d AS d1
                        FROM seed0 w JOIN cal c1 ON c1.idx = w.idx0
                        JOIN cal c2 ON c2.idx BETWEEN w.idx0 AND w.idx0 + {int(win_days) - 1})
-          SELECT m.ts_code, m.time, m.open, m.high, m.low, m.close, m.vol, m.amount
-          FROM kline.{table} m
-          SEMI JOIN win ON win.ts_code = m.ts_code AND win.d1 = CAST(m.time AS DATE)
-          WHERE m.time >= TIMESTAMP '{d_first_s}' AND m.time < TIMESTAMP '{d_ub_s} 23:59:59'
+          SELECT m.ts_code, m.trade_time AS time,
+                 m.open AS open, m.high AS high, m.low AS low, m.close AS close,
+                 m.open  / f.adj_factor AS raw_open,
+                 m.high  / f.adj_factor AS raw_high,
+                 m.low   / f.adj_factor AS raw_low,
+                 m.close / f.adj_factor AS raw_close,
+                 m.close / f.adj_factor AS close_raw,   -- 别名：fin_sql 衍生视图按此名取原始价
+                 f.adj_factor AS adj_factor,
+                 m.vol, m.amount,
+                 strftime(CAST(m.trade_time AS DATE), '%Y%m%d') AS d8
+          FROM biz.{table} m
+          SEMI JOIN win ON win.ts_code = m.ts_code AND win.d1 = CAST(m.trade_time AS DATE)
+          JOIN biz.raw_adj_factor f
+            ON f.ts_code = m.ts_code
+           AND f.trade_date = strftime(CAST(m.trade_time AS DATE), '%Y%m%d')
+          WHERE m.trade_time >= TIMESTAMP '{d_first_s} 00:00:00'
+            AND m.trade_time <  TIMESTAMP '{d_ub_s} 23:59:59'
             AND m.ts_code IN ({codes_lit})
-          ORDER BY m.ts_code, m.time
+          ORDER BY m.ts_code, m.trade_time
         ) TO {_q(out)} (FORMAT PARQUET)
         """)
-        n, nc = con.execute(f"SELECT count(*), count(DISTINCT ts_code) FROM read_parquet({_q(out)})").fetchone()
+        n, nc, n_nofactor = con.execute(
+            f"SELECT count(*), count(DISTINCT ts_code), count(*) FILTER (WHERE adj_factor IS NULL) "
+            f"FROM read_parquet({_q(out)})").fetchone()
     finally:
         con.close()
+    if not n:
+        raise BadArgs(f"分钟装配为空：{len(s)} 个 (码,决策日) 种子 × 41 日窗 [gran={gran}]"
+                      f"（检查 biz.{table} 覆盖与决策日）")
+    # 因子 JOIN 未命中 → raw_* 为 NULL → 引擎 exec_* 会静默回退复权价（混价失真难发现）；
+    # 宁可显性拒绝（与「混价失真宁可拒绝」的既有原则一致）
+    if n_nofactor:
+        raise BadArgs(f"分钟装配因子缺失：{int(n_nofactor)}/{int(n)} 行无 biz.raw_adj_factor 当日因子"
+                      f"（原始价无法还原；请检查因子覆盖，勿以复权价冒充原始价）")
 
-    meta = {"source": "kline", "db": db, "db_mode": db_mode, "table": table, "win_days": win_days,
-            "seed_pairs": int(len(s)), "rows": int(n), "rows_codes": int(nc),
+    meta = {"source": "lake", "db": "biz", "db_mode": "lake", "table": table, "gran": gran,
+            "win_days": win_days, "seed_pairs": int(len(s)), "rows": int(n), "rows_codes": int(nc),
+            "price_views": {
+                "signal": "open/high/low/close = 后复权（历史不变，可复现）",
+                "execution": "raw_open/raw_high/raw_low/raw_close = 原始价（撮合/涨跌停/手数/资金）",
+            },
             "path": out, "sha256": _sha256(out)}
     (dest / f"{Path(out).stem}.source.json").write_text(
         json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -312,14 +383,121 @@ def lake_ind_sql(strat) -> str:
     """策略 CONFIG["fin_sql"] 指定的衍生视图 SQL 原文（含 CREATE OR REPLACE VIEW ind）。"""
     name = str((strat.config or {}).get("fin_sql") or "")
     if not name:
-        raise BadArgs('bars="lake" 要求策略 CONFIG 声明 fin_sql（衍生视图 SQL 文件名）')
+        raise BadArgs('bars="lake"/"lake2" 要求策略 CONFIG 声明 fin_sql（衍生视图 SQL 文件名）')
     path = _FIN_SQL_DIR / name
     if not path.exists():
         raise BadArgs(f"fin_sql 不存在：{path}")
     return path.read_text(encoding="utf-8")
 
 
+
+# ---------------------------------------------------------------- lake2：双视图（信号/撮合分离）
+
+def is_lake_dual_spec(spec) -> bool:
+    """bars="lake2"：双视图装配（后复权做信号 + 原始价做撮合）。
+
+    为什么单独一条路径（2026-09-29）：现有 `lake` 是**事后前复权**
+    （÷装配区间末因子 f_end）—— 锚点非 PIT、绝对量路径失真、不可复现。
+    行业做法（qlib 存后复权 + `$factor` 还原原始价；zipline 原始价与公司行为分开存）
+    是"信号用后复权、撮合用原始价"。本函数先并行产出双视图，验证后再切默认。
+    """
+    return isinstance(spec, str) and spec.strip().lower() == "lake2"
+
+
 def materialize_bars_lake(strat, out_dir: Path, *,
+                               period: tuple[str | None, str | None] | None = None
+                               ) -> tuple[str, dict]:
+    """bars="lake2"：业务层现场装配**双视图**日线宽表并物化 parquet。
+
+    输出列（2026-09-29 新口径）：
+      - `open/high/low/close`        = **后复权**（信号/指标用；历史不变 → 可复现）
+      - `raw_open/raw_high/raw_low/raw_close` = **原始价**（撮合/涨跌停/手数/资金用）
+      - `adj_factor`                 = 当日累计复权因子（原始价 = 后复权 ÷ 它）
+      - `vol` / `amount`             = 原始口径（不缩放）
+    与 `materialize_bars_lake` 的差别：**不再做 f_end 缩放**（前复权环节整体消失），
+    并把原始价补齐到 OHLC 四列（旧路径只有 close_raw）。
+    """
+    from . import dblink
+    from .universe import resolve as _resolve
+
+    freq = str(strat.config.get("freq", "day"))
+    if freq != "day":
+        raise BadArgs(f'bars="lake2" 当前仅支持 freq="day"，得到 {freq!r}')
+
+    spec_u = strat.config.get("universe") or []
+    p = list(strat.config.get("period") or [])
+    if strat.config.get("bars_start"):
+        p0 = str(strat.config["bars_start"])
+    elif period and period[0]:
+        p0 = str(period[0])
+    else:
+        p0 = str(p[0]) if p else "20220101"
+    p1 = str(period[1]) if period and period[1] else (str(p[1]) if len(p) > 1 else "20991231")
+    for v, nm in ((p0, "start"), (p1, "end")):
+        if not (len(v) == 8 and v.isdigit()):
+            raise BadArgs(f"period.{nm} 须为 8 位日期，得到 {v!r}")
+    codes = _resolve(spec_u, p0, p1)["codes"]
+    if not codes:
+        raise BadArgs(f"池解析为空：{spec_u}（检查池名与区间）")
+
+    d0, d1 = f"{p0[:4]}-{p0[4:6]}-{p0[6:]}", f"{p1[:4]}-{p1[4:6]}-{p1[6:]}"
+    codes_lit = ",".join(_q(c) for c in codes)
+
+    dest = Path(out_dir) / "inputs"
+    dest.mkdir(parents=True, exist_ok=True)
+    tmp = dest / "tmp"
+    tmp.mkdir(exist_ok=True)
+    out = str(dest / f"bars.{freq}.parquet")
+
+    con = duckdb.connect(":memory:")
+    con.execute("SET threads=4; SET memory_limit='4GB'")
+    con.execute(f"SET temp_directory='{tmp}'")
+    try:
+        dblink.attach_biz(con)
+        con.execute(f"""
+        COPY (
+          SELECT ts_code, time, strftime(time, '%Y%m%d') AS d8,
+                 open, high, low, close,
+                 raw_open, raw_high, raw_low, raw_close,
+                 raw_close AS close_raw,      -- 别名：fin_sql 衍生视图按此名取原始价算市值
+                 adj_factor, vol, amount
+          FROM (
+            SELECT d.ts_code, d.trade_date AS time,
+                   d.open AS open, d.high AS high, d.low AS low, d.close AS close,
+                   d.open  / f.adj_factor AS raw_open,
+                   d.high  / f.adj_factor AS raw_high,
+                   d.low   / f.adj_factor AS raw_low,
+                   d.close / f.adj_factor AS raw_close,
+                   f.adj_factor AS adj_factor,
+                   d.vol, d.amount
+            FROM biz.day_adj d
+            JOIN biz.raw_adj_factor f
+              ON f.ts_code = d.ts_code AND f.trade_date = strftime(d.trade_date, '%Y%m%d')
+            WHERE d.ts_code IN ({codes_lit}) AND d.trade_date BETWEEN DATE '{d0}' AND DATE '{d1}'
+          )
+          ORDER BY ts_code, time
+        ) TO {_q(out)} (FORMAT PARQUET)
+        """)
+        n, nc, max_d = con.execute(
+            f"SELECT count(*), count(DISTINCT ts_code), max(d8) FROM read_parquet({_q(out)})"
+        ).fetchone()
+    finally:
+        con.close()
+
+    meta = {
+        "source": "lake2",
+        "rows": int(n), "codes": int(nc),
+        "data_version": str(max_d),
+        "price_views": {
+            "signal": "open/high/low/close = 后复权（历史不变，可复现）",
+            "execution": "raw_open/raw_high/raw_low/raw_close = 原始价（撮合/涨跌停/手数/资金）",
+        },
+        "note": "双视图口径（2026-09-29）：无 f_end 缩放；原始价 = 后复权 ÷ 当日 adj_factor",
+    }
+    (dest / f"bars.{freq}.source.json").write_text(
+        json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    return out, meta
+def _legacy_qfq_bars(strat, out_dir: Path, *,
                           period: tuple[str | None, str | None] | None = None
                           ) -> tuple[str, dict]:
     """bars="lake"：业务层现场装配日线宽表（前复权化 + close_raw + d8）并物化 parquet。

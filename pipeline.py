@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from .errors import BadArgs
+from .sources import INTRADAY_KLINE_RETIRED_MSG, KLINE_RETIRED_MSG
 
 STRATEGY_EXE = os.environ.get(
     "STRATEGY_EXE",
@@ -167,24 +168,39 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     # 回测区间过滤（可选）：快照可向前多备预热余量（指标预热），下单窗口用 start/end 界定
     start, end = pl.get("start"), pl.get("end")
 
-    # ---- 数据源解析（2026-09-27）：bars="kline[:<lake目录|旧库.duckdb>]" → 冻结库现场装配并
-    # 物化到 out_dir/inputs/（2026-09-29 起默认 DuckLake `ducklake_bt`；STRATEGY_KLINE_DB 可回落
-    # 旧 backtest_kline.duckdb，见 sources._db_path / dblink.bt_spec）；
-    # bars="lake"（2026-09-28 直连改造）→ 业务层现场前复权化装配 + fin_sql 衍生视图现算；
-    # 否则沿用既有快照路径。bars_intraday="kline[:5min]" 推迟到决策产生后物化（白名单依赖决策日）。
-    from .sources import is_kline_spec, is_lake_spec, lake_ind_sql, materialize_bars, materialize_bars_lake, materialize_intraday
+    # ---- 数据源解析（业务层直连；kline/冻结库入口已 fail fast —— 2026-09-29 退役中）：
+    # bars="lake"（= 历史别名 "lake2"）→ 业务层 day_adj×raw_adj_factor 双视图装配 + fin_sql 衍生视图现算；
+    # bars_intraday="lake[:5min|:15min|:30min]" → 推迟到决策产生后物化（白名单依赖决策日），
+    #   数据源 = biz.minute_*_adj（双视图）；"kline…" → bad_args（退役提示）；
+    #   其它字符串仍按**显式 parquet 快照路径**透传（既有行为，供测试/手工快照用）。
+    from .sources import (is_intraday_lake_spec, is_kline_spec, is_lake_spec,
+                        lake_ind_sql, materialize_bars_lake, materialize_intraday)
     bars_in = pl["bars"]
     bars_src_meta = None
     ind_sql = None
     if is_lake_spec(bars_in):
+        # 双视图（2026-09-29 定稿）：后复权做信号 + 原始价做撮合；引擎按 raw_* 列走真实价。
+        # "lake2" 保留为等价别名（历史写法），语义与 "lake" 完全相同。
         bars, bars_src_meta = materialize_bars_lake(strat, out_dir, period=(start, end))
-        ind_sql = lake_ind_sql(strat)          # 衍生视图 SQL（ctx 现场建 ind）
+        # 衍生视图 SQL（ctx 现场建 ind）—— 仅当调用侧**未**给 ind 快照时才读：
+        # ctx 里 ind（快照）与 ind_sql（fin_sql 视图）互斥（构造期校验），而 manage 的
+        # ctx.bars()/ctx.field() 只认 ind 快照；故 pl["ind"] 是「直连视图 / 快照」二选一的
+        # 显式开关，给了快照就不再要求策略声明 fin_sql（缺 fin_sql 的策略也能跑 bars="lake"）。
+        if not pl.get("ind"):
+            ind_sql = lake_ind_sql(strat)
     elif is_kline_spec(bars_in):
-        bars, bars_src_meta = materialize_bars(strat, str(bars_in), out_dir)
+        raise BadArgs(KLINE_RETIRED_MSG)       # fail fast（入口在 sources.materialize_bars 内同样兜底）
     else:
         bars = str(bars_in)
     intraday_in = pl.get("bars_intraday")
-    bars_intraday = None if (intraday_in is None or is_kline_spec(intraday_in)) else str(intraday_in)
+    if intraday_in is None:
+        bars_intraday = None
+    elif is_kline_spec(intraday_in):
+        raise BadArgs(INTRADAY_KLINE_RETIRED_MSG)
+    elif is_intraday_lake_spec(intraday_in):
+        bars_intraday = None                   # 业务层分钟：推迟到决策产生后物化（白名单依赖决策日）
+    else:
+        bars_intraday = str(intraday_in)       # 显式 parquet 快照路径（既有行为）
 
     def _clip(df):
         if not start and not end:
@@ -221,22 +237,31 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
             d0 = pd.read_parquet(dec)
             _clip(d0).to_parquet(dec)
             info["rows"] = int(len(_clip(d0)))
-        if is_kline_spec(intraday_in):
+        if is_intraday_lake_spec(intraday_in):   # 分钟快照：种子=决策行 (码, 日) 对（业务层双视图）
             import pandas as pd
             _d = pd.read_parquet(dec)
             bars_intraday, _m = materialize_intraday(
                 _d[["ts_code", "time"]], str(intraday_in), out_dir)
+            if bars_intraday:
+                # 双快照模式下 decisions 的 time 类型须与 **intraday** 一致（引擎 time_ty 守门）；
+                # 分钟快照是 TIMESTAMP 而单遍决策原是 DATE → 与两遍路径同口径重写决策文件
+                # （决策变 "YYYY-MM-DD 00:00:00"，引擎的 NextOpen 语义 = 当根之后的下一根）。
+                from .managed import bars_time_type, write_decisions
+                write_decisions(_d, bars, dec, t_ty=bars_time_type(bars_intraday))
         if bars_intraday:                    # 双快照模式：成交 bar 查找走分钟快照
             size_extra = size_extra + ["--bars-intraday", bars_intraday]
         d = _run_exe(exe, bars, dec, fill_mode, defer_max, size_extra)
         res = {
             **keep,
+            "bars_intraday": bars_intraday,   # 物化后的实际路径（来源 spec 在 keep 里已被覆盖）
             "decisions": dec,
             "decision_rows": info["rows"],
             "signal_seconds": round(info["seconds"], 3),
             "bars_source": bars_src_meta,
             "perf": d["perf"],
             "stats": d["stats"],
+            # 除权除息会计层可观测账（引擎 --json 的 corporate_actions；事件表关闭时为 None）
+            "corporate_actions": d.get("corporate_actions"),
             "trades_head": d["trades"][:5],
             "trades_all": d["trades"],
             "equity": d["equity"],
@@ -251,7 +276,7 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     entries = str(out_dir / "entries.parquet")
     info = run_to_parquet(strat, bars, entries, ind=pl.get("ind"), ind_sql=ind_sql)
     entries_df = _clip(pd.read_parquet(entries))
-    if is_kline_spec(intraday_in):           # 分钟快照：种子=buy 边沿 (码,日) 对（出场/重试/defer 由 41 日窗覆盖）
+    if is_intraday_lake_spec(intraday_in):   # 分钟快照：种子=buy 边沿 (码,日) 对（出场/重试/defer 由 41 日窗覆盖）
         bars_intraday, _m = materialize_intraday(
             entries_df.loc[entries_df["action"] == "buy", ["ts_code", "time"]],
             str(intraday_in), out_dir)
@@ -307,7 +332,8 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         state_in = ref_state if ref_state is not None else cur_state
         mgr = run_manage(strat, state_in, bars_path=bars, anchors_dir=str(state_dir),
                          bars_intraday_path=bars_intraday,
-                         intraday_cache=mgr_intraday_cache)
+                         intraday_cache=mgr_intraday_cache,
+                         ind_path=pl.get("ind"))
         final = merge(entries_df, mgr)
         more_first = i == 0 or (i + 1 < converge)
         nxt_state = str(out_dir / f"manage_state_r{i + 1}")
@@ -337,6 +363,7 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     mr = rounds[-1]["manage_rejects"]
     res = {
         **keep,
+        "bars_intraday": bars_intraday,       # 物化后的实际路径（来源 spec 在 keep 里已被覆盖）
         "decisions": final_path,
         "entries": entries,
         "decision_rows": info["rows"],

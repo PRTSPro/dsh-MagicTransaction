@@ -180,14 +180,9 @@ def attach_ind(con, alias: str = "ind", use: bool = False) -> str:
 #   dict 之外的调用方（sources.py）用 bt_spec()/attach_bt()，别名固定 kline —— 下游 SQL
 #   写的是 `kline.day_qfq` / `kline.<表>`，别名不能变。
 _BT = _lakedb().LAKES["bt"]
-BT_LAKE_DIR = str(_BT.catalog.parent).replace("\\", "/")   # F:/A-data/ducklake_bt
 BT_CATALOG = str(_BT.catalog).replace("\\", "/")
 BT_DATA = str(_BT.data).replace("\\", "/")
-BT_LEGACY = str(_BT.legacy).replace("\\", "/")   # F:/A-data/backtest_kline.duckdb
-# 消费侧覆盖开关：以 .duckdb 结尾 → 旧单体库（回滚/对拍）；否则视为 DuckLake 目录；未设 → 权威 lake
 BT_DB_ENV = "STRATEGY_KLINE_DB"
-
-
 def bt_spec(raw: str | None = None) -> tuple[str, str, str | None]:
     """回测冻结 K 线库形态**运行时**解析 → (mode, target, data)；mode ∈ {"lake", "legacy"}。
 
@@ -209,8 +204,6 @@ def bt_spec(raw: str | None = None) -> tuple[str, str, str | None]:
     if _lakedb().db_mode() == "legacy":
         return "legacy", BT_LEGACY, None
     return "lake", BT_CATALOG, BT_DATA
-
-
 def attach_bt(con, alias: str = "kline", use: bool = False,
               spec: tuple[str, str, str | None] | None = None) -> str:
     """回测冻结 K 线库只读挂载（AS kline；下游 SQL 用 `kline.day_qfq` / `kline.<表>` 前缀）。

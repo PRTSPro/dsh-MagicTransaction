@@ -78,7 +78,8 @@ class ManageCtx:
                  cache: dict[str, Any] | None = None,
                  anchors_state: "TrialState | None" = None,
                  intraday_path: str | os.PathLike | None = None,
-                 intraday_cache: dict[str, Any] | None = None):
+                 intraday_cache: dict[str, Any] | None = None,
+                 ind_path: str | os.PathLike | None = None):
         self._state = state
         self.today = today
         self.held = sorted(held["ts_code"].tolist())
@@ -89,6 +90,10 @@ class ManageCtx:
         self._scales: list[dict[str, Any]] = []
         self._bars_path = os.fspath(bars_path) if bars_path is not None else None
         self._intraday_path = os.fspath(intraday_path) if intraday_path is not None else None
+        # ind 快照（REQUIRES.fields 的指标列，如 atr_14/kdj_j）：bars 快照只有价量列时，
+        # ctx.bars()/ctx.field() 的列从这里补（2026-09-29：此前 pipeline 传了 ind 但没接进 ctx，
+        # manage 取指标列一律 binder error —— lake 直连 + 快照指标的组合走不通）。
+        self._ind_path = os.fspath(ind_path) if ind_path is not None else None
         # 分钟 df 与轮次/持仓无关（整文件读取）→ 可安全跨轮共享（2026-09-27 性能优化：
         # manage 每轮重读 274MB/919 万行转 pandas ≈30s×轮数；bars df 仍按状态∪锚点缓存，
         # 不跨轮共享——标的集合随轮次变化，共享会静默丢计划，见 _ensure_bars 注释）
@@ -187,8 +192,24 @@ class ManageCtx:
         try:
             con.execute(
                 f"CREATE VIEW bars AS SELECT * FROM read_parquet('{self._bars_path.replace(chr(39), chr(39) * 2)}')")
+            if self._ind_path is None:
+                src = "bars"
+            else:
+                # ind 快照补列：bars 只带价量列时，指标列（atr_14/kdj_j…）从 ind 快照 LEFT JOIN 补。
+                # 只取 bars 里**缺**的声明列（价量列两边同名，不重复输出）；缺失列由 SELECT 报错显性暴露。
+                ip = self._ind_path.replace(chr(39), chr(39) * 2)
+                bars_cols = {r[0] for r in con.execute("DESCRIBE bars").fetchall()}
+                con.execute(f"CREATE VIEW inds AS SELECT * FROM read_parquet('{ip}')")
+                ind_cols = {r[0] for r in con.execute("DESCRIBE inds").fetchall()}
+                want = [f for f in self._fields if f not in bars_cols and f in ind_cols]
+                extra = (", " + ", ".join(f"i.{c}" for c in want)) if want else ""
+                con.execute(
+                    "CREATE VIEW wide AS SELECT b.*" + extra +
+                    " FROM bars b LEFT JOIN inds i"
+                    " ON i.ts_code = b.ts_code AND i.time = b.time")
+                src = "wide"
             df = con.execute(
-                f"SELECT {sel} FROM bars WHERE ts_code IN ({lit})").df()
+                f"SELECT {sel} FROM {src} WHERE ts_code IN ({lit})").df()
         except duckdb.Error as e:
             raise BadArgs(f"ctx.bars() 读取快照失败（REQUIRES.fields 列齐？）：{e}") from e
         finally:
@@ -312,13 +333,15 @@ def run_manage(strategy: LoadedStrategy, state_dir: str | os.PathLike,
                bars_path: str | os.PathLike | None = None,
                anchors_dir: str | os.PathLike | None = None,
                bars_intraday_path: str | os.PathLike | None = None,
-               intraday_cache: dict[str, Any] | None = None) -> ManageResult:
+               intraday_cache: dict[str, Any] | None = None,
+               ind_path: str | os.PathLike | None = None) -> ManageResult:
     """逐事件驱动 manage(ctx)：**持仓时刻 ∪ 全部交易日（日结）**各调用一次；st 跨调用持久。
 
     日结事件的理由（契约 §3 修订）：组合风控在**空仓期**仍需推进 —— 清仓后暂停开仓
     必须持续发 block、滚动回撤收窄后才恢复；只按持仓时刻调用会让"暂停"失去载体。
     bars_path 供 ctx.bars()/ctx.field()（REQUIRES.fields 声明的指标列）使用；
-    bars_intraday_path 供 ctx.intraday()（锚点规划的分钟 touch 推演，双快照模式）。
+    bars_intraday_path 供 ctx.intraday()（锚点规划的分钟 touch 推演，双快照模式）；
+    ind_path 供 ctx.bars()/ctx.field() 补**指标列**（bars 快照只有价量列时，如 lake 直连装配）。
     """
     if strategy.manage is None:
         raise BadArgs("策略未定义 manage(ctx)")
@@ -340,7 +363,8 @@ def run_manage(strategy: LoadedStrategy, state_dir: str | os.PathLike,
                         bars_path=bars_path, fields=fields, cache=cache,
                         anchors_state=anchors_state,
                         intraday_path=bars_intraday_path,
-                        intraday_cache=intraday_cache)
+                        intraday_cache=intraday_cache,
+                        ind_path=ind_path)
         try:
             strategy.manage(ctx)
         except BadArgs:
