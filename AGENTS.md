@@ -69,19 +69,21 @@ csi800_mainboard + 预增池 np_growth2_mainboard·np_growth2v2_mainboard，另�
 配套**整仓快照备份** `G:\A-data_snapshots\`（2026-09-27 新增，G 盘 3 TB 到位后启用）：
 `md_tools backup snapshot|list|prune|verify` —— 硬链接去重（内容未变零成本）+ 时间桶保留
 （7 天全留/30 天每天 1/180 天每周 1/更久每月 1）+ 空间守卫（水位 150 GB）；双档
-light（**2026-09-29 实测 4,814 文件 / 178.55 GB 逻辑**：含**六个 lake 全部**、事实层与 `tsh_*` 基线；
-首次纳入 ind/bt 实拷 32.6 GB / 5 分钟，**其后每份增量 MB 级**——DuckLake 的 data 文件 append-only，
-未改写即走硬链接，故“大 lake 每份实拷 42 GB”的旧判断有误；`mirror/` 只读镜像走 EXCLUDE 不进档；
-`ducklake_ind`·`ducklake_bt`（**bt 已于 2026-09-29 退役删除**，历史快照内仍有其数据）两个可重建 lake **也随 light 档**（2026-09-29 修正：曾误列 EXCLUDE 致 full 名不副实））/ 
-full（**与 light 等同** —— 六个 lake 已全部纳入 light 档，full 不再有额外内容）；
+light（**2026-09-29 实测 4,814 文件 / 178.55 GB 逻辑**：含**在役 5 个 lake 全部**（biz/fin/idx/pools/ind）、
+事实层与 `tsh_*` 基线；首次纳入 ind/bt 实拷 32.6 GB / 5 分钟，**其后每份增量 MB 级**——DuckLake 的 data 文件
+append-only，未改写即走硬链接，故“大 lake 每份实拷 42 GB”的旧判断有误；`mirror/` 只读镜像走 EXCLUDE 不进档；
+`ducklake_ind` 随 light 档（2026-09-29 修正：曾误列 EXCLUDE 致 full 名不副实）；`ducklake_bt`
+（**已于 2026-09-29 退役删除**：注册项暂留、目录不存在，**新快照不再含**、历史快照内仍有其数据））/ 
+full（**与 light 等同** —— 在役 5 个 lake 已全部纳入 light 档，full 不再有额外内容）；
 **挂日更序列第 ⑨ 步**（⑧ 财务四步＋财务时点事件落地之后）；**数据层锚点自动备份已改为「写方挂钩为主 + 计划任务兜底」**：
 **数据写方收尾即自动触发**（Rust `build-biz`/`build-ind`/`strategy pool` 写命令；Python 16 个落地脚本
-21 处 `notify_backup()`）→ `backup auto` 按数据层锚点判定（锚点=六 lake catalog 快照水位＋`parquet_v2` 全量＋
+21 处 `notify_backup()`）→ `backup auto` 按数据层锚点判定（锚点=**在役 5 个 lake** 的 catalog 快照水位
+＋`bt`（注册项暂留，恒 `-1/-1`）＋`parquet_v2` 全量＋
 元数据目录），变了才打；另有 `backup hook install` 注册的 Windows 计划任务「A-data backup auto」逐时兜底
 （**每 60 分钟、最小间隔 30 分钟**）；**不替代日更 ⑨ 步**；细节见
 `.agents/docs/备份体系.md` 与 `backup-cli` 技能；方案正本 `工作区\数据库审计与备份_20260927\快照备份方案_20260927.md`。
 **恢复演练已实演（2026-09-27 首演 PASS）**：快照实拷恢复 62GB/14.7 分钟 + 914 parquet/18 表
-行数逐一一致；季度演练流程与时间基线（六 lake 全在快照内 → **恢复=纯回拷**，完整份约 40 分钟级外推；
+行数逐一一致；季度演练流程与时间基线（**在役 5 个 lake 全在快照内** → **恢复=纯回拷**，完整份约 40 分钟级外推；
 重建链路只在极端场景才用）见
 `docs\质检\恢复演练_20260927.md`。
 本目录（`F:\A-data`）自包含：数据/脚本/元数据/文档。
@@ -107,7 +109,8 @@ full（**与 light 等同** —— 六个 lake 已全部纳入 light 档，full 
 ## 硬约束（违反会出错或损坏数据）
 
 1. **查询一律 `read_only=True` 打开 duckdb**（**全线已 lake 化，2026-09-29**：业务层 biz +
-   fin/idx/pools/ind/bt 五库都是 DuckLake，其中 **`bt` 目录已于 2026-09-29 退役删除**、注册项暂留；
+   fin/idx/pools/ind **在役五个 lake**都是 DuckLake（**注册项共六条**，其中 **`bt` 目录已于 2026-09-29
+   退役删除**、注册项暂留、挂载即失败）；
    旧单体 `.duckdb` 已于 2026-09-29 删除，
    仓库只留最前沿、冗余与历史交给 G 盘快照）。统一挂载层 **`scripts\v2\lakedb.py`（Python）/ `main.rs::LakeSpec`（Rust）**：
    ```python
@@ -128,8 +131,8 @@ full（**与 light 等同** —— 六个 lake 已全部纳入 light 档，full 
    用 `?????????.parquet`，或 `*.parquet` + 过滤文件名含 `.tmp.` 的。
 3. **禁止直接写事实层 `parquet_v2\` 目录**：写入必须走脚本（原子落盘 `.tmp` → `os.replace`）。
    自造写入绕过原子性，断电时会损坏数据。
-4. **文件级读写互斥只对 legacy 单体库成立；六个 lake 走 MVCC（2026-09-29 起）**：
-   biz/fin/idx/pools/ind/bt 全部 DuckLake 化后，**读者可在写入期间并发查询**，
+4. **文件级读写互斥只对 legacy 单体库成立；在役 5 个 lake 走 MVCC（2026-09-29 起）**：
+   biz/fin/idx/pools/ind 五个在役 lake（`bt` 注册项暂留、目录已删）全部 DuckLake 化后，**读者可在写入期间并发查询**，
    产线不再需要「避开写入窗口」；唯一残留约束是 **catalog.db 是 SQLite WAL 单写者**——
    **两个写入方不要并发跑**（如 `build-biz` × `派生频率落地`、`strategy pool refresh` × 池库维护）。
    独立 `.duckdb` 文件的「写时独占、常驻只读挡写方」语义随旧库删除一并失效
@@ -284,7 +287,8 @@ full（**与 light 等同** —— 六个 lake 已全部纳入 light 档，full 
   **但 2026-09-29 又复现一次**：`write` **新建**文件仍报 `EISDIR ... link`，`edit` 改**已存在**文件正常 →
   **新建文件先落一个占位（pwsh `Set-Content`）再用 write/edit 填**；若仍失败改用 Python/pwsh 写文件
   （bash heredoc 大段写盘仍有截断风险，见 已知陷阱.md）。查询 duckdb 一律只读（硬约束 1）
-- **读写互斥现状**：六个 lake（biz/fin/idx/pools/ind/bt）MVCC 并发，读者不再挡写方；
+- **读写互斥现状**：**5 个在役 lake（biz/fin/idx/pools/ind）**MVCC 并发，读者不再挡写方
+  （`bt` 注册项暂留、目录 2026-09-29 已删，挂载即失败）；
   单体 `.duckdb` 的「写时独占 / 常驻只读挡写方」随旧库删除一并失效（legacy 仅在从快照恢复出旧库时可用）；
   任何模式下**同一 catalog 的写方永不并发**（SQLite WAL 单写者），被锁不杀进程、记未入库待自愈（硬约束 4）
 - **Rust duckdb 里 `current_date`/时区函数触发 icu 联网 autoload → 本机坏代理下无限挂死**（2026-09-24 踩过）
@@ -298,7 +302,8 @@ full（**与 light 等同** —— 六个 lake 已全部纳入 light 档，full 
   → 永不硬链接（共享 inode 会让旧快照跟着变）；parquet 事实层走 `.tmp`+`os.replace`（新 inode）可安全硬链接
 - **DuckDB 1.5.5 里 `rows` 是保留字**：`count(*) rows` 报 Parser Error；被 try/except 包住时**静默失败**
   （2026-09-27 探针 213 个月全灭却只打印空结果）→ 别名用 `n_rows`，探针 except 分支必须打印错误
-- **DuckLake（六库全 lake，2026-09-29）硬限制与坑**：① catalog.db 必须 **WAL 模式**
+- **DuckLake（在役 5 库全 lake：biz/fin/idx/pools/ind，2026-09-29；`bt` 注册项暂留、目录已删）
+  硬限制与坑**：① catalog.db 必须 **WAL 模式**
   （否则读者共享锁阻塞写者提交，POC 写者 0 成功 5 错误实锤；**新迁库默认 `delete` 模式**——
   2026-09-29 收尾实测五个新 lake 全是 delete 并已全改 WAL）→ **建库后必查
   `PRAGMA journal_mode`（lake 模板固定验收项）**，防复发用 `lakedb.ensure_catalog_wal()`

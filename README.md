@@ -31,7 +31,7 @@ A 股分钟级行情数据库（事实层 Parquet + **五个 DuckLake**：业务
 | ~~`ducklake_bt\`~~ | **回测冻结 K 线库 —— 已退役删除**（2026-09-29；2026-09-27 新增 → 2026-09-29 迁 lake 并逐表对拍 PASS，**曾 22.16 GB**）：`day_qfq`（2009 起供预热）/ `min5/15/30/60_qfq`（2016 起）+ `qfq_factor` + `stock_universe` + `meta`（`day_qfq` 曾 14,673,637 行 / `min5_qfq` 曾 534,803,390 行，对拍记录 `工作区\数据库DuckLake化_20260929\对拍记录_bt.md`）；口径 `qfq = 后复权 ÷ f_end`（每码全年份因子末值），锚定 2026-09-24。**退役理由**：它冻的是**前复权视图**（不可复现、改区间就改价）；行业做法是冻不可变事实 = 原始价 + 因子 + 公司行为表 —— 事实层 + `ducklake\raw_adj_factor` + `parquet_v2\xdxr\` 已齐备，业务层覆盖更广（分钟 2009-01-05 起）且现场装配 1.6s。建库/验证脚本归档 `工作区\回测复权口径_20260929\_退役归档\`；`bars="kline"` 已 fail fast | 已删除（F 盘可用 624.6 GB） |
 | `报告\回测\` | 回测产物区：`<策略名>\<运行时刻>_<区间>_<模式>\` 每轮 9 件套（metrics/run/report/trades/equity/benchmark/performance.png/decisions/state），检索 `python -m strategy runs list [策略名] [--json]`；规范正本 `.agents\docs\回测产物规范.md`；不入 git | 2026-09-24 新增 |
 | `ann_pdf\` | 公告原文 PDF 滚动归档（按季清理文件，索引永久） | — |
-| `G:\A-data_snapshots\` | **整仓快照备份区**（2026-09-27 新增，G 盘 3 TB）：`<stamp>\repo\` 仓库树镜像 + `_snapshot.json` 清单 + `_COMPLETE` 标记；由 `md_tools backup snapshot\|list\|prune\|verify` 维护——硬链接去重（内容未变零成本）+ 时间桶保留 + 空间守卫；light 档（2026-09-29 实测 4,814 文件 / 178.55 GB 逻辑，含**六个 lake 全部**；首次纳入 ind/bt 实拷 32.6 GB，其后 bt 静态走硬链接零增量、ind 日增百 MB 级）/ full 档与 light 等同（六 lake 已全纳入）；**触发机制（2026-09-29 改）**：数据写方收尾即自动触发 `backup auto` 判定——Rust `build-biz`/`build-ind`/`strategy pool` 写命令 + Python `scripts\v2\落地\` 16 个脚本 21 处 `notify_backup()`（写完才调、锚点变了才打），另有 Windows 计划任务「A-data backup auto」逐时兜底；方案正本 `工作区\数据库审计与备份_20260927\快照备份方案_20260927.md` | 2026-09-27 新增 |
+| `G:\A-data_snapshots\` | **整仓快照备份区**（2026-09-27 新增，G 盘 3 TB）：`<stamp>\repo\` 仓库树镜像 + `_snapshot.json` 清单 + `_COMPLETE` 标记；由 `md_tools backup snapshot\|list\|prune\|verify` 维护——硬链接去重（内容未变零成本）+ 时间桶保留 + 空间守卫；light 档（2026-09-29 实测 4,814 文件 / 178.55 GB 逻辑，含**在役 5 个 lake 全部**（biz/fin/idx/pools/ind）；首次纳入 ind/bt 实拷 32.6 GB，其后 ind 日增百 MB 级走硬链接、**`ducklake_bt` 已于 2026-09-29 退役删除 → 新快照不再含**（历史快照内仍有其数据））/ full 档与 light 等同（在役 5 个 lake 已全纳入）；**触发机制（2026-09-29 改）**：数据写方收尾即自动触发 `backup auto` 判定——Rust `build-biz`/`build-ind`/`strategy pool` 写命令 + Python `scripts\v2\落地\` 16 个脚本 21 处 `notify_backup()`（写完才调、锚点变了才打），另有 Windows 计划任务「A-data backup auto」逐时兜底；方案正本 `工作区\数据库审计与备份_20260927\快照备份方案_20260927.md` | 2026-09-27 新增 |
 
 **v2 口径**：
 - 价格为**后复权**（`原始价 × adj_factor`）；派生频率时间戳 = **桶结束时刻**
@@ -42,7 +42,7 @@ A 股分钟级行情数据库（事实层 Parquet + **五个 DuckLake**：业务
 
 ```python
 import sys; sys.path.insert(0, r"F:\A-data\scripts\v2")
-from lakedb import lake_attach          # 六个 lake 的统一挂载层（ADATA_DB_MODE=legacy 回落旧单体库）
+from lakedb import lake_attach          # 5 个在役 lake 的统一挂载层（注册项六条，含已退役的 bt；ADATA_DB_MODE=legacy 回落旧单体库）
 
 con = duckdb.connect()                  # 内存库；内部 LOAD ducklake + LOAD sqlite
 lake_attach(con, "biz", ro=True, use=True)     # 业务层 → USE biz
@@ -110,7 +110,7 @@ F:\A-data\scripts\md_tools\target\release\md_tools.exe lake-maintain      # ⑨b
 | v2 落地 | `scripts\v2\落地\` | 日切片落地 / 分钟腾讯日更 / 分钟备用通道 / 复权因子落地 / 复权因子xdxr（`--落地事件` 落 `parquet_v2\xdxr\`）/ 派生频率落地 / 指数日线腾讯 / 中证调样公告落地 / 中证成分区间重建 / 指数成分月度落地 / 财务数据落地 / 财务免费源日更 / 财务指标工厂 / 财务公告流 / 公告PDF归档 / 财务时点事件落地（原 `回测冻结库落地`/`回测冻结库验证` 随冻结库退役，已归档 `工作区\回测复权口径_20260929\_退役归档\`）|
 | v2 元数据 | `scripts\v2\元数据\` | 元数据清洗（v2 口径）/ 同步元数据表 |
 | v2 质检 | `scripts\v2\质检\` | run_all + t1~t10 + 健康检查 / 性能验收 / 缺口归因 / 财务质检 / 通道巡检 |
-| v2 共享层 | `scripts\v2\lakedb.py` | **lake 注册表与统一挂载正本**（`LAKES` + `lake_attach(con,key,alias,ro,use,create)`，Python 侧唯一入口；`scripts\v2\质检\_common.py` 转发它；Rust 侧同构 = `scripts\md_tools\src\main.rs` 的 `LakeSpec`/`lake_attach`）；注册项六个 = biz/fin/idx/pools/ind/bt，其中 **`bt` 目录已于 2026-09-29 退役删除**（注册项暂留）；`ADATA_DB_MODE=legacy` 一键回落旧单体库 |
+| v2 共享层 | `scripts\v2\lakedb.py` | **lake 注册表与统一挂载正本**（`LAKES` + `lake_attach(con,key,alias,ro,use,create)`，Python 侧唯一入口；`scripts\v2\质检\_common.py` 转发它；Rust 侧同构 = `scripts\md_tools\src\main.rs` 的 `LakeSpec`/`lake_attach`）；注册项六条 = biz/fin/idx/pools/ind/bt（**在役 5 个**：biz/fin/idx/pools/ind；`bt` **目录已于 2026-09-29 退役删除**、注册项暂留、挂载即失败，`backup anchor` 对其输出 `-1/-1`）；`ADATA_DB_MODE=legacy` 一键回落旧单体库 |
 | Rust 引擎 | `scripts\md_tools\` | `build-biz`（复权入库）/ `build-ind`（指标，默认输出 `ducklake_ind`）/ `query-ind`（现算）/ `archive-month`（月归档）/ `lake-maintain`（**lake 生命周期维护**：过期旧快照 + 清理无引用数据文件）/ `status`（全链路新鲜度聚合）/ `backup`（整仓快照：`snapshot\|list\|prune\|verify`）/ `mirror`（**已退役**，子命令暂留）——全部支持 `--json`（envelope schema=1）+ 退出码 0/1/2/3，契约见 `.agents\docs\CLI接口规范.md` |
 | 应用 | `apps\sim_train\` | 交易模拟训练（CLI+终端控制台+Web 控制台 serve+操作台账 journal/watch+监督器 supervise.py）：逐日/分钟回放、同行情重练、指标形态训练；行情读业务层 lake（config.py `connect_v2()`）、指标读 `ducklake_ind\`（env SIM_TRAIN_DB_IND 可覆盖指回旧单体库；`mirror\` 镜像已退役，MVCC 下常驻只读不再阻塞写入方）|
 | 应用（策略层） | `apps\strategy\`（独立仓）+ `apps\strategy_rs\` | 策略层：Python 运行器（loader/ctx/runner + manage 两遍管线 + 回测产物 reports + 股票池 universe）+ Rust 撮合引擎/股票池 CLI（binary `strategy`，workspace 第四成员）；策略样例 `apps\strategy\examples\`，产物区 `报告\回测\`；数据源正本 **lake 直连双视图**（`pl["bars"]="lake"`，业务层现场装配：`open/high/low/close`=后复权做信号、`raw_*`=原始价做撮合/涨跌停/资金，无 `f_end` 缩放；`"lake2"` 为等价历史别名；`fin_sql` 财务 PIT 口径正本不变），**除权除息会计层默认开启**（`parquet_v2\xdxr\`；`--no-xdxr` 关闭），分钟级用 `bars_intraday="lake[:5min\|15min\|30min]"`（2009-01-05 起）；`bars="kline"` 与快照两件套均已退役 |
@@ -120,7 +120,7 @@ Rust 引擎源码改动后：`%PY% scripts\md_tools\build.py build --release`（
 ## 5. 已知坑（务必阅读）
 
 1. **glob 规则**：查 parquet 用 `?????????.parquet`；若用 `*.parquet` 必须过滤 `.tmp.` 半成品。
-2. **写入互斥**：lake 注册项六个（biz/fin/idx/pools/ind/bt；**`bt` 目录已于 2026-09-29 退役删除**）
+2. **写入互斥**：lake 注册项六条（在役 5 个 = biz/fin/idx/pools/ind；**`bt` 目录已于 2026-09-29 退役删除**，注册项暂留）
    MVCC 并发，读者可在写入期间查询；
    但**同一 catalog 是 SQLite WAL 单写者**——两个写入方勿并发。只有 `ADATA_DB_MODE=legacy`
    回落旧单体 `.duckdb` 时才有「写时独占 / 常驻只读挡写方」。
