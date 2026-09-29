@@ -161,6 +161,132 @@ impl Pf {
     }
 }
 
+// ---------- 除权除息会计层（2026-09-29，回测复权口径改造 ③-3） ----------
+//
+// 背景：撮合走**原始价**后，持仓市值按真实价 mark；除权日真实价按除权参考价跳变
+//（10 送 10：20 元 → 10 元），若股数与现金不做对应调整，回测里持仓会**凭空跳空腰斩**。
+// 本层负责在除权日开盘前把「股数 / 成本 / 现金」调到除权后口径，使
+//   「持仓市值 + 现金」在除权前后**连续**（容差 = 新股数 × 0.005 元，见下）。
+//
+// 口径正本 = 交易所除权参考价公式的顺序（与 `工作区\回测复权口径_20260929\_poc_会计层.py`
+// `apply_event` 同一语义）：
+//   除权参考价 = (前收 − 每股分红 + 配股价×配股率) / (1 + 送转率 + 配股率)
+//   ① 现金分红按**除权前股数**派发    ② 配股按**除权前股数**认购（现金不足则放弃）
+//   ③ 送转在**配股后**按新股数计
+// 成本价按「总成本不变」摊薄：new_cost = cost × s0 / s2（分红已入现金，不再冲减成本）。
+
+/// 一次除权除息的应用结果（引擎据此记账/上报，不重复推算股数与现金）
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CaOutcome {
+    /// 除权前股数（0 = 无持仓，事件对该标的无任何影响 —— 引擎不记账）
+    pub qty_before: f64,
+    /// 除权后股数
+    pub qty_after: f64,
+    /// 股数乘数 = qty_after / qty_before（纯现金分红时为 1.0）
+    /// —— **批次股数与权益曲线重放共用同一乘数**（两处逐位同源，不各算一遍）
+    pub qty_scale: f64,
+    /// 成本乘数 = qty_before / qty_after（总成本不变）
+    pub cost_scale: f64,
+    /// 现金分红（≥0）
+    pub dividend: f64,
+    /// 实际认购的配股股数（0 = 未参与）
+    pub pei_shares: f64,
+    /// 配股支出（≥0）
+    pub pei_cash: f64,
+    /// 送转新增股数
+    pub send_shares: f64,
+    /// 配股放弃（现金不足）
+    pub pei_skipped: bool,
+    /// 现金净变动 = 分红 − 配股支出
+    pub cash_delta: f64,
+}
+
+impl Pf {
+    /// 对某标的持仓应用**一次**除权除息事件（顺序与语义见文件内注释块）。
+    ///
+    /// 现金判定用**当前** `self.cash`（统一现金池口径 → 配股是资金竞争的一部分；
+    /// 引擎保证调用发生在该除权日任何成交之前）。无持仓 → 原样返回（零副作用）。
+    /// 送转/配股率与配股价为**每股**口径（由事件表装载层保证）。
+    pub fn apply_xdxr(
+        &mut self,
+        code: &str,
+        div: f64,
+        send: f64,
+        pei: f64,
+        pei_price: f64,
+    ) -> CaOutcome {
+        let zero = CaOutcome {
+            qty_before: 0.0,
+            qty_after: 0.0,
+            qty_scale: 1.0,
+            cost_scale: 1.0,
+            dividend: 0.0,
+            pei_shares: 0.0,
+            pei_cash: 0.0,
+            send_shares: 0.0,
+            pei_skipped: false,
+            cash_delta: 0.0,
+        };
+        let s0 = self.qty(code);
+        if !(s0.is_finite() && s0 > 0.0) {
+            return zero; // 无持仓（或防御性非有限值）：分红/配股/送转都无从谈起
+        }
+
+        // ① 现金分红：按**除权前**股数派发
+        let dividend = s0 * div.max(0.0);
+        if dividend > 0.0 {
+            self.cash += dividend;
+        }
+
+        // ② 配股：按**除权前**股数认购，现金不足则整笔放弃（最小可用口径：不部分认购）
+        let mut pei_shares = 0.0;
+        let mut pei_cash = 0.0;
+        let mut pei_skipped = false;
+        if pei > 0.0 && pei_price > 0.0 {
+            let need = s0 * pei * pei_price;
+            if self.cash >= need {
+                self.cash -= need;
+                pei_shares = s0 * pei;
+                pei_cash = need;
+            } else {
+                pei_skipped = true;
+            }
+        }
+
+        // ③ 送转与配股**同分母**：股数 = s0 × (1 + 送转率 + 配股率)
+        // （2026-09-29 修正：原实现 (1+pei)×(1+send) 是**乘法**，与 ca.rs::ex_ref_price
+        //   的**加法**分母不自洽 —— 在「送转+配股同时存在」的 65 条事件（0.10%）上有
+        //   send×pei 量级偏差。交易所公式：除权参考价 = (前收 − 分红 + 配股价×配股率)
+        //   / (1 + 送转率 + 配股率)，股数按同一分母放大。配股放弃时 pei_shares=0 → 退化为 1+send）
+        let pei_eff = if s0 > 0.0 { pei_shares / s0 } else { 0.0 };
+        let s2 = s0 * (1.0 + send + pei_eff);
+
+        // 成本与股数：总成本不变（逐批次同乘数 —— 与权益曲线/状态重放共用，逐位一致）
+        let qty_scale = s2 / s0;
+        let cost_scale = s0 / s2;
+        if let Some(lots) = self.positions.get_mut(code) {
+            for l in lots.iter_mut() {
+                l.1 *= qty_scale;
+                l.2 *= cost_scale;
+            }
+        }
+
+        CaOutcome {
+            qty_before: s0,
+            qty_after: s2,
+            qty_scale,
+            cost_scale,
+            dividend,
+            pei_shares,
+            pei_cash,
+            // 送转净增股数 = 除权后股数 − 除权前股数 − 配股认购股数（与加法口径自洽）
+            send_shares: s2 - s0 - pei_shares,
+            pei_skipped,
+            cash_delta: dividend - pei_cash,
+        }
+    }
+}
+
 impl Pf {
     /// 对齐 Portfolio.snapshot：现金/费用/浮盈 round2、批次 qty 输出 int、cost round6
     pub fn snapshot(&self) -> Value {

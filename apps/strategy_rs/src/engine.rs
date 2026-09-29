@@ -9,12 +9,25 @@
 //!（这两类是策略自身的时序/资金错误，顺延会改变策略语义）。
 //!
 //! 稀疏性：只在"有决策的 bar"处取数（Store 按需查 parquet），1min 全市场可跑。
+//!
+//! **价格口径（2026-09-29 信号/撮合分离）**：一切**绝对量**路径（撮合成交价、涨跌停判定、
+//! 成交金额/费用、持仓市值）一律走**原始价** —— 经 `Bar::exec_open()/exec_close()` 取值
+//! （bars 带 raw_* 列 = 原始价；无 raw 列的旧快照回退信号价，逐位一致）。
+//! 价格类**信号**判断（pct_chg 阈值/突破/均线）不在这里：由上游 Python 用**后复权**价算好写进
+//! decisions（后复权历史不变 → 可复现），引擎只消费 action/qty/frac/prio，绝不拿价格重算信号。
+//!
+//! **除权除息会计层（2026-09-29，③-3）**：撮合改走原始价后，除权日真实价按除权参考价跳变
+//!（10 送 10：20 → 10），股数/现金不调整就会**凭空跳空腰斩**。引擎消费
+//! `parquet_v2\xdxr`（`crate::ca`）在每个交易日推进前调整持仓：分红入现金、配股（现金不足放弃）、
+//! 送转翻股数并摊薄成本；同日涨跌停基准改用**除权参考价**（否则正常除权日被判成跌停）。
+//! 事件表缺失/该股无事件 → 空表，行为与改造前**逐位一致**（`Cfg::xdxr` 默认 None）。
 use std::collections::HashMap;
 
 use serde_json::json;
 use sim_core::portfolio::Pf;
 use sim_core::rules;
 
+use crate::ca::{AppliedCa, CaReport, CaTable};
 use crate::input::{Bar, Decision, Store};
 
 /// 成交时点口径（方案 §5.3）。批量默认 NextOpen（最保守）；Close = 对齐 sim_train：
@@ -45,6 +58,9 @@ pub struct Cfg {
     pub max_positions: usize,
     /// 状态三件套输出目录（Some 即输出：trades/positions/equity parquet）
     pub emit_state: Option<String>,
+    /// 除权除息事件表（`parquet_v2\xdxr` 目录或单个 .parquet；None = 不启用会计层，
+    /// 行为与改造前逐位一致）。路径不存在 → 静默降级为"无事件"。
+    pub xdxr: Option<String>,
 }
 
 impl Default for Cfg {
@@ -58,6 +74,7 @@ impl Default for Cfg {
             sell_fill: None,
             max_positions: 0,
             emit_state: None,
+            xdxr: None,
         }
     }
 }
@@ -94,6 +111,8 @@ pub struct Summary {
     pub equity: Vec<(String, f64, f64)>,
     pub cash_final: f64,
     pub pf_fees: f64,
+    /// 除权除息可观测账（事件表未启用/无事件时全零）
+    pub ca: CaReport,
     /// 状态三件套输出信息（emit_state 时）
     pub state: Option<crate::state::StateInfo>,
 }
@@ -109,7 +128,8 @@ struct Planned {
 ///
 /// `intraday`（双快照模式，Some 时启用）：分钟成交快照的内存序列 —— 成交 bar 只从它找
 /// （决策 time 为分钟刻度；日线序列仅供权益/prev_close/持仓重放）。查不到即拒单，
-/// 不静默回退日线（混价失真难发现，宁可显性拒单补窗）。
+/// 不静默回退日线（混价失真难发现，宁可显性拒单补窗）。两快照价格口径须一致
+/// （Store::open_ex 已守门：一侧有 raw_* 一侧没有 → 拒绝，防涨跌停混算）。
 pub fn run(
     store: &Store,
     intraday: Option<&HashMap<String, Vec<Bar>>>,
@@ -122,6 +142,22 @@ pub fn run(
     // 一次载入决策涉及标的的 bar（内存二分找候选；上限 = 内存安全阀）
     let bars_mem = store.load_bars_inmem(15_000_000)?;
     let empty: Vec<Bar> = Vec::new();
+
+    // ---------- 除权除息事件表（缺失 → 空表 = 无事件，旧行为逐位一致） ----------
+    // 只保留决策涉及的标的：其余标的事件与组合会计无关（决策序列是持仓的唯一来源）
+    let table = CaTable::new(crate::ca::filter_codes(
+        crate::ca::load(cfg.xdxr.as_deref())?,
+        store.codes(),
+    ));
+    let mut ca_report = CaReport {
+        events_loaded: table.len(),
+        path: cfg.xdxr.clone().unwrap_or_default(),
+        ..CaReport::default()
+    };
+    // 已生效的应用流水（权益曲线与状态重放同源消费，避免各自重判配股参与）
+    let mut ca_applied: Vec<AppliedCa> = Vec::new();
+    // 全局推进游标：事件按 (ex_date, ts_code) 升序，成交按 (time, ...) 升序 → 单指针即可
+    let mut ca_idx = 0usize;
 
     // ---------- A 计划：找成交 bar（含顺延） ----------
     let mut plans: Vec<Planned> = Vec::with_capacity(decisions.len());
@@ -173,9 +209,22 @@ pub fn run(
             }
             let prev = store.prev_day_close(&d.ts_code, &bar.date);
             let limit = rules::limit_pct(&d.ts_code, None);
+            // 除权日（当日有该股除权除息事件）：涨跌停基准改用**除权参考价**。
+            // 否则 10 送 10 当天「原始价腰斩」会被判成跌停 → 卖出被误拦（会计层与撮合必须同口径）；
+            // 次日基准恢复前一交易日收盘（事件只作用于除权日当天）。
+            let prev = {
+                let evs = table.on(&d.ts_code, &bar.date);
+                match prev {
+                    Some(p) if !evs.is_empty() => Some(crate::ca::ex_ref_price(p, evs)),
+                    other => other,
+                }
+            };
+            // 涨跌停判定**两侧同口径 = 原始价**：当根用撮合视图收盘（exec_close），基准用原始价
+            // 日收盘（prev_day_close 亦为原始价）。若一侧用后复权价（差 adj_factor 倍）→ 荒谬涨跌幅
+            //（除权日尤甚：后复权 -42% vs 原始价 +15% 这种），会把能成交的判成封板、或反之。
             let flags = rules::bar_flags(
                 bar.vol.map(|v| v as i64),
-                Some(bar.close),
+                Some(bar.exec_close()),
                 prev,
                 limit,
                 cfg.limit_tol,
@@ -261,16 +310,32 @@ pub fn run(
             });
             continue;
         };
+        // 除权除息：该股**除权日当天开盘前**调整持仓 —— 此处按成交时点顺序在当日首笔之前落定，
+        // 由于计划已按成交时点全局升序，"当日首笔之前" 与 "开盘前" 等价（两笔之间无任何成交，
+        // 现金池状态与开盘时相同）；配股的资金判定因此也发生在当日任何成交之前。
+        // 事件日之后无成交时，游标停在此处，由收尾兜底推进到区间末（见下）。
+        drain_ca(
+            &table,
+            &mut ca_idx,
+            &bar.date,
+            &mut pf,
+            &mut ca_report,
+            &mut ca_applied,
+            &mut cash_log,
+        );
         let code = p.d.ts_code.as_str();
         let fm = if p.d.action == "sell" {
             cfg.sell_fill.unwrap_or(cfg.fill_mode)
         } else {
             cfg.fill_mode
         };
+        // 撮合成交价 = **原始价**（真实成交价；`exec_*()` 在无 raw 列的旧快照上回退信号价 = 旧行为
+        // 逐位一致）。手数（budget/price）、成交金额、费用、盈亏都以此为基数 —— 绝对量必须真实价，
+        // 后复权价会差 adj_factor 倍。价格精度 round_n(_,4) 由 Pf 作用在这个价上（A 股真实精度 0.01 元）。
         let price = match fm {
-            FillMode::Close => bar.close, // 当根收盘（滑点在 Pf 内）——对齐 sim_train buy/sell
-            FillMode::NextOpen => bar.open, // 次根开盘（方案 §5.3 默认最保守）
-            FillMode::NextClose => bar.close, // 次根收盘（双基准的「收盘买」端）
+            FillMode::Close => bar.exec_close(), // 当根收盘（滑点在 Pf 内）——对齐 sim_train buy/sell
+            FillMode::NextOpen => bar.exec_open(), // 次根开盘（方案 §5.3 默认最保守）
+            FillMode::NextClose => bar.exec_close(), // 次根收盘（双基准的「收盘买」端）
         };
 
         if p.d.action == "buy" {
@@ -442,13 +507,33 @@ pub fn run(
     }
 
     // ---------- 日级权益曲线（现金 = 全精度快照；持仓 = trades 的整数 qty 按日 mark） ----------
-    let equity = daily_equity(store, &cash_log, &trades, cfg)?;
+    // 收尾：最后一笔成交之后仍可能有除权日（持仓过节）→ 补推进到**区间末交易日**为止，
+    // 否则期末现金/权益会漏掉末尾除权日的分红；`ex_date > 区间末` 的未来事件按规格剔除。
+    let days = store.trading_days()?;
+    if let Some(last_day) = days.last() {
+        drain_ca(
+            &table,
+            &mut ca_idx,
+            last_day,
+            &mut pf,
+            &mut ca_report,
+            &mut ca_applied,
+            &mut cash_log,
+        );
+    }
+    let equity = daily_equity(store, &days, &cash_log, &trades, &ca_applied, cfg);
     let cash_final = pf.cash;
     let pf_fees = pf.total_fees;
 
     // ---------- 状态三件套（试跑输出，manage 契约 §2） ----------
     let state = match &cfg.emit_state {
-        Some(dir) => Some(crate::state::emit(&bars_mem, &trades, &equity, dir)?),
+        Some(dir) => Some(crate::state::emit(
+            &bars_mem,
+            &trades,
+            &equity,
+            &ca_applied,
+            dir,
+        )?),
         None => None,
     };
 
@@ -458,8 +543,36 @@ pub fn run(
         equity,
         cash_final,
         pf_fees,
+        ca: ca_report,
         state,
     })
+}
+
+/// 推进除权除息游标：把 `ex_date <= upto` 的事件按 (ex_date, ts_code) 顺序应用到组合。
+///
+/// 无持仓的事件对组合零影响（`apply_to_pf` 返回 None）→ 不记账、不落快照；
+/// 有现金变动的事件落一条**除权日**全精度现金快照（权益曲线按日取值 → 除权日当天即生效，
+/// 且快照日期恒不早于前一条，`daily_equity` 的"取最后一条 <= 当日"语义不被破坏）。
+fn drain_ca(
+    table: &CaTable,
+    idx: &mut usize,
+    upto: &str,
+    pf: &mut Pf,
+    report: &mut CaReport,
+    applied: &mut Vec<AppliedCa>,
+    cash_log: &mut Vec<(String, f64)>,
+) {
+    while *idx < table.len() && table.ordered()[*idx].ex_date.as_str() <= upto {
+        let ev = &table.ordered()[*idx];
+        if let Some((out, rec)) = crate::ca::apply_to_pf(pf, ev) {
+            report.note(&out);
+            if out.cash_delta != 0.0 {
+                cash_log.push((ev.ex_date.clone(), pf.cash)); // 全精度现金
+            }
+            applied.push(rec);
+        }
+        *idx += 1;
+    }
 }
 
 /// 撮合期持仓标的数（净 qty > 0 的标的；槽位机制用 —— 不用 Pf 内部账本，保持 sim_core 零改动）
@@ -495,43 +608,63 @@ fn trade_from(d: &Decision, bar: &Bar, defers: u32, tr: &serde_json::Value) -> T
 ///
 /// **现金用全精度快照（cash_log）**，不能用 trades 的 gross/fee 累计 —— 那些是
 /// round 后的显示值，266 笔累计舍入会与 sim_train 的全精度 `pf.cash` 差几分
-///（2026-09-24 黄金比对实测差 6 分）。持仓 qty 为整数无舍入，可直接由 trades 累计。
+///（2026-09-24 黄金比对实测差 6 分）。除权除息的现金变动同样以快照入账（除权日当天生效）。
+///
+/// 持仓股数按日重放：**除权日先乘股数乘数、再应用当日成交**（与 `Pf` 批次同一乘数 →
+/// 两条路径逐位同源，不各自重算）；无除权事件时乘数根本不参与乘法，逐位等于改造前。
 fn daily_equity(
     store: &Store,
+    days: &[String],
     cash_log: &[(String, f64)],
     trades: &[Trade],
+    applied: &[AppliedCa],
     cfg: &Cfg,
-) -> Result<Vec<(String, f64, f64)>, String> {
-    let days = store.trading_days()?;
+) -> Vec<(String, f64, f64)> {
     if days.is_empty() {
-        return Ok(Vec::new());
+        return Vec::new();
     }
     let mut cash = cfg.capital;
-    let mut net: HashMap<&str, i64> = HashMap::new();
-    let (mut ci, mut ti) = (0usize, 0usize);
+    // 股数用 f64：送转后不再必然整数（比例带 float32 噪声时会出现小数股）。
+    // 无事件时值恒为整数的精确表示，与原 i64 路径逐位一致（整数和 < 2^53 无舍入）。
+    let mut net: HashMap<&str, f64> = HashMap::new();
+    let (mut ci, mut ti, mut ai) = (0usize, 0usize, 0usize);
     let mut out = Vec::with_capacity(days.len());
-    for day in &days {
+    for day in days {
         while ci < cash_log.len() && cash_log[ci].0.as_str() <= day.as_str() {
             cash = cash_log[ci].1;
             ci += 1;
         }
+        // 除权日：先调整已有持仓股数（成本不影响权益 mark，只在卖出时进盈亏）
+        while ai < applied.len() && applied[ai].ex_date.as_str() <= day.as_str() {
+            let a = &applied[ai];
+            if let Some(q) = net.get_mut(a.ts_code.as_str()) {
+                *q *= a.qty_scale;
+            }
+            ai += 1;
+        }
         while ti < trades.len() && trades[ti].date.as_str() <= day.as_str() {
             let t = &trades[ti];
-            let q = net.entry(t.ts_code.as_str()).or_insert(0);
-            *q += if t.side == "buy" { t.qty } else { -t.qty };
+            let q = net.entry(t.ts_code.as_str()).or_insert(0.0);
+            *q += if t.side == "buy" {
+                t.qty as f64
+            } else {
+                -(t.qty as f64)
+            };
             ti += 1;
         }
         let mut pos = 0.0;
         for (code, q) in &net {
-            if *q != 0
+            // 持仓市值 = **原始价**日收盘 × 股数（绝对量；day_close 有 raw_close 时即原始价），
+            // 与成交价同口径 —— 权益/绩效因此是真实资金口径，而非复权价口径
+            if *q != 0.0
                 && let Some(close) = store.day_close_of(code, day)
             {
-                pos += (*q as f64) * close;
+                pos += *q * close;
             }
         }
         out.push((day.clone(), cash, cash + pos));
     }
-    Ok(out)
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -599,6 +732,8 @@ mod tests {
         sell_fill: None,
         max_positions: 0,
         emit_state: None,
+        // 旧行为基线：**不启用**事件表（除权除息用例各自显式打开）
+        xdxr: None,
     };
 
     /// 验收①：正常回合一轮，逐笔独立公式对拍（费用/滑点/整手/T+1/权益）
@@ -1333,6 +1468,706 @@ mod tests {
         let buy = &s.trades[0];
         assert_eq!(buy.time, "2024-01-04 09:35:00");
         assert_eq!(buy.defers, 1, "同日 4 根 block 只计 1 天顺延");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -----------------------------------------------------------------------
+    // 信号/撮合双视图（2026-09-29）：raw_* 列 → 撮合价/涨跌停/市值走原始价；
+    // 无 raw 列的旧 bars 逐位兼容（回退分支见 Bar::exec_open/exec_close）
+    // -----------------------------------------------------------------------
+
+    /// 双视图 bars fixture（13 列 = 8 必需 + raw 四列 + adj_factor）+ decisions（3 列）
+    fn fixture_raw(bars_rows: &[&str], dec_rows: &[&str]) -> (String, String, String) {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("strategy_rs_r{}_{}", std::process::id(), n));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rows = |rs: &[&str]| -> String {
+            rs.iter()
+                .map(|r| format!("({r})"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let bars = dir
+            .join(format!("b{n}.parquet"))
+            .to_string_lossy()
+            .to_string();
+        let dec = dir
+            .join(format!("d{n}.parquet"))
+            .to_string_lossy()
+            .to_string();
+        let con = duckdb::Connection::open(":memory:").unwrap();
+        con.execute(
+            &format!(
+                "COPY (SELECT * FROM (VALUES {}) AS v\
+                 (ts_code, time, open, high, low, close, \
+                 raw_open, raw_high, raw_low, raw_close, adj_factor, vol, amount)) \
+                 TO '{}' (FORMAT PARQUET)",
+                rows(bars_rows),
+                bars.replace('\'', "''")
+            ),
+            [],
+        )
+        .unwrap();
+        con.execute(
+            &format!(
+                "COPY (SELECT * FROM (VALUES {}) AS v(ts_code, time, action)) \
+                 TO '{}' (FORMAT PARQUET)",
+                rows(dec_rows),
+                dec.replace('\'', "''")
+            ),
+            [],
+        )
+        .unwrap();
+        (bars, dec, dir.to_string_lossy().to_string())
+    }
+
+    /// 撮合价取自 **raw_open**（原始价）：后复权 = 原始价 × 8，误用后复权 open 会差 8 倍
+    #[test]
+    fn fill_price_uses_raw_open_and_raw_mark() {
+        // adj_factor 恒 8；D1 raw close 10.5 → D2 raw close 11.2 = +6.7%（非涨停，可成交）
+        let bars = [
+            "'000001.SZ','2024-01-02',80.0,84.0,79.2,84.0,10.0,10.5,9.9,10.5,8.0,1000.0,10000.0",
+            "'000001.SZ','2024-01-03',88.0,90.4,87.2,89.6,11.0,11.3,10.9,11.2,8.0,1000.0,11000.0",
+        ];
+        let dec = ["'000001.SZ','2024-01-02','buy'"];
+        let (b, d, dir) = fixture_raw(&bars, &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let s = run(&store, None, &F).expect("run");
+        assert!(s.rejects.is_empty(), "不应有拒单: {:?}", s.rejects);
+        assert_eq!(s.trades.len(), 1);
+        let t = &s.trades[0];
+        assert_eq!(t.time, "2024-01-03", "NextOpen：决策次根成交");
+        // 成交价 = round_n(raw_open 11.0 × (1+滑点 1bp), 4)；误用后复权 open 88.0 会得 88.0088
+        let eff = sim_core::fmt::round_n(11.0 * (1.0 + 1.0 / 10_000.0), 4);
+        assert!(
+            (t.price - eff).abs() < 1e-9,
+            "成交价 {} vs 原始价推算 {}",
+            t.price,
+            eff
+        );
+        // 手数同样按原始价推（95 万 / 11.0 → 863 手）；误用 88.0 只会得 10700 股
+        assert_eq!(t.qty, 86_300, "手数须按原始价算");
+        // 权益 mark = raw_close × 股数（误用后复权 89.6 → 权益 7.7M 级）
+        let exp_eq = s.cash_final + 86_300.0 * 11.2;
+        assert!(
+            (s.equity.last().unwrap().2 - exp_eq).abs() < 0.01,
+            "权益 {} vs 原始价 mark {}",
+            s.equity.last().unwrap().2,
+            exp_eq
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 涨跌停判定用**原始价**：除权日 adj_factor 变化（8 → 4）时后复权口径与原始价口径
+    /// 给出**相反**结论 —— 只有两侧同用原始价才判得对（若用错会误判）
+    #[test]
+    fn limit_check_uses_raw_close_across_factor_change() {
+        // D1: f=8 → 后复权 80.0 / 原始价 10.0
+        // D2: f=4 → 后复权 46.0 / 原始价 11.5 → 原始价 +15% = 涨停（拦买）；后复权 46/80 = −42.5% = 跌停（不拦买）
+        // D3: f=4 → 后复权 46.4 / 原始价 11.6 → 原始价 +0.87%（放行）；后复权 46.4 vs 原始价前收 11.5 = +303%（会误拦）
+        let bars = [
+            "'000001.SZ','2024-01-02',79.2,80.8,78.4,80.0,9.9,10.1,9.8,10.0,8.0,1000.0,10000.0",
+            "'000001.SZ','2024-01-03',45.6,46.4,45.2,46.0,11.4,11.6,11.3,11.5,4.0,1000.0,11000.0",
+            "'000001.SZ','2024-01-04',46.4,47.2,46.0,46.4,11.6,11.8,11.5,11.6,4.0,1000.0,12000.0",
+        ];
+        let dec = ["'000001.SZ','2024-01-02','buy'"];
+        let (b, d, dir) = fixture_raw(&bars, &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let s = run(&store, None, &F).expect("run");
+        assert_eq!(s.trades.len(), 1, "应顺延到 D3 成交: {:?}", s.rejects);
+        let t = &s.trades[0];
+        assert_eq!(t.time, "2024-01-04", "D2 原始价涨停被拦、D3 放行");
+        assert_eq!(
+            t.defers, 1,
+            "顺延 1 天（D2 原始价 +15% 涨停）—— 用后复权口径会得 0（误判跌停放行）"
+        );
+        let eff = sim_core::fmt::round_n(11.6 * (1.0 + 1.0 / 10_000.0), 4);
+        assert!(
+            (t.price - eff).abs() < 1e-9,
+            "成交价取 D3 raw_open 11.6: {}",
+            t.price
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 兼容性硬指标：无 raw 列的旧 bars 与「raw 列 == 信号价」（adj_factor=1）的双视图 bars
+    /// **逐位一致** —— 证明 raw 分支是纯回退、且改造没动无 raw 分支的任何一位
+    #[test]
+    fn legacy_without_raw_is_bitwise_identical_to_raw_equal_values() {
+        let legacy = [
+            "'000001.SZ','2024-01-02',10.0,10.6,9.9,10.5,1000.0,10000.0",
+            "'000001.SZ','2024-01-03',11.0,11.3,10.9,11.2,1000.0,11000.0",
+            "'000001.SZ','2024-01-04',12.0,12.6,11.9,12.5,1000.0,12000.0",
+        ];
+        // 同一组价原样复制进 raw 列（因子 1 → 两套视图经济含义完全相同）
+        let dual = [
+            "'000001.SZ','2024-01-02',10.0,10.6,9.9,10.5,10.0,10.6,9.9,10.5,1.0,1000.0,10000.0",
+            "'000001.SZ','2024-01-03',11.0,11.3,10.9,11.2,11.0,11.3,10.9,11.2,1.0,1000.0,11000.0",
+            "'000001.SZ','2024-01-04',12.0,12.6,11.9,12.5,12.0,12.6,11.9,12.5,1.0,1000.0,12000.0",
+        ];
+        let dec = [
+            "'000001.SZ','2024-01-02','buy'",
+            "'000001.SZ','2024-01-03','sell'",
+        ];
+        let (b1, d1, dir1) = fixture(&legacy, &dec);
+        let (b2, d2, dir2) = fixture_raw(&dual, &dec);
+        let s1 = run(&Store::open_ex(&b1, &d1, None).expect("open"), None, &F).expect("run");
+        let s2 = run(&Store::open_ex(&b2, &d2, None).expect("open"), None, &F).expect("run");
+
+        assert_eq!(s1.trades.len(), s2.trades.len(), "成交笔数须一致");
+        for (x, y) in s1.trades.iter().zip(s2.trades.iter()) {
+            assert_eq!(x.time, y.time);
+            assert_eq!(x.side, y.side);
+            assert_eq!(x.qty, y.qty);
+            assert_eq!(x.price.to_bits(), y.price.to_bits(), "成交价逐位");
+            assert_eq!(x.gross.to_bits(), y.gross.to_bits(), "成交金额逐位");
+            assert_eq!(x.fee.to_bits(), y.fee.to_bits(), "费用逐位");
+            assert_eq!(x.pnl.map(f64::to_bits), y.pnl.map(f64::to_bits), "盈亏逐位");
+            assert_eq!(x.defers, y.defers);
+        }
+        assert_eq!(s1.rejects.len(), s2.rejects.len(), "拒单数须一致");
+        assert_eq!(
+            s1.cash_final.to_bits(),
+            s2.cash_final.to_bits(),
+            "期末现金逐位"
+        );
+        assert_eq!(s1.pf_fees.to_bits(), s2.pf_fees.to_bits(), "总费用逐位");
+        assert_eq!(s1.equity.len(), s2.equity.len());
+        for ((da, ca, ea), (db, cb, eb)) in s1.equity.iter().zip(s2.equity.iter()) {
+            assert_eq!(da, db, "权益横轴日期");
+            assert_eq!(ca.to_bits(), cb.to_bits(), "日现金逐位");
+            assert_eq!(ea.to_bits(), eb.to_bits(), "日权益逐位");
+        }
+        let _ = std::fs::remove_dir_all(&dir1);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    // -----------------------------------------------------------------------
+    // 除权除息会计层（2026-09-29，复权口径改造 ③-3）
+    //
+    // 连续性容差恒用 **新股数 × 0.005 元**：交易所除权参考价保留 2 位小数 → 每股最多
+    // ±0.005 元的取整误差，乘以新股数即"市值 + 现金"连续性的合法上限；用绝对阈值会把
+    // 正常的取整误差误判成 bug（POC `_poc_会计层.py` 实测结论，本项目口径正本）。
+    // -----------------------------------------------------------------------
+
+    /// 带除权除息事件表的 fixture → (bars, decisions, xdxr 目录, 临时目录)。
+    ///
+    /// 事件表列与落盘正本 `parquet_v2\xdxr\<年>.parquet` 一致（多带 category 列 → 顺带验证
+    /// 额外列放行）；`ex_date` 写 `YYYYMMDD` 字符串（表的原始口径，装载层负责归一化成 ISO）；
+    /// 决策表带 qty 列（显式股数，便于逐股断言）。
+    fn fixture_ca(
+        bars_rows: &[&str],
+        dec_rows: &[&str],
+        xdxr_rows: &[&str],
+    ) -> (String, String, String, String) {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("strategy_rs_ca{}_{}", std::process::id(), n));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rows = |rs: &[&str]| -> String {
+            rs.iter()
+                .map(|r| format!("({r})"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let bars = dir.join("b.parquet").to_string_lossy().to_string();
+        let dec = dir.join("d.parquet").to_string_lossy().to_string();
+        let con = duckdb::Connection::open(":memory:").unwrap();
+        con.execute(
+            &format!(
+                "COPY (SELECT * FROM (VALUES {}) AS v\
+                 (ts_code, time, open, high, low, close, vol, amount)) \
+                 TO '{}' (FORMAT PARQUET)",
+                rows(bars_rows),
+                bars.replace('\'', "''")
+            ),
+            [],
+        )
+        .unwrap();
+        con.execute(
+            &format!(
+                "COPY (SELECT * FROM (VALUES {}) AS v(ts_code, time, action, qty)) \
+                 TO '{}' (FORMAT PARQUET)",
+                rows(dec_rows),
+                dec.replace('\'', "''")
+            ),
+            [],
+        )
+        .unwrap();
+        let xdir = dir.join("xdxr");
+        std::fs::create_dir_all(&xdir).unwrap();
+        con.execute(
+            &format!(
+                "COPY (SELECT * FROM (VALUES {}) AS v(ts_code, ex_date, category, \
+                 div_per_share, send_per_share, pei_per_share, pei_price)) \
+                 TO '{}' (FORMAT PARQUET)",
+                rows(xdxr_rows),
+                xdir.join("2024.parquet")
+                    .to_string_lossy()
+                    .replace('\'', "''")
+            ),
+            [],
+        )
+        .unwrap();
+        (
+            bars,
+            dec,
+            xdir.to_string_lossy().to_string(),
+            dir.to_string_lossy().to_string(),
+        )
+    }
+
+    /// 除权除息 ①：10 送 10 —— 股数翻倍、成本减半，除权日「持仓市值 + 现金」连续；
+    /// 除权后卖出的是**新股数**（漏做会计层只会卖 1000 股 = 凭空腰斩）
+    #[test]
+    fn xdxr_song_zhuan_doubles_shares_and_keeps_equity_continuous() {
+        // 01-02 买入 1000 股 @20；01-03 除权日（10 送 10 → 参考价 = 20/2 = 10.00）；
+        // 01-04 全部卖出（成交价 10.2）
+        let bars = [
+            "'000001.SZ','2024-01-01',20.0,20.0,20.0,20.0,1000.0,20000.0",
+            "'000001.SZ','2024-01-02',20.0,20.0,20.0,20.0,1000.0,20000.0",
+            "'000001.SZ','2024-01-03',10.0,10.0,10.0,10.0,1000.0,10000.0",
+            "'000001.SZ','2024-01-04',10.2,10.2,10.2,10.2,1000.0,10200.0",
+        ];
+        let dec = [
+            "'000001.SZ','2024-01-01','buy',1000",
+            "'000001.SZ','2024-01-03','sell',NULL",
+        ];
+        let xd = ["'000001.SZ','20240103',1,0.0,1.0,0.0,0.0"];
+        let (b, d, xdir, dir) = fixture_ca(&bars, &dec, &xd);
+        let sdir = std::path::Path::new(&dir).join("state");
+        let cfg = Cfg {
+            xdxr: Some(xdir),
+            emit_state: Some(sdir.to_string_lossy().replace('\\', "/")),
+            ..F
+        };
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let s = run(&store, None, &cfg).expect("run");
+
+        assert!(s.rejects.is_empty(), "不应有拒单: {:?}", s.rejects);
+        assert_eq!(s.trades.len(), 2);
+        assert_eq!(s.trades[0].qty, 1000, "买入 1000 股");
+        let sell = &s.trades[1];
+        assert_eq!(sell.time, "2024-01-04");
+        // ★ 核心：除权后持仓 2000 股，卖出的就是 2000 股
+        assert_eq!(sell.qty, 2000, "10 送 10 → 1000 股变 2000 股");
+        // 成交价仍取除权后的**真实价**（10.2），不做任何复权折算
+        let eff = sim_core::fmt::round_n(10.2 * (1.0 - 1.0 / 10_000.0), 4);
+        assert!((sell.price - eff).abs() < 1e-9, "成交价 {}", sell.price);
+        // 盈亏独立手算（不复用被测逻辑）：成本 = 1000 股买入全成本（送转后总额不变），
+        // 卖出 2000 股按 10.2 → 只赚"10.2 vs 除权参考价 10.0"这段真实涨幅
+        let eff_buy = 20.0 * (1.0 + 1.0 / 10_000.0);
+        let gross_buy: f64 = eff_buy * 1000.0;
+        let cost_basis = gross_buy + f64::max(gross_buy * 0.00025, 5.0);
+        let gross_sell: f64 = 10.2 * (1.0 - 1.0 / 10_000.0) * 2000.0;
+        let fee_sell = f64::max(gross_sell * 0.00025, 5.0) + gross_sell * 0.0005;
+        let exp_pnl = gross_sell - fee_sell - cost_basis;
+        let pnl = sell.pnl.unwrap();
+        assert!((pnl - exp_pnl).abs() < 0.05, "盈亏 {pnl} vs 手算 {exp_pnl}");
+        assert!(
+            pnl > -100.0,
+            "除权前后应只差费用与真实涨幅（{pnl}）—— 漏做会计层会凭空亏 ~50%"
+        );
+
+        // 连续性断言：除权日「持仓市值 + 现金」连续（容差 = 新股数 × 0.005）
+        let (_, cash_pre, eq_pre) = s.equity[1]; // 01-02：除权前，1000 股 × 20.0
+        let (_, cash_ex, eq_ex) = s.equity[2]; // 01-03：除权日，2000 股 × 10.0（= 参考价）
+        assert_eq!(
+            cash_pre.to_bits(),
+            cash_ex.to_bits(),
+            "无分红则除权日现金不变"
+        );
+        let tol = 2000.0 * 0.005;
+        assert!(
+            (eq_ex - eq_pre).abs() <= tol,
+            "除权日权益须连续：{eq_pre} → {eq_ex}（容差 新股数×0.005 = {tol}）"
+        );
+
+        // 可观测账
+        assert_eq!(s.ca.events_loaded, 1);
+        assert_eq!(s.ca.applied, 1, "对持仓实际应用 1 次");
+        assert_eq!(s.ca.send_shares, 1000.0, "送转新增 1000 股");
+        assert_eq!(s.ca.dividends, 0.0);
+
+        // 状态三件套：positions 的 entry_price 也必须摊薄（否则策略侧 close/entry 比值失真）
+        let con = duckdb::Connection::open(":memory:").unwrap();
+        let pos: Vec<(String, i64, f64)> = {
+            let mut st = con
+                .prepare(&format!(
+                    "SELECT date, qty, entry_price FROM read_parquet('{}/positions.parquet') \
+                     ORDER BY date",
+                    sdir.to_string_lossy().replace('\\', "/")
+                ))
+                .unwrap();
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .flatten()
+                .collect()
+        };
+        assert_eq!(
+            pos.len(),
+            2,
+            "01-02 / 01-03 两个持仓日（01-04 已清仓）: {pos:?}"
+        );
+        assert_eq!(pos[0].1, 1000);
+        assert_eq!(pos[1].0, "2024-01-03");
+        assert_eq!(pos[1].1, 2000, "除权日起持仓行股数翻倍");
+        assert!(
+            (pos[1].2 - pos[0].2 / 2.0).abs() < 1e-9,
+            "entry_price 须随送转摊薄（{} → {}）",
+            pos[0].2,
+            pos[1].2
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 除权除息 ②：现金分红 —— 股数不变、现金按**除权前股数**增加；除权日权益连续
+    #[test]
+    fn xdxr_cash_dividend_credits_cash_only() {
+        // 每股派 0.5 → 除权参考价 = 20 − 0.5 = 19.50
+        let bars = [
+            "'000001.SZ','2024-01-01',20.0,20.0,20.0,20.0,1000.0,20000.0",
+            "'000001.SZ','2024-01-02',20.0,20.0,20.0,20.0,1000.0,20000.0",
+            "'000001.SZ','2024-01-03',19.5,19.5,19.5,19.5,1000.0,19500.0",
+            "'000001.SZ','2024-01-04',19.6,19.6,19.6,19.6,1000.0,19600.0",
+        ];
+        let dec = [
+            "'000001.SZ','2024-01-01','buy',1000",
+            "'000001.SZ','2024-01-03','sell',NULL",
+        ];
+        let xd = ["'000001.SZ','20240103',1,0.5,0.0,0.0,0.0"];
+        let (b, d, xdir, dir) = fixture_ca(&bars, &dec, &xd);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let s = run(
+            &store,
+            None,
+            &Cfg {
+                xdxr: Some(xdir.clone()),
+                ..F
+            },
+        )
+        .expect("run");
+        assert!(s.rejects.is_empty(), "不应有拒单: {:?}", s.rejects);
+        // 股数不变（分红不改变股数）：卖出仍为 1000 股
+        assert_eq!(s.trades[1].qty, 1000, "现金分红不改股数");
+        // 现金增加 = 除权前股数 × 每股分红 = 1000 × 0.5
+        assert_eq!(s.ca.dividends, 500.0);
+        assert_eq!(s.ca.applied, 1);
+        assert_eq!(s.ca.send_shares, 0.0);
+        // 连续性：除权日权益与除权前一致（容差 = 新股数 × 0.005，此处股数不变）
+        let (cash_pre, eq_pre) = (s.equity[1].1, s.equity[1].2);
+        let (cash_ex, eq_ex) = (s.equity[2].1, s.equity[2].2);
+        assert!(
+            (cash_ex - (cash_pre + 500.0)).abs() < 1e-9,
+            "除权日现金 = 除权前现金 + 500（{cash_pre} → {cash_ex}）"
+        );
+        let tol = 1000.0 * 0.005;
+        assert!(
+            (eq_ex - eq_pre).abs() <= tol,
+            "除权日权益须连续：{eq_pre} → {eq_ex}（容差 {tol}）"
+        );
+
+        // 与"不启用事件表"的同一回测对拍：期末现金恰好多 500（分红是唯一差异）
+        let s0 = run(&store, None, &F).expect("run");
+        assert!(s0.ca.applied == 0, "无事件表 → 零应用");
+        assert!(
+            ((s.cash_final - s0.cash_final) - 500.0).abs() < 1e-9,
+            "期末现金差 {} 应为 500",
+            s.cash_final - s0.cash_final
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 除权除息 ③：配股 —— 现金充足则按除权前股数认购；不足则**整笔放弃**（两种都断言）
+    #[test]
+    fn xdxr_pei_applied_when_affordable_and_skipped_when_not() {
+        // 每股配 0.3 股、配股价 5 元 → 参考价 = (20 + 5×0.3) / 1.3 = 16.5385 → 16.54
+        let bars = [
+            "'000001.SZ','2024-01-01',20.0,20.0,20.0,20.0,1000.0,20000.0",
+            "'000001.SZ','2024-01-02',20.0,20.0,20.0,20.0,1000.0,20000.0",
+            "'000001.SZ','2024-01-03',16.54,16.54,16.54,16.54,1000.0,16540.0",
+            "'000001.SZ','2024-01-04',16.6,16.6,16.6,16.6,1000.0,16600.0",
+        ];
+        let dec = [
+            "'000001.SZ','2024-01-01','buy',1000",
+            "'000001.SZ','2024-01-03','sell',NULL",
+        ];
+        let xd = ["'000001.SZ','20240103',1,0.0,0.0,0.3,5.0"];
+        let (b, d, xdir, dir) = fixture_ca(&bars, &dec, &xd);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+
+        // (a) 现金充足（10 万本金买 1000 股后剩 ~98 万 ≥ 需 1500）→ 参与
+        let s = run(
+            &store,
+            None,
+            &Cfg {
+                xdxr: Some(xdir.clone()),
+                ..F
+            },
+        )
+        .expect("run");
+        assert!(s.rejects.is_empty(), "不应有拒单: {:?}", s.rejects);
+        assert_eq!(s.ca.pei_applied, 1, "应参与配股");
+        assert_eq!(s.ca.pei_skipped, 0);
+        assert_eq!(s.ca.pei_shares, 300.0, "认购 1000 × 0.3 股");
+        assert_eq!(s.ca.pei_cash, 1500.0, "支出 300 × 5 元");
+        assert_eq!(s.trades[1].qty, 1300, "配股后持仓 1300 股，卖出即 1300 股");
+        assert_eq!(s.ca.send_shares, 0.0, "无送转");
+        let (cash_pre, eq_pre) = (s.equity[1].1, s.equity[1].2);
+        let (cash_ex, eq_ex) = (s.equity[2].1, s.equity[2].2);
+        assert!(
+            (cash_ex - (cash_pre - 1500.0)).abs() < 1e-9,
+            "除权日现金 = 除权前 − 1500（{cash_pre} → {cash_ex}）"
+        );
+        // 连续性容差 = 新股数 × 0.005 = 6.5 元（参考价 16.5385 → 16.54 的取整误差 ×1300 ≈ 2 元）
+        let tol = 1300.0 * 0.005;
+        assert!(
+            (eq_ex - eq_pre).abs() <= tol,
+            "配股后权益须连续：{eq_pre} → {eq_ex}（容差 {tol}）"
+        );
+
+        // (b) 现金不足（本金 2.4 万买 1000 股后剩 ~4000 < 需 1000×1.0×5 = 5000）→ 放弃
+        //     每股配 1 股、配股价 5 元 → 参考价 = (20 + 5) / 2 = 12.50
+        let bars2 = [
+            "'000001.SZ','2024-01-01',20.0,20.0,20.0,20.0,1000.0,20000.0",
+            "'000001.SZ','2024-01-02',20.0,20.0,20.0,20.0,1000.0,20000.0",
+            "'000001.SZ','2024-01-03',12.5,12.5,12.5,12.5,1000.0,12500.0",
+            "'000001.SZ','2024-01-04',12.6,12.6,12.6,12.6,1000.0,12600.0",
+        ];
+        let xd2 = ["'000001.SZ','20240103',1,0.0,0.0,1.0,5.0"];
+        let (b2, d2, xdir2, dir2) = fixture_ca(&bars2, &dec, &xd2);
+        let store2 = Store::open_ex(&b2, &d2, None).expect("open");
+        let cfg2 = Cfg {
+            capital: 24_000.0,
+            xdxr: Some(xdir2),
+            ..F
+        };
+        let s2 = run(&store2, None, &cfg2).expect("run");
+        assert!(s2.rejects.is_empty(), "不应有拒单: {:?}", s2.rejects);
+        assert_eq!(s2.ca.pei_skipped, 1, "现金不足 → 放弃配股并计数");
+        assert_eq!(s2.ca.pei_applied, 0);
+        assert_eq!(s2.ca.pei_shares, 0.0);
+        assert_eq!(s2.trades[1].qty, 1000, "放弃配股 → 股数不变");
+        assert_eq!(
+            s2.equity[2].1.to_bits(),
+            s2.equity[1].1.to_bits(),
+            "放弃配股不动现金"
+        );
+        // 放弃配股 = 被稀释的**真实**亏损（参考价 12.5 vs 前收 20，而股数没变）——
+        // 这是会计层要如实反映的经济事实，不是"凭空跳空"
+        let lost = s2.equity[1].2 - s2.equity[2].2;
+        assert!(
+            (lost - 1000.0 * 7.5).abs() <= 1000.0 * 0.005,
+            "放弃配股的稀释损失 ≈ 1000 × (20 − 12.5)，实际 {lost}"
+        );
+        // 与不用事件表的同回测对拍：放弃配股是**严格无操作**（逐位一致）
+        let s2b = run(&store2, None, &cfg2_without(&cfg2)).expect("run");
+        assert_eq!(
+            s2.cash_final.to_bits(),
+            s2b.cash_final.to_bits(),
+            "放弃配股：现金逐位不变"
+        );
+        assert_eq!(s2.trades[1].qty, s2b.trades[1].qty);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    /// 同上但关掉事件表（`--no-xdxr` 语义）：配股放弃路径的逐位对照用
+    fn cfg2_without(cfg: &Cfg) -> Cfg {
+        Cfg {
+            xdxr: None,
+            emit_state: None,
+            ..cfg.clone()
+        }
+    }
+
+    /// 除权除息 ④（核心）：除权日**当天**成交 —— 用除权后的股数与除权后的真实价；
+    /// 漏做会计层会凭空亏损（同 fixture 关掉事件表即可复现 → 本用例必须能失败）
+    #[test]
+    fn xdxr_ex_date_fill_uses_post_ex_shares_and_price() {
+        // 01-02 买入 1000 股 @20；01-03 除权日 10 送 10（参考价 10.00）；01-02 的卖单在
+        // 除权日开盘成交（成交价 10.0 = 除权后真实价，股数 = 除权后 2000 股）
+        let bars = [
+            "'000001.SZ','2024-01-01',20.0,20.0,20.0,20.0,1000.0,20000.0",
+            "'000001.SZ','2024-01-02',20.0,20.0,20.0,20.0,1000.0,20000.0",
+            "'000001.SZ','2024-01-03',10.0,10.0,10.0,10.0,1000.0,10000.0",
+            "'000001.SZ','2024-01-04',10.1,10.1,10.1,10.1,1000.0,10100.0",
+            "'000001.SZ','2024-01-05',10.2,10.2,10.2,10.2,1000.0,10200.0",
+        ];
+        let dec = [
+            "'000001.SZ','2024-01-01','buy',1000",
+            "'000001.SZ','2024-01-02','sell',NULL",
+        ];
+        let xd = ["'000001.SZ','20240103',1,0.0,1.0,0.0,0.0"];
+        let (b, d, xdir, dir) = fixture_ca(&bars, &dec, &xd);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let s = run(
+            &store,
+            None,
+            &Cfg {
+                xdxr: Some(xdir),
+                ..F
+            },
+        )
+        .expect("run");
+
+        assert!(
+            s.rejects.is_empty(),
+            "除权日不应被判跌停（涨跌停基准用除权参考价 10.00 = 前收 20/2）: {:?}",
+            s.rejects
+        );
+        let sell = s.trades.iter().find(|t| t.side == "sell").unwrap();
+        assert_eq!(
+            sell.time, "2024-01-03",
+            "除权日当天成交（未被误判跌停顺延）"
+        );
+        assert_eq!(sell.defers, 0);
+        // 成交价 = 除权后的真实价（bar 的 10.0），股数 = 除权后的 2000 股
+        let eff = sim_core::fmt::round_n(10.0 * (1.0 - 1.0 / 10_000.0), 4);
+        assert!((sell.price - eff).abs() < 1e-9, "成交价 {}", sell.price);
+        assert_eq!(sell.qty, 2000, "除权日成交须用除权后股数");
+        let pnl = sell.pnl.unwrap();
+        assert!(pnl.abs() < 100.0, "除权日了结应≈打平（仅费用），实际 {pnl}");
+
+        // 反例（证明本用例能失败）：同一 fixture 关掉事件表 → 除权日被误判跌停（前收 20
+        // vs 除权价 10 = −50%），顺延到次日才成交，且只卖得出 1000 股 → 凭空亏 1 万级
+        //（真实价腰斩而股数没变 = 复权口径改造前的老 bug）
+        let s0 = run(&store, None, &F).expect("run");
+        let sell0 = s0.trades.iter().find(|t| t.side == "sell").unwrap();
+        assert_eq!(
+            sell0.time, "2024-01-04",
+            "漏做会计层 → 除权日被误判跌停、顺延一天"
+        );
+        assert_eq!(sell0.qty, 1000, "漏做会计层 → 只卖 1000 股");
+        assert!(
+            sell0.pnl.unwrap() < -9_000.0,
+            "漏做会计层 → 凭空亏损 {:?}（本用例必须能失败）",
+            sell0.pnl
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 除权除息 ⑤：除权日在**最后一笔成交之后** —— 收尾兜底仍要派息/调股数；
+    /// `ex_date > 区间末` 的**未来事件**（已公告未实施）必须剔除
+    #[test]
+    fn xdxr_after_last_fill_applied_and_future_events_dropped() {
+        // 01-02 买入后再无成交；01-04 除权（每股派 0.5 → 参考价 19.5）；
+        // 另有一条 2026 年的未来事件（已公告未实施）——区间末为 2024-01-05，不得生效
+        let bars = [
+            "'000001.SZ','2024-01-01',20.0,20.0,20.0,20.0,1000.0,20000.0",
+            "'000001.SZ','2024-01-02',20.0,20.0,20.0,20.0,1000.0,20000.0",
+            "'000001.SZ','2024-01-03',20.0,20.0,20.0,20.0,1000.0,20000.0",
+            "'000001.SZ','2024-01-04',19.5,19.5,19.5,19.5,1000.0,19500.0",
+            "'000001.SZ','2024-01-05',19.6,19.6,19.6,19.6,1000.0,19600.0",
+        ];
+        let dec = ["'000001.SZ','2024-01-01','buy',1000"];
+        let xd = [
+            "'000001.SZ','20240104',1,0.5,0.0,0.0,0.0",
+            "'000001.SZ','20260101',1,9.9,9.9,0.0,0.0",
+        ];
+        let (b, d, xdir, dir) = fixture_ca(&bars, &dec, &xd);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let s = run(
+            &store,
+            None,
+            &Cfg {
+                xdxr: Some(xdir),
+                ..F
+            },
+        )
+        .expect("run");
+        assert_eq!(s.ca.events_loaded, 2, "两条事件都装进来了（标的在决策里）");
+        assert_eq!(s.ca.applied, 1, "只应用区间内的 1 条；未来事件被剔除");
+        assert_eq!(s.ca.dividends, 500.0, "收尾兜底仍派息");
+        // 期末现金 = 买入后现金 + 500（持仓未卖，现金只多这笔分红）
+        let cash_after_buy = s.equity[1].1;
+        assert!(
+            (s.cash_final - (cash_after_buy + 500.0)).abs() < 1e-9,
+            "期末现金 {} 应含最后一笔成交之后的除权派息",
+            s.cash_final
+        );
+        // 除权日权益连续（容差 = 新股数 × 0.005）
+        let (eq_pre, eq_ex) = (s.equity[2].2, s.equity[3].2);
+        assert!(
+            (eq_ex - eq_pre).abs() <= 1000.0 * 0.005,
+            "除权日权益须连续：{eq_pre} → {eq_ex}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 兼容性硬指标：事件表**缺失**或**该股无事件** → 与改造前逐位一致（to_bits 对拍）
+    #[test]
+    fn no_xdxr_events_is_bitwise_identical() {
+        let bars = [
+            "'000001.SZ','2024-01-02',10.0,10.6,9.9,10.5,1000.0,10000.0",
+            "'000001.SZ','2024-01-03',11.0,11.3,10.9,11.2,1000.0,11000.0",
+            "'000001.SZ','2024-01-04',12.0,12.6,11.9,12.5,1000.0,12000.0",
+        ];
+        let dec = [
+            "'000001.SZ','2024-01-02','buy',1000",
+            "'000001.SZ','2024-01-03','sell',NULL",
+        ];
+        // 事件表里只有**别的标的**的事件（本回测不持有 → 会计层无从生效）
+        let xd = ["'999999.SZ','20240103',1,1.0,1.0,0.0,0.0"];
+        let (b, d, xdir, dir) = fixture_ca(&bars, &dec, &xd);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+
+        // A 关表 / B 表路径不存在（静默降级）/ C 表在但该股无事件
+        let sa = run(&store, None, &F).expect("run");
+        let sb = run(
+            &store,
+            None,
+            &Cfg {
+                xdxr: Some(format!("{dir}/no_such_dir")),
+                ..F
+            },
+        )
+        .expect("run（缺失事件表须静默降级）");
+        let sc = run(
+            &store,
+            None,
+            &Cfg {
+                xdxr: Some(xdir),
+                ..F
+            },
+        )
+        .expect("run");
+
+        for (tag, s) in [("缺失", &sb), ("无事件", &sc)] {
+            assert_eq!(s.ca.events_loaded, 0, "{tag}：装载 0 条事件");
+            assert_eq!(s.ca.applied, 0, "{tag}：应用 0 次");
+            assert_eq!(s.trades.len(), sa.trades.len(), "{tag}：成交笔数");
+            for (x, y) in sa.trades.iter().zip(s.trades.iter()) {
+                assert_eq!(x.time, y.time);
+                assert_eq!(x.side, y.side);
+                assert_eq!(x.qty, y.qty);
+                assert_eq!(x.price.to_bits(), y.price.to_bits(), "{tag}：成交价逐位");
+                assert_eq!(x.gross.to_bits(), y.gross.to_bits(), "{tag}：成交金额逐位");
+                assert_eq!(x.fee.to_bits(), y.fee.to_bits(), "{tag}：费用逐位");
+                assert_eq!(
+                    x.pnl.map(f64::to_bits),
+                    y.pnl.map(f64::to_bits),
+                    "{tag}：盈亏逐位"
+                );
+                assert_eq!(x.defers, y.defers);
+            }
+            assert_eq!(s.rejects.len(), sa.rejects.len(), "{tag}：拒单数");
+            assert_eq!(
+                s.cash_final.to_bits(),
+                sa.cash_final.to_bits(),
+                "{tag}：期末现金逐位"
+            );
+            assert_eq!(
+                s.pf_fees.to_bits(),
+                sa.pf_fees.to_bits(),
+                "{tag}：总费用逐位"
+            );
+            assert_eq!(s.equity.len(), sa.equity.len(), "{tag}：权益点数");
+            for ((d1, c1, e1), (d2, c2, e2)) in sa.equity.iter().zip(s.equity.iter()) {
+                assert_eq!(d1, d2, "{tag}：权益横轴日期");
+                assert_eq!(c1.to_bits(), c2.to_bits(), "{tag}：日现金逐位");
+                assert_eq!(e1.to_bits(), e2.to_bits(), "{tag}：日权益逐位");
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

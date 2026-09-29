@@ -296,14 +296,97 @@ def mode_extend():
     notify_backup()
 
 
+# ---------------------------------------------------------------- 事件明细落地
+
+XDXR_DIR = ROOT / "parquet_v2" / "xdxr"
+
+
+def mode_dump_events(args):
+    """把 xdxr 除权除息**明细**落地为事件表（除权除息会计层的数据前提）。
+
+    为什么需要（2026-09-29）：会计层要区分「送转 / 现金分红 / 配股」——
+    送转要调股数与成本价、分红要记现金流入、配股要现金流+股数，三者处理方式完全不同，
+    而**从因子变化反推不出来**（同一个跳变可能是送转也可能是分红）。
+    此前明细每次现从通达信拉、用完即弃，只落了算好的因子；本模式把明细落成**不可变事实**。
+
+    行业对照：zipline 的 bundle = "pricing data, **adjustment data**, and an asset database"，
+    本表即其中的 adjustment data；qlib 只靠 `$factor` 一个数够用，是因为它不做会计层。
+
+    口径：`div_per_share / send_per_share / pei_per_share` 均为**每股**（源为每 10 股，已 ÷10）；
+    `ex_date` 为除权日 YYYYMMDD；`category` 保留源分类（1/2/3）。
+    落盘：`parquet_v2/xdxr/<年>.parquet`（按除权日年份分片，与 adj_factor 同风格，原子落盘）。
+    """
+    codes = universe_all()
+    if args.限:
+        codes = codes[: args.限]
+    api = xdxr_api()
+    rows = []
+    t0 = time.time()
+    try:
+        for k, c in enumerate(codes, 1):
+            try:
+                evs = api.get_xdxr_info(market_of(c), c.split(".")[0]) or []
+            except Exception:
+                evs = []
+            for ev in evs:
+                ed = event_date(ev)
+                cat = ev.get("category")
+                if not ed or cat not in (1, 2, 3):
+                    continue
+                rows.append((
+                    c, ed, int(cat),
+                    float(ev.get("fenhong") or 0) / 10.0,       # 每股现金分红
+                    float(ev.get("songzhuangu") or 0) / 10.0,   # 每股送转
+                    float(ev.get("peigu") or 0) / 10.0,         # 每股配股
+                    float(ev.get("peigujia") or 0),             # 配股价
+                ))
+            if k % 500 == 0:
+                log(f"  xdxr {k}/{len(codes)}  事件 {len(rows)} 条  已用 {time.time()-t0:.0f}s")
+    finally:
+        api.disconnect()
+
+    if not rows:
+        log("！未取到任何除权除息事件（检查通达信协议/网络）")
+        return
+    df = pd.DataFrame(rows, columns=[
+        "ts_code", "ex_date", "category",
+        "div_per_share", "send_per_share", "pei_per_share", "pei_price"])
+    df = df.drop_duplicates(subset=["ts_code", "ex_date", "category"])
+    XDXR_DIR.mkdir(parents=True, exist_ok=True)
+    n_year = 0
+    for ym, g in df.groupby(df["ex_date"].str[:4]):
+        out = XDXR_DIR / f"{ym}.parquet"
+        tmp = str(out) + ".tmp"
+        old = pd.read_parquet(out) if out.exists() else None
+        if old is not None:
+            g = pd.concat([old, g], ignore_index=True).drop_duplicates(
+                subset=["ts_code", "ex_date", "category"])
+        g.sort_values(["ex_date", "ts_code"]).to_parquet(tmp, index=False)
+        os.replace(tmp, out)
+        n_year += 1
+        log(f"  {out.name}: {len(g):,} 条")
+    n_div = int((df["div_per_share"] > 0).sum())
+    n_send = int((df["send_per_share"] > 0).sum())
+    n_pei = int((df["pei_per_share"] > 0).sum())
+    log(f"落地事件 {len(df):,} 条 / {df['ts_code'].nunique()} 只 / {n_year} 个年份分片 → {XDXR_DIR}")
+    log(f"  含现金分红 {n_div:,} 条 / 送转 {n_send:,} 条 / 配股 {n_pei:,} 条")
+    # 数据写方钩子：让 backup auto 判断要不要打快照（锚点变了才打）
+    notify_backup()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--校准", action="store_true")
+    ap.add_argument("--落地事件", action="store_true",
+                    help="把 xdxr 除权除息明细落成事件表（parquet_v2/xdxr/），供会计层消费")
+    ap.add_argument("--限", type=int, default=0, help="只处理前 N 只（测试用，0=全部）")
     ap.add_argument("--样本数", type=int, default=120)
     ap.add_argument("--每标的", type=int, default=6)
     args = ap.parse_args()
     if args.校准:
         mode_calibrate(args)
+    elif args.落地事件:
+        mode_dump_events(args)
     else:
         mode_extend()
 

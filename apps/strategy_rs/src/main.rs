@@ -7,6 +7,7 @@
 //!
 //! 手写参数解析（不引 clap —— 项目惯例）；依赖只有 duckdb（features 同 md_tools，零冷编）。
 #![allow(linker_messages)] // MSVC link.exe stdout noise
+mod ca;
 mod emit;
 mod engine;
 mod input;
@@ -28,11 +29,14 @@ strategy —— A-data 策略层（阶段 3：撮合引擎）
   strategy backtest --bars <bars.parquet> --decisions <decisions.parquet>
                     [--capital N] [--size-fraction F] [--defer-max N] [--limit-tol T]
                     [--fill-mode next_open|next_close|close] [--sell-fill next_open|next_close|close] [--max-positions N]
+                    [--xdxr <目录|parquet>] [--no-xdxr]
                     [--trial --emit-state <dir>] [--top N] [--json]
   strategy pool <子命令> [--json]    股票池独立区块（ducklake_pools）—— 详情 strategy pool --help
 
 参数：
-  --bars          bar 快照 parquet（列：ts_code,time,open,high,low,close,vol,amount）
+  --bars          bar 快照 parquet（必需列：ts_code,time,open,high,low,close,vol,amount；额外列放行。
+                  可选 raw_open/raw_high/raw_low/raw_close = 原始价（双视图 bars=lake2）——
+                  有则撮合价/涨跌停/市值走原始价，无则回退 open/close = 旧行为）
   --bars-intraday 分钟成交快照（可选，双快照模式）：成交 bar 查找走它（决策 time 须为
                   分钟刻度），权益/prev_close/持仓重放仍走 --bars 日线快照；快照须已按
                   决策日期窗窗口化导出
@@ -45,6 +49,10 @@ strategy —— A-data 策略层（阶段 3：撮合引擎）
   --fill-mode     成交时点：next_open（默认，次根开盘）| next_close（次根收盘，择时双基准的
                   「收盘买」端）| close（当根收盘，**对齐 sim_train**）
   --max-positions 持仓槽位上限（机制：0=不限；数字由策略给 —— 加仓不占新槽）
+  --xdxr          除权除息事件表（目录或单个 .parquet；默认 F:\\A-data\\parquet_v2\\xdxr）：
+                  除权日开盘前调整持仓（分红入现金 / 配股（现金不足放弃）/ 送转翻股数摊薄成本），
+                  当日涨跌停基准用除权参考价 —— 不开则除权日持仓会凭空跳空
+  --no-xdxr       关闭除权除息会计层（等价于事件表不存在：旧行为逐位一致）
   --trial         试跑模式（须配合 --emit-state）
   --emit-state    状态三件套输出目录（trades/positions/equity parquet —— manage 契约 §2）
   --top           人读输出展示的前 N 笔交易（默认 20）
@@ -101,6 +109,8 @@ struct BacktestArgs {
     max_positions: usize,
     trial: bool,
     emit_state: String,
+    /// 除权除息事件表（目录或单文件；空串 = 关闭会计层）
+    xdxr: String,
 }
 
 fn cmd_backtest(args: &[String]) -> ExitCode {
@@ -151,6 +161,8 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
         max_positions: 0,
         trial: false,
         emit_state: String::new(),
+        // 默认吃标准事件表；表不存在时引擎静默降级为"无事件"（旧回测行为不变）
+        xdxr: crate::ca::DEFAULT_DIR.to_string(),
     };
     let mut i = 0usize;
     let take = |i: &mut usize, name: &str| -> Result<String, String> {
@@ -234,6 +246,8 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
             }
             "--trial" => a.trial = true,
             "--emit-state" => a.emit_state = take(&mut i, "--emit-state")?,
+            "--xdxr" => a.xdxr = take(&mut i, "--xdxr")?,
+            "--no-xdxr" => a.xdxr = String::new(),
             "--json" => a.json = true,
             other if other.starts_with('-') => {
                 return Err(format!("bad_args: 未知参数 {other}"));
@@ -280,6 +294,12 @@ fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             None
         } else {
             Some(a.emit_state.clone())
+        },
+        // 空串 = --no-xdxr（关闭会计层）；路径不存在由 ca::load 静默降级
+        xdxr: if a.xdxr.is_empty() {
+            None
+        } else {
+            Some(a.xdxr.clone())
         },
     };
     let s = engine::run(&store, intraday.as_ref(), &cfg)?;
@@ -336,10 +356,24 @@ fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
                "equity_days": st.equity_days})
     });
     let final_eq = eq_vals.last().copied().unwrap_or(a.capital);
+    // 除权除息会计层可观测账（验收看 corporate_actions_applied / pei_skipped）
+    let ca = &s.ca;
+    let ca_json = json!({
+        "corporate_actions_applied": ca.applied,
+        "events_loaded": ca.events_loaded,
+        "dividends": sim_core::fmt::round_n(ca.dividends, 2),
+        "send_shares": sim_core::fmt::round_n(ca.send_shares, 4),
+        "pei_applied": ca.pei_applied,
+        "pei_shares": sim_core::fmt::round_n(ca.pei_shares, 4),
+        "pei_cash": sim_core::fmt::round_n(ca.pei_cash, 2),
+        "pei_skipped": ca.pei_skipped,
+        "path": ca.path,
+    });
     Ok(json!({
         "config": {"capital": a.capital, "size_fraction": a.size_fraction,
                    "defer_max": a.defer_max, "limit_tol": a.limit_tol,
-                   "max_positions": a.max_positions, "trial": a.trial},
+                   "max_positions": a.max_positions, "trial": a.trial,
+                   "xdxr": a.xdxr},
         "perf": {
             "total_return": sim_core::fmt::round_n(m.total_return, 6),
             "annualized": sim_core::fmt::round_n(m.annualized, 6),
@@ -359,6 +393,7 @@ fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             "equity_points": s.equity.len() as u64,
             "codes": store.codes().len() as u64,
         },
+        "corporate_actions": ca_json,
         "state": state_json,
         "trades": trades_json,
         "rejects": rejects_json,
@@ -407,6 +442,25 @@ fn human_view(data: &serde_json::Value, top: usize) -> String {
             st["positions"],
             st["equity_days"],
             st["dir"].as_str().unwrap_or("")
+        ));
+    }
+    // 除权除息会计层（有事件才打印；无事件 = 旧行为，不占版面）
+    if let Some(ca) = data.get("corporate_actions")
+        && ca
+            .get("corporate_actions_applied")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+            > 0
+    {
+        out.push_str(&format!(
+            "  除权除息：事件 {} 次（分红 {}  送转 {} 股  配股 {} 次/{} 股/{} 元  放弃 {}）\n",
+            ca["corporate_actions_applied"],
+            group_fixed(g(ca, "dividends"), 2),
+            group_fixed(g(ca, "send_shares"), 2),
+            ca["pei_applied"],
+            group_fixed(g(ca, "pei_shares"), 2),
+            group_fixed(g(ca, "pei_cash"), 2),
+            ca["pei_skipped"],
         ));
     }
 

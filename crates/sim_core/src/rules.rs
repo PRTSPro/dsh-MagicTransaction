@@ -1,5 +1,7 @@
 //! A 股交易约束判定 —— 对齐 rules.py（口径见源文件头：零成交=停牌、
 //! 收盘涨跌幅触限=封板、限幅按板块/代码段推断，ST 5% 未建模）。
+//! 价格口径：涨跌幅是**绝对量**判定 → 用**原始价**（调用方保证 close 与 prev 同视图，
+//! 见 bar_flags 注释）；本模块不做任何复权换算。
 pub const LIMIT_TOL: f64 = 0.002;
 
 /// 对齐 limit_pct：优先 stock_universe.market，缺失时按代码段推断
@@ -34,7 +36,12 @@ pub fn limit_pct(code: &str, market: Option<&str>) -> f64 {
 }
 
 /// 对齐 bar_flags：停牌/涨停/跌停标签（停牌可与涨跌停叠加）；
-/// Python 的 prev_close 真值且 close 非 None 才判涨跌停 —— 对应 prev 为 None/0 时跳过
+/// Python 的 prev_close 真值且 close 非 None 才判涨跌停 —— 对应 prev 为 None/0 时跳过。
+///
+/// ⚠ `close` 与 `prev` **必须同口径**（只做比值，函数本身不关心是哪套视图）：
+/// strategy 引擎传**原始价**（绝对量路径：撮合视图收盘 + 原始价日收盘），
+/// 混用后复权价与原始价会算出差 adj_factor 倍的荒谬涨跌幅（除权日尤甚）；
+/// sim_train 传其行情层同源收盘（day_adj 与 prev_close 同视图）。
 pub fn bar_flags(
     vol: Option<i64>,
     close: Option<f64>,

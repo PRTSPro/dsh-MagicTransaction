@@ -6,6 +6,14 @@
 //!
 //! 涨跌停的 prev_close 口径对齐 sim_train：**始终用同标的前一交易日的日线收盘**
 //! （sim_train 的 market.prev_close 恒查 day_adj；此处从快照按日聚合推导，等价）。
+//!
+//! **信号/撮合双视图（2026-09-29）**：bars 快照若带 `raw_open/raw_high/raw_low/raw_close`
+//! 四列（上游 `bars="lake2"` 双视图装配），这四列是**原始价**（撮合视图），而
+//! `open/high/low/close` 是**后复权价**（信号视图：历史不变、可复现）。
+//! 本文件的取价一律「**有 raw 用 raw，否则回退 close/open**」（旧 bars 无 raw 列 → 逐位回退旧行为）：
+//! prev_close 基准（涨跌停判定）与日收盘（权益 mark）都必须用**真实价** —— 否则
+//! 「后复权价 vs 原始价前收盘」混算会得出荒谬涨跌幅（差 adj_factor 倍）。
+//! 价格类**信号**判断不在这里：由上游 Python 用后复权算好写进 decisions。
 use std::collections::HashMap;
 
 use duckdb::Connection;
@@ -13,12 +21,45 @@ use duckdb::Connection;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Bar {
     pub time: String, // ISO（date 或 timestamp 字符串）
+    /// 信号视图价（lake2 = 后复权；lake/kline 路径 = 前复权）—— 价格类**信号**判断的原料
+    ///（由上游 Python 算好写进 decisions，引擎不自算；引擎仅在其中无 raw 列时回退用它撮合）
     pub open: f64,
     pub high: f64,
     pub low: f64,
     pub close: f64,
+    /// 撮合视图价（**原始价**，真实成交价）：bars 带 raw_* 四列时填 Some，旧 bars 无 raw 列 → 全 None。
+    /// **绝对量路径**（撮合价/涨跌停/成交金额/持仓市值）一律经 `exec_*()` 取 = raw 优先、回退信号价。
+    pub raw_open: Option<f64>,
+    /// 原始最高价（当前无消费方：撮合只用 open/close；读入以备后续高低点撮合/滑点模型）
+    #[allow(dead_code)]
+    pub raw_high: Option<f64>,
+    /// 原始最低价（同上）
+    #[allow(dead_code)]
+    pub raw_low: Option<f64>,
+    pub raw_close: Option<f64>,
     pub vol: Option<f64>, // NULL/0 = 停牌（对齐 rules）
     pub date: String,     // time[..10]：交易日（T+1 校验用）
+}
+
+impl Bar {
+    /// 撮合视图开盘价（绝对量路径：成交价/手数/资金）—— 有原始价用原始价，否则回退信号价（旧行为）
+    pub fn exec_open(&self) -> f64 {
+        self.raw_open.unwrap_or(self.open)
+    }
+
+    /// 撮合视图收盘价（绝对量路径：成交价/涨跌停判定/持仓市值）—— 同上
+    pub fn exec_close(&self) -> f64 {
+        self.raw_close.unwrap_or(self.close)
+    }
+}
+
+/// bars 快照是否带**齐备**的原始价四列（双视图 `bars="lake2"`）。
+/// 四列缺任一即视为「无 raw」（旧快照：lake 只有 close_raw、kline 无 raw 列）——**不做部分填充**，
+/// 免得半套原始价与复权价在同一根 bar 上混算（混价失真难发现）。
+fn has_raw_cols(cols: &str) -> bool {
+    ["raw_open", "raw_high", "raw_low", "raw_close"]
+        .iter()
+        .all(|c| cols.split(',').any(|x| x == *c))
 }
 
 #[derive(Debug, Clone)]
@@ -37,9 +78,14 @@ pub struct Decision {
 
 pub struct Store {
     con: Connection,
-    /// 每标的 [(date, 该日最后一根收盘)]（按日升序）→ prev_close 二分（涨跌停判定）
+    /// 每标的 [(date, 该日最后一根**原始价**收盘)]（按日升序）→ prev_close 二分（涨跌停判定）。
+    /// 有 raw_close 用它（涨跌停基准必须是真实价），否则回退 close —— 旧行为逐位一致。
     day_close: HashMap<String, Vec<(String, f64)>>,
     codes: Vec<String>,
+    /// bars 视图带齐备 raw_* 四列（双视图 lake2）—— 决定取价走原始价还是回退信号价
+    bars_has_raw: bool,
+    /// intraday 视图带齐备 raw_* 四列（分钟快照目前由 kline 前复权物化，尚无 raw 列）
+    intra_has_raw: bool,
     /// decisions 快照列存在性（旧决策文件无 qty/frac 列 → 全空，逐字节兼容）
     dec_has_qty: bool,
     dec_has_frac: bool,
@@ -51,6 +97,7 @@ pub struct Store {
 impl Store {
     /// 打开快照（parquet）并建内存视图。双快照模式（分钟撮合）时 bars = 日线快照
     /// （权益/prev_close/持仓重放），intraday = 分钟快照（成交 bar 查找，决策 time 须为其同频刻度）。
+    /// 两快照的**价格口径必须一致**（都有 raw_* 或都无；否则涨跌停判定会混算 → 显性拒绝）。
     pub fn open_ex(
         bars_path: &str,
         decisions_path: &str,
@@ -76,26 +123,33 @@ impl Store {
         .map_err(|e| format!("bad_args: 打开 decisions 快照失败 {decisions_path}: {e}"))?;
 
         // 列校验（防错格式晚发现）；DESCRIBE 不接受预处理参数 → view 名是内部常量，format! 拼接
+        let cols_of = |view: &str| -> Result<String, String> {
+            con.query_row(
+                &format!("SELECT group_concat(column_name) FROM (DESCRIBE {view})"),
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("bad_args: 读取 {view} schema 失败: {e}"))
+        };
         let mut dec_has_qty = false;
         let mut dec_has_frac = false;
         let mut dec_has_prio = false;
+        let mut bars_has_raw = false;
         for (view, req) in [
             ("bars", "ts_code,time,open,high,low,close,vol,amount"),
             ("decisions", "ts_code,time,action"),
         ] {
-            let n: String = con
-                .query_row(
-                    &format!("SELECT group_concat(column_name) FROM (DESCRIBE {view})"),
-                    [],
-                    |r| r.get(0),
-                )
-                .map_err(|e| format!("bad_args: 读取 {view} schema 失败: {e}"))?;
+            let n = cols_of(view)?;
+            // 必需列 = **必须包含**（不是"恰好这些"）：双视图 bars 另带 raw_*/adj_factor/d8，
+            // lake 路径带 close_raw —— 额外列一律放行
             for c in req.split(',') {
                 if !n.split(',').any(|x| x == c) {
                     return Err(format!("bad_args: {view} 缺少列 {c}（现有: {n}）"));
                 }
             }
-            if view == "decisions" {
+            if view == "bars" {
+                bars_has_raw = has_raw_cols(&n);
+            } else {
                 dec_has_qty = n.split(',').any(|x| x == "qty");
                 dec_has_frac = n.split(',').any(|x| x == "frac");
                 dec_has_prio = n.split(',').any(|x| x == "prio");
@@ -118,6 +172,7 @@ impl Store {
         let time_ty = ty_of("bars")?;
         let dec_ty = ty_of("decisions")?;
         let has_intraday = intraday_path.is_some();
+        let mut intra_has_raw = false;
         if let Some(ip) = intraday_path {
             con.execute(
                 &format!(
@@ -131,6 +186,18 @@ impl Store {
             if ity != dec_ty {
                 return Err(format!(
                     "bad_args: time 类型不一致 — decisions={dec_ty}, intraday={ity}（导出快照时请统一 CAST）"
+                ));
+            }
+            intra_has_raw = has_raw_cols(&cols_of("intraday")?);
+            // 视图口径一致性（2026-09-29 双视图改造）：日线与分钟两个价格来源必须**同口径** ——
+            // 一侧带 raw_* 一侧不带，涨跌停判定就会在"原始价 vs 复权价"之间混算（差 adj_factor 倍的
+            // 荒谬涨跌幅）。本项目既定原则：混价失真难发现，宁可显性拒绝。旧快照两侧都无 raw → 不触发。
+            if bars_has_raw != intra_has_raw {
+                return Err(format!(
+                    "bad_args: 日线与分钟快照价格口径不一致 — bars raw 列={}、intraday raw 列={}；\
+                     涨跌停判定须两侧同口径（请为分钟快照补齐 raw_*，或两侧都不用双视图 bars）",
+                    if bars_has_raw { "有" } else { "无" },
+                    if intra_has_raw { "有" } else { "无" },
                 ));
             }
         } else if time_ty != dec_ty {
@@ -155,12 +222,20 @@ impl Store {
 
         let mut day_close: HashMap<String, Vec<(String, f64)>> = HashMap::new();
         {
+            // 涨跌停基准 = **原始价**日收盘（有 raw_close 用它；无 raw 列回退 close —— 旧行为逐位一致）。
+            // 行级 COALESCE 是防御：双视图上游 raw_close 恒非 NULL（业务层 JOIN 因子），真出现 NULL 时
+            // 宁可用同视图 close 兜底，也不让该日从基准里整根消失。
+            let close_expr = if bars_has_raw {
+                "COALESCE(raw_close, close)"
+            } else {
+                "close"
+            };
             let mut st = con
-                .prepare(
-                    "SELECT ts_code, CAST(time AS VARCHAR) t, close FROM bars \
+                .prepare(&format!(
+                    "SELECT ts_code, CAST(time AS VARCHAR) t, {close_expr} FROM bars \
                      WHERE ts_code IN (SELECT DISTINCT ts_code FROM decisions) \
-                     ORDER BY ts_code, t",
-                )
+                     ORDER BY ts_code, t"
+                ))
                 .map_err(|e| format!("bad_args: 聚合日收盘失败: {e}"))?;
             let rows = st
                 .query_map([], |r| {
@@ -193,6 +268,8 @@ impl Store {
             con,
             day_close,
             codes,
+            bars_has_raw,
+            intra_has_raw,
             dec_has_qty,
             dec_has_frac,
             dec_has_prio,
@@ -279,10 +356,17 @@ impl Store {
                 "rejected: 决策涉及 {n} 行 bar 超过内存上限 {limit_rows}（请缩小区间/池，或对分钟频改用窗口化快照）"
             ));
         }
+        // 取价列：视图带齐备 raw_* 四列则一并读入（**原始价** = 撮合视图），否则占位 NULL
+        //（Bar 四字段全 None → 下游 exec_*() 回退信号价 = 旧行为逐位一致）
+        let raw_cols = if self.view_has_raw(view) {
+            "raw_open, raw_high, raw_low, raw_close"
+        } else {
+            "NULL::DOUBLE, NULL::DOUBLE, NULL::DOUBLE, NULL::DOUBLE"
+        };
         let mut st = self
             .con
             .prepare(&format!(
-                "SELECT ts_code, CAST(time AS VARCHAR), open, high, low, close, vol \
+                "SELECT ts_code, CAST(time AS VARCHAR), open, high, low, close, {raw_cols}, vol \
                      FROM {view} WHERE ts_code IN (SELECT DISTINCT ts_code FROM decisions) \
                      ORDER BY ts_code, time"
             ))
@@ -299,7 +383,11 @@ impl Store {
                         high: r.get(3)?,
                         low: r.get(4)?,
                         close: r.get(5)?,
-                        vol: r.get(6)?,
+                        raw_open: r.get(6)?,
+                        raw_high: r.get(7)?,
+                        raw_low: r.get(8)?,
+                        raw_close: r.get(9)?,
+                        vol: r.get(10)?,
                     },
                 ))
             })
@@ -311,7 +399,17 @@ impl Store {
         Ok(out)
     }
 
+    /// 某视图是否带齐备 raw_* 四列（双视图 lake2）—— 决定取价走原始价还是回退信号价
+    fn view_has_raw(&self, view: &str) -> bool {
+        if view == "intraday" {
+            self.intra_has_raw
+        } else {
+            self.bars_has_raw
+        }
+    }
+
     /// 成交 bar 当日的前一交易日收盘（涨跌停判定基准；口径对齐 sim_train prev_close）。
+    /// **原始价**（day_close 存的就是原始价收盘；bars 无 raw 列时 = 信号价，旧行为）。
     /// 每标的分桶 + 二分 —— 决策多（如试跑 800 笔）× 全表线性扫描曾是 500s 级热点（2026-09-24 实测）。
     pub fn prev_day_close(&self, code: &str, date: &str) -> Option<f64> {
         let v = self.day_close.get(code)?;
@@ -331,7 +429,8 @@ impl Store {
         Ok(rows.flatten().collect())
     }
 
-    /// 指定标的某交易日的收盘（涨跌停判定基准 = 前一交易日收盘；此处取当日用于权益）
+    /// 指定标的某交易日的收盘（涨跌停判定基准 = 前一交易日收盘；此处取当日用于权益 mark）。
+    /// **原始价**（同 day_close；bars 无 raw 列时 = 信号价，旧行为）—— 持仓市值是绝对量口径。
     pub fn day_close_of(&self, code: &str, date: &str) -> Option<f64> {
         let v = self.day_close.get(code)?;
         let i = v.partition_point(|(d, _)| d.as_str() < date);
@@ -340,5 +439,167 @@ impl Store {
         } else {
             None
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 双视图（信号/撮合分离，2026-09-29）验收测试：raw_* 列的识别与取价回退
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+
+    const DEC_COLS: &str = "ts_code, time, action";
+
+    /// 双视图 bars 列（8 必需 + raw 四列 + adj_factor —— 额外列必须放行）
+    const DUAL_COLS: &str = "ts_code, time, open, high, low, close, \
+                             raw_open, raw_high, raw_low, raw_close, adj_factor, vol, amount";
+
+    /// 每测试独立临时目录（并发跑时 remove_dir_all 不会删掉别人的 fixture）
+    fn tmpdir(tag: &str) -> std::path::PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let dir =
+            std::env::temp_dir().join(format!("strategy_rs_in_{tag}_{}_{}", std::process::id(), n));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// 写 parquet fixture（列名串 + 行字面量），返回路径
+    fn write_pq(dir: &std::path::Path, name: &str, cols: &str, rows: &[&str]) -> String {
+        let path = dir.join(name).to_string_lossy().to_string();
+        let body = rows
+            .iter()
+            .map(|r| format!("({r})"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let con = duckdb::Connection::open(":memory:").unwrap();
+        con.execute(
+            &format!(
+                "COPY (SELECT * FROM (VALUES {body}) AS v({cols})) TO '{}' (FORMAT PARQUET)",
+                path.replace('\'', "''")
+            ),
+            [],
+        )
+        .unwrap();
+        path
+    }
+
+    /// 四列齐备 → 原始价读入；exec_* 取原始价，prev_close/日收盘基准也是原始价
+    #[test]
+    fn full_raw_columns_loaded_and_exec_uses_raw() {
+        let dir = tmpdir("dual");
+        // 后复权 = 原始价 × 8（adj_factor 列一并给出，证明额外列放行）
+        let bars = write_pq(
+            &dir,
+            "b.parquet",
+            DUAL_COLS,
+            &[
+                "'000001.SZ','2024-01-02',80.0,84.0,79.2,84.0,10.0,10.5,9.9,10.5,8.0,1000.0,10000.0",
+                "'000001.SZ','2024-01-03',88.0,90.4,87.2,89.6,11.0,11.3,10.9,11.2,8.0,1000.0,11000.0",
+            ],
+        );
+        let dec = write_pq(
+            &dir,
+            "d.parquet",
+            DEC_COLS,
+            &["'000001.SZ','2024-01-02','buy'"],
+        );
+        let store = Store::open_ex(&bars, &dec, None).expect("open（额外列 adj_factor 须放行）");
+        let m = store.load_bars_inmem(1000).unwrap();
+        let b = &m["000001.SZ"][0];
+        // 信号视图字段保持后复权值（引擎不拿它做绝对量）
+        assert_eq!(b.open, 80.0);
+        assert_eq!(b.close, 84.0);
+        // 撮合视图：四列齐备 → 全部 Some；exec_* 取原始价
+        assert_eq!(b.raw_open, Some(10.0));
+        assert_eq!(b.raw_high, Some(10.5));
+        assert_eq!(b.raw_low, Some(9.9));
+        assert_eq!(b.raw_close, Some(10.5));
+        assert_eq!(b.exec_open(), 10.0);
+        assert_eq!(b.exec_close(), 10.5);
+        // prev_close 基准 / 权益 mark 同为原始价
+        assert_eq!(store.day_close_of("000001.SZ", "2024-01-02"), Some(10.5));
+        assert_eq!(store.prev_day_close("000001.SZ", "2024-01-03"), Some(10.5));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 部分 raw 列（只有 raw_close，模拟旧 lake 路径的 close_raw 变体）→ 四列一律不填
+    #[test]
+    fn partial_raw_columns_are_not_filled() {
+        let dir = tmpdir("partial");
+        let bars = write_pq(
+            &dir,
+            "b.parquet",
+            "ts_code, time, open, high, low, close, raw_close, vol, amount",
+            &["'000001.SZ','2024-01-02',80.0,84.0,79.2,84.0,10.5,1000.0,10000.0"],
+        );
+        let dec = write_pq(
+            &dir,
+            "d.parquet",
+            DEC_COLS,
+            &["'000001.SZ','2024-01-02','buy'"],
+        );
+        let store = Store::open_ex(&bars, &dec, None).expect("open");
+        let m = store.load_bars_inmem(1000).unwrap();
+        let b = &m["000001.SZ"][0];
+        assert_eq!(b.raw_open, None);
+        assert_eq!(b.raw_high, None);
+        assert_eq!(b.raw_low, None);
+        assert_eq!(b.raw_close, None, "四列须齐备才算双视图（不做部分填充）");
+        assert_eq!(b.exec_open(), 80.0, "回退信号价 = 旧行为");
+        assert_eq!(b.exec_close(), 84.0, "回退信号价 = 旧行为");
+        assert_eq!(store.day_close_of("000001.SZ", "2024-01-02"), Some(84.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 双快照口径混用（日线有 raw_*、分钟没有）→ 显性拒绝；两侧同口径则放行
+    #[test]
+    fn mixed_view_dual_snapshot_rejected() {
+        let rows_bars = [
+            "'000001.SZ','2024-01-02',80.0,84.0,79.2,84.0,10.0,10.5,9.9,10.5,8.0,1000.0,10000.0",
+            "'000001.SZ','2024-01-03',88.0,90.4,87.2,89.6,11.0,11.3,10.9,11.2,8.0,1000.0,11000.0",
+        ];
+        let rows_intra_plain = [
+            "'000001.SZ','2024-01-02 15:00:00',80.0,84.0,79.2,84.0,100.0,8400.0",
+            "'000001.SZ','2024-01-03 09:35:00',88.0,88.8,87.6,88.0,100.0,8800.0",
+        ];
+        let rows_intra_raw = [
+            "'000001.SZ','2024-01-02 15:00:00',80.0,84.0,79.2,84.0,10.0,10.5,9.9,10.5,8.0,100.0,8400.0",
+            "'000001.SZ','2024-01-03 09:35:00',88.0,88.8,87.6,88.0,11.0,11.1,10.95,11.0,8.0,100.0,8800.0",
+        ];
+        let rows_dec = ["'000001.SZ','2024-01-02 15:00:00','buy'"];
+
+        let dir = tmpdir("mixed");
+        let bars = write_pq(&dir, "b.parquet", DUAL_COLS, &rows_bars);
+        let intra = write_pq(
+            &dir,
+            "i.parquet",
+            "ts_code, time, open, high, low, close, vol, amount",
+            &rows_intra_plain,
+        );
+        let dec = write_pq(&dir, "d.parquet", DEC_COLS, &rows_dec);
+        let e = match Store::open_ex(&bars, &dec, Some(&intra)) {
+            Ok(_) => panic!("日线有 raw / 分钟无 raw 应显性拒绝，但打开成功了"),
+            Err(e) => e,
+        };
+        assert!(
+            e.contains("口径不一致"),
+            "日线有 raw / 分钟无 raw 应显性拒绝（防涨跌停混算）: {e}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 两侧同口径（都有 raw_*）→ 正常打开
+        let dir2 = tmpdir("mixed_ok");
+        let bars2 = write_pq(&dir2, "b.parquet", DUAL_COLS, &rows_bars);
+        let intra2 = write_pq(&dir2, "i.parquet", DUAL_COLS, &rows_intra_raw);
+        let dec2 = write_pq(&dir2, "d.parquet", DEC_COLS, &rows_dec);
+        assert!(
+            Store::open_ex(&bars2, &dec2, Some(&intra2)).is_ok(),
+            "两侧同口径应放行"
+        );
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 }
