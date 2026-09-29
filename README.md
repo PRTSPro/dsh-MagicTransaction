@@ -1,11 +1,11 @@
 # A-data 分钟库
 
-A 股分钟级行情数据库（事实层 Parquet + **六个 DuckLake**：业务层 / 财务 / 指数 / 股票池 / 指标 / 回测冻结）。**现行系统 = v2 单层**：
+A 股分钟级行情数据库（事实层 Parquet + **五个 DuckLake**：业务层 / 财务 / 指数 / 股票池 / 指标）。**现行系统 = v2 单层**：
 
 | 层 | 定位 | 内容 | 覆盖 |
 |:--|:--|:--|:--|
-| **v2 活层** | 生产主线 | `parquet_v2\`（月分区事实层）+ **六个 DuckLake**：`ducklake\`（业务层）+ `ducklake_fin\`（财务）+ `ducklake_idx\`（指数日线）+ `ducklake_pools\`（股票池）+ `ducklake_ind\`（指标）+ `ducklake_bt\`（回测冻结）| 至最新交易日 |
-| **回测冻结层** | 静态冻结（不参与日更） | `ducklake_bt\`（前复权 5/15/30/60min + 日线）| 锚定 2026-09-24 |
+| **v2 活层** | 生产主线 | `parquet_v2\`（月分区事实层）+ **五个 DuckLake**：`ducklake\`（业务层）+ `ducklake_fin\`（财务）+ `ducklake_idx\`（指数日线）+ `ducklake_pools\`（股票池）+ `ducklake_ind\`（指标）| 至最新交易日 |
+| **回测冻结层**（**已退役删除**，2026-09-29） | 曾为静态冻结（不参与日更） | `ducklake_bt\`（前复权 5/15/30/60min + 日线，**曾 22.16 GB**）——职责由「业务层双视图现场装配 + `parquet_v2\xdxr\` 事件表」承接，见 §1 `ducklake_bt` 行 | — |
 
 > 🗄️ **v1 冻结层已于 2026-09-22 退役删除**（`parquet\1min\` 62.3 GB / 5841 文件 / 3,529,767,283 行、
 > `minute.duckdb`、`scripts\{拉取,聚合,校验,监控}\`、建设期进度汇报与拉取状态；5/15/30/60min 派生目录 9/19 已删）。
@@ -22,12 +22,13 @@ A 股分钟级行情数据库（事实层 Parquet + **六个 DuckLake**：业务
 |:--|:--|:--|
 | `parquet_v2\1min\` | 事实层原始 1min：历史月 `data.parquet` + 当月日切片 | 3,538,713,439 行，至 9/28 |
 | `parquet_v2\adj_factor\` | 复权因子年文件 | 15,470,681 行，至 20260928 |
+| `parquet_v2\xdxr\` | **除权除息事件表**（2026-09-29 新增，回测**会计层**的输入）：年文件 37 分片，字段 `ts_code, ex_date, category, div_per_share, send_per_share, pei_per_share, pei_price`（金额/股数均**每股**口径，源为每 10 股已 ÷10）；由 `scripts\v2\落地\复权因子xdxr.py --落地事件` 落地；⚠️ `ex_date` 含已公告未实施的未来事件，消费侧按 `ex_date <= 回测日` 过滤 | 63,396 条 / 5,126 只 / 1990-03-01 ~ 2026-10-12（含现金分红 51,999 / 送转 12,060 / 配股 988，2026-09-29 实测） |
 | `ducklake\` | **DuckLake 业务层**（2026-09-28 起，原 `minute_v2.duckdb` 152 GB 单文件已迁移退役）：`catalog.db`（SQLite，必须 WAL）+ `data\*.parquet`；`minute_1_adj`（后复权）＋ `minute_5/15/30_adj`、`day_adj` 物化表；视图 `minute_60_adj`（60min）、`week_adj`（周K）、`raw_1min`、`raw_adj_factor`；`import_log` 记账；`stock_universe` / `factor_gap` / `quality_events` 元数据表 | 88.2 GB，数据至 9/28 |
 | `ducklake_ind\` | **指标库 lake**（2026-09-29 迁，原 `indicators.duckdb` 已于 2026-09-29 删除）：`ind_day` / `ind_30min`（15/5/1min 按需）＋ `ind_log`；指标 MACD(12,26,9)/KDJ(9,3,3)/RSI(6,12,24)/ATR(14)；`build-ind` 默认产出（`--out` 为 lake 目录）；**消费查询直连本目录，`mirror\` 镜像已退役** | 11.2 GB，数据至 9/28 |
 | `ducklake_fin\` | **财务库 lake**（2026-09-29 迁，原 `financial.duckdb` 已于 2026-09-29 删除）：`tsh_*` tushare 九表冻结基线（止 2026-09-19）；`src_gpcw` 通达信期文件 120 期原始层；`dic_gpcw_item` 字典；`v_gpcw_core` 核心视图；`ind_calc` 39 个自产指标；`ann_*` 公告事件；`ann_pdf_files` PDF 索引；`fin_ttm_ev`/`fin_share_ev`/`fin_point_meta` 财务时点事件表（2026-09-28 直连改造新增，口径正本 `apps\strategy\fin_sql\fin_point_views.sql`，由 `scripts\v2\落地\财务时点事件落地.py` 重建） | 1.2 GB（21 表；旧库 2.0 GB） |
 | `ducklake_pools\` | **股票池 lake**（2026-09-29 迁，原 `pools.duckdb` 已于 2026-09-29 删除）：`pools`（池元数据 kind=static/rule + provenance）/ `pool_members`（**区间制成员** valid_from~valid_to）/ `pool_log`（变更留痕）/ 侧表 `index_cons_history`、`np_growth2*_intervals` / 视图 `v_pool_now`；由 `strategy pool` CLI 管理（12 子命令，`--db` 默认即本目录），策略 `CONFIG.universe = ["pool:<名>"]` 一行引用；在役 34 池（含真时点 `all_listed`/`mainboard`/`csi800_mainboard` 与预增池 `np_growth2_mainboard`/`np_growth2v2_mainboard`） | 0.6 MB（34 池 / 40,123 区间行） |
 | `ducklake_idx\` + `parquet_v2\index_day\` | **指数日线库**（2026-09-25 新增，2026-09-29 迁 lake）：19 只宽基+中证行业（上证指数 1990-12-19 起）；`idx_day` + `index_universe` + `import_log`；视图 `raw_index_day`、`week_idx` 周K；腾讯 fqkline 免费源，独立库与业务层并行互不影响 | 97,133 行，至 9/28 |
-| `ducklake_bt\` | **回测冻结 K 线库**（2026-09-27 新增，2026-09-29 迁 lake **完成**、8 表逐表对拍 PASS；静态不参与日更）：`day_qfq`（2009 起供预热）/ `min5/15/30/60_qfq`（2016 起）+ `qfq_factor` + `stock_universe` + `meta`；口径 `qfq = 后复权 ÷ f_end`（每码全年份因子末值），vol/amount 不缩放；再锚定 = 换 f_end 每码常数乘 | 日线 1,467 万行 / 5min 5.35 亿行（对拍记录 `工作区\数据库DuckLake化_20260929\对拍记录_bt.md`）；锚定 2026-09-24 |
+| ~~`ducklake_bt\`~~ | **回测冻结 K 线库 —— 已退役删除**（2026-09-29；2026-09-27 新增 → 2026-09-29 迁 lake 并逐表对拍 PASS，**曾 22.16 GB**）：`day_qfq`（2009 起供预热）/ `min5/15/30/60_qfq`（2016 起）+ `qfq_factor` + `stock_universe` + `meta`（`day_qfq` 曾 14,673,637 行 / `min5_qfq` 曾 534,803,390 行，对拍记录 `工作区\数据库DuckLake化_20260929\对拍记录_bt.md`）；口径 `qfq = 后复权 ÷ f_end`（每码全年份因子末值），锚定 2026-09-24。**退役理由**：它冻的是**前复权视图**（不可复现、改区间就改价）；行业做法是冻不可变事实 = 原始价 + 因子 + 公司行为表 —— 事实层 + `ducklake\raw_adj_factor` + `parquet_v2\xdxr\` 已齐备，业务层覆盖更广（分钟 2009-01-05 起）且现场装配 1.6s。建库/验证脚本归档 `工作区\回测复权口径_20260929\_退役归档\`；`bars="kline"` 已 fail fast | 已删除（F 盘可用 624.6 GB） |
 | `报告\回测\` | 回测产物区：`<策略名>\<运行时刻>_<区间>_<模式>\` 每轮 9 件套（metrics/run/report/trades/equity/benchmark/performance.png/decisions/state），检索 `python -m strategy runs list [策略名] [--json]`；规范正本 `.agents\docs\回测产物规范.md`；不入 git | 2026-09-24 新增 |
 | `ann_pdf\` | 公告原文 PDF 滚动归档（按季清理文件，索引永久） | — |
 | `G:\A-data_snapshots\` | **整仓快照备份区**（2026-09-27 新增，G 盘 3 TB）：`<stamp>\repo\` 仓库树镜像 + `_snapshot.json` 清单 + `_COMPLETE` 标记；由 `md_tools backup snapshot\|list\|prune\|verify` 维护——硬链接去重（内容未变零成本）+ 时间桶保留 + 空间守卫；light 档（2026-09-29 实测 4,814 文件 / 178.55 GB 逻辑，含**六个 lake 全部**；首次纳入 ind/bt 实拷 32.6 GB，其后 bt 静态走硬链接零增量、ind 日增百 MB 级）/ full 档与 light 等同（六 lake 已全纳入）；**触发机制（2026-09-29 改）**：数据写方收尾即自动触发 `backup auto` 判定——Rust `build-biz`/`build-ind`/`strategy pool` 写命令 + Python `scripts\v2\落地\` 16 个脚本 21 处 `notify_backup()`（写完才调、锚点变了才打），另有 Windows 计划任务「A-data backup auto」逐时兜底；方案正本 `工作区\数据库审计与备份_20260927\快照备份方案_20260927.md` | 2026-09-27 新增 |
@@ -52,7 +53,8 @@ con.execute("SELECT * FROM minute_60_adj WHERE ts_code='600519.SH' AND trade_tim
 ```
 
 - lake 注册表：`biz`=`ducklake\`（后复权业务层）/`fin`=`ducklake_fin\`/`idx`=`ducklake_idx\`/
-  `pools`=`ducklake_pools\`（别名 `pool`）/`ind`=`ducklake_ind\`/`bt`=`ducklake_bt\`；
+  `pools`=`ducklake_pools\`（别名 `pool`）/`ind`=`ducklake_ind\`/`bt`=`ducklake_bt\`（**目录已于
+  2026-09-29 退役删除**，注册项暂留、挂载会失败——回测数据源见 §4 策略层行）；
   `ro=True` 只读挂载，写方 `ro=False`；手写等价形态 = `ATTACH 'ducklake:sqlite:<catalog.db>'
   AS <别名> (DATA_PATH '<dir>\data'[, READ_ONLY]) → USE <别名>`
 
@@ -105,20 +107,21 @@ F:\A-data\scripts\md_tools\target\release\md_tools.exe lake-maintain      # ⑨b
 
 | 层 | 目录 | 说明 |
 |:--|:--|:--|
-| v2 落地 | `scripts\v2\落地\` | 日切片落地 / 分钟腾讯日更 / 分钟备用通道 / 复权因子落地 / 复权因子xdxr / 派生频率落地 / 指数日线腾讯 / 中证调样公告落地 / 中证成分区间重建 / 指数成分月度落地 / 财务数据落地 / 财务免费源日更 / 财务指标工厂 / 财务公告流 / 公告PDF归档 / 财务时点事件落地 / 回测冻结库落地 / 回测冻结库验证 |
+| v2 落地 | `scripts\v2\落地\` | 日切片落地 / 分钟腾讯日更 / 分钟备用通道 / 复权因子落地 / 复权因子xdxr（`--落地事件` 落 `parquet_v2\xdxr\`）/ 派生频率落地 / 指数日线腾讯 / 中证调样公告落地 / 中证成分区间重建 / 指数成分月度落地 / 财务数据落地 / 财务免费源日更 / 财务指标工厂 / 财务公告流 / 公告PDF归档 / 财务时点事件落地（原 `回测冻结库落地`/`回测冻结库验证` 随冻结库退役，已归档 `工作区\回测复权口径_20260929\_退役归档\`）|
 | v2 元数据 | `scripts\v2\元数据\` | 元数据清洗（v2 口径）/ 同步元数据表 |
 | v2 质检 | `scripts\v2\质检\` | run_all + t1~t10 + 健康检查 / 性能验收 / 缺口归因 / 财务质检 / 通道巡检 |
-| v2 共享层 | `scripts\v2\lakedb.py` | **六 lake 注册表与统一挂载正本**（`LAKES` + `lake_attach(con,key,alias,ro,use,create)`，Python 侧唯一入口；`scripts\v2\质检\_common.py` 转发它；Rust 侧同构 = `scripts\md_tools\src\main.rs` 的 `LakeSpec`/`lake_attach`）；`ADATA_DB_MODE=legacy` 一键回落旧单体库 |
+| v2 共享层 | `scripts\v2\lakedb.py` | **lake 注册表与统一挂载正本**（`LAKES` + `lake_attach(con,key,alias,ro,use,create)`，Python 侧唯一入口；`scripts\v2\质检\_common.py` 转发它；Rust 侧同构 = `scripts\md_tools\src\main.rs` 的 `LakeSpec`/`lake_attach`）；注册项六个 = biz/fin/idx/pools/ind/bt，其中 **`bt` 目录已于 2026-09-29 退役删除**（注册项暂留）；`ADATA_DB_MODE=legacy` 一键回落旧单体库 |
 | Rust 引擎 | `scripts\md_tools\` | `build-biz`（复权入库）/ `build-ind`（指标，默认输出 `ducklake_ind`）/ `query-ind`（现算）/ `archive-month`（月归档）/ `lake-maintain`（**lake 生命周期维护**：过期旧快照 + 清理无引用数据文件）/ `status`（全链路新鲜度聚合）/ `backup`（整仓快照：`snapshot\|list\|prune\|verify`）/ `mirror`（**已退役**，子命令暂留）——全部支持 `--json`（envelope schema=1）+ 退出码 0/1/2/3，契约见 `.agents\docs\CLI接口规范.md` |
 | 应用 | `apps\sim_train\` | 交易模拟训练（CLI+终端控制台+Web 控制台 serve+操作台账 journal/watch+监督器 supervise.py）：逐日/分钟回放、同行情重练、指标形态训练；行情读业务层 lake（config.py `connect_v2()`）、指标读 `ducklake_ind\`（env SIM_TRAIN_DB_IND 可覆盖指回旧单体库；`mirror\` 镜像已退役，MVCC 下常驻只读不再阻塞写入方）|
-| 应用（策略层） | `apps\strategy\`（独立仓）+ `apps\strategy_rs\` | 策略层：Python 运行器（loader/ctx/runner + manage 两遍管线 + 回测产物 reports + 股票池 universe）+ Rust 撮合引擎/股票池 CLI（binary `strategy`，workspace 第四成员）；策略样例 `apps\strategy\examples\`，产物区 `报告\回测\`；数据源正本 **lake 直连**（`pl["bars"]="lake"`，业务层现场前复权化装配 + `fin_sql` 财务 PIT 口径正本，2026-09-28 定），分钟级需求用 `bars="kline[:5min]"` 冻结库；快照两件套已退役 |
+| 应用（策略层） | `apps\strategy\`（独立仓）+ `apps\strategy_rs\` | 策略层：Python 运行器（loader/ctx/runner + manage 两遍管线 + 回测产物 reports + 股票池 universe）+ Rust 撮合引擎/股票池 CLI（binary `strategy`，workspace 第四成员）；策略样例 `apps\strategy\examples\`，产物区 `报告\回测\`；数据源正本 **lake 直连双视图**（`pl["bars"]="lake"`，业务层现场装配：`open/high/low/close`=后复权做信号、`raw_*`=原始价做撮合/涨跌停/资金，无 `f_end` 缩放；`"lake2"` 为等价历史别名；`fin_sql` 财务 PIT 口径正本不变），**除权除息会计层默认开启**（`parquet_v2\xdxr\`；`--no-xdxr` 关闭），分钟级用 `bars_intraday="lake[:5min\|15min\|30min]"`（2009-01-05 起）；`bars="kline"` 与快照两件套均已退役 |
 
 Rust 引擎源码改动后：`%PY% scripts\md_tools\build.py build --release`（增量 6.6 秒 / no-op 0.6 秒）。
 
 ## 5. 已知坑（务必阅读）
 
 1. **glob 规则**：查 parquet 用 `?????????.parquet`；若用 `*.parquet` 必须过滤 `.tmp.` 半成品。
-2. **写入互斥**：六个 lake（biz/fin/idx/pools/ind/bt）MVCC 并发，读者可在写入期间查询；
+2. **写入互斥**：lake 注册项六个（biz/fin/idx/pools/ind/bt；**`bt` 目录已于 2026-09-29 退役删除**）
+   MVCC 并发，读者可在写入期间查询；
    但**同一 catalog 是 SQLite WAL 单写者**——两个写入方勿并发。只有 `ADATA_DB_MODE=legacy`
    回落旧单体 `.duckdb` 时才有「写时独占 / 常驻只读挡写方」。
 3. **判断缺口必须带条件**：停牌股返回零成交占位 K 线 → 判据是「上限之后是否存在 `vol>0` 的交易日」；

@@ -10,7 +10,7 @@
 > 数据与脚本概览 → 同级 `README.md`（人读版）。
 > 可复用技能库 → `.agents\skills\<名字>\SKILL.md`（DSH 项目级技能根，**热加载**，改完即生效；
 > **统一结构 2026-09-26 起**：SKILL.md=铁律+任务路由（≤100 行），细节在各自 `references\` 按需读）：
-> `data-cli`（数据层：日更十步/七子命令/status 判读/查询与质检）、`backup-cli`（备份：快照子命令/数据层锚点/auto 自动备份/hook 计划任务/恢复与演练）、`strategy-dev`（策略文件：建/改/迭代、loop 研发循环、信号模式与契约）、`backtest-cli`（回测规范：数据源 lake 直连/kline 冻结库（快照已退役）、五件套、产物与复现、研究统计）、`pool-cli`（股票池：pool 十二子命令/区间制时点语义/pit 真伪判定/已知问题）、`free-source-data`（免费数据源：源地图路由/四源接入配方/方法论与资产索引）、`doc-sync`（文档同步：事实基线探针/过期十四类处置/核验与提交）、`mtw`（交易模拟器控制台，输入 `/mtw`；仓库副本 `apps/sim_train/mtw.skill.md`，改完两边同步）。
+> `data-cli`（数据层：日更十步/七子命令/status 判读/查询与质检）、`backup-cli`（备份：快照子命令/数据层锚点/auto 自动备份/hook 计划任务/恢复与演练）、`strategy-dev`（策略文件：建/改/迭代、loop 研发循环、信号模式与契约）、`backtest-cli`（回测规范：数据源 lake 双视图（后复权信号＋原始价撮合）/除权除息会计层（xdxr）/五件套、产物与复现、研究统计；kline 冻结库与快照均已退役）、`pool-cli`（股票池：pool 十二子命令/区间制时点语义/pit 真伪判定/已知问题）、`free-source-data`（免费数据源：源地图路由/四源接入配方/方法论与资产索引）、`doc-sync`（文档同步：事实基线探针/过期十五类处置/核验与提交）、`mtw`（交易模拟器控制台，输入 `/mtw`；仓库副本 `apps/sim_train/mtw.skill.md`，改完两边同步）。
 
 
 ## 索引（详情按需读）
@@ -36,17 +36,31 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4309 交易日，202
 （`ducklake\` 88.2 GB（2026-09-29 实测）：SQLite catalog + parquet 数据文件；2026-09-28 自 minute_v2.duckdb
 152 GB 单文件全量迁移并删除原库——MVCC 读写并发，业务层读写互斥自此解除）。
 > **五库 DuckLake 化（2026-09-29）**：financial / index / pools / indicators / backtest_kline 已全部
-> 由单体 `.duckdb` 迁为**分 catalog 的 DuckLake**（各自目录含 `catalog.db` + `data\*.parquet`），
+> 由单体 `.duckdb` 迁为**分 catalog 的 DuckLake**（各自目录含 `catalog.db` + `data\*.parquet`；
+> 其中 backtest_kline → `ducklake_bt` 已于同日**退役删除**，见下条），
 > 旧单体库**已于 2026-09-29 迁移验收后删除**（仓库只留最前沿；历史形态与冗余由 G 盘快照承担）；统一挂载层 `scripts\v2\lakedb.py` +
 > Rust `main.rs::LakeSpec`（同构注册表），`ADATA_DB_MODE=legacy` 为形态开关（旧库已删，仅当从快照恢复出旧库时可用）。
 
 配套**指数日线库** `ducklake_idx\`（2026-09-25 新增，2026-09-29 迁 lake：19 只宽基+中证行业，
 上证指数 1990-12-19 起，独立库与业务层并行互不影响，腾讯免费源日更；旧 `index.duckdb` 已于 2026-09-29 删除）。
-配套**回测冻结 K 线库** `ducklake_bt\`（2026-09-27 新增，2026-09-29 迁 lake **完成**并逐表对拍 PASS：8 表 /
-`day_qfq` 1,467 万行 · `min5_qfq` 5.35 亿行等与旧库全等；2016~2026 前复权
-5/15/30/60min + 日线 2009 起供预热；独立静态、不参与日更，直接用于回测；建库/验证正本
-`scripts\v2\落地\回测冻结库{落地,验证}.py`，消费侧 `apps\strategy\sources.py` 的 `bars="kline"`；
-旧 `backtest_kline.duckdb` 已于 2026-09-29 删除）。
+> **回测冻结 K 线库 `ducklake_bt\` 已于 2026-09-29 退役删除**（2026-09-27 新增 → 2026-09-29 迁 lake
+> 完成并逐表对拍 PASS：8 表 / `day_qfq` 1,467 万行 · `min5_qfq` 5.35 亿行、2016~2026 **前复权**
+> 5/15/30/60min + 日线 2009 起、锚定 2026-09-24，**曾 22.16 GB**；与旧 `backtest_kline.duckdb` 一并
+> 删除，删除后 F 盘可用 624.6 GB）。**退役理由**：它冻的是**前复权视图**（锚定装配区间末因子 →
+> 不可复现、改区间就改价），而行业做法是冻**不可变事实**（原始价 + 因子 + 公司行为表）——事实层 +
+> `biz.raw_adj_factor` + 新落的 `parquet_v2\xdxr\` 事件表（63,396 条 / 5,126 只 / 1990~2026）已齐备，
+> 且业务层覆盖更广（分钟 2009-01-05 起 vs 旧库 2016 起）、现场装配 1.6s 无性能劣势。消费侧
+> `bars="kline"` / `bars_intraday="kline:…"` 现 **fail fast**（bad_args，文案指向 `bars="lake"`）；
+> 建库/验证脚本归档 `工作区\回测复权口径_20260929\_退役归档\`。
+> **回测数据源 = `bars="lake"` 双视图（2026-09-29 定稿，`"lake2"` 为等价历史别名）**：业务层现场装配
+> `open/high/low/close` = **后复权**（信号/指标；历史不变 → 可复现、PIT）+ `raw_open/raw_high/raw_low/raw_close`
+> （含别名 `close_raw`，`fin_sql` 衍生视图按此名取价算市值）= **原始价**（撮合/涨跌停/手数/资金等绝对量路径）
+> + `adj_factor`/`vol`/`amount`；**f_end 缩放环节整体删除**。引擎侧信号/撮合价格分离
+> （`Bar::exec_open/exec_close`，raw 四列齐备才用原始价、否则逐位回退旧行为；`bars` 与 `bars_intraday`
+> 一侧有 raw 一侧没有 → `bad_args` 拒绝混价）；**除权除息会计层默认开启**
+> （`apps\strategy_rs\src\ca.rs` + `sim_core::Pf::apply_xdxr`，消费 `parquet_v2\xdxr\`，除权日开盘前应用、
+> 涨跌停基准改用除权参考价；`--no-xdxr` 关闭 / 事件表缺失静默降级=旧行为逐位一致）；
+> 分钟 `bars_intraday="lake[:5min|:15min|:30min]"`（缺省 5min，2009-01-05 起）。
 配套**股票池库** `ducklake_pools\`（2026-09-24 新增，2026-09-29 迁 lake：区间制成员 + pit 语义，
 `strategy pool` CLI 12 子命令，`--db` 默认即该目录；策略 `CONFIG.universe=["pool:<名>"]` 一行引用；
 在役 34 池——真时点规则池 all_listed/mainboard/
@@ -58,7 +72,7 @@ csi800_mainboard + 预增池 np_growth2_mainboard·np_growth2v2_mainboard，另�
 light（**2026-09-29 实测 4,814 文件 / 178.55 GB 逻辑**：含**六个 lake 全部**、事实层与 `tsh_*` 基线；
 首次纳入 ind/bt 实拷 32.6 GB / 5 分钟，**其后每份增量 MB 级**——DuckLake 的 data 文件 append-only，
 未改写即走硬链接，故“大 lake 每份实拷 42 GB”的旧判断有误；`mirror/` 只读镜像走 EXCLUDE 不进档；
-`ducklake_ind`·`ducklake_bt` 两个可重建 lake **也随 light 档**（2026-09-29 修正：曾误列 EXCLUDE 致 full 名不副实））/ 
+`ducklake_ind`·`ducklake_bt`（**bt 已于 2026-09-29 退役删除**，历史快照内仍有其数据）两个可重建 lake **也随 light 档**（2026-09-29 修正：曾误列 EXCLUDE 致 full 名不副实））/ 
 full（**与 light 等同** —— 六个 lake 已全部纳入 light 档，full 不再有额外内容）；
 **挂日更序列第 ⑨ 步**（⑧ 财务四步＋财务时点事件落地之后）；**数据层锚点自动备份已改为「写方挂钩为主 + 计划任务兜底」**：
 **数据写方收尾即自动触发**（Rust `build-biz`/`build-ind`/`strategy pool` 写命令；Python 16 个落地脚本
@@ -93,7 +107,8 @@ full（**与 light 等同** —— 六个 lake 已全部纳入 light 档，full 
 ## 硬约束（违反会出错或损坏数据）
 
 1. **查询一律 `read_only=True` 打开 duckdb**（**全线已 lake 化，2026-09-29**：业务层 biz +
-   fin/idx/pools/ind/bt 五库都是 DuckLake；旧单体 `.duckdb` 已于 2026-09-29 删除，
+   fin/idx/pools/ind/bt 五库都是 DuckLake，其中 **`bt` 目录已于 2026-09-29 退役删除**、注册项暂留；
+   旧单体 `.duckdb` 已于 2026-09-29 删除，
    仓库只留最前沿、冗余与历史交给 G 盘快照）。统一挂载层 **`scripts\v2\lakedb.py`（Python）/ `main.rs::LakeSpec`（Rust）**：
    ```python
    import sys; sys.path.insert(0, r"F:\A-data\scripts\v2")
@@ -163,8 +178,15 @@ full（**与 light 等同** —— 六个 lake 已全部纳入 light 档，full 
    用户数据在各自 `data\`（不入 git）；2026-09-23 起 apps/sim_train 为独立本地仓、永不入远端 —— 见 Git 边界节。
    2026-09-24 新增**策略层 Python 运行器** `apps\strategy\`（loader/ctx/runner + manage 两遍管线 +
    回测产物 reports + 股票池 universe；独立本地仓永不推送；Rust 侧 = `apps\strategy_rs`）。
-   **2026-09-28 直连改造（快照机制退役）**：回测数据源改 `bars="lake"`（业务层现场前复权化
+   **2026-09-28 直连改造（快照机制退役）**：回测数据源改 `bars="lake"`（业务层现场
    装配 + `CONFIG["fin_sql"]` 衍生视图现算，`dblink.py` 统一挂载与事件表水位守门）；
+   **2026-09-29 复权口径定稿（双视图 + 会计层 + 冻结库退役）**：装配改**双视图**（后复权做信号/指标、
+   `raw_*` 原始价做撮合/涨跌停/资金，`f_end` 缩放环节整体删除），引擎信号/撮合价格分离且
+   **除权除息会计层默认开启**（`apps\strategy_rs\src\ca.rs`，消费 `parquet_v2\xdxr\`），
+   分钟装配切业务层（`bars_intraday="lake[:5min|:15min|:30min]"`，2009-01-05 起），
+   `ducklake_bt` 冻结库退役删除、`bars="kline"` fail fast；新增收益率路径 oracle
+   `apps\strategy\returns_oracle.py`（因子研究快路径 + 撮合引擎的独立验收基准）；
+   改造记录与三种口径对拍 `工作区\回测复权口径_20260929\实施记录_复权口径改造.md`。
    财务 PIT 口径下推为**口径正本** `apps\strategy\fin_sql\fin_point_views.sql`（事件溯源，
    消除旧快照的更正公告/年报晚公告/窗口起点塌缩/生效日平局四类前视与任意性），
    物化于 `ducklake_fin` 的 `fin_ttm_ev/fin_share_ev`——重建脚本

@@ -6,12 +6,13 @@
 |:--|:--|
 | `sim_train\` | 交易模拟训练（Python：CLI + Python 库）：逐根/逐日回放、下单、结算、同行情重练、指标形态训练、尝试对比报表、**本地 Web 控制台（serve）+ 操作台账**；交易约束（停牌/涨跌停封板不可成交，可 `--ignore-*` 关闭）。⚠️ 2026-09-23 起为独立本地仓（主仓 ignore、永不推送）；Rust 版转正后保留为**回退实现** |
 | `sim_train_rs\` | sim_train 的 Rust 侧（workspace 成员）：接管 `serve` / `watch` / `tui` 等 **15 命令**（仅 `ind` 未迁）；二进制 `F:\A-data\scripts\md_tools\target\release\sim_train.exe`；跨语言契约互验 25 项测试 + 27 例 HTTP golden；`/mtw` 控制台走它 |
-| `strategy\` | **策略层 Python 运行器**（独立本地仓、永不推送）：loader/ctx/runner + manage 两遍管线 + 回测产物 `reports` + 股票池 universe + 快照（已退役）/研究统计；数据源正本 `bars="lake"` 直连（2026-09-28 定，财务 PIT 走 `fin_sql\fin_point_views.sql` 口径正本），分钟级需求 `bars="kline[:5min]"`；策略文件在 `examples\` |
+| `strategy\` | **策略层 Python 运行器**（独立本地仓、永不推送）：loader/ctx/runner + manage 两遍管线 + 回测产物 `reports` + 股票池 universe + 快照（已退役）/研究统计；数据源正本 `bars="lake"` **双视图**直连（2026-09-29 定：`open/high/low/close`=后复权做信号 + `raw_*`=原始价做撮合/涨跌停/资金，`"lake2"` 为等价别名；财务 PIT 走 `fin_sql\fin_point_views.sql` 口径正本），**除权除息会计层默认开启**（`parquet_v2\xdxr\`），分钟级用 `bars_intraday="lake[:5min]"`（`bars="kline"` 与 `ducklake_bt` 冻结库 2026-09-29 已退役）；策略文件在 `examples\` |
 | `strategy_rs\` | 策略层 Rust 侧（workspace 成员）：撮合引擎 binary `strategy`（含 `backtest` / `runs list`）+ 股票池 CLI `strategy pool`（12 子命令） |
 
 ## 约定
 
-1. **只读生产库**：应用读 `ducklake`（业务层 lake）、`ducklake_ind`（指标 lake）等六个 DuckLake
+1. **只读生产库**：应用读 `ducklake`（业务层 lake）、`ducklake_ind`（指标 lake）等 lake
+   （注册项六个：biz/fin/idx/pools/ind/bt，其中 **`bt` 目录已于 2026-09-29 退役删除**，注册项暂留）
    （统一挂载层 `scripts\v2\lakedb.py`，2026-09-29 五库全部 lake 化），
    一律以 `READ_ONLY` / 只读方式挂载，不写
    （lake 原生 MVCC 读写可并发；只有 `ADATA_DB_MODE=legacy` 回落单体 `.duckdb` 才有互斥语义，见 AGENTS.md 硬约束 4）

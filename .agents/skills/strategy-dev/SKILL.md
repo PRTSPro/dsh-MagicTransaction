@@ -37,14 +37,17 @@ whenToUse: "当用户说「写个策略/改策略/迭代策略/新策略上机/�
    `scripts\v2\lakedb.py` 的 `lake_attach`（biz/ind/… ）或 `apps\strategy\dblink.py`，
    **`mirror\minute_v2.duckdb` 与 `mirror\indicators.duckdb` 都已退役**（原日更 ⑨b `md_tools mirror --verify`
    步骤取消）;lake MVCC 下常驻只读不再阻塞写入方,**读写都是同一份 lake,无需双通道**;
-   回滚/对拍用 `ADATA_DB_MODE=legacy`（全局）或各消费点 env（`STRATEGY_IND_DB`/`STRATEGY_KLINE_DB`/
-   `SIM_TRAIN_DB_IND`,指回旧单体 `.duckdb` 即走旧形态,覆盖点见 `apps\strategy\sources.py`/`dblink.py`
-   与 `apps\sim_train\config.py`）。
-8. **数据源选择（2026-09-28 直连改造定）**:回测 bars 一律 `bars="lake"`（业务层现场
-   前复权化装配,预热起点写 `CONFIG["bars_start"]`,衍生列走 `CONFIG["fin_sql"]` 视图 SQL,
-   挂载与事件表新鲜度由 `apps\strategy\dblink.py` 守门）——**快照机制退役**,
-   旧 pe_gap 快照链路仅存档;分钟级需求用 `bars="kline[:5min]"`（冻结库）。
-   事件表过期会在消费时报错并给出重建命令,**禁止绕过水位检查**。
+   回滚/对拍用 `ADATA_DB_MODE=legacy`（全局）或各消费点 env（`STRATEGY_IND_DB`/
+   `SIM_TRAIN_DB_IND`,指回旧单体 `.duckdb` 即走旧形态,覆盖点见 `apps\strategy\dblink.py`
+   与 `apps\sim_train\config.py`;`STRATEGY_KLINE_DB` 随冻结库退役,已无消费方）。
+8. **数据源选择（2026-09-28 直连改造 / 2026-09-29 双视图定稿）**:回测 bars 一律 `bars="lake"`
+   （业务层现场装配**双视图**:`open/high/low/close`=后复权做信号与指标、`raw_open/raw_high/raw_low/raw_close`
+   （+别名 `close_raw`）=原始价做撮合/涨跌停/手数/资金，无 f_end 缩放；预热起点写 `CONFIG["bars_start"]`,
+   衍生列走 `CONFIG["fin_sql"]` 视图 SQL,挂载与事件表新鲜度由 `apps\strategy\dblink.py` 守门）;
+   `"lake2"` 为等价历史别名;**除权除息会计层默认开启**（消费 `parquet_v2\xdxr\`,`--no-xdxr` 关闭）;
+   分钟级用 `bars_intraday="lake[:5min|:15min|:30min]"`（缺省 5min,2009-01-05 起）。
+   **`bars="kline"` / 冻结库 `ducklake_bt` 已退役**（2026-09-29,fail fast）;快照机制退役,
+   旧 pe_gap 快照链路仅存档。事件表过期会在消费时报错并给出重建命令,**禁止绕过水位检查**。
 
 ## 1. 命令面(loop 研发循环)
 
