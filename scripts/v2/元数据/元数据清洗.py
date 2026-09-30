@@ -9,6 +9,16 @@
 口径(2026-09-21 统一):数据区间/行数一律以 **v2 事实层**(parquet_v2\\1min)为准;
 原实现读 v1 按标的文件 footer,曾与 v2 口径产物混存(9/17 vs 9/16),且 v1 已冻结。
 """
+_KNOWN_FLAGS = ()   # CLI 参数白名单（2026-09-30 审计 P0-2）
+
+# CLI 守卫（2026-09-30 CLI 审计 P0-2）：-h/--help 打印用法退出 0；未知旗标 bad_args 退出 2
+# （此前既不认 --help、也不拦未知参数，传 --help 会直接执行主流程）
+import os as _os_cli, sys as _sys_cli
+_sys_cli.path.insert(0, _os_cli.path.dirname(_os_cli.path.dirname(_os_cli.path.abspath(__file__))))
+from _cli import guard_argv as _guard_argv
+_guard_argv(_KNOWN_FLAGS, __doc__, value_flags=(), command='元数据清洗',
+            allow_positional=False)
+
 import shutil
 import time
 from pathlib import Path

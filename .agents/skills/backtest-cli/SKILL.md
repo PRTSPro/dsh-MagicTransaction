@@ -62,7 +62,8 @@ whenToUse: "当用户说「跑回测/回测一下/复现上次 run/重放对拍/
 | `strategy.exe backtest` | 单次撮合(重放对拍/参数实验;decisions 由管线产出);`--xdxr <目录\|parquet>`(默认 `F:\A-data\parquet_v2\xdxr`)/ `--no-xdxr` 关闭会计层 |
 | `python -m strategy runs list [策略名]`（apps 下执行） | 产物区检索（Rust 二进制无此子命令） |
 | `python -m strategy study events\|trades` | 研究统计(事件研究 / 成交配对) |
-| `apps\strategy\returns_oracle.py`(库) | **收益率路径 oracle**:权重 × 后复权收益率 → 净值(`nav_from_weights()`/`metrics()`);因子研究快路径 + 撮合引擎独立验收基准 |
+| `python -m strategy returns --bars F --weights F [--price-col close] [--initial 1.0] [--out nav.csv]`（apps 下执行） | **收益率路径 oracle CLI**（2026-09-30 审计 P2-7 补：此前只能 import）:权重 × 后复权收益率 → 净值;因子研究快路径 + 撮合引擎独立验收基准。⚠ 无撮合,不能替代引擎验收 |
+| `apps\strategy\returns_oracle.py`(库) | 同上 oracle 的实现（`nav_from_weights()`/`metrics()`），供 Python 侧直接 import |
 
 - 退出码同契约:BadArgs→2 / 业务拒绝→1 / 兜底→3;`--json` envelope schema=1。
 

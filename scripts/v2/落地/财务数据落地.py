@@ -44,6 +44,8 @@ T6 · 落地_财务数据
     python 财务数据落地.py --补漏             # 只拉各表 failed 的标的
     python 财务数据落地.py --注册视图         # 只把 parquet 注册为 DuckDB 视图
 """
+_KNOWN_FLAGS = ('--dry-run', '--force', '--limit', '--增量', '--止', '--注册视图', '--补漏', '--表', '--起')   # CLI 参数白名单（2026-09-30 审计 P0-2）
+
 import os, sys, time, random, threading, json
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -756,4 +758,11 @@ def main():
 
 
 if __name__ == "__main__":
+    # CLI 守卫（2026-09-30 CLI 审计 P0-2）：-h/--help 打印用法退出 0；未知旗标 bad_args 退出 2
+    # （此前既不认 --help、也不拦未知参数，传 --help 会直接执行主流程）
+    import os as _os_cli, sys as _sys_cli
+    _sys_cli.path.insert(0, _os_cli.path.dirname(_os_cli.path.dirname(_os_cli.path.abspath(__file__))))
+    from _cli import guard_argv as _guard_argv
+    _guard_argv(_KNOWN_FLAGS, __doc__, value_flags=('--limit', '--表', '--起', '--止'), command='财务数据落地',
+                allow_positional=False)
     main()

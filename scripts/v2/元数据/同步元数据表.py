@@ -1,5 +1,15 @@
 # -*- coding: utf-8 -*-
 """把元数据映射表写入业务层 lake(2026-09-28 起;原 minute_v2.duckdb 已退役)"""
+_KNOWN_FLAGS = ()   # CLI 参数白名单（2026-09-30 审计 P0-2）
+
+# CLI 守卫（2026-09-30 CLI 审计 P0-2）：-h/--help 打印用法退出 0；未知旗标 bad_args 退出 2
+# （此前既不认 --help、也不拦未知参数，传 --help 会直接执行主流程）
+import os as _os_cli, sys as _sys_cli
+_sys_cli.path.insert(0, _os_cli.path.dirname(_os_cli.path.dirname(_os_cli.path.abspath(__file__))))
+from _cli import guard_argv as _guard_argv
+_guard_argv(_KNOWN_FLAGS, __doc__, value_flags=(), command='同步元数据表',
+            allow_positional=False)
+
 import time
 from pathlib import Path
 

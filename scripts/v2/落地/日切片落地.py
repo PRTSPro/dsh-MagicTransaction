@@ -16,6 +16,16 @@ T1 · 落地_日切片
 注:重拉「已入库(import_log)」的日切片后,业务层不会自动跟上——
    需删除该日 minute_1_adj + import_log 记录再 build-biz --date(见 AGENTS 已知陷阱)。
 """
+# ── stdout/stderr 编码兜底（2026-09-30 CLI 审计 P0-1）─────────────────────────
+# Windows 下 stdout 为管道/文件时 Python 按 locale(cp936) 编码，打印 ✓/✗/⚠ 会
+# UnicodeEncodeError → rc=1 且 --json envelope 丢失（实测 5 例）。统一转 UTF-8。
+import sys as _sys_enc
+for _stream in (_sys_enc.stdout, _sys_enc.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 import os, sys, time, threading, argparse
 from datetime import datetime
 from pathlib import Path

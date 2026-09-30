@@ -46,6 +46,9 @@ def main():
     args = sys.argv[1:]
     i = 0
     while i < len(args):
+        if args[i] in ("-h", "--help"):
+            out(__doc__ or "用法: run_all.py [--only T5,T6] [--no-archive]")
+            return 0
         if args[i] == "--only":
             i += 1
             if i >= len(args):

@@ -31,6 +31,16 @@ T3b · 落地_派生频率
     python 派生频率落地.py --date 20260918              # 只处理指定日
     python 派生频率落地.py --date 20260918 --force      # 该日先删后重算(修复用)
 """
+# ── stdout/stderr 编码兜底（2026-09-30 CLI 审计 P0-1）─────────────────────────
+# Windows 下 stdout 为管道/文件时 Python 按 locale(cp936) 编码，打印 ✓/✗/⚠ 会
+# UnicodeEncodeError → rc=1 且 --json envelope 丢失（实测 5 例）。统一转 UTF-8。
+import sys as _sys_enc
+for _stream in (_sys_enc.stdout, _sys_enc.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 import argparse
 import json
 import sys

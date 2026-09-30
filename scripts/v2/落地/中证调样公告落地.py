@@ -22,6 +22,16 @@
     元数据/中证调样公告/附件/<id>__<文件名>    # 附件原文件
 幂等:详情/附件按文件存在跳过;清单每次重刷。所有请求 Session().trust_env=False(铁律 1)。
 """
+# ── stdout/stderr 编码兜底（2026-09-30 CLI 审计 P0-1）─────────────────────────
+# Windows 下 stdout 为管道/文件时 Python 按 locale(cp936) 编码，打印 ✓/✗/⚠ 会
+# UnicodeEncodeError → rc=1 且 --json envelope 丢失（实测 5 例）。统一转 UTF-8。
+import sys as _sys_enc
+for _stream in (_sys_enc.stdout, _sys_enc.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 import os, sys, time, json, argparse, re
 from pathlib import Path
 

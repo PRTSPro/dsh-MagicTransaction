@@ -61,11 +61,12 @@ pub(crate) fn harden(conn: &Connection) -> Result<(), duckdb::Error> {
 }
 
 fn usage_text() -> String {
-    "usage: md_tools <build-biz | build-ind | query-ind | archive-month | status | backup> [...]
+    "usage: md_tools <build-biz | build-ind | query-ind | archive-month | status | lake-maintain | backup> [...]
+  子命令级帮助：md_tools <子命令> --help（打印本用法并退出 0；2026-09-30 审计 P1-5 新增）
   build-biz     --full | --date YYYYMMDD | --auto [--force] [--lake] [--db DB] [--raw DIR] [--fac GLOB] [--json]
                 (--auto: 自愈补做 P = 事实层日期 − import_log 日期,幂等;--lake: 双写 DuckLake 并行观察期)
   build-ind     --full | --date D | --start D --end D [--freq day|30min|15min|5min|1min]
-                [--codes A,B] [--warmup N] [--out DB] [--biz DB] [--force] [--dry-run] [--json]
+                [--codes A,B] [--warmup N] [--out LAKE_DIR] [--biz DB] [--force] [--dry-run] [--json]
   query-ind     --date D | --start D --end D [--freq ...] [--codes A,B] [--warmup N]
                 [--out FILE.parquet|.duckdb|.csv] [--biz DB] [--json]  (--json 须配 --out)
   archive-month --ym YYYY-MM [--raw DIR] [--dry-run] [--json]
@@ -78,6 +79,10 @@ fn usage_text() -> String {
                 list [--dest DIR] [--json]
                 prune [--dry-run] [--include-labeled] [--keep-full N] [--dest DIR] [--json]
                 verify <stamp> [--deep] [--dest DIR] [--json]
+                restore <stamp> [--to DIR] [--yes] [--verify] [--rewrite-catalog]
+                        [--dry-run] [--dest DIR] [--json]
+                                             恢复=回拷快照 repo/* 到目标（默认原路径 F:/A-data，
+                                             覆盖在役仓库须 --yes；异路径配 --rewrite-catalog）
                 anchor [--json]              数据层锚点(六 lake 快照水位 + 事实层最新月 + 元数据)
                 auto [--min-interval N] [--tier T] [--dry-run] [--json]
                                              锚点变了才打快照(幂等,可挂计划任务/日更收尾)
@@ -1155,6 +1160,12 @@ fn main() {
     let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("").to_string();
     let rest: Vec<String> = args.iter().skip(2).cloned().collect();
     let as_json = rest.iter().any(|a| a == "--json");
+    // 子命令级帮助（2026-09-30 CLI 审计 P1-5）：此前 `build-biz --help` 是 bad_args rc=2，
+    // 参数面只能读 usage 全文或源码；现统一打 usage 并退出 0。
+    if rest.iter().any(|a| a == "--help" || a == "-h") {
+        out(&format!("帮助：md_tools {cmd}\n{}", usage_text()));
+        std::process::exit(0);
+    }
     let r = match cmd.as_str() {
         "build-biz" => cmd_build_biz(&rest),
         "build-ind" => ind::cmd_build_ind(&rest),
@@ -1174,8 +1185,9 @@ fn main() {
                 "anchor" => backup::cmd_anchor(&sub_rest),
                 "auto" => backup::cmd_auto(&sub_rest),
                 "hook" => backup::cmd_hook(&sub_rest),
+                "restore" => backup::cmd_restore(&sub_rest),
                 _ => Err(format!(
-                    "bad_args: backup 未知子命令 '{sub}'（snapshot|list|prune|verify|anchor|auto|hook）"
+                    "bad_args: backup 未知子命令 '{sub}'（snapshot|list|prune|verify|restore|anchor|auto|hook）"
                 )
                 .into()),
             }
@@ -1200,7 +1212,13 @@ fn main() {
         let (code, exit) = classify(&msg);
         out(&format!("ERROR: {msg}"));
         if as_json {
-            println!("{}", emit::fail(&cmd, code, &msg));
+            // envelope 的 message 去掉分类前缀（2026-09-30 CLI 审计 P2-1）：
+            // 此前 build-ind/query-ind 的 message 带 "bad_args: "，与 strategy/pool 不一致。
+            let clean = msg
+                .strip_prefix("bad_args: ")
+                .or_else(|| msg.strip_prefix("rejected: "))
+                .unwrap_or(&msg);
+            println!("{}", emit::fail(&cmd, code, clean));
         }
         std::process::exit(exit as i32);
     }

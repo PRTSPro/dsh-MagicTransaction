@@ -68,7 +68,7 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4309 交易日，202
 csi800_mainboard + 预增池 np_growth2_mainboard·np_growth2v2_mainboard，另有 29 个 CHESHI 静态迁移池
 （无时点、成分前视知情使用）；池语义与陷阱见 pool-cli 技能）。
 配套**整仓快照备份** `G:\A-data_snapshots\`（2026-09-27 新增，G 盘 3 TB 到位后启用）：
-`md_tools backup snapshot|list|prune|verify` —— 硬链接去重（内容未变零成本）+ 时间桶保留
+`md_tools backup snapshot|list|prune|verify|restore` —— 硬链接去重（内容未变零成本）+ 时间桶保留
 （7 天全留/30 天每天 1/180 天每周 1/更久每月 1）+ 空间守卫（水位 150 GB）；双档
 light（**2026-09-29 实测 4,814 文件 / 178.55 GB 逻辑**：含**在役 5 个 lake 全部**（biz/fin/idx/pools/ind）、
 事实层与 `tsh_*` 基线；首次纳入 ind/bt 实拷 32.6 GB / 5 分钟，**其后每份增量 MB 级**——DuckLake 的 data 文件
@@ -189,7 +189,7 @@ full（**与 light 等同** —— 在役 5 个 lake 已全部纳入 light 档�
    **除权除息会计层默认开启**（`apps\strategy_rs\src\ca.rs`，消费 `parquet_v2\xdxr\`），
    分钟装配切业务层（`bars_intraday="lake[:5min|:15min|:30min]"`，2009-01-05 起），
    `ducklake_bt` 冻结库退役删除、`bars="kline"` fail fast；新增收益率路径 oracle
-   `apps\strategy\returns_oracle.py`（因子研究快路径 + 撮合引擎的独立验收基准）；
+   `apps\strategy\returns_oracle.py`（因子研究快路径 + 撮合引擎的独立验收基准；**2026-09-30 起有 CLI**：`python -m strategy returns --bars F --weights F`，此前只能 import）；
    改造记录与三种口径对拍 `工作区\回测复权口径_20260929\实施记录_复权口径改造.md`。
    财务 PIT 口径下推为**口径正本** `apps\strategy\fin_sql\fin_point_views.sql`（事件溯源，
    消除旧快照的更正公告/年报晚公告/窗口起点塌缩/生效日平局四类前视与任意性），
@@ -224,11 +224,11 @@ full（**与 light 等同** —— 在役 5 个 lake 已全部纳入 light 档�
   `lake-maintain`（**日更收尾步**：`[--key biz|fin|idx|pools|ind|bt|all] [--keep-snapshots N]
   [--dry-run] [--json]`，过期旧快照 + 清理无引用数据文件；实测 ind 快照 12→8、清理 3 文件、行数不变）/
   `status`（全链路新鲜度只读聚合，基准=事实层最新日，busy 不计失败）/
-  `backup`（整仓快照：`snapshot|list|prune|verify` + **`anchor`**（数据层锚点）/ **`auto`**（锚点变了才打）/ **`hook`**（注册为 Windows 计划任务，`install|status|uninstall`），硬链接去重 + 时间桶保留 + 空间守卫）/
+  `backup`（整仓快照：`snapshot|list|prune|verify` + **`restore`**（**2026-09-30 新增**：回拷快照到目标，覆盖在役仓库须 `--yes`、异路径配 `--rewrite-catalog`、`--verify` 逐文件核对）/ **`anchor`**（数据层锚点）/ **`auto`**（锚点变了才打）/ **`hook`**（注册为 Windows 计划任务，`install|status|uninstall`），硬链接去重 + 时间桶保留 + 空间守卫）/
   `mirror`（**已退役**：只读镜像 `indicators.duckdb` → `F:\A-data\mirror\`；lake 化后指标消费直连
   `ducklake_ind\`（MVCC），子命令本体暂留但不再是日更步骤，`mirror\` 也自 2026-09-29 起排除出所有备份档）——
   全部支持 `--json`（envelope schema=1 走 stdout）+ 退出码 0/1/2/3（bad_args→2 / rejected·db_locked→1）；
-  未知参数 fail fast（不再静默忽略）
+  未知参数 fail fast（不再静默忽略）；**子命令级 `--help` 可用（2026-09-30 CLI 审计后补齐，退出 0）**
 - 四环（全部经 build.py 包装，实测基线）：编辑环 check（0.5~0.8 秒）→ 验证环 test --release（约 1.7 秒）→
   lint 门 clippy --release + 格式门 fmt -- --check → 交付环 build --release（增量 6.6 秒 / no-op 0.6 秒）
 - **dev profile 全面禁用**：碰 dev = DuckDB C++ 冷编 10~30 分钟 + 7.4 GB —— build.py 硬性拦截

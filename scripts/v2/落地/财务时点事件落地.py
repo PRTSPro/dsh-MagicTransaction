@@ -14,6 +14,8 @@ r"""财务时点事件落地 —— 把口径正本 fin_point_views.sql 物化�
 
 SQL 编排脚本（同 派生频率落地.py 家族；口径变更一律改正本 SQL，勿在此处改算式）。
 """
+_KNOWN_FLAGS = ()   # CLI 参数白名单（2026-09-30 审计 P0-2）
+
 import sys
 import time
 
@@ -80,4 +82,11 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    # CLI 守卫（2026-09-30 CLI 审计 P0-2）：-h/--help 打印用法退出 0；未知旗标 bad_args 退出 2
+    # （此前既不认 --help、也不拦未知参数，传 --help 会直接执行主流程）
+    import os as _os_cli, sys as _sys_cli
+    _sys_cli.path.insert(0, _os_cli.path.dirname(_os_cli.path.dirname(_os_cli.path.abspath(__file__))))
+    from _cli import guard_argv as _guard_argv
+    _guard_argv(_KNOWN_FLAGS, __doc__, value_flags=(), command='财务时点事件落地',
+                allow_positional=False)
     main()

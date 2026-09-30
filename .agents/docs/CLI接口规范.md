@@ -50,6 +50,7 @@
 | `md_tools backup list` | dest、count、bytes_logical、bytes_real、free、snapshots[{stamp,tier,label,complete,files,bytes_total,bytes_copied,seconds}] |
 | `md_tools backup prune` | dry_run、deleted[]、kept、bytes_logical_freed、free_before/after |
 | `md_tools backup verify` | stamp、complete、ok、files、bytes、expected_files/bytes、duckdb[{file,ok,tables,database_size}]、parquet_sample[{file,ok,rows}]、deep[]、issues[];⚠ **核验不过 → 退出码 1**(issues 非空) |
+| `md_tools backup restore` | **2026-09-30 新增（审计 P1-5）**：stamp、tier、to、in_place、dry_run、files、bytes_total、to_copy、bytes_to_copy、identical、extra_in_target/extra_sample、copied、bytes_copied、seconds、rewritten_catalogs[{catalog,from,to}]、verify{ok,expected_files,present,missing,mismatched,…}；⚠ **只增不删**；覆盖在役仓库须 `--yes`；异路径配 `--rewrite-catalog`；`--verify` 不过 → 退出码 1 |
 | `md_tools lake-maintain` | **2026-09-29 新增**：key(单库或 all)、keep_snapshots、dry_run、lakes[{key,snapshots_before/after,expired,pending_before,deleted_files,deleted_sample}]、total_deleted_files；⚠ 日更收尾步（过期旧快照 + 清理无引用数据文件）|
 | `md_tools mirror` | mode(verify)、dst(镜像目录,默认 `F:\A-data\mirror\`)、src(主库 `indicators.duckdb`)、files、bytes、elapsed_ms、ok；⚠ **已退役（2026-09-29）**：不再作为日更步骤，指标消费改直连 `ducklake_ind`（MVCC）；子命令本体暂留，`mirror\` 目录已排除出所有备份档 |
 | 落地/质检 Python 脚本 | 各自统计(landed_days/rows/failed_codes、planned_days、produced、fail_total、matched 等),结构见各脚本 emit 调用处 |
@@ -83,3 +84,23 @@
   未知参数 fail fast(不静默忽略)+ 成功收尾构造 data + `--json` 分支
 - 帮助:md_tools 无参数或 `help/--help/-h` 打 usage(退出 0);未知子命令打 usage
   并退出 2
+
+## 6. 帮助与参数守卫(2026-09-30 CLI 审计后全项目统一)
+
+审计实测:33 个 Python 脚本里 **25 个原先既不认 `--help`、也不拦未知参数** —— 传 `--help` 会**直接执行主流程**
+(实测触发过全量财务重导与元数据写回)。现统一为下表口径,**新增脚本一律照此办理**:
+
+| 要求 | 现状(2026-09-30 实测) |
+|:--|:--|
+| `-h/--help` 可发现(rc=0) | **33/33 Python 脚本**;md_tools 支持子命令级(`build-biz --help`);`strategy pool <子命令> --help`;`sim_train --help` 与 `<命令> --help` |
+| 未知参数 fail fast(rc=2) | **33/33 Python 脚本**;md_tools / sim_train / strategy backtest 原生达标;`strategy pool` 子命令已补旗标白名单(此前**静默忽略**) |
+| 取值旗标缺值 → `bad_args` | `_cli.guard` 统一拦截(此前 `sys.argv.index(x)+1` 会 IndexError → 内部错误 3) |
+| envelope `message` 不带分类前缀 | md_tools 已对齐(此前 `build-ind/query-ind` 的 message 带 `bad_args: `) |
+
+- **Python 脚本接法**:`scripts\v2\_cli.py` 提供 `guard_argv(known, usage, value_flags, command, allow_positional)`;
+  脚本里写 `_KNOWN_FLAGS` 白名单常量 + 入口一行调用(参考 `质检\财务质检.py`=无参脚本、
+  `落地\复权因子落地.py`=带取值旗标)。**不接守卫的新脚本视为违反本节**。
+- **编码兜底(必查)**:Windows 下 stdout 为管道/文件时 Python 按 locale(cp936) 编码,打印 `✓/✗/⚠`
+  会 `UnicodeEncodeError` → **rc=1 且 envelope 丢失**(日更 ②⑤⑩ 曾全线中招)。`_cli.py` 导入即
+  `reconfigure(encoding="utf-8", errors="replace")`;未接守卫的脚本在文件头自行兜底(照 `质检\run_all.py`)。
+  Agent 驱动兜底:`$env:PYTHONIOENCODING='utf-8'`。

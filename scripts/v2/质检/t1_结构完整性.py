@@ -6,6 +6,8 @@
 - adj_factor 年文件 2009..最新数据年 齐全且可读
 (2026-09-21 去硬编码:原先写死 2009-01..2026-08 / 2009..2026,10 月起误判)
 """
+_KNOWN_FLAGS = ()   # CLI 参数白名单（2026-09-30 审计 P0-2）
+
 import re
 from _common import V2, ADJ_DIR, scan_parquet_files, out
 
@@ -96,4 +98,11 @@ def main():
 
 
 if __name__ == "__main__":
+    # CLI 守卫（2026-09-30 CLI 审计 P0-2）：-h/--help 打印用法退出 0；未知旗标 bad_args 退出 2
+    # （此前既不认 --help、也不拦未知参数，传 --help 会直接执行主流程）
+    import os as _os_cli, sys as _sys_cli
+    _sys_cli.path.insert(0, _os_cli.path.dirname(_os_cli.path.dirname(_os_cli.path.abspath(__file__))))
+    from _cli import guard_argv as _guard_argv
+    _guard_argv(_KNOWN_FLAGS, __doc__, value_flags=(), command='T1 结构完整性',
+                allow_positional=False)
     main()

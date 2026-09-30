@@ -27,6 +27,10 @@ whenToUse: "当用户说「跑日更/今天数据更了吗/补数据/回补/缺�
    其余中文参数(`--期/--回填/--重建视图/--起/--止`)同样不可英译。
 5. 查询库一律 `read_only=True`;glob 用 `?????????.parquet`(禁 `*.parquet`,会撞 `.tmp` 半成品)。
 6. 解释器恒为 `F:\A-data\.venv\Scripts\python.exe`(下称 `%PY%`)。
+7. **帮助与参数守卫(2026-09-30 CLI 审计后统一)**:全脚本 `--help` 可用(33/33,rc=0)、未知参数一律
+   fail fast(rc=2,不再静默忽略);新写脚本接 `scripts\v2\_cli.py::guard_argv`(契约见 `CLI接口规范.md` §6)。
+   **stdout 重定向防 GBK 崩**:脚本已内置 UTF-8 兜底,手工拼命令可加 `$env:PYTHONIOENCODING='utf-8'`
+   ——否则 `✓/✗/⚠` 在 GBK 管道下 `UnicodeEncodeError` → rc=1 且 `--json` envelope 丢失(2026-09-30 实测)。
 
 ## 1. 机器接口解析规则
 

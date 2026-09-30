@@ -13,6 +13,16 @@ T3b · 落地_复权因子xdxr(免费源自算)
     python 复权因子xdxr.py --校准              # 公式验证:基线历史跳变 vs 公式预测(抽样)
     python 复权因子xdxr.py                     # 延续:基线末日之后的新交易日因子(幂等)
 """
+# ── stdout/stderr 编码兜底（2026-09-30 CLI 审计 P0-1）─────────────────────────
+# Windows 下 stdout 为管道/文件时 Python 按 locale(cp936) 编码，打印 ✓/✗/⚠ 会
+# UnicodeEncodeError → rc=1 且 --json envelope 丢失（实测 5 例）。统一转 UTF-8。
+import sys as _sys_enc
+for _stream in (_sys_enc.stdout, _sys_enc.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 import os, sys, time, argparse, socket
 from datetime import datetime
 from pathlib import Path

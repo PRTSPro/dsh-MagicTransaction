@@ -8,6 +8,8 @@
          action='flagged_review'),新增异常才值得人工介入;ulp 级(≤1e-6)为浮点聚合
          边界,信息级不记账。
 """
+_KNOWN_FLAGS = ()   # CLI 参数白名单（2026-09-30 审计 P0-2）
+
 from _common import duck, out, attach_lake
 
 WARN_PCT = 0.305    # 北交所 ±30% 涨停的浮点边界(实测 0.30000000/0.3016)不报警
@@ -102,4 +104,11 @@ def main():
 
 
 if __name__ == "__main__":
+    # CLI 守卫（2026-09-30 CLI 审计 P0-2）：-h/--help 打印用法退出 0；未知旗标 bad_args 退出 2
+    # （此前既不认 --help、也不拦未知参数，传 --help 会直接执行主流程）
+    import os as _os_cli, sys as _sys_cli
+    _sys_cli.path.insert(0, _os_cli.path.dirname(_os_cli.path.dirname(_os_cli.path.abspath(__file__))))
+    from _cli import guard_argv as _guard_argv
+    _guard_argv(_KNOWN_FLAGS, __doc__, value_flags=(), command='T10 统计异常',
+                allow_positional=False)
     main()

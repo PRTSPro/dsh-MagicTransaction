@@ -7,12 +7,34 @@
 用法: F:/A-data/.venv/Scripts/python.exe -u 性能验收.py
 (2026-09-21 去硬编码:抽验日/查询窗口/年窗口改为按事实层最新日动态推导)
 """
+# ── stdout/stderr 编码兜底（2026-09-30 CLI 审计 P0-1）─────────────────────────
+# Windows 下 stdout 为管道/文件时 Python 按 locale(cp936) 编码，打印 ✓/✗/⚠ 会
+# UnicodeEncodeError → rc=1 且 --json envelope 丢失（实测 5 例）。统一转 UTF-8。
+import sys as _sys_enc
+for _stream in (_sys_enc.stdout, _sys_enc.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+_KNOWN_FLAGS = ()   # CLI 参数白名单（2026-09-30 审计 P0-2）
+
+# CLI 守卫（2026-09-30 CLI 审计 P0-2）：-h/--help 打印用法退出 0；未知旗标 bad_args 退出 2
+# （此前既不认 --help、也不拦未知参数，传 --help 会直接执行主流程）
+import os as _os_cli, sys as _sys_cli
+_sys_cli.path.insert(0, _os_cli.path.dirname(_os_cli.path.dirname(_os_cli.path.abspath(__file__))))
+from _cli import guard_argv as _guard_argv
+_guard_argv(_KNOWN_FLAGS, __doc__, value_flags=(), command='性能验收',
+            allow_positional=False)
+
 import time
 from datetime import date, timedelta
 from pathlib import Path
 
 import duckdb
-from _common import LAKE_ATTACH, LAKE_DATA
+
+import sys as _sys_lake
+_sys_lake.path.insert(0, r"F:\A-data\scripts\v2")
+from lakedb import lake_attach                       # noqa: E402
 
 LAKE_DESC = "ducklake(catalog+data, 2026-09-28 起)"
 RAW_ALL = "F:/A-data/parquet_v2/1min/**/*.parquet"
@@ -55,9 +77,11 @@ def conn(attach_biz=False):
     c.execute("SET threads=6")
     c.execute("SET memory_limit='10GB'")
     if attach_biz:
-        c.execute("LOAD ducklake")
-        c.execute("LOAD sqlite")
-        c.execute(f"ATTACH '{LAKE_ATTACH}' AS biz (DATA_PATH '{LAKE_DATA}', READ_ONLY)")
+        # 2026-09-30 CLI 审计 P1-3 修复：原写法 ATTACH '{catalog.db}' (DATA_PATH …) 少了
+        # 'ducklake:sqlite:' 前缀 → NotImplementedException: Unsupported parameter for
+        # SQLite Attach: data_path（本脚本自 2026-09-28 lake 化起就跑不通）。
+        # 改走统一挂载层 lakedb.lake_attach（内含 LOAD ducklake/sqlite + 形态回落）。
+        lake_attach(c, "biz", ro=True, use=True)
     return c
 
 

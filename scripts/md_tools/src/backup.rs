@@ -1387,6 +1387,394 @@ pub fn cmd_verify(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+// ---------------------------------------------------------------- 子命令：restore
+// 2026-09-30 CLI 审计 P1-5 新增：此前「恢复」只有手工 robocopy + 工作区一次性脚本，
+// 灾备链路最关键的写动作不可编程、不进 --json/退出码体系。
+//
+// 设计要点（照 备份体系.md 的恢复铁律 + 2026-09-27 首演结论）：
+//  1. **默认目标 = 原路径 F:/A-data**：DuckLake catalog 硬绑定原始绝对路径，
+//     回拷到原路径才「回拷即用」；异路径要配 --rewrite-catalog。
+//  2. **覆盖在役仓库必须显式 --yes**（先 --dry-run 看计划）—— 恢复是覆盖写，防误触优先。
+//  3. **只增不删**：目标里多出来的文件只统计（extra_in_target）、绝不删除。
+//  4. **跨路径改写只动恢复副本**：--rewrite-catalog 改的是 --to 下副本的 catalog
+//     ducklake_metadata.data_path，源快照一个字节都不动。
+//  5. **--verify 逐文件核对**：快照清单里每个文件在目标存在且大小一致，不过则退出码 1。
+//  6. 只接受带 _COMPLETE 的完整快照（缺标记的快照可能拷到一半）。
+struct RestoreArgs {
+    stamp: String,
+    dest: PathBuf,
+    to: PathBuf,
+    yes: bool,
+    verify: bool,
+    rewrite: bool,
+    dry_run: bool,
+    json: bool,
+}
+
+fn parse_restore(rest: &[String]) -> Result<RestoreArgs, Box<dyn std::error::Error>> {
+    let mut a = RestoreArgs {
+        stamp: String::new(),
+        dest: PathBuf::from(DEFAULT_DEST),
+        to: PathBuf::from(SRC_ROOT),
+        yes: false,
+        verify: false,
+        rewrite: false,
+        dry_run: false,
+        json: false,
+    };
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--dest" => {
+                a.dest = PathBuf::from(take_val(rest, i + 1, "--dest")?);
+                i += 2;
+            }
+            "--to" => {
+                a.to = PathBuf::from(take_val(rest, i + 1, "--to")?);
+                i += 2;
+            }
+            "--yes" => {
+                a.yes = true;
+                i += 1;
+            }
+            "--verify" => {
+                a.verify = true;
+                i += 1;
+            }
+            "--rewrite-catalog" => {
+                a.rewrite = true;
+                i += 1;
+            }
+            "--dry-run" => {
+                a.dry_run = true;
+                i += 1;
+            }
+            "--json" => {
+                a.json = true;
+                i += 1;
+            }
+            other if other.starts_with("--") => {
+                return Err(format!("bad_args: restore 未知参数 {other}").into());
+            }
+            other => {
+                if !a.stamp.is_empty() {
+                    return Err(format!("bad_args: restore 多余的位置参数 {other}").into());
+                }
+                a.stamp = other.to_string();
+                i += 1;
+            }
+        }
+    }
+    if a.stamp.is_empty() {
+        return Err("bad_args: restore 需要 <stamp>（backup list 看可用快照）".into());
+    }
+    Ok(a)
+}
+
+/// 递归收集目录下所有文件的 (相对路径, 字节数, mtime)，路径统一正斜杠 + 排序
+fn collect_tree(root: &Path) -> Result<Vec<(String, u64, SystemTime)>, Box<dyn std::error::Error>> {
+    let mut v: Vec<(String, u64, SystemTime)> = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in fs::read_dir(&d)?.flatten() {
+            let p = e.path();
+            let md = e.metadata()?;
+            if md.is_dir() {
+                stack.push(p);
+            } else {
+                let rel = p
+                    .strip_prefix(root)
+                    .unwrap_or(&p)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                v.push((rel, md.len(), md.modified().unwrap_or(UNIX_EPOCH)));
+            }
+        }
+    }
+    v.sort();
+    Ok(v)
+}
+
+/// 路径同一性判定：能 canonicalize 就比真身，否则退化为字符串比较（目标目录可能还不存在）
+fn same_path(a: &Path, b: &Path) -> bool {
+    let ca = a.canonicalize();
+    let cb = b.canonicalize();
+    match (ca, cb) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => {
+            a.to_string_lossy().replace('\\', "/").trim_end_matches('/')
+                == b.to_string_lossy().replace('\\', "/").trim_end_matches('/')
+        }
+    }
+}
+
+/// 改写恢复副本内某个 DuckLake catalog 的 data_path（只动副本；已是目标值则跳过）
+fn rewrite_catalog_data_path(
+    cat: &Path,
+    want: &str,
+) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    let conn = duckdb::Connection::open_in_memory()?;
+    crate::harden(&conn)?;
+    conn.execute("LOAD sqlite", [])?;
+    let c = cat.to_string_lossy().replace('\\', "/");
+    conn.execute(&format!("ATTACH '{c}' AS cat (TYPE SQLITE)"), [])?;
+    let old: Option<String> = conn
+        .query_row(
+            "SELECT value FROM cat.ducklake_metadata WHERE key = 'data_path'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    match old {
+        Some(o) if o == want => {
+            conn.execute("DETACH cat", [])?;
+            Ok(None)
+        }
+        Some(o) => {
+            conn.execute(
+                "UPDATE cat.ducklake_metadata SET value = ? WHERE key = 'data_path'",
+                [want],
+            )?;
+            conn.execute("DETACH cat", [])?;
+            Ok(Some(o))
+        }
+        None => Err("catalog 无 ducklake_metadata.data_path（不是 DuckLake catalog？）".into()),
+    }
+}
+
+pub fn cmd_restore(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let a = parse_restore(rest)?;
+    let as_json = a.json;
+    let dest = a.dest.clone();
+    let root = dest.join(&a.stamp);
+    if !root.exists() {
+        return Err(format!("rejected: 快照不存在 {}", root.display()).into());
+    }
+    if !root.join(MANIFEST).exists() {
+        return Err(format!("rejected: 快照 {} 无 {MANIFEST}（未完成或已损坏）", a.stamp).into());
+    }
+    if !root.join(COMPLETE).exists() {
+        return Err(format!(
+            "rejected: 快照 {} 缺 {COMPLETE} 标记（不完整，拒绝恢复）",
+            a.stamp
+        )
+        .into());
+    }
+    let mirror = root.join(MIRROR);
+    if !mirror.exists() {
+        return Err(format!("rejected: 快照 {} 无 {MIRROR} 树", a.stamp).into());
+    }
+    let snap = read_snap(&root).ok_or("rejected: 快照清单解析失败")?;
+
+    let to = a.to.clone();
+    if to.starts_with(&dest) {
+        return Err(format!(
+            "rejected: --to {} 落在快照目录 {} 内（会破坏快照）",
+            to.display(),
+            dest.display()
+        )
+        .into());
+    }
+    let in_place = same_path(&to, Path::new(SRC_ROOT));
+    if in_place && !a.yes && !a.dry_run {
+        return Err(
+            "bad_args: 目标是**在役仓库**（原路径 F:/A-data）；覆盖写必须显式 --yes（建议先 --dry-run 看计划）"
+                .into(),
+        );
+    }
+
+    // ---- 计划 ----
+    let files = collect_tree(&mirror)?;
+    let total_files = files.len() as u64;
+    let total_bytes: u64 = files.iter().map(|(_, n, _)| *n).sum();
+    let mut to_copy: Vec<&(String, u64, SystemTime)> = Vec::new();
+    let mut identical = 0u64;
+    for f in &files {
+        match fs::metadata(to.join(&f.0)) {
+            Ok(md) if md.len() == f.1 => identical += 1,
+            _ => to_copy.push(f),
+        }
+    }
+    let bytes_to_copy: u64 = to_copy.iter().map(|f| f.1).sum();
+    // 目标里多出来的（快照不含）—— 只统计，绝不删
+    let mut extra_count = 0u64;
+    let mut extra_sample: Vec<String> = Vec::new();
+    if to.exists() {
+        let snap_set: std::collections::HashSet<&str> =
+            files.iter().map(|(r, _, _)| r.as_str()).collect();
+        for (rel, _, _) in collect_tree(&to)? {
+            if !snap_set.contains(rel.as_str()) {
+                extra_count += 1;
+                if extra_sample.len() < 10 {
+                    extra_sample.push(rel);
+                }
+            }
+        }
+    }
+
+    out(&format!(
+        "[restore] 快照 {}（{} 档，{}）→ {}",
+        a.stamp,
+        snap.tier,
+        if snap.complete { "完整" } else { "不完整" },
+        to.display()
+    ));
+    out(&format!(
+        "[restore] 目标{}：清单 {} 文件 / {}",
+        if in_place {
+            " = **在役仓库**（覆盖写）"
+        } else {
+            " = 异路径（DuckLake catalog 需 --rewrite-catalog 才可直接挂载）"
+        },
+        thousands(total_files),
+        human_bytes(total_bytes)
+    ));
+    out(&format!(
+        "[restore] 计划：需拷贝 {}（{}）/ 已一致 {} / 目标多出 {}（不删）",
+        thousands(to_copy.len() as u64),
+        human_bytes(bytes_to_copy),
+        thousands(identical),
+        thousands(extra_count)
+    ));
+
+    if a.dry_run {
+        out("[restore] dry-run 结束：未写入任何文件");
+        if as_json {
+            println!(
+                "{}",
+                emit::ok(
+                    "backup",
+                    &json!({
+                        "stamp": a.stamp, "tier": snap.tier, "to": to.display().to_string(),
+                        "in_place": in_place, "dry_run": true,
+                        "files": total_files, "bytes_total": total_bytes,
+                        "to_copy": to_copy.len(), "bytes_to_copy": bytes_to_copy,
+                        "identical": identical, "extra_in_target": extra_count,
+                        "extra_sample": extra_sample, "copied": 0, "bytes_copied": 0,
+                    })
+                )
+            );
+        }
+        return Ok(());
+    }
+
+    // ---- 执行 ----
+    let t0 = Instant::now();
+    let mut copied = 0u64;
+    let mut copied_bytes = 0u64;
+    for f in &to_copy {
+        copy_file(&mirror.join(&f.0), &to.join(&f.0), f.2)?;
+        copied += 1;
+        copied_bytes += f.1;
+        if copied % 5000 == 0 {
+            out(&format!(
+                "[restore]   已拷贝 {} 文件 / {}",
+                thousands(copied),
+                human_bytes(copied_bytes)
+            ));
+        }
+    }
+
+    // ---- 跨路径：改写恢复副本内的 catalog data_path ----
+    let mut rewritten: Vec<Value> = Vec::new();
+    if a.rewrite {
+        for (rel, _, _) in &files {
+            if !rel.ends_with("/catalog.db") {
+                continue;
+            }
+            let p = to.join(rel);
+            let want = format!(
+                "{}/data/",
+                p.parent()
+                    .unwrap_or(Path::new("."))
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            );
+            match rewrite_catalog_data_path(&p, &want) {
+                Ok(Some(old)) => {
+                    out(&format!(
+                        "[restore]   catalog 改写：{rel}
+              {old} → {want}"
+                    ));
+                    rewritten.push(json!({"catalog": rel, "from": old, "to": want}));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    return Err(format!("error: 改写 catalog 失败 {rel}: {e}").into());
+                }
+            }
+        }
+    }
+
+    // ---- 可选核验：快照清单里的文件在目标存在且大小一致 ----
+    let mut verify = Value::Null;
+    if a.verify {
+        let mut missing: Vec<String> = Vec::new();
+        let mut mismatched: Vec<String> = Vec::new();
+        let mut present = 0u64;
+        for (rel, size, _) in &files {
+            match fs::metadata(to.join(rel)) {
+                Ok(md) if md.len() == *size => present += 1,
+                Ok(md) => mismatched.push(format!("{rel}（清单 {size} vs 实际 {}）", md.len())),
+                Err(_) => missing.push(rel.clone()),
+            }
+        }
+        let ok = missing.is_empty() && mismatched.is_empty();
+        out(&format!(
+            "[restore] 核验：{}/{} 文件在目标存在且大小一致（缺 {} / 不符 {}）",
+            thousands(present),
+            thousands(total_files),
+            missing.len(),
+            mismatched.len()
+        ));
+        verify = json!({
+            "ok": ok, "expected_files": total_files, "present": present,
+            "missing": missing.len(), "mismatched": mismatched.len(),
+            "missing_sample": missing.iter().take(10).collect::<Vec<_>>(),
+            "mismatched_sample": mismatched.iter().take(10).collect::<Vec<_>>(),
+        });
+        if !ok {
+            if as_json {
+                println!(
+                    "{}",
+                    emit::fail("backup", "rejected", "恢复核验不过：目标与快照清单不一致")
+                );
+            }
+            return Err(
+                "rejected: 恢复核验不过（目标与快照清单不一致，见 missing/mismatched）".into(),
+            );
+        }
+    }
+
+    let seconds = t0.elapsed().as_secs_f64();
+    out(&format!(
+        "[restore] 完成：拷贝 {} 文件 / {}，耗时 {:.1}s",
+        thousands(copied),
+        human_bytes(copied_bytes),
+        seconds
+    ));
+    if as_json {
+        println!(
+            "{}",
+            emit::ok(
+                "backup",
+                &json!({
+                    "stamp": a.stamp, "tier": snap.tier, "to": to.display().to_string(),
+                    "in_place": in_place, "dry_run": false,
+                    "files": total_files, "bytes_total": total_bytes,
+                    "to_copy": to_copy.len(), "bytes_to_copy": bytes_to_copy,
+                    "identical": identical, "extra_in_target": extra_count,
+                    "extra_sample": extra_sample,
+                    "copied": copied, "bytes_copied": copied_bytes,
+                    "seconds": (seconds * 10.0).round() / 10.0,
+                    "rewritten_catalogs": rewritten, "verify": verify,
+                })
+            )
+        );
+    }
+    Ok(())
+}
+
 /// 递归收集目录下所有 .parquet 的 (文件名, 字节数)。
 /// DuckLake 的 data_file.path 只存**文件名**（`path_is_relative`），真实位置是
 /// `<lake>/data/<schema>/<table>[/<分区>]/<文件名>`，故按文件名匹配最稳。
@@ -2373,6 +2761,46 @@ mod materialize_tests {
         assert!(err.is_some(), "回退必须记录原因");
         assert_eq!(fs::read(mirror.join("a.bin")).unwrap(), b"XY");
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// restore 参数解析与安全闸（2026-09-30 CLI 审计 P1-5）：位置参数唯一、未知旗标拒绝、
+    /// 缺 stamp / 取值旗标缺值一律拒绝 —— 恢复是覆盖写，参数面必须严。
+    #[test]
+    fn restore_parse_strict() {
+        let a = parse_restore(&[
+            "20260930_000000".into(),
+            "--to".into(),
+            "D:/drill".into(),
+            "--yes".into(),
+            "--verify".into(),
+            "--rewrite-catalog".into(),
+        ])
+        .unwrap();
+        assert_eq!(a.stamp, "20260930_000000");
+        assert_eq!(a.to, PathBuf::from("D:/drill"));
+        assert!(a.yes && a.verify && a.rewrite && !a.dry_run && !a.json);
+        assert_eq!(a.dest, PathBuf::from(DEFAULT_DEST));
+        assert!(parse_restore(&[]).is_err(), "缺 stamp 必须拒绝");
+        assert!(
+            parse_restore(&["s".into(), "--bogus".into()]).is_err(),
+            "未知旗标必须拒绝"
+        );
+        assert!(
+            parse_restore(&["s".into(), "extra".into()]).is_err(),
+            "多余位置参数必须拒绝"
+        );
+        assert!(
+            parse_restore(&["s".into(), "--to".into()]).is_err(),
+            "--to 缺值必须拒绝"
+        );
+    }
+
+    /// 路径同一性：分隔符差异不得绕过「在役仓库需 --yes」的安全闸
+    #[test]
+    fn restore_same_path_normalizes() {
+        assert!(same_path(Path::new("F:/A-data"), Path::new("F:\\A-data")));
+        assert!(same_path(Path::new("F:/A-data"), Path::new("F:/A-data/")));
+        assert!(!same_path(Path::new("F:/A-data"), Path::new("G:/A-data")));
     }
 }
 

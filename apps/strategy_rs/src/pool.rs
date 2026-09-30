@@ -1338,6 +1338,27 @@ fn run(db: &str, sub: &str, args: &[String]) -> Result<Value, String> {
             .ok_or_else(|| bad(format!("{sub} 缺少池名")))
     };
 
+    // 未知旗标 fail fast（2026-09-30 CLI 审计 P1-1）：此前 pos_exact 会静默跳过任何
+    // "-" 开头的 token —— 打错旗标 = 静默换语义（如 --from 打错 → 按缺省全区间执行）。
+    // 契约见 .agents\docs\CLI接口规范.md §5「未知参数 fail fast（不静默忽略）」。
+    let allowed: &[&str] = match sub {
+        "init" | "list" | "refresh" => &[],
+        "show" | "log" => &["--limit"],
+        "import" => &["--desc", "--asof", "--replace"],
+        "create" => &["--sql", "--sql-file", "--desc"],
+        "add" => &["--from"],
+        "rm" => &["--from", "--all"],
+        "resolve" => &["--at", "--from", "--to", "--count", "--limit"],
+        "drop" => &["--yes"],
+        "export" => &["--out"],
+        _ => &[],
+    };
+    for a in args {
+        if a.starts_with('-') && !allowed.contains(&a.as_str()) {
+            return Err(bad(format!("{sub} 未知参数 {a}（strategy pool --help）")));
+        }
+    }
+
     let __r = match sub {
         "init" => do_init(db),
         "list" => do_list(db),
@@ -1703,6 +1724,12 @@ pub fn cmd_pool(args: &[String]) -> std::process::ExitCode {
         } else {
             std::process::ExitCode::SUCCESS
         };
+    }
+    // 子命令级帮助（2026-09-30 CLI 审计 P1-1）：`strategy pool list --help` 此前会
+    // 静默忽略 --help 并真的去列池（未知旗标被 pos_exact 跳过）—— 现统一打用法退出 0。
+    if rest[1..].iter().any(|a| a == "-h" || a == "--help") {
+        println!("{USAGE}");
+        return std::process::ExitCode::SUCCESS;
     }
     let sub = rest[0].clone();
     let full = format!("pool {sub}");

@@ -20,6 +20,8 @@
     python 财务公告流.py --起 20260919 --止 20260920   # 手工窗口
     python 财务公告流.py --验证 20260715 --止 20260731 # 回填历史窗口并对照冻结基线做质量门
 """
+_KNOWN_FLAGS = ('--json', '--起', '--止', '--验证')   # CLI 参数白名单（2026-09-30 审计 P0-2）
+
 import os, re, sys, time, json
 from datetime import datetime, timedelta
 
@@ -168,14 +170,31 @@ TABLE_DDL = {
 }
 
 
+# 各表本脚本负责写入的列(显式列名,与 build_df 的输出一一对应)
+TABLE_COLS = {
+    "ann_forecast": ["ts_code", "ann_date", "end_date", "ftype", "is_correction",
+                     "title", "pdf", "fetched_at"],
+    "ann_express": ["ts_code", "ann_date", "end_date", "is_correction",
+                    "title", "pdf", "fetched_at"],
+    "ann_disclosure": ["ts_code", "ann_date", "end_date", "report_type",
+                       "title", "pdf", "fetched_at"],
+}
+
+
 def merge(con, table, df, ws, we):
     if df is None or df.empty:
         log(f"  {table}: 窗口 {ws}~{we} 无事件")
         return 0
+    cols = TABLE_COLS[table]
+    collist = ", ".join(cols)
     con.register("ann_df", df)
     con.execute("BEGIN")
     con.execute(f"DELETE FROM {table} WHERE ann_date BETWEEN ? AND ?", [ws, we])
-    con.execute(f"INSERT INTO {table} SELECT * FROM ann_df")
+    # 显式列名插入(2026-09-30 审计 P0):ann_forecast 在 lake 里的实际列比本脚本 DDL 多 5 列
+    # (net_profit_min/max、p_change_min/max、parsed_at —— 早期 PDF 数值解析实验遗留,仍有历史数据)。
+    # 位置式 INSERT ... SELECT * 会撞 "table ann_forecast has 13 columns but 8 values were supplied",
+    # 且只在窗口内真有业绩预告事件时才触发(9-28 那次 events=0 侥幸跳过)。
+    con.execute(f"INSERT INTO {table} ({collist}) SELECT {collist} FROM ann_df")
     con.execute("COMMIT")
     con.unregister("ann_df")
     log(f"  {table}: {ws}~{we} 写入 {len(df)} 事件")
@@ -270,4 +289,11 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    # CLI 守卫（2026-09-30 CLI 审计 P0-2）：-h/--help 打印用法退出 0；未知旗标 bad_args 退出 2
+    # （此前既不认 --help、也不拦未知参数，传 --help 会直接执行主流程）
+    import os as _os_cli, sys as _sys_cli
+    _sys_cli.path.insert(0, _os_cli.path.dirname(_os_cli.path.dirname(_os_cli.path.abspath(__file__))))
+    from _cli import guard_argv as _guard_argv
+    _guard_argv(_KNOWN_FLAGS, __doc__, value_flags=('--起', '--止'), command='财务公告流',
+                allow_positional=False)
     sys.exit(main())

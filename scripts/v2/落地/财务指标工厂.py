@@ -17,6 +17,8 @@
     python 财务指标工厂.py            # 按 dic_ind_formula 重建 ind_calc
     python 财务指标工厂.py --报表     # 打印各指标校准质量
 """
+_KNOWN_FLAGS = ('--json', '--报表')   # CLI 参数白名单（2026-09-30 审计 P0-2）
+
 import os, sys, time, json
 
 sys.path.insert(0, r"F:\A-data\scripts\v2")
@@ -191,4 +193,11 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    # CLI 守卫（2026-09-30 CLI 审计 P0-2）：-h/--help 打印用法退出 0；未知旗标 bad_args 退出 2
+    # （此前既不认 --help、也不拦未知参数，传 --help 会直接执行主流程）
+    import os as _os_cli, sys as _sys_cli
+    _sys_cli.path.insert(0, _os_cli.path.dirname(_os_cli.path.dirname(_os_cli.path.abspath(__file__))))
+    from _cli import guard_argv as _guard_argv
+    _guard_argv(_KNOWN_FLAGS, __doc__, value_flags=('--报表',), command='财务指标工厂',
+                allow_positional=False)
     sys.exit(main())

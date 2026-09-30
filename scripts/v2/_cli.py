@@ -1,0 +1,64 @@
+# -*- coding: utf-8 -*-
+r"""CLI 公共守卫（2026-09-30 CLI 审计 P0-2）。
+
+背景：全项目 25 个 Python 脚本原先既不认 `--help`、也不拦未知参数 —— 传 `--help` 会**直接执行主流程**
+（审计实测触发过全量财务重导与元数据写回）。本模块把三件事统一，契约照
+`.agents\docs\CLI接口规范.md` §2/§5：
+
+  1. `-h/--help`        → 打印用法（脚本 docstring），退出 0
+  2. 未知旗标            → `bad_args: <命令> 未知参数 X（--help 看用法）`，退出 2（不静默忽略）
+  3. 取值旗标缺值        → `bad_args: <命令> X 缺少值`，退出 2（此前会 IndexError 变内部错误）
+
+用法（脚本入口一行）：
+
+    from _cli import guard_argv
+    guard_argv(_KNOWN_FLAGS, __doc__, value_flags=("--limit",), command="财务质检",
+               allow_positional=False)
+
+新增脚本请照此接入；参数白名单写在该脚本的 `_KNOWN_FLAGS` 常量里（未知旗标一律拒绝）。
+"""
+from __future__ import annotations
+
+import sys
+
+# 模块导入即做 stdout/stderr 编码兜底（2026-09-30 CLI 审计 P0-1）：
+# Windows 下 stdout 为管道/文件时 Python 按 locale(cp936) 编码，本模块要把脚本 docstring
+# 当用法打印，而 docstring 常含 ⚠️/✓ 等非 GBK 字符 → 不兜底就 UnicodeEncodeError。
+# 接入守卫的脚本因此一并解决编码问题（不必各自复制兜底片段）。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:                                          # noqa: BLE001
+        pass
+
+
+def guard(argv, known=(), usage="", value_flags=(), command="", allow_positional=True):
+    """校验命令行参数。命中即 SystemExit(0/2)，否则原样返回 argv。"""
+    argv = list(argv)
+    for a in argv:
+        if a in ("-h", "--help"):
+            text = (usage or "").strip()
+            print(text if text else f"用法：{command or '本脚本'} [--help]")
+            raise SystemExit(0)
+
+    known = set(known)
+    value_flags = set(value_flags)
+    for i, a in enumerate(argv):
+        if not a.startswith("-"):
+            if not allow_positional:
+                print(f"bad_args: {command} 多余的位置参数 {a!r}（--help 看用法）", file=sys.stderr)
+                raise SystemExit(2)
+            continue
+        if a not in known:
+            print(f"bad_args: {command} 未知参数 {a}（--help 看用法）", file=sys.stderr)
+            raise SystemExit(2)
+        if a in value_flags:
+            if i + 1 >= len(argv) or argv[i + 1].startswith("-"):
+                print(f"bad_args: {command} {a} 缺少值（--help 看用法）", file=sys.stderr)
+                raise SystemExit(2)
+    return argv
+
+
+def guard_argv(known=(), usage="", value_flags=(), command="", allow_positional=True):
+    """同 guard，但直接取 `sys.argv[1:]`（脚本入口用）。"""
+    return guard(sys.argv[1:], known, usage, value_flags, command, allow_positional)

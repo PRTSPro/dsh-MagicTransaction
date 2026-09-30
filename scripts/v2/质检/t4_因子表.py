@@ -5,6 +5,8 @@
 - 覆盖差集:标的文件名集合 - 因子码集合
 拉取进行中时可用 --allow-partial 把覆盖不足降级为 WARN。
 """
+_KNOWN_FLAGS = ('--allow-partial',)   # CLI 参数白名单（2026-09-30 审计 P0-2）
+
 import sys
 from pathlib import Path
 
@@ -118,4 +120,11 @@ def main(allow_partial=False):
 
 
 if __name__ == "__main__":
+    # CLI 守卫（2026-09-30 CLI 审计 P0-2）：-h/--help 打印用法退出 0；未知旗标 bad_args 退出 2
+    # （此前既不认 --help、也不拦未知参数，传 --help 会直接执行主流程）
+    import os as _os_cli, sys as _sys_cli
+    _sys_cli.path.insert(0, _os_cli.path.dirname(_os_cli.path.dirname(_os_cli.path.abspath(__file__))))
+    from _cli import guard_argv as _guard_argv
+    _guard_argv(_KNOWN_FLAGS, __doc__, value_flags=(), command='T4 因子表',
+                allow_positional=False)
     main("--allow-partial" in sys.argv or pullers_running() > 0)

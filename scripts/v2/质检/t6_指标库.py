@@ -5,6 +5,8 @@
 NaN 边界(2026-09-27 裁定):rsi NaN=合法边界(上市首日 pc=NaN / 长期一字板 au=ad=0,全库
 ~8,162 行),rel_worst 已按 both_nan 一致处理;下游消费须自行过滤。口径冻结值回归见 T9。
 """
+_KNOWN_FLAGS = ()   # CLI 参数白名单（2026-09-30 审计 P0-2）
+
 import numpy as np
 import pandas as pd
 
@@ -241,4 +243,11 @@ def main(allow_partial=False):
 
 
 if __name__ == "__main__":
+    # CLI 守卫（2026-09-30 CLI 审计 P0-2）：-h/--help 打印用法退出 0；未知旗标 bad_args 退出 2
+    # （此前既不认 --help、也不拦未知参数，传 --help 会直接执行主流程）
+    import os as _os_cli, sys as _sys_cli
+    _sys_cli.path.insert(0, _os_cli.path.dirname(_os_cli.path.dirname(_os_cli.path.abspath(__file__))))
+    from _cli import guard_argv as _guard_argv
+    _guard_argv(_KNOWN_FLAGS, __doc__, value_flags=(), command='T6 指标库',
+                allow_positional=False)
     main()

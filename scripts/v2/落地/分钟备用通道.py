@@ -13,6 +13,8 @@ T1d · 分钟备用通道(保底爬虫)
 ⚠️ 东财通道限制:近 5 个交易日 1min 数据(页取上限),覆盖沪深(北交所 secid=0 前缀部分可用)
 用法:from 分钟备用通道 import fetch_m1_any
 """
+_KNOWN_FLAGS = ()   # CLI 参数白名单（2026-09-30 审计 P0-2）
+
 import os, time, threading
 
 for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]:
@@ -92,6 +94,13 @@ def fetch_m1_any(ts_code, dates):
 
 
 if __name__ == "__main__":
+    # CLI 守卫（2026-09-30 CLI 审计 P0-2）：-h/--help 打印用法退出 0；未知旗标 bad_args 退出 2
+    # （此前既不认 --help、也不拦未知参数，传 --help 会直接执行主流程）
+    import os as _os_cli, sys as _sys_cli
+    _sys_cli.path.insert(0, _os_cli.path.dirname(_os_cli.path.dirname(_os_cli.path.abspath(__file__))))
+    from _cli import guard_argv as _guard_argv
+    _guard_argv(_KNOWN_FLAGS, __doc__, value_flags=(), command='分钟备用通道',
+                allow_positional=True)
     import sys
     code = sys.argv[1] if len(sys.argv) > 1 else "600519.SH"
     day = sys.argv[2] if len(sys.argv) > 2 else "20260918"

@@ -17,9 +17,9 @@ whenToUse: "当用户说「备份/快照/灾备/恢复/恢复演练/自动备份
    会把 stderr 报成 `NativeCommandError`/`rc=1` 的**假失败**——别据此判失败。
    退出码:0 成功 / 1 `rejected`(空间不足·快照不存在·verify 不过) / 2 `bad_args` / 3 `error`。
    **禁止 `| tail` 收尾**(吞退出码)。
-2. **`--json` 的 envelope 一律走 stdout(2026-09-29 修正)**:七个子命令
-   (`snapshot|list|prune|verify|anchor|auto|hook`)成功时都在 **stdout** 输出
-   `{"schema":1,"ok":true,"command":…,"data":{…}}`(`command` 字段:`snapshot|list|prune|verify` →
+2. **`--json` 的 envelope 一律走 stdout(2026-09-29 修正)**:八个子命令
+   (`snapshot|list|prune|verify|restore|anchor|auto|hook`)成功时都在 **stdout** 输出
+   `{"schema":1,"ok":true,"command":…,"data":{…}}`(`command` 字段:`snapshot|list|prune|verify|restore` →
    `"backup"`,`anchor|auto|hook` → 各自子命令名);失败时 stdout 给
    `{"schema":1,"ok":false,"command":"backup","error":{code,message}}`,stderr 另有一行 `ERROR: …`。
    ⚠ 历史坑:`anchor`/`auto`/`hook` 曾误发到人读通道 **stderr**(`2>$null` 就把 JSON 丢了),已统一;
@@ -39,6 +39,9 @@ whenToUse: "当用户说「备份/快照/灾备/恢复/恢复演练/自动备份
 5. **恢复铁律:lake catalog 硬绑定原始绝对路径**。回拷到原路径 `F:\A-data\ducklake*\` 才
    「回拷即用」;异路径直接挂载被拒,加 `OVERRIDE_DATA_PATH true` 能挂上但是**假象**
    (实测:把副本 `data\` 删掉仍能查出结果 = 读的是源路径)→ 跨盘恢复**必须先改写 catalog 内路径**。
+   **2026-09-30 起有 CLI**:`backup restore <stamp> [--to DIR] [--yes] [--verify] [--rewrite-catalog] [--dry-run]`
+   —— 只增不删、覆盖在役仓库须 `--yes`、`--rewrite-catalog` 改写**副本** catalog 的
+   `ducklake_metadata.data_path`(源快照不动)。**先 `--dry-run` 看计划**。
 6. **`anchor` 只反映"数据层变化"**(**在役 5 个 lake** 的 catalog 快照水位 + `bt`(注册项暂留,
    目录已删 → **恒输出 `-1/-1`**,优雅降级) + **`parquet_v2` 全量**(2026-09-29 扩维:
    补上 `adj_factor`/财务九表/补写历史月份这类"不动 1min 最新月"的写入) + 事实层最新月细节 + 元数据目录),

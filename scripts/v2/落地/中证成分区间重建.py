@@ -15,6 +15,16 @@
     python 中证成分区间重建.py               # 重建+校验+落库
     python 中证成分区间重建.py --no-write    # 只看校验报告,不落库
 """
+# ── stdout/stderr 编码兜底（2026-09-30 CLI 审计 P0-1）─────────────────────────
+# Windows 下 stdout 为管道/文件时 Python 按 locale(cp936) 编码，打印 ✓/✗/⚠ 会
+# UnicodeEncodeError → rc=1 且 --json envelope 丢失（实测 5 例）。统一转 UTF-8。
+import sys as _sys_enc
+for _stream in (_sys_enc.stdout, _sys_enc.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 import json, re, sys, argparse
 from pathlib import Path
 from datetime import date, timedelta

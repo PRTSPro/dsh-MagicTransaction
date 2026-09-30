@@ -22,6 +22,16 @@ idx_day / index_universe / import_log)。独立库,不触碰业务层。
     python 指数日线腾讯.py --验证 sh000001     # 重拉近 250 根与库内逐值比对
     python 指数日线腾讯.py --json ...          # 机器接口:末尾输出 JSON 摘要
 """
+# ── stdout/stderr 编码兜底（2026-09-30 CLI 审计 P0-1）─────────────────────────
+# Windows 下 stdout 为管道/文件时 Python 按 locale(cp936) 编码，打印 ✓/✗/⚠ 会
+# UnicodeEncodeError → rc=1 且 --json envelope 丢失（实测 5 例）。统一转 UTF-8。
+import sys as _sys_enc
+for _stream in (_sys_enc.stdout, _sys_enc.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 import os
 import sys
 import time

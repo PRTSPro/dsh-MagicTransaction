@@ -7,6 +7,8 @@
 - 零成交量占比              → WARN 统计
 - 每标的 K 线数:日文件 200~250 之外、月文件 <100 → 列出
 """
+_KNOWN_FLAGS = ()   # CLI 参数白名单（2026-09-30 审计 P0-2）
+
 import random
 import re
 from pathlib import Path
@@ -109,4 +111,11 @@ def main():
 
 
 if __name__ == "__main__":
+    # CLI 守卫（2026-09-30 CLI 审计 P0-2）：-h/--help 打印用法退出 0；未知旗标 bad_args 退出 2
+    # （此前既不认 --help、也不拦未知参数，传 --help 会直接执行主流程）
+    import os as _os_cli, sys as _sys_cli
+    _sys_cli.path.insert(0, _os_cli.path.dirname(_os_cli.path.dirname(_os_cli.path.abspath(__file__))))
+    from _cli import guard_argv as _guard_argv
+    _guard_argv(_KNOWN_FLAGS, __doc__, value_flags=(), command='T3 数据质量抽查',
+                allow_positional=False)
     main()

@@ -16,6 +16,16 @@ T1c · 落地_分钟腾讯日更(免费源)
     python 分钟腾讯日更.py                    # 增量:事实层缺失日自动回补(幂等)
     python 分钟腾讯日更.py --验证 20260916    # 重拉指定日与已入库切片逐值比对
 """
+# ── stdout/stderr 编码兜底（2026-09-30 CLI 审计 P0-1）─────────────────────────
+# Windows 下 stdout 为管道/文件时 Python 按 locale(cp936) 编码，打印 ✓/✗/⚠ 会
+# UnicodeEncodeError → rc=1 且 --json envelope 丢失（实测 5 例）。统一转 UTF-8。
+import sys as _sys_enc
+for _stream in (_sys_enc.stdout, _sys_enc.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 import os, sys, time, threading, argparse, json
 from datetime import datetime
 from pathlib import Path

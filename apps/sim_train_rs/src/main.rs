@@ -24,6 +24,41 @@ use serde_json::{Value, json};
 
 use crate::render::{Palette, color_enabled, group_fixed};
 
+/// 顶层用法（2026-09-30 CLI 审计 P1-4）：此前 `sim_train --help` 只回一行"未知命令"，
+/// 15 个命令 / 30 个旗标的参数面只能读源码 —— Agent 无法发现参数。
+const USAGE: &str = "\
+sim_train —— A-data 交易模拟训练（Rust 侧；Python 版 apps/sim_train 为回退实现）
+
+用法：sim_train <命令> [参数] [--json]
+
+命令与关键参数：
+  new      新建会话    -c/--code <码> -s/--start <YYYYMMDD> -e/--end <YYYYMMDD>
+                       [--freq day] [--capital N] [--commission R] [--slippage BP]
+                       [--ignore-suspension] [--ignore-price-limit] [--limit-tol T]
+                       [--name N] [--note T]
+  list     会话清单
+  status   当前会话状态 [--name N]
+  next     推进一根 K  [--name N]
+  buy      买入         <qty> | --amount N  [--note T] [--name N]
+  sell     卖出         <qty> [--note T] [--name N]
+  finish   结算         [--name N]
+  replay   重放         [--name N]
+  report   对比报表     [--name N] [--out x.csv|x.md]
+  curve    资金曲线     -c/--codes A,B -f/--freq day [-s D] [-e D] [--height N]
+                       [--width N] [--stacked] [--style S] [--smooth N]
+  rm       删除会话     [名字] [-y/--yes]
+  journal  操作台账     [--since T] [--limit N] [--session S] [--since-seq N]
+                       [--actor A] [--source S]
+  watch    实时监听     [--session S] [--since-seq N] [--follow] [--once] [--poll S]
+                       [--timeout S] [--cursor C] [--actor A] [--source S] [--limit N]
+  tui      交互面板     [--name N] [--full] [--clear] [--no-tui]（非 tty 自动降级）
+  serve    本地 Web     [--host H] [--port P] [--name N] [--token] [--rotate-token]
+                       [--no-auth] [--quiet]
+
+全局：--json（envelope schema=1 走 stdout）｜--no-color｜--if-rev <rev>（乐观锁）
+退出码：0 成功 / 1 业务拒绝 / 2 用法错误 / 3 内部错误
+注：ind（指标形态训练·交互答题）仍在 Python 侧 apps/sim_train，未迁 Rust。";
+
 struct Fail {
     code: &'static str,
     msg: String,
@@ -86,17 +121,31 @@ type CmdResult = Result<(), Fail>;
 
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    // 顶层帮助（2026-09-30 CLI 审计 P1-4）：--help/help/-h 打用法退出 0；无参打用法+错误退出 2
+    if matches!(
+        argv.first().map(|s| s.as_str()),
+        Some("-h" | "--help" | "help")
+    ) {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
     if argv.is_empty() {
         let f = Fail {
             code: "bad_args",
-            msg: "缺少命令".into(),
+            msg: "缺少命令（--help 看用法）".into(),
             exit: 2,
         };
         print_fail("", &f, false);
+        println!("{USAGE}");
         return ExitCode::from(2);
     }
     let cmd = argv[0].clone();
     let rest = &argv[1..];
+    // 子命令级帮助：sim_train <cmd> --help（此前会落到各 cmd 的"未知参数"分支）
+    if rest.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
     let as_json = rest.iter().any(|a| a == "--json");
 
     let res: CmdResult = match cmd.as_str() {
