@@ -4,7 +4,7 @@ fixture = scripts/v2/质检/fixtures/golden_ind_day.parquet(3 只样本 day 频�
 本检查 FAIL 即「指标口径或历史 bar 发生漂移」——必须先解释再处置,不许静默重生成。
 NaN 两侧同为 NaN 视为一致(2026-09-27 裁定:NaN 是合法边界值,见 ind.rs 头注)。
 """
-_KNOWN_FLAGS = ()   # CLI 参数白名单（2026-09-30 审计 P0-2）
+_KNOWN_FLAGS = ("--json",)   # CLI 参数白名单（2026-09-30 审计 P0-2）
 
 from pathlib import Path
 
@@ -76,4 +76,8 @@ if __name__ == "__main__":
     from _cli import guard_argv as _guard_argv
     _guard_argv(_KNOWN_FLAGS, __doc__, value_flags=(), command='T9 口径回归',
                 allow_positional=False)
-    main()
+    verdict, notes = main()
+    if "--json" in _sys_cli.argv:
+        from _common import emit_verdict
+        emit_verdict("T9 口径回归", verdict, notes)
+    _sys_cli.exit(0 if verdict in ("PASS", "WARN") else 1)

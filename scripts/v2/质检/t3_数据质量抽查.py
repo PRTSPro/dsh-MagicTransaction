@@ -7,7 +7,7 @@
 - 零成交量占比              → WARN 统计
 - 每标的 K 线数:日文件 200~250 之外、月文件 <100 → 列出
 """
-_KNOWN_FLAGS = ()   # CLI 参数白名单（2026-09-30 审计 P0-2）
+_KNOWN_FLAGS = ("--json",)   # CLI 参数白名单（2026-09-30 审计 P0-2）
 
 import random
 import re
@@ -118,4 +118,8 @@ if __name__ == "__main__":
     from _cli import guard_argv as _guard_argv
     _guard_argv(_KNOWN_FLAGS, __doc__, value_flags=(), command='T3 数据质量抽查',
                 allow_positional=False)
-    main()
+    verdict, notes = main()
+    if "--json" in _sys_cli.argv:
+        from _common import emit_verdict
+        emit_verdict("T3 数据质量抽查", verdict, notes)
+    _sys_cli.exit(0 if verdict in ("PASS", "WARN") else 1)

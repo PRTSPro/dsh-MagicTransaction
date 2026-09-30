@@ -14,7 +14,7 @@ r"""财务时点事件落地 —— 把口径正本 fin_point_views.sql 物化�
 
 SQL 编排脚本（同 派生频率落地.py 家族；口径变更一律改正本 SQL，勿在此处改算式）。
 """
-_KNOWN_FLAGS = ()   # CLI 参数白名单（2026-09-30 审计 P0-2）
+_KNOWN_FLAGS = ("--dry-run", "--json")   # CLI 参数白名单（2026-09-30 审计 P0-2）
 
 import sys
 import time
@@ -55,6 +55,30 @@ def main() -> None:
         f"(DATA_PATH '{LAKE_DATA}', READ_ONLY)")
 
     t0 = time.perf_counter()
+    if "--dry-run" in _sys_cli.argv:
+        # 只读预览（2026-09-30 CLI 审计 P1-6）：不执行重放、不写任何数据
+        import json as _json
+        _wm = con.execute(
+            "SELECT greatest((SELECT max(f_ann_date) FROM fin2.tsh_income), "
+            "                (SELECT max(f_ann_date) FROM fin2.tsh_balancesheet))").fetchone()[0]
+        try:
+            _cur = con.execute("SELECT watermark, rows_ttm, rows_share, built_at "
+                               "FROM fin2.fin_point_meta").fetchone()
+        except Exception:
+            _cur = None
+        con.close()
+        _desc = "未建" if _cur is None else f"{_cur[1]:,}/{_cur[2]:,} 行（水位 {_cur[0]}）"
+        print(f"[dry-run] 正本 {POINT_VIEWS_SQL}（{len(sql)} 字符）→ 将重放物化 "
+              f"fin2.fin_ttm_ev / fin2.fin_share_ev；tsh_* 水位={_wm}；"
+              f"当前事件表={_desc}；未写入任何数据")
+        if "--json" in _sys_cli.argv:
+            print(_json.dumps({"schema": 1, "ok": True, "command": "财务时点事件落地",
+                               "data": {"dry_run": True, "sql_chars": len(sql),
+                                        "watermark": _wm,
+                                        "current": None if _cur is None else
+                                        {"watermark": _cur[0], "rows_ttm": _cur[1],
+                                         "rows_share": _cur[2], "built_at": _cur[3]}}}))
+        return
     con.execute(sql)
     seconds = time.perf_counter() - t0
 
@@ -77,6 +101,11 @@ def main() -> None:
     con.close()
     # 数据写方钩子：让 backup auto 判断要不要打快照（锚点变了才打）
     notify_backup()
+    if "--json" in _sys_cli.argv:
+        import json as _json2
+        print(_json2.dumps({"schema": 1, "ok": True, "command": "财务时点事件落地",
+                           "data": {"watermark": watermark, "rows_ttm": n_ttm,
+                                    "rows_share": n_share, "seconds": round(seconds, 1)}}))
     print(f"事件表落地完成：fin_ttm_ev={n_ttm:,}  fin_share_ev={n_share:,}  "
           f"水位={watermark}  耗时={seconds:.1f}s")
 

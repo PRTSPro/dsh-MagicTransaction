@@ -2,7 +2,7 @@
 v1 源已于 2026-09-22 退役删除,行数/末日以常量固化在 _common(V1_ROWS/V1_LAST);
 切片按文件名日期与该冻结末日比较。
 """
-_KNOWN_FLAGS = ()   # CLI 参数白名单（2026-09-30 审计 P0-2）
+_KNOWN_FLAGS = ("--json",)   # CLI 参数白名单（2026-09-30 审计 P0-2）
 
 import os
 import re
@@ -54,4 +54,8 @@ if __name__ == "__main__":
     from _cli import guard_argv as _guard_argv
     _guard_argv(_KNOWN_FLAGS, __doc__, value_flags=(), command='T2 全量对账',
                 allow_positional=False)
-    main()
+    verdict, notes = main()
+    if "--json" in _sys_cli.argv:
+        from _common import emit_verdict
+        emit_verdict("T2 全量对账", verdict, notes)
+    _sys_cli.exit(0 if verdict in ("PASS", "WARN") else 1)

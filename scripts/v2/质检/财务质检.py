@@ -15,7 +15,7 @@ for _stream in (_sys_enc.stdout, _sys_enc.stderr):
         _stream.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
-_KNOWN_FLAGS = ()   # CLI 参数白名单（2026-09-30 审计 P0-2）
+_KNOWN_FLAGS = ("--json",)   # CLI 参数白名单（2026-09-30 审计 P0-2）
 
 # CLI 守卫（2026-09-30 CLI 审计 P0-2）：-h/--help 打印用法退出 0；未知旗标 bad_args 退出 2
 # （此前既不认 --help、也不拦未知参数，传 --help 会直接执行主流程）
@@ -95,4 +95,7 @@ os.makedirs(os.path.dirname(OUT), exist_ok=True)
 json.dump({"date": TODAY, "failed": failed, "checks": checks},
           open(OUT, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
 print(f"完成:{len(checks)} 项,失败 {failed} → {OUT}", flush=True)
+if "--json" in sys.argv:
+    print(json.dumps({"schema": 1, "ok": not failed, "command": "财务质检",
+                      "data": {"date": TODAY, "checks": checks, "failed": failed}}))
 sys.exit(1 if failed else 0)

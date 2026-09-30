@@ -14,7 +14,7 @@ for _stream in (_sys_enc.stdout, _sys_enc.stderr):
         _stream.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
-_KNOWN_FLAGS = ()   # CLI 参数白名单（2026-09-30 审计 P0-2）
+_KNOWN_FLAGS = ("--json",)   # CLI 参数白名单（2026-09-30 审计 P0-2）
 
 from pathlib import Path
 
@@ -196,4 +196,8 @@ if __name__ == "__main__":
     from _cli import guard_argv as _guard_argv
     _guard_argv(_KNOWN_FLAGS, __doc__, value_flags=(), command='T7 指数库',
                 allow_positional=False)
-    main()
+    verdict, notes = main()
+    if "--json" in _sys_cli.argv:
+        from _common import emit_verdict
+        emit_verdict("T7 指数库", verdict, notes)
+    _sys_cli.exit(0 if verdict in ("PASS", "WARN") else 1)

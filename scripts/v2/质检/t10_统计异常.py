@@ -8,7 +8,7 @@
          action='flagged_review'),新增异常才值得人工介入;ulp 级(≤1e-6)为浮点聚合
          边界,信息级不记账。
 """
-_KNOWN_FLAGS = ()   # CLI 参数白名单（2026-09-30 审计 P0-2）
+_KNOWN_FLAGS = ("--json",)   # CLI 参数白名单（2026-09-30 审计 P0-2）
 
 from _common import duck, out, attach_lake
 
@@ -111,4 +111,8 @@ if __name__ == "__main__":
     from _cli import guard_argv as _guard_argv
     _guard_argv(_KNOWN_FLAGS, __doc__, value_flags=(), command='T10 统计异常',
                 allow_positional=False)
-    main()
+    verdict, notes = main()
+    if "--json" in _sys_cli.argv:
+        from _common import emit_verdict
+        emit_verdict("T10 统计异常", verdict, notes)
+    _sys_cli.exit(0 if verdict in ("PASS", "WARN") else 1)

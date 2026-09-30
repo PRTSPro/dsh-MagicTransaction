@@ -43,19 +43,28 @@ def guard(argv, known=(), usage="", value_flags=(), command="", allow_positional
 
     known = set(known)
     value_flags = set(value_flags)
-    for i, a in enumerate(argv):
-        if not a.startswith("-"):
-            if not allow_positional:
-                print(f"bad_args: {command} 多余的位置参数 {a!r}（--help 看用法）", file=sys.stderr)
+    # 取值旗标的**值**必须跳过，不能当成位置参数（2026-09-30 回归修复：此前
+    # `--table stock_universe` 的 "stock_universe" 会被 allow_positional=False 拒掉，
+    # 连带 复权因子落地 --日期 / 财务数据落地 --表 / 财务公告流 --起 等全部误报 rc=2）。
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a.startswith("-"):
+            if a not in known:
+                print(f"bad_args: {command} 未知参数 {a}（--help 看用法）", file=sys.stderr)
                 raise SystemExit(2)
+            if a in value_flags:
+                if i + 1 >= len(argv) or argv[i + 1].startswith("--"):
+                    print(f"bad_args: {command} {a} 缺少值（--help 看用法）", file=sys.stderr)
+                    raise SystemExit(2)
+                i += 2
+                continue
+            i += 1
             continue
-        if a not in known:
-            print(f"bad_args: {command} 未知参数 {a}（--help 看用法）", file=sys.stderr)
+        if not allow_positional:
+            print(f"bad_args: {command} 多余的位置参数 {a!r}（--help 看用法）", file=sys.stderr)
             raise SystemExit(2)
-        if a in value_flags:
-            if i + 1 >= len(argv) or argv[i + 1].startswith("-"):
-                print(f"bad_args: {command} {a} 缺少值（--help 看用法）", file=sys.stderr)
-                raise SystemExit(2)
+        i += 1
     return argv
 
 

@@ -6,7 +6,7 @@
 - adj_factor 年文件 2009..最新数据年 齐全且可读
 (2026-09-21 去硬编码:原先写死 2009-01..2026-08 / 2009..2026,10 月起误判)
 """
-_KNOWN_FLAGS = ()   # CLI 参数白名单（2026-09-30 审计 P0-2）
+_KNOWN_FLAGS = ("--json",)   # CLI 参数白名单（2026-09-30 审计 P0-2）
 
 import re
 from _common import V2, ADJ_DIR, scan_parquet_files, out
@@ -105,4 +105,8 @@ if __name__ == "__main__":
     from _cli import guard_argv as _guard_argv
     _guard_argv(_KNOWN_FLAGS, __doc__, value_flags=(), command='T1 结构完整性',
                 allow_positional=False)
-    main()
+    verdict, notes = main()
+    if "--json" in _sys_cli.argv:
+        from _common import emit_verdict
+        emit_verdict("T1 结构完整性", verdict, notes)
+    _sys_cli.exit(0 if verdict in ("PASS", "WARN") else 1)

@@ -5,7 +5,7 @@
 - 覆盖差集:标的文件名集合 - 因子码集合
 拉取进行中时可用 --allow-partial 把覆盖不足降级为 WARN。
 """
-_KNOWN_FLAGS = ('--allow-partial',)   # CLI 参数白名单（2026-09-30 审计 P0-2）
+_KNOWN_FLAGS = ("--allow-partial", "--json")   # CLI 参数白名单（2026-09-30 审计 P0-2）
 
 import sys
 from pathlib import Path
@@ -127,4 +127,8 @@ if __name__ == "__main__":
     from _cli import guard_argv as _guard_argv
     _guard_argv(_KNOWN_FLAGS, __doc__, value_flags=(), command='T4 因子表',
                 allow_positional=False)
-    main("--allow-partial" in sys.argv or pullers_running() > 0)
+    verdict, notes = main("--allow-partial" in _sys_cli.argv or pullers_running() > 0)
+    if "--json" in _sys_cli.argv:
+        from _common import emit_verdict
+        emit_verdict("T4 因子表", verdict, notes)
+    _sys_cli.exit(0 if verdict in ("PASS", "WARN") else 1)

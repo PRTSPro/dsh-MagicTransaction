@@ -71,6 +71,24 @@ PULLER_MARKS = ("日切片落地", "分钟腾讯日更", "复权因子落地", "
                 "财务数据落地", "财务免费源日更")
 
 
+def emit_verdict(command: str, verdict: str, notes=None, extra=None) -> None:
+    r"""质检脚本的机器接口（2026-09-30 CLI 审计 P1-6）：--json 时在 stdout 末尾追加 envelope schema=1。
+
+    契约（.agentsdocsCLI接口规范.md §1/§2）：JSON 一律 `json.dumps` 默认 ASCII 转义（不带
+    ensure_ascii=False，避免 Windows GBK 管道编码歧义）；人读输出留在 stdout 前段，envelope 追加在最后一行。
+    `ok` 与退出码：PASS/WARN → true/0，FAIL/ERROR → false/1（WARN 不作为门禁失败，与 run_all 口径一致）。
+    """
+    import json as _json
+
+    env = {
+        "schema": 1,
+        "ok": verdict in ("PASS", "WARN"),
+        "command": command,
+        "data": {"verdict": verdict, "notes": list(notes or []), **(extra or {})},
+    }
+    print(_json.dumps(env))
+
+
 def pullers_running():
     """正在运行的落地拉取任务进程数(日切片/分钟/因子/财务拉取)
 

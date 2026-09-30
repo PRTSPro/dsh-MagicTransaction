@@ -5,7 +5,7 @@
 NaN 边界(2026-09-27 裁定):rsi NaN=合法边界(上市首日 pc=NaN / 长期一字板 au=ad=0,全库
 ~8,162 行),rel_worst 已按 both_nan 一致处理;下游消费须自行过滤。口径冻结值回归见 T9。
 """
-_KNOWN_FLAGS = ()   # CLI 参数白名单（2026-09-30 审计 P0-2）
+_KNOWN_FLAGS = ("--json",)   # CLI 参数白名单（2026-09-30 审计 P0-2）
 
 import numpy as np
 import pandas as pd
@@ -250,4 +250,8 @@ if __name__ == "__main__":
     from _cli import guard_argv as _guard_argv
     _guard_argv(_KNOWN_FLAGS, __doc__, value_flags=(), command='T6 指标库',
                 allow_positional=False)
-    main()
+    verdict, notes = main()
+    if "--json" in _sys_cli.argv:
+        from _common import emit_verdict
+        emit_verdict("T6 指标库", verdict, notes)
+    _sys_cli.exit(0 if verdict in ("PASS", "WARN") else 1)

@@ -16,7 +16,7 @@ for _stream in (_sys_enc.stdout, _sys_enc.stderr):
         _stream.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
-_KNOWN_FLAGS = ()   # CLI 参数白名单（2026-09-30 审计 P0-2）
+_KNOWN_FLAGS = ("--json",)   # CLI 参数白名单（2026-09-30 审计 P0-2）
 
 # CLI 守卫（2026-09-30 CLI 审计 P0-2）：-h/--help 打印用法退出 0；未知旗标 bad_args 退出 2
 # （此前既不认 --help、也不拦未知参数，传 --help 会直接执行主流程）
@@ -218,3 +218,25 @@ OUT.mkdir(parents=True, exist_ok=True)
 fp = OUT / f"性能矩阵_{time.strftime('%Y%m%d_%H%M')}.txt"
 fp.write_text("\n".join(lines), encoding="utf-8")
 w(f"\n已归档: {fp}")
+if "--json" in _sys_cli.argv:
+    import json as _json
+    _ok = (nullp + nofac + bad == raw_n - biz_n) and (log_sum == biz_n) and (sp == 3)
+    print(_json.dumps({"schema": 1, "ok": bool(_ok), "command": "性能验收",
+                      "data": {"date": str(D),
+                               "accept": {"biz_rows": biz_n, "biz_codes": biz_codes,
+                                          "raw_rows": raw_n, "null_price": nullp,
+                                          "no_factor": nofac, "dropped_bad": bad,
+                                          "diff_matched": nullp + nofac + bad == raw_n - biz_n,
+                                          "import_log_days": log_n, "import_log_rows": log_sum,
+                                          "recheck_hits": sp, "recheck_total": 3},
+                               "matrix": [{"name": r["name"],
+                                           "biz_ms": (round(r["业务层"][0] * 1000)
+                                                      if r["业务层"][0] else None),
+                                           "fact_ms": (round(r["事实层"][0] * 1000)
+                                                       if r["事实层"][0] else None),
+                                           "rows": (r["业务层"][1]
+                                                    if isinstance(r["业务层"][1], int) else None),
+                                           "error": (None if r["业务层"][0]
+                                                     else str(r["业务层"][1]))}
+                                          for r in results],
+                               "out": str(fp)}}))

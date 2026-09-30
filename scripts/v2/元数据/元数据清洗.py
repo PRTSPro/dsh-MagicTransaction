@@ -9,7 +9,7 @@
 口径(2026-09-21 统一):数据区间/行数一律以 **v2 事实层**(parquet_v2\\1min)为准;
 原实现读 v1 按标的文件 footer,曾与 v2 口径产物混存(9/17 vs 9/16),且 v1 已冻结。
 """
-_KNOWN_FLAGS = ()   # CLI 参数白名单（2026-09-30 审计 P0-2）
+_KNOWN_FLAGS = ("--dry-run", "--json")   # CLI 参数白名单（2026-09-30 审计 P0-2）
 
 # CLI 守卫（2026-09-30 CLI 审计 P0-2）：-h/--help 打印用法退出 0；未知旗标 bad_args 退出 2
 # （此前既不认 --help、也不拦未知参数，传 --help 会直接执行主流程）
@@ -18,6 +18,7 @@ _sys_cli.path.insert(0, _os_cli.path.dirname(_os_cli.path.dirname(_os_cli.path.a
 from _cli import guard_argv as _guard_argv
 _guard_argv(_KNOWN_FLAGS, __doc__, value_flags=(), command='元数据清洗',
             allow_positional=False)
+_DRY = "--dry-run" in _sys_cli.argv   # 2026-09-30 CLI 审计 P1-6：只算不写
 
 import shutil
 import time
@@ -41,8 +42,11 @@ def log(m):
 bak_dir = META_DIR / "_备份"
 bak_dir.mkdir(exist_ok=True)
 bak = bak_dir / f"全量标的_含退市_{time.strftime('%Y%m%d_%H%M')}.csv"
-shutil.copy2(META, bak)
-log(f"备份: {bak.name}")
+if _DRY:
+    log(f"[dry-run] 跳过备份 {bak.name}")
+else:
+    shutil.copy2(META, bak)
+    log(f"备份: {bak.name}")
 
 meta = pd.read_csv(META, dtype=str).fillna("")
 
@@ -74,8 +78,11 @@ for c in fake:
             meta.loc[meta["ts_code"] == c, "list_date"] = real
             fixed.append((c, real))
 log(f"修正假上市日 {len(fixed)} 只: {fixed}")
-meta.to_csv(META, index=False, encoding="utf-8-sig")
-log(f"已写回 {META.name}")
+if _DRY:
+    log(f"[dry-run] 跳过写回 {META.name}（将修正 {len(fixed)} 只假上市日）")
+else:
+    meta.to_csv(META, index=False, encoding="utf-8-sig")
+    log(f"已写回 {META.name}")
 
 # ---------- 4) 标的可用性表 ----------
 u = meta.merge(data, on="ts_code", how="left")
@@ -103,7 +110,10 @@ u["no_data_reason"] = u.apply(reason, axis=1)
 cols = ["ts_code", "name", "market", "list_date", "delist_date", "is_delisted",
         "has_data", "has_factor", "data_first", "data_last", "rows", "no_data_reason"]
 u = u[cols].sort_values("ts_code")
-u.to_csv(META_DIR / "标的可用性.csv", index=False, encoding="utf-8-sig")
+if not _DRY:
+    u.to_csv(META_DIR / "标的可用性.csv", index=False, encoding="utf-8-sig")
+else:
+    log("[dry-run] 跳过写 标的可用性.csv")
 log(f"标的可用性.csv: {len(u):,} 只(有数据 {u['has_data'].sum():,} / "
     f"有因子 {u['has_factor'].sum():,} / 已退市 {u['is_delisted'].sum():,})")
 log(f"  无数据 {len(u[~u['has_data']])} 只;无因子(有数据) "
@@ -123,7 +133,10 @@ gap = con.execute("""
      WHERE m.open IS NOT NULL AND m.close IS NOT NULL AND f.d IS NULL
      GROUP BY 1 ORDER BY gap_rows DESC""").fetchdf()
 gap = gap.merge(meta[["ts_code", "name", "delist_date"]], on="ts_code", how="left")
-gap.to_csv(META_DIR / "缺因子清单.csv", index=False, encoding="utf-8-sig")
+if not _DRY:
+    gap.to_csv(META_DIR / "缺因子清单.csv", index=False, encoding="utf-8-sig")
+else:
+    log("[dry-run] 跳过写 缺因子清单.csv")
 log(f"缺因子清单.csv: {len(gap)} 只 / {gap['gap_rows'].sum():,} 行")
 
 # ---------- 6) 写入业务库 ----------
@@ -136,12 +149,26 @@ con.execute("LOAD sqlite")
 con.execute("ATTACH 'ducklake:sqlite:F:/A-data/ducklake/catalog.db' AS biz "
             "(DATA_PATH 'F:/A-data/ducklake/data')")
 con.execute("USE biz")
-con.execute(f"""CREATE OR REPLACE TABLE stock_universe AS
-                SELECT * FROM read_csv_auto('{u_path}')""")
-con.execute(f"""CREATE OR REPLACE TABLE factor_gap AS
-                SELECT * FROM read_csv_auto('{g_path}')""")
-n_u, n_g = (con.execute("SELECT COUNT(*) FROM stock_universe").fetchone()[0],
-            con.execute("SELECT COUNT(*) FROM factor_gap").fetchone()[0])
-con.close()
-log(f"业务库已写入: stock_universe {n_u:,} 行 / factor_gap {n_g} 行")
+if not _DRY:
+    con.execute(f"CREATE OR REPLACE TABLE stock_universe AS "
+                f"SELECT * FROM read_csv_auto('{u_path}')")
+    con.execute(f"CREATE OR REPLACE TABLE factor_gap AS "
+                f"SELECT * FROM read_csv_auto('{g_path}')")
+if _DRY:
+    con.close()
+    log("[dry-run] 跳过业务库写入（stock_universe / factor_gap）")
+else:
+    n_u, n_g = (con.execute("SELECT COUNT(*) FROM stock_universe").fetchone()[0],
+                con.execute("SELECT COUNT(*) FROM factor_gap").fetchone()[0])
+    con.close()
+    log(f"业务库已写入: stock_universe {n_u:,} 行 / factor_gap {n_g} 行")
 log(f"总耗时 {time.time() - t0:.0f}s")
+if "--json" in _sys_cli.argv:
+    import json as _json
+    print(_json.dumps({"schema": 1, "ok": True, "command": "元数据清洗",
+                       "data": {"dry_run": _DRY, "stocks": len(u),
+                                "with_data": int(u["has_data"].sum()),
+                                "with_factor": int(u["has_factor"].sum()),
+                                "delisted": int(u["is_delisted"].sum()),
+                                "fixed_list_date": len(fixed), "factor_gap": len(gap),
+                                "elapsed_s": round(time.time() - t0, 1)}}))

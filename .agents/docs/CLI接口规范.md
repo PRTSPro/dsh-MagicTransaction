@@ -54,6 +54,10 @@
 | `md_tools lake-maintain` | **2026-09-29 新增**：key(单库或 all)、keep_snapshots、dry_run、lakes[{key,snapshots_before/after,expired,pending_before,deleted_files,deleted_sample}]、total_deleted_files；⚠ 日更收尾步（过期旧快照 + 清理无引用数据文件）|
 | `md_tools mirror` | mode(verify)、dst(镜像目录,默认 `F:\A-data\mirror\`)、src(主库 `indicators.duckdb`)、files、bytes、elapsed_ms、ok；⚠ **已退役（2026-09-29）**：不再作为日更步骤，指标消费改直连 `ducklake_ind`（MVCC）；子命令本体暂留，`mirror\` 目录已排除出所有备份档 |
 | 落地/质检 Python 脚本 | 各自统计(landed_days/rows/failed_codes、planned_days、produced、fail_total、matched 等),结构见各脚本 emit 调用处 |
+| **质检层 T1~T10 / 财务质检 / 性能验收** | **2026-09-30 新增(审计 P1-6)**:`--json` → `{verdict, notes}`(T*)、`{date, checks, failed}`(财务质检)、`{date, accept{...}, matrix[...], out}`(性能验收);⚠ **FAIL/ERROR → 退出码 1**(此前独立跑恒 rc=0,不能当门禁);`run_all` 仍走 import 调用(契约不变) |
+| **元数据/同步元数据表** | **2026-09-30 新增**:`--table stock_universe\|factor_gap\|all`(缺省 all=原行为)、`--json` → `{tables, elapsed_s}` |
+| **元数据/元数据清洗** | **2026-09-30 新增**:`--dry-run`(只算不写:跳过备份/CSV 写回/业务库写入)、`--json` → `{dry_run, stocks, with_data, with_factor, delisted, fixed_list_date, factor_gap, elapsed_s}` |
+| **落地/财务时点事件落地** | **2026-09-30 新增**:`--dry-run`(只读预览:报正本字符数/tsh_* 水位/当前事件表,不重放)、`--json` → `{watermark, rows_ttm, rows_share, seconds}` |
 
 ## 4. status 判定口径(全链路数据新鲜度)
 
