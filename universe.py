@@ -27,6 +27,7 @@ import csv
 import hashlib
 import os
 import re
+from datetime import date
 
 import duckdb
 
@@ -114,11 +115,16 @@ def _sha256_codes(codes: list[str]) -> str:
     return hashlib.sha256("\n".join(sorted(codes)).encode("ascii")).hexdigest()
 
 
-def _resolve_pool(name: str, start: str, end: str) -> tuple[list[str], bool]:
-    """区间重叠解析（与 strategy pool resolve --from/--to 同一 SQL）→ (排序代码, pit)。
+def _resolve_pool(name: str, start: str, end: str,
+                  with_intervals: bool = False) -> tuple[list[str], bool, list]:
+    """区间重叠解析（与 strategy pool resolve --from/--to 同一 SQL）→ (排序代码, pit, 区间)。
 
     2026-09-29 起池库 = DuckLake（内存库 + 只读挂 lake + `USE pool`，无前缀表名）；
     只读查询，不驻留连接。ADATA_DB_MODE=legacy 时由 lakedb 回落旧 pools.duckdb。
+
+    `with_intervals=True`（universe_mode="daily" 用，2026-09-30 池资产化）：
+    **同一次查询顺带返回区间级明细** `[(ts_code, valid_from, valid_to|None), …]`
+    （不展开到日、不重复扫库）；False 时第三项为空列表，调用方零行为变化。
     """
     mode = _lakedb().db_mode()
     need = pools_db_path()
@@ -139,14 +145,18 @@ def _resolve_pool(name: str, start: str, end: str) -> tuple[list[str], bool]:
         if row is None:
             raise BadArgs(f"池不存在：{name}（strategy pool list 看清单）")
         pit = bool(row[1])
+        win = ("WHERE pool = ? AND valid_from <= CAST(? AS DATE) "
+               "AND COALESCE(valid_to, DATE '9999-12-31') >= CAST(? AS DATE) ")
+        if with_intervals:
+            rows = con.execute(
+                "SELECT ts_code, valid_from, valid_to FROM pool_members " + win
+                + "ORDER BY ts_code, valid_from", [name, end, start]).fetchall()
+            codes = sorted({r[0] for r in rows})
+            return codes, pit, [tuple(r) for r in rows]
         rows = con.execute(
-            "SELECT DISTINCT ts_code FROM pool_members "
-            "WHERE pool = ? AND valid_from <= CAST(? AS DATE) "
-            "AND COALESCE(valid_to, DATE '9999-12-31') >= CAST(? AS DATE) "
-            "ORDER BY ts_code",
-            [name, end, start],
-        ).fetchall()
-        return [r[0] for r in rows], pit
+            "SELECT DISTINCT ts_code FROM pool_members " + win + "ORDER BY ts_code",
+            [name, end, start]).fetchall()
+        return [r[0] for r in rows], pit, []
     finally:
         con.close()
 
@@ -187,12 +197,16 @@ def _resolve_csv(path: str) -> list[str]:
     return out
 
 
-def resolve(universe: object, start: str, end: str) -> dict:
+def resolve(universe: object, start: str, end: str, *, daily: bool = False) -> dict:
     """解析 universe → {codes, members, period}（导出/回测前调用）。
 
     - start/end：YYYYMMDD（CONFIG.period 同格式）；pool 走区间重叠，csv/code 视为全区间常量。
     - members：逐来源指纹（source/pit/n/sha256），进快照 manifest（方案 §5.5/§5.7）。
     - codes：各来源并集去重排序。
+    - **daily=True**（2026-09-30 池资产化，配 CONFIG.universe_mode="daily"）：额外返回
+      `intervals` = 全来源区间级明细 `[(ts_code, valid_from, valid_to|None), …]`，
+      供下游物化"当日是否在池"列（`in_universe`）——把**逐日成分**从"每个策略自己写 SQL"
+      上提为数据源期的一次性能力；csv/裸代码按"全区间常量成员"合成区间（语义与并集一致）。
     """
     specs = validate_universe(universe)
     if not specs:
@@ -201,19 +215,24 @@ def resolve(universe: object, start: str, end: str) -> dict:
     e = f"{end[:4]}-{end[4:6]}-{end[6:8]}" if len(end) == 8 else end
     all_codes: set[str] = set()
     members: list[dict] = []
+    intervals: list[tuple] = []
+    _d0, _d1 = date.fromisoformat(s[:10]), date.fromisoformat(e[:10])
     for spec in specs:
+        ivs: list[tuple] = []
         if spec.startswith("pool:"):
             name = spec[5:]
-            codes, pit = _resolve_pool(name, s, e)
+            codes, pit, ivs = _resolve_pool(name, s, e, with_intervals=daily)
             src = spec
         elif spec.startswith("csv:"):
             codes = _resolve_csv(spec[4:])
             pit = False
             src = spec
+            ivs = [(c, _d0, _d1) for c in codes]
         else:
             codes = [_TSCODE_RE.match(spec).group(0)]  # type: ignore[union-attr]
             pit = True  # 裸代码视为恒定存在（调用方负责其生命周期）
             src = spec
+            ivs = [(c, _d0, _d1) for c in codes]
         if not codes:
             raise BadArgs(f"universe 来源解析为空：{spec}（区间 {start}~{end}？池未建？）")
         members.append({
@@ -223,7 +242,12 @@ def resolve(universe: object, start: str, end: str) -> dict:
             "sha256": _sha256_codes(codes),
         })
         all_codes.update(codes)
-    return {"codes": sorted(all_codes), "members": members, "period": [start, end]}
+        intervals.extend(ivs)
+    out = {"codes": sorted(all_codes), "members": members, "period": [start, end]}
+    if daily:
+        out["universe_mode"] = "daily"
+        out["intervals"] = intervals
+    return out
 
 
 def _check_alias(alias: str) -> str:

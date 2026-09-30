@@ -287,8 +287,8 @@ def is_lake_dual_spec(spec) -> bool:
 
 
 def materialize_bars_lake(strat, out_dir: Path, *,
-                               period: tuple[str | None, str | None] | None = None
-                               ) -> tuple[str, dict]:
+                               period: tuple[str | None, str | None] | None = None,
+                               universe_mode: str = "union") -> tuple[str, dict]:
     """bars="lake2"：业务层现场装配**双视图**日线宽表并物化 parquet。
 
     输出列（2026-09-29 新口径）：
@@ -318,7 +318,11 @@ def materialize_bars_lake(strat, out_dir: Path, *,
     for v, nm in ((p0, "start"), (p1, "end")):
         if not (len(v) == 8 and v.isdigit()):
             raise BadArgs(f"period.{nm} 须为 8 位日期，得到 {v!r}")
-    codes = _resolve(spec_u, p0, p1)["codes"]
+    if universe_mode not in ("union", "daily"):
+        raise BadArgs(f'universe_mode 须为 "union" 或 "daily"，得到 {universe_mode!r}')
+    _res = _resolve(spec_u, p0, p1, daily=(universe_mode == "daily"))
+    codes = _res["codes"]
+    intervals = _res.get("intervals") or []
     if not codes:
         raise BadArgs(f"池解析为空：{spec_u}（检查池名与区间）")
 
@@ -360,6 +364,33 @@ def materialize_bars_lake(strat, out_dir: Path, *,
           ORDER BY ts_code, time
         ) TO {_q(out)} (FORMAT PARQUET)
         """)
+        if universe_mode == "daily":
+            # 逐日成分列（2026-09-30 池资产化）：把"当日是否在池"固化成 bars 的一列 ——
+            # 下游策略 SQL 只需 WHERE in_universe，不必各自 join 池区间表（此前每策略手写）。
+            # 展开方式：区间 × 快照内实际交易日（cal）→ (码,日) 成员对，再等值 LEFT JOIN 回 bars；
+            # 比"按行相关的区间判定"稳（无嵌套循环风险），实测 90 万对 0.12s。
+            import pandas as pd
+            _iv = pd.DataFrame(intervals, columns=["ts_code", "valid_from", "valid_to"])
+            _iv["valid_from"] = pd.to_datetime(_iv["valid_from"])
+            _iv["valid_to"] = pd.to_datetime(_iv["valid_to"])      # None → NaT → SQL NULL
+            con.register("uni_iv", _iv)
+            staged = str(tmp / "bars.day.uni.parquet")
+            con.execute(f"""
+            COPY (
+              WITH cal AS (SELECT DISTINCT time FROM read_parquet({_q(out)})),
+              mem AS (
+                SELECT DISTINCT iv.ts_code, c.time
+                FROM uni_iv iv JOIN cal c
+                  ON c.time >= iv.valid_from
+                 AND (iv.valid_to IS NULL OR c.time <= iv.valid_to)
+              )
+              SELECT b.*, (m.ts_code IS NOT NULL) AS in_universe
+              FROM read_parquet({_q(out)}) b
+              LEFT JOIN mem m ON m.ts_code = b.ts_code AND m.time = b.time
+              ORDER BY b.ts_code, b.time          -- 行序确定 → parquet sha 可复现（勿省）
+            ) TO {_q(staged)} (FORMAT PARQUET)
+            """)
+            os.replace(staged, out)      # 原子替换（同目录 rename）
         n, nc, max_d = con.execute(
             f"SELECT count(*), count(DISTINCT ts_code), max(d8) FROM read_parquet({_q(out)})"
         ).fetchone()
@@ -375,6 +406,8 @@ def materialize_bars_lake(strat, out_dir: Path, *,
             "execution": "raw_open/raw_high/raw_low/raw_close = 原始价（撮合/涨跌停/手数/资金）",
         },
         "note": "双视图口径（2026-09-29）：无 f_end 缩放；原始价 = 后复权 ÷ 当日 adj_factor",
+        "universe_mode": universe_mode,
+        **({"universe_intervals": len(intervals)} if universe_mode == "daily" else {}),
     }
     (dest / f"bars.{freq}.source.json").write_text(
         json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")

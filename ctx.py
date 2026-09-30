@@ -184,8 +184,12 @@ class StrategyContext:
             con.register("bars", self._bars)
         if self._ind_sql is not None:
             # 直连模式（2026-09-28）：挂财务库 → 事件表别名视图 → 衍生视图 → 字段校验
-            from .dblink import attach_fin, check_point_freshness, fin_point_alias_sql
+            from .dblink import (attach_fin, attach_ind, check_point_freshness,
+                                 fin_point_alias_sql)
             attach_fin(con)
+            # 指标库由框架挂载（别名 indlake）——fin_sql 写 `indlake.ind_day` 即可，
+            # 不必在 SQL 里硬编码 lake 路径（2026-09-30 池资产化：路径源收敛到 dblink/lakedb）
+            attach_ind(con, alias="indlake")
             check_point_freshness(con)
             con.execute(fin_point_alias_sql())
             con.execute(self._ind_sql)

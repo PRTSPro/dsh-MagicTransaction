@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+from datetime import date
 
 import duckdb
 
@@ -169,6 +170,28 @@ def main() -> int:
             ok("挂载串可执行且 JOIN 片段命中（2020-01-02）", n > 0, n)
         finally:
             con.close()
+
+    print("[7] resolve daily 模式（逐日成分能力，2026-09-30 池资产化）")
+    ok("daily=False 不返回 intervals（默认零变化）",
+       "intervals" not in resolve(["600519.SH"], "20200101", "20210101"))
+    rc2 = resolve(["600519.SH"], "20200101", "20210101", daily=True)
+    ok("csv/裸代码 → 全区间常量区间",
+       rc2["intervals"] == [("600519.SH", date(2020, 1, 1), date(2021, 1, 1))], rc2["intervals"])
+    ok("universe_mode 标记落盘", rc2.get("universe_mode") == "daily")
+    if not has_db:
+        print(f"  [SKIP] 池库不存在：{pools_db_path()}")
+    else:
+        ru = resolve(["pool:csi1000_pit"], "20240101", "20260928")
+        rd = resolve(["pool:csi1000_pit"], "20240101", "20260928", daily=True)
+        ok("daily 不改变并集语义与指纹（codes/members 逐位一致）",
+           ru["codes"] == rd["codes"] and ru["members"] == rd["members"],
+           f"{len(ru['codes'])} vs {len(rd['codes'])}")
+        iv = rd["intervals"]
+        ok("区间非空且覆盖全部并集代码", len(iv) > 0 and {c for c, _a, _b in iv} == set(rd["codes"]),
+           f"iv={len(iv)} codes={len(rd['codes'])}")
+        d0 = date(2024, 1, 2)
+        live = {c for c, a, b in iv if a <= d0 and (b is None or d0 <= b)}
+        ok(f"逐日展开正确（2024-01-02 在池 {len(live)} 只 = 1000）", len(live) == 1000, len(live))
 
     print(f"\n结果：PASS={PASS} FAIL={FAIL}")
     return 1 if FAIL else 0

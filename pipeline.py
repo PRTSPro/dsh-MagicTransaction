@@ -10,6 +10,7 @@ cli 只是薄壳。结果只留 perf/stats 等窄指标 —— 方案 §6.4：**
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -88,6 +89,20 @@ def _count_manage_rejects(data: dict[str, Any], mgr_decisions, t_ty: str) -> int
                if (r["decision_time"], r["ts_code"], r["side"]) in keys)
 
 
+def _universe_mode(pl: dict, strat) -> str:
+    """universe_mode 解析（2026-09-30 池资产化）：pl 覆盖 > CONFIG > 缺省 "union"。
+
+    - "union"（默认，既有行为）：universe 解析为**区间重叠并集**代码集，池区间不下推引擎；
+    - "daily"：数据源期额外物化 **in_universe** 列（当日是否在池）——
+      把"逐日成分"从每个策略自己 join 池区间表，上提为框架能力。
+    """
+    m = str(pl.get("universe_mode")
+            or (strat.config or {}).get("universe_mode") or "union").strip()
+    if m not in ("union", "daily"):
+        raise BadArgs(f'universe_mode 须为 "union" 或 "daily"，得到 {m!r}')
+    return m
+
+
 def _emit_report(res: dict, *, strat, strategy_path: str, bars: str, out_dir, pl: dict,
                  start, end, fill_mode: str) -> None:
     r"""按规范落盘回测产物（正本 apps/strategy/reports.py）；`report_root=None` 显式跳过。
@@ -105,8 +120,16 @@ def _emit_report(res: dict, *, strat, strategy_path: str, bars: str, out_dir, pl
         if spec:
             s0 = start or str(strat.config["period"][0])
             e0 = end or str(strat.config["period"][1])
-            pool_fp = _uresolve(spec, s0, e0)
+            _um = _universe_mode(pl, strat)
+            pool_fp = _uresolve(spec, s0, e0, daily=(_um == "daily"))
             pool_fp.pop("codes", None)          # 指纹不存全量代码
+            _iv = pool_fp.pop("intervals", None)
+            pool_fp["universe_mode"] = _um      # 逐日模式的口径留痕（2026-09-30）
+            if _iv is not None:
+                pool_fp["intervals_n"] = len(_iv)
+                pool_fp["intervals_sha256"] = hashlib.sha256(
+                    "\n".join(f"{c}|{a}|{b}" for c, a, b in _iv).encode("utf-8")
+                ).hexdigest()
     except Exception:                            # noqa: BLE001 —— 池指纹失败不阻断
         pool_fp = None
     try:
@@ -178,10 +201,12 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     bars_in = pl["bars"]
     bars_src_meta = None
     ind_sql = None
+    universe_mode = _universe_mode(pl, strat)     # union（默认）| daily（逐日成分列）
     if is_lake_spec(bars_in):
         # 双视图（2026-09-29 定稿）：后复权做信号 + 原始价做撮合；引擎按 raw_* 列走真实价。
         # "lake2" 保留为等价别名（历史写法），语义与 "lake" 完全相同。
-        bars, bars_src_meta = materialize_bars_lake(strat, out_dir, period=(start, end))
+        bars, bars_src_meta = materialize_bars_lake(
+            strat, out_dir, period=(start, end), universe_mode=universe_mode)
         # 衍生视图 SQL（ctx 现场建 ind）—— 仅当调用侧**未**给 ind 快照时才读：
         # ctx 里 ind（快照）与 ind_sql（fin_sql 视图）互斥（构造期校验），而 manage 的
         # ctx.bars()/ctx.field() 只认 ind 快照；故 pl["ind"] 是「直连视图 / 快照」二选一的
@@ -193,6 +218,9 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     else:
         bars = str(bars_in)
     intraday_in = pl.get("bars_intraday")
+    if universe_mode == "daily" and intraday_in is not None:
+        raise BadArgs('universe_mode="daily" 目前只覆盖日线（in_universe 列在日线物化里）；'
+                      '分钟级请用 universe_mode="union" 并在信号 SQL 内按日过滤')
     if intraday_in is None:
         bars_intraday = None
     elif is_kline_spec(intraday_in):
