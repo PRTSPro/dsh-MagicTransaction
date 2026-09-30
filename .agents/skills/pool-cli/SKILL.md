@@ -48,14 +48,14 @@ whenToUse: "当用户说「建股票池/刷新池/查池/池里有哪些票/中�
 | 命令 | 一句话 | 关键点 |
 |:--|:--|:--|
 | `init` | 建库建表(幂等) | 库已存在,一般无需手动 |
-| `list` | 池清单 | kind(static/rule)+pit+asof+成员数/区间数 |
+| `list` | 池清单 | kind(static/rule)+pit+asof+成员数/区间数;`empty`=规则池未物化(人读加 ⚠) |
 | `show <名> [--limit N]` | 元数据+规则SQL+成员样本 | 样本区间 NULL 显示为 9999-12-31 |
 | `import <名> <csv>` | 导静态池 | 1~6 位码自动补后缀;CSV `# asof:` 注释自动取;同名须 `--replace` |
-| `create <名>` | 登记规则池 | `--sql S` 或 `--sql-file F`;**只登记不物化**,须再 refresh |
+| `create <名>` | 登记规则池 | `--sql S`/`--sql-file F`(自动剥 BOM);**`--check`=登记前编译校验,不过不登记**;**只登记不物化**,须再 refresh |
 | `refresh <名>` | 规则物化 | 覆盖重写;`biz.` 自动 ATTACH;只须避开其它写方(lake MVCC 读者不挡) |
 | `add <名> <码...>` | 加票 | `--from` 缺省全区间起点;该时点已覆盖自动跳过 |
 | `rm <名> <码...>` | 除票 | `--from` 缺省今日、历史保留;`--all` 整只抹除 |
-| `resolve <名>` | 解析代码集 | `--at` 单时点 / `--from --to` 区间;`--count` 只数;缺省逐行码可管道 |
+| `resolve <名>` | 解析代码集 | `--at` / `--from --to`;`--count` 只数;缺省逐行码可管道;**`--strict`=规则池未物化判 rejected**(默认只 warning) |
 | `drop <名> --yes` | 删池 | 级联删成员,危险操作 |
 | `export <名> --out f.csv` | 导出 CSV | 含 valid_from/valid_to 两列;原子 .tmp→改名 |
 | `log <名> [--limit N]` | 变更留痕 | seq 倒序;每次写操作一条 |
@@ -63,9 +63,12 @@ whenToUse: "当用户说「建股票池/刷新池/查池/池里有哪些票/中�
 ## 2. 典型任务配方
 
 ```bat
-:: 建规则池(两步:登记 → 物化;物化时只要没有别的写方在跑即可)
-strategy.exe pool create mypool --sql-file rule.sql --desc "一句话说明(别留空)"
-strategy.exe pool refresh mypool --json
+:: 建规则池(三步:登记+校验 → 物化 → 自检;物化时只要没有别的写方在跑即可)
+:: 脚手架可直接生成模板与命令：python scripts\v2\质检\新池脚手架.py --name mypool --type rule \
+::     --desc "口径说明" --out-dir <任务目录> [--run]        (缺省只出计划,不写库)
+strategy.exe pool create mypool --sql-file rule.sql --desc "一句话说明(别留空)" --check
+strategy.exe pool refresh mypool --json          :: 成本≈30ms/区间(5,563 段实测 140~165s)
+strategy.exe pool resolve mypool --count --strict  :: 0 行即失败(兜住静默空池)
 
 :: 查池:先清单 → 下钻 → 时点/区间解析(直接管道给下游)
 strategy.exe pool list
@@ -99,7 +102,7 @@ strategy.exe pool resolve mypool --from 20220101 --to 20260828
 > 池清单（pit 时点对拍）+ `index_cons_history` 区间审计（重叠/抽样日守恒）+ 静态池警示；
 > 台账正本 `references\池资产台账.md`（**生成物**，别手改）。消费侧一行引用：
 > `CONFIG.universe=["pool:<名>"]`，需要逐日成分约束再配 `CONFIG.universe_mode="daily"`。
-> ⚠️ 体检工具**无 `--db`** → 只认产线 `ducklake_pools`（非产线/scratch lake 的池体检不到）。
+> `--db <lake 目录>`（2026-09-30 新增）可体检非产线/scratch lake；该库无 `index_cons_history` 时自动跳过区间审计。
 
 ## 4. 何时读哪个 reference
 

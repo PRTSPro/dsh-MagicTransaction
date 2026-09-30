@@ -80,7 +80,7 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4309 交易日，202
 np_growth2_mainboard·np_growth2v2_mainboard，另有 29 个 CHESHI 静态迁移池
 （无时点、成分前视知情使用）；池语义与陷阱见 pool-cli 技能；**逐日成分约束 2026-09-30 起可选**
 （策略 `CONFIG.universe_mode="daily"` → 数据源期物化 `bars.in_universe` 列，信号一行过滤；
-并集仍决定物化代码集），池资产体检 `scripts\v2\质检\池库体检.py`（台账 `pool-cli\references\池资产台账.md`））。
+并集仍决定物化代码集），池资产体检 `scripts\v2\质检\池库体检.py`（台账 `pool-cli\references\池资产台账.md`））；**新增池**走 `scripts\v2\质检\新池脚手架.py`（模板 SQL/CSV + 五步判据 + 收尾清单，缺省只出计划不写库）与 pool-cli 技能 `references\新增池指南.md`；引擎侧 `pool create --check`＝登记前编译/列契约校验（不过不登记）、`resolve --strict`＝规则池未物化判 rejected（默认只 warning，`list` 带 `empty` 标记）。
 配套**整仓快照备份** `G:\A-data_snapshots\`（2026-09-27 新增，G 盘 3 TB 到位后启用）：
 `md_tools backup snapshot|list|prune|verify|restore` —— 硬链接去重（内容未变零成本）+ 时间桶保留
 （7 天全留/30 天每天 1/180 天每周 1/更久每月 1）+ 空间守卫（水位 150 GB）；双档

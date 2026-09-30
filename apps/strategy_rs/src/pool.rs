@@ -529,14 +529,19 @@ fn do_list(db: &str) -> Result<Value, String> {
     let mut rows = stmt.query([]).map_err(|e| map_dd(e, "池库"))?;
     let mut out = Vec::new();
     while let Some(r) = rows.next().map_err(|e| map_dd(e, "池库"))? {
+        let kind: String = r.get(1).map_err(|e| map_dd(e, "池库"))?;
+        let intervals: i64 = r.get(6).map_err(|e| map_dd(e, "池库"))?;
+        // empty=true 专指"规则池一条区间都没有"（未物化/物化失败）—— 静态池空是另一回事
+        let empty = kind == "rule" && intervals == 0;
         out.push(json!({
             "name": r.get::<_, String>(0).map_err(|e| map_dd(e, "池库"))?,
-            "kind": r.get::<_, String>(1).map_err(|e| map_dd(e, "池库"))?,
+            "kind": kind,
             "pit": r.get::<_, bool>(2).map_err(|e| map_dd(e, "池库"))?,
             "asof": r.get::<_, Option<String>>(3).map_err(|e| map_dd(e, "池库"))?,
             "description": r.get::<_, Option<String>>(4).map_err(|e| map_dd(e, "池库"))?,
             "members": r.get::<_, i64>(5).map_err(|e| map_dd(e, "池库"))?,
-            "intervals": r.get::<_, i64>(6).map_err(|e| map_dd(e, "池库"))?,
+            "intervals": intervals,
+            "empty": empty,
         }));
     }
     Ok(json!({"pools": out}))
@@ -713,10 +718,65 @@ fn do_import(db: &str, a: &ImportArgs) -> Result<Value, String> {
     )
 }
 
+/// 规则 SQL 编译/绑定校验（`create --check` 与 `refresh` 共用同一实现，防两处口径漂移）：
+/// ① 规则含 `biz.` 前缀 → 先 LOAD ducklake/sqlite 并 ATTACH 业务库（只读）；
+/// ② `DESCRIBE (<rule>)` 完成解析 + 绑定（未知列 / 无此函数 / 类型错在此暴露，不扫数据）。
+/// 返回列名列表；列契约（首列 ts_code、1 或 3 列）由调用方校验。
+fn validate_rule_sql(conn: &Connection, rule: &str) -> Result<Vec<String>, String> {
+    if rule.to_lowercase().contains("biz.") {
+        conn.execute("LOAD ducklake", [])
+            .map_err(|e| map_dd(e, "ducklake 扩展"))?;
+        conn.execute("LOAD sqlite", [])
+            .map_err(|e| map_dd(e, "sqlite 扩展"))?;
+        conn.execute(
+            &format!(
+                "ATTACH '{}' AS biz (DATA_PATH '{}', READ_ONLY)",
+                BIZ_ATTACH.replace('\'', "''"),
+                BIZ_DATA
+            ),
+            [],
+        )
+        .map_err(|e| map_dd(e, "业务库"))?;
+    }
+    // 走 DESCRIBE 取列名 —— duckdb-rs 的 stmt.column_name 只在执行后可用（未执行直接 panic，
+    // input.rs 的 Store 同款做法）；DESCRIBE 同时完成绑定校验（未知列 → 此处报错）。
+    let mut st = conn
+        .prepare(&format!("SELECT column_name FROM (DESCRIBE ({rule}))"))
+        .map_err(|e| bad(format!("规则 SQL 无法编译：{e}")))?;
+    let mut rows = st
+        .query([])
+        .map_err(|e| bad(format!("规则 SQL 无法编译：{e}")))?;
+    let mut v = Vec::new();
+    while let Some(r) = rows.next().map_err(|e| map_dd(e, "池库"))? {
+        v.push(r.get::<_, String>(0).map_err(|e| map_dd(e, "池库"))?);
+    }
+    Ok(v)
+}
+
+/// 规则 SQL 的列契约校验（1 列 ts_code / 3 列 ts_code,valid_from,valid_to）—— 同 §refresh 口径。
+fn check_rule_columns(names: &[String]) -> Result<bool, String> {
+    if names.first().map(String::as_str) != Some("ts_code") {
+        return Err(bad(format!(
+            "规则 SQL 首列须名为 ts_code（实际：{names:?}）"
+        )));
+    }
+    let interval_cols = names.len() == 3
+        && names.get(1).map(String::as_str) == Some("valid_from")
+        && names.get(2).map(String::as_str) == Some("valid_to");
+    if names.len() != 1 && !interval_cols {
+        return Err(bad(format!(
+            "规则 SQL 列契约：1 列（ts_code）或 3 列（ts_code, valid_from, valid_to），实际 {names:?}"
+        )));
+    }
+    Ok(interval_cols)
+}
+
 struct CreateArgs {
     name: String,
     sql: String,
     desc: String,
+    /// `--check`：登记前先编译/绑定校验（不过则不登记），省掉"create 成功→refresh 才报错"的往返
+    check: bool,
 }
 
 fn do_create(db: &str, a: &CreateArgs) -> Result<Value, String> {
@@ -737,6 +797,11 @@ fn do_create(db: &str, a: &CreateArgs) -> Result<Value, String> {
     if pool_exists(&conn, &a.name)? {
         return Err(rej(format!("池已存在：{}", a.name)));
     }
+    if a.check {
+        // --check：登记前先编译/绑定 + 列契约校验；不过则**不登记**（不留 refresh 必炸的规则）
+        let names = validate_rule_sql(&conn, &rule)?;
+        check_rule_columns(&names)?;
+    }
     conn.execute(
         "INSERT INTO pools (name, kind, description, source, rule_sql, pit, created_at, updated_at) \
          VALUES (?, 'rule', ?, 'rule_sql', ?, FALSE, ?, ?)",
@@ -749,7 +814,10 @@ fn do_create(db: &str, a: &CreateArgs) -> Result<Value, String> {
         "create",
         &format!("rule {} chars", rule.len()),
     )?;
-    Ok(json!({"name": a.name, "kind": "rule", "rule_sql_chars": rule.len()}))
+    Ok(
+        json!({"name": a.name, "kind": "rule", "rule_sql_chars": rule.len(),
+              "checked": a.check}),
+    )
 }
 
 fn do_refresh(db: &str, name: &str) -> Result<Value, String> {
@@ -773,53 +841,9 @@ fn do_refresh(db: &str, name: &str) -> Result<Value, String> {
     };
     let rule = rule.trim().trim_end_matches(';').trim().to_string();
 
-    // 规则引用业务库（biz. 前缀）才 ATTACH —— 业务层为 DuckLake,ATTACH 前须 LOAD 扩展
-    if rule.to_lowercase().contains("biz.") {
-        conn.execute("LOAD ducklake", [])
-            .map_err(|e| map_dd(e, "ducklake 扩展"))?;
-        conn.execute("LOAD sqlite", [])
-            .map_err(|e| map_dd(e, "sqlite 扩展"))?;
-        conn.execute(
-            &format!(
-                "ATTACH '{}' AS biz (DATA_PATH '{}', READ_ONLY)",
-                BIZ_ATTACH.replace('\'', "''"),
-                BIZ_DATA
-            ),
-            [],
-        )
-        .map_err(|e| map_dd(e, "业务库"))?;
-    }
-
-    // 列契约探测：首列须 ts_code；可选 valid_from/valid_to（缺省 = 全区间、pit=false）
-    // 走 DESCRIBE 取列名 —— duckdb-rs 的 stmt.column_name 只在执行后可用（未执行直接 panic，
-    // input.rs 的 Store 同款做法）；DESCRIBE 同时完成绑定校验（未知列 → 此处报错）。
-    let names: Vec<String> = {
-        let mut st = conn
-            .prepare(&format!("SELECT column_name FROM (DESCRIBE ({rule}))"))
-            .map_err(|e| bad(format!("规则 SQL 无法编译：{e}")))?;
-        let mut rows = st
-            .query([])
-            .map_err(|e| bad(format!("规则 SQL 无法编译：{e}")))?;
-        let mut v = Vec::new();
-        while let Some(r) = rows.next().map_err(|e| map_dd(e, "池库"))? {
-            v.push(r.get::<_, String>(0).map_err(|e| map_dd(e, "池库"))?);
-        }
-        v
-    };
-    let ncol = names.len();
-    if names.first().map(String::as_str) != Some("ts_code") {
-        return Err(bad(format!(
-            "规则 SQL 首列须名为 ts_code（实际：{names:?}）"
-        )));
-    }
-    let interval_cols = ncol == 3
-        && names.get(1).map(String::as_str) == Some("valid_from")
-        && names.get(2).map(String::as_str) == Some("valid_to");
-    if ncol != 1 && !interval_cols {
-        return Err(bad(format!(
-            "规则 SQL 列契约：1 列（ts_code）或 3 列（ts_code, valid_from, valid_to），实际 {names:?}"
-        )));
-    }
+    // 编译/绑定校验（含按需 ATTACH 业务库）+ 列契约校验 —— 与 create --check 共用同一实现
+    let names = validate_rule_sql(&conn, &rule)?;
+    let interval_cols = check_rule_columns(&names)?;
 
     let fetch = if interval_cols {
         format!(
@@ -1100,6 +1124,8 @@ struct ResolveArgs {
     from: String,
     to: String,
     count_only: bool,
+    /// `--strict`：规则池 0 区间（未物化）视为错误（rejected），默认只给 warning
+    strict: bool,
     limit: usize,
 }
 
@@ -1108,6 +1134,26 @@ fn do_resolve(db: &str, a: &ResolveArgs) -> Result<Value, String> {
     let conn = open_ro(db)?;
     if !pool_exists(&conn, &a.name)? {
         return Err(rej(format!("池不存在：{}", a.name)));
+    }
+    // 静默空池防护（2026-09-30 实测登记）：规则池"一条区间都没有"= 未物化 / 物化失败 ——
+    // 此时 resolve 返回 0 行**不代表当日无成分**（消费方会静默跑 0 笔）。默认给 warning，--strict 直接拒。
+    let empty_rule = {
+        let (kind, iv): (String, i64) = conn
+            .query_row(
+                "SELECT p.kind, (SELECT count(*) FROM pool_members m WHERE m.pool = p.name) \
+                 FROM pools p WHERE p.name = ?",
+                params![a.name.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| map_dd(e, "池库"))?;
+        kind == "rule" && iv == 0
+    };
+    if empty_rule && a.strict {
+        return Err(rej(format!(
+            "规则池 {0} 尚未物化（intervals=0）：先 strategy pool refresh {0}；\
+             resolve 的 0 行不代表当日无成分（--strict 视为错误，避免静默空池）",
+            a.name
+        )));
     }
     // 三种模式统一为 (mode, 主绑定值, 次绑定值)：SQL 占位符顺序 = pool, b1, b2
     let (mode, key, sql, b1, b2): (String, String, String, String, String) =
@@ -1170,6 +1216,16 @@ fn do_resolve(db: &str, a: &ResolveArgs) -> Result<Value, String> {
         } else {
             o.insert("from".into(), json!(b2));
             o.insert("to".into(), json!(b1));
+        }
+        if empty_rule {
+            o.insert(
+                "warning".into(),
+                json!(format!(
+                    "规则池 {} 尚未物化（intervals=0）：先 strategy pool refresh {}；                     此时 0 行不代表当日无成分",
+                    a.name, a.name
+                )),
+            );
+            o.insert("empty".into(), json!(true));
         }
         if a.count_only {
             o.insert("count_only".into(), json!(true));
@@ -1345,10 +1401,10 @@ fn run(db: &str, sub: &str, args: &[String]) -> Result<Value, String> {
         "init" | "list" | "refresh" => &[],
         "show" | "log" => &["--limit"],
         "import" => &["--desc", "--asof", "--replace"],
-        "create" => &["--sql", "--sql-file", "--desc"],
+        "create" => &["--sql", "--sql-file", "--desc", "--check"],
         "add" => &["--from"],
         "rm" => &["--from", "--all"],
-        "resolve" => &["--at", "--from", "--to", "--count", "--limit"],
+        "resolve" => &["--at", "--from", "--to", "--count", "--limit", "--strict"],
         "drop" => &["--yes"],
         "export" => &["--out"],
         _ => &[],
@@ -1396,8 +1452,11 @@ fn run(db: &str, sub: &str, args: &[String]) -> Result<Value, String> {
             let sql = if let Some(s) = get("--sql") {
                 s
             } else if let Some(f) = get("--sql-file") {
-                std::fs::read_to_string(&f)
-                    .map_err(|e| bad(format!("读取 --sql-file 失败：{e}")))?
+                let s = std::fs::read_to_string(&f)
+                    .map_err(|e| bad(format!("读取 --sql-file 失败：{e}")))?;
+                // ⚠️ Windows PowerShell 5.1 的 Set-Content -Encoding UTF8 会写 BOM ——
+                // 不剥掉的话 "须为单条 SELECT" 校验会把合法规则判成非法（2026-09-30 实测踩到）。
+                s.trim_start_matches('﻿').to_string()
             } else {
                 return Err(bad("create 须给 --sql 或 --sql-file"));
             };
@@ -1407,6 +1466,7 @@ fn run(db: &str, sub: &str, args: &[String]) -> Result<Value, String> {
                     name,
                     sql,
                     desc: get("--desc").unwrap_or_default(),
+                    check: has("--check"),
                 },
             )
         }
@@ -1449,6 +1509,7 @@ fn run(db: &str, sub: &str, args: &[String]) -> Result<Value, String> {
                     from: get("--from").unwrap_or_default(),
                     to: get("--to").unwrap_or_default(),
                     count_only: has("--count"),
+                    strict: has("--strict"),
                     limit: limit_of(0)?,
                 },
             )
@@ -1537,6 +1598,10 @@ fn human(sub: &str, data: &Value) -> String {
                 } else {
                     "无时点"
                 };
+                let mut desc = sv(&r["description"]).to_string();
+                if r["empty"] == json!(true) {
+                    desc.push_str("  ⚠ 未物化（先 strategy pool refresh）");
+                }
                 s.push_str(&format!(
                     "{} {} {} {} {} {}\n",
                     pad_r(sv(&r["name"]), w_n),
@@ -1544,7 +1609,7 @@ fn human(sub: &str, data: &Value) -> String {
                     pad_r(pit, 10),
                     pad_l(&r["members"].to_string(), 8),
                     pad_r(sv(&r["asof"]), 12),
-                    sv(&r["description"])
+                    desc
                 ));
             }
             s
@@ -1738,6 +1803,10 @@ pub fn cmd_pool(args: &[String]) -> std::process::ExitCode {
             if json_mode {
                 println!("{}", emit::ok(&full, &data));
             } else {
+                // 池警告（如"规则池未物化"）走 stderr：stdout 保持可管道（resolve 逐行代码 / --count 数字）
+                if let Some(w) = data.get("warning").and_then(|v| v.as_str()) {
+                    eprintln!("⚠ {w}");
+                }
                 let out = human(&sub, &data);
                 print!("{out}");
                 if !out.ends_with('\n') {
@@ -1860,6 +1929,116 @@ mod tests {
         let l = run(&db, "list", &[]).unwrap();
         assert_eq!(l["pools"].as_array().unwrap().len(), 0);
         assert!(human("list", &l).contains("尚无股票池"));
+    }
+
+    #[test]
+    fn create_check_validates_before_register() {
+        // 2026-09-30：create --check = 登记前编译/绑定 + 列契约校验，不过则不登记
+        let d = tdir();
+        let db = db_in(&d);
+        run(&db, "init", &[]).unwrap();
+
+        // ① 引擎无此函数（绑定错）→ bad_args，且池不存在
+        let e = run(
+            &db,
+            "create",
+            &args(&["c1", "--sql", "SELECT try_nope(1) AS ts_code", "--check"]),
+        )
+        .unwrap_err();
+        assert!(e.starts_with("bad_args:"), "{e}");
+        assert!(
+            run(&db, "show", &args(&["c1"]))
+                .unwrap_err()
+                .starts_with("rejected:")
+        );
+
+        // ② 列契约错（首列不叫 ts_code）→ bad_args，且池不存在
+        let e2 = run(
+            &db,
+            "create",
+            &args(&["c2", "--sql", "SELECT 1 AS x", "--check"]),
+        )
+        .unwrap_err();
+        assert!(e2.starts_with("bad_args:"), "{e2}");
+        assert!(
+            run(&db, "show", &args(&["c2"]))
+                .unwrap_err()
+                .starts_with("rejected:")
+        );
+
+        // ③ 合法 1 列 / 3 列 → 登记成功且 checked=true
+        let r = run(
+            &db,
+            "create",
+            &args(&["c3", "--sql", "SELECT '000001.SZ' AS ts_code", "--check"]),
+        )
+        .unwrap();
+        assert_eq!(r["checked"], json!(true));
+        let r3 = run(
+            &db,
+            "create",
+            &args(&[
+                "c4",
+                "--sql",
+                "SELECT '000001.SZ' AS ts_code, DATE '2020-01-01' AS valid_from, NULL AS valid_to",
+                "--check",
+            ]),
+        )
+        .unwrap();
+        assert_eq!(r3["checked"], json!(true));
+    }
+
+    #[test]
+    fn create_sql_file_tolerates_utf8_bom() {
+        // 2026-09-30：PowerShell 5.1 的 Set-Content -Encoding UTF8 写 BOM → 曾把合法规则判成
+        // "须为单条 SELECT"；--sql-file 读取必须剥 BOM
+        let d = tdir();
+        let db = db_in(&d);
+        run(&db, "init", &[]).unwrap();
+        let f = d.join("rule.sql");
+        std::fs::write(
+            &f,
+            "﻿SELECT '000001.SZ' AS ts_code
+",
+        )
+        .unwrap();
+        let r = run(
+            &db,
+            "create",
+            &args(&["bom", "--sql-file", f.to_str().unwrap(), "--check"]),
+        )
+        .unwrap();
+        assert_eq!(r["checked"], json!(true));
+    }
+
+    #[test]
+    fn resolve_warns_unmaterialized_rule_pool() {
+        // 2026-09-30：规则池 0 区间 = 未物化 → 默认 warning + empty（向后兼容 rc=0），--strict 拒
+        let d = tdir();
+        let db = db_in(&d);
+        run(&db, "init", &[]).unwrap();
+        run(
+            &db,
+            "create",
+            &args(&["r", "--sql", "SELECT '000001.SZ' AS ts_code"]),
+        )
+        .unwrap();
+
+        let j = run(&db, "resolve", &args(&["r", "--count"])).unwrap();
+        assert_eq!(j["n"], json!(0));
+        assert_eq!(j["empty"], json!(true));
+        assert!(j["warning"].as_str().unwrap().contains("尚未物化"));
+
+        let e = run(&db, "resolve", &args(&["r", "--count", "--strict"])).unwrap_err();
+        assert!(e.starts_with("rejected:"), "{e}");
+
+        // 物化后：不再告警，且 list 的 empty 变 false
+        run(&db, "refresh", &args(&["r"])).unwrap();
+        let j2 = run(&db, "resolve", &args(&["r", "--count"])).unwrap();
+        assert_eq!(j2["n"], json!(1));
+        assert!(j2.get("warning").is_none());
+        let l = run(&db, "list", &[]).unwrap();
+        assert_eq!(l["pools"][0]["empty"], json!(false));
     }
 
     #[test]

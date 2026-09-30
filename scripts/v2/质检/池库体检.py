@@ -11,6 +11,7 @@
     python 池库体检.py                 # 人读表格（非 tty / NO_COLOR 同样纯文本）
     python 池库体检.py --json          # 机器接口（envelope schema=1）
     python 池库体检.py --out 台账.md    # 另写 Markdown 台账
+    python 池库体检.py --db <lake 目录> # 体检非产线池库（新建池/scratch lake；无 index_cons_history 时自动跳过该项）
 
 退出码：0 全过（可含静态池提示）/ 1 有硬断言未过 / 2 bad_args / 3 error
 """
@@ -59,9 +60,29 @@ def _members_at_index(con, index_code: str, d: str) -> set:
     return {r[0] for r in rows}
 
 
-def audit() -> dict:
+def _attach(con, db: str | None) -> str:
+    """挂池库：缺省 = 在役 lake（注册表键 pools）；`--db <目录>` = 按目录挂（非产线/scratch lake）。
+    两种方式都让表名无前缀可用（USE pools），脚本其余查询零改动。"""
+    if not db:
+        lake_attach(con, "pools", ro=True, use=True)
+        return "(在役 ducklake_pools)"
+    from pathlib import Path
+    p = Path(db)
+    cat = p / "catalog.db"
+    if not cat.exists():
+        raise SystemExit(f"[bad_args] {p} 下没有 catalog.db —— 不是 DuckLake 目录（--db 传 lake 目录）")
+    con.execute("LOAD ducklake")
+    con.execute("LOAD sqlite")
+    con.execute(
+        f"ATTACH 'ducklake:sqlite:{cat.as_posix()}' AS pools "
+        f"(DATA_PATH '{(p / 'data').as_posix()}', READ_ONLY)")
+    con.execute("USE pools")
+    return str(p)
+
+
+def audit(db: str | None = None) -> dict:
     con = duckdb.connect()
-    lake_attach(con, "pools", ro=True, use=True)
+    db_desc = _attach(con, db)
     try:
         pools = con.execute(
             "SELECT name, kind, pit, asof_date, description, source FROM pools "
@@ -92,8 +113,15 @@ def audit() -> dict:
             out_pools.append(item)
 
         idx_rows = []
-        for (idx,) in con.execute(
-                "SELECT DISTINCT index_code FROM index_cons_history ORDER BY 1").fetchall():
+        # index_cons_history 只在产线池库有；--db 指向 scratch lake 时跳过（不是错误）
+        try:
+            idx_codes = [r[0] for r in con.execute(
+                "SELECT DISTINCT index_code FROM index_cons_history ORDER BY 1").fetchall()]
+        except Exception as e:                                          # noqa: BLE001
+            idx_codes = []
+            warnings.append(f"index_cons_history 不可用（{type(e).__name__}: {e}）—— "
+                            "跳过指数区间审计（--db 指向非产线库时属正常）")
+        for idx in idx_codes:
             seg, ncode, overlap = con.execute("""
                 WITH x AS (SELECT ts_code, valid_from, valid_to,
                                   lead(valid_from) OVER (PARTITION BY ts_code ORDER BY valid_from) nxt
@@ -115,7 +143,7 @@ def audit() -> dict:
                 errors.append(f"index {idx}: 存在 {overlap} 段区间重叠（同一票同期重复在池）")
             idx_rows.append({"index_code": idx, "segments": int(seg), "codes": int(ncode),
                              "overlap": int(overlap), "samples": samples})
-        return {"pools": out_pools, "indices": idx_rows,
+        return {"db": db_desc, "pools": out_pools, "indices": idx_rows,
                 "errors": errors, "warnings": warnings,
                 "checked_at": date.today().isoformat()}
     finally:
@@ -124,7 +152,8 @@ def audit() -> dict:
 
 def render_md(data: dict) -> str:
     L = ["# 股票池资产台账（池库体检输出）", "",
-         f"> 生成 {data['checked_at']}；源：scripts/v2/质检/池库体检.py（人机双接口，可重复运行）", "",
+         f"> 生成 {data['checked_at']}；库：{data.get('db', '—')}；"
+         "源：scripts/v2/质检/池库体检.py（人机双接口，可重复运行）", "",
          "## 池清单", "",
          "| 池 | 类型 | pit | asof | 区间段 | 只数 | 时点对拍(2024→2026) | 下游用法 |",
          "|:--|:--|:--|:--|--:|--:|:--|:--|"]
@@ -153,12 +182,14 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="池库体检（台账 + pit 真伪 + 区间守恒）")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--out", help="另写 Markdown 台账到该路径")
+    ap.add_argument("--db", help="池库 lake 目录（缺省 = 在役 ducklake_pools；"
+                                 "给目录可体检 scratch/新建池库）")
     try:
         args = ap.parse_args()
     except SystemExit:
         return 2
     try:
-        data = audit()
+        data = audit(args.db)
     except Exception as e:                                          # noqa: BLE001
         print(json.dumps({"schema": 1, "ok": False, "command": "池库体检",
                           "error": {"code": "error",
