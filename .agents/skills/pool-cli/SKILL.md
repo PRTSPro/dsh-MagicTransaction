@@ -74,53 +74,32 @@ strategy.exe pool resolve mypool --at 20240104 --count
 strategy.exe pool resolve mypool --from 20220101 --to 20260828
 
 :: 策略引用:CONFIG["universe"] = ["pool:mypool"](可混 csv:<路径> 与裸 ts_code)
-:: loader 只做语法校验;解析在快照导出时执行,代码集+逐来源指纹进快照 manifest
-python -m strategy snapshot --pool pool:mypool --start 20220101 --end 20260828 --out base.parquet
+:: 需要"当日是否在池"的逐日约束再配 CONFIG["universe_mode"] = "daily"(数据源期物化 bars.in_universe)
+:: ⚠️ 消费路径 = 回测管线直连(bars="lake" 现场装配);**快照机制 2026-09-28 已退役**
+::    (strategy snapshot 子命令代码仍在,但不再是池的消费路径;解析指纹现随 run.json 的 pool 块落盘)
 ```
 
-## 3. ducklake_pools 现状(2026-09-27 实测,以 `pool list` 实时为准)
+## 3. ducklake_pools 现状（结论 + 路由）
 
-> 形态:`F:\A-data\ducklake_pools\`(2026-09-29 由 `pools.duckdb` 迁入 DuckLake:catalog.db + data\*.parquet;
-> 旧单体库已于 2026-09-29 删除,`ADATA_DB_MODE=legacy` 回落)。小表数据多内联在 catalog.db 里,别去扫 parquet 核对。
+> **39 个池 = 10 个规则池（全 pit=true）+ 29 个静态迁移池（pit=false，无时点）**；库形态 `F:\A-data\ducklake_pools\`
+> （lake：catalog.db + data\*.parquet；**小表数据多内联在 catalog**，别扫 parquet 核对）。
+> 逐池清单（口径/规模/floor/归档脚本）、口径注意、刷新节奏、体检与台账 → **references\池清单与刷新节奏.md**。
 
-39 个池 = **10 个规则池** + **29 个静态迁移池**（2026-09-30 池资产化：新增中证宽基
-真时点池 `csi300_pit`/`csi500_pit`/`csi800_pit`/`csi1000_pit`/`csi_a500_pit`）。
-规则池:① `all_listed` 在市底池 5,841 只含退市、② `mainboard` 主板 3,425 只(区间继承
-all_listed→业务库 stock_universe 的 list/delist)、③ **`csi800_mainboard` 2026-09-26 起真时点**
-(csindex 调样公告链免费重建,区间表 `index_cons_history`,官方锚点 cons.xls,覆盖起点
-floor=2022-01-01,2022~2026 命中率均 ≥0.996,回测主区间全覆盖;早于 floor 的 resolve 返回空,
-见 已知问题与陷阱.md §1)、④ `np_growth2_mainboard` 预增池 v1(连续两期双增;侧表
-`np_growth2_intervals`,4,234 条,floor 2022-01)、⑤ `np_growth2v2_mainboard` 预增池 v2
-(两段式预告前置;侧表 `np_growth2v2_intervals`,4,264 条,floor 2022-01;十年 +227.4%/夏普 0.60;
-两池并存,存档 `元数据\预增池_*_20260926\`)、⑥ **`csi1000_pit` 2026-09-30 新增真时点**
-(csindex 调样公告链重建,区间表 `index_cons_history` index_code='000852',官方锚点 cons.xls
-2026-09-29/1000 只,2022-06-10~2026-06-12 共 20 次调整出入成对、单时点成员数恒 1000,
-floor=2022-06-11;重建脚本 `工作区\MACD中证1000回测_20260930\01_建中证1000成分区间.py`,
-年度调样后重跑 + `pool refresh csi1000_pit`;⚠️ 000852 无 tushare `index_weight_monthly` oracle,
-时点校验靠官方锚点+成员数守恒,弱于 csi800_mainboard 的逐年命中率门)、
-⑦ **中证宽基族 2026-09-30 补齐**(均 pit=true,规则 SQL 同形 `WHERE index_code='XXXXXX'`):
-`csi300_pit`(431 段/floor 2022-01、命中率门 ≥0.996)、`csi500_pit`(951 段/floor 2022-01)、
-`csi800_pit`(1232 段,官方口径 800=300∪500 合成)、`csi_a500_pit`(578 段/floor 2024-12-14=
-首个调样生效次日,中证A500 2024-09 才发布)。**上证50/中证2000/科创50 不在 csindex 调样公告链内**
-(实测 0 事件),暂无法用本链路建真时点池 —— 需要时另找源。
-静态迁移池 29 个(CHESHI provenance:csi*_real/csi300_manual/liquid_top500~2000/fyp_* 16 个/
-research_250·800/market_all/live_800/etf_rotation_21,asof 2026-07-13~09-24 无时点)。
+三条最常踩的：
 
-注意口径:`list`/`show` 的成员数 = 全历史区间数(含已退市与调样往复);`resolve --at 今日`
-才是当前在池数(all_listed 区间行 5,841 vs 20260924 单时点 5,563;mainboard 3,425 vs 3,195)。
-⚠️ `csi800_mainboard` 在锚点日(cons.xls 快照日,今为 2026-09-24)**之后**有断崖,单时点消费
-会少计(605→345)——回测用的区间重叠并集不受影响,详见 已知问题与陷阱.md §9(待修)。
+1. **成员数口径**：`list`/`show` 给的是**全历史区间数**（含已退市与调样往复）；单时点在池数必须用
+   `resolve --at <日> --count`（实测 all_listed 5,841 vs 5,563；mainboard 3,425 vs 3,195）。
+   **早于池 floor 的日子返回空且 rc=0**（静默空池，见 新增池指南.md §4.2）。
+2. ⚠️ `csi800_mainboard` 在锚点日（cons.xls 快照日）**之后有断崖**：单时点消费会少计（605→345）；
+   **回测用的区间重叠并集不受影响**（详见 已知问题与陷阱.md §9，待修）。
+3. **刷新节奏**：中证系（csi800_mainboard + 中证宽基族）每年 6/12 调样后 → 重跑落地+区间重建脚本 →
+   `strategy pool refresh`；预增池财报季（4/8/10 月）后 → 重跑存档脚本 → `refresh`。新增池走 新增池指南.md。
 
-**规则池刷新节奏**:`csi800_mainboard` 每年 6/12 中证调样后,重跑 `scripts/v2/落地/中证调样公告落地.py`
-→ `中证成分区间重建.py`(校准报告含逐年命中率)→ `strategy pool refresh csi800_mainboard`;
-预增池在财报季(4/8/10 月披露后)按 `元数据\预增池_*_20260926\README_启用与刷新.md` 重跑存档脚本
-→ `pool refresh`。带区间的池一律**侧表模式**,别用 import/read_csv(见 已知问题与陷阱.md §8)。
-
-> **池资产体检 / 台账（2026-09-30 新增）**：`python scripts\v2\质检\池库体检.py`
-> （人读表格）/ `--json`（envelope schema=1）/ `--out <md>`（写台账）—— 输出：池清单
-> （含 pit 时点对拍：两个时点成员集是否变化）、`index_cons_history` 区间审计（重叠段 /
-> 抽样日成员数守恒）、静态池警示。台账正本 `references\池资产台账.md`（体检输出，可随时重生成）。
-> 消费侧一行引用：`CONFIG.universe=["pool:csi1000_pit"] + CONFIG.universe_mode="daily"`。
+> **池资产体检 / 台账（2026-09-30）**：`python scripts\v2\质检\池库体检.py`（人读）/ `--json` / `--out <md>` 出台账 ——
+> 池清单（pit 时点对拍）+ `index_cons_history` 区间审计（重叠/抽样日守恒）+ 静态池警示；
+> 台账正本 `references\池资产台账.md`（**生成物**，别手改）。消费侧一行引用：
+> `CONFIG.universe=["pool:<名>"]`，需要逐日成分约束再配 `CONFIG.universe_mode="daily"`。
+> ⚠️ 体检工具**无 `--db`** → 只认产线 `ducklake_pools`（非产线/scratch lake 的池体检不到）。
 
 ## 4. 何时读哪个 reference
 
@@ -129,3 +108,5 @@ research_250·800/market_all/live_800/etf_rotation_21,asof 2026-07-13~09-24 无�
 | 写命令要精确参数、envelope data 字段、失败处置、CSV/代码规范化规则 | references\命令手册.md |
 | 判池是否时点正确、写规则 SQL、理解指纹与 universe 解析、改池层设计 | references\池语义与设计.md |
 | 动 csi800_mainboard、建池前、评估前视偏差对结论的影响 | references\已知问题与陷阱.md |
+| **新增一个池（五步清单 / 规则 SQL 写法与日期转换 / 静默空池 / 收尾四件事 / 失败对照）** | references\新增池指南.md |
+| 39 池逐池清单（口径/规模/floor/归档脚本）、口径注意、刷新节奏、体检与台账限制 | references\池清单与刷新节奏.md |
