@@ -1,0 +1,228 @@
+# -*- coding: utf-8 -*-
+"""技能体检 / 同步 —— 技能库（.agents/skills ↔ .dsh/skills）的固定体检口
+
+背景（2026-09-30 事故）：3 个技能（strategy-dev / backtest-cli / backup-cli）在 DSH 里
+**静默不可用** —— 根因是 frontmatter 的 YAML 双引号标量里出现 Windows 路径反斜杠
+（`unknown escape sequence`）或未转义的内层双引号（`bad indentation of a mapping entry`）。
+加载器只跳过、不报错，Agent 侧表现为「skill 未注册」，白白多读一遍源码。
+本工具把这类问题变成**可检测、可修复、可验收**的固定检查。
+
+检查项：
+  ① frontmatter 可解析（严格校验 + 命中已知两种失败模式时给出精确位置与修法）
+  ② 必填键（name/description）、name 与目录名一致、长度上限（目录预算）
+  ③ 结构：SKILL.md 行数上限、references/ 引用完整性（不许悬空引用）
+  ④ 镜像一致性：`.dsh/skills` 是否为 `.agents/skills` 的逐文件一致镜像
+
+用法：
+    python 技能体检.py                # 人读表格
+    python 技能体检.py --json         # 机器接口（envelope schema=1）
+    python 技能体检.py --sync         # 把 .agents/skills 镜像到 .dsh/skills（正本 → Harness 根）
+    python 技能体检.py --check        # 只验一致性（不一致 rc=1，供收尾自检/CI）
+
+退出码：0 全过 / 1 有硬失败（frontmatter 不可解析、镜像不一致） / 2 bad_args / 3 error
+"""
+from __future__ import annotations
+
+# ── stdout/stderr 编码兜底（Windows 管道下按 locale cp936，打印 ✓/✗ 会 UnicodeEncodeError）──
+import sys as _sys_enc
+for _s in (_sys_enc.stdout, _sys_enc.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+import argparse
+import hashlib
+import json
+import re
+import shutil
+import sys
+from pathlib import Path
+
+ROOT = Path(r"F:\A-data")
+CANON = ROOT / ".agents" / "skills"        # 内容正本（入 git、跨 Agent 通用）
+MIRROR = ROOT / ".dsh" / "skills"           # Harness 侧镜像（DSH 与 .agents 双根都会被发现，同名自动去重）
+KEY_RE = re.compile(r"^(name|description|whenToUse):\s*(.*)$")
+# 引用完整性：捕获"references 前的一整段路径"，再判是本地引用还是跨技能全路径
+REF_RE = re.compile(r"([\w\\/.:\u4e00-\u9fff\- ]*references[\\/][\w\u4e00-\u9fff\-. ]+\.md)")
+MAX_DESC = 600
+MAX_WHEN = 600
+MAX_LINES = 120
+
+
+def _frontmatter(text: str):
+    """返回 (frontmatter 文本, 错误信息)；无 frontmatter 时 fm 为 None。"""
+    m = re.match(r"^---\r?\n(.*?)\r?\n---\r?\n", text, re.S)
+    if not m:
+        return None, "缺 frontmatter（须以 --- 开头、--- 结束）"
+    return m.group(1), None
+
+
+def _lint_scalar(key: str, raw: str, lineno: int):
+    """校验单个标量：命中已知失败模式即报错（不引入 YAML 依赖，规则针对事故形）。"""
+    errs = []
+    if raw.startswith('"') and raw.endswith('"') and len(raw) >= 2:
+        inner = raw[1:-1]
+        if re.search(r"\\[A-Za-z]", inner):
+            errs.append(f"第 {lineno} 行 {key}: 双引号标量内含反斜杠转义（如 F:\\A-data）"
+                        " → YAML unknown escape sequence；改单引号或把路径写成正斜杠")
+        # 未转义的内层双引号：去掉合法转义 \" 后仍出现 " 即为未转义
+        inner_wo_esc = re.sub(r'\\"', "", inner)
+        if '"' in inner_wo_esc:
+            errs.append(f"第 {lineno} 行 {key}: 双引号标量内含未转义的双引号"
+                        " → YAML 提前收尾（bad indentation / mapping entry）；改单引号")
+    if raw.startswith("'") and raw.count("'") % 2:
+        errs.append(f"第 {lineno} 行 {key}: 单引号标量内 ' 须写成 ''（当前奇偶不配）")
+    return errs
+
+
+def audit_skill(p: Path):
+    name = p.parent.name
+    text = p.read_text(encoding="utf-8")
+    errs, warns = [], []
+    fm, ferr = _frontmatter(text)
+    if ferr:
+        errs.append(ferr)
+        return {"name": name, "ok": False, "errors": errs, "warnings": warns}
+    lines = fm.split("\n")
+    keys, vals = {}, {}
+    for i, ln in enumerate(lines, start=2):
+        m = KEY_RE.match(ln.strip()) if ln.strip() and not ln.startswith((" ", "\t")) else None
+        if not m:
+            continue
+        k, raw = m.group(1), m.group(2).trim() if hasattr(m.group(2), "trim") else m.group(2).strip()
+        keys[k] = i
+        vals[k] = raw
+        errs.extend(_lint_scalar(k, raw, i))
+    for k in ("name", "description"):
+        if k not in keys:
+            errs.append(f"缺必填键 {k}")
+    if "name" in vals:
+        nm = vals["name"].strip("\"'")
+        if nm != name:
+            errs.append(f"name（{nm}）与目录名（{name}）不一致 —— 加载器按目录名索引，会查不到")
+    dlen = len(vals.get("description", ""))
+    wlen = len(vals.get("whenToUse", ""))
+    if dlen > MAX_DESC:
+        warns.append(f"description {dlen} 字 > {MAX_DESC}（目录预算，建议精简）")
+    if wlen > MAX_WHEN:
+        warns.append(f"whenToUse {wlen} 字 > {MAX_WHEN}")
+    nlines = len(text.splitlines())
+    if nlines > MAX_LINES:
+        warns.append(f"SKILL.md {nlines} 行 > {MAX_LINES}（约定 SKILL.md=铁律+路由，细节下沉 references/）")
+    # 引用完整性：doc-sync 这类技能会**跨技能**引用别人的 references\x.md（按名字，不带路径），
+    # 故判据取"该引用文件在任一技能里存在"= 有效；全仓都不存在 = 真悬空（改名/删除未同步）。
+    known_refs = {f.name for s in CANON.iterdir() if s.is_dir()
+                  for f in (s / "references").glob("*.md")} if CANON.exists() else set()
+    local_refs = {f.name for f in (p.parent / "references").glob("*.md")}
+    for ref in sorted(set(REF_RE.findall(text))):
+        rel = ref.strip().split("references", 1)[1].lstrip("\\/")
+        if rel not in known_refs:
+            errs.append(f"悬空引用 references/{rel}（全仓技能内均无此文件）")
+        elif rel not in local_refs:
+            warns.append(f"跨技能引用 references/{rel}（本技能无此文件；若指他技能请写明技能名）")
+    return {"name": name, "ok": not errs, "errors": errs, "warnings": warns,
+            "lines": nlines, "desc_len": dlen, "when_len": wlen}
+
+
+def mirror_state():
+    """逐文件比对 .agents/skills 与 .dsh/skills → (是否一致, 差异明细)。"""
+    diffs = []
+    if not CANON.exists():
+        return False, ["正本目录不存在"]
+    for skill in sorted(p for p in CANON.iterdir() if p.is_dir()):
+        for f in sorted(skill.rglob("*")):
+            if not f.is_file():
+                continue
+            rel = f.relative_to(CANON)
+            mf = MIRROR / rel
+            if not mf.exists():
+                diffs.append(f"缺镜像 {rel}")
+            elif hashlib.sha256(f.read_bytes()).digest() != hashlib.sha256(mf.read_bytes()).digest():
+                diffs.append(f"内容不一致 {rel}")
+    return (not diffs), diffs
+
+
+def _retry(fn, times: int = 5, wait: float = 0.25):
+    """exFAT 上「删目录后立刻重建」会偶发 WinError 5（拒绝访问）—— 小退避重试即可。"""
+    import time
+    last = None
+    for i in range(times):
+        try:
+            return fn()
+        except PermissionError as e:      # WinError 5
+            last = e
+            time.sleep(wait * (i + 1))
+    raise last
+
+
+def do_sync() -> int:
+    """**逐文件镜像**（不用 rmtree+copytree：exFAT 上删目录后立即重建会 WinError 5）。"""
+    if not CANON.exists():
+        print("正本目录不存在:", CANON)
+        return 1
+    _retry(lambda: MIRROR.mkdir(parents=True, exist_ok=True))
+    n_files = n_skills = 0
+    for skill in sorted(p for p in CANON.iterdir() if p.is_dir()):
+        n_skills += 1
+        for f in sorted(skill.rglob("*")):
+            if not f.is_file():
+                continue
+            rel = f.relative_to(CANON)
+            dst = MIRROR / rel
+            _retry(lambda d=dst: d.parent.mkdir(parents=True, exist_ok=True))
+            _retry(lambda s=f, d=dst: shutil.copy2(s, d))
+            n_files += 1
+        # 清镜像侧多余文件（正本已删）
+        mdst = MIRROR / skill.name
+        if mdst.exists():
+            for f in sorted(mdst.rglob("*")):
+                if f.is_file() and not (CANON / f.relative_to(MIRROR)).exists():
+                    _retry(lambda p=f: p.unlink())
+    print(f"已镜像 {n_skills} 个技能 / {n_files} 个文件：{CANON} → {MIRROR}")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="技能体检/同步（.agents/skills ↔ .dsh/skills）")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--sync", action="store_true", help="把 .agents/skills 镜像到 .dsh/skills")
+    ap.add_argument("--check", action="store_true", help="只验镜像一致性（不一致 rc=1）")
+    args = ap.parse_args()
+    if args.sync:
+        return do_sync()
+    skills = [audit_skill(p) for p in sorted(CANON.glob("*/SKILL.md"))] if CANON.exists() else []
+    same, diffs = mirror_state()
+    if args.check:
+        ok = same and all(s["ok"] for s in skills)
+        print(json.dumps({"schema": 1, "ok": ok, "mirror": same, "diffs": diffs[:20],
+                          "skills": [s["name"] for s in skills]}, ensure_ascii=False))
+        return 0 if ok else 1
+    errors = [f"{s['name']}: {e}" for s in skills for e in s["errors"]]
+    warns = [f"{s['name']}: {w}" for s in skills for w in s["warnings"]]
+    if args.json:
+        print(json.dumps({"schema": 1, "ok": not errors and same, "command": "技能体检",
+                          "data": {"skills": skills, "mirror_ok": same, "mirror_diffs": diffs,
+                                   "errors": errors, "warnings": warns}}, ensure_ascii=False, indent=1))
+    else:
+        print(f"{'技能':16s} {'行数':>4s} {'desc':>5s} {'when':>5s}  状态")
+        for s in skills:
+            flag = "OK" if s["ok"] else "FAIL"
+            print(f"{s['name']:16s} {s.get('lines', 0):4d} {s.get('desc_len', 0):5d} "
+                  f"{s.get('when_len', 0):5d}  {flag}")
+        print(f"\n镜像（.agents → .dsh）: {'一致' if same else '不一致'}")
+        for d in diffs[:20]:
+            print("   -", d)
+        if errors:
+            print("\n硬失败:")
+            for e in errors:
+                print("   ✗", e)
+        if warns:
+            print("\n提示:")
+            for w in warns:
+                print("   ⚠️", w)
+    return 0 if (not errors and same) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

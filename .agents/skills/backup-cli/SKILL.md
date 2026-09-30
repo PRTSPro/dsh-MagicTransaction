@@ -1,7 +1,7 @@
 ---
 name: backup-cli
 description: A-data 整仓快照备份与灾备手册(F:\A-data → G:\A-data_snapshots)。本技能应在用户要求"备份/打个快照/快照备份/灾备/容灾"、"数据变了吗/有没有备份/上次备份是什么时候/备份落后了吗"、"自动备份/定时备份/hook/计划任务/一改数据就备份"、"恢复/恢复演练/灾难恢复/回滚到某时刻/快照能不能用"、"核验快照/verify 不过/快照坏了吗"、"清理旧快照/prune/空间不够/空间水位/G 盘快照"、"锚点/anchor/锚点变了"、"硬链接去重/为什么实拷这么小",或提到 md_tools backup、backup snapshot·list·prune·verify·anchor·auto·hook、_snapshot.json、_COMPLETE、保留策略、快照硬链接边界时使用。日更十步本身(⑨ 步挂在序列哪里、怎么跑日更/补数据)走 data-cli;在役 5 个 lake 的数据语义与查询走 data-cli;回测/股票池/策略文件分别走 backtest-cli/pool-cli/strategy-dev。
-whenToUse: "当用户说「备份/快照/灾备/恢复/恢复演练/自动备份/hook/锚点/anchor/有没有备份/数据变了吗/G 盘快照/空间水位/硬链接去重/verify/prune/快照占用」等,或 Agent 要驱动 md_tools backup 七个子命令、判读快照清单与核验结果、设计恢复步骤、排查"自动备份怎么没跑"时。"
+whenToUse: '当用户说「备份/快照/灾备/恢复/恢复演练/自动备份/hook/锚点/anchor/有没有备份/数据变了吗/G 盘快照/空间水位/硬链接去重/verify/prune/快照占用」等,或 Agent 要驱动 md_tools backup 七个子命令、判读快照清单与核验结果、设计恢复步骤、排查"自动备份怎么没跑"时。'
 ---
 
 # 整仓快照备份手册(backup-cli)

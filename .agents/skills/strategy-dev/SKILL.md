@@ -1,7 +1,7 @@
 ---
 name: strategy-dev
 description: A-data 策略开发手册(F:\A-data,对策略文件本身负责——建/改/迭代/上线)。本技能应在用户要求"写个策略/新策略上机"、"改策略/迭代策略/调参数再跑"、"跑研发循环/loop/回应审阅门/确认上线"、"防前视/信号形态/滞回/事件驱动怎么写"、"策略文件结构",或提到 CONFIG、REQUIRES、signals(ctx)、decide、manage(ctx)、params_override、loop init/step/review、NOTES.md 时使用。回测怎么跑/复现/产物解读走 backtest-cli;股票池走 pool-cli;行情与指标数据走 data-cli。
-whenToUse: "当用户说「写个策略/改策略/迭代策略/新策略上机/上线确认/策略文件怎么写/信号防前视/研发循环/loop」等,或 Agent 需要新建、修改 F:\A-data\apps\strategy\examples\ 下的策略文件、驱动 loop 研发循环时。回测执行与产物解读走 backtest-cli。"
+whenToUse: '当用户说「写个策略/改策略/迭代策略/新策略上机/上线确认/策略文件怎么写/信号防前视/研发循环/loop」等,或 Agent 需要新建、修改 F:\A-data\apps\strategy\examples\ 下的策略文件、驱动 loop 研发循环时。回测执行与产物解读走 backtest-cli。'
 ---
 
 # A-data 策略开发手册(strategy-dev)
@@ -74,6 +74,7 @@ python -m strategy loop journal --work <dir> [--since-seq N] [--json]
 | 新策略从零到回测(七步工作流) | references\策略开发循环.md §2 |
 | 写策略信号(单条件/滞回状态机/事件驱动形态库) | references\策略开发循环.md §3 |
 | 策略文件契约(CONFIG/REQUIRES)与 ctx API 速查 | references\策略开发循环.md §4 |
+| **契约速查**(CONFIG 全键/signals·decide·manage 契约/ctx 原语表/pl 键/口径正本索引) | references\契约速查.md |
 | 审阅门语义/回测步口径/卡住处置 | references\策略开发循环.md §1 |
 | 策略性能与刀锋纪律 | references\策略开发循环.md §5 |
 | 回测怎么跑/复现/产物解读/数据源 | 技能 **backtest-cli** |

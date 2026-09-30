@@ -12,6 +12,14 @@
 > **统一结构 2026-09-26 起**：SKILL.md=铁律+任务路由（≤100 行），细节在各自 `references\` 按需读）：
 > `data-cli`（数据层：日更十步/七子命令/status 判读/查询与质检）、`backup-cli`（备份：快照子命令/数据层锚点/auto 自动备份/hook 计划任务/恢复与演练）、`strategy-dev`（策略文件：建/改/迭代、loop 研发循环、信号模式与契约）、`backtest-cli`（回测规范：数据源 lake 双视图（后复权信号＋原始价撮合）/除权除息会计层（xdxr）/五件套、产物与复现、研究统计；kline 冻结库与快照均已退役）、`pool-cli`（股票池：pool 十二子命令/区间制时点语义/pit 真伪判定/已知问题）、`free-source-data`（免费数据源：源地图路由/四源接入配方/方法论与资产索引）、`doc-sync`（文档同步：事实基线探针/过期十五类处置/核验与提交）、`mtw`（交易模拟器控制台，输入 `/mtw`；仓库副本 `apps/sim_train/mtw.skill.md`，改完两边同步）。
 
+> **技能资产化（2026-09-30）**：正本 = `.agents\skills\`（入 git、跨 Agent 通用）；Harness 侧镜像 = `.dsh\skills\`
+> （DSH 双根发现、同名技能自动去重）；**改动技能后必跑** `python scripts\v2\质检\技能体检.py`
+> （frontmatter 可解析/name=目录名/引用完整性/SKILL.md 行数/镜像一致性）再 `--sync`。
+> 细节（frontmatter 铁律 / 判定"技能不存在" / 自足性判据）见 **`.agents\docs\技能体系.md`**。
+> ⚠️ frontmatter 标量一律**单引号**：双引号内含 Windows 反斜杠（`unknown escape sequence`）或
+> 未转义内层引号（`bad indentation of a mapping entry`）会让 YAML 解析失败，**加载器静默跳过**
+> —— 2026-09-30 实测 `strategy-dev`/`backtest-cli`/`backup-cli` 三例因此"技能不存在"。
+
 
 ## 索引（详情按需读）
 
@@ -29,6 +37,7 @@
 | **对拍验收**（改动配可证伪的对拍 / 四种形式判据 / 留痕与例外登记） | .agents/docs/对拍规范.md |
 | 备份 / 灾备 / 快照 / 自动备份 hook / 恢复演练 | .agents/docs/备份体系.md |
 | 技能库（按域：数据 / 备份 / 策略文件 / 回测 / 股票池 / 数据源 / 文档同步 / `/mtw`） | .agents/skills/<名字>/SKILL.md |
+| **技能体系**（frontmatter 铁律 / 技能不存在怎么查 / 体检与镜像 / 自足性判据） | .agents/docs/技能体系.md |
 
 ## 定位
 
