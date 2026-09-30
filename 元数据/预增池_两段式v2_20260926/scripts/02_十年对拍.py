@@ -14,6 +14,20 @@ import pandas as pd
 
 from _pool_lib import membership_matrix, ew_index, stats
 
+# ── 2026-09-30 池资产化：旧单体库（financial / minute_v2 / pools / index.duckdb）
+#    已随 DuckLake 迁移删除 —— 本脚本改挂**在役 lake**：lake_attach(use=True) 后
+#    无前缀表名照旧可用，其余代码零改动。
+import sys as _sys
+_sys.path.insert(0, r"F:\A-data\scripts\v2")
+from lakedb import lake_attach as _lake_attach, notify_backup
+
+
+def _lake(key: str, ro: bool = True):
+    """按 lake 键取连接（use=True → 表名无前缀；ro=False 用于写侧表）。"""
+    con = duckdb.connect()
+    _lake_attach(con, key, ro=ro, use=True)
+    return con
+
 V1_CSV = r"F:\A-data\工作区\连续两期预增池_20260926\成员区间_连续两期双增_全史.csv"
 V2_CSV = r"F:\A-data\工作区\预增池v2两段式_20260926\成员区间_v2两段式_全史.csv"
 SRC_MB = r"F:\A-data\工作区\预增池画像与规则优化_20260926\mainboard.parquet"
@@ -29,7 +43,7 @@ def load_iv(p):
 
 iv1, iv2, mb = load_iv(V1_CSV), load_iv(V2_CSV), pd.read_parquet(SRC_MB)
 
-biz = duckdb.connect(r"F:\A-data\minute_v2.duckdb", read_only=True)
+biz = _lake("biz")
 codes = sorted(mb["ts_code"].unique())
 codes_ph = ",".join("'" + c + "'" for c in codes)
 px = biz.execute(
@@ -52,7 +66,7 @@ def run(iv):
 v1, r1, n1 = run(iv1)
 v2, r2, n2 = run(iv2)
 v_base, r_base, n_base = run(mb.rename(columns={"valid_from": "vf", "valid_to": "vt"}))
-icon = duckdb.connect(r"F:\A-data\index.duckdb", read_only=True)
+icon = _lake("idx")
 bench = {}
 for code, name in BENCH.items():
     t = icon.execute(

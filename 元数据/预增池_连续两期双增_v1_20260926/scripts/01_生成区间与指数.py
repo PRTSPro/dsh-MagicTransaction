@@ -14,9 +14,23 @@ import pandas as pd
 
 from _pool_lib import build_intervals, intersect_mainboard, membership_matrix, ew_index, stats
 
+# ── 2026-09-30 池资产化：旧单体库（financial / minute_v2 / pools / index.duckdb）
+#    已随 DuckLake 迁移删除 —— 本脚本改挂**在役 lake**：lake_attach(use=True) 后
+#    无前缀表名照旧可用，其余代码零改动。
+import sys as _sys
+_sys.path.insert(0, r"F:\A-data\scripts\v2")
+from lakedb import lake_attach as _lake_attach, notify_backup
+
+
+def _lake(key: str, ro: bool = True):
+    """按 lake 键取连接（use=True → 表名无前缀；ro=False 用于写侧表）。"""
+    con = duckdb.connect()
+    _lake_attach(con, key, ro=ro, use=True)
+    return con
+
 SRC = r"F:\A-data\工作区\预增池画像与规则优化_20260926"
 OUT = r"F:\A-data\工作区\连续两期预增池_20260926"
-IDX_DB = r"F:\A-data\index.duckdb"
+IDX_DB = "idx"    # lake 键（2026-09-30 前为旧单体库 index.duckdb，已退役）
 WIN_START, WIN_END = pd.Timestamp("2023-09-26"), pd.Timestamp("2026-09-24")
 BENCH = {"000001.SH": "上证指数", "000300.SH": "沪深300", "000905.SH": "中证500", "000852.SH": "中证1000"}
 plt.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei"]
@@ -64,7 +78,7 @@ M_base = membership_matrix(
 v_base, _, n_base = ew_index(R, M_base)
 v_base = v_base.loc[win_dates]
 
-icon = duckdb.connect(IDX_DB, read_only=True)
+icon = _lake(IDX_DB)
 bench = {}
 for code, name in BENCH.items():
     t = icon.execute(

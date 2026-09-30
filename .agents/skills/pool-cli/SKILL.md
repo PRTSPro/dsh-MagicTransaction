@@ -83,7 +83,8 @@ python -m strategy snapshot --pool pool:mypool --start 20220101 --end 20260828 -
 > 形态:`F:\A-data\ducklake_pools\`(2026-09-29 由 `pools.duckdb` 迁入 DuckLake:catalog.db + data\*.parquet;
 > 旧单体库已于 2026-09-29 删除,`ADATA_DB_MODE=legacy` 回落)。小表数据多内联在 catalog.db 里,别去扫 parquet 核对。
 
-35 个池 = **6 个规则池** + **29 个静态迁移池**（2026-09-30 增 ⑥ `csi1000_pit`）。
+39 个池 = **10 个规则池** + **29 个静态迁移池**（2026-09-30 池资产化：新增中证宽基
+真时点池 `csi300_pit`/`csi500_pit`/`csi800_pit`/`csi1000_pit`/`csi_a500_pit`）。
 规则池:① `all_listed` 在市底池 5,841 只含退市、② `mainboard` 主板 3,425 只(区间继承
 all_listed→业务库 stock_universe 的 list/delist)、③ **`csi800_mainboard` 2026-09-26 起真时点**
 (csindex 调样公告链免费重建,区间表 `index_cons_history`,官方锚点 cons.xls,覆盖起点
@@ -96,7 +97,12 @@ floor=2022-01-01,2022~2026 命中率均 ≥0.996,回测主区间全覆盖;早于
 2026-09-29/1000 只,2022-06-10~2026-06-12 共 20 次调整出入成对、单时点成员数恒 1000,
 floor=2022-06-11;重建脚本 `工作区\MACD中证1000回测_20260930\01_建中证1000成分区间.py`,
 年度调样后重跑 + `pool refresh csi1000_pit`;⚠️ 000852 无 tushare `index_weight_monthly` oracle,
-时点校验靠官方锚点+成员数守恒,弱于 csi800_mainboard 的逐年命中率门)。
+时点校验靠官方锚点+成员数守恒,弱于 csi800_mainboard 的逐年命中率门)、
+⑦ **中证宽基族 2026-09-30 补齐**(均 pit=true,规则 SQL 同形 `WHERE index_code='XXXXXX'`):
+`csi300_pit`(431 段/floor 2022-01、命中率门 ≥0.996)、`csi500_pit`(951 段/floor 2022-01)、
+`csi800_pit`(1232 段,官方口径 800=300∪500 合成)、`csi_a500_pit`(578 段/floor 2024-12-14=
+首个调样生效次日,中证A500 2024-09 才发布)。**上证50/中证2000/科创50 不在 csindex 调样公告链内**
+(实测 0 事件),暂无法用本链路建真时点池 —— 需要时另找源。
 静态迁移池 29 个(CHESHI provenance:csi*_real/csi300_manual/liquid_top500~2000/fyp_* 16 个/
 research_250·800/market_all/live_800/etf_rotation_21,asof 2026-07-13~09-24 无时点)。
 

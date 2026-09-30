@@ -45,20 +45,20 @@ POOL_DB = LAKES["pools"].legacy
 # 2026-09-28 起:业务层 = ducklake(ORACLE_DB 常量退役,连接改 ATTACH 模式,见 bare_to_ts_map)
 
 TARGETS = {"000906": "中证800", "000300": "沪深300", "000905": "中证500",
-           "000852": "中证1000"}                                  # 2026-09-30 池资产化新增
+           "000852": "中证1000", "000510": "中证A500"}            # 2026-09-30 池资产化新增
 NAME2CODE = {"中证800": "000906", "沪深300": "000300", "中证500": "000905",
-             "中证1000": "000852"}
+             "中证1000": "000852", "中证A500": "000510"}
 ANCHOR_POOL = {"000300": "csi300_real", "000905": "csi500_real", "000906": "csi800_real",
-               "000852": "csi1000_pit"}
+               "000852": "csi1000_pit", "000510": "csi_a500_pit"}
 HIT_GATE = 0.995
 
 # ---- 落库前断言（fail-closed，2026-09-30 池资产化）----
-DEFAULT_INDICES = ("000300", "000905", "000906", "000852")
-EXPECT_SIZE = {"000300": 300, "000905": 500, "000906": 800, "000852": 1000}
+DEFAULT_INDICES = ("000300", "000905", "000906", "000852", "000510")
+EXPECT_SIZE = {"000300": 300, "000905": 500, "000906": 800, "000852": 1000, "000510": 500}
 SAMPLE_DATES = ("2022-12-12", "2023-12-11", "2024-01-02", "2025-01-02", "2026-07-14")
 SIZE_TOL = 0.005     # 允许 ±0.5%：800 合成链的逐年命中率是 ≥0.996，并非 1.0；实测各链偏差 0
 # 无 tushare oracle 的指数（000852 等）：floor 用**事件链起点**而非命中率门
-CHAIN_FLOOR_INDICES = ("000852",)
+CHAIN_FLOOR_INDICES = ("000852", "000510")     # 无 tushare oracle：000852 中证1000 / 000510 中证A500
 
 
 def size_audit(iv_df, expect, sample_dates=SAMPLE_DATES, tol=SIZE_TOL):
@@ -475,12 +475,13 @@ def main():
         anchor_dates[idx] = adate
         chains[idx] = reconstruct(events, idx, {f"{c}.SZ" for c in codes}, adate)
         print(f"{idx} 链(官方锚点 {adate}): {len(chains[idx])} 段 / {chains[idx].code.nunique()} 只")
-    if "000852" in want or "000852" in DEFAULT_INDICES:
-        codes, adate = load_anchor_official("000852")
-        anchor_dates["000852"] = adate
-        chains["000852"] = reconstruct(events, "000852", {f"{c}.SZ" for c in codes}, adate)
-        print(f"000852 链(官方锚点 {adate}): {len(chains['000852'])} 段 / "
-              f"{chains['000852'].code.nunique()} 只")
+    for new_idx in ("000852", "000510"):
+        if new_idx in want or new_idx in DEFAULT_INDICES:
+            codes, adate = load_anchor_official(new_idx)
+            anchor_dates[new_idx] = adate
+            chains[new_idx] = reconstruct(events, new_idx, {f"{c}.SZ" for c in codes}, adate)
+            print(f"{new_idx} 链(官方锚点 {adate}): {len(chains[new_idx])} 段 / "
+                  f"{chains[new_idx].code.nunique()} 只")
 
     iv800 = merge_union(chains["000300"], chains["000905"])
     print(f"800 合成(300∪500): {len(iv800)} 段 / {iv800.code.nunique()} 只")
@@ -511,14 +512,20 @@ def main():
     # 无 oracle 的（000852 中证1000）用**事件链起点** —— 链起点之前是反向外推，不背书。
     floors = {idx: floor for idx in ("000300", "000905", "000906")}
     for idx in CHAIN_FLOOR_INDICES:
-        floors[idx] = chain_floor
+        # **逐指数**事件链起点（不是全局最早事件）：如中证A500 2024-09 才发布，
+        # 其首个调样事件是 2024-12-13 → floor 2024-12-14；用全局 2022-06-11 会把
+        # 反向推演段当成"当时在池"，是明确的错误数据（2026-09-30 实捕并修正）
+        _sub = events[events.index_code == idx]
+        floors[idx] = (_sub.eff.min() + timedelta(days=1)) if len(_sub) else chain_floor
 
     print("\n=== 成员数守恒审计（抽样日实测 vs 指数固定样本数）===")
     audit: dict = {}
     for idx in want:
         if idx not in chains:
             continue
-        ok_i, rows_i = size_audit(chains[idx], EXPECT_SIZE[idx])
+        # 链起点之前没有事件背书（反向外推），抽样日只在 floor 之后取（A500 2024-12 才发布）
+        _sdates = tuple(d for d in SAMPLE_DATES if date.fromisoformat(d) >= floors[idx])
+        ok_i, rows_i = size_audit(chains[idx], EXPECT_SIZE[idx], sample_dates=_sdates)
         audit[idx] = {"pass": ok_i, "rows": rows_i}
         detail = "  ".join(f"{d}:{n}{'' if ok else ' ✗'}" for d, n, _e, _dev, ok in rows_i)
         print(f"  {idx}: {'PASS' if ok_i else 'FAIL'}   {detail}")
@@ -530,7 +537,8 @@ def main():
     iv800["valid_from"] = iv800.valid_from.map(lambda d: max(d, floor))
     clipped = {}
     for name, iv in (("000300", chains["000300"]), ("000905", chains["000905"]),
-                     ("000906", iv800), ("000852", chains.get("000852"))):
+                     ("000906", iv800), ("000852", chains.get("000852")),
+                     ("000510", chains.get("000510"))):
         if iv is None:
             continue
         f0 = floors.get(name, floor)

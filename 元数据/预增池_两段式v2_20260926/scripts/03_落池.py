@@ -3,8 +3,22 @@
 import duckdb
 import pandas as pd
 
+# ── 2026-09-30 池资产化：旧单体库（financial / minute_v2 / pools / index.duckdb）
+#    已随 DuckLake 迁移删除 —— 本脚本改挂**在役 lake**：lake_attach(use=True) 后
+#    无前缀表名照旧可用，其余代码零改动。
+import sys as _sys
+_sys.path.insert(0, r"F:\A-data\scripts\v2")
+from lakedb import lake_attach as _lake_attach, notify_backup
+
+
+def _lake(key: str, ro: bool = True):
+    """按 lake 键取连接（use=True → 表名无前缀；ro=False 用于写侧表）。"""
+    con = duckdb.connect()
+    _lake_attach(con, key, ro=ro, use=True)
+    return con
+
 SRC = r"F:\A-data\工作区\预增池v2两段式_20260926\成员区间_v2两段式_全史.csv"
-POOL_DB = r"F:\A-data\pools.duckdb"
+POOL_DB = "pools"    # lake 键（2026-09-30 前为旧单体库 pools.duckdb，已退役）
 FLOOR = pd.Timestamp("2022-01-01")
 
 iv = pd.read_csv(SRC, parse_dates=["valid_from", "valid_to"])
@@ -13,10 +27,16 @@ iv["valid_from"] = iv["valid_from"].clip(lower=FLOOR)
 iv = iv.sort_values(["ts_code", "valid_from"]).reset_index(drop=True)
 print(f"[1] floor {FLOOR.date()} 后 {len(iv)} 条 / {iv['ts_code'].nunique()} 只")
 
-con = duckdb.connect(POOL_DB)
+# DuckLake 不支持 PRIMARY KEY/UNIQUE，CREATE OR REPLACE 语义也不保证 ——
+# 改用正式脚本同款「建表 IF NOT EXISTS + 先删后插」（2026-09-30 池资产化）
+con = _lake(POOL_DB, ro=False)
 con.register("iv_df", iv)
-con.execute("CREATE OR REPLACE TABLE np_growth2v2_intervals AS "
+con.execute("CREATE TABLE IF NOT EXISTS np_growth2v2_intervals ("
+            "ts_code VARCHAR, valid_from DATE, valid_to DATE)")
+con.execute("DELETE FROM np_growth2v2_intervals")
+con.execute("INSERT INTO np_growth2v2_intervals "
             "SELECT ts_code, valid_from, valid_to FROM iv_df")
 n = con.execute("SELECT count(*), count(DISTINCT ts_code) FROM np_growth2v2_intervals").fetchone()
 con.close()
+notify_backup()      # 数据写方钩子（与其它落地脚本一致）
 print(f"[2] 侧表 np_growth2v2_intervals：{n[0]} 条 / {n[1]} 只")

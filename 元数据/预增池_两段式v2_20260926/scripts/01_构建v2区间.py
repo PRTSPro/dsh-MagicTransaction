@@ -13,10 +13,24 @@ import pandas as pd
 
 from _pool_lib import build_intervals, intersect_mainboard
 
+# ── 2026-09-30 池资产化：旧单体库（financial / minute_v2 / pools / index.duckdb）
+#    已随 DuckLake 迁移删除 —— 本脚本改挂**在役 lake**：lake_attach(use=True) 后
+#    无前缀表名照旧可用，其余代码零改动。
+import sys as _sys
+_sys.path.insert(0, r"F:\A-data\scripts\v2")
+from lakedb import lake_attach as _lake_attach, notify_backup
+
+
+def _lake(key: str, ro: bool = True):
+    """按 lake 键取连接（use=True → 表名无前缀；ro=False 用于写侧表）。"""
+    con = duckdb.connect()
+    _lake_attach(con, key, ro=ro, use=True)
+    return con
+
 SRC = r"F:\A-data\工作区\预增池画像与规则优化_20260926"
 OUT = r"F:\A-data\工作区\预增池v2两段式_20260926"
-FIN_DB = r"F:\A-data\financial.duckdb"
-BIZ_DB = r"F:\A-data\minute_v2.duckdb"
+FIN_DB = "fin"    # lake 键（2026-09-30 前为旧单体库路径，已退役）
+BIZ_DB = "biz"
 
 # ---------- 正式财报事件（每(票,报告期)最终披露，含单季同比/环比） ----------
 ev = pd.read_parquet(f"{SRC}\\events.parquet").sort_values(["ts_code", "ann", "ed"]).reset_index(drop=True)
@@ -26,7 +40,7 @@ fin["ok1"] = (fin["yoy"] > 0) & (fin["qoq"] > 0)
 print(f"[1] 正式财报事件（每票每期最终）{len(fin)} 条")
 
 # ---------- 预告事件：增类、有数值区间、每(票,报告期)最新一次 ----------
-con = duckdb.connect(FIN_DB, read_only=True)
+con = _lake(FIN_DB)
 fc = con.execute("""
   SELECT ts_code, end_date, ann_date, type, net_profit_min, net_profit_max,
          row_number() OVER (PARTITION BY ts_code, end_date ORDER BY ann_date DESC) rn
@@ -77,7 +91,7 @@ print(f"[3] 下限法判定：预告 {len(fq)} 条 → 通过 {int(fq['f_ok'].su
       f"{fq.groupby('type')['f_ok'].mean().round(2).to_dict()}")
 
 # ---------- 生效日（公告次一交易日） ----------
-biz = duckdb.connect(BIZ_DB, read_only=True)
+biz = _lake(BIZ_DB)
 cal = pd.DataFrame(
     biz.execute("SELECT DISTINCT trade_date FROM day_adj WHERE trade_date >= DATE '2009-01-01'").fetchall(),
     columns=["trade_date"])
