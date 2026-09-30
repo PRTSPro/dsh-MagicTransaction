@@ -179,6 +179,7 @@ def run_to_parquet(
         SELECT *, lag(signal, 1) OVER (PARTITION BY ts_code ORDER BY time) AS prev
         FROM ({sig.sql}) s
       ) e
+      ORDER BY time, action, ts_code    -- 确定性行序（与 write_decisions 同键）→ 产物可复现
     ) TO '{out_path.replace(chr(39), chr(39) * 2)}' (FORMAT PARQUET)
     """
     t0 = time.perf_counter()
