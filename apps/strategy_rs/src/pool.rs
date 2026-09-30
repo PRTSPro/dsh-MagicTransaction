@@ -895,40 +895,66 @@ fn do_refresh(db: &str, name: &str) -> Result<Value, String> {
 
     let pit = interval_cols;
     let at = now_stamp();
+    // ── 写入路径优化（2026-09-30 剖分后改）─────────────────────────────────────────
+    // 旧实现：**每行**一条 `INSERT … WHERE NOT EXISTS (SELECT 1 FROM pool_members …)`
+    //   —— 事务内每次都要重扫本表（含未提交行），实测 22.7ms/行、5,563 行 140~165s（O(n²)）。
+    // 新实现：① Rust 侧一次 HashSet 去重（**first-wins**，与旧 NOT EXISTS 同语义）；
+    //   ② 行先落**连接内 TEMP 表**；③ **一条**集合 INSERT 落 DuckLake。
+    //   剖分对照（1,000 行）：逐行+NOT EXISTS 22.72s → 逐行无子查询 0.72s → 暂存表+集合 0.33s。
+    let raw_n = rows_data.len();
+    let mut staged: Vec<(String, String, Option<String>)> = Vec::with_capacity(raw_n);
+    {
+        let mut seen: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::with_capacity(raw_n);
+        for (c, f, t) in rows_data {
+            let ff = f.unwrap_or_else(|| FULL_FROM.to_string());
+            if !seen.insert((c.clone(), ff.clone())) {
+                continue; // 同 (ts_code, valid_from) 只留第一条 —— 与旧 NOT EXISTS 行为一致
+            }
+            staged.push((c, ff, t));
+        }
+    }
     conn.execute("BEGIN TRANSACTION", [])
         .map_err(|e| map_dd(e, "池库"))?;
     let step = || -> Result<usize, String> {
         conn.execute("DELETE FROM pool_members WHERE pool = ?", params![name])
             .map_err(|e| map_dd(e, "池库"))?;
-        let mut n = 0usize;
-        let mut ins = conn
-            .prepare(
-                "INSERT INTO pool_members (pool, ts_code, valid_from, valid_to) \
-                 SELECT ?, ?, CAST(? AS DATE), CAST(? AS DATE) WHERE NOT EXISTS (\
-                   SELECT 1 FROM pool_members \
-                   WHERE pool = ? AND ts_code = ? AND valid_from = CAST(? AS DATE))",
-            )
-            .map_err(|e| map_dd(e, "池库"))?;
-        for (c, f, t) in &rows_data {
-            let ff = f.clone().unwrap_or_else(|| FULL_FROM.to_string());
-            ins.execute(params![
-                name,
-                c.as_str(),
-                ff.as_str(),
-                t.as_deref(),
-                name,
-                c.as_str(),
-                ff.as_str()
-            ])
-            .map_err(|e| map_dd(e, "池库"))?;
-            n += 1;
+        conn.execute(
+            "CREATE OR REPLACE TEMP TABLE _pool_stage (ts_code VARCHAR, valid_from VARCHAR, valid_to VARCHAR)",
+            [],
+        )
+        .map_err(|e| map_dd(e, "池库"))?;
+        {
+            let mut ins = conn
+                .prepare("INSERT INTO _pool_stage VALUES (?, ?, ?)")
+                .map_err(|e| map_dd(e, "池库"))?;
+            for (c, f, t) in &staged {
+                ins.execute(params![c.as_str(), f.as_str(), t.as_deref()])
+                    .map_err(|e| map_dd(e, "池库"))?;
+            }
         }
+        let n = staged.len();
+        conn.execute(
+            "INSERT INTO pool_members (pool, ts_code, valid_from, valid_to) \
+             SELECT ?, ts_code, CAST(valid_from AS DATE), CAST(valid_to AS DATE) FROM _pool_stage
+             WHERE NOT EXISTS (SELECT 1 FROM pool_members m WHERE m.pool = ? AND m.ts_code = _pool_stage.ts_code \
+                               AND m.valid_from = CAST(_pool_stage.valid_from AS DATE))",
+            params![name, name],
+        )
+        .map_err(|e| map_dd(e, "池库"))?;
+        conn.execute("DROP TABLE _pool_stage", [])
+            .map_err(|e| map_dd(e, "池库"))?;
         conn.execute(
             "UPDATE pools SET pit = ?, updated_at = ? WHERE name = ?",
             params![pit, at.as_str(), name],
         )
         .map_err(|e| map_dd(e, "池库"))?;
-        log(&conn, name, "refresh", &format!("rows={n} pit={pit}"))?;
+        let detail = if raw_n == n {
+            format!("rows={n} pit={pit}")
+        } else {
+            format!("rows={n} pit={pit} raw={raw_n} deduped={}", raw_n - n)
+        };
+        log(&conn, name, "refresh", &detail)?;
         Ok(n)
     };
     match step() {
@@ -938,7 +964,8 @@ fn do_refresh(db: &str, name: &str) -> Result<Value, String> {
         }
         Ok(n) => {
             conn.execute("COMMIT", []).map_err(|e| map_dd(e, "池库"))?;
-            Ok(json!({"name": name, "n": n, "pit": pit, "seconds": t0.elapsed().as_secs_f64()}))
+            Ok(json!({"name": name, "n": n, "pit": pit, "rows_raw": raw_n,
+                      "seconds": t0.elapsed().as_secs_f64()}))
         }
     }
 }

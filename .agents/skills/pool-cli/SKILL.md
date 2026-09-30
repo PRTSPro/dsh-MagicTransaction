@@ -67,7 +67,7 @@ whenToUse: "当用户说「建股票池/刷新池/查池/池里有哪些票/中�
 :: 脚手架可直接生成模板与命令：python scripts\v2\质检\新池脚手架.py --name mypool --type rule \
 ::     --desc "口径说明" --out-dir <任务目录> [--run]        (缺省只出计划,不写库)
 strategy.exe pool create mypool --sql-file rule.sql --desc "一句话说明(别留空)" --check
-strategy.exe pool refresh mypool --json          :: 成本≈30ms/区间(5,563 段实测 140~165s)
+strategy.exe pool refresh mypool --json          :: 成本≈0.2~0.5ms/行(5,563 段实测 2.3s;2026-09-30 写入路径优化)
 strategy.exe pool resolve mypool --count --strict  :: 0 行即失败(兜住静默空池)
 
 :: 查池:先清单 → 下钻 → 时点/区间解析(直接管道给下游)
