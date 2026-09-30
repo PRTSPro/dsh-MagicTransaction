@@ -25,6 +25,9 @@ whenToUse: "当用户说「跑回测/回测一下/复现上次 run/重放对拍/
    按此名取价算市值)= **原始价**(撮合/涨跌停/手数/资金等**绝对量路径**) + `adj_factor`/`vol`/`amount`;
    **f_end 缩放环节已整体删除**(旧实现锚点非 PIT、改区间就改价)。
    分钟 `bars_intraday="lake[:5min|:15min|:30min]"`(缺省 5min,2009-01-05 起;60min 无物化表 → bad_args)。
+   **逐日成分列(**2026-09-30**)**:策略 `universe_mode="daily"` 时 bars 快照多一列 `in_universe`
+   (当日是否在池,区间取自池库、物化于 sources.py)——下游一行过滤即得逐日成员约束,
+   并集仍决定物化代码集;口径与区间 sha 进 `inputs/*.source.json` 与 run.json 的 `pool` 块。
    **`bars="kline"` / `bars_intraday="kline:…"` 已退役 fail fast**(bad_args,文案指向 `bars="lake"`;
    冻结库 `ducklake_bt` 2026-09-29 删除);快照机制 2026-09-28 退役。全链路 ~203s、内存 4GB 封顶。
 3. **信号/撮合价格分离(双视图价格纪律)**:引擎 `Bar::exec_open/exec_close` 在 `raw_*` **四列齐备**时

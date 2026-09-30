@@ -44,10 +44,42 @@ POOL_DIR = LAKES["pools"].catalog.parent
 POOL_DB = LAKES["pools"].legacy
 # 2026-09-28 起:业务层 = ducklake(ORACLE_DB 常量退役,连接改 ATTACH 模式,见 bare_to_ts_map)
 
-TARGETS = {"000906": "中证800", "000300": "沪深300", "000905": "中证500"}
-NAME2CODE = {"中证800": "000906", "沪深300": "000300", "中证500": "000905"}
-ANCHOR_POOL = {"000300": "csi300_real", "000905": "csi500_real", "000906": "csi800_real"}
+TARGETS = {"000906": "中证800", "000300": "沪深300", "000905": "中证500",
+           "000852": "中证1000"}                                  # 2026-09-30 池资产化新增
+NAME2CODE = {"中证800": "000906", "沪深300": "000300", "中证500": "000905",
+             "中证1000": "000852"}
+ANCHOR_POOL = {"000300": "csi300_real", "000905": "csi500_real", "000906": "csi800_real",
+               "000852": "csi1000_pit"}
 HIT_GATE = 0.995
+
+# ---- 落库前断言（fail-closed，2026-09-30 池资产化）----
+DEFAULT_INDICES = ("000300", "000905", "000906", "000852")
+EXPECT_SIZE = {"000300": 300, "000905": 500, "000906": 800, "000852": 1000}
+SAMPLE_DATES = ("2022-12-12", "2023-12-11", "2024-01-02", "2025-01-02", "2026-07-14")
+SIZE_TOL = 0.005     # 允许 ±0.5%：800 合成链的逐年命中率是 ≥0.996，并非 1.0；实测各链偏差 0
+# 无 tushare oracle 的指数（000852 等）：floor 用**事件链起点**而非命中率门
+CHAIN_FLOOR_INDICES = ("000852",)
+
+
+def size_audit(iv_df, expect, sample_dates=SAMPLE_DATES, tol=SIZE_TOL):
+    """单时点成员数守恒审计 → (全过?, [(日期, 实测, 期望, 偏差, 通过)])。
+
+    语义：每个抽样日"在池成员数"应等于指数固定样本数（中证宽基样本数恒定）。
+    这是无 oracle 指数唯一可自动化的时点正确性守门（比逐年命中率弱，但能抓住
+    "漏一次调样/附件解析失手"这类整段错位）。
+    """
+    iv_by: dict = {}
+    for r in iv_df.itertuples(index=False):
+        iv_by.setdefault(r.code, []).append((r.valid_from, r.valid_to))
+    rows, all_ok = [], True
+    for ds in sample_dates:
+        d = date.fromisoformat(ds)
+        n = sum(1 for segs in iv_by.values()
+                if any(f <= d and (t is None or d <= t) for f, t in segs))
+        good = abs(n - expect) <= max(2, tol * expect)
+        all_ok = all_ok and good
+        rows.append((ds, n, expect, n - expect, good))
+    return all_ok, rows
 
 # ---------------- 生效日 ----------------
 DATE_PATS = [
@@ -173,7 +205,7 @@ def parse_body(html_text):
     text = re.sub(r"<[^>]+>", "|", text)
     text = re.sub(r"\|+", "|", text)
     res = {}
-    for m in re.finditer(r"(中证800|沪深300|中证500)[^|]{0,20}?名单", text):
+    for m in re.finditer(r"(中证800|沪深300|中证500|中证1000)[^|]{0,20}?名单", text):
         code = NAME2CODE[m.group(1)]
         seg = text[m.start(): m.start() + 15000]
         got = {}
@@ -418,7 +450,11 @@ ANCHOR_DATE = date(2026, 7, 14)
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--no-write", action="store_true")
+    ap.add_argument("--indices", default=",".join(DEFAULT_INDICES),
+                    help="逗号分隔的指数代码（缺省全部；如 --indices 000852）")
     args = ap.parse_args()
+    want = tuple(x.strip() for x in args.indices.split(",") if x.strip())
+    print(f"待重建指数: {want}")
 
     events = collect_events()
     print(f"事件行: {len(events)}"
@@ -433,11 +469,18 @@ def main():
     events["ts_code"] = events.code.map(lambda c: infer_ts(c, mapping))
 
     chains, anchor_dates = {}, {}
+    # 300/500/906 三个链是 800 合成与 oracle 门的基础，**无论 --indices 都要建**（成本 0.1s/个）
     for idx in ("000300", "000905", "000906"):
         codes, adate = load_anchor_official(idx)
         anchor_dates[idx] = adate
         chains[idx] = reconstruct(events, idx, {f"{c}.SZ" for c in codes}, adate)
         print(f"{idx} 链(官方锚点 {adate}): {len(chains[idx])} 段 / {chains[idx].code.nunique()} 只")
+    if "000852" in want or "000852" in DEFAULT_INDICES:
+        codes, adate = load_anchor_official("000852")
+        anchor_dates["000852"] = adate
+        chains["000852"] = reconstruct(events, "000852", {f"{c}.SZ" for c in codes}, adate)
+        print(f"000852 链(官方锚点 {adate}): {len(chains['000852'])} 段 / "
+              f"{chains['000852'].code.nunique()} 只")
 
     iv800 = merge_union(chains["000300"], chains["000905"])
     print(f"800 合成(300∪500): {len(iv800)} 段 / {iv800.code.nunique()} 只")
@@ -464,13 +507,35 @@ def main():
         print("!! 无任何年份达标,拒绝落库 —— 先检查事件覆盖/锚点/口径")
         return
 
+    # 逐指数 floor（2026-09-30 池资产化）：有 oracle 门的三个指数用命中率门；
+    # 无 oracle 的（000852 中证1000）用**事件链起点** —— 链起点之前是反向外推，不背书。
+    floors = {idx: floor for idx in ("000300", "000905", "000906")}
+    for idx in CHAIN_FLOOR_INDICES:
+        floors[idx] = chain_floor
+
+    print("\n=== 成员数守恒审计（抽样日实测 vs 指数固定样本数）===")
+    audit: dict = {}
+    for idx in want:
+        if idx not in chains:
+            continue
+        ok_i, rows_i = size_audit(chains[idx], EXPECT_SIZE[idx])
+        audit[idx] = {"pass": ok_i, "rows": rows_i}
+        detail = "  ".join(f"{d}:{n}{'' if ok else ' ✗'}" for d, n, _e, _dev, ok in rows_i)
+        print(f"  {idx}: {'PASS' if ok_i else 'FAIL'}   {detail}")
+    bad_idx = [i for i, a in audit.items() if not a["pass"]]
+    if bad_idx:
+        print(f"⚠ 审计未过 → **跳过落库**（不改库；先人工核查事件覆盖/锚点）：{bad_idx}")
+
     iv800 = iv800[(iv800.valid_to.isna()) | (iv800.valid_to >= floor)].copy()
     iv800["valid_from"] = iv800.valid_from.map(lambda d: max(d, floor))
     clipped = {}
     for name, iv in (("000300", chains["000300"]), ("000905", chains["000905"]),
-                     ("000906", iv800)):
-        iv = iv[(iv.valid_to.isna()) | (iv.valid_to >= floor)].copy()
-        iv["valid_from"] = iv.valid_from.map(lambda d: max(d, floor))
+                     ("000906", iv800), ("000852", chains.get("000852"))):
+        if iv is None:
+            continue
+        f0 = floors.get(name, floor)
+        iv = iv[(iv.valid_to.isna()) | (iv.valid_to >= f0)].copy()
+        iv["valid_from"] = iv.valid_from.map(lambda d: max(d, f0))
         clipped[name] = iv
 
     if args.no_write:
@@ -486,7 +551,14 @@ def main():
             index_code VARCHAR NOT NULL, ts_code VARCHAR NOT NULL,
             valid_from DATE NOT NULL, valid_to DATE)""")
         con.execute("BEGIN TRANSACTION")
-        for idx in ("000300", "000905", "000906"):
+        written = {}
+        for idx in want:
+            if idx not in clipped:
+                print(f"跳过 {idx}: 未构建该链")
+                continue
+            if idx in bad_idx:
+                print(f"跳过 {idx}: 断言未过（fail-closed）")
+                continue
             iv = clipped[idx]
             con.execute("DELETE FROM index_cons_history WHERE index_code=?", [idx])
             ins = pd.DataFrame({
@@ -496,13 +568,29 @@ def main():
                 "valid_to": iv.valid_to})
             con.register("ins_df", ins)
             con.execute("INSERT INTO index_cons_history SELECT * FROM ins_df")
-            print(f"落库 {idx}: {len(ins)} 段")
+            written[idx] = len(ins)
+            print(f"落库 {idx}: {len(ins)} 段 (floor {floors.get(idx, floor)})")
         con.execute("COMMIT")
+        # 机器可读报告（供池资产台账/审计引用；含锚点日/floor/段数/守恒明细）
+        rep = {
+            "generated_at": date.today().isoformat(),
+            "hit_gate": HIT_GATE, "oracle_floor": str(floor), "chain_floor": str(chain_floor),
+            "indices": {i: {"anchor_date": str(anchor_dates.get(i)), "floor": str(floors.get(i, floor)),
+                            "segments": written.get(i), "codes": (int(clipped[i].code.nunique())
+                                                                  if i in clipped else None),
+                            "audit": [{"date": str(d), "n": int(n), "expect": int(e),
+                                       "dev": int(dv), "ok": bool(o)}
+                                      for d, n, e, dv, o in audit.get(i, {}).get("rows", [])]}
+                        for i in want},
+        }
+        (META / f"区间重建报告_{date.today():%Y%m%d}.json").write_text(
+            json.dumps(rep, ensure_ascii=False, indent=1), encoding="utf-8")
     finally:
         con.close()
     # 数据写方钩子：让 backup auto 判断要不要打快照（锚点变了才打）
     notify_backup()
-    print("完成。pool 规则 SQL 消费 index_cons_history(index_code='000906')。")
+    print("完成。pool 规则 SQL 消费 index_cons_history(index_code=…)："
+          "csi800_mainboard(000906)/csi1000_pit(000852)；新增指数后 strategy pool refresh 对应池。")
 
 
 if __name__ == "__main__":

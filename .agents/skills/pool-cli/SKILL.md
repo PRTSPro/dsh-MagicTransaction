@@ -37,9 +37,11 @@ whenToUse: "当用户说「建股票池/刷新池/查池/池里有哪些票/中�
    机制判定值——手工改 pools.pit 会被下次 refresh 打回);静态池不能 refresh(用 add/rm 调整);
    `import` 同名须 `--replace`;`rm` 缺省保历史(区间关到前一日),`--all` 才整只抹除;
    `drop` 必须显式 `--yes`(级联删成员)。
-6. **解析语义两模式,别混用**:`resolve --at D` 单时点在池;`resolve --from A --to B` 区间重叠
-   并集。**快照导出/回测 universe 走的是区间重叠并集**,池区间不进引擎逐日过滤
-   (逐日可交易性由 bar 存在性+引擎规则决定,详见 池语义与设计.md §4)。
+6. **解析语义三模式,别混用**:`resolve --at D` 单时点在池;`resolve --from A --to B` 区间重叠
+   并集(默认);**逐日成员约束(2026-09-30 起可用)** = 策略 `CONFIG.universe_mode="daily"`
+   + `universe=["pool:<名>"]` —— 数据源期把"当日是否在池"物化为 `bars.in_universe` 列,
+   信号 SQL 一行 `WHERE in_universe` 即得(旧写法:各策略在 fin_sql 里自行 join 区间表,已退役)。
+   并集仍决定**物化哪些代码**,daily 只多一列、不改并集语义(详见 池语义与设计.md §4)。
 
 ## 1. 命令速查(逐命令参数/envelope 字段/失败处置见 references\命令手册.md)
 
@@ -81,7 +83,7 @@ python -m strategy snapshot --pool pool:mypool --start 20220101 --end 20260828 -
 > 形态:`F:\A-data\ducklake_pools\`(2026-09-29 由 `pools.duckdb` 迁入 DuckLake:catalog.db + data\*.parquet;
 > 旧单体库已于 2026-09-29 删除,`ADATA_DB_MODE=legacy` 回落)。小表数据多内联在 catalog.db 里,别去扫 parquet 核对。
 
-34 个池 = **5 个规则池** + **29 个静态迁移池**。
+35 个池 = **6 个规则池** + **29 个静态迁移池**（2026-09-30 增 ⑥ `csi1000_pit`）。
 规则池:① `all_listed` 在市底池 5,841 只含退市、② `mainboard` 主板 3,425 只(区间继承
 all_listed→业务库 stock_universe 的 list/delist)、③ **`csi800_mainboard` 2026-09-26 起真时点**
 (csindex 调样公告链免费重建,区间表 `index_cons_history`,官方锚点 cons.xls,覆盖起点
@@ -89,7 +91,12 @@ floor=2022-01-01,2022~2026 命中率均 ≥0.996,回测主区间全覆盖;早于
 见 已知问题与陷阱.md §1)、④ `np_growth2_mainboard` 预增池 v1(连续两期双增;侧表
 `np_growth2_intervals`,4,234 条,floor 2022-01)、⑤ `np_growth2v2_mainboard` 预增池 v2
 (两段式预告前置;侧表 `np_growth2v2_intervals`,4,264 条,floor 2022-01;十年 +227.4%/夏普 0.60;
-两池并存,存档 `元数据\预增池_*_20260926\`)。
+两池并存,存档 `元数据\预增池_*_20260926\`)、⑥ **`csi1000_pit` 2026-09-30 新增真时点**
+(csindex 调样公告链重建,区间表 `index_cons_history` index_code='000852',官方锚点 cons.xls
+2026-09-29/1000 只,2022-06-10~2026-06-12 共 20 次调整出入成对、单时点成员数恒 1000,
+floor=2022-06-11;重建脚本 `工作区\MACD中证1000回测_20260930\01_建中证1000成分区间.py`,
+年度调样后重跑 + `pool refresh csi1000_pit`;⚠️ 000852 无 tushare `index_weight_monthly` oracle,
+时点校验靠官方锚点+成员数守恒,弱于 csi800_mainboard 的逐年命中率门)。
 静态迁移池 29 个(CHESHI provenance:csi*_real/csi300_manual/liquid_top500~2000/fyp_* 16 个/
 research_250·800/market_all/live_800/etf_rotation_21,asof 2026-07-13~09-24 无时点)。
 
@@ -102,6 +109,12 @@ research_250·800/market_all/live_800/etf_rotation_21,asof 2026-07-13~09-24 无�
 → `中证成分区间重建.py`(校准报告含逐年命中率)→ `strategy pool refresh csi800_mainboard`;
 预增池在财报季(4/8/10 月披露后)按 `元数据\预增池_*_20260926\README_启用与刷新.md` 重跑存档脚本
 → `pool refresh`。带区间的池一律**侧表模式**,别用 import/read_csv(见 已知问题与陷阱.md §8)。
+
+> **池资产体检 / 台账（2026-09-30 新增）**：`python scripts\v2\质检\池库体检.py`
+> （人读表格）/ `--json`（envelope schema=1）/ `--out <md>`（写台账）—— 输出：池清单
+> （含 pit 时点对拍：两个时点成员集是否变化）、`index_cons_history` 区间审计（重叠段 /
+> 抽样日成员数守恒）、静态池警示。台账正本 `references\池资产台账.md`（体检输出，可随时重生成）。
+> 消费侧一行引用：`CONFIG.universe=["pool:csi1000_pit"] + CONFIG.universe_mode="daily"`。
 
 ## 4. 何时读哪个 reference
 

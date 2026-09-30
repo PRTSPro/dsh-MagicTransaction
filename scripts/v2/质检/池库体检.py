@@ -1,0 +1,183 @@
+# -*- coding: utf-8 -*-
+"""池库体检 —— 池资产台账 + pit 真伪 + 区间守恒审计（人机双接口）
+
+用途：给股票池子系统一个固定体检口。回答四件事：
+  ① 有哪些池、什么性质（kind/pit/asof/规模/来源）；
+  ② pit=true 的池是不是真时点（成员集是否随日期变化——恒定即高度可疑）；
+  ③ index_cons_history 各指数区间是否自洽（重叠 / 抽样日成员数守恒）；
+  ④ 下游该怎么消费（pool: + universe_mode=daily 一行引用；静态池需知情）。
+
+用法：
+    python 池库体检.py                 # 人读表格（非 tty / NO_COLOR 同样纯文本）
+    python 池库体检.py --json          # 机器接口（envelope schema=1）
+    python 池库体检.py --out 台账.md    # 另写 Markdown 台账
+
+退出码：0 全过（可含静态池提示）/ 1 有硬断言未过 / 2 bad_args / 3 error
+"""
+from __future__ import annotations
+
+# ── stdout/stderr 编码兜底（项目惯例：Windows 管道下按 locale cp936 编码，
+#    打印 ✓/✗/❌ 会 UnicodeEncodeError 且 --json envelope 丢失；统一转 UTF-8）──
+import sys as _sys_enc
+for _stream in (_sys_enc.stdout, _sys_enc.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+import argparse
+import json
+import sys
+from datetime import date
+
+import duckdb
+
+sys.path.insert(0, r"F:\A-data\scripts\v2")
+from lakedb import lake_attach          # noqa: E402
+
+EXPECT_INDEX_SIZE = {"000300": 300, "000905": 500, "000906": 800, "000852": 1000}
+SAMPLE_DATES = ("2024-01-02", "2025-01-02", "2026-07-14")
+# pit 真伪对拍的两个时点（相隔足够远，真实时点池成员集必然变化）
+PIT_PROBE = ("2024-01-02", "2026-07-14")
+
+
+def _members_at(con, pool: str, d: str) -> set:
+    rows = con.execute(
+        "SELECT DISTINCT ts_code FROM pool_members WHERE pool = ? "
+        "AND valid_from <= CAST(? AS DATE) "
+        "AND COALESCE(valid_to, DATE '9999-12-31') >= CAST(? AS DATE)",
+        [pool, d, d]).fetchall()
+    return {r[0] for r in rows}
+
+
+def _members_at_index(con, index_code: str, d: str) -> set:
+    rows = con.execute(
+        "SELECT DISTINCT ts_code FROM index_cons_history WHERE index_code = ? "
+        "AND valid_from <= CAST(? AS DATE) "
+        "AND COALESCE(valid_to, DATE '9999-12-31') >= CAST(? AS DATE)",
+        [index_code, d, d]).fetchall()
+    return {r[0] for r in rows}
+
+
+def audit() -> dict:
+    con = duckdb.connect()
+    lake_attach(con, "pools", ro=True, use=True)
+    try:
+        pools = con.execute(
+            "SELECT name, kind, pit, asof_date, description, source FROM pools "
+            "ORDER BY kind DESC, name").fetchall()
+        out_pools, errors, warnings = [], [], []
+        for name, kind, pit, asof, desc, src in pools:
+            n_seg, n_code, d0, d1 = con.execute(
+                "SELECT count(*), count(DISTINCT ts_code), min(valid_from), "
+                "max(COALESCE(valid_to, DATE '9999-12-31')) FROM pool_members "
+                "WHERE pool = ?", [name]).fetchone()
+            item = {"name": name, "kind": kind, "pit": bool(pit),
+                    "asof": str(asof) if asof else None,
+                    "segments": int(n_seg), "codes": int(n_code),
+                    "span": [str(d0), str(d1)], "source": src, "description": desc}
+            if pit:
+                a = _members_at(con, name, PIT_PROBE[0])
+                b = _members_at(con, name, PIT_PROBE[1])
+                item["pit_probe"] = {"d0": PIT_PROBE[0], "n0": len(a),
+                                    "d1": PIT_PROBE[1], "n1": len(b),
+                                    "same": a == b,
+                                    "jaccard": round(len(a & b) / max(len(a | b), 1), 4)}
+                if a == b:
+                    errors.append(f"{name}: pit=true 但 {PIT_PROBE[0]} 与 {PIT_PROBE[1]} "
+                                  "成员集完全相同（真时点池应随时点变化；疑静态伪装）")
+            else:
+                warnings.append(f"{name}: 静态池（pit=false, asof={item['asof']}）——"
+                                "成分前视，知情使用；要时点正确请用 pit=true 池 + universe_mode=daily")
+            out_pools.append(item)
+
+        idx_rows = []
+        for (idx,) in con.execute(
+                "SELECT DISTINCT index_code FROM index_cons_history ORDER BY 1").fetchall():
+            seg, ncode, overlap = con.execute("""
+                WITH x AS (SELECT ts_code, valid_from, valid_to,
+                                  lead(valid_from) OVER (PARTITION BY ts_code ORDER BY valid_from) nxt
+                           FROM index_cons_history WHERE index_code = ?)
+                SELECT (SELECT count(*) FROM index_cons_history WHERE index_code = ?),
+                       (SELECT count(DISTINCT ts_code) FROM index_cons_history WHERE index_code = ?),
+                       (SELECT count(*) FROM x WHERE nxt IS NOT NULL
+                         AND (valid_to IS NULL OR nxt <= valid_to))
+            """, [idx, idx, idx]).fetchone()
+            samples = []
+            for ds in SAMPLE_DATES:
+                n = len(_members_at_index(con, idx, ds))
+                exp = EXPECT_INDEX_SIZE.get(idx)
+                ok = (exp is None) or abs(n - exp) <= max(2, 0.005 * exp)
+                samples.append({"date": ds, "n": n, "expect": exp, "ok": bool(ok)})
+                if not ok:
+                    errors.append(f"index {idx}: {ds} 成员数 {n} != 期望 {exp}（抽样守恒未过）")
+            if overlap:
+                errors.append(f"index {idx}: 存在 {overlap} 段区间重叠（同一票同期重复在池）")
+            idx_rows.append({"index_code": idx, "segments": int(seg), "codes": int(ncode),
+                             "overlap": int(overlap), "samples": samples})
+        return {"pools": out_pools, "indices": idx_rows,
+                "errors": errors, "warnings": warnings,
+                "checked_at": date.today().isoformat()}
+    finally:
+        con.close()
+
+
+def render_md(data: dict) -> str:
+    L = ["# 股票池资产台账（池库体检输出）", "",
+         f"> 生成 {data['checked_at']}；源：scripts/v2/质检/池库体检.py（人机双接口，可重复运行）", "",
+         "## 池清单", "",
+         "| 池 | 类型 | pit | asof | 区间段 | 只数 | 时点对拍(2024→2026) | 下游用法 |",
+         "|:--|:--|:--|:--|--:|--:|:--|:--|"]
+    for p in data["pools"]:
+        probe = "—"
+        if p["pit"]:
+            pr = p["pit_probe"]
+            probe = f"{pr['n0']}→{pr['n1']}" + ("" if not pr["same"] else " ⚠不变")
+        use = ('universe=["pool:%s"] + universe_mode="daily"' % p["name"]) if p["pit"] else \
+              "静态（无时点）：知情使用，勿用于时点严格回测"
+        L.append(f"| {p['name']} | {p['kind']} | {'✓' if p['pit'] else '✗'} | "
+                 f"{p['asof'] or '—'} | {p['segments']} | {p['codes']} | {probe} | {use} |")
+    L += ["", "## index_cons_history 区间审计", "",
+          "| 指数 | 段数 | 只数 | 重叠段 | " + " | ".join(SAMPLE_DATES) + " |",
+          "|:--|--:|--:|--:|" + "--:|" * len(SAMPLE_DATES)]
+    for r in data["indices"]:
+        cells = " | ".join(f"{s['n']}" + ("" if s["ok"] else " ✗") for s in r["samples"])
+        L.append(f"| {r['index_code']} | {r['segments']} | {r['codes']} | {r['overlap']} | {cells} |")
+    L += ["", "## 结论", ""]
+    L += [f"- 硬断言未过：{len(data['errors'])} 项"] + [f"  - ❌ {e}" for e in data["errors"]]
+    L += [f"- 提示：{len(data['warnings'])} 项"] + [f"  - ⚠️ {w}" for w in data["warnings"]]
+    return "\n".join(L) + "\n"
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="池库体检（台账 + pit 真伪 + 区间守恒）")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--out", help="另写 Markdown 台账到该路径")
+    try:
+        args = ap.parse_args()
+    except SystemExit:
+        return 2
+    try:
+        data = audit()
+    except Exception as e:                                          # noqa: BLE001
+        print(json.dumps({"schema": 1, "ok": False, "command": "池库体检",
+                          "error": {"code": "error",
+                                    "message": f"{type(e).__name__}: {e}"}},
+                         ensure_ascii=False))
+        return 3
+    md = render_md(data)
+    if args.out:
+        from pathlib import Path
+        Path(args.out).write_text(md, encoding="utf-8")
+    if args.json:
+        print(json.dumps({"schema": 1, "ok": not data["errors"], "command": "池库体检",
+                          "data": data}, ensure_ascii=False, indent=1))
+    else:
+        print(md)
+        if args.out:
+            print(f"（台账已写入 {args.out}）")
+    return 1 if data["errors"] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
