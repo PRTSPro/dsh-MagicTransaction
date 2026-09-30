@@ -21,6 +21,9 @@ SCHEMA = 1
 USAGE = r"""\
 strategy —— A-data 策略层 CLI（阶段 5：研发循环）
 
+⚠ 运行位置：须在 F:\A-data\apps 目录下执行（或设 PYTHONPATH=F:\A-data\apps），
+   否则报 "No module named strategy"（2026-09-30 CLI 审计 P2-4 登记）。
+
 用法：
   python -m strategy loop init    --work <dir> --name <n> [--baseline-id ID] [--json]
   python -m strategy loop status  --work <dir> [--json]
@@ -50,7 +53,7 @@ step backtest 自动管线（payload 带 strategy/bars 时）：
                               [--ind-out ind.parquet --fin-sql f.sql]
                               [--limit N] [--manifest m.json] [--json]
   fin-sql 占位符：{codes} / {start} / {end} / {bars}（显式 replace，SQL 内 {} 不受影响）；
-  运行时 ATTACH financial.duckdb AS fin2；内置配方见 apps\strategy\fin_sql\
+  运行时挂财务库 AS fin2（ducklake_fin，2026-09-29 迁 lake）；内置配方见 apps\strategy\fin_sql\
 
 研究统计（2026-09-26 固化；代码算数，Agent 解读）：
   python -m strategy study events --bars base.parquet --ind ind.parquet
@@ -61,6 +64,12 @@ step backtest 自动管线（payload 带 strategy/bars 时）：
       --diff-q 0.1 = 事件日 diff ≤ 该股近250日 10% 分位才入选（0=关闭）
   python -m strategy study trades --run <run目录> [--bars base.parquet] [--out x.csv] [--json]
       run 产物 trades.json → FIFO 买卖对（持有时间/盈亏清单/胜率）
+
+验收 oracle（收益率路径；2026-09-30 CLI 审计 P2-7 补 CLI——此前只能 import）：
+  python -m strategy returns --bars base.parquet --weights w.parquet
+                             [--price-col close] [--initial 1.0] [--out nav.csv] [--json]
+      weights parquet 需含 time/ts_code/weight（同日同票一行）；t 日权重赚 t+1 日收益（无前视）。
+      无约束场景下净值应与 strategy.exe backtest 一致 —— 这是「两侧互验」的基准。
 """
 
 
@@ -156,6 +165,18 @@ def _print_human(cmd: str, data: dict[str, Any]) -> None:
                   f"列 {','.join(ind.get('columns') or [])}")
         print(f"区间 {data.get('period')}  耗时 {data.get('seconds')}s  "
               f"manifest {data.get('manifest')}")
+    elif cmd == "returns":
+        m = data.get("metrics") or {}
+        ann = m.get("annual_return", m.get("annualized"))
+        sh = m.get("sharpe")
+        print(f"收益率路径 {data.get('start')}~{data.get('end')}  {m.get('days')} 个交易日"
+              f"（初始净值 {data.get('initial')}）")
+        print(f"  期末净值 {data.get('nav_final')}  总收益 {(m.get('total_return') or 0) * 100:+.2f}%  "
+              f"年化 {(ann or 0) * 100:+.2f}%  "
+              f"夏普 {'—' if sh is None else f'{sh:.2f}'}  "
+              f"回撤 {-(m.get('max_drawdown') or 0) * 100:.2f}%")
+        if data.get("out_csv"):
+            print(f"  明细 {data['out_csv']}")
     elif cmd == "runs list":
         rows = data.get("runs") or []
         print(f"产物区 {data.get('root')}"
@@ -215,6 +236,8 @@ def main(argv: list[str] | None = None) -> int:
             return _study(argv[1:], cmd, as_json)
         if argv and argv[0] == "snapshot":
             return _snapshot(argv[1:], cmd, as_json)
+        if argv and argv[0] == "returns":
+            return _returns(argv[1:], cmd, as_json)
         raise BadArgs(f"未知命令 {argv[0]}（python -m strategy --help）")
     except BadArgs as e:
         return _err(cmd or "strategy", e.code, e.message, as_json, 2)
@@ -222,6 +245,55 @@ def main(argv: list[str] | None = None) -> int:
         return _err(cmd or "strategy", e.code, e.message, as_json, 1)
     except Exception as e:  # noqa: BLE001 —— 兜底对齐退出码 3
         return _err(cmd or "strategy", "error", f"{type(e).__name__}: {e}", as_json, 3)
+
+
+def _returns(args: list[str], cmd: str, as_json: bool) -> int:
+    """returns 子命令：验收 oracle（收益率路径净值）—— 2026-09-30 CLI 审计 P2-7 补 CLI。"""
+    opts = {"--bars": "", "--weights": "", "--price-col": "close", "--out": ""}
+    initial = 1.0
+    i = 0
+    while i < len(args):
+        k = args[i]
+        if k in opts:
+            opts[k] = _get(args, k, i)
+            i += 2
+        elif k == "--initial":
+            initial = float(_get(args, "--initial", i))
+            i += 2
+        elif k.startswith("-"):
+            raise BadArgs(f"未知参数 {k}")
+        else:
+            raise BadArgs(f"多余的位置参数 {k!r}")
+    missing = [k for k in ("--bars", "--weights") if not opts[k]]
+    if missing:
+        raise BadArgs("returns 缺少 " + "、".join(missing))
+    from .returns_oracle import metrics, nav_from_weights
+
+    rows = nav_from_weights(opts["--bars"], opts["--weights"],
+                            price_col=opts["--price-col"], initial=initial)
+    if not rows:
+        return _err(cmd, "no_data",
+                    "收益率路径为空（检查 bars/weights 的 time·ts_code 是否对得上）", as_json, 1)
+    m = metrics(rows)
+    out_csv = opts["--out"]
+    if out_csv:
+        import csv
+        os.makedirs(os.path.dirname(out_csv) or ".", exist_ok=True)
+        tmp = out_csv + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["time", "ret", "nav"])
+            w.writerows(rows)
+        os.replace(tmp, out_csv)
+    data = {
+        "bars": opts["--bars"], "weights": opts["--weights"],
+        "price_col": opts["--price-col"], "initial": initial,
+        "rows": len(rows), "start": rows[0][0], "end": rows[-1][0],
+        "nav_final": round(rows[-1][2], 6), "metrics": m,
+        "out_csv": out_csv or None,
+    }
+    _ok(cmd, data, as_json)
+    return 0
 
 
 def _snapshot(args: list[str], cmd: str, as_json: bool) -> int:

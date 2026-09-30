@@ -9,7 +9,7 @@ r"""快照导出（strategy snapshot）—— 回测数据定格的统一入口�
       + close_raw（真实价 = 后复权 ÷ 当日因子，市值/PE 等绝对值口径的原料）
       + d8（8 位日期串，与 tushare 公告日同构 —— 字节序安全的事件对齐键）
   衍生层（ind）= 口径常变的派生列，与基础层分离（改口径只重写小文件）：
-      由 --fin-sql 插件定义（任意 SELECT），运行时 ATTACH financial.duckdb AS fin2
+      由 --fin-sql 插件定义（任意 SELECT），运行时挂财务库 AS fin2（ducklake_fin，2026-09-29 迁 lake）
 
 fin-sql 占位符（显式 replace，不用 str.format —— SQL 中的 {} 不受影响）：
       {codes} → '600519.SH','000001.SZ',…   {start}/{end} → 8 位日期
@@ -35,9 +35,13 @@ from typing import Any
 
 import duckdb
 
+from . import dblink
 from .errors import BadArgs
 
-FIN_DUCKDB = r"F:\A-data\financial.duckdb"
+# 财务库：2026-09-29 由单体 financial.duckdb 迁入 DuckLake（ducklake_fin）。
+# 2026-09-30 CLI 审计 P1-2：原先直连已删除的 financial.duckdb → rc=3
+# "Cannot open database ... database does not exist"；改走统一挂载层 dblink.attach_fin
+# （内含 lake/legacy 形态回落，与策略层其余消费口径一致）。
 
 
 def _connect_biz():
@@ -168,7 +172,7 @@ def run_snapshot(*, spec: list[str], start: str, end: str, out: str,
         base_rows = _export_base(biz, codes, start, end, out)
         ind_info: dict[str, Any] | None = None
         if fin_sql:
-            biz.execute(f"ATTACH '{FIN_DUCKDB}' AS fin2 (READ_ONLY)")
+            dblink.attach_fin(biz)
             ind_info = _export_ind(biz, fin_sql, out, codes, start, end,
                                    os.fspath(ind_out))  # type: ignore[arg-type]
     finally:
