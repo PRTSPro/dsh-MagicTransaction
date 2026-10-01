@@ -84,9 +84,11 @@ strategy.exe pool resolve mypool --from 20220101 --to 20260828
 
 ## 3. ducklake_pools 现状（结论 + 路由）
 
-> **39 个池 = 10 个规则池（全 pit=true）+ 29 个静态迁移池（pit=false，无时点）**；库形态 `F:\A-data\ducklake_pools\`
+> **40 个池 = 11 个规则池（全 pit=true）+ 29 个静态迁移池（pit=false，无时点）**；库形态 `F:\A-data\ducklake_pools\`
 > （lake：catalog.db + data\*.parquet；**小表数据多内联在 catalog**，别扫 parquet 核对）。
 > 逐池清单（口径/规模/floor/归档脚本）、口径注意、刷新节奏、体检与台账 → **references\池清单与刷新节奏.md**。
+> 2026-10-01 新增 **`b2_lowvol_800`**（B2 专用：中证800真时点 ∩ 上月末60日波动率∈(1.2%,3%)，月度调仓；
+> 规则 SQL 正本 `工作区\B2专用池_20260930\b2_lowvol_800.rule.sql`，池库内亦存 `rule_sql`）。
 
 三条最常踩的：
 

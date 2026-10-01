@@ -73,11 +73,14 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4309 交易日，202
 > 分钟 `bars_intraday="lake[:5min|:15min|:30min]"`（缺省 5min，2009-01-05 起）。
 配套**股票池库** `ducklake_pools\`（2026-09-24 新增，2026-09-29 迁 lake：区间制成员 + pit 语义，
 `strategy pool` CLI 12 子命令，`--db` 默认即该目录；策略 `CONFIG.universe=["pool:<名>"]` 一行引用；
-在役 39 池——真时点规则池 all_listed/mainboard/csi800_mainboard +
+在役 40 池——真时点规则池 all_listed/mainboard/csi800_mainboard +
 **中证宽基族 csi300_pit/csi500_pit/csi800_pit/csi1000_pit/csi_a500_pit**
 （2026-09-30 池资产化：csindex 调样公告链重建 + 官方 cons.xls 锚点 + 成员数守恒断言；
 000852 floor 2022-06-11、000510 floor 2024-12-14）+ 预增池
-np_growth2_mainboard·np_growth2v2_mainboard，另有 29 个 CHESHI 静态迁移池
+np_growth2_mainboard·np_growth2v2_mainboard + **B2 专用池 b2_lowvol_800**
+（2026-10-01：中证800真时点 ∩ 上月末60日波动率∈(1.2%,3%)，月度调仓；B2 超跌反弹在高波动票上
+被 ATR 止损反复打出——真实引擎同窗 +63.1% vs 真时点800池 +49.1%、回撤 8.3% vs 13.9%；
+规则 SQL/研究/对拍见 `工作区\B2专用池_20260930\`），另有 29 个 CHESHI 静态迁移池
 （无时点、成分前视知情使用）；池语义与陷阱见 pool-cli 技能；**逐日成分约束 2026-09-30 起可选**
 （策略 `CONFIG.universe_mode="daily"` → 数据源期物化 `bars.in_universe` 列，信号一行过滤；
 并集仍决定物化代码集），池资产体检 `scripts\v2\质检\池库体检.py`（台账 `pool-cli\references\池资产台账.md`））；**新增池**走 `scripts\v2\质检\新池脚手架.py`（模板 SQL/CSV + 五步判据 + 收尾清单，缺省只出计划不写库）与 pool-cli 技能 `references\新增池指南.md`；引擎侧 `pool create --check`＝登记前编译/列契约校验（不过不登记）、`resolve --strict`＝规则池未物化判 rejected（默认只 warning，`list` 带 `empty` 标记）。
