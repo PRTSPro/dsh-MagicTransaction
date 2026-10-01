@@ -97,7 +97,7 @@
 
 | 要求 | 现状(2026-10-01 复测) |
 |:--|:--|
-| `-h/--help` 可发现(rc=0) | **36 个 Python 脚本中 34 个 rc=0**（2026-10-01 实测）;⚠ **例外 2 例**:`质检\池库体检.py`/`质检\新池脚手架.py` 能打印用法但 **rc=2** —— `except SystemExit: return 2` 把 argparse 的 `--help` 退出 0 一起吞了（**待修**）;md_tools 支持子命令级(`build-biz --help`);`strategy pool <子命令> --help`;`sim_train --help` 与 `<命令> --help` |
+| `-h/--help` 可发现(rc=0) | **36/36 Python 脚本**（2026-10-01 复测）;原 2 例例外（`质检\池库体检.py`/`质检\新池脚手架.py` 能打用法但 rc=2 —— `except SystemExit: return 2` 把 argparse 的 `--help` 退出 0 一起吞了）**已修**（按 `e.code` 区分 --help 与真用法错误）;md_tools 支持子命令级(`build-biz --help`);`strategy pool <子命令> --help`;`sim_train --help` 与 `<命令> --help` |
 | 未知参数 fail fast(rc=2) | **36/36 Python 脚本**(审计 33 个 + 新增 3 个实测 `--bogus-flag`→rc=2);md_tools / sim_train / strategy backtest 原生达标;`strategy pool` 子命令已补旗标白名单(此前**静默忽略**) |
 | 取值旗标缺值 → `bad_args` | `_cli.guard` 统一拦截(此前 `sys.argv.index(x)+1` 会 IndexError → 内部错误 3) |
 | envelope `message` 不带分类前缀 | md_tools 已对齐(此前 `build-ind/query-ind` 的 message 带 `bad_args: `) |
