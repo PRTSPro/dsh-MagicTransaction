@@ -34,13 +34,10 @@ import duckdb
 from . import dblink
 from .errors import BadArgs
 
-# 2026-09-29 回测冻结库消费切 lake：默认连 ducklake_bt(别名 kline；DuckLake 原生 MVCC，
-# 读者与任何写入方互不阻塞——冻结库本就独立静态)。STRATEGY_KLINE_DB 覆盖形态
-# (运行时解析,见 dblink.bt_spec/attach_bt):
-#   F:\A-data\backtest_kline.duckdb 等 *.duckdb → 旧单体库只读连接(回滚/对拍;旧库保留勿删);
-#   目录 → 该 DuckLake 目录;未设 → 权威 lake(ADATA_DB_MODE=legacy 回落旧单体库)。
-# 本常量 = import 时的"有效默认目标"（自省/兼容引用用）；真正解析以 dblink.bt_spec() 为准
-# （每次调用读环境变量，进程内后设也生效）。
+# 2026-10-01 全项目 review 清理：回测冻结库 ducklake_bt 已于 2026-09-29 退役删除，
+# `dblink.bt_spec/attach_bt` 两个函数**已不存在**（原注释为悬空引用，勿再照它去找函数）。
+# 现状：`bars="kline"` / `bars_intraday="kline:*"` 一律 fail fast（bad_args，文案指向
+# `bars="lake"`）；回测数据源只有 `bars="lake"` 双视图。
 INDICATORS_DB = os.environ.get("STRATEGY_IND_DB") or None
 
 # ---- lake 直连源（2026-09-28 直连改造：快照退役，bars/ind 现场从大库装配） ----

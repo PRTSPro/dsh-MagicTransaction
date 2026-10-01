@@ -254,7 +254,9 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         size_extra += ["--capital", str(float(pl["capital"]))]
     if pl.get("sell_fill"):                  # 分侧成交时点（对齐 CHESHI：买 T+1 开盘 / 卖触发日收盘）
         size_extra += ["--sell-fill", str(pl["sell_fill"])]
-    _mp = int((strat.params or {}).get("max_positions") or pl.get("max_positions") or 0)
+    # 优先级：pl 覆盖 > 策略 CONFIG.params（2026-10-01 全项目 review 修复）—— 原顺序反了，
+    # 使文档承诺的「pl["max_positions"] 覆盖」在策略已声明该参数时**静默失效**。
+    _mp = int(pl.get("max_positions") or (strat.params or {}).get("max_positions") or 0)
     if _mp:                                  # 单/两遍路径都必须带上（2026-09-25 修复：单遍漏传
         size_extra += ["--max-positions", str(_mp)]   #   致仓位上限静默失效，重放同决策集结果不一致）
 
@@ -336,8 +338,9 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     if t_ty is None:
         t_ty = bars_time_type(bars)
 
-    max_pos = int((strat.params or {}).get("max_positions")
-                  or pl.get("max_positions") or 0)
+    # 同单遍路径：pl 覆盖优先于 CONFIG.params（2026-10-01 review 修复）
+    max_pos = int(pl.get("max_positions")
+                  or (strat.params or {}).get("max_positions") or 0)
     # 收敛默认 3 轮（契约 §4 修订）：试跑无出场 → manage 首轮决策基于"未出场"状态，
     # 需至少两轮才到不动点（相邻两轮决策集一致 + manage_rejects=0）
     converge = max(1, int(pl.get("converge", 4)))

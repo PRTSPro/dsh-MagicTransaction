@@ -535,9 +535,15 @@ def write_decisions(df: pd.DataFrame, bars_path: str | os.PathLike,
     try:
         con.register("dec", d)
         p = os.fspath(out).replace("'", "''")
+        # prio 透传（2026-10-01 review 修复）：见 merge 内注释 —— 原先只 COPY 6 列，
+        # 使 manage 路径声明的同刻排序键在落盘时再次被丢弃。
+        sel = "ts_code, CAST(time AS {}) AS time, action, qty, frac, note".format(t_ty)
+        if "prio" in d.columns:
+            d["prio"] = pd.to_numeric(d["prio"], errors="coerce").astype("Float64")
+            sel += ", prio"
         con.execute(
-            f"COPY (SELECT ts_code, CAST(time AS {t_ty}) AS time, action, qty, frac, note "
-            f"FROM dec ORDER BY time, action, ts_code) TO '{p}' (FORMAT PARQUET)")
+            f"COPY (SELECT {sel} FROM dec ORDER BY time, action, ts_code) "
+            f"TO '{p}' (FORMAT PARQUET)")
     finally:
         con.close()
     return os.fspath(out)
@@ -606,7 +612,15 @@ def merge(entries: pd.DataFrame, mgr: ManageResult,
                     "（信号 SQL 输出 qty 列；缺省 size-fraction 口径无法缩放）")
             df.loc[mask, "qty"] = (df.loc[mask, "qty"].astype("float64") * s["factor"]).astype("Int64")
 
-    parts = [df[["ts_code", "time", "action", "qty", "frac", "note"]]]
+    # prio 透传（2026-10-01 全项目 review 修复）：prio 是策略在信号 SQL 里声明的**同刻排序键**，
+    # 引擎按它升序决定同刻多买的成交次序（input.rs / engine.rs）；但 merge 与 write_decisions
+    # 原先只输出 6 列 → **manage 路径的 prio 静默失效**（同刻多买退化回代码序，槽位有限时
+    # 成交对象不同、结果静默变化；真实产物对照：单遍 macd_csi1000 的 decisions_final 含 prio，
+    # 两遍 b2_lowvol 只有 6 列）。manage 自身决策不带 prio → 置 NA 由引擎按缺省处理。
+    _cols = ["ts_code", "time", "action", "qty", "frac", "note"]
+    if "prio" in df.columns:
+        _cols.append("prio")
+    parts = [df[_cols]]
     if not mgr.decisions.empty:
         mg = mgr.decisions.copy()
         for col in ("qty", "frac", "note"):
@@ -615,11 +629,13 @@ def merge(entries: pd.DataFrame, mgr: ManageResult,
         mg["time"] = mg["time"].map(_to_td)
         mg["qty"] = mg["qty"].astype("Int64")
         mg["frac"] = mg["frac"].astype("Float64")
-        parts.append(mg[["ts_code", "time", "action", "qty", "frac", "note"]])
+        if "prio" in df.columns:
+            mg["prio"] = pd.NA
+        parts.append(mg[_cols])
     out = pd.concat(parts, ignore_index=True)
     out["_rank"] = out["action"].map(_side_rank)
     out = (out.sort_values(["time", "_rank", "ts_code"], kind="stable")
               .drop(columns="_rank")
               .drop_duplicates(subset=["time", "ts_code", "action"], keep="first")
               .reset_index(drop=True))
-    return out[["ts_code", "time", "action", "qty", "frac", "note"]]
+    return out[_cols]

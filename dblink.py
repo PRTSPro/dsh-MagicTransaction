@@ -10,8 +10,9 @@ r"""数据库挂载正本 —— 直连消费模式的统一连接层（2026-09-
 - index_attach_sql()  同上，但返回可拼进多语句 SQL 串的 ATTACH 语句（study 等批量 SQL 用）
 - attach_ind(con)   指标库 ducklake_ind（只读；2026-09-29 由 indicators.duckdb 迁入，
   旧只读镜像 mirror\indicators.duckdb 随之退役）；形态解析见 ind_spec()
-- attach_bt(con)    回测冻结 K 线库 ducklake_bt（只读，别名 kline；2026-09-29 由
-  backtest_kline.duckdb 迁入，旧库保留作回滚）；形态解析见 bt_spec()
+- ~~attach_bt / bt_spec~~  **已删除**（2026-10-01 全项目 review）：回测冻结 K 线库
+  ducklake_bt 已于 2026-09-29 退役删除，`bars="kline"` 现 fail fast（文案指向 `bars="lake"`）；
+  原 docstring 与 sources.py 仍引用这两个不存在的函数（悬空引用，已一并清理）。
 - fin_point_alias_sql()  会话级别名视图：fin_ttm_ev / fin_share_ev ← fin2 事件表
 - check_point_freshness(con)  事件表水位 vs tsh_* 最新公告日 —— 过期即 fail loudly
   （事件表由 scripts\v2\落地\财务时点事件落地.py 从口径正本重放物化，
@@ -174,11 +175,11 @@ def attach_ind(con, alias: str = "ind", use: bool = False) -> str:
     return alias
 
 
-# ---- 回测冻结 K 线库（ducklake_bt，2026-09-29 由 backtest_kline.duckdb 迁入）----
-# 冻结库独立静态、不参与日更（只读消费，无写入方与之竞争）；迁移后消费侧默认挂权威 lake，
-# 旧单体库 backtest_kline.duckdb 保留作回滚/对拍（勿删）。形态解析与挂载对称 ind：
-#   dict 之外的调用方（sources.py）用 bt_spec()/attach_bt()，别名固定 kline —— 下游 SQL
-#   写的是 `kline.day_qfq` / `kline.<表>`，别名不能变。
+# ---- 回测冻结 K 线库（ducklake_bt，**已于 2026-09-29 退役删除**）----
+# 2026-10-01 全项目 review 清理：`attach_bt`/`bt_spec` 两个函数**已不存在**，原注释仍描述
+# 「dict 之外的调用方用 bt_spec()/attach_bt()」= 悬空引用。冻结库退役后 `bars="kline"` /
+# `bars_intraday="kline:*"` 一律 fail fast（bad_args，文案指向 `bars="lake"`），
+# 故本段只保留注册表常量（供退役检测与错误文案引用），不再有挂载入口。
 _BT = _lakedb().LAKES["bt"]
 BT_CATALOG = str(_BT.catalog).replace("\\", "/")
 BT_DATA = str(_BT.data).replace("\\", "/")

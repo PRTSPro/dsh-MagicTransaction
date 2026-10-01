@@ -319,7 +319,20 @@ def _returns(args: list[str], cmd: str, as_json: bool) -> int:
 
 
 def _snapshot(args: list[str], cmd: str, as_json: bool) -> int:
-    """snapshot 命令组：基础层（行情定格）+ 衍生层（fin-sql 插件）两件套导出。"""
+    """snapshot 命令组：基础层（行情定格）+ 衍生层（fin-sql 插件）两件套导出。
+
+    ⚠️ **已退役（2026-09-28 直连改造）** —— 三处文档（backtest-cli / strategy-dev /
+    已知陷阱）都把它写成"退役机制"，但 CLI 仍作为正常功能暴露，且它造的**前复权**
+    基础层与双视图消费侧（后复权信号 + 原始价撮合）口径不一致；直连 `fin_sql` 配方在
+    它的连接下也必然失败（视图在另一条连接里）。**新回测请直接用 `bars="lake"`**。
+    2026-10-01（全项目 review）保留入口但加显式弃用警告（人读走 stderr，`--json` 走
+    `deprecated` 字段），避免"文档说退役、命令照跑"的认知分裂。
+    """
+    import sys as _sys
+    _dep = ("snapshot 已退役（2026-09-28 直连改造）：回测数据源请直接用 bars=\"lake\" 双视图。"
+            "本命令仅用于复现历史快照产物，其基础层是**前复权**、与双视图口径不一致。")
+    if not as_json:
+        print(f"[deprecated] {_dep}", file=_sys.stderr)
     opts = {"--pool": "", "--start": "", "--end": "", "--out": "",
             "--ind-out": "", "--fin-sql": "", "--manifest": ""}
     limit = 0
@@ -345,6 +358,8 @@ def _snapshot(args: list[str], cmd: str, as_json: bool) -> int:
         start=opts["--start"], end=opts["--end"], out=opts["--out"],
         ind_out=opts["--ind-out"] or None, fin_sql=opts["--fin-sql"] or None,
         limit=limit, manifest_path=opts["--manifest"] or None)
+    if isinstance(data, dict):          # 机器接口同步标注退役（见函数 docstring）
+        data.setdefault("deprecated", _dep)
     _ok(cmd, data, as_json)
     return 0
 
