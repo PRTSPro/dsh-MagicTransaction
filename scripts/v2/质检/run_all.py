@@ -35,6 +35,9 @@ import 缺口归因 as t8
 import t9_口径回归 as t9
 import t10_统计异常 as t10
 
+# --only 的合法模块号（与下方执行表同源；2026-10-01 加入校验，见 main 内注释）
+MODULE_IDS = ["T1", "T2", "T3", "T4", "T5", "T6", "T7", "T8", "T9", "T10"]
+
 
 def main():
     t0 = time.time()
@@ -55,6 +58,14 @@ def main():
                 out("bad_args: --only 缺少模块号(如 --only T5,T6)")
                 return 2
             only = {x.strip().upper() for x in args[i].split(",") if x.strip()}
+            # 2026-10-01（全项目 review 修复）：原先未知模块号（如 --only T99 / 打错成 T1O）
+            # 会让所有模块被 continue 跳过 → 汇总 0 项、返回成功 —— 门禁静默放行，
+            # 与"打错就少跑检查"的后果完全不对称。现 fail fast（bad_args）。
+            unknown = sorted(only - set(MODULE_IDS))
+            if unknown:
+                out(f"bad_args: --only 未知模块号 {','.join(unknown)}"
+                    f"（可选 {'/'.join(MODULE_IDS)}）")
+                return 2
         elif args[i] == "--no-archive":
             no_archive = True
         else:

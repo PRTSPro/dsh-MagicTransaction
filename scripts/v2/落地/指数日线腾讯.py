@@ -347,7 +347,7 @@ def run_backfill(args):
     if n and not args.force:
         con.close()
         log(f"idx_day 已有 {n:,} 行;重建请加 --force(清空 idx_day/import_log 后重拉)")
-        return 2
+        return 1
     if args.force:
         con.execute("DELETE FROM idx_day")
         con.execute("DELETE FROM import_log WHERE freq='day'")
@@ -405,7 +405,7 @@ def run_daily(args):
     if con.execute("SELECT COUNT(*) FROM idx_day").fetchone()[0] == 0 and not args.日期:
         con.close()
         log(f"指数库为空({LAKE_DIR}):先执行 --回补 建库")
-        return 2
+        return 1
     days, last = missing_from_log(con)
     if args.日期:
         for d in args.日期.split(","):
@@ -416,7 +416,7 @@ def run_daily(args):
     if last is None and not args.日期:
         con.close()
         log(f"指数库为空({LAKE_DIR}):先执行 --回补 建库")
-        return 2
+        return 1
     if not days:
         log(f"无缺失交易日 ✓(已至 {last})")
         jemit({"event": "daily", "days": 0, "note": f"已至 {last}"})
@@ -461,7 +461,7 @@ def run_verify(key):
     con.close()
     if not old:
         log(f"{nm}: 库内无数据,先 --回补")
-        return 2
+        return 1
     bars = fetch_day(tx, "1990-01-01", "2030-01-01", 250)
     if not bars:
         log("腾讯拉取为空,无法验证")

@@ -534,7 +534,7 @@ fn cmd_build_biz(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     conn.execute("USE biz", [])?;
     conn.execute("SET threads=6", [])?;
     conn.execute("SET memory_limit='10GB'", [])?;
-    conn.execute("SET temp_directory='D:/_duckdb_tmp'", [])?;
+    conn.execute("SET temp_directory='F:/A-data/_tmp'", [])?;
 
     conn.execute(
         "CREATE TABLE IF NOT EXISTS minute_1_adj (
