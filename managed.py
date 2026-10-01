@@ -129,19 +129,66 @@ class ManageCtx:
         return self._state.trades.copy()
 
     def anchors(self) -> pd.DataFrame:
-        """入场锚点 = 试跑成交的**每一笔买入**（ts_code, time, date, price, qty）。
+        """入场锚点 = 试跑成交的**每一笔买入**（ts_code, time, date, price, qty, raw_price）。
 
         契约 §3 修订：一次试跑买入 = 一个独立持有期（多笔买入不合并为一条持仓）——
         引擎的成交 bar 只由市场规则决定（与槽位/资金无关），因此锚点的日期/价格在终跑里恒等；
         出场规划以锚点为单位，终跑只会执行"真实成交了的那部分锚点"的出场计划。
+
+        **price 口径（2026-10-01 修正）**：与 `code_bars()` 的价格列**同口径**
+        （bars 的 open/high/low/close = **后复权**）。双视图（bars="lake"）下引擎按
+        `raw_*` **原始价** 撮合，而策略侧 `_plan_anchor` 拿 `code_bars().close`（后复权）
+        与锚点价混算 → `(close-entry)/entry` 被放大 ≈ 该票 adj_factor（实锤：002092.SZ
+        entry=5.4105 原始价 vs close=18.9483 后复权 → note 记成「止损 +220.5%」，
+        并连带使部分止盈/硬止损/保本抬损全部失效）。此处按成交日 adj_factor 换算，
+        `raw_price` 保留原始成交价供需要绝对量的场景；bars 无 `adj_factor` 列
+        （旧快照/单尺度）时不换算 —— 行为与改造前逐位一致。
         """
         t = self._anchors_state.trades
         if t.empty or "side" not in t.columns:
-            return pd.DataFrame(columns=["ts_code", "time", "date", "price", "qty"])
+            return pd.DataFrame(columns=["ts_code", "time", "date", "price", "qty", "raw_price"])
         b = t.loc[t["side"] == "buy", ["ts_code", "time", "date", "price", "qty"]].copy()
         b["time"] = b["time"].astype(str)
         b["date"] = b["date"].astype(str)
+        b["raw_price"] = b["price"]
+        adj = self._anchor_adj_factors(b)
+        if adj is not None:
+            b["price"] = b["price"] * adj
         return b.sort_values(["time", "ts_code"]).reset_index(drop=True)
+
+    def _anchor_adj_factors(self, anchors: pd.DataFrame) -> "pd.Series | None":
+        """锚点成交日的复权因子（原始价 → bars 价格列口径）；bars 无该列时返回 None。
+
+        只读锚点涉及标的（≈百行级），跨事件缓存于 `self._cache["anchor_adj"]`。
+        """
+        if "anchor_adj" in self._cache:
+            cached = self._cache["anchor_adj"]
+        else:
+            cached = None
+            if self._bars_path is not None:
+                import duckdb
+                con = duckdb.connect(":memory:")
+                try:
+                    con.execute(
+                        f"CREATE VIEW bars AS SELECT * FROM read_parquet("
+                        f"'{self._bars_path.replace(chr(39), chr(39) * 2)}')")
+                    cols = {r[0] for r in con.execute("DESCRIBE bars").fetchall()}
+                    if "adj_factor" in cols:
+                        cached = con.execute(
+                            "SELECT ts_code, CAST(time AS VARCHAR) AS d, adj_factor FROM bars").df()
+                except duckdb.Error:
+                    cached = None
+                finally:
+                    con.close()
+            self._cache["anchor_adj"] = cached
+        if cached is None:
+            return None
+        key = pd.MultiIndex.from_arrays([anchors["ts_code"], anchors["date"].str[:10]])
+        m = cached.assign(d=cached["d"].str[:10]).drop_duplicates(["ts_code", "d"])
+        m = m.set_index(pd.MultiIndex.from_arrays([m["ts_code"], m["d"]]))["adj_factor"]
+        out = m.reindex(key).to_numpy(dtype=float)
+        # 找不到因子（停牌/不在物化集）→ 视为 1.0（不换算，宁可保守也不引入错尺度）
+        return pd.Series(out, index=anchors.index).fillna(1.0)
 
     # ---------- bars 快照字段（含指标列，惰性 + 跨事件缓存） ----------
 
