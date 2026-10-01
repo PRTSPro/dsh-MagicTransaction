@@ -395,6 +395,8 @@ fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             // 权益 mark 沿用往日收盘的 (标的×日) 次数（>0 = 持仓期内有标的当日无 bar，
             // 如停牌；权益按 mark-to-last 估值）。2026-10-01 新增，让该降级可见。
             "equity_carry_days": s.equity_carry_days as u64,
+            // 权益横轴并入的越界成交日数（>0 = 有成交落在日线快照之外，原会静默漏账）
+            "equity_days_extended": s.equity_days_extended as u64,
         },
         "corporate_actions": ca_json,
         "state": state_json,

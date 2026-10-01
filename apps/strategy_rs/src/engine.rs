@@ -116,6 +116,9 @@ pub struct Summary {
     /// 权益 mark「沿用上一根收盘」的 (标的×日) 次数 —— >0 表示持仓期内有标的当日无 bar
     /// （停牌/数据缺口），权益按 mark-to-last 估值。2026-10-01 新增，让该降级可见。
     pub equity_carry_days: usize,
+    /// 权益横轴并入的**越界成交日**数 —— >0 表示有成交落在日线快照之外（双快照模式下
+    /// 分钟窗越过日线窗的已知形状），这些成交原会静默漏账。2026-10-01 新增。
+    pub equity_days_extended: usize,
     /// 状态三件套输出信息（emit_state 时）
     pub state: Option<crate::state::StateInfo>,
 }
@@ -510,9 +513,37 @@ pub fn run(
     }
 
     // ---------- 日级权益曲线（现金 = 全精度快照；持仓 = trades 的整数 qty 按日 mark） ----------
-    // 收尾：最后一笔成交之后仍可能有除权日（持仓过节）→ 补推进到**区间末交易日**为止，
+    // 权益横轴 = 日线交易日 **∪ 越界成交日**（2026-10-01 全项目 review 修复）。
+    // 双快照模式下分钟成交可以落在日线窗之外：`apps/strategy/sources.py` 的分钟窗 =
+    // 决策日 + 41 交易日（给 15 到期 + 15 重试 + 3 defer + 8 缓冲留量，故意越过日线窗），
+    // 而日线窗就是 `period` 原样。原实现只按日线交易日推进 → 越界成交**永不入账**：
+    // 同一份 --json 里 `cash_final` 与 `equity_final` 差掉全部仓位资金、`max_drawdown=0`，
+    // 且 rc=0 无任何提示。并入成交日后账平（越界日无日线 bar 时，持仓按 mark-to-last
+    // 沿用最后可得收盘，见 `daily_equity`）。无越界成交时 days 逐位不变。
+    let mut days = store.trading_days()?;
+    let mut equity_days_extended = 0usize;
+    if let Some(last) = days.last().cloned() {
+        let mut extra: Vec<String> = trades
+            .iter()
+            .map(|t| t.date.clone())
+            .filter(|d| d.as_str() > last.as_str())
+            .collect();
+        extra.sort();
+        extra.dedup();
+        equity_days_extended = extra.len();
+        if equity_days_extended > 0 {
+            days.extend(extra);
+            days.sort();
+            days.dedup();
+            eprintln!(
+                "[strategy] 提示：{equity_days_extended} 个成交日超出日线快照末交易日（{last}）—— \
+                 已并入权益横轴（成交金额与持仓不再漏账）。如需覆盖完整持有期，请把回测 end \
+                 提前或延伸日线窗口。"
+            );
+        }
+    }
+    // 收尾：最后一笔成交之后仍可能有除权日（持仓过节）→ 补推进到**权益横轴末交易日**为止，
     // 否则期末现金/权益会漏掉末尾除权日的分红；`ex_date > 区间末` 的未来事件按规格剔除。
-    let days = store.trading_days()?;
     if let Some(last_day) = days.last() {
         drain_ca(
             &table,
@@ -557,6 +588,7 @@ pub fn run(
         pf_fees,
         ca: ca_report,
         equity_carry_days,
+        equity_days_extended,
         state,
     })
 }
@@ -1455,6 +1487,53 @@ mod tests {
         )
         .unwrap();
         (bars, intra, dec, dir.to_string_lossy().to_string())
+    }
+
+    /// 2026-10-01（全项目 review 修复）：双快照模式下成交可落在**日线窗之外**
+    /// （`sources.py` 的分钟窗 = 决策日 + 41 交易日，故意越过日线窗）。
+    /// 原实现权益横轴只取日线交易日 → 越界成交**永不入账**：同一 envelope 里
+    /// `cash_final` 与 `equity_final` 差掉全部仓位资金、`max_drawdown` 恒 0，
+    /// 而日线单快照同场景是**显性拒单** —— 两种数据源语义不一致且无提示。
+    #[test]
+    fn intraday_trade_beyond_daily_window_enters_equity() {
+        let bars = [
+            "'000001.SZ','2024-01-02',10.0,10.1,9.9,10.0,1000.0,10000.0",
+            "'000001.SZ','2024-01-03',10.0,10.1,9.9,10.0,1000.0,10000.0",
+            // 日线快照止于 01-03；01-04 只有分钟快照
+        ];
+        let intra = [
+            "'000001.SZ','2024-01-03 15:00:00',10.0,10.1,9.9,10.0,100.0,1000.0",
+            // 决策 01-03 15:00 → 下一根 = 01-04 09:35（日线窗之外）
+            "'000001.SZ','2024-01-04 09:35:00',10.0,10.1,9.9,10.0,100.0,1000.0",
+        ];
+        let dec = ["'000001.SZ','2024-01-03 15:00:00','buy'"];
+        let (b, i, d, dir) = fixture3(&bars, &intra, &dec);
+        let store = Store::open_ex(&b, &d, Some(&i)).expect("open");
+        let s = run(
+            &store,
+            Some(&store.load_intraday_inmem(1_000_000).unwrap()),
+            &F,
+        )
+        .expect("run");
+
+        assert_eq!(s.trades.len(), 1, "应 1 笔成交: {:?}", s.rejects);
+        assert_eq!(s.trades[0].date, "2024-01-04", "成交落在日线窗之外");
+        assert_eq!(s.equity.len(), 3, "权益横轴 = 日线 2 天 ∪ 越界成交日 1 天");
+        let (last_day, last_cash, last_eq) = s.equity.last().unwrap().clone();
+        assert_eq!(last_day, "2024-01-04", "权益横轴应并入越界成交日");
+        assert!(
+            (last_cash - s.cash_final).abs() < 1e-6,
+            "账须平：equity 现金分量 {last_cash} vs cash_final {}（修复前权益止于日线窗末，\
+             买入扣款完全不入账）",
+            s.cash_final
+        );
+        assert!(
+            last_eq > last_cash + 1.0,
+            "越界持仓市值须计入（越界日无日线 bar → mark-to-last）: cash={last_cash} eq={last_eq}"
+        );
+        assert_eq!(s.equity_days_extended, 1, "可观测：并入 1 个越界成交日");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 双快照分钟撮合算例：决策刻度 = 分钟（信号日 15:00 / 触发桶 label），
