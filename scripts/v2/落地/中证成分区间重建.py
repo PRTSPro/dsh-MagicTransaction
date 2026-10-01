@@ -344,6 +344,11 @@ def reconstruct(events_df, index_code, anchor_ts_codes, anchor_date):
         pre = [(d, dr) for d, dr in lst if d <= ANCHOR_DATE]      # 反向段
         post = [(d, dr) for d, dr in lst if d > ANCHOR_DATE]      # 锚点后正向
         status = code in anchor_bare
+        anchor_status = status          # 锚点日状态 —— 2026-10-01 修复：下面的循环会把 status
+                                        # 覆盖成**最早段**的状态，而"锚点后是否续存/是否调回"
+                                        # 必须按**锚点日**状态判断（原代码三处误用循环后的 status，
+                                        # 使"曾调入过"的票顶段被误闭合在锚点日：实测 000906 有
+                                        # 373/800 行闭合于 2026-09-24，csi800_pit 今日仅 427 只）。
         segs, cur_start = [], ANCHOR_DATE
         for d, direction in reversed(pre):
             segs.append((d + timedelta(days=1), cur_start, status))
@@ -355,19 +360,23 @@ def reconstruct(events_df, index_code, anchor_ts_codes, anchor_date):
         # 锚点后:先算最近的锚点后调出日
         post_out = min((d for d, dr in post if dr == "out"), default=None)
         post_in = min((d for d, dr in post if dr == "in"), default=None)
-        if status:                                                 # 锚点日是成员
-            end = post_out if post_out else None                   # None=至今
-            top_to = (post_out - timedelta(days=1)) if post_out else ANCHOR_DATE
+        if anchor_status:                                          # 锚点日是成员
+            # 2026-10-01 修复：锚点后**无调出事件**时顶段必须保持**开放**（valid_to=None=至今）。
+            # 原写法 `else ANCHOR_DATE` 把顶段闭合在锚点日 → 全部中证池在锚点日之后断崖
+            # （实测 2026-10-01：csi800_pit 800→384、csi1000_pit 1000→352、csi500_pit 500→183，
+            #  csi300/a500/csi800_mainboard 同型），且 universe_mode="daily" 物化的
+            # bars.in_universe 同步失真 —— 单时点消费静默腰斩、rc=0 无告警。
+            top_to = (post_out - timedelta(days=1)) if post_out else None
             for i, (f, t, s) in enumerate(segs):
                 if s and f <= ANCHOR_DATE <= t:
                     segs[i] = (f, top_to, True)
                     break
         for f, t, s in segs:
-            if s and f <= t:
+            if s and (t is None or f <= t):                        # t=None = 开区间（至今）
                 out.append((code, max(f, FLOOR), t))
-        if post_in and not status:                                 # 锚点后才调入
+        if post_in and not anchor_status:                          # 锚点后才调入
             out.append((code, post_in + timedelta(days=1), None))
-        elif post_in and status and post_out and post_in > post_out:
+        elif post_in and anchor_status and post_out and post_in > post_out:
             out.append((code, post_in + timedelta(days=1), None))  # 调出后又调回
     # 无任何事件的锚点成员:open 区间(floor 截断兜边界)
     for code in anchor_bare - set(ev):

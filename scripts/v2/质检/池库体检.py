@@ -29,14 +29,15 @@ for _stream in (_sys_enc.stdout, _sys_enc.stderr):
 import argparse
 import json
 import sys
-from datetime import date
+from datetime import date, timedelta
 
 import duckdb
 
 sys.path.insert(0, r"F:\A-data\scripts\v2")
 from lakedb import lake_attach          # noqa: E402
 
-EXPECT_INDEX_SIZE = {"000300": 300, "000905": 500, "000906": 800, "000852": 1000}
+EXPECT_INDEX_SIZE = {"000300": 300, "000905": 500, "000906": 800, "000852": 1000,
+                     "000510": 500}          # 000510 于 2026-10-01 补（此前缺失 → A500 恒判 ok）
 SAMPLE_DATES = ("2024-01-02", "2025-01-02", "2026-07-14")
 # pit 真伪对拍的两个时点（相隔足够远，真实时点池成员集必然变化）
 PIT_PROBE = ("2024-01-02", "2026-07-14")
@@ -131,18 +132,44 @@ def audit(db: str | None = None) -> dict:
                        (SELECT count(*) FROM x WHERE nxt IS NOT NULL
                          AND (valid_to IS NULL OR nxt <= valid_to))
             """, [idx, idx, idx]).fetchone()
+            idx_floor = con.execute(
+                "SELECT min(valid_from) FROM index_cons_history WHERE index_code = ?",
+                [idx]).fetchone()[0]
             samples = []
             for ds in SAMPLE_DATES:
                 n = len(_members_at_index(con, idx, ds))
                 exp = EXPECT_INDEX_SIZE.get(idx)
+                if exp and idx_floor and date.fromisoformat(ds) < idx_floor:
+                    # 抽样日早于该指数 floor（如 A500 floor=2024-12-14）→ 空属正常，不判
+                    samples.append({"date": ds, "n": n, "expect": None, "ok": True})
+                    continue
                 ok = (exp is None) or abs(n - exp) <= max(2, 0.005 * exp)
                 samples.append({"date": ds, "n": n, "expect": exp, "ok": bool(ok)})
                 if not ok:
                     errors.append(f"index {idx}: {ds} 成员数 {n} != 期望 {exp}（抽样守恒未过）")
             if overlap:
                 errors.append(f"index {idx}: 存在 {overlap} 段区间重叠（同一票同期重复在池）")
+            # 顶段断崖断言（2026-10-01 新增）：锚点日之后单时点成员数不应塌缩。
+            # 背景：重建脚本曾把"锚点后无调出事件"的顶段误闭合在锚点日，使全部中证池在
+            # 锚点日之后腰斩（实测 csi800_pit 800→384、csi1000_pit 1000→352），而抽样日
+            # 全在锚点之前 → 体检恒报 0 硬失败。此断言用"最后一个闭合日 vs 其后 7 天"捕捉。
+            cliff = {}
+            last_closed = con.execute(
+                "SELECT max(valid_to) FROM index_cons_history "
+                "WHERE index_code = ? AND valid_to IS NOT NULL", [idx]).fetchone()[0]
+            if last_closed:
+                d1 = last_closed + timedelta(days=7)
+                n0 = len(_members_at_index(con, idx, str(last_closed)))
+                n1 = len(_members_at_index(con, idx, str(d1)))
+                cliff = {"cliff_probe": {"d0": str(last_closed), "n0": n0, "d1": str(d1), "n1": n1}}
+                exp = EXPECT_INDEX_SIZE.get(idx)
+                if exp and n0 >= 0.9 * exp and n1 < 0.9 * n0:
+                    errors.append(
+                        f"index {idx}: 顶段断崖 —— {last_closed} 在池 {n0} 只，{d1} 骤降至 {n1} 只"
+                        "（疑顶段被误闭合在锚点日；跑 scripts\\v2\\落地\\中证成分区间重建.py "
+                        "重建后 refresh 各池）")
             idx_rows.append({"index_code": idx, "segments": int(seg), "codes": int(ncode),
-                             "overlap": int(overlap), "samples": samples})
+                             "overlap": int(overlap), "samples": samples, **cliff})
         return {"db": db_desc, "pools": out_pools, "indices": idx_rows,
                 "errors": errors, "warnings": warnings,
                 "checked_at": date.today().isoformat()}
