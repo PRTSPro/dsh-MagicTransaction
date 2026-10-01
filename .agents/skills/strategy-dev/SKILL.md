@@ -86,7 +86,11 @@ python -m strategy loop journal --work <dir> [--since-seq N] [--json]
 - 退出码映射 `BadArgs→2 / StrategyError→1 / 兜底→3`,envelope 照抄 `apps\strategy\cli.py`
   的 `_ok()/_err()` 不改 schema;**口径变更(费用/舍入/撮合规则)必须走 `crates\sim_core`**
   (sim_train_rs 与 strategy_rs 共用,防口径分裂),两侧 golden 互验后才能动引擎;改完四环必过。
-- 任何策略层代码改动后:跑 `apps\strategy\tests\run_tests.py`(当前 26 例);改了管线**必做
+- 任何策略层代码改动后:跑 `apps\strategy\tests\run_all.py`(总入口,**5 套件 146 例** = core 26 /
+  manage 31 / universe 51 / loop 15 / reports 23;退出码 0/1 可直接作门禁)。
+  ⚠ 2026-10-01 起才有总入口 —— 此前只跑 `run_tests.py`(26 例),另四个文件长期无人跑,
+  `test_manage.py` 曾有 1 个 FAIL(拒单剪枝时间键与 merge 判据分裂 → pruned 静默为 0)未被发现。
+  改了管线**必做
   重放对拍** —— 同一 decisions parquet + 同引擎参数重放 `strategy.exe backtest` 必须
   **逐位复现** perf(实现正本 `apps\strategy\pipeline.py`;改完参数组装先自查再交付)。
 - `apps\strategy` 是**独立本地仓**(主仓 ignore、永不推送);提交带
