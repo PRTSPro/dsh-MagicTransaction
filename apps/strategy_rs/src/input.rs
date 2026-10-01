@@ -440,6 +440,24 @@ impl Store {
             None
         }
     }
+
+    /// 指定标的在 `date` **当日或之前最近一根** bar 的收盘（mark-to-last），
+    /// 返回 `(收盘价, 是否为沿用往日)`；该标的在该日之前完全无 bar 时返回 None。
+    ///
+    /// 2026-10-01（全项目 review 修复）：`day_close_of` 精确匹配当日，持仓标的当日无 bar
+    /// （停牌 / 数据缺口 / 退市整理）时该只**整只不计入持仓市值** → 当天权益只剩现金 →
+    /// 实测单只缺一根即造出 `max_drawdown=0.95`、`annualized=1478` 的假暴跌（真实应≈0）。
+    /// 权益是 mark-to-market：停牌期间应按**最后可得收盘**估值（与券商/行业一致）。
+    /// **原始价**（同 day_close；bars 无 raw 列时 = 信号价）。
+    pub fn day_close_carry(&self, code: &str, date: &str) -> Option<(f64, bool)> {
+        let v = self.day_close.get(code)?;
+        let i = v.partition_point(|(d, _)| d.as_str() <= date);
+        if i == 0 {
+            None
+        } else {
+            Some((v[i - 1].1, v[i - 1].0 != date))
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

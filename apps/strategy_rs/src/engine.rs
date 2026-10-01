@@ -113,6 +113,9 @@ pub struct Summary {
     pub pf_fees: f64,
     /// 除权除息可观测账（事件表未启用/无事件时全零）
     pub ca: CaReport,
+    /// 权益 mark「沿用上一根收盘」的 (标的×日) 次数 —— >0 表示持仓期内有标的当日无 bar
+    /// （停牌/数据缺口），权益按 mark-to-last 估值。2026-10-01 新增，让该降级可见。
+    pub equity_carry_days: usize,
     /// 状态三件套输出信息（emit_state 时）
     pub state: Option<crate::state::StateInfo>,
 }
@@ -521,7 +524,16 @@ pub fn run(
             &mut cash_log,
         );
     }
-    let equity = daily_equity(store, &days, &cash_log, &trades, &ca_applied, cfg);
+    let mut equity_carry_days = 0usize;
+    let equity = daily_equity(
+        store,
+        &days,
+        &cash_log,
+        &trades,
+        &ca_applied,
+        cfg,
+        &mut equity_carry_days,
+    );
     let cash_final = pf.cash;
     let pf_fees = pf.total_fees;
 
@@ -544,6 +556,7 @@ pub fn run(
         cash_final,
         pf_fees,
         ca: ca_report,
+        equity_carry_days,
         state,
     })
 }
@@ -619,6 +632,7 @@ fn daily_equity(
     trades: &[Trade],
     applied: &[AppliedCa],
     cfg: &Cfg,
+    carry_days: &mut usize,
 ) -> Vec<(String, f64, f64)> {
     if days.is_empty() {
         return Vec::new();
@@ -655,11 +669,17 @@ fn daily_equity(
         let mut pos = 0.0;
         for (code, q) in &net {
             // 持仓市值 = **原始价**日收盘 × 股数（绝对量；day_close 有 raw_close 时即原始价），
-            // 与成交价同口径 —— 权益/绩效因此是真实资金口径，而非复权价口径
+            // 与成交价同口径 —— 权益/绩效因此是真实资金口径，而非复权价口径。
+            // 2026-10-01（全项目 review 修复）：当日无 bar（停牌/缺口）时按**最后可得收盘**
+            // 沿用（mark-to-last），而不是整只不计入 —— 后者会让当天权益只剩现金，
+            // 实测单只缺一根即造出 max_drawdown=0.95 / annualized=1478 的假暴跌。
             if *q != 0.0
-                && let Some(close) = store.day_close_of(code, day)
+                && let Some((close, carried)) = store.day_close_carry(code, day)
             {
                 pos += *q * close;
+                if carried {
+                    *carry_days += 1;
+                }
             }
         }
         out.push((day.clone(), cash, cash + pos));
@@ -825,6 +845,59 @@ mod tests {
             "D2 权益 {} vs 手算 {}",
             s.equity[1].2,
             mid
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2026-10-01（全项目 review 修复）：持仓标的**当日无 bar**（停牌/数据缺口/退市整理）时，
+    /// 权益须按**最后可得收盘**估值（mark-to-last），而不是整只不计入 ——
+    /// 后者让当天权益只剩现金：实测单只缺一根即造出 max_drawdown=0.95、
+    /// annualized=1478 的假暴跌（真实应≈0 回撤），且 rc=0 无任何提示。
+    #[test]
+    fn equity_marks_to_last_close_when_position_has_no_bar() {
+        let bars = [
+            "'000001.SZ','2024-01-02',10.0,10.1,9.9,10.0,1000.0,10000.0",
+            "'000001.SZ','2024-01-03',10.0,10.1,9.9,10.0,1000.0,10000.0",
+            "'000001.SZ','2024-01-04',10.0,10.1,9.9,10.0,1000.0,10000.0",
+            "'000001.SZ','2024-01-05',10.0,10.1,9.9,10.0,1000.0,10000.0",
+            "'000002.SZ','2024-01-02',20.0,20.2,19.8,20.0,1000.0,20000.0",
+            "'000002.SZ','2024-01-03',20.0,20.2,19.8,20.0,1000.0,20000.0",
+            // 2024-01-04 故意缺失（模拟停牌）
+            "'000002.SZ','2024-01-05',20.0,20.2,19.8,20.0,1000.0,20000.0",
+        ];
+        let dec = ["'000002.SZ','2024-01-02','buy'"];
+        let (b, d, dir) = fixture(&bars, &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let s = run(&store, None, &F).expect("run");
+        assert_eq!(s.trades.len(), 1, "应 1 笔成交: {:?}", s.rejects);
+
+        let eq = |day: &str| {
+            s.equity
+                .iter()
+                .find(|(x, _, _)| x == day)
+                .unwrap_or_else(|| panic!("权益缺 {day}"))
+                .2
+        };
+        let e02 = eq("2024-01-02"); // 决策日（未成交）→ 全现金
+        let e03 = eq("2024-01-03"); // 成交日 → 持仓按 01-03 收盘 mark
+        let e04 = eq("2024-01-04"); // 000002.SZ 无 bar → 应沿用 01-03 收盘
+        let e05 = eq("2024-01-05");
+        assert!(
+            (e04 - e03).abs() < 1e-6,
+            "停牌日权益应沿用上一根收盘（mark-to-last）: e03={e03} e04={e04}"
+        );
+        assert!(
+            e04 > 0.5 * e02,
+            "停牌日不应塌成只剩现金（修复前 bug 形态）: e02={e02} e04={e04}"
+        );
+        assert!(
+            (e05 - e03).abs() < 1e-6,
+            "复牌日价格未变 → 权益应与停牌前一致: e03={e03} e05={e05}"
+        );
+        assert_eq!(
+            s.equity_carry_days, 1,
+            "可观测：恰好 1 次 (标的×日) 沿用（000002.SZ @2024-01-04）"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

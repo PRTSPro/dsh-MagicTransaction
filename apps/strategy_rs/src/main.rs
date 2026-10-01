@@ -392,6 +392,9 @@ fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             "equity_final": sim_core::fmt::round_n(final_eq, 2),
             "equity_points": s.equity.len() as u64,
             "codes": store.codes().len() as u64,
+            // 权益 mark 沿用往日收盘的 (标的×日) 次数（>0 = 持仓期内有标的当日无 bar，
+            // 如停牌；权益按 mark-to-last 估值）。2026-10-01 新增，让该降级可见。
+            "equity_carry_days": s.equity_carry_days as u64,
         },
         "corporate_actions": ca_json,
         "state": state_json,
