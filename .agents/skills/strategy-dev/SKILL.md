@@ -1,4 +1,4 @@
-﻿---
+---
 name: strategy-dev
 description: A-data 策略开发手册(F:\A-data,对策略文件本身负责——建/改/迭代/上线)。本技能应在用户要求"写个策略/新策略上机"、"改策略/迭代策略/调参数再跑"、"跑研发循环/loop/回应审阅门/确认上线"、"防前视/信号形态/滞回/事件驱动怎么写"、"策略文件结构",或提到 CONFIG、REQUIRES、signals(ctx)、decide、manage(ctx)、params_override、loop init/step/review、NOTES.md 时使用。回测怎么跑/复现/产物解读走 backtest-cli;股票池走 pool-cli;行情与指标数据走 data-cli。
 whenToUse: '当用户说「写个策略/改策略/迭代策略/新策略上机/上线确认/策略文件怎么写/信号防前视/研发循环/loop」等,或 Agent 需要新建、修改 F:\A-data\apps\strategy\examples\ 下的策略文件、驱动 loop 研发循环时。回测执行与产物解读走 backtest-cli。'
@@ -58,14 +58,16 @@ python -m strategy loop init    --work <dir> --name <n> [--baseline-id ID] [--js
 python -m strategy loop status  --work <dir> [--json]
 python -m strategy loop resume  --work <dir> [--json]
 python -m strategy loop step    --work <dir> <step> [--payload JSON | --payload-file F] [--ttl MIN] [--json]
+python -m strategy loop iterate --work <dir> [--json]     :: 审阅B 回应后开下一轮(round+1)
 python -m strategy loop review  --work <dir> --action confirm|rewrite|reject [--note TEXT] [--json]
 python -m strategy loop journal --work <dir> [--since-seq N] [--json]
 ```
 
-- 线性步序 `hypothesis →[审阅A]→ code → backtest → feedback →[审阅B]→ done|iterate`;
+- 线性步序 `hypothesis →[审阅A]→ code → backtest → feedback → conclusion →[审阅B]→ done|iterate`
+  (`STEPS` 正本 `loop.py:38`;审阅A 由 hypothesis 步产出、审阅B 由 conclusion 步产出);
   `loop step backtest` 自动接管管线(**close 模式 + defer0**,与终跑五件套不同,见 backtest-cli)。
 - 卡住处置:`loop status` 看停在哪步 → `loop resume` 续跑 → `loop review` 回应审阅门 →
-  `loop journal` 回放全部事件(决策依据可审计)。
+  审阅B 回应后 `loop iterate` 开下一轮(round+1) → `loop journal` 回放全部事件(决策依据可审计)。
 
 ## 2. 任务路由(做什么 → 读哪份)
 

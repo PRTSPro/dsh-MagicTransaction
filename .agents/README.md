@@ -13,13 +13,14 @@
 | pool-cli | [skills/pool-cli/SKILL.md](skills/pool-cli/SKILL.md) | 股票池（`ducklake_pools`，2026-09-29 由 pools.duckdb 迁入）：12 子命令、区间制语义、pit 真伪判定、csi800/预增池刷新 |
 | free-source-data | [skills/free-source-data/SKILL.md](skills/free-source-data/SKILL.md) | A 股免费数据源工程：通达信/腾讯/巨潮/csindex 接入配方、按值锚定、验证门、幂等日更、单位陷阱表 |
 | mtw | [skills/mtw/SKILL.md](skills/mtw/SKILL.md) | `/mtw`：打开交易模拟器 Web 控制台 + 挂实时监听（仓库副本 `apps/sim_train/mtw.skill.md`，改完两边同步） |
-| doc-sync | [skills/doc-sync/SKILL.md](skills/doc-sync/SKILL.md) | 文档同步：事实基线探针 → 过期十三类清单处置（改/补/标史/登记待修）→ 终检核验与提交 |
+| doc-sync | [skills/doc-sync/SKILL.md](skills/doc-sync/SKILL.md) | 文档同步：事实基线探针 → 过期十五类清单处置（改/补/标史/登记待修）→ 终检核验与提交 |
 | backup-cli | [skills/backup-cli/SKILL.md](skills/backup-cli/SKILL.md) | 整仓快照备份与灾备：snapshot/list/prune/verify/anchor/auto/hook 七子命令、保留策略与空间守卫、恢复与演练 |
 
 ## 常驻文档（`.agents/docs\`，AGENTS.md 索引按需读）
 
 `产品方向与推进` / `Rust工作流与分层` / `关键路径与数据规格` / `高频任务配方` / `CLI接口规范` /
-`已知陷阱` / `文件与工作区约定` / `sim_train迁Rust契约映射` / `回测产物规范`。
+`已知陷阱` / `文件与工作区约定` / `sim_train迁Rust契约映射` / `回测产物规范` /
+`对拍规范` / `备份体系` / `技能体系`（共 12 篇，与 `AGENTS.md` 索引一致）。
 
 ## 约定
 
@@ -32,7 +33,7 @@
   （人读）/ `--json`（envelope schema=1）/ `--sync`（`.agents\skills` → `.dsh\skills` 镜像）/
   `--check`（不一致 rc=1）。检查：frontmatter 可解析、name=目录名、长度预算、SKILL.md 行数、
   references 引用完整性、镜像一致性。**正本 = `.agents\skills`（入 git）；`.dsh\skills` = Harness 侧镜像**
-  （DSH 双根发现、同名自动去重），**详见 `docs\技能体系.md`**（frontmatter 铁律/事故记录/自足性判据）。
+  （DSH 双根发现、同名自动去重），**详见 `.agents\docs\技能体系.md`**（frontmatter 铁律/事故记录/自足性判据）。
 - 新增技能放 `skills/<名称>/SKILL.md`（+ 可选 `references\`）；内容必须经过实测，结论标注验证日期
 - **技能解耦口径（2026-09-27 用户定）**：技能文档自载优先，跨技能只提技能名、references 不互指；
   允许指向 `.agents\docs\` 与项目文件
