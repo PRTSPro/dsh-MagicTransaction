@@ -429,20 +429,10 @@ impl Store {
         Ok(rows.flatten().collect())
     }
 
-    /// 指定标的某交易日的收盘（涨跌停判定基准 = 前一交易日收盘；此处取当日用于权益 mark）。
-    /// **原始价**（同 day_close；bars 无 raw 列时 = 信号价，旧行为）—— 持仓市值是绝对量口径。
-    pub fn day_close_of(&self, code: &str, date: &str) -> Option<f64> {
-        let v = self.day_close.get(code)?;
-        let i = v.partition_point(|(d, _)| d.as_str() < date);
-        if i < v.len() && v[i].0 == date {
-            Some(v[i].1)
-        } else {
-            None
-        }
-    }
-
     /// 指定标的在 `date` **当日或之前最近一根** bar 的收盘（mark-to-last），
     /// 返回 `(收盘价, 是否为沿用往日)`；该标的在该日之前完全无 bar 时返回 None。
+    /// 当日有 bar 时 `carried=false`，即旧的精确匹配语义（`day_close_of` 已由本方法取代，
+    /// 2026-10-01 删除以消除 dead_code —— 权益 mark 必须能处理"当日无 bar"）。
     ///
     /// 2026-10-01（全项目 review 修复）：`day_close_of` 精确匹配当日，持仓标的当日无 bar
     /// （停牌 / 数据缺口 / 退市整理）时该只**整只不计入持仓市值** → 当天权益只剩现金 →
@@ -539,7 +529,12 @@ mod tests {
         assert_eq!(b.exec_open(), 10.0);
         assert_eq!(b.exec_close(), 10.5);
         // prev_close 基准 / 权益 mark 同为原始价
-        assert_eq!(store.day_close_of("000001.SZ", "2024-01-02"), Some(10.5));
+        assert_eq!(
+            store
+                .day_close_carry("000001.SZ", "2024-01-02")
+                .map(|(c, _)| c),
+            Some(10.5)
+        );
         assert_eq!(store.prev_day_close("000001.SZ", "2024-01-03"), Some(10.5));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -569,7 +564,12 @@ mod tests {
         assert_eq!(b.raw_close, None, "四列须齐备才算双视图（不做部分填充）");
         assert_eq!(b.exec_open(), 80.0, "回退信号价 = 旧行为");
         assert_eq!(b.exec_close(), 84.0, "回退信号价 = 旧行为");
-        assert_eq!(store.day_close_of("000001.SZ", "2024-01-02"), Some(84.0));
+        assert_eq!(
+            store
+                .day_close_carry("000001.SZ", "2024-01-02")
+                .map(|(c, _)| c),
+            Some(84.0)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

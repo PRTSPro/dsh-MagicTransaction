@@ -45,6 +45,15 @@ if cmd == "fmt":
     if "--all" not in _rest and "-p" not in _rest and "--package" not in _rest:
         args = ["fmt", "--all"] + _rest
 
+if cmd == "clippy":
+    # 2026-10-01（全项目 review 修复）：lint 门原先只看 cargo 退出码，而 clippy 的告警
+    # **不影响退出码** → 门形同虚设（域内 4 条告警长期未清：backup.rs 三条 + input.rs 一条）。
+    # 改为对**本仓成员**把告警升级为错误：`-- -D warnings`。第三方依赖的告警不受影响
+    # （clippy 默认只报本包）。
+    _rest = args[1:]
+    if "-D" not in _rest and "--deny" not in _rest:
+        args = ["clippy"] + _rest + ["--", "-D", "warnings"]
+
 if cmd in COMPILE_CMDS:
     rest = args[1:]
     for i, a in enumerate(rest):

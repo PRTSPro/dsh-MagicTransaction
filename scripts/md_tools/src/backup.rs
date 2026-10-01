@@ -1471,9 +1471,12 @@ fn parse_restore(rest: &[String]) -> Result<RestoreArgs, Box<dyn std::error::Err
     Ok(a)
 }
 
+/// 目录树条目：(相对路径, 字节数, mtime) —— `collect_tree` 的返回元素
+type TreeEntry = (String, u64, SystemTime);
+
 /// 递归收集目录下所有文件的 (相对路径, 字节数, mtime)，路径统一正斜杠 + 排序
-fn collect_tree(root: &Path) -> Result<Vec<(String, u64, SystemTime)>, Box<dyn std::error::Error>> {
-    let mut v: Vec<(String, u64, SystemTime)> = Vec::new();
+fn collect_tree(root: &Path) -> Result<Vec<TreeEntry>, Box<dyn std::error::Error>> {
+    let mut v: Vec<TreeEntry> = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(d) = stack.pop() {
         for e in fs::read_dir(&d)?.flatten() {
@@ -1666,7 +1669,7 @@ pub fn cmd_restore(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         copy_file(&mirror.join(&f.0), &to.join(&f.0), f.2)?;
         copied += 1;
         copied_bytes += f.1;
-        if copied % 5000 == 0 {
+        if copied.is_multiple_of(5000) {
             out(&format!(
                 "[restore]   已拷贝 {} 文件 / {}",
                 thousands(copied),
@@ -1775,9 +1778,11 @@ pub fn cmd_restore(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// 递归收集目录下所有 .parquet 的 (文件名, 字节数)。
-/// DuckLake 的 data_file.path 只存**文件名**（`path_is_relative`），真实位置是
-/// `<lake>/data/<schema>/<table>[/<分区>]/<文件名>`，故按文件名匹配最稳。
+// 注（2026-10-01）：以下三行原为 `///` 文档注释，但其描述的 item 已不存在（孤儿 doc
+// comment，clippy::empty_line_after_doc_comments 报警）—— 降级为普通注释保留信息。
+// 递归收集目录下所有 .parquet 的 (文件名, 字节数)。
+// DuckLake 的 data_file.path 只存**文件名**（`path_is_relative`），真实位置是
+// `<lake>/data/<schema>/<table>[/<分区>]/<文件名>`，故按文件名匹配最稳。
 // ---------------------------------------------------------------- 数据层锚点 / 自动备份
 
 /// 六个 lake 的注册表（key → 目录名），与 lakedb.py 的 LAKES 同构
