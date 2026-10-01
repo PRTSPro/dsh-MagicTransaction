@@ -495,6 +495,22 @@ def write_decisions(df: pd.DataFrame, bars_path: str | os.PathLike,
     return os.fspath(out)
 
 
+def entries_have_clock(entries: pd.DataFrame) -> bool:
+    """entries.time 是否含时刻（>00:00:00）—— merge 与 pipeline 算拒单键**必须同源**。
+
+    2026-10-01（全项目 review）：merge 用本判据决定是否给 manage 决策补 15:00，
+    而 pipeline::_mgr_time_keys 原先用「bars 时间类型是否 TIMESTAMP」推断 —— 两者在
+    「bars 为 TIMESTAMP 但 entries 值全为 00:00:00」（测试夹具/部分快照形态）时分歧：
+    merge 不补而 pipeline 补，导致 (time, code, side) 键对不上引擎回传的 decision_time，
+    **剪枝与 manage_rejects 计数静默为 0**（收敛判据失效；tests/test_manage.py 期望
+    pruned==1 的用例即因此 FAIL）。现统一由本函数判定。
+    """
+    t = entries["time"]
+    if not pd.api.types.is_datetime64_any_dtype(t):
+        t = pd.to_datetime(t)
+    return bool((t.dt.normalize() != t).any())
+
+
 def merge(entries: pd.DataFrame, mgr: ManageResult,
           bars_has_clock: bool = False) -> pd.DataFrame:
     """entries（信号边沿）+ manage 决策 → 最终决策序列（契约 §4）。
@@ -510,7 +526,7 @@ def merge(entries: pd.DataFrame, mgr: ManageResult,
         entries = entries.copy()
         entries["time"] = pd.to_datetime(entries["time"])
     t_dtype = entries["time"].dtype
-    is_ts = bool((entries["time"].dt.normalize() != entries["time"]).any())
+    is_ts = entries_have_clock(entries)
 
     def _to_td(s: str) -> Any:
         """manage 的 ISO 字符串时间 → entries.time 同 dtype（纯日期补 15:00，见 _to_td_scalar）。"""

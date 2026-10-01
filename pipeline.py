@@ -47,24 +47,28 @@ def _tstr(times: "Any", t_ty: str) -> "Any":
     return fmt_times(times, t_ty)
 
 
-def _mgr_time_keys(mgr_decisions, t_ty: str):
+def _mgr_time_keys(mgr_decisions, t_ty: str, is_ts: bool | None = None):
     """manage 决策的 (time, code, side) 键集合（time 与引擎 decision_time 同格式）。
 
-    双快照模式（t_ty=TIMESTAMP）：纯日期决策须先补 15:00（_to_td_scalar 同规则）
-    ——引擎侧 decision_time 是补齐后的 "… 15:00:00"，两侧不同变换会匹配不上，
-    剪枝与拒单计数全部失效。
+    `is_ts`（决策是否含时刻）**必须与 managed.merge 同源** —— 2026-10-01（全项目 review）
+    修：原先由 `t_ty`（bars 时间类型）推断，在「bars 为 TIMESTAMP 但 entries 值全为 00:00:00」
+    时与 merge 分歧（merge 不补 15:00、这里补），键对不上引擎回传的 decision_time →
+    **剪枝与 manage_rejects 计数静默为 0**（tests/test_manage.py 的 pruned 用例因此 FAIL）。
+    缺省仍按 t_ty 推断（向后兼容），调用侧应显式传 `entries_have_clock(entries_df)`。
     """
     from .managed import _to_td_scalar
-    is_ts = "DATE" != t_ty.upper()
+    if is_ts is None:
+        is_ts = "DATE" != t_ty.upper()
     t = mgr_decisions["time"].map(lambda s: _to_td_scalar(str(s), is_ts))
     return set(zip(_tstr(t, t_ty), mgr_decisions["ts_code"], mgr_decisions["action"]))
 
 
-def _rejected_manage_keys(data: dict[str, Any], mgr_decisions, t_ty: str) -> set:
+def _rejected_manage_keys(data: dict[str, Any], mgr_decisions, t_ty: str,
+                          is_ts: bool | None = None) -> set:
     """本轮被拒的 manage 决策键集合（(time, code, side)）——剪枝用。"""
     if mgr_decisions is None or len(mgr_decisions) == 0:
         return set()
-    keys = _mgr_time_keys(mgr_decisions, t_ty)
+    keys = _mgr_time_keys(mgr_decisions, t_ty, is_ts)
     return {(r["decision_time"], r["ts_code"], r["side"]) for r in data.get("rejects", [])
             if (r["decision_time"], r["ts_code"], r["side"]) in keys}
 
@@ -80,11 +84,12 @@ def _drop_manage_decisions(final, keys: set, t_ty: str):
     return d.iloc[keep].reset_index(drop=True)
 
 
-def _count_manage_rejects(data: dict[str, Any], mgr_decisions, t_ty: str) -> int:
+def _count_manage_rejects(data: dict[str, Any], mgr_decisions, t_ty: str,
+                          is_ts: bool | None = None) -> int:
     """终跑拒单中归属 manage 决策的数量（按 (time, code, side) 匹配，契约 §4 上报口径）。"""
     if mgr_decisions is None or len(mgr_decisions) == 0:
         return 0
-    keys = _mgr_time_keys(mgr_decisions, t_ty)
+    keys = _mgr_time_keys(mgr_decisions, t_ty, is_ts)
     return sum(1 for r in data.get("rejects", [])
                if (r["decision_time"], r["ts_code"], r["side"]) in keys)
 
@@ -272,9 +277,14 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
                 _d[["ts_code", "time"]], str(intraday_in), out_dir)
             if bars_intraday:
                 # 双快照模式下 decisions 的 time 类型须与 **intraday** 一致（引擎 time_ty 守门）；
-                # 分钟快照是 TIMESTAMP 而单遍决策原是 DATE → 与两遍路径同口径重写决策文件
-                # （决策变 "YYYY-MM-DD 00:00:00"，引擎的 NextOpen 语义 = 当根之后的下一根）。
+                # ⚠ 2026-10-01 修复（全项目 review）：还须与两遍路径同口径**补 +15h 收盘确认位移**。
+                # 原实现只把类型从 DATE 重写成 "YYYY-MM-DD 00:00:00"，引擎 NextOpen 取
+                # 「当根之后的下一根 5min 桶」= **决策日当日 09:35** —— 而该决策正是用当日收盘价
+                # 算出的信号 → **前视**（两遍路径用 T 15:00 规避，这里漏了）。
+                # 补 15h 后决策时刻 = T 15:00 → 次根 = T+1 09:35，与两遍路径语义一致。
                 from .managed import bars_time_type, write_decisions
+                _d = _d.copy()
+                _d["time"] = pd.to_datetime(_d["time"]) + pd.Timedelta(hours=15)
                 write_decisions(_d, bars, dec, t_ty=bars_time_type(bars_intraday))
         if bars_intraday:                    # 双快照模式：成交 bar 查找走分钟快照
             size_extra = size_extra + ["--bars-intraday", bars_intraday]
@@ -299,7 +309,7 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         return res
 
     # ---------- 两遍路径（manage 契约 §4） ----------
-    from .managed import bars_time_type, merge, run_manage, write_decisions
+    from .managed import bars_time_type, entries_have_clock, merge, run_manage, write_decisions
 
     entries = str(out_dir / "entries.parquet")
     info = run_to_parquet(strat, bars, entries, ind=pl.get("ind"), ind_sql=ind_sql)
@@ -363,20 +373,22 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
                          intraday_cache=mgr_intraday_cache,
                          ind_path=pl.get("ind"))
         final = merge(entries_df, mgr)
+        # 拒单键的 time 变换必须与 merge 同源（2026-10-01 修复，见 _mgr_time_keys 注释）
+        _is_ts = entries_have_clock(entries_df)
         more_first = i == 0 or (i + 1 < converge)
         nxt_state = str(out_dir / f"manage_state_r{i + 1}")
         run_extra = extra + (["--trial", "--emit-state", nxt_state] if more_first else [])
         write_decisions(final, bars, final_path, t_ty=t_ty)
         d = _run_exe(exe, bars, final_path, fill_mode, defer_max, run_extra)
         # 剪枝：被拒的 manage 决策（未成交锚点/已被风控先行卖出）是空操作 → 删除后重跑
-        keys = _rejected_manage_keys(d, mgr.decisions, t_ty)
+        keys = _rejected_manage_keys(d, mgr.decisions, t_ty, _is_ts)
         if keys:
             final = _drop_manage_decisions(final, keys, t_ty)
             write_decisions(final, bars, final_path, t_ty=t_ty)
             d = _run_exe(exe, bars, final_path, fill_mode, defer_max, run_extra)
         sig = _decisions_digest(final)
         stable = sig == prev_sig
-        mr = _count_manage_rejects(d, mgr.decisions, t_ty)
+        mr = _count_manage_rejects(d, mgr.decisions, t_ty, _is_ts)
         rounds.append({"round": i + 1, "manage_rejects": mr, "pruned": len(keys),
                        "stable": bool(stable)})
         prev_sig = sig

@@ -216,7 +216,29 @@ def _get(data: list[str], key: str, i: int) -> str:
     return data[i + 1]
 
 
+def _setup_stdio() -> None:
+    """人机双接口的编码兜底（2026-10-01，全项目 review 发现）。
+
+    本机 `chcp=936`（GBK）时，打印 ⚠/⏳/✅ 等符号会 `UnicodeEncodeError` ——
+    实测 `python -m strategy --help` rc=1（traceback 直接冒到用户面前）、
+    `loop status`/`loop step` 在状态已落盘后 rc=3，调用方会误判步骤失败并可能重跑。
+    处置按"非交互可降级"（AGENTS.md 硬性约定 2）分场景：
+      · **管道/文件**（Agent 调用为主）→ UTF-8：调用方按 UTF-8 读，符号与中文都正确；
+      · **交互终端**（本机 GBK）→ 保持 locale 编码、只把不可编码字符降级为 `?`：
+        中文正常显示，不会因一个符号整条输出崩掉。
+    """
+    for s in (sys.stdout, sys.stderr):
+        try:
+            if getattr(s, "isatty", lambda: False)():
+                s.reconfigure(errors="replace")
+            else:
+                s.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:                       # noqa: BLE001 —— 环境不支持 reconfigure 时静默跳过
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _setup_stdio()
     argv = list(sys.argv[1:] if argv is None else argv)
     as_json = "--json" in argv
     argv = [a for a in argv if a != "--json"]

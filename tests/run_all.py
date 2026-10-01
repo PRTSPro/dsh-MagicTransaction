@@ -1,0 +1,78 @@
+# -*- coding: utf-8 -*-
+r"""策略层测试总入口（2026-10-01 新增，全项目 review 发现）。
+
+**问题**：`run_tests.py`（技能与文档里被当作"策略层测试=26 例"的入口）只跑自身定义的用例，
+**完全不覆盖** `test_manage.py` / `test_universe.py` / `test_loop.py` / `test_reports.py` ——
+实测这四个文件另有 119 例（31+51+15+22），其中 `test_manage.py` 长期存在 1 个 FAIL
+（拒单剪枝时间键与 merge 判据分裂 → pruned 静默为 0）无人知晓。
+
+**用法**：`python tests\run_all.py [--only manage,universe] [--full]`
+退出码：0 全过 / 1 有失败（可直接作门禁）。
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PY = sys.executable
+
+# (键, 文件名, 说明)
+SUITES = [
+    ("core", "run_tests.py", "阶段 2 验收：防前视/性能/契约"),
+    ("manage", "test_manage.py", "manage 契约与两遍管线"),
+    ("universe", "test_universe.py", "universe 解析/池/逐日成分"),
+    ("loop", "test_loop.py", "研发循环状态机"),
+    ("reports", "test_reports.py", "回测产物 9 件套/复现"),
+]
+
+
+def main() -> int:
+    argv = sys.argv[1:]
+    only = None
+    if "--only" in argv:
+        i = argv.index("--only")
+        only = {s.strip() for s in (argv[i + 1] if i + 1 < len(argv) else "").split(",") if s.strip()}
+    extra = [a for a in argv if a == "--full"]
+
+    picked = [s for s in SUITES if only is None or s[0] in only]
+    if not picked:
+        print(f"--only 未匹配任何套件；可选：{', '.join(s[0] for s in SUITES)}")
+        return 2
+
+    rows, failed = [], []
+    for key, fn, desc in picked:
+        path = os.path.join(HERE, fn)
+        t0 = time.time()
+        r = subprocess.run([PY, path] + extra, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", cwd=HERE)
+        el = time.time() - t0
+        out = (r.stdout or "") + (r.stderr or "")
+        tail = [ln.strip() for ln in out.splitlines()
+                if ("结果" in ln or "合计" in ln) and ln.strip()][-1:] or ["（无汇总行）"]
+        rows.append((key, r.returncode, el, tail[0]))
+        if r.returncode != 0:
+            failed.append((key, fn, out))
+
+    print("=" * 78)
+    print(f"{'套件':<10} {'退出码':<6} {'耗时':<8} 汇总")
+    print("-" * 78)
+    for key, rc, el, tail in rows:
+        flag = "✓" if rc == 0 else "✗"
+        print(f"{key:<10} {flag} {rc:<4} {el:>6.1f}s  {tail}")
+    print("=" * 78)
+
+    if failed:
+        print(f"\n失败套件 {len(failed)} 个 —— 下面是各自的输出尾部：")
+        for key, fn, out in failed:
+            print(f"\n--- {key} ({fn}) ---")
+            print("\n".join(out.splitlines()[-25:]))
+        return 1
+    print("全部套件通过 ✓")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
