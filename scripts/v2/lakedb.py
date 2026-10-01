@@ -41,22 +41,26 @@ class Lake:
     data: Path               # 新 lake 的 parquet 数据目录
     alias: str               # 默认别名
     legacy: Path | None      # 迁移前单体库（回滚 / 对拍）
-    rebuildable: bool        # 可重建 → 不进快照备份
+    # 2026-10-01（全项目 review 清理）：原 `rebuildable: bool`（注释「可重建 → 不进快照备份」）
+    # 是**死字段** —— 全仓零消费方，且语义已过时（在役 5 个 lake 全部纳入 light 快照档，
+    # 含曾标 True 的 `ind`；`bt` 已于 2026-09-29 退役删除、注册项暂留）。留着会误导
+    # 「ind 不进备份」——已删除。备份纳入范围以后端正本 `md_tools backup` 的 `LAKE_DIRS` 为准。
 
 
 LAKES: dict[str, Lake] = {
     "biz": Lake("biz", ROOT / "ducklake" / "catalog.db", ROOT / "ducklake" / "data",
-                "biz", None, False),
+                "biz", None),
     "fin": Lake("fin", ROOT / "ducklake_fin" / "catalog.db", ROOT / "ducklake_fin" / "data",
-                "fin", ROOT / "financial.duckdb", False),
+                "fin", ROOT / "financial.duckdb"),
     "idx": Lake("idx", ROOT / "ducklake_idx" / "catalog.db", ROOT / "ducklake_idx" / "data",
-                "idx", ROOT / "index.duckdb", False),
+                "idx", ROOT / "index.duckdb"),
     "pools": Lake("pools", ROOT / "ducklake_pools" / "catalog.db", ROOT / "ducklake_pools" / "data",
-                  "pool", ROOT / "pools.duckdb", False),
+                  "pool", ROOT / "pools.duckdb"),
     "ind": Lake("ind", ROOT / "ducklake_ind" / "catalog.db", ROOT / "ducklake_ind" / "data",
-                "ind", ROOT / "indicators.duckdb", True),
+                "ind", ROOT / "indicators.duckdb"),
+    # bt：注册项暂留、目录 2026-09-29 已删（挂载即失败）；保留供退役检测与错误文案引用
     "bt": Lake("bt", ROOT / "ducklake_bt" / "catalog.db", ROOT / "ducklake_bt" / "data",
-               "bt", ROOT / "backtest_kline.duckdb", True),
+               "bt", ROOT / "backtest_kline.duckdb"),
 }
 
 # 数据库形态；ADATA_DB_MODE=legacy 时所有 lake_attach 回落旧单体库（回滚一行）

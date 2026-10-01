@@ -213,8 +213,11 @@ def main() -> int:
                                  "给目录可体检 scratch/新建池库）")
     try:
         args = ap.parse_args()
-    except SystemExit:
-        return 2
+    except SystemExit as e:
+        # argparse 的 `--help` 走 SystemExit(0)（正常退出），真用法错误才是 2 ——
+        # 2026-10-01 全项目 review：原 `return 2` 把 --help 也判成 bad_args，
+        # 是 CLI接口规范 §6「-h/--help rc=0」在 36 个脚本里仅有的 2 例例外之一。
+        return 0 if e.code in (0, None) else 2
     try:
         data = audit(args.db)
     except Exception as e:                                          # noqa: BLE001
@@ -228,8 +231,11 @@ def main() -> int:
         from pathlib import Path
         Path(args.out).write_text(md, encoding="utf-8")
     if args.json:
+        # 单行 envelope（2026-10-01 全项目 review 修复）：原 `indent=1` 输出多行 pretty JSON，
+        # 违反本项目「envelope 追加在最后一行」的机器接口约定（调用方按最后一行解析会拿到
+        # `}`）；CLI接口规范 §1 的 schema=1 也按单行理解。
         print(json.dumps({"schema": 1, "ok": not data["errors"], "command": "池库体检",
-                          "data": data}, ensure_ascii=False, indent=1))
+                          "data": data}, ensure_ascii=False))
     else:
         print(md)
         if args.out:

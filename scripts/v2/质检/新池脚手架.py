@@ -85,8 +85,10 @@ def main() -> int:
     ap.add_argument("--json", action="store_true")
     try:
         a = ap.parse_args()
-    except SystemExit:
-        return 2
+    except SystemExit as e:
+        # --help 走 SystemExit(0)（正常退出）；原一律 return 2 会把它判成 bad_args
+        # （2026-10-01 全项目 review：CLI接口规范 §6 的 --help rc=0 仅 2 例不符，本脚本其一）
+        return 0 if e.code in (0, None) else 2
 
     errs = []
     if not NAME_RE.match(a.name):
