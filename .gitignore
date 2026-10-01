@@ -61,7 +61,10 @@ apps/sim_train/
 # ---- 策略层 Python 运行器（阶段 2 打样，Rust 转正走阶段 3；方案 工作区/策略层设计_20260923）----
 apps/strategy/
 
-# 全测里 curve 的 next_seq 会推进 data/ 的 seq（journal 只读拦不住 seq 文件）——零消费，untrack 止脏
+# 2026-10-01 前：全测里 curve 的 next_seq 会推进 data/ 的 seq（当时的"只读"实为机器本地的
+# NTFS 属性，git 不记录，新克隆/快照恢复即失效）——零消费，untrack 止脏。
+# 现已由代码内判据兜住（journal::is_test_fixture_dir：夹具目录一律不记账、不推进 seq），
+# 本条保留仅为兼容旧机器上已生成的脏文件。
 apps/sim_train_rs/tests/fixtures/data/journal.jsonl.seq
 
 # ZCode 会话工具目录（plans 等，过程文件）

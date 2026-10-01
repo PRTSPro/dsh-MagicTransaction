@@ -288,6 +288,26 @@ fn actor_now(source: &str) -> String {
     })
 }
 
+/// `data_dir()` 是否指向**契约测试夹具**（`tests/fixtures/data`）。
+///
+/// 2026-10-01（全项目 review 修复）：`tests/contract.rs` 用
+/// `SIM_TRAIN_DATA=<manifest>/tests/fixtures/data` **就地** spawn 真实二进制，而 `curve`
+/// 不在 `record_cli` 的 SKIP 名单里 → 每跑一次全测就往**主仓 track 的** `journal.jsonl`
+/// 追加一条带时间戳的会话，并使 `journal_matches_python_fixture` 从此恒失败
+/// （期望的 50 条 seq 10..59 变成 11..59 加一条时间戳新行），且越跑越脏。
+/// 此前唯一屏障是「fixtures/data 只读」这一**机器本地、不可版本化**的 NTFS 属性
+/// （git 只记 644/755，不记只读位；新克隆 / G 盘快照恢复 / checkout 重写都会丢）。
+/// 现改为**代码内判据**：夹具目录一律不记账、不推进 seq —— 任何机器与 CI 都成立。
+///
+/// ⚠️ 判据必须**精确到 `<...>/tests/fixtures/data` 结尾**：`web_contract.rs` 的工作目录是
+/// `tests/fixtures/work/web_rs_*`（真会记账，用于验 `/api/cmd` 的 seq 契约），
+/// 用 `contains("tests/fixtures")` 会连它一起免记账 → web golden 契约测试失败。
+fn is_test_fixture_dir(p: &std::path::Path) -> bool {
+    p.to_string_lossy()
+        .replace('\\', "/")
+        .ends_with("/tests/fixtures/data")
+}
+
 /// 对齐 journal.record（锁内分配 seq + 追加一行）；错误上抛由调用方静默
 pub fn record(
     session_name: &str,
@@ -297,6 +317,9 @@ pub fn record(
     rev: Option<i64>,
     source: &str,
 ) -> Result<i64, String> {
+    if is_test_fixture_dir(&crate::session::data_dir()) {
+        return Ok(0); // 契约测试夹具：只读语义，绝不落账（见 is_test_fixture_dir 注释）
+    }
     let _lk = Lock::acquire("journal")?;
     let seq = next_seq()?;
     let entry = json!({
