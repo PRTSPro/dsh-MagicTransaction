@@ -98,8 +98,11 @@ strategy.exe pool resolve mypool --from 20220101 --to 20260828
    （静默空池，见 新增池指南.md §4.2）。
 2. ✅ **中证系锚点日断崖 2026-10-01 已修**（曾波及全 5 个中证池 + csi800_mainboard + b2_lowvol_800，
    且 `universe_mode="daily"` 逐日列同样失真）—— 修复与防回归断言见 已知问题与陷阱.md §9。
-3. ⚠️ **`resolve --count --strict` 只对「池未物化」失败，对「请求时点 0 行」仍 rc=0** ——
-   月度池（如 `b2_lowvol_800`，末段止 2026-10-31）不 refresh 即次月静默空池。
+3. ✅ **`resolve --strict` 已覆盖「请求时点 0 行」**（2026-10-01 修复）：此前只对「规则池未物化
+   （intervals=0）」判 rejected，区间不覆盖时点仍 rc=0 —— 月度池（`b2_lowvol_800` 末段止
+   2026-10-31）不 refresh 就静默归零、而自检命令恰好放行。现 0 行即 rejected（不加 strict 仍
+   rc=0 + `warning` 字段）。同批修：`resolve --strict <名>` 曾报「缺少池名」（`--strict` 漏列
+   bool 旗标）、取值旗标缺值曾静默（`--at --count` 现报 bad_args）。
 4. **刷新节奏**：中证系每年 6/12 调样后重跑重建脚本 → `refresh`；**`b2_lowvol_800` 须月度 refresh**；
    预增池财报季（4/8/10 月）后重跑存档脚本 → `refresh`。新增池走 新增池指南.md。
 

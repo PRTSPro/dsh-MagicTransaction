@@ -1164,7 +1164,7 @@ fn do_resolve(db: &str, a: &ResolveArgs) -> Result<Value, String> {
     }
     // 静默空池防护（2026-09-30 实测登记）：规则池"一条区间都没有"= 未物化 / 物化失败 ——
     // 此时 resolve 返回 0 行**不代表当日无成分**（消费方会静默跑 0 笔）。默认给 warning，--strict 直接拒。
-    let empty_rule = {
+    let (empty_rule, total_iv) = {
         let (kind, iv): (String, i64) = conn
             .query_row(
                 "SELECT p.kind, (SELECT count(*) FROM pool_members m WHERE m.pool = p.name) \
@@ -1173,7 +1173,7 @@ fn do_resolve(db: &str, a: &ResolveArgs) -> Result<Value, String> {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .map_err(|e| map_dd(e, "池库"))?;
-        kind == "rule" && iv == 0
+        (kind == "rule" && iv == 0, iv)
     };
     if empty_rule && a.strict {
         return Err(rej(format!(
@@ -1235,6 +1235,21 @@ fn do_resolve(db: &str, a: &ResolveArgs) -> Result<Value, String> {
     let n = codes.len();
     if a.limit > 0 && codes.len() > a.limit {
         codes.truncate(a.limit);
+    }
+    // --strict 语义扩展（2026-10-01 全项目 review 修复）：原实现只对"规则池未物化
+    // （intervals=0）"判 rejected，对"区间不覆盖请求时点 → 0 行"仍 rc=0 ——
+    // pool-cli 技能承诺的"--strict = 0 行即失败（兜住静默空池）"不成立。实测
+    // `pool resolve b2_lowvol_800 --at 20261102 --count --strict` 输出 0 且 rc=0：
+    // 该池末段止 2026-10-31，月度不 refresh 就静默归零，而自检命令恰好放行。
+    // 现把"请求时点/区间 0 行"一并纳入 --strict（非 strict 仍 rc=0 + warning 字段）。
+    if a.strict && n == 0 && !empty_rule {
+        return Err(rej(format!(
+            "池 {0} 在请求的时点/区间解析为 **0 行**（池共 {1} 条区间）：\n\
+             · 若是规则池，多半是**物化区间未覆盖该时点**（如月度池未 refresh）→ 先 \
+             strategy pool refresh {0}；\n\
+             · 若确实该时点无成分，去掉 --strict 即按 0 行正常返回（带 warning）。",
+            a.name, total_iv
+        )));
     }
     let mut data = json!({"name": a.name, "mode": mode.clone(), "n": n});
     if let Some(o) = data.as_object_mut() {
@@ -1441,6 +1456,25 @@ fn run(db: &str, sub: &str, args: &[String]) -> Result<Value, String> {
             return Err(bad(format!("{sub} 未知参数 {a}（strategy pool --help）")));
         }
     }
+    // 取值旗标缺值 → bad_args（2026-10-01 全项目 review 修复）：此前 `--at` 不带值会让
+    // get() 静默返回 None → 调用方 unwrap_or_default() 以空串按"缺省全区间"执行
+    // （如 `resolve X --at` 静默变成全区间解析）；与 CLI接口规范 §6「取值旗标缺值 → bad_args」
+    // 冲突（同文件的 `--db` 反而会报错）。空串显式传值（如 --desc ""）仍允许。
+    const VALUE_FLAGS: &[&str] = &[
+        "--at", "--from", "--to", "--limit", "--sql", "--sql-file",
+        "--desc", "--asof", "--out", "--db",
+    ];
+    for (i, a) in args.iter().enumerate() {
+        if VALUE_FLAGS.contains(&a.as_str()) {
+            match args.get(i + 1) {
+                None => return Err(bad(format!("{a} 缺少取值（strategy pool --help）"))),
+                Some(v) if v.starts_with("--") => {
+                    return Err(bad(format!("{a} 缺少取值（下一个 token 是旗标 {v}）")));
+                }
+                _ => {}
+            }
+        }
+    }
 
     let __r = match sub {
         "init" => do_init(db),
@@ -1527,7 +1561,10 @@ fn run(db: &str, sub: &str, args: &[String]) -> Result<Value, String> {
             )
         }
         "resolve" => {
-            let name = one(pos_exact(&["--count"]), "resolve")?;
+            // 2026-10-01（全项目 review 修复）：`--strict` 是 **bool 旗标**，此前漏在
+            // bool_flags 里 → pos_exact 按"取值旗标"消耗 2 格，把池名一起吃掉，
+            // `resolve --strict <名>` 恒报「缺少池名」（同 `--count` 已是 bool 旗标）。
+            let name = one(pos_exact(&["--count", "--strict"]), "resolve")?;
             do_resolve(
                 db,
                 &ResolveArgs {
