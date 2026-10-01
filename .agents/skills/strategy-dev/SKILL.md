@@ -1,4 +1,4 @@
----
+﻿---
 name: strategy-dev
 description: A-data 策略开发手册(F:\A-data,对策略文件本身负责——建/改/迭代/上线)。本技能应在用户要求"写个策略/新策略上机"、"改策略/迭代策略/调参数再跑"、"跑研发循环/loop/回应审阅门/确认上线"、"防前视/信号形态/滞回/事件驱动怎么写"、"策略文件结构",或提到 CONFIG、REQUIRES、signals(ctx)、decide、manage(ctx)、params_override、loop init/step/review、NOTES.md 时使用。回测怎么跑/复现/产物解读走 backtest-cli;股票池走 pool-cli;行情与指标数据走 data-cli。
 whenToUse: '当用户说「写个策略/改策略/迭代策略/新策略上机/上线确认/策略文件怎么写/信号防前视/研发循环/loop」等,或 Agent 需要新建、修改 F:\A-data\apps\strategy\examples\ 下的策略文件、驱动 loop 研发循环时。回测执行与产物解读走 backtest-cli。'
@@ -86,8 +86,8 @@ python -m strategy loop journal --work <dir> [--since-seq N] [--json]
 - 退出码映射 `BadArgs→2 / StrategyError→1 / 兜底→3`,envelope 照抄 `apps\strategy\cli.py`
   的 `_ok()/_err()` 不改 schema;**口径变更(费用/舍入/撮合规则)必须走 `crates\sim_core`**
   (sim_train_rs 与 strategy_rs 共用,防口径分裂),两侧 golden 互验后才能动引擎;改完四环必过。
-- 任何策略层代码改动后:跑 `apps\strategy\tests\run_all.py`(总入口,**5 套件 146 例** = core 26 /
-  manage 31 / universe 51 / loop 15 / reports 23;退出码 0/1 可直接作门禁)。
+- 任何策略层代码改动后:跑 `apps\strategy\tests\run_all.py`(总入口,**5 套件 153 例** = core 26 /
+  manage 38 / universe 51 / loop 15 / reports 23;退出码 0/1 可直接作门禁)。
   ⚠ 2026-10-01 起才有总入口 —— 此前只跑 `run_tests.py`(26 例),另四个文件长期无人跑,
   `test_manage.py` 曾有 1 个 FAIL(拒单剪枝时间键与 merge 判据分裂 → pruned 静默为 0)未被发现。
   改了管线**必做
