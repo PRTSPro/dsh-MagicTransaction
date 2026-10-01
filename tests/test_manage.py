@@ -267,6 +267,38 @@ def main() -> int:
             ok("无 manage 走单遍（无 manage 键）", "manage" not in res3)
             ok("无 manage：信号下跌沿自动卖", res3["stats"]["trades"] == 4, res3["stats"])
 
+    print("\n[9] 账户视图价格尺度（2026-10-01 review：pos/positions/timeline 补 *_hfq 列）")
+    _d9 = tempfile.mkdtemp(prefix="mg_scale_")
+    _bars = pd.DataFrame([
+        ("600000.SH", "2024-01-02", 10.0, 2.0),      # close（后复权）, adj_factor
+        ("600000.SH", "2024-01-03", 20.4, 2.0),
+    ], columns=["ts_code", "time", "close", "adj_factor"])
+    _bp = os.path.join(_d9, "bars.day.parquet")
+    _bars.to_parquet(_bp, index=False)
+    _stt = _state_from_df(_pos_df())
+    _c = ManageCtx(_stt, "2024-01-03", _stt.held_at("2024-01-03"), {}, bars_path=_bp)
+    _p = _c.pos("600000.SH")
+    ok("pos().close_hfq = close × 当日 adj_factor（与 code_bars 同尺度）",
+       abs(_p["close_hfq"] - 20.4) < 1e-9, _p)
+    ok("pos().entry_price_hfq = entry_price × 入场日因子",
+       abs(_p["entry_price_hfq"] - 20.0) < 1e-9, _p)
+    ok("pos() 原列仍是原始价（零破坏）",
+       abs(_p["close"] - 10.2) < 1e-9 and abs(_p["entry_price"] - 10.0) < 1e-9, _p)
+    _pdf = _c.positions()
+    ok("positions() 带 *_hfq 两列",
+       "close_hfq" in _pdf.columns and "entry_price_hfq" in _pdf.columns, list(_pdf.columns))
+    _tl = _c.timeline()
+    _r0 = _tl.loc[_tl["date"] == "2024-01-02", "close_hfq"].iloc[0]
+    ok("timeline() 按各自 bar 日换算", abs(_r0 - 20.0) < 1e-9, _r0)
+    _c1 = ManageCtx(_stt, "2024-01-02", _stt.held_at("2024-01-02"), {}, bars_path=_bp)
+    _p1 = _c1.positions()
+    ok("无法取因子的标的（不在 bars 物化集）→ 保守按 1.0",
+       abs(_p1.loc[_p1["ts_code"] == "600001.SH", "close_hfq"].iloc[0] - 20.0) < 1e-9)
+    _bars.drop(columns=["adj_factor"]).to_parquet(_bp, index=False)
+    _c2 = ManageCtx(_stt, "2024-01-03", _stt.held_at("2024-01-03"), {}, bars_path=_bp)
+    ok("bars 无 adj_factor 列（旧快照/单尺度）→ 不新增列，逐位向后兼容",
+       "close_hfq" not in _c2.positions().columns)
+
     print(f"\n结果：PASS={PASS} FAIL={FAIL}")
     return 1 if FAIL else 0
 

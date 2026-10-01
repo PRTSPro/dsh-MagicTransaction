@@ -107,19 +107,65 @@ class ManageCtx:
     # ---------- 只读视图 ----------
 
     def pos(self, code: str) -> dict[str, Any] | None:
+        """单标的持仓 dict 或 None。
+
+        **价格口径（2026-10-01 明确）**：`entry_price` / `close` 是引擎 state 口径 =
+        **原始价**（成交价与当日市值价），与 `code_bars()/field()` 的 **后复权** 列
+        **相差该票 adj_factor**（实锤：000001.SZ 2026-08-28 state.close=11.65 vs
+        bars.close=1619.44）。比值型运算（盈亏%）不受影响；**绝对量运算**
+        （如 `close - k*atr`、与 `code_bars().close` 直接比较）必须先统一口径 ——
+        用下面同时返回的 `entry_price_hfq` / `close_hfq`，它们已换算到 bars 价格列口径。
+        """
         row = self._held.loc[self._held["ts_code"] == code]
         if row.empty:
             return None
         r = row.iloc[0]
-        return {"ts_code": code, "qty": int(r["qty"]), "entry_price": float(r["entry_price"]),
-                "entry_date": str(r["entry_date"]), "close": float(r["close"])}
+        out = {"ts_code": code, "qty": int(r["qty"]), "entry_price": float(r["entry_price"]),
+               "entry_date": str(r["entry_date"]), "close": float(r["close"])}
+        scaled = self._hfq_scale(row.iloc[[0]])
+        for col in ("close_hfq", "entry_price_hfq"):
+            if col in scaled.columns:
+                out[col] = float(scaled.iloc[0][col])
+        return out
 
     def positions(self) -> pd.DataFrame:
-        return self._held.copy()
+        """当前持仓表（state 口径 = **原始价**）+ 换算列 `entry_price_hfq`/`close_hfq`。
+
+        口径说明同 `pos()`：原列供账户/绝对量场景，`*_hfq` 列供与 `code_bars()` 同尺度比较。
+        """
+        return self._hfq_scale(self._held.copy())
 
     def timeline(self) -> pd.DataFrame:
-        """持有期逐 bar 表（positions 同构）—— 向量化/批量计算用。"""
-        return self._state.positions.copy()
+        """持有期逐 bar 表（positions 同构，逐 bar 版本）—— 向量化/批量计算用。
+
+        同 `positions()`：原列 = 原始价，`entry_price_hfq`/`close_hfq` = bars 价格列口径。
+        """
+        return self._hfq_scale(self._state.positions.copy())
+
+    def _hfq_scale(self, df: pd.DataFrame) -> pd.DataFrame:
+        """给账户视图补 `*_hfq` 列（原始价 × 当日 adj_factor → 与 `code_bars()` 同尺度）。
+
+        - `close_hfq` 按行内 `date`（timeline 逐 bar；positions 无 date 列时用 `self.today`）；
+        - `entry_price_hfq` 按 `entry_date`；
+        - bars 无 `adj_factor` 列（旧快照/单尺度）→ 原样返回（不新增列），行为逐位向后兼容。
+        """
+        if df.empty or "close" not in df.columns:
+            return df
+        out = df.copy()
+        rows = pd.DataFrame({"ts_code": out["ts_code"].astype(str), "date": str(self.today)})
+        if "date" in out.columns:
+            rows["date"] = out["date"].astype(str).str[:10]
+        close_adj = self._adj_factors(rows)
+        if close_adj is None:
+            return df
+        out["close_hfq"] = out["close"].astype("float64") * close_adj.to_numpy()
+        if "entry_price" in out.columns and "entry_date" in out.columns:
+            pairs = pd.DataFrame({"ts_code": out["ts_code"].astype(str),
+                                  "date": out["entry_date"].astype(str).str[:10]})
+            ea = self._adj_factors(pairs)
+            if ea is not None:
+                out["entry_price_hfq"] = out["entry_price"].astype("float64") * ea.to_numpy()
+        return out
 
     def equity(self) -> pd.DataFrame:
         """日级权益表（date/cash/equity + 预格式化 `_d` 日期串，供字符串比较）。"""
@@ -151,15 +197,17 @@ class ManageCtx:
         b["time"] = b["time"].astype(str)
         b["date"] = b["date"].astype(str)
         b["raw_price"] = b["price"]
-        adj = self._anchor_adj_factors(b)
+        adj = self._adj_factors(b)
         if adj is not None:
             b["price"] = b["price"] * adj
         return b.sort_values(["time", "ts_code"]).reset_index(drop=True)
 
-    def _anchor_adj_factors(self, anchors: pd.DataFrame) -> "pd.Series | None":
-        """锚点成交日的复权因子（原始价 → bars 价格列口径）；bars 无该列时返回 None。
+    def _adj_factors(self, pairs: pd.DataFrame) -> "pd.Series | None":
+        """按 (ts_code, date) 取当日复权因子（原始价 → bars 价格列口径）；bars 无该列时返回 None。
 
-        只读锚点涉及标的（≈百行级），跨事件缓存于 `self._cache["anchor_adj"]`。
+        `pairs` 需含 `ts_code` 与 `date` 两列（date 取前 10 位）。
+        调用方：`anchors()`（锚点成交日）、`_hfq_scale()`（账户视图当日/入场日）。
+        只读物化 bars 的 (ts_code, date, adj_factor) 三列，跨事件缓存于 `self._cache["anchor_adj"]`。
         """
         if "anchor_adj" in self._cache:
             cached = self._cache["anchor_adj"]
@@ -183,12 +231,12 @@ class ManageCtx:
             self._cache["anchor_adj"] = cached
         if cached is None:
             return None
-        key = pd.MultiIndex.from_arrays([anchors["ts_code"], anchors["date"].str[:10]])
+        key = pd.MultiIndex.from_arrays([pairs["ts_code"], pairs["date"].astype(str).str[:10]])
         m = cached.assign(d=cached["d"].str[:10]).drop_duplicates(["ts_code", "d"])
         m = m.set_index(pd.MultiIndex.from_arrays([m["ts_code"], m["d"]]))["adj_factor"]
         out = m.reindex(key).to_numpy(dtype=float)
         # 找不到因子（停牌/不在物化集）→ 视为 1.0（不换算，宁可保守也不引入错尺度）
-        return pd.Series(out, index=anchors.index).fillna(1.0)
+        return pd.Series(out, index=pairs.index).fillna(1.0)
 
     # ---------- bars 快照字段（含指标列，惰性 + 跨事件缓存） ----------
 
