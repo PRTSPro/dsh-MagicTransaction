@@ -1461,8 +1461,16 @@ fn run(db: &str, sub: &str, args: &[String]) -> Result<Value, String> {
     // （如 `resolve X --at` 静默变成全区间解析）；与 CLI接口规范 §6「取值旗标缺值 → bad_args」
     // 冲突（同文件的 `--db` 反而会报错）。空串显式传值（如 --desc ""）仍允许。
     const VALUE_FLAGS: &[&str] = &[
-        "--at", "--from", "--to", "--limit", "--sql", "--sql-file",
-        "--desc", "--asof", "--out", "--db",
+        "--at",
+        "--from",
+        "--to",
+        "--limit",
+        "--sql",
+        "--sql-file",
+        "--desc",
+        "--asof",
+        "--out",
+        "--db",
     ];
     for (i, a) in args.iter().enumerate() {
         if VALUE_FLAGS.contains(&a.as_str()) {
