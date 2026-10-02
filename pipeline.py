@@ -222,6 +222,16 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         # 加密域（2026-10-02）：独立成域，**不走** A 股任何环节（池/fin_sql/xdxr/指标）。
         # 时间 UTC naive、无复权（恒等双视图）、7×24 无停牌涨跌停 —— 见 sources 段注释。
         market = "crypto"
+        # 成交口径缺省取**引擎自身的缺省**（`CryptoCfg::fill_mode = NextOpen`），
+        # 而不是上面那行给 A 股定的 `close`：
+        #   ① 加密 7×24 没有收盘竞价，「次根开盘」比「当根收盘」更贴近真实成交；
+        #   ② 示例策略 `crypto_momentum.py` 的注释本就写明「成交错位由引擎承担
+        #      （fill_mode=next_open）」—— 管线按 close 传与策略自己的文档相矛盾；
+        #   ③ 2026-10-02 审查实测：同策略 2 年，close 与 next_open 的结论会**翻转**
+        #      （前者曾因引擎 bug 取当根开盘而虚高到 +2749%），故必须显式定清楚。
+        # 调用侧显式给 `fill_mode` 时**不覆盖**（尊重显式意图）。
+        if "fill_mode" not in pl:
+            fill_mode = "next_open"
         _cf = crypto_freq(bars_in)
         # 守卫①：**两域不混跑**。universe 里同时出现 crypto: 与 pool:/裸代码 = 配置矛盾
         # （一个回测只能属于一个市场），fail-closed 而不是"忽略另一边的项"。

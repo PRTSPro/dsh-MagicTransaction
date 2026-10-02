@@ -239,6 +239,52 @@ with tempfile.TemporaryDirectory() as td:
     ok("merge 后同刻卖先于买",
        list(out.sort_values(["time"])["action"]) == ["buy", "sell"] or len(out) == 2)
 
+# ---------------------------------------------------------------- ⑤b 反手经 merge
+print("\n== ⑤b 🔴 target 反手经 merge 后仍是两条（2026-10-02 审查修的真 bug）==")
+# 原 bug：`merge` 按 (time, ts_code, action) 去重，把反手的两条同刻 sell 折叠成一条
+# ⇒ `ctx.target(sym,"short")` 静默退化成「平仓」。原先的测试只断言 **merge 之前**
+# ctx 发出了两条，所以全绿也发现不了 —— 这条必须走 merge。
+with tempfile.TemporaryDirectory() as td:
+    c = _ctx(_mk_state(Path(td) / "s"))          # 持多
+    c.target("BTCUSDT", "short")
+    raw = c._decisions
+    ok("ctx 侧发出两条", len(raw) == 2, raw)
+    ok("两条带不同 step", {r["step"] for r in raw} == {0, 1},
+       [r["step"] for r in raw])
+
+    mgr = _Mgr(pd.DataFrame(raw, columns=["ts_code", "time", "action", "qty", "frac",
+                                          "note", "step"]))
+    entries = pd.DataFrame([{"ts_code": "BTCUSDT", "time": "2026-09-30 00:00:00",
+                             "action": "buy", "qty": None, "frac": None, "note": ""}])
+    out = merge(entries, mgr)
+    sells = out.loc[out["action"] == "sell"]
+    ok("🔴 merge 后 sell 仍为两条（反手需要平多+开空）", len(sells) == 2,
+       out.to_dict("records"))
+    ok("merge 输出不含内部列 step（不落盘给引擎）", "step" not in out.columns,
+       list(out.columns))
+
+    # 反向对照：不带 step 的两条同刻 sell 仍应被去重（跨来源消重能力没丢）
+    mgr2 = _Mgr(pd.DataFrame([
+        {"ts_code": "BTCUSDT", "time": "2026-10-01 00:00:00", "action": "sell",
+         "qty": None, "frac": None, "note": "a", "step": None},
+        {"ts_code": "BTCUSDT", "time": "2026-10-01 00:00:00", "action": "sell",
+         "qty": None, "frac": None, "note": "b", "step": None},
+    ], columns=["ts_code", "time", "action", "qty", "frac", "note", "step"]))
+    out2 = merge(entries, mgr2)
+    ok("无 step 的重复决策仍被去重（消重能力未丢）",
+       len(out2.loc[out2["action"] == "sell"]) == 1, out2.to_dict("records"))
+
+    # A 股侧（决策表无 step 列）仍应与改动前逐位一致
+    mgr3 = _Mgr(pd.DataFrame([
+        {"ts_code": "BTCUSDT", "time": "2026-10-01 00:00:00", "action": "sell",
+         "qty": None, "frac": None, "note": "x"},
+        {"ts_code": "BTCUSDT", "time": "2026-10-01 00:00:00", "action": "sell",
+         "qty": None, "frac": None, "note": "y"},
+    ], columns=["ts_code", "time", "action", "qty", "frac", "note"]))
+    out3 = merge(entries, mgr3)
+    ok("A 股式决策表（无 step 列）行为不变",
+       len(out3.loc[out3["action"] == "sell"]) == 1, out3.to_dict("records"))
+
 # ---------------------------------------------------------------- ⑥ 端到端
 print("\n== ⑥ 端到端：真跑一次加密两遍管线 ==")
 if not CRYPTO_CATALOG.exists():

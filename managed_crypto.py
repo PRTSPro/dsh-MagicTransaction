@@ -248,7 +248,7 @@ class CryptoManageCtx:
     # ---------- 决策 ----------
 
     def _emit(self, symbol: str, action: str, *, frac: float | None,
-              reason: str, at: str | None) -> None:
+              reason: str, at: str | None, step: int | None = None) -> None:
         self._decisions.append({
             "ts_code": symbol,               # 决策契约的通用键；加密域承载 symbol
             "time": str(at or self.today),
@@ -256,24 +256,32 @@ class CryptoManageCtx:
             "qty": None,                     # 加密小数仓位走 frac（引擎 qty 是 i64）
             "frac": None if frac is None else float(frac),
             "note": reason,
+            # `step`：**同刻同标的同 action 的序号** —— 让「刻意多步」与「重复决策」
+            # 在 `merge` 的去重里能区分开（详见 managed.merge 的注释）。
+            # 只有 `target()` 反手会用到（0=平旧、1=开新）；其余决策为 None。
+            "step": step,
         })
 
-    def close(self, symbol: str, reason: str = "", at: str | None = None) -> None:
+    def close(self, symbol: str, reason: str = "", at: str | None = None,
+              *, step: int | None = None) -> None:
         """**平掉当前持仓**（全平 —— 引擎 `pf.close` 不接受部分量）。
 
         按当前方向自动选 action：持多 → `sell`；持空 → `buy`。
         ⚠️ 空仓时调用是**开仓**（`sell` 在空仓时开空）—— 故本方法先查方向，
         空仓直接报错，避免"想平仓结果开了空"。
+
+        `step` 由 `target()` 内部传入（同刻多步的序号）；策略直接调用时留空。
         """
         p = self.pos(symbol)
         if p is None:
             raise BadArgs(f"ctx.close({symbol}) 但当前未持有 —— 空仓发 sell 会**开空**，"
                           f"不是平仓。要开仓请用 ctx.open()/ctx.target()")
         self._emit(symbol, "sell" if p["direction"] == "long" else "buy",
-                   frac=None, reason=reason or "平仓", at=at)
+                   frac=None, reason=reason or "平仓", at=at, step=step)
 
     def open(self, symbol: str, direction: str, frac: float | None = None,
-             reason: str = "", at: str | None = None) -> None:
+             reason: str = "", at: str | None = None,
+             *, step: int | None = None) -> None:
         """开/加仓到指定方向。`frac` = 投入**可用现金**的比例作为保证金（引擎口径）。
 
         ⚠️ 已持同向时是**加仓**；已持反向时引擎会**平掉**（一步），要反手请用 `target()`。
@@ -283,7 +291,7 @@ class CryptoManageCtx:
         if frac is not None and not (0.0 < frac <= 1.0):
             raise BadArgs(f"ctx.open 的 frac 须在 (0,1]，实际 {frac!r}")
         self._emit(symbol, "buy" if direction == "long" else "sell",
-                   frac=frac, reason=reason or f"开{direction}", at=at)
+                   frac=frac, reason=reason or f"开{direction}", at=at, step=step)
 
     def target(self, symbol: str, direction: str, frac: float | None = None,
                reason: str = "", at: str | None = None) -> None:
@@ -291,6 +299,10 @@ class CryptoManageCtx:
 
         引擎协议是「每条决策朝目标走**一步**」（`sell` 持多时只平多，不反手），
         故反手需要**两条**决策 —— 本方法替你发。详见模块头部的对照表。
+
+        🔴 两条决策带 `step` 序号（0=平旧、1=开新）。**没有它这两条会在 `merge` 的
+        `(time, ts_code, action)` 去重里被折叠成一条**，反手静默退化成平仓
+        （2026-10-02 审查发现的真 bug，见 `managed.merge` 的注释）。
         """
         if direction not in ("long", "short", "flat"):
             raise BadArgs(f"ctx.target 的 direction 须为 'long'/'short'/'flat'，实际 {direction!r}")
@@ -302,9 +314,11 @@ class CryptoManageCtx:
             self.close(symbol, reason=reason or "平仓", at=at)
             return
         if cur != "flat":
-            # 第一步：平掉当前反向持仓（发一条；下一步才开新方向）
-            self.close(symbol, reason=reason or "反手-平", at=at)
-        self.open(symbol, direction, frac=frac, reason=reason or f"反手-开{direction}", at=at)
+            # 第一步：平掉当前反向持仓（step=0）
+            self.close(symbol, reason=reason or "反手-平", at=at, step=0)
+        # 第二步：开新方向（step=1；无旧仓时也标 1，与"平旧"永不同键）
+        self.open(symbol, direction, frac=frac,
+                  reason=reason or f"反手-开{direction}", at=at, step=1)
 
     def close_all(self, reason: str = "", at: str | None = None) -> None:
         """平掉全部持仓。"""
@@ -341,6 +355,7 @@ def run_manage_crypto(strategy: LoadedStrategy, state_dir: str | os.PathLike,
         except Exception as e:  # noqa: BLE001 —— 策略代码错误归 bad_args（与 signals 同口径）
             raise BadArgs(f"manage(ctx) 执行失败 @ {t}：{type(e).__name__}: {e}") from e
         decisions.extend(ctx._decisions)  # noqa: SLF001 —— 同一模块内的收集
-    dec = pd.DataFrame(decisions, columns=["ts_code", "time", "action", "qty", "frac", "note"])
+    dec = pd.DataFrame(decisions,
+                       columns=["ts_code", "time", "action", "qty", "frac", "note", "step"])
     return CryptoManageResult(decisions=dec, events=len(events),
                               seconds=time.perf_counter() - t0)

@@ -620,7 +620,19 @@ def merge(entries: pd.DataFrame, mgr: ManageResult,
     _cols = ["ts_code", "time", "action", "qty", "frac", "note"]
     if "prio" in df.columns:
         _cols.append("prio")
-    parts = [df[_cols]]
+    # `step`：**同刻同标的同 action 的序号**，只参与下面的去重键、不进 `_cols`（不落盘给引擎）。
+    #
+    # 🔴 为什么需要它（2026-10-02 审查修的真 bug）：加密的 `ctx.target()` 反手要发
+    #    **两条同刻 sell**（先平多、再开空 —— 引擎协议是「每条决策朝目标走一步」），
+    #    而原去重键 `(time, ts_code, action)` 把两条**当成重复**、只留第一条
+    #    ⇒ `target(sym,"short")` 静默退化成「平仓」。实测复现：发 2 条 → merge 后 1 条。
+    #
+    #    去重本身不能删：它要挡的是**跨来源**重复（信号 entries 与 manage 对同一标的
+    #    同刻发同向单）。所以给「刻意多步」一个显式区分位，而不是放宽判据。
+    #    A 股侧不产 `step`（恒 NA）→ 去重键与改动前逐位等价。
+    df = df.copy()
+    df["step"] = pd.NA
+    parts = [df[_cols + ["step"]]]
     if not mgr.decisions.empty:
         mg = mgr.decisions.copy()
         for col in ("qty", "frac", "note"):
@@ -631,11 +643,14 @@ def merge(entries: pd.DataFrame, mgr: ManageResult,
         mg["frac"] = mg["frac"].astype("Float64")
         if "prio" in df.columns:
             mg["prio"] = pd.NA
-        parts.append(mg[_cols])
+        # manage 侧未声明 step 的（A 股全部、加密非 target 的）也置 NA
+        mg["step"] = pd.to_numeric(mg.get("step"), errors="coerce").astype("Int64") \
+            if "step" in mg.columns else pd.NA
+        parts.append(mg[_cols + ["step"]])
     out = pd.concat(parts, ignore_index=True)
     out["_rank"] = out["action"].map(_side_rank)
     out = (out.sort_values(["time", "_rank", "ts_code"], kind="stable")
               .drop(columns="_rank")
-              .drop_duplicates(subset=["time", "ts_code", "action"], keep="first")
+              .drop_duplicates(subset=["time", "ts_code", "action", "step"], keep="first")
               .reset_index(drop=True))
     return out[_cols]
