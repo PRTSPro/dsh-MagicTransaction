@@ -33,7 +33,7 @@
 | v2 管线配方（日更十步 / 质检 / 财务） | .agents/docs/高频任务配方.md |
 | CLI 接口规范（envelope schema=1 / 退出码 0-3 / status 口径） | .agents/docs/CLI接口规范.md |
 | 已知陷阱全集（动手前命中场景先查） | .agents/docs/已知陷阱.md |
-| **全项目门禁 / 交付前自检**（数据层 T1~T10 · 池库 · **加密域** · 技能 · 健康检查 · 策略层 8 套件 · Rust 四环） | `scripts\v2\质检\门禁.py [--fast] [--json]`（2026-10-01 review #28 新增；**2026-10-02 加入加密域，共 8 个域**） |
+| **全项目门禁 / 交付前自检**（数据层 T1~T10 · 池库 · **加密域** · 技能 · 健康检查 · 策略层 8 套件 · Rust 四环） | `scripts\v2\质检\门禁.py [--fast] [--json]`（2026-10-01 review #28 新增；**2026-10-02 加入加密域（第 8 个）与「制品新鲜度」（第 9 个）**） |
 | 工作区目录 / 命名 / 存放边界细则 | .agents/docs/文件与工作区约定.md |
 | sim_train 迁移进度 / 契约映射（Python→Rust） | .agents/docs/sim_train迁Rust契约映射.md |
 | 回测产物规范（策略层，参照 CHESHI 规则） | .agents/docs/回测产物规范.md |
@@ -68,7 +68,7 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4311 交易日，202
 > 给了 2h/3h 阈值，结果刚跑完日更 3 小时就报 stale —— **长期误报会训练人忽略告警**。
 > ⚠️ **加密的三条硬边界（写死，勿凭直觉）**：
 > ① **时间一律 UTC naive**，日频 date = **UTC 日**，与 A 股 `Asia/Shanghai` 交易日**正交**；
-> ② 资金费率是 **per-8h 小数**，**年化 = rate × 3 × 365**（不是 ×252、也不是 ×365）；
+> ② 资金费率是 **per-8h 小数**，**年化 = rate × 3 × 365**（不是 ×244、也不是 ×365）；
 > ⚠️ **但结算周期不都是 8h**（2026-10-02 扩库实测）：Binance 会在高波动期把某些合约调成 **4h**
 > —— 实测 20 只里 3 只（ENA/MOVR/TAOUSDT）是 `[0,4,8,12,16,20]`、一天 6 次。
 > ⇒ **要准确必须用 `--funding` 真实费率表**（按表里实际时刻结）；`--funding-rate` 固定路径
@@ -143,6 +143,33 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4311 交易日，202
 > 实测（名义 5 万 × 0.1% × 2 次）权益掉 **200** 而实付 **100**，比值 2.0000；修后 1.0000。
 > 回归 `funding_hits_equity_exactly_once`（含**平仓后**现金差）+ `funding_does_not_change_liquidation_price`
 > （强平是纯价格判定，不读 `p.margin`，故去掉那行不削弱风控）。
+> **全项目深度审查（2026-10-02，16 子代理：8 路审查 + 8 路对抗证伪）**：71 条提出 / **67 条确认** /
+> 4 条证伪剔除，报告 `工作区\加密支持_20261002\审查报告_全项目_20261002.md`。**已修项**：
+> 🔴 **成交价前视**：`engine_crypto` 的 `FillMode::Close` 曾落进 `_ =>` 兜底取**当根开盘**，
+> 而信号用当根 `close`、决策时刻也标在该 bar ⇒ 一根 bar 的前视（对照 A 股 `engine.rs` 用
+> `exec_close()`）。实测同策略 2 年：缺省 close 下 +2749%（夏普 6.83）vs next_open −38%（−0.80）。
+> **管线缺省已改为加密域用 `next_open`**（引擎自身缺省；示例策略注释本就写 next_open）。
+> 🔴 **1d 资金费只结 1 次/天**：固定费率路径恒传 `funding_settlements(None, ..)` = 1，
+> 而 1d bar 时刻恒 `00:00` ⇒ 每天 1 次（真实 3 次、低估 2/3）。已加 `infer_bar_span_hours`
+> 从时刻网格推跨度（1d → 3 次/天；4h → 3 次/天；1h/1m → 槽位各 1 次）。
+> 🔴 **`ctx.target()` 反手被 `merge` 去重折叠成平仓**：反手要发**两条同刻 sell**，
+> 而 `merge` 按 `(time, ts_code, action)` 去重吃掉第二条 ⇒ `target(sym,"short")` 静默变平仓。
+> 已加 `step` 列（同刻同标的同 action 的序号，**只参与去重键、不落盘**）；A 股不产 step ⇒ 行为不变。
+> 🔴 **`positions.parquet` 3× 膨胀**（逐 bar 对全部持仓落行）：实测 77,892 行 / 25,964 唯一，
+> **16,244 组 `mark_price` 互相矛盾**，而 `ctx.pos()` 取 `iloc[0]` 恰好拿**陈旧价**。
+> 已改为**每时刻落一次** + 落盘前 `(time,symbol)` 唯一性断言（fail-closed）。
+> 🔴 **`equity` 日级 `margin_used`/`unrealized` 用次日首根 bar 的状态**：恒等式最大残差 657,483
+> （本金 1e6）、399/731 行破恒等式。已与 `prev_cash/prev_eq` 并列回填。
+> 🔴 **加密日更把未走完的当日记 `ok`** ⇒ 尾段**永不重取**（实测 1m 当日只 146 根止于 02:25、
+> 账本 `created_at` 恰 02:25:44）。已改为记 `partial`（`logged_days` 只认 ok ⇒ 下次仍重取）。
+> 🟠 **两域旗标静默互串**：A 股丢 8 个加密旗标（实测与不带**逐字节相同**、rc=0）、
+> 加密丢 4 个 A 股旗标。已加 `*_explicit` 标记 + 分派时 fail-closed。
+> 🟠 **门禁不建制品** ⇒ e2e/对拍跑**旧 exe**（实测在盘制品不含资金费修复、门禁全绿）。
+> 已加第 9 个域「制品新鲜度」（产物必须 >= 依赖的最新 `.rs`，报明是哪个源文件更新）。
+> 🟠 **overview 年化写死 ×3×365** 而质检 C4 按间隔判 ⇒ 4h 合约少算一半
+> （TAOUSDT 5.48% → 实测 **11.21%**）。已改为从 `funding` 表算 `funding_per_day`。
+> ⚠️ **资金费可把现金扣成负数且不触发强平**（模型允许透支，与参考实现同）——
+> 高费率 + 满仓时 `cash_final` 会等于 `-funding_paid`；已在对拍测试里显式提示，未改行为。
 > **回测冻结 K 线库 `ducklake_bt\` 已于 2026-09-29 退役删除**（2026-09-27 新增 → 2026-09-29 迁 lake
 > 完成并逐表对拍 PASS：8 表 / `day_qfq` 1,467 万行 · `min5_qfq` 5.35 亿行、2016~2026 **前复权**
 > 5/15/30/60min + 日线 2009 起、锚定 2026-09-24，**曾 22.16 GB**；与旧 `backtest_kline.duckdb` 一并
@@ -221,7 +248,7 @@ review #56 的数，原写"16 个脚本"曾把 `lakedb.py` 里的**定义**也�
 ## 硬约束（违反会出错或损坏数据）
 
 1. **查询一律 `read_only=True` 打开 duckdb**（**全线已 lake 化，2026-09-29**：业务层 biz +
-   fin/idx/pools/ind **在役五个 lake** + **`crypto`（2026-10-02 新增第 6 个在役 lake）** 都是 DuckLake
+   fin/idx/pools/ind/crypto **在役六个 lake**（`crypto` 为 2026-10-02 新增）都是 DuckLake
    （**注册项共七条**，其中 **`bt` 目录已于 2026-09-29
    退役删除**、注册项暂留、挂载即失败）；
    旧单体 `.duckdb` 已于 2026-09-29 删除，
@@ -306,8 +333,9 @@ review #56 的数，原写"16 个脚本"曾把 `lakedb.py` 里的**定义**也�
    分钟装配切业务层（`bars_intraday="lake[:5min|:15min|:30min]"`，2009-01-05 起），
    `ducklake_bt` 冻结库退役删除、`bars="kline"` fail fast；新增收益率路径 oracle
    `apps\strategy\returns_oracle.py`（因子研究快路径 + 撮合引擎的独立验收基准；**2026-09-30 起有 CLI**：`python -m strategy returns --bars F --weights F`（**须在 `F:\A-data\apps` 下运行**，否则 `No module named strategy`），此前只能 import）；
-   策略层测试总入口 **`apps\strategy\tests\run_all.py`**（2026-10-01 review #4 新增：core/manage/universe/loop/reports **5 套件 154 例**，
-   退出码可作门禁；**2026-10-02 增 `crypto`(49) / `crypto_xcheck`(10) / `crypto_manage`(31) → 8 套件 244 例**；
+   策略层测试总入口 **`apps\strategy\tests\run_all.py`**（2026-10-01 review #4 新增：core/manage/universe/loop/reports 5 套件 + **2026-10-02 增 `crypto` / `crypto_xcheck` /
+   `crypto_manage` → 共 8 套件**，逐套件实测：core 26 / manage 38 / universe 52 / loop 15 /
+   reports 23 / crypto 49 / crypto_xcheck 13 / crypto_manage 42 = **258 例**，退出码可作门禁；
    `crypto_manage` 含**端到端真跑一次加密两遍管线**（~60s，是套件里最慢的一个））；
    改造记录与三种口径对拍 `工作区\回测复权口径_20260929\实施记录_复权口径改造.md`。
    财务 PIT 口径下推为**口径正本** `apps\strategy\fin_sql\fin_point_views.sql`（事件溯源，
@@ -438,7 +466,7 @@ review #56 的数，原写"16 个脚本"曾把 `lakedb.py` 里的**定义**也�
   → 永不硬链接（共享 inode 会让旧快照跟着变）；parquet 事实层走 `.tmp`+`os.replace`（新 inode）可安全硬链接
 - **DuckDB 1.5.5 里 `rows` 是保留字**：`count(*) rows` 报 Parser Error；被 try/except 包住时**静默失败**
   （2026-09-27 探针 213 个月全灭却只打印空结果）→ 别名用 `n_rows`，探针 except 分支必须打印错误
-- **DuckLake（在役 5 库全 lake：biz/fin/idx/pools/ind，2026-09-29；`bt` 注册项暂留、目录已删）
+- **DuckLake（在役 6 库全 lake：biz/fin/idx/pools/ind/crypto；`bt` 注册项暂留、目录已删）
   硬限制与坑**：① catalog.db 必须 **WAL 模式**
   （否则读者共享锁阻塞写者提交，POC 写者 0 成功 5 错误实锤；**新迁库默认 `delete` 模式**——
   2026-09-29 收尾实测五个新 lake 全是 delete 并已全改 WAL）→ **建库后必查
