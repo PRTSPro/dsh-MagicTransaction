@@ -57,6 +57,27 @@ strategy —— A-data 策略层（阶段 3：撮合引擎）
                     [--trial --emit-state <dir>] [--top N] [--json]
   strategy pool <子命令> [--json]    股票池独立区块（ducklake_pools）—— 详情 strategy pool --help
 
+加密域（**独立成域，必须显式 --market crypto**；不指定则一律按 A 股规则撮合）：
+  strategy backtest --market crypto --bars <bars.parquet> --decisions <decisions.parquet>
+                    [--capital N] [--size-fraction F] [--leverage L]
+                    [--funding <parquet|目录> | --funding-rate R | --no-funding]
+                    [--fill-mode next_open|next_close|close] [--max-positions N] [--top N] [--json]
+  ⚠️ **决策语义 = 目标方向协议**（与 A 股**不同**，别看错）：
+       buy  = 目标「持多」： 无仓→开多   持多→加多   持空→平空（全部）
+       sell = 目标「持空」： 无仓→开空   持空→加空   持多→平多（全部）
+  ⚠️ 与 A 股的差异：7×24 无停牌/涨跌停/顺延 · 多空双向 · **小数仓位**（按保证金下单，
+      仓位 = 保证金×杠杆/价格）· maker/taker · 逐 8h 资金费 · 逐 bar 强平 ·
+      **无除权除息** · 绩效年化 **365**（A 股 244）
+  --leverage      默认杠杆（默认 1；仓位 = 保证金 × 杠杆 ÷ 价格）
+  --funding       真实资金费表（parquet 文件或目录）。列契约**不可改名**：
+                  symbol, funding_time, funding_rate, mark_price
+                  导出：md_tools crypto query --dataset funding --symbol BTCUSDT --out f.parquet
+                  给了它就按**真实费率 + 真实结算时刻**逐笔结，`--funding-rate` 失效
+  --funding-rate  固定资金费率（per-8h 小数，默认 0.0001）—— **仅在未给 --funding 时生效**；
+                  年化 = rate × 3 × 365
+  --no-funding    关掉资金费（做「只测价格」的对照实验用）
+  ⚠️ 加密路径暂不支持 --emit-state（列契约不同：size 为小数且有 direction）
+
 参数：
   --bars          bar 快照 parquet（必需列：ts_code,time,open,high,low,close,vol,amount；额外列放行。
                   可选 raw_open/raw_high/raw_low/raw_close = 原始价（双视图 bars=lake2）——
@@ -141,8 +162,10 @@ struct BacktestArgs {
     market: Market,
     /// 加密：默认杠杆（决策无覆盖时）
     leverage: f64,
-    /// 加密：固定资金费率（per-8h 小数）
+    /// 加密：固定资金费率（per-8h 小数）—— **仅在未给 --funding 时生效**
     funding_rate: f64,
+    /// 加密：真实资金费表（parquet 文件或目录；列 = symbol/funding_time/funding_rate/mark_price）
+    funding: String,
     /// 加密：关闭资金费
     no_funding: bool,
 }
@@ -216,6 +239,7 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
         market: Market::AShare,
         leverage: 1.0,
         funding_rate: 0.0001,
+        funding: String::new(),
         no_funding: false,
     };
     let mut i = 0usize;
@@ -325,6 +349,7 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
                     .map_err(|_| format!("bad_args: --funding-rate 须为数字: {v}"))?;
             }
             "--no-funding" => a.no_funding = true,
+            "--funding" => a.funding = take(&mut i, "--funding")?,
             "--json" => a.json = true,
             other if other.starts_with('-') => {
                 return Err(format!("bad_args: 未知参数 {other}"));
@@ -519,6 +544,11 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
         maker_rate: sim_core::crypto::MAKER_RATE,
         slippage: sim_core::crypto::SLIPPAGE,
         funding_rate: a.funding_rate,
+        funding: if a.funding.is_empty() {
+            None
+        } else {
+            Some(a.funding.clone())
+        },
         funding_enabled: !a.no_funding,
         liquidation_enabled: true,
         emit_state: None,
@@ -576,6 +606,32 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
         .collect();
 
     let final_eq = eq_vals.last().copied().unwrap_or(a.capital);
+
+    // 资金费口径（2026-10-02 接真实费率时新增）：
+    // ⚠️ 原先无论哪条路径都拿**配置里的固定费率**算年化 —— 走 `--funding` 真实费率时
+    //    那个数字是编的（跟实际付了多少毫无关系）。改为：
+    //      real  → 按**实际实现**算：实付 / 平均权益 × (365 / 天数)
+    //      fixed → 保留原口径（配置费率 × 3 × 365，那是"若全年维持该费率"的意思）
+    //      off   → 0
+    let (funding_mode, funding_annualized) = if a.no_funding {
+        ("off", 0.0)
+    } else if !a.funding.is_empty() {
+        let days = s.equity.len().saturating_sub(1) as f64;
+        let mean_eq = if eq_vals.is_empty() {
+            0.0
+        } else {
+            eq_vals.iter().sum::<f64>() / eq_vals.len() as f64
+        };
+        let v = if days > 0.0 && mean_eq > 0.0 {
+            s.funding_paid / mean_eq / days * 365.0
+        } else {
+            0.0
+        };
+        ("real", v)
+    } else {
+        ("fixed", sim_core::crypto::annualize_funding(a.funding_rate))
+    };
+
     Ok(json!({
         "config": {"market": "crypto", "capital": a.capital,
                    "size_fraction": a.size_fraction, "leverage": a.leverage,
@@ -604,9 +660,10 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             "funding_paid": sim_core::fmt::round_n(s.funding_paid, 4),
             "realized_pnl": sim_core::fmt::round_n(s.realized_pnl, 4),
             "liquidations": s.liquidations as u64,
-            "funding_rate_8h": a.funding_rate,
-            "funding_annualized": sim_core::fmt::round_n(
-                sim_core::crypto::annualize_funding(a.funding_rate), 6),
+            // 口径标记：real（真实费率表）/ fixed（配置固定费率）/ off（--no-funding）
+            "funding_mode": funding_mode,
+            "funding_rate_8h": if funding_mode == "fixed" { a.funding_rate } else { 0.0 },
+            "funding_annualized": sim_core::fmt::round_n(funding_annualized, 6),
             "open_positions": s.marks.iter().filter(|(k, _)| {
                 // 只报"末态仍有仓"的标的数（marks 是所有见过的标的，不等于持仓）
                 s.trades.iter().any(|t| &t.symbol == *k && t.action != "close" && t.action != "liquidation")
@@ -656,9 +713,15 @@ fn human_view_crypto(data: &serde_json::Value, top: usize) -> String {
         g(&stats, "win_rate") * 100.0,
     ));
     out.push_str(&format!(
-        "  手续费 {}   资金费 {}（年化 {}）   强平 {} 次   杠杆 {}x\n",
+        "  手续费 {}   资金费 {}（{}，年化 {}）   强平 {} 次   杠杆 {}x\n",
         group_fixed(g(&stats, "total_fees"), 4),
         group_fixed(g(&cr, "funding_paid"), 4),
+        // 口径必须**看得见**：real/fixed 的年化含义不同，不标出来会被当成同一件事
+        match cr.get("funding_mode").and_then(|v| v.as_str()) {
+            Some("real") => "真实费率表·按实付年化",
+            Some("fixed") => "固定费率·按配置年化",
+            _ => "已关闭",
+        },
         pct(g(&cr, "funding_annualized")),
         cr.get("liquidations").unwrap_or(&json!(0)),
         g(&cfg, "leverage"),

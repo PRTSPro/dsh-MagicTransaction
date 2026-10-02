@@ -7,10 +7,9 @@ whenToUse: '当用户说「更新加密数据/币圈数据更了吗/查 BTC/查 
 # A-data 加密域 CLI 驱动手册
 
 > 契约正本 `.agents\docs\CLI接口规范.md`（envelope schema=1 / 退出码 0-3）—— 与 A 股**同一套**。
-> 设计正本与实施记录 → `工作区\加密支持_20261002\`（设计方案 / 实施记录）。
-> 表结构、源协议、口径层与引擎细节 → `references\表结构与引擎口径.md`（**改代码前必读**）。
-> 日更位置：**`data-cli` 技能的 `references\日更十步.md` 的 ⑥b 步**
-> （独立于 A 股链路，失败不互相阻断）。
+> 设计正本与实施记录 → `工作区\加密支持_20261002\`；表结构、源协议、口径层与引擎细节 →
+> `references\表结构与引擎口径.md`（**改代码前必读**）。
+> 日更位置：**`data-cli` 技能的 `references\日更十步.md` 的 ⑥b 步**（独立于 A 股链路，失败不互相阻断）。
 
 ## 0. 铁律（违反必翻车）
 
@@ -42,7 +41,7 @@ $ST  = F:\A-data\scripts\md_tools\target\release\strategy.exe
 | 命令 | 作用 | data 关键字段 |
 |:--|:--|:--|
 | `md_tools crypto status` | 各表水位/规模（**只读、不联网**） | `sections[{name,status,rows,latest,lag_hours}]`、`stale` |
-| `md_tools crypto query` | 导出 K 线 | `symbol,freq,rows,min_ts,max_ts,out`（**`--json` 须配 `--out`**） |
+| `md_tools crypto query` | 导出数据集（`--dataset kline\|funding`） | `dataset,symbol,freq,rows,min_ts,max_ts,out`（**`--json` 须配 `--out`**） |
 | `md_tools crypto overview` | 辅助面板（最新价/24h/资金费+年化/持仓量/多空比/主动买占比） | `as_of`、`symbols[{…}]` |
 | `md_tools status` | 全链路新鲜度；**第 8 节 `crypto` 只报不判** | `summary{stale,missing,busy}` |
 | `strategy backtest --market crypto` | 加密回测 | `perf{annual_days:365}`、`stats`、`crypto{funding_paid,liquidations,…}` |
@@ -52,15 +51,13 @@ $ST  = F:\A-data\scripts\md_tools\target\release\strategy.exe
 ```bash
 %PY% F:\A-data\scripts\v2\落地\加密日更.py            # 补最近 3 个 UTC 日缺口（幂等，可重跑）
 %PY% ...\加密日更.py --dry-run                        # 只报计划，不联网不写库
-%PY% ...\加密日更.py --symbols "BTCUSDT,ETHUSDT" --freqs "1m,1d"
+%PY% ...\加密日更.py --symbols "BTCUSDT,ETHUSDT" --freqs "1m,1d" --datasets "kline,funding"
 %PY% ...\加密日更.py --start 2026-09-01 --end 2026-10-02
 %PY% ...\加密日更.py --full                           # 全历史回补（K线/资金费可；统计类受 30 天限制）
-%PY% ...\加密日更.py --datasets "kline,funding"
 ```
 
 - 缺省标的 10 只主流 USDT 永续（`--symbols all` = 标的表全量 528 只）
-- 幂等靠 `import_log`：`ok` 跳过、`fail` 重做 → **失败直接重跑同一命令**
-- 收尾自动 `notify_backup()`（备份锚点判定）
+- 幂等靠 `import_log`：`ok` 跳过、`fail` 重做 → **失败直接重跑同一命令**；收尾自动 `notify_backup()`
 
 ## 3. 查询与面板
 
@@ -69,6 +66,7 @@ $MD crypto status                                    # 人读表：各表行数/
 $MD crypto overview                                  # 加密市场总览（纯只读、不联网）
 $MD crypto overview --symbols "BTCUSDT,ETHUSDT" --json
 $MD crypto query --symbol BTCUSDT --freq 1m --start 2026-10-01 --end 2026-10-01 --out bars.parquet
+$MD crypto query --dataset funding --symbol ETHUSDT --out funding.parquet   # 资金费（回测用）
 $MD crypto query --symbol ETHUSDT --freq 1d --out eth.csv
 ```
 
@@ -79,8 +77,21 @@ $MD crypto query --symbol ETHUSDT --freq 1d --out eth.csv
 
 ```bash
 $ST backtest --market crypto --bars bars.parquet --decisions dec.parquet \
-             --capital 100000 --size-fraction 0.5 --leverage 10 --funding-rate 0.0001
+             --capital 100000 --size-fraction 0.5 --leverage 10 --funding funding.parquet
 ```
+
+**资金费三选一**（`--funding` 优先；语义边界与实测对照 → `references\表结构与引擎口径.md` §7）：
+
+```bash
+$MD crypto query --dataset funding --symbol BTCUSDT --out f_btc.parquet   # 导出真实费率表
+$ST backtest --market crypto ... --funding f_btc.parquet   # ① 真实费率（推荐）
+$ST backtest --market crypto ... --funding-rate 0.0001     # ② 固定费率（兜底/对照）
+$ST backtest --market crypto ... --no-funding              # ③ 关闭（只测价格的对照）
+```
+
+⚠️ 表列契约**不可改名**（`symbol, funding_time, funding_rate, mark_price`）；
+表里缺决策标的 → **拒单**（fail-closed，不静默按 0 计）；
+`crypto.funding_mode` = `real`/`fixed`/`off` —— **年化含义随口径变，必须看得见**。
 
 **决策语义 = 目标方向协议**（复用既有 decisions 契约，不新增列）：
 
@@ -94,7 +105,6 @@ $ST backtest --market crypto --bars bars.parquet --decisions dec.parquet \
 - bars 列契约与 A 股一致（`ts_code,time,open,high,low,close,vol,amount`）；加密无复权，不需要 `raw_*`
 - 尺寸：`frac` = 可用现金比例（**作保证金**，仓位 = 保证金×杠杆/价格）；`qty` = 直接数量（整数）
 - 年化 **365**；`--emit-state` 在加密路径**显式拒绝**（列契约不同，待单开）
-- 未接真实资金费表（现用固定 `--funding-rate`，对齐参考实现的简化模式）
 
 ## 5. 质检与运维
 
@@ -105,9 +115,6 @@ $MD lake-maintain --key crypto                        # 过期快照 + 无引用
 $MD backup anchor                                     # 数据层锚点（含 crypto=快照数/最新）
 ```
 
-- `加密质检.py` 已挂 `质检\门禁.py`（**加密域质检**，第 8 个域）
-- 契约同 T 系列：`--json` → `{verdict, notes, checks, failed}`；**FAIL → rc=1**
-- C1 表齐备 / C2 唯一键 / C3 分钟连续性（完整日 1440 根）/ C4 资金费结构（小时∈{0,8,16}、
-  无毫秒抖动）/ C5 统计类内部一致 / C6 import_log 无积压 / C7 水位新鲜度（基准=**库内最新 K 线**，
-  不用"现在"）/ C8 抽样对拍（`--online`）
+- `加密质检.py` 已挂 `质检\门禁.py`（**加密域质检**，第 8 个域）；契约同 T 系列
+  （`--json` → `{verdict, notes, checks, failed}`；**FAIL → rc=1**）；检查项 C1~C8 见脚本 docstring
 - 备份：`ducklake_crypto` 随 light 档自动纳入（`backup anchor` 可见水位）

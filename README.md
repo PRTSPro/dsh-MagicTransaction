@@ -83,7 +83,9 @@ con.execute("SELECT * FROM kline WHERE symbol='BTCUSDT' AND freq='1m' ORDER BY t
 
 - ⚠️ 三条硬边界：时间 **UTC naive**（日频 = UTC 日，与 A 股交易日**正交**）·
   资金费 **per-8h 小数**，年化 = `rate × 3 × 365` · 持仓量/多空比/主动买卖量**交易所只留最近 30 天**
-- 回测：`strategy.exe backtest --market crypto ...`（年化 365、支持做空与杠杆、逐 8h 资金费、逐 bar 强平）
+- 回测：`strategy.exe backtest --market crypto ...`（年化 365、支持做空与杠杆、逐 8h 资金费、逐 bar 强平）；
+  **资金费三选一**：`--funding <parquet>`（真实费率表，`crypto query --dataset funding` 导出）/
+  `--funding-rate 0.0001`（固定）/ `--no-funding`；`crypto.funding_mode` 标出用的是哪种口径
 
 ## 3. 日常运维
 

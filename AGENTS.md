@@ -78,6 +78,10 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4311 交易日，202
 > + 账本 `sim_core::pf_crypto::PfCrypto`。决策用**目标方向协议**：
 > `buy` = 目标持多（空仓开多 / 持空平空）、`sell` = 目标持空（空仓开空 / 持多平多）——
 > ⚠️ **与 A 股的 `sell`（减多头）语义不同**。每根 bar 次序：资金费 → 强平 → 撮合 → 成交后复查强平。
+> **资金费三选一**（`--funding` 优先）：真实费率表（`crypto query --dataset funding` 导出，
+> 列契约 `symbol,funding_time,funding_rate,mark_price`）/ 固定 `--funding-rate` / `--no-funding`。
+> ⚠️ **表里缺决策标的 → 拒单**（fail-closed，不静默按 0 计）；`crypto.funding_mode` = `real|fixed|off`
+> 会标出口径 —— **年化含义随口径变**（real = 实付/平均权益×365/天数；fixed = 费率×3×365 的假设值）。
 > 绩效年化 **365**（`perf::metrics_with_days`；`metrics` 仍是 244 且逐位不变）。
 > `--emit-state` 在加密路径**显式拒绝**（列契约不同，待单开）。
 > **回测冻结 K 线库 `ducklake_bt\` 已于 2026-09-29 退役删除**（2026-09-27 新增 → 2026-09-29 迁 lake

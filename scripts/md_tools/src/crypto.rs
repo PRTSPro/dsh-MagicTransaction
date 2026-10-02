@@ -668,9 +668,16 @@ fn cmd_query(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         String::new(),
         0i64,
     );
+    // 数据集（2026-10-02 新增）：kline 是主数据集，funding 供**回测接真实资金费**用
+    // （`strategy backtest --market crypto --funding <parquet>`）。
+    let mut dataset = "kline".to_string();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--dataset" => {
+                dataset = take_val(args, i + 1, "--dataset")?.to_lowercase();
+                i += 2;
+            }
             "--symbol" => {
                 symbol = take_val(args, i + 1, "--symbol")?.to_uppercase();
                 i += 2;
@@ -704,6 +711,29 @@ fn cmd_query(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if symbol.is_empty() {
         return Err("bad_args: crypto query 需要 --symbol（如 --symbol BTCUSDT）".into());
     }
+    // 每个数据集的 (表, 时间列, 导出列, 是否需要 --freq, 时间列在 WHERE 里的名字)
+    let (table, tcol, cols, needs_freq) = match dataset.as_str() {
+        "kline" => (
+            "kline",
+            "ts",
+            "symbol, freq, ts, open, high, low, close, volume, quote_volume, \
+             trades, taker_buy_volume, taker_buy_quote_volume",
+            true,
+        ),
+        "funding" => (
+            "funding",
+            "funding_time",
+            "symbol, funding_time, funding_rate, mark_price",
+            false,
+        ),
+        other => {
+            return Err(format!(
+                "bad_args: --dataset 须为 kline|funding，得到 {other:?}\
+                 （其余数据集请用 md_tools crypto status 看水位、后续按需扩）"
+            )
+            .into());
+        }
+    };
     // `query-ind` 的既有契约：--json 时 stdout 只允许有 envelope 一行 → 数据必须落文件
     if as_json && outfile.is_empty() {
         return Err("bad_args: --json 须配 --out（stdout 留给 envelope，数据流会冲突）".into());
@@ -714,19 +744,24 @@ fn cmd_query(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let conn = open_ro()?;
-    if !has_table(&conn, "kline") {
-        return Err("rejected: ducklake_crypto.kline 不存在 —— 先跑 加密日更.py".into());
+    if !has_table(&conn, table) {
+        return Err(format!("rejected: ducklake_crypto.{table} 不存在 —— 先跑 加密日更.py").into());
     }
-    let mut where_ = String::from("symbol = ? AND freq = ?");
-    let mut params: Vec<Box<dyn duckdb::ToSql>> =
-        vec![Box::new(symbol.clone()), Box::new(freq.clone())];
+    let mut where_ = String::from("symbol = ?");
+    let mut params: Vec<Box<dyn duckdb::ToSql>> = vec![Box::new(symbol.clone())];
+    if needs_freq {
+        where_.push_str(" AND freq = ?");
+        params.push(Box::new(freq.clone()));
+    }
     if !start.is_empty() {
-        where_.push_str(" AND ts >= CAST(? AS TIMESTAMP)");
+        where_.push_str(&format!(" AND {tcol} >= CAST(? AS TIMESTAMP)"));
         params.push(Box::new(start.clone()));
     }
     if !end.is_empty() {
         // `--end` 语义 = **含当日**：用户写 2026-10-01 期望拿到那一天，不是排他到 00:00
-        where_.push_str(" AND ts < CAST(? AS TIMESTAMP) + INTERVAL 1 DAY");
+        where_.push_str(&format!(
+            " AND {tcol} < CAST(? AS TIMESTAMP) + INTERVAL 1 DAY"
+        ));
         params.push(Box::new(end.clone()));
     }
     let lim_sql = if limit > 0 {
@@ -738,28 +773,28 @@ fn cmd_query(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
     let n = q_f64(
         &conn,
-        &format!("SELECT count(*) FROM kline WHERE {where_}"),
+        &format!("SELECT count(*) FROM {table} WHERE {where_}"),
         &prefs,
     )
     .unwrap_or(0.0) as i64;
     let lo = q_str(
         &conn,
-        &format!("SELECT CAST(min(ts) AS VARCHAR) FROM kline WHERE {where_}"),
+        &format!("SELECT CAST(min({tcol}) AS VARCHAR) FROM {table} WHERE {where_}"),
         &prefs,
     );
     let hi = q_str(
         &conn,
-        &format!("SELECT CAST(max(ts) AS VARCHAR) FROM kline WHERE {where_}"),
+        &format!("SELECT CAST(max({tcol}) AS VARCHAR) FROM {table} WHERE {where_}"),
         &prefs,
     );
 
     let mut written: Option<String> = None;
     if !outfile.is_empty() {
-        // 列名与 A 股 bars 契约保持一致（ts_code→symbol 的口径差异在文档里写明）
+        // kline 列名与 A 股 bars 契约保持一致（ts_code→symbol 的口径差异在文档里写明）；
+        // funding 列名即回测 `--funding` 消费的列契约，**不可改名**
         let sql = format!(
-            "COPY (SELECT symbol, freq, ts, open, high, low, close, volume, \
-             quote_volume, trades, taker_buy_volume, taker_buy_quote_volume \
-             FROM kline WHERE {where_} ORDER BY ts{lim_sql}) TO '{out}' ({opts})",
+            "COPY (SELECT {cols} FROM {table} WHERE {where_} ORDER BY {tcol}{lim_sql}) \
+             TO '{out}' ({opts})",
             out = outfile.replace('\\', "/").replace('\'', "''"),
             opts = if lower.ends_with(".csv") {
                 "FORMAT CSV, HEADER"
@@ -772,7 +807,8 @@ fn cmd_query(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let data = json!({
-        "symbol": symbol, "freq": freq,
+        "dataset": dataset,
+        "symbol": symbol, "freq": if needs_freq { freq.as_str() } else { "" },
         "start": start, "end": end,
         "rows": n, "min_ts": lo, "max_ts": hi,
         "out": written,
@@ -781,7 +817,13 @@ fn cmd_query(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", emit::ok("crypto query", &data));
     } else {
         out(&format!(
-            "{symbol} {freq}：{n} 行，{} ~ {}{}",
+            "{symbol} {}{}：{n} 行，{} ~ {}{}",
+            dataset,
+            if needs_freq {
+                format!(" {freq}")
+            } else {
+                String::new()
+            },
             lo.as_deref().unwrap_or("--"),
             hi.as_deref().unwrap_or("--"),
             written.map(|w| format!("　→ {w}")).unwrap_or_default()

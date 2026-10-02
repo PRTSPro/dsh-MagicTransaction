@@ -68,8 +68,10 @@ pub struct CryptoCfg {
     pub taker_rate: f64,
     pub maker_rate: f64,
     pub slippage: f64,
-    /// 固定资金费率（per-8h 小数）—— 与参考实现的非严格模式同口径
+    /// 固定资金费率（per-8h 小数）—— **仅在未给 `funding` 时生效**
     pub funding_rate: f64,
+    /// 真实资金费表路径（parquet 文件或目录）；给了就用真实费率与真实结算时刻
+    pub funding: Option<String>,
     /// 关掉资金费（做"只测价格"的对照实验用）
     pub funding_enabled: bool,
     /// 关掉强平（1x 无杠杆跑时强平本就不触发，此项用于诊断）
@@ -89,6 +91,7 @@ impl Default for CryptoCfg {
             maker_rate: rules::MAKER_RATE,
             slippage: rules::SLIPPAGE,
             funding_rate: 0.0001,
+            funding: None,
             funding_enabled: true,
             liquidation_enabled: true,
             emit_state: None,
@@ -133,6 +136,130 @@ pub struct CryptoSummary {
     pub realized_pnl: f64,
     pub liquidations: usize,
     pub marks: BTreeMap<String, f64>,
+}
+
+/// 真实资金费序列：`symbol → 按时间升序的 (结算时刻, 费率, 标记价)`。
+///
+/// 费率是 **per-8h 小数**（`0.0001` = 0.01%），**有正负**：正 = 多头付空头。
+/// 标记价用交易所给的 `mark_price`（**不是 bar 收盘价**）—— 资金费按标记价的名义额计，
+/// 拿收盘价算是常见但真实的偏差。
+pub type FundingTable = BTreeMap<String, Vec<(String, f64, f64)>>;
+
+/// 读 `--funding` 指向的资金费表（parquet 文件或目录）。
+///
+/// 列契约 = `md_tools crypto query --dataset funding` 的导出列：
+/// `symbol, funding_time, funding_rate, mark_price`（**不可改名**）。
+fn load_funding(path: &str) -> Result<FundingTable, String> {
+    let p = std::path::Path::new(path);
+    if !p.exists() {
+        return Err(format!("bad_args: --funding 路径不存在：{path}"));
+    }
+    let src = if p.is_dir() {
+        format!("{}/**/*.parquet", path.replace('\\', "/"))
+    } else {
+        path.replace('\\', "/")
+    };
+    let con = duckdb::Connection::open_in_memory().map_err(|e| format!("error: {e}"))?;
+    // 与 pool.rs::harden() 同规矩：本机坏代理下 icu autoload 会无限挂死
+    for s in [
+        "SET autoinstall_known_extensions=false",
+        "SET autoload_known_extensions=false",
+    ] {
+        let _ = con.execute(s, []);
+    }
+    let mut stmt = con
+        .prepare(&format!(
+            "SELECT symbol, CAST(funding_time AS VARCHAR), funding_rate, mark_price \
+             FROM read_parquet('{src}') ORDER BY symbol, funding_time"
+        ))
+        .map_err(|e| {
+            format!(
+                "bad_args: --funding 读取失败（列契约须为 \
+                              symbol/funding_time/funding_rate/mark_price）：{e}"
+            )
+        })?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, f64>(2)?,
+                r.get::<_, f64>(3)?,
+            ))
+        })
+        .map_err(|e| format!("bad_args: --funding 查询失败：{e}"))?;
+    let mut out: FundingTable = BTreeMap::new();
+    for row in rows {
+        let (sym, t, rate, mark) = row.map_err(|e| format!("error: {e}"))?;
+        if !rate.is_finite() || !mark.is_finite() || mark <= 0.0 {
+            return Err(format!(
+                "rejected: --funding 含非法值（{sym} {t}：rate={rate} mark={mark}）\
+                 —— 费率须有限、标记价须为正"
+            ));
+        }
+        out.entry(sym).or_default().push((t, rate, mark));
+    }
+    if out.is_empty() {
+        return Err(format!("rejected: --funding 表为空（{path}）"));
+    }
+    Ok(out)
+}
+
+/// 结算推进：把 `(last_t, t]` 窗口内的资金费结给**所有持仓**。
+///
+/// 两条路径（**互斥，由 `--funding` 是否给出决定**）：
+/// - **真实费率**：按表里的**实际结算时刻**逐笔结，用表里的 `mark_price`
+/// - **固定费率**（兜底/对照）：按 00/08/16 槽位结，用该标的**最近一次已知收盘价**
+///   （`marks` 里的值 —— 不是当前 bar 的价，当前 bar 属于别的标的）
+fn apply_funding(
+    pf: &mut PfCrypto,
+    funding: Option<&FundingTable>,
+    cfg: &CryptoCfg,
+    done: &mut std::collections::HashSet<(String, String, u32)>,
+    marks: &BTreeMap<String, f64>,
+    last_t: &str,
+    t: &str,
+) {
+    if !cfg.funding_enabled {
+        return;
+    }
+    // 持仓快照（apply_funding 会改 pf，不能边遍历边借）
+    let held: Vec<String> = pf.positions.keys().cloned().collect();
+    if held.is_empty() {
+        return;
+    }
+    if let Some(table) = funding {
+        for code in &held {
+            let Some(series) = table.get(code) else {
+                continue; // 覆盖性在 run() 入口已 fail-closed 检查过
+            };
+            for (st, rate, mark) in series {
+                // 半开区间 (last_t, t]：既不漏（跨 bar 缺口也覆盖），也不重（同刻不重复结）
+                if st.as_str() > last_t && st.as_str() <= t {
+                    pf.apply_funding(code, *mark, *rate, 1);
+                }
+            }
+        }
+        return;
+    }
+    // 固定费率兜底路径
+    let hour: u32 = t.get(11..13).and_then(|h| h.parse().ok()).unwrap_or(99);
+    if !rules::is_funding_hour(hour) {
+        return;
+    }
+    let day = &t[..10.min(t.len())];
+    for code in &held {
+        if !done.insert((code.clone(), day.to_string(), hour)) {
+            continue;
+        }
+        let Some(price) = marks.get(code).copied() else {
+            continue; // 该标的还没有任何 bar → 无价可依，跳过（会在 rejects/notes 侧可见）
+        };
+        let n = rules::funding_settlements(None, hour, false);
+        if n > 0 {
+            pf.apply_funding(code, price, cfg.funding_rate, n);
+        }
+    }
 }
 
 /// 一条决策的执行计划：决策下标 → 成交 bar 在**该标的 bars 内**的下标。
@@ -287,10 +414,39 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
     let mut marks: BTreeMap<String, f64> = BTreeMap::new();
     let mut funding_done: std::collections::HashSet<(String, String, u32)> =
         std::collections::HashSet::new();
+    // 资金费推进用的**全局时钟**（上一根 bar 的时刻）—— 资金费按"时间流逝"结，
+    // 不按"谁的 bar 走到这里"结（见 `apply_funding` 的说明）
+    let mut last_t = String::new();
     let mut liq_count = 0usize;
     let mut cur_date = String::new();
     // 被强平的标的**当根 bar 不得重开**（与参考实现 `_blocked_symbols` 同语义）
     let mut blocked: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    // ---------- 真实资金费表：加载 + **覆盖性 fail-closed 检查** ----------
+    let funding: Option<FundingTable> = match &cfg.funding {
+        None => None,
+        Some(path) => {
+            let table = load_funding(path)?;
+            // 决策涉及但表里**完全没有**的标的 → 直接拒，不静默按 0 计费。
+            // 静默 0 费率的后果：回测照样跑完、指标自洽，但成本项整块缺失 ——
+            // 这正是本项目最忌讳的"看着对、其实错"。
+            let missing: Vec<String> = decisions
+                .iter()
+                .map(|d| d.ts_code.clone())
+                .filter(|c| !table.contains_key(c))
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            if !missing.is_empty() {
+                return Err(format!(
+                    "rejected: --funding 表里没有这些标的：{missing:?}\
+                     —— 不静默按 0 费率计（那会让成本整块缺失却看不出来）。\
+                     请补数据，或去掉 --funding 改用固定 --funding-rate"
+                ));
+            }
+            Some(table)
+        }
+    };
 
     // 决策缺失的（bars 里没这标的）直接记拒单
     for p in &plans {
@@ -314,18 +470,26 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
         marks.insert(code.clone(), price_close);
         blocked.clear(); // 新的一根 bar：解除上一根的强平封锁
 
-        let hour: u32 = t.get(11..13).and_then(|h| h.parse().ok()).unwrap_or(99); // 日线 bar（无时分）→ 99，天然不落结算槽
-
-        // ① 资金费（每个 (标的, UTC 日, 槽位) 只结算一次）
-        if cfg.funding_enabled && rules::is_funding_hour(hour) {
-            let day = &t[..10.min(t.len())];
-            if funding_done.insert((code.clone(), day.to_string(), hour)) {
-                let span = None; // 槽位路径：hour 已在结算点上 → settlements 由下方判定给出 1
-                let n = rules::funding_settlements(span, hour, false);
-                if n > 0 {
-                    pf.apply_funding(code, price_close, cfg.funding_rate, n);
-                }
-            }
+        // ① 资金费 —— **时刻推进时对所有持仓结算**，不是只结算当前这根 bar 的标的。
+        //
+        // 🔴 这里修过一个真 bug（2026-10-02 接真实资金费时发现）：首版按"当前 bar 的标的"
+        //    结算。多标的场景下，若 BTC 在 08:00 有 bar 而 ETH 没有（1m 数据本就常有缺口），
+        //    **ETH 那次结算就整笔漏掉**。资金费是"持仓就要付"的，与"谁的 bar 走到这里"无关。
+        //
+        // 语义边界（与真实交易所一致，靠**次序**保证，不需要 `Pos.entry_time`）：
+        //    ① 在 ③ 撮合**之前**跑 → 在 t 时刻开的仓**不付** t 时刻那次结算，
+        //       从下一次结算起付；在 t 时刻平的仓**要付** t 那次（它确实持过了结算瞬间）。
+        if t.as_str() != last_t.as_str() {
+            apply_funding(
+                &mut pf,
+                funding.as_ref(),
+                cfg,
+                &mut funding_done,
+                &marks,
+                &last_t,
+                t,
+            );
+            last_t = t.clone();
         }
 
         // ② 强平：用**不利极值**判定，且判定价 = 成交价
@@ -644,6 +808,7 @@ mod tests {
             maker_rate: 0.0002,
             slippage: 0.0,
             funding_rate: 0.0, // 默认关掉资金费，让价格/费用口径单独可验
+            funding: None,
             funding_enabled: false,
             liquidation_enabled: true,
             emit_state: None,
@@ -988,5 +1153,236 @@ mod tests {
     #[test]
     fn annualization_is_365() {
         assert_eq!(bars_per_year(), 365, "加密 365 天，A 股 252 —— 不可混用");
+    }
+
+    // ---------------------------------------------------------------- 真实资金费
+
+    /// 造 funding parquet（列契约 = `crypto query --dataset funding` 的导出列）
+    fn funding_fixture(rows_in: &[&str]) -> String {
+        let dir = std::env::temp_dir().join(format!(
+            "adata_cryptofund_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("funding.parquet");
+        let con = Connection::open_in_memory().unwrap();
+        con.execute(
+            &format!(
+                "COPY (SELECT * FROM (VALUES {}) AS v(symbol, funding_time, funding_rate, mark_price)) \
+                 TO '{}' (FORMAT PARQUET)",
+                rows(rows_in),
+                f.to_string_lossy().replace('\'', "''")
+            ),
+            [],
+        )
+        .unwrap();
+        f.to_string_lossy().to_string()
+    }
+
+    #[test]
+    fn real_funding_uses_table_rates_and_mark_price() {
+        // 用**表里的费率与标记价**（不是 bar 收盘价），且只结**持仓期内**的
+        let bars = [
+            "'BTCUSDT','2026-10-01 07:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 08:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 09:00:00',100.0,100.0,100.0,100.0,0,0",
+        ];
+        // 决策 07:00 → 成交 08:00 开盘（开仓**在** 08:00 那次结算之后 → 不付那一次）
+        let dec = ["'BTCUSDT','2026-10-01 07:00:00','buy'"];
+        let (b, d) = fixture(&bars, &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let fund = funding_fixture(&[
+            // 08:00 那次不该收（仓还没开）；09:00 那次该收
+            "'BTCUSDT','2026-10-01 08:00:00',0.0001,100.0",
+            "'BTCUSDT','2026-10-01 09:00:00',0.0002,100.0",
+        ]);
+        let mut c = cfg();
+        c.funding_enabled = true;
+        c.funding = Some(fund);
+        c.leverage = 1.0;
+        let s = run(&store, &c).expect("run");
+        let size = round_n(50_000.0 / 100.0, 6); // 500
+        // 只结 09:00 那次：500 × 100 × 0.0002 = 10
+        assert!(
+            (s.funding_paid - round_n(size * 100.0 * 0.0002, 6)).abs() < 1e-4,
+            "funding_paid={} 期望约 {}",
+            s.funding_paid,
+            size * 100.0 * 0.0002
+        );
+    }
+
+    #[test]
+    fn real_funding_is_signed_short_receives_when_rate_positive() {
+        // 正费率 = **多头付**；空头应收钱（funding_paid 为负）
+        let bars = [
+            "'BTCUSDT','2026-10-01 07:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 08:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 09:00:00',100.0,100.0,100.0,100.0,0,0",
+        ];
+        let dec = ["'BTCUSDT','2026-10-01 07:00:00','sell'"]; // 开空
+        let (b, d) = fixture(&bars, &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let fund = funding_fixture(&["'BTCUSDT','2026-10-01 09:00:00',0.0002,100.0"]);
+        let mut c = cfg();
+        c.funding_enabled = true;
+        c.funding = Some(fund);
+        c.leverage = 1.0;
+        let s = run(&store, &c).expect("run");
+        assert!(
+            s.funding_paid < 0.0,
+            "空头在正费率下应**收**资金费，实得 {}",
+            s.funding_paid
+        );
+    }
+
+    #[test]
+    fn real_funding_covers_settlements_that_fall_inside_a_bar_gap() {
+        // 1m 数据常有缺口：bar 从 07:00 直接跳到 10:00，中间 08:00/09:00 两次结算
+        // 必须**两次都结**（半开区间 (last_t, t] 覆盖），不能因为"没有对应 bar"漏掉
+        let bars = [
+            "'BTCUSDT','2026-10-01 07:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 10:00:00',100.0,100.0,100.0,100.0,0,0",
+        ];
+        let dec = ["'BTCUSDT','2026-10-01 06:00:00','buy'"];
+        let (b, d) = fixture(&bars, &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let fund = funding_fixture(&[
+            "'BTCUSDT','2026-10-01 08:00:00',0.0001,100.0",
+            "'BTCUSDT','2026-10-01 09:00:00',0.0001,100.0",
+        ]);
+        let mut c = cfg();
+        c.funding_enabled = true;
+        c.funding = Some(fund);
+        c.leverage = 1.0;
+        let s = run(&store, &c).expect("run");
+        let size = round_n(50_000.0 / 100.0, 6);
+        let want = round_n(size * 100.0 * 0.0001 * 2.0, 6);
+        assert!(
+            (s.funding_paid - want).abs() < 1e-4,
+            "缺口内两次结算都应结：实得 {} 期望 {want}",
+            s.funding_paid
+        );
+    }
+
+    #[test]
+    fn funding_charges_all_held_symbols_not_only_the_current_bar_symbol() {
+        // 🔴 回归用例：首版按"当前 bar 的标的"结算 → 同一时刻另一标的若没有 bar，
+        // 它那次结算就整笔漏掉。资金费是"持仓就要付"，与"谁的 bar 走到这里"无关。
+        let bars = [
+            "'BTCUSDT','2026-10-01 07:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 08:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'ETHUSDT','2026-10-01 07:00:00',100.0,100.0,100.0,100.0,0,0",
+            // ⚠️ ETH **没有** 08:00 这根 bar（模拟真实缺口）
+            "'ETHUSDT','2026-10-01 09:00:00',100.0,100.0,100.0,100.0,0,0",
+        ];
+        let dec = [
+            "'BTCUSDT','2026-10-01 06:00:00','buy'",
+            "'ETHUSDT','2026-10-01 06:00:00','buy'",
+        ];
+        let (b, d) = fixture(&bars, &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let fund = funding_fixture(&[
+            "'BTCUSDT','2026-10-01 08:00:00',0.0001,100.0",
+            "'ETHUSDT','2026-10-01 08:00:00',0.0001,100.0",
+        ]);
+        let mut c = cfg();
+        c.funding_enabled = true;
+        c.funding = Some(fund);
+        c.leverage = 1.0;
+        let s = run(&store, &c).expect("run");
+        assert_eq!(s.trades.len(), 2, "{:?}", s.rejects);
+        // 两个标的都该被收：BTC 名义 ~50000、ETH 名义 ~25000（现金池先后）
+        assert!(
+            s.funding_paid > 0.0,
+            "两个持仓都该付费，实得 {}",
+            s.funding_paid
+        );
+        // ETH 那笔必须在内：若只结当前 bar 的标的，ETH 会被整笔漏掉
+        let per = |n: f64| round_n(n * 100.0 * 0.0001, 6);
+        let btc_notional = s
+            .trades
+            .iter()
+            .find(|t| t.symbol == "BTCUSDT")
+            .unwrap()
+            .size
+            * 100.0;
+        let eth_notional = s
+            .trades
+            .iter()
+            .find(|t| t.symbol == "ETHUSDT")
+            .unwrap()
+            .size
+            * 100.0;
+        let want = round_n((btc_notional + eth_notional) * 0.0001, 6);
+        assert!(
+            (s.funding_paid - want).abs() < 1e-3,
+            "应两标的都收：实得 {} 期望 {want}（BTC {} + ETH {}）",
+            s.funding_paid,
+            per(btc_notional / 100.0 * 100.0),
+            per(eth_notional / 100.0 * 100.0)
+        );
+    }
+
+    #[test]
+    fn missing_symbol_in_funding_table_is_rejected_not_silently_zero() {
+        // 静默按 0 费率计的后果：回测跑完、指标自洽，但成本项整块缺失 —— 必须 fail-closed
+        let bars = [
+            "'BTCUSDT','2026-10-01 07:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 08:00:00',100.0,100.0,100.0,100.0,0,0",
+        ];
+        let dec = ["'BTCUSDT','2026-10-01 07:00:00','buy'"];
+        let (b, d) = fixture(&bars, &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        // 表里只有 ETHUSDT，决策要的是 BTCUSDT
+        let fund = funding_fixture(&["'ETHUSDT','2026-10-01 08:00:00',0.0001,100.0"]);
+        let mut c = cfg();
+        c.funding_enabled = true;
+        c.funding = Some(fund);
+        let e = run(&store, &c).expect_err("应拒单");
+        assert!(e.contains("没有这些标的") && e.contains("BTCUSDT"), "{e}");
+    }
+
+    #[test]
+    fn funding_path_that_does_not_exist_is_bad_args() {
+        let bars = [
+            "'BTCUSDT','2026-10-01 07:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 08:00:00',100.0,100.0,100.0,100.0,0,0",
+        ];
+        let dec = ["'BTCUSDT','2026-10-01 07:00:00','buy'"];
+        let (b, d) = fixture(&bars, &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg();
+        c.funding = Some(r"F:\A-data\_no_such_funding_file.parquet".to_string());
+        let e = run(&store, &c).expect_err("应报错");
+        assert!(e.contains("路径不存在"), "{e}");
+    }
+
+    #[test]
+    fn fixed_rate_path_still_works_when_no_funding_table_given() {
+        // 回归：不给 --funding 时，固定费率兜底路径行为不变
+        let bars = [
+            "'BTCUSDT','2026-10-01 07:59:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 08:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 16:00:00',100.0,100.0,100.0,100.0,0,0",
+        ];
+        let dec = ["'BTCUSDT','2026-10-01 07:58:00','buy'"];
+        let (b, d) = fixture(&bars, &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg();
+        c.funding_enabled = true;
+        c.funding_rate = 0.0001;
+        c.leverage = 1.0;
+        let s = run(&store, &c).expect("run");
+        let size = round_n(50_000.0 / 100.0, 6);
+        // 08:00 与 16:00 两次槽位
+        assert!(
+            (s.funding_paid - round_n(size * 100.0 * 0.0001 * 2.0, 6)).abs() < 1e-4,
+            "固定费率兜底路径：{}",
+            s.funding_paid
+        );
     }
 }
