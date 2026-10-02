@@ -252,6 +252,141 @@ def materialize_intraday(seeds, spec: str, out_dir: Path, *,
 
 
 # ---------------------------------------------------------------------------
+# 加密源（ducklake_crypto，2026-10-02）
+#
+# 加密是**独立成域**的第二个市场（`strategy backtest --market crypto`）。这里只做
+# **装配**：把 `ducklake_crypto.kline` 摆成引擎认得的 bars 宽表，口径转换一概不做。
+#
+# 列契约**逐列对齐 A 股双视图**（所以引擎/下游一行都不用改）：
+#   - `ts_code` = symbol（`BTCUSDT`）
+#   - `time`    = UTC naive 时间戳（**不是** A 股的 Asia/Shanghai 交易日 —— 两域正交）
+#   - `open/high/low/close`    = 成交价
+#   - `raw_open/.../raw_close` = **同一份**（恒等）
+#   - `adj_factor`             = **恒 1.0**
+#   - `vol` / `amount`         = volume / quote_volume
+#
+# 🔴 **为什么是恒等而不是"缺列"**：加密**没有复权概念**（没有分红送股/拆股事件表），
+#    "后复权价"与"原始价"在加密里**就是同一个数**。写成恒等双视图有两个好处：
+#    ① 引擎的 `exec_open/exec_close` 判据（raw 四列齐备才用原始价）自然成立，不必加分支；
+#    ② 语义**显式**——`adj_factor=1.0` 明确表示"已考虑过复权，结论是不需要"，
+#       而不是"忘了填"，避免以后有人看到 NULL 去猜。
+# ---------------------------------------------------------------------------
+
+CRYPTO_FREQS = ("1d", "1h", "1m", "5m", "15m", "30m")
+CRYPTO_DEFAULT_FREQ = "1d"
+CRYPTO_SPEC_MSG = ('bars="crypto[:<freq>]"（freq ∈ ' + "/".join(CRYPTO_FREQS) +
+                   f'，缺省 {CRYPTO_DEFAULT_FREQ}）')
+
+
+def is_crypto_spec(x: Any) -> bool:
+    """加密源判定：`"crypto"` 或 `"crypto:<freq>"`。"""
+    if not isinstance(x, str):
+        return False
+    s = x.strip().lower()
+    return s == "crypto" or s.startswith("crypto:")
+
+
+def crypto_freq(spec: Any) -> str:
+    """解析加密源的 freq 后缀（缺省 `1d`）；非法 → bad_args。"""
+    s = str(spec).strip().lower()
+    if s == "crypto":
+        return CRYPTO_DEFAULT_FREQ
+    f = s.split(":", 1)[1].strip()
+    if not f:
+        return CRYPTO_DEFAULT_FREQ
+    if f not in CRYPTO_FREQS:
+        raise BadArgs(f"加密 bars 周期不支持 {f!r}：可用 {'/'.join(CRYPTO_FREQS)}"
+                      f"（实际落了哪些周期见 md_tools crypto status）")
+    return f
+
+
+def materialize_bars_crypto(strat, out_dir: Path, *,
+                            period: tuple[str | None, str | None] | None = None,
+                            freq: str = CRYPTO_DEFAULT_FREQ,
+                            codes: list | None = None) -> tuple[str, dict]:
+    r"""`bars="crypto[:<freq>]"`：从 `ducklake_crypto.kline` 装配 bars 宽表。
+
+    **标的必须显式声明**（fail-closed）—— 取 `codes` 参数（pipeline 的 `pl["codes"]`）
+    或 `CONFIG.crypto_symbols`，两者皆空即 bad_args。
+
+    🔴 为什么不默认"全库 528 只"：加密全库 1h × 2 年是 **708 万行**，默认拉全量既慢又不
+    是任何人想要的东西；更要紧的是**"猜标的市场"正是本项目记录过的事故模式**
+    （参考实现曾把全 A 股篮子路由到 CryptoEngine）—— 市场规则一律**显式指定**，不推断。
+    """
+    from . import dblink
+    from .universe import crypto_symbols_of
+
+    # 标的来源优先级：调用侧 codes > CONFIG.crypto_symbols > CONFIG.universe 里的 crypto: 项
+    spec_codes = codes or strat.config.get("crypto_symbols") or crypto_symbols_of(
+        strat.config.get("universe"))
+    syms = [str(c).strip().upper() for c in spec_codes if str(c).strip()]
+    if not syms:
+        raise BadArgs('加密 bars 源要求显式声明标的：在策略 CONFIG 写 '
+                      'universe=["crypto:BTCUSDT,ETHUSDT"]（推荐），'
+                      '或 crypto_symbols=[...]，或在调用侧传 codes=[...]')
+    p = list(strat.config.get("period") or [])
+    p0 = str(period[0]) if period and period[0] else (str(p[0]) if p else "20190901")
+    p1 = str(period[1]) if period and period[1] else (str(p[1]) if len(p) > 1 else "20991231")
+    for v, nm in ((p0, "start"), (p1, "end")):
+        if not (len(v) == 8 and v.isdigit()):
+            raise BadArgs(f"period.{nm} 须为 8 位日期，得到 {v!r}")
+    t0 = f"{p0[:4]}-{p0[4:6]}-{p0[6:]} 00:00:00"
+    t1 = f"{p1[:4]}-{p1[4:6]}-{p1[6:]} 23:59:59"
+    sym_lit = ",".join(_q(c) for c in syms)
+
+    dest = Path(out_dir) / "inputs"
+    dest.mkdir(parents=True, exist_ok=True)
+    tmp = dest / "tmp"
+    tmp.mkdir(exist_ok=True)
+    out = str(dest / f"bars.crypto.{freq}.parquet")
+
+    con = duckdb.connect(":memory:")
+    con.execute("SET threads=4; SET memory_limit='4GB'")
+    con.execute(f"SET temp_directory='{tmp}'")
+    try:
+        dblink.attach_crypto(con)
+        # ORDER BY 勿省：行序确定 → parquet sha 可复现（与 A 股装配同规矩）
+        con.execute(f"""
+        COPY (
+          SELECT symbol AS ts_code, ts AS time, strftime(ts, '%Y%m%d') AS d8,
+                 open, high, low, close,
+                 open  AS raw_open,  high AS raw_high,
+                 low   AS raw_low,   close AS raw_close,
+                 close AS close_raw,          -- 别名：与 A 股双视图同名列对齐
+                 1.0   AS adj_factor,         -- 加密无复权 → 恒等（见上方段注释）
+                 volume AS vol, quote_volume AS amount
+          FROM crypto.kline
+          WHERE freq = {_q(freq)} AND symbol IN ({sym_lit})
+            AND ts BETWEEN TIMESTAMP {_q(t0)} AND TIMESTAMP {_q(t1)}
+          ORDER BY symbol, ts
+        ) TO {_q(out)} (FORMAT PARQUET)
+        """)
+        n, nc, mn, mx = con.execute(
+            f"SELECT count(*), count(DISTINCT ts_code), min(time)::VARCHAR, max(time)::VARCHAR "
+            f"FROM read_parquet({_q(out)})").fetchone()
+    finally:
+        con.close()
+
+    if not n:
+        raise BadArgs(
+            f"加密装配为空：{len(syms)} 只 × freq={freq} × [{t0} ~ {t1}] 没有任何 K 线。"
+            f"检查 ① 该周期是否已落库（`md_tools crypto status`）；"
+            f"② 1m 目前只落了 20 只主流；③ 区间是否落在数据覆盖内。")
+
+    meta = {
+        "source": "crypto", "db": "crypto", "db_mode": "lake",
+        "table": "kline", "freq": freq,
+        "rows": int(n), "codes": int(nc),
+        "time_min": mn, "time_max": mx,
+        "period": [p0, p1],
+        # 口径标记：下游（引擎/报告）据此知道"年化 365、UTC、无复权、可做空"
+        "market": "crypto", "calendar": "utc_247", "adjust": "none",
+        "sha256": _sha256(out),
+    }
+    return out, meta
+
+
+# ---------------------------------------------------------------------------
 # lake 直连源（2026-09-28）：bars 从业务层现场前复权化装配；ind 由策略 fin_sql 现算
 # ---------------------------------------------------------------------------
 

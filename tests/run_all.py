@@ -26,6 +26,7 @@ SUITES = [
     ("universe", "test_universe.py", "universe 解析/池/逐日成分"),
     ("loop", "test_loop.py", "研发循环状态机"),
     ("reports", "test_reports.py", "回测产物 9 件套/复现"),
+    ("crypto", "test_crypto.py", "加密域：源判定/universe/装配口径/市场路由/两域守卫"),
 ]
 
 

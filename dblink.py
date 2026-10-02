@@ -175,6 +175,23 @@ def attach_ind(con, alias: str = "ind", use: bool = False) -> str:
     return alias
 
 
+def attach_crypto(con, alias: str = "crypto", use: bool = False) -> str:
+    """加密库只读挂载（AS crypto；下游 SQL 用 `crypto.kline` 前缀）。
+
+    2026-10-02 新增（加密域接入策略层）。与 biz/ind 同一套 lake 挂载模板，只是 key 换 `crypto`
+    —— 注册表在 `scripts\\v2\\lakedb.py`，**不在这里另写路径**（避免两处口径分裂）。
+
+    ⚠️ **加密与 A 股是两个域**：本函数只负责把库挂上，**不做任何口径转换**。
+    时间一律 UTC naive（与 A 股 Asia/Shanghai 交易日正交）；加密无复权概念（见
+    `sources.materialize_bars_crypto` 的恒等双视图说明）。
+    """
+    if not _attached(con, alias):
+        _lakedb().lake_attach(con, "crypto", alias=alias, ro=True)
+    if use:
+        con.execute(f"USE {alias}")
+    return alias
+
+
 # ---- 回测冻结 K 线库（ducklake_bt，**已于 2026-09-29 退役删除**）----
 # 2026-10-01 全项目 review 清理：`attach_bt`/`bt_spec` 两个函数**已不存在**，原注释仍描述
 # 「dict 之外的调用方用 bt_spec()/attach_bt()」= 悬空引用。冻结库退役后 `bars="kline"` /

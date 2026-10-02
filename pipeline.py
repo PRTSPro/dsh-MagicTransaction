@@ -201,13 +201,55 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     # bars_intraday="lake[:5min|:15min|:30min]" → 推迟到决策产生后物化（白名单依赖决策日），
     #   数据源 = biz.minute_*_adj（双视图）；"kline…" → bad_args（退役提示）；
     #   其它字符串仍按**显式 parquet 快照路径**透传（既有行为，供测试/手工快照用）。
-    from .sources import (is_intraday_lake_spec, is_kline_spec, is_lake_spec,
-                        lake_ind_sql, materialize_bars_lake, materialize_intraday)
+    from .sources import (crypto_freq, is_crypto_spec, is_intraday_lake_spec,
+                        is_kline_spec, is_lake_spec, lake_ind_sql,
+                        materialize_bars_crypto, materialize_bars_lake,
+                        materialize_intraday)
     bars_in = pl["bars"]
     bars_src_meta = None
     ind_sql = None
+    market = "ashare"                     # 市场域：ashare（缺省）| crypto
+    crypto_extra: list[str] = []          # 引擎侧的加密专属参数（--market/资金费/杠杆）
     universe_mode = _universe_mode(pl, strat)     # union（默认）| daily（逐日成分列）
-    if is_lake_spec(bars_in):
+    if is_crypto_spec(bars_in):
+        # 加密域（2026-10-02）：独立成域，**不走** A 股任何环节（池/fin_sql/xdxr/指标）。
+        # 时间 UTC naive、无复权（恒等双视图）、7×24 无停牌涨跌停 —— 见 sources 段注释。
+        market = "crypto"
+        _cf = crypto_freq(bars_in)
+        # 守卫①：**两域不混跑**。universe 里同时出现 crypto: 与 pool:/裸代码 = 配置矛盾
+        # （一个回测只能属于一个市场），fail-closed 而不是"忽略另一边的项"。
+        from .universe import crypto_symbols_of
+        _uni = strat.config.get("universe") or []
+        _cs = crypto_symbols_of(_uni)
+        _other = [u for u in ([_uni] if isinstance(_uni, str) else _uni)
+                  if not str(u).startswith("crypto:")]
+        if _cs and _other:
+            raise BadArgs(f'CONFIG.universe 混了两个市场：加密项 {_cs} 与 A 股项 {_other}。'
+                          '加密回测的 universe 只能有 crypto: 项（A 股池/代码在加密域无意义）')
+        # 守卫②：CONFIG.freq 与 bars 粒度必须一致 —— 不一致时 ctx 会按错的粒度推断时间类型，
+        # 症状是"能跑但时间对不上"，比直接报错难查得多。
+        _want = {"1d": "day", "1h": "60min", "1m": "1min",
+                 "5m": "5min", "15m": "15min", "30m": "30min"}[_cf]
+        if str(strat.config.get("freq")) != _want:
+            raise BadArgs(f'CONFIG.freq 与 bars 粒度不一致：bars="crypto:{_cf}" 要求 '
+                          f'freq="{_want}"，得到 {strat.config.get("freq")!r}')
+        bars, bars_src_meta = materialize_bars_crypto(
+            strat, out_dir, period=(start, end), freq=_cf, codes=pl.get("codes"))
+        crypto_extra += ["--market", "crypto"]
+        if pl.get("leverage"):
+            crypto_extra += ["--leverage", str(float(pl["leverage"]))]
+        # 资金费三选一（真实费率表 > 固定费率 > 关闭）；优先级与引擎侧一致
+        _fund = pl.get("funding") or strat.config.get("funding")
+        _frate = pl.get("funding_rate") or strat.config.get("funding_rate")
+        if _fund:
+            crypto_extra += ["--funding", str(_fund)]
+        elif _frate is not None:
+            crypto_extra += ["--funding-rate", str(float(_frate))]
+        elif pl.get("no_funding") or strat.config.get("no_funding"):
+            crypto_extra += ["--no-funding"]
+        if pl.get("no_liquidation") or strat.config.get("no_liquidation"):
+            crypto_extra += ["--no-liquidation"]
+    elif is_lake_spec(bars_in):
         # 双视图（2026-09-29 定稿）：后复权做信号 + 原始价做撮合；引擎按 raw_* 列走真实价。
         # "lake2" 保留为等价别名（历史写法），语义与 "lake" 完全相同。
         bars, bars_src_meta = materialize_bars_lake(
@@ -234,6 +276,14 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         bars_intraday = None                   # 业务层分钟：推迟到决策产生后物化（白名单依赖决策日）
     else:
         bars_intraday = str(intraday_in)       # 显式 parquet 快照路径（既有行为）
+    if market == "crypto":
+        # 加密域与 A 股专属机制**互斥**（fail-closed，不静默忽略）：
+        if bars_intraday is not None:
+            raise BadArgs('加密回测不支持 bars_intraday（A 股分钟物化路径）：'
+                          '加密粒度直接写在 bars 里，如 bars="crypto:1h"')
+        if universe_mode == "daily":
+            raise BadArgs('加密回测不支持 universe_mode="daily"（A 股池逐日成分）：'
+                          '标的用 CONFIG.crypto_symbols 显式声明')
 
     def _clip(df):
         if not start and not end:
@@ -304,7 +354,7 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
             write_decisions(_d, bars, dec, t_ty=_t)
         if bars_intraday:                    # 双快照模式：成交 bar 查找走分钟快照
             size_extra = size_extra + ["--bars-intraday", bars_intraday]
-        d = _run_exe(exe, bars, dec, fill_mode, defer_max, size_extra)
+        d = _run_exe(exe, bars, dec, fill_mode, defer_max, size_extra + crypto_extra)
         res = {
             **keep,
             "bars_intraday": bars_intraday,   # 物化后的实际路径（来源 spec 在 keep 里已被覆盖）
@@ -316,6 +366,10 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
             "stats": d["stats"],
             # 除权除息会计层可观测账（引擎 --json 的 corporate_actions；事件表关闭时为 None）
             "corporate_actions": d.get("corporate_actions"),
+            # 加密专属摘要（引擎 --json 的 crypto；A 股路径下引擎不返回该键 → None）。
+            # 含 funding_mode/funding_paid/liquidations —— **资金费口径必须看得见**：
+            # real 与 fixed 的年化含义不同，藏起来就会把两种口径的结果当同一个数比较。
+            "crypto": d.get("crypto"),
             "trades_head": d["trades"][:5],
             "trades_all": d["trades"],
             "equity": d["equity"],
@@ -325,6 +379,14 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         return res
 
     # ---------- 两遍路径（manage 契约 §4） ----------
+    if market == "crypto":
+        # 两遍路径的第一遍要跑 `--trial --emit-state`（状态三件套），而加密引擎当前
+        # **显式拒绝** `--emit-state`（列契约不同，待单开 —— 见加密支持实施记录 §6）。
+        # 与其让用户撞到引擎内部的 bad_args，不如在这里说清"缺什么、去哪看"。
+        raise BadArgs(
+            '加密回测暂不支持 manage(ctx) 两遍路径：它依赖 --emit-state 状态三件套，'
+            '而加密状态契约尚未定稿（A 股的列语义是 T+1/整手/涨跌停，加密不适用，'
+            '不能复用）。现在请用**无 manage** 的策略（signals 出边沿即决策）。')
     from .managed import bars_time_type, entries_have_clock, merge, run_manage, write_decisions
 
     entries = str(out_dir / "entries.parquet")
@@ -396,13 +458,13 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         nxt_state = str(out_dir / f"manage_state_r{i + 1}")
         run_extra = extra + (["--trial", "--emit-state", nxt_state] if more_first else [])
         write_decisions(final, bars, final_path, t_ty=t_ty)
-        d = _run_exe(exe, bars, final_path, fill_mode, defer_max, run_extra)
+        d = _run_exe(exe, bars, final_path, fill_mode, defer_max, run_extra + crypto_extra)
         # 剪枝：被拒的 manage 决策（未成交锚点/已被风控先行卖出）是空操作 → 删除后重跑
         keys = _rejected_manage_keys(d, mgr.decisions, t_ty, _is_ts)
         if keys:
             final = _drop_manage_decisions(final, keys, t_ty)
             write_decisions(final, bars, final_path, t_ty=t_ty)
-            d = _run_exe(exe, bars, final_path, fill_mode, defer_max, run_extra)
+            d = _run_exe(exe, bars, final_path, fill_mode, defer_max, run_extra + crypto_extra)
         sig = _decisions_digest(final)
         stable = sig == prev_sig
         mr = _count_manage_rejects(d, mgr.decisions, t_ty, _is_ts)

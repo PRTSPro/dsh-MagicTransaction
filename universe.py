@@ -65,6 +65,10 @@ def pools_db_path() -> str:
 _POOL_RE = re.compile(r"^pool:([A-Za-z0-9_\-]{1,64})$")
 _CSV_RE = re.compile(r"^csv:(.+)$")
 _TSCODE_RE = re.compile(r"^\d{6}\.(SH|SZ|BJ)$")
+# 加密标的清单（2026-10-02）：`crypto:BTCUSDT,ETHUSDT`
+# 与 A 股 ts_code 语法**刻意不重叠**（`BTCUSDT` 既非 6 位数字也无 .SH 后缀），
+# 所以不存在"同一个串两域各解各的"的歧义 —— 这是两个域能共用 universe 键的前提。
+_CRYPTO_RE = re.compile(r"^crypto:([A-Z0-9]{2,20}(?:,[A-Z0-9]{2,20})*)$")
 
 SPEC_KINDS = ("pool", "csv", "code")
 
@@ -90,25 +94,48 @@ def _norm_code(raw: str) -> str:
 def validate_universe(universe: object) -> list[str]:
     """CONFIG.universe 语法校验（loader 加载期调用）：str 或 list[str] → 归一为 list[str]。
 
-    每项必须是 pool:<名> / csv:<路径> / 裸 ts_code（6 位带后缀）之一。
+    每项必须是 pool:<名> / csv:<路径> / 裸 ts_code（6 位带后缀）/ **crypto:<SYM[,SYM]>**（加密域）之一。
     **空列表放行**（= 不声明池、以快照标的为准 —— 测试夹具/快照直给场景）；
     解析不在这里（加载期不开库）—— resolve() 才做，且空 universe 在解析时拒绝。
+
+    ⚠️ **加密项不参与 A 股 resolve()**：`crypto:` 只是"标的声明"，由
+    `sources.materialize_bars_crypto` 直接读；混用（同一 universe 里既有 crypto: 又有 pool:）
+    在 pipeline 里 fail-closed —— 两域不混跑是设计边界，不是疏漏。
     """
     items = [universe] if isinstance(universe, str) else universe
     if not isinstance(items, (list, tuple)):
-        raise BadArgs("CONFIG.universe 须为 str 或 list[str]（pool:/csv:/裸 ts_code）")
+        raise BadArgs("CONFIG.universe 须为 str 或 list[str]（pool:/csv:/裸 ts_code/crypto:）")
     out: list[str] = []
     for it in items:
         if not isinstance(it, str) or not it:
             raise BadArgs(f"CONFIG.universe 元素须为非空 str：{it!r}")
-        if _POOL_RE.match(it) or _CSV_RE.match(it) or _TSCODE_RE.match(it):
+        if (_POOL_RE.match(it) or _CSV_RE.match(it) or _TSCODE_RE.match(it)
+                or _CRYPTO_RE.match(it)):
             out.append(it)
         else:
             raise BadArgs(
                 f"CONFIG.universe 语法非法：{it!r}"
-                "（须 pool:<名> | csv:<路径> | 裸 ts_code 600000.SH 形式）"
+                "（须 pool:<名> | csv:<路径> | 裸 ts_code 600000.SH | crypto:BTCUSDT,ETHUSDT）"
             )
     return out
+
+
+def crypto_symbols_of(universe: object) -> list[str]:
+    """从 universe 里取加密标的（`crypto:` 项）；无则空列表。
+
+    只做**提取**不做校验（语法已在 validate_universe 保证）；多个 `crypto:` 项会合并去重。
+    """
+    items = [universe] if isinstance(universe, str) else (universe or [])
+    out: list[str] = []
+    for it in items:
+        if isinstance(it, str) and (m := _CRYPTO_RE.match(it)):
+            out += [s.strip().upper() for s in m.group(1).split(",") if s.strip()]
+    seen, uniq = set(), []
+    for s in out:
+        if s not in seen:
+            seen.add(s)
+            uniq.append(s)
+    return uniq
 
 
 def _sha256_codes(codes: list[str]) -> str:

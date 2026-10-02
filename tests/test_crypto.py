@@ -1,0 +1,231 @@
+# -*- coding: utf-8 -*-
+r"""加密域策略层测试（2026-10-02）：源判定 / universe 语法 / 装配口径 / 市场路由 / 守卫。
+
+跑法：%PY% F:\A-data\apps\strategy\tests\test_crypto.py
+依赖 ducklake_crypto 的用例在库缺席时打印 SKIP（语法/守卫用例不依赖库）。
+
+🔴 本套件里最要紧的两条（都是"静默错"的典型）：
+  1. **市场路由**：加密 bars 必须走 `--market crypto`。参考实现曾把全 A 股篮子路由到
+     CryptoEngine —— 结果不报错、只是**数字全错**。这里断言引擎侧真收到了 crypto 语义
+     （perf.annual_days=365 + crypto 摘要存在），而不是只看"跑通了"。
+  2. **恒等双视图**：加密无复权，`raw_*` 必须**逐位等于**信号价、`adj_factor` 恒 1.0。
+     若哪天有人给加密接上"复权因子"（哪怕填 1.0 以外的常数），这条会红。
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, r"F:\A-data\apps")
+
+from strategy.errors import BadArgs  # noqa: E402
+from strategy.sources import (  # noqa: E402
+    CRYPTO_FREQS,
+    crypto_freq,
+    is_crypto_spec,
+    materialize_bars_crypto,
+)
+from strategy.universe import crypto_symbols_of, validate_universe  # noqa: E402
+
+PASS = FAIL = 0
+CRYPTO_CATALOG = Path(r"F:\A-data\ducklake_crypto\catalog.db")
+TMP = Path(r"F:\A-data\工作区\加密支持_20261002\_test_crypto_out")
+
+
+def ok(desc: str, cond: bool, detail: object = "") -> None:
+    global PASS, FAIL
+    if cond:
+        PASS += 1
+        print(f"  [PASS] {desc}")
+    else:
+        FAIL += 1
+        print(f"  [FAIL] {desc}  {detail}")
+
+
+def expect_bad(desc: str, fn, needle: str) -> None:
+    try:
+        fn()
+    except BadArgs as e:
+        ok(desc, needle in str(e), f"文案未含 {needle!r}：{e}")
+        return
+    except Exception as e:  # noqa: BLE001
+        ok(desc, False, f"抛了 {type(e).__name__} 而非 BadArgs：{e}")
+        return
+    ok(desc, False, "没有抛错")
+
+
+class _Strat:
+    """最小策略替身（只用到 config）。"""
+
+    def __init__(self, **cfg):
+        self.config = cfg
+
+
+def main() -> int:
+    print("== 1. 源判定 is_crypto_spec ==")
+    for s in ("crypto", "crypto:1h", "CRYPTO:1D", " crypto "):
+        ok(f"识别 {s!r}", is_crypto_spec(s))
+    for s in ("lake", "kline", "cryptos", "", None, "crypto1h"):
+        ok(f"不误判 {s!r}", not is_crypto_spec(s))
+
+    print("== 2. 周期解析 crypto_freq ==")
+    ok("缺省 = 1d", crypto_freq("crypto") == "1d")
+    ok("显式 1h", crypto_freq("crypto:1h") == "1h")
+    ok("大小写归一", crypto_freq("CRYPTO:15M") == "15m")
+    ok("空后缀回落缺省", crypto_freq("crypto:") == "1d")
+    for f in CRYPTO_FREQS:
+        ok(f"{f} 合法", crypto_freq(f"crypto:{f}") == f)
+    expect_bad("非法周期报错", lambda: crypto_freq("crypto:3m"), "不支持")
+
+    print("== 3. universe 语法（crypto: 与 A 股语法不重叠）==")
+    ok("crypto 单项", validate_universe(["crypto:BTCUSDT"]) == ["crypto:BTCUSDT"])
+    ok("crypto 多项", validate_universe(["crypto:BTCUSDT,ETHUSDT"]) == ["crypto:BTCUSDT,ETHUSDT"])
+    ok("与 A 股项共存（语法层放行，语义层拦）",
+       len(validate_universe(["crypto:BTCUSDT", "pool:csi300_pit"])) == 2)
+    ok("str 形式", validate_universe("crypto:SOLUSDT") == ["crypto:SOLUSDT"])
+    expect_bad("空标的报错", lambda: validate_universe(["crypto:"]), "语法非法")
+    expect_bad("小写标的不收（Binance 是大写）",
+               lambda: validate_universe(["crypto:btcusdt"]), "语法非法")
+    expect_bad("缺冒号报错", lambda: validate_universe(["cryptoBTCUSDT"]), "语法非法")
+
+    print("== 4. crypto_symbols_of 提取 ==")
+    ok("单项", crypto_symbols_of(["crypto:BTCUSDT"]) == ["BTCUSDT"])
+    ok("多项拆分", crypto_symbols_of(["crypto:BTCUSDT,ETHUSDT"]) == ["BTCUSDT", "ETHUSDT"])
+    ok("多个 crypto: 项合并去重",
+       crypto_symbols_of(["crypto:BTCUSDT", "crypto:ETHUSDT,BTCUSDT"]) == ["BTCUSDT", "ETHUSDT"])
+    ok("忽略 A 股项", crypto_symbols_of(["pool:csi300_pit"]) == [])
+    ok("混合时只取加密", crypto_symbols_of(["pool:x", "crypto:BTCUSDT"]) == ["BTCUSDT"])
+    ok("空输入", crypto_symbols_of(None) == [] and crypto_symbols_of([]) == [])
+
+    print("== 5. 装配守卫（fail-closed，不开库）==")
+    expect_bad("无标的声明 → 报错并给出三种写法",
+               lambda: materialize_bars_crypto(_Strat(period=["20240101", "20241231"]),
+                                               TMP, freq="1h"),
+               "显式声明标的")
+    expect_bad("period 非 8 位数字 → 报错",
+               lambda: materialize_bars_crypto(
+                   _Strat(period=["2024-01-01", "20241231"], universe=["crypto:BTCUSDT"]),
+                   TMP, freq="1h"),
+               "8 位日期")
+
+    if not CRYPTO_CATALOG.exists():
+        print("\n== 6/7 SKIP：ducklake_crypto 不存在 ==")
+        print(f"\n结果：PASS={PASS} FAIL={FAIL}")
+        return 1 if FAIL else 0
+
+    print("== 6. 真装配（ducklake_crypto）==")
+    bars, meta = materialize_bars_crypto(
+        _Strat(period=["20260101", "20261002"], universe=["crypto:BTCUSDT,ETHUSDT"]),
+        TMP, freq="1h")
+    ok("产出 parquet 存在", Path(bars).exists(), bars)
+    ok("标的两只", meta["codes"] == 2, meta["codes"])
+    ok("行数 > 0", meta["rows"] > 0, meta["rows"])
+    ok("口径标记 = 加密", meta["market"] == "crypto" and meta["calendar"] == "utc_247"
+       and meta["adjust"] == "none", meta)
+    ok("时间 UTC 区间正确",
+       str(meta["time_min"]).startswith("2026-01-01") and str(meta["time_max"]).startswith("2026-10"),
+       (meta["time_min"], meta["time_max"]))
+
+    import duckdb
+    con = duckdb.connect(":memory:")
+    try:
+        cols = [r[0] for r in con.execute(
+            f"DESCRIBE (SELECT * FROM read_parquet('{bars}'))").fetchall()]
+        want = ["ts_code", "time", "d8", "open", "high", "low", "close",
+                "raw_open", "raw_high", "raw_low", "raw_close", "close_raw",
+                "adj_factor", "vol", "amount"]
+        ok("列契约与 A 股双视图逐列一致", cols == want, f"得到 {cols}")
+
+        # 🔴 恒等双视图：raw_* 逐位等于信号价、adj_factor 恒 1.0
+        bad = con.execute(f"""
+            SELECT count(*) FROM read_parquet('{bars}')
+            WHERE raw_open <> open OR raw_high <> high
+               OR raw_low  <> low  OR raw_close <> close
+               OR close_raw <> close OR adj_factor <> 1.0
+        """).fetchone()[0]
+        ok("恒等双视图：raw_* == 信号价 且 adj_factor 恒 1.0", bad == 0, f"{bad} 行不符")
+
+        dup = con.execute(f"""
+            SELECT count(*) FROM (
+              SELECT ts_code, time, count(*) c FROM read_parquet('{bars}')
+              GROUP BY 1,2 HAVING c > 1)
+        """).fetchone()[0]
+        ok("(标的,时间) 无重复", dup == 0, dup)
+
+        d8 = con.execute(f"""
+            SELECT count(*) FROM read_parquet('{bars}')
+            WHERE d8 <> strftime(time, '%Y%m%d')
+        """).fetchone()[0]
+        ok("d8 == strftime(time)", d8 == 0, d8)
+    finally:
+        con.close()
+
+    expect_bad("区间内无数据 → 明确报错（含三条排查线索）",
+               lambda: materialize_bars_crypto(
+                   _Strat(period=["20010101", "20020101"], universe=["crypto:BTCUSDT"]),
+                   TMP, freq="1h"),
+               "加密装配为空")
+
+    print("== 7. 市场路由：加密必须走 --market crypto ==")
+    # 不真跑引擎（那需要 exe + 更久），而是断言**管线真的把 --market crypto 交给了引擎**：
+    # 用 monkeypatch 拦 _run_exe，检查 cmd 构造。这条防的正是"路由到错引擎却看着跑通"。
+    from strategy import pipeline as _pl
+
+    seen: list[list[str]] = []
+    real_run = _pl._run_exe
+
+    def _spy(exe, b, d, fm, dm, extra=None):
+        seen.append(list(extra or []))
+        raise BadArgs("__STOP__")     # 拦在真正调用之前
+
+    _pl._run_exe = _spy
+    try:
+        try:
+            _pl.run_backtest_pipeline({
+                "strategy": r"F:\A-data\apps\strategy\examples\crypto_momentum.py",
+                "bars": "crypto:1h", "out_dir": str(TMP / "route"),
+                "report_root": None, "period": ("20260101", "20261002"),
+            })
+        except BadArgs:
+            pass
+    finally:
+        _pl._run_exe = real_run
+    ok("引擎参数含 --market crypto", bool(seen) and "--market" in seen[0]
+       and seen[0][seen[0].index("--market") + 1] == "crypto", seen[:1])
+
+    print("== 8. 两域混跑守卫 ==")
+    import tempfile
+    bad_strat = Path(tempfile.gettempdir()) / "_crypto_mixed.py"
+    bad_strat.write_text(
+        "CONFIG = {'name':'x','freq':'60min','period':['20260101','20261002'],"
+        "'universe':['crypto:BTCUSDT','pool:csi300_pit']}\n"
+        "REQUIRES = {'fields': []}\n"
+        "def signals(ctx): return ctx.sql_signal('SELECT ts_code,time,0 AS signal FROM bars')\n",
+        encoding="utf-8")
+    expect_bad("universe 混两域 → fail-closed",
+               lambda: _pl.run_backtest_pipeline({
+                   "strategy": str(bad_strat), "bars": "crypto:1h",
+                   "out_dir": str(TMP / "mixed"), "report_root": None,
+                   "period": ("20260101", "20261002")}),
+               "混了两个市场")
+
+    freq_strat = Path(tempfile.gettempdir()) / "_crypto_freq.py"
+    freq_strat.write_text(
+        "CONFIG = {'name':'x','freq':'day','period':['20260101','20261002'],"
+        "'universe':['crypto:BTCUSDT']}\n"
+        "REQUIRES = {'fields': []}\n"
+        "def signals(ctx): return ctx.sql_signal('SELECT ts_code,time,0 AS signal FROM bars')\n",
+        encoding="utf-8")
+    expect_bad("freq 与 bars 粒度不一致 → fail-closed",
+               lambda: _pl.run_backtest_pipeline({
+                   "strategy": str(freq_strat), "bars": "crypto:1h",
+                   "out_dir": str(TMP / "freq"), "report_root": None,
+                   "period": ("20260101", "20261002")}),
+               "不一致")
+
+    print(f"\n结果：PASS={PASS} FAIL={FAIL}")
+    return 1 if FAIL else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
