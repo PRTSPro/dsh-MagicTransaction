@@ -289,12 +289,26 @@ impl Pf {
 
 impl Pf {
     /// 对齐 Portfolio.snapshot：现金/费用/浮盈 round2、批次 qty 输出 int、cost round6
+    ///
+    /// 2026-10-01 全项目 review #71：批次 qty 原为 `*q as i64` —— **静默截断**。当前
+    /// 所有调用方都在"送转比例为整数"的前提下成立（qty 恒整数），但 `apply_xdxr` 的
+    /// `qty_scale` 是 f64（比例可带 float32 噪声、可产生小数股），一旦有小数股走到这里，
+    /// `as i64` 会**无声抹掉**零头（既不改账本、也无告警），使 JSON 快照与内部状态不一致。
+    /// 现改为：整数保持整数（逐位不变，兼容既有 golden），非整数则原样输出 f64 ——
+    /// 不截断、不隐藏，让"出现了小数股"这件事在快照里可见。
     pub fn snapshot(&self) -> Value {
         let mut positions = serde_json::Map::new();
         for (code, lots) in &self.positions {
             let ls: Vec<Value> = lots
                 .iter()
-                .map(|(d, q, c)| json!([d, *q as i64, round_n(*c, 6)]))
+                .map(|(d, q, c)| {
+                    let qty = if q.fract() == 0.0 {
+                        json!(*q as i64)
+                    } else {
+                        json!(*q)
+                    };
+                    json!([d, qty, round_n(*c, 6)])
+                })
                 .collect();
             positions.insert(code.clone(), json!({"lots": ls}));
         }
@@ -420,5 +434,75 @@ impl Pf {
         });
         self.trades.push(tr.clone());
         Ok(tr)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 纯函数单测（2026-10-01 全项目 review #68：本 crate 是「策略层口径层」，供
+// sim_train_rs 与 strategy_rs 共用以防口径分裂，但此前 **零单测** —— 41 条 #[test]
+// 全在 apps/strategy_rs，口径改动只能靠消费方间接暴露，跨 binary 分裂缺第一道防线）。
+// 从最易漂移的两处起：批次股数的**类型契约**与 snapshot 的可观测性。
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 用公开 API 建一个单批次持仓（`positions` 为私有字段，测试不越界注入）。
+    fn pf_with_one_lot(code: &str, price: f64, qty: i64) -> Pf {
+        let mut pf = pf_of(
+            &json!({"capital": 1_000_000.0, "positions": []}),
+            1_000_000.0,
+            None,
+        )
+        .expect("pf_of");
+        pf.buy(code, price, qty, "2024-01-02", "").expect("buy");
+        pf
+    }
+
+    /// 整数股必须仍是 JSON integer（逐位兼容既有 golden；不能变成 1000.0）。
+    #[test]
+    fn snapshot_keeps_integer_qty_as_integer() {
+        let pf = pf_with_one_lot("600000.SH", 10.0, 1000);
+        let v = pf.snapshot();
+        let q = &v["positions"]["600000.SH"]["lots"][0][1];
+        assert!(q.is_i64(), "整数股应为 JSON integer，实际 {q}");
+        assert_eq!(q.as_i64(), Some(1000));
+    }
+
+    /// 现金与费用按 round2 输出（与 Python 侧 Portfolio.snapshot 对齐的口径）。
+    #[test]
+    fn snapshot_rounds_cash_and_fees_to_2dp() {
+        let mut pf = pf_with_one_lot("600000.SH", 10.0, 1000);
+        pf.cash = 99_999.994;
+        pf.total_fees = 1.005;
+        let v = pf.snapshot();
+        assert_eq!(v["cash"].as_f64(), Some(99_999.99));
+        assert_eq!(v["total_fees"].as_f64(), Some(1.0));
+    }
+
+    /// 送转后的小数股**不得被静默截断**（review #71）：原实现 `*q as i64` 会无声抹掉零头，
+    /// 使快照与内部账本不一致且无任何告警。此处经真实路径造出小数股 ——
+    /// `apply_xdxr(code, div, send, pei, pei_price)` 的 `send` 是**每股送转率**（f64，
+    /// 比例带 float32 噪声时会出现小数股），断言快照仍是 f64 且值未变。
+    #[test]
+    fn snapshot_does_not_truncate_fractional_qty_after_xdxr() {
+        let mut pf = pf_with_one_lot("600000.SH", 10.0, 1000);
+        // 每股送 0.3456 股 → 1000 × 1.3456 = 1345.6 股（非整数）
+        let out = pf.apply_xdxr("600000.SH", 0.0, 0.3456, 0.0, 0.0);
+        assert!(
+            (out.qty_after - 1345.6).abs() < 1e-6,
+            "送转后股数应为 1345.6，实际 {}",
+            out.qty_after
+        );
+        let v = pf.snapshot();
+        let q = &v["positions"]["600000.SH"]["lots"][0][1];
+        assert!(
+            q.is_f64(),
+            "小数股应为 JSON number(f64)，实际 {q}（被截断回整数？）"
+        );
+        assert!(
+            (q.as_f64().unwrap() - 1345.6).abs() < 1e-6,
+            "小数股被改动：{q}"
+        );
     }
 }
