@@ -76,18 +76,17 @@ $MD crypto query --symbol ETHUSDT --freq 1d --out eth.csv
 
 ## 4. 加密回测
 
-```bash
-$ST backtest --market crypto --bars bars.parquet --decisions dec.parquet \
-             --capital 100000 --size-fraction 0.5 --leverage 10 --funding funding.parquet
-```
+**策略层直跑**（推荐）：`CONFIG.bars="crypto:1h"` + `universe=["crypto:BTCUSDT,ETHUSDT"]`，`freq` 配 `60min`
+（语义差异与 fail-closed 边界 → `references\表结构与引擎口径.md` §8）。手搓 decisions 用引擎原生命令：
+`$ST backtest --market crypto --bars bars.parquet --decisions dec.parquet --leverage 10`
 
-**资金费三选一**（`--funding` 优先；语义边界与实测对照 → `references\表结构与引擎口径.md` §7）：
+**资金费三选一**（`--funding` 优先；语义边界与实测 → `references\表结构与引擎口径.md` §7）：
+`$MD crypto query --dataset funding --symbol BTCUSDT --out f.parquet` 导出真实费率表 →
 
 ```bash
-$MD crypto query --dataset funding --symbol BTCUSDT --out f_btc.parquet   # 导出真实费率表
-$ST backtest --market crypto ... --funding f_btc.parquet   # ① 真实费率（推荐）
-$ST backtest --market crypto ... --funding-rate 0.0001     # ② 固定费率（兜底/对照）
-$ST backtest --market crypto ... --no-funding              # ③ 关闭（只测价格的对照）
+$ST backtest --market crypto ... --funding f.parquet      # ① 真实费率（推荐）
+$ST backtest --market crypto ... --funding-rate 0.0001    # ② 固定费率（缺省；兜底/对照）
+$ST backtest --market crypto ... --no-funding             # ③ 关闭（只测价格的对照）
 ```
 
 ⚠️ 表列契约**不可改名**（`symbol, funding_time, funding_rate, mark_price`）；表里缺决策标的 →

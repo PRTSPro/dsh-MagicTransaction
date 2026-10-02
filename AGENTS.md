@@ -33,7 +33,7 @@
 | v2 管线配方（日更十步 / 质检 / 财务） | .agents/docs/高频任务配方.md |
 | CLI 接口规范（envelope schema=1 / 退出码 0-3 / status 口径） | .agents/docs/CLI接口规范.md |
 | 已知陷阱全集（动手前命中场景先查） | .agents/docs/已知陷阱.md |
-| **全项目门禁 / 交付前自检**（数据层 T1~T10 · 池库 · **加密域** · 技能 · 健康检查 · 策略层 5 套件 · Rust 四环） | `scripts\v2\质检\门禁.py [--fast] [--json]`（2026-10-01 review #28 新增；**2026-10-02 加入加密域，共 8 个域**） |
+| **全项目门禁 / 交付前自检**（数据层 T1~T10 · 池库 · **加密域** · 技能 · 健康检查 · 策略层 6 套件 · Rust 四环） | `scripts\v2\质检\门禁.py [--fast] [--json]`（2026-10-01 review #28 新增；**2026-10-02 加入加密域，共 8 个域**） |
 | 工作区目录 / 命名 / 存放边界细则 | .agents/docs/文件与工作区约定.md |
 | sim_train 迁移进度 / 契约映射（Python→Rust） | .agents/docs/sim_train迁Rust契约映射.md |
 | 回测产物规范（策略层，参照 CHESHI 规则） | .agents/docs/回测产物规范.md |
@@ -90,7 +90,24 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4311 交易日，202
 > ⚠️ **表里缺决策标的 → 拒单**（fail-closed，不静默按 0 计）；`crypto.funding_mode` = `real|fixed|off`
 > 会标出口径 —— **年化含义随口径变**（real = 实付/平均权益×365/天数；fixed = 费率×3×365 的假设值）。
 > 绩效年化 **365**（`perf::metrics_with_days`；`metrics` 仍是 244 且逐位不变）。
-> `--emit-state` 在加密路径**显式拒绝**（列契约不同，待单开）。
+> **策略层接入（2026-10-02 第 3 轮）**：`bars="crypto[:1d|1h|1m|5m|15m|30m]"`（缺省 1d）
+> → `sources.materialize_bars_crypto` 从 `ducklake_crypto.kline` 现场装配，
+> **列契约逐列对齐 A 股双视图**（`ts_code`=symbol、`time`=UTC 时间戳）。
+> 🔴 **加密无复权概念** → **恒等双视图**（`raw_*` == 信号价、`adj_factor` **恒 1.0**）：
+> 写成恒等而非缺列，是让引擎的 `exec_open/exec_close` 判据自然成立，且语义**显式**
+> （"已考虑过复权，结论是不需要" ≠ "忘了填"）。
+> 标的在 `CONFIG.universe` 里用 **`crypto:BTCUSDT,ETHUSDT`** 声明（与 A 股 ts_code/池语法
+> **刻意不重叠**，故可共用同一个 universe 键）；`CONFIG.freq` 必须与 bars 粒度一致
+> （1d→`day` / 1h→`60min` / 1m→`1min`），**不一致即 bad_args**。
+> ⚠️ **两域不混跑**（fail-closed）：universe 里同时有 `crypto:` 与 `pool:`/裸代码 → 报错；
+> 加密不支持 `bars_intraday` / `universe_mode="daily"` / `manage(ctx)` 两遍路径
+> （最后一条依赖状态三件套，加密列契约未定稿，见下）。
+> 示例策略 `apps\strategy\examples\crypto_momentum.py`（**同时是两域语义差异的活文档**：
+> 信号边沿 0→1=buy / 1→0=sell，在 A 股 `sell`=减多头 → `0` 状态是空仓；
+> 在加密 `sell`=目标持空 → **`0` 状态是持空**，一个 0/1 翻转信号天然就是多空翻转策略）。
+> ⚠️ **`--emit-state` 在加密路径显式拒绝**（列契约不同，待单开）——
+> A 股三件套的列语义是 T+1/整手/涨跌停，加密不适用，**不能复用**；
+> 策略层据此在两遍路径**入口处**就报清楚，不让用户撞引擎内部错误。
 > **回测冻结 K 线库 `ducklake_bt\` 已于 2026-09-29 退役删除**（2026-09-27 新增 → 2026-09-29 迁 lake
 > 完成并逐表对拍 PASS：8 表 / `day_qfq` 1,467 万行 · `min5_qfq` 5.35 亿行、2016~2026 **前复权**
 > 5/15/30/60min + 日线 2009 起、锚定 2026-09-24，**曾 22.16 GB**；与旧 `backtest_kline.duckdb` 一并
@@ -254,7 +271,8 @@ review #56 的数，原写"16 个脚本"曾把 `lakedb.py` 里的**定义**也�
    分钟装配切业务层（`bars_intraday="lake[:5min|:15min|:30min]"`，2009-01-05 起），
    `ducklake_bt` 冻结库退役删除、`bars="kline"` fail fast；新增收益率路径 oracle
    `apps\strategy\returns_oracle.py`（因子研究快路径 + 撮合引擎的独立验收基准；**2026-09-30 起有 CLI**：`python -m strategy returns --bars F --weights F`（**须在 `F:\A-data\apps` 下运行**，否则 `No module named strategy`），此前只能 import）；
-   策略层测试总入口 **`apps\strategy\tests\run_all.py`**（2026-10-01 review #4 新增：core/manage/universe/loop/reports **5 套件 154 例**，退出码可作门禁）；
+   策略层测试总入口 **`apps\strategy\tests\run_all.py`**（2026-10-01 review #4 新增：core/manage/universe/loop/reports **5 套件 154 例**，
+   退出码可作门禁；**2026-10-02 增 `crypto` 套件 49 例 → 6 套件 203 例**）；
    改造记录与三种口径对拍 `工作区\回测复权口径_20260929\实施记录_复权口径改造.md`。
    财务 PIT 口径下推为**口径正本** `apps\strategy\fin_sql\fin_point_views.sql`（事件溯源，
    消除旧快照的更正公告/年报晚公告/窗口起点塌缩/生效日平局四类前视与任意性），
