@@ -380,13 +380,16 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
 
     # ---------- 两遍路径（manage 契约 §4） ----------
     if market == "crypto":
-        # 两遍路径的第一遍要跑 `--trial --emit-state`（状态三件套），而加密引擎当前
-        # **显式拒绝** `--emit-state`（列契约不同，待单开 —— 见加密支持实施记录 §6）。
-        # 与其让用户撞到引擎内部的 bad_args，不如在这里说清"缺什么、去哪看"。
+        # 状态三件套**引擎侧已支持**（2026-10-02：`state_crypto.rs`，列契约 = 加密语义
+        # —— `symbol`/`size f64`/`direction`/无复权）。**卡在 Python 侧**：
+        # `managed.py` 深度绑定 A 股（`qty: Int64`、`ts_code`、复权因子换算、
+        # `ctx.sell(qty:int)`），直接喂加密状态表会静默错判。要做就得单开
+        # `managed_crypto`（平行的 ctx/事件时间轴），不是改几个列名的事。
         raise BadArgs(
-            '加密回测暂不支持 manage(ctx) 两遍路径：它依赖 --emit-state 状态三件套，'
-            '而加密状态契约尚未定稿（A 股的列语义是 T+1/整手/涨跌停，加密不适用，'
-            '不能复用）。现在请用**无 manage** 的策略（signals 出边沿即决策）。')
+            '加密回测暂不支持 manage(ctx) 两遍路径：引擎侧的 --emit-state 状态三件套已就绪'
+            '（列契约见 apps/strategy_rs/src/state_crypto.rs），但 Python 侧的 managed.py '
+            '是按 A 股语义写的（整手 qty / ts_code / 复权因子 / 涨跌停），直接复用会静默错判 '
+            '—— 需单开 managed_crypto。现在请用**无 manage** 的策略（signals 出边沿即决策）。')
     from .managed import bars_time_type, entries_have_clock, merge, run_manage, write_decisions
 
     entries = str(out_dir / "entries.parquet")
