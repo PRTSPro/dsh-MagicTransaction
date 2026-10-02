@@ -31,6 +31,9 @@ RAW = "F:/A-data/parquet_v2/1min/**/*.parquet"
 FAC = "F:/A-data/parquet_v2/adj_factor/*.parquet"
 
 
+_LAST_NOTES: list[str] = []   # run_all 归档 notes 载体（见 _run_all_entry）
+
+
 def main(as_json=False):
     t0 = time.time()
     con = duckdb.connect()
@@ -74,6 +77,15 @@ def main(as_json=False):
     matched = comp == diff
     print(f"对账判定         : {'✓ 完全对平' if matched else f'✗ 未对平,残差 {diff - comp:+,}'}"
           f"  ({time.time() - t0:.0f}s)")
+    # 2026-10-01（全项目 review #67）：把关键数字回填给 run_all 的归档 notes ——
+    # 此前 T8 的 `_run_all_entry` 恒返回空 notes，归档档里 T8 FAIL 只有"FAIL"没有原因，
+    # 事后无法归因（其余 T 模块都给了 notes）。
+    _LAST_NOTES.clear()
+    _LAST_NOTES.append(
+        f"事实层 {n_all:,} - 业务层 {n_adj:,} = {diff:,}；构成 NULL价 {n_nullp:,} + "
+        f"无因子 {n_nofac:,} + 不可能值 {n_bad:,} = {comp:,}"
+        + ("" if matched else f"；✗ 残差 {diff - comp:+,}")
+    )
 
     rows = con.execute(f"""
         WITH fac AS (SELECT DISTINCT ts_code,
@@ -100,9 +112,13 @@ def main(as_json=False):
 
 
 def _run_all_entry():
-    """run_all T8 入口:返回 (verdict, notes) 元组"""
+    """run_all T8 入口:返回 (verdict, notes) 元组。
+
+    notes 由 `main()` 写入 `_LAST_NOTES`（见其内注释）—— 2026-10-01 全项目 review #67
+    修复「归档丢 FAIL 原因」：此前恒返回 `[]`，T8 FAIL 的归档档事后无法归因。
+    """
     ok = main()
-    return ("PASS" if ok else "FAIL"), []
+    return ("PASS" if ok else "FAIL"), list(_LAST_NOTES)
 
 
 if __name__ == "__main__":
