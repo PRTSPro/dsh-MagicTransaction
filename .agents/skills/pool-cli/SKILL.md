@@ -6,7 +6,7 @@ whenToUse: "当用户说「建股票池/刷新池/查池/池里有哪些票/中�
 
 # A-data 股票池 CLI 驱动手册(pool-cli)
 
-> 代码正本 `apps\strategy_rs\src\pool.rs`(Rust 引擎 12 子命令 + 11 组内嵌测试)+
+> 代码正本 `apps\strategy_rs\src\pool.rs`(Rust 引擎 12 子命令 + 13 组内嵌测试,2026-10-02 实测)+
 > `apps\strategy\universe.py`(Python 消费端:universe 校验/解析/指纹);
 > envelope 与退出码契约 `.agents\docs\CLI接口规范.md`(与数据层同契约)。
 > 本技能渐进披露,按需读 `references\`:**命令手册**(逐命令参数/envelope/失败处置)、
@@ -94,7 +94,7 @@ strategy.exe pool resolve mypool --from 20220101 --to 20260828
 1. **成员数口径**：人读表 `list`/`show` 的**成员列 = 去重代码数**、`show` 另给「区间 N 条」；
    `--json` 才有 `intervals`（含已退市与调样往复的全历史段数）。单时点在池数必须用
    `resolve --at <日> --count`（all_listed 5,841 段 vs 单时点 5,563）。**早于池 floor 返回空且
-   rc=0**（静默空池，见 新增池指南.md §4.2）。
+   rc=0（默认模式；`--strict` 下为 rejected rc=1）**（静默空池，见 新增池指南.md §4.2）。
 2. ✅ **中证系锚点日断崖 2026-10-01 已修**（曾波及全 5 个中证池 + csi800_mainboard +
    b2_lowvol_800，且 `universe_mode="daily"` 逐日列同样失真）—— 见 已知问题与陷阱.md §9。
 3. ✅ **`resolve --strict` 已覆盖「请求时点 0 行」**（2026-10-01 修复）：此前只对「规则池未物化」

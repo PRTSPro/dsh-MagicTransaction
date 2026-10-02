@@ -27,9 +27,11 @@ whenToUse: "当用户说「跑日更/今天数据更了吗/补数据/回补/缺�
    `--force` 才重导。日更步失败后**直接重跑同一命令**即可,不要手工修数据。
 4. **参数名零臆造**:`复权因子落地.py` 是 `--日期`(传 `--date` 会**误触全量逐只拉取**,踩过);
    其余中文参数(`--期/--回填/--重建视图/--起/--止`)同样不可英译。
-5. 查询库一律 `read_only=True`;glob 用 `?????????.parquet`(禁 `*.parquet`,会撞 `.tmp` 半成品)。
+5. 查询库一律 `read_only=True`;**事实层取数按 `parquet_v2\1min\<YYYY-MM>\<YYYY-MM-DD>.parquet` 显式列表扫描**
+   (归档月为 `data.parquet`);确需 glob 时用 `*.parquet` 并**排除名字含 `.tmp` 的**(写盘半成品)。
+   ⚠ 历史文案里的 glob 老写法（九个 `?` + `.parquet`）**全仓零使用、一个文件也匹配不到 → 会静默漏数据**,禁止再用。
 6. 解释器恒为 `F:\A-data\.venv\Scripts\python.exe`(下称 `%PY%`)。
-7. **帮助与参数守卫(2026-09-30 CLI 审计后统一)**:全脚本 `--help` 可用(33/33,rc=0)、未知参数一律
+7. **帮助与参数守卫(2026-09-30 CLI 审计后统一)**:全脚本 `--help` 可用(**37/37**,rc=0;2026-10-02 复测,含新增 `质检\门禁.py`)、未知参数一律
    fail fast(rc=2,不再静默忽略);新写脚本接 `scripts\v2\_cli.py::guard_argv`(契约见 `CLI接口规范.md` §6)。
    **stdout 重定向防 GBK 崩**:脚本已内置 UTF-8 兜底,手工拼命令可加 `$env:PYTHONIOENCODING='utf-8'`
    ——否则 `✓/✗/⚠` 在 GBK 管道下 `UnicodeEncodeError` → rc=1 且 `--json` envelope 丢失(2026-09-30 实测)。
@@ -52,7 +54,7 @@ whenToUse: "当用户说「跑日更/今天数据更了吗/补数据/回补/缺�
 | `archive-month` | `--ym YYYY-MM`(次月首个交易日跑;当月拒绝) | 月文件存在性 | files、rows、deleted |
 | `lake-maintain` | `[--key biz\|fin\|idx\|pools\|ind\|bt\|all] [--keep-snapshots N] [--dry-run]` | —(就地维护) | lakes[{key,snapshots_before/after,expired,pending_before,deleted_files}]、total_deleted_files |
 | `status` | 无参(只读,秒级) | — | sections[{name,status,latest}]、summary |
-| `backup` | `snapshot [--tier light\|full]` / `list` / `prune` / `verify <stamp>` / `anchor` / `auto` / `hook install\|status\|uninstall`（细目见 `backup-cli` 技能） | 快照目录+`_COMPLETE` | snapshot:stamp、files、bytes_copied/linked、skipped_big_dbs、link_fallbacks;verify 不过→退出码 1;light 档排除 `mirror`（**在役 5 个 lake 全在 light 档**） |
+| `backup` | `snapshot [--tier light\|full]` / `list` / `prune` / `verify <stamp>` / `restore <stamp> [--to DIR] [--yes] [--verify] [--rewrite-catalog]`（2026-09-30 新增） / `anchor` / `auto` / `hook install\|status\|uninstall`（**8 个子命令**，细目见 `backup-cli` 技能） | 快照目录+`_COMPLETE` | snapshot:stamp、files、bytes_copied/linked、skipped_big_dbs、link_fallbacks;verify 不过→退出码 1;restore 只增不删、覆盖在役仓库须 `--yes`;light 档排除 `mirror`（**在役 5 个 lake 全在 light 档**） |
 
 - `mirror` 子命令**已退役**(2026-09-29):指标消费直连 `ducklake_ind`,不再是日更步骤,本文不再列
 - **`lake-maintain` 挂在日更收尾(⑨b,快照之后、质检之前)**——清过期旧快照与无引用数据文件;

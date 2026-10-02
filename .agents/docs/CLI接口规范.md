@@ -93,12 +93,13 @@
 
 审计实测(脚本集 = `scripts\v2\` 下的 CLI 脚本 —— 非 `_` 前缀、不含库模块 `lakedb.py`,当次 33 个):**25 个原先既不认 `--help`、也不拦未知参数**
 —— 传 `--help` 会**直接执行主流程**(实测触发过全量财务重导与元数据写回)。现统一为下表口径,**新增脚本一律照此办理**
-(**2026-10-01 复测**:集合已增至 **36 个** —— 审计后新增 `质检\技能体检.py`/`质检\池库体检.py`/`质检\新池脚手架.py`;例外见下表):
+(**2026-10-01 复测**:集合已增至 **36 个** —— 审计后新增 `质检\技能体检.py`/`质检\池库体检.py`/`质检\新池脚手架.py`;
+**2026-10-02 复测:37 个** —— 再新增 `质检\门禁.py`(全项目统一门禁入口,argparse,`--help` rc=0、未知旗标 rc=2,合规);例外见下表):
 
 | 要求 | 现状(2026-10-01 复测) |
 |:--|:--|
-| `-h/--help` 可发现(rc=0) | **36/36 Python 脚本**（2026-10-01 复测）;原 2 例例外（`质检\池库体检.py`/`质检\新池脚手架.py` 能打用法但 rc=2 —— `except SystemExit: return 2` 把 argparse 的 `--help` 退出 0 一起吞了）**已修**（按 `e.code` 区分 --help 与真用法错误）;md_tools 支持子命令级(`build-biz --help`);`strategy pool <子命令> --help`;`sim_train --help` 与 `<命令> --help` |
-| 未知参数 fail fast(rc=2) | **36/36 Python 脚本**(审计 33 个 + 新增 3 个实测 `--bogus-flag`→rc=2);md_tools / sim_train / strategy backtest 原生达标;`strategy pool` 子命令已补旗标白名单(此前**静默忽略**) |
+| `-h/--help` 可发现(rc=0) | **37/37 Python 脚本**（2026-10-02 复测）;原 2 例例外（`质检\池库体检.py`/`质检\新池脚手架.py` 能打用法但 rc=2 —— `except SystemExit: return 2` 把 argparse 的 `--help` 退出 0 一起吞了）**已修**（按 `e.code` 区分 --help 与真用法错误）;md_tools 支持子命令级(`build-biz --help`);`strategy pool <子命令> --help`;`sim_train --help` 与 `<命令> --help` |
+| 未知参数 fail fast(rc=2) | **37/37 Python 脚本**(审计 33 个 + 后续新增 4 个实测 `--bogus-flag`→rc=2);md_tools / sim_train / strategy backtest 原生达标;`strategy pool` 子命令已补旗标白名单(此前**静默忽略**) |
 | 取值旗标缺值 → `bad_args` | `_cli.guard` 统一拦截(此前 `sys.argv.index(x)+1` 会 IndexError → 内部错误 3) |
 | envelope `message` 不带分类前缀 | md_tools 已对齐(此前 `build-ind/query-ind` 的 message 带 `bad_args: `) |
 

@@ -2,8 +2,9 @@
 
 > **版本**：v1 = 连续两期单季归母净利润 同比>0 且 环比>0（滚动最新两期），仅主板，公告次日生效。
 > **状态**：已启用（`ducklake_pools` 在役池 `np_growth2_mainboard`；2026-09-29 由 pools.duckdb 迁入
-> DuckLake，旧单体库留作回滚副本）。本存档保证：后续研究随便折腾，
-> 若无更优结果，本版本**随时可立刻启用、可完全重建**。**未入 git**（untracked，留盘区）。
+> DuckLake，**旧单体库 `pools.duckdb` 已于同日删除** → 回滚须先从 G 盘快照恢复出旧库）。本存档保证：后续研究随便折腾，
+> 若无更优结果，本版本**随时可立刻启用、可完全重建**。**已入 git**（2026-09-26 commit `f9e6926` 起主仓追踪，
+> 2026-10-02 复核 `git ls-files` 本目录 64 个文件在册）。
 
 ## 一、当前在役状态（2026-09-26 核验）
 
@@ -41,8 +42,8 @@ strategy.exe pool resolve np_growth2_mainboard --at 20211231 --count --json
 
 > 极端兜底：连侧表 CSV 都丢了时，`池成员_np_growth2_mainboard.csv`（4,234 条成员区间）可经
 > 静态方式人工恢复成员（但会丢 pit 语义，仅作最后手段）。
-> ⚠️ lake 写入前确认没有别的写方在跑（catalog.db 是 SQLite WAL 单写者）；旧单体库回滚用
-> `ADATA_DB_MODE=legacy`。
+> ⚠️ lake 写入前确认没有别的写方在跑（catalog.db 是 SQLite WAL 单写者）；旧单体库**已于 2026-09-29 删除**，
+> `ADATA_DB_MODE=legacy` 现**仅在从快照恢复出旧库后**才可用（否则挂载即报错）。
 
 ## 三、财报季刷新（每年 4/8/10 月披露后）
 

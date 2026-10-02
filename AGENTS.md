@@ -33,6 +33,7 @@
 | v2 管线配方（日更十步 / 质检 / 财务） | .agents/docs/高频任务配方.md |
 | CLI 接口规范（envelope schema=1 / 退出码 0-3 / status 口径） | .agents/docs/CLI接口规范.md |
 | 已知陷阱全集（动手前命中场景先查） | .agents/docs/已知陷阱.md |
+| **全项目门禁 / 交付前自检**（数据层 T1~T10 · 池库 · 技能 · 健康检查 · 策略层 5 套件 · Rust 四环） | `scripts\v2\质检\门禁.py [--fast] [--json]`（2026-10-01 review #28 新增） |
 | 工作区目录 / 命名 / 存放边界细则 | .agents/docs/文件与工作区约定.md |
 | sim_train 迁移进度 / 契约映射（Python→Rust） | .agents/docs/sim_train迁Rust契约映射.md |
 | 回测产物规范（策略层，参照 CHESHI 规则） | .agents/docs/回测产物规范.md |
@@ -45,7 +46,7 @@
 
 A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4311 交易日，2026-10-01 实测；最新交易日见 `md_tools status`）、5/15/30min 物化
 + 60min/周K 视图**，活水至最新交易日；事实层 Parquet + **业务层 DuckLake**
-（`ducklake\` 88.2 GB（2026-09-29 实测）：SQLite catalog + parquet 数据文件；2026-09-28 自 minute_v2.duckdb
+（`ducklake\` 88.3 GB（2026-10-02 实测）：SQLite catalog + parquet 数据文件；2026-09-28 自 minute_v2.duckdb
 152 GB 单文件全量迁移并删除原库——MVCC 读写并发，业务层读写互斥自此解除）。
 > **五库 DuckLake 化（2026-09-29）**：financial / index / pools / indicators / backtest_kline 已全部
 > 由单体 `.duckdb` 迁为**分 catalog 的 DuckLake**（各自目录含 `catalog.db` + `data\*.parquet`；
@@ -53,7 +54,7 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4311 交易日，202
 > 旧单体库**已于 2026-09-29 迁移验收后删除**（仓库只留最前沿；历史形态与冗余由 G 盘快照承担）；统一挂载层 `scripts\v2\lakedb.py` +
 > Rust `main.rs::LakeSpec`（同构注册表），`ADATA_DB_MODE=legacy` 为形态开关（旧库已删，仅当从快照恢复出旧库时可用）。
 
-配套**指数日线库** `ducklake_idx\`（2026-09-25 新增，2026-09-29 迁 lake：19 只宽基+中证行业，
+配套**指数日线库** `ducklake_idx\`（2026-09-25 新增，2026-09-29 迁 lake：**19 只 = 9 宽基 + 10 中证行业**，
 上证指数 1990-12-19 起，独立库与业务层并行互不影响，腾讯免费源日更；旧 `index.duckdb` 已于 2026-09-29 删除）。
 > **回测冻结 K 线库 `ducklake_bt\` 已于 2026-09-29 退役删除**（2026-09-27 新增 → 2026-09-29 迁 lake
 > 完成并逐表对拍 PASS：8 表 / `day_qfq` 1,467 万行 · `min5_qfq` 5.35 亿行、2016~2026 **前复权**
@@ -85,15 +86,15 @@ np_growth2_mainboard·np_growth2v2_mainboard + **B2 专用池 b2_lowvol_800**
 规则 SQL/研究/对拍见 `工作区\B2专用池_20260930\`），另有 29 个 CHESHI 静态迁移池
 （无时点、成分前视知情使用）；池语义与陷阱见 pool-cli 技能；**逐日成分约束 2026-09-30 起可选**
 （策略 `CONFIG.universe_mode="daily"` → 数据源期物化 `bars.in_universe` 列，信号一行过滤；
-并集仍决定物化代码集），池资产体检 `scripts\v2\质检\池库体检.py`（台账 `pool-cli\references\池资产台账.md`））；**新增池**走 `scripts\v2\质检\新池脚手架.py`（模板 SQL/CSV + 五步判据 + 收尾清单，缺省只出计划不写库）与 pool-cli 技能 `references\新增池指南.md`；引擎侧 `pool create --check`＝登记前编译/列契约校验（不过不登记）、`resolve --strict`＝规则池未物化判 rejected（默认只 warning，`list` 带 `empty` 标记）。
+并集仍决定物化代码集），池资产体检 `scripts\v2\质检\池库体检.py`（台账 `pool-cli\references\池资产台账.md`））；**新增池**走 `scripts\v2\质检\新池脚手架.py`（模板 SQL/CSV + 五步判据 + 收尾清单，缺省只出计划不写库）与 pool-cli 技能 `references\新增池指南.md`；引擎侧 `pool create --check`＝登记前编译/列契约校验（不过不登记）、`resolve --strict`＝解析 **0 行**（规则池未物化 / 区间不覆盖该时点）即判 rejected rc=1（默认只 warning，`list` 带 `empty` 标记）。
 配套**整仓快照备份** `G:\A-data_snapshots\`（2026-09-27 新增，G 盘 3 TB 到位后启用）：
 `md_tools backup snapshot|list|prune|verify|restore` —— 硬链接去重（内容未变零成本）+ 时间桶保留
 （7 天全留/30 天每天 1/180 天每周 1/更久每月 1）+ 空间守卫（水位 150 GB）；双档
-light（**2026-09-29 实测 4,814 文件 / 178.55 GB 逻辑**：含**在役 5 个 lake 全部**（biz/fin/idx/pools/ind）、
+light（**2026-10-02 实测 6,390 文件 / 173.0 GB 逻辑（1000 进制）**：含**在役 5 个 lake 全部**（biz/fin/idx/pools/ind）、
 事实层与 `tsh_*` 基线；首次纳入 ind/bt 实拷 32.6 GB / 5 分钟，**其后每份增量 MB 级**——DuckLake 的 data 文件
 append-only，未改写即走硬链接，故“大 lake 每份实拷 42 GB”的旧判断有误；`mirror/` 只读镜像走 EXCLUDE 不进档；
 `ducklake_ind` 随 light 档（2026-09-29 修正：曾误列 EXCLUDE 致 full 名不副实）；`ducklake_bt`
-（**已于 2026-09-29 退役删除**：注册项暂留、目录不存在，**新快照不再含**、历史快照内仍有其数据））/ 
+（**已于 2026-09-29 退役删除**：注册项暂留、目录不存在，**新快照不再含**、历史快照内仍有其数据））/
 full（**与 light 等同** —— 在役 5 个 lake 已全部纳入 light 档，full 不再有额外内容）；
 **挂日更序列第 ⑨ 步**（⑧ 财务四步＋财务时点事件落地之后）；**数据层锚点自动备份已改为「写方挂钩为主 + 计划任务兜底」**：
 **数据写方收尾即自动触发**（Rust `build-biz`/`build-ind`/`strategy pool` 写命令；Python **15 个落地脚本
@@ -215,7 +216,8 @@ full（**与 light 等同** —— 在役 5 个 lake 已全部纳入 light 档�
    **除权除息会计层默认开启**（`apps\strategy_rs\src\ca.rs`，消费 `parquet_v2\xdxr\`），
    分钟装配切业务层（`bars_intraday="lake[:5min|:15min|:30min]"`，2009-01-05 起），
    `ducklake_bt` 冻结库退役删除、`bars="kline"` fail fast；新增收益率路径 oracle
-   `apps\strategy\returns_oracle.py`（因子研究快路径 + 撮合引擎的独立验收基准；**2026-09-30 起有 CLI**：`python -m strategy returns --bars F --weights F`，此前只能 import）；
+   `apps\strategy\returns_oracle.py`（因子研究快路径 + 撮合引擎的独立验收基准；**2026-09-30 起有 CLI**：`python -m strategy returns --bars F --weights F`（**须在 `F:\A-data\apps` 下运行**，否则 `No module named strategy`），此前只能 import）；
+   策略层测试总入口 **`apps\strategy\tests\run_all.py`**（2026-10-01 review #4 新增：core/manage/universe/loop/reports **5 套件 154 例**，退出码可作门禁）；
    改造记录与三种口径对拍 `工作区\回测复权口径_20260929\实施记录_复权口径改造.md`。
    财务 PIT 口径下推为**口径正本** `apps\strategy\fin_sql\fin_point_views.sql`（事件溯源，
    消除旧快照的更正公告/年报晚公告/窗口起点塌缩/生效日平局四类前视与任意性），
@@ -244,7 +246,9 @@ full（**与 light 等同** —— 在役 5 个 lake 已全部纳入 light 档�
 - 子命令（2026-09-25 起全量 CLI 化，接口契约见 .agents/docs/CLI接口规范.md）：
   `build-biz`（复权入库；**2026-09-27 起过滤"不可能值"**：任一价 ≤0 或 vol<0 的 bar 不进业务层，
   与 NULL 占位同一 WHERE，fact_valid 对账口径同步——事故与修复见 工作区\无效价修复_20260927\；
-  被过滤坏值按 码×日×问题 记入 `quality_events` 台账，`import_log.dropped` 记无因子丢行
+  被过滤坏值按 码×日×问题 记入 `quality_events` 台账（**2026-10-01 起带处置闭环列
+  `status`/`reviewed_at`/`review_note`** —— 实测 `open` 359 / `accepted` 10，可区分「已复核」与「从未看过」），
+  `import_log.dropped` 记无因子丢行
   —— ⚠️ **该列目前全库恒 0，不可当因子断供信号**（2026-10-01 全项目 review 实测：
   事实层 3,541,222,637 − 业务层 3,540,675,942 = 546,695 行的真实丢行里，无因子占 543,455
   却没有任何一日 `dropped > 0`；根因是它只在 2026-09-27 加列后**重导**的日才写入，
@@ -259,7 +263,7 @@ full（**与 light 等同** —— 在役 5 个 lake 已全部纳入 light 档�
   `ducklake_ind\`（MVCC），子命令本体暂留但不再是日更步骤，`mirror\` 也自 2026-09-29 起排除出所有备份档）——
   全部支持 `--json`（envelope schema=1 走 stdout）+ 退出码 0/1/2/3（bad_args→2 / rejected·db_locked→1）；
   未知参数 fail fast（不再静默忽略）；**子命令级 `--help` 可用（2026-09-30 CLI 审计后补齐，退出 0）**
-- 四环（全部经 build.py 包装，实测基线）：编辑环 check（0.5~0.8 秒）→ 验证环 test --release（约 1.7 秒）→
+- 四环（全部经 build.py 包装，实测基线）：编辑环 check（0.5~0.8 秒）→ 验证环 test --release（**≈34 秒 / 95 例，2026-10-02 实测**；旧记 1.7 秒）→
   lint 门 clippy --release + 格式门 fmt -- --check → 交付环 build --release（增量 6.6 秒 / no-op 0.6 秒）
 - **dev profile 全面禁用**：碰 dev = DuckDB C++ 冷编 10~30 分钟 + 7.4 GB —— build.py 硬性拦截
   （强制注入 --release、拒绝 --profile dev、拒绝 cargo clean、锁死 CARGO_TARGET_DIR）

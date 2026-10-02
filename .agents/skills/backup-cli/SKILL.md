@@ -1,7 +1,7 @@
 ---
 name: backup-cli
-description: A-data 整仓快照备份与灾备手册(F:\A-data → G:\A-data_snapshots)。本技能应在用户要求"备份/打个快照/快照备份/灾备/容灾"、"数据变了吗/有没有备份/上次备份是什么时候/备份落后了吗"、"自动备份/定时备份/hook/计划任务/一改数据就备份"、"恢复/恢复演练/灾难恢复/回滚到某时刻/快照能不能用"、"核验快照/verify 不过/快照坏了吗"、"清理旧快照/prune/空间不够/空间水位/G 盘快照"、"锚点/anchor/锚点变了"、"硬链接去重/为什么实拷这么小",或提到 md_tools backup、backup snapshot·list·prune·verify·anchor·auto·hook、_snapshot.json、_COMPLETE、保留策略、快照硬链接边界时使用。日更十步本身(⑨ 步挂在序列哪里、怎么跑日更/补数据)走 data-cli;在役 5 个 lake 的数据语义与查询走 data-cli;回测/股票池/策略文件分别走 backtest-cli/pool-cli/strategy-dev。
-whenToUse: '当用户说「备份/快照/灾备/恢复/恢复演练/自动备份/hook/锚点/anchor/有没有备份/数据变了吗/G 盘快照/空间水位/硬链接去重/verify/prune/快照占用」等,或 Agent 要驱动 md_tools backup 七个子命令、判读快照清单与核验结果、设计恢复步骤、排查"自动备份怎么没跑"时。'
+description: A-data 整仓快照备份与灾备手册(F:\A-data → G:\A-data_snapshots)。本技能应在用户要求"备份/打个快照/快照备份/灾备/容灾"、"数据变了吗/有没有备份/上次备份是什么时候/备份落后了吗"、"自动备份/定时备份/hook/计划任务/一改数据就备份"、"恢复/恢复演练/灾难恢复/回滚到某时刻/快照能不能用"、"核验快照/verify 不过/快照坏了吗"、"清理旧快照/prune/空间不够/空间水位/G 盘快照"、"锚点/anchor/锚点变了"、"硬链接去重/为什么实拷这么小",或提到 md_tools backup、backup snapshot·list·prune·verify·restore·anchor·auto·hook、_snapshot.json、_COMPLETE、保留策略、快照硬链接边界时使用。日更十步本身(⑨ 步挂在序列哪里、怎么跑日更/补数据)走 data-cli;在役 5 个 lake 的数据语义与查询走 data-cli;回测/股票池/策略文件分别走 backtest-cli/pool-cli/strategy-dev。
+whenToUse: '当用户说「备份/快照/灾备/恢复/恢复演练/自动备份/hook/锚点/anchor/有没有备份/数据变了吗/G 盘快照/空间水位/硬链接去重/verify/prune/快照占用」等,或 Agent 要驱动 md_tools backup 八个子命令(snapshot|list|prune|verify|restore|anchor|auto|hook)、判读快照清单与核验结果、设计恢复步骤、排查"自动备份怎么没跑"时。'
 ---
 
 # 整仓快照备份手册(backup-cli)
@@ -49,7 +49,7 @@ whenToUse: '当用户说「备份/快照/灾备/恢复/恢复演练/自动备份
 7. **触发 = 写方挂钩为主 + 计划任务兜底;日更序列位置 = 第 ⑨ 步**(⑧ 财务四步 + 财务时点事件落地之后),
    紧随其后 **⑨b `lake-maintain`**(过期 lake 快照 + 清无引用数据文件)。
    **`hook`(计划任务)与写方挂钩都只是"触发",判定全在 `auto`;两者都不替代 ⑨ 步。**
-   (写方挂钩 = `build-biz`/`build-ind`/`strategy pool` 写命令收尾 + `scripts\v2\落地\` 16 脚本 21 处
+   (写方挂钩 = `build-biz`/`build-ind`/`strategy pool` 写命令收尾 + `scripts\v2\落地\` 15 个脚本 21 处
    `notify_backup()`;`ADATA_NO_AUTO_BACKUP=1` 可临时禁用;细节见 `references\锚点与自动备份.md`。)
 8. **空间守卫**:落盘前算实拷字节,`G 余量 < 需实拷 + 水位(默认 150 GB)` → 先按桶删最老,
    仍不够则 **rejected(rc=1)**,**不会写出半成品**。别在快照目录里手改文件(快照间共享 inode)。
@@ -62,6 +62,7 @@ whenToUse: '当用户说「备份/快照/灾备/恢复/恢复演练/自动备份
 | `list` | 份数/逻辑/实占/盘余 | **真实占用看"实占"列**(= size ÷ st_nlink 分摊);资源管理器"大小"列会偏大 |
 | `prune` | 按保留策略清理 | `--dry-run` `--include-labeled`(会释放 label 保护) |
 | `verify <stamp>` | 可恢复性核验 | 树 vs 清单 + duckdb 只读打开 + **逐 lake catalog 引用完整性(文件名+大小;在役 5 个 + 历史快照里的 `bt`)** + parquet 抽样 12 个;`--deep` 加行数对拍;不过 rc=1 |
+| `restore <stamp>` | 回拷恢复(**唯一推荐恢复路径**,2026-09-30 新增) | `--to DIR`(缺省原路径 `F:/A-data`)`--yes`(覆盖在役仓库必给,否则 bad_args)`--verify`(逐文件核对)`--rewrite-catalog`(异路径改写副本 catalog)`--dry-run`;**只增不删**(与 robocopy `/MIR` 相反) |
 | `anchor` | 打印数据层锚点 | `--json`;排障/编排用 |
 | `auto` | **锚点变了才打**(写方挂钩/计划任务/⑨ 步三条触发链都调它) | `--min-interval MIN` `--tier` `--label` `--dest` `--dry-run` `--json`;幂等、可反复跑;自带 `.auto.lock` 进程间互斥(抢不到 → `reason":"locked"`) |
 | `hook` | 注册**兜底**用的 Windows 计划任务(主触发是写方挂钩,不是它) | `install\|status\|uninstall [--every MIN=60] [--min-interval MIN=30]` |
@@ -109,6 +110,4 @@ set MD=F:\A-data\scripts\md_tools\target\release\md_tools.exe
 `println!`;**别用 `out()` 发 JSON**——它是人读通道 = stderr,2026-09-29 修过这个坑)、
 退出码 0/1/2/3、参数只加不改、未知参数 fail fast;
 改完四环必过(`build.py check/test/clippy/fmt/build`,全程 `--release`)。
-新增子命令后同步三处:`main.rs` 分发、本技能 §1 表、`references\命令手册.md`;
-顺手修子命令帮助文案里的清单(`bad_args: backup 未知子命令 'x'（snapshot|list|prune|verify）`
-目前**没列 anchor/auto/hook**)。
+新增子命令后同步三处:`main.rs` 分发、本技能 §1 表、`references\命令手册.md`。
