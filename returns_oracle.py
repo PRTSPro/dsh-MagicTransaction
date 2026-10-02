@@ -114,11 +114,23 @@ def metrics(nav_rows) -> dict:
     for v in navs:
         peak = max(peak, v)
         mdd = min(mdd, v / peak - 1.0)
+    # ⚠️ 口径警示（2026-10-01 全项目 review #43）：本模块是**因子研究快路径**的 oracle，
+    # 与撮合引擎（sim_core::perf）的**风险指标口径不同**，两者不可直接比较：
+    #   · 年化：本处 = 复利 CAGR `(nav_end/nav_start)^(1/年) - 1`；
+    #           引擎 = **算术**年化 `mean(日收益) × 244`（高波动区间可差数倍）
+    #   · 标准差：本处 = **样本**方差(n-1)；引擎 = **总体**方差(Σ/n)（小样本下可见）
+    #   · 夏普：同为 `mean/sd × √244`，但因 sd 分母差异而同名不同值
+    # **可比的是本金路径（净值/总收益/回撤）**；两侧互验请只比净值序列，风险指标别混用。
+    # 返回字典里另给 `annual_return_arithmetic`（引擎同口径）供对拍时直接比。
+    ann_arith = mean * 244.0
     return {
         "days": n,
         "total_return": total,
         "annual_return": ann,
+        "annual_return_arithmetic": ann_arith,   # 与 sim_core::perf 同口径（对拍用）
         "sharpe": sharpe,
         "max_drawdown": mdd,
         "final_nav": navs[-1],
+        "_metric_caveat": ("annual_return=CAGR(复利)、sharpe 用样本方差；"
+                           "引擎为算术年化+总体方差 —— 只比净值，风险指标勿混用（review #43）"),
     }
