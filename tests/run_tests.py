@@ -225,7 +225,18 @@ def test_sql_parity() -> None:
     ref = run(loads(MA_CROSS), bars)
     ok("SQL 窗口函数与 pandas rolling 信号一致",
        sql_out["signal"].equals(ref["signal"]))
-    ok("ctx 零业务库连接（:memory:）", True, "")
+    # 2026-10-01 全项目 review #68：原为 `ok("ctx 零业务库连接（:memory:）", True, "")`
+    # —— 条件写死 True，不测任何东西，给人"已测"的错觉。
+    # 改成**源码级真检查**，但断言要精确：2026-09-28 直连改造后 ctx 在 `_ind_sql` 模式
+    # **有意**挂 fin/ind（attach_fin/attach_ind，供 fin_sql 视图取财报与指标），
+    # 真正不该出现的是**行情业务库 biz/pools 的挂载**（那会破坏「ctx 只吃物化输入」的分层，
+    # 也让策略信号绕过数据源期物化而直接读到全量行情）。
+    from pathlib import Path as _P
+    _src = (_P(__file__).resolve().parent.parent / "ctx.py").read_text(encoding="utf-8")
+    _bad = [t for t in ("attach_biz", "attach_pools", 'AS biz (', "AS pool (")
+            if t in _src]
+    ok("ctx 不挂行情业务库（源码级：无 attach_biz/attach_pools）",
+       not _bad, f"ctx.py 出现: {_bad}")
 
 
 def test_perf_single() -> None:
