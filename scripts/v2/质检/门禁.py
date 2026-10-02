@@ -38,7 +38,7 @@ GATES = [
      str(ROOT / "scripts" / "v2" / "质检"), "frontmatter/引用/行数/镜像/手工副本一致", True),
     ("数据层健康检查", [str(ROOT / "scripts" / "v2" / "质检" / "健康检查.py")],
      str(ROOT / "scripts" / "v2" / "质检"), "磁盘内存/新鲜度/坏文件/挂载层注册表一致", True),
-    ("策略层测试（6 套件）", [str(ROOT / "apps" / "strategy" / "tests" / "run_all.py")],
+    ("策略层测试（7 套件）", [str(ROOT / "apps" / "strategy" / "tests" / "run_all.py")],
      str(ROOT / "apps" / "strategy" / "tests"), "core/manage/universe/loop/reports", True),
     ("Rust 四环 test", [str(ROOT / "scripts" / "md_tools" / "build.py"), "test", "--release"],
      str(ROOT), "md_tools/sim_train_rs/sim_core/strategy_rs 全量单测", True),

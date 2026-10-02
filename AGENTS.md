@@ -33,7 +33,7 @@
 | v2 管线配方（日更十步 / 质检 / 财务） | .agents/docs/高频任务配方.md |
 | CLI 接口规范（envelope schema=1 / 退出码 0-3 / status 口径） | .agents/docs/CLI接口规范.md |
 | 已知陷阱全集（动手前命中场景先查） | .agents/docs/已知陷阱.md |
-| **全项目门禁 / 交付前自检**（数据层 T1~T10 · 池库 · **加密域** · 技能 · 健康检查 · 策略层 6 套件 · Rust 四环） | `scripts\v2\质检\门禁.py [--fast] [--json]`（2026-10-01 review #28 新增；**2026-10-02 加入加密域，共 8 个域**） |
+| **全项目门禁 / 交付前自检**（数据层 T1~T10 · 池库 · **加密域** · 技能 · 健康检查 · 策略层 7 套件 · Rust 四环） | `scripts\v2\质检\门禁.py [--fast] [--json]`（2026-10-01 review #28 新增；**2026-10-02 加入加密域，共 8 个域**） |
 | 工作区目录 / 命名 / 存放边界细则 | .agents/docs/文件与工作区约定.md |
 | sim_train 迁移进度 / 契约映射（Python→Rust） | .agents/docs/sim_train迁Rust契约映射.md |
 | 回测产物规范（策略层，参照 CHESHI 规则） | .agents/docs/回测产物规范.md |
@@ -90,6 +90,13 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4311 交易日，202
 > ⚠️ **表里缺决策标的 → 拒单**（fail-closed，不静默按 0 计）；`crypto.funding_mode` = `real|fixed|off`
 > 会标出口径 —— **年化含义随口径变**（real = 实付/平均权益×365/天数；fixed = 费率×3×365 的假设值）。
 > 绩效年化 **365**（`perf::metrics_with_days`；`metrics` 仍是 244 且逐位不变）。
+> 🔴 **`equity[D]` 用 `close[D]` 计价**（2026-10-02 跨实现对拍修的真 bug）：原实现日切时用
+> `marks` 记账，而 `marks` 已在循环开头被更新成**新一天第一根**的收盘 → `equity[D]` 实为
+> `close[D+1]`，**日期标签整体前移一根 bar**。症状隐蔽（能跑、总收益/回撤也像样），
+> 但按日期 join 基准或算日收益时**会拿到前视**。实测 `engine[01-01]=1,025,233` 而当天
+> 收盘市值应为 `1,000,000`。回归测试 `equity_uses_same_day_close_not_next_day`。
+> **加密成本可覆盖**（对拍/敏感性用）：`--taker-rate R` / `--maker-rate R` / `--slippage R`
+> / `--no-liquidation`；不传 = 用 `sim_core::crypto` 缺省值。
 > **策略层接入（2026-10-02 第 3 轮）**：`bars="crypto[:1d|1h|1m|5m|15m|30m]"`（缺省 1d）
 > → `sources.materialize_bars_crypto` 从 `ducklake_crypto.kline` 现场装配，
 > **列契约逐列对齐 A 股双视图**（`ts_code`=symbol、`time`=UTC 时间戳）。
@@ -272,7 +279,7 @@ review #56 的数，原写"16 个脚本"曾把 `lakedb.py` 里的**定义**也�
    `ducklake_bt` 冻结库退役删除、`bars="kline"` fail fast；新增收益率路径 oracle
    `apps\strategy\returns_oracle.py`（因子研究快路径 + 撮合引擎的独立验收基准；**2026-09-30 起有 CLI**：`python -m strategy returns --bars F --weights F`（**须在 `F:\A-data\apps` 下运行**，否则 `No module named strategy`），此前只能 import）；
    策略层测试总入口 **`apps\strategy\tests\run_all.py`**（2026-10-01 review #4 新增：core/manage/universe/loop/reports **5 套件 154 例**，
-   退出码可作门禁；**2026-10-02 增 `crypto` 套件 49 例 → 6 套件 203 例**）；
+   退出码可作门禁；**2026-10-02 增 `crypto`(49) 与 `crypto_xcheck`(10) → 7 套件 213 例**）；
    改造记录与三种口径对拍 `工作区\回测复权口径_20260929\实施记录_复权口径改造.md`。
    财务 PIT 口径下推为**口径正本** `apps\strategy\fin_sql\fin_point_views.sql`（事件溯源，
    消除旧快照的更正公告/年报晚公告/窗口起点塌缩/生效日平局四类前视与任意性），

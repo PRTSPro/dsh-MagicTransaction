@@ -418,6 +418,10 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
     let mut trades: Vec<CryptoTrade> = Vec::new();
     let mut rejects: Vec<CryptoReject> = Vec::new();
     let mut equity: Vec<(String, f64, f64)> = Vec::new();
+    // 「上一根 bar 处理完」的现金与权益 —— 日切时回填**那一天**的值（见 ④ 的说明）。
+    // 初值 0 只用于 `cur_date` 为空的首根（那时不会 push）。
+    let mut prev_cash = 0.0_f64;
+    let mut prev_eq = 0.0_f64;
     let mut marks: BTreeMap<String, f64> = BTreeMap::new();
     let mut funding_done: std::collections::HashSet<(String, String, u32)> =
         std::collections::HashSet::new();
@@ -595,16 +599,32 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
         }
 
         // ④ UTC 日切 → 记一条权益
+        //
+        // 🔴 **这里修过一个"看着对、其实前视"的 bug**（2026-10-02，跨实现对拍 `returns_oracle`
+        //    时发现）：原实现在日切时用 **`marks`** 给 **`cur_date`** 记账，而 `marks` 已在
+        //    本根循环开头（L477）被更新成**新一天第一根**的收盘价 —— 于是
+        //    `equity[D]` 实际是 `close[D+1]` 的市值，**日期标签整体前移一根 bar**。
+        //
+        //    症状很隐蔽：能跑、总收益/回撤看着也像样（值序列本身是合法的逐日市值，
+        //    只是标签错位），但把 equity 按日期 join 基准、或按日期算日收益时**会拿到前视**。
+        //    对拍实测：`engine[01-01]=1,025,233` 而当天收盘市值应为 `1,000,000`
+        //    （差的那 2.5% 正是 01-02 的涨幅）。
+        //
+        //    修法：每根 bar 处理完先记下 (cash, equity) —— 此刻 `marks` 用的正是**本根**收盘价，
+        //    即"当天最后一根 bar 的市值"；日切时回填的是**前一天**的那份。
         let date = date_of(bar);
+        let eq_now = pf.equity(&marks);
         if !cur_date.is_empty() && date != cur_date {
-            equity.push((cur_date.clone(), pf.cash, pf.equity(&marks)));
+            equity.push((cur_date.clone(), prev_cash, prev_eq));
         }
         if date != cur_date {
             cur_date = date.to_string();
         }
+        prev_cash = pf.cash;
+        prev_eq = eq_now;
     }
     if !cur_date.is_empty() {
-        equity.push((cur_date.clone(), pf.cash, pf.equity(&marks)));
+        equity.push((cur_date.clone(), prev_cash, prev_eq));
     }
 
     // ⚠️ 显式拒绝而不是静默忽略：加密状态三件套（trades/positions/equity parquet）
@@ -1038,6 +1058,64 @@ mod tests {
         assert!(dates.contains(&"2026-10-01"), "{dates:?}");
         assert!(dates.contains(&"2026-10-02"), "{dates:?}");
         assert_eq!(dates.last(), Some(&"2026-10-03"), "末条应为区间末日");
+    }
+
+    /// 🔴 **`equity[D]` 必须用 `close[D]` 计价，不能用下一根的收盘**（2026-10-02 修的真 bug）。
+    ///
+    /// 原实现日切时用 `marks` 记账，而 `marks` 已在循环开头被更新成**新一天第一根**的收盘
+    /// —— 于是 `equity[D]` 实际是 `close[D+1]` 的市值，**日期标签整体前移一根 bar**。
+    /// 症状隐蔽：能跑、总收益/回撤也像样（值序列本身合法，只是错位），
+    /// 但按日期 join 基准或算日收益时**会拿到前视**。
+    ///
+    /// 发现方式：与 `returns_oracle` 跨实现对拍时，重建检验差了 **9.5%**。
+    /// 这里用"价格逐日翻倍"的构造把错位放大成 2 倍差 —— 若哪天有人把实现改回去，这条必红。
+    #[test]
+    fn equity_uses_same_day_close_not_next_day() {
+        // 三根 bar 分属三天，收盘价 100 / 200 / 400（每天翻倍）。
+        // 决策在第一根之前 → next_close 成交在第一根收盘 100。
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-02 00:00:00',200.0,200.0,200.0,200.0,0,0",
+            "'BTCUSDT','2026-10-03 00:00:00',400.0,400.0,400.0,400.0,0,0",
+        ];
+        let dec = ["'BTCUSDT','2026-09-30 00:00:00','buy'"];
+        let (b, d) = fixture(&bars, &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg();
+        c.capital = 100_000.0;
+        c.size_fraction = 1.0;
+        c.max_positions = 1;
+        c.funding_enabled = false;
+        // ⚠️ 费用必须归零：`cfg()` 的 taker=0.0005 + size_fraction=1.0 会让
+        // "本金 100000 刚好买满 + 手续费 50" 超支 → **拒单**（成交为空、权益恒为现金），
+        // 测出来的就不是"计价用哪根收盘"了。
+        c.taker_rate = 0.0;
+        c.maker_rate = 0.0;
+        c.slippage = 0.0;
+        let s = run(&store, &c).expect("run");
+        let eq: Vec<(&str, f64)> = s.equity.iter().map(|(d, _, v)| (d.as_str(), *v)).collect();
+        let get = |day: &str| eq.iter().find(|(d, _)| *d == day).map(|(_, v)| *v);
+
+        // 成交价 100（第一根收盘）→ 当天市值 = 本金（残余现金 ≈0，6 位小数截断量级）
+        let d1 = get("2026-10-01").expect("10-01 应有权益");
+        assert!(
+            (d1 - 100_000.0).abs() < 1e-6,
+            "10-01 权益应为 100000（= 本金，当天刚以 100 成交），实得 {d1}"
+        );
+        // 10-02 收盘 200 → 市值翻倍
+        let d2 = get("2026-10-02").expect("10-02 应有权益");
+        assert!(
+            (d2 - 200_000.0).abs() < 1e-6,
+            "10-02 权益应为 200000（收盘 200），实得 {d2}；\
+             若为 400000 说明又变成用次日收盘计价了。\n序列={eq:?}\n成交={:?}",
+            s.trades
+        );
+        // 10-03 收盘 400 → 再翻倍
+        let d3 = get("2026-10-03").expect("10-03 应有权益");
+        assert!(
+            (d3 - 400_000.0).abs() < 1e-6,
+            "10-03 权益应为 400000，实得 {d3}"
+        );
     }
 
     #[test]

@@ -76,6 +76,10 @@ strategy —— A-data 策略层（阶段 3：撮合引擎）
   --funding-rate  固定资金费率（per-8h 小数，默认 0.0001）—— **仅在未给 --funding 时生效**；
                   年化 = rate × 3 × 365
   --no-funding    关掉资金费（做「只测价格」的对照实验用）
+  --taker-rate R  taker 费率覆盖（缺省 0.0005）—— 传 0 做无成本对拍
+  --maker-rate R  maker 费率覆盖（缺省 0.0002）
+  --slippage R    滑点覆盖（缺省 0.0005）
+  --no-liquidation 关闭强平检查（对拍用：无约束场景不该被强平打断）
   ⚠️ 加密路径暂不支持 --emit-state（列契约不同：size 为小数且有 direction）
 
 参数：
@@ -168,6 +172,17 @@ struct BacktestArgs {
     funding: String,
     /// 加密：关闭资金费
     no_funding: bool,
+    /// 加密：taker / maker 费率与滑点覆盖（`None` = 用 `sim_core::crypto` 的缺省值）。
+    ///
+    /// 为什么要有这三个开关（2026-10-02）：加密引擎此前**费率写死**，于是
+    /// 「无约束场景下引擎净值应与 `returns_oracle` 一致」这条**独立验证路径走不通**
+    /// —— 引擎只有单元测试（自己验自己）。加开关后可以把成本归零做对拍，
+    /// 也可以做费率敏感性分析（费率 ×1.5 会吃掉多少超额）。
+    taker_rate: Option<f64>,
+    maker_rate: Option<f64>,
+    slippage: Option<f64>,
+    /// 加密：关闭强平检查（对拍用 —— 无约束场景不该被强平打断）
+    no_liquidation: bool,
 }
 
 fn cmd_backtest(args: &[String]) -> ExitCode {
@@ -241,6 +256,11 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
         funding_rate: 0.0001,
         funding: String::new(),
         no_funding: false,
+        // None = 用 sim_core::crypto 的缺省费率（A 股路径完全不看这三个字段）
+        taker_rate: None,
+        maker_rate: None,
+        slippage: None,
+        no_liquidation: false,
     };
     let mut i = 0usize;
     let take = |i: &mut usize, name: &str| -> Result<String, String> {
@@ -350,6 +370,29 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
             }
             "--no-funding" => a.no_funding = true,
             "--funding" => a.funding = take(&mut i, "--funding")?,
+            // 加密成本覆盖（对拍/敏感性分析用；不传 = 用缺省费率）
+            "--taker-rate" => {
+                let v = take(&mut i, "--taker-rate")?;
+                a.taker_rate = Some(
+                    v.parse()
+                        .map_err(|_| format!("bad_args: --taker-rate 须为数值，得到 {v:?}"))?,
+                );
+            }
+            "--maker-rate" => {
+                let v = take(&mut i, "--maker-rate")?;
+                a.maker_rate = Some(
+                    v.parse()
+                        .map_err(|_| format!("bad_args: --maker-rate 须为数值，得到 {v:?}"))?,
+                );
+            }
+            "--slippage" => {
+                let v = take(&mut i, "--slippage")?;
+                a.slippage = Some(
+                    v.parse()
+                        .map_err(|_| format!("bad_args: --slippage 须为数值，得到 {v:?}"))?,
+                );
+            }
+            "--no-liquidation" => a.no_liquidation = true,
             "--json" => a.json = true,
             other if other.starts_with('-') => {
                 return Err(format!("bad_args: 未知参数 {other}"));
@@ -540,9 +583,9 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
         fill_mode: a.fill_mode,
         max_positions: a.max_positions,
         leverage: a.leverage,
-        taker_rate: sim_core::crypto::TAKER_RATE,
-        maker_rate: sim_core::crypto::MAKER_RATE,
-        slippage: sim_core::crypto::SLIPPAGE,
+        taker_rate: a.taker_rate.unwrap_or(sim_core::crypto::TAKER_RATE),
+        maker_rate: a.maker_rate.unwrap_or(sim_core::crypto::MAKER_RATE),
+        slippage: a.slippage.unwrap_or(sim_core::crypto::SLIPPAGE),
         funding_rate: a.funding_rate,
         funding: if a.funding.is_empty() {
             None
@@ -550,7 +593,7 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             Some(a.funding.clone())
         },
         funding_enabled: !a.no_funding,
-        liquidation_enabled: true,
+        liquidation_enabled: !a.no_liquidation,
         emit_state: None,
     };
     let s = engine_crypto::run(&store, &cfg)?;
