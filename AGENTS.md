@@ -96,8 +96,11 @@ append-only，未改写即走硬链接，故“大 lake 每份实拷 42 GB”的
 （**已于 2026-09-29 退役删除**：注册项暂留、目录不存在，**新快照不再含**、历史快照内仍有其数据））/ 
 full（**与 light 等同** —— 在役 5 个 lake 已全部纳入 light 档，full 不再有额外内容）；
 **挂日更序列第 ⑨ 步**（⑧ 财务四步＋财务时点事件落地之后）；**数据层锚点自动备份已改为「写方挂钩为主 + 计划任务兜底」**：
-**数据写方收尾即自动触发**（Rust `build-biz`/`build-ind`/`strategy pool` 写命令；Python 16 个落地脚本
-21 处 `notify_backup()`）→ `backup auto` 按数据层锚点判定（锚点=**在役 5 个 lake** 的 catalog 快照水位
+**数据写方收尾即自动触发**（Rust `build-biz`/`build-ind`/`strategy pool` 写命令；Python **15 个落地脚本
+21 处** `notify_backup()` —— 2026-10-01 全项目 review #56 实测校正：原写"16 个脚本"把 `lakedb.py`
+里的**定义**也数进去了。⚠️ **元数据两个写方（`元数据\元数据清洗.py`/`同步元数据表.py`）未挂钩**：
+它们的产物进备份锚点的 `meta` 维，改了**不会**触发自动备份，需靠 `backup hook` 逐时兜底或手工 `backup snapshot`）
+→ `backup auto` 按数据层锚点判定（锚点=**在役 5 个 lake** 的 catalog 快照水位
 ＋`bt`（注册项暂留，恒 `-1/-1`）＋`parquet_v2` 全量＋
 元数据目录），变了才打；另有 `backup hook install` 注册的 Windows 计划任务「A-data backup auto」逐时兜底
 （**每 60 分钟、最小间隔 30 分钟**）；**不替代日更 ⑨ 步**；细节见
@@ -241,7 +244,11 @@ full（**与 light 等同** —— 在役 5 个 lake 已全部纳入 light 档�
 - 子命令（2026-09-25 起全量 CLI 化，接口契约见 .agents/docs/CLI接口规范.md）：
   `build-biz`（复权入库；**2026-09-27 起过滤"不可能值"**：任一价 ≤0 或 vol<0 的 bar 不进业务层，
   与 NULL 占位同一 WHERE，fact_valid 对账口径同步——事故与修复见 工作区\无效价修复_20260927\；
-  被过滤坏值按 码×日×问题 记入 `quality_events` 台账，`import_log.dropped` 记无因子丢行）/
+  被过滤坏值按 码×日×问题 记入 `quality_events` 台账，`import_log.dropped` 记无因子丢行
+  —— ⚠️ **该列目前全库恒 0，不可当因子断供信号**（2026-10-01 全项目 review 实测：
+  事实层 3,541,222,637 − 业务层 3,540,675,942 = 546,695 行的真实丢行里，无因子占 543,455
+  却没有任何一日 `dropped > 0`；根因是它只在 2026-09-27 加列后**重导**的日才写入，
+  而各日早已导入过。看因子断供请用 `biz.factor_gap`（`sum(gap_rows)`）或 T8 缺口归因）/
   `build-ind`（指标；**2026-09-29 起输出为 lake**：默认 `F:/A-data/ducklake_ind`，`--out` 传的是
   **lake 目录**，传 `.duckdb` 报 bad_args）/ `query-ind`（现算）/ `archive-month`（月归档）/
   `lake-maintain`（**日更收尾步**：`[--key biz|fin|idx|pools|ind|bt|all] [--keep-snapshots N]
