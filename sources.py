@@ -303,7 +303,8 @@ def crypto_freq(spec: Any) -> str:
 def materialize_bars_crypto(strat, out_dir: Path, *,
                             period: tuple[str | None, str | None] | None = None,
                             freq: str = CRYPTO_DEFAULT_FREQ,
-                            codes: list | None = None) -> tuple[str, dict]:
+                            codes: list | None = None,
+                            allow_partial_day: bool = False) -> tuple[str, dict]:
     r"""`bars="crypto[:<freq>]"`：从 `ducklake_crypto.kline` 装配 bars 宽表。
 
     **标的必须显式声明**（fail-closed）—— 取 `codes` 参数（pipeline 的 `pl["codes"]`）
@@ -334,6 +335,18 @@ def materialize_bars_crypto(strat, out_dir: Path, *,
     t1 = f"{p1[:4]}-{p1[4:6]}-{p1[6:]} 23:59:59"
     sym_lit = ",".join(_q(c) for c in syms)
 
+    # 🔴 **默认排除"未走完的当日"**（2026-10-02 交付评估 D2）：库里的当日 bar 是
+    # 日更时刻的**残缺快照**（实测 1h 只 8/24 根、1m 396/1440、1d 中位仅 23.3% 日量），
+    # 而装配原先只有 `ts BETWEEN t0 AND t1`（end 缺省 20991231）⇒ 残缺当日直接进回测：
+    # 最后一根 bar 的 close 是快照价，日收益/换手/信号边沿全部失真，且**同一天上午与
+    # 下午跑的结果不同**（不可复现）。要显式包含请传 `allow_partial_day=True`
+    # （pipeline 的 `pl["allow_partial_day"]`）。
+    # ⚠️ 用 Python 侧算好的 UTC 今日零点，**不用 SQL 的 now()/current_date** ——
+    # 后者在 duckdb 里会按本地时区解释（且 Rust 侧有 icu autoload 挂死的前科）。
+    from datetime import datetime, timezone
+    _today0 = datetime.now(timezone.utc).strftime("%Y-%m-%d 00:00:00")
+    tail_guard = "" if allow_partial_day else f"AND ts < TIMESTAMP {_q(_today0)}"
+
     dest = Path(out_dir) / "inputs"
     dest.mkdir(parents=True, exist_ok=True)
     tmp = dest / "tmp"
@@ -358,6 +371,7 @@ def materialize_bars_crypto(strat, out_dir: Path, *,
           FROM crypto.kline
           WHERE freq = {_q(freq)} AND symbol IN ({sym_lit})
             AND ts BETWEEN TIMESTAMP {_q(t0)} AND TIMESTAMP {_q(t1)}
+            {tail_guard}
           ORDER BY symbol, ts
         ) TO {_q(out)} (FORMAT PARQUET)
         """)
@@ -395,6 +409,10 @@ def materialize_bars_crypto(strat, out_dir: Path, *,
         "period": [p0, p1],
         # 口径标记：下游（引擎/报告）据此知道"年化 365、UTC、无复权、可做空"
         "market": "crypto", "calendar": "utc_247", "adjust": "none",
+        # 尾部口径（D2）：True = 已排除"未走完的 UTC 当日"（默认）；
+        # 显式 allow_partial_day 时记 False + 截止时刻，让产物自证跑的是哪一段。
+        "partial_tail_excluded": not allow_partial_day,
+        "partial_tail_cut": None if allow_partial_day else _today0,
         "sha256": _sha256(out),
     }
     return out, meta

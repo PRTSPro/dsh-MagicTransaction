@@ -16,6 +16,15 @@ import subprocess
 import sys
 import time
 
+# 🔴 **stdout/stderr 强制 UTF-8**（2026-10-02 交付评估）：本文件汇总行打印 `✓`/`✗`，
+# 而 Windows 管道/重定向下 Python 默认 stdout 是 **GBK** ⇒ `UnicodeEncodeError`
+# （实测 rc=1 + traceback，而各套件其实全绿）⇒ 门禁的"策略层测试"域**假红**。
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+    except Exception:  # noqa: BLE001
+        pass
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 PY = sys.executable
 
@@ -52,7 +61,9 @@ def main() -> int:
         path = os.path.join(HERE, fn)
         t0 = time.time()
         r = subprocess.run([PY, path] + extra, capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", cwd=HERE)
+                           encoding="utf-8", errors="replace", cwd=HERE,
+                           # 子套件也钉 UTF-8：它们同样打印 `✓`/`⚠`（同上，防 GBK 假红）
+                           env={**os.environ, "PYTHONIOENCODING": "utf-8"})
         el = time.time() - t0
         out = (r.stdout or "") + (r.stderr or "")
         tail = [ln.strip() for ln in out.splitlines()

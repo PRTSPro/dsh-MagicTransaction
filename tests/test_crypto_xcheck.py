@@ -269,6 +269,83 @@ def main() -> int:
     print(f"       oracle annual_days = {orc['annual_days']}")
     ok("oracle 年化口径 = 365（加密）", orc["annual_days"] == 365.0, orc["annual_days"])
 
+    # ================= 9. 🔴 平仓往返（开→平）路径的不变量 =================
+    #
+    # 为什么必须补（2026-10-02 交付评估 TE-04）：审查的元结论是「四个真 bug 全落在
+    # 测试结构覆盖不到的位置」，而本对拍原先只跑**单条 buy 从不卖** ——
+    # **平仓 / 已实现盈亏 / 现金释放**是零覆盖路径（而两个真 bug 正出在会计路径上）。
+    # 这里用**独立不变量**（不依赖 oracle）钉住三条：
+    #   ① 平仓后权益 == 现金（无持仓 ⇒ 权益不再随价格变）
+    #   ② 现金变化 == 已实现盈亏（零成本、零资金费口径下必须逐位相等）
+    #   ③ 成交价 == 该 bar 收盘（next_close 口径；同时验证两笔成交都落对 bar）
+    print("== 9. 平仓往返（开→平）路径的不变量 ==")
+    con = duckdb.connect(":memory:")
+    rows = con.execute(
+        f"SELECT ts_code, strftime(time,'%Y-%m-%d %H:%M:%S'), close "
+        f"FROM read_parquet('{bars}') ORDER BY time").fetchall()
+    con.close()
+    if len(rows) < 40:
+        ok("平仓往返：数据足够长", False, f"{len(rows)} 根")
+    else:
+        sym = rows[0][0]
+        t_open, t_close = rows[0][1], rows[len(rows) // 2][1]
+        dec2 = str(OUT / "decisions_roundtrip.parquet")
+        con = duckdb.connect(":memory:")
+        # ⚠️ `frac` 用 **0.99 而不是 1.0**：引擎按**未滑点价**算 size、账本按**滑点价**
+        # 收保证金（且 `round_size` 的 half-even 可能向上取整）⇒ `frac=1.0` 的"满仓"
+        # 意图**恒被拒**（实测：需 1,000,000.03 / 可用 1,000,000.00）。
+        # 这是已登记的已知边界（交付评估 F-09），不在本用例的验证范围内 —— 用 0.99 绕开，
+        # 让判据聚焦"平仓路径的会计不变量"本身。
+        con.execute(f"""
+            COPY (SELECT * FROM (VALUES
+              ('{sym}', TIMESTAMP '{t_open}',  'buy',  CAST(NULL AS BIGINT), CAST(0.99 AS DOUBLE)),
+              ('{sym}', TIMESTAMP '{t_close}', 'sell', CAST(NULL AS BIGINT), CAST(0.99 AS DOUBLE))
+            ) AS t(ts_code, time, action, qty, frac))
+            TO '{dec2}' (FORMAT PARQUET)""")
+        con.close()
+        cmd2 = list(cmd)
+        cmd2[cmd2.index("--decisions") + 1] = dec2
+        r2 = subprocess.run(cmd2, capture_output=True, text=True,
+                            encoding="utf-8", errors="replace")
+        d2 = json.loads(r2.stdout) if r2.stdout.strip() else {}
+        if not d2.get("ok"):
+            ok("平仓往返：引擎跑通", False, str(d2.get("error"))[:200])
+        else:
+            e2 = d2["data"]
+            tr2 = e2["trades"]
+            # ⚠️ 断言必须先确认"真的成交了 2 笔"再验不变量 —— 否则空仓跑完时
+            # 「equity == cash」「Δcash == Σpnl」会**平凡成立**（0==0），假通过。
+            if len(tr2) != 2:
+                ok("平仓往返：2 笔成交（开 + 平）", False,
+                   f"{len(tr2)} 笔；rejects={e2['rejects'][:2]}")
+            else:
+                ok("平仓往返：2 笔成交（开 + 平）", True,
+                   [(t["action"], t["side"]) for t in tr2])
+                ok("平仓往返：0 拒单", e2["stats"]["rejects"] == 0, e2["stats"]["rejects"])
+                eq2, cash2 = e2["equity"], e2["stats"]["cash_final"]
+                ok("① 平仓后 equity == cash（无持仓 ⇒ 权益不再随价变）",
+                   abs(eq2[-1][1] - cash2) < 1e-6 * max(abs(cash2), 1.0),
+                   f"equity={eq2[-1][1]:,.4f} cash={cash2:,.4f}")
+                pnl = sum(t.get("pnl") or 0.0 for t in tr2)
+                ok("② 现金变化 == 已实现盈亏（零成本/零资金费）",
+                   abs((cash2 - 1_000_000.0) - pnl) < 1e-6 * max(abs(pnl), 1.0),
+                   f"Δcash={cash2 - 1_000_000.0:,.4f} Σpnl={pnl:,.4f}")
+                con = duckdb.connect(":memory:")
+                cl = dict(con.execute(
+                    f"SELECT strftime(time,'%Y-%m-%d %H:%M:%S'), close "
+                    f"FROM read_parquet('{bars}')").fetchall())
+                con.close()
+                devs = []
+                for t in tr2:
+                    key = str(t["time"])
+                    if key in cl:
+                        px, c0 = float(t["price"]), float(cl[key])
+                        devs.append(abs(px - c0) / max(abs(c0), 1e-12))
+                ok("③ 成交价 == 该 bar 收盘（next_close 口径，两笔都验）",
+                   len(devs) == 2 and max(devs) <= 1e-12,
+                   f"验了 {len(devs)} 笔，最大相对偏差 "
+                   f"{max(devs) if devs else float('nan'):.3e}")
+
     print(f"\n结果：PASS={PASS} FAIL={FAIL}")
     return 1 if FAIL else 0
 

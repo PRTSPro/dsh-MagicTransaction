@@ -116,11 +116,32 @@ class CryptoTrialState:
         return st
 
     def events(self) -> list[str]:
-        """事件时间轴 = positions 的**去重时刻**（持有期逐 bar 一行 → 逐 bar 事件）。"""
+        """事件时间轴 = positions 的**去重时刻**（持有期逐时刻一行 → 逐时刻事件）。
+
+        ⚠️ `run_manage_crypto` 会把它与 `equity.date`（**纯日期**）取并集，
+        故 `held_at` 必须两种形状都认（见下）。
+        """
         return sorted(self.positions["_t"].unique().tolist())
 
     def held_at(self, t: str) -> pd.DataFrame:
-        """某时刻的持仓明细（加密列）。"""
+        """某时刻（或某日）的持仓明细（加密列）。
+
+        🔴 **纯日期事件也要取到持仓**（2026-10-02 交付评估 B4）：事件轴 =
+        `positions` 时刻（`YYYY-MM-DD HH:MM:SS`）∪ `equity.date`（**纯日期**），
+        而原先只按 `_t` 精确匹配 ⇒ 日结事件上 `held=[]`、`pos()→None`
+        ⇒ `close_all()` / `target(flat)` **静默 no-op**（真 run 里 91 个日结事件全如此）。
+        日结事件正是"组合风控在空仓期持续推进"的载体（清仓后暂停开仓、回撤收窄才恢复），
+        静默失效 = 把 A 股模板（`b2_lowvol` 的 DD 清仓）移植过来**根本不清仓**。
+
+        匹配规则：`t` 为纯日期（10 字符）→ 取该日**最后一个时刻**的持仓
+        （日结决策依据的是当日末态权益）；否则按 `_t` 精确匹配。
+        """
+        if len(t) == 10:
+            same_day = self.positions.loc[self.positions["date"].astype(str) == t]
+            if same_day.empty:
+                return same_day
+            last_t = same_day["_t"].max()
+            return same_day.loc[same_day["_t"] == last_t]
         return self.positions.loc[self.positions["_t"] == t]
 
 

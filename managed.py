@@ -478,17 +478,32 @@ def _side_rank(action: str) -> int:
     return 0 if action == "sell" else 1
 
 
-def _to_td_scalar(s: str, is_ts: bool):
+#: A 股日结决策的"收盘确认时刻"偏移（秒）—— 15:00
+ASHARE_DAY_OFFSET_S = 15 * 3600
+#: 加密日结决策的"当日末刻"偏移（秒）—— 23:59:59
+#:
+#: 🔴 加密 7×24 **没有收盘时刻**，不能照抄 A 股的 15:00（2026-10-02 交付评估 B5）：
+#: 日结决策的依据是 `equity[D]`（当日**末根**收盘算出，D 24:00 才可知），
+#: 而 1h 网格上"补 15:00"会让引擎在 **D 16:00** 成交 ⇒ **前视 ≤8h**（1m 约 9h）。
+#: 补当日末刻后 `next_open` 落到 **D+1 00:00**，与"日终信息次日开盘成交"一致。
+CRYPTO_DAY_OFFSET_S = 23 * 3600 + 59 * 60 + 59
+
+
+def _to_td_scalar(s: str, is_ts: bool, *, day_offset_s: float = ASHARE_DAY_OFFSET_S):
     """manage 决策的 ISO 字符串 → entries.time 同 dtype（带时刻模式保留时刻）。
 
-    **纯日期补 15:00**（带时刻模式专属）：日结/风控决策以日期串发出（DD 用当日
-    收盘权益算出）——不补会 CAST 成当日 00:00，分钟层在**当日开盘**成交 = 前视；
-    补 15:00（收盘确认时刻）→ 下一根成交 = 次日开盘，与日线 NextOpen 语义一致。
+    **纯日期补偏移**（带时刻模式专属）：日结/风控决策以日期串发出（DD 用当日
+    收盘权益算出）——不补会 CAST 成当日 00:00，分钟层在**当日开盘**成交 = 前视。
+
+    - **A 股**：补 `15:00`（收盘确认时刻）→ 下一根成交 = 次日开盘，与日线 NextOpen 语义一致。
+    - **加密**：补 `23:59:59`（当日末刻，见 [`CRYPTO_DAY_OFFSET_S`]）——
+      由 pipeline 按 market 传 `day_offset_s`；**缺省仍是 A 股的 15:00**，
+      所以既有 A 股调用方逐位不变。
     """
     ts = pd.to_datetime(s)
     if is_ts:
         if isinstance(s, str) and len(s) == 10:
-            ts = ts + pd.Timedelta(hours=15)
+            ts = ts + pd.Timedelta(seconds=day_offset_s)
         return ts
     return ts.normalize() if hasattr(ts, "normalize") else ts
 
@@ -566,13 +581,16 @@ def entries_have_clock(entries: pd.DataFrame) -> bool:
 
 
 def merge(entries: pd.DataFrame, mgr: ManageResult,
-          bars_has_clock: bool = False) -> pd.DataFrame:
+          bars_has_clock: bool = False, *,
+          day_offset_s: float = ASHARE_DAY_OFFSET_S) -> pd.DataFrame:
     """entries（信号边沿）+ manage 决策 → 最终决策序列（契约 §4）。
 
     - **只保留 entry 的 buy 行**：manage 存在时出场由 manage 接管（信号下跌沿不自动卖）
     - blocks：窗口内买单滤除；scales：窗口内买单 qty × factor（要求显式 qty，否则 bad_args）
     - 排序：time 升序 → **同刻卖先于买** → ts_code；重复 (time, code, action) 去重保首个
     - time 列与 entries 同 dtype（引擎要求 bars/decisions 时间类型一致）
+    - `day_offset_s`：日结决策（纯日期串）补的偏移秒数 —— A 股 `15:00`（缺省，
+      **既有行为逐位不变**）/ 加密 `23:59:59`（见 [`CRYPTO_DAY_OFFSET_S`]，pipeline 按 market 传）
     """
     if entries.empty:
         raise BadArgs("entries 为空（信号未产生任何买入边沿？）")
@@ -583,8 +601,8 @@ def merge(entries: pd.DataFrame, mgr: ManageResult,
     is_ts = entries_have_clock(entries)
 
     def _to_td(s: str) -> Any:
-        """manage 的 ISO 字符串时间 → entries.time 同 dtype（纯日期补 15:00，见 _to_td_scalar）。"""
-        return _to_td_scalar(s, is_ts)
+        """manage 的 ISO 字符串时间 → entries.time 同 dtype（纯日期补偏移，见 _to_td_scalar）。"""
+        return _to_td_scalar(s, is_ts, day_offset_s=day_offset_s)
 
     df = entries.loc[entries["action"] == "buy"].copy()
     if "qty" not in df.columns:

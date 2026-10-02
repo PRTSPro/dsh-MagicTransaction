@@ -56,7 +56,8 @@ def _tstr(times: "Any", t_ty: str) -> "Any":
     return fmt_times(times, t_ty)
 
 
-def _mgr_time_keys(mgr_decisions, t_ty: str, is_ts: bool | None = None):
+def _mgr_time_keys(mgr_decisions, t_ty: str, is_ts: bool | None = None,
+                   day_offset_s: float | None = None):
     """manage 决策的 (time, code, side) 键集合（time 与引擎 decision_time 同格式）。
 
     `is_ts`（决策是否含时刻）**必须与 managed.merge 同源** —— 2026-10-01（全项目 review）
@@ -64,11 +65,15 @@ def _mgr_time_keys(mgr_decisions, t_ty: str, is_ts: bool | None = None):
     时与 merge 分歧（merge 不补 15:00、这里补），键对不上引擎回传的 decision_time →
     **剪枝与 manage_rejects 计数静默为 0**（tests/test_manage.py 的 pruned 用例因此 FAIL）。
     缺省仍按 t_ty 推断（向后兼容），调用侧应显式传 `entries_have_clock(entries_df)`。
+
+    `day_offset_s` 同理**必须与 merge 同源**（2026-10-02 交付评估 B5）：
+    A 股 15:00 / 加密 23:59:59；不一致会让加密侧的剪枝与拒单计数再次静默归零。
     """
-    from .managed import _to_td_scalar
+    from .managed import ASHARE_DAY_OFFSET_S, _to_td_scalar
     if is_ts is None:
         is_ts = "DATE" != t_ty.upper()
-    t = mgr_decisions["time"].map(lambda s: _to_td_scalar(str(s), is_ts))
+    off = ASHARE_DAY_OFFSET_S if day_offset_s is None else day_offset_s
+    t = mgr_decisions["time"].map(lambda s: _to_td_scalar(str(s), is_ts, day_offset_s=off))
     return set(zip(_tstr(t, t_ty), mgr_decisions["ts_code"], mgr_decisions["action"]))
 
 
@@ -80,11 +85,12 @@ def _rej_code(r: dict[str, Any]) -> Any:
 
 
 def _rejected_manage_keys(data: dict[str, Any], mgr_decisions, t_ty: str,
-                          is_ts: bool | None = None) -> set:
+                          is_ts: bool | None = None,
+                          day_offset_s: float | None = None) -> set:
     """本轮被拒的 manage 决策键集合（(time, code, side)）——剪枝用。"""
     if mgr_decisions is None or len(mgr_decisions) == 0:
         return set()
-    keys = _mgr_time_keys(mgr_decisions, t_ty, is_ts)
+    keys = _mgr_time_keys(mgr_decisions, t_ty, is_ts, day_offset_s)
     return {(r["decision_time"], _rej_code(r), r["side"]) for r in data.get("rejects", [])
             if (r["decision_time"], _rej_code(r), r["side"]) in keys}
 
@@ -101,11 +107,12 @@ def _drop_manage_decisions(final, keys: set, t_ty: str):
 
 
 def _count_manage_rejects(data: dict[str, Any], mgr_decisions, t_ty: str,
-                          is_ts: bool | None = None) -> int:
+                          is_ts: bool | None = None,
+                          day_offset_s: float | None = None) -> int:
     """终跑拒单中归属 manage 决策的数量（按 (time, code, side) 匹配，契约 §4 上报口径）。"""
     if mgr_decisions is None or len(mgr_decisions) == 0:
         return 0
-    keys = _mgr_time_keys(mgr_decisions, t_ty, is_ts)
+    keys = _mgr_time_keys(mgr_decisions, t_ty, is_ts, day_offset_s)
     return sum(1 for r in data.get("rejects", [])
                if (r["decision_time"], _rej_code(r), r["side"]) in keys)
 
@@ -246,12 +253,19 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     bars_src_meta = None
     ind_sql = None
     market = "ashare"                     # 市场域：ashare（缺省）| crypto
+    # 日结决策的偏移秒数（2026-10-02 交付评估 B5）：A 股 15:00（收盘确认）/
+    # 加密 23:59:59（当日末刻）—— 加密 7×24 没有收盘时刻，照抄 15:00 会让
+    # 1h 网格上的日结决策在 **D 16:00** 成交，而依据的 `equity[D]` 是当日末根
+    # 收盘（D 24:00 才可知）⇒ **前视 ≤8h**。必须与 `merge`/拒单键三处同源。
+    from .managed import ASHARE_DAY_OFFSET_S, CRYPTO_DAY_OFFSET_S
+    _day_off_s: float = ASHARE_DAY_OFFSET_S
     crypto_extra: list[str] = []          # 引擎侧的加密专属参数（--market/资金费/杠杆）
     universe_mode = _universe_mode(pl, strat)     # union（默认）| daily（逐日成分列）
     if is_crypto_spec(bars_in):
         # 加密域（2026-10-02）：独立成域，**不走** A 股任何环节（池/fin_sql/xdxr/指标）。
         # 时间 UTC naive、无复权（恒等双视图）、7×24 无停牌涨跌停 —— 见 sources 段注释。
         market = "crypto"
+        _day_off_s = CRYPTO_DAY_OFFSET_S
         # 成交口径缺省取**引擎自身的缺省**（`CryptoCfg::fill_mode = NextOpen`），
         # 而不是上面那行给 A 股定的 `close`：
         #   ① 加密 7×24 没有收盘竞价，「次根开盘」比「当根收盘」更贴近真实成交；
@@ -281,7 +295,10 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
             raise BadArgs(f'CONFIG.freq 与 bars 粒度不一致：bars="crypto:{_cf}" 要求 '
                           f'freq="{_want}"，得到 {strat.config.get("freq")!r}')
         bars, bars_src_meta = materialize_bars_crypto(
-            strat, out_dir, period=(start, end), freq=_cf, codes=pl.get("codes"))
+            strat, out_dir, period=(start, end), freq=_cf, codes=pl.get("codes"),
+            # 默认排除"未走完的 UTC 当日"（2026-10-02 交付评估 D2）：
+            # 库里的当日 bar 是日更时刻的残缺快照，进回测会让末根 close 失真且不可复现。
+            allow_partial_day=bool(pl.get("allow_partial_day")))
         crypto_extra += ["--market", "crypto"]
         # 杠杆：**调用侧 pl 优先，其次 CONFIG.params**（2026-10-02 全项目审查 SP-06 修）。
         #
@@ -426,6 +443,11 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
             # 含 funding_mode/funding_paid/liquidations —— **资金费口径必须看得见**：
             # real 与 fixed 的年化含义不同，藏起来就会把两种口径的结果当同一个数比较。
             "crypto": d.get("crypto"),
+            # 🔴 **拒单明细必须透传**（2026-10-02 交付评估）：原先只留 `stats.rejects` 计数，
+            # 实测 manage run 有 **103 笔**"资金不足：可用 −41.81"被拒单却**看不到原因**
+            # （要绕过 pipeline 手搓 `strategy.exe backtest` 才能拿到明细）。
+            # 拒单是"策略被资金/规则挡住"的唯一可见信号，藏起来等于静默。
+            "rejects": d.get("rejects", []),
             "trades_head": d["trades"][:5],
             "trades_all": d["trades"],
             "equity": d["equity"],
@@ -508,8 +530,9 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
                              bars_intraday_path=bars_intraday,
                              intraday_cache=mgr_intraday_cache,
                              ind_path=pl.get("ind"))
-        final = merge(entries_df, mgr)
-        # 拒单键的 time 变换必须与 merge 同源（2026-10-01 修复，见 _mgr_time_keys 注释）
+        final = merge(entries_df, mgr, day_offset_s=_day_off_s)
+        # 拒单键的 time 变换必须与 merge 同源（2026-10-01 修复，见 _mgr_time_keys 注释；
+        # 2026-10-02 交付评估 B5：`_day_off_s` 也一并同源，否则加密侧剪枝静默归零）
         _is_ts = entries_have_clock(entries_df)
         more_first = i == 0 or (i + 1 < converge)
         nxt_state = str(out_dir / f"manage_state_r{i + 1}")
@@ -517,14 +540,14 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         write_decisions(final, bars, final_path, t_ty=t_ty)
         d = _run_exe(exe, bars, final_path, fill_mode, defer_max, run_extra + crypto_extra)
         # 剪枝：被拒的 manage 决策（未成交锚点/已被风控先行卖出）是空操作 → 删除后重跑
-        keys = _rejected_manage_keys(d, mgr.decisions, t_ty, _is_ts)
+        keys = _rejected_manage_keys(d, mgr.decisions, t_ty, _is_ts, _day_off_s)
         if keys:
             final = _drop_manage_decisions(final, keys, t_ty)
             write_decisions(final, bars, final_path, t_ty=t_ty)
             d = _run_exe(exe, bars, final_path, fill_mode, defer_max, run_extra + crypto_extra)
         sig = _decisions_digest(final)
         stable = sig == prev_sig
-        mr = _count_manage_rejects(d, mgr.decisions, t_ty, _is_ts)
+        mr = _count_manage_rejects(d, mgr.decisions, t_ty, _is_ts, _day_off_s)
         rounds.append({"round": i + 1, "manage_rejects": mr, "pruned": len(keys),
                        "stable": bool(stable)})
         prev_sig = sig
@@ -557,6 +580,9 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         # `annual_days` 等口径标记，而报告与 `run.json` 都从这里取数
         # ⇒ 加密报告只能按 A 股口径猜（曾无条件写「年化（244 日）」+ 挂沪深300基准）。
         "crypto": d.get("crypto"),
+        # 拒单明细（与单遍路径同口径）：两遍路径原先也没有 → manage run 的拒单
+        # 只剩一个计数（实测 103 笔"资金不足"看不到原因，见单遍处的注释）。
+        "rejects": d.get("rejects", []),
         "trades_head": d["trades"][:5],
         "manage": {
             "events": mgr.events,
