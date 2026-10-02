@@ -1,6 +1,22 @@
 # -*- coding: utf-8 -*-
 r"""基础B2战法 v2 —— manage 契约全还原（出场/风控/仓位不再有迁移缺口）
 
+> ## ⚠️ 状态：**历史版本，直连模式下不可直接运行**（2026-10-01 全项目 review 补标）
+>
+> **现行版 = `b2_lowvol.py`**（同一套 manage 逻辑 + B2 专用低波动池 + 直连写法）。
+> 本文件保留作**口径参考**（它是 manage 契约 §5 映射的落地样本，b2_lowvol 的 manage 即源出于此）。
+>
+> **为什么跑不动**（两处，都是 2026-09-28 直连改造的环境变化，不是本文件写错）：
+>   ① CONFIG 原缺 `fin_sql` —— `bars="lake"` 要求声明它（`sources.py::lake_ind_sql` 守门）。
+>      已补 `b2_managed_ind.sql`（专属视图：ma*/pct_chg 现算 + kdj_j/atr_14 取 ind_day
+>      **且含价量列** —— ctx 的 REQUIRES 校验要求声明列全部出现在 ind 视图里，ctx.py:196）。
+>   ② `signals` 的 SQL 仍是**旧宽表写法**（`FROM bars` 直接取 kdj_j/pct_chg/ma*）——
+>      直连模式下 bars 只含原生价量列、指标在 `ind` 视图里，须改成
+>      `FROM bars b LEFT JOIN ind i ON i.ts_code=b.ts_code AND i.time=b.time`
+>      （b2_lowvol.py:135-136 即该写法）。
+>   补上 ② 后本文件可跑（①已补）；但**要结论请用 b2_lowvol.py** —— 它用的是真时点
+>   低波动池，而本文件用 `csi800_real`（静态池、成分前视）。
+
 原版：D:\CHESHI\strategies\基础B2战法.py（V9 on_bar 格式，日线，中证800池）
 v1 迁移（b2_foundation.py）只搬了入场 + 15 根到期（无状态部分）；v2 用 manage(ctx)
 把**全部状态型口径**搬进来（2026-09-24，manage 契约 §5 映射表逐条落地）：
@@ -42,6 +58,13 @@ CONFIG = {
     "name": "b2_managed",
     "freq": "day",
     "universe": ["pool:csi800_real"],   # §5.7 一行真实引用（股票池库 = F:\A-data\ducklake_pools\，2026-09-29 DuckLake 化）
+    # 2026-10-01 全项目 review 补齐（原缺 → 本文件在 bars="lake" 下**直接 bad_args 跑不动**，
+    # 且没有任何"已过期"标注，按名字看它最像 B2 正身、最容易踩）：
+    # `bars="lake"` 要求 CONFIG 声明 fin_sql（sources.py::lake_ind_sql 的守门），且
+    # ctx 的 REQUIRES 校验要求**声明列全部**出现在 ind 视图里（ctx.py:196-200）——
+    # 本策略的 REQUIRES 含 open/high/vol/amount，故用**专属**视图 b2_managed_ind.sql
+    # （= b2_lowvol 的 b2_ind.sql + 价量列）。现行版见 b2_lowvol.py。
+    "fin_sql": "b2_managed_ind.sql",
     "period": ["20090105", "20260924"],
     "params": {
         # ---- 入场旋钮（继承 v1 / 原版 config，含寻优结果）----

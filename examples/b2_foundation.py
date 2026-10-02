@@ -1,6 +1,21 @@
 # -*- coding: utf-8 -*-
 r"""基础B2战法 —— 迁移至 A-data 策略层（2026-09-24，方案 v2 架构）
 
+> ## ⚠️ 状态：**历史版本，直连模式下不可直接运行**（2026-10-01 全项目 review 补标）
+>
+> **现行版 = `b2_lowvol.py`**；本文件与 `b2_managed.py` 都是 2026-09-24 的迁移产物
+> （本文件 = v1 骨架，只有入场 + 15 根到期，**无 manage**；b2_managed = 补全状态型口径）。
+>
+> **为什么跑不动**（同 b2_managed，是 2026-09-28 直连改造的环境变化）：
+>   ① CONFIG 缺 `fin_sql` —— `bars="lake"` 要求声明（已参考 b2_managed 的做法：
+>      可复用 `b2_managed_ind.sql`，它含本策略 REQUIRES 的全部列）；
+>   ② `signals` 的 SQL 是**旧宽表写法**（`FROM bars` 直接取指标列），直连模式下须改
+>      `FROM bars b LEFT JOIN ind i ON i.ts_code=b.ts_code AND i.time=b.time`
+>      （现行写法见 b2_lowvol.py:135-136）。
+>   另：本文件用 `csi800_real`（静态池、成分前视）—— 要真时点结论请用 b2_lowvol.py。
+>
+> 下文是迁移当时的口径记录，仍有参考价值（尤其与原版 CHESHI 的逐项对账）。
+
 原版：D:\CHESHI\strategies\基础B2战法.py（V9 on_bar 格式，日线，中证800池，2026-06-16）
 原版绩效锚点（CHESHI _verify_b2_results.json, jo5/full）：sharpe 1.83、return 121.81%、
   annual 36.71%、drawdown -12.49%、win_rate 61.2%、trades 188、excess +87.19%
