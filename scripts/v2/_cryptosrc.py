@@ -532,6 +532,8 @@ def _page_binance_stats(http: HttpClient, path: str, symbol: str, period: str,
     rows: list[tuple] = []
     cur_end = end_ms
     pages = 0
+    # 覆盖性断言用的**实际最早时间戳**（见函数末尾；CD-05）
+    oldest_seen: int | None = None
     while cur_end > start_ms:
         pages += 1
         if pages > MAX_PAGES:
@@ -544,6 +546,7 @@ def _page_binance_stats(http: HttpClient, path: str, symbol: str, period: str,
             break
         rows.extend(parse(raw))
         oldest = int(raw[0]["timestamp"])
+        oldest_seen = oldest if oldest_seen is None else min(oldest_seen, oldest)
         if oldest <= start_ms:
             break
         nxt = oldest - span
@@ -555,6 +558,25 @@ def _page_binance_stats(http: HttpClient, path: str, symbol: str, period: str,
     # 越界裁剪（端点对边界是近似处理）
     rows = [r for r in rows if r[0] is not None and start_ms <= dt_to_ms(r[0]) <= end_ms]
     rows.sort(key=lambda r: r[0])
+    # 🔴 **覆盖性断言**（2026-10-02 全项目审查 CD-05 补）：
+    #
+    # 本函数的 docstring 自己就写着「这个错是**静默的**：`verify_rows` 核对的是
+    # 写入的行数，少取的部分不会被任何检查发现」—— 但代码里**没有任何覆盖判据**，
+    # 正确性全押在"倒序游标"这一处实现上。一处写错就静默少数据。
+    #
+    # 判据：分页结束后，**最早取到的那条**必须已经够到窗口起点附近。
+    # 容差 `2 × 周期`：请求边界不一定正好落在结算点上（周期可能是 5m/15m/1h/1d）。
+    # 超出即 fail-closed —— "少取"本来就该报错，而不是安静地少写几行。
+    if oldest_seen is not None and oldest_seen > start_ms + 2 * span:
+        import datetime as _dt
+        _f = lambda ms: _dt.datetime.utcfromtimestamp(ms / 1000).strftime(
+            "%Y-%m-%d %H:%M")
+        raise CryptoSourceError(
+            f"{label or symbol} 分页**未覆盖**窗口起点：最早只取到 {_f(oldest_seen)}，"
+            f"窗口起点 {_f(start_ms)}（少取 {(_f(start_ms))} 之前的部分）。"
+            f"已翻 {pages} 页 / {len(rows)} 行 —— 该端点窗口超过 limit 时只回最近 limit 条，"
+            f"前向分页会静默少取；这里 fail-closed 而不是写半截数据。")
+
     return rows
 
 

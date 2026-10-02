@@ -112,8 +112,15 @@ COLS = {
 # ---------------------------------------------------------------- 基础设施
 
 def log(msg: str) -> None:
-    """人读日志 → **stderr**（envelope 恒走 stdout，见 CLI 接口规范 §1）。"""
-    print(f"[{time.strftime('%H:%M:%S')}] {msg}", file=sys.stderr, flush=True)
+    """人读日志 → **stderr**（envelope 恒走 stdout，见 CLI 接口规范 §1）。
+
+    🔴 **时间戳用 UTC**（2026-10-02 全项目审查 CD-11 修）：原先 `time.strftime` 是
+    **本地时区**（本机 UTC+8），而整个加密域的口径是 **UTC naive**（硬边界①）——
+    日志时间与库内 `ts` / 账本 `created_at` 差 8 小时。对时间（"这根 bar 是什么时候
+    落的""某日 02:25 那次截断"）时会直接误导，而这类对时间恰恰是排查数据问题的常用手段。
+    与 `_utcnow()` 同源，日志与库内口径自此一致。
+    """
+    print(f"[{_utcnow():%H:%M:%S}] {msg}", file=sys.stderr, flush=True)
 
 
 def emit_json(ok: bool, data=None, code: str = "", msg: str = "") -> None:
@@ -291,6 +298,19 @@ def clip_rows(rows: list, s: datetime, e: datetime) -> list:
     return [r for r in rows if r[0] is not None and s <= r[0] < e]
 
 
+def _per_day_counts(rows: list) -> dict:
+    """把取回的行按 **UTC 日** 计数 → `{date: n}`（账本逐日记真实行数，见 `mark_many`）。
+
+    `rows` 的第 0 列是 `datetime`（见 `clip_rows`）；取 `.date()` 归到 UTC 日
+    —— 与库内 `kline.ts` 的 UTC naive 口径一致。
+    """
+    out: dict = {}
+    for r in rows:
+        d = r[0].date() if hasattr(r[0], "date") else r[0]
+        out[d] = out.get(d, 0) + 1
+    return out
+
+
 def _looks_like_shell_mangled(token: str) -> bool:
     """识别"被 PowerShell 数值字面量吞掉后缀"的周期 token（症状：token 是纯数字）。"""
     return token.isdigit()
@@ -352,7 +372,7 @@ def mark(con, dataset: str, symbol: str, trade_date, rows: int, status: str,
          _status_for(trade_date, status), elapsed_ms, _utcnow()])
 
 
-def mark_many(con, dataset: str, symbol: str, days: list, rows: int, status: str,
+def mark_many(con, dataset: str, symbol: str, days: list, rows, status: str,
               elapsed_ms: int, freq: str = "", period: str = "", kind: str = "") -> None:
     r"""**批量**写 import_log（一个连续区间 = 一次事务）。
 
@@ -367,6 +387,13 @@ def mark_many(con, dataset: str, symbol: str, days: list, rows: int, status: str
     「先给组件计时，再修最大头」的典型：不剖分就只会觉得"扩库怎么这么慢"。
 
     行粒度仍是**每天一行**（保持 `logged_days` 的续跑语义不变），只是**写的时候合批**。
+
+    🔴 **`rows` 可以是 `int` 或 `{date: n}` 映射**（2026-10-02 全项目审查 CD-04 修）：
+    原先只收 `int`，而调用方传的是"这个连续区间**一共**取了多少行"
+    ⇒ 同一区间内**每一天**都记着整段的行数。实测 `sum(rows)` = 66 亿 vs 实际 1,015 万
+    —— **虚高 653 倍**，账本彻底不可对账；更糟的是"0 行的日"与"有数据的日"
+    在账本里长得**一模一样**，看账本分不出哪天是真空。
+    传映射后每天记的是**那天自己的**行数；单日场景（统计类）仍可传 int。
     """
     import pandas as pd
     if not days:
@@ -378,8 +405,11 @@ def mark_many(con, dataset: str, symbol: str, days: list, rows: int, status: str
             "DELETE FROM import_log WHERE dataset=? AND symbol=? AND freq=? AND period=? "
             "AND kind=? AND trade_date >= ? AND trade_date <= ?",
             [dataset, symbol, freq, period, kind, lo, hi])
+        # `rows` 为映射时逐日取自己的行数；为 int 时广播（单日/统计类场景）
+        _per_day = rows if isinstance(rows, dict) else None
         df = pd.DataFrame(
-            [(dataset, symbol, freq, period, kind, d, rows,
+            [(dataset, symbol, freq, period, kind, d,
+              (int(_per_day.get(d, 0)) if _per_day is not None else int(rows)),
               # 未走完的当日 → `partial`（见 `_status_for` 的说明）
               _status_for(d, status), elapsed_ms, _utcnow())
              for d in days],
@@ -418,13 +448,15 @@ def land_kline(con, http, symbol: str, freq: str, days: list, *, force: bool) ->
                         [symbol, freq, s, s_end], n)
             ms = int((time.time() - t) * 1000)
             # 批量记账（**不要**逐日 mark —— 2589 天会变成 5178 次事务，实测 3.2 分钟/标的）
-            mark_many(con, "kline", symbol, run, len(rows), "ok", ms, freq=freq)
+            # `rows` 传**逐日计数**（不是整段行数）：见 `mark_many` 的 CD-04 说明
+            mark_many(con, "kline", symbol, run, _per_day_counts(rows), "ok", ms, freq=freq)
             row_total += n
             ok += len(run)
             if not rows:
                 log(f"  kline {symbol} {freq} {run[0]}~{run[-1]} → 0 行（源无数据）")
         except CS.CryptoSourceError as ex:
             ms = int((time.time() - t) * 1000)
+            # 失败日：逐日记 0（整段失败，没有"哪天多少行"可言）
             mark_many(con, "kline", symbol, run, 0, "fail", ms, freq=freq)
             log(f"  ✗ kline {symbol} {freq} {run[0]}~{run[-1]} 失败：{str(ex)[:140]}")
             failed += len(run)
@@ -452,7 +484,8 @@ def land_funding(con, http, symbol: str, days: list, *, force: bool) -> dict:
             verify_rows(con, "funding", "symbol=? AND funding_time>=? AND funding_time<?",
                         [symbol, s, s_end], n)
             ms = int((time.time() - t) * 1000)
-            mark_many(con, "funding", symbol, run, len(rows), "ok", ms)
+            # 逐日真实行数（CD-04；原先记的是整段行数）
+            mark_many(con, "funding", symbol, run, _per_day_counts(rows), "ok", ms)
             row_total += n
             ok += len(run)
         except CS.CryptoSourceError as ex:
@@ -557,8 +590,15 @@ def land_symbol_meta(con, http, symbols: list) -> dict:
     n = bulk_replace(con, "symbol_meta", "symbol IN (" +
                      ",".join("?" * len(symbols)) + ")", list(symbols),
                      [r + (now,) for r in rows])
+    # 🔴 **写后核对**（2026-10-02 全项目审查 CD-06 修）：`symbol_meta` 是唯一**不做**
+    # 核对就记账的落地路径（kline/funding/统计类都走 `verify_rows`）。
+    # 而"返回值 ≠ 真落库"在 DuckLake 上有**实测先例**（`executemany` 跑完 157 秒、
+    # `count(*)` = 0 的静默不提交）—— 只信返回值就是一路绿灯。
+    # 判据与其它路径一致：写后读回，行数对不上即 fail-closed。
+    verify_rows(con, "symbol_meta", "symbol IN (" +
+                ",".join("?" * len(symbols)) + ")", list(symbols), n)
     mark(con, "symbol_meta", "*", now.date(), n, "ok", int((time.time() - t) * 1000))
-    log(f"  symbol_meta → {n} 个标的（请求 {len(symbols)} 只）")
+    log(f"  symbol_meta → {n} 个标的（请求 {len(symbols)} 只，已写后核对）")
     return {"ok": 1, "skipped": 0, "failed": 0, "rows": n}
 
 
@@ -622,6 +662,19 @@ def main(argv: list) -> int:
     days = utc_dates(start, end)
     force = bool(a["force_days"])
     force_set = {_d(x).date() for x in a["force_days"].split(",") if x.strip()} if force else set()
+    # 🔴 **`--force-days` 指定的日必须真的被重做**（2026-10-02 全项目审查 CD-07 修）。
+    #
+    # 原先生效判据是 `force_set & set(days)`（见下方 `force_all`）—— 只有"被强制的日
+    # **恰好落在** `--start/--end` 窗口内"才生效。而缺省窗口只有 **3 天**
+    # ⇒ `--force-days "2026-09-30"` 在今天（10-02）跑时**静默什么都不做**：
+    # 实测日志打的是缺省 3 天窗口、`ok=3 skipped=0`，从输出**看不出被忽略**。
+    # 而这正是"修某个历史错值"的入口 —— 静默 no-op 会让操作者以为已经修好了。
+    # 修复：把窗口外的强制日**并进**工作集（窗口本身保留，两者取并）。
+    _extra = sorted(d for d in force_set if d not in set(days))
+    if _extra:
+        days = sorted(set(days) | force_set)
+        log(f"  --force-days 追加窗口外 {len(_extra)} 日："
+            f"{_extra[0]} ~ {_extra[-1]}（工作集共 {len(days)} 日）")
 
     if a["dry_run"]:
         plan = {"start": str(start), "end": str(end), "days": len(days), "freqs": list(freqs),
