@@ -49,6 +49,11 @@ MAX_DESC = 600
 MAX_WHEN = 600
 MAX_LINES = 120
 
+# 技能在别处的**手工副本**（2026-10-01 review #57 纳入自动校验）：(副本相对路径, 正本相对 CANON 路径)
+EXTRA_COPIES = [
+    (r"apps\sim_train\mtw.skill.md", r"mtw\SKILL.md"),
+]
+
 
 def _frontmatter(text: str):
     """返回 (frontmatter 文本, 错误信息)；无 frontmatter 时 fm 为 None。"""
@@ -125,6 +130,28 @@ def audit_skill(p: Path):
             "lines": nlines, "desc_len": dlen, "when_len": wlen}
 
 
+def extra_copies_state():
+    """技能在**别处**的手工副本是否与正本一致 → (是否一致, 差异明细)。
+
+    2026-10-01 全项目 review #57：`apps/sim_train/mtw.skill.md` 是 mtw 技能的第三副本
+    （AGENTS.md 要求"改完两边同步"），但它既不在 `.agents/skills` 也不在 `.dsh/skills`，
+    **不在任何自动校验范围内** —— 同步只靠纪律。此处把它纳入体检（与镜像检查同一把尺：
+    sha256 逐文件比对），不一致即硬失败。
+    """
+    diffs = []
+    for rel_copy, rel_canon in EXTRA_COPIES:
+        cp, cn = ROOT / rel_copy, CANON / rel_canon
+        if not cn.exists():
+            diffs.append(f"正本缺失 {rel_canon}")
+            continue
+        if not cp.exists():
+            diffs.append(f"副本缺失 {rel_copy}（正本 {rel_canon} 存在）")
+            continue
+        if hashlib.sha256(cp.read_bytes()).digest() != hashlib.sha256(cn.read_bytes()).digest():
+            diffs.append(f"副本与正本不一致 {rel_copy} ≠ {rel_canon}")
+    return (not diffs), diffs
+
+
 def mirror_state():
     """逐文件比对 .agents/skills 与 .dsh/skills → (是否一致, 差异明细)。"""
     diffs = []
@@ -193,16 +220,20 @@ def main() -> int:
         return do_sync()
     skills = [audit_skill(p) for p in sorted(CANON.glob("*/SKILL.md"))] if CANON.exists() else []
     same, diffs = mirror_state()
+    copies_ok, copy_diffs = extra_copies_state()
     if args.check:
-        ok = same and all(s["ok"] for s in skills)
+        ok = same and copies_ok and all(s["ok"] for s in skills)
         print(json.dumps({"schema": 1, "ok": ok, "mirror": same, "diffs": diffs[:20],
+                          "copies_ok": copies_ok, "copy_diffs": copy_diffs[:20],
                           "skills": [s["name"] for s in skills]}, ensure_ascii=False))
         return 0 if ok else 1
     errors = [f"{s['name']}: {e}" for s in skills for e in s["errors"]]
     warns = [f"{s['name']}: {w}" for s in skills for w in s["warnings"]]
+    errors += copy_diffs          # 手工副本与正本不一致 = 硬失败（见 extra_copies_state）
     if args.json:
         print(json.dumps({"schema": 1, "ok": not errors and same, "command": "技能体检",
                           "data": {"skills": skills, "mirror_ok": same, "mirror_diffs": diffs,
+                                   "copies_ok": copies_ok, "copy_diffs": copy_diffs,
                                    "errors": errors, "warnings": warns}}, ensure_ascii=False, indent=1))
     else:
         print(f"{'技能':16s} {'行数':>4s} {'desc':>5s} {'when':>5s}  状态")
@@ -212,6 +243,9 @@ def main() -> int:
                   f"{s.get('when_len', 0):5d}  {flag}")
         print(f"\n镜像（.agents → .dsh）: {'一致' if same else '不一致'}")
         for d in diffs[:20]:
+            print("   -", d)
+        print(f"手工副本（apps/sim_train/mtw.skill.md 等）: {'一致' if copies_ok else '不一致'}")
+        for d in copy_diffs[:20]:
             print("   -", d)
         if errors:
             print("\n硬失败:")
