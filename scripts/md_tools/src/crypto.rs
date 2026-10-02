@@ -218,6 +218,8 @@ struct Row {
     last_ts: Option<String>,
     chg24: Option<f64>,
     funding: Option<f64>, // per-8h 小数
+    /// 该标的**实际**每日结算次数（最近 7 天均值；数据驱动，不写死 3）
+    funding_per_day: Option<f64>,
     funding_ts: Option<String>,
     oi: Option<f64>,
     oi_chg24: Option<f64>,
@@ -268,6 +270,17 @@ fn overview_row(conn: &Connection, sym: &str, max_ts: &str) -> Row {
         conn,
         "SELECT CAST(max(funding_time) AS VARCHAR) FROM funding WHERE symbol=?",
         &[&sym],
+    );
+    // 🔴 每日结算次数**从数据算**（2026-10-02 全项目审查 CD-03 修）：
+    // 原先年化写死 `× 3 × 365`（假设 8h 周期），而 Binance 会在高波动期把某些合约
+    // 调成 4h（实测 20 只里 3 只 ENA/MOVR/TAOUSDT 是 [0,4,8,12,16,20]）
+    // ⇒ **少算一半**（TAOUSDT 显示 +5.48%、实应 +10.95%）。
+    // 且同域的质检 C4 本就「按每标的间隔众数判」—— 面板与质检自相矛盾。
+    r.funding_per_day = q_f64(
+        conn,
+        "SELECT count(*) / 7.0 FROM funding WHERE symbol=? AND funding_time >= \
+         (SELECT max(funding_time) FROM funding WHERE symbol=?) - INTERVAL 7 DAY",
+        &[&sym, &sym],
     );
 
     r.oi = q_f64(
@@ -391,7 +404,14 @@ fn cmd_overview(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     "last_ts": r.last_ts,
                     "chg24": r.chg24,
                     "funding_rate_8h": r.funding,
-                    "funding_annualized": r.funding.map(|f| f * 3.0 * 365.0),
+                    // 年化 = 费率 × **实际**每日结算次数 × 365（不是写死 ×3×365）
+                    "funding_per_day": r.funding_per_day,
+                    "funding_annualized": match (r.funding, r.funding_per_day) {
+                        (Some(f), Some(n)) if n > 0.0 => Some(f * n * 365.0),
+                        // 结算次数算不出（funding 表为空/不足 7 天）→ 退回 8h 假设
+                        (Some(f), _) => Some(f * 3.0 * 365.0),
+                        _ => None,
+                    },
                     "funding_ts": r.funding_ts,
                     "open_interest": r.oi,
                     "open_interest_chg24": r.oi_chg24,
@@ -444,7 +464,14 @@ fn cmd_overview(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         l.push_str(&cell_num(r.chg24, 10, |v| pct(v, 2), color));
         // 资金费按百分数显示（per-8h 小数 ×100），保留 5 位小数避免"看着像 0"
         l.push_str(&cell_num(r.funding, 13, |v| pct(v, 5), color));
-        l.push_str(&cell_num(r.funding, 10, |v| pct(v * 3.0 * 365.0, 2), color));
+        // 与 JSON 同口径：费率 × 实际每日结算次数 × 365
+        let per_day = r.funding_per_day.filter(|n| *n > 0.0).unwrap_or(3.0);
+        l.push_str(&cell_num(
+            r.funding,
+            10,
+            |v| pct(v * per_day * 365.0, 2),
+            color,
+        ));
         l.push_str(&cell_txt(&or_dash(r.oi, compact_cn), 12));
         l.push_str(&cell_num(r.oi_chg24, 10, |v| pct(v, 2), color));
         l.push_str(&cell_num(r.ls_ratio, 9, |v| format!("{v:.3}"), color));
@@ -452,7 +479,12 @@ fn cmd_overview(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         out(l.trim_end());
     }
     out("");
-    out("列说明：资金费(8h) 为**最近一次结算**的 per-8h 费率（年化 = ×3×365，非 ×252）；");
+    out(
+        "列说明：资金费 为**最近一次结算**的 per-8h 费率；年化 = 费率 × **该标的实际每日结算次数** × 365",
+    );
+    out(
+        "        （Binance 会把部分合约调成 4h ⇒ 6 次/天，写死 ×3 会少算一半；实际次数见 --json 的 funding_per_day）；",
+    );
     out("        持仓量 24h 变化＝相对 24 小时前；多空比＝**全体账户**多空比（global_account）；");
     out("        主动买占比＝taker buy_vol/(buy_vol+sell_vol)，>50% 表示主动买占优。");
     out("        `--` = 库内无该项数据（**非 0**）。实时值请跑 scripts\\v2\\落地\\加密日更.py。");
