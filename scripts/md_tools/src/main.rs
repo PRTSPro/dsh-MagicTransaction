@@ -60,6 +60,22 @@ pub(crate) fn harden(conn: &Connection) -> Result<(), duckdb::Error> {
     Ok(())
 }
 
+/// 本地墙钟时间戳的 SQL 片段（2026-10-01 全项目 review 修复「时基混用」）。
+///
+/// **背景**：DuckDB 的 `now()` 是 TIMESTAMPTZ，显示值取决于会话 TimeZone —— Rust 侧连接的
+/// 默认时区与 Python（.venv duckdb）不同，实测同一次日更里 Rust 写的 `import_log.imported_at`
+/// 是 UTC 墙钟 10:00:39、Python 写的其它 freq 是本地 18:00:46（两条命令实际只隔 7 秒）→
+/// 同一列混用两种时基，任何"新鲜度/滞后/谁先谁后/是否重跑"的判读都会错 8 小时。
+///
+/// **为何不 `SET TimeZone`**：该设置属于 **icu 扩展**，本机扩展目录只有
+/// ducklake/parquet/sqlite，且 harden 已禁 autoinstall → 设置会直接 Catalog Error
+/// （2026-10-01 实测 rc=3，已回滚）。故改为写入处显式补偿。
+///
+/// **口径**：`CAST(now() AS TIMESTAMP)` 取会话时区下的墙钟（Rust 侧实测 = UTC），
+/// `+8 小时` 得本机墙钟。本机为中国标准时间（UTC+8、**无夏令时**），故该偏移恒成立；
+/// 项目其余时间戳（Python 侧、ind_log、idx/fin 元数据）同为本地墙钟，读侧不必再猜。
+pub(crate) const LOCAL_NOW_SQL: &str = "CAST(now() AS TIMESTAMP) + INTERVAL 8 HOUR";
+
 fn usage_text() -> String {
     "usage: md_tools <build-biz | build-ind | query-ind | archive-month | status | lake-maintain | backup> [...]
   子命令级帮助：md_tools <子命令> --help（打印本用法并退出 0；2026-09-30 审计 P1-5 新增）
@@ -280,8 +296,8 @@ fn import_one_day(
     conn.execute(
         &format!(
             "INSERT INTO import_log (freq, trade_date, rows, imported_at, dropped) \
-             VALUES ('1min', DATE '{}-{}-{}', {}, now(), {dropped})",
-            y, m, dd, n
+             VALUES ('1min', DATE '{}-{}-{}', {}, {}, {dropped})",
+            y, m, dd, n, LOCAL_NOW_SQL
         ),
         [],
     )?;
@@ -621,7 +637,7 @@ fn cmd_build_biz(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             conn.execute(
                 &format!(
                     "INSERT INTO import_log (freq, trade_date, rows, imported_at)
-                 SELECT '1min', CAST(trade_time AS DATE), COUNT(*), now()
+                 SELECT '1min', CAST(trade_time AS DATE), COUNT(*), {LOCAL_NOW_SQL}
                    FROM minute_1_adj WHERE trade_time >= {lo} AND trade_time < {hi}
                   GROUP BY CAST(trade_time AS DATE)"
                 ),

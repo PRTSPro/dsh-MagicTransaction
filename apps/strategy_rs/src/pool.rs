@@ -472,6 +472,10 @@ fn harden(conn: &Connection) -> Result<(), String> {
         .and_then(|_| conn.execute("SET autoload_known_extensions = false", []))
         .map(|_| ())
         .map_err(|e| map_dd(e, "池库"))
+    // 注（2026-10-01 全项目 review）：**不能用 `SET TimeZone` 对齐时基** —— 该设置属于
+    // icu 扩展，而本机扩展目录只有 ducklake/parquet/sqlite，且上面刚禁用了 autoinstall，
+    // 设了会直接 Catalog Error（实测 rc=3）。时基补偿改在**写入处**做（见 SQL 里的
+    // `local_now_sql()`），读侧不必再猜。
 }
 
 /// 数据写方钩子（2026-09-29）：写池命令成功后异步触发 `md_tools backup auto`。

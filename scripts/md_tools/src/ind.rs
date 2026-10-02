@@ -601,7 +601,12 @@ pub fn cmd_build_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         conn.execute(
             "DELETE FROM ind_log WHERE freq=? AND trade_date >= CAST(? AS DATE) AND trade_date < CAST(? AS DATE)",
             [freq.as_str(), &start_ymd, &fmt_days(end_next)])?;
-        let mut ins = conn.prepare("INSERT INTO ind_log VALUES (?, CAST(? AS DATE), ?, now())")?;
+        // imported_at 用 crate::LOCAL_NOW_SQL（本地墙钟）而非裸 now()（UTC）—— 见 main.rs
+        // 常量注释：Rust 与 Python 连接默认时区不同，同列混用会让时间戳差 8 小时。
+        let mut ins = conn.prepare(&format!(
+            "INSERT INTO ind_log VALUES (?, CAST(? AS DATE), ?, {})",
+            crate::LOCAL_NOW_SQL
+        ))?;
         for (d, n) in &date_rows {
             ins.execute(params![freq, d, n])?;
         }
