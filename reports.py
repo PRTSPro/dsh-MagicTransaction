@@ -298,6 +298,23 @@ def write_run_artifacts(
         for fn in ("trades.parquet", "positions.parquet", "equity.parquet"):
             if os.path.exists(os.path.join(st, fn)):
                 shutil.copy2(os.path.join(st, fn), dst / fn)
+        # 2026-10-01 全项目 review #41：这三件套是**幻想试跑**的状态（1e9 资金 + 极小仓位 +
+        # 不限槽位，只为给每笔入场决策一个"若成交"事实），其现金/权益/持仓规模与本 run 的
+        # 真实资金口径（run.json 的 capital）**完全不同** —— 此前无任何字段标注，审计/复核的
+        # 人或 Agent 读 state/ 会以为那是真实持仓。此处落一份 README 就地说明。
+        (dst / "README.txt").write_text(
+            "本目录 = 两遍管线的**幻想试跑**状态三件套（manage 契约 §2），不是本 run 的真实账本。\n"
+            "\n"
+            "· 试跑参数：--capital 1e9 + --size-fraction 0.0001 + 不限槽位（见 pipeline.py）\n"
+            "  目的：让每笔入场决策都拿到'若成交'的价格/日期事实，且权益近乎平坦、风控自然惰性。\n"
+            "· 因此 equity.parquet 的首行 cash≈10 亿、positions.parquet 的 qty 也是按 1e9 算的，\n"
+            f"  与本 run 的真实资金（run.json 的 capital）**不同量级** —— 不要拿它当持仓/权益依据。\n"
+            "· 想看真实绩效：metrics.json / equity_curve.csv / trades.json（终跑产物）。\n"
+            "· 想看真实持仓：trades.json（终跑成交序列）。\n"
+            "\n"
+            "（2026-10-01 全项目 review #41 新增此说明：此前 state/ 无任何标注，"
+            "读到的 10 亿权益与本 run 的 10 万资金容易混淆。）\n",
+            encoding="utf-8")
 
     # ---- 人读报告 ----
     perf = result.get("perf") or {}

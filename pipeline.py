@@ -415,7 +415,11 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         if stable and mr == 0:
             converged = True
             break
-        cur_state = nxt_state
+        # 2026-10-01 全项目 review #41：只在**真的发出了** --emit-state 时才推进 cur_state，
+        # 否则末轮（more_first=false → 没传 --emit-state）会把 state_dir 指向一个
+        # **从未创建**的目录（未收敛的 run 按图索骥找不到证据）。
+        if more_first:
+            cur_state = nxt_state
 
     mr = rounds[-1]["manage_rejects"]
     res = {
