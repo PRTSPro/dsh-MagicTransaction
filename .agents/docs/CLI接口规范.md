@@ -63,7 +63,7 @@
 
 - `md_tools status [--json]`:只读聚合各库最新日,秒级;基准=**事实层最新日**
   (链条起点;不用"今天"——非交易日/未到日更时间会误报)
-- 节名固定七节:`fact_1min` / `biz_1min` / `indicators` / `index_db` / `finance` / `channel` / `v2_health`
+- 节名固定**八**节:`fact_1min` / `biz_1min` / `indicators` / `index_db` / `finance` / **`crypto`**（加密域,2026-10-02 新增的第 8 个节;只报不判,与 A 股故障域不串线）/ `channel` / `v2_health`
   （2026-09-29 起 `indicators`/`index_db`/`finance` 三节已切 lake 直读,实跑全绿:
   `indicators ✓ 2026-09-28`、`index_db ✓ 19 只,8562 日`、`finance ✓ 20260630`）
 - 层间比较:biz_1min 落后 fact → stale;indicators 落后 biz → stale;

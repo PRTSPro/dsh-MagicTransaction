@@ -1,7 +1,7 @@
 ---
 name: crypto-cli
 description: A-data 加密域(F:\A-data，ducklake_crypto)CLI 驱动手册。本技能应在用户要求"更新加密数据/拉币圈数据/加密日更"、"查加密行情/查 BTC/查 ETH/K线"、"加密市场总览/资金费率/年化/持仓量/多空比/主动买卖"、"跑加密回测/加密策略/做空/杠杆/强平/永续"、"加密数据状态/新鲜度"、"加密质检",或提到 md_tools crypto、加密日更.py、加密质检.py、--market crypto、ducklake_crypto、资金费率、标记价、维持保证金时使用。A 股行情与日更走 data-cli;A 股回测规范走 backtest-cli;策略文件开发走 strategy-dev。
-whenToUse: '当用户说「更新加密数据/币圈数据更了吗/查 BTC/查 ETH/加密K线/资金费率多少/年化多少/持仓量/多空比/加密市场总览/跑个加密回测/做空/杠杆/永续/强平/加密质检」等,或 Agent 要读写 ducklake_crypto(第 7 个 lake,key=crypto)、跑 scripts\v2\落地\加密日更.py 与 质检\加密质检.py、用 md_tools crypto、或 strategy backtest --market crypto 时。⚠️ 加密与 A 股是两个正交域(UTC vs Asia/Shanghai、365 vs 252),不要混用两边的口径或命令。'
+whenToUse: '当用户说「更新加密数据/币圈数据更了吗/查 BTC/查 ETH/加密K线/资金费率多少/年化多少/持仓量/多空比/加密市场总览/跑个加密回测/做空/杠杆/永续/强平/加密质检」等,或 Agent 要读写 ducklake_crypto(第 6 个在役 lake,注册项第 7 条,key=crypto)、跑 scripts\v2\落地\加密日更.py 与 质检\加密质检.py、用 md_tools crypto、或 strategy backtest --market crypto 时。⚠️ 加密与 A 股是两个正交域(UTC vs Asia/Shanghai、365 vs 244),不要混用两边的口径或命令。'
 ---
 
 # A-data 加密域 CLI 驱动手册

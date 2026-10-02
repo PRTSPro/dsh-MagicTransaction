@@ -30,7 +30,7 @@
 //! | 杠杆 | 可配（默认 1，可到 100） | 恒 1 |
 //! | 资金费 | **每 8h 结算** | 无 |
 //! | 强平 | 有（维持保证金档位） | 无 |
-//! | 年化 | **365** 天（1m = 1440 bar/天） | 252 天（1m = 240 bar/天） |
+//! | 年化 | **365** 天（1m = 1440 bar/天） | 244 天（1m = 240 bar/天） |
 //! | 计价 | USDT（按 USD 锚） | CNY |
 //!
 //! ## 双轨：简化 vs 账本
@@ -54,7 +54,7 @@ pub const SLIPPAGE: f64 = 0.0005;
 /// 强平手续费率（参考实现默认 0 = 不计；真实交易所有，属可配项）
 pub const LIQUIDATION_FEE_RATE: f64 = 0.0;
 
-/// 年化天数：加密 7×24 → **365**（A 股是 252，两者不可混用）
+/// 年化天数：加密 7×24 → **365**（A 股是 244，两者不可混用）
 pub const BARS_PER_YEAR: u32 = 365;
 /// 一天的 1m bar 数：1440（A 股是 240）
 pub const BARS_PER_DAY_1M: u32 = 1440;
@@ -551,10 +551,10 @@ mod tests {
 
     #[test]
     fn funding_annualization_is_times_3_times_365() {
-        // 锚点：repo 里反复强调 per-8h 小数 → 年化 ×3×365（不是 ×365，也不是 A 股的 ×252）
+        // 锚点：repo 里反复强调 per-8h 小数 → 年化 ×3×365（不是 ×365，也不是 A 股的 ×244）
         assert!(close_enough(annualize_funding(0.0001), 0.1095, 1e-12));
         assert!(close_enough(annualize_funding(0.0005), 0.5475, 1e-12));
-        assert_eq!(BARS_PER_YEAR, 365, "加密年化天数 = 365（A 股是 252）");
+        assert_eq!(BARS_PER_YEAR, 365, "加密年化天数 = 365（A 股是 244）");
     }
 
     #[test]

@@ -184,6 +184,21 @@ struct BacktestArgs {
     slippage: Option<f64>,
     /// 加密：关闭强平检查（对拍用 —— 无约束场景不该被强平打断）
     no_liquidation: bool,
+    // ---- 「用户**显式**给过该旗标」标记（2026-10-02 审查 rust-strategy-02）----
+    //
+    // 为什么需要：解析层对所有旗标一视同仁，而 A 股/加密两个引擎各读各的
+    // ⇒ 异域旗标被**静默忽略**（实测 A 股带 8 个加密旗标与不带时结果逐字节相同、rc=0）。
+    // 参数被静默吃掉是最坏的一类错 —— 结论变了但没有任何信号。
+    // 有了标记，`run_backtest` 就能在分派时 fail-closed。
+    // 注意：判据是「用户显式给过」，不是「值非缺省」—— 显式传 `--leverage 1`
+    // 也算给了（在 A 股里同样是错的用法，该报错而不是放行）。
+    leverage_explicit: bool,
+    funding_rate_explicit: bool,
+    funding_explicit: bool,
+    xdxr_explicit: bool,
+    defer_max_explicit: bool,
+    limit_tol_explicit: bool,
+    sell_fill_explicit: bool,
 }
 
 fn cmd_backtest(args: &[String]) -> ExitCode {
@@ -262,6 +277,14 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
         maker_rate: None,
         slippage: None,
         no_liquidation: false,
+        // 显式标记一律从 false 起 —— 只有解析到该旗标才置位（见结构体上的说明）
+        leverage_explicit: false,
+        funding_rate_explicit: false,
+        funding_explicit: false,
+        xdxr_explicit: false,
+        defer_max_explicit: false,
+        limit_tol_explicit: false,
+        sell_fill_explicit: false,
     };
     let mut i = 0usize;
     let take = |i: &mut usize, name: &str| -> Result<String, String> {
@@ -291,12 +314,14 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
                 }
             }
             "--defer-max" => {
+                a.defer_max_explicit = true;
                 let v = take(&mut i, "--defer-max")?;
                 a.defer_max = v
                     .parse()
                     .map_err(|_| format!("bad_args: --defer-max 非整数: {v}"))?;
             }
             "--limit-tol" => {
+                a.limit_tol_explicit = true;
                 let v = take(&mut i, "--limit-tol")?;
                 a.limit_tol = v
                     .parse()
@@ -316,6 +341,7 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
                 };
             }
             "--sell-fill" => {
+                a.sell_fill_explicit = true;
                 let v = take(&mut i, "--sell-fill")?;
                 a.sell_fill = Some(match v.as_str() {
                     "next_open" => FillMode::NextOpen,
@@ -345,13 +371,17 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
             }
             "--trial" => a.trial = true,
             "--emit-state" => a.emit_state = take(&mut i, "--emit-state")?,
-            "--xdxr" => a.xdxr = take(&mut i, "--xdxr")?,
+            "--xdxr" => {
+                a.xdxr_explicit = true;
+                a.xdxr = take(&mut i, "--xdxr")?;
+            }
             "--no-xdxr" => a.xdxr = String::new(),
             "--market" => {
                 let v = take(&mut i, "--market")?;
                 a.market = Market::parse(&v)?;
             }
             "--leverage" => {
+                a.leverage_explicit = true;
                 let v = take(&mut i, "--leverage")?;
                 a.leverage = v
                     .parse()
@@ -364,13 +394,17 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
                 }
             }
             "--funding-rate" => {
+                a.funding_rate_explicit = true;
                 let v = take(&mut i, "--funding-rate")?;
                 a.funding_rate = v
                     .parse()
                     .map_err(|_| format!("bad_args: --funding-rate 须为数字: {v}"))?;
             }
             "--no-funding" => a.no_funding = true,
-            "--funding" => a.funding = take(&mut i, "--funding")?,
+            "--funding" => {
+                a.funding_explicit = true;
+                a.funding = take(&mut i, "--funding")?;
+            }
             // 加密成本覆盖（对拍/敏感性分析用；不传 = 用缺省费率）
             "--taker-rate" => {
                 let v = take(&mut i, "--taker-rate")?;
@@ -421,7 +455,57 @@ fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
     // 市场域分派：加密走独立引擎（`engine_crypto`），A 股走原路径。
     // **两条路径零共享代码**（除数据结构与 Store 读取）—— 见 `Market` 的注释。
     if a.market == Market::Crypto {
+        // 🔴 **加密专属旗标不得出现在 A 股 run 里，反之亦然**（2026-10-02 全项目审查
+        //    `rust-strategy-02` 修的真 bug）：解析层对所有旗标一视同仁，而两个引擎各读各的
+        //    ⇒ **静默忽略**，用户以为参数生效了：
+        //      · A 股丢 `--leverage` / `--funding-rate` / `--no-funding` / `--funding` /
+        //        `--taker-rate` / `--maker-rate` / `--slippage` / `--no-liquidation`（实测与
+        //        不带这些旗标**逐字节相同**、rc=0）
+        //      · 加密丢 `--xdxr` / `--defer-max` / `--limit-tol` / `--sell-fill`
+        //    参数被静默吃掉是最坏的一类错：结论变了但没有任何信号。
+        //    fail-closed（bad_args）比"忽略"诚实 —— 调用侧要么去掉旗标，要么改 --market。
+        let bad: Vec<&str> = [
+            (a.xdxr_explicit, "--xdxr"),
+            (a.defer_max_explicit, "--defer-max"),
+            (a.limit_tol_explicit, "--limit-tol"),
+            (a.sell_fill_explicit, "--sell-fill"),
+        ]
+        .iter()
+        .filter(|(set, _)| *set)
+        .map(|(_, name)| *name)
+        .collect();
+        if !bad.is_empty() {
+            return Err(format!(
+                "bad_args: {} 是 **A 股专属**旗标，不能用于 `--market crypto`（加密 7×24、\
+                 无涨跌停/停牌/复权/除权除息，这些参数没有对应语义）。\
+                 要么去掉它们，要么把 --market 改回 ashare。",
+                bad.join(" / ")
+            ));
+        }
         return run_backtest_crypto(a);
+    }
+    // A 股方向：加密专属旗标一律拒绝（见上）
+    let bad_crypto: Vec<&str> = [
+        (a.leverage_explicit, "--leverage"),
+        (a.funding_rate_explicit, "--funding-rate"),
+        (a.no_funding, "--no-funding"),
+        (a.funding_explicit, "--funding"),
+        (a.taker_rate.is_some(), "--taker-rate"),
+        (a.maker_rate.is_some(), "--maker-rate"),
+        (a.slippage.is_some(), "--slippage"),
+        (a.no_liquidation, "--no-liquidation"),
+    ]
+    .iter()
+    .filter(|(set, _)| *set)
+    .map(|(_, name)| *name)
+    .collect();
+    if !bad_crypto.is_empty() {
+        return Err(format!(
+            "bad_args: {} 是 **加密专属**旗标，不能用于 A 股回测（缺省 --market 即 ashare）。\
+             A 股没有杠杆/资金费/强平概念，这些参数此前被**静默忽略**、结果与不传时逐字节相同。\
+             要么去掉它们，要么加 `--market crypto`。",
+            bad_crypto.join(" / ")
+        ));
     }
     let intraday_path = if a.bars_intraday.is_empty() {
         None
@@ -885,6 +969,60 @@ mod fmt {
                 assert_eq!(disp_width(&pad_r(s, w)), w, "pad_r({s:?},{w})");
             }
             assert_eq!(pad_l("1.5", 6), "   1.5");
+        }
+
+        /// 🔴 **两域旗标不得静默互串**（2026-10-02 全项目审查 rust-strategy-02）。
+        ///
+        /// 修前：解析层一视同仁，两个引擎各读各的 ⇒ 异域旗标被**静默忽略**
+        /// （实测 A 股带 8 个加密旗标与不带时结果**逐字节相同**、rc=0）。
+        /// 参数被静默吃掉是最坏的一类错 —— 结论变了但没有任何信号。
+        ///
+        /// 修后：`run_backtest` 分派时按市场 fail-closed（bad_args）。
+        /// 注意判据是「用户**显式**给过」而非「值非缺省」——
+        /// 显式传 `--leverage 1` 在 A 股里同样是错的用法，该报错而不是放行。
+        #[test]
+        fn cross_market_flags_are_rejected_not_silently_ignored() {
+            // ① A 股（缺省）+ 加密专属旗标 → bad_args
+            let a = crate::parse_backtest(&[
+                "--bars".into(),
+                "x.parquet".into(),
+                "--decisions".into(),
+                "y.parquet".into(),
+                "--leverage".into(),
+                "3".into(),
+            ])
+            .expect("解析应成功（校验在 run_backtest）");
+            let e = crate::run_backtest(&a).expect_err("A 股 + --leverage 应被拒");
+            assert!(e.contains("bad_args"), "{e}");
+            assert!(e.contains("--leverage"), "{e}");
+
+            // ② 加密 + A 股专属旗标 → bad_args
+            let b = crate::parse_backtest(&[
+                "--market".into(),
+                "crypto".into(),
+                "--bars".into(),
+                "x.parquet".into(),
+                "--decisions".into(),
+                "y.parquet".into(),
+                "--defer-max".into(),
+                "0".into(),
+            ])
+            .expect("解析应成功");
+            let e = crate::run_backtest(&b).expect_err("加密 + --defer-max 应被拒");
+            assert!(e.contains("bad_args"), "{e}");
+            assert!(e.contains("--defer-max"), "{e}");
+
+            // ③ **缺省值不算"用户给了"** —— 不带异域旗标时不该被这条校验拦下
+            //    （否则所有正常回测全废）。这里只断言"不是被旗标校验拒的"。
+            let c = crate::parse_backtest(&[
+                "--bars".into(),
+                "x.parquet".into(),
+                "--decisions".into(),
+                "y.parquet".into(),
+            ])
+            .expect("解析应成功");
+            let e = crate::run_backtest(&c).expect_err("文件不存在，必然失败");
+            assert!(!e.contains("专属"), "不该被异域旗标校验拦下：{e}");
         }
     }
 }
