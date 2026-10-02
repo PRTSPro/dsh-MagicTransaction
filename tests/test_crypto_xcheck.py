@@ -202,7 +202,64 @@ def main() -> int:
         ok(f"逐步收益一致（≤1e-8，{len(pairs) - 1} 步）—— 差异由残余现金解释",
            wstep <= 1e-8, f"最大 {wstep:.3e} @ {wstep_t}")
 
-    print("== 6. 末值对照 ==")
+    print("== 7. 🔴 资金费恒等式（2026-10-02 审查补的缺口）==")
+    # 为什么单列这一段：审查的元结论指出**四个真 bug 全部落在测试结构覆盖不到的位置**，
+    # 其中「资金费把权益扣两次」正属这一类 —— 单元测试与实现出自同一套理解，发现不了。
+    # 这一类只能靠**不变量**抓：跑同一份数据两次（有/无资金费），
+    # **权益差必须恰好等于引擎自报的实付**（不是 2×、也不是 0）。
+    def _run(extra: list) -> dict:
+        base = [c for c in cmd if c not in ("--no-funding",)]
+        base = base[:-1] + extra + ["--json"]        # base[:-1] 去掉原 "--json"
+        rr = subprocess.run(base, capture_output=True, text=True,
+                            encoding="utf-8", errors="replace")
+        dd = json.loads(rr.stdout)
+        return dd["data"] if dd.get("ok") else {}
+
+    e_off = _run(["--no-funding"])
+    e_fix = _run(["--funding-rate", "0.001"])
+    if not e_off or not e_fix:
+        ok("资金费恒等式：两次运行都成功", False, "引擎报错")
+    else:
+        paid = (e_fix.get("crypto") or {}).get("funding_paid", 0.0)
+        eq_off = e_off["equity"][-1][1]
+        eq_fix = e_fix["equity"][-1][1]
+        diff = eq_off - eq_fix
+        ok("资金费 > 0（固定费率路径生效）", paid > 0, paid)
+        # 恒等式：权益差 == 实付。修前（cash 与 margin 各扣一次）这里会是 2.0000
+        if paid > 0:
+            ratio = diff / paid
+            ok(f"🔴 权益差 == 实付（比值 {ratio:.4f}，应为 1.0；2.0 = 扣了两次）",
+               0.999 <= ratio <= 1.001, f"diff={diff:.4f} paid={paid:.4f} ratio={ratio:.6f}")
+        else:
+            ok("🔴 权益差 == 实付", False, "funding_paid 为 0，无法判")
+
+        # 端到端**数值不变量**：末值权益必须能被「现金 + 净持仓 × 末根收盘」**独立重算**。
+        # 审查指出「端到端只断非零/非空」是四个真 bug 长期全绿的机制之一 ——
+        # 所以这里断的是**数值关系**，不是"有没有产出"。
+        # 推导（1 倍杠杆）：equity = cash + Σ(margin + unrealized)
+        #                = cash + size×entry + dir×size×(mark − entry) = cash + dir×size×mark
+        # 净持仓由产物 trades 独立重算（不读引擎内部状态）。
+        tr = e_fix.get("trades", [])
+        size = sum(t["size"] if t["side"] == "buy" else -t["size"] for t in tr)
+        cash = e_fix["stats"]["cash_final"]
+        con = duckdb.connect(":memory:")
+        last_close = con.execute(
+            f"SELECT close FROM read_parquet('{bars}') ORDER BY time DESC LIMIT 1"
+        ).fetchone()[0]
+        con.close()
+        recon = cash + size * last_close
+        rel = abs(recon - eq_fix) / max(abs(eq_fix), 1e-12)
+        ok(f"🔴 末值权益可由「现金 + 净持仓×末根收盘」独立重算（相对误差 {rel:.2e}）",
+           rel <= 1e-6, f"重算={recon:,.4f} 引擎报={eq_fix:,.4f} 末根收盘={last_close}")
+        print(f"       末值 equity={eq_fix:,.2f}  cash={cash:,.2f}  "
+              f"net_size={size:.6f}  资金费={paid:,.2f}")
+        if cash < 0:
+            # 现金被资金费扣成负数 —— 引擎允许（与参考实现一致），但必须**可见**：
+            # 这是"模型允许透支"的信号，读绩效的人该知道。
+            print(f"       ⚠️ cash_final 为负（{cash:,.2f}）：资金费从现金扣、"
+                  f"而保证金已全额占用 ⇒ 模型允许透支（与参考实现同）。")
+
+    print("== 8. 末值对照 ==")
     eng_ret = eng["perf"]["total_return"]
     orc = returns_oracle.metrics(nav, annual_days=365.0)
     print(f"       引擎 total_return = {eng_ret:.6f}")
