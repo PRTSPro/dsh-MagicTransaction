@@ -27,6 +27,8 @@ SUITES = [
     ("loop", "test_loop.py", "研发循环状态机"),
     ("reports", "test_reports.py", "回测产物 9 件套/复现"),
     ("crypto", "test_crypto.py", "加密域：源判定/universe/装配口径/市场路由/两域守卫"),
+    ("crypto_xcheck", "test_crypto_xcheck.py",
+     "加密收益路径跨实现对拍（returns_oracle ↔ 引擎；无成本口径）"),
 ]
 
 

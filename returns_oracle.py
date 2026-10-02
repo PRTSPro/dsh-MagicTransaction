@@ -94,8 +94,13 @@ def nav_from_weights(
     return out
 
 
-def metrics(nav_rows) -> dict:
-    """从 `nav_from_weights` 的结果算常用绩效（年化按 244 交易日）。"""
+def metrics(nav_rows, *, annual_days: float = 244.0) -> dict:
+    """从 `nav_from_weights` 的结果算常用绩效。
+
+    `annual_days`：年化/夏普用的**每年期数**。A 股 244（缺省，行为逐位不变）；
+    **加密 365**（7×24）—— 与引擎 `perf::metrics_with_days` 同口径。
+    用错会让夏普差 √(365/244) ≈ 22%，是本项目记录过的口径事故类型。
+    """
     import math
 
     if not nav_rows:
@@ -104,12 +109,12 @@ def metrics(nav_rows) -> dict:
     rets = [r for _, r, _ in nav_rows]
     n = len(navs)
     total = navs[-1] / navs[0] - 1.0
-    years = n / 244.0
+    years = n / float(annual_days)
     ann = (navs[-1] / navs[0]) ** (1.0 / years) - 1.0 if years > 0 and navs[-1] > 0 else float("nan")
     mean = sum(rets) / n
     var = sum((r - mean) ** 2 for r in rets) / (n - 1) if n > 1 else 0.0
     sd = math.sqrt(var)
-    sharpe = (mean / sd * math.sqrt(244)) if sd > 0 else float("nan")
+    sharpe = (mean / sd * math.sqrt(float(annual_days))) if sd > 0 else float("nan")
     peak, mdd = navs[0], 0.0
     for v in navs:
         peak = max(peak, v)
@@ -122,9 +127,10 @@ def metrics(nav_rows) -> dict:
     #   · 夏普：同为 `mean/sd × √244`，但因 sd 分母差异而同名不同值
     # **可比的是本金路径（净值/总收益/回撤）**；两侧互验请只比净值序列，风险指标别混用。
     # 返回字典里另给 `annual_return_arithmetic`（引擎同口径）供对拍时直接比。
-    ann_arith = mean * 244.0
+    ann_arith = mean * float(annual_days)
     return {
         "days": n,
+        "annual_days": float(annual_days),
         "total_return": total,
         "annual_return": ann,
         "annual_return_arithmetic": ann_arith,   # 与 sim_core::perf 同口径（对拍用）

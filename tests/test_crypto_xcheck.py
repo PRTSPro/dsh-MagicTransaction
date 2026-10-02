@@ -1,0 +1,218 @@
+# -*- coding: utf-8 -*-
+r"""加密收益路径**跨实现对拍**：`returns_oracle`（Python，收益率路径）↔ 加密引擎（Rust，撮合路径）。
+
+## 为什么必须做（AGENTS.md 栈分层原则 1）
+
+「口径在 Python，实现在 Rust，验证在 Python」—— 加密引擎此前**只有单元测试**
+（自己验自己：测试与实现出自同一套理解）。这条对拍是**独立第二条实现**：
+oracle 从"权重 × 收益率"直接累乘净值，完全不碰撮合、费用、保证金。
+
+## 对拍口径（必须逐条对齐，否则比的是两件事）
+
+| 维度 | 对齐方式 |
+|:--|:--|
+| 成本 | `--taker-rate 0 --maker-rate 0 --slippage 0`（无约束场景） |
+| 资金费 | `--no-funding` |
+| 强平 | `--no-liquidation`（无约束场景不该被强平打断） |
+| 杠杆 | `--leverage 1` |
+| 成交价 | `--fill-mode next_close`（oracle 的 `lead(close)/close - 1` 即次日收盘收益） |
+| 仓位 | `--size-fraction 1.0 --max-positions 1`（单标的满仓，权重恒 1） |
+| 标的 | **单标的**（多标的的权重归一/资金竞争是撮合侧的事，oracle 不做） |
+
+## 判据
+
+净值路径**逐点**比较（相对误差 ≤ 1e-9）。差异必须能被某条约束逐条解释，
+否则就是引擎或 oracle 有一侧错了 —— 不许"差不多就行"。
+
+跑法（**须在 F:\A-data\apps 下**）：
+    F:\A-data\.venv\Scripts\python.exe F:\A-data\工作区\加密支持_20261002\_xcheck_crypto.py
+"""
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, r"F:\A-data\apps")
+
+import duckdb  # noqa: E402
+
+from strategy import returns_oracle  # noqa: E402
+
+EXE = r"F:\A-data\scripts\md_tools\target\release\strategy.exe"
+OUT = Path(r"F:\A-data\apps\strategy\tests\_xcheck_out")
+SYM = "BTCUSDT"
+START, END = "20250101", "20250601"      # 半年，够长且跑得快
+
+PASS = FAIL = 0
+
+
+def ok(desc: str, cond: bool, detail: object = "") -> None:
+    global PASS, FAIL
+    if cond:
+        PASS += 1
+        print(f"  [PASS] {desc}")
+    else:
+        FAIL += 1
+        print(f"  [FAIL] {desc}  {detail}")
+
+
+def main() -> int:
+    # 依赖守卫：引擎二进制与加密库缺一即 SKIP（语法类套件不依赖它们）
+    if not Path(EXE).exists():
+        print(f"SKIP：引擎二进制不存在 {EXE}（先 build.py build --release）")
+        print("结果：PASS=0 FAIL=0")
+        return 0
+    if not Path(r"F:\A-data\ducklake_crypto\catalog.db").exists():
+        print("SKIP：ducklake_crypto 不存在")
+        print("结果：PASS=0 FAIL=0")
+        return 0
+    OUT.mkdir(parents=True, exist_ok=True)
+
+    print("== 1. 装配单标的 bars（1d，走策略层加密源）==")
+    from strategy.errors import BadArgs  # noqa: F401
+    from strategy.sources import materialize_bars_crypto
+
+    class _S:
+        config = {"period": [START, END], "universe": [f"crypto:{SYM}"]}
+
+    bars, meta = materialize_bars_crypto(_S(), OUT, freq="1d")
+    ok("bars 非空", meta["rows"] > 0, meta["rows"])
+    print(f"       {meta['rows']} 根 / {meta['time_min']} ~ {meta['time_max']}")
+
+    print("== 2. 造决策：全区间持有（一次 buy，不卖）==")
+    con = duckdb.connect(":memory:")
+    dec = str(OUT / "decisions.parquet")
+    # 决策时刻 = 首根 bar 之前 → 引擎取"严格晚于决策时刻"的第一根 bar 成交。
+    # 用 1970 的哨兵时刻保证是**第一根** bar 成交（与 oracle 的"从第一根起满仓"对齐）。
+    con.execute(f"""
+        COPY (SELECT * FROM (VALUES
+            ('{SYM}'::VARCHAR, TIMESTAMP '1970-01-01 00:00:00', 'buy'::VARCHAR)
+        ) AS v(ts_code, time, action)) TO '{dec}' (FORMAT PARQUET)
+    """)
+    con.close()
+
+    print("== 3. 跑加密引擎（无成本 / 无资金费 / 无强平 / 1 倍杠杆 / 次日收盘成交）==")
+    cmd = [EXE, "backtest", "--market", "crypto",
+           "--bars", bars, "--decisions", dec,
+           "--fill-mode", "next_close", "--defer-max", "0",
+           "--capital", "1000000", "--size-fraction", "1.0", "--max-positions", "1",
+           "--leverage", "1",
+           "--taker-rate", "0", "--maker-rate", "0", "--slippage", "0",
+           "--no-funding", "--no-liquidation", "--json"]
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if not r.stdout.strip():
+        print(f"  [FAIL] 引擎无输出 rc={r.returncode}: {r.stderr[:400]}")
+        return 1
+    d = json.loads(r.stdout)
+    if not d.get("ok"):
+        print(f"  [FAIL] 引擎报错 {d.get('error')}")
+        return 1
+    eng = d["data"]
+    ok("引擎 0 拒单", eng["stats"]["rejects"] == 0, eng["stats"]["rejects"])
+    ok("引擎 0 费用（无成本口径生效）",
+       abs(eng["stats"]["total_fees"]) < 1e-9, eng["stats"]["total_fees"])
+    ok("引擎 0 资金费（--no-funding 生效）",
+       abs((eng.get("crypto") or {}).get("funding_paid", 0)) < 1e-9,
+       (eng.get("crypto") or {}).get("funding_paid"))
+
+    print("== 4. 跑 oracle（收益率路径）==")
+    w = str(OUT / "weights.parquet")
+    con = duckdb.connect(":memory:")
+    # 权重恒 1（满仓），逐根 bar 一行 —— oracle 内部按当日权重和缩放，单标的恒 1 即满仓
+    con.execute(f"""
+        COPY (SELECT ts_code, time, 1.0 AS weight FROM read_parquet('{bars}')
+              ORDER BY ts_code, time) TO '{w}' (FORMAT PARQUET)
+    """)
+    con.close()
+    nav = returns_oracle.nav_from_weights(bars, w, price_col="close", initial=1.0)
+    ok("oracle 净值序列非空", len(nav) > 0, len(nav))
+
+    print("== 5. 逐点对拍净值路径 ==")
+    # 对齐关系（**2026-10-02 修 equity 标签错位之后**）：
+    #   · 引擎 `equity[D]` = 持仓在 `close[D]` 的市值（修复后；修复前是 close[D+1]，见引擎 ④ 注释）
+    #   · oracle `nav[t]` = "t 日决策赚 t+1 收益" → 反映 `close[t+1]`
+    #   ⇒ **engine[D] 对应 oracle[D-1]**（差一根 bar，因为 oracle 的刻度是"决策日"）
+    eq = eng["equity"]
+    eq_by_time = {str(t)[:10]: v for t, v in eq}
+    nav_by_time = {str(t)[:10]: v for t, _r, v in nav}
+    dates = sorted(set(eq_by_time) & set(nav_by_time))
+    pairs = [(dates[i], dates[i - 1]) for i in range(1, len(dates))]
+    ok("有共同时间点可比", len(pairs) >= 5, len(pairs))
+
+    # ---- 逐点对拍：engine[D] 与 oracle[D-1] 比 ----
+    if pairs:
+        e0 = eq_by_time[pairs[0][0]]
+        n0 = nav_by_time[pairs[0][1]]
+        worst, worst_t = 0.0, ""
+        for d_eng, d_orc in pairs:
+            e = eq_by_time[d_eng] / e0
+            nn = nav_by_time[d_orc] / n0
+            rel = abs(e - nn) / max(abs(nn), 1e-12)
+            if rel > worst:
+                worst, worst_t = rel, d_eng
+        ok(f"净值路径逐点一致（相对误差 ≤1e-7，{len(pairs)} 点）",
+           worst <= 1e-7, f"最大相对误差 {worst:.3e} @ {worst_t}")
+
+        # 🔬 **决定性检验**：按引擎**实际成交的 size 与残余现金**重建权益路径。
+        #
+        # 为什么需要：引擎按 `size_fraction=1.0` 买入时 size 会**截到 6 位小数**
+        # （`SIZE_DECIMALS`），留下一笔没投出去的残余现金；oracle 假设**完美满仓**。
+        # 这个"残余现金拖累"正是上面 ~1e-9 量级差异的来源 —— 不是逻辑错。
+        #
+        # 判据：用引擎的 size/entry 重建后**逐点吻合到 1e-9**（依据见下），即证明
+        #   ① 引擎权益 = `残余现金 + size × 当日收盘`（无隐藏费用/滑点/口径偏移）
+        #   ② 差异 100% 由"size 截断"解释，不含别的成分
+        #   ③ 顺带钉死"equity[D] 用 close[D]"（修 bug 前这里会红 —— 实测差 9.5%）
+        tr = eng["trades"][0]
+        size, entry = float(tr["size"]), float(tr["price"])
+        cap = 1_000_000.0
+        residual = cap - size * entry
+        print(f"       成交 size={size} entry={entry} 残余现金={residual:.6f}"
+              f"（占本金 {residual / cap:.2e}）")
+        con = duckdb.connect(":memory:")
+        closes = dict(con.execute(
+            f"SELECT strftime(time,'%Y-%m-%d'), close FROM read_parquet('{bars}')").fetchall())
+        con.close()
+        wrec, wrec_t = 0.0, ""
+        for d_eng, _ in pairs:
+            if d_eng not in closes:
+                continue
+            exp = residual + size * float(closes[d_eng])
+            got = eq_by_time[d_eng]
+            rel = abs(got - exp) / max(abs(exp), 1e-12)
+            if rel > wrec:
+                wrec, wrec_t = rel, d_eng
+        # 容差 1e-9 的依据：账本按 **4 位小数**记账（mt::round_n），绝对误差 ≤5e-5；
+        # 权益量级 ~1e6 → 相对误差 ≤5e-11。**实测最大 5.79e-11，与理论吻合**。
+        # 1e-9 比它宽 17 倍（不误报），又比任何真逻辑错（≥1e-3）紧 6 个数量级（不漏报）。
+        ok(f"按实际 size+残余现金重建，逐点吻合 ≤1e-9（{len(pairs)} 点）—— 决定性",
+           wrec <= 1e-9, f"最大 {wrec:.3e} @ {wrec_t}")
+
+        # 逐步收益：容差 1e-8（残余现金拖累的理论量级 ~1e-9）
+        wstep, wstep_t = 0.0, ""
+        for i in range(1, len(pairs)):
+            er = eq_by_time[pairs[i][0]] / eq_by_time[pairs[i - 1][0]]
+            nr = nav_by_time[pairs[i][1]] / nav_by_time[pairs[i - 1][1]]
+            rel = abs(er - nr) / max(abs(nr), 1e-12)
+            if rel > wstep:
+                wstep, wstep_t = rel, pairs[i][0]
+        ok(f"逐步收益一致（≤1e-8，{len(pairs) - 1} 步）—— 差异由残余现金解释",
+           wstep <= 1e-8, f"最大 {wstep:.3e} @ {wstep_t}")
+
+    print("== 6. 末值对照 ==")
+    eng_ret = eng["perf"]["total_return"]
+    orc = returns_oracle.metrics(nav, annual_days=365.0)
+    print(f"       引擎 total_return = {eng_ret:.6f}")
+    print(f"       oracle total_return = {orc['total_return']:.6f}")
+    print(f"       oracle annual_days = {orc['annual_days']}")
+    ok("oracle 年化口径 = 365（加密）", orc["annual_days"] == 365.0, orc["annual_days"])
+
+    print(f"\n结果：PASS={PASS} FAIL={FAIL}")
+    return 1 if FAIL else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
