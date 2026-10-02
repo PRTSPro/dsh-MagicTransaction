@@ -562,17 +562,23 @@ fn cmd_build_biz(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         [],
     )?;
     conn.execute(
+        // 2026-10-01 全项目 review #15：**去掉 PRIMARY KEY** —— DuckLake 不支持
+        // PRIMARY KEY/UNIQUE/CHECK（建表即报 constraints are not implemented；
+        // 同 crate 的 ind.rs 建 ind_log 时就没有约束，两处自相矛盾）。
+        // 这两张表是在旧单体库时代建的，`IF NOT EXISTS` 让存量库跳过、掩盖了矛盾；
+        // 新库（或从快照恢复后重建）会直接失败。唯一性已由应用层保证
+        // （import_log 用 DELETE+INSERT 幂等；quality_events 由写入方去重）。
         "CREATE TABLE IF NOT EXISTS import_log (
             freq VARCHAR NOT NULL,
             trade_date DATE NOT NULL,
             rows BIGINT,
-            imported_at TIMESTAMP,
-            PRIMARY KEY (freq, trade_date)
+            imported_at TIMESTAMP
         )",
         [],
     )?;
     // 2026-09-27 优化 P1:质量事件台账 + 丢行记账列(均幂等,存量库补列带 DEFAULT 0 回填)
     conn.execute(
+        // 同上：去 PRIMARY KEY（原 (layer, ts_code, trade_date, issue) 唯一性上移应用层）
         "CREATE TABLE IF NOT EXISTS quality_events (
             layer VARCHAR NOT NULL,
             ts_code VARCHAR NOT NULL,
@@ -580,8 +586,7 @@ fn cmd_build_biz(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             issue VARCHAR NOT NULL,
             action VARCHAR NOT NULL,
             detail VARCHAR,
-            logged_at TIMESTAMP DEFAULT now(),
-            PRIMARY KEY (layer, ts_code, trade_date, issue)
+            logged_at TIMESTAMP DEFAULT now()
         )",
         [],
     )?;
