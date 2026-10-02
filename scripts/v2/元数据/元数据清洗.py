@@ -56,6 +56,10 @@ con = duckdb.connect()
 con.execute("SET threads=6")
 con.execute("SET memory_limit='20GB'")
 con.execute("SET preserve_insertion_order=false")
+# 溢写目录（2026-10-01 全项目 review #52）：本脚本全历史扫事实层并做 CAST 连接，
+# 20GB 顶格却无 temp_directory → 内存压力下直接 OOM（与 质检\缺口归因.py 同型）。
+# 按硬约束 8 补溢写（与 _common.py:50 同口径）。
+con.execute("SET temp_directory='F:/A-data/_tmp'")
 data = con.execute(f"""
     SELECT ts_code,
            COUNT(*) AS rows,

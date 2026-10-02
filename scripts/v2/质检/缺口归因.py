@@ -40,6 +40,13 @@ def main(as_json=False):
     con.execute("SET threads=6")
     con.execute("SET memory_limit='20GB'")
     con.execute("SET preserve_insertion_order=false")
+    # 溢写目录（2026-10-01 全项目 review #52）：本脚本对事实层全量 35.4 亿行做
+    # `CAST(trade_time AS DATE)` 等值连接（无日期预过滤），20GB 顶格却**没有** temp_directory
+    # —— 内存压力下直接 OutOfMemory（不是优雅降级），在日更与快照/其它任务并发时最先崩。
+    # 按硬约束 8「长时间窗口排序必须配 temp_directory 溢写」补上（与 _common.py:50 同口径）。
+    # 注：内存上限保留 20GB（存量实测调优值，属硬约束 8 的存量例外）；
+    # 彻底的修法是连接前按 trade_date 预过滤/聚合，见 review #52 建议。
+    con.execute("SET temp_directory='F:/A-data/_tmp'")
 
     n_all = con.execute(f"SELECT COUNT(*) FROM read_parquet('{RAW}')").fetchone()[0]
     n_nullp = con.execute(
