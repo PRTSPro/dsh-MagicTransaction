@@ -115,7 +115,12 @@ def c1_tables(con, rep: Report) -> None:
         if n == 0:
             empty.append(t)
     if empty:
-        rep.add("C1", "表齐备与非空", "WARN", f"空表 {empty}（可能尚未落地该数据集）")
+        # 🔴 **空表判 FAIL，不判 WARN**（2026-10-02 全项目审查 TE-03 修）：
+        # C1 的判据名就是"表齐备**与非空**" —— 表在但一行没有，与"没落地"没有区别，
+        # 而 WARN 在门禁里**不使整体 rc≠0** ⇒ 整段数据缺失时门禁照样全绿。
+        # 区分"尚未落地该数据集"是调用方的事；质检只该报事实：**这里没有数据**。
+        rep.add("C1", "表齐备与非空", "FAIL",
+                f"空表 {empty} —— 表在但零行（先跑 落地\\加密日更.py 落该数据集）")
     else:
         rep.add("C1", "表齐备与非空", "PASS", f"{len(want)} 张表均有数据")
 
@@ -316,7 +321,8 @@ def c8_online(con, rep: Report, symbols: list, seed: int) -> None:
         "AND (? = [] OR symbol IN (SELECT unnest(?))) GROUP BY 1,2 "
         "HAVING count(*) = 1440 ORDER BY 1,2", [today, symbols, symbols]).fetchall()
     if not rows:
-        rep.add("C8", "抽样对拍", "SKIP", "没有完整日可抽")
+        rep.add("C8", "抽样对拍", "SKIP",
+                "没有完整日可抽（库内无 1440 根的 1m 日）—— 该判据本次**未验**")
         return
     sym, day = random.Random(seed).choice(rows)
     s = datetime(day.year, day.month, day.day)
@@ -394,8 +400,16 @@ def emit(as_json: bool, rep: Report, t0: float) -> int:
     rc = 1 if rep.failed else 0
     notes = [f"{c['id']} {c['name']}: {c['detail']}"
              for c in rep.checks if c["status"] in ("FAIL", "WARN")]
-    out(f"结论 {rep.verdict}（FAIL {rep.failed} / WARN {rep.warned}）"
+    # 🔴 **把 SKIP 数摆出来**（2026-10-02 全项目审查 TE-03 修）：
+    # `C8`（唯一能与交易所真值对拍的判据）在**门禁里恒 SKIP** —— 门禁不传 `--online`
+    # （离线是设计）。原先汇总行只报 FAIL/WARN，读者会以为 8 条判据**都验过了**。
+    # 显式报 SKIP 数 + 提示，让"没验"与"验过且通过"在输出里长得不一样。
+    _skip = sum(1 for c in rep.checks if c["status"] == "SKIP")
+    out(f"结论 {rep.verdict}（FAIL {rep.failed} / WARN {rep.warned} / SKIP {_skip}）"
         f" 耗时 {time.time() - t0:.1f}s")
+    if _skip:
+        out(f"  ⚠️ {_skip} 条判据**本次未验**（多为需 --online 的抽样对拍）—— "
+            f"离线通过 ≠ 全验通过")
     if as_json:
         # 照 T 系列契约：{verdict, notes}；额外给 checks 便于逐项判读
         print(json.dumps({"schema": 1, "ok": rc == 0, "command": CMD,

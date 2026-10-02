@@ -252,7 +252,19 @@ def main():
         n = write_day(d, df)
         written += 1
         log(f"  落地 {d}: {n:,} 行")
-    log(f"T1 DONE ✓ 落地 {written} 个日文件 / 拉取失败 {len(fails)} 只")
+    log(f"T1 DONE 落地 {written} 个日文件 / 拉取失败 {len(fails)} 只")
+    # 🔴 **退出码必须反映失败**（2026-10-02 全项目审查 A8 修）：
+    # 原先 `main()` 从不返回非零 —— 有标的拉取失败、甚至**一个日文件都没落地**，
+    # 命令也是"成功"。挂进日更序列时失败被静默吞掉，只有翻日志才看得到。
+    # 这与同族的 `分钟腾讯日更.py`（`return 1 if fails else 0`）语义**不一致**，
+    # 而两者在日更里是同一类步骤，调用方会按同一套假设判成败。
+    _rc = 0
+    if written == 0 and missing:
+        log(f"  ✗ 缺失 {len(missing)} 个交易日，却**一个日文件都没落地** —— 判失败")
+        _rc = 1
+    elif fails:
+        log(f"  ✗ {len(fails)} 只标的拉取失败 —— 判失败（可用 --codes-file 补拉）")
+        _rc = 1
     if fails:
         fdir = OUT_DIR / "_fails"
         fdir.mkdir(exist_ok=True)
@@ -264,7 +276,8 @@ def main():
 
     # 数据写方钩子：让 backup auto 判断要不要打快照（锚点变了才打）
     notify_backup()
+    return _rc
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
