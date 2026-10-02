@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -126,6 +127,7 @@ def _emit_report(res: dict, *, strat, strategy_path: str, bars: str, out_dir, pl
         return
     from . import reports as _reports
     pool_fp = None
+    _pool_err = None
     try:
         from .universe import resolve as _uresolve
         spec = strat.config.get("universe") or []
@@ -142,14 +144,24 @@ def _emit_report(res: dict, *, strat, strategy_path: str, bars: str, out_dir, pl
                 pool_fp["intervals_sha256"] = hashlib.sha256(
                     "\n".join(f"{c}|{a}|{b}" for c, a, b in _iv).encode("utf-8")
                 ).hexdigest()
-    except Exception:                            # noqa: BLE001 —— 池指纹失败不阻断
+    except Exception as e:                       # noqa: BLE001 —— 池指纹失败不阻断
+        # 🔴 **错误必须留痕，不能纯吞**（2026-10-02 全项目审查 SP-04 修）：
+        # 原先 `except Exception: pool_fp = None` 把**所有**错误（含代码缺陷导致的
+        # AttributeError）都静默降级成"没有池指纹" ⇒ 加密 run 的产物/manifest
+        # 静默缺 universe 指纹（A 股有），复现凭据只剩策略文件；
+        # 真正的 resolve 缺陷也被一并掩盖，没人会去修。
+        # 语义不变（仍不阻断回测），但把异常类型与消息带进产物与 stderr。
         pool_fp = None
+        _pool_err = f"{type(e).__name__}: {e}"
+        print(f"[warn] universe 指纹解析失败（不阻断回测）：{_pool_err}",
+              file=sys.stderr)
     try:
         run_dir = _reports.write_run_artifacts(
             res, strategy_path=strategy_path, strategy_name=strat.name, out_dir=str(out_dir),
             report_root=pl.get("report_root"), bars_path=bars,
             start=start, end=end, mode=str(pl.get("mode", "full")),
-            params=strat.params, pool=pool_fp, fill_mode=fill_mode,
+            params=strat.params, pool=pool_fp, pool_error=_pool_err,
+            fill_mode=fill_mode,
             sell_fill=pl.get("sell_fill"), defer_max=str(pl.get("defer_max", 0)),
             index_code=pl.get("index_code", "000300.SH"),
             capital=pl.get("capital"),
@@ -253,8 +265,17 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         bars, bars_src_meta = materialize_bars_crypto(
             strat, out_dir, period=(start, end), freq=_cf, codes=pl.get("codes"))
         crypto_extra += ["--market", "crypto"]
-        if pl.get("leverage"):
-            crypto_extra += ["--leverage", str(float(pl["leverage"]))]
+        # 杠杆：**调用侧 pl 优先，其次 CONFIG.params**（2026-10-02 全项目审查 SP-06 修）。
+        #
+        # 原先只读 `pl["leverage"]` ⇒ 把杠杆写在 `CONFIG.params["leverage"]` 的策略
+        # （两个加密示例都这么写：crypto_momentum.py:66 / crypto_manage_demo.py）**静默失效**，
+        # 引擎退回缺省 1.0；`params_override` 覆盖同样无效；而 `run.json` 还会把
+        # "实际未生效的值"写进产物 —— 读报告的人以为用了杠杆。
+        # ⚠️ 资金费那三项（`funding`/`funding_rate`/`no_funding`）**本来就有**
+        #    `or strat.config.get(...)` 兜底，只有 leverage 漏了。
+        _lev = pl.get("leverage") or (strat.params or {}).get("leverage")
+        if _lev:
+            crypto_extra += ["--leverage", str(float(_lev))]
         # 资金费三选一（真实费率表 > 固定费率 > 关闭）；优先级与引擎侧一致
         _fund = pl.get("funding") or strat.config.get("funding")
         _frate = pl.get("funding_rate") or strat.config.get("funding_rate")

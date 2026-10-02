@@ -67,9 +67,12 @@ step backtest 自动管线（payload 带 strategy/bars 时）：
 
 验收 oracle（收益率路径；2026-09-30 CLI 审计 P2-7 补 CLI——此前只能 import）：
   python -m strategy returns --bars base.parquet --weights w.parquet
-                             [--price-col close] [--initial 1.0] [--out nav.csv] [--json]
+                             [--price-col close] [--initial 1.0] [--annual-days 365]
+                             [--out nav.csv] [--json]
       weights parquet 需含 time/ts_code/weight（同日同票一行）；t 日权重赚 t+1 日收益（无前视）。
       无约束场景下净值应与 strategy.exe backtest 一致 —— 这是「两侧互验」的基准。
+      ⚠️ **`--annual-days` 必须与市场匹配**：A 股 244（缺省）/ **加密 365**。
+         加密不传会让夏普差 √(365/244) ≈ 22%（2026-10-02 审查 SP-05 修）。
 """
 
 
@@ -270,9 +273,17 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _returns(args: list[str], cmd: str, as_json: bool) -> int:
-    """returns 子命令：验收 oracle（收益率路径净值）—— 2026-09-30 CLI 审计 P2-7 补 CLI。"""
+    """returns 子命令：验收 oracle（收益率路径净值）—— 2026-09-30 CLI 审计 P2-7 补 CLI。
+
+    🔴 `--annual-days`（2026-10-02 全项目审查 SP-05 修）：原先**写死走 `metrics(rows)` 的
+    缺省 244**，而加密域的口径是 **365**（`sim_core::perf::metrics_with_days`；
+    加密引擎 `--json` 报的 `perf.annual_days` 就是 365）。同一份数据用这个 CLI 验收
+    加密策略，夏普会差 **√(365/244) ≈ 22%** —— 且报出来的 `annual_days` 字段是 244，
+    看上去"有口径标注"，实际是错的。缺省仍是 244（A 股口径不变）。
+    """
     opts = {"--bars": "", "--weights": "", "--price-col": "close", "--out": ""}
     initial = 1.0
+    annual_days = 244.0                     # A 股缺省；加密传 --annual-days 365
     i = 0
     while i < len(args):
         k = args[i]
@@ -281,6 +292,11 @@ def _returns(args: list[str], cmd: str, as_json: bool) -> int:
             i += 2
         elif k == "--initial":
             initial = float(_get(args, "--initial", i))
+            i += 2
+        elif k == "--annual-days":
+            annual_days = float(_get(args, "--annual-days", i))
+            if not (annual_days > 0):
+                raise BadArgs(f"--annual-days 须为正，实际 {annual_days}")
             i += 2
         elif k.startswith("-"):
             raise BadArgs(f"未知参数 {k}")
@@ -296,7 +312,7 @@ def _returns(args: list[str], cmd: str, as_json: bool) -> int:
     if not rows:
         return _err(cmd, "no_data",
                     "收益率路径为空（检查 bars/weights 的 time·ts_code 是否对得上）", as_json, 1)
-    m = metrics(rows)
+    m = metrics(rows, annual_days=annual_days)
     out_csv = opts["--out"]
     if out_csv:
         import csv

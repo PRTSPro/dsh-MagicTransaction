@@ -204,6 +204,7 @@ def write_run_artifacts(
     report_root: str | None = None, bars_path: str | None = None,
     start: str | None = None, end: str | None = None, mode: str = "full",
     params: dict | None = None, pool: dict | None = None,
+    pool_error: str | None = None,
     fill_mode: str | None = None, sell_fill: str | None = None,
     defer_max: str | int | None = None,
     capital: float | None = None, converge: int | None = None,
@@ -243,6 +244,10 @@ def write_run_artifacts(
         "fill_mode": fill_mode, "sell_fill": sell_fill, "defer_max": defer_max,
         "capital": capital, "converge": converge, "index_code": index_code,
         "params": params or {}, "pool": pool or {},
+        # universe 指纹解析失败时**留痕**（2026-10-02 审查 SP-04）：
+        # 原先调用侧 `except Exception: pool_fp = None` 纯吞，产物里只剩 `"pool": {}`
+        # ⇒ 复现凭据静默缺失，且真正的 resolve 缺陷被掩盖。
+        "pool_error": pool_error,
         "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
     metrics = {**slim, "run": run_meta}

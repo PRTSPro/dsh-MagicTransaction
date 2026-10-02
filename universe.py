@@ -255,8 +255,34 @@ def resolve(universe: object, start: str, end: str, *, daily: bool = False) -> d
             pit = False
             src = spec
             ivs = [(c, _d0, _d1) for c in codes]
+        elif spec.startswith("crypto:"):
+            # 🔴 **显式识别 crypto: 项**（2026-10-02 全项目审查 SP-04 修）。
+            #
+            # 原先落到下面的 `else` 分支 → `_TSCODE_RE.match(spec)` 对
+            # `"crypto:BTCUSDT"` 返回 **None** → `None.group(0)` 抛 **AttributeError**，
+            # 而调用侧 `pipeline.py` 用 `except Exception: pool_fp = None` **静默吞掉**
+            # ⇒ 加密 run 的产物/manifest **静默缺 universe 指纹**（A 股有），
+            # 复现凭据只剩策略文件；同时其它真实的 resolve 错误也被一并掩盖。
+            #
+            # 语义：加密标的**不参与 A 股的池/时点解析**（它没有 pit 概念、也不在池库里），
+            # 故这里只做**语法校验 + 原样回传**，并显式标注 `pit=False`
+            # （加密标的在回测区间内恒定存在，不构成时点约束）。
+            from .universe import crypto_symbols_of as _cso  # 同模块，仅为可读性
+            _cs = _cso([spec])
+            if not _cs:
+                raise BadArgs(f"crypto: 声明语法非法：{spec!r}（应形如 crypto:BTCUSDT,ETHUSDT）")
+            codes = list(_cs)
+            pit = False
+            src = spec
+            ivs = [(c, _d0, _d1) for c in codes]
         else:
-            codes = [_TSCODE_RE.match(spec).group(0)]  # type: ignore[union-attr]
+            m = _TSCODE_RE.match(spec)
+            if m is None:
+                # fail-closed 且**说清楚**：别再让 AttributeError 被上层吞掉
+                raise BadArgs(
+                    f"universe 项无法识别：{spec!r}。支持三种写法 —— "
+                    f"`pool:<池名>` / `csv:<路径>` / `crypto:<SYM,SYM>` / 6 位裸代码（如 600519.SH）")
+            codes = [m.group(0)]
             pit = True  # 裸代码视为恒定存在（调用方负责其生命周期）
             src = spec
             ivs = [(c, _d0, _d1) for c in codes]

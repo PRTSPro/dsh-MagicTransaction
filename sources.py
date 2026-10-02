@@ -364,6 +364,12 @@ def materialize_bars_crypto(strat, out_dir: Path, *,
         n, nc, mn, mx = con.execute(
             f"SELECT count(*), count(DISTINCT ts_code), min(time)::VARCHAR, max(time)::VARCHAR "
             f"FROM read_parquet({_q(out)})").fetchone()
+        # 🔴 **声明标的的覆盖性检查**（2026-10-02 全项目审查 SP-07 修）：
+        # 原先只判「总行数 > 0」⇒ 声明 3 只但库里只有 1 只有数据时**静默放行**，
+        # 回测少跑标的、绩效照出，而 `codes` 只报实际数、没人比对声明数。
+        # 加密标的拼错（`BTCCUSDT`）或落在 1m 的 20 只之外时正是这个形状 —— 静默少标的。
+        got = {r[0] for r in con.execute(
+            f"SELECT DISTINCT ts_code FROM read_parquet({_q(out)})").fetchall()}
     finally:
         con.close()
 
@@ -372,6 +378,14 @@ def materialize_bars_crypto(strat, out_dir: Path, *,
             f"加密装配为空：{len(syms)} 只 × freq={freq} × [{t0} ~ {t1}] 没有任何 K 线。"
             f"检查 ① 该周期是否已落库（`md_tools crypto status`）；"
             f"② 1m 目前只落了 20 只主流；③ 区间是否落在数据覆盖内。")
+    missing = [s for s in syms if s not in got]
+    if missing:
+        raise BadArgs(
+            f"加密装配缺标的：声明 {len(syms)} 只，实得 {len(got)} 只；"
+            f"**库里查不到** {missing}。"
+            f"常见原因：① 标的拼错（加密符号大小写敏感，如 BTCUSDT 不是 BTCCUSDT）；"
+            f"② 该周期未覆盖这些标的（1m 只落了 20 只主流，其余只有 1d/1h）；"
+            f"③ 区间内该标的无 K 线。先跑 `md_tools crypto status` 看覆盖。")
 
     meta = {
         "source": "crypto", "db": "crypto", "db_mode": "lake",
