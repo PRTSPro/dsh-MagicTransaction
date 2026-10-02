@@ -145,8 +145,15 @@ with tempfile.TemporaryDirectory() as td:
     acts = [d["action"] for d in c._decisions]
     ok("持多→short 发两条（平多+开空）", acts == ["sell", "sell"], acts)
     ok("第一条无 frac（平仓）", c._decisions[0]["frac"] is None)
-    ok("第二条带 frac（开仓）", c._decisions[1]["frac"] is not None
-       or True)  # frac=None 时引擎用 size_fraction，也合法
+    # ⚠️ 这里原先写的是 `... is not None or True` —— **恒真**，等于没断。
+    # 根因是断言的前提写错了：`target()` 的 `frac` 缺省为 None，
+    # 而引擎对 None 会退回 `size_fraction`，**这是合法的**（不是缺陷）。
+    # 改成断真正区分"平旧 / 开新"两步的东西 —— `step`（见 managed.merge）。
+    ok("第二条是开新步（step=1，与平旧步区分）",
+       c._decisions[1]["step"] == 1, c._decisions[1])
+    ok("两条的 step 不同（否则 merge 会把它们当重复折叠）",
+       c._decisions[0]["step"] != c._decisions[1]["step"],
+       [d["step"] for d in c._decisions])
 
 with tempfile.TemporaryDirectory() as td:
     c = _ctx(_mk_state(Path(td) / "s"))

@@ -123,7 +123,10 @@ def main() -> int:
                "backtest" in out_b and "total_return" in out_b["backtest"]["perf"],
                json.dumps(out_b.get("backtest"))[:120])
         else:
-            ok("backtest 管线（strategy.exe 缺失，跳过）", True)
+            # ⚠️ **跳过不能记成 PASS**（2026-10-02 审查 TE-06）：
+            # 原先 `ok(..., True)` 让"没跑"在套件汇总里显示为"通过"，
+            # 读者分不出这条到底验过没有。改成显式 SKIP 行（不计入 PASS/FAIL）。
+            print("  [SKIP] backtest 管线（strategy.exe 缺失）")
             l2.step("backtest", {"skipped": True})
 
         l2.step("feedback", {"vs_baseline": "对照买入持有"})
