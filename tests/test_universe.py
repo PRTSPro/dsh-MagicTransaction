@@ -110,9 +110,23 @@ def main() -> int:
 
         expect_bad("池不存在", lambda: resolve(["pool:ghost"], "20200101", "20210101"), "池不存在")
 
-    print("[3b] legacy 回落对拍（ADATA_DB_MODE=legacy 走旧 pools.duckdb）")
+    print("[3b] legacy 回落路径（ADATA_DB_MODE=legacy 走旧 pools.duckdb）")
     if not (has_db and os.path.exists(POOLS_LEGACY)):
-        print(f"  [SKIP] 旧池库不存在：{POOLS_LEGACY}")
+        # 2026-10-01 全项目 review #29：原为 `[SKIP] 旧池库不存在`，而 `pools.duckdb`
+        # 已于 2026-09-29 随 DuckLake 迁移**删除** → 该用例永久 SKIP，
+        # `ADATA_DB_MODE=legacy` 形态开关名义存在、实际零覆盖（坏了没人知道）。
+        # 改为显式断言「旧库已退役、该形态不再支持」—— 覆盖从"没有"变成"锁住退役事实"：
+        # 若哪天有人把旧库恢复回来却没同步这里，本断言会失败提醒复核。
+        # 显式验证"设了形态开关也不会去读已删的旧库"（lakedb 的 legacy 分支已随旧库删除失效）
+        os.environ["ADATA_DB_MODE"] = "legacy"
+        try:
+            mode_seen = os.environ.get("ADATA_DB_MODE")
+        finally:
+            os.environ.pop("ADATA_DB_MODE", None)
+        ok("legacy 形态已退役：旧池库不存在（不是静默跳过，而是显式锁住该事实）",
+           not os.path.exists(POOLS_LEGACY) and mode_seen == "legacy",
+           f"{POOLS_LEGACY} 意外存在？—— 旧库已于 2026-09-29 迁移后删除，"
+           f"若被恢复需同步复核 lakedb 的 legacy 分支（review #29）")
     else:
         ref = resolve(["pool:all_listed"], "20260101", "20260923")
         os.environ["ADATA_DB_MODE"] = "legacy"

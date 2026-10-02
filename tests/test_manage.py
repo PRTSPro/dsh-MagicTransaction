@@ -227,7 +227,14 @@ def main() -> int:
 
     print("[5] 两遍管线端到端")
     if not HAS_EXE:
-        print("  [SKIP] strategy.exe 不存在")
+        # 2026-10-01 全项目 review #29：原为 `[SKIP] strategy.exe 不存在` —— 整段（本套件
+        # 最关键的端到端覆盖，含剪枝/收敛/prio 等断言）静默消失且**不计入 FAIL**，
+        # 测试仍报「PASS=30 FAIL=1」式结果。换机 / 清理 target/release / 未 build 时
+        # 覆盖为零却看不出。改为**硬失败**并给出修复指引。
+        ok("strategy.exe 存在（两遍管线端到端的前提）", False,
+           f"缺失 {STRATEGY_EXE} —— 先跑 "
+           f"`python scripts\\md_tools\\build.py build --release`；"
+           f"该文件缺失会让本套件最关键的端到端覆盖整段消失（review #29）")
     else:
         with tempfile.TemporaryDirectory() as d:
             bars = _write_bars(d)
