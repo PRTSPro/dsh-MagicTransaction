@@ -590,6 +590,22 @@ fn cmd_build_biz(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         )",
         [],
     )?;
+    // 处置闭环列（2026-10-01 全项目 review #63）：原表只有 action(dropped_at_build_biz /
+    // flagged_review) 两态，**只能表达"系统又看见一次"**，无法表达"人已判定可接受" ——
+    // 长期挂账的坏值（如 2013-11-07 的 10 行 OHLC 越界）没有 SLA、也没有复审痕迹，
+    // 容易被当成新问题反复排查。增三列（lake 无约束，取值由应用层/流程维护）：
+    //   status      open（缺省）/ accepted（已甄别可接受）/ fixed（已修）
+    //   reviewed_at 最近一次人工处置时间
+    //   review_note 处置结论（谁判的、依据什么）
+    // 写入方（build-biz / t10）**只增不改**：新事件一律 status='open'，
+    // 关单由流程侧 UPDATE —— 幂等补列，存量行全部落 open。
+    for stmt in [
+        "ALTER TABLE quality_events ADD COLUMN IF NOT EXISTS status VARCHAR DEFAULT 'open'",
+        "ALTER TABLE quality_events ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMP",
+        "ALTER TABLE quality_events ADD COLUMN IF NOT EXISTS review_note VARCHAR",
+    ] {
+        conn.execute(stmt, [])?;
+    }
     conn.execute(
         "ALTER TABLE import_log ADD COLUMN IF NOT EXISTS dropped BIGINT DEFAULT 0",
         [],
