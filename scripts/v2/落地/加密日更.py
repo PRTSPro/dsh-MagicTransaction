@@ -415,7 +415,12 @@ def land_recent_stats(con, http, symbol: str, days: list, *, datasets: tuple) ->
     if "open_interest" in datasets:
         jobs.append(("open_interest", ""))
     if "long_short" in datasets:
+        # 三口径**都要**（2026-10-02 修）：设计正本 §表结构写的就是
+        # global_account / top_account / top_position 三种，而首版只拉了后两者之间的
+        # 两个 —— `top_account`（**大户账户数**多空比）整块缺失，文档却一直写"三口径"。
+        # 数据源客户端 `KIND_PATH` 三种本来就都支持，只是这里少了一行。
         jobs.append(("long_short", "global_account"))
+        jobs.append(("long_short", "top_account"))
         jobs.append(("long_short", "top_position"))
     if "taker_ratio" in datasets:
         jobs.append(("taker_ratio", ""))
