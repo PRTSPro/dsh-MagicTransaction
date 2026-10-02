@@ -161,8 +161,18 @@ def fetch_m1(code, want_days):
             if bars:
                 break
             if attempt == 3:
+                # 🔴 **空返回必须当失败**（2026-10-02 全项目审查 A1 修的真 bug）。
+                #
+                # 原先这里 `return []`（空列表），而调用方只在 `rows is None` 时计失败
+                # （L271 `if rows is None: fails.append(code)`）⇒ 空返回**不计失败**、
+                # 当日 `rc=0`、`coverage()` 又按"日文件存在"判覆盖 ⇒ 该股该日不再进 missing。
+                # 腾讯网关单次返回 800 根 ≈ 3.3 日，**过了窗口就只能人工补**，
+                # 且 T1 只验文件形态、T3 的 K 线离群对"整票缺失"不产生 GROUP BY 行
+                # ⇒ 全链路无告警。
+                #
+                # 与同函数下方 `except` 分支（L168-170）保持**同一种失败语义**：返回 None。
                 log(f"  {code} 空返回 x4(网关异常)")
-                return []
+                return None
             time.sleep(0.5 * (attempt + 1))
         except Exception as e:
             if attempt == 3:
@@ -195,33 +205,48 @@ def write_day(d, df):
     tmp = str(out) + ".tmp"
     if out.exists():
         old = pd.read_parquet(out)
+            # 🔴 `keep="last"`：**新拉的值必须覆盖旧值**（2026-10-02 全项目审查 A3）。
+            # 原先用缺省 `keep="first"` 且 `old` 在前 ⇒ 对**已存在的键**是静默 no-op：
+            # `--强制日` / `--回溯天数` / `--日期` 这些自称"强制重拉/重跑"的修复入口
+            # 实测**修不了任何错值**（pandas 3.0.6：同键 1.0 与 9.9 → 保留 1.0），
+            # 而操作者以为已经修好了 —— 错值永久驻留事实层。
+            # ⚠️ 与 `复权因子落地.py` 的"防止部分重拉覆盖全量"**语义不同**（那条按日整体
+            #    替换，是有意设计），不要一起改。
         df = pd.concat([old, df], ignore_index=True).drop_duplicates(
-            subset=["ts_code", "trade_time"])
+            subset=["ts_code", "trade_time"], keep="last")
     df.sort_values(["ts_code", "trade_time"]).to_parquet(tmp, index=False,
                                                          compression="snappy")
     os.replace(tmp, out)
     return len(df)
 
 
-def verify(day):
-    """重拉指定日与已入库切片逐值比对(close 必须 100%)"""
+def verify(day) -> bool:
+    """重拉指定日与已入库切片逐值比对(close 必须 100%)。
+
+    🔴 **返回布尔并参与退出码**（2026-10-02 全项目审查 A6）：原先只在日志打 `⚠️`，
+    `main()` 里 `if args.验证: verify(...); return 0` 恒 rc=0 —— 即使本地无切片、
+    腾讯拉取为空、close 对不上，命令也是成功的 ⇒ **这个验收手段形同虚设**，
+    挂进门禁也抓不到任何不一致。
+    """
     ym, dd = day[:4] + "-" + day[4:6], f"{day[:4]}-{day[4:6]}-{day[6:]}"
     f = OUT_DIR / ym / f"{dd}.parquet"
     if not f.exists():
         log(f"验证日 {day}: 本地无切片,先 --日期 回补")
-        return
+        return False
     old = pd.read_parquet(f)
     old = old[old["ts_code"] == "600519.SH"]
     rows = fetch_m1("600519.SH", [day])
     if rows is None or not rows:
         log("验证: 腾讯拉取为空")
-        return
+        return False
     new = to_frame("600519.SH", rows)
     om = old.merge(new, on="trade_time", suffixes=("_old", "_new"))
     c_ok = (om["close_old"] - om["close_new"]).abs().le(1e-6).sum()
     v_ok = ((om["vol_old"] - om["vol_new"]).abs() / om["vol_old"].clip(lower=1)).le(1e-6).sum()
+    good = bool(c_ok == len(om) and len(om) == 241)
     log(f"验证 {day}(600519): 对齐 {len(om)} 根, close 一致 {c_ok}/{len(om)}, "
-        f"vol 一致 {v_ok}/{len(om)}" + (" ✓" if c_ok == len(om) and len(om) == 241 else " ⚠️"))
+        f"vol 一致 {v_ok}/{len(om)}" + (" ✓" if good else " ⚠️"))
+    return good
 
 
 def main() -> int:
@@ -233,8 +258,15 @@ def main() -> int:
     args = ap.parse_args()
 
     if args.验证:
-        verify(args.验证.replace("-", ""))
-        emit_json(args, True, {"verified": args.验证.replace("-", "")})
+        # 判据决定退出码（2026-10-02 审查 A6 修）：原先恒 return 0，
+        # 即使"本地无切片 / 腾讯空返回 / close 对不上"也是成功 ⇒ 验证形同虚设。
+        _day = args.验证.replace("-", "")
+        _good = verify(_day)
+        if not _good:
+            emit_json(args, False, {"verified": _day}, code="verify_failed",
+                      msg=f"验证未通过：{_day}（对齐根数不足 241 或 close 不一致）")
+            return 1
+        emit_json(args, True, {"verified": _day})
         return 0
 
     days = trade_days()

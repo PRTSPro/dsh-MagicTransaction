@@ -229,8 +229,9 @@ def write_year(rows):
         if out.exists():
             old = pd.read_parquet(out)
             old["trade_date"] = pd.to_datetime(old["trade_date"]).dt.date
+            # 🔴 `keep="last"`：新值覆盖旧值（2026-10-02 审查 A3，同另两处）
             df = pd.concat([old, df], ignore_index=True).drop_duplicates(
-                subset=["ts_code", "trade_date"])
+                subset=["ts_code", "trade_date"], keep="last")
         df.sort_values(["ts_code", "trade_date"]).to_parquet(
             str(out) + ".tmp", index=False, compression="snappy")
         os.replace(str(out) + ".tmp", out)

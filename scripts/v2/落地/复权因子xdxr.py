@@ -260,7 +260,13 @@ def mode_extend():
         s.headers.update({"User-Agent": "Mozilla/5.0"})
         for c, evs in ev_new.items():
             if c.endswith(".BJ"):
-                continue                # 腾讯不覆盖 BSE,前收取不到 → 常量携带并记警
+                # 🔴 **必须留痕**（2026-10-02 全项目审查 A2）：注释原先写"常量携带并记警"，
+                # 但该分支**没有任何 log** —— 北交所除权日的 factor 静默常量携带，
+                # 后复权价在该日出现假跳变（收益率错），而 ③ 步在 build-biz **之前**，
+                # 错因子直接进业务层。至少把标的打出来，别让它是无声的。
+                log(f"  ⚠️ {c} 北交所：腾讯不覆盖 BSE，除权日 factor 将常量携带"
+                    f"（该日后复权价有假跳变，收益率不可信）")
+                continue                # 腾讯不覆盖 BSE,前收取不到 → 常量携带
             pfx = "sh" if c.startswith(("6", "9")) else "sz"
             try:
                 r = s.get("https://proxy.finance.qq.com/ifzqgtimg/appstock/app/kline/kline",

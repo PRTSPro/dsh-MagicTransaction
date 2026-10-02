@@ -127,12 +127,40 @@ fn sec_fact() -> Section {
             };
         }
         if dir.join("data.parquet").exists() {
+            // 🔴 归档月也必须给出**可用的基准日**（2026-10-02 全项目审查 A5 修的真 bug）。
+            //
+            // 原先 `latest` 写成 `"{ym} (归档)"` —— 长度不是 10 ⇒ 调用侧
+            // `if fact.latest.len() == 10 && fact.st == St::Ok` 判否 ⇒ `basis_fact = None`
+            // ⇒ `cmp_status(None, ..)` **恒 Ok** ⇒ 下游（业务层 / 指标库 / 备份锚点）
+            // **全部假绿灯**：明明业务层落后整月，status 也报一切正常。
+            //
+            // 触发窗口 = **月末归档完成 → 次月首日切片落地**之间，正是最该盯的时段
+            // （归档当月已删日文件、新月份还没数据）。2026-10-01 实测月度归档 2589 天
+            // → 当时 status 的 `fact_1min` 正是 `2026-09 (归档)`。
+            //
+            // 归档月的**最后一天**是该月数据的下界（已全部归档），拿它当基准是安全的：
+            // 只会让"落后"更容易被报出来，不会掩盖。
+            let (y, m) = (
+                ym[..4].parse::<i32>().unwrap_or(1970),
+                ym[5..7].parse::<u32>().unwrap_or(1),
+            );
+            let last_day = match m {
+                1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+                4 | 6 | 9 | 11 => 30,
+                _ => {
+                    if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 {
+                        29
+                    } else {
+                        28
+                    }
+                }
+            };
             return Section {
                 name: "fact_1min",
                 st: St::Ok,
-                latest: format!("{ym} (归档)"),
-                note: format!("月 {ym} 已归档为 data.parquet"),
-                detail: json!({"month": ym, "archived": true}),
+                latest: format!("{ym}-{last_day:02}"),
+                note: format!("月 {ym} 已归档为 data.parquet（基准取该月最后一日）"),
+                detail: json!({"month": ym, "archived": true, "basis_from_archive": true}),
             };
         }
     }

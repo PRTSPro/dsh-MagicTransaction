@@ -163,8 +163,15 @@ def write_day(d, df):
     tmp = str(out) + ".tmp"
     if out.exists():
         old = pd.read_parquet(out)
+            # 🔴 `keep="last"`：**新拉的值必须覆盖旧值**（2026-10-02 全项目审查 A3）。
+            # 原先用缺省 `keep="first"` 且 `old` 在前 ⇒ 对**已存在的键**是静默 no-op：
+            # `--强制日` / `--回溯天数` / `--日期` 这些自称"强制重拉/重跑"的修复入口
+            # 实测**修不了任何错值**（pandas 3.0.6：同键 1.0 与 9.9 → 保留 1.0），
+            # 而操作者以为已经修好了 —— 错值永久驻留事实层。
+            # ⚠️ 与 `复权因子落地.py` 的"防止部分重拉覆盖全量"**语义不同**（那条按日整体
+            #    替换，是有意设计），不要一起改。
         df = pd.concat([old, df], ignore_index=True).drop_duplicates(
-            subset=["ts_code", "trade_time"])
+            subset=["ts_code", "trade_time"], keep="last")
     df.sort_values("trade_time").to_parquet(tmp, index=False, compression="snappy")
     os.replace(tmp, out)
     return len(df)
