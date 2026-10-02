@@ -43,7 +43,7 @@ sim_train —— A-data 交易模拟训练（Rust 侧；Python 版 apps/sim_trai
   sell     卖出         <qty> [--note T] [--name N]
   finish   结算         [--name N]
   replay   重放         [--name N]
-  report   对比报表     [--name N] [--out x.csv|x.md]
+  report   对比报表     [--name N]          (--out 导出未迁 Rust，见下注)
   curve    资金曲线     -c/--codes A,B -f/--freq day [-s D] [-e D] [--height N]
                        [--width N] [--stacked] [--style S] [--smooth N]
   rm       删除会话     [名字] [-y/--yes]
@@ -57,7 +57,10 @@ sim_train —— A-data 交易模拟训练（Rust 侧；Python 版 apps/sim_trai
 
 全局：--json（envelope schema=1 走 stdout）｜--no-color｜--if-rev <rev>（乐观锁）
 退出码：0 成功 / 1 业务拒绝 / 2 用法错误 / 3 内部错误
-注：ind（指标形态训练·交互答题）仍在 Python 侧 apps/sim_train，未迁 Rust。";
+注：ind（指标形态训练·交互答题）仍在 Python 侧 apps/sim_train，未迁 Rust；
+    report --out（.csv/.md 导出）同样未迁 —— 故 report 行已去掉该旗标，传入时按
+    bad_args 拒绝并提示走 Python 版（2026-10-01 全项目 review：此前 USAGE 宣传
+    `[--out x.csv|x.md]` 而实现恒 bad_args，文档与实现不符）。";
 
 struct Fail {
     code: &'static str,
