@@ -288,6 +288,20 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
                 _d = _d.copy()
                 _d["time"] = pd.to_datetime(_d["time"]) + pd.Timedelta(hours=15)
                 write_decisions(_d, bars, dec, t_ty=bars_time_type(bars_intraday))
+        if bars_intraday and not is_intraday_lake_spec(intraday_in):
+            # 显式 parquet 分钟快照路径的类型统一（2026-10-01 全项目 review 修复 #26）：
+            # 此前只有 lake 分支重写 decisions 的 time 类型，照注释/文档走手工快照的人
+            # 在「日线 DATE + 分钟 TIMESTAMP」这一标准组合下必然撞
+            # `bad_args: time 类型不一致 — decisions=DATE, intraday=TIMESTAMP`（fail fast
+            # 不静默，但文档承诺的"既有行为可用"并不成立）。现两条分支同口径处理：
+            # 类型 CAST 到 intraday 快照类型 + 补 15h 收盘确认位移（同上文 lake 分支的理由）。
+            import pandas as pd
+            from .managed import bars_time_type, write_decisions
+            _t = bars_time_type(bars_intraday)
+            _d = pd.read_parquet(dec).copy()
+            if "DATE" not in _t.upper():
+                _d["time"] = pd.to_datetime(_d["time"]) + pd.Timedelta(hours=15)
+            write_decisions(_d, bars, dec, t_ty=_t)
         if bars_intraday:                    # 双快照模式：成交 bar 查找走分钟快照
             size_extra = size_extra + ["--bars-intraday", bars_intraday]
         d = _run_exe(exe, bars, dec, fill_mode, defer_max, size_extra)
