@@ -81,7 +81,10 @@ strategy —— A-data 策略层（阶段 3：撮合引擎）
   --maker-rate R  maker 费率覆盖（缺省 0.0002）
   --slippage R    滑点覆盖（缺省 0.0005）
   --no-liquidation 关闭强平检查（对拍用：无约束场景不该被强平打断）
-  ⚠️ 加密路径暂不支持 --emit-state（列契约不同：size 为小数且有 direction）
+  --emit-state    加密**同样支持**（2026-10-02 第 8 轮起）：走单开的 `state_crypto`，
+                  列契约与 A 股**不同**（`size` 是 DOUBLE 且有 `direction`；A 股是
+                  `qty BIGINT` 且恒多头）—— 见 `.agents/skills/crypto-cli/references/`。
+                  ⚠️ 规模守卫：持仓行 > 200 万即 bad_args（1m × 多标的 × 长区间会爆量）。
 
 参数：
   --bars          bar 快照 parquet（必需列：ts_code,time,open,high,low,close,vol,amount；额外列放行。

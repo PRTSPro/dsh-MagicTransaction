@@ -103,7 +103,8 @@ $ST backtest --market crypto ... --no-funding             # ③ 关闭（只测�
 
 - bars 列契约与 A 股一致（`ts_code,time,open,high,low,close,vol,amount`）；加密无复权，不需要 `raw_*`
 - 尺寸：`frac` = 可用现金比例（**作保证金**，仓位 = 保证金×杠杆/价格）；`qty` = 直接数量（整数）
-- 年化 **365**；`--emit-state` 在加密路径**显式拒绝**（列契约不同，待单开）
+- 年化 **365**；`--emit-state` **已支持**（单开 `state_crypto`：`size` DOUBLE + `direction`，
+  与 A 股 `qty BIGINT`/恒多头不同；持仓行 > 200 万即 bad_args）
 
 ## 5. 质检与运维
 
