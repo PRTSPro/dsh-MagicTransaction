@@ -147,8 +147,12 @@ full（**与 light 等同** —— 在役 5 个 lake 已全部纳入 light 档�
    （2026-09-29；`md_tools mirror` 子命令本体暂留但不再是日更步骤）；
    lake 原生 MVCC：写入期间读者可并发查询，无需再绕写窗口；
    `ADATA_DB_MODE=legacy` 为形态开关：旧库已于 2026-09-29 删除，仅当从快照恢复出旧库时可用。
-2. **glob 禁用 `*.parquet`**：写盘临时文件可能被匹配（IO Error 或读到半成品）。
-   用 `?????????.parquet`，或 `*.parquet` + 过滤文件名含 `.tmp.` 的。
+2. **禁止用 `*.parquet` 直接 glob 事实层**：写盘临时文件是 `<name>.parquet.tmp`（`.tmp` 后缀），
+   `*.parquet` 虽不会撞上它，但**不要**改成历史的 `?????????.parquet`——事实层实际命名是
+   `parquet_v2\1min\<YYYY-MM>\<YYYY-MM-DD>.parquet`（stem 10 字符，月份文件名又不同），
+   9 个 `?` 一个都匹配不到（**静默漏数据**）。正解：**按月目录/日文件显式列表扫描**
+   （归档月用 `data.parquet`）；确需 glob 时用 `*.parquet` 并排除名字含 `.tmp` 的。
+   （2026-10-01 全项目 review 更正：旧文案写的 `?????????.parquet` 全仓零使用、且与命名脱节。）
 3. **禁止直接写事实层 `parquet_v2\` 目录**：写入必须走脚本（原子落盘 `.tmp` → `os.replace`）。
    自造写入绕过原子性，断电时会损坏数据。
 4. **文件级读写互斥只对 legacy 单体库成立；在役 5 个 lake 走 MVCC（2026-09-29 起）**：

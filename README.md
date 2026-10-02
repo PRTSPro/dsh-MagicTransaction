@@ -125,7 +125,10 @@ Rust 引擎源码改动后：`%PY% scripts\md_tools\build.py build --release`（
 
 ## 5. 已知坑（务必阅读）
 
-1. **glob 规则**：查 parquet 用 `?????????.parquet`；若用 `*.parquet` 必须过滤 `.tmp.` 半成品。
+1. **parquet 扫描规则**：事实层按 **月目录/日文件显式列表**扫描（归档月用 `data.parquet`）；
+   确需 glob 时用 `*.parquet` 并排除名字含 `.tmp` 的半成品。⚠️ 历史文案写的 `?????????.parquet`
+   （9 个 `?`）与实际命名脱节 —— 事实层是 `parquet_v2\1min\<YYYY-MM>\<YYYY-MM-DD>.parquet`，
+   照字面 glob 会**扫不到任何文件**（静默漏数据）；2026-10-01 全项目 review 更正。
 2. **写入互斥**：lake 注册项六条（在役 5 个 = biz/fin/idx/pools/ind；**`bt` 目录已于 2026-09-29 退役删除**，注册项暂留）
    MVCC 并发，读者可在写入期间查询；
    但**同一 catalog 是 SQLite WAL 单写者**——两个写入方勿并发。只有 `ADATA_DB_MODE=legacy`

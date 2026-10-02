@@ -43,7 +43,11 @@ ann_pdf/
 # ---- 工作区（任务过程脚本/交付物：本地留存，不入库；约定见 AGENTS.md）----
 工作区/
 
-# ---- .dsh/（本环境对 Agent 拒绝访问：WinError 5，连 Python 都读不了）----
+# ---- .dsh/（Harness 侧运行时目录；历史原因保留 ignore）----
+# 2026-10-01 更正：**目录可读写**（read 工具与 dir 均正常，33 文件与 .agents/skills MD5 全等）。
+# 原注释「本环境对 Agent 拒绝访问：WinError 5，连 Python 都读不了」与现状不符，且与
+# .dsh/README.md 的说法互相打架 —— 会让人以为不可读，从而放弃核对 Harness 侧镜像。
+# 契约：勿手改；镜像由 `python scripts\v2\质检\技能体检.py --sync` 从 .agents/skills 生成。
 .dsh/
 
 # ---- 编辑器/脚本备份（不入库）----
