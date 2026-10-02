@@ -156,11 +156,17 @@ def _emit_report(res: dict, *, strat, strategy_path: str, bars: str, out_dir, pl
         print(f"[warn] universe 指纹解析失败（不阻断回测）：{_pool_err}",
               file=sys.stderr)
     try:
+        # `market` 从**装配元数据**取（`materialize_bars_crypto` 会写 `"market": "crypto"`），
+        # 而不是当参数传 —— `_emit_report` 的签名里没有它，写 `market=market` 会抛
+        # NameError 并被下面的 `except Exception` **静默吞成 report_error**
+        # （2026-10-02 本会话实测踩到：报告没落盘、测试里"未找到 report.md"）。
+        _market = str((res.get("bars_source") or {}).get("market") or "ashare")
         run_dir = _reports.write_run_artifacts(
             res, strategy_path=strategy_path, strategy_name=strat.name, out_dir=str(out_dir),
             report_root=pl.get("report_root"), bars_path=bars,
             start=start, end=end, mode=str(pl.get("mode", "full")),
             params=strat.params, pool=pool_fp, pool_error=_pool_err,
+            market=_market,
             fill_mode=fill_mode,
             sell_fill=pl.get("sell_fill"), defer_max=str(pl.get("defer_max", 0)),
             index_code=pl.get("index_code", "000300.SH"),
@@ -170,6 +176,10 @@ def _emit_report(res: dict, *, strat, strategy_path: str, bars: str, out_dir, pl
         res["run_dir"] = run_dir
     except Exception as e:                       # noqa: BLE001 —— 产物失败不阻断回测结果
         res["report_error"] = f"{type(e).__name__}: {e}"
+        # ⚠️ 静默吞掉产物错误会让"报告没生成"变成无声事件（本会话就踩了）——
+        # 至少打到 stderr，别让人对着空目录猜。
+        print(f"[warn] 回测产物落盘失败（不阻断回测结果）：{res['report_error']}",
+              file=sys.stderr)
 
 
 def _decisions_digest(final) -> str:
@@ -533,6 +543,12 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         "bars_source": bars_src_meta,
         "perf": d["perf"],
         "stats": d["stats"],
+        # 🔴 两遍路径也要带 `crypto` 块（2026-10-02 全项目审查 SP-08/XD-04 修）：
+        # 单遍路径（L411）有 `"crypto": d.get("crypto")`，两遍路径原先**漏了**
+        # ⇒ 加密 manage run 的结果里看不到 `funding_mode` / `funding_paid` /
+        # `annual_days` 等口径标记，而报告与 `run.json` 都从这里取数
+        # ⇒ 加密报告只能按 A 股口径猜（曾无条件写「年化（244 日）」+ 挂沪深300基准）。
+        "crypto": d.get("crypto"),
         "trades_head": d["trades"][:5],
         "manage": {
             "events": mgr.events,

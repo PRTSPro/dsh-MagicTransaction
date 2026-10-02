@@ -300,7 +300,10 @@ else:
         try:
             res = run_backtest_pipeline({
                 "strategy": str(ex), "bars": "crypto:1h",
-                "out_dir": str(out), "report_root": None,
+                "out_dir": str(out),
+                # report_root 指到临时目录：缺省 None 会落到**真报告区** `报告\回测\`
+                # （测试不该往交付目录写东西）；且指到临时目录后下面的报告口径断言才拿得到文件
+                "report_root": str(TMP / "e2e_reports"),
                 "start": "20251001", "end": "20251231",
             })
         except BadArgs as e:
@@ -316,6 +319,28 @@ else:
             fp = Path(res.get("decisions", out / "decisions_final.parquet"))
             ok("decisions_final 产出", fp.exists(), str(fp))
             ok("有成交", res.get("stats", {}).get("trades", 0) > 0, res.get("stats"))
+
+            # 🔴 口径标记与报告口径（2026-10-02 审查 SP-08/XD-04 修，原先是两处静默错）：
+            # ① 两遍路径**必须**带 `crypto` 块（单遍路径有、两遍原先漏）——
+            #    否则下游拿不到 funding_mode / annual_days，只能按 A 股口径猜。
+            # ② 报告里的年化必须写 **365**（加密）而不是无条件的「244 日」。
+            cr = res.get("crypto")
+            ok("🔴 两遍路径带 crypto 块（口径标记）", isinstance(cr, dict) and bool(cr),
+               f"crypto={cr}")
+            ok("🔴 年化口径 = 365（加密，不是 A 股 244）",
+               (res.get("perf") or {}).get("annual_days") == 365.0,
+               (res.get("perf") or {}).get("annual_days"))
+            rep = Path(res.get("run_dir") or "") / "report.md"
+            ok("产物落盘无错（report_error 为空）", not res.get("report_error"),
+               res.get("report_error"))
+            if rep.exists():
+                txt = rep.read_text(encoding="utf-8")
+                ok("🔴 报告写「年化（365 日）」", "年化（365 日）" in txt,
+                   [ln for ln in txt.splitlines() if "年化" in ln][:2])
+                ok("🔴 报告不挂沪深300基准（加密不该有 A 股基准）",
+                   "000300" not in txt, [ln for ln in txt.splitlines() if "000300" in ln][:2])
+            else:
+                print(f"     （未找到 report.md，跳过报告口径断言：{rep}）")
             print(f"     manage={mg}")
             print(f"     stats={res.get('stats')}")
 

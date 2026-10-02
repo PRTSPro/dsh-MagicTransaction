@@ -205,6 +205,7 @@ def write_run_artifacts(
     start: str | None = None, end: str | None = None, mode: str = "full",
     params: dict | None = None, pool: dict | None = None,
     pool_error: str | None = None,
+    market: str = "ashare",
     fill_mode: str | None = None, sell_fill: str | None = None,
     defer_max: str | int | None = None,
     capital: float | None = None, converge: int | None = None,
@@ -266,10 +267,17 @@ def write_run_artifacts(
             f.write(f"{d},{v}\n")
     bc: list = []
     ic: list = []
+    # 🔴 **加密 run 不挂沪深300基准**（2026-10-02 全项目审查 SP-08/XD-04 修）：
+    # 原先无条件 `_index_curve(index_db, "000300.SH", …)` ⇒ 加密回测的报告里出现
+    # 「指数 000300.SH」曲线与 `index_000300.SH` 列 —— **A 股基准挂在 7×24 的加密策略上**，
+    # 两域时间轴（Asia/Shanghai 交易日 vs UTC 日）还对不齐，读图的人会得出错误结论。
+    # 加密的基准用**同池等权 buy&hold**（`_benchmark_curve`，对 BTC/ETH/SOL 等权持有是合理对照）。
+    _is_crypto = str(market) == "crypto"
     if bars_path and os.path.exists(bars_path):
         try:
             bc = _benchmark_curve(bars_path, run_start, run_end)
-            ic = _index_curve(index_db, index_code or "", run_start, run_end)
+            ic = [] if _is_crypto else _index_curve(index_db, index_code or "",
+                                                    run_start, run_end)
             with open(run_dir / "benchmark_curve.csv", "w", encoding="utf-8", newline="") as f:
                 # 表头真行必须有:此前表头只在 # 注释行里,read_csv(comment='#') 会把
                 # 首个数据行当表头,静默错位一行(2026-09-26 审查 P0-7)
@@ -326,6 +334,10 @@ def write_run_artifacts(
     stats = result.get("stats") or {}
     mg = result.get("manage") or {}
     pct = lambda v: f"{v * 100:+.2f}%" if isinstance(v, (int, float)) else "—"  # noqa: E731
+    # 年化日数：**引擎自报优先**（唯一权威），取不到按市场推 —— A 股 244 / 加密 365
+    _annual_days = perf.get("annual_days") or (365 if _is_crypto else 244)
+    if isinstance(_annual_days, float) and _annual_days.is_integer():
+        _annual_days = int(_annual_days)
     lines = [
         f"# 回测报告：{strategy_name}", "",
         f"> 生成时间: {run_meta['created_at']}　区间: {run_start} ~ {run_end}　模式: {mode}",
@@ -335,7 +347,11 @@ def write_run_artifacts(
         f"资金: {capital}　收敛: converge={converge}", "",
         "## 绩效摘要", "", "| 指标 | 数值 |", "|:--|--:|",
         f"| 总收益 | {pct(perf.get('total_return'))} |",
-        f"| 年化（244 日） | {pct(perf.get('annualized'))} |",
+        # 🔴 年化口径**随市场变**（2026-10-02 全项目审查 SP-08/XD-04 修）：
+        # 原先无条件写「年化（244 日）」，而加密域是 **365**（`perf::metrics_with_days`）
+        # ⇒ 加密报告的口径标注是**错的**，读者会按 A 股口径理解夏普/年化。
+        # 优先用引擎自报的 `perf.annual_days`（它是唯一权威），取不到再按市场推。
+        f"| 年化（{_annual_days} 日） | {pct(perf.get('annualized'))} |",
         f"| 最大回撤 | {pct(-(perf.get('max_drawdown') or 0))} |",
         f"| 夏普 | {perf.get('sharpe')} |",
         f"| 成交 / 拒单 | {stats.get('trades')} / {stats.get('rejects')} |",
