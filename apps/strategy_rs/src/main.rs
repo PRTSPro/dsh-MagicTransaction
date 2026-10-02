@@ -254,6 +254,10 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
                     .map_err(|_| format!("bad_args: --max-positions 非整数: {v}"))?;
             }
             "--trial" => a.trial = true,
+            "--emit-state" => a.emit_state = take(&mut i, "--emit-state")?,
+            "--xdxr" => a.xdxr = take(&mut i, "--xdxr")?,
+            "--no-xdxr" => a.xdxr = String::new(),
+            "--json" => a.json = true,
             other if other.starts_with('-') => {
                 return Err(format!("bad_args: 未知参数 {other}"));
             }
