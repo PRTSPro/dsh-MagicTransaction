@@ -511,6 +511,13 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
     // 初值 0 只用于 `cur_date` 为空的首根（那时不会 push）。
     let mut prev_cash = 0.0_f64;
     let mut prev_eq = 0.0_f64;
+    // 与 prev_cash/prev_eq 并列：日级快照的 `margin_used`/`unrealized` 也要**回填**
+    // （不能当场现算 —— 那时新一天的首根 bar 已跑完，见日切处的注释）
+    let mut prev_margin = 0.0_f64;
+    let mut prev_unrealized = 0.0_f64;
+    // 持仓快照的时刻游标：`(time, date)`，只在**时刻推进**时落一次行
+    let mut snap_t = String::new();
+    let mut snap_date = String::new();
     let mut marks: BTreeMap<String, f64> = BTreeMap::new();
     let mut funding_done: std::collections::HashSet<(String, String, u32)> =
         std::collections::HashSet::new();
@@ -568,6 +575,32 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
             continue;
         };
         let Some(bar) = bars.get(*bi) else { continue };
+        let date = date_of(bar);
+
+        // 状态收集：**每个时刻只落一次**持仓行（2026-10-02 全项目审查修的真 bug）。
+        //
+        // 🔴 原先放在循环**末尾**逐 bar 落 → 同一时刻 N 个标的各落一次
+        //    ⇒ `positions.parquet` 膨胀 N 倍（实测 3 标的：77,892 行 /
+        //    25,964 唯一 `(symbol,time)` = **3.0×**），且后落的行带着**别的标的更新过的
+        //    `marks`** → 同一 `(symbol,time)` 的 `mark_price` 互相矛盾（实测 **16,244 组**
+        //    不一致）；而 `managed_crypto.ctx.pos()` 取 `iloc[0]`，恰好拿到**上一根 bar 的
+        //    收盘价**（稳定排序下陈旧行必在首位）⇒ 止损判据错，且随标的名排序漂移。
+        //
+        // 改法：时刻推进时才落（此刻上一时刻的**全部** bar 都已处理完、`marks` 全刷新），
+        // 循环结束后再 flush 最后一个时刻。
+        if cfg.emit_state.is_some() && t.as_str() != snap_t.as_str() {
+            if !snap_t.is_empty() {
+                pos_snaps.extend(crate::state_crypto::snap_from_positions(
+                    &pf.positions,
+                    &snap_t,
+                    &snap_date,
+                    &marks,
+                ));
+            }
+            snap_t = t.clone();
+            snap_date = date.to_string();
+        }
+
         let price_close = bar.close;
         marks.insert(code.clone(), price_close);
         blocked.clear(); // 新的一根 bar：解除上一根的强平封锁
@@ -706,29 +739,24 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
         //
         //    修法：每根 bar 处理完先记下 (cash, equity) —— 此刻 `marks` 用的正是**本根**收盘价，
         //    即"当天最后一根 bar 的市值"；日切时回填的是**前一天**的那份。
-        let date = date_of(bar);
         let eq_now = pf.equity(&marks);
-        // 状态收集：**逐 bar** 记持仓行（manage 的事件时间轴需要 bar 级粒度；
-        // A 股 `build_positions` 同为逐 bar）。仅在 emit_state 时做。
-        if cfg.emit_state.is_some() {
-            pos_snaps.extend(crate::state_crypto::snap_from_positions(
-                &pf.positions,
-                t,
-                date,
-                &marks,
-            ));
-        }
         if !cur_date.is_empty() && date != cur_date {
             equity.push((cur_date.clone(), prev_cash, prev_eq));
             if cfg.emit_state.is_some() {
                 // 日级权益用**回填的那一天**的值（与 equity 同一口径 —— 别又踩一次
-                // "用次日 marks 给旧日期记账" 的坑）
+                // "用次日 marks 给旧日期记账" 的坑）。
+                //
+                // 🔴 `margin_used`/`unrealized` 也必须回填 `prev_*`（2026-10-02 审查修的
+                //    真 bug）：原先这两个字段是**当场现算**，而此刻 ①②③ 已跑完新一天的首根
+                //    bar、`marks` 也已刷成新 bar 的收盘 ⇒ 同一行里 cash/equity 是当日末、
+                //    保证金占用与浮盈却是**次日首根**（实测最大残差 **657,483**，本金 1e6）。
+                //    紧邻的上一版注释自称「用回填的那一天的值」，实现却与承诺相反。
                 day_snaps.push(crate::state_crypto::DaySnap {
                     date: cur_date.clone(),
                     cash: prev_cash,
                     equity: prev_eq,
-                    margin_used: pf.positions.values().map(|p| p.margin).sum(),
-                    unrealized: pf.unrealized(&marks),
+                    margin_used: prev_margin,
+                    unrealized: prev_unrealized,
                 });
             }
         }
@@ -737,6 +765,18 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
         }
         prev_cash = pf.cash;
         prev_eq = eq_now;
+        // 与 prev_cash/prev_eq 并列维护，供下一次日切回填（见上面的说明）
+        prev_margin = pf.positions.values().map(|p| p.margin).sum();
+        prev_unrealized = pf.unrealized(&marks);
+    }
+    // flush 最后一个时刻的持仓快照（循环内只在**时刻推进**时落，末时刻没有"下一个"）
+    if cfg.emit_state.is_some() && !snap_t.is_empty() {
+        pos_snaps.extend(crate::state_crypto::snap_from_positions(
+            &pf.positions,
+            &snap_t,
+            &snap_date,
+            &marks,
+        ));
     }
     if !cur_date.is_empty() {
         equity.push((cur_date.clone(), prev_cash, prev_eq));
@@ -745,8 +785,10 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
                 date: cur_date.clone(),
                 cash: prev_cash,
                 equity: prev_eq,
-                margin_used: pf.positions.values().map(|p| p.margin).sum(),
-                unrealized: pf.unrealized(&marks),
+                // 收尾这条走的是"最后一根 bar 之后"的状态，`prev_*` 恰好就是它
+                // （与循环内日切同口径：都是"那一天最后一根 bar 处理完"的值）
+                margin_used: prev_margin,
+                unrealized: prev_unrealized,
             });
         }
     }
@@ -1148,6 +1190,77 @@ mod tests {
             "next_open 应成交在次根开盘 200，实得 {}",
             s2.trades[0].price
         );
+    }
+
+    /// 🔴 状态三件套的两条**不变量**（2026-10-02 全项目审查修的真 bug）。
+    ///
+    /// ① `positions` 的 `(time, symbol)` **必须唯一**：原先逐 bar 对**全部**持仓落行，
+    ///    3 标的就膨胀 3.0×（实测 77,892 行 / 25,964 唯一），且后落的行带着别的标的
+    ///    更新过的 `marks` → 同一 `(symbol,time)` 的 `mark_price` 互相矛盾
+    ///    （实测 16,244 组），而 `ctx.pos()` 取 `iloc[0]` 恰好拿到**陈旧价**。
+    /// ② `equity` 每行满足 `equity == cash + margin_used + unrealized`：原先
+    ///    `margin_used`/`unrealized` 是**当场现算**（新一天首根 bar 已跑完）
+    ///    ⇒ 实测最大残差 657,483、399/731 行破恒等式。
+    ///
+    /// 本用例用**多标的**（单标的测不出重复）覆盖这两条。
+    #[test]
+    fn emit_state_invariants_hold_with_multiple_symbols() {
+        let bars = [
+            "'AAAUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'AAAUSDT','2026-10-02 00:00:00',110.0,110.0,110.0,110.0,0,0",
+            "'BBBUSDT','2026-10-01 00:00:00',50.0,50.0,50.0,50.0,0,0",
+            "'BBBUSDT','2026-10-02 00:00:00',55.0,55.0,55.0,55.0,0,0",
+        ];
+        let dec = [
+            "'AAAUSDT','2026-09-30 00:00:00','buy'",
+            "'BBBUSDT','2026-09-30 00:00:00','buy'",
+        ];
+        let (b, d) = fixture(&bars, &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let dir = std::env::temp_dir().join(format!(
+            "adata_crypto_inv_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut c = cfg();
+        c.max_positions = 0;
+        c.taker_rate = 0.0;
+        c.maker_rate = 0.0;
+        c.emit_state = Some(dir.to_string_lossy().replace('\\', "/"));
+        let s = run(&store, &c).expect("run");
+        assert!(s.state.is_some(), "应落三件套");
+
+        let con = Connection::open_in_memory().unwrap();
+        let scalar = |sql: &str| -> f64 {
+            let mut st = con.prepare(sql).unwrap();
+            let mut rows = st.query([]).unwrap();
+            rows.next().unwrap().unwrap().get::<_, f64>(0).unwrap()
+        };
+        let pdir = dir.to_string_lossy().replace('\\', "/");
+
+        // ① (time, symbol) 唯一
+        let dup = scalar(&format!(
+            "SELECT count(*) FROM (SELECT time, symbol, count(*) c \
+             FROM read_parquet('{pdir}/positions.parquet') GROUP BY 1,2 HAVING c > 1)"
+        ));
+        assert_eq!(dup, 0.0, "positions 出现重复的 (time, symbol)");
+        // 且同一 (symbol,time) 的 mark_price 只有一个值
+        let conflict = scalar(&format!(
+            "SELECT count(*) FROM (SELECT time, symbol, count(DISTINCT mark_price) d \
+             FROM read_parquet('{pdir}/positions.parquet') GROUP BY 1,2 HAVING d > 1)"
+        ));
+        assert_eq!(conflict, 0.0, "同一 (time, symbol) 的 mark_price 互相矛盾");
+
+        // ② equity 逐行恒等式
+        let broken = scalar(&format!(
+            "SELECT count(*) FROM read_parquet('{pdir}/equity.parquet') \
+             WHERE abs(cash + margin_used + unrealized - equity) > 1e-6"
+        ));
+        assert_eq!(broken, 0.0, "equity 表有行不满足恒等式");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

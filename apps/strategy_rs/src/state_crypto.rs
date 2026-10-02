@@ -92,6 +92,24 @@ pub fn emit(
     days: &[DaySnap],
     dir: &str,
 ) -> Result<CryptoStateInfo, String> {
+    // 🔴 **唯一性断言**（2026-10-02 全项目审查加的纵深防御）：
+    // `positions` 契约是「持有期逐 bar 一行」，即 `(time, symbol)` 必须唯一。
+    // 一旦出现重复（引擎曾逐 bar 对**全部**持仓落行 → 3 标的膨胀 3.0×），
+    // 同一 `(symbol,time)` 的 `mark_price` 会互相矛盾，而下游
+    // `managed_crypto.ctx.pos()` 取 `iloc[0]` 恰好拿到**陈旧值** ⇒ 止损判据静默错。
+    // 宁可在落盘前 fail-closed，也不要写出一张"看着对、其实自相矛盾"的表。
+    let mut seen: std::collections::HashSet<(&str, &str)> =
+        std::collections::HashSet::with_capacity(positions.len());
+    for p in positions {
+        if !seen.insert((p.time.as_str(), p.symbol.as_str())) {
+            return Err(format!(
+                "error: positions 快照出现重复的 (time, symbol)=({}, {}) —— \
+                 同一时刻每个标的只应有一行；重复会让下游 ctx.pos() 取到陈旧价",
+                p.time, p.symbol
+            ));
+        }
+    }
+
     std::fs::create_dir_all(dir).map_err(|e| format!("error: 创建状态目录失败 {dir}: {e}"))?;
     let con = Connection::open_in_memory().map_err(|e| format!("error: 状态库失败: {e}"))?;
 
