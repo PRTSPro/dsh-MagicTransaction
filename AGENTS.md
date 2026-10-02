@@ -65,9 +65,16 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4311 交易日，202
 > ① **时间一律 UTC naive**，日频 date = **UTC 日**，与 A 股 `Asia/Shanghai` 交易日**正交**；
 > ② 资金费率是 **per-8h 小数**，**年化 = rate × 3 × 365**（不是 ×252、也不是 ×365）；
 > ③ 持仓量/多空比/主动买卖量**交易所只保留最近 30 天** —— 更早区间要不到，**不算缺口**。
-> 口径层 = `crates\sim_core\src\crypto.rs`（与 A 股 `rules.rs` **并列且互斥**，
-> 由显式 market 开关择一启用）；数值锚点来自参考实现 `D:\Vibe trading\Vibe-Trading`，
-> 并由 `scripts\v2\质检\加密口径对拍.py` 生成金标做**跨语言逐例对拍**（476 例）。
+> 口径层 = `crates\sim_core\src\crypto.rs`（纯规则）；数值锚点来自参考实现
+> `D:\Vibe trading\Vibe-Trading`，并由 `scripts\v2\质检\加密口径对拍.py` 生成金标做
+> **跨语言逐例对拍**（476 例）。
+> **回测引擎（2026-10-02 第 2 轮）**：`strategy backtest --market crypto` →
+> `apps\strategy_rs\src\engine_crypto.rs`（**与 A 股 `engine.rs` 并列，后者一行未改**）
+> + 账本 `sim_core::pf_crypto::PfCrypto`。决策用**目标方向协议**：
+> `buy` = 目标持多（空仓开多 / 持空平空）、`sell` = 目标持空（空仓开空 / 持多平多）——
+> ⚠️ **与 A 股的 `sell`（减多头）语义不同**。每根 bar 次序：资金费 → 强平 → 撮合 → 成交后复查强平。
+> 绩效年化 **365**（`perf::metrics_with_days`；`metrics` 仍是 244 且逐位不变）。
+> `--emit-state` 在加密路径**显式拒绝**（列契约不同，待单开）。
 > **回测冻结 K 线库 `ducklake_bt\` 已于 2026-09-29 退役删除**（2026-09-27 新增 → 2026-09-29 迁 lake
 > 完成并逐表对拍 PASS：8 表 / `day_qfq` 1,467 万行 · `min5_qfq` 5.35 亿行、2016~2026 **前复权**
 > 5/15/30/60min + 日线 2009 起、锚定 2026-09-24，**曾 22.16 GB**；与旧 `backtest_kline.duckdb` 一并

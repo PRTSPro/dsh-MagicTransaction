@@ -296,6 +296,9 @@ pub fn liquidation_price_exact(entry: f64, direction: i32, leverage: f64, maint_
 ///   （`test_market_hooks_liquidation.py`：1x 多头 90% 回撤不清算）。
 /// - **1x 空单不豁免**：空头亏损无上界，价格翻倍即归零，必须强平
 ///   （同文件 #1291 回归：1x 空头 100→200 清算且成交价 = 200）。
+///
+/// 维持保证金率走 [`maintenance_rate`] 的简化档位表。要按**交易所档位 artifact**
+/// 判（含累计扣减）请用 [`check_liquidation_with`]。
 pub fn check_liquidation(
     size: f64,
     entry: f64,
@@ -303,14 +306,41 @@ pub fn check_liquidation(
     leverage: f64,
     mark_price: f64,
 ) -> bool {
+    let notional = size * mark_price;
+    check_liquidation_with(
+        size,
+        entry,
+        direction,
+        leverage,
+        mark_price,
+        if notional > 0.0 {
+            maintenance_rate(notional)
+        } else {
+            0.0
+        },
+    )
+}
+
+/// 同 [`check_liquidation`]，但维持保证金率**由调用方给定**。
+///
+/// 存在理由：账本轨的档位是 `notional×rate − cumulative`（见 [`maintenance_margin_tiered`]），
+/// 折算成"等效率"后才是比例。把这一步留给调用方，公式本体只此一份 ——
+/// 避免"账本轨自己再写一遍判据"（两份判据迟早分叉）。
+pub fn check_liquidation_with(
+    size: f64,
+    entry: f64,
+    direction: i32,
+    leverage: f64,
+    mark_price: f64,
+    maint_rate: f64,
+) -> bool {
     if size <= 0.0 || leverage <= 1.0 && direction > 0 {
         return false; // 无持仓，或 1x 多单豁免
     }
     let m = margin(size, entry, leverage);
     let unrealized = direction as f64 * size * (mark_price - entry);
     let notional = size * mark_price;
-    let mm = notional * maintenance_rate(notional);
-    m + unrealized <= mm
+    m + unrealized <= notional * maint_rate
 }
 
 // ---------------------------------------------------------------- 年化 / 复权无关

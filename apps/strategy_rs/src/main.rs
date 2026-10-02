@@ -10,6 +10,7 @@
 mod ca;
 mod emit;
 mod engine;
+mod engine_crypto;
 mod input;
 mod pool;
 mod state;
@@ -21,6 +22,29 @@ use sim_core::fmt::group_fixed;
 
 use crate::engine::{Cfg, FillMode};
 use crate::input::Store;
+
+/// 市场域开关（**必须显式指定，禁止根据数据源/代码形态推断**）。
+///
+/// 参考实现曾因"按数据源名推断市场"把**纯 A 股篮子**路由到加密引擎
+/// （不收印花税、无 T+1、无涨跌停、无整手，还每 8 小时收一次永续资金费），
+/// 回测照样成功、指标自洽但**全错**。故此处默认 `AShare` 且两条路径完全独立。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Market {
+    AShare,
+    Crypto,
+}
+
+impl Market {
+    fn parse(s: &str) -> Result<Market, String> {
+        match s {
+            "a_share" | "ashare" | "a" => Ok(Market::AShare),
+            "crypto" => Ok(Market::Crypto),
+            other => Err(format!(
+                "bad_args: --market 须为 a_share|crypto，得到 {other:?}"
+            )),
+        }
+    }
+}
 
 const USAGE: &str = "\
 strategy —— A-data 策略层（阶段 3：撮合引擎）
@@ -113,6 +137,14 @@ struct BacktestArgs {
     emit_state: String,
     /// 除权除息事件表（目录或单文件；空串 = 关闭会计层）
     xdxr: String,
+    /// 市场域（默认 A 股；`crypto` 走 `engine_crypto`，两条路径完全独立）
+    market: Market,
+    /// 加密：默认杠杆（决策无覆盖时）
+    leverage: f64,
+    /// 加密：固定资金费率（per-8h 小数）
+    funding_rate: f64,
+    /// 加密：关闭资金费
+    no_funding: bool,
 }
 
 fn cmd_backtest(args: &[String]) -> ExitCode {
@@ -180,6 +212,11 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
         emit_state: String::new(),
         // 默认吃标准事件表；表不存在时引擎静默降级为"无事件"（旧回测行为不变）
         xdxr: crate::ca::DEFAULT_DIR.to_string(),
+        // 默认 A 股 —— **默认值不变 = A 股路径逐位回归**（加密必须显式 --market crypto）
+        market: Market::AShare,
+        leverage: 1.0,
+        funding_rate: 0.0001,
+        no_funding: false,
     };
     let mut i = 0usize;
     let take = |i: &mut usize, name: &str| -> Result<String, String> {
@@ -265,6 +302,29 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
             "--emit-state" => a.emit_state = take(&mut i, "--emit-state")?,
             "--xdxr" => a.xdxr = take(&mut i, "--xdxr")?,
             "--no-xdxr" => a.xdxr = String::new(),
+            "--market" => {
+                let v = take(&mut i, "--market")?;
+                a.market = Market::parse(&v)?;
+            }
+            "--leverage" => {
+                let v = take(&mut i, "--leverage")?;
+                a.leverage = v
+                    .parse()
+                    .map_err(|_| format!("bad_args: --leverage 须为数字: {v}"))?;
+                if !(a.leverage.is_finite() && a.leverage > 0.0) {
+                    return Err(format!(
+                        "bad_args: --leverage 须为正的有限数，得到 {}",
+                        a.leverage
+                    ));
+                }
+            }
+            "--funding-rate" => {
+                let v = take(&mut i, "--funding-rate")?;
+                a.funding_rate = v
+                    .parse()
+                    .map_err(|_| format!("bad_args: --funding-rate 须为数字: {v}"))?;
+            }
+            "--no-funding" => a.no_funding = true,
             "--json" => a.json = true,
             other if other.starts_with('-') => {
                 return Err(format!("bad_args: 未知参数 {other}"));
@@ -289,6 +349,11 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
 }
 
 fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
+    // 市场域分派：加密走独立引擎（`engine_crypto`），A 股走原路径。
+    // **两条路径零共享代码**（除数据结构与 Store 读取）—— 见 `Market` 的注释。
+    if a.market == Market::Crypto {
+        return run_backtest_crypto(a);
+    }
     let intraday_path = if a.bars_intraday.is_empty() {
         None
     } else {
@@ -423,7 +488,302 @@ fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
     }))
 }
 
+/// 加密回测：走 `engine_crypto`，产出**与 A 股同形**的 envelope
+/// （`config`/`perf`/`stats`/`trades`/`rejects`/`equity`），外加一个 `crypto` 块。
+///
+/// 刻意保持同形的原因：下游（`pipeline.py` 的产物封装、`reports.py` 的复现三枚 sha）
+/// 只需读同一批字段名；差异体现在**取值口径**（年化 365、`qty` 为小数、
+/// `config.market="crypto"`）与额外的 `crypto` 块，而不是换一套 schema。
+fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
+    if !a.bars_intraday.is_empty() {
+        return Err(
+            "bad_args: crypto 路径不支持 --bars-intraday（加密只有一层快照；\
+             分钟粒度请直接物化 bars 为该频率）"
+                .into(),
+        );
+    }
+    if !a.emit_state.is_empty() {
+        return Err(
+            "bad_args: crypto 路径暂不支持 --emit-state（列契约不同：size 为小数且有 direction）"
+                .into(),
+        );
+    }
+    let store = Store::open_ex(&a.bars, &a.decisions, None)?;
+    let cfg = engine_crypto::CryptoCfg {
+        capital: a.capital,
+        size_fraction: a.size_fraction,
+        fill_mode: a.fill_mode,
+        max_positions: a.max_positions,
+        leverage: a.leverage,
+        taker_rate: sim_core::crypto::TAKER_RATE,
+        maker_rate: sim_core::crypto::MAKER_RATE,
+        slippage: sim_core::crypto::SLIPPAGE,
+        funding_rate: a.funding_rate,
+        funding_enabled: !a.no_funding,
+        liquidation_enabled: true,
+        emit_state: None,
+    };
+    let s = engine_crypto::run(&store, &cfg)?;
+
+    // ⚠️ 年化天数 **365**（加密 7×24）；A 股是 244 —— 用错会让夏普差 22%
+    let eq_vals: Vec<f64> = s.equity.iter().map(|(_, _, v)| *v).collect();
+    let m = sim_core::perf::metrics_with_days(
+        &eq_vals,
+        a.capital,
+        f64::from(engine_crypto::bars_per_year()),
+    );
+
+    let (mut wins, mut losses, mut closes) = (0.0, 0.0, 0.0);
+    for t in &s.trades {
+        if let Some(p) = t.pnl {
+            closes += 1.0;
+            if p > 0.0 {
+                wins += 1.0;
+            } else {
+                losses += 1.0;
+            }
+        }
+    }
+
+    let trades_json: Vec<serde_json::Value> = s
+        .trades
+        .iter()
+        .map(|t| {
+            json!({
+                "decision_time": t.decision_time, "symbol": t.symbol, "time": t.time,
+                "date": t.date, "action": t.action, "side": t.side,
+                // ⚠️ size 是**小数**（A 股的 qty 是整数）—— 消费侧别按整数解析
+                "size": sim_core::fmt::round_n(t.size, 6),
+                "price": sim_core::fmt::round_n(t.price, 6),
+                "fee": sim_core::fmt::round_n(t.fee, 6),
+                "pnl": t.pnl.map(|v| sim_core::fmt::round_n(v, 4)),
+                "note": t.note,
+            })
+        })
+        .collect();
+    let rejects_json: Vec<serde_json::Value> = s
+        .rejects
+        .iter()
+        .map(|r| {
+            json!({"decision_time": r.decision_time, "symbol": r.symbol,
+                   "side": r.side, "reason": r.reason})
+        })
+        .collect();
+    let equity_json: Vec<serde_json::Value> = s
+        .equity
+        .iter()
+        .map(|(d, _, v)| json!([d, sim_core::fmt::round_n(*v, 4)]))
+        .collect();
+
+    let final_eq = eq_vals.last().copied().unwrap_or(a.capital);
+    Ok(json!({
+        "config": {"market": "crypto", "capital": a.capital,
+                   "size_fraction": a.size_fraction, "leverage": a.leverage,
+                   "max_positions": a.max_positions,
+                   "funding_rate": a.funding_rate, "funding_enabled": !a.no_funding},
+        "perf": {
+            "total_return": sim_core::fmt::round_n(m.total_return, 6),
+            "annualized": sim_core::fmt::round_n(m.annualized, 6),
+            "max_drawdown": sim_core::fmt::round_n(m.max_drawdown, 6),
+            "sharpe": sim_core::fmt::round_n(m.sharpe, 4),
+            "annual_days": m.annual_days, "obs": m.obs,
+        },
+        "stats": {
+            "decisions": (s.trades.len() + s.rejects.len()) as u64,
+            "trades": s.trades.len() as u64,
+            "rejects": s.rejects.len() as u64,
+            "closes": closes as u64, "wins": wins as u64, "losses": losses as u64,
+            "win_rate": if closes > 0.0 { wins / closes } else { 0.0 },
+            "total_fees": sim_core::fmt::round_n(s.fees_total, 4),
+            "cash_final": sim_core::fmt::round_n(s.cash_final, 2),
+            "equity_final": sim_core::fmt::round_n(final_eq, 2),
+            "equity_points": s.equity.len() as u64,
+            "codes": store.codes().len() as u64,
+        },
+        "crypto": {
+            "funding_paid": sim_core::fmt::round_n(s.funding_paid, 4),
+            "realized_pnl": sim_core::fmt::round_n(s.realized_pnl, 4),
+            "liquidations": s.liquidations as u64,
+            "funding_rate_8h": a.funding_rate,
+            "funding_annualized": sim_core::fmt::round_n(
+                sim_core::crypto::annualize_funding(a.funding_rate), 6),
+            "open_positions": s.marks.iter().filter(|(k, _)| {
+                // 只报"末态仍有仓"的标的数（marks 是所有见过的标的，不等于持仓）
+                s.trades.iter().any(|t| &t.symbol == *k && t.action != "close" && t.action != "liquidation")
+            }).count() as u64,
+        },
+        "state": serde_json::Value::Null,
+        "trades": trades_json,
+        "rejects": rejects_json,
+        "equity": equity_json,
+    }))
+}
+
+/// 加密人读视图（硬性约定三：显示宽度对齐、数值右对齐、千分位、状态标记）
+fn human_view_crypto(data: &serde_json::Value, top: usize) -> String {
+    let g = |o: &serde_json::Value, k: &str| -> f64 {
+        o.get(k).and_then(serde_json::Value::as_f64).unwrap_or(0.0)
+    };
+    let perf = data.get("perf").cloned().unwrap_or(json!({}));
+    let stats = data.get("stats").cloned().unwrap_or(json!({}));
+    let cr = data.get("crypto").cloned().unwrap_or(json!({}));
+    let cfg = data.get("config").cloned().unwrap_or(json!({}));
+    let pct = |v: f64| format!("{:+.2}%", v * 100.0);
+    let mut out = String::new();
+    out.push_str("═══ 加密回测 · 绩效 ═══\n");
+    out.push_str(&format!(
+        "  总收益 {}   年化(365) {}   最大回撤 {}   夏普 {:.3}\n",
+        pct(g(&perf, "total_return")),
+        pct(g(&perf, "annualized")),
+        pct(-g(&perf, "max_drawdown")),
+        g(&perf, "sharpe"),
+    ));
+    out.push_str(&format!(
+        "  期末权益 {}（起始 {}）  权益点 {}  收益观测 {}\n",
+        group_fixed(g(&stats, "equity_final"), 2),
+        group_fixed(g(&cfg, "capital"), 2),
+        stats.get("equity_points").unwrap_or(&json!(0)),
+        perf.get("obs").unwrap_or(&json!(0)),
+    ));
+    out.push_str(&format!(
+        "  决策 {} = 成交 {} + 拒单 {}   平仓 {}（胜 {} 负 {}，胜率 {:.1}%）\n",
+        stats.get("decisions").unwrap_or(&json!(0)),
+        stats.get("trades").unwrap_or(&json!(0)),
+        stats.get("rejects").unwrap_or(&json!(0)),
+        stats.get("closes").unwrap_or(&json!(0)),
+        stats.get("wins").unwrap_or(&json!(0)),
+        stats.get("losses").unwrap_or(&json!(0)),
+        g(&stats, "win_rate") * 100.0,
+    ));
+    out.push_str(&format!(
+        "  手续费 {}   资金费 {}（年化 {}）   强平 {} 次   杠杆 {}x\n",
+        group_fixed(g(&stats, "total_fees"), 4),
+        group_fixed(g(&cr, "funding_paid"), 4),
+        pct(g(&cr, "funding_annualized")),
+        cr.get("liquidations").unwrap_or(&json!(0)),
+        g(&cfg, "leverage"),
+    ));
+
+    let empty: Vec<serde_json::Value> = Vec::new();
+    let trades = data
+        .get("trades")
+        .and_then(serde_json::Value::as_array)
+        .unwrap_or(&empty);
+    if !trades.is_empty() {
+        out.push_str(&format!("  ── 成交明细（前 {top} 笔）──\n"));
+        out.push_str(&format!(
+            "  {}{}{}{}{}{}\n",
+            fmt::pad_r("时刻", 21),
+            fmt::pad_r("标的", 11),
+            fmt::pad_r("动作", 10),
+            fmt::pad_l("数量", 14),
+            fmt::pad_l("价格", 14),
+            fmt::pad_l("盈亏", 14),
+        ));
+        for t in trades.iter().take(top) {
+            let pnl = t.get("pnl").and_then(serde_json::Value::as_f64);
+            out.push_str(&format!(
+                "  {}{}{}{}{}{}\n",
+                fmt::pad_r(t.get("time").and_then(|v| v.as_str()).unwrap_or(""), 21),
+                fmt::pad_r(t.get("symbol").and_then(|v| v.as_str()).unwrap_or(""), 11),
+                fmt::pad_r(t.get("action").and_then(|v| v.as_str()).unwrap_or(""), 10),
+                fmt::pad_l(&fmt::num(t.get("size"), 6), 14),
+                fmt::pad_l(&fmt::num(t.get("price"), 6), 14),
+                fmt::pad_l(
+                    &pnl.map(|v| group_fixed(v, 2)).unwrap_or_else(|| "-".into()),
+                    14
+                ),
+            ));
+        }
+    }
+    let rejects = data
+        .get("rejects")
+        .and_then(serde_json::Value::as_array)
+        .unwrap_or(&empty);
+    if !rejects.is_empty() {
+        out.push_str(&format!("  ── 拒单（前 {top} 条）──\n"));
+        for r in rejects.iter().take(top) {
+            out.push_str(&format!(
+                "  {}{}{}\n",
+                fmt::pad_r(
+                    r.get("decision_time")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(""),
+                    21
+                ),
+                fmt::pad_r(r.get("symbol").and_then(|v| v.as_str()).unwrap_or(""), 11),
+                r.get("reason").and_then(|v| v.as_str()).unwrap_or(""),
+            ));
+        }
+    }
+    out
+}
+
+/// 人读表格的小工具（显示宽度对齐；与 `apps/sim_train_rs/src/render.rs` 同规则，
+/// 此处只取本视图用得到的三个 —— 不引跨 binary 依赖）
+mod fmt {
+    pub fn is_wide(c: char) -> bool {
+        let cp = c as u32;
+        matches!(cp,
+            0x1100..=0x115F | 0x2E80..=0x303E | 0x3041..=0x33FF | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF | 0xA000..=0xA4CF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19 | 0xFE30..=0xFE6F | 0xFF00..=0xFF60 | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1F64F | 0x20000..=0x3FFFD)
+    }
+    pub fn disp_width(s: &str) -> usize {
+        s.chars().map(|c| if is_wide(c) { 2 } else { 1 }).sum()
+    }
+    pub fn pad_r(s: &str, w: usize) -> String {
+        let d = disp_width(s);
+        if d >= w {
+            s.to_string()
+        } else {
+            format!("{s}{}", " ".repeat(w - d))
+        }
+    }
+    pub fn pad_l(s: &str, w: usize) -> String {
+        let d = disp_width(s);
+        if d >= w {
+            s.to_string()
+        } else {
+            format!("{}{s}", " ".repeat(w - d))
+        }
+    }
+    /// JSON 数值 → 定点串（缺列显式写 `-`，不写 0 —— 0 是"真的是 0"）
+    pub fn num(v: Option<&serde_json::Value>, decimals: usize) -> String {
+        match v.and_then(serde_json::Value::as_f64) {
+            Some(x) => format!("{x:.decimals$}"),
+            None => "-".to_string(),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn pad_uses_display_width_not_char_count() {
+            assert_eq!(disp_width("标的"), 4);
+            assert_eq!(disp_width("时刻"), 4);
+            for (s, w) in [("时刻", 21), ("标的", 11), ("动作", 10)] {
+                assert_eq!(disp_width(&pad_r(s, w)), w, "pad_r({s:?},{w})");
+            }
+            assert_eq!(pad_l("1.5", 6), "   1.5");
+        }
+    }
+}
+
 fn human_view(data: &serde_json::Value, top: usize) -> String {
+    // 加密域走独立人读视图（绩效表头/字段语义都不同：年化 365、无除权除息、
+    // 有资金费与强平计数）。用同一个 value 的两个 `market` 分支而不是两套 envelope。
+    if data
+        .get("config")
+        .and_then(|c| c.get("market"))
+        .and_then(serde_json::Value::as_str)
+        == Some("crypto")
+    {
+        return human_view_crypto(data, top);
+    }
     let g = |o: &serde_json::Value, k: &str| -> f64 {
         o.get(k).and_then(serde_json::Value::as_f64).unwrap_or(0.0)
     };

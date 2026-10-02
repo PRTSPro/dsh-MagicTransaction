@@ -15,5 +15,6 @@
 pub mod crypto;
 pub mod fmt;
 pub mod perf;
+pub mod pf_crypto;
 pub mod portfolio;
 pub mod rules;

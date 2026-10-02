@@ -59,9 +59,22 @@ pub struct Metrics {
 }
 
 /// 由日级权益序列（升序，含首点）与初始资金计算绩效指标。
+///
+/// 年化因子固定 [`ANNUAL_DAYS`]（A 股口径）。**加密（365 天）请用
+/// [`metrics_with_days`]** —— 两者不可混用：同一份权益曲线按 244 与 365 年化，
+/// 夏普能差 22%，而"差 22% 的夏普"在两份报告里都长得像正常值。
 pub fn metrics(equity: &[f64], initial: f64) -> Metrics {
+    metrics_with_days(equity, initial, ANNUAL_DAYS)
+}
+
+/// 同 [`metrics`]，但年化天数由调用方给定（加密传 365）。
+///
+/// 独立成函数而非给 `metrics` 加参数：`metrics` 的既有调用方（sim_train_rs、
+/// 策略层 A 股路径）一个都不用改 —— 加参数会让所有调用点被迫改一遍，
+/// 而它们本来就没有"换年化口径"这个需求。
+pub fn metrics_with_days(equity: &[f64], initial: f64, annual_days: f64) -> Metrics {
     let mut m = Metrics {
-        annual_days: ANNUAL_DAYS,
+        annual_days,
         ..Default::default()
     };
     if equity.len() < 2 || initial <= 0.0 {
@@ -91,4 +104,35 @@ pub fn metrics(equity: &[f64], initial: f64) -> Metrics {
         0.0
     };
     m
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metrics_delegates_to_244_days_unchanged() {
+        // 回归护栏：`metrics` 抽成委托后，A 股口径必须**逐位不变**
+        let eq = [100.0, 101.0, 99.5, 103.0, 102.0];
+        let a = metrics(&eq, 100.0);
+        let b = metrics_with_days(&eq, 100.0, ANNUAL_DAYS);
+        assert_eq!(a.annual_days, 244.0);
+        assert_eq!(a.annualized, b.annualized);
+        assert_eq!(a.sharpe, b.sharpe);
+        assert_eq!(a.max_drawdown, b.max_drawdown);
+        assert_eq!(a.total_return, b.total_return);
+    }
+
+    #[test]
+    fn crypto_365_days_scales_sharpe_by_sqrt_ratio() {
+        let eq = [100.0, 101.0, 99.5, 103.0, 102.0];
+        let a = metrics_with_days(&eq, 100.0, 244.0);
+        let c = metrics_with_days(&eq, 100.0, 365.0);
+        let ratio = c.sharpe / a.sharpe;
+        assert!(
+            (ratio - (365f64 / 244.0).sqrt()).abs() < 1e-12,
+            "夏普应按 √(365/244) 缩放，实际比值 {ratio}"
+        );
+        assert!((c.annualized / a.annualized - 365.0 / 244.0).abs() < 1e-12);
+    }
 }

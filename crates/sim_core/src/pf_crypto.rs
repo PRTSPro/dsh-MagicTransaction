@@ -1,0 +1,675 @@
+//! 加密永续**保证金账本**（2026-10-02 新增，加密支持 阶段 3b）。
+//!
+//! 与 A 股账本 [`crate::portfolio::Pf`] **并列且互斥**：两者不共享状态、不互相调用，
+//! 由调用方按**显式 market 开关**择一启用。这样 A 股路径的行为不受本模块任何改动影响
+//! （破坏性为零 = 结构保证，不靠自觉）。
+//!
+//! ## 与 `Pf` 的账本语义差异（不是"参数不同"，是模型不同）
+//!
+//! | 维度 | `Pf`（A 股） | `PfCrypto`（本模块） |
+//! |:--|:--|:--|
+//! | 仓位量 | `i64` 整手（100 股） | `f64` 小数（6 位） |
+//! | 方向 | 只能做多 | **多空双向** |
+//! | 批次 | T+1 批次账本 + FIFO | 单笔持仓（entry_price + size + direction） |
+//! | 保证金 | 无（全额现金） | `size×price/leverage` 锁定，现金池分离 |
+//! | 费用 | 佣金 max(万2.5,¥5)+印花税+过户费 | maker/taker，无印花税、无最低佣金 |
+//! | 资金费 | 无 | 每 8h 结算（`crypto::funding_fee`） |
+//! | 强平 | 无 | `crypto::check_liquidation` + 维持保证金档位 |
+//!
+//! ## 记账模型（与参考实现 `_account_state` 对齐）
+//!
+//! ```text
+//!   cash           = 可用现金（自由部分，不含已锁保证金）
+//!   开仓：cash -= margin + fee          margin = size×price/leverage
+//!   平仓：cash += margin + pnl - fee
+//!   资金费：cash -= payment             payment 正数 = 多头付
+//!   权益 = cash + Σ(margin_i + unrealized_i)
+//! ```
+//!
+//! 参考实现的 `wallet_balance = capital + locked_margin` 与本模块的
+//! `cash + Σmargin` 是同一个量（它的 `capital` 就是这里的 `cash`）。
+//!
+//! ## 口径来源
+//!
+//! 全部纯规则（费率、资金费、强平、档位）取自 [`crate::crypto`]，本模块只负责
+//! **状态转移与记账**，不重算任何公式 —— 这样"口径改一处、账本自动跟着改"。
+
+use std::collections::BTreeMap;
+
+use serde_json::{Value, json};
+
+use crate::crypto::{self, MaintenanceTier};
+use crate::fmt::{group_fixed, round_n};
+
+/// 「严格正且有限」判据。
+///
+/// 刻意不写成 `!(x > 0.0)`：那样 NaN 会**静默通过**（`NaN > 0.0` 为 false，
+/// 于是 `!(NaN > 0.0)` 为 true），带着 NaN 一路算进权益曲线。本模块一律 **fail-closed**：
+/// NaN / ±∞ / 非正数全部判不合格，由调用方给出可读错误。
+#[inline]
+fn is_positive_finite(x: f64) -> bool {
+    x.is_finite() && x > 0.0
+}
+
+/// 一笔加密持仓（单向；反手 = 先平后开，不出现双向同时持有）
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pos {
+    /// 持仓量（恒 > 0；方向由 `direction` 表达）
+    pub size: f64,
+    /// +1 多 / -1 空
+    pub direction: i32,
+    pub entry_price: f64,
+    pub leverage: f64,
+    /// 开仓时刻（ISO 串，仅用于"资金费只对开仓后发生的结算收取"的判定）
+    pub entry_time: String,
+    /// 已锁保证金（逐仓时即该仓的独立保证金）
+    pub margin: f64,
+}
+
+/// 加密保证金账本
+#[derive(Debug, Clone)]
+pub struct PfCrypto {
+    /// 可用现金（自由部分）
+    pub cash: f64,
+    pub positions: BTreeMap<String, Pos>,
+    pub trades: Vec<Value>,
+    /// 累计手续费（开+平+强平）
+    pub total_fees: f64,
+    /// 累计已实现盈亏（不含资金费）
+    pub realized_pnl: f64,
+    /// 累计资金费支出（正数 = 净支出）
+    pub funding_paid: f64,
+    pub taker_rate: f64,
+    pub maker_rate: f64,
+    pub slippage: f64,
+    /// 默认杠杆（策略可逐笔覆盖）
+    pub leverage: f64,
+    /// 强平手续费率
+    pub liquidation_fee_rate: f64,
+    /// 账本轨档位表（`Some` 时用交易所档位，`None` 用 [`crypto::maintenance_rate`] 简化表）
+    pub tiers: Option<Vec<MaintenanceTier>>,
+    /// 强平事件流水（每次平仓一条）
+    pub liquidations: Vec<Value>,
+}
+
+impl Default for PfCrypto {
+    fn default() -> Self {
+        Self::new(1_000_000.0)
+    }
+}
+
+impl PfCrypto {
+    pub fn new(capital: f64) -> Self {
+        PfCrypto {
+            cash: capital,
+            positions: BTreeMap::new(),
+            trades: Vec::new(),
+            total_fees: 0.0,
+            realized_pnl: 0.0,
+            funding_paid: 0.0,
+            taker_rate: crypto::TAKER_RATE,
+            maker_rate: crypto::MAKER_RATE,
+            slippage: crypto::SLIPPAGE,
+            leverage: 1.0,
+            liquidation_fee_rate: crypto::LIQUIDATION_FEE_RATE,
+            tiers: None,
+            liquidations: Vec::new(),
+        }
+    }
+
+    /// 该仓的维持保证金率（账本轨优先，否则简化档位表）
+    fn maint_rate(&self, notional: f64) -> Result<f64, String> {
+        match &self.tiers {
+            Some(t) => {
+                // 账本轨：maint = notional×rate − cumulative，反推等效费率以复用同一判据
+                let mm = crypto::maintenance_margin_tiered(notional, t)?;
+                Ok(if notional > 0.0 { mm / notional } else { 0.0 })
+            }
+            None => Ok(crypto::maintenance_rate(notional)),
+        }
+    }
+
+    /// 强平判定（用 `adverse_price` = 多单 low / 空单 high，见 [`crypto::liquidation_mark`]）
+    pub fn check_liquidation(&self, code: &str, adverse_price: f64) -> Result<bool, String> {
+        let Some(p) = self.positions.get(code) else {
+            return Ok(false);
+        };
+        if !is_positive_finite(p.size) {
+            return Ok(false);
+        }
+        // 1x 多单豁免由 crypto::check_liquidation 内部处理；此处先按**实际档位率**判定
+        let notional = p.size * adverse_price;
+        let mmr = self.maint_rate(notional)?;
+        Ok(crypto::check_liquidation_with(
+            p.size,
+            p.entry_price,
+            p.direction,
+            p.leverage,
+            adverse_price,
+            mmr,
+        ))
+    }
+
+    /// 权益 = 现金 + Σ(保证金 + 未实现盈亏)。
+    ///
+    /// `marks`：code → 估值价。**缺失的标的按开仓价估值**（未实现盈亏 0）——
+    /// 与 A 股 `Pf::equity` 的 "marks.get(code, 0)" 不同：那里 0 是"停牌无价"的占位，
+    /// 这里用开仓价更保守（既不虚增也不虚减），且不会让权益突然塌成现金。
+    pub fn equity(&self, marks: &BTreeMap<String, f64>) -> f64 {
+        let mut v = self.cash;
+        for (code, p) in &self.positions {
+            let mark = marks.get(code).copied().unwrap_or(p.entry_price);
+            let unrealized = p.direction as f64 * p.size * (mark - p.entry_price);
+            v += p.margin + unrealized;
+        }
+        v
+    }
+
+    /// 未实现盈亏合计（面板/报告用）
+    pub fn unrealized(&self, marks: &BTreeMap<String, f64>) -> f64 {
+        self.positions
+            .iter()
+            .map(|(code, p)| {
+                let mark = marks.get(code).copied().unwrap_or(p.entry_price);
+                p.direction as f64 * p.size * (mark - p.entry_price)
+            })
+            .sum()
+    }
+
+    /// 开仓（或同向加仓 = 加权合并 entry_price）。
+    ///
+    /// 反手（持多开空）**不允许**：必须显式先 `close` 再 `open` —— 否则一笔调用里
+    /// 混了两种方向的会计，费用与保证金都会被算错（宁可报错也不要静默做错）。
+    pub fn open(
+        &mut self,
+        code: &str,
+        direction: i32,
+        price: f64,
+        size: f64,
+        time: &str,
+        leverage: Option<f64>,
+    ) -> Result<Value, String> {
+        if direction != 1 && direction != -1 {
+            return Err(format!(
+                "ValueError: direction 只能是 +1/-1，实际 {direction}"
+            ));
+        }
+        let size = crypto::round_size(size);
+        if !is_positive_finite(size) {
+            return Err(format!("ValueError: 数量须为正（取整到 6 位后为 {size}）"));
+        }
+        let lev = leverage.unwrap_or(self.leverage);
+        if !is_positive_finite(lev) {
+            return Err(format!("ValueError: 杠杆须为正，实际 {lev}"));
+        }
+        let eff = crypto::apply_slippage(price, direction, self.slippage);
+        let notional = size * eff;
+        let margin = crypto::margin(size, eff, lev);
+        let fee = crypto::commission(size, eff, true, self.taker_rate, self.maker_rate);
+        let need = margin + fee;
+        if need > self.cash + 1e-9 {
+            return Err(format!(
+                "ValueError: 保证金不足：需 {}（保证金 {} + 手续费 {}），可用现金 {}",
+                group_fixed(need, 2),
+                group_fixed(margin, 2),
+                group_fixed(fee, 2),
+                group_fixed(self.cash, 2)
+            ));
+        }
+        let action = match self.positions.get_mut(code) {
+            Some(p) if p.direction == direction => {
+                // 同向加仓：按名义额加权合并 entry_price（保证金与费用另外累加）
+                let total = p.size + size;
+                p.entry_price = (p.entry_price * p.size + eff * size) / total;
+                p.size = total;
+                p.margin += margin;
+                // 加仓可取更高杠杆 → 杠杆由 margin 反推（保持 margin = size×price/lev 自洽）
+                p.leverage = if p.margin > 0.0 {
+                    p.size * p.entry_price / p.margin
+                } else {
+                    lev
+                };
+                "increase"
+            }
+            Some(_) => {
+                return Err(format!(
+                    "ValueError: {code} 已有反向持仓 —— 加密账本不做自动反手，请先显式平仓"
+                ));
+            }
+            None => {
+                self.positions.insert(
+                    code.to_string(),
+                    Pos {
+                        size,
+                        direction,
+                        entry_price: eff,
+                        leverage: lev,
+                        entry_time: time.to_string(),
+                        margin,
+                    },
+                );
+                "open"
+            }
+        };
+        self.cash -= need;
+        self.total_fees += fee;
+        let tr = json!({
+            "time": time, "symbol": code, "action": action,
+            "side": if direction > 0 { "buy" } else { "sell" },
+            "size": round_n(size, 6),
+            "price": round_n(eff, 6),
+            "notional": round_n(notional, 2),
+            "margin": round_n(margin, 2),
+            "leverage": round_n(lev, 4),
+            "fee": round_n(fee, 4),
+            "direction": direction,
+        });
+        self.trades.push(tr.clone());
+        Ok(tr)
+    }
+
+    /// 平仓（`size=None` 或 ≥ 持仓量 = 全平）。
+    ///
+    /// 平仓按 **maker** 费率（挂单成交的简化假设）；严格模式的数据侧若要一律 taker，
+    /// 调用方把 `maker_rate = taker_rate` 传进来即可，不在本函数里再分叉。
+    pub fn close(
+        &mut self,
+        code: &str,
+        price: f64,
+        size: Option<f64>,
+        time: &str,
+    ) -> Result<Value, String> {
+        let Some(p) = self.positions.get(code).cloned() else {
+            return Err(format!("ValueError: {code} 无持仓，无法平仓"));
+        };
+        let want = size.map(crypto::round_size).unwrap_or(p.size);
+        if !is_positive_finite(want) {
+            return Err(format!("ValueError: 平仓量须为正，实际 {want}"));
+        }
+        let qty = want.min(p.size);
+        let ratio = qty / p.size;
+        let eff = crypto::apply_slippage(price, -p.direction, self.slippage);
+        let gross = qty * eff;
+        let fee = crypto::commission(qty, eff, false, self.taker_rate, self.maker_rate);
+        // 实现盈亏（保证金口径）：(出场 − 入场) × 方向 × 量
+        let pnl = p.direction as f64 * qty * (eff - p.entry_price);
+        let released = p.margin * ratio;
+        self.cash += released + pnl - fee;
+        self.total_fees += fee;
+        self.realized_pnl += pnl;
+
+        let full = ratio >= 1.0 - 1e-12;
+        if full {
+            self.positions.remove(code);
+        } else if let Some(q) = self.positions.get_mut(code) {
+            q.size -= qty;
+            q.margin -= released;
+        }
+        let tr = json!({
+            "time": time, "symbol": code, "action": if full { "close" } else { "reduce" },
+            "side": if p.direction > 0 { "sell" } else { "buy" },
+            "size": round_n(qty, 6),
+            "price": round_n(eff, 6),
+            "gross": round_n(gross, 2),
+            "fee": round_n(fee, 4),
+            "pnl": round_n(pnl, 4),
+            "released_margin": round_n(released, 2),
+            "direction": p.direction,
+        });
+        self.trades.push(tr.clone());
+        Ok(tr)
+    }
+
+    /// 结算资金费：`cash -= Σ payment`（正数 = 多头付）。
+    ///
+    /// `settlements` 由调用方用 [`crypto::funding_settlements`] 算好（它需要 bar 跨度
+    /// 与槽位去重集，那属于引擎的时序知识，不该塞进账本）。
+    /// 返回本次净支出（正 = 账户现金减少）。
+    pub fn apply_funding(
+        &mut self,
+        code: &str,
+        mark_price: f64,
+        rate: f64,
+        settlements: u32,
+    ) -> f64 {
+        if settlements == 0 {
+            return 0.0;
+        }
+        let Some(p) = self.positions.get_mut(code) else {
+            return 0.0;
+        };
+        let payment = crypto::funding_fee(p.size, mark_price, rate, p.direction, settlements);
+        // payment > 0（多头付）→ 现金减少；payment < 0（多头收）→ 现金增加
+        self.cash -= payment;
+        // 逐仓：保证金同步吸收（与参考实现 `_isolated_margins[symbol] -= payment` 一致）
+        p.margin -= payment;
+        self.funding_paid += payment;
+        payment
+    }
+
+    /// 强制平仓：以 `adverse_price`（不利极值）成交，**判定价 = 成交价**。
+    ///
+    /// 返回 `None` 表示该标的无持仓（调用方不该走到这里）；否则返回平仓流水。
+    pub fn liquidate(
+        &mut self,
+        code: &str,
+        adverse_price: f64,
+        time: &str,
+    ) -> Option<Result<Value, String>> {
+        let p = self.positions.get(code)?.clone();
+        let fee = p.size * adverse_price * self.liquidation_fee_rate;
+        match self.close(code, adverse_price, None, time) {
+            Ok(_) => {
+                if fee > 0.0 {
+                    self.cash -= fee;
+                    self.total_fees += fee;
+                }
+                // ⚠️ 补记字段必须落在**账本里那一条**上：`close()` push 进去的是 clone，
+                // 改它的返回值不会回到 `self.trades`（首版就踩了这个 —— 单测当场判红：
+                // `trades.last()["liquidation"]` 读不到 true）。
+                let stamped = {
+                    let last = self.trades.last_mut().and_then(|v| v.as_object_mut())?;
+                    last.insert("liquidation".into(), json!(true));
+                    if fee > 0.0 {
+                        last.insert("liquidation_fee".into(), json!(round_n(fee, 4)));
+                    }
+                    Value::Object(last.clone())
+                };
+                self.liquidations.push(json!({
+                    "time": time, "symbol": code, "action": "liquidation",
+                    "direction": p.direction, "size": round_n(p.size, 6),
+                    "price": round_n(adverse_price, 6),
+                    "entry_price": round_n(p.entry_price, 6),
+                    "leverage": round_n(p.leverage, 4),
+                    "liquidation_fee": round_n(fee, 4),
+                }));
+                Some(Ok(stamped))
+            }
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    /// 仓位快照（对齐 `Pf::snapshot` 的角色：状态三件套输出用）
+    pub fn snapshot(&self) -> Value {
+        let mut positions = serde_json::Map::new();
+        for (code, p) in &self.positions {
+            positions.insert(
+                code.clone(),
+                json!({
+                    "size": round_n(p.size, 6),
+                    "direction": p.direction,
+                    "entry_price": round_n(p.entry_price, 6),
+                    "leverage": round_n(p.leverage, 4),
+                    "margin": round_n(p.margin, 2),
+                    "entry_time": p.entry_time,
+                }),
+            );
+        }
+        json!({
+            "cash": round_n(self.cash, 2),
+            "total_fees": round_n(self.total_fees, 4),
+            "realized_pnl": round_n(self.realized_pnl, 4),
+            "funding_paid": round_n(self.funding_paid, 4),
+            "positions": Value::Object(positions),
+            "trades": self.trades,
+            "liquidations": self.liquidations,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn marks(pairs: &[(&str, f64)]) -> BTreeMap<String, f64> {
+        pairs.iter().map(|(k, v)| ((*k).to_string(), *v)).collect()
+    }
+
+    #[test]
+    fn open_locks_margin_and_charges_taker() {
+        let mut pf = PfCrypto::new(100_000.0);
+        // 1×60000 @ 10x：保证金 6000、taker 费 30（滑点默认 0.0005 → 成交价 60030）
+        pf.slippage = 0.0; // 先关掉滑点，把费用口径单独钉死
+        pf.open("BTCUSDT", 1, 60_000.0, 1.0, "t0", Some(10.0))
+            .unwrap();
+        assert!((pf.positions["BTCUSDT"].margin - 6_000.0).abs() < 1e-9);
+        assert!((pf.total_fees - 30.0).abs() < 1e-9, "taker 0.0005×60000=30");
+        assert!((pf.cash - (100_000.0 - 6_000.0 - 30.0)).abs() < 1e-9);
+        assert!((pf.equity(&marks(&[("BTCUSDT", 60_000.0)])) - (pf.cash + 6_000.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn slippage_moves_against_direction_for_both_sides() {
+        let mut pf = PfCrypto::new(1_000_000.0);
+        pf.slippage = 0.001;
+        pf.open("BTCUSDT", 1, 60_000.0, 1.0, "t0", Some(10.0))
+            .unwrap();
+        assert!(
+            (pf.positions["BTCUSDT"].entry_price - 60_060.0).abs() < 1e-9,
+            "买入抬价"
+        );
+        pf.open("ETHUSDT", -1, 3_000.0, 1.0, "t0", Some(10.0))
+            .unwrap();
+        assert!(
+            (pf.positions["ETHUSDT"].entry_price - 2_997.0).abs() < 1e-9,
+            "卖出压价"
+        );
+    }
+
+    #[test]
+    fn short_profits_when_price_falls() {
+        let mut pf = PfCrypto::new(100_000.0);
+        pf.slippage = 0.0;
+        pf.open("BTCUSDT", -1, 60_000.0, 1.0, "t0", Some(10.0))
+            .unwrap();
+        let before = pf.cash;
+        pf.close("BTCUSDT", 54_000.0, None, "t1").unwrap();
+        // 空头 +6000 盈亏，保证金 6000 释放，maker 费 54000×0.0002=10.8
+        assert!(
+            (pf.realized_pnl - 6_000.0).abs() < 1e-9,
+            "空头跌 10% 赚 6000"
+        );
+        assert!((pf.cash - (before + 6_000.0 + 6_000.0 - 10.8)).abs() < 1e-6);
+        assert!(pf.positions.is_empty());
+    }
+
+    #[test]
+    fn equity_is_continuous_across_price_moves() {
+        // 权益在"有仓"与"平仓后"两条路径上必须一致（否则权益曲线会出现凭空台阶）
+        let mut pf = PfCrypto::new(100_000.0);
+        pf.slippage = 0.0;
+        pf.open("BTCUSDT", 1, 60_000.0, 1.0, "t0", Some(10.0))
+            .unwrap();
+        let marked = pf.equity(&marks(&[("BTCUSDT", 66_000.0)]));
+        pf.close("BTCUSDT", 66_000.0, None, "t1").unwrap();
+        let closed = pf.equity(&marks(&[]));
+        // 差异只应来自平仓手续费（mark 口径无费、平仓有 maker 费）
+        let fee = 66_000.0 * crypto::MAKER_RATE;
+        assert!(
+            (marked - closed - fee).abs() < 1e-6,
+            "marked={marked} closed={closed} fee={fee}"
+        );
+    }
+
+    #[test]
+    fn funding_charges_longs_and_pays_shorts() {
+        let mut pf = PfCrypto::new(100_000.0);
+        pf.slippage = 0.0;
+        pf.open("BTCUSDT", 1, 60_000.0, 1.0, "t0", Some(1.0))
+            .unwrap();
+        let paid = pf.apply_funding("BTCUSDT", 60_000.0, 0.0001, 1);
+        assert!((paid - 6.0).abs() < 1e-9, "多头付 1×60000×0.0001=6");
+        assert!((pf.funding_paid - 6.0).abs() < 1e-9);
+
+        let mut pf2 = PfCrypto::new(100_000.0);
+        pf2.slippage = 0.0;
+        pf2.open("BTCUSDT", -1, 60_000.0, 1.0, "t0", Some(1.0))
+            .unwrap();
+        let paid2 = pf2.apply_funding("BTCUSDT", 60_000.0, 0.0001, 1);
+        assert!((paid2 + 6.0).abs() < 1e-9, "空头收 6（现金流为负支出）");
+        // settlements=0 → 不动账
+        assert_eq!(pf.apply_funding("BTCUSDT", 60_000.0, 0.0001, 0), 0.0);
+    }
+
+    #[test]
+    fn liquidation_triggers_at_adverse_extreme_and_fills_there() {
+        let mut pf = PfCrypto::new(100_000.0);
+        pf.slippage = 0.0;
+        pf.open("BTCUSDT", 1, 60_000.0, 1.0, "t0", Some(10.0))
+            .unwrap();
+        assert!(
+            !pf.check_liquidation("BTCUSDT", 55_000.0).unwrap(),
+            "55000 尚未触发"
+        );
+        assert!(
+            pf.check_liquidation("BTCUSDT", 54_000.0).unwrap(),
+            "54000 已触发"
+        );
+        // 以不利极值成交（判定价 = 成交价）
+        pf.liquidate("BTCUSDT", 54_000.0, "t1").unwrap().unwrap();
+        assert!(pf.positions.is_empty());
+        assert_eq!(pf.liquidations.len(), 1);
+        assert_eq!(pf.trades.last().unwrap()["liquidation"], json!(true));
+    }
+
+    #[test]
+    fn one_x_long_is_exempt_but_one_x_short_is_not() {
+        let mut pf = PfCrypto::new(100_000.0);
+        pf.slippage = 0.0;
+        pf.open("BTCUSDT", 1, 100.0, 1.0, "t0", Some(1.0)).unwrap();
+        assert!(
+            !pf.check_liquidation("BTCUSDT", 10.0).unwrap(),
+            "1x 多单跌 90% 仍豁免"
+        );
+        let mut pf2 = PfCrypto::new(100_000.0);
+        pf2.slippage = 0.0;
+        pf2.open("BTCUSDT", -1, 100.0, 1.0, "t0", Some(1.0))
+            .unwrap();
+        assert!(
+            pf2.check_liquidation("BTCUSDT", 200.0).unwrap(),
+            "1x 空单翻倍必强平"
+        );
+    }
+
+    #[test]
+    fn account_tier_table_is_used_when_supplied() {
+        // 账本轨：notional ≤ 50000 用 0.4%；跨档后靠累计扣减把等效费率压低
+        let mut pf = PfCrypto::new(1_000_000.0);
+        pf.slippage = 0.0;
+        pf.tiers = Some(vec![
+            MaintenanceTier {
+                notional_cap: 50_000.0,
+                maintenance_rate: 0.004,
+                cumulative_maintenance_amount: 0.0,
+            },
+            MaintenanceTier {
+                notional_cap: 1_000_000.0,
+                maintenance_rate: 0.005,
+                cumulative_maintenance_amount: 50.0,
+            },
+        ]);
+        // 60_000 名义额 → 落在第二档：0.005×60000−50 = 250 → 等效率 250/60000
+        let r = pf.maint_rate(60_000.0).unwrap();
+        assert!((r - 250.0 / 60_000.0).abs() < 1e-12, "等效率 {r}");
+        // 简化轨（tiers=None）用固定档位表
+        pf.tiers = None;
+        assert!((pf.maint_rate(60_000.0).unwrap() - 0.004).abs() < 1e-12);
+    }
+
+    #[test]
+    fn tiered_fail_closed_on_over_cap_notional() {
+        let mut pf = PfCrypto::new(1e12);
+        pf.slippage = 0.0;
+        pf.tiers = Some(vec![MaintenanceTier {
+            notional_cap: 1_000.0,
+            maintenance_rate: 0.004,
+            cumulative_maintenance_amount: 0.0,
+        }]);
+        pf.open("BTCUSDT", 1, 60_000.0, 1.0, "t0", Some(1.0))
+            .unwrap();
+        // 名义额 60000 超出唯一档位上限 1000 → 必须报错，而不是拿末档率算出一个假强平价
+        assert!(pf.check_liquidation("BTCUSDT", 60_000.0).is_err());
+    }
+
+    #[test]
+    fn reverse_position_requires_explicit_close() {
+        let mut pf = PfCrypto::new(100_000.0);
+        pf.slippage = 0.0;
+        pf.open("BTCUSDT", 1, 60_000.0, 1.0, "t0", Some(10.0))
+            .unwrap();
+        let e = pf
+            .open("BTCUSDT", -1, 60_000.0, 1.0, "t1", Some(10.0))
+            .unwrap_err();
+        assert!(e.contains("反向持仓"), "应拒绝自动反手：{e}");
+    }
+
+    #[test]
+    fn same_direction_adds_weighted_entry_price() {
+        let mut pf = PfCrypto::new(1_000_000.0);
+        pf.slippage = 0.0;
+        pf.open("BTCUSDT", 1, 60_000.0, 1.0, "t0", Some(10.0))
+            .unwrap();
+        pf.open("BTCUSDT", 1, 66_000.0, 1.0, "t1", Some(10.0))
+            .unwrap();
+        let p = &pf.positions["BTCUSDT"];
+        assert!((p.size - 2.0).abs() < 1e-12);
+        assert!(
+            (p.entry_price - 63_000.0).abs() < 1e-9,
+            "加权均价 {}",
+            p.entry_price
+        );
+        assert!((p.margin - 12_600.0).abs() < 1e-6, "6000+6600");
+    }
+
+    #[test]
+    fn partial_close_releases_proportional_margin() {
+        let mut pf = PfCrypto::new(100_000.0);
+        pf.slippage = 0.0;
+        pf.open("BTCUSDT", 1, 60_000.0, 2.0, "t0", Some(10.0))
+            .unwrap();
+        assert!((pf.positions["BTCUSDT"].margin - 12_000.0).abs() < 1e-9);
+        pf.close("BTCUSDT", 60_000.0, Some(0.5), "t1").unwrap();
+        let p = &pf.positions["BTCUSDT"];
+        assert!((p.size - 1.5).abs() < 1e-12);
+        assert!(
+            (p.margin - 9_000.0).abs() < 1e-9,
+            "释放 1/4 保证金 → 剩 9000，实际 {}",
+            p.margin
+        );
+    }
+
+    #[test]
+    fn insufficient_margin_is_rejected_before_any_state_change() {
+        let mut pf = PfCrypto::new(1_000.0);
+        pf.slippage = 0.0;
+        let e = pf
+            .open("BTCUSDT", 1, 60_000.0, 1.0, "t0", Some(1.0))
+            .unwrap_err();
+        assert!(e.contains("保证金不足"), "{e}");
+        assert!(pf.positions.is_empty(), "失败不得留下半开仓位");
+        assert_eq!(pf.cash, 1_000.0, "失败不得动现金");
+        assert_eq!(pf.total_fees, 0.0);
+    }
+
+    #[test]
+    fn sub_ulp_size_is_rejected_not_silently_zeroed() {
+        let mut pf = PfCrypto::new(1_000_000.0);
+        let e = pf
+            .open("BTCUSDT", 1, 60_000.0, 1e-9, "t0", Some(10.0))
+            .unwrap_err();
+        assert!(e.contains("数量须为正"), "取整后为 0 应显式拒单：{e}");
+    }
+
+    #[test]
+    fn snapshot_round_trips_position_fields() {
+        let mut pf = PfCrypto::new(100_000.0);
+        pf.slippage = 0.0;
+        pf.open("BTCUSDT", -1, 60_000.0, 0.1234567, "t0", Some(5.0))
+            .unwrap();
+        let s = pf.snapshot();
+        assert_eq!(s["positions"]["BTCUSDT"]["direction"], json!(-1));
+        assert_eq!(s["positions"]["BTCUSDT"]["size"], json!(0.123457));
+        assert_eq!(s["positions"]["BTCUSDT"]["leverage"], json!(5.0));
+    }
+}
