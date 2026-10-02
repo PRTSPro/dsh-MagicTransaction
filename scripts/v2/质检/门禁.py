@@ -46,6 +46,14 @@ GATES = [
      str(ROOT), "-D warnings（2026-10-01 起告警即错误）", True),
     ("Rust 格式门 fmt", [str(ROOT / "scripts" / "md_tools" / "build.py"), "fmt", "--", "--check"],
      str(ROOT), "rustfmt --check", True),
+    # 2026-10-02 全项目审查 TE-01 新增：门禁原先**没有交付环 build**，而 `cargo test`
+    # 不重建 bin 产物（apps/strategy_rs 无 tests/）⇒ 改完 .rs 跑门禁全绿，
+    # 端到端测试与对拍却驱动**磁盘上的旧 exe**（实测在盘制品不含那笔资金费修复）。
+    # 这条判据把"源码 vs 制品"的不一致显式化 —— 比无条件 build 更有信息量：
+    # 它告诉你**哪个源文件比产物新**，而不是默默重建。
+    ("制品新鲜度", [str(ROOT / "scripts" / "v2" / "质检" / "制品新鲜度.py")],
+     str(ROOT / "scripts" / "v2" / "质检"),
+     "release 二进制必须 >= 它依赖的最新 .rs（否则 e2e/对拍跑的是旧制品）", True),
 ]
 
 
