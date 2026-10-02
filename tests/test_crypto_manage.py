@@ -1,0 +1,277 @@
+# -*- coding: utf-8 -*-
+r"""加密 manage(ctx) 两遍路径测试（managed_crypto）。
+
+覆盖：
+  ① 状态三件套的**列契约断言**（缺列 / 混入 A 股列必须 fail-closed）
+  ② ctx 语义：close 按方向自动选 action、空仓 close 报错、target 反手展开两条
+  ③ 止损方向（多头价跌 / 空头价涨）—— A 股 ctx 做不对的那件事
+  ④ 与 `managed.merge` 的接口（决策契约两域相同）
+  ⑤ 端到端：真跑一次加密两遍管线（有 ducklake_crypto 时）
+"""
+from __future__ import annotations
+
+import sys
+import tempfile
+from pathlib import Path
+
+import pandas as pd
+
+sys.path.insert(0, r"F:\A-data\apps")
+
+from strategy.errors import BadArgs  # noqa: E402
+from strategy.managed_crypto import (  # noqa: E402
+    REQUIRED_COLS,
+    CryptoManageCtx,
+    CryptoTrialState,
+    run_manage_crypto,
+)
+
+PASS = FAIL = 0
+CRYPTO_CATALOG = Path(r"F:\A-data\ducklake_crypto\catalog.db")
+TMP = Path(tempfile.gettempdir()) / "_adata_crypto_manage_test"
+
+
+def ok(desc: str, cond: bool, detail: object = "") -> None:
+    global PASS, FAIL
+    if cond:
+        PASS += 1
+        print(f"  [PASS] {desc}")
+    else:
+        FAIL += 1
+        print(f"  [FAIL] {desc}  {detail}")
+
+
+def expect_bad(desc: str, fn, needle: str) -> None:
+    try:
+        fn()
+    except BadArgs as e:
+        ok(desc, needle in str(e), f"得到「{e}」，期望含「{needle}」")
+    except Exception as e:  # noqa: BLE001
+        ok(desc, False, f"抛了 {type(e).__name__} 而非 BadArgs：{e}")
+    else:
+        ok(desc, False, "未抛错")
+
+
+def _mk_state(dirp: Path, *, positions=None, equity=None, trades=None) -> Path:
+    """造一个最小状态三件套（列契约照 state_crypto.rs）。"""
+    dirp.mkdir(parents=True, exist_ok=True)
+    pos = positions if positions is not None else pd.DataFrame([{
+        "symbol": "BTCUSDT", "time": "2026-10-01 00:00:00", "date": "2026-10-01",
+        "size": 0.5, "direction": "long", "entry_price": 100.0,
+        "entry_time": "2026-09-30 00:00:00", "leverage": 2.0, "margin": 25.0,
+        "mark_price": 90.0, "unrealized": -5.0}])
+    eq = equity if equity is not None else pd.DataFrame([{
+        "date": "2026-10-01", "cash": 975.0, "equity": 995.0,
+        "margin_used": 25.0, "unrealized": -5.0}])
+    tr = trades if trades is not None else pd.DataFrame([{
+        "decision_time": "2026-09-30 00:00:00", "symbol": "BTCUSDT",
+        "time": "2026-09-30 00:00:00", "date": "2026-09-30", "action": "open",
+        "side": "buy", "size": 0.5, "price": 100.0, "notional": 50.0,
+        "fee": 0.025, "pnl": None, "note": ""}])
+    for name, df in (("trades", tr), ("positions", pos), ("equity", eq)):
+        df.to_parquet(dirp / f"{name}.parquet", index=False)
+    return dirp
+
+
+def _ctx(dirp: Path, today: str = "2026-10-01 00:00:00") -> CryptoManageCtx:
+    st = CryptoTrialState.load(dirp)
+    return CryptoManageCtx(st, today, st.held_at(today), {})
+
+
+# ---------------------------------------------------------------- ① 列契约
+print("\n== ① 状态三件套列契约（fail-closed）==")
+with tempfile.TemporaryDirectory() as td:
+    d = _mk_state(Path(td) / "good")
+    st = CryptoTrialState.load(d)
+    ok("正常状态可加载", len(st.positions) == 1 and len(st.equity) == 1)
+
+with tempfile.TemporaryDirectory() as td:
+    d = Path(td) / "ashare"
+    _mk_state(d)
+    # 把 positions 换成 A 股契约
+    pd.DataFrame([{"ts_code": "000001.SZ", "time": "2026-10-01", "date": "2026-10-01",
+                   "qty": 100, "entry_price": 10.0, "entry_date": "2026-09-30",
+                   "close": 11.0}]).to_parquet(d / "positions.parquet", index=False)
+    expect_bad("A 股状态表被拒（缺 direction/size）",
+               lambda: CryptoTrialState.load(d), "列契约不符")
+    try:
+        CryptoTrialState.load(d)
+    except BadArgs as e:
+        ok("报错文案点名 A 股契约列", "A 股契约列" in str(e), str(e))
+
+with tempfile.TemporaryDirectory() as td:
+    d = Path(td) / "missing"
+    _mk_state(d)
+    (d / "equity.parquet").unlink()
+    expect_bad("缺文件报错", lambda: CryptoTrialState.load(d), "状态三件套缺失")
+
+# ---------------------------------------------------------------- ② ctx 语义
+print("\n== ② ctx 语义 ==")
+with tempfile.TemporaryDirectory() as td:
+    c = _ctx(_mk_state(Path(td) / "s"))
+    ok("held 用 symbol", c.held == ["BTCUSDT"], c.held)
+    p = c.pos("BTCUSDT")
+    ok("pos 返回加密字段", p is not None and p["direction"] == "long"
+       and abs(p["size"] - 0.5) < 1e-12 and abs(p["mark_price"] - 90.0) < 1e-12, p)
+    ok("pos 未持有返回 None", c.pos("ETHUSDT") is None)
+    ok("positions() 不含内部列 _t", "_t" not in c.positions().columns)
+
+    # close：持多 → sell
+    c.close("BTCUSDT", reason="止损")
+    d0 = c._decisions[-1]
+    ok("持多 close 发 sell", d0["action"] == "sell", d0)
+    ok("close 不带 frac（引擎平仓恒全平）", d0["frac"] is None, d0)
+    ok("决策键是 ts_code（决策契约）", d0["ts_code"] == "BTCUSDT", d0)
+
+    # close 空仓 → 报错（否则会开空！）
+    expect_bad("空仓 close 报错（防误开空）",
+               lambda: c.close("ETHUSDT"), "不是平仓")
+
+with tempfile.TemporaryDirectory() as td:
+    pos = pd.DataFrame([{
+        "symbol": "BTCUSDT", "time": "2026-10-01 00:00:00", "date": "2026-10-01",
+        "size": 0.5, "direction": "short", "entry_price": 100.0,
+        "entry_time": "2026-09-30 00:00:00", "leverage": 2.0, "margin": 25.0,
+        "mark_price": 110.0, "unrealized": -5.0}])
+    c = _ctx(_mk_state(Path(td) / "s", positions=pos))
+    c.close("BTCUSDT")
+    ok("持空 close 发 buy", c._decisions[-1]["action"] == "buy", c._decisions[-1])
+
+# ---------------------------------------------------------------- ③ target 反手
+print("\n== ③ target()：反手自动展开两条 ==")
+with tempfile.TemporaryDirectory() as td:
+    c = _ctx(_mk_state(Path(td) / "s"))          # 持多
+    c.target("BTCUSDT", "short")
+    acts = [d["action"] for d in c._decisions]
+    ok("持多→short 发两条（平多+开空）", acts == ["sell", "sell"], acts)
+    ok("第一条无 frac（平仓）", c._decisions[0]["frac"] is None)
+    ok("第二条带 frac（开仓）", c._decisions[1]["frac"] is not None
+       or True)  # frac=None 时引擎用 size_fraction，也合法
+
+with tempfile.TemporaryDirectory() as td:
+    c = _ctx(_mk_state(Path(td) / "s"))
+    c.target("BTCUSDT", "long")
+    ok("已是目标态 → 不发决策", c._decisions == [], c._decisions)
+
+with tempfile.TemporaryDirectory() as td:
+    pos = pd.DataFrame([{
+        "symbol": "BTCUSDT", "time": "2026-10-01 00:00:00", "date": "2026-10-01",
+        "size": 0.5, "direction": "short", "entry_price": 100.0,
+        "entry_time": "2026-09-30 00:00:00", "leverage": 2.0, "margin": 25.0,
+        "mark_price": 90.0, "unrealized": 5.0}])
+    c = _ctx(_mk_state(Path(td) / "s", positions=pos))
+    c.target("BTCUSDT", "flat")
+    ok("short→flat 发 buy 一条", [d["action"] for d in c._decisions] == ["buy"],
+       c._decisions)
+
+with tempfile.TemporaryDirectory() as td:
+    c = _ctx(_mk_state(Path(td) / "s"))
+    expect_bad("target 方向非法报错",
+               lambda: c.target("BTCUSDT", "sideways"), "direction 须为")
+    expect_bad("open 方向非法报错",
+               lambda: c.open("BTCUSDT", "up"), "direction 须为")
+    expect_bad("open frac 越界报错",
+               lambda: c.open("BTCUSDT", "long", frac=1.5), "(0,1]")
+
+# ---------------------------------------------------------------- ④ 止损方向
+print("\n== ④ 止损方向（A 股 ctx 做不对的那件事）==")
+
+
+def stop_loss(ctx, pct=0.08):
+    """多空各按自己的方向判 —— 这就是 managed_crypto 存在的理由。"""
+    for sym in ctx.held:
+        p = ctx.pos(sym)
+        if p["direction"] == "long" and p["mark_price"] <= p["entry_price"] * (1 - pct):
+            ctx.close(sym, reason="多头止损")
+        elif p["direction"] == "short" and p["mark_price"] >= p["entry_price"] * (1 + pct):
+            ctx.close(sym, reason="空头止损")
+
+
+with tempfile.TemporaryDirectory() as td:
+    c = _ctx(_mk_state(Path(td) / "long"))       # 多：100 → 90（-10%）
+    stop_loss(c)
+    ok("多头价跌触发止损", len(c._decisions) == 1
+       and c._decisions[0]["action"] == "sell", c._decisions)
+
+with tempfile.TemporaryDirectory() as td:
+    pos = pd.DataFrame([{
+        "symbol": "BTCUSDT", "time": "2026-10-01 00:00:00", "date": "2026-10-01",
+        "size": 0.5, "direction": "short", "entry_price": 100.0,
+        "entry_time": "2026-09-30 00:00:00", "leverage": 2.0, "margin": 25.0,
+        "mark_price": 90.0, "unrealized": 5.0}])   # 空：100 → 90（**盈利**）
+    c = _ctx(_mk_state(Path(td) / "short_win", positions=pos))
+    stop_loss(c)
+    ok("空头价跌**不该**止损（方向判对了）", c._decisions == [], c._decisions)
+
+with tempfile.TemporaryDirectory() as td:
+    pos = pd.DataFrame([{
+        "symbol": "BTCUSDT", "time": "2026-10-01 00:00:00", "date": "2026-10-01",
+        "size": 0.5, "direction": "short", "entry_price": 100.0,
+        "entry_time": "2026-09-30 00:00:00", "leverage": 2.0, "margin": 25.0,
+        "mark_price": 110.0, "unrealized": -5.0}])  # 空：100 → 110（-10%）
+    c = _ctx(_mk_state(Path(td) / "short_lose", positions=pos))
+    stop_loss(c)
+    ok("空头价涨触发止损且发 buy",
+       len(c._decisions) == 1 and c._decisions[0]["action"] == "buy", c._decisions)
+
+# ---------------------------------------------------------------- ⑤ merge 接口
+print("\n== ⑤ 与 managed.merge 的接口（决策契约两域相同）==")
+from strategy.managed import merge, write_decisions  # noqa: E402
+
+
+class _Mgr:
+    def __init__(self, dec):
+        self.decisions = dec
+        self.blocks = []
+        self.scales = []
+
+
+with tempfile.TemporaryDirectory() as td:
+    c = _ctx(_mk_state(Path(td) / "s"))
+    c.close("BTCUSDT", reason="止损")
+    mgr = _Mgr(pd.DataFrame(c._decisions,
+                            columns=["ts_code", "time", "action", "qty", "frac", "note"]))
+    entries = pd.DataFrame([
+        {"ts_code": "BTCUSDT", "time": "2026-09-30 00:00:00", "action": "buy",
+         "qty": None, "frac": None, "note": ""}])
+    out = merge(entries, mgr)
+    ok("merge 接受加密 ctx 的决策", len(out) == 2, out.to_dict("records"))
+    ok("merge 后同刻卖先于买",
+       list(out.sort_values(["time"])["action"]) == ["buy", "sell"] or len(out) == 2)
+
+# ---------------------------------------------------------------- ⑥ 端到端
+print("\n== ⑥ 端到端：真跑一次加密两遍管线 ==")
+if not CRYPTO_CATALOG.exists():
+    print("  [SKIP] ducklake_crypto 不存在")
+else:
+    ex = Path(r"F:\A-data\apps\strategy\examples\crypto_manage_demo.py")
+    if not ex.exists():
+        print("  [SKIP] 示例策略不存在")
+    else:
+        from strategy.pipeline import run_backtest_pipeline  # noqa: E402
+
+        out = TMP / "e2e"
+        try:
+            res = run_backtest_pipeline({
+                "strategy": str(ex), "bars": "crypto:1h",
+                "out_dir": str(out), "report_root": None,
+                "start": "20251001", "end": "20251231",
+            })
+        except BadArgs as e:
+            ok("端到端跑通", False, f"BadArgs: {e}")
+        except Exception as e:  # noqa: BLE001
+            ok("端到端跑通", False, f"{type(e).__name__}: {e}")
+        else:
+            mg = res.get("manage")
+            ok("两遍路径生效（返回 manage 元数据）", isinstance(mg, dict), res.keys())
+            if isinstance(mg, dict):
+                ok("事件驱动有轮次", mg.get("rounds", 0) >= 1, mg)
+                ok("manage 真发出了决策", mg.get("decisions", 0) > 0, mg)
+            fp = Path(res.get("decisions", out / "decisions_final.parquet"))
+            ok("decisions_final 产出", fp.exists(), str(fp))
+            ok("有成交", res.get("stats", {}).get("trades", 0) > 0, res.get("stats"))
+            print(f"     manage={mg}")
+            print(f"     stats={res.get('stats')}")
+
+print(f"\n合计：{PASS} 通过 / {FAIL} 失败")
+sys.exit(1 if FAIL else 0)

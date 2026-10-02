@@ -63,14 +63,21 @@ def _mgr_time_keys(mgr_decisions, t_ty: str, is_ts: bool | None = None):
     return set(zip(_tstr(t, t_ty), mgr_decisions["ts_code"], mgr_decisions["action"]))
 
 
+def _rej_code(r: dict[str, Any]) -> Any:
+    """拒单行里的标的键 —— **两域列名不同**：A 股引擎用 `ts_code`，加密引擎用 `symbol`
+    （`engine_crypto` 的 rejects JSON）。取不到返回 None（该行自然不匹配任何键）。
+    """
+    return r.get("ts_code", r.get("symbol"))
+
+
 def _rejected_manage_keys(data: dict[str, Any], mgr_decisions, t_ty: str,
                           is_ts: bool | None = None) -> set:
     """本轮被拒的 manage 决策键集合（(time, code, side)）——剪枝用。"""
     if mgr_decisions is None or len(mgr_decisions) == 0:
         return set()
     keys = _mgr_time_keys(mgr_decisions, t_ty, is_ts)
-    return {(r["decision_time"], r["ts_code"], r["side"]) for r in data.get("rejects", [])
-            if (r["decision_time"], r["ts_code"], r["side"]) in keys}
+    return {(r["decision_time"], _rej_code(r), r["side"]) for r in data.get("rejects", [])
+            if (r["decision_time"], _rej_code(r), r["side"]) in keys}
 
 
 def _drop_manage_decisions(final, keys: set, t_ty: str):
@@ -91,7 +98,7 @@ def _count_manage_rejects(data: dict[str, Any], mgr_decisions, t_ty: str,
         return 0
     keys = _mgr_time_keys(mgr_decisions, t_ty, is_ts)
     return sum(1 for r in data.get("rejects", [])
-               if (r["decision_time"], r["ts_code"], r["side"]) in keys)
+               if (r["decision_time"], _rej_code(r), r["side"]) in keys)
 
 
 def _universe_mode(pl: dict, strat) -> str:
@@ -379,18 +386,12 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         return res
 
     # ---------- 两遍路径（manage 契约 §4） ----------
-    if market == "crypto":
-        # 状态三件套**引擎侧已支持**（2026-10-02：`state_crypto.rs`，列契约 = 加密语义
-        # —— `symbol`/`size f64`/`direction`/无复权）。**卡在 Python 侧**：
-        # `managed.py` 深度绑定 A 股（`qty: Int64`、`ts_code`、复权因子换算、
-        # `ctx.sell(qty:int)`），直接喂加密状态表会静默错判。要做就得单开
-        # `managed_crypto`（平行的 ctx/事件时间轴），不是改几个列名的事。
-        raise BadArgs(
-            '加密回测暂不支持 manage(ctx) 两遍路径：引擎侧的 --emit-state 状态三件套已就绪'
-            '（列契约见 apps/strategy_rs/src/state_crypto.rs），但 Python 侧的 managed.py '
-            '是按 A 股语义写的（整手 qty / ts_code / 复权因子 / 涨跌停），直接复用会静默错判 '
-            '—— 需单开 managed_crypto。现在请用**无 manage** 的策略（signals 出边沿即决策）。')
+    # 加密走**单开的** `managed_crypto`（2026-10-02）：状态三件套的列契约不同
+    # （`symbol`/`size f64`/`direction`/无复权），A 股 ctx 会把小数仓位按整手截断、
+    # 把空头当多头算止损方向 —— 静默错判。**决策文件契约两域相同**（引擎 `input.rs`：
+    # `ts_code,time,action`+`qty`/`frac`），故 `merge`/`write_decisions` 原样复用。
     from .managed import bars_time_type, entries_have_clock, merge, run_manage, write_decisions
+    from .managed_crypto import run_manage_crypto
 
     entries = str(out_dir / "entries.parquet")
     info = run_to_parquet(strat, bars, entries, ind=pl.get("ind"), ind_sql=ind_sql)
@@ -434,7 +435,7 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
                    if bars_intraday else [])
     _run_exe(exe, bars, entries_buy, fill_mode, defer_max,
              ["--capital", "1000000000", "--size-fraction", "0.0001",
-              "--trial", "--emit-state", str(state_dir)] + trial_extra)
+              "--trial", "--emit-state", str(state_dir)] + trial_extra + crypto_extra)
 
     mgr = None
     rounds: list[dict[str, Any]] = []
@@ -450,10 +451,14 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     mgr_intraday_cache: dict = {}            # 分钟 df 跨轮共享（与轮次/持仓无关，2026-09-27 性能优化）
     for i in range(converge):
         state_in = ref_state if ref_state is not None else cur_state
-        mgr = run_manage(strat, state_in, bars_path=bars, anchors_dir=str(state_dir),
-                         bars_intraday_path=bars_intraday,
-                         intraday_cache=mgr_intraday_cache,
-                         ind_path=pl.get("ind"))
+        if market == "crypto":
+            # 加密：单开的状态读取与 ctx（锚点规划/分钟推演是 A 股专用，不适用）
+            mgr = run_manage_crypto(strat, state_in, bars_path=bars)
+        else:
+            mgr = run_manage(strat, state_in, bars_path=bars, anchors_dir=str(state_dir),
+                             bars_intraday_path=bars_intraday,
+                             intraday_cache=mgr_intraday_cache,
+                             ind_path=pl.get("ind"))
         final = merge(entries_df, mgr)
         # 拒单键的 time 变换必须与 merge 同源（2026-10-01 修复，见 _mgr_time_keys 注释）
         _is_ts = entries_have_clock(entries_df)

@@ -29,6 +29,8 @@ SUITES = [
     ("crypto", "test_crypto.py", "加密域：源判定/universe/装配口径/市场路由/两域守卫"),
     ("crypto_xcheck", "test_crypto_xcheck.py",
      "加密收益路径跨实现对拍（returns_oracle ↔ 引擎；无成本口径）"),
+    ("crypto_manage", "test_crypto_manage.py",
+     "加密 manage(ctx) 两遍路径（managed_crypto：列契约/方向语义/target 反手/端到端）"),
 ]
 
 
