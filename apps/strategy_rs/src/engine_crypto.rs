@@ -209,6 +209,72 @@ fn load_funding(path: &str) -> Result<FundingTable, String> {
 
 /// 结算推进：把 `(last_t, t]` 窗口内的资金费结给**所有持仓**。
 ///
+/// `"YYYY-MM-DD HH:MM:SS"` → 自 1970-01-01 的秒数（UTC naive）；格式不符返回 `None`。
+///
+/// 自己算而不用 chrono：本仓没有该依赖，且只需要「同一批格式固定字符串之间求差」，
+/// 引入依赖不值当。日期用 Howard Hinnant 的 `days_from_civil`（对负数年份也正确）。
+fn ts_seconds(s: &str) -> Option<i64> {
+    let num = |a: usize, n: usize| -> Option<i64> { s.get(a..a + n)?.parse::<i64>().ok() };
+    if s.len() < 19 {
+        return None;
+    }
+    let (y, mo, d) = (num(0, 4)?, num(5, 2)?, num(8, 2)?);
+    let (h, mi, se) = (num(11, 2)?, num(14, 2)?, num(17, 2)?);
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let y = if mo <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (mo + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some(days * 86400 + h * 3600 + mi * 60 + se)
+}
+
+/// 从 bars 的时刻网格推断 **bar 跨度（小时）** —— 供固定费率资金费按跨度折算。
+///
+/// 取相邻**不同**时刻的**最小正间隔**：多标的同刻对齐时它恰等于真实粒度；
+/// 某标的缺一根导致的 2× 缺口不会把它拉大（用 min 而非均值/众数）。
+///
+/// 🔴 为什么必须有它（2026-10-02 修的真 bug）：固定费率路径原先恒传 `None`，
+/// 而 `funding_settlements(None, ..) = 1`，1d bar 的时刻恒为 `00:00`（`is_funding_hour(0)=true`）
+/// ⇒ **每天只结 1 次，真实是 3 次，系统性低估持仓成本 2/3**。
+/// 口径层 `crypto.rs:139-141` 早已写明要按跨度折算，只是引擎侧从没把跨度传进去。
+fn infer_bar_span_hours(bars_mem: &HashMap<String, Vec<Bar>>) -> Option<f64> {
+    let mut times: Vec<i64> = bars_mem
+        .values()
+        .flatten()
+        .filter_map(|b| ts_seconds(&b.time))
+        .collect();
+    if times.len() < 2 {
+        return None;
+    }
+    times.sort_unstable();
+    times.dedup();
+    let mut best: Option<i64> = None;
+    for w in times.windows(2) {
+        let g = w[1] - w[0];
+        if g > 0 && best.is_none_or(|b| g < b) {
+            best = Some(g);
+        }
+    }
+    best.map(|g| g as f64 / 3600.0)
+}
+
+/// 资金费推进的**时间上下文** —— 打包成结构体而非三个平铺参数：
+/// 既避开 clippy `too_many_arguments`，也让「上一根时刻 / 当前时刻 / bar 跨度」
+/// 三者的关系在调用点一目了然（它们必须来自同一次时钟推进）。
+struct FundingClock<'a> {
+    /// 上一根 bar 的时刻（首根为空串）
+    last_t: &'a str,
+    /// 当前 bar 的时刻
+    t: &'a str,
+    /// bar 跨度（小时）；`None` = 推断不出（退化为「每天 1 次」）
+    span_h: Option<f64>,
+}
+
 /// 两条路径（**互斥，由 `--funding` 是否给出决定**）：
 /// - **真实费率**：按表里的**实际结算时刻**逐笔结，用表里的 `mark_price`
 /// - **固定费率**（兜底/对照）：按 00/08/16 槽位结，用该标的**最近一次已知收盘价**
@@ -219,9 +285,9 @@ fn apply_funding(
     cfg: &CryptoCfg,
     done: &mut std::collections::HashSet<(String, String, u32)>,
     marks: &BTreeMap<String, f64>,
-    last_t: &str,
-    t: &str,
+    clock: &FundingClock<'_>,
 ) {
+    let (last_t, t, span_h) = (clock.last_t, clock.t, clock.span_h);
     if !cfg.funding_enabled {
         return;
     }
@@ -252,6 +318,11 @@ fn apply_funding(
     //    固定费率路径**没有数据可依据**，只能按最常见的 8h 假设 —— 这是它相对
     //    `--funding` 真实费率表（按表里**实际时刻**结，天然正确）的固有缺陷。
     //    ⇒ **要准确就用 `--funding`**；`--funding-rate` 只适合"粗略对照"。
+    //
+    // ⚠️ 但**跨度必须传**（2026-10-02 修）：`bar_span_h` 由 `infer_bar_span_hours` 从
+    //    时刻网格推断。原先恒传 `None` → `funding_settlements` 恒返回 1，而 1d bar 的时刻
+    //    恒为 `00:00` ⇒ **每天只结 1 次（真实 3 次），低估持仓成本 2/3**。
+    //    回归：`daily_bars_settle_funding_three_times_a_day`。
     let hour: u32 = t.get(11..13).and_then(|h| h.parse().ok()).unwrap_or(99);
     if !rules::is_funding_hour(hour) {
         return;
@@ -264,7 +335,9 @@ fn apply_funding(
         let Some(price) = marks.get(code).copied() else {
             continue; // 该标的还没有任何 bar → 无价可依，跳过（会在 rejects/notes 侧可见）
         };
-        let n = rules::funding_settlements(None, hour, false);
+        // 按 bar 跨度折算结算次数（`None` = 推断不出，退化为每天 1 次）。
+        // 1d bar → floor(24/8)=3 次/天；1h/1m → 命中 0/8/16 槽位各 1 次；4h → 一天 3 次。
+        let n = rules::funding_settlements(span_h, hour, false);
         if n > 0 {
             pf.apply_funding(code, price, cfg.funding_rate, n);
         }
@@ -448,6 +521,8 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
     let mut cur_date = String::new();
     // 被强平的标的**当根 bar 不得重开**（与参考实现 `_blocked_symbols` 同语义）
     let mut blocked: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // bar 跨度（小时）—— 固定费率资金费按它折算结算次数（1d → 3 次/天，见函数注释）
+    let bar_span_h = infer_bar_span_hours(&bars_mem);
 
     // ---------- 真实资金费表：加载 + **覆盖性 fail-closed 检查** ----------
     let funding: Option<FundingTable> = match &cfg.funding {
@@ -513,8 +588,11 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
                 cfg,
                 &mut funding_done,
                 &marks,
-                &last_t,
-                t,
+                &FundingClock {
+                    last_t: &last_t,
+                    t,
+                    span_h: bar_span_h,
+                },
             );
             last_t = t.clone();
         }
@@ -746,9 +824,15 @@ fn execute(
     let code = d.ts_code.as_str();
     // 撮合视图价（`exec_*` = 有 raw 列用 raw，否则回退信号价）—— 加密无复权，
     // 两者本应相同；走 `exec_*` 是为了让"误喂了一份带 raw 列的 A 股式快照"也不会混价。
+    //
+    // 🔴 **`Close` 必须取当根收盘**（2026-10-02 修的真 bug）：原先只把 `NextClose` 单列，
+    // `Close` 落进 `_` 兜底 → 取**当根开盘**。而信号用的是当根 `close`（见 `Bar::close` 的
+    // 信号语义），决策时刻也标在该 bar 上 ⇒ **拿收盘信息去成交开盘价 = 一根 bar 的前视**。
+    // 对照 A 股 `engine.rs:342`：`FillMode::Close => bar.exec_close()`。
+    // 实测影响（同策略 2 年）：缺省 close 下 +2749%（夏普 6.83），改 next_open 后 −38%（−0.80）。
     let price = match cfg.fill_mode {
-        FillMode::NextClose => bar.exec_close(),
-        _ => bar.exec_open(),
+        FillMode::Close | FillMode::NextClose => bar.exec_close(),
+        FillMode::NextOpen => bar.exec_open(),
     };
     marks.insert(code.to_string(), bar.close);
     let want_long = d.action == "buy";
@@ -981,6 +1065,88 @@ mod tests {
             (s.funding_paid - 10.0).abs() < 1e-9,
             "funding_paid={}",
             s.funding_paid
+        );
+    }
+
+    /// 🔴 **1d bar 的资金费必须按跨度折算成 3 次/天**（2026-10-02 修的真 bug）。
+    ///
+    /// 原实现恒传 `funding_settlements(None, ..)` → 恒返回 1，而 1d bar 的时刻恒为 `00:00`
+    /// （`is_funding_hour(0) = true`）⇒ **每天只结 1 次，真实是 3 次，系统性低估持仓成本 2/3**。
+    /// 口径层 `crypto.rs:139-141` 早已写明要按跨度折算，只是引擎侧从没把跨度传进去。
+    ///
+    /// 本用例是**唯一**覆盖 1d bar 的固定费率用例（其余全用日内槽位 bar，天然走槽位分支）。
+    #[test]
+    fn daily_bars_settle_funding_three_times_a_day() {
+        // 三根日线，时刻恒 00:00；决策在前一日 → 成交在 10-01 开盘
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-02 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-03 00:00:00',100.0,100.0,100.0,100.0,0,0",
+        ];
+        let dec = ["'BTCUSDT','2026-09-30 00:00:00','buy'"];
+        let (b, d) = fixture(&bars, &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg();
+        c.funding_enabled = true;
+        c.funding_rate = 0.001;
+        c.size_fraction = 0.5;
+        c.leverage = 1.0;
+        c.taker_rate = 0.0;
+        c.maker_rate = 0.0;
+        let s = run(&store, &c).expect("run");
+
+        // 保证金 50000 @100 → size 500。
+        // 10-02 与 10-03 各结 **3 次**（跨度 24h ÷ 8h）→ 每次 500×100×0.001=50，共 6 次 = 300。
+        // 修前为 2 次 = 100（每天 1 次）—— 本断言会把回退立刻照出来。
+        assert!(
+            (s.funding_paid - 300.0).abs() < 1e-9,
+            "1d bar 应每天结 3 次（两天 6 次共 300），实得 {}",
+            s.funding_paid
+        );
+    }
+
+    /// 🔴 **`--fill-mode close` 必须取当根收盘**（2026-10-02 修的真 bug）。
+    ///
+    /// 原实现只把 `NextClose` 单列，`Close` 落进 `_` 兜底 → 取**当根开盘**。
+    /// 而信号用的是当根 `close`、决策时刻也标在该 bar 上 ⇒ **拿收盘信息成交开盘价 = 一根 bar 前视**。
+    /// 实测影响：同策略 2 年，缺省 close 下 +2749%（夏普 6.83），改 next_open 后 −38%（−0.80）。
+    ///
+    /// 对照 A 股 `engine.rs:938-971 close_mode_fills_at_decision_bar`（加密侧此前没有对应用例）。
+    #[test]
+    fn close_mode_fills_at_same_bar_close_not_open() {
+        // 当根 00:00 开 100 收 110；次根 00:01 开 200 收 220 —— 三个价位互不相同，便于区分
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,115.0,99.0,110.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',200.0,230.0,199.0,220.0,0,0",
+        ];
+        let dec = ["'BTCUSDT','2026-10-01 00:00:00','buy'"];
+
+        let (b, d) = fixture(&bars, &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg();
+        c.taker_rate = 0.0;
+        c.maker_rate = 0.0;
+        c.fill_mode = FillMode::Close;
+        let s = run(&store, &c).expect("run");
+        assert_eq!(s.trades.len(), 1, "{:?}", s.rejects);
+        assert!(
+            (s.trades[0].price - 110.0).abs() < 1e-9,
+            "close 模式应成交在**当根收盘 110**，实得 {}（=100 说明取了当根开盘，=200 说明错到次根）",
+            s.trades[0].price
+        );
+
+        // 对照：缺省 NextOpen 仍取**次根开盘 200**（行为不变）
+        let (b2, d2) = fixture(&bars, &dec);
+        let store2 = Store::open_ex(&b2, &d2, None).expect("open");
+        let mut c2 = cfg();
+        c2.taker_rate = 0.0;
+        c2.maker_rate = 0.0;
+        c2.fill_mode = FillMode::NextOpen;
+        let s2 = run(&store2, &c2).expect("run");
+        assert!(
+            (s2.trades[0].price - 200.0).abs() < 1e-9,
+            "next_open 应成交在次根开盘 200，实得 {}",
+            s2.trades[0].price
         );
     }
 

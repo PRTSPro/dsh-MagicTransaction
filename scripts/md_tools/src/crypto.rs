@@ -580,23 +580,20 @@ fn cmd_status(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         vec![]
     };
-    let (log_ok, log_fail) = if has_table(&conn, "import_log") {
-        (
+    let (log_ok, log_fail, log_partial) = if has_table(&conn, "import_log") {
+        let one = |w: &str| -> i64 {
             q_f64(
                 &conn,
-                "SELECT count(*) FROM import_log WHERE status='ok'",
+                &format!("SELECT count(*) FROM import_log WHERE status='{w}'"),
                 &[],
             )
-            .unwrap_or(0.0) as i64,
-            q_f64(
-                &conn,
-                "SELECT count(*) FROM import_log WHERE status='fail'",
-                &[],
-            )
-            .unwrap_or(0.0) as i64,
-        )
+            .unwrap_or(0.0) as i64
+        };
+        // `partial` = **未走完的当日**（2026-10-02 审查修：原先当日记 ok ⇒ 尾段永不重取）。
+        // 它不算完成（`logged_days` 只认 ok），故与 ok/fail 并列显示，别让它隐形。
+        (one("ok"), one("fail"), one("partial"))
     } else {
-        (0, 0)
+        (0, 0, 0)
     };
 
     let data = json!({
@@ -604,7 +601,7 @@ fn cmd_status(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "symbols": sym_n,
         "freqs": freqs,
         "sections": sections,
-        "import_log": {"ok": log_ok, "fail": log_fail},
+        "import_log": {"ok": log_ok, "fail": log_fail, "partial": log_partial},
         "stale": stale,
         // 判"落后"用的节奏基准（小时）—— 消费侧要能知道这次的 stale 是拿什么尺量的
         "cadence_hours": cadence_h,

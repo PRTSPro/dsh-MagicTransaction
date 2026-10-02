@@ -298,9 +298,33 @@ def _looks_like_shell_mangled(token: str) -> bool:
 
 # ---------------------------------------------------------------- import_log 幂等账本
 
+def _status_for(trade_date, status: str) -> str:
+    r"""把「未走完的 UTC 日」从 `ok` 降级为 `partial`。
+
+    🔴 **为什么必须有它**（2026-10-02 全项目审查修的真 bug）：
+    原先 `mark_many` 对区间内每天都无条件写 `status='ok'`，而 `logged_days` 只认 `ok`
+    ⇒ **当日一旦被记 ok 就永不重取**。实测库内证据：
+      - 1m 当日 BTCUSDT 只有 146 根、止于 **02:25**，`import_log.created_at` 恰好 **02:25:44**；
+        AVAXUSDT 433 根止于 07:12、账本 07:12:05 —— 记账时刻与被截断时刻逐一对齐。
+      - 1d 当日蜡烛的 high/low **与同日 1m 的极值逐位相同** ⇒ 是 02:25 的残缺快照。
+    次日窗口 `[D-1, D, D+1]` 仍含 D 但已判 ok → 跳过；D+3 起滚出默认 3 天窗口
+    ⇒ **该日尾段永久缺失**（1m/1h 每天都会缺「日更时刻 → 24:00 UTC」整段）。
+
+    记 `partial` 后：`logged_days`（只取 `status='ok'`）天然不会把它算作已完成
+    ⇒ 下次运行仍在 `todo` 里，做 tail-refresh 覆盖当日那根残缺蜡烛。
+    """
+    if status == "ok" and trade_date >= _utcnow().date():
+        return "partial"
+    return status
+
+
 def logged_days(con, dataset: str, symbol: str, freq: str = "",
                 period: str = "", kind: str = "") -> set:
-    """已成功入库的 UTC 日集合（status='ok' 才算；fail 的要重做）。"""
+    """已**完整**入库的 UTC 日集合。
+
+    ⚠️ 只认 `status='ok'`：`partial`（未走完的当日）与 `fail` 都**不算完成**，
+    下次运行要重做 —— 这是当日 tail-refresh 与失败自愈的机制所在。
+    """
     rows = con.execute(
         "SELECT trade_date FROM import_log WHERE dataset=? AND symbol=? AND freq=? "
         "AND period=? AND kind=? AND status='ok'",
@@ -324,7 +348,8 @@ def mark(con, dataset: str, symbol: str, trade_date, rows: int, status: str,
         [dataset, symbol, freq, period, kind, trade_date])
     con.execute(
         "INSERT INTO import_log VALUES (?,?,?,?,?,?,?,?,?,?)",
-        [dataset, symbol, freq, period, kind, trade_date, rows, status, elapsed_ms, _utcnow()])
+        [dataset, symbol, freq, period, kind, trade_date, rows,
+         _status_for(trade_date, status), elapsed_ms, _utcnow()])
 
 
 def mark_many(con, dataset: str, symbol: str, days: list, rows: int, status: str,
@@ -354,7 +379,9 @@ def mark_many(con, dataset: str, symbol: str, days: list, rows: int, status: str
             "AND kind=? AND trade_date >= ? AND trade_date <= ?",
             [dataset, symbol, freq, period, kind, lo, hi])
         df = pd.DataFrame(
-            [(dataset, symbol, freq, period, kind, d, rows, status, elapsed_ms, _utcnow())
+            [(dataset, symbol, freq, period, kind, d, rows,
+              # 未走完的当日 → `partial`（见 `_status_for` 的说明）
+              _status_for(d, status), elapsed_ms, _utcnow())
              for d in days],
             columns=list(COLS["import_log"]))
         con.register("_mark_df", df)
@@ -446,7 +473,16 @@ def land_recent_stats(con, http, symbol: str, days: list, *, datasets: tuple) ->
     必须按子集过滤，否则 `--datasets "open_interest,long_short,taker_ratio"` 会把
     同一批请求重复跑三遍（2026-10-02 首跑实测：rows 被重复计数 3 倍，且白等两轮网络）。
     """
-    floor = (_utcnow() - timedelta(days=RECENT_ONLY_DAYS)).date()
+    # 🔴 **窗口起点必须留 1 天余量**（2026-10-02 全项目审查修的真 bug）。
+    #
+    # 原先写 `(_utcnow() - timedelta(days=30)).date()`，实测**必然**被交易所拒绝：
+    #   `binance_open_interest(..., now-30d, now)` → HTTP 400 `{"code":-1130,
+    #   "msg":"parameter 'startTime' is invalid."}`；`now-29d` → 200 / 696 条。
+    # 因为 floor 是**当日 00:00**，恒早于真实的 30 天截断点（即使 now 恰为午夜也 400）。
+    # ⇒ `--full`（脚本与技能都写「首次建库用」）下三个统计数据集**全部 fail、rc=1**，
+    #   而默认 3 天日更路径恰好安全 —— 这个坑只在建库/宽区间回补时炸，
+    #   正是最容易被误判成「源挂了」的场景。
+    floor = (_utcnow() - timedelta(days=RECENT_ONLY_DAYS - 1)).date()
     in_win = [d for d in days if d >= floor]
     out_win = len(days) - len(in_win)
     res = {"ok": 0, "failed": 0, "out_of_window": out_win, "rows": 0}

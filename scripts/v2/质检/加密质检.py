@@ -257,13 +257,22 @@ def c5_internal(con, rep: Report) -> None:
 # ---------------------------------------------------------------- C6 import_log
 
 def c6_import_log(con, rep: Report) -> None:
-    ok, fail = q1(con, "SELECT count(*) FILTER (WHERE status='ok'), "
-                        "count(*) FILTER (WHERE status='fail') FROM import_log")
+    """import_log 积压判读。
+
+    ⚠️ **`partial` 是正常的、不算积压**：它是「未走完的当日」的标记
+    （2026-10-02 审查修：原先当日记 ok ⇒ 尾段永不重取）。下次运行仍在 todo 里，
+    做 tail-refresh —— 所以它必须显示出来，但不能判 WARN。
+    """
+    ok, fail, part = q1(con, "SELECT count(*) FILTER (WHERE status='ok'), "
+                            "count(*) FILTER (WHERE status='fail'), "
+                            "count(*) FILTER (WHERE status='partial') FROM import_log")
+    tail = f"ok={ok} fail={fail} partial={part}"
     if fail:
         rep.add("C6", "import_log 无积压", "WARN",
-                f"ok={ok} fail={fail} —— 重跑 `加密日更.py` 会自愈补做失败项")
+                f"{tail} —— 重跑 `加密日更.py` 会自愈补做失败项")
     else:
-        rep.add("C6", "import_log 无积压", "PASS", f"ok={ok} fail=0")
+        rep.add("C6", "import_log 无积压", "PASS",
+                f"{tail}（partial = 未走完的当日，下次运行自动 tail-refresh）")
 
 
 # ---------------------------------------------------------------- C7 水位新鲜度
