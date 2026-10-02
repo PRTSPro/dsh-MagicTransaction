@@ -792,10 +792,11 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             "funding_mode": funding_mode,
             "funding_rate_8h": if funding_mode == "fixed" { a.funding_rate } else { 0.0 },
             "funding_annualized": sim_core::fmt::round_n(funding_annualized, 6),
-            "open_positions": s.marks.iter().filter(|(k, _)| {
-                // 只报"末态仍有仓"的标的数（marks 是所有见过的标的，不等于持仓）
-                s.trades.iter().any(|t| &t.symbol == *k && t.action != "close" && t.action != "liquidation")
-            }).count() as u64,
+            // 🔴 由**账本末态**直接给（2026-10-02 审查 CE-07 修）：
+            // 原先从 s.marks + trades 反推 —— 判据是"曾经有过非 close 流水"，
+            // 那是**曾经开过仓**，不是**现在持有**。已平掉/被强平的标的会被算进去，
+            // 面板上的"持仓数"虚高，而注释还自称"只报末态仍有仓"（注释与实现相反）。
+            "open_positions": s.open_positions as u64,
         },
         // 状态三件套回显（与 A 股同形；未开 --emit-state 时为 null）
         "state": match &s.state {

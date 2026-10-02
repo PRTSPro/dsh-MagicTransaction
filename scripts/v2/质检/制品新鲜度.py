@@ -16,8 +16,11 @@ bin 产物**（`apps/strategy_rs` 没有 `tests/` 目录，其 bin 不进测试�
 
 ## 判据
 
-对每个 release 产物，取它依赖的源码目录下**最新** `.rs` 的 mtime；产物必须 **>=** 它。
+对每个 release 产物，取它**依赖闭包**内所有源码目录下最新 `.rs` 的 mtime；产物必须 **>=** 它。
 不通过则 rc=1，并打印"哪个源文件比产物新"。
+
+依赖闭包**从各成员 `Cargo.toml` 推导**（含传递 `path = ` 依赖），不手写表 ——
+手写的必然随清单漂移，而**假阳性会和假阴性一样**训练人忽略门禁。
 
 ## 用法
 
@@ -40,14 +43,63 @@ RELEASE = ROOT / "scripts" / "md_tools" / "target" / "release"
 PY = str(ROOT / ".venv" / "Scripts" / "python.exe")
 BUILD = str(ROOT / "scripts" / "md_tools" / "build.py")
 
-# (产物文件名, 依赖的源码目录列表)
-# 注意：`crates/sim_core` 是四个成员共用的口径层 —— 它一变，所有产物都该重建。
-SIM_CORE = ROOT / "crates" / "sim_core" / "src"
-TARGETS = [
-    ("md_tools.exe", [ROOT / "scripts" / "md_tools" / "src", SIM_CORE]),
-    ("strategy.exe", [ROOT / "apps" / "strategy_rs" / "src", SIM_CORE]),
-    ("sim_train.exe", [ROOT / "apps" / "sim_train_rs" / "src", SIM_CORE]),
-]
+# ---------------------------------------------------------------- 依赖图（**从 Cargo.toml 推导**）
+#
+# 🔴 **不要退回硬编码表**（2026-10-02 实测教训）：首版把 `crates/sim_core/src` 硬列成
+# **三个**产物的依赖，但 `scripts/md_tools/Cargo.toml` **根本没有 `sim_core` 依赖**
+# （只有 duckdb + serde_json）⇒ 改了 `pf_crypto.rs` 后 `md_tools.exe` 被判"陈旧"，
+# 而 `cargo build --release` 0.63s no-op 证明它确实不用重建 —— **假阳性**。
+# 假阳性和假阴性一样有害：它训练人忽略门禁。手写依赖表必然随 Cargo.toml 漂移 ⇒ 改成推导。
+
+import re as _re
+
+
+def _parse_cargo(toml_path: Path) -> dict:
+    """极简 Cargo.toml 读取：成员名 / [[bin]] 名 / path 依赖。不引 toml 库。"""
+    txt = toml_path.read_text(encoding="utf-8", errors="replace")
+    pkg = ""
+    m = _re.search(r'^\[package\][^\[]*?^name\s*=\s*"([^"]+)"', txt, _re.M | _re.S)
+    if m:
+        pkg = m.group(1)
+    bins = _re.findall(r'^\[\[bin\]\][^\[]*?^name\s*=\s*"([^"]+)"', txt, _re.M | _re.S)
+    deps = _re.findall(r'^[A-Za-z0-9_-]+\s*=\s*\{[^}]*?path\s*=\s*"([^"]+)"', txt, _re.M)
+    return {"package": pkg, "bins": bins, "path_deps": deps}
+
+
+def _build_targets() -> list:
+    """→ [(产物文件名, [依赖的 src 目录…])]，依赖含**传递闭包**。"""
+    members = []
+    for cj in sorted(ROOT.glob("*/Cargo.toml")) + sorted(ROOT.glob("*/*/Cargo.toml")):
+        if cj.parent == ROOT:
+            continue  # 库根是 workspace 清单，不是成员
+        info = _parse_cargo(cj)
+        if info["package"]:
+            info["dir"] = cj.parent
+            members.append(info)
+    by_pkg = {m["package"]: m for m in members}
+    out = []
+    for m in members:
+        if not m["bins"]:
+            continue
+        dirs = [m["dir"] / "src"]
+        # 传递闭包：path 依赖的 crate 源码一变，本产物也该重建
+        seen, stack = set(), list(m["path_deps"])
+        while stack:
+            rel = stack.pop()
+            dep_dir = (m["dir"] / rel).resolve()
+            if dep_dir in seen:
+                continue
+            seen.add(dep_dir)
+            dirs.append(dep_dir / "src")
+            dep_cj = dep_dir / "Cargo.toml"
+            if dep_cj.exists():
+                stack.extend(_parse_cargo(dep_cj)["path_deps"])
+        for bin_name in m["bins"]:
+            out.append((bin_name + (".exe" if sys.platform == "win32" else ""), dirs))
+    return out
+
+
+TARGETS = _build_targets()
 
 
 def newest_src(dirs: list) -> tuple:

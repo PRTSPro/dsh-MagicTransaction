@@ -135,7 +135,9 @@ pub struct CryptoSummary {
     pub funding_paid: f64,
     pub realized_pnl: f64,
     pub liquidations: usize,
-    pub marks: BTreeMap<String, f64>,
+    /// **末态仍有仓**的标的数（口径层直接给，不让调用方从 trades 反推 ——
+    /// 反推会把"曾经开过仓"当成"现在持有"，2026-10-02 审查 CE-07 修）
+    pub open_positions: usize,
     /// 状态三件套输出信息（仅 `--emit-state` 时 `Some`）
     pub state: Option<crate::state_crypto::CryptoStateInfo>,
 }
@@ -286,6 +288,8 @@ fn apply_funding(
     done: &mut std::collections::HashSet<(String, String, u32)>,
     marks: &BTreeMap<String, f64>,
     clock: &FundingClock<'_>,
+    // 每标的的**结算游标**（见函数内真实费率分支的说明）
+    cursor: &mut std::collections::HashMap<String, usize>,
 ) {
     let (last_t, t, span_h) = (clock.last_t, clock.t, clock.span_h);
     if !cfg.funding_enabled {
@@ -301,11 +305,24 @@ fn apply_funding(
             let Some(series) = table.get(code) else {
                 continue; // 覆盖性在 run() 入口已 fail-closed 检查过
             };
-            for (st, rate, mark) in series {
+            // 🔴 **走游标，不每次全表扫**（2026-10-02 全项目审查 rust-strategy-06 修）：
+            // `series` 按 `funding_time` 升序，而原先每根 bar 都对**整个** series
+            // 线性扫一遍 —— 已结过的部分每 bar 白扫一次。实测边际 4.3 ns/行/bar，
+            // 外推 1m × 2 年 × 5 持仓 ≈ **47 秒纯开销**（取数本身才几秒）。
+            // 游标单调右移 ⇒ 摊还 O(1)；语义与逐行扫**逐位等价**：
+            //   `st <= t` 才结算、`st > last_t` 才算新（半开区间 (last_t, t]），
+            //   一旦 `st > t` 就 break（后面只会更晚）。
+            let cur = cursor.entry(code.clone()).or_insert(0);
+            while *cur < series.len() {
+                let (st, rate, mark) = &series[*cur];
+                if st.as_str() > t {
+                    break; // 该笔还没到结算时刻，后面的更晚
+                }
                 // 半开区间 (last_t, t]：既不漏（跨 bar 缺口也覆盖），也不重（同刻不重复结）
-                if st.as_str() > last_t && st.as_str() <= t {
+                if st.as_str() > last_t {
                     pf.apply_funding(code, *mark, *rate, 1);
                 }
+                *cur += 1;
             }
         }
         return;
@@ -530,6 +547,10 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
     let mut blocked: std::collections::HashSet<String> = std::collections::HashSet::new();
     // bar 跨度（小时）—— 固定费率资金费按它折算结算次数（1d → 3 次/天，见函数注释）
     let bar_span_h = infer_bar_span_hours(&bars_mem);
+    // 真实资金费的**每标的结算游标**（`symbol → series 内已处理到的下标`）——
+    // 见 `apply_funding` 里真实费率分支的说明（原先每 bar 全表扫，47 秒级开销）
+    let mut funding_cursor: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
 
     // ---------- 真实资金费表：加载 + **覆盖性 fail-closed 检查** ----------
     let funding: Option<FundingTable> = match &cfg.funding {
@@ -570,7 +591,7 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
         }
     }
 
-    for (t, code, bi, _ci) in &timeline {
+    for (ti, (t, code, bi, _ci)) in timeline.iter().enumerate() {
         let Some(bars) = bars_mem.get(code) else {
             continue;
         };
@@ -603,7 +624,20 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
 
         let price_close = bar.close;
         marks.insert(code.clone(), price_close);
-        blocked.clear(); // 新的一根 bar：解除上一根的强平封锁
+        // 🔴 **强平封锁只在「时刻推进」时解除，不是每根 bar**（2026-10-02 全项目审查 CE-06 修）。
+        //
+        // 原先写 `blocked.clear()` 放在这里（每根 bar 都清）⇒ 同一时刻多个标的时，
+        // 前一只的强平封锁会被后一只的 bar **清掉**。而 ③ 的决策批次已改为在
+        // **该时刻最后一根 bar** 上执行（见下方），所以封锁必须活到那一刻。
+        // 判据用时刻而不是 bar：语义是"这根 bar（这个时刻）内不得重开"。
+        let time_advanced = t.as_str() != last_t.as_str();
+        if time_advanced {
+            blocked.clear();
+        }
+        // 该时刻的**最后一根** bar 吗？（`timeline` 按 (time, code) 排序）
+        let is_last_of_time = timeline
+            .get(ti + 1)
+            .is_none_or(|(t2, ..)| t2.as_str() != t.as_str());
 
         // ① 资金费 —— **时刻推进时对所有持仓结算**，不是只结算当前这根 bar 的标的。
         //
@@ -626,6 +660,7 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
                     t,
                     span_h: bar_span_h,
                 },
+                &mut funding_cursor,
             );
             last_t = t.clone();
         }
@@ -655,6 +690,14 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
         //
         // 🔴 **两个坑都在这里，改动前先读完**：
         //
+        // ⓪ **只在该时刻的最后一根 bar 上执行**（2026-10-02 全项目审查 CE-06 修）：
+        //    `due` 按**时刻**索引，`remove(t)` 一次取走该时刻**全部标的**的决策；
+        //    而 ② 强平只查了"当前这根 bar 的标的" ⇒ 若在**第一根** bar 上就撮合，
+        //    非首根标的的强平检查会**晚于**它的成交，`blocked` 封锁对它们完全失效，
+        //    且结果随**标的名排序**漂移（AAA 排前面的那只有保护，后面的没有）。
+        //    改到最后一根后：该时刻所有标的的 ② 都跑完了，③ 才动手 —— 次序与
+        //    "资金费 → 强平 → 撮合 → 成交后复查"的承诺一致。
+        //
         // ① **必须 `remove` 而不是 `get`**：`due` 按**时刻**索引，而同一时刻可能有多根
         //    bar（多标的）。用 `get` 会让"每个同刻 bar 都把整批决策再执行一遍"
         //    —— 首版即如此，`max_positions` 用例当场判红（期望 1 笔开仓、实得 2 笔）。
@@ -665,7 +708,7 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
         //    83481 = BTC 的价位，ETH 当时才 2700）。单标的单测天然测不出来，
         //    是靠**真实双标的跑批**抓到的 —— 回归用例见
         //    `multi_symbol_fills_use_own_symbol_prices`。
-        if let Some(list) = due.remove(t) {
+        if is_last_of_time && let Some(list) = due.remove(t) {
             for pi in list {
                 let d = &decisions[plans[pi].di];
                 let Some(dbar) = plans[pi]
@@ -812,7 +855,9 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
         funding_paid: pf.funding_paid,
         realized_pnl: pf.realized_pnl,
         liquidations: liq_count,
-        marks,
+        // **末态仍有仓**的标的数 —— 直接读账本（pf.positions），
+        // 而不是从 trades 反推（那会把"曾经开过仓"当成"现在持有"，CE-07）
+        open_positions: pf.positions.len(),
         state: state_info,
     })
 }
@@ -907,13 +952,18 @@ fn execute(
         }
         (None, None) => (pf.cash * cfg.size_fraction, None),
     };
+    // 仓位上限：加仓不占新槽（与 A 股同语义）
+    //
+    // 🔴 **必须放在 `explicit_qty` 分支之前**（2026-10-02 全项目审查 CE-05 修）：
+    // 原先 `if let Some(n) = explicit_qty { ... return }` 在前面 ⇒ **带 `qty` 的决策
+    // 完全绕过 `--max-positions`**，而带 `frac`/缺省的决策受约束 —— 同一个参数
+    // 对两类决策一个生效一个不生效，且没有任何提示。
+    if cfg.max_positions > 0 && held.is_none() && pf.positions.len() >= cfg.max_positions {
+        return Err(format!("仓位已满（max-positions={}）", cfg.max_positions));
+    }
     if let Some(n) = explicit_qty {
         let tr = pf.open(code, direction, price, n, &bar.time, Some(lev))?;
         return Ok(trade_from_value(&tr, &bar.date, &bar.time));
-    }
-    // 仓位上限：加仓不占新槽（与 A 股同语义）
-    if cfg.max_positions > 0 && held.is_none() && pf.positions.len() >= cfg.max_positions {
-        return Err(format!("仓位已满（max-positions={}）", cfg.max_positions));
     }
     // 保证金 → 数量：size = margin × leverage / price
     let size = if price > 0.0 {
@@ -1012,6 +1062,46 @@ mod tests {
             liquidation_enabled: true,
             emit_state: None,
         }
+    }
+
+    /// 同 [ixture]，但决策带 **qty 列**（测显式数量路径；CE-05 用）。
+    fn fixture_qty(bars_rows: &[&str], dec_rows: &[&str]) -> (String, String) {
+        let dir = std::env::temp_dir().join(format!(
+            "adata_crypto_q_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bars = dir.join("bars.parquet");
+        let dec = dir.join("decisions.parquet");
+        let con = Connection::open_in_memory().unwrap();
+        con.execute(
+            &format!(
+                "COPY (SELECT * FROM (VALUES {}) AS v(ts_code, time, open, high, low, close, vol, amount)) \
+                 TO '{}' (FORMAT PARQUET)",
+                rows(bars_rows),
+                bars.to_string_lossy().replace('\'', "''")
+            ),
+            [],
+        )
+        .unwrap();
+        con.execute(
+            &format!(
+                "COPY (SELECT * FROM (VALUES {}) AS v(ts_code, time, action, qty)) \
+                 TO '{}' (FORMAT PARQUET)",
+                rows(dec_rows),
+                dec.to_string_lossy().replace('\'', "''")
+            ),
+            [],
+        )
+        .unwrap();
+        (
+            bars.to_string_lossy().to_string(),
+            dec.to_string_lossy().to_string(),
+        )
     }
 
     #[test]
@@ -1261,6 +1351,92 @@ mod tests {
         ));
         assert_eq!(broken, 0.0, "equity 表有行不满足恒等式");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 🔴 **同刻多标的时，「②强平」必须先于「③撮合」跑完**（2026-10-02 审查 CE-06 修）。
+    ///
+    /// `due` 按**时刻**索引，`remove(t)` 一次取走该时刻**全部标的**的决策；而 ② 强平只查
+    /// "当前这根 bar 的标的"。首版在**第一根** bar 上就撮合 ⇒ 非首根标的的强平检查**晚于**
+    /// 它的成交，`blocked` 封锁对它们完全失效，且**结果随标的名排序漂移**
+    /// （AAA 排前面的那只有保护、后面的没有）。
+    ///
+    /// ⚠️ **写这个用例踩到的坑**（值得留痕）：input.rs::load_view_inmem 只载入
+    /// **决策涉及的标的**（WHERE ts_code IN (SELECT DISTINCT ts_code FROM decisions)），
+    /// 所以"陪跑标的"必须**自己也有决策**才会进 	imeline —— 首版只给 BBB 决策，
+    /// 结果 AAA 压根不在时间轴上，用例在**修前也通过**（假绿）。
+    /// 这正是审查说的"测试与实现同源 ⇒ 抓不到同类错"的又一例。
+    ///
+    /// 本用例刻意让**排序靠后**的标的（`BBBUSDT` > `AAAUSDT`）被强平 —— 这正是修前
+    /// 唯一漏掉的形态。修前：该决策照常成交（新开一笔多仓）；修后：拒单。
+    #[test]
+    fn liquidation_blocks_same_time_reopen_even_for_later_sorted_symbol() {
+        let bars = [
+            // 陪跑标的：**必须自己也有决策**才会进 timeline（见上方说明）；价格恒定不会被强平
+            "'AAAUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'AAAUSDT','2026-10-01 00:01:00',100.0,100.0,100.0,100.0,0,0",
+            // BBB：t1 插针到 50（10 倍杠杆下远破强平价 ~90.36）
+            "'BBBUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BBBUSDT','2026-10-01 00:01:00',100.0,100.0,50.0,100.0,0,0",
+        ];
+        let dec = [
+            "'AAAUSDT','2026-09-30 00:00:00','buy'", // 仅为把 AAA 拉进 timeline
+            "'BBBUSDT','2026-09-30 00:00:00','buy'", // t0 建仓
+            "'BBBUSDT','2026-10-01 00:00:00','buy'", // t1 成交 —— 恰与该时刻的强平同刻
+        ];
+        let (b, d) = fixture(&bars, &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg();
+        c.leverage = 10.0;
+        c.size_fraction = 0.5;
+        c.taker_rate = 0.0;
+        c.maker_rate = 0.0;
+        let s = run(&store, &c).expect("run");
+
+        assert!(s.liquidations >= 1, "BBB 应被强平，liq={}", s.liquidations);
+        let blocked: Vec<_> = s
+            .rejects
+            .iter()
+            .filter(|r| r.reason.contains("刚被强平"))
+            .collect();
+        assert!(
+            !blocked.is_empty(),
+            "同刻重开应被封锁（修前这里为空 —— 决策在 AAA 那根 bar 上就成交了）。\
+             rejects={:?}",
+            s.rejects
+        );
+        assert_eq!(blocked[0].symbol, "BBBUSDT", "{:?}", blocked[0]);
+    }
+
+    /// 🔴 **带 qty 的决策也必须受 --max-positions 约束**（2026-10-02 审查 CE-05 修）。
+    ///
+    /// 原先 if let Some(n) = explicit_qty { ... return } 排在仓位上限检查**之前**
+    /// ⇒ **显式数量的决策完全绕过 --max-positions**，而 rac/缺省的受约束 ——
+    /// 同一个参数对两类决策一个生效一个不生效，且没有任何提示。
+    #[test]
+    fn explicit_qty_decisions_respect_max_positions() {
+        let bars = [
+            "'AAAUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BBBUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+        ];
+        // 两条**都带 qty**：第一条占满唯一槽位，第二条应被拒
+        let dec = [
+            "'AAAUSDT','2026-09-30 00:00:00','buy',10",
+            "'BBBUSDT','2026-09-30 00:00:00','buy',10",
+        ];
+        let (b, d) = fixture_qty(&bars, &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg();
+        c.max_positions = 1;
+        c.taker_rate = 0.0;
+        c.maker_rate = 0.0;
+        let s = run(&store, &c).expect("run");
+
+        assert_eq!(s.trades.len(), 1, "只应成交 1 笔（槽位=1）：{:?}", s.trades);
+        assert!(
+            s.rejects.iter().any(|r| r.reason.contains("仓位已满")),
+            "第二条带 qty 的决策应被仓位上限拒掉（修前它会照常成交）：rejects={:?}",
+            s.rejects
+        );
     }
 
     #[test]
@@ -1810,6 +1986,49 @@ mod tests {
         assert!(
             (s.funding_paid - want).abs() < 1e-4,
             "缺口内两次结算都应结：实得 {} 期望 {want}",
+            s.funding_paid
+        );
+    }
+
+    /// 🔴 **资金费游标跨多次时刻推进仍逐位正确**（2026-10-02 审查 rust-strategy-06 修）。
+    ///
+    /// 原实现每次时刻推进都对**整个** series 线性扫一遍（升序表 ⇒ 已结过的部分每 bar 白扫），
+    /// 实测边际 4.3 ns/行/bar，外推 1m × 2 年 × 5 持仓 ≈ **47 秒**纯开销。
+    /// 改成每标的单调右移的游标后，必须保证：**每笔结算恰好结一次、不漏不重**。
+    ///
+    /// 本用例刻意让结算散落在**多次**时刻推进上（3 根日线 × 5 笔结算）——
+    /// 游标写错（比如忘了 break、或越过后回头）在这里会立刻显形。
+    #[test]
+    fn funding_cursor_is_exact_across_multiple_time_advances() {
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-02 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-03 00:00:00',100.0,100.0,100.0,100.0,0,0",
+        ];
+        let dec = ["'BTCUSDT','2026-09-30 00:00:00','buy'"];
+        let (b, d) = fixture(&bars, &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let fund = funding_fixture(&[
+            // 落在 (10-01, 10-02] 的两笔
+            "'BTCUSDT','2026-10-01 08:00:00',0.0001,100.0",
+            "'BTCUSDT','2026-10-01 16:00:00',0.0001,100.0",
+            // 落在 (10-02, 10-03] 的两笔
+            "'BTCUSDT','2026-10-02 08:00:00',0.0001,100.0",
+            "'BTCUSDT','2026-10-02 16:00:00',0.0001,100.0",
+            // 10-03 08:00 > 最后一根 bar(10-03 00:00) ⇒ **不该被结**
+            "'BTCUSDT','2026-10-03 08:00:00',0.0001,100.0",
+        ]);
+        let mut c = cfg();
+        c.funding_enabled = true;
+        c.funding = Some(fund);
+        c.leverage = 1.0;
+        let s = run(&store, &c).expect("run");
+        let size = round_n(50_000.0 / 100.0, 6);
+        // 恰好 4 笔（第 5 笔还没到结算时刻）
+        let want = round_n(size * 100.0 * 0.0001 * 4.0, 6);
+        assert!(
+            (s.funding_paid - want).abs() < 1e-4,
+            "应恰好结 4 笔（第 5 笔晚于末根 bar，不该结）：实得 {} 期望 {want}",
             s.funding_paid
         );
     }

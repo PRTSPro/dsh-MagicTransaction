@@ -198,6 +198,19 @@ impl PfCrypto {
         if !is_positive_finite(size) {
             return Err(format!("ValueError: 数量须为正（取整到 6 位后为 {size}）"));
         }
+        // 🔴 **价必须校验**（2026-10-02 全项目审查 CE-12 补）：原先只校验 `direction`/`size`/`lev`，
+        // `price` 直接进 `apply_slippage` → 若为 0 或负，`margin = size×price/lev` 会算出
+        // **0 或负保证金**，仓位白拿、权益虚高，且不会有任何报错。
+        //
+        // 可达性说明：当前库内 K 线 ≤0 价 **0 行**（`build-biz` 有"不可能值"过滤，
+        // 加密侧落地也做了同款过滤），所以这条**当前不可达** —— 但 `PfCrypto` 是**口径层**，
+        // 会被将来的调用方（新数据源 / 手工快照 / 研究脚本）直接使用，
+        // 把"账本不接受非法价"钉在账本里，比依赖每个调用方自觉更可靠。
+        if !is_positive_finite(price) {
+            return Err(format!(
+                "ValueError: 价格须为正的有限数，实际 {price}（否则保证金会算成 0 或负）"
+            ));
+        }
         let lev = leverage.unwrap_or(self.leverage);
         if !is_positive_finite(lev) {
             return Err(format!("ValueError: 杠杆须为正，实际 {lev}"));
