@@ -30,8 +30,16 @@ STRATEGY_EXE = os.environ.get(
 def _run_exe(exe: str, bars: str, decisions: str, fill_mode: str, defer_max: str,
              extra: list[str] | None = None) -> dict[str, Any]:
     """调 strategy.exe backtest，返回 envelope data（失败 → BadArgs）。"""
+    extra = list(extra or [])
     cmd = [exe, "backtest", "--bars", bars, "--decisions", decisions,
-           "--fill-mode", fill_mode, "--defer-max", defer_max, *(extra or []), "--json"]
+           "--fill-mode", fill_mode]
+    # 🔴 `--defer-max` **只在 A 股侧注入**（2026-10-02 全项目审查 rust-strategy-02）：
+    # 它是 A 股专属（"推迟成交上限"，配合涨跌停/停牌），加密 7×24 无此概念。
+    # 引擎侧现在对异域旗标 **fail-closed**（bad_args），而本函数原先**恒定**注入它
+    # ⇒ 加密 run 会被直接拒掉。判据用 `extra` 里有没有 `crypto`（即 `--market crypto`）。
+    if "crypto" not in extra:
+        cmd += ["--defer-max", defer_max]
+    cmd += extra + ["--json"]
     r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if not r.stdout.strip():
         raise BadArgs(f"回测无输出 rc={r.returncode}: {r.stderr[:400]}")

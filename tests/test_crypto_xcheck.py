@@ -97,7 +97,9 @@ def main() -> int:
     print("== 3. 跑加密引擎（无成本 / 无资金费 / 无强平 / 1 倍杠杆 / 次日收盘成交）==")
     cmd = [EXE, "backtest", "--market", "crypto",
            "--bars", bars, "--decisions", dec,
-           "--fill-mode", "next_close", "--defer-max", "0",
+           # ⚠️ 加密侧**不能**传 `--defer-max`（A 股专属；引擎自 2026-10-02 起对异域旗标
+           # fail-closed —— 见 main.rs::run_backtest 的注释）
+           "--fill-mode", "next_close",
            "--capital", "1000000", "--size-fraction", "1.0", "--max-positions", "1",
            "--leverage", "1",
            "--taker-rate", "0", "--maker-rate", "0", "--slippage", "0",
