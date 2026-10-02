@@ -53,7 +53,9 @@ strategy —— A-data 策略层（阶段 3：撮合引擎）
                   除权日开盘前调整持仓（分红入现金 / 配股（现金不足放弃）/ 送转翻股数摊薄成本），
                   当日涨跌停基准用除权参考价 —— 不开则除权日持仓会凭空跳空
   --no-xdxr       关闭除权除息会计层（等价于事件表不存在：旧行为逐位一致）
-  --trial         试跑模式（须配合 --emit-state）
+  --trial         试跑标记（须配合 --emit-state；**不改变撮合行为**，只在 --json 里回显
+                  trial=true 供调用方区分试跑/终跑 —— 真正的试跑语义由调用方传
+                  `--capital`/`--size-fraction`/`--max-positions` 决定，见 pipeline.py）
   --emit-state    状态三件套输出目录（trades/positions/equity parquet —— manage 契约 §2）
   --top           人读输出展示的前 N 笔交易（默认 20）
   --json          机器接口（envelope schema=1）
@@ -115,6 +117,13 @@ struct BacktestArgs {
 
 fn cmd_backtest(args: &[String]) -> ExitCode {
     let command = "backtest";
+    // 子命令级 --help（2026-10-01 全项目 review 补齐）：此前 `strategy backtest --help`
+    // 报「未知参数 --help」rc=2 —— AGENTS.md 的「子命令级 --help 可用（退出 0）」当时只
+    // 覆盖 md_tools，而本二进制是回测的机器入口，缺 --help 会让 Agent 只能靠猜参数。
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        print!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
     match parse_backtest(args) {
         Err(e) => {
             let (code, ec) = emit::classify(&e);
@@ -245,10 +254,6 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
                     .map_err(|_| format!("bad_args: --max-positions 非整数: {v}"))?;
             }
             "--trial" => a.trial = true,
-            "--emit-state" => a.emit_state = take(&mut i, "--emit-state")?,
-            "--xdxr" => a.xdxr = take(&mut i, "--xdxr")?,
-            "--no-xdxr" => a.xdxr = String::new(),
-            "--json" => a.json = true,
             other if other.starts_with('-') => {
                 return Err(format!("bad_args: 未知参数 {other}"));
             }
