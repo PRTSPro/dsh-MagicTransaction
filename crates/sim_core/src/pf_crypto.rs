@@ -341,8 +341,24 @@ impl PfCrypto {
         let payment = crypto::funding_fee(p.size, mark_price, rate, p.direction, settlements);
         // payment > 0（多头付）→ 现金减少；payment < 0（多头收）→ 现金增加
         self.cash -= payment;
-        // 逐仓：保证金同步吸收（与参考实现 `_isolated_margins[symbol] -= payment` 一致）
-        p.margin -= payment;
+        // 🔴 **不要再动 `p.margin`**（2026-10-02 修的真 bug，权益被扣两次）
+        //
+        // 曾写成「逐仓：保证金同步吸收」，照抄参考实现的
+        // `self._isolated_margins[symbol] -= payment`。但**参考实现的权益不读那个 dict**：
+        //     locked_margin = sum(self._calc_margin(sym, size, entry_price, leverage) ...)
+        //     wallet_balance = self.capital + locked_margin
+        // —— 它按 `size×entry/lev` **重算**保证金，`_isolated_margins` 只用于上报
+        // `PositionState.isolated_margin`。故参考实现里资金费只经 `capital` 影响权益**一次**。
+        //
+        // 本实现的 `equity()` 直接加 `p.margin`，而 `close()` 又按 `p.margin` 比例还给现金
+        // （`cash += released + pnl - fee`）⇒ 同扣两处，一来一回净 **−2×payment**。
+        //
+        // 实测（`_probe_funding2.py`，名义 5 万 × 0.1% × 2 次）：`funding_paid=100`
+        // 而权益掉 **200**，比值 2.0000。修后为 1.0000。
+        //
+        // 强平判定**不受影响**：`check_liquidation` 是纯价格判定
+        // （`crypto::check_liquidation_with(size, entry, direction, leverage, adverse, mmr)`），
+        // 从头到尾不读 `p.margin` —— 故这里保持保证金为名义值也不会削弱风控。
         self.funding_paid += payment;
         payment
     }
@@ -510,6 +526,86 @@ mod tests {
         assert!((paid2 + 6.0).abs() < 1e-9, "空头收 6（现金流为负支出）");
         // settlements=0 → 不动账
         assert_eq!(pf.apply_funding("BTCUSDT", 60_000.0, 0.0001, 0), 0.0);
+    }
+
+    /// 🔴 **资金费只能让权益掉 1×payment**（2026-10-02 修的真 bug：曾掉 2×）。
+    ///
+    /// 起因是 `apply_funding` 里除 `cash -= payment` 外还照抄参考实现写了
+    /// `p.margin -= payment`。但参考实现的权益**不读**那个 dict —— 它按
+    /// `_calc_margin(size, entry_price, leverage)` **重算** `locked_margin`。
+    /// 本实现的 `equity()` 直接加 `p.margin`，`close()` 又按 `p.margin` 还给现金
+    /// ⇒ 一来一回净 −2×payment。
+    ///
+    /// 本测试同时钉住**两条**：① 单次结算的权益差 == payment；
+    /// ② **平仓后**的现金差 == payment（防止"只在开仓期间对、平仓时又错"）。
+    #[test]
+    fn funding_hits_equity_exactly_once() {
+        let mk = || {
+            let mut pf = PfCrypto::new(100_000.0);
+            pf.slippage = 0.0;
+            pf.taker_rate = 0.0;
+            pf.maker_rate = 0.0;
+            // 名义 5 万：50000/60000 手 → 用 size 直接给 0.5
+            pf.open("BTCUSDT", 1, 60_000.0, 0.5, "t0", Some(1.0))
+                .unwrap();
+            pf
+        };
+        let mut marks = BTreeMap::new();
+        marks.insert("BTCUSDT".to_string(), 60_000.0);
+
+        // 无资金费基线
+        let base = mk();
+        let eq0 = base.equity(&marks);
+
+        // 结两次 0.1%：payment = 0.5 × 60000 × 0.001 × 2 = 60
+        let mut with = mk();
+        let paid = with.apply_funding("BTCUSDT", 60_000.0, 0.001, 2);
+        assert!((paid - 60.0).abs() < 1e-9, "实付应为 60，得 {paid}");
+        let eq1 = with.equity(&marks);
+        assert!(
+            ((eq0 - eq1) - paid).abs() < 1e-9,
+            "权益应恰好掉 1×payment={paid}，实际掉 {}（≈2× 说明又被扣了两次）",
+            eq0 - eq1
+        );
+
+        // 平仓后：现金差也应 == payment（保证金按名义值归还）
+        let base_cash = {
+            let mut b = mk();
+            b.close("BTCUSDT", 60_000.0, None, "t1").unwrap();
+            b.cash
+        };
+        let with_cash = {
+            let mut w = mk();
+            w.apply_funding("BTCUSDT", 60_000.0, 0.001, 2);
+            w.close("BTCUSDT", 60_000.0, None, "t1").unwrap();
+            w.cash
+        };
+        assert!(
+            ((base_cash - with_cash) - paid).abs() < 1e-9,
+            "平仓后现金差应为 1×payment={paid}，实际 {}",
+            base_cash - with_cash
+        );
+    }
+
+    /// 资金费**不该**削弱强平判定 —— 强平是纯价格判定，不读 `p.margin`。
+    #[test]
+    fn funding_does_not_change_liquidation_price() {
+        let mut a = PfCrypto::new(100_000.0);
+        a.slippage = 0.0;
+        a.open("BTCUSDT", 1, 60_000.0, 0.5, "t0", Some(10.0))
+            .unwrap();
+        let mut b = PfCrypto::new(100_000.0);
+        b.slippage = 0.0;
+        b.open("BTCUSDT", 1, 60_000.0, 0.5, "t0", Some(10.0))
+            .unwrap();
+        b.apply_funding("BTCUSDT", 60_000.0, 0.01, 6); // 大额资金费
+        for px in [59_000.0, 57_000.0, 55_000.0, 54_500.0, 54_000.0] {
+            assert_eq!(
+                a.check_liquidation("BTCUSDT", px).unwrap(),
+                b.check_liquidation("BTCUSDT", px).unwrap(),
+                "价格 {px} 处的强平判定不该因资金费而变"
+            );
+        }
     }
 
     #[test]

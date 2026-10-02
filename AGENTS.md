@@ -33,7 +33,7 @@
 | v2 管线配方（日更十步 / 质检 / 财务） | .agents/docs/高频任务配方.md |
 | CLI 接口规范（envelope schema=1 / 退出码 0-3 / status 口径） | .agents/docs/CLI接口规范.md |
 | 已知陷阱全集（动手前命中场景先查） | .agents/docs/已知陷阱.md |
-| **全项目门禁 / 交付前自检**（数据层 T1~T10 · 池库 · **加密域** · 技能 · 健康检查 · 策略层 7 套件 · Rust 四环） | `scripts\v2\质检\门禁.py [--fast] [--json]`（2026-10-01 review #28 新增；**2026-10-02 加入加密域，共 8 个域**） |
+| **全项目门禁 / 交付前自检**（数据层 T1~T10 · 池库 · **加密域** · 技能 · 健康检查 · 策略层 8 套件 · Rust 四环） | `scripts\v2\质检\门禁.py [--fast] [--json]`（2026-10-01 review #28 新增；**2026-10-02 加入加密域，共 8 个域**） |
 | 工作区目录 / 命名 / 存放边界细则 | .agents/docs/文件与工作区约定.md |
 | sim_train 迁移进度 / 契约映射（Python→Rust） | .agents/docs/sim_train迁Rust契约映射.md |
 | 回测产物规范（策略层，参照 CHESHI 规则） | .agents/docs/回测产物规范.md |
@@ -107,8 +107,7 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4311 交易日，202
 > **刻意不重叠**，故可共用同一个 universe 键）；`CONFIG.freq` 必须与 bars 粒度一致
 > （1d→`day` / 1h→`60min` / 1m→`1min`），**不一致即 bad_args**。
 > ⚠️ **两域不混跑**（fail-closed）：universe 里同时有 `crypto:` 与 `pool:`/裸代码 → 报错；
-> 加密不支持 `bars_intraday` / `universe_mode="daily"` / `manage(ctx)` 两遍路径
-> （最后一条：引擎侧 `--emit-state` 已就绪，卡在 Python 侧 `managed.py` 的 A 股语义，见下）。
+> 加密不支持 `bars_intraday` / `universe_mode="daily"`（A 股专用机制）。
 > 示例策略 `apps\strategy\examples\crypto_momentum.py`（**同时是两域语义差异的活文档**）。
 > 🔴 **决策是「朝目标走一步」，不是「一步到位」**（2026-10-02 实测修正，此前文档写错过）：
 > `buy` = 无仓开多 / 持多加多 / **持空平空**；`sell` = 无仓开空 / 持空加空 / **持多平多**。
@@ -125,9 +124,25 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4311 交易日，202
 > `equity(date,cash,equity,margin_used,unrealized)`。
 > ⚠️ 是**引擎账本的逐 bar 快照**（A 股那版是重放）—— 独立性由 `returns_oracle` 对拍承担。
 > ⚠️ **规模守卫**：持仓行 > 200 万即 bad_args（1m × 多标的 × 长区间会爆量），不静默截断。
-> ⚠️ **卡点下移到 Python 侧**：`managed.py` 按 A 股语义写（`qty: Int64`/`ts_code`/复权因子/
-> `ctx.sell(qty:int)`），直接喂加密状态表会静默错判 → `manage(ctx)` 两遍路径**仍 fail-closed**，
-> 需单开 `managed_crypto`。
+> **manage(ctx) 两遍路径已打通**（2026-10-02 第 9 轮）：单开
+> `apps\strategy\managed_crypto.py`（**不复用** `managed.py` —— 后者是 A 股语义：
+> `qty Int64`/恒多头/复权因子/`ctx.sell(qty:int)`）。
+> **决策文件契约两域相同**（引擎 `input.rs`：`ts_code,time,action`+`qty`/`frac`），
+> 故 `merge`/`write_decisions` **原样复用**，只单开**状态读取 + ctx**。
+> 🔴 **止损必须带方向**：多头亏在价跌、空头亏在价涨 —— 不加方向就是错的。
+> `ctx.close(sym)` 按当前方向自动选 action（多→`sell`/空→`buy`），
+> **空仓调用直接报错**（空仓发 `sell` 是**开空**，不是平仓）；
+> `ctx.target(sym,"short")` 自动展开反手所需的**两条**决策。
+> 状态三件套加载时**逐列断言**（缺列或混入 A 股列即 bad_args），不让 A 股状态表静默通过。
+> 示例 `apps\strategy\examples\crypto_manage_demo.py`（双向止损）；
+> 实测 3 个月 3 标的：events 2131 / decisions 42 / rounds 3 / **converged=True** / manage_rejects 0。
+> 🔴 **资金费曾把权益扣两次**（同轮修的真 bug）：`apply_funding` 除 `cash -= payment` 外还照抄
+> 参考实现写了 `p.margin -= payment`，但**参考实现的权益不读那个 dict**
+> （它按 `_calc_margin(size, entry, lev)` **重算** `locked_margin`）——
+> 本实现 `equity()` 直接加 `p.margin`、`close()` 又按 `p.margin` 还现金 ⇒ 净 **−2×payment**。
+> 实测（名义 5 万 × 0.1% × 2 次）权益掉 **200** 而实付 **100**，比值 2.0000；修后 1.0000。
+> 回归 `funding_hits_equity_exactly_once`（含**平仓后**现金差）+ `funding_does_not_change_liquidation_price`
+> （强平是纯价格判定，不读 `p.margin`，故去掉那行不削弱风控）。
 > **回测冻结 K 线库 `ducklake_bt\` 已于 2026-09-29 退役删除**（2026-09-27 新增 → 2026-09-29 迁 lake
 > 完成并逐表对拍 PASS：8 表 / `day_qfq` 1,467 万行 · `min5_qfq` 5.35 亿行、2016~2026 **前复权**
 > 5/15/30/60min + 日线 2009 起、锚定 2026-09-24，**曾 22.16 GB**；与旧 `backtest_kline.duckdb` 一并
@@ -292,7 +307,8 @@ review #56 的数，原写"16 个脚本"曾把 `lakedb.py` 里的**定义**也�
    `ducklake_bt` 冻结库退役删除、`bars="kline"` fail fast；新增收益率路径 oracle
    `apps\strategy\returns_oracle.py`（因子研究快路径 + 撮合引擎的独立验收基准；**2026-09-30 起有 CLI**：`python -m strategy returns --bars F --weights F`（**须在 `F:\A-data\apps` 下运行**，否则 `No module named strategy`），此前只能 import）；
    策略层测试总入口 **`apps\strategy\tests\run_all.py`**（2026-10-01 review #4 新增：core/manage/universe/loop/reports **5 套件 154 例**，
-   退出码可作门禁；**2026-10-02 增 `crypto`(49) 与 `crypto_xcheck`(10) → 7 套件 213 例**）；
+   退出码可作门禁；**2026-10-02 增 `crypto`(49) / `crypto_xcheck`(10) / `crypto_manage`(31) → 8 套件 244 例**；
+   `crypto_manage` 含**端到端真跑一次加密两遍管线**（~60s，是套件里最慢的一个））；
    改造记录与三种口径对拍 `工作区\回测复权口径_20260929\实施记录_复权口径改造.md`。
    财务 PIT 口径下推为**口径正本** `apps\strategy\fin_sql\fin_point_views.sql`（事件溯源，
    消除旧快照的更正公告/年报晚公告/窗口起点塌缩/生效日平局四类前视与任意性），
