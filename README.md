@@ -28,6 +28,7 @@ A 股分钟级行情数据库（事实层 Parquet + **五个 DuckLake**：业务
 | `ducklake_fin\` | **财务库 lake**（2026-09-29 迁，原 `financial.duckdb` 已于 2026-09-29 删除）：`tsh_*` tushare 九表冻结基线（止 2026-09-19）；`src_gpcw` 通达信期文件 120 期原始层；`dic_gpcw_item` 字典；`v_gpcw_core` 核心视图；`ind_calc` 39 个自产指标；`ann_*` 公告事件；`ann_pdf_files` PDF 索引；`fin_ttm_ev`/`fin_share_ev`/`fin_point_meta` 财务时点事件表（2026-09-28 直连改造新增，口径正本 `apps\strategy\fin_sql\fin_point_views.sql`，由 `scripts\v2\落地\财务时点事件落地.py` 重建） | 1.7 GB（21 表；旧库 2.0 GB） |
 | `ducklake_pools\` | **股票池 lake**（2026-09-29 迁，原 `pools.duckdb` 已于 2026-09-29 删除）：`pools`（池元数据 kind=static/rule + provenance）/ `pool_members`（**区间制成员** valid_from~valid_to）/ `pool_log`（变更留痕）/ 侧表 `index_cons_history`、`np_growth2*_intervals` / 视图 `v_pool_now`；由 `strategy pool` CLI 管理（12 子命令，`--db` 默认即本目录），策略 `CONFIG.universe = ["pool:<名>"]` 一行引用；在役 40 池（真时点：`all_listed`/`mainboard`/`csi800_mainboard`/中证宽基族 `csi300_pit`·`csi500_pit`·`csi800_pit`·`csi1000_pit`·`csi_a500_pit`/预增池 `np_growth2_mainboard`·`np_growth2v2_mainboard`/**B2 专用池 `b2_lowvol_800`**（2026-10-01：中证800真时点 ∩ 上月末60日波动率∈(1.2%,3%)，月度调仓））；逐日成分 = `universe_mode="daily"` → `bars.in_universe`；体检/台账 `scripts\v2\质检\池库体检.py` | 2.3 MB（40 池 / 77,363 区间行） |
 | `ducklake_idx\` + `parquet_v2\index_day\` | **指数日线库**（2026-09-25 新增，2026-09-29 迁 lake）：19 只 = 9 宽基 + 10 中证行业（上证指数 1990-12-19 起）；`idx_day` + `index_universe` + `import_log`；视图 `raw_index_day`、`week_idx` 周K；腾讯 fqkline 免费源，独立库与业务层并行互不影响 | 97,171 行，至 9/30 |
+| `ducklake_crypto\` | **加密库 lake**（2026-10-02 新增，**第 7 个 lake**，`key=crypto`）：`kline`（K 线 symbol×freq×ts）/ `funding`（资金费 per-8h）/ `open_interest`（持仓量）/ `long_short`（多空比三口径）/ `taker_ratio`（主动买卖量）/ `symbol_meta`（标的静态信息）/ `import_log`（幂等账本）；Binance U 本位永续免费公共源（**无需 API key**，**必须走代理**）；落地 `scripts\v2\落地\加密日更.py`，CLI `md_tools crypto status\|query\|overview`，质检 `scripts\v2\质检\加密质检.py`（已挂门禁）；**独立成域，不与 A 股混合**——UTC naive 时间、日频 = UTC 日、绩效年化 365（A 股 244），回测走 `strategy backtest --market crypto`。⚠️ 持仓量/多空比/主动买卖量交易所**只保留最近 30 天** | 0.9 MB / 11,822 K线行（2026-10-02 实测，BTC+ETH） |
 | ~~`ducklake_bt\`~~ | **回测冻结 K 线库 —— 已退役删除**（2026-09-29；2026-09-27 新增 → 2026-09-29 迁 lake 并逐表对拍 PASS，**曾 22.16 GB**）：`day_qfq`（2009 起供预热）/ `min5/15/30/60_qfq`（2016 起）+ `qfq_factor` + `stock_universe` + `meta`（`day_qfq` 曾 14,673,637 行 / `min5_qfq` 曾 534,803,390 行，对拍记录 `工作区\数据库DuckLake化_20260929\对拍记录_bt.md`）；口径 `qfq = 后复权 ÷ f_end`（每码全年份因子末值），锚定 2026-09-24。**退役理由**：它冻的是**前复权视图**（不可复现、改区间就改价）；行业做法是冻不可变事实 = 原始价 + 因子 + 公司行为表 —— 事实层 + `ducklake\raw_adj_factor` + `parquet_v2\xdxr\` 已齐备，业务层覆盖更广（分钟 2009-01-05 起）且现场装配 1.6s。建库/验证脚本归档 `工作区\回测复权口径_20260929\_退役归档\`；`bars="kline"` 已 fail fast | 已删除（F 盘可用 624.6 GB） |
 | `报告\回测\` | 回测产物区：`<策略名>\<运行时刻>_<区间>_<模式>\` 每轮 9 件套（metrics/run/report/trades/equity/benchmark/performance.png/decisions/state），检索 `python -m strategy runs list [策略名] [--json]`（**须在 `F:\A-data\apps` 下运行**）；规范正本 `.agents\docs\回测产物规范.md`；不入 git | 2026-09-24 新增 |
 | `ann_pdf\` | 公告原文 PDF 滚动归档（按季清理文件，索引永久） | — |
@@ -45,18 +46,19 @@ A 股分钟级行情数据库（事实层 Parquet + **五个 DuckLake**：业务
 
 ```python
 import sys; sys.path.insert(0, r"F:\A-data\scripts\v2")
-from lakedb import lake_attach          # 5 个在役 lake 的统一挂载层（注册项六条，含已退役的 bt；ADATA_DB_MODE=legacy 回落旧单体库）
+from lakedb import lake_attach          # 6 个在役 lake 的统一挂载层（注册项七条，含已退役的 bt；ADATA_DB_MODE=legacy 回落旧单体库）
 
 con = duckdb.connect()                  # 内存库；内部 LOAD ducklake + LOAD sqlite
 lake_attach(con, "biz", ro=True, use=True)     # 业务层 → USE biz
-lake_attach(con, "ind", ro=True, use=False)    # 指标库 → ind.<表> 前缀；fin/idx/pools/bt 同理
+lake_attach(con, "ind", ro=True, use=False)    # 指标库 → ind.<表> 前缀；fin/idx/pools/crypto 同理
 con.execute("PRAGMA preserve_insertion_order=false")
 con.execute("SELECT * FROM minute_15_adj WHERE ts_code='600519.SH' ORDER BY trade_time").fetchdf()
 con.execute("SELECT * FROM minute_60_adj WHERE ts_code='600519.SH' AND trade_time >= '2026-09-17'").fetchdf()
 ```
 
 - lake 注册表：`biz`=`ducklake\`（后复权业务层）/`fin`=`ducklake_fin\`/`idx`=`ducklake_idx\`/
-  `pools`=`ducklake_pools\`（别名 `pool`）/`ind`=`ducklake_ind\`/`bt`=`ducklake_bt\`（**目录已于
+  `pools`=`ducklake_pools\`（别名 `pool`）/`ind`=`ducklake_ind\`/`crypto`=`ducklake_crypto\`/
+  `bt`=`ducklake_bt\`（**目录已于
   2026-09-29 退役删除**，注册项暂留、挂载会失败——回测数据源见 §4 策略层行）；
   `ro=True` 只读挂载，写方 `ro=False`；手写等价形态 = `ATTACH 'ducklake:sqlite:<catalog.db>'
   AS <别名> (DATA_PATH '<dir>\data'[, READ_ONLY]) → USE <别名>`
@@ -64,6 +66,24 @@ con.execute("SELECT * FROM minute_60_adj WHERE ts_code='600519.SH' AND trade_tim
 - 单只/短窗口查**业务层**（快 2~34 倍）；大时间窗全市场扫描查**事实层** `parquet_v2\1min\`（快 ~10 倍，分区剪枝）
 - 指标现算（任意频率/标的/区间，不进库）：`md_tools.exe query-ind --freq 5min --codes 600519.SH --start 20260901 --end 20260918`
 - 大结果集先 `PRAGMA preserve_insertion_order=false` 并设 `memory_limit`
+
+**加密域**（`ducklake_crypto`，独立 CLI，与 A 股同契约同风格）：
+
+```bash
+set MD=F:\A-data\scripts\md_tools\target\release\md_tools.exe
+%MD% crypto status                       # 各表水位/滞后（只读不联网；「落后」按更新节奏判，缺省 26h）
+%MD% crypto overview                     # 市场总览：最新价/24h/资金费+年化/持仓量/多空比/主动买占比
+%MD% crypto query --symbol BTCUSDT --freq 1m --start 2026-10-01 --end 2026-10-01 --out bars.parquet
+```
+
+```python
+lake_attach(con, "crypto", ro=True, use=True)   # 或 Python 直连（UTC naive 时间戳）
+con.execute("SELECT * FROM kline WHERE symbol='BTCUSDT' AND freq='1m' ORDER BY ts").fetchdf()
+```
+
+- ⚠️ 三条硬边界：时间 **UTC naive**（日频 = UTC 日，与 A 股交易日**正交**）·
+  资金费 **per-8h 小数**，年化 = `rate × 3 × 365` · 持仓量/多空比/主动买卖量**交易所只留最近 30 天**
+- 回测：`strategy.exe backtest --market crypto ...`（年化 365、支持做空与杠杆、逐 8h 资金费、逐 bar 强平）
 
 ## 3. 日常运维
 
@@ -73,9 +93,13 @@ con.execute("SELECT * FROM minute_60_adj WHERE ts_code='600519.SH' AND trade_tim
 > ⚠️ 此前「工作日 17:00 定时任务（2026-09-28 首跑全绿）」的说法未获实测支持：2026-09-30 实测 DSH 任务存储中无该任务，且 09-29（周二交易日）数据未落地。
 
 十步串行：`分钟腾讯日更` → `通道巡检` → 因子（`复权因子xdxr.py` 延续模式，2026-09-29 起免费主链）
-→ `build-biz --date` → `派生频率落地` → `指数日线腾讯` → `build-ind day/30min` → 财务域四步 → `财务时点事件落地`
-→ **整仓快照**（`backup snapshot` + `backup verify`，**固定在 ⑧ 之后**；写方收尾会自动触发 `backup auto` 判定，**⑨ 步仍是正式快照点**）→ **`lake-maintain` lake 维护**（过期快照 + 清理无引用数据文件）→ 质检（`run_all` T1~T10 + `健康检查` + `财务质检`）。
+→ `build-biz --date` → `派生频率落地` → `指数日线腾讯` → **`加密日更`（⑥b，独立域）** → `build-ind day/30min` → 财务域四步 → `财务时点事件落地`
+→ **整仓快照**（`backup snapshot` + `backup verify`，**固定在 ⑧ 之后**；写方收尾会自动触发 `backup auto` 判定，**⑨ 步仍是正式快照点**）→ **`lake-maintain` lake 维护**（过期快照 + 清理无引用数据文件）→ 质检（`run_all` T1~T10 + `加密质检` + `健康检查` + `财务质检`）。
 （**⑨b `mirror --verify` 镜像刷新已退役**，2026-09-29：指标消费直连 `ducklake_ind\`，MVCC 无需镜像。）
+
+> **⑥b 加密域与 A 股完全独立**（自有源/自有 UTC 日历/自有 lake）：它失败**不阻断** A 股十步，
+> 反之亦然；`md_tools status` 的 `crypto` 节也**只报不判**（两个故障域不串线）。
+> ⚠️ 加密源**必须走代理**（直连 DNS 被污染），且**不需要任何 API key**。
 
 关键命令（v2 自包含环境 `F:\A-data\.venv\Scripts\python.exe`）：
 
@@ -90,6 +114,7 @@ F:\A-data\scripts\md_tools\target\release\md_tools.exe build-biz --date 20260918
 %PY% F:\A-data\scripts\v2\落地\派生频率落地.py            # ⑤ 派生频率对账补齐（幂等）
 F:\A-data\scripts\md_tools\target\release\md_tools.exe archive-month --ym 202609   # ⑤b 月归档（次月首个交易日执行，2026-10-08 归档 202609）
 %PY% F:\A-data\scripts\v2\落地\指数日线腾讯.py            # ⑥ 指数日线（ducklake_idx lake，缺日自动回补）
+%PY% F:\A-data\scripts\v2\落地\加密日更.py                # ⑥b 加密域（ducklake_crypto，独立；缺省补最近 3 个 UTC 日；逗号列表要加引号）
 F:\A-data\scripts\md_tools\target\release\md_tools.exe build-ind --freq day --date 20260918    # ⑦ 指标
 F:\A-data\scripts\md_tools\target\release\md_tools.exe build-ind --freq 30min --date 20260918
 %PY% F:\A-data\scripts\v2\落地\财务免费源日更.py          # ⑧a 财务免费源（gpcw）
@@ -101,8 +126,10 @@ F:\A-data\scripts\md_tools\target\release\md_tools.exe backup snapshot   # ⑨ �
 F:\A-data\scripts\md_tools\target\release\md_tools.exe backup verify <stamp>   # ⑨ 紧随核验（不过 → 非零退出码）
 F:\A-data\scripts\md_tools\target\release\md_tools.exe lake-maintain      # ⑨b lake 生命周期维护（过期旧快照 + 清理无引用数据文件；--key 单选，--dry-run 预览）
 %PY% F:\A-data\scripts\v2\质检\run_all.py                # ⑩a 质检 T1~T10（~3 分钟）
+%PY% F:\A-data\scripts\v2\质检\加密质检.py                # ⑩a2 加密域质检（离线 C1~C7，秒级；--online 加抽样对拍）
 %PY% F:\A-data\scripts\v2\质检\健康检查.py                # ⑩b 健康检查（3 秒）
 %PY% F:\A-data\scripts\v2\质检\财务质检.py                # ⑩c 财务链路巡检
+%PY% F:\A-data\scripts\v2\质检\门禁.py --fast             # ⑩d 全项目门禁（8 个域：数据层/池库/加密/技能/健康/策略层/Rust 三环）
 ```
 
 - 质检：`run_all.py`（T1~T10，~3 分钟，T8 缺口归因 + T9 口径回归 + T10 统计异常写质量台账）→ 结果写 `_state\质检\`；`健康检查.py`（3 秒）→ `_state\v2_health.json`；`财务质检.py` → `_state\财务\质检.json`

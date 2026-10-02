@@ -1,0 +1,113 @@
+---
+name: crypto-cli
+description: A-data 加密域(F:\A-data，ducklake_crypto)CLI 驱动手册。本技能应在用户要求"更新加密数据/拉币圈数据/加密日更"、"查加密行情/查 BTC/查 ETH/K线"、"加密市场总览/资金费率/年化/持仓量/多空比/主动买卖"、"跑加密回测/加密策略/做空/杠杆/强平/永续"、"加密数据状态/新鲜度"、"加密质检",或提到 md_tools crypto、加密日更.py、加密质检.py、--market crypto、ducklake_crypto、资金费率、标记价、维持保证金时使用。A 股行情与日更走 data-cli;A 股回测规范走 backtest-cli;策略文件开发走 strategy-dev。
+whenToUse: '当用户说「更新加密数据/币圈数据更了吗/查 BTC/查 ETH/加密K线/资金费率多少/年化多少/持仓量/多空比/加密市场总览/跑个加密回测/做空/杠杆/永续/强平/加密质检」等,或 Agent 要读写 ducklake_crypto(第 7 个 lake,key=crypto)、跑 scripts\v2\落地\加密日更.py 与 质检\加密质检.py、用 md_tools crypto、或 strategy backtest --market crypto 时。⚠️ 加密与 A 股是两个正交域(UTC vs Asia/Shanghai、365 vs 252),不要混用两边的口径或命令。'
+---
+
+# A-data 加密域 CLI 驱动手册
+
+> 契约正本 `.agents\docs\CLI接口规范.md`（envelope schema=1 / 退出码 0-3）—— 与 A 股**同一套**。
+> 设计正本与实施记录 → `工作区\加密支持_20261002\`（设计方案 / 实施记录）。
+> 表结构、源协议、口径层与引擎细节 → `references\表结构与引擎口径.md`（**改代码前必读**）。
+> 日更位置：**`data-cli` 技能的 `references\日更十步.md` 的 ⑥b 步**
+> （独立于 A 股链路，失败不互相阻断）。
+
+## 0. 铁律（违反必翻车）
+
+1. **加密必须走代理**：直连对 Binance/OKX **全部超时且 DNS 被污染**（实测 `www.okx.com → 169.254.0.2`）。
+   落地脚本已显式注入 Clash（`ADATA_CRYPTO_PROXY`，缺省 `http://127.0.0.1:7897`；设 `direct` 强制直连）。
+   **报错先查代理开没开**，别怀疑 token/权限 —— 加密源**不需要任何 key**。
+2. **时间是 UTC naive，日频 = UTC 日**，与 A 股 `Asia/Shanghai` 交易日**正交**，两边日期**不可互算**。
+3. **资金费是 per-8h 小数**（`0.0001` = 0.01%），结算时刻 00/08/16 UTC。
+   **年化 = rate × 3 × 365**（不是 ×365，更不是 A 股的 ×252）。
+4. **持仓量 / 多空比 / 主动买卖量，交易所只保留最近 30 天** —— 更早**要不到**，
+   不是缺口、不是 bug；`--full` 对这三个数据集无意义。
+5. **逗号列表必须加引号**：`--freqs "1m,1d"`。不加引号时 PowerShell 把 `1d` 当数值字面量后缀吃掉
+   （实收 `1m,1`）→ 报"未知周期 '1'"。
+6. **写 DuckLake 禁用 `executemany`**：4320 行实测 **157 秒**且可能静默不落库；
+   批量 `INSERT ... SELECT` 只要 **0.04 秒**。落地脚本已用后者 + 写后读回核对。
+7. **退出码是成败判据**：0/1/2/3；**禁止 `| tail` 收尾**（吞退出码）。
+
+## 1. 机器接口（与 A 股同源）
+
+```bash
+%PY% = F:\A-data\.venv\Scripts\python.exe
+$MD  = F:\A-data\scripts\md_tools\target\release\md_tools.exe
+$ST  = F:\A-data\scripts\md_tools\target\release\strategy.exe
+```
+
+全部支持 `--json` → **envelope schema=1 走 stdout**（人读日志走 stderr）；子命令级 `--help` 退出 0；
+未知参数 fail fast（rc=2）。
+
+| 命令 | 作用 | data 关键字段 |
+|:--|:--|:--|
+| `md_tools crypto status` | 各表水位/规模（**只读、不联网**） | `sections[{name,status,rows,latest,lag_hours}]`、`stale` |
+| `md_tools crypto query` | 导出 K 线 | `symbol,freq,rows,min_ts,max_ts,out`（**`--json` 须配 `--out`**） |
+| `md_tools crypto overview` | 辅助面板（最新价/24h/资金费+年化/持仓量/多空比/主动买占比） | `as_of`、`symbols[{…}]` |
+| `md_tools status` | 全链路新鲜度；**第 8 节 `crypto` 只报不判** | `summary{stale,missing,busy}` |
+| `strategy backtest --market crypto` | 加密回测 | `perf{annual_days:365}`、`stats`、`crypto{funding_paid,liquidations,…}` |
+
+## 2. 日更（⑥b 步）
+
+```bash
+%PY% F:\A-data\scripts\v2\落地\加密日更.py            # 补最近 3 个 UTC 日缺口（幂等，可重跑）
+%PY% ...\加密日更.py --dry-run                        # 只报计划，不联网不写库
+%PY% ...\加密日更.py --symbols "BTCUSDT,ETHUSDT" --freqs "1m,1d"
+%PY% ...\加密日更.py --start 2026-09-01 --end 2026-10-02
+%PY% ...\加密日更.py --full                           # 全历史回补（K线/资金费可；统计类受 30 天限制）
+%PY% ...\加密日更.py --datasets "kline,funding"
+```
+
+- 缺省标的 10 只主流 USDT 永续（`--symbols all` = 标的表全量 528 只）
+- 幂等靠 `import_log`：`ok` 跳过、`fail` 重做 → **失败直接重跑同一命令**
+- 收尾自动 `notify_backup()`（备份锚点判定）
+
+## 3. 查询与面板
+
+```bash
+$MD crypto status                                    # 人读表：各表行数/最新/滞后
+$MD crypto overview                                  # 加密市场总览（纯只读、不联网）
+$MD crypto overview --symbols "BTCUSDT,ETHUSDT" --json
+$MD crypto query --symbol BTCUSDT --freq 1m --start 2026-10-01 --end 2026-10-01 --out bars.parquet
+$MD crypto query --symbol ETHUSDT --freq 1d --out eth.csv
+```
+
+- `--end` 语义 = **含当日**（`ts < end + 1 天`）；`--out` 只支持 `.parquet`/`.csv`
+- 面板里的 `--` = **库内无该项数据**（非 0）；0 才是"真的是 0"
+
+## 4. 加密回测
+
+```bash
+$ST backtest --market crypto --bars bars.parquet --decisions dec.parquet \
+             --capital 100000 --size-fraction 0.5 --leverage 10 --funding-rate 0.0001
+```
+
+**决策语义 = 目标方向协议**（复用既有 decisions 契约，不新增列）：
+
+```text
+  buy  = 目标「持多」： 无仓→开多   持多→加多   持空→平空（全部）
+  sell = 目标「持空」： 无仓→开空   持空→加空   持多→平多（全部）
+```
+
+⚠️ **与 A 股的 `sell`（减多头）语义不同** —— 拿到加密决策文件时别看错。
+
+- bars 列契约与 A 股一致（`ts_code,time,open,high,low,close,vol,amount`）；加密无复权，不需要 `raw_*`
+- 尺寸：`frac` = 可用现金比例（**作保证金**，仓位 = 保证金×杠杆/价格）；`qty` = 直接数量（整数）
+- 年化 **365**；`--emit-state` 在加密路径**显式拒绝**（列契约不同，待单开）
+- 未接真实资金费表（现用固定 `--funding-rate`，对齐参考实现的简化模式）
+
+## 5. 质检与运维
+
+```bash
+%PY% F:\A-data\scripts\v2\质检\加密质检.py            # 离线 C1~C7（秒级）
+%PY% ...\加密质检.py --online                         # 加 C8 抽样对拍（需代理）
+$MD lake-maintain --key crypto                        # 过期快照 + 无引用数据文件
+$MD backup anchor                                     # 数据层锚点（含 crypto=快照数/最新）
+```
+
+- `加密质检.py` 已挂 `质检\门禁.py`（**加密域质检**，第 8 个域）
+- 契约同 T 系列：`--json` → `{verdict, notes, checks, failed}`；**FAIL → rc=1**
+- C1 表齐备 / C2 唯一键 / C3 分钟连续性（完整日 1440 根）/ C4 资金费结构（小时∈{0,8,16}、
+  无毫秒抖动）/ C5 统计类内部一致 / C6 import_log 无积压 / C7 水位新鲜度（基准=**库内最新 K 线**，
+  不用"现在"）/ C8 抽样对拍（`--online`）
+- 备份：`ducklake_crypto` 随 light 档自动纳入（`backup anchor` 可见水位）

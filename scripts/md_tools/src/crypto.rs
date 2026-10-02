@@ -461,12 +461,36 @@ fn cmd_overview(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
 // ---------------------------------------------------------------- status
 
+/// 缺省更新节奏（小时）：加密在日更序列里是 **⑥b 每日一步**，故 26h = 一天 + 2h 余量。
+/// 按别的节奏跑（如每小时）请用 `--cadence-hours` 显式说明 —— 别让默认值替用户假设。
+const DEFAULT_CADENCE_H: f64 = 26.0;
+
 fn cmd_status(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let as_json = args.iter().any(|a| a == "--json");
     let color = use_color(args);
-    for a in args {
-        if a != "--json" && a != "--no-color" {
-            return Err(format!("bad_args: crypto status 未知参数 {a}").into());
+    // 更新节奏（小时）—— 判"落后"的基准。见下方 specs 的说明。
+    let mut cadence_h = DEFAULT_CADENCE_H;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" | "--no-color" => i += 1,
+            "--cadence-hours" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or("bad_args: --cadence-hours 缺少值")?
+                    .clone();
+                cadence_h = v
+                    .parse::<f64>()
+                    .map_err(|_| format!("bad_args: --cadence-hours 须为数字: {v}"))?;
+                if !(cadence_h.is_finite() && cadence_h > 0.0) {
+                    return Err(format!(
+                        "bad_args: --cadence-hours 须为正的有限数，得到 {cadence_h}"
+                    )
+                    .into());
+                }
+                i += 2;
+            }
+            a => return Err(format!("bad_args: crypto status 未知参数 {a}").into()),
         }
     }
 
@@ -483,17 +507,25 @@ fn cmd_status(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     // 秒级足够（微秒在"数据截至"语境里是噪音，还会把表格撑宽）
     let now_utc = now_utc.split('.').next().unwrap_or(&now_utc).to_string();
 
-    // 各表的"多久没更新算落后"阈值（小时）—— **按各自的数据节奏定，不能一刀切**：
-    //   kline 1m：连续更新，2 小时没动就有问题
-    //   funding：**每 8 小时才结算一次**（00/08/16 UTC）→ 阈值必须 > 8，否则每次都在
-    //            结算前夕误报 stale（首版设 3h，实测滞后 2.5h 已接近误报边缘）
-    //   其余三个：1h 粒度
+    // 各表的"多久没更新算落后"阈值（小时）—— **按更新节奏定，不能按"数据本身的粒度"定**。
+    //
+    // 🔴 这里踩过一次（2026-10-02）：首版按"数据粒度"给阈值（kline 连续 → 2h、
+    //    OI/LS/taker 1h 粒度 → 3h、funding 8h 结算 → 9h）。但加密在日更序列里是
+    //    **⑥b 每日一步**，不是连续行情 —— 于是刚跑完日更 3 小时，`status` 就报
+    //    "4 个数据节非 ok"。**长期误报 = 训练人忽略告警**，比不报还糟。
+    //
+    // 正确判据 = **「按约定的更新节奏，该不该有新数据了」**：加密整条链由同一次日更写入，
+    //    故所有表共用同一个 cadence（缺省 26h = 每日一次 + 2h 余量）。
+    //    想按"每小时跑"判，用 `--cadence-hours 2` 显式说明节奏即可。
+    let lim = cadence_h;
     let specs: [(&str, &str, &str, f64); 5] = [
-        ("kline", "ts", "K 线", 2.0),
-        ("funding", "funding_time", "资金费", 9.0),
-        ("open_interest", "ts", "持仓量", 3.0),
-        ("long_short", "ts", "多空比", 3.0),
-        ("taker_ratio", "ts", "主动买卖量", 3.0),
+        ("kline", "ts", "K 线", lim),
+        // funding 每 8h 结算一次，但只要日更在跑，它就跟 kline 一起被刷新 —— 不必单给宽限。
+        // （若哪天改成"只在结算后拉 funding"，这里的阈值要跟着改成 cadence + 8）
+        ("funding", "funding_time", "资金费", lim),
+        ("open_interest", "ts", "持仓量", lim),
+        ("long_short", "ts", "多空比", lim),
+        ("taker_ratio", "ts", "主动买卖量", lim),
     ];
     for (tab, tcol, cn, lim) in specs {
         if !has_table(&conn, tab) {
@@ -574,6 +606,8 @@ fn cmd_status(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "sections": sections,
         "import_log": {"ok": log_ok, "fail": log_fail},
         "stale": stale,
+        // 判"落后"用的节奏基准（小时）—— 消费侧要能知道这次的 stale 是拿什么尺量的
+        "cadence_hours": cadence_h,
     });
 
     if as_json {
@@ -581,7 +615,8 @@ fn cmd_status(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         out(&format!("加密数据层状态（UTC 口径，查询时刻 {now_utc}）"));
         out(&format!(
-            "标的 {sym_n} 个｜周期 {freqs:?}｜import_log ok={log_ok} fail={log_fail}"
+            "标的 {sym_n} 个｜周期 {freqs:?}｜import_log ok={log_ok} fail={log_fail}\
+             ｜判落后基准 {cadence_h:.0}h"
         ));
         out("");
         out(&format!(
@@ -608,6 +643,10 @@ fn cmd_status(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
         out("");
         out("注：持仓量/多空比/主动买卖量 交易所只保留最近 30 天 —— 更早区间要不到，不算缺口。");
+        out(&format!(
+            "    「落后」按**更新节奏**判（本次 {cadence_h:.0}h）—— 加密在日更里是每日一步，\n\
+             \x20   不是连续行情；按别的节奏跑请用 --cadence-hours N 说明。"
+        ));
         out("    本命令纯只读、不联网；数据更新请跑 scripts\\v2\\落地\\加密日更.py。");
     }
 

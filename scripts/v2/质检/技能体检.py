@@ -120,12 +120,21 @@ def audit_skill(p: Path):
     known_refs = {f.name for s in CANON.iterdir() if s.is_dir()
                   for f in (s / "references").glob("*.md")} if CANON.exists() else set()
     local_refs = {f.name for f in (p.parent / "references").glob("*.md")}
-    for ref in sorted(set(REF_RE.findall(text))):
+    # 2026-10-02：本条告警的文案是"若指他技能请写明技能名"，但原实现**从不检查有没有写名字**
+    # —— `crypto-cli` 写了「data-cli 技能的 references\日更十步.md」仍被判跨技能告警（假阳性）。
+    # 现在按文案兑现：匹配点**前 60 字**内出现任一技能名 = 已写明出处 → 不再告警（仍参与悬空检查）。
+    sibling = sorted((s.name for s in CANON.iterdir() if s.is_dir()), key=len, reverse=True) \
+        if CANON.exists() else []
+    for m in REF_RE.finditer(text):
+        ref = m.group(1)
         rel = ref.strip().split("references", 1)[1].lstrip("\\/")
         if rel not in known_refs:
             errs.append(f"悬空引用 references/{rel}（全仓技能内均无此文件）")
         elif rel not in local_refs:
-            warns.append(f"跨技能引用 references/{rel}（本技能无此文件；若指他技能请写明技能名）")
+            lead = text[max(0, m.start() - 60):m.start()]
+            if not any(s in lead for s in sibling):
+                warns.append(
+                    f"跨技能引用 references/{rel}（本技能无此文件；若指他技能请写明技能名）")
     return {"name": name, "ok": not errs, "errors": errs, "warnings": warns,
             "lines": nlines, "desc_len": dlen, "when_len": wlen}
 

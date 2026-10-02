@@ -625,13 +625,11 @@ fn sec_crypto() -> Section {
                 .ok()
                 .flatten();
             if let Some(h) = lag {
-                // funding 每 8 小时才结算一次 → 它的"落后"不能用 K 线的尺子量
-                let h_eff = if tab == "funding" {
-                    (h - 8.0).max(0.0)
-                } else {
-                    h
-                };
-                worst_lag = worst_lag.max(h_eff);
+                // ⚠️ 不要按"数据自身粒度"给各表调阈值（2026-10-02 修正）：整条加密链由
+                // **同一次日更**写入，各表与 kline 的滞后本就该一致。此前对 funding 减 8h
+                // （理由"它每 8h 才结算一次"）是**把"数据产生节奏"错当成"我们拉取它的节奏"**
+                // —— 日更一跑，funding 和 kline 一起刷新，没有谁该落后 8 小时。
+                worst_lag = worst_lag.max(h);
             }
         }
     }
@@ -644,10 +642,18 @@ fn sec_crypto() -> Section {
             let n_sym: i64 = conn
                 .query_row("SELECT count(DISTINCT symbol) FROM kline", [], |r| r.get(0))
                 .unwrap_or(0);
+            // 阈值 = **更新节奏**，不是数据粒度（2026-10-02 修正）：加密在日更序列里是
+            // ⑥b 每日一步，用 3h 这种"连续行情"的尺子量，刚跑完日更就会报 stale ——
+            // 长期误报会训练人忽略告警。与 `crypto status` 的 DEFAULT_CADENCE_H 同值。
+            let (st, lag_txt) = if worst_lag > 26.0 {
+                (St::Stale, format!("{worst_lag:.1} 小时（超 26h 节奏）"))
+            } else {
+                (St::Ok, format!("{worst_lag:.1} 小时（节奏 26h 内）"))
+            };
             (
-                if worst_lag > 3.0 { St::Stale } else { St::Ok },
+                st,
                 format!(
-                    "{n_sym} 标的 / {total} 行；K 线最新 {l}；最大滞后 {worst_lag:.1} 小时\
+                    "{n_sym} 标的 / {total} 行；K 线最新 {l}；最大滞后 {lag_txt}\
                      （UTC 口径，只报不判）"
                 ),
             )

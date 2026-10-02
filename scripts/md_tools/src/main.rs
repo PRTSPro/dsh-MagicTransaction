@@ -78,7 +78,7 @@ pub(crate) fn harden(conn: &Connection) -> Result<(), duckdb::Error> {
 pub(crate) const LOCAL_NOW_SQL: &str = "CAST(now() AS TIMESTAMP) + INTERVAL 8 HOUR";
 
 fn usage_text() -> String {
-    "usage: md_tools <build-biz | build-ind | query-ind | archive-month | status | lake-maintain | backup> [...]
+    "usage: md_tools <build-biz | build-ind | query-ind | archive-month | status | crypto | lake-maintain | backup> [...]
   子命令级帮助：md_tools <子命令> --help（打印本用法并退出 0；2026-09-30 审计 P1-5 新增）
   build-biz     --full | --date YYYYMMDD | --auto [--force] [--lake] [--db DB] [--raw DIR] [--fac GLOB] [--json]
                 (--auto: 自愈补做 P = 事实层日期 − import_log 日期,幂等;--lake: 双写 DuckLake 并行观察期)
