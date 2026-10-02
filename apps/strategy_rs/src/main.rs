@@ -128,7 +128,15 @@ fn cmd_backtest(args: &[String]) -> ExitCode {
         Err(e) => {
             let (code, ec) = emit::classify(&e);
             let msg = e.split_once(':').map(|(_, m)| m.trim()).unwrap_or(&e);
-            eprintln!("{}", emit::fail(command, code, msg));
+            // 2026-10-01 全项目 review #31：解析失败时**拿不到 a.json**（Args 没构造出来），
+            // 原先一律 eprintln → `--json` 调用方在 stdout 上读不到 envelope（只剩空输出），
+            // 与 CLI接口规范「--json 时 envelope 走 stdout」冲突。改为按 argv 里**是否出现
+            // --json** 分流（成功路径仍按 a.json）。非 json 时保持 stderr（人读语义不变）。
+            if args.iter().any(|x| x == "--json") {
+                println!("{}", emit::fail(command, code, msg));
+            } else {
+                eprintln!("{}", emit::fail(command, code, msg));
+            }
             ExitCode::from(ec)
         }
         Ok(a) => match run_backtest(&a) {
