@@ -91,18 +91,15 @@ strategy.exe pool resolve mypool --from 20220101 --to 20260828
 > 规则 SQL 正本 `工作区\B2专用池_20260930\b2_lowvol_800.rule.sql`，池库内亦存 `rule_sql`）。
 
 四条最常踩的：
-
 1. **成员数口径**：人读表 `list`/`show` 的**成员列 = 去重代码数**、`show` 另给「区间 N 条」；
    `--json` 才有 `intervals`（含已退市与调样往复的全历史段数）。单时点在池数必须用
-   `resolve --at <日> --count`（all_listed 5,841 段 vs 单时点 5,563）。**早于池 floor 返回空且 rc=0**
-   （静默空池，见 新增池指南.md §4.2）。
-2. ✅ **中证系锚点日断崖 2026-10-01 已修**（曾波及全 5 个中证池 + csi800_mainboard + b2_lowvol_800，
-   且 `universe_mode="daily"` 逐日列同样失真）—— 修复与防回归断言见 已知问题与陷阱.md §9。
-3. ✅ **`resolve --strict` 已覆盖「请求时点 0 行」**（2026-10-01 修复）：此前只对「规则池未物化
-   （intervals=0）」判 rejected，区间不覆盖时点仍 rc=0 —— 月度池（`b2_lowvol_800` 末段止
-   2026-10-31）不 refresh 就静默归零、而自检命令恰好放行。现 0 行即 rejected（不加 strict 仍
-   rc=0 + `warning` 字段）。同批修：`resolve --strict <名>` 曾报「缺少池名」（`--strict` 漏列
-   bool 旗标）、取值旗标缺值曾静默（`--at --count` 现报 bad_args）。
+   `resolve --at <日> --count`（all_listed 5,841 段 vs 单时点 5,563）。**早于池 floor 返回空且
+   rc=0**（静默空池，见 新增池指南.md §4.2）。
+2. ✅ **中证系锚点日断崖 2026-10-01 已修**（曾波及全 5 个中证池 + csi800_mainboard +
+   b2_lowvol_800，且 `universe_mode="daily"` 逐日列同样失真）—— 见 已知问题与陷阱.md §9。
+3. ✅ **`resolve --strict` 已覆盖「请求时点 0 行」**（2026-10-01 修复）：此前只对「规则池未物化」
+   判 rejected，区间不覆盖时点仍 rc=0 —— 月度池（`b2_lowvol_800` 末段止 2026-10-31）不 refresh
+   就静默归零而自检恰好放行。现 0 行即 rejected（不加 strict 仍 rc=0 + `warning`）。
 4. **刷新节奏**：中证系每年 6/12 调样后重跑重建脚本 → `refresh`；**`b2_lowvol_800` 须月度 refresh**；
    预增池财报季（4/8/10 月）后重跑存档脚本 → `refresh`。新增池走 新增池指南.md。
 
@@ -116,8 +113,8 @@ strategy.exe pool resolve mypool --from 20220101 --to 20260828
 
 | 场景 | 读 |
 |:--|:--|
-| 写命令要精确参数、envelope data 字段、失败处置、CSV/代码规范化规则 | references\命令手册.md |
-| 判池是否时点正确、写规则 SQL、理解指纹与 universe 解析、改池层设计 | references\池语义与设计.md |
-| 动 csi800_mainboard、建池前、评估前视偏差对结论的影响 | references\已知问题与陷阱.md |
-| **新增一个池（五步清单 / 规则 SQL 写法与日期转换 / 静默空池 / 收尾四件事 / 失败对照）** | references\新增池指南.md |
-| 40 池逐池清单（口径/规模/floor/归档脚本）、口径注意、刷新节奏、体检与台账限制 | references\池清单与刷新节奏.md |
+| 写命令参数、envelope 字段、失败处置、CSV/代码规范化 | references\命令手册.md |
+| 判时点正确性、写规则 SQL、指纹与 universe 解析、池层设计 | references\池语义与设计.md |
+| 动 csi800_mainboard、建池前、评估前视对结论的影响 | references\已知问题与陷阱.md |
+| **新增池（五步清单 / 规则 SQL / 静默空池 / 收尾）** | references\新增池指南.md |
+| 40 池逐池清单、刷新节奏、体检与台账限制 | references\池清单与刷新节奏.md |

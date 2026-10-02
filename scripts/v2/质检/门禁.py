@@ -1,0 +1,109 @@
+# -*- coding: utf-8 -*-
+r"""全项目统一门禁（2026-10-01 全项目 review #28 新增）
+
+**问题**：项目原有门禁只覆盖数据层（`质检\run_all.py` 的 T1~T10），而策略层 / 池层 /
+技能体系 / 挂载层各有自己的体检脚本，**没有统一入口、也没有调用方** —— 跑不跑全靠记性，
+"体检 0 硬失败"这种判据容易被漏掉（本轮 review 就发现测试入口长期只跑 1/5 个文件）。
+
+**本脚本**：把各域的门禁串成**一条命令**，逐域给结论与退出码，任一硬失败即整体 rc=1。
+判据全部复用既有脚本（不重造口径），只是补齐"统一入口 + 退出码"。
+
+用法：
+    python scripts\v2\质检\门禁.py              # 全部（数据层 T1~T10 约 3~5 分钟）
+    python scripts\v2\质检\门禁.py --fast       # 跳过数据层全量质检（仅结构/契约/测试类，约 1 分钟）
+    python scripts\v2\质检\门禁.py --json
+退出码：0 全过 / 1 有域失败 / 2 bad_args
+"""
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+PY = r"F:\A-data\.venv\Scripts\python.exe"
+ROOT = Path(r"F:\A-data")
+
+# (域名, 命令 argv 额外部分, cwd, 说明, 是否属"快档")
+GATES = [
+    ("数据层质检 T1~T10", [str(ROOT / "scripts" / "v2" / "质检" / "run_all.py"), "--no-archive"],
+     str(ROOT / "scripts" / "v2" / "质检"), "结构/对账/质量/因子/业务/指标/指数/缺口/口径/统计", False),
+    ("池库体检", [str(ROOT / "scripts" / "v2" / "质检" / "池库体检.py")],
+     str(ROOT / "scripts" / "v2" / "质检"), "pit 真伪/区间守恒/顶段断崖断言", True),
+    ("技能体检", [str(ROOT / "scripts" / "v2" / "质检" / "技能体检.py")],
+     str(ROOT / "scripts" / "v2" / "质检"), "frontmatter/引用/行数/镜像/手工副本一致", True),
+    ("数据层健康检查", [str(ROOT / "scripts" / "v2" / "质检" / "健康检查.py")],
+     str(ROOT / "scripts" / "v2" / "质检"), "磁盘内存/新鲜度/坏文件/挂载层注册表一致", True),
+    ("策略层测试（5 套件）", [str(ROOT / "apps" / "strategy" / "tests" / "run_all.py")],
+     str(ROOT / "apps" / "strategy" / "tests"), "core/manage/universe/loop/reports", True),
+    ("Rust 四环 test", [str(ROOT / "scripts" / "md_tools" / "build.py"), "test", "--release"],
+     str(ROOT), "md_tools/sim_train_rs/sim_core/strategy_rs 全量单测", True),
+    ("Rust lint 门 clippy", [str(ROOT / "scripts" / "md_tools" / "build.py"), "clippy", "--release"],
+     str(ROOT), "-D warnings（2026-10-01 起告警即错误）", True),
+    ("Rust 格式门 fmt", [str(ROOT / "scripts" / "md_tools" / "build.py"), "fmt", "--", "--check"],
+     str(ROOT), "rustfmt --check", True),
+]
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="全项目统一门禁（复用各域既有体检脚本）")
+    ap.add_argument("--fast", action="store_true", help="跳过数据层全量质检（省 3~5 分钟）")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--only", help="只跑名字含该子串的域（如 --only 策略）")
+    try:
+        a = ap.parse_args()
+    except SystemExit as e:
+        return 0 if e.code in (0, None) else 2
+
+    picked = []
+    for name, argv, cwd, why, fast in GATES:
+        if a.fast and not fast:
+            continue
+        if a.only and a.only not in name:
+            continue
+        picked.append((name, argv, cwd, why))
+    if not picked:
+        print(f"bad_args: --only {a.only!r} 未匹配任何域")
+        return 2
+
+    rows, failed = [], []
+    for name, argv, cwd, why in picked:
+        t0 = time.time()
+        r = subprocess.run([PY] + argv, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", cwd=cwd)
+        el = time.time() - t0
+        tail = [ln.strip() for ln in ((r.stdout or "") + (r.stderr or "")).splitlines()
+                if ln.strip()][-1:] or ["（无输出）"]
+        rows.append((name, r.returncode, round(el, 1), why, tail[0][:90]))
+        if r.returncode != 0:
+            failed.append((name, r.returncode, (r.stdout or "") + (r.stderr or "")))
+
+    if a.json:
+        print(json.dumps({"schema": 1, "ok": not failed, "command": "全项目门禁",
+                          "data": {"gates": [{"name": n, "rc": rc, "seconds": s,
+                                              "why": w, "tail": t}
+                                             for n, rc, s, w, t in rows],
+                                   "failed": [n for n, _, _ in failed]}},
+                         ensure_ascii=False))
+        return 1 if failed else 0
+
+    print("=" * 96)
+    print(f"{'域':<24} {'退出码':<7} {'耗时':<8} 结论")
+    print("-" * 96)
+    for n, rc, s, w, t in rows:
+        print(f"{n:<24} {'✓' if rc == 0 else '✗'} {rc:<5} {s:>6.1f}s  {t}")
+    print("=" * 96)
+    print(f"覆盖：{len(rows)} 个域" + ("（--fast 已跳过数据层全量质检）" if a.fast else ""))
+    if failed:
+        print(f"\n失败 {len(failed)} 个域 —— 输出尾部：")
+        for n, rc, out in failed:
+            print(f"\n--- {n} (rc={rc}) ---")
+            print("\n".join(out.splitlines()[-15:]))
+        return 1
+    print("全部门禁通过 ✓")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
