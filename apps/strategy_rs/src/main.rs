@@ -14,6 +14,7 @@ mod engine_crypto;
 mod input;
 mod pool;
 mod state;
+mod state_crypto;
 
 use std::process::ExitCode;
 
@@ -570,12 +571,8 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
                 .into(),
         );
     }
-    if !a.emit_state.is_empty() {
-        return Err(
-            "bad_args: crypto 路径暂不支持 --emit-state（列契约不同：size 为小数且有 direction）"
-                .into(),
-        );
-    }
+    // 加密状态三件套**已支持**（2026-10-02）：走单开的 `state_crypto.rs`
+    // —— 列契约与 A 股不同（`size` 为 f64、有 `direction`、无 T+1/整手/涨跌停/复权）。
     let store = Store::open_ex(&a.bars, &a.decisions, None)?;
     let cfg = engine_crypto::CryptoCfg {
         capital: a.capital,
@@ -594,7 +591,11 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
         },
         funding_enabled: !a.no_funding,
         liquidation_enabled: !a.no_liquidation,
-        emit_state: None,
+        emit_state: if a.emit_state.is_empty() {
+            None
+        } else {
+            Some(a.emit_state.clone())
+        },
     };
     let s = engine_crypto::run(&store, &cfg)?;
 
@@ -712,7 +713,16 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
                 s.trades.iter().any(|t| &t.symbol == *k && t.action != "close" && t.action != "liquidation")
             }).count() as u64,
         },
-        "state": serde_json::Value::Null,
+        // 状态三件套回显（与 A 股同形；未开 --emit-state 时为 null）
+        "state": match &s.state {
+            Some(si) => json!({
+                "dir": si.dir,
+                "trades": si.trades as u64,
+                "positions": si.positions as u64,
+                "equity_days": si.equity_days as u64,
+            }),
+            None => serde_json::Value::Null,
+        },
         "trades": trades_json,
         "rejects": rejects_json,
         "equity": equity_json,

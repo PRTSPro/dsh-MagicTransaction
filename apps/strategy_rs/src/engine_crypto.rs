@@ -136,6 +136,8 @@ pub struct CryptoSummary {
     pub realized_pnl: f64,
     pub liquidations: usize,
     pub marks: BTreeMap<String, f64>,
+    /// 状态三件套输出信息（仅 `--emit-state` 时 `Some`）
+    pub state: Option<crate::state_crypto::CryptoStateInfo>,
 }
 
 /// 真实资金费序列：`symbol → 按时间升序的 (结算时刻, 费率, 标记价)`。
@@ -301,6 +303,15 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
     }
     let bars_mem = store.load_bars_inmem(15_000_000)?;
 
+    // 状态三件套的**规模守卫**：加密逐 bar 输出在细粒度/长区间下会爆量
+    // （1m × 20 标的 × 2 年 ≈ 2600 万行）。超限**显式报错**，不静默截断
+    // —— 截断的状态表会让 manage 静默错判，比报错危险得多。
+    if cfg.emit_state.is_some() {
+        let n_sym = bars_mem.iter().filter(|(_, v)| !v.is_empty()).count();
+        let n_bar = bars_mem.values().map(|v| v.len()).max().unwrap_or(0);
+        crate::state_crypto::check_scale(n_bar, n_sym, crate::state_crypto::MAX_STATE_ROWS)?;
+    }
+
     // ---------- 建立全局时间轴（所有决策涉及标的的 bar 合并） ----------
     // 加密的资金费与强平是**逐 bar** 的事，不能只看成交点附近 —— 必须走完整时间轴。
     let mut codes: Vec<&String> = bars_mem
@@ -418,6 +429,11 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
     let mut trades: Vec<CryptoTrade> = Vec::new();
     let mut rejects: Vec<CryptoReject> = Vec::new();
     let mut equity: Vec<(String, f64, f64)> = Vec::new();
+    // 状态三件套的收集缓冲 —— **仅在 `emit_state` 时填充**（常态零开销）。
+    // 加密 1m × 多标的 × 长区间会爆量，故先过 `check_scale` 再收集（见 `state_crypto`）。
+    let mut pos_snaps: Vec<crate::state_crypto::PosSnap> = Vec::new();
+    let mut day_snaps: Vec<crate::state_crypto::DaySnap> = Vec::new();
+    let mut state_info: Option<crate::state_crypto::CryptoStateInfo> = None;
     // 「上一根 bar 处理完」的现金与权益 —— 日切时回填**那一天**的值（见 ④ 的说明）。
     // 初值 0 只用于 `cur_date` 为空的首根（那时不会 push）。
     let mut prev_cash = 0.0_f64;
@@ -614,8 +630,29 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
         //    即"当天最后一根 bar 的市值"；日切时回填的是**前一天**的那份。
         let date = date_of(bar);
         let eq_now = pf.equity(&marks);
+        // 状态收集：**逐 bar** 记持仓行（manage 的事件时间轴需要 bar 级粒度；
+        // A 股 `build_positions` 同为逐 bar）。仅在 emit_state 时做。
+        if cfg.emit_state.is_some() {
+            pos_snaps.extend(crate::state_crypto::snap_from_positions(
+                &pf.positions,
+                t,
+                date,
+                &marks,
+            ));
+        }
         if !cur_date.is_empty() && date != cur_date {
             equity.push((cur_date.clone(), prev_cash, prev_eq));
+            if cfg.emit_state.is_some() {
+                // 日级权益用**回填的那一天**的值（与 equity 同一口径 —— 别又踩一次
+                // "用次日 marks 给旧日期记账" 的坑）
+                day_snaps.push(crate::state_crypto::DaySnap {
+                    date: cur_date.clone(),
+                    cash: prev_cash,
+                    equity: prev_eq,
+                    margin_used: pf.positions.values().map(|p| p.margin).sum(),
+                    unrealized: pf.unrealized(&marks),
+                });
+            }
         }
         if date != cur_date {
             cur_date = date.to_string();
@@ -625,17 +662,25 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
     }
     if !cur_date.is_empty() {
         equity.push((cur_date.clone(), prev_cash, prev_eq));
+        if cfg.emit_state.is_some() {
+            day_snaps.push(crate::state_crypto::DaySnap {
+                date: cur_date.clone(),
+                cash: prev_cash,
+                equity: prev_eq,
+                margin_used: pf.positions.values().map(|p| p.margin).sum(),
+                unrealized: pf.unrealized(&marks),
+            });
+        }
     }
 
-    // ⚠️ 显式拒绝而不是静默忽略：加密状态三件套（trades/positions/equity parquet）
-    // 的列契约与 A 股不同（size 为 f64、有 direction），共用 `state.rs` 会产出
-    // 一张"看着像 A 股、实则语义不同"的表。要做就单开一份契约，别混。
-    if cfg.emit_state.is_some() {
-        return Err(
-            "bad_args: crypto 路径暂不支持 --emit-state（列契约不同：size 为小数且有 direction）\
-             —— 加密状态导出待单开契约"
-                .into(),
-        );
+    // 状态三件套：**单开 `state_crypto.rs`**（列契约与 A 股不同 —— `size` 为 f64、
+    // 有 `direction`、无 T+1/整手/涨跌停/复权），不共用 `state.rs`。
+    // 详见该模块头部的逐列对照与"为什么是快照而非重放"。
+    if let Some(dir) = cfg.emit_state.as_deref() {
+        crate::state_crypto::sort_snaps(&mut pos_snaps);
+        state_info = Some(crate::state_crypto::emit(
+            &trades, &pos_snaps, &day_snaps, dir,
+        )?);
     }
 
     Ok(CryptoSummary {
@@ -648,6 +693,7 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
         realized_pnl: pf.realized_pnl,
         liquidations: liq_count,
         marks,
+        state: state_info,
     })
 }
 
@@ -1116,6 +1162,142 @@ mod tests {
             (d3 - 400_000.0).abs() < 1e-6,
             "10-03 权益应为 400000，实得 {d3}"
         );
+    }
+
+    /// 🔴 **交替边沿（0/1 信号翻转）做不了空** —— 加密决策语义最容易误解的一点。
+    ///
+    /// 引擎的协议是「每条决策朝目标走**一步**」：`sell` 在持多时是**平多**（不是反手开空）。
+    /// 故 `buy, sell, buy, sell…` 的实测序列是
+    /// `open buy → close sell → open buy → close sell`，**永远不出现空仓**。
+    ///
+    /// 2026-10-02 实测发现：文档此前写成「`sell`=目标持空 → 0 状态是持空，
+    /// 0/1 翻转天然就是多空翻转策略」—— **是错的**（策略层 1h×2 年实跑的
+    /// `positions.direction` 恒为 long 才暴露出来）。本测试把正确语义钉死。
+    #[test]
+    fn alternating_edges_never_open_short() {
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-02 00:00:00',90.0,90.0,90.0,90.0,0,0",
+            "'BTCUSDT','2026-10-03 00:00:00',80.0,80.0,80.0,80.0,0,0",
+            "'BTCUSDT','2026-10-04 00:00:00',70.0,70.0,70.0,70.0,0,0",
+            "'BTCUSDT','2026-10-05 00:00:00',60.0,60.0,60.0,60.0,0,0",
+        ];
+        // ⚠️ 四条决策必须落在**各自不同的 bar** —— 同刻决策会按「卖先于买」重排，
+        // 看到的序列就不是交替边沿的真实行为了（见 state.rs 的同名注释）。
+        let dec = [
+            "'BTCUSDT','2026-09-30 00:00:00','buy'",
+            "'BTCUSDT','2026-10-01 00:00:00','sell'",
+            "'BTCUSDT','2026-10-02 00:00:00','buy'",
+            "'BTCUSDT','2026-10-03 00:00:00','sell'",
+        ];
+        let (b, d) = fixture(&bars, &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let s = run(&store, &cfg()).expect("run");
+        let pairs: Vec<(&str, &str)> = s
+            .trades
+            .iter()
+            .map(|t| (t.action.as_str(), t.side.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("open", "buy"),
+                ("close", "sell"),
+                ("open", "buy"),
+                ("close", "sell")
+            ],
+            "交替边沿应只在「多/空仓」间切换；出现 (open, sell) 说明语义变了"
+        );
+    }
+
+    /// 连发两条 `sell`（先平多、再开空）**可以**做空 —— 与上一条互为对照。
+    #[test]
+    fn two_consecutive_sells_open_short() {
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-02 00:00:00',90.0,90.0,90.0,90.0,0,0",
+            "'BTCUSDT','2026-10-03 00:00:00',80.0,80.0,80.0,80.0,0,0",
+        ];
+        let dec = [
+            "'BTCUSDT','2026-09-30 00:00:00','buy'",
+            "'BTCUSDT','2026-10-01 00:00:00','sell'",
+            "'BTCUSDT','2026-10-01 12:00:00','sell'",
+        ];
+        let (b, d) = fixture(&bars, &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let s = run(&store, &cfg()).expect("run");
+        let pairs: Vec<(&str, &str)> = s
+            .trades
+            .iter()
+            .map(|t| (t.action.as_str(), t.side.as_str()))
+            .collect();
+        assert!(
+            pairs.contains(&("open", "sell")),
+            "连发两条 sell 应能开空，实得 {pairs:?}"
+        );
+    }
+
+    #[test]
+    fn emit_state_writes_crypto_contract_three_files() {
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,101.0,99.0,100.0,0,0",
+            "'BTCUSDT','2026-10-02 00:00:00',110.0,111.0,109.0,110.0,0,0",
+            "'BTCUSDT','2026-10-03 00:00:00',120.0,121.0,119.0,120.0,0,0",
+        ];
+        let dec = ["'BTCUSDT','2026-09-30 00:00:00','buy'"];
+        let (b, d) = fixture(&bars, &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let dir = std::env::temp_dir().join(format!(
+            "adata_crypto_state_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut c = cfg();
+        c.emit_state = Some(dir.to_string_lossy().replace('\\', "/"));
+        let s = run(&store, &c).expect("run");
+        let si = s.state.as_ref().expect("emit_state 应回填 state 信息");
+        assert!(
+            si.trades > 0 && si.positions > 0 && si.equity_days > 0,
+            "{si:?}"
+        );
+
+        // 列契约：加密版**必须**有 direction / size / margin，
+        // 且**不得**混入 A 股特征列（串契约 = 下游按 A 股语义解读 = 静默错）
+        let con = Connection::open_in_memory().unwrap();
+        let cols = |name: &str| -> Vec<String> {
+            let p = dir.join(format!("{name}.parquet"));
+            let p = p.to_string_lossy().replace('\\', "/").replace('\'', "''");
+            let sql =
+                format!("SELECT column_name FROM (DESCRIBE (SELECT * FROM read_parquet('{p}')))");
+            let mut stmt = con.prepare(&sql).unwrap();
+            let mut rows = stmt.query([]).unwrap();
+            let mut out: Vec<String> = Vec::new();
+            while let Some(row) = rows.next().unwrap() {
+                out.push(row.get::<_, String>(0).unwrap());
+            }
+            out
+        };
+        let has = |v: &[String], k: &str| v.iter().any(|x| x == k);
+        let pos_cols = cols("positions");
+        for k in ["direction", "size", "margin", "mark_price", "unrealized"] {
+            assert!(has(&pos_cols, k), "positions 缺 {k}: {pos_cols:?}");
+        }
+        for leak in ["ts_code", "qty", "entry_date", "defers"] {
+            assert!(
+                !has(&pos_cols, leak),
+                "positions 混入了 A 股特征列 {leak}（契约串了）: {pos_cols:?}"
+            );
+        }
+        let tr_cols = cols("trades");
+        assert!(has(&tr_cols, "symbol"), "trades 应有 symbol: {tr_cols:?}");
+        assert!(
+            !has(&tr_cols, "defers"),
+            "trades 不该有 defers: {tr_cols:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

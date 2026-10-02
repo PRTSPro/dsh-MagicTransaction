@@ -108,13 +108,26 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4311 交易日，202
 > （1d→`day` / 1h→`60min` / 1m→`1min`），**不一致即 bad_args**。
 > ⚠️ **两域不混跑**（fail-closed）：universe 里同时有 `crypto:` 与 `pool:`/裸代码 → 报错；
 > 加密不支持 `bars_intraday` / `universe_mode="daily"` / `manage(ctx)` 两遍路径
-> （最后一条依赖状态三件套，加密列契约未定稿，见下）。
-> 示例策略 `apps\strategy\examples\crypto_momentum.py`（**同时是两域语义差异的活文档**：
-> 信号边沿 0→1=buy / 1→0=sell，在 A 股 `sell`=减多头 → `0` 状态是空仓；
-> 在加密 `sell`=目标持空 → **`0` 状态是持空**，一个 0/1 翻转信号天然就是多空翻转策略）。
-> ⚠️ **`--emit-state` 在加密路径显式拒绝**（列契约不同，待单开）——
-> A 股三件套的列语义是 T+1/整手/涨跌停，加密不适用，**不能复用**；
-> 策略层据此在两遍路径**入口处**就报清楚，不让用户撞引擎内部错误。
+> （最后一条：引擎侧 `--emit-state` 已就绪，卡在 Python 侧 `managed.py` 的 A 股语义，见下）。
+> 示例策略 `apps\strategy\examples\crypto_momentum.py`（**同时是两域语义差异的活文档**）。
+> 🔴 **决策是「朝目标走一步」，不是「一步到位」**（2026-10-02 实测修正，此前文档写错过）：
+> `buy` = 无仓开多 / 持多加多 / **持空平空**；`sell` = 无仓开空 / 持空加空 / **持多平多**。
+> ⇒ **框架的 `0→1`=buy、`1→0`=sell 交替边沿做不了空** —— 实测序列是
+> `open buy → close sell → open buy → close sell`，`positions.direction` 恒为 long。
+> **要做空需连发两条 `sell`**（先平多再开空）或从空仓起步 sell。
+> ⚠️ 另一条会让人误判的规则：落在**同一根 bar** 的决策按「**卖先于买**」处理 ——
+> 排查序列异常时先确认两条决策是否落在不同 bar。
+> **状态三件套（`--emit-state`）加密版已落地**（2026-10-02 第 8 轮）：单开
+> `apps\strategy_rs\src\state_crypto.rs`，**不复用** A 股 `state.rs`（后者是
+> `qty BIGINT`/恒多头/复权批次调整；加密是 `size DOUBLE`/**有 `direction`**/无复权）。
+> 列契约：`trades(symbol,…,action,side,size,notional,…)` /
+> `positions(symbol,…,size,direction,entry_price,entry_time,leverage,margin,mark_price,unrealized)` /
+> `equity(date,cash,equity,margin_used,unrealized)`。
+> ⚠️ 是**引擎账本的逐 bar 快照**（A 股那版是重放）—— 独立性由 `returns_oracle` 对拍承担。
+> ⚠️ **规模守卫**：持仓行 > 200 万即 bad_args（1m × 多标的 × 长区间会爆量），不静默截断。
+> ⚠️ **卡点下移到 Python 侧**：`managed.py` 按 A 股语义写（`qty: Int64`/`ts_code`/复权因子/
+> `ctx.sell(qty:int)`），直接喂加密状态表会静默错判 → `manage(ctx)` 两遍路径**仍 fail-closed**，
+> 需单开 `managed_crypto`。
 > **回测冻结 K 线库 `ducklake_bt\` 已于 2026-09-29 退役删除**（2026-09-27 新增 → 2026-09-29 迁 lake
 > 完成并逐表对拍 PASS：8 表 / `day_qfq` 1,467 万行 · `min5_qfq` 5.35 亿行、2016~2026 **前复权**
 > 5/15/30/60min + 日线 2009 起、锚定 2026-09-24，**曾 22.16 GB**；与旧 `backtest_kline.duckdb` 一并
