@@ -149,6 +149,24 @@ impl Store {
             }
             if view == "bars" {
                 bars_has_raw = has_raw_cols(&n);
+                // 2026-10-01 全项目 review #36：**残缺 raw 列显性拒绝**。此前只有
+                // 「四列齐备 / 全无」两种判定，缺一即四列全 None → 静默回退**后复权**信号价
+                // 撮合（成交价/手数/资金/费用被 adj_factor 倍缩放，rc=0 无提示）。
+                // 与同文件 sources.py「因子缺失 → BadArgs」的守门原则一致；也避免"看起来
+                // 像双视图、实则单视图"的半套快照被误用。确需降级请显式重装 bars。
+                let has_any_raw = n
+                    .split(',')
+                    .any(|x| x.starts_with("raw_") || x == "close_raw");
+                if has_any_raw && !bars_has_raw {
+                    return Err(format!(
+                        "bad_args: bars 的 raw_* 列**残缺**（现有: {n}）—— \
+                         双视图要求 raw_open/raw_high/raw_low/raw_close 四列齐备；\
+                         缺列会被静默当成「无原始价」并以**后复权**信号价撮合，\
+                         成交价/手数/资金全按 adj_factor 失真。\
+                         请用 bars=lake 重新物化（来源：sources.py），\
+                         或去掉全部 raw_* 列走纯信号价口径（旧行为，显式选择）。"
+                    ));
+                }
             } else {
                 dec_has_qty = n.split(',').any(|x| x == "qty");
                 dec_has_frac = n.split(',').any(|x| x == "frac");
@@ -539,9 +557,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 部分 raw 列（只有 raw_close，模拟旧 lake 路径的 close_raw 变体）→ 四列一律不填
+    /// 部分 raw 列（只有 raw_close，模拟旧 lake 路径的 close_raw 变体）
+    /// → **显性拒绝**（2026-10-01 全项目 review #36 改了契约）。
+    ///
+    /// 原断言是「四列一律不填 + 回退信号价 = 旧行为」—— 而那条"旧行为"正是 #36 指出的缺陷：
+    /// 残缺 raw 列被静默当成「无原始价」，随后以**后复权**信号价撮合，成交价/手数/资金
+    /// 全按 adj_factor 失真且 rc=0 无提示。现按项目「混价宁可显性拒绝」原则改为 bad_args，
+    /// 文案指向 bars="lake" 重装或显式去掉 raw_* 列。
     #[test]
-    fn partial_raw_columns_are_not_filled() {
+    fn partial_raw_columns_are_rejected() {
         let dir = tmpdir("partial");
         let bars = write_pq(
             &dir,
@@ -555,20 +579,43 @@ mod tests {
             DEC_COLS,
             &["'000001.SZ','2024-01-02','buy'"],
         );
-        let store = Store::open_ex(&bars, &dec, None).expect("open");
+        // Store 没实现 Debug → 不能用 expect_err，改用 match
+        let err = match Store::open_ex(&bars, &dec, None) {
+            Ok(_) => panic!("残缺 raw 列须拒绝，却成功打开了 Store"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("raw_* 列**残缺**"),
+            "错误文案应指出 raw 列残缺，实际: {err}"
+        );
+    }
+
+    /// 四列齐备 → 正常双视图（与上一条对照，锁住"齐备才放行"的边界）。
+    #[test]
+    fn complete_raw_columns_are_accepted() {
+        let dir = tmpdir("complete");
+        let bars = write_pq(
+            &dir,
+            "b.parquet",
+            "ts_code, time, open, high, low, close, raw_open, raw_high, raw_low, raw_close, vol, amount",
+            &["'000001.SZ','2024-01-02',80.0,84.0,79.2,84.0,10.0,10.5,9.9,10.5,1000.0,10000.0"],
+        );
+        let dec = write_pq(
+            &dir,
+            "d.parquet",
+            DEC_COLS,
+            &["'000001.SZ','2024-01-02','buy'"],
+        );
+        let store = Store::open_ex(&bars, &dec, None).expect("四列齐备应放行");
         let m = store.load_bars_inmem(1000).unwrap();
         let b = &m["000001.SZ"][0];
-        assert_eq!(b.raw_open, None);
-        assert_eq!(b.raw_high, None);
-        assert_eq!(b.raw_low, None);
-        assert_eq!(b.raw_close, None, "四列须齐备才算双视图（不做部分填充）");
-        assert_eq!(b.exec_open(), 80.0, "回退信号价 = 旧行为");
-        assert_eq!(b.exec_close(), 84.0, "回退信号价 = 旧行为");
+        assert_eq!(b.exec_open(), 10.0, "exec 取原始价");
+        assert_eq!(b.exec_close(), 10.5, "exec 取原始价");
         assert_eq!(
             store
                 .day_close_carry("000001.SZ", "2024-01-02")
                 .map(|(c, _)| c),
-            Some(84.0)
+            Some(10.5)
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
