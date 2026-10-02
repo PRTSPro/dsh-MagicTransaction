@@ -35,7 +35,7 @@ strategy —— A-data 策略层 CLI（阶段 5：研发循环）
   python -m strategy loop journal --work <dir> [--since-seq N] [--json]
 
 步序（线性，含审阅门）：
-  hypothesis →[审阅A]→ code → backtest → feedback →[审阅B]→ done | iterate
+  hypothesis →[审阅A]→ code → backtest → feedback → conclusion →[审阅B]→ done | iterate
 
 审阅点超时默认（非交互可降级）：
   hypothesis=confirm（放行假设）  conclusion=iterate（再迭代）  candidate=reject（上线须人显式确认）
