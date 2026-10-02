@@ -996,7 +996,9 @@ fn cmd_new(rest: &[String]) -> CmdResult {
         .map_err(internal)?;
     if let Some((_, Some(close))) = bars.into_iter().next() {
         let lot = cfg.fees.lot;
-        let need = close * (1.0 + cfg.fees.slippage_bp / 10000.0) * lot as f64;
+        // 滑点口径唯一来源 = sim_core::Pf::eff_price（2026-10-01 review #69：此前此处
+        // 手抄一份公式，改一处漏一处会让"够不够 1 手"的提示与实际成交价不一致）
+        let need = sim_core::portfolio::Pf::eff_price(close, cfg.fees.slippage_bp) * lot as f64;
         if cfg.capital < need {
             warnings.push(format!(
                 "资金 {} 不足 1 手（首根收盘约 {:.2}，1 手约需 {}）：买入会失败，建议提高 -k",

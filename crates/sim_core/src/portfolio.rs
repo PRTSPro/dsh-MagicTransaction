@@ -112,6 +112,17 @@ pub fn pf_of(state: &Value, capital: f64, fees: Option<&Value>) -> Result<Pf, St
 }
 
 impl Pf {
+    /// 含滑点的成交价（**滑点口径的唯一来源**）。
+    ///
+    /// 2026-10-01 全项目 review #69：`sim_train_rs/main.rs` 曾手写同一公式
+    /// （`close * (1.0 + slippage_bp / 10000.0)`）用于"资金够不够 1 手"的提示，
+    /// 与 `Pf::buy` 各存一份 —— 与「费用/滑点单一来源在 sim_core」的声明不符：
+    /// 改一处漏一处会让**提示值与实际成交价不一致**（用户按提示加钱仍可能买不进）。
+    /// 现统一走本函数（`buy`/`sell` 内部亦用它）。
+    pub fn eff_price(price: f64, slippage_bp: f64) -> f64 {
+        price * (1.0 + slippage_bp / 10000.0)
+    }
+
     fn lots_of(&self, code: &str) -> &[(String, f64, f64)] {
         self.positions
             .get(code)
@@ -337,7 +348,7 @@ impl Pf {
         if qty % lot != 0 {
             return Err(format!("ValueError: 买入数量须为 {lot} 的整数倍"));
         }
-        let eff = price * (1.0 + self.slippage_bp / 10000.0);
+        let eff = Self::eff_price(price, self.slippage_bp);
         let gross = eff * qty as f64;
         let comm = (gross * self.commission_rate).max(self.min_commission);
         let cost = gross + comm;
