@@ -17,10 +17,11 @@ whenToUse: '当用户说「更新加密数据/币圈数据更了吗/查 BTC/查 
    落地脚本已显式注入 Clash（`ADATA_CRYPTO_PROXY`，缺省 `http://127.0.0.1:7897`；设 `direct` 强制直连）。
    **报错先查代理开没开**，别怀疑 token/权限 —— 加密源**不需要任何 key**。
 2. **时间是 UTC naive，日频 = UTC 日**，与 A 股 `Asia/Shanghai` 交易日**正交**，两边日期**不可互算**。
-3. **资金费是 per-8h 小数**（`0.0001` = 0.01%），结算时刻 00/08/16 UTC。
-   **年化 = rate × 3 × 365**（不是 ×365，更不是 A 股的 ×252）。
-4. **持仓量 / 多空比 / 主动买卖量，交易所只保留最近 30 天** —— 更早**要不到**，
-   不是缺口、不是 bug；`--full` 对这三个数据集无意义。
+3. **资金费 per-8h 小数**（`0.0001`=0.01%），年化 = rate × 3 × 365。⚠️ **但周期不都是 8h**：
+   Binance 会在高波动期把某些合约调成 **4h**（实测 20 只里 3 只是 `[0,4,8,12,16,20]`）。
+   **要准确必须用 `--funding` 真实费率表**；`--funding-rate` 假设 8h，对 4h 合约**少收一半**。
+4. **持仓量/多空比/主动买卖量交易所只保留最近 30 天** —— 更早要不到，不是缺口；`--full` 无意义。
+   ⚠️ 且窗口起点不能正好 30 天前（实测 `-30` 被拒 `code=-1130`、`-29` 可以）。
 5. **逗号列表必须加引号**：`--freqs "1m,1d"`。不加引号时 PowerShell 把 `1d` 当数值字面量后缀吃掉
    （实收 `1m,1`）→ 报"未知周期 '1'"。
 6. **写 DuckLake 禁用 `executemany`**：4320 行实测 **157 秒**且可能静默不落库；
@@ -56,8 +57,8 @@ $ST  = F:\A-data\scripts\md_tools\target\release\strategy.exe
 %PY% ...\加密日更.py --full                           # 全历史回补（K线/资金费可；统计类受 30 天限制）
 ```
 
-- 缺省标的 10 只主流 USDT 永续（`--symbols all` = 标的表全量 528 只）
-- 幂等靠 `import_log`：`ok` 跳过、`fail` 重做 → **失败直接重跑同一命令**；收尾自动 `notify_backup()`
+- 缺省标的 10 只主流 USDT 永续（`--symbols all` = 标的表全量 528 只）；幂等靠 `import_log`：
+  `ok` 跳过、`fail` 重做 → **失败直接重跑同一命令**；收尾自动 `notify_backup()`
 
 ## 3. 查询与面板
 
@@ -89,9 +90,8 @@ $ST backtest --market crypto ... --funding-rate 0.0001     # ② 固定费率（
 $ST backtest --market crypto ... --no-funding              # ③ 关闭（只测价格的对照）
 ```
 
-⚠️ 表列契约**不可改名**（`symbol, funding_time, funding_rate, mark_price`）；
-表里缺决策标的 → **拒单**（fail-closed，不静默按 0 计）；
-`crypto.funding_mode` = `real`/`fixed`/`off` —— **年化含义随口径变，必须看得见**。
+⚠️ 表列契约**不可改名**（`symbol, funding_time, funding_rate, mark_price`）；表里缺决策标的 →
+**拒单**（fail-closed，不静默按 0 计）；`crypto.funding_mode` = `real`/`fixed`/`off` —— **年化含义随口径变**。
 
 **决策语义 = 目标方向协议**（复用既有 decisions 契约，不新增列）：
 

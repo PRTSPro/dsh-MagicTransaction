@@ -507,36 +507,71 @@ def binance_funding(http: HttpClient, symbol: str,
     return uniq
 
 
+def _page_binance_stats(http: HttpClient, path: str, symbol: str, period: str,
+                        start_ms: int, end_ms: int, parse, *,
+                        limit: int = 500, label: str = "") -> list[tuple]:
+    r"""`/futures/data/*` 系列端点的分页（**倒序游标**）。
+
+    🔴 **为什么必须倒序**（2026-10-02 扩库时实测，前向分页是错的）：
+
+    这些端点在**窗口内记录数 > limit** 时，返回的是**最近 `limit` 条**，
+    *不是*"从 `startTime` 起的前 `limit` 条"。于是前向分页第一步就已经覆盖到区间末尾，
+    循环立刻结束 —— 表现为「请求 30 天、只拿到最近 21 天」。
+
+    | 请求窗口 | 记录数 | 返回 |
+    |:--|--:|:--|
+    | `[09-05 17:00, 09-10 16:00]` | 120（< 500） | ✅ 正好该窗口 |
+    | `[09-03, now]` | 696（> 500） | ❌ **只给最近 500 条**（09-11 起） |
+
+    ⚠️ **这个错是静默的**：`verify_rows` 核对的是"写入的行数"，写进去多少就核多少，
+    少取的部分**不会被任何检查发现** —— 正是本项目最忌讳的"看着对、其实错"。
+
+    倒序做法：从 `endTime` 往回翻，每页 `limit` 条，下一页 `endTime` = 本页**最早**一条 − 周期。
+    """
+    span = INTERVAL_MS[period]
+    rows: list[tuple] = []
+    cur_end = end_ms
+    pages = 0
+    while cur_end > start_ms:
+        pages += 1
+        if pages > MAX_PAGES:
+            raise CryptoSourceError(f"{label or symbol} 分页超过硬上限 {MAX_PAGES} 页")
+        raw = http.get_json(f"{BINANCE_FAPI}{path}", {
+            "symbol": symbol, "period": period,
+            "startTime": start_ms, "endTime": cur_end, "limit": limit,
+        }, label=f"{label or symbol}")
+        if not raw:
+            break
+        rows.extend(parse(raw))
+        oldest = int(raw[0]["timestamp"])
+        if oldest <= start_ms:
+            break
+        nxt = oldest - span
+        if nxt >= cur_end:                       # 游标不前进 → 防死循环
+            break
+        cur_end = nxt
+        if len(raw) < limit:                     # 不足一页 = 已翻到区间开头
+            break
+    # 越界裁剪（端点对边界是近似处理）
+    rows = [r for r in rows if r[0] is not None and start_ms <= dt_to_ms(r[0]) <= end_ms]
+    rows.sort(key=lambda r: r[0])
+    return rows
+
+
 def binance_open_interest(http: HttpClient, symbol: str, period: str,
                           start: datetime | str, end: datetime | str, *,
                           limit: int = 500) -> list[tuple]:
-    """Binance 持仓量历史。⚠ 该端点**只保留最近 30 天**（交易所限制，无法回补更早）。"""
+    """Binance 持仓量历史。⚠ 该端点**只保留最近 30 天**（交易所限制，无法回补更早）。
+
+    ⚠️ 且**窗口起点不能正好是 30 天前**（`code=-1130 startTime is invalid`）——
+    实测 -30 天整被拒、-29 天可以。调用方给的起点会被端点钳制，不会报错但会少取。
+    """
     if period not in DATA_PERIODS:
         raise CryptoSourceError(f"持仓量 period 非法 {period!r}（可用：{'/'.join(DATA_PERIODS)}）")
     s_ms, e_ms = dt_to_ms(start), dt_to_ms(end)
-    rows: list[tuple] = []
-    cur = s_ms
-    pages = 0
-    span = INTERVAL_MS[period]
-    while cur < e_ms:
-        pages += 1
-        if pages > MAX_PAGES:
-            raise CryptoSourceError(f"{symbol} 持仓量分页超过硬上限 {MAX_PAGES} 页")
-        raw = http.get_json(f"{BINANCE_FAPI}/futures/data/openInterestHist", {
-            "symbol": symbol, "period": period, "startTime": cur,
-            "endTime": e_ms, "limit": limit,
-        }, label=f"{symbol} openInterest")
-        if not raw:
-            break
-        rows.extend(parse_open_interest(raw))
-        nxt = int(raw[-1]["timestamp"]) + span
-        if nxt <= cur:
-            break
-        cur = nxt
-        if len(raw) < limit:
-            break
-    rows.sort(key=lambda r: r[0])
-    return rows
+    return _page_binance_stats(http, "/futures/data/openInterestHist", symbol, period,
+                               s_ms, e_ms, parse_open_interest,
+                               limit=limit, label=f"{symbol} openInterest")
 
 
 #: 多空比三种口径 → Binance 端点路径（字段名同构，语义不同，落库用 kind 区分）
@@ -557,29 +592,9 @@ def binance_long_short(http: HttpClient, kind: str, symbol: str, period: str,
     if period not in DATA_PERIODS:
         raise CryptoSourceError(f"多空比 period 非法 {period!r}")
     s_ms, e_ms = dt_to_ms(start), dt_to_ms(end)
-    rows: list[tuple] = []
-    cur = s_ms
-    pages = 0
-    span = INTERVAL_MS[period]
-    while cur < e_ms:
-        pages += 1
-        if pages > MAX_PAGES:
-            raise CryptoSourceError(f"{symbol} 多空比分页超过硬上限 {MAX_PAGES} 页")
-        raw = http.get_json(f"{BINANCE_FAPI}{LONG_SHORT_KINDS[kind]}", {
-            "symbol": symbol, "period": period, "startTime": cur,
-            "endTime": e_ms, "limit": limit,
-        }, label=f"{symbol} {kind}")
-        if not raw:
-            break
-        rows.extend(parse_long_short(raw))
-        nxt = int(raw[-1]["timestamp"]) + span
-        if nxt <= cur:
-            break
-        cur = nxt
-        if len(raw) < limit:
-            break
-    rows.sort(key=lambda r: r[0])
-    return rows
+    return _page_binance_stats(http, LONG_SHORT_KINDS[kind], symbol, period,
+                               s_ms, e_ms, parse_long_short,
+                               limit=limit, label=f"{symbol} {kind}")
 
 
 def binance_taker(http: HttpClient, symbol: str, period: str,
@@ -589,29 +604,9 @@ def binance_taker(http: HttpClient, symbol: str, period: str,
     if period not in DATA_PERIODS:
         raise CryptoSourceError(f"主动买卖量 period 非法 {period!r}")
     s_ms, e_ms = dt_to_ms(start), dt_to_ms(end)
-    rows: list[tuple] = []
-    cur = s_ms
-    pages = 0
-    span = INTERVAL_MS[period]
-    while cur < e_ms:
-        pages += 1
-        if pages > MAX_PAGES:
-            raise CryptoSourceError(f"{symbol} 主动买卖量分页超过硬上限 {MAX_PAGES} 页")
-        raw = http.get_json(f"{BINANCE_FAPI}/futures/data/takerlongshortRatio", {
-            "symbol": symbol, "period": period, "startTime": cur,
-            "endTime": e_ms, "limit": limit,
-        }, label=f"{symbol} taker")
-        if not raw:
-            break
-        rows.extend(parse_taker(raw))
-        nxt = int(raw[-1]["timestamp"]) + span
-        if nxt <= cur:
-            break
-        cur = nxt
-        if len(raw) < limit:
-            break
-    rows.sort(key=lambda r: r[0])
-    return rows
+    return _page_binance_stats(http, "/futures/data/takerlongshortRatio", symbol, period,
+                               s_ms, e_ms, parse_taker,
+                               limit=limit, label=f"{symbol} taker")
 
 
 def binance_exchange_info(http: HttpClient) -> list[tuple]:

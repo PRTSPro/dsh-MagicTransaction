@@ -164,6 +164,16 @@ def c3_minute_continuity(con, rep: Report, symbols: list) -> None:
 # ---------------------------------------------------------------- C4 资金费结构
 
 def c4_funding(con, rep: Report) -> None:
+    """资金费结构。
+
+    🔴 **不能写死 {0,8,16}**（2026-10-02 扩库后实测修正）：Binance 会在高波动期把
+    某些合约的资金费周期从 8h 调成 4h。实测 20 只里 3 只（ENAUSDT/MOVRUSDT/TAOUSDT）
+    是 `[0,4,8,12,16,20]`、一天 6 次 —— **这是真实市场规则，不是数据错误**。
+    首版按 {0,8,16} 判，把合法的 4h 合约判成 FAIL（假阳性）。
+
+    正确判据 = **同一标的内部间隔一致** 且 间隔 ∈ {1,2,4,8}h（Binance 支持的周期），
+    日均次数 = 24/间隔。**按标的判**，不按全局小时集合判。
+    """
     n = q1(con, "SELECT count(*) FROM funding")[0]
     if n == 0:
         rep.add("C4", "资金费结构", "SKIP", "funding 为空")
@@ -171,20 +181,52 @@ def c4_funding(con, rep: Report) -> None:
     ms = q1(con, "SELECT count(*) FROM funding WHERE "
                  "date_part('minute', funding_time) <> 0 "
                  "OR date_part('second', funding_time) <> 0")[0]
-    hrs = sorted({int(r[0]) for r in con.execute(
-        "SELECT DISTINCT date_part('hour', funding_time) FROM funding").fetchall()})
-    bad_hr = [h for h in hrs if h not in (0, 8, 16)]
-    today = datetime.now(timezone.utc).date()
-    over = con.execute(
-        "SELECT symbol, funding_time::DATE d, count(*) c FROM funding "
-        "GROUP BY 1,2 HAVING count(*) > 3").fetchall()
-    over = [r for r in over if r[1] != today]
-    if ms or bad_hr or over:
+    # 每个标的：间隔集合 + 日均次数
+    rows = con.execute("""
+        WITH g AS (
+          SELECT symbol, funding_time,
+                 date_diff('minute', lag(funding_time) OVER w, funding_time) / 60.0 AS gap_h
+          FROM funding WINDOW w AS (PARTITION BY symbol ORDER BY funding_time)
+        )
+        SELECT symbol,
+               list_sort(list_distinct(list(gap_h))) gaps,
+               count(*) FILTER (WHERE gap_h IS NOT NULL) n_gap,
+               count(*) n,
+               count(DISTINCT funding_time::DATE) n_days
+        FROM g GROUP BY 1 ORDER BY 1
+    """).fetchall()
+    bad, summary = [], []
+    for sym, gaps, _n_gap, cnt, nd in rows:
+        # 上线首日/周期切换会留下 1 次"异形"间隔（实测每只 1 次）→ 取**众数**判周期
+        hist = con.execute("""
+            WITH g AS (
+              SELECT date_diff('minute', lag(funding_time) OVER w, funding_time) / 60.0 AS gap_h
+              FROM funding WHERE symbol=? WINDOW w AS (PARTITION BY symbol ORDER BY funding_time)
+            ) SELECT gap_h, count(*) c FROM g WHERE gap_h IS NOT NULL
+            GROUP BY 1 ORDER BY c DESC LIMIT 1
+        """, [sym]).fetchone()
+        mode_gap = hist[0] if hist else None
+        if mode_gap not in (1.0, 2.0, 4.0, 8.0):
+            bad.append(f"{sym} 主间隔 {mode_gap}h 不在 {{1,2,4,8}}")
+            continue
+        # 间隔种类应 ≤2（主周期 + 至多 1 次切换残留）
+        if len(gaps) > 2:
+            bad.append(f"{sym} 间隔种类过多 {gaps}")
+            continue
+        per_day = cnt / nd if nd else 0
+        want = 24.0 / mode_gap
+        if abs(per_day - want) > 0.05:
+            bad.append(f"{sym} 日均 {per_day:.2f} 次 ≠ 24/{mode_gap:g}={want:g}")
+        summary.append(f"{mode_gap:g}")
+    if ms or bad:
         rep.add("C4", "资金费结构", "FAIL",
-                f"毫秒抖动 {ms} 条；非结算小时 {bad_hr}；超 3 次/天 {over[:3]}")
+                f"毫秒抖动 {ms} 条；异常 {bad[:3]}")
     else:
+        from collections import Counter
+        c = Counter(summary)
+        dist = "／".join(f"{k}h 周期 {v} 只" for k, v in sorted(c.items(), key=lambda x: float(x[0])))
         rep.add("C4", "资金费结构", "PASS",
-                f"{n} 条，小时集合 {hrs}，无毫秒抖动，每天 ≤3 次")
+                f"{n} 条 / {len(rows)} 只；{dist}；无毫秒抖动，间隔与日均自洽")
 
 
 # ---------------------------------------------------------------- C5 统计类内部一致
@@ -194,8 +236,10 @@ def c5_internal(con, rep: Report) -> None:
     if q1(con, "SELECT count(*) FROM long_short")[0]:
         d = q1(con, "SELECT max(abs(long_account + short_account - 1)) FROM long_short")[0] or 0
         msgs.append(f"多空比偏离 {d:.2e}")
-        if d > 1e-6:
-            fails.append(f"long+short 偏离 {d}")
+        # 阈值 2e-4：交易所给的是 **4 位小数**（实测 long=0.5173 / short=0.4828 → 和=1.0001），
+        # 舍入本身就带 1e-4 量级误差。首版用 1e-6 判，把源的正常舍入当成了错（假阳性）。
+        if d > 2e-4:
+            fails.append(f"long+short 偏离 {d}（超 4 位小数舍入量级）")
     if q1(con, "SELECT count(*) FROM taker_ratio")[0]:
         d = q1(con, "SELECT max(abs(buy_sell_ratio - buy_vol/nullif(sell_vol,0))) "
                     "FROM taker_ratio")[0] or 0

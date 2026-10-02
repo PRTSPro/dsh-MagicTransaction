@@ -103,6 +103,9 @@ COLS = {
     "taker_ratio": ("symbol", "period", "ts", "buy_vol", "sell_vol", "buy_sell_ratio", "source"),
     "symbol_meta": ("symbol", "base_asset", "quote_asset", "contract_type", "onboard_date",
                     "status", "tick_size", "step_size", "min_notional", "updated_at"),
+    # 幂等账本自身（`mark_many` 批量写用；列序须与 DDL 一致）
+    "import_log": ("dataset", "symbol", "freq", "period", "kind", "trade_date",
+                   "rows", "status", "elapsed_ms", "created_at"),
 }
 
 
@@ -307,7 +310,10 @@ def logged_days(con, dataset: str, symbol: str, freq: str = "",
 
 def mark(con, dataset: str, symbol: str, trade_date, rows: int, status: str,
          elapsed_ms: int, freq: str = "", period: str = "", kind: str = "") -> None:
-    """写 import_log（单行，用 `execute` 即可；**批量才需要 bulk_replace**）。
+    """写 import_log（单行）。
+
+    ⚠️ **只用于"一天"的场景**（如统计类数据集，它们本来就只落当天/近 30 天）。
+    **连续多天一律用 [`mark_many`]** —— 见那里的实测。
 
     ⚠️ **不能用 `INSERT OR IGNORE`** —— DuckLake 里它不报错但静默退化为普通 INSERT
     （已知陷阱.md ③），会攒出重复账。唯一性靠这里的显式 DELETE 守卫。
@@ -319,6 +325,47 @@ def mark(con, dataset: str, symbol: str, trade_date, rows: int, status: str,
     con.execute(
         "INSERT INTO import_log VALUES (?,?,?,?,?,?,?,?,?,?)",
         [dataset, symbol, freq, period, kind, trade_date, rows, status, elapsed_ms, _utcnow()])
+
+
+def mark_many(con, dataset: str, symbol: str, days: list, rows: int, status: str,
+              elapsed_ms: int, freq: str = "", period: str = "", kind: str = "") -> None:
+    r"""**批量**写 import_log（一个连续区间 = 一次事务）。
+
+    🔴 为什么必须有这个函数（2026-10-02 实测，扩库时才暴露）：
+
+    逐日调 `mark()` 是 **2 条 DuckLake 语句/天**。单只标的补 1d 全历史 = 2,589 天
+    → **5,178 次事务**，实测 **3.2 分钟/标的**；乘 528 只 = **28 小时**。
+    而真正的取数只要 2 页 ≈ 3 秒 —— **99.8% 的时间花在记账上**。
+
+    ⚠️ 这个坑在"每天补 3 天"的日更节奏下**永远看不到**（6 条语句，0.2 秒），
+    只有 `--full` 这种"一次补 2589 天"的批量场景才炸 —— 正是 AGENTS.md 硬约束 8
+    「先给组件计时，再修最大头」的典型：不剖分就只会觉得"扩库怎么这么慢"。
+
+    行粒度仍是**每天一行**（保持 `logged_days` 的续跑语义不变），只是**写的时候合批**。
+    """
+    import pandas as pd
+    if not days:
+        return
+    lo, hi = min(days), max(days)
+    con.execute("BEGIN TRANSACTION")
+    try:
+        con.execute(
+            "DELETE FROM import_log WHERE dataset=? AND symbol=? AND freq=? AND period=? "
+            "AND kind=? AND trade_date >= ? AND trade_date <= ?",
+            [dataset, symbol, freq, period, kind, lo, hi])
+        df = pd.DataFrame(
+            [(dataset, symbol, freq, period, kind, d, rows, status, elapsed_ms, _utcnow())
+             for d in days],
+            columns=list(COLS["import_log"]))
+        con.register("_mark_df", df)
+        try:
+            con.execute("INSERT INTO import_log SELECT * FROM _mark_df")
+        finally:
+            con.unregister("_mark_df")
+        con.execute("COMMIT")
+    except Exception:
+        con.execute("ROLLBACK")
+        raise
 
 
 # ---------------------------------------------------------------- 各数据集落地
@@ -343,16 +390,15 @@ def land_kline(con, http, symbol: str, freq: str, days: list, *, force: bool) ->
             verify_rows(con, "kline", "symbol=? AND freq=? AND ts>=? AND ts<?",
                         [symbol, freq, s, s_end], n)
             ms = int((time.time() - t) * 1000)
-            for d in run:
-                mark(con, "kline", symbol, d, len(rows), "ok", ms, freq=freq)
+            # 批量记账（**不要**逐日 mark —— 2589 天会变成 5178 次事务，实测 3.2 分钟/标的）
+            mark_many(con, "kline", symbol, run, len(rows), "ok", ms, freq=freq)
             row_total += n
             ok += len(run)
             if not rows:
                 log(f"  kline {symbol} {freq} {run[0]}~{run[-1]} → 0 行（源无数据）")
         except CS.CryptoSourceError as ex:
             ms = int((time.time() - t) * 1000)
-            for d in run:
-                mark(con, "kline", symbol, d, 0, "fail", ms, freq=freq)
+            mark_many(con, "kline", symbol, run, 0, "fail", ms, freq=freq)
             log(f"  ✗ kline {symbol} {freq} {run[0]}~{run[-1]} 失败：{str(ex)[:140]}")
             failed += len(run)
     return {"ok": ok, "skipped": len(days) - len(todo), "failed": failed, "rows": row_total}
@@ -379,14 +425,12 @@ def land_funding(con, http, symbol: str, days: list, *, force: bool) -> dict:
             verify_rows(con, "funding", "symbol=? AND funding_time>=? AND funding_time<?",
                         [symbol, s, s_end], n)
             ms = int((time.time() - t) * 1000)
-            for d in run:
-                mark(con, "funding", symbol, d, len(rows), "ok", ms)
+            mark_many(con, "funding", symbol, run, len(rows), "ok", ms)
             row_total += n
             ok += len(run)
         except CS.CryptoSourceError as ex:
             ms = int((time.time() - t) * 1000)
-            for d in run:
-                mark(con, "funding", symbol, d, 0, "fail", ms)
+            mark_many(con, "funding", symbol, run, 0, "fail", ms)
             log(f"  ✗ funding {symbol} {run[0]}~{run[-1]} 失败：{str(ex)[:140]}")
             failed += len(run)
     return {"ok": ok, "skipped": len(days) - len(todo), "failed": failed, "rows": row_total}

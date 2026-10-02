@@ -243,6 +243,13 @@ fn apply_funding(
         return;
     }
     // 固定费率兜底路径
+    //
+    // 🔴 **本路径假设 8h 结算周期（00/08/16 UTC）—— 对 4h 周期的合约会少收一半。**
+    //    2026-10-02 扩库实测：Binance 会在高波动期把某些合约的资金费周期从 8h 调成 4h，
+    //    实测 20 只里 3 只（ENAUSDT / MOVRUSDT / TAOUSDT）是 `[0,4,8,12,16,20]`、一天 6 次。
+    //    固定费率路径**没有数据可依据**，只能按最常见的 8h 假设 —— 这是它相对
+    //    `--funding` 真实费率表（按表里**实际时刻**结，天然正确）的固有缺陷。
+    //    ⇒ **要准确就用 `--funding`**；`--funding-rate` 只适合"粗略对照"。
     let hour: u32 = t.get(11..13).and_then(|h| h.parse().ok()).unwrap_or(99);
     if !rules::is_funding_hour(hour) {
         return;
