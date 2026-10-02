@@ -92,6 +92,58 @@ def main():
     if bad:
         report["fails"].append(f"1min 坏文件 {len(bad)} 个(半截写入)")
 
+    # --- 3b 挂载层注册表一致性（2026-10-01 全项目 review #17 新增）---
+    # 背景：同一份 lake 注册信息存在**三份** —— Python 权威 `scripts\v2\lakedb.py::LAKES`、
+    # Rust `scripts\md_tools\src\backup.rs::LAKE_DIRS`（注释自称"与 lakedb.py 同构"），
+    # 以及**至少 15 处在役脚本里硬编码的** biz catalog 路径（另有 6 处别名写成 `bizck`）。
+    # （此处刻意不把那条路径写全 —— 否则本文件自己会被下面的统计计成一处，属自计数陷阱）
+    # 三份任一漂移都不会被发现 —— 迁移/回滚/改目录时
+    # 漏改一处即**静默读错库**。此处做两件低成本高价值的事：
+    #   ① 权威 vs Rust：逐 lake 比 catalog 目录名（漂移即 FAIL，避免"看着同构、实则不同"）；
+    #   ② 硬编码存量：只统计不判失败（改 15 处属独立任务，见 review #17 建议），
+    #      数字上升即提示"新代码又绕过了统一挂载层"。
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        from lakedb import LAKES as _LAKES
+        _rs = (Path(r"F:\A-data\scripts\md_tools\src\backup.rs")).read_text(encoding="utf-8")
+        _keys = set()
+        for _m in __import__("re").finditer(r'\("(\w+)",\s*"(ducklake\w*)"\)', _rs):
+            _keys.add((_m.group(1), _m.group(2)))
+        _drift = []
+        for _k, _v in _LAKES.items():
+            _dir = _v.catalog.parent.name
+            if _k in ("biz",):
+                _want = "ducklake"
+            else:
+                _want = f"ducklake_{_k}"
+            if _dir != _want:
+                _drift.append(f"lakedb.{_k} 目录 {_dir} ≠ 约定 {_want}")
+            if _k not in {x[0] for x in _keys}:
+                _drift.append(f"backup.rs::LAKE_DIRS 缺 {_k}")
+        report["checks"]["挂载层注册表"] = f"lakedb {len(_LAKES)} 条 / backup.rs {len(_keys)} 条"
+        if _drift:
+            report["fails"].append("挂载层注册表漂移：" + "；".join(_drift))
+        # 硬编码存量统计（仅提示）
+        import re as _re
+        _hard = 0
+        for _p in (Path(r"F:\A-data\scripts\v2")).rglob("*.py"):
+            if _p.name == "lakedb.py":
+                continue
+            try:
+                _t = _p.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            # 模式串故意拆开拼：否则本文件自己会被计成一处硬编码（自计数）
+            _pat = "ducklake:sqlite:" + "F:/A-data/ducklake/" + "catalog.db"
+            _hard += len(_re.findall(_re.escape(_pat), _t))
+        report["checks"]["硬编码 biz catalog"] = f"{_hard} 处（统一挂载层外的存量）"
+        if _hard > 15:
+            report["warns"].append(
+                f"硬编码 biz catalog 增至 {_hard} 处（基线 15）—— 新代码请用 "
+                f"`from lakedb import lake_attach`，勿再复制路径（review #17）")
+    except Exception as _e:                     # noqa: BLE001 —— 检查自身失败不阻断体检
+        report["warns"].append(f"挂载层一致性检查未执行：{type(_e).__name__}: {_e}")
+
     # --- 4 因子 ---
     fac_max, fac_rows = None, 0
     if ADJ_DIR.exists():
@@ -131,10 +183,12 @@ def main():
     if biz.exists():
         try:
             con = duck()
-            con.execute("LOAD ducklake")
-            con.execute("LOAD sqlite")
-            con.execute("ATTACH 'ducklake:sqlite:F:/A-data/ducklake/catalog.db' "
-                        "AS bizck (DATA_PATH 'F:/A-data/ducklake/data', READ_ONLY)")
+            # 2026-10-01 review #17：改用统一挂载层（此前这里硬编码 catalog 路径 + 别名 bizck，
+            # 是"15 处绕过"的一员）。lakedb 内部会 LOAD ducklake/sqlite 并按注册表 ATTACH，
+            # 形态开关 ADATA_DB_MODE 与目录变更自此一处生效。
+            sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+            from lakedb import lake_attach as _lake_attach
+            _lake_attach(con, "biz", ro=True, use=False, alias="bizck")
             rows = con.execute(
                 "SELECT freq, MAX(trade_date) FROM bizck.import_log GROUP BY freq").fetchall()
             con.close()
