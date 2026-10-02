@@ -553,6 +553,125 @@ fn sec_finance() -> Section {
     }
 }
 
+/// 加密域（2026-10-02 新增，第 8 节）：`ducklake_crypto` 各表水位。
+///
+/// ⚠️ **本节的判定结果不计入 status 的 stale/missing**（与 `finance` 同待遇：
+/// 「独立节奏，只报不判」）。理由：加密 7×24、与 A 股交易日历**正交**，
+/// 且它的日更由 `scripts\v2\落地\加密日更.py` 独立驱动 ——
+/// 若把它计入判据，加密数据没更新会让**整条 A 股日更链路**的 `status` 退出 1，
+/// 两个域的故障域就串了。本节只把"加密那边什么样"如实摆出来，决策留给调用方。
+fn sec_crypto() -> Section {
+    let name = "crypto";
+    let conn = match crate::lake_ro_open("crypto", "crypto") {
+        Ok(c) => c,
+        Err(e) => {
+            return Section {
+                name,
+                st: St::Missing,
+                latest: String::new(),
+                note: format!("crypto 库不可用（{}）", short(&e.to_string())),
+                detail: json!(null),
+            };
+        }
+    };
+    let _ = conn.execute("USE crypto", []);
+    let tables: [(&str, &str); 5] = [
+        ("kline", "ts"),
+        ("funding", "funding_time"),
+        ("open_interest", "ts"),
+        ("long_short", "ts"),
+        ("taker_ratio", "ts"),
+    ];
+    let mut det = serde_json::Map::new();
+    let mut latest_all: Option<String> = None;
+    let mut worst_lag = 0.0f64;
+    let mut total = 0i64;
+    for (tab, tcol) in tables {
+        let n: i64 = conn
+            .query_row(&format!("SELECT count(*) FROM {tab}"), [], |r| r.get(0))
+            .unwrap_or(0);
+        let latest: Option<String> = conn
+            .query_row(
+                &format!("SELECT CAST(max({tcol}) AS VARCHAR) FROM {tab}"),
+                [],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten();
+        // 相对"库内 K 线最新时刻"而不是"现在"—— 与 status 的既有基准口径一致
+        // （基准=链条起点，不用"今天"；非交易时段用 now 会误报）
+        total += n;
+        det.insert(tab.to_string(), json!({"rows": n, "latest": latest}));
+        if tab == "kline"
+            && let Some(l) = &latest
+        {
+            latest_all = Some(l.clone());
+        }
+    }
+    if let Some(base) = &latest_all {
+        for (tab, tcol) in tables {
+            if tab == "kline" {
+                continue;
+            }
+            let lag: Option<f64> = conn
+                .query_row(
+                    &format!(
+                        "SELECT date_diff('minute', max({tcol}), CAST(? AS TIMESTAMP)) / 60.0 \
+                         FROM {tab}"
+                    ),
+                    [base],
+                    |r| r.get(0),
+                )
+                .ok()
+                .flatten();
+            if let Some(h) = lag {
+                // funding 每 8 小时才结算一次 → 它的"落后"不能用 K 线的尺子量
+                let h_eff = if tab == "funding" {
+                    (h - 8.0).max(0.0)
+                } else {
+                    h
+                };
+                worst_lag = worst_lag.max(h_eff);
+            }
+        }
+    }
+    let (st, note) = match &latest_all {
+        None => (
+            St::Missing,
+            "kline 为空 —— 尚未落地（跑 scripts/v2/落地/加密日更.py）".to_string(),
+        ),
+        Some(l) => {
+            let n_sym: i64 = conn
+                .query_row("SELECT count(DISTINCT symbol) FROM kline", [], |r| r.get(0))
+                .unwrap_or(0);
+            (
+                if worst_lag > 3.0 { St::Stale } else { St::Ok },
+                format!(
+                    "{n_sym} 标的 / {total} 行；K 线最新 {l}；最大滞后 {worst_lag:.1} 小时\
+                     （UTC 口径，只报不判）"
+                ),
+            )
+        }
+    };
+    Section {
+        name,
+        st,
+        // 人读表格的 latest 列宽是 16（`{:<16}`，全项目固定格式，**不为加密单独放宽** ——
+        // 改格式会动到 A 股各行的既有间距）。故这里裁到"分"精度：16 字符正好填满；
+        // 秒级精度在 detail.tables 里保留，机器侧不丢信息。
+        latest: latest_all
+            .map(|l| l.chars().take(16).collect())
+            .unwrap_or_default(),
+        note,
+        detail: json!({"tables": det, "worst_lag_hours": worst_lag, "rows_total": total}),
+    }
+}
+
+/// 错误串截断（note 里放完整堆栈会把表格撑爆）
+fn short(s: &str) -> String {
+    s.chars().take(80).collect()
+}
+
 /// _state 汇读:通道健康.json + v2_health.json(只读文件,不碰网络)
 fn sec_state() -> (Section, Section) {
     let ch_path = "F:/A-data/_state/分钟/通道健康.json";
@@ -669,10 +788,17 @@ pub fn cmd_status(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let ind = sec_ind(basis_biz.as_deref());
     let index = sec_index(basis_fact.as_deref());
     let finance = sec_finance();
+    let crypto = sec_crypto();
     let (channel, health) = sec_state();
-    let sections = vec![fact, biz, ind, index, finance, channel, health];
+    let sections = vec![fact, biz, ind, index, finance, crypto, channel, health];
+    // 判据只统计 A 股链路 + 通道/健康；`crypto` 与 `finance` 一样是**独立节奏，只报不判**
+    // （加密 7×24 且由独立脚本驱动，把它算进来会让两个域的故障域串在一起）
+    const NOT_JUDGED: [&str; 2] = ["finance", "crypto"];
     let (mut n_stale, mut n_missing, mut n_busy) = (0, 0, 0);
     for s in &sections {
+        if NOT_JUDGED.contains(&s.name) {
+            continue;
+        }
         match s.st {
             St::Stale => n_stale += 1,
             St::Missing => n_missing += 1,

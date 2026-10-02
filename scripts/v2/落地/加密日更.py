@@ -1,0 +1,623 @@
+# -*- coding: utf-8 -*-
+r"""
+加密日更落地（Binance 免费公共源 → ducklake_crypto）
+====================================================
+2026-10-02 新增（加密支持 阶段 1）。**加密独立成域**，不触碰 A 股任何库。
+
+落什么（7 张表，全部 UTC naive 时间戳）：
+
+    kline         symbol × freq × ts    OHLCV + 成交额 + 笔数 + 主动买入量
+    funding       symbol × funding_time 资金费率（per-8h 小数）+ 标记价
+    open_interest symbol × period × ts  持仓量（币量 / 计价币额）
+    long_short    symbol × kind × period × ts   多空比（三种口径）
+    taker_ratio   symbol × period × ts  主动买卖量
+    symbol_meta   symbol                标的静态信息（tick/step/最小名义额/上线日）
+    import_log    dataset × symbol × …  幂等账本（"已入库"的唯一判据）
+
+数据源：Binance（现货 + U 本位合约），免费、无需 API key；**必须走 Clash 代理**
+（直连超时 + DNS 污染，实测见 `_cryptosrc.py` 模块头）。OKX 为兜底源。
+
+用法：
+    python 加密日更.py --dry-run                 # 只报计划，不联网不写库
+    python 加密日更.py                           # 日更：补 import_log 缺口（幂等，可重跑）
+    python 加密日更.py --symbols "BTCUSDT,ETHUSDT"   # 指定标的（缺省见 DEFAULT_SYMBOLS）
+    python 加密日更.py --freqs "1m,5m,1d"            # 指定 K 线周期
+    python 加密日更.py --start 2026-09-01 --end 2026-10-02   # 指定区间
+    python 加密日更.py --full                    # 全历史回补（首次建库用）
+    python 加密日更.py --datasets "kline,funding"    # 只跑指定数据集
+    python 加密日更.py --force-days "2026-09-30"     # 强制重做指定 UTC 日
+    python 加密日更.py --json                    # 机器接口：末尾输出 envelope schema=1
+
+⚠️ **逗号列表一律加引号**（PowerShell 陷阱，2026-10-02 实测踩过）：
+    PowerShell 把 `1d`/`1l`/`1kb` 这类 token 当**数值字面量后缀**解析，
+    不加引号时 `--freqs 1m,1d` 被吞成 `1m,1`；`--freqs "1m,1d"` 才正确。
+    本脚本对该症状给了专门提示。
+
+⚠️ 必须知道的边界（写死在代码里，不靠调用方自觉）：
+  ① **持仓量 / 多空比 / 主动买卖量 交易所只保留最近 30 天** —— 回补更早区间拿不到数据，
+     不是本脚本的 bug（端点本身如此），`--full` 对这三个数据集无意义。
+  ② 资金费**每 8 小时**结算一次（00:00 / 08:00 / 16:00 UTC）；费率是 per-8h 小数，
+     **年化 = rate × 3 × 365**（不是 × 365）。
+  ③ 时间一律 UTC naive；加密 7×24，日频 date = **UTC 日**，与 A 股 Asia/Shanghai 交易日正交。
+"""
+from __future__ import annotations
+
+import os
+import sys
+import time
+import json
+from datetime import datetime, timedelta, timezone
+
+# ⚠️ 与项目其他数据源**相反**：加密交易所直连不通（DNS 污染 + 连接超时），
+# 必须走 Clash 代理。这里清掉通用代理环境变量只是防"半路被别的脚本设上"，
+# 真正的代理由 `_cryptosrc.resolve_proxy()` **显式**注入（只认 ADATA_CRYPTO_PROXY）。
+for _k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+    os.environ.pop(_k, None)
+
+from pathlib import Path  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))          # scripts\v2
+from lakedb import lake_attach, notify_backup                            # noqa: E402
+import _cryptosrc as CS                                                  # noqa: E402
+
+# CLI 参数白名单（2026-09-30 审计 P0-2：未知旗标 fail fast，不静默忽略）
+_KNOWN_FLAGS = (
+    "--dry-run", "--full", "--json", "--help",
+    "--symbols", "--freqs", "--start", "--end", "--datasets",
+    "--budget", "--pause", "--force-days", "--no-verify",
+)
+
+CMD = "加密日更"
+
+#: 缺省标的 = 流动性最好的主流 USDT 永续（可 `--symbols` 覆盖；`--symbols all` 用标的表全量）
+DEFAULT_SYMBOLS = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT",
+                   "DOGEUSDT", "ADAUSDT", "AVAXUSDT", "LINKUSDT", "LTCUSDT")
+
+#: 缺省 K 线周期（1m 是主力，1d 便于快速看趋势；中间档可由 1m 派生）
+DEFAULT_FREQS = ("1m", "1d")
+
+#: 合约统计类数据集的统计周期（交易所只给这几档）
+STATS_PERIOD = "1h"
+
+#: 交易所对以下三个数据集**只保留最近 30 天**（硬限制，回补更早拿不到）
+RECENT_ONLY_DAYS = 30
+
+ALL_DATASETS = ("kline", "funding", "open_interest", "long_short", "taker_ratio", "symbol_meta")
+
+#: 全历史回补起点：Binance U 本位合约 2019-09 上线
+FULL_START = "2019-09-01"
+
+JSON_MODE = False
+VERIFY = True
+_t0 = time.time()
+
+# 各表的列序（`INSERT INTO t SELECT * FROM df` 按 DataFrame 列序，必须与建表一致）
+COLS = {
+    "kline": ("symbol", "freq", "ts", "open", "high", "low", "close", "volume",
+              "quote_volume", "trades", "taker_buy_volume", "taker_buy_quote_volume", "source"),
+    "funding": ("symbol", "funding_time", "funding_rate", "mark_price", "source"),
+    "open_interest": ("symbol", "period", "ts", "sum_open_interest",
+                      "sum_open_interest_value", "source"),
+    "long_short": ("symbol", "kind", "period", "ts", "long_account", "short_account",
+                   "long_short_ratio", "source"),
+    "taker_ratio": ("symbol", "period", "ts", "buy_vol", "sell_vol", "buy_sell_ratio", "source"),
+    "symbol_meta": ("symbol", "base_asset", "quote_asset", "contract_type", "onboard_date",
+                    "status", "tick_size", "step_size", "min_notional", "updated_at"),
+}
+
+
+# ---------------------------------------------------------------- 基础设施
+
+def log(msg: str) -> None:
+    """人读日志 → **stderr**（envelope 恒走 stdout，见 CLI 接口规范 §1）。"""
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", file=sys.stderr, flush=True)
+
+
+def emit_json(ok: bool, data=None, code: str = "", msg: str = "") -> None:
+    """机器接口：`--json` 时末尾输出 envelope schema=1（stdout）。
+
+    ⚠️ Python 侧一律**不加** `ensure_ascii=False`：Windows 管道下按 locale 编码会产 GBK
+    字节流，下游按 UTF-8 解析必乱（CLI 接口规范 §1 明文规定）。
+    """
+    if not JSON_MODE:
+        return
+    env = {"schema": 1, "ok": ok, "command": CMD}
+    env["data" if ok else "error"] = data if ok else {"code": code, "message": msg}
+    print(json.dumps(env, default=str), flush=True)
+
+
+def connect_db(*, read_only: bool = True, create: bool = False):
+    """挂 ducklake_crypto。写方 `ro=False` 并 USE crypto（无前缀 DDL 落该库）。"""
+    import duckdb
+    con = duckdb.connect()
+    con.execute("SET threads=4")
+    # 资源上限按本机实际（AGENTS.md 硬约束 8：31.9GB 机器，脚本取 4GB 级，禁止抄 14GB 惯例）
+    con.execute("SET memory_limit='4GB'")
+    con.execute("SET temp_directory='F:/A-data/_tmp/duck_spill'")
+    con.execute("SET autoinstall_known_extensions=false")
+    con.execute("SET autoload_known_extensions=false")
+    lake_attach(con, "crypto", ro=read_only, create=create)
+    return con
+
+
+DDL = """
+CREATE TABLE IF NOT EXISTS kline (
+    symbol VARCHAR, freq VARCHAR, ts TIMESTAMP,
+    open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE,
+    volume DOUBLE, quote_volume DOUBLE, trades BIGINT,
+    taker_buy_volume DOUBLE, taker_buy_quote_volume DOUBLE,
+    source VARCHAR
+);
+CREATE TABLE IF NOT EXISTS funding (
+    symbol VARCHAR, funding_time TIMESTAMP,
+    funding_rate DOUBLE, mark_price DOUBLE, source VARCHAR
+);
+CREATE TABLE IF NOT EXISTS open_interest (
+    symbol VARCHAR, period VARCHAR, ts TIMESTAMP,
+    sum_open_interest DOUBLE, sum_open_interest_value DOUBLE, source VARCHAR
+);
+CREATE TABLE IF NOT EXISTS long_short (
+    symbol VARCHAR, kind VARCHAR, period VARCHAR, ts TIMESTAMP,
+    long_account DOUBLE, short_account DOUBLE, long_short_ratio DOUBLE, source VARCHAR
+);
+CREATE TABLE IF NOT EXISTS taker_ratio (
+    symbol VARCHAR, period VARCHAR, ts TIMESTAMP,
+    buy_vol DOUBLE, sell_vol DOUBLE, buy_sell_ratio DOUBLE, source VARCHAR
+);
+CREATE TABLE IF NOT EXISTS symbol_meta (
+    symbol VARCHAR, base_asset VARCHAR, quote_asset VARCHAR, contract_type VARCHAR,
+    onboard_date TIMESTAMP, status VARCHAR,
+    tick_size DOUBLE, step_size DOUBLE, min_notional DOUBLE,
+    updated_at TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS import_log (
+    dataset VARCHAR, symbol VARCHAR, freq VARCHAR, period VARCHAR, kind VARCHAR,
+    trade_date DATE, rows BIGINT, status VARCHAR, elapsed_ms BIGINT,
+    created_at TIMESTAMP
+);
+"""
+
+
+def ensure_schema(con) -> None:
+    """建表（幂等）。DuckLake 不支持 PRIMARY KEY/UNIQUE → 唯一性全上移应用层。"""
+    for stmt in [s.strip() for s in DDL.split(";") if s.strip()]:
+        con.execute(stmt)
+
+
+def bulk_replace(con, table: str, where: str, params: list, rows: list) -> int:
+    r"""**先删区间、再批量插入**（DuckLake 无 PK，幂等全靠这一步）。
+
+    🔴 **绝对不要用 `con.executemany`** —— 这是全项目纪律，不是本脚本的局部优化：
+
+    | 写法（4320 行） | 耗时 | 落库 |
+    |:--|--:|:--|
+    | `executemany(...)` | **157 秒**（≈36ms/行） | 探针中出现过**静默不提交**（count=0） |
+    | 单条 `INSERT INTO t SELECT * FROM df` | **0.04 秒** | 4320 行 ✅ |
+
+    差距 **≈4000 倍**，且 `executemany` 那条路有"跑了很久却没落库"的静默失败风险。
+    实测脚本：`工作区\加密支持_20261002\_probe_bulk.py`（2026-10-02）。
+    本脚本 2026-10-02 首跑实测：kline 从 **157s 降到 9.4s**（同样数据量级）。
+
+    项目内既有先例同结论：`指数成分月度落地.py::_insert_batch` 注释
+    「逐行 executemany + PK 索引曾卡 40 分钟，**禁用**」。
+    ⚠️ 遗留待修：`指数日线腾讯.py` 仍有 3 处 `executemany`（L291/378/380）—— 不在本次范围。
+
+    事务包裹：删+插要么一起生效、要么一起回滚，不留"删了没插"的空洞。
+    """
+    import pandas as pd
+    con.execute("BEGIN TRANSACTION")
+    try:
+        con.execute(f"DELETE FROM {table} WHERE {where}", params)
+        n = 0
+        if rows:
+            df = pd.DataFrame(rows, columns=list(COLS[table]))
+            con.register("_stage_df", df)
+            try:
+                con.execute(f"INSERT INTO {table} SELECT * FROM _stage_df")
+            finally:
+                con.unregister("_stage_df")
+            n = len(rows)
+        con.execute("COMMIT")
+        return n
+    except Exception:
+        con.execute("ROLLBACK")
+        raise
+
+
+def verify_rows(con, table: str, where: str, params: list, expect: int) -> None:
+    """写完**读回核对**（fail-closed）。
+
+    为什么必须有：`executemany` 那次实测出现过"耗时 157s、自报成功、实际 0 行"的静默失败。
+    写库路径不能只信返回值 —— 读回来对不上就是真错，必须让本次运行失败可见。
+    """
+    if not VERIFY:
+        return
+    got = con.execute(f"SELECT count(*) FROM {table} WHERE {where}", params).fetchone()[0]
+    if got != expect:
+        raise CS.CryptoSourceError(
+            f"写后核对失败：{table} 期望 {expect} 行、实得 {got} 行（WHERE {where} {params}）")
+
+
+def _utcnow() -> datetime:
+    """UTC naive "现在"（`datetime.utcnow()` 已弃用，用 aware 再摘 tzinfo）。"""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _d(s) -> datetime:
+    """'YYYY-MM-DD' / 'YYYY-MM-DD HH:MM:SS' → UTC naive datetime。"""
+    s = str(s).strip().replace("/", "-")
+    if len(s) == 10:
+        return datetime.strptime(s, "%Y-%m-%d")
+    return datetime.strptime(s, "%Y-%m-%d %H:%M:%S")
+
+
+def utc_dates(start: datetime, end: datetime) -> list:
+    """区间内的 UTC 日列表（闭区间，含首尾）。加密 7×24 → 每一天都算。"""
+    out, cur = [], start.date()
+    while cur <= end.date():
+        out.append(cur)
+        cur += timedelta(days=1)
+    return out
+
+
+def contiguous_runs(days: list) -> list:
+    """把日期列表切成**连续区间**。
+
+    为什么要切：逐日"删+插"= 逐日一个 DuckLake 事务/快照。日更 3 天无所谓，
+    但全历史回补 365 天 × 10 标的 × 2 周期 = 7300 个快照，catalog 会明显膨胀。
+    按连续区间合并后，日更 1 个事务、回补 1 个事务/标的/周期。
+    """
+    runs: list[list] = []
+    for d in sorted(set(days)):
+        if runs and (d - runs[-1][-1]).days == 1:
+            runs[-1].append(d)
+        else:
+            runs.append([d])
+    return runs
+
+
+def clip_rows(rows: list, s: datetime, e: datetime) -> list:
+    """把取回的行裁剪到 **[s, e)**。
+
+    ⚠️ **必须裁剪**：Binance 的 K 线/data 端点 `startTime` 是**松边界** ——
+    实测 2026-10-02：请求 `[09-28, 10-03)` 却多回一根 `09-27 23:00`。
+    不裁剪的后果不是"多了几行"这么轻：`land_recent_stats` 会插入 99 行、
+    而 `verify_rows` 按 `ts>=s` 只数到 98 行 → **误报"写后核对失败"**（首跑实锤）。
+    裁剪后"插入什么"与"核对什么"是同一个集合，判据才自洽。
+    """
+    return [r for r in rows if r[0] is not None and s <= r[0] < e]
+
+
+def _looks_like_shell_mangled(token: str) -> bool:
+    """识别"被 PowerShell 数值字面量吞掉后缀"的周期 token（症状：token 是纯数字）。"""
+    return token.isdigit()
+
+
+# ---------------------------------------------------------------- import_log 幂等账本
+
+def logged_days(con, dataset: str, symbol: str, freq: str = "",
+                period: str = "", kind: str = "") -> set:
+    """已成功入库的 UTC 日集合（status='ok' 才算；fail 的要重做）。"""
+    rows = con.execute(
+        "SELECT trade_date FROM import_log WHERE dataset=? AND symbol=? AND freq=? "
+        "AND period=? AND kind=? AND status='ok'",
+        [dataset, symbol, freq, period, kind]).fetchall()
+    return {r[0] for r in rows}
+
+
+def mark(con, dataset: str, symbol: str, trade_date, rows: int, status: str,
+         elapsed_ms: int, freq: str = "", period: str = "", kind: str = "") -> None:
+    """写 import_log（单行，用 `execute` 即可；**批量才需要 bulk_replace**）。
+
+    ⚠️ **不能用 `INSERT OR IGNORE`** —— DuckLake 里它不报错但静默退化为普通 INSERT
+    （已知陷阱.md ③），会攒出重复账。唯一性靠这里的显式 DELETE 守卫。
+    """
+    con.execute(
+        "DELETE FROM import_log WHERE dataset=? AND symbol=? AND freq=? AND period=? "
+        "AND kind=? AND trade_date=?",
+        [dataset, symbol, freq, period, kind, trade_date])
+    con.execute(
+        "INSERT INTO import_log VALUES (?,?,?,?,?,?,?,?,?,?)",
+        [dataset, symbol, freq, period, kind, trade_date, rows, status, elapsed_ms, _utcnow()])
+
+
+# ---------------------------------------------------------------- 各数据集落地
+
+def land_kline(con, http, symbol: str, freq: str, days: list, *, force: bool) -> dict:
+    """K 线：按**连续缺口区间**取数、一次删一次插（幂等；见 `contiguous_runs`）。"""
+    done = logged_days(con, "kline", symbol, freq=freq)
+    todo = [d for d in days if force or d not in done]
+    ok = failed = row_total = 0
+    for run in contiguous_runs(todo):
+        t = time.time()
+        s = datetime(run[0].year, run[0].month, run[0].day)
+        s_end = datetime(run[-1].year, run[-1].month, run[-1].day) + timedelta(days=1)
+        try:
+            rows = clip_rows(
+                CS.binance_klines(http, symbol, freq, s, s_end - timedelta(seconds=1),
+                                  market="um", limit=1500), s, s_end)
+            n = bulk_replace(con, "kline",
+                             "symbol=? AND freq=? AND ts>=? AND ts<?",
+                             [symbol, freq, s, s_end],
+                             [(symbol, freq) + r + ("binance",) for r in rows])
+            verify_rows(con, "kline", "symbol=? AND freq=? AND ts>=? AND ts<?",
+                        [symbol, freq, s, s_end], n)
+            ms = int((time.time() - t) * 1000)
+            for d in run:
+                mark(con, "kline", symbol, d, len(rows), "ok", ms, freq=freq)
+            row_total += n
+            ok += len(run)
+            if not rows:
+                log(f"  kline {symbol} {freq} {run[0]}~{run[-1]} → 0 行（源无数据）")
+        except CS.CryptoSourceError as ex:
+            ms = int((time.time() - t) * 1000)
+            for d in run:
+                mark(con, "kline", symbol, d, 0, "fail", ms, freq=freq)
+            log(f"  ✗ kline {symbol} {freq} {run[0]}~{run[-1]} 失败：{str(ex)[:140]}")
+            failed += len(run)
+    return {"ok": ok, "skipped": len(days) - len(todo), "failed": failed, "rows": row_total}
+
+
+def land_funding(con, http, symbol: str, days: list, *, force: bool) -> dict:
+    """资金费：按连续缺口区间落库（每天 3 次结算：00/08/16 UTC）。
+
+    资金费**不受 30 天限制**，可全历史回补（回测的资金费成本靠它）。
+    """
+    done = logged_days(con, "funding", symbol)
+    todo = [d for d in days if force or d not in done]
+    ok = failed = row_total = 0
+    for run in contiguous_runs(todo):
+        t = time.time()
+        s = datetime(run[0].year, run[0].month, run[0].day)
+        s_end = datetime(run[-1].year, run[-1].month, run[-1].day) + timedelta(days=1)
+        try:
+            rows = clip_rows(
+                CS.binance_funding(http, symbol, s, s_end - timedelta(seconds=1)), s, s_end)
+            n = bulk_replace(con, "funding", "symbol=? AND funding_time>=? AND funding_time<?",
+                             [symbol, s, s_end],
+                             [(symbol,) + r + ("binance",) for r in rows])
+            verify_rows(con, "funding", "symbol=? AND funding_time>=? AND funding_time<?",
+                        [symbol, s, s_end], n)
+            ms = int((time.time() - t) * 1000)
+            for d in run:
+                mark(con, "funding", symbol, d, len(rows), "ok", ms)
+            row_total += n
+            ok += len(run)
+        except CS.CryptoSourceError as ex:
+            ms = int((time.time() - t) * 1000)
+            for d in run:
+                mark(con, "funding", symbol, d, 0, "fail", ms)
+            log(f"  ✗ funding {symbol} {run[0]}~{run[-1]} 失败：{str(ex)[:140]}")
+            failed += len(run)
+    return {"ok": ok, "skipped": len(days) - len(todo), "failed": failed, "rows": row_total}
+
+
+def land_recent_stats(con, http, symbol: str, days: list, *, datasets: tuple) -> dict:
+    """持仓量 / 多空比 / 主动买卖量 —— **交易所只保留最近 30 天**。
+
+    超出窗口的日**不记为 fail**（那是交易所限制，不是故障），返回里单列 `out_of_window`，
+    让调用方一眼看出"不是漏了，是要不到"。
+
+    `datasets` 是本轮真正要跑的子集 —— 三个数据集共用这一个函数，
+    必须按子集过滤，否则 `--datasets "open_interest,long_short,taker_ratio"` 会把
+    同一批请求重复跑三遍（2026-10-02 首跑实测：rows 被重复计数 3 倍，且白等两轮网络）。
+    """
+    floor = (_utcnow() - timedelta(days=RECENT_ONLY_DAYS)).date()
+    in_win = [d for d in days if d >= floor]
+    out_win = len(days) - len(in_win)
+    res = {"ok": 0, "failed": 0, "out_of_window": out_win, "rows": 0}
+    if not in_win:
+        return res
+    s = datetime(in_win[0].year, in_win[0].month, in_win[0].day)
+    e = datetime(in_win[-1].year, in_win[-1].month, in_win[-1].day) + timedelta(days=1)
+
+    jobs = []
+    if "open_interest" in datasets:
+        jobs.append(("open_interest", ""))
+    if "long_short" in datasets:
+        jobs.append(("long_short", "global_account"))
+        jobs.append(("long_short", "top_position"))
+    if "taker_ratio" in datasets:
+        jobs.append(("taker_ratio", ""))
+
+    for dataset, kind in jobs:
+        t = time.time()
+        try:
+            if dataset == "open_interest":
+                rows = clip_rows(
+                    CS.binance_open_interest(http, symbol, STATS_PERIOD, s, e - timedelta(seconds=1)), s, e)
+                n = bulk_replace(con, "open_interest", "symbol=? AND period=? AND ts>=? AND ts<?",
+                                 [symbol, STATS_PERIOD, s, e],
+                                 [(symbol, STATS_PERIOD) + r + ("binance",) for r in rows])
+                verify_rows(con, "open_interest", "symbol=? AND period=? AND ts>=? AND ts<?",
+                            [symbol, STATS_PERIOD, s, e], n)
+            elif dataset == "long_short":
+                rows = clip_rows(
+                    CS.binance_long_short(http, kind, symbol, STATS_PERIOD,
+                                          s, e - timedelta(seconds=1)), s, e)
+                n = bulk_replace(con, "long_short",
+                                 "symbol=? AND kind=? AND period=? AND ts>=? AND ts<?",
+                                 [symbol, kind, STATS_PERIOD, s, e],
+                                 [(symbol, kind, STATS_PERIOD) + r + ("binance",) for r in rows])
+                verify_rows(con, "long_short", "symbol=? AND kind=? AND period=? AND ts>=? AND ts<?",
+                            [symbol, kind, STATS_PERIOD, s, e], n)
+            else:
+                rows = clip_rows(
+                    CS.binance_taker(http, symbol, STATS_PERIOD, s, e - timedelta(seconds=1)), s, e)
+                n = bulk_replace(con, "taker_ratio", "symbol=? AND period=? AND ts>=? AND ts<?",
+                                 [symbol, STATS_PERIOD, s, e],
+                                 [(symbol, STATS_PERIOD) + r + ("binance",) for r in rows])
+                verify_rows(con, "taker_ratio", "symbol=? AND period=? AND ts>=? AND ts<?",
+                            [symbol, STATS_PERIOD, s, e], n)
+            mark(con, dataset, symbol, _utcnow().date(), n, "ok",
+                 int((time.time() - t) * 1000), period=STATS_PERIOD, kind=kind)
+            res["ok"] += 1
+            res["rows"] += n
+            log(f"  {dataset}{'/' + kind if kind else ''} {symbol} → {n} 行")
+        except CS.CryptoSourceError as ex:
+            mark(con, dataset, symbol, _utcnow().date(), 0, "fail",
+                 int((time.time() - t) * 1000), period=STATS_PERIOD, kind=kind)
+            log(f"  ✗ {dataset}{'/' + kind if kind else ''} {symbol} 失败：{str(ex)[:140]}")
+            res["failed"] += 1
+    return res
+
+
+def land_symbol_meta(con, http, symbols: list) -> dict:
+    """标的静态信息（全量拉一次，只保留请求的标的）。"""
+    t = time.time()
+    rows = CS.binance_exchange_info(http)
+    want = set(symbols)
+    rows = [r for r in rows if r[0] in want]
+    now = _utcnow()
+    n = bulk_replace(con, "symbol_meta", "symbol IN (" +
+                     ",".join("?" * len(symbols)) + ")", list(symbols),
+                     [r + (now,) for r in rows])
+    mark(con, "symbol_meta", "*", now.date(), n, "ok", int((time.time() - t) * 1000))
+    log(f"  symbol_meta → {n} 个标的（请求 {len(symbols)} 只）")
+    return {"ok": 1, "skipped": 0, "failed": 0, "rows": n}
+
+
+# ---------------------------------------------------------------- 主流程
+
+def parse_args(argv: list) -> dict:
+    """手写解析（与 md_tools 同风格：未知参数已由 guard 拦下，这里只取值）。"""
+    a = {"dry_run": False, "full": False, "symbols": "", "freqs": "", "start": "",
+         "end": "", "datasets": "", "budget": 0.0, "pause": 0.15, "force_days": "",
+         "no_verify": False}
+    i = 0
+    while i < len(argv):
+        x = argv[i]
+        if x == "--dry-run":
+            a["dry_run"] = True
+        elif x == "--full":
+            a["full"] = True
+        elif x == "--no-verify":
+            a["no_verify"] = True
+        elif x == "--json":
+            pass                                   # 已在 main 里置 JSON_MODE
+        elif x in ("--symbols", "--freqs", "--start", "--end", "--datasets",
+                   "--budget", "--pause", "--force-days"):
+            v = argv[i + 1] if i + 1 < len(argv) else ""
+            a[x[2:].replace("-", "_")] = v
+            i += 1
+        i += 1
+    return a
+
+
+def main(argv: list) -> int:
+    global JSON_MODE, VERIFY
+    JSON_MODE = "--json" in argv
+    a = parse_args(argv)
+    VERIFY = not a["no_verify"]
+
+    end = _d(a["end"]) if a["end"] else _utcnow()
+    if a["full"]:
+        start = _d(a["start"]) if a["start"] else _d(FULL_START)
+    elif a["start"]:
+        start = _d(a["start"])
+    else:
+        # 日更缺省：最近 3 天（覆盖结算跨日 + 上次失败的重做窗口）
+        start = end - timedelta(days=2)
+
+    freqs = tuple(f.strip() for f in a["freqs"].split(",") if f.strip()) or DEFAULT_FREQS
+    for f in freqs:
+        if f not in CS.BINANCE_INTERVALS:
+            hint = ""
+            if _looks_like_shell_mangled(f):
+                hint = ("；⚠ 值形如纯数字，多半是 **PowerShell 吞掉了单位后缀** —— "
+                        "逗号列表请加引号：--freqs \"1m,1d\"（不加引号时 `1d` 被当数值字面量）")
+            log(f"bad_args: 未知周期 {f!r}（可用 {'/'.join(CS.BINANCE_INTERVALS)}）{hint}")
+            return 2
+    datasets = tuple(d.strip() for d in a["datasets"].split(",") if d.strip()) or ALL_DATASETS
+    for d in datasets:
+        if d not in ALL_DATASETS:
+            log(f"bad_args: 未知数据集 {d!r}（可用 {'/'.join(ALL_DATASETS)}）")
+            return 2
+
+    days = utc_dates(start, end)
+    force = bool(a["force_days"])
+    force_set = {_d(x).date() for x in a["force_days"].split(",") if x.strip()} if force else set()
+
+    if a["dry_run"]:
+        plan = {"start": str(start), "end": str(end), "days": len(days), "freqs": list(freqs),
+                "datasets": list(datasets), "dry_run": True,
+                "note": "dry-run：只报计划，未联网、未写库"}
+        log(f"[dry-run] 区间 {start} ~ {end}（{len(days)} 个 UTC 日）"
+            f" 周期={'/'.join(freqs)} 数据集={'/'.join(datasets)}")
+        log(f"[dry-run] 标的：{a['symbols'] or ','.join(DEFAULT_SYMBOLS)}")
+        log("[dry-run] 注：持仓量/多空比/主动买卖量交易所只保留最近 30 天，更早区间要不到数据")
+        log("[dry-run] 注：PowerShell 下逗号列表请加引号（--freqs \"1m,1d\"）")
+        emit_json(True, plan)
+        return 0
+
+    http = CS.HttpClient(budget_s=float(a["budget"]) or 900.0, pause=float(a["pause"]))
+    con = connect_db(read_only=False, create=True)
+    ensure_schema(con)
+
+    sym_arg = a["symbols"].strip()
+    if sym_arg.lower() == "all":
+        symbols = [r[0] for r in CS.binance_exchange_info(http)]
+        log(f"标的 = 全量 {len(symbols)} 个 USDT 永续")
+    else:
+        symbols = [s.strip().upper() for s in sym_arg.split(",") if s.strip()] or list(DEFAULT_SYMBOLS)
+        log(f"标的 = {len(symbols)} 个：{','.join(symbols)}")
+
+    log(f"区间 {start} ~ {end}（{len(days)} 个 UTC 日）｜周期={'/'.join(freqs)}"
+        f"｜数据集={'/'.join(datasets)}｜代理={http.proxy or 'direct'}")
+
+    summary: dict = {"symbols": len(symbols), "days": len(days), "datasets": {}, "failed": 0,
+                     "proxy": http.proxy or "direct"}
+    force_all = force or bool(force_set & set(days))
+    for ds in datasets:
+        agg = {"ok": 0, "skipped": 0, "failed": 0, "rows": 0}
+        t_ds = time.time()
+        if ds == "symbol_meta":
+            agg = land_symbol_meta(con, http, symbols)
+        elif ds in ("open_interest", "long_short", "taker_ratio"):
+            # 统计类是"一次请求覆盖整个区间"的形态 → 按**标的**循环，
+            # 且只跑本轮点名的这一个数据集（见 land_recent_stats docstring）
+            for sym in symbols:
+                r = land_recent_stats(con, http, sym, days, datasets=(ds,))
+                for k in ("ok", "failed", "rows"):
+                    agg[k] += r.get(k, 0)
+                agg["skipped"] += r.get("out_of_window", 0)
+        else:
+            for sym in symbols:
+                if ds == "kline":
+                    for f in freqs:
+                        r = land_kline(con, http, sym, f, days, force=force_all)
+                        for k in ("ok", "skipped", "failed", "rows"):
+                            agg[k] += r.get(k, 0)
+                elif ds == "funding":
+                    r = land_funding(con, http, sym, days, force=force_all)
+                    for k in ("ok", "skipped", "failed", "rows"):
+                        agg[k] += r.get(k, 0)
+        agg["elapsed_s"] = round(time.time() - t_ds, 1)
+        summary["datasets"][ds] = agg
+        summary["failed"] += agg.get("failed", 0)
+        log(f"[{ds}] ok={agg['ok']} skipped={agg['skipped']} "
+            f"failed={agg['failed']} rows={agg['rows']} ({agg['elapsed_s']}s)")
+
+    con.close()
+    summary["elapsed_s"] = round(time.time() - _t0, 1)
+
+    if summary["failed"]:
+        log(f"完成（有失败）：{summary['failed']} 项失败，见上方 ✗ 行；重跑本命令会自动重做失败项")
+        emit_json(False, summary, code="partial_fail",
+                  msg=f"{summary['failed']} 项失败（import_log 已记 fail，重跑自动重做）")
+        notify_backup()
+        return 1
+
+    log(f"完成：{summary['elapsed_s']}s")
+    emit_json(True, summary)
+    notify_backup()
+    return 0
+
+
+if __name__ == "__main__":
+    from _cli import guard_argv as _guard
+    _guard(_KNOWN_FLAGS, __doc__,
+           value_flags=("--symbols", "--freqs", "--start", "--end", "--datasets",
+                        "--budget", "--pause", "--force-days"),
+           command=CMD, allow_positional=False)
+    sys.exit(main(sys.argv[1:]))

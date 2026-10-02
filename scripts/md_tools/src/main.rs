@@ -1,5 +1,6 @@
 #![allow(linker_messages)] // MSVC link.exe stdout noise
 mod backup;
+mod crypto;
 mod emit;
 mod ind;
 mod lake;
@@ -88,6 +89,13 @@ fn usage_text() -> String {
   archive-month --ym YYYY-MM [--raw DIR] [--dry-run] [--json]
   mirror        (已退役 2026-09-29:指标库 lake 化后消费侧直连 ducklake_ind(MVCC),调用即 rejected)
   status        [--json]  全链路数据新鲜度（只读，秒级）
+  crypto        status   [--json]                    加密数据层水位/规模（第 7 个库 ducklake_crypto）
+                query    --symbol S [--freq 1m|1d|…] [--start D] [--end D]
+                         [--out FILE.parquet|.csv] [--limit N] [--json]
+                                                       导出加密 K 线（--json 须配 --out）
+                overview [--symbols A,B] [--json]      加密市场总览面板（辅助功能）
+                (加密独立成域：UTC 时间口径，与 A 股 Asia/Shanghai 交易日正交；
+                 资金费年化 = per-8h 费率 ×3×365；纯只读不联网，落地走 scripts/v2/落地/加密日更.py)
   lake-maintain [--key biz|fin|idx|pools|ind|bt|all] [--keep-snapshots N] [--dry-run] [--json]
                 (DuckLake 生命周期维护：过期旧快照 + 清理无引用数据文件；日更收尾跑)
   backup        snapshot [--tier light|full] [--label S] [--dry-run] [--no-prune]
@@ -430,6 +438,15 @@ pub(crate) const LAKES: &[LakeSpec] = &[
         alias: "ind",
         legacy: Some("F:/A-data/indicators.duckdb"),
     },
+    // crypto：加密货币（2026-10-02 新增，第 7 个库；独立成域，不与 A 股混合）。
+    // 无 legacy —— 自建立起即 lake 形态。时间口径一律 **UTC naive**（交易所原生毫秒时间戳）。
+    LakeSpec {
+        key: "crypto",
+        catalog: "ducklake:sqlite:F:/A-data/ducklake_crypto/catalog.db",
+        data: "F:/A-data/ducklake_crypto/data",
+        alias: "crypto",
+        legacy: None,
+    },
     LakeSpec {
         key: "bt",
         catalog: "ducklake:sqlite:F:/A-data/ducklake_bt/catalog.db",
@@ -440,10 +457,10 @@ pub(crate) const LAKES: &[LakeSpec] = &[
 ];
 
 pub(crate) fn lake_spec(key: &str) -> Result<&'static LakeSpec, Box<dyn std::error::Error>> {
-    LAKES
-        .iter()
-        .find(|l| l.key == key)
-        .ok_or_else(|| format!("bad_args: 未知库 {key}(可选 biz/fin/idx/pools/ind/bt)").into())
+    LAKES.iter().find(|l| l.key == key).ok_or_else(|| {
+        let keys: Vec<&str> = LAKES.iter().map(|l| l.key).collect();
+        format!("bad_args: 未知库 {key}（可选 {}）", keys.join("/")).into()
+    })
 }
 
 /// 数据库形态开关：ADATA_DB_MODE=legacy → 回落迁移前单体库
@@ -1210,6 +1227,7 @@ fn main() {
         "archive-month" => cmd_archive_month(&rest),
         "mirror" => cmd_mirror(&rest),
         "status" => status::cmd_status(&rest),
+        "crypto" => crypto::cmd_crypto(&rest),
         "lake-maintain" => lake::cmd_lake_maintain(&rest),
         "backup" => {
             let sub = rest.first().map(|s| s.as_str()).unwrap_or("");

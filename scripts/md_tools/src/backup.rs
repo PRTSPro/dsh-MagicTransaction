@@ -1785,13 +1785,15 @@ pub fn cmd_restore(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 // `<lake>/data/<schema>/<table>[/<分区>]/<文件名>`，故按文件名匹配最稳。
 // ---------------------------------------------------------------- 数据层锚点 / 自动备份
 
-/// 六个 lake 的注册表（key → 目录名），与 lakedb.py 的 LAKES 同构
+/// lake 注册表（key → 目录名），与 lakedb.py 的 LAKES 同构
+/// （2026-10-02 加 `crypto`；`bt` 目录已退役但仍列出，lake_snapshot_stat 对不存在目录返回 (-1,-1)）
 const LAKE_DIRS: &[(&str, &str)] = &[
     ("biz", "ducklake"),
     ("fin", "ducklake_fin"),
     ("idx", "ducklake_idx"),
     ("pools", "ducklake_pools"),
     ("ind", "ducklake_ind"),
+    ("crypto", "ducklake_crypto"),
     ("bt", "ducklake_bt"),
 ];
 

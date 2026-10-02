@@ -1,0 +1,632 @@
+# -*- coding: utf-8 -*-
+r"""加密货币**免费公共数据源**客户端（2026-10-02 新增，加密支持 阶段 1）。
+
+定位：本模块只做「HTTP 取数 + 解析成归一化行」，**不碰数据库**。
+落库与幂等由 `scripts\v2\落地\加密日更.py` 负责 —— 分层是为了让解析逻辑可单测
+（网络与解析分开，测试不必打真接口）。
+
+## 口径冻结（实测依据：工作区\加密支持_20261002\设计方案_加密支持.md §2）
+
+### ⚠️ 网络路径：**必须走代理**（2026-10-02 实测更正）
+
+本条与项目其他数据源**相反**，务必留意：
+
+| 走法 | 结果 |
+|:--|:--|
+| **直连**（`trust_env=False`，本项目既有约定） | ❌ 全部连接超时；且 **DNS 被污染**（实测 `www.okx.com → 169.254.0.2`） |
+| **显式走 Clash**（`127.0.0.1:7897`） | ✅ 全部 200，1 秒级 |
+
+教训留痕：首测用 `Invoke-WebRequest` 得到"全部 200"，误判为**直连可达** ——
+实际是 PowerShell 5.1 默认走了 **WinINET 系统代理**。改 `requests` 后立刻暴露。
+**凡涉及"本机能不能连通某外部服务"的结论，必须用与生产同一套 HTTP 栈复测**，
+不能用 PowerShell 的 `Invoke-WebRequest` 代答。
+
+因此本模块：`trust_env=False`（**不读**环境变量/注册表，保持确定性）+ **显式**注入 Clash 代理。
+可用 `ADATA_CRYPTO_PROXY` 覆盖（`direct` / `off` = 强制直连，用于代理没开的场景）。
+
+**主源 = Binance**（单页上限见下表）：
+
+| 数据 | 端点 | 单页上限 |
+|:--|:--|:--|
+| 现货 K 线 | `api.binance.com/api/v3/klines` | 1000 |
+| U 本位合约 K 线 | `fapi.binance.com/fapi/v1/klines` | 1500 |
+| 标记价 K 线 | `fapi.binance.com/fapi/v1/markPriceKlines` | 1500 |
+| 资金费历史 | `fapi.binance.com/fapi/v1/fundingRate` | 1000 |
+| 持仓量历史 | `fapi.binance.com/futures/data/openInterestHist` | 500 |
+| 多空账户比 | `fapi.binance.com/futures/data/globalLongShortAccountRatio` | 500 |
+| 大户持仓比 | `fapi.binance.com/futures/data/topLongShortPositionRatio` | 500 |
+| 大户账户比 | `fapi.binance.com/futures/data/topLongShortAccountRatio` | 500 |
+| 主动买卖量 | `fapi.binance.com/futures/data/takerlongshortRatio` | 500 |
+| 合约标的表 | `fapi.binance.com/fapi/v1/exchangeInfo` | 全量 |
+
+**备源 = OKX**（`www.okx.com/api/v5`，单页 300，倒序游标 `after`）—— 仅在主源失败时启用。
+
+**已确认不可用（勿再尝试）**：`fapi/v1/allForceOrders`（404 下线）、`fapi/v1/forceOrders`（401 需签名）、
+`fapi/v1/basis`（404 下线 → 基差只能用 现货价 vs 合约价 现算）。
+
+## 三条从参考实现（Vibe-Trading）学来的纪律
+
+1. **有界重试 + 墙钟预算**：重试 3 次、退避 (0.5,1.5,4.0)；每次翻页前查预算，超预算抛 `TimeoutError`。
+   不设预算的话，一次限频就能把日更挂到天亮。
+2. **分页取不满即 fail fast**：翻到页上限而末根仍早于目标区间 → 抛错，**不静默截断**
+   （静默截断会产生"看着成功、实则缺一大段"的库，比报错危险得多）。
+3. **失败不降级语义**：单页非瞬态错误（如 symbol 不存在）**不重试**，直接抛 —— 重试只会浪费时间。
+
+## 时间口径（全项目统一，勿改）
+
+所有时间戳一律 **UTC 毫秒 → UTC naive `datetime`**（交易所原生单位）。
+加密 7×24 无交易日历概念，日频 `date` 取 **UTC 日**。
+⚠️ 与 A 股的 `Asia/Shanghai` 交易日**正交**，两者不得混算（加密独立成域）。
+"""
+from __future__ import annotations
+
+import os
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Any, Iterable
+
+import requests
+
+# ---------------------------------------------------------------- 常量
+
+BINANCE_SPOT = "https://api.binance.com"
+BINANCE_FAPI = "https://fapi.binance.com"
+OKX_API = "https://www.okx.com/api/v5"
+
+#: Clash Verge 本地代理（与全局技能 github-connect 记录的地址一致）。
+#: ⚠️ 加密交易所**直连不通**（DNS 污染 + 连接超时），代理是唯一通路 —— 见模块头注释。
+DEFAULT_PROXY = "http://127.0.0.1:7897"
+PROXY_ENV = "ADATA_CRYPTO_PROXY"
+
+#: 视为"强制直连"的取值（代理没开、或在允许直连的网络里跑时用）
+_DIRECT_TOKENS = {"", "0", "off", "none", "direct", "no"}
+
+#: Binance K 线周期（现货与合约同名）
+BINANCE_INTERVALS = {
+    "1m": "1m", "3m": "3m", "5m": "5m", "15m": "15m", "30m": "30m",
+    "1h": "1h", "2h": "2h", "4h": "4h", "6h": "6h", "8h": "8h", "12h": "12h",
+    "1d": "1d", "3d": "3d", "1w": "1w", "1M": "1M",
+}
+
+#: OKX bar 周期（⚠ `1m` 与 `1M` 大小写敏感且都必须保留：分钟 vs 月）
+OKX_BARS = {
+    "1m": "1m", "3m": "3m", "5m": "5m", "15m": "15m", "30m": "30m",
+    "1h": "1H", "2h": "2H", "4h": "4H", "6h": "6H", "12h": "12H",
+    "1d": "1D", "1w": "1W", "1M": "1M",
+}
+
+#: 周期 → 毫秒跨度（用于分页推进与"是否取满"判定）
+INTERVAL_MS = {
+    "1m": 60_000, "3m": 180_000, "5m": 300_000, "15m": 900_000, "30m": 1_800_000,
+    "1h": 3_600_000, "2h": 7_200_000, "4h": 14_400_000, "6h": 21_600_000,
+    "8h": 28_800_000, "12h": 43_200_000,
+    "1d": 86_400_000, "3d": 259_200_000, "1w": 604_800_000,
+    "1M": 2_592_000_000,      # 30 天近似：仅用于分页推进，"是否取满"判定留 5% 容差
+}
+
+#: 合约统计类端点的 period（比 K 线少很多档，别照抄 INTERVAL_MS 全集）
+DATA_PERIODS = (
+    "5m", "15m", "30m", "1h", "2h", "4h", "6h", "12h", "1d",
+)
+
+DEFAULT_TIMEOUT_S = 20.0
+DEFAULT_RETRY = 3
+DEFAULT_BACKOFF = (0.5, 1.5, 4.0)
+DEFAULT_BUDGET_S = 120.0
+MAX_PAGES = 400                      # 硬上限：再多说明区间/周期配错了
+
+
+class CryptoSourceError(RuntimeError):
+    """取数失败（含超预算、取不满、业务错误码）。"""
+
+
+# ---------------------------------------------------------------- 时间工具
+
+def ms_to_dt(ms: int | str | None) -> datetime | None:
+    """UTC 毫秒 → **UTC naive** datetime（全项目统一口径）。"""
+    if ms is None:
+        return None
+    return datetime.fromtimestamp(int(ms) / 1000.0, tz=timezone.utc).replace(tzinfo=None)
+
+
+def dt_to_ms(dt: datetime | str | None) -> int | None:
+    """UTC naive datetime（或 'YYYY-MM-DD' / 'YYYY-MM-DD HH:MM:SS'）→ 毫秒。
+
+    无时区的字符串一律**按 UTC 解释** —— 与 `ms_to_dt` 的往返自洽。
+    """
+    if dt is None:
+        return None
+    if isinstance(dt, str):
+        s = dt.strip().replace("/", "-")
+        if len(s) == 10:
+            s += " 00:00:00"
+        dt = datetime.strptime(s, "%Y-%m-%d %H:%M:%S")
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return int(dt.replace(tzinfo=timezone.utc).timestamp() * 1000)
+
+
+# ---------------------------------------------------------------- 代理解析
+
+def resolve_proxy(env: dict | None = None) -> str | None:
+    """解析加密取数要用的代理地址；返回 `None` 表示强制直连。
+
+    优先级：`ADATA_CRYPTO_PROXY` 环境变量 → `DEFAULT_PROXY`（Clash）。
+    取值为 `direct`/`off`/`none`/`0`/空 → 直连（用于代理没开的场景）。
+
+    ⚠️ 与项目其他数据源相反：加密交易所**必须走代理**（直连 DNS 被污染 + 连接超时）。
+    这里刻意**不读** `HTTP_PROXY`/`HTTPS_PROXY` —— 项目内其它脚本会清空它们，
+    读它们会让行为随"谁先跑"而变；只认本模块专属变量，保证确定性。
+    """
+    e = os.environ if env is None else env
+    raw = e.get(PROXY_ENV)
+    if raw is None:
+        return DEFAULT_PROXY
+    v = raw.strip()
+    return None if v.lower() in _DIRECT_TOKENS else v
+
+
+# ---------------------------------------------------------------- HTTP 客户端
+
+class HttpClient:
+    """带**有界重试 + 墙钟预算**的 HTTP 客户端。
+
+    - `trust_env = False`：不读环境变量/注册表代理，**保持确定性**；代理由本模块
+      **显式**注入（`resolve_proxy()`）—— 加密交易所直连不通，见模块头「网络路径」。
+    - 瞬态错误（连接失败 / 429 / 5xx）才重试；4xx 业务错误直接抛。
+    - 每次请求前查预算，超了抛 `CryptoSourceError`（而不是无限等下去）。
+    """
+
+    def __init__(self, *, timeout: float = DEFAULT_TIMEOUT_S, retry: int = DEFAULT_RETRY,
+                 backoff: Iterable[float] = DEFAULT_BACKOFF,
+                 budget_s: float = DEFAULT_BUDGET_S, pause: float = 0.0,
+                 proxy: str | None = None):
+        self.timeout = float(timeout)
+        self.retry = int(retry)
+        self.backoff = tuple(backoff)
+        if len(self.backoff) < self.retry:
+            raise ValueError(
+                f"backoff 只有 {len(self.backoff)} 项，需要 ≥ retry({self.retry}) 项")
+        self.budget_s = float(budget_s)
+        self.pause = float(pause)
+        self._deadline = time.monotonic() + self.budget_s
+        self.calls = 0                                  # 供测试断言"调用次数有界"
+        self.proxy = resolve_proxy() if proxy is None else proxy
+        s = requests.Session()
+        s.trust_env = False                             # 不读环境变量/注册表代理
+        s.headers.update({"User-Agent": "A-data-crypto/1.0"})
+        if self.proxy:
+            s.proxies.update({"http": self.proxy, "https": self.proxy})
+        self._s = s
+
+    # -- 内部 --
+    def _left(self) -> float:
+        return self._deadline - time.monotonic()
+
+    def get_json(self, url: str, params: dict[str, Any] | None = None, *,
+                 label: str = "") -> Any:
+        """GET → JSON。瞬态错误有界重试；超预算/重试耗尽抛 CryptoSourceError。"""
+        last: Exception | None = None
+        for attempt in range(self.retry + 1):
+            left = self._left()
+            if left <= 0:
+                raise CryptoSourceError(
+                    f"取数超预算（{self.budget_s:.0f}s）：{label or url}"
+                    + (f"（最后一次错误：{last}）" if last else ""))
+            if self.pause > 0:
+                time.sleep(self.pause)
+            self.calls += 1
+            try:
+                r = self._s.get(url, params=params, timeout=self.timeout)
+                if r.status_code == 200:
+                    return r.json()
+                # 429/5xx 瞬态；其余（400/404 等）是请求本身的问题，重试无益
+                if r.status_code == 429 or 500 <= r.status_code < 600:
+                    last = CryptoSourceError(f"HTTP {r.status_code}: {r.text[:160]}")
+                else:
+                    raise CryptoSourceError(
+                        f"{label or url} 返回 HTTP {r.status_code}：{r.text[:200]}")
+            except CryptoSourceError:
+                raise
+            except requests.RequestException as e:       # 连接/超时 → 瞬态
+                last = e
+            if attempt < self.retry:
+                time.sleep(min(self.backoff[attempt], max(0.0, self._left())))
+        raise CryptoSourceError(f"{label or url} 重试 {self.retry} 次仍失败：{last}")
+
+
+# ---------------------------------------------------------------- 解析（纯函数，可单测）
+
+def parse_binance_klines(raw: list) -> list[tuple]:
+    """Binance K 线数组 → 归一化行。
+
+    原始 12 列顺序（现货与合约同构）：
+    `[openTime, open, high, low, close, volume, closeTime, quoteAssetVolume,
+      numberOfTrades, takerBuyBaseAssetVolume, takerBuyQuoteAssetVolume, ignore]`
+
+    ⚠️ 所有数值字段 Binance 一律返回**字符串** —— 不转 float 会让 `sum()` 变成字符串拼接。
+    """
+    out = []
+    for k in raw:
+        out.append((
+            ms_to_dt(k[0]),
+            float(k[1]), float(k[2]), float(k[3]), float(k[4]),
+            float(k[5]),                       # volume（base 量）
+            float(k[7]),                       # quote_volume（计价币量）
+            int(k[8]),                         # trades
+            float(k[9]),                       # taker_buy_volume（base）
+            float(k[10]),                      # taker_buy_quote_volume
+        ))
+    return out
+
+
+def parse_okx_candles(raw: list) -> list[tuple]:
+    """OKX K 线数组 → 与 `parse_binance_klines` **同构**的行（便于同表落地）。
+
+    OKX 列序：`[ts, open, high, low, close, vol, volCcy, volCcyQuote, confirm]`
+    - `vol` = base 量（对应 Binance `volume`）
+    - `volCcy` = 计价币量（对应 `quote_volume`）
+    - OKX **不提供**成交笔数与主动买入量 → 补 0（`trades=0` 是"未知"而非"真的 0"，
+      故落库后这两列在 OKX 来源行上不可用；本版主源是 Binance，OKX 仅兜底）
+    """
+    out = []
+    for k in raw:
+        out.append((
+            ms_to_dt(k[0]),
+            float(k[1]), float(k[2]), float(k[3]), float(k[4]),
+            float(k[5]), float(k[6]),
+            0, 0.0, 0.0,
+        ))
+    return out
+
+
+def parse_funding(raw: list) -> list[tuple]:
+    """Binance 资金费历史 → `(funding_time, funding_rate, mark_price)`。
+
+    ⚠️ 费率是 **per-8h 小数**（`0.0001` = 0.01%）。**年化 = × 3 × 365**。
+
+    ⚠️ **结算时间戳有毫秒抖动**：实测 `2026-09-27 08:00:00.001000`（交易所内部调度延迟）。
+    不归整会让「8h 槽位判定」（`hour ∈ {0,8,16}`）与「按结算时刻去重」双双失效 ——
+    同一笔结算可能被算两次，或落在 07:59:59.999 上被漏算。
+    参考实现（Vibe-Trading `ccxt_loader.py:411-421`）同样做法：**一律 `.round("s")`**。
+    """
+    out = []
+    for x in raw:
+        dt = ms_to_dt(x["fundingTime"])
+        if dt is not None:
+            # 毫秒 → 秒（`round` 而非 `replace`：抖动也可能向下取到 xx:59:59.999）
+            dt = dt.replace(microsecond=0) if dt.microsecond < 500_000 else \
+                dt.replace(microsecond=0) + timedelta(seconds=1)
+        out.append((dt, float(x["fundingRate"]), float(x.get("markPrice") or 0.0)))
+    return out
+
+
+def parse_open_interest(raw: list) -> list[tuple]:
+    """Binance 持仓量历史 → `(ts, sum_oi, sum_oi_value)`（币量 / 计价币额）。"""
+    return [
+        (ms_to_dt(x["timestamp"]), float(x["sumOpenInterest"]), float(x["sumOpenInterestValue"]))
+        for x in raw
+    ]
+
+
+def parse_long_short(raw: list) -> list[tuple]:
+    """Binance 多空比 → `(ts, long, short, ratio)`。
+
+    三种端点的字段名不同但语义同构：
+    - `globalLongShortAccountRatio`：longAccount / shortAccount（**账户数**占比）
+    - `topLongShortAccountRatio`：同上，但只统计大户账户
+    - `topLongShortPositionRatio`：longAccount/shortAccount 实为**持仓量**占比
+    """
+    return [
+        (ms_to_dt(x["timestamp"]), float(x["longAccount"]),
+         float(x["shortAccount"]), float(x["longShortRatio"]))
+        for x in raw
+    ]
+
+
+def parse_taker(raw: list) -> list[tuple]:
+    """Binance 主动买卖量 → `(ts, buy_vol, sell_vol, buy_sell_ratio)`。"""
+    return [
+        (ms_to_dt(x["timestamp"]), float(x["buyVol"]),
+         float(x["sellVol"]), float(x["buySellRatio"]))
+        for x in raw
+    ]
+
+
+def parse_exchange_info(raw: dict) -> list[tuple]:
+    """Binance U 本位合约标的表 → `(symbol, base, quote, contract_type, onboard_ms, status, tick, step, min_notional)`。
+
+    过滤规则：只保留 `status=TRADING` 且 `contractType=PERPETUAL` 的**线性 USDT 永续**。
+    """
+    out = []
+    for s in raw.get("symbols", []):
+        if s.get("status") != "TRADING":
+            continue
+        if s.get("contractType") != "PERPETUAL":
+            continue
+        if s.get("quoteAsset") != "USDT" or s.get("marginAsset") != "USDT":
+            continue
+        tick = step = 0.0
+        min_notional = 0.0
+        for f in s.get("filters", []):
+            if f.get("filterType") == "PRICE_FILTER":
+                tick = float(f.get("tickSize") or 0.0)
+            elif f.get("filterType") == "LOT_SIZE":
+                step = float(f.get("stepSize") or 0.0)
+            elif f.get("filterType") == "MIN_NOTIONAL":
+                min_notional = float(f.get("notional") or 0.0)
+        out.append((
+            s["symbol"], s.get("baseAsset", ""), s.get("quoteAsset", ""),
+            s.get("contractType", ""), ms_to_dt(s.get("onboardDate")), s.get("status", ""),
+            tick, step, min_notional,
+        ))
+    return out
+
+
+# ---------------------------------------------------------------- 分页取数
+
+def _page_binance_klines(http: HttpClient, base: str, path: str, symbol: str,
+                         interval: str, start_ms: int, end_ms: int, *,
+                         limit: int = 1000, label: str = "") -> list[tuple]:
+    """Binance K 线分页（前向游标：用上一页最后一根的 openTime + 周期 推进）。
+
+    「取不满即 fail fast」：翻到 MAX_PAGES 而末根仍早于 `end_ms - 周期` → 抛错。
+    """
+    span = INTERVAL_MS[interval]
+    rows: list[tuple] = []
+    cur = start_ms
+    pages = 0
+    while cur < end_ms:
+        pages += 1
+        if pages > MAX_PAGES:
+            raise CryptoSourceError(
+                f"{label or symbol} 分页超过硬上限 {MAX_PAGES} 页（start={ms_to_dt(start_ms)} "
+                f"interval={interval}）—— 检查区间与周期是否配错")
+        raw = http.get_json(f"{base}{path}", {
+            "symbol": symbol, "interval": interval,
+            "startTime": cur, "endTime": end_ms, "limit": limit,
+        }, label=f"{label or symbol} klines")
+        if not raw:
+            break
+        chunk = parse_binance_klines(raw)
+        rows.extend(chunk)
+        nxt = int(raw[-1][0]) + span
+        if nxt <= cur:                       # 防御：游标不前进说明接口口径变了
+            raise CryptoSourceError(f"{label or symbol} 分页游标未推进（cur={cur}），已中止")
+        cur = nxt
+        if len(raw) < limit:                 # 不足一页 = 已到区间末尾
+            break
+    # 越界裁剪：Binance 的 endTime 是"闭区间近似"，最后一页可能带出 end 之后的 bar
+    rows = [r for r in rows if r[0] is not None and start_ms <= dt_to_ms(r[0]) <= end_ms]
+    if rows and dt_to_ms(rows[-1][0]) < end_ms - span and pages >= MAX_PAGES:
+        raise CryptoSourceError(f"{label or symbol} 历史不完整（翻满 {pages} 页仍未取到区间末尾）")
+    return rows
+
+
+def binance_klines(http: HttpClient, symbol: str, interval: str,
+                   start: datetime | str, end: datetime | str, *,
+                   market: str = "um", limit: int = 1000) -> list[tuple]:
+    """Binance K 线（`market="um"` 合约 / `"spot"` 现货），返回归一化行。
+
+    合约单页上限 1500，现货 1000 —— 这里统一按调用方给的 limit 走（缺省给现货的安全值）。
+    """
+    if interval not in BINANCE_INTERVALS:
+        raise CryptoSourceError(
+            f"不支持的周期 {interval!r}（Binance 可用：{'/'.join(BINANCE_INTERVALS)}）")
+    if market == "um":
+        base, path = BINANCE_FAPI, "/fapi/v1/klines"
+    elif market == "spot":
+        base, path = BINANCE_SPOT, "/api/v3/klines"
+    else:
+        raise CryptoSourceError(f"market 只能是 um|spot，收到 {market!r}")
+    s_ms, e_ms = dt_to_ms(start), dt_to_ms(end)
+    if s_ms is None or e_ms is None:
+        raise CryptoSourceError("start/end 不可为空")
+    return _page_binance_klines(http, base, path, symbol, interval, s_ms, e_ms,
+                                limit=limit, label=f"{market}:{symbol}")
+
+
+def okx_candles(http: HttpClient, inst_id: str, bar: str,
+                start: datetime | str, end: datetime | str, *,
+                limit: int = 300) -> list[tuple]:
+    """OKX K 线兜底（倒序游标 `after`：取比 after 更**老**的数据）。
+
+    OKX 用**带连字符的 instId**（`BTC-USDT-SWAP`），不是 Binance 的 `BTCUSDT`。
+    `history-candles` 覆盖多年历史，`candles` 只有近期 —— 这里按起点 age 自动选。
+    """
+    if bar not in OKX_BARS:
+        raise CryptoSourceError(
+            f"不支持的 OKX bar {bar!r}（可用：{'/'.join(OKX_BARS)}）")
+    s_ms, e_ms = dt_to_ms(start), dt_to_ms(end)
+    if s_ms is None or e_ms is None:
+        raise CryptoSourceError("start/end 不可为空")
+    age_days = (time.time() * 1000 - s_ms) / 86_400_000
+    path = "/market/history-candles" if age_days > 400 else "/market/candles"
+    span = INTERVAL_MS[bar]
+    rows: list[tuple] = []
+    cursor = e_ms                                   # after = 取更老的 → 从 end 往过去翻
+    pages = 0
+    while cursor > s_ms:
+        pages += 1
+        if pages > MAX_PAGES:
+            raise CryptoSourceError(f"OKX:{inst_id} 分页超过硬上限 {MAX_PAGES} 页")
+        js = http.get_json(f"{OKX_API}{path}", {
+            "instId": inst_id, "bar": OKX_BARS[bar],
+            "after": cursor, "limit": limit,
+        }, label=f"okx:{inst_id}")
+        if str(js.get("code")) != "0":
+            raise CryptoSourceError(f"OKX:{inst_id} 业务错误 code={js.get('code')} {js.get('msg')}")
+        data = js.get("data") or []
+        if not data:
+            break
+        chunk = parse_okx_candles(data)
+        rows.extend(chunk)
+        oldest = min(dt_to_ms(r[0]) for r in chunk)
+        if oldest >= cursor:                        # 游标不前进 → 中止（防死循环）
+            break
+        cursor = oldest
+        if len(data) < limit:
+            break
+    rows = [r for r in rows if s_ms <= dt_to_ms(r[0]) <= e_ms]
+    rows.sort(key=lambda r: r[0])
+    _ = span
+    return rows
+
+
+def binance_funding(http: HttpClient, symbol: str,
+                    start: datetime | str, end: datetime | str, *,
+                    limit: int = 1000) -> list[tuple]:
+    """Binance 资金费历史（`startTime`/`endTime` 为闭区间，前向游标）。"""
+    s_ms, e_ms = dt_to_ms(start), dt_to_ms(end)
+    rows: list[tuple] = []
+    cur = s_ms
+    pages = 0
+    while cur < e_ms:
+        pages += 1
+        if pages > MAX_PAGES:
+            raise CryptoSourceError(f"{symbol} 资金费分页超过硬上限 {MAX_PAGES} 页")
+        raw = http.get_json(f"{BINANCE_FAPI}/fapi/v1/fundingRate", {
+            "symbol": symbol, "startTime": cur, "endTime": e_ms, "limit": limit,
+        }, label=f"{symbol} funding")
+        if not raw:
+            break
+        rows.extend(parse_funding(raw))
+        nxt = int(raw[-1]["fundingTime"]) + 1
+        if nxt <= cur:
+            raise CryptoSourceError(f"{symbol} 资金费游标未推进（cur={cur}），已中止")
+        cur = nxt
+        if len(raw) < limit:
+            break
+    seen: set[datetime] = set()
+    uniq: list[tuple] = []
+    for r in rows:
+        if r[0] is not None and r[0] not in seen:
+            seen.add(r[0])
+            uniq.append(r)
+    uniq.sort(key=lambda r: r[0])
+    return uniq
+
+
+def binance_open_interest(http: HttpClient, symbol: str, period: str,
+                          start: datetime | str, end: datetime | str, *,
+                          limit: int = 500) -> list[tuple]:
+    """Binance 持仓量历史。⚠ 该端点**只保留最近 30 天**（交易所限制，无法回补更早）。"""
+    if period not in DATA_PERIODS:
+        raise CryptoSourceError(f"持仓量 period 非法 {period!r}（可用：{'/'.join(DATA_PERIODS)}）")
+    s_ms, e_ms = dt_to_ms(start), dt_to_ms(end)
+    rows: list[tuple] = []
+    cur = s_ms
+    pages = 0
+    span = INTERVAL_MS[period]
+    while cur < e_ms:
+        pages += 1
+        if pages > MAX_PAGES:
+            raise CryptoSourceError(f"{symbol} 持仓量分页超过硬上限 {MAX_PAGES} 页")
+        raw = http.get_json(f"{BINANCE_FAPI}/futures/data/openInterestHist", {
+            "symbol": symbol, "period": period, "startTime": cur,
+            "endTime": e_ms, "limit": limit,
+        }, label=f"{symbol} openInterest")
+        if not raw:
+            break
+        rows.extend(parse_open_interest(raw))
+        nxt = int(raw[-1]["timestamp"]) + span
+        if nxt <= cur:
+            break
+        cur = nxt
+        if len(raw) < limit:
+            break
+    rows.sort(key=lambda r: r[0])
+    return rows
+
+
+#: 多空比三种口径 → Binance 端点路径（字段名同构，语义不同，落库用 kind 区分）
+LONG_SHORT_KINDS = {
+    "global_account": "/futures/data/globalLongShortAccountRatio",
+    "top_account": "/futures/data/topLongShortAccountRatio",
+    "top_position": "/futures/data/topLongShortPositionRatio",
+}
+
+
+def binance_long_short(http: HttpClient, kind: str, symbol: str, period: str,
+                       start: datetime | str, end: datetime | str, *,
+                       limit: int = 500) -> list[tuple]:
+    """Binance 多空比（`kind` ∈ `LONG_SHORT_KINDS`）。⚠ 同样只保留最近 30 天。"""
+    if kind not in LONG_SHORT_KINDS:
+        raise CryptoSourceError(
+            f"多空比 kind 非法 {kind!r}（可用：{'/'.join(LONG_SHORT_KINDS)}）")
+    if period not in DATA_PERIODS:
+        raise CryptoSourceError(f"多空比 period 非法 {period!r}")
+    s_ms, e_ms = dt_to_ms(start), dt_to_ms(end)
+    rows: list[tuple] = []
+    cur = s_ms
+    pages = 0
+    span = INTERVAL_MS[period]
+    while cur < e_ms:
+        pages += 1
+        if pages > MAX_PAGES:
+            raise CryptoSourceError(f"{symbol} 多空比分页超过硬上限 {MAX_PAGES} 页")
+        raw = http.get_json(f"{BINANCE_FAPI}{LONG_SHORT_KINDS[kind]}", {
+            "symbol": symbol, "period": period, "startTime": cur,
+            "endTime": e_ms, "limit": limit,
+        }, label=f"{symbol} {kind}")
+        if not raw:
+            break
+        rows.extend(parse_long_short(raw))
+        nxt = int(raw[-1]["timestamp"]) + span
+        if nxt <= cur:
+            break
+        cur = nxt
+        if len(raw) < limit:
+            break
+    rows.sort(key=lambda r: r[0])
+    return rows
+
+
+def binance_taker(http: HttpClient, symbol: str, period: str,
+                  start: datetime | str, end: datetime | str, *,
+                  limit: int = 500) -> list[tuple]:
+    """Binance 主动买卖量（taker buy/sell）。⚠ 同样只保留最近 30 天。"""
+    if period not in DATA_PERIODS:
+        raise CryptoSourceError(f"主动买卖量 period 非法 {period!r}")
+    s_ms, e_ms = dt_to_ms(start), dt_to_ms(end)
+    rows: list[tuple] = []
+    cur = s_ms
+    pages = 0
+    span = INTERVAL_MS[period]
+    while cur < e_ms:
+        pages += 1
+        if pages > MAX_PAGES:
+            raise CryptoSourceError(f"{symbol} 主动买卖量分页超过硬上限 {MAX_PAGES} 页")
+        raw = http.get_json(f"{BINANCE_FAPI}/futures/data/takerlongshortRatio", {
+            "symbol": symbol, "period": period, "startTime": cur,
+            "endTime": e_ms, "limit": limit,
+        }, label=f"{symbol} taker")
+        if not raw:
+            break
+        rows.extend(parse_taker(raw))
+        nxt = int(raw[-1]["timestamp"]) + span
+        if nxt <= cur:
+            break
+        cur = nxt
+        if len(raw) < limit:
+            break
+    rows.sort(key=lambda r: r[0])
+    return rows
+
+
+def binance_exchange_info(http: HttpClient) -> list[tuple]:
+    """Binance U 本位合约标的表（一次全量，无分页）。"""
+    raw = http.get_json(f"{BINANCE_FAPI}/fapi/v1/exchangeInfo", {}, label="exchangeInfo")
+    return parse_exchange_info(raw)
+
+
+def binance_premium_index(http: HttpClient, symbol: str) -> dict:
+    """当期资金费 + 标记价 + 下次结算时刻（`overview` 面板用；单次请求，不落库）。"""
+    return http.get_json(f"{BINANCE_FAPI}/fapi/v1/premiumIndex", {"symbol": symbol},
+                         label=f"{symbol} premiumIndex")
+
+
+def binance_ticker24h(http: HttpClient, symbol: str) -> dict:
+    """24h 行情快照（`overview` 面板用；单次请求，不落库）。"""
+    return http.get_json(f"{BINANCE_FAPI}/fapi/v1/ticker/24hr", {"symbol": symbol},
+                         label=f"{symbol} ticker24h")

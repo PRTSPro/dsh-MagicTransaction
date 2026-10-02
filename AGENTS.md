@@ -56,6 +56,18 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4311 交易日，202
 
 配套**指数日线库** `ducklake_idx\`（2026-09-25 新增，2026-09-29 迁 lake：**19 只 = 9 宽基 + 10 中证行业**，
 上证指数 1990-12-19 起，独立库与业务层并行互不影响，腾讯免费源日更；旧 `index.duckdb` 已于 2026-09-29 删除）。
+配套**加密库** `ducklake_crypto\`（**2026-10-02 新增，第 7 个库**，`key=crypto`；**独立成域，不与 A 股混合**）：
+7 张表 = `kline`（K 线，symbol×freq×ts）/ `funding`（资金费）/ `open_interest`（持仓量）/
+`long_short`（多空比三口径）/ `taker_ratio`（主动买卖量）/ `symbol_meta`（标的静态信息）/ `import_log`（幂等账本）；
+落地 = `scripts\v2\落地\加密日更.py`（Python，属"拉取"职责），查询与面板 = `md_tools crypto status|query|overview`；
+`md_tools status` 增第 8 节 `crypto`（**只报不判** —— 加密与 A 股故障域不串线）。
+> ⚠️ **加密的三条硬边界（写死，勿凭直觉）**：
+> ① **时间一律 UTC naive**，日频 date = **UTC 日**，与 A 股 `Asia/Shanghai` 交易日**正交**；
+> ② 资金费率是 **per-8h 小数**，**年化 = rate × 3 × 365**（不是 ×252、也不是 ×365）；
+> ③ 持仓量/多空比/主动买卖量**交易所只保留最近 30 天** —— 更早区间要不到，**不算缺口**。
+> 口径层 = `crates\sim_core\src\crypto.rs`（与 A 股 `rules.rs` **并列且互斥**，
+> 由显式 market 开关择一启用）；数值锚点来自参考实现 `D:\Vibe trading\Vibe-Trading`，
+> 并由 `scripts\v2\质检\加密口径对拍.py` 生成金标做**跨语言逐例对拍**（476 例）。
 > **回测冻结 K 线库 `ducklake_bt\` 已于 2026-09-29 退役删除**（2026-09-27 新增 → 2026-09-29 迁 lake
 > 完成并逐表对拍 PASS：8 表 / `day_qfq` 1,467 万行 · `min5_qfq` 5.35 亿行、2016~2026 **前复权**
 > 5/15/30/60min + 日线 2009 起、锚定 2026-09-24，**曾 22.16 GB**；与旧 `backtest_kline.duckdb` 一并
@@ -133,7 +145,8 @@ full（**与 light 等同** —— 在役 5 个 lake 已全部纳入 light 档�
 ## 硬约束（违反会出错或损坏数据）
 
 1. **查询一律 `read_only=True` 打开 duckdb**（**全线已 lake 化，2026-09-29**：业务层 biz +
-   fin/idx/pools/ind **在役五个 lake**都是 DuckLake（**注册项共六条**，其中 **`bt` 目录已于 2026-09-29
+   fin/idx/pools/ind **在役五个 lake** + **`crypto`（2026-10-02 新增第 6 个在役 lake）** 都是 DuckLake
+   （**注册项共七条**，其中 **`bt` 目录已于 2026-09-29
    退役删除**、注册项暂留、挂载即失败）；
    旧单体 `.duckdb` 已于 2026-09-29 删除，
    仓库只留最前沿、冗余与历史交给 G 盘快照）。统一挂载层 **`scripts\v2\lakedb.py`（Python）/ `main.rs::LakeSpec`（Rust）**：
@@ -358,3 +371,27 @@ full（**与 light 等同** —— 在役 5 个 lake 已全部纳入 light 档�
   只是绕过校验（**实测删掉副本 data\ 仍能查出结果 = 读的是源路径**）→ 恢复到原路径 `F:\A-data\ducklake*\`
   才「回拷即用」，跨盘恢复必须先改写 catalog 内的路径（见 `docs\质检\恢复演练_20260927.md`）。
   全集见 已知陷阱.md
+- **DuckLake 上 `executemany` = 性能黑洞，且可能静默不落库**（2026-10-02 实测）：
+  `con.executemany("INSERT INTO t VALUES (?,…)")` 写 4320 行耗 **157 秒**（≈36ms/行），
+  且探针中出现过"跑完 157s、`count(*)`=0"的**静默不提交**；同一批数据改
+  「显式事务 + `con.register(df)` + 单条 `INSERT INTO t SELECT * FROM df`」只需 **0.04 秒**（≈4000×）。
+  **全项目纪律：写 DuckLake 一律走批量 `INSERT ... SELECT`，禁用 `executemany`。**
+  项目内既有先例同结论（`指数成分月度落地.py::_insert_batch` 注释「曾卡 40 分钟，禁用」）。
+  ⚠️ 遗留待修：`指数日线腾讯.py` 仍有 3 处 `executemany`（L291/378/380）。
+  推论：**写库路径不能只信返回值** —— 落地脚本必须"写后读回核对行数"（fail-closed），
+  否则静默不落库会一路绿灯。
+- **加密数据源必须走代理，与项目其他源相反**（2026-10-02 实测）：直连（`trust_env=False`）
+  对 Binance/OKX/CoinGecko **全部超时**且 **DNS 被污染**（实测 `www.okx.com → 169.254.0.2`）；
+  显式走 Clash `127.0.0.1:7897` 则全部 200。⇒ 加密脚本仍 `trust_env=False`（保持确定性）但
+  **显式注入代理**，只认专属变量 `ADATA_CRYPTO_PROXY`（`direct` = 强制直连）。
+  **踩坑留痕**：首测用 `Invoke-WebRequest` 得到"全部 200"并据此误判为直连可达 ——
+  PS 5.1 默认走 **WinINET 系统代理**。**凡"本机能否连通某外部服务"的结论，
+  必须用生产同款 HTTP 栈复测。**
+- **`edit`/`write` 工具会把存量文件的 CRLF 改成 LF** → `git diff` 把整文件报成重写
+  （2026-10-02 实测：`main.rs`/`status.rs` 真实改动 167 行，diff 却显示 2582 行）。
+  本仓库 `.rs` 是**混合行尾**（HEAD 里 12 个 CRLF / 26 个 LF，无全局约定）。
+  ⇒ **改过 CRLF 存量文件后，交付前必看 `git diff --stat`**；发现整文件重写就还原行尾
+  （照 `工作区\加密支持_20261002\_fix_eol.py`：只改行尾、不动内容）。
+- **PowerShell 会把 `1d` / `1l` / `1kb` 当数值字面量后缀吃掉**：`--freqs 1m,1d` 不加引号 →
+  Python 实收 `['1m,1']`（`d` 没了），报"未知周期 '1'"。**逗号列表一律加引号**：
+  `--freqs "1m,1d"`。加密日更脚本对该症状有专门提示。

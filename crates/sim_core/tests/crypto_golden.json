@@ -1,0 +1,5141 @@
+{
+ "schema": 1,
+ "generator": "scripts/v2/质检/加密口径对拍.py",
+ "reference": "D:/Vibe trading/Vibe-Trading (Python 打样实现)",
+ "note": "Rust 侧 include_str! 本文件逐例断言；改系数必红",
+ "count": 476,
+ "cases": [
+  {
+   "kind": "round_size",
+   "args": [
+    -5.0
+   ],
+   "want": 0.0
+  },
+  {
+   "kind": "round_size",
+   "args": [
+    0.0
+   ],
+   "want": 0.0
+  },
+  {
+   "kind": "round_size",
+   "args": [
+    1e-09
+   ],
+   "want": 0.0
+  },
+  {
+   "kind": "round_size",
+   "args": [
+    0.1234565
+   ],
+   "want": 0.123456
+  },
+  {
+   "kind": "round_size",
+   "args": [
+    1.23456789
+   ],
+   "want": 1.234568
+  },
+  {
+   "kind": "round_size",
+   "args": [
+    12345.6789012
+   ],
+   "want": 12345.678901
+  },
+  {
+   "kind": "commission",
+   "args": [
+    1.0,
+    60000.0,
+    true,
+    0.0005,
+    0.0002
+   ],
+   "want": 30.0
+  },
+  {
+   "kind": "commission",
+   "args": [
+    1.0,
+    60000.0,
+    false,
+    0.0005,
+    0.0002
+   ],
+   "want": 12.0
+  },
+  {
+   "kind": "commission",
+   "args": [
+    0.5,
+    2710.71,
+    true,
+    0.0005,
+    0.0002
+   ],
+   "want": 0.6776775
+  },
+  {
+   "kind": "commission",
+   "args": [
+    12.345,
+    84869.8,
+    false,
+    0.0005,
+    0.0002
+   ],
+   "want": 209.54353620000003
+  },
+  {
+   "kind": "apply_slippage",
+   "args": [
+    60000.0,
+    1,
+    0.0005
+   ],
+   "want": 60030.0
+  },
+  {
+   "kind": "apply_slippage",
+   "args": [
+    60000.0,
+    -1,
+    0.0005
+   ],
+   "want": 59970.0
+  },
+  {
+   "kind": "apply_slippage",
+   "args": [
+    2710.71,
+    1,
+    0.0005
+   ],
+   "want": 2712.0653549999997
+  },
+  {
+   "kind": "apply_slippage",
+   "args": [
+    0.0001,
+    -1,
+    0.0005
+   ],
+   "want": 9.995e-05
+  },
+  {
+   "kind": "margin",
+   "args": [
+    1.0,
+    60000.0,
+    10.0
+   ],
+   "want": 6000.0
+  },
+  {
+   "kind": "margin",
+   "args": [
+    1.0,
+    60000.0,
+    1.0
+   ],
+   "want": 60000.0
+  },
+  {
+   "kind": "margin",
+   "args": [
+    0.25,
+    2710.71,
+    20.0
+   ],
+   "want": 33.883875
+  },
+  {
+   "kind": "margin",
+   "args": [
+    1.0,
+    60000.0,
+    0.0
+   ],
+   "want": 0.0
+  },
+  {
+   "kind": "funding_settlements",
+   "args": [
+    null,
+    3,
+    false
+   ],
+   "want": 1
+  },
+  {
+   "kind": "funding_settlements",
+   "args": [
+    null,
+    3,
+    true
+   ],
+   "want": 0
+  },
+  {
+   "kind": "funding_settlements",
+   "args": [
+    0.016666666666666666,
+    0,
+    false
+   ],
+   "want": 1
+  },
+  {
+   "kind": "funding_settlements",
+   "args": [
+    0.016666666666666666,
+    8,
+    false
+   ],
+   "want": 1
+  },
+  {
+   "kind": "funding_settlements",
+   "args": [
+    0.016666666666666666,
+    7,
+    false
+   ],
+   "want": 0
+  },
+  {
+   "kind": "funding_settlements",
+   "args": [
+    1.0,
+    16,
+    false
+   ],
+   "want": 1
+  },
+  {
+   "kind": "funding_settlements",
+   "args": [
+    4.0,
+    0,
+    false
+   ],
+   "want": 1
+  },
+  {
+   "kind": "funding_settlements",
+   "args": [
+    4.0,
+    4,
+    false
+   ],
+   "want": 0
+  },
+  {
+   "kind": "funding_settlements",
+   "args": [
+    8.0,
+    3,
+    false
+   ],
+   "want": 1
+  },
+  {
+   "kind": "funding_settlements",
+   "args": [
+    24.0,
+    0,
+    false
+   ],
+   "want": 3
+  },
+  {
+   "kind": "funding_settlements",
+   "args": [
+    168.0,
+    0,
+    false
+   ],
+   "want": 21
+  },
+  {
+   "kind": "funding_settlements",
+   "args": [
+    744.0,
+    0,
+    false
+   ],
+   "want": 93
+  },
+  {
+   "kind": "funding_fee",
+   "args": [
+    1.0,
+    60000.0,
+    0.0001,
+    1,
+    1
+   ],
+   "want": 6.0
+  },
+  {
+   "kind": "funding_fee",
+   "args": [
+    1.0,
+    60000.0,
+    0.0001,
+    -1,
+    1
+   ],
+   "want": -6.0
+  },
+  {
+   "kind": "funding_fee",
+   "args": [
+    2.5,
+    2710.71,
+    0.0002693,
+    1,
+    3
+   ],
+   "want": 5.474956522499999
+  },
+  {
+   "kind": "funding_fee",
+   "args": [
+    0.001,
+    84869.8,
+    -0.0005,
+    -1,
+    2
+   ],
+   "want": 0.0848698
+  },
+  {
+   "kind": "annualize_funding",
+   "args": [
+    -0.0005
+   ],
+   "want": -0.5475
+  },
+  {
+   "kind": "annualize_funding",
+   "args": [
+    -1.45e-05
+   ],
+   "want": -0.0158775
+  },
+  {
+   "kind": "annualize_funding",
+   "args": [
+    0.0
+   ],
+   "want": 0.0
+  },
+  {
+   "kind": "annualize_funding",
+   "args": [
+    0.0001
+   ],
+   "want": 0.1095
+  },
+  {
+   "kind": "annualize_funding",
+   "args": [
+    0.0005
+   ],
+   "want": 0.5475
+  },
+  {
+   "kind": "annualize_funding",
+   "args": [
+    0.003
+   ],
+   "want": 3.285
+  },
+  {
+   "kind": "maintenance_rate",
+   "args": [
+    0.0
+   ],
+   "want": 0.004
+  },
+  {
+   "kind": "maintenance_rate",
+   "args": [
+    99999.0
+   ],
+   "want": 0.004
+  },
+  {
+   "kind": "maintenance_rate",
+   "args": [
+    100000.0
+   ],
+   "want": 0.004
+  },
+  {
+   "kind": "maintenance_rate",
+   "args": [
+    100001.0
+   ],
+   "want": 0.006
+  },
+  {
+   "kind": "maintenance_rate",
+   "args": [
+    500000.0
+   ],
+   "want": 0.006
+  },
+  {
+   "kind": "maintenance_rate",
+   "args": [
+    500001.0
+   ],
+   "want": 0.01
+  },
+  {
+   "kind": "maintenance_rate",
+   "args": [
+    1000000.0
+   ],
+   "want": 0.01
+  },
+  {
+   "kind": "maintenance_rate",
+   "args": [
+    1000001.0
+   ],
+   "want": 0.02
+  },
+  {
+   "kind": "maintenance_rate",
+   "args": [
+    5000000.0
+   ],
+   "want": 0.02
+  },
+  {
+   "kind": "maintenance_rate",
+   "args": [
+    5000001.0
+   ],
+   "want": 0.05
+  },
+  {
+   "kind": "maintenance_rate",
+   "args": [
+    10000000.0
+   ],
+   "want": 0.05
+  },
+  {
+   "kind": "maintenance_rate",
+   "args": [
+    10000001.0
+   ],
+   "want": 0.1
+  },
+  {
+   "kind": "maintenance_rate",
+   "args": [
+    1000000000000.0
+   ],
+   "want": 0.1
+  },
+  {
+   "kind": "maintenance_margin_tiered",
+   "args": [
+    0.0,
+    [
+     {
+      "notional_cap": 50000.0,
+      "maintenance_rate": 0.004,
+      "cumulative_maintenance_amount": 0.0
+     },
+     {
+      "notional_cap": 1000000.0,
+      "maintenance_rate": 0.005,
+      "cumulative_maintenance_amount": 50.0
+     }
+    ]
+   ],
+   "want": 0.0
+  },
+  {
+   "kind": "maintenance_margin_tiered",
+   "args": [
+    50000.0,
+    [
+     {
+      "notional_cap": 50000.0,
+      "maintenance_rate": 0.004,
+      "cumulative_maintenance_amount": 0.0
+     },
+     {
+      "notional_cap": 1000000.0,
+      "maintenance_rate": 0.005,
+      "cumulative_maintenance_amount": 50.0
+     }
+    ]
+   ],
+   "want": 200.0
+  },
+  {
+   "kind": "maintenance_margin_tiered",
+   "args": [
+    50001.0,
+    [
+     {
+      "notional_cap": 50000.0,
+      "maintenance_rate": 0.004,
+      "cumulative_maintenance_amount": 0.0
+     },
+     {
+      "notional_cap": 1000000.0,
+      "maintenance_rate": 0.005,
+      "cumulative_maintenance_amount": 50.0
+     }
+    ]
+   ],
+   "want": 200.005
+  },
+  {
+   "kind": "maintenance_margin_tiered",
+   "args": [
+    999999.0,
+    [
+     {
+      "notional_cap": 50000.0,
+      "maintenance_rate": 0.004,
+      "cumulative_maintenance_amount": 0.0
+     },
+     {
+      "notional_cap": 1000000.0,
+      "maintenance_rate": 0.005,
+      "cumulative_maintenance_amount": 50.0
+     }
+    ]
+   ],
+   "want": 4949.995
+  },
+  {
+   "kind": "maintenance_margin_tiered",
+   "args": [
+    1000000.0,
+    [
+     {
+      "notional_cap": 50000.0,
+      "maintenance_rate": 0.004,
+      "cumulative_maintenance_amount": 0.0
+     },
+     {
+      "notional_cap": 1000000.0,
+      "maintenance_rate": 0.005,
+      "cumulative_maintenance_amount": 50.0
+     }
+    ]
+   ],
+   "want": 4950.0
+  },
+  {
+   "kind": "maintenance_margin_tiered",
+   "args": [
+    1000001.0,
+    [
+     {
+      "notional_cap": 50000.0,
+      "maintenance_rate": 0.004,
+      "cumulative_maintenance_amount": 0.0
+     },
+     {
+      "notional_cap": 1000000.0,
+      "maintenance_rate": 0.005,
+      "cumulative_maintenance_amount": 50.0
+     }
+    ]
+   ],
+   "want": null
+  },
+  {
+   "kind": "liquidation_mark",
+   "args": [
+    110.0,
+    90.0,
+    100.0,
+    100.0,
+    1
+   ],
+   "want": 90.0
+  },
+  {
+   "kind": "liquidation_mark",
+   "args": [
+    110.0,
+    90.0,
+    100.0,
+    100.0,
+    -1
+   ],
+   "want": 110.0
+  },
+  {
+   "kind": "liquidation_mark",
+   "args": [
+    null,
+    null,
+    100.0,
+    50.0,
+    1
+   ],
+   "want": 100.0
+  },
+  {
+   "kind": "liquidation_mark",
+   "args": [
+    null,
+    null,
+    null,
+    50.0,
+    1
+   ],
+   "want": 50.0
+  },
+  {
+   "kind": "liquidation_mark",
+   "args": [
+    null,
+    90.0,
+    100.0,
+    100.0,
+    1
+   ],
+   "want": 90.0
+  },
+  {
+   "kind": "liquidation_price",
+   "args": [
+    60000.0,
+    1,
+    10.0,
+    0.004
+   ],
+   "want": 54240.0
+  },
+  {
+   "kind": "liquidation_price_exact",
+   "args": [
+    60000.0,
+    1,
+    10.0,
+    0.004
+   ],
+   "want": 54216.867469879515
+  },
+  {
+   "kind": "liquidation_price",
+   "args": [
+    60000.0,
+    -1,
+    10.0,
+    0.004
+   ],
+   "want": 65760.0
+  },
+  {
+   "kind": "liquidation_price_exact",
+   "args": [
+    60000.0,
+    -1,
+    10.0,
+    0.004
+   ],
+   "want": 65737.05179282869
+  },
+  {
+   "kind": "liquidation_price",
+   "args": [
+    100.0,
+    1,
+    1.0,
+    0.004
+   ],
+   "want": 0.4
+  },
+  {
+   "kind": "liquidation_price_exact",
+   "args": [
+    100.0,
+    1,
+    1.0,
+    0.004
+   ],
+   "want": 0.0
+  },
+  {
+   "kind": "liquidation_price",
+   "args": [
+    100.0,
+    -1,
+    1.0,
+    0.004
+   ],
+   "want": 199.6
+  },
+  {
+   "kind": "liquidation_price_exact",
+   "args": [
+    100.0,
+    -1,
+    1.0,
+    0.004
+   ],
+   "want": 199.20318725099602
+  },
+  {
+   "kind": "liquidation_price",
+   "args": [
+    60000.0,
+    1,
+    0.0,
+    0.004
+   ],
+   "want": 60000.0
+  },
+  {
+   "kind": "liquidation_price_exact",
+   "args": [
+    60000.0,
+    1,
+    0.0,
+    0.004
+   ],
+   "want": 60000.0
+  },
+  {
+   "kind": "liquidation_price",
+   "args": [
+    2710.71,
+    1,
+    20.0,
+    0.006
+   ],
+   "want": 2591.43876
+  },
+  {
+   "kind": "liquidation_price_exact",
+   "args": [
+    2710.71,
+    1,
+    20.0,
+    0.006
+   ],
+   "want": 2590.7188128772636
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    16099.200983414466,
+    1,
+    100.0,
+    29735.84655162589
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    40585.696066641285,
+    -1,
+    1.0,
+    55657.06878569964
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    31644.133283313367,
+    -1,
+    20.0,
+    48173.43921535747
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    89724.93166586908,
+    -1,
+    1.0,
+    159505.64304801577
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    72068.65482033038,
+    -1,
+    10.0,
+    81447.23539325337
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    63424.00240450118,
+    1,
+    100.0,
+    37137.00509352681
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    85840.1484369584,
+    1,
+    5.0,
+    28797.69444232137
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    92123.49986900066,
+    1,
+    20.0,
+    93723.73793252281
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    79272.96871120957,
+    -1,
+    20.0,
+    126127.1626603995
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    81603.64151179462,
+    -1,
+    10.0,
+    43842.32546785955
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    5206.653561263317,
+    1,
+    10.0,
+    4307.246966266718
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    66275.74406434225,
+    1,
+    50.0,
+    61204.67720561937
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    57353.481106335996,
+    1,
+    1.0,
+    35876.805085870794
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    55766.49929365263,
+    -1,
+    100.0,
+    52322.395650243496
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    89228.55443645449,
+    -1,
+    10.0,
+    28004.91053324471
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    8316.72899379777,
+    1,
+    50.0,
+    9710.555039340134
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    12750.628816273653,
+    1,
+    20.0,
+    23641.326576826752
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    74630.02689036092,
+    -1,
+    2.0,
+    69489.1809586704
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    39629.80862744076,
+    -1,
+    1.0,
+    35712.266046422286
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    62144.858173715074,
+    1,
+    100.0,
+    56000.186311922866
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    38056.16472957326,
+    -1,
+    50.0,
+    40687.60364359238
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    34514.794321902475,
+    -1,
+    50.0,
+    61195.70137447511
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    71430.32895676023,
+    -1,
+    10.0,
+    134334.14913008825
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    91593.90114048005,
+    1,
+    10.0,
+    111568.65765576459
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    70055.05491728168,
+    -1,
+    20.0,
+    116457.872759575
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    84812.46030121375,
+    1,
+    20.0,
+    82033.96343101146
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    95959.4807992976,
+    1,
+    100.0,
+    163669.3752367219
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    11007.977839000023,
+    -1,
+    10.0,
+    19718.622128458926
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    83773.17397515109,
+    1,
+    10.0,
+    138814.65020845548
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    73499.26083539124,
+    -1,
+    100.0,
+    97523.56039505449
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    83087.82571900968,
+    -1,
+    10.0,
+    82188.46754645683
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    7814.335131646432,
+    1,
+    100.0,
+    6478.703700128455
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    31554.35102177076,
+    -1,
+    10.0,
+    33946.57680814042
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    33783.25096177847,
+    -1,
+    50.0,
+    20088.9201421724
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    30229.440987468544,
+    -1,
+    2.0,
+    33536.04080757747
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    59659.48427617123,
+    1,
+    100.0,
+    43962.86784389211
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    91133.79798562019,
+    -1,
+    2.0,
+    58639.02341467928
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    46036.07178707184,
+    1,
+    20.0,
+    70073.78568863196
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    42600.797130752755,
+    -1,
+    5.0,
+    28464.445533039172
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    95905.03088407245,
+    1,
+    10.0,
+    167122.86694035796
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    48233.99715412252,
+    -1,
+    100.0,
+    10368.82905087131
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    1472.8265279322438,
+    -1,
+    50.0,
+    2399.5773397192565
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    69226.1902875209,
+    -1,
+    50.0,
+    67046.47992540195
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    96470.33195831477,
+    1,
+    50.0,
+    22092.06681058927
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    98740.18340539403,
+    -1,
+    100.0,
+    107180.49101944022
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    96729.43240945063,
+    -1,
+    2.0,
+    92342.18494122059
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    37707.27262785678,
+    -1,
+    5.0,
+    14714.593526266133
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    98782.33586449316,
+    1,
+    50.0,
+    169256.14544509933
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    44114.58677544809,
+    1,
+    5.0,
+    63401.80145746708
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    58626.50283129921,
+    -1,
+    10.0,
+    99687.48401016694
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    6830.580439391299,
+    1,
+    5.0,
+    7278.661086828298
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    2713.6896836314013,
+    -1,
+    5.0,
+    4563.796918022217
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    14856.559734921502,
+    -1,
+    1.0,
+    24408.647414223997
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    5981.015507965315,
+    1,
+    100.0,
+    5784.576531421023
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    1823.5664495688852,
+    -1,
+    5.0,
+    2323.440202887373
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    83638.82640392994,
+    -1,
+    10.0,
+    72042.2397218813
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    2761.873549592848,
+    1,
+    10.0,
+    4907.274062633056
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    40192.15226253473,
+    1,
+    5.0,
+    25635.041673083655
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    87754.09346510402,
+    1,
+    20.0,
+    97022.96669117695
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    62137.237618668456,
+    1,
+    10.0,
+    92108.64748619343
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    6715.057952676008,
+    -1,
+    5.0,
+    11712.057407825463
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    38410.40813871521,
+    -1,
+    2.0,
+    70141.4808238951
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    47944.09078468897,
+    1,
+    20.0,
+    87605.020250757
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    7820.76141643138,
+    -1,
+    20.0,
+    15323.589375435868
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    89565.67352599055,
+    1,
+    10.0,
+    21891.20244879602
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    3158.052468296912,
+    1,
+    20.0,
+    3356.3651212897444
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    91890.64216193155,
+    1,
+    10.0,
+    78830.09575765512
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    89215.81174451024,
+    -1,
+    5.0,
+    174023.80133586293
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    51569.642192130224,
+    -1,
+    50.0,
+    66438.49405140922
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    64944.64783884206,
+    -1,
+    50.0,
+    61368.931523127714
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    409.50797556968456,
+    1,
+    2.0,
+    133.10861050852057
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    35064.45688691659,
+    1,
+    100.0,
+    25703.258479818804
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    24103.567588206362,
+    1,
+    20.0,
+    44928.806571264264
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    62783.3870286399,
+    -1,
+    10.0,
+    48869.149208301336
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    51515.55403870311,
+    -1,
+    100.0,
+    55060.434033429476
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    90418.88363349282,
+    1,
+    50.0,
+    98506.8098997025
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    29734.476852337153,
+    -1,
+    2.0,
+    10522.531551019065
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    83680.26141385615,
+    -1,
+    50.0,
+    120998.12926577177
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    4307.630514164802,
+    -1,
+    20.0,
+    2703.007576030034
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    52939.90548894964,
+    1,
+    100.0,
+    78346.18037340412
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    15748.085096676868,
+    -1,
+    50.0,
+    7842.327025771185
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    46328.89947334891,
+    -1,
+    100.0,
+    29789.895639175094
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    39374.70269745419,
+    1,
+    2.0,
+    51991.379269027086
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    88503.71910206636,
+    1,
+    5.0,
+    73983.50975647569
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    28356.361182792003,
+    -1,
+    5.0,
+    10256.410488228636
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    45661.82483405758,
+    1,
+    50.0,
+    81382.36186436327
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    47491.15056913262,
+    -1,
+    20.0,
+    31036.40191432449
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    7749.1959664419655,
+    -1,
+    20.0,
+    6890.8828127904335
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    79198.86780129597,
+    -1,
+    100.0,
+    109611.77654559062
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    52841.997239446704,
+    1,
+    50.0,
+    59080.360842997085
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    47123.22117998253,
+    1,
+    5.0,
+    28169.11032044195
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    4038.607496803147,
+    -1,
+    5.0,
+    1099.8273477402213
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    56858.25919883698,
+    -1,
+    1.0,
+    77821.77950567237
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    34194.506106819696,
+    1,
+    5.0,
+    31939.215262433154
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    89796.935501957,
+    1,
+    100.0,
+    139445.871970984
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    96307.73326231455,
+    1,
+    10.0,
+    41164.76783607398
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    2859.7243439457247,
+    -1,
+    10.0,
+    3189.391373817753
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    4011.8281018251187,
+    1,
+    1.0,
+    5467.812908164475
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    45849.660754091834,
+    1,
+    1.0,
+    82674.32097577014
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    5753.596123052794,
+    1,
+    5.0,
+    4700.317727796683
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    96891.71600717174,
+    -1,
+    1.0,
+    119938.53434198142
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    25614.455440902202,
+    -1,
+    2.0,
+    21641.425332737675
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    53935.12422997769,
+    1,
+    2.0,
+    26882.41095801765
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    14129.644522445764,
+    -1,
+    10.0,
+    15432.367389594001
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    1595.5587129900487,
+    -1,
+    50.0,
+    2618.5468575862396
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    54015.92839986537,
+    1,
+    5.0,
+    91310.88442661581
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    10681.40756926106,
+    1,
+    10.0,
+    16242.442801339414
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    47421.26537183859,
+    -1,
+    2.0,
+    87362.35901865321
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    35584.81604609676,
+    1,
+    20.0,
+    70460.62727536519
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    11266.615028677348,
+    1,
+    10.0,
+    7369.232385910819
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    4285.013751812147,
+    -1,
+    5.0,
+    1031.667969193967
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    48737.31277427892,
+    1,
+    50.0,
+    28327.35146164355
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    46088.819068986064,
+    1,
+    5.0,
+    38793.7229490972
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    33274.99497369859,
+    1,
+    100.0,
+    19606.20007527931
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    19883.69539586281,
+    1,
+    1.0,
+    27020.117005774577
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    65919.59430214464,
+    -1,
+    2.0,
+    110180.55524162693
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    26646.532447217924,
+    -1,
+    10.0,
+    34479.183289978406
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    35176.71467237325,
+    -1,
+    5.0,
+    50596.99798602451
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    98882.18268040006,
+    1,
+    100.0,
+    183505.6928564259
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    12613.623982948473,
+    -1,
+    5.0,
+    3189.7493751906477
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    15086.32017593595,
+    1,
+    2.0,
+    9908.560380424518
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    3751.9238172060004,
+    -1,
+    5.0,
+    2199.834659214794
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    5624.441918523889,
+    -1,
+    2.0,
+    7476.13997659261
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    41768.29901246526,
+    1,
+    2.0,
+    56267.81746732583
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    16479.003252003302,
+    1,
+    20.0,
+    8745.49330284866
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    26058.440780791774,
+    1,
+    2.0,
+    23760.13706145201
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    4272.055404562515,
+    -1,
+    5.0,
+    7913.55658145127
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    83341.42299120955,
+    1,
+    100.0,
+    127758.95604114042
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    31095.466164287238,
+    1,
+    20.0,
+    57511.96856323182
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    36967.523177593284,
+    1,
+    1.0,
+    61513.36034495175
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    17663.322597140155,
+    -1,
+    2.0,
+    17446.528475856976
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    81358.09528195547,
+    1,
+    100.0,
+    63831.14520306931
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    47530.39344821873,
+    1,
+    20.0,
+    68065.16698144034
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    27790.016809190434,
+    1,
+    1.0,
+    40008.227386112754
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    30318.800662100068,
+    -1,
+    20.0,
+    32679.309197350856
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    47993.20096603949,
+    -1,
+    20.0,
+    84214.63895327346
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    89022.23997428702,
+    -1,
+    20.0,
+    19329.44435792328
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    96172.7410611827,
+    -1,
+    1.0,
+    122765.84093487938
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    16725.551139797804,
+    -1,
+    1.0,
+    13967.072354798194
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    42992.65065566767,
+    -1,
+    2.0,
+    17018.243366680235
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    97403.61189927712,
+    1,
+    2.0,
+    134280.76156352955
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    99712.52210057982,
+    1,
+    50.0,
+    66863.99996531535
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    6870.550076029867,
+    -1,
+    100.0,
+    12518.736942387044
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    7492.438038168419,
+    -1,
+    20.0,
+    8498.539635861023
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    21597.4406672056,
+    -1,
+    10.0,
+    6326.797647212069
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    58698.782500577996,
+    -1,
+    20.0,
+    89140.54724307152
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    56212.49360070438,
+    -1,
+    20.0,
+    22911.219311163342
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    63760.72754150591,
+    1,
+    1.0,
+    87535.58981029975
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    46722.14445319466,
+    1,
+    5.0,
+    62867.683947227306
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    96030.3993170761,
+    1,
+    100.0,
+    72767.99940606719
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    45834.438291604485,
+    1,
+    50.0,
+    52263.28529329643
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    40946.491149646165,
+    1,
+    20.0,
+    72225.99151116186
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    95217.27285376008,
+    -1,
+    50.0,
+    77634.1842999692
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    21441.75575598833,
+    -1,
+    1.0,
+    13327.347097349486
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    56627.81778974048,
+    1,
+    20.0,
+    33817.843730287146
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    8082.694438506809,
+    -1,
+    5.0,
+    12452.904355997263
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    37978.38088926975,
+    1,
+    2.0,
+    74716.74491012348
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    68722.50528895852,
+    -1,
+    2.0,
+    73255.80949649378
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    28911.311214959213,
+    -1,
+    100.0,
+    49323.127203887074
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    18525.941350017623,
+    -1,
+    50.0,
+    18204.288293617545
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    99116.59436407566,
+    -1,
+    10.0,
+    146587.4572102428
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    18279.45336607009,
+    1,
+    5.0,
+    22359.08356965461
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    21415.019201564275,
+    -1,
+    1.0,
+    17301.542359448853
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    86539.73481524522,
+    -1,
+    10.0,
+    168034.73320426722
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    27990.042692427873,
+    1,
+    10.0,
+    55065.28931853307
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    69895.83693854121,
+    1,
+    5.0,
+    57654.1532524806
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    74922.63922075847,
+    -1,
+    5.0,
+    115306.35683571013
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    5661.8263813530675,
+    1,
+    20.0,
+    11105.759270031036
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    70068.54454000773,
+    1,
+    20.0,
+    102257.23554228911
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    15831.368909787136,
+    1,
+    5.0,
+    15409.995097697865
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    50039.94150765983,
+    -1,
+    100.0,
+    56391.83350972241
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    75140.79820571038,
+    -1,
+    1.0,
+    40909.230143253175
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    45013.08589420186,
+    1,
+    20.0,
+    15669.383808292012
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    25544.900732436217,
+    -1,
+    100.0,
+    39148.96582696007
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    35234.83673373122,
+    1,
+    100.0,
+    19868.5137500027
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    1542.0081907358594,
+    1,
+    5.0,
+    2461.327112243645
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    27416.736409881727,
+    1,
+    2.0,
+    8164.646512129079
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    41544.44452277492,
+    1,
+    10.0,
+    48065.5501806792
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    63216.742028035165,
+    1,
+    10.0,
+    41313.262809814754
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    28153.328633322944,
+    1,
+    1.0,
+    54443.75533542526
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    34075.37402971753,
+    1,
+    1.0,
+    14665.402313990962
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    5057.11206363008,
+    -1,
+    50.0,
+    3179.511480355263
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    34196.59929540748,
+    -1,
+    2.0,
+    31071.331569259266
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    92509.8449044769,
+    1,
+    50.0,
+    82814.23003433304
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    79865.42812864487,
+    1,
+    50.0,
+    81067.1067768639
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    48222.44595321242,
+    -1,
+    2.0,
+    53931.25348708967
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    27716.622746285837,
+    -1,
+    5.0,
+    15524.82298882188
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    68549.79153425663,
+    -1,
+    20.0,
+    113888.42080789394
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    83421.28297943425,
+    1,
+    5.0,
+    144251.03951340093
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    5223.08988189806,
+    1,
+    2.0,
+    1625.012449280643
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    18033.256641651467,
+    1,
+    20.0,
+    12497.71344095552
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    20023.731561629877,
+    1,
+    100.0,
+    32570.54903368636
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    64280.37946395499,
+    -1,
+    10.0,
+    73784.11286497842
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    66461.9534736949,
+    1,
+    1.0,
+    61048.559340977175
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    1164.1759169583222,
+    -1,
+    1.0,
+    2021.5503414579123
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    16572.482467747774,
+    -1,
+    100.0,
+    28824.398941994816
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    24333.898364748122,
+    -1,
+    50.0,
+    7428.177249975193
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    2933.6214994496127,
+    -1,
+    2.0,
+    599.3764273796584
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    24670.214441756125,
+    -1,
+    50.0,
+    24801.330590452508
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    7715.227861701506,
+    -1,
+    20.0,
+    5351.766614071146
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    53251.089448993145,
+    -1,
+    10.0,
+    99341.05083379261
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    88930.47720022453,
+    1,
+    2.0,
+    76084.17073713812
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    81288.65947048979,
+    1,
+    50.0,
+    27620.056723010573
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    57891.172571337724,
+    -1,
+    5.0,
+    57582.007961910684
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    90758.25866186355,
+    1,
+    5.0,
+    96816.63146575645
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    3006.005118209702,
+    -1,
+    20.0,
+    1053.3717538571036
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    70571.09987700981,
+    -1,
+    1.0,
+    61124.92145045395
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    95310.83808916816,
+    1,
+    5.0,
+    106681.08707381334
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    66878.81970300895,
+    -1,
+    50.0,
+    72574.51712038182
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    34382.13499780987,
+    -1,
+    5.0,
+    45265.02580417586
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    6788.098379975683,
+    -1,
+    50.0,
+    1361.139195458937
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    41866.867201300905,
+    -1,
+    20.0,
+    77100.7206385686
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    35742.660108608754,
+    -1,
+    1.0,
+    27298.928313600434
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    94086.53097177521,
+    1,
+    100.0,
+    168504.54309484668
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    62545.527720311395,
+    -1,
+    2.0,
+    72429.96018113819
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    67368.76073156913,
+    -1,
+    100.0,
+    70576.87167478247
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    58936.95754431025,
+    1,
+    100.0,
+    117109.50907911707
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    23899.472004119652,
+    -1,
+    10.0,
+    25234.05085368081
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    94511.5798954764,
+    -1,
+    10.0,
+    170479.5744721258
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    84188.3757087918,
+    1,
+    10.0,
+    118482.31204479796
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    10591.498899274147,
+    -1,
+    2.0,
+    13243.477592982152
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    8177.100069570315,
+    1,
+    10.0,
+    15472.98604065022
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    35174.085920382604,
+    -1,
+    20.0,
+    50956.15028003213
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    18732.658650514426,
+    1,
+    50.0,
+    22419.487657121652
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    85674.04975129379,
+    -1,
+    50.0,
+    102263.86845052836
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    74713.09478996455,
+    1,
+    5.0,
+    31439.041936010028
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    59151.580932268174,
+    1,
+    50.0,
+    14093.886161927841
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    24555.733648016758,
+    -1,
+    5.0,
+    24363.8252251579
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    63515.885627082025,
+    -1,
+    100.0,
+    75030.98915542186
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    35992.84549749208,
+    -1,
+    10.0,
+    46390.197503512754
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    59163.16977943514,
+    -1,
+    2.0,
+    96046.52385299717
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    18866.52319330933,
+    1,
+    1.0,
+    10669.45940545099
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    35999.99095501124,
+    1,
+    5.0,
+    25142.384445676824
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    46260.995632181875,
+    1,
+    100.0,
+    75488.66333988396
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    47567.95390507391,
+    -1,
+    1.0,
+    66421.86336267316
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    14098.632260136605,
+    -1,
+    50.0,
+    10635.287805997079
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    82031.70859730257,
+    -1,
+    20.0,
+    57698.31510975768
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    15926.089786474062,
+    -1,
+    100.0,
+    10141.06156357378
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    46301.57591155785,
+    -1,
+    1.0,
+    11964.278384649664
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    38231.92000038983,
+    1,
+    2.0,
+    69713.22154757359
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    43759.280426299665,
+    1,
+    2.0,
+    70621.90274052137
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    74535.79473550782,
+    1,
+    1.0,
+    93169.67569855541
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    5091.23136862585,
+    -1,
+    2.0,
+    4688.376811138334
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    97638.54092334038,
+    -1,
+    50.0,
+    184255.67377646067
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    30018.554627322643,
+    -1,
+    10.0,
+    14913.104834708234
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    64167.62485548636,
+    1,
+    5.0,
+    66899.82851966858
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    30741.402817533646,
+    -1,
+    100.0,
+    41342.9412675756
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    68372.07206569801,
+    1,
+    50.0,
+    65670.90621649999
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    15011.340425959419,
+    -1,
+    100.0,
+    17521.136402091546
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    44273.00933119122,
+    1,
+    5.0,
+    34818.725768747965
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    8139.089405310192,
+    1,
+    5.0,
+    15687.628237300789
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    70770.88938127292,
+    -1,
+    2.0,
+    52377.93242792956
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    64990.43852778426,
+    -1,
+    100.0,
+    56774.38792958684
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    19072.88013124513,
+    1,
+    1.0,
+    34577.577303947495
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    67118.21335436335,
+    -1,
+    1.0,
+    84496.85364669473
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    48808.921380914304,
+    1,
+    100.0,
+    80355.96794514904
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    23248.083090630214,
+    1,
+    1.0,
+    18293.16895495874
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    58650.744444599775,
+    1,
+    2.0,
+    78656.57814118199
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    28280.0880778142,
+    -1,
+    20.0,
+    38088.519166929094
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    92435.74525113407,
+    -1,
+    1.0,
+    129368.87819524702
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    18503.6494589065,
+    1,
+    1.0,
+    11784.742261678948
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    2624.927451706729,
+    1,
+    50.0,
+    3757.0036052781365
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    84943.44407931322,
+    -1,
+    100.0,
+    124471.24081534112
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    25972.78775890907,
+    1,
+    2.0,
+    35780.06225355401
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    45265.90475637756,
+    1,
+    1.0,
+    19047.48101385687
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    51902.0742545958,
+    -1,
+    100.0,
+    75563.252620549
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    21977.66514505641,
+    -1,
+    50.0,
+    28302.618538138584
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    81484.51054317818,
+    1,
+    5.0,
+    62317.28348219367
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    10241.784421931525,
+    -1,
+    50.0,
+    15688.481386523688
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    46547.163336262645,
+    1,
+    100.0,
+    75311.81172648181
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    94933.19416500669,
+    1,
+    2.0,
+    172446.54412038098
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    60173.46706131546,
+    1,
+    50.0,
+    17439.503740280485
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    92942.12597140776,
+    1,
+    2.0,
+    123317.33144839629
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    67942.70236149368,
+    -1,
+    50.0,
+    99840.65292180527
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    11174.81939460855,
+    1,
+    100.0,
+    9942.08206858069
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    88642.12811788244,
+    -1,
+    20.0,
+    130689.76009673325
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    5762.964841334941,
+    -1,
+    10.0,
+    10915.553126043797
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    17570.471215135505,
+    -1,
+    50.0,
+    10131.535148133842
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    1090.6350021167561,
+    -1,
+    100.0,
+    1833.5232764056316
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    90080.59937887036,
+    1,
+    2.0,
+    177894.71506082837
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    17797.302820117835,
+    1,
+    50.0,
+    6735.933158860408
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    85756.80711491365,
+    -1,
+    50.0,
+    48786.266590570995
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    64902.55235403015,
+    -1,
+    50.0,
+    123593.11970001252
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    30670.14436601911,
+    1,
+    5.0,
+    6664.131060176526
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    49548.38304999244,
+    1,
+    50.0,
+    29928.256595403414
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    19423.99716160955,
+    -1,
+    10.0,
+    22900.112652070224
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    621.3708045598477,
+    1,
+    10.0,
+    848.462448684525
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    53981.564809821386,
+    -1,
+    20.0,
+    93965.35699831908
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    49722.552718609324,
+    1,
+    100.0,
+    80406.0243375261
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    25757.318646666292,
+    -1,
+    10.0,
+    40790.80341172978
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    11497.363242108167,
+    -1,
+    1.0,
+    17583.617790115208
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    55451.873524370596,
+    1,
+    1.0,
+    96871.4095053645
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    73044.4416516983,
+    1,
+    50.0,
+    37446.68813962687
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    11004.606988146208,
+    1,
+    20.0,
+    12954.119829873762
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    50381.765917136116,
+    -1,
+    10.0,
+    46794.50962243084
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    22405.30059394439,
+    1,
+    20.0,
+    13548.011698453838
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    87652.81981121788,
+    1,
+    50.0,
+    165148.01346809906
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    50284.62636017774,
+    1,
+    5.0,
+    31347.361449548564
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    87608.23887429845,
+    1,
+    1.0,
+    148162.7346373544
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    62732.5135699759,
+    1,
+    2.0,
+    112784.45840400609
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    35314.79527200362,
+    -1,
+    20.0,
+    57674.27323619383
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    94819.41252124854,
+    1,
+    1.0,
+    66349.8836175424
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    42146.272115328466,
+    -1,
+    100.0,
+    75586.6238663831
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    63953.32799250899,
+    1,
+    100.0,
+    71136.4068761014
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    9819.707254351595,
+    1,
+    1.0,
+    14846.182873341391
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    26916.79214501267,
+    -1,
+    5.0,
+    18956.605808968987
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    91106.17948767808,
+    -1,
+    10.0,
+    42100.45947873293
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    16009.834472976045,
+    -1,
+    100.0,
+    5648.398130750991
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    19985.05258893257,
+    -1,
+    20.0,
+    35051.4123586508
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    56708.06948246219,
+    -1,
+    10.0,
+    37153.34265446314
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    84740.8160930579,
+    1,
+    5.0,
+    157443.7979917837
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    16920.01605337964,
+    1,
+    2.0,
+    24549.324613375415
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    83526.1818713928,
+    -1,
+    50.0,
+    53220.18066361517
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    18524.738413232142,
+    -1,
+    1.0,
+    34912.1746078906
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    37072.573933016916,
+    -1,
+    5.0,
+    11528.111911954731
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    42445.6610428249,
+    1,
+    1.0,
+    17854.09903170329
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    93643.22738416278,
+    -1,
+    50.0,
+    182310.6109227161
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    40859.87745276847,
+    1,
+    5.0,
+    62348.695876134894
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    8406.417580943618,
+    1,
+    5.0,
+    13924.439030206891
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    90613.70757346557,
+    -1,
+    5.0,
+    65130.13908934485
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    19450.533977787996,
+    1,
+    50.0,
+    24018.182904999543
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    57990.28794878769,
+    -1,
+    1.0,
+    112704.6248536194
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    65352.93119289496,
+    1,
+    5.0,
+    15700.07097486454
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    78274.07469597497,
+    -1,
+    2.0,
+    115415.56873075059
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    21490.121451112285,
+    1,
+    10.0,
+    16110.562714588708
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    53897.4600203554,
+    1,
+    5.0,
+    96348.92109735312
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    16793.910957033364,
+    1,
+    50.0,
+    25892.27341759942
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    2660.337057439797,
+    1,
+    1.0,
+    5309.481188291818
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    14771.248383469385,
+    1,
+    5.0,
+    17435.023427206874
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    82590.22332179503,
+    -1,
+    1.0,
+    110890.72821524848
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    16198.632795234751,
+    -1,
+    1.0,
+    9798.458779585002
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    67142.53115142141,
+    1,
+    50.0,
+    84633.02583528178
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    33675.604291562166,
+    1,
+    50.0,
+    15978.715575758586
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    45901.77451901918,
+    -1,
+    50.0,
+    62168.85528463357
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    88230.8176905413,
+    -1,
+    10.0,
+    106983.94583123196
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    76561.23415904355,
+    1,
+    10.0,
+    27708.753075040746
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    70952.4707228282,
+    1,
+    5.0,
+    63070.98816228075
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    27022.598174619696,
+    -1,
+    5.0,
+    35998.84686240594
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    23853.982432490324,
+    1,
+    2.0,
+    40483.506279311216
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    27535.160605105535,
+    1,
+    5.0,
+    26829.110778599155
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    77206.46949005505,
+    1,
+    1.0,
+    72884.55324968095
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    70929.01160735823,
+    1,
+    10.0,
+    129754.77705707429
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    60289.265707331804,
+    -1,
+    20.0,
+    117745.0030211661
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    70621.42544425503,
+    -1,
+    50.0,
+    26444.624051055536
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    47977.65824007955,
+    1,
+    5.0,
+    93004.38456503584
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    3733.3867854043083,
+    1,
+    20.0,
+    4010.6656154734364
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    87924.31057028011,
+    1,
+    50.0,
+    72571.75631823395
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    28694.67607269536,
+    -1,
+    5.0,
+    7282.59660233899
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    74883.86476856467,
+    -1,
+    50.0,
+    45364.30842197521
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    46728.05737668173,
+    1,
+    100.0,
+    22715.579461179583
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    32337.728779842582,
+    1,
+    100.0,
+    19103.73522042779
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    72574.04206791946,
+    -1,
+    2.0,
+    17246.67412037412
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    51209.27601103178,
+    -1,
+    5.0,
+    83952.82398938405
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    87284.42495259231,
+    1,
+    2.0,
+    72865.264521911
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    89278.1914214678,
+    1,
+    10.0,
+    18557.88140445861
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    74433.26397912424,
+    -1,
+    20.0,
+    78868.57088764412
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    44535.87602835107,
+    1,
+    20.0,
+    70815.1018738097
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    9619.583706796258,
+    1,
+    10.0,
+    10748.487558099265
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    77482.0543620904,
+    1,
+    5.0,
+    19159.064579245227
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    89105.3625347082,
+    -1,
+    100.0,
+    22744.138043773954
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    23861.0215430903,
+    -1,
+    5.0,
+    41582.66040353247
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    29341.971527964015,
+    1,
+    10.0,
+    9843.96006505377
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    27334.887362306174,
+    -1,
+    20.0,
+    10336.96520788173
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    15790.41813188688,
+    1,
+    1.0,
+    26510.117385455185
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    35942.935962556134,
+    -1,
+    2.0,
+    32122.202539605285
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    74395.61412103013,
+    1,
+    5.0,
+    80177.24220056222
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    63990.03297380908,
+    1,
+    100.0,
+    93454.90151920325
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    4401.551239403434,
+    -1,
+    1.0,
+    6516.3344164269165
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    29816.033321912673,
+    -1,
+    2.0,
+    40233.27408377432
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    77639.09874350052,
+    1,
+    20.0,
+    131382.89501658984
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    89978.57275306969,
+    1,
+    10.0,
+    175764.79201505354
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    60.48560015903552,
+    1,
+    2.0,
+    84.5129470990449
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    67427.45098707009,
+    1,
+    50.0,
+    40873.806071713974
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    67948.68742530189,
+    1,
+    100.0,
+    64411.68341671402
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    36672.75819819681,
+    1,
+    50.0,
+    41873.56216619738
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    72990.27499143951,
+    1,
+    20.0,
+    125854.23775204986
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    36237.39243993386,
+    -1,
+    10.0,
+    18266.066986024252
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    87590.15515410372,
+    1,
+    2.0,
+    74852.10548035773
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    3989.39307147281,
+    1,
+    20.0,
+    2794.918947949323
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    55073.46448841469,
+    1,
+    1.0,
+    49687.4878997971
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    24556.247831504355,
+    -1,
+    10.0,
+    47061.63780715781
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    58476.966609341616,
+    1,
+    50.0,
+    106392.21755324562
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    61937.857873838286,
+    1,
+    20.0,
+    36484.89617280037
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    20178.041948701037,
+    1,
+    20.0,
+    8164.811356942139
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    44996.01093829043,
+    -1,
+    50.0,
+    44075.222991725845
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    8492.325912026954,
+    -1,
+    5.0,
+    12111.681783560201
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    10638.40078286713,
+    -1,
+    2.0,
+    14027.945295514
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    99080.3722178012,
+    1,
+    100.0,
+    184510.7101770561
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    90137.62499555982,
+    1,
+    20.0,
+    135365.47994728698
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    29488.6770330368,
+    -1,
+    20.0,
+    31958.629818957324
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    76078.70207676255,
+    -1,
+    10.0,
+    128307.27594607703
+   ],
+   "want": true
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    90678.71429413112,
+    -1,
+    20.0,
+    34138.99646682703
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    95609.35330363139,
+    1,
+    20.0,
+    168186.71362869727
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1.0,
+    2808.7338126138825,
+    -1,
+    1.0,
+    880.1960666641387
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    52706.6727927072,
+    -1,
+    2.0,
+    19361.777944871556
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    12.345,
+    29677.52245632879,
+    1,
+    10.0,
+    45942.90628947096
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    1e-06,
+    16899.64619467356,
+    1,
+    2.0,
+    28402.750025020632
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    71413.89568958983,
+    1,
+    2.0,
+    21959.989932764613
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.0,
+    11001.110842058963,
+    -1,
+    20.0,
+    12787.28704845069
+   ],
+   "want": false
+  },
+  {
+   "kind": "check_liquidation",
+   "args": [
+    0.5,
+    6604.162768139836,
+    -1,
+    10.0,
+    11073.88853730591
+   ],
+   "want": true
+  }
+ ]
+}

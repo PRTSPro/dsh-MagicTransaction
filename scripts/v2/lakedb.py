@@ -9,6 +9,7 @@ r"""v2 共享层 —— 路径常量 + DuckLake 挂载正本（2026-09-29 数据
     idx    index 指数日线     F:\A-data\ducklake_idx\            DuckLake(新)       ✓ 权威
     pools  股票池            F:\A-data\ducklake_pools\          DuckLake(新)       ✓ 权威
     ind    indicators        F:\A-data\ducklake_ind\            DuckLake(新)       ✗ 可重建
+    crypto 加密货币          F:\A-data\ducklake_crypto\         DuckLake(10-02新)  ✓ 可重建
     bt     backtest_kline    F:\A-data\ducklake_bt\             DuckLake(新)       ✗ 可重建
 
 挂载模板（AGENTS.md 硬约束 1，Python/Rust 同构）：
@@ -58,6 +59,12 @@ LAKES: dict[str, Lake] = {
                   "pool", ROOT / "pools.duckdb"),
     "ind": Lake("ind", ROOT / "ducklake_ind" / "catalog.db", ROOT / "ducklake_ind" / "data",
                 "ind", ROOT / "indicators.duckdb"),
+    # crypto：加密货币（2026-10-02 新增，第 7 个库；独立成域，不与 A 股混合）。
+    # 无 legacy 单体库 —— 它自建立起就是 lake 形态，没有"迁移前"这一说。
+    # 时间口径一律 **UTC naive**（交易所原生毫秒时间戳），与 A 股的 Asia/Shanghai 交易日正交：
+    # 加密 7×24 无交易日历概念，`date` 一律取 UTC 日。
+    "crypto": Lake("crypto", ROOT / "ducklake_crypto" / "catalog.db",
+                   ROOT / "ducklake_crypto" / "data", "crypto", None),
     # bt：注册项暂留、目录 2026-09-29 已删（挂载即失败）；保留供退役检测与错误文案引用
     "bt": Lake("bt", ROOT / "ducklake_bt" / "catalog.db", ROOT / "ducklake_bt" / "data",
                "bt", ROOT / "backtest_kline.duckdb"),
