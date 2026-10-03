@@ -331,6 +331,37 @@ fn fetch_sql(
 }
 
 // ---- build-ind:物化(staging → 事务 CAST 入正式表 + ind_log 记账) ----
+
+/// 指标湖的**注册目录**（== `main.rs::LAKES["ind"]` 的 catalog 父目录）。
+pub(crate) const IND_LAKE_DIR: &str = "F:/A-data/ducklake_ind";
+
+/// `--out` 校验（fail-closed）：只接受注册目录。
+///
+/// 🔴 2026-10-03 全项目 review MDT-01：`--out` 原先**只被解析、校验后缀、打进日志**，
+/// 从不参与挂载（本文件写库处恒为 `lake_attach(&conn, "ind", "ind", false)`）⇒
+/// 传一个空目录/临时目录也 **rc=0**，实际对**生产 `ducklake_ind`** 做区间 DELETE+INSERT，
+/// 日志里那行 `out=...` 是**假的**（同 `import_log.dropped` 恒 0 的反面教材）。
+/// 现在非注册目录**显式拒绝**：旗标要么说实话、要么报错，不再有第三种状态。
+/// 确需写到别处：先改注册表（`main.rs::LAKES`）或经 `lakedb.py` 建湖。
+pub(crate) fn check_ind_out(out_db: &str) -> Result<(), String> {
+    let norm = out_db.replace('\\', "/");
+    let norm = norm.trim_end_matches('/');
+    if norm == IND_LAKE_DIR {
+        return Ok(());
+    }
+    if out_db.ends_with(".duckdb") {
+        return Err(format!(
+            "bad_args: --out 现为 DuckLake 目录（注册目录 {IND_LAKE_DIR}），\
+             不再是单体 .duckdb 文件：{out_db}"
+        ));
+    }
+    Err(format!(
+        "bad_args: --out 只接受注册目录 {IND_LAKE_DIR}（实际 {out_db}）。\
+         该旗标原先只解析不生效 —— 指向空目录也 rc=0、实际仍写生产库（2026-10-03 review MDT-01），\
+         现改为显式拒绝；确需写到别处请先改注册表（main.rs::LAKES）或经 lakedb 建湖。"
+    ))
+}
+
 pub fn cmd_build_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut freq = String::from("day");
     let mut full = false;
@@ -378,13 +409,9 @@ pub fn cmd_build_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
             "--out" => {
                 i += 1;
                 out_db = crate::take_val(args, i, "--out")?;
-                if out_db.ends_with(".duckdb") {
-                    return Err(format!(
-                        "bad_args: --out 现为 DuckLake 目录（默认 F:/A-data/ducklake_ind），\
-                         不再是单体 .duckdb 文件：{out_db}"
-                    )
-                    .into());
-                }
+                // 解析期即校验（2026-10-03 review MDT-01）：非注册目录直接 bad_args，
+                // 不再"只解析不生效"地写进日志骗人。
+                check_ind_out(&out_db)?;
             }
             "--force" => force = true,
             "--dry-run" => dry = true,
@@ -445,7 +472,9 @@ pub fn cmd_build_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     conn.execute("SET threads=6", [])?;
     conn.execute("SET memory_limit='10GB'", [])?; // 存量管线实测调优值(AGENTS.md 硬约束 8)
     conn.execute("SET temp_directory='F:/A-data/_tmp'", [])?;
-    crate::lake_attach(&conn, "ind", "ind", false)?; // 写指标库（DuckLake）
+    // 写指标库（DuckLake）：`--out` 已在解析期校验为注册目录（check_ind_out），
+    // 故此处走注册表 = 「日志里写的目录」与「真正写的目录」一致（2026-10-03 review MDT-01）。
+    crate::lake_attach(&conn, "ind", "ind", false)?;
     conn.execute("USE ind", [])?;
     crate::ducklake_attach(&conn, "bizread", true)?;
 
@@ -932,5 +961,22 @@ mod tests {
             let days = days_from_civil(y, m, d);
             assert_eq!(civil_from_days(days), (y, m, d));
         }
+    }
+
+    /// MDT-01（2026-10-03 review）：`--out` 曾是"只解析不生效"的假旗标 ——
+    /// 指向空目录/临时目录也 rc=0，实际仍对生产 `ducklake_ind` 做区间 DELETE+INSERT，
+    /// 而日志照打 `out=<那个假目录>`。修后：非注册目录**显式拒绝**。
+    #[test]
+    fn ind_out_flag_only_accepts_registered_dir() {
+        assert!(check_ind_out("F:/A-data/ducklake_ind").is_ok());
+        assert!(check_ind_out("F:\\A-data\\ducklake_ind\\").is_ok(), "反斜杠/尾斜杠归一");
+        assert!(check_ind_out("F:/A-data/ducklake_ind/").is_ok());
+
+        let e = check_ind_out("C:/tmp/empty_lake").unwrap_err();
+        assert!(e.contains("只接受注册目录"), "{e}");
+        let e2 = check_ind_out("F:/A-data/ducklake_ind_typo").unwrap_err();
+        assert!(e2.contains("只接受注册目录"), "近似目录名也必须拒绝: {e2}");
+        let e3 = check_ind_out("F:/A-data/indicators.duckdb").unwrap_err();
+        assert!(e3.contains("不再是单体 .duckdb"), "{e3}");
     }
 }

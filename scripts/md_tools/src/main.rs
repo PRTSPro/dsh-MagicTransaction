@@ -83,7 +83,8 @@ fn usage_text() -> String {
   build-biz     --full | --date YYYYMMDD | --auto [--force] [--lake] [--db DB] [--raw DIR] [--fac GLOB] [--json]
                 (--auto: 自愈补做 P = 事实层日期 − import_log 日期,幂等;--lake: 双写 DuckLake 并行观察期)
   build-ind     --full | --date D | --start D --end D [--freq day|30min|15min|5min|1min]
-                [--codes A,B] [--warmup N] [--out LAKE_DIR] [--biz DB] [--force] [--dry-run] [--json]
+                [--codes A,B] [--warmup N] [--out LAKE_DIR(仅注册目录 ducklake_ind)] \
+                [--force] [--dry-run] [--json]
   query-ind     --date D | --start D --end D [--freq ...] [--codes A,B] [--warmup N]
                 [--out FILE.parquet|.duckdb|.csv] [--biz DB] [--json]  (--json 须配 --out)
   archive-month --ym YYYY-MM [--raw DIR] [--dry-run] [--json]
