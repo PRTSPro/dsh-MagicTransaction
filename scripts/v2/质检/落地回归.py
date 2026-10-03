@@ -476,12 +476,86 @@ def _last_envelope(text: str):
     return None, "stdout 无输出"
 
 
+# ---------------------------------------------------------------- B1-residual
+def case_B1residual_closed_day() -> list:
+    """B1-residual：守门只排「当日」⇒ 修复前按**当日**写下的 ok 行过了那天就永久冻结。
+
+    实测（真库只读）：507 只标的的 2026-10-02 1h 只 9/24 根（00:00~08:00）、1d 高低收
+    就是那 9 根的极值（0GUSDT：存 H/L/C 0.3029/0.2948/0.3005 vs 复拉 0.3099/0.287/0.3028），
+    而账本全是 `ok` —— 1h 行 created_at = 10-02 07:13~08:13、1d 行 = 10-02 06:40~06:52，
+    **都写在该日收线之前**；10-02 < 今天(10-03) ⇒ 旧守门判它"已完成"，3 天窗口滚出后永不重取。
+
+    本用例用内存账本复现八种形态（时间全部相对 `_utcnow()` 现算，不写死日期）：
+      ①1h 收线前写入的 ok 日     → 必须重回 todo（修前 FAILED）
+      ②1d 同形态                 → 必须重回 todo（修前 FAILED）
+      ③收线后写入的完整日        → 算完成（不误伤）
+      ④恰在收线时刻(次日 00:00)写入 → 算完成（边界用 >= 而非 >）
+      ⑤当日(未走完) ok          → 不算完成（B1 原判据不回归）
+      ⑥0 行的老日子（未上市）    → 算完成（不许造成永久重取）
+      ⑦status=partial           → 不算完成
+      ⑧funding 同判据（无 freq） → 必须重回 todo
+    """
+    import datetime as dt
+
+    import duckdb
+
+    mod = _load("crypto_b1", LANDING / "加密日更.py")
+    con = duckdb.connect()
+    con.execute("CREATE TABLE import_log(dataset VARCHAR, symbol VARCHAR, freq VARCHAR, "
+                "period VARCHAR, kind VARCHAR, trade_date DATE, rows BIGINT, "
+                "status VARCHAR, elapsed_ms BIGINT, created_at TIMESTAMP)")
+    today = mod._utcnow().date()
+    d = today - dt.timedelta(days=1)          # 已闭合的一天（相对现算，不写死）
+    T = dt.datetime.combine
+    rows = [
+        ("kline", "0GUSDT", "1h", "", "", d, 9, "ok", 1, T(d, dt.time(8, 0))),          # ①
+        ("kline", "0GUSDT", "1d", "", "", d, 1, "ok", 1, T(d, dt.time(6, 50))),         # ②
+        ("kline", "BTCUSDT", "1h", "", "", d, 24, "ok", 1, T(d + dt.timedelta(days=1), dt.time(0, 30))),  # ③
+        ("kline", "ETHUSDT", "1h", "", "", d, 24, "ok", 1, T(d + dt.timedelta(days=1), dt.time(0, 0))),   # ④
+        ("kline", "SOLUSDT", "1h", "", "", today, 5, "ok", 1, T(today, dt.time(1, 0))),  # ⑤
+        ("kline", "XRPUSDT", "1h", "", "", d - dt.timedelta(days=2), 0, "ok", 1,
+         T(d, dt.time(1, 0))),                                                           # ⑥
+        ("kline", "ADAUSDT", "1h", "", "", d, 24, "partial", 1,
+         T(d + dt.timedelta(days=1), dt.time(0, 30))),                                   # ⑦
+        ("funding", "AVAXUSDT", "", "", "", d, 1, "ok", 1, T(d, dt.time(8, 20))),        # ⑧
+    ]
+    con.executemany("INSERT INTO import_log VALUES (?,?,?,?,?,?,?,?,?,?)", rows)
+    done = {s: mod.logged_days(con, "kline", s, freq="1h")
+            for s in ("0GUSDT", "BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "ADAUSDT")}
+    done_1d = mod.logged_days(con, "kline", "0GUSDT", freq="1d")
+    done_fd = mod.logged_days(con, "funding", "AVAXUSDT")
+    con.close()
+    return [
+        ("B1-residual 1h 收线前写入的 ok 日重回 todo",
+         d not in done["0GUSDT"],
+         f"done(0GUSDT 1h)={sorted(done['0GUSDT'])}（期望不含 {d}；修前含它 ⇒ 永久冻结）"),
+        ("B1-residual 1d 同形态也重回 todo",
+         d not in done_1d,
+         f"done(0GUSDT 1d)={sorted(done_1d)}（期望不含 {d}）"),
+        ("B1-residual 收线后写入的完整日仍算完成",
+         d in done["BTCUSDT"], f"done(BTCUSDT 1h)={sorted(done['BTCUSDT'])}（期望含 {d}）"),
+        ("B1-residual 恰在收线时刻(次日 00:00)写入算完成",
+         d in done["ETHUSDT"], f"done(ETHUSDT 1h)={sorted(done['ETHUSDT'])}（期望含 {d}）"),
+        ("B1-residual 未走完的当日仍不算完成（B1 原判据）",
+         today not in done["SOLUSDT"],
+         f"done(SOLUSDT 1h)={sorted(done['SOLUSDT'])}（期望不含 {today}）"),
+        ("B1-residual 0 行的老日子仍算完成（不许永久重取）",
+         (d - dt.timedelta(days=2)) in done["XRPUSDT"],
+         f"done(XRPUSDT 1h)={sorted(done['XRPUSDT'])}（期望含 {d - dt.timedelta(days=2)}）"),
+        ("B1-residual partial 仍不算完成",
+         d not in done["ADAUSDT"], f"done(ADAUSDT 1h)={sorted(done['ADAUSDT'])}（期望空）"),
+        ("B1-residual funding 同判据（无 freq）",
+         d not in done_fd, f"done(AVAXUSDT funding)={sorted(done_fd)}（期望不含 {d}）"),
+    ]
+
+
 CASES = {
     "C-1 财务公告流四关键词共写": case_C1_ann_disclosure_multi_keyword,
     "C-1b 写后读回核对判据自证": case_C1_merge_readback_guard,
     "QC-02 T2 归档月覆盖口径": case_QC02_archive_month_tail,
     "F-GW-03 财务 --期 强制重导": case_FGW03_force_period,
     "F-IDX-04 指数 --json 活开关": case_FIDX04_json_alive,
+    "B1-residual 加密账本「该日已闭合」守门": case_B1residual_closed_day,
 }
 
 

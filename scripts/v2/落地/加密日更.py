@@ -26,6 +26,7 @@ r"""
     python 加密日更.py --full                    # 全历史回补（首次建库用）
     python 加密日更.py --datasets "kline,funding"    # 只跑指定数据集
     python 加密日更.py --force-days "2026-09-30"     # 强制重做指定 UTC 日
+    python 加密日更.py --symbols all --force-days "2026-10-01,2026-10-02"   # 补拉被冻结的 10-02(B1 残留)
     python 加密日更.py --json                    # 机器接口：末尾输出 envelope schema=1
 
 ⚠️ **逗号列表一律加引号**（PowerShell 陷阱，2026-10-02 实测踩过）：
@@ -357,11 +358,33 @@ def logged_days(con, dataset: str, symbol: str, freq: str = "",
     全是 02:25~08:20 UTC 写的 `ok`，于是当日被永久冻结：1h 只 8/24 根、1m 396/1440、
     1d 中位仅 23.3% 日量、资金费只结 1/3，而默认 3 天窗口到 10-05 滚出后**永不重取**。
     读取侧过滤让"当日 ok"自动重回 `todo`（tail-refresh），**无需数据迁移**即可回溯修复。
+
+    🔴 **B1 残留：只判"是不是今天"不够（2026-10-03 全项目审查 B1-residual）** ——
+    修复前按**当日**写下的 `ok` 行**仅在当天**能重回 todo，过了那天就**永久冻结**。
+    实测（真库只读）：**507 只**标的的 2026-10-02 `1h` 只 9/24 根（00:00~08:00）、
+    `1d` 的高低收就是那 9 根的极值（0GUSDT 存 H/L/C 0.3029/0.2948/0.3005，
+    复拉真值 0.3099/0.2870/0.3028），而账本全是 `ok`：
+    1h 行 `created_at` = 10-02 07:13~08:13、1d 行 = 10-02 06:40~06:52 ——
+    **都写在该日收线之前**，而 10-02 < 今天(10-03) ⇒ 旧守门判它"已完成"。
+    ⇒ 守门改判「该日**已闭合**」：`created_at >= trade_date + 1 天`
+      （写入时刻晚于该 UTC 日 24:00 —— 取数时这一天已经走完）。
+
+    ⚠️ **为什么不按"1h 需 24/24 根"判**：账本 `rows` 列**不可信** —— 实测 10-02 的 1h 行
+    记的是 **9114**（CD-04 之前的"整段行数广播"遗留），而库内实际只有 9 根；`1d` 更看不见
+    （残缺日也有 1 根，值是 08:00 快照）。"写入时刻 vs 收线时刻"是**不读数据内容**就能
+    判定的最强判据：在该日收线前写下的 ok 行，无论如何都不可能包含收线之后的行
+    （当日的 `partial` 是另一半保证，见 `_status_for`）。
+    影响面（真库只读实测）：只重开 2026-10-02 的 `1d×507 + 1h×507` 行，其余
+    1,366,992 + 385,968 行 `ok` **零误伤**；funding 的 10-02 行本就是 `partial`（重开 0 行）。
+    补拉入口：`--symbols all --force-days "2026-10-01,2026-10-02"`
+    （窗口外的强制日会被并进工作集，见 CD-07）。
     """
     today = _utcnow().date()
     rows = con.execute(
         "SELECT trade_date FROM import_log WHERE dataset=? AND symbol=? AND freq=? "
-        "AND period=? AND kind=? AND status='ok'",
+        "AND period=? AND kind=? AND status='ok' "
+        # 该日已闭合 = 账本写入时刻晚于该 UTC 日 24:00（收线）
+        "AND created_at >= CAST(trade_date AS TIMESTAMP) + INTERVAL 1 DAY",
         [dataset, symbol, freq, period, kind]).fetchall()
     return {r[0] for r in rows if r[0] < today}
 
