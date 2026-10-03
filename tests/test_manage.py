@@ -248,6 +248,18 @@ def main() -> int:
                and mg["rounds"] == 2 and mg["converged"] is True
                and mg["manage_rejects"] == 0, mg)
             ok("成交 = 2 买 + 2 manage 卖（4 笔）", res["stats"]["trades"] == 4, res["stats"])
+            # 🔴 MINE-01（2026-10-03 review）：代码缺省**必须等于**《契约速查》的五件套。
+            # 旧实现是 fill_mode=close / defer_max=0（与文档相反），且产物只记"传入值"⇒
+            # 漏传即静默换口径（实测同策略同区间差 +31.86pp）。
+            _eff = res.get("effective_params") or {}
+            ok("🔴 缺省 = 文档五件套（next_open / 3 / close）",
+               _eff.get("fill_mode") == "next_open" and str(_eff.get("defer_max")) == "3"
+               and _eff.get("sell_fill") == "close", _eff)
+            ok("🔴 缺省键留痕 defaults_applied（漏传不再无声）",
+               {"fill_mode", "defer_max", "sell_fill", "capital"}
+               <= set(_eff.get("defaults_applied") or []), _eff)
+            ok("🔴 生效 capital 落进产物（PY-02：原先记 null、实跑 1e6）",
+               isinstance(_eff.get("capital"), float) and _eff["capital"] > 0, _eff)
             ok("试跑三件套存在", all(os.path.exists(os.path.join(d, "manage_state", f))
                                      for f in ("trades.parquet", "positions.parquet", "equity.parquet")))
             ok("最终决策含 manage 卖出 2 条",
@@ -270,7 +282,11 @@ def main() -> int:
             ppath = os.path.join(d, "p.py")
             with open(ppath, "w", encoding="utf-8", newline="") as f:
                 f.write(plain)
-            res3 = run_backtest_pipeline({"strategy": ppath, "bars": bars, "out_dir": d, "report_root": None})
+            # 显式钉住成交口径：本用例验的是「信号下跌沿自动卖」的单遍行为，与成交时点无关；
+            # 缺省改成文档口径（next_open）后，合成 bars 末端没有下一根可供成交 ⇒ 卖单被拒。
+            res3 = run_backtest_pipeline({"strategy": ppath, "bars": bars, "out_dir": d,
+                                          "report_root": None,
+                                          "fill_mode": "close", "defer_max": 0})
             ok("无 manage 走单遍（无 manage 键）", "manage" not in res3)
             ok("无 manage：信号下跌沿自动卖", res3["stats"]["trades"] == 4, res3["stats"])
 

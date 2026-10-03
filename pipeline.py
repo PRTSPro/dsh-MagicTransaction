@@ -131,6 +131,25 @@ def _universe_mode(pl: dict, strat) -> str:
     return m
 
 
+def _eff_params(engine_json: dict, fill_mode: str, defer_max: str, sell_fill,
+                defaults_applied: list, rounds) -> dict:
+    """生效口径（引擎自报优先）+ 缺省清单 —— 落进 run.json（MINE-01 / PY-02）。
+
+    ⚠️ `defer_max` 对**加密域记 None**：该参数是 A 股专属（推迟成交上限，配合涨跌停/停牌），
+    `_run_exe` 明确不对加密注入（引擎侧对异域旗标 fail-closed）—— 记成 3 会是"假生效值"。
+    """
+    _cfg = (engine_json or {}).get("config") or {}
+    _is_crypto = str(_cfg.get("market") or "") == "crypto"
+    return {
+        "fill_mode": fill_mode,
+        "sell_fill": sell_fill,
+        "defer_max": None if _is_crypto else defer_max,
+        "capital": _capital_effective(engine_json),
+        "converge_rounds": rounds,
+        "defaults_applied": list(defaults_applied),
+    }
+
+
 def _emit_report(res: dict, *, strat, strategy_path: str, bars: str, out_dir, pl: dict,
                  start, end, fill_mode: str) -> None:
     r"""按规范落盘回测产物（正本 apps/strategy/reports.py）；`report_root=None` 显式跳过。
@@ -182,10 +201,12 @@ def _emit_report(res: dict, *, strat, strategy_path: str, bars: str, out_dir, pl
             start=start, end=end, mode=str(pl.get("mode", "full")),
             params=strat.params, pool=pool_fp, pool_error=_pool_err,
             market=_market,
-            fill_mode=fill_mode,
-            sell_fill=pl.get("sell_fill"), defer_max=str(pl.get("defer_max", 0)),
+            fill_mode=(res.get("effective_params") or {}).get("fill_mode") or fill_mode,
+            sell_fill=(res.get("effective_params") or {}).get("sell_fill"),
+            defer_max=str((res.get("effective_params") or {}).get("defer_max") or 3),
             index_code=pl.get("index_code", "000300.SH"),
-            capital=pl.get("capital"),
+            capital=(res.get("effective_params") or {}).get("capital"),
+            defaults_applied=(res.get("effective_params") or {}).get("defaults_applied"),
             converge=int(pl.get("converge", 4)) if strat.manage is not None else None,
             comparison_md=pl.get("comparison_md"))
         res["run_dir"] = run_dir
@@ -195,6 +216,18 @@ def _emit_report(res: dict, *, strat, strategy_path: str, bars: str, out_dir, pl
         # 至少打到 stderr，别让人对着空目录猜。
         print(f"[warn] 回测产物落盘失败（不阻断回测结果）：{res['report_error']}",
               file=sys.stderr)
+
+
+def _capital_effective(engine_json: dict) -> float | None:
+    """引擎**自报的生效 capital**（`config.capital`）。
+
+    2026-10-03 review PY-02：产物原先只记"传入值"，`capital=null` 实跑 1e6
+    ⇒ 按 run.json 复现得不到同结果（引擎自报的生效 config 被整个丢弃）。
+    """
+    try:
+        return float(((engine_json or {}).get("config") or {}).get("capital"))
+    except (TypeError, ValueError):
+        return None
 
 
 def _decisions_digest(final) -> str:
@@ -228,8 +261,21 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     if pl.get("universe"):
         # 池覆盖（2026-09-27）：换池 = 调用侧一行参数（kline 源按此解析成分；快照源不受影响）
         strat.config["universe"] = list(pl["universe"])
-    fill_mode = str(pl.get("fill_mode", "close"))  # 闭环默认对齐 sim_train
-    defer_max = str(pl.get("defer_max", 0))
+    # 🔴 **代码缺省必须等于《契约速查》的五件套**（2026-10-03 review MINE-01）：
+    # 旧实现写死 `pl.get("fill_mode","close")` / `pl.get("defer_max",0)` —— 与文档口径
+    # （`next_open` / `3`）**相反**，而产物又只记"传入值" ⇒ 漏传即静默换口径。
+    # 实测（同策略 pe_gap_np_growth2 / 同区间 20220104-20260828，每次只改一个键）：
+    # 文档口径 23.43%（年化 5.12%、夏普 0.483）→ 三键全缺省 55.29%（10.26%、0.851）
+    # = **+31.86pp**（见 工作区\深度review_20261003\_ab_wujiantao.json / _ab_fillmode.json）。
+    # ⚠️ `capital` **故意不改成 1e5**（改了会让全部历史 run 失去可比性）：改为显式留痕 +
+    #    run.json 记生效值 —— 实测 capital 单独一项就影响 +12.75pp，值得一次提示。
+    _defaults_applied: list[str] = []
+    if pl.get("fill_mode") is None:
+        _defaults_applied.append("fill_mode")
+    if pl.get("defer_max") is None:
+        _defaults_applied.append("defer_max")
+    fill_mode = str(pl.get("fill_mode") or "next_open")
+    defer_max = str(pl["defer_max"] if pl.get("defer_max") is not None else 3)
     exe = str(pl.get("exe") or STRATEGY_EXE)
     if not Path(exe).exists():
         raise BadArgs(f"strategy 可执行不存在：{exe}（先 build.py build --release）")
@@ -375,8 +421,18 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     size_extra = ["--size-fraction", str(float(_sf))] if _sf else []
     if pl.get("capital"):                    # 同资金对照用（lot 取整粒度受资金规模影响）
         size_extra += ["--capital", str(float(pl["capital"]))]
-    if pl.get("sell_fill"):                  # 分侧成交时点（对齐 CHESHI：买 T+1 开盘 / 卖触发日收盘）
-        size_extra += ["--sell-fill", str(pl["sell_fill"])]
+    else:
+        _defaults_applied.append("capital")  # 不传 = 引擎缺省 1e6（文档推荐 1e5）
+    # 分侧成交时点（对齐 CHESHI：买 T+1 开盘 / 卖触发日收盘）：文档五件套写
+    # `sell_fill=close`，而**引擎缺省是"跟随 fill_mode"**（engine.rs:
+    # `cfg.sell_fill.unwrap_or(cfg.fill_mode)`）—— 2026-10-03 review MINE-01 把缺省对齐文档。
+    # ⚠️ 只对 A 股设缺省（加密引擎不吃该参数）。
+    _sell_fill = pl.get("sell_fill")
+    if _sell_fill is None and market == "ashare":
+        _sell_fill = "close"
+        _defaults_applied.append("sell_fill")
+    if _sell_fill:
+        size_extra += ["--sell-fill", str(_sell_fill)]
     # 优先级：pl 覆盖 > 策略 CONFIG.params（2026-10-01 全项目 review 修复）—— 原顺序反了，
     # 使文档承诺的「pl["max_positions"] 覆盖」在策略已声明该参数时**静默失效**。
     _mp = int(pl.get("max_positions") or (strat.params or {}).get("max_positions") or 0)
@@ -451,6 +507,9 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
             "trades_head": d["trades"][:5],
             "trades_all": d["trades"],
             "equity": d["equity"],
+            # 生效口径与缺省清单（MINE-01/PY-02）：产物记"实际生效"而非"传入"。
+            "effective_params": _eff_params(d, fill_mode, defer_max, _sell_fill,
+                                           _defaults_applied, None),
         }
         _emit_report(res, strat=strat, strategy_path=strategy_path, bars=bars, out_dir=out_dir,
                      pl=pl, start=start, end=end, fill_mode=fill_mode)
@@ -598,6 +657,8 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         },
         "trades_all": d["trades"],
         "equity": d["equity"],
+        "effective_params": _eff_params(d, fill_mode, defer_max, _sell_fill,
+                                       _defaults_applied, len(rounds)),
     }
     _emit_report(res, strat=strat, strategy_path=strategy_path, bars=bars, out_dir=out_dir,
                  pl=pl, start=start, end=end, fill_mode=fill_mode)

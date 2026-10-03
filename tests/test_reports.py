@@ -110,6 +110,12 @@ def main() -> int:
             print("  skip performance.png（venv 无 matplotlib）")
         ok("run.json 含 defer_max（复现指纹）",
            "defer_max" in json.load(open(os.path.join(rd, "run.json"), encoding="utf-8")))
+        # MINE-01（2026-10-03 review）：漏传的键必须留痕，否则"哪些键走了缺省"不可见
+        _rj = json.load(open(os.path.join(rd, "run.json"), encoding="utf-8"))
+        ok("run.json 含 defaults_applied（缺省清单）",
+           isinstance(_rj.get("defaults_applied"), list), _rj.get("defaults_applied"))
+        ok("run.json capital 记生效值而非 null（PY-02）",
+           isinstance(_rj.get("capital"), (int, float)), _rj.get("capital"))
         ok("run.json 含 index_code",
            json.load(open(os.path.join(rd, "run.json"), encoding="utf-8")).get("index_code") == "000300.SH")
         # 缺指数库 → 回归两列（不阻断）

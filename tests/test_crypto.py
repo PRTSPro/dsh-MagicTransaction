@@ -172,9 +172,11 @@ def main() -> int:
     from strategy import pipeline as _pl
 
     seen: list[list[str]] = []
+    seen_fm: list[str] = []
     real_run = _pl._run_exe
 
     def _spy(exe, b, d, fm, dm, extra=None):
+        seen_fm.append(str(fm))       # TE-12：修复点（加密缺省 next_open）原先**没有任何断言**
         seen.append(list(extra or []))
         raise BadArgs("__STOP__")     # 拦在真正调用之前
 
@@ -192,6 +194,11 @@ def main() -> int:
         _pl._run_exe = real_run
     ok("引擎参数含 --market crypto", bool(seen) and "--market" in seen[0]
        and seen[0][seen[0].index("--market") + 1] == "crypto", seen[:1])
+    # 🔴 TE-12（2026-10-03 review）：把缺省成交口径**钉死**。原先 spy 收到了 `fm`
+    # 却只 append `extra` —— 把 pipeline 的加密缺省从 next_open 改回 close，
+    # 264 例 Python + 79 例 Rust **全部照绿**（前视修复点等于没有覆盖）。
+    ok("🔴 加密缺省成交口径 = next_open（前视修复点的回归）",
+       bool(seen_fm) and seen_fm[0] == "next_open", seen_fm)
 
     print("== 8. 两域混跑守卫 ==")
     import tempfile

@@ -209,6 +209,7 @@ def write_run_artifacts(
     fill_mode: str | None = None, sell_fill: str | None = None,
     defer_max: str | int | None = None,
     capital: float | None = None, converge: int | None = None,
+    defaults_applied: list | None = None,
     index_code: str | None = DEFAULT_INDEX, index_db: str = INDEX_DB,
     comparison_md: str | None = None,
 ) -> str:
@@ -243,7 +244,11 @@ def write_run_artifacts(
         "engine": os.path.basename(exe),
         "engine_sha256": _sha256_file(exe) if os.path.exists(exe) else None,
         "fill_mode": fill_mode, "sell_fill": sell_fill, "defer_max": defer_max,
+        # `capital` 等一律记**引擎实际生效**的值（2026-10-03 review PY-02）：
+        # 原先 `capital=null`（调用侧没传）而实跑 1e6 ⇒ 按 run.json 复现得不到同结果。
         "capital": capital, "converge": converge, "index_code": index_code,
+        # 哪些键**走了代码缺省**（MINE-01）：漏传不再无声 —— 与文档五件套对照一眼可见。
+        "defaults_applied": list(defaults_applied or []),
         "params": params or {}, "pool": pool or {},
         # universe 指纹解析失败时**留痕**（2026-10-02 审查 SP-04）：
         # 原先调用侧 `except Exception: pool_fp = None` 纯吞，产物里只剩 `"pool": {}`
