@@ -40,6 +40,11 @@ SUITES = [
      "加密收益路径跨实现对拍（returns_oracle ↔ 引擎；无成本口径）"),
     ("crypto_manage", "test_crypto_manage.py",
      "加密 manage(ctx) 两遍路径（managed_crypto：列契约/方向语义/target 反手/端到端）"),
+    # 2026-10-03 全项目 review §8「结构性」第 11 条：A 股 engine.rs ↔ returns_oracle 的
+    # 跨实现差分从**一次性脚本**（工作区\回测复权口径_20260929\_oracle_duel.py）转正。
+    # 加密域靠同一形态的网抓出 4 个真 bug，而 A 股此前只有自证式单测。
+    ("ashare_xcheck", "test_ashare_xcheck.py",
+     "A 股跨实现差分（撮合引擎 ↔ 收益率路径 oracle；单标的买入持有，逐点 1e-9）"),
 ]
 
 
