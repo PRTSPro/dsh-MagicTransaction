@@ -9,7 +9,7 @@
 - 新计算需求一律以子命令形式加入，照抄 `build-biz` 模式
   （全量/日更/对账三模式 + import_log 幂等 + 事务原子落库）
 - **开发工作流（2026-09-23 定稿；全文见 `工作区/Rust工作流_20260923/Rust开发工作流_20260923.md`）：单 profile 制 + 四环 + 四重防呆（实测 rustc 1.98.1）：
-  ① 编辑环 `build.py check`（自动注入 --release，实测 0.5~0.8 秒）；② 验证环 `build.py test --release`（**2026-10-02 实测 ≈34 秒 / 95 例**；2026-09 记的「~1.7 秒」是测试数少时的旧值，含 HTTP golden 与策略层 44 例后已不可比）；
+  ① 编辑环 `build.py check`（自动注入 --release，实测 0.5~0.8 秒）；② 验证环 `build.py test --release`（**2026-10-03 实测 ≈34 秒 / 193 例**；2026-09 记的「~1.7 秒」是测试数少时的旧值，含 HTTP golden 与策略层用例后已不可比）；
   ③ lint 门 `build.py clippy --release`（~1.2 秒）+ 格式门 `build.py fmt -- --check`（2026-09-27 复测全 workspace 已绿，格式门常开）；
   ④ 交付环 `build.py build --release`（增量 6.6 秒 / no-op 0.6 秒）。冷编（bundled DuckDB C++ 首次拉起）只发生一次；
   **dev profile 全面禁用**（debug/release 各存一份 C++，碰 dev = 10~30 分钟 + 7.4 GB）—— `build.py` 硬性拦截：

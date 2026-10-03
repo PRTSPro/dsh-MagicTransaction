@@ -12,7 +12,7 @@
 > **统一结构 2026-09-26 起**：SKILL.md=铁律+任务路由（**上限 120 行**，与体检脚本阈值同值；
 > 2026-10-01 全项目 review 统一三处口径——此前 AGENTS.md 写 ≤100、体检脚本 120、技能体系.md 120，
 > 使 100~120 成为拿不到任何反馈的静默区），细节在各自 `references\` 按需读）：
-> `data-cli`（数据层：日更十步/七子命令/status 判读/查询与质检）、`backup-cli`（备份：快照子命令/数据层锚点/auto 自动备份/hook 计划任务/恢复与演练）、`strategy-dev`（策略文件：建/改/迭代、loop 研发循环、信号模式与契约）、`backtest-cli`（回测规范：数据源 lake 双视图（后复权信号＋原始价撮合）/除权除息会计层（xdxr）/五件套、产物与复现、研究统计；kline 冻结库与快照均已退役）、`pool-cli`（股票池：pool 十二子命令/区间制时点语义/pit 真伪判定/已知问题）、**`crypto-cli`（加密域：UTC 口径/三条硬边界/日更 ⑥b/回测目标方向协议/质检与运维）**、`free-source-data`（免费数据源：源地图路由/四源接入配方/方法论与资产索引）、`doc-sync`（文档同步：事实基线探针/过期十五类处置/核验与提交）、**`deep-review`（全项目深度审查：分批编排（**并发≤4**）+ **结论强制落盘** + 分档对抗式证伪 + 分级 + 预算与收敛 DoD + 修复批次纪律）**、`mtw`（交易模拟器控制台，输入 `/mtw`；仓库副本 `apps/sim_train/mtw.skill.md`，改完两边同步）。
+> `data-cli`（数据层：日更十步/七子命令/status 判读/查询与质检）、`backup-cli`（备份：快照子命令/数据层锚点/auto 自动备份/hook 计划任务/恢复与演练）、`strategy-dev`（策略文件：建/改/迭代、loop 研发循环、信号模式与契约）、`backtest-cli`（回测规范：数据源 lake 双视图（后复权信号＋原始价撮合）/除权除息会计层（xdxr）/五件套、产物与复现、研究统计；kline 冻结库与快照均已退役）、`pool-cli`（股票池：pool 十二子命令/区间制时点语义/pit 真伪判定/已知问题）、**`crypto-cli`（加密域：UTC 口径/三条硬边界/日更 ⑥b/回测目标方向协议/质检与运维）**、`free-source-data`（免费数据源：源地图路由/四源接入配方/方法论与资产索引）、`doc-sync`（文档同步：事实基线探针/过期十六类处置/核验与提交）、**`deep-review`（全项目深度审查：分批编排（**并发≤4**）+ **结论强制落盘** + 分档对抗式证伪 + 分级 + 预算与收敛 DoD + 修复批次纪律）**、`mtw`（交易模拟器控制台，输入 `/mtw`；仓库副本 `apps/sim_train/mtw.skill.md`，改完两边同步）。
 
 > **技能资产化（2026-09-30）**：正本 = `.agents\skills\`（入 git、跨 Agent 通用）；Harness 侧镜像 = `.dsh\skills\`
 > （DSH 双根发现、同名技能自动去重）；**改动技能后必跑** `python scripts\v2\质检\技能体检.py`
@@ -33,7 +33,7 @@
 | v2 管线配方（日更十步 / 质检 / 财务） | .agents/docs/高频任务配方.md |
 | CLI 接口规范（envelope schema=1 / 退出码 0-3 / status 口径） | .agents/docs/CLI接口规范.md |
 | 已知陷阱全集（动手前命中场景先查） | .agents/docs/已知陷阱.md |
-| **全项目门禁 / 交付前自检**（数据层 T1~T10 · 池库 · **加密域** · 技能 · 健康检查 · **财务质检（PIT）** · **落地回归** · 策略层 9 套件 · Rust 四环） | `scripts\v2\质检\门禁.py [--fast] [--json]`（2026-10-01 review #28 新增；2026-10-02 加入加密域与「制品新鲜度」；**2026-10-03 review 再补「财务质检（PIT 事件表）」与「落地脚本回归」→ 共 12 域**） |
+| **全项目门禁 / 交付前自检**（数据层 T1~T10 · 池库 · **加密域** · 技能 · 健康检查 · **财务质检（PIT）** · **落地回归** · **制品新鲜度** · 策略层 9 套件 · Rust 四环） | `scripts\v2\质检\门禁.py [--fast] [--json]`（2026-10-01 review #28 新增；2026-10-02 加入加密域与「制品新鲜度」；**2026-10-03 review 再补「财务质检（PIT 事件表）」与「落地脚本回归」→ 共 12 域**） |
 | 工作区目录 / 命名 / 存放边界细则 | .agents/docs/文件与工作区约定.md |
 | sim_train 迁移进度 / 契约映射（Python→Rust） | .agents/docs/sim_train迁Rust契约映射.md |
 | 回测产物规范（策略层，参照 CHESHI 规则） | .agents/docs/回测产物规范.md |
@@ -42,6 +42,7 @@
 | 技能库（按域：数据 / 备份 / 策略文件 / 回测 / 股票池 / **加密** / 数据源 / 文档同步 / **深度审查** / `/mtw`） | .agents/skills/<名字>/SKILL.md |
 | **深度审查**（**并发守卫·结论落盘·预算与收敛 DoD** / 判据与分级 / 分档对抗式证伪 / 修复批次纪律 / 报告模板） | .agents/skills/deep-review/SKILL.md |
 | **技能体系**（frontmatter 铁律 / 技能不存在怎么查 / 体检与镜像 / 自足性判据） | .agents/docs/技能体系.md |
+| **加密域审查与迁移记录**（历次审查的逐条修复：加密 B2 迁移 / 5m 双向 / 两轮全项目审查） | .agents/docs/加密域审查与迁移记录.md |
 
 ## 定位
 
@@ -109,7 +110,7 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4311 交易日，202
 > （1d→`day` / 1h→`60min` / 1m→`1min`），**不一致即 bad_args**。
 > ⚠️ **两域不混跑**（fail-closed）：universe 里同时有 `crypto:` 与 `pool:`/裸代码 → 报错；
 > 加密不支持 `bars_intraday` / `universe_mode="daily"`（A 股专用机制）。
-> 示例策略 `apps\strategy\examples\crypto_momentum.py`（**同时是两域语义差异的活文档**）。
+> 示例策略 `apps\strategy\examples\crypto\crypto_momentum.py`（**同时是两域语义差异的活文档**）。
 > 🔴 **决策是「朝目标走一步」，不是「一步到位」**（2026-10-02 实测修正，此前文档写错过）：
 > `buy` = 无仓开多 / 持多加多 / **持空平空**；`sell` = 无仓开空 / 持空加空 / **持多平多**。
 > ⇒ **框架的 `0→1`=buy、`1→0`=sell 交替边沿做不了空** —— 实测序列是
@@ -135,7 +136,7 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4311 交易日，202
 > **空仓调用直接报错**（空仓发 `sell` 是**开空**，不是平仓）；
 > `ctx.target(sym,"short")` 自动展开反手所需的**两条**决策。
 > 状态三件套加载时**逐列断言**（缺列或混入 A 股列即 bad_args），不让 A 股状态表静默通过。
-> 示例 `apps\strategy\examples\crypto_manage_demo.py`（双向止损）；
+> 示例 `apps\strategy\examples\crypto\crypto_manage_demo.py`（双向止损）；
 > 实测 3 个月 3 标的：events 2131 / decisions 42 / rounds 3 / **converged=True** / manage_rejects 0。
 > 🔴 **资金费曾把权益扣两次**（同轮修的真 bug）：`apply_funding` 除 `cash -= payment` 外还照抄
 > 参考实现写了 `p.margin -= payment`，但**参考实现的权益不读那个 dict**
@@ -146,13 +147,7 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4311 交易日，202
 > （强平是纯价格判定，不读 `p.margin`，故去掉那行不削弱风控）。
 > **全项目深度审查（2026-10-02，16 子代理：8 路审查 + 8 路对抗证伪）**：71 条提出 / **67 条确认** /
 > 4 条证伪剔除，报告 `工作区\加密支持_20261002\审查报告_全项目_20261002.md`。**已修项**：
-> 🔴 **成交价前视**：`engine_crypto` 的 `FillMode::Close` 曾落进 `_ =>` 兜底取**当根开盘**，
-> 而信号用当根 `close`、决策时刻也标在该 bar ⇒ 一根 bar 的前视（对照 A 股 `engine.rs` 用
-> `exec_close()`）。实测同策略 2 年：缺省 close 下 +2749%（夏普 6.83）vs next_open −38%（−0.80）。
-> **管线缺省已改为加密域用 `next_open`**（引擎自身缺省；示例策略注释本就写 next_open）。
-> 🔴 **1d 资金费只结 1 次/天**：固定费率路径恒传 `funding_settlements(None, ..)` = 1，
-> 而 1d bar 时刻恒 `00:00` ⇒ 每天 1 次（真实 3 次、低估 2/3）。已加 `infer_bar_span_hours`
-> 从时刻网格推跨度（1d → 3 次/天；4h → 3 次/天；1h/1m → 槽位各 1 次）。
+> 🔴 **早期两个真 bug 已修**（成交价前视：`FillMode::Close` 曾取当根开盘 ⇒ 一根 bar 前视，缺省已改 `next_open`；1d 资金费只结 1 次/天 ⇒ 已按时刻网格推跨度）—— 细节见 `.agents/docs/加密域审查与迁移记录.md` §1。
 > 🔴 **`ctx.target()` 反手被 `merge` 去重折叠成平仓**：反手要发**两条同刻 sell**，
 > 而 `merge` 按 `(time, ts_code, action)` 去重吃掉第二条 ⇒ `target(sym,"short")` 静默变平仓。
 > 已加 `step` 列（同刻同标的同 action 的序号，**只参与去重键、不落盘**）；A 股不产 step ⇒ 行为不变。
@@ -172,82 +167,22 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4311 交易日，202
 > ⚠️ **资金费可把现金扣成负数且不触发强平**（模型允许透支，与参考实现同）——
 > 高费率 + 满仓时 `cash_final` 会等于 `-funding_paid`；已在对拍测试里显式提示，未改行为。
 >
-> **交付评估与修复（2026-10-02 第二轮，4 路只读子代理 + 实测复核）**：
-> 报告 `工作区\加密交付评估_20261002\交付评估_加密域_20261002.md`（5 条阻断项 + 20 余条缺陷）。
-> **本轮已修（全部配可证伪用例）**：
-> 🔴 **B1 当日数据被账本冻结**：`logged_days` 加**读取侧终态守门**（只认 `trade_date < 今天UTC`
-> 的 `ok`）—— `_status_for` 只管写入，纠正不了修复前已写成 `ok` 的当日行（实测 10-02 的
-> 1h×528/1m×20/1d×527/funding×20 全是 02:25~08:20 写的 ok ⇒ 当日 1h 只 8/24、1m 396/1440、
-> 1d 中位 23.3% 日量、资金费 1/3，且 3 天窗口滚出后**永不重取**）。读取侧过滤让当日自动重回
-> `todo`，**无需数据迁移**；已实跑补齐（缺省 10 只 + funding 覆盖的 20 只，1h 24/24 根）。
-> 🔴 **B3 1h 不在日更缺省周期**：`DEFAULT_FREQS = ("1m","1h","1d")`（实测 1h 的 385,968 条账本行
-> **全部写于建库日**，此后日更从不碰 ⇒ 官方推荐的 `crypto:1h` 静默停更）；`crypto status` 与
-> `md_tools status` 第 8 节改 **kline 逐 freq 报**（1m/1h/1d 各一行），质检 C7 加逐 freq 判据。
-> 🔴 **B2 `--funding` 无区间覆盖判据**：入口对每个决策标的断言 `表首条 − 首根bar ≤ 24h` 且
-> `末根bar − 表末条 ≤ 24h`，否则 `rejected`（实测 BTC 1d 2019~2026 + 表 2024-10 起 = **71.7%
-> 区间 0 费**、年化稀释 **3.53×**，而 `funding_mode` 仍报 `real`）。头尾各容忍 24h 是刻意的：
-> 资金费每 4/8h 才结一次，"首根 bar → 表首条"天然有间隔，严格判会误拒。
-> 🔴 **B4/B5 日结事件双重失效**：`held_at` 支持**纯日期**键（事件轴 = positions 时刻 ∪
-> `equity.date`，原先只按带时刻匹配 ⇒ 日结事件 `ctx.held==[]` ⇒ `close_all()` **静默 no-op**）；
-> 日结决策偏移按域分：A 股 `15:00`（逐位不变）/ **加密 `23:59:59`**（7×24 无收盘时刻，
-> 照抄 15:00 会让 1h 网格上的日结决策在 **D 16:00** 成交，而依据的 `equity[D]` 是当日末根收盘
-> ⇒ **前视 ≤8h**）。`merge` 与拒单键三处**同源**（`day_offset_s`）。
-> 🟠 **D2 装配不过滤未走完的当日**：`materialize_bars_crypto` 默认 `ts < 当日00:00(UTC)`
-> （显式 `allow_partial_day=True` 可关），meta 记 `partial_tail_excluded`。
-> 🟠 **F-02 权益穿零无守门**：`perf::metrics_with_days` 只认**正分母**（原先负分母让"权益改善"
-> 记成亏损：实测 1e6→−425k→1e6 时第二天实际 +142.5 万却记 **−335%**、`total_return` 报 0.0、
-> `annualized` 报 −581）；新增 `perf::ever_nonpositive` + `crypto.bankrupt` 字段。
-> 🟠 **F-03 价格守门**：`close()`/`liquidate()` 补正价校验（CE-12 只补了 `open()`）、
-> `liquidation_mark` 过滤条件含"正数"；**F-05** 强平流水 `price` 改记**实际成交价**（原记裸极值，
-> 判定价另存 `mark_price`）。
-> 🟠 **F-06/F-07 资金费跨度接线**：删掉引擎按槽位的早退（`span≥8h` 分支本就不看 hour，
-> 早退会让 06:00 对齐的日线**一次都不收**）；`infer_bar_span_hours` 改**逐标的众数**（原取全库
-> 最小间隔，一根离网格 bar 就塌成 1h ⇒ 每天只结 1 次）。
-> 🟠 **可观测性**：`trades.decision_time` 回填（原恒空串，反手两笔成交无法回溯）；
-> pipeline **透传 `rejects` 明细**（原只有计数，实测 103 笔"资金不足"看不到原因）；
-> `stats.decisions_real`（真决策数，原 `trades+rejects` 把强平流水算成决策：20× run 报 2150 vs 真 2095）；
-> 成本开关（`--taker/maker-rate/--slippage`）**非负校验**（负值会反向加钱）；
-> `--no-xdxr` 补进加密 fail-closed 旗标清单（原静默忽略）。
-> 🟠 **门禁 GBK 崩溃**：`门禁.py` 与 `tests\run_all.py` 强制 stdout/stderr UTF-8 + subprocess
-> 注入 `PYTHONIOENCODING=utf-8`（原先在管道/重定向下 `UnicodeEncodeError` ⇒ `--json` 打不出来、
-> 策略层域**假红**）；加密质检 **C3 补"整天缺失"判据**（原只遍历已存在的组，挖掉一整天仍 PASS）、
-> **C4 日均只看完整日**（当日未走完会误报：实测 LTCUSDT 2.67≠3）、C7 逐 freq。
-> ⚪ **对拍矩阵扩展**：`test_crypto_xcheck.py` 补"平仓往返"三条独立不变量（平仓后 equity==cash /
-> Δcash==Σpnl / 成交价==该 bar 收盘）—— 原先只跑"单条 buy 从不卖"，**平仓与已实现盈亏零覆盖**。
-> ⚠️ **仍登记未修**（LOW，见报告 §2.3）：`frac=1.0` 满仓恒被拒（引擎按未滑点价算 size、
-> 账本按滑点价收保证金 —— 实测需 1,000,000.03/可用 1,000,000.00；改它会变动全部既有 run 的
-> size 口径，故留作显式已知项）；平仓一律 maker 费率（可用 `--maker-rate 0.0005` 对齐）；
-> 强平惩罚费恒 0 且无 CLI 入口；账本轨档位表生产零消费者。
-> **全项目深度审查（2026-10-03，第 3 轮：6 批 / ~124 子代理 / 82 条 → 3 critical）**：
-> 报告 `工作区\深度review_20261003\审查报告_全项目_20261003.md`，**本轮已修 3 critical + 5 high
-> + 一批 medium**（全部配可证伪回归并"验牙"，细节见各提交信息与
-> `工作区\深度review_20261003\_fix\`）：
-> 🔴 **C-1 公告流四关键词互删**：`ann_disclosure` 由 4 个关键词共写，merge 却是「删整窗+只插本关键词」
-> ⇒ 后写的删掉先写的（实测窗口 503 → 304）、状态照常推进。已改**按表聚合一次写入** + **写后读回核对**
-> （fail-closed）；重跑 20260715~20261003：ann_forecast 709→752 / ann_express 25→46 /
-> **ann_disclosure 311→12,792**（四类 report_type 齐）。
-> 🔴 **C-2 加密 manage 止损被执行成开仓**：决策契约新增 **`reduce_only`**（v4 可选列）——
-> `ctx.close()` 的平仓单带 true，引擎对这类决策**只允许平掉反向持仓**（空仓/同向一律拒单）。
-> 根因：两遍管线的 manage 读**冻结参考态**、与终跑实时态分叉，而加密是目标方向协议
-> （`buy` 空仓=开多/持多=加多）⇒ 实测真实 run 125 笔成交**全是 buy**、0 笔平仓、仓位放大 8~11 倍。
-> 🔴 **C-3 财务 PIT 视图 inner ASOF JOIN 丢 17.7% 事件**：`lag_p`/`ly` 改 `ASOF LEFT JOIN`；
-> `ev1` 的 `arg_max` 改 `first(... ORDER BY end_date DESC)`（arg_max 忽略 NULL ⇒ 借更早报告期值，FIN-04）。
-> fin_ttm_ev 211,344 → **234,123 行**；财务质检补 **T5.PIT 事件级守恒（ly==ttm）** 并**挂进门禁**。
-> 🟠 **F-XD-02 北交所除权事件恒取不到**：`market_of` 只有沪/深市场号，92xxxx.BJ 被当沪市查 ⇒ xdxr 表
-> BJ **0 行**（因子表却有 351 只 BJ）。已映射 `MARKET_BJ=2` + BJ 前收改走事实层 1min；
-> 重跑：事件 63,396 → **66,867 行**（**BJ 0 → 3,423 条 / 330 只**）；T4 补"BJ 为 0 即 FAIL"。
-> 🟠 **QC-01 无任何"标的集合"判据**：北交所自 2026-09-21 整板消失（343 只 / ≈57.9 万行）而 T1~T10 全绿。
-> T5 补三档判据（相邻日骤降 / 整板消失 / 板块覆盖 vs `has_data`）；已知项须**显式登记**才能静音：
-> 落盘 `_state\质检\板块豁免.txt`（每行一个市场后缀 + `#` 理由，可审计可撤销），
-> env `ADATA_QC_BOARD_GAP_EXEMPT` 可临时覆盖。**`BJ` 已按用户决策登记豁免**（2026-10-03：北交所暂不使用，
-> 断更起点 2026-09-21，根因在数据源通道 east/TDX）—— 判据本身未削弱，**删掉该行即恢复 FAIL**（实测 rc=1）。
-> 🟠 **MDT-01 `build-ind --out` 假旗标**（只解析不生效）⇒ 改**显式拒绝非注册目录**；
-> 🟠 **MINE-01 五件套缺省与文档相反**（`fill_mode=close`/`defer_max=0`/`sell_fill=跟随`）⇒ 对齐
-> 《契约速查》（`next_open`/`3`/`close`）；`capital` 不动缺省值改为留痕；`run.json` 增
-> `effective_params`（引擎自报生效值 + `defaults_applied`）；
-> 🟠 **POOL-01 中证链静默剔除"自X退市日起"事件** ⇒ 标的从 1900 起永久在池、csi800_pit 单时点 798
-> 持续 917 天。已按 `delist_date` 回填（回填不出的**不落库+告警**），重建后恢复 **800**；
-> 🟠 **池库遗留探针池** + 体检补三条卫生断言；⚪ **A 股跨实现差分转正为套件**（见上）。
+> **两轮全项目审查的加密相关修复（2026-10-02 第二轮 + 2026-10-03 第三轮）**：逐条记录（B1 当日数据被账本冻结 / B2 `--funding` 无区间覆盖判据 / B4·B5 日结事件双重失效 / F-02 权益穿零 / F-03 价格守门 / F-06·F-07 资金费跨度 / C-1 公告流四关键词互删 / **C-2 加密 manage 止损被执行成开仓 ⇒ 新增 `reduce_only` 契约** / C-3 财务 PIT 丢事件 / F-XD-02 北交所除权 / QC-01 标的集合判据 / MDT-01 / MINE-01 / POOL-01 …）已外置到 `.agents/docs/加密域审查与迁移记录.md` §2~§3；**其中 `reduce_only`（v4 可选列）是现行契约的一部分**：`ctx.close()` 的平仓单带 true，引擎对这类决策只允许平掉反向持仓（空仓/同向一律拒单）。
+> **加密 B2 迁移轮（2026-10-03 同日）**：A 股 B2 超跌反弹 → 加密
+> （`apps\strategy\examples\crypto\crypto_b2_reversal.py`，523 只 × 日线 × 2 年）。**修了 3 个会让任何
+> 加密 manage 策略静默失效的缺陷**：manage 锚点随轮次漂移 ⇒ 孤儿仓位**永不平仓**（持有 696 天、
+> −86%）/ 出场重试窗不能删（实际入场可比锚点晚 6 个月）/ `KeyError: '__import__'`（加密
+> `equity.date` 是 VARCHAR → object 数组，受限命名空间下比较触发库 import）。
+> ⇒ 总收益 **−29.7% → −2.28%**；**去掉低波动筛选 → −32.27% / 回撤 62.0%** ⇒ **核心思想
+> "只在低波动标的里做反弹"在加密被正面验证（+30pp）**，但跑输 BTC（+39.3%），失血主因是
+> **日级止损被跳空穿透**（设定 8%、实测 −31%）⇒ 需日内止损或小仓位分散；加密域**不支持**
+> 信号驱动做空与 `bars_intraday` ⇒ 待决。细节与证据：报告 `工作区\加密B2_20261003\` +
+> `crypto-cli` references §11。旁路：资金费表补拉 **21 → 180 只**。
+> **5m 双向轮（同日续）**：框架加 **目标方向协议**（`allow_short`，仅加密：值域 `{-1,0,1}` +
+> 反手两条 + 平仓类全带 `reduce_only` + 试跑只喂 `sig:open`；A 股逐位不变，309 例全绿）。
+> 实测 BTC+ETH 5m：首版 **−30.5%**（费用占 11.4%）/ 降频 **−0.50%**（毛收益仍负）⇒
+> **做空可用**（占开仓 44%）**但 5m 反转在 BTC/ETH 无 alpha**；⚠️ 引擎对未知 `action` 宽松
+> （`hold` 被当 `buy`）待修。报告 `工作区\加密B2_20261003\评估_5m双向_20261003.md`。
 > 另有 medium 若干（加密报告资金费口径/bankrupt/`ctx.bars` 别名/T2 归档残差/财务免费源 `--期`
 > 强制重导/加密日更守门/指数 `--json` 死开关…）与一批文档漂移修正。
 >
@@ -256,7 +191,7 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4311 交易日，202
 > 5/15/30/60min + 日线 2009 起、锚定 2026-09-24，**曾 22.16 GB**；与旧 `backtest_kline.duckdb` 一并
 > 删除，删除后 F 盘可用 624.6 GB）。**退役理由**：它冻的是**前复权视图**（锚定装配区间末因子 →
 > 不可复现、改区间就改价），而行业做法是冻**不可变事实**（原始价 + 因子 + 公司行为表）——事实层 +
-> `biz.raw_adj_factor` + 新落的 `parquet_v2\xdxr\` 事件表（63,396 条 / 5,126 只 / 1990~2026）已齐备，
+> `biz.raw_adj_factor` + 新落的 `parquet_v2\xdxr\` 事件表（66,867 条 / 5,456 只 / 1990~2026）已齐备，
 > 且业务层覆盖更广（分钟 2009-01-05 起 vs 旧库 2016 起）、现场装配 1.6s 无性能劣势。消费侧
 > `bars="kline"` / `bars_intraday="kline:…"` 现 **fail fast**（bad_args，文案指向 `bars="lake"`）；
 > 建库/验证脚本归档 `工作区\回测复权口径_20260929\_退役归档\`。
@@ -285,7 +220,7 @@ np_growth2_mainboard·np_growth2v2_mainboard + **B2 专用池 b2_lowvol_800**
 配套**整仓快照备份** `G:\A-data_snapshots\`（2026-09-27 新增，G 盘 3 TB 到位后启用）：
 `md_tools backup snapshot|list|prune|verify|restore` —— 硬链接去重（内容未变零成本）+ 时间桶保留
 （7 天全留/30 天每天 1/180 天每周 1/更久每月 1）+ 空间守卫（水位 150 GB）；双档
-light（**2026-10-02 实测 6,390 文件 / 173.0 GB 逻辑（1000 进制）**：含**在役 6 个 lake 全部**（biz/fin/idx/pools/ind/crypto）、
+light（**2026-10-03 实测 11,583 文件 / 174.9 GB 逻辑（1000 进制）**：含**在役 6 个 lake 全部**（biz/fin/idx/pools/ind/crypto）、
 事实层与 `tsh_*` 基线；首次纳入 ind/bt 实拷 32.6 GB / 5 分钟，**其后每份增量 MB 级**——DuckLake 的 data 文件
 append-only，未改写即走硬链接，故“大 lake 每份实拷 42 GB”的旧判断有误；`mirror/` 只读镜像走 EXCLUDE 不进档；
 `ducklake_ind` 随 light 档（2026-09-29 修正：曾误列 EXCLUDE 致 full 名不副实）；`ducklake_bt`
@@ -336,11 +271,11 @@ review #56 的数，原写"16 个脚本"曾把 `lakedb.py` 里的**定义**也�
    仓库只留最前沿、冗余与历史交给 G 盘快照）。统一挂载层 **`scripts\v2\lakedb.py`（Python）/ `main.rs::LakeSpec`（Rust）**：
    ```python
    import sys; sys.path.insert(0, r"F:\A-data\scripts\v2")
-   from lakedb import lake_attach                    # LAKES 注册表 biz/fin/idx/pools/ind/bt
+   from lakedb import lake_attach                    # LAKES：biz/fin/idx/pools/ind/crypto + 已退役的 bt
    con = duckdb.connect()                            # 内部 LOAD ducklake + LOAD sqlite
    lake_attach(con, "biz", ro=True, use=True)        # 业务层 → USE biz
    lake_attach(con, "ind", ro=True, use=False)       # 指标库 → ind.<表> 前缀访问
-   # 等价手写（biz 为例；fin/idx/pools/ind/bt 换 catalog/data 路径即可）：
+   # 等价手写（biz 为例；fin/idx/pools/ind/crypto 换 catalog/data 路径即可）：
    # ATTACH 'ducklake:sqlite:F:/A-data/ducklake/catalog.db' AS biz
    #        (DATA_PATH 'F:/A-data/ducklake/data', READ_ONLY)  → USE biz
    ```
@@ -450,7 +385,7 @@ review #56 的数，原写"16 个脚本"曾把 `lakedb.py` 里的**定义**也�
   `build-biz`（复权入库；**2026-09-27 起过滤"不可能值"**：任一价 ≤0 或 vol<0 的 bar 不进业务层，
   与 NULL 占位同一 WHERE，fact_valid 对账口径同步——事故与修复见 工作区\无效价修复_20260927\；
   被过滤坏值按 码×日×问题 记入 `quality_events` 台账（**2026-10-01 起带处置闭环列
-  `status`/`reviewed_at`/`review_note`** —— 实测 `open` 359 / `accepted` 10，可区分「已复核」与「从未看过」），
+  `status`/`reviewed_at`/`review_note`** —— 实测 `open` 358 / `accepted` 11（2026-10-03），可区分「已复核」与「从未看过」），
   `import_log.dropped` 记无因子丢行
   —— ⚠️ **该列目前全库恒 0，不可当因子断供信号**（2026-10-01 全项目 review 实测：
   事实层 3,541,222,637 − 业务层 3,540,675,942 = 546,695 行的真实丢行里，无因子占 543,455
@@ -461,6 +396,8 @@ review #56 的数，原写"16 个脚本"曾把 `lakedb.py` 里的**定义**也�
   `lake-maintain`（**日更收尾步**：`[--key biz|fin|idx|pools|ind|bt|all] [--keep-snapshots N]
   [--dry-run] [--json]`，过期旧快照 + 清理无引用数据文件；实测 ind 快照 12→8、清理 3 文件、行数不变）/
   `status`（全链路新鲜度只读聚合，基准=事实层最新日，busy 不计失败）/
+  `crypto`（**加密域只读面板**：`status` 水位/规模（第 7 个库 `ducklake_crypto`）/ `query --symbol S [--freq]` 导出 K 线
+  / `overview` 市场总览；落地在 Python 侧 `加密日更.py`，本子命令不联网）/
   `backup`（整仓快照：`snapshot|list|prune|verify` + **`restore`**（**2026-09-30 新增**：回拷快照到目标，覆盖在役仓库须 `--yes`、异路径配 `--rewrite-catalog`、`--verify` 逐文件核对）/ **`anchor`**（数据层锚点）/ **`auto`**（锚点变了才打）/ **`hook`**（注册为 Windows 计划任务，`install|status|uninstall`），硬链接去重 + 时间桶保留 + 空间守卫）/
   `mirror`（**已退役**：只读镜像 `indicators.duckdb` → `F:\A-data\mirror\`；lake 化后指标消费直连
   `ducklake_ind\`（MVCC），子命令本体暂留但不再是日更步骤，`mirror\` 也自 2026-09-29 起排除出所有备份档）——
@@ -475,7 +412,7 @@ review #56 的数，原写"16 个脚本"曾把 `lakedb.py` 里的**定义**也�
   `sim_core` = **策略层口径层**（2026-09-24 抽自 sim_train_rs：rules 停牌·涨跌停 / portfolio 组合会计·费用·T+1 批次账本 / perf 回撤 / fmt 舍入·千分位），
   供 sim_train_rs 与 strategy_rs 共用，**防口径分裂**（设计见 工作区/策略层设计_20260923/策略层设计方案_20260923.md）；
   `apps/strategy_rs` = 策略层 Rust 侧（撮合引擎 binary `strategy` + 股票池 CLI `strategy pool`，2026-09-24 落地；
-  策略文件在 `apps\strategy\examples\`，回测产物区 `报告\回测\` 见 .agents/docs/回测产物规范.md）
+  策略文件在 `apps\strategy\examples\{ashare,crypto}\`（**分域**：A 股 / 加密，loader 强制校验目录与 universe 一致），回测产物区 `报告\回测\` 见 .agents/docs/回测产物规范.md）
 - sim_train_rs 已接管 `serve` / `watch` / `tui`（**`/mtw` 控制台 2026-09-23 起走 Rust 二进制**；契约互验 = 25 项测试 + 27 例 HTTP golden）
 - 冷编触发清单（动前先告知用户）：新增/升级依赖、改 features、升级 rustc、删 target/release —— 均 30 分钟级
 
@@ -574,7 +511,7 @@ review #56 的数，原写"16 个脚本"曾把 `lakedb.py` 里的**定义**也�
   「显式事务 + `con.register(df)` + 单条 `INSERT INTO t SELECT * FROM df`」只需 **0.04 秒**（≈4000×）。
   **全项目纪律：写 DuckLake 一律走批量 `INSERT ... SELECT`，禁用 `executemany`。**
   项目内既有先例同结论（`指数成分月度落地.py::_insert_batch` 注释「曾卡 40 分钟，禁用」）。
-  ⚠️ 遗留待修：`指数日线腾讯.py` 仍有 3 处 `executemany`（L291/378/380）。
+  ⚠️ 遗留待修：`指数日线腾讯.py` 仍有 3 处 `executemany`（L300/387/389，2026-10-03 实测）。
   推论：**写库路径不能只信返回值** —— 落地脚本必须"写后读回核对行数"（fail-closed），
   否则静默不落库会一路绿灯。
 - **DuckLake 上「逐行记账」和 `executemany` 一样是黑洞**（2026-10-02 实测，扩库时才暴露）：

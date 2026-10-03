@@ -217,7 +217,7 @@ def bulk_replace(con, table: str, where: str, params: list, rows: list) -> int:
 
     项目内既有先例同结论：`指数成分月度落地.py::_insert_batch` 注释
     「逐行 executemany + PK 索引曾卡 40 分钟，**禁用**」。
-    ⚠️ 遗留待修：`指数日线腾讯.py` 仍有 3 处 `executemany`（L291/378/380）—— 不在本次范围。
+    ⚠️ 遗留待修：`指数日线腾讯.py` 仍有 3 处 `executemany`（L300/387/389，2026-10-03 实测）—— 不在本次范围。
 
     事务包裹：删+插要么一起生效、要么一起回滚，不留"删了没插"的空洞。
     """

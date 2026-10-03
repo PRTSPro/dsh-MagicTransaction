@@ -43,7 +43,7 @@ class Lake:
     alias: str               # 默认别名
     legacy: Path | None      # 迁移前单体库（回滚 / 对拍）
     # 2026-10-01（全项目 review 清理）：原 `rebuildable: bool`（注释「可重建 → 不进快照备份」）
-    # 是**死字段** —— 全仓零消费方，且语义已过时（在役 5 个 lake 全部纳入 light 快照档，
+    # 是**死字段** —— 全仓零消费方，且语义已过时（在役 6 个 lake 全部纳入 light 快照档，
     # 含曾标 True 的 `ind`；`bt` 已于 2026-09-29 退役删除、注册项暂留）。留着会误导
     # 「ind 不进备份」——已删除。备份纳入范围以后端正本 `md_tools backup` 的 `LAKE_DIRS` 为准。
 

@@ -14,7 +14,7 @@
 | crypto-cli | [skills/crypto-cli/SKILL.md](skills/crypto-cli/SKILL.md) | 加密域（`ducklake_crypto`，2026-10-02 新增，**在役第 6 个 lake**）：UTC 口径与三条硬边界、日更 ⑥b、资金费三选一、回测目标方向协议（含 `reduce_only`）、加密质检与运维 |
 | free-source-data | [skills/free-source-data/SKILL.md](skills/free-source-data/SKILL.md) | A 股免费数据源工程：通达信/腾讯/巨潮/csindex 接入配方、按值锚定、验证门、幂等日更、单位陷阱表 |
 | mtw | [skills/mtw/SKILL.md](skills/mtw/SKILL.md) | `/mtw`：打开交易模拟器 Web 控制台 + 挂实时监听（仓库副本 `apps/sim_train/mtw.skill.md`，改完两边同步） |
-| doc-sync | [skills/doc-sync/SKILL.md](skills/doc-sync/SKILL.md) | 文档同步：事实基线探针 → 过期十五类清单处置（改/补/标史/登记待修）→ 终检核验与提交 |
+| doc-sync | [skills/doc-sync/SKILL.md](skills/doc-sync/SKILL.md) | 文档同步：事实基线探针 → 过期十六类清单处置（改/补/标史/登记待修）→ 终检核验与提交 |
 | deep-review | [skills/deep-review/SKILL.md](skills/deep-review/SKILL.md) | 全项目深度审查：分批编排（**并发 ≤4**）+ **结论强制落盘** + 分档对抗式证伪 + 分级 + 预算与收敛 DoD + 修复批次纪律 |
 | backup-cli | [skills/backup-cli/SKILL.md](skills/backup-cli/SKILL.md) | 整仓快照备份与灾备：snapshot/list/prune/verify/**restore**/anchor/auto/hook 八子命令、保留策略与空间守卫、恢复与演练 |
 
@@ -22,7 +22,7 @@
 
 `产品方向与推进` / `Rust工作流与分层` / `关键路径与数据规格` / `高频任务配方` / `CLI接口规范` /
 `已知陷阱` / `文件与工作区约定` / `sim_train迁Rust契约映射` / `回测产物规范` /
-`对拍规范` / `备份体系` / `技能体系`（共 12 篇，与 `AGENTS.md` 索引一致）。
+`对拍规范` / `备份体系` / `技能体系` / `加密域审查与迁移记录`（共 13 篇，与 `AGENTS.md` 索引一致）。
 
 ## 约定
 

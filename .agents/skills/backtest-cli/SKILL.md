@@ -97,7 +97,7 @@ whenToUse: '当用户说「跑回测/回测一下/复现上次 run/重放对拍/
 # 在 F:\A-data\apps 下执行;换池 = 一行 pl["universe"];五件套见铁律 1
 from strategy.pipeline import run_backtest_pipeline
 res = run_backtest_pipeline({
-    "strategy": r"F:\A-data\apps\strategy\examples\b2_managed.py",
+    "strategy": r"F:\A-data\apps\strategy\examples\ashare\b2_managed.py",
     "bars": "lake", "bars_intraday": "lake",             # 双视图;分钟成交窗自动生成(缺省 5min)
     "universe": ["pool:np_growth2v2_mainboard"],         # 一行换池(缺省=策略 CONFIG.universe)
     "out_dir": r"<工作区>\run_x",

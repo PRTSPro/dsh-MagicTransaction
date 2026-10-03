@@ -63,7 +63,7 @@ const EXCLUDE_PREFIXES: &[&str] = &[
                                              //   导致 full 档名不副实（dry-run 与 light 同值）。现两个 lake 一律**随 light 档走**：
                                              //   bt 静态冻结（文件不再改写 → 首拷后全走硬链接，零增量）；
                                              //   ind 为日更产物（每次 build 新增 data 文件，日常增量百 MB 级）。
-                                             //   六个 lake（biz/fin/idx/pools/ind/bt）自此全部纳入 light 档。
+                                             //   六个在役 lake（biz/fin/idx/pools/ind/crypto；bt 退役后由 crypto 补位）自此全部纳入 light 档。
 ];
 
 /// light 档排除的大库（可重建；恢复配方见 .agents/docs/关键路径与数据规格.md 与备份清单）
@@ -71,7 +71,7 @@ const EXCLUDE_PREFIXES: &[&str] = &[
 /// 业务层 lake（ducklake\ 82 GB）**不排除**——catalog.db 不可重建，随 light 档走
 ///
 /// 2026-09-29 五库 DuckLake 化后：indicators/index/financial/pools 的数据已进各自 lake
-/// （ind 走 EXCLUDE_PREFIXES，fin/idx/pools 随 light 档）；这两个单体 .duckdb 只剩
+/// （fin/idx/pools/ind/crypto **全部随 light 档** —— ind 曾误列 EXCLUDE_PREFIXES，2026-09-29 已修正）；这两个单体 .duckdb 只剩
 /// "迁移前回滚副本"身份，删旧库前仍需跳过（避免把 ~42 GB 回滚副本当权威资产备份）。
 /// 2026-09-29：五个旧单体库已按"仓库只留最前沿、冗余交给快照"删除 → 本列表暂无跳过对象。
 /// 机制保留：将来若再出现"可重建的大文件/目录"，仍可用它做 light 档豁免（记指纹不拷内容）。
