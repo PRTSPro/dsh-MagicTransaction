@@ -12,7 +12,8 @@
 ## 约定
 
 1. **只读生产库**：应用读 `ducklake`（业务层 lake）、`ducklake_ind`（指标 lake）等 lake
-   （注册项六个：biz/fin/idx/pools/ind/bt，其中 **`bt` 目录已于 2026-09-29 退役删除**，注册项暂留）
+   （注册项七个：biz/fin/idx/pools/ind/crypto/bt（**在役 6 个**，`crypto` 2026-10-02 加入），
+   其中 **`bt` 目录已于 2026-09-29 退役删除**，注册项暂留）
    （统一挂载层 `scripts\v2\lakedb.py`，2026-09-29 五库全部 lake 化），
    一律以 `READ_ONLY` / 只读方式挂载，不写
    （lake 原生 MVCC 读写可并发；只有 `ADATA_DB_MODE=legacy` 回落单体 `.duckdb` 才有互斥语义，见 AGENTS.md 硬约束 4）

@@ -6,11 +6,9 @@ whenToUse: "当用户说「建股票池/刷新池/查池/池里有哪些票/中�
 
 # A-data 股票池 CLI 驱动手册(pool-cli)
 
-> 代码正本 `apps\strategy_rs\src\pool.rs`(Rust 引擎 12 子命令 + 13 组内嵌测试,2026-10-02 实测)+
-> `apps\strategy\universe.py`(Python 消费端:universe 校验/解析/指纹);
+> 代码正本 `apps\strategy_rs\src\pool.rs`(Rust 引擎 12 子命令 + 13 组内嵌测试,2026-10-02 实测)+ `apps\strategy\universe.py`(Python 消费端:universe 校验/解析/指纹);
 > envelope 与退出码契约 `.agents\docs\CLI接口规范.md`(与数据层同契约)。
-> 本技能渐进披露,按需读 `references\`:**命令手册**(逐命令参数/envelope/失败处置)、
-> **池语义与设计**(区间制/pit/指纹/快照衔接)、**已知问题与陷阱**(动手前命中场景先查)。
+> 本技能渐进披露,按需读 `references\`:**命令手册**(逐命令参数/envelope/失败处置)、**池语义与设计**(区间制/pit/指纹/快照衔接)、**已知问题与陷阱**(动手前命中场景先查)。
 
 ## 0. 铁律(违反必错或必翻车)
 
@@ -20,8 +18,7 @@ whenToUse: "当用户说「建股票池/刷新池/查池/池里有哪些票/中�
    退出码 0 成功 / 1 rejected(池已存在·空规则结果·**写方冲突**)/ 2 bad_args / 3 error;
    先看退出码再看 JSON。**禁止 `| tail` 收尾**(吞退出码,2026-09-24 fmt 门破防同款)。
 2. **锁语义(2026-09-29 lake 化后)**:池库是 DuckLake(`ducklake_pools\`),**MVCC——没有"写时独占",
-   读者(含常驻只读)不再挡住写方,`refresh` 也不再需要避日更写入窗口**。唯一约束是
-   catalog.db 为 SQLite WAL **单写者**:两个**写方**不要并发(如 `refresh` 与另一个 `pool` 写命令、
+   读者(含常驻只读)不再挡住写方,`refresh` 也不再需要避日更写入窗口**。唯一约束是 catalog.db 为 SQLite WAL **单写者**:两个**写方**不要并发(如 `refresh` 与另一个 `pool` 写命令、
    或与池库回填脚本)。纯读子命令(list/show/resolve/log)只读短连接。
    连接已 `harden()`(禁扩展 autoload,icu 联网挂死同款防呆)。
 3. **静态池 pit=0 无时点**(回测全程可用、成分前视偏差知情使用);**pit=1 才时点正确**。
@@ -64,8 +61,7 @@ whenToUse: "当用户说「建股票池/刷新池/查池/池里有哪些票/中�
 
 ```bat
 :: 建规则池(三步:登记+校验 → 物化 → 自检;物化时只要没有别的写方在跑即可)
-:: 脚手架可直接生成模板与命令：python scripts\v2\质检\新池脚手架.py --name mypool --type rule \
-::     --desc "口径说明" --out-dir <任务目录> [--run]        (缺省只出计划,不写库)
+:: 脚手架可直接生成模板与命令：python scripts\v2\质检\新池脚手架.py --name mypool --type rule --desc "口径说明" --out-dir <任务目录> [--run]   (缺省只出计划,不写库)
 strategy.exe pool create mypool --sql-file rule.sql --desc "一句话说明(别留空)" --check
 strategy.exe pool refresh mypool --json          :: 成本≈0.2~0.5ms/行(5,563 段实测 2.3s;2026-09-30 写入路径优化)
 strategy.exe pool resolve mypool --count --strict  :: 0 行即失败(兜住静默空池)
@@ -90,7 +86,11 @@ strategy.exe pool resolve mypool --from 20220101 --to 20260828
 > 2026-10-01 新增 **`b2_lowvol_800`**（B2 专用：中证800真时点 ∩ 上月末60日波动率∈(1.2%,3%)，月度调仓；
 > 规则 SQL 正本 `工作区\B2专用池_20260930\b2_lowvol_800.rule.sql`，池库内亦存 `rule_sql`）。
 
-四条最常踩的：
+六条最常踩的：
+5. 🔴 **中证链「换股吸收合并」公告**（正文只写「自 X 退市日起」、**不含日期**）用 `stock_universe.delist_date` 回填生效日；
+   **回填不出的公告不落库 + 显式告警**（不是静默剔除）；退市日确定后重跑即自愈（细节 → 已知问题与陷阱.md §10）。
+6. **池库卫生三条断言**（`池库体检.py`，已进门禁）：`kind='rule'` ⇒ `pit=true`；池名不得含 `probe`/以 `_` 开头；
+   **池集合必须与 `references\池资产台账.md` 一致** ⇒ 改池后重跑 `池库体检.py --out <台账路径>` 更新台账。
 1. **成员数口径**：人读表 `list`/`show` 的**成员列 = 去重代码数**、`show` 另给「区间 N 条」；
    `--json` 才有 `intervals`（含已退市与调样往复的全历史段数）。单时点在池数必须用
    `resolve --at <日> --count`（all_listed 5,841 段 vs 单时点 5,563）。**早于池 floor 返回空且

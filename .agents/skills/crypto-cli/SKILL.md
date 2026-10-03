@@ -7,8 +7,7 @@ whenToUse: '当用户说「更新加密数据/币圈数据更了吗/查 BTC/查 
 # A-data 加密域 CLI 驱动手册
 
 > 契约正本 `.agents\docs\CLI接口规范.md`（envelope schema=1 / 退出码 0-3）—— 与 A 股**同一套**。
-> 设计正本与实施记录 → `工作区\加密支持_20261002\`；表结构、源协议、口径层与引擎细节 →
-> `references\表结构与引擎口径.md`（**改代码前必读**）。
+> 设计正本与实施记录 → `工作区\加密支持_20261002\`；表结构、源协议、口径层与引擎细节 → `references\表结构与引擎口径.md`（**改代码前必读**）。
 > 日更位置：**`data-cli` 技能的 `references\日更十步.md` 的 ⑥b 步**（独立于 A 股链路，失败不互相阻断）。
 
 ## 0. 铁律（违反必翻车）
@@ -20,12 +19,10 @@ whenToUse: '当用户说「更新加密数据/币圈数据更了吗/查 BTC/查 
 3. **资金费 per-8h 小数**（`0.0001`=0.01%），年化 = rate × 3 × 365。⚠️ **但周期不都是 8h**：
    Binance 会在高波动期把某些合约调成 **4h**（实测 20 只里 3 只是 `[0,4,8,12,16,20]`）。
    **要准确必须用 `--funding` 真实费率表**；`--funding-rate` 假设 8h，对 4h 合约**少收一半**。
-4. **持仓量/多空比/主动买卖量交易所只保留最近 30 天** —— 更早要不到，不是缺口；`--full` 无意义。
-   ⚠️ 且窗口起点不能正好 30 天前（实测 `-30` 被拒 `code=-1130`、`-29` 可以）。
+4. **持仓量/多空比/主动买卖量交易所只保留最近 30 天** —— 更早要不到，不是缺口；`--full` 无意义。⚠️ 且窗口起点不能正好 30 天前（实测 `-30` 被拒 `code=-1130`、`-29` 可以）。
 5. **逗号列表必须加引号**：`--freqs "1m,1d"`。不加引号时 PowerShell 把 `1d` 当数值字面量后缀吃掉
    （实收 `1m,1`）→ 报"未知周期 '1'"。
-6. **写 DuckLake 禁用 `executemany`**：4320 行实测 **157 秒**且可能静默不落库；
-   批量 `INSERT ... SELECT` 只要 **0.04 秒**。落地脚本已用后者 + 写后读回核对。
+6. **写 DuckLake 禁用 `executemany`**：4320 行实测 **157 秒**且可能静默不落库；批量 `INSERT ... SELECT` 只要 **0.04 秒**。落地脚本已用后者 + 写后读回核对。
 7. **退出码是成败判据**：0/1/2/3；**禁止 `| tail` 收尾**（吞退出码）。
 
 ## 1. 机器接口（与 A 股同源）
@@ -75,8 +72,7 @@ $MD crypto query --symbol ETHUSDT --freq 1d --out eth.csv
 
 ## 4. 加密回测
 
-**策略层直跑**（推荐）：`CONFIG.bars="crypto:1h"` + `universe=["crypto:BTCUSDT,ETHUSDT"]`，`freq` 配 `60min`
-（语义差异与 fail-closed 边界 → `references\表结构与引擎口径.md` §8）。手搓 decisions 用引擎原生命令：
+**策略层直跑**（推荐）：`CONFIG.bars="crypto:1h"` + `universe=["crypto:BTCUSDT,ETHUSDT"]`，`freq` 配 `60min`（语义差异与 fail-closed 边界 → `references\表结构与引擎口径.md` §8）。手搓 decisions 用引擎原生命令：
 `$ST backtest --market crypto --bars bars.parquet --decisions dec.parquet --leverage 10`
 
 **资金费三选一**（`--funding` 优先；语义边界与实测 → `references\表结构与引擎口径.md` §7）：
@@ -100,6 +96,10 @@ $ST backtest --market crypto ... --no-funding             # ③ 关闭（只测�
 
 ⚠️ **与 A 股的 `sell`（减多头）语义不同** —— 拿到加密决策文件时别看错。
 
+🔴 **`reduce_only` 决策契约（2026-10-03 review C-2）**：manage 的 `ctx.close()`（含 `target()` 平旧步）发出的决策带 `reduce_only=true`，
+引擎对这类决策**只允许平掉反向持仓**，空仓/已持同向**一律拒单**（进 rejects，可见）—— 两遍管线 manage 读**冻结参考态**、
+与终跑实时态可能分叉，而加密是目标方向协议 ⇒ 无此位时陈旧的平仓单会变成**反向开仓**（实测真实 run 125 笔成交全是 buy）。详见 `references\表结构与引擎口径.md` §8。
+
 - bars 列契约与 A 股一致（`ts_code,time,open,high,low,close,vol,amount`）；加密无复权，不需要 `raw_*`
 - **装配默认排除"未走完的 UTC 当日"**（`pl["allow_partial_day"]=True` 可关）；`frac=1.0` 满仓**恒被拒**（用 0.99）
 - **manage 的日结决策戳当日末刻（23:59:59）** —— 加密 7×24 无收盘时刻，照抄 A 股的 15:00 会让 1h 网格上的
@@ -116,5 +116,5 @@ $MD lake-maintain --key crypto                        # 过期快照 + 无引用
 $MD backup anchor                                     # 数据层锚点（含 crypto=快照数/最新）
 ```
 
-- `加密质检.py` 已挂 `质检\门禁.py`（第 8 个域）；`--json` → `{verdict, notes, checks, failed}`，**FAIL → rc=1**
+- `加密质检.py` 已挂 `质检\门禁.py`（2026-10-02 加入；现门禁共 **12 域**）；`--json` → `{verdict, notes, checks, failed}`，**FAIL → rc=1**
 - 备份：`ducklake_crypto` 随 light 档自动纳入（`backup anchor` 可见水位）

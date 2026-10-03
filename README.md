@@ -82,8 +82,12 @@ con.execute("SELECT * FROM kline WHERE symbol='BTCUSDT' AND freq='1m' ORDER BY t
 ```
 
 - ⚠️ 三条硬边界：时间 **UTC naive**（日频 = UTC 日，与 A 股交易日**正交**）·
-  资金费 **per-8h 小数**，年化 = `rate × 3 × 365` · 持仓量/多空比/主动买卖量**交易所只留最近 30 天**
-- 回测：`strategy.exe backtest --market crypto ...`（年化 365、支持做空与杠杆、逐 8h 资金费、逐 bar 强平）；
+  资金费 **per-8h 小数**；年化 = `rate × 3 × 365` 是**「per-8h 费率」的年化换算**（⚠️ **结算周期不都是 8h** ——
+  Binance 会在高波动期把某些合约调成 **4h**，实测 20 只里 3 只是 `[0,4,8,12,16,20]`、一天 6 次 ⇒ **要准确必须用
+  `--funding` 真实费率表**；`--funding-rate` 固定费率路径假设 8h，对 4h 合约**少收一半**） ·
+  持仓量/多空比/主动买卖量**交易所只留最近 30 天**
+- 回测：`strategy.exe backtest --market crypto ...`（年化 365、支持做空与杠杆、按费率表**实际时刻**结资金费
+  （真实表 4h/8h 都有；固定路径按 00/08/16 槽位）、逐 bar 强平）；
   **资金费三选一**：`--funding <parquet>`（真实费率表，`crypto query --dataset funding` 导出）/
   `--funding-rate 0.0001`（固定）/ `--no-funding`；`crypto.funding_mode` 标出用的是哪种口径
 
@@ -131,7 +135,7 @@ F:\A-data\scripts\md_tools\target\release\md_tools.exe lake-maintain      # ⑨b
 %PY% F:\A-data\scripts\v2\质检\加密质检.py                # ⑩a2 加密域质检（离线 C1~C7，秒级；--online 加抽样对拍）
 %PY% F:\A-data\scripts\v2\质检\健康检查.py                # ⑩b 健康检查（3 秒）
 %PY% F:\A-data\scripts\v2\质检\财务质检.py                # ⑩c 财务链路巡检
-%PY% F:\A-data\scripts\v2\质检\门禁.py --fast             # ⑩d 全项目门禁（8 个域：数据层/池库/加密/技能/健康/策略层/Rust 三环）
+%PY% F:\A-data\scripts\v2\质检\门禁.py --fast             # ⑩d 全项目门禁（12 个域：数据层 T1~T10 / 池库体检 / 加密域质检 / 技能体检 / 健康检查 / 财务质检（PIT 事件表）/ 落地脚本回归 / 策略层测试 / Rust test / Rust clippy / Rust fmt / 制品新鲜度）
 ```
 
 - 质检：`run_all.py`（T1~T10，~3 分钟，T8 缺口归因 + T9 口径回归 + T10 统计异常写质量台账）→ 结果写 `_state\质检\`；`健康检查.py`（3 秒）→ `_state\v2_health.json`；`财务质检.py` → `_state\财务\质检.json`
