@@ -200,6 +200,36 @@ def main() -> int:
     ok("🔴 加密缺省成交口径 = next_open（前视修复点的回归）",
        bool(seen_fm) and seen_fm[0] == "next_open", seen_fm)
 
+    # 🔴 `crypto-funding-rate-zero-dropped`（2026-10-03 review）：显式 `funding_rate=0.0`
+    # 必须**真传给引擎**。修前 `pl.get("funding_rate") or strat.config.get(...)` 把 0.0
+    # 当假值吞掉 ⇒ 连 `--funding-rate` 都不传 ⇒ 引擎落回缺省 `0.0001/8h`（≈10.95%/年），
+    # 且**无任何提示**（想跑"零资金费敏感性"的人拿到的是有资金费的结论）。
+    # 对照：不传时也不得凭空注入该旗标（缺省由引擎决定，管线不替它做主）。
+    seen_fr: list[list[str]] = []
+
+    def _spy_fr(exe, b, d, fm, dm, extra=None):
+        seen_fr.append(list(extra or []))
+        raise BadArgs("__STOP__")     # 同样拦在真正调用之前
+
+    _pl._run_exe = _spy_fr
+    try:
+        try:
+            _pl.run_backtest_pipeline({
+                "strategy": r"F:\A-data\apps\strategy\examples\crypto_momentum.py",
+                "bars": "crypto:1h", "out_dir": str(TMP / "route_fr"),
+                "report_root": None, "period": ("20260101", "20261002"),
+                "funding_rate": 0.0,
+            })
+        except BadArgs:
+            pass
+    finally:
+        _pl._run_exe = real_run
+    _ex = seen_fr[0] if seen_fr else []
+    _fr = [_ex[i + 1] for i, x in enumerate(_ex) if x == "--funding-rate"]
+    ok("🔴 显式 funding_rate=0.0 真传给引擎（不被当假值吞掉）", _fr == ["0.0"], f"extra={_ex}")
+    ok("对照：不传 funding_rate 时不注入该旗标（缺省交给引擎）",
+       "--funding-rate" not in (seen[0] if seen else []), seen[:1])
+
     print("== 8. 两域混跑守卫 ==")
     import tempfile
     bad_strat = Path(tempfile.gettempdir()) / "_crypto_mixed.py"

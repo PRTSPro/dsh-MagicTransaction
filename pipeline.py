@@ -359,7 +359,16 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
             crypto_extra += ["--leverage", str(float(_lev))]
         # 资金费三选一（真实费率表 > 固定费率 > 关闭）；优先级与引擎侧一致
         _fund = pl.get("funding") or strat.config.get("funding")
-        _frate = pl.get("funding_rate") or strat.config.get("funding_rate")
+        # 🔴 显式 `funding_rate=0.0` 必须生效（2026-10-03 review
+        # `crypto-funding-rate-zero-dropped`）：原先写 `pl.get("funding_rate") or
+        # strat.config.get("funding_rate")` —— `0.0` 是**假值**，被吞掉后回退 CONFIG
+        # （示例策略没声明）⇒ 连 `--funding-rate` 都不传 ⇒ 引擎落回缺省
+        # `0.0001/8h`（≈ **10.95%/年**）且**无任何提示**：想跑"零资金费敏感性"的人
+        # 会拿到与 `--no-funding` 近似却不同的结论（引擎仍按 8h 记 0 费率结算）。
+        # 上面 `leverage` 与本行下面 `no_funding` 本就是 `is not None` 语义，这里对齐；
+        # 优先级不变：pl 显式给了（含 0.0）就不再看 CONFIG（负值由引擎侧非负校验兜底）。
+        _frate = (pl["funding_rate"] if pl.get("funding_rate") is not None
+                  else strat.config.get("funding_rate"))
         if _fund:
             crypto_extra += ["--funding", str(_fund)]
         elif _frate is not None:
