@@ -223,10 +223,27 @@ def main():
     #   stock_universe.has_data 这 345 码仍 345/345。
     # 本判据补这一课：① 相邻入库日的标的数**骤降**；② 某板块**整板消失**；
     # ③ 板块覆盖 vs `stock_universe.has_data`（按板块缺失率，个股停牌是噪声故不逐只判）。
-    # 已知项登记（例外白名单，逗号分隔市场后缀）：ADATA_QC_BOARD_GAP_EXEMPT=BJ
-    #   —— 与「对拍规范」的例外登记同精神：显式登记才能静音，不许默默忽略。
-    exempt = {x.strip().upper() for x in
-              os.environ.get("ADATA_QC_BOARD_GAP_EXEMPT", "").split(",") if x.strip()}
+    # 已知项登记（例外白名单）：**落盘文件**优先，env 可临时覆盖
+    #   文件：`F:\A-data\_state\质检\板块豁免.txt`（每行一个市场后缀，`#` 注释与理由）
+    #   env ：ADATA_QC_BOARD_GAP_EXEMPT=BJ（逗号分隔，覆盖/追加都行）
+    #   —— 与「对拍规范」的例外登记同精神：**显式登记才能静音，不许默默忽略**；
+    #      之所以要落盘：env 只在当次进程有效，靠它静音等于"每次都忘了设"⇒ 门禁长期红
+    #      ⇒ 训练人忽略告警（与 status「落后按更新节奏判」同一条教训）。
+    #   2026-10-03：`BJ` 已按用户决策登记（北交所暂不使用；断更根因在数据源通道）。
+    exempt = set()
+    _ex_file = os.path.join(os.environ.get("ADATA_STATE_DIR") or r"F:\A-data\_state",
+                            "质检", "板块豁免.txt")
+    try:
+        if os.path.exists(_ex_file):
+            with open(_ex_file, encoding="utf-8") as _f:
+                for _ln in _f:
+                    _ln = _ln.split("#", 1)[0].strip()
+                    if _ln:
+                        exempt.add(_ln.upper())
+    except Exception as _e:                                          # noqa: BLE001
+        out(f"  WARN: 板块豁免文件不可读（{_ex_file}: {_e}），按未登记处理")
+    exempt |= {x.strip().upper() for x in
+               os.environ.get("ADATA_QC_BOARD_GAP_EXEMPT", "").split(",") if x.strip()}
     days = [r[0] for r in con.execute(
         "SELECT DISTINCT trade_date FROM biz.import_log WHERE freq='1min' "
         "ORDER BY trade_date DESC LIMIT 2").fetchall()]
@@ -253,7 +270,7 @@ def main():
             if s0[mkt] > 0 and s1[mkt] == 0:
                 msg = f"板块 .{mkt} 整板消失: {d0} {s0[mkt]} 只 → {d1} 0 只"
                 if mkt in exempt:
-                    out(f"    [豁免] {msg}（ADATA_QC_BOARD_GAP_EXEMPT）")
+                    out(f"    [豁免] {msg}（已登记：{_ex_file}）")
                 else:
                     fails.append(msg + "（新断更？查数据源；已知项请登记例外）")
         if "stock_universe" in tabs:
@@ -275,7 +292,7 @@ def main():
                     if mkt in exempt:
                         out(f"    [豁免] {msg}")
                     else:
-                        fails.append(msg + "；已知项请用 ADATA_QC_BOARD_GAP_EXEMPT 登记")
+                        fails.append(msg + f"；已知项请写入 {_ex_file} 登记（或临时用 ADATA_QC_BOARD_GAP_EXEMPT）")
     con.close()
 
     for f in fails:                     # 独立跑时要能直接看到原因（可读性硬性约定 3）
