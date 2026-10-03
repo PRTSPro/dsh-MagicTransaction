@@ -86,7 +86,14 @@ pub fn metrics_with_days(equity: &[f64], initial: f64, annual_days: f64) -> Metr
     let n = equity.len() - 1;
     let mut rets = Vec::with_capacity(n);
     for w in equity.windows(2) {
-        if w[0] != 0.0 {
+        // 🔴 **只认正分母**（2026-10-02 交付评估 F-02）：原先只挡 `w[0] == 0.0`，
+        // 而加密域允许权益**穿零**（无杠杆上界的空头/跳空/持续资金费支出）。
+        // 负分母会让"权益改善"被记成亏损：实测 1× 空头 100→250→100，
+        // 权益 `1e6 → −425,000 → 1e6`，第二天**实际改善 +142.5 万**却记为
+        // **−335.29%**，于是 `total_return` 报 0.0、`annualized` 报 −581、
+        // `max_drawdown` 报 1.425（>100%）—— 全是垃圾数却照常输出。
+        // A 股权益恒正（无杠杆/无做空）⇒ 本改动对 A 股**逐位不变**。
+        if w[0] > 0.0 {
             rets.push(w[1] / w[0] - 1.0);
         }
     }
@@ -106,9 +113,43 @@ pub fn metrics_with_days(equity: &[f64], initial: f64, annual_days: f64) -> Metr
     m
 }
 
+/// 权益序列是否**曾经穿零**（≤0）—— 加密域用它标记"绩效不可比"。
+///
+/// 与 [`metrics_with_days`] 的"只认正分母"配对（2026-10-02 交付评估 F-02）：
+/// 穿零在加密模型里是允许的（资金费/跳空/空头亏损无上界），但**必须被看见** ——
+/// 否则报告里的年化/夏普会被当成有效数字读（实测穿零后它们全是垃圾数）。
+pub fn ever_nonpositive(equity: &[f64]) -> bool {
+    equity.iter().any(|v| *v <= 0.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nonpositive_equity_is_detected() {
+        // F-02 的守门判据：加密域用它把"已穿零"标出来（A 股恒 false）
+        assert!(ever_nonpositive(&[100.0, -1.0, 50.0]));
+        assert!(ever_nonpositive(&[100.0, 0.0]));
+        assert!(!ever_nonpositive(&[100.0, 1e-9, 50.0]));
+    }
+
+    #[test]
+    fn bankrupt_path_does_not_flip_daily_returns() {
+        // F-02 回归：穿零后再改善，不得被记成亏损（原先分母为负 → 反号）
+        let eq = [1_000_000.0, -425_000.0, 1_000_000.0, 1_000_000.0];
+        let m = metrics_with_days(&eq, 1_000_000.0, 365.0);
+        // 只保留**正分母**的两段：−142.5% 与 0%；(−425k → 1e6) 那段被跳过。
+        // 反号版（旧行为）会把中间那段算成 −335%，mean 变成 −159.3% ⇒ 年化 −581。
+        assert_eq!(m.obs, 2, "穿零区间的收益点必须跳过：{:?}", m);
+        let expect = (-1.425 + 0.0) / 2.0 * 365.0;
+        assert!(
+            (m.annualized - expect).abs() < 1e-9,
+            "年化只应由正分母段构成（期望 {expect}），实际 {}",
+            m.annualized
+        );
+        assert!(m.sharpe.is_finite(), "夏普不得为 NaN/Inf：{}", m.sharpe);
+    }
 
     #[test]
     fn metrics_delegates_to_244_days_unchanged() {

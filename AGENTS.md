@@ -170,6 +170,54 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4311 交易日，202
 > （TAOUSDT 5.48% → 实测 **11.21%**）。已改为从 `funding` 表算 `funding_per_day`。
 > ⚠️ **资金费可把现金扣成负数且不触发强平**（模型允许透支，与参考实现同）——
 > 高费率 + 满仓时 `cash_final` 会等于 `-funding_paid`；已在对拍测试里显式提示，未改行为。
+>
+> **交付评估与修复（2026-10-02 第二轮，4 路只读子代理 + 实测复核）**：
+> 报告 `工作区\加密交付评估_20261002\交付评估_加密域_20261002.md`（5 条阻断项 + 20 余条缺陷）。
+> **本轮已修（全部配可证伪用例）**：
+> 🔴 **B1 当日数据被账本冻结**：`logged_days` 加**读取侧终态守门**（只认 `trade_date < 今天UTC`
+> 的 `ok`）—— `_status_for` 只管写入，纠正不了修复前已写成 `ok` 的当日行（实测 10-02 的
+> 1h×528/1m×20/1d×527/funding×20 全是 02:25~08:20 写的 ok ⇒ 当日 1h 只 8/24、1m 396/1440、
+> 1d 中位 23.3% 日量、资金费 1/3，且 3 天窗口滚出后**永不重取**）。读取侧过滤让当日自动重回
+> `todo`，**无需数据迁移**；已实跑补齐（缺省 10 只 + funding 覆盖的 20 只，1h 24/24 根）。
+> 🔴 **B3 1h 不在日更缺省周期**：`DEFAULT_FREQS = ("1m","1h","1d")`（实测 1h 的 385,968 条账本行
+> **全部写于建库日**，此后日更从不碰 ⇒ 官方推荐的 `crypto:1h` 静默停更）；`crypto status` 与
+> `md_tools status` 第 8 节改 **kline 逐 freq 报**（1m/1h/1d 各一行），质检 C7 加逐 freq 判据。
+> 🔴 **B2 `--funding` 无区间覆盖判据**：入口对每个决策标的断言 `表首条 − 首根bar ≤ 24h` 且
+> `末根bar − 表末条 ≤ 24h`，否则 `rejected`（实测 BTC 1d 2019~2026 + 表 2024-10 起 = **71.7%
+> 区间 0 费**、年化稀释 **3.53×**，而 `funding_mode` 仍报 `real`）。头尾各容忍 24h 是刻意的：
+> 资金费每 4/8h 才结一次，"首根 bar → 表首条"天然有间隔，严格判会误拒。
+> 🔴 **B4/B5 日结事件双重失效**：`held_at` 支持**纯日期**键（事件轴 = positions 时刻 ∪
+> `equity.date`，原先只按带时刻匹配 ⇒ 日结事件 `ctx.held==[]` ⇒ `close_all()` **静默 no-op**）；
+> 日结决策偏移按域分：A 股 `15:00`（逐位不变）/ **加密 `23:59:59`**（7×24 无收盘时刻，
+> 照抄 15:00 会让 1h 网格上的日结决策在 **D 16:00** 成交，而依据的 `equity[D]` 是当日末根收盘
+> ⇒ **前视 ≤8h**）。`merge` 与拒单键三处**同源**（`day_offset_s`）。
+> 🟠 **D2 装配不过滤未走完的当日**：`materialize_bars_crypto` 默认 `ts < 当日00:00(UTC)`
+> （显式 `allow_partial_day=True` 可关），meta 记 `partial_tail_excluded`。
+> 🟠 **F-02 权益穿零无守门**：`perf::metrics_with_days` 只认**正分母**（原先负分母让"权益改善"
+> 记成亏损：实测 1e6→−425k→1e6 时第二天实际 +142.5 万却记 **−335%**、`total_return` 报 0.0、
+> `annualized` 报 −581）；新增 `perf::ever_nonpositive` + `crypto.bankrupt` 字段。
+> 🟠 **F-03 价格守门**：`close()`/`liquidate()` 补正价校验（CE-12 只补了 `open()`）、
+> `liquidation_mark` 过滤条件含"正数"；**F-05** 强平流水 `price` 改记**实际成交价**（原记裸极值，
+> 判定价另存 `mark_price`）。
+> 🟠 **F-06/F-07 资金费跨度接线**：删掉引擎按槽位的早退（`span≥8h` 分支本就不看 hour，
+> 早退会让 06:00 对齐的日线**一次都不收**）；`infer_bar_span_hours` 改**逐标的众数**（原取全库
+> 最小间隔，一根离网格 bar 就塌成 1h ⇒ 每天只结 1 次）。
+> 🟠 **可观测性**：`trades.decision_time` 回填（原恒空串，反手两笔成交无法回溯）；
+> pipeline **透传 `rejects` 明细**（原只有计数，实测 103 笔"资金不足"看不到原因）；
+> `stats.decisions_real`（真决策数，原 `trades+rejects` 把强平流水算成决策：20× run 报 2150 vs 真 2095）；
+> 成本开关（`--taker/maker-rate/--slippage`）**非负校验**（负值会反向加钱）；
+> `--no-xdxr` 补进加密 fail-closed 旗标清单（原静默忽略）。
+> 🟠 **门禁 GBK 崩溃**：`门禁.py` 与 `tests\run_all.py` 强制 stdout/stderr UTF-8 + subprocess
+> 注入 `PYTHONIOENCODING=utf-8`（原先在管道/重定向下 `UnicodeEncodeError` ⇒ `--json` 打不出来、
+> 策略层域**假红**）；加密质检 **C3 补"整天缺失"判据**（原只遍历已存在的组，挖掉一整天仍 PASS）、
+> **C4 日均只看完整日**（当日未走完会误报：实测 LTCUSDT 2.67≠3）、C7 逐 freq。
+> ⚪ **对拍矩阵扩展**：`test_crypto_xcheck.py` 补"平仓往返"三条独立不变量（平仓后 equity==cash /
+> Δcash==Σpnl / 成交价==该 bar 收盘）—— 原先只跑"单条 buy 从不卖"，**平仓与已实现盈亏零覆盖**。
+> ⚠️ **仍登记未修**（LOW，见报告 §2.3）：`frac=1.0` 满仓恒被拒（引擎按未滑点价算 size、
+> 账本按滑点价收保证金 —— 实测需 1,000,000.03/可用 1,000,000.00；改它会变动全部既有 run 的
+> size 口径，故留作显式已知项）；平仓一律 maker 费率（可用 `--maker-rate 0.0005` 对齐）；
+> 强平惩罚费恒 0 且无 CLI 入口；账本轨档位表生产零消费者。
+>
 > **回测冻结 K 线库 `ducklake_bt\` 已于 2026-09-29 退役删除**（2026-09-27 新增 → 2026-09-29 迁 lake
 > 完成并逐表对拍 PASS：8 表 / `day_qfq` 1,467 万行 · `min5_qfq` 5.35 亿行、2016~2026 **前复权**
 > 5/15/30/60min + 日线 2009 起、锚定 2026-09-24，**曾 22.16 GB**；与旧 `backtest_kline.duckdb` 一并
@@ -334,8 +382,9 @@ review #56 的数，原写"16 个脚本"曾把 `lakedb.py` 里的**定义**也�
    `ducklake_bt` 冻结库退役删除、`bars="kline"` fail fast；新增收益率路径 oracle
    `apps\strategy\returns_oracle.py`（因子研究快路径 + 撮合引擎的独立验收基准；**2026-09-30 起有 CLI**：`python -m strategy returns --bars F --weights F`（**须在 `F:\A-data\apps` 下运行**，否则 `No module named strategy`），此前只能 import）；
    策略层测试总入口 **`apps\strategy\tests\run_all.py`**（2026-10-01 review #4 新增：core/manage/universe/loop/reports 5 套件 + **2026-10-02 增 `crypto` / `crypto_xcheck` /
-   `crypto_manage` → 共 8 套件**，逐套件实测：core 26 / manage 38 / universe 52 / loop 15 /
-   reports 23 / crypto 49 / crypto_xcheck 13 / crypto_manage 42 = **258 例**，退出码可作门禁；
+   `crypto_manage` → 共 8 套件**，逐套件实测（2026-10-02 交付评估修复后）：core 26 / manage 38 /
+   universe 52 / loop 15 / reports 23 / crypto 49 / **crypto_xcheck 18**（本轮补"平仓往返"3 条不变量）/
+   **crypto_manage 43** = **264 例**，退出码可作门禁；
    `crypto_manage` 含**端到端真跑一次加密两遍管线**（~60s，是套件里最慢的一个））；
    改造记录与三种口径对拍 `工作区\回测复权口径_20260929\实施记录_复权口径改造.md`。
    财务 PIT 口径下推为**口径正本** `apps\strategy\fin_sql\fin_point_views.sql`（事件溯源，

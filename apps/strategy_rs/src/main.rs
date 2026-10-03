@@ -378,7 +378,14 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
                 a.xdxr_explicit = true;
                 a.xdxr = take(&mut i, "--xdxr")?;
             }
-            "--no-xdxr" => a.xdxr = String::new(),
+            "--no-xdxr" => {
+                // 🔴 **必须置 `xdxr_explicit`**（2026-10-02 交付评估 F8）：加密路径的
+                // fail-closed 白名单只查这个标记（见下方 `(a.xdxr_explicit, "--xdxr")`），
+                // 原先 `--no-xdxr` 不置 ⇒ `--market crypto ... --no-xdxr` **rc=0 静默忽略**
+                // —— 正是 rust-strategy-02「两域旗标互串」漏掉的第 5 个 A 股旗标。
+                a.xdxr_explicit = true;
+                a.xdxr = String::new();
+            }
             "--market" => {
                 let v = take(&mut i, "--market")?;
                 a.market = Market::parse(&v)?;
@@ -409,26 +416,39 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
                 a.funding = take(&mut i, "--funding")?;
             }
             // 加密成本覆盖（对拍/敏感性分析用；不传 = 用缺省费率）
+            //
+            // 🔴 **一律非负校验**（2026-10-02 交付评估 F10）：负费率会让
+            // `crypto::commission` 返回负数 ⇒ 开仓 `cash -= (margin + fee)`
+            // **反向加钱**（凭空增现金、rc=0、无提示）；负滑点则反向改善成交价。
             "--taker-rate" => {
                 let v = take(&mut i, "--taker-rate")?;
-                a.taker_rate = Some(
-                    v.parse()
-                        .map_err(|_| format!("bad_args: --taker-rate 须为数值，得到 {v:?}"))?,
-                );
+                let r: f64 = v
+                    .parse()
+                    .map_err(|_| format!("bad_args: --taker-rate 须为数值，得到 {v:?}"))?;
+                if !(r.is_finite() && r >= 0.0) {
+                    return Err(format!("bad_args: --taker-rate 须为非负的有限数，得到 {r}"));
+                }
+                a.taker_rate = Some(r);
             }
             "--maker-rate" => {
                 let v = take(&mut i, "--maker-rate")?;
-                a.maker_rate = Some(
-                    v.parse()
-                        .map_err(|_| format!("bad_args: --maker-rate 须为数值，得到 {v:?}"))?,
-                );
+                let r: f64 = v
+                    .parse()
+                    .map_err(|_| format!("bad_args: --maker-rate 须为数值，得到 {v:?}"))?;
+                if !(r.is_finite() && r >= 0.0) {
+                    return Err(format!("bad_args: --maker-rate 须为非负的有限数，得到 {r}"));
+                }
+                a.maker_rate = Some(r);
             }
             "--slippage" => {
                 let v = take(&mut i, "--slippage")?;
-                a.slippage = Some(
-                    v.parse()
-                        .map_err(|_| format!("bad_args: --slippage 须为数值，得到 {v:?}"))?,
-                );
+                let r: f64 = v
+                    .parse()
+                    .map_err(|_| format!("bad_args: --slippage 须为数值，得到 {v:?}"))?;
+                if !(r.is_finite() && r >= 0.0) {
+                    return Err(format!("bad_args: --slippage 须为非负的有限数，得到 {r}"));
+                }
+                a.slippage = Some(r);
             }
             "--no-liquidation" => a.no_liquidation = true,
             "--json" => a.json = true,
@@ -777,6 +797,12 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
         },
         "stats": {
             "decisions": (s.trades.len() + s.rejects.len()) as u64,
+            // 🔴 **真决策数**（2026-10-02 交付评估 F6）：强平流水不对应任何决策，
+            // 且一条决策在 ③c 成交后复查强平时会产生 **2 笔成交** ⇒ 上面那个
+            // `trades + rejects` 口径在强平过的 run 里**必然虚高**
+            // （实测 20× run 报 2150，真决策 2095，差 55 = 强平次数）。
+            // 新消费方请用这个字段；旧字段保留兼容。
+            "decisions_real": s.decisions_total as u64,
             "trades": s.trades.len() as u64,
             "rejects": s.rejects.len() as u64,
             "closes": closes as u64, "wins": wins as u64, "losses": losses as u64,
@@ -800,6 +826,11 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             // 那是**曾经开过仓**，不是**现在持有**。已平掉/被强平的标的会被算进去，
             // 面板上的"持仓数"虚高，而注释还自称"只报末态仍有仓"（注释与实现相反）。
             "open_positions": s.open_positions as u64,
+            // 🔴 权益是否**曾经穿零**（2026-10-02 交付评估 F-02）：穿零后
+            // annualized / sharpe / max_drawdown 都**不可比**（`metrics_with_days`
+            // 已跳过非正分母的收益点，不再反号），这个标记让消费侧显式识别，
+            // 而不是把垃圾数当有效值读。
+            "bankrupt": sim_core::perf::ever_nonpositive(&eq_vals),
         },
         // 状态三件套回显（与 A 股同形；未开 --emit-state 时为 null）
         "state": match &s.state {

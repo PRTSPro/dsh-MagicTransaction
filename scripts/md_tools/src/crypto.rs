@@ -550,8 +550,53 @@ fn cmd_status(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     //    故所有表共用同一个 cadence（缺省 26h = 每日一次 + 2h 余量）。
     //    想按"每小时跑"判，用 `--cadence-hours 2` 显式说明节奏即可。
     let lim = cadence_h;
-    let specs: [(&str, &str, &str, f64); 5] = [
-        ("kline", "ts", "K 线", lim),
+    // 🔴 **kline 逐 freq 报**（2026-10-02 交付评估 B3）：原先只有一行、取**全 freq** 的
+    // `max(ts)` —— 1h 停更（实测停在建库日、700+ 天）时 1d 的当日 bar 仍在推进，
+    // 这一节照报 ok，而 `bars="crypto:1h"` 正是技能推荐的回测粒度。
+    // 日更缺省周期也已补上 1h（`DEFAULT_FREQS = ("1m","1h","1d")`）。
+    if !has_table(&conn, "kline") {
+        sections.push(
+            json!({"name": "kline:1m", "cn": "K 线 1m", "status": "missing",
+                             "rows": 0, "latest": null, "note": "表不存在"}),
+        );
+        stale += 1;
+    } else {
+        for (f, cn) in [("1m", "K 线 1m"), ("1h", "K 线 1h"), ("1d", "K 线 1d")] {
+            let n = q_f64(
+                &conn,
+                &format!("SELECT count(*) FROM kline WHERE freq='{f}'"),
+                &[],
+            )
+            .unwrap_or(0.0) as i64;
+            let latest = q_str(
+                &conn,
+                &format!("SELECT CAST(max(ts) AS VARCHAR) FROM kline WHERE freq='{f}'"),
+                &[],
+            );
+            let lag_h: Option<f64> = q_f64(
+                &conn,
+                &format!(
+                    "SELECT date_diff('minute', max(ts), CAST(now() AS TIMESTAMP)) / 60.0 \
+                     FROM kline WHERE freq='{f}'"
+                ),
+                &[],
+            );
+            let st = match (n, lag_h) {
+                (0, _) => "empty",
+                (_, Some(h)) if h > lim => "stale",
+                _ => "ok",
+            };
+            if st != "ok" {
+                stale += 1;
+            }
+            sections.push(json!({
+                "name": format!("kline:{f}"), "cn": cn, "status": st, "rows": n,
+                "latest": latest, "lag_hours": lag_h,
+                "threshold_hours": lim, "note": "",
+            }));
+        }
+    }
+    let specs: [(&str, &str, &str, f64); 4] = [
         // funding 每 8h 结算一次，但只要日更在跑，它就跟 kline 一起被刷新 —— 不必单给宽限。
         // （若哪天改成"只在结算后拉 funding"，这里的阈值要跟着改成 cadence + 8）
         ("funding", "funding_time", "资金费", lim),

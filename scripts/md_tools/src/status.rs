@@ -603,8 +603,7 @@ fn sec_crypto() -> Section {
         }
     };
     let _ = conn.execute("USE crypto", []);
-    let tables: [(&str, &str); 5] = [
-        ("kline", "ts"),
+    let tables: [(&str, &str); 4] = [
         ("funding", "funding_time"),
         ("open_interest", "ts"),
         ("long_short", "ts"),
@@ -614,6 +613,34 @@ fn sec_crypto() -> Section {
     let mut latest_all: Option<String> = None;
     let mut worst_lag = 0.0f64;
     let mut total = 0i64;
+    // 🔴 **kline 逐 freq 报**（2026-10-02 交付评估 B3）：原先只报一行、取**全 freq** 的
+    // `max(ts)` ⇒ 1h 停更（实测停在建库日、700+ 天）时 1d 的当日 bar 仍在推进，
+    // 这一节照报 ok —— 而 `bars="crypto:1h"` 正是技能推荐的默认回测粒度。
+    // 基准取 **1m**（日更主力，最能代表"日更跑没跑"）。
+    for f in ["1m", "1h", "1d"] {
+        let n: i64 = conn
+            .query_row(
+                &format!("SELECT count(*) FROM kline WHERE freq='{f}'"),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let latest: Option<String> = conn
+            .query_row(
+                &format!("SELECT CAST(max(ts) AS VARCHAR) FROM kline WHERE freq='{f}'"),
+                [],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten();
+        total += n;
+        det.insert(format!("kline:{f}"), json!({"rows": n, "latest": latest}));
+        if f == "1m"
+            && let Some(l) = &latest
+        {
+            latest_all = Some(l.clone());
+        }
+    }
     for (tab, tcol) in tables {
         let n: i64 = conn
             .query_row(&format!("SELECT count(*) FROM {tab}"), [], |r| r.get(0))
@@ -630,17 +657,26 @@ fn sec_crypto() -> Section {
         // （基准=链条起点，不用"今天"；非交易时段用 now 会误报）
         total += n;
         det.insert(tab.to_string(), json!({"rows": n, "latest": latest}));
-        if tab == "kline"
-            && let Some(l) = &latest
-        {
-            latest_all = Some(l.clone());
-        }
     }
     if let Some(base) = &latest_all {
-        for (tab, tcol) in tables {
-            if tab == "kline" {
-                continue;
+        // kline 各 freq 相对 1m 的滞后（B3）：1h/1d 停更时这一条会把它顶出来
+        for f in ["1h", "1d"] {
+            let lag: Option<f64> = conn
+                .query_row(
+                    &format!(
+                        "SELECT date_diff('minute', max(ts), CAST(? AS TIMESTAMP)) / 60.0 \
+                         FROM kline WHERE freq='{f}'"
+                    ),
+                    [base],
+                    |r| r.get(0),
+                )
+                .ok()
+                .flatten();
+            if let Some(h) = lag {
+                worst_lag = worst_lag.max(h);
             }
+        }
+        for (tab, tcol) in tables {
             let lag: Option<f64> = conn
                 .query_row(
                     &format!(

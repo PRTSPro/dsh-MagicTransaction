@@ -22,6 +22,18 @@ import sys
 import time
 from pathlib import Path
 
+# 🔴 **stdout/stderr 强制 UTF-8**（2026-10-02 交付评估）：
+# 本脚本打印 `✓`/`✗`，而 Windows 管道/重定向下 Python 的默认 stdout 编码是 **GBK**
+# ⇒ `UnicodeEncodeError: 'gbk' codec can't encode character '\u2713'`、rc=1、
+# **`--json` 的 envelope 一个字都打不出来**（实测落盘 0 字节 + traceback）。
+# 后果是 Agent/CI 用管道采集门禁结果时**拿到崩溃而不是结果** —— 假红比漏报更伤
+# （会训练人忽略告警）。子进程的编码由下方 subprocess 的 env 一并钉住。
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+    except Exception:  # noqa: BLE001 —— 老 Python / 非文本流：忽略即可
+        pass
+
 PY = r"F:\A-data\.venv\Scripts\python.exe"
 ROOT = Path(r"F:\A-data")
 
@@ -82,7 +94,11 @@ def main() -> int:
     for name, argv, cwd, why in picked:
         t0 = time.time()
         r = subprocess.run([PY] + argv, capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", cwd=cwd)
+                           encoding="utf-8", errors="replace", cwd=cwd,
+                           # 子进程也钉 UTF-8（2026-10-02 交付评估）：`tests/run_all.py`
+                           # 汇总行同样打印 `✓`，默认 GBK 下会崩 ⇒ 本域**假红**
+                           # （实测门禁同款调用 rc=1 + UnicodeEncodeError，而套件本身全绿）。
+                           env={**os.environ, "PYTHONIOENCODING": "utf-8"})
         el = time.time() - t0
         tail = [ln.strip() for ln in ((r.stdout or "") + (r.stderr or "")).splitlines()
                 if ln.strip()][-1:] or ["（无输出）"]

@@ -295,6 +295,17 @@ impl PfCrypto {
         let Some(p) = self.positions.get(code).cloned() else {
             return Err(format!("ValueError: {code} 无持仓，无法平仓"));
         };
+        // 🔴 **平仓价同样要守门**（2026-10-02 交付评估 F-03）：CE-12 只给 `open()` 加了
+        // 价格校验，`close()` / `liquidate()` 没有 —— 而 `close()` 的
+        // `pnl = dir×qty×(eff−entry)` 在 `eff=0` 时会让多头亏掉**整个名义额**（不是保证金），
+        // `liquidate(0)` 更会让任何 lev>1 的仓位在价 0 处强平并穿零（接 F-02）。
+        // 当前库内 ≤0 价 **0 行**（不可达），但账本是**口径层**：新数据源/手工快照/研究脚本
+        // 都会直接调它，把守门钉在账本里比依赖"数据恰好干净"可靠。
+        if !is_positive_finite(price) {
+            return Err(format!(
+                "ValueError: 平仓价须为正的有限数，实际 {price}（否则盈亏会算成整段名义额）"
+            ));
+        }
         let want = size.map(crypto::round_size).unwrap_or(p.size);
         if !is_positive_finite(want) {
             return Err(format!("ValueError: 平仓量须为正，实际 {want}"));
@@ -388,11 +399,19 @@ impl PfCrypto {
         let p = self.positions.get(code)?.clone();
         let fee = p.size * adverse_price * self.liquidation_fee_rate;
         match self.close(code, adverse_price, None, time) {
-            Ok(_) => {
+            Ok(tr) => {
                 if fee > 0.0 {
                     self.cash -= fee;
                     self.total_fees += fee;
                 }
+                // 🔴 **流水价记实际成交价**（2026-10-02 交付评估 F-05）：`close()` 会按
+                // `apply_slippage` 再调一次价（默认 0.05%），原先这里记的是**裸极值**
+                // ⇒ 流水价 ≠ 成交价 ≠ 现金影响，用 `liquidations` 复盘会算错。
+                // 判定价另存 `mark_price` 保留可追溯性（"判定价=成交价"的承诺只在 slippage=0 时成立）。
+                let filled = tr
+                    .get("price")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(adverse_price);
                 // ⚠️ 补记字段必须落在**账本里那一条**上：`close()` push 进去的是 clone，
                 // 改它的返回值不会回到 `self.trades`（首版就踩了这个 —— 单测当场判红：
                 // `trades.last()["liquidation"]` 读不到 true）。
@@ -407,7 +426,8 @@ impl PfCrypto {
                 self.liquidations.push(json!({
                     "time": time, "symbol": code, "action": "liquidation",
                     "direction": p.direction, "size": round_n(p.size, 6),
-                    "price": round_n(adverse_price, 6),
+                    "price": round_n(filled, 6),
+                    "mark_price": round_n(adverse_price, 6),
                     "entry_price": round_n(p.entry_price, 6),
                     "leverage": round_n(p.leverage, 4),
                     "liquidation_fee": round_n(fee, 4),

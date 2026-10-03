@@ -51,7 +51,12 @@ CMD = "加密质检"
 RECENT_ONLY = ("open_interest", "long_short", "taker_ratio")
 #: 水位滞后的容忍（小时）—— 按各表自身节奏给，不搞一刀切
 LAG_LIMIT = {"kline": 3.0, "funding": 9.0, "open_interest": 3.0,
-             "long_short": 3.0, "taker_ratio": 3.0}
+             "long_short": 3.0, "taker_ratio": 3.0,
+             # kline 逐 freq 判据（2026-10-02 交付评估 B3/D4）：阈值按**更新节奏**给
+             # （加密在日更里是每日一步 ⇒ 26h，与 `crypto status` 的缺省 cadence 同值），
+             # 而不是按数据粒度给 3h —— 后者会在两次日更之间**必然误报**，
+             # 长期误报会训练人忽略告警。
+             "kline:1h": 26.0, "kline:1d": 26.0, "kline:1m@now": 26.0}
 
 
 def out(s: str) -> None:
@@ -147,6 +152,11 @@ def c2_unique(con, rep: Report) -> None:
 
 def c3_minute_continuity(con, rep: Report, symbols: list) -> None:
     # 完整 UTC 日应恰 1440 根；**当日不完整豁免**（还在走），首日不完整也豁免
+    #
+    # 🔴 **整天缺失也要看得见**（2026-10-02 交付评估 D4）：原判据只遍历**已存在**的
+    # (标的,日) 组合 —— 把一整天挖掉，该组**直接不存在**，判据照样 PASS
+    # （实测：挖掉 BTCUSDT 一天 → 组数 1820→1819、bad=0、verdict=PASS）。
+    # 现补"期望日集合"判据：标的自身 [首日+1, 末日] 内、且 < 今日(UTC) 的每一天都必须存在。
     today = datetime.now(timezone.utc).date()
     rows = con.execute(
         "SELECT symbol, ts::DATE d, count(*) n FROM kline WHERE freq='1m' "
@@ -158,12 +168,34 @@ def c3_minute_continuity(con, rep: Report, symbols: list) -> None:
     first_day = min(r[1] for r in rows)
     bad = [(r[0], str(r[1]), r[2]) for r in rows
            if r[2] != 1440 and r[1] != today and r[1] != first_day]
-    if bad:
+    missing = con.execute(
+        f"""
+        WITH span AS (
+          SELECT symbol, min(ts::DATE) d0, max(ts::DATE) d1 FROM kline
+          WHERE freq='1m' AND (? = [] OR symbol IN (SELECT unnest(?))) GROUP BY 1
+        ), expect AS (
+          SELECT symbol, CAST(unnest(generate_series(
+                     CAST(d0 + INTERVAL 1 DAY AS TIMESTAMP),
+                     CAST(d1 AS TIMESTAMP), INTERVAL 1 DAY)) AS DATE) d
+          FROM span
+        ), have AS (
+          SELECT DISTINCT symbol, ts::DATE d FROM kline WHERE freq='1m'
+        )
+        SELECT e.symbol, e.d FROM expect e
+        LEFT JOIN have h ON h.symbol = e.symbol AND h.d = e.d
+        WHERE h.d IS NULL AND e.d < DATE '{today}'
+        ORDER BY 1, 2 LIMIT 5
+        """, [symbols, symbols]).fetchall()
+    if missing:
+        rep.add("C3", "分钟连续性", "FAIL",
+                f"**整天缺失** {len(missing)} 个（例：{missing[:3]}）；"
+                f"不足 1440 根的 {len(bad)} 个（例：{bad[:3]}）")
+    elif bad:
         rep.add("C3", "分钟连续性", "FAIL",
                 f"{len(bad)} 个(标的,日)不足 1440 根，例：{bad[:3]}")
     else:
         rep.add("C3", "分钟连续性", "PASS",
-                f"{len(rows)} 个(标的,日)组合，除首日与当日外均为 1440 根")
+                f"{len(rows)} 个(标的,日)组合，除首日与当日外均为 1440 根，无整天缺失")
 
 
 # ---------------------------------------------------------------- C4 资金费结构
@@ -187,7 +219,13 @@ def c4_funding(con, rep: Report) -> None:
                  "date_part('minute', funding_time) <> 0 "
                  "OR date_part('second', funding_time) <> 0")[0]
     # 每个标的：间隔集合 + 日均次数
-    rows = con.execute("""
+    #
+    # 🔴 **日均判据只看"完整日"**（2026-10-02 交付评估）：当日（UTC）还没走完，
+    # 结算次数天然不足 —— 实测 LTCUSDT 只有 3 天数据时 `8/3=2.67` 被判 FAIL，
+    # 而它只是"最后一天 16:00 那次结算发生在日更之后"（日更跑在 15:2x UTC）。
+    # 这不是数据错误，是判据把"未走完的当日"算进了分母。
+    _today = datetime.now(timezone.utc).date()
+    rows = con.execute(f"""
         WITH g AS (
           SELECT symbol, funding_time,
                  date_diff('minute', lag(funding_time) OVER w, funding_time) / 60.0 AS gap_h
@@ -197,11 +235,14 @@ def c4_funding(con, rep: Report) -> None:
                list_sort(list_distinct(list(gap_h))) gaps,
                count(*) FILTER (WHERE gap_h IS NOT NULL) n_gap,
                count(*) n,
-               count(DISTINCT funding_time::DATE) n_days
+               count(DISTINCT funding_time::DATE) n_days,
+               count(*) FILTER (WHERE funding_time::DATE < DATE '{_today}') n_full,
+               count(DISTINCT funding_time::DATE)
+                   FILTER (WHERE funding_time::DATE < DATE '{_today}') nd_full
         FROM g GROUP BY 1 ORDER BY 1
     """).fetchall()
     bad, summary = [], []
-    for sym, gaps, _n_gap, cnt, nd in rows:
+    for sym, gaps, _n_gap, _cnt, _nd, n_full, nd_full in rows:
         # 上线首日/周期切换会留下 1 次"异形"间隔（实测每只 1 次）→ 取**众数**判周期
         hist = con.execute("""
             WITH g AS (
@@ -218,10 +259,15 @@ def c4_funding(con, rep: Report) -> None:
         if len(gaps) > 2:
             bad.append(f"{sym} 间隔种类过多 {gaps}")
             continue
-        per_day = cnt / nd if nd else 0
+        # 日均：**只用完整日**（排除未走完的当日）；若一只标的只有今天的数据则跳过
+        # 这条判据（间隔结构判据仍然生效）—— 否则新接入的标的必然假 FAIL。
+        if nd_full == 0:
+            summary.append(f"{mode_gap:g}")
+            continue
+        per_day = n_full / nd_full
         want = 24.0 / mode_gap
         if abs(per_day - want) > 0.05:
-            bad.append(f"{sym} 日均 {per_day:.2f} 次 ≠ 24/{mode_gap:g}={want:g}")
+            bad.append(f"{sym} 完整日日均 {per_day:.2f} 次 ≠ 24/{mode_gap:g}={want:g}")
         summary.append(f"{mode_gap:g}")
     if ms or bad:
         rep.add("C4", "资金费结构", "FAIL",
@@ -283,6 +329,17 @@ def c6_import_log(con, rep: Report) -> None:
 # ---------------------------------------------------------------- C7 水位新鲜度
 
 def c7_freshness(con, rep: Report) -> None:
+    """水位新鲜度。
+
+    🔴 **kline 逐 freq 都要看**（2026-10-02 交付评估 B3/D4）：原判据只用
+    `max(ts) WHERE freq='1m'` 当基准、且 **kline 自身不在被检列表** ——
+    1h 停更时（实测停在建库日、700+ 天）1d 的当日 bar 仍在推进 ⇒ **全绿**。
+    现补两条：
+      ① 各 freq 相对 **1m**（日更主力）的滞后 ≤ 26h（`KLINE_CADENCE_H`）——
+         抓"某一档停更"；1d 的 bar 时刻是当日 00:00，相对 1m 天然 <24h，不会误报；
+      ② 1m 自身相对 **now** 的滞后 ≤ 26h —— 抓"整体停更"（与 `crypto status`
+         的 cadence 同值；日更不是连续跑，阈值必须按更新节奏给，否则天天误报）。
+    """
     base = q1(con, "SELECT max(ts) FROM kline WHERE freq='1m'")[0]
     if base is None:
         rep.add("C7", "水位新鲜度", "FAIL", "kline 无 1m 数据")
@@ -294,9 +351,19 @@ def c7_freshness(con, rep: Report) -> None:
                     f"FROM {tab}", [base])[0]
         if v is not None:
             lags[tab] = float(v)
+    # ① kline 各 freq 相对 1m 的滞后
+    for f in ("1h", "1d"):
+        mx = q1(con, "SELECT max(ts) FROM kline WHERE freq=?", [f])[0]
+        if mx is not None:
+            lags[f"kline:{f}"] = float(
+                q1(con, "SELECT date_diff('minute', CAST(? AS TIMESTAMP), CAST(? AS TIMESTAMP))/60.0",
+                   [mx, base])[0])
+    # ② 1m 自身相对 now（宽松阈值：按日更节奏）
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    lags["kline:1m@now"] = (now - base).total_seconds() / 3600.0
     # 以**库内最新 K 线**为基准，不用"现在"—— 加密虽 7×24，但日更不是连续跑，
-    # 拿 now 当基准会在两次日更之间必然误报
-    stale = {k: round(v, 2) for k, v in lags.items() if v > LAG_LIMIT[k]}
+    # 拿 now 当基准会在两次日更之间必然误报（② 用单独的宽松阈值处理这一点）
+    stale = {k: round(v, 2) for k, v in lags.items() if v > LAG_LIMIT.get(k, 3.0)}
     if stale:
         rep.add("C7", "水位新鲜度", "FAIL",
                 f"相对 K 线 {base} 滞后超限：{stale}（限 {LAG_LIMIT}）")

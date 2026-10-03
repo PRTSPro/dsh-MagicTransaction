@@ -52,27 +52,26 @@ $ST  = F:\A-data\scripts\md_tools\target\release\strategy.exe
 ```bash
 %PY% F:\A-data\scripts\v2\落地\加密日更.py            # 补最近 3 个 UTC 日缺口（幂等，可重跑）
 %PY% ...\加密日更.py --dry-run                        # 只报计划，不联网不写库
-%PY% ...\加密日更.py --symbols "BTCUSDT,ETHUSDT" --freqs "1m,1d" --datasets "kline,funding"
+%PY% ...\加密日更.py --symbols "BTCUSDT,ETHUSDT" --freqs "1m,1h,1d" --datasets "kline,funding"
 %PY% ...\加密日更.py --start 2026-09-01 --end 2026-10-02
 %PY% ...\加密日更.py --full                           # 全历史回补（K线/资金费可；统计类受 30 天限制）
 ```
 
-- 缺省标的 10 只主流 USDT 永续（`--symbols all` = 标的表全量 528 只）；幂等靠 `import_log`：
-  `ok` 跳过、`fail` 重做 → **失败直接重跑同一命令**；收尾自动 `notify_backup()`
+- 缺省标的 10 只主流 USDT 永续（`--symbols all` = 528 只）；**缺省周期 `1m,1h,1d`**（1h 是回测默认
+  粒度，2026-10-02 才进缺省集 —— 此前它只写于建库日、静默停更）；幂等靠 `import_log`：`ok` 跳过、
+  `fail` 重做、**当日（UTC）永远重做**（tail-refresh）→ 失败直接重跑同一命令；收尾自动 `notify_backup()`
 
 ## 3. 查询与面板
 
 ```bash
-$MD crypto status                                    # 人读表：各表行数/最新/滞后
-$MD crypto overview                                  # 加密市场总览（纯只读、不联网）
-$MD crypto overview --symbols "BTCUSDT,ETHUSDT" --json
+$MD crypto status                                    # 人读表：各表行数/最新/滞后（kline 逐 freq 报）
+$MD crypto overview [--symbols "BTCUSDT,ETHUSDT"] [--json]   # 市场总览（纯只读、不联网）
 $MD crypto query --symbol BTCUSDT --freq 1m --start 2026-10-01 --end 2026-10-01 --out bars.parquet
 $MD crypto query --dataset funding --symbol ETHUSDT --out funding.parquet   # 资金费（回测用）
 $MD crypto query --symbol ETHUSDT --freq 1d --out eth.csv
 ```
 
-- `--end` 语义 = **含当日**（`ts < end + 1 天`）；`--out` 只支持 `.parquet`/`.csv`
-- 面板里的 `--` = **库内无该项数据**（非 0）；0 才是"真的是 0"
+- `--end` 语义 = **含当日**（`ts < end + 1 天`）；`--out` 只支持 `.parquet`/`.csv`；面板 `--` = **库内无该项**（非 0）
 
 ## 4. 加密回测
 
@@ -90,10 +89,10 @@ $ST backtest --market crypto ... --no-funding             # ③ 关闭（只测�
 ```
 
 ⚠️ 表列契约**不可改名**（`symbol, funding_time, funding_rate, mark_price`）；表里缺决策标的 →
-**拒单**（fail-closed，不静默按 0 计）；`crypto.funding_mode` = `real`/`fixed`/`off` —— **年化含义随口径变**。
+**拒单**（fail-closed，不静默按 0 计）；**表未覆盖回测区间（头/尾缺 >24h）也拒跑** —— 表外区间会
+静默按 0 费率计（实测 71.7% 区间无费、年化稀释 3.53×）；`crypto.funding_mode` = `real`/`fixed`/`off` —— **年化含义随口径变**。
 
 **决策语义 = 目标方向协议**（复用既有 decisions 契约，不新增列）：
-
 ```text
   buy  = 目标「持多」： 无仓→开多   持多→加多   持空→平空（全部）
   sell = 目标「持空」： 无仓→开空   持空→加空   持多→平多（全部）
@@ -102,6 +101,9 @@ $ST backtest --market crypto ... --no-funding             # ③ 关闭（只测�
 ⚠️ **与 A 股的 `sell`（减多头）语义不同** —— 拿到加密决策文件时别看错。
 
 - bars 列契约与 A 股一致（`ts_code,time,open,high,low,close,vol,amount`）；加密无复权，不需要 `raw_*`
+- **装配默认排除"未走完的 UTC 当日"**（`pl["allow_partial_day"]=True` 可关）；`frac=1.0` 满仓**恒被拒**（用 0.99）
+- **manage 的日结决策戳当日末刻（23:59:59）** —— 加密 7×24 无收盘时刻，照抄 A 股的 15:00 会让 1h 网格上的
+  决策在 D 16:00 成交（依据的 `equity[D]` 到 D 24:00 才可知）⇒ **前视 ≤8h**
 - 尺寸：`frac` = 可用现金比例（**作保证金**，仓位 = 保证金×杠杆/价格）；`qty` = 直接数量（整数）
 - 年化 **365**；`--emit-state` **已支持**（单开 `state_crypto`：`size` DOUBLE + `direction`，
   与 A 股 `qty BIGINT`/恒多头不同；持仓行 > 200 万即 bad_args）
@@ -109,12 +111,10 @@ $ST backtest --market crypto ... --no-funding             # ③ 关闭（只测�
 ## 5. 质检与运维
 
 ```bash
-%PY% F:\A-data\scripts\v2\质检\加密质检.py            # 离线 C1~C7（秒级）
-%PY% ...\加密质检.py --online                         # 加 C8 抽样对拍（需代理）
+%PY% F:\A-data\scripts\v2\质检\加密质检.py            # 离线 C1~C8（秒级）；--online 加源站抽样对拍（需代理）
 $MD lake-maintain --key crypto                        # 过期快照 + 无引用数据文件
 $MD backup anchor                                     # 数据层锚点（含 crypto=快照数/最新）
 ```
 
-- `加密质检.py` 已挂 `质检\门禁.py`（**加密域质检**，第 8 个域）；契约同 T 系列
-  （`--json` → `{verdict, notes, checks, failed}`；**FAIL → rc=1**）；检查项 C1~C8 见脚本 docstring
+- `加密质检.py` 已挂 `质检\门禁.py`（第 8 个域）；`--json` → `{verdict, notes, checks, failed}`，**FAIL → rc=1**
 - 备份：`ducklake_crypto` 随 light 档自动纳入（`backup anchor` 可见水位）

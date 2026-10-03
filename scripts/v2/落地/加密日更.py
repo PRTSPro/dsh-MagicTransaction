@@ -73,8 +73,14 @@ CMD = "加密日更"
 DEFAULT_SYMBOLS = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT",
                    "DOGEUSDT", "ADAUSDT", "AVAXUSDT", "LINKUSDT", "LTCUSDT")
 
-#: 缺省 K 线周期（1m 是主力，1d 便于快速看趋势；中间档可由 1m 派生）
-DEFAULT_FREQS = ("1m", "1d")
+#: 缺省 K 线周期（1m 是主力；**1h 是官方推荐的回测粒度**；1d 便于快速看趋势）
+#:
+#: 🔴 **1h 必须进缺省集（2026-10-02 交付评估 B3）**：原先只有 `("1m","1d")`，
+#: 而 `crypto-cli` 技能推荐的策略写法是 `bars="crypto:1h"` —— 实测 kline 1h 的
+#: 385,968 条账本行**全部写于建库日**（528 只 × 731 天，`created_at = 2026-10-02`），
+#: 此后日更从不碰 1h ⇒ **1h 静默停在建库日**；而 `crypto status` 的 kline 节取
+#: 全 freq 的 `max(ts)`、质检 C3 只查 `freq='1m'` ⇒ 三处看门狗**都看不见**。
+DEFAULT_FREQS = ("1m", "1h", "1d")
 
 #: 合约统计类数据集的统计周期（交易所只给这几档）
 STATS_PERIOD = "1h"
@@ -344,12 +350,20 @@ def logged_days(con, dataset: str, symbol: str, freq: str = "",
 
     ⚠️ 只认 `status='ok'`：`partial`（未走完的当日）与 `fail` 都**不算完成**，
     下次运行要重做 —— 这是当日 tail-refresh 与失败自愈的机制所在。
+
+    🔴 **读取侧终态守门（2026-10-02 交付评估 B1）**：只有 **`trade_date < 今天(UTC)`**
+    的 `ok` 才算完成。`_status_for` 是"写入时"的守门，它**纠正不了修复之前**已经
+    写成 `ok` 的当日行 —— 实测 2026-10-02 的 `1h×528 / 1m×20 / 1d×527 / funding×20`
+    全是 02:25~08:20 UTC 写的 `ok`，于是当日被永久冻结：1h 只 8/24 根、1m 396/1440、
+    1d 中位仅 23.3% 日量、资金费只结 1/3，而默认 3 天窗口到 10-05 滚出后**永不重取**。
+    读取侧过滤让"当日 ok"自动重回 `todo`（tail-refresh），**无需数据迁移**即可回溯修复。
     """
+    today = _utcnow().date()
     rows = con.execute(
         "SELECT trade_date FROM import_log WHERE dataset=? AND symbol=? AND freq=? "
         "AND period=? AND kind=? AND status='ok'",
         [dataset, symbol, freq, period, kind]).fetchall()
-    return {r[0] for r in rows}
+    return {r[0] for r in rows if r[0] < today}
 
 
 def mark(con, dataset: str, symbol: str, trade_date, rows: int, status: str,

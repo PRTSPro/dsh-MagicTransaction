@@ -231,10 +231,14 @@ pub fn liquidation_mark(
     entry: f64,
     direction: i32,
 ) -> f64 {
+    // 🔴 **过滤条件含"正数"**（2026-10-02 交付评估 F-03）：原先只判 `is_finite`，
+    // 一根 0 价 bar（数据源异常 / 手工快照）会让 `liquidate(0)` 把任何 lev>1 的仓位
+    // 在价 0 处强平并穿零（接 F-02）。`close` 兜底同理。
+    let ok = |v: &f64| v.is_finite() && *v > 0.0;
     let primary = if direction < 0 { high } else { low };
     primary
-        .filter(|v| v.is_finite())
-        .or(close.filter(|v| v.is_finite()))
+        .filter(|v| ok(v))
+        .or(close.filter(|v| ok(v)))
         .unwrap_or(entry)
 }
 

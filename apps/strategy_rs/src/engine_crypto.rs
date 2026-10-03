@@ -130,6 +130,12 @@ pub struct CryptoSummary {
     pub rejects: Vec<CryptoReject>,
     /// UTC 日级 [(date, 现金, 权益)]
     pub equity: Vec<(String, f64, f64)>,
+    /// **决策文件的行数**（真决策数）—— 与 `trades + rejects` **不是**同一个数：
+    /// 强平流水（② 价格触发 / ③c 成交后复查）不对应任何决策，且一条决策在 ③c
+    /// 强平时会产生 **2 笔成交** ⇒ 原先 `stats.decisions = trades + rejects`
+    /// 在发生过强平时**必然虚高**（2026-10-02 交付评估 F6）。
+    /// 实测 20× run：报 2150，而真决策 2095（差 55 = 强平次数）。
+    pub decisions_total: usize,
     pub cash_final: f64,
     pub fees_total: f64,
     pub funding_paid: f64,
@@ -235,34 +241,53 @@ fn ts_seconds(s: &str) -> Option<i64> {
     Some(days * 86400 + h * 3600 + mi * 60 + se)
 }
 
+/// 宽松版 [`ts_seconds`]：纯日期（`YYYY-MM-DD`）按当日 `00:00:00` 解释。
+///
+/// 用于 **bars 与资金费表的时间比较**：bars 的 `time` 可能是 DATE 字符串
+/// （日线快照）而资金费表恒是 `YYYY-MM-DD HH:MM:SS` —— 直接字符串比较会把
+/// `"2024-10-02" < "2024-10-02 00:00:00"` 判成"表起点更晚"（假报警）。
+fn ts_seconds_loose(s: &str) -> Option<i64> {
+    ts_seconds(s).or_else(|| {
+        if s.len() == 10 {
+            ts_seconds(&format!("{s} 00:00:00"))
+        } else {
+            None
+        }
+    })
+}
+
 /// 从 bars 的时刻网格推断 **bar 跨度（小时）** —— 供固定费率资金费按跨度折算。
 ///
-/// 取相邻**不同**时刻的**最小正间隔**：多标的同刻对齐时它恰等于真实粒度；
-/// 某标的缺一根导致的 2× 缺口不会把它拉大（用 min 而非均值/众数）。
+/// 🔴 **取"众数间隔"而不是"最小间隔"**（2026-10-02 交付评估 F-07）：
+/// 原实现把**所有标的的时刻合并**后取相邻不同时刻的**最小正间隔** ——
+/// 只要混进一根离网格 bar（例如 1d 数据里出现一根 `01:00`，或某标的多一个时刻），
+/// 最小间隔就塌成 1h ⇒ `funding_settlements` 走槽位制 ⇒ **每天只结 1 次**
+/// （静默回到 CE-01 的 2/3 低估，且没有任何断言盯着）。
+/// 现在**逐标的**算相邻间隔并取**众数**：网格本身决定众数，个别异常 bar
+/// 只贡献 2 个异常间隔、改变不了它；平局取**较大**间隔（保守，宁可少结不多收）。
 ///
 /// 🔴 为什么必须有它（2026-10-02 修的真 bug）：固定费率路径原先恒传 `None`，
 /// 而 `funding_settlements(None, ..) = 1`，1d bar 的时刻恒为 `00:00`（`is_funding_hour(0)=true`）
 /// ⇒ **每天只结 1 次，真实是 3 次，系统性低估持仓成本 2/3**。
 /// 口径层 `crypto.rs:139-141` 早已写明要按跨度折算，只是引擎侧从没把跨度传进去。
 fn infer_bar_span_hours(bars_mem: &HashMap<String, Vec<Bar>>) -> Option<f64> {
-    let mut times: Vec<i64> = bars_mem
-        .values()
-        .flatten()
-        .filter_map(|b| ts_seconds(&b.time))
-        .collect();
-    if times.len() < 2 {
-        return None;
-    }
-    times.sort_unstable();
-    times.dedup();
-    let mut best: Option<i64> = None;
-    for w in times.windows(2) {
-        let g = w[1] - w[0];
-        if g > 0 && best.is_none_or(|b| g < b) {
-            best = Some(g);
+    let mut counts: std::collections::BTreeMap<i64, usize> = std::collections::BTreeMap::new();
+    for bars in bars_mem.values() {
+        let times: Vec<i64> = bars
+            .iter()
+            .filter_map(|b| ts_seconds_loose(&b.time))
+            .collect();
+        for w in times.windows(2) {
+            let g = w[1] - w[0];
+            if g > 0 {
+                *counts.entry(g).or_insert(0) += 1;
+            }
         }
     }
-    best.map(|g| g as f64 / 3600.0)
+    counts
+        .into_iter()
+        .max_by_key(|(g, n)| (*n, *g))
+        .map(|(g, _)| g as f64 / 3600.0)
 }
 
 /// 资金费推进的**时间上下文** —— 打包成结构体而非三个平铺参数：
@@ -341,9 +366,12 @@ fn apply_funding(
     //    恒为 `00:00` ⇒ **每天只结 1 次（真实 3 次），低估持仓成本 2/3**。
     //    回归：`daily_bars_settle_funding_three_times_a_day`。
     let hour: u32 = t.get(11..13).and_then(|h| h.parse().ok()).unwrap_or(99);
-    if !rules::is_funding_hour(hour) {
-        return;
-    }
+    // 🔴 **不要在这里按槽位早退**（2026-10-02 交付评估 F-06）：`funding_settlements`
+    // 的 `span ≥ 8h` 分支**故意不看 hour**（日线 bar 落不到 00/08/16 三个槽位上，
+    // 不按跨度折算就只收 1 次、系统性低估 2/3 —— 那是 CE-01 修过的 bug）。
+    // 而原先这里先 `if !is_funding_hour(hour) { return }` ⇒ 对"跨度 ≥8h 但时刻
+    // ∉ {0,8,16}"的网格（06:00 对齐的日线、被缺口拉成 9h 的稀疏网格）
+    // **一次都不收**（不是少收 2/3，是全漏）。hour 门交给口径层按跨度自行决定。
     let day = &t[..10.min(t.len())];
     for code in &held {
         if !done.insert((code.clone(), day.to_string(), hour)) {
@@ -574,6 +602,79 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
                      请补数据，或去掉 --funding 改用固定 --funding-rate"
                 ));
             }
+            // 🔴 **区间覆盖检查**（2026-10-02 交付评估 B2）：
+            // "表里有这个标的" ≠ "表覆盖了回测区间" —— 游标在表用尽后**静默结束**
+            // （见 `apply_funding` 真实费率分支），于是表外区间**一次都不收**。
+            // 实测：BTC 1d 2019-09-08~2026-10-02（持有 2579 天）+ 表（20 只 / 2024-10-02 起）
+            // → rc=0 / rejects=0 / 无任何警告，**71.7% 的区间资金费为 0**，
+            // 年化被稀释 3.53×，而 `crypto.funding_mode` 仍报 `real`。
+            //
+            // 判据（头尾各容忍 24h）：
+            //   ① 表首条 − 首根 bar > 24h → 拒跑（71.7% 那类，量级 ≈26% 名义额）
+            //   ② bar 末根 − 表末条 > 24h → 拒跑（任何合约一天至少结 3 次；
+            //      缺 >1 天说明表确实不覆盖尾部，不是"今天最后几次结算还没发生"）
+            // ⚠️ **为什么不是"严格首条 ≤ 首根 bar"**：资金费每 4/8h 才结一次，
+            // "首根 bar → 表首条"之间天然有间隔（实测既有用例里 1~8h），
+            // 严格判会把正常 fixture 与"跑到当下"的回测全部误拒。
+            // 24h 宽限足以区分"自然的结算间隔"与"整段区间无费"。
+            let mut uncovered: Vec<String> = Vec::new();
+            let mut tail_gap_h: f64 = 0.0;
+            for code in decisions
+                .iter()
+                .map(|d| d.ts_code.clone())
+                .collect::<std::collections::BTreeSet<_>>()
+            {
+                let (Some(series), Some(bars)) = (table.get(&code), bars_mem.get(&code)) else {
+                    continue; // 缺标的已在上一步拒掉；bars 缺失走拒单路径
+                };
+                let (Some(first_bar), Some(last_bar)) = (bars.first(), bars.last()) else {
+                    continue;
+                };
+                let (Some((t_first, _, _)), Some((t_last, _, _))) = (series.first(), series.last())
+                else {
+                    continue;
+                };
+                let (Some(b0), Some(b1), Some(f0), Some(f1)) = (
+                    ts_seconds_loose(&first_bar.time),
+                    ts_seconds_loose(&last_bar.time),
+                    ts_seconds_loose(t_first),
+                    ts_seconds_loose(t_last),
+                ) else {
+                    continue; // 时刻解析不了就不猜（宁可放过也不假拒）
+                };
+                let head_h = (f0 - b0) as f64 / 3600.0;
+                let tail_h = (b1 - f1) as f64 / 3600.0;
+                if head_h > 24.0 || tail_h > 24.0 {
+                    uncovered.push(format!(
+                        "{code}：bars {} ~ {} vs 表 {} ~ {}（头缺 {:.1}h / 尾缺 {:.1}h）",
+                        first_bar.time,
+                        last_bar.time,
+                        t_first,
+                        t_last,
+                        head_h.max(0.0),
+                        tail_h.max(0.0)
+                    ));
+                } else if tail_h > 0.0 {
+                    tail_gap_h = tail_gap_h.max(tail_h);
+                }
+            }
+            if !uncovered.is_empty() {
+                return Err(format!(
+                    "rejected: --funding 表**未覆盖回测区间**（{} 个标的）：\n  {}\n\
+                     —— 表外区间会**静默按 0 费率**计（成本整块缺失、年化被稀释，\
+                     而 funding_mode 仍报 real）。三条出路：\
+                     ① 把 --start/--end 收进表覆盖区间；\
+                     ② 显式改用 --no-funding 或 --funding-rate（承认是假设口径）；\
+                     ③ 补资金费数据（`加密日更.py --full`；当前表只落了 20 只主流）。",
+                    uncovered.len(),
+                    uncovered.join("\n  ")
+                ));
+            }
+            if tail_gap_h > 0.0 {
+                eprintln!(
+                    "  ⚠ --funding 尾部缺 {tail_gap_h:.1}h（最后几次结算未发生，按表内实际结算计）"
+                );
+            }
             Some(table)
         }
     };
@@ -681,7 +782,8 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
                 liq_count += 1;
                 blocked.insert(code.clone());
                 if let Some(tr) = pf.trades.last() {
-                    trades.push(trade_from_value(tr, &bar.date, &bar.time));
+                    // ② 强平由**价格**触发，不对应任何决策 → decision_time 留空（语义正确）
+                    trades.push(trade_from_value(tr, &bar.date, &bar.time, ""));
                 }
             }
         }
@@ -753,7 +855,10 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
                                 liq_count += 1;
                                 blocked.insert(d.ts_code.clone());
                                 if let Some(ltr) = pf.trades.last() {
-                                    trades.push(trade_from_value(ltr, &dbar.date, &dbar.time));
+                                    // ③c 成交后复查强平：由**刚执行的那条决策**的成交引发 → 带上它
+                                    trades.push(trade_from_value(
+                                        ltr, &dbar.date, &dbar.time, &d.time,
+                                    ));
                                 }
                             }
                         }
@@ -850,6 +955,7 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
         trades,
         rejects,
         equity,
+        decisions_total: decisions.len(),
         cash_final: pf.cash,
         fees_total: pf.total_fees,
         funding_paid: pf.funding_paid,
@@ -868,7 +974,14 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
 /// 只带一个 `liquidation: true` 标记。若原样透传 `action="close"`，消费侧（报告、
 /// 统计、"本次回测有没有被强平过"的判读）就得先去翻标记位 —— 首版即如此，
 /// 单测按 `action == "liquidation"` 找流水直接找不到。归一在**这一处**做，只做一次。
-fn trade_from_value(v: &Value, date: &str, time: &str) -> CryptoTrade {
+///
+/// 🔴 **`decision_time` 必须回填**（2026-10-02 交付评估 F5）：原先恒置空串，
+/// 于是 `--json` 与 `--emit-state` 的成交流水**全都回溯不到决策** ——
+/// 反手那两条同刻 `sell` 产生的两笔成交（先平后开）尤其需要它才能区分。
+/// A 股 `engine.rs` 逐笔带该字段；加密侧只是漏了赋值。
+/// ⚠️ **② 强平流水不对应任何决策**（价格触发，非决策触发）→ 传空串是**语义正确**，
+/// 不是遗漏；③c 成交后复查强平对应的则是**刚执行的那条决策**。
+fn trade_from_value(v: &Value, date: &str, time: &str, decision_time: &str) -> CryptoTrade {
     let g = |k: &str| v.get(k).and_then(Value::as_f64).unwrap_or(0.0);
     let s = |k: &str| {
         v.get(k)
@@ -878,7 +991,7 @@ fn trade_from_value(v: &Value, date: &str, time: &str) -> CryptoTrade {
     };
     let is_liq = v.get("liquidation").is_some();
     CryptoTrade {
-        decision_time: String::new(),
+        decision_time: decision_time.to_string(),
         symbol: s("symbol"),
         time: time.to_string(),
         date: date.to_string(),
@@ -930,7 +1043,7 @@ fn execute(
         && (p.direction > 0) != want_long
     {
         let tr = pf.close(code, price, None, &bar.time)?;
-        return Ok(trade_from_value(&tr, &bar.date, &bar.time));
+        return Ok(trade_from_value(&tr, &bar.date, &bar.time, &d.time));
     }
 
     // --- 同向或空仓 → 开/加 ---
@@ -963,7 +1076,7 @@ fn execute(
     }
     if let Some(n) = explicit_qty {
         let tr = pf.open(code, direction, price, n, &bar.time, Some(lev))?;
-        return Ok(trade_from_value(&tr, &bar.date, &bar.time));
+        return Ok(trade_from_value(&tr, &bar.date, &bar.time, &d.time));
     }
     // 保证金 → 数量：size = margin × leverage / price
     let size = if price > 0.0 {
@@ -981,7 +1094,7 @@ fn execute(
         ));
     }
     let tr = pf.open(code, direction, price, size, &bar.time, Some(lev))?;
-    Ok(trade_from_value(&tr, &bar.date, &bar.time))
+    Ok(trade_from_value(&tr, &bar.date, &bar.time, &d.time))
 }
 
 /// 加密绩效年化因子（365 天；A 股是 244 —— 两者不可混用）
@@ -2109,6 +2222,62 @@ mod tests {
         c.funding = Some(fund);
         let e = run(&store, &c).expect_err("应拒单");
         assert!(e.contains("没有这些标的") && e.contains("BTCUSDT"), "{e}");
+    }
+
+    #[test]
+    fn funding_table_not_covering_backtest_window_is_rejected_not_silently_zero() {
+        // B2（2026-10-02 交付评估）：表里"有标的"≠"覆盖了回测区间"。
+        // 表外区间原先**静默按 0 费率**（实测 BTC 1d 2019~2026 + 表 2024-10 起
+        // = 71.7% 区间无费、年化稀释 3.53×，而 funding_mode 仍报 real）→ 必须 fail-closed。
+        let bars = [
+            "'BTCUSDT','2026-01-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-06-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+        ];
+        let dec = ["'BTCUSDT','2026-01-01 00:00:00','buy'"];
+        let (b, d) = fixture(&bars, &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        // 表起点 2026-03-01 **晚于**首根 bar 2026-01-01 → 头部缺口
+        let fund = funding_fixture(&[
+            "'BTCUSDT','2026-03-01 00:00:00',0.0001,100.0",
+            "'BTCUSDT','2026-06-01 00:00:00',0.0001,100.0",
+        ]);
+        let mut c = cfg();
+        c.funding_enabled = true;
+        c.funding = Some(fund);
+        let e = run(&store, &c).expect_err("区间未覆盖应拒跑");
+        assert!(
+            e.contains("未覆盖回测区间") && e.contains("BTCUSDT") && e.contains("头缺"),
+            "拒跑理由须点明区间覆盖：{e}"
+        );
+    }
+
+    #[test]
+    fn funding_table_covering_window_is_accepted_with_tail_gap_under_a_day() {
+        // 反向判据（防"一律拒"）：表覆盖首末、尾部只缺"尚未发生的结算"（≤24h）时必须放行，
+        // 且缺口前的结算照收 —— 否则跑到当下的回测会被误拒。
+        let bars = [
+            "'BTCUSDT','2026-01-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-01-01 01:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-01-02 06:00:00',100.0,100.0,100.0,100.0,0,0",
+        ];
+        let dec = ["'BTCUSDT','2026-01-01 00:00:00','buy'"];
+        let (b, d) = fixture(&bars, &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        // 表起点 = 首根 bar；末条比 bar 末根早 6h（<24h）→ 放行
+        let fund = funding_fixture(&[
+            "'BTCUSDT','2026-01-01 00:00:00',0.0001,100.0",
+            "'BTCUSDT','2026-01-02 00:00:00',0.0001,100.0",
+        ]);
+        let mut c = cfg();
+        c.funding_enabled = true;
+        c.funding = Some(fund);
+        c.leverage = 1.0;
+        let s = run(&store, &c).expect("覆盖区间应放行");
+        assert!(
+            s.funding_paid > 0.0,
+            "尾部 6h 缺口内的既有结算仍须计入：{}",
+            s.funding_paid
+        );
     }
 
     #[test]
