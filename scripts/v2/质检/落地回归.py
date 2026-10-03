@@ -239,10 +239,138 @@ def case_QC02_archive_month_tail() -> list:
     return res
 
 
+# ---------------------------------------------------------------- F-GW-03
+_GW_DDL = (
+    "CREATE TABLE src_gpcw(period VARCHAR, code VARCHAR, ts_code VARCHAR, "
+    "report_date VARCHAR, c001 DOUBLE)",
+    "CREATE TABLE fin_import_log(source VARCHAR, filename VARCHAR, period VARCHAR, "
+    "md5 VARCHAR, rows BIGINT, imported_at TIMESTAMP, status VARCHAR)",
+    "CREATE TABLE dic_gpcw_item(colidx INTEGER, tsh_table VARCHAR, tsh_field VARCHAR, "
+    "verified BOOLEAN)",
+)
+
+
+def _gw_seed(con, md5: str) -> None:
+    """最小 fin 库初态：src_gpcw 1 行（旧数据）、账本 1 行同名**同 hash** 的 ok。"""
+    for t in ("src_gpcw", "fin_import_log", "dic_gpcw_item"):
+        con.execute(f"DROP TABLE IF EXISTS {t}")
+    for ddl in _GW_DDL:
+        con.execute(ddl)
+    con.execute("INSERT INTO src_gpcw VALUES "
+                "('20260630','000001','000001.SZ','20260630',1.0)")
+    con.execute("INSERT INTO fin_import_log VALUES "
+                "('gpcw','gpcw20260630.zip','20260630',?,1,now(),'ok')", [md5])
+
+
+def case_FGW03_force_period() -> list:
+    """F-GW-03：文档说 `--期` = 强制重导，实现必须把 force 真传下去（hash 未变也重导）。
+
+    症状：`force` 全文件只出现在 `import_period` 的形参(L78)与判据(L85)，main() 从不传
+    ⇒ hash 未变即 `return -1` 跳过、rc=0 —— **文档化的修复入口是静默 no-op**
+    （源把老期文件重打包更正后想重导，带不带 `--期` 行为逐字节相同）。
+    数据源全 mock（Affair.files/fetch + parse_period_file），不联网。
+    """
+    import contextlib
+    import io
+    import json as _json
+    import tempfile
+
+    import duckdb
+    import pandas as pd
+    import mootdx.affair as _affair
+
+    mod = _load("fin_gw", LANDING / "财务免费源日更.py")
+    HASH = "deadbeef" * 4
+    con = duckdb.connect()
+    tmpdir = Path(tempfile.mkdtemp(prefix="fin_gw_"))
+    (tmpdir / "gpcw20260630.zip").write_bytes(b"0" * 4096)   # 假包 >1024 字节
+
+    class _Keep:
+        """main() 结尾会 con.close()，用例要读回结果 ⇒ 吞掉 close。"""
+
+        def __init__(self, c):
+            self._c = c
+
+        def __getattr__(self, k):
+            return getattr(self._c, k)
+
+        def close(self):
+            pass
+
+    def fake_parse(_zip_path):
+        return pd.DataFrame([
+            {"period": "20260630", "code": "000001", "ts_code": "000001.SZ",
+             "report_date": "20260630", "c001": 1.0},
+            {"period": "20260630", "code": "000002", "ts_code": "000002.SZ",
+             "report_date": "20260630", "c001": 2.0},
+            {"period": "20260630", "code": "000003", "ts_code": "000003.SZ",
+             "report_date": "20260630", "c001": 3.0}])          # 新数据 = 3 行
+
+    def fake_fetch(downdir=None, filename=None):
+        Path(downdir or tmpdir).joinpath(filename).write_bytes(b"0" * 4096)
+
+    saved = (mod.lake_attach, mod.notify_backup, mod.DOWNDIR, mod.parse_period_file,
+             _affair.Affair.files, _affair.Affair.fetch, list(sys.argv))
+    mod.lake_attach = lambda c, key, **kw: (_gw_seed(c, HASH), "fin2")[1]
+    mod.notify_backup = lambda *a, **k: False
+    mod.DOWNDIR = str(tmpdir)
+    mod.parse_period_file = fake_parse
+    _affair.Affair.files = staticmethod(
+        lambda: [{"filename": "gpcw20260630.zip", "hash": HASH}])
+    _affair.Affair.fetch = staticmethod(fake_fetch)
+    import duckdb as _dd
+    saved_connect = _dd.connect
+    _dd.connect = lambda *a, **k: _Keep(con)
+
+    def run(argv):
+        """跑一次真 main()，返回 (rc, envelope 或 None, src_gpcw 行数)"""
+        sys.argv = ["财务免费源日更.py"] + argv
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = mod.main()
+        env = None
+        for line in reversed(buf.getvalue().splitlines()):
+            line = line.strip()
+            if line.startswith("{"):
+                try:
+                    env = _json.loads(line)
+                except Exception:                                # noqa: BLE001
+                    env = {"_parse_error": line[:80]}
+                break
+        n = con.execute("SELECT COUNT(*) FROM src_gpcw").fetchone()[0]
+        return rc, env, n
+
+    res = []
+    try:
+        rc_a, env_a, n_a = run(["--json"])
+        res.append(("F-GW-03 不带 --期：hash 未变 → 跳过（不重导）",
+                    rc_a == 0 and n_a == 1 and env_a
+                    and env_a.get("data", {}).get("skipped") == 1,
+                    f"rc={rc_a} src_gpcw={n_a} 行 envelope={env_a}（期望 跳过 1、库内仍旧 1 行）"))
+        rc_b, env_b, n_b = run(["--json", "--期", "20260630"])
+        data_b = (env_b or {}).get("data", {})
+        res.append(("F-GW-03 带 --期：hash 未变也必须真重导",
+                    rc_b == 0 and n_b == 3 and data_b.get("imported") == 1,
+                    f"rc={rc_b} src_gpcw={n_b} 行 imported={data_b.get('imported')}"
+                    f"（期望 3 行 / imported=1；修前 src_gpcw 仍 1 行、imported=0 —— 静默 no-op）"))
+        res.append(("F-GW-03 强制重导要留痕（日志/JSON）",
+                    data_b.get("forced") == 1
+                    and data_b.get("forced_files") == ["gpcw20260630.zip"],
+                    f"forced={data_b.get('forced')} files={data_b.get('forced_files')}"))
+    finally:
+        (mod.lake_attach, mod.notify_backup, mod.DOWNDIR, mod.parse_period_file,
+         _affair.Affair.files, _affair.Affair.fetch, sys.argv) = saved
+        _dd.connect = saved_connect
+        import shutil
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    return res
+
+
 CASES = {
     "C-1 财务公告流四关键词共写": case_C1_ann_disclosure_multi_keyword,
     "C-1b 写后读回核对判据自证": case_C1_merge_readback_guard,
     "QC-02 T2 归档月覆盖口径": case_QC02_archive_month_tail,
+    "F-GW-03 财务 --期 强制重导": case_FGW03_force_period,
 }
 
 

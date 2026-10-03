@@ -14,7 +14,7 @@
     python 财务免费源日更.py            # 日更:仅导入 hash 变化/新增的期文件
     python 财务免费源日更.py --回填     # 全量回填全部 120 期(实测可用期数;首次建库用,断点续跑)
     python 财务免费源日更.py --重建视图 # 按 dic_gpcw_item 重建 v_gpcw_core
-    python 财务免费源日更.py --期 20260630,20260331   # 强制重导指定期
+    python 财务免费源日更.py --期 20260630,20260331   # 强制重导指定期(hash 未变也重导;留痕见日志/JSON)
 """
 # ── stdout/stderr 编码兜底（2026-09-30 CLI 审计 P0-1）─────────────────────────
 # Windows 下 stdout 为管道/文件时 Python 按 locale(cp936) 编码，打印 ✓/✗/⚠ 会
@@ -86,6 +86,12 @@ def import_period(con, filename, filehash, force=False):
         if done[0] == filehash:
             return -1                          # hash 未变,跳过
         log(f"  {filename} hash 变化({done[0][:8]}→{filehash[:8]}),重导")
+    elif done:
+        # 留痕（2026-10-03 review F-GW-03）：强制重导必须**说出来** —— 尤其"hash 其实没变"
+        # 这种最容易被静默吞掉的情形（旧实现里它连一行日志都没有，操作者以为已修好）。
+        log(f"  {filename} 强制重导(--期):hash "
+            f"{'未变' if done[0] == filehash else '变化'}"
+            f"({done[0][:8]}→{filehash[:8]}),原 {done[1]:,} 行")
     t0 = time.time()
     zp = os.path.join(DOWNDIR, filename)
     for attempt in range(3):
@@ -170,10 +176,17 @@ def main() -> int:
              if str(f.get("filename", "")).startswith("gpcw")]
     log(f"清单 {len(files)} 个期文件,{time.time()-t0:.1f}s")
 
+    # 🔴 `--期` = **强制重导**（docstring 的承诺，2026-10-03 review F-GW-03 修）：
+    # 原先 `force` 只落在 `import_period` 的形参/判据上、main() **从不传** ⇒ hash 未变即
+    # `return -1` 跳过、rc=0 —— 文档化的修复入口是**静默 no-op**（源把老期文件重打包更正后
+    # 想重导时，带不带 `--期` 行为逐字节相同）。这里把 force 显式传下去并记名留痕。
+    forced = set()
     if "--期" in sys.argv:
         want = set(sys.argv[sys.argv.index("--期") + 1].split(","))
         todo = [f for f in files
                 if f["filename"].replace("gpcw", "").replace(".zip", "") in want]
+        forced = {f["filename"] for f in todo}
+        log(f"--期 强制重导 {len(todo)} 个期文件(hash 判据被显式覆盖)")
     elif "--回填" in sys.argv:
         todo = files                        # 全部(hash 已变的自动跳过 → 断点续跑)
     else:
@@ -181,17 +194,22 @@ def main() -> int:
 
     log(f"待处理 {len(todo)} 个(hash 未变的自动跳过)")
     n_new, n_skip, n_fail = 0, 0, 0
+    n_forced = 0
     for i, f in enumerate(todo, 1):
-        r = import_period(con, f["filename"], f.get("hash", ""))
+        r = import_period(con, f["filename"], f.get("hash", ""),
+                          force=f["filename"] in forced)
         if r < 0:
             n_skip += 1
         else:
             n_new += 1
+            if f["filename"] in forced:
+                n_forced += 1
         if i % 20 == 0:
             log(f"  进度 {i}/{len(todo)}(导入 {n_new} 跳过 {n_skip})")
     fail_total = con.execute(
         "SELECT COUNT(*) FROM fin_import_log WHERE status='fail'").fetchone()[0]
-    log(f"完成:导入 {n_new} 个,hash 跳过 {n_skip} 个(累计 fail {fail_total} 期待补)")
+    log(f"完成:导入 {n_new} 个(其中强制重导 {n_forced} 个),"
+        f"hash 跳过 {n_skip} 个(累计 fail {fail_total} 期待补)")
 
     if n_new > 0:
         rebuild_core_view(con)
@@ -204,6 +222,8 @@ def main() -> int:
     emit(not fail_total, {
         "mode": "rebuild_view" if "--重建视图" in sys.argv else "daily",
         "imported": n_new, "skipped": n_skip, "fail_total": fail_total,
+        # 留痕（F-GW-03）：强制重导的计数与清单 —— 机器接口也要能看见"这次是强制重导"
+        "forced": n_forced, "forced_files": sorted(forced),
         "elapsed_s": round(time.time() - t0),
     }, code="period_fail",
         msg=f"累计 {fail_total} 个期文件 fail(重跑本脚本或排查网络)")
