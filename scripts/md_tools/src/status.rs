@@ -78,6 +78,215 @@ fn is_missing_err(e: &duckdb::Error) -> bool {
 // DuckLake 化退役；只读查询统一走 crate::lake_ro_open(key, alias)
 // （内存库 + READ_ONLY ATTACH，不持有单体文件句柄）。
 
+// ---------- 日历小工具（2026-10-03 review MDT-04 / CD-CR-04 新增） ----------
+//
+// ⚠️ 日期算术全在 Rust 侧做，**不碰 SQL 的日期/时区函数**：Rust duckdb 里
+// `current_date` / 时区函数会触发 icu 联网 autoload，本机坏代理下无限挂死（已知陷阱）。
+// 而且 status 的基准比较本来就是 "YYYY-MM-DD" 字符串比较，用不上 SQL 日期函数。
+
+/// 公历 → 自 1970-01-01 的天数（Howard Hinnant days_from_civil）。
+/// 与 `ind.rs::days_from_civil` 同式 —— 那边是模块私有，本轮范围禁改 ind.rs，故此处自带一份。
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// 0=周一 … 6=周日（1970-01-01 是周四）。
+fn weekday_mon0(y: i64, m: i64, d: i64) -> i64 {
+    (days_from_civil(y, m, d) + 3).rem_euclid(7)
+}
+
+/// "YYYY-MM-DD" → (y, m, d)；格式不符返回 None。
+fn parse_ymd(s: &str) -> Option<(i64, i64, i64)> {
+    let b = s.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let y: i64 = s[..4].parse().ok()?;
+    let m: i64 = s[5..7].parse().ok()?;
+    let d: i64 = s[8..10].parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    Some((y, m, d))
+}
+
+/// 某年某月的日历天数。
+fn cal_month_len(y: i64, m: i64) -> i64 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ => {
+            if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+    }
+}
+
+/// 该月日历末日 "YYYY-MM-DD"。
+fn cal_last_day(ym: &str) -> String {
+    let y: i64 = ym.get(..4).and_then(|s| s.parse().ok()).unwrap_or(1970);
+    let m: i64 = ym.get(5..7).and_then(|s| s.parse().ok()).unwrap_or(1);
+    format!("{y:04}-{m:02}-{:02}", cal_month_len(y, m))
+}
+
+/// "YYYY-MM-DD HH:MM:SS[.ffffff]" → 自 1970-01-01 00:00 的分钟数；解析失败 None。
+fn ts_minutes(s: &str) -> Option<i64> {
+    let (date, time) = s.split_once(' ')?;
+    let (y, m, d) = parse_ymd(date)?;
+    let b = time.as_bytes();
+    if b.len() < 8 || b[2] != b':' || b[5] != b':' {
+        return None;
+    }
+    let hh: i64 = time[..2].parse().ok()?;
+    let mi: i64 = time[3..5].parse().ok()?;
+    if hh > 23 || mi > 59 {
+        return None;
+    }
+    Some(days_from_civil(y, m, d) * 1440 + hh * 60 + mi)
+}
+
+/// 现在（UTC）的 "YYYY-MM-DD HH:MM:SS"。只用于"归档月是否走完"与覆盖滞后（天/小时级），
+/// 故不引时区依赖。
+fn now_utc_str() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let (y, m, d) = crate::ind::civil_from_days(secs.div_euclid(86400));
+    let sod = secs.rem_euclid(86400);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}",
+        sod / 3600,
+        sod % 3600 / 60,
+        sod % 60
+    )
+}
+
+/// 今天（UTC）"YYYY-MM-DD"。
+fn today_utc() -> String {
+    now_utc_str()[..10].to_string()
+}
+
+/// 不晚于 `d` 的最近一个工作日（Mon–Fri）。**不是交易日历**（不认节假日），
+/// 仅用于"归档月包读不到"时的兜底标注。
+fn prev_weekday(d: &str) -> String {
+    let Some((mut y, mut m, mut dd)) = parse_ymd(d) else {
+        return d.to_string();
+    };
+    for _ in 0..7 {
+        if weekday_mon0(y, m, dd) < 5 {
+            break;
+        }
+        if dd > 1 {
+            dd -= 1;
+        } else {
+            if m == 1 {
+                y -= 1;
+                m = 12;
+            } else {
+                m -= 1;
+            }
+            dd = cal_month_len(y, m);
+        }
+    }
+    format!("{y:04}-{m:02}-{dd:02}")
+}
+
+/// 归档月基准（2026-10-03 全项目 review **MDT-04**；纯函数 —— 离线可判定）。
+pub(crate) struct ArchiveBasis {
+    /// 基准日 "YYYY-MM-DD"（**长度必须 10**：调用侧按它算 basis_fact）
+    pub day: String,
+    /// `archive_max_trade_time`（正常）| `calendar_weekday_approx`（月包读不到的退化）
+    pub source: &'static str,
+    /// 归档月 == 今天所在月 ⇒ 该月还没走完，基准只是"库内已有的最大交易日"
+    pub month_in_progress: bool,
+    pub note: String,
+}
+
+/// 归档月基准推导（纯函数）。
+///
+/// 🔴 **MDT-04**：基准曾取**日历末日** —— 2026-10 归档后基准 = `2026-10-31`（**周六**），
+/// 而该月最后一个交易日是 10-30 ⇒ 11-01 归档完 2026-10，biz/index 两节齐报 stale、
+/// status 退 1（**假 FAIL**，每逢月末落在周末/假期必现）。
+/// 现取**该月库内实际最大交易日**（读归档月包的 `max(trade_time)`）；仅当月包读不到时
+/// 退化为"日历末日回退到最近工作日"，且 `source` 标出来、由调用侧**不给绿灯**（fail-closed）。
+///
+/// 同时区分两种状态：`month_in_progress`（归档月 == 今天所在月 ⇒ 该月尚未走完）与
+/// 已闭合月（落后即**真落后**）。
+pub(crate) fn archive_basis(
+    ym: &str,
+    cal_last: &str,
+    db_last: Option<&str>,
+    today: &str,
+) -> ArchiveBasis {
+    let in_progress = today.len() >= 7 && &today[..7] == ym;
+    let usable = db_last
+        .filter(|d| parse_ymd(d).is_some() && d.len() == 10 && &d[..7] == ym && *d <= cal_last);
+    match usable {
+        Some(d) => ArchiveBasis {
+            day: d.to_string(),
+            source: "archive_max_trade_time",
+            month_in_progress: in_progress,
+            note: if in_progress {
+                format!(
+                    "月 {ym} 已归档为 data.parquet；**归档月尚未走完**（今天 {today}）\
+                     ⇒ 基准取库内已有的最大交易日 {d}"
+                )
+            } else {
+                format!("月 {ym} 已归档为 data.parquet（基准=该月实际最大交易日 {d}，非日历末日）")
+            },
+        },
+        None => {
+            let fb = prev_weekday(cal_last);
+            ArchiveBasis {
+                day: fb.clone(),
+                source: "calendar_weekday_approx",
+                month_in_progress: in_progress,
+                note: format!(
+                    "⚠ 月 {ym} 已归档，但月包 max(trade_time) 读不到 ⇒ 基准退化为该月最后一个\
+                     工作日 {fb}（日历近似，非交易日历）"
+                ),
+            }
+        }
+    }
+}
+
+/// 归档月包 `<ym>/data.parquet` 的**实际最大交易时刻**的日期部分（只读）。
+///
+/// 实测（2026-08 月包 0.59GB / 2,801 万行）：`max(trade_time)` 仅 4ms —— parquet 行组统计
+/// 直接给出，不扫全表。失败返回 Err（调用侧退化为日历近似且**不给绿灯**）。
+fn archive_pack_last_day(ym: &str) -> Result<String, String> {
+    let p = format!("F:/A-data/parquet_v2/1min/{ym}/data.parquet");
+    let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+    crate::harden(&conn).map_err(|e| e.to_string())?;
+    let v: Option<String> = conn
+        .query_row(
+            &format!("SELECT CAST(max(trade_time) AS VARCHAR) FROM read_parquet('{p}')"),
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string().replace('\n', " "))?;
+    let s = v.ok_or_else(|| "月包为空（max(trade_time) 为 NULL）".to_string())?;
+    // 用 ts_minutes 验证整串时间戳可解析（顺带把日期部分切出来）
+    if ts_minutes(&s).is_none() {
+        return Err(format!("max(trade_time) 不是可解析的时间戳: {s}"));
+    }
+    let day: String = s.chars().take(10).collect();
+    if parse_ymd(&day).is_none() {
+        return Err(format!("max(trade_time) 日期部分异常: {s}"));
+    }
+    Ok(day)
+}
+
 /// 事实层:parquet_v2\1min 最新月目录里的最新日切片(glob 规避 *.parquet,硬约束 2)
 fn sec_fact() -> Section {
     let root = Path::new("F:/A-data/parquet_v2/1min");
@@ -138,29 +347,39 @@ fn sec_fact() -> Section {
             // （归档当月已删日文件、新月份还没数据）。2026-10-01 实测月度归档 2589 天
             // → 当时 status 的 `fact_1min` 正是 `2026-09 (归档)`。
             //
-            // 归档月的**最后一天**是该月数据的下界（已全部归档），拿它当基准是安全的：
-            // 只会让"落后"更容易被报出来，不会掩盖。
-            let (y, m) = (
-                ym[..4].parse::<i32>().unwrap_or(1970),
-                ym[5..7].parse::<u32>().unwrap_or(1),
-            );
-            let last_day = match m {
-                1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-                4 | 6 | 9 | 11 => 30,
-                _ => {
-                    if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 {
-                        29
-                    } else {
-                        28
-                    }
-                }
-            };
+            // 🔴 但 A5 的修法本身又留了一个坑（**MDT-04**，2026-10-03 全项目 review）：
+            // 基准取的是**日历末日** —— 2026-10 归档后基准 = `2026-10-31`（**周六**），
+            // 而该月最后一个交易日是 10-30 ⇒ 11-01 归档完 2026-10，biz/index 两节齐报
+            // stale、status 退 1 —— **假 FAIL**（月末落在周末/假期必现）。
+            //
+            // 现取**该月库内实际最大交易日**：直接读归档月包 `data.parquet` 的
+            // `max(trade_time)`（只读；实测 2026-08 月包 0.59GB/2801 万行取 max 仅 4ms，
+            // 走行组统计）—— 拿到的就是"事实层真正有的最后一天"，既不会假 FAIL（周末），
+            // 也不会假 OK（假期后整周都算落后）。
+            // 月包读不到时不退回日历末日（那两头的错都会犯），而是判 Missing + 退 1
+            // （fail-closed），人读视图里写清原因。
+            let cal_last = cal_last_day(ym);
+            let pack = archive_pack_last_day(ym);
+            let basis = archive_basis(ym, &cal_last, pack.as_deref().ok(), &today_utc());
+            if basis.source == "archive_max_trade_time" {
+                return Section {
+                    name: "fact_1min",
+                    st: St::Ok,
+                    latest: basis.day.clone(),
+                    note: basis.note.clone(),
+                    detail: json!({"month": ym, "archived": true, "basis_from_archive": true,
+                                   "basis_day": basis.day, "basis_source": basis.source,
+                                   "archive_month_in_progress": basis.month_in_progress}),
+                };
+            }
+            let why = pack.as_ref().err().cloned().unwrap_or_default();
             return Section {
                 name: "fact_1min",
-                st: St::Ok,
-                latest: format!("{ym}-{last_day:02}"),
-                note: format!("月 {ym} 已归档为 data.parquet（基准取该月最后一日）"),
-                detail: json!({"month": ym, "archived": true, "basis_from_archive": true}),
+                st: St::Missing,
+                latest: String::new(),
+                note: format!("{}（月包读取失败：{why}）", basis.note),
+                detail: json!({"month": ym, "archived": true, "basis_from_archive": true,
+                               "basis_source": basis.source, "archive_pack_read_ok": false}),
             };
         }
     }
@@ -916,4 +1135,81 @@ pub fn cmd_status(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(1);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn civil_and_weekday_helpers() {
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(weekday_mon0(1970, 1, 1), 3, "1970-01-01 是周四");
+        assert_eq!(weekday_mon0(2026, 10, 31), 5, "2026-10-31 是周六");
+        assert_eq!(weekday_mon0(2026, 10, 30), 4, "2026-10-30 是周五");
+        assert_eq!(cal_last_day("2026-10"), "2026-10-31");
+        assert_eq!(cal_last_day("2026-02"), "2026-02-28");
+        assert_eq!(cal_last_day("2024-02"), "2024-02-29");
+        assert_eq!(prev_weekday("2026-10-31"), "2026-10-30");
+        assert_eq!(prev_weekday("2026-10-30"), "2026-10-30");
+        assert_eq!(
+            prev_weekday("2026-05-01"),
+            "2026-05-01",
+            "只认周末，不认节假日"
+        );
+        let base = days_from_civil(2026, 10, 3) * 1440 + 5;
+        assert_eq!(ts_minutes("2026-10-03 00:05:00"), Some(base));
+        assert_eq!(ts_minutes("2026-10-03 00:05:00.123456"), Some(base));
+        assert_eq!(ts_minutes("junk"), None);
+        assert_eq!(ts_minutes("2026-13-01 00:00:00"), None);
+    }
+
+    /// **MDT-04**（2026-10-03 全项目 review）：归档月基准原先取**日历末日**
+    /// ⇒ 2026-10 归档后基准 = 2026-10-31（**周六**），而实际最大交易日是 10-30
+    /// ⇒ biz/index 齐报 stale、status 退 1 —— 假 FAIL。
+    #[test]
+    fn archive_basis_uses_last_trading_day_not_calendar_end() {
+        let b = archive_basis("2026-10", "2026-10-31", Some("2026-10-30"), "2026-11-01");
+        assert_eq!(b.day, "2026-10-30", "基准不能是日历末日（周六）");
+        assert_eq!(b.source, "archive_max_trade_time");
+        assert!(!b.month_in_progress);
+        // 修前行为（基准 = 2026-10-31）：最新日 10-30 会被判 stale —— 这就是那个假 FAIL
+        assert_eq!(
+            cmp_status("2026-10-30", Some("2026-10-31")).0.tag(),
+            "stale"
+        );
+        // 修后：同一份数据不再假 FAIL
+        assert_eq!(cmp_status("2026-10-30", Some(&b.day)).0.tag(), "ok");
+        // 真落后仍要报出来
+        assert_eq!(cmp_status("2026-10-15", Some(&b.day)).0.tag(), "stale");
+        // 归档月 == 今天所在月，说明该月还没走完（另一条基准）
+        let ip = archive_basis("2026-10", "2026-10-31", Some("2026-10-15"), "2026-10-20");
+        assert_eq!(ip.day, "2026-10-15");
+        assert!(ip.month_in_progress);
+        assert!(ip.note.contains("尚未走完"), "{}", ip.note);
+        // 已闭合月：不标 in_progress
+        let cl = archive_basis("2026-09", "2026-09-30", Some("2026-09-30"), "2026-10-03");
+        assert!(!cl.month_in_progress);
+        assert_eq!(cl.day, "2026-09-30");
+    }
+
+    /// 月包读不到 ⇒ 退化标记必须显式（source=calendar_weekday_approx），且退化基准也跳过周末；
+    /// 调用侧据此判 Missing + 退 1（fail-closed），**不许静默用错基准**。
+    #[test]
+    fn archive_basis_degrades_loudly_without_pack() {
+        let b = archive_basis("2026-10", "2026-10-31", None, "2026-11-01");
+        assert_eq!(b.source, "calendar_weekday_approx");
+        assert_eq!(b.day, "2026-10-30", "退化也要跳过周末");
+        assert!(b.note.contains("读不到"), "{}", b.note);
+        // 越界/异常输入一律不采用：读到上个月、读到垃圾、超过日历末日
+        for bad in [
+            Some("2026-09-30"),
+            Some("garbage"),
+            Some("2026-11-02"),
+            Some("2026-10-3"),
+        ] {
+            let x = archive_basis("2026-10", "2026-10-31", bad, "2026-11-01");
+            assert_eq!(x.source, "calendar_weekday_approx", "不接受 {bad:?}");
+        }
+    }
 }
