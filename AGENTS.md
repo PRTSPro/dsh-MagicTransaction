@@ -33,7 +33,7 @@
 | v2 管线配方（日更十步 / 质检 / 财务） | .agents/docs/高频任务配方.md |
 | CLI 接口规范（envelope schema=1 / 退出码 0-3 / status 口径） | .agents/docs/CLI接口规范.md |
 | 已知陷阱全集（动手前命中场景先查） | .agents/docs/已知陷阱.md |
-| **全项目门禁 / 交付前自检**（数据层 T1~T10 · 池库 · **加密域** · 技能 · 健康检查 · 策略层 8 套件 · Rust 四环） | `scripts\v2\质检\门禁.py [--fast] [--json]`（2026-10-01 review #28 新增；**2026-10-02 加入加密域（第 8 个）与「制品新鲜度」（第 9 个）**） |
+| **全项目门禁 / 交付前自检**（数据层 T1~T10 · 池库 · **加密域** · 技能 · 健康检查 · **财务质检（PIT）** · **落地回归** · 策略层 9 套件 · Rust 四环） | `scripts\v2\质检\门禁.py [--fast] [--json]`（2026-10-01 review #28 新增；2026-10-02 加入加密域与「制品新鲜度」；**2026-10-03 review 再补「财务质检（PIT 事件表）」与「落地脚本回归」→ 共 12 域**） |
 | 工作区目录 / 命名 / 存放边界细则 | .agents/docs/文件与工作区约定.md |
 | sim_train 迁移进度 / 契约映射（Python→Rust） | .agents/docs/sim_train迁Rust契约映射.md |
 | 回测产物规范（策略层，参照 CHESHI 规则） | .agents/docs/回测产物规范.md |
@@ -62,7 +62,7 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4311 交易日，202
 `long_short`（多空比三口径）/ `taker_ratio`（主动买卖量）/ `symbol_meta`（标的静态信息）/ `import_log`（幂等账本）；
 落地 = `scripts\v2\落地\加密日更.py`（Python，属"拉取"职责；**日更序列 ⑥b 步**，见
 `.agents\skills\data-cli\references\日更十步.md`），查询与面板 = `md_tools crypto status|query|overview`，
-质检 = `scripts\v2\质检\加密质检.py`（C1~C8，**已挂 `门禁.py` 第 8 个域**；`--online` 加抽样对拍）；
+质检 = `scripts\v2\质检\加密质检.py`（C1~C8，**已挂 `门禁.py`**；`--online` 加抽样对拍）；
 `md_tools status` 增第 8 节 `crypto`（**只报不判** —— 加密与 A 股故障域不串线）。
 > ⚠️ **`status` 的"落后"按更新节奏判，不按数据粒度判**（2026-10-02 修正）：加密在日更里是
 > **每日一步**，缺省基准 **26h**（`crypto status --cadence-hours N` 可覆盖）。首版按"连续行情"
@@ -218,6 +218,36 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4311 交易日，202
 > 账本按滑点价收保证金 —— 实测需 1,000,000.03/可用 1,000,000.00；改它会变动全部既有 run 的
 > size 口径，故留作显式已知项）；平仓一律 maker 费率（可用 `--maker-rate 0.0005` 对齐）；
 > 强平惩罚费恒 0 且无 CLI 入口；账本轨档位表生产零消费者。
+> **全项目深度审查（2026-10-03，第 3 轮：6 批 / ~124 子代理 / 82 条 → 3 critical）**：
+> 报告 `工作区\深度review_20261003\审查报告_全项目_20261003.md`，**本轮已修 3 critical + 5 high
+> + 一批 medium**（全部配可证伪回归并"验牙"，细节见各提交信息与
+> `工作区\深度review_20261003\_fix\`）：
+> 🔴 **C-1 公告流四关键词互删**：`ann_disclosure` 由 4 个关键词共写，merge 却是「删整窗+只插本关键词」
+> ⇒ 后写的删掉先写的（实测窗口 503 → 304）、状态照常推进。已改**按表聚合一次写入** + **写后读回核对**
+> （fail-closed）；重跑 20260715~20261003：ann_forecast 709→752 / ann_express 25→46 /
+> **ann_disclosure 311→12,792**（四类 report_type 齐）。
+> 🔴 **C-2 加密 manage 止损被执行成开仓**：决策契约新增 **`reduce_only`**（v4 可选列）——
+> `ctx.close()` 的平仓单带 true，引擎对这类决策**只允许平掉反向持仓**（空仓/同向一律拒单）。
+> 根因：两遍管线的 manage 读**冻结参考态**、与终跑实时态分叉，而加密是目标方向协议
+> （`buy` 空仓=开多/持多=加多）⇒ 实测真实 run 125 笔成交**全是 buy**、0 笔平仓、仓位放大 8~11 倍。
+> 🔴 **C-3 财务 PIT 视图 inner ASOF JOIN 丢 17.7% 事件**：`lag_p`/`ly` 改 `ASOF LEFT JOIN`；
+> `ev1` 的 `arg_max` 改 `first(... ORDER BY end_date DESC)`（arg_max 忽略 NULL ⇒ 借更早报告期值，FIN-04）。
+> fin_ttm_ev 211,344 → **234,123 行**；财务质检补 **T5.PIT 事件级守恒（ly==ttm）** 并**挂进门禁**。
+> 🟠 **F-XD-02 北交所除权事件恒取不到**：`market_of` 只有沪/深市场号，92xxxx.BJ 被当沪市查 ⇒ xdxr 表
+> BJ **0 行**（因子表却有 351 只 BJ）。已映射 `MARKET_BJ=2` + BJ 前收改走事实层 1min；
+> 重跑：事件 63,396 → **66,867 行**（**BJ 0 → 3,423 条 / 330 只**）；T4 补"BJ 为 0 即 FAIL"。
+> 🟠 **QC-01 无任何"标的集合"判据**：北交所自 2026-09-21 整板消失（343 只 / ≈57.9 万行）而 T1~T10 全绿。
+> T5 补三档判据（相邻日骤降 / 整板消失 / 板块覆盖 vs `has_data`）；已知项须用
+> `ADATA_QC_BOARD_GAP_EXEMPT=BJ` **显式登记**才能静音（⚠️ 当前 T5 因此**报 FAIL** —— 这是设计意图）。
+> 🟠 **MDT-01 `build-ind --out` 假旗标**（只解析不生效）⇒ 改**显式拒绝非注册目录**；
+> 🟠 **MINE-01 五件套缺省与文档相反**（`fill_mode=close`/`defer_max=0`/`sell_fill=跟随`）⇒ 对齐
+> 《契约速查》（`next_open`/`3`/`close`）；`capital` 不动缺省值改为留痕；`run.json` 增
+> `effective_params`（引擎自报生效值 + `defaults_applied`）；
+> 🟠 **POOL-01 中证链静默剔除"自X退市日起"事件** ⇒ 标的从 1900 起永久在池、csi800_pit 单时点 798
+> 持续 917 天。已按 `delist_date` 回填（回填不出的**不落库+告警**），重建后恢复 **800**；
+> 🟠 **池库遗留探针池** + 体检补三条卫生断言；⚪ **A 股跨实现差分转正为套件**（见上）。
+> 另有 medium 若干（加密报告资金费口径/bankrupt/`ctx.bars` 别名/T2 归档残差/财务免费源 `--期`
+> 强制重导/加密日更守门/指数 `--json` 死开关…）与一批文档漂移修正。
 >
 > **回测冻结 K 线库 `ducklake_bt\` 已于 2026-09-29 退役删除**（2026-09-27 新增 → 2026-09-29 迁 lake
 > 完成并逐表对拍 PASS：8 表 / `day_qfq` 1,467 万行 · `min5_qfq` 5.35 亿行、2016~2026 **前复权**
@@ -383,9 +413,11 @@ review #56 的数，原写"16 个脚本"曾把 `lakedb.py` 里的**定义**也�
    `ducklake_bt` 冻结库退役删除、`bars="kline"` fail fast；新增收益率路径 oracle
    `apps\strategy\returns_oracle.py`（因子研究快路径 + 撮合引擎的独立验收基准；**2026-09-30 起有 CLI**：`python -m strategy returns --bars F --weights F`（**须在 `F:\A-data\apps` 下运行**，否则 `No module named strategy`），此前只能 import）；
    策略层测试总入口 **`apps\strategy\tests\run_all.py`**（2026-10-01 review #4 新增：core/manage/universe/loop/reports 5 套件 + **2026-10-02 增 `crypto` / `crypto_xcheck` /
-   `crypto_manage` → 共 8 套件**，逐套件实测（2026-10-02 交付评估修复后）：core 26 / manage 38 /
-   universe 52 / loop 15 / reports 23 / crypto 49 / **crypto_xcheck 18**（本轮补"平仓往返"3 条不变量）/
-   **crypto_manage 43** = **264 例**，退出码可作门禁；
+   `crypto_manage` → 共 8 套件**；**2026-10-03 review 增 `ashare_xcheck`（A 股 engine.rs ↔
+   returns_oracle 跨实现差分，报告称"本轮最值得做的一件"）→ 共 9 套件**，逐套件实测（2026-10-03）：
+   core 26 / manage 41 / universe 52 / loop 15 / reports 40 / crypto 52 / **crypto_xcheck 18** /
+   **crypto_manage 57** / **ashare_xcheck 8** = **309 例**（55 个比较点最大相对误差 4.383e-16），
+   退出码可作门禁；
    `crypto_manage` 含**端到端真跑一次加密两遍管线**（~60s，是套件里最慢的一个））；
    改造记录与三种口径对拍 `工作区\回测复权口径_20260929\实施记录_复权口径改造.md`。
    财务 PIT 口径下推为**口径正本** `apps\strategy\fin_sql\fin_point_views.sql`（事件溯源，
