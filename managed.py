@@ -556,6 +556,11 @@ def write_decisions(df: pd.DataFrame, bars_path: str | os.PathLike,
         if "prio" in d.columns:
             d["prio"] = pd.to_numeric(d["prio"], errors="coerce").astype("Float64")
             sel += ", prio"
+        # reduce_only 条件落盘（契约 v4，2026-10-03 review C-2）：只有加密 manage 平仓单
+        # 会带该列 ⇒ A 股决策文件 schema 与改动前**逐位一致**（引擎按列存在性启用守门）。
+        if "reduce_only" in d.columns:
+            d["reduce_only"] = d["reduce_only"].fillna(False).astype(bool)
+            sel += ", reduce_only"
         con.execute(
             f"COPY (SELECT {sel} FROM dec ORDER BY time, action, ts_code) "
             f"TO '{p}' (FORMAT PARQUET)")
@@ -638,6 +643,14 @@ def merge(entries: pd.DataFrame, mgr: ManageResult,
     _cols = ["ts_code", "time", "action", "qty", "frac", "note"]
     if "prio" in df.columns:
         _cols.append("prio")
+    # reduce_only（契约 v4，2026-10-03 review C-2）：**只有加密 manage 产**（`ctx.close()`
+    # 发的平仓单带 true）。条件透传，理由与 prio 同：A 股两侧都不带该列 ⇒ 输出 schema
+    # 与改动前逐位一致；而加密侧两侧都带 ⇒ 引擎 input.rs 按列存在性启用「仅减仓」守门，
+    # 把"参考态与终跑分叉后变成反向开仓"的陈旧平仓单改成**拒单**（可见、可计数）。
+    _has_ro = (not mgr.decisions.empty) and ("reduce_only" in mgr.decisions.columns)
+    if _has_ro:
+        _cols.append("reduce_only")
+        df["reduce_only"] = False          # entries（信号买单）从来不是仅减仓
     # `step`：**同刻同标的同 action 的序号**，只参与下面的去重键、不进 `_cols`（不落盘给引擎）。
     #
     # 🔴 为什么需要它（2026-10-02 审查修的真 bug）：加密的 `ctx.target()` 反手要发
@@ -661,6 +674,8 @@ def merge(entries: pd.DataFrame, mgr: ManageResult,
         mg["frac"] = mg["frac"].astype("Float64")
         if "prio" in df.columns:
             mg["prio"] = pd.NA
+        if _has_ro:
+            mg["reduce_only"] = mg["reduce_only"].fillna(False).astype(bool)
         # manage 侧未声明 step 的（A 股全部、加密非 target 的）也置 NA
         mg["step"] = pd.to_numeric(mg.get("step"), errors="coerce").astype("Int64") \
             if "step" in mg.columns else pd.NA

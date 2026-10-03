@@ -137,6 +137,42 @@ with tempfile.TemporaryDirectory() as td:
     c.close("BTCUSDT")
     ok("持空 close 发 buy", c._decisions[-1]["action"] == "buy", c._decisions[-1])
 
+# ------------------------------------------------ ②b 🔴 平仓单带 reduce_only（C-2）
+print("\n== ②b reduce_only：平仓单必须带位（2026-10-03 审查 C-2）==")
+# 原 bug：`close()` 的 action 由**冻结参考态**的方向决定，而终跑实时态可能分叉；
+# 加密引擎是目标方向协议（空仓 buy = 开多、持多 buy = 加多）⇒ 陈旧的平仓单变成反向开仓。
+# 实测真实 run：125 笔成交全是 buy、0 笔平仓，仓位比参考态放大 8~11 倍。
+with tempfile.TemporaryDirectory() as td:
+    c = _ctx(_mk_state(Path(td) / "s"))          # 持多
+    c.close("BTCUSDT", reason="止损")
+    d0 = c._decisions[-1]
+    ok("🔴 close 的决策带 reduce_only=True", d0.get("reduce_only") is True, d0)
+
+with tempfile.TemporaryDirectory() as td:
+    c = _ctx(_mk_state(Path(td) / "s"))
+    c.open("BTCUSDT", "long", frac=0.5, reason="加仓")
+    ok("open 的决策不带位（加仓是允许的）",
+       c._decisions[-1].get("reduce_only") is False, c._decisions[-1])
+
+with tempfile.TemporaryDirectory() as td:
+    c = _ctx(_mk_state(Path(td) / "s"))          # 持多 → 反手
+    c.target("BTCUSDT", "short")
+    ok("反手：平旧步带位、开新步不带",
+       c._decisions[0]["reduce_only"] is True and c._decisions[1]["reduce_only"] is False,
+       c._decisions)
+
+with tempfile.TemporaryDirectory() as td:
+    pos = pd.DataFrame([{
+        "symbol": "BTCUSDT", "time": "2026-10-01 00:00:00", "date": "2026-10-01",
+        "size": 0.5, "direction": "short", "entry_price": 100.0,
+        "entry_time": "2026-09-30 00:00:00", "leverage": 2.0, "margin": 25.0,
+        "mark_price": 110.0, "unrealized": -5.0}])
+    c = _ctx(_mk_state(Path(td) / "s2", positions=pos))
+    c.close("BTCUSDT", reason="空头止损")
+    ok("持空 close 发 buy 且带位（平空，不是开多）",
+       c._decisions[-1]["action"] == "buy"
+       and c._decisions[-1]["reduce_only"] is True, c._decisions[-1])
+
 # ---------------------------------------------------------------- ③ target 反手
 print("\n== ③ target()：反手自动展开两条 ==")
 with tempfile.TemporaryDirectory() as td:
@@ -291,6 +327,37 @@ with tempfile.TemporaryDirectory() as td:
     out3 = merge(entries, mgr3)
     ok("A 股式决策表（无 step 列）行为不变",
        len(out3.loc[out3["action"] == "sell"]) == 1, out3.to_dict("records"))
+
+# ------------------------------------------------ ⑤c reduce_only 经 merge（C-2）
+print("\n== ⑤c reduce_only 经 merge：加密透传 / A 股 schema 不变 ==")
+with tempfile.TemporaryDirectory() as td:
+    c = _ctx(_mk_state(Path(td) / "s"))          # 持多
+    c.close("BTCUSDT", reason="止损")
+    mgr_c = _Mgr(pd.DataFrame(c._decisions,
+                              columns=["ts_code", "time", "action", "qty", "frac", "note",
+                                       "reduce_only"]))
+    entries = pd.DataFrame([
+        {"ts_code": "ETHUSDT", "time": "2026-09-30 00:00:00", "action": "buy",
+         "qty": None, "frac": None, "note": ""}])
+    out = merge(entries, mgr_c)
+    ok("加密路径：merge 输出含 reduce_only 列", "reduce_only" in out.columns,
+       list(out.columns))
+    if "reduce_only" in out.columns:
+        row_sell = out.loc[out["action"] == "sell"]
+        row_entry = out.loc[out["ts_code"] == "ETHUSDT"]
+        ok("manage 平仓行 = True、entries 行 = False",
+           bool(row_sell["reduce_only"].iloc[0]) is True
+           and bool(row_entry["reduce_only"].iloc[0]) is False,
+           out[["ts_code", "action", "reduce_only"]].to_dict("records"))
+
+    # A 股口径（决策表无该列）⇒ 输出不得多出列（schema 与改动前逐位一致）
+    mgr_a = _Mgr(pd.DataFrame([
+        {"ts_code": "BTCUSDT", "time": "2026-10-01 00:00:00", "action": "sell",
+         "qty": None, "frac": None, "note": "a"}],
+        columns=["ts_code", "time", "action", "qty", "frac", "note"]))
+    out_a = merge(entries, mgr_a)
+    ok("A 股路径：输出不含 reduce_only（schema 不变）",
+       "reduce_only" not in out_a.columns, list(out_a.columns))
 
 # ---------------------------------------------------------------- ⑥ 端到端
 print("\n== ⑥ 端到端：真跑一次加密两遍管线 ==")

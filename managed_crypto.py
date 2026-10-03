@@ -269,7 +269,8 @@ class CryptoManageCtx:
     # ---------- 决策 ----------
 
     def _emit(self, symbol: str, action: str, *, frac: float | None,
-              reason: str, at: str | None, step: int | None = None) -> None:
+              reason: str, at: str | None, step: int | None = None,
+              reduce_only: bool = False) -> None:
         self._decisions.append({
             "ts_code": symbol,               # 决策契约的通用键；加密域承载 symbol
             "time": str(at or self.today),
@@ -277,6 +278,11 @@ class CryptoManageCtx:
             "qty": None,                     # 加密小数仓位走 frac（引擎 qty 是 i64）
             "frac": None if frac is None else float(frac),
             "note": reason,
+            # `reduce_only`（契约 v4，2026-10-03 review C-2）：**平仓单必须带** ——
+            # 本模块的 `pos()` 读的是冻结参考态，与终跑实时态可能分叉，而加密引擎是
+            # 目标方向协议（空仓 buy = 开多、持多 buy = 加多）⇒ 不带这个位，陈旧的
+            # 平仓单就会变成反向开仓（实测终跑 125 笔成交全是 buy、0 笔平仓）。
+            "reduce_only": bool(reduce_only),
             # `step`：**同刻同标的同 action 的序号** —— 让「刻意多步」与「重复决策」
             # 在 `merge` 的去重里能区分开（详见 managed.merge 的注释）。
             # 只有 `target()` 反手会用到（0=平旧、1=开新）；其余决策为 None。
@@ -292,13 +298,20 @@ class CryptoManageCtx:
         空仓直接报错，避免"想平仓结果开了空"。
 
         `step` 由 `target()` 内部传入（同刻多步的序号）；策略直接调用时留空。
+
+        🔴 **决策带 `reduce_only=True`**（2026-10-03 review C-2）：本方法的 action 由
+        `self.pos()`（**冻结参考态**）的方向决定，而终跑实时态可能与参考态分叉 ——
+        没有这个位，一条"本意平空"的 buy 在空仓/持多的终态里会变成**开多/加多**。
+        引擎对 reduce_only 的决策只允许「平掉反向持仓」，空仓或同向**一律拒单**
+        （进 rejects 可观测），这才是平仓语义的可靠兜底。
         """
         p = self.pos(symbol)
         if p is None:
             raise BadArgs(f"ctx.close({symbol}) 但当前未持有 —— 空仓发 sell 会**开空**，"
                           f"不是平仓。要开仓请用 ctx.open()/ctx.target()")
         self._emit(symbol, "sell" if p["direction"] == "long" else "buy",
-                   frac=None, reason=reason or "平仓", at=at, step=step)
+                   frac=None, reason=reason or "平仓", at=at, step=step,
+                   reduce_only=True)      # 🔴 C-2：引擎侧只允许「平掉反向持仓」
 
     def open(self, symbol: str, direction: str, frac: float | None = None,
              reason: str = "", at: str | None = None,
@@ -377,6 +390,7 @@ def run_manage_crypto(strategy: LoadedStrategy, state_dir: str | os.PathLike,
             raise BadArgs(f"manage(ctx) 执行失败 @ {t}：{type(e).__name__}: {e}") from e
         decisions.extend(ctx._decisions)  # noqa: SLF001 —— 同一模块内的收集
     dec = pd.DataFrame(decisions,
-                       columns=["ts_code", "time", "action", "qty", "frac", "note", "step"])
+                       columns=["ts_code", "time", "action", "qty", "frac", "note", "step",
+                                "reduce_only"])
     return CryptoManageResult(decisions=dec, events=len(events),
                               seconds=time.perf_counter() - t0)
