@@ -969,7 +969,10 @@ mod tests {
     #[test]
     fn ind_out_flag_only_accepts_registered_dir() {
         assert!(check_ind_out("F:/A-data/ducklake_ind").is_ok());
-        assert!(check_ind_out("F:\\A-data\\ducklake_ind\\").is_ok(), "反斜杠/尾斜杠归一");
+        assert!(
+            check_ind_out("F:\\A-data\\ducklake_ind\\").is_ok(),
+            "反斜杠/尾斜杠归一"
+        );
         assert!(check_ind_out("F:/A-data/ducklake_ind/").is_ok());
 
         let e = check_ind_out("C:/tmp/empty_lake").unwrap_err();

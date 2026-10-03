@@ -1347,7 +1347,11 @@ mod tests {
         let (b, d) = fixture_reduce(&bars, &dec);
         let store = Store::open_ex(&b, &d, None).expect("open");
         let s = run(&store, &cfg()).expect("run");
-        assert!(s.trades.is_empty(), "不得开仓（本意是平仓）: {:?}", s.trades);
+        assert!(
+            s.trades.is_empty(),
+            "不得开仓（本意是平仓）: {:?}",
+            s.trades
+        );
         assert_eq!(s.rejects.len(), 1, "{:?}", s.rejects);
         assert!(
             s.rejects[0].reason.contains("reduce_only"),
@@ -1418,7 +1422,12 @@ mod tests {
         let s = run(&store, &cfg()).expect("run");
         assert_eq!(s.trades.len(), 2, "{:?}", s.rejects);
         assert_eq!(s.trades[1].action, "close", "第一次平多成功");
-        assert_eq!(s.rejects.len(), 1, "重复的那条被拒（不得开空）: {:?}", s.rejects);
+        assert_eq!(
+            s.rejects.len(),
+            1,
+            "重复的那条被拒（不得开空）: {:?}",
+            s.rejects
+        );
         assert!(
             s.rejects[0].reason.contains("reduce_only"),
             "{:?}",
