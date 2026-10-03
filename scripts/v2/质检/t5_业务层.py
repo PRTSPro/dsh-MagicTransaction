@@ -17,6 +17,7 @@ for _stream in (_sys_enc.stdout, _sys_enc.stderr):
         pass
 _KNOWN_FLAGS = ("--json",)   # CLI 参数白名单（2026-09-30 审计 P0-2）
 
+import os
 from pathlib import Path
 
 from _common import duck, out
@@ -200,8 +201,72 @@ def main():
         n_g, n_r = con.execute(
             "SELECT COUNT(*), SUM(gap_rows) FROM biz.factor_gap").fetchone()
         out(f"  factor_gap: {n_g} 只 / {n_r:,} 行缺口")
+
+    # --- 4b 标的集合判据（2026-10-03 review QC-01）---
+    # 背景：北交所分钟数据自 2026-09-21 起**整板消失**（09-18 有 343 只 / 82,663 行，
+    # 09-21 起 0 只 / 0 行，至 09-30 仍 0 ⇒ 累计 ≈57.9 万行，且每交易日继续少 ≈8.3 万行），
+    # 而 **T1~T10 与门禁 10 域里没有任何"标的集合"判据能发现它**：
+    #   import_log 与 biz 逐日相等（两侧同源自减）、factor_gap 两侧同源自减、
+    #   stock_universe.has_data 这 345 码仍 345/345。
+    # 本判据补这一课：① 相邻入库日的标的数**骤降**；② 某板块**整板消失**；
+    # ③ 板块覆盖 vs `stock_universe.has_data`（按板块缺失率，个股停牌是噪声故不逐只判）。
+    # 已知项登记（例外白名单，逗号分隔市场后缀）：ADATA_QC_BOARD_GAP_EXEMPT=BJ
+    #   —— 与「对拍规范」的例外登记同精神：显式登记才能静音，不许默默忽略。
+    exempt = {x.strip().upper() for x in
+              os.environ.get("ADATA_QC_BOARD_GAP_EXEMPT", "").split(",") if x.strip()}
+    days = [r[0] for r in con.execute(
+        "SELECT DISTINCT trade_date FROM biz.import_log WHERE freq='1min' "
+        "ORDER BY trade_date DESC LIMIT 2").fetchall()]
+    if len(days) >= 2:
+        stat = {}
+        for d in days:
+            lo, hi = f"DATE '{d}'", f"DATE '{d}' + INTERVAL 1 DAY"
+            r = con.execute(f"""
+                SELECT COUNT(DISTINCT ts_code),
+                       COUNT(DISTINCT CASE WHEN ts_code LIKE '%.BJ' THEN ts_code END),
+                       COUNT(DISTINCT CASE WHEN ts_code LIKE '%.SH' THEN ts_code END),
+                       COUNT(DISTINCT CASE WHEN ts_code LIKE '%.SZ' THEN ts_code END)
+                  FROM biz.minute_1_adj
+                 WHERE trade_time >= {lo} AND trade_time < {hi}""").fetchone()
+            stat[d] = {"n": int(r[0]), "BJ": int(r[1]), "SH": int(r[2]), "SZ": int(r[3])}
+        d1, d0 = days[0], days[1]                    # d1 较新
+        s1, s0 = stat[d1], stat[d0]
+        out(f"  标的集合: {d0} {s0['n']:,} 只 → {d1} {s1['n']:,} 只"
+            f"(BJ {s0['BJ']}→{s1['BJ']}, SH {s0['SH']}→{s1['SH']}, SZ {s0['SZ']}→{s1['SZ']})")
+        if s0["n"] - s1["n"] > 20 and s1["n"] < s0["n"] * 0.99:
+            fails.append(f"标的集合骤降: {d0} {s0['n']:,} → {d1} {s1['n']:,}"
+                         f"（整批标的消失，先查数据源通道）")
+        for mkt in ("BJ", "SH", "SZ"):
+            if s0[mkt] > 0 and s1[mkt] == 0:
+                msg = f"板块 .{mkt} 整板消失: {d0} {s0[mkt]} 只 → {d1} 0 只"
+                if mkt in exempt:
+                    out(f"    [豁免] {msg}（ADATA_QC_BOARD_GAP_EXEMPT）")
+                else:
+                    fails.append(msg + "（新断更？查数据源；已知项请登记例外）")
+        if "stock_universe" in tabs:
+            uni = {m: int(n) for m, n in con.execute(
+                "SELECT right(ts_code, 2) AS mkt, COUNT(*) FROM biz.stock_universe "
+                "WHERE has_data GROUP BY 1").fetchall()}
+            lo, hi = f"DATE '{d1}'", f"DATE '{d1}' + INTERVAL 1 DAY"
+            act = {m: int(n) for m, n in con.execute(f"""
+                SELECT right(ts_code, 2) AS mkt, COUNT(DISTINCT ts_code)
+                  FROM biz.minute_1_adj
+                 WHERE trade_time >= {lo} AND trade_time < {hi} GROUP BY 1""").fetchall()}
+            for mkt, n_uni in sorted(uni.items()):
+                n_act = act.get(mkt, 0)
+                gap = n_uni - n_act
+                if gap > 50 and gap > n_uni * 0.2:
+                    msg = (f"板块 .{mkt} 最新入库日({d1})只有 {n_act}/{n_uni} 只"
+                           f"（缺 {gap}，{gap / n_uni:.0%}）—— 整板断更？"
+                           f"修复后需 build-biz 重跑该板块")
+                    if mkt in exempt:
+                        out(f"    [豁免] {msg}")
+                    else:
+                        fails.append(msg + "；已知项请用 ADATA_QC_BOARD_GAP_EXEMPT 登记")
     con.close()
 
+    for f in fails:                     # 独立跑时要能直接看到原因（可读性硬性约定 3）
+        out(f"  [FAIL] {f}")
     verdict = "FAIL" if fails else "PASS"
     out(f"  ==> T5 {verdict}")
     return verdict, fails
