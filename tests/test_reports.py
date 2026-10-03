@@ -100,6 +100,10 @@ def main() -> int:
                                        "fill_mode", "sell_fill", "capital", "converge", "params")), m["run"].keys())
         rep = open(os.path.join(rd, "report.md"), encoding="utf-8").read()
         ok("report.md 含绩效与指纹", "+50.00%" in rep and "策略回落" not in rep and "sha256" in rep)
+        # 🔴 A 股报告**不得**出现资金费段（2026-10-03 review `crypto-funding-hidden-in-report`：
+        # 加密专属段只能加密有；A 股 schema 逐字不变）
+        ok("A 股报告不含资金费段（schema 不变）", "资金费" not in rep,
+           [ln for ln in rep.splitlines() if "资金费" in ln][:2])
         ok("equity_curve.csv 表头", open(os.path.join(rd, "equity_curve.csv"), encoding="utf-8").readline().strip() == "date,equity")
         import importlib.util
         if importlib.util.find_spec("matplotlib"):
@@ -125,6 +129,44 @@ def main() -> int:
                                   index_db=os.path.join(root, "缺失.duckdb"))
         b2 = open(os.path.join(rd2, "benchmark_curve.csv"), encoding="utf-8").read()
         ok("无指数库 → 两列回归", "date,return\n" in b2, b2.splitlines()[:2])
+
+    print("[2b] 加密报告：资金费口径/金额必须可见（crypto-funding-hidden-in-report）")
+    # 原症状：report.md 全文无 funding；实测某 run funding_paid=17,976 是交易费 1,109 的
+    # 16 倍，而 real/fixed/off 三口径在报告里长得一样 ⇒ 会被当成同一口径比较。
+    with tempfile.TemporaryDirectory() as root:
+        sfile = os.path.join(root, "s.py")
+        with open(sfile, "w", encoding="utf-8", newline="") as f:
+            f.write("CONFIG={}\n")
+        res_c = {
+            "perf": {"total_return": -0.2, "annualized": -0.5, "max_drawdown": 0.4,
+                     "sharpe": 0.0, "annual_days": 365.0},
+            "stats": {"trades": 100, "rejects": 3, "win_rate": 0.4,
+                      "equity_final": 800000.0, "total_fees": 1109.0},
+            "crypto": {"funding_mode": "real", "funding_paid": 17976.0,
+                       "funding_annualized": 0.0321, "funding_rate_8h": 0.0,
+                       "liquidations": 2, "open_positions": 1, "bankrupt": False},
+            "trades_all": [],
+            "equity": [["2024-01-16", 1000000.0], ["2026-08-28", 800000.0]],
+            "decisions": None,
+        }
+        kw = dict(strategy_path=sfile, out_dir=root, report_root=root, start="20240116",
+                  end="20260828", mode="full", capital=1000000.0, fill_mode="next_open")
+        rd_c = write_run_artifacts(res_c, strategy_name="t_crypto", market="crypto", **kw)
+        rep_c = open(os.path.join(rd_c, "report.md"), encoding="utf-8").read()
+        ok("加密报告含「## 资金费（加密）」段", "## 资金费（加密）" in rep_c,
+           [ln for ln in rep_c.splitlines() if "资金费" in ln][:3])
+        ok("口径 real 可见（不是无声的口径）", "real" in rep_c and "真实费率表" in rep_c)
+        ok("期间实付可见（千分位）", "17,976" in rep_c)
+        ok("交易费对照可见", "1,109" in rep_c)
+        ok("资金费/手续费 倍数可见", "16.2×" in rep_c)
+        ok("年化含义可见（实付口径 + 365 日）",
+           "实付" in rep_c and "+3.21%" in rep_c and "365 日" in rep_c)
+        ok("年化标注按加密口径（不含 244）", "244" not in rep_c)
+        # 同数据换 market=ashare ⇒ 该段必须消失（判据自证：不是无条件打印）
+        rd_a = write_run_artifacts(res_c, strategy_name="t_crypto_a", market="ashare", **kw)
+        rep_a = open(os.path.join(rd_a, "report.md"), encoding="utf-8").read()
+        ok("对照：同数据 market=ashare 时无资金费段",
+           "资金费" not in rep_a, [ln for ln in rep_a.splitlines() if "资金费" in ln][:2])
 
     print("[3] 检索（list_runs + CLI runs list）")
     with tempfile.TemporaryDirectory() as root:

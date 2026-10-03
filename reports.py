@@ -364,6 +364,38 @@ def write_run_artifacts(
         f"| 期末权益 | {stats.get('equity_final')} |",
         f"| 总费用 | {stats.get('total_fees')} |", "",
     ]
+    # ---- 资金费摘要（**仅加密**：2026-10-03 review `crypto-funding-hidden-in-report`）----
+    # 原先 `report.md` **全文无 funding** —— 实测某 run `funding_paid=17,976` 是交易费
+    # `1,109` 的 **16 倍**，而 real/fixed/off 三种口径（`crypto.funding_mode`）在报告里
+    # 长得一模一样（该字段零消费方）⇒ 读报告的人会把三种口径当成同一个数比较
+    # （年化含义随口径变：real = 实付/平均权益×365/天数；fixed = 配置费率×3×365 的**假设值**；
+    # off = 未计资金费）。
+    # ⚠️ **只在 market=="crypto" 时出现** —— A 股报告 schema 逐字不变（有回归钉死）。
+    if _is_crypto:
+        _cr = result.get("crypto") or {}
+        _mode = str(_cr.get("funding_mode") or "")
+        _paid = _cr.get("funding_paid")
+        _fees = stats.get("total_fees")
+        _ann = _cr.get("funding_annualized")
+        _rate8 = _cr.get("funding_rate_8h")
+        _money = lambda v: f"{v:,.2f}" if isinstance(v, (int, float)) else "—"  # noqa: E731
+        _mode_txt = {
+            "real": "real —— 真实费率表（年化 = 实付 / 平均权益 × 365/天数，**实付口径**）",
+            "fixed": f"fixed —— 固定费率 {_rate8}/8h（年化 = 费率 × 3 × 365，**假设值**）",
+            "off": "off —— 已关闭（--no-funding：全程不计资金费）",
+        }.get(_mode, f"{_mode or '未知'}（引擎未给 funding_mode）")
+        _ratio = (f"{float(_paid) / float(_fees):.1f}×"
+                  if isinstance(_paid, (int, float)) and isinstance(_fees, (int, float))
+                  and float(_fees) else "—")
+        lines += ["## 资金费（加密）", "",
+                  "| 项 | 值 |", "|:--|--:|",
+                  f"| 口径 | {_mode_txt} |",
+                  f"| 期间实付 | {_money(_paid)} |",
+                  f"| 年化含义 | {pct(_ann)}（{_annual_days} 日口径） |",
+                  f"| 交易手续费（对照） | {_money(_fees)} |",
+                  f"| 资金费 / 手续费 | {_ratio} |", "",
+                  "> ⚠️ 三种口径（`crypto.funding_mode` = real / fixed / off）的**年化含义不同**，"
+                  "不可跨口径比较；上表口径取自引擎自报值。", ""]
     if mg:
         lines += ["## manage（两遍管线）", "",
                   f"- 事件 {mg.get('events')}　决策 {mg.get('decisions')}　block {mg.get('blocks')}　scale {mg.get('scales')}",
