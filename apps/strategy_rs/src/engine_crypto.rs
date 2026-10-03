@@ -1038,6 +1038,30 @@ fn execute(
     let want_long = d.action == "buy";
     let held = pf.positions.get(code).cloned();
 
+    // --- `reduce_only`（契约 v4，2026-10-03 review C-2）：只允许「平掉反向持仓」---
+    //
+    // 🔴 背景：两遍管线的 manage 读的是**冻结参考态**（pipeline 首轮后冻结 `ref_state`），
+    //    而引擎从初始状态重放 ⇒ 参考态方向与终跑实时方向**可能分叉**。加密是目标方向协议
+    //    （`buy` 空仓=开多 / 持多=加多），于是「参考态持空 ⇒ 发 buy 平空」这条决策在终跑
+    //    会变成**开多/加多**，且没有任何告警 —— 实测终跑 125 笔成交全是 buy、0 笔平仓，
+    //    仓位比参考态放大 8~11 倍。
+    //    有了这层守门，陈旧/重复的平仓单被**拒单**（进 rejects、可观测），而不是反向建仓。
+    if d.reduce_only {
+        match &held {
+            // 反向持仓 → 落到下面的平仓路径，放行
+            Some(p) if (p.direction > 0) != want_long => {}
+            Some(_) => {
+                return Err(
+                    "reduce_only：当前已持同向仓位 —— 该决策的本意是平仓，拒单（不反向加仓）"
+                        .into(),
+                );
+            }
+            None => {
+                return Err("reduce_only：当前空仓 —— 该决策的本意是平仓，拒单（不开新仓）".into());
+            }
+        }
+    }
+
     // --- 反向持仓 → 平掉（目标方向协议）---
     if let Some(p) = &held
         && (p.direction > 0) != want_long
@@ -1261,6 +1285,144 @@ mod tests {
             (close.pnl.unwrap() - round_n(size * 10.0, 4)).abs() < 1e-6,
             "size×(111−101)={}",
             close.pnl.unwrap()
+        );
+    }
+
+    /// 同 [fixture]，但决策带 **reduce_only 列**（契约 v4，2026-10-03 review C-2）。
+    fn fixture_reduce(bars_rows: &[&str], dec_rows: &[&str]) -> (String, String) {
+        let dir = std::env::temp_dir().join(format!(
+            "adata_crypto_ro_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bars = dir.join("bars.parquet");
+        let dec = dir.join("decisions.parquet");
+        let con = Connection::open_in_memory().unwrap();
+        con.execute(
+            &format!(
+                "COPY (SELECT * FROM (VALUES {}) AS v(ts_code, time, open, high, low, close, vol, amount)) \
+                 TO '{}' (FORMAT PARQUET)",
+                rows(bars_rows),
+                bars.to_string_lossy().replace('\'', "''")
+            ),
+            [],
+        )
+        .unwrap();
+        con.execute(
+            &format!(
+                "COPY (SELECT * FROM (VALUES {}) AS v(ts_code, time, action, reduce_only)) \
+                 TO '{}' (FORMAT PARQUET)",
+                rows(dec_rows),
+                dec.to_string_lossy().replace('\'', "''")
+            ),
+            [],
+        )
+        .unwrap();
+        (
+            bars.to_string_lossy().to_string(),
+            dec.to_string_lossy().to_string(),
+        )
+    }
+
+    /// 🔴 2026-10-03 review C-2：`reduce_only` 的 buy 在**空仓**上必须拒单。
+    ///
+    /// 背景：两遍管线的 manage 读**冻结参考态**，与终跑实时态可能分叉；加密引擎是
+    /// 目标方向协议（`buy` 空仓=开多）⇒「参考态持空 → 本意平空的 buy」会变成**开多**。
+    /// 实测真实 run：125 笔成交全是 buy（increase 122 / open 3）、close 与 sell 各 0 笔，
+    /// 仓位比参考态放大 8~11 倍，而报告仍显示「收敛 ✅ / manage_rejects 0」。
+    ///
+    /// 验牙：把 `engine_crypto.rs::execute` 里的 `if d.reduce_only {` 改成 `if false &&`，
+    /// 本用例立刻判红（变成 0 拒单 + 1 笔 open）—— 即"修前 FAILED"。
+    #[test]
+    fn reduce_only_buy_on_flat_is_rejected_not_open_long() {
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,101.0,99.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',100.0,101.0,99.0,100.0,0,0",
+        ];
+        let dec = ["'BTCUSDT','2026-10-01 00:00:00','buy',TRUE"];
+        let (b, d) = fixture_reduce(&bars, &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let s = run(&store, &cfg()).expect("run");
+        assert!(s.trades.is_empty(), "不得开仓（本意是平仓）: {:?}", s.trades);
+        assert_eq!(s.rejects.len(), 1, "{:?}", s.rejects);
+        assert!(
+            s.rejects[0].reason.contains("reduce_only"),
+            "{:?}",
+            s.rejects[0]
+        );
+    }
+
+    /// 🔴 同一序列**不带** reduce_only ⇒ 会被执行成**加仓**（反向对照，也是"修前行为"）。
+    /// 没有这条，"守门"就只是装饰：证明差异确实来自这个位。
+    #[test]
+    fn without_reduce_only_stale_close_becomes_increase() {
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,101.0,99.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',100.0,101.0,99.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:02:00',100.0,101.0,99.0,100.0,0,0",
+        ];
+        let dec = [
+            "'BTCUSDT','2026-10-01 00:00:00','buy',FALSE",
+            "'BTCUSDT','2026-10-01 00:01:00','buy',FALSE",
+        ];
+        let (b, d) = fixture_reduce(&bars, &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let s = run(&store, &cfg()).expect("run");
+        assert_eq!(s.trades.len(), 2, "{:?}", s.rejects);
+        assert_eq!(s.trades[1].action, "increase", "第二条变成加仓");
+        assert!(s.rejects.is_empty(), "{:?}", s.rejects);
+    }
+
+    /// `reduce_only` 的 buy 在**持空**时走正常平仓路径（止损本意）。
+    #[test]
+    fn reduce_only_buy_closes_short_position() {
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,101.0,99.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',100.0,101.0,99.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:02:00',100.0,101.0,99.0,100.0,0,0",
+        ];
+        let dec = [
+            "'BTCUSDT','2026-10-01 00:00:00','sell',FALSE",
+            "'BTCUSDT','2026-10-01 00:01:00','buy',TRUE",
+        ];
+        let (b, d) = fixture_reduce(&bars, &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let s = run(&store, &cfg()).expect("run");
+        assert_eq!(s.trades.len(), 2, "{:?}", s.rejects);
+        assert_eq!(s.trades[0].side, "sell", "先开空");
+        assert_eq!(s.trades[1].action, "close", "再平空");
+        assert!(s.rejects.is_empty(), "{:?}", s.rejects);
+    }
+
+    /// `reduce_only` 的 sell 在**持多**时是平多（放行）；在**持多**上重复发则拒单。
+    #[test]
+    fn reduce_only_sell_closes_long_then_repeat_is_rejected() {
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,101.0,99.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',100.0,101.0,99.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:02:00',100.0,101.0,99.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:03:00',100.0,101.0,99.0,100.0,0,0",
+        ];
+        let dec = [
+            "'BTCUSDT','2026-10-01 00:00:00','buy',FALSE",
+            "'BTCUSDT','2026-10-01 00:01:00','sell',TRUE",
+            // 参考态仍以为持多 → 重复发一次（真实 run 里同一止损每小时重发）
+            "'BTCUSDT','2026-10-01 00:02:00','sell',TRUE",
+        ];
+        let (b, d) = fixture_reduce(&bars, &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let s = run(&store, &cfg()).expect("run");
+        assert_eq!(s.trades.len(), 2, "{:?}", s.rejects);
+        assert_eq!(s.trades[1].action, "close", "第一次平多成功");
+        assert_eq!(s.rejects.len(), 1, "重复的那条被拒（不得开空）: {:?}", s.rejects);
+        assert!(
+            s.rejects[0].reason.contains("reduce_only"),
+            "{:?}",
+            s.rejects[0]
         );
     }
 

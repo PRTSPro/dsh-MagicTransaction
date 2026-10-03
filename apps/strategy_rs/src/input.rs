@@ -74,6 +74,19 @@ pub struct Decision {
     /// 排序优先级（契约 v3，2026-09-29）：可选列；同成交时点+同决策时点的 buy 按 prio
     /// 升序先执行（None=最后，其后仍按 ts_code）——深度选股协议；缺列/NULL=现行为
     pub prio: Option<f64>,
+    /// **仅减仓**（契约 v4，2026-10-03 review C-2）：可选列；true = 该决策只允许
+    /// 「平掉反向持仓」，空仓或已持同向**一律拒单**（进 rejects，可见）。
+    ///
+    /// 🔴 为什么必须有它：两遍管线的 manage 依据**冻结的参考态**（pipeline 首轮后冻结
+    /// `ref_state`），而引擎从初始状态重放 ⇒ 参考态方向与终跑实时方向**可能分叉**；
+    /// 加密引擎又是目标方向协议（`buy` 空仓=开多、持多=加多）⇒「参考态持空 → 发 buy 平空」
+    /// 这条决策在终跑会变成**开多/加多**，且无任何告警。
+    /// 实测（`工作区\加密交付评估_20261002\_run_manage`）：参考态三标的皆 short，
+    /// 终跑 125 笔成交**全是 buy**（increase 122 / open 3）、close 与 sell 各 0 笔，
+    /// 终态仓位比参考态放大 8~11 倍，而报告侧仍显示「收敛 ✅ / manage_rejects 0」。
+    ///
+    /// 缺列/NULL = false ⇒ A 股与历史决策文件**逐位不变**（A 股引擎不读该字段）。
+    pub reduce_only: bool,
 }
 
 pub struct Store {
@@ -90,6 +103,8 @@ pub struct Store {
     dec_has_qty: bool,
     dec_has_frac: bool,
     dec_has_prio: bool,
+    /// 契约 v4：决策带 `reduce_only` 列（仅加密 manage 平仓单会写 true）
+    dec_has_reduce_only: bool,
     /// 分钟成交快照是否挂载（--bars-intraday；挂载时成交 bar 查找走它）
     has_intraday: bool,
 }
@@ -134,6 +149,7 @@ impl Store {
         let mut dec_has_qty = false;
         let mut dec_has_frac = false;
         let mut dec_has_prio = false;
+        let mut dec_has_reduce_only = false;
         let mut bars_has_raw = false;
         for (view, req) in [
             ("bars", "ts_code,time,open,high,low,close,vol,amount"),
@@ -171,6 +187,7 @@ impl Store {
                 dec_has_qty = n.split(',').any(|x| x == "qty");
                 dec_has_frac = n.split(',').any(|x| x == "frac");
                 dec_has_prio = n.split(',').any(|x| x == "prio");
+                dec_has_reduce_only = n.split(',').any(|x| x == "reduce_only");
             }
         }
 
@@ -291,6 +308,7 @@ impl Store {
             dec_has_qty,
             dec_has_frac,
             dec_has_prio,
+            dec_has_reduce_only,
             has_intraday,
         })
     }
@@ -317,10 +335,17 @@ impl Store {
         } else {
             "NULL::DOUBLE AS prio"
         };
+        // 契约 v4（2026-10-03 review C-2）：缺列即恒 FALSE（旧决策文件与 A 股逐位不变）
+        let ro_expr = if self.dec_has_reduce_only {
+            "COALESCE(reduce_only, FALSE) AS reduce_only"
+        } else {
+            "FALSE AS reduce_only"
+        };
         let mut st = self
             .con
             .prepare(&format!(
-                "SELECT ts_code, CAST(time AS VARCHAR), action, {qty_expr}, {frac_expr}, {prio_expr} FROM decisions \
+                "SELECT ts_code, CAST(time AS VARCHAR), action, {qty_expr}, {frac_expr}, \
+                 {prio_expr}, {ro_expr} FROM decisions \
                  WHERE action IN ('buy','sell') ORDER BY time, ts_code, action DESC"
             ))
             .map_err(|e| format!("bad_args: 读决策失败: {e}"))?;
@@ -333,6 +358,7 @@ impl Store {
                     qty: r.get(3)?,
                     frac: r.get(4)?,
                     prio: r.get(5)?,
+                    reduce_only: r.get(6)?,
                 })
             })
             .map_err(|e| format!("bad_args: 读决策失败: {e}"))?;
