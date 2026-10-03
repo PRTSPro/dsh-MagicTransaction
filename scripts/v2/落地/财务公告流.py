@@ -196,13 +196,29 @@ def merge(con, table, df, ws, we):
     # 且只在窗口内真有业绩预告事件时才触发(9-28 那次 events=0 侥幸跳过)。
     con.execute(f"INSERT INTO {table} ({collist}) SELECT {collist} FROM ann_df")
     con.execute("COMMIT")
+    # 写后读回核对（2026-10-03 review C-1）：本表由多个关键词共写，旧实现逐关键词各删整窗，
+    # 后写的把先写的删掉 —— 日志照打「写入 N」，库内实存却少（实测 20260715~20260731：
+    # 状态文件声明 503、库内 304）。写库路径不能只信返回值（同 executemany 静默不落库的教训）。
+    in_win = int(((df["ann_date"] >= ws) & (df["ann_date"] <= we)).sum())
+    n_back = con.execute(
+        f"SELECT COUNT(*) FROM {table} WHERE ann_date BETWEEN ? AND ?", [ws, we]).fetchone()[0]
     con.unregister("ann_df")
-    log(f"  {table}: {ws}~{we} 写入 {len(df)} 事件")
+    if n_back != in_win:
+        raise RuntimeError(
+            f"{table} 窗口 {ws}~{we} 写后核对不符：应存 {in_win}、实存 {n_back}")
+    log(f"  {table}: {ws}~{we} 写入 {len(df)} 事件（读回 {n_back}）")
     return len(df)
 
 
 def run_window(con, ws, we, verify=False):
-    counts = {}
+    """拉全关键词 → **按表合并** → 每表一次 DELETE+INSERT。
+
+    🔴 2026-10-03 review C-1：ann_disclosure 由 4 个关键词共写（一季/半年/三季/年报），
+    而 merge 是「删整窗 + 只插本关键词」⇒ 逐关键词调用会互相覆盖（后写的删掉先写的），
+    且状态文件照常推进、丢失不可自愈。现改为先按表聚合再写一次。
+    """
+    import pandas as pd
+    counts, order, by_table = {}, [], {}
     for kw, table in KEYWORDS.items():
         rows = fetch_keyword(kw, ws, we)
         df = build_df(kw, rows)
@@ -216,7 +232,17 @@ def run_window(con, ws, we, verify=False):
                               WHERE t.ts_code=c.ts_code AND t.ann_date=c.ann_date)""").fetchone()[0]
             con.unregister("chk_df")
             log(f"  [验证] {kw}: 事件 {len(df)},命中基线公告日 {hit} ({hit/max(len(df),1):.0%})")
-        counts[table] = counts.get(table, 0) + merge(con, table, df, ws, we)
+        if table not in by_table:
+            by_table[table] = []
+            order.append(table)
+        if df is not None and not df.empty:
+            by_table[table].append(df)
+    for table in order:
+        dfs = by_table[table]
+        merged = (pd.concat(dfs, ignore_index=True)
+                  .drop_duplicates(subset=["ts_code", "ann_date", "title"])
+                  if dfs else None)
+        counts[table] = merge(con, table, merged, ws, we)
     return counts
 
 
