@@ -226,6 +226,10 @@ def write_run_artifacts(
     run_dir.mkdir(parents=True, exist_ok=True)
 
     # ---- run 元数据（可复现指纹全套）----
+    # `market` 判据在此**提前**定义：run.json 的 `bankrupt`（2026-10-03 review CE-CR-02）
+    # 与报告的加密专属段共用它；只在报告段定义会让 run_meta 取不到（而 NameError 会被
+    # `_emit_report` 的 except 吞成 report_error ⇒ **静默丢产物**，本仓库踩过同款）。
+    _is_crypto = str(market) == "crypto"
     exe = os.environ.get("STRATEGY_EXE", r"F:\A-data\scripts\md_tools\target\release\strategy.exe")
     # 2026-09-24 review：快照常带预热余量（区间早于 start）→ 曲线按目录声称的区间裁剪
     def _in_range(d: str) -> bool:
@@ -256,6 +260,13 @@ def write_run_artifacts(
         "pool_error": pool_error,
         "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
+    if _is_crypto:
+        # 🔴 `crypto.bankrupt`（权益**曾穿零**）**写进 run.json**（2026-10-03 review
+        # CE-CR-02）：该字段此前**零消费方**（全仓 grep 只有生产者 + 测试名 + 文档）⇒
+        # 实测出现过 `annualized −521.08` / `max_drawdown 142.76%` / `sharpe 0.0` 这种
+        # **穿零垃圾数**照打进报告与人读视图，读的人拿不到任何提示。A 股 run 无此键
+        # （schema 逐字不变）。显式记 `false` 而不是缺键 —— "没穿零"与"没这个字段"必须可区分。
+        run_meta["bankrupt"] = bool((result.get("crypto") or {}).get("bankrupt"))
     metrics = {**slim, "run": run_meta}
     (run_dir / "metrics.json").write_text(json.dumps(metrics, ensure_ascii=False, indent=1),
                                           encoding="utf-8", newline="")
@@ -277,7 +288,7 @@ def write_run_artifacts(
     # 「指数 000300.SH」曲线与 `index_000300.SH` 列 —— **A 股基准挂在 7×24 的加密策略上**，
     # 两域时间轴（Asia/Shanghai 交易日 vs UTC 日）还对不齐，读图的人会得出错误结论。
     # 加密的基准用**同池等权 buy&hold**（`_benchmark_curve`，对 BTC/ETH/SOL 等权持有是合理对照）。
-    _is_crypto = str(market) == "crypto"
+    # （`_is_crypto` 定义已提前到 run 元数据之前 —— run.json 的 bankrupt 与报告段共用。）
     if bars_path and os.path.exists(bars_path):
         try:
             bc = _benchmark_curve(bars_path, run_start, run_end)
@@ -343,6 +354,14 @@ def write_run_artifacts(
     _annual_days = perf.get("annual_days") or (365 if _is_crypto else 244)
     if isinstance(_annual_days, float) and _annual_days.is_integer():
         _annual_days = int(_annual_days)
+    # 🔴 权益曾穿零（`crypto.bankrupt`，2026-10-03 review CE-CR-02）—— **加密 run 专属**：
+    # 该字段此前零消费方，实测出现过 `annualized −521.08` / `max_drawdown 142.76%` /
+    # `sharpe 0.0` 的穿零垃圾数被照打进报告。现在三处落地：报告顶部告示 +
+    # 绩效摘要下方标注 + run.json 的 `bankrupt` 字段；`bankrupt=False` 时**一律不出现**。
+    _bankrupt = bool((result.get("crypto") or {}).get("bankrupt")) if _is_crypto else False
+    _bankrupt_note = (["> ⚠️ **权益曾穿零（`crypto.bankrupt=true`）**：年化 / 夏普 / 最大回撤"
+                       "**不具备统计含义**（穿零后收益点已按非正分母跳过，比值仍无法解释）"
+                       "—— 不要与其它 run 比较。", ""] if _bankrupt else [])
     lines = [
         f"# 回测报告：{strategy_name}", "",
         f"> 生成时间: {run_meta['created_at']}　区间: {run_start} ~ {run_end}　模式: {mode}",
@@ -350,6 +369,9 @@ def write_run_artifacts(
         f"> 数据: `{run_meta['bars']}`（sha256 {str(run_meta['bars_sha256'])[:12]}…）",
         f"> 成交口径: fill={fill_mode} / sell_fill={sell_fill or fill_mode}　"
         f"资金: {capital}　收敛: converge={converge}", "",
+        # 穿零告示**顶格**（仅 bankrupt=True 时插入）：放在「## 绩效摘要」之前，
+        # 让读者**先看到"这些比值不可解释"**，再去看那些垃圾数（CE-CR-02）。
+        *_bankrupt_note,
         "## 绩效摘要", "", "| 指标 | 数值 |", "|:--|--:|",
         f"| 总收益 | {pct(perf.get('total_return'))} |",
         # 🔴 年化口径**随市场变**（2026-10-02 全项目审查 SP-08/XD-04 修）：
@@ -364,6 +386,13 @@ def write_run_artifacts(
         f"| 期末权益 | {stats.get('equity_final')} |",
         f"| 总费用 | {stats.get('total_fees')} |", "",
     ]
+    if _bankrupt:
+        # 绩效摘要下方的**第二次**标注（顶格那份在表前）：一处容易被快速浏览跳过，
+        # 而穿零垃圾数正是在这张表里被读走的（CE-CR-02）。
+        # 空行放**标注之后**：`lines` 到上表末尾已有空行，再加一个会出现连续空行
+        # （实测报告里表与标注之间空两行），标注之后也必须有空行才能接下一段标题。
+        lines += ["> ⚠️ **权益曾穿零**：上表的年化 / 夏普 / 最大回撤**不具备统计含义**"
+                  "（`crypto.bankrupt=true`；同一标记也在 run.json / metrics.json）。", ""]
     # ---- 资金费摘要（**仅加密**：2026-10-03 review `crypto-funding-hidden-in-report`）----
     # 原先 `report.md` **全文无 funding** —— 实测某 run `funding_paid=17,976` 是交易费
     # `1,109` 的 **16 倍**，而 real/fixed/off 三种口径（`crypto.funding_mode`）在报告里

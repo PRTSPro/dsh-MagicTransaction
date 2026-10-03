@@ -168,6 +168,51 @@ def main() -> int:
         ok("对照：同数据 market=ashare 时无资金费段",
            "资金费" not in rep_a, [ln for ln in rep_a.splitlines() if "资金费" in ln][:2])
 
+    print("[2c] 加密 bankrupt（权益穿零）必须可见（CE-CR-02）")
+    # 原症状：`res["crypto"]["bankrupt"]` **零消费方** —— 实测 annualized −521.08 /
+    # max_drawdown 142.76% / sharpe 0.0 的穿零垃圾数照打进报告与人读视图，无任何提示。
+    with tempfile.TemporaryDirectory() as root:
+        sfile = os.path.join(root, "s.py")
+        with open(sfile, "w", encoding="utf-8", newline="") as f:
+            f.write("CONFIG={}\n")
+
+        def _res(bankrupt):
+            return {
+                "perf": {"total_return": -1.5, "annualized": -521.08, "max_drawdown": 1.4276,
+                         "sharpe": 0.0, "annual_days": 365.0},
+                "stats": {"trades": 10, "rejects": 0, "win_rate": 0.0,
+                          "equity_final": -425000.0, "total_fees": 12.0},
+                "crypto": {"funding_mode": "fixed", "funding_paid": 100.0,
+                           "funding_annualized": 0.1095, "funding_rate_8h": 0.0001,
+                           "liquidations": 1, "open_positions": 0, "bankrupt": bankrupt},
+                "trades_all": [],
+                "equity": [["2024-01-16", 1000000.0], ["2026-08-28", -425000.0]],
+                "decisions": None,
+            }
+
+        kw = dict(strategy_path=sfile, out_dir=root, report_root=root, start="20240116",
+                  end="20260828", mode="full", market="crypto", capital=1000000.0,
+                  fill_mode="next_open")
+        rd_t = write_run_artifacts(_res(True), strategy_name="t_bankrupt", **kw)
+        rep_t = open(os.path.join(rd_t, "report.md"), encoding="utf-8").read()
+        rj_t = json.load(open(os.path.join(rd_t, "run.json"), encoding="utf-8"))
+        ok("🔴 bankrupt=True ⇒ 报告标注「权益曾穿零」", "权益曾穿零" in rep_t,
+           [ln for ln in rep_t.splitlines() if "权益曾穿零" in ln][:2])
+        ok("标注写明「不具备统计含义」", "不具备统计含义" in rep_t)
+        # 位置断言要**异常安全**：缺串时 `str.index` 会抛 ValueError 把整套件打断
+        # （其余套件的断言就都看不到了）—— 判据应当判"红"，不是判"崩"。
+        ok("告示在绩效表**之前**（顶格可见）",
+           "权益曾穿零" in rep_t and "## 绩效摘要" in rep_t
+           and rep_t.index("权益曾穿零") < rep_t.index("## 绩效摘要"))
+        ok("🔴 run.json 记 bankrupt=true", rj_t.get("bankrupt") is True, rj_t.get("bankrupt"))
+        rd_f = write_run_artifacts(_res(False), strategy_name="t_bankrupt_f", **kw)
+        rep_f = open(os.path.join(rd_f, "report.md"), encoding="utf-8").read()
+        rj_f = json.load(open(os.path.join(rd_f, "run.json"), encoding="utf-8"))
+        ok("对照：bankrupt=False ⇒ 报告不出现告示", "权益曾穿零" not in rep_f,
+           [ln for ln in rep_f.splitlines() if "权益曾穿零" in ln][:2])
+        ok("对照：run.json 显式记 false（不是缺键）", rj_f.get("bankrupt") is False,
+           rj_f.get("bankrupt"))
+
     print("[3] 检索（list_runs + CLI runs list）")
     with tempfile.TemporaryDirectory() as root:
         for i, (when, ret) in enumerate([("20260901_100000", 0.1), ("20260924_224530", 0.5)]):
