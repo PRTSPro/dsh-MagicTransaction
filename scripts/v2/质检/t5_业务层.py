@@ -201,6 +201,19 @@ def main():
         n_g, n_r = con.execute(
             "SELECT COUNT(*), SUM(gap_rows) FROM biz.factor_gap").fetchone()
         out(f"  factor_gap: {n_g} 只 / {n_r:,} 行缺口")
+    if "quality_events" in tabs:
+        # 处置闭环可见性（2026-10-03 review F-AD-01 连带）：台账原有 369 行里 open 359、
+        # accepted 10（全是 2013-11-07 回填）—— 光看台账**分不清"没看"与"看过且确认真实"**。
+        # 这里把分布与**最老未复核事件**打出来（不判 FAIL：历史事件属存量，逐条复核不现实）。
+        # 本轮关单示范：301139.SZ 2026-09-30 return_jump → accepted（open 359 → 358）。
+        qe = con.execute(
+            "SELECT status, COUNT(*), MIN(trade_date) FROM biz.quality_events "
+            "GROUP BY 1").fetchall()
+        _dist = {s: int(n) for s, n, _ in qe}
+        _oldest = min((d for s, _, d in qe if s == "open"), default=None)
+        out(f"  quality_events: {_dist}"
+            + (f"；最老未复核事件 {_oldest}"
+               f"（open=从未看过 / accepted=看过且确认真实）" if _oldest else ""))
 
     # --- 4b 标的集合判据（2026-10-03 review QC-01）---
     # 背景：北交所分钟数据自 2026-09-21 起**整板消失**（09-18 有 343 只 / 82,663 行，
