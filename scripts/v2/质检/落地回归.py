@@ -549,6 +549,45 @@ def case_B1residual_closed_day() -> list:
     ]
 
 
+# ---------------------------------------------------------------- CD-CR-04
+def case_CDCR04_symbol_coverage() -> list:
+    """CD-CR-04：加密质检 C7 的**逐标的覆盖**判据（修前取全库 max(ts) ⇒ 恒绿）。
+
+    修前症状（实测，只读 ducklake_crypto）：528 只里只有 **21 只**有 2026-10-03 数据、
+    其余 **507 只** 1h/1d 停在 10-02 07~08:00，而 C7 只比"全库 max(ts) 相对 now / 1m
+    的滞后" ⇒ PASS、门禁全绿 —— "只有 21/528 在更新"不可见。
+
+    判据已做成**纯函数**（`加密质检.symbol_coverage`），故本用例**离线**喂逐标的最后 ts
+    （不碰库、不联网）：
+      ① 现状（507 只落后 24h、21 只贴住水位）⇒ 必须 WARN，且事实里必须打出 `覆盖 21/528 只`；
+      ② 同批次抖动（≤6h；实测 1h 的 07:00 / 08:00 两簇）⇒ **不得**误报；
+      ③ 1m 现状（只 21 只有数据、且都贴住水位）⇒ PASS，但覆盖事实照样可见。
+    """
+    from datetime import datetime, timedelta
+
+    mod = _load("jq_c7", ROOT / "scripts" / "v2" / "质检" / "加密质检.py")
+    base = datetime(2026, 10, 3, 0, 0, 0)
+    rows_now = [(f"S{i:03d}", base - timedelta(days=1)) for i in range(507)]
+    rows_now += [(f"F{i:03d}", base) for i in range(21)]
+    cv_now = mod.symbol_coverage(rows_now, total=528)
+    rows_jit = [(f"A{i:03d}", base - timedelta(hours=1)) for i in range(322)]
+    rows_jit += [(f"B{i:03d}", base) for i in range(206)]
+    cv_jit = mod.symbol_coverage(rows_jit, total=528)
+    rows_1m = [(f"M{i:02d}", base - timedelta(minutes=3)) for i in range(21)]
+    cv_1m = mod.symbol_coverage(rows_1m, total=528)
+    return [
+        ("CD-CR-04 多数标的落后 ⇒ WARN（修前该场景三处看门狗全绿）",
+         cv_now["status"] == "WARN" and cv_now["lagging"] == 507,
+         f"status={cv_now['status']} lagging={cv_now['lagging']}"),
+        ("CD-CR-04 事实必须打出「覆盖 21/528 只」",
+         "覆盖 21/528 只" in cv_now["detail"], cv_now["detail"]),
+        ("CD-CR-04 同批次抖动（≤6h）不误报", cv_jit["status"] == "PASS", cv_jit["detail"]),
+        ("CD-CR-04 1m 现状：21 只、贴住水位 ⇒ PASS 且覆盖事实可见",
+         cv_1m["status"] == "PASS" and "覆盖 21/528 只" in cv_1m["detail"],
+         cv_1m["detail"]),
+    ]
+
+
 CASES = {
     "C-1 财务公告流四关键词共写": case_C1_ann_disclosure_multi_keyword,
     "C-1b 写后读回核对判据自证": case_C1_merge_readback_guard,
@@ -556,6 +595,7 @@ CASES = {
     "F-GW-03 财务 --期 强制重导": case_FGW03_force_period,
     "F-IDX-04 指数 --json 活开关": case_FIDX04_json_alive,
     "B1-residual 加密账本「该日已闭合」守门": case_B1residual_closed_day,
+    "CD-CR-04 加密逐标的覆盖判据": case_CDCR04_symbol_coverage,
 }
 
 
