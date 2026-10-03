@@ -234,22 +234,33 @@ class CryptoManageCtx:
         return None if pd.isna(v) else v
 
     def _ensure_bars(self) -> dict[str, Any]:
-        """按需物化持仓标的的 bars 快照（跨事件缓存；空仓时返回空表不报错）。"""
+        """按需物化持仓标的的 bars 快照（跨事件缓存；空仓时返回空表不报错）。
+
+        🔴 **基础列与计算列必须分开判**（2026-10-03 review `crypto-manage/close` 残留）：
+        原先 `sel = [c for c in cols if c.split(" AS ")[-1] in have or c == "ts_code"]`
+        把计算列 `CAST(time AS VARCHAR) AS t` 的**别名 `t`** 当成"快照里没有的列"剔除，
+        而下面的 SQL 仍 `ORDER BY ts_code, t` ⇒ **恒 BinderException**：`ctx.bars()` /
+        `ctx.field()` / `ctx.code_bars()` 三个文档化原语**全不可用**（加密的 ATR 类
+        止损根本写不出来），且报错指向 SQL 而不是调用方，排查成本高。
+        A 股同名函数（`managed._ensure_bars`）用**固定 sel**、缺列由 SELECT 显性报错，
+        这里同向，但把"缺列"提前成人读 `BadArgs`，不让 DuckDB 的 Binder Error 兜底。
+        """
         key = "bars"
         if key in self._cache:
             return self._cache[key]
-        cols = ["ts_code", "CAST(time AS VARCHAR) AS t"] + self._fields
+        # 计算列（别名，恒保留）：ts_code 与 t=CAST(time AS VARCHAR)
+        calc = ["ts_code", "CAST(time AS VARCHAR) AS t"]
+        # 基础列（`REQUIRES.fields` 声明的字段）**必须**在快照里，缺则 fail-closed
+        empty = {"df": pd.DataFrame(columns=["ts_code", "t"] + self._fields)}
         if not self._bars_path:
-            out = {"df": pd.DataFrame(columns=["ts_code", "t"] + self._fields)}
-            self._cache[key] = out
-            return out
+            self._cache[key] = empty
+            return empty
         import duckdb
 
         codes = sorted(set(self._state.positions["symbol"].astype(str).tolist()))
         if not codes:
-            out = {"df": pd.DataFrame(columns=["ts_code", "t"] + self._fields)}
-            self._cache[key] = out
-            return out
+            self._cache[key] = empty
+            return empty
         lit = ", ".join("'" + c.replace("'", "''") + "'" for c in codes)
         con = duckdb.connect(":memory:")
         try:
@@ -257,7 +268,17 @@ class CryptoManageCtx:
                 f"CREATE VIEW bars AS SELECT * FROM read_parquet('"
                 f"{self._bars_path.replace(chr(39), chr(39) * 2)}')")
             have = {r[0] for r in con.execute("DESCRIBE bars").fetchall()}
-            sel = ", ".join([c for c in cols if c.split(" AS ")[-1] in have or c == "ts_code"])
+            lack = [c for c in ("ts_code", "time") if c not in have]
+            if lack:
+                raise BadArgs(f"加密 bars 快照缺基础列 {lack}（快照列：{sorted(have)}）"
+                              f"—— ctx.bars()/field()/code_bars() 的时间轴依赖它们")
+            missing = [c for c in self._fields if c not in have]
+            if missing:
+                raise BadArgs(
+                    f"加密 bars 快照缺 REQUIRES.fields 声明的列 {missing}"
+                    f"（快照列：{sorted(have)}）—— ctx.bars()/ctx.field()/ctx.code_bars() "
+                    f"要的就是这些字段；装配侧须把它们装进 bars")
+            sel = ", ".join(calc + list(self._fields))
             df = con.execute(
                 f"SELECT {sel} FROM bars WHERE ts_code IN ({lit}) ORDER BY ts_code, t").df()
         finally:

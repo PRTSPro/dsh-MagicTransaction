@@ -173,6 +173,55 @@ with tempfile.TemporaryDirectory() as td:
        c._decisions[-1]["action"] == "buy"
        and c._decisions[-1]["reduce_only"] is True, c._decisions[-1])
 
+# ------------------------------- ②c ctx.bars()/field()/code_bars()（残留 bug，2026-10-03）
+print("\n== ②c ctx.bars()/field()/code_bars()：加密 manage 原语（2026-10-03 审查残留）==")
+# 原 bug：`_ensure_bars` 的 `sel` 用 `c.split(" AS ")[-1] in have` 过滤，把计算列
+# `CAST(time AS VARCHAR) AS t` 的**别名 t** 判成"快照里没有的列"而剔除，SQL 却仍
+# `ORDER BY ts_code, t` ⇒ **三个原语恒抛**（实测 `Binder Error: Referenced column
+# "t" not found in FROM clause!`）—— 加密的 ATR 类止损根本写不出来。
+# 修法：基础列（REQUIRES.fields，须在 have 里）与计算列（别名，恒保留）分开判，
+# 缺列显性 BadArgs（fail-closed，不让 SQL 的 Binder Error 兜底）。
+
+
+def _mk_bars(p: Path, cols=("open", "high", "low", "close")) -> Path:
+    """最小 bars parquet（价量列，契约照 sources.materialize_bars_crypto）。"""
+    allc = {"ts_code": ["BTCUSDT", "BTCUSDT"],
+            "time": pd.to_datetime(["2026-10-01 00:00:00", "2026-10-01 01:00:00"]),
+            "open": [100.0, 101.0], "high": [105.0, 106.0],
+            "low": [93.0, 94.0], "close": [95.0, 96.0]}
+    pd.DataFrame({k: v for k, v in allc.items()
+                  if k in ("ts_code", "time") or k in cols}).to_parquet(p, index=False)
+    return p
+
+
+def _ctx_bars(dirp: Path, bars: Path, fields: list, today: str = "2026-10-01 00:00:00"):
+    st = CryptoTrialState.load(dirp)
+    return CryptoManageCtx(st, today, st.held_at(today), {},
+                           bars_path=bars, fields=fields)
+
+
+with tempfile.TemporaryDirectory() as td:
+    tdp = Path(td)
+    d = _mk_state(tdp / "s")
+    bp = _mk_bars(tdp / "bars.parquet")
+    c = _ctx_bars(d, bp, ["close"])
+    b = c.bars()
+    ok("ctx.bars() 非空（修前恒 BinderException）",
+       len(b) == 2 and list(b.columns) == ["ts_code", "t", "close"], (len(b), list(b.columns)))
+    ok("ctx.field(sym,'close') 取到值",
+       abs(float(c.field("BTCUSDT", "close")) - 95.0) < 1e-9, c.field("BTCUSDT", "close"))
+    ok("ctx.code_bars(sym) 非空", len(c.code_bars("BTCUSDT")) == 2,
+       len(c.code_bars("BTCUSDT")))
+    ok("ctx.code_bars(未持有标的) 空表不报错", len(c.code_bars("ETHUSDT")) == 0)
+    ok("ctx.field 未声明列返回 None", c.field("BTCUSDT", "atr_14") is None)
+    # 缺列（REQUIRES.fields 声明了快照里没有的列）⇒ 显性 BadArgs，不让 SQL 报错兜底
+    bp2 = _mk_bars(tdp / "bars_noclose.parquet", cols=("open", "high", "low"))
+    expect_bad("REQUIRES.fields 缺列 → BadArgs（fail-closed）",
+               lambda: _ctx_bars(d, bp2, ["close"]).bars(), "缺 REQUIRES.fields")
+    # 对照：声明列齐备时不得报错（防止把判据写成"恒抛"）
+    ok("对照：声明列齐备时不报错",
+       len(_ctx_bars(d, bp2, ["open", "high", "low"]).bars()) == 2)
+
 # ---------------------------------------------------------------- ③ target 反手
 print("\n== ③ target()：反手自动展开两条 ==")
 with tempfile.TemporaryDirectory() as td:
