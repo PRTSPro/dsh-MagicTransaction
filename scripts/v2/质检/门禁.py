@@ -50,6 +50,17 @@ GATES = [
      str(ROOT / "scripts" / "v2" / "质检"), "frontmatter/引用/行数/镜像/手工副本一致", True),
     ("数据层健康检查", [str(ROOT / "scripts" / "v2" / "质检" / "健康检查.py")],
      str(ROOT / "scripts" / "v2" / "质检"), "磁盘内存/新鲜度/坏文件/挂载层注册表一致", True),
+    # 2026-10-03 全项目 review 新增两个域：
+    #  · 财务质检：MINE-02 指出它**不在门禁**（跑了没人管），而 C-3 的「PIT 事件级守恒」
+    #    判据就落在它里面 —— 不进门禁等于新判据也没人跑；
+    #  · 落地脚本回归：`scripts\v2\落地\` 的拉取/落地脚本此前**零自动化用例**
+    #    （T1~T10 查的是"库里的数据对不对"，看不到"库里少了一部分而状态文件说成功"）。
+    ("财务质检（PIT 事件表）", [str(ROOT / "scripts" / "v2" / "质检" / "财务质检.py")],
+     str(ROOT / "scripts" / "v2" / "质检"),
+     "财务库水位/指标互验/**PIT 事件级守恒（ly==ttm）**/物化与记账一致", True),
+    ("落地脚本回归", [str(ROOT / "scripts" / "v2" / "质检" / "落地回归.py")],
+     str(ROOT / "scripts" / "v2" / "质检"),
+     "落地脚本离线回归（离线 mock，秒级）：共写表互删/写后读回核对等", True),
     ("策略层测试（8 套件）", [str(ROOT / "apps" / "strategy" / "tests" / "run_all.py")],
      str(ROOT / "apps" / "strategy" / "tests"), "core/manage/universe/loop/reports", True),
     ("Rust 四环 test", [str(ROOT / "scripts" / "md_tools" / "build.py"), "test", "--release"],
