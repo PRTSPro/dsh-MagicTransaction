@@ -28,6 +28,7 @@ for _stream in (_sys_enc.stdout, _sys_enc.stderr):
 
 import argparse
 import json
+import re
 import sys
 from datetime import date, timedelta
 
@@ -98,6 +99,18 @@ def audit(db: str | None = None) -> dict:
                     "asof": str(asof) if asof else None,
                     "segments": int(n_seg), "codes": int(n_code),
                     "span": [str(d0), str(d1)], "source": src, "description": desc}
+            # 池库卫生（2026-10-03 review doc-pool-probe-row）：
+            # ① 规则池必须声明 pit=true —— 规则 SQL 由 index_cons_history 等**时点区间**驱动，
+            #    pit=false 会让 universe_mode="daily" 的消费侧拿不到逐日成分却毫无提示；
+            # ② 探针/临时池不得留在产线库：实测曾遗留 `__probe_no_such_pool__`
+            #    （kind=rule / pit=false / rule_sql='SELECT 1 AS ts_code' / 0 成员），
+            #    打破「40 池 = 11 规则池全 pit=true + 29 静态池」，而体检按 pit 分支把它
+            #    误归成"静态池 warning" ⇒ **门禁恒绿**（多一个池比少一个池更难发现）。
+            if kind == "rule" and not pit:
+                errors.append(f"{name}: kind=rule 但 pit=false（规则池必须声明时点）")
+            if "probe" in name.lower() or name.startswith("_"):
+                errors.append(f"{name}: 疑似探针/临时池留在产线库（名字含 probe 或以 _ 开头）"
+                              "—— 请 `strategy pool drop <名> --yes`")
             if pit:
                 a = _members_at(con, name, PIT_PROBE[0])
                 b = _members_at(con, name, PIT_PROBE[1])
@@ -112,6 +125,31 @@ def audit(db: str | None = None) -> dict:
                 warnings.append(f"{name}: 静态池（pit=false, asof={item['asof']}）——"
                                 "成分前视，知情使用；要时点正确请用 pit=true 池 + universe_mode=daily")
             out_pools.append(item)
+
+        # ③ 池集合 vs 台账（同上 review）：台账是人读正本，库多/台账多都说明"改池没更新台账"。
+        #    只在产线库比（--db 指向 scratch lake 时无台账可言）。
+        if not db:
+            try:
+                from pathlib import Path as _P
+                _ledger = _P(r"F:\A-data\.agents\skills\pool-cli\references\池资产台账.md")
+                if _ledger.exists():
+                    names_lib = {p["name"] for p in out_pools}
+                    names_led = set()
+                    for _ln in _ledger.read_text(encoding="utf-8").splitlines():
+                        _m = re.match(r"^\|\s*([A-Za-z0-9_]+)\s*\|\s*(static|rule)\s*\|", _ln)
+                        if _m:
+                            names_led.add(_m.group(1))
+                    if names_led:
+                        _only_lib = sorted(names_lib - names_led)
+                        _only_led = sorted(names_led - names_lib)
+                        if _only_lib or _only_led:
+                            errors.append(
+                                f"池库与台账不一致：库多 {_only_lib} / 台账多 {_only_led}"
+                                "（改池后请重跑 池库体检.py --out <台账路径> 更新台账）")
+                else:
+                    warnings.append(f"台账不存在（{_ledger}）—— 跳过池集合比对")
+            except Exception as _e:                                     # noqa: BLE001
+                warnings.append(f"台账比对失败（{type(_e).__name__}: {_e}）")
 
         idx_rows = []
         # index_cons_history 只在产线池库有；--db 指向 scratch lake 时跳过（不是错误）
