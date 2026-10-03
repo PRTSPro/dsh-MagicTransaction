@@ -23,6 +23,7 @@ from _common import emit_verdict, out
 
 ROOT = Path(r"F:\A-data")
 LANDING = ROOT / "scripts" / "v2" / "落地"
+QC = Path(__file__).resolve().parent          # 本文件所在目录 = scripts\v2\质检
 
 
 def _load(name: str, path: Path):
@@ -126,9 +127,122 @@ def case_C1_merge_readback_guard() -> list:
     ]
 
 
+# ---------------------------------------------------------------- QC-02
+def _mk_parquet(path: Path, rows: list) -> None:
+    """写一个小号事实层 parquet（列契约同 parquet_v2\\1min：ts_code/trade_time/OHLC/vol/amount）"""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    path.parent.mkdir(parents=True, exist_ok=True)
+    n = len(rows)
+    pq.write_table(pa.table({
+        "ts_code": pa.array([r[0] for r in rows], type=pa.string()),
+        "trade_time": pa.array([r[1] for r in rows], type=pa.timestamp("us")),
+        "open": pa.array([1.0] * n, pa.float64()),
+        "high": pa.array([1.0] * n, pa.float64()),
+        "low": pa.array([1.0] * n, pa.float64()),
+        "close": pa.array([1.0] * n, pa.float64()),
+        "vol": pa.array([1] * n, pa.int64()),
+        "amount": pa.array([1.0] * n, pa.float64()),
+    }), path)
+
+
+def _t2_tree(tmp: Path) -> None:
+    """合成事实层树（V1_LAST=2026-09-16 的边界态）：
+
+      2026-08/data.parquet       2 行（更早的归档月 → 不计新增）
+      2026-09/data.parquet       5 行（09-16 ×2 落 v1 基准，09-17 ×3 算新增 → tail）
+      2026-09/2026-09-17.parquet 3 行（日文件晚于冻结日 → 全计）
+      2026-10/2026-10-09.parquet 5 行（月 > 冻结月 → 全计）
+    合计 15 行，其中 4 行落在冻结日及之前（= 用例里 patch 的 V1_ROWS）。
+    """
+    import datetime as dt
+    d = dt.datetime
+    _mk_parquet(tmp / "parquet_v2/1min/2026-08/data.parquet",
+                [("000001.SZ", d(2026, 8, 10, 9, 31))] * 2)
+    _mk_parquet(tmp / "parquet_v2/1min/2026-09/data.parquet",
+                [("000001.SZ", d(2026, 9, 16, 9, 31))] * 2
+                + [("000001.SZ", d(2026, 9, 17, 9, 31))] * 3)
+    _mk_parquet(tmp / "parquet_v2/1min/2026-09/2026-09-17.parquet",
+                [("000001.SZ", d(2026, 9, 17, 9, 31))] * 3)
+    _mk_parquet(tmp / "parquet_v2/1min/2026-10/2026-10-09.parquet",
+                [("000001.SZ", d(2026, 10, 9, 9, 31))] * 5)
+
+
+def _t2_run(mod, tmp: Path):
+    """在合成树上跑 t2.main()（隔离 V2/V2_GLOB/V1_* 常量）；返回 (verdict, notes, 输出)"""
+    import contextlib
+    import io
+    saved = (mod.V2, mod.V2_GLOB, mod.V1_ROWS, mod.V1_LAST)
+    mod.V2 = tmp / "parquet_v2"
+    mod.V2_GLOB = (tmp / "parquet_v2" / "1min").as_posix() + "/**/*.parquet"
+    mod.V1_ROWS = 4                     # 合成树里落在冻结日(2026-09-16)及之前的行数
+    mod.V1_LAST = "2026-09-16"
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            verdict, notes = mod.main()
+    finally:
+        mod.V2, mod.V2_GLOB, mod.V1_ROWS, mod.V1_LAST = saved
+    return verdict, notes, buf.getvalue()
+
+
+def case_QC02_archive_month_tail() -> list:
+    """QC-02：`extra` 只数现存日文件 ⇒ 归档成月包后残差恒正、必假 FAIL。
+
+    实测：2026-09 归档为 data.parquet 后（archive-month 会删掉该月日文件），
+    `Path(r).name > '2026-09'` 不再成立 ⇒ 冻结日(2026-09-16)之后的 9 个交易日
+    **11,455,354 行**不再计入 extra（v2 实际 3,541,222,637 行不变）⇒ 残差恒 +11,455,354；
+    而归档是"次月首个交易日"的固定配方 ⇒ **下一次归档后 T2 必假 FAIL**。
+    """
+    import datetime as dt
+    import shutil
+    import tempfile
+    mod = _load("t2_qc02", QC / "t2_全量对账.py")
+    tmp = Path(tempfile.mkdtemp(prefix="t2_qc02_"))
+    res = []
+    try:
+        _t2_tree(tmp)
+        verdict, notes, text = _t2_run(mod, tmp)
+        extra = next((l.strip() for l in text.splitlines() if "新增" in l), "")
+        diff = next((l.strip() for l in text.splitlines() if "差异" in l), "")
+        res.append(("QC-02 归档月跨冻结边界：残差为 0",
+                    verdict == "PASS",
+                    f"verdict={verdict} | {extra} | {diff}"
+                    f"（修前 新增=8 行、残差 +3：2026-09 月包里 09-17 的 3 行被漏计）"))
+        cover = {("2026-08", "data.parquet"): "none",
+                 ("2026-09", "data.parquet"): "tail",
+                 ("2026-10", "data.parquet"): "all",
+                 ("2026-09", "2026-09-16.parquet"): "none",
+                 ("2026-09", "2026-09-17.parquet"): "all",
+                 ("2026-10", "2026-10-09.parquet"): "all",
+                 ("_fails", "2026-10-09.parquet"): "none",
+                 ("2026-09", "data.parquet.tmp"): "none",
+                 ("2026-09", "2026-09-17.parquet.tmp"): "none"}
+        try:
+            got = {k: mod.file_cover(k[0], k[1], "2026-09-16") for k in cover}
+            bad = {k: got[k] for k in cover if cover[k] != got[k]}
+            detail = f"不符={bad or '无'}"
+        except Exception as e:                                   # noqa: BLE001
+            bad = {"file_cover": f"{type(e).__name__}: {e}"}
+            detail = f"file_cover 不可用：{bad['file_cover']}"
+        res.append(("QC-02 文件→覆盖区间口径矩阵(9 例)", not bad, detail))
+        # 判据自证：**真正不可归属**的行（非月目录里的 parquet）必须仍然 FAIL，
+        # 防"把判据改宽成恒 PASS"（这 7 行会计入 v2 总数却无处归属）
+        _mk_parquet(tmp / "parquet_v2/1min/_fails/2026-10-09.parquet",
+                    [("000001.SZ", dt.datetime(2026, 10, 9, 9, 31))] * 7)
+        verdict2, notes2, _ = _t2_run(mod, tmp)
+        res.append(("QC-02 不可归属的行仍判 FAIL（判据自证）",
+                    verdict2 == "FAIL" and bool(notes2),
+                    f"verdict={verdict2} notes={notes2}"))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return res
+
+
 CASES = {
     "C-1 财务公告流四关键词共写": case_C1_ann_disclosure_multi_keyword,
     "C-1b 写后读回核对判据自证": case_C1_merge_readback_guard,
+    "QC-02 T2 归档月覆盖口径": case_QC02_archive_month_tail,
 }
 
 
