@@ -18,6 +18,8 @@ r"""
     C5 统计类内部一致         多空比 long+short≈1；主动买卖 ratio≈buy/sell
     C6 import_log 无积压      fail 计数（有 fail 即 WARN，提示重跑自愈）
     C7 水位新鲜度             相对**库内最新 K 线**（不相对"现在"——非整点/停更会误报）
+                              + **逐 freq 标的覆盖**（覆盖 X/Y 只；多数标的落后于该 freq
+                                水位 ⇒ WARN —— 2026-10-03 review CD-CR-04）
     C8 抽样对拍（--online）   随机抽 1 个标的日，重拉源站逐位比 OHLCV
 
 用法：
@@ -25,6 +27,7 @@ r"""
     python 加密质检.py --online        # 加抽样对拍（需代理可达交易所）
     python 加密质检.py --json          # 机器接口（envelope schema=1）
     python 加密质检.py --symbols BTCUSDT,ETHUSDT   # 限定标的（缺省：库内全部）
+    python 加密质检.py --selftest      # 只跑 C7 覆盖判据的**离线自证**（不连库，CD-CR-04）
 """
 from __future__ import annotations
 
@@ -44,7 +47,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))          # scrip
 from _cli import guard_argv                                              # noqa: E402
 from lakedb import lake_attach                                           # noqa: E402
 
-_KNOWN_FLAGS = ("--online", "--json", "--help", "--symbols", "--seed")
+_KNOWN_FLAGS = ("--online", "--json", "--help", "--symbols", "--seed", "--selftest")
 CMD = "加密质检"
 
 #: 交易所只保留最近 30 天的那几张表（其"旧"不是缺陷）
@@ -326,6 +329,104 @@ def c6_import_log(con, rep: Report) -> None:
                 f"{tail}（partial = 未走完的当日，下次运行自动 tail-refresh）")
 
 
+# ---------------------------------------------------------------- C7 标的覆盖
+
+#: 覆盖判据的"同批次"容差（小时）—— 2026-10-03 review CD-CR-04。
+#: 取值理由（实测）：日更是一天一步（步长 24h），而**同一批次内**不同标的的最后 ts
+#: 散布远小于 6h —— 1h 档实测 322 只停在 07:00、185 只停在 08:00（单次日更跨过了整点
+#: 边界），1m 档实测 00:02/00:03/00:04/00:05 四组（散布 3 分钟）。取 6h：
+#:   · 远大于批内散布 ⇒ 不把"同批次抖动"误报成落后；
+#:   · 远小于一个更新周期（26h）⇒ "整批都没被覆盖"必报（1h/1d 实测落后 16~24h）。
+COVER_TOL_H = 6.0
+#: 落后标的占比超过这个值即 WARN（"多数标的没跟上"）。
+#: 为什么判 WARN 而不是 FAIL：加密日更**缺省只覆盖 10 只**（+ 资金费覆盖的 20 只）
+#: ⇒ "多数标的落后"在现况下是**已知设计**，判 FAIL 会让门禁**恒红** —— 长期误报会
+#: 训练人忽略告警（AGENTS.md 里加密 status 的 2h/3h 阈值就是反例）。
+#: 本判据的职责是"把事实**可见**"（覆盖 X/Y 只）；真正的数据损坏（整档停更 / 缺整日）
+#: 由 C3 与 C7① 的 26h 滞后判 FAIL。
+COVER_WARN_FRAC = 0.5
+
+
+def _as_dt(v):
+    """逐标的最后 ts → datetime（DuckDB 返回 datetime；字符串/日期形态也认）。"""
+    if isinstance(v, datetime):
+        return v
+    s = str(v).replace("T", " ")[:19]
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+    raise ValueError(f"无法解析时间戳：{v!r}")
+
+
+def symbol_coverage(rows, *, total=None, tol_hours: float = COVER_TOL_H) -> dict:
+    """**纯函数**：逐标的覆盖判据（输入 = 逐标的最后 ts，输出 = 结论）。
+
+    2026-10-03 review CD-CR-04：C7 原先只比"全库 max(ts) 相对 now / 1m 的滞后" ——
+    实测 528 只里只有 **21 只**有 10-03 数据、其余 **507 只 1h/1d 停在 10-02 07~08:00**
+    ⇒ 三处看门狗（`crypto status` / C7 / 门禁）全绿，"只有 21/528 在更新"**不可见**。
+
+    输入 `rows`：`[(symbol, last_ts), …]` 或 DataFrame（列 `symbol,last_ts`）——
+    **该 freq 下每个标的的最后 ts**（调用侧一条 `GROUP BY symbol` 的 SQL 即可）。
+    输入 `total`：全库标的数（分母，缺省 = len(rows)）；与 len(rows) 分开，是为了让
+    "只有 21 只有 1m 数据"这种**覆盖**事实也显示成 `覆盖 21/528 只`。
+    输入 `tol_hours`：同批次容差（见 `COVER_TOL_H` 的理由）。
+
+    判据（水位与 C7 其余判据同源 = 该 freq 的 **max(ts)**）：
+      · `level`   = 该 freq 的库水位 = max(逐标的最后 ts)；
+      · `fresh`   = 最后 ts 距 level ≤ tol_hours 的标的数；
+      · `lagging` = 其余；`lag_frac = lagging / n`（n = 该 freq 有数据的标的数）；
+      · **lag_frac > COVER_WARN_FRAC ⇒ WARN**（事实照打），否则 PASS。
+    ⚠️ 这里刻意**不用**"计数众数"当水位：实测 1h 的计数众数是 `10-02 07:00`（322 只），
+    而 185 只停在 `08:00`（比众数**新**）⇒ 按众数判"落后"恒为 0，**判据恒绿 = 假判据**。
+    """
+    if hasattr(rows, "itertuples"):                       # DataFrame（列序 symbol,last_ts）
+        pairs = [(str(r[0]), r[1]) for r in rows.itertuples(index=False, name=None)]
+    else:
+        pairs = [(str(s), t) for s, t in rows]
+    pairs = [(s, _as_dt(t)) for s, t in pairs if t is not None and str(t) != "NaT"]
+    n = len(pairs)
+    tot = int(total) if total else n
+    if not n:
+        return {"status": "SKIP", "detail": f"覆盖 0/{tot} 只（该 freq 无数据）",
+                "level": None, "n": 0, "total": tot, "fresh": 0, "lagging": 0,
+                "lag_frac": 0.0, "tol_hours": tol_hours}
+    level = max(t for _, t in pairs)
+    tol = timedelta(hours=float(tol_hours))
+    fresh = sum(1 for _, t in pairs if level - t <= tol)
+    lagging = n - fresh
+    frac = lagging / n
+    status = "WARN" if frac > COVER_WARN_FRAC else "PASS"
+    detail = (f"覆盖 {fresh}/{tot} 只（有数据 {n}/{tot} 只；水位 {level}；"
+              f"落后 >{float(tol_hours):g}h 的 {lagging} 只 = {frac * 100:.1f}%）")
+    return {"status": status, "detail": detail, "level": level, "n": n, "total": tot,
+            "fresh": fresh, "lagging": lagging, "lag_frac": frac, "tol_hours": tol_hours}
+
+
+def c7_coverage(con, rep: Report) -> None:
+    """逐 freq 的标的覆盖（CD-CR-04）：把"哪些标的没跟上"打成一行**事实**。"""
+    total = q1(con, "SELECT count(DISTINCT symbol) FROM kline")[0] or 0
+    freqs = [r[0] for r in con.execute(
+        "SELECT DISTINCT freq FROM kline ORDER BY freq").fetchall()]
+    status, parts = "PASS", []
+    for f in freqs:
+        rows = con.execute("SELECT symbol, max(ts) FROM kline WHERE freq=? GROUP BY 1",
+                           [f]).fetchall()
+        cv = symbol_coverage(rows, total=total)
+        if cv["status"] == "SKIP":
+            continue
+        parts.append(f"[{f}] {cv['detail']}")
+        if cv["status"] == "WARN":
+            status = "WARN"
+    if not parts:
+        rep.add("C7", "标的覆盖（逐 freq）", "SKIP", "kline 无任何 freq 数据")
+        return
+    rep.add("C7", "标的覆盖（逐 freq）", status,
+            "；".join(parts) + "　—— 落后 = 最后 ts 距该 freq 水位 > 6h（缺省日更只覆盖"
+            "少数标的属已知设计，故判 WARN 不判 FAIL）")
+
+
 # ---------------------------------------------------------------- C7 水位新鲜度
 
 def c7_freshness(con, rep: Report) -> None:
@@ -419,9 +520,58 @@ def c8_online(con, rep: Report, symbols: list, seed: int) -> None:
         rep.add("C8", "抽样对拍", "PASS", f"{sym} {day} {len(api)} 行逐位一致")
 
 
+# ---------------------------------------------------------------- 离线自证
+
+def selftest() -> int:
+    """C7 覆盖判据的**离线自证**（2026-10-03 review CD-CR-04）。
+
+    为什么放在本文件内：`落地回归.py` 在本轮修复期间**有并发写方**（B1-residual 那条线
+    的未提交改动在里面）—— 往里塞用例会把别人的未提交改动一起卷进提交、或把它回退。
+    判据已做成纯函数，故自证只需喂**离线构造**的逐标的最后 ts：不连库、不联网、秒级。
+    跑法：`python 加密质检.py --selftest`（rc=0 通过 / 1 有红）。
+
+    四例（前两例是修前的**真实现状**，后两例防误报）：
+      ① 现状：507 只落后 24h、21 只贴住水位 ⇒ 必须 WARN（修前"三处看门狗全绿"）
+      ② 事实必须打出 `覆盖 21/528 只`（不可见的正是这个数）
+      ③ 同批次抖动（≤6h；实测 1h 的 07:00 / 08:00 两簇）⇒ 不得误报
+      ④ 1m 现状（只 21 只有数据、且都贴住水位）⇒ PASS，但覆盖事实照样可见
+    """
+    from datetime import datetime, timedelta
+
+    base = datetime(2026, 10, 3, 0, 0, 0)
+    rows_now = [(f"S{i:03d}", base - timedelta(days=1)) for i in range(507)]
+    rows_now += [(f"F{i:03d}", base) for i in range(21)]
+    cv_now = symbol_coverage(rows_now, total=528)
+    rows_jit = [(f"A{i:03d}", base - timedelta(hours=1)) for i in range(322)]
+    rows_jit += [(f"B{i:03d}", base) for i in range(206)]
+    cv_jit = symbol_coverage(rows_jit, total=528)
+    rows_1m = [(f"M{i:02d}", base - timedelta(minutes=3)) for i in range(21)]
+    cv_1m = symbol_coverage(rows_1m, total=528)
+    cases = [
+        ("CD-CR-04 多数标的落后 ⇒ WARN（修前该场景三处看门狗全绿）",
+         cv_now["status"] == "WARN" and cv_now["lagging"] == 507,
+         f"status={cv_now['status']} lagging={cv_now['lagging']}"),
+        ("CD-CR-04 事实必须打出「覆盖 21/528 只」",
+         "覆盖 21/528 只" in cv_now["detail"], cv_now["detail"]),
+        ("CD-CR-04 同批次抖动（≤6h）不误报", cv_jit["status"] == "PASS", cv_jit["detail"]),
+        ("CD-CR-04 1m 现状：21 只、贴住水位 ⇒ PASS 且覆盖事实可见",
+         cv_1m["status"] == "PASS" and "覆盖 21/528 只" in cv_1m["detail"],
+         cv_1m["detail"]),
+    ]
+    bad = 0
+    out("【C7 覆盖判据离线自证（CD-CR-04）】")
+    for label, cond, detail in cases:
+        out(f"  {'✓' if cond else '✗'} {label} —— {detail}")
+        bad += 0 if cond else 1
+    out(f"  自证 {len(cases) - bad}/{len(cases)} 通过 ==> {'PASS' if not bad else 'FAIL'}")
+    return 1 if bad else 0
+
+
 # ---------------------------------------------------------------- main
 
 def main(argv: list) -> int:
+    if "--selftest" in argv:
+        return selftest()             # 离线判据自证（CD-CR-04，不连库；见该函数 docstring）
     as_json = "--json" in argv
     online = "--online" in argv
     symbols: list = []
@@ -454,6 +604,7 @@ def main(argv: list) -> int:
     c4_funding(con, rep)
     c5_internal(con, rep)
     c6_import_log(con, rep)
+    c7_coverage(con, rep)          # CD-CR-04：逐 freq 的标的覆盖（事实必须可见）
     c7_freshness(con, rep)
     if online:
         c8_online(con, rep, symbols, seed)
