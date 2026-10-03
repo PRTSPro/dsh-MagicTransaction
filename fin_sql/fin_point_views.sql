@@ -11,6 +11,13 @@
 --      报告期缺失时为 NULL（旧 lag OVER 会跳档取更早期）。
 --   3. 日历取业务层全史交易日（day_adj DISTINCT），事件生效日 = 公告日次一交易日；
 --      同一生效日多事件取（公告日, 报告期）最新——保 ASOF 右侧键唯一（确定性要求）。
+--   4. 🔴「缺失为 NULL」必须用 **ASOF LEFT JOIN**（2026-10-03 review C-3）：inner ASOF 是
+--      「丢弃无匹配的左行」，不是把右列置 NULL —— 实测 inner 把 ttm 309,606 行砍到
+--      ly 254,774 行（丢 54,832 = 17.7%），消费侧 ASOF 随即为缺行**沿用上一期事件**
+--      （TTM 偏差中位 22.7%，1,747 个事件连更早事件都没有 ⇒ 静默无信号）。
+--   5. 同公告日多报告期取最新时用 `first(x ORDER BY end_date DESC)` 而非 `arg_max`：
+--      **arg_max 忽略 NULL**，最新期 ttm_lag/ttm_yoy 为 NULL 时会**借更早报告期的值**
+--      （2026-10-03 review FIN-04 实测 793 行 yoy 与同行 ttm 不同期，149 行能过 ttm_yoy>0 门槛）。
 -- 日期口径全链路 8 位串（tsh_* 原生形态，与 d8 同构；已知陷阱：横线日期严禁混比）。
 
 CREATE OR REPLACE VIEW fin_ttm_ev AS
@@ -41,8 +48,9 @@ ttm AS (                 -- 三段齐全才算（与旧口径一致）
   FROM seg_l WHERE np_y IS NOT NULL AND np_l IS NOT NULL
 ),
 lag_p AS (               -- 上一报告期 TTM（公告当时已知；严格相邻，缺失为 NULL）
+  -- ⚠️ LEFT：inner ASOF 会丢行而非置 NULL（见头注 4），缺行会让消费侧沿用上一期（C-3）
   SELECT t.ts_code, t.end_date, t.f_ann_date, t.ttm, p.ttm AS ttm_lag
-  FROM ttm t ASOF JOIN ttm p
+  FROM ttm t ASOF LEFT JOIN ttm p
     ON p.ts_code = t.ts_code
    AND p.end_date = CASE substr(t.end_date, 5)
         WHEN '0331' THEN CAST(CAST(substr(t.end_date, 1, 4) AS INT) - 1 AS VARCHAR) || '1231'
@@ -52,18 +60,21 @@ lag_p AS (               -- 上一报告期 TTM（公告当时已知；严格相
    AND p.f_ann_date <= t.f_ann_date
 ),
 ly AS (                  -- 去年同期 TTM（同比分母，公告当时已知）
-  SELECT g.ts_code, g.end_date, g.f_ann_date, g.ttm, g.ttm_lag, k.ttm AS ttm_ly
-  FROM lag_p g ASOF JOIN ttm k
+  -- ⚠️ 同样必须 LEFT（理由同上）；同比在此处算好，供 ev1 严格取「最新报告期」用
+  SELECT g.ts_code, g.end_date, g.f_ann_date, g.ttm, g.ttm_lag, k.ttm AS ttm_ly,
+         CASE WHEN k.ttm > 0 THEN g.ttm / k.ttm - 1.0 END AS ttm_yoy
+  FROM lag_p g ASOF LEFT JOIN ttm k
     ON k.ts_code = g.ts_code
    AND k.end_date = CAST(CAST(substr(g.end_date, 1, 4) AS INT) - 1 AS VARCHAR) || substr(g.end_date, 5)
    AND k.f_ann_date <= g.f_ann_date
 ),
-ev1 AS (                 -- 事件化：同公告日多报告期取最新报告期（与旧 arg_max 口径一致）
+ev1 AS (                 -- 事件化：同公告日多报告期取最新报告期
+  -- ⚠️ first(...ORDER BY) 而非 arg_max：arg_max 忽略 NULL ⇒ 最新期缺失时借更早期值（FIN-04）
   SELECT ts_code, f_ann_date,
-         arg_max(end_date,  end_date)  AS end_date,
-         arg_max(ttm,       end_date)  AS ttm,
-         arg_max(ttm_lag,   end_date)  AS ttm_lag,
-         arg_max(CASE WHEN ttm_ly > 0 THEN ttm / ttm_ly - 1.0 END, end_date) AS ttm_yoy
+         first(end_date ORDER BY end_date DESC) AS end_date,
+         first(ttm      ORDER BY end_date DESC) AS ttm,
+         first(ttm_lag  ORDER BY end_date DESC) AS ttm_lag,
+         first(ttm_yoy  ORDER BY end_date DESC) AS ttm_yoy
   FROM ly GROUP BY ts_code, f_ann_date
 ),
 cal AS (                 -- 业务层全史交易日（8 位串）
