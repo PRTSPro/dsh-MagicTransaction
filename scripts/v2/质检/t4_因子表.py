@@ -90,6 +90,24 @@ def main(allow_partial=False):
             out(f"    已留档: {csv.name}")
         warns.append(f"因子下降点 {len(drops)} 个(源端基准重置,复权模块须按逐段处理)")
 
+    # xdxr 除权除息事件表的**北交所覆盖**（2026-10-03 review F-XD-02）：
+    # `market_of` 曾把 92xxxx 判成沪市 ⇒ BJ 事件**恒取不到**（实测 63,396 行 / 5,126 只里
+    # BJ **0 行**），而因子表有 351 只 BJ、业务层在市 343 只（6,589 万行 BJ 分钟）
+    # ⇒ 北交所除权日后复权价**假跳变**、会计层无 BJ 公司行为，且 T1~T10 全绿。
+    # 修后实测 BJ 3,423 条 / 330 只 —— 这个数归零就说明市场号映射又坏了。
+    XDXR_DIR = V2 / "xdxr"
+    xf = sorted(XDXR_DIR.glob("*.parquet")) if XDXR_DIR.exists() else []
+    if xf:
+        xl = "[" + ", ".join(f"'{p.as_posix()}'" for p in xf) + "]"
+        n_bj, c_bj = con.execute(
+            f"SELECT COUNT(*), COUNT(DISTINCT ts_code) FROM read_parquet({xl}) "
+            f"WHERE ts_code LIKE '%.BJ'").fetchone()
+        out(f"  xdxr 事件表: BJ {int(n_bj):,} 条 / {int(c_bj)} 只")
+        if int(n_bj) == 0:
+            fails.append("xdxr 事件表北交所 0 行（市场号映射坏 ⇒ BJ 除权日因子假跳变）")
+    else:
+        out("  xdxr 事件表不存在（跳过 BJ 覆盖判据）")
+
     src_codes = src_codes_from_universe()
     fac_codes = {r[0] for r in con.execute(
         f"SELECT DISTINCT ts_code FROM read_parquet({lst})").fetchall()}

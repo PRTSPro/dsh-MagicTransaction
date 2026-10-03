@@ -59,12 +59,27 @@ def xdxr_api():
 
 
 def suffix(code: str) -> str:
-    return "SH" if code.startswith(("6", "9")) else \
-           ("BJ" if code.startswith(("4", "8", "92")) else "SZ")
+    """6 位码 → 交易所后缀（**92 段必须先判**，否则被 (6,9) 抢先判成 SH）"""
+    if code.startswith("92"):
+        return "BJ"                     # 北交所新段（先于 9 开头判断）
+    return "SH" if code.startswith("6") else \
+           ("BJ" if code.startswith(("4", "8")) else "SZ")
 
 
 def market_of(code: str) -> int:
-    return 1 if code.startswith(("6", "9")) else 0
+    """通达信市场号：0=深 1=沪 **2=北交所**（tdxpy `MARKET_BJ`）。
+
+    🔴 2026-10-03 全项目 review F-XD-02：原实现 `1 if code.startswith(("6","9")) else 0`
+    把 **92xxxx.BJ 当成沪市**查询 ⇒ 北交所除权除息事件**恒取不到**。
+    实测（tdxpy）：`get_xdxr_info(2, "920178")` 有事件（末条 20260922 cat=1），
+    mkt0/mkt1 **全 0**；后果是 `parquet_v2/xdxr/` 5,126 只里 **BJ 0 行**，
+    而因子表有 351 只 BJ、业务层在市 343 只（6,589 万行 BJ 分钟）
+    ⇒ 北交所后复权价在除权日**假跳变**、会计层无 BJ 公司行为。
+    上一轮补的 ⚠️ 日志因 `ev_new` 永不含 BJ 而**恒不可达**（"修复"是死的）。
+    """
+    if code.startswith("92") or code.startswith(("4", "8")):
+        return 2                        # 北交所（92 段先判，见 suffix 注释）
+    return 1 if code.startswith("6") else 0
 
 
 def universe_all():
@@ -260,13 +275,21 @@ def mode_extend():
         s.headers.update({"User-Agent": "Mozilla/5.0"})
         for c, evs in ev_new.items():
             if c.endswith(".BJ"):
-                # 🔴 **必须留痕**（2026-10-02 全项目审查 A2）：注释原先写"常量携带并记警"，
-                # 但该分支**没有任何 log** —— 北交所除权日的 factor 静默常量携带，
-                # 后复权价在该日出现假跳变（收益率错），而 ③ 步在 build-biz **之前**，
-                # 错因子直接进业务层。至少把标的打出来，别让它是无声的。
-                log(f"  ⚠️ {c} 北交所：腾讯不覆盖 BSE，除权日 factor 将常量携带"
-                    f"（该日后复权价有假跳变，收益率不可信）")
-                continue                # 腾讯不覆盖 BSE,前收取不到 → 常量携带
+                # 🔴 2026-10-03 review F-XD-02：腾讯不覆盖 BSE ⇒ 前收改走**事实层 1min**
+                # （同为不复权口径，`prev_close_from_1min` 本就是因子链的前收来源）。
+                # 原先这里直接 `continue`（常量携带 + 一句恒不可达的警告）：market_of 修好
+                # 之后 BJ 事件能取到了，若还跳过前收，等于把"取不到事件"换成"取到事件不
+                # 跳变"，因子照样是错的 —— 两个 bug 一起才算修完。
+                for ed in evs:
+                    before = [d2 for d2 in all_days if d2 < ed]
+                    pc = prev_close_from_1min(c, before[-1]) if before else None
+                    if pc:
+                        prev_close[(c, ed)] = float(pc)
+                    else:
+                        log(f"  ⚠️ {c} {ed} 北交所：事实层取不到前收"
+                            f"（BJ 分钟自 2026-09-21 断更，见已知陷阱），"
+                            f"该日 factor 常量携带 —— 后复权价有假跳变，收益率不可信")
+                continue
             pfx = "sh" if c.startswith(("6", "9")) else "sz"
             try:
                 r = s.get("https://proxy.finance.qq.com/ifzqgtimg/appstock/app/kline/kline",
