@@ -93,6 +93,60 @@ DATE_PATS = [
 ]
 
 
+def delist_dates():
+    """ts_code → 退市日（'YYYYMMDD'）；来自业务层 stock_universe（只读）。
+
+    2026-10-03 review POOL-01：中证对**换股吸收合并**的样本调整公告写的是
+    「自中国重工退市日起…」「自海通证券退市日起…」—— 正文**不含任何日期**，
+    `parse_effective` 必然返回 None。实测 3 份公告 20 行事件因此丢失。
+    """
+    import duckdb
+    con = duckdb.connect()
+    con.execute("SET threads=2")
+    con.execute("LOAD ducklake")
+    con.execute("LOAD sqlite")
+    con.execute("ATTACH 'ducklake:sqlite:F:/A-data/ducklake/catalog.db' "
+                "AS bizck (DATA_PATH 'F:/A-data/ducklake/data', READ_ONLY)")
+    rows = con.execute(
+        "SELECT ts_code, CAST(delist_date AS VARCHAR) FROM bizck.stock_universe "
+        "WHERE delist_date IS NOT NULL").fetchall()
+    con.close()
+    return {r[0]: str(r[1]) for r in rows if r[1] and len(str(r[1])) == 8}
+
+
+def backfill_eff_from_delist(events, dmap):
+    """「自 X 退市日起」的调样事件 → 生效日 = **被吸并方（out 方）的退市日**。
+
+    🔴 2026-10-03 全项目 review POOL-01。原实现（调用侧）只打印一句计数就把
+    `eff` 为空的事件**静默剔除**，后果不是"少几行"而是**错误数据**：
+      · 被剔除的是「调出 A / 调入 B」成对事件 ⇒ A 没有调出记录 ⇒ `reconstruct` 把它
+        落到锚点兜底分支 `(1900-01-01, None)`，即**任意历史时点都在池**，
+        而池自己声明的 `pit` 仍是 `true`（前视！）；
+      · 实测 `csi800_pit` 出现单时点 **798 只**（官方恒 800）并持续 917 天，
+        同链的 `csi800_mainboard` / `b2_lowvol_800` 继承缺员。
+    实测（本轮探针）：3 份公告 —— 1006022（601989 中国重工，退市日 20250905）、
+    15546（600837 海通证券，20250304）可回填；3006227（中金吸并东兴 601198 / 信达
+    601059，2026-09-09 公告时两者 delist_date 仍为 NULL）**回填不出**。
+
+    返回 `(events, 回填行数, 未回填公告列表)`。未回填 = 被吸并方尚未退市
+    （语义上是"未来才生效"，本次重建**不落库**并显式告警；退市日确定后重跑即自愈）。
+    """
+    miss = events.eff.isna()
+    if not miss.any():
+        return events, 0, []
+    filled, unresolved = 0, []
+    for aid, g in events.loc[miss].groupby("aid"):
+        outs = sorted(set(g.loc[g.direction == "out", "ts_code"].tolist()))
+        dd = [dmap[c] for c in outs if c in dmap]
+        if not dd:
+            unresolved.append((str(aid), outs, len(g)))
+            continue
+        eff = min(dd)                    # 同一公告多个退市方时取最早（通常只有一个）
+        events.loc[g.index, "eff"] = pd.to_datetime(eff, format="%Y%m%d").date()
+        filled += len(g)
+    return events, filled, unresolved
+
+
 def parse_effective(text):
     """先剥 HTML 实体与标签再压空白(&nbsp;/<font> 会把日期数字切碎)。"""
     import html as _html
@@ -470,12 +524,22 @@ def main():
           f"({events.index_code.value_counts().to_dict() if len(events) else '无'})")
     if not len(events):
         return
-    missing_eff = int(events.eff.isna().sum())
-    if missing_eff:
-        print(f"⚠ 生效日缺失事件 {missing_eff} 行(剔除,对应公告需人工核查)")
-        events = events[events.eff.notna()]
     mapping = bare_to_ts_map()
     events["ts_code"] = events.code.map(lambda c: infer_ts(c, mapping))
+    missing_eff = int(events.eff.isna().sum())
+    if missing_eff:
+        # 🔴 2026-10-03 review POOL-01：先按退市日回填，再对"回填不出"的**拒落库 + 告警**。
+        # 原实现只打印计数就 `events = events[eff.notna()]` —— 见 backfill_eff_from_delist 注释。
+        events, n_fill, unresolved = backfill_eff_from_delist(events, delist_dates())
+        still = int(events.eff.isna().sum())
+        print(f"⚠ 生效日缺失事件 {missing_eff} 行：退市类回填 {n_fill} 行，仍未解析 {still} 行")
+        for aid, codes, n in unresolved:
+            print(f"  ⚠️ 公告 {aid}：被吸并方 {codes} 在 stock_universe 里**还没有退市日**"
+                  f"（换股吸收合并尚未完成？）⇒ 该公告 {n} 行事件**不落库**"
+                  f"（不是静默剔除：这会让成对的调出/调入整批消失，相关标的会从 1900 年起"
+                  f"永久在池）。退市日确定后**重跑本脚本即自愈**。")
+        if still:
+            events = events[events.eff.notna()]
 
     chains, anchor_dates = {}, {}
     # 300/500/906 三个链是 800 合成与 oracle 门的基础，**无论 --indices 都要建**（成本 0.1s/个）
