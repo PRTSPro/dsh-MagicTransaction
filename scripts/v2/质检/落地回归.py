@@ -366,11 +366,122 @@ def case_FGW03_force_period() -> list:
     return res
 
 
+# ---------------------------------------------------------------- F-IDX-04
+def case_FIDX04_json_alive() -> list:
+    """F-IDX-04：`--json` 是死开关（main() 里 `JSON_MODE = args.json` 漏 global）
+    ⇒ 模块级恒 False、`_json_events` 从不打印、全文件 `json.dumps` 0 次。
+
+    两条路径都验：① `--验证` 真走只读挂载（顺带验 `idx.` 表前缀）；
+    ② 日更路径（无缺失日）走 jemit。末行必须是可解析的 envelope schema=1。
+    """
+    import contextlib
+    import io
+
+    mod = _load("idx_tx", LANDING / "指数日线腾讯.py")
+    res = []
+
+    # ① --验证：真只读挂载 + mock 取数（不联网）。旧实现的 SQL 无前缀 → CatalogException
+    try:
+        con = mod.connect_db(read_only=True)
+        old = con.execute(
+            "SELECT trade_date, open, high, low, close, vol FROM idx.idx_day "
+            "WHERE ts_code = '000001.SH' ORDER BY trade_date DESC LIMIT 250").fetchall()
+        con.close()
+    except Exception as e:                                       # noqa: BLE001
+        return [("F-IDX-04 只读挂载下 idx_day 需带 idx. 前缀", False,
+                 f"{type(e).__name__}: {str(e).splitlines()[0][:110]}")]
+    bars = [[d.strftime("%Y-%m-%d"), f"{o}", f"{c}", f"{h}", f"{l}", f"{v / 100:.2f}"]
+            for d, o, h, l, c, v in old]                 # 腾讯序 [date, O, C, H, L, vol手]
+    saved = (mod.fetch_day, list(sys.argv))
+    mod.fetch_day = lambda *a, **k: bars
+    buf = io.StringIO()
+    rc, run_err = None, ""
+    try:
+        sys.argv = ["指数日线腾讯.py", "--验证", "sh000001", "--json"]
+        with contextlib.redirect_stdout(buf):
+            try:
+                mod.main()
+                rc = 0
+            except SystemExit as e:
+                rc = int(e.code or 0)
+            except Exception as e:                               # noqa: BLE001
+                run_err = f"{type(e).__name__}: {str(e).splitlines()[0][:130]}"
+    finally:
+        mod.fetch_day, sys.argv = saved[0], saved[1]
+    env, err = _last_envelope(buf.getvalue())
+    res.append(("F-IDX-04 --验证 走只读挂载成功（idx. 前缀）",
+                rc == 0 and not run_err,
+                f"rc={rc} 比对 {len(old)} 根" + (f" 异常={run_err}" if run_err else "")))
+    res.append(("F-IDX-04 --json 末行 envelope schema=1（--验证 路径）",
+                env is not None and env.get("schema") == 1 and env.get("ok") is True,
+                f"envelope={env if env else err}"))
+    ev = (env or {}).get("data", {}).get("events") or []
+    res.append(("F-IDX-04 --json 收集到事件（修前 _json_events 恒空）",
+                bool(ev) and ev[0].get("event") == "verify",
+                f"events={ev[:1]}（修前 JSON_MODE 恒 False ⇒ 事件全丢且无输出）"))
+
+    # ② 日更路径（无缺失交易日）：不碰库、不联网，只验 jemit + envelope
+    class _Res:
+        def __init__(self, v):
+            self.v = v
+
+        def fetchone(self):
+            return (self.v,)
+
+    class _Con:
+        def execute(self, sql, params=None):
+            return _Res(5)                       # COUNT(*) FROM idx_day → 非空
+
+        def close(self):
+            pass
+
+    saved2 = (mod.connect_db, mod.ensure_db, mod.missing_from_log, list(sys.argv))
+    mod._json_events.clear()          # 模块级事件表跨 run 累积，两个子场景各自从空开始
+    mod.connect_db = lambda *a, **k: _Con()
+    mod.ensure_db = lambda con: None
+    mod.missing_from_log = lambda con: ([], "20261002")
+    buf2 = io.StringIO()
+    try:
+        sys.argv = ["指数日线腾讯.py", "--json"]
+        with contextlib.redirect_stdout(buf2):
+            try:
+                mod.main()
+                rc2 = 0
+            except SystemExit as e:
+                rc2 = int(e.code or 0)
+    finally:
+        (mod.connect_db, mod.ensure_db, mod.missing_from_log, sys.argv) = saved2
+    env2, err2 = _last_envelope(buf2.getvalue())
+    ev2 = (env2 or {}).get("data", {}).get("events") or []
+    res.append(("F-IDX-04 --json 末行 envelope schema=1（日更路径）",
+                rc2 == 0 and env2 is not None and env2.get("schema") == 1,
+                f"rc={rc2} envelope={env2 if env2 else err2}"))
+    res.append(("F-IDX-04 日更路径 jemit 也被收集",
+                bool(ev2) and ev2[-1].get("event") == "daily",
+                f"events={ev2}"))
+    return res
+
+
+def _last_envelope(text: str):
+    """取 stdout 末行 envelope；返回 (dict 或 None, 错误说明)"""
+    import json as _json
+    for line in reversed(text.splitlines()):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            return _json.loads(line), ""
+        except Exception as e:                                   # noqa: BLE001
+            return None, f"末行不可解析：{line[:90]!r}（{type(e).__name__}）"
+    return None, "stdout 无输出"
+
+
 CASES = {
     "C-1 财务公告流四关键词共写": case_C1_ann_disclosure_multi_keyword,
     "C-1b 写后读回核对判据自证": case_C1_merge_readback_guard,
     "QC-02 T2 归档月覆盖口径": case_QC02_archive_month_tail,
     "F-GW-03 财务 --期 强制重导": case_FGW03_force_period,
+    "F-IDX-04 指数 --json 活开关": case_FIDX04_json_alive,
 }
 
 

@@ -95,6 +95,14 @@ INDEXES = [
 ]
 COLS = ["ts_code", "trade_date", "open", "high", "low", "close", "vol", "amount"]
 
+#: `--验证` 取库内最近 250 根用的 SQL（**必须带 `idx.` 前缀**）。
+#: ⚠️ 只读挂载（`lake_attach(..., ro=True)`）**不 USE 该库** —— lakedb 只对写方默认 USE，
+#: 故读路径里裸表名会直接报错（2026-10-03 review F-IDX-04 连带修）。实测只读态：
+#: `FROM idx_day` → CatalogException: Table with name idx_day does not exist；
+#: `FROM idx.idx_day` → 97,171 行。
+VERIFY_TAIL_SQL = ("SELECT trade_date, open, high, low, close, vol FROM idx.idx_day "
+                   "WHERE ts_code = ? ORDER BY trade_date DESC LIMIT 250")
+
 _next = [0.0]
 JSON_MODE = False
 _json_events = []
@@ -456,9 +464,7 @@ def run_verify(key):
         log(f"{key} 不在冻结清单内")
         return 2
     con = connect_db(read_only=True)
-    old = con.execute(
-        "SELECT trade_date, open, high, low, close, vol FROM idx_day "
-        "WHERE ts_code = ? ORDER BY trade_date DESC LIMIT 250", [ts]).fetchall()
+    old = con.execute(VERIFY_TAIL_SQL, [ts]).fetchall()      # 带 idx. 前缀，见常量处注释
     con.close()
     if not old:
         log(f"{nm}: 库内无数据,先 --回补")
@@ -493,7 +499,24 @@ def run_verify(key):
     return 0 if ok else 1
 
 
+def emit_envelope(rc: int) -> None:
+    r"""`--json` 机器接口：stdout **末行**输出 envelope（schema=1，契约见 CLI接口规范 §1/§2）。
+
+    🔴 2026-10-03 review F-IDX-04 修：原先 `JSON_MODE = args.json` 写在 `main()` 里
+    **没有 `global`** ⇒ 模块级恒 False、`jemit()` 收的事件全丢、且全文件**没有一处
+    `json.dumps`** ⇒ `--json` 是死开关、机器接口零输出（开关 / 收集 / 输出三段各断一处）。
+    实测：`--json --dry-run` 的 stdout 末行是 `[HH:MM:SS] 无缺失交易日 ✓(已至 …)`，
+    解析不出任何 JSON。
+    """
+    if not JSON_MODE:
+        return
+    env = {"schema": 1, "ok": rc == 0, "command": "指数日线腾讯",
+           "data": {"rc": rc, "events": _json_events}}
+    print(json.dumps(env, default=str), flush=True)
+
+
 def main():
+    global JSON_MODE      # 🔴 必须 global（见 emit_envelope）：漏了它模块级恒 False
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--日期", type=str, default="", help="强制重跑指定交易日(逗号分隔)")
@@ -502,14 +525,17 @@ def main():
     ap.add_argument("--验证", type=str, default="", help="重拉近 250 根与库内比对")
     ap.add_argument("--json", action="store_true", help="机器接口:末尾输出 JSON")
     args = ap.parse_args()
+    # 必须在各 run_* 之前赋值：jemit() 在事件发生时就按 JSON_MODE 决定收不收
     JSON_MODE = args.json
 
     if args.验证:
-        code = args.验证.strip().lower()
-        sys.exit(run_verify(code))
-    if args.回补:
-        sys.exit(run_backfill(args))
-    sys.exit(run_daily(args))
+        rc = run_verify(args.验证.strip().lower())
+    elif args.回补:
+        rc = run_backfill(args)
+    else:
+        rc = run_daily(args)
+    emit_envelope(rc)
+    sys.exit(rc)
 
 
 if __name__ == "__main__":
