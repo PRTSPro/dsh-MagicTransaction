@@ -4,13 +4,13 @@ r"""v2 共享层 —— 路径常量 + DuckLake 挂载正本（2026-09-29 数据
 分 catalog 形态：每类库独立 catalog + data 目录。
 
     key    库                catalog/data 目录                  形态              备份
-    biz    业务层            F:\A-data\ducklake\                DuckLake(9-28起)   ✓
-    fin    financial         F:\A-data\ducklake_fin\            DuckLake(新)       ✓ 不可重建
-    idx    index 指数日线     F:\A-data\ducklake_idx\            DuckLake(新)       ✓ 权威
-    pools  股票池            F:\A-data\ducklake_pools\          DuckLake(新)       ✓ 权威
-    ind    indicators        F:\A-data\ducklake_ind\            DuckLake(新)       ✗ 可重建
-    crypto 加密货币          F:\A-data\ducklake_crypto\         DuckLake(10-02新)  ✓ 可重建
-    bt     backtest_kline    F:\A-data\ducklake_bt\             DuckLake(新)       ✗ 可重建
+    biz    业务层            E:\A-data\ducklake\                DuckLake(9-28起)   ✓
+    fin    financial         E:\A-data\ducklake_fin\            DuckLake(新)       ✓ 不可重建
+    idx    index 指数日线     E:\A-data\ducklake_idx\            DuckLake(新)       ✓ 权威
+    pools  股票池            E:\A-data\ducklake_pools\          DuckLake(新)       ✓ 权威
+    ind    indicators        E:\A-data\ducklake_ind\            DuckLake(新)       ✗ 可重建
+    crypto 加密货币          E:\A-data\ducklake_crypto\         DuckLake(10-02新)  ✓ 可重建
+    bt     backtest_kline    E:\A-data\ducklake_bt\             DuckLake(新)       ✗ 可重建
 
 挂载模板（AGENTS.md 硬约束 1，Python/Rust 同构）：
     内存库 → LOAD ducklake → LOAD sqlite → ATTACH 'ducklake:sqlite:<catalog>'
@@ -32,7 +32,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-ROOT = Path(r"F:\A-data")
+ROOT = Path(r"E:\A-data")
 
 
 @dataclass(frozen=True)
@@ -186,7 +186,7 @@ def attach_lake(con, alias: str = "biz", read_only: bool = True):
 
 # ---------------------------------------------------------------- 数据写方钩子
 
-MD_TOOLS = Path(r"F:\A-data\scripts\md_tools\target\release\md_tools.exe")
+MD_TOOLS = Path(r"E:\A-data\scripts\md_tools\target\release\md_tools.exe")
 
 
 def notify_backup() -> bool:

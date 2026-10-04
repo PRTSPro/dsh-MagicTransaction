@@ -2597,7 +2597,7 @@ mod tests {
         let (b, d) = fixture(&bars, &dec);
         let store = Store::open_ex(&b, &d, None).expect("open");
         let mut c = cfg();
-        c.funding = Some(r"F:\A-data\_no_such_funding_file.parquet".to_string());
+        c.funding = Some(r"E:\A-data\_no_such_funding_file.parquet".to_string());
         let e = run(&store, &c).expect_err("应报错");
         assert!(e.contains("路径不存在"), "{e}");
     }

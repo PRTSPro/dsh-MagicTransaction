@@ -27,7 +27,7 @@ import pandas as pd
 for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]:
     os.environ.pop(k, None)
 
-ROOT = Path(r"F:\A-data")
+ROOT = Path(r"E:\A-data")
 sys.path.insert(0, str(ROOT / "scripts" / "v2"))
 from lakedb import LAKES, lake_attach, notify_backup                    # noqa: E402
 
@@ -47,7 +47,7 @@ def _token():
     t = os.environ.get("TUSHARE_TOKEN", "").strip()
     if t:
         return t
-    raise SystemExit("缺少 tushare token:写 F:/A-data/tushare_token.local 或设 TUSHARE_TOKEN")
+    raise SystemExit("缺少 tushare token:写 E:/A-data/tushare_token.local 或设 TUSHARE_TOKEN")
 
 
 def yyyymm(s):

@@ -16,7 +16,7 @@ use sim_core::rules::{self, LIMIT_TOL};
 pub fn data_dir() -> PathBuf {
     std::env::var("SIM_TRAIN_DATA")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("F:/A-data/apps/sim_train/data"))
+        .unwrap_or_else(|_| PathBuf::from("E:/A-data/apps/sim_train/data"))
 }
 
 /// 对齐 Session.current_name：读 current.txt 并 strip；空/缺失 → None

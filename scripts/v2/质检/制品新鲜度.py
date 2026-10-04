@@ -38,7 +38,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-ROOT = Path(r"F:\A-data")
+ROOT = Path(r"E:\A-data")
 RELEASE = ROOT / "scripts" / "md_tools" / "target" / "release"
 PY = str(ROOT / ".venv" / "Scripts" / "python.exe")
 BUILD = str(ROOT / "scripts" / "md_tools" / "build.py")

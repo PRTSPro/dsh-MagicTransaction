@@ -12,7 +12,7 @@ import numpy as np
 
 from _common import LAKES, duck, lake_attach, out
 
-F = r"F:\A-data"
+F = r"E:\A-data"
 FIX = Path(F) / "scripts" / "v2" / "质检" / "fixtures" / "golden_ind_day.parquet"
 # 2026-09-29 DuckLake 化：指标库 = ducklake_ind（旧 indicators.duckdb 留作回滚）
 IND = LAKES["ind"].catalog

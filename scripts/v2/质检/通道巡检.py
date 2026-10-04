@@ -21,15 +21,15 @@ from datetime import datetime
 
 for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]:
     os.environ.pop(k, None)
-sys.path.insert(0, r"F:\A-data\scripts\v2\落地")
+sys.path.insert(0, r"E:\A-data\scripts\v2\落地")
 
-OUT = r"F:\A-data\_state\分钟\通道健康.json"
+OUT = r"E:\A-data\_state\分钟\通道健康.json"
 TODAY = datetime.now().strftime("%Y%m%d")
 
 
 def _last_trade_day():
     import pandas as pd
-    cal = pd.read_csv(r"F:\A-data\元数据\交易日历.csv", dtype={"cal_date": str})
+    cal = pd.read_csv(r"E:\A-data\元数据\交易日历.csv", dtype={"cal_date": str})
     days = sorted(cal[cal["is_open"] == 1]["cal_date"].astype(str))
     return [d for d in days if d < TODAY][-1]
 
@@ -76,7 +76,7 @@ def probe_factor_proxy():
     (2026-09-26 审查 P0-8:代理失活 → 新交易日因子断供 → build-biz 静默丢行)"""
     from pathlib import Path
     import tushare as ts
-    tok_p = Path(r"F:\A-data\tushare_token.local")
+    tok_p = Path(r"E:\A-data\tushare_token.local")
     tok = tok_p.read_text(encoding="utf-8").strip() if tok_p.exists() else ""
     if not tok:
         return {"ok": False, "detail": "无 token(tushare_token.local)"}

@@ -31,10 +31,10 @@ import pandas as pd
 for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]:
     os.environ.pop(k, None)
 
-sys.path.insert(0, r"F:\A-data\scripts\v2")
+sys.path.insert(0, r"E:\A-data\scripts\v2")
 from lakedb import notify_backup                         # noqa: E402
 
-ROOT = Path(r"F:\A-data")
+ROOT = Path(r"E:\A-data")
 AF_DIR = ROOT / "parquet_v2" / "adj_factor"
 FACT_DIR = ROOT / "parquet_v2" / "1min"        # v2 事实层（v1 退役后的前收来源）
 META_DIR = ROOT / "元数据"
@@ -89,8 +89,8 @@ def universe_all():
     con = duckdb.connect()
     con.execute("LOAD ducklake")
     con.execute("LOAD sqlite")
-    con.execute("ATTACH 'ducklake:sqlite:F:/A-data/ducklake/catalog.db' "
-                "AS bizck (DATA_PATH 'F:/A-data/ducklake/data', READ_ONLY)")
+    con.execute("ATTACH 'ducklake:sqlite:E:/A-data/ducklake/catalog.db' "
+                "AS bizck (DATA_PATH 'E:/A-data/ducklake/data', READ_ONLY)")
     rows = con.execute(
         "SELECT ts_code FROM bizck.stock_universe WHERE is_delisted = FALSE").fetchall()
     con.close()

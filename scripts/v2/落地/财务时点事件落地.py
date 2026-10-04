@@ -21,15 +21,15 @@ import time
 
 import duckdb
 
-sys.path.insert(0, r"F:\A-data\scripts\v2")
+sys.path.insert(0, r"E:\A-data\scripts\v2")
 from lakedb import LAKES, lake_attach, notify_backup                    # noqa: E402
 
 # 2026-09-29 DuckLake 化：财务库 = ducklake_fin；旧 financial.duckdb 留作回滚
 FIN_DIR = LAKES["fin"].catalog.parent
 FIN_DB = LAKES["fin"].legacy
-LAKE_CATALOG = r"F:/A-data/ducklake/catalog.db"
-LAKE_DATA = r"F:/A-data/ducklake/data"
-POINT_VIEWS_SQL = r"F:\A-data\apps\strategy\fin_sql\fin_point_views.sql"
+LAKE_CATALOG = r"E:/A-data/ducklake/catalog.db"
+LAKE_DATA = r"E:/A-data/ducklake/data"
+POINT_VIEWS_SQL = r"E:\A-data\apps\strategy\fin_sql\fin_point_views.sql"
 
 # 资源纪律（AGENTS.md 硬约束 8）：温和上限
 MEM_LIMIT = "4GB"

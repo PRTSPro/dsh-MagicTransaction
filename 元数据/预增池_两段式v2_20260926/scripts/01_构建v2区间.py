@@ -17,7 +17,7 @@ from _pool_lib import build_intervals, intersect_mainboard
 #    已随 DuckLake 迁移删除 —— 本脚本改挂**在役 lake**：lake_attach(use=True) 后
 #    无前缀表名照旧可用，其余代码零改动。
 import sys as _sys
-_sys.path.insert(0, r"F:\A-data\scripts\v2")
+_sys.path.insert(0, r"E:\A-data\scripts\v2")
 from lakedb import lake_attach as _lake_attach, notify_backup
 
 
@@ -27,8 +27,8 @@ def _lake(key: str, ro: bool = True):
     _lake_attach(con, key, ro=ro, use=True)
     return con
 
-SRC = r"F:\A-data\工作区\预增池画像与规则优化_20260926"
-OUT = r"F:\A-data\工作区\预增池v2两段式_20260926"
+SRC = r"E:\A-data\工作区\预增池画像与规则优化_20260926"
+OUT = r"E:\A-data\工作区\预增池v2两段式_20260926"
 FIN_DB = "fin"    # lake 键（2026-09-30 前为旧单体库路径，已退役）
 BIZ_DB = "biz"
 

@@ -34,7 +34,7 @@ import sys
 
 import duckdb
 
-ROOT = Path(r"F:\A-data")
+ROOT = Path(r"E:\A-data")
 META = ROOT / "元数据" / "中证调样公告"
 sys.path.insert(0, str(ROOT / "scripts" / "v2"))
 from lakedb import LAKES, lake_attach, notify_backup                    # noqa: E402
@@ -105,8 +105,8 @@ def delist_dates():
     con.execute("SET threads=2")
     con.execute("LOAD ducklake")
     con.execute("LOAD sqlite")
-    con.execute("ATTACH 'ducklake:sqlite:F:/A-data/ducklake/catalog.db' "
-                "AS bizck (DATA_PATH 'F:/A-data/ducklake/data', READ_ONLY)")
+    con.execute("ATTACH 'ducklake:sqlite:E:/A-data/ducklake/catalog.db' "
+                "AS bizck (DATA_PATH 'E:/A-data/ducklake/data', READ_ONLY)")
     rows = con.execute(
         "SELECT ts_code, CAST(delist_date AS VARCHAR) FROM bizck.stock_universe "
         "WHERE delist_date IS NOT NULL").fetchall()
@@ -328,8 +328,8 @@ def bare_to_ts_map():
     con = duckdb.connect()
     con.execute("LOAD ducklake")
     con.execute("LOAD sqlite")
-    con.execute("ATTACH 'ducklake:sqlite:F:/A-data/ducklake/catalog.db' "
-                "AS bizck (DATA_PATH 'F:/A-data/ducklake/data', READ_ONLY)")
+    con.execute("ATTACH 'ducklake:sqlite:E:/A-data/ducklake/catalog.db' "
+                "AS bizck (DATA_PATH 'E:/A-data/ducklake/data', READ_ONLY)")
     try:
         rows = con.execute("SELECT ts_code FROM bizck.stock_universe").fetchall()
     finally:

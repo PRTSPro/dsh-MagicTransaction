@@ -265,7 +265,7 @@ pub(crate) fn archive_basis(
 /// 实测（2026-08 月包 0.59GB / 2,801 万行）：`max(trade_time)` 仅 4ms —— parquet 行组统计
 /// 直接给出，不扫全表。失败返回 Err（调用侧退化为日历近似且**不给绿灯**）。
 fn archive_pack_last_day(ym: &str) -> Result<String, String> {
-    let p = format!("F:/A-data/parquet_v2/1min/{ym}/data.parquet");
+    let p = format!("E:/A-data/parquet_v2/1min/{ym}/data.parquet");
     let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
     crate::harden(&conn).map_err(|e| e.to_string())?;
     let v: Option<String> = conn
@@ -289,7 +289,7 @@ fn archive_pack_last_day(ym: &str) -> Result<String, String> {
 
 /// 事实层:parquet_v2\1min 最新月目录里的最新日切片(glob 规避 *.parquet,硬约束 2)
 fn sec_fact() -> Section {
-    let root = Path::new("F:/A-data/parquet_v2/1min");
+    let root = Path::new("E:/A-data/parquet_v2/1min");
     let mut months: Vec<String> = Vec::new();
     if root.is_dir() {
         for e in root.read_dir().into_iter().flatten().flatten() {
@@ -420,7 +420,7 @@ fn cmp_status(latest: &str, basis: Option<&str>) -> (St, String) {
 /// "事实层有而 import_log 缺"的历史中段缺口(重拉已入库日,2026-09-21 实锤)完全不可见。
 /// 口径:最近 months_back 个月的日文件(归档月有 archive 校验兜底,不扫) vs import_log。
 fn fact_missing_days(conn: &Connection, months_back: usize) -> Result<Vec<String>, duckdb::Error> {
-    let root = Path::new("F:/A-data/parquet_v2/1min");
+    let root = Path::new("E:/A-data/parquet_v2/1min");
     let mut months: Vec<String> = Vec::new();
     if let Ok(rd) = root.read_dir() {
         for e in rd.flatten() {
@@ -488,8 +488,8 @@ fn sec_biz(basis_fact: Option<&str>) -> Section {
         c.execute("LOAD ducklake", [])?;
         c.execute("LOAD sqlite", [])?;
         c.execute(
-            "ATTACH 'ducklake:sqlite:F:/A-data/ducklake/catalog.db' AS dkl \
-             (DATA_PATH 'F:/A-data/ducklake/data', READ_ONLY)",
+            "ATTACH 'ducklake:sqlite:E:/A-data/ducklake/catalog.db' AS dkl \
+             (DATA_PATH 'E:/A-data/ducklake/data', READ_ONLY)",
             [],
         )?;
         c.execute("USE dkl", [])?;
@@ -1131,7 +1131,7 @@ fn short(s: &str) -> String {
 
 /// _state 汇读:通道健康.json + v2_health.json(只读文件,不碰网络)
 fn sec_state() -> (Section, Section) {
-    let ch_path = "F:/A-data/_state/分钟/通道健康.json";
+    let ch_path = "E:/A-data/_state/分钟/通道健康.json";
     let channel = match std::fs::read_to_string(ch_path) {
         Err(_) => Section {
             name: "channel",
@@ -1186,7 +1186,7 @@ fn sec_state() -> (Section, Section) {
             }
         },
     };
-    let h_path = "F:/A-data/_state/v2_health.json";
+    let h_path = "E:/A-data/_state/v2_health.json";
     let health = match std::fs::read_to_string(h_path) {
         Err(_) => Section {
             name: "v2_health",

@@ -25,8 +25,8 @@ from _common import LAKES, duck, lake_attach, out
 # 2026-09-29 DuckLake 化：权威库 = ducklake_idx\（catalog.db + parquet 数据）；
 # 迁移前的 index.duckdb 保留作回滚（ADATA_DB_MODE=legacy）
 IDX_LAKE = LAKES["idx"].catalog
-IDX_DIR = Path(r"F:\A-data\parquet_v2\index_day")
-CAL = Path(r"F:\A-data\元数据\交易日历.csv")
+IDX_DIR = Path(r"E:\A-data\parquet_v2\index_day")
+CAL = Path(r"E:\A-data\元数据\交易日历.csv")
 TOL = 0.01
 RECENT_N = 500                      # 近期严格门(约 2 个年度):零缺口零违例
 SINA_CHECK = [("sh000001", "000001.SH"), ("sh000300", "000300.SH"),

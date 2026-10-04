@@ -1,6 +1,6 @@
 ---
 name: crypto-cli
-description: A-data 加密域(F:\A-data，ducklake_crypto)CLI 驱动手册。本技能应在用户要求"更新加密数据/拉币圈数据/加密日更"、"查加密行情/查 BTC/查 ETH/K线"、"加密市场总览/资金费率/年化/持仓量/多空比/主动买卖"、"跑加密回测/加密策略/做空/杠杆/强平/永续"、"加密数据状态/新鲜度"、"加密质检",或提到 md_tools crypto、加密日更.py、加密质检.py、--market crypto、ducklake_crypto、资金费率、标记价、维持保证金时使用。A 股行情与日更走 data-cli;A 股回测规范走 backtest-cli;策略文件开发走 strategy-dev。
+description: A-data 加密域(E:\A-data，ducklake_crypto)CLI 驱动手册。本技能应在用户要求"更新加密数据/拉币圈数据/加密日更"、"查加密行情/查 BTC/查 ETH/K线"、"加密市场总览/资金费率/年化/持仓量/多空比/主动买卖"、"跑加密回测/加密策略/做空/杠杆/强平/永续"、"加密数据状态/新鲜度"、"加密质检",或提到 md_tools crypto、加密日更.py、加密质检.py、--market crypto、ducklake_crypto、资金费率、标记价、维持保证金时使用。A 股行情与日更走 data-cli;A 股回测规范走 backtest-cli;策略文件开发走 strategy-dev。
 whenToUse: '当用户说「更新加密数据/币圈数据更了吗/查 BTC/查 ETH/加密K线/资金费率多少/年化多少/持仓量/多空比/加密市场总览/跑个加密回测/做空/杠杆/永续/强平/加密质检」等,或 Agent 要读写 ducklake_crypto(第 6 个在役 lake,注册项第 7 条,key=crypto)、跑 scripts\v2\落地\加密日更.py 与 质检\加密质检.py、用 md_tools crypto、或 strategy backtest --market crypto 时。⚠️ 加密与 A 股是两个正交域(UTC vs Asia/Shanghai、365 vs 244),不要混用两边的口径或命令。'
 ---
 
@@ -28,9 +28,9 @@ whenToUse: '当用户说「更新加密数据/币圈数据更了吗/查 BTC/查 
 ## 1. 机器接口（与 A 股同源）
 
 ```bash
-%PY% = F:\A-data\.venv\Scripts\python.exe
-$MD  = F:\A-data\scripts\md_tools\target\release\md_tools.exe
-$ST  = F:\A-data\scripts\md_tools\target\release\strategy.exe
+%PY% = E:\A-data\.venv\Scripts\python.exe
+$MD  = E:\A-data\scripts\md_tools\target\release\md_tools.exe
+$ST  = E:\A-data\scripts\md_tools\target\release\strategy.exe
 ```
 
 全部支持 `--json` → **envelope schema=1 走 stdout**（人读日志走 stderr）；子命令级 `--help` 退出 0；
@@ -47,7 +47,7 @@ $ST  = F:\A-data\scripts\md_tools\target\release\strategy.exe
 ## 2. 日更（⑥b 步）
 
 ```bash
-%PY% F:\A-data\scripts\v2\落地\加密日更.py            # 补最近 3 个 UTC 日缺口（幂等，可重跑）
+%PY% E:\A-data\scripts\v2\落地\加密日更.py            # 补最近 3 个 UTC 日缺口（幂等，可重跑）
 %PY% ...\加密日更.py --dry-run                        # 只报计划，不联网不写库
 %PY% ...\加密日更.py --symbols "BTCUSDT,ETHUSDT" --freqs "1m,1h,1d" --datasets "kline,funding"
 %PY% ...\加密日更.py --start 2026-09-01 --end 2026-10-02
@@ -110,7 +110,7 @@ $ST backtest --market crypto ... --no-funding             # ③ 关闭（只测�
 ## 5. 质检与运维
 
 ```bash
-%PY% F:\A-data\scripts\v2\质检\加密质检.py            # 离线 C1~C8（秒级）；--online 加源站抽样对拍（需代理）
+%PY% E:\A-data\scripts\v2\质检\加密质检.py            # 离线 C1~C8（秒级）；--online 加源站抽样对拍（需代理）
 $MD lake-maintain --key crypto                        # 过期快照 + 无引用数据文件
 $MD backup anchor                                     # 数据层锚点（含 crypto=快照数/最新）
 ```

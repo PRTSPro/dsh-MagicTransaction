@@ -27,8 +27,8 @@ def src_codes_from_universe():
         b = duckdb.connect()
         b.execute("LOAD ducklake")
         b.execute("LOAD sqlite")
-        b.execute("ATTACH 'ducklake:sqlite:F:/A-data/ducklake/catalog.db' "
-                  "AS bizck (DATA_PATH 'F:/A-data/ducklake/data', READ_ONLY)")
+        b.execute("ATTACH 'ducklake:sqlite:E:/A-data/ducklake/catalog.db' "
+                  "AS bizck (DATA_PATH 'E:/A-data/ducklake/data', READ_ONLY)")
         rows = b.execute("SELECT ts_code FROM bizck.stock_universe WHERE has_data").fetchall()
         b.close()
         return {r[0] for r in rows}

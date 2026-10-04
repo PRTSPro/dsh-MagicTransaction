@@ -49,11 +49,11 @@ from pathlib import Path
 
 import duckdb
 
-sys.path.insert(0, r"F:\A-data\scripts\v2")
+sys.path.insert(0, r"E:\A-data\scripts\v2")
 from lakedb import notify_backup                         # noqa: E402
 
 # 2026-09-28 DuckLake 切换:业务层 = ducklake(catalog+data),连接见 main 内 ATTACH 段
-TMP_DIR = r"F:\A-data\_tmp"
+TMP_DIR = r"E:\A-data\_tmp"
 
 # (freq 名, 表名, 桶分钟数; None=日K)
 FREQS = [
@@ -205,8 +205,8 @@ def main():
     con = duckdb.connect()
     con.execute("LOAD ducklake")
     con.execute("LOAD sqlite")
-    con.execute("ATTACH 'ducklake:sqlite:F:/A-data/ducklake/catalog.db' AS biz "
-                "(DATA_PATH 'F:/A-data/ducklake/data')")
+    con.execute("ATTACH 'ducklake:sqlite:E:/A-data/ducklake/catalog.db' AS biz "
+                "(DATA_PATH 'E:/A-data/ducklake/data')")
     con.execute("USE biz")
     con.execute("SET threads=6")
     con.execute("SET memory_limit='10GB'")

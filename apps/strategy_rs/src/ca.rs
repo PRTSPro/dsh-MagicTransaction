@@ -4,7 +4,7 @@
 //!（10 送 10：20 元 → 10 元），股数/现金若不调整，回测里持仓会**凭空跳空腰斩**
 //!（市值腰斩但股数不变）。会计层在**除权日开盘前**把「股数 / 成本 / 现金」调到除权后口径。
 //!
-//! **事件表**：`F:\A-data\parquet_v2\xdxr\<年>.parquet`（37 分片，1990~2026，实测
+//! **事件表**：`E:\A-data\parquet_v2\xdxr\<年>.parquet`（37 分片，1990~2026，实测
 //! 66,867 行 / 5,456 只）。列 `ts_code, ex_date(YYYYMMDD 字符串), category,
 //! div_per_share, send_per_share, pei_per_share, pei_price`；三个比例为**每股**口径（源为每 10 股，已 ÷10）。
 //! 实测：真实事件（分红/送转/配股）全部落在 category=1；category=2/3 是增发/上市类
@@ -25,7 +25,7 @@ use duckdb::Connection;
 use sim_core::portfolio::CaOutcome;
 
 /// 事件表默认位置（CLI 默认值；`--xdxr <路径>` 覆盖、`--no-xdxr` 关闭）
-pub const DEFAULT_DIR: &str = r"F:\A-data\parquet_v2\xdxr";
+pub const DEFAULT_DIR: &str = r"E:\A-data\parquet_v2\xdxr";
 
 /// 除权除息事件（表一行；无事件语义的行已在装载时剔除）
 #[derive(Debug, Clone, PartialEq)]

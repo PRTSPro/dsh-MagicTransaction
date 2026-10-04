@@ -252,7 +252,7 @@ review #56 的数，原写"16 个脚本"曾把 `lakedb.py` 里的**定义**也�
 行数逐一一致；季度演练流程与时间基线（**在役 6 个 lake 全在快照内** → **恢复=纯回拷**，完整份约 40 分钟级外推；
 重建链路只在极端场景才用）见
 `docs\质检\恢复演练_20260927.md`。
-本目录（`F:\A-data`）自包含：数据/脚本/元数据/文档。
+本目录（`E:\A-data`）自包含：数据/脚本/元数据/文档。
 
 > **v1 冻结层已于 2026-09-22 退役删除**（`parquet\1min` 62.3 GB / 5841 文件 / 3,529,767,283 行、
 > `minute.duckdb`、`scripts\{拉取,聚合,校验,监控}`、建设期进度汇报与拉取状态；v1 派生目录 9/19 已删）。
@@ -281,14 +281,14 @@ review #56 的数，原写"16 个脚本"曾把 `lakedb.py` 里的**定义**也�
    旧单体 `.duckdb` 已于 2026-09-29 删除，
    仓库只留最前沿、冗余与历史交给 G 盘快照）。统一挂载层 **`scripts\v2\lakedb.py`（Python）/ `main.rs::LakeSpec`（Rust）**：
    ```python
-   import sys; sys.path.insert(0, r"F:\A-data\scripts\v2")
+   import sys; sys.path.insert(0, r"E:\A-data\scripts\v2")
    from lakedb import lake_attach                    # LAKES：biz/fin/idx/pools/ind/crypto + 已退役的 bt
    con = duckdb.connect()                            # 内部 LOAD ducklake + LOAD sqlite
    lake_attach(con, "biz", ro=True, use=True)        # 业务层 → USE biz
    lake_attach(con, "ind", ro=True, use=False)       # 指标库 → ind.<表> 前缀访问
    # 等价手写（biz 为例；fin/idx/pools/ind/crypto 换 catalog/data 路径即可）：
-   # ATTACH 'ducklake:sqlite:F:/A-data/ducklake/catalog.db' AS biz
-   #        (DATA_PATH 'F:/A-data/ducklake/data', READ_ONLY)  → USE biz
+   # ATTACH 'ducklake:sqlite:E:/A-data/ducklake/catalog.db' AS biz
+   #        (DATA_PATH 'E:/A-data/ducklake/data', READ_ONLY)  → USE biz
    ```
    ⚠️ **指标库消费查询现直连 `ducklake_ind\`（MVCC 并发）——`mirror\` 只读镜像已退役**
    （2026-09-29；`md_tools mirror` 子命令本体暂留但不再是日更步骤）；
@@ -314,7 +314,7 @@ review #56 的数，原写"16 个脚本"曾把 `lakedb.py` 里的**定义**也�
    `status` 报中段缺日并提示；"D 日历缺日"仍由拉取层配方覆盖）。
 5. **改完 v2 事实层 1min 数据必须重跑下游**：`build-biz`（复权入库）→ `派生频率落地`
    （5/15/30min+日K 物化、60min/周K 视图）→ `build-ind`（指标），不会自动更新。
-6. **Python 解释器一律 `F:\A-data\.venv\Scripts\python.exe`**（自包含 duckdb/pyarrow/pandas/
+6. **Python 解释器一律 `E:\A-data\.venv\Scripts\python.exe`**（自包含 duckdb/pyarrow/pandas/
    tushare/mootdx/tdxpy；系统 python 无这些包，本项目已无 D 盘依赖）。
 7. **同一 token 的拉取任务永不并行**（tushare 财务链路互相限频，失败会成片出现，实测 1547 只）；
    拉取运行时禁止另开并发测速。
@@ -359,7 +359,7 @@ review #56 的数，原写"16 个脚本"曾把 `lakedb.py` 里的**定义**也�
    **除权除息会计层默认开启**（`apps\strategy_rs\src\ca.rs`，消费 `parquet_v2\xdxr\`），
    分钟装配切业务层（`bars_intraday="lake[:5min|:15min|:30min]"`，2009-01-05 起），
    `ducklake_bt` 冻结库退役删除、`bars="kline"` fail fast；新增收益率路径 oracle
-   `apps\strategy\returns_oracle.py`（因子研究快路径 + 撮合引擎的独立验收基准；**2026-09-30 起有 CLI**：`python -m strategy returns --bars F --weights F`（**须在 `F:\A-data\apps` 下运行**，否则 `No module named strategy`），此前只能 import）；
+   `apps\strategy\returns_oracle.py`（因子研究快路径 + 撮合引擎的独立验收基准；**2026-09-30 起有 CLI**：`python -m strategy returns --bars F --weights F`（**须在 `E:\A-data\apps` 下运行**，否则 `No module named strategy`），此前只能 import）；
    策略层测试总入口 **`apps\strategy\tests\run_all.py`**（2026-10-01 review #4 新增：core/manage/universe/loop/reports 5 套件 + **2026-10-02 增 `crypto` / `crypto_xcheck` /
    `crypto_manage` → 共 8 套件**；**2026-10-03 review 增 `ashare_xcheck`（A 股 engine.rs ↔
    returns_oracle 跨实现差分，报告称"本轮最值得做的一件"）→ 共 9 套件**，逐套件实测（2026-10-03）：
@@ -402,7 +402,7 @@ review #56 的数，原写"16 个脚本"曾把 `lakedb.py` 里的**定义**也�
   事实层 3,541,222,637 − 业务层 3,540,675,942 = 546,695 行的真实丢行里，无因子占 543,455
   却没有任何一日 `dropped > 0`；根因是它只在 2026-09-27 加列后**重导**的日才写入，
   而各日早已导入过。看因子断供请用 `biz.factor_gap`（`sum(gap_rows)`）或 T8 缺口归因）/
-  `build-ind`（指标；**2026-09-29 起输出为 lake**：默认 `F:/A-data/ducklake_ind`，`--out` 传的是
+  `build-ind`（指标；**2026-09-29 起输出为 lake**：默认 `E:/A-data/ducklake_ind`，`--out` 传的是
   **lake 目录**，传 `.duckdb` 报 bad_args）/ `query-ind`（现算）/ `archive-month`（月归档）/
   `lake-maintain`（**日更收尾步**：`[--key biz|fin|idx|pools|ind|bt|all] [--keep-snapshots N]
   [--dry-run] [--json]`，过期旧快照 + 清理无引用数据文件；实测 ind 快照 12→8、清理 3 文件、行数不变）/
@@ -410,7 +410,7 @@ review #56 的数，原写"16 个脚本"曾把 `lakedb.py` 里的**定义**也�
   `crypto`（**加密域只读面板**：`status` 水位/规模（第 7 个库 `ducklake_crypto`）/ `query --symbol S [--freq]` 导出 K 线
   / `overview` 市场总览；落地在 Python 侧 `加密日更.py`，本子命令不联网）/
   `backup`（整仓快照：`snapshot|list|prune|verify` + **`restore`**（**2026-09-30 新增**：回拷快照到目标，覆盖在役仓库须 `--yes`、异路径配 `--rewrite-catalog`、`--verify` 逐文件核对）/ **`anchor`**（数据层锚点）/ **`auto`**（锚点变了才打）/ **`hook`**（注册为 Windows 计划任务，`install|status|uninstall`），硬链接去重 + 时间桶保留 + 空间守卫）/
-  `mirror`（**已退役**：只读镜像 `indicators.duckdb` → `F:\A-data\mirror\`；lake 化后指标消费直连
+  `mirror`（**已退役**：只读镜像 `indicators.duckdb` → `E:\A-data\mirror\`；lake 化后指标消费直连
   `ducklake_ind\`（MVCC），子命令本体暂留但不再是日更步骤，`mirror\` 也自 2026-09-29 起排除出所有备份档）——
   全部支持 `--json`（envelope schema=1 走 stdout）+ 退出码 0/1/2/3（bad_args→2 / rejected·db_locked→1）；
   未知参数 fail fast（不再静默忽略）；**子命令级 `--help` 可用（2026-09-30 CLI 审计后补齐，退出 0）**
@@ -465,10 +465,10 @@ review #56 的数，原写"16 个脚本"曾把 `lakedb.py` 里的**定义**也�
 
 ## 环境与运行
 
-- 解释器：`F:\A-data\.venv\Scripts\python.exe`（自包含；本项目已无 D 盘依赖，v2 配方统一用 %PY%）
+- 解释器：`E:\A-data\.venv\Scripts\python.exe`（自包含；本项目已无 D 盘依赖，v2 配方统一用 %PY%）
 - 代理环境变量 `HTTP_PROXY/HTTPS_PROXY` 本机不可用 → 脚本已内置清空；requests 还会读注册表
   代理，故 https 请求必须 `Session().trust_env = False`（见 SKILL.md 铁律 1）
-- 全部脚本使用 `F:\A-data` 内的**绝对路径**，可在任意工作目录运行
+- 全部脚本使用 `E:\A-data` 内的**绝对路径**，可在任意工作目录运行
 - ⚠️ **本机没有 PowerShell 7**：工具与自动化跑的是 Windows PowerShell 5.1，`pwsh -File` 会报
   「不是可识别的命令」；PS 5.1 读**无 BOM** 的 UTF-8 脚本会按 GBK 解析 → 含中文的 .ps1
   必须存成 UTF-8 with BOM（2026-09-22 踩过）
@@ -513,7 +513,7 @@ review #56 的数，原写"16 个脚本"曾把 `lakedb.py` 里的**定义**也�
   ATTACH 选项**逗号分隔**，扩展需手动装在 `~\.duckdb\extensions\v1.5.5\windows_amd64\`（直连 CDN 限速挂死）；
   ⑦ 生命周期维护 `md_tools lake-maintain`（过期旧快照 + 清无引用数据文件，日更收尾跑）；
   ⑧ **catalog 硬绑定原始绝对路径**：快照副本恢复到异路径后直接挂载会被拒，`OVERRIDE_DATA_PATH true`
-  只是绕过校验（**实测删掉副本 data\ 仍能查出结果 = 读的是源路径**）→ 恢复到原路径 `F:\A-data\ducklake*\`
+  只是绕过校验（**实测删掉副本 data\ 仍能查出结果 = 读的是源路径**）→ 恢复到原路径 `E:\A-data\ducklake*\`
   才「回拷即用」，跨盘恢复必须先改写 catalog 内的路径（见 `docs\质检\恢复演练_20260927.md`）。
   全集见 已知陷阱.md
 - **DuckLake 上 `executemany` = 性能黑洞，且可能静默不落库**（2026-10-02 实测）：

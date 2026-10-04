@@ -27,8 +27,8 @@ import time
 import duckdb
 
 # 业务层(2026-09-28 DuckLake 切换):catalog=SQLite + 数据=parquet,ATTACH 见 main
-RAW = "F:/A-data/parquet_v2/1min/**/*.parquet"
-FAC = "F:/A-data/parquet_v2/adj_factor/*.parquet"
+RAW = "E:/A-data/parquet_v2/1min/**/*.parquet"
+FAC = "E:/A-data/parquet_v2/adj_factor/*.parquet"
 
 
 _LAST_NOTES: list[str] = []   # run_all 归档 notes 载体（见 _run_all_entry）
@@ -46,7 +46,7 @@ def main(as_json=False):
     # 按硬约束 8「长时间窗口排序必须配 temp_directory 溢写」补上（与 _common.py:50 同口径）。
     # 注：内存上限保留 20GB（存量实测调优值，属硬约束 8 的存量例外）；
     # 彻底的修法是连接前按 trade_date 预过滤/聚合，见 review #52 建议。
-    con.execute("SET temp_directory='F:/A-data/_tmp'")
+    con.execute("SET temp_directory='E:/A-data/_tmp'")
 
     n_all = con.execute(f"SELECT COUNT(*) FROM read_parquet('{RAW}')").fetchone()[0]
     n_nullp = con.execute(
@@ -64,8 +64,8 @@ def main(as_json=False):
 
     con.execute("LOAD ducklake")
     con.execute("LOAD sqlite")
-    con.execute("ATTACH 'ducklake:sqlite:F:/A-data/ducklake/catalog.db' AS biz "
-                "(DATA_PATH 'F:/A-data/ducklake/data', READ_ONLY)")
+    con.execute("ATTACH 'ducklake:sqlite:E:/A-data/ducklake/catalog.db' AS biz "
+                "(DATA_PATH 'E:/A-data/ducklake/data', READ_ONLY)")
     n_adj = con.execute("SELECT COUNT(*) FROM biz.minute_1_adj").fetchone()[0]
     # 第三桶(2026-09-27):build-biz 过滤的"不可能值"(价<=0/vol<0),台账按 码×日×问题 记账
     has_qe = con.execute("SELECT COUNT(*) FROM duckdb_tables() WHERE database_name='biz' "

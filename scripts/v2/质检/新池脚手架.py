@@ -34,8 +34,8 @@ import subprocess
 import time
 from pathlib import Path
 
-EXE = r"F:\A-data\scripts\md_tools\target\release\strategy.exe"
-DEFAULT_DB = r"F:\A-data\ducklake_pools"
+EXE = r"E:\A-data\scripts\md_tools\target\release\strategy.exe"
+DEFAULT_DB = r"E:\A-data\ducklake_pools"
 NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 Q = chr(34)          # 双引号（拼"可直接照抄的命令"时用，避免 f-string 里嵌套同类引号）
 

@@ -150,7 +150,7 @@ def connect_db(*, read_only: bool = True, create: bool = False):
     con.execute("SET threads=4")
     # 资源上限按本机实际（AGENTS.md 硬约束 8：31.9GB 机器，脚本取 4GB 级，禁止抄 14GB 惯例）
     con.execute("SET memory_limit='4GB'")
-    con.execute("SET temp_directory='F:/A-data/_tmp/duck_spill'")
+    con.execute("SET temp_directory='E:/A-data/_tmp/duck_spill'")
     con.execute("SET autoinstall_known_extensions=false")
     con.execute("SET autoload_known_extensions=false")
     lake_attach(con, "crypto", ro=read_only, create=create)

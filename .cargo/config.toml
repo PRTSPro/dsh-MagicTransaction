@@ -1,4 +1,4 @@
 [build]
 # 目标目录锁在 md_tools 原位（历史缓存全保留）。
 # 权威通道是 build.py 注入的 CARGO_TARGET_DIR（cwd 无关）；本文件是手动跑 cargo 的兜底。
-target-dir = "F:/A-data/scripts/md_tools/target"
+target-dir = "E:/A-data/scripts/md_tools/target"

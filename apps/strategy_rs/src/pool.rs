@@ -1,6 +1,6 @@
 //! pool —— 股票池独立区块（方案 §5.7）：池库的管理命令组。
 //!
-//! 存储（默认 F:/A-data/ducklake_pools；2026-09-29 由 pools.duckdb 单体库迁入 DuckLake）：
+//! 存储（默认 E:/A-data/ducklake_pools；2026-09-29 由 pools.duckdb 单体库迁入 DuckLake）：
 //!   pools        池元数据（kind=static/rule + provenance：source/asof/pit/描述/规则SQL）
 //!   pool_members **区间制**成员（ts_code, valid_from ~ valid_to）
 //!   pool_log     变更留痕（每次写操作一条）
@@ -24,10 +24,10 @@ use serde_json::{Value, json};
 use crate::emit;
 
 /// 池库目录（DuckLake：catalog.db + data/）。db 参数一律是"目录"，catalog = <db>/catalog.db。
-pub const DEFAULT_DB: &str = "F:/A-data/ducklake_pools";
+pub const DEFAULT_DB: &str = "E:/A-data/ducklake_pools";
 /// 业务层 = DuckLake(2026-09-28 切换):ATTACH 前须 LOAD ducklake/sqlite
-const BIZ_ATTACH: &str = "ducklake:sqlite:F:/A-data/ducklake/catalog.db";
-const BIZ_DATA: &str = "F:/A-data/ducklake/data";
+const BIZ_ATTACH: &str = "ducklake:sqlite:E:/A-data/ducklake/catalog.db";
+const BIZ_DATA: &str = "E:/A-data/ducklake/data";
 /// 静态池全区间起点（远早于任何回测区间；asof 另存 pools 表作 provenance）
 const FULL_FROM: &str = "1900-01-01";
 const FULL_TO: &str = "9999-12-31";
@@ -53,7 +53,7 @@ strategy pool —— 股票池独立区块（ducklake_pools；2026-09-29 由 poo
   strategy pool export <名> --out <csv>                 成员导出 CSV（原子 .tmp → 改名）
   strategy pool log <名> [--limit N]                    变更留痕
   strategy pool --help                                  本帮助
-  全局：--json（机器接口 envelope schema=1）、--db <池库目录>（默认 F:\\A-data\\ducklake_pools）
+  全局：--json（机器接口 envelope schema=1）、--db <池库目录>（默认 E:\\A-data\\ducklake_pools）
 
 区间语义：d BETWEEN valid_from AND COALESCE(valid_to, d) ——
 静态池=全区间常量成员（asof 仅 provenance，无时点）；规则池 refresh 写真实区间（时点正确）。
@@ -489,7 +489,7 @@ fn notify_backup() {
     {
         return;
     }
-    let exe = r"F:\A-data\scripts\md_tools\target\release\md_tools.exe";
+    let exe = r"E:\A-data\scripts\md_tools\target\release\md_tools.exe";
     if !std::path::Path::new(exe).exists() {
         return;
     }

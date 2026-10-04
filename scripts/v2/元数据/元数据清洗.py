@@ -27,9 +27,9 @@ from pathlib import Path
 import duckdb
 import pandas as pd
 
-META_DIR = Path(r"F:\A-data\元数据")
+META_DIR = Path(r"E:\A-data\元数据")
 META = META_DIR / "全量标的_含退市.csv"
-V2_RAW = "F:/A-data/parquet_v2/1min/**/*.parquet"
+V2_RAW = "E:/A-data/parquet_v2/1min/**/*.parquet"
 # 2026-09-28 DuckLake 切换:业务层 = ducklake(catalog+data),连接见下方 ATTACH 段
 t0 = time.time()
 
@@ -59,7 +59,7 @@ con.execute("SET preserve_insertion_order=false")
 # 溢写目录（2026-10-01 全项目 review #52）：本脚本全历史扫事实层并做 CAST 连接，
 # 20GB 顶格却无 temp_directory → 内存压力下直接 OOM（与 质检\缺口归因.py 同型）。
 # 按硬约束 8 补溢写（与 _common.py:50 同口径）。
-con.execute("SET temp_directory='F:/A-data/_tmp'")
+con.execute("SET temp_directory='E:/A-data/_tmp'")
 data = con.execute(f"""
     SELECT ts_code,
            COUNT(*) AS rows,
@@ -94,7 +94,7 @@ u["rows"] = u["rows"].fillna(0).astype("int64")
 u["has_data"] = u["rows"] > 0
 # 因子覆盖:直接从因子 parquet 取全集
 fac_codes = set()
-for f in Path(r"F:\A-data\parquet_v2\adj_factor").glob("*.parquet"):
+for f in Path(r"E:\A-data\parquet_v2\adj_factor").glob("*.parquet"):
     fac_codes.update(pd.read_parquet(f, columns=["ts_code"])["ts_code"].unique().tolist())
 u["has_factor"] = u["ts_code"].isin(fac_codes)
 u["is_delisted"] = u["delist_date"] != ""
@@ -128,11 +128,11 @@ log("统计缺因子明细(约 1 分钟)…")
 gap = con.execute("""
     WITH fac AS (SELECT DISTINCT ts_code,
                         CAST(strptime(trade_date,'%Y%m%d') AS DATE) AS d
-                   FROM read_parquet('F:/A-data/parquet_v2/adj_factor/*.parquet'))
+                   FROM read_parquet('E:/A-data/parquet_v2/adj_factor/*.parquet'))
     SELECT m.ts_code, COUNT(*) AS gap_rows,
            MIN(CAST(m.trade_time AS DATE)) AS gap_first,
            MAX(CAST(m.trade_time AS DATE)) AS gap_last
-      FROM read_parquet('F:/A-data/parquet_v2/1min/**/*.parquet') m
+      FROM read_parquet('E:/A-data/parquet_v2/1min/**/*.parquet') m
       LEFT JOIN fac f ON m.ts_code = f.ts_code AND CAST(m.trade_time AS DATE) = f.d
      WHERE m.open IS NOT NULL AND m.close IS NOT NULL AND f.d IS NULL
      GROUP BY 1 ORDER BY gap_rows DESC""").fetchdf()
@@ -150,8 +150,8 @@ con.close()
 con = duckdb.connect()              # 2026-09-28 DuckLake 切换:业务层 = ducklake
 con.execute("LOAD ducklake")
 con.execute("LOAD sqlite")
-con.execute("ATTACH 'ducklake:sqlite:F:/A-data/ducklake/catalog.db' AS biz "
-            "(DATA_PATH 'F:/A-data/ducklake/data')")
+con.execute("ATTACH 'ducklake:sqlite:E:/A-data/ducklake/catalog.db' AS biz "
+            "(DATA_PATH 'E:/A-data/ducklake/data')")
 con.execute("USE biz")
 if not _DRY:
     con.execute(f"CREATE OR REPLACE TABLE stock_universe AS "

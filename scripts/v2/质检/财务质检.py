@@ -29,14 +29,14 @@ import os, sys, json, time
 from datetime import datetime, timedelta
 import duckdb
 
-sys.path.insert(0, r"F:\A-data\scripts\v2")
+sys.path.insert(0, r"E:\A-data\scripts\v2")
 from lakedb import LAKES, lake_attach                    # noqa: E402
 
 # 2026-09-29 DuckLake 化：财务库 = ducklake_fin（catalog.db + parquet 数据）；
 # 旧 financial.duckdb 保留作回滚（ADATA_DB_MODE=legacy 可一键切回）
 FIN_DIR = LAKES["fin"].catalog.parent
 FDB = LAKES["fin"].legacy
-OUT = r"F:\A-data\_state\财务\质检.json"
+OUT = r"E:\A-data\_state\财务\质检.json"
 TODAY = time.strftime("%Y%m%d")
 
 checks, failed = {}, 0
@@ -120,7 +120,7 @@ for t in ["ann_forecast", "ann_express", "ann_disclosure"]:
 # 正本 lag_p/ly 用 ASOF **LEFT** JOIN ⇒ ly 行数必须等于 ttm 行数。
 # inner ASOF 会丢掉无匹配的左行（实测 ttm 309,606 → ly 254,774，丢 54,832 = 17.7%），
 # 而消费侧 ASOF 会为缺行沿用上一期事件 ⇒ 静默偏差。此判据专抓"LEFT 被改回 inner"。
-PV_SQL = r"F:\A-data\apps\strategy\fin_sql\fin_point_views.sql"
+PV_SQL = r"E:\A-data\apps\strategy\fin_sql\fin_point_views.sql"
 try:
     _pv = open(PV_SQL, encoding="utf-8").read()
     _head = _pv[_pv.index("WITH v AS ("):_pv.index("ev1 AS (")].rstrip().rstrip(",")

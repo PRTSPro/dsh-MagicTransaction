@@ -40,10 +40,10 @@ import requests
 for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]:
     os.environ.pop(k, None)
 
-sys.path.insert(0, r"F:\A-data\scripts\v2")
+sys.path.insert(0, r"E:\A-data\scripts\v2")
 from lakedb import notify_backup                         # noqa: E402
 
-ROOT = Path(r"F:\A-data")
+ROOT = Path(r"E:\A-data")
 OUT = ROOT / "元数据" / "中证调样公告"
 LIST_URL = "https://www.csindex.com.cn/csindex-home/announcement/queryAnnouncementByVo"
 DETAIL_URL = "https://www.csindex.com.cn/csindex-home/announcement/queryAnnouncementById"

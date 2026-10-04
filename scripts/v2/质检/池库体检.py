@@ -34,7 +34,7 @@ from datetime import date, timedelta
 
 import duckdb
 
-sys.path.insert(0, r"F:\A-data\scripts\v2")
+sys.path.insert(0, r"E:\A-data\scripts\v2")
 from lakedb import lake_attach          # noqa: E402
 
 EXPECT_INDEX_SIZE = {"000300": 300, "000905": 500, "000906": 800, "000852": 1000,
@@ -131,7 +131,7 @@ def audit(db: str | None = None) -> dict:
         if not db:
             try:
                 from pathlib import Path as _P
-                _ledger = _P(r"F:\A-data\.agents\skills\pool-cli\references\池资产台账.md")
+                _ledger = _P(r"E:\A-data\.agents\skills\pool-cli\references\池资产台账.md")
                 if _ledger.exists():
                     names_lib = {p["name"] for p in out_pools}
                     names_led = set()

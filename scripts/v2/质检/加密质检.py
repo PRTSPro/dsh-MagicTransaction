@@ -80,7 +80,7 @@ def connect():
     con = duckdb.connect()
     con.execute("SET threads=4")
     con.execute("SET memory_limit='4GB'")
-    con.execute("SET temp_directory='F:/A-data/_tmp/duck_spill'")
+    con.execute("SET temp_directory='E:/A-data/_tmp/duck_spill'")
     con.execute("SET autoinstall_known_extensions=false")
     con.execute("SET autoload_known_extensions=false")
     lake_attach(con, "crypto", ro=True, use=True)

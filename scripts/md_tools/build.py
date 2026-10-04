@@ -8,7 +8,7 @@
   2. 拒绝 cargo clean：target 常驻是「冷编只付一次」的前提；磁盘紧张时
      只允许单独删 target/debug（dev 残渣），release 侧一个字节不动。
   3. CARGO_TARGET_DIR 恒定注入（cwd 无关）：库根 workspace 化后默认 target
-     会漂到 F:/A-data/target（违反库根整洁 + 触发全量冷编），必须显式锁回原位。
+     会漂到 E:/A-data/target（违反库根整洁 + 触发全量冷编），必须显式锁回原位。
 
 工具链注入 PATH，绕开本机 bash/pwsh 的 PATH 传递问题（cargo 不在 PATH）。
 路径一律正斜杠（Windows 原生支持，规避 shell 转义坑）。
@@ -21,8 +21,8 @@ import sys
 
 CARGO = "C:/Users/<user>/.rustup/toolchains/stable-x86_64-pc-windows-msvc/bin/cargo.exe"
 TOOLBIN = "C:/Users/<user>/.rustup/toolchains/stable-x86_64-pc-windows-msvc/bin"
-MANIFEST = "F:/A-data/Cargo.toml"  # workspace 根 = 全成员；单成员用 -p <name>
-TARGET_DIR = "F:/A-data/scripts/md_tools/target"
+MANIFEST = "E:/A-data/Cargo.toml"  # workspace 根 = 全成员；单成员用 -p <name>
+TARGET_DIR = "E:/A-data/scripts/md_tools/target"
 
 # 会触发编译的子命令 → 必须 --release（单 profile 制）
 COMPILE_CMDS = {"check", "build", "test", "clippy", "run", "bench", "install", "rustc"}

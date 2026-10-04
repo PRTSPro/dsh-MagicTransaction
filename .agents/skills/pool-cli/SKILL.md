@@ -12,8 +12,8 @@ whenToUse: "当用户说「建股票池/刷新池/查池/池里有哪些票/中�
 
 ## 0. 铁律(违反必错或必翻车)
 
-1. **二进制与成败判据**:`F:\A-data\scripts\md_tools\target\release\strategy.exe pool <子命令>`;
-   全局旗标 `--json`(envelope schema=1)/ `--db <目录>`(默认 `F:\A-data\ducklake_pools`——**2026-09-29 起是 lake 目录**,
+1. **二进制与成败判据**:`E:\A-data\scripts\md_tools\target\release\strategy.exe pool <子命令>`;
+   全局旗标 `--json`(envelope schema=1)/ `--db <目录>`(默认 `E:\A-data\ducklake_pools`——**2026-09-29 起是 lake 目录**,
    不是 `.duckdb` 文件)。
    退出码 0 成功 / 1 rejected(池已存在·空规则结果·**写方冲突**)/ 2 bad_args / 3 error;
    先看退出码再看 JSON。**禁止 `| tail` 收尾**(吞退出码,2026-09-24 fmt 门破防同款)。
@@ -80,7 +80,7 @@ strategy.exe pool resolve mypool --from 20220101 --to 20260828
 
 ## 3. ducklake_pools 现状（结论 + 路由）
 
-> **40 个池 = 11 个规则池（全 pit=true）+ 29 个静态迁移池（pit=false，无时点）**；库形态 `F:\A-data\ducklake_pools\`
+> **40 个池 = 11 个规则池（全 pit=true）+ 29 个静态迁移池（pit=false，无时点）**；库形态 `E:\A-data\ducklake_pools\`
 > （lake：catalog.db + data\*.parquet；**小表数据多内联在 catalog**，别扫 parquet 核对）。
 > 逐池清单（口径/规模/floor/归档脚本）、口径注意、刷新节奏、体检与台账 → **references\池清单与刷新节奏.md**。
 > 2026-10-01 新增 **`b2_lowvol_800`**（B2 专用：中证800真时点 ∩ 上月末60日波动率∈(1.2%,3%)，月度调仓；

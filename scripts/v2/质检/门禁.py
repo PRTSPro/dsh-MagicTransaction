@@ -34,8 +34,8 @@ for _s in (sys.stdout, sys.stderr):
     except Exception:  # noqa: BLE001 —— 老 Python / 非文本流：忽略即可
         pass
 
-PY = r"F:\A-data\.venv\Scripts\python.exe"
-ROOT = Path(r"F:\A-data")
+PY = r"E:\A-data\.venv\Scripts\python.exe"
+ROOT = Path(r"E:\A-data")
 
 # (域名, 命令 argv 额外部分, cwd, 说明, 是否属"快档")
 GATES = [

@@ -17,11 +17,11 @@ whenToUse: "当用户输入 /mtw，或说「打开控制台 / 打开交易模拟
 
 ## 固定事实（不要现查）
 
-- **服务/监听二进制（2026-09-23 起转正）**：`F:\A-data\scripts\md_tools\target\release\sim_train.exe`（不依赖工作目录）
-- 回退路径（Python）：解释器 `F:\A-data\.venv\Scripts\python.exe` + 工作目录 `F:\A-data\apps`（`-m sim_train` 依赖它）
+- **服务/监听二进制（2026-09-23 起转正）**：`E:\A-data\scripts\md_tools\target\release\sim_train.exe`（不依赖工作目录）
+- 回退路径（Python）：解释器 `E:\A-data\.venv\Scripts\python.exe` + 工作目录 `E:\A-data\apps`（`-m sim_train` 依赖它）
 - 端口 **8770**；页面地址 `http://127.0.0.1:8770/?token=<令牌>`
-- 令牌文件 `F:\A-data\apps\sim_train\data\web_token.txt`（`sim_train serve --token` 可打印）
-- **监督器** `F:\A-data\apps\sim_train\supervise.py`：拉起服务子进程 + 记录崩溃
+- 令牌文件 `E:\A-data\apps\sim_train\data\web_token.txt`（`sim_train serve --token` 可打印）
+- **监督器** `E:\A-data\apps\sim_train\supervise.py`：拉起服务子进程 + 记录崩溃
 - **侧边栏白名单已配好**（`~/.dsh/settings.yaml` → `dsh-better-sidebar`）：`browserAllowedLoopback: "127.0.0.1:8770, localhost:8770"`、`agentOpenTools: true` —— 别删
 - ⚠️ `Get-NetTCPConnection` 在 workspace-write 沙箱下**静默失败**（返回空、不报错）→ 端口一律用 `netstat -ano`
 - 崩溃台账 / keeper 退役 / 日更互斥 / Rust 常驻锁 exe / 数据源与 `SIM_TRAIN_DB_IND` 回滚
@@ -38,7 +38,7 @@ netstat -ano | Select-String ':8770\s.*LISTENING'
 有输出 → 进步骤 2。**没有** → 用 `pwsh` 工具挂**后台任务**（`run_in_background: true`）：
 
 ```powershell
-& "F:\A-data\.venv\Scripts\python.exe" -X utf8 -u F:\A-data\apps\sim_train\supervise.py --port 8770 --cmd "F:\A-data\scripts\md_tools\target\release\sim_train.exe serve --port 8770"
+& "E:\A-data\.venv\Scripts\python.exe" -X utf8 -u E:\A-data\apps\sim_train\supervise.py --port 8770 --cmd "E:\A-data\scripts\md_tools\target\release\sim_train.exe serve --port 8770"
 ```
 
 等 2~3 秒再用 `netstat` 确认，然后进步骤 2。
@@ -49,7 +49,7 @@ netstat -ano | Select-String ':8770\s.*LISTENING'
 ## 步骤 2：取令牌 + 打开页面
 
 ```powershell
-F:\A-data\scripts\md_tools\target\release\sim_train.exe serve --token
+E:\A-data\scripts\md_tools\target\release\sim_train.exe serve --token
 ```
 
 拿到带令牌地址后调 `sidebar_open`（标题写 `sim_train 控制台`）。**每次都要现取令牌**
@@ -59,16 +59,16 @@ F:\A-data\scripts\md_tools\target\release\sim_train.exe serve --token
 1) 必须用 127.0.0.1 —— 白名单按 host:port 精确匹配，只配了 127.0.0.1:8770 与 localhost:8770；
 2) **只推一次** —— 插件对同一页面身份去重：重复推只聚焦已有标签、**新 URL 不生效**；要换地址先关掉旧标签，别靠重复推；
 3) 若标签页打开是空白：请用户按一次 F5 重载 DSH 页面（客户端白名单在页面加载时读入），再推一次；
-   侧边栏仍不可用时兜底开浮窗：powershell -File F:\A-data\apps\sim_train\float_console.ps1 -Topmost
+   侧边栏仍不可用时兜底开浮窗：powershell -File E:\A-data\apps\sim_train\float_console.ps1 -Topmost
 
 **双保险（2026-09-22 起默认执行）**：侧边栏推送在本机插件 **v0.19.1** 下**不可靠**（标签页能建、URL 会被丢掉变空白）
-→ 步骤 2 之后**同时**执行 `powershell -File F:\A-data\apps\sim_train\float_console.ps1 -Topmost`，并在回报里说明「侧边栏那份可能空白，浮窗一定能用」。
+→ 步骤 2 之后**同时**执行 `powershell -File E:\A-data\apps\sim_train\float_console.ps1 -Topmost`，并在回报里说明「侧边栏那份可能空白，浮窗一定能用」。
 版本核对 `~/.dsh/profiles/web/package.json`；根因见 `.agents/docs/已知陷阱.md`「侧边栏 URL 推送会丢 URL」条（上游 issue #745）。
 
 ## 步骤 3：补课（你不在时使用者做了什么）
 
 ```powershell
-F:\A-data\scripts\md_tools\target\release\sim_train.exe watch --once --json --timeout 2 --actor user --cursor agent
+E:\A-data\scripts\md_tools\target\release\sim_train.exe watch --once --json --timeout 2 --actor user --cursor agent
 ```
 
 - 输出里 `data.event` 有内容 → 用中文一句话汇报「你不在时做了 N 件事：…」（挑关键几条，别贴 JSON）
@@ -81,7 +81,7 @@ F:\A-data\scripts\md_tools\target\release\sim_train.exe watch --once --json --ti
 用 `pwsh` 工具的**后台任务**（`run_in_background: true`）：
 
 ```powershell
-F:\A-data\scripts\md_tools\target\release\sim_train.exe watch --once --json --timeout 7200 --since-seq now --actor user --cursor agent
+E:\A-data\scripts\md_tools\target\release\sim_train.exe watch --once --json --timeout 7200 --since-seq now --actor user --cursor agent
 ```
 
 - `--since-seq now`：只看接下来的操作（回放已在步骤 3 做过）

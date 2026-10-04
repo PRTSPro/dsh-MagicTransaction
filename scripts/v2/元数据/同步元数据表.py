@@ -17,7 +17,7 @@ from pathlib import Path
 import duckdb
 
 # 2026-09-28 DuckLake 切换:业务层 = ducklake(catalog+data)
-META = Path(r"F:\A-data\元数据")
+META = Path(r"E:\A-data\元数据")
 u = (META / "标的可用性.csv").as_posix()
 g = (META / "缺因子清单.csv").as_posix()
 
@@ -26,8 +26,8 @@ t0 = time.time()
 con = duckdb.connect()
 con.execute("LOAD ducklake")
 con.execute("LOAD sqlite")
-con.execute("ATTACH 'ducklake:sqlite:F:/A-data/ducklake/catalog.db' AS biz "
-            "(DATA_PATH 'F:/A-data/ducklake/data')")
+con.execute("ATTACH 'ducklake:sqlite:E:/A-data/ducklake/catalog.db' AS biz "
+            "(DATA_PATH 'E:/A-data/ducklake/data')")
 con.execute("USE biz")
 con.execute("SET threads=6")
 SRC = {"stock_universe": u, "factor_gap": g}   # --table 可选值（2026-09-30 CLI 审计 P1-6）

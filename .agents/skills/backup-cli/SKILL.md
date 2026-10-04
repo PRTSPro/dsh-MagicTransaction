@@ -1,6 +1,6 @@
 ---
 name: backup-cli
-description: A-data 整仓快照备份与灾备手册(F:\A-data → G:\A-data_snapshots)。本技能应在用户要求"备份/打个快照/快照备份/灾备/容灾"、"数据变了吗/有没有备份/上次备份是什么时候/备份落后了吗"、"自动备份/定时备份/hook/计划任务/一改数据就备份"、"恢复/恢复演练/灾难恢复/回滚到某时刻/快照能不能用"、"核验快照/verify 不过/快照坏了吗"、"清理旧快照/prune/空间不够/空间水位/G 盘快照"、"锚点/anchor/锚点变了"、"硬链接去重/为什么实拷这么小",或提到 md_tools backup、backup snapshot·list·prune·verify·restore·anchor·auto·hook、_snapshot.json、_COMPLETE、保留策略、快照硬链接边界时使用。日更十步本身(⑨ 步挂在序列哪里、怎么跑日更/补数据)走 data-cli;在役 6 个 lake 的数据语义与查询走 data-cli;回测/股票池/策略文件分别走 backtest-cli/pool-cli/strategy-dev。
+description: A-data 整仓快照备份与灾备手册(E:\A-data → G:\A-data_snapshots)。本技能应在用户要求"备份/打个快照/快照备份/灾备/容灾"、"数据变了吗/有没有备份/上次备份是什么时候/备份落后了吗"、"自动备份/定时备份/hook/计划任务/一改数据就备份"、"恢复/恢复演练/灾难恢复/回滚到某时刻/快照能不能用"、"核验快照/verify 不过/快照坏了吗"、"清理旧快照/prune/空间不够/空间水位/G 盘快照"、"锚点/anchor/锚点变了"、"硬链接去重/为什么实拷这么小",或提到 md_tools backup、backup snapshot·list·prune·verify·restore·anchor·auto·hook、_snapshot.json、_COMPLETE、保留策略、快照硬链接边界时使用。日更十步本身(⑨ 步挂在序列哪里、怎么跑日更/补数据)走 data-cli;在役 6 个 lake 的数据语义与查询走 data-cli;回测/股票池/策略文件分别走 backtest-cli/pool-cli/strategy-dev。
 whenToUse: '当用户说「备份/快照/灾备/恢复/恢复演练/自动备份/hook/锚点/anchor/有没有备份/数据变了吗/G 盘快照/空间水位/硬链接去重/verify/prune/快照占用」等,或 Agent 要驱动 md_tools backup 八个子命令(snapshot|list|prune|verify|restore|anchor|auto|hook)、判读快照清单与核验结果、设计恢复步骤、排查"自动备份怎么没跑"时。'
 ---
 
@@ -36,7 +36,7 @@ whenToUse: '当用户说「备份/快照/灾备/恢复/恢复演练/自动备份
    只实拷 5.2 MB / 5.5s**。旧文档"两大 lake 每份实拷 42 GB、不 scale"**是错的**,别再引用。
    反之 `catalog.db*`/`*.duckdb`/`*.wal`/`*.local`/`_state` 下 json·log·txt·csv/`.git` 里 <1 MiB
    小文件都是**就地改写** → 永不硬链接(共享 inode 会让旧快照跟着变),一律实拷。
-5. **恢复铁律:lake catalog 硬绑定原始绝对路径**。回拷到原路径 `F:\A-data\ducklake*\` 才
+5. **恢复铁律:lake catalog 硬绑定原始绝对路径**。回拷到原路径 `E:\A-data\ducklake*\` 才
    「回拷即用」;异路径直接挂载被拒,加 `OVERRIDE_DATA_PATH true` 能挂上但是**假象**
    (实测:把副本 `data\` 删掉仍能查出结果 = 读的是源路径)→ 跨盘恢复**必须先改写 catalog 内路径**。
    **2026-09-30 起有 CLI**:`backup restore <stamp> [--to DIR] [--yes] [--verify] [--rewrite-catalog] [--dry-run]`
@@ -62,7 +62,7 @@ whenToUse: '当用户说「备份/快照/灾备/恢复/恢复演练/自动备份
 | `list` | 份数/逻辑/实占/盘余 | **真实占用看"实占"列**(= size ÷ st_nlink 分摊);资源管理器"大小"列会偏大 |
 | `prune` | 按保留策略清理 | `--dry-run` `--include-labeled`(会释放 label 保护) |
 | `verify <stamp>` | 可恢复性核验 | 树 vs 清单 + duckdb 只读打开 + **逐 lake catalog 引用完整性(文件名+大小;在役 6 个 + 历史快照里的 `bt`)** + parquet 抽样 12 个;`--deep` 加行数对拍;不过 rc=1 |
-| `restore <stamp>` | 回拷恢复(**唯一推荐恢复路径**,2026-09-30 新增) | `--to DIR`(缺省原路径 `F:/A-data`)`--yes`(覆盖在役仓库必给,否则 bad_args)`--verify`(逐文件核对)`--rewrite-catalog`(异路径改写副本 catalog)`--dry-run`;**只增不删**(与 robocopy `/MIR` 相反) |
+| `restore <stamp>` | 回拷恢复(**唯一推荐恢复路径**,2026-09-30 新增) | `--to DIR`(缺省原路径 `E:/A-data`)`--yes`(覆盖在役仓库必给,否则 bad_args)`--verify`(逐文件核对)`--rewrite-catalog`(异路径改写副本 catalog)`--dry-run`;**只增不删**(与 robocopy `/MIR` 相反) |
 | `anchor` | 打印数据层锚点 | `--json`;排障/编排用 |
 | `auto` | **锚点变了才打**(写方挂钩/计划任务/⑨ 步三条触发链都调它) | `--min-interval MIN` `--tier` `--label` `--dest` `--dry-run` `--json`;幂等、可反复跑;自带 `.auto.lock` 进程间互斥(抢不到 → `reason":"locked"`) |
 | `hook` | 注册**兜底**用的 Windows 计划任务(主触发是写方挂钩,不是它) | `install\|status\|uninstall [--every MIN=60] [--min-interval MIN=30]` |
@@ -84,7 +84,7 @@ whenToUse: '当用户说「备份/快照/灾备/恢复/恢复演练/自动备份
 ## 3. 高频配方
 
 ```bat
-set MD=F:\A-data\scripts\md_tools\target\release\md_tools.exe
+set MD=E:\A-data\scripts\md_tools\target\release\md_tools.exe
 
 %MD% backup snapshot --dry-run             :: 先看计划与成本(不落盘)
 %MD% backup snapshot --label 里程碑         :: 正式打一份(label 永不自动删)

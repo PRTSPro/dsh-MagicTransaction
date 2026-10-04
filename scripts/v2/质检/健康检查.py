@@ -2,7 +2,7 @@
 检查项:磁盘/内存、数据新鲜度、坏文件、因子新鲜度、残留与重复拉取进程、
 垃圾体积(临时库/实验区/试跑区)、业务层状态。
 输出:控制台报告 + _state 目录下 v2_health.json;--json 末尾输出 envelope schema=1
-用法: F:/A-data/.venv/Scripts/python.exe 健康检查.py [--json]
+用法: E:/A-data/.venv/Scripts/python.exe 健康检查.py [--json]
 """
 _KNOWN_FLAGS = ('--json',)   # CLI 参数白名单（2026-09-30 审计 P0-2）
 
@@ -15,10 +15,10 @@ from _common import (V2, V2_GLOB, ADJ_DIR, STATE, duck, out,
                      scan_parquet_files, pullers_running)
 
 JUNK_DIRS = [
-    ("T0 迁移临时库", Path(r"F:\A-data\工作区\架构迁移_20260917\_T0临时库")),
-    ("试跑区 parquet_v2_test", Path(r"F:\A-data\parquet_v2_test")),
-    ("实验区(架构审视)", Path(r"F:\A-data\工作区\架构审视_20260917\实验区")),
-    ("溢写缓冲 _tmp", Path(r"F:\A-data\_tmp")),
+    ("T0 迁移临时库", Path(r"E:\A-data\工作区\架构迁移_20260917\_T0临时库")),
+    ("试跑区 parquet_v2_test", Path(r"E:\A-data\parquet_v2_test")),
+    ("实验区(架构审视)", Path(r"E:\A-data\工作区\架构审视_20260917\实验区")),
+    ("溢写缓冲 _tmp", Path(r"E:\A-data\_tmp")),
 ]
 
 
@@ -42,7 +42,7 @@ def fmt_gb(n):
 
 
 #: 交易日历（SSE；日更脚本同源）—— 数据新鲜度按**交易日**判，不按日历天（2026-10-04 修）
-CALENDAR = Path(r"F:\A-data\元数据\交易日历.csv")
+CALENDAR = Path(r"E:\A-data\元数据\交易日历.csv")
 
 
 def _trading_day_lag(last: "date"):
@@ -147,7 +147,7 @@ def main():
     try:
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
         from lakedb import LAKES as _LAKES
-        _rs = (Path(r"F:\A-data\scripts\md_tools\src\backup.rs")).read_text(encoding="utf-8")
+        _rs = (Path(r"E:\A-data\scripts\md_tools\src\backup.rs")).read_text(encoding="utf-8")
         _keys = set()
         for _m in __import__("re").finditer(r'\("(\w+)",\s*"(ducklake\w*)"\)', _rs):
             _keys.add((_m.group(1), _m.group(2)))
@@ -168,7 +168,7 @@ def main():
         # 硬编码存量统计（仅提示）
         import re as _re
         _hard = 0
-        for _p in (Path(r"F:\A-data\scripts\v2")).rglob("*.py"):
+        for _p in (Path(r"E:\A-data\scripts\v2")).rglob("*.py"):
             if _p.name == "lakedb.py":
                 continue
             try:
@@ -176,7 +176,7 @@ def main():
             except OSError:
                 continue
             # 模式串故意拆开拼：否则本文件自己会被计成一处硬编码（自计数）
-            _pat = "ducklake:sqlite:" + "F:/A-data/ducklake/" + "catalog.db"
+            _pat = "ducklake:sqlite:" + "E:/A-data/ducklake/" + "catalog.db"
             _hard += len(_re.findall(_re.escape(_pat), _t))
         report["checks"]["硬编码 biz catalog"] = f"{_hard} 处（统一挂载层外的存量）"
         if _hard > 15:
@@ -217,7 +217,7 @@ def main():
 
     # --- 6 业务层 ---
     # 2026-09-28 起 = DuckLake 目录(catalog + data);minute_v2.duckdb 已退役
-    biz = Path(r"F:\A-data\ducklake")
+    biz = Path(r"E:\A-data\ducklake")
     biz_gb = dir_size(biz)
     report["checks"]["业务层"] = fmt_gb(biz_gb) if biz.exists() else "未建成"
 

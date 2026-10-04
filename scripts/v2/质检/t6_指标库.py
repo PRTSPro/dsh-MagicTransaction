@@ -12,8 +12,8 @@ import pandas as pd
 
 from _common import LAKES, duck, lake_attach, out
 
-LAKE_ATTACH = "ducklake:sqlite:F:/A-data/ducklake/catalog.db"   # 业务层(2026-09-28 DuckLake 切换)
-LAKE_DATA = "F:/A-data/ducklake/data"
+LAKE_ATTACH = "ducklake:sqlite:E:/A-data/ducklake/catalog.db"   # 业务层(2026-09-28 DuckLake 切换)
+LAKE_DATA = "E:/A-data/ducklake/data"
 # 2026-09-29 DuckLake 化：指标库 = ducklake_ind（旧 indicators.duckdb 留作回滚）
 IND = LAKES["ind"].catalog
 # freq: (业务层输入表, 时间列, 每日根数)

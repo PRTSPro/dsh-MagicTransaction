@@ -21,7 +21,7 @@ from pathlib import Path
 
 from _common import emit_verdict, out
 
-ROOT = Path(r"F:\A-data")
+ROOT = Path(r"E:\A-data")
 LANDING = ROOT / "scripts" / "v2" / "落地"
 QC = Path(__file__).resolve().parent          # 本文件所在目录 = scripts\v2\质检
 

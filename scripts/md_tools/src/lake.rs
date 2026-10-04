@@ -265,7 +265,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute("LOAD sqlite", []).unwrap();
         // ① 文件不存在
-        let e = pending_deletions(&conn, "F:/A-data/__no_such_catalog__.db").unwrap_err();
+        let e = pending_deletions(&conn, "E:/A-data/__no_such_catalog__.db").unwrap_err();
         assert!(!e.is_empty());
         // ② 「该表不存在」的合法场景（非 DuckLake catalog）→ 同样必须 Err，而不是 0
         let (path, s) = tmp_db("notable");

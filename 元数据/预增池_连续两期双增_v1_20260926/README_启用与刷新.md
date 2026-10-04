@@ -26,9 +26,9 @@
 
 ```
 :: 1) 重建侧表（从本存档 CSV；2026-09-29 起池库为 DuckLake，须经 lakedb 挂载后写）
-python -c "import sys; sys.path.insert(0,r'F:\A-data\scripts\v2'); import duckdb,pandas as pd; \
+python -c "import sys; sys.path.insert(0,r'E:\A-data\scripts\v2'); import duckdb,pandas as pd; \
   from lakedb import lake_attach; c=duckdb.connect(); lake_attach(c,'pools',ro=False,use=True); \
-  df=pd.read_csv(r'F:\A-data\元数据\预增池_连续两期双增_v1_20260926\池备份\侧表_np_growth2_intervals.csv',parse_dates=['valid_from','valid_to']); \
+  df=pd.read_csv(r'E:\A-data\元数据\预增池_连续两期双增_v1_20260926\池备份\侧表_np_growth2_intervals.csv',parse_dates=['valid_from','valid_to']); \
   c.register('df',df); c.execute('CREATE OR REPLACE TABLE np_growth2_intervals AS SELECT * FROM df'); c.close()"
 
 :: 2) 登记规则池（正本 rule.sql 在本存档根目录）

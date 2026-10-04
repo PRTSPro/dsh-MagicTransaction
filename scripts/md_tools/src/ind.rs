@@ -333,7 +333,7 @@ fn fetch_sql(
 // ---- build-ind:物化(staging → 事务 CAST 入正式表 + ind_log 记账) ----
 
 /// 指标湖的**注册目录**（== `main.rs::LAKES["ind"]` 的 catalog 父目录）。
-pub(crate) const IND_LAKE_DIR: &str = "F:/A-data/ducklake_ind";
+pub(crate) const IND_LAKE_DIR: &str = "E:/A-data/ducklake_ind";
 
 /// `--out` 校验（fail-closed）：只接受注册目录。
 ///
@@ -372,7 +372,7 @@ pub fn cmd_build_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     let mut warmup: usize = 900;
     // 2026-09-29 DuckLake 化：指标库 = ducklake_ind（catalog.db + parquet 数据目录）；
     // 旧 indicators.duckdb 保留作回滚（见 AGENTS.md 迁移节）
-    let mut out_db = String::from("F:/A-data/ducklake_ind");
+    let mut out_db = String::from("E:/A-data/ducklake_ind");
     let mut force = false;
     let mut dry = false;
     let mut as_json = false;
@@ -471,7 +471,7 @@ pub fn cmd_build_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     harden(&conn)?;
     conn.execute("SET threads=6", [])?;
     conn.execute("SET memory_limit='10GB'", [])?; // 存量管线实测调优值(AGENTS.md 硬约束 8)
-    conn.execute("SET temp_directory='F:/A-data/_tmp'", [])?;
+    conn.execute("SET temp_directory='E:/A-data/_tmp'", [])?;
     // 写指标库（DuckLake）：`--out` 已在解析期校验为注册目录（check_ind_out），
     // 故此处走注册表 = 「日志里写的目录」与「真正写的目录」一致（2026-10-03 review MDT-01）。
     crate::lake_attach(&conn, "ind", "ind", false)?;
@@ -783,8 +783,8 @@ pub fn cmd_query_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     }
 
     // 主连接 = 结果宿主:Print→内存库;Parquet→临时 staging 文件(可溢写);DuckDb→目标文件
-    std::fs::create_dir_all("F:/A-data/_tmp")?;
-    let stg_path = "F:/A-data/_tmp/_query_ind_stg.duckdb";
+    std::fs::create_dir_all("E:/A-data/_tmp")?;
+    let stg_path = "E:/A-data/_tmp/_query_ind_stg.duckdb";
     enum Mode {
         Print(Box<dyn Write>),
         Parquet(String),
@@ -810,7 +810,7 @@ pub fn cmd_query_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     harden(&conn)?;
     conn.execute("SET threads=6", [])?;
     conn.execute("SET memory_limit='10GB'", [])?;
-    conn.execute("SET temp_directory='F:/A-data/_tmp'", [])?;
+    conn.execute("SET temp_directory='E:/A-data/_tmp'", [])?;
     crate::ducklake_attach(&conn, "bizread", true)?;
 
     let t0 = std::time::Instant::now();
@@ -968,18 +968,18 @@ mod tests {
     /// 而日志照打 `out=<那个假目录>`。修后：非注册目录**显式拒绝**。
     #[test]
     fn ind_out_flag_only_accepts_registered_dir() {
-        assert!(check_ind_out("F:/A-data/ducklake_ind").is_ok());
+        assert!(check_ind_out("E:/A-data/ducklake_ind").is_ok());
         assert!(
-            check_ind_out("F:\\A-data\\ducklake_ind\\").is_ok(),
+            check_ind_out("E:\\A-data\\ducklake_ind\\").is_ok(),
             "反斜杠/尾斜杠归一"
         );
-        assert!(check_ind_out("F:/A-data/ducklake_ind/").is_ok());
+        assert!(check_ind_out("E:/A-data/ducklake_ind/").is_ok());
 
         let e = check_ind_out("C:/tmp/empty_lake").unwrap_err();
         assert!(e.contains("只接受注册目录"), "{e}");
-        let e2 = check_ind_out("F:/A-data/ducklake_ind_typo").unwrap_err();
+        let e2 = check_ind_out("E:/A-data/ducklake_ind_typo").unwrap_err();
         assert!(e2.contains("只接受注册目录"), "近似目录名也必须拒绝: {e2}");
-        let e3 = check_ind_out("F:/A-data/indicators.duckdb").unwrap_err();
+        let e3 = check_ind_out("E:/A-data/indicators.duckdb").unwrap_err();
         assert!(e3.contains("不再是单体 .duckdb"), "{e3}");
     }
 }

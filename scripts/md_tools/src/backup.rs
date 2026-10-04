@@ -4,7 +4,7 @@
 //! 快照不得无意义堆积。设计见 工作区/数据库审计与备份_20260927/快照备份方案_20260927.md。
 //!
 //! 快照布局：
-//!   <dest>/<stamp>/repo/            仓库树镜像（恢复 = 回拷 repo\* 到 F:\A-data）
+//!   <dest>/<stamp>/repo/            仓库树镜像（恢复 = 回拷 repo\* 到 E:\A-data）
 //!   <dest>/<stamp>/_snapshot.json   清单（统计 + 被排除大库指纹 + 预留项）
 //!   <dest>/<stamp>/_COMPLETE        完成标记（缺此标记的快照不参与硬链接去重、可被 prune 清掉）
 //!
@@ -44,7 +44,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-const SRC_ROOT: &str = "F:/A-data";
+const SRC_ROOT: &str = "E:/A-data";
 const DEFAULT_DEST: &str = "G:/A-data_snapshots";
 const MIRROR: &str = "repo";
 const MANIFEST: &str = "_snapshot.json";
@@ -889,7 +889,7 @@ pub fn cmd_snapshot(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "skipped_big_dbs": plan.skipped_big,
         "unreadable": plan.unreadable,
         "symlinks_skipped": plan.symlinks,
-        "restore": "把 <快照>/repo/* 回拷到 F:/A-data 即为该时刻整仓（六个 lake 全在 light 档内，无需重建）；skipped_big_dbs 现为空",
+        "restore": "把 <快照>/repo/* 回拷到 E:/A-data 即为该时刻整仓（六个 lake 全在 light 档内，无需重建）；skipped_big_dbs 现为空",
     });
     fs::write(
         root.join(MANIFEST),
@@ -1392,7 +1392,7 @@ pub fn cmd_verify(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 // 灾备链路最关键的写动作不可编程、不进 --json/退出码体系。
 //
 // 设计要点（照 备份体系.md 的恢复铁律 + 2026-09-27 首演结论）：
-//  1. **默认目标 = 原路径 F:/A-data**：DuckLake catalog 硬绑定原始绝对路径，
+//  1. **默认目标 = 原路径 E:/A-data**：DuckLake catalog 硬绑定原始绝对路径，
 //     回拷到原路径才「回拷即用」；异路径要配 --rewrite-catalog。
 //  2. **覆盖在役仓库必须显式 --yes**（先 --dry-run 看计划）—— 恢复是覆盖写，防误触优先。
 //  3. **只增不删**：目标里多出来的文件只统计（extra_in_target）、绝不删除。
@@ -1581,7 +1581,7 @@ pub fn cmd_restore(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let in_place = same_path(&to, Path::new(SRC_ROOT));
     if in_place && !a.yes && !a.dry_run {
         return Err(
-            "bad_args: 目标是**在役仓库**（原路径 F:/A-data）；覆盖写必须显式 --yes（建议先 --dry-run 看计划）"
+            "bad_args: 目标是**在役仓库**（原路径 E:/A-data）；覆盖写必须显式 --yes（建议先 --dry-run 看计划）"
                 .into(),
         );
     }
@@ -2416,7 +2416,7 @@ fn count_parquet(p: &Path) -> Result<i64, Box<dyn std::error::Error>> {
     let conn = duckdb::Connection::open_in_memory()?;
     crate::harden(&conn)?;
     conn.execute("SET memory_limit='4GB'", [])?;
-    conn.execute("SET temp_directory='F:/A-data/_tmp'", [])?;
+    conn.execute("SET temp_directory='E:/A-data/_tmp'", [])?;
     conn.execute("PRAGMA preserve_insertion_order=false", [])?;
     let path = p.to_string_lossy().replace('\\', "/");
     let n: i64 = conn.query_row(
@@ -2805,9 +2805,9 @@ mod materialize_tests {
     /// 路径同一性：分隔符差异不得绕过「在役仓库需 --yes」的安全闸
     #[test]
     fn restore_same_path_normalizes() {
-        assert!(same_path(Path::new("F:/A-data"), Path::new("F:\\A-data")));
-        assert!(same_path(Path::new("F:/A-data"), Path::new("F:/A-data/")));
-        assert!(!same_path(Path::new("F:/A-data"), Path::new("G:/A-data")));
+        assert!(same_path(Path::new("E:/A-data"), Path::new("E:\\A-data")));
+        assert!(same_path(Path::new("E:/A-data"), Path::new("E:/A-data/")));
+        assert!(!same_path(Path::new("E:/A-data"), Path::new("G:/A-data")));
     }
 }
 

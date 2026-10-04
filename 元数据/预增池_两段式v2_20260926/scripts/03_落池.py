@@ -7,7 +7,7 @@ import pandas as pd
 #    已随 DuckLake 迁移删除 —— 本脚本改挂**在役 lake**：lake_attach(use=True) 后
 #    无前缀表名照旧可用，其余代码零改动。
 import sys as _sys
-_sys.path.insert(0, r"F:\A-data\scripts\v2")
+_sys.path.insert(0, r"E:\A-data\scripts\v2")
 from lakedb import lake_attach as _lake_attach, notify_backup
 
 
@@ -17,7 +17,7 @@ def _lake(key: str, ro: bool = True):
     _lake_attach(con, key, ro=ro, use=True)
     return con
 
-SRC = r"F:\A-data\工作区\预增池v2两段式_20260926\成员区间_v2两段式_全史.csv"
+SRC = r"E:\A-data\工作区\预增池v2两段式_20260926\成员区间_v2两段式_全史.csv"
 POOL_DB = "pools"    # lake 键（2026-09-30 前为旧单体库 pools.duckdb，已退役）
 FLOOR = pd.Timestamp("2022-01-01")
 

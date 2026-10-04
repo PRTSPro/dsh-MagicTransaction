@@ -23,10 +23,10 @@ from pathlib import Path
 from _common import duck, out
 
 # 业务层 = DuckLake(2026-09-28 切换):catalog + parquet 数据目录;须 LOAD ducklake 后 ATTACH
-LAKE_ATTACH = "ducklake:sqlite:F:/A-data/ducklake/catalog.db"
-LAKE_DATA = "F:/A-data/ducklake/data"
-V2_1MIN = Path(r"F:\A-data\parquet_v2\1min")
-FAC_DIR = Path(r"F:\A-data\parquet_v2\adj_factor")
+LAKE_ATTACH = "ducklake:sqlite:E:/A-data/ducklake/catalog.db"
+LAKE_DATA = "E:/A-data/ducklake/data"
+V2_1MIN = Path(r"E:\A-data\parquet_v2\1min")
+FAC_DIR = Path(r"E:\A-data\parquet_v2\adj_factor")
 CHECK_CODES = ["600519.SH", "000001.SZ", "000014.SZ"]
 N_DATES = 5
 DERIVED = [("5min", "minute_5_adj"), ("15min", "minute_15_adj"),
@@ -224,14 +224,14 @@ def main():
     # 本判据补这一课：① 相邻入库日的标的数**骤降**；② 某板块**整板消失**；
     # ③ 板块覆盖 vs `stock_universe.has_data`（按板块缺失率，个股停牌是噪声故不逐只判）。
     # 已知项登记（例外白名单）：**落盘文件**优先，env 可临时覆盖
-    #   文件：`F:\A-data\_state\质检\板块豁免.txt`（每行一个市场后缀，`#` 注释与理由）
+    #   文件：`E:\A-data\_state\质检\板块豁免.txt`（每行一个市场后缀，`#` 注释与理由）
     #   env ：ADATA_QC_BOARD_GAP_EXEMPT=BJ（逗号分隔，覆盖/追加都行）
     #   —— 与「对拍规范」的例外登记同精神：**显式登记才能静音，不许默默忽略**；
     #      之所以要落盘：env 只在当次进程有效，靠它静音等于"每次都忘了设"⇒ 门禁长期红
     #      ⇒ 训练人忽略告警（与 status「落后按更新节奏判」同一条教训）。
     #   2026-10-03：`BJ` 已按用户决策登记（北交所暂不使用；断更根因在数据源通道）。
     exempt = set()
-    _ex_file = os.path.join(os.environ.get("ADATA_STATE_DIR") or r"F:\A-data\_state",
+    _ex_file = os.path.join(os.environ.get("ADATA_STATE_DIR") or r"E:\A-data\_state",
                             "质检", "板块豁免.txt")
     try:
         if os.path.exists(_ex_file):

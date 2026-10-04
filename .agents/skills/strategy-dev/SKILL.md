@@ -1,7 +1,7 @@
 ---
 name: strategy-dev
-description: A-data 策略开发手册(F:\A-data,对策略文件本身负责——建/改/迭代/上线)。本技能应在用户要求"写个策略/新策略上机"、"改策略/迭代策略/调参数再跑"、"跑研发循环/loop/回应审阅门/确认上线"、"防前视/信号形态/滞回/事件驱动怎么写"、"策略文件结构",或提到 CONFIG、REQUIRES、signals(ctx)、decide、manage(ctx)、params_override、loop init/step/review、NOTES.md 时使用。回测怎么跑/复现/产物解读走 backtest-cli;股票池走 pool-cli;行情与指标数据走 data-cli。
-whenToUse: '当用户说「写个策略/改策略/迭代策略/新策略上机/上线确认/策略文件怎么写/信号防前视/研发循环/loop」等,或 Agent 需要新建、修改 F:\A-data\apps\strategy\examples\{ashare,crypto}\ 下的策略文件、驱动 loop 研发循环时。回测执行与产物解读走 backtest-cli。'
+description: A-data 策略开发手册(E:\A-data,对策略文件本身负责——建/改/迭代/上线)。本技能应在用户要求"写个策略/新策略上机"、"改策略/迭代策略/调参数再跑"、"跑研发循环/loop/回应审阅门/确认上线"、"防前视/信号形态/滞回/事件驱动怎么写"、"策略文件结构",或提到 CONFIG、REQUIRES、signals(ctx)、decide、manage(ctx)、params_override、loop init/step/review、NOTES.md 时使用。回测怎么跑/复现/产物解读走 backtest-cli;股票池走 pool-cli;行情与指标数据走 data-cli。
+whenToUse: '当用户说「写个策略/改策略/迭代策略/新策略上机/上线确认/策略文件怎么写/信号防前视/研发循环/loop」等,或 Agent 需要新建、修改 E:\A-data\apps\strategy\examples\{ashare,crypto}\ 下的策略文件、驱动 loop 研发循环时。回测执行与产物解读走 backtest-cli。'
 ---
 
 # A-data 策略开发手册(strategy-dev)
@@ -53,7 +53,7 @@ whenToUse: '当用户说「写个策略/改策略/迭代策略/新策略上机/�
 ## 1. 命令面(loop 研发循环)
 
 ```bat
-:: 工作目录一律 F:\A-data\apps(python -m strategy 的 import 语义)
+:: 工作目录一律 E:\A-data\apps(python -m strategy 的 import 语义)
 python -m strategy loop init    --work <dir> --name <n> [--baseline-id ID] [--json]
 python -m strategy loop status  --work <dir> [--json]
 python -m strategy loop resume  --work <dir> [--json]

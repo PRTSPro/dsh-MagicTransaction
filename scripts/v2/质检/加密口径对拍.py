@@ -35,7 +35,7 @@ from _cli import guard_argv                                            # noqa: E
 _KNOWN_FLAGS = ("--check", "--json", "--help")
 CMD = "加密口径对拍"
 
-ROOT = Path(r"F:\A-data")
+ROOT = Path(r"E:\A-data")
 GOLDEN = ROOT / "crates" / "sim_core" / "tests" / "crypto_golden.json"
 
 # ---------------------------------------------------------------- Python 侧独立实现

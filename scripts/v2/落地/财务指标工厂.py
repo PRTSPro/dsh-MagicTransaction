@@ -21,7 +21,7 @@ _KNOWN_FLAGS = ('--json', '--报表')   # CLI 参数白名单（2026-09-30 审�
 
 import os, sys, time, json
 
-sys.path.insert(0, r"F:\A-data\scripts\v2")
+sys.path.insert(0, r"E:\A-data\scripts\v2")
 from lakedb import LAKES, lake_attach, notify_backup                    # noqa: E402
 
 # 2026-09-29 DuckLake 化：财务库 = ducklake_fin（catalog.db + parquet 数据）；

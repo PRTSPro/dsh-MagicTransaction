@@ -1,6 +1,6 @@
 ---
 name: data-cli
-description: A-data 数据层(F:\A-data)CLI 驱动手册。本技能应在用户要求"跑日更"、"数据更新/补数据/回补"、"查数据/查行情/查K线/查某只票"、"算指标/MACD/KDJ"、"数据状态/新鲜度/缺哪天/数据落后了吗"、"健康检查/质检/对账不过"、"备份/快照/灾备/恢复整仓"、"lake 维护/清快照",或提到 md_tools、build-biz、build-ind、query-ind、archive-month、lake-maintain、backup、import_log、ducklake、parquet_v2,或需要解析这些 CLI 的 --json/退出码/失败处置时使用——涉及驱动 DuckDB 行情库与日更链路的一切操作,即使没点明"数据层"也应使用。股票池(ducklake_pools)走 pool-cli;回测规范(数据源/产物/复现)走 backtest-cli,策略文件开发走 strategy-dev;数据源协议与接入配方走 free-source-data。
+description: A-data 数据层(E:\A-data)CLI 驱动手册。本技能应在用户要求"跑日更"、"数据更新/补数据/回补"、"查数据/查行情/查K线/查某只票"、"算指标/MACD/KDJ"、"数据状态/新鲜度/缺哪天/数据落后了吗"、"健康检查/质检/对账不过"、"备份/快照/灾备/恢复整仓"、"lake 维护/清快照",或提到 md_tools、build-biz、build-ind、query-ind、archive-month、lake-maintain、backup、import_log、ducklake、parquet_v2,或需要解析这些 CLI 的 --json/退出码/失败处置时使用——涉及驱动 DuckDB 行情库与日更链路的一切操作,即使没点明"数据层"也应使用。股票池(ducklake_pools)走 pool-cli;回测规范(数据源/产物/复现)走 backtest-cli,策略文件开发走 strategy-dev;数据源协议与接入配方走 free-source-data。
 whenToUse: "当用户说「跑日更/今天数据更了吗/补数据/回补/缺日/查行情/查K线/查茅台/算指标/数据状态/新鲜度/健康检查/质检/T几挂了/build-biz 报错/query-ind/建快照/备份/恢复/核验快照/清快照/lake 维护」等,或 Agent 要读写 ducklake **在役 6 个 lake(biz/fin/idx/pools/ind/crypto;bt 注册项暂留、目录已退役删除)**、跑 md_tools 或 v2 落地/质检脚本、建或清理整仓快照时。"
 ---
 
@@ -30,7 +30,7 @@ whenToUse: "当用户说「跑日更/今天数据更了吗/补数据/回补/缺�
 5. 查询库一律 `read_only=True`;**事实层取数按 `parquet_v2\1min\<YYYY-MM>\<YYYY-MM-DD>.parquet` 显式列表扫描**
    (归档月为 `data.parquet`);确需 glob 时用 `*.parquet` 并**排除名字含 `.tmp` 的**(写盘半成品)。
    ⚠ 历史文案里的 glob 老写法（九个 `?` + `.parquet`）**全仓零使用、一个文件也匹配不到 → 会静默漏数据**,禁止再用。
-6. 解释器恒为 `F:\A-data\.venv\Scripts\python.exe`(下称 `%PY%`)。
+6. 解释器恒为 `E:\A-data\.venv\Scripts\python.exe`(下称 `%PY%`)。
 7. **帮助与参数守卫(2026-09-30 CLI 审计后统一)**:全脚本 `--help` 可用(**37/37**,rc=0;2026-10-02 复测,含新增 `质检\门禁.py`)、未知参数一律
    fail fast(rc=2,不再静默忽略);新写脚本接 `scripts\v2\_cli.py::guard_argv`(契约见 `CLI接口规范.md` §6)。
    **stdout 重定向防 GBK 崩**:脚本已内置 UTF-8 兜底,手工拼命令可加 `$env:PYTHONIOENCODING='utf-8'`
@@ -44,12 +44,12 @@ whenToUse: "当用户说「跑日更/今天数据更了吗/补数据/回补/缺�
 - 退出码优先于 JSON 判断成败;`error.code`:`bad_args`(2) / `rejected`·`partial_fail`·`no_data`·
   `period_fail`·`db_locked`(1) / `error`(3)。
 
-## 2. md_tools 七子命令(`F:\A-data\scripts\md_tools\target\release\md_tools.exe`)
+## 2. md_tools 七子命令(`E:\A-data\scripts\md_tools\target\release\md_tools.exe`)
 
 | 子命令 | 关键参数 | 幂等载体 | data 关键字段 |
 |:--|:--|:--|:--|
 | `build-biz` | `--date YYYYMMDD`(日更)/ `--full`(32 分钟)/ `--force` | import_log | mode、rows、coverage{fact,biz,delta}(delta=NULL价占位+无因子,非错误) |
-| `build-ind` | `--freq day\|30min\|15min\|5min\|1min --date D`;全量 `--full`;⚠ `--out` 传 **lake 目录**(默认 `F:/A-data/ducklake_ind`),传 `.duckdb` 报 bad_args | ind_log | stocks、out_rows、booked_days |
+| `build-ind` | `--freq day\|30min\|15min\|5min\|1min --date D`;全量 `--full`;⚠ `--out` 传 **lake 目录**(默认 `E:/A-data/ducklake_ind`),传 `.duckdb` 报 bad_args | ind_log | stocks、out_rows、booked_days |
 | `query-ind` | `--codes A,B --date/--start+--end --out x.parquet`(现算不进库) | —(无副作用) | rows、out;⚠ `--json` 必须配 `--out` |
 | `archive-month` | `--ym YYYY-MM`(次月首个交易日跑;当月拒绝) | 月文件存在性 | files、rows、deleted |
 | `lake-maintain` | `[--key biz\|fin\|idx\|pools\|ind\|bt\|all] [--keep-snapshots N] [--dry-run]` | —(就地维护) | lakes[{key,snapshots_before/after,expired,pending_before,deleted_files}]、total_deleted_files |

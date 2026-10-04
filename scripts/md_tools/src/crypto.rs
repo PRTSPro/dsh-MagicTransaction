@@ -179,7 +179,7 @@ fn open_ro() -> Result<Connection, Box<dyn std::error::Error>> {
     harden(&conn)?;
     conn.execute("SET threads = 4", [])?;
     conn.execute("SET memory_limit = '4GB'", [])?;
-    conn.execute("SET temp_directory = 'F:/A-data/_tmp/duck_spill'", [])?;
+    conn.execute("SET temp_directory = 'E:/A-data/_tmp/duck_spill'", [])?;
     lake_attach(&conn, "crypto", "crypto", true)?;
     conn.execute("USE crypto", [])?;
     Ok(conn)

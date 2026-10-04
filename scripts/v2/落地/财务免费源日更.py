@@ -32,14 +32,14 @@ import os, sys, time, json
 for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]:
     os.environ.pop(k, None)
 
-sys.path.insert(0, r"F:\A-data\scripts\v2")
+sys.path.insert(0, r"E:\A-data\scripts\v2")
 from lakedb import LAKES, lake_attach, notify_backup                    # noqa: E402
 
 # 2026-09-29 DuckLake 化：财务库 = ducklake_fin（catalog.db + parquet 数据）；
 # 旧 financial.duckdb 保留作回滚（ADATA_DB_MODE=legacy 可一键切回）
 FIN_DIR = LAKES["fin"].catalog.parent
 FDB = LAKES["fin"].legacy
-DOWNDIR = r"F:\A-data\_state\财务\gpcw"
+DOWNDIR = r"E:\A-data\_state\财务\gpcw"
 os.makedirs(DOWNDIR, exist_ok=True)
 
 

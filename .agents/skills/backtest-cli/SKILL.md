@@ -1,7 +1,7 @@
 ---
 name: backtest-cli
-description: A-data 回测规范手册(F:\A-data,把策略跑成回测并解读产物)。本技能应在用户要求"跑回测/回测一下这个策略"、"复现历史 run/两次结果不一样"、"重放对拍/改完管线验证"、"查回测结果/上次的 run 在哪/产物在哪/绩效怎么解读/基准怎么算"、"事件研究/信号有没有肉/成交配对",或提到 pipeline、复现五件套、fill_mode、decisions_final、bars-intraday、runs list、9 件套、快照导出、fin-sql、bars 双视图(后复权信号/原始价撮合)、除权除息会计层、xdxr、corporate_actions、kline/冻结库退役 时使用。策略文件的建/改/迭代走 strategy-dev;股票池走 pool-cli;行情数据本身走 data-cli。
-whenToUse: '当用户说「跑回测/回测一下/复现上次 run/重放对拍/绩效解读/基准怎么算/事件研究/成交配对/数据源怎么配/双视图/原始价撮合/除权除息/分红送转/fin-sql/分钟撮合」等,或 Agent 需要驱动 F:\A-data 的回测管线与产物区时。策略文件本身的开发走 strategy-dev。'
+description: A-data 回测规范手册(E:\A-data,把策略跑成回测并解读产物)。本技能应在用户要求"跑回测/回测一下这个策略"、"复现历史 run/两次结果不一样"、"重放对拍/改完管线验证"、"查回测结果/上次的 run 在哪/产物在哪/绩效怎么解读/基准怎么算"、"事件研究/信号有没有肉/成交配对",或提到 pipeline、复现五件套、fill_mode、decisions_final、bars-intraday、runs list、9 件套、快照导出、fin-sql、bars 双视图(后复权信号/原始价撮合)、除权除息会计层、xdxr、corporate_actions、kline/冻结库退役 时使用。策略文件的建/改/迭代走 strategy-dev;股票池走 pool-cli;行情数据本身走 data-cli。
+whenToUse: '当用户说「跑回测/回测一下/复现上次 run/重放对拍/绩效解读/基准怎么算/事件研究/成交配对/数据源怎么配/双视图/原始价撮合/除权除息/分红送转/fin-sql/分钟撮合」等,或 Agent 需要驱动 E:\A-data 的回测管线与产物区时。策略文件本身的开发走 strategy-dev。'
 ---
 
 # A-data 回测规范手册(backtest-cli)
@@ -62,7 +62,7 @@ whenToUse: '当用户说「跑回测/回测一下/复现上次 run/重放对拍/
 |:--|:--|
 | `run_backtest_pipeline(pl)`(python,**apps 下**执行) | 全管线:数据源 → 信号 → manage 两遍收敛 → 引擎撮合 → 9 件套产物 |
 | `python -m strategy snapshot` | 快照两件套(**已退役**,2026-09-28;存档) |
-| `strategy.exe backtest` | 单次撮合(重放对拍/参数实验;decisions 由管线产出);`--xdxr <目录\|parquet>`(默认 `F:\A-data\parquet_v2\xdxr`)/ `--no-xdxr` 关闭会计层 |
+| `strategy.exe backtest` | 单次撮合(重放对拍/参数实验;decisions 由管线产出);`--xdxr <目录\|parquet>`(默认 `E:\A-data\parquet_v2\xdxr`)/ `--no-xdxr` 关闭会计层 |
 | `python -m strategy runs list [策略名]`（apps 下执行） | 产物区检索（Rust 二进制无此子命令） |
 | `python -m strategy study events\|trades` | 研究统计(事件研究 / 成交配对) |
 | `python -m strategy returns --bars F --weights F [--price-col close] [--initial 1.0] [--out nav.csv]`（apps 下执行） | **收益率路径 oracle CLI**（2026-09-30 审计 P2-7 补：此前只能 import）:权重 × 后复权收益率 → 净值;因子研究快路径 + 撮合引擎独立验收基准。⚠ 无撮合,不能替代引擎验收 |
@@ -94,21 +94,21 @@ whenToUse: '当用户说「跑回测/回测一下/复现上次 run/重放对拍/
 > `bars="kline"` 已退役 fail fast,不要再出现在新配方里。
 
 ```python
-# 在 F:\A-data\apps 下执行;换池 = 一行 pl["universe"];五件套见铁律 1
+# 在 E:\A-data\apps 下执行;换池 = 一行 pl["universe"];五件套见铁律 1
 from strategy.pipeline import run_backtest_pipeline
 res = run_backtest_pipeline({
-    "strategy": r"F:\A-data\apps\strategy\examples\ashare\b2_managed.py",
+    "strategy": r"E:\A-data\apps\strategy\examples\ashare\b2_managed.py",
     "bars": "lake", "bars_intraday": "lake",             # 双视图;分钟成交窗自动生成(缺省 5min)
     "universe": ["pool:np_growth2v2_mainboard"],         # 一行换池(缺省=策略 CONFIG.universe)
     "out_dir": r"<工作区>\run_x",
-    "report_root": r"F:\A-data\报告\回测\b2_managed",    # 产物区;None=不进产物区(实验)
+    "report_root": r"E:\A-data\报告\回测\b2_managed",    # 产物区;None=不进产物区(实验)
     "fill_mode": "next_open", "sell_fill": "next_open",  # B2 day_min 官方口径
     "defer_max": 3, "capital": 100000.0, "converge": 4,
     "start": "20240116", "end": "20260828",
     "params_override": {"stop_touch": "day", "partial_touch": "min"},
     # ↑ 调参不改文件:键须已在策略 CONFIG["params"] 声明(未知键 → bad_args,防拼错静默失效)
 })
-# 除权除息会计层默认开启(引擎默认读 F:\A-data\parquet_v2\xdxr;管线不传该参数);
+# 除权除息会计层默认开启(引擎默认读 E:\A-data\parquet_v2\xdxr;管线不传该参数);
 # 要关掉须直接调 strategy.exe backtest --no-xdxr;会计层账见 run.json 的 corporate_actions
 ```
 

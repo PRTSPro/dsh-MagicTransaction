@@ -106,7 +106,7 @@ fn usage_text() -> String {
                 verify <stamp> [--deep] [--dest DIR] [--json]
                 restore <stamp> [--to DIR] [--yes] [--verify] [--rewrite-catalog]
                         [--dry-run] [--dest DIR] [--json]
-                                             恢复=回拷快照 repo/* 到目标（默认原路径 F:/A-data，
+                                             恢复=回拷快照 repo/* 到目标（默认原路径 E:/A-data，
                                              覆盖在役仓库须 --yes；异路径配 --rewrite-catalog）
                 anchor [--json]              数据层锚点(六 lake 快照水位 + 事实层最新月 + 元数据)
                 auto [--min-interval N] [--tier T] [--dry-run] [--json]
@@ -216,7 +216,7 @@ fn import_one_day(
         return Err("bad_args: --date 须为 YYYYMMDD".into());
     }
     let (y, m, dd) = (&date[0..4], &date[4..6], &date[6..8]);
-    // 2026-09-26 审查 P1-R3:此前硬编码 F:/A-data 前缀,--raw 指向镜像目录时被静默忽略
+    // 2026-09-26 审查 P1-R3:此前硬编码 E:/A-data 前缀,--raw 指向镜像目录时被静默忽略
     let slice = format!("{}/{y}-{m}/{y}-{m}-{dd}.parquet", raw.trim_end_matches('/'));
     if !Path::new(&slice).exists() {
         return Err(format!("rejected: 日切片不存在: {}", slice).into());
@@ -388,10 +388,10 @@ fn fact_dates(root: &str) -> Result<Vec<String>, Box<dyn std::error::Error>> {
     Ok(days)
 }
 
-/// DuckLake 连接(2026-09-28 Phase 2 切换):业务层主库 = F:\A-data\ducklake\
+/// DuckLake 连接(2026-09-28 Phase 2 切换):业务层主库 = E:\A-data\ducklake\
 /// (SQLite catalog + parquet 数据,目录必须 WAL——POC 结论,见 工作区\ducklake_poc\POC报告.md)。
-pub(crate) const DUCKLAKE_ATTACH: &str = "ducklake:sqlite:F:/A-data/ducklake/catalog.db";
-pub(crate) const DUCKLAKE_DATA: &str = "F:/A-data/ducklake/data";
+pub(crate) const DUCKLAKE_ATTACH: &str = "ducklake:sqlite:E:/A-data/ducklake/catalog.db";
+pub(crate) const DUCKLAKE_DATA: &str = "E:/A-data/ducklake/data";
 
 /// 分 catalog 形态的库注册表（与 scripts\v2\lakedb.py 的 LAKES 同构，2026-09-29 DuckLake 化）。
 /// `legacy` = 迁移前的单体 .duckdb；ADATA_DB_MODE=legacy 时回落到它（回滚开关）。
@@ -413,47 +413,47 @@ pub(crate) const LAKES: &[LakeSpec] = &[
     },
     LakeSpec {
         key: "fin",
-        catalog: "ducklake:sqlite:F:/A-data/ducklake_fin/catalog.db",
-        data: "F:/A-data/ducklake_fin/data",
+        catalog: "ducklake:sqlite:E:/A-data/ducklake_fin/catalog.db",
+        data: "E:/A-data/ducklake_fin/data",
         alias: "fin",
-        legacy: Some("F:/A-data/financial.duckdb"),
+        legacy: Some("E:/A-data/financial.duckdb"),
     },
     LakeSpec {
         key: "idx",
-        catalog: "ducklake:sqlite:F:/A-data/ducklake_idx/catalog.db",
-        data: "F:/A-data/ducklake_idx/data",
+        catalog: "ducklake:sqlite:E:/A-data/ducklake_idx/catalog.db",
+        data: "E:/A-data/ducklake_idx/data",
         alias: "idx",
-        legacy: Some("F:/A-data/index.duckdb"),
+        legacy: Some("E:/A-data/index.duckdb"),
     },
     LakeSpec {
         key: "pools",
-        catalog: "ducklake:sqlite:F:/A-data/ducklake_pools/catalog.db",
-        data: "F:/A-data/ducklake_pools/data",
+        catalog: "ducklake:sqlite:E:/A-data/ducklake_pools/catalog.db",
+        data: "E:/A-data/ducklake_pools/data",
         alias: "pool",
-        legacy: Some("F:/A-data/pools.duckdb"),
+        legacy: Some("E:/A-data/pools.duckdb"),
     },
     LakeSpec {
         key: "ind",
-        catalog: "ducklake:sqlite:F:/A-data/ducklake_ind/catalog.db",
-        data: "F:/A-data/ducklake_ind/data",
+        catalog: "ducklake:sqlite:E:/A-data/ducklake_ind/catalog.db",
+        data: "E:/A-data/ducklake_ind/data",
         alias: "ind",
-        legacy: Some("F:/A-data/indicators.duckdb"),
+        legacy: Some("E:/A-data/indicators.duckdb"),
     },
     // crypto：加密货币（2026-10-02 新增，第 7 个库；独立成域，不与 A 股混合）。
     // 无 legacy —— 自建立起即 lake 形态。时间口径一律 **UTC naive**（交易所原生毫秒时间戳）。
     LakeSpec {
         key: "crypto",
-        catalog: "ducklake:sqlite:F:/A-data/ducklake_crypto/catalog.db",
-        data: "F:/A-data/ducklake_crypto/data",
+        catalog: "ducklake:sqlite:E:/A-data/ducklake_crypto/catalog.db",
+        data: "E:/A-data/ducklake_crypto/data",
         alias: "crypto",
         legacy: None,
     },
     LakeSpec {
         key: "bt",
-        catalog: "ducklake:sqlite:F:/A-data/ducklake_bt/catalog.db",
-        data: "F:/A-data/ducklake_bt/data",
+        catalog: "ducklake:sqlite:E:/A-data/ducklake_bt/catalog.db",
+        data: "E:/A-data/ducklake_bt/data",
         alias: "bt",
-        legacy: Some("F:/A-data/backtest_kline.duckdb"),
+        legacy: Some("E:/A-data/backtest_kline.duckdb"),
     },
 ];
 
@@ -522,8 +522,8 @@ pub(crate) fn ducklake_attach(
 }
 
 fn cmd_build_biz(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let mut raw = String::from("F:/A-data/parquet_v2/1min"); // 事实层目录(按月/按日)
-    let mut fac = String::from("F:/A-data/parquet_v2/adj_factor/*.parquet");
+    let mut raw = String::from("E:/A-data/parquet_v2/1min"); // 事实层目录(按月/按日)
+    let mut fac = String::from("E:/A-data/parquet_v2/adj_factor/*.parquet");
     let mut full = false;
     let mut date = String::new();
     let mut auto = false;
@@ -568,7 +568,7 @@ fn cmd_build_biz(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     conn.execute("USE biz", [])?;
     conn.execute("SET threads=6", [])?;
     conn.execute("SET memory_limit='10GB'", [])?;
-    conn.execute("SET temp_directory='F:/A-data/_tmp'", [])?;
+    conn.execute("SET temp_directory='E:/A-data/_tmp'", [])?;
 
     conn.execute(
         "CREATE TABLE IF NOT EXISTS minute_1_adj (
@@ -833,7 +833,7 @@ fn collect_day_files(dir: &Path, ym: &str) -> Vec<String> {
 /// M2 月归档:日切片 → 月文件(先写月文件、校验行数/量/区间、再删日文件)
 /// 参数:--ym YYYY-MM(必填,拒绝当月) --raw DIR --dry-run
 fn cmd_archive_month(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let mut raw = String::from("F:/A-data/parquet_v2/1min");
+    let mut raw = String::from("E:/A-data/parquet_v2/1min");
     let mut ym = String::new();
     let mut dry = false;
     let mut as_json = false;
@@ -941,7 +941,7 @@ fn cmd_archive_month(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     harden(&conn)?;
     conn.execute("SET threads=6", [])?;
     conn.execute("SET memory_limit='10GB'", [])?;
-    conn.execute("SET temp_directory='F:/A-data/_tmp'", [])?;
+    conn.execute("SET temp_directory='E:/A-data/_tmp'", [])?;
     // 当月判断用纯 Rust 历法(UTC+8):strftime(now()) 是 TIMESTAMPTZ 格式化,恰是触发
     // icu autoload 联网挂死的那类函数(2026-09-26 审查 P1-R2)
     let secs = std::time::SystemTime::now()
@@ -1025,8 +1025,8 @@ fn cmd_archive_month(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         }
     }
     if !residual.is_empty() {
-        let _ = std::fs::create_dir_all("F:/A-data/_tmp");
-        let list = format!("F:/A-data/_tmp/archive_residual_{ym}.json");
+        let _ = std::fs::create_dir_all("E:/A-data/_tmp");
+        let list = format!("E:/A-data/_tmp/archive_residual_{ym}.json");
         let _ = std::fs::write(
             &list,
             serde_json::to_string_pretty(&json!({"ym": ym, "residual": residual}))
@@ -1079,8 +1079,8 @@ fn cmd_mirror(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 fn cmd_mirror_legacy(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     // 2026-09-28 DuckLake 切换:minute_v2 镜像退役(lake 原生并发,无需副本);
     // mirror 保留唯一职责 = indicators.duckdb 镜像(sim_train/strategy 只读长连接解耦 build-ind 写窗口)
-    let mut db = String::from("F:/A-data/indicators.duckdb");
-    let mut outp = String::from("F:/A-data/mirror/indicators.duckdb");
+    let mut db = String::from("E:/A-data/indicators.duckdb");
+    let mut outp = String::from("E:/A-data/mirror/indicators.duckdb");
     let mut verify = false;
     let mut as_json = false;
     let mut i = 0;

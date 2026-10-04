@@ -39,7 +39,7 @@ import shutil
 import sys
 from pathlib import Path
 
-ROOT = Path(r"F:\A-data")
+ROOT = Path(r"E:\A-data")
 CANON = ROOT / ".agents" / "skills"        # 内容正本（入 git、跨 Agent 通用）
 MIRROR = ROOT / ".dsh" / "skills"           # Harness 侧镜像（DSH 与 .agents 双根都会被发现，同名自动去重）
 KEY_RE = re.compile(r"^(name|description|whenToUse):\s*(.*)$")
@@ -69,7 +69,7 @@ def _lint_scalar(key: str, raw: str, lineno: int):
     if raw.startswith('"') and raw.endswith('"') and len(raw) >= 2:
         inner = raw[1:-1]
         if re.search(r"\\[A-Za-z]", inner):
-            errs.append(f"第 {lineno} 行 {key}: 双引号标量内含反斜杠转义（如 F:\\A-data）"
+            errs.append(f"第 {lineno} 行 {key}: 双引号标量内含反斜杠转义（如 E:\\A-data）"
                         " → YAML unknown escape sequence；改单引号或把路径写成正斜杠")
         # 未转义的内层双引号：去掉合法转义 \" 后仍出现 " 即为未转义
         inner_wo_esc = re.sub(r'\\"', "", inner)

@@ -4,16 +4,16 @@ import re
 import sys
 from pathlib import Path
 
-V2 = Path(r"F:\A-data\parquet_v2")                 # v2 事实层根
-V2_GLOB = "F:/A-data/parquet_v2/1min/**/*.parquet"
+V2 = Path(r"E:\A-data\parquet_v2")                 # v2 事实层根
+V2_GLOB = "E:/A-data/parquet_v2/1min/**/*.parquet"
 
 # v1 冻结层已于 2026-09-22 退役（数据删除，备份 E:\A-data_backup\v1_退役_20260922）。
 # 行数/末日以常量固化——v1 已冻结，数字不再变化，对账不必再扫 62 GB 源。
 V1_ROWS = 3_529_767_283        # v1 事实层 1min 总行数（5841 文件）
 V1_LAST = "2026-09-16"         # v1 覆盖的最后交易日
 ADJ_DIR = V2 / "adj_factor"
-STATE = Path(r"F:\A-data\_state")
-RESULT_DIR = Path(r"F:\A-data\_state\质检")
+STATE = Path(r"E:\A-data\_state")
+RESULT_DIR = Path(r"E:\A-data\_state\质检")
 SEED = 20260918
 
 
@@ -47,7 +47,7 @@ def duck():
     con.execute("SET memory_limit='6GB'")
     # 溢写目录(AGENTS.md 硬约束8):内存库连接不设 temp_directory 时,
     # 大窗口排序超限直接 OOM 而非溢写(2026-09-28 lake 化后 day_adj 全表窗口实测触发)
-    con.execute("SET temp_directory='F:/A-data/_tmp/duck_spill'")
+    con.execute("SET temp_directory='E:/A-data/_tmp/duck_spill'")
     return con
 
 

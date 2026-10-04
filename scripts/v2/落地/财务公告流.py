@@ -27,14 +27,14 @@ from datetime import datetime, timedelta
 
 import requests
 
-sys.path.insert(0, r"F:\A-data\scripts\v2")
+sys.path.insert(0, r"E:\A-data\scripts\v2")
 from lakedb import LAKES, lake_attach, notify_backup                    # noqa: E402
 
 # 2026-09-29 DuckLake 化：财务库 = ducklake_fin（catalog.db + parquet 数据）；
 # 旧 financial.duckdb 保留作回滚（ADATA_DB_MODE=legacy 可一键切回）
 FIN_DIR = LAKES["fin"].catalog.parent
 FDB = LAKES["fin"].legacy
-STATE = r"F:\A-data\_state\财务\公告流_状态.json"
+STATE = r"E:\A-data\_state\财务\公告流_状态.json"
 BASELINE_DATE = "20260919"          # tsh_* 冻结基线日;免费增量从此日起
 URL = "http://www.cninfo.com.cn/new/fulltextSearch/full"
 

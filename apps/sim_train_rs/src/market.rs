@@ -4,8 +4,8 @@
 //! mirror\minute_v2.duckdb 镜像退役；只读语义由 ATTACH ... (READ_ONLY) 保证。
 use duckdb::Connection;
 
-const DUCKLAKE_ATTACH: &str = "ducklake:sqlite:F:/A-data/ducklake/catalog.db";
-const DUCKLAKE_DATA: &str = "F:/A-data/ducklake/data";
+const DUCKLAKE_ATTACH: &str = "ducklake:sqlite:E:/A-data/ducklake/catalog.db";
+const DUCKLAKE_DATA: &str = "E:/A-data/ducklake/data";
 
 /// 对齐 _iso()/datetime.isoformat()：datetime 用 T 分隔（DATE 无差别）
 pub fn py_iso_time(v: &str) -> String {

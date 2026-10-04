@@ -18,7 +18,7 @@ from _pool_lib import membership_matrix, ew_index, stats
 #    已随 DuckLake 迁移删除 —— 本脚本改挂**在役 lake**：lake_attach(use=True) 后
 #    无前缀表名照旧可用，其余代码零改动。
 import sys as _sys
-_sys.path.insert(0, r"F:\A-data\scripts\v2")
+_sys.path.insert(0, r"E:\A-data\scripts\v2")
 from lakedb import lake_attach as _lake_attach, notify_backup
 
 
@@ -28,10 +28,10 @@ def _lake(key: str, ro: bool = True):
     _lake_attach(con, key, ro=ro, use=True)
     return con
 
-V1_CSV = r"F:\A-data\工作区\连续两期预增池_20260926\成员区间_连续两期双增_全史.csv"
-V2_CSV = r"F:\A-data\工作区\预增池v2两段式_20260926\成员区间_v2两段式_全史.csv"
-SRC_MB = r"F:\A-data\工作区\预增池画像与规则优化_20260926\mainboard.parquet"
-OUT = r"F:\A-data\工作区\预增池v2两段式_20260926"
+V1_CSV = r"E:\A-data\工作区\连续两期预增池_20260926\成员区间_连续两期双增_全史.csv"
+V2_CSV = r"E:\A-data\工作区\预增池v2两段式_20260926\成员区间_v2两段式_全史.csv"
+SRC_MB = r"E:\A-data\工作区\预增池画像与规则优化_20260926\mainboard.parquet"
+OUT = r"E:\A-data\工作区\预增池v2两段式_20260926"
 WIN_START, WIN_END = pd.Timestamp("2016-09-26"), pd.Timestamp("2026-09-24")
 BENCH = {"000001.SH": "上证指数", "000300.SH": "沪深300", "000905.SH": "中证500", "000852.SH": "中证1000"}
 plt.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei"]
@@ -108,7 +108,7 @@ yearly.to_csv(f"{OUT}\\十年对拍分年.csv", encoding="utf-8-sig")
 # 改用构造时保留的窗口清单口径：从 v2 CSV 与 v1 CSV 的区间差近似——这里用精确窗口需重算，改从 01 脚本逻辑
 # 独立重建窗口清单（与 01 相同管线，简单重跑一次代价低）
 import sys
-sys.path.insert(0, r"F:\A-data\工作区\预增池v2两段式_20260926")
+sys.path.insert(0, r"E:\A-data\工作区\预增池v2两段式_20260926")
 
 # 假阳代价：逐窗口收益（含被截断的），从 01 脚本的窗口数据重取
 w_ = pd.read_csv(f"{OUT}\\前置窗口明细.csv", parse_dates=["vf", "vt"]) if False else None

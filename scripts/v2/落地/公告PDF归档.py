@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 r"""
-⑬ 落地_公告PDF归档(巨潮静态服务器 → F:\A-data\ann_pdf\)
+⑬ 落地_公告PDF归档(巨潮静态服务器 → E:\A-data\ann_pdf\)
 ====================================================
 深度解析攻坚项目(审计意见/主营构成/预告数值区间)的源料层。
 从 ann_* 表读取公告 PDF 路径,归档原文 + 索引表 ann_pdf_files。
@@ -36,14 +36,14 @@ from pathlib import Path
 
 import requests
 
-sys.path.insert(0, r"F:\A-data\scripts\v2")
+sys.path.insert(0, r"E:\A-data\scripts\v2")
 from lakedb import LAKES, lake_attach, notify_backup                    # noqa: E402
 
 # 2026-09-29 DuckLake 化：财务库 = ducklake_fin（catalog.db + parquet 数据）；
 # 旧 financial.duckdb 保留作回滚（ADATA_DB_MODE=legacy 可一键切回）
 FIN_DIR = LAKES["fin"].catalog.parent
 FDB = LAKES["fin"].legacy
-PDF_DIR = Path(r"F:\A-data\ann_pdf")
+PDF_DIR = Path(r"E:\A-data\ann_pdf")
 BASE = "http://static.cninfo.com.cn/"
 S = requests.Session()
 S.headers.update({"User-Agent": "Mozilla/5.0", "Referer": "http://www.cninfo.com.cn/"})

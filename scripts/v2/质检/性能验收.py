@@ -4,7 +4,7 @@
 验收:行数对账 / import_log 完整性 / 复权值抽查
 矩阵:6 类查询 × 2 层,各跑 2 轮(第一轮冷、第二轮热),报告命中行数
 
-用法: F:/A-data/.venv/Scripts/python.exe -u 性能验收.py
+用法: E:/A-data/.venv/Scripts/python.exe -u 性能验收.py
 (2026-09-21 去硬编码:抽验日/查询窗口/年窗口改为按事实层最新日动态推导)
 """
 # ── stdout/stderr 编码兜底（2026-09-30 CLI 审计 P0-1）─────────────────────────
@@ -33,15 +33,15 @@ from pathlib import Path
 import duckdb
 
 import sys as _sys_lake
-_sys_lake.path.insert(0, r"F:\A-data\scripts\v2")
+_sys_lake.path.insert(0, r"E:\A-data\scripts\v2")
 from lakedb import lake_attach                       # noqa: E402
 
 LAKE_DESC = "ducklake(catalog+data, 2026-09-28 起)"
-RAW_ALL = "F:/A-data/parquet_v2/1min/**/*.parquet"
-V2 = Path(r"F:\A-data\parquet_v2\1min")
-FAC_DIR = Path(r"F:\A-data\parquet_v2\adj_factor")
+RAW_ALL = "E:/A-data/parquet_v2/1min/**/*.parquet"
+V2 = Path(r"E:\A-data\parquet_v2\1min")
+FAC_DIR = Path(r"E:\A-data\parquet_v2\adj_factor")
 CODE = "000014.SZ"          # 长历史标的(103 万根)
-OUT = Path(r"F:\A-data\_state\质检")
+OUT = Path(r"E:\A-data\_state\质检")
 
 
 def latest_files():
@@ -100,7 +100,7 @@ w("=" * 78)
 # ============ 〇、库内容(到底存了什么) ============
 w("\n【〇、业务库内容】")
 c = conn(attach_biz=True)
-_lake_root = Path(r"F:\A-data\ducklake")
+_lake_root = Path(r"E:\A-data\ducklake")
 _lake_gb = sum(p.stat().st_size for p in _lake_root.rglob("*") if p.is_file()) / 1024**3
 w(f"  库: {LAKE_DESC}  {_lake_gb:.2f} GB")
 objs = c.execute("""
@@ -139,7 +139,7 @@ def diff_check():
     nofac = c.execute(f"""
         WITH fac AS (SELECT DISTINCT ts_code,
                             CAST(strptime(trade_date,'%Y%m%d') AS DATE) AS d
-                       FROM read_parquet('F:/A-data/parquet_v2/adj_factor/*.parquet'))
+                       FROM read_parquet('E:/A-data/parquet_v2/adj_factor/*.parquet'))
         SELECT COUNT(*) FROM read_parquet('{RAW_ALL}') m
           LEFT JOIN fac f ON m.ts_code=f.ts_code AND CAST(m.trade_time AS DATE)=f.d
          WHERE m.open IS NOT NULL AND m.close IS NOT NULL AND f.d IS NULL""").fetchone()[0]

@@ -2,7 +2,7 @@
 """serve 双实现 HTTP 互验黄金生成器（S2）：用 Python serve 采集固定请求集 -> expect/web_http.json。
 Rust 侧 tests/web_contract.rs 回放同一请求集、按同一规则归一后逐条比对。
 归一：字符串内 ISO 时间 -> ""；时间类字段 -> ""；waited_s -> 0.0；JSON 体按键序整体归一；非 JSON 体原样存文本。
-用法：F:/A-data/.venv/Scripts/python.exe tests/gen_web_cases.py
+用法：E:/A-data/.venv/Scripts/python.exe tests/gen_web_cases.py
 """
 import json
 import os
@@ -16,11 +16,11 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-FX = Path("F:/A-data/apps/sim_train_rs/tests/fixtures")
+FX = Path("E:/A-data/apps/sim_train_rs/tests/fixtures")
 SEED = FX / "seed"
 WORK = FX / "work"
 EXPECT = FX / "expect"
-APPS = Path("F:/A-data/apps")
+APPS = Path("E:/A-data/apps")
 PY = sys.executable
 TOKEN = "0123456789abcdef0123456789abcdef"
 TS_RE = re.compile("r\"\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\"")

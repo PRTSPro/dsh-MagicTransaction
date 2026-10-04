@@ -1,6 +1,6 @@
 """v2 质检汇总:顺序执行 T1~T10,汇总 PASS/WARN/FAIL/SKIP
 用法:
-    F:/A-data/.venv/Scripts/python.exe run_all.py [--only T5,T6] [--no-archive]
+    E:/A-data/.venv/Scripts/python.exe run_all.py [--only T5,T6] [--no-archive]
     --only 按模块号逗号分隔跑子集(门禁用:日更各步后只跑对应 T 检查,FAIL 退出码 1 阻断)
     --no-archive 不归档 _state\质检(高频门禁避免刷屏)
 结果打印 + 归档到 _state\质检\run_all_<时间戳>.txt

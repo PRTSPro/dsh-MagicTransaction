@@ -15,7 +15,7 @@ import pandas as pd
 #    已随 DuckLake 迁移删除 —— 本脚本改挂**在役 lake**：lake_attach(use=True) 后
 #    无前缀表名照旧可用，其余代码零改动。
 import sys as _sys
-_sys.path.insert(0, r"F:\A-data\scripts\v2")
+_sys.path.insert(0, r"E:\A-data\scripts\v2")
 from lakedb import lake_attach as _lake_attach
 
 
@@ -29,7 +29,7 @@ def _lake(key: str, ro: bool = True):
 FIN_DB = "fin"
 BIZ_DB = "biz"
 POOL_DB = "pools"
-OUT = r"F:\A-data\工作区\预增池画像与规则优化_20260926"
+OUT = r"E:\A-data\工作区\预增池画像与规则优化_20260926"
 
 WIN_START = pd.Timestamp("2023-09-26")
 WIN_END = pd.Timestamp("2026-09-24")

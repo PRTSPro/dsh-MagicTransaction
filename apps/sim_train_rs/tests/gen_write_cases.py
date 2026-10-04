@@ -2,7 +2,7 @@
 """写命令黄金生成器 v3：每 case 双模式 —— JSON（--json，隔离 work）+ human（人读文本，
 隔离 work/<case>_h）；另生成只读命令的人读黄金（expect/<cmd>.human）。
 时间戳归一：文本中 ISO 时间 -> <TS>（双侧同抹，结算时间/动态 ts 不参与逐字节）。
-用法：F:/A-data/.venv/Scripts/python.exe tests/gen_write_cases.py [case...]
+用法：E:/A-data/.venv/Scripts/python.exe tests/gen_write_cases.py [case...]
 """
 import json
 import os
@@ -12,11 +12,11 @@ import subprocess
 import sys
 from pathlib import Path
 
-FX = Path("F:/A-data/apps/sim_train_rs/tests/fixtures")
+FX = Path("E:/A-data/apps/sim_train_rs/tests/fixtures")
 SEED = FX / "seed"
 CASES = FX / "cases"
 WORK = FX / "work"
-APPS = Path("F:/A-data/apps")
+APPS = Path("E:/A-data/apps")
 PY = sys.executable
 
 TIME_KEYS = {"updated_at", "created_at", "finished_at", "ts"}

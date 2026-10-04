@@ -36,9 +36,9 @@
 
 ```
 :: 1) 侧表重建（经 lakedb 挂载池 lake 后写；确认无其它写方在跑）
-python -c "import sys; sys.path.insert(0,r'F:\A-data\scripts\v2'); import duckdb,pandas as pd; \
+python -c "import sys; sys.path.insert(0,r'E:\A-data\scripts\v2'); import duckdb,pandas as pd; \
   from lakedb import lake_attach; c=duckdb.connect(); lake_attach(c,'pools',ro=False,use=True); \
-  df=pd.read_csv(r'F:\A-data\元数据\预增池_两段式v2_20260926\池备份\侧表_np_growth2v2_intervals.csv',parse_dates=['valid_from','valid_to']); \
+  df=pd.read_csv(r'E:\A-data\元数据\预增池_两段式v2_20260926\池备份\侧表_np_growth2v2_intervals.csv',parse_dates=['valid_from','valid_to']); \
   c.register('df',df); c.execute('CREATE OR REPLACE TABLE np_growth2v2_intervals AS SELECT * FROM df'); c.close()"
 :: 2) 登记规则池
 strategy.exe pool create np_growth2v2_mainboard --sql-file 元数据\预增池_两段式v2_20260926\rule.sql --desc "v2两段式:预告前置(下限法)+正式确认,主板;侧表np_growth2v2_intervals(floor 2022-01);十年+227%夏普0.60"

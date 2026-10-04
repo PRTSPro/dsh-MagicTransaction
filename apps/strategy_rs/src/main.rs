@@ -102,7 +102,7 @@ strategy —— A-data 策略层（阶段 3：撮合引擎）
   --fill-mode     成交时点：next_open（默认，次根开盘）| next_close（次根收盘，择时双基准的
                   「收盘买」端）| close（当根收盘，**对齐 sim_train**）
   --max-positions 持仓槽位上限（机制：0=不限；数字由策略给 —— 加仓不占新槽）
-  --xdxr          除权除息事件表（目录或单个 .parquet；默认 F:\\A-data\\parquet_v2\\xdxr）：
+  --xdxr          除权除息事件表（目录或单个 .parquet；默认 E:\\A-data\\parquet_v2\\xdxr）：
                   除权日开盘前调整持仓（分红入现金 / 配股（现金不足放弃）/ 送转翻股数摊薄成本），
                   当日涨跌停基准用除权参考价 —— 不开则除权日持仓会凭空跳空
   --no-xdxr       关闭除权除息会计层（等价于事件表不存在：旧行为逐位一致）

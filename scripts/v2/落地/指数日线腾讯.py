@@ -46,7 +46,7 @@ for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]:
     os.environ.pop(k, None)
 
 from pathlib import Path
-ROOT = Path(r"F:\A-data")
+ROOT = Path(r"E:\A-data")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))     # scripts\v2
 from lakedb import LAKES, lake_attach, notify_backup                              # noqa: E402
 
@@ -64,7 +64,7 @@ def connect_db(read_only: bool = False, create: bool = False):
     con = duckdb.connect()
     con.execute("SET threads=4")
     con.execute("SET memory_limit='4GB'")
-    con.execute("SET temp_directory='F:/A-data/_tmp/duck_spill'")
+    con.execute("SET temp_directory='E:/A-data/_tmp/duck_spill'")
     lake_attach(con, "idx", ro=read_only, create=create)
     return con
 GW = "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/fqkline/get"

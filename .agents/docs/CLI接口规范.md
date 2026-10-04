@@ -52,7 +52,7 @@
 | `md_tools backup verify` | stamp、complete、ok、files、bytes、expected_files/bytes、duckdb[{file,ok,tables,database_size}]、parquet_sample[{file,ok,rows}]、deep[]、issues[];⚠ **核验不过 → 退出码 1**(issues 非空) |
 | `md_tools backup restore` | **2026-09-30 新增（审计 P1-5）**：stamp、tier、to、in_place、dry_run、files、bytes_total、to_copy、bytes_to_copy、identical、extra_in_target/extra_sample、copied、bytes_copied、seconds、rewritten_catalogs[{catalog,from,to}]、verify{ok,expected_files,present,missing,mismatched,…}；⚠ **只增不删**；覆盖在役仓库须 `--yes`；异路径配 `--rewrite-catalog`；`--verify` 不过 → 退出码 1 |
 | `md_tools lake-maintain` | **2026-09-29 新增**：key(单库或 all)、keep_snapshots、dry_run、lakes[{key,snapshots_before/after,expired,pending_before,deleted_files,deleted_sample}]、total_deleted_files；⚠ 日更收尾步（过期旧快照 + 清理无引用数据文件）|
-| `md_tools mirror` | mode(verify)、dst(镜像目录,默认 `F:\A-data\mirror\`)、src(主库 `indicators.duckdb`)、files、bytes、elapsed_ms、ok；⚠ **已退役（2026-09-29）**：不再作为日更步骤，指标消费改直连 `ducklake_ind`（MVCC）；子命令本体暂留，`mirror\` 目录已排除出所有备份档 |
+| `md_tools mirror` | mode(verify)、dst(镜像目录,默认 `E:\A-data\mirror\`)、src(主库 `indicators.duckdb`)、files、bytes、elapsed_ms、ok；⚠ **已退役（2026-09-29）**：不再作为日更步骤，指标消费改直连 `ducklake_ind`（MVCC）；子命令本体暂留，`mirror\` 目录已排除出所有备份档 |
 | 落地/质检 Python 脚本 | 各自统计(landed_days/rows/failed_codes、planned_days、produced、fail_total、matched 等),结构见各脚本 emit 调用处 |
 | **质检层 T1~T10 / 财务质检 / 性能验收** | **2026-09-30 新增(审计 P1-6)**:`--json` → `{verdict, notes}`(T*)、`{date, checks, failed}`(财务质检)、`{date, accept{...}, matrix[...], out}`(性能验收);⚠ **FAIL/ERROR → 退出码 1**(此前独立跑恒 rc=0,不能当门禁);`run_all` 仍走 import 调用(契约不变) |
 | **元数据/同步元数据表** | **2026-09-30 新增**:`--table stock_universe\|factor_gap\|all`(缺省 all=原行为)、`--json` → `{tables, elapsed_s}` |
@@ -79,10 +79,10 @@
 - **只加不改**：存量参数名永不改名（如 复权因子落地.py 的 `--日期`，传 `--date`
   会误触全量——已知陷阱）；人读输出格式不变，JSON 只追加在末尾
 - **`md_tools mirror` 已退役（2026-09-29）**：原日更第 ⑨b 步「`mirror --verify` 刷新
-  `F:\A-data\mirror\indicators.duckdb`」取消——五库 lake 化后指标消费直连 `ducklake_ind`
+  `E:\A-data\mirror\indicators.duckdb`」取消——五库 lake 化后指标消费直连 `ducklake_ind`
   （lake MVCC，读者不再被写窗口挡住），子命令本体暂留但不再调用；
   新增子命令 `lake-maintain` 接管日更收尾（DuckLake 生命周期维护）
-- **md_tools build-ind 的 `--out` 语义变更（2026-09-29）**：传 **lake 目录**（默认 `F:/A-data/ducklake_ind`），
+- **md_tools build-ind 的 `--out` 语义变更（2026-09-29）**：传 **lake 目录**（默认 `E:/A-data/ducklake_ind`），
   传 `.duckdb` 报 `bad_args: --out 现为 DuckLake 目录…`
 - 新增 md_tools 子命令照 build-biz 模式:手写 argv 解析 + take_val 缺值报 bad_args +
   未知参数 fail fast(不静默忽略)+ 成功收尾构造 data + `--json` 分支
