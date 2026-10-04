@@ -482,6 +482,7 @@ review #56 的数，原写"16 个脚本"曾把 `lakedb.py` 里的**定义**也�
 - **F 盘 exFAT**：write/edit 工具原子写 2026-09-22 曾必失败（EISDIR link）→ 2026-09-26 曾复测不复现，
   **但 2026-09-29 又复现一次**：`write` **新建**文件仍报 `EISDIR ... link`，`edit` 改**已存在**文件正常 →
   **新建文件先落一个占位（pwsh `Set-Content`）再用 write/edit 填**；若仍失败改用 Python/pwsh 写文件
+  **2026-10-05 实测补充**：E 盘是 **NTFS**，write 工具新建文件**正常**（同一操作在 F 上仍报 EISDIR link）⇒ 这条**只对 F(exFAT) 成立**；切到 E 之后不必再走「先落占位」那一步，write/edit 可正常用。
   （bash heredoc 大段写盘仍有截断风险，见 已知陷阱.md）。查询 duckdb 一律只读（硬约束 1）
 - **读写互斥现状**：**6 个在役 lake（biz/fin/idx/pools/ind/crypto）**MVCC 并发，读者不再挡写方
   （`bt` 注册项暂留、目录 2026-09-29 已删，挂载即失败）；
