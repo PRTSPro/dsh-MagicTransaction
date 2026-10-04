@@ -223,8 +223,10 @@ def main() -> int:
         if wrong:
             print("      ⚠️ 拿这些做恢复 = 空操作，而 verify 会全绿（切换脚本 2b 已断言拦住）")
 
-    ok = (not actionable) and (not bad) and (not wrong)
-    print("\n结论：%s" % ("干净（差异全部可解释）" if ok else
+    # C 项（E 源快照）**降级为提示**：它是已知且已被切换脚本 2b 断言兜住的现象，
+    # 让它参与 ok 会让本脚本**永久红** —— 长期误报会训练人忽略告警（项目既有原则）。
+    ok = (not actionable) and (not bad)
+    print("\n结论：%s" % ("干净（差异全部可解释；快照提示见 C）" if ok else
                         "有需处置项：尺寸 %d / 损坏 %d / 快照 %d" % (len(actionable), len(bad), len(wrong))))
     if a.json:
         print(json.dumps({"schema": 1, "ok": ok, "command": "跨盘一致性",
