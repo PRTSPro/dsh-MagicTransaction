@@ -32,6 +32,12 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+# ---------------------------------------------------------------- 契约冻结（2026-10-04）
+# 挂载层是「契约三样」之一（Q3/Q11）—— 它必须在库形态 / 路径 / 语言变动中保持稳定。
+# 改本常量 = 宣告契约变更：须同步 ① scripts\v2\质检\契约兼容性.py::EXPECT_VERSION
+# ② .agents\docs\契约冻结清单.md —— 三处同改，git diff 会把这次\「故意的破坏」标出来。
+CONTRACT_VERSION = "1.0"
+
 ROOT = Path(r"E:\A-data")
 
 
