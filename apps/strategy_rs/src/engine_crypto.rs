@@ -68,6 +68,12 @@ pub struct CryptoCfg {
     pub taker_rate: f64,
     pub maker_rate: f64,
     pub slippage: f64,
+    /// **平仓成交方式**（`maker` 缺省 = 参考实现；`maker_no_slip` 挂单成交；`taker` 市价平仓）
+    pub exit_fill: rules::ExitFill,
+    /// 强平手续费率（占名义额）；缺省 0 = 参考实现。实盘 = Insurance/Liquidation Clearance Fee
+    pub liq_fee_rate: f64,
+    /// 强平是否没收残余保证金（实盘逐仓语义：进强平即 Bankrupt Position，残余不退）
+    pub liq_forfeit_margin: bool,
     /// 固定资金费率（per-8h 小数）—— **仅在未给 `funding` 时生效**
     pub funding_rate: f64,
     /// 真实资金费表路径（parquet 文件或目录）；给了就用真实费率与真实结算时刻
@@ -90,6 +96,9 @@ impl Default for CryptoCfg {
             taker_rate: rules::TAKER_RATE,
             maker_rate: rules::MAKER_RATE,
             slippage: rules::SLIPPAGE,
+            exit_fill: rules::ExitFill::Maker,
+            liq_fee_rate: rules::LIQUIDATION_FEE_RATE,
+            liq_forfeit_margin: false,
             funding_rate: 0.0001,
             funding: None,
             funding_enabled: true,
@@ -543,6 +552,11 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
     pf.maker_rate = cfg.maker_rate;
     pf.slippage = cfg.slippage;
     pf.leverage = cfg.leverage;
+    // 实盘保真三件套（2026-10-04）：平仓成交方式 / 强平清算费率 / 是否没收残余保证金。
+    // ⚠️ 缺省值与参考实现逐位一致 ⇒ 不传新旗标时本引擎行为**零变化**（回归门保证）。
+    pf.exit_fill = cfg.exit_fill;
+    pf.liquidation_fee_rate = cfg.liq_fee_rate;
+    pf.liq_forfeit_margin = cfg.liq_forfeit_margin;
 
     let mut trades: Vec<CryptoTrade> = Vec::new();
     let mut rejects: Vec<CryptoReject> = Vec::new();
@@ -1073,6 +1087,19 @@ fn execute(
     // --- 同向或空仓 → 开/加 ---
     let direction: i32 = if want_long { 1 } else { -1 };
     let lev = cfg.leverage;
+    // 🔴 **杠杆上下界 fail-closed**（2026-10-04 实盘保真轮）：原先只校验"正的有限数"
+    // （main.rs），实测 `--leverage 0.5` 与 `--leverage 1000` 都 rc=0 照跑 ——
+    // 而实盘下不出这两种单（Binance USDT-M 天花板 125x，且逐标的更低）。
+    // 静默接受非法杠杆 = 回测数字来自一个下不出去的配置。
+    if !(lev.is_finite() && lev >= 1.0) {
+        return Err(format!("杠杆非法：{lev}（实盘最低 1x，<1 无意义）"));
+    }
+    if lev > rules::MAX_LEVERAGE {
+        return Err(format!(
+            "杠杆超上限：{lev}x > 交易所天花板 {}x（逐标的真实上限更低，见 leverageBracket）",
+            rules::MAX_LEVERAGE
+        ));
+    }
     // 尺寸：frac = 现金比例（作为保证金）；qty = 直接数量；缺省 = size_fraction
     let (margin_budget, explicit_qty) = match (d.frac, d.qty) {
         (Some(f), _) => {
@@ -1102,9 +1129,18 @@ fn execute(
         let tr = pf.open(code, direction, price, n, &bar.time, Some(lev))?;
         return Ok(trade_from_value(&tr, &bar.date, &bar.time, &d.time));
     }
-    // 保证金 → 数量：size = margin × leverage / price
-    let size = if price > 0.0 {
-        margin_budget * lev / price
+    // 保证金 → 数量：size = margin × leverage / **成交价**
+    //
+    // 🔴 **必须用"滑点后"的成交价**（2026-10-04 实盘保真轮修的真 bug）：账本 `open()`
+    // 内部按 `apply_slippage` 算 `eff` 并以 `size × eff / leverage` 收保证金，而这里
+    // 原先用**未滑点**的 `price` 反解 size ⇒ 两者不同源：
+    //   · 多头开仓滑点抬价 ⇒ 实收保证金 > 预算 ⇒ `frac=1.0` 时**被拒**；
+    //   · 空头开仓滑点压价 ⇒ 实收保证金 < 预算 ⇒ `frac=1.0` 时**成交**。
+    // 实测（Lane 1）：同一 `frac=1.0` 多单被拒、空单成交 —— 一个"满仓"参数在
+    // 两个方向上表现不同，且没有任何提示。用成交价反解后两向对称、保证金恰等于预算。
+    let fill_ref = rules::apply_slippage(price, direction, cfg.slippage);
+    let size = if fill_ref > 0.0 {
+        margin_budget * lev / fill_ref
     } else {
         0.0
     };
@@ -1193,6 +1229,9 @@ mod tests {
             taker_rate: 0.0005,
             maker_rate: 0.0002,
             slippage: 0.0,
+            exit_fill: rules::ExitFill::Maker,
+            liq_fee_rate: 0.0,
+            liq_forfeit_margin: false,
             funding_rate: 0.0, // 默认关掉资金费，让价格/费用口径单独可验
             funding: None,
             funding_enabled: false,
@@ -1201,7 +1240,47 @@ mod tests {
         }
     }
 
-    /// 同 [ixture]，但决策带 **qty 列**（测显式数量路径；CE-05 用）。
+    /// 同 fixture，但决策带 **frac 列**（测"保证金预算 ↔ 数量"的同源口径；2026-10-04 用）。
+    fn fixture_frac(bars_rows: &[&str], dec_rows: &[&str]) -> (String, String) {
+        let dir = std::env::temp_dir().join(format!(
+            "adata_crypto_f_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bars = dir.join("bars.parquet");
+        let dec = dir.join("decisions.parquet");
+        let con = Connection::open_in_memory().unwrap();
+        con.execute(
+            &format!(
+                "COPY (SELECT * FROM (VALUES {}) AS v(ts_code, time, open, high, low, close, vol, amount)) \
+                 TO '{}' (FORMAT PARQUET)",
+                rows(bars_rows),
+                bars.to_string_lossy().replace('\'', "''")
+            ),
+            [],
+        )
+        .unwrap();
+        con.execute(
+            &format!(
+                "COPY (SELECT * FROM (VALUES {}) AS v(ts_code, time, action, frac)) \
+                 TO '{}' (FORMAT PARQUET)",
+                rows(dec_rows),
+                dec.to_string_lossy().replace('\'', "''")
+            ),
+            [],
+        )
+        .unwrap();
+        (
+            bars.to_string_lossy().to_string(),
+            dec.to_string_lossy().to_string(),
+        )
+    }
+
+    /// 同 fixture，但决策带 **qty 列**（测显式数量路径；CE-05 用）。
     fn fixture_qty(bars_rows: &[&str], dec_rows: &[&str]) -> (String, String) {
         let dir = std::env::temp_dir().join(format!(
             "adata_crypto_q_{}_{}",
@@ -1741,6 +1820,63 @@ mod tests {
             "size={}",
             s.trades[0].size
         );
+    }
+
+    /// 实盘保真：`frac` 的保证金在两个方向上必须**同源同额**
+    /// （回归 2026-10-04 修的"size 用未滑点价、保证金用滑点价"⇒ frac=1.0 多单被拒/空单成交）。
+    #[test]
+    fn margin_budget_is_symmetric_across_directions() {
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,101.0,99.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',100.0,101.0,99.0,100.0,0,0",
+        ];
+        for (action, label) in [("buy", "多"), ("sell", "空")] {
+            let dec = [format!("'BTCUSDT','2026-10-01 00:00:00','{action}',0.5")];
+            let dec_refs: Vec<&str> = dec.iter().map(String::as_str).collect();
+            let (b, d) = fixture_frac(&bars, &dec_refs);
+            let store = Store::open_ex(&b, &d, None).expect("open");
+            let mut c = cfg();
+            c.slippage = 0.001; // 放大滑点：不同源时两向差异立刻显形
+            c.taker_rate = 0.0; // 关费用，让"保证金恰等于预算"这条等式干净可验
+            c.maker_rate = 0.0;
+            let s = run(&store, &c).expect("run");
+            assert!(s.rejects.is_empty(), "{label}向不该被拒：{:?}", s.rejects);
+            assert_eq!(s.trades.len(), 1, "{label}向应有 1 笔成交");
+            let t = &s.trades[0];
+            let margin = t.size * t.price / c.leverage;
+            // 容差 0.01 USDT：`round_size` 把数量截到 6 位小数（≈1e-6 相对误差），
+            // 在 5 万保证金上是 5e-5 量级 —— 断言的是**同源**，不是"零舍入"。
+            assert!(
+                (margin - 50_000.0).abs() < 0.01,
+                "{label}向保证金应恰为预算 50000（同源口径），实际 {margin}（size={} price={}）",
+                t.size,
+                t.price
+            );
+        }
+    }
+
+    /// 实盘保真：杠杆必须落在 `[1, MAX_LEVERAGE]`，越界 fail-closed（原先 0.5 / 1000 都照跑）。
+    #[test]
+    fn leverage_out_of_range_is_rejected() {
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,101.0,99.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',100.0,101.0,99.0,100.0,0,0",
+        ];
+        let dec = ["'BTCUSDT','2026-10-01 00:00:00','buy'"];
+        let (b, d) = fixture(&bars, &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        for bad in [0.5_f64, 1000.0] {
+            let mut c = cfg();
+            c.leverage = bad;
+            let s = run(&store, &c).expect("run");
+            assert_eq!(s.trades.len(), 0, "{bad}x 不该成交");
+            assert_eq!(s.rejects.len(), 1, "{bad}x 应进 rejects");
+            assert!(
+                s.rejects[0].reason.contains("杠杆"),
+                "拒单理由应点名杠杆：{}",
+                s.rejects[0].reason
+            );
+        }
     }
 
     #[test]

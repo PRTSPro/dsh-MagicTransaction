@@ -185,6 +185,17 @@ struct BacktestArgs {
     taker_rate: Option<f64>,
     maker_rate: Option<f64>,
     slippage: Option<f64>,
+    /// 加密：**平仓成交方式**（2026-10-04 实盘保真轮；`None` = 参考实现缺省 `maker`）。
+    ///
+    /// 三种口径的成本结构差一个量级（实测 5m 双向 1337 笔：平仓全按 taker ⇒ 总收益 −3.02pp）：
+    /// `maker`（挂单费率 + 仍计滑点，参考实现语义）/ `maker_no_slip`（挂单成交，不计滑点）/
+    /// `taker`（市价平仓：吃单费率 + 滑点）。
+    exit_fill: Option<sim_core::crypto::ExitFill>,
+    /// 加密：强平清算费率（占名义额）。实盘 = Insurance/Liquidation Clearance Fee，
+    /// 量级 ≥ 该标的首档维持保证金率（官方首档中位 2.00%）。缺省 0 = 参考实现。
+    liq_fee_rate: Option<f64>,
+    /// 加密：强平**没收全部残余保证金**（实盘逐仓语义：进强平即 Bankrupt Position）
+    liq_forfeit_margin: bool,
     /// 加密：关闭强平检查（对拍用 —— 无约束场景不该被强平打断）
     no_liquidation: bool,
     // ---- 「用户**显式**给过该旗标」标记（2026-10-02 审查 rust-strategy-02）----
@@ -279,6 +290,9 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
         taker_rate: None,
         maker_rate: None,
         slippage: None,
+        exit_fill: None,
+        liq_fee_rate: None,
+        liq_forfeit_margin: false,
         no_liquidation: false,
         // 显式标记一律从 false 起 —— 只有解析到该旗标才置位（见结构体上的说明）
         leverage_explicit: false,
@@ -451,6 +465,24 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
                 a.slippage = Some(r);
             }
             "--no-liquidation" => a.no_liquidation = true,
+            // 实盘保真三件套（2026-10-04）：平仓成交方式 / 强平清算费 / 是否没收残余保证金
+            "--exit-fill" => {
+                let v = take(&mut i, "--exit-fill")?;
+                a.exit_fill = Some(sim_core::crypto::ExitFill::parse(&v)?);
+            }
+            "--liq-fee-rate" => {
+                let v = take(&mut i, "--liq-fee-rate")?;
+                let r: f64 = v
+                    .parse()
+                    .map_err(|_| format!("bad_args: --liq-fee-rate 须为数值，得到 {v:?}"))?;
+                if !(r.is_finite() && r >= 0.0) {
+                    return Err(format!(
+                        "bad_args: --liq-fee-rate 须为非负的有限数（占名义额），得到 {r}"
+                    ));
+                }
+                a.liq_fee_rate = Some(r);
+            }
+            "--liq-forfeit-margin" => a.liq_forfeit_margin = true,
             "--json" => a.json = true,
             other if other.starts_with('-') => {
                 return Err(format!("bad_args: 未知参数 {other}"));
@@ -516,6 +548,9 @@ fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
         (a.taker_rate.is_some(), "--taker-rate"),
         (a.maker_rate.is_some(), "--maker-rate"),
         (a.slippage.is_some(), "--slippage"),
+        (a.exit_fill.is_some(), "--exit-fill"),
+        (a.liq_fee_rate.is_some(), "--liq-fee-rate"),
+        (a.liq_forfeit_margin, "--liq-forfeit-margin"),
         (a.no_liquidation, "--no-liquidation"),
     ]
     .iter()
@@ -690,6 +725,11 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
         taker_rate: a.taker_rate.unwrap_or(sim_core::crypto::TAKER_RATE),
         maker_rate: a.maker_rate.unwrap_or(sim_core::crypto::MAKER_RATE),
         slippage: a.slippage.unwrap_or(sim_core::crypto::SLIPPAGE),
+        exit_fill: a.exit_fill.unwrap_or(sim_core::crypto::ExitFill::Maker),
+        liq_fee_rate: a
+            .liq_fee_rate
+            .unwrap_or(sim_core::crypto::LIQUIDATION_FEE_RATE),
+        liq_forfeit_margin: a.liq_forfeit_margin,
         funding_rate: a.funding_rate,
         funding: if a.funding.is_empty() {
             None
@@ -831,6 +871,28 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             // 已跳过非正分母的收益点，不再反号），这个标记让消费侧显式识别，
             // 而不是把垃圾数当有效值读。
             "bankrupt": sim_core::perf::ever_nonpositive(&eq_vals),
+            // 🔴 **本次实际生效的成本模型**（2026-10-04 实盘保真轮）：
+            // 回测数字对成本假设极度敏感（5m 高频实测：平仓由 maker 改 taker ⇒ 总收益 −3.02pp；
+            // 滑点 5bp 关掉 ⇒ −21.73% → −10.75%）。把"用的什么假设"钉进产物，
+            // 消费侧才不必猜、也不会把不同假设的两次 run 直接比。
+            "costs": {
+                "taker_rate": cfg.taker_rate,
+                "maker_rate": cfg.maker_rate,
+                "slippage": cfg.slippage,
+                // 平仓成交方式：maker（挂单+计滑点，参考实现缺省）/ maker_no_slip（挂单成交，不计滑点）/ taker（市价）
+                "exit_fill": cfg.exit_fill.as_str(),
+                "liquidation_enabled": cfg.liquidation_enabled,
+                // 强平清算费率（占名义额）与是否没收残余保证金（实盘逐仓语义）
+                "liq_fee_rate": cfg.liq_fee_rate,
+                "liq_forfeit_margin": cfg.liq_forfeit_margin,
+                // ⚠️ 未建模项（消费侧必须知道，别当成"已建模"）：强平的**部分减仓**（Smart
+                // Liquidation）、全仓/逐仓区分与逐标的官方维持保证金档位、交易所 step/tick/
+                // min_notional 取整、按当根成交额的参与率上限。
+                "unmodeled": [
+                    "liquidation_partial_reduce", "official_maintenance_tiers_per_symbol",
+                    "margin_mode_cross_isolated", "step_tick_min_notional", "participation_cap"
+                ],
+            },
         },
         // 状态三件套回显（与 A 股同形；未开 --emit-state 时为 null）
         "state": match &s.state {

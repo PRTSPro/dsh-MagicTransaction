@@ -86,6 +86,18 @@ pub struct PfCrypto {
     pub leverage: f64,
     /// 强平手续费率
     pub liquidation_fee_rate: f64,
+    /// **平仓成交方式**（费率/滑点口径；见 [`crypto::ExitFill`]）。
+    ///
+    /// 缺省 [`crypto::ExitFill::Maker`] = 参考实现语义（maker 费率 + 仍吃滑点）。
+    /// 实盘要诚实得多：**止损/反手/强平都是吃单**，只有挂单成交才是真 maker，
+    /// 而挂单成交时**不该再吃滑点**。
+    pub exit_fill: crypto::ExitFill,
+    /// 强平是否**没收全部残余保证金**（实盘逐仓语义；缺省 `false` = 参考实现语义）。
+    ///
+    /// 实盘：仓位进入强平后剩余保证金先抵清算费/保险基金，**小仓位可能直接被判
+    /// Bankrupt Position、残余一分不退**（Binance FAQ 明言"有效维持保证金可能低于
+    /// 清算费费率"）。本账本缺省把 `margin + pnl − 费` 还给现金 ⇒ 对强平的损失**低估**。
+    pub liq_forfeit_margin: bool,
     /// 账本轨档位表（`Some` 时用交易所档位，`None` 用 [`crypto::maintenance_rate`] 简化表）
     pub tiers: Option<Vec<MaintenanceTier>>,
     /// 强平事件流水（每次平仓一条）
@@ -112,6 +124,8 @@ impl PfCrypto {
             slippage: crypto::SLIPPAGE,
             leverage: 1.0,
             liquidation_fee_rate: crypto::LIQUIDATION_FEE_RATE,
+            exit_fill: crypto::ExitFill::Maker,
+            liq_forfeit_margin: false,
             tiers: None,
             liquidations: Vec::new(),
         }
@@ -312,9 +326,21 @@ impl PfCrypto {
         }
         let qty = want.min(p.size);
         let ratio = qty / p.size;
-        let eff = crypto::apply_slippage(price, -p.direction, self.slippage);
+        // 平仓价与费率按 **`exit_fill`** 口径（2026-10-04 实盘保真轮）：
+        //   · `Maker`（缺省，= 参考实现）：照吃滑点 + maker 费率
+        //   · `MakerNoSlip`：挂单成交拿到的是自己的价 ⇒ **不吃滑点**，仍 maker 费率
+        //   · `Taker`：市价平仓 ⇒ 吃滑点 + **taker 费率**（`commission_strict` 的语义）
+        let eff = if self.exit_fill.charges_slippage() {
+            crypto::apply_slippage(price, -p.direction, self.slippage)
+        } else {
+            price
+        };
         let gross = qty * eff;
-        let fee = crypto::commission(qty, eff, false, self.taker_rate, self.maker_rate);
+        let fee = if self.exit_fill.is_taker() {
+            crypto::commission_strict(qty, eff, self.taker_rate)
+        } else {
+            crypto::commission(qty, eff, false, self.taker_rate, self.maker_rate)
+        };
         // 实现盈亏（保证金口径）：(出场 − 入场) × 方向 × 量
         let pnl = p.direction as f64 * qty * (eff - p.entry_price);
         let released = p.margin * ratio;
@@ -387,7 +413,15 @@ impl PfCrypto {
         payment
     }
 
-    /// 强制平仓：以 `adverse_price`（不利极值）成交，**判定价 = 成交价**。
+    /// 强制平仓：以 `adverse_price`（不利极值）成交。
+    ///
+    /// **2026-10-04 实盘保真轮**（三项都朝实盘收紧，但**只在**显式打开时报废参考实现语义）：
+    /// 1. **强平一律吃单**：交易所接管仓位是市价了结 ⇒ 用 [`crypto::ExitFill::Taker`]
+    ///    覆盖本次 `close()`，不受 `self.exit_fill` 影响（强平不是"我们的挂单"）。
+    ///    这让强平手续费从 maker 2bp 升到 taker 5bp（200x 实测：fee 19,956→49,891）。
+    /// 2. **清算费** = `notional × liquidation_fee_rate`（缺省 0 = 参考实现；实盘有）。
+    /// 3. **可没收残余保证金**（`liq_forfeit_margin`）：实盘小仓位进强平即 Bankrupt
+    ///    Position、残余不退；缺省 `false` 保留参考实现语义（把 `margin+pnl−费` 还现金）。
     ///
     /// 返回 `None` 表示该标的无持仓（调用方不该走到这里）；否则返回平仓流水。
     pub fn liquidate(
@@ -398,11 +432,29 @@ impl PfCrypto {
     ) -> Option<Result<Value, String>> {
         let p = self.positions.get(code)?.clone();
         let fee = p.size * adverse_price * self.liquidation_fee_rate;
-        match self.close(code, adverse_price, None, time) {
+        // 强平走 taker（临时覆盖，随后还原 —— 绝不让"强平"污染策略自己的平仓口径）
+        let saved_exit_fill = self.exit_fill;
+        self.exit_fill = crypto::ExitFill::Taker;
+        let closed = self.close(code, adverse_price, None, time);
+        self.exit_fill = saved_exit_fill;
+        match closed {
             Ok(tr) => {
                 if fee > 0.0 {
                     self.cash -= fee;
                     self.total_fees += fee;
+                }
+                // 没收残余保证金：`close()` 已把 `released_margin` 还进现金 ⇒ 再扣掉它。
+                // （保证金在开仓时就从现金里扣走了；实盘强平后这笔不退。）
+                let forfeited = if self.liq_forfeit_margin {
+                    tr.get("released_margin")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0)
+                } else {
+                    0.0
+                };
+                if forfeited > 0.0 {
+                    self.cash -= forfeited;
+                    self.total_fees += forfeited;
                 }
                 // 🔴 **流水价记实际成交价**（2026-10-02 交付评估 F-05）：`close()` 会按
                 // `apply_slippage` 再调一次价（默认 0.05%），原先这里记的是**裸极值**
@@ -800,5 +852,123 @@ mod tests {
         assert_eq!(s["positions"]["BTCUSDT"]["direction"], json!(-1));
         assert_eq!(s["positions"]["BTCUSDT"]["size"], json!(0.123457));
         assert_eq!(s["positions"]["BTCUSDT"]["leverage"], json!(5.0));
+    }
+
+    // ---------------- 实盘保真：平仓成交方式 / 强平成本（2026-10-04）----------------
+    //
+    // 用户会拿这套引擎的产出**实盘下单**，故三件事必须逐位可证：
+    //   ① 平仓的费率与滑点随 `exit_fill` 变（三种口径互不相同）
+    //   ② 强平**无视** `exit_fill`，一律吃单（交易所接管仓位是市价了结）
+    //   ③ 清算费与"没收残余保证金"各自独立生效
+
+    /// 开 1×60000 @10x，然后按指定口径平掉。
+    fn round_trip(exit_fill: crypto::ExitFill) -> PfCrypto {
+        let mut pf = PfCrypto::new(100_000.0);
+        pf.slippage = 0.001; // 放大到 10bp，让"有没有吃滑点"一眼可见
+        pf.exit_fill = exit_fill;
+        pf.open("BTCUSDT", 1, 60_000.0, 1.0, "t0", Some(10.0))
+            .unwrap();
+        pf.close("BTCUSDT", 60_000.0, None, "t1").unwrap();
+        pf
+    }
+
+    #[test]
+    fn exit_fill_maker_is_the_reference_semantics() {
+        // maker 费率 0.0002 + **仍吃滑点**（参考实现口径，缺省）
+        let pf = round_trip(crypto::ExitFill::Maker);
+        let trade = &pf.trades[1];
+        assert_eq!(trade["price"], json!(59_940.0), "吃 10bp 滑点");
+        assert!(
+            (trade["fee"].as_f64().unwrap() - 59_940.0 * 0.0002).abs() < 1e-6,
+            "maker 费率：{:?}",
+            trade["fee"]
+        );
+    }
+
+    #[test]
+    fn exit_fill_maker_no_slip_keeps_own_price() {
+        // 挂单成交：拿到自己的价（不吃滑点），费率仍是 maker
+        let pf = round_trip(crypto::ExitFill::MakerNoSlip);
+        let trade = &pf.trades[1];
+        assert_eq!(trade["price"], json!(60_000.0), "挂单成交不该吃滑点");
+        assert!((trade["fee"].as_f64().unwrap() - 60_000.0 * 0.0002).abs() < 1e-6);
+    }
+
+    #[test]
+    fn exit_fill_taker_charges_taker_rate() {
+        // 市价平仓：吃滑点 + taker 费率（两者都更贵）
+        let pf = round_trip(crypto::ExitFill::Taker);
+        let trade = &pf.trades[1];
+        assert_eq!(trade["price"], json!(59_940.0));
+        assert!(
+            (trade["fee"].as_f64().unwrap() - 59_940.0 * 0.0005).abs() < 1e-6,
+            "taker 费率：{:?}",
+            trade["fee"]
+        );
+    }
+
+    #[test]
+    fn liquidation_always_charges_taker_regardless_of_exit_fill() {
+        // 强平不是"我们的挂单"：即便全局口径是 maker_no_slip，强平也必须吃单 + 吃滑点
+        let mut pf = PfCrypto::new(100_000.0);
+        pf.slippage = 0.001;
+        pf.exit_fill = crypto::ExitFill::MakerNoSlip;
+        pf.open("BTCUSDT", 1, 60_000.0, 1.0, "t0", Some(10.0))
+            .unwrap();
+        pf.liquidate("BTCUSDT", 54_000.0, "t1").unwrap().unwrap();
+        let trade = pf.trades.last().unwrap();
+        assert_eq!(trade["liquidation"], json!(true));
+        assert_eq!(trade["price"], json!(53_946.0), "强平再叠 10bp 滑点");
+        assert!(
+            (trade["fee"].as_f64().unwrap() - 53_946.0 * 0.0005).abs() < 1e-6,
+            "强平按 taker：{:?}",
+            trade["fee"]
+        );
+    }
+
+    #[test]
+    fn liquidation_fee_rate_is_charged_on_notional() {
+        let mut pf = PfCrypto::new(100_000.0);
+        pf.slippage = 0.0;
+        pf.liquidation_fee_rate = 0.0125; // 实盘常见量级（官方首档 MMR 中位 2.00%）
+        pf.open("BTCUSDT", 1, 60_000.0, 1.0, "t0", Some(10.0))
+            .unwrap();
+        let cash_before = pf.cash;
+        pf.liquidate("BTCUSDT", 54_000.0, "t1").unwrap().unwrap();
+        let notional = 54_000.0;
+        let liq_fee = notional * 0.0125;
+        let last = pf.liquidations.last().unwrap();
+        assert!((last["liquidation_fee"].as_f64().unwrap() - liq_fee).abs() < 1e-4);
+        // 总损失按**权益**算（现金会把返还的保证金加回来，直接比现金会看不出损失）：
+        // 权益(开仓后) = 现金 + 锁定保证金（此刻未实现盈亏为 0）
+        let taker_fee = notional * 0.0005;
+        let equity_before = cash_before + 6_000.0;
+        let loss = equity_before - pf.cash;
+        let expected = 6_000.0 + taker_fee + liq_fee; // 价跌 6000 + 吃单费 + 清算费
+        assert!(
+            (loss - expected).abs() < 1e-4,
+            "强平总损失应 = 价差 + taker 费 + 清算费：loss={loss} expected={expected}"
+        );
+    }
+
+    #[test]
+    fn liq_forfeit_margin_keeps_the_residual_margin() {
+        let open_pos = |forfeit: bool| {
+            let mut pf = PfCrypto::new(100_000.0);
+            pf.slippage = 0.0;
+            pf.liq_forfeit_margin = forfeit;
+            pf.open("BTCUSDT", 1, 60_000.0, 1.0, "t0", Some(10.0))
+                .unwrap();
+            pf.liquidate("BTCUSDT", 54_000.0, "t1").unwrap().unwrap();
+            pf.cash
+        };
+        let keep = open_pos(false);
+        let forfeit = open_pos(true);
+        // 差别恰为被没收的残余保证金（= 平仓时返还的 margin；此处 6000 全返）
+        assert!(
+            (keep - forfeit - 6_000.0).abs() < 1e-6,
+            "没收残余保证金应恰少 6000：keep={keep} forfeit={forfeit}"
+        );
+        assert!(forfeit < 100_000.0 - 6_000.0, "被强平后现金必然少于本金");
     }
 }

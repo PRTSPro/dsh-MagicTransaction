@@ -54,6 +54,71 @@ pub const SLIPPAGE: f64 = 0.0005;
 /// 强平手续费率（参考实现默认 0 = 不计；真实交易所有，属可配项）
 pub const LIQUIDATION_FEE_RATE: f64 = 0.0;
 
+/// **杠杆上界**（2026-10-04 实盘保真轮）。
+///
+/// Binance USDT-M 的上限是**逐标的**的（BTCUSDT 逐仓最高 125x，多数中小币只有 20~50x，
+/// 且随名义额分档下降；官方口径在 `/fapi/v1/leverageBracket`，库内暂无该数据）。
+/// 这里取**全交易所天花板 125** 做 fail-closed 校验：超过它一定是配置错误
+/// （实测 `--leverage 1000` 原先 rc=0 照收，而实盘下不出这种单）。
+/// ⚠️ 逐标的的真实上限需要 `leverageBracket` 才能校验 —— 那是独立议题。
+pub const MAX_LEVERAGE: f64 = 125.0;
+
+/// **平仓成交方式**（2026-10-04 新增，实盘保真轮）—— 决定平仓的**费率与滑点**怎么算。
+///
+/// 为什么需要它：参考实现把平仓简化成"maker 费率 + 照吃一次滑点"，而实盘里三种平仓
+/// 的成本结构完全不同，差一个量级就会把结论带偏（实测 5m 双向 run：1337 笔成交，
+/// 平仓全按 taker 计 ⇒ 手续费 81,623→114,424（+40%）、总收益 −21.73%→−24.75%）：
+///
+/// | 模型 | 费率 | 滑点 | 实盘对应 |
+/// |:--|:--|:--|:--|
+/// | [`ExitFill::Maker`] | maker | **计** | 参考实现缺省（自相矛盾：限价成交不该再吃滑点） |
+/// | [`ExitFill::MakerNoSlip`] | maker | 不计 | 挂单成交：拿到的是自己的价 |
+/// | [`ExitFill::Taker`] | taker | 计 | 市价平仓（止损/反手通常如此） |
+///
+/// ⚠️ `Maker`/`MakerNoSlip` 都**默认挂单必成交**——真实挂单可能不成交。要建模"没成交"，
+/// 用引擎的 `--exit-fill` 之上再加挂单成交概率/回退策略（属独立议题，尚未实现）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitFill {
+    /// 挂单 + 仍计滑点（**缺省，与参考实现逐位一致**；改缺省会让既有 run 数字变）
+    Maker,
+    /// 挂单成交：maker 费率、**不计滑点**
+    MakerNoSlip,
+    /// 吃单：taker 费率 + 计滑点
+    Taker,
+}
+
+impl ExitFill {
+    /// CLI/参数解析：`maker` / `maker_no_slip` / `taker`（另接受 `maker-noslip` 写法）。
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "maker" => Ok(ExitFill::Maker),
+            "maker_no_slip" | "maker-noslip" | "maker_noslip" => Ok(ExitFill::MakerNoSlip),
+            "taker" => Ok(ExitFill::Taker),
+            other => Err(format!(
+                "bad_args: --exit-fill 只认 maker / maker_no_slip / taker，得到 {other:?}"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ExitFill::Maker => "maker",
+            ExitFill::MakerNoSlip => "maker_no_slip",
+            ExitFill::Taker => "taker",
+        }
+    }
+
+    /// 该模型是否吃滑点
+    pub fn charges_slippage(self) -> bool {
+        !matches!(self, ExitFill::MakerNoSlip)
+    }
+
+    /// 该模型是否按 taker 计费
+    pub fn is_taker(self) -> bool {
+        matches!(self, ExitFill::Taker)
+    }
+}
+
 /// 年化天数：加密 7×24 → **365**（A 股是 244，两者不可混用）
 pub const BARS_PER_YEAR: u32 = 365;
 /// 一天的 1m bar 数：1440（A 股是 240）

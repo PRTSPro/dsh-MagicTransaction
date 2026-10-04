@@ -160,79 +160,103 @@ def c2_unique(con, rep: Report) -> None:
         rep.add("C2", "唯一键无重复", "PASS", "5 张时序表键唯一")
 
 
-# ---------------------------------------------------------------- C3 分钟连续性
+# ---------------------------------------------------------------- C3 周期连续性
+
+#: 各周期**一个完整 UTC 日**应有的根数（7×24，无休市）—— C3 的期望值表。
+BARS_PER_DAY = {"1m": 1440, "5m": 288, "15m": 96, "30m": 48, "1h": 24, "1d": 1}
+
 
 def c3_minute_continuity(con, rep: Report, symbols: list) -> None:
-    # 完整 UTC 日应恰 1440 根；**当日不完整豁免**（还在走），首日不完整也豁免
-    #
-    # 🔴 **整天缺失也要看得见**（2026-10-02 交付评估 D4）：原判据只遍历**已存在**的
-    # (标的,日) 组合 —— 把一整天挖掉，该组**直接不存在**，判据照样 PASS
-    # （实测：挖掉 BTCUSDT 一天 → 组数 1820→1819、bad=0、verdict=PASS）。
-    # 现补"期望日集合"判据：标的自身 [首日+1, 末日] 内、且 < 今日(UTC) 的每一天都必须存在。
-    #
-    # 🔴 **账本说"没落全"的日子不算 FAIL**（2026-10-04 修）：UTC 一跨日，前一日就从
-    # "当日（豁免）"变成"往日"—— 实测 10-04 00:xx UTC 时 `10-03` 的 21 只 1m 标的只落了
-    # 3~6 根，C3 立刻 FAIL；而账本里那 21 行**明写 `partial`**（B1 修复后 partial 会被重取）。
-    # 不区分的话，**每天 00:00 UTC 到日更（≈07:00 UTC）之间门禁都假红 7 小时**。
-    # 现口径：`partial`/`fail` ⇒ 已知未落全（WARN，日更会自愈）；`ok` **或账本无此行** ⇒ 真缺口（FAIL）。
-    today = datetime.now(timezone.utc).date()
-    led = {(r[0], r[1]): r[2] for r in con.execute(
-        "SELECT symbol, trade_date, status FROM import_log "
-        "WHERE dataset='kline' AND freq='1m'").fetchall()}
+    r"""**逐周期**的日完整性。
 
-    def pending(sym, d) -> bool:
-        return led.get((sym, d)) in ("partial", "fail")
+    🔴 **为什么从"只查 1m"扩成"逐周期"**（2026-10-04 实盘保真轮）：原判据只看 `freq='1m'`，
+    而 1m 当时只有 21 只 —— 于是**528 只的 1h/1d 没有任何日级看门狗**。实测后果：
+    `2026-10-03` 有 **484 只 1h 只落了 4 根**（00:00~03:59）、它们的 1d 蜡烛就只覆盖这 4 小时
+    （WLDUSDT 的 1d 量比同日 1m 汇总少 **683%**），而当时三处看门狗（C3 只查 1m / C7 只看水位）
+    **全都看不见**。1h/1d 恰恰是横截面策略的主力粒度 ⇒ 这个盲区会直接进信号。
+
+    判据分三档（与账本对齐，避免"每天 00:00~07:00 UTC 必然假红"）：
+      · `partial` / `fail` ⇒ WARN（账本自己说了没落全，日更会重取）
+      · `ok` 或**账本无此行** ⇒ FAIL（真缺口）
+      · 当日（UTC 未走完）与各标的**首日**豁免
+    """
+    today = datetime.now(timezone.utc).date()
+    led = {(r[0], r[1], r[2]): r[3] for r in con.execute(
+        "SELECT symbol, freq, trade_date, status FROM import_log "
+        "WHERE dataset='kline'").fetchall()}
+
+    def pending(sym, freq, d) -> bool:
+        return led.get((sym, freq, d)) in ("partial", "fail")
 
     rows = con.execute(
-        "SELECT symbol, ts::DATE d, count(*) n FROM kline WHERE freq='1m' "
-        "AND (? = [] OR symbol IN (SELECT unnest(?))) GROUP BY 1,2 ORDER BY 1,2",
+        "SELECT symbol, freq, ts::DATE d, count(*) n FROM kline "
+        "WHERE (? = [] OR symbol IN (SELECT unnest(?))) GROUP BY 1,2,3 ORDER BY 1,2,3",
         [symbols, symbols]).fetchall()
     if not rows:
-        rep.add("C3", "分钟连续性", "SKIP", "无 1m 数据")
+        rep.add("C3", "周期连续性", "SKIP", "无 K 线数据")
         return
-    first_day = min(r[1] for r in rows)
-    bad_pending, bad_real = [], []
-    for sym, d, n in rows:
-        if n == 1440 or d == today or d == first_day:
-            continue
-        (bad_pending if pending(sym, d) else bad_real).append((sym, str(d), n))
-    missing = con.execute(
-        f"""
-        WITH span AS (
-          SELECT symbol, min(ts::DATE) d0, max(ts::DATE) d1 FROM kline
-          WHERE freq='1m' AND (? = [] OR symbol IN (SELECT unnest(?))) GROUP BY 1
-        ), expect AS (
-          SELECT symbol, CAST(unnest(generate_series(
-                     CAST(d0 + INTERVAL 1 DAY AS TIMESTAMP),
-                     CAST(d1 AS TIMESTAMP), INTERVAL 1 DAY)) AS DATE) d
-          FROM span
-        ), have AS (
-          SELECT DISTINCT symbol, ts::DATE d FROM kline WHERE freq='1m'
-        )
-        SELECT e.symbol, e.d FROM expect e
-        LEFT JOIN have h ON h.symbol = e.symbol AND h.d = e.d
-        WHERE h.d IS NULL AND e.d < DATE '{today}'
-        ORDER BY 1, 2
-        """, [symbols, symbols]).fetchall()
-    miss_pending = [(s, str(d)) for s, d in missing if pending(s, d)]
-    miss_real = [(s, str(d)) for s, d in missing if not pending(s, d)]
+    by_freq: dict = defaultdict(list)
+    for sym, f, d, n in rows:
+        by_freq[f].append((sym, d, n))
+
+    bad_real, bad_pending, miss_real, miss_pending = [], [], [], []
+    for freq, rs in sorted(by_freq.items()):
+        want = BARS_PER_DAY.get(freq)
+        if want is None:
+            continue                                     # 未知周期（新增粒度）留给人工确认
+        # ⚠️ **首日豁免必须逐标的**（首版写成"全库首日"⇒ 上线日晚于 2024-10-02 的标的
+        # 全部被误判成"根数不足"：实测列出 0GUSDT 2025-09-17 只有 9 根 —— 那正是它的上线日，
+        # 交易所当天本来就只有半天数据）。判据：该 (标的,周期) 的**自身首日**。
+        first_day_of = {}
+        for sym, d, _ in rs:
+            if sym not in first_day_of or d < first_day_of[sym]:
+                first_day_of[sym] = d
+        for sym, d, n in rs:
+            if n == want or d == today or d == first_day_of[sym]:
+                continue
+            item = (sym, freq, str(d), n)
+            (bad_pending if pending(sym, freq, d) else bad_real).append(item)
+        # 整天缺失：标的自身跨度内、且 < 今日的每一天都必须存在
+        miss = con.execute(
+            f"""
+            WITH span AS (
+              SELECT symbol, min(ts::DATE) d0, max(ts::DATE) d1 FROM kline
+              WHERE freq='{freq}' AND (? = [] OR symbol IN (SELECT unnest(?))) GROUP BY 1
+            ), expect AS (
+              SELECT symbol, CAST(unnest(generate_series(
+                         CAST(d0 + INTERVAL 1 DAY AS TIMESTAMP),
+                         CAST(d1 AS TIMESTAMP), INTERVAL 1 DAY)) AS DATE) d
+              FROM span
+            ), have AS (
+              SELECT DISTINCT symbol, ts::DATE d FROM kline WHERE freq='{freq}'
+            )
+            SELECT e.symbol, e.d FROM expect e
+            LEFT JOIN have h ON h.symbol = e.symbol AND h.d = e.d
+            WHERE h.d IS NULL AND e.d < DATE '{today}'
+            ORDER BY 1, 2
+            """, [symbols, symbols]).fetchall()
+        for s, d in miss:
+            (miss_pending if pending(s, freq, d) else miss_real).append((s, freq, str(d)))
+
     if miss_real or bad_real:
         det = []
         if miss_real:
             det.append(f"**整天缺失（账本无据/ok）** {len(miss_real)} 个（例：{miss_real[:3]}）")
         if bad_real:
-            det.append(f"不足 1440 根（账本 ok/无据）{len(bad_real)} 个（例：{bad_real[:3]}）")
+            det.append(f"**根数不足（账本 ok/无据）** {len(bad_real)} 个（例：{bad_real[:3]}）")
         if bad_pending or miss_pending:
             det.append(f"另有已知未落全 {len(bad_pending) + len(miss_pending)} 个"
-                       f"（账本 partial/fail，重跑日更自愈）")
-        rep.add("C3", "分钟连续性", "FAIL", "；".join(det))
+                       f"（账本 partial/fail，重跑日更自愈；例：{(bad_pending or miss_pending)[:2]}）")
+        rep.add("C3", "周期连续性", "FAIL", "；".join(det))
     elif bad_pending or miss_pending:
-        rep.add("C3", "分钟连续性", "WARN",
-                f"已知未落全 {len(bad_pending) + len(miss_pending)} 个(标的,日)"
+        rep.add("C3", "周期连续性", "WARN",
+                f"已知未落全 {len(bad_pending) + len(miss_pending)} 个(标的,周期,日)"
                 f"（账本 partial/fail ⇒ 日更会重取；例：{(bad_pending or miss_pending)[:3]}）")
     else:
-        rep.add("C3", "分钟连续性", "PASS",
-                f"{len(rows)} 个(标的,日)组合，除首日与当日外均为 1440 根，无整天缺失")
+        detail = "，".join(f"{f} {len(rs)} 组/{BARS_PER_DAY[f]} 根"
+                          for f, rs in sorted(by_freq.items()) if f in BARS_PER_DAY)
+        rep.add("C3", "周期连续性", "PASS",
+                f"逐周期日完整性：{detail}；除首日与当日外均满根、无整天缺失")
 
 
 # ---------------------------------------------------------------- C4 资金费结构

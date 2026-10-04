@@ -99,6 +99,17 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4311 交易日，202
 > 收盘市值应为 `1,000,000`。回归测试 `equity_uses_same_day_close_not_next_day`。
 > **加密成本可覆盖**（对拍/敏感性用）：`--taker-rate R` / `--maker-rate R` / `--slippage R`
 > / `--no-liquidation`；不传 = 用 `sim_core::crypto` 缺省值。
+> 🔴 **实盘保真轮（2026-10-04）—— 成本假设决定结论，不是小数点问题**：实测 5m 双向 2 年 1337 笔，
+> **平仓 maker→taker ⇒ −21.73% → −24.75%（−3.02pp）**、**滑点关掉 ⇒ −10.75%（+10.98pp）**。
+> 新增开关（缺省 = 参考实现口径，**不传则逐位不变**）：`--exit-fill maker|maker_no_slip|taker`
+> （平仓费率/滑点口径；**强平无视它、一律 taker**）、`--liq-fee-rate R`（实盘清算费，官方
+> `liquidationFee` 实测 1.25%）、`--liq-forfeit-margin`（逐仓强平没收残余保证金）；策略层走
+> `pl["exit_fill"] / pl["liq_fee_rate"] / pl["liq_forfeit_margin"]`，产物 `crypto.costs` 回显实际
+> 口径 + **`unmodeled` 未建模清单**。同轮另修：**杠杆 `[1,125]` fail-closed**（原先 1000 照跑）、
+> **`frac` 数量与保证金同源**（原先 size 用未滑点价、保证金用滑点价 ⇒ `frac=1.0` 多单被拒/空单成交）、
+> **C3 改逐周期日完整性**（原先只看 1m ⇒ 528 只的 1h/1d 没有日级看门狗；实测 10-03 有 484 只
+> 1h 只落 4 根却无人报）。逐条口径与**尚未修的偏差**（存活偏差：116 只退市合约缺失 / 官方逐标的
+> 维持保证金档位 / 全仓逐仓 / step-tick-min_notional / 分钟级粒度）见 `crypto-cli` references §15 —— 实盘前必读。
 > **策略层接入（2026-10-02 第 3 轮）**：`bars="crypto[:1d|1h|1m|5m|15m|30m]"`（缺省 1d）
 > → `sources.materialize_bars_crypto` 从 `ducklake_crypto.kline` 现场装配，
 > **列契约逐列对齐 A 股双视图**（`ts_code`=symbol、`time`=UTC 时间戳）。
