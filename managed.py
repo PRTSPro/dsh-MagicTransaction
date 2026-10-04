@@ -609,7 +609,18 @@ def merge(entries: pd.DataFrame, mgr: ManageResult,
         """manage 的 ISO 字符串时间 → entries.time 同 dtype（纯日期补偏移，见 _to_td_scalar）。"""
         return _to_td_scalar(s, is_ts, day_offset_s=day_offset_s)
 
-    df = entries.loc[entries["action"] == "buy"].copy()
+    # 🔴 entries 侧的保留口径**按域分流**（2026-10-03）：
+    # - A 股（缺省）：只保留 `buy` 行，出场由 manage 接管（`sell` 边沿不进决策）——既有行为逐位不变；
+    # - 加密双向（runner 的 allow_short 分支产 `sig:*` note）：**开仓与平仓都要进**
+    #   （空头靠 `sell` 开仓；信号平仓带 `reduce_only` 与 manage 互为兜底），
+    #   只留 buy 会把**全部空头丢光**；但 `hold` 行必须排除 —— 引擎对未知 action 宽松，
+    #   实测 `hold` 会被当 `buy` 执行（17 根保持窗 ⇒ 17 次连环加仓）。
+    _notes = entries["note"].astype(str) if "note" in entries.columns else None
+    _dual = bool(_notes is not None and _notes.str.startswith("sig:").any())
+    if _dual:
+        df = entries.loc[entries["action"] != "hold"].copy()
+    else:
+        df = entries.loc[entries["action"] == "buy"].copy()
     if "qty" not in df.columns:
         df["qty"] = pd.NA
     df["qty"] = df["qty"].astype("Int64")
@@ -647,10 +658,16 @@ def merge(entries: pd.DataFrame, mgr: ManageResult,
     # 发的平仓单带 true）。条件透传，理由与 prio 同：A 股两侧都不带该列 ⇒ 输出 schema
     # 与改动前逐位一致；而加密侧两侧都带 ⇒ 引擎 input.rs 按列存在性启用「仅减仓」守门，
     # 把"参考态与终跑分叉后变成反向开仓"的陈旧平仓单改成**拒单**（可见、可计数）。
-    _has_ro = (not mgr.decisions.empty) and ("reduce_only" in mgr.decisions.columns)
+    # ⚠️ 2026-10-03 扩宽：**entries 侧也可能带该列**（加密双向策略的反手第一步 = 平旧，
+    # 必须带该位 —— 否则同刻两条 sell 顺序颠倒时会变成"加空"）。
+    _has_ro = (((not mgr.decisions.empty) and ("reduce_only" in mgr.decisions.columns))
+               or ("reduce_only" in df.columns))
     if _has_ro:
         _cols.append("reduce_only")
-        df["reduce_only"] = False          # entries（信号买单）从来不是仅减仓
+        if "reduce_only" in df.columns:
+            df["reduce_only"] = df["reduce_only"].fillna(False).astype(bool)
+        else:
+            df["reduce_only"] = False      # entries（A 股信号买单）从来不是仅减仓
     # `step`：**同刻同标的同 action 的序号**，只参与下面的去重键、不进 `_cols`（不落盘给引擎）。
     #
     # 🔴 为什么需要它（2026-10-02 审查修的真 bug）：加密的 `ctx.target()` 反手要发
@@ -662,7 +679,12 @@ def merge(entries: pd.DataFrame, mgr: ManageResult,
     #    同刻发同向单）。所以给「刻意多步」一个显式区分位，而不是放宽判据。
     #    A 股侧不产 `step`（恒 NA）→ 去重键与改动前逐位等价。
     df = df.copy()
-    df["step"] = pd.NA
+    # step：**entries 侧也可能产**（2026-10-03，加密反手的 0=平旧 / 1=开新 两步）；
+    # A 股 entries 无该列 ⇒ 恒 NA ⇒ 去重键与改动前逐位等价。
+    if "step" in df.columns:
+        df["step"] = pd.to_numeric(df["step"], errors="coerce").astype("Int64")
+    else:
+        df["step"] = pd.NA
     parts = [df[_cols + ["step"]]]
     if not mgr.decisions.empty:
         mg = mgr.decisions.copy()

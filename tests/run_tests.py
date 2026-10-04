@@ -356,7 +356,7 @@ def test_params_override() -> None:
     # 官方 run 兼容回归：B2 day_min 覆盖集必须仍在已声明键内
     # （2026-09-27 把 stop_touch/partial_touch 从 .get 隐式默认补入 params）
     ex = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                      "examples", "b2_managed.py")
+                      "examples", "ashare", "b2_managed.py")
     b2 = load(ex)
     applied2 = apply_params_override(b2, {"stop_touch": "day", "partial_touch": "min"})
     ok("B2 day_min 官方覆盖集可用（stop_touch/partial_touch 已声明为默认值）",

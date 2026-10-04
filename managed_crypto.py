@@ -112,7 +112,14 @@ class CryptoTrialState:
                 raise BadArgs(f"{name}.parquet 列契约不符，缺 {missing}{hint}")
         st = cls(**got)
         st.positions["_t"] = st.positions["time"].astype(str)
+        st.positions["_d"] = st.positions["date"].astype(str)
         st.trades["_t"] = st.trades["time"].astype(str)
+        # 🔴 **预索引（2026-10-03 性能修复）**：`held_at` 原先每次事件都对**全表**做
+        # `positions["date"].astype(str) == t`（实测 45,243 行 × 1,734 事件 ⇒ 单轮
+        # manage **60.7 秒**，占整条回测管线的大头 —— 违反 AGENTS.md 硬约束 8 的
+        # ≤3 分钟目标）。改成 groupby 查表后单次取值 O(1)。
+        st._by_t = {str(k): v for k, v in st.positions.groupby("_t", sort=False)}
+        st._by_d = {str(k): v for k, v in st.positions.groupby("_d", sort=False)}
         return st
 
     def events(self) -> list[str]:
@@ -137,12 +144,13 @@ class CryptoTrialState:
         （日结决策依据的是当日末态权益）；否则按 `_t` 精确匹配。
         """
         if len(t) == 10:
-            same_day = self.positions.loc[self.positions["date"].astype(str) == t]
-            if same_day.empty:
-                return same_day
+            same_day = self._by_d.get(t)
+            if same_day is None or same_day.empty:
+                return self.positions.iloc[0:0]
             last_t = same_day["_t"].max()
             return same_day.loc[same_day["_t"] == last_t]
-        return self.positions.loc[self.positions["_t"] == t]
+        g = self._by_t.get(t)
+        return self.positions.iloc[0:0] if g is None else g
 
 
 @dataclass
@@ -163,7 +171,8 @@ class CryptoManageCtx:
     def __init__(self, state: CryptoTrialState, today: str, held: pd.DataFrame,
                  st: dict[str, Any], *, bars_path: str | os.PathLike | None = None,
                  fields: list[str] | None = None,
-                 cache: dict[str, Any] | None = None) -> None:
+                 cache: dict[str, Any] | None = None,
+                 equity_df: pd.DataFrame | None = None) -> None:
         self._state = state
         self.today = str(today)
         self._held = held
@@ -172,6 +181,8 @@ class CryptoManageCtx:
         self._fields = [f for f in (fields or []) if f not in ("ts_code", "time")]
         self._cache = cache if cache is not None else {}
         self._decisions: list[dict[str, Any]] = []
+        #: 权益来源（**当前轮真实试跑**）；None = 退回锚点状态（单状态调用时）
+        self._equity = equity_df
 
     # ---------- 只读视图 ----------
 
@@ -205,11 +216,17 @@ class CryptoManageCtx:
 
     def positions(self) -> pd.DataFrame:
         """当前持仓表（加密列，见 `REQUIRED_COLS`）。"""
-        return self._held.drop(columns=["_t"], errors="ignore").copy()
+        return self._held.drop(columns=["_t", "_d"], errors="ignore").copy()
 
     def equity(self) -> pd.DataFrame:
-        """日级权益（`date, cash, equity, margin_used, unrealized`）。"""
-        return self._state.equity.copy()
+        """日级权益（`date, cash, equity, margin_used, unrealized`）。
+
+        来源 = `equity_state_dir`（**当前轮真实试跑**）优先，未给时退回锚点状态。
+        ⚠️ 两者**不能混**：锚点（首轮幻想态）的权益是 `--capital 1e9` 的平坦直线，
+        拿它算滚动回撤 ⇒ 风控永不触发（见 `run_manage_crypto` 的说明）。
+        """
+        src = self._equity if self._equity is not None else self._state.equity
+        return src.copy()
 
     def trades(self) -> pd.DataFrame:
         """试跑成交明细（加密列）。"""
@@ -382,27 +399,44 @@ class CryptoManageCtx:
 
 
 def run_manage_crypto(strategy: LoadedStrategy, state_dir: str | os.PathLike,
-                      bars_path: str | os.PathLike | None = None) -> CryptoManageResult:
+                      bars_path: str | os.PathLike | None = None, *,
+                      equity_state_dir: str | os.PathLike | None = None
+                      ) -> CryptoManageResult:
     """逐事件驱动 `manage(ctx)`：**持仓时刻 ∪ 全部交易日**各调用一次；`st` 跨调用持久。
 
     日结事件的理由与 A 股一致：组合风控在**空仓期**仍需推进（清仓后暂停开仓要持续
     发决策、滚动回撤收窄后才恢复）；只按持仓时刻调用会让"暂停"失去载体。
+
+    🔴 **`state_dir` 与 `equity_state_dir` 必须分开传**（2026-10-03 修的结构性缺陷，
+    与 A 股 `run_manage(..., anchors_dir=state_dir)` 同构）：
+
+    - `state_dir` = **首轮幻想试跑**（不限槽位、只喂买入）⇒ 持仓/成交锚点。用它做锚点，
+      才能保证"**每一笔信号买入都有出场计划**"（跑到区间末都在表里）。
+    - `equity_state_dir` = **当前轮真实试跑** ⇒ 权益曲线。风控（滚动回撤）要真实权益，
+      用幻想态（`--capital 1e9` 平坦）算 DD 会**永不触发**。
+
+    原先只有 `state_dir` 且 pipeline 传的是**随轮次变化的 ref_state** ⇒ 第 2 轮起，manage
+    看到的持仓是"第 1 轮决策已经平掉后的" ⇒ **对已平标的不再发出场决策**，而终跑里这些
+    标的又被买入（决策集不同）⇒ **无人平仓**。实测：BEAMXUSDT 持有 696 天、−86%，
+    组合最大回撤 69.6% 全由这类"孤儿仓位"贡献。
     """
     if strategy.manage is None:
         raise BadArgs("策略未定义 manage(ctx)")
     t0 = time.perf_counter()
     state = CryptoTrialState.load(state_dir)
+    eq_state = state if equity_state_dir is None else CryptoTrialState.load(equity_state_dir)
     st: dict[str, Any] = {}
     cache: dict[str, Any] = {}
     fields = list((strategy.requires or {}).get("fields") or [])
     decisions: list[dict[str, Any]] = []
     ev = set(state.events())
-    if "date" in state.equity.columns:
-        ev |= set(state.equity["date"].astype(str).tolist())
+    if "date" in eq_state.equity.columns:
+        ev |= set(eq_state.equity["date"].astype(str).tolist())
     events = sorted(ev)
     for t in events:
         ctx = CryptoManageCtx(state, t, state.held_at(t), st,
-                              bars_path=bars_path, fields=fields, cache=cache)
+                              bars_path=bars_path, fields=fields, cache=cache,
+                              equity_df=eq_state.equity)
         try:
             strategy.manage(ctx)
         except BadArgs:

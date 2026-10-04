@@ -184,7 +184,7 @@ def main() -> int:
     try:
         try:
             _pl.run_backtest_pipeline({
-                "strategy": r"F:\A-data\apps\strategy\examples\crypto_momentum.py",
+                "strategy": r"F:\A-data\apps\strategy\examples\crypto\crypto_momentum.py",
                 "bars": "crypto:1h", "out_dir": str(TMP / "route"),
                 "report_root": None, "period": ("20260101", "20261002"),
             })
@@ -215,7 +215,7 @@ def main() -> int:
     try:
         try:
             _pl.run_backtest_pipeline({
-                "strategy": r"F:\A-data\apps\strategy\examples\crypto_momentum.py",
+                "strategy": r"F:\A-data\apps\strategy\examples\crypto\crypto_momentum.py",
                 "bars": "crypto:1h", "out_dir": str(TMP / "route_fr"),
                 "report_root": None, "period": ("20260101", "20261002"),
                 "funding_rate": 0.0,

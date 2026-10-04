@@ -30,11 +30,17 @@ def run(
     strategy: LoadedStrategy,
     bars: "pd.DataFrame | str | os.PathLike",
     ind: "pd.DataFrame | str | os.PathLike | None" = None,
+    *,
+    allow_short: bool = False,
 ) -> pd.DataFrame:
     """执行策略信号，返回决策序列（含 hold 行，便于调试与落盘）。
 
     bars 支持 **parquet 快照路径（推荐，零中转，方案 §4.4）** 或 DataFrame；
     若策略全程用 ctx.sql()，parquet 路径不会物化到内存。
+
+    `allow_short`（2026-10-03 新增）：**加密域专属**。True 时信号值域扩为
+    `{-1, 0, 1}` 并启用**目标方向协议**（`1`=目标持多 / `0`=目标空仓 /
+    `-1`=目标持空）；False（缺省，A 股）行为**逐位不变**。
     """
     ctx = StrategyContext(
         bars, ind, freq=str(strategy.config["freq"]), requires=strategy.requires
@@ -48,7 +54,7 @@ def run(
     except Exception as e:
         raise BadArgs(f"signals(ctx) 执行失败：{type(e).__name__}: {e}") from e
 
-    sig = _normalize_signal(raw, ctx.row_count(), ctx)
+    sig = _normalize_signal(raw, ctx.row_count(), ctx, allow_short=allow_short)
 
     # 边沿(0→1/1→0)必须在**时间序**上算：bars 原序不保证 (code,time) 序 ——
     # 2026-09-24 B2 对拍抓到：乱序下 groupby.shift 的"前一行"不是前一交易日，产生假边沿。
@@ -67,7 +73,8 @@ def run(
         out = out.reset_index(drop=True)
     else:
         # 时间序下的 code 序列(与 sig_t 同构造方式):分组边沿防跨标的串扰(P0-6)
-        out = _edges_to_actions(sig_t, _b["ts_code"].loc[_ord_t].reset_index(drop=True))
+        out = _edges_to_actions(sig_t, _b["ts_code"].loc[_ord_t].reset_index(drop=True),
+                                allow_short=allow_short)
     # 结果回 bars 原序（契约：按位置对齐）
     sig = sig_t.loc[_back.to_numpy()].reset_index(drop=True)
     out = out.loc[_back.to_numpy()].reset_index(drop=True)
@@ -83,8 +90,13 @@ def run(
     return res[["ts_code", "time", "signal", "action", "note"]]
 
 
-def _normalize_signal(raw: Any, n: int, ctx: StrategyContext) -> pd.Series:
-    """信号归一为长度 n、值域 {0,1} 的整型 Series（越界/长度错 → bad_args）。"""
+def _normalize_signal(raw: Any, n: int, ctx: StrategyContext, *,
+                      allow_short: bool = False) -> pd.Series:
+    """信号归一为长度 n、值域 `{0,1}`（`allow_short` 时 `{-1,0,1}`）的整型 Series。
+
+    越界/长度错 → bad_args。⚠️ `-1` 只在 `allow_short=True`（加密域）下合法 ——
+    A 股禁止做空，出现 `-1` 必须**显式报错**而不是当成 0 静默吞掉。
+    """
     if isinstance(raw, pd.DataFrame):
         if "signal" in raw.columns:
             raw = raw["signal"]
@@ -101,25 +113,62 @@ def _normalize_signal(raw: Any, n: int, ctx: StrategyContext) -> pd.Series:
     if s.isna().any():
         raise BadArgs("信号含 NaN（策略需自行填 0：如预热期用 .fillna(0)）")
     vals = set(pd.unique(s.astype(np.int64) if np.isclose(s % 1, 0).all() else s))
-    if not vals.issubset({0, 1}):
-        raise BadArgs(f"信号值域须为 {{0,1}}，出现：{sorted(vals)[:6]}（一期不支持做空 -1）")
+    allowed = {-1, 0, 1} if allow_short else {0, 1}
+    if not vals.issubset(allowed):
+        hint = ("（`-1` = 目标持空，仅加密域支持）" if allow_short
+                else "（A 股不支持做空 `-1`；加密域请让 pipeline 传 allow_short）")
+        raise BadArgs(f"信号值域须为 {sorted(allowed)}，出现：{sorted(vals)[:6]}{hint}")
     return s.astype(np.int64).reset_index(drop=True)
 
 
-def _edges_to_actions(sig: pd.Series, codes: "pd.Series | None" = None) -> pd.DataFrame:
-    """缺省映射：0→1 边沿 = buy、1→0 边沿 = sell、其余 hold（shift(1) 只向后看）。
+def _edges_to_actions(sig: pd.Series, codes: "pd.Series | None" = None, *,
+                      allow_short: bool = False) -> pd.DataFrame:
+    """信号 → 动作（**只看前一行**，防前视）。
+
+    - `allow_short=False`（缺省，A 股）：`0→1`=buy、`1→0`=sell，其余 hold
+      —— **与改动前逐位一致**；`note` 恒空串。
+    - `allow_short=True`（加密域）：**目标方向协议** —— `1`=目标持多 / `0`=目标空仓 /
+      `-1`=目标持空。引擎是「每条决策朝目标走**一步**」，故**反手（多↔空）发两条**
+      同刻决策：`step=0` 平旧（带 `reduce_only`，见 `run_to_parquet`）+ `step=1` 开新。
+      两条都带 `note`，其中 `sig:open` = 开仓类（试跑只喂这些，见 `pipeline`）。
 
     多标的必须传 codes（与 sig 同序同 index）：按标的分组算边沿——整列 shift 会让
-    后一标的的首行继承前一标的的末行信号，产生幻影买卖单（2026-09-26 审查 P0-6；
-    SQL 路 run_to_parquet 的 lag OVER (PARTITION BY ts_code) 一直是正确口径）。"""
+    后一标的的首行继承前一标的的末行信号，产生幻影买卖单（2026-09-26 审查 P0-6）。
+    """
     if codes is None:
         prev = sig.shift(1)
     else:
         prev = sig.groupby(codes.reset_index(drop=True)).shift(1)
     prev = prev.fillna(0).astype(np.int64)
-    action = np.where((sig == 1) & (prev == 0), "buy",
-              np.where((sig == 0) & (prev == 1), "sell", "hold"))
-    return pd.DataFrame({"action": action, "note": ""})
+    cur = sig.astype(np.int64).reset_index(drop=True)
+    pv = prev.reset_index(drop=True)
+    if not allow_short:
+        action = np.where((cur == 1) & (pv == 0), "buy",
+                 np.where((cur == 0) & (pv == 1), "sell", "hold"))
+        return pd.DataFrame({"action": action, "note": ""})
+    # ---- 加密：目标方向协议（反手 = 两条同刻决策）----
+    flip = (((pv == 1) & (cur == -1)) | ((pv == -1) & (cur == 1))).to_numpy()
+    rows: list[dict[str, Any]] = []
+    for i in range(len(cur)):
+        c, p = int(cur.iloc[i]), int(pv.iloc[i])
+        if flip[i]:
+            # step=0：平旧（方向由 p 决定）；step=1：开新（方向由 c 决定）
+            rows.append({"action": "sell" if p == 1 else "buy", "note": "sig:close",
+                         "step": 0, "reduce_only": True})
+            rows.append({"action": "buy" if c == 1 else "sell", "note": "sig:open",
+                         "step": 1, "reduce_only": False})
+        elif c != p:
+            closing = (c == 0)
+            rows.append({"action": ("buy" if c == 1 else "sell") if c != 0
+                                   else ("sell" if p == 1 else "buy"),
+                         "note": "sig:open" if p == 0 else "sig:close",
+                         "step": pd.NA,
+                         # 平仓类一律 reduce_only（理由见 run_to_parquet 的 SQL 注释）
+                         "reduce_only": bool(closing)})
+        else:
+            rows.append({"action": "hold", "note": "", "step": pd.NA,
+                         "reduce_only": False})
+    return pd.DataFrame(rows)
 
 
 def run_to_parquet(
@@ -128,6 +177,8 @@ def run_to_parquet(
     out: "str | os.PathLike",
     ind: "pd.DataFrame | str | os.PathLike | None" = None,
     ind_sql: str | None = None,
+    *,
+    allow_short: bool = False,
 ) -> dict:
     """全量链路（方案 §4：决策序列 = parquet）：信号 SQL + 边沿动作 + 输出，一条 DuckDB 语句完成。
 
@@ -166,22 +217,85 @@ def run_to_parquet(
     qty_expr = "qty" if "qty" in cols else "NULL::BIGINT"
     # 可选 prio 列（契约 v3，2026-09-29）：信号 SQL 输出 prio 即直通（深度选股排序键）
     prio_expr = "prio" if "prio" in cols else "NULL::DOUBLE"
-    full = f"""
-    COPY (
-      SELECT ts_code, time, signal,
-             CASE WHEN signal = 1 AND prev = 0 THEN 'buy'
-                  WHEN signal = 0 AND prev = 1 THEN 'sell'
-                  ELSE 'hold' END AS action,
-             '' AS note,
-             {qty_expr} AS qty,
-             {prio_expr} AS prio
-      FROM (
-        SELECT *, lag(signal, 1) OVER (PARTITION BY ts_code ORDER BY time) AS prev
-        FROM ({sig.sql}) s
-      ) e
-      ORDER BY time, action, ts_code    -- 确定性行序（与 write_decisions 同键）→ 产物可复现
-    ) TO '{out_path.replace(chr(39), chr(39) * 2)}' (FORMAT PARQUET)
-    """
+    # 🔴 allow_short（2026-10-03，加密域专属）：`_edges_to_actions` 的 SQL 同构版。
+    #    值域 {-1,0,1} = 目标方向；**反手发两条同刻决策**（step=0 平旧 + reduce_only、
+    #    step=1 开新）—— 与 `manage` 的 `ctx.target()` 同构，理由同：引擎「每条决策
+    #    朝目标走一步」。⚠️ 平旧那条**必须带 reduce_only**：两条同刻 sell 在引擎里
+    #    只按 (fill_time, 卖先于买, time, prio, ts_code) 排序 ⇒ 顺序不定，而
+    #    「持空时再收一条不带 reduce_only 的 sell」= **加空**（灾难）。带上它以后
+    #    两种顺序都安全（详见 references「目标方向协议」）。
+    if allow_short:
+        # 值域守门：越界值若落进 CASE 的 ELSE 会**静默变 hold**，故先查一次
+        try:
+            bad = con.execute(
+                f"SELECT count(*) FROM ({sig.sql}) s "
+                f"WHERE signal IS NULL OR signal NOT IN (-1, 0, 1)").fetchone()[0]
+        except duckdb.Error as e:
+            raise BadArgs(f"信号 SQL 值域检查失败：{e}") from e
+        if int(bad):
+            raise BadArgs(f"加密域信号值域须为 {{-1,0,1}}，有 {bad} 行越界"
+                          f"（-1=目标持空 / 0=目标空仓 / 1=目标持多）")
+        full = f"""
+        COPY (
+          WITH n AS (
+            SELECT *, lag(signal, 1) OVER (PARTITION BY ts_code ORDER BY time) AS prev
+            FROM ({sig.sql}) s
+          ), nn AS (
+            SELECT ts_code, time, signal, {qty_expr} AS qty, {prio_expr} AS prio,
+                   coalesce(prev, 0) AS prev
+            FROM n
+          )
+          SELECT * FROM (
+            -- ① 反手第一步：平旧（reduce_only ⇒ 引擎只允许平反向持仓，同向/空仓拒单）
+            SELECT ts_code, time, signal, qty, prio,
+                   CASE WHEN prev = 1 THEN 'sell' ELSE 'buy' END AS action,
+                   'sig:close' AS note, 0 AS step, TRUE AS reduce_only
+            FROM nn WHERE (prev = 1 AND signal = -1) OR (prev = -1 AND signal = 1)
+            UNION ALL
+            -- ② 其余全部（含反手第二步 = 开新；step=1）
+            SELECT ts_code, time, signal, qty, prio,
+                   -- 🔴 **必须判边沿**（不能只看 signal 的值）：信号是"目标方向"，
+                   -- 保持窗内同值会连续出现 N 根，若每根都出 buy ⇒ **连环加仓**
+                   -- （实测 17 根 = 17 次 increase，且引擎对未知 action 宽松，
+                   --  `hold` 也会被当 buy 执行）。只有 `prev ≠ signal` 才是边沿。
+                   CASE WHEN signal = 1 AND prev <= 0 THEN 'buy'
+                        WHEN signal = -1 AND prev >= 0 THEN 'sell'
+                        WHEN signal = 0 AND prev = 1 THEN 'sell'
+                        WHEN signal = 0 AND prev = -1 THEN 'buy'
+                        ELSE 'hold' END AS action,
+                   CASE WHEN (signal = 1 AND prev <= 0) OR (signal = -1 AND prev >= 0)
+                             THEN 'sig:open'
+                        WHEN signal = 0 AND prev <> 0 THEN 'sig:close'
+                        ELSE '' END AS note,
+                   1 AS step,
+                   -- 🔴 **所有平仓类都必须带 reduce_only**（不只是反手第一步）：
+                   -- 信号驱动的平仓与 `manage` 的止损/到期会**重复**（5m 下更常见），
+                   -- 先到者成交后，后到的那条若不带该位，就会在空仓/反向持仓上
+                   -- **变成开仓或加仓**（加密 `sell` 空仓=开空）。带上它 ⇒ 空仓/同向
+                   -- 一律拒单（进 rejects、可观测），语义才闭合。
+                   (signal = 0 AND prev <> 0) AS reduce_only
+            FROM nn WHERE NOT ((prev = 1 AND signal = -1) OR (prev = -1 AND signal = 1))
+          ) u
+          ORDER BY time, action, ts_code, step   -- 确定性行序 → 产物可复现
+        ) TO '{out_path.replace(chr(39), chr(39) * 2)}' (FORMAT PARQUET)
+        """
+    else:
+        full = f"""
+        COPY (
+          SELECT ts_code, time, signal,
+                 CASE WHEN signal = 1 AND prev = 0 THEN 'buy'
+                      WHEN signal = 0 AND prev = 1 THEN 'sell'
+                      ELSE 'hold' END AS action,
+                 '' AS note,
+                 {qty_expr} AS qty,
+                 {prio_expr} AS prio
+          FROM (
+            SELECT *, lag(signal, 1) OVER (PARTITION BY ts_code ORDER BY time) AS prev
+            FROM ({sig.sql}) s
+          ) e
+          ORDER BY time, action, ts_code    -- 确定性行序（与 write_decisions 同键）→ 产物可复现
+        ) TO '{out_path.replace(chr(39), chr(39) * 2)}' (FORMAT PARQUET)
+        """
     t0 = time.perf_counter()
     try:
         con.execute(full)

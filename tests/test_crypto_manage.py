@@ -413,7 +413,7 @@ print("\n== ⑥ 端到端：真跑一次加密两遍管线 ==")
 if not CRYPTO_CATALOG.exists():
     print("  [SKIP] ducklake_crypto 不存在")
 else:
-    ex = Path(r"F:\A-data\apps\strategy\examples\crypto_manage_demo.py")
+    ex = Path(r"F:\A-data\apps\strategy\examples\crypto\crypto_manage_demo.py")
     if not ex.exists():
         print("  [SKIP] 示例策略不存在")
     else:

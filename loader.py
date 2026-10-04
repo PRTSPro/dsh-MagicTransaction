@@ -25,6 +25,53 @@ from .universe import validate_universe
 # 合法频率（与 sim_train / 指标库口径一致）
 VALID_FREQS = ("1min", "5min", "15min", "30min", "60min", "day")
 
+#: 分域目录（2026-10-03 用户要求「A 股策略与加密策略的管理要明显分开」）：
+#: `examples\ashare\` = A 股策略、`examples\crypto\` = 加密策略。
+#: **目录即域**，与 `CONFIG.universe` 推断出的域必须一致（见 `_check_domain_dir`）。
+DOMAIN_DIRS = ("ashare", "crypto")
+
+
+def _domain_of_universe(universe: Any) -> str:
+    """从 `CONFIG.universe` 推断域：含 `crypto:` 项 ⇒ `crypto`，否则 `ashare`。
+
+    （与 `universe.resolve` 的判据同源：两域语法刻意不重叠，`crypto:` 前缀是唯一入口。）
+    """
+    items = universe if isinstance(universe, (list, tuple)) else [universe]
+    for x in items:
+        if str(x).strip().lower().startswith("crypto:"):
+            return "crypto"
+    return "ashare"
+
+
+def _check_domain_dir(source: str, cfg: dict) -> None:
+    """策略文件必须放在**分域目录**下，且目录域与 universe 域一致（fail-closed）。
+
+    - `loads()` 的 inline source（`<inline>`）不校验；
+    - **不在 `examples\\` 下的路径放行**（工作区临时脚本、loop 生成的副本）；
+    - 在 `examples\\` 下但**直接放根**（或放进非域目录）⇒ 报错并给出正确路径。
+    """
+    if source.startswith("<"):
+        return
+    s = str(source).replace("/", "\\").lower()
+    if "\\examples\\" not in s:
+        return
+    tail = s.split("\\examples\\", 1)[1]
+    if "\\" not in tail:
+        raise BadArgs(
+            "策略文件必须放在分域目录下：`examples\\ashare\\`（A 股）或 "
+            f"`examples\\crypto\\`（加密）—— 当前直接放在 examples 根：{source}")
+    sub = tail.split("\\", 1)[0]
+    if sub not in DOMAIN_DIRS:
+        raise BadArgs(f"examples 下的策略目录须为 {'/'.join(DOMAIN_DIRS)}，"
+                      f"得到 {sub!r}：{source}")
+    want = _domain_of_universe(cfg.get("universe"))
+    if sub != want:
+        why = "含 `crypto:` 前缀" if want == "crypto" else "无 `crypto:` 前缀"
+        raise BadArgs(
+            f"策略域与目录不符：universe 推断为 **{want}**（{why}），"
+            f"但文件位于 `examples\\{sub}\\` ⇒ 请移到 `examples\\{want}\\`"
+            f"（A 股与加密策略分域管理，禁止混放）：{source}")
+
 # 策略可见的 builtins 白名单：纯函数与字面量，不含 open/__import/exec/eval
 _ALLOWED_BUILTINS: dict[str, Any] = {
     "abs": abs, "all": all, "any": any, "bool": bool, "dict": dict, "enumerate": enumerate,
@@ -137,6 +184,8 @@ def loads(src: str, source: str = "<inline>") -> LoadedStrategy:
         raise BadArgs("CONFIG.period 须为 [start, end]（长度 2）")
     # 校验 3b：universe 语法（方案 §5.7 —— pool:/csv:/裸 ts_code；解析由 resolve() 延后执行）
     validate_universe(cfg["universe"])
+    # 校验 3c：**分域目录**（2026-10-03：A 股策略与加密策略的管理要明显分开）
+    _check_domain_dir(source, cfg)
 
     # 校验 4：REQUIRES（可选，但结构必须合法）
     requires = ns.get("REQUIRES") or {}
