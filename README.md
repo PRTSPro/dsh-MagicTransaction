@@ -135,7 +135,7 @@ E:\A-data\scripts\md_tools\target\release\md_tools.exe lake-maintain      # ⑨b
 %PY% E:\A-data\scripts\v2\质检\加密质检.py                # ⑩a2 加密域质检（离线 C1~C7，秒级；--online 加抽样对拍）
 %PY% E:\A-data\scripts\v2\质检\健康检查.py                # ⑩b 健康检查（3 秒）
 %PY% E:\A-data\scripts\v2\质检\财务质检.py                # ⑩c 财务链路巡检
-%PY% E:\A-data\scripts\v2\质检\门禁.py --fast             # ⑩d 全项目门禁（13 个域：数据层 T1~T10 / 池库体检 / 加密域质检 / 技能体检 / 健康检查 / 财务质检（PIT 事件表）/ 落地脚本回归 / 策略层测试 / Rust test / Rust clippy / Rust fmt / 制品新鲜度 / 契约兼容性）
+%PY% E:\A-data\scripts\v2\质检\门禁.py --fast             # ⑩d 全项目门禁（14 个域：数据层 T1~T10 / 池库体检 / 加密域质检 / 技能体检 / 健康检查 / 财务质检（PIT 事件表）/ 落地脚本回归 / 策略层测试 / Rust test / Rust clippy / Rust fmt / 制品新鲜度 / 契约兼容性 / 内容指纹）
 ```
 
 - 质检：`run_all.py`（T1~T10，~3 分钟，T8 缺口归因 + T9 口径回归 + T10 统计异常写质量台账）→ 结果写 `_state\质检\`；`健康检查.py`（3 秒）→ `_state\v2_health.json`；`财务质检.py` → `_state\财务\质检.json`
