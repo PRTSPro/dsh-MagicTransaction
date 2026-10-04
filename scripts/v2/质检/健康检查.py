@@ -41,6 +41,34 @@ def fmt_gb(n):
     return f"{n / 1024**3:.1f} GB" if n is not None else "不存在"
 
 
+#: 交易日历（SSE；日更脚本同源）—— 数据新鲜度按**交易日**判，不按日历天（2026-10-04 修）
+CALENDAR = Path(r"F:\A-data\元数据\交易日历.csv")
+
+
+def _trading_day_lag(last: "date"):
+    """`(滞后交易日数, 基准日)`；基准 = ≤今天 的最后一个开市日。
+
+    日历不可读/无覆盖 ⇒ `(None, None)`（调用方退回日历天口径并写明日历不可读）。
+    """
+    try:
+        import csv
+        from datetime import date as _date
+        today = _date.today()
+        days = []
+        with open(CALENDAR, encoding="utf-8-sig", newline="") as fh:
+            for r in csv.DictReader(fh):
+                if r.get("is_open") == "1" and r.get("cal_date"):
+                    s = r["cal_date"]
+                    days.append(_date(int(s[:4]), int(s[4:6]), int(s[6:8])))
+        past = [x for x in days if x <= today]
+        if not past:
+            return None, None
+        expected = max(past)
+        return sum(1 for x in days if last < x <= expected), expected
+    except Exception:                                    # noqa: BLE001
+        return None, None
+
+
 def main():
     t0 = time.time()
     report = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "checks": {}, "warns": [], "fails": []}
@@ -82,9 +110,23 @@ def main():
         from datetime import date
         d = date(*map(int, str(last_data)[:10].split("-")))
         age = (date.today() - d).days
-        report["checks"]["数据滞留"] = f"{age} 天"
-        if age >= 4:
-            report["warns"].append(f"数据滞留 {age} 天(最新 {last_data})")
+        # 🔴 **2026-10-04 修：原判据按"日历天 >= 4"判 ⇒ 长假必假红。**
+        # 实测：10-03 22:5x 还 PASS，跨过零点到 10-04 立刻 WARN ⇒ 门禁红一个域，
+        # 而 10-01~10-07 全休市（元数据\交易日历.csv），数据**根本不可能**前进
+        # —— 与 `crypto status` 那次的教训同型：按"更新节奏"判，不按日历判。
+        # 现口径：基准 = ≤今天 的**最后一个开市日**；滞后 = 基准之前还差几个交易日。
+        #   0 个 = 跟得上（长假期间恒为 0）；1 个 = 当日数据尚未落（正常，不告警）；
+        #   >=2 个 = 真的掉队 ⇒ WARN。日历不可读时退回旧口径并在告警里写明。
+        lag_td, expected = _trading_day_lag(d)
+        report["checks"]["数据滞留"] = (
+            f"{lag_td} 个交易日 / {age} 日历天" if lag_td is not None else f"{age} 天")
+        if lag_td is None:
+            if age >= 4:
+                report["warns"].append(
+                    f"数据滞留 {age} 天(最新 {last_data})；交易日历不可读，按日历天判")
+        elif lag_td >= 2:
+            report["warns"].append(
+                f"数据滞留 {lag_td} 个交易日(最新 {last_data}，应至 {expected})")
 
     # --- 3 坏文件 ---
     _, bad = scan_parquet_files(V2 / "1min")

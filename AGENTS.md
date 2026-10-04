@@ -63,7 +63,7 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4311 交易日，202
 `long_short`（多空比三口径）/ `taker_ratio`（主动买卖量）/ `symbol_meta`（标的静态信息）/ `import_log`（幂等账本）；
 落地 = `scripts\v2\落地\加密日更.py`（Python，属"拉取"职责；**日更序列 ⑥b 步**，见
 `.agents\skills\data-cli\references\日更十步.md`），查询与面板 = `md_tools crypto status|query|overview`，
-质检 = `scripts\v2\质检\加密质检.py`（C1~C8，**已挂 `门禁.py`**；`--online` 加抽样对拍）；
+质检 = `scripts\v2\质检\加密质检.py`（C1~C8，**已挂 `门禁.py`**；`--online` 加抽样对拍，含 **C8② 资金费集合对拍** `--funding-xcheck N`；C3 认账本、C4 只判结构 —— 2026-10-04 修，见 已知陷阱）；
 `md_tools status` 增第 8 节 `crypto`（**只报不判** —— 加密与 A 股故障域不串线）。
 > ⚠️ **`status` 的"落后"按更新节奏判，不按数据粒度判**（2026-10-02 修正）：加密在日更里是
 > **每日一步**，缺省基准 **26h**（`crypto status --cadence-hours N` 可覆盖）。首版按"连续行情"

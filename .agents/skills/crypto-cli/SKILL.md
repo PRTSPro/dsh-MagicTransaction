@@ -116,5 +116,5 @@ $MD lake-maintain --key crypto                        # 过期快照 + 无引用
 $MD backup anchor                                     # 数据层锚点（含 crypto=快照数/最新）
 ```
 
-- `加密质检.py` 已挂 `质检\门禁.py`（2026-10-02 加入；现门禁共 **12 域**）；`--json` → `{verdict, notes, checks, failed}`，**FAIL → rc=1**
-- 备份：`ducklake_crypto` 随 light 档自动纳入（`backup anchor` 可见水位）
+- `加密质检.py` 已挂 `质检\门禁.py`（2026-10-02 加入；现门禁共 **12 域**）；`--json` → `{verdict, notes, checks, failed}`，**FAIL → rc=1**。备份：`ducklake_crypto` 随 light 档自动纳入
+- 🔴 **C4 只判结构、缺条靠 C8**（2026-10-03 重定）：FAIL 仅限「间隔众数 ∉ {1,2,4,8}h / 非整小时 / 非整分秒」；周期切换残留、次数异常日、`>24h` 空洞只记 WARN（源站全史对拍证明是交易所行为）；真缺条用 `--online --funding-xcheck N` 的**资金费集合对拍**（详见 `references\表结构与引擎口径.md` §10.6）

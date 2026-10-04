@@ -14,20 +14,27 @@ r"""
     C1 表齐备与非空          7 张表都在、且核心表有行
     C2 K 线唯一键             (symbol, freq, ts) 无重复
     C3 分钟连续性             完整 UTC 日恰 1440 根/标的（**当日不完整豁免**）
-    C4 资金费结构             按**每标的间隔众数**判：众数 ∈ {1,2,4,8}h、日均次数 = 24/间隔；时间戳整分整秒
+    C4 资金费结构             结构层判 FAIL：间隔众数 ∈ {1,2,4,8}h、时间戳整分整秒、间隔整小时；
+                              种类>1（周期切换残留）/ 次数异常日 / >24h 空洞 ⇒ 只记 WARN
+                              （2026-10-03 重定：旧判据「间隔种类 ≤2」实测是**假阳性**，
+                               源站对拍证明那些 3h/6h 间隔与长空洞都是交易所行为，见 funding_structure）
     C5 统计类内部一致         多空比 long+short≈1；主动买卖 ratio≈buy/sell
     C6 import_log 无积压      fail 计数（有 fail 即 WARN，提示重跑自愈）
     C7 水位新鲜度             相对**库内最新 K 线**（不相对"现在"——非整点/停更会误报）
                               + **逐 freq 标的覆盖**（覆盖 X/Y 只；多数标的落后于该 freq
                                 水位 ⇒ WARN —— 2026-10-03 review CD-CR-04）
-    C8 抽样对拍（--online）   随机抽 1 个标的日，重拉源站逐位比 OHLCV
+    C8 抽样对拍（--online）   ① 随机抽 1 个标的日，重拉源站逐位比 OHLCV
+                              ② **资金费集合对拍**（2026-10-03 新增）：抽 2 只标的的随机
+                                30 天窗口，源站 vs 库内按时刻**集合逐位比** —— 离线判据
+                                分不清"交易所切换周期"与"我们丢条"，只有这条能发现缺条
 
 用法：
     python 加密质检.py                 # 离线全检（秒级）
     python 加密质检.py --online        # 加抽样对拍（需代理可达交易所）
     python 加密质检.py --json          # 机器接口（envelope schema=1）
     python 加密质检.py --symbols BTCUSDT,ETHUSDT   # 限定标的（缺省：库内全部）
-    python 加密质检.py --selftest      # 只跑 C7 覆盖判据的**离线自证**（不连库，CD-CR-04）
+    python 加密质检.py --online --funding-xcheck 5 # 资金费对拍抽样只数（缺省 2）
+    python 加密质检.py --selftest      # 离线判据自证（C7 覆盖 / C4 资金费结构，不连库）
 """
 from __future__ import annotations
 
@@ -36,6 +43,7 @@ import sys
 import json
 import time
 import random
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 
 for _k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
@@ -47,7 +55,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))          # scrip
 from _cli import guard_argv                                              # noqa: E402
 from lakedb import lake_attach                                           # noqa: E402
 
-_KNOWN_FLAGS = ("--online", "--json", "--help", "--symbols", "--seed", "--selftest")
+_KNOWN_FLAGS = ("--online", "--json", "--help", "--symbols", "--seed", "--selftest",
+                "--funding-xcheck")
 CMD = "加密质检"
 
 #: 交易所只保留最近 30 天的那几张表（其"旧"不是缺陷）
@@ -160,7 +169,20 @@ def c3_minute_continuity(con, rep: Report, symbols: list) -> None:
     # (标的,日) 组合 —— 把一整天挖掉，该组**直接不存在**，判据照样 PASS
     # （实测：挖掉 BTCUSDT 一天 → 组数 1820→1819、bad=0、verdict=PASS）。
     # 现补"期望日集合"判据：标的自身 [首日+1, 末日] 内、且 < 今日(UTC) 的每一天都必须存在。
+    #
+    # 🔴 **账本说"没落全"的日子不算 FAIL**（2026-10-04 修）：UTC 一跨日，前一日就从
+    # "当日（豁免）"变成"往日"—— 实测 10-04 00:xx UTC 时 `10-03` 的 21 只 1m 标的只落了
+    # 3~6 根，C3 立刻 FAIL；而账本里那 21 行**明写 `partial`**（B1 修复后 partial 会被重取）。
+    # 不区分的话，**每天 00:00 UTC 到日更（≈07:00 UTC）之间门禁都假红 7 小时**。
+    # 现口径：`partial`/`fail` ⇒ 已知未落全（WARN，日更会自愈）；`ok` **或账本无此行** ⇒ 真缺口（FAIL）。
     today = datetime.now(timezone.utc).date()
+    led = {(r[0], r[1]): r[2] for r in con.execute(
+        "SELECT symbol, trade_date, status FROM import_log "
+        "WHERE dataset='kline' AND freq='1m'").fetchall()}
+
+    def pending(sym, d) -> bool:
+        return led.get((sym, d)) in ("partial", "fail")
+
     rows = con.execute(
         "SELECT symbol, ts::DATE d, count(*) n FROM kline WHERE freq='1m' "
         "AND (? = [] OR symbol IN (SELECT unnest(?))) GROUP BY 1,2 ORDER BY 1,2",
@@ -169,8 +191,11 @@ def c3_minute_continuity(con, rep: Report, symbols: list) -> None:
         rep.add("C3", "分钟连续性", "SKIP", "无 1m 数据")
         return
     first_day = min(r[1] for r in rows)
-    bad = [(r[0], str(r[1]), r[2]) for r in rows
-           if r[2] != 1440 and r[1] != today and r[1] != first_day]
+    bad_pending, bad_real = [], []
+    for sym, d, n in rows:
+        if n == 1440 or d == today or d == first_day:
+            continue
+        (bad_pending if pending(sym, d) else bad_real).append((sym, str(d), n))
     missing = con.execute(
         f"""
         WITH span AS (
@@ -187,15 +212,24 @@ def c3_minute_continuity(con, rep: Report, symbols: list) -> None:
         SELECT e.symbol, e.d FROM expect e
         LEFT JOIN have h ON h.symbol = e.symbol AND h.d = e.d
         WHERE h.d IS NULL AND e.d < DATE '{today}'
-        ORDER BY 1, 2 LIMIT 5
+        ORDER BY 1, 2
         """, [symbols, symbols]).fetchall()
-    if missing:
-        rep.add("C3", "分钟连续性", "FAIL",
-                f"**整天缺失** {len(missing)} 个（例：{missing[:3]}）；"
-                f"不足 1440 根的 {len(bad)} 个（例：{bad[:3]}）")
-    elif bad:
-        rep.add("C3", "分钟连续性", "FAIL",
-                f"{len(bad)} 个(标的,日)不足 1440 根，例：{bad[:3]}")
+    miss_pending = [(s, str(d)) for s, d in missing if pending(s, d)]
+    miss_real = [(s, str(d)) for s, d in missing if not pending(s, d)]
+    if miss_real or bad_real:
+        det = []
+        if miss_real:
+            det.append(f"**整天缺失（账本无据/ok）** {len(miss_real)} 个（例：{miss_real[:3]}）")
+        if bad_real:
+            det.append(f"不足 1440 根（账本 ok/无据）{len(bad_real)} 个（例：{bad_real[:3]}）")
+        if bad_pending or miss_pending:
+            det.append(f"另有已知未落全 {len(bad_pending) + len(miss_pending)} 个"
+                       f"（账本 partial/fail，重跑日更自愈）")
+        rep.add("C3", "分钟连续性", "FAIL", "；".join(det))
+    elif bad_pending or miss_pending:
+        rep.add("C3", "分钟连续性", "WARN",
+                f"已知未落全 {len(bad_pending) + len(miss_pending)} 个(标的,日)"
+                f"（账本 partial/fail ⇒ 日更会重取；例：{(bad_pending or miss_pending)[:3]}）")
     else:
         rep.add("C3", "分钟连续性", "PASS",
                 f"{len(rows)} 个(标的,日)组合，除首日与当日外均为 1440 根，无整天缺失")
@@ -203,17 +237,75 @@ def c3_minute_continuity(con, rep: Report, symbols: list) -> None:
 
 # ---------------------------------------------------------------- C4 资金费结构
 
-def c4_funding(con, rep: Report) -> None:
-    """资金费结构。
+#: Binance 支持的**合法结算周期**（小时）—— 只判这个集合，不判"种类数"
+LEGAL_FUNDING_INTERVALS = (1.0, 2.0, 4.0, 8.0)
 
-    🔴 **不能写死 {0,8,16}**（2026-10-02 扩库后实测修正）：Binance 会在高波动期把
-    某些合约的资金费周期从 8h 调成 4h。实测 20 只里 3 只（ENAUSDT/MOVRUSDT/TAOUSDT）
-    是 `[0,4,8,12,16,20]`、一天 6 次 —— **这是真实市场规则，不是数据错误**。
-    首版按 {0,8,16} 判，把合法的 4h 合约判成 FAIL（假阳性）。
 
-    正确判据 = **同一标的内部间隔一致** 且 间隔 ∈ {1,2,4,8}h（Binance 支持的周期），
-    日均次数 = 24/间隔。**按标的判**，不按全局小时集合判。
+def funding_structure(series: list, today) -> dict:
+    """纯函数：**单只标的**的资金费结构判定（不连库；C4 与 `--selftest` 共用）。
+
+    `series` = `[(funding_time(datetime), gap_minutes(int|None)), …]`，按时间升序，首条 gap=None。
+
+    **结构层（判 FAIL —— 这两类一定是数据/时钟问题）**
+      ① 间隔众数 ∈ {1,2,4,8}h（Binance 的四个合法周期；**不写死 {0,8,16}** —— 2026-10-02
+         实测 ENA/MOVR/TAO 是 4h 合约，首版按 {0,8,16} 判出过假阳性）
+      ② 所有间隔都是整小时（`gap % 60 == 0`）
+
+    **观测层（只记事实、不判 FAIL —— 实测为交易所行为）**
+      ③ 间隔种类 > 1：Binance 在高波动期把合约切成**每小时**结算，之后又切回 4h/8h，
+         切换处会留下 **3h / 6h / 2h 一类"残留"间隔**；
+      ④ "次数异常日"：该日结算次数与该日间隔众数不自洽（切换日必然如此）；
+      ⑤ `>24h` 空洞：合约暂停/摘牌期 —— **源站同为空**。
+
+    🔴 **为什么 ③④⑤ 不能判 FAIL**（2026-10-03 实测，三条证据）：
+      · 旧判据是「间隔种类 ≤2（主周期 + 至多 1 次切换残留）」⇒ 实测 3 只 FAIL
+        （1000XECUSDT 种类 `[1,3,4,8]`、ACEUSDT `[1,2,4,8]`、ALICEUSDT `[1,4,8]`）；
+      · **源站对拍**证明数据没错：1000XECUSDT 2026-07-22 21:00 → 07-23 00:00 那处 3h 间隔，
+        `/fapi/v1/fundingRate` **同样没有 22:00 / 23:00 两条**（交易所就没结）；
+        另抽 17 个异常窗口（含 BNTUSDT 834 天、RIFUSDT 150 天两处"空洞"）**全部一致**；
+        BTC/ETH/1000XEC 三只**全史**逐条对拍 0 差异 —— 缺口只存在于离线判据的想象里；
+      · 真"缺条"只能靠 **C8 `--online` 的资金费对拍**（集合逐位比）发现 —— 离线判据
+        分不清"缺条"与"切周期"：8h 日程上缺一条表现为 16h 间隔，与切换残留**长得一样**。
     """
+    gaps = [gm for _, gm in series[1:] if gm is not None]
+    res = {"problems": [], "kinds": [], "mode_h": None, "n": len(series),
+           "n_bad_days": 0, "bad_day_samples": [], "holes": []}
+    if not gaps:
+        return res
+    mode_m = Counter(gaps).most_common(1)[0][0]
+    res["mode_h"] = mode_m / 60.0
+    if mode_m / 60.0 not in LEGAL_FUNDING_INTERVALS:
+        res["problems"].append(f"间隔众数 {mode_m / 60:g}h ∉ {{1,2,4,8}}")
+    odd = sorted({round(gm / 60.0, 3) for gm in gaps if gm % 60})
+    if odd:
+        res["problems"].append(f"非整小时间隔 {odd[:3]}")
+    res["kinds"] = sorted({round(gm / 60.0, 3) for gm in gaps})
+    res["holes"] = [(t, gm) for t, gm in series[1:] if gm is not None and gm > 24 * 60]
+    # 次数异常日：期望 = 24/该日间隔众数，容差 max(0.5, 25%)；
+    # 跳过「序列首日 / 序列末日（两端天然是半天）/ 当日（UTC 未走完）/
+    #       紧邻 >24h 空洞的日子（停牌·摘牌边界）」
+    per_day: dict = defaultdict(list)
+    for t, gm in series[1:]:
+        per_day[t.date()].append(gm)
+    n_of_day = Counter(t.date() for t, _ in series)
+    first_day, last_day = min(n_of_day), max(n_of_day)
+    hole_days = {t.date() for t, _ in res["holes"]}
+    for d, gl in sorted(per_day.items()):
+        if d >= today or d in (first_day, last_day) or d in hole_days:
+            continue
+        g = Counter(gl).most_common(1)[0][0] / 60.0
+        if g not in LEGAL_FUNDING_INTERVALS:
+            continue
+        exp = 24.0 / g
+        if abs(n_of_day[d] - exp) > max(0.5, 0.25 * exp):
+            res["n_bad_days"] += 1
+            if len(res["bad_day_samples"]) < 2:
+                res["bad_day_samples"].append(f"{d} n={n_of_day[d]}/期望{exp:g}")
+    return res
+
+
+def c4_funding(con, rep: Report) -> None:
+    """资金费结构（离线）。判据、以及"为什么观测层不判 FAIL"见 `funding_structure`。"""
     n = q1(con, "SELECT count(*) FROM funding")[0]
     if n == 0:
         rep.add("C4", "资金费结构", "SKIP", "funding 为空")
@@ -221,66 +313,54 @@ def c4_funding(con, rep: Report) -> None:
     ms = q1(con, "SELECT count(*) FROM funding WHERE "
                  "date_part('minute', funding_time) <> 0 "
                  "OR date_part('second', funding_time) <> 0")[0]
-    # 每个标的：间隔集合 + 日均次数
-    #
-    # 🔴 **日均判据只看"完整日"**（2026-10-02 交付评估）：当日（UTC）还没走完，
-    # 结算次数天然不足 —— 实测 LTCUSDT 只有 3 天数据时 `8/3=2.67` 被判 FAIL，
-    # 而它只是"最后一天 16:00 那次结算发生在日更之后"（日更跑在 15:2x UTC）。
-    # 这不是数据错误，是判据把"未走完的当日"算进了分母。
-    _today = datetime.now(timezone.utc).date()
-    rows = con.execute(f"""
-        WITH g AS (
-          SELECT symbol, funding_time,
-                 date_diff('minute', lag(funding_time) OVER w, funding_time) / 60.0 AS gap_h
-          FROM funding WINDOW w AS (PARTITION BY symbol ORDER BY funding_time)
-        )
-        SELECT symbol,
-               list_sort(list_distinct(list(gap_h))) gaps,
-               count(*) FILTER (WHERE gap_h IS NOT NULL) n_gap,
-               count(*) n,
-               count(DISTINCT funding_time::DATE) n_days,
-               count(*) FILTER (WHERE funding_time::DATE < DATE '{_today}') n_full,
-               count(DISTINCT funding_time::DATE)
-                   FILTER (WHERE funding_time::DATE < DATE '{_today}') nd_full
-        FROM g GROUP BY 1 ORDER BY 1
+    today = datetime.now(timezone.utc).date()
+    rows = con.execute("""
+        SELECT symbol, funding_time,
+               date_diff('minute', lag(funding_time) OVER w, funding_time) AS gap_m
+        FROM funding WINDOW w AS (PARTITION BY symbol ORDER BY funding_time)
+        ORDER BY symbol, funding_time
     """).fetchall()
-    bad, summary = [], []
-    for sym, gaps, _n_gap, _cnt, _nd, n_full, nd_full in rows:
-        # 上线首日/周期切换会留下 1 次"异形"间隔（实测每只 1 次）→ 取**众数**判周期
-        hist = con.execute("""
-            WITH g AS (
-              SELECT date_diff('minute', lag(funding_time) OVER w, funding_time) / 60.0 AS gap_h
-              FROM funding WHERE symbol=? WINDOW w AS (PARTITION BY symbol ORDER BY funding_time)
-            ) SELECT gap_h, count(*) c FROM g WHERE gap_h IS NOT NULL
-            GROUP BY 1 ORDER BY c DESC LIMIT 1
-        """, [sym]).fetchone()
-        mode_gap = hist[0] if hist else None
-        if mode_gap not in (1.0, 2.0, 4.0, 8.0):
-            bad.append(f"{sym} 主间隔 {mode_gap}h 不在 {{1,2,4,8}}")
+    series: dict = defaultdict(list)
+    for sym, t, gm in rows:
+        series[sym].append((t, gm))
+    viol, switch_syms, n_bad, holes, dist = [], [], 0, [], Counter()
+    for sym, s in sorted(series.items()):
+        r = funding_structure(s, today)
+        if r["mode_h"] is not None:
+            dist[f"{r['mode_h']:g}"] += 1
+        if r["problems"]:
+            viol.append(f"{sym} {'；'.join(r['problems'])}")
             continue
-        # 间隔种类应 ≤2（主周期 + 至多 1 次切换残留）
-        if len(gaps) > 2:
-            bad.append(f"{sym} 间隔种类过多 {gaps}")
-            continue
-        # 日均：**只用完整日**（排除未走完的当日）；若一只标的只有今天的数据则跳过
-        # 这条判据（间隔结构判据仍然生效）—— 否则新接入的标的必然假 FAIL。
-        if nd_full == 0:
-            summary.append(f"{mode_gap:g}")
-            continue
-        per_day = n_full / nd_full
-        want = 24.0 / mode_gap
-        if abs(per_day - want) > 0.05:
-            bad.append(f"{sym} 完整日日均 {per_day:.2f} 次 ≠ 24/{mode_gap:g}={want:g}")
-        summary.append(f"{mode_gap:g}")
-    if ms or bad:
-        rep.add("C4", "资金费结构", "FAIL",
-                f"毫秒抖动 {ms} 条；异常 {bad[:3]}")
+        if len(r["kinds"]) > 1:
+            switch_syms.append(sym)
+        n_bad += r["n_bad_days"]
+        holes += [(sym,) + h for h in r["holes"]]
+    dist_s = "／".join(f"{k}h 周期 {v} 只"
+                      for k, v in sorted(dist.items(), key=lambda x: float(x[0])))
+    if ms or viol:
+        det = []
+        if ms:
+            det.append(f"毫秒/秒抖动 {ms} 条")
+        if viol:
+            det.append(f"结构非法 {len(viol)} 只：{viol[:3]}")
+        rep.add("C4", "资金费结构", "FAIL", "；".join(det))
+        return
+    if switch_syms or n_bad or holes:
+        extra = []
+        if switch_syms:
+            extra.append(f"周期切换残留 {len(switch_syms)} 只（种类>1，如 {switch_syms[:3]}）")
+        if n_bad:
+            extra.append(f"次数异常日 {n_bad} 天")
+        if holes:
+            extra.append(">24h 空洞 " + "、".join(
+                f"{s} {t.date()}({gm / 1440:.0f} 天)" for s, t, gm in holes))
+        rep.add("C4", "资金费结构", "WARN",
+                f"{n} 条 / {len(series)} 只；{dist_s}；" + "；".join(extra)
+                + " —— 离线分不清「交易所切周期」与「我们丢条」，用 `--online` 资金费对拍核实"
+                  "（2026-10-03 抽验：3 只全史 + 17 窗口零差异）")
     else:
-        from collections import Counter
-        c = Counter(summary)
-        dist = "／".join(f"{k}h 周期 {v} 只" for k, v in sorted(c.items(), key=lambda x: float(x[0])))
         rep.add("C4", "资金费结构", "PASS",
-                f"{n} 条 / {len(rows)} 只；{dist}；无毫秒抖动，间隔与日均自洽")
+                f"{n} 条 / {len(series)} 只；{dist_s}；整分整秒、间隔自洽、无切换残留")
 
 
 # ---------------------------------------------------------------- C5 统计类内部一致
@@ -475,13 +555,20 @@ def c7_freshness(con, rep: Report) -> None:
 
 # ---------------------------------------------------------------- C8 抽样对拍
 
-def c8_online(con, rep: Report, symbols: list, seed: int) -> None:
+def c8_online(con, rep: Report, symbols: list, seed: int, funding_n: int = 2) -> None:
+    """C8：`--online` 抽样对拍 —— ① K 线逐位 ② **资金费集合**（缺条的唯一判据）。"""
     try:
         import _cryptosrc as CS
     except Exception as e:                                    # noqa: BLE001
         rep.add("C8", "抽样对拍", "SKIP", f"无法导入 _cryptosrc：{e}")
         return
-    http = CS.HttpClient(budget_s=120.0, pause=0.1)
+    http = CS.HttpClient(budget_s=180.0, pause=0.1)
+    _c8_kline(con, rep, CS, http, symbols, seed)
+    _c8_funding(con, rep, CS, http, symbols, seed, funding_n)
+
+
+def _c8_kline(con, rep: Report, CS, http, symbols: list, seed: int) -> None:
+    """C8① 抽一个 (标的, 完整日)，重拉源站逐位比 OHLCV。"""
     # 抽一个(标的, 完整日)组合
     today = datetime.now(timezone.utc).date()
     rows = con.execute(
@@ -520,23 +607,78 @@ def c8_online(con, rep: Report, symbols: list, seed: int) -> None:
         rep.add("C8", "抽样对拍", "PASS", f"{sym} {day} {len(api)} 行逐位一致")
 
 
+def _c8_funding(con, rep: Report, CS, http, symbols: list, seed: int, n_pick: int) -> None:
+    """C8② 资金费**集合对拍**（2026-10-03 新增）—— 唯一能发现"缺条"的判据。
+
+    离线判据（C4）分不清"交易所切周期"与"我们丢条"：8h 日程上缺一条 = 16h 间隔，
+    与 3h/6h 一类切换残留**长得一样**。这里按时刻**集合逐位比**，多一条少一条都报。
+
+    ⚠️ 端点语义**实测**（2026-10-03，两者都与直觉相反）：
+      · `endTime` 是**排他**的 —— `[00:00, 00:00]` 返回 0 条、`[16:00, 00:00]` 只回 16:00
+        ⇒ **右端 `+1s` 才是闭区间**（本函数即照此写）；
+      · 窗口内记录数 > `limit` 时返回的是**最早**的 `limit` 条（`BTCUSDT` 全窗口首条
+        = 库首 2019-09-10 08:00）⇒ **前向游标在本端点是对的**；
+        这与 `/futures/data/*`（返回"最近 500 条"、必须倒序分页）**恰好相反**。
+    """
+    cand = con.execute(
+        "SELECT symbol, min(funding_time) lo, max(funding_time) hi FROM funding "
+        "WHERE (? = [] OR symbol IN (SELECT unnest(?))) GROUP BY 1 "
+        "HAVING count(*) > 8 ORDER BY 1", [symbols, symbols]).fetchall()
+    if not cand:
+        rep.add("C8", "资金费对拍", "SKIP", "funding 里没有可抽的标的")
+        return
+    rnd = random.Random(seed + 7)
+    for sym, lo, hi in rnd.sample(cand, min(n_pick, len(cand))):
+        span = (hi - lo).days
+        if span <= 30:
+            s, e = lo, hi
+        else:
+            s = lo + timedelta(days=rnd.randint(0, span - 30))
+            e = s + timedelta(days=30)
+        try:
+            src = CS.binance_funding(http, sym, s, e + timedelta(seconds=1))
+        except Exception as ex:                                # noqa: BLE001
+            rep.add("C8", "资金费对拍", "WARN",
+                    f"源站不可达（{str(ex)[:80]}）—— 检查代理 {CS.DEFAULT_PROXY}")
+            return
+        db = {r[0] for r in con.execute(
+            "SELECT funding_time FROM funding WHERE symbol=? AND funding_time>=? "
+            "AND funding_time<=?", [sym, s, e]).fetchall()}
+        ss = {r[0] for r in src}
+        only_s, only_d = sorted(ss - db), sorted(db - ss)
+        if only_s or only_d:
+            rep.add("C8", "资金费对拍", "FAIL",
+                    f"{sym} {s.date()}~{e.date()}：**源站多 {len(only_s)} / 库多 {len(only_d)}**"
+                    f"（源多首例 {only_s[:1]}、库多首例 {only_d[:1]}）")
+        else:
+            rep.add("C8", "资金费对拍", "PASS",
+                    f"{sym} {s.date()}~{e.date()} {len(ss)} 条按时刻集合逐位一致")
+
+
 # ---------------------------------------------------------------- 离线自证
 
 def selftest() -> int:
-    """C7 覆盖判据的**离线自证**（2026-10-03 review CD-CR-04）。
+    """离线判据自证（**不连库、不联网、秒级**）：C7 覆盖 + C4 资金费结构。
 
     为什么放在本文件内：`落地回归.py` 在本轮修复期间**有并发写方**（B1-residual 那条线
     的未提交改动在里面）—— 往里塞用例会把别人的未提交改动一起卷进提交、或把它回退。
-    判据已做成纯函数，故自证只需喂**离线构造**的逐标的最后 ts：不连库、不联网、秒级。
-    跑法：`python 加密质检.py --selftest`（rc=0 通过 / 1 有红）。
+    判据已做成纯函数（`symbol_coverage` / `funding_structure`），故自证只需喂**离线构造**
+    的序列。跑法：`python 加密质检.py --selftest`（rc=0 通过 / 1 有红）。
 
-    四例（前两例是修前的**真实现状**，后两例防误报）：
+    C7 四例（前两例是修前的**真实现状**，后两例防误报）：
       ① 现状：507 只落后 24h、21 只贴住水位 ⇒ 必须 WARN（修前"三处看门狗全绿"）
       ② 事实必须打出 `覆盖 21/528 只`（不可见的正是这个数）
       ③ 同批次抖动（≤6h；实测 1h 的 07:00 / 08:00 两簇）⇒ 不得误报
       ④ 1m 现状（只 21 只有数据、且都贴住水位）⇒ PASS，但覆盖事实照样可见
+
+    C4 五例（2026-10-03 重定）：
+      ⑤ 周期切换残留（种类 `[1,3,4,8]`，1000XECUSDT 的真实形状）⇒ **不得 FAIL**（旧判据在此假阳性）
+      ⑥ 干净 8h 全史 ⇒ 无观测项（走 PASS 分支）
+      ⑦ 间隔众数 12h ⇒ FAIL（非法周期仍抓得住）
+      ⑧ 非整小时间隔 90min ⇒ FAIL（时钟/乱序仍抓得住）
+      ⑨ `>24h` 空洞 ⇒ 记成观测项（不 FAIL）且事实可见
     """
-    from datetime import datetime, timedelta
+    from datetime import date, datetime, timedelta
 
     base = datetime(2026, 10, 3, 0, 0, 0)
     rows_now = [(f"S{i:03d}", base - timedelta(days=1)) for i in range(507)]
@@ -558,8 +700,44 @@ def selftest() -> int:
          cv_1m["status"] == "PASS" and "覆盖 21/528 只" in cv_1m["detail"],
          cv_1m["detail"]),
     ]
+
+    # ---- C4（2026-10-03 重定）：结构层判 FAIL、观测层只记事实
+    def mk(start, spec):
+        """`spec = [(条数, 间隔分钟), …]` → `series`（首条 gap=None）。"""
+        t, s = start, [(start, None)]
+        for cnt, gm in spec:
+            for _ in range(cnt):
+                t = t + timedelta(minutes=gm)
+                s.append((t, gm))
+        return s
+
+    _d = date(2026, 10, 3)
+    # ⑤ 1000XECUSDT 的真实形状：8h → 每小时一段 → 3h 残留 → 4h → 8h
+    f_switch = funding_structure(
+        mk(datetime(2026, 7, 1), [(20, 480), (10, 60), (1, 180), (10, 240), (10, 480)]), _d)
+    f_clean = funding_structure(mk(datetime(2026, 1, 1), [(60, 480)]), _d)          # ⑥
+    f_badmode = funding_structure(mk(datetime(2026, 1, 1), [(60, 720)]), _d)        # ⑦ 12h
+    f_odd = funding_structure(mk(datetime(2026, 1, 1), [(60, 90)]), _d)             # ⑧ 90min
+    f_hole = funding_structure(                                                     # ⑨ 60 天空洞
+        mk(datetime(2026, 1, 1), [(10, 480), (1, 60 * 24 * 60), (10, 480)]), _d)
+    cases += [
+        ("C4 周期切换残留（种类 [1,3,4,8]）不再 FAIL —— 旧判据在此假阳性",
+         not f_switch["problems"] and f_switch["kinds"] == [1.0, 3.0, 4.0, 8.0],
+         f"problems={f_switch['problems']} kinds={f_switch['kinds']}"),
+        ("C4 干净 8h 全史 ⇒ 无观测项（走 PASS 分支）",
+         not f_clean["problems"] and f_clean["kinds"] == [8.0]
+         and f_clean["n_bad_days"] == 0 and not f_clean["holes"],
+         f"kinds={f_clean['kinds']} bad_days={f_clean['n_bad_days']}"),
+        ("C4 间隔众数 12h ⇒ FAIL（非法周期仍抓得住）",
+         bool(f_badmode["problems"]), f"problems={f_badmode['problems']}"),
+        ("C4 非整小时间隔 90min ⇒ FAIL（时钟/乱序仍抓得住）",
+         bool(f_odd["problems"]), f"problems={f_odd['problems']}"),
+        ("C4 >24h 空洞 ⇒ 记成观测项（不 FAIL）且事实可见",
+         not f_hole["problems"] and len(f_hole["holes"]) == 1 and f_hole["mode_h"] == 8.0,
+         f"holes={[(str(t.date()), f'{gm / 1440:.0f}天') for t, gm in f_hole['holes']]}"),
+    ]
     bad = 0
-    out("【C7 覆盖判据离线自证（CD-CR-04）】")
+    out("【离线判据自证（C7 覆盖 / C4 资金费结构）】")
     for label, cond, detail in cases:
         out(f"  {'✓' if cond else '✗'} {label} —— {detail}")
         bad += 0 if cond else 1
@@ -576,6 +754,7 @@ def main(argv: list) -> int:
     online = "--online" in argv
     symbols: list = []
     seed = 20261002
+    funding_n = 2                     # C8② 资金费对拍抽样只数（--funding-xcheck 覆盖）
     i = 0
     while i < len(argv):
         a = argv[i]
@@ -585,6 +764,10 @@ def main(argv: list) -> int:
             continue
         if a == "--seed":
             seed = int(argv[i + 1])
+            i += 2
+            continue
+        if a == "--funding-xcheck":
+            funding_n = max(0, int(argv[i + 1]))
             i += 2
             continue
         i += 1
@@ -607,7 +790,7 @@ def main(argv: list) -> int:
     c7_coverage(con, rep)          # CD-CR-04：逐 freq 的标的覆盖（事实必须可见）
     c7_freshness(con, rep)
     if online:
-        c8_online(con, rep, symbols, seed)
+        c8_online(con, rep, symbols, seed, funding_n)
     else:
         rep.add("C8", "抽样对拍", "SKIP", "未加 --online（离线模式不打网络）")
     con.close()
@@ -640,5 +823,6 @@ def emit(as_json: bool, rep: Report, t0: float) -> int:
 
 if __name__ == "__main__":
     guard_argv(_KNOWN_FLAGS, __doc__,
-               value_flags=("--symbols", "--seed"), command=CMD, allow_positional=False)
+               value_flags=("--symbols", "--seed", "--funding-xcheck"),
+               command=CMD, allow_positional=False)
     sys.exit(main(sys.argv[1:]))
