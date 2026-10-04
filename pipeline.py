@@ -323,6 +323,20 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         if "fill_mode" not in pl:
             fill_mode = "next_open"
         _cf = crypto_freq(bars_in)
+        # 🔴 **成本/成交口径透传（2026-10-04 实盘保真轮）**：此前策略层**从不传**
+        # `--taker-rate/--maker-rate/--slippage`（只有 xcheck 测试手搓 exe 时传），
+        # 于是所有人的回测都跑在"开仓 taker、平仓 maker、两侧各吃 5bp 滑点"这一套
+        # **未文档化也没人选择过**的假设上。实测敏感度（5m 双向 1337 笔）：
+        # 平仓改 taker ⇒ 总收益 −3.02pp；滑点关掉 ⇒ −21.73% → −10.75%（10.98pp）。
+        # ⇒ 让调用侧能显式指定，并把这些值**回显进产物**（引擎 `crypto.costs`）。
+        #   缺省仍走引擎缺省（参考实现口径）—— 不改历史 run 的语义，但可一键贴近实盘。
+        for _k, _flag in (("taker_rate", "--taker-rate"), ("maker_rate", "--maker-rate"),
+                          ("slippage", "--slippage"), ("exit_fill", "--exit-fill"),
+                          ("liq_fee_rate", "--liq-fee-rate")):
+            if pl.get(_k) is not None:
+                crypto_extra += [_flag, str(pl[_k])]
+        if pl.get("liq_forfeit_margin"):
+            crypto_extra.append("--liq-forfeit-margin")
         # 守卫①：**两域不混跑**。universe 里同时出现 crypto: 与 pool:/裸代码 = 配置矛盾
         # （一个回测只能属于一个市场），fail-closed 而不是"忽略另一边的项"。
         from .universe import crypto_symbols_of
@@ -533,7 +547,11 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     from .managed_crypto import run_manage_crypto
 
     entries = str(out_dir / "entries.parquet")
-    info = run_to_parquet(strat, bars, entries, ind=pl.get("ind"), ind_sql=ind_sql)
+    # allow_short：**加密域专属**（2026-10-03）—— 信号值域扩为 {-1,0,1}（目标方向），
+    # 反手发两条同刻决策（step=0 平旧 + reduce_only / step=1 开新）。A 股传 False ⇒
+    # SQL 与输出 schema 逐位不变。
+    info = run_to_parquet(strat, bars, entries, ind=pl.get("ind"), ind_sql=ind_sql,
+                          allow_short=(market == "crypto"))
     entries_df = _clip(pd.read_parquet(entries))
     if is_intraday_lake_spec(intraday_in):   # 分钟快照：种子=buy 边沿 (码,日) 对（出场/重试/defer 由 41 日窗覆盖）
         bars_intraday, _m = materialize_intraday(
@@ -548,10 +566,20 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         # entries.time 带时刻后 merge 的 _to_td 不再 normalize，manage 的分钟卖出决策可直达引擎。
         entries_df["time"] = (pd.to_datetime(entries_df["time"])
                               + pd.Timedelta(hours=15))
-    # 试跑只喂**买入**（manage 接管出场：信号下跌沿不进试跑，否则试跑持仓被信号卖平）
-    buys = entries_df.loc[entries_df["action"] == "buy"]
+    # 试跑只喂**开仓类**决策（manage 接管出场：平仓类不进试跑，否则试跑持仓被信号平掉）。
+    # - A 股（单向）：开仓类 == `action=='buy'` —— **既有行为逐位不变**
+    # - 加密（双向，2026-10-03）：开仓类由 runner 标 `note='sig:open'`。⚠️ 只按
+    #   `action=='buy'` 会**漏掉全部空头**（开空是 sell）⇒ 锚点态没有空头持仓
+    #   ⇒ 空头出场决策缺失 = 孤儿空头仓位（与 §11.1 同类失效）。
+    if market == "crypto":
+        buys = entries_df.loc[entries_df["note"].astype(str) == "sig:open"]
+        _no_entry_msg = ("信号未产生任何开仓边沿（note='sig:open' 行）—— 检查 signals 的"
+                         "目标方向取值（1=持多 / -1=持空）与预热门槛")
+    else:
+        buys = entries_df.loc[entries_df["action"] == "buy"]
+        _no_entry_msg = "信号未产生任何买入边沿（entries 无 buy 行）"
     if buys.empty:
-        raise BadArgs("信号未产生任何买入边沿（entries 无 buy 行）")
+        raise BadArgs(_no_entry_msg)
     entries_buy = str(out_dir / "entries_buy.parquet")
     write_decisions(buys, bars, entries_buy, t_ty=t_ty)
     if t_ty is None:
@@ -592,7 +620,27 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         state_in = ref_state if ref_state is not None else cur_state
         if market == "crypto":
             # 加密：单开的状态读取与 ctx（锚点规划/分钟推演是 A 股专用，不适用）
-            mgr = run_manage_crypto(strat, state_in, bars_path=bars)
+            #
+            # 🔴 **持仓锚点恒用首轮幻想态 `state_dir`，权益用当前轮 `state_in`**
+            # （2026-10-03 修的结构性缺陷，与 A 股 `run_manage(..., anchors_dir=state_dir)`
+            # 同构）：原先两者都用随轮次变化的 `state_in` ⇒ 第 2 轮起 manage 看到的持仓
+            # 是"上一轮决策已平掉的" ⇒ 对已平标的**不再发出场决策**，而终跑里它们又被买入
+            # ⇒ 孤儿仓位永不平仓（实测 BEAMXUSDT −86% 持有 696 天、最大回撤 69.6%）。
+            #
+            # ⚠️ **但"恒用幻想态"本身在细粒度上有代价**（2026-10-03 5m 轮实测）：
+            # 首轮试跑**只喂买入**⇒ 幻想态仓位**永不主动平仓**，实测 5m 下 BTC 持有 **28 天**、
+            # ETH 3 天，而真实态只持有 **1 小时** ⇒ manage 的出场判断退化成"接手即平掉"
+            # （改止损阈值 0.45%→2% 后决策**逐位相同**，因为接手时大多已亏 >2%）。
+            # ⇒ 新增开关 `pl["crypto_anchor"]`：
+            #   - `"trial"`（**缺省，既有行为**）：恒用首轮幻想态 —— 决策集按构造确定、
+            #     必然收敛；A 股与既有 run 行为逐位不变。
+            #   - `"prev"`：第 1 轮用幻想态，此后用**上一轮真实态** ⇒ 迭代趋向不动点
+            #     （参考态 ≈ 终态），出场判断基于真实持仓；孤儿仓位的出场单由
+            #     **`reduce_only` 拒单**守门（不会误开仓），收敛性由 `stable` 判定可观测。
+            _anchor_mode = str(pl.get("crypto_anchor") or "trial")
+            _anchor = str(state_dir) if (i == 0 or _anchor_mode != "prev") else cur_state
+            mgr = run_manage_crypto(strat, _anchor, bars_path=bars,
+                                    equity_state_dir=state_in)
         else:
             mgr = run_manage(strat, state_in, bars_path=bars, anchors_dir=str(state_dir),
                              bars_intraday_path=bars_intraday,
