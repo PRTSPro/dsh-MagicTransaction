@@ -57,7 +57,7 @@ v1 迁移（b2_foundation.py）只搬了入场 + 15 根到期（无状态部分�
 CONFIG = {
     "name": "b2_managed",
     "freq": "day",
-    "universe": ["pool:csi800_real"],   # §5.7 一行真实引用（股票池库 = F:\A-data\ducklake_pools\，2026-09-29 DuckLake 化）
+    "universe": ["pool:csi800_real"],   # §5.7 一行真实引用（股票池库 = E:\A-data\ducklake_pools\，2026-09-29 DuckLake 化）
     # 2026-10-01 全项目 review 补齐（原缺 → 本文件在 bars="lake" 下**直接 bad_args 跑不动**，
     # 且没有任何"已过期"标注，按名字看它最像 B2 正身、最容易踩）：
     # `bars="lake"` 要求 CONFIG 声明 fin_sql（sources.py::lake_ind_sql 的守门），且

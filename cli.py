@@ -21,7 +21,7 @@ SCHEMA = 1
 USAGE = r"""\
 strategy —— A-data 策略层 CLI（阶段 5：研发循环）
 
-⚠ 运行位置：须在 F:\A-data\apps 目录下执行（或设 PYTHONPATH=F:\A-data\apps），
+⚠ 运行位置：须在 E:\A-data\apps 目录下执行（或设 PYTHONPATH=E:\A-data\apps），
    否则报 "No module named strategy"（2026-09-30 CLI 审计 P2-4 登记）。
 
 用法：
@@ -43,7 +43,7 @@ strategy —— A-data 策略层 CLI（阶段 5：研发循环）
 step backtest 自动管线（payload 带 strategy/bars 时）：
   loader → run_to_parquet → strategy.exe backtest（close 模式 + defer0）→ 摘 perf/stats 存快照/台账
 
-回测产物（规范正本 apps/strategy/reports.py；产物区 F:\A-data\报告\回测）：
+回测产物（规范正本 apps/strategy/reports.py；产物区 E:\A-data\报告\回测）：
   python -m strategy runs list [策略名] [--root DIR] [--json]
                                 列出运行记录（名称/模式/区间/收益/回撤/夏普/成交）
 

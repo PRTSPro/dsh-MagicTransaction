@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 r"""universe 测试（方案 §5.7）：语法校验 / 解析与指纹 / loader 集成 / Rust 规则对拍。
 
-跑法：%PY% F:\A-data\apps\strategy\tests\test_universe.py
-池库（2026-09-29 起 DuckLake：F:\A-data\ducklake_pools\catalog.db；ADATA_DB_MODE=legacy
+跑法：%PY% E:\A-data\apps\strategy\tests\test_universe.py
+池库（2026-09-29 起 DuckLake：E:\A-data\ducklake_pools\catalog.db；ADATA_DB_MODE=legacy
 回落旧 pools.duckdb）缺席时相关用例打印 SKIP（语法用例不依赖库）。
 """
 from __future__ import annotations
@@ -14,7 +14,7 @@ from datetime import date
 
 import duckdb
 
-sys.path.insert(0, r"F:\A-data\apps")
+sys.path.insert(0, r"E:\A-data\apps")
 
 from strategy.errors import BadArgs  # noqa: E402
 from strategy.loader import loads  # noqa: E402

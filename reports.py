@@ -3,7 +3,7 @@
 
 **命名正本 = 本模块 build_run_dir_name / parse_run_dir_name；改命名先改这里。**
 
-产物区（默认）: `F:\\A-data\\报告\\回测\\<策略名>\\<运行时刻>_<区间起>-<区间止>_<模式>\\`
+产物区（默认）: `E:\\A-data\\报告\\回测\\<策略名>\\<运行时刻>_<区间起>-<区间止>_<模式>\\`
 - 运行时刻 = 报告生成时间（`YYYYMMDD_HHMMSS`，字典序即时间序）
 - 区间 = **实际交易日首末**（与 metrics.json 的 start/end 一致）
 - 模式 ∈ `full` | `rolling` | `signal`
@@ -41,9 +41,9 @@ from pathlib import Path
 __all__ = ["DEFAULT_ROOT", "build_run_dir_name", "parse_run_dir_name", "write_run_artifacts",
            "list_runs", "ensure_root_readme"]
 
-DEFAULT_ROOT = r"F:\A-data\报告\回测"
-INDEX_DB = r"F:\A-data\ducklake_idx"     # 指数日线库（2026-09-29 DuckLake 化：catalog.db + parquet 数据）
-# 旧单体库 F:\A-data\index.duckdb 保留作回滚（_index_curve 仍认 *.duckdb 路径形态）
+DEFAULT_ROOT = r"E:\A-data\报告\回测"
+INDEX_DB = r"E:\A-data\ducklake_idx"     # 指数日线库（2026-09-29 DuckLake 化：catalog.db + parquet 数据）
+# 旧单体库 E:\A-data\index.duckdb 保留作回滚（_index_curve 仍认 *.duckdb 路径形态）
 DEFAULT_INDEX = "000300.SH"              # 缺省指数基准：沪深300（库内无中证800/000906）
 _RUN_RE = re.compile(r"^(\d{8}_\d{6})_(\d{8})-(\d{8})_(full|rolling|signal)$")
 _LEGACY_RE = re.compile(r"^(\d{8}_\d{6})_(full|rolling|signal)$")
@@ -230,7 +230,7 @@ def write_run_artifacts(
     # 与报告的加密专属段共用它；只在报告段定义会让 run_meta 取不到（而 NameError 会被
     # `_emit_report` 的 except 吞成 report_error ⇒ **静默丢产物**，本仓库踩过同款）。
     _is_crypto = str(market) == "crypto"
-    exe = os.environ.get("STRATEGY_EXE", r"F:\A-data\scripts\md_tools\target\release\strategy.exe")
+    exe = os.environ.get("STRATEGY_EXE", r"E:\A-data\scripts\md_tools\target\release\strategy.exe")
     # 2026-09-24 review：快照常带预热余量（区间早于 start）→ 曲线按目录声称的区间裁剪
     def _in_range(d: str) -> bool:
         k = str(d).replace("-", "")

@@ -8,7 +8,7 @@ r"""策略层阶段 2 验收测试（自写断言，无 pytest 依赖 —— ven
 ④ 非法策略 → bad_args
 外加：边沿触发语义、ctx.sql 与 pandas 对拍、信号契约校验。
 
-用法：F:\A-data\.venv\Scripts\python.exe tests\run_tests.py [--full]
+用法：E:\A-data\.venv\Scripts\python.exe tests\run_tests.py [--full]
 """
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ import time
 import numpy as np
 import pandas as pd
 
-sys.path.insert(0, r"F:\A-data\apps")
+sys.path.insert(0, r"E:\A-data\apps")
 
 from strategy import BadArgs, apply_params_override, load, loads, run, run_to_parquet  # noqa: E402
 
@@ -247,8 +247,8 @@ def test_perf_single() -> None:
         con = duckdb.connect()
         con.execute("LOAD ducklake")
         con.execute("LOAD sqlite")
-        con.execute("ATTACH 'ducklake:sqlite:F:/A-data/ducklake/catalog.db' "
-                    "AS bizck (DATA_PATH 'F:/A-data/ducklake/data', READ_ONLY)")
+        con.execute("ATTACH 'ducklake:sqlite:E:/A-data/ducklake/catalog.db' "
+                    "AS bizck (DATA_PATH 'E:/A-data/ducklake/data', READ_ONLY)")
         df = con.execute(
             "SELECT ts_code, trade_date AS time, open, high, low, close, vol, amount "
             "FROM bizck.day_adj WHERE ts_code='600519.SH' ORDER BY trade_date").df()
@@ -286,8 +286,8 @@ def test_perf_full_market() -> None:
         con = duckdb.connect()
         con.execute("LOAD ducklake")
         con.execute("LOAD sqlite")
-        con.execute("ATTACH 'ducklake:sqlite:F:/A-data/ducklake/catalog.db' "
-                    "AS bizck (DATA_PATH 'F:/A-data/ducklake/data', READ_ONLY)")
+        con.execute("ATTACH 'ducklake:sqlite:E:/A-data/ducklake/catalog.db' "
+                    "AS bizck (DATA_PATH 'E:/A-data/ducklake/data', READ_ONLY)")
         con.execute("PRAGMA memory_limit='4GB'")     # AGENTS.md 硬约束 8：测试脚本 4GB 级起步
         con.execute("PRAGMA threads=4")
         con.execute(f"PRAGMA temp_directory='{tmp}'")

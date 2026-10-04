@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pandas as pd
 
-sys.path.insert(0, r"F:\A-data\apps")
+sys.path.insert(0, r"E:\A-data\apps")
 
 from strategy.errors import BadArgs  # noqa: E402
 from strategy.managed_crypto import (  # noqa: E402
@@ -27,7 +27,7 @@ from strategy.managed_crypto import (  # noqa: E402
 )
 
 PASS = FAIL = 0
-CRYPTO_CATALOG = Path(r"F:\A-data\ducklake_crypto\catalog.db")
+CRYPTO_CATALOG = Path(r"E:\A-data\ducklake_crypto\catalog.db")
 TMP = Path(tempfile.gettempdir()) / "_adata_crypto_manage_test"
 
 
@@ -413,7 +413,7 @@ print("\n== ⑥ 端到端：真跑一次加密两遍管线 ==")
 if not CRYPTO_CATALOG.exists():
     print("  [SKIP] ducklake_crypto 不存在")
 else:
-    ex = Path(r"F:\A-data\apps\strategy\examples\crypto\crypto_manage_demo.py")
+    ex = Path(r"E:\A-data\apps\strategy\examples\crypto\crypto_manage_demo.py")
     if not ex.exists():
         print("  [SKIP] 示例策略不存在")
     else:

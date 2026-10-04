@@ -24,8 +24,8 @@ oracle 从"权重 × 收益率"直接累乘净值，完全不碰撮合、费用�
 净值路径**逐点**比较（相对误差 ≤ 1e-9）。差异必须能被某条约束逐条解释，
 否则就是引擎或 oracle 有一侧错了 —— 不许"差不多就行"。
 
-跑法（**须在 F:\A-data\apps 下**）：
-    F:\A-data\.venv\Scripts\python.exe F:\A-data\工作区\加密支持_20261002\_xcheck_crypto.py
+跑法（**须在 E:\A-data\apps 下**）：
+    E:\A-data\.venv\Scripts\python.exe E:\A-data\工作区\加密支持_20261002\_xcheck_crypto.py
 """
 from __future__ import annotations
 
@@ -35,14 +35,14 @@ import sys
 import tempfile
 from pathlib import Path
 
-sys.path.insert(0, r"F:\A-data\apps")
+sys.path.insert(0, r"E:\A-data\apps")
 
 import duckdb  # noqa: E402
 
 from strategy import returns_oracle  # noqa: E402
 
-EXE = r"F:\A-data\scripts\md_tools\target\release\strategy.exe"
-OUT = Path(r"F:\A-data\apps\strategy\tests\_xcheck_out")
+EXE = r"E:\A-data\scripts\md_tools\target\release\strategy.exe"
+OUT = Path(r"E:\A-data\apps\strategy\tests\_xcheck_out")
 SYM = "BTCUSDT"
 START, END = "20250101", "20250601"      # 半年，够长且跑得快
 
@@ -65,7 +65,7 @@ def main() -> int:
         print(f"SKIP：引擎二进制不存在 {EXE}（先 build.py build --release）")
         print("结果：PASS=0 FAIL=0")
         return 0
-    if not Path(r"F:\A-data\ducklake_crypto\catalog.db").exists():
+    if not Path(r"E:\A-data\ducklake_crypto\catalog.db").exists():
         print("SKIP：ducklake_crypto 不存在")
         print("结果：PASS=0 FAIL=0")
         return 0

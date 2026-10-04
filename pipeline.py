@@ -23,7 +23,7 @@ from .sources import INTRADAY_KLINE_RETIRED_MSG, KLINE_RETIRED_MSG
 
 STRATEGY_EXE = os.environ.get(
     "STRATEGY_EXE",
-    r"F:\A-data\scripts\md_tools\target\release\strategy.exe",
+    r"E:\A-data\scripts\md_tools\target\release\strategy.exe",
 )
 
 
@@ -154,7 +154,7 @@ def _emit_report(res: dict, *, strat, strategy_path: str, bars: str, out_dir, pl
                  start, end, fill_mode: str) -> None:
     r"""按规范落盘回测产物（正本 apps/strategy/reports.py）；`report_root=None` 显式跳过。
 
-    默认写入 F:\A-data\报告\回测\<策略名>\<时刻>_<区间>_<模式>\；
+    默认写入 E:\A-data\报告\回测\<策略名>\<时刻>_<区间>_<模式>\；
     测试传 report_root=None 避免污染产物区。
     """
     if "report_root" in pl and pl["report_root"] is None:

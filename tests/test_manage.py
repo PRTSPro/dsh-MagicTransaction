@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """manage 契约测试（契约 §3-§6.2）：ctx 原语 / merge 规则 / 事件驱动 / 两遍管线端到端。
 
-跑法：%PY% F:\A-data\apps\strategy\tests\test_manage.py
+跑法：%PY% E:\A-data\apps\strategy\tests\test_manage.py
 需要 strategy.exe（build.py build --release）；缺失时端到端用例 SKIP。
 """
 from __future__ import annotations
@@ -10,7 +10,7 @@ import os
 import sys
 import tempfile
 
-sys.path.insert(0, r"F:\A-data\apps")
+sys.path.insert(0, r"E:\A-data\apps")
 
 import pandas as pd  # noqa: E402
 

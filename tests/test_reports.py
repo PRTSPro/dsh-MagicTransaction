@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 r"""回测产物规范测试（reports.py + runs list CLI）。
 
-跑法：%PY% F:\A-data\apps\strategy\tests\test_reports.py
+跑法：%PY% E:\A-data\apps\strategy\tests\test_reports.py
 """
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ import tempfile
 from contextlib import redirect_stdout
 from datetime import datetime
 
-sys.path.insert(0, r"F:\A-data\apps")
+sys.path.insert(0, r"E:\A-data\apps")
 
 from strategy import cli  # noqa: E402
 from strategy.reports import (  # noqa: E402

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 r"""加密域策略层测试（2026-10-02）：源判定 / universe 语法 / 装配口径 / 市场路由 / 守卫。
 
-跑法：%PY% F:\A-data\apps\strategy\tests\test_crypto.py
+跑法：%PY% E:\A-data\apps\strategy\tests\test_crypto.py
 依赖 ducklake_crypto 的用例在库缺席时打印 SKIP（语法/守卫用例不依赖库）。
 
 🔴 本套件里最要紧的两条（都是"静默错"的典型）：
@@ -16,7 +16,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-sys.path.insert(0, r"F:\A-data\apps")
+sys.path.insert(0, r"E:\A-data\apps")
 
 from strategy.errors import BadArgs  # noqa: E402
 from strategy.sources import (  # noqa: E402
@@ -28,8 +28,8 @@ from strategy.sources import (  # noqa: E402
 from strategy.universe import crypto_symbols_of, validate_universe  # noqa: E402
 
 PASS = FAIL = 0
-CRYPTO_CATALOG = Path(r"F:\A-data\ducklake_crypto\catalog.db")
-TMP = Path(r"F:\A-data\工作区\加密支持_20261002\_test_crypto_out")
+CRYPTO_CATALOG = Path(r"E:\A-data\ducklake_crypto\catalog.db")
+TMP = Path(r"E:\A-data\工作区\加密支持_20261002\_test_crypto_out")
 
 
 def ok(desc: str, cond: bool, detail: object = "") -> None:
@@ -184,7 +184,7 @@ def main() -> int:
     try:
         try:
             _pl.run_backtest_pipeline({
-                "strategy": r"F:\A-data\apps\strategy\examples\crypto\crypto_momentum.py",
+                "strategy": r"E:\A-data\apps\strategy\examples\crypto\crypto_momentum.py",
                 "bars": "crypto:1h", "out_dir": str(TMP / "route"),
                 "report_root": None, "period": ("20260101", "20261002"),
             })
@@ -215,7 +215,7 @@ def main() -> int:
     try:
         try:
             _pl.run_backtest_pipeline({
-                "strategy": r"F:\A-data\apps\strategy\examples\crypto\crypto_momentum.py",
+                "strategy": r"E:\A-data\apps\strategy\examples\crypto\crypto_momentum.py",
                 "bars": "crypto:1h", "out_dir": str(TMP / "route_fr"),
                 "report_root": None, "period": ("20260101", "20261002"),
                 "funding_rate": 0.0,

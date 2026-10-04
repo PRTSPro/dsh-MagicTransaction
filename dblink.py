@@ -27,10 +27,10 @@ import os
 
 from .errors import BadArgs
 
-LAKE_CATALOG = r"F:/A-data/ducklake/catalog.db"
-LAKE_DATA = r"F:/A-data/ducklake/data"
+LAKE_CATALOG = r"E:/A-data/ducklake/catalog.db"
+LAKE_DATA = r"E:/A-data/ducklake/data"
 # 物化事件表的重建正本（口径 SQL 在 apps/strategy/fin_sql/fin_point_views.sql）
-POINT_REBUILD_CMD = r'F:\A-data\.venv\Scripts\python.exe F:\A-data\scripts\v2\落地\财务时点事件落地.py'
+POINT_REBUILD_CMD = r'E:\A-data\.venv\Scripts\python.exe E:\A-data\scripts\v2\落地\财务时点事件落地.py'
 
 
 # ---- 指数日线库（ducklake_idx，2026-09-29 由 index.duckdb 迁入）----
@@ -39,7 +39,7 @@ POINT_REBUILD_CMD = r'F:\A-data\.venv\Scripts\python.exe F:\A-data\scripts\v2\�
 def _lakedb():
     """取 v2 共享层 lakedb（该目录不在包路径内，按需入 sys.path；import 有模块缓存）。"""
     import sys
-    v2 = r"F:\A-data\scripts\v2"
+    v2 = r"E:\A-data\scripts\v2"
     if v2 not in sys.path:
         sys.path.insert(0, v2)
     import lakedb
@@ -49,23 +49,23 @@ def _lakedb():
 _IDX = _lakedb().LAKES["idx"]
 IDX_CATALOG = str(_IDX.catalog).replace("\\", "/")
 IDX_DATA = str(_IDX.data).replace("\\", "/")
-IDX_LEGACY = str(_IDX.legacy).replace("\\", "/")   # 旧 F:\A-data\index.duckdb —— 保留作回滚，勿删
+IDX_LEGACY = str(_IDX.legacy).replace("\\", "/")   # 旧 E:\A-data\index.duckdb —— 保留作回滚，勿删
 
 # ---- 财务库（ducklake_fin，2026-09-29 由 financial.duckdb 迁入）----
 _FIN = _lakedb().LAKES["fin"]
 FIN_CATALOG = str(_FIN.catalog).replace("\\", "/")
 FIN_DATA = str(_FIN.data).replace("\\", "/")
-FIN_DB = _FIN.legacy        # 旧 F:\A-data\financial.duckdb —— 保留作回滚，勿删
+FIN_DB = _FIN.legacy        # 旧 E:\A-data\financial.duckdb —— 保留作回滚，勿删
 
 # ---- 指标库（ducklake_ind，2026-09-29 由 indicators.duckdb 迁入）----
 # 旧口径：消费侧连 ⑨b 手工刷新的只读镜像 mirror\indicators.duckdb —— 那是"单体库写时独占、
 # 常驻读者会挡住 build-ind"的绕行方案；DuckLake 原生 MVCC 读写并发，镜像失去存在理由，
 # 消费侧默认改挂权威 lake（镜像目录退役；旧单体库 indicators.duckdb 保留作回滚，勿删）。
 _IND = _lakedb().LAKES["ind"]
-IND_LAKE_DIR = str(_IND.catalog.parent).replace("\\", "/")   # F:/A-data/ducklake_ind
+IND_LAKE_DIR = str(_IND.catalog.parent).replace("\\", "/")   # E:/A-data/ducklake_ind
 IND_CATALOG = str(_IND.catalog).replace("\\", "/")
 IND_DATA = str(_IND.data).replace("\\", "/")
-IND_LEGACY = str(_IND.legacy).replace("\\", "/")   # F:/A-data/indicators.duckdb
+IND_LEGACY = str(_IND.legacy).replace("\\", "/")   # E:/A-data/indicators.duckdb
 # 消费侧覆盖开关：以 .duckdb 结尾 → 旧单体库（回滚/对拍）；否则视为 DuckLake 目录；未设 → 权威 lake
 IND_DB_ENV = "STRATEGY_IND_DB"
 

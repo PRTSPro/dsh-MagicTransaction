@@ -2,7 +2,7 @@
 r"""研发循环状态机测试（阶段 5 验收）：审阅门 / 超时默认 / 续跑 / 台账 seq / 自动回测管线。
 
 独立于 run_tests.py（该文件曾因三引号嵌套损坏过，拆开更稳）。
-用法：F:\A-data\.venv\Scripts\python.exe tests\test_loop.py
+用法：E:\A-data\.venv\Scripts\python.exe tests\test_loop.py
 """
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import tempfile
 from datetime import datetime, timedelta
 from pathlib import Path
 
-sys.path.insert(0, r"F:\A-data\apps")
+sys.path.insert(0, r"E:\A-data\apps")
 
 from strategy.cli import STRATEGY_EXE  # noqa: E402
 from strategy.errors import BadArgs  # noqa: E402

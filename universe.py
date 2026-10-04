@@ -12,11 +12,11 @@ r"""股票池引用解析 —— CONFIG.universe 的语法、解析与指纹（�
   静态池全区间常量成员（pit=0，asof 仅 provenance）；规则池真实区间（pit=1，时点正确）。
 - **指纹**（方案 §5.5 可复现）：每个来源给出 {source, pit, n, sha256(排序代码集)}，
   随快照 manifest 落盘 —— 回测报告能回答"当时池是什么"。
-- **池库 = DuckLake `F:\A-data\ducklake_pools\`**（2026-09-29 由单体 `pools.duckdb` 迁入）：
+- **池库 = DuckLake `E:\A-data\ducklake_pools\`**（2026-09-29 由单体 `pools.duckdb` 迁入）：
   解析走 v2 共享层 `scripts\v2\lakedb.py` 的 `LAKES["pools"]`（元数据单一来源，勿另抄路径）——
   内存库 → LOAD ducklake/sqlite → 只读 ATTACH → `USE pool`（无前缀表名，AGENTS.md 硬约束 1）；
   连接打开→查→关，**不驻留**。
-  `ADATA_DB_MODE=legacy` 时由 lakedb 回落旧 `F:\A-data\pools.duckdb`（回滚/新旧对拍用，**勿删**）。
+  `ADATA_DB_MODE=legacy` 时由 lakedb 回落旧 `E:\A-data\pools.duckdb`（回滚/新旧对拍用，**勿删**）。
 - **只读、只查不写**：DuckLake 不支持 PRIMARY KEY/UNIQUE/CHECK/SEQUENCE，
   `pools` / `pool_members`（pool,ts_code,valid_from）/ `pool_log.seq` 的唯一性由应用层
   （Rust `strategy pool` CLI，已改造）保证；本模块没有任何池写逻辑。
@@ -40,7 +40,7 @@ from .errors import BadArgs
 def _lakedb():
     """取 v2 共享层 lakedb（该目录不在包路径内，按需入 sys.path；import 有模块缓存）。"""
     import sys
-    v2 = r"F:\A-data\scripts\v2"
+    v2 = r"E:\A-data\scripts\v2"
     if v2 not in sys.path:
         sys.path.insert(0, v2)
     import lakedb
@@ -48,10 +48,10 @@ def _lakedb():
 
 
 _POOLS = _lakedb().LAKES["pools"]
-POOLS_LAKE_DIR = str(_POOLS.catalog.parent).replace("\\", "/")   # F:/A-data/ducklake_pools
+POOLS_LAKE_DIR = str(_POOLS.catalog.parent).replace("\\", "/")   # E:/A-data/ducklake_pools
 POOLS_CATALOG = str(_POOLS.catalog).replace("\\", "/")           # …/ducklake_pools/catalog.db
 POOLS_DATA = str(_POOLS.data).replace("\\", "/")                 # …/ducklake_pools/data
-# 旧单体库 F:/A-data/pools.duckdb —— ADATA_DB_MODE=legacy 回落到它，保留作回滚，勿删
+# 旧单体库 E:/A-data/pools.duckdb —— ADATA_DB_MODE=legacy 回落到它，保留作回滚，勿删
 POOLS_LEGACY = str(_POOLS.legacy).replace("\\", "/")
 POOLS_DB = POOLS_LEGACY   # 旧名兼容（注意：语义 = legacy 回落库，非在用库）
 

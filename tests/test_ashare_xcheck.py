@@ -25,7 +25,7 @@ grep 全仓 `oracle|golden` 在 `engine.rs` **零命中**，唯一的跨实现�
 `oracle_nav[d]`（从 1.0 起累乘）应等于 `eng[d+1] / eng[首个成交日]`，**逐点**相对误差 ≤ 1e-9。
 差异必须能被某条约束逐条解释，否则就是引擎或 oracle 有一侧错了 —— 不许"差不多就行"。
 
-跑法：`cd F:\A-data\apps\strategy\tests; F:\A-data\.venv\Scripts\python.exe test_ashare_xcheck.py`
+跑法：`cd E:\A-data\apps\strategy\tests; E:\A-data\.venv\Scripts\python.exe test_ashare_xcheck.py`
 """
 from __future__ import annotations
 
@@ -35,14 +35,14 @@ import sys
 import tempfile
 from pathlib import Path
 
-sys.path.insert(0, r"F:\A-data\apps")
+sys.path.insert(0, r"E:\A-data\apps")
 
 import duckdb  # noqa: E402
 
 from strategy import returns_oracle  # noqa: E402
 
-EXE = r"F:\A-data\scripts\md_tools\target\release\strategy.exe"
-BIZ = Path(r"F:\A-data\ducklake\catalog.db")
+EXE = r"E:\A-data\scripts\md_tools\target\release\strategy.exe"
+BIZ = Path(r"E:\A-data\ducklake\catalog.db")
 CODE = "600519.SH"
 START, END = "20240102", "20240329"          # 一个季度：够长、跑得快
 TOL = 1e-9

@@ -49,8 +49,8 @@ def _connect_biz():
     con = duckdb.connect()
     con.execute("LOAD ducklake")
     con.execute("LOAD sqlite")
-    con.execute("ATTACH 'ducklake:sqlite:F:/A-data/ducklake/catalog.db' AS biz "
-                "(DATA_PATH 'F:/A-data/ducklake/data', READ_ONLY)")
+    con.execute("ATTACH 'ducklake:sqlite:E:/A-data/ducklake/catalog.db' AS biz "
+                "(DATA_PATH 'E:/A-data/ducklake/data', READ_ONLY)")
     con.execute("USE biz")
     return con
 

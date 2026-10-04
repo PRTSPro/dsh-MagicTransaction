@@ -45,7 +45,7 @@ r"""基础B2战法 —— 迁移至 A-data 策略层（2026-09-24，方案 v2 �
 CONFIG = {
     "name": "b2_foundation",
     "freq": "day",
-    "universe": ["pool:csi800_real"],   # §5.7 一行真实引用：股票池库（2026-09-29 DuckLake 化 = F:\A-data\ducklake_pools\）解析 800 只（旧注释 586=Excel 剥零 bug，2026-09-24 已修）
+    "universe": ["pool:csi800_real"],   # §5.7 一行真实引用：股票池库（2026-09-29 DuckLake 化 = E:\A-data\ducklake_pools\）解析 800 只（旧注释 586=Excel 剥零 bug，2026-09-24 已修）
     "period": ["20090105", "20260923"],
     "params": {
         # ---- 入场旋钮（原样继承 config，含 2026-08-29/31 寻优结果）----
