@@ -59,8 +59,8 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4311 交易日，202
 配套**指数日线库** `ducklake_idx\`（2026-09-25 新增，2026-09-29 迁 lake：**19 只 = 9 宽基 + 10 中证行业**，
 上证指数 1990-12-19 起，独立库与业务层并行互不影响，腾讯免费源日更；旧 `index.duckdb` 已于 2026-09-29 删除）。
 配套**加密库** `ducklake_crypto\`（**2026-10-02 新增，第 7 个库**，`key=crypto`；**独立成域，不与 A 股混合**）：
-7 张表 = `kline`（K 线，symbol×freq×ts）/ `funding`（资金费）/ `open_interest`（持仓量）/
-`long_short`（多空比三口径）/ `taker_ratio`（主动买卖量）/ `symbol_meta`（标的静态信息）/ `import_log`（幂等账本）；
+8 张表 = `kline`（K 线，symbol×freq×ts）/ `funding`（资金费）/ `open_interest`（持仓量）/
+`long_short`（多空比三口径）/ `taker_ratio`（主动买卖量）/ `symbol_meta`（标的静态信息）/ `import_log`（幂等账本）/ `fingerprint_log`（内容指纹账本，2026-10-04 新增，见门禁「内容指纹」域）；
 落地 = `scripts\v2\落地\加密日更.py`（Python，属"拉取"职责；**日更序列 ⑥b 步**，见
 `.agents\skills\data-cli\references\日更十步.md`），查询与面板 = `md_tools crypto status|query|overview`，
 质检 = `scripts\v2\质检\加密质检.py`（C1~C8，**已挂 `门禁.py`**；`--online` 加抽样对拍，含 **C8② 资金费集合对拍** `--funding-xcheck N`；C3 认账本、C4 只判结构 —— 2026-10-04 修，见 已知陷阱）；
@@ -231,7 +231,7 @@ np_growth2_mainboard·np_growth2v2_mainboard + **B2 专用池 b2_lowvol_800**
 配套**整仓快照备份** `G:\A-data_snapshots\`（2026-09-27 新增，G 盘 3 TB 到位后启用）：
 `md_tools backup snapshot|list|prune|verify|restore` —— 硬链接去重（内容未变零成本）+ 时间桶保留
 （7 天全留/30 天每天 1/180 天每周 1/更久每月 1）+ 空间守卫（水位 150 GB）；双档
-light（**2026-10-03 实测 11,583 文件 / 174.9 GB 逻辑（1000 进制）**：含**在役 6 个 lake 全部**（biz/fin/idx/pools/ind/crypto）、
+light（**2026-10-03 实测 11,583 文件 / 174.9 GB 逻辑（1000 进制）；2026-10-05 复测 13,008~13,488 文件**：含**在役 6 个 lake 全部**（biz/fin/idx/pools/ind/crypto）、
 事实层与 `tsh_*` 基线；首次纳入 ind/bt 实拷 32.6 GB / 5 分钟，**其后每份增量 MB 级**——DuckLake 的 data 文件
 append-only，未改写即走硬链接，故“大 lake 每份实拷 42 GB”的旧判断有误；`mirror/` 只读镜像走 EXCLUDE 不进档；
 `ducklake_ind` 随 light 档（2026-09-29 修正：曾误列 EXCLUDE 致 full 名不副实）；`ducklake_bt`
@@ -405,7 +405,7 @@ review #56 的数，原写"16 个脚本"曾把 `lakedb.py` 里的**定义**也�
   `build-ind`（指标；**2026-09-29 起输出为 lake**：默认 `E:/A-data/ducklake_ind`，`--out` 传的是
   **lake 目录**，传 `.duckdb` 报 bad_args）/ `query-ind`（现算）/ `archive-month`（月归档）/
   `lake-maintain`（**日更收尾步**：`[--key biz|fin|idx|pools|ind|bt|all] [--keep-snapshots N]
-  [--dry-run] [--json]`，过期旧快照 + 清理无引用数据文件；实测 ind 快照 12→8、清理 3 文件、行数不变）/
+  [--dry-run] [--json]`，过期旧快照 + 清理无引用数据文件；实测 ind 快照 12→8、清理 3 文件、行数不变）【**2026-10-05 复测**：ind 已是 22→22、且「待删 8」长期不变（E/F 两侧一致）—— 该示例只是历史值，别当现状】/
   `status`（全链路新鲜度只读聚合，基准=事实层最新日，busy 不计失败）/
   `crypto`（**加密域只读面板**：`status` 水位/规模（第 7 个库 `ducklake_crypto`）/ `query --symbol S [--freq]` 导出 K 线
   / `overview` 市场总览；落地在 Python 侧 `加密日更.py`，本子命令不联网）/
