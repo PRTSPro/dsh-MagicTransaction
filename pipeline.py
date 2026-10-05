@@ -69,12 +69,19 @@ def _mgr_time_keys(mgr_decisions, t_ty: str, is_ts: bool | None = None,
     `day_offset_s` 同理**必须与 merge 同源**（2026-10-02 交付评估 B5）：
     A 股 15:00 / 加密 23:59:59；不一致会让加密侧的剪枝与拒单计数再次静默归零。
     """
+    return set(_mgr_row_keys(mgr_decisions, t_ty, is_ts, day_offset_s))
+
+
+def _mgr_row_keys(mgr_decisions, t_ty: str, is_ts: bool | None = None,
+                  day_offset_s: float | None = None) -> list:
+    """manage 决策的**逐行** (time, code, action) 键 —— 口径与 _mgr_time_keys 完全同源，
+    只是**保留行序**（剪枝要按下标过滤，集合不够用；2026-10-05 review）。"""
     from .managed import ASHARE_DAY_OFFSET_S, _to_td_scalar
     if is_ts is None:
         is_ts = "DATE" != t_ty.upper()
     off = ASHARE_DAY_OFFSET_S if day_offset_s is None else day_offset_s
     t = mgr_decisions["time"].map(lambda s: _to_td_scalar(str(s), is_ts, day_offset_s=off))
-    return set(zip(_tstr(t, t_ty), mgr_decisions["ts_code"], mgr_decisions["action"]))
+    return list(zip(_tstr(t, t_ty), mgr_decisions["ts_code"], mgr_decisions["action"]))
 
 
 def _rej_code(r: dict[str, Any]) -> Any:
@@ -95,15 +102,34 @@ def _rejected_manage_keys(data: dict[str, Any], mgr_decisions, t_ty: str,
             if (r["decision_time"], _rej_code(r), r["side"]) in keys}
 
 
-def _drop_manage_decisions(final, keys: set, t_ty: str):
-    """删除被拒的 manage 决策（空操作：它们未产生任何成交/资金影响）——
-    只删 manage 侧（entries 的时间/代码不在 keys 里），删除后重跑结果逐位不变，仅拒单清零。"""
-    if not keys:
-        return final
-    d = final.copy()
-    k = list(zip(_tstr(d["time"], t_ty), d["ts_code"], d["action"]))
-    keep = [i for i, kk in enumerate(k) if kk not in keys]
-    return d.iloc[keep].reset_index(drop=True)
+def _n_sig_rows(df) -> int:
+    """信号腿行数（note 以 sig: 开头）—— 剪枝守门用（2026-10-05 review）。"""
+    if df is None or len(df) == 0 or "note" not in getattr(df, "columns", []):
+        return 0
+    return int(df["note"].astype(str).str.startswith("sig:").sum())
+
+
+def _prune_mgr_decisions(mgr, keys: set, t_ty: str, is_ts: bool | None = None,
+                         day_offset_s: float | None = None):
+    """**只从 manage 侧**剪掉被拒决策，返回新的 ManageResult（信号腿一行不动）。
+
+    🔴 2026-10-05 review 复核修正（原结论 low 的依据不成立）：原实现 _drop_manage_decisions
+    从**合并后的 final** 按 (time, code, action) 删行，而该键**不区分来源** —— 加密双向路径下
+    manage 的止损/平仓与信号腿同刻、同标的、同 action 时，**信号腿被一起删掉**。
+    实测产物 run_cost_ab_5m_263089：entries = 679 个 sig:open + 703 个 sig:close，
+    而 decisions_final 只有 640 + 601（+321 manage）= 1562 ⇒ **39 个开仓腿、102 个平仓腿
+    在终跑里根本不存在**（终跑 trades 679 笔，141 个丢失键同刻命中 0 ⇒ 确实没执行），
+    与已修的 critical 同族（信号 != 执行）。现口径：manage 侧剪枝后重新 merge ——
+    拒单照样清零、信号腿不再受损；守门断言见 _n_sig_rows（pipeline 调用处）。
+    """
+    if not keys or mgr is None or len(getattr(mgr, "decisions", [])) == 0:
+        return mgr
+    rk = _mgr_row_keys(mgr.decisions, t_ty, is_ts, day_offset_s)
+    keep = [i for i, kk in enumerate(rk) if kk not in keys]
+    if len(keep) == len(rk):
+        return mgr
+    import dataclasses
+    return dataclasses.replace(mgr, decisions=mgr.decisions.iloc[keep].reset_index(drop=True))
 
 
 def _count_manage_rejects(data: dict[str, Any], mgr_decisions, t_ty: str,
@@ -658,7 +684,13 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         # 剪枝：被拒的 manage 决策（未成交锚点/已被风控先行卖出）是空操作 → 删除后重跑
         keys = _rejected_manage_keys(d, mgr.decisions, t_ty, _is_ts, _day_off_s)
         if keys:
-            final = _drop_manage_decisions(final, keys, t_ty)
+            # 🔴 2026-10-05：**从 manage 侧剪**（原实现从合并后的 final 按键删行 ⇒ 同刻同标的
+            # 同 action 的信号腿被一起删；实测该轮 39 个 sig:open / 102 个 sig:close 从未执行）
+            _n_sig0 = _n_sig_rows(final)
+            mgr = _prune_mgr_decisions(mgr, keys, t_ty, _is_ts, _day_off_s)
+            final = merge(entries_df, mgr, day_offset_s=_day_off_s)
+            if _n_sig_rows(final) != _n_sig0:   # fail-closed：剪枝不得动信号腿
+                raise BadArgs(f"manage 剪枝误删信号腿：{_n_sig0} → {_n_sig_rows(final)}")
             write_decisions(final, bars, final_path, t_ty=t_ty)
             d = _run_exe(exe, bars, final_path, fill_mode, defer_max, run_extra + crypto_extra)
         sig = _decisions_digest(final)

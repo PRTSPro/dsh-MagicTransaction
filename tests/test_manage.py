@@ -323,6 +323,29 @@ def main() -> int:
        "close_hfq" not in _c2.positions().columns)
 
     print(f"\n结果：PASS={PASS} FAIL={FAIL}")
+    print("\n[10] 剪枝只动 manage 侧（CRYPTO-ENGINE-03 复核，2026-10-05）：")
+    from strategy.pipeline import _mgr_row_keys, _n_sig_rows, _prune_mgr_decisions
+
+    _t10 = pd.Timestamp("2026-01-05 10:00:00")
+    _ent = pd.DataFrame({"ts_code": ["A"], "time": [_t10], "action": ["buy"],
+                         "qty": [100], "note": ["sig:open"], "step": [1]})
+    _mgdec = pd.DataFrame({"ts_code": ["A"], "time": ["2026-01-05 10:00:00"],
+                           "action": ["buy"], "qty": [100], "note": ["止损"]})
+    _mgr10 = ManageResult(decisions=_mgdec)
+    _keys = set(_mgr_row_keys(_mgdec, "TIMESTAMP"))
+    _f0 = merge(_ent, _mgr10)
+    ok("剪枝前：信号腿 1 行 + manage 1 行（同刻/同标的/同 action，靠 step 区分）",
+       len(_f0) == 2 and _n_sig_rows(_f0) == 1 and len(_keys) == 1, _f0.to_dict("records"))
+    # 旧口径复现：从**合并后的 final** 按键删行 ⇒ 信号腿一起消失
+    # （线上产物就是这样：679 个 sig:open 只剩 640、703 个 sig:close 只剩 601）
+    _rk = _mgr_row_keys(_f0, "TIMESTAMP")
+    ok("旧口径复现（从 final 按键删 ⇒ 两行全没）",
+       [i for i, k in enumerate(_rk) if k not in _keys] == [], _rk)
+    _f1 = merge(_ent, _prune_mgr_decisions(_mgr10, _keys, "TIMESTAMP"))
+    ok("新口径（只剪 manage 侧 ⇒ 信号腿保留 1 行）",
+       len(_f1) == 1 and _n_sig_rows(_f1) == 1 and str(_f1["note"].iloc[0]) == "sig:open",
+       _f1.to_dict("records"))
+
     return 1 if FAIL else 0
 
 
