@@ -17,6 +17,7 @@ r"""全项目统一门禁（2026-10-01 全项目 review #28 新增）
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -93,10 +94,29 @@ GATES = [
 ]
 
 
+#: 认「判读行里的 WARN」—— 只看输出**尾部 12 行**（各域把判读写在末尾），
+#: 避免把明细里的 WARN 字样误当总体结论。
+#: 🔴 2026-10-05 review TEST-EFFICACY-01 / ASHARE-QUALITY-01：门禁原先只按 rc 判 ✓，
+#: 而 `run_all.py:124` 把 WARN 折成 rc=0（`hard=[FAIL,ERROR]`）、`加密质检.py:825` 的 rc
+#: 只看 FAIL ⇒ 「总体: WARN」「结论 WARN（FAIL 0 / WARN 4 / SKIP 1）」也打印
+#: 「全部门禁通过 ✓」。这里把 WARN/SKIP **显式标出**（默认仍不红，`--fail-on-warn` 才红）——
+#: WARN 是否该红取决于域（T3 零量/NULL 价属源固有），所以默认交给人判，但**必须看得见**。
+_WARN_PAT = re.compile(r'(?:总体|结论|verdict|==>)[^\n]{0,24}?WARN')
+_SKIP_PAT = re.compile(r'(?:SKIP|未验|跳过)')
+
+
+def scan_verdict(text: str) -> 'tuple[bool, bool]':
+    """(有 WARN, 有 SKIP) —— 只看尾部 12 行。"""
+    tail = '\n'.join([ln for ln in text.splitlines() if ln.strip()][-12:])
+    return bool(_WARN_PAT.search(tail)), bool(_SKIP_PAT.search(tail))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="全项目统一门禁（复用各域既有体检脚本）")
     ap.add_argument("--fast", action="store_true", help="跳过数据层全量质检（省 3~5 分钟）")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--fail-on-warn", action="store_true",
+                    help="把「有域报 WARN」也当失败（默认只标注不红）")
     ap.add_argument("--only", help="只跑名字含该子串的域（如 --only 策略）")
     try:
         a = ap.parse_args()
@@ -114,7 +134,7 @@ def main() -> int:
         print(f"bad_args: --only {a.only!r} 未匹配任何域")
         return 2
 
-    rows, failed = [], []
+    rows, warned, failed = [], [], []
     for name, argv, cwd, why in picked:
         t0 = time.time()
         r = subprocess.run([PY] + argv, capture_output=True, text=True,
@@ -124,35 +144,49 @@ def main() -> int:
                            # （实测门禁同款调用 rc=1 + UnicodeEncodeError，而套件本身全绿）。
                            env={**os.environ, "PYTHONIOENCODING": "utf-8"})
         el = time.time() - t0
-        tail = [ln.strip() for ln in ((r.stdout or "") + (r.stderr or "")).splitlines()
-                if ln.strip()][-1:] or ["（无输出）"]
-        rows.append((name, r.returncode, round(el, 1), why, tail[0][:90]))
+        out_all = (r.stdout or "") + (r.stderr or "")
+        tail = [ln.strip() for ln in out_all.splitlines() if ln.strip()][-1:] or ["（无输出）"]
+        has_warn, has_skip = scan_verdict(out_all)
+        rows.append((name, r.returncode, round(el, 1), why, tail[0][:90], has_warn, has_skip))
         if r.returncode != 0:
-            failed.append((name, r.returncode, (r.stdout or "") + (r.stderr or "")))
+            failed.append((name, r.returncode, out_all))
+        elif has_warn:
+            warned.append(name)
 
     if a.json:
-        print(json.dumps({"schema": 1, "ok": not failed, "command": "全项目门禁",
-                          "data": {"gates": [{"name": n, "rc": rc, "seconds": s,
-                                              "why": w, "tail": t}
-                                             for n, rc, s, w, t in rows],
-                                   "failed": [n for n, _, _ in failed]}},
+        print(json.dumps({"schema": 1, "ok": not (failed or (a.fail_on_warn and warned)),
+                          "command": "全项目门禁",
+                          "data": {"gates": [{"name": n, "rc": rc, "seconds": s, "why": w,
+                                              "tail": t, "warn": hw, "skip": hs}
+                                             for n, rc, s, w, t, hw, hs in rows],
+                                   "failed": [n for n, _, _ in failed],
+                                   "warned": warned,
+                                   "skipped_marked": [n for n, _, _, _, _, _, hs in rows if hs]}},
                          ensure_ascii=False))
-        return 1 if failed else 0
+        return 1 if (failed or (a.fail_on_warn and warned)) else 0
 
     print("=" * 96)
-    print(f"{'域':<24} {'退出码':<7} {'耗时':<8} 结论")
+    print(f"{'域':<24} {'退出码':<7} {'判读':<9} {'耗时':<8} 结论")
     print("-" * 96)
-    for n, rc, s, w, t in rows:
-        print(f"{n:<24} {'✓' if rc == 0 else '✗'} {rc:<5} {s:>6.1f}s  {t}")
+    for n, rc, s, w, t, hw, hs in rows:
+        mark = "✓" if rc == 0 else "✗"
+        tag = ("WARN" if hw else "") + ("+SKIP" if hs else "")
+        print(f"{n:<24} {mark} {rc:<5} {tag:<9} {s:>6.1f}s  {t}")
     print("=" * 96)
     print(f"覆盖：{len(rows)} 个域" + ("（--fast 已跳过数据层全量质检）" if a.fast else ""))
+    if warned:
+        print(f"\n⚠️ {len(warned)} 个域报 WARN（rc=0，按契约不算失败）：{', '.join(warned)}")
+        print("   —— 判读行含 WARN/SKIP，请逐条看明细；要让它变红加 --fail-on-warn")
     if failed:
         print(f"\n失败 {len(failed)} 个域 —— 输出尾部：")
         for n, rc, out in failed:
             print(f"\n--- {n} (rc={rc}) ---")
             print("\n".join(out.splitlines()[-15:]))
         return 1
-    print("全部门禁通过 ✓")
+    if a.fail_on_warn and warned:
+        print(f"\n--fail-on-warn：{len(warned)} 个域报 WARN ⇒ 判失败")
+        return 1
+    print("全部门禁通过 ✓" + (f"（其中 {len(warned)} 个域 WARN，见上）" if warned else ""))
     return 0
 
 

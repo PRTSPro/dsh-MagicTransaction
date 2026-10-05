@@ -61,9 +61,16 @@ def known_reason(rel):
 
 
 def check_sizes(a_root, b_root):
-    """A) 全树尺寸锁步（按快照范围）。"""
+    """A) 全树尺寸锁步（按快照范围）+ 双向缺失明细。
+
+    🔴 2026-10-05 review GATE-NEW-03：原实现只走 A 侧、a_only 只计数不进 ok ——
+    实测换向后 A 独有 1480 个文件（含整个 工作区/）仍报「干净」rc=0，而「漏拷」
+    正是本脚本 :7 自述的存在理由。现口径：
+      · a_only（**参照有、目标无 = 漏拷**）⇒ 逐条列出，非可解释即 actionable；
+      · b_only（目标独有 = 迁库后的正常增长）⇒ 只报数，不参与 ok。
+    """
     same = diff = a_only = 0
-    rows = []
+    rows, a_only_rows = [], []
     for dp, dirs, files in os.walk(a_root):
         dirs[:] = [d for d in dirs if not snap_skip(os.path.relpath(os.path.join(dp, d), a_root))]
         for fn in files:
@@ -78,6 +85,8 @@ def check_sizes(a_root, b_root):
                 continue
             if not os.path.exists(bp):
                 a_only += 1
+                a_only_rows.append({"rel": rel.replace(os.sep, "/"), "a": sa,
+                                    "reason": known_reason(rel)})
                 continue
             try:
                 sb = os.path.getsize(bp)
@@ -89,7 +98,19 @@ def check_sizes(a_root, b_root):
                 diff += 1
                 rows.append({"rel": rel.replace(os.sep, "/"), "a": sa, "b": sb,
                              "reason": known_reason(rel)})
-    return {"same": same, "diff": diff, "a_only": a_only, "rows": rows}
+    b_only_rows = []
+    for dp, dirs, files in os.walk(b_root):
+        dirs[:] = [d for d in dirs
+                   if not snap_skip(os.path.relpath(os.path.join(dp, d), b_root))]
+        for fn in files:
+            rel = os.path.relpath(os.path.join(dp, fn), b_root)
+            if snap_skip(rel):
+                continue
+            if not os.path.exists(os.path.join(a_root, rel)):
+                b_only_rows.append({"rel": rel.replace(os.sep, "/"),
+                                    "reason": known_reason(rel)})
+    return {"same": same, "diff": diff, "a_only": a_only, "a_only_rows": a_only_rows,
+            "b_only": len(b_only_rows), "rows": rows}
 
 
 def check_corruption(root, limit_mb=3):
@@ -146,11 +167,17 @@ def check_corruption(root, limit_mb=3):
     return bad, notesonly
 
 
-def check_snapshots(snap_dest, expect_source):
-    """C) G: 快照来源甄别：列出 source 不是期望值的快照。"""
+def check_snapshots(snap_dest, expect_source, cutover="20261005"):
+    """C) G: 快照来源甄别 —— **只判切换之后**的快照（切前 F 源属历史正常）。
+
+    🔴 2026-10-05 review MIG-E-02：原判据拿**全部**快照比期望来源 ⇒ 无论期望取 F 还是 E，
+    总会把另一半历史快照报成「来源非 X / 拿它恢复=空操作」（实测 138 份里 126 份 F 源被报，
+    而它们是切前从当时的活库 F 打的，合法）。现口径：stamp 日期 >= --cutover（迁库完成日）
+    的快照才要求 source == 活库根；切前的按来源分组只报数。
+    """
     if not os.path.isdir(snap_dest):
-        return None, []
-    wrong = []
+        return None, [], {}
+    wrong, pre = [], {}
     total = 0
     for d in sorted(os.listdir(snap_dest)):
         m = os.path.join(snap_dest, d, "_snapshot.json")
@@ -162,16 +189,30 @@ def check_snapshots(snap_dest, expect_source):
                 j = json.loads(f.read().decode("utf-8"))
         except Exception:
             continue
-        if j.get("source") != expect_source:
-            wrong.append({"stamp": d, "source": j.get("source")})
-    return total, wrong
+        src = j.get("source")
+        if str(d)[:8] >= str(cutover):
+            if src != expect_source:
+                wrong.append({"stamp": d, "source": src})
+        else:
+            pre[src] = pre.get(src, 0) + 1
+    return total, wrong, pre
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="跨盘一致性体检（只读）")
-    ap.add_argument("--a", default="F:/A-data", help="参照根（活库，默认 F:/A-data）")
-    ap.add_argument("--b", default="E:/A-data", help="目标根（默认 E:/A-data）")
+    # 🔴 2026-10-05 review MIG-E-02：原 help 把 --a（F:/A-data，迁库前**冻结副本**）
+    # 写成「参照根（活库）」—— D-Day 后活库是 E，语义正好说反（实测把 10-04/05 之后
+    # 12 份**正确的 E 源快照**判成「来源非 F」。现口径：
+    #   --a = 「该有什么」的基准（F 冻结副本，漏拷检查靠它）；--b = 当前活库（E）。
+    ap.add_argument("--a", default="F:/A-data",
+                    help="参照根：该有什么的基准（默认 F:/A-data = 迁库前冻结副本）")
+    ap.add_argument("--b", default="E:/A-data",
+                    help="目标根：当前活库（默认 E:/A-data）")
     ap.add_argument("--snap", default="G:/A-data_snapshots")
+    ap.add_argument("--snap-source", default="E:/A-data",
+                    help="快照期望来源（默认当前活库 E:/A-data；不再钉在 --a 上）")
+    ap.add_argument("--cutover", default="20261005",
+                    help="迁库完成日 YYYYMMDD：只判这之后打的快照来源（默认 20261005）")
     ap.add_argument("--json", action="store_true")
     try:
         a = ap.parse_args()
@@ -187,8 +228,11 @@ def main() -> int:
 
     print("\n=== A) 全树尺寸锁步（按快照范围）===")
     sz = check_sizes(a.a, a.b)
-    print("    同大小 %s / A 独有 %d / **大小不同 %d**"
-          % (format(sz["same"], ","), sz["a_only"], sz["diff"]))
+    # 语境提示（2026-10-05 MIG-E-02）：A 是迁库前冻结副本 ⇒ 切换之后 A↔B 的大小差异
+    # 主要是**活库的正常增长**；本段差异只在「迁移/回滚窗口内」才是处置项。
+    # 而 A2) 的「目标缺文件」永远是处置项 —— 那是活库真的少了东西。
+    print("    同大小 %s / A 独有(**目标缺=漏拷**) %d / B 独有(目标增长,提示) %d / **大小不同 %d**"
+          % (format(sz["same"], ","), sz["a_only"], sz["b_only"], sz["diff"]))
     actionable = []
     for r in sorted(sz["rows"], key=lambda x: x["rel"]):
         tag = "可解释" if r["reason"] else "**需处置**"
@@ -198,6 +242,15 @@ def main() -> int:
             print("           └ %s" % r["reason"])
         else:
             actionable.append(r)
+    # 🔴 GATE-NEW-03：参照根有、目标根没有 = **漏拷**（本脚本的存在理由），
+    # 必须逐条可见并进 actionable；旧实现只把 a_only 计数打印掉。
+    a_only_rows = [r for r in sz["a_only_rows"] if not r["reason"]]
+    for r in sorted(a_only_rows, key=lambda x: x["rel"])[:30]:
+        print("      %-58s A=%12s B=%12s  **需处置(目标缺文件)**"
+              % (r["rel"][-58:], format(r["a"], ","), "-"))
+    if len(a_only_rows) > 30:
+        print("      ...（A 独有共 %d 个，只列前 30）" % len(a_only_rows))
+    actionable.extend(a_only_rows)
 
     print("\n=== B) 内容损坏扫描（B 侧全树文本文件）===")
     bad, notesonly = check_corruption(a.b)
@@ -210,18 +263,24 @@ def main() -> int:
     for x in notesonly[:5]:
         print("      (提示) %s  %s" % (x["rel"], x["notes"]))
 
-    print("\n=== C) 快照来源甄别（%s）===")
-    exp = a.a.replace("\\", "/").rstrip("/")
+    print("\n=== C) 快照来源甄别（%s）===" % a.snap)
+    exp = a.snap_source.replace("\\", "/").rstrip("/")
     exp = exp[0].upper() + exp[1:]
-    total, wrong = check_snapshots(a.snap, exp)
+    total, wrong, pre = check_snapshots(a.snap, exp, a.cutover)
     if total is None:
         print("    目录不存在，跳过")
     else:
-        print("    共 %d 份；来源非 %s 的 **%d 份**" % (total, exp, len(wrong)))
+        post_n = total - sum(pre.values())
+        print("    共 %d 份（切后 %d / 切前 %d）；切后来源非 %s 的 **%d 份**"
+              % (total, post_n, sum(pre.values()), exp, len(wrong)))
+        if pre:
+            print("    切前（<%s）按来源分组：%s —— 历史正常，不判"
+                  % (a.cutover, ", ".join("%s×%d" % (k, v) for k, v in sorted(pre.items()))))
         for w in wrong[:10]:
             print("      %s  source=%s" % (w["stamp"], w["source"]))
         if wrong:
-            print("      ⚠️ 拿这些做恢复 = 空操作，而 verify 会全绿（切换脚本 2b 已断言拦住）")
+            print("      ⚠️ 这些是**切换之后**打的、来源却不是 %s ⇒ 拿它做恢复 = 空操作，"
+                  "而 verify 会全绿（切换脚本 2b 已断言拦住）" % exp)
 
     # C 项（E 源快照）**降级为提示**：它是已知且已被切换脚本 2b 断言兜住的现象，
     # 让它参与 ok 会让本脚本**永久红** —— 长期误报会训练人忽略告警（项目既有原则）。
@@ -232,7 +291,9 @@ def main() -> int:
         print(json.dumps({"schema": 1, "ok": ok, "command": "跨盘一致性",
                           "data": {"sizes": {"same": sz["same"], "diff": sz["diff"],
                                              "a_only": sz["a_only"], "actionable": actionable},
-                                   "corruption": bad, "snapshots_wrong": wrong}},
+                                   "corruption": bad, "snapshots_wrong": wrong,
+                                   "cutover": a.cutover,
+                                   "snapshot_sources_pre_cutover": pre}},
                          ensure_ascii=False))
     return 0 if ok else 1
 

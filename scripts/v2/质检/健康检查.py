@@ -76,16 +76,25 @@ def main():
     # --- 1 磁盘 / 内存 ---
     import shutil
     import psutil
-    du = shutil.disk_usage("F:/")
+    # 🔴 2026-10-05 review MIG-E-01：迁库后仓库在 E:\A-data，而这里仍 `disk_usage("F:/")`
+    # （实测 F free=621.2GB / E free=305.8GB）⇒ **活库盘**跌破 50GB 不告警、掉盘也不告警
+    # （全仓仅此一处磁盘判据）。现口径：活库盘 = V2 所在盘，是 FAIL 判据；F: 只作提示。
+    live_root = V2.drive + "/"
+    du = shutil.disk_usage(live_root)
     vm = psutil.virtual_memory()
     free_gb = du.free / 1024**3
     avail_gb = vm.available / 1024**3
-    report["checks"]["磁盘F剩余"] = f"{free_gb:.0f} GB"
+    report["checks"][f"磁盘{V2.drive}(活库)剩余"] = f"{free_gb:.0f} GB"
     report["checks"]["内存可用"] = f"{avail_gb:.1f} GB"
     if free_gb < 50:
-        report["fails"].append(f"F 盘仅剩 {free_gb:.0f} GB")
+        report["fails"].append(f"活库盘 {V2.drive} 仅剩 {free_gb:.0f} GB")
     if avail_gb < 4:
         report["fails"].append(f"内存仅剩 {avail_gb:.1f} GB")
+    try:
+        fdu = shutil.disk_usage("F:/")
+        report["checks"]["磁盘F(仅提示,已非活库)"] = f"{fdu.free / 1024**3:.0f} GB"
+    except OSError as _e:
+        report["checks"]["磁盘F(仅提示,已非活库)"] = f"不可用({type(_e).__name__})"
 
     # --- 2 数据新鲜度 ---
     con = duck()
