@@ -588,6 +588,79 @@ def case_CDCR04_symbol_coverage() -> list:
     ]
 
 
+# ---------------------------------------------------------------- ASHARE-PIPE-01
+def case_AP01_calendar_horizon() -> list:
+    """AP-01（2026-10-05 review）：交易日历到期必须 fail-closed。
+
+    修前：四个日更脚本各自 `pd.read_csv(交易日历.csv)`，**没有任何「日历还够用吗」的判据**
+    —— 而该文件全仓没有写方（实测 max(is_open=1)=20261231、mtime 2026-09-13）。到期后
+    `missing=[]` ⇒ 打印「无缺失交易日 ✓」rc=0 静默空转；健康检查的期望日与 md_tools status
+    的基准同源/自指 ⇒ 三处守门全绿；恢复窗口只有腾讯 m1 ~3.3 日。
+
+    判据已做成纯函数（scripts\v2\交易日历.py），故本用例**离线**：
+      ① 日历停在 20261231 + 模拟 today=2027-06-30 ⇒ 必须抛（就是没修的那个未来）；
+      ② 富余日历（今天 +90 天）⇒ 必须通过且 horizon 正确；
+      ③ 过期日历（末开市日 = 今天 -10 天）⇒ 必须抛；
+      ④ 缺列 ⇒ 必须抛（不是静默返回空表）。
+    """
+    import tempfile
+    from datetime import date, timedelta
+
+    mod = _load('cal_ap01', ROOT / 'scripts' / 'v2' / '交易日历.py')
+    tmp = Path(tempfile.gettempdir())
+    today = date.today()
+
+    def _write_range(path, d0, d1):
+        rows = ['exchange,cal_date,is_open,pretrade_date']
+        d = d0
+        while d <= d1:
+            rows.append('SSE,%s,1,' % d.strftime('%Y%m%d'))
+            d += timedelta(days=1)
+        path.write_text(chr(10).join(rows) + chr(10), encoding='utf-8')
+
+    def _must_raise(path, today_, tag):
+        try:
+            mod.load_calendar(path, today=today_)
+            return False, '没有抛错（该红不红）'
+        except mod.CalendarTooOld as e:
+            return True, str(e)[:60]
+        except Exception as e:  # noqa: BLE001
+            return False, '抛了 %s: %s' % (type(e).__name__, e)
+
+    p_fixed = tmp / '_ap01_fixed.csv'
+    _write_range(p_fixed, date(2019, 1, 1), date(2026, 12, 31))
+    r1, m1 = _must_raise(p_fixed, date(2027, 6, 30), 'fixed')
+
+    p_ok = tmp / '_ap01_ok.csv'
+    _write_range(p_ok, today - timedelta(days=30), today + timedelta(days=90))
+    try:
+        h = mod.horizon_days(mod.load_calendar(p_ok), today=today)
+        r2, m2 = h >= mod.MIN_HORIZON_DAYS, 'horizon=%d' % h
+    except Exception as e:  # noqa: BLE001
+        r2, m2 = False, '抛了 %s: %s' % (type(e).__name__, e)
+
+    p_old = tmp / '_ap01_old.csv'
+    _write_range(p_old, today - timedelta(days=400), today - timedelta(days=10))
+    r3, m3 = _must_raise(p_old, today, 'old')
+
+    p_bad = tmp / '_ap01_bad.csv'
+    p_bad.write_text('foo,bar' + chr(10), encoding='utf-8')
+    r4, m4 = _must_raise(p_bad, today, 'bad')
+
+    try:
+        cur_h = mod.horizon_days(mod.read_calendar(ROOT / '元数据' / '交易日历.csv'), today=today)
+    except Exception as e:  # noqa: BLE001
+        cur_h = 'ERR %s' % e
+    return [
+        ('AP-01 日历停在 20261231 + today=2027-06-30 ⇒ fail-closed（修前此处返回空表、日更静默 rc=0）',
+         r1, m1),
+        ('AP-01 富余日历 ⇒ 通过且 horizon 正确', r2, m2),
+        ('AP-01 过期日历（末开市日 = 今天 -10 天）⇒ fail-closed', r3, m3),
+        ('AP-01 缺列 ⇒ fail-closed（不是静默返回空表）', r4, m4),
+        ('AP-01 现状水平线（只报不判）', True, '%s 天 / 要求 >= %d' % (cur_h, mod.MIN_HORIZON_DAYS)),
+    ]
+
+
 CASES = {
     "C-1 财务公告流四关键词共写": case_C1_ann_disclosure_multi_keyword,
     "C-1b 写后读回核对判据自证": case_C1_merge_readback_guard,
@@ -596,6 +669,7 @@ CASES = {
     "F-IDX-04 指数 --json 活开关": case_FIDX04_json_alive,
     "B1-residual 加密账本「该日已闭合」守门": case_B1residual_closed_day,
     "CD-CR-04 加密逐标的覆盖判据": case_CDCR04_symbol_coverage,
+    "AP-01 交易日历水平线 fail-closed": case_AP01_calendar_horizon,
 }
 
 

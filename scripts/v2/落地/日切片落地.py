@@ -37,6 +37,7 @@ for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]:
 
 sys.path.insert(0, r"E:\A-data\scripts\v2")
 from lakedb import notify_backup                         # noqa: E402
+from 交易日历 import load_calendar_or_exit               # noqa: E402
 
 URL = "https://t.xiaodefa.top/"
 ROOT = Path(r"E:\A-data")
@@ -96,7 +97,7 @@ def get_pro():
 
 def trade_days():
     """完整交易日(YYYYMMDD);15:30 前不含当日,避免把未走完的行情当完整日"""
-    cal = pd.read_csv(META_DIR / "交易日历.csv", dtype={"cal_date": str})
+    cal = load_calendar_or_exit(cmd="日切片落地", log=log)   # fail-closed：日历过期即 rejected
     days = sorted(cal[cal["is_open"] == 1]["cal_date"].astype(str).tolist())
     now = datetime.now()
     today = now.strftime("%Y%m%d")

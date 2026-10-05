@@ -49,6 +49,7 @@ from pathlib import Path
 ROOT = Path(r"E:\A-data")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))     # scripts\v2
 from lakedb import LAKES, lake_attach, notify_backup                              # noqa: E402
+from 交易日历 import load_calendar_or_exit               # noqa: E402
 
 OUT_DIR = ROOT / "parquet_v2" / "index_day"
 META_DIR = ROOT / "元数据"
@@ -214,7 +215,7 @@ def sanity_bad(rows):
 
 def trade_days():
     """交易日历(is_open==1);15:30 前不含当日"""
-    cal = pd.read_csv(META_DIR / "交易日历.csv", dtype={"cal_date": str})
+    cal = load_calendar_or_exit(cmd="指数日线腾讯", log=log)   # fail-closed：日历过期即 rejected
     days = sorted(set(cal[cal["is_open"] == 1]["cal_date"].tolist()))
     now = datetime.now()
     today = now.strftime("%Y%m%d")

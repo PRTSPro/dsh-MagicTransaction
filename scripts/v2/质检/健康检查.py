@@ -128,6 +128,29 @@ def main():
             report["warns"].append(
                 f"数据滞留 {lag_td} 个交易日(最新 {last_data}，应至 {expected})")
 
+    # --- 2b 交易日历水平线（2026-10-05 全项目 review ASHARE-PIPE-01）---
+    # 日历停在 20261231 且全仓无写方 ⇒ 到期后四个日更脚本 missing=[] 静默 rc=0；
+    # 而上面 _trading_day_lag 的期望日**同取自该 CSV**（lag 恒 0）⇒ 三处守门全绿。
+    # 这里把「日历必须领先今天 >= MIN_HORIZON_DAYS 天」变成显式 FAIL（提前 ~7 周报警）。
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        from 交易日历 import (MIN_HORIZON_DAYS, CalendarTooOld, horizon_days,
+                              read_calendar)
+        try:
+            _h = horizon_days(read_calendar())
+            report["checks"]["交易日历水平线"] = f"{_h} 天(要求>={MIN_HORIZON_DAYS})"
+            if _h < MIN_HORIZON_DAYS:
+                report["fails"].append(
+                    f"交易日历水平线不足：领先今天 {_h} 天 < {MIN_HORIZON_DAYS} 天"
+                    f"（到期后日更会静默空转、分钟源只留 ~3.3 日 ⇒ 不可回补）；"
+                    f"处置 python scripts\\v2\\落地\\交易日历刷新.py --from-csv <官方日历>")
+        except CalendarTooOld as e:
+            report["checks"]["交易日历水平线"] = "不可读"
+            report["fails"].append(f"交易日历不可用：{e}")
+    except Exception as e:  # noqa: BLE001 —— 本判据自身坏掉也要可见
+        report["checks"]["交易日历水平线"] = f"检查异常({str(e)[:40]})"
+        report["fails"].append(f"交易日历水平线判据异常：{str(e)[:120]}")
+
     # --- 3 坏文件 ---
     _, bad = scan_parquet_files(V2 / "1min")
     report["checks"]["坏文件"] = len(bad)

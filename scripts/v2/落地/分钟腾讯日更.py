@@ -38,6 +38,7 @@ for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]:
 
 sys.path.insert(0, r"E:\A-data\scripts\v2")
 from lakedb import notify_backup                         # noqa: E402
+from 交易日历 import load_calendar_or_exit               # noqa: E402
 
 ROOT = Path(r"E:\A-data")
 OUT_DIR = ROOT / "parquet_v2" / "1min"
@@ -101,7 +102,7 @@ def universe():
 
 
 def trade_days():
-    cal = pd.read_csv(META_DIR / "交易日历.csv", dtype={"cal_date": str})
+    cal = load_calendar_or_exit(cmd="分钟腾讯日更", log=log)   # fail-closed：日历过期即 rejected
     days = sorted(cal[cal["is_open"] == 1]["cal_date"].astype(str).tolist())
     now = datetime.now()
     today = now.strftime("%Y%m%d")
