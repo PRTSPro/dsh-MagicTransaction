@@ -122,7 +122,12 @@ def process(con, dom, days, keys, table, no_write):
             rows.append((key, d, int(n or 0), dg, now))
 
     if no_write:
-        return cur, [], 0
+        # 🔴 2026-10-05 review GATE-NEW-04：原先直接 `return cur, [], 0` ⇒ verify_bad 恒空、
+        # dup 恒 0，而门禁正是 --no-write ⇒ docstring 承诺的「唯一性不过 ⇒ rc=1」结构性不可达。
+        # 现口径：唯一性是**只读判据**，no-write 下照样算（实测两库当前均无重复）。
+        _dup = con.execute("SELECT count(*)-count(DISTINCT (freq, trade_date)) FROM %s"
+                            % table).fetchone()[0]
+        return cur, [], _dup
 
     import pandas as pd
     # 🔴 2026-10-05 review GATE-NEW-02：**changed 的键不写回** —— 旧 digest 留在账本里，

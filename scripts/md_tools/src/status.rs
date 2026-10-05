@@ -1101,7 +1101,7 @@ fn sec_crypto() -> Section {
             (
                 st,
                 format!(
-                    "{n_sym_all} 标的 / {total} 行；K 线最新 {l}；最大滞后 {lag_txt}；\
+                    "{n_sym_all} 标的 / {total} 行（不含 kline 5m/15m/30m：本表只列 1m/1h/1d）；K 线最新 {l}；最大滞后 {lag_txt}；\
                      逐标的覆盖 {}（水位=各 freq max(ts)，容差 {COVER_TOL_H}h、\
                      落后占比 >{COVER_WARN_FRAC} 记 WARN —— 与 加密质检 C7 同口径；\
                      UTC 口径，只报不判）",
