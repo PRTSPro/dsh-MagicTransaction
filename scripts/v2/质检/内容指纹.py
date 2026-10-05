@@ -34,7 +34,7 @@ import argparse
 import hashlib
 import json
 import sys
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 for _s in (sys.stdout, sys.stderr):
@@ -80,7 +80,13 @@ DOMAINS = {
             "days_note": "import_log 1min"},
     "crypto": {"lake": "crypto", "table": "fingerprint_log", "specs": _crypto_specs(),
                "days_sql": "SELECT DISTINCT CAST(ts AS DATE) AS d FROM kline WHERE freq='1d' ORDER BY d DESC",
-               "days_note": "kline 1d 的 UTC 日"},
+               "days_note": "kline 1d 的 UTC 日",
+               # 🔴 2026-10-05 review GATE-NEW-01：crypto 的 1d 日期源**含当日未走完的 UTC 日**
+               # （biz 侧取 import_log，天然不含当日 ⇒ 两域口径原本不对称）。基线于是记的是
+               # provisional 快照，次日 ⑥b 一补完就判「历史改写」⇒ 每个日更周期末门禁红一次
+               # （D-Day 实测 `_gate_after_crypto.json` 唯一红域 = 内容指纹 rc=1「检出 4 处」）。
+               # 现口径：**排除当日**（当日数据未定稿，本就不该进指纹基线）。
+               "exclude_today": True},
 }
 
 
@@ -119,17 +125,24 @@ def process(con, dom, days, keys, table, no_write):
         return cur, [], 0
 
     import pandas as pd
+    # 🔴 2026-10-05 review GATE-NEW-02：**changed 的键不写回** —— 旧 digest 留在账本里，
+    # 告警因此**持续可见**（下一次运行仍报 changed），直到人工确认后用 --rebaseline 显式
+    # 重置。原实现「报警的同一次运行就把基线洗白」⇒ 真·源改历史只会报一次、事后无法复盘
+    # （自证实测：run2 changed 当次即写新 digest，run3 就 same）。
+    write_rows = [r for r in cur if r["state"] != "changed"]
+    rows = [rw for rw, r in zip(rows, cur) if r["state"] != "changed"]
     df = pd.DataFrame(rows, columns=["freq", "trade_date", "n_rows", "digest", "computed_at"])
-    dirty = set(r["key"] for r in cur if r["state"] != "same")
-    win = [str(x) for x in days]
+    dirty = set(r["key"] for r in write_rows if r["state"] != "same")
+    win = sorted({str(r["date"]) for r in write_rows})
     for key in keys:
         if key not in dirty:
             continue
         # ⚠️ DuckLake 无 UNIQUE ⇒ 唯一性必须应用层保证。只删「变更日」会在可见性边界留下
         # 重复行（2026-10-04 实测 29 行 / 25 唯一）⇒ 按**本次覆盖窗口**整段替换。
         con.execute("BEGIN")
+        _dates = sorted({r["date"] for r in write_rows if r["key"] == key})
         con.execute("DELETE FROM %s WHERE freq='%s' AND trade_date IN (%s)"
-                    % (table, key, ",".join("DATE '%s'" % x for x in win)))
+                    % (table, key, ",".join("DATE '%s'" % x for x in _dates)))
         con.register("df_fp", df[df["freq"] == key])
         con.execute("INSERT INTO %s SELECT freq, trade_date, n_rows, digest, computed_at "
                     "FROM df_fp" % table)
@@ -137,6 +150,7 @@ def process(con, dom, days, keys, table, no_write):
 
     after = read_stored(con, table)
     verify_bad = [(k, d) for (k, d, n, dg, ts) in rows if after.get((k, d)) != dg]
+    # 注：rows 只含**本次真的写进去**的键（changed 不在内）⇒ 写后核对不会把保留的旧 digest 判成错
     dup = con.execute("SELECT count(*)-count(DISTINCT (freq, trade_date)) FROM %s"
                       % table).fetchone()[0]
     return cur, verify_bad, dup
@@ -155,6 +169,10 @@ def run_domain(con, name, a, quiet=False):
             print("  [%s] --rebaseline：账本已清空（FP_VER=%d）" % (name, FP_VER), flush=True)
     days = [r[0] for r in con.execute(
         dom["days_sql"] + ("" if a.all else " LIMIT %d" % max(a.days, 1))).fetchall()]
+    if dom.get("exclude_today"):
+        # 未走完的当日不进基线（见 DOMAINS 里的说明）；本地日期 >= UTC 日期 ⇒ 用本地今天即可
+        _cut = date.today().isoformat()
+        days = [d for d in days if str(d) < _cut]
     days = sorted(days)
     if not days:
         print("no_data: %s 的日期源（%s）为空" % (name, dom["days_note"]))

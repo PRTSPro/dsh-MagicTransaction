@@ -661,6 +661,49 @@ def case_AP01_calendar_horizon() -> list:
     ]
 
 
+# ---------------------------------------------------------------- GATE-NEW-02
+def case_FP02_changed_not_washed() -> list:
+    """GATE-NEW-02（2026-10-05 review）：内容指纹不能在报警的同一次运行里洗白基线。
+
+    修前：process() 对 state=='changed' 的键也照写新 digest ⇒ run2 报 changed、run3 就 same，
+    真·源改历史只报一次、旧 digest 不可恢复（事后无法复盘）。
+    修后：changed 的键**不写回**（保留旧 digest）⇒ 告警持续可见，直到 --rebaseline 显式重置。
+    """
+    import duckdb
+    from datetime import date
+    mod = _load('fp_b4', ROOT / 'scripts' / 'v2' / '质检' / '内容指纹.py')
+    con = duckdb.connect(':memory:')
+    con.execute('CREATE TABLE t (d DATE, v BIGINT)')
+    con.execute('CREATE TABLE fingerprint_log (freq VARCHAR, trade_date DATE, n_rows BIGINT, '
+                'digest VARCHAR, computed_at TIMESTAMP)')
+    con.execute("INSERT INTO t VALUES (DATE '2026-10-01', 1)")
+    dom = {'specs': {'k': 'SELECT count(*), coalesce(sum(v),0), 0, 0, 0.0, 0.0 FROM t '
+                          'WHERE d = DATE ' + chr(39) + '{d}' + chr(39)}}
+
+    def run():
+        return mod.process(con, dom, [date(2026, 10, 1)], ['k'], 'fingerprint_log', False)
+
+    cur1, vb1, dup1 = run()
+    d1 = con.execute('SELECT digest FROM fingerprint_log WHERE freq=' + chr(39) + 'k' + chr(39)).fetchone()[0]
+    con.execute('UPDATE t SET v = 2')
+    cur2, vb2, dup2 = run()
+    d2 = con.execute('SELECT digest FROM fingerprint_log WHERE freq=' + chr(39) + 'k' + chr(39)).fetchone()[0]
+    cur3, vb3, dup3 = run()
+    return [
+        ('FP-02 首次建档 = new 且写回', cur1[0]['state'] == 'new' and bool(d1), cur1[0]['state'])
+        ,
+        ('FP-02 源改历史 ⇒ 判 changed', cur2[0]['state'] == 'changed', cur2[0])
+        ,
+        ('FP-02 报警当次**不覆盖**基线（旧 digest 保留）', d2 == d1, 'old=%s now=%s' % (d1, d2))
+        ,
+        ('FP-02 告警持续可见（下一次仍 changed）', cur3[0]['state'] == 'changed', cur3[0])
+        ,
+        ('FP-02 写后核对只核写进去的行', vb1 == [] and vb2 == [] and dup1 == 0 and dup2 == 0,
+         'vb2=%s dup2=%s' % (vb2, dup2))
+        ,
+    ]
+
+
 CASES = {
     "C-1 财务公告流四关键词共写": case_C1_ann_disclosure_multi_keyword,
     "C-1b 写后读回核对判据自证": case_C1_merge_readback_guard,
@@ -670,6 +713,7 @@ CASES = {
     "B1-residual 加密账本「该日已闭合」守门": case_B1residual_closed_day,
     "CD-CR-04 加密逐标的覆盖判据": case_CDCR04_symbol_coverage,
     "AP-01 交易日历水平线 fail-closed": case_AP01_calendar_horizon,
+    "GATE-NEW-02 指纹报警不洗白基线": case_FP02_changed_not_washed,
 }
 
 

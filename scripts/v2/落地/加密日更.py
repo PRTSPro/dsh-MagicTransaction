@@ -464,6 +464,21 @@ def mark_many(con, dataset: str, symbol: str, days: list, rows, status: str,
 
 # ---------------------------------------------------------------- 各数据集落地
 
+_ONBOARD_CACHE: dict = {}
+
+
+def onboard_date(con, symbol: str):
+    """symbol_meta.onboard_date（带缓存；缺表/缺行返回 None）。"""
+    if symbol not in _ONBOARD_CACHE:
+        try:
+            r = con.execute("SELECT try_cast(onboard_date AS DATE) FROM symbol_meta "
+                            "WHERE symbol=?", [symbol]).fetchone()
+            _ONBOARD_CACHE[symbol] = r[0] if r else None
+        except Exception:  # noqa: BLE001 —— 旧库/未落 meta ⇒ 视为未知
+            _ONBOARD_CACHE[symbol] = None
+    return _ONBOARD_CACHE[symbol]
+
+
 def land_kline(con, http, symbol: str, freq: str, days: list, *, force: bool) -> dict:
     """K 线：按**连续缺口区间**取数、一次删一次插（幂等；见 `contiguous_runs`）。"""
     done = logged_days(con, "kline", symbol, freq=freq)
@@ -486,11 +501,23 @@ def land_kline(con, http, symbol: str, freq: str, days: list, *, force: bool) ->
             ms = int((time.time() - t) * 1000)
             # 批量记账（**不要**逐日 mark —— 2589 天会变成 5178 次事务，实测 3.2 分钟/标的）
             # `rows` 传**逐日计数**（不是整段行数）：见 `mark_many` 的 CD-04 说明
-            mark_many(con, "kline", symbol, run, _per_day_counts(rows), "ok", ms, freq=freq)
-            row_total += n
-            ok += len(run)
+            # 🔴 2026-10-05 review CRYPTO-DATA-02：取回 0 行原样记 ok ⇒ logged_days 只认 ok
+            # ⇒ 瞬时空页/短页会被**永久冻结**（永不重取），而 C3 只能兜序列内整天缺口。
+            # 现口径：**上线日之后**的 0 行记 fail（下次重取 + C6 可见）；整段早于上线日
+            # （源侧本就没有）才记 ok。
+            status = "ok"
             if not rows:
-                log(f"  kline {symbol} {freq} {run[0]}~{run[-1]} → 0 行（源无数据）")
+                _ob = onboard_date(con, symbol)
+                if _ob is None or run[-1] >= _ob:
+                    status = "fail"
+                log(f"  kline {symbol} {freq} {run[0]}~{run[-1]} → 0 行（源无数据；"
+                    f"onboard={_ob} ⇒ 记账 {status}）")
+            mark_many(con, "kline", symbol, run, _per_day_counts(rows), status, ms, freq=freq)
+            row_total += n
+            if status == "ok":
+                ok += len(run)
+            else:
+                failed += len(run)
         except CS.CryptoSourceError as ex:
             ms = int((time.time() - t) * 1000)
             # 失败日：逐日记 0（整段失败，没有"哪天多少行"可言）

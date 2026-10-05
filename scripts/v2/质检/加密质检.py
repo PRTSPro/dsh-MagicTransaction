@@ -118,8 +118,9 @@ def q1(con, sql, params=None):
 # ---------------------------------------------------------------- C1 表齐备
 
 def c1_tables(con, rep: Report) -> None:
+    # 🔴 2026-10-05 review：fingerprint_log（2026-10-04 新增的内容指纹账本）原先不在表齐备判据里
     want = ["kline", "funding", "open_interest", "long_short", "taker_ratio",
-            "symbol_meta", "import_log"]
+            "symbol_meta", "import_log", "fingerprint_log"]
     have = {r[0] for r in con.execute(
         "SELECT table_name FROM information_schema.tables").fetchall()}
     missing = [t for t in want if t not in have]
@@ -238,12 +239,35 @@ def c3_minute_continuity(con, rep: Report, symbols: list) -> None:
         for s, d in miss:
             (miss_pending if pending(s, freq, d) else miss_real).append((s, freq, str(d)))
 
-    if miss_real or bad_real:
+    # 🔴 2026-10-05 review CRYPTO-DATA-03：1d 的 want == 1 ⇒ n == want 恒真，「根数不足」
+    # 对 1d 永不触发（被截断成 4 小时的 1d 蜡烛同样是 1 根）。补一条**独立对照**：
+    # 某日 1h 满 24 根时，该日 1d 的量必须与 1h 合计一致（容忍 10%）。
+    # 阈值实测：0.99 ⇒ 65 例（全为 2024-10-28 的 1%~2% 源侧差，属噪声）；
+    #          0.90 ⇒ 2 例（同为该日 0.977/0.983）⇒ 取 0.90 只抓量级性截断。
+    d1_trunc = con.execute(
+        "WITH h AS (SELECT symbol, ts::DATE d, count(*) n, sum(volume) v FROM kline "
+        "WHERE freq='1h' GROUP BY 1,2 HAVING count(*)=24) "
+        "SELECT k.symbol, k.ts::DATE d, k.volume, h.v FROM kline k "
+        "JOIN h ON h.symbol = k.symbol AND h.d = k.ts::DATE "
+        "WHERE k.freq='1d' AND k.volume < h.v * 0.90 ORDER BY 1,2 LIMIT 5").fetchall()
+    try:
+        d1_late = con.execute(
+            "WITH s AS (SELECT symbol, CAST(min(ts) AS DATE) d0 FROM kline "
+            "WHERE freq='1d' GROUP BY 1), "
+            "m AS (SELECT symbol, try_cast(onboard_date AS DATE) ob FROM symbol_meta) "
+            "SELECT count(*) FROM s JOIN m USING(symbol) "
+            "WHERE m.ob IS NOT NULL AND s.d0 > m.ob + INTERVAL 30 DAY").fetchone()[0]
+    except Exception:  # noqa: BLE001
+        d1_late = 0
+
+    if miss_real or bad_real or d1_trunc:
         det = []
         if miss_real:
             det.append(f"**整天缺失（账本无据/ok）** {len(miss_real)} 个（例：{miss_real[:3]}）")
         if bad_real:
             det.append(f"**根数不足（账本 ok/无据）** {len(bad_real)} 个（例：{bad_real[:3]}）")
+        if d1_trunc:
+            det.append(f"**1d 量级截断** {len(d1_trunc)} 例（该日 1h 满 24 根而 1d 量 < 90% 1h 合计；例：{d1_trunc[:2]}）")
         if bad_pending or miss_pending:
             det.append(f"另有已知未落全 {len(bad_pending) + len(miss_pending)} 个"
                        f"（账本 partial/fail，重跑日更自愈；例：{(bad_pending or miss_pending)[:2]}）")
@@ -256,7 +280,9 @@ def c3_minute_continuity(con, rep: Report, symbols: list) -> None:
         detail = "，".join(f"{f} {len(rs)} 组/{BARS_PER_DAY[f]} 根"
                           for f, rs in sorted(by_freq.items()) if f in BARS_PER_DAY)
         rep.add("C3", "周期连续性", "PASS",
-                f"逐周期日完整性：{detail}；除首日与当日外均满根、无整天缺失")
+                f"逐周期日完整性：{detail}；除首日与当日外均满根、无整天缺失"
+                + (f"；1d 起点晚于上线日>30 天：{d1_late} 只（源侧限制，非丢数，仅信息）"
+                   if d1_late else ""))
 
 
 # ---------------------------------------------------------------- C4 资金费结构
@@ -426,8 +452,20 @@ def c6_import_log(con, rep: Report) -> None:
                             "count(*) FILTER (WHERE status='partial') FROM import_log")
     tail = f"ok={ok} fail={fail} partial={part}"
     if fail:
+        # 🔴 2026-10-05 review CRYPTO-DATA-01：原文案称「重跑日更会自愈补做失败项」，
+        # 而 todo 只在 --start/--end 窗口内（缺省 [今天-2,今天] × 10 只缺省标的 × 3 缺省周期）
+        # ⇒ 实测 906,684 条 fail 里只有 351 条落在窗口内、且与缺省标的交集为 0 ⇒ 缺省日更可
+        # 重取 0 条；另 735,706 条（81%）在 symbol_meta.onboard_date 之前 ⇒ 结构性不可愈。
+        try:
+            pre = q1(con, "SELECT count(*) FROM import_log i JOIN symbol_meta m USING(symbol) "
+                          "WHERE i.status='fail' AND m.onboard_date IS NOT NULL "
+                          "AND i.trade_date < CAST(m.onboard_date AS DATE)")[0]
+        except Exception:  # noqa: BLE001
+            pre = 0
         rep.add("C6", "import_log 无积压", "WARN",
-                f"{tail} —— 重跑 `加密日更.py` 会自愈补做失败项")
+                f"{tail} —— fail 中 **{pre} 条在上市日之前（结构性不可愈）**；缺省日更只覆盖"
+                f"[今天-2,今天]×10 只×3 周期 ⇒ 窗口外的 fail 不会被自动重取，要重取须显式"
+                f" --start/--end / --force-days / --full；partial = 未走完的当日，下次自动 tail-refresh")
     else:
         rep.add("C6", "import_log 无积压", "PASS",
                 f"{tail}（partial = 未走完的当日，下次运行自动 tail-refresh）")
