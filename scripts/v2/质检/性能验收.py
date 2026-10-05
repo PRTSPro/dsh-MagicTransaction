@@ -218,9 +218,13 @@ OUT.mkdir(parents=True, exist_ok=True)
 fp = OUT / f"性能矩阵_{time.strftime('%Y%m%d_%H%M')}.txt"
 fp.write_text("\n".join(lines), encoding="utf-8")
 w(f"\n已归档: {fp}")
+# 🔴 2026-10-05 review ASHARE-QUALITY-03：判据原先只在 --json 分支里算，而全文**没有 sys.exit**
+# ⇒ --json 输出 ok:false 时 rc 仍 0（违反 CLI 接口规范「ok=false → rc1」）。现移出分支 + 收尾取值。
+_ok = (nullp + nofac + bad == raw_n - biz_n) and (log_sum == biz_n) and (sp == 3)
+if not _ok:
+    w("  ==> 判据未过（对账差额 / import_log 行数 / 复权抽查 之一不过）")
 if "--json" in _sys_cli.argv:
     import json as _json
-    _ok = (nullp + nofac + bad == raw_n - biz_n) and (log_sum == biz_n) and (sp == 3)
     print(_json.dumps({"schema": 1, "ok": bool(_ok), "command": "性能验收",
                       "data": {"date": str(D),
                                "accept": {"biz_rows": biz_n, "biz_codes": biz_codes,
@@ -240,3 +244,4 @@ if "--json" in _sys_cli.argv:
                                                      else str(r["业务层"][1]))}
                                           for r in results],
                                "out": str(fp)}}))
+_sys_cli.exit(0 if _ok else 1)

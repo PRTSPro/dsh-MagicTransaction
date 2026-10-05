@@ -231,7 +231,7 @@ def mode_calibrate(args):
     log("校准通过 ✓")
 
 
-def mode_extend():
+def mode_extend(重算自: str | None = None):
     """延续:基线末日之后的新交易日因子(常量携带 + 除权日跳变)"""
     import requests
     codes = universe_all()
@@ -245,10 +245,20 @@ def mode_extend():
         all_days = [d for d in all_days if d < today]
     else:
         all_days = [d for d in all_days if d <= today]
-    new_days = [d for d in all_days if d > d0]
-    if not new_days:
+    # 🔴 2026-10-05 review ASHARE-PIPE-02：原判据 d > d0 ⇒ 上一次因「前收取不到」而常量携带的日
+    # （<= d0）**重跑够不到**，配 drop_duplicates 缺省 keep=first 更是「重跑修不回」。现口径：
+    # 缺省仍只算新日，另支持 --重算自 YYYYMMDD 从该日（含）重算，因子基数取该日**前一交易日**
+    # 的值（累计链不能从中间断点续）。
+    if 重算自:
+        work_days = [d for d in all_days if d >= 重算自]
+        prev_ref = max([d for d in all_days if d < 重算自], default=None)
+    else:
+        work_days = [d for d in all_days if d > d0]
+        prev_ref = d0
+    if not work_days:
         log(f"基线已到 {d0},无新交易日 ✓")
-        return
+        return 0
+    log(f"{'重算 ' + 重算自 if 重算自 else '延续 '}{prev_ref} → {work_days[-1]}（{len(work_days)} 日）")
     log(f"延续 {d0} → {new_days[-1]}({len(new_days)} 日)")
 
     # xdxr 事件(全标的,每标的一次调用)
@@ -262,7 +272,7 @@ def mode_extend():
             evs = []
         for ev in evs:
             ed = event_date(ev)
-            if ed and ed > d0 and ed <= new_days[-1] and ev.get("category") in (1, 2, 3):
+            if ed and (prev_ref is None or ed > prev_ref) and ed <= work_days[-1] and ev.get("category") in (1, 2, 3):
                 ev_new.setdefault(c, {})[ed] = ev
         if k % 1000 == 0:
             log(f"  xdxr {k}/{len(codes)}  已用 {time.time()-t0:.0f}s")
@@ -271,6 +281,10 @@ def mode_extend():
 
     # 受影响标的的前收:腾讯日线
     prev_close = {}
+    # 🔴 2026-10-05 review ASHARE-PIPE-02：已知有除权事件却拿不到前收 ⇒ 该日 factor 常量携带、
+    # 后复权价假跳变。原先只打日志、rc 仍 0；现计数并在收尾 fail-loud（北交所仍只警告 ——
+    # BJ 分钟自 2026-09-21 断更属已登记限制）。
+    missing_pc = []
     if ev_new:
         s = requests.Session(); s.trust_env = False
         s.headers.update({"User-Agent": "Mozilla/5.0"})
@@ -292,16 +306,29 @@ def mode_extend():
                             f"该日 factor 常量携带 —— 后复权价有假跳变，收益率不可信")
                 continue
             pfx = "sh" if c.startswith(("6", "9")) else "sz"
+            # 🔴 2026-10-05 review ASHARE-PIPE-02：**加重试**（原先一次失败即常量携带、rc 仍 0）。
+            day, err = [], None
+            for _try in range(3):
+                try:
+                    r = s.get("https://proxy.finance.qq.com/ifzqgtimg/appstock/app/kline/kline",
+                              params={"param": f"{pfx}{c.split('.')[0]},day,,,320"}, timeout=20)
+                    day = r.json().get("data", {}).get(f"{pfx}{c.split('.')[0]}", {}).get("day") or []
+                    if day:
+                        break
+                except Exception as e:  # noqa: BLE001
+                    err = e
+                time.sleep(1.5 * (_try + 1))
             try:
-                r = s.get("https://proxy.finance.qq.com/ifzqgtimg/appstock/app/kline/kline",
-                          params={"param": f"{pfx}{c.split('.')[0]},day,,,320"}, timeout=20)
-                day = r.json().get("data", {}).get(f"{pfx}{c.split('.')[0]}", {}).get("day") or []
                 closes = {x[0].replace("-", ""): float(x[2]) for x in day}
                 for ed in evs:
                     # 除权日前一交易日 = day 序列中 < ed 的最近一天
                     before = [d2 for d2 in sorted(closes) if d2 < ed]
                     if before:
                         prev_close[(c, ed)] = closes[before[-1]]
+                    else:
+                        # 有除权事件却拿不到前收 ⇒ factor 会常量携带（后复权价假跳变）
+                        missing_pc.append((c, ed, ('日线空' if not day else '无更早收盘')
+                                          + (f" ({str(err)[:40]})" if err else "")))
             except Exception as e:
                 log(f"  {c} 日线获取失败 {str(e)[:60]}")
 
@@ -310,9 +337,10 @@ def mode_extend():
     n_jump = 0
     for c in codes:
         b = bl[c]
-        f_last = float(b["adj_factor"].iloc[-1]) if len(b) else 1.0
+        _bb = b[b["trade_date"] <= prev_ref] if prev_ref else b.iloc[0:0]
+        f_last = float(_bb["adj_factor"].iloc[-1]) if len(_bb) else 1.0
         factor = f_last
-        for d in new_days:
+        for d in work_days:
             if c in ev_new and d in ev_new[c]:
                 pc = prev_close.get((c, d))
                 if pc:
@@ -322,18 +350,25 @@ def mode_extend():
                         n_jump += 1
             frames.append((c, d, factor))
     df = pd.DataFrame(frames, columns=["ts_code", "trade_date", "adj_factor"])
-    ym = new_days[-1][:4]
+    ym = work_days[-1][:4]
     out = AF_DIR / f"{ym}.parquet"
     tmp = str(out) + ".tmp"
     old = pd.read_parquet(out) if out.exists() else pd.DataFrame(
         columns=["ts_code", "trade_date", "adj_factor"])
+    # 🔴 2026-10-05 review ASHARE-PIPE-02：缺省 keep=first + old 在前 ⇒ 重算的新值永远输给旧值
+    # （重跑修不回）。改 keep=last（本次生成的行在 concat 之后 ⇒ 新值胜出）。
     df = pd.concat([old, df], ignore_index=True).drop_duplicates(
-        subset=["ts_code", "trade_date"])
+        subset=["ts_code", "trade_date"], keep="last")
     df.sort_values(["ts_code", "trade_date"]).to_parquet(tmp, index=False)
     os.replace(tmp, out)
-    log(f"落地 {len(new_days)} 日 × {len(codes)} 只(除权跳变 {n_jump} 次)→ {out.name}")
+    log(f"落地 {len(work_days)} 日 × {len(codes)} 只(除权跳变 {n_jump} 次)→ {out.name}")
     # 数据写方钩子：让 backup auto 判断要不要打快照（锚点变了才打）
     notify_backup()
+    if missing_pc:
+        log(f"rejected: {len(missing_pc)} 个除权事件拿不到前一交易日收盘价（factor 会常量携带、"
+            f"后复权价假跳变）——前 5: {missing_pc[:5]}；修完用 --重算自 <最早受影响交易日> 重算")
+        return 1
+    return 0
 
 
 # ---------------------------------------------------------------- 事件明细落地
@@ -419,6 +454,8 @@ def main():
     ap.add_argument("--校准", action="store_true")
     ap.add_argument("--落地事件", action="store_true",
                     help="把 xdxr 除权除息明细落成事件表（parquet_v2/xdxr/），供会计层消费")
+    ap.add_argument("--重算自",
+                    help="从该交易日(YYYYMMDD,含)重算因子 —— 修「前收缺失导致的常量携带」；缺省只算基线之后的新日")
     ap.add_argument("--限", type=int, default=0, help="只处理前 N 只（测试用，0=全部）")
     ap.add_argument("--样本数", type=int, default=120)
     ap.add_argument("--每标的", type=int, default=6)
@@ -428,7 +465,7 @@ def main():
     elif args.落地事件:
         mode_dump_events(args)
     else:
-        mode_extend()
+        sys.exit(mode_extend(args.重算自))
 
 
 if __name__ == "__main__":

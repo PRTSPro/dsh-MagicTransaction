@@ -83,12 +83,18 @@ def parse_period(title: str):
     if not m:
         return None, None
     y, kw = m.group(1), m.group(2)
+    # 🔴 2026-10-05 review FIX-VERIFY-01：原分支只认 一/半/三，**「第二季度」落到 else 被标成
+    # 「年报 20261231」**（实测 32 条违反行里 13 条是这一类）。二季度=0630、四季度=1231。
     if "一" in kw or "Q1" in kw:
         end = f"{y}0331"; name = "一季报"
+    elif "二" in kw:
+        end = f"{y}0630"; name = "半年报"
     elif "半" in kw or "中期" in kw:
         end = f"{y}0630"; name = "半年报"
     elif "三" in kw:
         end = f"{y}0930"; name = "三季报"
+    elif "四" in kw:
+        end = f"{y}1231"; name = "年报"
     else:
         end = f"{y}1231"; name = "年报"
     return end, name
@@ -155,6 +161,15 @@ def build_df(kw, rows):
     df["end_date"] = pe.map(lambda x: x[0])
     df["report_type"] = pe.map(lambda x: x[1])
     df = df[df["end_date"].notna()]
+    # 🔴 2026-10-05 review FIX-VERIFY-01：**不变量 ann_date > end_date** —— 定期报告不可能在
+    # 报告期结束之前披露。实测库内 32 条违反（全被标成「年报/end_date=20261231」，如
+    # 20260917 的年报类标题出现在 2026 年度内的发行保荐书/中期报告上）。错行一旦接替
+    # tsh_disclosure_date 就是 PIT 前视 ⇒ **一律丢弃并计数**（宁缺勿错）。
+    _bad = df["ann_date"].astype(str) <= df["end_date"].astype(str)
+    if _bad.any():
+        log(f"  ⚠️ 丢弃 {int(_bad.sum())} 条「披露日 <= 报告期」的不可能行（例："
+            f"{df.loc[_bad, 'title'].head(2).tolist()}）")
+        df = df[~_bad]
     return df[["ts_code", "ann_date", "end_date", "report_type",
                "title", "pdf", "fetched_at"]]
 

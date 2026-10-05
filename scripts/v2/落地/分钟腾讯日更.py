@@ -311,23 +311,42 @@ def main() -> int:
             if k % 500 == 0:
                 log(f"  拉取 {k}/{len(codes)}  已用 {time.time()-t0:.0f}s")
 
+    # 🔴 2026-10-05 review ASHARE-PIPE-03：`fails` 只认 `rows is None`，而 fetch 只取最近 800 根
+    # （241 根/日 ≈ 3.3 日），守卫阈值却是 8 天 ⇒ 缺 4~8 日时**窗口外的日不落地也不计失败**
+    # ⇒ 命令 ok/rc=0、coverage() 又按「日文件存在」判覆盖 ⇒ 该日永久算已覆盖。
+    # 现口径：按**实际落地的日集合**判 —— ① missing 里一行都没落下的日计入 unlanded；
+    # ② 落下但每只根数中位数 < 200（正常 241）的日计入 short_days；两者都让 rc≠0。
     n_rows = 0
+    short_days = []
     for d, frames in sorted(by_day.items()):
         df = pd.concat(frames, ignore_index=True)
         n = write_day(d, df)
         n_rows += n
-        log(f"  落地 {d}: {n:,} 行")
+        cnts = sorted(len(f) for f in frames)
+        med = cnts[len(cnts) // 2] if cnts else 0
+        if med and med < 200:
+            short_days.append((d, med, len(cnts)))
+        log(f"  落地 {d}: {n:,} 行 / {len(frames)} 只（根数中位 {med}）")
+    unlanded = [d for d in missing if not by_day.get(d)]
     log(f"完成:落地 {len(by_day)} 日 / 失败 {len(fails)} 只 / 耗时 {time.time()-t0:.0f}s")
     if fails:
         log(f"  失败(前 10): {fails[:10]}")
+    if unlanded:
+        log(f"  ⚠️ 未落地的缺失日 {len(unlanded)} 个（窗口外/源无数据）: {unlanded[:10]}")
+    if short_days:
+        log(f"  ⚠️ 根数偏少的日子 {short_days[:5]}（<200 根/只 ⇒ 多半只补到窗口内的部分日）")
     # 数据写方钩子：让 backup auto 判断要不要打快照（锚点变了才打）
     notify_backup()
-    emit_json(args, not fails, {
+    bad = bool(fails or unlanded or short_days)
+    emit_json(args, not bad, {
         "landed_days": len(by_day), "rows": n_rows,
-        "failed_codes": len(fails), "elapsed_s": round(time.time() - t0),
+        "failed_codes": len(fails), "unlanded_days": unlanded,
+        "short_days": short_days, "elapsed_s": round(time.time() - t0),
     }, code="partial_fail",
-        msg=f"{len(fails)} 只拉取失败(前 10: {fails[:10]})")
-    return 1 if fails else 0
+        msg=(f"{len(fails)} 只拉取失败(前 10: {fails[:10]})"
+             + (f"；未落地缺失日 {len(unlanded)} 个: {unlanded[:5]}" if unlanded else "")
+             + (f"；根数偏少日 {short_days[:3]}" if short_days else "")))
+    return 1 if bad else 0
 
 
 if __name__ == "__main__":

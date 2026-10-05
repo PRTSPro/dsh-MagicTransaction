@@ -122,6 +122,9 @@ def main(allow_partial=False):
             warns.append(f"因子含未知标的 {len(extra_c)} 个")
     else:
         missing = set()
+        # 🔴 2026-10-05 review ASHARE-QUALITY-04：原先只打一行 WARN、并**不进 warns/notes**
+        # ⇒ verdict 仍可 PASS（唯一查因子覆盖的判据静默关闭）。现记入 warns ⇒ T4 至少 WARN。
+        warns.append("stock_universe 不可读 ⇒ 因子覆盖检查已跳过（判据未生效）")
         out(f"  覆盖: 因子 {len(fac_codes)} 码（标的基准不可用，已跳过）")
 
     if missing:

@@ -185,6 +185,14 @@ def audit(db: str | None = None) -> dict:
                 samples.append({"date": ds, "n": n, "expect": exp, "ok": bool(ok)})
                 if not ok:
                     errors.append(f"index {idx}: {ds} 成员数 {n} != 期望 {exp}（抽样守恒未过）")
+                elif exp and n != exp:
+                    # 🔴 2026-10-05 review DATA-DOMAINS-01：容差 max(2, 0.005*exp) 会把**真实超编**
+                    # 吞成 PASS —— 实测 index_cons_history/pool_members 里 000905 = 501（exp 500）、
+                    # 000906 = 801（exp 800），**各连续 707 天**（2022-01-01~2023-12-08）；而池库体检的
+                    # 3 个抽样日全在 2023-12-09 之后 ⇒ 一直看不见。现口径：容差内但 ≠ 期望 ⇒ 记
+                    # warning（进报告与 --json；判红需同步修池数据，属独立任务）。
+                    warnings.append(f"index {idx}: {ds} 成员数 {n} != 期望 {exp}"
+                                      f"（在容差 {max(2, 0.005 * exp):.1f} 内，需复核是否真实超编）")
             if overlap:
                 errors.append(f"index {idx}: 存在 {overlap} 段区间重叠（同一票同期重复在池）")
             # 顶段断崖断言（2026-10-01 新增）：锚点日之后单时点成员数不应塌缩。
