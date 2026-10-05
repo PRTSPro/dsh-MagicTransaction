@@ -704,7 +704,14 @@ def merge(entries: pd.DataFrame, mgr: ManageResult,
         parts.append(mg[_cols + ["step"]])
     out = pd.concat(parts, ignore_index=True)
     out["_rank"] = out["action"].map(_side_rank)
-    out = (out.sort_values(["time", "_rank", "ts_code"], kind="stable")
+    # step 必须**显式**参与排序（2026-10-05 review CRITICAL-1 的连带加固）：加密反手的
+    # 两条决策同刻、同标的、**同 action（都是 sell）**，只按 (time,_rank,ts_code) 排时
+    # 先后只能靠 concat 顺序「碰巧」正确（信号腿 step=0 恒在 manage 的 NA 之前）。
+    # 显式按 step 升序 + na_position='last' 后，无论 parts 顺序如何都是「先平旧(0) → 开新(1)
+    # → manage(NA)」，与引擎 input.rs 的稳定排序（同键保文件序）合成完整保证。
+    # A 股全部 step=NA ⇒ 键全等、稳定排序不动 ⇒ 逐位不变。
+    out = (out.sort_values(["time", "_rank", "ts_code", "step"], kind="stable",
+                           na_position="last")
               .drop(columns="_rank")
               .drop_duplicates(subset=["time", "ts_code", "action", "step"], keep="first")
               .reset_index(drop=True))

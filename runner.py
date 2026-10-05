@@ -252,7 +252,12 @@ def run_to_parquet(
                    'sig:close' AS note, 0 AS step, TRUE AS reduce_only
             FROM nn WHERE (prev = 1 AND signal = -1) OR (prev = -1 AND signal = 1)
             UNION ALL
-            -- ② 其余全部（含反手第二步 = 开新；step=1）
+            -- ② 全部行（含反手第二步 = 开新；step=1）——**不得排除反转行**：
+            --    反转行在 ② 里给出的正是「开新」那条（signal=-1,prev>=0 → sell /
+            --    signal=1,prev<=0 → buy；note='sig:open'、reduce_only=false），
+            --    ① 只负责平旧那条。2026-10-05 全项目 review CRITICAL-1：原先此处写成
+            --    WHERE NOT (反转) ⇒ 反手只平不开（实测 24/24 个反手点缺开仓腿，
+            --    该 run 开仓类 679 vs 平仓类 703）。回归见 tests/test_crypto.py 5b 段。
             SELECT ts_code, time, signal, qty, prio,
                    -- 🔴 **必须判边沿**（不能只看 signal 的值）：信号是"目标方向"，
                    -- 保持窗内同值会连续出现 N 根，若每根都出 buy ⇒ **连环加仓**
@@ -274,7 +279,7 @@ def run_to_parquet(
                    -- **变成开仓或加仓**（加密 `sell` 空仓=开空）。带上它 ⇒ 空仓/同向
                    -- 一律拒单（进 rejects、可观测），语义才闭合。
                    (signal = 0 AND prev <> 0) AS reduce_only
-            FROM nn WHERE NOT ((prev = 1 AND signal = -1) OR (prev = -1 AND signal = 1))
+            FROM nn
           ) u
           ORDER BY time, action, ts_code, step   -- 确定性行序 → 产物可复现
         ) TO '{out_path.replace(chr(39), chr(39) * 2)}' (FORMAT PARQUET)

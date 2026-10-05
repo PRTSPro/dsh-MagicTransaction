@@ -61,6 +61,69 @@ class _Strat:
         self.config = cfg
 
 
+def _flip_two_legs() -> None:
+    """信号 [1,1,-1,-1]（含一次 1→-1 反手）⇒ SQL 路径必须同时给出：
+
+    ① ('sell','sig:close',step=0,reduce_only=True)  —— 平旧
+    ② ('sell','sig:open', step=1,reduce_only=False) —— 开新
+
+    修前（runner ② 带 WHERE NOT (反转)）只出 ①（sig:open 全文件仅 1 条 = 首根的开多），
+    本用例会红 —— 这就是「反手丢开仓腿」的牙。
+    """
+    import duckdb
+    import pandas as pd
+    from strategy import run_to_parquet
+
+    out_dir = TMP / 'flip'
+    out_dir.mkdir(parents=True, exist_ok=True)
+    bars = out_dir / 'bars.parquet'
+    dec = out_dir / 'decisions.parquet'
+    t0 = pd.Timestamp('2026-01-01 00:00:00')
+    pd.DataFrame({
+        'ts_code': ['BTCUSDT'] * 4,
+        'time': [t0 + pd.Timedelta(minutes=i) for i in range(4)],
+        'open': [100.0, 101.0, 102.0, 103.0],
+        'high': [101.0, 102.0, 103.0, 104.0],
+        'low': [99.0, 100.0, 101.0, 102.0],
+        'close': [101.0, 102.0, 103.0, 104.0],
+        'vol': [1.0, 1.0, 1.0, 1.0],
+        'amount': [100.0, 100.0, 100.0, 100.0],
+    }).to_parquet(bars, index=False)
+
+    class _S:
+        config = {'freq': '1min'}
+        requires = {'fields': []}
+
+        @staticmethod
+        def signals(ctx):
+            return ctx.sql_signal(
+                'SELECT ts_code, time, signal FROM (VALUES '
+                "('BTCUSDT', TIMESTAMP '2026-01-01 00:00:00', 1), "
+                "('BTCUSDT', TIMESTAMP '2026-01-01 00:01:00', 1), "
+                "('BTCUSDT', TIMESTAMP '2026-01-01 00:02:00', -1), "
+                "('BTCUSDT', TIMESTAMP '2026-01-01 00:03:00', -1)"
+                ') t(ts_code, time, signal)')
+
+    run_to_parquet(_S(), str(bars), str(dec), allow_short=True)
+    con = duckdb.connect()
+    try:
+        rows = con.execute(
+            "SELECT action, note, step, reduce_only FROM read_parquet('%s') "
+            "WHERE action <> 'hold'" % dec.as_posix()).fetchall()
+    finally:
+        con.close()
+    opens = [r for r in rows if r[1] == 'sig:open']
+    closes = [r for r in rows if r[1] == 'sig:close']
+    ok('反手点同时有平旧与开新两条（不是只平不开）', len(opens) == 2 and len(closes) == 1,
+       'sig:open=%d sig:close=%d rows=%s' % (len(opens), len(closes), rows))
+    ok('平旧腿 = step 0 + reduce_only=True',
+       [r for r in closes if r[2] == 0 and r[3] is True] != [], closes)
+    ok('开新腿 = step 1 + reduce_only=False',
+       [r for r in opens if r[2] == 1 and r[3] is False] != [], opens)
+    ok('产物行序 = 先平后开（同刻两条 sell 的 step 升序）',
+       [r[1] for r in rows] == ['sig:open', 'sig:close', 'sig:open'], [r[1] for r in rows])
+
+
 def main() -> int:
     print("== 1. 源判定 is_crypto_spec ==")
     for s in ("crypto", "crypto:1h", "CRYPTO:1D", " crypto "):
@@ -112,6 +175,9 @@ def main() -> int:
         print("\n== 6/7 SKIP：ducklake_crypto 不存在 ==")
         print(f"\n结果：PASS={PASS} FAIL={FAIL}")
         return 1 if FAIL else 0
+
+    print("== 5b. 反手必须发两条腿（SQL 路径；2026-10-05 review CRITICAL-1）==")
+    _flip_two_legs()
 
     print("== 6. 真装配（ducklake_crypto）==")
     bars, meta = materialize_bars_crypto(
