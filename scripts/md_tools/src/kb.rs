@@ -905,6 +905,35 @@ struct BrRow {
     best: f64,
 }
 
+/// 分部稳定性（D6）：同一形态在**前半段 / 后半段**各自相对基准的胜率增量。
+///
+/// 为什么需要它：整段算出来的 +4pp 增量，可能只是某一段行情的产物。
+/// 判据：两段增量**同号**才算「同向」；反号即标「不稳定」（但不隐藏数字，照报）。
+#[derive(Debug, Clone)]
+struct Stability {
+    horizon: usize,
+    n_a: i64,
+    n_b: i64,
+    edge_a_pp: f64,
+    edge_b_pp: f64,
+}
+
+impl Stability {
+    fn same_direction(&self) -> bool {
+        self.edge_a_pp.is_finite()
+            && self.edge_b_pp.is_finite()
+            && self.edge_a_pp * self.edge_b_pp > 0.0
+    }
+}
+
+/// event_study 的完整产出（打包成一个结构体，避免 4 元组满天飞）。
+#[derive(Debug, Clone, Default)]
+struct BrOut {
+    rows: Vec<BrRow>,
+    base: Vec<BrRow>,
+    stability: Vec<Stability>,
+    n_slices: i64,
+}
 fn decide_pattern(m: &MarketCtx) -> Option<Pattern> {
     if m.dd250 <= -0.20 && m.rsi6 < 30.0 {
         return Some(Pattern::Oversold);
@@ -928,11 +957,13 @@ fn decide_pattern(m: &MarketCtx) -> Option<Pattern> {
 ///   回归测试 `forward_returns_uses_bar_offset_not_event_index` 锁死本契约。
 struct FwdReturns {
     per_h: BTreeMap<usize, Vec<f64>>,
+    /// 逐事件明细（事件所在 bar 下标, [(horizon, 收益)]）。
+    /// 供 **D6 分部稳定性**切分用：只靠 per_h 的聚合值无法知道某个样本属于前半段还是后半段。
+    events: Vec<(usize, Vec<(usize, f64)>)>,
     n_events: usize,
 }
 
 fn forward_returns(seq: &[(f64, bool)], horizons: &[usize]) -> FwdReturns {
-    let mut per_h: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
     let mut events: Vec<usize> = Vec::new();
     let mut last: Option<usize> = None;
     for (i, (_, hit)) in seq.iter().enumerate() {
@@ -949,27 +980,95 @@ fn forward_returns(seq: &[(f64, bool)], horizons: &[usize]) -> FwdReturns {
         }
     }
     let n_events = events.len();
-    // 一个标的事件少于 3 次：样本极稀，不参与统计（但计数仍要如实上报）。
+    // 一个标的事件少于 3 次：样本极稀，不参与统计（但 n_events 仍如实上报）。
     if n_events < 3 {
-        return FwdReturns { per_h, n_events };
+        return FwdReturns {
+            per_h: BTreeMap::new(),
+            events: Vec::new(),
+            n_events,
+        };
     }
     let n = seq.len();
+    let mut per_h: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
+    let mut detail: Vec<(usize, Vec<(usize, f64)>)> = Vec::new();
     for &i in &events {
         let close = seq[i].0;
         if close <= 0.0 {
             continue;
         }
+        let mut one: Vec<(usize, f64)> = Vec::new();
         for &h in horizons {
             // 按 **bar 位移**取未来价；序列末尾不足 h 根就丢弃该样本（不猜、不外推）。
             if i + h < n {
                 let fwd = seq[i + h].0;
                 if fwd > 0.0 {
-                    per_h.entry(h).or_default().push(fwd / close - 1.0);
+                    let r = fwd / close - 1.0;
+                    per_h.entry(h).or_default().push(r);
+                    one.push((h, r));
+                }
+            }
+        }
+        detail.push((i, one));
+    }
+    FwdReturns {
+        per_h,
+        events: detail,
+        n_events,
+    }
+}
+/// 一段标的序列 → 全量 + 前后半段三套前瞻收益（D6 分部稳定性探针）。
+///
+/// 切法：按**该标的 bar 序列中点**分，事件 bar 下标 < mid 归前半段，否则归后半段。
+/// 局限（如实登记）：各标的上市时间不同 ⇒ 前半段的**日历区间在各标的间并不一致**，
+/// 故这只是粗糙的稳定性探针，不能替代严格的时间序列检验。
+fn apply_sequence(
+    seq: &[(f64, bool)],
+    horizons: &[usize],
+    out_all: &mut BTreeMap<usize, Vec<f64>>,
+    out_a: &mut BTreeMap<usize, Vec<f64>>,
+    out_b: &mut BTreeMap<usize, Vec<f64>>,
+) -> usize {
+    let r = forward_returns(seq, horizons);
+    for (h, v) in &r.per_h {
+        out_all.entry(*h).or_default().extend(v.iter().copied());
+    }
+    let mid = seq.len() / 2;
+    for (idx, hs) in &r.events {
+        let dst: &mut BTreeMap<usize, Vec<f64>> = if *idx < mid { out_a } else { out_b };
+        for (h, v) in hs {
+            dst.entry(*h).or_default().push(*v);
+        }
+    }
+    r.n_events
+}
+
+/// 全市场基准的同一套切分（**不施加冷却期** —— 每根 bar 都是独立样本）。
+fn apply_baseline_sequence(
+    seq: &[f64],
+    horizons: &[usize],
+    out_all: &mut BTreeMap<usize, Vec<f64>>,
+    out_a: &mut BTreeMap<usize, Vec<f64>>,
+    out_b: &mut BTreeMap<usize, Vec<f64>>,
+) {
+    let n = seq.len();
+    let mid = n / 2;
+    for i in 0..n {
+        let close = seq[i];
+        if close <= 0.0 {
+            continue;
+        }
+        for h in horizons {
+            if i + h < n {
+                let fwd = seq[i + h];
+                if fwd > 0.0 {
+                    let r = fwd / close - 1.0;
+                    out_all.entry(*h).or_default().push(r);
+                    let dst: &mut BTreeMap<usize, Vec<f64>> = if i < mid { out_a } else { out_b };
+                    dst.entry(*h).or_default().push(r);
                 }
             }
         }
     }
-    FwdReturns { per_h, n_events }
 }
 /// 扫全市场近 9 年，计算形态事件的前瞻收益。
 ///
@@ -983,11 +1082,7 @@ fn forward_returns(seq: &[(f64, bool)], horizons: &[usize]) -> FwdReturns {
 ///   ④ sd60 原先是**收盘价水平**的标准差（单位是元，量纲错），现改为对数收益标准差 × sqrt(244)。
 ///   ⑤ USING SAMPLE 是错的工具（且只能紧跟 FROM/WHERE）；正确做法是先 COUNT 事件总数，
 ///      超限就**拒绝**，不抽样、不静默截断。
-fn event_study(
-    conn: &Connection,
-    pat: Pattern,
-    as_of: &str,
-) -> Result<(Vec<BrRow>, Vec<BrRow>, i64), String> {
+fn event_study(conn: &Connection, pat: Pattern, as_of: &str) -> Result<BrOut, String> {
     // 事件级谓词：只判"这个 bar 是否越线"。Rust 侧再按冷却期去重（见下方 dedup）。
     // 理由：DuckDB 不允许把 min() 套在聚合之上（实测 Binder Error: aggregate function calls
     // cannot be nested），故冷却期不在 SQL 里做。
@@ -1055,27 +1150,23 @@ fn event_study(
     let horizons = [1usize, 5, 20];
     let mut out_h: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
     let n_events_dedup: std::cell::Cell<i64> = std::cell::Cell::new(0);
-    // 一段**全量 bar 序列** + 每根 bar 是否命中 → 前瞻收益。
+    // 一段**全量 bar 序列** + 每根 bar 是否命中 → 前瞻收益（全量 + 前后半段）。
     //
     // 🔴 2026-10-06 口径重做（这是基率此前必须默认关闭的根因）：
     //   旧实现只把**命中的 bar** 收进 seq，于是 events[i + h] 是「往后第 i+h **次命中**」，
     //   不是「第 h 个交易日」。实测后果：两事件最大间隔达 **2003 天**（600350.SH
     //   2021-02-09 → 2026-08-05），报出的 +1675% / −96% 实为**跨年总涨跌**，均值不可信。
     //   现在 seq 是该标的连续 bar，收益一律取 seq[i + h]（i 是事件所在 bar 的下标）。
-    let proc = |seq: &mut Vec<(f64, bool)>, out_h: &mut BTreeMap<usize, Vec<f64>>| {
-        let ev = forward_returns(seq, &horizons);
-        n_events_dedup.set(n_events_dedup.get() + ev.n_events as i64);
-        for (h, v) in ev.per_h {
-            out_h.entry(h).or_default().extend(v);
-        }
-    };
+    let mut half_a: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
+    let mut half_b: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
     let mut cur = String::new();
     let mut seq: Vec<(f64, bool)> = Vec::new();
     for row in rows {
         let (code, close, hit) = row.map_err(|e| e.to_string())?;
         if code != cur {
             if !cur.is_empty() {
-                proc(&mut seq, &mut out_h);
+                let n = apply_sequence(&seq, &horizons, &mut out_h, &mut half_a, &mut half_b);
+                n_events_dedup.set(n_events_dedup.get() + n as i64);
                 seq.clear();
             }
             cur = code;
@@ -1083,14 +1174,15 @@ fn event_study(
         seq.push((close, hit));
     }
     if !cur.is_empty() {
-        proc(&mut seq, &mut out_h);
+        let n = apply_sequence(&seq, &horizons, &mut out_h, &mut half_a, &mut half_b);
+        n_events_dedup.set(n_events_dedup.get() + n as i64);
     }
     // 全市场基准（2026-10-06 加）：**没有它，基率数字不可解读**。
     //
-    // 为什么必须要有：A1 修完口径后实测命中率 51.8%、中位 +0.16% —— 看着"接近随机"。
-    // 但同期市场本身可能是上涨的 ⇒ 不知道"随便买"的命中率是多少，就无法判断形态有没有增量。
+    // 为什么必须要有：A1 修完口径后实测命中率 51.8%、中位 +0.16% —— 看着接近随机。
+    // 但同期市场本身可能是上涨的 ⇒ 不知道「随便买」的命中率是多少，就无法判断形态有没有增量。
     // 这条基准的同口径定义：**同一时间窗、同一标的域、同样按 bar 位移取未来价**，
-    // 只是不施加形态谓词（即所有 rn>=260 的 bar 都算"事件"）。
+    // 只是不施加形态谓词（即所有 rn>=260 的 bar 都算「事件」）。
     let base_sql = format!(
         "{base} SELECT ts_code, close, true AS hit FROM w WHERE rn >= 260 ORDER BY ts_code, d"
     );
@@ -1100,32 +1192,17 @@ fn event_study(
             Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
         })
         .map_err(|e| e.to_string())?;
-    // 基准**不施加冷却期**（每一根 bar 都是一个独立样本）—— 这才是"随便买"的真实口径。
+    // 基准**不施加冷却期**（每一根 bar 都是一个独立样本）—— 这才是「随便买」的真实口径。
     let mut base_h: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
-    let base_proc = |seq: &mut Vec<f64>, out: &mut BTreeMap<usize, Vec<f64>>| {
-        let n = seq.len();
-        for i in 0..n {
-            let close = seq[i];
-            if close <= 0.0 {
-                continue;
-            }
-            for h in horizons {
-                if i + h < n {
-                    let fwd = seq[i + h];
-                    if fwd > 0.0 {
-                        out.entry(h).or_default().push(fwd / close - 1.0);
-                    }
-                }
-            }
-        }
-    };
+    let mut base_a: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
+    let mut base_b: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
     let mut cur2 = String::new();
     let mut seq2: Vec<f64> = Vec::new();
     for row in rows2 {
         let (code, close) = row.map_err(|e| e.to_string())?;
         if code != cur2 {
             if !cur2.is_empty() {
-                base_proc(&mut seq2, &mut base_h);
+                apply_baseline_sequence(&seq2, &horizons, &mut base_h, &mut base_a, &mut base_b);
                 seq2.clear();
             }
             cur2 = code;
@@ -1133,7 +1210,7 @@ fn event_study(
         seq2.push(close);
     }
     if !cur2.is_empty() {
-        base_proc(&mut seq2, &mut base_h);
+        apply_baseline_sequence(&seq2, &horizons, &mut base_h, &mut base_a, &mut base_b);
     }
     // 去重后守卫：这才是判「形态是否够稀有」的正确尺度（实测 A3 未去重 143 万、去重后约 7 万）。
     let n_dedup = n_events_dedup.get();
@@ -1151,7 +1228,29 @@ fn event_study(
         .iter()
         .map(|h| br_summarize(base_h.remove(h).unwrap_or_default(), *h))
         .collect();
-    Ok((res, base_rows, horizons.len() as i64))
+    // D6 分部稳定性：每段各自「形态胜率 − 基准胜率」，单位 pp。
+    let stability: Vec<Stability> = horizons
+        .iter()
+        .map(|h| {
+            let pa = br_summarize(half_a.remove(h).unwrap_or_default(), *h);
+            let pb = br_summarize(half_b.remove(h).unwrap_or_default(), *h);
+            let ba = br_summarize(base_a.remove(h).unwrap_or_default(), *h);
+            let bb = br_summarize(base_b.remove(h).unwrap_or_default(), *h);
+            Stability {
+                horizon: *h,
+                n_a: pa.n,
+                n_b: pb.n,
+                edge_a_pp: (pa.hit - ba.hit) * 100.0,
+                edge_b_pp: (pb.hit - bb.hit) * 100.0,
+            }
+        })
+        .collect();
+    Ok(BrOut {
+        rows: res,
+        base: base_rows,
+        stability,
+        n_slices: horizons.len() as i64,
+    })
 }
 
 /// 分位数（最近秩法）。空向量返回 NaN。
@@ -1685,12 +1784,16 @@ fn cmd_advise(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
-    let (br_rows, base_rows, n_slices) = match pat {
+    let bout = match pat {
         Some(p) => {
             event_study(&conn, p, &m.as_of).map_err(|e| format!("rejected: 事件研究失败：{e}"))?
         }
-        None => (Vec::new(), Vec::new(), 0),
+        None => BrOut::default(),
     };
+    let br_rows = bout.rows.clone();
+    let base_rows = bout.base.clone();
+    let stability = bout.stability.clone();
+    let n_slices = bout.n_slices;
     // 标的级新鲜度闸门（BASE-02）：停牌/退市壳一律拒（2026-10-06 实测修正）
     // 新鲜度：有 --asof 时以「截至基准日的市场日历」为准（不是"今天"的市场）
     let fresh = staleness_check(&conn, &m.as_of, asof.as_deref());
@@ -1811,6 +1914,15 @@ fn cmd_advise(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "baserate": {
             "enabled": a.with_baserate,
             "note_disabled": if a.with_baserate { Value::Null } else { json!("基率默认关闭（**人为选择，非故障**：2026-10-06 本人拍定）。口径已修（固定持有期 = 事件后第 N 个交易日，废弃「下一个同类事件」）—— 原口径实测两事件最大间隔 2003 天，报出的极值实为跨年总涨跌；要看请显式加 --with-baserate，**不得据此下单**。") },
+            "stability": stability
+                .iter()
+                .map(|t| json!({
+                    "horizon_days": t.horizon, "n_first_half": t.n_a, "n_second_half": t.n_b,
+                    "edge_first_half_pp": round4(t.edge_a_pp),
+                    "edge_second_half_pp": round4(t.edge_b_pp),
+                    "same_direction": t.same_direction(),
+                }))
+                .collect::<Vec<Value>>(),
             "rows": br_json, "n_slices_tried": n_slices,
             "note": "形态只做样本切分，不构成买卖建议；n_slices_tried 用于暴露多重比较"
         },
@@ -1842,6 +1954,7 @@ fn cmd_advise(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         pat,
         &br_rows,
         &base_rows,
+        &stability,
         &rules,
         &ev,
         &inf,
@@ -2687,6 +2800,7 @@ fn render_advise(
     pat: Option<Pattern>,
     br: &[BrRow],
     base: &[BrRow],
+    stability: &[Stability],
     rules: &[RuleHit],
     ev: &[Value],
     inf: &[Value],
@@ -2795,6 +2909,20 @@ fn render_advise(
                             ""
                         }
                     ));
+                    if let Some(st) = stability.iter().find(|t| t.horizon == r.horizon) {
+                        out(&format!(
+                            "        稳定性　前半段 {:+.2}pp（N={}）　后半段 {:+.2}pp（N={}）　{}",
+                            st.edge_a_pp,
+                            st.n_a,
+                            st.edge_b_pp,
+                            st.n_b,
+                            if st.same_direction() {
+                                "→ 同向"
+                            } else {
+                                "→ **不稳定：前后半段符号相反，该增量不可采信**"
+                            }
+                        ));
+                    }
                 }
             }
             out(
@@ -2806,7 +2934,7 @@ fn render_advise(
             out("    ⚠ 幸存者偏差（无法修正）：biz.day_adj 只含**当前仍在库的标的**，");
             out("       退市/被吸收合并的标的不在内 ⇒ 这些分布**天然偏乐观**。");
             out(
-                "    ⚠️ 统计告警：同一标的在时间上高度相关，**有效独立样本远少于 N**，几个 pp 的胜率增量在独立性不成立时可能只是噪声；要看方向请先做分部稳定性检验。",
+                "    ⚠️ 统计告警：同一标的在时间上高度相关，**有效独立样本远少于 N**，几个 pp 的胜率增量在独立性不成立时可能只是噪声（**分部稳定性检验已自动化**，见上一行）。",
             );
             if min_n < MIN_SAMPLE {
                 out(&format!(
@@ -4167,6 +4295,44 @@ mod tests {
         );
     }
 
+    #[test]
+    fn stability_flags_opposite_directions() {
+        // D6 判据的核心：前后半段增量**同号**才算同向；反号即「不稳定」。
+        let same = Stability {
+            horizon: 5,
+            n_a: 100,
+            n_b: 90,
+            edge_a_pp: 3.1,
+            edge_b_pp: 2.9,
+        };
+        assert!(same.same_direction(), "同号应判同向");
+        let flip = Stability {
+            horizon: 5,
+            n_a: 100,
+            n_b: 90,
+            edge_a_pp: 4.0,
+            edge_b_pp: -1.5,
+        };
+        assert!(!flip.same_direction(), "反号必须判不稳定");
+        // NaN（某段样本为空）不许被当成「同向」—— fail-closed。
+        let nan = Stability {
+            horizon: 5,
+            n_a: 0,
+            n_b: 90,
+            edge_a_pp: f64::NAN,
+            edge_b_pp: 2.0,
+        };
+        assert!(!nan.same_direction(), "NaN 必须判不稳定（不许默认通过）");
+        // 两段都恰好为 0：乘积为 0，不算同向。
+        let zero = Stability {
+            horizon: 5,
+            n_a: 50,
+            n_b: 50,
+            edge_a_pp: 0.0,
+            edge_b_pp: 0.0,
+        };
+        assert!(!zero.same_direction(), "零增量不构成同向证据");
+    }
     #[test]
     fn forward_returns_uses_bar_offset_not_event_index() {
         // 🔴 本阶段最重要的回归：旧实现把「往后第 i+h 次命中」当成「第 h 个交易日」，
