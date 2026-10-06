@@ -461,6 +461,42 @@ fn card_text(c: &Card) -> String {
     s
 }
 
+/// 语料级样板行的 DF 阈值：出现在 >= 30% 卡片里的行即视为模板。
+///
+/// 为什么靠 DF 而不是硬编码清单：卡片模板会随脚本演进（C1 就改过一次口径），
+/// 硬编码的样板清单**必然过期**；而「在绝大多数卡里都出现」这个定义是自维护的。
+/// 实测（2026-10-06，162 个 md）：30% 阈值命中 15 行，全是卡模板与抽样说明，
+/// **无一行是研报正文** —— 这正是要的效果。
+const TEMPLATE_DF_RATIO: f64 = 0.30;
+/// 样板行的最短字符数（低于它的短行太多，DF 判据会误伤）。
+const TEMPLATE_MIN_LEN: usize = 8;
+/// 卡数少于此值时 DF 判据不可靠 ⇒ 宁可不排除（fail-open：不误删内容）。
+const TEMPLATE_MIN_CARDS: usize = 5;
+
+/// 找出语料里的样板行（同一行在多数卡里一字不差地重复出现）。
+fn template_lines(cards: &[Card]) -> HashSet<String> {
+    if cards.len() < TEMPLATE_MIN_CARDS {
+        return HashSet::new();
+    }
+    let mut cnt: HashMap<&str, usize> = HashMap::new();
+    for c in cards {
+        let mut seen: HashSet<&str> = HashSet::new();
+        for l in c.body.lines() {
+            let s = l.trim();
+            if s.chars().count() < TEMPLATE_MIN_LEN {
+                continue;
+            }
+            if seen.insert(s) {
+                *cnt.entry(s).or_insert(0) += 1;
+            }
+        }
+    }
+    let thr = (cards.len() as f64 * TEMPLATE_DF_RATIO).ceil() as usize;
+    cnt.into_iter()
+        .filter(|(_, v)| *v >= thr)
+        .map(|(k, _)| k.to_string())
+        .collect()
+}
 fn snip_tokens(q: &str) -> Vec<String> {
     let mut v: Vec<String> = Vec::new();
     for t in tokenize(q) {
@@ -491,6 +527,25 @@ pub struct Hit {
     pub snippet: String,
 }
 
+/// 同一「系列」（标题里冒号前的部分）最多保留几条。
+///
+/// 为什么需要：实测查「市场情绪」时 top5 **全是同一券商的同系列周报（5/5）**、
+/// 查「两融余额」同样 5/5 —— 近重复结果把其他来源的证据挤出去了。
+/// 对投研建议来说，**证据的多样性**比第 3 条近重复更有价值。
+///
+/// 为什么用"系列上限"而不是"C2 原计划的把周报降级为 kb_index:false"：
+/// 那是**按计划推定**的处置，而实测显示 C1 修完片段后这些周报的正文已是有价值内容
+/// （正面要闻/负面要闻/情绪追踪），删出索引等于把内容一起丢掉。
+/// 真正的病是"近重复挤占召回位"，就该在**排序层**治。
+const MAX_PER_TITLE_SERIES: usize = 2;
+
+/// 取标题的「系列名」= 第一个冒号之前的部分；没有冒号就用整个标题。
+fn title_series(title: &str) -> &str {
+    match title.find(['：', ':']) {
+        Some(i) => title[..i].trim(),
+        None => title.trim(),
+    }
+}
 pub fn search(
     cards: &[Card],
     query: &str,
@@ -525,6 +580,7 @@ pub fn search(
         }
     }
     let snips = snip_tokens(query);
+    let skip = template_lines(cards);
     let mut hits: Vec<Hit> = Vec::new();
     for (i, d) in docs.iter().enumerate() {
         let dl = d.len() as f64;
@@ -555,7 +611,7 @@ pub fn search(
             source: c.source_display(),
             review_by: c.review_by.clone(),
             signed: c.is_signed(),
-            snippet: make_snippet(&c.body, &snips, 80),
+            snippet: make_snippet(&c.body, &snips, 80, &skip),
         });
     }
     hits.sort_by(|a, b| {
@@ -563,15 +619,40 @@ pub fn search(
             .partial_cmp(&a.score)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    hits.truncate(limit);
-    hits
+    // 多样性：同一「系列」最多 MAX_PER_TITLE_SERIES 条。
+    // ⚠️ 必须在 **truncate 之前**做 —— 先截断再过滤等于没做（前面的全是同系列）。
+    let mut per_series: HashMap<String, usize> = HashMap::new();
+    let mut picked: Vec<Hit> = Vec::new();
+    let mut overflow: Vec<Hit> = Vec::new();
+    for h in hits {
+        let key = title_series(&h.title).to_string();
+        let c = per_series.entry(key).or_insert(0);
+        if *c >= MAX_PER_TITLE_SERIES {
+            overflow.push(h); // 被压到后面的同系列近重复
+            continue;
+        }
+        *c += 1;
+        picked.push(h);
+    }
+    // ⚠️ 由此返回的列表**不是全局按分数单调**的：先给多样化的前段、再给余下。
+    // 回填：多样性是**排序偏好**不是硬过滤 —— 不足 limit 条时把压下去的补回来。
+    // 为什么不做成"过滤掉就不再返回"：那会让「库里只有一个系列」的查询只返回 2 条，
+    // 等于用"更多样"换来"更少结果"，是拿召回换观感。
+    picked.extend(overflow);
+    picked.truncate(limit);
+    picked
 }
 
-fn make_snippet(body: &str, needles: &[String], span: usize) -> String {
+fn make_snippet(body: &str, needles: &[String], span: usize, skip: &HashSet<String>) -> String {
+    // ⚠️ 跳过样板行：卡的免责声明/抽取说明在**每张卡里一字不差**，
+    // 命中它们的词会让 snippet 显示一整段模板而非正文（2026-10-06 实测：
+    // 查「市场情绪」时 snippet 显示的是「…只有引用权，不构成买卖理由（设计方案 DEC-2）。」）。
     let flat: Vec<char> = body
         .lines()
         .map(|l| l.trim())
-        .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with('|'))
+        .filter(|l| {
+            !l.is_empty() && !l.starts_with('#') && !l.starts_with('|') && !skip.contains(*l)
+        })
         .collect::<Vec<_>>()
         .join(" ")
         .chars()
@@ -4435,14 +4516,116 @@ mod tests {
     }
 
     #[test]
+    fn search_caps_near_duplicate_series_but_still_fills_limit() {
+        // 实测症状（2026-10-06）：查「市场情绪」top5 **全是同一券商的同系列周报**（5/5），
+        // 近重复把其他来源的证据挤出去了。
+        //
+        // ⚠️ 契约是「**多样性在前段生效，之后回填**」，不是「全程每系列 ≤2」：
+        //   回填是故意的 —— 多样性是排序偏好，不是硬过滤（硬过滤会让
+        //   「库里只有一个系列」的查询只返回 2 条，等于拿召回换观感）。
+        //   因此返回值**不是全局按分数单调**的：先给多样化的前段，再给余下。
+        let mk = |title: &str, body: &str| Card {
+            title: title.into(),
+            body: body.into(),
+            level: "inform".into(),
+            id: title.into(),
+            ..Default::default()
+        };
+        let mut cards = Vec::new();
+        for i in 0..6 {
+            cards.push(mk(
+                &format!("市场情绪监测周报：第{i}期"),
+                "市场情绪 追踪内容",
+            ));
+        }
+        cards.push(mk("情绪与流动性跟踪：某期", "市场情绪 相关"));
+        cards.push(mk("量化择时月报：某期", "市场情绪 相关"));
+        let h = search(&cards, "市场情绪", 5, None, None);
+        assert_eq!(h.len(), 5, "必须给满 limit（回填生效），不许因多样性而少给");
+        // 多样性前段 = 全部命中过一遍 cap 的结果：6+1+1 张里，同系列只取 2，故前 4 条。
+        let n_diverse = 4;
+        let head: Vec<&str> = h[..n_diverse]
+            .iter()
+            .map(|x| title_series(&x.title))
+            .collect();
+        let dup = head.iter().filter(|s| **s == "市场情绪监测周报").count();
+        assert_eq!(
+            dup, MAX_PER_TITLE_SERIES,
+            "多样性前段内同系列应为 {MAX_PER_TITLE_SERIES} 条，实际 {dup}：{head:?}"
+        );
+        // 关键：**异系列必须排在回填的近重复之前** —— 这是本改动的全部意义。
+        assert!(
+            head.contains(&"情绪与流动性跟踪") && head.contains(&"量化择时月报"),
+            "其他来源必须挤进前段，否则多样性等于没做：{head:?}"
+        );
+    }
+
+    #[test]
+    fn title_series_splits_on_both_colon_styles() {
+        assert_eq!(
+            title_series("市场情绪监测周报：市场情绪趋于谨慎"),
+            "市场情绪监测周报"
+        );
+        assert_eq!(title_series("策略周报: 注意仓位"), "策略周报");
+        assert_eq!(title_series("没有冒号的标题"), "没有冒号的标题");
+    }
+    #[test]
     fn snippet_centers_on_hit_with_ellipsis() {
         let body = "前面填充内容很长很长很长很长很长很长很长很长很长很长很长很长仓位管理后面的内容";
-        let s = make_snippet(body, &snip_tokens("仓位管理"), 5);
+        let s = make_snippet(body, &snip_tokens("仓位管理"), 5, &HashSet::new());
         assert!(s.contains("仓位"), "{s}");
         assert!(
             s.starts_with('…') && s.ends_with('…'),
             "两侧应有省略号：{s}"
         );
+    }
+
+    #[test]
+    fn template_lines_detects_corpus_boilerplate_not_content() {
+        // 样板识别靠**行级 DF**（在多数卡里一字不差地重复）—— 自维护，不硬编码清单。
+        // 这里构造 6 张卡：5 张共享同一段免责声明（83% > 30% 阈值），正文各不相同。
+        let mut cards = Vec::new();
+        for i in 0..6 {
+            let boiler = i < 5;
+            let body = format!(
+                "{}\n## 命题 / 事实\n第 {i} 张卡独有的正文内容，说的是不同的东西。\n",
+                if boiler {
+                    "> 本卡是研报摘要卡，只有引用权，不构成买卖理由。"
+                } else {
+                    "这一行只有第 6 张卡才有，不该被判成样板。"
+                }
+            );
+            cards.push(Card {
+                body,
+                ..Default::default()
+            });
+        }
+        let tpl = template_lines(&cards);
+        assert!(
+            tpl.contains("> 本卡是研报摘要卡，只有引用权，不构成买卖理由。"),
+            "5/6 = 83% 超过阈值，应被判为样板：{tpl:?}"
+        );
+        // 每张卡独有的正文**绝不能**被判成样板（否则等于删内容）。
+        for i in 0..6 {
+            let uniq = format!("第 {i} 张卡独有的正文内容，说的是不同的东西。");
+            assert!(!tpl.contains(&uniq), "独有正文被误判为样板：{uniq}");
+        }
+        // 结构性标题 df=6/6 也会被判为样板 —— 这是**有意**的：
+        // 「命题 / 事实」是卡模板的小节名，不是任何一张卡的知识内容。
+        assert!(tpl.contains("## 命题 / 事实"), "共有的小节名应被判为样板");
+    }
+
+    #[test]
+    fn template_lines_fail_open_on_tiny_corpus() {
+        // 卡太少时 DF 判据不可靠 ⇒ 必须**不排除任何行**（fail-open，不误删内容）。
+        let mut cards = Vec::new();
+        for _ in 0..3 {
+            cards.push(Card {
+                body: "同一行在 3 张卡里都出现，但卡太少不该判样板。".into(),
+                ..Default::default()
+            });
+        }
+        assert!(template_lines(&cards).is_empty(), "少于 5 张卡必须返回空集");
     }
 
     #[test]
