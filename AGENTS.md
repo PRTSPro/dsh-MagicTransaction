@@ -493,6 +493,14 @@ review #56 的数，原写"16 个脚本"曾把 `lakedb.py` 里的**定义**也�
   `--asof` **必须恰好是该标的的一根 bar**，否则 `rejected` rc=1，**绝不静默退到最近一天**（防前视）；
   ⚠️ **收益率一律用后复权价**（`day_adj`）；真实价 = `close / raw_adj_factor.adj_factor`，
   且两表 `trade_date` **一个是 DATE 一个是 VARCHAR 'YYYYMMDD'**（2026-10-06 实测炸过）。
+  🔗 **取代链（G，2026-10-06）**：卡片可写 `supersedes` / `superseded_by` / `valid_from` / `valid_to`；
+  **`superseded_by` 非空的卡不进检索面**（但仍计入库、不删卡）—— `kb stats` 报「已被取代 N 张」，
+  `kb search` 报被滤条数（**检索没命中 ≠ 库里没有**，也可能是已被取代）。两条失效通道互相独立：
+  `valid_to` = 人工登记的失效线（参照日 = 基准日）、`superseded_by` = 被新卡取代。
+  **门禁 K8 断言「悬挂引用 = 0」（FAIL 级）** —— 指针写错一个字符的后果不是报错而是**静默回到旧结论**；
+  不对称（只登记一个方向）判 WARN、自指判 FAIL。⚠️ **只认人工登记的指针，不做相似度自动取代**
+  （外部证据：余弦区分「矛盾/同义改写」AUROC 仅 0.59 ≈ 随机）；⚠️ **字段值里不许写行内注释**
+  （解析器把 `:` 之后的一切都当值，会造出悬挂引用）。
   设计正本：`工作区\投资知识库_20261006\设计方案_20261006.md`（DEC-1~DEC-13）；技能：`.agents\skills\investment-desk\`）/
   全部支持 `--json`（envelope schema=1 走 stdout）+ 退出码 0/1/2/3（bad_args→2 / rejected·db_locked→1）；
   未知参数 fail fast（不再静默忽略）；**子命令级 `--help` 可用（2026-09-30 CLI 审计后补齐，退出 0）**
