@@ -47,6 +47,12 @@ GATES = [
     ("加密域质检", [str(ROOT / "scripts" / "v2" / "质检" / "加密质检.py")],
      str(ROOT / "scripts" / "v2" / "质检"),
      "表齐备/唯一键/分钟连续性/资金费结构/内部一致/水位（**离线**；对拍用 --online）", True),
+    # 2026-10-05 新增：公告域（第 7 个在役 lake）—— 唯一性/逐日账本/markdown 落地/
+    # 派生一致性（ann_master 与 fin 三表）四条是"事实源唯一化"的结构判据，
+    # 没有它，公告域会重演"状态文件说成功、库内少一截"的老问题。
+    ("公告域质检", [str(ROOT / "scripts" / "v2" / "质检" / "公告质检.py")],
+     str(ROOT / "scripts" / "v2" / "质检"),
+     "表齐备/ann_id 唯一/逐日账本/markdown 落地/派生一致（**离线**，秒级）", True),
     ("技能体检", [str(ROOT / "scripts" / "v2" / "质检" / "技能体检.py")],
      str(ROOT / "scripts" / "v2" / "质检"), "frontmatter/引用/行数/镜像/手工副本一致", True),
     ("数据层健康检查", [str(ROOT / "scripts" / "v2" / "质检" / "健康检查.py")],

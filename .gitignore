@@ -79,3 +79,10 @@ apps/sim_train_rs/tests/fixtures/data/journal.jsonl.seq
 
 # ---- 元数据/中证调样公告(2026-09-26 用户定:抓取数据产物 41MB 不入 git,留盘) ----
 元数据/中证调样公告/
+
+# ---- 公告正文 markdown 持久层（2026-10-06）----
+# 294 MB / 3.2k 文件的**数据资产**（ducklake_ann 的正文层），与 parquet_v2/ ducklake_* 同待遇：
+# 不入 git，备份走 G 盘整仓快照（md_tools backup snapshot）。
+# 只留目录说明 README.md —— 它是资产文档，不是数据。
+ann_md/*
+!ann_md/README.md

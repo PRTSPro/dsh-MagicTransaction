@@ -12,7 +12,7 @@
 > **统一结构 2026-09-26 起**：SKILL.md=铁律+任务路由（**上限 120 行**，与体检脚本阈值同值；
 > 2026-10-01 全项目 review 统一三处口径——此前 AGENTS.md 写 ≤100、体检脚本 120、技能体系.md 120，
 > 使 100~120 成为拿不到任何反馈的静默区），细节在各自 `references\` 按需读）：
-> `data-cli`（数据层：日更十步/七子命令/status 判读/查询与质检）、`backup-cli`（备份：快照子命令/数据层锚点/auto 自动备份/hook 计划任务/恢复与演练）、`strategy-dev`（策略文件：建/改/迭代、loop 研发循环、信号模式与契约）、`backtest-cli`（回测规范：数据源 lake 双视图（后复权信号＋原始价撮合）/除权除息会计层（xdxr）/五件套、产物与复现、研究统计；kline 冻结库与快照均已退役）、`pool-cli`（股票池：pool 十二子命令/区间制时点语义/pit 真伪判定/已知问题）、**`crypto-cli`（加密域：UTC 口径/三条硬边界/日更 ⑥b/回测目标方向协议/质检与运维）**、`free-source-data`（免费数据源：源地图路由/四源接入配方/方法论与资产索引）、`doc-sync`（文档同步：事实基线探针/过期十六类处置/核验与提交）、**`deep-review`（全项目深度审查：分批编排（**并发≤4**）+ **结论强制落盘** + 分档对抗式证伪 + 分级 + 预算与收敛 DoD + 修复批次纪律）**、`mtw`（交易模拟器控制台，输入 `/mtw`；仓库副本 `apps/sim_train/mtw.skill.md`，改完两边同步）。
+> `data-cli`（数据层：日更十步/七子命令/status 判读/查询与质检）、`backup-cli`（备份：快照子命令/数据层锚点/auto 自动备份/hook 计划任务/恢复与演练）、`strategy-dev`（策略文件：建/改/迭代、loop 研发循环、信号模式与契约）、`backtest-cli`（回测规范：数据源 lake 双视图（后复权信号＋原始价撮合）/除权除息会计层（xdxr）/五件套、产物与复现、研究统计；kline 冻结库与快照均已退役）、`pool-cli`（股票池：pool 十二子命令/区间制时点语义/pit 真伪判定/已知问题）、**`crypto-cli`（加密域：UTC 口径/三条硬边界/日更 ⑥b/回测目标方向协议/质检与运维）**、**`ann-cli`（公告域：全量公告/markdown 存档/日更 ⑧c·⑧d/投影契约/翻页与日期陷阱）**、`free-source-data`（免费数据源：源地图路由/四源接入配方/方法论与资产索引）、`doc-sync`（文档同步：事实基线探针/过期十六类处置/核验与提交）、**`deep-review`（全项目深度审查：分批编排（**并发≤4**）+ **结论强制落盘** + 分档对抗式证伪 + 分级 + 预算与收敛 DoD + 修复批次纪律）**、`mtw`（交易模拟器控制台，输入 `/mtw`；仓库副本 `apps/sim_train/mtw.skill.md`，改完两边同步）。
 
 > **技能资产化（2026-09-30）**：正本 = `.agents\skills\`（入 git、跨 Agent 通用）；Harness 侧镜像 = `.dsh\skills\`
 > （DSH 双根发现、同名技能自动去重）；**改动技能后必跑** `python scripts\v2\质检\技能体检.py`
@@ -33,13 +33,13 @@
 | v2 管线配方（日更十步 / 质检 / 财务） | .agents/docs/高频任务配方.md |
 | CLI 接口规范（envelope schema=1 / 退出码 0-3 / status 口径） | .agents/docs/CLI接口规范.md |
 | 已知陷阱全集（动手前命中场景先查） | .agents/docs/已知陷阱.md |
-| **全项目门禁 / 交付前自检**（数据层 T1~T10 · 池库 · **加密域** · 技能 · 健康检查 · **财务质检（PIT）** · **落地回归** · **制品新鲜度** · **契约兼容性** · **内容指纹** · 策略层 9 套件 · Rust 四环） | `scripts\v2\质检\门禁.py [--fast] [--json]`（2026-10-01 review #28 新增；2026-10-02 加入加密域与「制品新鲜度」；**2026-10-03 review 再补「财务质检（PIT 事件表）」与「落地脚本回归」；2026-10-04 迁 E 盘复盘新增「契约兼容性」（Q3/Q11 契约冻结）与「内容指纹」（Q5/Q10 源静默改历史检测）→ 共 14 域**）；**2026-10-05 修复批次**：门禁新增「判读」列（只看输出**尾部 12 行**里的 WARN/SKIP 并显式标出，`--fail-on-warn` 可判红）、`内容指纹` 排除当日且 `changed` 不写回基线） |
+| **全项目门禁 / 交付前自检**（数据层 T1~T10 · 池库 · **加密域** · 技能 · 健康检查 · **财务质检（PIT）** · **落地回归** · **制品新鲜度** · **契约兼容性** · **内容指纹** · 策略层 9 套件 · Rust 四环） | `scripts\v2\质检\门禁.py [--fast] [--json]`（2026-10-01 review #28 新增；2026-10-02 加入加密域与「制品新鲜度」；**2026-10-03 review 再补「财务质检（PIT 事件表）」与「落地脚本回归」；2026-10-04 迁 E 盘复盘新增「契约兼容性」（Q3/Q11 契约冻结）与「内容指纹」（Q5/Q10 源静默改历史检测）→ 共 14 域**；**2026-10-05 再加「公告域质检」（ducklake_ann：唯一性/逐日账本/markdown 落地/派生一致）→ 共 15 域**）；**2026-10-05 修复批次**：门禁新增「判读」列（只看输出**尾部 12 行**里的 WARN/SKIP 并显式标出，`--fail-on-warn` 可判红）、`内容指纹` 排除当日且 `changed` 不写回基线） |
 | 工作区目录 / 命名 / 存放边界细则 | .agents/docs/文件与工作区约定.md |
 | sim_train 迁移进度 / 契约映射（Python→Rust） | .agents/docs/sim_train迁Rust契约映射.md |
 | 回测产物规范（策略层，参照 CHESHI 规则） | .agents/docs/回测产物规范.md |
 | **对拍验收**（改动配可证伪的对拍 / 四种形式判据 / 留痕与例外登记） | .agents/docs/对拍规范.md |
 | 备份 / 灾备 / 快照 / 自动备份 hook / 恢复演练 | .agents/docs/备份体系.md |
-| 技能库（按域：数据 / 备份 / 策略文件 / 回测 / 股票池 / **加密** / 数据源 / 文档同步 / **深度审查** / `/mtw`） | .agents/skills/<名字>/SKILL.md |
+| 技能库（按域：数据 / 备份 / 策略文件 / 回测 / 股票池 / **加密** / **公告** / 数据源 / 文档同步 / **深度审查** / `/mtw`） | .agents/skills/<名字>/SKILL.md |
 | **深度审查**（**并发守卫·结论落盘·预算与收敛 DoD** / 判据与分级 / 分档对抗式证伪 / 修复批次纪律 / 报告模板） | .agents/skills/deep-review/SKILL.md |
 | **技能体系**（frontmatter 铁律 / 技能不存在怎么查 / 体检与镜像 / 自足性判据） | .agents/docs/技能体系.md |
 | **加密域审查与迁移记录**（历次审查的逐条修复：加密 B2 迁移 / 5m 双向 / 两轮全项目审查） | .agents/docs/加密域审查与迁移记录.md |
@@ -58,7 +58,7 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4311 交易日，202
 
 配套**指数日线库** `ducklake_idx\`（2026-09-25 新增，2026-09-29 迁 lake：**19 只 = 9 宽基 + 10 中证行业**，
 上证指数 1990-12-19 起，独立库与业务层并行互不影响，腾讯免费源日更；旧 `index.duckdb` 已于 2026-09-29 删除）。
-配套**加密库** `ducklake_crypto\`（**2026-10-02 新增，第 7 个库**，`key=crypto`；**独立成域，不与 A 股混合**）：
+配套**加密库** `ducklake_crypto\`（**2026-10-02 新增，注册项第 7 条 / 当时在役第 6 个 lake**，`key=crypto`；**独立成域，不与 A 股混合**）：
 8 张表 = `kline`（K 线，symbol×freq×ts）/ `funding`（资金费）/ `open_interest`（持仓量）/
 `long_short`（多空比三口径）/ `taker_ratio`（主动买卖量）/ `symbol_meta`（标的静态信息）/ `import_log`（幂等账本）/ `fingerprint_log`（内容指纹账本，2026-10-04 新增，见门禁「内容指纹」域）；
 落地 = `scripts\v2\落地\加密日更.py`（Python，属"拉取"职责；**日更序列 ⑥b 步**，见
@@ -215,6 +215,41 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4311 交易日，202
 > （`apps\strategy_rs\src\ca.rs` + `sim_core::Pf::apply_xdxr`，消费 `parquet_v2\xdxr\`，除权日开盘前应用、
 > 涨跌停基准改用除权参考价；`--no-xdxr` 关闭 / 事件表缺失静默降级=旧行为逐位一致）；
 > 分钟 `bars_intraday="lake[:5min|:15min|:30min]"`（缺省 5min，2009-01-05 起）。
+配套**公告库** `ducklake_ann\`（**2026-10-05 新增，第 7 个在役库**，`key=ann`；**独立成域**）：
+3 张表 = `ann_master`（全量公告元数据，1 行 = 1 条公告，唯一键 `ann_id`）/ `ann_import_log`（逐日拉取账本 +
+完整性门：源声明 `totalAnnouncement` vs 实存）/ `ann_md_index`（正文 markdown 索引）；
+落地 = `scripts\v2\落地\公告日更.py`（巨潮全量公告，**日更 ⑧c 步**）+ `scripts\v2\落地\公告事件派生.py`
+（ann_master → **投影** `ducklake_fin.ann_forecast/ann_express/ann_disclosure`，下游财务质检/PDF 归档**契约不变**；
+旧 `财务公告流.py` 已退役，默认 rc=2 拒跑，仅留 `--force-legacy` 作口径回溯）；
+公告正文 markdown 存档 = `E:\A-data\ann_md\<YYYY>\<YYYY-MM-DD>\<ann_id>.md`（**持久层、AI 可读**；
+同日 `_index.md` 是"读一天公告"的入口），`ann_pdf\` 那份仍是按季清理的临时中间物；
+质检 = `scripts\v2\质检\公告质检.py`（A1~A7，**已挂 `门禁.py`**；A7 专判**注册表三处同构**
+—— 漏 `backup.rs::LAKE_DIRS` 会让数据层锚点看不见公告库 ⇒ 不触发自动备份）；`md_tools status` 增第 9 节 `ann`
+（水位/行数/正文档数/逐日账本，**只报不判** —— 公告按"公告日期"推进，假期静默期本就没有公告，
+计入 stale 会逢假必红）。
+> **交付态实测（2026-10-06 01:00；06:40 复查后复核）**：`ann_master` **111,177 行 / 67 个交易日**（窗口 0715~1002，`ann_id` 全唯一）；
+> 正文 markdown **2,500 篇** + **80 个 `_index.md` 日索引**（索引链接数与磁盘文件数**逐日一致**）；
+> 其余 md 记录：**37 条扫描件**（`empty`，无文本层需 OCR）、**3 条源侧 404**（`gone`，不再重试）；
+> 账本 ok=75 / partial=5（5 个半年报峰值日，见下"源侧深度上限"）、**0 个 fail**；
+> `公告质检` **PASS（FAIL 0 / WARN 0）**、`落地回归` **61/61**、**门禁 15 域全绿**（rc=0）。
+> ⚠️ 2026-10-06 复查修掉 3 个**静默**问题：① `--md-scope none`/`--只索引` 曾把 `_index.md` 链接**整片刷空**（实测 22/80 天中招，已修并全量重建）；② `ann_forecast` 的 5 个**非契约列**被窗口重写刷成 NULL（已从 lake 历史 v519 回填 521/579 行 + `merge()` 现在会搬运）；③ 覆盖门曾把 `fail` 日当"已覆盖"（会静默抹掉 fin 历史，现要求该日**真有行**或**合法空天**）。判据侧补：A4 全量核（原抽样 200/2500）、A5 加行数相等断言、A7 改**路径级**同构核对。
+> ⚠️ **正文抽取引擎 = `pypdfium2`**（PDFium/Chrome 引擎，**Apache-2.0/BSD-3**；2026-10-06 实测选型）：
+> 半年报实测 **0.47s/篇**（原 `pypdf` 7.12s ⇒ **快 15×**），按**去空白内容量**比在 6/8 份上逐字节相等、
+> 在"中国交建"那份**多抽 23%**（487 个汉字 pypdf 漏抽、反向 0）。⚠️ PyMuPDF 更快但抽得更少且 **AGPL**
+> （装过已卸）；⚠️ **pypdf 的"字多"是空白假象**（同一行数字被拆行 ⇒ 字符数虚高 12%，要比内容量）；
+> ⚠️ pypdfium2 输出 `\r\n` 必须归一（回归 `C-1m`）。扫描件两引擎都 0 字 ⇒ `empty` 判据与引擎无关。
+> ⚠️ 源实测（2026-10-05）：`pageSize` **硬固定 30/页**（填 50/100/200 都只回 30）、限流敏感
+> （2.5s 间隔连发稳、1.1s 连发 ~6 次即 504），且被限流时会出现「**TCP 已建立但一个字节都不回**」的
+> 黑洞（`requests` 的单次 read timeout 兜不住 ⇒ 脚本内置 **90s 硬超时看门狗**（工作线程 + `join(时限)`；
+> ⚠️ 超时路径**不许**调 `S.close()`，会与被卡住的 worker 抢连接池锁而死锁）+ 会话重建 + 单日预算）。
+> ⚠️ **`Expecting value: line 1 column 1` = 源返回 HTTP 504 的 HTML 页**（网关过载，非解析 bug；
+> 峰值日深层页高发）⇒ 已加**页级容错**（单页三次重试仍失败即记缺页、跳过继续；缺页 > 8 页才判整天失败）
+> 与 **`--补漏`**（读账本重拉 `partial`/`fail` 的日子 —— `last_success` 只前进，
+> 回填期漏的日子日更不会回头补）。回填请用 `--间隔 3.5`，并**不要在限流期反复重启/探测**（那是续期）。
+> ⚠️ **`ann_date` = 源分组日（入库用它）、`pub_date` = 上传时刻日** —— 两者可跨零点
+> （实测同一 `seDate` 查询里 245 条落在次日 00:0x）⇒ **按日聚合一律用 `ann_date`**。
+> ⚠️ 接口 `category=` 只有**定期报告四类**有效（`category_bndbg_szsh` 实测 1,463 vs 全量 6,537）；
+> `业绩预告`/`业绩快报` 的类目码**静默返回全量**（等于没过滤）⇒ md 范围裁剪走标题正则。
 配套**股票池库** `ducklake_pools\`（2026-09-24 新增，2026-09-29 迁 lake：区间制成员 + pit 语义，
 `strategy pool` CLI 12 子命令，`--db` 默认即该目录；策略 `CONFIG.universe=["pool:<名>"]` 一行引用；
 在役 40 池——真时点规则池 all_listed/mainboard/csi800_mainboard +
@@ -231,25 +266,25 @@ np_growth2_mainboard·np_growth2v2_mainboard + **B2 专用池 b2_lowvol_800**
 配套**整仓快照备份** `G:\A-data_snapshots\`（2026-09-27 新增，G 盘 3 TB 到位后启用）：
 `md_tools backup snapshot|list|prune|verify|restore` —— 硬链接去重（内容未变零成本）+ 时间桶保留
 （7 天全留/30 天每天 1/180 天每周 1/更久每月 1）+ 空间守卫（水位 150 GB）；双档
-light（**2026-10-03 实测 11,583 文件 / 174.9 GB 逻辑（1000 进制）；2026-10-05 复测 13,008~13,488 文件**：含**在役 6 个 lake 全部**（biz/fin/idx/pools/ind/crypto）、
+light（**2026-10-03 实测 11,583 文件 / 174.9 GB 逻辑（1000 进制）；2026-10-05 复测 13,008~13,488 文件**：含**在役 7 个 lake 全部**（biz/fin/idx/pools/ind/crypto/ann）、
 事实层与 `tsh_*` 基线；首次纳入 ind/bt 实拷 32.6 GB / 5 分钟，**其后每份增量 MB 级**——DuckLake 的 data 文件
 append-only，未改写即走硬链接，故“大 lake 每份实拷 42 GB”的旧判断有误；`mirror/` 只读镜像走 EXCLUDE 不进档；
 `ducklake_ind` 随 light 档（2026-09-29 修正：曾误列 EXCLUDE 致 full 名不副实）；`ducklake_bt`
 （**已于 2026-09-29 退役删除**：注册项暂留、目录不存在，**新快照不再含**、历史快照内仍有其数据））/
-full（**与 light 等同** —— 在役 6 个 lake 已全部纳入 light 档，full 不再有额外内容）；
+full（**与 light 等同** —— 在役 7 个 lake 已全部纳入 light 档，full 不再有额外内容）；
 **挂日更序列第 ⑨ 步**（⑧ 财务四步＋财务时点事件落地之后）；**数据层锚点自动备份已改为「写方挂钩为主 + 计划任务兜底」**：
-**数据写方收尾即自动触发**（Rust `build-biz`/`build-ind`/`strategy pool` 写命令；Python **16 个落地脚本
-23 处** `notify_backup()` —— 2026-10-02 实测校正（新增 `加密日更.py` 2 处；上一版记 15/21 是 2026-10-01
+**数据写方收尾即自动触发**（Rust `build-biz`/`build-ind`/`strategy pool` 写命令；Python **18 个落地脚本
+25 处** `notify_backup()` —— 2026-10-02 实测校正（新增 `加密日更.py` 2 处；上一版记 15/21 是 2026-10-01
 review #56 的数，原写"16 个脚本"曾把 `lakedb.py` 里的**定义**也数进去）。⚠️ **元数据两个写方
 （`元数据\元数据清洗.py`/`同步元数据表.py`）未挂钩**：
 它们的产物进备份锚点的 `meta` 维，改了**不会**触发自动备份，需靠 `backup hook` 逐时兜底或手工 `backup snapshot`）
-→ `backup auto` 按数据层锚点判定（锚点=**在役 6 个 lake** 的 catalog 快照水位
+→ `backup auto` 按数据层锚点判定（锚点=**在役 7 个 lake** 的 catalog 快照水位
 ＋`bt`（注册项暂留，恒 `-1/-1`）＋`parquet_v2` 全量＋
 元数据目录），变了才打；另有 `backup hook install` 注册的 Windows 计划任务「A-data backup auto」逐时兜底
 （**每 60 分钟、最小间隔 30 分钟**）；**不替代日更 ⑨ 步**；细节见
 `.agents/docs/备份体系.md` 与 `backup-cli` 技能；方案正本 `工作区\数据库审计与备份_20260927\快照备份方案_20260927.md`。
 **恢复演练已实演（2026-09-27 首演 PASS）**：快照实拷恢复 62GB/14.7 分钟 + 914 parquet/18 表
-行数逐一一致；季度演练流程与时间基线（**在役 6 个 lake 全在快照内** → **恢复=纯回拷**，完整份约 40 分钟级外推；
+行数逐一一致；季度演练流程与时间基线（**在役 7 个 lake 全在快照内** → **恢复=纯回拷**，完整份约 40 分钟级外推；
 重建链路只在极端场景才用）见
 `docs\质检\恢复演练_20260927.md`。
 本目录（`E:\A-data`）自包含：数据/脚本/元数据/文档。
@@ -275,8 +310,8 @@ review #56 的数，原写"16 个脚本"曾把 `lakedb.py` 里的**定义**也�
 ## 硬约束（违反会出错或损坏数据）
 
 1. **查询一律 `read_only=True` 打开 duckdb**（**全线已 lake 化，2026-09-29**：业务层 biz +
-   fin/idx/pools/ind/crypto **在役六个 lake**（`crypto` 为 2026-10-02 新增）都是 DuckLake
-   （**注册项共七条**，其中 **`bt` 目录已于 2026-09-29
+   fin/idx/pools/ind/crypto/ann **在役七个 lake**（`crypto` 2026-10-02 新增、`ann` 2026-10-05 新增）都是 DuckLake
+   （**注册项共八条**（含 `ann`），其中 **`bt` 目录已于 2026-09-29
    退役删除**、注册项暂留、挂载即失败）；
    旧单体 `.duckdb` 已于 2026-09-29 删除，
    仓库只留最前沿、冗余与历史交给 G 盘快照）。统一挂载层 **`scripts\v2\lakedb.py`（Python）/ `main.rs::LakeSpec`（Rust）**：
@@ -302,8 +337,8 @@ review #56 的数，原写"16 个脚本"曾把 `lakedb.py` 里的**定义**也�
    （2026-10-01 全项目 review 更正：旧文案写的 `?????????.parquet` 全仓零使用、且与命名脱节。）
 3. **禁止直接写事实层 `parquet_v2\` 目录**：写入必须走脚本（原子落盘 `.tmp` → `os.replace`）。
    自造写入绕过原子性，断电时会损坏数据。
-4. **文件级读写互斥只对 legacy 单体库成立；在役 6 个 lake 走 MVCC（2026-09-29 起；crypto 2026-10-02 加入）**：
-   biz/fin/idx/pools/ind/crypto 六个在役 lake（`bt` 注册项暂留、目录已删）全部 DuckLake 化后，**读者可在写入期间并发查询**，
+4. **文件级读写互斥只对 legacy 单体库成立；在役 7 个 lake 走 MVCC（2026-09-29 起；crypto 2026-10-02、ann 2026-10-05 加入）**：
+   biz/fin/idx/pools/ind/crypto/ann 七个在役 lake（`bt` 注册项暂留、目录已删）全部 DuckLake 化后，**读者可在写入期间并发查询**，
    产线不再需要「避开写入窗口」；唯一残留约束是 **catalog.db 是 SQLite WAL 单写者**——
    **两个写入方不要并发跑**（如 `build-biz` × `派生频率落地`、`strategy pool refresh` × 池库维护）。
    独立 `.duckdb` 文件的「写时独占、常驻只读挡写方」语义随旧库删除一并失效
@@ -315,7 +350,8 @@ review #56 的数，原写"16 个脚本"曾把 `lakedb.py` 里的**定义**也�
 5. **改完 v2 事实层 1min 数据必须重跑下游**：`build-biz`（复权入库）→ `派生频率落地`
    （5/15/30min+日K 物化、60min/周K 视图）→ `build-ind`（指标），不会自动更新。
 6. **Python 解释器一律 `E:\A-data\.venv\Scripts\python.exe`**（自包含 duckdb/pyarrow/pandas/
-   tushare/mootdx/tdxpy；系统 python 无这些包，本项目已无 D 盘依赖）。
+   tushare/mootdx/tdxpy/**pypdfium2**（公告正文抽取引擎，Apache-2.0/BSD-3，2026-10-06 加）/
+   **pypdf**（回落引擎）；系统 python 无这些包，本项目已无 D 盘依赖）。
 7. **同一 token 的拉取任务永不并行**（tushare 财务链路互相限频，失败会成片出现，实测 1547 只）；
    拉取运行时禁止另开并发测速。
 8. **资源占用与使用性能必须兼顾（2026-09-27 用户定，所有开发适用）**：
@@ -407,7 +443,7 @@ review #56 的数，原写"16 个脚本"曾把 `lakedb.py` 里的**定义**也�
   `lake-maintain`（**日更收尾步**：`[--key biz|fin|idx|pools|ind|bt|all] [--keep-snapshots N]
   [--dry-run] [--json]`，过期旧快照 + 清理无引用数据文件；实测 ind 快照 12→8、清理 3 文件、行数不变）【**2026-10-05 复测**：ind 已是 22→22、且「待删 8」长期不变（E/F 两侧一致）—— 该示例只是历史值，别当现状】/
   `status`（全链路新鲜度只读聚合，基准=事实层最新日，busy 不计失败）/
-  `crypto`（**加密域只读面板**：`status` 水位/规模（第 7 个库 `ducklake_crypto`）/ `query --symbol S [--freq]` 导出 K 线
+  `crypto`（**加密域只读面板**：`status` 水位/规模（注册项第 7 条 `ducklake_crypto`）/ `query --symbol S [--freq]` 导出 K 线
   / `overview` 市场总览；落地在 Python 侧 `加密日更.py`，本子命令不联网）/
   `backup`（整仓快照：`snapshot|list|prune|verify` + **`restore`**（**2026-09-30 新增**：回拷快照到目标，覆盖在役仓库须 `--yes`、异路径配 `--rewrite-catalog`、`--verify` 逐文件核对）/ **`anchor`**（数据层锚点）/ **`auto`**（锚点变了才打）/ **`hook`**（注册为 Windows 计划任务，`install|status|uninstall`），硬链接去重 + 时间桶保留 + 空间守卫）/
   `mirror`（**已退役**：只读镜像 `indicators.duckdb` → `E:\A-data\mirror\`；lake 化后指标消费直连
@@ -489,7 +525,7 @@ review #56 的数，原写"16 个脚本"曾把 `lakedb.py` 里的**定义**也�
   **新建文件先落一个占位（pwsh `Set-Content`）再用 write/edit 填**；若仍失败改用 Python/pwsh 写文件
   **2026-10-05 实测补充**：E 盘是 **NTFS**，write 工具新建文件**正常**（同一操作在 F 上仍报 EISDIR link）⇒ 这条**只对 F(exFAT) 成立**；切到 E 之后不必再走「先落占位」那一步，write/edit 可正常用。
   （bash heredoc 大段写盘仍有截断风险，见 已知陷阱.md）。查询 duckdb 一律只读（硬约束 1）
-- **读写互斥现状**：**6 个在役 lake（biz/fin/idx/pools/ind/crypto）**MVCC 并发，读者不再挡写方
+- **读写互斥现状**：**7 个在役 lake（biz/fin/idx/pools/ind/crypto/ann）**MVCC 并发，读者不再挡写方
   （`bt` 注册项暂留、目录 2026-09-29 已删，挂载即失败）；
   单体 `.duckdb` 的「写时独占 / 常驻只读挡写方」随旧库删除一并失效（legacy 仅在从快照恢复出旧库时可用）；
   任何模式下**同一 catalog 的写方永不并发**（SQLite WAL 单写者），被锁不杀进程、记未入库待自愈（硬约束 4）
@@ -504,7 +540,7 @@ review #56 的数，原写"16 个脚本"曾把 `lakedb.py` 里的**定义**也�
   → 永不硬链接（共享 inode 会让旧快照跟着变）；parquet 事实层走 `.tmp`+`os.replace`（新 inode）可安全硬链接
 - **DuckDB 1.5.5 里 `rows` 是保留字**：`count(*) rows` 报 Parser Error；被 try/except 包住时**静默失败**
   （2026-09-27 探针 213 个月全灭却只打印空结果）→ 别名用 `n_rows`，探针 except 分支必须打印错误
-- **DuckLake（在役 6 库全 lake：biz/fin/idx/pools/ind/crypto；`bt` 注册项暂留、目录已删）
+- **DuckLake（在役 7 库全 lake：biz/fin/idx/pools/ind/crypto/ann；`bt` 注册项暂留、目录已删）
   硬限制与坑**：① catalog.db 必须 **WAL 模式**
   （否则读者共享锁阻塞写者提交，POC 写者 0 成功 5 错误实锤；**新迁库默认 `delete` 模式**——
   2026-09-29 收尾实测五个新 lake 全是 delete 并已全改 WAL）→ **建库后必查

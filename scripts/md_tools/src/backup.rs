@@ -63,7 +63,7 @@ const EXCLUDE_PREFIXES: &[&str] = &[
                                              //   导致 full 档名不副实（dry-run 与 light 同值）。现两个 lake 一律**随 light 档走**：
                                              //   bt 静态冻结（文件不再改写 → 首拷后全走硬链接，零增量）；
                                              //   ind 为日更产物（每次 build 新增 data 文件，日常增量百 MB 级）。
-                                             //   六个在役 lake（biz/fin/idx/pools/ind/crypto；bt 退役后由 crypto 补位）自此全部纳入 light 档。
+                                             //   七个在役 lake（biz/fin/idx/pools/ind/crypto/ann；bt 退役后由 crypto 补位）自此全部纳入 light 档。
 ];
 
 /// light 档排除的大库（可重建；恢复配方见 .agents/docs/关键路径与数据规格.md 与备份清单）
@@ -889,7 +889,7 @@ pub fn cmd_snapshot(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "skipped_big_dbs": plan.skipped_big,
         "unreadable": plan.unreadable,
         "symlinks_skipped": plan.symlinks,
-        "restore": "把 <快照>/repo/* 回拷到 E:/A-data 即为该时刻整仓（六个 lake 全在 light 档内，无需重建）；skipped_big_dbs 现为空",
+        "restore": "把 <快照>/repo/* 回拷到 E:/A-data 即为该时刻整仓（七个 lake 全在 light 档内，无需重建）；skipped_big_dbs 现为空",
     });
     fs::write(
         root.join(MANIFEST),
@@ -1786,7 +1786,8 @@ pub fn cmd_restore(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 // ---------------------------------------------------------------- 数据层锚点 / 自动备份
 
 /// lake 注册表（key → 目录名），与 lakedb.py 的 LAKES 同构
-/// （2026-10-02 加 `crypto`；`bt` 目录已退役但仍列出，lake_snapshot_stat 对不存在目录返回 (-1,-1)）
+/// （2026-10-02 加 `crypto`；2026-10-05 加 `ann`；`bt` 目录已退役但仍列出，
+///  lake_snapshot_stat 对不存在目录返回 (-1,-1)）
 const LAKE_DIRS: &[(&str, &str)] = &[
     ("biz", "ducklake"),
     ("fin", "ducklake_fin"),
@@ -1794,6 +1795,7 @@ const LAKE_DIRS: &[(&str, &str)] = &[
     ("pools", "ducklake_pools"),
     ("ind", "ducklake_ind"),
     ("crypto", "ducklake_crypto"),
+    ("ann", "ducklake_ann"),
     ("bt", "ducklake_bt"),
 ];
 
@@ -1849,7 +1851,7 @@ fn dir_stat(dir: &Path) -> (usize, u64, u64) {
 }
 
 /// **数据层锚点**：只反映"数据内容是否变化"，不含代码/文档。
-/// 组成 = 六个 lake 的 catalog 快照水位 + 事实层最新月（文件数/字节/最新 mtime）
+/// 组成 = 七个 lake 的 catalog 快照水位 + 事实层最新月（文件数/字节/最新 mtime）
 ///        + 元数据目录（交易日历等）指纹。
 /// 用途：`backup auto` 据此判断"要不要打新快照"；快照清单里记一份，供下次比对。
 fn data_anchor() -> Result<serde_json::Value, Box<dyn std::error::Error>> {

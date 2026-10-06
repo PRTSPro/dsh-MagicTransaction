@@ -114,7 +114,7 @@ fn usage_text() -> String {
                 hook install|status|uninstall [--every N] [--min-interval N] [--json]
                                              把 auto 注册为 Windows 计划任务
                 (整仓快照：硬链接去重 + 时间桶保留 + 空间守卫；默认 G:/A-data_snapshots)
-                (六个 lake 全部随 light 档；full 现与 light 等同。catalog.db 实拷、data/*.parquet 可硬链接)
+                (七个 lake 全部随 light 档；full 现与 light 等同。catalog.db 实拷、data/*.parquet 可硬链接)
 退出码：0 成功 / 1 业务失败 / 2 用法错误 / 3 内部错误；--json 走 envelope schema=1（stdout）"
         .into()
 }
@@ -454,6 +454,16 @@ pub(crate) const LAKES: &[LakeSpec] = &[
         data: "E:/A-data/ducklake_bt/data",
         alias: "bt",
         legacy: Some("E:/A-data/backtest_kline.duckdb"),
+    },
+    // ann：公告域（2026-10-05 新增，第 7 个在役库；独立成域，不与行情/财务分析库混用）。
+    // 全量公告元数据（巨潮免 token）+ 正文 markdown 存档索引（文件在 E:\A-data\ann_md\）。
+    // fin.ann_forecast/ann_express/ann_disclosure 是**本库投影**（见 公告事件派生.py）。
+    LakeSpec {
+        key: "ann",
+        catalog: "ducklake:sqlite:E:/A-data/ducklake_ann/catalog.db",
+        data: "E:/A-data/ducklake_ann/data",
+        alias: "ann",
+        legacy: None,
     },
 ];
 

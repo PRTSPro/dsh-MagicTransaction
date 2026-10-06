@@ -116,6 +116,29 @@ for t in ["ann_forecast", "ann_express", "ann_disclosure"]:
            - datetime.strptime(d, "%Y%m%d")).days if d else 999
     note(f"T4.{t}", f"最新公告 {d}({age} 天前;披露季外空窗属正常)")
 
+# T4b 公告域（ducklake_ann，2026-10-05 新增）：这三张表现在是 ann_master 的**投影**
+# ⇒ 真正的水位在 ann_master，逐日账本在 ann_import_log。
+# 判据分两档：水位只提示（静默期正常），**账本异常日**列出来（partial/fail 重跑自愈）。
+try:
+    lake_attach(con, "ann", alias="ann", ro=True, use=False)
+    n_ann, last_ann = con.execute(
+        "SELECT count(*), max(ann_date) FROM ann.ann_master").fetchone()
+    age = (datetime.strptime(TODAY, "%Y%m%d")
+           - datetime.strptime(last_ann, "%Y%m%d")).days if last_ann else 999
+    note("T4b.ann_master", f"全量公告 {n_ann:,} 行，最新公告日 {last_ann}（{age} 天前）")
+    bad = con.execute("""SELECT ann_date, status, n_rows, src_total FROM ann.ann_import_log
+                         WHERE status <> 'ok' ORDER BY ann_date DESC LIMIT 5""").fetchall()
+    n_bad = con.execute(
+        "SELECT count(*) FROM ann.ann_import_log WHERE status <> 'ok'").fetchone()[0]
+    if n_bad:
+        note("T4b.ann_ledger",
+             f"账本异常 {n_bad} 天（最近 {[f'{d}({s}:{n}/{t})' for d, s, n, t in bad]}）"
+             f" —— 重跑 落地\\公告日更.py 对应窗口自愈")
+    else:
+        note("T4b.ann_ledger", "逐日账本全部 ok")
+except Exception as e:                                            # noqa: BLE001
+    note("T4b.ann", f"公告域不可挂载/未建库：{str(e)[:120]}")
+
 # T5 财务 PIT 事件表守恒（2026-10-03 review C-3）：
 # 正本 lag_p/ly 用 ASOF **LEFT** JOIN ⇒ ly 行数必须等于 ttm 行数。
 # inner ASOF 会丢掉无匹配的左行（实测 ttm 309,606 → ly 254,774，丢 54,832 = 17.7%），

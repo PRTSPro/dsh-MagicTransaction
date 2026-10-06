@@ -10,6 +10,7 @@ r"""v2 共享层 —— 路径常量 + DuckLake 挂载正本（2026-09-29 数据
     pools  股票池            E:\A-data\ducklake_pools\          DuckLake(新)       ✓ 权威
     ind    indicators        E:\A-data\ducklake_ind\            DuckLake(新)       ✗ 可重建
     crypto 加密货币          E:\A-data\ducklake_crypto\         DuckLake(10-02新)  ✓ 可重建
+    ann    公告域            E:\A-data\ducklake_ann\            DuckLake(10-05新)  ✓ 权威
     bt     backtest_kline    E:\A-data\ducklake_bt\             DuckLake(新)       ✗ 可重建
 
 挂载模板（AGENTS.md 硬约束 1，Python/Rust 同构）：
@@ -71,6 +72,14 @@ LAKES: dict[str, Lake] = {
     # 加密 7×24 无交易日历概念，`date` 一律取 UTC 日。
     "crypto": Lake("crypto", ROOT / "ducklake_crypto" / "catalog.db",
                    ROOT / "ducklake_crypto" / "data", "crypto", None),
+    # ann：公告域（2026-10-05 新增，第 7 个在役库；独立成域，与 A 股行情/财务分析库解耦）。
+    # 全量公告元数据（巨潮免 token 接口，实测 2,238 条/日平日 ~ 6,537 条/日高峰）+
+    # 正文 markdown 存档索引（文件在 E:\A-data\ann_md\，**这是持久层**；
+    # ann_pdf\ 仍是按季清理的临时中间物）。
+    # 与 fin 库的分工：fin.ann_forecast/ann_express/ann_disclosure 是**本库 ann_master 的规则投影**
+    # （下游消费端契约不变），事实源唯一化到本库。
+    "ann": Lake("ann", ROOT / "ducklake_ann" / "catalog.db", ROOT / "ducklake_ann" / "data",
+                "ann", None),
     # bt：注册项暂留、目录 2026-09-29 已删（挂载即失败）；保留供退役检测与错误文案引用
     "bt": Lake("bt", ROOT / "ducklake_bt" / "catalog.db", ROOT / "ducklake_bt" / "data",
                "bt", ROOT / "backtest_kline.duckdb"),

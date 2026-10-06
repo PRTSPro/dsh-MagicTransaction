@@ -1,0 +1,1077 @@
+# -*- coding: utf-8 -*-
+r"""
+⑧c 落地_公告日更(巨潮全量公告 → ducklake_ann + 正文 markdown)
+================================================================
+公告域（第 7 个在役 lake `ducklake_ann`）的唯一写入口。
+
+事实源唯一化：本脚本写 `ann_master`（全量公告元数据），
+`ducklake_fin.ann_forecast/ann_express/ann_disclosure` 由 **`公告事件派生.py`**
+**从本库投影**得到（下游消费端契约不变）。
+⚠️ 旧的 `财务公告流.py`（关键词流）**已退役**（默认 rc=2 拒跑，仅留 `--force-legacy`）——
+别再照旧文档去跑它。
+
+表:
+    ann_master      全量公告元数据(ann_id 唯一键; 1 行 = 1 条公告)
+    ann_import_log  逐日拉取记账 + 完整性门(源声明总量 totalAnnouncement vs 实存)
+    ann_md_index    正文 markdown 档案索引
+
+正文存档(不是"顺便存一份",是**持久层** —— PDF 那份是按季清理的临时中间物):
+    E:\A-data\ann_md\<YYYY>\<YYYY-MM-DD>\<ann_id>.md   单条公告(front-matter + 正文)
+    E:\A-data\ann_md\<YYYY>\<YYYY-MM-DD>\_index.md     当日索引(AI 读一天的入口)
+
+源实测特征(2026-10-05,详见 工作区\公告库建设_20261005\设计方案_公告库_20261005.md):
+    · pageSize **硬固定 30/页**(填别的值只回 30,非标值直接返回非 JSON)
+    · 限流敏感:1.1s 间隔连发 ~6 次即 504;**2.5s 间隔连发 5 页 5/5 成功**,静默 90s 恢复
+    · 当日总量由 `totalAnnouncement` 声明 ⇒ 用作完整性门
+    · 静态 PDF = http://static.cninfo.com.cn/<adjunctUrl>
+
+用法:
+    python 公告日更.py                              # 日更:上次成功日-1 ~ 今天(元数据;幂等)
+    python 公告日更.py --起 20260101 --止 20260331   # 回填窗口
+    python 公告日更.py --起 20260715 --止 20260929 --md-scope none --间隔 2.0   # 大批回填(先只元数据)
+    python 公告日更.py --md-limit 800               # 顺带补正文 markdown(默认 300 条/次)
+    python 公告日更.py --md-scope all               # md 全量(定期报告正文也做)
+    python 公告日更.py --md-scope none              # 只入库元数据,不做 md
+    python 公告日更.py --只索引                      # 只重建当日 _index.md(不下载正文)
+    python 公告日更.py --json
+退出码:0 全成 / 1 有日 partial·fail 或 md 失败 / 2 bad_args
+
+⚠️ 单日页数 = ceil(源总量 / 30)（**源 pageSize 硬固定 30**，实测填 50/100/200 都只回 30）
+   ⇒ 平日 ~75 页、半年报高峰 ~218 页；按自适应节流 2.5s 计，日更 3~9 分钟/日，
+   回填 2026 全年约 2.6 万页 ≈ 18 小时（**分窗口、可断点续跑**，每窗口幂等）。
+"""
+import sys
+
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:                                             # noqa: BLE001
+        pass
+
+_KNOWN_FLAGS = ("--起", "--止", "--md-scope", "--md-limit", "--json", "--只索引", "--间隔",
+                "--补漏", "--只做md")
+# ⚠️ 2026-10-06 移除死开关 `--md`：全仓无任何调用点，而它**不接受也不生效**（静默忽略）
+# ⇒ 与其让人以为"传了就做 md"，不如让未知参数 fail fast（rc=2）。做 md 用 `--md-scope key|all`。
+_KNOWN_SWITCHES = ()
+
+import hashlib                                                  # noqa: E402
+import json                                                     # noqa: E402
+import os                                                       # noqa: E402
+import re                                                       # noqa: E402
+import threading                                                # noqa: E402
+import zlib                                                     # noqa: E402
+import time                                                     # noqa: E402
+from datetime import datetime, timedelta                        # noqa: E402
+from pathlib import Path                                        # noqa: E402
+
+import requests                                                 # noqa: E402
+
+sys.path.insert(0, r"E:\A-data\scripts\v2")
+from lakedb import lake_attach, notify_backup                    # noqa: E402
+
+ROOT = Path(r"E:\A-data")
+# 🔴 **状态文件沿用退役脚本 `财务公告流.py` 的那一份**（2026-10-05 平滑过渡的有意选择）：
+# 它记录的 `last_success` 是"关键词流最后一次跑到哪天"，本脚本接着往后跑 ⇒ 上线首日不会
+# 重新拉一段很长的窗口。两个脚本**不会同时是活的**（旧脚本已退役，默认 rc=2 拒跑），
+# 故不存在两个写方争一个状态文件的问题。要让本脚本从头另算，删掉本文件或传 `--起` 覆盖。
+STATE = ROOT / "_state" / "公告" / "公告流_状态.json"
+MD_ROOT = ROOT / "ann_md"
+BASELINE_DATE = "20260101"          # 首次运行（无状态文件）时的默认起点
+URL_QUERY = "http://www.cninfo.com.cn/new/hisAnnouncement/query"
+URL_STATIC = "http://static.cninfo.com.cn/"
+PAGE_SIZE = 30                      # 源硬上限，别改
+THROTTLE_PAGE = 2.5                 # 实测安全间隔（1.1s 会 504）
+THROTTLE_PDF = 1.5
+BACKOFF = (5, 15, 45)
+
+S = requests.Session()
+S.trust_env = False
+S.headers.update({
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+    "Referer": "http://www.cninfo.com.cn/new/commonUrl?url=disclosure/list/notice",
+    "X-Requested-With": "XMLHttpRequest",
+    "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+})
+_last = [0.0]
+
+#: 硬超时（秒）。**终形态是"工作线程 + join(时限)"**（见 `request_with_watchdog`），
+#: 这里只留历史与结论，别照旧方案改回去：
+#:   ① 只挂 timer 调 `Session.close()` —— **无效**：它只关连接池里的空闲连接，
+#:      正在 recv 的那条不在池里、关不掉（实测挂 21 分钟，CPU 只涨 0.5s）；
+#:   ② 改 `iter_content` 分块判时限 —— **无效**：底层带缓冲 `read(amt)` 会阻塞到攒满；
+#:   ③ 改 `raw.read1` 分块判时限 —— 对"零字节黑洞"无效（没数据就没有下一次迭代），
+#:      且源真实连接是 **chunked+gzip**（`Accept-Encoding: identity` 被无视）。
+#: ⇒ 最终：整段取数+解压放**工作线程**，主线程 `join(REQ_HARD_TIMEOUT)` 到点即放弃；
+#:   ⚠️ 超时路径**禁止**再调 `S.close()`（会与被卡住的 worker 抢连接池锁 ⇒ 主线程跟着死锁，
+#:   现象是"超时后日志一条不打"，比原问题更糟）。
+REQ_HARD_TIMEOUT = 90
+DAY_BUDGET = 5400                    # 单日取数预算（秒）。🔴 2026-10-05 实测校准：原 1800s 时
+                                     # 0821 拉了 **601 页**（≈1.8 万条公告，半年报峰值日）仍没拉完
+                                     # ⇒ 被判 fail、30 分钟白费。峰值日体量远超平日（平日 40~80 页），
+                                     # 预算得按"最坏一天"给；它只是**防限流时无限挂**的上限，不是性能目标。
+
+
+def _new_session() -> requests.Session:
+    s = requests.Session()
+    s.trust_env = False
+    s.headers.update({
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+        "Referer": "http://www.cninfo.com.cn/new/commonUrl?url=disclosure/list/notice",
+        "X-Requested-With": "XMLHttpRequest",
+        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+        # 源**无视 identity、强制 gzip**（实测响应首字节 1f 8b）⇒ 响应体一律由本脚本自己
+        # `zlib` 解压（见 request_with_watchdog）。带这个头只是"表明意图"，不依赖它生效。
+        "Accept-Encoding": "identity",
+    })
+    return s
+
+
+def reset_session(close_old: bool = True) -> None:
+    """重建会话（丢弃可能被黑洞的 keep-alive 连接）。
+
+    🔴 `close_old=False` 是**超时路径专用**（2026-10-05 第二次踩坑）：
+    `Session.close()` 要遍历连接池并**取锁**，而"卡住的那个 worker 线程"可能正持着池锁
+    ⇒ 主线程在 `close()` 里**跟着死锁** —— 现象是超时后日志一条不打、I/O 与 CPU 全冻结
+    （比原来还糟：护栏本身成了新的挂点）。超时路径只**换新对象**、不关旧的：
+    旧会话由卡住的线程继续持有，等它自己了结（守护线程，进程退出即回收）。
+    """
+    global S
+    old = S
+    S = _new_session()
+    if close_old:
+        try:
+            old.close()
+        except Exception:                                        # noqa: BLE001
+            pass
+
+
+class _Resp:
+    """极简响应对象：只暴露调用方用到的字段（content / status_code / json）。"""
+    __slots__ = ("content", "status_code")
+
+    def __init__(self, content: bytes, status_code: int):
+        self.content = content
+        self.status_code = status_code
+
+    def json(self):
+        return json.loads(self.content.decode("utf-8", "replace"))
+
+    def raise_for_status(self) -> None:
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
+
+def request_with_watchdog(method: str, url: str, data: dict | None = None, timeout=(10, 30)):
+    """带**硬总时限**的请求：工作线程执行 + 主线程 `join(时限)` 兜底。
+
+    🔴 **为什么最终是这个形态（2026-10-05 连踩三层，别再简化）**：
+    ① 只用 `Session.close()` 当看门狗 —— **无效**：它只关连接池里的空闲连接，
+       正在 recv 的那条不在池里、关不掉（实测回填挂第 107 页 **21 分钟**，CPU 只涨 0.5s）；
+    ② 只用 `iter_content` 分块判时限 —— **无效**：底层是带缓冲的 `read(amt)`，
+       会阻塞到攒满 amt 或 EOF，判时限那行根本轮不到执行（实测改完仍挂）；
+    ③ 直接用 `raw.read1` 分块判时限 —— 对"零字节黑洞"无效：**没数据就没有下一次迭代**，
+       而源那条 **chunked+gzip** 连接上 socket 读时限又不生效（本地零字节实验能 30s 超时，
+       真实源挂 11 分钟读数全冻结 —— 同一份代码，差别就在连接的 chunked/流式语义）。
+    ⇒ **最终设计：把整段"取数 + 解压"放进工作线程，主线程只等到点**。这样无论底层是
+      缓冲、chunked、gzip 还是黑洞，调用方**一定在时限内拿回控制权**。代价是超时会**泄漏一个
+      守护线程**（它自己会在 socket 出错后结束）；`reset_session()` 保证被污染的连接不再被复用。
+      次生收益：`fetch_day` 的"单日预算"检查终于有机会执行（此前循环根本回不到顶部）。
+    """
+    box: dict = {}
+
+    def _worker() -> None:
+        r = None
+        try:
+            r = (S.post(url, data=data, timeout=timeout, stream=True) if method == "POST"
+                 else S.get(url, data=data, timeout=timeout, stream=True))
+            # 源**无视 `Accept-Encoding: identity` 强制 gzip**（实测响应首字节 1f 8b）⇒ 自己解。
+            enc = (r.headers.get("Content-Encoding") or "").lower()
+            dec = None
+            if "gzip" in enc:
+                dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            elif "deflate" in enc:
+                dec = zlib.decompressobj()
+            elif enc and enc != "identity":
+                raise RuntimeError(f"未支持的 Content-Encoding: {enc}（宁可显式失败，不交乱码）")
+            buf = bytearray()
+            while True:
+                chunk = r.raw.read1(65536)          # 有数据就返回；无数据由外层 join 兜底
+                if not chunk:
+                    break
+                buf.extend(dec.decompress(chunk) if dec else chunk)
+            if dec:
+                buf.extend(dec.flush())
+            box["resp"] = _Resp(bytes(buf), r.status_code)
+        except BaseException as e:                                   # noqa: BLE001
+            box["err"] = e
+        finally:
+            if r is not None:
+                try:
+                    r.close()
+                except Exception:                                    # noqa: BLE001
+                    pass
+
+    th = threading.Thread(target=_worker, daemon=True)
+    th.start()
+    th.join(REQ_HARD_TIMEOUT)
+    if th.is_alive():
+        # ⚠️ 必须 `close_old=False`：`S.close()` 可能与被卡住的 worker 抢连接池锁而死锁
+        # （实测：超时后主线程跟着挂住，日志一条不打）。只换对象，旧会话交给卡住的线程。
+        reset_session(close_old=False)
+        raise TimeoutError(
+            f"硬超时 {REQ_HARD_TIMEOUT}s（工作线程未完成；已换新会话，不看服务端脸色）")
+    if "err" in box:
+        raise box["err"]
+    return box["resp"]
+#: 自适应节流：源限流敏感（实测 1.1s 连发 ~6 次即 504、2.5s 连发稳定）。
+#: 失败即放大（×1.5，上限 8s），成功后缓慢回收（×0.95，下限 base）——
+#: 回填几千页时比"写死 2.5s"更稳，也比"写死 1.1s"少被限流。
+RATE = {"base": 2.5, "cur": 2.5}
+
+
+def throttle(sec: float) -> None:
+    wait = sec - (time.time() - _last[0])
+    if wait > 0:
+        time.sleep(wait)
+    _last[0] = time.time()
+
+
+def throttle_page() -> None:
+    RATE["cur"] = max(RATE["base"], min(8.0, RATE["cur"]))
+    throttle(RATE["cur"])
+
+
+def rate_feedback(ok: bool) -> None:
+    RATE["cur"] = (max(RATE["base"], RATE["cur"] * 0.95) if ok
+                   else min(8.0, RATE["cur"] * 1.5))
+
+
+def log(msg: str) -> None:
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+# ---------------------------------------------------------------- 表结构
+DDL = {
+    "ann_master": """(ann_id VARCHAR, ts_code VARCHAR, sec_code VARCHAR, sec_name VARCHAR,
+        ann_date VARCHAR, ann_time VARCHAR, pub_date VARCHAR, ann_ts_ms BIGINT, title VARCHAR,
+        short_title VARCHAR,
+        column_id VARCHAR, page_column VARCHAR, ann_type VARCHAR, adj_type VARCHAR,
+        pdf_url VARCHAR, pdf_size BIGINT, important VARCHAR, src VARCHAR, fetched_at VARCHAR)""",
+    "ann_import_log": """(ann_date VARCHAR, src_total BIGINT, n_rows BIGINT, n_pages BIGINT,
+        status VARCHAR, first_ok_at VARCHAR, last_try_at VARCHAR, note VARCHAR)""",
+    "ann_md_index": """(ann_id VARCHAR, ts_code VARCHAR, ann_date VARCHAR, title VARCHAR,
+        md_path VARCHAR, md_bytes BIGINT, sha256 VARCHAR, engine VARCHAR, status VARCHAR,
+        error VARCHAR, fetched_at VARCHAR)""",
+}
+MASTER_COLS = ["ann_id", "ts_code", "sec_code", "sec_name", "ann_date", "ann_time", "pub_date",
+               "ann_ts_ms", "title", "short_title", "column_id", "page_column", "ann_type",
+               "adj_type", "pdf_url", "pdf_size", "important", "src", "fetched_at"]
+
+
+def ensure_columns(con, table: str, ddl: str) -> None:
+    """幂等补列（DuckLake 支持 ALTER TABLE ADD COLUMN）。
+
+    首次建表用 DDL；已存在的表按 `describe` 差集补列 —— 免得为加一列而重建库，
+    也免得旧表缺列时报 "table has N columns but M values were supplied"。
+    """
+    have = {r[0] for r in con.execute(f"DESCRIBE {table}").fetchall()}
+    body = ddl.strip()[1:-1]
+    for part in body.split(","):
+        name = part.strip().split()[0]
+        if name not in have:
+            con.execute(f"ALTER TABLE {table} ADD COLUMN {part.strip()}")
+            log(f"  {table}: 补列 {name}")
+
+
+# ---------------------------------------------------------------- 源：全量公告
+# 口径层（suffix/clean_title）单一来源 = scripts\v2\公告规则.py，与派生器共用（防口径分裂）
+from 公告规则 import clean_title, suffix                         # noqa: E402
+
+
+def ts_parts(ms) -> tuple:
+    """毫秒时间戳 → (时间戳所在日, HH:MM:SS, ms)。
+
+    ⚠️ 该日期只是**上传/发布时刻**的日历日，**不等于公告日期**：实测同一 `seDate` 查询会返回
+    上传时刻落在次日 00:0x 的公告（2026-09-30 查询里有 245 条 pub_date=20261001，
+    而 10-01 查询不重复返回它们 ⇒ 源按"公告日期"分组、时间戳另有偏移）。
+    ⇒ 入库日期一律取**请求日**（`ann_date`），时间戳日单独存 `pub_date` 备查。
+    """
+    dt = datetime.fromtimestamp(int(ms) / 1000 + 8 * 3600)
+    return dt.strftime("%Y%m%d"), dt.strftime("%H:%M:%S"), int(ms)
+
+
+def fetch_page(day: str, page: int, retries: int = 3, plate: str = ""):
+    """拉一页；限流/超时按 BACKOFF 退避重试。返回 (announcements, total, pages)。
+
+    `plate` ∈ {"", "sz", "sh", "bj"}：空=全市场；三值构成**精确分区**（实测 `sz+sh+bj == total`），
+    用于绕过"单查询最多 100 页/3000 条"的深度上限（见 `fetch_day`）。
+    """
+    data = {
+        "pageNum": str(page), "pageSize": str(PAGE_SIZE), "column": "szse",
+        "tabName": "fulltext", "plate": plate, "stock": "", "searchkey": "", "secid": "",
+        "category": "", "trade": "", "seDate": f"{day}~{day}",
+        "sortName": "", "sortType": "", "isHLtitle": "true",
+    }
+    d0 = f"{day[:4]}-{day[4:6]}-{day[6:]}"
+    data["seDate"] = f"{d0}~{d0}"
+    for attempt in range(retries + 1):
+        throttle_page()
+        try:
+            r = request_with_watchdog("POST", URL_QUERY, data=data)
+            j = r.json()
+            rate_feedback(True)
+            return (j.get("announcements") or [], int(j.get("totalAnnouncement") or 0),
+                    int(j.get("totalpages") or 1))
+        except Exception as e:                                   # noqa: BLE001
+            rate_feedback(False)
+            if attempt >= retries:
+                raise RuntimeError(f"{day} 第 {page} 页拉取失败: {str(e)[:120]}") from e
+            wait = BACKOFF[min(attempt, len(BACKOFF) - 1)]
+            log(f"  {day} 第 {page} 页失败({str(e)[:60]})，{wait}s 后重试；"
+                f"节流升至 {RATE['cur']:.1f}s")
+            time.sleep(wait)
+    return [], 0, 1
+
+
+def fetch_day(day: str) -> tuple:
+    """拉一整天 → (rows, src_total, n_pages, dropped, page_sizes, gaps, short_mid)。
+
+    dropped = 源里有、但不进库的条目（**必须计数并留痕**，否则"源 722 / 入库 720"
+    这类差值会被当成缺口，或反过来掩盖真实的解析丢失）。
+    当前只丢两类：非 6 位 A 股代码（港股/基金等）、缺 id/标题的脏行。
+    page_sizes = 每页实际条数 —— 用于识别"中间页被截断"（比只看总数更强的判据）。
+    gaps = 三次重试后仍失败、被跳过的页（0 也进了 page_sizes ⇒ 整天判 partial）；
+           **分流日记成 `"sz#12"` 这样的"分区#页号"字符串**（否则三个分区的页号会混）。
+    short_mid = **分区内部**的短页（分区末页天然不满 30，不算 —— 否则分流后天天误报 partial）。
+
+    🔴 **按 `plate` 分流**（2026-10-05 实测加）：接口单查询**最多只服务 100 页/3000 条**
+    —— 第 101 页起整页重复返回最后一页。实测 20260825（声明 5,932 条）单查只拿到 3,000 条（51%）。
+    而 `plate ∈ {sz, sh, bj}` 是**精确分区**（实测 `sz+sh+bj == total`，两个大日子都逐条相等）
+    ⇒ 分流后峰值日可拿到 ~94%。**残余缺口**：单个分区仍可能 >3000（如 0825 的 sz 3,357），
+    那部分拿不到 —— 由完整性门如实记成 partial（不掩盖）。
+    """
+    t_day = time.time()
+    _, total0, _ = fetch_page(day, 1)                    # 先拿"全量声明"当 src_total 的基准
+    if total0 <= PLATE_SPLIT_MIN:
+        rows, _st, sizes, dropped, gaps, short_mid = _fetch_pages(day, "", t_day)
+        src_total = max(_st, total0)
+    else:
+        rows, sizes, dropped, gaps, short_mid, parts = [], [], [], [], [], []
+        for plate in ("sz", "sh", "bj"):
+            r2, st2, sz2, dr2, gp2, sm2 = _fetch_pages(day, plate, t_day, gap_base=len(gaps))
+            parts.append(f"{plate} {st2}")
+            rows += r2
+            sizes += sz2
+            dropped += dr2
+            gaps += [f"{plate}#{g}" for g in gp2]
+            short_mid += [f"{plate}#{p}" for p in sm2]
+        src_total = total0
+        log(f"  {day} 声明 {total0:,} 条 > {PLATE_SPLIT_MIN} ⇒ 按 plate 分流"
+            f"（{' / '.join(parts)}）；单查询上限 3000 条，残余缺口由完整性门记录")
+    seen, out = set(), []
+    for r in rows:
+        if r["ann_id"] in seen:
+            continue
+        seen.add(r["ann_id"])
+        out.append(r)
+    return out, src_total, len(sizes), dropped, sizes, gaps, short_mid
+
+
+def _fetch_pages(day: str, plate: str, t_day: float, gap_base: int = 0) -> tuple:
+    """抓一个 `plate` 分区（`plate=""` = 不分区）的全部页 → (rows, src_total, sizes, dropped, gaps, short_mid)。
+
+    `gap_base` = **本日已在前面的分区里跳过的页数**：缺页上限必须**按天**累计
+    （2026-10-06 修：原先按分区判 ⇒ 分流日实际可容忍 3×8 = 24 页缺页，与文档"每天 8 页"不符）。
+    """
+    rows, dropped, page, sizes, gaps = [], [], 1, [], []
+    src_total = 0
+    seen_ids: set = set()          # 逐页记 id：**源对越界页会重复返回最后一页的 30 条**（实测）
+    max_pages = None               # 由"首页声明的总量"推出的页数上限（**不随 page 增长**）
+    while True:
+        if time.time() - t_day > DAY_BUDGET:
+            raise RuntimeError(f"{day} 单日预算 {DAY_BUDGET}s 用尽（已拉 {page - 1} 页）——"
+                               f"源可能正在限流，稍后重跑该窗口即可（幂等）")
+        try:
+            anns, total, tpages = fetch_page(day, page, plate=plate)
+        except Exception as e:                                   # noqa: BLE001
+            # 🔴 **页级容错**（2026-10-05 加）：单页三次重试仍失败 ⇒ 记缺页、跳过继续；
+            # 旧行为是一页失败**整天丢弃**（大日子跑几十分钟全白费）。
+            # 缺页过多（> MAX_GAP_PAGES）仍判整天失败 —— 否则"跳过"会把大半天空表洗成正常。
+            gaps.append(page)
+            log(f"  {day}{'/' + plate if plate else ''} 第 {page} 页三次重试后仍失败，"
+                f"**跳过继续**（累计缺 {len(gaps)} 页）：{str(e)[:70]}")
+            if len(gaps) + gap_base > MAX_GAP_PAGES:
+                raise RuntimeError(
+                    f"{day} 缺页过多（含前序分区共 {len(gaps) + gap_base} 页 > {MAX_GAP_PAGES}）"
+                    f"——判整天失败，稍后重跑") from e
+            sizes.append(0)                                      # 0 ⇒ 触发"中间页被截断"判据
+            page += 1
+            continue
+        if total:
+            # 🔴 不能用"最后一页的 total"覆盖：越界页返回 totalpages=0/total=0（实测），
+            # 会把真实总量冲成 0。
+            src_total = max(src_total, total)
+            if max_pages is None:
+                # 上限只由**首页**声明推出（+2 页余量照顾 totalpages 少算的已知问题），
+                # 🔴 旧实现写成 `max(..., page + 1) + 1` —— **上限随页数一起涨、永远触发不了**，
+                # 于是整页重复的越界页被无限翻下去（实测 0821 声明 106 页，白翻 900+ 页）。
+                max_pages = max(int(tpages or 0), -(-int(total) // PAGE_SIZE)) + 2
+        sizes.append(len(anns))
+        new_in_page = 0
+        for a in anns:
+            code = (a.get("secCode") or "").strip()
+            title = clean_title(a.get("announcementTitle"))
+            aid = str(a.get("announcementId") or "").strip()
+            if aid and aid in seen_ids:
+                continue                       # 越界页重复返回最后一页 ⇒ 这些是重复项
+            if not code or not title or not aid:
+                dropped.append({"reason": "缺字段", "title": title[:60], "code": code})
+                continue
+            if len(code) != 6 or not code.isdigit():
+                dropped.append({"reason": "非 6 位 A 股码", "title": title[:60], "code": code})
+                continue
+            seen_ids.add(aid)
+            new_in_page += 1
+            d, hm, ms = ts_parts(a.get("announcementTime") or 0)
+            rows.append({
+                "ann_id": aid, "ts_code": f"{code}.{suffix(code)}", "sec_code": code,
+                "sec_name": (a.get("secName") or "").strip(),
+                "ann_date": day,                     # 请求日 = 源的公告日期（见 ts_parts 注释）
+                "ann_time": hm, "pub_date": d, "ann_ts_ms": ms, "title": title,
+                "short_title": clean_title(a.get("shortTitle")), "column_id": a.get("columnId") or "",
+                "page_column": a.get("pageColumn") or "", "ann_type": a.get("announcementType") or "",
+                "adj_type": a.get("adjunctType") or "", "pdf_url": a.get("adjunctUrl") or "",
+                "pdf_size": int(a.get("adjunctSize") or 0),
+                "important": str(a.get("important") or ""),
+                "src": "cninfo", "fetched_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            })
+        # 🔴 翻页终止判据（2026-10-05 两轮实测修正）：
+        # ① 源的 `totalpages` 与 `totalAnnouncement` **会不自洽**（实测 07-20：声明 505 条、
+        #    totalpages 只给 16，而第 17 页真有 25 条）⇒ 不能只信 totalpages；
+        # ② **越界页会重复返回最后一页的 30 条** ⇒ 只按"本页满 30 就继续"会无限翻下去
+        #    （实测 0821 声明 106 页却翻了 900+ 页、白烧 39 分钟，还极可能是 504 的诱因）；
+        # ⇒ 三条一起判：本页不满 30 / 整页皆重复 / 超过"首页声明推出的页数上限"。
+        if not anns or len(anns) < PAGE_SIZE:
+            break
+        if new_in_page == 0 and page > 1:
+            # ⚠️ 两种"整页重复"要分开说（2026-10-06 修）：撞**源侧 100 页上限**时
+            # 打印"判定已到尾部"会让人以为拉全了，实际还差 src_total - 3000 条。
+            if page > SOURCE_MAX_PAGES:
+                lack = max(0, src_total - SOURCE_MAX_PAGES * PAGE_SIZE)
+                log(f"  {day}{'/' + plate if plate else ''} 撞**源侧单查询 "
+                    f"{SOURCE_MAX_PAGES} 页上限**（声明 {src_total:,} 条，本分区只能取到 "
+                    f"{SOURCE_MAX_PAGES * PAGE_SIZE:,} 条，缺 ≈{lack:,}）——残余缺口由完整性门记 partial")
+            else:
+                log(f"  {day}{'/' + plate if plate else ''} 第 {page} 页整页重复，"
+                    f"判定已到尾部（源声明 {src_total:,} 条）")
+            break
+        if max_pages is not None and page >= max_pages:
+            log(f"  {day} 达到按源声明推出的页数上限 {max_pages}（声明 {src_total} 条）")
+            break
+        if page >= 4000:
+            break
+        page += 1
+    # "中间页被截断"只算**分区内部**的短页：分区末页天然不满 30（分流后每个分区都有自己的尾页），
+    # 把它算进去会天天误报 partial（实测 0821 分流后误报第 62/99 页）。
+    short_mid = [i + 1 for i, s in enumerate(sizes[:-1]) if s < PAGE_SIZE]
+    return rows, src_total, sizes, dropped, gaps, short_mid
+
+
+# ---------------------------------------------------------------- 写库（窗口幂等）
+MAX_GAP_PAGES = 8                   # **单日**允许跳过的页数上限（按天累计，见 _fetch_pages 的 gap_base）
+SOURCE_MAX_PAGES = 100              # 🔴 源侧单查询**最多服务 100 页**（=3000 条，实测 2026-10-05）：
+                                    # 第 101 页起整页重复返回最后一页 ⇒ 超出的部分拿不到（记 partial）
+PLATE_SPLIT_MIN = 2700              # 声明量超过它 ⇒ 按 plate 分流（单查询 100 页/3000 条上限）
+TOL_RATIO = 0.002                   # 完整性门容差：仅容忍"取数期间源列表抖动"（撤回/更正）
+MIN_BODY_CHARS = 50                 # 正文少于这么多字符 ⇒ 判"无文本层"（扫描件），不记 ok（见 do_markdown）
+TOL_MIN = 2                         # 🔴 2026-10-05 修正：此前把"源声明 > 入库"当成**源侧口径差**并放宽到 1%，
+                                    #    实际是**我们的翻页 bug** —— 源的 `totalpages` 会少算
+                                    #    （实测 07-20：声明 505 条、totalpages 只给 16，而第 17 页真有 25 条），
+                                    #    按 totalpages 停就系统性丢尾部。改按"本页是否满 30"翻页后，
+                                    #    505/505 精确入库。**容差不该用来盖住真实丢行**。
+
+
+def write_day(con, day: str, rows: list, src_total: int, n_pages: int,
+              dropped: list | None = None, page_sizes: list | None = None,
+              gaps: list | None = None, short_mid: list | None = None) -> dict:
+    import pandas as pd
+    dropped = dropped or []
+    page_sizes = page_sizes or []
+    gaps = gaps or []
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    # 不变量：窗口语义要求「请求日的行只能落在请求日」（ann_date 取请求日，不是时间戳日）
+    off = [r["ann_id"] for r in rows if r["ann_date"] != day]
+    if off:
+        raise RuntimeError(f"{day} 有 {len(off)} 行 ann_date ≠ 请求日（例 {off[:3]}）——"
+                           f"窗口语义被破坏，拒绝入库")
+    if rows:
+        df = pd.DataFrame(rows)[MASTER_COLS]
+        con.register("ann_df", df)
+        con.execute("BEGIN")
+        con.execute("DELETE FROM ann_master WHERE ann_date = ?", [day])
+        con.execute(f"INSERT INTO ann_master ({', '.join(MASTER_COLS)}) "
+                    f"SELECT {', '.join(MASTER_COLS)} FROM ann_df")
+        con.execute("COMMIT")
+        con.unregister("ann_df")
+    n_back = con.execute("SELECT COUNT(*) FROM ann_master WHERE ann_date = ?", [day]).fetchone()[0]
+    # 写后读回核对（项目纪律：写库路径不能只信返回值）
+    if rows and n_back != len(rows):
+        raise RuntimeError(f"{day} 写后核对不符：应存 {len(rows)}、实存 {n_back}")
+    # 判据一：中间页被截断（比"只看总数"更强的信号）；判据二：头计数容差
+    # `short_mid` 由取数层给（它知道分区边界）；缺省时按旧的平铺口径算，兼容旧调用/测试。
+    if short_mid is None:
+        short_mid = [i + 1 for i, s in enumerate(page_sizes[:-1]) if s < PAGE_SIZE]
+    diff = src_total - n_back - len(dropped)
+    tol = max(TOL_MIN, int(TOL_RATIO * max(src_total, 0)))
+    skip_note = ""
+    if dropped:
+        from collections import Counter
+        c = Counter(d["reason"] for d in dropped)
+        skip_note = "跳过 " + "、".join(f"{k} {v}" for k, v in c.most_common())
+    if src_total == 0 and not rows:
+        if n_back:
+            # 🔴 空响应但库里已有行（2026-10-06 加）：**不清旧行**是对的（见上 `if rows:`），
+            # 但不能记 `ok` —— 否则账本出现"源声明 0 条 / 实存 N 行 / ok"这种自相矛盾的行，
+            # 而且该日**再也不会被拉取**（`ok` 不进补漏集合）。记 partial ⇒ 下一轮自动重拉自愈。
+            status = "partial"
+            note = (f"源返回空（声明 0 条）但库内已有 {n_back} 行 —— 保留既有行、判 partial 待重拉"
+                    f"（疑源侧抖动；空响应不清旧数据是刻意设计）")
+        else:
+            status, note = "ok", "源声明 0 条（非交易日/假期）"
+    elif gaps:
+        status = "partial"
+        note = (f"**跳过 {len(gaps)} 页**（缺页 {gaps[:6]}{'…' if len(gaps) > 6 else ''}，"
+                f"三次重试仍失败）——已入库 {n_back} 条，稍后重跑该日自愈")
+    elif short_mid:
+        status = "partial"
+        note = f"中间页被截断（第 {short_mid[:5]} 页不足 {PAGE_SIZE} 条）"
+    elif not rows:
+        status, note = "fail", f"源声明 {src_total} 条但解析到 0 条"
+    elif abs(diff) <= tol:
+        status = "ok"
+        note = (f"源声明 {src_total}、入库 {n_back}"
+                + (f"（差 {diff}，源侧头计数与列表不一致，容差 {tol}）" if diff else "")
+                + (f"；{skip_note}" if skip_note else ""))
+    else:
+        status, note = "partial", (f"源声明 {src_total} 条、入库 {n_back} 条、"
+                                   f"跳过 {len(dropped)} 条（差 {diff}，超容差 {tol}）"
+                                   + (f"；{skip_note}" if skip_note else ""))
+    prev = con.execute("SELECT first_ok_at, status FROM ann_import_log WHERE ann_date = ?",
+                       [day]).fetchone()
+    first_ok = prev[0] if (prev and prev[0] and (prev[1] == "ok" or status != "ok")) else \
+        (now if status == "ok" else (prev[0] if prev else None))
+    con.execute("DELETE FROM ann_import_log WHERE ann_date = ?", [day])
+    con.execute("INSERT INTO ann_import_log VALUES (?,?,?,?,?,?,?,?)",
+                [day, src_total, n_back, n_pages, status, first_ok, now, note])
+    return {"ann_date": day, "src_total": src_total, "n_rows": n_back, "dropped": len(dropped),
+            "n_pages": n_pages, "status": status, "note": note}
+
+
+# ---------------------------------------------------------------- markdown 层
+# 范围规则（MD_KEY/MD_NOISE/md_wanted）单一来源 = scripts\v2\公告规则.py，
+# 与 公告质检.py 共用（否则"积压多少"两个脚本会各算一套）。
+from 公告规则 import md_wanted                                 # noqa: E402
+
+
+def _pages_pdfium(pdf_bytes: bytes) -> list:
+    r"""pypdfium2（PDFium，Chrome 的 PDF 引擎）逐页抽文本。
+
+    🔴 **引擎选型是实测定的，不是偏好**（2026-10-06，见 `工作区\公告库建设_20261005\`
+    的 `_实测_三引擎对比.py` / `_核查_pypdfium2正文质量.py`）：
+    在我们自己的半年报（150~230 页/份）上，6 份逐份对比 ——
+      · **pypdfium2：0.47s/篇、正文 770,883 字（基准 1.05×）**
+      · PyMuPDF：0.20s/篇、728,424 字（0.99×）—— 更快但**抽得更少**，且 **AGPL-3.0**
+      · pypdf（原用）：7.12s/篇、733,420 字（1.00×）
+    ⇒ 取 pypdfium2：**快 15 倍**、正文更多、许可是 **Apache-2.0/BSD-3**（无 AGPL 传染问题）。
+    质量核查：重复病与 pypdf 逐项一致（三连重复 21 vs 21）、无 U+FFFD/控制字符、
+    逐页字数一致地高 4~6%（不是某页翻倍 ⇒ 是真内容不是重复）。
+    ⚠️ 它输出 **`\r\n`**（pypdf 是 `\n`）⇒ 调用方统一归一化，否则 markdown 会混行尾。
+    """
+    import pypdfium2 as pdfium
+    pdf = pdfium.PdfDocument(pdf_bytes)
+    try:
+        out = []
+        for i in range(len(pdf)):
+            try:
+                out.append(pdf[i].get_textpage().get_text_range())
+            except Exception:                                    # noqa: BLE001
+                out.append("")
+        return out
+    finally:
+        pdf.close()
+
+
+def _pages_pypdf(pdf_bytes: bytes) -> list:
+    """pypdf 逐页抽文本（**回落引擎**：pdfium 不可用或对某份文件失败时用）。"""
+    import io
+
+    from pypdf import PdfReader
+    rd = PdfReader(io.BytesIO(pdf_bytes))
+    out = []
+    for pg in rd.pages:
+        try:
+            out.append(pg.extract_text() or "")
+        except Exception:                                        # noqa: BLE001
+            out.append("")
+    return out
+
+
+def pdf_to_markdown(pdf_bytes: bytes) -> tuple:
+    """PDF → (轻量 markdown, 引擎名)。失败抛异常由调用方记 failed。
+
+    引擎优先级：pypdfium2 → pypdf（回落）。**回落也留痕**（`engine` 列写 `pypdf(回落)`），
+    否则"某天开始正文变少"会查不出是引擎换了。
+    """
+    engine = "pdfium"
+    try:
+        pages = _pages_pdfium(pdf_bytes)
+    except Exception:                                            # noqa: BLE001
+        engine = "pypdf(回落)"
+        pages = _pages_pypdf(pdf_bytes)
+    parts = []
+    for i, txt in enumerate(pages, 1):
+        txt = (txt or "").replace("\r\n", "\n").replace("\r", "\n")   # pdfium 给的是 CRLF
+        txt = re.sub(r"[ \t]+", " ", txt)
+        txt = re.sub(r"\n{3,}", "\n\n", txt).strip()
+        if txt:
+            parts.append(f"<!-- page {i} -->\n\n{txt}")
+    return "\n\n".join(parts), engine
+
+
+class PdfGone(RuntimeError):
+    """源侧**不存在**该 PDF（404/410）—— 与"暂时性失败"必须分开记。
+
+    🔴 2026-10-06 实测：3 条 md 长期 `failed`，逐条下载才发现全是 **HTTP 404**
+    （多为**资产评估报告**这类被更正版替换/撤回的公告）。旧判据把它们记 `failed` ⇒
+    ① 每轮 md 候选都会把它们捞回来重试（永远失败）；
+    ② A4 一直报"有失败项，重跑 --md 会重试"，**判据在骗人**（重跑一万次也不会成功）。
+    ⇒ 单列 `gone` 状态：不重试、A4 单独计数。
+    """
+
+
+def fetch_pdf(url_rel: str) -> bytes:
+    throttle(THROTTLE_PDF)
+    r = request_with_watchdog("GET", URL_STATIC + url_rel, timeout=(10, 120))
+    if r.status_code in (404, 410):
+        raise PdfGone(f"HTTP {r.status_code}（源侧不存在）")
+    r.raise_for_status()
+    if r.content[:4] != b"%PDF":
+        raise RuntimeError(f"非 PDF 响应（{len(r.content)} bytes）")
+    return r.content
+
+
+def md_paths(day: str, ann_id: str) -> tuple:
+    d = f"{day[:4]}-{day[4:6]}-{day[6:]}"
+    base = MD_ROOT / day[:4] / d
+    return base, base / f"{ann_id}.md"
+
+
+def _yq(s) -> str:
+    """YAML 标量：一律单引号包裹，内部单引号翻倍。
+
+    🔴 为什么必须（2026-10-05）：公告标题里常见**半角冒号**（"…公告: 关于…"）与书名号、
+    引号 —— 裸写进 front-matter 会让 YAML 解析失败（`mapping values are not allowed here`），
+    而 front-matter 正是"AI 读公告"的入口，坏了等于整个 md 层不可用且**不报错**。
+    单引号标量里除单引号外一切字符都是字面量，最稳。
+    """
+    return "'" + str("" if s is None else s).replace("'", "''").replace("\n", " ") + "'"
+
+
+def write_md_file(day: str, row: dict, body: str, engine: str, empty: bool = False) -> tuple:
+    """原子写 markdown（.tmp → os.replace）。返回 (path, bytes, sha256)。
+
+    `empty=True` = PDF **无文本层**（扫描件）—— 仍落盘（front-matter 是有效元数据），
+    但正文位写明原因，免得读者以为"这公告没内容"。
+    """
+    base, path = md_paths(day, row["ann_id"])
+    base.mkdir(parents=True, exist_ok=True)
+    fm = [
+        "---",
+        f"ann_id: {_yq(row['ann_id'])}",
+        f"ts_code: {_yq(row['ts_code'])}",
+        f"sec_name: {_yq(row['sec_name'])}",
+        f"ann_date: {_yq(day)}",
+        f"ann_time: {_yq(row['ann_time'])}",
+        f"title: {_yq(row['title'])}",
+        f"pdf_url: {_yq(URL_STATIC + row['pdf_url'])}",
+        f"engine: {_yq(engine)}",
+        f"fetched_at: {_yq(time.strftime('%Y-%m-%d %H:%M:%S'))}",
+        "---",
+        "",
+        f"# {row['title']}",
+        "",
+        f"> {row['sec_name']}（{row['ts_code']}）｜{day} {row['ann_time']}｜"
+        f"原始公告：{URL_STATIC}{row['pdf_url']}",
+        "",
+        body.strip() or ("（**扫描件/无文本层**：该 PDF 不含可抽取文本，需要 OCR 才能补全正文 —— "
+                         "元数据与 front-matter 仍然有效）" if empty else "（正文抽取为空）"),
+        "",
+    ]
+    data = "\n".join(fm).encode("utf-8")
+    tmp = Path(str(path) + ".tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+    return path, len(data), hashlib.sha256(data).hexdigest()
+
+
+def build_index(day: str, rows: list, md_status: dict) -> str:
+    """当日 _index.md —— AI 读一天公告的入口。"""
+    base = MD_ROOT / day[:4] / f"{day[:4]}-{day[4:6]}-{day[6:]}"
+    base.mkdir(parents=True, exist_ok=True)
+    lines = [f"# {day[:4]}-{day[4:6]}-{day[6:]} 公告索引（{len(rows)} 条）", "",
+             "| 时间 | 代码 | 名称 | 标题 | markdown |", "|:--|:--|:--|:--|:--|"]
+    n_md = 0
+    n_empty = 0
+    for r in sorted(rows, key=lambda x: (x["ann_time"] or "", x["sec_code"])):
+        st = md_status.get(r["ann_id"])
+        if st == "ok":
+            link = f"[{r['ann_id']}]({r['ann_id']}.md)"
+            n_md += 1
+        elif st == "empty":
+            link = f"[扫描件]({r['ann_id']}.md)"      # 无文本层：文件在（含 front-matter），正文需 OCR
+            n_empty += 1
+        elif st == "failed":
+            link = "抽取失败"
+        else:
+            link = "—"
+        title = r["title"].replace("|", "\\|")
+        name = (r["sec_name"] or "").replace("|", "\\|")     # 公司名也可能带竖线，破了表格就白搭
+        lines.append(f"| {r['ann_time']} | {r['sec_code']} | {name} | {title} | {link} |")
+    lines += ["", f"markdown 已生成 {n_md} / 共 {len(rows)} 条"
+              + (f"；另有 **{n_empty} 条扫描件**（无文本层，需 OCR）" if n_empty else "")
+              + "。",
+              "原始 PDF：" + URL_STATIC + "finalpage/<YYYY-MM-DD>/<ann_id>.PDF", ""]
+    path = base / "_index.md"
+    tmp = Path(str(path) + ".tmp")
+    tmp.write_text("\n".join(lines), encoding="utf-8")
+    os.replace(tmp, path)
+    return str(path)
+
+
+def _md_status_map(con, days: list) -> dict:
+    """窗口内 {ann_id: md 状态}。
+
+    🔴 2026-10-06 修（实测 22/80 天索引被刷空）：`--md-scope none` / `--只索引` 曾传**空 dict**
+    给 `build_index` ⇒ 每行 `link="—"`、页脚"已生成 0" —— 而它正是文档推荐的
+    "先只元数据回填"路径，跑一次就把**索引里的链接整片刷掉**（md 文件明明在）。
+    ⇒ 无论本次是否生成正文，索引都必须按**库里的真实状态**重建。
+    """
+    if not days:
+        return {}
+    wl = ",".join("'" + d + "'" for d in days)
+    return {r[0]: r[1] for r in con.execute(
+        f"SELECT ann_id, status FROM ann_md_index WHERE ann_date IN ({wl})").fetchall()}
+
+
+def _rebuild_indexes(con, days: list, out: dict) -> None:
+    """重建窗口内每天的 `_index.md`（中断也会被调用 —— 见 `do_markdown` 的 finally）。"""
+    for d in days:
+        cur = con.execute(
+            "SELECT ann_id, sec_code, sec_name, ann_time, title "
+            "FROM ann_master WHERE ann_date = ? ORDER BY ann_time", [d])
+        cols = [c[0] for c in cur.description]
+        rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+        st = dict(con.execute(
+            "SELECT ann_id, status FROM ann_md_index WHERE ann_date = ?", [d]).fetchall())
+        out["index"].append(build_index(d, rows, st))
+
+
+def do_markdown(con, days: list, scope: str, limit: int) -> dict:
+    """为窗口内公告生成 markdown（跳过已 ok 的）；返回统计。"""
+    import pandas as pd
+    out = {"done": 0, "failed": 0, "empty": 0, "gone": 0, "skipped": 0, "backlog": 0,
+           "index": []}
+    if scope == "none":
+        st_all = _md_status_map(con, days)          # ⚠️ 不能传 {}（会把链接整片刷空）
+        for d in days:
+            cur = con.execute(
+                "SELECT ann_id, sec_code, sec_name, ann_time, title "
+                "FROM ann_master WHERE ann_date = ? ORDER BY ann_time", [d])
+            cols = [c[0] for c in cur.description]
+            out["index"].append(build_index(
+                d, [dict(zip(cols, r)) for r in cur.fetchall()], st_all))
+        return out
+    wl = ",".join(f"'{d}'" for d in days)
+    # 🔴 **按新→旧取候选**（2026-10-05）：`--md-limit` 截断时必须先填**最近的公告** ——
+    # 用途就是"最近发了什么"，而回填/大批量场景很常见（80 天窗口 × key 范围数千条 ⇒ 一批填不完）。
+    # 若按旧→新，积压会全部落在最近的日期上，正是最该先有正文的那批。
+    cand = con.execute(f"""
+        SELECT m.ann_id, m.ts_code, m.sec_code, m.sec_name, m.ann_date, m.ann_time,
+               m.title, m.pdf_url, m.pdf_size
+        FROM ann_master m LEFT JOIN ann_md_index i ON m.ann_id = i.ann_id
+        WHERE m.ann_date IN ({wl}) AND (i.ann_id IS NULL OR i.status = 'failed')
+        ORDER BY m.ann_date DESC, m.ann_time DESC""").fetchdf().to_dict("records")
+    # ⚠️ `status='empty'`（扫描件）**故意不重试**：重下同一份 PDF 还是没文本层，白烧配额；
+    # 要补的是 OCR 通道，不是重试。
+    want = [r for r in cand if md_wanted(r["title"], scope)]
+    out["skipped"] = len(cand) - len(want)
+    batch = want[:limit]
+    out["backlog"] = max(0, len(want) - len(batch))
+    log(f"md 候选 {len(want)} 条（窗口内公告 {len(cand)} 条，范围外跳过 {out['skipped']}），"
+        f"本次处理 {len(batch)}，积压 {out['backlog']}")
+    md_status = {}
+    try:
+        for i, r in enumerate(batch, 1):
+            day, aid = r["ann_date"], r["ann_id"]
+            ok, err, engine, is_empty, is_gone = False, "", "", False, False
+            try:
+                pdf = fetch_pdf(r["pdf_url"])
+                body, engine = pdf_to_markdown(pdf)
+                # 🔴 **空抽取不能记 ok**（2026-10-05 实测发现的静默洞）：巨潮有**扫描件**公告
+                # （实测 66 MB / 129 页半年报，pypdf 逐页返回 0 字符且不抛错）。
+                # 旧实现照记 ok ⇒ md 只有 front-matter、正文空，而 A4 只看"文件存在且非空" ⇒ 一路绿灯。
+                # 现单列 `empty` 状态（文件仍落盘，正文位写明"需 OCR"），可被 A4/后续 OCR 批量捞出来。
+                is_empty = len(body.strip()) < MIN_BODY_CHARS
+                path, nbytes, sha = write_md_file(day, r, body, engine, empty=is_empty)
+                ok = True
+            except Exception as e:                               # noqa: BLE001
+                err, nbytes, sha, path = str(e)[:300], 0, "", ""
+                is_gone = isinstance(e, PdfGone)
+            status = ("gone" if (not ok and is_gone)
+                      else "empty" if (ok and is_empty) else ("ok" if ok else "failed"))
+            md_status[aid] = status
+            if not ok:
+                out["failed"] += 1
+                if is_gone:
+                    out["gone"] = out.get("gone", 0) + 1
+            else:
+                out["done"] += 1
+                if is_empty:
+                    out["empty"] = out.get("empty", 0) + 1
+            con.execute("DELETE FROM ann_md_index WHERE ann_id = ?", [aid])
+            con.execute("INSERT INTO ann_md_index VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        [aid, r["ts_code"], day, r["title"][:200], str(path), nbytes, sha,
+                         engine, status, err, time.strftime("%Y-%m-%d %H:%M:%S")])
+            if i % 20 == 0 or i == len(batch):
+                log(f"  md {i}/{len(batch)}（成功 {out['done']} 失败 {out['failed']}）")
+    finally:
+        # 🔴 索引重建放 finally（2026-10-06 修）：原先只在**整批跑完**之后做 ⇒
+        # Ctrl-C / 批次被 kill 后，已落盘的 md 在索引里"不存在"（实测 22/80 天的
+        # `_index.md` 链接为空，且 md 文件 mtime 普遍晚于索引 mtime）。
+        # 放 finally 里，中断也把"AI 读一天的入口"补到当前进度。
+        _rebuild_indexes(con, days, out)
+    return out
+
+
+# ---------------------------------------------------------------- 状态
+def load_state() -> dict:
+    if STATE.exists():
+        return json.loads(STATE.read_text(encoding="utf-8"))
+    return {}
+
+
+def save_state(st: dict) -> None:
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(str(STATE) + ".tmp")
+    tmp.write_text(json.dumps(st, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, STATE)
+
+
+def daterange(ws: str, we: str) -> list:
+    d0 = datetime.strptime(ws, "%Y%m%d")
+    d1 = datetime.strptime(we, "%Y%m%d")
+    out, cur = [], d0
+    while cur <= d1:
+        out.append(cur.strftime("%Y%m%d"))
+        cur += timedelta(days=1)
+    return out
+
+
+# ---------------------------------------------------------------- 主流程
+def main() -> int:
+    # 诊断开关：`AD_ANN_DEBUG=1` 时每 60s 把所有线程栈打进 stderr（默认不启用，零开销）。
+    # 用途：挂死类问题靠"读数冻结"只能猜到"卡在网络"，猜不出**卡在哪一行/哪个线程**
+    # （2026-10-05 为此连猜三轮，最后靠它定位）。
+    if os.environ.get("AD_ANN_DEBUG"):
+        import faulthandler
+        import threading as _thr
+        faulthandler.dump_traceback_later(60, repeat=True, exit=False)
+
+        def _diag() -> None:
+            while True:
+                try:
+                    print(f"[diag] now={time.time():.1f} _last={_last[0]:.1f} "
+                          f"delta={time.time() - _last[0]:.1f}s RATE={RATE} "
+                          f"threads={_thr.active_count()}", flush=True)
+                except Exception:                                # noqa: BLE001
+                    pass
+                time.sleep(60)
+
+        _thr.Thread(target=_diag, daemon=True).start()
+    import duckdb
+    argv = sys.argv
+    as_json = "--json" in argv
+
+    def emit(ok, data=None, code="", msg=""):
+        if as_json:
+            env = {"schema": 1, "ok": ok, "command": "公告日更"}
+            env["data" if ok else "error"] = data if ok else {"code": code, "message": msg}
+            print(json.dumps(env, ensure_ascii=False, default=str), flush=True)
+
+    def val(flag, default=None):
+        return argv[argv.index(flag) + 1] if flag in argv else default
+
+    md_scope = val("--md-scope", "key")
+    if md_scope not in ("key", "all", "none"):
+        log(f"bad_args: --md-scope 只接受 key|all|none（收到 {md_scope}）")
+        emit(False, code="bad_args", msg=f"--md-scope {md_scope}")
+        return 2
+    # 🔴 数值参数必须校验并 rc=2（2026-10-06 修）：裸 `int()/float()` 抛未捕获异常 ⇒ rc=1，
+    # 而调用方（无人值守链/门禁）把 rc=1 当"有日 partial/fail"处理 ⇒ **参数写错会被当成
+    # 数据有瑕疵继续往下走**。参数错就该 bad_args=2 立刻停。
+    raw_limit = val("--md-limit", "300")
+    try:
+        md_limit = int(raw_limit)
+    except (TypeError, ValueError):
+        log(f"bad_args: --md-limit 需整数（收到 {raw_limit!r}）")
+        emit(False, code="bad_args", msg=f"--md-limit {raw_limit!r}")
+        return 2
+    if md_limit < 0:
+        log(f"bad_args: --md-limit 不能为负（收到 {md_limit}）—— 负数会静默少下最后一条")
+        emit(False, code="bad_args", msg="--md-limit < 0")
+        return 2
+    only_index = "--只索引" in argv
+    if val("--间隔"):
+        raw_gap = val("--间隔")
+        try:
+            gap = float(raw_gap)
+        except (TypeError, ValueError):
+            log(f"bad_args: --间隔 需数值（收到 {raw_gap!r}）")
+            emit(False, code="bad_args", msg=f"--间隔 {raw_gap!r}")
+            return 2
+        if not 0.5 <= gap <= 60:
+            log(f"bad_args: --间隔 需在 [0.5, 60] 秒（收到 {gap}）—— "
+                f"过小会把本机 IP 直接送进源侧限流")
+            emit(False, code="bad_args", msg=f"--间隔 {gap} 超范围")
+            return 2
+        RATE["base"] = RATE["cur"] = gap
+
+    ws_given, we_given = val("--起"), val("--止")      # `--补漏` 无视它们，但要如实告知（见下）
+    ws, we = ws_given, we_given
+    if ws is None:
+        st = load_state()
+        last = st.get("last_success", BASELINE_DATE)
+        ws = (datetime.strptime(last, "%Y%m%d") - timedelta(days=1)).strftime("%Y%m%d")
+    we = we or time.strftime("%Y%m%d")
+    if ws > we:
+        log(f"bad_args: --起 {ws} 晚于 --止 {we}")
+        emit(False, code="bad_args", msg="起晚于止")
+        return 2
+    days = daterange(ws, we)
+
+    con = duckdb.connect()
+    con.execute("SET threads=4")
+    con.execute("SET memory_limit='4GB'")
+    lake_attach(con, "ann", ro=False, create=True)      # 写方：建库 + USE ann
+    for t, ddl in DDL.items():
+        con.execute(f"CREATE TABLE IF NOT EXISTS {t} {ddl}")
+        ensure_columns(con, t, ddl)
+
+    if "--补漏" in argv:
+        # 🔴 **自愈入口**（2026-10-05 加）：账本里 `partial`/`fail` 的日子往往**不在日更窗口内**
+        # （`last_success` 只会前进 ⇒ 回填期漏的页/失败的天，日更永远不会回头补）。
+        # 本开关只重拉这些日子（幂等）。
+        if ws_given or we_given:
+            # ⚠️ 别让窗口参数被**静默**忽略（2026-10-06 用户复查提出）：日志里明说。
+            log(f"--补漏：已忽略传入的窗口（--起 {ws_given or '未传'} / --止 {we_given or '未传'}）"
+                f"——本模式只按账本挑 partial/fail")
+        raw = [r[0] for r in con.execute(
+            "SELECT ann_date FROM ann.ann_import_log WHERE status IN ('partial','fail') "
+            "ORDER BY ann_date").fetchall() if r[0]]
+        if not raw:
+            log("--补漏：账本无 partial/fail，无需重拉")
+            emit(True, data={"window": [None, None], "days": 0, "total_rows": 0, "abnormal": 0,
+                             "results": [], "md": {"done": 0, "failed": 0, "skipped": 0,
+                                                   "backlog": 0}})
+            return 0
+        days = raw
+        ws, we = days[0], days[-1]
+        log(f"--补漏：账本里有 {len(days)} 天待重拉（{ws}~{we}）")
+
+    log(f"公告日更窗口 {ws}~{we}（{len(days)} 天，逐日全量元数据）")
+    results, bad = [], []
+    # 🔴 **`--只做md`（2026-10-05 加）**：只补正文、**完全不碰元数据窗口**。
+    # 起因：`--md-limit` 并不跳过取数 ⇒ 想给 80 天窗口补 1500 篇 md，会先把整个窗口
+    # **重新拉一遍元数据**（几小时、还抢源），实测跑 4 分钟一篇 md 都没产出。
+    # 批量补正文一律用本开关。
+    only_md = "--只做md" in argv
+    if only_md:
+        log("--只做md：跳过元数据取数（不拉源），只补正文 markdown")
+        md = do_markdown(con, days, md_scope, md_limit)
+        con.close()
+        log(f"只做md 完成：成功 {md['done']}、失败 {md['failed']}、"
+            f"范围外跳过 {md['skipped']}、积压 {md['backlog']}")
+        emit(True, {"window": [ws, we], "days": len(days), "total_rows": None,
+                    "abnormal": [], "md": {k: md.get(k) for k in ("done", "failed", "backlog")},
+                    "results": []})
+        return 1 if md.get("failed") else 0
+    for d in days:
+        try:
+            rows, src_total, n_pages, dropped, page_sizes, gaps, short_mid = fetch_day(d)
+            r = write_day(con, d, rows, src_total, n_pages, dropped, page_sizes, gaps, short_mid)
+        except Exception as e:                                   # noqa: BLE001
+            r = {"ann_date": d, "src_total": None, "n_rows": None, "dropped": None,
+                 "n_pages": None, "status": "fail", "note": str(e)[:300]}
+            con.execute("DELETE FROM ann_import_log WHERE ann_date = ?", [d])
+            con.execute("INSERT INTO ann_import_log VALUES (?,?,?,?,?,?,?,?)",
+                        [d, None, None, None, "fail", None,
+                         time.strftime("%Y-%m-%d %H:%M:%S"), str(e)[:300]])
+        results.append(r)
+        flag = {"ok": "✓", "partial": "△", "fail": "✗"}[r["status"]]
+        log(f"  {flag} {d}: 源 {r['src_total']} / 入库 {r['n_rows']}（{r['n_pages']} 页）"
+            + (f" {r['note']}" if r["note"] else ""))
+        if r["status"] != "ok":
+            bad.append(d)
+
+    md = {"done": 0, "failed": 0, "skipped": 0, "backlog": 0, "index": []}
+    if not only_index:
+        try:
+            md = do_markdown(con, days, md_scope, md_limit)
+        except Exception as e:                                   # noqa: BLE001
+            log(f"md 层失败（元数据已入库，可重跑补做）: {str(e)[:200]}")
+            md["error"] = str(e)[:300]
+    else:
+        # 🔴 `--只索引` 必须**无论是否 `--json`** 都重建索引（2026-10-06 修）：
+        # 原先写 `elif not as_json` ⇒ `--只索引 --json` 两个分支都不进 = **静默 no-op**
+        # （索引没动，却照样 emit(ok)/rc=0）。
+        md = do_markdown(con, days, "none", 0)
+
+    # 唯一性自检（DuckLake 无 PK/UNIQUE）：以窗口为准
+    dup = con.execute(
+        f"SELECT COUNT(*) - COUNT(DISTINCT ann_id) FROM ann_master "
+        f"WHERE ann_date BETWEEN '{ws}' AND '{we}'").fetchone()[0]
+    n_total = con.execute("SELECT COUNT(*) FROM ann_master").fetchone()[0]
+    log(f"ann_master 现状 {n_total:,} 行；窗口内重复 ann_id {dup} 条")
+    if dup:
+        log("  ✗ 唯一性自检失败 —— 请重跑该窗口（DELETE+INSERT 幂等）")
+        bad.append(f"dup={dup}")
+
+    st = load_state()
+    if not bad:
+        st["last_success"] = max(st.get("last_success", BASELINE_DATE), we)
+    st.setdefault("history", []).append(
+        {"run": time.strftime("%Y-%m-%d %H:%M"), "window": [ws, we],
+         "summary": {s: sum(1 for r in results if r["status"] == s) for s in ("ok", "partial", "fail")},
+         "md": {k: md[k] for k in ("done", "failed", "skipped", "backlog")},
+         "rows": sum(r["n_rows"] or 0 for r in results)})
+    st["history"] = st["history"][-60:]
+    save_state(st)
+    con.close()
+    notify_backup()                                   # 数据写方钩子（锚点变了才打快照）
+    log("公告日更完成" + (f"（{len(bad)} 项异常：{', '.join(map(str, bad))[:120]}）" if bad else ""))
+    emit(not bad, {"window": [ws, we], "days": len(days), "total_rows": n_total,
+                   "abnormal": bad, "md": {k: md.get(k) for k in ("done", "failed", "backlog")},
+                   "results": results}, code="partial_fail",
+         msg=f"{len(bad)} 天异常或 md 失败")
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    import os as _os_cli
+    import sys as _sys_cli
+    _sys_cli.path.insert(0, _os_cli.path.dirname(_os_cli.path.dirname(_os_cli.path.abspath(__file__))))
+    from _cli import guard_argv as _guard_argv
+    _guard_argv(_KNOWN_FLAGS + _KNOWN_SWITCHES, __doc__,
+                value_flags=("--起", "--止", "--md-scope", "--md-limit", "--间隔"),
+                command="公告日更", allow_positional=False)
+    sys.exit(main())

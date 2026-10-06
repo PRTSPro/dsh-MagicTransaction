@@ -1124,6 +1124,97 @@ fn sec_crypto() -> Section {
     }
 }
 
+/// 公告域（2026-10-05 新增，第 9 节）：`ducklake_ann` 水位 + 逐日账本 + 正文 markdown 计数。
+/// ⚠️ **只报不判**（与 `finance`/`crypto` 同待遇）：公告按**公告日期**这个自然日概念推进，
+/// 假期与披露静默期本来就没有公告 —— 若计入 stale/missing，A 股链路逢假必红，
+/// 长期误报会把真正的告警一起训练掉（同 `crypto status` 的 2h/3h 阈值教训）。
+fn sec_ann() -> Section {
+    let name = "ann";
+    let conn = match crate::lake_ro_open("ann", "ann") {
+        Ok(c) => c,
+        Err(e) => {
+            let msg = e.to_string();
+            let (st, note) = if is_lock_msg(&msg) {
+                (St::Busy, "公告库被占用(写入中?)".to_string())
+            } else if is_missing_msg(&msg) {
+                (St::Missing, format!("公告库(lake)不存在或未建: {msg}"))
+            } else {
+                (St::Unknown, format!("打开失败: {msg}"))
+            };
+            return Section {
+                name,
+                st,
+                latest: String::new(),
+                note,
+                detail: json!(null),
+            };
+        }
+    };
+    let (rows, latest): (i64, Option<String>) = conn
+        .query_row(
+            "SELECT count(*), CAST(max(ann_date) AS VARCHAR) FROM ann.ann_master",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap_or((0, None));
+    let days: i64 = conn
+        .query_row(
+            "SELECT count(DISTINCT ann_date) FROM ann.ann_master",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let md_ok: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM ann.ann_md_index WHERE status = 'ok'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let mut status_cnt = serde_json::Map::new();
+    let mut status_txt = String::new();
+    if let Ok(rows2) = conn
+        .prepare("SELECT status, count(*) FROM ann.ann_import_log GROUP BY status ORDER BY status")
+        .and_then(|mut s| {
+            s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+                .map(|it| it.filter_map(|x| x.ok()).collect::<Vec<_>>())
+        })
+    {
+        for (k, v) in rows2 {
+            if !status_txt.is_empty() {
+                status_txt.push(' ');
+            }
+            status_txt.push_str(&format!("{k}={v}"));
+            status_cnt.insert(k, json!(v));
+        }
+    }
+    let n_partial = status_cnt
+        .get("partial")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let n_fail = status_cnt.get("fail").and_then(|v| v.as_i64()).unwrap_or(0);
+    let latest_s = latest.clone().unwrap_or_default();
+    // 只报不判：有 partial/fail 也只是**如实说**（重跑对应窗口即幂等自愈），不置 St::Stale
+    let note = if rows == 0 {
+        "公告库为空(先跑 落地\\公告日更.py)".to_string()
+    } else if n_fail + n_partial > 0 {
+        format!(
+            "全量公告 {rows} 行 / {days} 天;正文 md {md_ok} 篇;账本 {status_txt}\
+             (partial/fail 重跑对应窗口自愈)"
+        )
+    } else {
+        format!("全量公告 {rows} 行 / {days} 天;正文 md {md_ok} 篇;账本 {status_txt}")
+    };
+    Section {
+        name,
+        st: St::Ok,
+        latest: latest_s,
+        note,
+        detail: json!({"rows": rows, "days": days, "md_ok": md_ok, "ledger": status_cnt,
+                       "partial": n_partial, "fail": n_fail}),
+    }
+}
+
 /// 错误串截断（note 里放完整堆栈会把表格撑爆）
 fn short(s: &str) -> String {
     s.chars().take(80).collect()
@@ -1246,11 +1337,12 @@ pub fn cmd_status(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let index = sec_index(basis_fact.as_deref());
     let finance = sec_finance();
     let crypto = sec_crypto();
+    let ann = sec_ann();
     let (channel, health) = sec_state();
-    let sections = vec![fact, biz, ind, index, finance, crypto, channel, health];
-    // 判据只统计 A 股链路 + 通道/健康；`crypto` 与 `finance` 一样是**独立节奏，只报不判**
-    // （加密 7×24 且由独立脚本驱动，把它算进来会让两个域的故障域串在一起）
-    const NOT_JUDGED: [&str; 2] = ["finance", "crypto"];
+    let sections = vec![fact, biz, ind, index, finance, crypto, ann, channel, health];
+    // 判据只统计 A 股链路 + 通道/健康；`crypto`/`ann` 与 `finance` 一样是**独立节奏，只报不判**
+    // （加密 7×24、公告按公告日期，都由独立脚本驱动；算进来会让两个域的故障域串在一起）
+    const NOT_JUDGED: [&str; 3] = ["finance", "crypto", "ann"];
     let (mut n_stale, mut n_missing, mut n_busy) = (0, 0, 0);
     for s in &sections {
         if NOT_JUDGED.contains(&s.name) {

@@ -479,7 +479,7 @@ fn harden(conn: &Connection) -> Result<(), String> {
 }
 
 /// 数据写方钩子（2026-09-29）：写池命令成功后异步触发 `md_tools backup auto`。
-/// 判定权在数据层锚点里（六个 lake 的 catalog 快照水位 + 事实层最新月 + 元数据）——
+/// 判定权在数据层锚点里（七个 lake 的 catalog 快照水位 + 事实层最新月 + 元数据）——
 /// 写完真有变化才打快照，没变秒退；并发由 backup 自带的 `.auto.lock` 兜住。
 /// 备份是兜底、不是池操作的强依赖，故一律 fire-and-forget、失败静默。
 fn notify_backup() {

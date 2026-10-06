@@ -1,7 +1,15 @@
 # -*- coding: utf-8 -*-
 """
-⑪ 落地_财务公告流(巨潮资讯 → ducklake_fin)
+⑪ 落地_财务公告流【已退役 2026-10-05】
 ====================================================
+⚠️ 退役原因：本脚本用「巨潮全文检索 6 个关键词」取公告事件，覆盖不到"藏在招股说明书/
+半年报里的预告"（实测 2026 前三季度预告：东财口径 50 家、本脚本只命中 4 家）。
+现公告事实源唯一化到 `ducklake_ann.ann_master`：
+    公告日更.py（全量公告 → ducklake_ann）→ 公告事件派生.py（→ ducklake_fin 三表）
+本脚本默认拒绝执行（rc=2），仅保留作**口径回溯**；确需按旧口径跑加 `--force-legacy`
+（会覆盖 fin 三表，抹掉派生结果）。
+
+原始说明（留档）：
 免费源五表重建的基础设施。架构:tsh_* 冻结基线管历史(至 2026-09),
 本管线管未来增量——按关键词拉巨潮全市场公告事件,解析后入 ann_* 表。
 
@@ -20,7 +28,7 @@
     python 财务公告流.py --起 20260919 --止 20260920   # 手工窗口
     python 财务公告流.py --验证 20260715 --止 20260731 # 回填历史窗口并对照冻结基线做质量门
 """
-_KNOWN_FLAGS = ('--json', '--起', '--止', '--验证')   # CLI 参数白名单（2026-09-30 审计 P0-2）
+_KNOWN_FLAGS = ('--json', '--起', '--止', '--验证', '--force-legacy')   # CLI 参数白名单（2026-09-30 审计 P0-2）
 
 import os, re, sys, time, json
 from datetime import datetime, timedelta
@@ -284,6 +292,19 @@ def main() -> int:
         env = {"schema": 1, "ok": ok, "command": "财务公告流"}
         env["data" if ok else "error"] = data if ok else {"code": code, "message": msg}
         print(json.dumps(env, default=str), flush=True)
+
+    # 🔴 2026-10-05 退役守卫：公告事件的事实源已唯一化到 `ducklake_ann.ann_master`
+    # （公告日更.py 拉全量），fin 三表改由 `公告事件派生.py` 从 ann_master 投影。
+    # 本脚本仍能跑，但它会**用自己的关键词口径覆盖 fin 三表** —— 与派生结果不一致，
+    # 且覆盖不如图层（实测 2026 前三季度预告：东财口径 50 家，本脚本只命中 4 家）。
+    # 故默认拒绝执行（rc=2），仅作口径回溯留档。
+    if "--force-legacy" not in sys.argv:
+        msg = ("bad_args: 本脚本已退役（2026-10-05）——公告事件请用 "
+               "落地\\公告日更.py（全量 → ducklake_ann）+ 落地\\公告事件派生.py（→ ducklake_fin 三表）；"
+               "确要按旧关键词口径覆盖 fin 三表，加 --force-legacy（会抹掉派生结果）")
+        log(msg)
+        emit(False, code="deprecated", msg=msg)
+        return 2
 
     con = duckdb.connect()
     con.execute("SET threads=4")

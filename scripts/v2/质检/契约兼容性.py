@@ -36,12 +36,17 @@ MD = ROOT / "scripts" / "md_tools" / "target" / "release" / "md_tools.exe"
 # ① 本文件 EXPECT_VERSION ② lakedb.CONTRACT_VERSION ③ .agents\docs\契约冻结清单.md
 # 三处一起改，git diff 会替审阅者把这次"故意的破坏"标出来。
 EXPECT_VERSION = "1.0"
-FROZEN_LAKE_KEYS = {"biz", "fin", "idx", "pools", "ind", "crypto", "bt"}   # 允许加，不许减
+# 允许加，不许减（2026-10-05 加 `ann`：公告域成为第 7 个在役库，消费方按这些列编程）
+FROZEN_LAKE_KEYS = {"biz", "fin", "idx", "pools", "ind", "crypto", "bt", "ann"}
 FROZEN_COLS = {
     ("biz", "minute_1_adj"): ["ts_code", "trade_time", "open", "high", "low", "close", "vol", "amount"],
     ("biz", "day_adj"): ["ts_code", "trade_date", "open", "high", "low", "close", "vol", "amount"],
     ("pools", "pool_members"): ["pool", "ts_code", "valid_from", "valid_to"],
     ("crypto", "kline"): ["symbol", "freq", "ts", "open", "high", "low", "close", "volume"],
+    # 公告域：只冻**消费方编程所依赖的列**（ann_date 取源分组日、pub_date 是上传时刻日 ——
+    # 两者可跨零点，2026-10-05 实测 245 条；下游按日聚合一律用 ann_date）。
+    ("ann", "ann_master"): ["ann_id", "ts_code", "sec_code", "sec_name", "ann_date", "ann_time",
+                            "pub_date", "ann_ts_ms", "title", "pdf_url", "src", "fetched_at"],
 }
 FROZEN_MARKERS = [
     ("apps/strategy_rs/src/input.rs", "reduce_only",

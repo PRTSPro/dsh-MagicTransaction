@@ -42,32 +42,38 @@ def _row(code: str, ann_date: str, title: str, suffix: str = "SZ") -> dict:
 
 # ---------------------------------------------------------------- C-1
 def case_C1_ann_disclosure_multi_keyword() -> list:
-    """C-1：ann_disclosure 由 4 个关键词共写，同一窗口的事件必须全都留下。
+    """C-1：ann_disclosure 由 4 类定期报告规则共写，同一窗口的事件必须全都留下。
 
-    修前症状：merge() 是「删整窗 + 只插本关键词」，逐关键词调用互相覆盖
-    （实测窗口 20260715~20260731：状态文件声明 503、库内实存 304），
-    且状态文件照常推进 ⇒ 丢失不可自愈。此处用 2 个关键词（半年报 2 行 + 年报 1 行）
-    mock 复现同一结构：旧实现只剩字典序最后的「年度报告」那 1 行。
+    修前症状：旧 `财务公告流.merge()` 是「删整窗 + 只插本关键词」，逐关键词调用互相覆盖
+    （实测窗口 20260715~20260731：状态文件声明 503、库内实存 304），且状态文件照常推进
+    ⇒ 丢失不可自愈。
+    2026-10-05 公告域改造后，写这一张表的是 `公告事件派生.py`（ann_master 的规则投影），
+    但**同一类缺陷仍然可能复发**（若有人把投影改回"逐规则各写一次"）⇒ 用例保留：
+    mock 投影结果（2 条半年报 + 1 条年报）后调 `write_all`，三行必须都在。
     """
     import duckdb
-    mod = _load("ggl_c1", LANDING / "财务公告流.py")
-    fake = {
-        "业绩预告": [], "业绩快报": [],
-        "第一季度报告": [], "第三季度报告": [],
-        "半年度报告": [_row("000001", "20260720", "2026年半年度报告"),
-                       _row("000002", "20260721", "2026年半年度报告")],
-        "年度报告": [_row("000003", "20260722", "2025年年度报告")],
-    }
+    import pandas as pd
+    mod = _load("ggl_c1", LANDING / "公告事件派生.py")
+
+    def _fake_project(con_ann, ws, we):
+        return {
+            "ann_forecast": None, "ann_express": None,
+            "ann_disclosure": pd.DataFrame([
+                {"ts_code": "000001.SZ", "ann_date": "20260720", "end_date": "20260630",
+                 "report_type": "半年报", "title": "2026年半年度报告", "pdf": "", "fetched_at": "x"},
+                {"ts_code": "000002.SZ", "ann_date": "20260721", "end_date": "20260630",
+                 "report_type": "半年报", "title": "2026年半年度报告", "pdf": "", "fetched_at": "x"},
+                {"ts_code": "000003.SZ", "ann_date": "20260722", "end_date": "20251231",
+                 "report_type": "年报", "title": "2025年年度报告", "pdf": "", "fetched_at": "x"},
+            ]),
+        }
+
     con = duckdb.connect()
     con.execute("SET threads=2")
     for t, ddl in mod.TABLE_DDL.items():
         con.execute(f"CREATE TABLE {t} {ddl}")
-    orig = mod.fetch_keyword
-    mod.fetch_keyword = lambda kw, ws, we: fake.get(kw, [])
-    try:
-        counts = mod.run_window(con, "20260715", "20260731")
-    finally:
-        mod.fetch_keyword = orig
+    counts = mod.write_all(con, _fake_project(None, "20260715", "20260731"),
+                           "20260715", "20260731")
     n_db = con.execute("SELECT COUNT(*) FROM ann_disclosure").fetchone()[0]
     types = sorted(r[0] for r in con.execute(
         "SELECT DISTINCT report_type FROM ann_disclosure").fetchall())
@@ -82,6 +88,528 @@ def case_C1_ann_disclosure_multi_keyword() -> list:
     ]
 
 
+def case_C1c_ann_pagination() -> list:
+    """C-1c：巨潮翻页必须按「本页是否满 30」继续，**不能信 `totalpages`**。
+
+    修前症状（2026-10-05 实测，每天静默丢尾部）：源 2026-07-20 声明 505 条、
+    `totalpages` 只给 16 ⇒ 按它停就收 480 条收工，而**第 17 页真有 25 条**。
+    影响面 10~100 条/日（0.5%~5%），且各页都是满 30、`ann_id` 连续无重叠，
+    看起来像"源口径差" —— 极易被当成源的毛病放过（我最初就误判并试图放宽容差）。
+    本用例把源的"少报页数"当场复现：实际 3 页（30/30/25）而 totalpages 只报 2。
+    """
+    mod = _load("ggl_c1c", LANDING / "公告日更.py")
+    sizes_map = {1: 30, 2: 30, 3: 25}          # 第 3 页是尾页（不满 30）
+    calls = []
+
+    def fake_page(day, page, retries=3, plate=""):
+        calls.append(page)
+        n = sizes_map.get(page, 0)
+        anns = [{
+            "announcementId": f"{day}{page:02d}{i:03d}", "secCode": "000001",
+            "secName": "平安银行", "announcementTitle": f"标题{page}-{i}",
+            "announcementTime": 1790771852000,
+            "adjunctUrl": f"finalpage/2026-07-20/{page}{i}.PDF", "adjunctSize": 100,
+            "columnId": "", "pageColumn": "", "announcementType": "",
+            "adjunctType": "PDF", "important": "", "shortTitle": "",
+        } for i in range(n)]
+        # 🔴 故意少报页数（复现 bug 场景）；总量 505 才是真的
+        return anns, 505, 2
+
+    orig = mod.fetch_page
+    mod.fetch_page = fake_page
+    try:
+        rows, src_total, n_pages, dropped, sizes, gaps, _sm = mod.fetch_day("20260720")
+    finally:
+        mod.fetch_page = orig
+    calls_first = list(calls)                      # 第二次运行会继续往 calls 里追加，先快照
+    # ② 页级容错（2026-10-05 加，起因 0821 第 315 页）：某页三次重试仍失败 ⇒
+    #    **记缺页、跳过继续**（旧行为是一页失败整天丢弃，315 页跑 13 分钟全白费）。
+    failing = {"2": True}
+
+    def fake_page_fail(day, page, retries=3, plate=""):
+        if page == 2:
+            raise RuntimeError(f"{day} 第 2 页拉取失败: Expecting value（模拟源侧非 JSON）")
+        return fake_page(day, page, retries, plate)
+
+    orig = mod.fetch_page
+    mod.fetch_page = fake_page_fail
+    try:
+        rows2, st2, np2, dr2, sizes2, gaps2, _sm2 = mod.fetch_day("20260720")
+    finally:
+        mod.fetch_page = orig
+    return [
+        ("C-1c 翻页不看 totalpages（满 30 就继续翻）",
+         len(rows) == 85 and sizes == [30, 30, 25] and max(calls_first) == 3,
+         f"rows={len(rows)} sizes={sizes} 最大页={max(calls_first)}（期望 85 / [30,30,25] / 3）"),
+        ("C-1c 当日总量取各页最大值（越界页 total=0 不冲掉真值）",
+         src_total == 505 and not gaps,
+         f"src_total={src_total} gaps={gaps}（期望 505 / 无缺页）"),
+        ("C-1c 单页失败只记缺页、不整天丢弃（页级容错）",
+         gaps2 == [2] and len(rows2) == 55 and sizes2 == [30, 0, 25],
+         f"gaps={gaps2} rows={len(rows2)} sizes={sizes2}（期望 [2] / 55 / [30,0,25]）"),
+    ]
+
+
+def case_C1d_projection_title_prefix() -> list:
+    """C-1d：投影必须补回「公司名：」前缀（**下游无形契约**）。
+
+    背景（2026-10-05 实测）：全量接口把公司名放在 `secName`、标题是裸标题，而旧关键词口径
+    用的是全文检索接口 —— 它把公司名拼进标题。实测 1,186/1,188（99.8%）满足
+    `旧标题 == sec_name || '：' || 裸标题`。若投影不补前缀，fin 三表**每一行 title 都会静默变样**
+    （"下游契约不变"就名不副实，而 schema 层面看不出来）。
+    用假连接直接喂 project()，不碰任何真库。
+    """
+    import pandas as pd
+    mod = _load("ggl_c1d", LANDING / "公告事件派生.py")
+
+    class _Res:
+        def __init__(self, df):
+            self.df = df
+
+        def fetchdf(self):
+            return self.df
+
+    class _FakeCon:
+        def execute(self, sql, params=None):
+            return _Res(pd.DataFrame([
+                {"ts_code": "300001.SZ", "ann_date": "20260805", "sec_name": "特锐德",
+                 "title": "2026年半年度业绩预告", "pdf": "finalpage/x.PDF", "fetched_at": "t"},
+                {"ts_code": "600001.SH", "ann_date": "20260805", "sec_name": "邯郸钢铁",
+                 "title": "关于回购股份进展的公告", "pdf": "finalpage/y.PDF", "fetched_at": "t"},
+            ]))
+
+    parts = mod.project(_FakeCon(), "20260805", "20260805")
+    fc = parts.get("ann_forecast")
+    got = [] if fc is None else fc["title"].tolist()
+    return [
+        ("C-1d 投影标题补回「公司名：」前缀",
+         got == ["特锐德：2026年半年度业绩预告"],
+         f"ann_forecast.title={got}（期望 ['特锐德：2026年半年度业绩预告']）"),
+        ("C-1d 噪音标题不进投影（回购进展被 NOISE 拦下）",
+         parts.get("ann_disclosure") is None and parts.get("ann_express") is None,
+         f"express={parts.get('ann_express')} disclosure={parts.get('ann_disclosure')}"),
+    ]
+
+
+def case_C1e_md_scope_rules() -> list:
+    """C-1e：md 正文范围规则（key）的边界 —— 真事件进、例行/衍生文书不进。
+
+    规则是用 **21 天 2.7 万条真实公告**标定的：初版把「回购…进展/前十名股东/法律意见书」
+    也当事件，实测占命中量的 18%（且都是没人会读的例行披露）⇒ 已并入噪音。
+    本用例把标定结果钉住，防以后有人"顺手放宽"把抓取预算再烧回去。
+    """
+    spec = importlib.util.spec_from_file_location("ggrule", LANDING.parent / "公告规则.py")
+    r = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(r)
+    cases = [
+        ("2026年半年度业绩预告", True),
+        ("欣天科技：2026年半年度报告", True),
+        ("关于回购公司股份方案的公告", True),
+        ("关于重大诉讼的进展公告", True),
+        ("关于回购股份进展的公告", False),
+        ("关于回购股份事项前十名股东持股信息的公告", False),
+        ("上海市通力律师事务所关于某公司员工持股计划之法律意见书", False),
+        ("2026年半年度报告摘要", False),
+        ("2026年半年度报告（英文版）", False),
+    ]
+    bad = [(t, r.md_wanted(t, "key"), want) for t, want in cases if r.md_wanted(t, "key") != want]
+    return [
+        ("C-1e md key 范围边界（真事件进 / 例行文书出）",
+         not bad,
+         f"不符项 {bad}" if bad else f"{len(cases)} 个边界样例全部符合"),
+        ("C-1e scope=all 不收窄、scope=none 全关",
+         r.md_wanted("关于回购股份进展的公告", "all")
+         and not r.md_wanted("2026年半年度业绩预告", "none"),
+         "all 应 True；none 应 False"),
+    ]
+
+
+def case_C1f_empty_pdf_marker() -> list:
+    """C-1f：PDF **无文本层**（扫描件）时，md 必须写明"需 OCR"，且不得记 ok。
+
+    2026-10-05 实测发现的静默洞：巨潮有整本扫描件公告（实测 66 MB / 129 页半年报，
+    pypdf 逐页返回 0 字符且**不抛错**）。旧实现照记 `status='ok'` ⇒ md 只有 front-matter、
+    正文空白，而 A4 只看"文件存在且非空" ⇒ **一路绿灯**。
+    现单列 `empty` 状态 + 正文位写明原因，本用例把它钉住。
+    """
+    import os
+    from pathlib import Path as _P
+    mod = _load("ggl_c1f", LANDING / "公告日更.py")
+    row = {"ann_id": "9999999998", "ts_code": "000001.SZ", "sec_name": "测试公司",
+           "ann_time": "09:30:00", "title": "某半年报（扫描件）", "pdf_url": "finalpage/x.PDF"}
+    p, n, sha = mod.write_md_file("20260101", row, "", "pdftext", empty=True)
+    txt = _P(p).read_text(encoding="utf-8")
+    ok_marker = ("OCR" in txt) and ("扫描件" in txt)
+    os.remove(p)
+    d = _P(p).parent
+    if d.exists() and not any(d.iterdir()):
+        d.rmdir()                                        # 不留空目录
+    return [
+        ("C-1f 扫描件 md 正文位写明「需 OCR」", ok_marker,
+         f"marker_ok={ok_marker}（文件 {n} 字节）"),
+        ("C-1f 空正文阈值常量存在且 > 0（供 A4/OCR 捞取）",
+         getattr(mod, "MIN_BODY_CHARS", 0) > 0,
+         f"MIN_BODY_CHARS={getattr(mod, 'MIN_BODY_CHARS', None)}"),
+    ]
+
+
+def case_C1g_watchdog_total_deadline() -> list:
+    """C-1g：看门狗必须在**硬总时限**内拿回控制权 —— 三种服务端形态逐一验。
+
+    2026-10-05 实测的失效链（回填挂在巨潮第 107 页，第一次 21 分钟、修完仍挂 11 分钟）：
+      ① 只靠 `Session.close()` —— **无效**：它只关连接池里的空闲连接，
+         正在 `recv` 的那条不在池里、关不掉；
+      ② 改用 `iter_content` 分块判时限 —— **无效**：底层带缓冲 `read(amt)` 会阻塞到攒满或 EOF；
+      ③ 改用 `raw.read1` 分块判时限 —— 对"零字节黑洞"无效（没数据就没有下一次迭代），
+         且源真实连接是 **chunked+gzip**（本地零字节实验能超时、真实源挂 11 分钟读数全冻结）。
+    ⇒ 终形态 = 工作线程执行 + 主线程 `join(时限)`。本用例验 **A 非 chunked 慢吐** 与
+      **B chunked+gzip 慢吐**（最贴近真实源）两种形态。
+    ⚠️ 服务必须 **Threading**（单线程时第二个连接根本不被受理，测不出真行为）。
+    """
+    import threading
+    import time as _t
+    import zlib
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    mod = _load("ggl_c1g", LANDING / "公告日更.py")
+    hard = 5
+
+    class _Plain(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):                                        # noqa: N802
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "1000000")
+            self.end_headers()
+            try:
+                for _ in range(300):
+                    self.wfile.write(b"x")
+                    self.wfile.flush()
+                    _t.sleep(3)
+            except Exception:                                    # noqa: BLE001
+                pass
+
+        def log_message(self, *a):
+            pass
+
+    class _ChunkedGzip(_Plain):
+        def do_GET(self):                                        # noqa: N802
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json;charset=UTF-8")
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            co = zlib.compressobj(6, zlib.DEFLATED, 16 + zlib.MAX_WBITS)
+            try:
+                for _ in range(300):
+                    data = co.compress(b'{"announcements":[]}' * 20)
+                    if data:
+                        self.wfile.write(b"%x\r\n" % len(data) + data + b"\r\n")
+                        self.wfile.flush()
+                    _t.sleep(3)
+            except Exception:                                    # noqa: BLE001
+                pass
+
+    out = []
+    for label, handler in (("非 chunked 慢吐", _Plain), ("chunked+gzip 慢吐", _ChunkedGzip)):
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{srv.server_address[1]}/trickle"
+        old_to, old_sid = mod.REQ_HARD_TIMEOUT, id(mod.S)
+        mod.REQ_HARD_TIMEOUT = hard
+        raised, dt = "", 0.0
+        t0 = _t.time()
+        try:
+            mod.request_with_watchdog("GET", url)
+            dt = _t.time() - t0
+        except TimeoutError as e:
+            dt = _t.time() - t0
+            raised = f"TimeoutError: {str(e)[:40]}"
+        except Exception as e:                                   # noqa: BLE001
+            dt = _t.time() - t0
+            raised = f"{type(e).__name__}: {str(e)[:40]}"
+        finally:
+            mod.REQ_HARD_TIMEOUT = old_to
+            try:
+                srv.shutdown()
+            except Exception:                                    # noqa: BLE001
+                pass
+        out.append((f"C-1g {label} 须在 {hard}s 硬时限内放弃",
+                    raised.startswith("TimeoutError") and dt < hard + 5,
+                    f"{dt:.1f}s 抛出 {raised or '未超时(挂住了!)'}"))
+        out.append((f"C-1g {label} 超时后会话被重建",
+                    id(mod.S) != old_sid, "reset_session 已换新 Session 对象"))
+    return out
+
+
+def case_C1h_cli_value_flags() -> list:
+    """C-1h：**带值开关必须登记在 `value_flags`**，否则它的值会被当"多余位置参数"拒掉。
+
+    2026-10-05 实测（代价很大）：`--间隔 3.5` 漏登记 ⇒ `bad_args: 多余的位置参数 '3.5'` rc=2，
+    而它写在**无人值守的恢复链**里 ⇒ **整条回填没跑，链却继续往下走**（派生被覆盖门拒、md 照跑），
+    现场看起来"链路在动"，实际关键步骤空转。⇒ 用真实子进程跑一次「带值开关 + 故意错的枚举值」，
+    断言报的是**枚举值错误**（说明 `--间隔` 的值被正常吃掉）而不是"位置参数"。
+    """
+    import subprocess
+    py = r"E:\A-data\.venv\Scripts\python.exe"
+    script = str(LANDING / "公告日更.py")
+    p = subprocess.run([py, script, "--间隔", "3.5", "--md-scope", "bogus", "--json"],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace",
+                       timeout=120)
+    blob = (p.stdout or "") + (p.stderr or "")
+    is_pos = "位置参数" in blob
+    is_scope = "md-scope" in blob
+    return [
+        ("C-1h 带值开关 --间隔 的值不被当位置参数",
+         not is_pos,
+         f"rc={p.returncode} 报错={'位置参数(漏登记!)' if is_pos else blob.strip().splitlines()[-1][:70]}"),
+        ("C-1h 参数解析确实走到了枚举校验（说明前置守卫通过）",
+         is_scope and p.returncode == 2,
+         f"rc={p.returncode} 含 md-scope={'是' if is_scope else '否'}"),
+    ]
+
+
+def case_C1i_pagination_depth_guard() -> list:
+    """C-1i：**越界页整页重复必须停** + **页数上限不随 page 增长**（两条都是真 bug 的判据）。
+
+    2026-10-05 实测（代价最大的一次误判，害我白等 39 分钟并错杀进程）：
+      ① 源对**越界页重复返回最后一页的 30 条** ⇒ 只按"本页满 30 就继续"永不终止
+         （实测 0821 声明 106 页，却一直翻到 900+ 页、白烧 39 分钟，还极可能是 504 的诱因）；
+      ② 旧 `limit = max(..., page + 1) + 1` —— **上限随页数一起涨，永远触发不了**。
+    另：接口**单查询最多 100 页/3000 条**（第 101 页起整页重复）⇒ 大日子必须按 `plate` 分流，
+    本用例同时钉住"分流阈值"的存在（PLATE_SPLIT_MIN）。
+    """
+    mod = _load("ggl_c1i", LANDING / "公告日更.py")
+
+    def mk(day, page, n, dup_of=None):
+        items = []
+        for i in range(n):
+            pid = f"{day}{(dup_of or page):03d}{i:03d}"
+            items.append({"announcementId": pid, "secCode": "000001", "secName": "测试",
+                          "announcementTitle": f"标题{pid}", "announcementTime": 1790771852000,
+                          "adjunctUrl": "finalpage/x.PDF", "adjunctSize": 1, "columnId": "",
+                          "pageColumn": "", "announcementType": "", "adjunctType": "PDF",
+                          "important": "", "shortTitle": ""})
+        return items
+
+    # ① 越界页整页重复：声明 60 条（2 页），第 3 页起重复第 1 页
+    calls1 = []
+
+    def fake_dup(day, page, retries=3, plate=""):
+        calls1.append(page)
+        if page <= 2:
+            return mk(day, page, 30), 60, 2
+        return mk(day, 1, 30, dup_of=1), 0, 0
+
+    orig = mod.fetch_page
+    mod.fetch_page = fake_dup
+    try:
+        rows1, st1, _n1, _d1, sizes1, gaps1, _s1 = mod.fetch_day("20260720")
+    finally:
+        mod.fetch_page = orig
+
+    # ② 上限由首页推出：声明 60 条（2 页）但每页都返回**新**数据 ⇒ 应在 max_pages=4 处停下
+    calls2 = []
+
+    def fake_never_dup(day, page, retries=3, plate=""):
+        calls2.append(page)
+        return mk(day, page, 30), 60, 2
+
+    mod.fetch_page = fake_never_dup
+    try:
+        rows2, _st2, _n2, _d2, _sz2, _g2, _s2 = mod.fetch_day("20260720")
+    finally:
+        mod.fetch_page = orig
+
+    return [
+        ("C-1i 越界页整页重复 ⇒ 立即停（不再白翻到 4000 页）",
+         len(rows1) == 60 and sizes1 == [30, 30, 30] and max(calls1) == 3,
+         f"rows={len(rows1)} sizes={sizes1} 最大页={max(calls1)}（期望 60 / [30,30,30] / 3）"),
+        ("C-1i 页数上限由首页声明推出、不随 page 增长",
+         max(calls2) == 4,
+         f"最大页={max(calls2)}（期望 4 = ceil(60/30)+2；旧实现永不触发）"),
+        ("C-1i 分流阈值存在（接口单查询上限 3000 条/100 页）",
+         getattr(mod, "PLATE_SPLIT_MIN", 0) > 0,
+         f"PLATE_SPLIT_MIN={getattr(mod, 'PLATE_SPLIT_MIN', None)}"),
+    ]
+
+
+def case_C1j_keep_extra_cols() -> list:
+    """C-1j：投影重写窗口时，**非契约列不得被刷成 NULL**（`ann_forecast` 有 5 个）。
+
+    2026-10-06 实测的真数据丢失（差点没发现，靠用户追问才查）：
+      · `ann_forecast` 在 lake 里是 **13 列**，比脚本契约多 5 列
+        （`net_profit_min/max`、`p_change_min/max`、`parsed_at`，早期 PDF 数值解析实验产物）；
+      · 投影**必须**用显式列 INSERT（位置式会 `Binder Error: … 13 columns but 8 values`），
+        于是这 5 列在窗口内被刷成 NULL；
+      · 时间旅行取证：v519（10-02）`net_profit_min` 非空 **539**、`parsed_at` **606**，
+        v520（10-03）起**全空** ⇒ 丢失早于公告库迁移，但本脚本每次重写都会再刷一遍。
+      · 已修（merge 重写前后搬运），并按 v519 回填（521/579 行）。
+    本用例用**内存库**造一张 13 列表，跑一次 merge，断言非契约列原样保留。
+    """
+    import duckdb
+    import pandas as pd
+
+    mod = _load("ggl_c1j", LANDING / "公告事件派生.py")
+    con = duckdb.connect()
+    con.execute("""CREATE TABLE ann_forecast (
+        ts_code VARCHAR, ann_date VARCHAR, end_date VARCHAR, ftype VARCHAR,
+        is_correction BOOLEAN, title VARCHAR, pdf VARCHAR, fetched_at VARCHAR,
+        net_profit_min DOUBLE, net_profit_max DOUBLE, p_change_min DOUBLE,
+        p_change_max DOUBLE, parsed_at VARCHAR)""")
+    con.execute("""INSERT INTO ann_forecast VALUES
+        ('000001.SZ','20260720','20260630','预增',false,'甲：业绩预告','a.pdf','2026-07-20',
+         1.5, 2.5, 3.5, 4.5, '2026-07-20')""")
+    cols = mod.TABLE_COLS["ann_forecast"]
+    df = pd.DataFrame([{**{c: None for c in cols},
+                        "ts_code": "000001.SZ", "ann_date": "20260720", "end_date": "20260630",
+                        "ftype": "预增", "is_correction": False,
+                        "title": "甲：业绩预告", "pdf": "a.pdf", "fetched_at": "2026-10-06"}])
+    ok_write = True
+    err = ""
+    try:
+        mod.merge(con, "ann_forecast", df, "20260720", "20260720")
+    except Exception as e:                                              # noqa: BLE001
+        ok_write, err = False, f"{type(e).__name__}: {str(e)[:90]}"
+    row = con.execute(
+        "SELECT net_profit_min, parsed_at, title FROM ann_forecast").fetchone() \
+        if ok_write else (None, None, None)
+    con.close()
+    return [
+        ("C-1j 重写窗口后非契约列被搬运（不被刷成 NULL）",
+         ok_write and row[0] == 1.5 and row[1] == "2026-07-20",
+         f"写入{'成功' if ok_write else '失败 ' + err}；"
+         f"net_profit_min={row[0]}、parsed_at={row[1]}（期望 1.5 / 2026-07-20）"),
+        ("C-1j 契约列同时被刷新（不是整体跳过写入）",
+         row[2] == "甲：业绩预告",
+         f"title={row[2]!r}（期望 '甲：业绩预告'）"),
+    ]
+
+
+def case_C1k_pdf_gone_vs_failed() -> list:
+    """C-1k：源侧 404（`PdfGone`）必须与"暂时性失败"分开，否则**永远重试 + 判据骗人**。
+
+    2026-10-06 实测：3 条 md 长期 `failed`，逐条下载才发现全是 **HTTP 404**
+    （资产评估报告被更正版替换/撤回）⇒ 旧判据让每轮 md 候选都把它们捞回来重试（必然失败），
+    而 A4 一直报"有失败项，重跑 --md 会重试"。现单列 `gone`：不重试、A4 分开计数。
+    """
+    mod = _load("ggl_c1k", LANDING / "公告日更.py")
+
+    class _FakeResp:
+        def __init__(self, code, body=b"%PDF-1.4 x"):
+            self.status_code = code
+            self.content = body
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+    orig = mod.request_with_watchdog
+    got = {}
+    for code in (404, 410, 500, 200):
+        mod.request_with_watchdog = lambda *a, _c=code, **k: _FakeResp(_c)
+        try:
+            mod.fetch_pdf("finalpage/x.PDF")
+            got[code] = "ok"
+        except mod.PdfGone:
+            got[code] = "gone"
+        except Exception as e:                                          # noqa: BLE001
+            got[code] = f"{type(e).__name__}"
+    mod.request_with_watchdog = orig
+    return [
+        ("C-1k 404/410 判 `gone`（源侧不存在，不重试）",
+         got[404] == "gone" and got[410] == "gone",
+         f"404→{got[404]}、410→{got[410]}（期望均为 gone）"),
+        ("C-1k 5xx 仍判失败（可重试，不与 gone 混）",
+         got[500] != "gone",
+         f"500→{got[500]}（期望非 gone）"),
+        ("C-1k 正常 PDF 不受影响",
+         got[200] == "ok",
+         f"200→{got[200]}（期望 ok）"),
+    ]
+
+
+def case_C1l_coverage_gate_semantics() -> list:
+    """C-1l：覆盖门必须区分「合法空天」与「失败天」。
+
+    2026-10-06 用户复查提出：原判据"不在 ann_master 且不在 import_log"⇒ **`fail` 日**
+    （跑了但一条没拿到）被当成"已覆盖" ⇒ 派生对该日 DELETE+INSERT ⇒
+    **fin 里 legacy 口径留下的行被静默抹掉**，而 A5 只看"fin 少了行"⇒ PASS。
+    改判据后又发现反向风险：**假期**（`ok` + `src_total=0`、无行）会被误判成缺口 ⇒ 整天被拒。
+    ⇒ 现语义：有行 **或**（账本 ok 且源声明 0 条）= 已覆盖；`fail`/无账本 = 缺口。
+    """
+    import duckdb
+
+    mod = _load("ggl_c1l", LANDING / "公告事件派生.py")
+    con = duckdb.connect()
+    con.execute("CREATE SCHEMA ann")
+    con.execute("CREATE TABLE ann.ann_master (ann_date VARCHAR, title VARCHAR)")
+    con.execute("CREATE TABLE ann.ann_import_log (ann_date VARCHAR, status VARCHAR, "
+                "src_total BIGINT)")
+    con.execute("""INSERT INTO ann.ann_master VALUES ('20260720', '甲：业绩预告')""")
+    con.execute("""INSERT INTO ann.ann_import_log VALUES
+        ('20260719', 'ok', 0),          -- 假期：源声明 0 条 ⇒ 合法空天
+        ('20260720', 'ok', 3),          -- 正常日
+        ('20260721', 'fail', NULL)      -- 失败日：跑了没拿到 ⇒ 必须算缺口
+    """)
+    gaps = mod.coverage_gap(con, "20260719", "20260721")
+    gaps_missing = mod.coverage_gap(con, "20260721", "20260722")
+    con.close()
+    return [
+        ("C-1l 假期（ok + src_total=0）算已覆盖，不算缺口",
+         "20260719" not in gaps,
+         f"gaps={gaps}（不应含假期 20260719）"),
+        ("C-1l `fail` 日必须算缺口（否则会静默抹掉 fin 历史）",
+         gaps == ["20260721"] and "20260721" in gaps_missing,
+         f"gaps={gaps}、20260721~22={gaps_missing}（0721 必须在两处都是缺口；"
+         f"0722 无行无账本，同为缺口属正确）"),
+    ]
+
+
+def case_C1m_engine_selection() -> list:
+    """C-1m：抽取引擎的**契约**——返回 (正文, 引擎名)、归一 CRLF、pdfium 挂了要回落 pypdf。
+
+    2026-10-06 实测选型（在我们自己的半年报上，见 `工作区\\公告库建设_20261005\\_公正对比_去空白内容量.py`）：
+    按**去空白内容量**比，pypdfium2 与 pypdf 在 6/8 份上**逐字节相等**，在"中国交建"那份
+    **多抽 23%**（487 个汉字 pypdf 没抽到、反向 0），而速度快 15 倍、许可是 Apache/BSD
+    （PyMuPDF 更快但抽得更少且 AGPL ⇒ 已卸载）。
+    ⚠️ 它输出 **CRLF** ⇒ 必须归一，否则 markdown 行尾混用、正文里带 `\\r`。
+    """
+    mod = _load("ggl_c1m", LANDING / "公告日更.py")
+    orig_pdfium, orig_pypdf = mod._pages_pdfium, mod._pages_pypdf
+
+    def boom(_b):
+        raise RuntimeError("模拟 pdfium 不可用")
+
+    out = {}
+    try:
+        mod._pages_pdfium = lambda _b: ["甲\r\n乙", "丙"]
+        mod._pages_pypdf = lambda _b: ["不应被调用"]
+        text, engine = mod.pdf_to_markdown(b"x")
+        out["primary"] = (text, engine)
+        mod._pages_pdfium = boom
+        mod._pages_pypdf = lambda _b: ["丁\r\n戊"]
+        text2, engine2 = mod.pdf_to_markdown(b"x")
+        out["fallback"] = (text2, engine2)
+    finally:
+        mod._pages_pdfium, mod._pages_pypdf = orig_pdfium, orig_pypdf
+
+    t1, e1 = out["primary"]
+    t2, e2 = out["fallback"]
+    return [
+        ("C-1m 首选引擎是 pdfium，且返回 (正文, 引擎名)",
+         e1 == "pdfium" and "甲\n乙" in t1 and "丙" in t1,
+         f"engine={e1!r} 正文={t1[:24]!r}（期望 pdfium / 含 '甲\\n乙'）"),
+        ("C-1m CRLF 被归一（正文里不得出现 \\r）",
+         "\r" not in t1 and "\r" not in t2,
+         f"\\r 出现次数：首选 {t1.count(chr(13))}、回落 {t2.count(chr(13))}（期望 0）"),
+        ("C-1m pdfium 异常时回落 pypdf 并**留痕**",
+         e2 == "pypdf(回落)" and "丁\n戊" in t2,
+         f"engine={e2!r} 正文={t2[:20]!r}（期望 'pypdf(回落)'）"),
+    ]
+
+
 def case_C1_merge_readback_guard() -> list:
     """C-1b：判据自证 —— 写后读回不符时必须抛错（fail-closed），不许静默 rc=0。
 
@@ -89,7 +617,7 @@ def case_C1_merge_readback_guard() -> list:
     若 merge() 里没有读回核对，这里就不会抛错 —— 判据本身即被证伪。
     """
     import pandas as pd
-    mod = _load("ggl_c1b", LANDING / "财务公告流.py")
+    mod = _load("ggl_c1b", LANDING / "公告事件派生.py")
 
     class _Res:
         def __init__(self, v):
@@ -97,6 +625,11 @@ def case_C1_merge_readback_guard() -> list:
 
         def fetchone(self):
             return (self.v,)
+
+        def fetchall(self):
+            # `merge()` 会先问一次表里有哪些列（`_extra_cols` → duckdb_columns()）。
+            # 这里回**契约 8 列**：本用例只测"读回核对"，不测非契约列搬运（后者见 C-1j）。
+            return [(c,) for c in mod.TABLE_COLS["ann_forecast"]]
 
     class _SilentCon:
         """只实现 merge 需要的接口；SELECT COUNT(*) 恒 0（假装一行都没写上）"""
@@ -707,6 +1240,17 @@ def case_FP02_changed_not_washed() -> list:
 CASES = {
     "C-1 财务公告流四关键词共写": case_C1_ann_disclosure_multi_keyword,
     "C-1b 写后读回核对判据自证": case_C1_merge_readback_guard,
+    "C-1c 公告翻页不看 totalpages（修前每日丢尾部）": case_C1c_ann_pagination,
+    "C-1d 投影补「公司名：」前缀（下游无形契约）": case_C1d_projection_title_prefix,
+    "C-1e md key 范围边界（真实数据标定）": case_C1e_md_scope_rules,
+    "C-1f 扫描件正文标注需 OCR（空抽取不得记 ok）": case_C1f_empty_pdf_marker,
+    "C-1g 看门狗按总时限放弃（滴流挂死不得无限阻塞）": case_C1g_watchdog_total_deadline,
+    "C-1h 带值开关登记完整（--间隔 曾整链空跑）": case_C1h_cli_value_flags,
+    "C-1i 越界页重复即停 + 页数上限不随页增长": case_C1i_pagination_depth_guard,
+    "C-1j 投影重写不吃掉非契约列（ann_forecast 13 列）": case_C1j_keep_extra_cols,
+    "C-1k 源侧 404 判 gone（与可重试失败分开）": case_C1k_pdf_gone_vs_failed,
+    "C-1l 覆盖门语义（假期=已覆盖 / fail=缺口）": case_C1l_coverage_gate_semantics,
+    "C-1m 抽取引擎契约（pdfium 首选 / CRLF 归一 / 回落留痕）": case_C1m_engine_selection,
     "QC-02 T2 归档月覆盖口径": case_QC02_archive_month_tail,
     "F-GW-03 财务 --期 强制重导": case_FGW03_force_period,
     "F-IDX-04 指数 --json 活开关": case_FIDX04_json_alive,
