@@ -1510,34 +1510,45 @@ fn check_baseline(a: &AdviseArgs, m: &MarketCtx, fresh: (bool, String)) -> Vec<R
             // （现价 11.57）也能通过 —— 参数填反方向不会被抓。现在按方向判位置：
             // 做多必须止损**低于**现价、做空必须**高于**现价，拿不到现价一律 fail-closed。
             // 这是本工具的第一道闸门，宁可误拒也不许放过反方向的止损。
+            // 🔴 watch **不适用**本条款（2026-10-06 批量模式端到端实测发现）：
+            // 本条款的名字就是「无止损不许**下单**」，而 watch 的定义是「不打算下单」——
+            // 对不打算下的单要求止损位是类别错误，实测会把 watch 信号判成「触及底线集」而 rc=1。
+            // ⚠️ 这不是给 watch 开后门：watch 的 verdict 本来就是 insufficient（不给方向性建议），
+            // 拿不到任何放行；且 kb review 的命中率统计早已把 watch 单列排除。
             passed: match (a.stop, a.dir.as_str(), m.raw_close > 0.0) {
                 (Some(s), "long", true) => s < m.raw_close,
                 (Some(s), "short", true) => s > m.raw_close,
                 (Some(_), _, false) => false,
                 (Some(_), _, _) => true,
+                (_, "watch", _) => true,
                 (None, _, _) => false,
             },
-            detail: match a.stop {
-                Some(s) if m.raw_close > 0.0 => {
-                    let pct = (s / m.raw_close - 1.0) * 100.0;
-                    let side_ok = match a.dir.as_str() {
-                        "long" => s < m.raw_close,
-                        "short" => s > m.raw_close,
-                        _ => true,
-                    };
-                    if side_ok {
-                        format!("止损 {s:.2}（距现价 {pct:+.2}%）")
-                    } else {
-                        format!(
-                            "止损 {s:.2} 在现价 {:.2} 的{}侧 —— 与 --dir {} 相反，判不通过",
-                            m.raw_close,
-                            if s > m.raw_close { "上" } else { "下" },
-                            a.dir
-                        )
+            detail: if a.dir == "watch" {
+                // 不能只写「通过」—— 那会被读成「止损合格」。必须写明是本条款不适用。
+                "watch（不打算下单）⇒ 止损条款不适用，**不是**「止损合格」".to_string()
+            } else {
+                match a.stop {
+                    Some(s) if m.raw_close > 0.0 => {
+                        let pct = (s / m.raw_close - 1.0) * 100.0;
+                        let side_ok = match a.dir.as_str() {
+                            "long" => s < m.raw_close,
+                            "short" => s > m.raw_close,
+                            _ => true,
+                        };
+                        if side_ok {
+                            format!("止损 {s:.2}（距现价 {pct:+.2}%）")
+                        } else {
+                            format!(
+                                "止损 {s:.2} 在现价 {:.2} 的{}侧 —— 与 --dir {} 相反，判不通过",
+                                m.raw_close,
+                                if s > m.raw_close { "上" } else { "下" },
+                                a.dir
+                            )
+                        }
                     }
+                    Some(s) => format!("止损 {s:.2}（现价未知，无法判方向）"),
+                    None => "未提供 --stop".to_string(),
                 }
-                Some(s) => format!("止损 {s:.2}（现价未知，无法判方向）"),
-                None => "未提供 --stop".into(),
             },
         },
         // 🔴 2026-10-06 实测修正（第二处）：旧判据只问有没有基准交易日，
@@ -1920,7 +1931,210 @@ fn cmd_stats(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// 单条建议的结果（供批量模式汇总）。
+struct AdviseOutcome {
+    payload: Value,
+    verdict: String,
+    /// 台账落盘路径（未落盘 = None）。
+    log_path: Option<String>,
+}
+
+/// 批量模式：读 `signals.json`（契约 A）逐条裁决，最后出一张汇总表。
+///
+/// 为什么要有它：一天可能有多条信号，逐条手敲 `kb advise` 既慢又容易漏；
+/// 而**每条的完整建议仍逐条落台账**（留痕是归因的前提），批量只额外给一张总表。
+///
+/// 退出码：**任一信号被拒 ⇒ rc=1**（脚本可按 rc 判「今天有票不许做」）；
+/// 全部通过 ⇒ rc=0；参数/格式错 ⇒ rc=2（bad_args）。
+fn cmd_advise_batch(
+    file: &str,
+    vault: &str,
+    as_json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let text = std::fs::read_to_string(file)
+        .map_err(|e| format!("bad_args: 读不到信号文件 {file}：{e}"))?;
+    let doc: Value =
+        serde_json::from_str(&text).map_err(|e| format!("bad_args: 信号文件不是合法 JSON：{e}"))?;
+    // schema 必须**显式**写 1 —— 不认「没写就当 1」，否则契约漂移无从发现。
+    let schema = doc.get("schema").and_then(Value::as_i64);
+    if schema != Some(1) {
+        return Err(format!("bad_args: 信号文件 schema 必须是 1，实际 {schema:?}").into());
+    }
+    let strategy = doc
+        .get("strategy")
+        .and_then(Value::as_str)
+        .unwrap_or("(未署名)");
+    let arr = doc
+        .get("signals")
+        .and_then(Value::as_array)
+        .ok_or("bad_args: 信号文件缺 signals 数组")?;
+    if arr.is_empty() {
+        return Err(
+            "bad_args: signals 为空 —— 没有信号就没有建议（空文件不当作「全部通过」）".into(),
+        );
+    }
+    let mut rows: Vec<Value> = Vec::new();
+    let (mut n_reject, mut n_pass) = (0usize, 0usize);
+    for (idx, sig) in arr.iter().enumerate() {
+        let code = sig
+            .get("ts_code")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("bad_args: signals[{idx}] 缺 ts_code"))?;
+        let dir = sig
+            .get("dir")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("bad_args: signals[{idx}] 缺 dir"))?;
+        if !matches!(dir, "long" | "short" | "watch") {
+            return Err(format!(
+                "bad_args: signals[{idx}].dir 只能是 long/short/watch，实际 {dir:?}"
+            )
+            .into());
+        }
+        let reason = sig.get("reason").and_then(Value::as_str).unwrap_or("");
+        // 组装成单条模式的参数再跑同一条管线 —— **不复制业务逻辑**（口径只有一处）。
+        // 内层一律带 --json：sink 会静音人读渲染，而 stdout 的 println 由 cmd_advise 独占。
+        let mut a: Vec<String> = vec![
+            "--vault".into(),
+            vault.into(),
+            "--code".into(),
+            code.into(),
+            "--dir".into(),
+            dir.into(),
+            "--reason".into(),
+            reason.into(),
+            "--json".into(),
+        ];
+        if let Some(p) = sig.get("price").and_then(Value::as_f64) {
+            a.push("--price".into());
+            a.push(p.to_string());
+        }
+        if let Some(s) = sig.get("stop").and_then(Value::as_f64) {
+            a.push("--stop".into());
+            a.push(s.to_string());
+        }
+        if let Some(d) = doc.get("as_of").and_then(Value::as_str)
+            && !d.is_empty()
+        {
+            // as_of 形如 2026-10-06 → --asof 要 YYYYMMDD。
+            a.push("--asof".into());
+            a.push(d.replace('-', ""));
+        }
+        let o = advise_once(&a)?;
+        if o.verdict == "reject" {
+            n_reject += 1;
+        } else {
+            n_pass += 1;
+        }
+        // 未通过的底线集逐条带出来 —— 只说「没过」等于让人自己猜该补什么。
+        let failed: Vec<String> = o.payload["rules"]
+            .as_array()
+            .map(|rs| {
+                rs.iter()
+                    .filter(|r| r["passed"] == json!(false))
+                    .map(|r| {
+                        format!(
+                            "{} {}",
+                            r["id"].as_str().unwrap_or("?"),
+                            r["detail"].as_str().unwrap_or("")
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        rows.push(json!({
+            "idx": idx,
+            "ts_code": code,
+            "dir": dir,
+            "verdict": o.verdict,
+            "as_of": o.payload["as_of"],
+            "failed_rules": failed,
+            "log_path": o.log_path,
+        }));
+    }
+    if as_json {
+        let payload = json!({
+            "ok": true,
+            "strategy": strategy,
+            "file": file.replace('\\', "/"),
+            "n_signals": rows.len(),
+            "n_pass": n_pass,
+            "n_reject": n_reject,
+            "rows": rows,
+        });
+        println!("{}", emit::ok("kb advise --batch", &payload));
+    } else {
+        out(&format!("批量裁决 {file}"));
+        out(&format!(
+            "  策略 {strategy}｜信号 {} 条｜放行 {}｜**被拒 {}**",
+            rows.len(),
+            n_pass,
+            n_reject
+        ));
+        out("");
+        out(&format!(
+            "  {} {} {} {} {}",
+            pad_r("代码", 12),
+            pad_r("方向", 7),
+            pad_r("结论", 12),
+            pad_r("基准日", 12),
+            "未通过的底线集"
+        ));
+        for r in &rows {
+            let fails = match r["failed_rules"].as_array() {
+                Some(x) if !x.is_empty() => x
+                    .iter()
+                    .map(|v| v.as_str().unwrap_or(""))
+                    .collect::<Vec<_>>()
+                    .join("；"),
+                _ => "—".to_string(),
+            };
+            out(&format!(
+                "  {} {} {} {} {}",
+                pad_r(r["ts_code"].as_str().unwrap_or(""), 12),
+                pad_r(r["dir"].as_str().unwrap_or(""), 7),
+                pad_r(verdict_short(r["verdict"].as_str().unwrap_or("")), 12),
+                pad_r(r["as_of"].as_str().unwrap_or(""), 12),
+                fails
+            ));
+        }
+        out("");
+        out("  每条的完整建议**已逐条落台账**（含检索证据与反向论证）—— 复查走 `kb review`。");
+        out(
+            "  回填决定：`kb decide --date <建议日> --code <代码> --seq <序号> (--did|--not)`（序号见台账文件名尾号）。",
+        );
+        if n_reject > 0 {
+            out(&format!(
+                "  ⚠️ 有 {n_reject} 条**触及底线集** ⇒ 本命令 rc=1（不是出错，是**不许做**）。"
+            ));
+        }
+    }
+    if n_reject > 0 {
+        std::process::exit(1);
+    }
+    Ok(())
+}
 fn cmd_advise(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    // 批量模式：`kb advise --batch signals.json`（契约 A）。
+    // ⚠️ 必须在单条解析之前分流 —— 批量没有 --code/--dir，走单条解析会直接 bad_args。
+    if let Some(i) = args.iter().position(|x| x == "--batch")
+        && let Some(f) = args.get(i + 1)
+    {
+        let vault = resolve_vault(args);
+        let as_json = args.iter().any(|x| x == "--json");
+        return cmd_advise_batch(f, &vault, as_json);
+    }
+    let as_json = args.iter().any(|x| x == "--json");
+    let o = advise_once(args)?;
+    if as_json {
+        println!("{}", emit::ok("kb advise", &o.payload));
+    }
+    if o.verdict == "reject" {
+        // rc=1 不是「命令出错」，是「不许做」—— 与契约 §3 一致。
+        std::process::exit(1);
+    }
+    Ok(())
+}
+fn advise_once(args: &[String]) -> Result<AdviseOutcome, Box<dyn std::error::Error>> {
     let mut a = AdviseArgs {
         vault: resolve_vault(args),
         json: args.iter().any(|x| x == "--json"),
@@ -2264,16 +2478,24 @@ fn cmd_advise(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     } else if let Err(e) = &reserved {
         out(&format!("WARN: 建议落盘失败（不影响本条建议）：{e}"));
     }
-    if a.json {
-        // ledger 状态可能已被落盘结果改写 → 用最终状态重新序列化 stdout
-        let mut final_payload = payload;
-        final_payload["ledger"] = ledger_out;
-        println!("{}", emit::ok("kb advise", &final_payload));
-    }
-    if verdict == "reject" {
-        std::process::exit(1);
-    }
-    Ok(())
+    let mut final_payload = payload;
+    final_payload["ledger"] = ledger_out;
+    // ⚠️ 这里**不打 stdout、不 process::exit** —— 两者都交给调用方：
+    // 单条模式打 JSON 并按 reject 退出；批量模式收集 verdict 后统一汇总。
+    // （原先 process::exit 写在这里，批量模式第一条被拒就会杀掉整个进程。）
+    let logged_ok = final_payload["ledger"]["logged"].as_bool().unwrap_or(false);
+    let log_path = if logged_ok {
+        reserved
+            .ok()
+            .map(|r| r.json_path.to_string_lossy().replace('\\', "/"))
+    } else {
+        None
+    };
+    Ok(AdviseOutcome {
+        payload: final_payload,
+        verdict: verdict.to_string(),
+        log_path,
+    })
 }
 
 /// 标的级新鲜度：最后一根 bar 是否落在市场最近 5 个交易日内。
@@ -3372,6 +3594,20 @@ fn render_advise(
     out("");
 }
 
+/// 结论的**短标签**（4~8 显示宽度）。
+///
+/// 为什么单列一个：`verdict_label` 是给单条模式讲道理用的（最长「证据不足（不给方向性建议）」=24 宽），
+/// 塞进批量表格会撑爆列宽、把后面几列顶歪（硬性约定 3 要求按显示宽度对齐）。
+/// 短标签只回答「过没过」，理由在「未通过的底线集」列里逐条给出。
+fn verdict_short(v: &str) -> &'static str {
+    match v {
+        "pass" => "放行",
+        "warn" => "注意",
+        "reject" => "拒绝",
+        "insufficient" => "证据不足",
+        _ => "?",
+    }
+}
 fn verdict_label(v: &str) -> &'static str {
     match v {
         "pass" => "通过（未触及底线）",
@@ -4040,7 +4276,7 @@ pub fn cmd_kb(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "review" => cmd_review(&rest),
         "" => {
             out(
-                "usage: md_tools kb <stats|search|find|advise|log|review|decide> [...]\n  stats                                    库体检（卡片数/分级/来源完整性 + 建议台账进度）\n  search TEXT [--level L] [--tag T] [--limit N]  检索（BM25 候选）\n  find PATTERN [--glob] [--context N] [--limit N]  grep 优先：路径+行号+行窗（证据位置）\n  advise --code C --dir long|short|watch [--stop P] [--reason R]   建议（自动落盘 90-日志/建议/）\n  log [--days N]                           建议台账清单（只读文件，不连库）\n  review [--days N]                        到期复查：D+1/D+5/D+20 前瞻收益（只读 biz，按卡内基准日算）\n  decide --date D --code C [--seq N] (--did|--not) [--why T]  回填「做没做」——归因闭环的输入（决定文件不覆盖）",
+                "usage: md_tools kb <stats|search|find|advise|log|review|decide> [...]\n  stats                                    库体检（卡片数/分级/来源完整性 + 建议台账进度）\n  search TEXT [--level L] [--tag T] [--limit N]  检索（BM25 候选）\n  find PATTERN [--glob] [--context N] [--limit N]  grep 优先：路径+行号+行窗（证据位置）\n  advise --code C --dir long|short|watch [--stop P] [--reason R]   建议（自动落盘 90-日志/建议/）\n  advise --batch FILE.json              批量裁决（契约 A：任一被拒则 rc=1）\n  log [--days N]                           建议台账清单（只读文件，不连库）\n  review [--days N]                        到期复查：D+1/D+5/D+20 前瞻收益（只读 biz，按卡内基准日算）\n  decide --date D --code C [--seq N] (--did|--not) [--why T]  回填「做没做」——归因闭环的输入（决定文件不覆盖）",
             );
             Ok(())
         }
@@ -4729,6 +4965,41 @@ mod tests {
 
     /// 2026-10-06 修正后的 BASE-02：判据从「as_of 非空」升级为**标的级新鲜度**
     /// （停牌/退市壳一律拒）。本测试锁死「新鲜度不通过 → BASE-02 不通过」。
+    /// BASE-01 对 `watch` **不适用**（2026-10-06 批量模式端到端实测发现）。
+    ///
+    /// 本条款的名字是「无止损不许**下单**」，而 watch 的定义是「不打算下单」——
+    /// 旧实现 `(None, _, _) => false` 把 watch 也毙了，实测把 watch 信号判成「触及底线集」并 rc=1。
+    #[test]
+    fn base01_does_not_apply_to_watch_but_still_guards_trades() {
+        let mk = |dir: &str, stop: Option<f64>| AdviseArgs {
+            stop,
+            dir: dir.into(),
+            ..Default::default()
+        };
+        let m = MarketCtx {
+            as_of: "2026-09-01".into(),
+            raw_close: 11.5,
+            ..Default::default()
+        };
+        let fresh = (true, "ok".to_string());
+        // watch + 无止损 ⇒ BASE-01 通过，但 detail 必须写明是**不适用**而不是「合格」。
+        let r = check_baseline(&mk("watch", None), &m, fresh.clone());
+        assert!(r[0].passed, "watch 不适用 BASE-01：{:?}", r[0].detail);
+        assert!(
+            r[0].detail.contains("不适用"),
+            "必须写明不适用，否则会被读成「止损合格」：{}",
+            r[0].detail
+        );
+        // 🔴 不开后门：long/short 缺止损**照样拒**。
+        assert!(!check_baseline(&mk("long", None), &m, fresh.clone())[0].passed);
+        assert!(!check_baseline(&mk("short", None), &m, fresh.clone())[0].passed);
+        // 反方向止损仍拒（long 的止损在上方 / short 的止损在下方）。
+        assert!(!check_baseline(&mk("long", Some(99.0)), &m, fresh.clone())[0].passed);
+        assert!(!check_baseline(&mk("short", Some(1.0)), &m, fresh.clone())[0].passed);
+        // 正方向止损通过。
+        assert!(check_baseline(&mk("long", Some(10.0)), &m, fresh.clone())[0].passed);
+        assert!(check_baseline(&mk("short", Some(12.0)), &m, fresh)[0].passed);
+    }
     #[test]
     fn baseline_rejects_stale_symbol() {
         let a = AdviseArgs {
