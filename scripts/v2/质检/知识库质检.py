@@ -37,6 +37,12 @@ kb search/stats 里"等于不存在"，而人以为文件在库里（本项目�
                            （§7(b) 的"降权 + 显式标注"是检索侧义务，不是入库缺陷）
     K7 id 唯一性           生效 id（frontmatter id，缺省回落文件名 stem，与 kb.rs 同）全库唯一
                            ⇒ 重复即 FAIL（契约 §3.4；与 DuckLake 无 PK 同一课：唯一性只在上层）
+    K8 取代链             **悬挂引用 = 0（FAIL 级）**；不对称 ⇒ WARN、自指 ⇒ FAIL
+                           （指针写错一个字符的后果不是报错，是**静默回到旧结论**）
+    K9 检索冒烟           拿**真卡的正文串**去 find/search 查它自己，必须捞回且不超预算
+                           （K5 验「计数一致」，本条验「检索真的能用」—— 计数对而检索死是可能的）
+    K10 惰性知识计数      从未被任何建议引用过的卡数 ⇒ **WARN 不 FAIL**
+                           （有闲置卡不是缺陷，它衡量「这库有没有被用起来」；但必须报出来）
 
 用法：
     python 知识库质检.py                  # 人读（结论 + 逐条判据）
@@ -502,6 +508,153 @@ def k8_supersession(cards: list, rep: Report) -> None:
     rep.add("K8", "取代链（悬挂引用 = 0）", "PASS",
             head + "；无悬挂、无自指、无不对称（被取代的卡不进检索面，但仍计入纳入检索张数）")
 
+
+def k9_search_smoke(root: Path, indexed: list, rep: Report) -> None:
+    """F1（2026-10-06）：**检索冒烟** —— 拿库里真实存在的卡去检索，必须能捞回来。
+
+    为什么它跟 K5 不重复：K5 验「CLI 与磁盘计数一致」（统计学一致），本条验「检索**真的能用**」
+    —— 二进制缺依赖 / 索引构建失败 / 元数据读不出来时，计数可能照样对，而检索已经死了。
+
+    ⚠️ **查询词取自卡的正文，不是标题**：kb find 是**逐行字面匹配 + 空格分词 AND**，
+    而标题（frontmatter 的 title）**不保证在正文里逐字出现** —— 第一版拿 INDEX-000 的标题
+    「投资知识库 · 总入口」去 find，捞不回它自己就被判红；那是**检查项前提错**，不是检索失效。
+    改成「从正文里取一段不含空格的串去查它自己」后，判据才真的在测检索。
+    """
+    if not EXE.exists():
+        rep.add("K9", "检索冒烟（find/search 能捞出真卡）", "WARN",
+                "release 二进制不存在 ⇒ 本条未验（制品新鲜度域另有专责）")
+        return
+    if not indexed:
+        rep.add("K9", "检索冒烟（find/search 能捞出真卡）", "SKIP",
+                "库里没有纳入检索的卡 ⇒ 无可冒烟（不是通过）")
+        return
+
+    # 取证：找一张**正文里有可查询串**的卡。
+    pick = None
+    needle = ""
+    for c in indexed:
+        fp = root / c["rel"]
+        try:
+            raw = fp.read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            continue
+        raw = raw.replace("\r\n", "\n")
+        body = raw.split("\n")
+        # 跳过 frontmatter，只看正文。
+        if body and body[0].strip() == "---":
+            try:
+                body = body[body.index("---", 1) + 1:]
+            except ValueError:
+                pass
+        for ln in body:
+            t = ln.strip().lstrip("#").strip()
+            # 取一段**纯中日韩**的连续串，>=10 字。
+            # ⚠️ 为什么必须限定 CJK：第一版只要求「不含空格且 >=10 字」，结果抓到了
+            # markdown 表格分隔线 |:--|:--|:-- —— 拿它当查询词测的是「表格语法能不能被 grep 到」，
+            # 不是在测检索。语料的真实内容就是中文散文，查询词也该是。
+            tok = ""
+            for ch in t:
+                if not ("\u4e00" <= ch <= "\u9fff"):
+                    if len(tok) >= 10:
+                        break
+                    tok = ""
+                    continue
+                tok += ch
+                if len(tok) >= 10:
+                    break
+            if len(tok) >= 10:
+                pick = c
+                needle = tok
+                break
+        if pick is not None:
+            break
+    if pick is None:
+        rep.add("K9", "检索冒烟（find/search 能捞出真卡）", "SKIP",
+                "找不到一张正文里含 >=10 字连续串的卡 ⇒ 无可冒烟（不是通过）")
+        return
+
+    # ⚠️ **人读输出在 stderr**（CLI接口规范 §21：--json 走 stdout、人读日志恒走 stderr）。
+    # 第一版只读 stdout ⇒ 明明捞到了也判「没捞回」，差点报成一个不存在的缺陷。
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8", VAULT_ENV: str(root)}
+    probes = [
+        ("find", [str(EXE), "kb", "find", needle]),
+        ("search", [str(EXE), "kb", "search", needle, "--limit", "5"]),
+    ]
+    timings = {}
+    cid = pick["id"]
+    for sub, argv in probes:
+        t0 = time.time()
+        try:
+            p = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=60, env=env)
+        except Exception as e:
+            rep.add("K9", "检索冒烟（find/search 能捞出真卡）", "FAIL",
+                    f"kb {sub} 调用失败：{str(e)[:160]}")
+            return
+        ms = (time.time() - t0) * 1000
+        err = (p.stderr or p.stdout or "")[:140]
+        if p.returncode != 0:
+            rep.add("K9", "检索冒烟（find/search 能捞出真卡）", "FAIL",
+                    f"kb {sub} 查「{needle}」rc={p.returncode}：{err}")
+            return
+        if cid not in ((p.stdout or "") + (p.stderr or "")):
+            rep.add("K9", "检索冒烟（find/search 能捞出真卡）", "FAIL",
+                    f"kb {sub} 查「{needle}」**没捞回它自己**（{cid}）—— 检索面已失效")
+            return
+        timings[sub] = ms
+    slow = [f"{k} {v:.0f}ms" for k, v in timings.items() if v > 3000]
+    if slow:
+        rep.add("K9", "检索冒烟（find/search 能捞出真卡）", "WARN",
+                "能捞回但**超预算**：" + "、".join(slow) + " > 3000ms")
+        return
+    rep.add("K9", "检索冒烟（find/search 能捞出真卡）", "PASS",
+            f"拿真卡正文串「{needle}」查自己（{cid}）：find {timings['find']:.0f}ms / "
+            f"search {timings['search']:.0f}ms，{len(indexed)} 张里都捞回")
+
+
+def k10_lazy_knowledge(root: Path, indexed: list, rep: Report) -> None:
+    """F1（2026-10-06）：**惰性知识计数** —— 从未被任何建议引用过的卡有多少张。
+
+    口径（写死，改口径要两边同改）：读 `90-日志/建议/*.json` 的全部文本，
+    卡的 id 一次都没出现过 ⇒ 这张卡**从未参与过任何一次决策**。
+
+    ⚠️ **判 WARN 不判 FAIL**：库里有没被用过的卡**不是缺陷**（新入库的、备用纪律卡都算），
+    它衡量的是「**这库有没有被用起来**」。但必须**报出来** —— 一个 148 张卡的库，
+    如果 148 张都没被引用过，那它现在还是个摆设，使用者有权知道。
+    """
+    if not indexed:
+        rep.add("K10", "惰性知识计数（从未被引用过的卡）", "SKIP", "库空，无从统计")
+        return
+    log_dir = root / "90-日志" / "建议"
+    blob = ""
+    n_log = 0
+    if log_dir.is_dir():
+        for f in sorted(log_dir.glob("*.json")):
+            n_log += 1
+            try:
+                blob += f.read_text(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+    lazy = [c["id"] for c in indexed if c["id"] and c["id"] not in blob]
+    n, tot = len(lazy), len(indexed)
+    if n_log == 0:
+        rep.add("K10", "惰性知识计数（从未被引用过的卡）", "WARN",
+                f"**建议台账还没有任何记录** ⇒ {tot} 张卡**全部**从未参与过决策（库还没被用起来）；"
+                f"这不是缺陷，是「还没开始用」—— 跑一次 kb advise 就会开始积累")
+        return
+    ratio = n / tot * 100 if tot else 0.0
+    if n == 0:
+        rep.add("K10", "惰性知识计数（从未被引用过的卡）", "PASS",
+                f"{tot} 张卡全部被至少一条建议引用过（台账 {n_log} 条）")
+        return
+    if ratio >= 50.0:
+        rep.add("K10", "惰性知识计数（从未被引用过的卡）", "WARN",
+                f"{n}/{tot} 张（{ratio:.0f}%）**从未被任何建议引用过**（台账 {n_log} 条）；"
+                f"最大的几张或多是备用/新入库卡 —— 若不是，说明检索没把它们捞出来：" + _brief(lazy))
+        return
+    rep.add("K10", "惰性知识计数（从未被引用过的卡）", "PASS",
+            f"{tot - n}/{tot} 张被引用过；闲置 {n} 张（{ratio:.0f}%，台账 {n_log} 条）：" + _brief(lazy))
+
 # ---------------------------------------------------------------- main
 def resolve_vault(argv: list) -> Path:
     if "--vault" in argv:
@@ -525,6 +678,8 @@ def main(argv: list) -> int:
         k6_expiry(indexed, rep)
         k7_unique_id(indexed, rep)
         k8_supersession(indexed + excluded, rep)
+        k9_search_smoke(root, indexed, rep)
+        k10_lazy_knowledge(root, indexed, rep)
     return emit(as_json, rep, t0, root)
 
 

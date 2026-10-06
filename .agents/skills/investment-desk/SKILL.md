@@ -104,5 +104,5 @@ $KB  = E:\投资知识库                                            # vault；-
 ## 4. 自检与门禁
 
 - 改本技能后：`python scripts\v2\质检\技能体检.py`（**0 硬失败**）→ `--sync`（镜像到 `.dsh\skills`）。
-- 改 vault 卡片后：`python scripts\v2\质检\知识库质检.py`（K1~K8；**无来源卡片即判红**）。
+- 改 vault 卡片后：`python scripts\v2\质检\知识库质检.py`（K1~K10；**无来源卡片即判红**）。
 - 交付前：`python scripts\v2\质检\门禁.py --fast`（第 16 域「知识库域」**能红**，与其它域并列）。
