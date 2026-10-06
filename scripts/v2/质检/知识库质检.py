@@ -43,6 +43,10 @@ kb search/stats 里"等于不存在"，而人以为文件在库里（本项目�
                            （K5 验「计数一致」，本条验「检索真的能用」—— 计数对而检索死是可能的）
     K10 惰性知识计数      从未被任何建议引用过的卡数 ⇒ **WARN 不 FAIL**
                            （有闲置卡不是缺陷，它衡量「这库有没有被用起来」；但必须报出来）
+    K11 标的卡不抄数据    50-标的/ 下命中金额/财务比率即 **FAIL**（F3 的「只写指针」约定）
+                           目录为空 ⇒ SKIP（F3 未完成，不是通过）
+    K12 过期标记可见      命中过期卡时输出必须含保质期标记 ⇒ 缺标记即 **FAIL**
+                           （M3 的机械判据：该保证此前**没有自动判据**盯着，长期「以为实现了」）
 
 用法：
     python 知识库质检.py                  # 人读（结论 + 逐条判据）
@@ -706,6 +710,75 @@ def k11_symbol_card_no_copied_data(root: Path, indexed: list, rep: Report) -> No
     rep.add("K11", "标的卡不许抄可查数据（只写指针）", "PASS",
             f"{len(cards)} 张标的卡正文无可查金额/财务比率（只写指针）")
 
+def k12_expiry_marker_visible(root: Path, indexed: list, rep: Report) -> None:
+    """M3（2026-10-06 落地为自动判据）：**命中过期卡时，输出必须有可见的过期标记**。
+
+    为什么单独一条：M3 在计划里是成功判据，但**从来没有自动判据**盯着它 ——
+    实测（`git log -S` 查证）它写的字面标记 `[已过期未复核]` **从未在 CLI 里实现过**，
+    而实质要求已由 `⏳ ⚠ 已过保质期 N 天` 覆盖（比静态标签多给了"过期多久"）。
+    ⇒ 措辞已正式修订（见开发计划 M3），本条把它**钉成机械判据**，防止以后再"以为实现了"。
+
+    做法：从库里挑一张**确实已过期**的卡，用它的标题词去 `kb search`，
+    断言输出里出现保质期标记。库里没有过期卡 ⇒ SKIP（不是通过）。
+    """
+    import datetime as _dt
+
+    if not EXE.exists():
+        rep.add("K12", "过期标记可见（命中过期卡必须标出来）", "WARN",
+                "release 二进制不存在 ⇒ 本条未验")
+        return
+    today = _dt.date.today()
+    pick = None
+    for c in indexed:
+        rb = (c.get("review_by") or "").strip().strip("'").strip('"')
+        try:
+            d = _dt.date.fromisoformat(rb[:10])
+        except Exception:
+            continue
+        if d < today and (c.get("title") or "").strip():
+            pick = c
+            break
+    if pick is None:
+        rep.add("K12", "过期标记可见（命中过期卡必须标出来）", "SKIP",
+                "库里没有已过期的卡 ⇒ 这条保证没被检验过（不是通过）")
+        return
+    # 用标题里的一个中文片段当查询词（纯 CJK，避免分词/引号问题）。
+    title = pick["title"]
+    q = ""
+    for ch in title:
+        if "\u4e00" <= ch <= "\u9fff":
+            q += ch
+            if len(q) >= 4:
+                break
+        else:
+            q = ""
+    if len(q) < 4:
+        rep.add("K12", "过期标记可见（命中过期卡必须标出来）", "SKIP",
+                f"取不到合适的查询词（标题 {title[:20]!r}）")
+        return
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8", VAULT_ENV: str(root)}
+    try:
+        p = subprocess.run([str(EXE), "kb", "search", q, "--limit", "8"],
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=60, env=env)
+    except Exception as e:
+        rep.add("K12", "过期标记可见（命中过期卡必须标出来）", "FAIL",
+                f"调用 kb search 失败：{str(e)[:140]}")
+        return
+    out_text = (p.stdout or "") + (p.stderr or "")   # 人读走 stderr（CLI接口规范 §21）
+    if p.returncode != 0:
+        err = out_text[:140]
+        rep.add("K12", "过期标记可见（命中过期卡必须标出来）", "FAIL",
+                f"kb search {q} rc={p.returncode}：{err}")
+        return
+    if "保质期" not in out_text:
+        rep.add("K12", "过期标记可见（命中过期卡必须标出来）", "FAIL",
+                f"查「{q}」命中了已过期的卡（{pick['id']}），但输出里**没有任何保质期标记**"
+                " ⇒ 读者会把过期结论当现状")
+        return
+    rep.add("K12", "过期标记可见（命中过期卡必须标出来）", "PASS",
+            f"查「{q}」命中过期卡 {pick['id']}，输出含保质期标记（⏳ ⚠ 已过保质期 N 天）")
+
 # ---------------------------------------------------------------- main
 def resolve_vault(argv: list) -> Path:
     if "--vault" in argv:
@@ -732,6 +805,7 @@ def main(argv: list) -> int:
         k9_search_smoke(root, indexed, rep)
         k10_lazy_knowledge(root, indexed, rep)
         k11_symbol_card_no_copied_data(root, indexed, rep)
+        k12_expiry_marker_visible(root, indexed, rep)
     return emit(as_json, rep, t0, root)
 
 
