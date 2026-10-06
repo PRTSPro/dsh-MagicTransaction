@@ -2286,6 +2286,33 @@ fn parse_advise_log(path: &Path) -> Result<LedgerEntry, String> {
     })
 }
 
+/// 从决定文件全文里取人读摘要（首个有效行）。
+///
+/// ⚠ 必须先跳过 frontmatter：决定文件以 --- 开头，而 ---
+/// 既非空也不以 '#' 开头，故原实现会把它当成决定内容。
+/// 实测症状：kb review 的「决定」列全部显示 --- ，归因直接失效
+/// （2026-10-06 端到端实测抓到，不是理论问题）。顺带跳过 *** 分隔行。
+fn decision_note(text: &str) -> String {
+    let mut in_fm = false;
+    for (i, raw) in text.lines().enumerate() {
+        let l = raw.trim();
+        if i == 0 && l == "---" {
+            in_fm = true;
+            continue;
+        }
+        if in_fm {
+            if l == "---" {
+                in_fm = false;
+            }
+            continue;
+        }
+        if l.is_empty() || l.starts_with("#") || l == "---" || l == "***" {
+            continue;
+        }
+        return l.to_string();
+    }
+    String::new()
+}
 /// 决定回填文件：文件名（去扩展名）+ 首个非空非注释行（人读摘要）。
 /// V0 没有程序写方 —— 用户手写一句「我做了 / 我没做」进 90-日志/决定/。
 fn read_decisions(dir: &Path) -> Vec<(String, String)> {
@@ -2305,14 +2332,13 @@ fn read_decisions(dir: &Path) -> Vec<(String, String)> {
         if stem.is_empty() {
             continue;
         }
+        // ⚠️ 必须**先跳过 frontmatter**：决定文件以 `---` 开头，而 `---`
+        // 既非空也不以 # 开头 ⇒ 原实现会把 `---` 当成决定内容。
+        // 实测症状：kb review 的「决定」列全部显示 `---`，归因直接失效
+        // （2026-10-06 端到端实测抓到，不是理论问题）。
+        // 顺带跳过 `---` 与 `***` 分隔行：它们是排版，不是内容。
         let note = std::fs::read_to_string(&p)
-            .ok()
-            .and_then(|t| {
-                t.lines()
-                    .map(str::trim)
-                    .find(|l| !l.is_empty() && !l.starts_with('#'))
-                    .map(|s| s.to_string())
-            })
+            .map(|t| decision_note(&t))
             .unwrap_or_default();
         v.push((stem, note));
     }
@@ -3185,17 +3211,18 @@ pub fn cmd_kb(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "stats" => cmd_stats(&rest),
         "search" => cmd_search(&rest),
         "find" => cmd_find(&rest),
+        "decide" => cmd_decide(&rest),
         "advise" => cmd_advise(&rest),
         "log" => cmd_log(&rest),
         "review" => cmd_review(&rest),
         "" => {
             out(
-                "usage: md_tools kb <stats|search|find|advise|log|review> [...]\n  stats                                    库体检（卡片数/分级/来源完整性 + 建议台账进度）\n  search TEXT [--level L] [--tag T] [--limit N]  检索（BM25 候选）\n  find PATTERN [--glob] [--context N] [--limit N]  grep 优先：路径+行号+行窗（证据位置）\n  advise --code C --dir long|short|watch [--stop P] [--reason R]   建议（自动落盘 90-日志/建议/）\n  log [--days N]                           建议台账清单（只读文件，不连库）\n  review [--days N]                        到期复查：D+1/D+5/D+20 前瞻收益（只读 biz，按卡内基准日算）",
+                "usage: md_tools kb <stats|search|find|advise|log|review|decide> [...]\n  stats                                    库体检（卡片数/分级/来源完整性 + 建议台账进度）\n  search TEXT [--level L] [--tag T] [--limit N]  检索（BM25 候选）\n  find PATTERN [--glob] [--context N] [--limit N]  grep 优先：路径+行号+行窗（证据位置）\n  advise --code C --dir long|short|watch [--stop P] [--reason R]   建议（自动落盘 90-日志/建议/）\n  log [--days N]                           建议台账清单（只读文件，不连库）\n  review [--days N]                        到期复查：D+1/D+5/D+20 前瞻收益（只读 biz，按卡内基准日算）",
             );
             Ok(())
         }
         other => Err(format!(
-            "bad_args: kb 未知子命令 '{other}'（stats|search|find|advise|log|review）"
+            "bad_args: kb 未知子命令 '{other}'（stats|search|find|advise|log|review|decide）"
         )
         .into()),
     }
@@ -3565,6 +3592,230 @@ fn cmd_find(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+// ---------------------------------------------------------------- kb decide（决定回填）
+
+// kb decide = **决定回填入口**（2026-10-06 新增，契约 C）。
+//
+// 为什么必须先做它：kb review 能算真实前瞻收益，但**没有「你做没做」就无法归因** ——
+// 四种错会混成一种：
+//   (a) 规则错：规则放行了、也做了、结果亏了；
+//   (b) 执行错：规则放行了、没做（或没按止损执行），结果亏了；
+//   (c) 数据过期：建议基于过期数据；
+//   (d) 不可预测：都做对了，市场就是不认。
+// 缺了回填，(a)(b) 无法区分 ⇒ 无法改进任何一条规则（设计正本 §6 归因闭环）。
+//
+// 文件格式（与读取侧 read_decisions 同口径，**不是我新发明的**）：
+//   路径 = 90-日志/决定/<建议台账 stem>.md
+//   内容 = frontmatter + 正文；正文**第一个非空非注释行**即人读摘要（如「已做」）。
+//
+// 两条硬约束：
+// 1. **只对已存在的建议台账回填** —— 给不存在的建议回填 = 制造孤儿记录（fail-closed）；
+// 2. **不覆盖已有决定**（除非 --force）—— 决定是事实记录，静默改写会让归因失真。
+
+struct DecideArgs {
+    stem: String,
+    date: Option<String>,
+    code: Option<String>,
+    seq: Option<u32>,
+    did: bool,
+    why: String,
+    force: bool,
+}
+
+fn decide_usage() -> &'static str {
+    "usage: md_tools kb decide --date YYYY-MM-DD --code 600519.SH [--seq N] (--did|--not) [--why TEXT] [--force] [--vault DIR]\n  \
+     --date/--code  定位建议台账（必填；--seq 缺省取该日该码最新一张）\n  \
+     (--did|--not)  我做了 / 我没做 —— 二选一，必填\n  \
+     --why TEXT     没做的原因（建议填；不填则归因只能记「未说明」）\n  \
+     --force        覆盖已有决定文件（默认拒绝覆盖）\n  \
+     落盘：90-日志/决定/<建议台账 stem>.md"
+}
+
+fn parse_decide_args(args: &[String]) -> Result<DecideArgs, Box<dyn std::error::Error>> {
+    let mut a = DecideArgs {
+        stem: String::new(),
+        date: None,
+        code: None,
+        seq: None,
+        did: false,
+        why: String::new(),
+        force: false,
+    };
+    let mut not_flag = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let s = args[i].as_str();
+        match s {
+            "--help" | "-h" => {
+                out(decide_usage());
+                std::process::exit(0);
+            }
+            "--date" => {
+                a.date = Some(take_val(args, i + 1, "--date")?);
+                i += 1;
+            }
+            "--code" => {
+                a.code = Some(take_val(args, i + 1, "--code")?);
+                i += 1;
+            }
+            "--seq" => {
+                a.seq = Some(take_val(args, i + 1, "--seq")?.parse()?);
+                i += 1;
+            }
+            "--why" => {
+                a.why = take_val(args, i + 1, "--why")?;
+                i += 1;
+            }
+            "--did" => a.did = true,
+            "--not" => not_flag = true,
+            "--force" => a.force = true,
+            _ if s.starts_with("--") => {
+                return Err(
+                    format!("bad_args: kb decide 未知参数 '{s}'\n{}", decide_usage()).into(),
+                );
+            }
+            _ => {
+                if !a.stem.is_empty() {
+                    return Err(
+                        format!("bad_args: kb decide 只接受一个位置参数（多了 '{s}'）").into(),
+                    );
+                }
+                a.stem = s.to_string();
+            }
+        }
+        i += 1;
+    }
+    if a.did && not_flag {
+        return Err("bad_args: --did 与 --not 互斥".into());
+    }
+    if !a.did && !not_flag {
+        return Err(format!(
+            "bad_args: 必须显式给 --did 或 --not（不许默认）\n{}",
+            decide_usage()
+        )
+        .into());
+    }
+    Ok(a)
+}
+
+/// 决定文件正文。⚠️ 第一个非空非注释行必须是摘要 —— read_decisions 只读那一行。
+fn render_decision(stem: &str, did: bool, why: &str, advised_at: &str, verdict: &str) -> String {
+    let head = if did { "已做" } else { "未做" };
+    let mut s = String::new();
+    s.push_str("---\n");
+    s.push_str(&format!("id: DEC-{stem}\n"));
+    s.push_str(&format!("title: '决定回填 {stem}'\n"));
+    s.push_str("level: inform\n");
+    s.push_str("tags: [决定回填, 归因]\n");
+    s.push_str("source:\n  kind: self\n  ref: '本人回填（kb decide）'\n");
+    s.push_str("kb_index: false\n");
+    s.push_str("volatile: false\n");
+    s.push_str("verifiable: false\n");
+    s.push_str("status: active\n---\n\n");
+    // （单测实测拓到：取回来的摘要变成了「- 建议落盘时间」）
+    // ⚠ 摘要行绝对不能带 #：它会被当成注释而跳过
+    s.push_str(&format!("{head}\n\n"));
+    if !why.trim().is_empty() {
+        s.push_str(&format!("原因：{}\n\n", why.trim()));
+    } else if !did {
+        s.push_str("原因：（未说明）\n\n");
+    }
+    // ⚠ 不要在正文里再放 `---` 分隔线：它与 frontmatter 结束标记同字，
+    // 而读侧只能靠位置判断；多一条会让「文件中间的 ---」被当成
+    // 结束标记而丢掉后面的摘要（单测实测抓到）。
+    s.push_str(&format!("- 建议落盘时间：{advised_at}\n"));
+    s.push_str(&format!("- 当时建议结论：{verdict}\n"));
+    s.push_str("- 用途：`kb review` 据此区分「规则错」与「执行错」（设计正本 §6）\n");
+    s
+}
+
+fn cmd_decide(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut a = parse_decide_args(args)?;
+    let root = PathBuf::from(resolve_vault(args));
+    if !root.is_dir() {
+        return Err(format!("rejected: vault 不存在或不是目录：{}", root.display()).into());
+    }
+    let log_dir = root.join(ADVISE_LOG_SUBDIR);
+    let dec_dir = root.join(DECISION_SUBDIR);
+
+    // 只给位置参数时：按 (date, code) 找最新序号的台账
+    if a.stem.is_empty() {
+        let d = a.date.clone().unwrap_or_default();
+        let c = a.code.clone().unwrap_or_default();
+        let prefix = format!("{d}-{c}-");
+        let mut best: Option<(u32, String)> = None;
+        if let Ok(rd) = std::fs::read_dir(&log_dir) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if !name.ends_with(".json") || !name.starts_with(&prefix) {
+                    continue;
+                }
+                let stem = name.trim_end_matches(".json").to_string();
+                let seq = seq_of_stem(&stem);
+                if best.as_ref().map(|(s, _)| seq > *s).unwrap_or(true) {
+                    best = Some((seq, stem));
+                }
+            }
+        }
+        match best {
+            Some((_, stem)) => a.stem = stem,
+            None => {
+                return Err(format!(
+                    "rejected: 找不到 {d} 针对 {c} 的建议台账（目录 {}）—— 回填必须对应一条真实建议，不许造孤儿记录",
+                    log_dir.display()
+                )
+                .into());
+            }
+        }
+    }
+
+    let json_path = log_dir.join(format!("{}.json", a.stem));
+    if !json_path.is_file() {
+        return Err(format!(
+            "rejected: 台账不存在 {} —— 回填必须对应一条真实建议（fail-closed）",
+            json_path.display()
+        )
+        .into());
+    }
+    let raw = std::fs::read_to_string(&json_path)
+        .map_err(|e| format!("读台账失败 {}：{e}", json_path.display()))?;
+    let v: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("台账 JSON 不可解析 {}：{e}", json_path.display()))?;
+    let advised_at = v
+        .pointer("/data/ledger/advised_at")
+        .and_then(Value::as_str)
+        .unwrap_or("(未记)")
+        .to_string();
+    let verdict = v
+        .pointer("/data/verdict")
+        .and_then(Value::as_str)
+        .unwrap_or("(未记)")
+        .to_string();
+
+    let out_path = dec_dir.join(format!("{}.md", a.stem));
+    if out_path.exists() && !a.force {
+        return Err(format!(
+            "rejected: 决定文件已存在 {} —— 决定是事实记录，默认不覆盖（要改请加 --force）",
+            out_path.display()
+        )
+        .into());
+    }
+    let body = render_decision(&a.stem, a.did, &a.why, &advised_at, &verdict);
+    atomic_write(&out_path, &body).map_err(|e| format!("写决定文件失败：{e}"))?;
+
+    out(&format!(
+        "kb decide｜{}｜{}",
+        if a.did { "已做" } else { "未做" },
+        a.stem
+    ));
+    out(&format!("  台账：{}", json_path.display()));
+    out(&format!("  决定：{}", out_path.display()));
+    if a.why.trim().is_empty() && !a.did {
+        out("  ⚠️ 未填 --why：归因时只能记「未说明」，无法区分是价格没到、还是改主意了。");
+    }
+    out("  提示：`kb review` 现在能区分「规则错」与「执行错」了（设计正本 §6）。");
+    Ok(())
+}
 // ---------------------------------------------------------------- 测试
 
 #[cfg(test)]
@@ -3809,6 +4060,56 @@ mod tests {
 
     // ------------------------------------------------ 建议台账（task-1：落盘 + 复查）
 
+    #[test]
+    fn decision_note_skips_frontmatter_regression() {
+        // 回归：2026-10-06 端到端实测 —— 决定文件以 `---` 开头，而 `---` 既非空
+        // 也不以 # 开头 ⇒ 原实现把它当决定内容，kb review 的「决定」列全是 `---`。
+        let body =
+            "---\nid: DEC-x\ntitle: '决定回填 x'\n---\n\n# 决定回填｜x\n\n未做\n\n原因：价格没到\n";
+        assert_eq!(
+            decision_note(body),
+            "未做",
+            "必须跳过 frontmatter 与 # 标题"
+        );
+    }
+
+    #[test]
+    fn decision_note_handles_plain_user_written_file() {
+        // 用户手写的决定文件（V0 口径）：第一行就是摘要，没有 frontmatter。
+        assert_eq!(decision_note("我做了\n"), "我做了");
+        // 前导空行与注释要跳过
+        assert_eq!(
+            decision_note("\n\n# 备注\n\n没做，价格没到\n"),
+            "没做，价格没到"
+        );
+        // 分隔行不算内容
+        assert_eq!(
+            decision_note("---\n\n已做\n"),
+            "",
+            "只有分隔线时不应取到 ---"
+        );
+        // 空文件
+        assert_eq!(decision_note(""), "");
+    }
+
+    #[test]
+    fn render_decision_first_meaningful_line_is_the_verdict() {
+        // 写侧与读侧必须对齐：render 出来的文件，读回来的摘要必须是「已做/未做」。
+        let did = render_decision("2026-10-06-600519.SH-1", true, "", "(未记)", "reject");
+        assert_eq!(decision_note(&did), "已做");
+        let not = render_decision(
+            "2026-10-06-600519.SH-1",
+            false,
+            "价格没到",
+            "(未记)",
+            "reject",
+        );
+        assert_eq!(decision_note(&not), "未做");
+        assert!(not.contains("价格没到"), "原因要落盘");
+        // 未填原因也必须显式写「未说明」，不许留空让人猜
+        let blank = render_decision("x-1", false, "", "(未记)", "reject");
+        assert!(blank.contains("（未说明）"), "未填原因要显式标注");
+    }
     #[test]
     fn log_stem_is_deterministic_and_sanitized() {
         assert_eq!(
