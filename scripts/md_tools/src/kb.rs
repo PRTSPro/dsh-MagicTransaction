@@ -3381,6 +3381,112 @@ fn verdict_label(v: &str) -> &'static str {
     }
 }
 
+/// 归因判据用的前瞻窗口（**交易日**）。
+///
+/// 为什么固定 D+5：换窗口会让不同行的结论不可比；要别的窗口请显式改这个常量并重跑全部历史
+/// （与 DEC-9「同一规则参数修订上限 2 次」同一纪律）。
+const ATTRIB_HORIZON: usize = 5;
+
+/// 一条建议的归因分类。
+///
+/// 为什么必须有它：`kb review` 能算真实收益、但**没有「你做没做」就分不清四种错** ——
+/// 规则错（建议本身错且你照做了）/ 执行错（建议对但你没做）/ 数据过期 / 不可预测，
+/// 四种混成一种就无法改进任何一条规则。这是 DEC 里「归因闭环」的核心。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Attribution {
+    /// 规则对 + 做了：规则有效且执行到位
+    RightDone,
+    /// 规则对 + 没做：**执行错（错失利润）**
+    RightMissed,
+    /// 规则错 + 做了：**规则错（真金白银的亏损）**
+    WrongDone,
+    /// 规则错 + 没做：规则错，但这次**回避了损失**
+    WrongAvoided,
+    /// 决定缺失：**无法归因** —— 这就是「做没做」必须落盘的唯一理由
+    NoDecision,
+    /// `watch` 方向：不给方向 ⇒ 不判对错（不能拿它充命中率）
+    WatchOnly,
+    /// 未到期 / 停牌取不到收益：待观察（fail-closed，不猜）
+    Pending,
+}
+
+/// 判定「做没做」。容忍 `kb decide` 写侧的「已做/未做」与用户手写的「我做了/我没做」。
+/// 认不出来一律 None ⇒ 归为**无法归因**，不许默认成「做了」。
+fn decision_done(note: &str) -> Option<bool> {
+    let t = note.trim();
+    if t.is_empty() {
+        return None;
+    }
+    for p in ["已做", "我做了", "做了", "执行了", "已执行"] {
+        if t.starts_with(p) {
+            return Some(true);
+        }
+    }
+    for p in ["未做", "没做", "我没做", "未执行", "没执行"] {
+        if t.starts_with(p) {
+            return Some(false);
+        }
+    }
+    None
+}
+
+/// 归因分类（**纯函数，可单测**）：方向命中 × 做没做。
+fn classify_attribution(dir: &str, ret: Option<f64>, decision: Option<&str>) -> Attribution {
+    let Some(r) = ret else {
+        return Attribution::Pending;
+    };
+    let Some(hit) = direction_hit(dir, r) else {
+        // watch：不给方向，不判对错。
+        return Attribution::WatchOnly;
+    };
+    match decision.and_then(decision_done) {
+        None => Attribution::NoDecision,
+        Some(true) if hit => Attribution::RightDone,
+        Some(true) => Attribution::WrongDone,
+        Some(false) if hit => Attribution::RightMissed,
+        Some(false) => Attribution::WrongAvoided,
+    }
+}
+
+/// 归因汇总（2×2 + 三类不可归因）。
+#[derive(Debug, Default, Clone)]
+struct AttributionTally {
+    right_done: usize,
+    right_missed: usize,
+    wrong_done: usize,
+    wrong_avoided: usize,
+    no_decision: usize,
+    watch_only: usize,
+    pending: usize,
+}
+
+impl AttributionTally {
+    fn add(&mut self, a: Attribution) {
+        match a {
+            Attribution::RightDone => self.right_done += 1,
+            Attribution::RightMissed => self.right_missed += 1,
+            Attribution::WrongDone => self.wrong_done += 1,
+            Attribution::WrongAvoided => self.wrong_avoided += 1,
+            Attribution::NoDecision => self.no_decision += 1,
+            Attribution::WatchOnly => self.watch_only += 1,
+            Attribution::Pending => self.pending += 1,
+        }
+    }
+    fn total(&self) -> usize {
+        self.right_done
+            + self.right_missed
+            + self.wrong_done
+            + self.wrong_avoided
+            + self.no_decision
+            + self.watch_only
+            + self.pending
+    }
+    /// 可归因样本数（有方向、有收益、有决定）= 2×2 表的总数。
+    fn attributable(&self) -> usize {
+        self.right_done + self.right_missed + self.wrong_done + self.wrong_avoided
+    }
+}
+
 // ---------------------------------------------------------------- CLI：台账清单 / 到期复查
 
 /// 一条建议卡的复查行（到期表 + 取到的前瞻收益）。
@@ -3693,6 +3799,34 @@ fn cmd_review(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         .count();
     let n_bad_base = rows.iter().filter(|r| !r.base_ok).count();
     let n_missing = rows.iter().filter(|r| r.entry.decision.is_none()).count();
+    // ---- 归因汇总（E）：固定 D+5 窗口，按 方向命中 × 做没做 分四类。
+    // 为什么单列「无法归因」：没有它，用户会以为这些建议也算进了对错统计。
+    let mut tally_attr = AttributionTally::default();
+    for r in &rows {
+        let ret = r
+            .horizons
+            .iter()
+            .find(|h| h.h == ATTRIB_HORIZON)
+            .and_then(|h| h.ret);
+        tally_attr.add(classify_attribution(
+            &r.entry.dir,
+            ret,
+            r.entry.decision.as_deref(),
+        ));
+    }
+    let attr_json = json!({
+        "horizon_days": ATTRIB_HORIZON,
+        "note": "固定 D+5 个交易日；换窗口会让不同行不可比，要改请显式改常量并重跑全部历史",
+        "right_done": tally_attr.right_done,
+        "right_missed": tally_attr.right_missed,
+        "wrong_done": tally_attr.wrong_done,
+        "wrong_avoided": tally_attr.wrong_avoided,
+        "no_decision": tally_attr.no_decision,
+        "watch_only": tally_attr.watch_only,
+        "pending": tally_attr.pending,
+        "n_attributable": tally_attr.attributable(),
+        "n_total": tally_attr.total(),
+    });
     if a.json {
         let mjson: Vec<Value> = stats
             .iter()
@@ -3738,6 +3872,7 @@ fn cmd_review(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "n_bad_base": n_bad_base, "n_decision_missing": n_missing,
             "horizons": HORIZONS,
             "metrics": mjson, "warnings": warns, "rows": rjson,
+            "attribution": attr_json,
         });
         println!("{}", emit::ok("kb review", &payload));
         return Ok(());
@@ -3828,6 +3963,56 @@ fn cmd_review(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             pad_l(&fmt_pct(s.mean), 9),
             pad_l(&fmt_pct(s.median), 9),
             pad_l(&fmt_pct(s.worst), 9)
+        ));
+    }
+    // ---- 归因 2×2（E）：把「规则错」与「执行错」分开，这是能改进规则的前提。
+    out("");
+    out(&format!(
+        "  【归因（D+{} 个交易日；方向命中 × 做没做）】",
+        ATTRIB_HORIZON
+    ));
+    let t = &tally_attr;
+    out(&format!(
+        "    {} {} {}",
+        pad_r("", 12),
+        pad_l("做了", 8),
+        pad_l("没做", 8)
+    ));
+    out(&format!(
+        "    {} {} {}",
+        pad_r("建议对", 12),
+        pad_l(&format!("{} ✓", t.right_done), 8),
+        pad_l(&format!("{} 执行错", t.right_missed), 8)
+    ));
+    out(&format!(
+        "    {} {} {}",
+        pad_r("建议错", 12),
+        pad_l(&format!("{} 规则错", t.wrong_done), 8),
+        pad_l(&format!("{} 避损", t.wrong_avoided), 8)
+    ));
+    out(&format!(
+        "    可归因 {} 条｜watch 不给方向 {} 条｜**决定缺失（无法归因）{} 条**｜未到期 {} 条",
+        t.attributable(),
+        t.watch_only,
+        t.no_decision,
+        t.pending
+    ));
+    // 一句话判读（照实说，不美化）。
+    if t.attributable() == 0 {
+        out("    → 可归因样本为 0：**现在还得不出任何关于规则的结论**（不是「规则没问题」）。");
+    } else {
+        let rule_err = t.wrong_done + t.wrong_avoided;
+        out(&format!(
+            "    → 规则错 {} 条 / 执行错（建议对但错过）{} 条 —— {}",
+            rule_err,
+            t.right_missed,
+            if t.right_missed > t.wrong_done {
+                "**主要问题是执行**：规则说得对但没照做，先修执行纪律，别急着改规则"
+            } else if t.wrong_done > t.right_missed {
+                "**主要问题是规则**：照做了却亏，该收紧规则而不是怪自己没执行"
+            } else {
+                "两类相当，样本还小，别急着下结论"
+            }
         ));
     }
     if n_missing > 0 {
@@ -4854,6 +5039,96 @@ mod tests {
         );
     }
 
+    #[test]
+    fn decision_done_recognises_both_writers_and_fails_closed() {
+        // kb decide 写侧的「已做/未做」与用户手写的「我做了/我没做」都要认。
+        assert_eq!(decision_done("已做"), Some(true));
+        assert_eq!(decision_done("未做"), Some(false));
+        assert_eq!(decision_done("我做了，但只做了一半"), Some(true));
+        assert_eq!(decision_done("我没做"), Some(false));
+        assert_eq!(decision_done("没做，价格没到"), Some(false));
+        // 🔴 fail-closed：认不出来一律 None ⇒ 归「无法归因」，**不许默认成「做了」**。
+        assert_eq!(decision_done(""), None);
+        assert_eq!(decision_done("   "), None);
+        assert_eq!(decision_done("再想想"), None);
+        assert_eq!(decision_done("也许吧"), None);
+    }
+
+    #[test]
+    fn classify_attribution_separates_rule_error_from_execution_error() {
+        use Attribution::*;
+        // long：涨了才对。
+        assert_eq!(
+            classify_attribution("long", Some(0.03), Some("已做")),
+            RightDone
+        );
+        assert_eq!(
+            classify_attribution("long", Some(0.03), Some("未做")),
+            RightMissed
+        );
+        assert_eq!(
+            classify_attribution("long", Some(-0.03), Some("已做")),
+            WrongDone
+        );
+        assert_eq!(
+            classify_attribution("long", Some(-0.03), Some("未做")),
+            WrongAvoided
+        );
+        // short：**跌了才对** —— 方向判反就会把「规则对」记成「规则错」。
+        assert_eq!(
+            classify_attribution("short", Some(-0.03), Some("已做")),
+            RightDone
+        );
+        assert_eq!(
+            classify_attribution("short", Some(0.03), Some("已做")),
+            WrongDone
+        );
+        assert_eq!(
+            classify_attribution("short", Some(-0.03), Some("未做")),
+            RightMissed
+        );
+        // watch：不给方向 ⇒ 单列，绝不充命中率。
+        assert_eq!(
+            classify_attribution("watch", Some(0.5), Some("已做")),
+            WatchOnly
+        );
+        // 决定缺失 / 认不出来 ⇒ 无法归因（不是「没做」）。
+        assert_eq!(classify_attribution("long", Some(0.03), None), NoDecision);
+        assert_eq!(
+            classify_attribution("long", Some(0.03), Some("")),
+            NoDecision
+        );
+        assert_eq!(
+            classify_attribution("long", Some(0.03), Some("再想想")),
+            NoDecision
+        );
+        // 未到期 / 停牌取不到价 ⇒ 待观察，不猜。
+        assert_eq!(classify_attribution("long", None, Some("已做")), Pending);
+    }
+
+    #[test]
+    fn attribution_tally_counts_and_separates() {
+        let mut t = AttributionTally::default();
+        for a in [
+            Attribution::RightDone,
+            Attribution::RightDone,
+            Attribution::RightMissed,
+            Attribution::WrongDone,
+            Attribution::NoDecision,
+            Attribution::WatchOnly,
+            Attribution::Pending,
+        ] {
+            t.add(a);
+        }
+        assert_eq!(t.total(), 7, "七类一个都不能丢");
+        assert_eq!(
+            t.attributable(),
+            4,
+            "可归因 = 2×2 表内 = 4（不含决定缺失/watch/未到期）"
+        );
+        assert_eq!(t.right_done, 2);
+        assert_eq!(t.no_decision, 1);
+    }
     #[test]
     fn parse_id_list_handles_commas_spaces_and_brackets() {
         assert_eq!(parse_id_list("A-1"), vec!["A-1"]);
