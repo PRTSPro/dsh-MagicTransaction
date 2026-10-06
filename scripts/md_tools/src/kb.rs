@@ -3382,6 +3382,11 @@ struct FindFile {
     rel: String,
     path: PathBuf,
     hits: Vec<usize>,
+    // 路径（=卡片标题）本身命中了搜索词。展示时**排前面**：
+    // 标题里有这个词，比正文里偶然出现一次强得多。
+    // 2026-10-06 判据实测踩到：不做这个排序时，名为「汇率式陷阱」的卡
+    // 因为落在 70-实操/（字典序靠后）被 --limit 3 挤出结果，recall@3 判红。
+    path_hit: bool,
 }
 
 fn cmd_find(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
@@ -3482,9 +3487,13 @@ fn cmd_find(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             rel,
             path: p.clone(),
             hits,
+            path_hit,
         });
     }
 
+    // 展示排序：**标题（路径）命中优先**，其次按路径字典序（grep 的确定性）。
+    // 为什么：字典序会把「标题里就有这个词」的卡压到后面（实测把丛书名卡挤出 --limit 3）。
+    groups.sort_by(|x, y| y.path_hit.cmp(&x.path_hit).then_with(|| x.rel.cmp(&y.rel)));
     let shown: Vec<&FindFile> = groups
         .iter()
         .take(if a.limit == 0 { usize::MAX } else { a.limit })
