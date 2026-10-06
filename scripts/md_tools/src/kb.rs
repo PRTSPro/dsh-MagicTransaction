@@ -3683,7 +3683,7 @@ pub fn cmd_kb(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "review" => cmd_review(&rest),
         "" => {
             out(
-                "usage: md_tools kb <stats|search|find|advise|log|review|decide> [...]\n  stats                                    库体检（卡片数/分级/来源完整性 + 建议台账进度）\n  search TEXT [--level L] [--tag T] [--limit N]  检索（BM25 候选）\n  find PATTERN [--glob] [--context N] [--limit N]  grep 优先：路径+行号+行窗（证据位置）\n  advise --code C --dir long|short|watch [--stop P] [--reason R]   建议（自动落盘 90-日志/建议/）\n  log [--days N]                           建议台账清单（只读文件，不连库）\n  review [--days N]                        到期复查：D+1/D+5/D+20 前瞻收益（只读 biz，按卡内基准日算）",
+                "usage: md_tools kb <stats|search|find|advise|log|review|decide> [...]\n  stats                                    库体检（卡片数/分级/来源完整性 + 建议台账进度）\n  search TEXT [--level L] [--tag T] [--limit N]  检索（BM25 候选）\n  find PATTERN [--glob] [--context N] [--limit N]  grep 优先：路径+行号+行窗（证据位置）\n  advise --code C --dir long|short|watch [--stop P] [--reason R]   建议（自动落盘 90-日志/建议/）\n  log [--days N]                           建议台账清单（只读文件，不连库）\n  review [--days N]                        到期复查：D+1/D+5/D+20 前瞻收益（只读 biz，按卡内基准日算）\n  decide --date D --code C [--seq N] (--did|--not) [--why T]  回填「做没做」——归因闭环的输入（决定文件不覆盖）",
             );
             Ok(())
         }

@@ -12,7 +12,7 @@
 > **统一结构 2026-09-26 起**：SKILL.md=铁律+任务路由（**上限 120 行**，与体检脚本阈值同值；
 > 2026-10-01 全项目 review 统一三处口径——此前 AGENTS.md 写 ≤100、体检脚本 120、技能体系.md 120，
 > 使 100~120 成为拿不到任何反馈的静默区），细节在各自 `references\` 按需读）：
-> `data-cli`（数据层：日更十步/七子命令/status 判读/查询与质检）、`backup-cli`（备份：快照子命令/数据层锚点/auto 自动备份/hook 计划任务/恢复与演练）、`strategy-dev`（策略文件：建/改/迭代、loop 研发循环、信号模式与契约）、`backtest-cli`（回测规范：数据源 lake 双视图（后复权信号＋原始价撮合）/除权除息会计层（xdxr）/五件套、产物与复现、研究统计；kline 冻结库与快照均已退役）、`pool-cli`（股票池：pool 十二子命令/区间制时点语义/pit 真伪判定/已知问题）、**`crypto-cli`（加密域：UTC 口径/三条硬边界/日更 ⑥b/回测目标方向协议/质检与运维）**、**`ann-cli`（公告域：全量公告/markdown 存档/日更 ⑧c·⑧d/投影契约/翻页与日期陷阱）**、`free-source-data`（免费数据源：源地图路由/四源接入配方/方法论与资产索引）、`doc-sync`（文档同步：事实基线探针/过期十六类处置/核验与提交）、**`deep-review`（全项目深度审查：分批编排（**并发≤4**）+ **结论强制落盘** + 分档对抗式证伪 + 分级 + 预算与收敛 DoD + 修复批次纪律）**、**`investment-desk`（投研台：知识库 `md_tools kb`（stats/search/advise/log/review）+ 下单前建议闭环 + 建议台账复查归因）**、`mtw`（交易模拟器控制台，输入 `/mtw`；仓库副本 `apps/sim_train/mtw.skill.md`，改完两边同步）。
+> `data-cli`（数据层：日更十步/七子命令/status 判读/查询与质检）、`backup-cli`（备份：快照子命令/数据层锚点/auto 自动备份/hook 计划任务/恢复与演练）、`strategy-dev`（策略文件：建/改/迭代、loop 研发循环、信号模式与契约）、`backtest-cli`（回测规范：数据源 lake 双视图（后复权信号＋原始价撮合）/除权除息会计层（xdxr）/五件套、产物与复现、研究统计；kline 冻结库与快照均已退役）、`pool-cli`（股票池：pool 十二子命令/区间制时点语义/pit 真伪判定/已知问题）、**`crypto-cli`（加密域：UTC 口径/三条硬边界/日更 ⑥b/回测目标方向协议/质检与运维）**、**`ann-cli`（公告域：全量公告/markdown 存档/日更 ⑧c·⑧d/投影契约/翻页与日期陷阱）**、`free-source-data`（免费数据源：源地图路由/四源接入配方/方法论与资产索引）、`doc-sync`（文档同步：事实基线探针/过期十六类处置/核验与提交）、**`deep-review`（全项目深度审查：分批编排（**并发≤4**）+ **结论强制落盘** + 分档对抗式证伪 + 分级 + 预算与收敛 DoD + 修复批次纪律）**、**`investment-desk`（投研台：知识库 `md_tools kb`（stats/search/find/advise/log/review/decide）+ 下单前建议闭环 + 建议台账复查归因）**、`mtw`（交易模拟器控制台，输入 `/mtw`；仓库副本 `apps/sim_train/mtw.skill.md`，改完两边同步）。
 
 > **技能资产化（2026-09-30）**：正本 = `.agents\skills\`（入 git、跨 Agent 通用）；Harness 侧镜像 = `.dsh\skills\`
 > （DSH 双根发现、同名技能自动去重）；**改动技能后必跑** `python scripts\v2\质检\技能体检.py`
@@ -463,21 +463,40 @@ review #56 的数，原写"16 个脚本"曾把 `lakedb.py` 里的**定义**也�
   `kb`（**投资知识库 + 投研台，2026-10-06 新增**，`scripts\md_tools\src\kb.rs`）：
   `stats [--vault DIR]`（库体检：**三分计数** 纳入检索 / 显式排除 `kb_index:false` / **解析失败**（含原文 warnings）
   + decide 签字统计 + 台账进度）/
-  `search TEXT [--level L] [--tag T] [--limit N]`（**自建中文 bigram + BM25**，k1=1.2/b=0.75；
-  ⚠️ 本机 **无 fts 扩展**且离线装不了，故不依赖任何全文索引扩展）/
-  `advise --code C --dir long|short|watch [--stop P] [--price P] [--hold-days N] [--asof YYYYMMDD]`
+  `search TEXT [--level L] [--tag T] [--limit N]`（**自建中文 bigram + BM25**，k1=1.2/b=0.75，`--limit` 缺省 8；
+  🔴 **本机是有 fts 扩展的**（2026-10-06 当场实测：`INSTALL fts` + `LOAD fts` 成功，duckdb 1.5.5）——
+  不用它的**真原因**是**中文不可用**：默认参数查「市场情绪」返回**空**；调参后能召回但 `regex` 模式把整段 CJK
+  当**一个 token**（查「市场情绪」命中「市场情绪指标梳理」却漏「…周报：市场情绪仍偏强」）；上游
+  `opensearch_standard` 分词器只在更新的扩展构建里 ⇒ 自建 bigram 索引，不依赖全文索引扩展）/
+  `find PATTERN [--glob G] [--context N] [--path-only] [--case]`（**grep 优先通道**：逐行字面匹配，给
+  **绝对路径 + 绝对行号 + 行窗**，可直接喂 `read` 的 offset；空格分词 = **AND**；缺省只搜正文，
+  `--path-only` 改为只认路径（标题/日期/机构）。🔴 **检索路由：先 `find` 定位、再 `search` 补语义** ——
+  外部预注册研究实测：用摘要索引路由，金标文档定位率仅 **52.0%**，而 grep 是 **80.4%**（端到端 47.1% vs 72.5%），
+  机理是 **44% 的问题与自己的摘要没有任何共同词** ⇒ 拿摘要当路由会把人指到错文件）/
+  `advise --code C --dir long|short|watch [--stop P] [--price P] [--hold-days N] [--reason R] [--asof YYYYMMDD] [--with-baserate]`
   （**下单前建议**：市场状态数字 + 底线集裁决 + 检索证据 + 反向论证；rc=1 表示触及底线拒），
-  `review [--days N]`（台账复查：按**卡内基准日 + 交易日历**算 D+1/D+5/D+20 真实前瞻收益），
-  `log`（台账状态）。—— vault 在 `E:\投资知识库\`（**独立 git 仓**，DEC-6），可用 `ADATA_KB_VAULT` 或 `--vault` 覆盖；
-  🔴 **基率默认关闭**（`--with-baserate` 才启用，且输出标注**不得据此下单**）—— 原因见设计方案 §11.3：
- 原口径用「下一个同类事件」当持有期末，两事件最大间隔 **2003 天** ⇒ 报出的极值实为跨年总涨跌，均值不可信；
+  `log [--days N]`（台账状态）、`review [--days N]`（台账复查：按**卡内基准日 + 交易日历**算 D+1/D+5/D+20 真实前瞻收益）、
+  `decide --date D --code C [--seq N] (--did|--not) [--why T]`（**回填「做没做」**——归因闭环的输入：
+  没有它就分不清「规则错」与「执行错」；只对**已存在**的建议台账回填，且**默认不覆盖**）。
+  —— vault 在 `E:\投资知识库\`（**独立 git 仓**，DEC-6），可用 `ADATA_KB_VAULT` 或 `--vault` 覆盖；
+  🕐 **保质期已被消费**（2026-10-06）：`review_by` 早于参照日即标 `⏳ ⚠ 已过保质期 N 天`，`--json` 给
+  `shelf_life_days`（有符号）与 `expired`；参照日 = `kb search` 用今天、`kb advise` 用**基准日**
+  （同一张 2018-11-27 的研报卡：今天看「已过期 2772 天」，`--asof 20190115` 看「还剩 43 天」）；
+  🔴 **知识前视闸门**：`--asof` 回看时知识库**也**按知识日期（研报卡 id 前缀 `RP-YYYYMMDD`）截断到基准日，
+  被滤条数**显式上报**；`METHOD/PRAC/DISC` 这类方法论与纪律卡无时点、任何基准日都可用。
+  ⚠️ **检索面去噪**（2026-10-06）：卡模板行（行级 DF ≥30% 的重复行）**不入 snippet**；结果做
+  **标题系列多样性**（同系列在前段最多 2 条、不足则回填）—— 实测查「市场情绪」原本 top5 全是同系列周报。
+  🔴 **基率默认关闭**（`--with-baserate` 才启用，且输出标注**不得据此下单**）—— 2026-10-06 本人拍定；
+  原口径用「下一个同类事件」当持有期末、两事件最大间隔 **2003 天**，报出的极值实为跨年总涨跌 ——
+  **该口径已修**（固定持有期 = 事件后第 N 个**交易日** + 全市场基准对照 + 分位数 + 前后半段稳定性 +
+  幸存者偏差声明）；修完**仍默认关**，因为它是「历史同形态的分布」而不是对未来的判断。
   `--asof` **必须恰好是该标的的一根 bar**，否则 `rejected` rc=1，**绝不静默退到最近一天**（防前视）；
   ⚠️ **收益率一律用后复权价**（`day_adj`）；真实价 = `close / raw_adj_factor.adj_factor`，
   且两表 `trade_date` **一个是 DATE 一个是 VARCHAR 'YYYYMMDD'**（2026-10-06 实测炸过）。
   设计正本：`工作区\投资知识库_20261006\设计方案_20261006.md`（DEC-1~DEC-13）；技能：`.agents\skills\investment-desk\`）/
   全部支持 `--json`（envelope schema=1 走 stdout）+ 退出码 0/1/2/3（bad_args→2 / rejected·db_locked→1）；
   未知参数 fail fast（不再静默忽略）；**子命令级 `--help` 可用（2026-09-30 CLI 审计后补齐，退出 0）**
-- 四环（全部经 build.py 包装，实测基线）：编辑环 check（0.5~0.8 秒）→ 验证环 test --release（**2026-10-06 实测：workspace 全 target 共 236 例**，其中 md_tools **72**（含 kb.rs 新增 18 例）/ 0 失败；耗时 ≈31 秒）→
+- 四环（全部经 build.py 包装，实测基线）：编辑环 check（0.5~0.8 秒）→ 验证环 test --release（**2026-10-06 实测：workspace 全 target 共 249 例**（md_tools 87 / sim_core 52 / strategy 85 / 集成 24 / sim_train 1），其中 kb.rs **48 例** / 0 失败；耗时 ≈32 秒）→
   lint 门 clippy --release + 格式门 fmt -- --check → 交付环 build --release（增量 6.6 秒 / no-op 0.6 秒）
 - **dev profile 全面禁用**：碰 dev = DuckDB C++ 冷编 10~30 分钟 + 7.4 GB —— build.py 硬性拦截
   （强制注入 --release、拒绝 --profile dev、拒绝 cargo clean、锁死 CARGO_TARGET_DIR）

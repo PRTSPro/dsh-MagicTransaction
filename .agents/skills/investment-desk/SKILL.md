@@ -27,6 +27,9 @@ whenToUse: '当用户说「查查知识库/有没有这条知识/我的仓位纪
    要**原样回显并请用户纠正**；理解错了当场改，不许默默按自己的理解走。
 7. **过期知识显式标注**：引用任何卡片前看 `review_by`；早于今天即写「已过期未复核」（§7(b)），
    **不许**把过期结论当现状（研报卡按发布日 +1 年设保质期，历史研报**必然**已过期）。
+   **机器侧已支持**（2026-10-06）：人读视图直接打「⏳ ⚠ 已过保质期 N 天」，`--json` 给 `shelf_life_days`
+   （有符号，负 = 已过期）与 `expired`。⚠️ **参照日不是今天**：`kb search` 用今天、`kb advise` 用**基准日** ——
+   同一张 2018-11-27 的研报卡，今天看「已过期 2772 天」，`--asof 20190115` 看「还剩 43 天」。
 8. **Agent 只 create/append，不静默改已有卡片**（DEC-6）：行情/财务/指标/公告**事实**禁止入正文，
    只存"哪张表怎么算"的指针；写入走 `scripts\v2\落地\知识库入库.py`（.tmp → 原子替换）。
 9. **运行记录不是知识卡，但也绝不许"静默消失"**（2026-10-06 lead 定案）：建议台账等日志类 `.md` 必须带
@@ -38,9 +41,11 @@ whenToUse: '当用户说「查查知识库/有没有这条知识/我的仓位纪
 | 场景 | 走哪条 |
 |:--|:--|
 | 给了标的 + 方向/纪律疑问（"这个能做吗"） | **`kb advise`**（下单前必跑）：底线集裁决 + 市场数字 + 命中纪律/背景 |
-| "库里有关于 X 的吗" / 找方法论 / 找纪律原文 | `kb search`（先 `--level decide` 找约束，再 `--level inform` 找背景） |
+| 找库里的知识 / 找方法论 / 找纪律原文 | **先 `kb find` 定位、再 `kb search` 补语义**（路由理由见 §2 末） |
+| 已知一句原文或术语，要找它**出现在哪个文件哪一行** | **`kb find PATTERN`**（grep 优先：绝对路径 + 绝对行号 + 行窗，可直接喂 `read` 的 offset） |
 | 库体检 / 有无腐烂（无来源、过期、未签字、口径漂移） | `md_tools kb stats` + `python scripts\v2\质检\知识库质检.py` |
-| 回看建议、D+1/D+5/D+20 到期复查 | `kb log` / `kb review`（task-1 交付；`md_tools kb --help` 未列出即**未上线**） |
+| 回看建议、D+1/D+5/D+20 到期复查 | `kb log` / `kb review`（按**卡内基准日 + 交易日历**算，不读系统时钟） |
+| **回填「我做没做」**（归因闭环的输入） | **`kb decide --date D --code C [--seq N] (--did|--not) [--why T]`** —— 只对**已存在**的建议台账回填，**默认不覆盖**（决定是事实记录，静默改写会让归因失真） |
 | 入库新知识（研报/公告/实操/外部资料） | `scripts\v2\落地\知识库入库.py`（先读 `references\口径与陷阱.md` 的入库判据） |
 | 库外事实（源协议、法规、行业惯例、有没有现成轮子） | **联网** `web_search`/`web_fetch` → 标 `[外部: URL + 抓取时间]`，快照入 `90-日志\`；能本机实测的**先本机实测** |
 | 行情/财务/指标/公告**事实数据** | 走 `data-cli`（本技能只存指针、不复制） |
@@ -57,6 +62,8 @@ $KB  = E:\投资知识库                                            # vault；-
 |:--|:--|:--|
 | stats | `md_tools kb stats [--vault DIR] [--json]` | `n_cards`=**纳入检索**（另 `n_cards_total`/`n_excluded`/`n_parse_failed`）、分级/`no_source`/`decide_signed`（**只数纳入**）+ 台账进度 `ledger{}`；只读、秒级 |
 | search | `md_tools kb search TEXT [--level decide|inform] [--tag T] [--limit N] [--vault DIR] [--json]` | **`--limit` 缺省 8**；TEXT 可多段（空格拼接）；无 `--json` 时人读表 |
+| find | `md_tools kb find PATTERN [--glob G] [--fm] [--path-only] [--case] [--level L] [--tag T] [--context N] [--limit N] [--vault DIR] [--json]` | **grep 优先通道**：逐行**字面**匹配；**空格分词 = AND**；缺省只搜正文（`--fm` 含 frontmatter、`--path-only` 只认路径即标题/日期/机构）；输出**绝对路径 + 绝对行号 + 行窗**（`--context` 缺省 2），可直接喂 `read` 的 offset |
+| decide | `md_tools kb decide --date D --code C [--seq N] (--did|--not) [--why T] [--force] [--vault DIR] [--json]` | **回填决定**。只对已存在的建议台账回填（否则 rc=1 拒，不造孤儿记录）；已存在决定**默认拒绝覆盖**（`--force` 才改）；未填原因写成「（未说明）」而不是留空 |
 | advise | `md_tools kb advise --code C --dir long|short|watch [--reason R] [--price P] [--stop S] [--hold-days N] [--asof YYYYMMDD] [--with-baserate] [--vault DIR] [--json]` | `--code`/`--dir` **必填**（其余可空）；骨架 `parsed/verdict/as_of/market/baserate/rules/evidence/informs/disconfirm/provenance`，**缺字段=bug** |
 | log | `md_tools kb log [--days N] [--json]` | 台账清单（只读文件、**不连库**）；task-1 交付 |
 | review | `md_tools kb review [--days N] [--json]` | D+1/D+5/D+20 复查（只读 biz）；到期判定 = 卡里基准日 + 交易日历，**不读系统时钟**（可复现） |
@@ -66,6 +73,15 @@ $KB  = E:\投资知识库                                            # vault；-
   **rc=1 不是"命令出错"，是"不许做"**：照实转述 `rules[].detail`，不许绕过、不许重跑凑通过。
 - 建议自动落 `90-日志\建议\`（task-1 起；落盘失败只 WARN、不影响建议本身，JSON 回显 `ledger.log_path/error`）。
 
+- 🔴 **为什么检索要 grep 优先**（外部预注册研究实测，不是偏好）：用**人工/模型写的摘要索引**去路由，
+  金标文档定位率只有 **52.0%**，而 search-then-read（grep）是 **80.4%**；端到端准确率 47.1% vs **72.5%**，
+  错误率 52.9% vs **27.5%**。机理是 **44% 的问题与自己的金标摘要没有任何共同词** —— 索引会把 Agent 指到**错文件**。
+  ⇒ 先用 `kb find` 拿到真实文件与行号（可核对），再用 `kb search` 补 BM25 语义召回。
+- 🔴 **知识前视闸门**（2026-10-06）：`kb advise --asof D` 回看时，知识库**也**会按知识日期
+  （研报卡 id 前缀 `RP-YYYYMMDD`）**截断到基准日**，被滤条数**显式上报**（「⏳ 另有 N 条知识因发布于基准日之后被排除」）。
+  `METHOD/PRAC/DISC` 这类方法论与纪律卡无时点、任何基准日都可用。**引用历史结论前先确认它当时已经存在。**
+- ⚠️ **检索面去噪**：卡片模板行（行级 DF ≥ 30% 的重复行）**不入 snippet**；结果做**标题系列多样性**
+  （同系列在前段最多 2 条、不足则回填）。所以看到「同系列只出现 2 条」不是漏检，是排序偏好。
 ## 3. 输出骨架（照抄顺序，别自创）
 
 1. `parsed` **回显**（铁律 6）→ 2. `verdict`（pass/warn/reject/insufficient）+ `as_of` →

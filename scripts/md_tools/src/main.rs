@@ -92,9 +92,13 @@ fn usage_text() -> String {
   mirror        (已退役 2026-09-29:指标库 lake 化后消费侧直连 ducklake_ind(MVCC),调用即 rejected)
   status        [--json]  全链路数据新鲜度（只读，秒级）
   kb            stats  [--vault DIR] [--json]        投资知识库体检（卡片数/分级/来源完整性）
-                search TEXT [--level L] [--tag T] [--limit N]      知识库检索（自建中文 bigram + BM25）
-                advise --code C --dir long/short/watch [--stop P] [--reason R] [--json]
-                                                      投研建议：事件基率 + 底线集裁决（只读 biz，不联网）
+                search TEXT [--level L] [--tag T] [--limit N]  关键词检索（自建中文 bigram + BM25；同系列去重）
+                find PATTERN [--glob G] [--context N] [--path-only]  逐行字面检索（grep 优先：绝对路径+行号+行窗）
+                advise --code C --dir long/short/watch [--stop P] [--reason R] [--asof D] [--json]
+                                                      投研建议：市场状态 + 底线集裁决 + 检索证据（只读 biz，不联网）
+                log    [--days N] [--json]            建议台账清单（只读文件，不连库）
+                review [--days N] [--json]            到期复查：D+1/D+5/D+20 真实前瞻收益（只读 biz，按卡内基准日）
+                decide --date D --code C [--seq N] (--did|--not) [--why T]  回填「做没做」（归因闭环输入）
   crypto        status   [--json]                    加密数据层水位/规模（第 7 个库 ducklake_crypto）
                 query    --symbol S [--freq 1m|1d|…] [--start D] [--end D]
                          [--out FILE.parquet|.csv] [--limit N] [--json]
