@@ -67,6 +67,8 @@ const ADVISE_LOG_SUBDIR: &str = "90-日志/建议";
 /// 决定回填目录（§6）：V0 无程序写方（用户手写一句话）。
 /// 判定「已回填」= 该目录下存在以建议卡 stem 开头的文件，见 decision_matches。
 const DECISION_SUBDIR: &str = "90-日志/决定";
+/// 运行记录根目录（月报等放这里，**不属于**建议台账目录）。
+const LOG_ROOT_SUBDIR: &str = "90-日志";
 /// 落盘抢占序号的重试上限（正常路径第 1 次就成功；上限只防死循环）。
 const MAX_SEQ_TRIES: u32 = 1000;
 /// 本机时区固定 +08:00（Asia/Shanghai，无夏令时）。项目日期口径同此。
@@ -3745,17 +3747,39 @@ struct HorizonOut {
 struct ListArgs {
     json: bool,
     days: Option<i64>,
+    /// 月度报告：只留**建议日**落在该月的卡（`YYYY-MM`）。与 --days 互斥。
+    month: Option<String>,
+    /// 把报告落盘成 markdown（`90-日志/月报/YYYY-MM.md`）。需配合 --month。
+    write: bool,
 }
 
 fn parse_list_args(args: &[String], cmd: &str) -> Result<ListArgs, Box<dyn std::error::Error>> {
     let mut a = ListArgs {
         json: args.iter().any(|x| x == "--json"),
         days: None,
+        month: None,
+        write: args.iter().any(|x| x == "--write"),
     };
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--json" => i += 1,
+            "--write" => i += 1,
+            "--month" => {
+                let v = take_val(args, i + 1, "--month")?.to_string();
+                // 严格 YYYY-MM —— 松校验会让 "2026-1" 静默匹配不到任何卡：
+                // 用户看到的是「本月 0 条」，而不是「你参数写错了」。
+                let b = v.as_bytes();
+                let ok = v.len() == 7
+                    && b[4] == b'-'
+                    && b[..4].iter().all(u8::is_ascii_digit)
+                    && b[5..].iter().all(u8::is_ascii_digit);
+                if !ok {
+                    return Err(format!("bad_args: --month 必须是 YYYY-MM，实际 {v:?}").into());
+                }
+                a.month = Some(v);
+                i += 2;
+            }
             "--vault" => i += 2,
             "--days" => {
                 let v: i64 = take_val(args, i + 1, "--days")?
@@ -3771,6 +3795,116 @@ fn parse_list_args(args: &[String], cmd: &str) -> Result<ListArgs, Box<dyn std::
         }
     }
     Ok(a)
+}
+
+/// 月度报告正文（markdown）。**只写算得出来的事实**，算不出来的显式写「样本不足」——
+/// 报告的价值在于留痕，不在于好看。
+fn month_report_md(
+    month: &str,
+    n_rows: usize,
+    n_matured: usize,
+    stats: &[HorizonStat],
+    t: &AttributionTally,
+    n_missing: usize,
+) -> String {
+    let mut m = String::new();
+    m.push_str(&format!("# 月度归因报告 {month}\n\n"));
+    m.push_str("> 由 `md_tools kb review --month --write` 生成（运行记录，**不是知识卡**：\n");
+    m.push_str("> `kb_index: false` ⇒ 不进检索面，但仍计入库）。\n\n");
+    m.push_str(&format!(
+        "- 本月建议 **{n_rows}** 条｜至少一个窗口到期 {n_matured} 条｜决定未回填 {n_missing} 条\n"
+    ));
+    m.push_str("\n## 前瞻收益（只统计 long/short；watch 无方向不计入命中率）\n\n");
+    m.push_str("| 前瞻 | N | watch | 无数据 | 命中率 | 均值 | 中位 | 最差 |\n|:--|--:|--:|--:|--:|--:|--:|--:|\n");
+    for s in stats {
+        let hr = if s.n > 0 {
+            format!("{:.1}%", s.hit * 100.0)
+        } else {
+            "—".to_string()
+        };
+        m.push_str(&format!(
+            "| D+{} | {} | {} | {} | {} | {} | {} | {} |\n",
+            s.h,
+            s.n,
+            s.n_watch,
+            s.n_nodata,
+            hr,
+            fmt_pct(s.mean),
+            fmt_pct(s.median),
+            fmt_pct(s.worst)
+        ));
+    }
+    m.push_str(&format!(
+        "\n## 归因（D+{} 个交易日；方向命中 × 做没做）\n\n",
+        ATTRIB_HORIZON
+    ));
+    m.push_str("|  | 做了 | 没做 |\n|:--|--:|--:|\n");
+    m.push_str(&format!(
+        "| **建议对** | {} | {} 执行错 |\n",
+        t.right_done, t.right_missed
+    ));
+    m.push_str(&format!(
+        "| **建议错** | {} 规则错 | {} 避损 |\n\n",
+        t.wrong_done, t.wrong_avoided
+    ));
+    m.push_str(&format!(
+        "- 可归因 {} 条｜watch 不给方向 {} 条｜**决定缺失（无法归因）{} 条**｜未到期 {} 条\n",
+        t.attributable(),
+        t.watch_only,
+        t.no_decision,
+        t.pending
+    ));
+    // 判读照实说 —— 样本不足时**不许**写成「规则没问题」。
+    m.push_str("\n## 判读\n\n");
+    if t.attributable() == 0 {
+        m.push_str(
+            "- 可归因样本为 0：**现在还得不出任何关于规则的结论**（不是「规则没问题」）。\n",
+        );
+    } else if t.right_missed > t.wrong_done {
+        m.push_str("- **主要问题是执行**：规则说得对但没照做 —— 先修执行纪律，别急着改规则。\n");
+    } else if t.wrong_done > t.right_missed {
+        m.push_str("- **主要问题是规则**：照做了却亏 —— 该收紧规则，而不是怪自己没执行。\n");
+    } else {
+        m.push_str("- 规则错与执行错相当，**样本还小，别急着下结论**。\n");
+    }
+    m
+}
+
+/// 落盘月度报告。**必须带 frontmatter + `kb_index: false`** ——
+/// 月报是**运行记录**不是知识卡：没有这行会被 `kb stats` 计入「纳入检索」，
+/// 并因无 `source.ref` 触发门禁 K3 判红（本库最容易踩的一条，见技能 references §1）。
+/// **已存在则不覆盖** —— 月报是留痕，不许被静默改写（要改先自己删）。
+fn write_month_report(root: &Path, month: &str, body: &str) -> Result<String, String> {
+    // ⚠️ **不能**用 ADVISE_LOG_SUBDIR —— 它是 `90-日志/建议` 整段，拼出来会落进
+    // `90-日志/建议/月报/`（月报不属于建议台账目录）。2026-10-06 端到端实测抓到。
+    let dir = root.join(LOG_ROOT_SUBDIR).join("月报");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("建目录失败：{e}"))?;
+    let path = dir.join(format!("{month}.md"));
+    if path.exists() {
+        return Err(format!(
+            "已存在，不覆盖：{}",
+            path.to_string_lossy().replace('\\', "/")
+        ));
+    }
+    let text = format!(
+        "---\nid: 'RPT-{month}'\ntitle: '月度归因报告 {month}'\nlevel: 'inform'\n\
+         tags: ['月报', '归因', '运行记录']\nsource:\n  kind: 'self'\n  \
+         ref: 'kb review --month {month} --write'\nkb_index: false\nvolatile: false\n\
+         verifiable: false\nstatus: 'active'\n---\n\n{body}"
+    );
+    std::fs::write(&path, text).map_err(|e| format!("写失败：{e}"))?;
+    Ok(path.to_string_lossy().replace('\\', "/"))
+}
+
+/// --month 过滤：`advice_date` 形如 `YYYY-MM-DD` ⇒ 前缀匹配 `YYYY-MM`。
+///
+/// 为什么按**建议日**分组而不是基准日：月度报告回答的是「**这个月我被建议了什么、结果如何**」，
+/// 而基准日可能落在上个月（月底信号次日执行）——按基准日分组会把这些漏掉。
+fn filter_month(entries: &mut Vec<LedgerEntry>, month: Option<&str>) {
+    let Some(m) = month else {
+        return;
+    };
+    entries.retain(|e| e.advice_date.starts_with(m));
 }
 
 /// --days 过滤：只留建议日在「台账内最新建议日 − N 个自然日」之后的卡。
@@ -3950,7 +4084,14 @@ fn cmd_review(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         out(&format!("WARN: {w}"));
     }
     let n_all = entries.len();
+    if a.month.is_some() && a.days.is_some() {
+        return Err(
+            "bad_args: --month 与 --days 互斥（一个是绝对月份、一个是相对天数，叠加只会让人看不懂）"
+                .into(),
+        );
+    }
     filter_days(&mut entries, a.days);
+    filter_month(&mut entries, a.month.as_deref());
     if entries.is_empty() {
         // 空台账不连库：没卡不是故障，也别为此付一次 biz 挂载成本
         if a.json {
@@ -3967,7 +4108,16 @@ fn cmd_review(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 "复查建议台账 {}",
                 log_dir.to_string_lossy().replace('\\', "/")
             ));
-            out("  （空）还没有建议卡可复查 —— 跑一次 md_tools kb advise 会自动落盘。");
+            // 「本域为空」与「筛选后为空」是两件事 —— 混成一句会让人以为台账丢了卡。
+            match (&a.month, a.days, n_all) {
+                (Some(m), _, n) if n > 0 => out(&format!(
+                    "  （该月为空）{m} 没有落在**建议日**上的卡；台账共 {n} 张，去掉 --month 可看全部。"
+                )),
+                (_, Some(d), n) if n > 0 => out(&format!(
+                    "  （窗口内为空）最近 {d} 天没有建议卡；台账共 {n} 张，去掉 --days 可看全部。"
+                )),
+                _ => out("  （空）还没有建议卡可复查 —— 跑一次 md_tools kb advise 会自动落盘。"),
+            }
         }
         return Ok(());
     }
@@ -4125,12 +4275,15 @@ fn cmd_review(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     ));
     out("  到期判定 = **卡里记的基准日** + 交易日历（不读系统时钟，可复现）");
     out(&format!(
-        "  卡片 {} 张（台账共 {} 张，--days={}）｜至少一个窗口到期 {} 张｜全未到期 {} 张｜基准日缺失/非法 {} 张｜决定未回填 {} 条",
+        "  卡片 {} 张（台账共 {} 张，{}）｜至少一个窗口到期 {} 张｜全未到期 {} 张｜基准日缺失/非法 {} 张｜决定未回填 {} 条",
         rows.len(),
         n_all,
-        a.days
-            .map(|d| d.to_string())
-            .unwrap_or_else(|| "全部".into()),
+        // 筛选条件必须回显 —— 不然「这个月怎么只有 3 条」会让人以为台账丢了卡。
+        match (&a.month, a.days) {
+            (Some(m), _) => format!("--month={m}"),
+            (None, Some(d)) => format!("--days={d}"),
+            (None, None) => "未筛选（全部）".into(),
+        },
         n_matured,
         rows.len() - n_matured,
         n_bad_base,
@@ -4260,6 +4413,16 @@ fn cmd_review(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
     out("");
     out("  口径：前瞻收益一律用 biz.day_adj **后复权**收盘价；D+N 是**交易日**，不是自然日。");
+    if a.write {
+        let Some(month) = a.month.as_deref() else {
+            return Err("bad_args: --write 需要配合 --month YYYY-MM".into());
+        };
+        let md = month_report_md(month, rows.len(), n_matured, &stats, t, n_missing);
+        match write_month_report(&root, month, &md) {
+            Ok(p) => out(&format!("  已落盘月报：{p}")),
+            Err(e) => out(&format!("WARN: 月报落盘失败（不影响上面的输出）：{e}")),
+        }
+    }
     Ok(())
 }
 
@@ -4276,7 +4439,7 @@ pub fn cmd_kb(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "review" => cmd_review(&rest),
         "" => {
             out(
-                "usage: md_tools kb <stats|search|find|advise|log|review|decide> [...]\n  stats                                    库体检（卡片数/分级/来源完整性 + 建议台账进度）\n  search TEXT [--level L] [--tag T] [--limit N]  检索（BM25 候选）\n  find PATTERN [--glob] [--context N] [--limit N]  grep 优先：路径+行号+行窗（证据位置）\n  advise --code C --dir long|short|watch [--stop P] [--reason R]   建议（自动落盘 90-日志/建议/）\n  advise --batch FILE.json              批量裁决（契约 A：任一被拒则 rc=1）\n  log [--days N]                           建议台账清单（只读文件，不连库）\n  review [--days N]                        到期复查：D+1/D+5/D+20 前瞻收益（只读 biz，按卡内基准日算）\n  decide --date D --code C [--seq N] (--did|--not) [--why T]  回填「做没做」——归因闭环的输入（决定文件不覆盖）",
+                "usage: md_tools kb <stats|search|find|advise|log|review|decide> [...]\n  stats                                    库体检（卡片数/分级/来源完整性 + 建议台账进度）\n  search TEXT [--level L] [--tag T] [--limit N]  检索（BM25 候选）\n  find PATTERN [--glob] [--context N] [--limit N]  grep 优先：路径+行号+行窗（证据位置）\n  advise --code C --dir long|short|watch [--stop P] [--reason R]   建议（自动落盘 90-日志/建议/）\n  advise --batch FILE.json              批量裁决（契约 A：任一被拒则 rc=1）\n  log [--days N]                           建议台账清单（只读文件，不连库）\n  review [--days N]                        到期复查：D+1/D+5/D+20 前瞻收益 + 归因 2×2（--month YYYY-MM 取整月、与 --days 互斥；--write 落盘月报）\n  decide --date D --code C [--seq N] (--did|--not) [--why T]  回填「做没做」——归因闭环的输入（决定文件不覆盖）",
             );
             Ok(())
         }
@@ -6106,6 +6269,37 @@ mod tests {
             1,
             "第一根 bar 也可以当基准"
         );
+    }
+
+    #[test]
+    fn filter_month_matches_advice_date_prefix_only() {
+        let mk = |ad: &str, asof: &str| LedgerEntry {
+            advice_date: ad.to_string(),
+            as_of: asof.to_string(),
+            ..Default::default()
+        };
+        let mut v = vec![
+            mk("2026-10-06", "2026-09-01"),
+            mk("2026-10-07", "2026-10-07"),
+            mk("2026-11-01", "2026-10-30"),
+        ];
+        // 按**建议日**分组：月底信号（建议日 11-01、基准日 10-30）算 11 月，不算 10 月。
+        // 这是刻意的 —— 月度报告回答的是「这个月我被建议了什么」，不是「这个月的行情」。
+        filter_month(&mut v, Some("2026-10"));
+        assert_eq!(
+            v.len(),
+            2,
+            "{:?}",
+            v.iter().map(|e| &e.advice_date).collect::<Vec<_>>()
+        );
+        assert!(v.iter().all(|e| e.advice_date.starts_with("2026-10")));
+        // 空月 ⇒ 全滤掉（不是报错）。
+        filter_month(&mut v, Some("2026-12"));
+        assert!(v.is_empty());
+        // None ⇒ 不过滤。
+        let mut v2 = vec![mk("2026-10-06", "")];
+        filter_month(&mut v2, None);
+        assert_eq!(v2.len(), 1);
     }
 
     #[test]
