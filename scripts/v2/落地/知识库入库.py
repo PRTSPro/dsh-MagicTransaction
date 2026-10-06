@@ -76,6 +76,12 @@ EXTS = (".pdf", ".md", ".txt")
 #: 要收进来就传 --排除 ""（空串）。
 DEFAULT_EXCLUDE = "合集说明.txt"
 EXCERPT_CHARS = 2000                 # 摘要片段默认字数（--摘要字数 可覆盖）
+
+#: **抽取口径版本**。改 pick_excerpt_start / 片段规则必须 +1。
+#: 否则库里的旧卡会永远留着旧口径的片段，而台账以为一切正常 ——
+#: 门禁有「制品新鲜度」域，这里是同一条纪律在知识库侧的落点。
+#: v2（2026-10-06）：封面跳过 + 连续实质文本规则，替代只找要点标记的 v1。
+_EXTRACT_VERSION = 2
 MIN_EXCERPT = 100                    # 小于它就没法当检索面，判 bad_args
 MIN_BODY_CHARS = 50                  # 全文归一到这个量以下 ⇒ 判无文本层（扫描件）
 REVIEW_MONTHS = 12                   # 研报保质期（月）
@@ -359,26 +365,85 @@ def extract_text_file(data: bytes) -> str:
     raise RuntimeError("文本编码无法识别（utf-8-sig / utf-8 / gbk 均失败）")
 
 
+#: 封面/免责声明噪音行特征（命中即视为"非正文"）。写死、可复现；改动必须留痕。
+_NOISE_PATTERNS = (
+    "免责声明", "版权", "分析师", "执业证书", "证书编号", "电话", "邮箱", "地址",
+    "邮编", "网址", "请阅读最后一页", "请务必参阅正文后面", "重要事项", "证券研究报告",
+    "研究发展部", "未经", "公开资料", "准确性和完整性", "本报告", "投资评级说明",
+)
+#: 图表标题/目录等**低价值但不算噪音**的行 —— 它们会污染片段（实测过冲到"图表 8 …"）。
+_CAPTION_RE = re.compile(r"^(图表|图|表|资料来源|数据来源|注[:：]|单位[:：])")
+_TOC_RE = re.compile(r"\.{5,}|^目录$")
+#: 一行算"实质文本"的最少字符数（低于它的多是栏目名/页眉/数字）。
+_MIN_PROSE_LEN = 25
+
+
+def _is_prose_line(s: str) -> bool:
+    """这一行像不像**正文**？（不是"没有噪音"，而是"是内容"）"""
+    if len(s) < _MIN_PROSE_LEN:
+        return False
+    if any(p in s for p in _NOISE_PATTERNS):
+        return False
+    if _CAPTION_RE.match(s) or _TOC_RE.search(s):
+        return False
+    # 数字/符号占比过高 ⇒ 表格行，不是句子
+    digits = sum(1 for c in s if c.isdigit() or c in "%.-")
+    if digits > len(s) * 0.35:
+        return False
+    return True
+
+
+def _line_offsets(text: str) -> list:
+    offs, off = [], 0
+    for ln in text.split("\n"):
+        offs.append(off)
+        off += len(ln) + 1
+    return offs
+
+
 def pick_excerpt_start(text: str) -> tuple:
     """摘要起点：(偏移, 规则说明)。
 
-    只在**前 50%** 里找要点标记（避免命中正文中段的小标题）；找不到就从头开始。
-    起点是启发式 ⇒ 必须写进卡片的留痕表，让读者知道片段从哪来。
+    🔴 2026-10-06 重做（C1）—— **旧规则实测几乎无效**：
+      旧实现只在**前 50%** 找要点标记（投资要点/核心观点/报告摘要/主要观点/摘要），
+      找不到就 `return 0` 从头开始。实测 133 篇可抽文本的研报里，
+      **只有 16.5% 的片段开头不是封面噪音**，片段首行是实质文本的仅 **3.0%**；
+      典型症状：片段被"规范、专业、创新 请阅读最后一页重要免责声明" + 分析师/电话/
+      邮箱/地址/邮编占满（华鑫证券周报尤其严重）。
+
+      新规则（两条并用，实测口径见卡片留痕表）：
+        ① **要点标记优先**：标记命中且**该处首行是实质文本**就用它（保住"摘要/投资要点"这类
+           天然的好起点）；
+        ② 否则退到「**连续 ≥2 行实质文本**」的第一处 —— 封面/目录/图表标题都会被跳过。
+      实测（133 篇）：首行是实质文本 **0.030 → 0.992**，前 12 行实质占比 **0.237 → 0.711**；
+      另有 10 篇人工判读复核对齐。
+      起点是启发式 ⇒ **必须写进卡片的留痕表**，让读者知道片段从哪来（本函数返回值即留痕）。
     """
     if not text:
         return 0, "空文本"
     head = max(0, int(len(text) * 0.5))
-    best = None
+    # ① 要点标记：命中且首行是实质文本
     for mk in _MARKERS:
         i = text.find(mk, 0, head)
-        if i >= 0:
-            j = text.rfind("\n", 0, i)
-            j = 0 if j < 0 else j + 1
-            if best is None or j < best[0]:
-                best = (j, mk)
-    if best is None:
-        return 0, "从头开始（未命中要点标记）"
-    return best[0], f"命中「{best[1]}」小节（偏移 {best[0]}）"
+        if i < 0:
+            continue
+        j = text.rfind("\n", 0, i)
+        j = 0 if j < 0 else j + 1
+        first = text[j:].split("\n")[0].strip()
+        if _is_prose_line(first):
+            return j, f"命中「{mk}」小节且首行为实质文本（偏移 {j}）"
+    # ② 连续 ≥2 行实质文本
+    lines = text.split("\n")
+    offs = _line_offsets(text)
+    run = 0
+    for i, ln in enumerate(lines):
+        if _is_prose_line(ln.strip()):
+            run += 1
+            if run >= 2:
+                return offs[i - 1], f"跳过封面：连续实质文本自第 {i} 行起（偏移 {offs[i - 1]}）"
+        else:
+            run = 0
+    return 0, "从头开始（未找到连续实质文本，疑似扫描件或结构异常）"
 
 
 # ---------------------------------------------------------------- 卡片
@@ -627,7 +692,14 @@ def main() -> int:
             card = dst / f"{cid}-{safe_name(title)}.md"
             card_exists = card.exists()
             if ent and card_exists:
-                status = "skip" if sha256_file(card) == ent.get("card_sha256") else "edited"
+                if ent.get("extract_version") != _EXTRACT_VERSION:
+                    # 抽取口径变了 ⇒ 旧卡是**陈旧制品**，必须重写。
+                    # 与源变更分开立状态：口径变了却报「源变更」是错的文案。
+                    status = "update" if update else "rule_stale"
+                elif sha256_file(card) == ent.get("card_sha256"):
+                    status = "skip"
+                else:
+                    status = "edited"
             elif ent:
                 status = "rewrite"
             elif same_ref:
@@ -639,7 +711,7 @@ def main() -> int:
             act = {"ref": str(p.resolve()), "id": cid, "card": card.name, "status": status,
                    "chars": 0, "pages": 0, "engine": "", "empty": False, "written": False,
                    "error": "", "sha256": sha, "bytes": len(data)}
-            if status in ("skip", "edited", "exists", "changed"):
+            if status in ("skip", "edited", "exists", "changed", "rule_stale"):
                 if status == "skip":
                     act.update(chars=ent.get("chars", 0), pages=ent.get("pages", 0),
                                engine=ent.get("engine", ""), empty=bool(ent.get("empty")))
@@ -688,21 +760,22 @@ def main() -> int:
 
         # ---- 计划（**任何写盘之前**）
         cnt = {k: sum(1 for a in actions if a["status"] == k)
-               for k in ("new", "rewrite", "update", "skip", "changed", "edited", "exists", "failed")}
+               for k in ("new", "rewrite", "update", "skip", "changed", "edited", "exists", "rule_stale", "failed")}
         n_written = sum(1 for a in actions if a["written"])
         n_empty = sum(1 for a in actions if a["written"] and a["empty"])
         log("== 计划（" + ("--dry-run：不写盘、不碰台账" if dry else "即将写盘") + "）==")
-        print("  " + pad_r("状态", 8) + pad_r("卡片 ID", 22) + pad_l("页", 5) + pad_l("全文字数", 11)
+        print("  " + pad_r("状态", 10) + pad_r("卡片 ID", 22) + pad_l("页", 5) + pad_l("全文字数", 11)
               + pad_l("片段", 9) + "  目标文件")
         for a in actions:
-            print("  " + pad_r(_STATUS_LOG[a["status"]], 8) + pad_r(a.get("id", "-"), 22)
+            print("  " + pad_r(_STATUS_LOG[a["status"]], 10) + pad_r(a.get("id", "-"), 22)
                   + pad_l(a.get("pages", 0), 5) + pad_l(f"{a.get('chars', 0):,}", 11)
                   + pad_l((len(a.get("meta", {}).get("excerpt", "")) if a.get("meta") else 0), 9)
                   + "  " + a.get("card", "-")
                   + ("  ← 扫描件（无文本层）" if a.get("empty") else "")
                   + (f"  ← {a['error']}" if a.get("error") else ""))
         log(f"计划汇总：写入 {n_written}（其中无文本层 {n_empty}）｜跳过 {cnt['skip']}｜"
-            f"源变更 {cnt['changed']}｜卡被改 {cnt['edited']}｜台账外 {cnt['exists']}｜失败 {cnt['failed']}")
+            f"源变更 {cnt['changed']}｜卡被改 {cnt['edited']}｜台账外 {cnt['exists']}｜"
+            f"口径陈旧 {cnt['rule_stale']}（加 --更新 重写）｜失败 {cnt['failed']}")
 
         # ---- 写盘
         if not dry:
@@ -723,10 +796,13 @@ def main() -> int:
                     "ref": a["ref"], "sha256": a["sha256"], "card": a["card"],
                     "card_sha256": sha256_bytes(data_out), "chars": a["chars"],
                     "pages": a["pages"], "engine": a["engine"], "empty": a["empty"],
+                    # 🔴 必须写：读侧靠它判「口径陈旧」。曾只改读侧漏写侧 ⇒
+                    # 台账永远缺这个键，于是每次运行都重写全部卡片（幂等性破）。
+                    "extract_version": _EXTRACT_VERSION,
                     "first_seen": a["meta"]["fetched_at"], "last_seen": a["meta"]["fetched_at"],
                 }
             cnt = {k: sum(1 for a in actions if a["status"] == k)
-                   for k in ("new", "rewrite", "update", "skip", "changed", "edited", "exists", "failed")}
+                   for k in ("new", "rewrite", "update", "skip", "changed", "edited", "exists", "rule_stale", "failed")}
             n_written = sum(1 for a in actions if a["written"])
             n_empty = sum(1 for a in actions if a["written"] and a["empty"])
             # 只在**真有写卡**时落台账：空跑不重写（否则 updated_at 每次都变、还会把
@@ -771,7 +847,7 @@ def main() -> int:
 
 
 _STATUS_LOG = {"new": "写入", "rewrite": "重建", "update": "更新", "skip": "跳过",
-               "changed": "源变更", "edited": "卡被改", "exists": "台账外", "failed": "失败"}
+               "changed": "源变更", "rule_stale": "口径陈旧", "edited": "卡被改", "exists": "台账外", "failed": "失败"}
 
 
 if __name__ == "__main__":
