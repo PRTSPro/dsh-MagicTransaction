@@ -170,6 +170,21 @@ pub struct Card {
     /// frontmatter 的 kb_index: false = **显式排除出检索面**（台账/事件流用它），
     /// 但它仍是一张**可解析的卡** —— 排除必须有数（stats 单列），
     /// 不许靠"读不出来"静默丢（见文件头：丢卡是本项目反复踩的坑）。
+    // ---- 取代链（G，2026-10-06）----
+    // 外部证据（MemStrata, arXiv 2606.26511 / 2608.20685）：朴素 RAG 有 **15~40%** 的概率
+    // 把**已被取代**的旧值当成现行值端出来（真实 SWE-bench 历史上 36~38%）；
+    // 而**确定性取代规则**能把它压到 ≈0%；余弦相似度区分「矛盾」与「同义改写」只有
+    // **AUROC 0.59 ≈ 随机** ⇒ **绝不做相似度自动取代**，只认人工登记的指针。
+    //
+    // 用法：新卡写 `supersedes: '旧卡id'`，旧卡写 `superseded_by: '新卡id'`（两边都写，互为见证）。
+    /// 本卡取代了哪些卡（逗号分隔多个 id）。
+    pub supersedes: String,
+    /// 本卡被哪张卡取代（非空 ⇒ **本卡已失效，默认不参与检索**）。
+    pub superseded_by: String,
+    /// 本条知识的有效起始日（可空 = 不设）。
+    pub valid_from: String,
+    /// 本条知识的失效日（可空 = 不设；与 superseded_by 是两条独立的失效通道）。
+    pub valid_to: String,
     pub kb_excluded: bool,
     pub body: String,
 }
@@ -178,6 +193,15 @@ impl Card {
     /// decide 级是否**真的生效**：必须签字（DEC-4）。没签字的 decide 卡只有引用权。
     pub fn is_signed(&self) -> bool {
         self.level == "decide" && !self.owner.trim().is_empty() && !self.signed_at.trim().is_empty()
+    }
+    /// 本卡是否**已被取代**（有后继）。
+    pub fn is_superseded(&self) -> bool {
+        !self.superseded_by.trim().is_empty()
+    }
+    /// 本卡引用的后继 id（0 或 1 个）。
+    pub fn successor(&self) -> Option<&str> {
+        let t = self.superseded_by.trim();
+        if t.is_empty() { None } else { Some(t) }
     }
     pub fn source_display(&self) -> String {
         if self.source_ref.is_empty() {
@@ -308,6 +332,10 @@ fn apply_kv(c: &mut Card, k: &str, v: &str) {
         "owner" => c.owner = strip_quotes(v),
         "signed_at" => c.signed_at = strip_quotes(v),
         "review_by" => c.review_by = strip_quotes(v),
+        "supersedes" => c.supersedes = strip_quotes(v),
+        "superseded_by" => c.superseded_by = strip_quotes(v),
+        "valid_from" => c.valid_from = strip_quotes(v),
+        "valid_to" => c.valid_to = strip_quotes(v),
         "volatile" => c.volatile = strip_quotes(v).eq_ignore_ascii_case("true"),
         "verifiable" => c.verifiable = strip_quotes(v).eq_ignore_ascii_case("true"),
         "rule.expr" => c.rule_expr = strip_quotes(v),
@@ -461,6 +489,80 @@ fn card_text(c: &Card) -> String {
     s
 }
 
+/// 解析 id 列表（supersedes 可写多个，逗号或空白分隔；容忍方括号与引号）。
+fn parse_id_list(v: &str) -> Vec<String> {
+    v.split([',', ' ', '\t', '\n'])
+        .map(|s| {
+            s.trim()
+                .trim_matches(|c| c == '\'' || c == '"' || c == '[' || c == ']')
+        })
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect()
+}
+
+/// 取代链审计结果。**每一项都必须能被报出来** —— 静默的取代链等于没有取代链。
+#[derive(Debug, Default, Clone)]
+pub struct SuperAudit {
+    /// 已被取代（有后继）的卡数。
+    pub n_superseded: usize,
+    /// supersedes 指针总数（人工登记了多少条取代关系）。
+    pub n_refs: usize,
+    /// **悬挂引用**：指向库里不存在的 id。门禁断言 = 0。
+    pub dangling: Vec<String>,
+    /// **不对称**：A 说取代了 B，但 B 没写被 A 取代（或是别人）。
+    pub asymmetric: Vec<String>,
+    /// 自指（自己取代自己）—— 一定是写错了。
+    pub self_ref: Vec<String>,
+}
+
+impl SuperAudit {
+    pub fn clean(&self) -> bool {
+        self.dangling.is_empty() && self.asymmetric.is_empty() && self.self_ref.is_empty()
+    }
+}
+
+/// 审计取代链。**只认人工登记的指针，不做相似度自动取代** ——
+/// 外部证据：余弦相似度区分「矛盾」与「同义改写」的 AUROC 只有 0.59（≈随机，MemStrata）。
+pub fn audit_supersession(cards: &[Card]) -> SuperAudit {
+    let ids: HashSet<&str> = cards.iter().map(|c| c.id.as_str()).collect();
+    let by_id: HashMap<&str, &Card> = cards.iter().map(|c| (c.id.as_str(), c)).collect();
+    let mut a = SuperAudit::default();
+    for c in cards {
+        if c.is_superseded() {
+            a.n_superseded += 1;
+        }
+        for t in parse_id_list(&c.supersedes) {
+            a.n_refs += 1;
+            if t == c.id {
+                a.self_ref.push(format!("{} 取代了自己", c.id));
+                continue;
+            }
+            if !ids.contains(t.as_str()) {
+                a.dangling.push(format!("{} -> {}", c.id, t));
+                continue;
+            }
+            // 反向见证：被取代方必须回指本卡。
+            let back = by_id.get(t.as_str()).and_then(|x| x.successor());
+            if back != Some(c.id.as_str()) {
+                a.asymmetric.push(format!(
+                    "{} 说取代 {}，但 {} 的 superseded_by = {:?}",
+                    c.id,
+                    t,
+                    t,
+                    back.unwrap_or("(空)")
+                ));
+            }
+        }
+        // superseded_by 指向不存在的 id 也算悬挂。
+        if let Some(s) = c.successor()
+            && !ids.contains(s)
+        {
+            a.dangling.push(format!("{} -> {}", c.id, s));
+        }
+    }
+    a
+}
 /// 语料级样板行的 DF 阈值：出现在 >= 30% 卡片里的行即视为模板。
 ///
 /// 为什么靠 DF 而不是硬编码清单：卡片模板会随脚本演进（C1 就改过一次口径），
@@ -523,6 +625,8 @@ pub struct Hit {
     pub tags: Vec<String>,
     pub source: String,
     pub review_by: String,
+    /// 人工登记的失效线（空 = 不设）。过滤用的语义见 valid_to_expired()。
+    pub valid_to: String,
     pub signed: bool,
     pub snippet: String,
 }
@@ -561,6 +665,10 @@ pub fn search(
         .iter()
         // 检索面 = 未被 kb_index:false 显式排除的卡（台账是事件流，不该混进"这条知识是什么"）。
         .filter(|c| !c.kb_excluded)
+        // 取代链（G）：**已被取代的卡默认不进检索面** —— 外部证据：朴素 RAG 有 15~40% 的概率
+        // 把已被取代的旧值当现行值端出来（MemStrata）。这里用人工登记的指针把它压到 0。
+        // 注意：不删卡、不隐藏 —— kb stats 单列条数，检索侧另行上报被滤条数。
+        .filter(|c| !c.is_superseded())
         .filter(|c| level.map(|l| c.level == l).unwrap_or(true))
         .filter(|c| tag.map(|t| c.tags.iter().any(|x| x == t)).unwrap_or(true))
         .collect();
@@ -610,6 +718,7 @@ pub fn search(
             tags: c.tags.clone(),
             source: c.source_display(),
             review_by: c.review_by.clone(),
+            valid_to: c.valid_to.clone(),
             signed: c.is_signed(),
             snippet: make_snippet(&c.body, &snips, 80, &skip),
         });
@@ -1547,6 +1656,8 @@ fn cmd_search(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let hits = search(cards, &query, limit, level.as_deref(), tag.as_deref());
     // 保质期参照日 = 今天（kb search 没有 --asof；回测路径在 kb advise 里按基准日算）。
     let ref_date = fmt_date(now_unix());
+    // 取代链（G）：已被取代的卡不进检索面 —— 但**必须报出条数**（静默少给 = 骗人）。
+    let n_superseded = cards.iter().filter(|c| c.is_superseded()).count();
     if as_json {
         let arr: Vec<Value> = hits
             .iter()
@@ -1570,6 +1681,8 @@ fn cmd_search(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "n_cards": scan.n_indexed(), "n_cards_total": cards.len(),
             "n_hits": arr.len(), "hits": arr,
             "n_excluded": scan.n_excluded(), "n_parse_failed": scan.n_failed,
+            // 取代链：被滤掉的条数（不是「库里没有」，是「已被取代」）。
+            "n_superseded_filtered": n_superseded,
         });
         println!("{}", emit::ok("kb search", &payload));
         return Ok(());
@@ -1616,6 +1729,12 @@ fn cmd_search(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     out("\n注：级=decide* 表示该纪律卡**未签字**（DEC-4），只有引用权、不构成约束。");
+    if n_superseded > 0 {
+        out(&format!(
+            "注：另有 {n_superseded} 张卡**已被取代**（superseded_by 非空），按取代链约定不进检索面；"
+        ));
+        out("    它们仍在库里（不删卡），要看用 `kb stats` 的取代链段。");
+    }
     if scan.n_excluded() > 0 {
         out(&format!(
             "注：另有 {} 张 kb_index:false（建议台账等事件流）**已显式排除**出检索面，未参与本次检索。",
@@ -1746,6 +1865,30 @@ fn cmd_stats(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "  无来源 {} 张（防腐烂机制 a：无来源不许入库）｜已证伪冻结 {} 张",
         n_no_source, n_killed
     ));
+    // ---- 取代链（G）：**每一项漏洞都必须逐条列出**，只报个数等于让人自己去猜哪里错了。
+    let sa = audit_supersession(cards);
+    out(&format!(
+        "  取代链：已被取代 {} 张｜取代指针 {} 条｜悬挂 {}｜不对称 {}｜自指 {}",
+        sa.n_superseded,
+        sa.n_refs,
+        sa.dangling.len(),
+        sa.asymmetric.len(),
+        sa.self_ref.len()
+    ));
+    for d in &sa.dangling {
+        out(&format!("    ⚠️ 悬挂引用：{d}（指向库里不存在的 id）"));
+    }
+    for a in &sa.asymmetric {
+        out(&format!("    ⚠️ 不对称：{a}"));
+    }
+    for r in &sa.self_ref {
+        out(&format!("    ⚠️ 自指：{r}"));
+    }
+    if sa.clean() {
+        out("    （取代链干净：无悬挂、无不对称、无自指）");
+    } else {
+        out("    ⚠️ 取代链有问题 —— 门禁按**悬挂 = 0** 断言，请先修指针再谈检索。");
+    }
     out("");
     if n_ledger == 0 {
         out("  建议台账：已落盘 0（跑一次 kb advise 会自动落盘，复查走 kb review）");
@@ -1900,21 +2043,30 @@ fn cmd_advise(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     // 多取一些再筛（先取 5 再筛会把排名 6~20 的合规卡错杀）。
     let hits_raw = search(&cards, &q, 20, None, None);
     let mut n_future = 0usize;
+    // 人工登记的失效线（valid_to）与取代链是**两条独立的失效通道**：
+    // 前者说「到这天为止我认这个结论」，后者说「被新卡取代了」。两条都要过。
+    let mut n_valid_to = 0usize;
+    // 参照日 = 基准日（没给就退到今天）—— 与保质期同口径，不用"今天"去判历史回看。
+    let ref_valid = asof.clone().unwrap_or_else(|| fmt_date(now_unix()));
     let hits: Vec<&Hit> = hits_raw
         .iter()
-        .filter(|h| match asof.as_deref() {
-            None => true,
-            Some(d) => match card_known_at(&h.id) {
-                // 有知识日期的：必须 <= 基准日（同日可用）。
-                // （clippy 要求用 match guard，不能嵌套 if —— 四环是 -D warnings。）
-                Some(k) if k.as_str() > d => {
-                    n_future += 1;
-                    false
-                }
-                Some(_) => true,
-                // 无日期的（方法论/纪律卡）不随时点变化，任何基准日都可用。
+        .filter(|h| {
+            if valid_to_expired(&h.valid_to, &ref_valid) {
+                n_valid_to += 1;
+                return false;
+            }
+            match asof.as_deref() {
                 None => true,
-            },
+                Some(d) => match card_known_at(&h.id) {
+                    Some(k) if k.as_str() > d => {
+                        n_future += 1;
+                        false
+                    }
+                    Some(_) => true,
+                    // 无日期的（方法论/纪律卡）不随时点变化，任何基准日都可用。
+                    None => true,
+                },
+            }
         })
         .take(5)
         .collect();
@@ -2074,6 +2226,7 @@ fn cmd_advise(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         &stability,
         &m.as_of,
         n_future,
+        n_valid_to,
         &rules,
         &ev,
         &inf,
@@ -2312,6 +2465,18 @@ fn fmt_stamp(secs: i64) -> String {
     )
 }
 
+/// 人工登记的失效线（`valid_to`）是否已过。参照日口径同保质期：回测用**基准日**，不用今天。
+///
+/// 两条失效通道各自独立：`valid_to` = 「到这天为止我认这个结论」；`superseded_by` = 「被新卡取代」。
+/// 任一日期缺失/非法 ⇒ **不判失效**（fail-open：没写就是没设线，不替用户瞎猜）。
+fn valid_to_expired(valid_to: &str, ref_date: &str) -> bool {
+    match (parse_ymd(valid_to), parse_ymd(ref_date)) {
+        (Some((y, m, d)), Some((ry, rm, rd))) => {
+            days_from_civil(y, m, d) < days_from_civil(ry, rm, rd)
+        }
+        _ => false,
+    }
+}
 /// 卡片的「知识日期」：这条知识在**哪一天**才成立/可得。
 ///
 /// 来源 = id 前缀 `RP-YYYYMMDD-xxxx`（入库时由发布日生成，故与卡片内容天然一致，
@@ -2963,6 +3128,7 @@ fn render_advise(
     stability: &[Stability],
     ref_date: &str,
     n_future: usize,
+    n_valid_to: usize,
     rules: &[RuleHit],
     ev: &[Value],
     inf: &[Value],
@@ -3158,6 +3324,12 @@ fn render_advise(
         out("    （无命中——库还没建或该主题不在库中）");
         // 被时间闸门滤掉的条数**必须显式报出** —— 静默少给等于骗人（硬性约定）。
         if n_future > 0 {
+            // 因 valid_to 失效线被滤掉的条数也要报 —— 静默少给等于骗人。
+            if n_valid_to > 0 {
+                out(&format!(
+                    "    ⏳ 另有 {n_valid_to} 条知识因**人工登记的失效线（valid_to）已过**被排除",
+                ));
+            }
             out(&format!(
                 "    ⏳ 另有 {n_future} 条知识因**发布于基准日之后**被排除（防前视）"
             ));
@@ -4682,6 +4854,104 @@ mod tests {
         );
     }
 
+    #[test]
+    fn parse_id_list_handles_commas_spaces_and_brackets() {
+        assert_eq!(parse_id_list("A-1"), vec!["A-1"]);
+        assert_eq!(parse_id_list("A-1, B-2"), vec!["A-1", "B-2"]);
+        assert_eq!(parse_id_list("A-1 B-2"), vec!["A-1", "B-2"]);
+        assert_eq!(parse_id_list("[A-1,B-2]"), vec!["A-1", "B-2"]);
+        assert_eq!(parse_id_list("'A-1', 'B-2'"), vec!["A-1", "B-2"]);
+        assert!(parse_id_list("").is_empty());
+        assert!(parse_id_list("  ,  ").is_empty(), "只有分隔符不该产出空 id");
+    }
+
+    #[test]
+    fn audit_supersession_flags_dangling_asymmetric_and_selfref() {
+        let mk = |id: &str, sup: &str, by: &str| Card {
+            id: id.into(),
+            supersedes: sup.into(),
+            superseded_by: by.into(),
+            ..Default::default()
+        };
+        // 干净的一对：A 取代 B，B 回指 A。
+        let ok = vec![mk("A", "B", ""), mk("B", "", "A")];
+        let a = audit_supersession(&ok);
+        assert!(a.clean(), "应该干净：{:?}", a);
+        assert_eq!(a.n_superseded, 1, "B 有后继");
+        assert_eq!(a.n_refs, 1);
+        // 悬挂：指向不存在的 id。
+        let dang = vec![mk("A", "不存在", "")];
+        let a = audit_supersession(&dang);
+        assert_eq!(a.dangling.len(), 1, "{:?}", a);
+        assert!(!a.clean());
+        // superseded_by 指向不存在也算悬挂。
+        let dang2 = vec![mk("A", "", "不存在")];
+        assert_eq!(audit_supersession(&dang2).dangling.len(), 1);
+        // 不对称：A 说取代 B，但 B 没写被 A 取代。
+        let asym = vec![mk("A", "B", ""), mk("B", "", "")];
+        let a = audit_supersession(&asym);
+        assert_eq!(a.asymmetric.len(), 1, "{:?}", a);
+        assert!(a.asymmetric[0].contains("superseded_by"), "{:?}", a);
+        // 不对称之二：B 指向了别人。
+        let asym2 = vec![mk("A", "B", ""), mk("B", "", "C"), mk("C", "", "")];
+        assert_eq!(audit_supersession(&asym2).asymmetric.len(), 1);
+        // 自指。
+        let selfr = vec![mk("A", "A", "")];
+        let a = audit_supersession(&selfr);
+        assert_eq!(a.self_ref.len(), 1, "{:?}", a);
+        assert!(a.dangling.is_empty(), "自指不该同时算悬挂（否则重复报错）");
+    }
+
+    #[test]
+    fn search_excludes_superseded_cards() {
+        // 取代链的核心承诺：**已被取代的卡不进检索面**。
+        let mk = |id: &str, title: &str, body: &str, by: &str| Card {
+            id: id.into(),
+            title: title.into(),
+            body: body.into(),
+            level: "inform".into(),
+            superseded_by: by.into(),
+            ..Default::default()
+        };
+        let cards = vec![
+            mk("OLD", "仓位上限 30%", "仓位管理 旧结论", "NEW"),
+            mk("NEW", "仓位上限 20%", "仓位管理 新结论", ""),
+        ];
+        let h = search(&cards, "仓位管理", 5, None, None);
+        assert_eq!(
+            h.len(),
+            1,
+            "被取代的卡必须被滤掉：{:?}",
+            h.iter().map(|x| &x.id).collect::<Vec<_>>()
+        );
+        assert_eq!(h[0].id, "NEW");
+    }
+
+    #[test]
+    fn valid_to_expired_is_reference_date_based_and_fail_open() {
+        assert!(
+            valid_to_expired("2026-01-01", "2026-10-06"),
+            "早于参照日 = 已失效"
+        );
+        assert!(
+            !valid_to_expired("2026-12-31", "2026-10-06"),
+            "晚于参照日 = 仍有效"
+        );
+        assert!(
+            !valid_to_expired("2026-10-06", "2026-10-06"),
+            "当天不算失效"
+        );
+        // 关键：同一条知识，换个参照日结论相反 —— 回测到 2020 年时它还没失效。
+        assert!(!valid_to_expired("2026-01-01", "2020-01-01"));
+        // fail-open：没写 / 写错一律不判失效（不替用户瞎猜）。
+        assert!(!valid_to_expired("", "2026-10-06"));
+        assert!(!valid_to_expired("不是日期", "2026-10-06"));
+        assert!(!valid_to_expired("2026-01-01", ""), "参照日缺失不许猜");
+        assert!(
+            !valid_to_expired("二〇二六年", "2026-10-06"),
+            "多字节不许 panic"
+        );
+    }
     #[test]
     fn template_lines_detects_corpus_boilerplate_not_content() {
         // 样板识别靠**行级 DF**（在多数卡里一字不差地重复）—— 自维护，不硬编码清单。

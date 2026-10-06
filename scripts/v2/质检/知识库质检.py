@@ -213,6 +213,11 @@ def load_cards(root: Path):
             "owner": strip_quotes(kv.get("owner", "")),
             "signed_at": strip_quotes(kv.get("signed_at", "")),
             "review_by": strip_quotes(kv.get("review_by", "")),
+            # 取代链（G）：与 kb.rs 同口径取字段。
+            "supersedes": strip_quotes(kv.get("supersedes", "")),
+            "superseded_by": strip_quotes(kv.get("superseded_by", "")),
+            "valid_from": strip_quotes(kv.get("valid_from", "")),
+            "valid_to": strip_quotes(kv.get("valid_to", "")),
             "kb_index": strip_quotes(kv.get("kb_index", "")).strip().lower() != "false",
             "fm_ok": err is None,
         }
@@ -442,6 +447,61 @@ def k7_unique_id(indexed: list, rep: Report) -> None:
             f"{len(indexed)} 张纳入检索的卡片生效 id 全库唯一且与文件名前缀一致")
 
 
+
+def _id_list(v: str) -> list:
+    """与 kb.rs::parse_id_list 同口径：逗号/空白分隔，容忍方括号与引号。"""
+    out = []
+    for part in v.replace(",", " ").split():
+        part = part.strip().strip("'").strip('"').strip("[").strip("]")
+        if part:
+            out.append(part)
+    return out
+
+
+def k8_supersession(cards: list, rep: Report) -> None:
+    """取代链（G，2026-10-06）：**悬挂引用必须为 0**（与 kb.rs::audit_supersession 同口径）。
+
+    为什么它是硬判据：取代链靠**人工登记的指针**（不做相似度自动取代 —— 外部证据：
+    余弦区分「矛盾/同义改写」的 AUROC 仅 0.59 ≈ 随机）。指针写错一个字符，后果不是报错而是
+    **静默回到旧结论** —— 被取代的卡没被滤掉、检索照样把它端出来，而你以为旧结论已下线。
+    """
+    ids = {c["id"] for c in cards}
+    by_id = {c["id"]: c for c in cards}
+    dangling, asymmetric, selfref = [], [], []
+    n_sup, n_refs = 0, 0
+    for c in cards:
+        if c["superseded_by"].strip():
+            n_sup += 1
+        for t in _id_list(c["supersedes"]):
+            n_refs += 1
+            if t == c["id"]:
+                selfref.append(c["id"] + " 取代了自己")
+                continue
+            if t not in ids:
+                dangling.append(c["id"] + " -> " + t)
+                continue
+            back = by_id[t]["superseded_by"].strip()
+            if back != c["id"]:
+                asymmetric.append(c["id"] + " 说取代 " + t + "，但 " + t + " 的 superseded_by = " + (back or "(空)"))
+        s = c["superseded_by"].strip()
+        if s and s not in ids:
+            dangling.append(c["id"] + " -> " + s)
+    head = "已被取代 %d 张｜取代指针 %d 条" % (n_sup, n_refs)
+    if dangling:
+        rep.add("K8", "取代链（悬挂引用 = 0）", "FAIL",
+                head + "；**悬挂 %d 条**（指向库里不存在的 id ⇒ 取代静默失效）：" % len(dangling)
+                + _brief(dangling))
+        return
+    if selfref:
+        rep.add("K8", "取代链（悬挂引用 = 0）", "FAIL", head + "；**自指**：" + _brief(selfref))
+        return
+    if asymmetric:
+        rep.add("K8", "取代链（悬挂引用 = 0）", "WARN",
+                head + "；不对称 %d 条（只登记了一个方向）：" % len(asymmetric) + _brief(asymmetric))
+        return
+    rep.add("K8", "取代链（悬挂引用 = 0）", "PASS",
+            head + "；无悬挂、无自指、无不对称（被取代的卡不进检索面，但仍计入纳入检索张数）")
+
 # ---------------------------------------------------------------- main
 def resolve_vault(argv: list) -> Path:
     if "--vault" in argv:
@@ -464,6 +524,7 @@ def main(argv: list) -> int:
         k5_cli(root, indexed, excluded, parse_errors, rep)
         k6_expiry(indexed, rep)
         k7_unique_id(indexed, rep)
+        k8_supersession(indexed + excluded, rep)
     return emit(as_json, rep, t0, root)
 
 
