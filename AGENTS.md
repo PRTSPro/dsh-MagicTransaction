@@ -520,7 +520,7 @@ review #56 的数，原写"16 个脚本"曾把 `lakedb.py` 里的**定义**也�
   设计正本：`工作区\投资知识库_20261006\设计方案_20261006.md`（DEC-1~DEC-13）；技能：`.agents\skills\investment-desk\`）/
   全部支持 `--json`（envelope schema=1 走 stdout）+ 退出码 0/1/2/3（bad_args→2 / rejected·db_locked→1）；
   未知参数 fail fast（不再静默忽略）；**子命令级 `--help` 可用（2026-09-30 CLI 审计后补齐，退出 0）**
-- 四环（全部经 build.py 包装，实测基线）：编辑环 check（0.5~0.8 秒）→ 验证环 test --release（**2026-10-06 实测：workspace 全 target 共 249 例**（md_tools 87 / sim_core 52 / strategy 85 / 集成 24 / sim_train 1），其中 kb.rs **48 例** / 0 失败；耗时 ≈32 秒）→
+- 四环（全部经 build.py 包装，实测基线）：编辑环 check（0.5~0.8 秒）→ 验证环 test --release（**2026-10-06 收尾复测：workspace 全 target 共 258 例**（md_tools **96** / sim_core 52 / strategy 85 / 其余 25），其中 kb.rs **57 例** / 0 失败；耗时 ≈35 秒）→
   lint 门 clippy --release + 格式门 fmt -- --check → 交付环 build --release（增量 6.6 秒 / no-op 0.6 秒）
 - **dev profile 全面禁用**：碰 dev = DuckDB C++ 冷编 10~30 分钟 + 7.4 GB —— build.py 硬性拦截
   （强制注入 --release、拒绝 --profile dev、拒绝 cargo clean、锁死 CARGO_TARGET_DIR）
