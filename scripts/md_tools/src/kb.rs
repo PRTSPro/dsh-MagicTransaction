@@ -1545,6 +1545,8 @@ fn cmd_search(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
     let cards = &scan.cards;
     let hits = search(cards, &query, limit, level.as_deref(), tag.as_deref());
+    // 保质期参照日 = 今天（kb search 没有 --asof；回测路径在 kb advise 里按基准日算）。
+    let ref_date = fmt_date(now_unix());
     if as_json {
         let arr: Vec<Value> = hits
             .iter()
@@ -1555,6 +1557,9 @@ fn cmd_search(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     "path": format!("{}/{}", root.to_string_lossy().replace('\\', "/"), h.rel),
                     "tags": h.tags, "source": h.source, "signed": h.signed,
                     "review_by": h.review_by, "snippet": h.snippet,
+                    // 保质期余量（天）：负 = 已过期。None = 无保质期。参照日 = " + ref + "
+                    "shelf_life_days": shelf_life_days(&h.review_by, &ref_date),
+                    "expired": shelf_life_days(&h.review_by, &ref_date).map(|d| d < 0),
                 })
             })
             .collect();
@@ -1601,6 +1606,11 @@ fn cmd_search(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             pad_r(&trunc(&h.title, 36), 36),
             trunc(&h.source, 60)
         ));
+        // 保质期标记另起一行 —— 塞进表格会挤爆显示宽度（硬性约定 3）。
+        let sl = shelf_life_label(shelf_life_days(&h.review_by, &ref_date));
+        if !sl.is_empty() {
+            out(&format!("      ⏳ {sl}"));
+        }
         if !h.snippet.is_empty() {
             out(&format!("      └ {}", trunc(&h.snippet, 100)));
         }
@@ -1883,13 +1893,39 @@ fn cmd_advise(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let root = PathBuf::from(&a.vault);
     let cards = collect_cards(&root).unwrap_or_default();
     let q = format!("{} {} {}", a.code, a.reason, a.dir);
-    let hits = search(&cards, &q, 5, None, None);
+    // 🔴 防前视（2026-10-06 实测发现的真缺陷）：--asof 回看时，**知识库也必须截断到基准日**。
+    // 旧实现只截断了行情，于是用「2019-10-15 才发布的研报」去复核「2019-01-15 的决策」——
+    // 实测 `--asof 20190115` 仍把 2019-10-15 / 2018-12-11 的周报当背景端上来。
+    // 这是最典型的前视：把还没发生的知识搬回过去。
+    // 多取一些再筛（先取 5 再筛会把排名 6~20 的合规卡错杀）。
+    let hits_raw = search(&cards, &q, 20, None, None);
+    let mut n_future = 0usize;
+    let hits: Vec<&Hit> = hits_raw
+        .iter()
+        .filter(|h| match asof.as_deref() {
+            None => true,
+            Some(d) => match card_known_at(&h.id) {
+                // 有知识日期的：必须 <= 基准日（同日可用）。
+                // （clippy 要求用 match guard，不能嵌套 if —— 四环是 -D warnings。）
+                Some(k) if k.as_str() > d => {
+                    n_future += 1;
+                    false
+                }
+                Some(_) => true,
+                // 无日期的（方法论/纪律卡）不随时点变化，任何基准日都可用。
+                None => true,
+            },
+        })
+        .take(5)
+        .collect();
     let (mut ev, mut inf) = (Vec::new(), Vec::new());
     for h in &hits {
         let item = json!({
             "id": h.id, "title": h.title, "level": h.level,
             "path": format!("{}/{}", root.to_string_lossy().replace('\\', "/"), h.rel),
             "source": h.source, "signed": h.signed, "snippet": h.snippet,
+            // 保质期要在人读视图显示，JSON 里必须先有 review_by（此前漏了，标记一直是空的）。
+            "review_by": h.review_by,
         });
         if h.level == "decide" {
             ev.push(item)
@@ -2036,6 +2072,8 @@ fn cmd_advise(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         &br_rows,
         &base_rows,
         &stability,
+        &m.as_of,
+        n_future,
         &rules,
         &ev,
         &inf,
@@ -2274,6 +2312,47 @@ fn fmt_stamp(secs: i64) -> String {
     )
 }
 
+/// 卡片的「知识日期」：这条知识在**哪一天**才成立/可得。
+///
+/// 来源 = id 前缀 `RP-YYYYMMDD-xxxx`（入库时由发布日生成，故与卡片内容天然一致，
+/// 不会像冗余字段那样有"id 说 2019、字段说 2026"的分歧风险）。
+/// 取不到日期的（METHOD/PRAC/DISC 这类**方法论与纪律卡**，本就不随时点变化）返回 None
+/// ⇒ 任何基准日都可引用。
+fn card_known_at(id: &str) -> Option<String> {
+    let rest = id.strip_prefix("RP-")?;
+    let d = rest.get(0..8)?;
+    if !d.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let s = format!("{}-{}-{}", d.get(0..4)?, d.get(4..6)?, d.get(6..8)?);
+    parse_ymd(&s)?;
+    Some(s)
+}
+// ---------------------------------------------------------------- 保质期（review_by 的消费）
+
+/// 保质期余量（天）：正 = 还有 N 天到期；负 = **已过期 |N| 天**；None = 无保质期或日期非法。
+///
+/// 🔴 2026-10-06：此前 `review_by` 只被解析、被 JSON 输出，**从未被消费** ——
+/// 于是 `kb search` / `kb advise` 会把保质期过了 7 年的研报和当季研报一样端上来。
+/// 实测：查「市场情绪」返回的 2018-11-27 研报卡 review_by = 2019-02-27，
+/// 在 2026-10-06 已过期 7 年半，而输出里**一个字都没提**。
+///
+/// ⚠️ 参照日**必须是「当时」而不是「今天」**：回测到 2019 年时，2019 年的研报并没有过期。
+/// 用错参照日就是把未来的信息搬回过去（前视偏差）—— 与 `staleness_check` 同一纪律。
+fn shelf_life_days(review_by: &str, ref_date: &str) -> Option<i64> {
+    let (y, m, d) = parse_ymd(review_by)?;
+    let (ry, rm, rd) = parse_ymd(ref_date)?;
+    Some(days_from_civil(y, m, d) - days_from_civil(ry, rm, rd))
+}
+
+/// 保质期的人读标记。无保质期返回空串（不占位、不瞎标）。
+fn shelf_life_label(days: Option<i64>) -> String {
+    match days {
+        None => String::new(),
+        Some(d) if d < 0 => format!("⚠ 已过保质期 {} 天", -d),
+        Some(d) => format!("保质期还剩 {d} 天"),
+    }
+}
 fn now_unix() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2882,6 +2961,8 @@ fn render_advise(
     br: &[BrRow],
     base: &[BrRow],
     stability: &[Stability],
+    ref_date: &str,
+    n_future: usize,
     rules: &[RuleHit],
     ev: &[Value],
     inf: &[Value],
@@ -3059,6 +3140,13 @@ fn render_advise(
                 h["id"], h["title"], h["signed"]
             ));
             out(&format!("      来源 {}", h["source"]));
+            out(&format!(
+                "      {}",
+                shelf_life_label(shelf_life_days(
+                    h["review_by"].as_str().unwrap_or(""),
+                    ref_date
+                ))
+            ));
         }
     }
     out("");
@@ -3068,9 +3156,23 @@ fn render_advise(
     ));
     if inf.is_empty() {
         out("    （无命中——库还没建或该主题不在库中）");
+        // 被时间闸门滤掉的条数**必须显式报出** —— 静默少给等于骗人（硬性约定）。
+        if n_future > 0 {
+            out(&format!(
+                "    ⏳ 另有 {n_future} 条知识因**发布于基准日之后**被排除（防前视）"
+            ));
+        }
     }
     for h in inf {
         out(&format!("    · {} {}", h["title"], h["source"]));
+        // 保质期按**基准日**判（不是今天）—— 回测到 2019 年时，2019 年的研报并没有过期。
+        let sl = shelf_life_label(shelf_life_days(
+            h["review_by"].as_str().unwrap_or(""),
+            ref_date,
+        ));
+        if !sl.is_empty() {
+            out(&format!("      ⏳ {sl}"));
+        }
         if let Some(s) = h["snippet"].as_str()
             && !s.is_empty()
         {
@@ -4742,6 +4844,91 @@ mod tests {
         assert!(!decision_matches("随便一个文件", ""), "空主干不许匹配一切");
     }
 
+    #[test]
+    fn card_known_at_reads_publish_date_from_id() {
+        assert_eq!(
+            card_known_at("RP-20181127-6a3b6395"),
+            Some("2018-11-27".to_string()),
+            "研报卡的 id 前缀就是发布日"
+        );
+        // 方法论 / 纪律 / 实操卡没有时点 ⇒ None（任何基准日都可用）。
+        assert_eq!(card_known_at("METHOD-12"), None);
+        assert_eq!(card_known_at("DISC-001"), None);
+        assert_eq!(card_known_at("PRAC-001"), None);
+        // 畸形 id 一律 None，不许 panic、不许猜。
+        assert_eq!(card_known_at("RP-2018-6a3b6395"), None, "位数不足");
+        assert_eq!(card_known_at("RP-20181345-abcd"), None, "月份非法");
+        assert_eq!(card_known_at("RP-二〇一八-abcd"), None, "多字节不许 panic");
+        assert_eq!(card_known_at(""), None);
+    }
+
+    #[test]
+    fn knowledge_date_gate_blocks_lookahead() {
+        // 防前视的核心断言：--asof 20190115 时，2019-10-15 发布的研报必须被挡，
+        // 而 2018-11-27 的放行、同日发布的也放行、无日期的放行。
+        let asof = "2019-01-15";
+        let mut n_future = 0usize;
+        let ok = |id: &str, nf: &mut usize| match card_known_at(id) {
+            Some(k) => {
+                if k.as_str() > asof {
+                    *nf += 1;
+                    false
+                } else {
+                    true
+                }
+            }
+            None => true,
+        };
+        assert!(
+            ok("RP-20181127-6a3b6395", &mut n_future),
+            "早于基准日应放行"
+        );
+        assert!(ok("RP-20190115-aaaaaaaa", &mut n_future), "同日应放行");
+        assert!(
+            !ok("RP-20191015-3298f4e2", &mut n_future),
+            "晚于基准日必须挡"
+        );
+        assert!(!ok("RP-20260709-46e25ffb", &mut n_future), "7 年后更必须挡");
+        assert!(ok("METHOD-12", &mut n_future), "方法论卡不随时点变化，放行");
+        assert_eq!(n_future, 2, "正好 2 条被挡，且要被计数上报");
+    }
+    #[test]
+    fn shelf_life_is_signed_and_reference_date_dependent() {
+        // 负 = 已过期；正 = 还剩。
+        assert_eq!(shelf_life_days("2026-10-16", "2026-10-06"), Some(10));
+        assert_eq!(shelf_life_days("2026-09-26", "2026-10-06"), Some(-10));
+        assert_eq!(
+            shelf_life_days("2026-10-06", "2026-10-06"),
+            Some(0),
+            "当天到期不算过期"
+        );
+        // 🔴 参照日必须可变 —— 这是防前视的关键：同一张 2019 年的卡，
+        //    在"今天"看已过期，在 2019 年的回测里**没过期**。
+        let rb = "2019-02-27";
+        assert!(
+            shelf_life_days(rb, "2026-10-06").unwrap() < 0,
+            "今天看已过期"
+        );
+        assert!(
+            shelf_life_days(rb, "2019-01-15").unwrap() > 0,
+            "2019 年回测里没过期"
+        );
+        // fail-closed：无保质期 / 日期非法一律 None（不猜、不当成"没过期"）。
+        assert_eq!(shelf_life_days("", "2026-10-06"), None);
+        assert_eq!(shelf_life_days("不是日期", "2026-10-06"), None);
+        assert_eq!(shelf_life_days("2026-13-40", "2026-10-06"), None);
+        assert_eq!(shelf_life_days("2026-10-06", ""), None, "参照日缺失不许猜");
+        // 多字节不许 panic（parse_ymd 用 get() 而非字节切片）。
+        assert_eq!(shelf_life_days("二〇二六年", "2026-10-06"), None);
+    }
+
+    #[test]
+    fn shelf_life_label_marks_expiry_and_stays_silent_when_unknown() {
+        assert_eq!(shelf_life_label(None), "", "无保质期不该瞎标");
+        assert!(shelf_life_label(Some(-2778)).contains("已过保质期"));
+        assert!(shelf_life_label(Some(-2778)).contains("2778"));
+        assert!(shelf_life_label(Some(30)).contains("还剩"));
+    }
     #[test]
     fn local_date_uses_plus8_offset() {
         assert_eq!(fmt_date(0), "1970-01-01");
