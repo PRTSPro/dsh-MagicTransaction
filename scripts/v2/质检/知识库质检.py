@@ -54,6 +54,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -655,6 +656,56 @@ def k10_lazy_knowledge(root: Path, indexed: list, rep: Report) -> None:
     rep.add("K10", "惰性知识计数（从未被引用过的卡）", "PASS",
             f"{tot - n}/{tot} 张被引用过；闲置 {n} 张（{ratio:.0f}%，台账 {n_log} 条）：" + _brief(lazy))
 
+def k11_symbol_card_no_copied_data(root: Path, indexed: list, rep: Report) -> None:
+    """F3（2026-10-06）：**标的卡不许把可查数据抄进正文**。
+
+    为什么它是硬判据：标的卡一旦把价格/市值/财务数字抄进正文，**源一改库就错**，
+    而且错得静默 —— 卡片看起来还是一张"有数据"的卡。正解是**只写指针**：
+    写清"查哪张表、哪条命令"，数字现算。
+
+    口径（写死）：只扫 50-标的/ 下的卡；命中两类模式即判红并**列出原文**：
+      ① 金额：数字 + 元/万元/亿元/亿（含千分位与小数）
+      ② 财务比率：市盈率/市净率/ROE/毛利率/净利率/营收/净利润 后紧跟数字
+
+    目录为空 ⇒ **SKIP**（F3 未完成），不是通过。
+    """
+    sub = "50-标的"
+    cards = [c for c in indexed if str(c.get("rel", "")).replace("\\", "/").startswith(sub + "/")]
+    if not cards:
+        rep.add("K11", "标的卡不许抄可查数据（只写指针）", "SKIP",
+                f"{sub}/ 下还没有卡 ⇒ F3 未完成（这条保证没被检验过，不是通过）")
+        return
+    money = re.compile(r"\d[\d,]*(?:\.\d+)?\s*(?:亿元|万元|元|亿)")
+    ratio = re.compile(r"(?:市盈率|市净率|ROE|毛利率|净利率|营收|净利润)\s*[:：]?\s*[\d.]+")
+    bad = []
+    for c in cards:
+        try:
+            raw = (root / c["rel"]).read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            continue
+        # 只看正文（frontmatter 的 ref 里可能有路径数字，不算抄数据）。
+        lines = raw.replace("\r\n", "\n").split("\n")
+        if lines and lines[0].strip() == "---":
+            try:
+                lines = lines[lines.index("---", 1) + 1:]
+            except ValueError:
+                pass
+        for ln in lines:
+            for m in money.finditer(ln):
+                bad.append(f"{c['id']}：{ln.strip()[:60]}")
+                break
+            else:
+                for m in ratio.finditer(ln):
+                    bad.append(f"{c['id']}：{ln.strip()[:60]}")
+                    break
+    if bad:
+        rep.add("K11", "标的卡不许抄可查数据（只写指针）", "FAIL",
+                f"{len(cards)} 张标的卡里有 **{len(bad)} 行抄了可查数据**（源一改库就错）："
+                + _brief(bad))
+        return
+    rep.add("K11", "标的卡不许抄可查数据（只写指针）", "PASS",
+            f"{len(cards)} 张标的卡正文无可查金额/财务比率（只写指针）")
+
 # ---------------------------------------------------------------- main
 def resolve_vault(argv: list) -> Path:
     if "--vault" in argv:
@@ -680,6 +731,7 @@ def main(argv: list) -> int:
         k8_supersession(indexed + excluded, rep)
         k9_search_smoke(root, indexed, rep)
         k10_lazy_knowledge(root, indexed, rep)
+        k11_symbol_card_no_copied_data(root, indexed, rep)
     return emit(as_json, rep, t0, root)
 
 
