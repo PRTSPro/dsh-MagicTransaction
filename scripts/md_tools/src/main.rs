@@ -3,6 +3,7 @@ mod backup;
 mod crypto;
 mod emit;
 mod ind;
+mod kb;
 mod lake;
 mod status;
 
@@ -90,6 +91,10 @@ fn usage_text() -> String {
   archive-month --ym YYYY-MM [--raw DIR] [--dry-run] [--json]
   mirror        (已退役 2026-09-29:指标库 lake 化后消费侧直连 ducklake_ind(MVCC),调用即 rejected)
   status        [--json]  全链路数据新鲜度（只读，秒级）
+  kb            stats  [--vault DIR] [--json]        投资知识库体检（卡片数/分级/来源完整性）
+                search TEXT [--level L] [--tag T] [--limit N]      知识库检索（自建中文 bigram + BM25）
+                advise --code C --dir long/short/watch [--stop P] [--reason R] [--json]
+                                                      投研建议：事件基率 + 底线集裁决（只读 biz，不联网）
   crypto        status   [--json]                    加密数据层水位/规模（第 7 个库 ducklake_crypto）
                 query    --symbol S [--freq 1m|1d|…] [--start D] [--end D]
                          [--out FILE.parquet|.csv] [--limit N] [--json]
@@ -1239,6 +1244,7 @@ fn main() {
         "mirror" => cmd_mirror(&rest),
         "status" => status::cmd_status(&rest),
         "crypto" => crypto::cmd_crypto(&rest),
+        "kb" => kb::cmd_kb(&rest),
         "lake-maintain" => lake::cmd_lake_maintain(&rest),
         "backup" => {
             let sub = rest.first().map(|s| s.as_str()).unwrap_or("");

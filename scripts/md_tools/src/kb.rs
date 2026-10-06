@@ -1,0 +1,3875 @@
+//! 投资知识库 + 投研建议（V0，2026-10-06 新增）。
+//!
+//! text
+//! md_tools kb stats  [--vault DIR] [--json]                     库体检：卡片数/分级/来源完整性 + 建议台账进度
+//! md_tools kb search "自由文本" [--level decide|inform] [--tag T] [--limit N] [--vault DIR] [--json]
+//! md_tools kb advise --code 600519.SH --dir long --reason "超跌反弹"
+//!                    [--price 1650] [--stop 1580] [--hold-days 5] [--asof YYYYMMDD]
+//!                    [--vault DIR] [--json]                     建议（事件基率 + 底线集裁决）
+//!                    ※ 每次调用自动落盘 90-日志/建议/<建议日>-<ts_code>-<序号>.json + 同名 .md
+//! md_tools kb log    [--days N] [--vault DIR] [--json]          建议台账清单（只读文件，不连库）
+//! md_tools kb review [--days N] [--vault DIR] [--json]          到期复查：D+1/D+5/D+20 真实前瞻收益（只读 biz）
+//!
+//! 设计正本：工作区/投资知识库_20261006/设计方案_20261006.md（DEC-1~DEC-12）。
+//! 本模块只实现 V0 最小集：**只读**知识卡（DEC-6：Agent 只 create/append，本模块绝不改写卡片），
+//! 唯一的写方是 90-日志/建议/ 下的建议台账（**程序自动生成物**，§6 归因闭环的输入）；
+//! 不联网（DEC-10：联网走技能层按需检索，结论标 [外部: URL]）。
+//!
+//! 建议台账三条规矩（2026-10-06 加，勿凭直觉改）：
+//! 1. **落盘是旁路**：写失败只 WARN，绝不影响建议输出与退出码；JSON 里回显 ledger.log_path/error。
+//! 2. **只增不改**：同日同代码重复调用递增序号，绝不覆盖已有台账（抢占用 create_new，见 reserve_advise_log）。
+//! 3. **复查不读时钟**：review 判 D+N 到期只用「卡里记的基准日 as_of + 交易日历」，否则同一份数据
+//!    两次跑出不同结果、单测不可复现（"今天"是最容易混进来的隐式输入）。
+//!
+//! 台账 .md **带 frontmatter 且 kb_index: false**（2026-10-06 lead 定案）：它显式声明
+//! 「不进 kb search 检索面」，但**必须能被 parse_card 解析** —— 读取侧据此排除，并在 stats 里
+//! 单列「纳入检索 / 排除 / 解析失败」三个数。**不许靠"读不出来"来排除**：
+//! 磁盘上有、CLI 静默跳过 = 丢卡（2026-10-06 门禁第 16 域 K5 实测抓到过这条）。
+//!
+//! 三条口径（写死，勿凭直觉改）：
+//! 1. 收益率一律用后复权价 biz.day_adj（历史不变、可复现）。禁止用原始价算收益率 —— 原始价含
+//!    除权跳空，会把分红除权算成暴跌。
+//! 2. 两组价格必须分清：day_adj.close 是**后复权**（口径恒定，可跨年比较）；close / adj_factor
+//!    是**当日真实价格**（人看的、下单用的）。止损位、手数、市值走后者。
+//! 3. 样本不足一律 fail-closed：基率样本 N < 30 直接判 insufficient，不许用 8 个样本的平均数
+//!    冒充历史规律（设计方案 §9 伪精确风险）。
+//!
+//! 检索为什么自建（DEC-3）：本机 ~/.duckdb/extensions/v1.5.5/windows_amd64 没有 fts 扩展
+//! （实测只有 ducklake/parquet/sqlite/sqlite_scanner），离线装不了；卡片量级千百张，
+//! 自建中文 bigram + BM25 足够且零依赖。k1=1.2 / b=0.75（标准缺省）。
+
+use duckdb::Connection;
+use serde_json::{Value, json};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+// 注意：这里**没有**导入 crate::out —— 本模块用下面的 Sink 版 out()（人读版 .md 要与屏幕逐字一致）。
+use crate::{emit, harden, lake_attach, take_val};
+
+const DEFAULT_VAULT: &str = "E:/投资知识库";
+const VAULT_ENV: &str = "ADATA_KB_VAULT";
+const BM25_K1: f64 = 1.2;
+const BM25_B: f64 = 0.75;
+const MIN_SAMPLE: i64 = 30;
+
+/// 建议台账目录（相对 vault 根，设计方案 §3.3）。机器版 .json 与人读版 .md 同名。
+const ADVISE_LOG_SUBDIR: &str = "90-日志/建议";
+/// 决定回填目录（§6）：V0 无程序写方（用户手写一句话）。
+/// 判定「已回填」= 该目录下存在以建议卡 stem 开头的文件，见 decision_matches。
+const DECISION_SUBDIR: &str = "90-日志/决定";
+/// 落盘抢占序号的重试上限（正常路径第 1 次就成功；上限只防死循环）。
+const MAX_SEQ_TRIES: u32 = 1000;
+/// 本机时区固定 +08:00（Asia/Shanghai，无夏令时）。项目日期口径同此。
+const CN_OFFSET_SECS: i64 = 8 * 3600;
+const DAY_SECS: i64 = 86_400;
+/// 复查的前瞻窗口（**交易日**，不是自然日 —— 口径见文件头）。
+const HORIZONS: [usize; 3] = [1, 5, 20];
+
+/// 事件研究单次输出的行数上限：超过即均匀抽样并如实告知总量。
+/// 取 30 万：基率精度足够（标准误 ~0.1%），且一次咨询不会退化成分钟级。
+const MAX_EVENT_ROWS: i64 = 300_000;
+
+/// 冷却期（bar 数）：同一标的在这个窗口内只认第一次越线。
+/// 为什么需要（2026-10-06 实测）：波动率在阈值附近会来回穿越，只加 onset 窗仍有 142 万条；
+/// 20 个交易日约等于一个月，与「一段行情只记一次事件」的直觉一致。
+const COOLDOWN_BARS: usize = 20;
+
+// ---------------------------------------------------------------- 显示宽度对齐
+// 硬性约定三：中文按**显示宽度**对齐，不能用 len() 补位。
+// 这是本项目第 4 份 disp_width（另三份：crypto.rs、apps/strategy_rs/src/pool.rs、
+// apps/sim_train_rs/src/render.rs）。crypto.rs 已注明「出现第 4 份就该抽公共 crate」——
+// **本处是刻意重复的最后一处**；V1 若再需要，请先抽 crates/sim_core，不要抄第 5 份。
+
+fn disp_width(s: &str) -> usize {
+    s.chars()
+        .map(|c| {
+            let cp = c as u32;
+            let wide = matches!(cp,
+                0x1100..=0x115F | 0x2E80..=0x303E | 0x3041..=0x33FF | 0x3400..=0x4DBF
+                | 0x4E00..=0x9FFF | 0xA000..=0xA4CF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF
+                | 0xFE10..=0xFE19 | 0xFE30..=0xFE6F | 0xFF00..=0xFF60 | 0xFFE0..=0xFFE6
+                | 0x1F300..=0x1F64F | 0x20000..=0x3FFFD);
+            if wide { 2 } else { 1 }
+        })
+        .sum()
+}
+
+fn pad_r(s: &str, w: usize) -> String {
+    let d = disp_width(s);
+    if d >= w {
+        s.to_string()
+    } else {
+        format!("{s}{}", " ".repeat(w - d))
+    }
+}
+
+fn pad_l(s: &str, w: usize) -> String {
+    let d = disp_width(s);
+    if d >= w {
+        s.to_string()
+    } else {
+        format!("{}{s}", " ".repeat(w - d))
+    }
+}
+
+fn trunc(s: &str, w: usize) -> String {
+    if disp_width(s) <= w {
+        return s.to_string();
+    }
+    let mut acc = 0usize;
+    let mut o = String::new();
+    for c in s.chars() {
+        let cw = disp_width(&c.to_string());
+        if acc + cw > w.saturating_sub(1) {
+            break;
+        }
+        acc += cw;
+        o.push(c);
+    }
+    o.push('…');
+    o
+}
+
+// ---------------------------------------------------------------- 卡片与 frontmatter
+
+/// YAML frontmatter 的**窄子集**（本模块不引 YAML 依赖，靠 schema.md 约定限制写法）：
+/// 只接受 key: value、key: [a, b]、一层嵌套（source: 缩进）与 key: | 块。
+#[derive(Default, Debug, Clone)]
+pub struct Card {
+    /// 绝对路径。当前无消费方（检索按 rel 展示）；保留是为了排错时能直接定位文件，
+    /// 且 V1 的写入路径需要它。**不许因为没人读就删**——2026-10-01 全项目 review 的教训：
+    /// lakedb.py 的 rebuildable 那种真死字段才该删，留痕路径不是。
+    #[allow(dead_code)]
+    pub path: PathBuf,
+    pub rel: String,
+    pub id: String,
+    pub title: String,
+    pub level: String,
+    pub tags: Vec<String>,
+    pub source_kind: String,
+    pub source_ref: String,
+    pub fetched_at: String,
+    pub owner: String,
+    pub signed_at: String,
+    pub review_by: String,
+    pub volatile: bool,
+    pub verifiable: bool,
+    pub rule_expr: String,
+    pub status: String,
+    pub variants_tried: i64,
+    /// frontmatter 的 kb_index: false = **显式排除出检索面**（台账/事件流用它），
+    /// 但它仍是一张**可解析的卡** —— 排除必须有数（stats 单列），
+    /// 不许靠"读不出来"静默丢（见文件头：丢卡是本项目反复踩的坑）。
+    pub kb_excluded: bool,
+    pub body: String,
+}
+
+impl Card {
+    /// decide 级是否**真的生效**：必须签字（DEC-4）。没签字的 decide 卡只有引用权。
+    pub fn is_signed(&self) -> bool {
+        self.level == "decide" && !self.owner.trim().is_empty() && !self.signed_at.trim().is_empty()
+    }
+    pub fn source_display(&self) -> String {
+        if self.source_ref.is_empty() {
+            format!("{}:?", self.source_kind)
+        } else {
+            format!("{}:{}", self.source_kind, self.source_ref)
+        }
+    }
+}
+
+fn strip_quotes(s: &str) -> String {
+    let t = s.trim();
+    if t.len() >= 2 {
+        let b = t.as_bytes();
+        if (b[0] == b'\'' && b[b.len() - 1] == b'\'') || (b[0] == b'"' && b[b.len() - 1] == b'"') {
+            return t[1..t.len() - 1].to_string();
+        }
+    }
+    t.to_string()
+}
+
+fn parse_tags(v: &str) -> Vec<String> {
+    let t = v.trim();
+    let inner = t
+        .strip_prefix('[')
+        .and_then(|x| x.strip_suffix(']'))
+        .unwrap_or(t);
+    inner
+        .split(',')
+        .map(strip_quotes)
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn parse_card(path: &Path, rel_prefix: &str) -> Result<Card, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("读失败 {e}"))?;
+    let raw = raw.replace("\r\n", "\n");
+    let mut c = Card {
+        path: path.to_path_buf(),
+        rel: format!(
+            "{rel_prefix}{}",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        ),
+        level: "inform".into(),
+        status: "candidate".into(),
+        ..Default::default()
+    };
+    let mut lines = raw.lines();
+    if lines.next().map(str::trim) != Some("---") {
+        return Err("缺 frontmatter（首行必须是 ---）".into());
+    }
+    let mut in_block_key: Option<String> = None;
+    let mut block: Vec<String> = Vec::new();
+    // 嵌套子键的父键。见下方 apply_kv 调用点注释（修 2026-10-06 单测抓到的真 bug）。
+    let mut nest: Option<String> = None;
+    for line in lines.by_ref() {
+        let t = line.trim_end();
+        if t.trim() == "---" {
+            break;
+        }
+        if in_block_key.is_some() {
+            if t.starts_with("  ") || t.starts_with('\t') {
+                block.push(t.trim_start().to_string());
+                continue;
+            }
+            let k = in_block_key.take().unwrap();
+            let v = block.join("\n").trim().to_string();
+            apply_kv(&mut c, &k, &v);
+            block.clear();
+        }
+        if t.trim().is_empty() || t.trim_start().starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = t.split_once(':') else {
+            continue;
+        };
+        let indented = t.starts_with("  ") || t.starts_with('\t');
+        let k = k.trim().to_string();
+        let v = v.trim().to_string();
+        if v.is_empty() {
+            // 无值行 = 嵌套块的父键（source: / rule:）；块体由子行提供。
+            nest = Some(k);
+            continue;
+        }
+        if v == "|" || v == ">" {
+            in_block_key = Some(k);
+            continue;
+        }
+        // 缩进子键加父前缀（source.kind / source.ref / rule.expr）。
+        // 🔴 2026-10-06：此前把子键当顶层键，导致 source_kind/source_ref/rule_expr **静默为空**
+        // —— 单测 frontmatter_parser_reads_nested_source_and_lists 抓到（left="" right="self"）。
+        // 静默为空在本项目是重罪：缺来源的卡片本该被防腐烂机制 (a) 拒收，却会一路绿灯。
+        let key = match (&nest, indented) {
+            (Some(p), true) => format!("{p}.{k}"),
+            _ => k.clone(),
+        };
+        if !indented {
+            nest = None;
+        }
+        apply_kv(&mut c, &key, &v);
+    }
+    if let Some(k) = in_block_key {
+        let v = block.join("\n").trim().to_string();
+        apply_kv(&mut c, &k, &v);
+    }
+    c.body = raw.splitn(3, "---").nth(2).unwrap_or("").trim().to_string();
+    if c.id.is_empty() {
+        c.id = Path::new(&c.rel)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+    }
+    if c.title.is_empty() {
+        c.title = c.id.clone();
+    }
+    Ok(c)
+}
+
+fn apply_kv(c: &mut Card, k: &str, v: &str) {
+    match k {
+        "id" => c.id = strip_quotes(v),
+        "title" => c.title = strip_quotes(v),
+        "level" => c.level = strip_quotes(v),
+        "tags" => c.tags = parse_tags(v),
+        "source.kind" => c.source_kind = strip_quotes(v),
+        "source.ref" => c.source_ref = strip_quotes(v),
+        "source.fetched_at" => c.fetched_at = strip_quotes(v),
+        "owner" => c.owner = strip_quotes(v),
+        "signed_at" => c.signed_at = strip_quotes(v),
+        "review_by" => c.review_by = strip_quotes(v),
+        "volatile" => c.volatile = strip_quotes(v).eq_ignore_ascii_case("true"),
+        "verifiable" => c.verifiable = strip_quotes(v).eq_ignore_ascii_case("true"),
+        "rule.expr" => c.rule_expr = strip_quotes(v),
+        "status" => c.status = strip_quotes(v),
+        "variants_tried" => c.variants_tried = strip_quotes(v).parse().unwrap_or(0),
+        // 缺省（字段不存在）= 纳入检索；只有显式写 false 才排除。
+        "kb_index" => c.kb_excluded = strip_quotes(v).eq_ignore_ascii_case("false"),
+        _ => {}
+    }
+}
+
+/// 扫描结果：**三个数必须都能报出来**（防静默丢卡）。
+/// 磁盘上有、CLI 却看不见的文件，如果不计入任何数，就是本项目反复踩的坑
+/// （import_log.dropped 恒 0 / 门禁跑旧 exe 那类假绿）。
+struct Scan {
+    /// 全部**可解析**的卡（含 kb_index:false 的排除项）
+    cards: Vec<Card>,
+    /// 解析失败数 —— 门禁断言 = 0；>0 说明有文件被静默丢掉
+    n_failed: usize,
+    /// 每条失败的原文（不许只报数不报因）
+    warnings: Vec<String>,
+}
+
+impl Scan {
+    /// 纳入检索面（未被 kb_index:false 排除）
+    fn n_indexed(&self) -> usize {
+        self.cards.iter().filter(|c| !c.kb_excluded).count()
+    }
+    /// 显式排除（kb_index:false）
+    fn n_excluded(&self) -> usize {
+        self.cards.iter().filter(|c| c.kb_excluded).count()
+    }
+}
+
+fn scan_cards(root: &Path) -> Scan {
+    let mut files: Vec<PathBuf> = Vec::new();
+    walk(root, &mut files);
+    files.sort();
+    let mut s = Scan {
+        cards: Vec::new(),
+        n_failed: 0,
+        warnings: Vec::new(),
+    };
+    for f in files {
+        let rel_dir = f
+            .parent()
+            .and_then(|p| p.strip_prefix(root).ok())
+            .map(|p| {
+                let s = p.to_string_lossy().replace('\\', "/");
+                if s.is_empty() { s } else { format!("{s}/") }
+            })
+            .unwrap_or_default();
+        match parse_card(&f, &rel_dir) {
+            Ok(c) => s.cards.push(c),
+            Err(e) => {
+                s.n_failed += 1;
+                s.warnings
+                    .push(format!("解析失败，已排除：{} —— {e}", f.display()));
+            }
+        }
+    }
+    s
+}
+
+/// 兼容旧调用点：解析失败数打到 stderr（**不静默**），返回全部可解析的卡。
+fn collect_cards(root: &Path) -> Result<Vec<Card>, String> {
+    let s = scan_cards(root);
+    for w in &s.warnings {
+        out(&format!("WARN: {w}"));
+    }
+    Ok(s.cards)
+}
+
+fn walk(dir: &Path, acc: &mut Vec<PathBuf>) {
+    let rd = match std::fs::read_dir(dir) {
+        Ok(r) => r,
+        Err(_) => return,
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        let name = ent.file_name().to_string_lossy().to_string();
+        if p.is_dir() {
+            if matches!(name.as_str(), ".git" | ".meta" | ".obsidian" | "_模板") {
+                continue;
+            }
+            walk(&p, acc);
+        } else if name.to_lowercase().ends_with(".md") && !name.starts_with('_') {
+            acc.push(p);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- 分词与 BM25
+
+fn is_cjk(c: char) -> bool {
+    matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF)
+}
+
+/// 中文 bigram + 英文/数字 unigram
+pub fn tokenize(s: &str) -> Vec<String> {
+    let mut toks: Vec<String> = Vec::new();
+    let mut cjk: Vec<char> = Vec::new();
+    let mut word = String::new();
+    fn flush_cjk(cjk: &mut Vec<char>, toks: &mut Vec<String>) {
+        if cjk.len() == 1 {
+            toks.push(cjk[0].to_string());
+        }
+        for w in cjk.windows(2) {
+            toks.push(format!("{}{}", w[0], w[1]));
+        }
+        cjk.clear();
+    }
+    fn flush_word(word: &mut String, toks: &mut Vec<String>) {
+        if !word.is_empty() {
+            toks.push(word.to_lowercase());
+            word.clear();
+        }
+    }
+    for c in s.chars() {
+        if is_cjk(c) {
+            flush_word(&mut word, &mut toks);
+            cjk.push(c);
+        } else if c.is_alphanumeric() {
+            flush_cjk(&mut cjk, &mut toks);
+            word.push(c);
+        } else {
+            flush_cjk(&mut cjk, &mut toks);
+            flush_word(&mut word, &mut toks);
+        }
+    }
+    flush_cjk(&mut cjk, &mut toks);
+    flush_word(&mut word, &mut toks);
+    toks
+}
+
+fn card_text(c: &Card) -> String {
+    let mut s = String::new();
+    for _ in 0..3 {
+        s.push_str(&c.title);
+        s.push(' ');
+        s.push_str(&c.id);
+        s.push(' ');
+    }
+    for _ in 0..2 {
+        for t in &c.tags {
+            s.push_str(t);
+            s.push(' ');
+        }
+    }
+    s.push_str(&c.body);
+    s
+}
+
+fn snip_tokens(q: &str) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    for t in tokenize(q) {
+        let chars: Vec<char> = t.chars().collect();
+        if chars.len() == 2 && chars.iter().all(|c| is_cjk(*c)) {
+            v.push(chars[0].to_string());
+            v.push(chars[1].to_string());
+        } else {
+            v.push(t);
+        }
+    }
+    v.sort();
+    v.dedup();
+    v
+}
+
+#[derive(Debug, Clone)]
+pub struct Hit {
+    pub rel: String,
+    pub id: String,
+    pub title: String,
+    pub level: String,
+    pub score: f64,
+    pub tags: Vec<String>,
+    pub source: String,
+    pub review_by: String,
+    pub signed: bool,
+    pub snippet: String,
+}
+
+pub fn search(
+    cards: &[Card],
+    query: &str,
+    limit: usize,
+    level: Option<&str>,
+    tag: Option<&str>,
+) -> Vec<Hit> {
+    let q_tokens: HashSet<String> = tokenize(query).into_iter().collect();
+    if q_tokens.is_empty() {
+        return Vec::new();
+    }
+    let pool: Vec<&Card> = cards
+        .iter()
+        // 检索面 = 未被 kb_index:false 显式排除的卡（台账是事件流，不该混进"这条知识是什么"）。
+        .filter(|c| !c.kb_excluded)
+        .filter(|c| level.map(|l| c.level == l).unwrap_or(true))
+        .filter(|c| tag.map(|t| c.tags.iter().any(|x| x == t)).unwrap_or(true))
+        .collect();
+    let docs: Vec<Vec<String>> = pool.iter().map(|c| tokenize(&card_text(c))).collect();
+    let n = docs.len() as f64;
+    if n == 0.0 {
+        return Vec::new();
+    }
+    let avgdl = docs.iter().map(|d| d.len() as f64).sum::<f64>() / n;
+    let mut df: HashMap<&str, i64> = HashMap::new();
+    for d in &docs {
+        let uniq: HashSet<&str> = d.iter().map(|s| s.as_str()).collect();
+        for t in uniq {
+            if q_tokens.contains(t) {
+                *df.entry(t).or_insert(0) += 1;
+            }
+        }
+    }
+    let snips = snip_tokens(query);
+    let mut hits: Vec<Hit> = Vec::new();
+    for (i, d) in docs.iter().enumerate() {
+        let dl = d.len() as f64;
+        let mut tf: HashMap<&str, f64> = HashMap::new();
+        for t in d {
+            if q_tokens.contains(t.as_str()) {
+                *tf.entry(t.as_str()).or_insert(0.0) += 1.0;
+            }
+        }
+        let mut score = 0.0;
+        for (t, f) in &tf {
+            let nq = *df.get(t).unwrap_or(&0) as f64;
+            let idf = (1.0 + (n - nq + 0.5) / (nq + 0.5)).ln();
+            score +=
+                idf * (f * (BM25_K1 + 1.0)) / (f + BM25_K1 * (1.0 - BM25_B + BM25_B * dl / avgdl));
+        }
+        if score <= 0.0 {
+            continue;
+        }
+        let c = pool[i];
+        hits.push(Hit {
+            rel: c.rel.clone(),
+            id: c.id.clone(),
+            title: c.title.clone(),
+            level: c.level.clone(),
+            score,
+            tags: c.tags.clone(),
+            source: c.source_display(),
+            review_by: c.review_by.clone(),
+            signed: c.is_signed(),
+            snippet: make_snippet(&c.body, &snips, 80),
+        });
+    }
+    hits.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    hits.truncate(limit);
+    hits
+}
+
+fn make_snippet(body: &str, needles: &[String], span: usize) -> String {
+    let flat: Vec<char> = body
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with('|'))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .collect();
+    if flat.is_empty() {
+        return String::new();
+    }
+    let mut pos: Option<usize> = None;
+    'outer: for nd in needles {
+        let nc: Vec<char> = nd.chars().collect();
+        if nc.is_empty() || flat.len() < nc.len() {
+            continue;
+        }
+        for i in 0..=(flat.len() - nc.len()) {
+            if flat[i..i + nc.len()] == nc[..] {
+                pos = Some(i);
+                break 'outer;
+            }
+        }
+    }
+    let p = pos.unwrap_or(0);
+    let s = p.saturating_sub(span);
+    let e = (p + span).min(flat.len());
+    let mut o: String = flat[s..e].iter().collect();
+    if s > 0 {
+        o = format!("…{o}");
+    }
+    if e < flat.len() {
+        o.push('…');
+    }
+    o
+}
+
+// ---------------------------------------------------------------- 数据层
+
+fn open_biz() -> Result<Connection, Box<dyn std::error::Error>> {
+    let conn = Connection::open_in_memory()?;
+    harden(&conn)?;
+    conn.execute("SET threads = 4", [])?;
+    conn.execute("SET memory_limit = '4GB'", [])?;
+    conn.execute("SET temp_directory = 'E:/A-data/_tmp/duck_spill'", [])?;
+    lake_attach(&conn, "biz", "biz", true)?;
+    conn.execute("USE biz", [])?;
+    Ok(conn)
+}
+
+fn q_f64(conn: &Connection, sql: &str, p: &[&dyn duckdb::ToSql]) -> Option<f64> {
+    conn.query_row(sql, p, |r| r.get::<_, Option<f64>>(0))
+        .ok()
+        .flatten()
+}
+
+fn q_i64(conn: &Connection, sql: &str, p: &[&dyn duckdb::ToSql]) -> Option<i64> {
+    conn.query_row(sql, p, |r| r.get::<_, Option<i64>>(0))
+        .ok()
+        .flatten()
+}
+
+#[derive(Debug, Clone)]
+struct Bar {
+    date: String,
+    close: f64,
+    vol: f64,
+    fac: f64,
+}
+
+fn load_bars(conn: &Connection, code: &str) -> Result<Vec<Bar>, String> {
+    // 🔴 2026-10-06 实测：两张表的 trade_date **类型与格式都不同** ——
+    // day_adj.trade_date 是 DATE（'2026-09-30'），raw_adj_factor.trade_date 是 VARCHAR（'20260930'）。
+    // 直接写 f.trade_date = d.trade_date 会让 DuckDB 把配对的 VARCHAR 往 DATE 转，
+    // 报 invalid date field format: "20090105"（已实测炸过）。
+    // 修法：**只把小的那一侧（目标标的的 ~4000 行）归一成 'YYYYMMDD' 字符串**再比 ——
+    // 既避开全表 CAST（亿级行不可接受），也不影响 day_adj 走 ts_code 索引 + DATE 过滤。
+    let sql = "SELECT CAST(d.trade_date AS VARCHAR) AS d_date, d.close, d.vol, COALESCE(f.adj_factor, 1.0) \
+               FROM day_adj d LEFT JOIN raw_adj_factor f \
+                 ON f.ts_code = d.ts_code \
+                AND f.trade_date = strftime(d.trade_date, '%Y%m%d') \
+               WHERE d.ts_code = ? ORDER BY d.trade_date";
+    let mut st = conn.prepare(sql).map_err(|e| e.to_string())?;
+    let rows = st
+        .query_map([code], |r| {
+            Ok(Bar {
+                date: r.get(0)?,
+                close: r.get(1)?,
+                vol: r.get(2)?,
+                fac: r.get(3)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    let mut v = Vec::new();
+    for x in rows {
+        v.push(x.map_err(|e| e.to_string())?);
+    }
+    Ok(v)
+}
+
+fn pct_rank(sorted: &[f64], v: f64) -> f64 {
+    if sorted.is_empty() {
+        return f64::NAN;
+    }
+    sorted.iter().filter(|x| **x <= v).count() as f64 / sorted.len() as f64
+}
+
+#[derive(Debug, Default, Clone)]
+struct MarketCtx {
+    as_of: String,
+    raw_close: f64,
+    ret_5: f64,
+    ret_20: f64,
+    ret_60: f64,
+    vol60: f64,
+    vol60_rank: f64,
+    dd250: f64,
+    rsi6: f64,
+    ma20: f64,
+    ma60: f64,
+    close_vs_ma20: f64,
+    vol_ratio: f64,
+    breadth_up: f64,
+    breadth_rows: i64,
+    universe_n: i64,
+}
+
+/// 60 日年化实现波动率（样本标准差 × sqrt(244)）。独立成函数而非闭包：闭包会被
+/// clippy::redundant_closure_call 抓（2026-10-06 实测），且公式独立后便于将来单测对拍。
+fn vol60_annual(rets: &[f64], end: usize) -> f64 {
+    if end < 60 || rets.len() < end {
+        return f64::NAN;
+    }
+    let s = &rets[end - 60..end];
+    let mu = s.iter().sum::<f64>() / 60.0;
+    let var = s.iter().map(|x| (x - mu).powi(2)).sum::<f64>() / 59.0;
+    var.sqrt() * 244.0f64.sqrt()
+}
+
+/// 市场状态快照。asof = Some(d) 时**一切窗口都截至 d**（--asof 回看用，禁止前视）。
+fn market_ctx(conn: &Connection, code: &str, bars: &[Bar], asof: Option<&str>) -> MarketCtx {
+    let mut m = MarketCtx::default();
+    let n = bars.len();
+    if n < 70 {
+        return m;
+    }
+    m.as_of = bars[n - 1].date.clone();
+    m.raw_close = bars[n - 1].close
+        / if bars[n - 1].fac > 0.0 {
+            bars[n - 1].fac
+        } else {
+            1.0
+        };
+    let px: Vec<f64> = bars.iter().map(|b| b.close).collect();
+    let last = px[n - 1];
+    let ret = |k: usize| -> f64 {
+        if n > k && px[n - 1 - k] > 0.0 {
+            last / px[n - 1 - k] - 1.0
+        } else {
+            f64::NAN
+        }
+    };
+    m.ret_5 = ret(5);
+    m.ret_20 = ret(20);
+    m.ret_60 = ret(60);
+    let ma = |k: usize| -> f64 {
+        if n < k {
+            f64::NAN
+        } else {
+            px[n - k..].iter().sum::<f64>() / k as f64
+        }
+    };
+    m.ma20 = ma(20);
+    m.ma60 = ma(60);
+    if m.ma20.is_finite() && m.ma20 > 0.0 {
+        m.close_vs_ma20 = last / m.ma20 - 1.0;
+    }
+    let w = 250.min(n);
+    let hi = px[n - w..].iter().cloned().fold(f64::MIN, f64::max);
+    if hi > 0.0 {
+        m.dd250 = last / hi - 1.0;
+    }
+    let rets: Vec<f64> = (1..n)
+        .map(|i| {
+            if px[i - 1] > 0.0 {
+                px[i] / px[i - 1] - 1.0
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    m.vol60 = vol60_annual(&rets, rets.len());
+    let start = rets.len().saturating_sub(180);
+    let mut hist: Vec<f64> = (start..rets.len())
+        .map(|e| vol60_annual(&rets, e))
+        .filter(|x| x.is_finite())
+        .collect();
+    hist.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    if m.vol60.is_finite() && !hist.is_empty() {
+        m.vol60_rank = pct_rank(&hist, m.vol60);
+    }
+    // RSI_6（Wilder 平滑，与 ind 库同口径）
+    if n > 20 {
+        let mut up = 0.0f64;
+        let mut dn = 0.0f64;
+        for i in 1..=6 {
+            let d = px[n - i] - px[n - i - 1];
+            if d > 0.0 { up += d } else { dn -= d }
+        }
+        let (mut au, mut ad) = (up / 6.0, dn / 6.0);
+        for i in 7..=14 {
+            let d = px[n - i] - px[n - i - 1];
+            au = (au * 5.0 + d.max(0.0)) / 6.0;
+            ad = (ad * 5.0 + (-d).min(0.0).abs()) / 6.0;
+        }
+        m.rsi6 = if au + ad > 0.0 {
+            100.0 * au / (au + ad)
+        } else {
+            50.0
+        };
+    }
+    let v: Vec<f64> = bars.iter().map(|b| b.vol).collect();
+    if n >= 60 {
+        let a5 = v[n - 5..].iter().sum::<f64>() / 5.0;
+        let a60 = v[n - 60..].iter().sum::<f64>() / 60.0;
+        if a60 > 0.0 {
+            m.vol_ratio = a5 / a60;
+        }
+    }
+    // 交易日历（市场级）：取全市场最近 11 个**交易日**。
+    // 🔴 2026-10-06 实测：原实现拿「**该标的**最后 11 根 bar 的日期」当窗口，
+    // 遇到停牌/退市壳（实测 5,839 只里 **630 只**最后一根 bar 早于市场最新日，
+    // 最老的停在 2009-05-05）就会：① 把几个月前的宽度当今天；② 标的自身滞后无人报。
+    // 现改为市场级日历 —— 宽度回答的是市场怎么样，必须用市场日历。
+    // --asof 回看：日历上界必须跟着基准日走（否则拿"今天"的 11 天窗口去切历史基准日 = 前视）
+    let cal = match asof {
+        Some(a) => market_calendar_upto(conn, a, 11),
+        None => market_calendar(conn, 11),
+    };
+    let dates: Vec<String> = match cal {
+        Some(v) if v.len() >= 3 => v,
+        // fail-closed：拿不到市场日历就沿用标的自身日期并显式告警，绝不静默。
+        _ => {
+            out("WARN: 取不到市场交易日历 → 宽度回退用标的自身日期，可信度下降");
+            bars[n.saturating_sub(11)..]
+                .iter()
+                .map(|b| b.date.clone())
+                .collect()
+        }
+    };
+    let placeholders = vec!["?"; dates.len()].join(",");
+    let params: Vec<&dyn duckdb::ToSql> = dates.iter().map(|d| d as &dyn duckdb::ToSql).collect();
+    // 🔴 2026-10-06 实测修正（本条是真 bug，不是风格问题）：旧实现把窗口内**所有日子**
+    // 一起平均了（实测 11 日均值 0.508），而“当日市场宽度”必须只取基准日**那一天**
+    // （实测 2026-09-30 = 0.450）。差 5.8pp 会被读成“市场偏暖”，直接影响仓位判断。
+    // 静默错数在本项目是重罪（AGENTS.md 已知陷阱：报错被吞 = 指标永远正常）。
+    // 故基准日作为最后一个参数显式传入，并在 WHERE 里切分。
+    let mut params_with_asof: Vec<&dyn duckdb::ToSql> = params.clone();
+    let asof_ref: &dyn duckdb::ToSql = &m.as_of;
+    params_with_asof.push(asof_ref);
+    m.breadth_up = q_f64(
+        conn,
+        &format!(
+            "SELECT avg(CASE WHEN close > prev THEN 1.0 ELSE 0.0 END) FROM ( \
+               SELECT trade_date, close, lag(close) OVER (PARTITION BY ts_code ORDER BY trade_date) AS prev \
+               FROM day_adj WHERE CAST(trade_date AS VARCHAR) IN ({placeholders})) \
+             WHERE prev IS NOT NULL AND CAST(trade_date AS VARCHAR) = ?"
+        ),
+        &params_with_asof,
+    )
+    .unwrap_or(f64::NAN);
+    m.breadth_rows = q_i64(
+        conn,
+        &format!(
+            "SELECT count(*) FROM (SELECT trade_date, close, lag(close) OVER (PARTITION BY ts_code ORDER BY trade_date) AS prev \
+             FROM day_adj WHERE CAST(trade_date AS VARCHAR) IN ({placeholders})) \
+             WHERE prev IS NOT NULL AND CAST(trade_date AS VARCHAR) = ?"
+        ),
+        &params_with_asof,
+    )
+    .unwrap_or(0);
+    m.universe_n = q_i64(
+        conn,
+        "SELECT count(DISTINCT ts_code) FROM day_adj WHERE CAST(trade_date AS VARCHAR) = ?",
+        &[&m.as_of],
+    )
+    .unwrap_or(0);
+    let _ = code;
+    m
+}
+
+// ---------------------------------------------------------------- 事件基率（DEC-1）
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Pattern {
+    Oversold,
+    Breakout,
+    VolExtreme,
+}
+
+impl Pattern {
+    fn key(&self) -> &'static str {
+        match self {
+            Pattern::Oversold => "A1_超跌",
+            Pattern::Breakout => "A2_放量突破",
+            Pattern::VolExtreme => "A3_波动率极端",
+        }
+    }
+    fn label(&self) -> &'static str {
+        match self {
+            Pattern::Oversold => "距250日高点回撤<=-20% 且 RSI6<30",
+            Pattern::Breakout => "收盘>=60日新高 且 量比(5/60)>1.5",
+            // 🔴 2026-10-06 实测修正：原写 45%，而 A 股高波动期大量标的年化波动率都在 45% 以上
+            // —— 实测命中 829 万条，"极端"二字名不副实，基率退化成全样本均值。
+            // 收紧到 75%：这才是真正罕见的状态（对照：000001.SZ 当前 15.6%）。
+            Pattern::VolExtreme => "60日年化波动率>=75%（极端状态，非普通高波动）",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct BrRow {
+    horizon: usize,
+    n: i64,
+    hit: f64,
+    mean: f64,
+    median: f64,
+    worst: f64,
+    best: f64,
+}
+
+fn decide_pattern(m: &MarketCtx) -> Option<Pattern> {
+    if m.dd250 <= -0.20 && m.rsi6 < 30.0 {
+        return Some(Pattern::Oversold);
+    }
+    // 阈值与事件研究用的是同一个数字，改动必须两处同改（见上方实测备注）。
+    if m.vol60.is_finite() && m.vol60 >= 0.75 {
+        return Some(Pattern::VolExtreme);
+    }
+    if m.close_vs_ma20 > 0.0 && m.vol_ratio > 1.5 {
+        return Some(Pattern::Breakout);
+    }
+    None
+}
+
+/// 扫全市场近 9 年，计算形态事件的前瞻收益。
+///
+/// 实现取舍：谓词**下推到 SQL**，到 Rust 侧的只有事件行；前瞻收益在 Rust 里按标的切片计算。
+///
+/// 2026-10-06 实测修正（一次真实咨询暴露的五个缺陷，逐条留痕）：
+///   ① A3 原阈值 45% 不是稀有事件 —— 全市场命中 829 万条，基率退化成全样本均值。
+///   ② 形态必须是**切入事件**（onset）而非水平条件：水平条件会在高波动期天天命中。
+///   ③ 只用 5 天 onset 窗仍然不够 —— 波动率在阈值附近会**来回穿越**（实测仍余 142 万条）。
+///      正解是**冷却期**：同一标的 20 个交易日内只认第一次越线，一段行情只记一次。
+///   ④ sd60 原先是**收盘价水平**的标准差（单位是元，量纲错），现改为对数收益标准差 × sqrt(244)。
+///   ⑤ USING SAMPLE 是错的工具（且只能紧跟 FROM/WHERE）；正确做法是先 COUNT 事件总数，
+///      超限就**拒绝**，不抽样、不静默截断。
+fn event_study(conn: &Connection, pat: Pattern, as_of: &str) -> Result<(Vec<BrRow>, i64), String> {
+    // 事件级谓词：只判"这个 bar 是否越线"。Rust 侧再按冷却期去重（见下方 dedup）。
+    // 理由：DuckDB 不允许把 min() 套在聚合之上（实测 Binder Error: aggregate function calls
+    // cannot be nested），故冷却期不在 SQL 里做。
+    let pred = match pat {
+        // A1 超跌：距 60 日高点 <= -20%，且跌到 20 日线下方 2%
+        Pattern::Oversold => "(close / hi60 - 1.0 <= -0.20 AND close < ma20 * 0.98)",
+        // A2 放量突破：收盘创 60 日新高且量比(5/60) > 1.5
+        Pattern::Breakout => "(close >= hi60 * 0.999 AND v60 > 0 AND v5 / v60 > 1.5)",
+        // A3 波动率极端：年化波动率 >= 75%
+        Pattern::VolExtreme => "(sd_ret * sqrt(244) >= 0.75)",
+    };
+    // 公共指标层要点：
+    //   · 不能嵌套窗口函数（实测 Binder Error: window function calls cannot be nested），
+    //     故第一层 CTE 先算 lag 对数收益，第二层才开窗算 stddev。
+    //   · ORDER BY 用 trade_date（DATE），不要用 CAST 成字符串的 d —— d 是 ISO 格式，
+    //     字典序虽然也对，但让窗口排序走原生类型更稳、更快。
+    let base = "WITH b AS ( \
+           SELECT ts_code, CAST(trade_date AS VARCHAR) AS d, close, vol, \
+                  ln(close) - ln(lag(close) OVER (PARTITION BY ts_code ORDER BY trade_date)) AS lr, \
+                  row_number() OVER (PARTITION BY ts_code ORDER BY trade_date) AS rn \
+           FROM day_adj WHERE trade_date >= CAST(? AS DATE) - INTERVAL 9 YEAR \
+                          AND trade_date <= CAST(? AS DATE) \
+         ), w AS ( \
+           SELECT ts_code, d, close, rn, \
+                  max(close) OVER w AS hi60, \
+                  avg(close) OVER w19 AS ma20, \
+                  avg(vol)   OVER w   AS v60, \
+                  avg(vol)   OVER w5  AS v5, \
+                  stddev_samp(lr) OVER w AS sd_ret \
+           FROM b \
+           WINDOW w    AS (PARTITION BY ts_code ORDER BY d ROWS BETWEEN 59 PRECEDING AND CURRENT ROW), \
+                  w19  AS (PARTITION BY ts_code ORDER BY d ROWS BETWEEN 19 PRECEDING AND CURRENT ROW), \
+                  w5   AS (PARTITION BY ts_code ORDER BY d ROWS BETWEEN 4 PRECEDING AND CURRENT ROW) \
+         )";
+    let count_sql = format!("{base} SELECT count(*) FROM w WHERE rn >= 260 AND {pred}");
+    // 两个占位符都是 as_of：下界（近 9 年）与**上界**（基准日）——
+    // 上界是 --asof 回看时的防前视闸门；缺省时 as_of = 数据最新日，逐位等价于旧行为。
+    let n_hits: i64 = conn
+        .query_row(&count_sql, [as_of, as_of], |r| r.get(0))
+        .map_err(|e| format!("事件计数失败：{e}"))?;
+    // 粗筛（未去重）：命中数离谱到 MAX_EVENT_ROWS 的 20 倍以上，说明这是**水平条件**
+    // 而非事件（例如 A3 原阈值 45% 命中 829 万条）。20 倍约等于冷却期能压缩的上限。
+    // 去重后的真实事件数在下方再判一次（post 守卫）——那才是正确尺度：
+    // 实测 A3 未去重 143 万、去重后约 7 万：影响面广但仍是事件，不该被一刀拒掉。
+    if n_hits > MAX_EVENT_ROWS * 20 {
+        return Err(format!(
+            "形态未去重命中 {n_hits} 次，远超上限 {MAX_EVENT_ROWS}。该条件不是稀有事件，\
+             用它算基率等于在算全样本均值；请收紧形态定义或改变切分方式。"
+        ));
+    }
+    let sql = format!(
+        "{base} SELECT ts_code, d, close FROM w WHERE rn >= 260 AND {pred} ORDER BY ts_code, d"
+    );
+    let mut st = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let rows = st
+        .query_map([as_of, as_of], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, f64>(2)?))
+        })
+        .map_err(|e| e.to_string())?;
+
+    let horizons = [1usize, 5, 20];
+    let mut out_h: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
+    // 去重后的真实事件计数（Cell：闭包按共享借用捕获，外面的守卫用 get() 读）。
+    let n_events_dedup: std::cell::Cell<i64> = std::cell::Cell::new(0);
+    // 一段原始命中序列 → 去重后的事件序列（冷却期 COOLDOWN_BARS 个 bar 只认一次）。
+    // 传入的 seq 是**连续 bar**（SQL 返回该标的命中的每一根 bar），故用下标差当冷却期。
+    let proc = |seq: &mut Vec<f64>, out_h: &mut BTreeMap<usize, Vec<f64>>| {
+        if seq.is_empty() {
+            return;
+        }
+        let mut events: Vec<f64> = Vec::new();
+        let mut last: Option<usize> = None;
+        for (i, c) in seq.iter().enumerate() {
+            let ok = match last {
+                None => true,
+                Some(l) => i - l >= COOLDOWN_BARS,
+            };
+            if ok {
+                events.push(*c);
+                last = Some(i);
+            }
+        }
+        n_events_dedup.set(n_events_dedup.get() + events.len() as i64);
+        if events.len() < 3 {
+            return; // 一个标的事件少于 3 次，样本极稀，不参与统计
+        }
+        let n = events.len();
+        for i in 0..n {
+            let close = events[i];
+            if close <= 0.0 {
+                continue;
+            }
+            for h in horizons {
+                if i + h < n {
+                    out_h
+                        .entry(h)
+                        .or_default()
+                        .push(events[i + h] / close - 1.0);
+                }
+            }
+        }
+    };
+    let mut cur = String::new();
+    let mut seq: Vec<f64> = Vec::new();
+    for row in rows {
+        let (code, close) = row.map_err(|e| e.to_string())?;
+        if code != cur {
+            if !cur.is_empty() {
+                proc(&mut seq, &mut out_h);
+                seq.clear();
+            }
+            cur = code;
+        }
+        seq.push(close);
+    }
+    if !cur.is_empty() {
+        proc(&mut seq, &mut out_h);
+    }
+    // 去重后守卫：这才是判「形态是否够稀有」的正确尺度（实测 A3 未去重 143 万、去重后约 7 万）。
+    let n_dedup = n_events_dedup.get();
+    if n_dedup > MAX_EVENT_ROWS {
+        return Err(format!(
+            "去重后事件 {n_dedup} 次仍超过上限 {MAX_EVENT_ROWS}：形态过宽，基率将与全样本均值
+             无异。请收紧阈值或换切分方式。"
+        ));
+    }
+    let mut res = Vec::new();
+    for h in horizons {
+        let mut v = out_h.remove(&h).unwrap_or_default();
+        v.retain(|x| x.is_finite());
+        if v.is_empty() {
+            res.push(BrRow {
+                horizon: h,
+                n: 0,
+                hit: f64::NAN,
+                mean: f64::NAN,
+                median: f64::NAN,
+                worst: f64::NAN,
+                best: f64::NAN,
+            });
+            continue;
+        }
+        let n = v.len();
+        let mean = v.iter().sum::<f64>() / n as f64;
+        let hitr = v.iter().filter(|x| **x > 0.0).count() as f64 / n as f64;
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        res.push(BrRow {
+            horizon: h,
+            n: n as i64,
+            hit: hitr,
+            mean,
+            median: v[n / 2],
+            worst: v[0],
+            best: v[n - 1],
+        });
+    }
+    Ok((res, horizons.len() as i64))
+}
+
+// ---------------------------------------------------------------- 底线集（DEC-4）
+
+struct RuleHit {
+    id: String,
+    title: String,
+    signed: bool,
+    passed: bool,
+    detail: String,
+}
+
+fn check_baseline(a: &AdviseArgs, m: &MarketCtx, fresh: (bool, String)) -> Vec<RuleHit> {
+    let (fresh_ok, fresh_detail) = fresh;
+    vec![
+        RuleHit {
+            id: "BASE-01".into(),
+            title: "必须给出止损位（无止损不许下单）".into(),
+            signed: false,
+            // 🔴 2026-10-06 实测修正：旧实现只判“有没有给 --stop”，于是 --stop 1400
+            // （现价 11.57）也能通过 —— 参数填反方向不会被抓。现在按方向判位置：
+            // 做多必须止损**低于**现价、做空必须**高于**现价，拿不到现价一律 fail-closed。
+            // 这是本工具的第一道闸门，宁可误拒也不许放过反方向的止损。
+            passed: match (a.stop, a.dir.as_str(), m.raw_close > 0.0) {
+                (Some(s), "long", true) => s < m.raw_close,
+                (Some(s), "short", true) => s > m.raw_close,
+                (Some(_), _, false) => false,
+                (Some(_), _, _) => true,
+                (None, _, _) => false,
+            },
+            detail: match a.stop {
+                Some(s) if m.raw_close > 0.0 => {
+                    let pct = (s / m.raw_close - 1.0) * 100.0;
+                    let side_ok = match a.dir.as_str() {
+                        "long" => s < m.raw_close,
+                        "short" => s > m.raw_close,
+                        _ => true,
+                    };
+                    if side_ok {
+                        format!("止损 {s:.2}（距现价 {pct:+.2}%）")
+                    } else {
+                        format!(
+                            "止损 {s:.2} 在现价 {:.2} 的{}侧 —— 与 --dir {} 相反，判不通过",
+                            m.raw_close,
+                            if s > m.raw_close { "上" } else { "下" },
+                            a.dir
+                        )
+                    }
+                }
+                Some(s) => format!("止损 {s:.2}（现价未知，无法判方向）"),
+                None => "未提供 --stop".into(),
+            },
+        },
+        // 🔴 2026-10-06 实测修正（第二处）：旧判据只问有没有基准交易日，
+        // 于是**停牌/退市壳**（实测 300344.SZ 最后一根 bar 停在 2026-04-21、价 0.25）
+        // 也能拿到一份看起来正常的建议。现改为**标的级新鲜度闸门**：
+        // 标的最后一根 bar 必须落在市场最近 5 个交易日内，否则拒（fail-closed）。
+        RuleHit {
+            id: "BASE-02".into(),
+            title: "数据必须新鲜（标的滞后于市场即不评估）".into(),
+            signed: false,
+            passed: fresh_ok,
+            detail: fresh_detail.clone(),
+        },
+        RuleHit {
+            id: "BASE-03".into(),
+            title: "单笔计划亏损不得超过可承受区间（V0 无资金账户 → 只提示不裁决）".into(),
+            signed: false,
+            passed: true,
+            detail: "V0 无持仓/资金输入 → 不裁决仓位，只提示".into(),
+        },
+    ]
+}
+
+// ---------------------------------------------------------------- CLI
+
+#[derive(Default)]
+struct AdviseArgs {
+    code: String,
+    dir: String,
+    reason: String,
+    price: Option<f64>,
+    stop: Option<f64>,
+    hold_days: Option<i64>,
+    asof: Option<String>,
+    vault: String,
+    json: bool,
+    /// 是否启用事件基率。**默认关闭**（2026-10-06 实测口径错误，见 cmd_advise 内注释）。
+    with_baserate: bool,
+}
+
+fn resolve_vault(args: &[String]) -> String {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--vault"
+            && let Some(v) = args.get(i + 1)
+        {
+            return v.clone();
+        }
+        i += 1;
+    }
+    std::env::var(VAULT_ENV).unwrap_or_else(|_| DEFAULT_VAULT.to_string())
+}
+
+fn round3(v: f64) -> Value {
+    if v.is_finite() {
+        json!((v * 1000.0).round() / 1000.0)
+    } else {
+        Value::Null
+    }
+}
+
+fn round4(v: f64) -> Value {
+    if v.is_finite() {
+        json!((v * 10000.0).round() / 10000.0)
+    } else {
+        Value::Null
+    }
+}
+
+fn cmd_search(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let as_json = args.iter().any(|a| a == "--json");
+    let mut query = String::new();
+    let mut limit = 8usize;
+    let mut level: Option<String> = None;
+    let mut tag: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => i += 1,
+            "--limit" => {
+                limit = take_val(args, i + 1, "--limit")?
+                    .parse()
+                    .map_err(|_| "bad_args: --limit 非数字")?;
+                i += 2;
+            }
+            "--level" => {
+                level = Some(take_val(args, i + 1, "--level")?);
+                i += 2;
+            }
+            "--tag" => {
+                tag = Some(take_val(args, i + 1, "--tag")?);
+                i += 2;
+            }
+            "--vault" => i += 2,
+            other if other.starts_with("--") => {
+                return Err(format!("bad_args: kb search 未知参数 {other}").into());
+            }
+            other => {
+                if !query.is_empty() {
+                    query.push(' ');
+                }
+                query.push_str(other);
+                i += 1;
+            }
+        }
+    }
+    if query.trim().is_empty() {
+        return Err("bad_args: kb search 需要查询词（可多段自由文本）".into());
+    }
+    let root = PathBuf::from(resolve_vault(args));
+    let scan = scan_cards(&root);
+    for w in &scan.warnings {
+        out(&format!("WARN: {w}"));
+    }
+    let cards = &scan.cards;
+    let hits = search(cards, &query, limit, level.as_deref(), tag.as_deref());
+    if as_json {
+        let arr: Vec<Value> = hits
+            .iter()
+            .map(|h| {
+                json!({
+                    "id": h.id, "title": h.title, "level": h.level,
+                    "score": (h.score * 1000.0).round() / 1000.0,
+                    "path": format!("{}/{}", root.to_string_lossy().replace('\\', "/"), h.rel),
+                    "tags": h.tags, "source": h.source, "signed": h.signed,
+                    "review_by": h.review_by, "snippet": h.snippet,
+                })
+            })
+            .collect();
+        let payload = json!({
+            "ok": true,
+            "vault": root.to_string_lossy(), "query": query,
+            // 与 kb stats 同语义：n_cards = 纳入检索的张数（排除项另立字段）
+            "n_cards": scan.n_indexed(), "n_cards_total": cards.len(),
+            "n_hits": arr.len(), "hits": arr,
+            "n_excluded": scan.n_excluded(), "n_parse_failed": scan.n_failed,
+        });
+        println!("{}", emit::ok("kb search", &payload));
+        return Ok(());
+    }
+    out(&format!(
+        "知识库：{}\n卡片 {} 张｜查询「{}」命中 {} 条\n",
+        root.display(),
+        cards.len(),
+        query,
+        hits.len()
+    ));
+    if hits.is_empty() {
+        out("（无命中。若确认该知识不在库中 → 这是「证据不足」，不要在无依据时给结论。）");
+        return Ok(());
+    }
+    out(&format!(
+        "{} {} {} {} {}",
+        pad_r("ID", 14),
+        pad_r("级", 6),
+        pad_l("分", 7),
+        pad_r("标题", 36),
+        "来源"
+    ));
+    for h in &hits {
+        let mut lv = h.level.clone();
+        if h.level == "decide" && !h.signed {
+            lv.push('*');
+        }
+        out(&format!(
+            "{} {} {} {} {}",
+            pad_r(&trunc(&h.id, 14), 14),
+            pad_r(&lv, 6),
+            pad_l(&format!("{:.2}", h.score), 7),
+            pad_r(&trunc(&h.title, 36), 36),
+            trunc(&h.source, 60)
+        ));
+        if !h.snippet.is_empty() {
+            out(&format!("      └ {}", trunc(&h.snippet, 100)));
+        }
+    }
+    out("\n注：级=decide* 表示该纪律卡**未签字**（DEC-4），只有引用权、不构成约束。");
+    if scan.n_excluded() > 0 {
+        out(&format!(
+            "注：另有 {} 张 kb_index:false（建议台账等事件流）**已显式排除**出检索面，未参与本次检索。",
+            scan.n_excluded()
+        ));
+    }
+    Ok(())
+}
+
+fn cmd_stats(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let as_json = args.iter().any(|a| a == "--json");
+    let root = PathBuf::from(resolve_vault(args));
+    // 三个数必须都在（2026-10-06 lead 定案）：纳入检索 / 显式排除 / **解析失败**。
+    // 解析失败数 = 防静默丢卡的机械落点（门禁断言它 = 0）。
+    let scan = scan_cards(&root);
+    let (n_indexed, n_excluded, n_failed) = (scan.n_indexed(), scan.n_excluded(), scan.n_failed);
+    for w in &scan.warnings {
+        out(&format!("WARN: {w}"));
+    }
+    let cards = &scan.cards;
+    let mut by_dir: BTreeMap<String, i64> = BTreeMap::new();
+    let (mut n_decide, mut n_signed, mut n_inform, mut n_no_source, mut n_killed) =
+        (0i64, 0i64, 0i64, 0i64, 0i64);
+    // 体检指标（分级/目录/来源/证伪）**只数纳入检索的卡**：kb_index:false 的排除项另立字段。
+    // 否则「卡片 N 张」与 inform+decide 对不上（2026-10-06 lead 定案：n_cards = 纳入检索）。
+    for c in cards.iter().filter(|c| !c.kb_excluded) {
+        let d = c.rel.split('/').next().unwrap_or("(根)").to_string();
+        *by_dir.entry(d).or_insert(0) += 1;
+        match c.level.as_str() {
+            "decide" => {
+                n_decide += 1;
+                if c.is_signed() {
+                    n_signed += 1;
+                }
+            }
+            _ => n_inform += 1,
+        }
+        if c.source_ref.is_empty() {
+            n_no_source += 1;
+        }
+        if c.status == "已证伪" {
+            n_killed += 1;
+        }
+    }
+    // 建议台账与复查进度（§6）。**先看文件、有卡才连库**：
+    // 没卡时零成本；连不上库时只报「未知」，绝不让体检整体失败（体检要能独立跑）。
+    let log_dir = root.join(ADVISE_LOG_SUBDIR);
+    let (ledger, mut ledger_warns) = read_ledger(&log_dir, &root.join(DECISION_SUBDIR));
+    let n_ledger = ledger.len() as i64;
+    let n_dec_missing = ledger.iter().filter(|e| e.decision.is_none()).count() as i64;
+    // -1 = 未知（行情库不可用或基准日全缺）
+    let mut n_reviewed: i64 = -1;
+    if n_ledger > 0 {
+        let since = ledger
+            .iter()
+            .map(|e| e.as_of.clone())
+            .filter(|s| !s.is_empty())
+            .min()
+            .unwrap_or_default();
+        if !since.is_empty() {
+            match open_biz() {
+                Ok(conn) => match market_calendar_since(&conn, &since) {
+                    Some(cal) => {
+                        n_reviewed = ledger
+                            .iter()
+                            .filter(|e| {
+                                parse_ymd(&e.as_of).is_some()
+                                    && horizon_schedule(&cal, &e.as_of).iter().any(|(_, m, _)| *m)
+                            })
+                            .count() as i64;
+                    }
+                    None => {
+                        ledger_warns.push("取不到市场交易日历 → 复查进度只报已落盘数".to_string())
+                    }
+                },
+                Err(e) => ledger_warns.push(format!("挂载业务层失败（{e}）→ 复查进度只报已落盘数")),
+            }
+        }
+    }
+    let ledger_json = json!({
+        "dir": log_dir.to_string_lossy().replace('\\', "/"),
+        "n_cards": n_ledger,
+        "n_reviewed": if n_reviewed < 0 { Value::Null } else { json!(n_reviewed) },
+        "n_pending": if n_reviewed < 0 { Value::Null } else { json!(n_ledger - n_reviewed) },
+        "n_decision_missing": n_dec_missing,
+        "note": "已复查 = 至少一个前瞻窗口（D+1/D+5/D+20，交易日）已到期；到期判定只看卡内基准日 + 交易日历",
+        "warnings": ledger_warns,
+    });
+    if as_json {
+        let payload = json!({
+            "ok": true,
+            "vault": root.to_string_lossy(), "exists": root.exists(),
+            // n_cards = **纳入检索**的张数（门禁 K5 与磁盘同规则计数对齐）；
+            // 排除项与解析失败另立字段，磁盘可解析合计放 n_cards_total（三个数都要能看见）。
+            "n_cards": n_indexed,
+            "n_cards_total": cards.len(),
+            "level": {"decide": n_decide, "inform": n_inform},
+            "decide_signed": n_signed, "decide_unsigned": n_decide - n_signed,
+            "no_source": n_no_source, "falsified": n_killed, "by_dir": by_dir,
+            "n_indexed": n_indexed, "n_excluded": n_excluded, "n_parse_failed": n_failed,
+            "parse_warnings": scan.warnings,
+            "ledger": ledger_json,
+        });
+        println!("{}", emit::ok("kb stats", &payload));
+        return Ok(());
+    }
+    out(&format!("知识库 {}", root.display()));
+    if !root.exists() {
+        out("  ⚠️ 目录不存在 —— 库还没建（V0 骨架待落盘）");
+    }
+    out(&format!(
+        "  卡片 {n_indexed} 张（纳入检索）｜inform {}｜decide {}（已签字 {} / 未签字 {}）",
+        n_inform,
+        n_decide,
+        n_signed,
+        n_decide - n_signed
+    ));
+    out(&format!(
+        "  显式排除 {n_excluded} 张（kb_index:false，如建议台账）｜解析失败 {n_failed} 张｜磁盘可解析合计 {} 张",
+        cards.len()
+    ));
+    if n_failed > 0 {
+        out(&format!(
+            "  ⚠️ 解析失败 {n_failed} 张 —— 磁盘上有、CLI 看不见 = **丢卡**，必须修（门禁断言 = 0）"
+        ));
+    }
+    out(&format!(
+        "  无来源 {} 张（防腐烂机制 a：无来源不许入库）｜已证伪冻结 {} 张",
+        n_no_source, n_killed
+    ));
+    out("");
+    if n_ledger == 0 {
+        out("  建议台账：已落盘 0（跑一次 kb advise 会自动落盘，复查走 kb review）");
+    } else {
+        let (rev, pend) = if n_reviewed < 0 {
+            ("未知".to_string(), "未知".to_string())
+        } else {
+            (n_reviewed.to_string(), (n_ledger - n_reviewed).to_string())
+        };
+        out(&format!(
+            "  建议台账：已落盘 {n_ledger}｜已复查 {rev}｜待复查 {pend}｜决定未回填 {n_dec_missing}"
+        ));
+        if n_reviewed < 0 {
+            out("    （已复查数未知：行情库不可用或台账里没有可用基准日）");
+        }
+    }
+    for w in &ledger_warns {
+        out(&format!("    WARN: {w}"));
+    }
+    out("");
+    for (k, v) in &by_dir {
+        out(&format!("  {} {}", pad_r(k, 16), pad_l(&v.to_string(), 5)));
+    }
+    if n_no_source > 0 {
+        out(&format!(
+            "\n⚠️ 有 {n_no_source} 张卡片缺 source.ref —— 违反防腐烂机制 (a)，V1 门禁会判红。"
+        ));
+    }
+    Ok(())
+}
+
+fn cmd_advise(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut a = AdviseArgs {
+        vault: resolve_vault(args),
+        json: args.iter().any(|x| x == "--json"),
+        ..Default::default()
+    };
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => i += 1,
+            "--vault" => i += 2,
+            "--code" => {
+                a.code = take_val(args, i + 1, "--code")?;
+                i += 2;
+            }
+            "--dir" => {
+                a.dir = take_val(args, i + 1, "--dir")?;
+                i += 2;
+            }
+            "--reason" => {
+                a.reason = take_val(args, i + 1, "--reason")?;
+                i += 2;
+            }
+            "--price" => {
+                a.price = Some(
+                    take_val(args, i + 1, "--price")?
+                        .parse()
+                        .map_err(|_| "bad_args: --price 非数字")?,
+                );
+                i += 2;
+            }
+            "--stop" => {
+                a.stop = Some(
+                    take_val(args, i + 1, "--stop")?
+                        .parse()
+                        .map_err(|_| "bad_args: --stop 非数字")?,
+                );
+                i += 2;
+            }
+            "--hold-days" => {
+                a.hold_days = Some(
+                    take_val(args, i + 1, "--hold-days")?
+                        .parse()
+                        .map_err(|_| "bad_args: --hold-days 非整数")?,
+                );
+                i += 2;
+            }
+            "--asof" => {
+                a.asof = Some(take_val(args, i + 1, "--asof")?);
+                i += 2;
+            }
+            "--with-baserate" => {
+                a.with_baserate = true;
+                i += 1;
+            }
+            other => return Err(format!("bad_args: kb advise 未知参数 {other}").into()),
+        }
+    }
+    if a.code.is_empty() {
+        return Err("bad_args: kb advise 需要 --code（如 600519.SH）".into());
+    }
+    if !matches!(a.dir.as_str(), "long" | "short" | "watch") {
+        return Err("bad_args: --dir 只能是 long|short|watch".into());
+    }
+    let conn = open_biz().map_err(|e| format!("rejected: 挂载业务层失败：{e}"))?;
+    let bars_all = load_bars(&conn, &a.code).map_err(|e| format!("rejected: 读日线失败：{e}"))?;
+    if bars_all.is_empty() {
+        return Err(format!(
+            "rejected: biz.day_adj 里没有 {} —— 代码写错或该标的未入库，不做任何推测",
+            a.code
+        )
+        .into());
+    }
+    // --asof：回看基准日（YYYYMMDD / YYYY-MM-DD）。**必须落在该标的的交易日历上**，否则 reject
+    // —— 不许静默退到最近一天：那会把「以 10-01 为基准」悄悄变成「以 09-30 为基准」。
+    // 截断后 market_ctx / 新鲜度 / 形态 / 事件研究**全部**以该日为界（防前视）。
+    let asof = match &a.asof {
+        Some(s) => Some(norm_asof(s)?),
+        None => None,
+    };
+    let bars = match &asof {
+        Some(d) => bars_asof(&bars_all, d, &a.code)?,
+        None => bars_all.clone(),
+    };
+    let m = market_ctx(&conn, &a.code, &bars, asof.as_deref());
+    // 🔴 事件基率**默认关闭**（2026-10-06 实测发现口径错误，暂不上线）：
+    //   原实现用「下一个同类事件」当持有期末，而两个事件之间平均隔 5.5 天、最大隔 2003 天
+    //   （实测 167.6 万对样本，2.6% 间隔超过 30 天）⇒ 报出的 +1675% / -96% 其实是**跨年的
+    //   总涨跌幅**，与持有收益无关，均值与中位数因此全部不可信。
+    //   **修复方向已定**：固定持有期（事件后第 1/5/20 个交易日）+ 明确标的域（当天可交易、
+    //   非 ST、上市满 N 日）+ 事件时刻必须早于该标的最后一根 bar 至少 N 天（否则末段事件
+    //   会取到不存在的未来价）。修好并对拍通过前，默认不输出任何基率数字。
+    //   要看（用于复核口径，**不要据此下单**）请显式加 --with-baserate。
+    let pat = if a.with_baserate {
+        decide_pattern(&m)
+    } else {
+        None
+    };
+    let (br_rows, n_slices) = match pat {
+        Some(p) => {
+            event_study(&conn, p, &m.as_of).map_err(|e| format!("rejected: 事件研究失败：{e}"))?
+        }
+        None => (Vec::new(), 0),
+    };
+    // 标的级新鲜度闸门（BASE-02）：停牌/退市壳一律拒（2026-10-06 实测修正）
+    // 新鲜度：有 --asof 时以「截至基准日的市场日历」为准（不是"今天"的市场）
+    let fresh = staleness_check(&conn, &m.as_of, asof.as_deref());
+    let rules = check_baseline(&a, &m, fresh);
+
+    let root = PathBuf::from(&a.vault);
+    let cards = collect_cards(&root).unwrap_or_default();
+    let q = format!("{} {} {}", a.code, a.reason, a.dir);
+    let hits = search(&cards, &q, 5, None, None);
+    let (mut ev, mut inf) = (Vec::new(), Vec::new());
+    for h in &hits {
+        let item = json!({
+            "id": h.id, "title": h.title, "level": h.level,
+            "path": format!("{}/{}", root.to_string_lossy().replace('\\', "/"), h.rel),
+            "source": h.source, "signed": h.signed, "snippet": h.snippet,
+        });
+        if h.level == "decide" {
+            ev.push(item)
+        } else {
+            inf.push(item)
+        }
+    }
+
+    // 🔴 偏态守卫（2026-10-06 实测发现）：A1 基率实测 均值 +6.66% / 中位 -7.62%
+    // （N=6.8 万）—— 均值被极少数暴涨样本拉高（最差 -96%、最好 +1675%，含仙股与
+    // 退市壳）。这种【均值与中位数反向】的基率**不能当方向依据**，必须降级为
+    // insufficient，否则就是把偏态伪装成 alpha。判据：同号才算一致，异号即降级。
+    let skewed = br_rows.iter().any(|r| {
+        r.n >= MIN_SAMPLE && r.mean.is_finite() && r.median.is_finite() && r.mean * r.median < 0.0
+    });
+    let hard_fail = rules.iter().any(|r| !r.passed);
+    let min_n = br_rows.iter().map(|r| r.n).min().unwrap_or(0);
+    let verdict = if hard_fail {
+        "reject"
+    } else if pat.is_none() || min_n < MIN_SAMPLE || skewed {
+        "insufficient"
+    } else {
+        "warn"
+    };
+
+    let br_json: Vec<Value> = br_rows
+        .iter()
+        .map(|r| {
+            json!({
+                "horizon_days": r.horizon, "n": r.n,
+                "hit_rate": round3(r.hit), "mean": round4(r.mean), "median": round4(r.median),
+                "worst": round4(r.worst), "best": round4(r.best),
+            })
+        })
+        .collect();
+    let market_json = json!({
+        "as_of": m.as_of, "raw_close": round4(m.raw_close),
+        "ret_5": round4(m.ret_5), "ret_20": round4(m.ret_20), "ret_60": round4(m.ret_60),
+        "vol60_annual": round4(m.vol60), "vol60_pct_rank_3y": round3(m.vol60_rank),
+        "drawdown_250d": round4(m.dd250), "rsi6": round3(m.rsi6),
+        "ma20": round4(m.ma20), "ma60": round4(m.ma60), "close_vs_ma20": round4(m.close_vs_ma20),
+        "vol_ratio_5_60": round3(m.vol_ratio),
+        "breadth_up_ratio": round3(m.breadth_up), "breadth_rows": m.breadth_rows,
+        "universe_n": m.universe_n,
+    });
+    let rules_json: Vec<Value> = rules
+        .iter()
+        .map(|r| json!({"id": r.id, "title": r.title, "signed": r.signed, "passed": r.passed, "detail": r.detail}))
+        .collect();
+
+    // ---- 建议台账：先抢占序号（JSON 明细里要回显路径），内容在渲染之后写 ----------
+    // 设计方案 §6 归因闭环：每次 advise 落一张卡（机器版 .json + 人读版 .md），复查走 kb review。
+    // **落盘失败不影响建议输出**（只 WARN，并在 JSON 的 ledger.error 里说明），台账是旁路不是前置条件。
+    let now = now_unix();
+    let advice_date = fmt_date(now);
+    let advised_at = fmt_stamp(now);
+    let reserved = reserve_advise_log(&root.join(ADVISE_LOG_SUBDIR), &advice_date, &a.code);
+    let ledger_json = match &reserved {
+        Ok(r) => json!({
+            "logged": true, "stem": r.stem, "seq": seq_of_stem(&r.stem),
+            "advice_date": advice_date, "advised_at": advised_at,
+            "as_of": m.as_of, "ts_code": a.code, "dir": a.dir, "verdict": verdict,
+            "stop": a.stop,
+            // 基率状态必须如实落盘：否则事后无法区分「这条建议没有基率」与「基率当时是关的」
+            "baserate_enabled": a.with_baserate,
+            "log_path": r.json_path.to_string_lossy().replace('\\', "/"),
+            "md_path": r.md_path.to_string_lossy().replace('\\', "/"),
+            "error": Value::Null,
+        }),
+        Err(e) => json!({
+            "logged": false, "stem": Value::Null, "seq": Value::Null,
+            "advice_date": advice_date, "advised_at": advised_at,
+            "as_of": m.as_of, "ts_code": a.code, "dir": a.dir, "verdict": verdict,
+            "stop": a.stop, "baserate_enabled": a.with_baserate,
+            "log_path": Value::Null, "md_path": Value::Null, "error": e,
+        }),
+    };
+
+    let payload = json!({
+        "ok": true,
+        "parsed": {
+            "code": a.code, "dir": a.dir, "reason": a.reason,
+            "price": a.price, "stop": a.stop, "hold_days": a.hold_days,
+            // --asof 回看基准日：asof = 规范化后的 ISO 日期（实际用的），asof_requested = 原样回显。
+            // 不给 --asof 时两者都是 null，基准日 = 标的最后一根 bar。
+            "asof": asof, "asof_requested": a.asof,
+            "note": "入口是自由自然语言，本字段是 Agent 的解析结果（DEC-11）——理解错了请当场纠正"
+        },
+        "verdict": verdict,
+        "as_of": m.as_of,
+        "pattern": pat.map(|p| json!({"key": p.key(), "definition": p.label()})),
+        "market": market_json,
+        "baserate": {
+            "enabled": a.with_baserate,
+            "note_disabled": if a.with_baserate { Value::Null } else { json!("基率默认关闭：2026-10-06 实测原口径用「下一个同类事件」当持有期末，报出的极值实为跨年总涨跌，均值不可信。修复中（固定持有期 + 明确标的域）。") },
+            "rows": br_json, "n_slices_tried": n_slices,
+            "note": "形态只做样本切分，不构成买卖建议；n_slices_tried 用于暴露多重比较"
+        },
+        "rules": rules_json,
+        "evidence": ev,
+        "informs": inf,
+        "disconfirm": disconfirm(pat, &m, min_n, skewed),
+        "provenance": {
+            "market": "[本机实测: biz.day_adj（后复权）]",
+            "baserate": format!("[本机实测: biz.day_adj 全市场形态扫描，基准日 {}]", m.as_of),
+            "rules": "[知识库: 底线集，未签字]",
+            "informs": "[知识库: 检索命中 inform 级]",
+            "external": "[] 本次未联网（DEC-10：联网结论另标 [外部: URL + 抓取时间]）"
+        },
+        "caveats": [
+            "样本区间受 day_adj 覆盖限制；N<30 一律 insufficient",
+            "未做幸存者偏差校正；退市标的可能不在库内",
+            "形态阈值（-20%/RSI30/波动率45%）是 V0 粗切，未做参数敏感性"
+        ],
+        "ledger": ledger_json.clone(),
+    });
+    // ---- 渲染人读文本（同一份字节流同时进屏幕与 .md）------------------------------
+    // --json 时静音打屏（stdout 保持纯 JSON、stderr 干净），但仍要渲染 —— 人读版 .md 是**必产**的。
+    sink_begin(a.json);
+    render_advise(
+        &a,
+        verdict,
+        &m,
+        pat,
+        &br_rows,
+        &rules,
+        &ev,
+        &inf,
+        min_n,
+        skewed,
+        a.with_baserate,
+    );
+    let human = sink_end();
+
+    // ---- 落盘（旁路：失败只 WARN，绝不影响上面的建议输出与退出码）------------------
+    let mut ledger_out = ledger_json;
+    if let Ok(res) = &reserved {
+        let md_text = advise_md(&ledger_out, &human);
+        let json_text = emit::ok("kb advise", &payload);
+        match commit_advise_log(res, &json_text, &md_text) {
+            Ok(()) => {
+                if !a.json {
+                    // 路径统一正斜杠（默认 vault 是 E:/...，join 出来会混反斜杠，读起来别扭）
+                    out(&format!(
+                        "  已落盘：{}",
+                        res.json_path.to_string_lossy().replace('\\', "/")
+                    ));
+                    out(&format!(
+                        "  人读版：{}",
+                        res.md_path.to_string_lossy().replace('\\', "/")
+                    ));
+                }
+            }
+            Err(e) => {
+                out(&format!("WARN: 建议落盘失败（不影响本条建议）：{e}"));
+                ledger_out["logged"] = json!(false);
+                ledger_out["error"] = json!(e);
+            }
+        }
+    } else if let Err(e) = &reserved {
+        out(&format!("WARN: 建议落盘失败（不影响本条建议）：{e}"));
+    }
+    if a.json {
+        // ledger 状态可能已被落盘结果改写 → 用最终状态重新序列化 stdout
+        let mut final_payload = payload;
+        final_payload["ledger"] = ledger_out;
+        println!("{}", emit::ok("kb advise", &final_payload));
+    }
+    if verdict == "reject" {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// 标的级新鲜度：最后一根 bar 是否落在市场最近 5 个交易日内。
+/// 返回 (是否通过, 说明)。拿不到日历时 fail-closed（不通过）。
+/// asof = Some(d) 时，新鲜度以**截至 d 的市场日历**为准（回看历史不许用"今天"的市场）。
+fn staleness_check(conn: &Connection, last_bar_date: &str, asof: Option<&str>) -> (bool, String) {
+    let cal = match asof {
+        Some(a) => market_calendar_upto(conn, a, 6),
+        None => market_calendar(conn, 6),
+    };
+    match cal {
+        Some(cal) if !cal.is_empty() => {
+            let newest = cal[0].clone();
+            let oldest_ok = cal[cal.len() - 1].clone();
+            let ok = cal.iter().any(|d| d == last_bar_date);
+            let lag = cal.iter().position(|d| d == last_bar_date);
+            let scope = if asof.is_some() {
+                "（截至基准日）"
+            } else {
+                ""
+            };
+            let detail = match lag {
+                Some(i) => format!(
+                    "标的最后交易日 {last_bar_date}（市场最新{scope} {newest}，滞后 {i} 个交易日）"
+                ),
+                None => format!(
+                    "标的最后交易日 {last_bar_date} **早于**市场最近 6 个交易日（{oldest_ok}~{newest}）"
+                ),
+            };
+            (ok, detail)
+        }
+        _ => (
+            false,
+            format!("标的最后交易日 {last_bar_date}；市场日历不可用 → fail-closed"),
+        ),
+    }
+}
+
+/// 市场级交易日历：全市场最近 n 个交易日（降序）。
+fn market_calendar(conn: &Connection, n: i64) -> Option<Vec<String>> {
+    let sql = "SELECT CAST(trade_date AS VARCHAR) FROM day_adj \
+               GROUP BY trade_date ORDER BY trade_date DESC LIMIT ?";
+    let mut st = conn.prepare(sql).ok()?;
+    let rows = st.query_map([n], |r| r.get::<_, String>(0)).ok()?;
+    let mut v = Vec::new();
+    for x in rows {
+        v.push(x.ok()?);
+    }
+    Some(v)
+}
+
+/// 市场级交易日历：**截至 asof（含）** 的最近 n 个交易日（降序）。
+/// 与 market_calendar 的唯一差别是加了上界 —— 用 --asof 回看时必须走这个，
+/// 否则会把「今天」的市场宽度/新鲜度安到历史基准日上（前视）。
+/// n 由调用方传入（内部整数），直接拼进 SQL 字面量，不引入额外绑定参数。
+fn market_calendar_upto(conn: &Connection, asof: &str, n: i64) -> Option<Vec<String>> {
+    let sql = format!(
+        "SELECT CAST(trade_date AS VARCHAR) FROM day_adj \
+         WHERE trade_date <= CAST(? AS DATE) GROUP BY trade_date ORDER BY trade_date DESC LIMIT {n}"
+    );
+    let mut st = conn.prepare(&sql).ok()?;
+    let rows = st.query_map([asof], |r| r.get::<_, String>(0)).ok()?;
+    let mut v = Vec::new();
+    for x in rows {
+        v.push(x.ok()?);
+    }
+    Some(v)
+}
+
+// ---------------------------------------------------------------- 输出汇聚（人读版与屏幕逐字一致）
+
+/// 输出汇聚器：kb.rs 内部所有 out(...) 都走这里（不再直接用 crate::out）。
+/// 为什么要绕这一层（2026-10-06）：建议台账的人读版 .md 必须与屏幕输出**逐字一致**；
+/// 另写一份"给人看"的渲染逻辑必然漂移（本仓已有 crypto/overview 那种两处口径的先例），
+/// 所以直接捕获同一份字节流。
+/// thread_local 而不是 static：四环测试是并行线程，捕获必须线程隔离。
+#[derive(Default)]
+struct Sink {
+    capture: Option<String>,
+    mute: bool,
+}
+
+thread_local! {
+    static SINK: RefCell<Sink> = RefCell::new(Sink::default());
+}
+
+/// 与 main.rs::out 等价的直通实现（硬性约定二：非交互下也给纯文本）。
+/// mute=true 时只捕获不打屏（供 --json 分支用：stdout 保持纯 JSON、stderr 保持干净）。
+fn out(s: &str) {
+    let mut muted = false;
+    SINK.with(|c| {
+        let mut st = c.borrow_mut();
+        muted = st.mute;
+        if let Some(buf) = st.capture.as_mut() {
+            buf.push_str(s);
+            buf.push('\n');
+        }
+    });
+    if !muted {
+        crate::out(s);
+    }
+}
+
+/// 开始捕获（成对使用，见 sink_end）。
+fn sink_begin(mute: bool) {
+    SINK.with(|c| {
+        let mut st = c.borrow_mut();
+        st.capture = Some(String::new());
+        st.mute = mute;
+    });
+}
+
+fn sink_end() -> String {
+    SINK.with(|c| {
+        let mut st = c.borrow_mut();
+        st.mute = false;
+        st.capture.take().unwrap_or_default()
+    })
+}
+
+// ---------------------------------------------------------------- 日期（不引 chrono）
+
+/// UNIX 秒 → (年, 月, 日)，**本地 +8 时区**。
+/// 为什么自己算：md_tools 只有 duckdb + serde_json 两个依赖，加 chrono/time 要动 Cargo.toml
+/// （新增依赖 = 冷编 10~30 分钟，见 AGENTS.md）。这里用 Howard Hinnant 的 civil_from_days，
+/// 纯整数运算、不读时区库、可单测。
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32; // [1, 12]
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// (年, 月, 日) → 自 1970-01-01 起的天数（civil_from_days 的逆，同出自 Hinnant）。
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400; // [0, 399]
+    let mp: i64 = if m > 2 {
+        (m - 3) as i64
+    } else {
+        (m + 9) as i64
+    }; // [0, 11]
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1; // [0, 365]
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+    era * 146_097 + doe - 719_468
+}
+
+/// 解析 'YYYY-MM-DD'。多字节字符一律返回 None（用 get() 而不是字节切片，绝不 panic）。
+fn parse_ymd(s: &str) -> Option<(i64, u32, u32)> {
+    if s.len() != 10 || s.as_bytes().get(4) != Some(&b'-') || s.as_bytes().get(7) != Some(&b'-') {
+        return None;
+    }
+    let y: i64 = s.get(0..4)?.parse().ok()?;
+    let m: u32 = s.get(5..7)?.parse().ok()?;
+    let d: u32 = s.get(8..10)?.parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    Some((y, m, d))
+}
+
+fn fmt_days(days: i64) -> String {
+    let (y, m, d) = civil_from_days(days);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// UNIX 秒 → 本地日期 'YYYY-MM-DD'。
+fn fmt_date(secs: i64) -> String {
+    fmt_days((secs + CN_OFFSET_SECS).div_euclid(DAY_SECS))
+}
+
+/// UNIX 秒 → 本地时间戳 ISO8601（带 +08:00 偏移，人读用）。
+fn fmt_stamp(secs: i64) -> String {
+    let local = secs + CN_OFFSET_SECS;
+    let sod = local.rem_euclid(DAY_SECS);
+    format!(
+        "{}T{:02}:{:02}:{:02}+08:00",
+        fmt_days(local.div_euclid(DAY_SECS)),
+        sod / 3600,
+        (sod % 3600) / 60,
+        sod % 60
+    )
+}
+
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// 日期减 n 个自然日（--days 过滤用）。解析失败原样返回（不静默变成空串）。
+fn date_minus_days(date: &str, n: i64) -> String {
+    match parse_ymd(date) {
+        Some((y, m, d)) => fmt_days(days_from_civil(y, m, d) - n),
+        None => date.to_string(),
+    }
+}
+
+/// 规范化 --asof：接受 YYYYMMDD 与 YYYY-MM-DD 两种写法（对外是 YYYYMMDD，对内统一 ISO）。
+fn norm_asof(s: &str) -> Result<String, String> {
+    let t = s.trim();
+    if t.len() == 8 && t.bytes().all(|b| b.is_ascii_digit()) {
+        let d = format!("{}-{}-{}", &t[0..4], &t[4..6], &t[6..8]);
+        return match parse_ymd(&d) {
+            Some(_) => Ok(d),
+            None => Err(format!("bad_args: --asof {s} 不是合法日期")),
+        };
+    }
+    if parse_ymd(t).is_some() {
+        return Ok(t.to_string());
+    }
+    Err(format!(
+        "bad_args: --asof {s} 不是合法日期（写法 YYYYMMDD 或 YYYY-MM-DD）"
+    ))
+}
+
+/// 把 bars 截断到 asof（含）。**asof 必须恰好是该标的的一根 bar 日**（= 它自己的交易日历），
+/// 否则返回 Err —— **不许静默退到最近一天**：那会把「以 10-01 为基准」悄悄变成「以 09-30 为基准」，
+/// 事后无法分辨（前视/后视混淆，正是本仓最忌讳的静默口径漂移）。
+fn bars_asof(bars: &[Bar], asof: &str, code: &str) -> Result<Vec<Bar>, String> {
+    match bars.iter().rposition(|b| b.date == asof) {
+        Some(i) => Ok(bars[..=i].to_vec()),
+        None => {
+            let first = bars.first().map(|b| b.date.clone()).unwrap_or_default();
+            let last = bars.last().map(|b| b.date.clone()).unwrap_or_default();
+            Err(format!(
+                "rejected: --asof {asof} 不是 {code} 的交易日（该标的 bar 区间 {first} ~ {last}）—— \
+                 不静默取最近一天，请改用真实交易日"
+            ))
+        }
+    }
+}
+
+// ---------------------------------------------------------------- 建议台账（§6 归因闭环）
+
+/// 文件名安全化：ts_code 形如 000001.SZ（点在 Windows 合法），但路径分隔符与保留字符
+/// 一律替换成下划线 —— 台账文件名是程序生成物，**不许外部输入决定路径**。
+fn safe_token(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// 台账文件名主干：<建议日>-<ts_code>-<序号>（设计方案 §3.3）。
+/// 纯函数：日期由调用方传入，**不读时钟** —— 单测才能锁定"文件名确定性"。
+fn log_stem(date: &str, code: &str, seq: u32) -> String {
+    format!("{date}-{}-{seq}", safe_token(code))
+}
+
+/// 已存在的文件名列表 → 下一个可用序号（同日同代码从 1 起；**只认 .json**，.md 是侧车）。
+/// 纯函数（输入是名字列表）→ 单测可直接锁死"只增不覆盖"的核心判据。
+fn next_seq(names: &[String], prefix: &str) -> u32 {
+    let mut max = 0u32;
+    for n in names {
+        let Some(rest) = n.strip_prefix(prefix) else {
+            continue;
+        };
+        let Some(num) = rest.strip_suffix(".json") else {
+            continue;
+        };
+        if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if let Ok(v) = num.parse::<u32>() {
+            max = max.max(v);
+        }
+    }
+    max + 1
+}
+
+/// 台账主干里的序号（'YYYY-MM-DD-<code>-<seq>' 的最后一段）。
+fn seq_of_stem(stem: &str) -> u32 {
+    stem.rsplit('-')
+        .next()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
+}
+
+/// 决定回填文件是否属于该建议卡：stem 相等，或以 stem 开头且**下一个字符不是数字**
+/// —— 否则 ...-1 会误吞 ...-11 的决定文件（是真实错配，不是洁癖）。
+fn decision_matches(decision_stem: &str, advice_stem: &str) -> bool {
+    if advice_stem.is_empty() {
+        return false;
+    }
+    match decision_stem.strip_prefix(advice_stem) {
+        None => false,
+        Some(rest) => rest
+            .bytes()
+            .next()
+            .map(|b| !b.is_ascii_digit())
+            .unwrap_or(true),
+    }
+}
+
+/// 原子写：先写 <path>.tmp，sync 落盘，再 rename 覆盖（与 archive-month 同口径）。
+/// 失败一律返回 Err（由调用方决定是否致命）—— 台账写失败**不许**影响建议输出。
+fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(par) = path.parent() {
+        std::fs::create_dir_all(par).map_err(|e| format!("建目录 {} 失败：{e}", par.display()))?;
+    }
+    let tmp = PathBuf::from(format!("{}.tmp", path.display()));
+    std::fs::write(&tmp, content).map_err(|e| format!("写临时文件 {} 失败：{e}", tmp.display()))?;
+    // rename 前强制落盘（断电窗口只剩这一道防线；Windows 上 sync_all 需要写句柄）
+    let synced = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&tmp)
+        .and_then(|f| f.sync_all());
+    if let Err(e) = synced {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("sync {} 失败：{e}", tmp.display()));
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("rename 到 {} 失败：{e}", path.display()));
+    }
+    Ok(())
+}
+
+/// 已抢占的台账序号（占位文件已建，内容待写）。
+struct LedgerReservation {
+    stem: String,
+    json_path: PathBuf,
+    md_path: PathBuf,
+}
+
+/// 抢占一个台账序号：create_new 成功才算这个序号是我们的（**已存在即换下一个序号**，
+/// 并发下也不会覆盖已有台账）。拆成 reserve/commit 两段，是因为 JSON 明细里要回显
+/// stem 与路径，而内容又必须落进文件本身（循环依赖）。
+fn reserve_advise_log(log_dir: &Path, date: &str, code: &str) -> Result<LedgerReservation, String> {
+    std::fs::create_dir_all(log_dir)
+        .map_err(|e| format!("建台账目录 {} 失败：{e}", log_dir.display()))?;
+    let names: Vec<String> = std::fs::read_dir(log_dir)
+        .map_err(|e| format!("读台账目录 {} 失败：{e}", log_dir.display()))?
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    let prefix = format!("{date}-{}-", safe_token(code));
+    let mut seq = next_seq(&names, &prefix);
+    for _ in 0..MAX_SEQ_TRIES {
+        let stem = log_stem(date, code, seq);
+        let json_path = log_dir.join(format!("{stem}.json"));
+        let md_path = log_dir.join(format!("{stem}.md"));
+        if json_path.exists() || md_path.exists() {
+            seq += 1;
+            continue;
+        }
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&json_path)
+        {
+            Ok(_) => {
+                return Ok(LedgerReservation {
+                    stem,
+                    json_path,
+                    md_path,
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => seq += 1,
+            Err(e) => return Err(format!("占位 {} 失败：{e}", json_path.display())),
+        }
+    }
+    Err(format!("连续 {MAX_SEQ_TRIES} 个序号都被占用，放弃落盘"))
+}
+
+/// 写入台账：**人读版先写、机器版最后**（机器版存在即代表这条台账完整）。
+/// 任一步失败都返回 Err 并清掉残件（含 reserve 留下的空 .json）。
+fn commit_advise_log(
+    res: &LedgerReservation,
+    json_text: &str,
+    md_text: &str,
+) -> Result<(), String> {
+    if let Err(e) = atomic_write(&res.md_path, md_text) {
+        let _ = std::fs::remove_file(&res.json_path);
+        return Err(format!("人读版：{e}"));
+    }
+    if let Err(e) = atomic_write(&res.json_path, json_text) {
+        let _ = std::fs::remove_file(&res.json_path);
+        let _ = std::fs::remove_file(&res.md_path);
+        return Err(format!("机器版：{e}"));
+    }
+    Ok(())
+}
+
+/// 人读版 .md：**带 frontmatter 的卡** + 与屏幕输出逐字一致的正文（同一份捕获字节流）。
+///
+/// frontmatter 的三条硬要求（2026-10-06 lead 定案，勿删）：
+///   ① 首行必须是 ---，且必须能被 parse_card 解析 —— 否则就是「磁盘有、CLI 静默丢」的丢卡；
+///   ② kb_index: false —— 台账是事件流，**显式声明**不进 kb search 检索面（读取侧据此排除）；
+///   ③ source.kind/ref 必填（§7(a)）：ref 指向同名 .json 机器版，来源可追。
+fn advise_md(ledger: &Value, human: &str) -> String {
+    let s = |k: &str| {
+        ledger
+            .get(k)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    let br = ledger
+        .get("baserate_enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let stem = s("stem");
+    let at = s("advised_at");
+    let date = s("advice_date");
+    let asof = s("as_of");
+    let code = s("ts_code");
+    let dir = s("dir");
+    let verdict = s("verdict");
+    let json = s("log_path");
+    format!(
+        "---\n\
+         id: ADV-{stem}\n\
+         title: 建议台账 {code} {dir} 基准日 {asof}（{verdict}）\n\
+         level: inform\n\
+         kb_index: false\n\
+         tags: [建议台账, {code}, {dir}]\n\
+         date: {date}\n\
+         ts_code: {code}\n\
+         dir: {dir}\n\
+         as_of: {asof}\n\
+         verdict: {verdict}\n\
+         baserate_enabled: {br}\n\
+         log_path: {json}\n\
+         source:\n  kind: self\n  ref: {json}\n  fetched_at: {at}\n\
+         volatile: true\n\
+         ---\n\n\
+         # 建议台账 {stem}\n\n\
+         - 建议时间：{at}\n\
+         - 基准日：{asof}（复查按**这个日期**算 D+N，不读系统时钟）\n\
+         - 标的 / 方向：{code} / {dir}\n\
+         - 结论：{verdict}\n\
+         - 机器版：{json}\n\
+         - 复查：md_tools kb review（D+1/D+5/D+20，交易日口径）\n\n---\n\n{human}"
+    )
+}
+
+/// 一条已落盘的建议台账（从 .json 读回的够用字段）。
+#[derive(Debug, Clone, Default)]
+struct LedgerEntry {
+    stem: String,
+    seq: u32,
+    advice_date: String,
+    advised_at: String,
+    as_of: String,
+    code: String,
+    dir: String,
+    verdict: String,
+    stop: Option<f64>,
+    /// 决定回填内容（首个非空行）；None = 用户还没回填。
+    decision: Option<String>,
+    path: PathBuf,
+}
+
+fn parse_advise_log(path: &Path) -> Result<LedgerEntry, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("读失败：{e}"))?;
+    let v: Value = serde_json::from_str(&raw).map_err(|e| format!("JSON 解析失败：{e}"))?;
+    let data = v
+        .get("data")
+        .ok_or("缺 data 段（不是 kb advise 的 envelope）")?;
+    let l = data.get("ledger").cloned().unwrap_or(Value::Null);
+    let gs = |k: &str| l.get(k).and_then(Value::as_str).map(|s| s.to_string());
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    // 兜底：ledger 段缺失时退回 envelope 顶部字段（前向兼容手工改过的台账）
+    let as_of = gs("as_of")
+        .or_else(|| data.get("as_of").and_then(Value::as_str).map(String::from))
+        .unwrap_or_default();
+    let code = gs("ts_code")
+        .or_else(|| {
+            data.pointer("/parsed/code")
+                .and_then(Value::as_str)
+                .map(String::from)
+        })
+        .unwrap_or_default();
+    let dir = gs("dir")
+        .or_else(|| {
+            data.pointer("/parsed/dir")
+                .and_then(Value::as_str)
+                .map(String::from)
+        })
+        .unwrap_or_default();
+    let advice_date = gs("advice_date")
+        .filter(|s| !s.is_empty())
+        .or_else(|| stem.get(0..10).map(String::from))
+        .unwrap_or_default();
+    Ok(LedgerEntry {
+        seq: seq_of_stem(&stem),
+        advice_date,
+        advised_at: gs("advised_at").unwrap_or_default(),
+        as_of,
+        code,
+        dir,
+        verdict: gs("verdict")
+            .or_else(|| {
+                data.get("verdict")
+                    .and_then(Value::as_str)
+                    .map(String::from)
+            })
+            .unwrap_or_default(),
+        stop: data.pointer("/parsed/stop").and_then(Value::as_f64),
+        decision: None,
+        path: path.to_path_buf(),
+        stem,
+    })
+}
+
+/// 决定回填文件：文件名（去扩展名）+ 首个非空非注释行（人读摘要）。
+/// V0 没有程序写方 —— 用户手写一句「我做了 / 我没做」进 90-日志/决定/。
+fn read_decisions(dir: &Path) -> Vec<(String, String)> {
+    let mut v = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return v;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        if !p.is_file() {
+            continue;
+        }
+        let stem = p
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if stem.is_empty() {
+            continue;
+        }
+        let note = std::fs::read_to_string(&p)
+            .ok()
+            .and_then(|t| {
+                t.lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty() && !l.starts_with('#'))
+                    .map(|s| s.to_string())
+            })
+            .unwrap_or_default();
+        v.push((stem, note));
+    }
+    v.sort();
+    v
+}
+
+/// 扫台账目录 →（按 建议日/代码/序号 升序的条目，告警列表）。
+/// 只认 .json（.md 是侧车）；*.json.tmp 是中断残件 —— 跳过但**不静默**（进告警）。
+fn read_ledger(log_dir: &Path, decision_dir: &Path) -> (Vec<LedgerEntry>, Vec<String>) {
+    let mut warns = Vec::new();
+    let mut entries: Vec<LedgerEntry> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(log_dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if !p.is_file() {
+                continue;
+            }
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.ends_with(".json.tmp") {
+                warns.push(format!("残留的未完成台账（跳过）：{}", p.display()));
+                continue;
+            }
+            if !name.ends_with(".json") {
+                continue;
+            }
+            match parse_advise_log(&p) {
+                Ok(ent) => entries.push(ent),
+                Err(err) => warns.push(format!("台账 {} 不可用：{err}", p.display())),
+            }
+        }
+    }
+    // 目录不存在 = 还没有台账，不是错误（不刷 WARN）
+    let decisions = read_decisions(decision_dir);
+    for ent in &mut entries {
+        ent.decision = decisions
+            .iter()
+            .find(|(stem, _)| decision_matches(stem, &ent.stem))
+            .map(|(_, note)| note.clone());
+    }
+    entries.sort_by(|a, b| (&a.advice_date, &a.code, a.seq).cmp(&(&b.advice_date, &b.code, b.seq)));
+    (entries, warns)
+}
+
+/// 市场交易日历（**升序**）自 since 起（含）。与 market_calendar 同源同口径
+/// （全市场 trade_date 去重），只是窗口化：复查要的是「基准日之后的交易日序列」，
+/// 而 market_calendar 只给最近 n 天。
+fn market_calendar_since(conn: &Connection, since: &str) -> Option<Vec<String>> {
+    let sql = "SELECT DISTINCT CAST(trade_date AS VARCHAR) AS d FROM day_adj \
+               WHERE trade_date >= CAST(? AS DATE) ORDER BY d";
+    let mut st = conn.prepare(sql).ok()?;
+    let rows = st.query_map([since], |r| r.get::<_, String>(0)).ok()?;
+    let mut v = Vec::new();
+    for x in rows {
+        v.push(x.ok()?);
+    }
+    Some(v)
+}
+
+/// 单个条目的到期表（**纯函数**：日历与基准日都由调用方给出，"今天"不参与判定）。
+/// 返回每个窗口的 (h, 是否到期, 到期日)；到期 = 基准日之后至少有 h 个交易日。
+fn horizon_schedule(cal_asc: &[String], as_of: &str) -> Vec<(usize, bool, Option<String>)> {
+    let after: Vec<&String> = cal_asc.iter().filter(|d| d.as_str() > as_of).collect();
+    HORIZONS
+        .iter()
+        .map(|h| {
+            if after.len() >= *h {
+                (*h, true, Some(after[*h - 1].clone()))
+            } else {
+                (*h, false, None)
+            }
+        })
+        .collect()
+}
+
+/// 前瞻收益 = D+N 收盘 / 基准日收盘 - 1（**都用 day_adj 后复权价**，口径 1）。
+fn forward_ret(px: &HashMap<String, f64>, as_of: &str, due: Option<&str>) -> Option<f64> {
+    let base = *px.get(as_of)?;
+    let end = *px.get(due?)?;
+    if base > 0.0 {
+        Some(end / base - 1.0)
+    } else {
+        None
+    }
+}
+
+/// 方向是否命中：long 涨才算对、short 跌才算对；watch 无方向 → None（不计入命中率）。
+fn direction_hit(dir: &str, ret: f64) -> Option<bool> {
+    match dir {
+        "long" => Some(ret > 0.0),
+        "short" => Some(ret < 0.0),
+        _ => None,
+    }
+}
+
+/// 取某标的一组交易日的后复权收盘价（一次查回全部所需日期，避免每条卡 4 次往返）。
+/// 查不到价格不是错误：停牌/退市当天没有 bar → 该窗口记「无数据」（fail-closed，不插值）。
+fn load_closes(conn: &Connection, code: &str, dates: &[String]) -> HashMap<String, f64> {
+    let mut m = HashMap::new();
+    if dates.is_empty() {
+        return m;
+    }
+    let code_s = code.to_string();
+    let mut params: Vec<&dyn duckdb::ToSql> = Vec::with_capacity(dates.len() + 1);
+    params.push(&code_s);
+    for d in dates {
+        params.push(d);
+    }
+    let ph = vec!["?"; dates.len()].join(",");
+    let sql = format!(
+        "SELECT CAST(trade_date AS VARCHAR) AS d, close FROM day_adj \
+         WHERE ts_code = ? AND CAST(trade_date AS VARCHAR) IN ({ph})"
+    );
+    let Ok(mut st) = conn.prepare(&sql) else {
+        return m;
+    };
+    let Ok(rows) = st.query_map(params.as_slice(), |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, Option<f64>>(1)?))
+    }) else {
+        return m;
+    };
+    for x in rows.flatten() {
+        if let Some(c) = x.1 {
+            m.insert(x.0, c);
+        }
+    }
+    m
+}
+
+/// 一个前瞻窗口的汇总（只统计方向性条目 long/short；watch 单列，不计入命中率）。
+#[derive(Debug, Clone, Default)]
+struct HorizonStat {
+    h: usize,
+    n: i64,
+    n_watch: i64,
+    n_nodata: i64,
+    hit: f64,
+    mean: f64,
+    median: f64,
+    worst: f64,
+    best: f64,
+}
+
+/// 上中位数（与 event_study 的 v[n/2] 同口径，**不是**偶数样本取平均）。
+fn median_upper(sorted: &[f64]) -> f64 {
+    sorted[sorted.len() / 2]
+}
+
+fn summarize(h: usize, vals: &[(String, f64)], n_watch: i64, n_nodata: i64) -> HorizonStat {
+    let mut st = HorizonStat {
+        h,
+        n: vals.len() as i64,
+        n_watch,
+        n_nodata,
+        hit: f64::NAN,
+        mean: f64::NAN,
+        median: f64::NAN,
+        worst: f64::NAN,
+        best: f64::NAN,
+    };
+    if vals.is_empty() {
+        return st;
+    }
+    let n = vals.len();
+    st.mean = vals.iter().map(|(_, r)| *r).sum::<f64>() / n as f64;
+    st.hit = vals
+        .iter()
+        .filter(|(d, r)| direction_hit(d, *r) == Some(true))
+        .count() as f64
+        / n as f64;
+    let mut v: Vec<f64> = vals.iter().map(|(_, r)| *r).collect();
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    st.median = median_upper(&v);
+    st.worst = v[0];
+    st.best = v[n - 1];
+    st
+}
+
+fn disconfirm(pat: Option<Pattern>, m: &MarketCtx, min_n: i64, skewed: bool) -> Vec<String> {
+    let mut v = Vec::new();
+    if skewed {
+        v.push(
+            "最可能错在**基率被极值主导**：均值与中位数符号相反 ⇒ 收益分布严重偏态".to_string()
+                + "（仙股/退市壳/重组暴涨混杂）。这种基率只能看分布形状，不能当方向依据。",
+        );
+    }
+    if min_n > 0 && min_n < MIN_SAMPLE {
+        v.push(format!(
+            "最可能错在**样本太小**：形态样本 N={min_n} < {MIN_SAMPLE}，均值无统计意义。"
+        ));
+    }
+    if m.vol60_rank.is_finite() && m.vol60_rank >= 0.90 {
+        v.push("最可能错在**波动率处于高分位**：历史高分位后波动本身放大，任何方向的前瞻收益都被噪声主导。".into());
+    }
+    if m.dd250 <= -0.20 {
+        v.push("最可能错在**把下跌当机会**：深度回撤既可能是错杀，也可能是基本面恶化；本工具不读财报，无法区分。".into());
+    }
+    match pat {
+        Some(Pattern::Breakout) => v.push(
+            "最可能错在**追高**：突破形态在拥挤交易里失败率显著上升，而本工具看不到持仓拥挤度。"
+                .into(),
+        ),
+        Some(Pattern::VolExtreme) => v.push(
+            "最可能错在**把波动当危险**：高波动率不等于负收益，长期上行趋势里高波动可以持续。"
+                .into(),
+        ),
+        _ => {}
+    }
+    if v.is_empty() {
+        v.push("本次未触发已知的反向模式；但**样本与切法**仍是最弱环节（见 caveats）。".into());
+    }
+    v
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_advise(
+    a: &AdviseArgs,
+    verdict: &str,
+    m: &MarketCtx,
+    pat: Option<Pattern>,
+    br: &[BrRow],
+    rules: &[RuleHit],
+    ev: &[Value],
+    inf: &[Value],
+    min_n: i64,
+    skewed: bool,
+    baserate_on: bool,
+) {
+    let nf = |v: f64, d: usize| -> String {
+        if v.is_finite() {
+            format!("{v:.d$}")
+        } else {
+            "—".into()
+        }
+    };
+    out("");
+    out("══════════════════════════════════════════════════════════════");
+    out(&format!(
+        "  投研建议｜{}　方向 {}　基准日 {}",
+        a.code,
+        a.dir,
+        if m.as_of.is_empty() {
+            "未知"
+        } else {
+            &m.as_of
+        }
+    ));
+    out("══════════════════════════════════════════════════════════════");
+    out(&format!(
+        "  你的理由：{}",
+        if a.reason.is_empty() {
+            "(未提供)"
+        } else {
+            &a.reason
+        }
+    ));
+    out("");
+    out(&format!("  【结论】{}", verdict_label(verdict)));
+    if verdict == "reject" {
+        out("         → 触及底线集（未签字，DEC-4）。补齐缺项才有资格谈方向。");
+    } else if verdict == "insufficient" {
+        out("         → 证据不足。**不给方向性建议**（这是设计，不是故障）。");
+    }
+    out("");
+    out("  【当下市场状态（数据，非叙事）】");
+    out(&format!(
+        "    真实价 {}　20日线偏离 {:+.2}%　250日回撤 {:+.2}%　RSI6 {}",
+        nf(m.raw_close, 2),
+        m.close_vs_ma20 * 100.0,
+        m.dd250 * 100.0,
+        nf(m.rsi6, 1)
+    ));
+    out(&format!(
+        "    近5/20/60日 {:+.2}%/{:+.2}%/{:+.2}%　60日年化波动率 {}%（近3年分位 {}）",
+        m.ret_5 * 100.0,
+        m.ret_20 * 100.0,
+        m.ret_60 * 100.0,
+        nf(m.vol60 * 100.0, 1),
+        nf(m.vol60_rank, 2)
+    ));
+    out(&format!(
+        "    量比(5/60) {}　全市场上涨家数占比 {}（{} 行 / 全市场 {} 只）",
+        nf(m.vol_ratio, 2),
+        nf(m.breadth_up, 3),
+        m.breadth_rows,
+        m.universe_n
+    ));
+    out("");
+    match pat {
+        Some(p) => {
+            out(&format!("  【形态切分】{}　（{}）", p.key(), p.label()));
+            out("    样本区间：近 3 年（形态只用于切样本，本身不是买卖理由）");
+            out(&format!(
+                "    {} {} {} {} {} {} {}",
+                pad_r("前瞻", 8),
+                pad_l("N", 8),
+                pad_l("胜率", 8),
+                pad_l("均值", 9),
+                pad_l("中位", 9),
+                pad_l("最差", 9),
+                pad_l("最好", 9)
+            ));
+            for r in br {
+                out(&format!(
+                    "    {} {} {} {} {} {} {}",
+                    pad_r(&format!("{}日", r.horizon), 8),
+                    pad_l(&r.n.to_string(), 8),
+                    pad_l(&nf(r.hit, 3), 8),
+                    pad_l(&format!("{:+.2}%", r.mean * 100.0), 9),
+                    pad_l(&format!("{:+.2}%", r.median * 100.0), 9),
+                    pad_l(&format!("{:+.2}%", r.worst * 100.0), 9),
+                    pad_l(&format!("{:+.2}%", r.best * 100.0), 9)
+                ));
+            }
+            if min_n < MIN_SAMPLE {
+                out(&format!(
+                    "    ⚠️ 最小样本 N={min_n} < {MIN_SAMPLE} → 判 insufficient，均值不构成依据。"
+                ));
+            }
+        }
+        None => {
+            if baserate_on {
+                out(
+                    "  【形态切分】未命中任何已定义形态（A1 超跌 / A2 放量突破 / A3 波动率极端）→ 无基率可算。",
+                );
+            } else {
+                // 必须把「我关了」和「没命中」分开说 —— 否则等于用沉默骗人。
+                out("  【形态切分】基率**已关闭**（不是没命中）。");
+                out("    原因：实测原口径用「下一个同类事件」当持有期末，两事件最大间隔 2003 天，");
+                out(
+                    "    报出的极值实为跨年总涨跌 ⇒ 均值不可信。修复方向：固定持有期 + 明确标的域。",
+                );
+                out("    复核口径请显式加 --with-baserate；**不得据此下单**。");
+            }
+        }
+    }
+    out("");
+    out("  【底线集裁决（未签字，DEC-4）】");
+    for r in rules {
+        out(&format!(
+            "    [{}] {} {}",
+            if r.passed { "✓" } else { "✗" },
+            r.id,
+            r.title
+        ));
+        out(&format!("         {}", r.detail));
+    }
+    if !ev.is_empty() {
+        out("");
+        out(&format!("  【知识库证据（decide 级 {} 条）】", ev.len()));
+        for h in ev {
+            out(&format!(
+                "    · {} {}　已签字={}",
+                h["id"], h["title"], h["signed"]
+            ));
+            out(&format!("      来源 {}", h["source"]));
+        }
+    }
+    out("");
+    out(&format!(
+        "  【背景（inform 级 {} 条，不构成买卖理由）】",
+        inf.len()
+    ));
+    if inf.is_empty() {
+        out("    （无命中——库还没建或该主题不在库中）");
+    }
+    for h in inf {
+        out(&format!("    · {} {}", h["title"], h["source"]));
+        if let Some(s) = h["snippet"].as_str()
+            && !s.is_empty()
+        {
+            out(&format!("      {}", trunc(s, 90)));
+        }
+    }
+    out("");
+    out("  【这条建议最可能错在哪】");
+    for d in disconfirm(pat, m, min_n, skewed) {
+        out(&format!("    · {d}"));
+    }
+    out("");
+    out("  【来源标注（DEC-10/Q14：外部与本机实测必须分开）】");
+    out(&format!(
+        "    [本机实测] 市场状态 —— biz.day_adj，基准日 {}",
+        m.as_of
+    ));
+    if baserate_on {
+        out("    [本机实测] 基率 —— 本次已启用；口径修复中，**不可作为下单依据**");
+    } else {
+        out("    [未启用] 基率 —— 默认关闭（口径修复中），本次输出不含任何基率数字");
+    }
+    out("    [知识库]   规则与背景 —— 见上方 id / 来源指针");
+    out("    [外部]     本次未联网；若联网会显式标 [外部: URL + 抓取时间]");
+    out("");
+}
+
+fn verdict_label(v: &str) -> &'static str {
+    match v {
+        "pass" => "通过（未触及底线）",
+        "warn" => "注意（有可算基率，但存在明确反向风险）",
+        "reject" => "拒绝（触及底线集）",
+        _ => "证据不足（不给方向性建议）",
+    }
+}
+
+// ---------------------------------------------------------------- CLI：台账清单 / 到期复查
+
+/// 一条建议卡的复查行（到期表 + 取到的前瞻收益）。
+struct ReviewRow {
+    entry: LedgerEntry,
+    /// 基准日是否可解析（不可解析 = 无法判到期，fail-closed，不猜）。
+    base_ok: bool,
+    horizons: Vec<HorizonOut>,
+}
+
+#[derive(Debug, Clone)]
+struct HorizonOut {
+    h: usize,
+    matured: bool,
+    due: Option<String>,
+    ret: Option<f64>,
+    hit: Option<bool>,
+}
+
+struct ListArgs {
+    json: bool,
+    days: Option<i64>,
+}
+
+fn parse_list_args(args: &[String], cmd: &str) -> Result<ListArgs, Box<dyn std::error::Error>> {
+    let mut a = ListArgs {
+        json: args.iter().any(|x| x == "--json"),
+        days: None,
+    };
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => i += 1,
+            "--vault" => i += 2,
+            "--days" => {
+                let v: i64 = take_val(args, i + 1, "--days")?
+                    .parse()
+                    .map_err(|_| "bad_args: --days 非整数")?;
+                if v < 0 {
+                    return Err("bad_args: --days 不能为负".into());
+                }
+                a.days = Some(v);
+                i += 2;
+            }
+            other => return Err(format!("bad_args: kb {cmd} 未知参数 {other}").into()),
+        }
+    }
+    Ok(a)
+}
+
+/// --days 过滤：只留建议日在「台账内最新建议日 − N 个自然日」之后的卡。
+/// 参照点是**台账自身**而不是系统时钟 —— 同一份台账两次跑结果一致（可复现）。
+fn filter_days(entries: &mut Vec<LedgerEntry>, days: Option<i64>) {
+    let Some(n) = days else {
+        return;
+    };
+    let newest = entries
+        .iter()
+        .map(|e| e.advice_date.clone())
+        .max()
+        .unwrap_or_default();
+    if newest.is_empty() {
+        return;
+    }
+    let cutoff = date_minus_days(&newest, n);
+    entries.retain(|e| e.advice_date.as_str() >= cutoff.as_str());
+}
+
+fn decision_cell(d: &Option<String>) -> String {
+    match d {
+        None => "缺失".into(),
+        Some(s) if s.is_empty() => "已回填(空)".into(),
+        Some(s) => trunc(s, 24),
+    }
+}
+
+fn cmd_log(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let a = parse_list_args(args, "log")?;
+    let root = PathBuf::from(resolve_vault(args));
+    let log_dir = root.join(ADVISE_LOG_SUBDIR);
+    let (mut entries, warns) = read_ledger(&log_dir, &root.join(DECISION_SUBDIR));
+    for w in &warns {
+        out(&format!("WARN: {w}"));
+    }
+    let n_all = entries.len();
+    filter_days(&mut entries, a.days);
+    let n_filled = entries.iter().filter(|e| e.decision.is_some()).count();
+    if a.json {
+        let rows: Vec<Value> = entries
+            .iter()
+            .rev()
+            .map(|e| {
+                json!({
+                    "stem": e.stem, "seq": e.seq,
+                    "advice_date": e.advice_date, "advised_at": e.advised_at,
+                    "as_of": e.as_of, "ts_code": e.code, "dir": e.dir,
+                    "verdict": e.verdict, "stop": e.stop,
+                    "file": e.path.to_string_lossy().replace('\\', "/"),
+                    "decision": {
+                        "filled": e.decision.is_some(),
+                        "note": e.decision.clone().unwrap_or_default(),
+                    },
+                })
+            })
+            .collect();
+        let payload = json!({
+            "ok": true,
+            "vault": root.to_string_lossy(),
+            "log_dir": log_dir.to_string_lossy().replace('\\', "/"),
+            "n_cards_total": n_all, "n_cards": entries.len(), "days": a.days,
+            "n_decision_filled": n_filled,
+            "n_decision_missing": entries.len() - n_filled,
+            "warnings": warns,
+            "rows": rows,
+        });
+        println!("{}", emit::ok("kb log", &payload));
+        return Ok(());
+    }
+    out(&format!(
+        "建议台账 {}",
+        log_dir.to_string_lossy().replace('\\', "/")
+    ));
+    if n_all == 0 {
+        out("  （空）还没有建议卡 —— 跑一次 md_tools kb advise 就会自动落盘。");
+        return Ok(());
+    }
+    out(&format!(
+        "  卡片 {} 张｜决定已回填 {}｜未回填 {}｜--days 过滤后 {} 张",
+        n_all,
+        n_filled,
+        entries.len() - n_filled,
+        entries.len()
+    ));
+    if entries.is_empty() {
+        return Ok(());
+    }
+    out("");
+    out(&format!(
+        "  {} {} {} {} {} {}",
+        pad_r("建议日", 12),
+        pad_r("基准日", 12),
+        pad_r("代码", 12),
+        pad_r("方向", 7),
+        pad_r("结论", 15),
+        "决定"
+    ));
+    for e in entries.iter().rev() {
+        out(&format!(
+            "  {} {} {} {} {} {}",
+            pad_r(&e.advice_date, 12),
+            pad_r(&e.as_of, 12),
+            pad_r(&trunc(&e.code, 12), 12),
+            pad_r(&e.dir, 7),
+            pad_r(&e.verdict, 15),
+            decision_cell(&e.decision)
+        ));
+    }
+    out("");
+    out("  注：决定回填 = 90-日志/决定/ 下以建议卡主干（YYYY-MM-DD-代码-序号）开头的文件；");
+    out("      本工具不写它 —— 用户手写一句「我做了 / 我没做」即可，缺省记「缺失」。");
+    Ok(())
+}
+
+fn horizon_cell(h: &HorizonOut) -> String {
+    if !h.matured {
+        return "—".into();
+    }
+    match h.ret {
+        Some(r) => match h.hit {
+            Some(true) => format!("{:+.2}%(✓)", r * 100.0),
+            Some(false) => format!("{:+.2}%(✗)", r * 100.0),
+            None => format!("{:+.2}%(·)", r * 100.0),
+        },
+        None => "无数据".into(),
+    }
+}
+
+fn row_cell(r: &ReviewRow, h: usize) -> String {
+    r.horizons
+        .iter()
+        .find(|x| x.h == h)
+        .map(horizon_cell)
+        .unwrap_or_else(|| "?".into())
+}
+
+/// 汇总一个窗口：只统计方向性条目（long/short）；watch 单列、取不到价格记「无数据」。
+fn tally(h: usize, rows: &[ReviewRow]) -> HorizonStat {
+    let mut vals: Vec<(String, f64)> = Vec::new();
+    let (mut n_watch, mut n_nodata) = (0i64, 0i64);
+    for r in rows {
+        let Some(ho) = r.horizons.iter().find(|x| x.h == h) else {
+            continue;
+        };
+        if !ho.matured {
+            continue;
+        }
+        match ho.ret {
+            Some(ret) => {
+                if direction_hit(&r.entry.dir, ret).is_some() {
+                    vals.push((r.entry.dir.clone(), ret));
+                } else {
+                    n_watch += 1;
+                }
+            }
+            None => n_nodata += 1,
+        }
+    }
+    summarize(h, &vals, n_watch, n_nodata)
+}
+
+fn fmt_pct(v: f64) -> String {
+    if v.is_finite() {
+        format!("{:+.2}%", v * 100.0)
+    } else {
+        "—".into()
+    }
+}
+
+fn cmd_review(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let a = parse_list_args(args, "review")?;
+    let root = PathBuf::from(resolve_vault(args));
+    let log_dir = root.join(ADVISE_LOG_SUBDIR);
+    let (mut entries, warns) = read_ledger(&log_dir, &root.join(DECISION_SUBDIR));
+    for w in &warns {
+        out(&format!("WARN: {w}"));
+    }
+    let n_all = entries.len();
+    filter_days(&mut entries, a.days);
+    if entries.is_empty() {
+        // 空台账不连库：没卡不是故障，也别为此付一次 biz 挂载成本
+        if a.json {
+            let payload = json!({
+                "ok": true, "vault": root.to_string_lossy(),
+                "log_dir": log_dir.to_string_lossy().replace('\\', "/"),
+                "n_cards_total": n_all, "n_cards": 0, "days": a.days,
+                "calendar": Value::Null, "metrics": [], "rows": [], "warnings": warns,
+                "n_decision_missing": 0, "n_bad_base": 0, "n_matured": 0, "n_pending": 0,
+            });
+            println!("{}", emit::ok("kb review", &payload));
+        } else {
+            out(&format!(
+                "复查建议台账 {}",
+                log_dir.to_string_lossy().replace('\\', "/")
+            ));
+            out("  （空）还没有建议卡可复查 —— 跑一次 md_tools kb advise 会自动落盘。");
+        }
+        return Ok(());
+    }
+    let conn = open_biz().map_err(|e| format!("rejected: 挂载业务层失败：{e}"))?;
+    let since = entries
+        .iter()
+        .map(|e| e.as_of.clone())
+        .filter(|s| !s.is_empty())
+        .min()
+        .unwrap_or_default();
+    let cal = if since.is_empty() {
+        Vec::new()
+    } else {
+        match market_calendar_since(&conn, &since) {
+            Some(c) => c,
+            None => return Err("rejected: 取不到市场交易日历（biz.day_adj 不可用）".into()),
+        }
+    };
+    let latest = cal.last().cloned().unwrap_or_default();
+    let mut rows: Vec<ReviewRow> = Vec::new();
+    for e in &entries {
+        let base_ok = parse_ymd(&e.as_of).is_some();
+        let sched = if base_ok {
+            horizon_schedule(&cal, &e.as_of)
+        } else {
+            Vec::new()
+        };
+        let mut dates: Vec<String> = Vec::new();
+        if base_ok {
+            dates.push(e.as_of.clone());
+        }
+        for (_, m, due) in &sched {
+            if *m && let Some(d) = due {
+                dates.push(d.clone());
+            }
+        }
+        let px = load_closes(&conn, &e.code, &dates);
+        let horizons = sched
+            .iter()
+            .map(|(h, matured, due)| {
+                let ret = if *matured {
+                    forward_ret(&px, &e.as_of, due.as_deref())
+                } else {
+                    None
+                };
+                HorizonOut {
+                    h: *h,
+                    matured: *matured,
+                    due: due.clone(),
+                    ret,
+                    hit: ret.and_then(|r| direction_hit(&e.dir, r)),
+                }
+            })
+            .collect();
+        rows.push(ReviewRow {
+            entry: e.clone(),
+            base_ok,
+            horizons,
+        });
+    }
+    let stats: Vec<HorizonStat> = HORIZONS.iter().map(|h| tally(*h, &rows)).collect();
+    let n_matured = rows
+        .iter()
+        .filter(|r| r.horizons.iter().any(|h| h.matured))
+        .count();
+    let n_bad_base = rows.iter().filter(|r| !r.base_ok).count();
+    let n_missing = rows.iter().filter(|r| r.entry.decision.is_none()).count();
+    if a.json {
+        let mjson: Vec<Value> = stats
+            .iter()
+            .map(|s| {
+                json!({
+                    "h": s.h, "n": s.n, "n_watch": s.n_watch, "n_nodata": s.n_nodata,
+                    "hit_rate": round3(s.hit), "mean": round4(s.mean),
+                    "median": round4(s.median), "worst": round4(s.worst), "best": round4(s.best),
+                })
+            })
+            .collect();
+        let rjson: Vec<Value> = rows
+            .iter()
+            .rev()
+            .map(|r| {
+                json!({
+                    "stem": r.entry.stem, "seq": r.entry.seq,
+                    "advice_date": r.entry.advice_date, "advised_at": r.entry.advised_at,
+                    "as_of": r.entry.as_of, "base_ok": r.base_ok,
+                    "ts_code": r.entry.code, "dir": r.entry.dir,
+                    "verdict": r.entry.verdict, "stop": r.entry.stop,
+                    "file": r.entry.path.to_string_lossy().replace('\\', "/"),
+                    "decision": {
+                        "filled": r.entry.decision.is_some(),
+                        "note": r.entry.decision.clone().unwrap_or_default(),
+                    },
+                    "horizons": r.horizons.iter().map(|h| json!({
+                        "h": h.h, "matured": h.matured, "due_date": h.due,
+                        "ret": h.ret.map(round4), "hit": h.hit,
+                    })).collect::<Vec<Value>>(),
+                })
+            })
+            .collect();
+        let payload = json!({
+            "ok": true,
+            "vault": root.to_string_lossy(),
+            "log_dir": log_dir.to_string_lossy().replace('\\', "/"),
+            "days": a.days,
+            "calendar": {"since": since, "latest": latest, "n_days": cal.len(),
+                         "note": "全市场 trade_date 去重（升序）；到期判定只用卡内基准日 + 本日历，不读系统时钟"},
+            "n_cards_total": n_all, "n_cards": rows.len(),
+            "n_matured": n_matured, "n_pending": rows.len() - n_matured,
+            "n_bad_base": n_bad_base, "n_decision_missing": n_missing,
+            "horizons": HORIZONS,
+            "metrics": mjson, "warnings": warns, "rows": rjson,
+        });
+        println!("{}", emit::ok("kb review", &payload));
+        return Ok(());
+    }
+    out(&format!(
+        "复查建议台账 {}",
+        log_dir.to_string_lossy().replace('\\', "/")
+    ));
+    out(&format!(
+        "  交易日历：biz.day_adj 全市场 trade_date 去重（升序 {} 天，{} ~ {}）",
+        cal.len(),
+        cal.first().cloned().unwrap_or_default(),
+        latest
+    ));
+    out("  到期判定 = **卡里记的基准日** + 交易日历（不读系统时钟，可复现）");
+    out(&format!(
+        "  卡片 {} 张（台账共 {} 张，--days={}）｜至少一个窗口到期 {} 张｜全未到期 {} 张｜基准日缺失/非法 {} 张｜决定未回填 {} 条",
+        rows.len(),
+        n_all,
+        a.days
+            .map(|d| d.to_string())
+            .unwrap_or_else(|| "全部".into()),
+        n_matured,
+        rows.len() - n_matured,
+        n_bad_base,
+        n_missing
+    ));
+    out("");
+    out(&format!(
+        "  {} {} {} {} {} {} {} {}",
+        pad_r("建议日", 12),
+        pad_r("基准日", 12),
+        pad_r("代码", 12),
+        pad_r("方向", 7),
+        pad_r("D+1", 16),
+        pad_r("D+5", 16),
+        pad_r("D+20", 16),
+        "决定"
+    ));
+    for r in rows.iter().rev() {
+        out(&format!(
+            "  {} {} {} {} {} {} {} {}",
+            pad_r(&r.entry.advice_date, 12),
+            pad_r(
+                if r.base_ok {
+                    r.entry.as_of.as_str()
+                } else {
+                    "缺失/非法"
+                },
+                12
+            ),
+            pad_r(&trunc(&r.entry.code, 12), 12),
+            pad_r(&r.entry.dir, 7),
+            pad_r(&row_cell(r, 1), 16),
+            pad_r(&row_cell(r, 5), 16),
+            pad_r(&row_cell(r, 20), 16),
+            decision_cell(&r.entry.decision)
+        ));
+    }
+    out("");
+    out("  【汇总（只统计 long/short；watch 无方向 → 单列不计入命中率；括号内为到期日）】");
+    out(&format!(
+        "    {} {} {} {} {} {} {} {}",
+        pad_r("前瞻", 8),
+        pad_l("N", 6),
+        pad_l("watch", 7),
+        pad_l("无数据", 8),
+        pad_l("命中率", 9),
+        pad_l("均值", 9),
+        pad_l("中位", 9),
+        pad_l("最差", 9)
+    ));
+    for s in &stats {
+        out(&format!(
+            "    {} {} {} {} {} {} {} {}",
+            pad_r(&format!("D+{}", s.h), 8),
+            pad_l(&s.n.to_string(), 6),
+            pad_l(&s.n_watch.to_string(), 7),
+            pad_l(&s.n_nodata.to_string(), 8),
+            pad_l(
+                &if s.n > 0 {
+                    format!("{:.1}%", s.hit * 100.0)
+                } else {
+                    "—".into()
+                },
+                9
+            ),
+            pad_l(&fmt_pct(s.mean), 9),
+            pad_l(&fmt_pct(s.median), 9),
+            pad_l(&fmt_pct(s.worst), 9)
+        ));
+    }
+    if n_missing > 0 {
+        out("");
+        out(&format!(
+            "  ⚠️ 有 {n_missing} 条建议**用户还没回填「做没做」**（90-日志/决定/）—— \
+             没有它就无法区分「规则错」与「执行错」，归因闭环少一半。"
+        ));
+    }
+    out("");
+    out("  口径：前瞻收益一律用 biz.day_adj **后复权**收盘价；D+N 是**交易日**，不是自然日。");
+    Ok(())
+}
+
+pub fn cmd_kb(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("");
+    let rest: Vec<String> = args.iter().skip(1).cloned().collect();
+    match sub {
+        "stats" => cmd_stats(&rest),
+        "search" => cmd_search(&rest),
+        "advise" => cmd_advise(&rest),
+        "log" => cmd_log(&rest),
+        "review" => cmd_review(&rest),
+        "" => {
+            out(
+                "usage: md_tools kb <stats|search|advise|log|review> [...]\n  stats                                    库体检（卡片数/分级/来源完整性 + 建议台账进度）\n  search TEXT [--level L] [--tag T] [--limit N]  检索\n  advise --code C --dir long|short|watch [--stop P] [--reason R]   建议（自动落盘 90-日志/建议/）\n  log [--days N]                           建议台账清单（只读文件，不连库）\n  review [--days N]                        到期复查：D+1/D+5/D+20 前瞻收益（只读 biz，按卡内基准日算）",
+            );
+            Ok(())
+        }
+        other => Err(format!(
+            "bad_args: kb 未知子命令 '{other}'（stats|search|advise|log|review）"
+        )
+        .into()),
+    }
+}
+
+// ---------------------------------------------------------------- 测试
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokenize_chinese_uses_bigrams() {
+        let t = tokenize("市场情绪");
+        assert!(t.contains(&"市场".to_string()), "{t:?}");
+        assert!(t.contains(&"情绪".to_string()), "{t:?}");
+        // 整串 bigram 的**必然**产物：4 字 → 3 个相邻对（市场/场情/情绪）。
+        // 这不是 bug —— 检索靠倒排命中，多出的"场情"只是多一个低 idf 词。
+        assert!(
+            t.contains(&"场情".to_string()),
+            "4 字应产出 3 个相邻 bigram：{t:?}"
+        );
+        // 真正要防的是"把非相邻字当词"那种实现错误 —— 用单字+bigram 计数锁死：
+        assert_eq!(
+            t.len(),
+            3,
+            "市场情绪 应恰好 3 个 token（无单字、无跳字）：{t:?}"
+        );
+    }
+
+    #[test]
+    fn tokenize_mixes_english_and_numbers() {
+        let t = tokenize("RSI6 超卖 MACD");
+        assert!(t.contains(&"rsi6".to_string()), "{t:?}");
+        assert!(t.contains(&"macd".to_string()), "{t:?}");
+        assert!(t.contains(&"超卖".to_string()), "{t:?}");
+    }
+
+    #[test]
+    fn tokenize_single_cjk_pair_is_kept() {
+        assert_eq!(tokenize("涨停"), vec!["涨停".to_string()]);
+    }
+
+    #[test]
+    fn frontmatter_parser_reads_nested_source_and_lists() {
+        let md = "---\nid: DISC-001\ntitle: '单票仓位上限'\nlevel: decide\ntags: [纪律, 仓位]\nsource:\n  kind: self\n  ref: 本人签字 2026-10-06\nowner: 本人\nsigned_at: 2026-10-06\nvolatile: false\nrule:\n  expr: position_pct <= 0.15\n---\n\n正文内容。\n";
+        let tmp = std::env::temp_dir().join("kb_test_card.md");
+        std::fs::write(&tmp, md).unwrap();
+        let c = parse_card(&tmp, "30-纪律/").unwrap();
+        assert_eq!(c.id, "DISC-001");
+        assert_eq!(c.title, "单票仓位上限");
+        assert_eq!(c.level, "decide");
+        assert_eq!(c.tags, vec!["纪律".to_string(), "仓位".to_string()]);
+        assert_eq!(c.source_kind, "self");
+        assert_eq!(c.source_ref, "本人签字 2026-10-06");
+        assert_eq!(c.owner, "本人");
+        assert!(c.is_signed(), "有 owner+signed_at 才能生效");
+        assert_eq!(c.rule_expr, "position_pct <= 0.15");
+        assert!(c.body.contains("正文内容"));
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn unsigned_decide_card_does_not_take_effect() {
+        let mut c = Card {
+            level: "decide".into(),
+            owner: String::new(),
+            signed_at: "2026-10-06".into(),
+            ..Default::default()
+        };
+        assert!(!c.is_signed());
+        c.owner = "本人".into();
+        c.signed_at = String::new();
+        assert!(!c.is_signed(), "缺 signed_at 不生效");
+    }
+
+    #[test]
+    fn baseline_rejects_missing_stop() {
+        let a = AdviseArgs {
+            code: "600519.SH".into(),
+            dir: "long".into(),
+            stop: None,
+            ..Default::default()
+        };
+        let m = MarketCtx {
+            as_of: "2026-09-30".into(),
+            ..Default::default()
+        };
+        let r = check_baseline(&a, &m, (true, "test".to_string()));
+        assert!(!r[0].passed, "无止损必须判不通过");
+        assert!(r[1].passed, "有基准日必须判通过");
+    }
+
+    /// 2026-10-06 修正后的 BASE-02：判据从「as_of 非空」升级为**标的级新鲜度**
+    /// （停牌/退市壳一律拒）。本测试锁死「新鲜度不通过 → BASE-02 不通过」。
+    #[test]
+    fn baseline_rejects_stale_symbol() {
+        let a = AdviseArgs {
+            stop: Some(100.0),
+            dir: "long".into(),
+            ..Default::default()
+        };
+        let m = MarketCtx {
+            as_of: "2026-04-21".into(),
+            raw_close: 0.25,
+            ..Default::default()
+        };
+        let stale = (false, "标的滞后 108 个交易日".to_string());
+        let r = check_baseline(&a, &m, stale);
+        assert!(
+            !r[1].passed,
+            "停牌/退市壳必须判不通过（不许拿几个月前的价格给今天的建议）"
+        );
+
+        let fresh = (true, "标的最后交易日 2026-09-30".to_string());
+        let r2 = check_baseline(&a, &m, fresh);
+        assert!(r2[1].passed, "新鲜度通过时 BASE-02 应放行");
+    }
+
+    /// 2026-10-06 实测抓到的真 bug：旧实现只判“有没有给 --stop”，于是 11.57 的票
+    /// 填 --stop 1400 也能通过。现在必须判**方向**：做多止损在现价上方 = 参数填反 = 拒。
+    #[test]
+    fn baseline_rejects_stop_on_wrong_side() {
+        let m = MarketCtx {
+            as_of: "2026-09-30".into(),
+            raw_close: 11.57,
+            ..Default::default()
+        };
+        // 做多 + 止损在现价上方（1400）→ 必须不通过
+        let a_long_bad = AdviseArgs {
+            code: "000001.SZ".into(),
+            dir: "long".into(),
+            stop: Some(1400.0),
+            ..Default::default()
+        };
+        let r = check_baseline(&a_long_bad, &m, (true, "test".to_string()));
+        assert!(!r[0].passed, "做多却把止损放在现价上方，必须判不通过");
+        // 做多 + 止损在现价下方（10.0）→ 通过
+        let a_long_ok = AdviseArgs {
+            stop: Some(10.0),
+            ..a_long_bad
+        };
+        assert!(check_baseline(&a_long_ok, &m, (true, "test".to_string()))[0].passed);
+        // 做空 + 止损在现价下方 → 必须不通过
+        let a_short_bad = AdviseArgs {
+            code: "000001.SZ".into(),
+            dir: "short".into(),
+            stop: Some(10.0),
+            ..Default::default()
+        };
+        assert!(
+            !check_baseline(&a_short_bad, &m, (true, "test".to_string()))[0].passed,
+            "做空却把止损放在现价下方，必须判不通过"
+        );
+        // 做空 + 止损在现价上方 → 通过
+        let a_short_ok = AdviseArgs {
+            stop: Some(13.0),
+            ..a_short_bad
+        };
+        assert!(check_baseline(&a_short_ok, &m, (true, "test".to_string()))[0].passed);
+    }
+
+    /// 拿不到现价（raw_close=0）时，止损方向无法判定 → fail-closed。
+    #[test]
+    fn baseline_fails_closed_when_price_unknown() {
+        let m = MarketCtx {
+            as_of: "2026-09-30".into(),
+            raw_close: 0.0,
+            ..Default::default()
+        };
+        let a = AdviseArgs {
+            dir: "long".into(),
+            stop: Some(10.0),
+            ..Default::default()
+        };
+        assert!(
+            !check_baseline(&a, &m, (true, "test".to_string()))[0].passed,
+            "现价未知不许放行止损判定"
+        );
+    }
+    /// 市场宽度/波动率口径锁定。
+    /// 60 个正交替序列（+1%/-1% 各 30 个）：均值恰为 0，样本方差 = 60*(0.01^2)/59，
+    /// 年化 = sqrt(方差) * sqrt(244)。**手算过再写死**（2026-10-06：首版期望值手算错，
+    /// 实测 0.157523 与解析值逐位相符 —— 是测试写错，不是代码错）。
+    #[test]
+    fn vol60_annual_is_sample_stddev_annualized() {
+        let rets: Vec<f64> = (0..120)
+            .map(|i| if i % 2 == 0 { 0.01 } else { -0.01 })
+            .collect();
+        let expect = (60.0 * 0.01f64.powi(2) / 59.0).sqrt() * 244.0f64.sqrt();
+        let v = vol60_annual(&rets, rets.len());
+        assert!(
+            (v - expect).abs() < 1e-12,
+            "年化口径应为 sqrt(sum((x-mu)^2)/(n-1)) * sqrt(244)：expect={expect} got={v}"
+        );
+        assert!(
+            vol60_annual(&rets, 30).is_nan(),
+            "不足 60 个样本必须返回 NaN（不许用短窗口冒充）"
+        );
+    }
+
+    #[test]
+    fn pct_rank_is_monotone_and_bounded() {
+        let s = vec![1.0, 2.0, 3.0, 4.0, 5.0];
+        assert!((pct_rank(&s, 0.5) - 0.0).abs() < 1e-9);
+        assert!((pct_rank(&s, 5.0) - 1.0).abs() < 1e-9);
+        assert!((pct_rank(&s, 3.0) - 0.6).abs() < 1e-9);
+    }
+
+    #[test]
+    fn search_ranks_title_match_above_body_match() {
+        let mk = |title: &str, body: &str| Card {
+            title: title.into(),
+            body: body.into(),
+            level: "inform".into(),
+            id: title.into(),
+            ..Default::default()
+        };
+        let cards = vec![
+            mk("仓位管理", "无关内容"),
+            mk(
+                "无关标题",
+                "这里谈到仓位管理的一点点内容，而且这句话本身相当长所以 BM25 会惩罚它",
+            ),
+        ];
+        let h = search(&cards, "仓位管理", 5, None, None);
+        assert!(!h.is_empty());
+        assert_eq!(h[0].title, "仓位管理", "标题命中应排第一");
+    }
+
+    #[test]
+    fn snippet_centers_on_hit_with_ellipsis() {
+        let body = "前面填充内容很长很长很长很长很长很长很长很长很长很长很长很长仓位管理后面的内容";
+        let s = make_snippet(body, &snip_tokens("仓位管理"), 5);
+        assert!(s.contains("仓位"), "{s}");
+        assert!(
+            s.starts_with('…') && s.ends_with('…'),
+            "两侧应有省略号：{s}"
+        );
+    }
+
+    #[test]
+    fn trunc_respects_display_width() {
+        let t = trunc("仓位管理上限规则", 7);
+        assert_eq!(disp_width(&t), 7, "{t}");
+    }
+
+    // ------------------------------------------------ 建议台账（task-1：落盘 + 复查）
+
+    #[test]
+    fn log_stem_is_deterministic_and_sanitized() {
+        assert_eq!(
+            log_stem("2026-10-06", "000001.SZ", 1),
+            "2026-10-06-000001.SZ-1"
+        );
+        assert_eq!(
+            log_stem("2026-10-06", "000001.SZ", 12),
+            "2026-10-06-000001.SZ-12"
+        );
+        // 外部输入不许决定路径（台账文件名是程序生成物）
+        assert_eq!(safe_token("a/b\\c:d*e"), "a_b_c_d_e");
+        assert_eq!(safe_token("000001.SZ"), "000001.SZ");
+        assert_eq!(seq_of_stem("2026-10-06-000001.SZ-13"), 13);
+        assert_eq!(seq_of_stem("没有序号"), 0);
+    }
+
+    #[test]
+    fn next_seq_only_counts_same_prefix_json() {
+        let names: Vec<String> = [
+            "2026-10-06-000001.SZ-1.json",
+            "2026-10-06-000001.SZ-2.json",
+            "2026-10-06-000001.SZ-2.md",       // 侧车不算
+            "2026-10-06-000001.SZ-9.json.tmp", // 中断残件不算
+            "2026-10-06-600519.SH-7.json",     // 别的代码不算
+            "2026-10-05-000001.SZ-8.json",     // 别的日期不算
+            "2026-10-06-000001.SZ-abc.json",   // 非数字不算
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(next_seq(&names, "2026-10-06-000001.SZ-"), 3);
+        assert_eq!(next_seq(&[], "2026-10-06-000001.SZ-"), 1);
+    }
+
+    #[test]
+    fn decision_matches_does_not_leak_seq_prefix() {
+        assert!(decision_matches(
+            "2026-10-06-000001.SZ-1",
+            "2026-10-06-000001.SZ-1"
+        ));
+        assert!(decision_matches(
+            "2026-10-06-000001.SZ-1-我做了",
+            "2026-10-06-000001.SZ-1"
+        ));
+        assert!(
+            !decision_matches("2026-10-06-000001.SZ-11", "2026-10-06-000001.SZ-1"),
+            "seq=11 的决定文件不许被 seq=1 吞掉"
+        );
+        assert!(!decision_matches(
+            "2026-10-06-000001.SZ-2",
+            "2026-10-06-000001.SZ-1"
+        ));
+        assert!(!decision_matches("随便一个文件", ""), "空主干不许匹配一切");
+    }
+
+    #[test]
+    fn local_date_uses_plus8_offset() {
+        assert_eq!(fmt_date(0), "1970-01-01");
+        assert_eq!(fmt_date(DAY_SECS), "1970-01-02");
+        assert_eq!(
+            fmt_date(-60),
+            "1970-01-01",
+            "-60s 在本地区间仍是 1 号 07:59"
+        );
+        assert_eq!(fmt_date(-28_801), "1969-12-31");
+        assert_eq!(fmt_stamp(0), "1970-01-01T08:00:00+08:00");
+    }
+
+    #[test]
+    fn civil_days_roundtrip_and_leap_day() {
+        // epoch 常量由 Python 独立算出（不与被测代码同源）：
+        //   2026-09-30T00:00:00+08:00 = 1790697600
+        //   2024-02-29T00:00:00+08:00 = 1709136000
+        assert_eq!(fmt_date(1_790_697_600), "2026-09-30");
+        assert_eq!(fmt_date(1_709_136_000), "2024-02-29", "闰日必须算对");
+        assert_eq!(fmt_date(1_709_136_000 - DAY_SECS), "2024-02-28");
+        for s in [0i64, 1_000_000_000, 1_709_136_000, 1_790_697_600] {
+            let (y, m, d) = parse_ymd(&fmt_date(s)).unwrap();
+            assert_eq!(
+                days_from_civil(y, m, d),
+                (s + CN_OFFSET_SECS).div_euclid(DAY_SECS),
+                "civil 转换必须是双射：{s}"
+            );
+        }
+        assert!(parse_ymd("2026-9-30").is_none());
+        assert!(parse_ymd("2026-13-01").is_none());
+        assert!(
+            parse_ymd("中中中中中中中中中中").is_none(),
+            "多字节不许 panic"
+        );
+    }
+
+    #[test]
+    fn date_minus_days_crosses_month_and_year() {
+        assert_eq!(date_minus_days("2026-10-06", 7), "2026-09-29");
+        assert_eq!(date_minus_days("2026-01-01", 1), "2025-12-31");
+        assert_eq!(date_minus_days("2024-03-01", 1), "2024-02-29");
+        assert_eq!(
+            date_minus_days("不是日期", 3),
+            "不是日期",
+            "解析失败不许静默变空"
+        );
+    }
+
+    /// 到期判定**只**用基准日 + 交易日历：同一份输入必须永远同一结果（不含"今天"）。
+    #[test]
+    fn horizon_schedule_uses_base_date_and_calendar_only() {
+        let cal: Vec<String> = [
+            "2026-09-25",
+            "2026-09-28",
+            "2026-09-29",
+            "2026-09-30",
+            "2026-10-08",
+            "2026-10-09",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let s = horizon_schedule(&cal, "2026-09-25");
+        assert_eq!(
+            s[0],
+            (1, true, Some("2026-09-28".to_string())),
+            "D+1 是下一个交易日（跳过周末）"
+        );
+        assert_eq!(s[1], (5, true, Some("2026-10-09".to_string())));
+        assert_eq!(
+            s[2],
+            (20, false, None),
+            "基准日后只有 5 个交易日 → D+20 未到期"
+        );
+        assert_eq!(horizon_schedule(&cal, "2026-09-25"), s, "两次结果必须一致");
+        let s2 = horizon_schedule(&cal, "2026-10-09");
+        assert!(
+            s2.iter().all(|(_, m, _)| !m),
+            "基准日=最新交易日 → 全未到期"
+        );
+    }
+
+    #[test]
+    fn forward_ret_uses_adj_close_and_fails_closed() {
+        let mut px = HashMap::new();
+        px.insert("2026-09-30".to_string(), 100.0);
+        px.insert("2026-10-09".to_string(), 110.0);
+        let r = forward_ret(&px, "2026-09-30", Some("2026-10-09")).unwrap();
+        assert!((r - 0.10).abs() < 1e-12, "110/100-1 = 10%：{r}");
+        assert!(
+            forward_ret(&px, "2026-09-30", Some("2026-10-12")).is_none(),
+            "缺 D+N 价格必须 None（停牌不插值）"
+        );
+        assert!(
+            forward_ret(&px, "2026-09-29", Some("2026-10-09")).is_none(),
+            "缺基准日价格 → None"
+        );
+    }
+
+    #[test]
+    fn direction_hit_only_for_directional() {
+        assert_eq!(direction_hit("long", 0.01), Some(true));
+        assert_eq!(direction_hit("long", -0.01), Some(false));
+        assert_eq!(direction_hit("short", -0.01), Some(true));
+        assert_eq!(direction_hit("short", 0.01), Some(false));
+        assert_eq!(
+            direction_hit("watch", 0.5),
+            None,
+            "watch 无方向，不许计入命中率"
+        );
+    }
+
+    #[test]
+    fn summarize_counts_only_directional_and_uses_upper_median() {
+        // 两对一错：long 涨=对 / short 涨=错 / long 跌=错 / long 涨=对 → 命中 2/4
+        // （**故意混入方向反例**：若把 hit 写成"收益>0"，short 那条会被误判成命中，本断言即炸）
+        let vals = vec![
+            ("long".to_string(), 0.10),
+            ("short".to_string(), 0.20),
+            ("long".to_string(), -0.30),
+            ("long".to_string(), 0.05),
+        ];
+        let s = summarize(5, &vals, 2, 1);
+        assert_eq!(s.n, 4);
+        assert_eq!(s.n_watch, 2);
+        assert_eq!(s.n_nodata, 1);
+        assert!((s.hit - 0.5).abs() < 1e-12, "命中率应为 2/4：{}", s.hit);
+        assert!((s.mean - 0.0125).abs() < 1e-12, "均值 {}", s.mean);
+        assert!(
+            (s.median - 0.10).abs() < 1e-12,
+            "上中位数（排序后 v[n/2]=v[2]，与 event_study 同口径）：{}",
+            s.median
+        );
+        assert!((s.worst + 0.30).abs() < 1e-12);
+        assert!((s.best - 0.20).abs() < 1e-12);
+        // 空样本：全 NaN（不许把"没数据"报成 0% 命中率）
+        let e = summarize(1, &[], 0, 0);
+        assert_eq!(e.n, 0);
+        assert!(e.hit.is_nan() && e.mean.is_nan() && e.median.is_nan());
+    }
+
+    #[test]
+    fn atomic_write_replaces_content_and_leaves_no_tmp() {
+        let dir = std::env::temp_dir().join(format!("kb_atomic_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let p = dir.join("a.json");
+        atomic_write(&p, "one").unwrap();
+        atomic_write(&p, "two").unwrap(); // 覆盖写
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "two");
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "不许留 .tmp：{leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_fails_closed_when_parent_is_a_file() {
+        let dir = std::env::temp_dir().join(format!("kb_atomic_bad_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("not_a_dir");
+        std::fs::write(&blocker, "x").unwrap();
+        let err = atomic_write(&blocker.join("a.json"), "boom").unwrap_err();
+        assert!(!err.is_empty(), "父路径是文件时必须返回 Err（不许 panic）");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn advise_log_seq_increments_and_never_overwrites() {
+        let dir = std::env::temp_dir().join(format!("kb_ledger_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let log_dir = dir.join("建议");
+        let r1 = reserve_advise_log(&log_dir, "2026-10-06", "000001.SZ").unwrap();
+        assert_eq!(r1.stem, "2026-10-06-000001.SZ-1");
+        commit_advise_log(&r1, "{\"a\":1}", "# 1").unwrap();
+        let r2 = reserve_advise_log(&log_dir, "2026-10-06", "000001.SZ").unwrap();
+        assert_eq!(r2.stem, "2026-10-06-000001.SZ-2", "同日同代码必须递增序号");
+        commit_advise_log(&r2, "{\"a\":2}", "# 2").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&r1.json_path).unwrap(),
+            "{\"a\":1}",
+            "已有台账绝不许被覆盖"
+        );
+        assert_eq!(std::fs::read_to_string(&r2.json_path).unwrap(), "{\"a\":2}");
+        assert!(
+            r1.md_path.exists() && r2.md_path.exists(),
+            "人读版必须与机器版同名落盘"
+        );
+        // 同目录下别的代码互不干扰序号
+        let r3 = reserve_advise_log(&log_dir, "2026-10-06", "600519.SH").unwrap();
+        assert_eq!(r3.stem, "2026-10-06-600519.SH-1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_ledger_reads_fields_and_reports_residue() {
+        let dir = std::env::temp_dir().join(format!("kb_parse_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let log_dir = dir.join("建议");
+        let dec_dir = dir.join("决定");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        std::fs::create_dir_all(&dec_dir).unwrap();
+        let body = r#"{"schema":1,"ok":true,"command":"kb advise","data":{"as_of":"2026-09-30","verdict":"insufficient","parsed":{"code":"000001.SZ","dir":"long","stop":10.0},"ledger":{"logged":true,"stem":"2026-10-06-000001.SZ-1","advice_date":"2026-10-06","advised_at":"2026-10-06T11:40:00+08:00","as_of":"2026-09-30","ts_code":"000001.SZ","dir":"long","verdict":"insufficient","stop":10.0,"baserate_enabled":false,"log_path":"x.json","md_path":"x.md"}}}"#;
+        std::fs::write(log_dir.join("2026-10-06-000001.SZ-1.json"), body).unwrap();
+        std::fs::write(log_dir.join("2026-10-06-000001.SZ-1.md"), "# 人读版").unwrap();
+        std::fs::write(log_dir.join("2026-10-06-000001.SZ-2.json.tmp"), "{坏").unwrap();
+        std::fs::write(
+            dec_dir.join("2026-10-06-000001.SZ-1-决定.md"),
+            "# 备注\n我做了\n",
+        )
+        .unwrap();
+        let (entries, warns) = read_ledger(&log_dir, &dec_dir);
+        assert_eq!(entries.len(), 1, "只认 .json（.md 侧车与 .tmp 残件不算）");
+        let e = &entries[0];
+        assert_eq!(e.stem, "2026-10-06-000001.SZ-1");
+        assert_eq!(e.seq, 1);
+        assert_eq!(e.advice_date, "2026-10-06");
+        assert_eq!(e.as_of, "2026-09-30");
+        assert_eq!(e.code, "000001.SZ");
+        assert_eq!(e.dir, "long");
+        assert_eq!(e.stop, Some(10.0));
+        assert_eq!(
+            e.decision.as_deref(),
+            Some("我做了"),
+            "决定回填取首个非空非注释行"
+        );
+        assert_eq!(warns.len(), 1, "残件必须进告警（不许静默）：{warns:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 台账 .md 必须是**可解析的卡**，且带 kb_index: false ——
+    /// 排除必须走「显式字段 + 有数」，**不许靠"读不出来"静默丢**：
+    /// 2026-10-06 门禁第 16 域 K5 实测抓到过「磁盘 22 张、CLI 只认 20 张」的丢卡。
+    #[test]
+    fn advise_md_is_parseable_card_with_kb_index_false() {
+        let ledger = json!({
+            "stem": "2026-10-06-000001.SZ-1",
+            "advised_at": "2026-10-06T11:44:29+08:00",
+            "advice_date": "2026-10-06",
+            "as_of": "2026-09-30",
+            "ts_code": "000001.SZ",
+            "dir": "long",
+            "verdict": "insufficient",
+            "stop": 10.0,
+            "baserate_enabled": false,
+            "log_path": "E:/投资知识库/90-日志/建议/2026-10-06-000001.SZ-1.json",
+        });
+        let md = advise_md(&ledger, "  【结论】证据不足\n");
+        assert!(
+            md.starts_with("---\n"),
+            "首行必须是 frontmatter 分隔线：{}",
+            md.chars().take(20).collect::<String>()
+        );
+        assert!(md.contains("kb_index: false"), "必须带 kb_index: false");
+        let tmp = std::env::temp_dir().join(format!("kb_advmd_{}.md", std::process::id()));
+        std::fs::write(&tmp, &md).unwrap();
+        let c = parse_card(&tmp, "90-日志/建议/")
+            .expect("台账 .md 必须能被 parse_card 解析（解析失败 = 丢卡）");
+        assert_eq!(c.id, "ADV-2026-10-06-000001.SZ-1");
+        assert_eq!(c.level, "inform");
+        assert!(c.kb_excluded, "kb_index:false 必须被读成「排除出检索面」");
+        assert_eq!(c.source_kind, "self", "§7(a) 来源强制：缺 source 会被判红");
+        assert!(c.source_ref.ends_with(".json"));
+        assert_eq!(
+            c.tags,
+            vec![
+                "建议台账".to_string(),
+                "000001.SZ".to_string(),
+                "long".to_string()
+            ]
+        );
+        assert!(c.volatile, "时效性内容要标 volatile");
+        assert!(c.body.contains("【结论】证据不足"), "正文必须保留人读渲染");
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    /// 三个数（纳入检索 / 显式排除 / 解析失败）必须都数得出来，
+    /// 且 kb_index:false 的台账**不进检索面**（即便关键词命中）。
+    #[test]
+    fn scan_counts_and_search_excludes_kb_index_false() {
+        let root = std::env::temp_dir().join(format!("kb_scan_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("50-标的")).unwrap();
+        std::fs::create_dir_all(root.join("90-日志/建议")).unwrap();
+        std::fs::write(
+            root.join("50-标的/T-1.md"),
+            "---\nid: T-1\ntitle: 仓位管理\nlevel: inform\n---\n仓位管理正文",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("90-日志/建议/2026-10-06-000001.SZ-1.md"),
+            "---\nid: ADV-1\ntitle: 建议台账\nlevel: inform\nkb_index: false\ntags: [建议台账]\n---\n仓位管理 建议正文",
+        )
+        .unwrap();
+        std::fs::write(root.join("50-标的/坏卡.md"), "没有 frontmatter").unwrap();
+        let scan = scan_cards(&root);
+        assert_eq!(scan.cards.len(), 2, "可解析 2 张");
+        assert_eq!(scan.n_indexed(), 1, "纳入检索 1 张");
+        assert_eq!(scan.n_excluded(), 1, "显式排除 1 张");
+        assert_eq!(scan.n_failed, 1, "解析失败 1 张（必须可见，门禁断言 = 0）");
+        assert_eq!(
+            scan.warnings.len(),
+            1,
+            "失败必须带原文：{:?}",
+            scan.warnings
+        );
+        let hits = search(&scan.cards, "仓位管理", 10, None, None);
+        assert_eq!(
+            hits.len(),
+            1,
+            "kb_index:false 不许进检索面：{:?}",
+            hits.iter().map(|h| h.id.clone()).collect::<Vec<_>>()
+        );
+        assert_eq!(hits[0].id, "T-1");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn norm_asof_accepts_two_spellings_and_rejects_garbage() {
+        assert_eq!(norm_asof("20260728").unwrap(), "2026-07-28");
+        assert_eq!(norm_asof("2026-07-28").unwrap(), "2026-07-28");
+        assert_eq!(norm_asof(" 20260728 ").unwrap(), "2026-07-28");
+        assert!(norm_asof("2026-13-01").is_err(), "13 月不许过");
+        assert!(norm_asof("2026071").is_err());
+        assert!(norm_asof("2026/07/28").is_err());
+        assert!(norm_asof("不是日期").is_err());
+    }
+
+    /// --asof 的硬语义：**必须恰好落在该标的的 bar 日**，不许静默退到最近一天
+    /// （否则「以 09-26 为基准」会被悄悄算成「以 09-24 为基准」，事后无法分辨）。
+    #[test]
+    fn bars_asof_requires_exact_trading_day() {
+        let bars: Vec<Bar> = ["2026-09-24", "2026-09-28", "2026-09-29", "2026-09-30"]
+            .iter()
+            .map(|d| Bar {
+                date: d.to_string(),
+                close: 1.0,
+                vol: 1.0,
+                fac: 1.0,
+            })
+            .collect();
+        let b = bars_asof(&bars, "2026-09-29", "000001.SZ").unwrap();
+        assert_eq!(b.len(), 3, "截断到该日（含）");
+        assert_eq!(b.last().unwrap().date, "2026-09-29");
+        let e = bars_asof(&bars, "2026-09-26", "000001.SZ").unwrap_err();
+        assert!(e.starts_with("rejected:"), "{e}");
+        assert!(e.contains("不静默取最近一天"), "{e}");
+        assert!(
+            bars_asof(&bars, "2026-10-08", "000001.SZ").is_err(),
+            "晚于最后一根 bar 也不许（不许拿「未来」当基准）"
+        );
+        assert_eq!(
+            bars_asof(&bars, "2026-09-24", "000001.SZ").unwrap().len(),
+            1,
+            "第一根 bar 也可以当基准"
+        );
+    }
+
+    #[test]
+    fn filter_days_uses_ledger_newest_date_not_clock() {
+        let mk = |d: &str| LedgerEntry {
+            advice_date: d.to_string(),
+            ..Default::default()
+        };
+        let mut v = vec![mk("2026-10-06"), mk("2026-09-30"), mk("2026-09-01")];
+        filter_days(&mut v, Some(7));
+        assert_eq!(
+            v.len(),
+            2,
+            "参照点 = 台账内最新建议日 2026-10-06 − 7 天 = 2026-09-29：{:?}",
+            v.iter().map(|e| e.advice_date.clone()).collect::<Vec<_>>()
+        );
+        let mut v2 = vec![mk("2026-10-06"), mk("2026-09-01")];
+        filter_days(&mut v2, None);
+        assert_eq!(v2.len(), 2, "不给 --days 不过滤");
+    }
+}

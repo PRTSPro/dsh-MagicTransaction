@@ -97,6 +97,14 @@ GATES = [
 ("契约兼容性", [str(ROOT / "scripts" / "v2" / "质检" / "契约兼容性.py")],
      str(ROOT / "scripts" / "v2" / "质检"),
      "冻结三样：CLI envelope/退出码 · 挂载层 CONTRACT_VERSION+LAKES · 语义契约列与标记", True),
+    # 2026-10-06 新增（知识库 V0.1，设计正本 §7(d) / §8-V2 提前落地）：知识库域 ——
+    # vault = E:\投资知识库（与 A 股数据域无关，故自成一域）。它是 §9「Agent 自判自卷」
+    # 风险的对策：判据由 vault 之外的脚本判，且**能红**（造一张缺 source.ref 的卡片即 rc=1）。
+    # 覆盖：vault 可读 / **卡片三分（纳入·显式排除·解析失败=0）** / 无来源卡片=0 / decide 签字统计 /
+    # id 唯一 / **两侧同量纲逐项对账**（kb stats 的 n_cards·n_cards_total·n_excluded·n_parse_failed）。
+    ("知识库域", [str(ROOT / "scripts" / "v2" / "质检" / "知识库质检.py")],
+     str(ROOT / "scripts" / "v2" / "质检"),
+     "vault 可读/卡片三分（解析失败=0）/无来源卡片=0/decide 签字统计/id 唯一/kb stats 四项同量纲对账", True),
 ]
 
 

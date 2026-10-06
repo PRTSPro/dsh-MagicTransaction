@@ -17,6 +17,7 @@
 | doc-sync | [skills/doc-sync/SKILL.md](skills/doc-sync/SKILL.md) | 文档同步：事实基线探针 → 过期十六类清单处置（改/补/标史/登记待修）→ 终检核验与提交 |
 | deep-review | [skills/deep-review/SKILL.md](skills/deep-review/SKILL.md) | 全项目深度审查：分批编排（**并发 ≤4**）+ **结论强制落盘** + 分档对抗式证伪 + 分级 + 预算与收敛 DoD + 修复批次纪律 |
 | backup-cli | [skills/backup-cli/SKILL.md](skills/backup-cli/SKILL.md) | 整仓快照备份与灾备：snapshot/list/prune/verify/**restore**/anchor/auto/hook 八子命令、保留策略与空间守卫、恢复与演练 |
+| investment-desk | [skills/investment-desk/SKILL.md](skills/investment-desk/SKILL.md) | 投研台：知识库（`E:\投资知识库`，`md_tools kb stats/search/advise/log/review`）＋下单前建议闭环（底线集裁决、**基率默认关闭**、DEC-4 未签字只有引用权、DEC-10 来源四分类、DEC-11 解析回显）；门禁第 16 域「知识库域」 |
 
 ## 常驻文档（`.agents/docs\`，AGENTS.md 索引按需读）
 
