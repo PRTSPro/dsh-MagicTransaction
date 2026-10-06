@@ -34,9 +34,18 @@
 //! 3. 样本不足一律 fail-closed：基率样本 N < 30 直接判 insufficient，不许用 8 个样本的平均数
 //!    冒充历史规律（设计方案 §9 伪精确风险）。
 //!
-//! 检索为什么自建（DEC-3）：本机 ~/.duckdb/extensions/v1.5.5/windows_amd64 没有 fts 扩展
-//! （实测只有 ducklake/parquet/sqlite/sqlite_scanner），离线装不了；卡片量级千百张，
-//! 自建中文 bigram + BM25 足够且零依赖。k1=1.2 / b=0.75（标准缺省）。
+//! 检索为什么自建（DEC-3）—— **2026-10-06 实测改正过理由，勿退回旧文案**：
+//! 旧文案写「本机没有 fts 扩展、离线装不了」——**该理由已不成立**：实测
+//! \`INSTALL fts; LOAD fts;\` **都成功**（fetch 通道可用；duckdb 1.5.5）。
+//! 真正理由是「**装得上，但对中文不可用**」—— 三步实测（列表缩进会踩 rustdoc 的 doc_lazy_continuation，故写成散文）：
+//! 第一步：fts 用缺省参数建索引后，查「择时」「市场情绪」「止损」**全部返回空**—— CJK 被当成分隔符吃掉了。
+//! 第二步：改成 ignore=chr(39)+chr(39) 之后中文能召回，但 regex 模式把**整段 CJK 连续串当一个 token**：实测查「市场情绪」能中「市场情绪指标梳理」，却**中不了**「市场环境…周报：市场情绪仍偏强」（整串 token 不同）。扩展不提供 jieba 类**词级**中文分词。
+//! 第三步：上游 duckdb-fts 的 opensearch_standard 分词器（PR #39，2026-07-16）与 Unicode 友好默认值**只在新版扩展里**，本机 duckdb 1.5.5 绑定的版本没有。
+//! ⇒ 中文自建 bigram + BM25 是**被实测逼出来的**，不是偏好。k1=1.2 / b=0.75（标准缺省）。
+//!
+//! 但**别**由此以为「词法检索对中文够用」：MIRACL 实测中文 BM25(nDCG@10) **0.180** vs 稠密 0.512
+//! —— 词形不匹配是词法检索的**已知失血点**。本项目的已知缺口正是「概念型中文提问」
+//! （金题集 #27 故意不提「止损」二字就是这个反例），该缺口的处置见 开发计划 v2 §6。
 
 use duckdb::Connection;
 use serde_json::{Value, json};
@@ -3175,20 +3184,356 @@ pub fn cmd_kb(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     match sub {
         "stats" => cmd_stats(&rest),
         "search" => cmd_search(&rest),
+        "find" => cmd_find(&rest),
         "advise" => cmd_advise(&rest),
         "log" => cmd_log(&rest),
         "review" => cmd_review(&rest),
         "" => {
             out(
-                "usage: md_tools kb <stats|search|advise|log|review> [...]\n  stats                                    库体检（卡片数/分级/来源完整性 + 建议台账进度）\n  search TEXT [--level L] [--tag T] [--limit N]  检索\n  advise --code C --dir long|short|watch [--stop P] [--reason R]   建议（自动落盘 90-日志/建议/）\n  log [--days N]                           建议台账清单（只读文件，不连库）\n  review [--days N]                        到期复查：D+1/D+5/D+20 前瞻收益（只读 biz，按卡内基准日算）",
+                "usage: md_tools kb <stats|search|find|advise|log|review> [...]\n  stats                                    库体检（卡片数/分级/来源完整性 + 建议台账进度）\n  search TEXT [--level L] [--tag T] [--limit N]  检索（BM25 候选）\n  find PATTERN [--glob] [--context N] [--limit N]  grep 优先：路径+行号+行窗（证据位置）\n  advise --code C --dir long|short|watch [--stop P] [--reason R]   建议（自动落盘 90-日志/建议/）\n  log [--days N]                           建议台账清单（只读文件，不连库）\n  review [--days N]                        到期复查：D+1/D+5/D+20 前瞻收益（只读 biz，按卡内基准日算）",
             );
             Ok(())
         }
         other => Err(format!(
-            "bad_args: kb 未知子命令 '{other}'（stats|search|advise|log|review）"
+            "bad_args: kb 未知子命令 '{other}'（stats|search|find|advise|log|review）"
         )
         .into()),
     }
+}
+
+// ---------------------------------------------------------------- kb find（grep 优先）
+
+// `kb find` = **grep 优先**的检索通道（2026-10-06 新增）。
+//
+// 为什么加它（外部证据，不是我的偏好）：《Reading More, Finding Less》预注册研究实测
+// —— 用**人工/模型写的摘要索引**去路由，金标文档定位率只有 **52.0%**；而 search-then-read（grep）
+// 是 **80.4%**，端到端准确率 47.1% vs **72.5%**，错误率 52.9% vs **27.5%**。
+// 原文机理：**44% 的问题与自己的金标摘要没有任何共同词** ⇒ 索引会把人指到错误文件。
+// LocalNest 的工程结论同向：find files first, search within them second, read exact lines last。
+//
+// 所以本命令的口径是「**给出证据位置，让人/Agent 自己读原文**」，而不是「替你摘要」：
+//   - 输出 **绝对路径 + 行号 + 上下文行窗**（grep -C 同形），不输出任何二次加工的文字；
+//   - 默认**字面匹配**（中文大小写不敏感），`--glob` 把 `*` 当通配 —— **不引 regex 依赖**；
+//   - frontmatter 里的行也算命中（标题/标签是**合法证据**），但会标 `<frontmatter>`；
+//   - 行号一律是**文件绝对行号**（直接喂给 read 的 offset 就能用）。
+//
+// 与 kb search 的分工：search 按 BM25 排序给**候选卡**（recall@3 用它）；
+// find 给**精确位置**（recall@1 用它）。两者都要过 30 题金题集
+// （工作区\投资知识库_20261006\检索金题集_20261006.md）。
+
+struct FindArgs {
+    pattern: String,
+    level: Option<String>,
+    tag: Option<String>,
+    context: usize,
+    limit: usize,
+    glob: bool,
+    case_sensitive: bool,
+    // --fm：连 frontmatter（标题/来源/标签）一起算命中。缺省**不算** ——
+    // 元数据匹配是 kb search（BM25）的职责；find 的价值在**正文证据位置**。
+    // 否则一张卡的 title/ref/tags 会刷出几十处命中，把真证据淹掉
+    // （2026-10-06 实测：「北上资金」57 处里大半是元数据）。
+    include_frontmatter: bool,
+}
+
+fn find_usage() -> &'static str {
+    "usage: md_tools kb find PATTERN [--glob] [--fm] [--case] [--level L] [--tag T] [--context N] [--limit N] [--vault DIR]\n  \
+     PATTERN     字面包含匹配（缺省）；--glob 时 * 为通配\n  \
+     --context N 命中行上下各显示 N 行（缺省 2；0 = 只显示命中行）\n  \
+     --limit N   最多显示 N 处命中（缺省 20；0 = 不限）\n  \
+     --case      大小写敏感（缺省不敏感）\n  \
+     --fm        连 frontmatter（标题/来源/标签）也算命中（缺省只搜正文）\n  \
+     输出：相对路径 + 文件绝对行号 + 上下文行窗（> 命中，: 上下文）"
+}
+
+fn parse_find_args(args: &[String]) -> Result<FindArgs, Box<dyn std::error::Error>> {
+    let mut a = FindArgs {
+        pattern: String::new(),
+        level: None,
+        tag: None,
+        context: 2,
+        limit: 20,
+        glob: false,
+        case_sensitive: false,
+        include_frontmatter: false,
+    };
+    let mut i = 0usize;
+    while i < args.len() {
+        let s = args[i].as_str();
+        match s {
+            "--help" | "-h" => {
+                out(find_usage());
+                std::process::exit(0);
+            }
+            "--glob" => a.glob = true,
+            "--case" => a.case_sensitive = true,
+            "--fm" => a.include_frontmatter = true,
+            "--level" => {
+                i += 1;
+                a.level = Some(args.get(i).ok_or("bad_args: --level 缺值")?.clone());
+            }
+            "--tag" => {
+                i += 1;
+                a.tag = Some(args.get(i).ok_or("bad_args: --tag 缺值")?.clone());
+            }
+            "--context" => {
+                i += 1;
+                a.context = take_val(args, i, "--context")?.parse()?;
+            }
+            "--limit" => {
+                i += 1;
+                a.limit = take_val(args, i, "--limit")?.parse()?;
+            }
+            _ if s.starts_with("--") => {
+                return Err(format!("bad_args: kb find 未知参数 '{s}'\n{}", find_usage()).into());
+            }
+            _ => {
+                if !a.pattern.is_empty() {
+                    return Err(
+                        format!("bad_args: kb find 只接受一个 PATTERN（多了 '{s}'）").into(),
+                    );
+                }
+                a.pattern = s.to_string();
+            }
+        }
+        i += 1;
+    }
+    if a.pattern.trim().is_empty() {
+        return Err("bad_args: kb find 需要一个 PATTERN（如 kb find 波动率）".into());
+    }
+    Ok(a)
+}
+
+fn find_lower(s: &str, case_sensitive: bool) -> String {
+    if case_sensitive {
+        s.to_string()
+    } else {
+        s.to_lowercase()
+    }
+}
+
+/// 字面匹配；glob 模式下 `*` 为通配（其余字符一律字面）。
+/// **不用 regex**：本仓 md_tools 未声明 regex 依赖（Cargo.lock 里那个是 duckdb 的传递依赖），
+/// 加依赖会踩冷编风险；且中文检索里 `*` 已够用，正则的贪婪/回溯对使用者只是额外心智负担。
+/// 一条查询可含**多个空格分隔的词**，语义是 **AND（都在同一行出现）**。
+/// 为什么改（2026-10-06 判据实测踩到）：原实现把整串当字面匹配，
+/// 于是「陆股通 资金流」里的空格成了必须字面出现的字符 ⇒ **30 题里 19 题的 find 检索返回空**。
+/// grep 的常规语义就是多词 AND；单串匹配对中文多词查询等于废掉。
+fn find_matches(line: &str, pat: &str, glob: bool, case_sensitive: bool) -> bool {
+    let l = find_lower(line, case_sensitive);
+    // 注意：glob 模式下空格同样按 AND 拆（否则没法表达多词）
+    for term in pat.split_whitespace() {
+        if !term_matches(&l, term, glob, case_sensitive) {
+            return false;
+        }
+    }
+    true
+}
+
+/// 单个词的字面/通配匹配（限定在小写化后的行上比较）。
+fn term_matches(lower_line: &str, pat: &str, glob: bool, case_sensitive: bool) -> bool {
+    let l = lower_line;
+    if !glob {
+        return l.contains(&find_lower(pat, case_sensitive));
+    }
+    let parts: Vec<String> = pat
+        .split('*')
+        .map(|p| find_lower(p, case_sensitive))
+        .collect();
+    let mut rest = l;
+    for (i, p) in parts.iter().enumerate() {
+        if p.is_empty() {
+            continue;
+        }
+        if i == 0 {
+            if !rest.starts_with(p.as_str()) {
+                return false;
+            }
+            rest = &rest[p.len()..];
+        } else if i == parts.len() - 1 && !pat.ends_with('*') {
+            return rest.ends_with(p.as_str());
+        } else if let Some(pos) = rest.find(p.as_str()) {
+            rest = &rest[pos + p.len()..];
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// frontmatter 结束行（1-based，含结束的 `---`）；无 frontmatter 返回 0。
+fn frontmatter_end(lines: &[&str]) -> usize {
+    if lines.first().map(|l| l.trim()) != Some("---") {
+        return 0;
+    }
+    for (i, l) in lines.iter().enumerate().skip(1) {
+        if l.trim() == "---" {
+            return i + 1;
+        }
+    }
+    0
+}
+
+struct FindFile {
+    rel: String,
+    path: PathBuf,
+    hits: Vec<usize>,
+}
+
+fn cmd_find(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let a = parse_find_args(args)?;
+    // --vault 由 resolve_vault 从原始参数里取（它不消费参数，故别在解析器里吃掉）
+    let root = PathBuf::from(resolve_vault(args));
+    if !root.is_dir() {
+        return Err(format!("rejected: vault 不存在或不是目录：{}", root.display()).into());
+    }
+    let mut files: Vec<PathBuf> = Vec::new();
+    walk(&root, &mut files);
+    files.sort();
+
+    let mut groups: Vec<FindFile> = Vec::new();
+    let mut total = 0usize;
+    for p in &files {
+        let raw = match std::fs::read_to_string(p) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("WARN: 读失败 {}：{e}", p.display());
+                continue;
+            }
+        };
+        let raw = raw.replace("\r\n", "\n");
+        let lines: Vec<&str> = raw.split('\n').collect();
+        // 过滤：从 frontmatter 里**宽松**读 level/tags/kb_index —— 读不出就不排除。
+        // 为什么不用 parse_card：kb find 是 grep 等价物，**不该因为 frontmatter 坏就搜不了这个文件**
+        // （那是「读不出来 = 看不见」；与 stats 的三分计数刻意不同：那边要抓丢卡，这边要保可用性。）
+        let fm_end = frontmatter_end(&lines);
+        if fm_end > 0 {
+            let fm = lines[1..fm_end - 1].join("\n");
+            if fm.contains("kb_index: false") || fm.contains("kb_index:false") {
+                continue;
+            }
+            if let Some(lv) = &a.level {
+                let ok = fm.lines().any(|l| {
+                    let t = l.trim();
+                    t.starts_with("level:")
+                        && strip_quotes(t.trim_start_matches("level:").trim()) == *lv
+                });
+                if !ok {
+                    continue;
+                }
+            }
+            if let Some(tg) = &a.tag {
+                let ok = fm.lines().any(|l| {
+                    let t = l.trim();
+                    t.starts_with("tags:")
+                        && parse_tags(t.trim_start_matches("tags:"))
+                            .iter()
+                            .any(|x| x == tg)
+                });
+                if !ok {
+                    continue;
+                }
+            }
+        } else if a.level.is_some() || a.tag.is_some() {
+            // 无 frontmatter 的 .md 在带 level/tag 过滤时无法判定 ⇒ 跳过（不算命中，也不算错误）
+            continue;
+        }
+        let fm_cut = if a.include_frontmatter { 0 } else { fm_end };
+        let mut hits: Vec<usize> = Vec::new();
+        for (i, l) in lines.iter().enumerate() {
+            let ln = i + 1;
+            if ln <= fm_cut {
+                continue;
+            }
+            if find_matches(l, &a.pattern, a.glob, a.case_sensitive) {
+                hits.push(ln);
+            }
+        }
+        if hits.is_empty() {
+            continue;
+        }
+        total += hits.len();
+        let rel = p
+            .strip_prefix(&root)
+            .unwrap_or(p)
+            .to_string_lossy()
+            .replace('\\', "/");
+        groups.push(FindFile {
+            rel,
+            path: p.clone(),
+            hits,
+        });
+    }
+
+    let shown: Vec<&FindFile> = groups
+        .iter()
+        .take(if a.limit == 0 { usize::MAX } else { a.limit })
+        .collect();
+    out(&format!(
+        "kb find｜匹配「{}」｜命中 {} 处 / {} 个文件｜vault {}",
+        a.pattern,
+        total,
+        groups.len(),
+        root.display()
+    ));
+    out(&format!(
+        "（字面匹配{}；范围 {}；上下文 {} 行；行号为文件绝对行号，可直接喂 read 的 offset）",
+        if a.glob { " + * 通配" } else { "" },
+        if a.include_frontmatter {
+            "正文+frontmatter"
+        } else {
+            "仅正文"
+        },
+        a.context
+    ));
+    if groups.is_empty() {
+        out("未命中任何行。建议：换更短的关键词 / 去掉 --glob / 确认 vault 路径。");
+        std::process::exit(1);
+    }
+    for g in &shown {
+        out("");
+        out(&format!("── {}  （命中 {} 处）", g.rel, g.hits.len()));
+        out(&format!(
+            "   {}",
+            g.path.to_string_lossy().replace('\\', "/")
+        ));
+        let raw = std::fs::read_to_string(&g.path).unwrap_or_default();
+        let raw = raw.replace("\r\n", "\n");
+        let lines: Vec<&str> = raw.split('\n').collect();
+        let fm_end = frontmatter_end(&lines);
+        let mut printed: Vec<usize> = Vec::new();
+        let mut prev_hi = 0usize;
+        for &h in &g.hits {
+            let lo = h.saturating_sub(a.context).max(1);
+            let hi = (h + a.context).min(lines.len());
+            if lo > prev_hi + 1 && prev_hi > 0 {
+                out("   ⋯");
+            }
+            for ln in lo..=hi {
+                if printed.contains(&ln) {
+                    continue;
+                }
+                printed.push(ln);
+                let mark = if ln == h { ">" } else { ":" };
+                let tag = if fm_end > 0 && ln <= fm_end {
+                    " <frontmatter>"
+                } else {
+                    ""
+                };
+                let txt = lines[ln - 1].trim_end();
+                out(&format!("   {mark} {ln:>6} │ {txt}{tag}"));
+            }
+            prev_hi = hi;
+        }
+    }
+    if shown.len() < groups.len() {
+        out(&format!(
+            "\n（还有 {} 个文件未显示 —— --limit {}；用 --limit 0 看全部）",
+            groups.len() - shown.len(),
+            a.limit
+        ));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- 测试
