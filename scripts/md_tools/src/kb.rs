@@ -3234,10 +3234,12 @@ struct FindArgs {
     // 否则一张卡的 title/ref/tags 会刷出几十处命中，把真证据淹掉
     // （2026-10-06 实测：「北上资金」57 处里大半是元数据）。
     include_frontmatter: bool,
+    // --path-only：只认路径（标题/日期/机构）命中，不搜正文。
+    path_only: bool,
 }
 
 fn find_usage() -> &'static str {
-    "usage: md_tools kb find PATTERN [--glob] [--fm] [--case] [--level L] [--tag T] [--context N] [--limit N] [--vault DIR]\n  \
+    "usage: md_tools kb find PATTERN [--glob] [--fm] [--path-only] [--case] [--level L] [--tag T] [--context N] [--limit N] [--vault DIR]\n  \
      PATTERN     字面包含匹配（缺省）；--glob 时 * 为通配\n  \
      --context N 命中行上下各显示 N 行（缺省 2；0 = 只显示命中行）\n  \
      --limit N   最多显示 N 处命中（缺省 20；0 = 不限）\n  \
@@ -3256,6 +3258,7 @@ fn parse_find_args(args: &[String]) -> Result<FindArgs, Box<dyn std::error::Erro
         glob: false,
         case_sensitive: false,
         include_frontmatter: false,
+        path_only: false,
     };
     let mut i = 0usize;
     while i < args.len() {
@@ -3268,6 +3271,7 @@ fn parse_find_args(args: &[String]) -> Result<FindArgs, Box<dyn std::error::Erro
             "--glob" => a.glob = true,
             "--case" => a.case_sensitive = true,
             "--fm" => a.include_frontmatter = true,
+            "--path-only" => a.path_only = true,
             "--level" => {
                 i += 1;
                 a.level = Some(args.get(i).ok_or("bad_args: --level 缺值")?.clone());
@@ -3438,6 +3442,20 @@ fn cmd_find(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             // 无 frontmatter 的 .md 在带 level/tag 过滤时无法判定 ⇒ 跳过（不算命中，也不算错误）
             continue;
         }
+        // 相对路径（正斜杠）—— 先用它做匹配，再用于输出。
+        // 为什么要匹配路径：**文件名即卡片标题**，而正文可能被截断。
+        // 判据实测：「EPU」只出现在标题里、正文没有 ⇒ 只搜正文时该题 find 返回空。
+        // 这是 2026-10-06 判据抓到的真缺口，不是补数据。
+        let rel = p
+            .strip_prefix(&root)
+            .unwrap_or(p)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let path_hit = find_matches(&rel, &a.pattern, a.glob, a.case_sensitive);
+        // --path-only：只要路径命中（标题/日期/机构），不搜正文
+        if a.path_only && !path_hit {
+            continue;
+        }
         let fm_cut = if a.include_frontmatter { 0 } else { fm_end };
         let mut hits: Vec<usize> = Vec::new();
         for (i, l) in lines.iter().enumerate() {
@@ -3449,15 +3467,17 @@ fn cmd_find(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 hits.push(ln);
             }
         }
+        if path_hit {
+            hits.insert(0, 1);
+            hits.dedup();
+        }
         if hits.is_empty() {
             continue;
         }
+        if a.path_only && !path_hit {
+            continue;
+        }
         total += hits.len();
-        let rel = p
-            .strip_prefix(&root)
-            .unwrap_or(p)
-            .to_string_lossy()
-            .replace('\\', "/");
         groups.push(FindFile {
             rel,
             path: p.clone(),
