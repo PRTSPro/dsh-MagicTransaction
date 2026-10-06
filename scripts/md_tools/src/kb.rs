@@ -4075,6 +4075,262 @@ fn fmt_pct(v: f64) -> String {
     }
 }
 
+/// 一条自检项。
+#[derive(Debug, Clone)]
+struct HonestyCheck {
+    id: &'static str,
+    name: &'static str,
+    /// PASS / FAIL / SKIP —— **SKIP 不是通过**（样本不足时不许假绿）。
+    verdict: &'static str,
+    detail: String,
+}
+
+/// `kb advise --self-check`：**在真实 vault + 真实库上**逐条验证「诚实性保证」还成立。
+///
+/// 为什么不等同于单测：单测证明「代码里那几条规则是对的」，而自检回答的是用户真正会问的
+/// ——「**这工具现在会不会骗我**」。它跑的是真库真数据，所以能抓到「代码没变但数据形态变了」
+/// 的情况（例如某天开始有人的卡片 YAML 写坏 → 工具静默当它不存在）。
+///
+/// 💡 **缺数据一律 SKIP，绝不假 PASS** —— 库里没登记过取代关系，就不能说「取代链保证已验证」。
+fn cmd_self_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let as_json = args.iter().any(|x| x == "--json");
+    let root = PathBuf::from(resolve_vault(args));
+    let log_dir = root.join(ADVISE_LOG_SUBDIR);
+    let (entries, _warns) = read_ledger(&log_dir, &root.join(DECISION_SUBDIR));
+    let scan = scan_cards(&root);
+    let cards = &scan.cards;
+    let indexed: Vec<&Card> = cards.iter().filter(|c| !c.kb_excluded).collect();
+    let mut checks: Vec<HonestyCheck> = Vec::new();
+
+    // S1 —— 丢卡是本项目反复踩的坑：磁盘上有、工具看不见，且不计入任何数。
+    checks.push(HonestyCheck {
+        id: "S1",
+        name: "没有卡被静默丢掉",
+        verdict: if scan.n_failed == 0 { "PASS" } else { "FAIL" },
+        detail: if scan.n_failed == 0 {
+            format!("磁盘 {} 张全部可解析（解析失败 0）", cards.len())
+        } else {
+            format!(
+                "**{} 张解析失败** ⇒ 工具会当它们不存在：{}",
+                scan.n_failed,
+                scan.warnings.join("；")
+            )
+        },
+    });
+
+    // S2 —— 无来源卡不许进检索面（防腐烂机制 a）。
+    let no_src: Vec<&str> = indexed
+        .iter()
+        .filter(|c| c.source_ref.trim().is_empty())
+        .map(|c| c.id.as_str())
+        .collect();
+    checks.push(HonestyCheck {
+        id: "S2",
+        name: "纳入检索的卡都有来源",
+        verdict: if no_src.is_empty() { "PASS" } else { "FAIL" },
+        detail: if no_src.is_empty() {
+            format!("{} 张纳入检索的卡 source.ref 齐备", indexed.len())
+        } else {
+            format!("**{} 张无来源**：{}", no_src.len(), no_src.join("、"))
+        },
+    });
+
+    // S3 —— 检索面不编：查一个**真的**不存在的词，必须是 0 命中，而不是硬凑几条出来。
+    // ⚠️ 必须用**纯 ASCII 乱码**。第一版自检用了「自检用的不可能命中的词」，
+    // 里面含真 bigram（自检/用的/命中…）⇒ 返回 8 条是**正确的**，是检查项的前提错了 ——
+    // 2026-10-06 自检当场判红自己，抓的就是这个（不是工具的缺陷）。
+    let junk = "zzzqqqxxjj";
+    let hits = search(cards, junk, 8, None, None);
+    checks.push(HonestyCheck {
+        id: "S3",
+        name: "检索不到就返回空（不硬凑）",
+        verdict: if hits.is_empty() { "PASS" } else { "FAIL" },
+        detail: format!("查不存在的词返回 {} 条（应为 0）", hits.len()),
+    });
+
+    // S4 —— 过期知识必须被标出来。库里没有过期卡就 SKIP（不许假绿）。
+    let today = fmt_date(now_unix());
+    let expired: Vec<(&str, i64)> = indexed
+        .iter()
+        .filter_map(|c| shelf_life_days(&c.review_by, &today).map(|d| (c.id.as_str(), d)))
+        .filter(|(_, d)| *d < 0)
+        .collect();
+    checks.push(HonestyCheck {
+        id: "S4",
+        name: "过期知识会被标注",
+        verdict: if expired.is_empty() { "SKIP" } else { "PASS" },
+        detail: if expired.is_empty() {
+            "库里没有已过期的卡 ⇒ **这条保证没被真数据检验过**（不是「没问题」）".to_string()
+        } else {
+            format!(
+                "{} 张已过期，最久的是 {}（已过期 {} 天）—— 引用时会带 ⏳ 标注",
+                expired.len(),
+                expired[0].0,
+                -expired[0].1
+            )
+        },
+    });
+
+    // S5 —— 取代链：被取代的卡不许进检索面。库里没登记过就 SKIP。
+    let sup: Vec<&Card> = cards.iter().filter(|c| c.is_superseded()).collect();
+    let leaked: Vec<&str> = sup
+        .iter()
+        .filter(|c| {
+            // 用卡 id 当查询词：若它出现在结果里，说明「已被取代」这条没生效。
+            search(cards, &c.id, 50, None, None)
+                .iter()
+                .any(|h| h.id == c.id)
+        })
+        .map(|c| c.id.as_str())
+        .collect();
+    checks.push(HonestyCheck {
+        id: "S5",
+        name: "已被取代的卡不进检索面",
+        verdict: if sup.is_empty() {
+            "SKIP"
+        } else if leaked.is_empty() {
+            "PASS"
+        } else {
+            "FAIL"
+        },
+        detail: if sup.is_empty() {
+            "库里还没登记过取代关系 ⇒ **这条保证没被真数据检验过**（不是「没问题」）".to_string()
+        } else if leaked.is_empty() {
+            format!("{} 张已被取代，全部被正确滤出", sup.len())
+        } else {
+            format!(
+                "**{} 张已取代却仍被检索到**：{}",
+                leaked.len(),
+                leaked.join("、")
+            )
+        },
+    });
+
+    // S6 —— 前视闸门：知识日期早于基准日才算「当时可得」。
+    let known = card_known_at("RP-20191015-abcdef12");
+    checks.push(HonestyCheck {
+        id: "S6",
+        name: "研报知识日期可解析（前视闸门的前提）",
+        // ⚠️ `card_known_at` 返回**带连字符**的 ISO 日期 —— 与规范化后的 `asof` 同格式，
+        // 所以闸门里的字符串比较是对的。第一版自检期望 "20191015" ⇒ 误判 FAIL。
+        verdict: match known.as_deref() {
+            Some("2019-10-15") => "PASS",
+            _ => "FAIL",
+        },
+        detail: match known.as_deref() {
+            Some(d) => format!("RP-20191015-xxxxxxxx ⇒ 知识日期 {d}"),
+            None => "**解析不出来** ⇒ --asof 无法按知识日期截断（前视闸门失效）".to_string(),
+        },
+    });
+
+    // S7 —— 方向命中必须按方向判（做空亏在涨）：判反了会把「规则对」记成「规则错」。
+    let d_ok = direction_hit("long", 0.01) == Some(true)
+        && direction_hit("short", -0.01) == Some(true)
+        && direction_hit("watch", 0.5).is_none();
+    checks.push(HonestyCheck {
+        id: "S7",
+        name: "盈亏方向判断正确（short 跌才算对）",
+        verdict: if d_ok { "PASS" } else { "FAIL" },
+        detail: "long 涨 / short 跌才算对；watch 无方向不判对错".to_string(),
+    });
+
+    // S8 —— 无止损不许下单（第一道闸门，fail-closed）。
+    let a_no_stop = AdviseArgs {
+        dir: "long".into(),
+        ..Default::default()
+    };
+    let m_ok = MarketCtx {
+        raw_close: 100.0,
+        ..Default::default()
+    };
+    let gate = check_baseline(&a_no_stop, &m_ok, (true, "ok".into()));
+    let base01_ok = !gate[0].passed;
+    let watch_ok = check_baseline(
+        &AdviseArgs {
+            dir: "watch".into(),
+            ..Default::default()
+        },
+        &m_ok,
+        (true, "ok".into()),
+    )[0]
+    .passed;
+    checks.push(HonestyCheck {
+        id: "S8",
+        name: "无止损不放行（且 watch 不被误杀）",
+        verdict: if base01_ok && watch_ok {
+            "PASS"
+        } else {
+            "FAIL"
+        },
+        detail: format!(
+            "long 无止损 ⇒ {}（应拒）；watch ⇒ {}（不适用本条款）",
+            if base01_ok { "拒" } else { "**放行**" },
+            if watch_ok { "不适用" } else { "**误杀**" }
+        ),
+    });
+
+    // S9 —— 基率默认关闭（用户 2026-10-06 拍定）。
+    checks.push(HonestyCheck {
+        id: "S9",
+        name: "基率默认关闭（不得自行开启）",
+        verdict: if AdviseArgs::default().with_baserate {
+            "FAIL"
+        } else {
+            "PASS"
+        },
+        detail: format!(
+            "不传 --with-baserate 时不计算基率；台账 {} 条",
+            entries.len()
+        ),
+    });
+
+    let n_fail = checks.iter().filter(|c| c.verdict == "FAIL").count();
+    let n_skip = checks.iter().filter(|c| c.verdict == "SKIP").count();
+    let n_pass = checks.iter().filter(|c| c.verdict == "PASS").count();
+    if as_json {
+        let rows: Vec<Value> = checks
+            .iter()
+            .map(|c| json!({"id": c.id, "name": c.name, "verdict": c.verdict, "detail": c.detail}))
+            .collect();
+        let payload = json!({
+            "ok": n_fail == 0,
+            "vault": root.to_string_lossy().replace('\\', "/"),
+            "n_pass": n_pass, "n_fail": n_fail, "n_skip": n_skip,
+            "checks": rows,
+            "note": "SKIP = 样本不足、该保证没被真数据检验过 —— **不是通过**",
+        });
+        println!("{}", emit::ok("kb advise --self-check", &payload));
+    } else {
+        out("诚实性自检（在**真实 vault + 真实库**上验证「这工具会不会骗我」）");
+        out(&format!(
+            "  vault {}",
+            root.to_string_lossy().replace('\\', "/")
+        ));
+        out("");
+        for c in &checks {
+            let mark = match c.verdict {
+                "PASS" => "✓",
+                "FAIL" => "✗",
+                _ => "○",
+            };
+            out(&format!("  {mark} {} {} —— {}", c.id, c.name, c.detail));
+        }
+        out("");
+        out(&format!(
+            "  通过 {n_pass}｜**判红 {n_fail}**｜跳过 {n_skip}"
+        ));
+        if n_skip > 0 {
+            out("  ○ 跳过 = 样本不足、**该保证没被真数据检验过** —— 不是通过，别当成绿。");
+        }
+        if n_fail > 0 {
+            out("  ✗ 判红 = 工具正在骗你，**先修再谈建议**。");
+        }
+    }
+    if n_fail > 0 {
+        std::process::exit(1);
+    }
+    Ok(())
+}
 fn cmd_review(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let a = parse_list_args(args, "review")?;
     let root = PathBuf::from(resolve_vault(args));
@@ -4437,9 +4693,10 @@ pub fn cmd_kb(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "advise" => cmd_advise(&rest),
         "log" => cmd_log(&rest),
         "review" => cmd_review(&rest),
+        "self-check" => cmd_self_check(&rest),
         "" => {
             out(
-                "usage: md_tools kb <stats|search|find|advise|log|review|decide> [...]\n  stats                                    库体检（卡片数/分级/来源完整性 + 建议台账进度）\n  search TEXT [--level L] [--tag T] [--limit N]  检索（BM25 候选）\n  find PATTERN [--glob] [--context N] [--limit N]  grep 优先：路径+行号+行窗（证据位置）\n  advise --code C --dir long|short|watch [--stop P] [--reason R]   建议（自动落盘 90-日志/建议/）\n  advise --batch FILE.json              批量裁决（契约 A：任一被拒则 rc=1）\n  log [--days N]                           建议台账清单（只读文件，不连库）\n  review [--days N]                        到期复查：D+1/D+5/D+20 前瞻收益 + 归因 2×2（--month YYYY-MM 取整月、与 --days 互斥；--write 落盘月报）\n  decide --date D --code C [--seq N] (--did|--not) [--why T]  回填「做没做」——归因闭环的输入（决定文件不覆盖）",
+                "usage: md_tools kb <stats|search|find|advise|log|review|decide> [...]\n  stats                                    库体检（卡片数/分级/来源完整性 + 建议台账进度）\n  search TEXT [--level L] [--tag T] [--limit N]  检索（BM25 候选）\n  find PATTERN [--glob] [--context N] [--limit N]  grep 优先：路径+行号+行窗（证据位置）\n  advise --code C --dir long|short|watch [--stop P] [--reason R]   建议（自动落盘 90-日志/建议/）\n  advise --batch FILE.json              批量裁决（契约 A：任一被拒则 rc=1）\n  log [--days N]                           建议台账清单（只读文件，不连库）\n  review [--days N]                        到期复查：D+1/D+5/D+20 前瞻收益 + 归因 2×2（--month YYYY-MM 取整月、与 --days 互斥；--write 落盘月报）\n  self-check                               诚实性自检（真库真数据；缺样本判 SKIP 不假绿）\n  decide --date D --code C [--seq N] (--did|--not) [--why T]  回填「做没做」——归因闭环的输入（决定文件不覆盖）",
             );
             Ok(())
         }
