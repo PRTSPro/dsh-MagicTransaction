@@ -39,6 +39,23 @@ r"""加密 5m **括号剥头皮**（crypto_scalp_bracket_5m，2026-10-07）—�
 **研究聚合（5m，按日聚类，成本 12bp）**：108 组配置里 **18 组两段同号为正、16 组 |tday|≥2**，
 全部是"单根 5m 跌 2%" × TP/SL 组合；最好一组 n=1175、净 **+23.9bp/笔**、训练 +29.8 / **样本外 +18.0**、**tday 3.04**。
 
+## 2026-10-07 晚修正：**打包不是频次瓶颈**（实测打脸）
+原以为"前 10 根内不重开"太保守、砍掉一半机会。改成**顺序贪心**（递归 CTE：上一笔**出场之后**
+才允许新开），并扫"出场后再等 N 根"：
+
+| `min_gap_bars` | 0 | 3 | 6 | 9 | **12（默认）** | 20 | 旧版固定 10 根窗 |
+|:--|--:|--:|--:|--:|--:|--:|--:|
+| 总收益（10x / 缺省成本 / 2.75 年） | +0.20% | +0.29% | −0.03% | +0.08% | **+2.26%** | +2.05% | +1.78% |
+| 笔数 | 774 | 766 | 750 | 740 | 724 | 702 | 666 |
+
+⇒ **全放开也只多 16% 笔数**（666→774）⇒ 打包从来不是瓶颈；且"第一笔之后很快再跌 2%"是
+**瀑布延续、更差**，所以间隔 12~20 根是平原（比旧版略好）。官方 CLI 口径（gap=12）：
+**+2.26% / 年化 +0.85% / 夏普 0.31 / 回撤 3.06% / 724 笔**。
+🔴 **真正的瓶颈是信号本身**：2% 单根急跌是稀有事件 —— 13 只标的只有 **0.36 笔/天**（724 笔 / 1007 天 / 13 只）。
+提频次**只能靠扩标的**（不是降门槛：108 组网格里 |tday|≥2 的配置**全部落在 2% 触发这一档**，
+1%/0.5% 触发没有一组显著）。扩标的回补正在跑（60 只新标的 × 1 年 5m，见
+`工作区\加密剥头皮_20261007\_new60.txt`）。
+
 ⚠️ **必须知道的结论**
 - **10x 不是收益放大器，是保证金效率**：同名义敞口下 1x 与 10x 盈亏相同（10x +12.01% vs 1x +9.08% 的差
   来自名义 15% vs 10%）。收益来自名义敞口，那是加风险。
@@ -71,7 +88,11 @@ CONFIG = {
         "tp": 0.010,            # 止盈 100bp
         "sl": 0.005,            # 止损 50bp（10x 强平线 ~9.6% 的 1/19）
         "hold_bars": 10,        # 最长持有 10 根（50 分钟）；实测从不靠超时
-        "pack_bars": 10,        # 打包窗（前 N 根内不重复开仓，防引擎加仓/孤儿仓）
+        "pack_bars": 10,        # 【已弃用】旧版固定打包窗；现由 min_gap_bars 的顺序打包取代
+        "min_gap_bars": 12,     # 顺序打包：上一笔**出场之后**再等 N 根才允许新开仓。
+                                # 实测（10x/缺省成本/2.75 年）：0 根 +0.20% / 6 根 −0.03% / **12 根 +2.26%** / 20 根 +2.05% /
+                                # 旧版固定 10 根窗 +1.78% ⇒ 12~20 是平原；全放开只多 16% 笔数
+                                # ⇒ **打包从来不是频次瓶颈**，瓶颈是信号本身（2% 单根急跌是稀有事件）
         "max_bar_range": 0.03,  # 0=不过滤；>0 ⇒ 触发那根自身振幅 (high-low)/open 超过它就不做
                                 # （10x 强平来自"单根 bar 跨越 9.6%"，暴力 bar 入场正是高发场景；
                                 #   实测 14 次强平 → 1~2 次；0.025/0.03/0.035 是平原，0.03 样本外更好）
@@ -99,9 +120,13 @@ def signals(ctx):
     tp = float(p["tp"]); sl = float(p["sl"])
     start = str(p["trade_start"])
     mbr = float(p.get("max_bar_range", 0.0))
+    gap = int(p.get("min_gap_bars", 0))
+    gap_min = gap * 5                     # bars -> minutes（本策略固定 5m 粒度）
     short_on = "TRUE" if p.get("enable_short", False) else "FALSE"
     if w < 1 or hold < 1 or pack < 1:
         raise ValueError(f"w_bars/hold_bars/pack_bars 须 >=1，得到 {w}/{hold}/{pack}")
+    if gap < 0:
+        raise ValueError(f"min_gap_bars 须 >=0，得到 {gap}")
     if not (0 < tp < 0.5) or not (0 < sl < 0.5):
         raise ValueError(f"tp/sl 须在 (0, 0.5)，得到 {tp}/{sl}")
     if sl >= 0.09:
@@ -109,52 +134,61 @@ def signals(ctx):
 
     # 别名一律独特：框架会把本 SQL 包成 `FROM ({sql}) s`
     sel = f"""
-    WITH base AS (
+    WITH RECURSIVE base AS (
       SELECT ts_code, time, open, high, low, close,
              close / lag(close, {w}) OVER win - 1.0 AS r,
              lead(open, 1) OVER win AS entry_px,
              lead(time, {hold}) OVER win AS exit_time
       FROM bars
       WINDOW win AS (PARTITION BY ts_code ORDER BY time)
-    ), trig AS (
-      SELECT *, (r <= -{drop_thr}) AS raw_long,
-             ({short_on} AND r >= {pump_thr}) AS raw_short
-      FROM base
-    ), packed AS (
-      SELECT *, (raw_long OR raw_short) AS raw,
-             coalesce(sum((raw_long OR raw_short)::INT) OVER (
-                 PARTITION BY ts_code ORDER BY time
-                 ROWS BETWEEN {pack} PRECEDING AND 1 PRECEDING), 0) AS prev_raw
-      FROM trig
-    ), picked AS (
+    ), cand AS (
+      -- 候选触发（**先不做打包**）：只筛触发、入场价、最长持有窗与暴力 bar
       SELECT ts_code, time AS trig_time, entry_px, exit_time,
-             CASE WHEN raw_long THEN 'long' ELSE 'short' END AS side
-      FROM packed
-      WHERE raw AND prev_raw = 0 AND exit_time IS NOT NULL
-        AND entry_px IS NOT NULL AND time >= TIMESTAMP '{start}'
+             CASE WHEN r <= -{drop_thr} THEN 'long' ELSE 'short' END AS side
+      FROM base
+      WHERE (r <= -{drop_thr} OR ({short_on} AND r >= {pump_thr}))
+        AND entry_px IS NOT NULL AND exit_time IS NOT NULL
+        AND time >= TIMESTAMP '{start}'
         AND ({'TRUE' if mbr <= 0 else f"(high - low) / nullif(open, 0) <= {mbr}"})
     ), scan AS (
-      -- 括号扫描：每触发 × 持有窗内 bar（<= hold 根），分别取止盈/止损**首次**击穿时刻
-      SELECT tk.ts_code, tk.trig_time, tk.exit_time, tk.entry_px, tk.side, bb.time AS bar_time,
-             CASE WHEN tk.side = 'long' THEN bb.high >= tk.entry_px * (1 + {tp})
-                  ELSE bb.high >= tk.entry_px * (1 + {sl}) END AS hit_tp_up,
-             CASE WHEN tk.side = 'long' THEN bb.low <= tk.entry_px * (1 - {sl})
-                  ELSE bb.low <= tk.entry_px * (1 - {tp}) END AS hit_tp_dn
-      FROM picked tk
-      JOIN bars bb ON bb.ts_code = tk.ts_code AND bb.time > tk.trig_time
-                  AND bb.time <= tk.exit_time
+      -- 括号扫描：每候选 × 持有窗内 bar（<= hold 根），分别取止盈/止损**首次**击穿时刻
+      SELECT ck.ts_code, ck.trig_time, ck.exit_time, ck.entry_px, ck.side, bb.time AS bar_time,
+             CASE WHEN ck.side = 'long' THEN bb.high >= ck.entry_px * (1 + {tp})
+                  ELSE bb.high >= ck.entry_px * (1 + {sl}) END AS hit_tp_up,
+             CASE WHEN ck.side = 'long' THEN bb.low <= ck.entry_px * (1 - {sl})
+                  ELSE bb.low <= ck.entry_px * (1 - {tp}) END AS hit_tp_dn
+      FROM cand ck
+      JOIN bars bb ON bb.ts_code = ck.ts_code AND bb.time > ck.trig_time
+                  AND bb.time <= ck.exit_time
     ), agg AS (
-      SELECT ts_code, trig_time, side, exit_time,
+      SELECT ts_code, trig_time, side, entry_px, exit_time,
              min(CASE WHEN hit_tp_up THEN bar_time END) AS t_up,
              min(CASE WHEN hit_tp_dn THEN bar_time END) AS t_dn
-      FROM scan GROUP BY ts_code, trig_time, side, exit_time
-    ), final_rows AS (
+      FROM scan GROUP BY ts_code, trig_time, side, entry_px, exit_time
+    ), solved AS (
       -- 同根同时触及 ⇒ 止损优先（t_up 对多头=止盈、对空头=止损；用最早者，平局取 t_up）
       SELECT ts_code, trig_time, side,
              CASE WHEN t_up IS NOT NULL AND (t_dn IS NULL OR t_up <= t_dn) THEN t_up
                   WHEN t_dn IS NOT NULL THEN t_dn
                   ELSE exit_time END AS ex_time
       FROM agg
+    ), numbered AS (
+      SELECT *, row_number() OVER (PARTITION BY ts_code ORDER BY trig_time) AS rn FROM solved
+    ), walk AS (
+      -- 🔴 **顺序贪心打包**（2026-10-07 改）：候选按时间走，只有当它的触发时刻**晚于
+      -- 上一笔的出场成交 bar** 时才保留 ⇒ 不重叠、也不浪费机会。
+      -- 旧版用"前 pack_bars 根内不开新仓"的固定窗，实测把机会砍掉一半
+      -- （研究口径 1.17 笔/天 vs 引擎 0.48 笔/天），且仍要靠 pack_bars 猜窗口。
+      SELECT ts_code, rn, trig_time, side, ex_time, ex_time AS last_exit, TRUE AS kept
+      FROM numbered WHERE rn = 1
+      UNION ALL
+      SELECT n.ts_code, n.rn, n.trig_time, n.side, n.ex_time,
+             CASE WHEN n.trig_time > w.last_exit + INTERVAL '{gap_min} minute'
+                  THEN n.ex_time ELSE w.last_exit END,
+             (n.trig_time > w.last_exit + INTERVAL '{gap_min} minute')
+      FROM walk w JOIN numbered n ON n.ts_code = w.ts_code AND n.rn = w.rn + 1
+    ), final_rows AS (
+      SELECT ts_code, trig_time, side, ex_time FROM walk WHERE kept
     )"""
     q = sel + """
     -- 稀疏边沿：开仓行（±1）与平仓行（0）各一条；每标的补一条起始 0 行防首行 prev=NULL
