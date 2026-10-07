@@ -60,7 +60,8 @@ whenToUse: '当用户说「跑回测/回测一下/复现上次 run/重放对拍/
 
 | 入口 | 用途 |
 |:--|:--|
-| `run_backtest_pipeline(pl)`(python,**apps 下**执行) | 全管线:数据源 → 信号 → manage 两遍收敛 → 引擎撮合 → 9 件套产物 |
+| **`python -m strategy backtest --strategy F [--pool P] [--start D --end D] [--params JSON] [--json]`**(apps 下执行) | **首选入口(2026-10-07)**：全管线一条命令出九件套;缺省五件套、ind 快照自建 |
+| `run_backtest_pipeline(pl)`(python,**apps 下**执行) | 同上全管线的库内 API(pl 键更全,脚本/研究用) |
 | `python -m strategy snapshot` | 快照两件套(**已退役**,2026-09-28;存档) |
 | `strategy.exe backtest` | 单次撮合(重放对拍/参数实验;decisions 由管线产出);`--xdxr <目录\|parquet>`(默认 `E:\A-data\parquet_v2\xdxr`)/ `--no-xdxr` 关闭会计层 |
 | `python -m strategy runs list [策略名]`（apps 下执行） | 产物区检索（Rust 二进制无此子命令） |
@@ -88,32 +89,24 @@ whenToUse: '当用户说「跑回测/回测一下/复现上次 run/重放对拍/
 | 策略文件怎么建/改/迭代(loop/防前视/契约) | 技能 **strategy-dev** |
 | 股票池(选池/区间语义/pit) | 技能 **pool-cli** |
 
-## 3. 高频模板(lake 双视图直跑;全参数与失败处置见 references\)
+## 3. 高频模板(**一条命令**;全参数与失败处置见 references\)
 
-> 数据源正本见铁律 2:`bars="lake"`(双视图)与 `bars_intraday="lake[:5min]"`;
-> `bars="kline"` 已退役 fail fast,不要再出现在新配方里。
+> 数据源正本见铁律 2:`bars="lake"`(双视图)与 `bars_intraday="lake[:5min]"`;`bars="kline"` 已退役 fail fast。
 
-```python
-# 在 E:\A-data\apps 下执行;换池 = 一行 pl["universe"];五件套见铁律 1
-from strategy.pipeline import run_backtest_pipeline
-res = run_backtest_pipeline({
-    "strategy": r"E:\A-data\apps\strategy\examples\ashare\b2_managed.py",
-    "bars": "lake", "bars_intraday": "lake",             # 双视图;分钟成交窗自动生成(缺省 5min)
-    "universe": ["pool:np_growth2v2_mainboard"],         # 一行换池(缺省=策略 CONFIG.universe)
-    "out_dir": r"<工作区>\run_x",
-    "report_root": r"E:\A-data\报告\回测\b2_managed",    # 产物区;None=不进产物区(实验)
-    "fill_mode": "next_open", "sell_fill": "next_open",  # B2 day_min 官方口径
-    "defer_max": 3, "capital": 100000.0, "converge": 4,
-    "start": "20240116", "end": "20260828",
-    "params_override": {"stop_touch": "day", "partial_touch": "min"},
-    # ↑ 调参不改文件:键须已在策略 CONFIG["params"] 声明(未知键 → bad_args,防拼错静默失效)
-})
-# 除权除息会计层默认开启(引擎默认读 E:\A-data\parquet_v2\xdxr;管线不传该参数);
-# 要关掉须直接调 strategy.exe backtest --no-xdxr;会计层账见 run.json 的 corporate_actions
+```bat
+:: 工作目录 E:\A-data\apps;一条命令 = 数据源 → 信号 → manage 两遍收敛 → 引擎撮合 → 九件套产物
+python -m strategy backtest --strategy strategy\examples\ashare\b2_lowvol.py ^
+    --pool pool:b2_lowvol_800 --start 20260807 --end 20260930 --json
+:: 换池 = 换 --pool(缺省用 CONFIG.universe);调参 = --params '{"stop_touch":"day"}'(键须已声明)
+:: 缺省即五件套;未显式指定的项在 --json 的 cli_defaulted 里回报;--no-report 不进产物区
 ```
 
-组件基线(2026-09-27 实测,2,385 码池):signals 4s / bars 物化 9s / 分钟窗 12s /
-引擎单次 6.6s / manage 单轮 ~30s(3 轮) → **全链路 ~203s**;数据源物化与行数记在
-`<out_dir>\inputs\*.source.json`(含 sha256)。
-双视图口径下的单点实测(2026-09-29):业务层日线装配 **1.6s / 975,625 行 / 821 只(2020~2024)**;
-分钟装配 **45 票 × 49 决策日 → 92,784 行 / 1.78s**;**双视图口径下的端到端全链路计时未做**(仍引上表旧基线)。
+- **manage 策略的 ind 快照由管线自建**(2026-10-07,`sources.materialize_ind_lake`)——
+  不必再复刻 `prep_ind`;显式给 `--ind`(或 `pl["ind"]`)时尊重调用侧。库内/脚本走
+  `run_backtest_pipeline(pl)`,语义与 CLI 同源(pl 键全表 → references\契约速查.md)。
+- 产物自带 **`window_perf`(窗口口径年化/夏普)+ `benchmarks`(同池等权/指数)+ `funnel`(信号漏斗)**
+  (2026-10-07),report.md 同名三章。⚠️ **引擎 `perf.annualized/sharpe` 按整段 bars 算**,
+  短窗口被区间前平坦段稀释(2 个月窗口实测 −0.54% vs 窗口口径 −11.09%)⇒ **短窗口以 `window_perf` 为准**;
+  `total_return` 与 `max_drawdown` 不受影响(平坦段无回撤)。
+- 实测耗时(2026-10-07,含物化 + 两遍 manage):2 个月窗口(1001 码)**9s**、官方全窗 2024-01~2026-08(767 obs)**15.7s**;
+  旧基线 ~203s 是 2,385 码池的存量环境数(组件计时:signals 4s / bars 物化 9s / 引擎单次 6.6s)。
