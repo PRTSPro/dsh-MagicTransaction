@@ -32,7 +32,7 @@
 | v2 管线配方（日更十步 / 质检 / 财务） | .agents/docs/高频任务配方.md |
 | CLI 接口规范（envelope schema=1 / 退出码 0-3 / status 口径） | .agents/docs/CLI接口规范.md |
 | 已知陷阱全集（动手前命中场景先查） | .agents/docs/已知陷阱.md |
-| **全项目门禁 / 交付前自检**（数据层 T1~T10 · 池库 · **加密域** · 技能 · 健康检查 · **财务质检（PIT）** · **落地回归** · **制品新鲜度** · **契约兼容性** · **内容指纹** · 策略层 9 套件 · Rust 四环） | `scripts\v2\质检\门禁.py [--fast] [--json]`（2026-10-01 review #28 新增；2026-10-02 加入加密域与「制品新鲜度」；**2026-10-03 review 再补「财务质检（PIT 事件表）」与「落地脚本回归」；2026-10-04 迁 E 盘复盘新增「契约兼容性」（Q3/Q11 契约冻结）与「内容指纹」（Q5/Q10 源静默改历史检测）→ 共 14 域**；**2026-10-05 再加「公告域质检」（ducklake_ann：唯一性/逐日账本/markdown 落地/派生一致）→ 共 15 域**）；**2026-10-05 修复批次**：门禁新增「判读」列（只看输出**尾部 12 行**里的 WARN/SKIP 并显式标出，`--fail-on-warn` 可判红）、`内容指纹` 排除当日且 `changed` 不写回基线） |
+| **全项目门禁 / 交付前自检**（数据层 T1~T10 · 池库 · **加密域** · 技能 · 健康检查 · **财务质检（PIT）** · **落地回归** · **制品新鲜度** · **契约兼容性** · **内容指纹** · 策略层 10 套件 · Rust 四环） | `scripts\v2\质检\门禁.py [--fast] [--json]`（2026-10-01 review #28 新增；2026-10-02 加入加密域与「制品新鲜度」；**2026-10-03 review 再补「财务质检（PIT 事件表）」与「落地脚本回归」；2026-10-04 迁 E 盘复盘新增「契约兼容性」（Q3/Q11 契约冻结）与「内容指纹」（Q5/Q10 源静默改历史检测）→ 共 14 域**；**2026-10-05 再加「公告域质检」（ducklake_ann：唯一性/逐日账本/markdown 落地/派生一致）→ 共 15 域**）；**2026-10-05 修复批次**：门禁新增「判读」列（只看输出**尾部 12 行**里的 WARN/SKIP 并显式标出，`--fail-on-warn` 可判红）、`内容指纹` 排除当日且 `changed` 不写回基线） |
 | 工作区目录 / 命名 / 存放边界细则 | .agents/docs/文件与工作区约定.md |
 | sim_train 迁移进度 / 契约映射（Python→Rust） | .agents/docs/sim_train迁Rust契约映射.md |
 | 回测产物规范（策略层，参照 CHESHI 规则） | .agents/docs/回测产物规范.md |
@@ -195,6 +195,19 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4311 交易日，202
 > （`hold` 被当 `buy`）待修。报告 `工作区\加密B2_20261003\评估_5m双向_20261003.md`。
 > 另有 medium 若干（加密报告资金费口径/bankrupt/`ctx.bars` 别名/T2 归档残差/财务免费源 `--期`
 > 强制重导/加密日更守门/指数 `--json` 死开关…）与一批文档漂移修正。
+>
+> 🔴 **加密剥头皮轮（2026-10-07）—— 单遍路径的孤儿空头（已修 + 已加回归）**：写 5m 剥头皮策略时
+> 实测 4 个月 run −9.5%：**单遍路径（无 manage）的加密决策恒 `allow_short=False`** ⇒ 买入被
+> `max-positions` 拒单后，配对的 `'sell'` 在加密引擎里 = **开空**（open 记录 **64 笔 sell / 48 笔 buy**、
+> 平空侧均值 −160.5）。已改 `pipeline.py` 单遍路径传 `allow_short=(market=="crypto")`（平仓类带
+> `reduce_only`，空仓/同向拒单）⇒ 同窗口 open 全为 buy、**+1.90%**；回归 `test_crypto.py` §9。
+> 同轮修 **CLI 对加密不可用**（`--bars crypto:5m` 恒补 A 股专属 `--sell-fill` ⇒ 引擎拒跑）。
+> **策略结论**：`apps\strategy\examples\crypto\crypto_scalp_dip_bounce.py`（单根 5m 急跌 ≥2% →
+> 次根开盘买 → 固定持 12 根 → 开盘卖；1x/单仓 10%/最多 6 仓/真实资金费）实测
+> **+38.29% / 夏普 1.42 / 回撤 7.00% / 1674 笔**（13 只 × 2024-01~2026-10；同池等权 buy&hold −5.27%），
+> 样本外 +22.34% / 夏普 1.71；逐笔净 **+33.4bp**（扣 17bp）。⚠️ **容量是最大未兑现收益**：122 笔拒单里
+> 110 笔 gross 均值 **+200.1bp**（多标的同时崩盘时刻）。研究/证据 `工作区\加密剥头皮_20261007\`；
+> 逐条修复见 `.agents/docs/加密域审查与迁移记录.md` §6。
 >
 > **回测冻结 K 线库 `ducklake_bt\` 已于 2026-09-29 退役删除**（2026-09-27 新增 → 2026-09-29 迁 lake
 > 完成并逐表对拍 PASS：8 表 / `day_qfq` 1,467 万行 · `min5_qfq` 5.35 亿行、2016~2026 **前复权**
@@ -407,13 +420,22 @@ review #56 的数，原写"16 个脚本"曾把 `lakedb.py` 里的**定义**也�
    分钟装配切业务层（`bars_intraday="lake[:5min|:15min|:30min]"`，2009-01-05 起），
    `ducklake_bt` 冻结库退役删除、`bars="kline"` fail fast；新增收益率路径 oracle
    `apps\strategy\returns_oracle.py`（因子研究快路径 + 撮合引擎的独立验收基准；**2026-09-30 起有 CLI**：`python -m strategy returns --bars F --weights F`（**须在 `E:\A-data\apps` 下运行**，否则 `No module named strategy`），此前只能 import）；
+   **2026-10-07 起「跑回测」有 CLI 门面**（`python -m strategy backtest --strategy F [--pool pool:X] [--start D --end D]
+   `--params JSON] …`）—— 缺省即文档五件套、**manage 策略要的 ind 快照由管线自建**（`sources.materialize_ind_lake`，
+   消灭调用侧 `prep_ind` 绕行）、`--json` 回报 `cli_defaulted`；此前只有 Python API `run_backtest_pipeline(pl)`，
+   导致「跑一次回测 = 写一个脚本」（2026-10-07 B2 两月窗口实测：为一次回测写了 6 个脚本，其中 5 个在补框架该给的东西）。
+   **同日起产物自带三块新内容**：`window_perf`（**窗口口径**年化/夏普 —— 引擎 `perf.annualized/sharpe` 按**整段 bars** 算，
+   短窗口会被窗口前平坦段稀释，实测 2 个月窗口 −0.54% vs 窗口口径 −11.09%，`total_return`/回撤不受影响）、
+   `benchmarks`（同池等权 buy&hold + 指数；逐日成分池按 `in_universe` 计）、`funnel`（物化码 → 信号边沿 → manage 决策 →
+   成交/拒单 → 期末持仓），report.md 同名三章）；
    策略层测试总入口 **`apps\strategy\tests\run_all.py`**（2026-10-01 review #4 新增：core/manage/universe/loop/reports 5 套件 + **2026-10-02 增 `crypto` / `crypto_xcheck` /
    `crypto_manage` → 共 8 套件**；**2026-10-03 review 增 `ashare_xcheck`（A 股 engine.rs ↔
-   returns_oracle 跨实现差分，报告称"本轮最值得做的一件"）→ 共 9 套件**，逐套件实测（2026-10-03）：
-   core 26 / manage 41 / universe 52 / loop 15 / reports 40 / crypto 52 / **crypto_xcheck 18** /
-   **crypto_manage 57** / **ashare_xcheck 8** = **309 例**（55 个比较点最大相对误差 4.383e-16），
-   退出码可作门禁；
-   `crypto_manage` 含**端到端真跑一次加密两遍管线**（~60s，是套件里最慢的一个））；
+   returns_oracle 跨实现差分，报告称"本轮最值得做的一件"）→ 共 9 套件**；**2026-10-07「一条命令跑回测」轮增 `backtest`
+   （CLI 门面/参数校验/退出码 + 端到端九件套 + 自建 ind 与显式 --ind 逐位一致）→ 共 10 套件**，逐套件实测（2026-10-07）：
+   core 26 / manage 41 / universe 52 / loop 15 / reports 47 / crypto 59 / **crypto_xcheck 18** /
+   **crypto_manage 57** / **ashare_xcheck 8** / **backtest 34** = **357 例**（2026-10-03 记的 55 个比较点
+   最大相对误差 4.383e-16 仍有效），退出码可作门禁；
+   `crypto_manage` 含**端到端真跑一次加密两遍管线**（~60s，最慢）；`backtest` 套件真跑 2 只裸代码端到端（~9s））；
    改造记录与三种口径对拍 `工作区\回测复权口径_20260929\实施记录_复权口径改造.md`。
    财务 PIT 口径下推为**口径正本** `apps\strategy\fin_sql\fin_point_views.sql`（事件溯源，
    消除旧快照的更正公告/年报晚公告/窗口起点塌缩/生效日平局四类前视与任意性），
