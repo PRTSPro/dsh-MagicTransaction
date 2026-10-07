@@ -1,6 +1,11 @@
 # -*- coding: utf-8 -*-
 r"""加密 5m **括号剥头皮**（crypto_scalp_bracket_5m，2026-10-07）—— 为 10x 设计的形状。
 
+> 🟢 **定稿（2026-10-07 冻结）**：参数 = 单根跌≥2% + 布林(120,2) 过滤 + 触发根振幅≤3% + **无止盈** +
+> 3% 灾备止损 + 最长持 40 根 + 10x + 顺序打包（gap=0）。实测 **+19.50% / 年化 +6.57% / 夏普 1.36 /
+> 回撤 3.52%**，样本外 1 年 **+13.76% / 夏普 2.67**。**改动任何参数前先读 `报告\回测\crypto_scalp_bracket_5m\NOTES.md`
+> 的判据与未决项**（尤其：频次仅 4 笔/月，单月样本不足以判断参数优劣）。
+
 ## 为什么换形状（前三轮失败的机理）
 | 起点 | 结果 | 死因 |
 |:--|:--|:--|
@@ -253,12 +258,13 @@ def signals(ctx):
         AND ({'TRUE' if mbr <= 0 else f"(high - low) / nullif(open, 0) <= {mbr}"})
     ), scan AS (
       -- 括号扫描：每候选 × 持有窗内 bar（<= hold 根），分别取止盈/止损**首次**击穿时刻
+      -- 🔴 镜像对称（2026-10-07 修）：hit_tp_up = 多头止盈 / **空头止损**（止损分支始终有效）；
+      --    hit_tp_dn = 多头止损 / **空头止盈**（止盈分支受 tp_on 门控，否则 tp=0 时空头一进场就"止盈"）
       SELECT ck.ts_code, ck.trig_time, ck.exit_time, ck.entry_px, ck.side, bb.time AS bar_time,
-             CASE WHEN NOT ({tp_on}) THEN FALSE
-                  WHEN ck.side = 'long' THEN bb.high >= ck.entry_px * (1 + {tp})
+             CASE WHEN ck.side = 'long' THEN ({tp_on} AND bb.high >= ck.entry_px * (1 + {tp}))
                   ELSE bb.high >= ck.entry_px * (1 + {sl}) END AS hit_tp_up,
              CASE WHEN ck.side = 'long' THEN bb.low <= ck.entry_px * (1 - {sl})
-                  ELSE bb.low <= ck.entry_px * (1 - {tp}) END AS hit_tp_dn
+                  ELSE ({tp_on} AND bb.low <= ck.entry_px * (1 - {tp})) END AS hit_tp_dn
       FROM cand ck
       JOIN bars bb ON bb.ts_code = ck.ts_code AND bb.time > ck.trig_time
                   AND bb.time <= ck.exit_time
@@ -268,11 +274,15 @@ def signals(ctx):
              min(CASE WHEN hit_tp_dn THEN bar_time END) AS t_dn
       FROM scan GROUP BY ts_code, trig_time, side, entry_px, exit_time
     ), solved AS (
-      -- 同根同时触及 ⇒ 止损优先（t_up 对多头=止盈、对空头=止损；用最早者，平局取 t_up）
+      -- 🔴 同根双触一律**取亏损**（保守）：多头亏在 t_dn(止损)、空头亏在 t_up(止损)
       SELECT ts_code, trig_time, side,
-             CASE WHEN t_up IS NOT NULL AND (t_dn IS NULL OR t_up <= t_dn) THEN t_up
-                  WHEN t_dn IS NOT NULL THEN t_dn
-                  ELSE exit_time END AS ex_time
+             CASE WHEN side = 'long' THEN
+                    CASE WHEN t_dn IS NOT NULL AND (t_up IS NULL OR t_dn <= t_up) THEN t_dn
+                         WHEN t_up IS NOT NULL THEN t_up ELSE exit_time END
+                  ELSE
+                    CASE WHEN t_up IS NOT NULL AND (t_dn IS NULL OR t_up <= t_dn) THEN t_up
+                         WHEN t_dn IS NOT NULL THEN t_dn ELSE exit_time END
+             END AS ex_time
       FROM agg
     ), numbered AS (
       SELECT *, row_number() OVER (PARTITION BY ts_code ORDER BY trig_time) AS rn FROM solved

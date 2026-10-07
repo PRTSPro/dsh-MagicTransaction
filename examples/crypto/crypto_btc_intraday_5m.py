@@ -45,7 +45,10 @@ CONFIG = {
         "sl_sigma": 6.0,        # 止损 = sl_sigma × σ（1σ 实测被扫 87%、3σ 仍 67%）
         "sl_min_bp": 40.0,      # 止损下限（bp）
         "tp": 0.0,              # 0 = 不设止盈
-        "hold_bars": 40,        # 最长持有 12 根 = 1 小时
+        "hold_bars": 40,        # 多头最长持有 40 根（200 分钟）
+        "hold_bars_short": 2,   # 🔴 **空头单独持有期**（用户："做空需要极快反应"）：
+                                # 实测涨后做空 持1根 −9.6bp / 持3根 −13.8 / 持12根 −27.5（≥1.0%）
+                                # ⇒ 越短越好；但即使 1 根仍为负 ⇒ 空侧默认仍关
         "max_bar_range": 0.03,  # 触发那根振幅 >3% 不做
         "daily_target": 0.10,   # **日 +10% 收手**（占当日起始权益）
         "size_fraction": 0.10,  # 每仓保证金占权益（10x ⇒ 名义 100%）
@@ -60,7 +63,7 @@ def signals(ctx):
     p = CONFIG["params"]
     drop = float(p["drop_thr"]); pump = float(p["pump_thr"])
     vol_w = int(p["vol_w"]); sl_sig = float(p["sl_sigma"]); sl_min = float(p["sl_min_bp"]) / 1e4
-    tp = float(p["tp"]); hold = int(p["hold_bars"])
+    tp = float(p["tp"]); hold = int(p["hold_bars"]); hold_s = int(p.get("hold_bars_short", hold))
     mbr = float(p["max_bar_range"]); start = str(p["trade_start"])
     daily = float(p["daily_target"])
     mult = float(p["size_fraction"]) * float(p["leverage"])   # 名义/权益：收益率 -> 权益占比
@@ -79,7 +82,10 @@ def signals(ctx):
              close / lag(close, 1) OVER win - 1.0 AS r,
              lead(open, 1) OVER win AS entry_px,
              lead(open, 2) OVER win AS next_open,
-             lead(time, {hold}) OVER win AS exit_time
+             -- 空头单独持有期（用户要求"做空要快"）：多头 {hold} 根 / 空头 {hold_s} 根
+             CASE WHEN close / lag(close, 1) OVER win - 1.0 <= -{drop}
+                  THEN lead(time, {hold}) OVER win
+                  ELSE lead(time, {hold_s}) OVER win END AS exit_time
       FROM bars
       WINDOW win AS (PARTITION BY ts_code ORDER BY time)
     ), base AS (
@@ -100,11 +106,14 @@ def signals(ctx):
       SELECT ck.ts_code, ck.trig_time, ck.exit_time, ck.entry_px, ck.side,
              greatest({sl_sig} * ck.sigma, {sl_min}) AS sl_frac,
              bb.time AS bar_time,
-             CASE WHEN NOT ({tp_on}) THEN FALSE
-                  WHEN ck.side = 'long' THEN bb.high >= ck.entry_px * (1 + {tp})
+             -- 🔴 镜像必须两侧对称（2026-10-07 修，两次才对）：
+             --   hit_tp_up = 多头止盈 / **空头止损**（止损分支始终有效）
+             --   hit_tp_dn = 多头止损 / **空头止盈**（止盈分支受 tp_on 门控）
+             --   第一次修反了：把 `NOT(tp_on)` 套在整列上 ⇒ 多头止损也被关（+15.70%→+6.71%）
+             CASE WHEN ck.side = 'long' THEN ({tp_on} AND bb.high >= ck.entry_px * (1 + {tp}))
                   ELSE bb.high >= ck.entry_px * (1 + greatest({sl_sig} * ck.sigma, {sl_min})) END AS hit_tp_up,
              CASE WHEN ck.side = 'long' THEN bb.low <= ck.entry_px * (1 - greatest({sl_sig} * ck.sigma, {sl_min}))
-                  ELSE bb.low <= ck.entry_px * (1 - {tp}) END AS hit_tp_dn
+                  ELSE ({tp_on} AND bb.low <= ck.entry_px * (1 - {tp})) END AS hit_tp_dn
       FROM cand ck
       JOIN bars bb ON bb.ts_code = ck.ts_code AND bb.time > ck.trig_time AND bb.time <= ck.exit_time
     ), agg AS (
@@ -113,10 +122,15 @@ def signals(ctx):
              min(CASE WHEN hit_tp_dn THEN bar_time END) AS t_dn
       FROM scan GROUP BY ts_code, trig_time, side, entry_px, exit_time, sl_frac
     ), solved AS (
+      -- 🔴 同根双触一律**取亏损**（保守）：多头亏在 t_dn(止损)、空头亏在 t_up(止损)
       SELECT ts_code, trig_time, side, entry_px, exit_time,
-             CASE WHEN t_dn IS NOT NULL AND (t_up IS NULL OR t_dn <= t_up) THEN t_dn
-                  WHEN t_up IS NOT NULL THEN t_up
-                  ELSE exit_time END AS ex_time
+             CASE WHEN side = 'long' THEN
+                    CASE WHEN t_dn IS NOT NULL AND (t_up IS NULL OR t_dn <= t_up) THEN t_dn
+                         WHEN t_up IS NOT NULL THEN t_up ELSE exit_time END
+                  ELSE
+                    CASE WHEN t_up IS NOT NULL AND (t_dn IS NULL OR t_up <= t_dn) THEN t_up
+                         WHEN t_dn IS NOT NULL THEN t_dn ELSE exit_time END
+             END AS ex_time
       FROM agg
     ), priced AS (
       SELECT s.ts_code, s.trig_time, s.side, s.ex_time,
