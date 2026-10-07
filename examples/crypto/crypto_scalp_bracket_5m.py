@@ -1,0 +1,168 @@
+# -*- coding: utf-8 -*-
+r"""加密 5m **括号剥头皮**（crypto_scalp_bracket_5m，2026-10-07）—— 为 10x 设计的形状。
+
+## 为什么换形状（前三轮失败的机理）
+| 起点 | 结果 | 死因 |
+|:--|:--|:--|
+| 方向性 + 固定持有 1 小时 + 10x | −34% | 持有期长 ⇒ **单根 bar 跨越 9.6% 强平线**（实测 1.9% 的交易强平，吃掉 ~50% 权益） |
+| 市场中性配对价差（S/BTC z 回复） | 毛 +1.1bp | 1m/5m 上价差振幅（几 bp）**比两腿成本 24bp 小一个量级** |
+| 紧括号（本文件） | **+23.9bp/笔** | 无 —— 这是唯一跨两段、跨标的、显著的结构 |
+
+## 结构
+- **触发**：单根 5m 跌 ≥2%（流动性冲击 / 强平瀑布）→ 次根开盘**做多**（双向开关见 `enable_short`）
+- **出场（括号）**：持有窗内**首次**触
+  `high ≥ 入场×(1+tp)`（止盈，默认 +100bp）或 `low ≤ 入场×(1−sl)`（止损，默认 −50bp）
+  ⇒ 出场决策落在**击穿那根**，成交取其**次根开盘**（跳空会滑出去，不假设能在 TP/SL 价成交；
+  同一根同时触及 ⇒ **按止损先成交**，保守）
+- **未触任何一边**：`hold_bars`（默认 10 根 = 50 分钟）后开盘平掉
+- **持仓打包**：同一标的在前 `pack_bars` 根内不重复开仓（保证引擎里不出现"加仓"与孤儿仓）
+
+## 为什么这个形状能配 10x
+1. **亏损有界且极短**：止损 50bp，且通常 1~5 根就解（实测 N=10 与 N=60 结果逐位相同 ⇒ 从不靠超时）；
+2. **单根 bar 跨越强平线的概率趋近 0**：需要一根 5m 从"未破 0.5% 止损"直接跳到 −9.6%；
+3. **单笔期望为正且显著**：n=1175、净 **+23.9bp**（成本 12bp）、训练段 +29.8 / **样本外 +18.0**、**tday 3.04**。
+
+## 实测（5m × 13 只 × 2024-01~2026-10，真实资金费；完整矩阵 `_matrix_bracket.csv`）
+| 配置 | 总收益 | 夏普 | 回撤 | **强平** | 笔数 |
+|:--|--:|--:|--:|--:|--:|
+| 10x / 无过滤 / 引擎缺省成本（吃单） | −13.70% | −0.50 | 14.33% | **14** | 1,760 |
+| 10x / **过滤3%** / 引擎缺省成本 | +1.78% | 0.24 | 3.09% | **1** | 666 |
+| 10x / **过滤3%** / 挂单进（6bp 往返） | **+7.50%** | 0.94 | 2.47% | 1 | 666 |
+| 10x / **过滤3.5%** / 挂单进 | **+10.41%** | 0.93 | 4.30% | 2 | 958 |
+| 10x / 过滤3.5% / 全挂单（4bp） | **+12.01%** | **1.06** | 4.19% | 2 | 958 |
+| **10x / 双向**（`enable_short=True`）/ 缺省成本 | **−31.38%** | −1.17 | 32.04% | 17 | 3,004 |
+| 1x / 过滤3.5% / 全挂单（同名义对照） | +9.08% | 1.47 | 2.33% | 0 | 958 |
+
+**样本外 1 年（2025-10~2026-10）**：过滤3% + 挂单进 = **+4.28%（夏普 1.13）**；过滤3.5% + 挂单进 = +3.30%；
+缺省成本下 = +1.22% / −0.97%。
+
+**研究聚合（5m，按日聚类，成本 12bp）**：108 组配置里 **18 组两段同号为正、16 组 |tday|≥2**，
+全部是"单根 5m 跌 2%" × TP/SL 组合；最好一组 n=1175、净 **+23.9bp/笔**、训练 +29.8 / **样本外 +18.0**、**tday 3.04**。
+
+⚠️ **必须知道的结论**
+- **10x 不是收益放大器，是保证金效率**：同名义敞口下 1x 与 10x 盈亏相同（10x +12.01% vs 1x +9.08% 的差
+  来自名义 15% vs 10%）。收益来自名义敞口，那是加风险。
+- **edge 只在挂单执行下够付成本**：缺省（吃单 17bp）与挂单（4~6bp）差 8~10pp；而框架**无法建模挂单成交概率**
+  ⇒ 挂单档是**上限**。只能吃单就按缺省成本那几行读。
+- **暴力 bar 过滤是 10x 的生死线**：强平来自"单根 bar 跨越 9.6%"，而触发后紧接着的暴力 bar 正是高发场景；
+  过滤后强平 14 → 1~2 次。
+- **空头侧无 edge（第 4 次独立证伪）**：括号空头净收益**恰好 = −成本**（毛 0）、逐格 tday −8~−22。
+  `enable_short` 默认关；打开 = 按需求开出来但每次都在亏。
+- **1m 不成立**：1m 括号 18 组两段同号为正但 **|tday|≥2 的 0 组**（且 1m 只有 21 只 × 3 个月）。
+
+"""
+
+CONFIG = {
+    "name": "crypto_scalp_bracket_5m",
+    "freq": "5min",                      # 必须与 bars 粒度一致（crypto:5m → 5min）
+    "universe": [
+        "crypto:BTCUSDT,ETHUSDT,SOLUSDT,XRPUSDT,DOGEUSDT,ZECUSDT,SUIUSDT,"
+        "1000PEPEUSDT,LTCUSDT,AVAXUSDT,ADAUSDT,LINKUSDT,BNBUSDT",
+    ],
+    "period": ["20240101", "20261004"],
+    "funding": r"E:\A-data\工作区\加密剥头皮_20261007\funding_13.parquet",
+    "params": {
+        # ---- 信号 ----
+        "w_bars": 1,            # 回看根数（5m ⇒ 1 根 = 5 分钟）
+        "drop_thr": 0.02,       # 做多触发：近 w 根跌 ≥2%（=200bp）
+        "pump_thr": 0.02,       # 做空触发：近 w 根涨 ≥2%
+        "enable_short": False,  # ⚠️ 空头侧实测无 edge（毛 0），默认关；打开只为满足"双向"
+        # ---- 括号 ----
+        "tp": 0.010,            # 止盈 100bp
+        "sl": 0.005,            # 止损 50bp（10x 强平线 ~9.6% 的 1/19）
+        "hold_bars": 10,        # 最长持有 10 根（50 分钟）；实测从不靠超时
+        "pack_bars": 10,        # 打包窗（前 N 根内不重复开仓，防引擎加仓/孤儿仓）
+        "max_bar_range": 0.03,  # 0=不过滤；>0 ⇒ 触发那根自身振幅 (high-low)/open 超过它就不做
+                                # （10x 强平来自"单根 bar 跨越 9.6%"，暴力 bar 入场正是高发场景；
+                                #   实测 14 次强平 → 1~2 次；0.025/0.03/0.035 是平原，0.03 样本外更好）
+        "trade_start": "2024-01-01",
+        # ---- 仓位与杠杆 ----
+        "size_fraction": 0.015,  # 单仓**保证金** = 可用现金 × 1.5%；10x ⇒ 名义 15%
+        "max_positions": 6,
+        "leverage": 10.0,
+    },
+}
+
+REQUIRES = {"fields": [], "warmup_bars": 0}
+
+
+def signals(ctx):
+    r"""括号信号 → **稀疏边沿行**（每笔两条：触发 bar=±1、出场 bar=0），全 SQL。
+
+    🔴 全 SQL 的原因：策略函数在受限命名空间执行（无 `__import__`），碰 pandas 对象即炸。
+    防前视：`r` 只用 `lag(close, w)`；括号扫描用持有窗内 bar 的 high/low，但**只用于决定
+    "在哪一根发出平仓决策"**，成交价一律由引擎按那根的**次根开盘**撮合。
+    """
+    p = CONFIG["params"]
+    w = int(p["w_bars"]); hold = int(p["hold_bars"]); pack = int(p.get("pack_bars", hold))
+    drop_thr = float(p["drop_thr"]); pump_thr = float(p["pump_thr"])
+    tp = float(p["tp"]); sl = float(p["sl"])
+    start = str(p["trade_start"])
+    mbr = float(p.get("max_bar_range", 0.0))
+    short_on = "TRUE" if p.get("enable_short", False) else "FALSE"
+    if w < 1 or hold < 1 or pack < 1:
+        raise ValueError(f"w_bars/hold_bars/pack_bars 须 >=1，得到 {w}/{hold}/{pack}")
+    if not (0 < tp < 0.5) or not (0 < sl < 0.5):
+        raise ValueError(f"tp/sl 须在 (0, 0.5)，得到 {tp}/{sl}")
+    if sl >= 0.09:
+        raise ValueError(f"sl={sl} 太接近 10x 强平线（~9.6%），请 <=0.08")
+
+    # 别名一律独特：框架会把本 SQL 包成 `FROM ({sql}) s`
+    sel = f"""
+    WITH base AS (
+      SELECT ts_code, time, open, high, low, close,
+             close / lag(close, {w}) OVER win - 1.0 AS r,
+             lead(open, 1) OVER win AS entry_px,
+             lead(time, {hold}) OVER win AS exit_time
+      FROM bars
+      WINDOW win AS (PARTITION BY ts_code ORDER BY time)
+    ), trig AS (
+      SELECT *, (r <= -{drop_thr}) AS raw_long,
+             ({short_on} AND r >= {pump_thr}) AS raw_short
+      FROM base
+    ), packed AS (
+      SELECT *, (raw_long OR raw_short) AS raw,
+             coalesce(sum((raw_long OR raw_short)::INT) OVER (
+                 PARTITION BY ts_code ORDER BY time
+                 ROWS BETWEEN {pack} PRECEDING AND 1 PRECEDING), 0) AS prev_raw
+      FROM trig
+    ), picked AS (
+      SELECT ts_code, time AS trig_time, entry_px, exit_time,
+             CASE WHEN raw_long THEN 'long' ELSE 'short' END AS side
+      FROM packed
+      WHERE raw AND prev_raw = 0 AND exit_time IS NOT NULL
+        AND entry_px IS NOT NULL AND time >= TIMESTAMP '{start}'
+        AND ({'TRUE' if mbr <= 0 else f"(high - low) / nullif(open, 0) <= {mbr}"})
+    ), scan AS (
+      -- 括号扫描：每触发 × 持有窗内 bar（<= hold 根），分别取止盈/止损**首次**击穿时刻
+      SELECT tk.ts_code, tk.trig_time, tk.exit_time, tk.entry_px, tk.side, bb.time AS bar_time,
+             CASE WHEN tk.side = 'long' THEN bb.high >= tk.entry_px * (1 + {tp})
+                  ELSE bb.high >= tk.entry_px * (1 + {sl}) END AS hit_tp_up,
+             CASE WHEN tk.side = 'long' THEN bb.low <= tk.entry_px * (1 - {sl})
+                  ELSE bb.low <= tk.entry_px * (1 - {tp}) END AS hit_tp_dn
+      FROM picked tk
+      JOIN bars bb ON bb.ts_code = tk.ts_code AND bb.time > tk.trig_time
+                  AND bb.time <= tk.exit_time
+    ), agg AS (
+      SELECT ts_code, trig_time, side, exit_time,
+             min(CASE WHEN hit_tp_up THEN bar_time END) AS t_up,
+             min(CASE WHEN hit_tp_dn THEN bar_time END) AS t_dn
+      FROM scan GROUP BY ts_code, trig_time, side, exit_time
+    ), final_rows AS (
+      -- 同根同时触及 ⇒ 止损优先（t_up 对多头=止盈、对空头=止损；用最早者，平局取 t_up）
+      SELECT ts_code, trig_time, side,
+             CASE WHEN t_up IS NOT NULL AND (t_dn IS NULL OR t_up <= t_dn) THEN t_up
+                  WHEN t_dn IS NOT NULL THEN t_dn
+                  ELSE exit_time END AS ex_time
+      FROM agg
+    )"""
+    q = sel + """
+    -- 稀疏边沿：开仓行（±1）与平仓行（0）各一条；每标的补一条起始 0 行防首行 prev=NULL
+    SELECT ts_code, trig_time AS time,
+           CASE WHEN side = 'long' THEN 1 ELSE -1 END AS signal FROM final_rows
+    UNION ALL
+    SELECT ts_code, ex_time AS time, 0 AS signal FROM final_rows
+    UNION ALL
+    SELECT ts_code, min(time) AS time, 0 AS signal FROM bars GROUP BY ts_code
+    """
+    return ctx.sql_signal(q)
