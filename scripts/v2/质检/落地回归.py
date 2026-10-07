@@ -1216,12 +1216,12 @@ def case_FP02_changed_not_washed() -> list:
     def run():
         return mod.process(con, dom, [date(2026, 10, 1)], ['k'], 'fingerprint_log', False)
 
-    cur1, vb1, dup1 = run()
+    cur1, vb1, dup1, _sk1 = run()
     d1 = con.execute('SELECT digest FROM fingerprint_log WHERE freq=' + chr(39) + 'k' + chr(39)).fetchone()[0]
     con.execute('UPDATE t SET v = 2')
-    cur2, vb2, dup2 = run()
+    cur2, vb2, dup2, _sk2 = run()
     d2 = con.execute('SELECT digest FROM fingerprint_log WHERE freq=' + chr(39) + 'k' + chr(39)).fetchone()[0]
-    cur3, vb3, dup3 = run()
+    cur3, vb3, dup3, _sk3 = run()
     return [
         ('FP-02 首次建档 = new 且写回', cur1[0]['state'] == 'new' and bool(d1), cur1[0]['state'])
         ,
@@ -1236,6 +1236,60 @@ def case_FP02_changed_not_washed() -> list:
         ,
     ]
 
+
+def case_FP05_settled_only() -> list:
+    """GATE-NEW-05（2026-10-07）：指纹只收录**数据已定稿**的 (key, 日)。
+
+    修前 'exclude_today' 只排「当天」；**历史上的某天若也是 partial**（记录时那一天没走完），
+    日更补全后就会被误判成「源改历史」—— 2026-10-07 实测：基线写在 10-05 11:33（本地），
+    UTC 的 10-05 只走过 3.5 小时，1m 记了 2,060 行；补全后 14,400 行 ⇒ 门禁假报 4 处，
+    且那 4 处**正好**是本次刷新过的 4 个数据集（5m/15m 没刷新所以没报）。
+
+    修后：按 import_log 的 partial（**每个 symbol 取最新一条**）排除未定稿的 (key, 日)。
+    ⚠️ 只排 partial、**不排 fail** —— fail 多为「上市日之前」的结构性不可愈失败
+    （实测 funding 348 条/天、kline:5m 1 条/天），一并排除会让这些 key 永远进不了基线，
+    等于**静默关掉检测能力**，比假报更糟。本用例第 3 条断言就是钉这个。
+    """
+    import duckdb
+    from datetime import date
+    q = chr(39)
+    mod = _load('fp_b5', ROOT / 'scripts' / 'v2' / '质检' / '内容指纹.py')
+    con = duckdb.connect(':memory:')
+    con.execute('CREATE TABLE kline (ts TIMESTAMP, close DOUBLE, volume BIGINT, quote_volume DOUBLE)')
+    con.execute('CREATE TABLE import_log (dataset VARCHAR, symbol VARCHAR, freq VARCHAR, '
+                'trade_date DATE, status VARCHAR, created_at TIMESTAMP)')
+    con.execute('CREATE TABLE fingerprint_log (freq VARCHAR, trade_date DATE, n_rows BIGINT, '
+                'digest VARCHAR, computed_at TIMESTAMP)')
+    d1, d2, d3, d4 = '2026-10-03', '2026-10-04', '2026-10-05', '2026-10-06'
+    for d in (d1, d2, d3, d4):
+        con.execute('INSERT INTO kline VALUES (TIMESTAMP ' + q + d + ' 00:00:00' + q + ', 100.0, 5, 5.0)')
+    rows = [
+        ('kline', 'AAA', '1d', d1, 'ok', '2026-10-06 01:00:00'),
+        ('kline', 'AAA', '1d', d2, 'partial', '2026-10-05 03:00:00'),
+        ('kline', 'AAA', '1d', d3, 'fail', '2026-10-06 01:00:00'),
+        ('kline', 'AAA', '1d', d4, 'partial', '2026-10-05 03:00:00'),
+        ('kline', 'AAA', '1d', d4, 'ok', '2026-10-06 01:00:00'),
+    ]
+    for ds, sym, fq, d, st, ca in rows:
+        con.execute('INSERT INTO import_log VALUES (?, ?, ?, ?, ?, ?)',
+                    [ds, sym, fq, date.fromisoformat(d), st, ca])
+    dom = {'specs': {'kline:1d': 'SELECT count(*), 0, 0, 0, 0.0, 0.0 FROM kline '
+                                'WHERE CAST(ts AS DATE) = DATE ' + q + '{d}' + q},
+           'key_src': {'kline:1d': ('kline', '1d')}}
+    days = [date(2026, 10, 3), date(2026, 10, 4), date(2026, 10, 5), date(2026, 10, 6)]
+    cur, vb, dup, nsk = mod.process(con, dom, days, ['kline:1d'], 'fingerprint_log', False)
+    got = {str(r['date']): r['state'] for r in cur}
+    n_ledger = con.execute('SELECT count(*) FROM fingerprint_log').fetchone()[0]
+    return [
+        ('FP-05 全 ok 的日进基线', got.get(d1) == 'new', got),
+        ('FP-05 有 partial 的日**不进**基线', d2 not in got, got),
+        ('FP-05 只有 fail（无 partial）的日**仍进**基线 —— 排了等于关掉检测',
+         got.get(d3) == 'new', got),
+        ('FP-05 取每 symbol 最新一条（旧 partial 被后来的 ok 覆盖 ⇒ 算定稿）',
+         got.get(d4) == 'new', got),
+        ('FP-05 跳过条数被显式报出（防静默过度排除）', nsk == 1, 'skipped=%s' % nsk),
+        ('FP-05 账本只落定稿的 3 天', n_ledger == 3, 'ledger=%s' % n_ledger),
+    ]
 
 CASES = {
     "C-1 财务公告流四关键词共写": case_C1_ann_disclosure_multi_keyword,
@@ -1258,6 +1312,7 @@ CASES = {
     "CD-CR-04 加密逐标的覆盖判据": case_CDCR04_symbol_coverage,
     "AP-01 交易日历水平线 fail-closed": case_AP01_calendar_horizon,
     "GATE-NEW-02 指纹报警不洗白基线": case_FP02_changed_not_washed,
+    "GATE-NEW-05 指纹只收定稿日（partial 不进基线）": case_FP05_settled_only,
 }
 
 

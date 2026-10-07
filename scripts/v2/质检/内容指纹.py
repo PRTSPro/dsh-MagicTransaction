@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 r"""内容指纹（Q5/Q10 落地，2026-10-04）
 
 **要解决的问题**：数据源是免费网络源，**会静默改历史**（复权因子重算、财务修正、K 线重算、
@@ -18,6 +18,16 @@ r"""内容指纹（Q5/Q10 落地，2026-10-04）
 同一 (1min, 2026-09-29) 连跑四次得到**四个不同 digest**，照此上线会**天天假报**。
 故金额/收盘/费率一律先转整数再求和（整数加法可结合 ⇒ 与线程数无关）。
 
+**哪些日子进基线（2026-10-07 修订）**：只收录**数据已定稿**的 (数据集, 日)。
+  · 排「当前 UTC 日」（今天的 K 线还没走完）；
+  · 排「import_log 里还有 `partial` 的日子」—— 历史上的某天也可能是 partial
+    （记录时那天没走完），补全后就会被误判成「源改历史」。
+  · ⚠️ **只排 partial，不排 fail**：fail 多为「上市日之前」的结构性不可愈失败
+    （实测 funding 348 条/天），一并排除会让这些 key **永远进不了基线** ——
+    那是**静默关掉检测能力**，比假报更糟。
+  · 跳过条数在输出里**显式报出**（`未定稿=N` / JSON `skipped`）——
+    防止守卫过度排除而不自知。
+
 **分块**：按 --chunk 天一块「算 → 比 → 写」，因此 ① 有进度 ② 可中断续跑 ③ 单块失败不丢全部计算。
 
 **边界**：本脚本是**写方**，按硬约束 4 不得与对应域的日更/构建并发
@@ -34,7 +44,7 @@ import argparse
 import hashlib
 import json
 import sys
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 for _s in (sys.stdout, sys.stderr):
@@ -81,6 +91,12 @@ DOMAINS = {
     "crypto": {"lake": "crypto", "table": "fingerprint_log", "specs": _crypto_specs(),
                "days_sql": "SELECT DISTINCT CAST(ts AS DATE) AS d FROM kline WHERE freq='1d' ORDER BY d DESC",
                "days_note": "kline 1d 的 UTC 日",
+               # 指纹 key -> import_log 的 (dataset, freq)；freq=None 表示该 dataset 下不分 freq。
+               # ⚠️ 只有 **参与指纹的** 数据集才映射 —— long_short/open_interest/taker_ratio/
+               # symbol_meta 不进指纹，它们的 partial 与我们无关（多算会误排除）。
+               "key_src": {"kline:1m": ("kline", "1m"), "kline:5m": ("kline", "5m"),
+                           "kline:15m": ("kline", "15m"), "kline:1h": ("kline", "1h"),
+                           "kline:1d": ("kline", "1d"), "funding": ("funding", None)},
                # 🔴 2026-10-05 review GATE-NEW-01：crypto 的 1d 日期源**含当日未走完的 UTC 日**
                # （biz 侧取 import_log，天然不含当日 ⇒ 两域口径原本不对称）。基线于是记的是
                # provisional 快照，次日 ⑥b 一补完就判「历史改写」⇒ 每个日更周期末门禁红一次
@@ -106,13 +122,63 @@ def read_stored(con, table):
             con.execute("SELECT freq, trade_date, digest FROM %s" % table).fetchall()}
 
 
+def _unsettled(con, dom, days, keys):
+    """未定稿的 (key, 日) 集合：该 key 对应的 (dataset, freq) 在那一天还有 `partial` 行。
+
+    `partial` = 「记录时这一天还没走完」（加密日更的既有语义，见 加密质检.py）⇒ 数据**还会变**，
+    不该进指纹基线；否则补全那天就会被判成「源改历史」。
+
+    🔴 为什么要有这条（2026-10-07 实测）：GATE-NEW-01 加的 `exclude_today` 只排「当天」，
+    而**历史上的某一天也可能是 partial** —— 基线写在 2026-10-05 11:33（本地），当时 UTC 的
+    10-05 只走过 3.5 小时，于是基线记下 1m 只有 2,060 行；日更补全后 14,400 行 ⇒ 门禁假报 4 处。
+    实测那 4 处 = 本次刷新过的 4 个数据集（5m/15m 没刷新所以没报）—— 因果链完全对得上。
+
+    ⚠️ **只排 partial，不排 fail**：fail 多为「上市日之前」的结构性不可愈失败
+    （实测 funding 348 条/天、kline:5m 1 条/天，永远不会变 ok）。若一并排除，这两个 key
+    **永远进不了基线** —— 那是**静默关掉检测能力**，比假报更糟。
+
+    取「每个 symbol 的最新一条」而不是「有没有出现过 partial」：import_log 是**累加**的，
+    同一天会被多次抓取，早先的 partial 会被后来的 ok 覆盖（实测 10-05 的 1d：先 partial
+    后 ok，现在就该算定稿）。
+
+    ⚠️ 域无 `key_src`（如 biz —— 它的 import_log **根本没有 status 列**）⇒ 返回空集，行为不变。
+    """
+    key_src = dom.get("key_src")
+    if not key_src or not days:
+        return set()
+    dlist = ",".join("DATE '%s'" % d for d in days)
+    rows = con.execute(
+        "WITH latest AS ("
+        "  SELECT dataset, freq, CAST(trade_date AS DATE) AS d, symbol, status,"
+        "         row_number() OVER (PARTITION BY dataset, freq, trade_date, symbol"
+        "                            ORDER BY created_at DESC) AS rn"
+        "  FROM import_log WHERE CAST(trade_date AS DATE) IN (%s))"
+        " SELECT DISTINCT dataset, freq, d FROM latest WHERE rn = 1 AND status = 'partial'"
+        % dlist).fetchall()
+    bad = set()
+    for ds, fq, d in rows:
+        for key in keys:
+            src = key_src.get(key)
+            if not src:
+                continue
+            sds, sfq = src
+            if ds == sds and (sfq is None or fq == sfq):
+                bad.add((key, d))
+    return bad
+
+
 def process(con, dom, days, keys, table, no_write):
     stored = read_stored(con, table)
+    # 🔴 2026-10-07：**数据未定稿的日子不进基线**（判据见 _unsettled 的 docstring）。
+    # 这是「历史某天也可能是 partial」的正解 —— 原先只有 exclude_today 排当天，不够。
+    skip = _unsettled(con, dom, days, keys)
     cur, rows = [], []
     now = datetime.now()
     for key in keys:
         tmpl = dom["specs"][key]
         for d in days:
+            if (key, d) in skip:
+                continue   # 未定稿，跳过（不计入条数，见下方打印）
             n, v, ao, co, lo, hi = con.execute(tmpl.format(d=d)).fetchone()
             dg = digest_of(key, d, n, v, ao, co, lo, hi)
             old = stored.get((key, d))
@@ -127,7 +193,7 @@ def process(con, dom, days, keys, table, no_write):
         # 现口径：唯一性是**只读判据**，no-write 下照样算（实测两库当前均无重复）。
         _dup = con.execute("SELECT count(*)-count(DISTINCT (freq, trade_date)) FROM %s"
                             % table).fetchone()[0]
-        return cur, [], _dup
+        return cur, [], _dup, len(skip)
 
     import pandas as pd
     # 🔴 2026-10-05 review GATE-NEW-02：**changed 的键不写回** —— 旧 digest 留在账本里，
@@ -158,7 +224,7 @@ def process(con, dom, days, keys, table, no_write):
     # 注：rows 只含**本次真的写进去**的键（changed 不在内）⇒ 写后核对不会把保留的旧 digest 判成错
     dup = con.execute("SELECT count(*)-count(DISTINCT (freq, trade_date)) FROM %s"
                       % table).fetchone()[0]
-    return cur, verify_bad, dup
+    return cur, verify_bad, dup, len(skip)
 
 
 def run_domain(con, name, a, quiet=False):
@@ -175,8 +241,11 @@ def run_domain(con, name, a, quiet=False):
     days = [r[0] for r in con.execute(
         dom["days_sql"] + ("" if a.all else " LIMIT %d" % max(a.days, 1))).fetchall()]
     if dom.get("exclude_today"):
-        # 未走完的当日不进基线（见 DOMAINS 里的说明）；本地日期 >= UTC 日期 ⇒ 用本地今天即可
-        _cut = date.today().isoformat()
+        # 未走完的当日不进基线（见 DOMAINS 里的说明）；🔴 2026-10-07 修正：原注释写「本地日期 >= UTC 日期 ⇒ 用本地今天即可」——**这是错的**。
+        # 本地(UTC+8) 01:00 = UTC 前一天 17:00，此时本地日期比 UTC 日期**大一天**，
+        # 按本地日期截断会把**正在走的 UTC 那天**放进来（少排 8 小时）。
+        # crypto 域是 UTC 日 ⇒ 一律用 UTC 日期。
+        _cut = datetime.now(timezone.utc).date().isoformat()
         days = [d for d in days if str(d) < _cut]
     days = sorted(days)
     if not days:
@@ -184,18 +253,22 @@ def run_domain(con, name, a, quiet=False):
         return None
     keys = sorted(dom["specs"].keys())
     slabs = [days[i:i + a.chunk] for i in range(0, len(days), a.chunk)]
-    allcur, vb_all, dup = [], [], 0
+    allcur, vb_all, dup, skipped = [], [], 0, 0
     for si, slab in enumerate(slabs, 1):
-        cur, vb, d = process(con, dom, slab, keys, table, a.no_write)
+        cur, vb, d, nsk = process(con, dom, slab, keys, table, a.no_write)
+        skipped += nsk
         allcur += cur
         vb_all += vb
         dup = max(dup, d)
         if not quiet:
             ch = sum(1 for r in cur if r["state"] == "changed")
-            print("  [%s %d/%d] %s ~ %s  条=%d  改写=%d%s"
-                  % (name, si, len(slabs), slab[0], slab[-1], len(cur), ch,
+   # ⚠️ 标签**刻意不用「跳过」二字**：门禁 scan_verdict 的 _SKIP_PAT
+   # 是 (?:SKIP|未验|跳过)，会把这个健康域标成 +SKIP，每天顶一个噪声。
+   # 实测 2026-10-07：写「未定稿跳过=7」⇒ 门禁出现 内容指纹 ✓0 +SKIP。
+            print("  [%s %d/%d] %s ~ %s  条=%d  改写=%d  未定稿=%d%s"
+                  % (name, si, len(slabs), slab[0], slab[-1], len(cur), ch, nsk,
                      "  !! 写后核对不过 %d" % len(vb) if vb else ""), flush=True)
-    return {"domain": name, "days": len(days), "keys": keys, "chunks": len(slabs),
+    return {"domain": name, "days": len(days), "keys": keys, "chunks": len(slabs), "skipped": skipped,
             "cur": allcur, "verify_bad": vb_all, "dup": dup,
             "range": [str(days[0]), str(days[-1])]}
 
@@ -248,7 +321,7 @@ def main() -> int:
                           "data": {"domains": [{"domain": r["domain"], "days": r["days"],
                                                 "keys": len(r["keys"]), "chunks": r["chunks"],
                                                 "checked": len(r["cur"]),
-                                                "range": r["range"],
+                                                "range": r["range"], "skipped": r["skipped"],
                                                 "verify_failed": len(r["verify_bad"]),
                                                 "dup_rows": r["dup"]} for r in results],
                                    "checked": checked, "new": new, "changed": len(changed),
