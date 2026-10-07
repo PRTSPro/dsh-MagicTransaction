@@ -1,0 +1,185 @@
+# -*- coding: utf-8 -*-
+r'''回测 CLI（python -m strategy backtest）与管线自建 ind 快照的验收（2026-10-07 新增）。
+
+落地背景（用户设计意图）：成熟框架 + 策略体系应当做到**一条 CLI 命令 + 传参**直接出回测，
+而不是每次让 Agent 写 runner 脚本（2026-10-07 B2 两月窗口实测：为一次回测写了 6 个脚本，
+其中 5 个是在补框架本该给的东西）。本套件钉死三件事：
+  ① CLI 门面：参数校验 / 退出码 / envelope / help / 人读视图；
+  ② 端到端：CLI → 管线 → 引擎 → 九件套产物（含 window_perf / benchmarks / funnel 新块）；
+  ③ manage 两遍路径的 **ind 快照由管线自建**（消灭调用侧 prep_ind），且与显式 --ind 逐位一致。
+
+⚠️ 本套件要真业务库（2 只裸代码 × 1 个月窗口），与 test_crypto_manage 同属「真跑一次」档。
+跑法：python apps/strategy/tests/test_backtest_cli.py
+'''
+from __future__ import annotations
+
+import io
+import json
+import os
+import sys
+import tempfile
+from contextlib import redirect_stdout
+
+sys.path.insert(0, "E:/A-data/apps")
+
+from strategy import cli  # noqa: E402
+from strategy.sources import materialize_ind_lake  # noqa: E402
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SINGLE = os.path.join(HERE, "fixtures", "t_cli_single.py")
+MANAGED = os.path.join(HERE, "fixtures", "t_cli_managed.py")
+
+PASS = FAIL = 0
+
+
+def ok(desc: str, cond: bool, detail: object = '') -> None:
+    global PASS, FAIL
+    if cond:
+        PASS += 1
+        print(f'  [PASS] {desc}')
+    else:
+        FAIL += 1
+        print(f'  [FAIL] {desc}  {detail}')
+
+
+def run_cli(args: list):
+    """进程内跑一次 CLI，返回 (rc, stdout)。"""
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        rc = cli.main(list(args))
+    return rc, buf.getvalue()
+
+
+def _env(out: str) -> dict:
+    try:
+        return json.loads(out)
+    except Exception:
+        return {}
+
+
+def main() -> int:
+    print('[1] CLI 门面：参数校验 / 退出码 / envelope / help')
+    rc, _ = run_cli(['backtest', '--json'])
+    ok('缺 --strategy → rc=2', rc == 2, rc)
+    rc, out = run_cli(['backtest', '--strategy', 'no_such.py', '--json'])
+    e = _env(out)
+    ok('策略文件不存在 → bad_args（rc=2）',
+       rc == 2 and e.get('ok') is False and (e.get('error') or {}).get('code') == 'bad_args',
+       out.strip()[:120])
+    rc, out = run_cli(['backtest', '--strategy', SINGLE, '--wat', '1', '--json'])
+    ok('未知参数 → rc=2（不静默忽略）', rc == 2, out.strip()[:100])
+    for bad, desc in (('--mode nope', '非法 --mode'), ('--start 2026-9-1', '非法 --start'),
+                      ('--universe-mode xx', '非法 --universe-mode'),
+                      ('--capital 0', '非正 --capital'), ('--converge 0', '非法 --converge')):
+        rc, out = run_cli(['backtest', '--strategy', SINGLE] + bad.split() + ['--json'])
+        ok(f'{desc} → rc=2', rc == 2, out.strip()[:100])
+    rc, out = run_cli(['--help'])
+    ok('--help 列出 backtest 用法', rc == 0 and 'strategy backtest --strategy' in out)
+
+    with tempfile.TemporaryDirectory() as root:
+        print('[2] 端到端（单遍路径；真业务库，2 只裸代码 × 1 个月）')
+        rc, out = run_cli(['backtest', '--strategy', SINGLE, '--start', '20260901',
+                           '--end', '20260930', '--out-dir', os.path.join(root, 'w_single'),
+                           '--report-root', root, '--json'])
+        ok('端到端 rc=0（CLI → 管线 → 引擎 → 九件套）', rc == 0, out.strip()[-400:])
+        if rc != 0:
+            print('  [SKIP] 端到端未跑通 —— 跳过后续断言（避免 None==None 的假绿）')
+        else:
+            d = _env(out).get('data') or {}
+            ok('JSON 回报 run_dir / perf / window_perf / funnel / benchmarks',
+               all(k in d for k in ('run_dir', 'perf', 'window_perf', 'funnel', 'benchmarks')),
+               list(d.keys())[:14])
+            ok('缺省五件套记进 cli_defaulted（可审计，不冒充显式传参）',
+               sorted(d.get('cli_defaulted') or []) ==
+               ['capital', 'converge', 'defer_max', 'fill_mode', 'sell_fill'], d.get('cli_defaulted'))
+            ep = d.get('effective_params') or {}
+            ok('实生效口径 = 文档五件套',
+               ep.get('fill_mode') == 'next_open' and ep.get('sell_fill') == 'close'
+               and str(ep.get('defer_max')) == '3' and ep.get('capital') == 100000.0, ep)
+            wp, pf, fn = d.get('window_perf') or {}, d.get('perf') or {}, d.get('funnel') or {}
+            ok('window_perf 与 engine 口径分列（obs = 整段 bars 长度）',
+               wp.get('engine_scope_days') == pf.get('obs') and wp.get('days') is not None,
+               (wp.get('engine_scope_days'), pf.get('obs')))
+            ok('窗口收益 == 引擎总收益（稀释只影响年化/夏普，不动收益）',
+               wp.get('total_return') is not None
+               and abs(wp['total_return'] - pf['total_return']) < 2e-6,   # 引擎 perf 为 6 位舍入
+               (wp.get('total_return'), pf.get('total_return')))
+            ok('funnel 自洽（物化码 2；成交数 = stats.trades）',
+               fn.get('codes_materialized') == 2
+               and fn.get('trades') == (d.get('stats') or {}).get('trades'), fn)
+            rd = d.get('run_dir')
+            files = sorted(os.listdir(rd)) if rd and os.path.isdir(rd) else []
+            for name in ('metrics.json', 'run.json', 'report.md', 'trades.json',
+                         'equity_curve.csv', 'benchmark_curve.csv', 'decisions_final.parquet'):
+                ok(f'产物 {name}', name in files, files)
+            m = {}
+            if rd and os.path.exists(os.path.join(rd, 'metrics.json')):
+                m = json.load(open(os.path.join(rd, 'metrics.json'), encoding='utf-8'))
+            ok('metrics.json 三新块齐', all(k in m for k in ('window_perf', 'funnel', 'benchmarks')),
+               list(m.keys())[:16])
+            ok('基准口径随 universe_mode 标注（无 in_universe ⇒ 并集口径）',
+               '并集' in ((m.get('benchmarks') or {}).get('pool_equal_weight') or {}).get('basis', ''),
+               m.get('benchmarks'))
+            rep = ''
+            if rd and os.path.exists(os.path.join(rd, 'report.md')):
+                rep = open(os.path.join(rd, 'report.md'), encoding='utf-8').read()
+            ok('report.md 三新章齐（窗口口径 / 基准对照 / 信号漏斗）',
+               all(s in rep for s in ('## 窗口口径绩效（本区间）', '## 基准对照（区间累计收益）', '## 信号漏斗')),
+               [ln for ln in rep.splitlines() if ln.startswith('## ')])
+        rc, out = run_cli(['backtest', '--strategy', SINGLE, '--start', '20260901', '--end', '20260930',
+                           '--out-dir', os.path.join(root, 'w_single_h'),
+                           '--report-root', os.path.join(root, 'rep_h')])
+        ok('人读视图（非 --json）含窗口口径 / 漏斗 / 缺省提示',
+           rc == 0 and '窗口口径' in out and '漏斗' in out and '五件套缺省' in out, out.strip()[:240])
+
+        print('[3] manage 两遍路径：管线自建 ind 快照（消灭调用侧 prep_ind）')
+        out1 = os.path.join(root, 'w_auto')
+        rc, out = run_cli(['backtest', '--strategy', MANAGED, '--start', '20260901',
+                           '--end', '20260930', '--out-dir', out1, '--json'])
+        ok('manage 策略不给 --ind 也能跑（ind 由管线自建）', rc == 0, out.strip()[-400:])
+        if rc != 0:
+            print('  [SKIP] [3]/[4] 依赖端到端，已跳过')
+        else:
+            ind_auto = os.path.join(out1, 'inputs', 'ind.day.parquet')
+            ok('自建 ind 快照落盘', os.path.exists(ind_auto), ind_auto)
+            d1 = _env(out).get('data') or {}
+            rc2, out2 = run_cli(['backtest', '--strategy', MANAGED, '--start', '20260901',
+                                 '--end', '20260930', '--out-dir', os.path.join(root, 'w_explicit'),
+                                 '--ind', ind_auto, '--json'])
+            ok('显式 --ind 同样 rc=0', rc2 == 0, out2.strip()[-300:])
+            d2 = _env(out2).get('data') or {}
+            ok('自建 ind 与显式 --ind **逐位一致**（perf 全等且非空）',
+               bool(d1.get('perf')) and (d1.get('perf') or {}) == (d2.get('perf') or {}),
+               (d1.get('perf'), d2.get('perf')))
+            print('[4] materialize_ind_lake 单元（列契约 / 行数守恒）')
+            bars = os.path.join(out1, 'inputs', 'bars.day.parquet')
+            from strategy.loader import load
+            ind2 = materialize_ind_lake(load(MANAGED), bars, os.path.join(root, 'ind_unit'))
+            import duckdb
+            con = duckdb.connect()
+            cols = [r[0] for r in con.execute(f"DESCRIBE SELECT * FROM read_parquet('{ind2}')").fetchall()]
+            nb = con.execute(f"SELECT count(*) FROM read_parquet('{bars}')").fetchone()[0]
+            ni = con.execute(f"SELECT count(*) FROM read_parquet('{ind2}')").fetchone()[0]
+            con.close()
+            ok('列契约齐（close / ma5 / pct_chg / kdj_j / atr_14）',
+               all(c in cols for c in ('close', 'ma5', 'pct_chg', 'kdj_j', 'atr_14')), cols)
+            ok('行数守恒（整表 COPY，不截断）', nb == ni, (nb, ni))
+            print('[5] 财务类 fin_sql 的环境装配（与 ctx 同源；2026-10-07 修的潜伏缺口）')
+            # 初版 materialize_ind_lake 只挂指标库 ⇒ 引用 fin_ttm_ev 的 fin_sql 直接 CatalogException。
+            # 判据：**不能是「表不存在」**（表在 = 环境装配生效）；财务事件表水位过期属数据侧、不算本项失败。
+            pe = os.path.abspath(os.path.join(HERE, '..', 'examples', 'ashare', 'pe_gap_np_growth2.py'))
+            from strategy.loader import load as _load
+            try:
+                p5 = materialize_ind_lake(_load(pe), bars, os.path.join(root, 'ind_fin'))
+                ok('财务类 fin_sql 物化成功（fin_ttm_ev 可见）', os.path.exists(p5), p5)
+            except Exception as e:                       # noqa: BLE001
+                msg = f'{type(e).__name__}: {e}'
+                ok('财务类 fin_sql：至少不是「表不存在」（环境装配已生效）',
+                   'does not exist' not in msg, msg[:200])
+
+    print(f'\n结果：PASS={PASS} FAIL={FAIL}')
+    return 1 if FAIL else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

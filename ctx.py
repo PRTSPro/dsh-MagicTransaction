@@ -183,15 +183,11 @@ class StrategyContext:
         else:
             con.register("bars", self._bars)
         if self._ind_sql is not None:
-            # 直连模式（2026-09-28）：挂财务库 → 事件表别名视图 → 衍生视图 → 字段校验
-            from .dblink import (attach_fin, attach_ind, check_point_freshness,
-                                 fin_point_alias_sql)
-            attach_fin(con)
-            # 指标库由框架挂载（别名 indlake）——fin_sql 写 `indlake.ind_day` 即可，
-            # 不必在 SQL 里硬编码 lake 路径（2026-09-30 池资产化：路径源收敛到 dblink/lakedb）
-            attach_ind(con, alias="indlake")
-            check_point_freshness(con)
-            con.execute(fin_point_alias_sql())
+            # 直连模式（2026-09-28）：环境装配（财务库/指标库/财务 PIT 视图）→ 衍生视图 → 字段校验
+            # ⚠️ 装配**与 sources.materialize_ind_lake 共用同一个函数**（2026-10-07 抽自本处）：
+            #    两处各写一遍时物化路径漏了财务侧 ⇒ 财务类 fin_sql 报「表不存在」（见该函数注释）。
+            from .dblink import build_ind_env
+            build_ind_env(con)
             con.execute(self._ind_sql)
             ind_cols = {r[0] for r in con.execute("DESCRIBE ind").fetchall()}
             missing = [f for f in self._requires.get("fields") or ()

@@ -122,6 +122,28 @@ def main() -> int:
            isinstance(_rj.get("capital"), (int, float)), _rj.get("capital"))
         ok("run.json 含 index_code",
            json.load(open(os.path.join(rd, "run.json"), encoding="utf-8")).get("index_code") == "000300.SH")
+        # ---- 2026-10-07 产物增强：窗口口径绩效 / 基准数值 / 信号漏斗 三新块 ----
+        ok("metrics.json 含 window_perf（窗口口径收益/年化/夏普）",
+           isinstance(m.get("window_perf"), dict)
+           and m["window_perf"].get("days") == 1
+           and abs((m["window_perf"].get("total_return") or 0) - 0.5) < 1e-9, m.get("window_perf"))
+        ok("window_perf 标出引擎口径（obs）与稀释标志",
+           all(k in (m.get("window_perf") or {})
+               for k in ("engine_scope_days", "diluted_by_engine_scope", "annualized_geom", "annualized_arith")),
+           m.get("window_perf"))
+        ok("metrics.json 含 benchmarks 数值（同池等权 + 指数）",
+           ((m.get("benchmarks") or {}).get("pool_equal_weight") or {}).get("return") is not None
+           and any(k.startswith("index_") for k in (m.get("benchmarks") or {})), m.get("benchmarks"))
+        ok("benchmarks 标注口径（无 in_universe ⇒ 并集）",
+           "并集" in (((m.get("benchmarks") or {}).get("pool_equal_weight") or {}).get("basis") or ""),
+           m.get("benchmarks"))
+        ok("metrics.json 含 funnel（成交/拒单/期末持仓自洽）",
+           isinstance(m.get("funnel"), dict) and m["funnel"].get("trades") == 10
+           and m["funnel"].get("open_positions_end") == 1, m.get("funnel"))
+        ok("report.md 三段新章齐（窗口口径 / 基准对照 / 信号漏斗）",
+           all(s in rep for s in ("## 窗口口径绩效（本区间）", "## 基准对照（区间累计收益）", "## 信号漏斗")),
+           [ln for ln in rep.splitlines() if ln.startswith("## ")])
+        ok("A 股报告仍不含资金费段（schema 不被新章带偏）", "资金费" not in rep)
         # 缺指数库 → 回归两列（不阻断）
         rd2 = write_run_artifacts(res, strategy_path=sfile, strategy_name="t_strat", out_dir=root,
                                   report_root=root, start="20240116", end="20260828",

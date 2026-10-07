@@ -45,6 +45,9 @@ SUITES = [
     # 加密域靠同一形态的网抓出 4 个真 bug，而 A 股此前只有自证式单测。
     ("ashare_xcheck", "test_ashare_xcheck.py",
      "A 股跨实现差分（撮合引擎 ↔ 收益率路径 oracle；单标的买入持有，逐点 1e-9）"),
+    # 2026-10-07：把「跑一次回测」从"写脚本"变成"一条 CLI 命令"的那一轮 —— 门面/端到端/自建 ind 快照。
+    ("backtest", "test_backtest_cli.py",
+     "回测 CLI（参数校验/退出码/envelope/人读）+ 端到端九件套 + manage 自建 ind 快照逐位一致"),
 ]
 
 

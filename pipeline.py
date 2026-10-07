@@ -422,12 +422,25 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         # "lake2" 保留为等价别名（历史写法），语义与 "lake" 完全相同。
         bars, bars_src_meta = materialize_bars_lake(
             strat, out_dir, period=(start, end), universe_mode=universe_mode)
-        # 衍生视图 SQL（ctx 现场建 ind）—— 仅当调用侧**未**给 ind 快照时才读：
-        # ctx 里 ind（快照）与 ind_sql（fin_sql 视图）互斥（构造期校验），而 manage 的
-        # ctx.bars()/ctx.field() 只认 ind 快照；故 pl["ind"] 是「直连视图 / 快照」二选一的
-        # 显式开关，给了快照就不再要求策略声明 fin_sql（缺 fin_sql 的策略也能跑 bars="lake"）。
-        if not pl.get("ind"):
+        if not pl.get("ind") and strat.manage is not None and market == "ashare":
+            # 🔴 **manage 的 ind 快照内建**（2026-10-07）：`managed.py::_ensure_bars` 只认
+            # 独立连接里 read_parquet 的 ind parquet，而下面 `ind_sql` 建的只是**视图**
+            # （活在 ctx 自己的连接里，跨连接不可见）⇒ 直连 + manage 的调用侧此前都得
+            # 复刻一遍 prep_ind（`工作区\\B2专用池_20260930\\_14_backtest.py` 的临时绕行，
+            # 见 `报告\\回测\\b2_lowvol\\NOTES.md` §六.2）。现在由管线自己物化：
+            # 调用侧一行 `run_backtest_pipeline({"strategy":…, "bars":"lake", …})` 即可，
+            # 不必知道 ind 快照这回事（CLI `strategy backtest` 也吃这条路径）。
+            # 仅在**两遍（manage）路径**生效：单遍路径继续用视图，逐位不变（零回归）。
+            from .sources import materialize_ind_lake
+            _ind_auto = materialize_ind_lake(strat, bars, out_dir)
+            pl["ind"] = _ind_auto
+            keep["ind"] = _ind_auto          # 产物留痕（metrics.json 的 ind 路径）
+        elif not pl.get("ind"):
             ind_sql = lake_ind_sql(strat)
+        # ctx 里 ind（快照）与 ind_sql（fin_sql 视图）**互斥**（构造期校验）：
+        #   · 单遍路径 / 非 manage → ind_sql 视图（既有行为，逐位不变）；
+        #   · 两遍（manage）路径 → 上面内建的 ind 快照（pl["ind"] 非空 → 这里不再读视图）；
+        #   · 调用侧显式传 pl["ind"] → 尊重调用侧（研究/对拍可自带快照）。
     elif is_kline_spec(bars_in):
         raise BadArgs(KLINE_RETIRED_MSG)       # fail fast（入口在 sources.materialize_bars 内同样兜底）
     else:
@@ -491,7 +504,17 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     # ---------- 单遍路径（无 manage：零回归） ----------
     if strat.manage is None:
         dec = str(out_dir / "decisions.parquet")
-        info = run_to_parquet(strat, bars, dec, ind=pl.get("ind"), ind_sql=ind_sql)
+        # 🔴 **加密单遍也必须走目标方向协议**（2026-10-07 修，实测踩到）：
+        # 此前单遍路径恒 `allow_short=False`（A 股边沿语义：1→0 = 'sell'），而加密引擎里
+        # `sell` = **目标持空**（空仓 sell = 开空）⇒ 只要有一笔买入被引擎拒单
+        # （实测 `max-positions` 满仓 37 笔拒单），它配对的那条 'sell' 就**变成开空**：
+        # 实测 4 个月 run：open 记录 **64 笔 sell / 48 笔 buy**，平空那侧均值 −160.5
+        # （策略从"急跌接多"被静默改成"追跌做空"）。带 `allow_short=True` 后，
+        # 平仓类决策全部带 `reduce_only`（见 runner 的同名注释），空仓/同向一律**拒单**
+        # 而不是反向开仓 —— 与两遍路径（2026-10-03 C-2 修复）口径一致。
+        # A 股传 False ⇒ SQL 与输出 schema **逐位不变**。
+        info = run_to_parquet(strat, bars, dec, ind=pl.get("ind"), ind_sql=ind_sql,
+                              allow_short=(market == "crypto"))
         if start or end:
             # 单遍路径决策裁剪（2026-09-25 补齐，对齐两遍 _clip 语义）：信号 SQL 仍可
             # 全量算（含预热状态演化），窗外决策不进引擎；冷启动语义由策略信号自己声明
@@ -500,6 +523,8 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
             d0 = pd.read_parquet(dec)
             _clip(d0).to_parquet(dec)
             info["rows"] = int(len(_clip(d0)))
+        # 信号漏斗（2026-10-07 产物增强）：单遍路径的"信号数" = 裁剪后决策行数
+        signals_info = {"rows": int(info.get("rows") or 0)}
         if is_intraday_lake_spec(intraday_in):   # 分钟快照：种子=决策行 (码, 日) 对（业务层双视图）
             import pandas as pd
             _d = pd.read_parquet(dec)
@@ -538,6 +563,8 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
             "bars_intraday": bars_intraday,   # 物化后的实际路径（来源 spec 在 keep 里已被覆盖）
             "decisions": dec,
             "decision_rows": info["rows"],
+            # 信号漏斗原始计数（2026-10-07）：产物层据此 + stats/manage 装配 funnel
+            "signals": signals_info,
             "signal_seconds": round(info["seconds"], 3),
             "bars_source": bars_src_meta,
             "perf": d["perf"],
@@ -606,6 +633,8 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         _no_entry_msg = "信号未产生任何买入边沿（entries 无 buy 行）"
     if buys.empty:
         raise BadArgs(_no_entry_msg)
+    # 信号漏斗（2026-10-07 产物增强）：entries_df = 窗口内边沿（买卖都算），buys = 开仓边沿
+    signals_info = {"rows": int(len(entries_df)), "buy_edges": int(len(buys))}
     entries_buy = str(out_dir / "entries_buy.parquet")
     write_decisions(buys, bars, entries_buy, t_ty=t_ty)
     if t_ty is None:
@@ -718,6 +747,8 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         "decisions": final_path,
         "entries": entries,
         "decision_rows": info["rows"],
+        # 信号漏斗原始计数（2026-10-07）：产物层据此 + stats/manage 装配 funnel
+        "signals": signals_info,
         "signal_seconds": round(info["seconds"], 3),
         "bars_source": bars_src_meta,
         "perf": d["perf"],

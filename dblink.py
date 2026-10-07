@@ -210,6 +210,32 @@ def fin_point_alias_sql() -> str:
         "CREATE OR REPLACE TEMP VIEW fin_share_ev AS SELECT * FROM fin2.fin_share_ev;")
 
 
+def build_ind_env(con, *, bars_path: str | None = None, with_fin: bool = True) -> None:
+    r"""**会话级衍生列环境装配（唯一实现）**：bars 视图 → 财务库 → 指标库 → 财务 PIT 事件视图。
+
+    谁在用（2026-10-07 抽出，此前**两处各写一遍**）：
+      · `ctx.py::_open_con`（直连视图路径：随后执行策略 CONFIG 的 fin_sql 建视图 `ind`）；
+      · `sources.materialize_ind_lake`（快照物化路径：同环境下把 `ind` COPY 成 parquet）。
+
+    🔴 为什么必须共用：两处装配一旦漂移，**症状是「表不存在」而不是口径错**，很难联想。
+    2026-10-07 实测：`materialize_ind_lake` 初版只挂了指标库 ⇒ 财务类 fin_sql
+    （`pe_gap_ind.sql` 引用 `fin_ttm_ev`）在 manage 路径直接 `CatalogException:
+    Table with name fin_ttm_ev does not exist`；当时现役 manage 策略都用 bars+indlake 型
+    fin_sql，所以是**潜伏缺口**（今天不炸、明天接财务列就炸）。
+
+    `bars_path=None` 表示调用侧已自行准备 `bars`（如 ctx 的 DataFrame 模式 / 已建视图）。
+    """
+    if bars_path is not None:
+        con.execute(f"CREATE OR REPLACE VIEW bars AS SELECT * FROM read_parquet({_q(str(bars_path))})")
+    if with_fin:
+        attach_fin(con)
+    # 指标库由框架挂载（别名 indlake）——fin_sql 写 indlake.ind_day 即可，不必硬编码 lake 路径
+    attach_ind(con, alias="indlake")
+    if with_fin:
+        check_point_freshness(con)          # 水位过期即 bad_args（不静默用旧财务数据）
+        con.execute(fin_point_alias_sql())  # fin_ttm_ev / fin_share_ev 会话级视图
+
+
 def check_point_freshness(con) -> dict:
     """事件表新鲜度：水位（建表时 tsh_* 最大公告日）< 现值 → 过期报错。
 

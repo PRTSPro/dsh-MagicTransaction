@@ -436,6 +436,40 @@ def lake_ind_sql(strat) -> str:
     return path.read_text(encoding="utf-8")
 
 
+def materialize_ind_lake(strat, bars_path, out_dir, *, ind_sql: str | None = None) -> str:
+    r"""bars="lake" 直连：把 fin_sql 衍生视图物化成 **ind parquet 快照**（2026-10-07 新增）。
+
+    **为什么需要**：`managed.py::_ensure_bars`（manage 的 `ctx.bars()/ctx.field()` 数据源）
+    只认**独立内存连接里 read_parquet 的 ind parquet**；而管线原先只给 ctx 建 fin_sql 的
+    ind **视图**（视图活在该连接里，跨连接不可见）⇒ 直连模式 + manage 策略缺指标列。
+    此前每个调用侧都得自己复刻这段（工作区\B2专用池_20260930\_14_backtest.py::prep_ind），
+    2026-10-07 收进框架：pipeline 在 A 股两遍（manage）路径**自动调用**，调用侧不再显式传 ind。
+
+    口径要点：
+      · `bars` 视图 = **同一个** bars parquet（与信号/成交同源，杜绝两套价格口径）；
+      · 执行策略自己的 `fin_sql`（CREATE OR REPLACE VIEW ind），再把 ind 整表 COPY 成 parquet；
+      · 只读挂载指标库（`ducklake_ind`；fin_sql 里的 `indlake.ind_day` 前缀即此别名）。
+    """
+    sql = ind_sql if ind_sql is not None else lake_ind_sql(strat)
+    dest = Path(out_dir) / "inputs"
+    dest.mkdir(parents=True, exist_ok=True)
+    (dest / "tmp").mkdir(exist_ok=True)
+    out = str(dest / "ind.day.parquet")
+    con = duckdb.connect(":memory:")
+    con.execute("SET threads=4; SET memory_limit='4GB'")   # AGENTS.md 硬约束 8：4GB 级起步
+    con.execute(f"SET temp_directory={_q(str(dest / 'tmp'))}")
+    try:
+        # 环境装配与 ctx.py::_open_con **共用同一实现**（2026-10-07）：财务库/指标库/财务 PIT 视图
+        # 一处漏挂就会以「表不存在」炸在财务类 fin_sql 上（初版实测，见 dblink.build_ind_env 注释）。
+        dblink.build_ind_env(con, bars_path=str(bars_path))
+        con.execute(sql)
+        con.execute(f"COPY (SELECT * FROM ind ORDER BY ts_code, time) TO {_q(out)} (FORMAT PARQUET)")
+    finally:
+        con.close()
+    return out
+
+
+
 
 # ---------------------------------------------------------------- lake2：双视图（信号/撮合分离）
 

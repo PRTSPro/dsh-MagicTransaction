@@ -326,6 +326,63 @@ def main() -> int:
                    "period": ("20260101", "20261002")}),
                "不一致")
 
+    # 🔴 `crypto-single-pass-orphan-short`（2026-10-07 实测修复）：**单遍路径**（无 manage）
+    # 的加密决策必须走**目标方向协议**（`allow_short=True`）⇒ 平仓类带 `reduce_only`。
+    # 修前单遍恒 `allow_short=False`：买入被引擎拒单（`max-positions` 满仓）后，与之配对的
+    # 那条 `'sell'` 在加密引擎里 = **开空** ⇒ 策略从"急跌接多"被静默改成"追跌做空"
+    # （实测 4 个月 run：open 记录 64 笔 sell / 48 笔 buy、平空侧均值 −160.5、总收益 −9.5%；
+    #  修后同一窗口 open 全为 buy、+1.90%）。
+    print("== 9. 单遍加密路径：平仓决策必须带 reduce_only（孤儿空头回归）==")
+    sp_strat = Path(tempfile.gettempdir()) / "_crypto_sparse.py"
+    sp_strat.write_text(
+        "CONFIG = {'name':'sp','freq':'5min','period':['20260901','20261004'],"
+        "'universe':['crypto:BTCUSDT']}\n"
+        "REQUIRES = {'fields': [], 'warmup_bars': 0}\n"
+        "def signals(ctx):\n"
+        "    return ctx.sql_signal(\n"
+        "        \"SELECT ts_code, time, 1 AS signal FROM bars \"\n"
+        "        \"WHERE time = (SELECT min(time) FROM bars) \"\n"
+        "        \"UNION ALL \"\n"
+        "        \"SELECT ts_code, time, 0 AS signal FROM bars \"\n"
+        "        \"WHERE time = (SELECT max(time) FROM bars)\")\n",
+        encoding="utf-8")
+    seen_dec: list[str] = []
+
+    def _spy_dec(exe, b, d, fm, dm, extra=None):
+        seen_dec.append(str(d))
+        raise BadArgs("__STOP__")     # 拦在真正调用引擎之前（决策已落盘）
+
+    _pl._run_exe = _spy_dec
+    try:
+        try:
+            _pl.run_backtest_pipeline({
+                "strategy": str(sp_strat), "bars": "crypto:5m",
+                "out_dir": str(TMP / "sparse"), "report_root": None,
+                "period": ("20260901", "20261004")})
+        except BadArgs:
+            pass
+    finally:
+        _pl._run_exe = real_run
+    import duckdb as _dd
+    _rows: list = []
+    if seen_dec:
+        _c = _dd.connect()
+        try:
+            _cols = [r[0] for r in _c.execute(
+                "DESCRIBE SELECT * FROM read_parquet('%s')" % Path(seen_dec[0]).as_posix()).fetchall()]
+            if "reduce_only" in _cols:
+                _rows = _c.execute(
+                    "SELECT action, reduce_only FROM read_parquet('%s') "
+                    "WHERE action <> 'hold'" % Path(seen_dec[0]).as_posix()).fetchall()
+        finally:
+            _c.close()
+    ok("单遍加密决策**带 reduce_only 列**（= 走了目标方向协议）",
+       bool(_rows) and any(r[0] == "sell" for r in _rows), f"rows={_rows}")
+    ok("🔴 平仓腿 reduce_only=True（空仓/同向会被拒单，而不是反向开空）",
+       any(r[0] == "sell" and r[1] is True for r in _rows), f"rows={_rows}")
+    ok("开仓腿 reduce_only=False", any(r[0] == "buy" and r[1] is False for r in _rows),
+       f"rows={_rows}")
+
     print(f"\n结果：PASS={PASS} FAIL={FAIL}")
     return 1 if FAIL else 0
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 from typing import Any
 
 from .errors import BadArgs, StrategyError
@@ -25,6 +26,20 @@ strategy —— A-data 策略层 CLI（阶段 5：研发循环）
    否则报 "No module named strategy"（2026-09-30 CLI 审计 P2-4 登记）。
 
 用法：
+  回测（★ 一条命令跑完整管线：数据源 → 信号 → manage 两遍收敛 → 引擎撮合 → 九件套产物）
+  python -m strategy backtest --strategy <策略文件>
+                              [--pool pool:<池名>[,<池名2>|ts_code ...]]   # 缺省用策略 CONFIG.universe
+                              [--start YYYYMMDD] [--end YYYYMMDD]          # 缺省用 CONFIG.period
+                              [--params '<JSON>'] [--params-file F]        # params_override（键须已声明）
+                              [--universe-mode union|daily]                # 区间制池逐日成分用 daily
+                              [--fill-mode next_open] [--sell-fill close] [--defer-max 3]
+                              [--capital 100000] [--converge 4] [--max-positions N]
+                              [--bars lake] [--ind F] [--out-dir DIR] [--report-root DIR]
+                              [--no-report] [--json]
+      缺省即文档五件套（next_open/close/3/1e5/converge=4）；未显式指定的项在 --json 的
+      `cli_defaulted` 里回报。manage 策略要的 ind 快照由管线自建，调用侧无需准备。
+      产物：报告/回测/<策略名>/<时刻>_<区间>_<模式>/（九件套），可 `runs list` 检索。
+
   python -m strategy loop init    --work <dir> --name <n> [--baseline-id ID] [--json]
   python -m strategy loop status  --work <dir> [--json]
   python -m strategy loop resume  --work <dir> [--json]
@@ -168,6 +183,41 @@ def _print_human(cmd: str, data: dict[str, Any]) -> None:
                   f"列 {','.join(ind.get('columns') or [])}")
         print(f"区间 {data.get('period')}  耗时 {data.get('seconds')}s  "
               f"manifest {data.get('manifest')}")
+    elif cmd == "backtest":
+        p = data.get("perf") or {}
+        s = data.get("stats") or {}
+        w = data.get("window_perf") or {}
+        f = data.get("funnel") or {}
+        print(f"回测完成：{data.get('strategy_name')}  {data.get('start') or '?'}~{data.get('end') or '?'}  "
+              f"{'池 ' + ','.join(data['universe']) if data.get('universe') else '（策略 CONFIG.universe）'}"
+              f"  耗时 {data.get('seconds')}s")
+        _ad = int(p.get("annual_days") or 244)
+        print(f"  引擎口径：总收益 {(p.get('total_return') or 0) * 100:+.2f}%  "
+              f"年化({_ad}日) {(p.get('annualized') or 0) * 100:+.2f}%  "
+              f"回撤 {(p.get('max_drawdown') or 0) * 100:.2f}%  夏普 {p.get('sharpe')}")
+        _sh = w.get("sharpe")
+        print(f"  窗口口径：总收益 {(w.get('total_return') or 0) * 100:+.2f}%  "
+              f"年化(几何,{_ad}日) {(w.get('annualized_geom') or 0) * 100:+.2f}%  "
+              f"夏普 {'—' if _sh is None else _sh}  "
+              f"回撤 {'—' if w.get('max_drawdown') is None else format(-w['max_drawdown'] * 100, '.2f') + '%'}"
+              f"  （{w.get('days')} 个交易日）")
+        if w.get("diluted_by_engine_scope"):
+            print(f"    ⚠ 引擎 perf 在整段 bars（{w.get('engine_scope_days')} 个交易日，含区间前空仓平坦段）上算，"
+                  f"短窗口请以窗口口径为准")
+        print(f"  成交 {s.get('trades')} / 拒单 {s.get('rejects')}  胜率 {format((s.get('win_rate') or 0) * 100, '.2f')}%"
+              f"  期末权益 {s.get('equity_final')}  费用 {s.get('total_fees')}")
+        for _k, _b in (data.get("benchmarks") or {}).items():
+            _lbl = "同池等权" if _k == "pool_equal_weight" else _k.replace("index_", "指数 ")
+            print(f"  基准 {_lbl}：{( _b.get('return') or 0) * 100:+.2f}%")
+        if f:
+            print(f"  漏斗：物化码 {f.get('codes_materialized')} → 信号边沿 "
+                  f"{f.get('buy_edges') if f.get('buy_edges') is not None else f.get('entries_rows')} → "
+                  f"成交 {f.get('trades')} / 拒单 {f.get('rejects')} → 期末持仓 {f.get('open_positions_end')} 只")
+        if data.get("cli_defaulted"):
+            print(f"  ★ 未显式指定的口径项（由 CLI 五件套缺省填入）：{', '.join(data['cli_defaulted'])}")
+        if data.get("report_error"):
+            print(f"  ⚠ 产物落盘失败：{data['report_error']}")
+        print(f"  产物：{data.get('run_dir') or data.get('out_dir')}")
     elif cmd == "returns":
         m = data.get("metrics") or {}
         ann = m.get("annual_return", m.get("annualized"))
@@ -261,6 +311,8 @@ def main(argv: list[str] | None = None) -> int:
             return _study(argv[1:], cmd, as_json)
         if argv and argv[0] == "snapshot":
             return _snapshot(argv[1:], cmd, as_json)
+        if argv and argv[0] == "backtest":
+            return _backtest(argv[1:], cmd, as_json)
         if argv and argv[0] == "returns":
             return _returns(argv[1:], cmd, as_json)
         raise BadArgs(f"未知命令 {argv[0]}（python -m strategy --help）")
@@ -271,6 +323,163 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as e:  # noqa: BLE001 —— 兜底对齐退出码 3
         return _err(cmd or "strategy", "error", f"{type(e).__name__}: {e}", as_json, 3)
 
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
+    r"""backtest 子命令：**一条命令跑完整回测管线**（2026-10-07 新增）。
+
+    为什么要有：`run_backtest_pipeline(pl)` 一直是**纯 Python API** —— 技能里的模板也是
+    一段 Python 代码，于是「跑一次回测」的自然产物就是「写一个脚本」：脚本不可检索、
+    口径靠人抄（2026-10-07 B2 两月窗口实测：为一次回测写了 6 个脚本，其中 5 个是在
+    补框架该给的东西）。本子命令把同一条管线接到 CLI 上：参数进、九件套产物出，
+    agent 不必再写 runner。
+
+    铁律（与 backtest-cli 技能一致）：
+      · **缺省 = 文档五件套**（next_open / close / 3 / 1e5 / converge=4）；
+        未显式指定的项记进返回值的 `cli_defaulted`（可审计，不冒充显式传参）；
+      · manage 策略要的 ind 快照由**管线自己物化**（`sources.materialize_ind_lake`，
+        2026-10-07），调用侧不必再准备 `pl[`ind`]`；
+      · 产物照旧落九件套 + 注册进 `runs list`；`--no-report` 才跳过产物区；
+      · `--json` 走 envelope schema=1，退出码 0/1/2/3 与其它子命令同契约。
+    """
+    strs = {
+        "--strategy": "", "--pool": "", "--start": "", "--end": "",
+        "--params": "", "--params-file": "", "--bars": "", "--ind": "",
+        "--out-dir": "", "--report-root": "", "--universe-mode": "",
+        "--fill-mode": "", "--sell-fill": "", "--mode": "",
+    }
+    nums: dict[str, float] = {}          # 只在显式给出时进 pl（缺省由本函数补五件套）
+    given: set[str] = set()
+    i = 0
+    while i < len(args):
+        k = args[i]
+        if k in strs:
+            strs[k] = _get(args, k, i)
+            given.add(k)
+            i += 2
+        elif k in ("--defer-max", "--capital", "--converge", "--max-positions"):
+            try:
+                nums[k] = float(_get(args, k, i))
+            except ValueError:
+                raise BadArgs(f"{k} 须为数字") from None
+            given.add(k)
+            i += 2
+        elif k == "--no-report":
+            given.add(k)
+            i += 1
+        elif k.startswith("-"):
+            raise BadArgs(f"未知参数 {k}")
+        else:
+            raise BadArgs(f"多余的位置参数 {k!r}")
+
+    strategy = strs["--strategy"]
+    if not strategy:
+        raise BadArgs("backtest 缺少 --strategy <策略文件路径>（python -m strategy --help）")
+    if not os.path.exists(strategy):
+        raise BadArgs(f"策略文件不存在：{strategy}")
+    start = strs["--start"].replace("-", "")
+    end = strs["--end"].replace("-", "")
+    for _v, _n in ((start, "--start"), (end, "--end")):
+        if _v and not (len(_v) == 8 and _v.isdigit()):
+            raise BadArgs(f"{_n} 须为 8 位日期（YYYYMMDD），得到 {_v!r}")
+    mode = strs["--mode"] or "full"
+    if mode not in ("full", "rolling", "signal"):
+        raise BadArgs(f"--mode 须为 full|rolling|signal，得到 {mode!r}")
+    um = strs["--universe-mode"]
+    if um and um not in ("union", "daily"):
+        raise BadArgs(f"--universe-mode 须为 union|daily，得到 {um!r}")
+
+    # ---- 五件套：缺省显式注入（不让引擎缺省静默接管），并记录哪些是 CLI 补的 ----
+    fill_mode = strs["--fill-mode"] or "next_open"
+    # 🔴 加密域不吃 `--sell-fill`（引擎 fail-closed：A 股专属旗标）—— 2026-10-07 修：
+    # 此前 CLI **恒**补缺省 "close" ⇒ `--bars crypto:5m` 的回测一条都跑不起来
+    # （实测 `bad_args: --sell-fill 是 A 股专属旗标，不能用于 --market crypto`）。
+    # 加密下不注入该缺省（空串 = 不传），与 pipeline 的"只对 A 股补缺省"口径一致。
+    _crypto_bars = (strs["--bars"] or "").strip().lower().startswith("crypto")
+    sell_fill = strs["--sell-fill"] or ("" if _crypto_bars else "close")
+    defer_max = int(nums.get("--defer-max", 3.0))
+    capital = float(nums.get("--capital", 100000.0))
+    converge = int(nums.get("--converge", 4.0))
+    if capital <= 0:
+        raise BadArgs(f"--capital 须为正，得到 {capital}")
+    if defer_max < 0 or converge < 1:
+        raise BadArgs(f"--defer-max 须 ≥0、--converge 须 ≥1（得到 {defer_max} / {converge}）")
+    cli_defaulted = [n for n, f in (("fill_mode", "--fill-mode"), ("sell_fill", "--sell-fill"),
+                                     ("defer_max", "--defer-max"), ("capital", "--capital"),
+                                     ("converge", "--converge")) if f not in given
+                     and not (n == "sell_fill" and _crypto_bars)]
+
+    pl: dict[str, Any] = {
+        "strategy": strategy, "bars": strs["--bars"] or "lake",
+        "fill_mode": fill_mode, "sell_fill": sell_fill, "defer_max": defer_max,
+        "capital": capital, "converge": converge, "mode": mode,
+    }
+    if start:
+        pl["start"] = start
+    if end:
+        pl["end"] = end
+    if strs["--pool"]:
+        pl["universe"] = [s.strip() for s in strs["--pool"].split(",") if s.strip()]
+    if um:
+        pl["universe_mode"] = um
+    if strs["--ind"]:
+        pl["ind"] = strs["--ind"]
+    if "--max-positions" in nums:
+        pl["max_positions"] = int(nums["--max-positions"])
+    if strs["--params-file"]:
+        with open(strs["--params-file"], encoding="utf-8") as f:
+            pl["params_override"] = json.load(f)
+    elif strs["--params"]:
+        try:
+            pl["params_override"] = json.loads(strs["--params"])
+        except json.JSONDecodeError as e:
+            raise BadArgs(f"--params 不是合法 JSON：{e}") from None
+
+    # ---- 中间产物目录（bars/ind/decisions/manage_state 都在这；默认进工作区，不污染库根）----
+    out_dir = strs["--out-dir"]
+    if not out_dir:
+        _name = os.path.splitext(os.path.basename(strategy))[0]
+        out_dir = os.path.join(_REPO_ROOT, "工作区", "回测runs",
+                               f"{_name}_{time.strftime('%Y%m%d_%H%M%S')}")
+    pl["out_dir"] = out_dir
+    if "--no-report" in given:
+        pl["report_root"] = None            # 显式跳过产物区（实验/调参用）
+    elif strs["--report-root"]:
+        pl["report_root"] = strs["--report-root"]
+    # 都不给 → 不设该键，reports 用 DEFAULT_ROOT（E:\A-data\报告\回测）
+
+    from .pipeline import run_backtest_pipeline
+    t0 = time.time()
+    res = run_backtest_pipeline(pl)
+    elapsed = time.time() - t0
+
+    # 新块（window_perf / benchmarks / funnel）由产物层算并落 metrics.json；
+    # 这里**读回产物**而不是复算 —— 人读/JSON 展示的就是磁盘上那一份，口径不会二次分裂。
+    run_dir = res.get("run_dir")
+    wp = bench = funnel = None
+    if run_dir and os.path.exists(os.path.join(run_dir, "metrics.json")):
+        try:
+            with open(os.path.join(run_dir, "metrics.json"), encoding="utf-8") as f:
+                _m = json.load(f)
+            wp, bench, funnel = _m.get("window_perf"), _m.get("benchmarks"), _m.get("funnel")
+        except Exception:                    # noqa: BLE001 —— 读回失败不阻断回测结果
+            pass
+
+    data = {
+        "strategy": strategy, "strategy_name": os.path.splitext(os.path.basename(strategy))[0],
+        "universe": pl.get("universe"), "start": res.get("start") or start or None,
+        "end": res.get("end") or end or None, "mode": mode,
+        "out_dir": out_dir, "run_dir": run_dir, "seconds": round(elapsed, 2),
+        "perf": res.get("perf"), "window_perf": wp, "stats": res.get("stats"),
+        "manage": res.get("manage"), "benchmarks": bench, "funnel": funnel,
+        "effective_params": res.get("effective_params"),
+        "cli_defaulted": cli_defaulted,
+        "report_error": res.get("report_error"),
+    }
+    _ok(cmd, data, as_json)
+    return 0
 
 def _returns(args: list[str], cmd: str, as_json: bool) -> int:
     """returns 子命令：验收 oracle（收益率路径净值）—— 2026-09-30 CLI 审计 P2-7 补 CLI。

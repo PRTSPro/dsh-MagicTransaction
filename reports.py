@@ -85,25 +85,35 @@ def _norm_iso(s: str) -> str:
     return f"{s[:4]}-{s[4:6]}-{s[6:8]}" if len(s) == 8 else s
 
 
-def _benchmark_curve(bars_path: str, start: str, end: str) -> list[tuple[str, float]]:
-    """同池等权 buy&hold 基准曲线（口径：池内标的等权、以区间首日收盘归一）。
+def _benchmark_curve(bars_path: str, start: str, end: str) -> tuple[list[tuple[str, float]], str]:
+    """同池等权 buy&hold 基准曲线 + 口径标注（不是指数 —— 文件头注记，避免误读）。
 
-    不是指数（本仓暂无成分/指数序列）——文件头注记口径，避免误读。
+    🔴 2026-10-07：`universe_mode="daily"` 的 bars 带 `in_universe` 列时**只算当日成分**
+    —— 此前把并集里「当天不在池」的票也等权算进去，基准与策略实际可投范围不一致
+    （实测 b2_lowvol 两月窗口：并集口径 -2.44% vs 逐日成分 -2.41%）。无该列 → 全量（既有行为）。
+    返回 `(rows, basis)`：rows = [(日期, 累计收益)]；basis = 口径文字（进产物与报告）。
     """
     import duckdb
     start, end = _norm_iso(start), _norm_iso(end)
+    bp = bars_path.replace(chr(39), chr(39) * 2)
     con = duckdb.connect(":memory:")
     try:
+        cols = [r[0] for r in con.execute(
+            f"DESCRIBE SELECT * FROM read_parquet('{bp}')").fetchall()]
+        daily = "in_universe" in cols
+        flt = "AND in_universe" if daily else ""
         rows = con.execute(
             f"""SELECT CAST(time AS VARCHAR) t, avg(close / first_close) - 1 AS r FROM (
                   SELECT ts_code, time, close,
                          first(close) OVER (PARTITION BY ts_code ORDER BY time) AS first_close
-                  FROM read_parquet('{bars_path.replace(chr(39), chr(39) * 2)}')
+                  FROM read_parquet('{bp}')
                   WHERE CAST(time AS VARCHAR) >= '{start}' AND CAST(time AS VARCHAR) <= '{end}'
+                    {flt}
                 ) GROUP BY 1 ORDER BY 1""").fetchall()
     finally:
         con.close()
-    return [(r[0][:10], round(float(r[1]), 6)) for r in rows]
+    basis = "同池等权（逐日成分 in_universe）" if daily else "同池等权（bars 全量/并集）"
+    return [(r[0][:10], round(float(r[1]), 6)) for r in rows], basis
 
 
 def _render_chart(eq: list, bc: list, out_path: Path, strategy: str,
@@ -199,6 +209,86 @@ def _index_curve(index_db: str, ts_code: str, start: str, end: str) -> list[tupl
     return [(r[0][:10], round(float(r[1]) / base - 1.0, 6)) for r in rows]
 
 
+def _curve_final(curve) -> float | None:
+    # 曲线末值（_benchmark_curve / _index_curve 给的都是「首日归一后的累计收益」）
+    return round(float(curve[-1][1]), 6) if curve else None
+
+
+def _window_perf(eq, annual_days, engine_obs=None) -> dict:
+    r"""**窗口口径**绩效：用裁剪到本区间的净值曲线现算（2026-10-07 产物增强）。
+
+    🔴 为什么必须有：引擎 `perf` 的 annualized / sharpe 是在**整段 bars 文件**的净值序列上算的
+    （`perf.obs` = 该序列长度）—— 区间之前没有持仓的日子是平坦的 0 收益，会把年化与夏普**稀释**。
+    实测量化（2026-10-07 b2_lowvol 两个月窗口）：引擎报 `年化 -0.54% / 夏普 -0.325`，
+    窗口口径实为 `-11.09% / -1.488`；两者满足 `perf.annualized × obs ÷ 窗口日数 ≈ 窗口日收益之和`
+    （逐位验证）。`total_return` 与 `max_drawdown` 不受影响（平坦段没有回撤）。
+    ⇒ **短窗口回测一律以本块为准**，引擎口径只作对照（报告里两处都给）。
+    """
+    vals = [float(v) for _, v in (eq or [])]
+    n = len(vals)
+    out: dict = {
+        "days": max(n - 1, 0), "engine_scope_days": engine_obs,
+        "diluted_by_engine_scope": bool(engine_obs and n > 1 and engine_obs > n - 1),
+    }
+    if n < 2 or any(v <= 0 for v in vals):
+        # 权益穿零（crypto.bankrupt）/ 样本不足 ⇒ 比值无意义：显式置 None，不给垃圾数
+        out.update({k: None for k in ("total_return", "annualized_arith", "annualized_geom",
+                                     "sharpe", "max_drawdown", "daily_vol")})
+        return out
+    rets = [vals[i] / vals[i - 1] - 1.0 for i in range(1, n)]
+    days = len(rets)
+    mean = sum(rets) / days
+    var = sum((x - mean) ** 2 for x in rets) / (days - 1) if days > 1 else 0.0
+    std = var ** 0.5
+    peak, mdd = vals[0], 0.0
+    for v in vals:
+        peak = max(peak, v)
+        mdd = max(mdd, (peak - v) / peak)
+    tot = vals[-1] / vals[0] - 1.0
+    out.update({
+        "total_return": round(tot, 8),
+        "annualized_arith": round(mean * annual_days, 8),     # 与引擎同式（mean×N），便于对照
+        "annualized_geom": round((1.0 + tot) ** (annual_days / days) - 1.0, 8),
+        "sharpe": round(mean / std * (annual_days ** 0.5), 6) if std > 0 and days > 1 else None,
+        "max_drawdown": round(mdd, 8),
+        "daily_vol": round(std, 8),
+    })
+    return out
+
+
+def _funnel(result) -> dict:
+    r"""信号漏斗：物化码 → 信号边沿 → manage 决策 → 成交 / 拒单 → 期末持仓（2026-10-07）。
+
+    动机：回答「为什么只有 N 笔成交」时，此前每次都要现写脚本去数（2026-10-07 两月窗口实测：
+    中证800池 15 条边沿 → 低波动池逐日成分只剩 3 条 → 3 笔成交，读报告的人看不到这条链路）。
+    """
+    stats = result.get("stats") or {}
+    mg = result.get("manage") or {}
+    sig = result.get("signals") or {}
+    src = result.get("bars_source") or {}
+    net: dict = {}
+    for t in (result.get("trades_all") or []):
+        c = t.get("ts_code")
+        q = float(t.get("qty") or 0)
+        net[c] = net.get(c, 0.0) + (q if t.get("side") == "buy" else -q)
+    rej: dict = {}
+    for r in (result.get("rejects") or []):
+        k = str(r.get("reason") or r.get("code") or "unknown")[:48]
+        rej[k] = rej.get(k, 0) + 1
+    return {
+        "codes_materialized": src.get("codes"),
+        "entries_rows": sig.get("rows"),   # 信号表在窗口内的行数（含未触发的候选行，口径随策略 SQL）
+        "buy_edges": sig.get("buy_edges"),
+        "manage_events": mg.get("events"),
+        "manage_decisions": mg.get("decisions"),
+        "blocks": mg.get("blocks"),
+        "trades": stats.get("trades"),
+        "rejects": stats.get("rejects"),
+        "rejects_manage": mg.get("manage_rejects"),
+        "rejects_by_reason": dict(sorted(rej.items(), key=lambda kv: -kv[1])[:6]),
+        "open_positions_end": sum(1 for v in net.values() if v > 1e-9),
+    }
+
 def write_run_artifacts(
     result: dict, *, strategy_path: str, strategy_name: str, out_dir: str,
     report_root: str | None = None, bars_path: str | None = None,
@@ -239,6 +329,17 @@ def write_run_artifacts(
     eq = [(d, v) for d, v in (result.get("equity") or []) if _in_range(d)]
     slim = {k: v for k, v in (result or {}).items()
             if k not in ("trades_all", "trades_head", "equity")}   # 逐笔/曲线各归其位（见 8 件套）
+    # ---- 绩效口径提前到产物落盘之前（2026-10-07）：窗口口径块与人读报告共用同一份定义 ----
+    perf = result.get("perf") or {}
+    stats = result.get("stats") or {}
+    mg = result.get("manage") or {}
+    pct = lambda v: f"{v * 100:+.2f}%" if isinstance(v, (int, float)) else "—"  # noqa: E731
+    # 年化日数：**引擎自报优先**（唯一权威），取不到按市场推 —— A 股 244 / 加密 365
+    _annual_days = perf.get("annual_days") or (365 if _is_crypto else 244)
+    if isinstance(_annual_days, float) and _annual_days.is_integer():
+        _annual_days = int(_annual_days)
+    window_perf = _window_perf(eq, _annual_days, perf.get("obs"))   # 窗口口径（新增）
+    funnel = _funnel(result)                                        # 信号漏斗（新增）
     run_meta = {
         "strategy": os.path.basename(strategy_path),
         "strategy_sha256": _sha256_file(strategy_path) if os.path.exists(strategy_path) else None,
@@ -267,11 +368,8 @@ def write_run_artifacts(
         # **穿零垃圾数**照打进报告与人读视图，读的人拿不到任何提示。A 股 run 无此键
         # （schema 逐字不变）。显式记 `false` 而不是缺键 —— "没穿零"与"没这个字段"必须可区分。
         run_meta["bankrupt"] = bool((result.get("crypto") or {}).get("bankrupt"))
-    metrics = {**slim, "run": run_meta}
-    (run_dir / "metrics.json").write_text(json.dumps(metrics, ensure_ascii=False, indent=1),
-                                          encoding="utf-8", newline="")
-    (run_dir / "run.json").write_text(json.dumps(run_meta, ensure_ascii=False, indent=1),
-                                      encoding="utf-8", newline="")
+    # ⚠️ metrics.json / run.json 的写盘**已挪到基准之后**（2026-10-07 产物增强）：
+    # 新块 window_perf / funnel / benchmarks 要在同一份机器接口里一次写全。
 
     # ---- trades / equity / 基准 ----
     (run_dir / "trades.json").write_text(
@@ -283,6 +381,7 @@ def write_run_artifacts(
             f.write(f"{d},{v}\n")
     bc: list = []
     ic: list = []
+    bc_basis = ""
     # 🔴 **加密 run 不挂沪深300基准**（2026-10-02 全项目审查 SP-08/XD-04 修）：
     # 原先无条件 `_index_curve(index_db, "000300.SH", …)` ⇒ 加密回测的报告里出现
     # 「指数 000300.SH」曲线与 `index_000300.SH` 列 —— **A 股基准挂在 7×24 的加密策略上**，
@@ -291,7 +390,7 @@ def write_run_artifacts(
     # （`_is_crypto` 定义已提前到 run 元数据之前 —— run.json 的 bankrupt 与报告段共用。）
     if bars_path and os.path.exists(bars_path):
         try:
-            bc = _benchmark_curve(bars_path, run_start, run_end)
+            bc, bc_basis = _benchmark_curve(bars_path, run_start, run_end)
             ic = [] if _is_crypto else _index_curve(index_db, index_code or "",
                                                     run_start, run_end)
             with open(run_dir / "benchmark_curve.csv", "w", encoding="utf-8", newline="") as f:
@@ -309,7 +408,26 @@ def write_run_artifacts(
                     for d, v in bc:
                         f.write(f"{d},{v}\n")
         except Exception:  # noqa: BLE001 —— 基准失败不阻断产物
-            bc, ic = [], []
+            bc, ic, bc_basis = [], [], ""
+
+    # ---- 基准数值摘要（2026-10-07 产物增强）：曲线末值 = 区间累计收益 ----
+    benchmarks: dict = {}
+    if bc:
+        benchmarks["pool_equal_weight"] = {
+            "return": _curve_final(bc), "basis": bc_basis or None,
+            "start": bc[0][0], "end": bc[-1][0]}
+    if ic:
+        benchmarks[f"index_{index_code}"] = {
+            "return": _curve_final(ic), "basis": "指数收盘（价格指数，不含分红）",
+            "start": ic[0][0], "end": ic[-1][0]}
+
+    # ---- 机器接口（**放最后写**：window_perf / funnel / benchmarks 要一次写全）----
+    metrics = {**slim, "run": run_meta, "window_perf": window_perf,
+               "funnel": funnel, "benchmarks": benchmarks}
+    (run_dir / "metrics.json").write_text(json.dumps(metrics, ensure_ascii=False, indent=1),
+                                          encoding="utf-8", newline="")
+    (run_dir / "run.json").write_text(json.dumps(run_meta, ensure_ascii=False, indent=1),
+                                      encoding="utf-8", newline="")
     try:
         _render_chart(eq, bc, run_dir / "performance.png", strategy_name,
                       run_start, run_end, ic=ic, index_code=index_code)
@@ -345,15 +463,7 @@ def write_run_artifacts(
             "读到的 10 亿权益与本 run 的 10 万资金容易混淆。）\n",
             encoding="utf-8")
 
-    # ---- 人读报告 ----
-    perf = result.get("perf") or {}
-    stats = result.get("stats") or {}
-    mg = result.get("manage") or {}
-    pct = lambda v: f"{v * 100:+.2f}%" if isinstance(v, (int, float)) else "—"  # noqa: E731
-    # 年化日数：**引擎自报优先**（唯一权威），取不到按市场推 —— A 股 244 / 加密 365
-    _annual_days = perf.get("annual_days") or (365 if _is_crypto else 244)
-    if isinstance(_annual_days, float) and _annual_days.is_integer():
-        _annual_days = int(_annual_days)
+    # ---- 人读报告（perf/stats/mg/pct/_annual_days 已在产物落盘前定义，两处共用同一份）----
     # 🔴 权益曾穿零（`crypto.bankrupt`，2026-10-03 review CE-CR-02）—— **加密 run 专属**：
     # 该字段此前零消费方，实测出现过 `annualized −521.08` / `max_drawdown 142.76%` /
     # `sharpe 0.0` 的穿零垃圾数被照打进报告。现在三处落地：报告顶部告示 +
@@ -393,6 +503,45 @@ def write_run_artifacts(
         # （实测报告里表与标注之间空两行），标注之后也必须有空行才能接下一段标题。
         lines += ["> ⚠️ **权益曾穿零**：上表的年化 / 夏普 / 最大回撤**不具备统计含义**"
                   "（`crypto.bankrupt=true`；同一标记也在 run.json / metrics.json）。", ""]
+    # ---- 窗口口径绩效 / 基准对照 / 信号漏斗（2026-10-07 产物增强）----
+    # 动机：这三块此前每次都要人/Agent 现写脚本去算（2026-10-07 B2 两月窗口就是如此），
+    # 属于「代码算数」的范畴 ⇒ 固化进产物，报告一打开就能读到，不必再外挂分析脚本。
+    _wp = window_perf or {}
+    _wp_sh = _wp.get("sharpe")
+    _wp_dd = _wp.get("max_drawdown")
+    lines += ["## 窗口口径绩效（本区间）", "", "| 指标 | 数值 |", "|:--|--:|",
+              f"| 区间收益 | {pct(_wp.get('total_return'))} |",
+              f"| 年化（几何，{_annual_days} 日折算） | {pct(_wp.get('annualized_geom'))} |",
+              f"| 年化（算术 mean×{_annual_days}，与引擎同式） | {pct(_wp.get('annualized_arith'))} |",
+              f"| 区间夏普 | {'—' if _wp_sh is None else _wp_sh} |",
+              f"| 区间最大回撤 | {'—' if _wp_dd is None else pct(-_wp_dd)} |",
+              f"| 区间交易日数 | {_wp.get('days')} |", ""]
+    if _wp.get("diluted_by_engine_scope"):
+        lines += ["\u26a0\ufe0f **口径提醒**：上面「绩效摘要」的 annualized / sharpe 是在**整段 bars 文件**"
+                  f"（{_wp.get('engine_scope_days')} 个交易日，含本区间之前的空仓平坦段）上算的 ⇒ "
+                  "短窗口下**被稀释、偏小**；短窗口一律以本表为准。`total_return` / `max_drawdown` 两者一致。", ""]
+    if benchmarks:
+        lines += ["## 基准对照（区间累计收益）", "", "| 基准 | 收益 | 口径 |", "|:--|--:|:--|",
+                  f"| **策略（本 run）** | {pct(_wp.get('total_return'))} | 窗口口径 |"]
+        for _bk, _bv in benchmarks.items():
+            _bl = "同池等权 buy&hold" if _bk == "pool_equal_weight" else f"指数 {_bk.replace('index_', '')}"
+            lines += [f"| {_bl} | {pct(_bv.get('return'))} | {_bv.get('basis') or '—'} |"]
+        lines += [""]
+    if funnel:
+        _fl = funnel
+        _sig_n = _fl.get("buy_edges")
+        if _sig_n is None:
+            _sig_n = _fl.get("entries_rows")
+        lines += ["## 信号漏斗", "",
+                  f"- 物化码 {_fl.get('codes_materialized')} → 信号边沿 {_sig_n} → "
+                  f"manage 决策 {_fl.get('manage_decisions')}（block {_fl.get('blocks')}）→ "
+                  f"成交 {_fl.get('trades')} / 拒单 {_fl.get('rejects')}"
+                  f"（其中 manage 侧 {_fl.get('rejects_manage')}）→ 期末持仓 {_fl.get('open_positions_end')} 只",
+                  ""]
+        _rr = _fl.get("rejects_by_reason") or {}
+        if _rr:
+            lines += ["| 拒单原因 | 笔数 |", "|:--|--:|"] + \
+                [f"| {_k} | {_v} |" for _k, _v in _rr.items()] + [""]
     # ---- 资金费摘要（**仅加密**：2026-10-03 review `crypto-funding-hidden-in-report`）----
     # 原先 `report.md` **全文无 funding** —— 实测某 run `funding_paid=17,976` 是交易费
     # `1,109` 的 **16 倍**，而 real/fixed/off 三种口径（`crypto.funding_mode`）在报告里
