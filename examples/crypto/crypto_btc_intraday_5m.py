@@ -1,6 +1,13 @@
 # -*- coding: utf-8 -*-
 r"""BTC 单标的 5m 短线（crypto_btc_intraday_5m，2026-10-07）—— 用户规格实现。
 
+> 🔴 **未通过长周期验证（2026-10-07 结论，勿上实盘）**：2.75 年（2024-01~2026-10）实测 **+15.70%**，
+> 但补上 BTC 2019-09 起的 7 年历史后 **−41.92%**（年化 −5.13% / 回撤 **63.84%** / 4 次强平），
+> 而同期 BTC 买入持有 **+747.11%**。**敞口降到 20% 名义仍为 −5.17%** ⇒ 不是杠杆问题，
+> 是**这套逻辑在长周期不成立**。补救全部无效：布林过滤（−6pp）、趋势过滤（−25pp）、
+> 网格调参（邻域均值 +10.56% < 基线 +15.70%，属噪声）。
+> **保留本文件作反面证据 + "参数曲面是噪声"的样本；不要部署。**
+
 ## 用户规格（2026-10-07）
 只做 BTC / 1m~5m / 10x / 双向 / **单日赚 10% 就收手** / **止损按该频率的波动率来定**。
 
@@ -50,6 +57,11 @@ CONFIG = {
                                 # 实测涨后做空 持1根 −9.6bp / 持3根 −13.8 / 持12根 −27.5（≥1.0%）
                                 # ⇒ 越短越好；但即使 1 根仍为负 ⇒ 空侧默认仍关
         "max_bar_range": 0.03,  # 触发那根振幅 >3% 不做
+        "bb_w": 120,            # 布林窗口（根）；bb_k=0 关闭
+        "bb_k": 0.0,            # 布林倍数：>0 ⇒ 要求"收盘 ≤ MA−kσ"（多标的版实测有效，**BTC 上有害**）
+        "trend_w": 0,           # 🔴 **趋势/regime 过滤**：>1 ⇒ 只在 `收盘 > MA(trend_w)` 时抄底。
+                                # 动机：7 年回测显示熊市里持续买入瀑布 ⇒ 全亏（2019-2023）。
+                                # 2016 根 ≈ 7 天、5760 根 ≈ 20 天。
         "daily_target": 0.10,   # **日 +10% 收手**（占当日起始权益）
         "size_fraction": 0.10,  # 每仓保证金占权益（10x ⇒ 名义 100%）
         "max_positions": 1,
@@ -69,6 +81,26 @@ def signals(ctx):
     mult = float(p["size_fraction"]) * float(p["leverage"])   # 名义/权益：收益率 -> 权益占比
     short_on = "TRUE" if p.get("enable_short", False) else "FALSE"
     tp_on = "TRUE" if tp > 0 else "FALSE"
+    # 布林过滤（可选）：收盘 ≤ MA_bb − k·σ_bb —— 在多标的版上实测把单笔净收益从 +19.3 提到 +39.9bp
+    bb_w = int(p.get("bb_w", 120)); bb_k = float(p.get("bb_k", 0.0))
+    if bb_k > 0 and bb_w > 1:
+        bb_cols = (f""",
+             avg(close) OVER (PARTITION BY ts_code ORDER BY time
+                 ROWS BETWEEN {bb_w - 1} PRECEDING AND CURRENT ROW) AS ma_bb,
+             stddev_samp(close) OVER (PARTITION BY ts_code ORDER BY time
+                 ROWS BETWEEN {bb_w - 1} PRECEDING AND CURRENT ROW) AS sd_bb""")
+        bb_cond = f"(sd_bb > 0 AND close <= ma_bb - {bb_k} * sd_bb)"
+    else:
+        bb_cols = ""; bb_cond = "TRUE"
+    # 趋势/regime 过滤：只在长期均线上方抄底（避免熊市里持续买入瀑布）
+    trend_w = int(p.get("trend_w", 0))
+    if trend_w > 1:
+        trend_cols = (f""",
+             avg(close) OVER (PARTITION BY ts_code ORDER BY time
+                 ROWS BETWEEN {trend_w - 1} PRECEDING AND CURRENT ROW) AS ma_trend""")
+        trend_cond = "close > ma_trend"
+    else:
+        trend_cols = ""; trend_cond = "TRUE"
     if not (0 < drop < 0.5) or not (0 < pump < 0.5):
         raise ValueError(f"drop_thr/pump_thr 须在 (0,0.5)，得到 {drop}/{pump}")
     if vol_w < 5 or sl_sig <= 0:
@@ -91,7 +123,7 @@ def signals(ctx):
     ), base AS (
       -- 滚动波动率：窗口函数不能嵌套 ⇒ 先算 r 再算 σ（两步 CTE）
       SELECT *, stddev_samp(r) OVER (PARTITION BY ts_code ORDER BY time
-                 ROWS BETWEEN {vol_w - 1} PRECEDING AND CURRENT ROW) AS sigma
+                 ROWS BETWEEN {vol_w - 1} PRECEDING AND CURRENT ROW) AS sigma{bb_cols}{trend_cols}
       FROM base0
     ), cand AS (
       SELECT ts_code, time AS trig_time, entry_px, exit_time, sigma,
@@ -101,6 +133,8 @@ def signals(ctx):
         AND entry_px IS NOT NULL AND exit_time IS NOT NULL
         AND sigma IS NOT NULL AND sigma > 0
         AND time >= TIMESTAMP '{start}'
+        AND ({bb_cond})
+        AND ({trend_cond})
         AND ({'TRUE' if mbr <= 0 else f"(high - low) / nullif(open, 0) <= {mbr}"})
     ), scan AS (
       SELECT ck.ts_code, ck.trig_time, ck.exit_time, ck.entry_px, ck.side,
