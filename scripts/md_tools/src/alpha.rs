@@ -1370,6 +1370,8 @@ struct BenchArgs {
     oos_folds: usize,
     /// BH-FDR 的 α（R-10；只报不改分类）
     fdr_alpha: f64,
+    /// P0：每期持仓数（None = 整组的全部成员；看板"前 N 只"视图）
+    hold_n: Option<usize>,
     random_seeds: usize,
     seed: u64,
     strict_t: f64,
@@ -1393,6 +1395,7 @@ fn parse_bench_args(
     let mut oos_split: Option<String> = None;
     let mut oos_folds: usize = 1;
     let mut fdr_alpha: f64 = 0.05;
+    let mut hold_n: Option<usize> = None;
     let mut random_seeds = alpha_bench::RANDOM_SEEDS_DEFAULT;
     let mut seed = alpha_bench::BASE_SEED_DEFAULT;
     let mut strict_t = alpha_bench::STRICT_T_DEFAULT;
@@ -1495,6 +1498,17 @@ fn parse_bench_args(
                 if !(0.0 < fdr_alpha && fdr_alpha < 1.0) {
                     return Err("bad_args: --fdr-alpha 必须落在 (0,1)".into());
                 }
+                i += 2;
+            }
+            "--hold-n" => {
+                let v = take_val(args, i + 1, "--hold-n")?;
+                let n: usize = v
+                    .parse()
+                    .map_err(|_| format!("bad_args: --hold-n 非法: {v}"))?;
+                if n == 0 {
+                    return Err("bad_args: --hold-n 必须 ≥1".into());
+                }
+                hold_n = Some(n);
                 i += 2;
             }
             "--random-seeds" => {
@@ -1604,6 +1618,7 @@ fn parse_bench_args(
             oos_split,
             oos_folds,
             fdr_alpha,
+            hold_n,
             random_seeds,
             seed,
             strict_t,
@@ -1677,6 +1692,10 @@ struct BenchRow {
     group: alpha_bench::GroupResult,
     /// 多折 OOS 的逐折配对 t（`--oos-folds K`；K=1 时为空）
     fold_stats: Vec<alpha_bench::FoldStat>,
+    /// P0：两侧组合的换手/重合度摘要
+    side_stats: Vec<Value>,
+    /// P0：两侧组合的逐日成员（用于落 `holdings/*.csv` 与调仓差分）
+    side_series: Vec<alpha_bench::SidePortfolio>,
     /// 严格门的全样本配对 t 与 IC 天数（R-10 用它算 p 值；非严格模式不用）
     t_full: f64,
     ic_count: usize,
@@ -1900,6 +1919,53 @@ fn bench_run(
             Some(&panels.eval_keep),
         );
 
+        // ── P0 组合视角：入选名单（落盘）+ 换手率/重合度。
+        // 名单与 `group_equity` 同源（同一 `assign_groups`），一致性由单测跨路径对拍钉住。
+        let sel = alpha_bench::select_quantiles(&f, a.groups, a.min_names, Some(&panels.eval_keep));
+        // fail-closed 一致性守卫：不变量被破坏时宁可报错，也不要落一份"组号对不上"的名单
+        if sel.groups != a.groups {
+            return Err(format!(
+                "error: 内部不一致：selection.groups={} 与 --groups={} 不符",
+                sel.groups, a.groups
+            )
+            .into());
+        }
+        let (lo_g, hi_g) = g.spread_groups.unwrap_or((0, a.groups.saturating_sub(1)));
+        let mut side_series: Vec<alpha_bench::SidePortfolio> = Vec::new();
+        for (side, gi, top_side) in [("top", hi_g, true), ("bottom", lo_g, false)] {
+            let members: alpha_bench::DayMembers = sel
+                .members
+                .iter()
+                .map(|(d, per_group)| {
+                    let mem = per_group.get(gi).cloned().unwrap_or_default();
+                    (*d, alpha_bench::take_extreme(&mem, a.hold_n, top_side))
+                })
+                .collect();
+            side_series.push(alpha_bench::SidePortfolio {
+                side,
+                group: gi,
+                members,
+            });
+        }
+        let mut side_stats: Vec<Value> = Vec::new();
+        for sp in &side_series {
+            let tv = alpha_bench::turnover_one_way(&sp.members);
+            let ov = alpha_bench::overlap_ratio(&sp.members);
+            let n_mean = if sp.members.is_empty() {
+                f64::NAN
+            } else {
+                sp.members.iter().map(|(_, v)| v.len() as f64).sum::<f64>()
+                    / sp.members.len() as f64
+            };
+            side_stats.push(json!({
+                "side": sp.side, "group": sp.group,
+                "n_days": sp.members.len(), "hold_n_mean": n_mean,
+                "turnover_ann": alpha_bench::annualized_turnover(&tv, 244.0 / a.primary as f64),
+                "turnover_mean": alpha_bench::mean_of(&tv),
+                "overlap_mean": alpha_bench::mean_of(&ov),
+            }));
+        }
+
         rows.push(BenchRow {
             id: def.id.clone(),
             per_h,
@@ -1913,6 +1979,8 @@ fn bench_run(
             spread: g.spread,
             group: g,
             fold_stats,
+            side_stats,
+            side_series,
             ic_primary: primary_ic,
             t_full,
             ic_count,
@@ -1984,6 +2052,8 @@ fn bench_run(
             format!("primary_h={}", a.primary),
             format!("min_names={}", a.min_names),
             format!("groups={}", a.groups),
+            // P0：`--hold-n` 改变**组合定义**（换手/重合/持仓清单）⇒ 必须进数据域指纹
+            format!("hold_n={}", opt_usize(a.hold_n)),
             format!("strict={}", a.strict),
             format!("oos_folds={}", a.oos_folds),
             format!("shuffle_seed={}", a.seed),
@@ -2020,7 +2090,11 @@ fn bench_run(
         rows_csv.push_str(&format!(",ic_mean_h{h},t_h{h},n_h{h}"));
     }
     // ⚠️ 列序必须与下面的行写入**逐列一致**：id..folds → 各期限 → p/q/reject → fingerprint
-    rows_csv.push_str(",p_value,q_bh,reject_bh,domain_fingerprint,run_fingerprint,fingerprint\n");
+    rows_csv.push_str(
+        ",turnover_ann_top,overlap_top,hold_n_top,\
+                       turnover_ann_bottom,overlap_bottom,hold_n_bottom,\
+                       p_value,q_bh,reject_bh,domain_fingerprint,run_fingerprint,fingerprint\n",
+    );
     for (ri, r) in rows.iter().enumerate() {
         let s = r
             .per_h
@@ -2087,6 +2161,22 @@ fn bench_run(
                 .map(|(_, s)| s.clone())
                 .unwrap_or_default();
             rows_csv.push_str(&format!(",{:.6},{:.6},{}", st.ic_mean, st.t, st.n));
+        }
+        // P0：换手率 / 重合度 / 持仓数（top 侧与 bottom 侧各一组）
+        for side in ["top", "bottom"] {
+            let st = r
+                .side_stats
+                .iter()
+                .find(|v| v["side"].as_str() == Some(side))
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let f = |k: &str| st[k].as_f64().unwrap_or(f64::NAN);
+            rows_csv.push_str(&format!(
+                ",{:.4},{:.4},{:.2}",
+                f("turnover_ann"),
+                f("overlap_mean"),
+                f("hold_n_mean")
+            ));
         }
         // R-10：p 值 / BH 校正后 q / 是否拒绝（α 见 provenance）
         match p_vals.get(ri) {
@@ -2186,6 +2276,36 @@ fn bench_run(
                 s.push('\n');
             }
             std::fs::write(ge_dir.join(format!("{}.csv", r.id)), s)?;
+            // P0：入选名单落盘（`holdings/<id>.csv`）—— 换手/重合度与"照单执行"的唯一真相源。
+            // 长表：`date,side,group,rank,ts_code`（rank 从 1 开始，1 = 最极端）。
+            {
+                let ho_dir = run_dir.join("holdings");
+                std::fs::create_dir_all(&ho_dir)?;
+                let mut s = String::from("date,side,group,rank,ts_code\n");
+                for sp in &r.side_series {
+                    for (d, mem) in &sp.members {
+                        let n = mem.len();
+                        // 先算 rank 再按 rank 升序写出：**rank=1（最极端）在每组每日最前面**，
+                        // 人读/`picks` 都按这个顺序 "照单执行"
+                        let mut rows_side: Vec<(usize, &usize)> = mem
+                            .iter()
+                            .enumerate()
+                            .map(|(k, c)| {
+                                let rank = if sp.side == "top" { n - k } else { k + 1 };
+                                (rank, c)
+                            })
+                            .collect();
+                        rows_side.sort_by_key(|(rank, _)| *rank);
+                        for (rank, c) in rows_side {
+                            s.push_str(&format!(
+                                "{},{},{},{},{}\n",
+                                panels.dates[*d], sp.side, sp.group, rank, panels.codes[*c]
+                            ));
+                        }
+                    }
+                }
+                std::fs::write(ho_dir.join(format!("{}.csv", r.id)), s)?;
+            }
             // 多折 OOS 逐折明细（K>1 才有）：折号 / 测试天数 / 测试 t / 训练 t
             if !r.fold_stats.is_empty() {
                 let fo_dir = run_dir.join("folds");
@@ -2423,7 +2543,7 @@ fn cmd_bench(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     out(&format!(
-        "产物：{out_dir}（report.md / bench.json / rows.csv / panel_meta.json / _provenance.json / ic_series/ / group_equity/）"
+        "产物：{out_dir}（report.md / bench.json / rows.csv / panel_meta.json / _provenance.json / ic_series/ / group_equity/ / holdings/）"
     ));
     std::fs::write(
         std::path::Path::new(&out_dir).join("bench.json"),

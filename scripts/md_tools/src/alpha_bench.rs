@@ -714,6 +714,154 @@ pub fn select_prune(created_unix: &[i64], keep: usize) -> Vec<usize> {
     del
 }
 
+// ════════════════════════════════════════════════════════════════ 组合视角（P0）
+//
+// 看板级"这因子能不能交易"要看三件事：**持仓是什么 / 换手多高 / 绩效如何**。
+// 这三件都依赖"逐日入选名单"，而旧实现把它算在 `group_equity` 内部**用完即丢** ⇒ 无法算换手，
+// 也给不出"照单执行"的清单。这里把名单抽成独立产物。
+
+/// 单日单组的成员（`code` 下标，按因子值升序）
+pub type DayGroupMembers = Vec<Vec<usize>>;
+/// 逐日成员序列：`(panel 日期下标, 该日成员)`
+pub type DayMembers = Vec<(usize, Vec<usize>)>;
+
+/// 一侧组合（top / bottom）的完整名单 —— 换手率、重合度与"照单执行"都基于它。
+#[derive(Debug, Clone, Default)]
+pub struct SidePortfolio {
+    /// `"top"` 或 `"bottom"`
+    pub side: &'static str,
+    /// 该侧对应的分位组号
+    pub group: usize,
+    pub members: DayMembers,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Selection {
+    pub dates: Vec<usize>,
+    pub groups: usize,
+    /// 逐日逐组**成员**（`code` 下标，按因子值升序；空组 = 空 vec）
+    pub members: Vec<(usize, DayGroupMembers)>,
+}
+
+/// 逐日分位成员。分桶与 `group_equity` **完全同源**（同一 `assign_groups`：平均秩、并列同组），
+/// 并由跨路径一致性对拍钉住（两条路径不许各算一套）。
+pub fn select_quantiles(
+    factor: &Grid,
+    groups: usize,
+    min_names: usize,
+    keep: Option<&[bool]>,
+) -> Selection {
+    let nd = factor.n_dates;
+    let nc = factor.n_codes;
+    let mut sel = Selection {
+        dates: Vec::new(),
+        groups,
+        members: Vec::new(),
+    };
+    if groups == 0 {
+        return sel;
+    }
+    for d in 0..nd {
+        if keep.map(|k| !k[d]).unwrap_or(false) {
+            continue;
+        }
+        // 排序键 = (因子值, code)：并列同组，故组内次序不影响分桶，但固定次序让产物**可 diff**
+        let mut pairs: Vec<(f64, usize)> = Vec::new();
+        for c in 0..nc {
+            let a = factor.at(c, d);
+            if !a.is_nan() {
+                pairs.push((a, c));
+            }
+        }
+        if pairs.len() < min_names {
+            continue;
+        }
+        pairs.sort_by(|x, y| {
+            x.0.partial_cmp(&y.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| x.1.cmp(&y.1))
+        });
+        let as_pairs: Vec<(f64, f64)> = pairs.iter().map(|(v, _)| (*v, 0.0)).collect();
+        let assigned = assign_groups(&as_pairs, groups);
+        let mut per_group: Vec<Vec<usize>> = vec![Vec::new(); groups];
+        for (k, g) in assigned.iter().enumerate() {
+            per_group[*g].push(pairs[k].1);
+        }
+        sel.dates.push(d);
+        sel.members.push((d, per_group));
+    }
+    sel
+}
+
+/// 取某一组的成员；`hold_n = Some(n)` 时只取**最极端**的 n 只（top 侧取因子值最大、bottom 侧最小）。
+/// 组内成员按因子值升序 ⇒ top 侧取末尾、bottom 侧取开头。
+pub fn take_extreme(members_asc: &[usize], hold_n: Option<usize>, top_side: bool) -> Vec<usize> {
+    match hold_n {
+        None => members_asc.to_vec(),
+        Some(n) => {
+            if members_asc.len() <= n {
+                members_asc.to_vec()
+            } else if top_side {
+                members_asc[members_asc.len() - n..].to_vec()
+            } else {
+                members_asc[..n].to_vec()
+            }
+        }
+    }
+}
+
+/// 等权组合的**单边换手率** `0.5·Σ_i |w_i,t − w_i,t−1|`（等权 ⇒ `w = 1/|S|`）。
+/// 首期没有前一期 ⇒ 不产出（**不是 0** —— 0 会被误读成"零换手"）。
+pub fn turnover_one_way(series: &[(usize, Vec<usize>)]) -> Vec<(usize, f64)> {
+    let mut out = Vec::new();
+    for w in series.windows(2) {
+        let (prev, cur) = (&w[0].1, &w[1].1);
+        if prev.is_empty() || cur.is_empty() {
+            continue;
+        }
+        let (np, nc) = (prev.len() as f64, cur.len() as f64);
+        let set_p: std::collections::HashSet<usize> = prev.iter().copied().collect();
+        let set_c: std::collections::HashSet<usize> = cur.iter().copied().collect();
+        let both = set_p.intersection(&set_c).count() as f64;
+        let dropped = np - both;
+        let added = nc - both;
+        let t = 0.5 * (both * (1.0 / nc - 1.0 / np).abs() + dropped / np + added / nc);
+        out.push((w[1].0, t));
+    }
+    out
+}
+
+/// 持仓重合度（看板叫"买入比率"）= `|S_t ∩ S_{t−1}| / |S_t|`；首期不产出。
+pub fn overlap_ratio(series: &[(usize, Vec<usize>)]) -> Vec<(usize, f64)> {
+    let mut out = Vec::new();
+    for w in series.windows(2) {
+        let (prev, cur) = (&w[0].1, &w[1].1);
+        if cur.is_empty() {
+            continue;
+        }
+        let set_p: std::collections::HashSet<usize> = prev.iter().copied().collect();
+        let both = cur.iter().filter(|c| set_p.contains(c)).count() as f64;
+        out.push((w[1].0, both / cur.len() as f64));
+    }
+    out
+}
+
+pub fn mean_of(series: &[(usize, f64)]) -> f64 {
+    if series.is_empty() {
+        return f64::NAN;
+    }
+    series.iter().map(|(_, v)| *v).sum::<f64>() / series.len() as f64
+}
+
+/// 年化换手 = 平均单边换手 × 每年调仓次数（`periods_per_year = 244 / H`）。
+pub fn annualized_turnover(series: &[(usize, f64)], periods_per_year: f64) -> f64 {
+    let m = mean_of(series);
+    if m.is_nan() {
+        return f64::NAN;
+    }
+    m * periods_per_year
+}
+
 // ════════════════════════════════════════════════════════════════ 多重检验（R-10）
 
 /// Lanczos 近似的 ln Γ(x)（g=7, n=9 系数）。自实现以遵守"md_tools 不引依赖"的仓规。
@@ -1097,6 +1245,82 @@ mod tests {
         assert!(select_prune(&[], 0).is_empty() && select_prune(&[], 3).is_empty());
         // 并列时间戳：以下标大者为新（确定性）
         assert_eq!(select_prune(&[7, 7, 7], 1), vec![0, 1]);
+    }
+
+    /// P0 回归：换手率/重合度按**登记的定义**算（含规模变化、首期不产出）。
+    #[test]
+    fn turnover_and_overlap_follow_the_documented_definitions() {
+        // 完全不变 ⇒ 换手 0 / 重合 1
+        let s1 = vec![(0usize, vec![1usize, 2, 3]), (1, vec![1, 2, 3])];
+        assert_eq!(turnover_one_way(&s1)[0].1, 0.0);
+        assert_eq!(overlap_ratio(&s1)[0].1, 1.0);
+        // 全换 ⇒ 换手 1 / 重合 0
+        let s2 = vec![(0, vec![1, 2, 3]), (1, vec![4, 5, 6])];
+        assert!((turnover_one_way(&s2)[0].1 - 1.0).abs() < 1e-15);
+        assert_eq!(overlap_ratio(&s2)[0].1, 0.0);
+        // 换一半 {1,2,3}→{1,2,4}：等权 1/3，both=2 ⇒ 0.5·(0 + 1/3 + 1/3) = 1/3
+        let s3 = vec![(0, vec![1, 2, 3]), (1, vec![1, 2, 4])];
+        assert!((turnover_one_way(&s3)[0].1 - 1.0 / 3.0).abs() < 1e-15);
+        assert!((overlap_ratio(&s3)[0].1 - 2.0 / 3.0).abs() < 1e-15);
+        // 规模变化 {1,2,3,4}→{1,2}：both=2 ⇒ 0.5·(2·|0.5−0.25| + 2/4 + 0) = 0.5
+        let s4 = vec![(0, vec![1, 2, 3, 4]), (1, vec![1, 2])];
+        assert!((turnover_one_way(&s4)[0].1 - 0.5).abs() < 1e-15);
+        assert!((overlap_ratio(&s4)[0].1 - 1.0).abs() < 1e-15);
+        // 首期不产出（不是 0）
+        assert!(turnover_one_way(&[(0, vec![1, 2])]).is_empty());
+        assert!(overlap_ratio(&[(0, vec![1, 2])]).is_empty());
+        // 年化 = 均值 × 每年期数
+        let ts = vec![(1usize, 0.2f64), (2, 0.4)];
+        assert!((annualized_turnover(&ts, 48.8) - 0.3 * 48.8).abs() < 1e-12);
+        assert!(annualized_turnover(&[], 48.8).is_nan());
+        // `--hold-n` 取最极端 n 只：组内按因子值升序 ⇒ top 取末尾、bottom 取开头
+        let asc = vec![10usize, 20, 30, 40, 50];
+        assert_eq!(take_extreme(&asc, Some(2), true), vec![40, 50]);
+        assert_eq!(take_extreme(&asc, Some(2), false), vec![10, 20]);
+        assert_eq!(take_extreme(&asc, None, true), asc);
+        assert_eq!(take_extreme(&asc, Some(9), true), asc);
+    }
+
+    /// P0 回归：**跨路径一致性** —— `select_quantiles` 的成员均值必须等于
+    /// `group_equity` 同日的组收益（两条路径不许各算一套分桶）。
+    #[test]
+    fn select_quantiles_matches_group_returns_cross_path() {
+        let f = grid(
+            3,
+            &[
+                &[1.0, 2.0, 3.0, 4.0],
+                &[4.0, 3.0, 2.0, 1.0],
+                &[2.0, 2.0, 2.0, 2.0],
+            ],
+        );
+        let r = grid(
+            3,
+            &[
+                &[0.01, 0.02, 0.03, 0.04],
+                &[0.04, 0.03, 0.02, 0.01],
+                &[0.02, 0.02, 0.02, 0.02],
+            ],
+        );
+        let groups = 3;
+        let sel = select_quantiles(&f, groups, 3, None);
+        let g = group_equity(&f, &r, groups, 3, None);
+        assert_eq!(sel.dates, g.dates, "两条路径的评估日必须一致");
+        for ((d, per_group), (gd, gret)) in sel.members.iter().zip(g.group_returns.iter()) {
+            assert_eq!(*d, *gd);
+            for gi in 0..groups {
+                let mem = &per_group[gi];
+                if mem.is_empty() {
+                    assert!(gret[gi].is_nan(), "空组在 group_equity 里也必须是 NaN");
+                    continue;
+                }
+                let m = mem.iter().map(|c| r.at(*c, *d)).sum::<f64>() / mem.len() as f64;
+                assert!(
+                    (m - gret[gi]).abs() < 1e-12,
+                    "d={d} g={gi}: 成员均值 {m} ≠ 组收益 {}",
+                    gret[gi]
+                );
+            }
+        }
     }
 
     /// R-13 回归：数据域进指纹 —— 定义指纹相同但数据域不同 ⇒ run 指纹必须不同。
