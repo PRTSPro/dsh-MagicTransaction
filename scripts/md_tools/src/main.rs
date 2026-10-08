@@ -139,6 +139,9 @@ fn usage_text() -> String {
                                                         多因子同判据对比（排序键 = 主期限口径）
                 runs    list  [--dir D] [--json]        列 run 台账（磁盘为准，合并 报告/因子/_台账.jsonl）
                         prune --keep N [--dir D] [--yes] 保留最新 N 个；缺省 dry-run；--keep 0 不删任何东西
+                picks   --alpha ID [--run RUN] [--side top|bottom] [--n N] [--date D] [--diff]
+                        [--out-dir D] [--json]  照单执行的持仓清单（读 run 的 holdings/*.csv）；
+                                                 --diff 给与前一期的**同口径**新增/移出
                 (因子(alpha)研究系统：DSL + 注册表 + 静态门 + 算子核（OPSET 0.3.1-s4）+ 金标对拍
                  + 算子边界 oracle（50 例 / 38 算子）+ 面板装配 + bench/compare + run 台账；
                  --smoke 在确定性合成面板(20×300，非真数据)上真跑一遍；

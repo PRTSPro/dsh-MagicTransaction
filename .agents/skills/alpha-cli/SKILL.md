@@ -41,6 +41,7 @@ whenToUse: '当用户说「加因子/写 alpha/因子清单/算因子/因子对�
 | `alpha bench [--zoo Z\|--alphas a,b] [...] [--strict] [--oos-split D] [--horizons 1,5,20] [--horizon 5] [--groups 5]` | 批量评估:rank IC/IR + 分层 + 随机对照 + 严格门 + 指纹 + run 产物 | `--sort ir\|ic_mean\|t`、`--top N`、`--out-dir D`(默认 `报告/因子`) | 0/1/2/3 |
 | `alpha compare <id1> <id2> [...] [--sort KEY]` | 多因子同判据对比(排序键 = **主期限**口径) | 同 bench | 0/1/2/3 |
 | `alpha runs list\|prune [--keep N] [--yes] [--dir D] [--json]` | **run 台账与保留**(产物只增不减):`list` 以磁盘目录为准并合并 `_台账.jsonl`(旧 run 标「无台账」);`prune` 缺省 **dry-run**,`--yes` 才删,`--keep 0` **不删任何东西** | `--keep N` | 0/2/3 |
+| `alpha picks --alpha ID [--run R] [--side top\|bottom] [--n N] [--date D] [--diff] [--json]` | **照单执行清单**(P0-3):读 run 的 `holdings/<id>.csv`,默认最新一期;`--diff` 给与前一期的**同口径**新增/移出(`--n` 同时截两侧) | `--n`(默认 20)、`--diff` | 0/2/3 |
 
 退出码:`0` 正常 / `1` 判据不过(负向夹具、静态门、池水位) / `2` 参数错 / `3` 运行错。
 

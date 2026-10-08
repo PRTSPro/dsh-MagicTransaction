@@ -3158,6 +3158,182 @@ fn cmd_runs(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
+/// `alpha picks`（P0-3）：读 run 产物的 `holdings/<alpha>.csv`，给**照单执行**的清单与调仓差分。
+fn cmd_picks(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut alpha: Option<String> = None;
+    let mut run: Option<String> = None;
+    let mut side = String::from("top");
+    let mut n: usize = 20;
+    let mut date: Option<String> = None;
+    let mut want_diff = false;
+    let mut json_out = false;
+    let mut out_dir = String::from("E:/A-data/报告/因子");
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--alpha" => {
+                alpha = Some(take_val(args, i + 1, "--alpha")?);
+                i += 2;
+            }
+            "--run" => {
+                run = Some(take_val(args, i + 1, "--run")?);
+                i += 2;
+            }
+            "--side" => {
+                side = take_val(args, i + 1, "--side")?;
+                if side != "top" && side != "bottom" {
+                    return Err("bad_args: --side 只能是 top|bottom".into());
+                }
+                i += 2;
+            }
+            "--n" => {
+                n = take_val(args, i + 1, "--n")?
+                    .parse()
+                    .map_err(|_| "bad_args: --n 非法".to_string())?;
+                i += 2;
+            }
+            "--date" => {
+                date = Some(take_val(args, i + 1, "--date")?);
+                i += 2;
+            }
+            "--diff" => {
+                want_diff = true;
+                i += 1;
+            }
+            "--out-dir" => {
+                out_dir = take_val(args, i + 1, "--out-dir")?;
+                i += 2;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            other => return Err(format!("bad_args: picks 未知参数 '{other}'").into()),
+        }
+    }
+    let id = alpha.ok_or("bad_args: picks 需要 --alpha <id>")?;
+    // 解析 run 目录：显式 --run 优先；否则取**含该 alpha 名单的最新 run**（不能取到不含名单的旧 run）
+    let root = std::path::Path::new(&out_dir);
+    let chosen = match run {
+        Some(r) => {
+            let p = root.join(&r);
+            if !p.join("holdings").join(format!("{id}.csv")).exists() {
+                return Err(format!(
+                    "error: {r} 下没有 holdings/{id}.csv（该 run 未跑这个因子？）"
+                )
+                .into());
+            }
+            p
+        }
+        None => {
+            let mut cands: Vec<std::path::PathBuf> = std::fs::read_dir(root)
+                .map_err(|e| format!("error: 读不到 {out_dir}：{e}"))?
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_dir()
+                        && p.file_name()
+                            .map(|f| f.to_string_lossy().starts_with("alpha_bench_"))
+                            .unwrap_or(false)
+                        && p.join("holdings").join(format!("{id}.csv")).exists()
+                })
+                .collect();
+            cands.sort();
+            cands.pop().ok_or(format!(
+                "error: {out_dir} 下找不到含 holdings/{id}.csv 的 run（先跑 alpha bench）"
+            ))?
+        }
+    };
+    // 读名单
+    let raw = std::fs::read_to_string(chosen.join("holdings").join(format!("{id}.csv")))
+        .map_err(|e| format!("error: 读名单失败：{e}"))?;
+    let mut by_date: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    let mut group_used = 0usize;
+    for (ln, line) in raw.lines().enumerate() {
+        if ln == 0 || line.trim().is_empty() {
+            continue; // 表头
+        }
+        let f: Vec<&str> = line.split(',').collect();
+        if f.len() < 5 || f[1] != side {
+            continue;
+        }
+        group_used = f[2].parse().unwrap_or(0);
+        by_date
+            .entry(f[0].to_string())
+            .or_default()
+            .push(f[4].to_string());
+    }
+    if by_date.is_empty() {
+        return Err(format!("error: {id} 的名单里没有 side={side} 的记录").into());
+    }
+    let target = match &date {
+        Some(d) => d.clone(),
+        None => by_date.keys().next_back().cloned().unwrap_or_default(),
+    };
+    let cur_all = by_date
+        .get(&target)
+        .ok_or(format!(
+            "error: 名单里没有 {target} 这一天（可选区间 {} ~ {}）",
+            by_date.keys().next().cloned().unwrap_or_default(),
+            by_date.keys().next_back().cloned().unwrap_or_default()
+        ))?
+        .clone();
+    let prev_date: Option<String> = by_date
+        .range(..target.clone())
+        .next_back()
+        .map(|(k, _)| k.clone());
+    let prev_all = prev_date
+        .as_ref()
+        .and_then(|d| by_date.get(d))
+        .cloned()
+        .unwrap_or_default();
+    let cur: Vec<String> = cur_all.iter().take(n).cloned().collect();
+    // ⚠️ 差分必须**同口径**：`--n` 一给就是"每期持前 n 只"的组合，前一期也要截到 n ——
+    // 否则会拿"当前 5 只"比"前一期 12 只"得出"移出 8 只"的误导结论（实测踩到）。
+    let prev: Vec<String> = prev_all.iter().take(n).cloned().collect();
+    let (added, removed) = alpha_bench::picks_diff(&cur, &prev);
+
+    if json_out {
+        let d = json!({
+            "alpha": id, "run": chosen.file_name().map(|f| f.to_string_lossy().to_string()),
+            "side": side, "group": group_used, "date": target, "prev_date": prev_date,
+            "n": cur.len(), "picks": cur.iter().enumerate().map(|(i,c)| json!({"rank": i+1, "ts_code": c})).collect::<Vec<_>>(),
+            "added_vs_prev": added, "removed_vs_prev": removed,
+            "note": "rank=1 最极端；--hold-n 未设时整组都是候选；这是**研究口径**清单，成本/涨跌停未建模",
+        });
+        println!("{}", serde_json::to_string_pretty(&d)?);
+        return Ok(());
+    }
+    println!(
+        "{}｜side={}｜组 {}｜{}（前一期 {}）｜{} 只",
+        id,
+        side,
+        group_used,
+        target,
+        prev_date.clone().unwrap_or_else(|| "-".into()),
+        cur.len()
+    );
+    for (k, c) in cur.iter().enumerate() {
+        println!("{:>3}. {}", k + 1, c);
+    }
+    if want_diff {
+        println!(
+            "\n调仓（vs {}）：新增 {} 只 / 移出 {} 只",
+            prev_date.clone().unwrap_or_else(|| "-".into()),
+            added.len(),
+            removed.len()
+        );
+        if !added.is_empty() {
+            println!("  + {}", added.join(" "));
+        }
+        if !removed.is_empty() {
+            println!("  - {}", removed.join(" "));
+        }
+    }
+    Ok(())
+}
+
 pub fn cmd_alpha(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let sub = args.first().map(|s| s.as_str()).unwrap_or("");
     let rest: Vec<String> = args.iter().skip(1).cloned().collect();
@@ -3170,11 +3346,12 @@ pub fn cmd_alpha(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "bench" => cmd_bench(&rest),
         "compare" => cmd_compare(&rest),
         "runs" => cmd_runs(&rest),
+        "picks" => cmd_picks(&rest),
         "" => {
-            Err("bad_args: alpha 需要子命令（list|show|check|panel|compute|bench|compare|runs）".into())
+            Err("bad_args: alpha 需要子命令（list|show|check|panel|compute|bench|compare|runs|picks）".into())
         }
         other => Err(format!(
-            "bad_args: alpha 未知子命令 '{other}'（list|show|check|panel|compute|bench|compare|runs）"
+            "bad_args: alpha 未知子命令 '{other}'（list|show|check|panel|compute|bench|compare|runs|picks）"
         )
         .into()),
     }

@@ -518,7 +518,12 @@ review #56 的数，原写"16 个脚本"曾把 `lakedb.py` 里的**定义**也�
   `报告\因子\_台账.jsonl` 记每个 run 的 `run_id/created/n_factors/domain_fingerprint/out_dir`；
   `list` 以**磁盘目录为准**并合并台账（无台账的旧 run 显式标「无台账」），
   `prune --keep N` 缺省 **dry-run**、加 `--yes` 才删，`keep=0` **一个都不删**（防「忘传参=清空」）；
-  ⚠️ 台账是索引不是真相 —— 删目录/换机器后台账仍在，`list` 也不会因台账坏行失效）；
+  ⚠️ 台账是索引不是真相 —— 删目录/换机器后台账仍在，`list` 也不会因台账坏行失效）/
+  **`picks --alpha ID [--side top|bottom] [--n N] [--diff]`**（**照单执行，2026-10-08 P0-3**：
+  读 run 的 `holdings/<id>.csv` 给最新一期清单，`--diff` 给与前一期的**同口径**新增/移出 ——
+  `--n` 同时截两侧，避免"当前 5 只比前一期 12 只"的误导）/
+  P0 组合视角读数（换手率/持仓重合/年化/夏普/回撤/对基准超额）随 `alpha bench` 落
+  `rows.csv` 与 `perf\<id>.csv`；口径（非重叠为主、基准=idx.open、成本未建模）见 docs §6.1
   ⚠ `vwap = amount/vol`（本仓 vol=股/amount=元，
   R1 实测；参考仓的 tushare 公式差 10 倍，勿抄）；金标对拍是 **Rust 测试**不是 CLI；
   门禁第 18 域 = `scripts\v2\质检\因子对拍.py --fast`（**19 域** = `--status` 查 `--full` 台账新鲜度，

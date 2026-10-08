@@ -985,6 +985,15 @@ pub fn nonoverlap_pick(n: usize, step: usize) -> Vec<usize> {
     (0..n).step_by(step).collect()
 }
 
+/// 调仓差分（P0-3）：返回 `(新增, 移出)`，**保持入参顺序**（便于人读与 diff）。
+pub fn picks_diff(cur: &[String], prev: &[String]) -> (Vec<String>, Vec<String>) {
+    let p: std::collections::HashSet<&String> = prev.iter().collect();
+    let c: std::collections::HashSet<&String> = cur.iter().collect();
+    let added = cur.iter().filter(|x| !p.contains(x)).cloned().collect();
+    let removed = prev.iter().filter(|x| !c.contains(x)).cloned().collect();
+    (added, removed)
+}
+
 // ════════════════════════════════════════════════════════════════ 多重检验（R-10）
 
 /// Lanczos 近似的 ln Γ(x)（g=7, n=9 系数）。自实现以遵守"md_tools 不引依赖"的仓规。
@@ -1368,6 +1377,32 @@ mod tests {
         assert!(select_prune(&[], 0).is_empty() && select_prune(&[], 3).is_empty());
         // 并列时间戳：以下标大者为新（确定性）
         assert_eq!(select_prune(&[7, 7, 7], 1), vec![0, 1]);
+    }
+
+    /// P0-3 回归：调仓差分（新增/移出，保持顺序；含空集与互斥）。
+    #[test]
+    fn picks_diff_reports_added_and_removed_in_order() {
+        let prev = vec!["A".to_string(), "B".to_string(), "C".to_string()];
+        let cur = vec![
+            "B".to_string(),
+            "C".to_string(),
+            "D".to_string(),
+            "E".to_string(),
+        ];
+        let (add, rem) = picks_diff(&cur, &prev);
+        assert_eq!(add, vec!["D".to_string(), "E".to_string()]);
+        assert_eq!(rem, vec!["A".to_string()]);
+        // 完全不变 ⇒ 两侧都空
+        let (a2, r2) = picks_diff(&prev, &prev);
+        assert!(a2.is_empty() && r2.is_empty());
+        // 全换
+        let (a3, r3) = picks_diff(&["X".to_string()], &prev);
+        assert_eq!(a3, vec!["X".to_string()]);
+        assert_eq!(r3, prev.clone());
+        // 空入参
+        let (a4, r4) = picks_diff(&[], &prev);
+        assert!(a4.is_empty());
+        assert_eq!(r4, prev);
     }
 
     /// P0-2 回归：绩效指标手算锚点（累计/年化/波动/夏普/回撤/胜率）与边界（单期不给 0）。
