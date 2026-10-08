@@ -222,10 +222,17 @@ def main() -> int:
     # 否则每次重生成都会静默丢掉登记例外，金标立刻假红（实测踩到：12 条例外被这次重建冲掉 6 条）。
     prev = {e["alpha_id"]: e for e in man["entries"]}
     keep = [e for e in man["entries"] if e["alpha_id"] not in results]
-    added, skipped = [], []
+    added, skipped, kept_old = [], [], []
     for aid, rec in results.items():
         if not rec.get("ok"):
             skipped.append((aid, rec.get("error", "?")))
+            # 🔴 2026-10-08 review L5-A2：**失败不许删旧金标**。
+            # 原实现先把 results 里的 id 从 keep 剔掉，失败的不再补回 ⇒ 重生成失败一次，
+            # manifest 里那条金标就**静默消失**（只在 stdout 打一行"跳过 N"；实测当天真发生过：
+            # 基线条目被冲掉而 `cargo test` 仍全绿 —— 本轮批7 的集合恒等式断言正是为堵它）。
+            if aid in prev:
+                keep.append(prev[aid])
+                kept_old.append(aid)
             continue
         entry = {
             "alpha_id": aid, "group": a.zoo, "panel": panel_path.name,
@@ -253,11 +260,17 @@ def main() -> int:
     man_p.write_text(json.dumps(man, ensure_ascii=False, indent=1), encoding="utf-8")
     print(
         f"面板 {panel_path.name}（{len(dates)}×{len(codes)}）｜金标新增 {len(added)}｜"
-        f"跳过 {len(skipped)}｜清理无定义条目 {dropped}｜manifest 现 {len(keep)} 条"
+        f"跳过 {len(skipped)}（其中保留旧金标 {len(kept_old)}）｜清理无定义条目 {dropped}｜"
+        f"manifest 现 {len(keep)} 条"
     )
     for aid, err in skipped[:6]:
         print(f"  跳过 {aid}: {err}")
     print("  新增:", " ".join(added[:12]) + (" …" if len(added) > 12 else ""))
+    # 🔴 2026-10-08 review L5-A2：有跳过就**非零退出** —— 否则"重生成失败"和"跑成功"在流水线
+    # 里长得一样（调用方只看 rc），金标缺口继续静默扩大。
+    if skipped:
+        print(f"\nFAIL：{len(skipped)} 条未生成金标（旧条目已保留，未删）—— 请查上面原因后重跑")
+        return 1
     return 0
 
 

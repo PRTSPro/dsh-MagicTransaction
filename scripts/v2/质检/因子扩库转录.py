@@ -63,7 +63,11 @@ IDENTITY_FNS = {"float", "to_numpy", "DataFrame", "asarray", "array"}
 RECURSIVE_HELPERS = {"_sma", "_wma", "_ema", "_smma", "sma", "wma", "ema"}
 # pandas 链式方法的可映射子集（`.shift(k)` → delay 等）
 PANDAS_METHODS = {"shift", "diff", "abs", "astype", "rolling", "where", "notna", "isna", "fillna",
-                  "sum", "mean", "std", "max", "min"}
+                  "sum", "mean", "std", "max", "min",
+                  # 🔴 2026-10-08 review L5-A1：`to_numpy` 此前只在 IDENTITY_FNS（函数调用路径）里，
+                  # 而 `x.to_numpy()` 是**方法**调用 ⇒ `_METHOD_MAP` 里查不到 ⇒ 掉进函数的
+                  # "无参数" 分支被拒（实测 qlib158 30 条卡在这一条）。值是同一个视图，纯透传。
+                  "to_numpy"}
 ROLL_AGG = {"sum": "ts_sum", "mean": "ts_mean", "std": "ts_std", "max": "ts_max", "min": "ts_min"}
 UNSUPPORTED_ATTRS = {"ewm", "apply", "pct_change", "clip"}
 
@@ -173,9 +177,17 @@ class Translator:
                     # 部分窗口（如 `rolling(60, min_periods=30)`）**无法表达** ⇒ 不许静默翻成全窗
                     # （实测踩到：gtja191_025/033 的 `rolling(60, min_periods=30).sum()` 被翻成
                     #  `ts_sum(...,60)` ⇒ 暖机多 30 天、金标两侧 NaN 模式不一致）。
-                    if not node.args:
-                        raise Skip("`rolling()` 无窗口参数")
-                    win_raw = node.args[0]
+                    # 🔴 2026-10-08 review L5-A1：**关键字写法 `rolling(window=N)` 此前被拒**
+                    # （`node.args` 为空 ⇒ 报"无窗口参数"），而参考仓里也有这种写法 ⇒
+                    # 可转却被静默丢掉。窗口来源 = 第一个位置参数 或 `window=` 关键字。
+                    win_raw = None
+                    for kw in node.keywords:
+                        if kw.arg == "window":
+                            win_raw = kw.value
+                    if win_raw is None:
+                        if not node.args:
+                            raise Skip("`rolling()` 无窗口参数（位置参数与 window= 都没给）")
+                        win_raw = node.args[0]
                     if not (isinstance(win_raw, ast.Constant) and isinstance(win_raw.value, int)):
                         raise Skip("`rolling(非字面量窗口)`")
                     for kw in node.keywords:
@@ -213,6 +225,10 @@ class Translator:
             if name in IDENTITY_FNS and name not in ("float",):
                 # `pd.DataFrame(x)` / `x.to_numpy()` —— 取首个参数透传
                 if not args:
+                    # `x.to_numpy()` 的"参数"其实是**接收者**（ast.Attribute 的 value）——
+                    # 方法调用路径没接住时（映射表漏项）在此兜底，避免把它当成"无参数"拒掉。
+                    if isinstance(node.func, ast.Attribute):
+                        return self.expr(node.func.value, True)
                     raise Skip(f"`{name}()` 无参数")
                 return args[0]
             if name == "float":
@@ -331,9 +347,18 @@ def main() -> int:
         "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in ok), encoding="utf-8"
     )
     print(f"{a.zoo}: 可转录 {len(ok)} / 参照 {len(files)}（跳过 {len(skip)}）→ {outp}")
-    reasons = Counter(r.split("`")[0].split("（")[0][:28] for _, r in skip)
+    # 🔴 2026-10-08 review L5-A1：**跳过清单落盘**（此前只 print 前 8 类，其余静默）。
+    # 且原因统计原先 `r.split("`")[0]` ⇒ 以反引号开头的理由（如 "`rolling()` 无窗口参数"）
+    # 被截成**空串**，打印出来是一行没有信息量的 `跳过原因 ×30: `。
+    skipf = OUT_DIR / f"扩库跳过_{a.zoo}.jsonl"
+    skipf.write_text(
+        "".join(json.dumps({"id": n, "reason": r}, ensure_ascii=False) + "\n" for n, r in skip),
+        encoding="utf-8",
+    )
+    print(f"  跳过清单（{len(skip)} 条，含完整原因）→ {skipf}")
+    reasons = Counter(r for _, r in skip)
     for r, c in reasons.most_common(8):
-        print(f"  跳过原因 ×{c}: {r}")
+        print(f"  跳过原因 ×{c}: {r[:110]}")
     if skip[:3]:
         print("  例:", "; ".join(f"{n}→{r[:60]}" for n, r in skip[:3]))
     return 0

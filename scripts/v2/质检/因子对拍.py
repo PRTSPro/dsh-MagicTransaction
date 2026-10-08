@@ -288,6 +288,17 @@ def ledger_write(mode: str, payload: dict) -> Path:
     return p
 
 
+def _ledger_fail(mode: str, reason: str) -> None:
+    """早退/异常路径也要落 `ok=false` 台账（2026-10-08 review L5-A3）。"""
+    try:
+        ledger_write(mode, {
+            "mode": mode, "ok": False, "early_exit": reason,
+            "finished_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        })
+    except Exception as e:  # noqa: BLE001
+        print(f"WARN: 落台账失败（{type(e).__name__}: {e}）—— 交付档可能显示为陈旧")
+
+
 def check_delivery_ledger(max_age_days: float) -> tuple[bool, dict]:
     """R-15 判据：**交付档必须有一份新鲜的 `--full` 对拍**。
 
@@ -342,6 +353,10 @@ def main() -> int:
         return 0 if ok else 1
 
     if not EXE.exists():
+        # 🔴 2026-10-08 review L5-A3：早退也要落台账（ok=false）—— 否则 `最新结果.json`
+        # 仍是上一次的 PASS 且时间更早，交付档查新只看"有多新"，会把"没跑成"当"最近通过"
+        # （`check_delivery_ledger` 已要求 `ok` 为真，所以只有**落了盘**才判得出来）。
+        _ledger_fail("full" if a.full else "fast", f"制品不存在 {EXE}")
         print(f"FAIL：制品不存在 {EXE}（先 build.py build --release）")
         return 1
     w = FULL if a.full else FAST
@@ -351,17 +366,26 @@ def main() -> int:
     print(f"因子域对拍（{'full' if a.full else 'fast'}）：面板 {window_s}~{window_c}｜"
           f"IC {w['ic_start']}~{w['ic_end']} × {w['codes']} 只")
 
-    ok1, m1 = check_static_gate()
-    print(f"  ① 静态门+负向  {'PASS' if ok1 else 'FAIL'}：{m1}")
-    res["static_gate"] = {"ok": ok1, "detail": m1}
+    # 🔴 2026-10-08 review L5-A3：判据**抛异常**时同样落 ok=false 台账（此前只有走到末尾才写）
+    try:
+        ok1, m1 = check_static_gate()
+        print(f"  ① 静态门+负向  {'PASS' if ok1 else 'FAIL'}：{m1}")
+        res["static_gate"] = {"ok": ok1, "detail": m1}
 
-    ok2, d2 = check_panel(w)
-    print(f"  ② 面板装配    {'PASS' if ok2 else 'FAIL'}：{json.dumps(d2, ensure_ascii=False)[:220]}")
-    res["panel"] = {"ok": ok2, **d2}
+        ok2, d2 = check_panel(w)
+        print(f"  ② 面板装配    {'PASS' if ok2 else 'FAIL'}：{json.dumps(d2, ensure_ascii=False)[:220]}")
+        res["panel"] = {"ok": ok2, **d2}
 
-    ok3, d3 = check_ic(w)
-    print(f"  ③ IC 口径     {'PASS' if ok3 else 'FAIL'}：{json.dumps(d3, ensure_ascii=False)[:220]}")
-    res["ic"] = {"ok": ok3, **d3}
+        ok3, d3 = check_ic(w)
+        print(f"  ③ IC 口径     {'PASS' if ok3 else 'FAIL'}：{json.dumps(d3, ensure_ascii=False)[:220]}")
+        res["ic"] = {"ok": ok3, **d3}
+    except Exception as e:  # noqa: BLE001
+        res["ok"] = False
+        res["error"] = f"{type(e).__name__}: {e}"
+        res["finished_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
+        p = ledger_write(res["mode"], res)
+        print(f"FAIL：对拍执行异常 {res['error']}（已落 ok=false 台账 {p}）")
+        return 1
 
     all_ok = ok1 and ok2 and ok3
     res["finished_at"] = datetime.now().astimezone().isoformat(timespec="seconds")

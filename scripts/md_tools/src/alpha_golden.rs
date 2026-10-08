@@ -182,6 +182,43 @@ fn all_manifest_goldens_match_reference_implementation() {
         reg.load_errors
     );
 
+    // 🔴 2026-10-08 新模块审查 L8-03 / ALPHA-OPS-04 / L5-A2（三路独立命中）：
+    // **地板断言（>=23）换成集合恒等式**。原断言只要求"不低于 S7 基线 23 条"，而 zoo 已 223 条
+    // ⇒ manifest 可以被删到 23 条而本测试与门禁 18/19 域**全绿**；当天真发生过一次
+    // （扩库重建把基线条目冲掉、`commit ca101a5` 自述"原条目被从 manifest 删掉、基线丢失"）。
+    // 现口径：zoo 定义集 == manifest 金标集（双向 0 差）+ 每个 panel/golden 文件都在盘上。
+    {
+        let zoo_ids: std::collections::BTreeSet<&str> =
+            reg.defs.iter().map(|d| d.id.as_str()).collect();
+        let man_ids: std::collections::BTreeSet<&str> = entries
+            .iter()
+            .filter_map(|e| e["alpha_id"].as_str())
+            .collect();
+        let only_zoo: Vec<&str> = zoo_ids.difference(&man_ids).copied().collect();
+        let only_man: Vec<&str> = man_ids.difference(&zoo_ids).copied().collect();
+        assert!(
+            only_zoo.is_empty() && only_man.is_empty(),
+            "金标必须与 zoo 定义**一一对应**（zoo {} / manifest {}）：\n  \
+             有定义无金标 {} 条：{:?}\n  有金标无定义 {} 条：{:?}",
+            zoo_ids.len(),
+            man_ids.len(),
+            only_zoo.len(),
+            only_zoo,
+            only_man.len(),
+            only_man
+        );
+        for ent in entries {
+            let id = ent["alpha_id"].as_str().unwrap_or("?");
+            for k in ["panel", "golden"] {
+                let f = ent[k].as_str().unwrap_or("");
+                assert!(
+                    dir.join(f).exists(),
+                    "{id}: manifest 的 {k}={f} 在盘上不存在"
+                );
+            }
+        }
+    }
+
     // 面板缓存：同一组的面板只解析一次
     let mut panel_cache: BTreeMap<String, (Grid, Vec<String>, Vec<String>)> = BTreeMap::new();
     let mut failures: Vec<String> = Vec::new();

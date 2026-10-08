@@ -467,8 +467,11 @@ review #56 的数，原写"16 个脚本"曾把 `lakedb.py` 里的**定义**也�
    `crypto_manage` → 共 8 套件**；**2026-10-03 review 增 `ashare_xcheck`（A 股 engine.rs ↔
    returns_oracle 跨实现差分，报告称"本轮最值得做的一件"）→ 共 9 套件**；**2026-10-07「一条命令跑回测」轮增 `backtest`
    （CLI 门面/参数校验/退出码 + 端到端九件套 + 自建 ind 与显式 --ind 逐位一致）→ 共 10 套件**，逐套件实测（2026-10-07）：
-   core 26 / manage 41 / universe 52 / loop 15 / reports 47 / crypto 59 / **crypto_xcheck 18** /
-   **crypto_manage 57** / **ashare_xcheck 8** / **backtest 34** = **357 例**（2026-10-03 记的 55 个比较点
+   core 26 / manage 41 / universe 52 / loop 15 / reports 49 / crypto 59 / **crypto_xcheck 18** /
+   **crypto_manage 57** / **ashare_xcheck 8** / **backtest 40** = **365 例**（2026-10-08 新模块审查批5/批7 后复测；
+   ⚠️ **`*_xcheck` 缺依赖（引擎 exe / lake）默认判 FAIL(rc=1)** —— 此前打 `SKIP` + `PASS=0 FAIL=0` + rc=0，
+   `run_all` 会汇总成"全部套件通过 ✓"而"跨实现差分"这条判据**根本没跑**（审查 L8-04）；
+   确无该环境的机器须**显式**置 `ADATA_XCHECK_SKIP=1` 才降级为 SKIP(rc=0)）；（2026-10-03 记的 55 个比较点
    最大相对误差 4.383e-16 仍有效），退出码可作门禁；
    `crypto_manage` 含**端到端真跑一次加密两遍管线**（~60s，最慢）；`backtest` 套件真跑 2 只裸代码端到端（~9s））；
    改造记录与三种口径对拍 `工作区\回测复权口径_20260929\实施记录_复权口径改造.md`。
