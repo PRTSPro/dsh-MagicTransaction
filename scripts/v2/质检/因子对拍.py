@@ -25,6 +25,7 @@ import json
 import os
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 
 # 🔴 stdout 强制 UTF-8：门禁用管道采集时 Windows 默认 GBK 会 UnicodeEncodeError
@@ -39,7 +40,10 @@ ROOT = Path(r"E:\A-data")
 APPS = ROOT / "apps"
 EXE = ROOT / "scripts" / "md_tools" / "target" / "release" / "md_tools.exe"
 ZOO_FIXTURES = ROOT / "scripts" / "md_tools" / "alpha" / "fixtures"
-TMP = ROOT / "工作区" / "因子系统_20261008" / "_过程" / "对拍"
+# R-16：对拍产物落在**稳定位置**（`报告\因子\_对拍\<mode>\`），不再挂任务工作区 ——
+# 工作区目录会随任务清理，门禁/交付档不能依赖它；`--work-dir` 可覆盖（排查用）。
+LEDGER_ROOT = ROOT / "报告" / "因子" / "_对拍"
+TMP = LEDGER_ROOT  # 兼容旧名（中间产物与 run 产物都在这下面）
 
 FAST = {"start": "2024-01-02", "end": "2024-03-29",
         "ic_start": "2024-01-02", "ic_end": "2024-06-28", "codes": "100"}
@@ -219,13 +223,69 @@ def check_ic(window: dict) -> tuple[bool, dict]:
                 "ic_mean_py": py_mean, "ic_mean_rust": stats.get("rust_ic_mean"), **stats}
 
 
+def ledger_write(mode: str, payload: dict) -> Path:
+    """落结果台账（R-15）：`最新结果.json` 供交付档查新，`历史.jsonl` 留全量痕迹。"""
+    d = TMP / mode
+    d.mkdir(parents=True, exist_ok=True)
+    p = d / "最新结果.json"
+    p.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
+    with (d / "历史.jsonl").open("a", encoding="utf-8") as f:
+        f.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    return p
+
+
+def check_delivery_ledger(max_age_days: float) -> tuple[bool, dict]:
+    """R-15 判据：**交付档必须有一份新鲜的 `--full` 对拍**。
+
+    门禁平时只跑 `--fast`（秒级），于是 `--full`（全区间 1140 天）事实上从不执行 ——
+    "门禁绿"并不等于"全区间对拍过"。这条把两者绑定：没跑过、跑挂了、或超过
+    `--max-age-days` 天没重跑 ⇒ 判红（并给出可复制的命令）。
+    """
+    p = TMP / "full" / "最新结果.json"
+    if not p.exists():
+        return False, {
+            "reason": "从未跑过 --full 对拍（交付档缺失）",
+            "hint": "python scripts\\v2\\质检\\因子对拍.py --full",
+        }
+    try:
+        j = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as e:  # 台账坏了也要判红，不静默
+        return False, {"reason": f"台账解析失败：{e}", "path": str(p)}
+    fin = j.get("finished_at")
+    try:
+        age = (datetime.now().astimezone() - datetime.fromisoformat(fin)).total_seconds() / 86400.0
+    except Exception:
+        return False, {"reason": f"台账缺少可用时间戳：{fin!r}", "path": str(p)}
+    ok = bool(j.get("ok")) and age <= max_age_days
+    return ok, {
+        "full_ok": j.get("ok"),
+        "finished_at": fin,
+        "age_days": round(age, 3),
+        "max_age_days": max_age_days,
+        "window": j.get("window"),
+        "ic_days_max_abs_diff": (j.get("ic") or {}).get("ic_max_abs_diff"),
+        "path": str(p),
+        "hint": None if ok else "python scripts\\v2\\质检\\因子对拍.py --full",
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="因子子系统跨实现对拍（门禁「因子域」）")
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--fast", action="store_true", help="小窗口（门禁用，默认）")
     mode.add_argument("--full", action="store_true", help="2022~2026 全区间（交付用）")
+    mode.add_argument("--status", action="store_true", help="只查交付档台账（不跑对拍）")
+    ap.add_argument("--max-age-days", type=float, default=14.0,
+                    help="--status 判红阈值：--full 台账超过这么多天未更新即红（默认 14）")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args()
+
+    if a.status:
+        ok, d = check_delivery_ledger(a.max_age_days)
+        print(f"交付档（--full 对拍）{'PASS' if ok else 'FAIL'}：{json.dumps(d, ensure_ascii=False)}")
+        if a.json:
+            print(json.dumps({"ok": ok, "status": d}, ensure_ascii=False, indent=2))
+        return 0 if ok else 1
 
     if not EXE.exists():
         print(f"FAIL：制品不存在 {EXE}（先 build.py build --release）")
@@ -250,8 +310,12 @@ def main() -> int:
     res["ic"] = {"ok": ok3, **d3}
 
     all_ok = ok1 and ok2 and ok3
+    res["finished_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
+    res["ok"] = all_ok
+    ledger_path = ledger_write(res["mode"], res)
     print(f"判读 {'PASS' if all_ok else 'FAIL'}：因子域 3/3 判据"
           f"（{'全过' if all_ok else '见上'}）；静态门/面板装配/IC 口径")
+    print(f"  台账：{ledger_path}")
     if a.json:
         print(json.dumps({"ok": all_ok, **res}, ensure_ascii=False, indent=2))
     return 0 if all_ok else 1
