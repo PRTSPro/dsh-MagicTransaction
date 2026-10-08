@@ -30,6 +30,22 @@ r"""内容指纹（Q5/Q10 落地，2026-10-04）
 
 **分块**：按 --chunk 天一块「算 → 比 → 写」，因此 ① 有进度 ② 可中断续跑 ③ 单块失败不丢全部计算。
 
+🔴 **2026-10-08 修订（新模块深度审查 L7-02）**：`status='partial'` **不足以**判「定稿」——
+账本记 `ok` 但当天数据仍在长的情形照样会被记进基线，之后补全就被误判成「源改历史」。
+实测（修复前门禁就是红的）：`funding 10-04/05/06` 基线记 **30** 行而现值 **342**、
+`kline:5m` 10-05/10-06 基线记 **0** 行而现值 **17,280** ⇒ 5 处「历史改写」全是**假报**。
+本次三条修正：
+
+  ① **补齐 ≠ 源改历史**（分类）：行数**增加** ⇒ `grown`（基线时数据未齐），**不判红**，单独报出；
+     行数**不变**而 digest 变 ⇒ `changed`（这才是源静默改历史）；行数**减少** ⇒ `shrunk`（同样可疑，判红）。
+     —— 修复前把三类混成一句「检出历史改写」，一周门禁红一次，正是本项目反复写的
+     「长期误报会训练人忽略告警」。
+  ② **定稿判据升级为「数据面自证」**：除 partial 外，还要求「现算行数 >= import_log 声明行数
+     （按 symbol 取最新、只认 ok）」；不足即视为未定稿，**不进基线**（防止再产生 premature 基线）。
+  ③ **假绿守卫**：`checked == 0`（一条都没比对）直接判红 —— 否则「检查了 0 条」也会打印「无变化」。
+
+`grown` 条目默认**不写回**（与 `changed` 同：保持可见）；确认是补齐后用 `--accept-grown` 一次性接受。
+
 **边界**：本脚本是**写方**，按硬约束 4 不得与对应域的日更/构建并发
 （biz 与 build-biz 互斥；crypto 与 加密日更.py 互斥）。
 
@@ -117,9 +133,42 @@ def digest_of(key, day, n, v, ao, co, lo, hi):
     return hashlib.sha1(s.encode("utf-8")).hexdigest()[:16]
 
 
+def classify(old, new_digest, new_rows):
+    """把「与基线不一致」分成**补齐**与**真改写**（2026-10-08 L7-02）。
+
+    old = (digest, n_rows) 或 None。返回 new / same / grown / changed / shrunk。
+    —— 这是判据的核心分歧点，故抽成纯函数并配 self_test（判据也要被验牙）。
+    """
+    if old is None:
+        return "new"
+    if old[0] == new_digest:
+        return "same"
+    if new_rows > int(old[1] or 0):
+        return "grown"      # 行数增加 ⇒ 基线时数据没齐（补齐），不是源改历史
+    if new_rows == int(old[1] or 0):
+        return "changed"    # 行数相同而内容变 ⇒ 真正的「源静默改历史」
+    return "shrunk"         # 行数减少 ⇒ 同样可疑（删除/重算变少）
+
+
+def self_test(verbose=False):
+    """判据自检（**给判据验牙**）：5 个场景必须全过，否则 rc=1。"""
+    cases = [
+        ("同 digest ⇒ same", classify(("d1", 10), "d1", 10) == "same"),
+        ("无旧值 ⇒ new", classify(None, "d1", 10) == "new"),
+        ("行数增加 ⇒ grown（补齐，不判红）", classify(("d1", 30), "d2", 342) == "grown"),
+        ("行数相同而 digest 变 ⇒ changed（真改写，判红）", classify(("d1", 100), "d2", 100) == "changed"),
+        ("行数减少 ⇒ shrunk（判红）", classify(("d1", 100), "d2", 90) == "shrunk"),
+    ]
+    if verbose:
+        for n, ok in cases:
+            print("    %s %s" % ("✓" if ok else "✗", n))
+    return cases
+
+
 def read_stored(con, table):
-    return {(r[0], r[1]): r[2] for r in
-            con.execute("SELECT freq, trade_date, digest FROM %s" % table).fetchall()}
+    """→ {(freq, 日): (digest, n_rows)} —— 行数要留着做 grown/changed 分类（L7-02）。"""
+    return {(r[0], r[1]): (r[2], int(r[3] or 0)) for r in
+            con.execute("SELECT freq, trade_date, digest, n_rows FROM %s" % table).fetchall()}
 
 
 def _unsettled(con, dom, days, keys):
@@ -167,25 +216,67 @@ def _unsettled(con, dom, days, keys):
     return bad
 
 
-def process(con, dom, days, keys, table, no_write):
+def _declared_rows(con, dom, days):
+    """→ {(dataset, freq|None, 日): 声明行数}（每 symbol 取最新一条、只认 status='ok'）。
+
+    🔴 2026-10-08 L7-02：`partial` 只说明「记录时没走完」，而账本记 `ok` 也可能当时数据没齐
+    （实测 funding 基线 30 行 vs 现值 342）。故定稿判据要能用**数据面**自证：现算行数是否
+    已达源声明的行数。域无 key_src（biz）⇒ 返空 dict，行为不变。
+    """
+    key_src = dom.get("key_src")
+    if not key_src or not days:
+        return {}
+    dlist = ",".join("DATE '%s'" % d for d in days)
+    rows = con.execute(
+        "WITH latest AS ("
+        "  SELECT dataset, freq, CAST(trade_date AS DATE) AS d, symbol, status, rows,"
+        "         row_number() OVER (PARTITION BY dataset, freq, trade_date, symbol"
+        "                            ORDER BY created_at DESC) AS rn"
+        "  FROM import_log WHERE CAST(trade_date AS DATE) IN (%s))"
+        " SELECT dataset, freq, d, sum(rows) FROM latest"
+        " WHERE rn = 1 AND status = 'ok' GROUP BY 1,2,3" % dlist).fetchall()
+    return {(ds, (fq or None), d): int(s or 0) for ds, fq, d, s in rows}
+
+
+def _is_underfilled(dom, declared, key, d, actual):
+    """现算行数 < 源声明行数 ⇒ 数据还没长齐（未定稿），不该进基线。"""
+    src = (dom.get("key_src") or {}).get(key)
+    if not src:
+        return False
+    ds, fq = src
+    dec = declared.get((ds, fq, d))
+    return dec is not None and actual < dec
+
+
+def process(con, dom, days, keys, table, no_write, accept_grown=False):
     stored = read_stored(con, table)
     # 🔴 2026-10-07：**数据未定稿的日子不进基线**（判据见 _unsettled 的 docstring）。
     # 这是「历史某天也可能是 partial」的正解 —— 原先只有 exclude_today 排当天，不够。
     skip = _unsettled(con, dom, days, keys)
+    # 🔴 2026-10-08 L7-02：partial 之外再要一道**数据面自证**（现算行数 >= 源声明行数）。
+    declared = _declared_rows(con, dom, days)
     cur, rows = [], []
     now = datetime.now()
+    n_under = 0
     for key in keys:
         tmpl = dom["specs"][key]
         for d in days:
             if (key, d) in skip:
-                continue   # 未定稿，跳过（不计入条数，见下方打印）
+                continue   # 未定稿（账本 partial），跳过（不计入条数，见下方打印）
             n, v, ao, co, lo, hi = con.execute(tmpl.format(d=d)).fetchone()
+            n = int(n or 0)
+            if _is_underfilled(dom, declared, key, d, n):
+                n_under += 1
+                continue   # 未定稿（行数未达源声明），跳过
             dg = digest_of(key, d, n, v, ao, co, lo, hi)
             old = stored.get((key, d))
-            cur.append({"key": key, "date": str(d), "rows": int(n or 0), "digest": dg,
-                        "state": "same" if old == dg else ("changed" if old else "new"),
-                        "old": old})
-            rows.append((key, d, int(n or 0), dg, now))
+            # 🔴 2026-10-08 L7-02：**行数增加（补齐）≠ 源改历史** —— 三类分开报，
+            # 只有「行数不变而内容变」（changed）与「行数变少」（shrunk）才判红。
+            cur.append({"key": key, "date": str(d), "rows": n, "digest": dg,
+                        "state": classify(old, dg, n),
+                        "old": old[0] if old else None,
+                        "old_rows": old[1] if old else None})
+            rows.append((key, d, n, dg, now))
 
     if no_write:
         # 🔴 2026-10-05 review GATE-NEW-04：原先直接 `return cur, [], 0` ⇒ verify_bad 恒空、
@@ -193,15 +284,18 @@ def process(con, dom, days, keys, table, no_write):
         # 现口径：唯一性是**只读判据**，no-write 下照样算（实测两库当前均无重复）。
         _dup = con.execute("SELECT count(*)-count(DISTINCT (freq, trade_date)) FROM %s"
                             % table).fetchone()[0]
-        return cur, [], _dup, len(skip)
+        return cur, [], _dup, len(skip), n_under
 
     import pandas as pd
     # 🔴 2026-10-05 review GATE-NEW-02：**changed 的键不写回** —— 旧 digest 留在账本里，
     # 告警因此**持续可见**（下一次运行仍报 changed），直到人工确认后用 --rebaseline 显式
     # 重置。原实现「报警的同一次运行就把基线洗白」⇒ 真·源改历史只会报一次、事后无法复盘
     # （自证实测：run2 changed 当次即写新 digest，run3 就 same）。
-    write_rows = [r for r in cur if r["state"] != "changed"]
-    rows = [rw for rw, r in zip(rows, cur) if r["state"] != "changed"]
+    # 🔴 2026-10-08 L7-02：`grown`（补齐）同样默认不写回 —— 保持可见；确认后用 --accept-grown
+    # 一次性接受（否则每次运行都报同一批「补齐」，也会变成噪声）。
+    _hold = {"changed", "shrunk"} | (set() if accept_grown else {"grown"})
+    write_rows = [r for r in cur if r["state"] not in _hold]
+    rows = [rw for rw, r in zip(rows, cur) if r["state"] not in _hold]
     df = pd.DataFrame(rows, columns=["freq", "trade_date", "n_rows", "digest", "computed_at"])
     dirty = set(r["key"] for r in write_rows if r["state"] != "same")
     win = sorted({str(r["date"]) for r in write_rows})
@@ -220,11 +314,11 @@ def process(con, dom, days, keys, table, no_write):
         con.execute("COMMIT")
 
     after = read_stored(con, table)
-    verify_bad = [(k, d) for (k, d, n, dg, ts) in rows if after.get((k, d)) != dg]
-    # 注：rows 只含**本次真的写进去**的键（changed 不在内）⇒ 写后核对不会把保留的旧 digest 判成错
+    verify_bad = [(k, d) for (k, d, n, dg, ts) in rows if after.get((k, d)) != (dg, n)]
+    # 注：rows 只含**本次真的写进去**的键（changed/grown/shrunk 不在内）⇒ 写后核对不会把保留的旧 digest 判成错
     dup = con.execute("SELECT count(*)-count(DISTINCT (freq, trade_date)) FROM %s"
                       % table).fetchone()[0]
-    return cur, verify_bad, dup, len(skip)
+    return cur, verify_bad, dup, len(skip), n_under
 
 
 def run_domain(con, name, a, quiet=False):
@@ -253,22 +347,26 @@ def run_domain(con, name, a, quiet=False):
         return None
     keys = sorted(dom["specs"].keys())
     slabs = [days[i:i + a.chunk] for i in range(0, len(days), a.chunk)]
-    allcur, vb_all, dup, skipped = [], [], 0, 0
+    allcur, vb_all, dup, skipped, under = [], [], 0, 0, 0
     for si, slab in enumerate(slabs, 1):
-        cur, vb, d, nsk = process(con, dom, slab, keys, table, a.no_write)
+        cur, vb, d, nsk, nu = process(con, dom, slab, keys, table, a.no_write,
+                                      accept_grown=bool(getattr(a, "accept_grown", False)))
         skipped += nsk
+        under += nu
         allcur += cur
         vb_all += vb
         dup = max(dup, d)
         if not quiet:
             ch = sum(1 for r in cur if r["state"] == "changed")
+            gr = sum(1 for r in cur if r["state"] == "grown")
    # ⚠️ 标签**刻意不用「跳过」二字**：门禁 scan_verdict 的 _SKIP_PAT
    # 是 (?:SKIP|未验|跳过)，会把这个健康域标成 +SKIP，每天顶一个噪声。
    # 实测 2026-10-07：写「未定稿跳过=7」⇒ 门禁出现 内容指纹 ✓0 +SKIP。
-            print("  [%s %d/%d] %s ~ %s  条=%d  改写=%d  未定稿=%d%s"
-                  % (name, si, len(slabs), slab[0], slab[-1], len(cur), ch, nsk,
+            print("  [%s %d/%d] %s ~ %s  条=%d  改写=%d  补齐=%d  未定稿=%d+%d%s"
+                  % (name, si, len(slabs), slab[0], slab[-1], len(cur), ch, gr, nsk, nu,
                      "  !! 写后核对不过 %d" % len(vb) if vb else ""), flush=True)
-    return {"domain": name, "days": len(days), "keys": keys, "chunks": len(slabs), "skipped": skipped,
+    return {"domain": name, "days": len(days), "keys": keys, "chunks": len(slabs),
+            "skipped": skipped, "underfilled": under,
             "cur": allcur, "verify_bad": vb_all, "dup": dup,
             "range": [str(days[0]), str(days[-1])]}
 
@@ -283,6 +381,8 @@ def main() -> int:
                     help="先清空该域账本再建（改公式后用；旧行会全部失配）")
     ap.add_argument("--no-write", action="store_true",
                     help="只读校验（门禁用）：不落盘，只比对已存指纹")
+    ap.add_argument("--accept-grown", action="store_true",
+                    help="把「补齐」（行数增加）的条目写回基线（默认不写、保持可见）")
     ap.add_argument("--json", action="store_true")
     try:
         a = ap.parse_args()
@@ -292,11 +392,15 @@ def main() -> int:
         print("bad_args: --chunk 必须 >= 1")
         return 2
 
+    # 🔴 2026-10-08 L7-02：判据自己也要被验牙 —— 自检不过 ⇒ 直接判红（不静默降级）。
+    st = self_test(verbose=not a.json)
+    st_bad = [n for n, okk in st if not okk]
+
     import duckdb
     from lakedb import lake_attach
 
     names = list(DOMAINS.keys()) if a.domain == "all" else [a.domain]
-    results, ok = [], True
+    results, ok = [], not st_bad
     for name in names:
         con = duckdb.connect()
         con.execute("SET autoinstall_known_extensions=false; SET autoload_known_extensions=false")
@@ -313,8 +417,19 @@ def main() -> int:
 
     changed = [dict(x, domain=r["domain"]) for r in results for x in r["cur"]
                if x["state"] == "changed"]
+    shrunk = [dict(x, domain=r["domain"]) for r in results for x in r["cur"]
+              if x["state"] == "shrunk"]
+    grown = [dict(x, domain=r["domain"]) for r in results for x in r["cur"]
+             if x["state"] == "grown"]
     new = sum(1 for r in results for x in r["cur"] if x["state"] == "new")
     checked = sum(len(r["cur"]) for r in results)
+    # 🔴 2026-10-08 L7-02 假绿守卫：一条都没比对时不许报「无变化」。
+    if checked == 0:
+        print("FAIL：本次一条都没比对（checked=0）—— 日期源/账本为空或全被判未定稿，"
+              "不许当作「无变化」")
+        ok = False
+    # 真·源改历史 = 行数不变而内容变 / 行数变少；「补齐」（行数增加）不判红（见 docstring）。
+    rewrite = changed + shrunk
 
     if a.json:
         print(json.dumps({"schema": 1, "ok": ok, "command": "内容指纹",
@@ -322,15 +437,33 @@ def main() -> int:
                                                 "keys": len(r["keys"]), "chunks": r["chunks"],
                                                 "checked": len(r["cur"]),
                                                 "range": r["range"], "skipped": r["skipped"],
+                                                "underfilled": r.get("underfilled", 0),
                                                 "verify_failed": len(r["verify_bad"]),
                                                 "dup_rows": r["dup"]} for r in results],
-                                   "checked": checked, "new": new, "changed": len(changed),
-                                   "changed_detail": changed}},
+                                   "checked": checked, "new": new,
+                                   "changed": len(changed), "shrunk": len(shrunk),
+                                   "grown": len(grown),
+                                   "changed_detail": rewrite,
+                                   "grown_detail": grown,
+                                   "self_test": {"total": len(st), "failed": st_bad}}},
                          ensure_ascii=False, default=str))
-        return 0 if (ok and not changed) else 1
+        return 0 if (ok and not rewrite and checked > 0) else 1
 
     print("内容指纹（%s）" % " + ".join(r["domain"] for r in results))
-    print("  合计 %d 条（新增 %d）/ **检出历史改写 %d**" % (checked, new, len(changed)))
+    print("  合计 %d 条（新增 %d）/ **检出历史改写 %d**（另：补齐 %d、缩水 %d、未定稿 %d）"
+          % (checked, new, len(rewrite), len(grown), len(shrunk),
+             sum(r.get("underfilled", 0) for r in results)))
+    if grown:
+        print("  「补齐」明细（基线记在数据没长齐的日子 ⇒ **不是**源改历史，无需处置）：")
+        for r in grown[:20]:
+            print("    [%s] %-10s %s  rows=%s -> %s  旧 %s -> 新 %s"
+                  % (r["domain"], r["key"], r["date"],
+                     format(r["old_rows"] or 0, ","), format(r["rows"], ","),
+                     r["old"], r["digest"]))
+        if len(grown) > 20:
+            print("    ...（共 %d 条）" % len(grown))
+        print("    确认接受（写回基线）用：--accept-grown")
+    changed = rewrite
     if changed:
         print("  历史改写明细（源把已入库的数据改过了）：")
         for r in changed[:20]:
@@ -344,9 +477,13 @@ def main() -> int:
               % (len(changed), checked))
         print("     先查 AGG6 聚合式与对表口径是否动过；确要重置基线用 --rebaseline。"
               "（2026-10-04 实测：把 amount 由 CAST 改成 round 就造出 25/25 全失配）")
-    print("结论 %s" % ("无变化" if (ok and not changed) else
-                     ("失败：核对/唯一性不过" if not ok else "检出 %d 处历史改写" % len(changed))))
-    return 0 if (ok and not changed) else 1
+    print("  判据自检 %d/%d 通过" % (len(st) - len(st_bad), len(st)))
+    if st_bad:
+        print("  自检不过 ⇒ 判据本身失效：%s" % "；".join(st_bad))
+    print("结论 %s" % ("无变化" if (ok and not changed and checked > 0) else
+                     ("失败：核对/唯一性/自检不过" if not ok else
+                      ("检出 %d 处历史改写" % len(changed) if changed else "未比对任何条目"))))
+    return 0 if (ok and not changed and checked > 0) else 1
 
 
 if __name__ == "__main__":
