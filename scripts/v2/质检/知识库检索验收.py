@@ -31,6 +31,10 @@ GOLD = os.path.join(ROOT, "工作区", "投资知识库_20261006", "检索金题
 TH_FIND_R1 = 0.80
 TH_SEARCH_R3 = 0.90
 TH_P95_MS = 1000.0
+# 🔴 2026-10-08 审查 KB-4：金题集此前**不入 git**（`工作区/` 被忽略）⇒ 判据资产无版本控制，
+# 文件被改/丢时阈值与题目会静默漂移（本判据 r3s 恰在阈值上，漂一题就翻红）。
+# 现：① `.gitignore` 对该文件定向放行；② 这里记内容指纹，改题必须**显式**更新常量。
+GOLD_SHA256 = "2aab132f1bb8dbcdbc8e201438da1f95e0ec16ad3b8aafb4de8043a354e3b1b3"
 # 卡 ID：RP-<8位日期>-<8位hex>；缩写（如 RP-20190816-a88da）也要能认。
 # ⚠️ 必须先匹配**完整 8 位 hex**，否则缩写会把完整 ID 截断（2026-10-06 实测踩过：30 题只解析出 7 题）。
 ID_FULL = re.compile(r"RP-\d{8}-[0-9a-f]{8}")
@@ -80,8 +84,8 @@ def run(cmd):
     return (p.stdout or "") + (p.stderr or ""), ms
 
 
-def find_files(term):
-    out, ms = run([EXE, "kb", "find", term, "--limit", "3"])
+def find_files(term, limit=3):
+    out, ms = run([EXE, "kb", "find", term, "--limit", str(limit)])
     files = []
     for line in out.splitlines():
         s = line.strip()
@@ -90,10 +94,10 @@ def find_files(term):
     return files, ms
 
 
-def search_ids(term):
+def search_ids(term, limit=3):
     # kb search 的结果ID。必须走 --json：人读输出把 ID 截断（宽度所限），
     # 上次踩了这个，用短 ID 比中导致 search recall 被严重低估（0.200）。
-    out, ms = run([EXE, "kb", "search", term, "--limit", "3", "--json"])
+    out, ms = run([EXE, "kb", "search", term, "--limit", str(limit), "--json"])
     ids = []
     for ln in out.splitlines():
         ln = ln.strip()
@@ -120,6 +124,15 @@ def main():
     if not os.path.exists(EXE):
         print("FATAL: 找不到 " + EXE + "（先 build --release）")
         return 3
+    # KB-4：金题集内容指纹（改题必须显式改常量，不许静默漂移）
+    import hashlib
+    raw = open(GOLD, "rb").read()
+    got = hashlib.sha256(raw).hexdigest()
+    if got != GOLD_SHA256:
+        print("FAIL: 金题集内容指纹不符 —— 判据资产被改过")
+        print("  期望 %s\n  实得 %s\n  文件 %s（%d 字节）" % (GOLD_SHA256, got, GOLD, len(raw)))
+        print("  改题是**显式**动作：复核阈值后同步更新 GOLD_SHA256，别让判据静默漂移")
+        return 1
     rows, exempt = parse_gold(GOLD)
     para = sum(1 for r in rows if r[4])
     print("金题集：%d 题（同义改写 %d 题）｜vault E:/投资知识库" % (len(rows), para))
@@ -130,15 +143,26 @@ def main():
     stat = {"A": [0, 0, 0], "B": [0, 0, 0], "C": [0, 0, 0]}
     lat = []
     bad_find, bad_search = [], []
+    # 🔴 2026-10-08 审查 KB-4：金题集承诺的 **near_miss 计数从未实现** ——
+    # 于是 `r3s = 0.900` 恰好压在阈值上这件事看不出"离失守有多近"（3 题未命中里若有 1 题
+    # 只是排在第 4 名，下次任何排序抖动就会翻红）。现补上：各口径**差一点就中**的题数与题号。
+    near = {"A": [], "B": [], "C": []}
     for num, q, gold, terms, _ in rows:
         allow = exempt.get(num, [])
         res = {}
         for arm, term in (("A", q), ("B", terms)):
-            fh, ms1 = find_files(term)
-            sh, ms2 = search_ids(term)
+            fh, ms1 = find_files(term, 5)      # 取 5 条 ⇒ 能看到 rank 4~5 的"差一点"
+            sh, ms2 = search_ids(term, 5)
             lat += [ms1, ms2]
-            res[arm] = [hit(gold, fh[:1], allow)[0], hit(gold, fh, allow)[0],
-                        hit(gold, sh, allow)[0], fh, sh]
+            # ⚠️ 口径必须**显式切片**：取 5 条只是为了看 near-miss，
+            # r1f/r3f/r3s 仍严格按 top-1 / top-3 / top-3 判（否则改 limit 会静默把 @3 变成 @5）
+            res[arm] = [hit(gold, fh[:1], allow)[0], hit(gold, fh[:3], allow)[0],
+                        hit(gold, sh[:3], allow)[0], fh, sh]
+            # near-miss 定义：@1 未中但 @3 中（find）／@3 未中但 @5 中（search）
+            if (not res[arm][0]) and res[arm][1]:
+                near[arm].append(("find@1", num, terms))
+            if (not res[arm][2]) and hit(gold, sh[:5], allow)[0]:
+                near[arm].append(("search@3", num, terms))
         for arm in ("A", "B"):
             for k in range(3):
                 stat[arm][k] += 1 if res[arm][k] else 0
@@ -175,6 +199,18 @@ def main():
         print("-- kb search 未命中 @3：%d 题 --" % len(bad_search))
         for num, q, terms, gold, got in bad_search:
             print("  #%d 检索词「%s」金标 %s -> 实得 %s" % (num, terms, gold, got[:3] or "（无）"))
+    # KB-4：near-miss 计数（判据贴线时唯一的"离失守多远"读数）
+    nb = near["B"]
+    print("")
+    print("== near-miss（差一点就中；判据贴线时看这个）==")
+    print("  B 口径：find@1 差一点 %d 题、search@3 差一点 %d 题（合计 %d）"
+          % (sum(1 for k, _, _ in nb if k == "find@1"),
+             sum(1 for k, _, _ in nb if k == "search@3"), len(nb)))
+    for kind, num, terms in nb[:6]:
+        print("    %-9s #%d「%s」" % (kind, num, terms))
+    if r3s < TH_SEARCH_R3 + 1.0 / n and r3s >= TH_SEARCH_R3:
+        print("  ⚠️ 判据**贴线**：再错 1 题即翻红（当前 %d/%d，阈值 %.2f）—— 不许当「稳过」读"
+              % (b[2], n, TH_SEARCH_R3))
     print("")
     print("结论：" + ("PASS" if ok else "FAIL（不许放宽判据；要么改实现，要么把缺口登记进文档）"))
     return 0 if ok else 1

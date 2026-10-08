@@ -2317,7 +2317,12 @@ fn advise_once(args: &[String]) -> Result<AdviseOutcome, Box<dyn std::error::Err
     // 实测 `--asof 20190115` 仍把 2019-10-15 / 2018-12-11 的周报当背景端上来。
     // 这是最典型的前视：把还没发生的知识搬回过去。
     // 多取一些再筛（先取 5 再筛会把排名 6~20 的合规卡错杀）。
-    let hits_raw = search(&cards, &q, 20, None, None);
+    // 🔴 2026-10-08 审查 KB-1（残留）：**20 条池太小** —— 实测 `--asof 2019-06-28` 时
+    // 合规卡有 45 条，而 top-20 里被时点闸门/失效线滤掉大半后只剩 3 条端上来，
+    // 且"另有 N 条被排除"的报告只写在"inform 一条都没有"的分支里 ⇒ 非空时**完全静默**。
+    // 现口径：池放宽到 60 条，并把**池 → 过滤 → 采用**的漏斗显式报出（人读 + JSON 都有）。
+    const EVIDENCE_POOL: usize = 60;
+    let hits_raw = search(&cards, &q, EVIDENCE_POOL, None, None);
     let mut n_future = 0usize;
     // 人工登记的失效线（valid_to）与取代链是**两条独立的失效通道**：
     // 前者说「到这天为止我认这个结论」，后者说「被新卡取代了」。两条都要过。
@@ -2346,6 +2351,10 @@ fn advise_once(args: &[String]) -> Result<AdviseOutcome, Box<dyn std::error::Err
         })
         .take(5)
         .collect();
+    // KB-1：漏斗读数（池 60 → 过滤 → 采用 5）—— 池被打满说明"可能还有更多"，一并报出。
+    let n_pool_fetched = hits_raw.len();
+    let n_pool_after = n_pool_fetched.saturating_sub(n_future + n_valid_to);
+    let pool_exhausted = n_pool_fetched >= EVIDENCE_POOL;
     let (mut ev, mut inf) = (Vec::new(), Vec::new());
     for h in &hits {
         let item = json!({
@@ -2474,6 +2483,21 @@ fn advise_once(args: &[String]) -> Result<AdviseOutcome, Box<dyn std::error::Err
         "rules": rules_json,
         "evidence": ev,
         "informs": inf,
+        // 🔴 KB-1（2026-10-08 审查残留）：证据面**漏斗**必须可见 —— 池 60 → 时点/失效线过滤 →
+        // 采用 ≤5。修复前池只有 20 条，且"另有 N 条被排除"只在 inform 全空时才打印 ⇒
+        // 被压空时完全静默（实测 `--asof 2019-06-28` 合规 45 条只见 3 条）。
+        "evidence_pool": {
+            "fetched": n_pool_fetched, "pool_size": EVIDENCE_POOL,
+            "dropped_published_after_asof": n_future,
+            "dropped_valid_to_expired": n_valid_to,
+            "after_filters": n_pool_after, "used": ev.len() + inf.len(),
+            "pool_exhausted": pool_exhausted,
+            "note": if pool_exhausted {
+                "命中池已打满 ⇒ 池外可能还有合规卡；要更多请用 `kb search`（本命令只端 5 条证据）"
+            } else {
+                "命中池未打满 ⇒ 池内已穷尽"
+            },
+        },
         "disconfirm": disconfirm(pat, &m, min_n, skewed),
         "provenance": {
             "market": "[本机实测: biz.day_adj（后复权）]",
@@ -2503,6 +2527,8 @@ fn advise_once(args: &[String]) -> Result<AdviseOutcome, Box<dyn std::error::Err
         &m.as_of,
         n_future,
         n_valid_to,
+        n_pool_fetched,
+        pool_exhausted,
         &rules,
         &ev,
         &inf,
@@ -3413,6 +3439,9 @@ fn render_advise(
     ref_date: &str,
     n_future: usize,
     n_valid_to: usize,
+    // KB-1：证据面漏斗（池大小 / 是否打满）—— 人读视图要显式报出
+    n_pool_fetched: usize,
+    pool_exhausted: bool,
     rules: &[RuleHit],
     ev: &[Value],
     inf: &[Value],
@@ -3606,18 +3635,22 @@ fn render_advise(
     ));
     if inf.is_empty() {
         out("    （无命中——库还没建或该主题不在库中）");
-        // 被时间闸门滤掉的条数**必须显式报出** —— 静默少给等于骗人（硬性约定）。
-        if n_future > 0 {
-            // 因 valid_to 失效线被滤掉的条数也要报 —— 静默少给等于骗人。
-            if n_valid_to > 0 {
-                out(&format!(
-                    "    ⏳ 另有 {n_valid_to} 条知识因**人工登记的失效线（valid_to）已过**被排除",
-                ));
+    }
+    // 🔴 KB-1（2026-10-08 审查残留）：漏斗读数**任何时候都要报**（原先只在 inform 全空时打印）
+    // —— 静默少给等于骗人（硬性约定）：合规卡有 45 条而只端 3 条时，必须让人看见"被滤了多少"。
+    if n_future > 0 || n_valid_to > 0 || pool_exhausted {
+        out(&format!(
+            "    ⏳ 证据面漏斗：命中池 {} 条 → 时点闸门滤掉 {} 条（防前视）、失效线滤掉 {} 条 → 采用 {} 条{}",
+            n_pool_fetched,
+            n_future,
+            n_valid_to,
+            ev.len() + inf.len(),
+            if pool_exhausted {
+                "（**池已打满，池外可能还有合规卡**：要更多用 `kb search`）"
+            } else {
+                ""
             }
-            out(&format!(
-                "    ⏳ 另有 {n_future} 条知识因**发布于基准日之后**被排除（防前视）"
-            ));
-        }
+        ));
     }
     for h in inf {
         out(&format!("    · {} {}", h["title"], h["source"]));

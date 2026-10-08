@@ -168,6 +168,43 @@ pub fn trading_days_between(cal: &[String], from_exclusive: &str, to_inclusive: 
     hi.saturating_sub(lo) as i64
 }
 
+/// 池**内容覆盖**不足时是否该拒（L3-02 把判据从"写入时间水位"改成这个）。
+///
+/// 抽成纯函数是为了**可单测**：真实池数据今天恰好都有覆盖（开口成员 / `valid_to` 覆盖到窗口末）
+/// ⇒ 严格分支在端到端里跑不到，靠人工造池去触发既慢又脏。判据：
+/// - `open_ended`（有 `valid_to IS NULL` 的成员）⇒ **永不拒**：开口 = 覆盖到无限，
+///   静态池天然如此，也是修复前"36/40 池再走 3~6 个交易日必被拒"的那个假阳性来源；
+/// - `n_mem == 0` ⇒ 不在本判据处理（后面"没有成员"有专门报错）；
+/// - 否则 `gap > tol` ⇒ 拒（内容真的不覆盖请求窗口末）。
+pub fn coverage_gap_rejects(n_mem: i64, open_ended: bool, gap: i64, tol: i64) -> bool {
+    n_mem > 0 && !open_ended && gap > tol
+}
+
+/// 覆盖不足的报错文案（**按池类型分派补救命令**；L3-02 修：原文案给的
+/// `md_tools strategy pool refresh <名>` 在 md_tools 下**根本不存在** —— refresh 属于
+/// `strategy.exe pool`，对 40/40 池都不通）。
+pub fn coverage_reject_message(
+    pool: &str,
+    is_rule_pool: bool,
+    end: &str,
+    last: &str,
+    gap: i64,
+    tol: i64,
+) -> String {
+    let fix = if is_rule_pool {
+        format!("`strategy.exe pool refresh {pool}`（规则池：重跑成员 SQL）")
+    } else {
+        format!(
+            "`strategy.exe pool import {pool} <csv> --replace` 或 \
+             `strategy.exe pool add {pool} <代码> --from YYYYMMDD`（静态池：补成员区间）"
+        )
+    };
+    format!(
+        "rejected: 池 '{pool}' 成员区间只覆盖到 {end}，比请求窗口末日 {last} 落后 {gap} 个**交易日**\
+         （容差 {tol}）—— 先跑 {fix}；不静默截断"
+    )
+}
+
 fn parse_dates(conn: &Connection, start: &str, end: &str) -> Result<Vec<String>, String> {
     let mut stmt = conn
         .prepare(
@@ -253,6 +290,10 @@ pub fn assemble(conn: &Connection, req: &PanelRequest) -> Result<Panels, String>
     let mut pool_pit: Option<bool> = None;
     let mut pool_watermark = String::new();
     let mut watermark_lag_trading: Option<i64> = None;
+    // L3-02（2026-10-08 审查）：判据改成**内容覆盖**后新增的两个 meta 字段
+    let mut pool_coverage_end = String::new();
+    let mut pool_coverage_gap_trading: Option<i64> = None;
+    let mut pool_coverage_open_ended = false;
     let mut members: Vec<(String, Option<String>, Option<String>)> = Vec::new();
 
     if let Some(codes) = &req.codes {
@@ -285,18 +326,63 @@ pub fn assemble(conn: &Connection, req: &PanelRequest) -> Result<Panels, String>
             ));
         }
 
-        // 水位守门（R-04，2026-10-08 改口径）：**按交易日**数，不按自然日。
-        // 旧实现 `CAST(末日 AS DATE) - CAST(水位日 AS DATE)` 是自然日差 ⇒ 长假后第一个交易日
-        // （池还没刷）会把"正常运行"判成 rejected，长期误报会训练人忽略告警。
+        // ── 覆盖守门（R-04，2026-10-08 改交易日口径；**L3-02 同日再审改判据本体**）
+        //
+        // 🔴 2026-10-08 审查 L3-02：`pool.pools.updated_at` 是**写入时间**，不是内容水位。
+        // 实测 36/40 池的 updated_at 落后事实层 3~6 个交易日 ⇒ 再走 3~6 个交易日，
+        // **所有池都会被"水位落后"拒掉**，而它们的成员区间其实完整覆盖请求窗口；
+        // 且原文案给的补救命令 `md_tools strategy pool refresh <名>` **根本不存在**
+        // （refresh 在 `strategy.exe pool` 下，md_tools 没有 strategy 子命令）——对 40/40 池都不通。
+        // 现口径：**按内容判** —— 取成员区间最大 `valid_to`（NULL = 开口 ⇒ 覆盖无限，静态池天然豁免），
+        // 与请求窗口末日比交易日差；只有**内容真的不覆盖**才拒。
+        // `updated_at` 降级为信息字段（`pool_watermark` + `pool_watermark_role=informational`）。
         let wm_date = pool_watermark.split(' ').next().unwrap_or("").to_string();
-        let lag = trading_days_between(&cal, &wm_date, dates.last().unwrap());
-        watermark_lag_trading = Some(lag);
-        if lag > req.watermark_tolerance_days {
-            return Err(format!(
-                "rejected: 池 '{pool_name}' 水位落后事实层 {lag} 个**交易日**（容差 {}，水位 {}）—— \
-                 先跑 `md_tools strategy pool refresh {pool_name}`；不静默截断",
-                req.watermark_tolerance_days, pool_watermark
-            ));
+        watermark_lag_trading = Some(trading_days_between(&cal, &wm_date, dates.last().unwrap()));
+        let cov = conn
+            .query_row(
+                "SELECT COUNT(*), SUM(CASE WHEN valid_to IS NULL THEN 1 ELSE 0 END), \
+                        CAST(MAX(valid_to) AS VARCHAR) \
+                 FROM pool.pool_members WHERE pool = ?",
+                [pool_name.as_str()],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, Option<i64>>(1)?.unwrap_or(0),
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )
+            .ok();
+        let (n_mem_cov, n_open_cov, cov_end) = cov.unwrap_or((0, 0, None));
+        pool_coverage_open_ended = n_open_cov > 0;
+        pool_coverage_end = if pool_coverage_open_ended {
+            format!(
+                "{}（{} 只开口成员 ⇒ 覆盖到无限）",
+                cov_end.clone().unwrap_or_default(),
+                n_open_cov
+            )
+        } else {
+            cov_end.clone().unwrap_or_default()
+        };
+        if n_mem_cov > 0 && !pool_coverage_open_ended {
+            let end = cov_end.clone().unwrap_or_default();
+            let gap = trading_days_between(&cal, &end, dates.last().unwrap());
+            pool_coverage_gap_trading = Some(gap);
+            if coverage_gap_rejects(
+                n_mem_cov,
+                pool_coverage_open_ended,
+                gap,
+                req.watermark_tolerance_days,
+            ) {
+                return Err(coverage_reject_message(
+                    &pool_name,
+                    row.0,
+                    &end,
+                    &dates.last().cloned().unwrap_or_default(),
+                    gap,
+                    req.watermark_tolerance_days,
+                ));
+            }
         }
 
         let mut stmt = conn
@@ -696,7 +782,11 @@ pub fn assemble(conn: &Connection, req: &PanelRequest) -> Result<Panels, String>
         "pool": pool_name,
         "pool_pit": pool_pit,
         "pool_watermark": pool_watermark,
+        "pool_watermark_role": "informational",
         "watermark_lag_trading_days": watermark_lag_trading,
+        "pool_coverage_end": pool_coverage_end,
+        "pool_coverage_gap_trading_days": pool_coverage_gap_trading,
+        "pool_coverage_open_ended": pool_coverage_open_ended,
         "universe_mode": req.universe_mode.as_str(),
         "start": start,
         "end": end,
@@ -880,6 +970,45 @@ pub fn write_long(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// L3-02（2026-10-08 审查）：池水位判据从"写入时间"改成**内容覆盖**后，
+    /// 严格分支在真实数据上跑不到（今天所有池都有覆盖）⇒ 用纯函数单测钉住四种情形。
+    #[test]
+    fn coverage_gate_is_content_based_not_write_time() {
+        // 开口成员（静态池/未关区间）⇒ 永不拒，哪怕写入时间很旧（这正是修复前的假阳性来源）
+        assert!(!coverage_gap_rejects(300, true, 999, 5));
+        // 无成员 ⇒ 本判据不管（后面有专门报错）
+        assert!(!coverage_gap_rejects(0, false, 999, 5));
+        // 内容真缺 ⇒ 拒
+        assert!(coverage_gap_rejects(300, false, 6, 5));
+        // 容差内 / 覆盖到窗口末 ⇒ 不拒
+        assert!(!coverage_gap_rejects(300, false, 5, 5));
+        assert!(!coverage_gap_rejects(300, false, 0, 5));
+    }
+
+    /// L3-02：补救命令必须**按池类型分派**，且原文案里那个不存在的
+    /// `md_tools strategy pool refresh` 不许再出现（refresh 在 `strategy.exe pool` 下）。
+    #[test]
+    fn coverage_message_points_at_real_commands() {
+        let rule = coverage_reject_message("csi300_pit", true, "2026-06-12", "2026-09-30", 75, 5);
+        assert!(
+            rule.contains("strategy.exe pool refresh csi300_pit"),
+            "{rule}"
+        );
+        let stat = coverage_reject_message("csi300_real", false, "2026-06-12", "2026-09-30", 75, 5);
+        assert!(
+            stat.contains("strategy.exe pool import csi300_real"),
+            "{stat}"
+        );
+        assert!(stat.contains("strategy.exe pool add"), "{stat}");
+        for m in [&rule, &stat] {
+            assert!(
+                !m.contains("md_tools strategy pool"),
+                "不许给不存在的命令：{m}"
+            );
+            assert!(m.contains("75 个**交易日**") && m.contains("容差 5"), "{m}");
+        }
+    }
 
     /// 采样必须是**固定 seed 可复现**、且**不是有序截断**（"取前 N 个"会引入选择偏差）。
     #[test]
