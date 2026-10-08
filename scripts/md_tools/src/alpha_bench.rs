@@ -1,0 +1,729 @@
+//! S6 评估层 —— rank IC/IR、分层组合、随机对照、严格门、因子指纹、run 产物。
+//!
+//! 口径（与设计文档 §7 对齐）：
+//! - **远期收益**：`adj_open[t+1+H] / adj_open[t+1] - 1`（后复权开盘 = **总收益**，含除权除息；
+//!   入场价取信号后第一可成交价，避免"T 日收盘信号用 T 日收盘价买入"的一根 bar 前视）。
+//! - **有效样本**：因子值有限 ∧ 收益有限 ∧ `in_universe` ∧ **入场日可交易**（原始价非一字板、非停牌）
+//!   ∧ 当日截面样本数 ≥ `min_names`。缺样本**丢弃**，绝不填 0。
+//! - **rank IC**：逐日对因子值与收益各自求秩后的 Pearson（Spearman）；`min_names` 不足的日期整日丢弃。
+//! - **随机对照**：截面内 shuffle（同统计包络的无信息因子），默认 5 seeds / base_seed=42；
+//!   严格门用**配对**单样本 t（逐日 `IC_alpha − IC_random`）。
+//! - **多重检验**：v1 **只报不做**（输出 `n_trials` 与显式声明），全量 462 时再上 deflated/BH。
+//!
+//! 指纹：`sha256(id ‖ 0x1f ‖ formula_text ‖ 0x1f ‖ OPSET_VERSION)`。**自己实现 SHA-256**，
+//! 因为仓规禁止给 md_tools 新增依赖（引依赖会触发 DuckDB C++ 冷编）。
+use crate::alpha_ops::Grid;
+use std::collections::BTreeMap;
+
+pub const MIN_NAMES_DEFAULT: usize = 5;
+pub const GROUPS_DEFAULT: usize = 5;
+pub const RANDOM_SEEDS_DEFAULT: usize = 5;
+pub const BASE_SEED_DEFAULT: u64 = 42;
+pub const MIN_IC_COUNT_DEFAULT: usize = 30;
+/// 宽松门阈值（参考仓 `bench_runner.categorise`）
+pub const ALIVE_IC_MEAN: f64 = 0.02;
+pub const ALIVE_POS_RATIO: f64 = 0.55;
+pub const ALIVE_T: f64 = 2.0;
+/// 严格门默认阈值：纵切 23 个用 2.0；**全量 462 时强制 3.5**（Harvey-Liu-Zhu 2016）
+pub const STRICT_T_DEFAULT: f64 = 2.0;
+pub const STRICT_T_FULL_ZOO: f64 = 3.5;
+
+// ════════════════════════════════════════════════════════════════ SHA-256（无依赖实现）
+
+const K256: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+/// 标准 SHA-256（FIPS 180-4），用于因子指纹。自实现以避免新增依赖。
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let mut msg = data.to_vec();
+    let bit_len = (data.len() as u64) * 8;
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.chunks(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[4 * i],
+                chunk[4 * i + 1],
+                chunk[4 * i + 2],
+                chunk[4 * i + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K256[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (i, v) in [a, b, c, d, e, f, g, hh].iter().enumerate() {
+            h[i] = h[i].wrapping_add(*v);
+        }
+    }
+    h.iter().map(|x| format!("{x:08x}")).collect()
+}
+
+/// 因子指纹：id + 公式文本 + 算子核版本。**算子语义一改（OPSET_VERSION 递增）指纹即变**，
+/// 历史 IC 报告自动失效，不会出现"报告说 alive、今天复现不出来"却查不出原因。
+pub fn fingerprint(id: &str, formula_text: &str, opset_version: &str) -> String {
+    let mut s = String::with_capacity(id.len() + formula_text.len() + 32);
+    s.push_str(id);
+    s.push('\u{1f}');
+    s.push_str(formula_text);
+    s.push('\u{1f}');
+    s.push_str(opset_version);
+    sha256_hex(s.as_bytes())
+}
+
+// ════════════════════════════════════════════════════════════════ 远期收益与有效样本
+
+/// 远期收益 `adj_open[t+1+H] / adj_open[t+1] - 1`；任一端缺失或入场日不可交易 ⇒ NaN。
+///
+/// `tradable` = 可交易性遮罩（1.0 可交易 / NaN 不可交易），按**入场日**（t+1）判定。
+pub fn forward_returns(adj_open: &Grid, tradable: &Grid, h: usize) -> Grid {
+    let (nd, nc) = (adj_open.n_dates, adj_open.n_codes);
+    let mut out = Grid::new(nd, nc);
+    if h == 0 {
+        return out;
+    }
+    for c in 0..nc {
+        let base = c * nd;
+        for t in 0..nd {
+            let entry = t + 1;
+            let exit = t + 1 + h;
+            if exit >= nd {
+                continue;
+            }
+            let (p0, p1) = (adj_open.data[base + entry], adj_open.data[base + exit]);
+            let tradable_ok = tradable.data[base + entry] == 1.0;
+            if p0.is_nan() || p1.is_nan() || p0 <= 0.0 || !tradable_ok {
+                continue;
+            }
+            out.data[base + t] = p1 / p0 - 1.0;
+        }
+    }
+    out
+}
+
+/// 逐日 rank IC（Spearman）：两侧各自求秩后的 Pearson；有效名数 < `min_names` 的日期丢弃。
+/// 返回 (日期下标, IC) 序列（只含可用日期）。
+pub fn ic_series(factor: &Grid, ret: &Grid, min_names: usize) -> Vec<(usize, f64)> {
+    let nd = factor.n_dates;
+    let nc = factor.n_codes;
+    let mut out = Vec::new();
+    let mut fx: Vec<f64> = vec![f64::NAN; nc];
+    let mut ry: Vec<f64> = vec![f64::NAN; nc];
+    for d in 0..nd {
+        let mut n = 0usize;
+        for c in 0..nc {
+            let (a, b) = (factor.at(c, d), ret.at(c, d));
+            if a.is_nan() || b.is_nan() {
+                fx[c] = f64::NAN;
+                ry[c] = f64::NAN;
+            } else {
+                fx[c] = a;
+                ry[c] = b;
+                n += 1;
+            }
+        }
+        if n < min_names {
+            continue;
+        }
+        crate::alpha_ops::cross_rank_slice(&mut fx);
+        crate::alpha_ops::cross_rank_slice(&mut ry);
+        // Pearson on ranks
+        let mut mx = 0.0;
+        let mut my = 0.0;
+        for c in 0..nc {
+            if !fx[c].is_nan() {
+                mx += fx[c];
+                my += ry[c];
+            }
+        }
+        mx /= n as f64;
+        my /= n as f64;
+        let (mut cov, mut vx, mut vy) = (0.0, 0.0, 0.0);
+        for c in 0..nc {
+            if !fx[c].is_nan() {
+                let dx = fx[c] - mx;
+                let dy = ry[c] - my;
+                cov += dx * dy;
+                vx += dx * dx;
+                vy += dy * dy;
+            }
+        }
+        if vx <= 0.0 || vy <= 0.0 {
+            continue; // 秩完全并列 ⇒ 相关无定义
+        }
+        out.push((d, cov / (vx.sqrt() * vy.sqrt())));
+    }
+    out
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct IcStats {
+    pub n: usize,
+    pub ic_mean: f64,
+    pub ic_std: f64,
+    pub ic_positive_ratio: f64,
+    pub t: f64,
+    pub ir: f64,
+}
+
+pub fn stats(series: &[(usize, f64)]) -> IcStats {
+    let n = series.len();
+    if n == 0 {
+        return IcStats::default();
+    }
+    let vals: Vec<f64> = series.iter().map(|(_, v)| *v).collect();
+    let mean = vals.iter().sum::<f64>() / n as f64;
+    let std = if n > 1 {
+        (vals.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / (n - 1) as f64).sqrt()
+    } else {
+        0.0
+    };
+    let pos = vals.iter().filter(|v| **v > 0.0).count() as f64 / n as f64;
+    let t = if std > 0.0 {
+        mean / (std / (n as f64).sqrt())
+    } else {
+        0.0
+    };
+    let ir = if std > 0.0 { mean / std } else { 0.0 };
+    IcStats {
+        n,
+        ic_mean: mean,
+        ic_std: std,
+        ic_positive_ratio: pos,
+        t,
+        ir,
+    }
+}
+
+/// 单样本 t（`series` 已是逐日差值）。
+pub fn paired_t(diff: &[(usize, f64)]) -> (f64, usize) {
+    let s = stats(diff);
+    (s.t, s.n)
+}
+
+// ════════════════════════════════════════════════════════════════ 随机对照（截面内 shuffle）
+
+fn lcg(state: &mut u64) -> u64 {
+    *state = state
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    *state
+}
+
+/// 逐日截面内 shuffle：非有限值钉住不动，其余值的**位置**做随机排列。
+/// 这样随机因子与真因子有**完全相同的缺失结构与截面分布**（只有信息被抹掉）。
+pub fn shuffle_within_rows(f: &Grid, seed: u64) -> Grid {
+    let (nd, nc) = (f.n_dates, f.n_codes);
+    let mut out = f.clone();
+    let mut state = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+    let mut pos: Vec<usize> = Vec::with_capacity(nc);
+    let mut vals: Vec<f64> = Vec::with_capacity(nc);
+    for d in 0..nd {
+        pos.clear();
+        vals.clear();
+        for c in 0..nc {
+            let v = f.at(c, d);
+            if !v.is_nan() {
+                pos.push(c);
+                vals.push(v);
+            }
+        }
+        let m = vals.len();
+        if m < 2 {
+            continue;
+        }
+        // 洗的是**取值**（位置固定），写回原位置 —— 不是洗位置（那会变成自我赋值）
+        for i in 0..m {
+            let j = i + (lcg(&mut state) >> 33) as usize % (m - i);
+            vals.swap(i, j);
+        }
+        for i in 0..m {
+            out.set(pos[i], d, vals[i]);
+        }
+    }
+    out
+}
+
+/// 随机对照的 IC 序列：多次 shuffle 后**逐日取均值**，且只保留所有 seed 都有效的日期
+/// （与参考仓 `compute_random_ic_series` 的 inner-join 语义一致）。
+pub fn random_ic_series(
+    factor: &Grid,
+    ret: &Grid,
+    min_names: usize,
+    seeds: usize,
+    base_seed: u64,
+) -> Vec<(usize, f64)> {
+    let mut acc: BTreeMap<usize, (f64, usize)> = BTreeMap::new();
+    for s in 0..seeds {
+        let sh = shuffle_within_rows(factor, base_seed.wrapping_add(s as u64));
+        for (d, v) in ic_series(&sh, ret, min_names) {
+            let e = acc.entry(d).or_insert((0.0, 0));
+            e.0 += v;
+            e.1 += 1;
+        }
+    }
+    acc.into_iter()
+        .filter(|(_, (_, k))| *k == seeds) // 只保留全部 seed 都出现的日期
+        .map(|(d, (sum, k))| (d, sum / k as f64))
+        .collect()
+}
+
+/// 逐日配对差 `IC_alpha − IC_random`（只保留两边都有的日期）。
+pub fn paired_diff(alpha: &[(usize, f64)], random: &[(usize, f64)]) -> Vec<(usize, f64)> {
+    let r: BTreeMap<usize, f64> = random.iter().copied().collect();
+    alpha
+        .iter()
+        .filter_map(|(d, v)| r.get(d).map(|rv| (*d, *v - *rv)))
+        .collect()
+}
+
+// ════════════════════════════════════════════════════════════════ 分层组合
+
+#[derive(Debug, Clone, Default)]
+pub struct GroupResult {
+    /// 每组净值序列（与 `dates` 一一对应）
+    pub nav: Vec<Vec<f64>>,
+    pub dates: Vec<usize>,
+    pub spread: f64,
+    /// 组序号与组收益的 Spearman 单调性（-1..1，越大越单调）
+    pub monotonicity: f64,
+}
+
+/// 等权分位组合：逐日按因子值排序分 `groups` 组（**并列同组**，等价 qcut(duplicates="drop") 的口径），
+/// 组收益 = 组内远期收益等权均值；净值 = 累乘。
+pub fn group_equity(factor: &Grid, ret: &Grid, groups: usize, min_names: usize) -> GroupResult {
+    let nd = factor.n_dates;
+    let nc = factor.n_codes;
+    let mut res = GroupResult::default();
+    if groups < 2 {
+        return res;
+    }
+    let mut nav = vec![1.0f64; groups];
+    let mut group_ret_series: Vec<Vec<f64>> = vec![Vec::new(); groups];
+    for d in 0..nd {
+        let mut pairs: Vec<(f64, f64)> = Vec::new();
+        for c in 0..nc {
+            let (a, b) = (factor.at(c, d), ret.at(c, d));
+            if !a.is_nan() && !b.is_nan() {
+                pairs.push((a, b));
+            }
+        }
+        if pairs.len() < min_names {
+            continue;
+        }
+        pairs.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal));
+        let n = pairs.len();
+        // 按**平均秩**分桶：并列值落在同一组（与 qcut 的 duplicates 处理同向）
+        let mut gret = vec![0.0f64; groups];
+        let mut gcnt = vec![0usize; groups];
+        let mut i = 0usize;
+        while i < n {
+            let mut j = i + 1;
+            while j < n && pairs[j].0 == pairs[i].0 {
+                j += 1;
+            }
+            let avg_pos = (i as f64 + j as f64 - 1.0) / 2.0; // 0-based 平均位置
+            let mut g = ((avg_pos + 0.5) / n as f64 * groups as f64).floor() as usize;
+            if g >= groups {
+                g = groups - 1;
+            }
+            for p in &pairs[i..j] {
+                gret[g] += p.1;
+                gcnt[g] += 1;
+            }
+            i = j;
+        }
+        res.dates.push(d);
+        for g in 0..groups {
+            let r = if gcnt[g] > 0 {
+                gret[g] / gcnt[g] as f64
+            } else {
+                0.0
+            };
+            nav[g] *= 1.0 + r;
+            group_ret_series[g].push(r);
+        }
+    }
+    if res.dates.is_empty() {
+        return res;
+    }
+    res.spread = nav[groups - 1] - nav[0];
+    // 单调性：组序号 vs 各组平均收益 的 Spearman
+    let mut ord: Vec<f64> = (0..groups).map(|g| g as f64 + 1.0).collect();
+    let mut means: Vec<f64> = group_ret_series
+        .iter()
+        .map(|v| {
+            if v.is_empty() {
+                f64::NAN
+            } else {
+                v.iter().sum::<f64>() / v.len() as f64
+            }
+        })
+        .collect();
+    let ok = means.iter().all(|v| !v.is_nan());
+    if ok {
+        crate::alpha_ops::cross_rank_slice(&mut ord);
+        crate::alpha_ops::cross_rank_slice(&mut means);
+        let n = groups as f64;
+        let (mut cov, mut vx, mut vy) = (0.0, 0.0, 0.0);
+        let (mx, my) = (0.5 + 0.5 / n, 0.5 + 0.5 / n);
+        for g in 0..groups {
+            let (dx, dy) = (ord[g] - mx, means[g] - my);
+            cov += dx * dy;
+            vx += dx * dx;
+            vy += dy * dy;
+        }
+        res.monotonicity = if vx > 0.0 && vy > 0.0 {
+            cov / (vx.sqrt() * vy.sqrt())
+        } else {
+            0.0
+        };
+    }
+    res.nav = (0..groups).map(|g| vec![nav[g]]).collect();
+    res
+}
+
+// ════════════════════════════════════════════════════════════════ 门与分类
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LooseCategory {
+    Alive,
+    Reversed,
+    Dead,
+}
+
+pub fn categorise_loose(s: &IcStats) -> LooseCategory {
+    if s.ic_mean > ALIVE_IC_MEAN && s.ic_positive_ratio >= ALIVE_POS_RATIO && s.t.abs() > ALIVE_T {
+        LooseCategory::Alive
+    } else if s.ic_mean < -ALIVE_IC_MEAN && s.t.abs() > ALIVE_T {
+        LooseCategory::Reversed
+    } else {
+        LooseCategory::Dead
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StrictCategory {
+    ConfirmedAlive,
+    TrainOnly,
+    ReversedStrict,
+    Noise,
+}
+
+impl StrictCategory {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            StrictCategory::ConfirmedAlive => "confirmed_alive",
+            StrictCategory::TrainOnly => "train_only",
+            StrictCategory::ReversedStrict => "reversed_strict",
+            StrictCategory::Noise => "noise",
+        }
+    }
+}
+
+/// 严格门分类（照参考仓 `categorise_strict` 的判序）：
+/// ① IC 天数 < `min_ic_count` ⇒ noise；② 全样本配对 t ≤ −thr ⇒ reversed_strict；
+/// ③ 无 OOS 且 t ≥ thr ⇒ confirmed_alive；④ 有 OOS：test 反号 ⇒ reversed_strict，
+/// train < thr ⇒ noise，test ≥ thr ⇒ confirmed_alive，否则 train_only。
+pub fn categorise_strict(
+    ic_count: usize,
+    t_full: f64,
+    t_train: Option<f64>,
+    t_test: Option<f64>,
+    thr: f64,
+    min_ic_count: usize,
+) -> StrictCategory {
+    if ic_count < min_ic_count {
+        return StrictCategory::Noise;
+    }
+    if t_full <= -thr {
+        return StrictCategory::ReversedStrict;
+    }
+    match (t_train, t_test) {
+        (None, None) => {
+            if t_full >= thr {
+                StrictCategory::ConfirmedAlive
+            } else {
+                StrictCategory::Noise
+            }
+        }
+        (Some(tr), Some(te)) => {
+            if te <= -thr {
+                StrictCategory::ReversedStrict
+            } else if tr < thr {
+                StrictCategory::Noise
+            } else if te >= thr {
+                StrictCategory::ConfirmedAlive
+            } else {
+                StrictCategory::TrainOnly
+            }
+        }
+        _ => StrictCategory::Noise,
+    }
+}
+
+// ════════════════════════════════════════════════════════════════ 单测
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha256_matches_fips_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex("中文".as_bytes()),
+            sha256_hex("中文".as_bytes()),
+            "同输入必须同指纹"
+        );
+    }
+
+    #[test]
+    fn fingerprint_changes_with_formula_and_opset() {
+        let a = fingerprint("x_1", "close", "v1");
+        let b = fingerprint("x_1", "open", "v1");
+        let c = fingerprint("x_1", "close", "v2");
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert_eq!(a, fingerprint("x_1", "close", "v1"));
+        assert_eq!(a.len(), 64);
+    }
+
+    fn grid(n_codes: usize, rows: &[&[f64]]) -> Grid {
+        let nd = rows.len();
+        let mut g = Grid::new(nd, n_codes);
+        for (d, row) in rows.iter().enumerate() {
+            for c in 0..n_codes {
+                g.data[c * nd + d] = row[c];
+            }
+        }
+        g
+    }
+
+    #[test]
+    fn forward_returns_use_t1_open_and_respect_tradability() {
+        // 单标的：adj_open = [10,11,12,13,14]，H=1 ⇒ ret[t] = open[t+2]/open[t+1]-1
+        let o = grid(1, &[&[10.0], &[11.0], &[12.0], &[13.0], &[14.0]]);
+        let mut ok = Grid::filled(5, 1, 1.0);
+        // 让 t=1 的**入场日**（index 2）不可交易
+        ok.set(0, 2, f64::NAN);
+        let r = forward_returns(&o, &ok, 1);
+        // t=0：入场 1、出场 2 ⇒ 12/11-1（入场日可交易，出场日可不可交易不影响）
+        assert!((r.at(0, 0) - (12.0 / 11.0 - 1.0)).abs() < 1e-15);
+        assert!(r.at(0, 1).is_nan(), "入场日不可交易 ⇒ 丢弃");
+        // t=2：入场 3、出场 4 ⇒ 14/13-1
+        assert!((r.at(0, 2) - (14.0 / 13.0 - 1.0)).abs() < 1e-15);
+        // 尾部不足 H+1 根 ⇒ NaN
+        assert!(r.at(0, 3).is_nan());
+        assert!(r.at(0, 4).is_nan());
+    }
+
+    #[test]
+    fn forward_returns_require_tradable_entry_only() {
+        let o = grid(1, &[&[10.0], &[11.0], &[12.0], &[13.0]]);
+        let mut tr = Grid::filled(4, 1, 1.0);
+        tr.set(0, 3, f64::NAN); // 出场日不可交易不该影响（只判入场日）
+        let r = forward_returns(&o, &tr, 1);
+        assert!(!r.at(0, 1).is_nan(), "出场日不属于判定范围");
+    }
+
+    #[test]
+    fn ic_is_one_for_perfect_rank_agreement() {
+        // 3 只、2 天：因子与收益同序 ⇒ IC = 1
+        let f = grid(3, &[&[1.0, 2.0, 3.0], &[3.0, 1.0, 2.0]]);
+        let r = grid(3, &[&[0.10, 0.20, 0.30], &[0.30, 0.10, 0.20]]);
+        let ic = ic_series(&f, &r, 3);
+        assert_eq!(ic.len(), 2);
+        for (_, v) in ic {
+            assert!((v - 1.0).abs() < 1e-12, "同序应 IC=1，实得 {v}");
+        }
+        // 逆序 ⇒ IC = -1
+        let r2 = grid(3, &[&[0.30, 0.20, 0.10], &[0.10, 0.30, 0.20]]);
+        for (_, v) in ic_series(&f, &r2, 3) {
+            assert!((v + 1.0).abs() < 1e-12, "逆序应 IC=-1，实得 {v}");
+        }
+    }
+
+    #[test]
+    fn ic_drops_dates_below_min_names() {
+        let f = grid(3, &[&[1.0, 2.0, f64::NAN]]);
+        let r = grid(3, &[&[0.1, 0.2, 0.3]]);
+        assert!(
+            ic_series(&f, &r, 3).is_empty(),
+            "有效名数 2 < min 3 ⇒ 丢弃该日"
+        );
+        assert_eq!(ic_series(&f, &r, 2).len(), 1);
+    }
+
+    #[test]
+    fn stats_match_hand_computed_values() {
+        // IC 序列 [0.1, 0.2, 0.3]：mean 0.2、样本 std 0.1、t = 0.2/(0.1/√3)
+        let s = stats(&[(0, 0.1), (1, 0.2), (2, 0.3)]);
+        assert!((s.ic_mean - 0.2).abs() < 1e-15);
+        assert!((s.ic_std - 0.1).abs() < 1e-15);
+        assert!((s.t - 0.2 / (0.1 / 3f64.sqrt())).abs() < 1e-12);
+        assert!((s.ic_positive_ratio - 1.0).abs() < 1e-15);
+    }
+
+    #[test]
+    fn shuffle_preserves_multiset_and_missing_structure() {
+        let f = grid(4, &[&[1.0, 2.0, f64::NAN, 4.0]]);
+        let s1 = shuffle_within_rows(&f, 7);
+        let s2 = shuffle_within_rows(&f, 7);
+        for c in 0..4 {
+            assert_eq!(
+                s1.at(c, 0).is_nan(),
+                f.at(c, 0).is_nan(),
+                "缺失位置必须钉住"
+            );
+            assert_eq!(
+                s1.at(c, 0).to_bits(),
+                s2.at(c, 0).to_bits(),
+                "同 seed 必须一致"
+            );
+        }
+        let mut a: Vec<f64> = (0..4).map(|c| f.at(c, 0)).collect();
+        let mut b: Vec<f64> = (0..4).map(|c| s1.at(c, 0)).collect();
+        a.sort_by(f64::total_cmp);
+        b.sort_by(f64::total_cmp);
+        // ⚠️ 不能直接 assert_eq!(a,b)：含 NaN 时 NaN != NaN 永远不等 —— 分开比"有限值多重集"与"NaN 个数"
+        let (af, bf): (Vec<f64>, Vec<f64>) = (
+            a.iter().copied().filter(|v| !v.is_nan()).collect(),
+            b.iter().copied().filter(|v| !v.is_nan()).collect(),
+        );
+        assert_eq!(af, bf, "shuffle 只换位置、不改有限值集合");
+        assert_eq!(
+            a.iter().filter(|v| v.is_nan()).count(),
+            b.iter().filter(|v| v.is_nan()).count(),
+            "NaN 个数必须不变"
+        );
+    }
+
+    #[test]
+    fn strict_categories_follow_judgement_order() {
+        // IC 太少的优先判 noise
+        assert_eq!(
+            categorise_strict(5, 99.0, None, None, 2.0, 30),
+            StrictCategory::Noise
+        );
+        // 全样本反号优先于 train/test
+        assert_eq!(
+            categorise_strict(100, -3.0, Some(3.0), Some(3.0), 2.0, 30),
+            StrictCategory::ReversedStrict
+        );
+        assert_eq!(
+            categorise_strict(100, 3.0, None, None, 2.0, 30),
+            StrictCategory::ConfirmedAlive
+        );
+        assert_eq!(
+            categorise_strict(100, 3.0, Some(3.0), Some(-3.0), 2.0, 30),
+            StrictCategory::ReversedStrict,
+            "OOS 反号 ⇒ reversed_strict（不是 train_only）"
+        );
+        assert_eq!(
+            categorise_strict(100, 3.0, Some(1.0), Some(3.0), 2.0, 30),
+            StrictCategory::Noise
+        );
+        assert_eq!(
+            categorise_strict(100, 3.0, Some(3.0), Some(1.0), 2.0, 30),
+            StrictCategory::TrainOnly
+        );
+    }
+
+    #[test]
+    fn loose_categories_match_reference_thresholds() {
+        let mk = |m: f64, p: f64, t: f64| IcStats {
+            n: 100,
+            ic_mean: m,
+            ic_std: 0.1,
+            ic_positive_ratio: p,
+            t,
+            ir: 0.0,
+        };
+        assert_eq!(categorise_loose(&mk(0.05, 0.6, 2.5)), LooseCategory::Alive);
+        assert_eq!(categorise_loose(&mk(0.05, 0.6, 1.5)), LooseCategory::Dead);
+        assert_eq!(
+            categorise_loose(&mk(-0.05, 0.4, -2.5)),
+            LooseCategory::Reversed
+        );
+        assert_eq!(categorise_loose(&mk(0.01, 0.9, 9.0)), LooseCategory::Dead);
+    }
+
+    #[test]
+    fn group_equity_separates_top_and_bottom_for_a_perfect_factor() {
+        // 4 只、2 天：因子值序与收益序完全一致 ⇒ 最高组赚、最低组亏
+        let f = grid(4, &[&[1.0, 2.0, 3.0, 4.0], &[1.0, 2.0, 3.0, 4.0]]);
+        let r = grid(
+            4,
+            &[&[-0.04, -0.02, 0.02, 0.04], &[-0.04, -0.02, 0.02, 0.04]],
+        );
+        let g = group_equity(&f, &r, 4, 4);
+        assert_eq!(g.dates.len(), 2);
+        assert!(g.spread > 0.0, "最高组净值应高于最低组");
+        assert!(
+            g.monotonicity > 0.99,
+            "完美因子应单调，实得 {}",
+            g.monotonicity
+        );
+    }
+
+    #[test]
+    fn paired_diff_keeps_only_common_dates() {
+        let a = vec![(0usize, 0.5), (1, 0.5), (2, 0.5)];
+        let r = vec![(1usize, 0.1), (2, 0.2)];
+        let d = paired_diff(&a, &r);
+        assert_eq!(d.len(), 2);
+        assert!((d[0].1 - 0.4).abs() < 1e-15);
+        assert!((d[1].1 - 0.3).abs() < 1e-15);
+    }
+}

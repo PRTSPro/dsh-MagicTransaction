@@ -14,6 +14,7 @@
 //!   且引擎**从不用声明值做正确性判断**，暖机一律由算子窗口递归推导。
 //! - 因子定义走 **JSONL 数据文件**，不在 worker 里 import 任何代码。
 
+use crate::alpha_bench;
 use crate::alpha_ops::{self, ArgKind, WarmupKind};
 use crate::alpha_panel;
 use crate::emit;
@@ -1314,6 +1315,835 @@ fn needed_cols(def: &RawDef) -> Vec<String> {
     v
 }
 
+// ════════════════════════════════════════════════════════════════ S6：bench（IC/IR + 分层 + 严格门）
+
+/// bench 的参数面（面板参数 + 评估参数）。
+struct BenchArgs {
+    panel: PanelArgs,
+    alphas: Option<Vec<String>>,
+    zoo: Option<String>,
+    horizons: Vec<usize>,
+    primary: usize,
+    groups: usize,
+    min_names: usize,
+    strict: bool,
+    oos_split: Option<String>,
+    random_seeds: usize,
+    seed: u64,
+    strict_t: f64,
+    min_ic_count: usize,
+    top: usize,
+    out_dir: String,
+    sort: String,
+}
+
+fn parse_bench_args(
+    args: &[String],
+    cmd: &str,
+) -> Result<(BenchArgs, Vec<String>), Box<dyn std::error::Error>> {
+    let mut alphas: Option<Vec<String>> = None;
+    let mut zoo: Option<String> = None;
+    let mut horizons: Vec<usize> = vec![1, 5, 20];
+    let mut primary: usize = 5;
+    let mut groups = alpha_bench::GROUPS_DEFAULT;
+    let mut min_names = alpha_bench::MIN_NAMES_DEFAULT;
+    let mut strict = false;
+    let mut oos_split: Option<String> = None;
+    let mut random_seeds = alpha_bench::RANDOM_SEEDS_DEFAULT;
+    let mut seed = alpha_bench::BASE_SEED_DEFAULT;
+    let mut strict_t = alpha_bench::STRICT_T_DEFAULT;
+    let mut min_ic_count = alpha_bench::MIN_IC_COUNT_DEFAULT;
+    let mut top = 20usize;
+    let mut out_dir = String::from("E:/A-data/报告/因子");
+    let mut sort = String::from("ir");
+    let mut ids: Vec<String> = Vec::new();
+    let mut panel_rest: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--alphas" => {
+                let v = take_val(args, i + 1, "--alphas")?;
+                alphas = Some(
+                    v.split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect(),
+                );
+                i += 2;
+            }
+            "--zoo" => {
+                zoo = Some(take_val(args, i + 1, "--zoo")?);
+                i += 2;
+            }
+            "--horizons" => {
+                let v = take_val(args, i + 1, "--horizons")?;
+                horizons = v
+                    .split(',')
+                    .map(|s| {
+                        s.trim()
+                            .parse::<usize>()
+                            .map_err(|_| format!("bad_args: --horizons 非法: {v}"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                if horizons.is_empty() || horizons.contains(&0) {
+                    return Err("bad_args: --horizons 必须是非空的正整数列表（如 1,5,20）".into());
+                }
+                i += 2;
+            }
+            "--horizon" => {
+                let v = take_val(args, i + 1, "--horizon")?;
+                primary = v
+                    .parse()
+                    .map_err(|_| format!("bad_args: --horizon 非法: {v}"))?;
+                if primary == 0 {
+                    return Err("bad_args: --horizon 必须 ≥1".into());
+                }
+                i += 2;
+            }
+            "--groups" => {
+                let v = take_val(args, i + 1, "--groups")?;
+                groups = v
+                    .parse()
+                    .map_err(|_| format!("bad_args: --groups 非法: {v}"))?;
+                if groups < 2 {
+                    return Err("bad_args: --groups 必须 ≥2".into());
+                }
+                i += 2;
+            }
+            "--min-names" => {
+                let v = take_val(args, i + 1, "--min-names")?;
+                min_names = v
+                    .parse()
+                    .map_err(|_| format!("bad_args: --min-names 非法: {v}"))?;
+                if min_names < 3 {
+                    return Err("bad_args: --min-names 必须 ≥3（截面秩相关在 2 只上无意义）".into());
+                }
+                i += 2;
+            }
+            "--strict" => {
+                strict = true;
+                i += 1;
+            }
+            "--oos-split" => {
+                oos_split = Some(take_val(args, i + 1, "--oos-split")?);
+                i += 2;
+            }
+            "--random-seeds" => {
+                let v = take_val(args, i + 1, "--random-seeds")?;
+                random_seeds = v
+                    .parse()
+                    .map_err(|_| format!("bad_args: --random-seeds 非法: {v}"))?;
+                if random_seeds == 0 {
+                    return Err("bad_args: --random-seeds 必须 ≥1".into());
+                }
+                i += 2;
+            }
+            "--seed" => {
+                let v = take_val(args, i + 1, "--seed")?;
+                seed = v
+                    .parse()
+                    .map_err(|_| format!("bad_args: --seed 非法: {v}"))?;
+                i += 2;
+            }
+            "--strict-t" => {
+                let v = take_val(args, i + 1, "--strict-t")?;
+                strict_t = v
+                    .parse()
+                    .map_err(|_| format!("bad_args: --strict-t 非法: {v}"))?;
+                i += 2;
+            }
+            "--min-ic-count" => {
+                let v = take_val(args, i + 1, "--min-ic-count")?;
+                min_ic_count = v
+                    .parse()
+                    .map_err(|_| format!("bad_args: --min-ic-count 非法: {v}"))?;
+                i += 2;
+            }
+            "--top" => {
+                let v = take_val(args, i + 1, "--top")?;
+                top = v
+                    .parse()
+                    .map_err(|_| format!("bad_args: --top 非法: {v}"))?;
+                i += 2;
+            }
+            "--out-dir" => {
+                out_dir = take_val(args, i + 1, "--out-dir")?;
+                i += 2;
+            }
+            "--sort" => {
+                sort = take_val(args, i + 1, "--sort")?;
+                i += 2;
+            }
+            other if cmd == "compare" && !other.starts_with("--") => {
+                ids.push(other.to_string());
+                i += 1;
+            }
+            _ => {
+                panel_rest.push(args[i].clone());
+                // 带值旗标要把值一起带上
+                if matches!(
+                    a,
+                    "--pool"
+                        | "--codes"
+                        | "--universe-mode"
+                        | "--start"
+                        | "--end"
+                        | "--min-listed-days"
+                        | "--limit-days"
+                        | "--limit-codes"
+                        | "--sample-seed"
+                        | "--out"
+                        | "--market"
+                        | "--freq"
+                        | "--zoo-dir"
+                ) {
+                    if let Some(v) = args.get(i + 1) {
+                        panel_rest.push(v.clone());
+                    }
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+    let panel = parse_panel_args(&panel_rest, cmd)?;
+    if !strict && (oos_split.is_some() || random_seeds != alpha_bench::RANDOM_SEEDS_DEFAULT) {
+        return Err(
+            "bad_args: --oos-split / 非默认 --random-seeds 只在 --strict 下生效（与参考仓同规）"
+                .into(),
+        );
+    }
+    Ok((
+        BenchArgs {
+            panel,
+            alphas,
+            zoo,
+            horizons,
+            primary,
+            groups,
+            min_names,
+            strict,
+            oos_split,
+            random_seeds,
+            seed,
+            strict_t,
+            min_ic_count,
+            top,
+            out_dir,
+            sort,
+        },
+        ids,
+    ))
+}
+
+fn utc_stamp() -> String {
+    let d = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = d.as_secs();
+    let days = (secs / 86400) as i64;
+    let (h, mi, s) = ((secs % 86400) / 3600, (secs % 3600) / 60, secs % 60);
+    let mut y = 1970i64;
+    let mut rem = days;
+    loop {
+        let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+        let dy = if leap { 366 } else { 365 };
+        if rem < dy {
+            break;
+        }
+        rem -= dy;
+        y += 1;
+    }
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let mdays = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    let mut m = 0usize;
+    while rem >= mdays[m] {
+        rem -= mdays[m];
+        m += 1;
+    }
+    format!(
+        "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
+        y,
+        m + 1,
+        rem + 1,
+        h,
+        mi,
+        s
+    )
+}
+
+/// 一条 bench 结果行（同一因子多期限）。
+struct BenchRow {
+    id: String,
+    per_h: Vec<(usize, alpha_bench::IcStats)>,
+    category: String,
+    fingerprint: String,
+    monotonicity: f64,
+    spread: f64,
+    ic_primary: Vec<(usize, f64)>,
+    group_nav: Vec<f64>,
+    group_dates: Vec<usize>,
+}
+
+fn bench_select<'a>(reg: &'a Registry, a: &BenchArgs) -> Result<Vec<&'a RawDef>, String> {
+    if let Some(v) = &a.alphas {
+        for id in v {
+            if !reg.defs.iter().any(|d| &d.id == id) {
+                return Err(format!("bad_args: 未知 alpha id '{id}'"));
+            }
+        }
+    }
+    let mut sel: Vec<&RawDef> = reg
+        .defs
+        .iter()
+        .filter(|d| a.zoo.as_deref().map(|z| d.zoo == z).unwrap_or(true))
+        .filter(|d| {
+            a.alphas
+                .as_ref()
+                .map(|v| v.iter().any(|x| x == &d.id))
+                .unwrap_or(true)
+        })
+        .collect();
+    sel.sort_by(|x, y| x.id.cmp(&y.id));
+    if sel.is_empty() {
+        return Err("bad_args: 选择条件没命中任何因子（检查 --zoo/--alphas）".to_string());
+    }
+    Ok(sel)
+}
+
+/// bench 的返回值：`(json 数据, 人读摘要, 逐因子结果, 面板, run 目录)`
+type BenchOutput = (Value, String, Vec<BenchRow>, alpha_panel::Panels, String);
+
+fn bench_run(
+    args: &[String],
+    forced_ids: Option<Vec<String>>,
+    for_compare: bool,
+) -> Result<BenchOutput, Box<dyn std::error::Error>> {
+    let (mut a, _ids) = parse_bench_args(args, if for_compare { "compare" } else { "bench" })?;
+    if let Some(f) = forced_ids {
+        a.alphas = Some(f);
+    }
+    let zoo_dir = resolve_zoo_dir(args)?;
+    let reg = load_registry(&zoo_dir)?;
+    let sel = bench_select(&reg, &a)?;
+
+    // 严格门阈值：**全量批次（>100 个因子）强制抬到 3.5**（Harvey-Liu-Zhu 2016：
+    // 全库挖因子的 |t| 门槛不是 2）—— 纵切 23 个仍可用 2.0。
+    let eff_strict_t = if a.strict && sel.len() > 100 {
+        a.strict_t.max(alpha_bench::STRICT_T_FULL_ZOO)
+    } else {
+        a.strict_t
+    };
+
+    // 需要装配的列 = 各因子依赖并集 ∪ bench 自身需要（open/adj_factor/raw_high/raw_low）
+    let mut needed: Vec<String> = vec![
+        "close".into(),
+        "open".into(),
+        "adj_factor".into(),
+        "raw_high".into(),
+        "raw_low".into(),
+    ];
+    for d in &sel {
+        needed.extend(needed_cols(d));
+    }
+    needed.sort();
+    needed.dedup();
+
+    let conn = open_biz()?;
+    let req = alpha_panel::PanelRequest {
+        pool: a.panel.pool.clone(),
+        codes: a.panel.codes.clone(),
+        universe_mode: a.panel.universe_mode,
+        start: a.panel.start.clone(),
+        end: a.panel.end.clone(),
+        min_listed_days: a.panel.min_listed_days,
+        needed: needed.clone(),
+        limit_days: a.panel.limit_days,
+        limit_codes: a.panel.limit_codes,
+        sample_seed: a.panel.sample_seed,
+        watermark_tolerance_days: alpha_panel::DEFAULT_WATERMARK_TOLERANCE_DAYS,
+    };
+    let t0 = std::time::Instant::now();
+    let panels = alpha_panel::assemble(&conn, &req)?;
+    let tradable = alpha_panel::tradable_mask(&panels)?;
+    let uni = panels
+        .grids
+        .get("in_universe")
+        .ok_or("面板缺 in_universe")?;
+    let adj_open = panels.grids.get("open").ok_or("面板缺 open")?;
+
+    let mut rets: BTreeMap<usize, alpha_ops::Grid> = BTreeMap::new();
+    for h in a.horizons.iter().chain(std::iter::once(&a.primary)) {
+        rets.entry(*h)
+            .or_insert_with(|| alpha_bench::forward_returns(adj_open, &tradable, *h));
+    }
+
+    let nd = panels.n_dates;
+    let split_idx: Option<usize> = if a.strict {
+        match &a.oos_split {
+            Some(d) => panels.dates.iter().position(|x| x.as_str() > d.as_str()),
+            None => Some((nd as f64 * 0.7) as usize),
+        }
+    } else {
+        None
+    };
+
+    let mut rows: Vec<BenchRow> = Vec::new();
+    let mut skipped: Vec<Value> = Vec::new();
+    for def in &sel {
+        let gate_out = gate(def);
+        if !gate_out.errors.is_empty() {
+            skipped.push(json!({"id": def.id, "reason": format!("静态门未过: {}", gate_out.errors.join("；"))}));
+            continue;
+        }
+        let raw = match eval_def(def, &panels.grids) {
+            Ok(g) => g,
+            Err(e) => {
+                skipped.push(json!({"id": def.id, "reason": format!("求值失败: {e}")}));
+                continue;
+            }
+        };
+        let mut f = raw;
+        for i in 0..f.data.len() {
+            if uni.data[i] != 1.0 {
+                f.data[i] = f64::NAN;
+            }
+        }
+        let mut per_h: Vec<(usize, alpha_bench::IcStats)> = Vec::new();
+        for h in &a.horizons {
+            let r = rets.get(h).unwrap();
+            let s = alpha_bench::ic_series(&f, r, a.min_names);
+            per_h.push((*h, alpha_bench::stats(&s)));
+        }
+        let primary_ret = rets.get(&a.primary).unwrap();
+        let primary_ic = alpha_bench::ic_series(&f, primary_ret, a.min_names);
+
+        let (t_full, t_train, t_test, ic_count) = if a.strict {
+            let rand =
+                alpha_bench::random_ic_series(&f, primary_ret, a.min_names, a.random_seeds, a.seed);
+            let diff = alpha_bench::paired_diff(&primary_ic, &rand);
+            let (tf, n) = alpha_bench::paired_t(&diff);
+            let (ttr, tte) = match split_idx {
+                Some(sp) => {
+                    let tr: Vec<(usize, f64)> =
+                        diff.iter().filter(|(d, _)| *d < sp).copied().collect();
+                    let te: Vec<(usize, f64)> =
+                        diff.iter().filter(|(d, _)| *d >= sp).copied().collect();
+                    if tr.len() < 2 || te.len() < 2 {
+                        (None, None)
+                    } else {
+                        (
+                            Some(alpha_bench::paired_t(&tr).0),
+                            Some(alpha_bench::paired_t(&te).0),
+                        )
+                    }
+                }
+                None => (None, None),
+            };
+            (tf, ttr, tte, n)
+        } else {
+            (0.0, None, None, primary_ic.len())
+        };
+
+        let category = if a.strict {
+            alpha_bench::categorise_strict(
+                ic_count,
+                t_full,
+                t_train,
+                t_test,
+                eff_strict_t,
+                a.min_ic_count,
+            )
+            .as_str()
+            .to_string()
+        } else {
+            let st = alpha_bench::stats(&primary_ic);
+            match alpha_bench::categorise_loose(&st) {
+                alpha_bench::LooseCategory::Alive => "alive",
+                alpha_bench::LooseCategory::Reversed => "reversed",
+                alpha_bench::LooseCategory::Dead => "dead",
+            }
+            .to_string()
+        };
+
+        let g = alpha_bench::group_equity(&f, primary_ret, a.groups, a.min_names);
+        let nav = if g.nav.is_empty() {
+            Vec::new()
+        } else {
+            g.nav[g.nav.len() - 1].clone()
+        };
+
+        rows.push(BenchRow {
+            id: def.id.clone(),
+            per_h,
+            category,
+            fingerprint: alpha_bench::fingerprint(
+                &def.id,
+                &def.formula_text,
+                alpha_ops::OPSET_VERSION,
+            ),
+            monotonicity: g.monotonicity,
+            spread: g.spread,
+            ic_primary: primary_ic,
+            group_nav: nav,
+            group_dates: g.dates,
+        });
+    }
+
+    // ── 落盘
+    let run_id = format!(
+        "alpha_bench_{}_{}_{}_{}",
+        a.zoo.clone().unwrap_or_else(|| "sel".into()),
+        a.panel.start.clone().unwrap_or_else(|| "auto".into()),
+        a.panel.end.clone().unwrap_or_else(|| "auto".into()),
+        utc_stamp()
+    );
+    let run_dir = std::path::Path::new(&a.out_dir).join(&run_id);
+    std::fs::create_dir_all(&run_dir)?;
+
+    let mut rows_csv = String::from(
+        "id,category,ic_count,ic_mean,ic_std,ic_positive_ratio,t,ir,spread,monotonicity",
+    );
+    for h in &a.horizons {
+        rows_csv.push_str(&format!(",ic_mean_h{h},t_h{h},n_h{h}"));
+    }
+    rows_csv.push_str(",fingerprint\n");
+    for r in &rows {
+        let s = r
+            .per_h
+            .iter()
+            .find(|(h, _)| *h == a.primary)
+            .map(|(_, s)| s.clone())
+            .unwrap_or_default();
+        rows_csv.push_str(&format!(
+            "{},{},{},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6}",
+            r.id,
+            r.category,
+            s.n,
+            s.ic_mean,
+            s.ic_std,
+            s.ic_positive_ratio,
+            s.t,
+            s.ir,
+            r.spread,
+            r.monotonicity
+        ));
+        for h in &a.horizons {
+            let st = r
+                .per_h
+                .iter()
+                .find(|(x, _)| x == h)
+                .map(|(_, s)| s.clone())
+                .unwrap_or_default();
+            rows_csv.push_str(&format!(",{:.6},{:.6},{}", st.ic_mean, st.t, st.n));
+        }
+        rows_csv.push_str(&format!(",{}\n", r.fingerprint));
+    }
+    std::fs::write(run_dir.join("rows.csv"), rows_csv)?;
+    std::fs::write(
+        run_dir.join("panel_meta.json"),
+        serde_json::to_string_pretty(&panels.meta)?,
+    )?;
+    let prov = json!({
+        "opset_version": alpha_ops::OPSET_VERSION,
+        "filters": {"zoo": a.zoo, "alphas": a.alphas},
+        "horizons": a.horizons, "primary_horizon": a.primary,
+        "groups": a.groups, "min_names": a.min_names, "strict": a.strict,
+        "oos_split": a.oos_split, "oos_split_index": split_idx,
+        "random_seeds": a.random_seeds, "base_seed": a.seed,
+        "strict_t": a.strict_t, "strict_t_effective": eff_strict_t,
+        "min_ic_count": a.min_ic_count,
+        "fingerprint": "sha256(id ‖ 0x1f ‖ formula_text ‖ 0x1f ‖ OPSET_VERSION)",
+        "multiple_testing": "v1 只报不做",
+        "n_trials": rows.len(),
+    });
+    std::fs::write(
+        run_dir.join("_provenance.json"),
+        serde_json::to_string_pretty(&prov)?,
+    )?;
+
+    let mut ranked: Vec<&BenchRow> = rows.iter().collect();
+    ranked.sort_by(|x, y| {
+        sort_key(y, &a.sort, a.primary)
+            .partial_cmp(&sort_key(x, &a.sort, a.primary))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    if a.top > 0 {
+        let ic_dir = run_dir.join("ic_series");
+        let ge_dir = run_dir.join("group_equity");
+        std::fs::create_dir_all(&ic_dir)?;
+        std::fs::create_dir_all(&ge_dir)?;
+        for r in ranked.iter().take(a.top) {
+            let mut s = String::from("date,ic\n");
+            for (d, v) in &r.ic_primary {
+                s.push_str(&format!("{},{:.10}\n", panels.dates[*d], v));
+            }
+            std::fs::write(ic_dir.join(format!("{}.csv", r.id)), s)?;
+            let mut s = String::from("date,nav\n");
+            for (i, d) in r.group_dates.iter().enumerate() {
+                s.push_str(&format!(
+                    "{},{:.10}\n",
+                    panels.dates[*d],
+                    r.group_nav.get(i).copied().unwrap_or(f64::NAN)
+                ));
+            }
+            std::fs::write(ge_dir.join(format!("{}.csv", r.id)), s)?;
+        }
+    }
+
+    let mut md = String::new();
+    md.push_str(&format!("# 因子 bench 报告 {run_id}\n\n"));
+    md.push_str(&format!(
+        "- 面板：{} 只 × {} 日（{} ~ {}）｜池 `{}`（pit={}，水位 {}）｜universe={}\n",
+        panels.n_codes,
+        panels.n_dates,
+        panels.dates.first().cloned().unwrap_or_default(),
+        panels.dates.last().cloned().unwrap_or_default(),
+        panels.meta["pool"].as_str().unwrap_or("?"),
+        panels.meta["pool_pit"],
+        panels.meta["pool_watermark"].as_str().unwrap_or("?"),
+        panels.meta["universe_mode"].as_str().unwrap_or("?"),
+    ));
+    md.push_str(&format!(
+        "- 评估：{} 个因子｜主期限 H={}｜同报 {:?}｜分组 {}｜min-names {}｜严格门 {}｜随机对照 {} seeds（seed={}）\n",
+        rows.len(),
+        a.primary,
+        a.horizons,
+        a.groups,
+        a.min_names,
+        if a.strict {
+            format!("开（阈值 {}）", eff_strict_t)
+        } else {
+            "关".into()
+        },
+        a.random_seeds,
+        a.seed
+    ));
+    md.push_str(&format!(
+        "- 指纹：`sha256(id ‖ 0x1f ‖ formula_text ‖ 0x1f ‖ OPSET_VERSION)`，OPSET={}\n",
+        alpha_ops::OPSET_VERSION
+    ));
+    md.push_str("- ⚠️ **多重检验未做**（v1 只报 n_trials 与 top，勿据此下结论）\n\n");
+    md.push_str("## 逐因子结果（按 ");
+    md.push_str(&a.sort);
+    md.push_str(" 降序）\n\n");
+    md.push_str("| 因子 | 分类 | IC | t | IR | IC>0 | n | 分层价差 | 单调性 |\n|:--|:--|--:|--:|--:|--:|--:|--:|--:|\n");
+    for r in ranked.iter() {
+        let s = r
+            .per_h
+            .iter()
+            .find(|(h, _)| *h == a.primary)
+            .map(|(_, s)| s.clone())
+            .unwrap_or_default();
+        md.push_str(&format!(
+            "| {} | {} | {:.4} | {:.2} | {:.3} | {:.2} | {} | {:.4} | {:.2} |\n",
+            r.id,
+            r.category,
+            s.ic_mean,
+            s.t,
+            s.ir,
+            s.ic_positive_ratio,
+            s.n,
+            r.spread,
+            r.monotonicity
+        ));
+    }
+    md.push_str("\n## 未建模 / 未做（必须与结论一起读）\n\n");
+    for u in alpha_panel::UNMODELED {
+        md.push_str(&format!("- {u}\n"));
+    }
+    md.push_str("- 多重检验（deflated Sharpe / BH-FDR）—— 全量 462 批次强制上\n");
+    md.push_str("- 交易成本与容量\n");
+    if !skipped.is_empty() {
+        md.push_str("\n## 跳过\n\n");
+        for s in &skipped {
+            md.push_str(&format!(
+                "- {}：{}\n",
+                s["id"].as_str().unwrap_or("?"),
+                s["reason"].as_str().unwrap_or("?")
+            ));
+        }
+    }
+    std::fs::write(run_dir.join("report.md"), md)?;
+
+    let mut by_cat: BTreeMap<String, usize> = BTreeMap::new();
+    for r in &rows {
+        *by_cat.entry(r.category.clone()).or_insert(0) += 1;
+    }
+    let top5: Vec<Value> = ranked
+        .iter()
+        .take(5)
+        .map(|r| {
+            let s = r
+                .per_h
+                .iter()
+                .find(|(h, _)| *h == a.primary)
+                .map(|(_, s)| s.clone())
+                .unwrap_or_default();
+            json!({"id": r.id, "category": r.category, "ic_mean": s.ic_mean, "t": s.t, "ir": s.ir, "n": s.n})
+        })
+        .collect();
+
+    let data = json!({
+        "run_id": run_id,
+        "out_dir": run_dir.to_string_lossy(),
+        "panel": panels.meta,
+        "horizons": a.horizons,
+        "primary_horizon": a.primary,
+        "n_tested": rows.len(),
+        "by_category": by_cat,
+        "top5": top5,
+        "skipped": skipped,
+        "multiple_testing": {"applied": false, "n_trials": rows.len(),
+            "note": "v1 只报不做；全量 462 批次强制上 deflated/BH"},
+        "opset_version": alpha_ops::OPSET_VERSION,
+        "needed_columns": needed,
+        "elapsed_ms": t0.elapsed().as_millis() as i64,
+    });
+    let human = format!(
+        "bench {}｜{} 只 × {} 日｜{} 个因子｜主期限 H={}｜分类 {:?}｜{} ms",
+        run_id,
+        panels.n_codes,
+        panels.n_dates,
+        rows.len(),
+        a.primary,
+        by_cat,
+        t0.elapsed().as_millis()
+    );
+    Ok((
+        data,
+        human,
+        rows,
+        panels,
+        run_dir.to_string_lossy().to_string(),
+    ))
+}
+
+/// 排序键取**主期限**那一列的统计量 —— 与报告表里展示的列同一口径。
+/// ⚠️ 早前取"各期限最大值"，会出现 compare 的排序键与 report 表里 IR 对不上（同一份产物两个数）。
+fn sort_key(r: &BenchRow, sort: &str, primary: usize) -> f64 {
+    let s = r
+        .per_h
+        .iter()
+        .find(|(h, _)| *h == primary)
+        .map(|(_, s)| s.clone())
+        .unwrap_or_default();
+    match sort {
+        "ic_mean" => s.ic_mean,
+        "ic_positive_ratio" => s.ic_positive_ratio,
+        "ic_count" => s.n as f64,
+        "t" => s.t,
+        _ => s.ir,
+    }
+}
+
+fn cmd_bench(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let as_json = args.iter().any(|a| a == "--json");
+    let (data, human, _rows, _panels, _dir) = bench_run(args, None, false)?;
+    out(&human);
+    let out_dir = data["out_dir"].as_str().unwrap_or("").to_string();
+    out(&format!(
+        "产物：{out_dir}（report.md / bench.json / rows.csv / panel_meta.json / _provenance.json / ic_series/ / group_equity/）"
+    ));
+    std::fs::write(
+        std::path::Path::new(&out_dir).join("bench.json"),
+        serde_json::to_string_pretty(&data)?,
+    )?;
+    if as_json {
+        println!("{}", emit::ok("alpha", &data));
+    }
+    Ok(())
+}
+
+fn cmd_compare(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let as_json = args.iter().any(|a| a == "--json");
+    let (mut a, ids) = parse_bench_args(args, "compare")?;
+    if ids.is_empty() && a.alphas.as_ref().map(|v| v.len() < 2).unwrap_or(true) && a.zoo.is_none() {
+        return Err("bad_args: alpha compare 需要至少 2 个 alpha_id（或 --zoo/--alphas）".into());
+    }
+    if !ids.is_empty() {
+        a.alphas = Some(ids.clone());
+    }
+    let (data, _human, rows, _panels, dir) = bench_run(args, a.alphas.clone(), true)?;
+    let mut ranked: Vec<&BenchRow> = rows.iter().collect();
+    ranked.sort_by(|x, y| {
+        sort_key(y, &a.sort, a.primary)
+            .partial_cmp(&sort_key(x, &a.sort, a.primary))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let best = ranked
+        .first()
+        .map(|r| sort_key(r, &a.sort, a.primary))
+        .unwrap_or(f64::NAN);
+    let mut table = String::from("id,category,key,delta_vs_best\n");
+    for r in &ranked {
+        table.push_str(&format!(
+            "{},{},{:.6},{:.6}\n",
+            r.id,
+            r.category,
+            sort_key(r, &a.sort, a.primary),
+            sort_key(r, &a.sort, a.primary) - best
+        ));
+    }
+    let path = std::path::Path::new(&dir).join("compare.csv");
+    std::fs::write(&path, table)?;
+    out(&format!(
+        "compare（sort={}，口径=主期限 H={}）→ {}",
+        a.sort,
+        a.primary,
+        path.display()
+    ));
+    out(&format!(
+        "{} {} {} {}",
+        pad("ID", 24),
+        pad("分类", 18),
+        pad("排序键", 12),
+        "vs 最优"
+    ));
+    for r in &ranked {
+        out(&format!(
+            "{} {} {} {:.2}",
+            pad(&r.id, 24),
+            pad(&r.category, 18),
+            pad(&format!("{:.6}", sort_key(r, &a.sort, a.primary)), 12),
+            sort_key(r, &a.sort, a.primary) - best
+        ));
+    }
+    if as_json {
+        let ranking: Vec<Value> = ranked
+            .iter()
+            .map(|r| {
+                json!({"id": r.id, "category": r.category,
+                       "key": sort_key(r, &a.sort, a.primary), "delta_vs_best": sort_key(r, &a.sort, a.primary) - best})
+            })
+            .collect();
+        let d = json!({
+            "sort": a.sort, "sort_scope": format!("primary_horizon={}", a.primary),
+            "winner": ranked.first().map(|r| r.id.clone()),
+            "ranking": ranking, "n_compared": ranked.len(),
+            "out_dir": data["out_dir"], "panel": data["panel"],
+        });
+        println!("{}", emit::ok("alpha", &d));
+    }
+    Ok(())
+}
+
 // ════════════════════════════════════════════════════════════════ 子命令
 
 fn resolve_zoo_dir(args: &[String]) -> Result<PathBuf, Box<dyn std::error::Error>> {
@@ -1351,9 +2181,13 @@ pub fn cmd_alpha(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "check" => cmd_check(&rest),
         "panel" => cmd_panel(&rest),
         "compute" => cmd_compute(&rest),
-        "" => Err("bad_args: alpha 需要子命令（list|show|check|panel|compute；bench/compare 见 S6）".into()),
+        "bench" => cmd_bench(&rest),
+        "compare" => cmd_compare(&rest),
+        "" => {
+            Err("bad_args: alpha 需要子命令（list|show|check|panel|compute|bench|compare）".into())
+        }
         other => Err(format!(
-            "bad_args: alpha 未知子命令 '{other}'（list|show|check|panel|compute；bench/compare 见 S6）"
+            "bad_args: alpha 未知子命令 '{other}'（list|show|check|panel|compute|bench|compare）"
         )
         .into()),
     }

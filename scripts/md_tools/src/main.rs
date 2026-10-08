@@ -1,5 +1,6 @@
 #![allow(linker_messages)] // MSVC link.exe stdout noise
 mod alpha;
+mod alpha_bench;
 #[cfg(test)]
 mod alpha_golden;
 mod alpha_ops;
@@ -121,11 +122,20 @@ fn usage_text() -> String {
                         [--sample-seed N] [--json]     面板装配导出（对拍/排查用）
                 compute --alpha ID --out FILE.csv|.parquet [同上池/区间/采样参数] [--json]
                                                        单因子算值（long: ts_code,date,value）
-                (因子(alpha)研究系统：S5 已含 DSL + 注册表 + 静态门 + 算子核 + 金标对拍 + 面板装配；
-                 --smoke 在确定性合成面板(20×300，非真数据)上真跑一遍，判形状/禁±inf/NaN≤95%；
+                bench   [--zoo Z | --alphas a,b] [--pool P | --codes FILE] [--start D] [--end D]
+                        [--horizons 1,5,20] [--horizon 5] [--groups 5] [--min-names 5]
+                        [--strict] [--oos-split D] [--random-seeds 5] [--seed 42]
+                        [--strict-t T] [--min-ic-count N] [--top N] [--sort ir|ic_mean|t]
+                        [--out-dir D] [--limit-days N] [--limit-codes N] [--json]
+                                                       批量评估：rank IC/IR + 分层组合 + 严格门 +
+                                                       随机对照 + 因子指纹 + run 产物（报告/因子/<run_id>/）
+                compare <id1> <id2> [...] [同上参数] [--sort KEY] [--json]
+                                                       多因子同判据对比（排序键 = 主期限口径）
+                (因子(alpha)研究系统：S6 已含 DSL + 注册表 + 静态门 + 算子核 + 金标对拍 + 面板装配
+                 + bench/compare；--smoke 在确定性合成面板(20×300，非真数据)上真跑一遍；
                  vwap = amount/vol（本仓 vol=股、amount=元，R1 实测；勿抄参考仓的 tushare 公式）；
-                 bench/compare 见 S6。命名消歧：本仓「因子」旧指复权因子 adj_factor，
-                 新系统一律叫 alpha；默认 zoo 目录 scripts/md_tools/alpha/zoo)
+                 命名消歧：本仓「因子」旧指复权因子 adj_factor，新系统一律叫 alpha；
+                 默认 zoo 目录 scripts/md_tools/alpha/zoo)
   backup        snapshot [--tier light|full] [--label S] [--dry-run] [--no-prune]
                          [--dest DIR] [--reserve-gb N] [--keep-full N] [--json]
                 list [--dest DIR] [--json]
