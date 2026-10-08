@@ -1,0 +1,212 @@
+{
+  "source": "HKUDS/Vibe-Trading@9a27a6e7 (MIT)",
+  "entries": [
+    {
+      "alpha_id": "alpha101_001",
+      "group": "alpha101",
+      "panel": "panel_alpha101.csv",
+      "golden": "alpha101_001.csv",
+      "n_dates": 30,
+      "n_codes": 5,
+      "vwap_source": "native"
+    },
+    {
+      "alpha_id": "alpha101_005",
+      "group": "alpha101",
+      "panel": "panel_alpha101.csv",
+      "golden": "alpha101_005.csv",
+      "n_dates": 30,
+      "n_codes": 5,
+      "vwap_source": "native"
+    },
+    {
+      "alpha_id": "alpha101_011",
+      "group": "alpha101",
+      "panel": "panel_alpha101.csv",
+      "golden": "alpha101_011.csv",
+      "n_dates": 30,
+      "n_codes": 5,
+      "vwap_source": "native"
+    },
+    {
+      "alpha_id": "alpha101_041",
+      "group": "alpha101",
+      "panel": "panel_alpha101.csv",
+      "golden": "alpha101_041.csv",
+      "n_dates": 30,
+      "n_codes": 5,
+      "vwap_source": "native"
+    },
+    {
+      "alpha_id": "alpha101_054",
+      "group": "alpha101",
+      "panel": "panel_alpha101.csv",
+      "golden": "alpha101_054.csv",
+      "n_dates": 30,
+      "n_codes": 5,
+      "vwap_source": "native"
+    },
+    {
+      "alpha_id": "gtja191_001",
+      "group": "gtja191_p1",
+      "panel": "panel_gtja191_p1.csv",
+      "golden": "gtja191_001.csv",
+      "n_dates": 30,
+      "n_codes": 5,
+      "vwap_source": "derived: amount*1000/(volume*100+1)"
+    },
+    {
+      "alpha_id": "gtja191_005",
+      "group": "gtja191_p1",
+      "panel": "panel_gtja191_p1.csv",
+      "golden": "gtja191_005.csv",
+      "n_dates": 30,
+      "n_codes": 5,
+      "vwap_source": "derived: amount*1000/(volume*100+1)"
+    },
+    {
+      "alpha_id": "gtja191_017",
+      "group": "gtja191_p1",
+      "panel": "panel_gtja191_p1.csv",
+      "golden": "gtja191_017.csv",
+      "n_dates": 30,
+      "n_codes": 5,
+      "vwap_source": "derived: amount*1000/(volume*100+1)"
+    },
+    {
+      "alpha_id": "gtja191_042",
+      "group": "gtja191_p1",
+      "panel": "panel_gtja191_p1.csv",
+      "golden": "gtja191_042.csv",
+      "n_dates": 30,
+      "n_codes": 5,
+      "vwap_source": "derived: amount*1000/(volume*100+1)"
+    },
+    {
+      "alpha_id": "gtja191_080",
+      "group": "gtja191_p1",
+      "panel": "panel_gtja191_p1.csv",
+      "golden": "gtja191_080.csv",
+      "n_dates": 30,
+      "n_codes": 5,
+      "vwap_source": "derived: amount*1000/(volume*100+1)"
+    },
+    {
+      "alpha_id": "gtja191_101",
+      "group": "gtja191_p2",
+      "panel": "panel_gtja191_p2.csv",
+      "golden": "gtja191_101.csv",
+      "n_dates": 160,
+      "n_codes": 5,
+      "vwap_source": "derived: amount*1000/(volume*100+1)"
+    },
+    {
+      "alpha_id": "gtja191_130",
+      "group": "gtja191_p2",
+      "panel": "panel_gtja191_p2.csv",
+      "golden": "gtja191_130.csv",
+      "n_dates": 160,
+      "n_codes": 5,
+      "vwap_source": "derived: amount*1000/(volume*100+1)"
+    },
+    {
+      "alpha_id": "gtja191_150",
+      "group": "gtja191_p2",
+      "panel": "panel_gtja191_p2.csv",
+      "golden": "gtja191_150.csv",
+      "n_dates": 160,
+      "n_codes": 5,
+      "vwap_source": "derived: amount*1000/(volume*100+1)"
+    },
+    {
+      "alpha_id": "gtja191_175",
+      "group": "gtja191_p2",
+      "panel": "panel_gtja191_p2.csv",
+      "golden": "gtja191_175.csv",
+      "n_dates": 160,
+      "n_codes": 5,
+      "vwap_source": "derived: amount*1000/(volume*100+1)"
+    },
+    {
+      "alpha_id": "gtja191_191",
+      "group": "gtja191_p2",
+      "panel": "panel_gtja191_p2.csv",
+      "golden": "gtja191_191.csv",
+      "n_dates": 160,
+      "n_codes": 5,
+      "vwap_source": "derived: amount*1000/(volume*100+1)"
+    },
+    {
+      "alpha_id": "qlib158_corr10",
+      "group": "qlib158",
+      "panel": "panel_qlib158.csv",
+      "golden": "qlib158_corr10.csv",
+      "n_dates": 30,
+      "n_codes": 5,
+      "vwap_source": "absent（本组因子不需要 vwap）"
+    },
+    {
+      "alpha_id": "qlib158_kmid",
+      "group": "qlib158",
+      "panel": "panel_qlib158.csv",
+      "golden": "qlib158_kmid.csv",
+      "n_dates": 30,
+      "n_codes": 5,
+      "vwap_source": "absent（本组因子不需要 vwap）"
+    },
+    {
+      "alpha_id": "qlib158_ma5",
+      "group": "qlib158",
+      "panel": "panel_qlib158.csv",
+      "golden": "qlib158_ma5.csv",
+      "n_dates": 30,
+      "n_codes": 5,
+      "vwap_source": "absent（本组因子不需要 vwap）"
+    },
+    {
+      "alpha_id": "qlib158_std20",
+      "group": "qlib158",
+      "panel": "panel_qlib158.csv",
+      "golden": "qlib158_std20.csv",
+      "n_dates": 30,
+      "n_codes": 5,
+      "vwap_source": "absent（本组因子不需要 vwap）"
+    },
+    {
+      "alpha_id": "qlib158_vsumd20",
+      "group": "qlib158",
+      "panel": "panel_qlib158.csv",
+      "golden": "qlib158_vsumd20.csv",
+      "n_dates": 30,
+      "n_codes": 5,
+      "vwap_source": "absent（本组因子不需要 vwap）"
+    },
+    {
+      "alpha_id": "academic_carhart_mom",
+      "group": "academic",
+      "panel": "panel_academic.csv",
+      "golden": "academic_carhart_mom.csv",
+      "n_dates": 300,
+      "n_codes": 8,
+      "vwap_source": "absent（本组因子不需要 vwap）"
+    },
+    {
+      "alpha_id": "academic_mkt_rf",
+      "group": "academic",
+      "panel": "panel_academic.csv",
+      "golden": "academic_mkt_rf.csv",
+      "n_dates": 300,
+      "n_codes": 8,
+      "vwap_source": "absent（本组因子不需要 vwap）"
+    },
+    {
+      "alpha_id": "academic_smb",
+      "group": "academic",
+      "panel": "panel_academic.csv",
+      "golden": "academic_smb.csv",
+      "n_dates": 300,
+      "n_codes": 8,
+      "vwap_source": "absent（本组因子不需要 vwap）"
+    }
+  ]
+}

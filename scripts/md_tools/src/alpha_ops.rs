@@ -243,6 +243,17 @@ pub const OPS: &[OpSpec] = &[
         window_pos: None,
         window_min: 0,
     },
+    // `to_float`：布尔/比较结果转 float，**NaN → 0.0**（pandas `.astype(float)` 语义）。
+    // 它存在的唯一理由：参考实现把三元式写成 `a*cond + b*(1-cond)` 的算术组合，
+    // 该形式下 `a` 的 NaN 会毒化整个表达式（NaN*0 == NaN）—— 这是刻意的保守语义，
+    // 而 `where` 是 pandas 的惰性语义（cond 非真就取 b，不看 a）。两种形式都要能表达。
+    OpSpec {
+        name: "to_float",
+        kinds: &[E],
+        warmup: WarmupKind::Elem,
+        window_pos: None,
+        window_min: 0,
+    },
     // ── 算术 / 比较 / 逻辑（由解析器生成，不是用户手写函数名）───────────────────────
     OpSpec {
         name: "neg",
@@ -496,6 +507,11 @@ pub fn zscore_slice(vals: &mut [f64]) {
         vals.fill(f64::NAN);
         return;
     }
+    // 恒值截面：σ 精确为 0 ⇒ 全 NaN（同样不能留抵消残差）
+    if is_constant(&valid) {
+        vals.fill(f64::NAN);
+        return;
+    }
     let n = valid.len() as f64;
     let mean = valid.iter().sum::<f64>() / n;
     let var = valid.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / (n - 1.0);
@@ -534,6 +550,16 @@ enum Roll {
     Min,
 }
 
+/// 窗口是否**恒值**（逐位比较，不依赖浮点抵消）。
+///
+/// 为什么必需：`mean = Σw/n` 未必还原原值（0.4 不是二进制精确数），于是"常数窗口"经两遍法
+/// 会得到 `dx ≈ 1e-17`、`方差 ≈ 1e-34 > 0`，进而把**数学上无定义的相关系数**算成一个有限数。
+/// S4 金标实测过这个假象（gtja191_130：参考侧 NaN、本仓 0.4）。恒值判定必须精确，不能靠抵消。
+#[inline]
+fn is_constant(w: &[f64]) -> bool {
+    !w.is_empty() && w.iter().all(|v| *v == w[0])
+}
+
 /// 滚动窗口算子：窗口含任何 NaN ⇒ NaN（`min_periods = n`）；前 `n-1` 行 NaN。
 fn rolling(g: &Grid, n: usize, kind: Roll) -> Grid {
     let mut out = Grid::new(g.n_dates, g.n_codes);
@@ -553,6 +579,8 @@ fn rolling(g: &Grid, n: usize, kind: Roll) -> Grid {
                 Roll::Std => {
                     if n < 2 {
                         f64::NAN
+                    } else if is_constant(w) {
+                        0.0 // 恒值窗口：样本标准差精确为 0（不能留 1e-17 的抵消残差）
                     } else {
                         let mean = w.iter().sum::<f64>() / n as f64;
                         let var =
@@ -659,6 +687,17 @@ fn ts_cov_corr(x: &Grid, y: &Grid, n: usize, corr: bool) -> Grid {
             if wx.iter().any(|v| v.is_nan()) || wy.iter().any(|v| v.is_nan()) {
                 continue;
             }
+            // 恒值窗口：先做**精确**判定（见 `is_constant` 的说明），避免抵消残差把
+            // "无定义的相关系数"算成有限值；协方差对恒值序列数学上精确为 0。
+            let cx = is_constant(wx);
+            let cy = is_constant(wy);
+            if !corr && (cx || cy) {
+                out.data[base + d] = 0.0;
+                continue;
+            }
+            if corr && (cx || cy) {
+                continue; // 留 NaN
+            }
             let mx = wx.iter().sum::<f64>() / n as f64;
             let my = wy.iter().sum::<f64>() / n as f64;
             let mut cov = 0.0f64;
@@ -764,8 +803,13 @@ pub fn apply_obs_mask(
 /// 合成面板的默认尺寸：**必须够长以过最长暖机**（纵切里最长是 252 根的
 /// `academic_carhart_mom`，300 根才保证它不会因"全 NaN"被硬门误判成坏因子）。
 pub const SMOKE_DATES: usize = 300;
-/// 合成面板的标的数（够截面算子有量纲，`rank` 在 5 只上仍有区分度）。
-pub const SMOKE_CODES: usize = 5;
+/// 合成面板的标的数。
+///
+/// ⚠️ 不能太小：截面秩的取值个数 = 标的数，标的太少（如 5 只）会让 `ts_corr(rank(x), rank(y), n)`
+/// 的窗口频繁"恒值" ⇒ 相关无定义 ⇒ NaN 泛滥，把合法因子误判成"NaN 占比超硬门"
+/// （S4 实测：5 只时 `gtja191_130` 的 NaN 占比 95.2% 被判红，20 只时恢复正常）。
+/// 真 A 股是全市场截面，冒烟面板必须至少具备"秩取值足够密"的性质。
+pub const SMOKE_CODES: usize = 20;
 
 /// 确定性合成面板（**不是真数据**）—— `alpha check --smoke` 用它验证"公式真能跑通"。
 ///
@@ -1002,6 +1046,11 @@ pub fn eval(e: &Expr, ctx: &Ctx) -> Result<Grid, String> {
                         });
                     }
                     Ok(out)
+                }
+                "to_float" => {
+                    need(args, 1, name).map_err(bad)?;
+                    // pandas `.astype(float)`：True→1.0、False→0.0、**NaN→0.0**
+                    Ok(map1(&a(0)?, |x| if x.is_nan() { 0.0 } else { x }))
                 }
                 "lt" | "le" | "gt" | "ge" | "eq" => {
                     need(args, 2, name).map_err(bad)?;

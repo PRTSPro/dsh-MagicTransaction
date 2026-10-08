@@ -1,0 +1,43 @@
+因子金标夹具 — 来源与许可
+=========================
+
+来源
+----
+上游仓库：HKUDS/Vibe-Trading  https://github.com/HKUDS/Vibe-Trading
+上游 commit：9a27a6e7
+上游许可：MIT License，Copyright (c) 2026 Vibe-Trading Contributors
+
+本目录内容来自该仓库 `agent/tests/factors/`：
+
+  fixtures/goldens/<alpha_id>.csv ...... 23 个黄金数值（alpha101 5 / gtja191 10 / qlib158 5 / academic 3）
+  test_alpha101_samples.py:39-78 ....... 面板生成器（组 alpha101，    30 行 × 5 码，列 S0..S4）
+  test_gtja191_part1_samples.py:25-52 .. 面板生成器（组 gtja191_p1，  30 行 × 5 码，列 A..E）
+  test_gtja191_part2_samples.py:40-87 .. 面板生成器（组 gtja191_p2， 160 行 × 5 码，列 SYM0..SYM4）
+  test_qlib158_samples.py:31-53 ........ 面板生成器（组 qlib158，     30 行 × 5 码，列 S0..S4）
+  test_academic_samples.py:23-46 ....... 面板生成器（组 academic，   300 行 × 8 码，列 C00..C07，freq=B）
+
+本目录做了什么（修改说明）
+--------------------------
+1. **归一化为 long 格式**：上游 golden 与面板都是宽表（index=date、columns=code），
+   这里落成 `date,code,value` 与 `date,code,<列…>` 的 long CSV，便于 Rust 侧零依赖解析。
+   **数值未做任何加工**（`%.17g` 原样写出）。
+2. **补派生列 vwap**：仅当该组面板没有原生 vwap 而组内因子需要它时，
+   按本仓生产装配口径推导 `vwap = amount*1000/(volume*100 + 1)`（A 股，与参考仓 `base.vwap`
+   的 equity_cn 分支同式）。清单见 `manifest.json` 的 `vwap_source` 字段。
+   ⚠️ gtja191_p1 的 amount 是 `volume*close*100`（上游刻意如此），故其 vwap 与 close 差一个尺度；
+   该组用到 vwap 的两个因子都先过 `rank`，规模不变 ⇒ 数值等价。
+3. **5 个组的面板尺寸/列名各不相同** —— 这是上游的既有事实，不是本仓的选择；
+   `manifest.json` 因此必须逐因子记录面板文件，避免"用错面板"的假绿。
+
+夹具正确性
+----------
+已用**上游自己的实现**在本目录的面板上复算（脚本：`工作区\因子系统_20261008\04_金标差异诊断.py`，
+以 `D:\Vibe trading\Vibe-Trading\.venv` 运行）：
+  - gtja191_130：NaN 模式与 golden 完全一致，共同有限处最大相对差 1.776e-16；
+  - 5 个组的尺寸/列名与 manifest 一一对应。
+即"面板复现 + golden 目标"两侧都经过独立核对，而非仅凭本仓实现自证。
+
+再分发要求
+----------
+本目录随本仓分发时**必须连同本文件一起保留**（MIT 要求保留版权声明与许可）。
+上游 LICENSE 全文见 https://github.com/HKUDS/Vibe-Trading/blob/main/LICENSE

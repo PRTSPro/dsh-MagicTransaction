@@ -1,5 +1,7 @@
 #![allow(linker_messages)] // MSVC link.exe stdout noise
 mod alpha;
+#[cfg(test)]
+mod alpha_golden;
 mod alpha_ops;
 mod backup;
 mod crypto;
@@ -113,8 +115,8 @@ fn usage_text() -> String {
   alpha         list  [--zoo Z] [--theme T] [--universe U] [--limit N] [--zoo-dir D] [--json]
                 show  <alpha_id> [--brief] [--zoo-dir D] [--json]
                 check [--zoo Z] [--alpha ID] [--smoke] [--zoo-dir D] [--json]
-                (因子(alpha)研究系统：S3 已含 DSL 解析 + 注册表 + 静态门 + 算子核；
-                 --smoke 在确定性合成面板(5×300，非真数据)上真跑一遍，判形状/禁±inf/NaN≤95%；
+                (因子(alpha)研究系统：S4 已含 DSL + 注册表 + 静态门 + 算子核 + 跨仓金标对拍；
+                 --smoke 在确定性合成面板(20×300，非真数据)上真跑一遍，判形状/禁±inf/NaN≤95%；
                  compute/bench/compare 见 S5~S6。命名消歧：本仓「因子」旧指复权因子
                  adj_factor，新系统一律叫 alpha；默认 zoo 目录 scripts/md_tools/alpha/zoo)
   backup        snapshot [--tier light|full] [--label S] [--dry-run] [--no-prune]
