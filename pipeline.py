@@ -300,6 +300,13 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         _defaults_applied.append("fill_mode")
     if pl.get("defer_max") is None:
         _defaults_applied.append("defer_max")
+    # 🔴 2026-10-08 review L7-04：**CLI 门面把五件套显式注入**（不让引擎缺省接管）⇒ 上面两条永远
+    # 不成立、产物 `defaults_applied` 恒 `[]`，而 run.json 是复现凭据 ⇒ 事后无法分辨
+    # "显式传了 next_open/close/3/1e5/converge=4" 与"全走缺省"（二者实测差 +31.86pp 量级）。
+    # 现口径：CLI 把自己的 `cli_defaulted` 传下来，与上面合并记账（去重、保序）。
+    for _k in (pl.get("cli_defaulted") or []):
+        if _k not in _defaults_applied:
+            _defaults_applied.append(str(_k))
     fill_mode = str(pl.get("fill_mode") or "next_open")
     defer_max = str(pl["defer_max"] if pl.get("defer_max") is not None else 3)
     exe = str(pl.get("exe") or STRATEGY_EXE)

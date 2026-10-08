@@ -73,6 +73,21 @@ def main() -> int:
                       ('--capital 0', '非正 --capital'), ('--converge 0', '非法 --converge')):
         rc, out = run_cli(['backtest', '--strategy', SINGLE] + bad.split() + ['--json'])
         ok(f'{desc} → rc=2', rc == 2, out.strip()[:100])
+    # 🔴 2026-10-08 review L7-03：以下四类此前逃逸成 **rc=3（内部错误）**，
+    # 而它们全是**用户输入错**（rc=2）—— 按 rc 分流的调用方会把"参数写错"当"程序崩溃"。
+    with tempfile.TemporaryDirectory() as _td:
+        _badjson = os.path.join(_td, 'bad.json')
+        with open(_badjson, 'w', encoding='utf-8') as _f:
+            _f.write('{bad')
+        for args, desc in (
+            (['--params-file', os.path.join(_td, 'no_such.json')], '--params-file 不存在'),
+            (['--params-file', _badjson], '--params-file 非法 JSON'),
+            (['--start', '20260931'], '日历非法日期（8 位数字但非日历日）'),
+            (['--end', '20260230'], '日历非法结束日'),
+            (['--ind', os.path.join(_td, 'no_such.parquet')], '--ind 指向不存在'),
+        ):
+            rc, out = run_cli(['backtest', '--strategy', SINGLE] + args + ['--json'])
+            ok(f'{desc} → rc=2（不是 rc=3 内部错误）', rc == 2, f'rc={rc} {out.strip()[:90]}')
     rc, out = run_cli(['--help'])
     ok('--help 列出 backtest 用法', rc == 0 and 'strategy backtest --strategy' in out)
 
@@ -96,6 +111,14 @@ def main() -> int:
             ok('实生效口径 = 文档五件套',
                ep.get('fill_mode') == 'next_open' and ep.get('sell_fill') == 'close'
                and str(ep.get('defer_max')) == '3' and ep.get('capital') == 100000.0, ep)
+            # 🔴 2026-10-08 review L7-04：**产物**也要能回答"哪些走了缺省" ——
+            # 修复前 CLI 显式注入五件套 ⇒ pipeline 的 None 判据不成立 ⇒ run.json 的
+            # defaults_applied 恒 `[]`（反向声称"没用到缺省"），与 stdout 的 cli_defaulted 矛盾。
+            _rj = json.load(open(os.path.join(d['run_dir'], 'run.json'), encoding='utf-8'))
+            ok('run.json defaults_applied 非空且与 cli_defaulted 同源',
+               sorted(_rj.get('defaults_applied') or []) == sorted(d.get('cli_defaulted') or [])
+               and bool(_rj.get('defaults_applied')),
+               f"run.json={_rj.get('defaults_applied')} cli={d.get('cli_defaulted')}")
             wp, pf, fn = d.get('window_perf') or {}, d.get('perf') or {}, d.get('funnel') or {}
             ok('window_perf 与 engine 口径分列（obs = 整段 bars 长度）',
                wp.get('engine_scope_days') == pf.get('obs') and wp.get('days') is not None,

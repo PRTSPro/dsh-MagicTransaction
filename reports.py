@@ -268,8 +268,13 @@ def _funnel(result) -> dict:
     src = result.get("bars_source") or {}
     net: dict = {}
     for t in (result.get("trades_all") or []):
-        c = t.get("ts_code")
-        q = float(t.get("qty") or 0)
+        # 🔴 2026-10-08 review L7-01：**两域列名不同** —— A 股 `ts_code/qty`、加密 `symbol/size`
+        # （engine 侧 `main.rs` 分派即如此）。修复前只读 `ts_code/qty` ⇒ 加密成交全部落 key=None
+        # 且 q=0 ⇒ `open_positions_end` **结构性恒 0**（实测 crypto_momentum：161 笔、真实期末持
+        # 12.73 ETH，而产物报 0；全库 72 个带 funnel 的 run 里加密 45 个中 23 个不符，
+        # 旗舰 crypto_funding_carry_1h 真实持 7~10 条腿却报 0）。
+        c = t.get("ts_code") or t.get("symbol")
+        q = float(t.get("qty") or t.get("size") or 0)
         net[c] = net.get(c, 0.0) + (q if t.get("side") == "buy" else -q)
     rej: dict = {}
     for r in (result.get("rejects") or []):
@@ -286,7 +291,10 @@ def _funnel(result) -> dict:
         "rejects": stats.get("rejects"),
         "rejects_manage": mg.get("manage_rejects"),
         "rejects_by_reason": dict(sorted(rej.items(), key=lambda kv: -kv[1])[:6]),
-        "open_positions_end": sum(1 for v in net.values() if v > 1e-9),
+        # ⚠️ 计数用 **|净额| > eps**：加密是双向的，空头净额为**负**
+        # （修复前的 `v > 1e-9` 只数多头腿 —— 实测 crypto_funding_carry_1h 某 run
+        # 真实 9 条腿 = 5 多 4 空，按 `>1e-9` 只报 5）。
+        "open_positions_end": sum(1 for k, v in net.items() if k and abs(v) > 1e-9),
     }
 
 def write_run_artifacts(

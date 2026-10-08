@@ -12,6 +12,7 @@ import json
 import os
 import sys
 import time
+from datetime import datetime
 from typing import Any
 
 from .errors import BadArgs, StrategyError
@@ -384,6 +385,13 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
     for _v, _n in ((start, "--start"), (end, "--end")):
         if _v and not (len(_v) == 8 and _v.isdigit()):
             raise BadArgs(f"{_n} 须为 8 位日期（YYYYMMDD），得到 {_v!r}")
+        # 🔴 2026-10-08 review L7-03：8 位数字 ≠ 合法日历日（实测 `--start 20260931`
+        # 逃逸成 rc=3 内部错误）⇒ 补日历校验，仍是用户输入错（rc=2）。
+        if _v:
+            try:
+                datetime.strptime(_v, "%Y%m%d")
+            except ValueError:
+                raise BadArgs(f"{_n} 不是合法日期：{_v!r}") from None
     mode = strs["--mode"] or "full"
     if mode not in ("full", "rolling", "signal"):
         raise BadArgs(f"--mode 须为 full|rolling|signal，得到 {mode!r}")
@@ -425,17 +433,32 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
     if um:
         pl["universe_mode"] = um
     if strs["--ind"]:
+        # 🔴 2026-10-08 review L7-03：此前只判非空不判存在 ⇒ 路径写错逃逸成
+        # `rc=3 error: FileNotFoundError`（内部错误），而这是**用户输入错**（rc=2）。
+        if not os.path.exists(strs["--ind"]):
+            raise BadArgs(f"--ind 指向的文件不存在：{strs['--ind']}")
         pl["ind"] = strs["--ind"]
     if "--max-positions" in nums:
         pl["max_positions"] = int(nums["--max-positions"])
     if strs["--params-file"]:
-        with open(strs["--params-file"], encoding="utf-8") as f:
-            pl["params_override"] = json.load(f)
+        # 🔴 2026-10-08 review L7-03：open/json 失败此前是裸异常 ⇒ rc=3；
+        # 与 `--params` 的 JSONDecodeError（rc=2）**同一功能两个入口分级不一致**。
+        try:
+            with open(strs["--params-file"], encoding="utf-8") as f:
+                pl["params_override"] = json.load(f)
+        except OSError as e:
+            raise BadArgs(f"--params-file 读不到：{strs['--params-file']}（{e}）") from None
+        except json.JSONDecodeError as e:
+            raise BadArgs(f"--params-file 不是合法 JSON：{e}") from None
     elif strs["--params"]:
         try:
             pl["params_override"] = json.loads(strs["--params"])
         except json.JSONDecodeError as e:
             raise BadArgs(f"--params 不是合法 JSON：{e}") from None
+    # 🔴 2026-10-08 review L7-04：把「哪些走的是 CLI 缺省」带进管线，让**产物**（run.json/metrics.json）
+    # 也能回答这个问题 —— 修复前它只活在 stdout/--json 里，而 pipeline 只在 `pl.get(x) is None`
+    # 时才记 defaults_applied，CLI 把五件套**显式**注入 ⇒ 产物里恒 `[]`（反向声称"没用到缺省"）。
+    pl["cli_defaulted"] = list(cli_defaulted)
 
     # ---- 中间产物目录（bars/ind/decisions/manage_state 都在这；默认进工作区，不污染库根）----
     out_dir = strs["--out-dir"]

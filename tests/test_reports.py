@@ -17,6 +17,7 @@ sys.path.insert(0, r"E:\A-data\apps")
 
 from strategy import cli  # noqa: E402
 from strategy.reports import (  # noqa: E402
+    _funnel,
     build_run_dir_name,
     list_runs,
     parse_run_dir_name,
@@ -151,6 +152,24 @@ def main() -> int:
                                   index_db=os.path.join(root, "缺失.duckdb"))
         b2 = open(os.path.join(rd2, "benchmark_curve.csv"), encoding="utf-8").read()
         ok("无指数库 → 两列回归", "date,return\n" in b2, b2.splitlines()[:2])
+
+    print("[1b] funnel 期末持仓：两域列名 + 双向净额（2026-10-08 review L7-01）")
+    # 修复前 `_funnel` 只读 A 股列名 `ts_code/qty` ⇒ 加密 run 的 `open_positions_end` **结构性恒 0**
+    # （实测 crypto_momentum：161 笔成交、真实期末持 12.73 ETH，产物报 0；全库 72 个带 funnel 的
+    # run 里加密 45 个中 23 个不符）；且判据 `v > 1e-9` 只数多头腿（空头净额为负）。
+    f_a = _funnel({"trades_all": [
+        {"ts_code": "000001.SZ", "side": "buy", "qty": 100},
+        {"ts_code": "000001.SZ", "side": "sell", "qty": 100},
+        {"ts_code": "600000.SH", "side": "buy", "qty": 200},
+    ], "stats": {"trades": 3, "rejects": 0}})
+    ok("A 股：净持仓按 ts_code/qty（1 只未平）", f_a["open_positions_end"] == 1, f_a)
+    f_c = _funnel({"trades_all": [
+        {"symbol": "BTCUSDT", "side": "buy", "size": 1.5},
+        {"symbol": "BTCUSDT", "side": "sell", "size": 1.5},     # 已平
+        {"symbol": "ETHUSDT", "side": "buy", "size": 12.7345},  # 多头腿
+        {"symbol": "SOLUSDT", "side": "sell", "size": 30.0},    # **空头腿**（净额为负，也要计）
+    ], "stats": {"trades": 4, "rejects": 0}})
+    ok("加密：净持仓按 symbol/size（多空各 1 条腿 = 2）", f_c["open_positions_end"] == 2, f_c)
 
     print("[2b] 加密报告：资金费口径/金额必须可见（crypto-funding-hidden-in-report）")
     # 原症状：report.md 全文无 funding；实测某 run funding_paid=17,976 是交易费 1,109 的
