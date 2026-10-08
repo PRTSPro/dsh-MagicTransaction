@@ -165,11 +165,29 @@ class Translator:
                 if m == "where":
                     return f"where({self.expr(node.args[0], False)}, {base}, {self.expr(node.args[1], False)})"
                 if m == "rolling":
-                    # 只处理 `rolling(n).sum()/.mean()/.std()/.max()/.min()`：把本体与窗口带出去
+                    # ⚠️ `min_periods` 必须核对：本仓引擎一律 `min_periods = n`（设计口径），
+                    # 部分窗口（如 `rolling(60, min_periods=30)`）**无法表达** ⇒ 不许静默翻成全窗
+                    # （实测踩到：gtja191_025/033 的 `rolling(60, min_periods=30).sum()` 被翻成
+                    #  `ts_sum(...,60)` ⇒ 暖机多 30 天、金标两侧 NaN 模式不一致）。
                     if not node.args:
                         raise Skip("`rolling()` 无窗口参数")
+                    win_raw = node.args[0]
+                    if not (isinstance(win_raw, ast.Constant) and isinstance(win_raw.value, int)):
+                        raise Skip("`rolling(非字面量窗口)`")
+                    for kw in node.keywords:
+                        if kw.arg == "min_periods":
+                            mp = kw.value
+                            if not (isinstance(mp, ast.Constant) and isinstance(mp.value, int)):
+                                raise Skip("`min_periods` 非字面量")
+                            if mp.value < win_raw.value:
+                                raise Skip(
+                                    f"部分窗口 min_periods={mp.value} < n={win_raw.value}"
+                                    "（本仓引擎 min_periods=n，无法表达）"
+                                )
+                            if mp.value > win_raw.value:
+                                raise Skip(f"min_periods={mp.value} > n（异常写法）")
                     inner = self.expr(node.func.value, False)
-                    win = self.expr(node.args[0], False)
+                    win = self.expr(win_raw, False)
                     return f"__ROLL__({inner}, {win})"
                 if m in ROLL_AGG:
                     base2 = self.expr(node.func.value, False)

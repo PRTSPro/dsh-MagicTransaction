@@ -44,7 +44,7 @@ panel_csv, out_dir, ids_json, cols_json = sys.argv[1], Path(sys.argv[2]), sys.ar
 ids = json.loads(ids_json)
 cols = json.loads(cols_json)
 
-df = pd.read_csv(panel_csv)
+df = pd.read_csv(panel_csv, float_precision="round_trip")
 codes = list(dict.fromkeys(df["code"]))
 dates = list(dict.fromkeys(df["date"]))
 panel = {}
@@ -96,21 +96,33 @@ print(json.dumps(results, ensure_ascii=False))
 '''
 
 
-def make_panel(n_dates: int = 60, n_codes: int = 6, seed: int = 20261008):
+def make_panel(n_dates: int = 240, n_codes: int = 6, seed: int = 20261008):
+    """确定性合成面板。
+
+    ⚠️ `n_dates` 必须**大于候选里最大窗口**（实测候选最大 200）—— 否则该因子在面板上全 NaN，
+    金标就成了"空对拍"（NaN==NaN 恒过，等于没验证）。240 ⇒ window-200 仍有 40 行真值。
+    """
+    import datetime
+
     import numpy as np
 
     rng = np.random.default_rng(seed)
     codes = [f"E{j:02d}" for j in range(n_codes)]
-    dates = [f"2024-{1 + (i // 21):02d}-{1 + (i % 21):02d}" for i in range(n_dates)]
+    start = datetime.date(2024, 1, 1)
+    dates = [(start + datetime.timedelta(days=i)).isoformat() for i in range(n_dates)]
     close = 50.0 + np.cumsum(rng.normal(0, 1.0, (n_dates, n_codes)), axis=0)
     high = close + np.abs(rng.normal(0, 0.4, close.shape))
     low = close - np.abs(rng.normal(0, 0.4, close.shape))
     open_ = close + rng.normal(0, 0.2, close.shape)
     vol = np.abs(rng.normal(1.0e6, 1.5e5, close.shape))
-    amount = vol * close
+    # ⚠️ vwap **不能**等于 close（`amount=vol*close ⇒ vwap≡close ⇒ vwap-close` 退化成 0±ulp
+    # ⇒ 依赖该差值的 rank 被浮点噪声主导、两侧 1 ulp 解析差就会让秩整体翻转（实测 17 条金标因此不过）。
+    # 用典型定义 `(high+low+close)/3`，并保持与本仓口径一致 `vwap = amount/vol`。
+    vwap = (high + low + close) / 3.0
+    amount = vol * vwap
     return dates, codes, {
         "close": close, "open": open_, "high": high, "low": low,
-        "volume": vol, "amount": amount, "vwap": amount / vol,
+        "volume": vol, "amount": amount, "vwap": vwap,
     }
 
 
@@ -158,20 +170,34 @@ def main() -> int:
         print((proc.stdout or "")[-800:], (proc.stderr or "")[-800:])
         return 1
     results = json.loads(proc.stdout.strip().splitlines()[-1])
+    # **空对拍守卫**：参考侧算出来全/近乎全 NaN 的金标不入库（NaN==NaN 恒过 = 没验证）
+    for aid, rec in list(results.items()):
+        if rec.get("ok") and (rec.get("finite") or 0) < 10:
+            rec["ok"] = False
+            rec["error"] = f"金标近全 NaN（finite={rec.get('finite')}/`{rec.get('total')}`）⇒ 空对拍，拒绝入库"
 
     man_p = GOLDENS / "manifest.json"
     man = json.loads(man_p.read_text(encoding="utf-8"))
+    # ⚠️ 重建条目时**必须保留**已有例外字段（`tolerance_abs`/`exception`）——
+    # 否则每次重生成都会静默丢掉登记例外，金标立刻假红（实测踩到：12 条例外被这次重建冲掉 6 条）。
+    prev = {e["alpha_id"]: e for e in man["entries"]}
     keep = [e for e in man["entries"] if e["alpha_id"] not in results]
     added, skipped = [], []
     for aid, rec in results.items():
         if not rec.get("ok"):
             skipped.append((aid, rec.get("error", "?")))
             continue
-        keep.append({
+        entry = {
             "alpha_id": aid, "group": a.zoo, "panel": panel_path.name,
             "golden": f"{aid}.csv", "n_dates": len(dates), "n_codes": len(codes),
             "vwap_source": "synthetic",
-        })
+        }
+        old = prev.get(aid)
+        if old:
+            for k in ("tolerance_abs", "exception", "vwap_source"):
+                if k in old and old[k] != entry.get(k):
+                    entry[k] = old[k]
+        keep.append(entry)
         added.append(aid)
     # **按 zoo 清理**：manifest 里的 id 必须都能在 zoo 里找到定义，否则 cargo test 会 panic
     zoo_dir = ROOT / "scripts" / "md_tools" / "alpha" / "zoo"

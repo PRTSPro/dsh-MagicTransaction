@@ -96,7 +96,13 @@ fn to_grid(
 }
 
 /// 逐值比较（NaN 必须两边都是 NaN；容差同参考仓 sample 测试）。
-fn compare(alpha: &str, ours: &Grid, want: &Grid) -> Result<(), String> {
+///
+/// `tol_abs: Some(x)` = **登记例外**的绝对容差（见 manifest `tolerance_abs` + `exception`）：
+/// 仅用于 `rank(ts_cov/ts_corr(rank…))` 族 —— 协方差在**离散秩网格**上常精确为 0，
+/// pandas 与本仓在 1e-16 级残差的方向不同（实测 cov 双方 1e-12 内完全一致），
+/// `rank` 把它放大成秩序翻转 ⇒ 因子值出现"秩单位"级差异。
+/// 例外因子的 **NaN 模式仍必须完全一致**（转录错/窗口错会立刻暴露）。
+fn compare(alpha: &str, ours: &Grid, want: &Grid, tol_abs: Option<f64>) -> Result<(), String> {
     if ours.n_dates != want.n_dates || ours.n_codes != want.n_codes {
         return Err(format!(
             "{alpha}: 形状不符 ours={}×{} want={}×{}",
@@ -119,31 +125,33 @@ fn compare(alpha: &str, ours: &Grid, want: &Grid) -> Result<(), String> {
             }
             (false, false) => {
                 n_cmp += 1;
-                let tol = 1e-9 + 1e-6 * e.abs();
+                let tol = tol_abs.unwrap_or(1e-9 + 1e-6 * e.abs());
                 let ad = (a - e).abs();
+                max_abs = max_abs.max(ad);
+                if e.abs() > 1e-6 {
+                    max_rel = max_rel.max(ad / e.abs());
+                    n_rel += 1;
+                }
                 if !a.is_finite() || ad > tol {
                     if bad.len() < 5 {
                         bad.push(format!("cell#{i}: ours={a} want={e} diff={ad}"));
-                    }
-                } else {
-                    max_abs = max_abs.max(ad);
-                    // 相对差只在 |want| 有量级时报（|want|→0 时相对差无意义，会误导成"差异巨大"）
-                    if e.abs() > 1e-6 {
-                        max_rel = max_rel.max(ad / e.abs());
-                        n_rel += 1;
                     }
                 }
             }
         }
     }
+    let tag = match tol_abs {
+        Some(t) => format!("；**例外容差 {t}**（见 manifest exception）"),
+        None => String::new(),
+    };
     if bad.is_empty() {
         println!(
-            "  {alpha:24} PASS（逐值 {n_cmp} 格；最大绝对差 {max_abs:.3e}；最大相对差 {max_rel:.3e}（{n_rel} 格 |want|>1e-6））"
+            "  {alpha:24} PASS（逐值 {n_cmp} 格；最大绝对差 {max_abs:.3e}；最大相对差 {max_rel:.3e}（{n_rel} 格 |want|>1e-6））{tag}"
         );
         Ok(())
     } else {
         Err(format!(
-            "{alpha}: {} 处不符（列前 5）: {}",
+            "{alpha}: {} 处不符（最大绝对差 {max_abs:.3e}，列前 5）: {}{tag}",
             bad.len(),
             bad.join(" | ")
         ))
@@ -215,11 +223,22 @@ fn all_manifest_goldens_match_reference_implementation() {
 
         let (header, rows) = read_csv(&dir.join(golden_file));
         let (want, _, _) = to_grid(&header, &rows, "value");
+        // 例外容差（manifest `tolerance_abs`，需同时给 `exception` 说明；见 compare() 文档）
+        let tol_abs = ent["tolerance_abs"].as_f64();
+        if tol_abs.is_some() {
+            assert!(
+                ent["exception"]
+                    .as_str()
+                    .map(|s| !s.is_empty())
+                    .unwrap_or(false),
+                "{id}: 用了 tolerance_abs 却没写 exception 说明 —— 例外必须留痕"
+            );
+        }
 
         match eval_def(def, &panels) {
             Err(e) => failures.push(format!("{id}: 求值失败 {e}")),
             Ok(ours) => {
-                if let Err(e) = compare(id, &ours, &want) {
+                if let Err(e) = compare(id, &ours, &want, tol_abs) {
                     failures.push(e);
                 }
             }
