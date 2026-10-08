@@ -1368,6 +1368,8 @@ struct BenchArgs {
     oos_split: Option<String>,
     /// 多折 OOS（R-11）：>1 时按时间等分 K 折、扩张训练窗，分类用折中位数（与 --oos-split 互斥）
     oos_folds: usize,
+    /// BH-FDR 的 α（R-10；只报不改分类）
+    fdr_alpha: f64,
     random_seeds: usize,
     seed: u64,
     strict_t: f64,
@@ -1390,6 +1392,7 @@ fn parse_bench_args(
     let mut strict = false;
     let mut oos_split: Option<String> = None;
     let mut oos_folds: usize = 1;
+    let mut fdr_alpha: f64 = 0.05;
     let mut random_seeds = alpha_bench::RANDOM_SEEDS_DEFAULT;
     let mut seed = alpha_bench::BASE_SEED_DEFAULT;
     let mut strict_t = alpha_bench::STRICT_T_DEFAULT;
@@ -1481,6 +1484,16 @@ fn parse_bench_args(
                         "bad_args: --oos-folds 必须 ≥2（1 折即单次切分，用默认/--oos-split）"
                             .into(),
                     );
+                }
+                i += 2;
+            }
+            "--fdr-alpha" => {
+                let v = take_val(args, i + 1, "--fdr-alpha")?;
+                fdr_alpha = v
+                    .parse()
+                    .map_err(|_| format!("bad_args: --fdr-alpha 非法: {v}"))?;
+                if !(0.0 < fdr_alpha && fdr_alpha < 1.0) {
+                    return Err("bad_args: --fdr-alpha 必须落在 (0,1)".into());
                 }
                 i += 2;
             }
@@ -1590,6 +1603,7 @@ fn parse_bench_args(
             strict,
             oos_split,
             oos_folds,
+            fdr_alpha,
             random_seeds,
             seed,
             strict_t,
@@ -1663,6 +1677,9 @@ struct BenchRow {
     group: alpha_bench::GroupResult,
     /// 多折 OOS 的逐折配对 t（`--oos-folds K`；K=1 时为空）
     fold_stats: Vec<alpha_bench::FoldStat>,
+    /// 严格门的全样本配对 t 与 IC 天数（R-10 用它算 p 值；非严格模式不用）
+    t_full: f64,
+    ic_count: usize,
     ic_primary: Vec<(usize, f64)>,
 }
 
@@ -1897,6 +1914,8 @@ fn bench_run(
             group: g,
             fold_stats,
             ic_primary: primary_ic,
+            t_full,
+            ic_count,
         });
     }
 
@@ -1911,6 +1930,26 @@ fn bench_run(
     let run_dir = std::path::Path::new(&a.out_dir).join(&run_id);
     std::fs::create_dir_all(&run_dir)?;
 
+    // ── R-10 多重检验（BH-FDR）：对**本次 run 的全部受检因子**做 FDR 校正。
+    // ⚠️ 只报不改分类：分类列仍是"多重检验前"的口径（改分类语义需设计决策），
+    //    但 p/q 与拒绝集**机器可读**，读者能自己看到"去掉一次性运气后还剩几个"。
+    let (p_vals, q_vals, n_reject_fdr) = if a.strict {
+        let p: Vec<f64> = rows
+            .iter()
+            .map(|r| {
+                if r.ic_count >= 2 {
+                    alpha_bench::t_two_sided_p(r.t_full, (r.ic_count - 1) as f64)
+                } else {
+                    f64::NAN
+                }
+            })
+            .collect();
+        let (q, n) = alpha_bench::bh_fdr(&p, a.fdr_alpha);
+        (p, q, n)
+    } else {
+        (Vec::new(), Vec::new(), 0usize)
+    };
+
     let mut rows_csv = String::from(
         "id,category,ic_count,ic_mean,ic_std,ic_positive_ratio,t,ir,spread,monotonicity,\
          groups_used,spread_groups,empty_groups,folds,fold_t_min,fold_t_median,fold_t_max,folds_positive",
@@ -1918,8 +1957,9 @@ fn bench_run(
     for h in &a.horizons {
         rows_csv.push_str(&format!(",ic_mean_h{h},t_h{h},n_h{h}"));
     }
-    rows_csv.push_str(",fingerprint\n");
-    for r in &rows {
+    // ⚠️ 列序必须与下面的行写入**逐列一致**：id..folds → 各期限 → p/q/reject → fingerprint
+    rows_csv.push_str(",p_value,q_bh,reject_bh,fingerprint\n");
+    for (ri, r) in rows.iter().enumerate() {
         let s = r
             .per_h
             .iter()
@@ -1957,7 +1997,8 @@ fn bench_run(
         rows_csv.push_str(&format!(",{},{},{}", r.group.n_groups_used, sg, eg));
         // R-11：多折 OOS 的逐折摘要（K=1 时留空）
         if r.fold_stats.is_empty() {
-            rows_csv.push_str(",,,,");
+            // ⚠️ 5 列空值 = **5 个逗号**（少一个就整行左移 —— 实测踩过）
+            rows_csv.push_str(",,,,,");
         } else {
             let mut ts: Vec<f64> = r.fold_stats.iter().map(|f| f.test_t).collect();
             ts.sort_by(f64::total_cmp);
@@ -1985,6 +2026,18 @@ fn bench_run(
                 .unwrap_or_default();
             rows_csv.push_str(&format!(",{:.6},{:.6},{}", st.ic_mean, st.t, st.n));
         }
+        // R-10：p 值 / BH 校正后 q / 是否拒绝（α 见 provenance）
+        match p_vals.get(ri) {
+            Some(p) if !p.is_nan() => {
+                let q = q_vals.get(ri).copied().unwrap_or(f64::NAN);
+                // ⚠️ 用科学计数法：p 常小到 1e-20，`{:.6}` 会显示成 0.000000（与"真的 0"无法区分）
+                rows_csv.push_str(&format!(
+                    ",{p:.6e},{q:.6e},{}",
+                    if q <= a.fdr_alpha { 1 } else { 0 }
+                ));
+            }
+            _ => rows_csv.push_str(",,"),
+        }
         rows_csv.push_str(&format!(",{}\n", r.fingerprint));
     }
     std::fs::write(run_dir.join("rows.csv"), rows_csv)?;
@@ -2008,7 +2061,19 @@ fn bench_run(
         "strict_t": a.strict_t, "strict_t_effective": eff_strict_t,
         "min_ic_count": a.min_ic_count,
         "fingerprint": "sha256(id ‖ 0x1f ‖ formula_text ‖ 0x1f ‖ OPSET_VERSION)",
-        "multiple_testing": "v1 只报不做",
+        "multiple_testing": if a.strict {
+            json!({
+                "applied": true,
+                "method": "Benjamini-Hochberg FDR",
+                "alpha": a.fdr_alpha,
+                "n_trials": rows.len(),
+                "n_rejected": n_reject_fdr,
+                "categories_pre_fdr": true,
+                "note": "分类列是多重检验之前的口径；p/q 与拒绝集仅作报告（改分类语义需设计决策）。deflated Sharpe 未做"
+            })
+        } else {
+            json!({"applied": false, "reason": "非 --strict 模式没有配对 t，无法算 p 值"})
+        },
         "n_trials": rows.len(),
     });
     std::fs::write(
@@ -2099,11 +2164,28 @@ fn bench_run(
         "- 指纹：`sha256(id ‖ 0x1f ‖ formula_text ‖ 0x1f ‖ OPSET_VERSION)`，OPSET={}\n",
         alpha_ops::OPSET_VERSION
     ));
-    md.push_str("- ⚠️ **多重检验未做**（v1 只报 n_trials 与 top，勿据此下结论）\n\n");
+    // R-10：多重检验结果（**报不改分类**）；按 id 建索引供报告表逐行取用
+    let pq_by_id: std::collections::BTreeMap<&str, (f64, f64)> = rows
+        .iter()
+        .zip(p_vals.iter().zip(q_vals.iter()))
+        .map(|(r, (p, q))| (r.id.as_str(), (*p, *q)))
+        .collect();
+    if a.strict {
+        md.push_str(&format!(
+            "- **多重检验（BH-FDR，α={}）**：{} 个受检因子中，校正后仍显著的 **{} 个**（`q ≤ α`）—— \
+             分类列是**校正前**口径；这一行回答「去掉一次性运气后还剩几个」，明细见 `rows.csv` 的 `p_value/q_bh/reject_bh`\n",
+            a.fdr_alpha,
+            rows.len(),
+            n_reject_fdr
+        ));
+    } else {
+        md.push_str("- ⚠️ 非 `--strict` 模式：没有配对 t ⇒ **多重检验无法计算**（结论强度更低）\n");
+    }
+    md.push('\n');
     md.push_str("## 逐因子结果（按 ");
     md.push_str(&a.sort);
     md.push_str(" 降序）\n\n");
-    md.push_str("| 因子 | 分类 | IC | t | IR | IC>0 | n | 分层价差 | 单调性 |\n|:--|:--|--:|--:|--:|--:|--:|--:|--:|\n");
+    md.push_str("| 因子 | 分类 | IC | t | IR | IC>0 | n | 分层价差 | 单调性 | p | q(BH) |\n|:--|:--|--:|--:|--:|--:|--:|--:|--:|--:|--:|\n");
     for r in ranked.iter() {
         let s = r
             .per_h
@@ -2117,8 +2199,12 @@ fn bench_run(
         } else {
             format!("{:.4}", r.spread)
         };
+        let (p_txt, q_txt) = match pq_by_id.get(r.id.as_str()) {
+            Some((p, q)) if !p.is_nan() => (format!("{p:.2e}"), format!("{q:.2e}")),
+            _ => ("-".to_string(), "-".to_string()),
+        };
         md.push_str(&format!(
-            "| {} | {} | {:.4} | {:.2} | {:.3} | {:.2} | {} | {} | {:.2} |\n",
+            "| {} | {} | {:.4} | {:.2} | {:.3} | {:.2} | {} | {} | {:.2} | {} | {} |\n",
             r.id,
             r.category,
             s.ic_mean,
@@ -2127,7 +2213,9 @@ fn bench_run(
             s.ic_positive_ratio,
             s.n,
             spread_txt,
-            r.monotonicity
+            r.monotonicity,
+            p_txt,
+            q_txt
         ));
     }
     if ranked.iter().any(|r| !r.group.empty_groups.is_empty()) {
@@ -2141,7 +2229,7 @@ fn bench_run(
     for u in alpha_panel::UNMODELED {
         md.push_str(&format!("- {u}\n"));
     }
-    md.push_str("- 多重检验（deflated Sharpe / BH-FDR）—— 全量 462 批次强制上\n");
+    md.push_str("- **deflated Sharpe**（López de Prado 口径）—— **BH-FDR 已实现并逐行报告**（见上），deflated 未做；\n  全量 462 批次时应换用更严格的校正并计入「试了多少次」的全历史（含本次未跑的组合）\n");
     md.push_str("- 交易成本与容量\n");
     if !skipped.is_empty() {
         md.push_str("\n## 跳过\n\n");

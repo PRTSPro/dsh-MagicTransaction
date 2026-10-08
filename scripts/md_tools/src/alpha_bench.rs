@@ -678,6 +678,139 @@ pub fn categorise_strict_folds(
     StrictCategory::Noise
 }
 
+// ════════════════════════════════════════════════════════════════ 多重检验（R-10）
+
+/// Lanczos 近似的 ln Γ(x)（g=7, n=9 系数）。自实现以遵守"md_tools 不引依赖"的仓规。
+fn ln_gamma(x: f64) -> f64 {
+    // 系数取到 f64 可表示精度即可（多写位数会被 clippy 判 excessive_precision）
+    const G: [f64; 9] = [
+        0.999_999_999_999_809_9,
+        676.520_368_121_885_1,
+        -1_259.139_216_722_402_8,
+        771.323_428_777_653_1,
+        -176.615_029_162_140_6,
+        12.507_343_278_686_905,
+        -0.138_571_095_265_720_1,
+        9.984_369_578_019_572e-6,
+        1.505_632_735_149_311_6e-7,
+    ];
+    if x < 0.5 {
+        // 反射公式（本用途 a,b ≥ 0.5，平时用不到，留作保险）
+        std::f64::consts::PI.ln() - (std::f64::consts::PI * x).sin().ln() - ln_gamma(1.0 - x)
+    } else {
+        let x = x - 1.0;
+        let t = x + 7.5;
+        let mut a = G[0];
+        for (i, g) in G.iter().enumerate().skip(1) {
+            a += g / (x + i as f64);
+        }
+        0.5 * (2.0 * std::f64::consts::PI).ln() + (x + 0.5) * t.ln() - t + a.ln()
+    }
+}
+
+/// 不完备 beta 的连分式（Numerical Recipes `betacf`）。
+fn betacf(a: f64, b: f64, x: f64) -> f64 {
+    const MAXIT: usize = 300;
+    const EPS: f64 = 3.0e-14;
+    const FPMIN: f64 = 1.0e-300;
+    let (qab, qap, qam) = (a + b, a + 1.0, a - 1.0);
+    let mut c = 1.0;
+    let mut d = 1.0 - qab * x / qap;
+    if d.abs() < FPMIN {
+        d = FPMIN;
+    }
+    d = 1.0 / d;
+    let mut h = d;
+    for m in 1..=MAXIT {
+        let mf = m as f64;
+        let m2 = 2.0 * mf;
+        let aa = mf * (b - mf) * x / ((qam + m2) * (a + m2));
+        d = 1.0 + aa * d;
+        if d.abs() < FPMIN {
+            d = FPMIN;
+        }
+        c = 1.0 + aa / c;
+        if c.abs() < FPMIN {
+            c = FPMIN;
+        }
+        d = 1.0 / d;
+        h *= d * c;
+        let aa = -(a + mf) * (qab + mf) * x / ((a + m2) * (qap + m2));
+        d = 1.0 + aa * d;
+        if d.abs() < FPMIN {
+            d = FPMIN;
+        }
+        c = 1.0 + aa / c;
+        if c.abs() < FPMIN {
+            c = FPMIN;
+        }
+        d = 1.0 / d;
+        let del = d * c;
+        h *= del;
+        if (del - 1.0).abs() < EPS {
+            break;
+        }
+    }
+    h
+}
+
+/// 正则化不完备 beta `I_x(a,b)`。
+fn betai(a: f64, b: f64, x: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if x >= 1.0 {
+        return 1.0;
+    }
+    let bt = (ln_gamma(a + b) - ln_gamma(a) - ln_gamma(b) + a * x.ln() + b * (1.0 - x).ln()).exp();
+    if x < (a + 1.0) / (a + b + 2.0) {
+        bt * betacf(a, b, x) / a
+    } else {
+        1.0 - bt * betacf(b, a, 1.0 - x) / b
+    }
+}
+
+/// 双尾 Student-t p 值：`P(|T_ν| > |t|) = I_{ν/(ν+t²)}(ν/2, 1/2)`。
+///
+/// `t = ±inf`（零方差且均值非 0）⇒ p = 0；`t = NaN`（样本太少）⇒ p = NaN。
+pub fn t_two_sided_p(t: f64, df: f64) -> f64 {
+    if t.is_nan() || df <= 0.0 || df.is_nan() {
+        return f64::NAN;
+    }
+    if t.is_infinite() {
+        return 0.0;
+    }
+    let x = df / (df + t * t);
+    betai(df / 2.0, 0.5, x).clamp(0.0, 1.0)
+}
+
+/// Benjamini-Hochberg FDR（1995）：返回（按输入顺序的 q 值, 在 `alpha` 下的拒绝个数）。
+///
+/// q 值从最大的 p 往回扫取前缀最小值 ⇒ 保证单调（q_(1) ≤ q_(2) ≤ …）。
+pub fn bh_fdr(p: &[f64], alpha: f64) -> (Vec<f64>, usize) {
+    let m = p.len();
+    let mut q = vec![f64::NAN; m];
+    if m == 0 {
+        return (q, 0);
+    }
+    let mut idx: Vec<usize> = (0..m).filter(|i| !p[*i].is_nan()).collect();
+    idx.sort_by(|a, b| {
+        p[*a]
+            .partial_cmp(&p[*b])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mm = idx.len() as f64;
+    let mut running = f64::INFINITY;
+    for k in (1..=idx.len()).rev() {
+        let i = idx[k - 1];
+        let val = p[i] * mm / k as f64;
+        running = running.min(val);
+        q[i] = running.min(1.0);
+    }
+    let n_reject = q.iter().filter(|v| v.is_finite() && **v <= alpha).count();
+    (q, n_reject)
+}
+
 // ════════════════════════════════════════════════════════════════ 单测
 
 #[cfg(test)]
@@ -910,6 +1043,95 @@ mod tests {
             categorise_strict_folds(5, 9.0, &good, 2.0, 30),
             StrictCategory::Noise
         );
+    }
+
+    /// R-10 回归：t 双尾 p 值的**独立锚点**（闭式解与公开 t 表，不是拿本实现自证）。
+    #[test]
+    fn student_t_pvalue_matches_closed_forms_and_tables() {
+        // df=1（Cauchy）：P(|T|>1) = 1 - (2/π)atan(1) = 0.5（精确）
+        assert!((t_two_sided_p(1.0, 1.0) - 0.5).abs() < 1e-12);
+        // df=2：P(|T|>t) = 1 - t/√(t²+2)；t=1 ⇒ 1 - 1/√3
+        let want = 1.0 - 1.0 / 3f64.sqrt();
+        assert!(
+            (t_two_sided_p(1.0, 2.0) - want).abs() < 1e-12,
+            "df=2 闭式解"
+        );
+        // 公开 t 表：df=10 的 97.5 分位 2.228、df=100 的 97.5 分位 1.984 ⇒ 双尾 p = 0.05
+        assert!(
+            (t_two_sided_p(2.228, 10.0) - 0.05).abs() < 1e-3,
+            "df=10 查表点，实得 {}",
+            t_two_sided_p(2.228, 10.0)
+        );
+        assert!(
+            (t_two_sided_p(1.984, 100.0) - 0.05).abs() < 1e-3,
+            "df=100 查表点，实得 {}",
+            t_two_sided_p(1.984, 100.0)
+        );
+        // 正态极限：df=1e9, t=1.959964 ⇒ ≈0.05
+        assert!((t_two_sided_p(1.959_964, 1e9) - 0.05).abs() < 1e-4);
+        // 边界与对称
+        assert_eq!(t_two_sided_p(0.0, 10.0), 1.0);
+        assert!((t_two_sided_p(-2.228, 10.0) - t_two_sided_p(2.228, 10.0)).abs() < 1e-15);
+        assert!(t_two_sided_p(1e6, 10.0) < 1e-6);
+        assert_eq!(t_two_sided_p(f64::INFINITY, 10.0), 0.0);
+        assert!(t_two_sided_p(f64::NAN, 10.0).is_nan());
+    }
+
+    /// R-10 回归：BH-FDR。
+    /// ① 用 **BH 1995 原文示例**（15 个 p，α=0.05 ⇒ 拒绝 4 个）做外部锚点；
+    /// ② 另用"判决规则"（`max{k: p_(k) ≤ kα/m}`）**独立重算**拒绝数并与 `bh_fdr` 对照
+    ///    —— 这条不依赖 q 值实现，能抓出"q 与拒绝集不自洽"。
+    #[test]
+    fn bh_fdr_matches_published_example() {
+        // ① BH 1995 (J. R. Statist. Soc. B 57:289) 的 15 检验示例
+        let p_bh = [
+            0.0001, 0.0004, 0.0019, 0.0095, 0.0201, 0.0278, 0.0298, 0.0344, 0.0459, 0.3240, 0.4262,
+            0.5719, 0.6528, 0.7590, 1.0000,
+        ];
+        let (q, n) = bh_fdr(&p_bh, 0.05);
+        assert_eq!(n, 4, "BH 1995 原文示例：4/15 拒绝");
+        let mut order: Vec<usize> = (0..p_bh.len()).collect();
+        order.sort_by(|a, b| p_bh[*a].partial_cmp(&p_bh[*b]).unwrap());
+        let mut prev = 0.0f64;
+        for i in &order {
+            assert!(q[*i] >= p_bh[*i] - 1e-15, "q 不应小于 p");
+            assert!(q[*i] >= prev - 1e-15, "q 必须单调不减");
+            prev = q[*i];
+        }
+        assert!((q[0] - 15.0 * 0.0001).abs() < 1e-12, "最小 p 的 q = m·p/1");
+
+        // ② 判决规则独立重算（这条不依赖 q 值实现）
+        fn kmax_rule(p: &[f64], alpha: f64) -> usize {
+            let m = p.len();
+            let mut s: Vec<f64> = p.iter().copied().filter(|v| !v.is_nan()).collect();
+            s.sort_by(f64::total_cmp);
+            let mut k = 0usize;
+            for (i, v) in s.iter().enumerate() {
+                if *v <= (i + 1) as f64 * alpha / m as f64 {
+                    k = i + 1;
+                }
+            }
+            k
+        }
+        for case in [
+            vec![0.001, 0.008, 0.039, 0.041, 0.042, 0.06, 0.074, 0.205],
+            p_bh.to_vec(),
+            vec![0.5, 0.6, 0.7],
+            vec![1e-9, 1e-8, 1e-7],
+            vec![0.01, f64::NAN, 0.02],
+            vec![0.02, 0.03, 0.04, 0.05, 0.06],
+        ] {
+            let (_, got) = bh_fdr(&case, 0.05);
+            assert_eq!(
+                got,
+                kmax_rule(&case, 0.05),
+                "拒绝集与判决规则不一致：{case:?}"
+            );
+        }
+        // 含 NaN（t 无定义）：不计入、也不误判
+        let (q2, n2) = bh_fdr(&[0.01, f64::NAN, 0.02], 0.05);
+        assert!(q2[1].is_nan());
+        assert_eq!(n2, 2);
     }
 
     /// R-01 配套回归：**评估日掩码**只筛日期，不改窗口（窗口口径由 `assemble` 保证）。
