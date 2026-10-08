@@ -1707,13 +1707,14 @@ fn utc_stamp() -> String {
         m += 1;
     }
     format!(
-        "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
+        "{:04}{:02}{:02}T{:02}{:02}{:02}{:03}Z",
         y,
         m + 1,
         rem + 1,
         h,
         mi,
-        s
+        s,
+        d.subsec_millis()
     )
 }
 
@@ -2202,6 +2203,19 @@ fn bench_run(
         utc_stamp()
     );
     let run_dir = std::path::Path::new(&a.out_dir).join(&run_id);
+    // 🔴 2026-10-08 审查 F4：**已存在的 run 目录一律 fail-closed**，不许静默复用/覆盖。
+    // 修复前是裸 `create_dir_all` + 各文件 `fs::write`（截断覆盖）⇒ 同秒完成的两个 run
+    // 会共用一个目录、产物互相混装（实测 6 并发：磁盘 3 个目录、台账 6 行，一个目录里
+    // holdings/ 混了 3 个因子的名单，而 rows.csv 只属最后写入者）。
+    // 时间戳已扩到毫秒（见 utc_stamp），故这条守卫正常不会触发；一旦触发说明真撞车。
+    if run_dir.exists() {
+        return Err(format!(
+            "error: run 目录已存在：{}（run_id={run_id}）—— 拒绝覆盖既有产物；\
+             换个 --out-dir 或稍后重跑（时间戳已精确到毫秒，撞车说明并发同刻或手工建过）",
+            run_dir.display()
+        )
+        .into());
+    }
     std::fs::create_dir_all(&run_dir)?;
 
     // ── R-13 数据域指纹：把"决定面板内容的一切"规范化为 k=v 串（顺序固定），
@@ -2921,6 +2935,20 @@ fn cmd_bench(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "domain_fingerprint": data["domain_fingerprint"], "out_dir": out_dir,
         });
         let _ = std::fs::create_dir_all(ledger.parent().unwrap_or(std::path::Path::new(".")));
+        // 🔴 2026-10-08 审查 F4：append 前**查重** —— 同 run_id 已有记录时显式告警
+        // （修复前静默 append：实测同秒两个 run 在台账里各留一行、目录却只有一个）。
+        let rid = data["run_id"].as_str().unwrap_or("");
+        if std::fs::read_to_string(&ledger)
+            .map(|txt| {
+                txt.contains(&format!("\"run_id\":\"{rid}\""))
+                    || txt.contains(&format!("\"run_id\": \"{rid}\""))
+            })
+            .unwrap_or(false)
+        {
+            eprintln!(
+                "WARN: 台账里已存在 run_id={rid} 的记录 —— 本次仍追加，但请核查是否撞车（磁盘与台账可能不一致）"
+            );
+        }
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -3057,10 +3085,14 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146097 + doe - 719468
 }
 
-/// 从 run_id 尾部的 `YYYYMMDDTHHMMSSZ` 解析 unix 秒（失败 ⇒ 0，排序视为最旧）。
+/// 从 run_id 尾部的 `YYYYMMDDTHHMMSS[mmm]Z` 解析 unix 秒（失败 ⇒ 0，排序视为最旧）。
+///
+/// 2026-10-08 审查 F4：时间戳由秒级扩到**毫秒**（`...THHMMSSmmmZ`，19 字符）——
+/// 修复前秒级粒度 + run_id 不含因子选择 ⇒ 同秒完成的两个 run 共用一个目录、
+/// 产物静默混装（实测 6 并发 ⇒ 磁盘只有 3 个目录而台账 6 行）。两种长度都要认（旧 run 仍在盘上）。
 fn run_id_unix(run_id: &str) -> i64 {
     let tail = run_id.rsplit('_').next().unwrap_or("");
-    if tail.len() != 16 || !tail.ends_with('Z') {
+    if !tail.ends_with('Z') || (tail.len() != 16 && tail.len() != 19) {
         return 0;
     }
     let num = |a: usize, b: usize| tail[a..b].parse::<i64>().ok();
@@ -3079,24 +3111,46 @@ fn run_id_unix(run_id: &str) -> i64 {
     }
 }
 
-fn collect_runs(dir: &std::path::Path) -> Vec<(String, i64, u64)> {
+/// 收集 run 目录（**递归**，深度 ≤4）→ `(相对路径, created_unix, 字节, 所在目录相对路径)`。
+///
+/// 🔴 2026-10-08 审查 B5C-1：修复前只扫 `dir` 的**直接子项**，于是
+/// `因子对拍.py` 落在 `报告/因子/_对拍/bench/<mode>/` 的那 29 个 run（含 70.9 MB，其中
+/// `panel_rust.csv` 单文件 42.3 MB）**恒不可见** —— `runs list` 报「5 个」而实际 34 个，
+/// 清理安全阀在最主要的 run 支线上失效，`picks` 默认也找不到名单（rc=3）。
+fn collect_runs(dir: &std::path::Path) -> Vec<(String, i64, u64, String)> {
     let mut out = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(dir) {
-        for e in rd.flatten() {
-            let p = e.path();
-            if !p.is_dir() {
-                continue;
-            }
-            let name = e.file_name().to_string_lossy().to_string();
-            if !name.starts_with("alpha_bench_") {
-                continue;
-            }
-            let nbytes: u64 = walk_size(&p);
-            out.push((name.clone(), run_id_unix(&name), nbytes));
-        }
-    }
+    collect_runs_at(dir, std::path::Path::new(""), 0, &mut out);
     out.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
     out
+}
+
+fn collect_runs_at(
+    base: &std::path::Path,
+    rel: &std::path::Path,
+    depth: usize,
+    out: &mut Vec<(String, i64, u64, String)>,
+) {
+    if depth > 4 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(base) else {
+        return;
+    };
+    let norm = |p: &std::path::Path| p.to_string_lossy().replace('\\', "/");
+    for e in rd.flatten() {
+        let p = e.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let name = e.file_name().to_string_lossy().to_string();
+        let child = rel.join(&name);
+        if name.starts_with("alpha_bench_") {
+            let nbytes = walk_size(&p);
+            out.push((norm(&child), run_id_unix(&name), nbytes, norm(rel)));
+        } else {
+            collect_runs_at(&p, &child, depth + 1, out);
+        }
+    }
 }
 
 fn walk_size(p: &std::path::Path) -> u64 {
@@ -3150,8 +3204,22 @@ fn cmd_runs(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let runs = collect_runs(&root);
     // 台账是**索引**：把 `_台账.jsonl` 的 n_factors / domain_fingerprint 合进 list。
     //（"只写不读"的台账等于没写 —— 那本身就是新的工程债。）
+    // 🔴 2026-10-08 B5C-1：台账**就近找** —— 递归收集后 run 可能分布在
+    // `<root>/_对拍/bench/<mode>/` 下，各支线有各自的 `_台账.jsonl`（修复前只读根目录那一个）。
     let mut ledger: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
-    if let Ok(txt) = std::fs::read_to_string(root.join("_台账.jsonl")) {
+    let mut ledger_dirs: Vec<String> = vec![String::new()];
+    for (_, _, _, parent) in &runs {
+        if !ledger_dirs.contains(parent) {
+            ledger_dirs.push(parent.clone());
+        }
+    }
+    let mut ledger_files = 0usize;
+    for pd in &ledger_dirs {
+        let f = root.join(pd).join("_台账.jsonl");
+        let Ok(txt) = std::fs::read_to_string(&f) else {
+            continue;
+        };
+        ledger_files += 1;
         for line in txt.lines() {
             let Ok(v) = serde_json::from_str::<Value>(line) else {
                 continue; // 坏行跳过：台账是索引，不该因为一行坏了就整个 list 失效
@@ -3161,8 +3229,10 @@ fn cmd_runs(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
-    let lget = |id: &str, k: &str| -> String {
-        match ledger.get(id).and_then(|v| v.get(k)) {
+    // run_id 是**文件名末段**（收进目录后 rel 里带路径）⇒ 台账键按末段匹配
+    let leaf = |rel: &str| -> String { rel.rsplit('/').next().unwrap_or(rel).to_string() };
+    let lget = |rel: &str, k: &str| -> String {
+        match ledger.get(&leaf(rel)).and_then(|v| v.get(k)) {
             Some(Value::Number(n)) => n.to_string(),
             Some(Value::String(s)) => s.clone(),
             _ => "-".to_string(),
@@ -3173,11 +3243,12 @@ fn cmd_runs(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             if json_out {
                 let d: Vec<Value> = runs
                     .iter()
-                    .map(|(id, ts, sz)| {
-                        json!({"run_id": id, "created_unix": ts, "bytes": sz,
-                               "in_ledger": ledger.contains_key(id),
-                               "n_factors": ledger.get(id).and_then(|v| v.get("n_factors")).cloned(),
-                               "domain_fingerprint": ledger.get(id).and_then(|v| v.get("domain_fingerprint")).cloned()})
+                    .map(|(rel, ts, sz, parent)| {
+                        json!({"run_id": leaf(rel), "rel_path": rel, "parent": parent,
+                               "created_unix": ts, "bytes": sz,
+                               "in_ledger": ledger.contains_key(&leaf(rel)),
+                               "n_factors": ledger.get(&leaf(rel)).and_then(|v| v.get("n_factors")).cloned(),
+                               "domain_fingerprint": ledger.get(&leaf(rel)).and_then(|v| v.get("domain_fingerprint")).cloned()})
                     })
                     .collect();
                 println!(
@@ -3186,24 +3257,25 @@ fn cmd_runs(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 );
             } else {
                 println!(
-                    "因子 bench run 台账（{dir}）：{} 个（其中 {} 个有台账记录）",
+                    "因子 bench run 台账（{dir}）：{} 个（其中 {} 个有台账记录；台账文件 {} 份）",
                     runs.len(),
                     runs.iter()
-                        .filter(|(id, _, _)| ledger.contains_key(id))
-                        .count()
+                        .filter(|(rel, _, _, _)| ledger.contains_key(&leaf(rel)))
+                        .count(),
+                    ledger_files
                 );
                 println!(
-                    "{:<52} {:>18} {:>10} {:>8}",
-                    "run_id", "created_unix", "MB", "因子数"
+                    "{:<64} {:>18} {:>10} {:>8}",
+                    "run（相对 dir）", "created_unix", "MB", "因子数"
                 );
-                for (id, ts, sz) in runs.iter().rev().take(30) {
+                for (rel, ts, sz, _) in runs.iter().rev().take(30) {
                     println!(
-                        "{:<52} {:>18} {:>10.2} {:>8}  {}",
-                        id,
+                        "{:<64} {:>18} {:>10.2} {:>8}  {}",
+                        rel,
                         ts,
                         *sz as f64 / 1e6,
-                        lget(id, "n_factors"),
-                        if ledger.contains_key(id) {
+                        lget(rel, "n_factors"),
+                        if ledger.contains_key(&leaf(rel)) {
                             ""
                         } else {
                             "（无台账）"
@@ -3226,7 +3298,7 @@ fn cmd_runs(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                         .into(),
                 );
             }
-            let ts: Vec<i64> = runs.iter().map(|(_, t, _)| *t).collect();
+            let ts: Vec<i64> = runs.iter().map(|(_, t, _, _)| *t).collect();
             let del = alpha_bench::select_prune(&ts, keep);
             let freed: u64 = del.iter().map(|i| runs[*i].2).sum();
             println!(
@@ -3323,22 +3395,49 @@ fn cmd_picks(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             p
         }
         None => {
-            let mut cands: Vec<std::path::PathBuf> = std::fs::read_dir(root)
-                .map_err(|e| format!("error: 读不到 {out_dir}：{e}"))?
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.is_dir()
-                        && p.file_name()
-                            .map(|f| f.to_string_lossy().starts_with("alpha_bench_"))
-                            .unwrap_or(false)
-                        && p.join("holdings").join(format!("{id}.csv")).exists()
+            // 🔴 2026-10-08 审查 F3/L8-01：修复前是 `read_dir` + `cands.sort(); cands.pop()`
+            // —— 按**目录名字典序**取"最新"，而 run_id 前缀（`sel`/`qlib158`）与 start 字符串
+            // 都排在时间戳之前 ⇒ 静默返回另一个窗口的 run（实测先跑 2025-01 再跑 2024-01，
+            // picks 返回 **2025-01 的那个**；哪怕同前缀，`2024-01-01` 也 > `2022-01-01`）。
+            // 现口径：递归收集 + 按 **run_id 尾部时间戳**（`run_id_unix`）取最新；
+            // 时间戳解析不出（旧命名）时退回目录 mtime，再退回名字序（并打印候选数便于核对）。
+            let mut cands: Vec<(String, i64, i64)> = collect_runs(root)
+                .into_iter()
+                .filter(|(rel, _, _, _)| {
+                    root.join(rel)
+                        .join("holdings")
+                        .join(format!("{id}.csv"))
+                        .exists()
+                })
+                .map(|(rel, ts, _, _)| {
+                    let mt = std::fs::metadata(root.join(&rel))
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    (rel, ts, mt)
                 })
                 .collect();
-            cands.sort();
-            cands.pop().ok_or(format!(
-                "error: {out_dir} 下找不到含 holdings/{id}.csv 的 run（先跑 alpha bench）"
-            ))?
+            if cands.is_empty() {
+                return Err(format!(
+                    "error: {out_dir}（含子目录）下找不到含 holdings/{id}.csv 的 run（先跑 alpha bench）"
+                )
+                .into());
+            }
+            let n_cands = cands.len();
+            cands.sort_by(|a, b| {
+                a.1.cmp(&b.1)
+                    .then_with(|| a.2.cmp(&b.2))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            if n_cands > 1 && !json_out {
+                eprintln!(
+                    "note: {n_cands} 个 run 含该名单，取**时间最新**者（其余用 --run 指定）：{}",
+                    cands.last().map(|c| c.0.as_str()).unwrap_or("")
+                );
+            }
+            root.join(cands.pop().map(|c| c.0).unwrap())
         }
     };
     // 读名单
@@ -3394,6 +3493,7 @@ fn cmd_picks(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if json_out {
         let d = json!({
             "alpha": id, "run": chosen.file_name().map(|f| f.to_string_lossy().to_string()),
+            "run_rel_path": chosen.strip_prefix(root).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default(),
             "side": side, "group": group_used, "date": target, "prev_date": prev_date,
             "n": cur.len(), "picks": cur.iter().enumerate().map(|(i,c)| json!({"rank": i+1, "ts_code": c})).collect::<Vec<_>>(),
             "added_vs_prev": added, "removed_vs_prev": removed,
@@ -3402,14 +3502,21 @@ fn cmd_picks(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", serde_json::to_string_pretty(&d)?);
         return Ok(());
     }
+    // 🔴 2026-10-08 审查 F3：人读视图**必须打印 run 名** —— 修复前只有 --json 里有 `run` 字段，
+    // 人读输出只印日期，而"另一个窗口的 run"的日期看起来同样正常（实测可差 6 个月）。
+    let chosen_rel = chosen
+        .strip_prefix(root)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| chosen.to_string_lossy().to_string());
     println!(
-        "{}｜side={}｜组 {}｜{}（前一期 {}）｜{} 只",
+        "{}｜side={}｜组 {}｜{}（前一期 {}）｜{} 只｜run={}",
         id,
         side,
         group_used,
         target,
         prev_date.clone().unwrap_or_else(|| "-".into()),
-        cur.len()
+        cur.len(),
+        chosen_rel
     );
     for (k, c) in cur.iter().enumerate() {
         println!("{:>3}. {}", k + 1, c);
