@@ -473,7 +473,17 @@ pub fn tokenize(s: &str) -> Vec<String> {
     toks
 }
 
-fn card_text(c: &Card) -> String {
+/// 卡的检索文本 = 标题/id（各 3 次，加权）+ 标签（各 2 次）+ 正文，**正文逐行剔除样板行**。
+///
+/// 修复前样板行只被排除出 `snippet`，却**照样参与 BM25 打分**（2026-10-08 review KB-2）：
+/// 实测查「不构成买卖理由」返回 8/8 命中而 snippet 里一个都没有，
+/// 141 条得分命中里 **122 条（87%）纯靠这一行**，真命中被挤出 `--limit` 与 `advise` 的 20 条窗口且无任何告警。
+///
+/// ⚠️ 必须在**段落拼接之前**逐行过滤 `body`，不能先拼完整文本再按行过滤 ——
+/// 后者会把 title/id/tags 与 body **首行拼成同一行**，于是首行样板永远排除不掉
+/// （本仓自测当场抓到：6 张卡的样板恰是首行 ⇒ 断言仍能命中）。
+/// `skip` 为空 = 不做排除（语料太小时 fail-open，不误删真内容）。
+fn card_text(c: &Card, skip: &HashSet<String>) -> String {
     let mut s = String::new();
     for _ in 0..3 {
         s.push_str(&c.title);
@@ -487,7 +497,16 @@ fn card_text(c: &Card) -> String {
             s.push(' ');
         }
     }
-    s.push_str(&c.body);
+    if skip.is_empty() {
+        s.push_str(&c.body);
+        return s;
+    }
+    for l in c.body.lines() {
+        if !skip.contains(l.trim()) {
+            s.push_str(l);
+            s.push('\n');
+        }
+    }
     s
 }
 
@@ -674,7 +693,13 @@ pub fn search(
         .filter(|c| level.map(|l| c.level == l).unwrap_or(true))
         .filter(|c| tag.map(|t| c.tags.iter().any(|x| x == t)).unwrap_or(true))
         .collect();
-    let docs: Vec<Vec<String>> = pool.iter().map(|c| tokenize(&card_text(c))).collect();
+    // 🔴 2026-10-08 review KB-2：样板行**不进检索面**（原先只排除出 snippet）。
+    // 放在 docs 之前算 —— 它不依赖 docs，只是"同一行在多数卡里逐字重复"。
+    let skip = template_lines(cards);
+    let docs: Vec<Vec<String>> = pool
+        .iter()
+        .map(|c| tokenize(&card_text(c, &skip)))
+        .collect();
     let n = docs.len() as f64;
     if n == 0.0 {
         return Vec::new();
@@ -690,7 +715,6 @@ pub fn search(
         }
     }
     let snips = snip_tokens(query);
-    let skip = template_lines(cards);
     let mut hits: Vec<Hit> = Vec::new();
     for (i, d) in docs.iter().enumerate() {
         let dl = d.len() as f64;
@@ -1757,7 +1781,43 @@ fn cmd_search(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// 旗标白名单 + 取值旗标必须有值（2026-10-08 review XD-02）。
+///
+/// 修复前 `kb stats` / `kb self-check` 没有任何 `starts_with("--")` 分支：未知参数静默忽略
+/// （`kb stats --bogus` rc=0），**`--vault` 拼错或缺值也静默回落默认 vault 照常出数**
+/// （`kb stats --vualt C:\nope` rc=0）⇒ "指错库也可能报绿"，与同批 alpha 子命令的 fail-fast 相反。
+/// 对照 `kb search/find/review/log` 与 alpha 全部子命令都是 rc=2。
+fn check_kb_flags(
+    sub: &str,
+    args: &[String],
+    known: &[&str],
+    valued: &[&str],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a.starts_with("--") {
+            if !known.contains(&a) {
+                return Err(format!("bad_args: kb {sub} 未知参数 '{a}'").into());
+            }
+            if valued.contains(&a) {
+                let has_val = args
+                    .get(i + 1)
+                    .map(|v| !v.starts_with("--"))
+                    .unwrap_or(false);
+                if !has_val {
+                    return Err(format!("bad_args: kb {sub} 的 '{a}' 缺值").into());
+                }
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
 fn cmd_stats(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    check_kb_flags("stats", args, &["--json", "--vault"], &["--vault"])?;
     let as_json = args.iter().any(|a| a == "--json");
     let root = PathBuf::from(resolve_vault(args));
     // 三个数必须都在（2026-10-06 lead 定案）：纳入检索 / 显式排除 / **解析失败**。
@@ -4093,6 +4153,8 @@ struct HonestyCheck {
 ///
 /// 💡 **缺数据一律 SKIP，绝不假 PASS** —— 库里没登记过取代关系，就不能说「取代链保证已验证」。
 fn cmd_self_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    // XD-02：未知参数 / `--vault` 缺值一律 rc=2（与同批其它子命令一致），不再静默回落默认库。
+    check_kb_flags("self-check", args, &["--json", "--vault"], &["--vault"])?;
     let as_json = args.iter().any(|x| x == "--json");
     let root = PathBuf::from(resolve_vault(args));
     let log_dir = root.join(ADVISE_LOG_SUBDIR);
@@ -4742,15 +4804,19 @@ struct FindArgs {
     include_frontmatter: bool,
     // --path-only：只认路径（标题/日期/机构）命中，不搜正文。
     path_only: bool,
+    // --json（2026-10-08 review KB-3）：此前**没有这个旗标**，而技能与 CLI 文档都把它写成
+    // 机器接口 ⇒ Agent 按文档调用被 bad_args 硬拒（rc=2），只能退回解析会被宽度截断的人读表。
+    json_out: bool,
 }
 
 fn find_usage() -> &'static str {
-    "usage: md_tools kb find PATTERN [--glob] [--fm] [--path-only] [--case] [--level L] [--tag T] [--context N] [--limit N] [--vault DIR]\n  \
+    "usage: md_tools kb find PATTERN [--glob] [--fm] [--path-only] [--case] [--level L] [--tag T] [--context N] [--limit N] [--vault DIR] [--json]\n  \
      PATTERN     字面包含匹配（缺省）；--glob 时 * 为通配\n  \
      --context N 命中行上下各显示 N 行（缺省 2；0 = 只显示命中行）\n  \
      --limit N   最多显示 N 处命中（缺省 20；0 = 不限）\n  \
      --case      大小写敏感（缺省不敏感）\n  \
      --fm        连 frontmatter（标题/来源/标签）也算命中（缺省只搜正文）\n  \
+     --json      envelope schema=1 输出（命中行号 + 绝对路径；rc=1 = 未命中）\n  \
      输出：相对路径 + 文件绝对行号 + 上下文行窗（> 命中，: 上下文）"
 }
 
@@ -4765,6 +4831,7 @@ fn parse_find_args(args: &[String]) -> Result<FindArgs, Box<dyn std::error::Erro
         case_sensitive: false,
         include_frontmatter: false,
         path_only: false,
+        json_out: false,
     };
     let mut i = 0usize;
     while i < args.len() {
@@ -4778,6 +4845,7 @@ fn parse_find_args(args: &[String]) -> Result<FindArgs, Box<dyn std::error::Erro
             "--case" => a.case_sensitive = true,
             "--fm" => a.include_frontmatter = true,
             "--path-only" => a.path_only = true,
+            "--json" => a.json_out = true,
             "--level" => {
                 i += 1;
                 a.level = Some(args.get(i).ok_or("bad_args: --level 缺值")?.clone());
@@ -5004,6 +5072,30 @@ fn cmd_find(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         .iter()
         .take(if a.limit == 0 { usize::MAX } else { a.limit })
         .collect();
+    // 🔴 2026-10-08 review KB-3：`--json` 分支（人读视图与机器视图**同源**：都用 shown/groups）
+    if a.json_out {
+        let g_json: Vec<Value> = shown
+            .iter()
+            .map(|g| {
+                json!({"rel": g.rel, "path": g.path.to_string_lossy().replace('\\', "/"),
+                       "path_hit": g.path_hit, "n_hits": g.hits.len(),
+                       "lines": g.hits}) // 文件**绝对行号**，可直接喂 read 的 offset
+            })
+            .collect();
+        let payload = json!({
+            "pattern": a.pattern, "vault": root.to_string_lossy().replace('\\', "/"),
+            "glob": a.glob, "case_sensitive": a.case_sensitive,
+            "include_frontmatter": a.include_frontmatter, "context": a.context,
+            "limit": a.limit, "total_hits": total, "n_files": groups.len(),
+            "n_shown": shown.len(), "files": g_json,
+        });
+        println!("{}", emit::ok("kb find", &payload));
+        // 与人读视图**同口径**：未命中 ⇒ rc=1（数据仍在 envelope 里，方便机器判"确实没有"）
+        if total == 0 {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     out(&format!(
         "kb find｜匹配「{}」｜命中 {} 处 / {} 个文件｜vault {}",
         a.pattern,
@@ -6576,5 +6668,44 @@ mod tests {
         let mut v2 = vec![mk("2026-10-06"), mk("2026-09-01")];
         filter_days(&mut v2, None);
         assert_eq!(v2.len(), 2, "不给 --days 不过滤");
+    }
+
+    // ── 2026-10-08 review KB-2/KB-3/XD-02：检索面去样板行 / find --json / 旗标白名单 ──
+    #[test]
+    fn template_lines_are_removed_from_the_retrieval_text() {
+        // 6 张卡共有一句样板（≥TEMPLATE_MIN_CARDS 且 DF 达阈值）⇒ 必须从检索文本里消失，
+        // 但**标题/正文其余部分仍在**（不能把整张卡删掉）。修复前样板行只出 snippet、照样参与 BM25。
+        let tpl = "> 研报属他人叙事：只有引用权，不构成买卖理由";
+        let mut cards: Vec<Card> = Vec::new();
+        for i in 0..6 {
+            let mut c = Card::default();
+            c.id = format!("RP-2026010{i}-aaaaaaaa");
+            c.title = format!("第{i}张卡");
+            c.body = format!("{tpl}\n本卡独有内容 编号{i}\n");
+            cards.push(c);
+        }
+        let skip = template_lines(&cards);
+        assert!(skip.contains(tpl), "样板行必须被识别：{skip:?}");
+        let txt = card_text(&cards[0], &skip);
+        assert!(!txt.contains(tpl), "检索文本里不该再有样板行：{txt}");
+        assert!(txt.contains("本卡独有内容"), "正文其余部分必须保留：{txt}");
+        // 少于 TEMPLATE_MIN_CARDS 张卡时不做排除（fail-open，别误删真内容）
+        assert!(template_lines(&cards[..2]).is_empty());
+    }
+
+    #[test]
+    fn kb_flags_reject_unknown_and_valueless() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        let known = ["--json", "--vault"];
+        let valued = ["--vault"];
+        assert!(check_kb_flags("stats", &s(&["--json"]), &known, &valued).is_ok());
+        assert!(check_kb_flags("stats", &s(&["--vault", "D:/kb"]), &known, &valued).is_ok());
+        // 未知参数：修复前 rc=0（静默忽略）
+        assert!(check_kb_flags("stats", &s(&["--bogus"]), &known, &valued).is_err());
+        // 拼错的 --vault：修复前静默回落默认库并照常出数
+        assert!(check_kb_flags("stats", &s(&["--vualt", "C:/nope"]), &known, &valued).is_err());
+        // 取值旗标缺值
+        assert!(check_kb_flags("stats", &s(&["--vault"]), &known, &valued).is_err());
+        assert!(check_kb_flags("stats", &s(&["--vault", "--json"]), &known, &valued).is_err());
     }
 }

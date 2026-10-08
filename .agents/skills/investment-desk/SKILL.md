@@ -70,7 +70,7 @@ $KB  = E:\投资知识库                                            # vault；-
 |:--|:--|:--|
 | stats | `md_tools kb stats [--vault DIR] [--json]` | `n_cards`=**纳入检索**（另 `n_cards_total`/`n_excluded`/`n_parse_failed`）、分级/`no_source`/`decide_signed`（**只数纳入**）+ 台账进度 `ledger{}`；只读、秒级 |
 | search | `md_tools kb search TEXT [--level decide|inform] [--tag T] [--limit N] [--vault DIR] [--json]` | **`--limit` 缺省 8**；TEXT 可多段（空格拼接）；无 `--json` 时人读表 |
-| find | `md_tools kb find PATTERN [--glob G] [--fm] [--path-only] [--case] [--level L] [--tag T] [--context N] [--limit N] [--vault DIR] [--json]` | **grep 优先通道**：逐行**字面**匹配；**空格分词 = AND**；缺省只搜正文（`--fm` 含 frontmatter、`--path-only` 只认路径即标题/日期/机构）；输出**绝对路径 + 绝对行号 + 行窗**（`--context` 缺省 2），可直接喂 `read` 的 offset |
+| find | `md_tools kb find PATTERN [--glob] [--fm] [--path-only] [--case] [--level L] [--tag T] [--context N] [--limit N] [--vault DIR] [--json]` | **grep 优先通道**：逐行**字面**匹配；**空格分词 = AND**；缺省只搜正文（`--fm` 含 frontmatter、`--path-only` 只认路径即标题/日期/机构）；输出**绝对路径 + 绝对行号 + 行窗**（`--context` 缺省 2），可直接喂 `read` 的 offset。⚠️ `--glob` 是**布尔开关**（不带值）；`--json` 给 `files[]{rel,path,path_hit,lines[]}`，未命中 **rc=1**（2026-10-08 审查 KB-3 补齐） |
 | decide | `md_tools kb decide --date D --code C [--seq N] (--did|--not) [--why T] [--force] [--vault DIR] [--json]` | **回填决定**。只对已存在的建议台账回填（否则 rc=1 拒，不造孤儿记录）；已存在决定**默认拒绝覆盖**（`--force` 才改）；未填原因写成「（未说明）」而不是留空 |
 | advise | `md_tools kb advise --code C --dir long|short|watch [--reason R] [--price P] [--stop S] [--hold-days N] [--asof YYYYMMDD] [--with-baserate] [--vault DIR] [--json]` | `--code`/`--dir` **必填**（其余可空）；骨架 `parsed/verdict/as_of/market/baserate/rules/evidence/informs/disconfirm/provenance`，**缺字段=bug** |
 | log | `md_tools kb log [--days N] [--json]` | 台账清单（只读文件、**不连库**）；task-1 交付 |
