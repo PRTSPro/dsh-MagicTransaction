@@ -79,6 +79,10 @@ pub struct PanelRequest {
     pub limit_codes: Option<usize>,
     pub sample_seed: u64,
     pub watermark_tolerance_days: i64,
+    /// 显式承认"用快照语义跑真时点池会前视"（默认拒绝，见 R-02）
+    pub allow_static_pit: bool,
+    /// 显式承认"请求窗口只被池区间部分覆盖"（默认拒绝，见 R-03）
+    pub allow_partial_coverage: bool,
 }
 
 impl Default for PanelRequest {
@@ -95,6 +99,8 @@ impl Default for PanelRequest {
             limit_codes: None,
             sample_seed: 0,
             watermark_tolerance_days: DEFAULT_WATERMARK_TOLERANCE_DAYS,
+            allow_static_pit: false,
+            allow_partial_coverage: false,
         }
     }
 }
@@ -108,6 +114,9 @@ pub struct Panels {
     pub n_codes: usize,
     pub dates: Vec<String>,
     pub codes: Vec<String>,
+    /// 每个日期是否进入**评估/导出**（`--limit-days` 采样；全历为全 true）。
+    /// ⚠️ 时间轴永远是完整的 —— 这张掩码只决定"谁参与统计/谁落盘"。
+    pub eval_keep: Vec<bool>,
     pub meta: Value,
 }
 
@@ -168,14 +177,26 @@ pub fn assemble(conn: &Connection, req: &PanelRequest) -> Result<Panels, String>
         .clone()
         .unwrap_or_else(|| DEFAULT_START.to_string());
 
-    let mut dates = parse_dates(conn, &start, &end)?;
+    let dates = parse_dates(conn, &start, &end)?;
     if dates.is_empty() {
         return Err(format!("rejected: 区间 {start}~{end} 内事实层无交易日"));
     }
-    if let Some(k) = req.limit_days {
-        let keep = sample_indices(dates.len(), k, req.sample_seed);
-        dates = keep.into_iter().map(|i| dates[i].clone()).collect();
-    }
+    // ⚠️ `--limit-days` **只采样"评估日"，绝不裁剪时间轴**（R-01，2026-10-08 实测修）：
+    // 旧实现先把日期采样、再在采样轴上建 Grid ⇒ `ts_mean(close,5)` 变成"5 个抽样日的均值"、
+    // H=5 的远期收益跨约 5 周，**且全程不报错**。实测（20 只 × 117 日，--limit-days 30）：
+    // 与全历相比共同有效 492 格里**相同率 0.0%**、最大绝对差 0.435。
+    // 现在：`dates` 始终是**完整交易日历**，采样只写进 `eval_keep`（谁进入统计/导出）。
+    let eval_keep: Vec<bool> = match req.limit_days {
+        Some(k) => {
+            let mut keep = vec![false; dates.len()];
+            for i in sample_indices(dates.len(), k, req.sample_seed) {
+                keep[i] = true;
+            }
+            keep
+        }
+        None => vec![true; dates.len()],
+    };
+    let n_eval_days = eval_keep.iter().filter(|k| **k).count();
 
     // ── 1. 池：水位守门 + 成员区间（或自定义清单）
     let pool_name: String;
@@ -201,6 +222,17 @@ pub fn assemble(conn: &Connection, req: &PanelRequest) -> Result<Panels, String>
             .map_err(|e| format!("rejected: 池 '{pool_name}' 不存在或读不到（{e}）"))?;
         pool_pit = Some(row.0);
         pool_watermark = row.1;
+
+        // R-02（2026-10-08 新增）：`static` 语义 = **忽略区间**、池内成员在所有日期都算在市。
+        // 对 `pit=true` 的真时点池，这等于把**未来成分算进历史在市** ⇒ 前视。
+        // 原先只在 meta 回显 `pool_pit`、无任何守卫 ⇒ 误用静默产出前视样本。默认拒绝。
+        if req.universe_mode == UniverseMode::Static && row.0 && !req.allow_static_pit {
+            return Err(format!(
+                "rejected: 池 '{pool_name}' 是 pit=true（真时点）—— `--universe-mode static` 会忽略成员区间，\
+                 把未来成分算进历史在市（前视）。请改用 `--universe-mode daily`，\
+                 或显式加 `--allow-static-pit` 承担该风险（仅适用静态池）"
+            ));
+        }
 
         // 水位守门：池的 updated_at 不得落后事实层末日超过容差（R6：水位字段是 updated_at）
         let wm_date = pool_watermark.split(' ').next().unwrap_or("").to_string();
@@ -340,6 +372,61 @@ pub fn assemble(conn: &Connection, req: &PanelRequest) -> Result<Panels, String>
             .entry(c.clone())
             .or_default()
             .push((f.clone(), t.clone()));
+    }
+
+    // ── 2b. 池覆盖守卫（R-03，2026-10-08 新增）
+    //
+    // 现状缺口：`pool.pool_members` 查询**不带日期过滤**，若请求窗口早于池覆盖起点
+    // （如 2016 起 + 2022 起建的 csi300_pit），早年所有日期都会被算成"池外" ⇒
+    // **静默少样本**（只有 `in_universe_ratio` 变小，没有任何告警）。
+    // 策略层有 `pool resolve --strict`（解析 0 行即 rejected）的同款判据，alpha 侧原先没有。
+    let mut cov_days = 0usize;
+    let mut cov_first = String::new();
+    let mut cov_last = String::new();
+    if req.codes.is_none() {
+        let mut cov = vec![false; dates.len()];
+        for ivs in intervals.values() {
+            for (f, t) in ivs {
+                let lo = match f {
+                    Some(f) => dates.partition_point(|d| d.as_str() < f.as_str()),
+                    None => 0,
+                };
+                let hi = match t {
+                    Some(t) => dates.partition_point(|d| d.as_str() <= t.as_str()),
+                    None => dates.len(),
+                };
+                for flag in cov.iter_mut().take(hi.min(dates.len())).skip(lo) {
+                    *flag = true;
+                }
+            }
+        }
+        cov_days = cov.iter().filter(|v| **v).count();
+        if let Some(i) = cov.iter().position(|v| *v) {
+            cov_first = dates[i].clone();
+        }
+        if let Some(i) = cov.iter().rposition(|v| *v) {
+            cov_last = dates[i].clone();
+        }
+        let ratio = cov_days as f64 / dates.len().max(1) as f64;
+        if cov_days == 0 {
+            return Err(format!(
+                "rejected: 池 '{pool_name}' 的区间**完全不覆盖**请求窗口 {start}~{end}（{} 个交易日）—— \
+                 先 `strategy pool refresh {pool_name}`，或改请求区间；不静默产出空样本",
+                dates.len()
+            ));
+        }
+        // 阈值收紧（2026-10-08 实测后定）：**任何缺口都必须显式放行**。
+        // 起初定 50%，实测 csi300_pit（覆盖自 2022-01）请求 2020 起时覆盖率 69.7% ⇒ 静默放行、
+        // 早年 30% 样本无声丢失 —— 正是这条守卫要防的事。现改为 ratio < 1.0 即拒，
+        // 用 `--allow-partial-coverage` 显式承担（并 WARN 出行）。
+        if ratio < 1.0 && !req.allow_partial_coverage {
+            return Err(format!(
+                "rejected: 池 '{pool_name}' 只覆盖请求窗口的 {:.1}%（{cov_days}/{} 天；覆盖 {cov_first} ~ {cov_last}）\
+                 —— 换区间、refresh 池，或显式加 --allow-partial-coverage 承担样本缺口",
+                ratio * 100.0,
+                dates.len()
+            ));
+        }
     }
 
     let mut universe = Grid::new(n_dates, n_codes);
@@ -527,6 +614,11 @@ pub fn assemble(conn: &Connection, req: &PanelRequest) -> Result<Panels, String>
         "in_universe_ratio": in_uni,
         "min_listed_days": req.min_listed_days,
         "codes_without_list_date": codes_without_list_date,
+        "universe_coverage_days": cov_days,
+        "universe_coverage_ratio": cov_days as f64 / dates.len().max(1) as f64,
+        "universe_covered_range": [cov_first, cov_last],
+        "eval_days": n_eval_days,
+        "limit_days_is_eval_only": true,
         "sampled": {"days": req.limit_days, "codes": req.limit_codes, "seed": req.sample_seed},
         "unmodeled": UNMODELED,
     });
@@ -537,6 +629,7 @@ pub fn assemble(conn: &Connection, req: &PanelRequest) -> Result<Panels, String>
         n_codes,
         dates,
         codes,
+        eval_keep,
         meta,
     })
 }
@@ -597,6 +690,10 @@ pub fn write_long(
     let mut n = 0i64;
     for ci in 0..panels.n_codes {
         for di in 0..panels.n_dates {
+            // `--limit-days` 只裁剪**导出/评估日**（R-01）；时间轴与窗口始终按完整日历算
+            if !panels.eval_keep.get(di).copied().unwrap_or(true) {
+                continue;
+            }
             line.clear();
             line.push_str(&panels.codes[ci]);
             line.push(',');

@@ -984,6 +984,10 @@ struct PanelArgs {
     sample_seed: u64,
     out: Option<String>,
     json: bool,
+    /// 显式承担前视风险：用 static（快照）语义跑 pit=true 池（R-02）
+    allow_static_pit: bool,
+    /// 显式承担早年样本缺失：请求窗口只被池区间部分覆盖（R-03）
+    allow_partial_coverage: bool,
 }
 
 fn parse_panel_args(args: &[String], cmd: &str) -> Result<PanelArgs, Box<dyn std::error::Error>> {
@@ -999,6 +1003,8 @@ fn parse_panel_args(args: &[String], cmd: &str) -> Result<PanelArgs, Box<dyn std
         sample_seed: 0,
         out: None,
         json: false,
+        allow_static_pit: false,
+        allow_partial_coverage: false,
     };
     let mut i = 0;
     while i < args.len() {
@@ -1082,6 +1088,15 @@ fn parse_panel_args(args: &[String], cmd: &str) -> Result<PanelArgs, Box<dyn std
                 a.json = true;
                 i += 1;
             }
+            // 两条显式"承担风险"开关（默认 fail-closed，见 alpha_panel 的 R-02/R-03）
+            "--allow-static-pit" => {
+                a.allow_static_pit = true;
+                i += 1;
+            }
+            "--allow-partial-coverage" => {
+                a.allow_partial_coverage = true;
+                i += 1;
+            }
             // v1 fail-closed：未实现的域/频率显式报错，不静默跳过（设计 R3Q3）
             "--market" => {
                 let v = take_val(args, i + 1, "--market")?;
@@ -1110,6 +1125,23 @@ fn parse_panel_args(args: &[String], cmd: &str) -> Result<PanelArgs, Box<dyn std
         return Err("bad_args: --pool 与 --codes 互斥".into());
     }
     Ok(a)
+}
+
+/// 池覆盖不足时的显式 WARN（R-03：用 `--allow-partial-coverage` 放行后仍必须让人看见）。
+fn warn_partial_coverage(panels: &alpha_panel::Panels) {
+    let ratio = panels.meta["universe_coverage_ratio"]
+        .as_f64()
+        .unwrap_or(1.0);
+    if ratio < 1.0 {
+        let rng = &panels.meta["universe_covered_range"];
+        out(&format!(
+            "WARN 池覆盖不足：universe 只覆盖 {:.1}% 的请求窗口（覆盖 {} ~ {}）—— \
+             早年样本缺失，结论不可外推（meta.universe_coverage_ratio）",
+            ratio * 100.0,
+            rng[0].as_str().unwrap_or("?"),
+            rng[1].as_str().unwrap_or("?")
+        ));
+    }
 }
 
 fn open_biz() -> Result<duckdb::Connection, Box<dyn std::error::Error>> {
@@ -1159,9 +1191,12 @@ fn cmd_panel(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         limit_codes: a.limit_codes,
         sample_seed: a.sample_seed,
         watermark_tolerance_days: alpha_panel::DEFAULT_WATERMARK_TOLERANCE_DAYS,
+        allow_static_pit: a.allow_static_pit,
+        allow_partial_coverage: a.allow_partial_coverage,
     };
     let t0 = std::time::Instant::now();
     let panels = alpha_panel::assemble(&conn, &req)?;
+    warn_partial_coverage(&panels);
     // 可交易性遮罩（S6 的 IC 层用；这里顺带报比例，顺便把这条判据接到 CLI 上）
     let tradable = alpha_panel::tradable_mask(&panels)?;
     let tradable_ratio = tradable.data.iter().filter(|v| !v.is_nan()).count() as f64
@@ -1237,10 +1272,13 @@ fn cmd_compute(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         limit_codes: a.limit_codes,
         sample_seed: a.sample_seed,
         watermark_tolerance_days: alpha_panel::DEFAULT_WATERMARK_TOLERANCE_DAYS,
+        allow_static_pit: a.allow_static_pit,
+        allow_partial_coverage: a.allow_partial_coverage,
     };
     let t0 = std::time::Instant::now();
     let panels = alpha_panel::assemble(&conn, &req)?;
     let t_assemble = t0.elapsed().as_millis();
+    warn_partial_coverage(&panels);
     let raw = eval_def(def, &panels.grids)?;
     // universe 遮罩（有效样本的必要条件之一，设计 §4.3）
     let uni = panels
@@ -1678,9 +1716,12 @@ fn bench_run(
         limit_codes: a.panel.limit_codes,
         sample_seed: a.panel.sample_seed,
         watermark_tolerance_days: alpha_panel::DEFAULT_WATERMARK_TOLERANCE_DAYS,
+        allow_static_pit: a.panel.allow_static_pit,
+        allow_partial_coverage: a.panel.allow_partial_coverage,
     };
     let t0 = std::time::Instant::now();
     let panels = alpha_panel::assemble(&conn, &req)?;
+    warn_partial_coverage(&panels);
     let tradable = alpha_panel::tradable_mask(&panels)?;
     let uni = panels
         .grids
@@ -1728,15 +1769,22 @@ fn bench_run(
         let mut per_h: Vec<(usize, alpha_bench::IcStats)> = Vec::new();
         for h in &a.horizons {
             let r = rets.get(h).unwrap();
-            let s = alpha_bench::ic_series(&f, r, a.min_names);
+            let s = alpha_bench::ic_series(&f, r, a.min_names, Some(&panels.eval_keep));
             per_h.push((*h, alpha_bench::stats(&s)));
         }
         let primary_ret = rets.get(&a.primary).unwrap();
-        let primary_ic = alpha_bench::ic_series(&f, primary_ret, a.min_names);
+        let primary_ic =
+            alpha_bench::ic_series(&f, primary_ret, a.min_names, Some(&panels.eval_keep));
 
         let (t_full, t_train, t_test, ic_count) = if a.strict {
-            let rand =
-                alpha_bench::random_ic_series(&f, primary_ret, a.min_names, a.random_seeds, a.seed);
+            let rand = alpha_bench::random_ic_series(
+                &f,
+                primary_ret,
+                a.min_names,
+                a.random_seeds,
+                a.seed,
+                Some(&panels.eval_keep),
+            );
             let diff = alpha_bench::paired_diff(&primary_ic, &rand);
             let (tf, n) = alpha_bench::paired_t(&diff);
             let (ttr, tte) = match split_idx {
@@ -1782,7 +1830,13 @@ fn bench_run(
             .to_string()
         };
 
-        let g = alpha_bench::group_equity(&f, primary_ret, a.groups, a.min_names);
+        let g = alpha_bench::group_equity(
+            &f,
+            primary_ret,
+            a.groups,
+            a.min_names,
+            Some(&panels.eval_keep),
+        );
         let nav = if g.nav.is_empty() {
             Vec::new()
         } else {

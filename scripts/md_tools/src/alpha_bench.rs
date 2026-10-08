@@ -146,13 +146,24 @@ pub fn forward_returns(adj_open: &Grid, tradable: &Grid, h: usize) -> Grid {
 
 /// 逐日 rank IC（Spearman）：两侧各自求秩后的 Pearson；有效名数 < `min_names` 的日期丢弃。
 /// 返回 (日期下标, IC) 序列（只含可用日期）。
-pub fn ic_series(factor: &Grid, ret: &Grid, min_names: usize) -> Vec<(usize, f64)> {
+///
+/// `keep` = **评估日掩码**（`--limit-days` 采样）：`None` = 全部日期。
+/// ⚠️ 掩码只决定"哪天进统计"，**不影响时间轴与窗口**（见 `alpha_panel::assemble` 的 R-01 说明）。
+pub fn ic_series(
+    factor: &Grid,
+    ret: &Grid,
+    min_names: usize,
+    keep: Option<&[bool]>,
+) -> Vec<(usize, f64)> {
     let nd = factor.n_dates;
     let nc = factor.n_codes;
     let mut out = Vec::new();
     let mut fx: Vec<f64> = vec![f64::NAN; nc];
     let mut ry: Vec<f64> = vec![f64::NAN; nc];
     for d in 0..nd {
+        if keep.map(|k| !k[d]).unwrap_or(false) {
+            continue;
+        }
         let mut n = 0usize;
         for c in 0..nc {
             let (a, b) = (factor.at(c, d), ret.at(c, d));
@@ -295,11 +306,12 @@ pub fn random_ic_series(
     min_names: usize,
     seeds: usize,
     base_seed: u64,
+    keep: Option<&[bool]>,
 ) -> Vec<(usize, f64)> {
     let mut acc: BTreeMap<usize, (f64, usize)> = BTreeMap::new();
     for s in 0..seeds {
         let sh = shuffle_within_rows(factor, base_seed.wrapping_add(s as u64));
-        for (d, v) in ic_series(&sh, ret, min_names) {
+        for (d, v) in ic_series(&sh, ret, min_names, keep) {
             let e = acc.entry(d).or_insert((0.0, 0));
             e.0 += v;
             e.1 += 1;
@@ -334,7 +346,13 @@ pub struct GroupResult {
 
 /// 等权分位组合：逐日按因子值排序分 `groups` 组（**并列同组**，等价 qcut(duplicates="drop") 的口径），
 /// 组收益 = 组内远期收益等权均值；净值 = 累乘。
-pub fn group_equity(factor: &Grid, ret: &Grid, groups: usize, min_names: usize) -> GroupResult {
+pub fn group_equity(
+    factor: &Grid,
+    ret: &Grid,
+    groups: usize,
+    min_names: usize,
+    keep: Option<&[bool]>,
+) -> GroupResult {
     let nd = factor.n_dates;
     let nc = factor.n_codes;
     let mut res = GroupResult::default();
@@ -344,6 +362,10 @@ pub fn group_equity(factor: &Grid, ret: &Grid, groups: usize, min_names: usize) 
     let mut nav = vec![1.0f64; groups];
     let mut group_ret_series: Vec<Vec<f64>> = vec![Vec::new(); groups];
     for d in 0..nd {
+        // 评估日掩码：只决定哪天算一期（净值只在被保留的日期上复利）
+        if keep.map(|k| !k[d]).unwrap_or(false) {
+            continue;
+        }
         let mut pairs: Vec<(f64, f64)> = Vec::new();
         for c in 0..nc {
             let (a, b) = (factor.at(c, d), ret.at(c, d));
@@ -582,14 +604,14 @@ mod tests {
         // 3 只、2 天：因子与收益同序 ⇒ IC = 1
         let f = grid(3, &[&[1.0, 2.0, 3.0], &[3.0, 1.0, 2.0]]);
         let r = grid(3, &[&[0.10, 0.20, 0.30], &[0.30, 0.10, 0.20]]);
-        let ic = ic_series(&f, &r, 3);
+        let ic = ic_series(&f, &r, 3, None);
         assert_eq!(ic.len(), 2);
         for (_, v) in ic {
             assert!((v - 1.0).abs() < 1e-12, "同序应 IC=1，实得 {v}");
         }
         // 逆序 ⇒ IC = -1
         let r2 = grid(3, &[&[0.30, 0.20, 0.10], &[0.10, 0.30, 0.20]]);
-        for (_, v) in ic_series(&f, &r2, 3) {
+        for (_, v) in ic_series(&f, &r2, 3, None) {
             assert!((v + 1.0).abs() < 1e-12, "逆序应 IC=-1，实得 {v}");
         }
     }
@@ -599,10 +621,37 @@ mod tests {
         let f = grid(3, &[&[1.0, 2.0, f64::NAN]]);
         let r = grid(3, &[&[0.1, 0.2, 0.3]]);
         assert!(
-            ic_series(&f, &r, 3).is_empty(),
+            ic_series(&f, &r, 3, None).is_empty(),
             "有效名数 2 < min 3 ⇒ 丢弃该日"
         );
-        assert_eq!(ic_series(&f, &r, 2).len(), 1);
+        assert_eq!(ic_series(&f, &r, 2, None).len(), 1);
+    }
+
+    /// R-01 配套回归：**评估日掩码**只筛日期，不改窗口（窗口口径由 `assemble` 保证）。
+    /// 这里钉死"掩码确实在筛日期"这条契约 —— 否则 `--limit-days` 又会退化成裁剪时间轴。
+    #[test]
+    fn eval_keep_mask_filters_dates_without_touching_values() {
+        let f = grid(3, &[&[1.0, 2.0, 3.0], &[3.0, 1.0, 2.0], &[2.0, 3.0, 1.0]]);
+        let r = grid(3, &[&[0.1, 0.2, 0.3], &[0.3, 0.1, 0.2], &[0.2, 0.3, 0.1]]);
+        let all = ic_series(&f, &r, 3, None);
+        assert_eq!(all.len(), 3, "无掩码 ⇒ 三天都算");
+        // 只保留第 1 天（0 基的 1）
+        let keep = [false, true, false];
+        let sub = ic_series(&f, &r, 3, Some(&keep));
+        assert_eq!(sub.len(), 1);
+        assert_eq!(
+            sub[0].0, 1,
+            "保留下来的日期下标必须是原时间轴下标（不是重排后的）"
+        );
+        assert!(
+            (sub[0].1 - all[1].1).abs() < 1e-15,
+            "同一天的 IC 值必须逐位一致（掩码不参与计算）"
+        );
+        // 分层组合同样只在保留日上复利 ⇒ 一周期的净值 = 1+该日组收益
+        let g_all = group_equity(&f, &r, 3, 3, None);
+        let g_one = group_equity(&f, &r, 3, 3, Some(&keep));
+        assert_eq!(g_all.dates.len(), 3);
+        assert_eq!(g_one.dates, vec![1], "分层净值只应在保留日上成交一期");
     }
 
     #[test]
@@ -707,7 +756,7 @@ mod tests {
             4,
             &[&[-0.04, -0.02, 0.02, 0.04], &[-0.04, -0.02, 0.02, 0.04]],
         );
-        let g = group_equity(&f, &r, 4, 4);
+        let g = group_equity(&f, &r, 4, 4, None);
         assert_eq!(g.dates.len(), 2);
         assert!(g.spread > 0.0, "最高组净值应高于最低组");
         assert!(
