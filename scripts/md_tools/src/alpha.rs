@@ -2999,7 +2999,7 @@ fn cmd_bench(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         serde_json::to_string_pretty(&data)?,
     )?;
     if as_json {
-        println!("{}", emit::ok("alpha", &data));
+        println!("{}", emit::ok("alpha bench", &data));
     }
     Ok(())
 }
@@ -3072,7 +3072,7 @@ fn cmd_compare(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "ranking": ranking, "n_compared": ranked.len(),
             "out_dir": data["out_dir"], "panel": data["panel"],
         });
-        println!("{}", emit::ok("alpha", &d));
+        println!("{}", emit::ok("alpha compare", &d));
     }
     Ok(())
 }
@@ -3284,12 +3284,18 @@ fn cmd_runs(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                                "domain_fingerprint": ledger.get(&leaf(rel)).and_then(|v| v.get("domain_fingerprint")).cloned()})
                     })
                     .collect();
+                // 🔴 2026-10-08 审查 L11-01：`--json` 必须走 **envelope**（CLI 规范 §1），
+                // 此前这里是裸 JSON ⇒ 调用方按 schema=1 解析会失败（`ok/command/data` 全缺）。
+                // ⚠️ 这一行**必须留在 stdout**（人读视图才去 stderr）。
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&json!({"n": runs.len(), "runs": d}))?
+                    emit::ok(
+                        "alpha runs list",
+                        &json!({"n": runs.len(), "dir": dir, "ledger_files": ledger_files, "runs": d})
+                    )
                 );
             } else {
-                println!(
+                eprintln!(
                     "因子 bench run 台账（{dir}）：{} 个（其中 {} 个有台账记录；台账文件 {} 份）",
                     runs.len(),
                     runs.iter()
@@ -3297,12 +3303,12 @@ fn cmd_runs(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                         .count(),
                     ledger_files
                 );
-                println!(
+                eprintln!(
                     "{:<64} {:>18} {:>10} {:>8}",
                     "run（相对 dir）", "created_unix", "MB", "因子数"
                 );
                 for (rel, ts, sz, _) in runs.iter().rev().take(30) {
-                    println!(
+                    eprintln!(
                         "{:<64} {:>18} {:>10.2} {:>8}  {}",
                         rel,
                         ts,
@@ -3316,10 +3322,10 @@ fn cmd_runs(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     );
                 }
                 if runs.len() > 30 {
-                    println!("…（仅显示最新 30 个）");
+                    eprintln!("…（仅显示最新 30 个）");
                 }
                 if runs.is_empty() {
-                    println!("（无；跑一次 alpha bench 即会产生）");
+                    eprintln!("（无；跑一次 alpha bench 即会产生）");
                 }
             }
             Ok(())
@@ -3334,7 +3340,32 @@ fn cmd_runs(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             let ts: Vec<i64> = runs.iter().map(|(_, t, _, _)| *t).collect();
             let del = alpha_bench::select_prune(&ts, keep);
             let freed: u64 = del.iter().map(|i| runs[*i].2).sum();
-            println!(
+            // 🔴 2026-10-08 审查 L11-01：`prune --json` 此前**被静默吞掉**（旗标解析了却没人用）
+            // ⇒ 调用方拿不到机器可读的"删了什么/省了多少"，只能解析人读表。
+            if json_out {
+                let victims: Vec<Value> = del
+                    .iter()
+                    .map(|i| {
+                        json!({"rel_path": runs[*i].0, "bytes": runs[*i].2,
+                               "created_unix": runs[*i].1})
+                    })
+                    .collect();
+                // ⚠️ 先真删再报"已删"（失败即 Err ⇒ 不会出现"报了 ok 其实没删"）
+                if yes {
+                    for i in &del {
+                        let p = root.join(&runs[*i].0);
+                        std::fs::remove_dir_all(&p)?;
+                    }
+                }
+                let payload = json!({
+                    "keep": keep, "n_runs": runs.len(), "n_deleted": del.len(),
+                    "freed_bytes": freed, "executed": yes, "dry_run": !yes,
+                    "deleted": victims,
+                });
+                println!("{}", emit::ok("alpha runs prune", &payload));
+                return Ok(());
+            }
+            eprintln!(
                 "保留最新 {keep} 个 ⇒ 待删 {} 个 / {:.2} MB{}",
                 del.len(),
                 freed as f64 / 1e6,
@@ -3345,14 +3376,14 @@ fn cmd_runs(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 }
             );
             for i in &del {
-                println!("  - {}", runs[*i].0);
+                eprintln!("  - {}", runs[*i].0);
             }
             if yes {
                 for i in &del {
                     let p = root.join(&runs[*i].0);
                     std::fs::remove_dir_all(&p)?;
                 }
-                println!("已删除 {} 个 run 目录", del.len());
+                eprintln!("已删除 {} 个 run 目录", del.len());
             }
             Ok(())
         }
@@ -3532,7 +3563,8 @@ fn cmd_picks(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "added_vs_prev": added, "removed_vs_prev": removed,
             "note": "rank=1 最极端；--hold-n 未设时整组都是候选；这是**研究口径**清单，成本/涨跌停未建模",
         });
-        println!("{}", serde_json::to_string_pretty(&d)?);
+        // L11-01：envelope（CLI 规范 §1：--json 恒走 stdout，schema=1）
+        println!("{}", emit::ok("alpha picks", &d));
         return Ok(());
     }
     // 🔴 2026-10-08 审查 F3：人读视图**必须打印 run 名** —— 修复前只有 --json 里有 `run` 字段，
@@ -3541,7 +3573,7 @@ fn cmd_picks(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         .strip_prefix(root)
         .map(|p| p.to_string_lossy().replace('\\', "/"))
         .unwrap_or_else(|_| chosen.to_string_lossy().to_string());
-    println!(
+    eprintln!(
         "{}｜side={}｜组 {}｜{}（前一期 {}）｜{} 只｜run={}",
         id,
         side,
@@ -3552,20 +3584,20 @@ fn cmd_picks(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         chosen_rel
     );
     for (k, c) in cur.iter().enumerate() {
-        println!("{:>3}. {}", k + 1, c);
+        eprintln!("{:>3}. {}", k + 1, c);
     }
     if want_diff {
-        println!(
+        eprintln!(
             "\n调仓（vs {}）：新增 {} 只 / 移出 {} 只",
             prev_date.clone().unwrap_or_else(|| "-".into()),
             added.len(),
             removed.len()
         );
         if !added.is_empty() {
-            println!("  + {}", added.join(" "));
+            eprintln!("  + {}", added.join(" "));
         }
         if !removed.is_empty() {
-            println!("  - {}", removed.join(" "));
+            eprintln!("  - {}", removed.join(" "));
         }
     }
     Ok(())
@@ -3686,7 +3718,7 @@ fn cmd_list(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "alphas": arr,
             "load_errors": reg.load_errors,
         });
-        println!("{}", emit::ok("alpha", &data));
+        println!("{}", emit::ok("alpha list", &data));
     }
 
     out(&format!(
@@ -3788,7 +3820,7 @@ fn cmd_show(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "line": def.line,
             "gate": {"errors": outcome.errors, "warns": outcome.warns},
         });
-        println!("{}", emit::ok("alpha", &data));
+        println!("{}", emit::ok("alpha show", &data));
     }
 
     out(&format!("{}  [{}]  {}", def.id, def.zoo, def.file));
@@ -3987,7 +4019,7 @@ fn cmd_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "warn": warn_rows,
             "load_errors": reg.load_errors,
         });
-        println!("{}", emit::ok("alpha", &data));
+        println!("{}", emit::ok("alpha check", &data));
     }
     if n_invalid > 0 {
         // 与 backup verify 同型：先吐完整 envelope，再用退出码表达失败
