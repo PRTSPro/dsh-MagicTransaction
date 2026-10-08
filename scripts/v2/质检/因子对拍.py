@@ -181,13 +181,17 @@ def check_ic(window: dict) -> tuple[bool, dict]:
             rows.append((dt, float(np.corrcoef(s["f"].rank(pct=True),
                                                s["py_ret"].rank(pct=True))[0, 1])))
     ic = pd.DataFrame(rows, columns=["dt", "py"]).set_index("dt")
+    # ⚠️ bench 产物目录**按模式分开**，并按 run_id（尾部是 UTC 时间戳）取最新：
+    # 曾经共用一个目录 + `iterdir()[-1]` ⇒ `--full` 比到了上一次 `--fast` 的产物
+    # （实测 107 天 vs 1140 天，看着像实现不一致，其实是拿到了旧 run）。
+    bench_dir = TMP / "bench" / ("full" if window["ic_start"] < "2023-01-01" else "fast")
     rbench = md_tools("alpha", "bench", "--alphas", IC_ALPHA, *common,
                       "--horizons", str(H), "--horizon", str(H), "--top", "1",
-                      "--out-dir", str(TMP / "bench"))
+                      "--out-dir", str(bench_dir))
     stats = {}
     if rbench.returncode == 0:
         import pandas as _pd
-        run_id = [d for d in (TMP / "bench").iterdir() if d.is_dir()][-1]
+        run_id = max((d for d in bench_dir.iterdir() if d.is_dir()), key=lambda d: d.name)
         rr = _pd.read_csv(run_id / "rows.csv")
         row = rr[rr["id"] == IC_ALPHA].iloc[0]
         stats = {"rust_n": int(row["ic_count"]), "rust_ic_mean": float(row["ic_mean"]),
