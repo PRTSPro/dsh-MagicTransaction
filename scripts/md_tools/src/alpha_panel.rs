@@ -816,7 +816,7 @@ mod tests {
     #[test]
     fn tradable_mask_rejects_limit_board_and_zero_volume() {
         let (nd, nc) = (1usize, 4usize);
-        let mut g = |vals: [f64; 4]| {
+        let g = |vals: [f64; 4]| {
             let mut gr = Grid::new(nd, nc);
             for (i, v) in vals.iter().enumerate() {
                 gr.data[i] = *v;

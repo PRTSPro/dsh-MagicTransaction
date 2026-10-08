@@ -74,6 +74,11 @@ env = os.environ.copy()
 env["PATH"] = TOOLBIN + ";" + env.get("PATH", "")
 env.setdefault("RUSTC", TOOLBIN + "/rustc.exe")
 env["CARGO_TARGET_DIR"] = TARGET_DIR
+# 2026-10-08（批5）：test/clippy 一律「warning 即错」。
+# 起因：一个测试函数漏写 #[test] ⇒ 编译器只给 "function is never used" 警告，
+# 测试**静默不跑**而套件全绿（假绿）；加这条后同类问题直接红。
+if cmd in ("test", "clippy"):
+    env.setdefault("RUSTFLAGS", "-D warnings")
 
 full = list(args)
 if "--" in full:

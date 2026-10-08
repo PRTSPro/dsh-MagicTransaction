@@ -678,6 +678,21 @@ pub fn categorise_strict_folds(
     StrictCategory::Noise
 }
 
+/// 数据域指纹（R-13）：**同一因子在不同池/样本/窗口上跑出的结论可能相反**，
+/// 只带"定义 + OPSET"的指纹无法追责（"报告说 alive、今天复现不出"查不出是数据域变了）。
+pub fn domain_fingerprint(domain: &str) -> String {
+    sha256_hex(domain.as_bytes())
+}
+
+/// run 指纹 = 定义指纹 ⊕ 数据域指纹（两个域任一变化都必须换指纹）。
+pub fn run_fingerprint(def_fp: &str, domain_fp: &str) -> String {
+    let mut s = String::with_capacity(def_fp.len() + domain_fp.len() + 1);
+    s.push_str(def_fp);
+    s.push('\u{1f}');
+    s.push_str(domain_fp);
+    sha256_hex(s.as_bytes())
+}
+
 // ════════════════════════════════════════════════════════════════ 多重检验（R-10）
 
 /// Lanczos 近似的 ln Γ(x)（g=7, n=9 系数）。自实现以遵守"md_tools 不引依赖"的仓规。
@@ -1043,6 +1058,29 @@ mod tests {
             categorise_strict_folds(5, 9.0, &good, 2.0, 30),
             StrictCategory::Noise
         );
+    }
+
+    /// R-13 回归：数据域进指纹 —— 定义指纹相同但数据域不同 ⇒ run 指纹必须不同。
+    #[test]
+    fn run_fingerprint_covers_data_domain() {
+        let opset = crate::alpha_ops::OPSET_VERSION;
+        let def = fingerprint("qlib158_ma5", "ts_mean(close, 5)", opset);
+        assert_eq!(def.len(), 64);
+        let d1 = domain_fingerprint("pool=csi300;start=20220101;end=20260930");
+        let d2 = domain_fingerprint("pool=all_listed;start=20220101;end=20260930");
+        assert_eq!(
+            d1,
+            domain_fingerprint("pool=csi300;start=20220101;end=20260930")
+        );
+        assert_ne!(d1, d2, "数据域不同 ⇒ 域指纹必须不同");
+        let r1 = run_fingerprint(&def, &d1);
+        assert_ne!(r1, run_fingerprint(&def, &d2), "换池必须换 run 指纹");
+        assert_ne!(
+            r1,
+            run_fingerprint(&fingerprint("qlib158_ma5", "ts_mean(close, 6)", opset), &d1),
+            "换定义必须换 run 指纹"
+        );
+        assert_eq!(r1, run_fingerprint(&def, &d1), "同输入必须同输出");
     }
 
     /// R-10 回归：t 双尾 p 值的**独立锚点**（闭式解与公开 t 表，不是拿本实现自证）。

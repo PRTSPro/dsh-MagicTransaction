@@ -1,6 +1,5 @@
 //! tui CLI 壳互验（降级结构断言）；dispatch 14 命令逐条重放见 src/tui.rs 单测
 //! 重放（同一会话状态链），比对 {cmd, ok, msg, extra} —— 时间戳/CR 归一后逐字节。
-use serde_json::Value;
 use std::path::PathBuf;
 use std::process::Command;
 

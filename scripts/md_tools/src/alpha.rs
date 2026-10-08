@@ -1930,6 +1930,68 @@ fn bench_run(
     let run_dir = std::path::Path::new(&a.out_dir).join(&run_id);
     std::fs::create_dir_all(&run_dir)?;
 
+    // ── R-13 数据域指纹：把"决定面板内容的一切"规范化为 k=v 串（顺序固定），
+    // 否则同一因子换池/换样本会得到相同指纹 ⇒ 报告无法追责"为什么今天复现不出"。
+    let domain = {
+        let m = &panels.meta;
+        let opt_usize = |v: Option<usize>| v.map(|x| x.to_string()).unwrap_or_else(|| "-".into());
+        let pool_name = a.panel.pool.clone().unwrap_or_else(|| {
+            if a.panel.codes.is_some() {
+                "<codes>".to_string()
+            } else {
+                "<default>".to_string()
+            }
+        });
+        [
+            format!("pool={pool_name}"),
+            format!(
+                "n_manual_codes={}",
+                a.panel.codes.as_ref().map(|c| c.len()).unwrap_or(0)
+            ),
+            format!("universe_mode={:?}", a.panel.universe_mode).to_lowercase(),
+            format!(
+                "start={}",
+                a.panel.start.clone().unwrap_or_else(|| panels
+                    .dates
+                    .first()
+                    .cloned()
+                    .unwrap_or_default())
+            ),
+            format!(
+                "end={}",
+                a.panel.end.clone().unwrap_or_else(|| panels
+                    .dates
+                    .last()
+                    .cloned()
+                    .unwrap_or_default())
+            ),
+            format!("min_listed_days={}", a.panel.min_listed_days),
+            format!("limit_days={}", opt_usize(a.panel.limit_days)),
+            format!("limit_codes={}", opt_usize(a.panel.limit_codes)),
+            format!("sample_seed={}", a.panel.sample_seed),
+            format!("pool_pit={}", m["pool_pit"]),
+            format!("panel_days={}", panels.n_dates),
+            format!("panel_codes={}", panels.n_codes),
+            format!("eval_days={}", m["eval_days"]),
+            format!(
+                "horizons={}",
+                a.horizons
+                    .iter()
+                    .map(|h| h.to_string())
+                    .collect::<Vec<_>>()
+                    .join("|")
+            ),
+            format!("primary_h={}", a.primary),
+            format!("min_names={}", a.min_names),
+            format!("groups={}", a.groups),
+            format!("strict={}", a.strict),
+            format!("oos_folds={}", a.oos_folds),
+            format!("shuffle_seed={}", a.seed),
+        ]
+        .join(";")
+    };
+    let domain_fp = alpha_bench::domain_fingerprint(&domain);
+
     // ── R-10 多重检验（BH-FDR）：对**本次 run 的全部受检因子**做 FDR 校正。
     // ⚠️ 只报不改分类：分类列仍是"多重检验前"的口径（改分类语义需设计决策），
     //    但 p/q 与拒绝集**机器可读**，读者能自己看到"去掉一次性运气后还剩几个"。
@@ -1958,7 +2020,7 @@ fn bench_run(
         rows_csv.push_str(&format!(",ic_mean_h{h},t_h{h},n_h{h}"));
     }
     // ⚠️ 列序必须与下面的行写入**逐列一致**：id..folds → 各期限 → p/q/reject → fingerprint
-    rows_csv.push_str(",p_value,q_bh,reject_bh,fingerprint\n");
+    rows_csv.push_str(",p_value,q_bh,reject_bh,domain_fingerprint,run_fingerprint,fingerprint\n");
     for (ri, r) in rows.iter().enumerate() {
         let s = r
             .per_h
@@ -2038,7 +2100,11 @@ fn bench_run(
             }
             _ => rows_csv.push_str(",,"),
         }
-        rows_csv.push_str(&format!(",{}\n", r.fingerprint));
+        rows_csv.push_str(&format!(
+            ",{domain_fp},{},{}\n",
+            alpha_bench::run_fingerprint(&r.fingerprint, &domain_fp),
+            r.fingerprint
+        ));
     }
     std::fs::write(run_dir.join("rows.csv"), rows_csv)?;
     std::fs::write(
@@ -2047,6 +2113,13 @@ fn bench_run(
     )?;
     let prov = json!({
         "opset_version": alpha_ops::OPSET_VERSION,
+        "data_domain": domain,
+        "domain_fingerprint": domain_fp,
+        "fingerprint_formula": {
+            "definition": "sha256(id ‖ 0x1f ‖ formula_text ‖ 0x1f ‖ OPSET_VERSION)",
+            "domain": "sha256(data_domain)",
+            "run": "sha256(definition ‖ 0x1f ‖ domain)"
+        },
         "filters": {"zoo": a.zoo, "alphas": a.alphas},
         "horizons": a.horizons, "primary_horizon": a.primary,
         "groups": a.groups, "min_names": a.min_names, "strict": a.strict,
