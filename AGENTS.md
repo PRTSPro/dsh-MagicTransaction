@@ -522,7 +522,9 @@ review #56 的数，原写"16 个脚本"曾把 `lakedb.py` 里的**定义**也�
   `compare`（多因子同判据对比，排序键 = 主期限）/ **`runs list|prune`**（**run 台账与保留，2026-10-08 批5 R-14**：
   `报告\因子\_台账.jsonl` 记每个 run 的 `run_id/created/n_factors/domain_fingerprint/out_dir`；
   `list` 以**磁盘目录为准**并合并台账（无台账的旧 run 显式标「无台账」），
-  `prune --keep N` 缺省 **dry-run**、加 `--yes` 才删，`keep=0` **一个都不删**（防「忘传参=清空」）；
+  `prune --keep N` 缺省 **dry-run**、加 `--yes` 才删；**`keep=0` 显式拒绝（rc=2，不静默清空）**
+  —— 2026-10-08 审查 B5C-2：本节原写"`keep=0` 一个都不删"，与 CLI 实际的 rc=2 拒跑不符
+  （`picks`/`runs` 同一功能两个入口的文案与实现必须同口径）；
   ⚠️ 台账是索引不是真相 —— 删目录/换机器后台账仍在，`list` 也不会因台账坏行失效）/
   **`picks --alpha ID [--side top|bottom] [--n N] [--diff]`**（**照单执行，2026-10-08 P0-3**：
   读 run 的 `holdings/<id>.csv` 给最新一期清单，`--diff` 给与前一期的**同口径**新增/移出 ——
