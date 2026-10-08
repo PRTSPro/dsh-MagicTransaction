@@ -501,6 +501,32 @@ pub fn assemble(conn: &Connection, req: &PanelRequest) -> Result<Panels, String>
         }
     }
 
+    // 🔴 2026-10-08 审查 L1-03：`--codes` 路径此前**不填覆盖率** ⇒ meta 恒
+    // `universe_coverage_days=0 / ratio=0.0 / range=["",""]`，消费侧（`warn_partial_coverage`）
+    // 每次 `--codes` 运行都打假 WARN「池覆盖不足…早年样本缺失」，而实际 `in_universe_ratio` 正常。
+    // 现按**来源分派**并显式标注 `universe_coverage_basis`：
+    //   `pool_intervals` = 池区间 ∩ 请求窗口（真正会缺的那条，上面已算）
+    //   `codes_input`    = 用户显式给清单 ⇒ 不存在"池覆盖缺口"；覆盖率取**实际可用宇宙日**
+    //                      （≥1 只 `in_universe` 的日期占比 —— 清单里代码上市晚/退市时会如实反映）
+    let mut cov_basis = "pool_intervals";
+    if req.codes.is_some() {
+        cov_basis = "codes_input";
+        let day_has_code: Vec<bool> = (0..n_dates)
+            .map(|di| (0..n_codes).any(|ci| !universe.at(ci, di).is_nan()))
+            .collect();
+        cov_days = day_has_code.iter().filter(|v| **v).count();
+        cov_first = day_has_code
+            .iter()
+            .position(|v| *v)
+            .map(|i| dates[i].clone())
+            .unwrap_or_default();
+        cov_last = day_has_code
+            .iter()
+            .rposition(|v| *v)
+            .map(|i| dates[i].clone())
+            .unwrap_or_default();
+    }
+
     // ── 3. 行情：一次性流式读入（只取采样后的标的）
     let need = |name: &str| req.needed.iter().any(|n| n == name) || name == "close";
     let need_amount = need("amount") || need("vwap") || need("raw_vwap");
@@ -684,6 +710,7 @@ pub fn assemble(conn: &Connection, req: &PanelRequest) -> Result<Panels, String>
         "universe_coverage_days": cov_days,
         "universe_coverage_ratio": cov_days as f64 / dates.len().max(1) as f64,
         "universe_covered_range": [cov_first, cov_last],
+        "universe_coverage_basis": cov_basis,
         "eval_days": n_eval_days,
         "limit_days_is_eval_only": true,
         "mem_estimate_gb": est_gb,

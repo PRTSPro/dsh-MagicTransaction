@@ -191,6 +191,28 @@ def check_panel(window: dict) -> tuple[bool, dict]:
                 "max_rel": worst, "in_universe_diff": uni_diff, "per_col": detail}
 
 
+def check_codes_path(window: dict) -> tuple[bool, dict]:
+    """②b `--codes` 路径不得出现**假 WARN**（2026-10-08 审查 L1-03）。
+
+    修复前 `alpha_panel` 只在 `--pool` 分支算池覆盖率，`--codes` 分支不填 ⇒
+    `universe_coverage_ratio` 恒 0.0 ⇒ 每次 `--codes` 运行都打
+    「WARN 池覆盖不足…早年样本缺失」，而实际 `in_universe_ratio` 正常（假警报）。
+    判据：rc=0 且输出里**不得**出现该 WARN（清单里都是长期上市的票，覆盖率应为满）。
+    """
+    TMP.mkdir(parents=True, exist_ok=True)
+    codes_f = TMP / "codes_probe.txt"
+    codes_f.write_text("600000.SH\n000001.SZ\n600519.SH\n000002.SZ\n601318.SH\n",
+                       encoding="utf-8")
+    r = md_tools("alpha", "panel", "--codes", str(codes_f),
+                 "--start", window["start"], "--end", window["end"],
+                 "--out", str(TMP / "panel_codes.csv"))
+    blob = (r.stdout or "") + (r.stderr or "")
+    false_warn = "池覆盖不足" in blob
+    ok = r.returncode == 0 and not false_warn
+    return ok, {"rc": r.returncode, "false_pool_warn": false_warn,
+                "tail": blob.strip().splitlines()[-1][:160] if blob.strip() else ""}
+
+
 def check_ic(window: dict) -> tuple[bool, dict]:
     """③ IC 口径 vs pandas：因子值 + 逐日 rank IC + 统计量。"""
     import duckdb
@@ -379,6 +401,10 @@ def main() -> int:
         ok3, d3 = check_ic(w)
         print(f"  ③ IC 口径     {'PASS' if ok3 else 'FAIL'}：{json.dumps(d3, ensure_ascii=False)[:220]}")
         res["ic"] = {"ok": ok3, **d3}
+
+        ok4, d4 = check_codes_path(w)
+        print(f"  ④ --codes 路径 {'PASS' if ok4 else 'FAIL'}：{json.dumps(d4, ensure_ascii=False)[:220]}")
+        res["codes_path"] = {"ok": ok4, **d4}
     except Exception as e:  # noqa: BLE001
         res["ok"] = False
         res["error"] = f"{type(e).__name__}: {e}"
@@ -387,12 +413,12 @@ def main() -> int:
         print(f"FAIL：对拍执行异常 {res['error']}（已落 ok=false 台账 {p}）")
         return 1
 
-    all_ok = ok1 and ok2 and ok3
+    all_ok = ok1 and ok2 and ok3 and ok4
     res["finished_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
     res["ok"] = all_ok
     ledger_path = ledger_write(res["mode"], res)
-    print(f"判读 {'PASS' if all_ok else 'FAIL'}：因子域 3/3 判据"
-          f"（{'全过' if all_ok else '见上'}）；静态门/面板装配/IC 口径")
+    print(f"判读 {'PASS' if all_ok else 'FAIL'}：因子域 4/4 判据"
+          f"（{'全过' if all_ok else '见上'}）；静态门/面板装配/IC 口径/--codes 路径")
     print(f"  台账：{ledger_path}")
     if a.json:
         print(json.dumps({"ok": all_ok, **res}, ensure_ascii=False, indent=2))

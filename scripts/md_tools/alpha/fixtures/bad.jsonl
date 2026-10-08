@@ -14,3 +14,4 @@
 # ⇒ 必须 FAIL（这条判据就是为"防止再写出 vwap-close 这类同层混用"而加的）。
 {"id":"bad_vwap_raw_mix","zoo":"bad","formula_text":"vwap - raw_close","columns_required":["vwap","raw_close"],"universe":["ashare"],"frequency":["day"],"decay_horizon":1,"min_warmup_bars":0}
 {"id":"bad_json_here","zoo":"bad","formula_text":"close","columns_required":["close"],"universe":["ashare"],"frequency":["day"],"decay_horizon":1,"min_warmup_bars":0,}
+{"id":"bad_chain_cmp","zoo":"bad","formula_text":"close < open < high","columns_required":["close","open","high"],"universe":["ashare"],"frequency":["day"],"decay_horizon":1,"min_warmup_bars":0}

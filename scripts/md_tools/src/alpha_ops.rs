@@ -846,6 +846,13 @@ pub const SMOKE_CODES: usize = 20;
 ///
 /// ⚠️ 它与 S4 的金标面板**不是同一个**：金标要用参考仓的 `RandomState(42)` 30×5 生成器做逐值对拍；
 /// 这里只要求"够长能过暖机 + 形状正确 + 数值有限"。
+///
+/// 🔴 2026-10-08 审查 L1-01：**必须给全 `PANEL_COLS` 的每一列**（修复前只有 7 列，
+/// 而静态门白名单允许 `raw_*`/`adj_factor`/`in_universe`）⇒ 合法因子在 `--smoke` 下被判
+/// `invalid`（"缺列"），门禁第 18 域跟着变红。库内 223 条暂无一引用，属**潜在**缺陷，
+/// 但只要有人加一条 `raw_close/close` 型因子就会当场假红。
+/// 视图口径与真面板一致：`raw_x = x / adj_factor`（`adj_factor` 逐 code 取 1.0/1.5/2.0 三档，
+/// 让"两视图确实不同"这件事在冒烟里也可观测）；`in_universe` 恒 1（冒烟不做池过滤）。
 pub fn synthetic_panel(n_dates: usize, n_codes: usize) -> BTreeMap<String, Grid> {
     let mut state: u64 = 42;
     let mut next = move || {
@@ -861,6 +868,13 @@ pub fn synthetic_panel(n_dates: usize, n_codes: usize) -> BTreeMap<String, Grid>
     let mut volume = Grid::new(n_dates, n_codes);
     let mut amount = Grid::new(n_dates, n_codes);
     let mut vwap = Grid::new(n_dates, n_codes);
+    let mut adj = Grid::new(n_dates, n_codes);
+    let mut in_universe = Grid::new(n_dates, n_codes);
+    let mut raw_open = Grid::new(n_dates, n_codes);
+    let mut raw_high = Grid::new(n_dates, n_codes);
+    let mut raw_low = Grid::new(n_dates, n_codes);
+    let mut raw_close = Grid::new(n_dates, n_codes);
+    let mut raw_vwap = Grid::new(n_dates, n_codes);
     for c in 0..n_codes {
         let mut px = 10.0 + 5.0 * next();
         for d in 0..n_dates {
@@ -877,6 +891,15 @@ pub fn synthetic_panel(n_dates: usize, n_codes: usize) -> BTreeMap<String, Grid>
             volume.set(c, d, vol);
             amount.set(c, d, vol * cl);
             vwap.set(c, d, (o + hi + lo + cl) / 4.0);
+            // 复权因子三档（确定性）⇒ raw_* = x / adj 与不带前缀的列**确实不同**
+            let a = 1.0 + 0.5 * ((c % 3) as f64);
+            adj.set(c, d, a);
+            in_universe.set(c, d, 1.0);
+            raw_open.set(c, d, o / a);
+            raw_high.set(c, d, hi / a);
+            raw_low.set(c, d, lo / a);
+            raw_close.set(c, d, cl / a);
+            raw_vwap.set(c, d, vwap.at(c, d) / a);
         }
     }
     let mut m = BTreeMap::new();
@@ -887,6 +910,18 @@ pub fn synthetic_panel(n_dates: usize, n_codes: usize) -> BTreeMap<String, Grid>
     m.insert("volume".to_string(), volume);
     m.insert("amount".to_string(), amount);
     m.insert("vwap".to_string(), vwap);
+    m.insert("adj_factor".to_string(), adj);
+    m.insert("in_universe".to_string(), in_universe);
+    m.insert("raw_open".to_string(), raw_open);
+    m.insert("raw_high".to_string(), raw_high);
+    m.insert("raw_low".to_string(), raw_low);
+    m.insert("raw_close".to_string(), raw_close);
+    m.insert("raw_vwap".to_string(), raw_vwap);
+    debug_assert_eq!(
+        m.len(),
+        PANEL_COLS.len(),
+        "冒烟面板必须与 PANEL_COLS 逐列同构（L1-01）"
+    );
     m
 }
 
@@ -1109,6 +1144,30 @@ pub fn eval(e: &Expr, ctx: &Ctx) -> Result<Grid, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn smoke_panel_covers_every_panel_col() {
+        // 2026-10-08 审查 L1-01：`--smoke` 面板曾只有 7 列，而静态门白名单允许
+        // `raw_*/adj_factor/in_universe` ⇒ 合法因子在冒烟下被判 invalid。
+        let p = synthetic_panel(SMOKE_DATES, SMOKE_CODES);
+        for col in PANEL_COLS {
+            assert!(
+                p.contains_key(*col),
+                "冒烟面板缺列 {col}（PANEL_COLS 共 {}）",
+                PANEL_COLS.len()
+            );
+        }
+        assert_eq!(p.len(), PANEL_COLS.len(), "不许有白名单外的多余列");
+        // 视图口径：raw_x == x / adj_factor（adj 三档 ⇒ 两视图确实不同）
+        // ⚠️ `Grid::at(code, date)` —— 参数序是 (码, 日)
+        let a = p["adj_factor"].at(0, 0);
+        assert!((p["raw_close"].at(0, 0) - p["close"].at(0, 0) / a).abs() < 1e-12);
+        let b = p["adj_factor"].at(1, 0);
+        assert!(
+            (b - a).abs() > 1e-9,
+            "adj_factor 应逐 code 不同（否则视图口径不可观测）"
+        );
+    }
 
     #[test]
     fn op_names_are_unique() {

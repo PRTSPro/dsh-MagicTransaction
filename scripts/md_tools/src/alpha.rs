@@ -250,8 +250,14 @@ impl<'a> Parser<'a> {
     }
 
     /// expr := cmp ; cmp := addsub (('<'|'<='|'>'|'>='|'==') addsub)*
+    ///
+    /// 🔴 2026-10-08 审查 L1-04：**链式比较必须报错，不许静默接受**。
+    /// 修复前 `close<open<high` 被解析成 `((close<open)<high)` —— 左值已是 0/1 布尔，
+    /// 与任何正价格比恒为真 ⇒ 因子退化成常数（≈1），而静态门 0 error/0 warn（库内暂 0 例，属潜在）。
+    /// Python 的 `a<b<c` 语义是 `a<b and b<c`，本仓 DSL 无布尔 and ⇒ 只能拒绝（fail-closed）。
     fn parse_cmp(&mut self) -> Result<Expr, ParseErr> {
         let mut lhs = self.parse_addsub()?;
+        let mut n_cmp = 0usize;
         loop {
             let opname = match self.peek() {
                 Tok::Lt => "lt",
@@ -262,6 +268,15 @@ impl<'a> Parser<'a> {
                 _ => break,
             };
             let pos = self.pos();
+            n_cmp += 1;
+            if n_cmp > 1 {
+                return Err(ParseErr::with_hint(
+                    "链式比较（a<b<c）不支持",
+                    pos,
+                    "本仓无布尔 and；Python 语义是 `a<b and b<c`，而静默解析会退化成 `(a<b)<c` \
+                     （左值是 0/1，与正价格比恒真 ⇒ 因子变常数）。请写成两个比较再用 where/算术组合。",
+                ));
+            }
             self.next();
             let rhs = self.parse_addsub()?;
             lhs = Expr::Call(opname.to_string(), vec![lhs, rhs], pos);
@@ -1146,18 +1161,36 @@ fn parse_panel_args(args: &[String], cmd: &str) -> Result<PanelArgs, Box<dyn std
 }
 
 /// 池覆盖不足时的显式 WARN（R-03：用 `--allow-partial-coverage` 放行后仍必须让人看见）。
+///
+/// 🔴 2026-10-08 审查 L1-03：**必须按 `universe_coverage_basis` 分派文案** ——
+/// `--codes` 路径的覆盖率语义是"实际可用宇宙日"，不是"池区间覆盖"，此前不分派导致
+/// 每次 `--codes` 运行都打假 WARN「池覆盖不足…早年样本缺失」（当时 ratio 恒 0.0）。
 fn warn_partial_coverage(panels: &alpha_panel::Panels) {
     let ratio = panels.meta["universe_coverage_ratio"]
         .as_f64()
         .unwrap_or(1.0);
-    if ratio < 1.0 {
-        let rng = &panels.meta["universe_covered_range"];
+    let basis = panels.meta["universe_coverage_basis"]
+        .as_str()
+        .unwrap_or("pool_intervals");
+    if ratio >= 1.0 {
+        return;
+    }
+    let rng = &panels.meta["universe_covered_range"];
+    let (lo, hi) = (
+        rng[0].as_str().unwrap_or("?"),
+        rng[1].as_str().unwrap_or("?"),
+    );
+    if basis == "codes_input" {
         out(&format!(
-            "WARN 池覆盖不足：universe 只覆盖 {:.1}% 的请求窗口（覆盖 {} ~ {}）—— \
+            "WARN 清单覆盖不足：显式 `--codes` 清单里只有部分日期有可用宇宙样本 \
+             （{:.1}%；有样本 {lo} ~ {hi}）—— 清单里可能有代码上市晚/退市，结论区间不可外推",
+            ratio * 100.0
+        ));
+    } else {
+        out(&format!(
+            "WARN 池覆盖不足：universe 只覆盖 {:.1}% 的请求窗口（覆盖 {lo} ~ {hi}）—— \
              早年样本缺失，结论不可外推（meta.universe_coverage_ratio）",
-            ratio * 100.0,
-            rng[0].as_str().unwrap_or("?"),
-            rng[1].as_str().unwrap_or("?")
+            ratio * 100.0
         ));
     }
 }
@@ -3971,6 +4004,21 @@ mod tests {
 
     fn def_from_json(line: &str) -> RawDef {
         parse_jsonl_line(line, "test.jsonl", 1).unwrap()
+    }
+
+    #[test]
+    fn chained_comparison_is_rejected_not_silently_folded() {
+        // 2026-10-08 审查 L1-04：`close<open<high` 曾被解析成 `((close<open)<high)`（≈常数 1）
+        // 且静态门 0 error/0 warn ⇒ 因子"看起来能跑"但已退化。
+        let e = parse_expr("close < open < high").unwrap_err();
+        assert!(e.msg.contains("链式比较"), "实得 {}", e);
+        assert!(e.hint.contains("布尔"), "提示应说明原因：{}", e);
+        // 单次比较与 `==` 链（同样属于链式）都要照旧可用/被拒
+        assert!(parse_expr("close < open").is_ok());
+        assert!(parse_expr("rank(x) <= rank(y)").is_ok());
+        assert!(parse_expr("close == open == high").is_err());
+        // 算术上下文里的比较不受影响（`where(close<open, a, b)` 仍合法）
+        assert!(parse_expr("where(close < open, 1, 0)").is_ok());
     }
 
     #[test]
