@@ -1696,6 +1696,8 @@ fn bench_run(
         "adj_factor".into(),
         "raw_high".into(),
         "raw_low".into(),
+        // R-06：可交易性还要判"零成交"，故刻意装配 volume
+        "volume".into(),
     ];
     for d in &sel {
         needed.extend(needed_cols(d));

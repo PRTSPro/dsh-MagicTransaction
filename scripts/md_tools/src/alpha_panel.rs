@@ -27,8 +27,15 @@ use std::collections::BTreeMap;
 pub const DEFAULT_POOL: &str = "all_listed";
 pub const DEFAULT_START: &str = "2016-01-01";
 pub const DEFAULT_MIN_LISTED_DAYS: i64 = 60;
-/// 池水位落后事实层超过这个天数就拒跑（不是静默截断）
+/// 池水位落后事实层超过这个**交易日**数就拒跑（不是静默截断；R-04 起按交易日计）
 pub const DEFAULT_WATERMARK_TOLERANCE_DAYS: i64 = 5;
+
+/// 内存估算模型（R-05 实测标定）：固定开销 + 每格开销。
+/// 实测两点（`alpha panel` 2016-01-04~2024-03-29）：4.01M 格 → 1672 MB；11.70M 格 → 2579 MB。
+pub const MEM_EST_FIXED_GB: f64 = 1.2;
+pub const MEM_EST_B_PER_CELL: f64 = 118.0;
+/// 仓规：脚本级资源上限 4GB（见 AGENTS.md 硬约束 8）
+pub const MEM_LIMIT_GB: f64 = 4.0;
 
 pub const UNMODELED: &[&str] = &[
     "精确涨跌幅限制（10/20/20/30% 板块规则 + 新股前 5 日不设限）—— 仅用「停牌 + 一字板」近似",
@@ -142,6 +149,20 @@ pub fn sample_indices(n: usize, k: usize, seed: u64) -> Vec<usize> {
     picked
 }
 
+/// `(from_exclusive, to_inclusive]` 之间的**交易日**数（`cal` = 升序完整交易日历）。
+///
+/// R-04（2026-10-08）：池水位守门原先用自然日差 —— 长假后第一个交易日水位还没刷，
+/// 自然日差已经是 7~9 天 ⇒ 把"正常运行"判成 rejected。改用交易日差后，
+/// 长假期间末日与水位同日 ⇒ 差 0，不会误报。
+pub fn trading_days_between(cal: &[String], from_exclusive: &str, to_inclusive: &str) -> i64 {
+    if from_exclusive >= to_inclusive {
+        return 0;
+    }
+    let lo = cal.partition_point(|d| d.as_str() <= from_exclusive);
+    let hi = cal.partition_point(|d| d.as_str() <= to_inclusive);
+    hi.saturating_sub(lo) as i64
+}
+
 fn parse_dates(conn: &Connection, start: &str, end: &str) -> Result<Vec<String>, String> {
     let mut stmt = conn
         .prepare(
@@ -198,10 +219,35 @@ pub fn assemble(conn: &Connection, req: &PanelRequest) -> Result<Panels, String>
     };
     let n_eval_days = eval_keep.iter().filter(|k| **k).count();
 
+    // ── 0b. 完整交易日历（`≤ end` 的全部交易日）
+    //
+    // 两处都要用它，故提前构建：
+    //  · **上市满 N 交易日**（R-04 相关）：必须用完整日历算，不能用采样窗口位置
+    //    （窗口起点 ≠ 上市起点；2024Q1 窗口只有 58 天，按窗口位置算"上市满 60 日"会把老票也判未满）；
+    //  · **池水位守门**：水位差必须按**交易日**数，而不是自然日（长假后自然日差会把正常运行判失败）。
+    let mut cal: Vec<String> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT CAST(trade_date AS VARCHAR) FROM biz.day_adj \
+                 WHERE trade_date <= CAST(? AS DATE) ORDER BY 1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([end.as_str()], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let mut v = Vec::new();
+        for r in rows {
+            v.push(r.map_err(|e| e.to_string())?);
+        }
+        v
+    };
+    cal.sort();
+
     // ── 1. 池：水位守门 + 成员区间（或自定义清单）
     let pool_name: String;
     let mut pool_pit: Option<bool> = None;
     let mut pool_watermark = String::new();
+    let mut watermark_lag_trading: Option<i64> = None;
     let mut members: Vec<(String, Option<String>, Option<String>)> = Vec::new();
 
     if let Some(codes) = &req.codes {
@@ -234,19 +280,17 @@ pub fn assemble(conn: &Connection, req: &PanelRequest) -> Result<Panels, String>
             ));
         }
 
-        // 水位守门：池的 updated_at 不得落后事实层末日超过容差（R6：水位字段是 updated_at）
+        // 水位守门（R-04，2026-10-08 改口径）：**按交易日**数，不按自然日。
+        // 旧实现 `CAST(末日 AS DATE) - CAST(水位日 AS DATE)` 是自然日差 ⇒ 长假后第一个交易日
+        // （池还没刷）会把"正常运行"判成 rejected，长期误报会训练人忽略告警。
         let wm_date = pool_watermark.split(' ').next().unwrap_or("").to_string();
-        let lag: i64 = conn
-            .query_row(
-                "SELECT CAST(CAST(? AS DATE) - CAST(? AS DATE) AS INTEGER)",
-                [dates.last().unwrap().as_str(), wm_date.as_str()],
-                |r| r.get(0),
-            )
-            .map_err(|e| format!("池水位解析失败（watermark='{pool_watermark}'）: {e}"))?;
+        let lag = trading_days_between(&cal, &wm_date, dates.last().unwrap());
+        watermark_lag_trading = Some(lag);
         if lag > req.watermark_tolerance_days {
             return Err(format!(
-                "rejected: 池 '{pool_name}' 水位落后事实层 {lag} 天（容差 {}）—— 先跑 `md_tools strategy pool refresh`；不静默截断",
-                req.watermark_tolerance_days
+                "rejected: 池 '{pool_name}' 水位落后事实层 {lag} 个**交易日**（容差 {}，水位 {}）—— \
+                 先跑 `md_tools strategy pool refresh {pool_name}`；不静默截断",
+                req.watermark_tolerance_days, pool_watermark
             ));
         }
 
@@ -284,13 +328,23 @@ pub fn assemble(conn: &Connection, req: &PanelRequest) -> Result<Panels, String>
     }
     let n_dates = dates.len();
     let n_codes = codes.len();
-    // 内存守卫（设计 §5.3）：新建的 Grid 数量级 ≈ 需要的列 + 中间量；超 3GB 直接拒跑，
-    // 不静默 OOM。全市场 10 年（2500 万格）单 Grid ≈ 200MB，必须靠 --limit-* 采样。
-    let est_gb = (n_dates as f64) * (n_codes as f64) * 8.0 * 12.0 / 1e9;
-    if est_gb > 3.0 {
+    // 内存守卫（R-05，2026-10-08 按**实测**重新标定）。
+    //
+    // 旧实现：`est_gb = cells * 8 * 12 / 1e9`（96 B/格，阈值 3GB）—— 系数是拍的。
+    // 实测（`alpha panel` 2016-01-04~2024-03-29，采样 WorkingSet 峰值）：
+    //   · 2000 只 × 2003 日 = 4.01M 格 → 峰值 **1672 MB**（438 B/格）
+    //   · 5841 只 × 2003 日 = 11.70M 格 → 峰值 **2579 MB**（231 B/格）
+    // ⇒ B/格**不是常数**（DuckDB 连接/查询缓冲是固定开销大头）。线性拟合：
+    //   峰值 ≈ **1.2 GB + 118 B/格**；旧公式在 11.7M 格上估 1.12 GB 而实际 2.58 GB（**低估 2.3×**）
+    //   ⇒ 更大窗口会在"守卫放行"的情况下顶到 4GB 上限。
+    // 现用实测拟合 + **1.3 安全系数**（装配列更多时 Grid 更多），阈值 = 仓规脚本上限 4GB。
+    let cells = (n_dates as f64) * (n_codes as f64);
+    let est_gb = MEM_EST_FIXED_GB + MEM_EST_B_PER_CELL * 1.3 * cells / 1e9;
+    if est_gb > MEM_LIMIT_GB {
         return Err(format!(
-            "rejected: 面板 {n_codes} 只 × {n_dates} 日 ≈ {est_gb:.2} GB 估算超过 3GB 上限 —— \
-             用 --limit-days/--limit-codes 固定 seed 采样，或缩小区间"
+            "rejected: 面板 {n_codes} 只 × {n_dates} 日 = {:.2}M 格，估算峰值 ~{est_gb:.2} GB 超过 {MEM_LIMIT_GB} GB 上限 \
+             —— 用 --limit-days/--limit-codes 固定 seed 采样，或缩小区间（估算口径见 alpha_panel.rs 注释）",
+            cells / 1e6
         ));
     }
     let date_pos: BTreeMap<&str, usize> = dates
@@ -309,23 +363,7 @@ pub fn assemble(conn: &Connection, req: &PanelRequest) -> Result<Panels, String>
     // ⚠️ 关键口径：必须用**完整交易日历**算"上市满 N 日"，不能用采样窗口里的位置 ——
     // 窗口起点不是上市起点（实测踩过：2024Q1 窗口只有 58 个交易日，若按窗口位置算
     // "上市满 60 日"，1991 年上市的老票也会被判"未满"，遮完 universe 后全 NaN）。
-    let mut cal: Vec<String> = {
-        let mut stmt = conn
-            .prepare(
-                "SELECT DISTINCT CAST(trade_date AS VARCHAR) FROM biz.day_adj \
-                 WHERE trade_date <= CAST(? AS DATE) ORDER BY 1",
-            )
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([end.as_str()], |r| r.get::<_, String>(0))
-            .map_err(|e| e.to_string())?;
-        let mut v = Vec::new();
-        for r in rows {
-            v.push(r.map_err(|e| e.to_string())?);
-        }
-        v
-    };
-    cal.sort();
+    // `cal` 已在 §0b 构建（水位守门也要用），这里直接用。
     let cal_pos: BTreeMap<&str, usize> = cal
         .iter()
         .enumerate()
@@ -604,6 +642,7 @@ pub fn assemble(conn: &Connection, req: &PanelRequest) -> Result<Panels, String>
         "pool": pool_name,
         "pool_pit": pool_pit,
         "pool_watermark": pool_watermark,
+        "watermark_lag_trading_days": watermark_lag_trading,
         "universe_mode": req.universe_mode.as_str(),
         "start": start,
         "end": end,
@@ -619,6 +658,7 @@ pub fn assemble(conn: &Connection, req: &PanelRequest) -> Result<Panels, String>
         "universe_covered_range": [cov_first, cov_last],
         "eval_days": n_eval_days,
         "limit_days_is_eval_only": true,
+        "mem_estimate_gb": est_gb,
         "sampled": {"days": req.limit_days, "codes": req.limit_codes, "seed": req.sample_seed},
         "unmodeled": UNMODELED,
     });
@@ -634,8 +674,12 @@ pub fn assemble(conn: &Connection, req: &PanelRequest) -> Result<Panels, String>
     })
 }
 
-/// 可交易性遮罩（S6 IC 层用）：入场日**原始价**一字板（`raw_high == raw_low`）或停牌 ⇒ 遮蔽。
-/// 需要面板里有 `raw_high`/`raw_low`。
+/// 可交易性遮罩（S6 IC 层用）：入场日**原始价**一字板（`raw_high == raw_low`）、
+/// 停牌（缺失）或**零成交（`vol <= 0`）** ⇒ 遮蔽。需要面板里有 `raw_high`/`raw_low`；
+/// `volume` 可选（有则加判零成交 —— R-06，2026-10-08 补）。
+///
+/// ⚠️ 仍是**近似**：精确涨跌幅限制（10/20/20/30% + 新股前 5 日不设限）、PIT ST 名单未建模，
+/// 见 `UNMODELED`。零成交这一条是廉价且确定的补强：一字板之外的"整天没成交"同样不可成交。
 pub fn tradable_mask(panels: &Panels) -> Result<Grid, String> {
     let hi = panels
         .grids
@@ -645,11 +689,15 @@ pub fn tradable_mask(panels: &Panels) -> Result<Grid, String> {
         .grids
         .get("raw_low")
         .ok_or_else(|| "可交易性判定需要 raw_low 列（面板未装配）".to_string())?;
+    let vol = panels.grids.get("volume");
     let mut g = Grid::new(panels.n_dates, panels.n_codes);
     for i in 0..g.data.len() {
         let (h, l) = (hi.data[i], lo.data[i]);
-        // 有价且不是一字板 ⇒ 可交易
-        g.data[i] = if h.is_nan() || l.is_nan() || h == l {
+        let no_trade = vol
+            .map(|v| v.data[i] <= 0.0 || v.data[i].is_nan())
+            .unwrap_or(false);
+        // 有价、非一字板、且当日有成交 ⇒ 可交易
+        g.data[i] = if h.is_nan() || l.is_nan() || h == l || no_trade {
             f64::NAN
         } else {
             1.0
@@ -762,5 +810,64 @@ mod tests {
         assert_eq!(UniverseMode::parse("static").unwrap(), UniverseMode::Static);
         let e = UniverseMode::parse("snapshot").unwrap_err();
         assert!(e.contains("daily|static"), "{e}");
+    }
+
+    /// R-06 回归：可交易性 = 有原始价 ∧ 非一字板 ∧ 有成交。
+    #[test]
+    fn tradable_mask_rejects_limit_board_and_zero_volume() {
+        let (nd, nc) = (1usize, 4usize);
+        let mut g = |vals: [f64; 4]| {
+            let mut gr = Grid::new(nd, nc);
+            for (i, v) in vals.iter().enumerate() {
+                gr.data[i] = *v;
+            }
+            gr
+        };
+        let mut grids: BTreeMap<String, Grid> = BTreeMap::new();
+        grids.insert("raw_high".into(), g([10.0, 10.0, 10.5, 10.0]));
+        grids.insert("raw_low".into(), g([10.0, 9.5, 10.2, 9.8]));
+        grids.insert("volume".into(), g([100.0, 100.0, 0.0, f64::NAN]));
+        let panels = Panels {
+            grids,
+            n_dates: nd,
+            n_codes: nc,
+            dates: vec!["2024-01-02".into()],
+            codes: vec!["a".into(), "b".into(), "c".into(), "d".into()],
+            eval_keep: vec![true],
+            meta: json!({}),
+        };
+        let m = tradable_mask(&panels).unwrap();
+        assert!(m.data[0].is_nan(), "一字板（high==low）⇒ 不可交易");
+        assert_eq!(m.data[1], 1.0, "有价有量且非一字板 ⇒ 可交易");
+        assert!(m.data[2].is_nan(), "零成交（vol==0）⇒ 不可交易（R-06 补）");
+        assert!(m.data[3].is_nan(), "量为缺失 ⇒ 不可交易");
+    }
+
+    /// R-04 回归：水位差按**交易日**数，长假不误报。
+    #[test]
+    fn trading_day_lag_ignores_holiday_gaps() {
+        // 2024-02-05(一) 之后是春节休市（02-06~02-16 非交易日），02-19(一) 才恢复
+        let cal: Vec<String> = [
+            "2024-02-01",
+            "2024-02-02",
+            "2024-02-05",
+            "2024-02-19",
+            "2024-02-20",
+            "2024-02-21",
+            "2024-02-22",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        // 水位停在节前最后一个交易日：
+        //  自然日差（旧口径）= 02-05 → 02-22 = 17 天 > 5 ⇒ 误报 rejected
+        //  交易日差（新口径）= (02-05, 02-22] = 4 个交易日 ⇒ 正常
+        assert_eq!(trading_days_between(&cal, "2024-02-05", "2024-02-22"), 4);
+        // 水位就是末日 ⇒ 0
+        assert_eq!(trading_days_between(&cal, "2024-02-22", "2024-02-22"), 0);
+        // 水位比末日新（池比数据还新，正常）⇒ 0，不出现负滞后
+        assert_eq!(trading_days_between(&cal, "2024-03-01", "2024-02-22"), 0);
+        // 落后 6 个交易日 ⇒ 超默认容差 5
+        assert_eq!(trading_days_between(&cal, "2024-01-31", "2024-02-22"), 7);
     }
 }
