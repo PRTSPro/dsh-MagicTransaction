@@ -1,4 +1,6 @@
 #![allow(linker_messages)] // MSVC link.exe stdout noise
+mod alpha;
+mod alpha_ops;
 mod backup;
 mod crypto;
 mod emit;
@@ -79,7 +81,7 @@ pub(crate) fn harden(conn: &Connection) -> Result<(), duckdb::Error> {
 pub(crate) const LOCAL_NOW_SQL: &str = "CAST(now() AS TIMESTAMP) + INTERVAL 8 HOUR";
 
 fn usage_text() -> String {
-    "usage: md_tools <build-biz | build-ind | query-ind | archive-month | status | crypto | lake-maintain | backup> [...]
+    "usage: md_tools <build-biz | build-ind | query-ind | archive-month | status | crypto | lake-maintain | alpha | backup> [...]
   子命令级帮助：md_tools <子命令> --help（打印本用法并退出 0；2026-09-30 审计 P1-5 新增）
   build-biz     --full | --date YYYYMMDD | --auto [--force] [--lake] [--db DB] [--raw DIR] [--fac GLOB] [--json]
                 (--auto: 自愈补做 P = 事实层日期 − import_log 日期,幂等;--lake: 双写 DuckLake 并行观察期)
@@ -108,6 +110,12 @@ fn usage_text() -> String {
                  资金费年化 = per-8h 费率 ×3×365；纯只读不联网，落地走 scripts/v2/落地/加密日更.py)
   lake-maintain [--key biz|fin|idx|pools|ind|bt|all] [--keep-snapshots N] [--dry-run] [--json]
                 (DuckLake 生命周期维护：过期旧快照 + 清理无引用数据文件；日更收尾跑)
+  alpha         list  [--zoo Z] [--theme T] [--universe U] [--limit N] [--zoo-dir D] [--json]
+                show  <alpha_id> [--brief] [--zoo-dir D] [--json]
+                check [--zoo Z] [--alpha ID] [--zoo-dir D] [--json]
+                (因子(alpha)研究系统：S2 只做 DSL 解析 + 注册表 + 静态门；
+                 compute/bench/compare 见 S3~S6。命名消歧：本仓「因子」旧指复权因子
+                 adj_factor，新系统一律叫 alpha；默认 zoo 目录 scripts/md_tools/alpha/zoo)
   backup        snapshot [--tier light|full] [--label S] [--dry-run] [--no-prune]
                          [--dest DIR] [--reserve-gb N] [--keep-full N] [--json]
                 list [--dest DIR] [--json]
@@ -1250,6 +1258,7 @@ fn main() {
         "crypto" => crypto::cmd_crypto(&rest),
         "kb" => kb::cmd_kb(&rest),
         "lake-maintain" => lake::cmd_lake_maintain(&rest),
+        "alpha" => alpha::cmd_alpha(&rest),
         "backup" => {
             let sub = rest.first().map(|s| s.as_str()).unwrap_or("");
             let sub_rest: Vec<String> = rest.iter().skip(1).cloned().collect();

@@ -1,0 +1,12 @@
+# 负向判据样例（S2）：每行一个**故意写错**的因子，用于验证 alpha check 不是假绿。
+# 期望：10 行全部 FAIL、rc=1、且每条错误指向正确的行号与原因。
+{"id":"bad_unknown_op","zoo":"bad","formula_text":"ts_wobble(close)","columns_required":["close"],"universe":["ashare"],"frequency":["day"],"decay_horizon":1,"min_warmup_bars":0}
+{"id":"bad_unknown_col","zoo":"bad","formula_text":"ts_mean(market_cap, 5)","columns_required":["market_cap"],"universe":["ashare"],"frequency":["day"],"decay_horizon":5,"min_warmup_bars":4}
+{"id":"bad_lookahead","zoo":"bad","formula_text":"delta(close, 0)","columns_required":["close"],"universe":["ashare"],"frequency":["day"],"decay_horizon":1,"min_warmup_bars":0}
+{"id":"bad_param_window","zoo":"bad","formula_text":"ts_mean(close, n)","columns_required":["close"],"universe":["ashare"],"frequency":["day"],"decay_horizon":5,"min_warmup_bars":4}
+{"id":"bad_cols_over","zoo":"bad","formula_text":"high - low","columns_required":["high","low","close"],"universe":["ashare"],"frequency":["day"],"decay_horizon":1,"min_warmup_bars":0}
+{"id":"bad_cols_under","zoo":"bad","formula_text":"close - volume","columns_required":["close"],"universe":["ashare"],"frequency":["day"],"decay_horizon":1,"min_warmup_bars":0}
+{"id":"bad_unimplemented","zoo":"bad","formula_text":"close","columns_required":["close"],"universe":["crypto"],"frequency":["1h"],"decay_horizon":1,"min_warmup_bars":0}
+{"id":"BAD_ID_CASE","zoo":"bad","formula_text":"close","columns_required":["close"],"universe":["ashare"],"frequency":["day"],"decay_horizon":1,"min_warmup_bars":0}
+{"id":"bad_defs_chain","zoo":"bad","formula_text":"d1 + d2","columns_required":["close"],"universe":["ashare"],"frequency":["day"],"decay_horizon":1,"min_warmup_bars":0,"defs":{"d1":"close","d2":"d1 * 2"}}
+{"id":"bad_json_here","zoo":"bad","formula_text":"close","columns_required":["close"],"universe":["ashare"],"frequency":["day"],"decay_horizon":1,"min_warmup_bars":0,}
