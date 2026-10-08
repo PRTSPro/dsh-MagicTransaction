@@ -38,8 +38,9 @@
 | 回测产物规范（策略层，参照 CHESHI 规则） | .agents/docs/回测产物规范.md |
 | **对拍验收**（改动配可证伪的对拍 / 四种形式判据 / 留痕与例外登记） | .agents/docs/对拍规范.md |
 | 备份 / 灾备 / 快照 / 自动备份 hook / 恢复演练 | .agents/docs/备份体系.md |
-| 技能库（按域：数据 / 备份 / 策略文件 / 回测 / 股票池 / **加密** / **公告** / 数据源 / 文档同步 / **深度审查** / `/mtw`） | .agents/skills/<名字>/SKILL.md |
+| 技能库（按域：数据 / 备份 / 策略文件 / 回测 / 股票池 / **加密** / **公告** / 数据源 / 文档同步 / **深度审查** / **因子(alpha)** / `/mtw`） | .agents/skills/<名字>/SKILL.md |
 | **深度审查**（**并发守卫·结论落盘·预算与收敛 DoD** / 判据与分级 / 分档对抗式证伪 / 修复批次纪律 / 报告模板） | .agents/skills/deep-review/SKILL.md |
+| **因子(alpha)研究系统**（DSL/注册表/静态门 · 算子核与 OPSET · 面板装配口径 · IC/IR/严格门/指纹 · 对拍与门禁第 18 域 · 加因子流程与陷阱） | .agents/docs/因子系统.md |
 | **技能体系**（frontmatter 铁律 / 技能不存在怎么查 / 体检与镜像 / 自足性判据） | .agents/docs/技能体系.md |
 | **加密域审查与迁移记录**（历次审查的逐条修复：加密 B2 迁移 / 5m 双向 / 两轮全项目审查） | .agents/docs/加密域审查与迁移记录.md |
 
@@ -509,6 +510,13 @@ review #56 的数，原写"16 个脚本"曾把 `lakedb.py` 里的**定义**也�
   `lake-maintain`（**日更收尾步**：`[--key biz|fin|idx|pools|ind|bt|all] [--keep-snapshots N]
   [--dry-run] [--json]`，过期旧快照 + 清理无引用数据文件；实测 ind 快照 12→8、清理 3 文件、行数不变）【**2026-10-05 复测**：ind 已是 22→22、且「待删 8」长期不变（E/F 两侧一致）—— 该示例只是历史值，别当现状】/
   `status`（全链路新鲜度只读聚合，基准=事实层最新日，busy 不计失败）/
+  `alpha`（**因子(alpha)研究系统，2026-10-08 新增**，`scripts\md_tools\src\alpha*.rs`）：
+  `list/show/check`（注册表 + 静态门，清单 4 zoo 23 条；`--smoke` 在合成面板 20×300 上真跑三条硬门）/
+  `panel`（面板装配导出，对拍用）/ `compute`（单因子算值，long CSV，**输出已遮 universe**）/
+  `bench`（rank IC/IR + 分层 + 随机对照 + 严格门 + 因子指纹 + run 产物 `报告\因子\<run_id>\`）/
+  `compare`（多因子同判据对比，排序键 = 主期限）；⚠ `vwap = amount/vol`（本仓 vol=股/amount=元，
+  R1 实测；参考仓的 tushare 公式差 10 倍，勿抄）；金标对拍是 **Rust 测试**不是 CLI；
+  门禁第 18 域 = `scripts\v2\质检\因子对拍.py --fast`；详见 `.agents\docs\因子系统.md` 与技能 `alpha-cli`）/
   `crypto`（**加密域只读面板**：`status` 水位/规模（注册项第 7 条 `ducklake_crypto`）/ `query --symbol S [--freq]` 导出 K 线
   / `overview` 市场总览；落地在 Python 侧 `加密日更.py`，本子命令不联网）/
   `backup`（整仓快照：`snapshot|list|prune|verify` + **`restore`**（**2026-09-30 新增**：回拷快照到目标，覆盖在役仓库须 `--yes`、异路径配 `--rewrite-catalog`、`--verify` 逐文件核对）/ **`anchor`**（数据层锚点）/ **`auto`**（锚点变了才打）/ **`hook`**（注册为 Windows 计划任务，`install|status|uninstall`），硬链接去重 + 时间桶保留 + 空间守卫）/

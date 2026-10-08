@@ -1,0 +1,257 @@
+# -*- coding: utf-8 -*-
+"""因子对拍.py —— 因子(alpha)子系统的**跨实现对拍**正本（门禁「因子域」，2026-10-08 新增）。
+
+为什么单独成域：因子子系统的失败模式与别处不同 —— 它**能跑、能出数、报告也好看**，
+但数值可以是错的（口径分叉、单位差 10 倍、退化窗口判错）。三条判据都必须是
+"两侧独立实现 + 可逐值比"：
+
+  ① **静态门 + 负向夹具**：`alpha check` 23/23 PASS 且 rc=0；故意写错的 10 条必须 10/10 FAIL 且 rc=1
+     （负向不红 = 静态门是摆设，这是"假绿"的防线）
+  ② **面板装配 vs 策略层 `sources.py`**：键集双向 0 差 + 逐列值相等（两条独立装配链）
+  ③ **IC 口径 vs pandas**：逐日 rank IC 序列对齐（远期收益/可交易性/universe 遮罩全在链上）
+
+用法：
+  python 因子对拍.py --fast     # 门禁用（小窗口，秒级~十几秒）
+  python 因子对拍.py --full     # 交付/发版用（2022~2026 全区间 + 300 只抽样）
+  python 因子对拍.py --json     # 机器可读
+
+退出码：0 全过 / 1 有判据不过 / 2 参数错。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+# 🔴 stdout 强制 UTF-8：门禁用管道采集时 Windows 默认 GBK 会 UnicodeEncodeError
+# 而**假红比漏报更伤**（会训练人忽略告警）—— 与 门禁.py 同一处置。
+try:
+    sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[attr-defined]
+    sys.stderr.reconfigure(encoding="utf-8")  # type: ignore[attr-defined]
+except Exception:  # pragma: no cover
+    pass
+
+ROOT = Path(r"E:\A-data")
+APPS = ROOT / "apps"
+EXE = ROOT / "scripts" / "md_tools" / "target" / "release" / "md_tools.exe"
+ZOO_FIXTURES = ROOT / "scripts" / "md_tools" / "alpha" / "fixtures"
+TMP = ROOT / "工作区" / "因子系统_20261008" / "_过程" / "对拍"
+
+FAST = {"start": "2024-01-02", "end": "2024-03-29",
+        "ic_start": "2024-01-02", "ic_end": "2024-06-28", "codes": "100"}
+FULL = {"start": "2022-01-01", "end": "2026-09-30",
+        "ic_start": "2022-01-01", "ic_end": "2026-09-30", "codes": "300"}
+
+IC_ALPHA = "qlib158_ma5"  # safe_div(ts_mean(close,5), close)：口径简单、可独立复现
+H = 5
+MIN_NAMES = 5
+POOL = "all_listed"
+
+
+def md_tools(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run([str(EXE), *args], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace")
+
+
+def check_static_gate() -> tuple[bool, str]:
+    """① 正向 23/23 且 rc=0；负向 10/10 且 rc=1。"""
+    pos = md_tools("alpha", "check", "--smoke")
+    neg = md_tools("alpha", "check", "--zoo-dir", str(ZOO_FIXTURES))
+    ok = (pos.returncode == 0 and "23 通过" in (pos.stderr + pos.stdout)
+          and neg.returncode == 1 and "10 不通过" in (neg.stderr + neg.stdout))
+    msg = (f"静态门 rc={pos.returncode}（期望 0，23/23）｜负向夹具 rc={neg.returncode}"
+           f"（期望 1，10/10 FAIL）")
+    return ok, msg
+
+
+def check_panel(window: dict) -> tuple[bool, dict]:
+    """② 面板装配 vs 策略层 sources.py：键集双向 0 差 + 逐列值相等。"""
+    import duckdb
+
+    os.chdir(APPS)  # sources.py 的 dblink 相对导入需要
+    sys.path.insert(0, str(APPS))
+    sys.path.insert(0, str(ROOT / "scripts" / "v2"))
+    from strategy import sources  # noqa: PLC0415
+
+    TMP.mkdir(parents=True, exist_ok=True)
+    rust_csv = TMP / "panel_rust.csv"
+    r = md_tools("alpha", "panel", "--pool", POOL, "--start", window["start"],
+                 "--end", window["end"], "--universe-mode", "daily",
+                 "--min-listed-days", "0", "--out", str(rust_csv))
+    if r.returncode != 0:
+        return False, {"error": f"alpha panel rc={r.returncode}: {r.stderr[-300:]}"}
+
+    class _S:  # materialize_bars_lake 只读 .config
+        config = {"freq": "day", "universe": [f"pool:{POOL}"],
+                  "period": [window["start"].replace("-", ""), window["end"].replace("-", "")],
+                  "bars_start": None}
+
+    bars, meta = sources.materialize_bars_lake(
+        _S, TMP, period=(window["start"].replace("-", ""), window["end"].replace("-", "")),
+        universe_mode="daily")
+
+    con = duckdb.connect()
+    con.execute("SET threads=4; SET memory_limit='4GB'")
+    rust = con.execute(
+        f"SELECT ts_code, CAST(date AS DATE) AS time, * EXCLUDE(ts_code, date) "
+        f"FROM read_csv_auto('{rust_csv}', header=true)").fetchdf()
+    strat = con.execute(f"SELECT * FROM read_parquet('{bars}')").fetchdf()
+
+    rk = rust.loc[rust["close"].notna(), ["ts_code", "time"]].drop_duplicates()
+    sk = strat[["ts_code", "time"]].drop_duplicates()
+    only_r = len(rk.merge(sk, on=["ts_code", "time"], how="left", indicator=True)
+                 .query("_merge == 'left_only'"))
+    only_s = len(sk.merge(rk, on=["ts_code", "time"], how="left", indicator=True)
+                 .query("_merge == 'left_only'"))
+
+    m = rk.merge(sk, on=["ts_code", "time"])
+    r2 = rust.merge(m, on=["ts_code", "time"]).set_index(["ts_code", "time"]).sort_index()
+    s2 = strat.set_index(["ts_code", "time"]).sort_index()
+    pairs = [("close", "close"), ("open", "open"), ("high", "high"), ("low", "low"),
+             ("volume", "vol"), ("amount", "amount"), ("adj_factor", "adj_factor"),
+             ("raw_open", "raw_open"), ("raw_high", "raw_high"),
+             ("raw_low", "raw_low"), ("raw_close", "raw_close")]
+    detail, worst = {}, 0.0
+    for rc_, sc_ in pairs:
+        a, b = r2[rc_].astype(float), s2[sc_].astype(float)
+        rel = ((a - b).abs() / b.abs().where(b.abs() > 1e-12)).dropna()
+        v = float(rel.max()) if len(rel) else 0.0
+        detail[rc_] = v
+        worst = max(worst, v)
+        if int((a.isna() != b.isna()).sum()) != 0:
+            worst = float("inf")
+    uni_diff = 0
+    if "in_universe" in s2.columns:
+        uni_diff = int(((r2["in_universe"].astype(float) == 1.0)
+                        != s2["in_universe"].astype(bool)).sum())
+    ok = only_r == 0 and only_s == 0 and worst <= 1e-9 and uni_diff == 0
+    return ok, {"rows": len(rk), "only_rust": only_r, "only_sources": only_s,
+                "max_rel": worst, "in_universe_diff": uni_diff, "per_col": detail}
+
+
+def check_ic(window: dict) -> tuple[bool, dict]:
+    """③ IC 口径 vs pandas：因子值 + 逐日 rank IC + 统计量。"""
+    import duckdb
+    import numpy as np
+    import pandas as pd
+
+    TMP.mkdir(parents=True, exist_ok=True)
+    panel_csv, ic_csv = TMP / "panel_ic.csv", TMP / "ma5_ic.csv"
+    common = ["--pool", POOL, "--start", window["ic_start"], "--end", window["ic_end"],
+              "--limit-codes", window["codes"], "--sample-seed", "0", "--min-listed-days", "60"]
+    for args, out in ((("panel", *common, "--universe-mode", "daily"), panel_csv),
+                      (("compute", "--alpha", IC_ALPHA, *common), ic_csv)):
+        r = md_tools("alpha", *args, "--out", str(out))
+        if r.returncode != 0:
+            return False, {"error": f"alpha {args[0]} rc={r.returncode}: {r.stderr[-300:]}"}
+
+    con = duckdb.connect()
+    con.execute("SET threads=4; SET memory_limit='4GB'")
+    p = con.execute(f"SELECT ts_code, CAST(date AS DATE) AS dt, * EXCLUDE(ts_code, date) "
+                    f"FROM read_csv_auto('{panel_csv}', header=true)").fetchdf()
+    m = con.execute(f"SELECT ts_code, CAST(date AS DATE) AS dt, value AS rust_v "
+                    f"FROM read_csv_auto('{ic_csv}', header=true)").fetchdf()
+    df = p.merge(m, on=["ts_code", "dt"], how="left").sort_values(["ts_code", "dt"])
+
+    g = df.groupby("ts_code", sort=False)
+    df["py_v"] = g["close"].transform(lambda s: s.rolling(5).mean() / s)
+    mask = df["in_universe"] == 1.0           # compute 的输出**按契约已遮 universe**
+    exp = df["py_v"].where(mask)
+    both = exp.notna() & df["rust_v"].notna()
+    rel = float(((df.loc[both, "py_v"] - df.loc[both, "rust_v"]).abs()
+                 / df.loc[both, "py_v"].abs().where(df.loc[both, "py_v"].abs() > 1e-12)).max())
+    leak = int((df["rust_v"].notna() & ~mask).sum())
+    nan_bad = int((exp.isna() != df["rust_v"].isna()).sum())
+
+    # 远期收益 T+1 后复权开盘 + 入场日可交易性
+    df["tradable"] = np.where(df["raw_high"].isna() | df["raw_low"].isna()
+                              | (df["raw_high"] == df["raw_low"]), np.nan, 1.0)
+    g = df.groupby("ts_code", sort=False)
+    entry, exit_ = g["open"].shift(-1), g["open"].shift(-(1 + H))
+    df["py_ret"] = (exit_ / entry - 1.0).where(g["tradable"].shift(-1) == 1.0)
+    df["f"] = df["rust_v"]
+    rows = []
+    for dt, sub in df.groupby("dt", sort=True):
+        s = sub[sub["f"].notna() & sub["py_ret"].notna()]
+        if len(s) >= MIN_NAMES:
+            rows.append((dt, float(np.corrcoef(s["f"].rank(pct=True),
+                                               s["py_ret"].rank(pct=True))[0, 1])))
+    ic = pd.DataFrame(rows, columns=["dt", "py"]).set_index("dt")
+    rbench = md_tools("alpha", "bench", "--alphas", IC_ALPHA, *common,
+                      "--horizons", str(H), "--horizon", str(H), "--top", "1",
+                      "--out-dir", str(TMP / "bench"))
+    stats = {}
+    if rbench.returncode == 0:
+        import pandas as _pd
+        run_id = [d for d in (TMP / "bench").iterdir() if d.is_dir()][-1]
+        rr = _pd.read_csv(run_id / "rows.csv")
+        row = rr[rr["id"] == IC_ALPHA].iloc[0]
+        stats = {"rust_n": int(row["ic_count"]), "rust_ic_mean": float(row["ic_mean"]),
+                 "rust_t": float(row["t"]), "run": run_id.name}
+        ric = _pd.read_csv(run_id / f"ic_series/{IC_ALPHA}.csv")
+        # ⚠️ 必须把 date 解析成时间戳：Python 侧索引是 Timestamp，若按字符串 join 会
+        # **两侧全不匹配**（实测 107+107=214 天"仅一侧"，看着像实现不一致，其实是索引类型）
+        ric["date"] = _pd.to_datetime(ric["date"])
+        ric = ric.set_index("date")
+        j = ic.join(ric, how="outer")
+        max_d = float((j["py"] - j["ic"]).abs().max())
+        only_one = int((j["py"].isna() != j["ic"].isna()).sum())
+    else:
+        max_d, only_one = float("inf"), -1
+        stats = {"error": f"bench rc={rbench.returncode}: {rbench.stderr[-200:]}"}
+
+    py_mean, py_n = float(ic["py"].mean()), len(ic)
+    ok = (rel <= 1e-9 and leak == 0 and nan_bad == 0
+          and max_d <= 1e-9 and only_one == 0 and py_n >= 5
+          and abs(stats.get("rust_ic_mean", 9.9) - py_mean) <= 1e-6
+          and stats.get("rust_n", -1) == py_n)
+    return ok, {"factor_max_rel": rel, "factor_nan_bad": nan_bad, "universe_leak": leak,
+                "ic_days_py": py_n, "ic_days_rust": stats.get("rust_n"),
+                "ic_max_abs_diff": max_d, "ic_only_one_side": only_one,
+                "ic_mean_py": py_mean, "ic_mean_rust": stats.get("rust_ic_mean"), **stats}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="因子子系统跨实现对拍（门禁「因子域」）")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--fast", action="store_true", help="小窗口（门禁用，默认）")
+    mode.add_argument("--full", action="store_true", help="2022~2026 全区间（交付用）")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+
+    if not EXE.exists():
+        print(f"FAIL：制品不存在 {EXE}（先 build.py build --release）")
+        return 1
+    w = FULL if a.full else FAST
+    window_s, window_c = w["start"], w["end"]
+
+    res: dict = {"mode": "full" if a.full else "fast", "window": [window_s, window_c]}
+    print(f"因子域对拍（{'full' if a.full else 'fast'}）：面板 {window_s}~{window_c}｜"
+          f"IC {w['ic_start']}~{w['ic_end']} × {w['codes']} 只")
+
+    ok1, m1 = check_static_gate()
+    print(f"  ① 静态门+负向  {'PASS' if ok1 else 'FAIL'}：{m1}")
+    res["static_gate"] = {"ok": ok1, "detail": m1}
+
+    ok2, d2 = check_panel(w)
+    print(f"  ② 面板装配    {'PASS' if ok2 else 'FAIL'}：{json.dumps(d2, ensure_ascii=False)[:220]}")
+    res["panel"] = {"ok": ok2, **d2}
+
+    ok3, d3 = check_ic(w)
+    print(f"  ③ IC 口径     {'PASS' if ok3 else 'FAIL'}：{json.dumps(d3, ensure_ascii=False)[:220]}")
+    res["ic"] = {"ok": ok3, **d3}
+
+    all_ok = ok1 and ok2 and ok3
+    print(f"判读 {'PASS' if all_ok else 'FAIL'}：因子域 3/3 判据"
+          f"（{'全过' if all_ok else '见上'}）；静态门/面板装配/IC 口径")
+    if a.json:
+        print(json.dumps({"ok": all_ok, **res}, ensure_ascii=False, indent=2))
+    return 0 if all_ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

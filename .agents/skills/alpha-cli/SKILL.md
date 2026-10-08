@@ -1,0 +1,82 @@
+---
+name: alpha-cli
+description: 'A-data 因子(alpha)研究系统驱动手册(E:\A-data，md_tools alpha + alpha_ops/alpha_panel/alpha_bench)。本技能应在用户要求"加个因子/写个 alpha/因子库有什么/因子能不能用/这个因子有效吗"、"算因子值/对拍因子/因子 IC/IR/分层/严格门"、"跑因子 bench/因子报告在哪/因子指纹"、"因子金标/对拍不合格/因子引擎报错"，或提到 md_tools alpha、alpha/zoo、alpha.jsonl、rank IC、严格门、OPSET_VERSION、vwap=amount/vol 时使用。行情数据与日更走 data-cli；策略文件与回测走 strategy-dev/backtest-cli；"因子"在本仓旧义指复权因子 adj_factor（那是 biz.raw_adj_factor，不是本系统）。'
+whenToUse: '当用户说「加因子/写 alpha/因子清单/算因子/因子对拍/IC IR/分层/严格门/因子 bench/因子报告/因子指纹」等，或 Agent 需要驱动 md_tools alpha、改 scripts\md_tools\alpha\zoo\*.jsonl、判"某因子能不能用"时。'
+---
+
+# A-data 因子(alpha)研究系统驱动手册(alpha-cli)
+
+> 代码正本 `scripts\md_tools\src\alpha.rs`(DSL/注册表/静态门/CLI) + `alpha_ops.rs`(算子核) +
+> `alpha_panel.rs`(面板装配) + `alpha_bench.rs`(评估层) + `alpha_golden.rs`(跨仓金标对拍)。
+> 定义数据 `scripts\md_tools\alpha\zoo\*.jsonl`；详细口径 `.agents\docs\因子系统.md`。
+> envelope 与退出码契约 `.agents\docs\CLI接口规范.md`(与数据层同契约)。
+
+## 0. 铁律(违反必错或必翻车)
+
+1. **命名消歧**:本仓「因子」**旧义** = 复权因子 `adj_factor`(`biz.raw_adj_factor`);
+   本系统一律叫 **alpha**。用户说"因子"时先判是哪一层,别把两件事混在一起。
+2. **`vwap = amount / vol`**(本仓 `vol` 单位=股、`amount` 单位=元 —— R1 全市场实测:
+   与原始价中位相对偏离 0.54%)。⚠️ **不要照抄参考仓的 `amount*1000/(vol*100+1)`** ——
+   那是 tushare「手/千元」口径,在本仓差 **10 倍**(实测 902.7%)。
+3. **金标对拍不是 CLI 而是 Rust 测试**:`cargo test` 里的 `all_23_goldens_match_reference_implementation`
+   (金标来自 `HKUDS/Vibe-Trading`@`9a27a6e7`,MIT,见 `alpha\fixtures\goldens\NOTICE`)。
+   ⇒ **改了算子核必须跑 `build.py test --release`**,别只看 `alpha check`。
+4. **`OPSET_VERSION` 是因子指纹的一部分**:任何算子语义变更都要递增它
+   (指纹 = `sha256(id ‖ 0x1f ‖ formula_text ‖ 0x1f ‖ OPSET_VERSION)`) ⇒ 历史 IC 报告自动失效。
+5. **不加 Rust 依赖**(仓规):指纹用的 SHA-256 是自实现的;引依赖会触发 DuckDB C++ 冷编。
+6. **fail-closed**:`--market` 只收 `ashare`、`--freq` 只收 `day`(crypto 二期),
+   未实现值一律 `bad_args` rc=2,**不静默跳过**。池水位落后事实层 >5 天 ⇒ `rejected` rc=1。
+7. **口径分叉优先登记,禁止调容差掩盖**:与参考仓的差异必须逐条写进
+   `alpha\LICENSE-NOTICE.md` 或对拍记录的"例外登记",并说明量级。
+
+## 1. 命令路由
+
+| 命令 | 用途 | 关键参数 | 退出码 |
+|:--|:--|:--|:--|
+| `alpha list [--zoo Z] [--theme T] [--universe U] [--limit N] [--json]` | 因子清单 | 4 个 zoo:alpha101/gtja191/qlib158/academic | 0 |
+| `alpha show <id> [--brief] [--json]` | 单因子详情(公式/依赖列/暖机/来源) | | 0/2 |
+| `alpha check [--smoke] [--zoo Z] [--alpha ID] [--json]` | **静态门**(禁未来函数/列齐备/暖机/ID/唯一性);`--smoke` 真跑合成面板(20×300)三条硬门 | 不过 ⇒ rc=1 | 0/1/2 |
+| `alpha panel --out F.csv\|.parquet [--pool P\|--codes F] [--universe-mode daily\|static]` | 面板装配导出(对拍/排查) | `--start/--end/--min-listed-days/--limit-days/--limit-codes/--sample-seed` | 0/1/2/3 |
+| `alpha compute --alpha ID --out F.csv\|.parquet [...]` | 单因子算值(long `ts_code,date,value`;**已按契约遮 universe**) | 同上 | 0/1/2/3 |
+| `alpha bench [--zoo Z\|--alphas a,b] [...] [--strict] [--oos-split D] [--horizons 1,5,20] [--horizon 5] [--groups 5]` | 批量评估:rank IC/IR + 分层 + 随机对照 + 严格门 + 指纹 + run 产物 | `--sort ir\|ic_mean\|t`、`--top N`、`--out-dir D`(默认 `报告/因子`) | 0/1/2/3 |
+| `alpha compare <id1> <id2> [...] [--sort KEY]` | 多因子同判据对比(排序键 = **主期限**口径) | 同 bench | 0/1/2/3 |
+
+退出码:`0` 正常 / `1` 判据不过(负向夹具、静态门、池水位) / `2` 参数错 / `3` 运行错。
+
+## 2. 评估口径(读数前必须知道)
+
+- **远期收益** = `后复权开盘[T+1+H] / 后复权开盘[T+1] - 1`(总收益,含除权除息;入场价取 T+1 ⇒ 不看未来)。
+- **有效样本** = 因子有限 ∧ 收益有限 ∧ `in_universe` ∧ **入场日可交易**(原始价非一字板/非停牌) ∧ 当日截面 ≥ `--min-names`(缺样本**丢弃**,不填 0)。
+- **rank IC** = 逐日因子与收益各自求秩后的 Pearson;`mean/std(ddof=1)/t/IR/IC>0`。
+- **严格门**(`--strict`) = 与随机对照(截面内 shuffle,默认 5 seeds)**配对 t** + OOS 70/30;
+  阈值默认 2.0,**全量 >100 因子自动抬到 3.5**;分类 `confirmed_alive/train_only/reversed_strict/noise`。
+- **A 股常见"严格反号"**:实测 23 个里有 10 个 `reversed_strict` —— 文献因子原方向失效是**已知现象**,不是 bug。
+- ⚠️ **多重检验未做**(v1 只报 `n_trials`)、**未建模**:精确涨跌幅/ST/行业市值中性/成本/T+1/流通市值
+  —— 产物 `report.md` 与 `_provenance.json` 里逐条写着,**下结论前先读这两块**。
+
+## 3. 产物与复现
+
+`报告/因子/<run_id>/` = `report.md`(人读) · `bench.json`(机器) · `rows.csv`(逐因子,6 位小数) ·
+`panel_meta.json`(池/水位/采样/未建模) · `_provenance.json`(阈值/种子/指纹/n_trials) ·
+`ic_series/*.csv`(top N 逐日 IC) · `group_equity/*.csv`(top N 分层净值)。
+`run_id = alpha_bench_<zoo|sel>_<start>_<end>_<UTC时间戳>`。**同参数 + 同算子版本 ⇒ 逐位可复现**。
+
+## 4. 对拍与门禁
+
+- 门禁第 18 域「因子域」= `python scripts\v2\质检\因子对拍.py --fast`(实测 9s,rc=0):
+  ① 静态门正向 23/23 **且**负向夹具 10/10 rc=1(负向不红 = 静态门是摆设)
+  ② 面板装配 vs 策略层 `apps\strategy\sources.py`(键集双向 0 差 + 逐列值相等)
+  ③ IC 口径 vs 独立 pandas 实现(逐日 IC ≤1e-9)。
+- 交付/发版用 `--full`(2022~2026 × 300 只)。对拍记录在 `工作区\因子系统_20261008\对拍记录_S*.md`。
+
+## 5. 已知陷阱
+
+1. **面板装配的 `list_date` 是 8 位整数**(`20240119`)不是 DATE —— 与 ISO 日期做字符串比较会让
+   **2024 年后上市的新股整体被判"未上市"**(已修,但改装配代码时要记得)。*`list_date` 是股票上市日，不是池成员起始日；上市满 N 交易日一律用**完整交易日历**算，不能用采样窗口位置。*
+2. **`alpha compute` 的输出已遮 universe**(遮罩外恒 NaN);拿去和未遮罩的第三方实现对拍会得到假差异。
+3. **退化窗口必须精确判恒值**(`is_constant`):`Σw/n` 未必还原原值(0.4 非二进制精确) ⇒
+   两遍法方差会得到 `1e-34 > 0` 的假方差,把无定义的相关系数算成有限值。
+4. **比较门对 NaN 是严格传播**(返回 NaN),而参考仓的 `.astype(float)` 把 NaN 比较当假值(→0.0):
+   需要后者时用 `to_float` **显式**包裹,**不要**为单个因子放松全局语义。
+5. **源码改动一律走 edit/write 工具**:用 shell 重定向回写会把 UTF-8 中文写成 `?`(不可逆,实测踩过)。
+6. `clippy`/`test` **不产出 release exe** —— 改完文案要 `build.py build --release` 才是你看的那份输出。
