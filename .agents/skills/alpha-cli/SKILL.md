@@ -52,7 +52,7 @@ whenToUse: '当用户说「加因子/写 alpha/因子清单/算因子/因子对�
 - **严格门**(`--strict`) = 与随机对照(截面内 shuffle,默认 5 seeds)**配对 t** + OOS 70/30;
   阈值默认 2.0,**全量 >100 因子自动抬到 3.5**;分类 `confirmed_alive/train_only/reversed_strict/noise`。
 - **A 股常见"严格反号"**:实测 23 个里有 10 个 `reversed_strict` —— 文献因子原方向失效是**已知现象**,不是 bug。
-- ⚠️ **多重检验未做**(v1 只报 `n_trials`)、**未建模**:精确涨跌幅/ST/行业市值中性/成本/T+1/流通市值
+- ⚠️ **多重检验=BH-FDR 已实现并报告**(`rows.csv` 的 `p_value/q_bh/reject_bh`;分类列仍是**校正前**口径;deflated Sharpe 未做)、**未建模**:精确涨跌幅/ST/行业市值中性/成本/**T+0 日内卖出**(T+1 卖出约束在评估口径下**自动满足**:T+1 入场、T+1+H 出场,H>=1 ⇒ 最早 T+2 卖出)/流通市值
   —— 产物 `report.md` 与 `_provenance.json` 里逐条写着,**下结论前先读这两块**。
 
 ## 3. 产物与复现

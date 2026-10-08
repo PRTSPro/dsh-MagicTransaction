@@ -121,20 +121,27 @@ fn usage_text() -> String {
                 check [--zoo Z] [--alpha ID] [--smoke] [--zoo-dir D] [--json]
                 panel   --out FILE.csv|.parquet [--pool P | --codes FILE] [--universe-mode daily|static]
                         [--start D] [--end D] [--min-listed-days N] [--limit-days N] [--limit-codes N]
-                        [--sample-seed N] [--json]     面板装配导出（对拍/排查用）
+                        [--sample-seed N] [--allow-static-pit] [--allow-partial-coverage] [--json]
+                                                        面板装配导出（对拍/排查用）
+                        ⚠️ --limit-days 只裁**评估日**（IC/净值只在这些日子复利），**不改滚动窗口**；
+                           --allow-static-pit / --allow-partial-coverage 是**显式承担风险**的开关
+                           （默认 fail-closed：static 池跑 pit、池区间覆盖不全 ⇒ 拒跑 rc=2）
                 compute --alpha ID --out FILE.csv|.parquet [同上池/区间/采样参数] [--json]
-                                                       单因子算值（long: ts_code,date,value）
+                                                        单因子算值（long: ts_code,date,value）
                 bench   [--zoo Z | --alphas a,b] [--pool P | --codes FILE] [--start D] [--end D]
                         [--horizons 1,5,20] [--horizon 5] [--groups 5] [--min-names 5]
-                        [--strict] [--oos-split D] [--random-seeds 5] [--seed 42]
-                        [--strict-t T] [--min-ic-count N] [--top N] [--sort ir|ic_mean|t]
+                        [--strict] [--oos-split D | --oos-folds K] [--random-seeds 5] [--seed 42]
+                        [--strict-t T] [--min-ic-count N] [--fdr-alpha A] [--top N] [--sort ir|ic_mean|t]
                         [--out-dir D] [--limit-days N] [--limit-codes N] [--json]
-                                                       批量评估：rank IC/IR + 分层组合 + 严格门 +
-                                                       随机对照 + 因子指纹 + run 产物（报告/因子/<run_id>/）
+                                                        批量评估：rank IC/IR + 分层组合 + 严格门 + 随机对照
+                                                        + 多折 OOS + BH-FDR + 因子/数据域指纹 + run 产物
                 compare <id1> <id2> [...] [同上参数] [--sort KEY] [--json]
-                                                       多因子同判据对比（排序键 = 主期限口径）
-                (因子(alpha)研究系统：S6 已含 DSL + 注册表 + 静态门 + 算子核 + 金标对拍 + 面板装配
-                 + bench/compare；--smoke 在确定性合成面板(20×300，非真数据)上真跑一遍；
+                                                        多因子同判据对比（排序键 = 主期限口径）
+                runs    list  [--dir D] [--json]        列 run 台账（磁盘为准，合并 报告/因子/_台账.jsonl）
+                        prune --keep N [--dir D] [--yes] 保留最新 N 个；缺省 dry-run；--keep 0 不删任何东西
+                (因子(alpha)研究系统：DSL + 注册表 + 静态门 + 算子核（OPSET 0.3.1-s4）+ 金标对拍
+                 + 算子边界 oracle（50 例 / 38 算子）+ 面板装配 + bench/compare + run 台账；
+                 --smoke 在确定性合成面板(20×300，非真数据)上真跑一遍；
                  vwap = amount/vol（本仓 vol=股、amount=元，R1 实测；勿抄参考仓的 tushare 公式）；
                  命名消歧：本仓「因子」旧指复权因子 adj_factor，新系统一律叫 alpha；
                  默认 zoo 目录 scripts/md_tools/alpha/zoo)
