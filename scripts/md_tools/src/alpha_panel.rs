@@ -711,6 +711,51 @@ pub fn tradable_mask(panels: &Panels) -> Result<Grid, String> {
     Ok(g)
 }
 
+/// 读**基准指数**的开盘价并按面板日期对齐（缺该交易日 ⇒ NaN）；返回 `(价格, 缺失天数)`。
+///
+/// ⚠️ 用 `open` 而非 `close`：本仓因子前瞻收益是**开盘→开盘**（`p[t+1+H]/p[t+1] − 1`），
+/// 基准必须同口径 —— 否则"超额"里会混进半根 bar 的口径差，看起来像 alpha。
+/// 指数库 `idx.idx_day`（19 只：宽基 + 中证行业；**无中证全指**，最宽为 000300/000905）。
+pub fn benchmark_opens(
+    conn: &Connection,
+    code: &str,
+    dates: &[String],
+) -> Result<(Vec<f64>, usize), String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT CAST(trade_date AS VARCHAR), open FROM idx.idx_day \
+             WHERE ts_code = ? ORDER BY trade_date",
+        )
+        .map_err(|e| format!("基准查询准备失败：{e}"))?;
+    let rows = stmt
+        .query_map([code], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
+        })
+        .map_err(|e| format!("基准查询失败：{e}"))?;
+    let mut m: std::collections::BTreeMap<String, f64> = std::collections::BTreeMap::new();
+    for r in rows {
+        let (d, o) = r.map_err(|e| e.to_string())?;
+        m.insert(d, o);
+    }
+    if m.is_empty() {
+        return Err(format!(
+            "基准 `{code}` 在 idx.idx_day 无数据（可选：000001.SH/000300.SH/000905.SH/000852.SH/399006.SZ 及 000910~000919.SH 行业指数）"
+        ));
+    }
+    let mut out = Vec::with_capacity(dates.len());
+    let mut miss = 0usize;
+    for d in dates {
+        match m.get(d) {
+            Some(v) => out.push(*v),
+            None => {
+                out.push(f64::NAN);
+                miss += 1;
+            }
+        }
+    }
+    Ok((out, miss))
+}
+
 /// 把宽矩阵按 long 格式（`ts_code,date,<列…>`）导出为 CSV；`.parquet` 时先用 duckdb 转。
 ///
 /// **流式写**（`BufWriter`）：全市场 10 年有 1500 万行，先拼成一个 String 会额外吃几百 MB

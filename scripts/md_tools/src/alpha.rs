@@ -1372,6 +1372,8 @@ struct BenchArgs {
     fdr_alpha: f64,
     /// P0：每期持仓数（None = 整组的全部成员；看板"前 N 只"视图）
     hold_n: Option<usize>,
+    /// P0：基准指数代码（`idx.idx_day` 的 ts_code；默认沪深300）
+    benchmark: String,
     random_seeds: usize,
     seed: u64,
     strict_t: f64,
@@ -1396,6 +1398,7 @@ fn parse_bench_args(
     let mut oos_folds: usize = 1;
     let mut fdr_alpha: f64 = 0.05;
     let mut hold_n: Option<usize> = None;
+    let mut benchmark = String::from("000300.SH");
     let mut random_seeds = alpha_bench::RANDOM_SEEDS_DEFAULT;
     let mut seed = alpha_bench::BASE_SEED_DEFAULT;
     let mut strict_t = alpha_bench::STRICT_T_DEFAULT;
@@ -1511,6 +1514,13 @@ fn parse_bench_args(
                 hold_n = Some(n);
                 i += 2;
             }
+            "--benchmark" => {
+                benchmark = take_val(args, i + 1, "--benchmark")?;
+                if benchmark.trim().is_empty() {
+                    return Err("bad_args: --benchmark 不能为空（如 000300.SH）".into());
+                }
+                i += 2;
+            }
             "--random-seeds" => {
                 let v = take_val(args, i + 1, "--random-seeds")?;
                 random_seeds = v
@@ -1619,6 +1629,7 @@ fn parse_bench_args(
             oos_folds,
             fdr_alpha,
             hold_n,
+            benchmark,
             random_seeds,
             seed,
             strict_t,
@@ -1696,6 +1707,10 @@ struct BenchRow {
     side_stats: Vec<Value>,
     /// P0：两侧组合的逐日成员（用于落 `holdings/*.csv` 与调仓差分）
     side_series: Vec<alpha_bench::SidePortfolio>,
+    /// P0：净值级绩效（非重叠为主 + 基准超额 + 重叠参照）
+    perf: Value,
+    /// P0：逐期明细 `(日期下标, 是否非重叠, top 收益, bottom 收益, 基准收益)`
+    perf_rows: Vec<(usize, bool, f64, f64, f64)>,
     /// 严格门的全样本配对 t 与 IC 天数（R-10 用它算 p 值；非严格模式不用）
     t_full: f64,
     ic_count: usize,
@@ -1787,6 +1802,28 @@ fn bench_run(
     let t0 = std::time::Instant::now();
     let panels = alpha_panel::assemble(&conn, &req)?;
     warn_partial_coverage(&panels);
+
+    // ── P0-2 基准：指数库 idx 未必在（缺则**显式降级**为 NaN 并记 provenance，不让 bench 整体失败）
+    let idx_attach_err = crate::lake_attach(&conn, "idx", "idx", false).err();
+    let (bench_px, bench_miss, bench_err) = if idx_attach_err.is_none() {
+        match alpha_panel::benchmark_opens(&conn, &a.benchmark, &panels.dates) {
+            Ok((px, miss)) => (Some(px), miss, None),
+            Err(e) => (None, 0usize, Some(e)),
+        }
+    } else {
+        (
+            None,
+            0usize,
+            Some(
+                idx_attach_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "idx 挂载失败".into()),
+            ),
+        )
+    };
+    let bench_fwd: Option<Vec<f64>> = bench_px
+        .as_ref()
+        .map(|px| alpha_bench::series_forward_returns(px, a.primary));
     let tradable = alpha_panel::tradable_mask(&panels)?;
     let uni = panels
         .grids
@@ -1966,6 +2003,102 @@ fn bench_run(
             }));
         }
 
+        // ── P0-2 净值级绩效：**非重叠口径为主**（每 H 个评估日取一个 ⇒ 近似"每 H 日调仓一次"），
+        // 重叠口径（逐日复利）会把同一段行情重复计入 ⇒ 夏普高估，只作参考并显式标注。
+        let eval_dates: Vec<usize> = g.dates.clone();
+        let nl_idx = alpha_bench::nonoverlap_pick(eval_dates.len(), a.primary);
+        let ppy = 244.0 / a.primary as f64;
+        let gmap: std::collections::BTreeMap<usize, Vec<f64>> =
+            g.group_returns.iter().cloned().collect();
+        let take_series = |group: usize| -> Vec<f64> {
+            eval_dates
+                .iter()
+                .map(|d| {
+                    gmap.get(d)
+                        .and_then(|v| v.get(group))
+                        .copied()
+                        .unwrap_or(f64::NAN)
+                })
+                .collect()
+        };
+        let bench_series: Vec<f64> = match &bench_fwd {
+            Some(b) => eval_dates
+                .iter()
+                .map(|d| *b.get(*d).unwrap_or(&f64::NAN))
+                .collect(),
+            None => vec![f64::NAN; eval_dates.len()],
+        };
+        let finite =
+            |v: &[f64]| -> Vec<f64> { v.iter().copied().filter(|x| !x.is_nan()).collect() };
+        // ⚠️ **公平性**：top / bottom / 基准必须落在**同一批非重叠期**上比较 ——
+        // 否则"某侧少了几期"会让年化/夏普不可比（实测 alpha101_001 top 28 期 vs bottom 34 期）。
+        let top_all = take_series(hi_g);
+        let bot_all = take_series(lo_g);
+        let common: Vec<usize> = nl_idx
+            .iter()
+            .copied()
+            .filter(|i| {
+                !top_all[*i].is_nan() && !bot_all[*i].is_nan() && !bench_series[*i].is_nan()
+            })
+            .collect();
+        let pick = |v: &[f64]| -> Vec<f64> { common.iter().map(|i| v[*i]).collect() };
+        let mut perf = serde_json::Map::new();
+        for (side, series) in [("top", &top_all), ("bottom", &bot_all)] {
+            let p_nl = alpha_bench::perf_from_returns(&pick(series), ppy);
+            let p_all = alpha_bench::perf_from_returns(&finite(series), ppy);
+            perf.insert(
+                side.to_string(),
+                json!({
+                    "n_nonoverlap": p_nl.n, "total": p_nl.total, "ann": p_nl.ann,
+                    "vol": p_nl.vol, "sharpe": p_nl.sharpe, "mdd": p_nl.mdd, "win_rate": p_nl.win_rate,
+                    "dropped_nan": series.len() - finite(series).len(),
+                    "overlapping_ann": p_all.ann, "overlapping_sharpe": p_all.sharpe,
+                }),
+            );
+        }
+        let b_nl = pick(&bench_series);
+        let b_perf = alpha_bench::perf_from_returns(&b_nl, ppy);
+        perf.insert(
+            "benchmark".to_string(),
+            json!({
+                "code": a.benchmark, "n_nonoverlap": b_perf.n, "total": b_perf.total,
+                "ann": b_perf.ann, "vol": b_perf.vol, "sharpe": b_perf.sharpe, "mdd": b_perf.mdd,
+                "missing_days_in_panel": bench_miss,
+                "error": bench_err,
+            }),
+        );
+        for side in ["top", "bottom"] {
+            let ann = perf[side]["ann"].as_f64().unwrap_or(f64::NAN);
+            let ex = ann - b_perf.ann;
+            if let Some(Value::Object(m)) = perf.get_mut(side) {
+                m.insert("excess_ann_vs_benchmark".into(), json!(ex));
+            }
+        }
+        perf.insert("periods_per_year".to_string(), json!(ppy));
+        perf.insert(
+            "nonoverlap_note".to_string(),
+            json!(
+                "非重叠口径 = 每 H 个评估日取一个（近似每 H 日调仓）；重叠口径仅作参考（夏普会被高估）；\
+                 top/bottom/基准用**同一批非重叠期**（三侧均非 NaN）以保证可比"
+            ),
+        );
+        perf.insert("common_periods".to_string(), json!(common.len()));
+        let perf_json = Value::Object(perf);
+        // 逐期明细（落 `perf/<id>.csv`）：日期 / 是否非重叠 / 三侧期收益
+        let perf_rows: Vec<(usize, bool, f64, f64, f64)> = eval_dates
+            .iter()
+            .enumerate()
+            .map(|(i, d)| {
+                (
+                    *d,
+                    nl_idx.contains(&i),
+                    top_all[i],
+                    bot_all[i],
+                    bench_series[i],
+                )
+            })
+            .collect();
+
         rows.push(BenchRow {
             id: def.id.clone(),
             per_h,
@@ -1981,6 +2114,8 @@ fn bench_run(
             fold_stats,
             side_stats,
             side_series,
+            perf: perf_json,
+            perf_rows,
             ic_primary: primary_ic,
             t_full,
             ic_count,
@@ -2089,10 +2224,13 @@ fn bench_run(
     for h in &a.horizons {
         rows_csv.push_str(&format!(",ic_mean_h{h},t_h{h},n_h{h}"));
     }
-    // ⚠️ 列序必须与下面的行写入**逐列一致**：id..folds → 各期限 → p/q/reject → fingerprint
+    // ⚠️ 列序必须与下面的行写入**逐列一致**：
+    // id..folds → 各期限 → 换手/重合(6) → 绩效(10) → p/q/reject(3) → 指纹(3)
     rows_csv.push_str(
         ",turnover_ann_top,overlap_top,hold_n_top,\
                        turnover_ann_bottom,overlap_bottom,hold_n_bottom,\
+                       bench_code,bench_ann,perf_ann_top,perf_sharpe_top,perf_mdd_top,excess_ann_top,\
+                       perf_ann_bottom,perf_sharpe_bottom,excess_ann_bottom,perf_n_nonoverlap,\
                        p_value,q_bh,reject_bh,domain_fingerprint,run_fingerprint,fingerprint\n",
     );
     for (ri, r) in rows.iter().enumerate() {
@@ -2178,6 +2316,30 @@ fn bench_run(
                 f("hold_n_mean")
             ));
         }
+        // P0-2：绩效（非重叠口径；基准与超额）
+        {
+            let pf = &r.perf;
+            let g = |path: &[&str]| -> f64 {
+                let mut v = pf;
+                for p in path {
+                    v = &v[*p];
+                }
+                v.as_f64().unwrap_or(f64::NAN)
+            };
+            rows_csv.push_str(&format!(
+                ",{},{:.6},{:.6},{:.4},{:.4},{:.6},{:.6},{:.4},{:.6},{}",
+                a.benchmark,
+                g(&["benchmark", "ann"]),
+                g(&["top", "ann"]),
+                g(&["top", "sharpe"]),
+                g(&["top", "mdd"]),
+                g(&["top", "excess_ann_vs_benchmark"]),
+                g(&["bottom", "ann"]),
+                g(&["bottom", "sharpe"]),
+                g(&["bottom", "excess_ann_vs_benchmark"]),
+                g(&["top", "n_nonoverlap"]) as i64,
+            ));
+        }
         // R-10：p 值 / BH 校正后 q / 是否拒绝（α 见 provenance）
         match p_vals.get(ri) {
             Some(p) if !p.is_nan() => {
@@ -2205,6 +2367,14 @@ fn bench_run(
         "opset_version": alpha_ops::OPSET_VERSION,
         "data_domain": domain,
         "domain_fingerprint": domain_fp,
+        // P0-2：基准与口径必须落盘（否则"超额多少、跟谁比、缺几天"无从复核）
+        "benchmark": {
+            "code": a.benchmark,
+            "source": "idx.idx_day.open（与前瞻期同口径 p[t+1+H]/p[t+1]−1）",
+            "missing_days_in_panel": bench_miss,
+            "error": bench_err,
+            "note": "指数库无中证全指；最宽为 000300.SH/000905.SH。基准是**选择**，不是默认真理",
+        },
         "fingerprint_formula": {
             "definition": "sha256(id ‖ 0x1f ‖ formula_text ‖ 0x1f ‖ OPSET_VERSION)",
             "domain": "sha256(data_domain)",
@@ -2305,6 +2475,41 @@ fn bench_run(
                     }
                 }
                 std::fs::write(ho_dir.join(format!("{}.csv", r.id)), s)?;
+            }
+            // P0-2：逐期净证明细（**净值只在非重叠期复利**，与年化/夏普口径一致；
+            // 重叠行仍输出当期收益与"到目前为止的非重叠净值"，便于对账）
+            {
+                let pf_dir = run_dir.join("perf");
+                std::fs::create_dir_all(&pf_dir)?;
+                let mut s = String::from(
+                    "date,is_nonoverlap,top_ret,bottom_ret,bench_ret,top_nav,bottom_nav,bench_nav\n",
+                );
+                let (mut nt, mut nb, mut nm) = (1.0f64, 1.0f64, 1.0f64);
+                for (d, is_nl, t, b, bm) in &r.perf_rows {
+                    if *is_nl {
+                        if !t.is_nan() {
+                            nt *= 1.0 + t;
+                        }
+                        if !b.is_nan() {
+                            nb *= 1.0 + b;
+                        }
+                        if !bm.is_nan() {
+                            nm *= 1.0 + bm;
+                        }
+                    }
+                    s.push_str(&format!(
+                        "{},{},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6}\n",
+                        panels.dates[*d],
+                        i32::from(*is_nl),
+                        t,
+                        b,
+                        bm,
+                        nt,
+                        nb,
+                        nm
+                    ));
+                }
+                std::fs::write(pf_dir.join(format!("{}.csv", r.id)), s)?;
             }
             // 多折 OOS 逐折明细（K>1 才有）：折号 / 测试天数 / 测试 t / 训练 t
             if !r.fold_stats.is_empty() {
@@ -2416,6 +2621,92 @@ fn bench_run(
             "\n> ⚠️ 上表含**空组**因子（`n/a(非空组仅k)`）：并列过多或因子近恒值 ⇒ 分位数分不出 G 组。\n\
              > 本仓约定：极差只用**非空极端组**，非空组 < 2 时判 `NaN`（**不是 0** —— 0 会伪装成中性）。\n\
              > 明细见 `rows.csv` 的 `groups_used / spread_groups / empty_groups` 三列。\n",
+        );
+    }
+    // ── P0-2 组合视角（换手/重合/绩效 + 基准超额）：看板级"能不能交易"的核心读数
+    {
+        let g = |pv: &Value, path: &[&str]| -> f64 {
+            let mut v = pv;
+            for p in path {
+                v = &v[*p];
+            }
+            v.as_f64().unwrap_or(f64::NAN)
+        };
+        md.push_str("\n## 组合视角（P0：换手 / 绩效 / 基准超额）\n\n");
+        md.push_str(&format!(
+            "基准 = `{}`（`idx.idx_day.open`，与前瞻期同口径；缺 {} 个交易日）。\
+             **绩效以非重叠口径为主**（每 H={} 个评估日取一个 ⇒ 近似每 H 日调仓一次）；\
+             重叠口径（逐日复利）会把同一段行情重复计入 ⇒ 夏普高估，仅作参考。\n\n",
+            a.benchmark, bench_miss, a.primary
+        ));
+        md.push_str("| 因子 | 侧 | 年化 | 超额年化 | 夏普 | 最大回撤 | 年化换手 | 持仓重合 | 非重叠期数 |\n");
+        md.push_str("|:--|:--|--:|--:|--:|--:|--:|--:|--:|\n");
+        for r in ranked.iter() {
+            let pf = &r.perf;
+            for side in ["top", "bottom"] {
+                let st = r
+                    .side_stats
+                    .iter()
+                    .find(|v| v["side"].as_str() == Some(side))
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let fmt = |v: f64| {
+                    if v.is_nan() {
+                        "n/a".to_string()
+                    } else {
+                        format!("{:.2}%", v * 100.0)
+                    }
+                };
+                md.push_str(&format!(
+                    "| {} | {} | {} | {} | {:.2} | {} | {:.1} | {:.3} | {} |\n",
+                    r.id,
+                    side,
+                    fmt(g(pf, &[side, "ann"])),
+                    fmt(g(pf, &[side, "excess_ann_vs_benchmark"])),
+                    g(pf, &[side, "sharpe"]),
+                    fmt(g(pf, &[side, "mdd"])),
+                    st["turnover_ann"].as_f64().unwrap_or(f64::NAN),
+                    st["overlap_mean"].as_f64().unwrap_or(f64::NAN),
+                    g(pf, &[side, "n_nonoverlap"]) as i64
+                ));
+            }
+        }
+        md.push_str(&format!(
+            "\n基准自身：年化 {} / 夏普 {:.2} / 最大回撤 {}。\n",
+            {
+                let v = g(
+                    &ranked
+                        .first()
+                        .map(|r| r.perf.clone())
+                        .unwrap_or_else(|| json!({})),
+                    &["benchmark", "ann"],
+                );
+                if v.is_nan() {
+                    "n/a".to_string()
+                } else {
+                    format!("{:.2}%", v * 100.0)
+                }
+            },
+            ranked
+                .first()
+                .map(|r| g(&r.perf, &["benchmark", "sharpe"]))
+                .unwrap_or(f64::NAN),
+            {
+                let v = ranked
+                    .first()
+                    .map(|r| g(&r.perf, &["benchmark", "mdd"]))
+                    .unwrap_or(f64::NAN);
+                if v.is_nan() {
+                    "n/a".to_string()
+                } else {
+                    format!("{:.2}%", v * 100.0)
+                }
+            }
+        ));
+        md.push_str(
+            "\n> ⚠️ **交易成本未建模**（见下方未建模清单）：年化换手几十倍时，成本会吃掉大部分价差。\n\
+             > ⚠️ 超额 = 组合年化 − 基准年化（同一非重叠日期网格、同一 H 期），**不是**信息比率/回归 alpha。\n\
+             > ⚠️ 指数库没有中证全指：跑 `all_listed` 池时 000300 只是**替代基准**，口径差异会影响超额。\n",
         );
     }
     md.push_str("\n## 未建模 / 未做（必须与结论一起读）\n\n");
@@ -2543,7 +2834,7 @@ fn cmd_bench(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     out(&format!(
-        "产物：{out_dir}（report.md / bench.json / rows.csv / panel_meta.json / _provenance.json / ic_series/ / group_equity/ / holdings/）"
+        "产物：{out_dir}（report.md / bench.json / rows.csv / panel_meta.json / _provenance.json / ic_series/ / group_equity/ / holdings/ / perf/）"
     ));
     std::fs::write(
         std::path::Path::new(&out_dir).join("bench.json"),

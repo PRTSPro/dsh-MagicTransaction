@@ -862,6 +862,129 @@ pub fn annualized_turnover(series: &[(usize, f64)], periods_per_year: f64) -> f6
     m * periods_per_year
 }
 
+// ════════════════════════════════════════════════════════════════ 净值级绩效（P0-2）
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PerfStat {
+    pub n: usize,
+    /// 累计收益（末净值 − 1）
+    pub total: f64,
+    /// 年化收益（按 `periods_per_year` 与给定期数复利折算）
+    pub ann: f64,
+    /// 期收益标准差（ddof=1）
+    pub vol: f64,
+    /// 夏普（无风险利率按 0；`mean/std × √periods_per_year`）
+    pub sharpe: f64,
+    /// 最大回撤（正数，0.25 = 回撤 25%）
+    pub mdd: f64,
+    /// 期收益为正的比例
+    pub win_rate: f64,
+}
+
+pub fn nav_from_returns(rets: &[f64]) -> Vec<f64> {
+    let mut nav = Vec::with_capacity(rets.len());
+    let mut cur = 1.0f64;
+    for r in rets {
+        cur *= 1.0 + r;
+        nav.push(cur);
+    }
+    nav
+}
+
+/// 最大回撤（正数）。空/单点 ⇒ 0。
+pub fn max_drawdown(nav: &[f64]) -> f64 {
+    let mut peak = f64::NEG_INFINITY;
+    let mut mdd = 0.0f64;
+    for v in nav {
+        if *v > peak {
+            peak = *v;
+        }
+        if peak > 0.0 {
+            let dd = 1.0 - v / peak;
+            if dd > mdd {
+                mdd = dd;
+            }
+        }
+    }
+    mdd
+}
+
+/// 期收益序列 ⇒ 绩效。`periods_per_year = 244 / H`（H = 前瞻期天数）。
+/// 期数 < 2 ⇒ 除累计外全 NaN（**不给 0** —— 0 会被误读成"零波动/零回撤"）。
+pub fn perf_from_returns(rets: &[f64], periods_per_year: f64) -> PerfStat {
+    let n = rets.len();
+    if n == 0 {
+        return PerfStat::default();
+    }
+    let nav = nav_from_returns(rets);
+    let total = nav[n - 1] - 1.0;
+    let ann = if total > -1.0 && periods_per_year > 0.0 {
+        (1.0 + total).powf(periods_per_year / n as f64) - 1.0
+    } else {
+        f64::NAN
+    };
+    if n < 2 {
+        return PerfStat {
+            n,
+            total,
+            ann,
+            vol: f64::NAN,
+            sharpe: f64::NAN,
+            mdd: max_drawdown(&nav),
+            win_rate: if rets[0] > 0.0 { 1.0 } else { 0.0 },
+        };
+    }
+    let mean = rets.iter().sum::<f64>() / n as f64;
+    let var = rets.iter().map(|r| (r - mean) * (r - mean)).sum::<f64>() / (n - 1) as f64;
+    let vol = var.sqrt();
+    let sharpe = if vol > 0.0 {
+        mean / vol * periods_per_year.sqrt()
+    } else {
+        f64::NAN
+    };
+    let win = rets.iter().filter(|r| **r > 0.0).count() as f64 / n as f64;
+    PerfStat {
+        n,
+        total,
+        ann,
+        vol,
+        sharpe,
+        mdd: max_drawdown(&nav),
+        win_rate: win,
+    }
+}
+
+/// 价格序列 ⇒ **H 日前瞻收益**（与本仓因子口径一致：`p[t+1+H]/p[t+1] − 1`，不看未来）。
+/// 不足 ⇒ NaN。用于把**基准指数**对齐到与组合完全相同的入场/出场日。
+pub fn series_forward_returns(price: &[f64], h: usize) -> Vec<f64> {
+    let n = price.len();
+    let mut out = vec![f64::NAN; n];
+    if h == 0 {
+        return out;
+    }
+    for (t, slot) in out.iter_mut().enumerate() {
+        let (entry, exit) = (t + 1, t + 1 + h);
+        if exit >= n {
+            continue;
+        }
+        let (a, b) = (price[entry], price[exit]);
+        if a.is_nan() || b.is_nan() || a == 0.0 {
+            continue;
+        }
+        *slot = b / a - 1.0;
+    }
+    out
+}
+
+/// **非重叠**抽样下标：每 `step` 个取一个（step = H）—— 判断"真能交易"的口径。
+/// 重叠口径（逐日复利）会把同一段行情重复计入，夏普被高估，故只作参考。
+pub fn nonoverlap_pick(n: usize, step: usize) -> Vec<usize> {
+    if step == 0 {
+        return (0..n).collect();
+    }
+    (0..n).step_by(step).collect()
+}
+
 // ════════════════════════════════════════════════════════════════ 多重检验（R-10）
 
 /// Lanczos 近似的 ln Γ(x)（g=7, n=9 系数）。自实现以遵守"md_tools 不引依赖"的仓规。
@@ -1245,6 +1368,45 @@ mod tests {
         assert!(select_prune(&[], 0).is_empty() && select_prune(&[], 3).is_empty());
         // 并列时间戳：以下标大者为新（确定性）
         assert_eq!(select_prune(&[7, 7, 7], 1), vec![0, 1]);
+    }
+
+    /// P0-2 回归：绩效指标手算锚点（累计/年化/波动/夏普/回撤/胜率）与边界（单期不给 0）。
+    #[test]
+    fn perf_statistics_match_hand_computed_values() {
+        let rets = [0.1, -0.05, 0.02];
+        let ppy = 48.8;
+        let p = perf_from_returns(&rets, ppy);
+        assert_eq!(p.n, 3);
+        let nav = nav_from_returns(&rets);
+        assert!((nav[2] - 1.0659).abs() < 1e-12);
+        assert!((p.total - 0.0659).abs() < 1e-12);
+        let mean: f64 = (0.1 - 0.05 + 0.02) / 3.0;
+        let var = ((0.1 - mean).powi(2) + (-0.05 - mean).powi(2) + (0.02 - mean).powi(2)) / 2.0;
+        assert!((p.vol - var.sqrt()).abs() < 1e-15);
+        assert!((p.sharpe - mean / var.sqrt() * ppy.sqrt()).abs() < 1e-12);
+        assert!((p.ann - (1.0659f64.powf(ppy / 3.0) - 1.0)).abs() < 1e-12);
+        assert!((p.win_rate - 2.0 / 3.0).abs() < 1e-15);
+        // 最大回撤 1.0→1.2→0.9→1.1 = (1.2−0.9)/1.2 = 0.25；单调上行 ⇒ 0
+        assert!((max_drawdown(&[1.0, 1.2, 0.9, 1.1]) - 0.25).abs() < 1e-15);
+        assert_eq!(max_drawdown(&[1.0, 1.1, 1.2]), 0.0);
+        // 单期：累计有定义，波动/夏普必须 NaN（**不是 0**）
+        let one = perf_from_returns(&[0.05], ppy);
+        assert!(one.vol.is_nan() && one.sharpe.is_nan());
+        assert!((one.total - 0.05).abs() < 1e-15);
+        // 空序列
+        assert_eq!(perf_from_returns(&[], ppy).n, 0);
+        // 零波动（收益全相同）⇒ 夏普无定义 ⇒ NaN
+        assert!(perf_from_returns(&[0.01, 0.01, 0.01], ppy).sharpe.is_nan());
+
+        // 基准前瞻收益必须与本仓因子同口径：p[t+1+H]/p[t+1]−1
+        let r = series_forward_returns(&[10.0, 11.0, 12.0, 13.0], 1);
+        assert!((r[0] - (12.0 / 11.0 - 1.0)).abs() < 1e-15);
+        assert!((r[1] - (13.0 / 12.0 - 1.0)).abs() < 1e-15);
+        assert!(r[2].is_nan() && r[3].is_nan());
+        // 非重叠抽样
+        assert_eq!(nonoverlap_pick(10, 3), vec![0, 3, 6, 9]);
+        assert_eq!(nonoverlap_pick(5, 1).len(), 5);
+        assert_eq!(nonoverlap_pick(3, 0).len(), 3);
     }
 
     /// P0 回归：换手率/重合度按**登记的定义**算（含规模变化、首期不产出）。
