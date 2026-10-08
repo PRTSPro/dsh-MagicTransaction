@@ -30,6 +30,7 @@ grep 全仓 `oracle|golden` 在 `engine.rs` **零命中**，唯一的跨实现�
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -80,15 +81,30 @@ def ok(desc: str, cond: bool, detail: object = "") -> None:
         print(f"  [FAIL] {desc}  {detail}")
 
 
+def _depfail(msg: str) -> int:
+    """依赖缺失 = 判据**未执行**（2026-10-08 新模块审查 L8-04）。
+
+    修复前：打印 `SKIP` + `结果：PASS=0 FAIL=0` + **rc=0** ⇒ `run_all.py` 汇总成
+    "全部套件通过 ✓"、门禁「策略层 10 套件」也绿，而"`engine.rs` ↔ `returns_oracle`
+    跨实现差分"这条**最关键的判据根本没跑**（审计原话：本轮最值得做的一件）。
+    现口径：默认 **rc=1**（缺依赖就是失败）；确实没有该环境的机器须**显式**
+    置 `ADATA_XCHECK_SKIP=1` 才降级为 SKIP(rc=0) —— 把"没验"变成一次有意选择。
+    """
+    if os.environ.get("ADATA_XCHECK_SKIP") == "1":
+        print(f"SKIP（ADATA_XCHECK_SKIP=1 显式降级）：{msg}")
+        print("结果：PASS=0 FAIL=0")
+        return 0
+    print(f"FAIL：{msg}")
+    print("  这是**判据未执行**，不是通过 —— 修依赖，或显式置 ADATA_XCHECK_SKIP=1")
+    print("结果：PASS=0 FAIL=1")
+    return 1
+
+
 def main() -> int:
     if not Path(EXE).exists():
-        print(f"SKIP：引擎二进制不存在 {EXE}（先 build.py build --release）")
-        print("结果：PASS=0 FAIL=0")
-        return 0
+        return _depfail(f"引擎二进制不存在 {EXE}（先 build.py build --release）")
     if not BIZ.exists():
-        print(f"SKIP：业务层 lake 不存在 {BIZ}")
-        print("结果：PASS=0 FAIL=0")
-        return 0
+        return _depfail(f"业务层 lake 不存在 {BIZ}")
 
     from strategy.pipeline import run_backtest_pipeline
 

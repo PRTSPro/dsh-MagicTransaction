@@ -30,6 +30,7 @@ oracle 从"权重 × 收益率"直接累乘净值，完全不碰撮合、费用�
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -59,16 +60,29 @@ def ok(desc: str, cond: bool, detail: object = "") -> None:
         print(f"  [FAIL] {desc}  {detail}")
 
 
+def _depfail(msg: str) -> int:
+    """依赖缺失 = 判据**未执行**（2026-10-08 新模块审查 L8-04）。
+
+    修复前：`SKIP` + `结果：PASS=0 FAIL=0` + **rc=0** ⇒ `run_all.py` 报"全部套件通过 ✓"，
+    而"加密口径 ↔ 参考实现逐例对拍（476 例）"根本没跑。现口径：默认 **rc=1**；
+    确无该环境的机器须显式置 `ADATA_XCHECK_SKIP=1` 才降级为 SKIP(rc=0)。
+    """
+    if os.environ.get("ADATA_XCHECK_SKIP") == "1":
+        print(f"SKIP（ADATA_XCHECK_SKIP=1 显式降级）：{msg}")
+        print("结果：PASS=0 FAIL=0")
+        return 0
+    print(f"FAIL：{msg}")
+    print("  这是**判据未执行**，不是通过 —— 修依赖，或显式置 ADATA_XCHECK_SKIP=1")
+    print("结果：PASS=0 FAIL=1")
+    return 1
+
+
 def main() -> int:
-    # 依赖守卫：引擎二进制与加密库缺一即 SKIP（语法类套件不依赖它们）
+    # 依赖守卫：引擎二进制与加密库缺一即判失败（语法类套件不依赖它们）
     if not Path(EXE).exists():
-        print(f"SKIP：引擎二进制不存在 {EXE}（先 build.py build --release）")
-        print("结果：PASS=0 FAIL=0")
-        return 0
+        return _depfail(f"引擎二进制不存在 {EXE}（先 build.py build --release）")
     if not Path(r"E:\A-data\ducklake_crypto\catalog.db").exists():
-        print("SKIP：ducklake_crypto 不存在")
-        print("结果：PASS=0 FAIL=0")
-        return 0
+        return _depfail("ducklake_crypto 不存在")
     OUT.mkdir(parents=True, exist_ok=True)
 
     print("== 1. 装配单标的 bars（1d，走策略层加密源）==")
