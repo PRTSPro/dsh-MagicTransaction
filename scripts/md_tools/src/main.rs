@@ -3,6 +3,7 @@ mod alpha;
 #[cfg(test)]
 mod alpha_golden;
 mod alpha_ops;
+mod alpha_panel;
 mod backup;
 mod crypto;
 mod emit;
@@ -115,10 +116,16 @@ fn usage_text() -> String {
   alpha         list  [--zoo Z] [--theme T] [--universe U] [--limit N] [--zoo-dir D] [--json]
                 show  <alpha_id> [--brief] [--zoo-dir D] [--json]
                 check [--zoo Z] [--alpha ID] [--smoke] [--zoo-dir D] [--json]
-                (因子(alpha)研究系统：S4 已含 DSL + 注册表 + 静态门 + 算子核 + 跨仓金标对拍；
+                panel   --out FILE.csv|.parquet [--pool P | --codes FILE] [--universe-mode daily|static]
+                        [--start D] [--end D] [--min-listed-days N] [--limit-days N] [--limit-codes N]
+                        [--sample-seed N] [--json]     面板装配导出（对拍/排查用）
+                compute --alpha ID --out FILE.csv|.parquet [同上池/区间/采样参数] [--json]
+                                                       单因子算值（long: ts_code,date,value）
+                (因子(alpha)研究系统：S5 已含 DSL + 注册表 + 静态门 + 算子核 + 金标对拍 + 面板装配；
                  --smoke 在确定性合成面板(20×300，非真数据)上真跑一遍，判形状/禁±inf/NaN≤95%；
-                 compute/bench/compare 见 S5~S6。命名消歧：本仓「因子」旧指复权因子
-                 adj_factor，新系统一律叫 alpha；默认 zoo 目录 scripts/md_tools/alpha/zoo)
+                 vwap = amount/vol（本仓 vol=股、amount=元，R1 实测；勿抄参考仓的 tushare 公式）；
+                 bench/compare 见 S6。命名消歧：本仓「因子」旧指复权因子 adj_factor，
+                 新系统一律叫 alpha；默认 zoo 目录 scripts/md_tools/alpha/zoo)
   backup        snapshot [--tier light|full] [--label S] [--dry-run] [--no-prune]
                          [--dest DIR] [--reserve-gb N] [--keep-full N] [--json]
                 list [--dest DIR] [--json]

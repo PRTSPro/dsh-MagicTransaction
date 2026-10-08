@@ -15,6 +15,7 @@
 //! - 因子定义走 **JSONL 数据文件**，不在 worker 里 import 任何代码。
 
 use crate::alpha_ops::{self, ArgKind, WarmupKind};
+use crate::alpha_panel;
 use crate::emit;
 use crate::{out, take_val};
 use serde_json::{Value, json};
@@ -967,6 +968,352 @@ pub fn smoke_judge(g: &alpha_ops::Grid, expect: &alpha_ops::Grid) -> Vec<String>
     errs
 }
 
+// ════════════════════════════════════════════════════════════════ S5：面板装配与单因子算值
+
+/// 面板参数（`alpha panel` / `alpha compute` 共用）。
+struct PanelArgs {
+    pool: Option<String>,
+    codes: Option<Vec<String>>,
+    universe_mode: alpha_panel::UniverseMode,
+    start: Option<String>,
+    end: Option<String>,
+    min_listed_days: i64,
+    limit_days: Option<usize>,
+    limit_codes: Option<usize>,
+    sample_seed: u64,
+    out: Option<String>,
+    json: bool,
+}
+
+fn parse_panel_args(args: &[String], cmd: &str) -> Result<PanelArgs, Box<dyn std::error::Error>> {
+    let mut a = PanelArgs {
+        pool: None,
+        codes: None,
+        universe_mode: alpha_panel::UniverseMode::Daily,
+        start: None,
+        end: None,
+        min_listed_days: alpha_panel::DEFAULT_MIN_LISTED_DAYS,
+        limit_days: None,
+        limit_codes: None,
+        sample_seed: 0,
+        out: None,
+        json: false,
+    };
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--pool" => {
+                a.pool = Some(take_val(args, i + 1, "--pool")?);
+                i += 2;
+            }
+            "--codes" => {
+                let f = take_val(args, i + 1, "--codes")?;
+                let text = std::fs::read_to_string(&f)
+                    .map_err(|e| format!("bad_args: --codes 读不到 {f}: {e}"))?;
+                let v: Vec<String> = text
+                    .lines()
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                    .collect();
+                if v.is_empty() {
+                    return Err(format!("bad_args: --codes 文件 {f} 里没有有效代码").into());
+                }
+                a.codes = Some(v);
+                i += 2;
+            }
+            "--universe-mode" => {
+                let v = take_val(args, i + 1, "--universe-mode")?;
+                a.universe_mode = alpha_panel::UniverseMode::parse(&v)?;
+                i += 2;
+            }
+            "--start" => {
+                a.start = Some(take_val(args, i + 1, "--start")?);
+                i += 2;
+            }
+            "--end" => {
+                a.end = Some(take_val(args, i + 1, "--end")?);
+                i += 2;
+            }
+            "--min-listed-days" => {
+                let v = take_val(args, i + 1, "--min-listed-days")?;
+                a.min_listed_days = v
+                    .parse()
+                    .map_err(|_| format!("bad_args: --min-listed-days 不是整数: {v}"))?;
+                if a.min_listed_days < 0 {
+                    return Err("bad_args: --min-listed-days 不能为负".into());
+                }
+                i += 2;
+            }
+            "--limit-days" => {
+                let v = take_val(args, i + 1, "--limit-days")?;
+                let n = v
+                    .parse::<usize>()
+                    .map_err(|_| format!("bad_args: --limit-days 不是整数: {v}"))?;
+                if n == 0 {
+                    return Err("bad_args: --limit-days 必须 ≥1".into());
+                }
+                a.limit_days = Some(n);
+                i += 2;
+            }
+            "--limit-codes" => {
+                let v = take_val(args, i + 1, "--limit-codes")?;
+                let n = v
+                    .parse::<usize>()
+                    .map_err(|_| format!("bad_args: --limit-codes 不是整数: {v}"))?;
+                if n == 0 {
+                    return Err("bad_args: --limit-codes 必须 ≥1".into());
+                }
+                a.limit_codes = Some(n);
+                i += 2;
+            }
+            "--sample-seed" => {
+                let v = take_val(args, i + 1, "--sample-seed")?;
+                a.sample_seed = v
+                    .parse()
+                    .map_err(|_| format!("bad_args: --sample-seed 不是整数: {v}"))?;
+                i += 2;
+            }
+            "--out" => {
+                a.out = Some(take_val(args, i + 1, "--out")?);
+                i += 2;
+            }
+            "--json" => {
+                a.json = true;
+                i += 1;
+            }
+            // v1 fail-closed：未实现的域/频率显式报错，不静默跳过（设计 R3Q3）
+            "--market" => {
+                let v = take_val(args, i + 1, "--market")?;
+                if v != "ashare" {
+                    return Err(format!(
+                        "bad_args: --market {v} 未实现（v1 仅 ashare；crypto 走二期，需单开 UTC/年化分支）"
+                    )
+                    .into());
+                }
+                i += 2;
+            }
+            "--freq" => {
+                let v = take_val(args, i + 1, "--freq")?;
+                if v != "day" {
+                    return Err(format!("bad_args: --freq {v} 未实现（v1 仅 day）").into());
+                }
+                i += 2;
+            }
+            "--zoo-dir" => {
+                i += 2;
+            }
+            other => return Err(format!("bad_args: alpha {cmd} 未知参数 {other}").into()),
+        }
+    }
+    if a.pool.is_some() && a.codes.is_some() {
+        return Err("bad_args: --pool 与 --codes 互斥".into());
+    }
+    Ok(a)
+}
+
+fn open_biz() -> Result<duckdb::Connection, Box<dyn std::error::Error>> {
+    let conn = duckdb::Connection::open_in_memory()?;
+    crate::harden(&conn)?;
+    conn.execute("SET memory_limit='4GB'", [])?;
+    conn.execute("SET threads=4", [])?;
+    crate::lake_attach(&conn, "biz", "biz", true)?;
+    Ok(conn)
+}
+
+/// `alpha panel`：把装配出的宽矩阵按 long 导出（对拍/排查用）。
+fn cmd_panel(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let a = parse_panel_args(args, "panel")?;
+    let out_path = a
+        .out
+        .clone()
+        .ok_or("bad_args: alpha panel 需要 --out FILE.csv|.parquet")?;
+    let conn = open_biz()?;
+    let all_cols: Vec<String> = [
+        "close",
+        "open",
+        "high",
+        "low",
+        "volume",
+        "amount",
+        "vwap",
+        "adj_factor",
+        "raw_close",
+        "raw_high",
+        "raw_low",
+        "raw_open",
+        "in_universe",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let req = alpha_panel::PanelRequest {
+        pool: a.pool.clone(),
+        codes: a.codes.clone(),
+        universe_mode: a.universe_mode,
+        start: a.start.clone(),
+        end: a.end.clone(),
+        min_listed_days: a.min_listed_days,
+        needed: all_cols.clone(),
+        limit_days: a.limit_days,
+        limit_codes: a.limit_codes,
+        sample_seed: a.sample_seed,
+        watermark_tolerance_days: alpha_panel::DEFAULT_WATERMARK_TOLERANCE_DAYS,
+    };
+    let t0 = std::time::Instant::now();
+    let panels = alpha_panel::assemble(&conn, &req)?;
+    // 可交易性遮罩（S6 的 IC 层用；这里顺带报比例，顺便把这条判据接到 CLI 上）
+    let tradable = alpha_panel::tradable_mask(&panels)?;
+    let tradable_ratio = tradable.data.iter().filter(|v| !v.is_nan()).count() as f64
+        / tradable.data.len().max(1) as f64;
+    let rows = alpha_panel::write_long(&conn, &panels, &all_cols, &out_path)?;
+    out(&format!(
+        "装配 {} 只 × {} 日 → {out_path}（{rows} 行，{} 列；可交易格 {:.1}%，{} ms）",
+        panels.n_codes,
+        panels.n_dates,
+        all_cols.len(),
+        tradable_ratio * 100.0,
+        t0.elapsed().as_millis()
+    ));
+    if a.json {
+        println!(
+            "{}",
+            emit::ok(
+                "alpha",
+                &json!({
+                    "out": out_path, "rows": rows, "columns": all_cols,
+                    "tradable_ratio": tradable_ratio,
+                    "panel": panels.meta,
+                    "elapsed_ms": t0.elapsed().as_millis() as i64,
+                })
+            )
+        );
+    }
+    Ok(())
+}
+
+/// `alpha compute`：单因子算值（因子定义 → 面板 → 数值 → long CSV）。
+fn cmd_compute(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut alpha_id: Option<String> = None;
+    let mut rest: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--alpha" {
+            alpha_id = Some(take_val(args, i + 1, "--alpha")?);
+            i += 2;
+        } else {
+            rest.push(args[i].clone());
+            i += 1;
+        }
+    }
+    let alpha_id = alpha_id.ok_or("bad_args: alpha compute 需要 --alpha ID")?;
+    let a = parse_panel_args(&rest, "compute")?;
+    let out_path = a.out.clone().ok_or(
+        "bad_args: alpha compute 需要 --out FILE.csv|.parquet（--json 与 stdout 数据流冲突）",
+    )?;
+
+    let zoo_dir = resolve_zoo_dir(&rest)?;
+    let reg = load_registry(&zoo_dir)?;
+    let def =
+        reg.defs.iter().find(|d| d.id == alpha_id).ok_or_else(|| {
+            format!("bad_args: 未知 alpha id '{alpha_id}'（先 alpha list 看清单）")
+        })?;
+    let o = gate(def);
+    if !o.errors.is_empty() {
+        return Err(format!("rejected: {alpha_id} 未过静态门：{}", o.errors.join("；")).into());
+    }
+
+    let needed = needed_cols(def);
+    let conn = open_biz()?;
+    let req = alpha_panel::PanelRequest {
+        pool: a.pool.clone(),
+        codes: a.codes.clone(),
+        universe_mode: a.universe_mode,
+        start: a.start.clone(),
+        end: a.end.clone(),
+        min_listed_days: a.min_listed_days,
+        needed: needed.clone(),
+        limit_days: a.limit_days,
+        limit_codes: a.limit_codes,
+        sample_seed: a.sample_seed,
+        watermark_tolerance_days: alpha_panel::DEFAULT_WATERMARK_TOLERANCE_DAYS,
+    };
+    let t0 = std::time::Instant::now();
+    let panels = alpha_panel::assemble(&conn, &req)?;
+    let t_assemble = t0.elapsed().as_millis();
+    let raw = eval_def(def, &panels.grids)?;
+    // universe 遮罩（有效样本的必要条件之一，设计 §4.3）
+    let uni = panels
+        .grids
+        .get("in_universe")
+        .ok_or("面板缺 in_universe 列")?;
+    let mut g = raw.clone();
+    for i in 0..g.data.len() {
+        if uni.data[i] != 1.0 {
+            g.data[i] = f64::NAN;
+        }
+    }
+    let nan_before =
+        raw.data.iter().filter(|v| v.is_nan()).count() as f64 / raw.data.len().max(1) as f64;
+    let nan_after =
+        g.data.iter().filter(|v| v.is_nan()).count() as f64 / g.data.len().max(1) as f64;
+    let mut with_val = panels;
+    with_val.grids.insert("value".to_string(), g);
+    let rows = alpha_panel::write_long(&conn, &with_val, &["value".to_string()], &out_path)?;
+    out(&format!(
+        "{} → {out_path}（{} 只 × {} 日，NaN {:.1}% → 遮 universe 后 {:.1}%；装配 {} ms / 总计 {} ms）",
+        def.id,
+        with_val.n_codes,
+        with_val.n_dates,
+        nan_before * 100.0,
+        nan_after * 100.0,
+        t_assemble,
+        t0.elapsed().as_millis()
+    ));
+    if a.json {
+        println!(
+            "{}",
+            emit::ok(
+                "alpha",
+                &json!({
+                    "alpha_id": def.id, "out": out_path, "rows": rows,
+                    "columns_required": def.columns_required,
+                    "needed_columns": needed,
+                    "nan_ratio_raw": nan_before,
+                    "nan_ratio_after_universe": nan_after,
+                    "opset_version": alpha_ops::OPSET_VERSION,
+                    "panel": with_val.meta,
+                    "elapsed_assemble_ms": t_assemble,
+                    "elapsed_ms": t0.elapsed().as_millis() as i64,
+                })
+            )
+        );
+    }
+    Ok(())
+}
+
+/// 因子定义需要的面板列（含间接依赖：vwap←amount+volume、raw_*←adj_factor）。
+fn needed_cols(def: &RawDef) -> Vec<String> {
+    let mut v: Vec<String> = vec!["close".to_string()];
+    for c in &def.columns_required {
+        match c.as_str() {
+            "vwap" => {
+                v.push("amount".into());
+                v.push("volume".into());
+                v.push("vwap".into());
+            }
+            "raw_close" | "raw_open" | "raw_high" | "raw_low" => {
+                v.push("adj_factor".into());
+                v.push(c.clone());
+            }
+            "in_universe" => {}
+            other => v.push(other.to_string()),
+        }
+    }
+    v.sort();
+    v.dedup();
+    v
+}
+
 // ════════════════════════════════════════════════════════════════ 子命令
 
 fn resolve_zoo_dir(args: &[String]) -> Result<PathBuf, Box<dyn std::error::Error>> {
@@ -1002,9 +1349,11 @@ pub fn cmd_alpha(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "list" => cmd_list(&rest),
         "show" => cmd_show(&rest),
         "check" => cmd_check(&rest),
-        "" => Err("bad_args: alpha 需要子命令（list|show|check；compute/bench/compare 见 S3~S6）".into()),
+        "panel" => cmd_panel(&rest),
+        "compute" => cmd_compute(&rest),
+        "" => Err("bad_args: alpha 需要子命令（list|show|check|panel|compute；bench/compare 见 S6）".into()),
         other => Err(format!(
-            "bad_args: alpha 未知子命令 '{other}'（list|show|check；compute/bench/compare 见 S3~S6）"
+            "bad_args: alpha 未知子命令 '{other}'（list|show|check|panel|compute；bench/compare 见 S6）"
         )
         .into()),
     }

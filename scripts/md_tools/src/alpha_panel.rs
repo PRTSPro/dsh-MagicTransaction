@@ -1,0 +1,669 @@
+//! S5 面板装配 —— 从 DuckLake **只读**装配因子引擎需要的宽矩阵。
+//!
+//! 这一层的职责：把"库里有什么"翻译成"算子核要什么"（`Grid` 标的为主序 + NaN 表缺失），
+//! 并守住三件事：**universe 的时点语义**、**池水位守门**、**不可交易样本不得变成可交易**。
+//!
+//! ## 两条本仓实测定论（不照抄参考仓的地方，都有实测依据）
+//!
+//! **R1：单位（2026-10-08 全市场实测）** —— 本仓 `biz.day_adj` 的 **`vol` 单位是股、`amount` 单位是元**：
+//! `amount/vol` 与**原始价**（`close/adj_factor`）在 2026-09-30 全市场的中位相对偏离 **0.54%**，
+//! 而参考仓 `base.vwap(equity_cn)` 的 `amount*1000/(vol*100+1)` 偏离 **902.7%**（正好 10×，
+//! 因为它假设的是 tushare 的「手 / 千元」）。
+//! ⇒ **本仓 `vwap = amount / vol`**，绝不照抄参考仓公式；该差异已在 `alpha/LICENSE-NOTICE.md` 登记。
+//!
+//! **R6：池水位字段（2026-10-08 实测）** —— `pool.pools.updated_at` 才是水位
+//! （`all_listed` = 2026-09-30 16:13，与事实层末日同日；`csi300_pit` = 2026-10-03）。
+//! **不是** `max(pool_members.valid_from)`（那是"最近一只新股上市日"，实测 2026-09-11，
+//! 天然落后 —— 之前据此判"池落后 19 天"是**误读**）。
+//!
+//! ## 未建模（必须回显在产物 `unmodeled` 里）
+//! 精确涨跌幅（10/20/20/30% 四种板块规则 + 新股前 5 日不设限）、ST 状态（无 PIT 名单，
+//! 用当前名剔除会前视）、行业/市值中性、交易成本、T+1 卖出约束、流通市值。
+use crate::alpha_ops::Grid;
+use duckdb::Connection;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+pub const DEFAULT_POOL: &str = "all_listed";
+pub const DEFAULT_START: &str = "2016-01-01";
+pub const DEFAULT_MIN_LISTED_DAYS: i64 = 60;
+/// 池水位落后事实层超过这个天数就拒跑（不是静默截断）
+pub const DEFAULT_WATERMARK_TOLERANCE_DAYS: i64 = 5;
+
+pub const UNMODELED: &[&str] = &[
+    "精确涨跌幅限制（10/20/20/30% 板块规则 + 新股前 5 日不设限）—— 仅用「停牌 + 一字板」近似",
+    "ST 状态（无 PIT 名单；按当前名剔除会前视，故不剔除）",
+    "行业中性 / 市值中性（本仓无行业分类表）",
+    "交易成本与冲击",
+    "T+1 卖出约束",
+    "流通市值（本仓只有总股本 total_share）",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UniverseMode {
+    /// 逐日成分（默认）：区间制成员工按 valid_from≤d≤valid_to 生效
+    Daily,
+    /// 池快照：忽略区间，池内成员在所有日都算在市
+    Static,
+}
+
+impl UniverseMode {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "daily" => Ok(UniverseMode::Daily),
+            "static" => Ok(UniverseMode::Static),
+            other => Err(format!(
+                "bad_args: --universe-mode 只接受 daily|static，实得 {other}"
+            )),
+        }
+    }
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            UniverseMode::Daily => "daily",
+            UniverseMode::Static => "static",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PanelRequest {
+    pub pool: Option<String>,
+    pub codes: Option<Vec<String>>,
+    pub universe_mode: UniverseMode,
+    pub start: Option<String>,
+    pub end: Option<String>,
+    pub min_listed_days: i64,
+    /// 需要装配的面板列（由因子 `columns_required` 推导；`close` 恒需）
+    pub needed: Vec<String>,
+    pub limit_days: Option<usize>,
+    pub limit_codes: Option<usize>,
+    pub sample_seed: u64,
+    pub watermark_tolerance_days: i64,
+}
+
+impl Default for PanelRequest {
+    fn default() -> Self {
+        Self {
+            pool: None,
+            codes: None,
+            universe_mode: UniverseMode::Daily,
+            start: None,
+            end: None,
+            min_listed_days: DEFAULT_MIN_LISTED_DAYS,
+            needed: vec!["close".to_string()],
+            limit_days: None,
+            limit_codes: None,
+            sample_seed: 0,
+            watermark_tolerance_days: DEFAULT_WATERMARK_TOLERANCE_DAYS,
+        }
+    }
+}
+
+/// 区间制成员工：一只有效期列表（可有多段 —— 指数成分可能进出多次）
+type Intervals = BTreeMap<String, Vec<(Option<String>, Option<String>)>>;
+
+pub struct Panels {
+    pub grids: BTreeMap<String, Grid>,
+    pub n_dates: usize,
+    pub n_codes: usize,
+    pub dates: Vec<String>,
+    pub codes: Vec<String>,
+    pub meta: Value,
+}
+
+/// 确定性采样：固定 seed 的 LCG + 部分 Fisher-Yates（**禁止"取前 N 个"那种有序截断**，
+/// 有序截断会引入不可复现的选择偏差）。返回升序下标。
+pub fn sample_indices(n: usize, k: usize, seed: u64) -> Vec<usize> {
+    if k >= n {
+        return (0..n).collect();
+    }
+    let mut idx: Vec<usize> = (0..n).collect();
+    let mut state = seed
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    for i in 0..k {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let j = i + ((state >> 33) as usize) % (n - i);
+        idx.swap(i, j);
+    }
+    let mut picked: Vec<usize> = idx[..k].to_vec();
+    picked.sort_unstable();
+    picked
+}
+
+fn parse_dates(conn: &Connection, start: &str, end: &str) -> Result<Vec<String>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT DISTINCT CAST(trade_date AS VARCHAR) FROM biz.day_adj \
+             WHERE trade_date BETWEEN CAST(? AS DATE) AND CAST(? AS DATE) ORDER BY 1",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([start, end], |r| r.get::<_, String>(0))
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| e.to_string())?);
+    }
+    Ok(out)
+}
+
+/// 装配。`conn` 必须已挂 `biz`（别名 `biz`）；池相关查询内部自挂 `pools`（别名 `pool`）。
+pub fn assemble(conn: &Connection, req: &PanelRequest) -> Result<Panels, String> {
+    // ── 0. 区间默认值
+    let end: String = match &req.end {
+        Some(e) => e.clone(),
+        None => conn
+            .query_row(
+                "SELECT CAST(max(trade_date) AS VARCHAR) FROM biz.day_adj",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("读事实层末日失败: {e}"))?,
+    };
+    let start = req
+        .start
+        .clone()
+        .unwrap_or_else(|| DEFAULT_START.to_string());
+
+    let mut dates = parse_dates(conn, &start, &end)?;
+    if dates.is_empty() {
+        return Err(format!("rejected: 区间 {start}~{end} 内事实层无交易日"));
+    }
+    if let Some(k) = req.limit_days {
+        let keep = sample_indices(dates.len(), k, req.sample_seed);
+        dates = keep.into_iter().map(|i| dates[i].clone()).collect();
+    }
+
+    // ── 1. 池：水位守门 + 成员区间（或自定义清单）
+    let pool_name: String;
+    let mut pool_pit: Option<bool> = None;
+    let mut pool_watermark = String::new();
+    let mut members: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+
+    if let Some(codes) = &req.codes {
+        let mut v: Vec<String> = codes.clone();
+        v.sort();
+        v.dedup();
+        members = v.into_iter().map(|c| (c, None, None)).collect();
+        pool_name = "<自定义清单>".to_string();
+    } else {
+        pool_name = req.pool.clone().unwrap_or_else(|| DEFAULT_POOL.to_string());
+        crate::lake_attach(conn, "pools", "pool", true).map_err(|e| e.to_string())?;
+        let row = conn
+            .query_row(
+                "SELECT pit, CAST(updated_at AS VARCHAR) FROM pool.pools WHERE name = ?",
+                [pool_name.as_str()],
+                |r| Ok((r.get::<_, bool>(0)?, r.get::<_, String>(1)?)),
+            )
+            .map_err(|e| format!("rejected: 池 '{pool_name}' 不存在或读不到（{e}）"))?;
+        pool_pit = Some(row.0);
+        pool_watermark = row.1;
+
+        // 水位守门：池的 updated_at 不得落后事实层末日超过容差（R6：水位字段是 updated_at）
+        let wm_date = pool_watermark.split(' ').next().unwrap_or("").to_string();
+        let lag: i64 = conn
+            .query_row(
+                "SELECT CAST(CAST(? AS DATE) - CAST(? AS DATE) AS INTEGER)",
+                [dates.last().unwrap().as_str(), wm_date.as_str()],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("池水位解析失败（watermark='{pool_watermark}'）: {e}"))?;
+        if lag > req.watermark_tolerance_days {
+            return Err(format!(
+                "rejected: 池 '{pool_name}' 水位落后事实层 {lag} 天（容差 {}）—— 先跑 `md_tools strategy pool refresh`；不静默截断",
+                req.watermark_tolerance_days
+            ));
+        }
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT ts_code, CAST(valid_from AS VARCHAR), CAST(valid_to AS VARCHAR) \
+                 FROM pool.pool_members WHERE pool = ? ORDER BY ts_code",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([pool_name.as_str()], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for r in rows {
+            members.push(r.map_err(|e| e.to_string())?);
+        }
+        if members.is_empty() {
+            return Err(format!(
+                "rejected: 池 '{pool_name}' 没有成员（规则池未物化？）—— 先 `strategy pool refresh {pool_name}`"
+            ));
+        }
+    }
+
+    let mut codes: Vec<String> = members.iter().map(|m| m.0.clone()).collect();
+    codes.sort();
+    codes.dedup();
+    if let Some(k) = req.limit_codes {
+        let keep = sample_indices(codes.len(), k, req.sample_seed ^ 0x9E37_79B9);
+        codes = keep.into_iter().map(|i| codes[i].clone()).collect();
+    }
+    let n_dates = dates.len();
+    let n_codes = codes.len();
+    // 内存守卫（设计 §5.3）：新建的 Grid 数量级 ≈ 需要的列 + 中间量；超 3GB 直接拒跑，
+    // 不静默 OOM。全市场 10 年（2500 万格）单 Grid ≈ 200MB，必须靠 --limit-* 采样。
+    let est_gb = (n_dates as f64) * (n_codes as f64) * 8.0 * 12.0 / 1e9;
+    if est_gb > 3.0 {
+        return Err(format!(
+            "rejected: 面板 {n_codes} 只 × {n_dates} 日 ≈ {est_gb:.2} GB 估算超过 3GB 上限 —— \
+             用 --limit-days/--limit-codes 固定 seed 采样，或缩小区间"
+        ));
+    }
+    let date_pos: BTreeMap<&str, usize> = dates
+        .iter()
+        .enumerate()
+        .map(|(i, d)| (d.as_str(), i))
+        .collect();
+    let code_pos: BTreeMap<&str, usize> = codes
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.as_str(), i))
+        .collect();
+
+    // ── 2. 上市日历（用于"上市满 N 交易日"）与池区间 → in_universe
+    //
+    // ⚠️ 关键口径：必须用**完整交易日历**算"上市满 N 日"，不能用采样窗口里的位置 ——
+    // 窗口起点不是上市起点（实测踩过：2024Q1 窗口只有 58 个交易日，若按窗口位置算
+    // "上市满 60 日"，1991 年上市的老票也会被判"未满"，遮完 universe 后全 NaN）。
+    let mut cal: Vec<String> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT CAST(trade_date AS VARCHAR) FROM biz.day_adj \
+                 WHERE trade_date <= CAST(? AS DATE) ORDER BY 1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([end.as_str()], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let mut v = Vec::new();
+        for r in rows {
+            v.push(r.map_err(|e| e.to_string())?);
+        }
+        v
+    };
+    cal.sort();
+    let cal_pos: BTreeMap<&str, usize> = cal
+        .iter()
+        .enumerate()
+        .map(|(i, d)| (d.as_str(), i))
+        .collect();
+    let mut eligible_cal: BTreeMap<String, usize> = BTreeMap::new();
+    let mut codes_without_list_date = 0usize;
+    {
+        // ⚠️ `stock_universe.list_date` 是 **8 位整数（20240119）**，不是 DATE！
+        // 必须 strptime 成 DATE 再取 ISO 字符串，否则与 `2024-01-19` 做字符串比较时
+        // 字典序会判"所有 ISO 日期都小于它" ⇒ **2024 年以后上市的新股被整体判为未上市**
+        // （S5 对拍实测：30 只 2024 新股 × 31 日 = 940 格与策略层不一致，全是这个原因）。
+        let mut stmt = conn
+            .prepare(
+                "SELECT ts_code, \
+                 CAST(CAST(strptime(CAST(list_date AS VARCHAR), '%Y%m%d') AS DATE) AS VARCHAR) \
+                 FROM biz.stock_universe",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        for r in rows {
+            let (c, ld) = r.map_err(|e| e.to_string())?;
+            match ld {
+                Some(ld) => {
+                    // 上市日起的第 N 个交易日（在完整日历上的下标）
+                    let first = cal.partition_point(|x| x.as_str() < ld.as_str());
+                    eligible_cal.insert(c, first + req.min_listed_days.max(0) as usize);
+                }
+                None => {
+                    // list_date 不可解析 ⇒ fail-closed（宁可排除，也不假装它已上市）
+                    codes_without_list_date += 1;
+                    eligible_cal.insert(c, usize::MAX);
+                }
+            }
+        }
+    }
+    let mut intervals: Intervals = BTreeMap::new();
+    for (c, f, t) in &members {
+        intervals
+            .entry(c.clone())
+            .or_default()
+            .push((f.clone(), t.clone()));
+    }
+
+    let mut universe = Grid::new(n_dates, n_codes);
+    for (ci, c) in codes.iter().enumerate() {
+        let eligible = eligible_cal.get(c).copied().unwrap_or(usize::MAX);
+        let ivs = intervals.get(c);
+        for (di, d) in dates.iter().enumerate() {
+            let listed_enough = cal_pos
+                .get(d.as_str())
+                .map(|ci_| *ci_ >= eligible)
+                .unwrap_or(false);
+            if !listed_enough {
+                continue;
+            }
+            let in_pool = match req.universe_mode {
+                UniverseMode::Static => ivs.is_some(),
+                UniverseMode::Daily => ivs
+                    .map(|v| {
+                        v.iter().any(|(f, t)| {
+                            f.as_deref().map(|f| d.as_str() >= f).unwrap_or(true)
+                                && t.as_deref().map(|t| d.as_str() <= t).unwrap_or(true)
+                        })
+                    })
+                    .unwrap_or(false),
+            };
+            if in_pool {
+                universe.set(ci, di, 1.0);
+            }
+        }
+    }
+
+    // ── 3. 行情：一次性流式读入（只取采样后的标的）
+    let need = |name: &str| req.needed.iter().any(|n| n == name) || name == "close";
+    let need_amount = need("amount") || need("vwap");
+    let need_vol = need("volume") || need("vwap");
+    let need_fac = need("adj_factor")
+        || need("raw_open")
+        || need("raw_high")
+        || need("raw_low")
+        || need("raw_close");
+
+    let mut g_close = Grid::new(n_dates, n_codes);
+    let mut g_open = Grid::new(n_dates, n_codes);
+    let mut g_high = Grid::new(n_dates, n_codes);
+    let mut g_low = Grid::new(n_dates, n_codes);
+    let mut g_vol = Grid::new(n_dates, n_codes);
+    let mut g_amt = Grid::new(n_dates, n_codes);
+    let mut g_fac = Grid::new(n_dates, n_codes);
+    let mut rows_read = 0i64;
+
+    {
+        // 只装配采样后的标的：临时表 join（避免 5000+ 个 IN 字面量）
+        conn.execute(
+            "CREATE OR REPLACE TEMP TABLE _alpha_codes(ts_code VARCHAR)",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        {
+            let mut app = conn.appender("_alpha_codes").map_err(|e| e.to_string())?;
+            for c in &codes {
+                app.append_row([c.as_str()]).map_err(|e| e.to_string())?;
+            }
+            app.flush().map_err(|e| e.to_string())?;
+        }
+        let sql = "SELECT d.ts_code, CAST(d.trade_date AS VARCHAR), d.open, d.high, d.low, d.close, \
+                   d.vol, d.amount, f.adj_factor \
+                   FROM biz.day_adj d \
+                   JOIN _alpha_codes c ON c.ts_code = d.ts_code \
+                   LEFT JOIN biz.raw_adj_factor f \
+                     ON f.ts_code = d.ts_code AND f.trade_date = strftime(d.trade_date, '%Y%m%d') \
+                   WHERE d.trade_date BETWEEN CAST(? AS DATE) AND CAST(? AS DATE)";
+        let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([start.as_str(), end.as_str()], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, f64>(2)?,
+                    r.get::<_, f64>(3)?,
+                    r.get::<_, f64>(4)?,
+                    r.get::<_, f64>(5)?,
+                    r.get::<_, f64>(6)?,
+                    r.get::<_, f64>(7)?,
+                    r.get::<_, Option<f64>>(8)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (ts, dt, o, h, l, c, v, a, fac) = row.map_err(|e| e.to_string())?;
+            let (Some(&ci), Some(&di)) = (code_pos.get(ts.as_str()), date_pos.get(dt.as_str()))
+            else {
+                continue; // 采样外的日期（limit-days）直接跳过
+            };
+            g_close.set(ci, di, c);
+            g_open.set(ci, di, o);
+            g_high.set(ci, di, h);
+            g_low.set(ci, di, l);
+            g_vol.set(ci, di, v);
+            g_amt.set(ci, di, a);
+            g_fac.set(ci, di, fac.unwrap_or(f64::NAN));
+            rows_read += 1;
+        }
+    }
+
+    // ── 4. 组装需要的列
+    let mut grids: BTreeMap<String, Grid> = BTreeMap::new();
+    let put = |name: &str, g: Grid, grids: &mut BTreeMap<String, Grid>| {
+        grids.insert(name.to_string(), g);
+    };
+    put("close", g_close.clone(), &mut grids);
+    if need("open") {
+        put("open", g_open.clone(), &mut grids);
+    }
+    if need("high") {
+        put("high", g_high.clone(), &mut grids);
+    }
+    if need("low") {
+        put("low", g_low.clone(), &mut grids);
+    }
+    if need_vol {
+        put("volume", g_vol.clone(), &mut grids);
+    }
+    if need_amount {
+        put("amount", g_amt.clone(), &mut grids);
+    }
+    if need_fac {
+        put("adj_factor", g_fac.clone(), &mut grids);
+    }
+    if need("vwap") {
+        // R1 定论：本仓 vol 单位=股、amount 单位=元 ⇒ vwap = amount/vol（不是参考仓的 tushare 公式）
+        let mut vw = Grid::new(n_dates, n_codes);
+        for i in 0..vw.data.len() {
+            let (a, v) = (g_amt.data[i], g_vol.data[i]);
+            vw.data[i] = if a.is_nan() || v.is_nan() || v <= 0.0 {
+                f64::NAN
+            } else {
+                a / v
+            };
+        }
+        put("vwap", vw, &mut grids);
+    }
+    if need("raw_close") || need("raw_high") || need("raw_low") || need("raw_open") {
+        let raw = |src: &Grid| -> Grid {
+            let mut g = Grid::new(n_dates, n_codes);
+            for i in 0..g.data.len() {
+                let (p, f) = (src.data[i], g_fac.data[i]);
+                g.data[i] = if p.is_nan() || f.is_nan() || f <= 0.0 {
+                    f64::NAN
+                } else {
+                    p / f
+                };
+            }
+            g
+        };
+        if need("raw_close") {
+            put("raw_close", raw(&g_close), &mut grids);
+        }
+        if need("raw_open") {
+            put("raw_open", raw(&g_open), &mut grids);
+        }
+        if need("raw_high") {
+            put("raw_high", raw(&g_high), &mut grids);
+        }
+        if need("raw_low") {
+            put("raw_low", raw(&g_low), &mut grids);
+        }
+    }
+    put("in_universe", universe.clone(), &mut grids);
+
+    let nan_close = g_close.data.iter().filter(|v| v.is_nan()).count() as f64
+        / (n_dates * n_codes).max(1) as f64;
+    let in_uni = universe.data.iter().filter(|v| !v.is_nan()).count() as f64
+        / (n_dates * n_codes).max(1) as f64;
+    let meta = json!({
+        "pool": pool_name,
+        "pool_pit": pool_pit,
+        "pool_watermark": pool_watermark,
+        "universe_mode": req.universe_mode.as_str(),
+        "start": start,
+        "end": end,
+        "n_dates": n_dates,
+        "n_codes": n_codes,
+        "rows_read": rows_read,
+        "nan_ratio_close": nan_close,
+        "in_universe_ratio": in_uni,
+        "min_listed_days": req.min_listed_days,
+        "codes_without_list_date": codes_without_list_date,
+        "sampled": {"days": req.limit_days, "codes": req.limit_codes, "seed": req.sample_seed},
+        "unmodeled": UNMODELED,
+    });
+
+    Ok(Panels {
+        grids,
+        n_dates,
+        n_codes,
+        dates,
+        codes,
+        meta,
+    })
+}
+
+/// 可交易性遮罩（S6 IC 层用）：入场日**原始价**一字板（`raw_high == raw_low`）或停牌 ⇒ 遮蔽。
+/// 需要面板里有 `raw_high`/`raw_low`。
+pub fn tradable_mask(panels: &Panels) -> Result<Grid, String> {
+    let hi = panels
+        .grids
+        .get("raw_high")
+        .ok_or_else(|| "可交易性判定需要 raw_high 列（面板未装配）".to_string())?;
+    let lo = panels
+        .grids
+        .get("raw_low")
+        .ok_or_else(|| "可交易性判定需要 raw_low 列（面板未装配）".to_string())?;
+    let mut g = Grid::new(panels.n_dates, panels.n_codes);
+    for i in 0..g.data.len() {
+        let (h, l) = (hi.data[i], lo.data[i]);
+        // 有价且不是一字板 ⇒ 可交易
+        g.data[i] = if h.is_nan() || l.is_nan() || h == l {
+            f64::NAN
+        } else {
+            1.0
+        };
+    }
+    Ok(g)
+}
+
+/// 把宽矩阵按 long 格式（`ts_code,date,<列…>`）导出为 CSV；`.parquet` 时先用 duckdb 转。
+///
+/// **流式写**（`BufWriter`）：全市场 10 年有 1500 万行，先拼成一个 String 会额外吃几百 MB
+/// 峰值内存（实测 43.8s / 15.25M 行那次就是），且与"内存守卫 ≤3GB"的精神相悖。
+pub fn write_long(
+    conn: &Connection,
+    panels: &Panels,
+    cols: &[String],
+    out: &str,
+) -> Result<i64, String> {
+    use std::io::Write;
+    let (target, tmp) = if out.to_ascii_lowercase().ends_with(".parquet") {
+        (out.to_string(), Some(format!("{out}.tmp.csv")))
+    } else {
+        (out.to_string(), None)
+    };
+    let path = tmp.clone().unwrap_or_else(|| target.clone());
+    let file = std::fs::File::create(&path).map_err(|e| format!("创建 {path} 失败: {e}"))?;
+    let mut w = std::io::BufWriter::new(file);
+    let mut head = String::from("ts_code,date");
+    for c in cols {
+        head.push(',');
+        head.push_str(c);
+    }
+    writeln!(w, "{head}").map_err(|e| e.to_string())?;
+
+    // 列指针先取出来（避免内层循环反复查 map）
+    let grids: Vec<Option<&Grid>> = cols.iter().map(|c| panels.grids.get(c)).collect();
+    let mut line = String::new();
+    let mut n = 0i64;
+    for ci in 0..panels.n_codes {
+        for di in 0..panels.n_dates {
+            line.clear();
+            line.push_str(&panels.codes[ci]);
+            line.push(',');
+            line.push_str(&panels.dates[di]);
+            for g in &grids {
+                line.push(',');
+                if let Some(g) = g {
+                    let v = g.at(ci, di);
+                    if !v.is_nan() {
+                        // `{}` 是 Rust 的最短往返格式（与金标 long 口径一致）；NaN 留空 = 缺失
+                        line.push_str(&format!("{v}"));
+                    }
+                }
+            }
+            writeln!(w, "{line}").map_err(|e| e.to_string())?;
+            n += 1;
+        }
+    }
+    w.flush().map_err(|e| e.to_string())?;
+    drop(w);
+    if let Some(t) = tmp {
+        conn.execute(
+            &format!(
+                "COPY (SELECT * FROM read_csv_auto('{}', header=true)) TO '{}' (FORMAT PARQUET)",
+                t.replace('\\', "/"),
+                target.replace('\\', "/")
+            ),
+            [],
+        )
+        .map_err(|e| format!("转 parquet 失败: {e}"))?;
+        let _ = std::fs::remove_file(&t);
+    }
+    Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 采样必须是**固定 seed 可复现**、且**不是有序截断**（"取前 N 个"会引入选择偏差）。
+    #[test]
+    fn sample_is_seeded_and_not_a_prefix() {
+        let a = sample_indices(1000, 10, 7);
+        let b = sample_indices(1000, 10, 7);
+        assert_eq!(a, b, "同 seed 必须完全一致");
+        assert_eq!(a.len(), 10);
+        assert!(a.iter().all(|v| *v < 1000));
+        let mut sorted = a.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, a, "返回下标应为升序（便于索引）");
+        // 与"取前 10 个"必须不同 —— 否则就是有序截断
+        assert_ne!(a, (0..10).collect::<Vec<_>>(), "采样退化成前缀截断");
+        let c = sample_indices(1000, 10, 8);
+        assert_ne!(a, c, "换 seed 应该换样本");
+    }
+
+    #[test]
+    fn sample_k_ge_n_returns_all() {
+        assert_eq!(sample_indices(5, 5, 1), vec![0, 1, 2, 3, 4]);
+        assert_eq!(sample_indices(5, 99, 1), vec![0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn universe_mode_parses_and_fails_closed() {
+        assert_eq!(UniverseMode::parse("daily").unwrap(), UniverseMode::Daily);
+        assert_eq!(UniverseMode::parse("static").unwrap(), UniverseMode::Static);
+        let e = UniverseMode::parse("snapshot").unwrap_err();
+        assert!(e.contains("daily|static"), "{e}");
+    }
+}
