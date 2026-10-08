@@ -693,6 +693,27 @@ pub fn run_fingerprint(def_fp: &str, domain_fp: &str) -> String {
     sha256_hex(s.as_bytes())
 }
 
+/// R-14：保留最新的 `keep` 个 run，返回**应当删除**的下标（升序）。
+///
+/// 安全约定：`keep == 0` ⇒ **一个都不删**（防止把"忘传参数"变成"清空全部产物"）；
+/// run 数量 ≤ keep ⇒ 空。排序键为创建时间；**并列时以下标大者为新**（确定性）。
+pub fn select_prune(created_unix: &[i64], keep: usize) -> Vec<usize> {
+    let n = created_unix.len();
+    if keep == 0 || n <= keep {
+        return Vec::new();
+    }
+    let mut idx: Vec<usize> = (0..n).collect();
+    idx.sort_by(|a, b| {
+        created_unix[*a]
+            .cmp(&created_unix[*b])
+            .then_with(|| a.cmp(b))
+    });
+    let cut = n - keep;
+    let mut del = idx[..cut].to_vec();
+    del.sort_unstable();
+    del
+}
+
 // ════════════════════════════════════════════════════════════════ 多重检验（R-10）
 
 /// Lanczos 近似的 ln Γ(x)（g=7, n=9 系数）。自实现以遵守"md_tools 不引依赖"的仓规。
@@ -1058,6 +1079,24 @@ mod tests {
             categorise_strict_folds(5, 9.0, &good, 2.0, 30),
             StrictCategory::Noise
         );
+    }
+
+    /// R-14 回归：run 保留策略（保留最新 keep 个）——含"keep=0 一个都不删"的安全约定。
+    #[test]
+    fn select_prune_keeps_newest_and_refuses_keep_zero() {
+        let ts = [100i64, 300, 200, 500, 400];
+        // 保留最新 2 个（500@3、400@4）⇒ 删除 100@0、300@1、200@2
+        assert_eq!(select_prune(&ts, 2), vec![0, 1, 2]);
+        // 保留 4 个 ⇒ 只删最老
+        assert_eq!(select_prune(&ts, 4), vec![0]);
+        // 数量 ≤ keep ⇒ 不删
+        assert!(select_prune(&ts, 5).is_empty());
+        assert!(select_prune(&ts, 9).is_empty());
+        // keep=0 ⇒ **一个都不删**（防"忘传参数=清空"）
+        assert!(select_prune(&ts, 0).is_empty());
+        assert!(select_prune(&[], 0).is_empty() && select_prune(&[], 3).is_empty());
+        // 并列时间戳：以下标大者为新（确定性）
+        assert_eq!(select_prune(&[7, 7, 7], 1), vec![0, 1]);
     }
 
     /// R-13 回归：数据域进指纹 —— 定义指纹相同但数据域不同 ⇒ run 指纹必须不同。

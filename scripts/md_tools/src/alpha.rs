@@ -2337,15 +2337,25 @@ fn bench_run(
     let data = json!({
         "run_id": run_id,
         "out_dir": run_dir.to_string_lossy(),
+        "out_root": a.out_dir,
         "panel": panels.meta,
         "horizons": a.horizons,
         "primary_horizon": a.primary,
         "n_tested": rows.len(),
+        "n_rows": rows.len(),
+        "n_skipped": skipped.len(),
+        "domain_fingerprint": domain_fp,
         "by_category": by_cat,
         "top5": top5,
         "skipped": skipped,
-        "multiple_testing": {"applied": false, "n_trials": rows.len(),
-            "note": "v1 只报不做；全量 462 批次强制上 deflated/BH"},
+        // ⚠️ 与 `_provenance.json` 必须同源：原先这里硬写 "v1 只报不做"，而 R-10 已实现 BH-FDR
+        // ⇒ 同一次 run 的 JSON 与 provenance 说法相反（实测自查发现）。
+        "multiple_testing": if a.strict {
+            json!({"applied": true, "method": "Benjamini-Hochberg FDR", "alpha": a.fdr_alpha,
+                   "n_trials": rows.len(), "n_rejected": n_reject_fdr, "categories_pre_fdr": true})
+        } else {
+            json!({"applied": false, "reason": "非 --strict 模式没有配对 t，无法算 p 值"})
+        },
         "opset_version": alpha_ops::OPSET_VERSION,
         "needed_columns": needed,
         "elapsed_ms": t0.elapsed().as_millis() as i64,
@@ -2392,6 +2402,26 @@ fn cmd_bench(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let (data, human, _rows, _panels, _dir) = bench_run(args, None, false)?;
     out(&human);
     let out_dir = data["out_dir"].as_str().unwrap_or("").to_string();
+    // R-14：append 一行台账（`_台账.jsonl`）—— run 产物只增不减时，没有清单就无从保留/清理。
+    // 台账是**索引**不是真相：`alpha runs list` 以磁盘目录为准，台账缺失不影响列目录。
+    if !out_dir.is_empty() {
+        let ledger =
+            std::path::Path::new(&data["out_root"].as_str().unwrap_or("")).join("_台账.jsonl");
+        let rec = json!({
+            "run_id": data["run_id"], "created_unix": run_id_unix(data["run_id"].as_str().unwrap_or("")),
+            "created_utc": utc_stamp(), "n_factors": data["n_rows"], "n_skipped": data["n_skipped"],
+            "domain_fingerprint": data["domain_fingerprint"], "out_dir": out_dir,
+        });
+        let _ = std::fs::create_dir_all(ledger.parent().unwrap_or(std::path::Path::new(".")));
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&ledger)
+        {
+            use std::io::Write;
+            let _ = writeln!(f, "{}", rec);
+        }
+    }
     out(&format!(
         "产物：{out_dir}（report.md / bench.json / rows.csv / panel_meta.json / _provenance.json / ic_series/ / group_equity/）"
     ));
@@ -2506,6 +2536,217 @@ fn resolve_zoo_dir(args: &[String]) -> Result<PathBuf, Box<dyn std::error::Error
     Ok(d)
 }
 
+// ════════════════════════════════════════════════════════════════ R-14：run 台账与保留
+
+/// civil date → 距 1970-01-01 的天数（Howard Hinnant 算法；避开 chrono 依赖）。
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// 从 run_id 尾部的 `YYYYMMDDTHHMMSSZ` 解析 unix 秒（失败 ⇒ 0，排序视为最旧）。
+fn run_id_unix(run_id: &str) -> i64 {
+    let tail = run_id.rsplit('_').next().unwrap_or("");
+    if tail.len() != 16 || !tail.ends_with('Z') {
+        return 0;
+    }
+    let num = |a: usize, b: usize| tail[a..b].parse::<i64>().ok();
+    match (
+        num(0, 4),
+        num(4, 6),
+        num(6, 8),
+        num(9, 11),
+        num(11, 13),
+        num(13, 15),
+    ) {
+        (Some(y), Some(m), Some(d), Some(hh), Some(mm), Some(ss)) => {
+            days_from_civil(y, m, d) * 86400 + hh * 3600 + mm * 60 + ss
+        }
+        _ => 0,
+    }
+}
+
+fn collect_runs(dir: &std::path::Path) -> Vec<(String, i64, u64)> {
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let name = e.file_name().to_string_lossy().to_string();
+            if !name.starts_with("alpha_bench_") {
+                continue;
+            }
+            let nbytes: u64 = walk_size(&p);
+            out.push((name.clone(), run_id_unix(&name), nbytes));
+        }
+    }
+    out.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    out
+}
+
+fn walk_size(p: &std::path::Path) -> u64 {
+    let mut total = 0u64;
+    if let Ok(rd) = std::fs::read_dir(p) {
+        for e in rd.flatten() {
+            if let Ok(md) = e.metadata() {
+                if md.is_dir() {
+                    total += walk_size(&e.path());
+                } else {
+                    total += md.len();
+                }
+            }
+        }
+    }
+    total
+}
+
+/// `alpha runs list|prune`（R-14）：run 产物**只增不减**且没有清单 ⇒ 磁盘与复现都失控。
+fn cmd_runs(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("list");
+    let mut dir = String::from("E:/A-data/报告/因子");
+    let mut json_out = false;
+    let mut keep: usize = 0;
+    let mut yes = false;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" => {
+                dir = take_val(args, i + 1, "--dir")?;
+                i += 2;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            "--keep" => {
+                keep = take_val(args, i + 1, "--keep")?
+                    .parse()
+                    .map_err(|_| "bad_args: --keep 非法".to_string())?;
+                i += 2;
+            }
+            "--yes" => {
+                yes = true;
+                i += 1;
+            }
+            other => return Err(format!("bad_args: runs 未知参数 '{other}'").into()),
+        }
+    }
+    let root = std::path::PathBuf::from(&dir);
+    let runs = collect_runs(&root);
+    // 台账是**索引**：把 `_台账.jsonl` 的 n_factors / domain_fingerprint 合进 list。
+    //（"只写不读"的台账等于没写 —— 那本身就是新的工程债。）
+    let mut ledger: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
+    if let Ok(txt) = std::fs::read_to_string(root.join("_台账.jsonl")) {
+        for line in txt.lines() {
+            let Ok(v) = serde_json::from_str::<Value>(line) else {
+                continue; // 坏行跳过：台账是索引，不该因为一行坏了就整个 list 失效
+            };
+            if let Some(id) = v["run_id"].as_str() {
+                ledger.insert(id.to_string(), v);
+            }
+        }
+    }
+    let lget = |id: &str, k: &str| -> String {
+        match ledger.get(id).and_then(|v| v.get(k)) {
+            Some(Value::Number(n)) => n.to_string(),
+            Some(Value::String(s)) => s.clone(),
+            _ => "-".to_string(),
+        }
+    };
+    match sub {
+        "list" => {
+            if json_out {
+                let d: Vec<Value> = runs
+                    .iter()
+                    .map(|(id, ts, sz)| {
+                        json!({"run_id": id, "created_unix": ts, "bytes": sz,
+                               "in_ledger": ledger.contains_key(id),
+                               "n_factors": ledger.get(id).and_then(|v| v.get("n_factors")).cloned(),
+                               "domain_fingerprint": ledger.get(id).and_then(|v| v.get("domain_fingerprint")).cloned()})
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({"n": runs.len(), "runs": d}))?
+                );
+            } else {
+                println!(
+                    "因子 bench run 台账（{dir}）：{} 个（其中 {} 个有台账记录）",
+                    runs.len(),
+                    runs.iter()
+                        .filter(|(id, _, _)| ledger.contains_key(id))
+                        .count()
+                );
+                println!(
+                    "{:<52} {:>18} {:>10} {:>8}",
+                    "run_id", "created_unix", "MB", "因子数"
+                );
+                for (id, ts, sz) in runs.iter().rev().take(30) {
+                    println!(
+                        "{:<52} {:>18} {:>10.2} {:>8}  {}",
+                        id,
+                        ts,
+                        *sz as f64 / 1e6,
+                        lget(id, "n_factors"),
+                        if ledger.contains_key(id) {
+                            ""
+                        } else {
+                            "（无台账）"
+                        }
+                    );
+                }
+                if runs.len() > 30 {
+                    println!("…（仅显示最新 30 个）");
+                }
+                if runs.is_empty() {
+                    println!("（无；跑一次 alpha bench 即会产生）");
+                }
+            }
+            Ok(())
+        }
+        "prune" => {
+            if keep == 0 {
+                return Err(
+                    "bad_args: prune 需要 --keep N（N≥1；0 不会删任何东西，但请显式表达意图）"
+                        .into(),
+                );
+            }
+            let ts: Vec<i64> = runs.iter().map(|(_, t, _)| *t).collect();
+            let del = alpha_bench::select_prune(&ts, keep);
+            let freed: u64 = del.iter().map(|i| runs[*i].2).sum();
+            println!(
+                "保留最新 {keep} 个 ⇒ 待删 {} 个 / {:.2} MB{}",
+                del.len(),
+                freed as f64 / 1e6,
+                if yes {
+                    "（执行）"
+                } else {
+                    "（dry-run，加 --yes 才真删）"
+                }
+            );
+            for i in &del {
+                println!("  - {}", runs[*i].0);
+            }
+            if yes {
+                for i in &del {
+                    let p = root.join(&runs[*i].0);
+                    std::fs::remove_dir_all(&p)?;
+                }
+                println!("已删除 {} 个 run 目录", del.len());
+            }
+            Ok(())
+        }
+        other => Err(format!("bad_args: runs 未知子命令 '{other}'（list|prune）").into()),
+    }
+}
+
 pub fn cmd_alpha(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let sub = args.first().map(|s| s.as_str()).unwrap_or("");
     let rest: Vec<String> = args.iter().skip(1).cloned().collect();
@@ -2517,11 +2758,12 @@ pub fn cmd_alpha(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "compute" => cmd_compute(&rest),
         "bench" => cmd_bench(&rest),
         "compare" => cmd_compare(&rest),
+        "runs" => cmd_runs(&rest),
         "" => {
-            Err("bad_args: alpha 需要子命令（list|show|check|panel|compute|bench|compare）".into())
+            Err("bad_args: alpha 需要子命令（list|show|check|panel|compute|bench|compare|runs）".into())
         }
         other => Err(format!(
-            "bad_args: alpha 未知子命令 '{other}'（list|show|check|panel|compute|bench|compare）"
+            "bad_args: alpha 未知子命令 '{other}'（list|show|check|panel|compute|bench|compare|runs）"
         )
         .into()),
     }

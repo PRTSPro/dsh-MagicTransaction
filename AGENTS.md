@@ -514,7 +514,12 @@ review #56 的数，原写"16 个脚本"曾把 `lakedb.py` 里的**定义**也�
   `list/show/check`（注册表 + 静态门，清单 4 zoo 23 条；`--smoke` 在合成面板 20×300 上真跑三条硬门）/
   `panel`（面板装配导出，对拍用）/ `compute`（单因子算值，long CSV，**输出已遮 universe**）/
   `bench`（rank IC/IR + 分层 + 随机对照 + 严格门 + 因子指纹 + run 产物 `报告\因子\<run_id>\`）/
-  `compare`（多因子同判据对比，排序键 = 主期限）；⚠ `vwap = amount/vol`（本仓 vol=股/amount=元，
+  `compare`（多因子同判据对比，排序键 = 主期限）/ **`runs list|prune`**（**run 台账与保留，2026-10-08 批5 R-14**：
+  `报告\因子\_台账.jsonl` 记每个 run 的 `run_id/created/n_factors/domain_fingerprint/out_dir`；
+  `list` 以**磁盘目录为准**并合并台账（无台账的旧 run 显式标「无台账」），
+  `prune --keep N` 缺省 **dry-run**、加 `--yes` 才删，`keep=0` **一个都不删**（防「忘传参=清空」）；
+  ⚠️ 台账是索引不是真相 —— 删目录/换机器后台账仍在，`list` 也不会因台账坏行失效）；
+  ⚠ `vwap = amount/vol`（本仓 vol=股/amount=元，
   R1 实测；参考仓的 tushare 公式差 10 倍，勿抄）；金标对拍是 **Rust 测试**不是 CLI；
   门禁第 18 域 = `scripts\v2\质检\因子对拍.py --fast`（**19 域** = `--status` 查 `--full` 台账新鲜度，
   把「全区间对拍」从可选变成交付要求；台账 `报告\因子\_对拍\<mode>\最新结果.json`）；
