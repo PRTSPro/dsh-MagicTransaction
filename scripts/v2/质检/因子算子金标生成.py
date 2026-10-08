@@ -277,8 +277,79 @@ def build() -> None:
          "cond 严格 ==1.0 取 x，否则取 y（含 cond=NaN ⇒ 取 y，pandas where 语义）")
 
 
+# ─────────────────────────────────────────────── 分层分桶（R-09 批3b）
+
+GROUPS_CASES: list[dict] = []
+
+
+def contract_groups(vals, groups):
+    """本仓契约（`alpha_bench::assign_groups`）：按**平均秩**分桶，并列同组。"""
+    out: list[int | None] = [None] * len(vals)
+    pairs = sorted((v, i) for i, v in enumerate(vals) if not np.isnan(v))
+    n = len(pairs)
+    i = 0
+    while i < n:
+        j = i + 1
+        while j < n and pairs[j][0] == pairs[i][0]:
+            j += 1
+        avg = (i + j - 1) / 2.0
+        g = min(int(np.floor((avg + 0.5) / n * groups)), groups - 1)
+        for k in range(i, j):
+            out[pairs[k][1]] = g
+        i = j
+    return out
+
+
+def build_groups() -> None:
+    """分层分桶：逐日期给出因子截面 → 期望组号。
+
+    ⚠️ 本仓**不承诺**与 pandas `qcut(duplicates="drop")` 逐格一致：实测
+    「非退化截面逐格一致、重并列/恒值截面组号不同（分区一致）」。
+    故每个用例都记录 `qcut` 结果与 `qcut_agrees` 标记 ——
+    **非退化用例在生成期直接断言一致**（pandas 行为变了就会在这里报出来），
+    退化用例则把差异显式留档（不是偷偷容忍）。
+    """
+    patterns = [
+        ("no_ties", [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], True, "无并列：非退化"),
+        ("ties_mid", [1, 1, 2, 2, 3, 3, 4, 4, 5, 5], True, "少量并列：非退化"),
+        ("boundary_tie", list(np.repeat(np.arange(1, 11), 2)), True, "并列恰落在桶边界：非退化"),
+        ("n_lt_groups", [1, 2, 3], True, "有效数 < 组数：非退化"),
+        ("with_nan", [1, 2, np.nan, 4, 5, 6, np.nan, 8, 9, 10], True, "含缺失：非退化"),
+        ("two_values", [0, 0, 0, 0, 0, 1, 1, 1, 1, 1], False, "重并列：分区一致、组号不同"),
+        ("all_same", [0.4] * 10, False, "恒值截面：qcut 整体 NaN，我们全部进同一组"),
+    ]
+    g = 5
+    for name, vals, expect_agree, note in patterns:
+        arr = np.array(vals, dtype=float)
+        mine = contract_groups(arr, g)
+        try:
+            q = pd.qcut(pd.Series(arr), g, labels=False, duplicates="drop")
+            qcut = [None if pd.isna(x) else int(x) for x in q]
+            qcut_err = None
+        except Exception as e:  # qcut 对恒值截面会抛错
+            qcut, qcut_err = [None] * len(vals), str(e)[:60]
+        agree = all(
+            (a is None and b is None) or (a is not None and b is not None and a == b)
+            for a, b in zip(mine, qcut)
+        )
+        if expect_agree:
+            assert agree, f"{name}: 声称与 qcut 一致，实测不一致 mine={mine} qcut={qcut}"
+        GROUPS_CASES.append({
+            "name": name,
+            "groups": g,
+            "values": [None if np.isnan(v) else float(v) for v in vals],
+            "expect_groups": mine,
+            "qcut": qcut,
+            "qcut_agrees": bool(agree),
+            "qcut_error": qcut_err,
+            "note": note,
+        })
+
+
+
 def main() -> int:
     build()
+    build_groups()
     OUT.parent.mkdir(parents=True, exist_ok=True)
     doc = {
         "schema": 1,
@@ -290,7 +361,19 @@ def main() -> int:
     OUT.write_text(json.dumps(doc, ensure_ascii=False, indent=1), encoding="utf-8")
     ops = sorted({c["op"] for c in CASES})
     print(f"写出 {OUT}：{len(CASES)} 个用例 / {len(ops)} 个算子")
-    print("算子：", " ".join(ops))
+
+    # 分层分桶（R-09）：与算子夹具分文件，避免"算子覆盖矩阵"把分层用例误算进算子清单
+    gp = OUT.parent / "groups.json"
+    gdoc = {
+        "schema": 1,
+        "contract": "本仓 assign_groups = 平均秩分桶（并列同组）；与 pandas qcut 的关系见每条用例的 qcut/qcut_agrees",
+        "generated_by": "scripts/v2/质检/因子算子金标生成.py",
+        "n_cases": len(GROUPS_CASES),
+        "cases": GROUPS_CASES,
+    }
+    gp.write_text(json.dumps(gdoc, ensure_ascii=False, indent=1), encoding="utf-8")
+    n_agree = sum(1 for c in GROUPS_CASES if c["qcut_agrees"])
+    print(f"写出 {gp}：{len(GROUPS_CASES)} 个分组用例（其中 {n_agree} 个与 qcut 逐格一致）")
     return 0
 
 

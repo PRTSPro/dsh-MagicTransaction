@@ -134,6 +134,70 @@ fn operator_oracle_matches_independent_python_implementation() {
     println!("  算子 oracle PASS：{} 用例 / {n_cells} 格", cases.len());
 }
 
+/// R-09：**分层分桶**对拍 —— 本仓契约（平均秩分桶）逐格比对，
+/// 并把"与 pandas `qcut` 的关系"显式记录（非退化逐格一致 / 退化仅分区一致）。
+#[test]
+fn grouping_matches_documented_contract() {
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("alpha/fixtures/ops/groups.json");
+    let raw = std::fs::read_to_string(&p)
+        .unwrap_or_else(|e| panic!("读不到分组夹具 {}: {e}", p.display()));
+    let doc: Value = serde_json::from_str(&raw).expect("groups.json 解析失败");
+    let cases = doc["cases"].as_array().expect("cases 必须是数组");
+    assert!(cases.len() >= 5, "分组用例过少");
+
+    let mut fails: Vec<String> = Vec::new();
+    let mut agree = 0usize;
+    let mut disagree_names: Vec<String> = Vec::new();
+    for case in cases {
+        let name = case["name"].as_str().unwrap_or("?");
+        let groups = case["groups"].as_u64().unwrap_or(5) as usize;
+        let vals: Vec<f64> = case["values"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_f64().unwrap_or(f64::NAN))
+            .collect();
+        let expect: Vec<i64> = case["expect_groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_i64().unwrap_or(-1))
+            .collect();
+        // 稳定排序（并列保持原相对次序）⇒ 与 Python 侧 `sorted((v, i))` 同序
+        let mut idx: Vec<usize> = (0..vals.len()).filter(|i| !vals[*i].is_nan()).collect();
+        idx.sort_by(|a, b| {
+            vals[*a]
+                .partial_cmp(&vals[*b])
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let pairs: Vec<(f64, f64)> = idx.iter().map(|i| (vals[*i], 0.0)).collect();
+        let assigned = crate::alpha_bench::assign_groups(&pairs, groups);
+        let mut got = vec![-1i64; vals.len()];
+        for (k, i) in idx.iter().enumerate() {
+            got[*i] = assigned[k] as i64;
+        }
+        if got != expect {
+            fails.push(format!("{name}: ours={got:?} want={expect:?}"));
+        }
+        if case["qcut_agrees"].as_bool().unwrap_or(false) {
+            agree += 1;
+        } else {
+            disagree_names.push(name.to_string());
+        }
+    }
+    println!(
+        "  分层分桶：{} 用例，其中 {} 与 pandas qcut **逐格一致**；已登记偏差 {}（分区一致/组号不同、恒值截面 qcut 整体 NaN）",
+        cases.len(),
+        agree,
+        disagree_names.join(" ")
+    );
+    assert!(fails.is_empty(), "分层分桶契约不符：\n{}", fails.join("\n"));
+    assert!(
+        !disagree_names.is_empty(),
+        "分组夹具里没有任何'与 qcut 不同'的用例 —— 退化截面的契约就没被钉住"
+    );
+}
+
 /// R-08：**覆盖矩阵**是机器判据 —— 任一算子无 oracle 用例即红；
 /// 并打印"金标层（23 条 alpha）覆盖了哪些算子"，使缺口**可见**而不是隐形。
 #[test]

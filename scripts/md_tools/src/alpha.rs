@@ -1634,9 +1634,9 @@ struct BenchRow {
     fingerprint: String,
     monotonicity: f64,
     spread: f64,
+    /// 分层组合完整结果（含空组、极差用的组、逐日净值）
+    group: alpha_bench::GroupResult,
     ic_primary: Vec<(usize, f64)>,
-    group_nav: Vec<f64>,
-    group_dates: Vec<usize>,
 }
 
 fn bench_select<'a>(reg: &'a Registry, a: &BenchArgs) -> Result<Vec<&'a RawDef>, String> {
@@ -1839,11 +1839,6 @@ fn bench_run(
             a.min_names,
             Some(&panels.eval_keep),
         );
-        let nav = if g.nav.is_empty() {
-            Vec::new()
-        } else {
-            g.nav[g.nav.len() - 1].clone()
-        };
 
         rows.push(BenchRow {
             id: def.id.clone(),
@@ -1856,9 +1851,8 @@ fn bench_run(
             ),
             monotonicity: g.monotonicity,
             spread: g.spread,
+            group: g,
             ic_primary: primary_ic,
-            group_nav: nav,
-            group_dates: g.dates,
         });
     }
 
@@ -1874,7 +1868,8 @@ fn bench_run(
     std::fs::create_dir_all(&run_dir)?;
 
     let mut rows_csv = String::from(
-        "id,category,ic_count,ic_mean,ic_std,ic_positive_ratio,t,ir,spread,monotonicity",
+        "id,category,ic_count,ic_mean,ic_std,ic_positive_ratio,t,ir,spread,monotonicity,\
+         groups_used,spread_groups,empty_groups",
     );
     for h in &a.horizons {
         rows_csv.push_str(&format!(",ic_mean_h{h},t_h{h},n_h{h}"));
@@ -1900,6 +1895,22 @@ fn bench_run(
             r.spread,
             r.monotonicity
         ));
+        // R-09：空组与"极差实际用的组"必须落盘 —— 退化截面下 spread=NaN 才不会看起来像"中性"
+        let sg = match r.group.spread_groups {
+            Some((lo, hi)) => format!("{lo}-{hi}"),
+            None => "-".to_string(),
+        };
+        let eg = if r.group.empty_groups.is_empty() {
+            "-".to_string()
+        } else {
+            r.group
+                .empty_groups
+                .iter()
+                .map(|g| g.to_string())
+                .collect::<Vec<_>>()
+                .join("|")
+        };
+        rows_csv.push_str(&format!(",{},{},{}", r.group.n_groups_used, sg, eg));
         for h in &a.horizons {
             let st = r
                 .per_h
@@ -1951,13 +1962,19 @@ fn bench_run(
                 s.push_str(&format!("{},{:.10}\n", panels.dates[*d], v));
             }
             std::fs::write(ic_dir.join(format!("{}.csv", r.id)), s)?;
-            let mut s = String::from("date,nav\n");
-            for (i, d) in r.group_dates.iter().enumerate() {
-                s.push_str(&format!(
-                    "{},{:.10}\n",
-                    panels.dates[*d],
-                    r.group_nav.get(i).copied().unwrap_or(f64::NAN)
-                ));
+            // 分层净值：**逐日 × 逐组**宽表（旧实现把"每组期末净值"当"逐日净值"写，
+            // 行数=日期数、值只有 groups 个 ⇒ 产物是错的：只有前 G 行有值、其余 NaN）
+            let mut s = String::from("date");
+            for g in 0..a.groups {
+                s.push_str(&format!(",nav_q{g}"));
+            }
+            s.push('\n');
+            for (d, navs) in &r.group.nav_by_date {
+                s.push_str(&panels.dates[*d]);
+                for v in navs {
+                    s.push_str(&format!(",{v:.10}"));
+                }
+                s.push('\n');
             }
             std::fs::write(ge_dir.join(format!("{}.csv", r.id)), s)?;
         }
@@ -2007,8 +2024,14 @@ fn bench_run(
             .find(|(h, _)| *h == a.primary)
             .map(|(_, s)| s.clone())
             .unwrap_or_default();
+        // 退化截面（空组）下 spread 是 NaN ⇒ 显式写"n/a(非空组仅 k)"，不写成 0.0000
+        let spread_txt = if r.spread.is_nan() {
+            format!("n/a(非空组仅{})", r.group.n_groups_used)
+        } else {
+            format!("{:.4}", r.spread)
+        };
         md.push_str(&format!(
-            "| {} | {} | {:.4} | {:.2} | {:.3} | {:.2} | {} | {:.4} | {:.2} |\n",
+            "| {} | {} | {:.4} | {:.2} | {:.3} | {:.2} | {} | {} | {:.2} |\n",
             r.id,
             r.category,
             s.ic_mean,
@@ -2016,9 +2039,16 @@ fn bench_run(
             s.ir,
             s.ic_positive_ratio,
             s.n,
-            r.spread,
+            spread_txt,
             r.monotonicity
         ));
+    }
+    if ranked.iter().any(|r| !r.group.empty_groups.is_empty()) {
+        md.push_str(
+            "\n> ⚠️ 上表含**空组**因子（`n/a(非空组仅k)`）：并列过多或因子近恒值 ⇒ 分位数分不出 G 组。\n\
+             > 本仓约定：极差只用**非空极端组**，非空组 < 2 时判 `NaN`（**不是 0** —— 0 会伪装成中性）。\n\
+             > 明细见 `rows.csv` 的 `groups_used / spread_groups / empty_groups` 三列。\n",
+        );
     }
     md.push_str("\n## 未建模 / 未做（必须与结论一起读）\n\n");
     for u in alpha_panel::UNMODELED {

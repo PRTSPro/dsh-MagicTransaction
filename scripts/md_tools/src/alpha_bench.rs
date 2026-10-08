@@ -336,16 +336,63 @@ pub fn paired_diff(alpha: &[(usize, f64)], random: &[(usize, f64)]) -> Vec<(usiz
 
 #[derive(Debug, Clone, Default)]
 pub struct GroupResult {
-    /// 每组净值序列（与 `dates` 一一对应）
-    pub nav: Vec<Vec<f64>>,
+    /// 参与评估的日期下标（升序）
     pub dates: Vec<usize>,
+    /// 逐日各组等权收益（组内无成员 ⇒ NaN）
+    pub group_returns: Vec<(usize, Vec<f64>)>,
+    /// 逐日各组**累计**净值
+    pub nav_by_date: Vec<(usize, Vec<f64>)>,
+    /// 各组期末净值（全程无成员的组保持 1.0）
+    pub nav_final: Vec<f64>,
+    /// 全程没有任何成员的组（退化截面：并列过多 / 因子近恒值）
+    pub empty_groups: Vec<usize>,
+    /// 极差 = `nav_final[last] - nav_final[first]`，**只用非空组**；
+    /// 非空组 < 2 时 = NaN（R-09：旧实现固定用第 0 与第 G-1 组，退化截面下这两组可能是空的
+    /// ⇒ 极差恒 0，看起来"中性"其实根本没分出来）
     pub spread: f64,
-    /// 组序号与组收益的 Spearman 单调性（-1..1，越大越单调）
+    /// 极差实际用的是哪两组（透明化）
+    pub spread_groups: Option<(usize, usize)>,
+    /// 非空组个数
+    pub n_groups_used: usize,
+    /// 组序号与组收益的 Spearman 单调性（只用非空组；非空组 < 2 ⇒ NaN）
     pub monotonicity: f64,
 }
 
-/// 等权分位组合：逐日按因子值排序分 `groups` 组（**并列同组**，等价 qcut(duplicates="drop") 的口径），
-/// 组收益 = 组内远期收益等权均值；净值 = 累乘。
+/// 按**平均秩**分桶：返回每个（已按因子值升序排好的）样本的组号，并列同组。
+///
+/// 与 pandas `qcut(q, duplicates="drop")` 的关系（2026-10-08 批3b 实测，10 样本 × 5 组）：
+///   · **非退化截面**（无并列 / 少量并列 / 并列恰落在桶边界）⇒ **逐格一致**（5 种模式全 100%）
+///   · **重并列**（如 4 个 1 + 6 个 2）⇒ **分区一致、组号不同**（本仓 {1,3}，qcut {0,1}）
+///   · **恒值截面** ⇒ qcut 整体 NaN（无法分箱），本仓把全部名字放进同一个中间组
+/// 本仓约定：组号按平均秩给（保持 0..G-1 的固定语义），**空组显式上报**，
+/// 不做 qcut 的 bin 合并 —— 差异已登记在 `alpha/LICENSE-NOTICE.md` 与对拍记录。
+pub fn assign_groups(sorted_pairs: &[(f64, f64)], groups: usize) -> Vec<usize> {
+    let n = sorted_pairs.len();
+    let mut out = vec![0usize; n];
+    if n == 0 || groups == 0 {
+        return out;
+    }
+    let mut i = 0usize;
+    while i < n {
+        let mut j = i + 1;
+        while j < n && sorted_pairs[j].0 == sorted_pairs[i].0 {
+            j += 1;
+        }
+        let avg_pos = (i as f64 + j as f64 - 1.0) / 2.0; // 0-based 平均位置
+        let mut g = ((avg_pos + 0.5) / n as f64 * groups as f64).floor() as usize;
+        if g >= groups {
+            g = groups - 1;
+        }
+        for slot in out.iter_mut().take(j).skip(i) {
+            *slot = g;
+        }
+        i = j;
+    }
+    out
+}
+
+/// 等权分位组合：逐日按因子值排序分 `groups` 组（**并列同组**），组收益 = 组内远期收益等权均值；
+/// 净值 = 累乘。空组显式上报；极差只用非空极端组（见 `GroupResult::spread`）。
 pub fn group_equity(
     factor: &Grid,
     ret: &Grid,
@@ -361,6 +408,7 @@ pub fn group_equity(
     }
     let mut nav = vec![1.0f64; groups];
     let mut group_ret_series: Vec<Vec<f64>> = vec![Vec::new(); groups];
+    let mut ever_used = vec![false; groups];
     for d in 0..nd {
         // 评估日掩码：只决定哪天算一期（净值只在被保留的日期上复利）
         if keep.map(|k| !k[d]).unwrap_or(false) {
@@ -377,63 +425,65 @@ pub fn group_equity(
             continue;
         }
         pairs.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal));
-        let n = pairs.len();
-        // 按**平均秩**分桶：并列值落在同一组（与 qcut 的 duplicates 处理同向）
+        let assigned = assign_groups(&pairs, groups);
         let mut gret = vec![0.0f64; groups];
         let mut gcnt = vec![0usize; groups];
-        let mut i = 0usize;
-        while i < n {
-            let mut j = i + 1;
-            while j < n && pairs[j].0 == pairs[i].0 {
-                j += 1;
-            }
-            let avg_pos = (i as f64 + j as f64 - 1.0) / 2.0; // 0-based 平均位置
-            let mut g = ((avg_pos + 0.5) / n as f64 * groups as f64).floor() as usize;
-            if g >= groups {
-                g = groups - 1;
-            }
-            for p in &pairs[i..j] {
-                gret[g] += p.1;
-                gcnt[g] += 1;
-            }
-            i = j;
+        for (k, g) in assigned.iter().enumerate() {
+            gret[*g] += pairs[k].1;
+            gcnt[*g] += 1;
         }
         res.dates.push(d);
+        let mut day_ret = vec![f64::NAN; groups];
         for g in 0..groups {
-            let r = if gcnt[g] > 0 {
-                gret[g] / gcnt[g] as f64
+            if gcnt[g] > 0 {
+                let r = gret[g] / gcnt[g] as f64;
+                nav[g] *= 1.0 + r;
+                group_ret_series[g].push(r);
+                day_ret[g] = r;
+                ever_used[g] = true;
             } else {
-                0.0
-            };
-            nav[g] *= 1.0 + r;
-            group_ret_series[g].push(r);
+                // 空组当日不参与复利；收益序列记 NaN（不再伪装成 0.0）
+                group_ret_series[g].push(f64::NAN);
+            }
         }
+        res.group_returns.push((d, day_ret));
+        res.nav_by_date.push((d, nav.clone()));
     }
     if res.dates.is_empty() {
         return res;
     }
-    res.spread = nav[groups - 1] - nav[0];
-    // 单调性：组序号 vs 各组平均收益 的 Spearman
-    let mut ord: Vec<f64> = (0..groups).map(|g| g as f64 + 1.0).collect();
-    let mut means: Vec<f64> = group_ret_series
-        .iter()
-        .map(|v| {
-            if v.is_empty() {
-                f64::NAN
-            } else {
+    res.nav_final = nav.clone();
+    res.empty_groups = (0..groups).filter(|g| !ever_used[*g]).collect();
+    res.n_groups_used = groups - res.empty_groups.len();
+    let used: Vec<usize> = (0..groups).filter(|g| ever_used[*g]).collect();
+    if used.len() >= 2 {
+        let (lo, hi) = (used[0], used[used.len() - 1]);
+        res.spread = nav[hi] - nav[lo];
+        res.spread_groups = Some((lo, hi));
+    } else {
+        // 退化截面：不许给"看起来中性"的 0
+        res.spread = f64::NAN;
+    }
+    if used.len() >= 2 {
+        let mut ord: Vec<f64> = used.iter().map(|g| *g as f64 + 1.0).collect();
+        let mut means: Vec<f64> = used
+            .iter()
+            .map(|g| {
+                let v: Vec<f64> = group_ret_series[*g]
+                    .iter()
+                    .copied()
+                    .filter(|x| !x.is_nan())
+                    .collect();
                 v.iter().sum::<f64>() / v.len() as f64
-            }
-        })
-        .collect();
-    let ok = means.iter().all(|v| !v.is_nan());
-    if ok {
+            })
+            .collect();
         crate::alpha_ops::cross_rank_slice(&mut ord);
         crate::alpha_ops::cross_rank_slice(&mut means);
-        let n = groups as f64;
+        let n = used.len() as f64;
         let (mut cov, mut vx, mut vy) = (0.0, 0.0, 0.0);
-        let (mx, my) = (0.5 + 0.5 / n, 0.5 + 0.5 / n);
-        for g in 0..groups {
-            let (dx, dy) = (ord[g] - mx, means[g] - my);
+        let m = 0.5 + 0.5 / n;
+        for i in 0..used.len() {
+            let (dx, dy) = (ord[i] - m, means[i] - m);
             cov += dx * dy;
             vx += dx * dx;
             vy += dy * dy;
@@ -441,10 +491,11 @@ pub fn group_equity(
         res.monotonicity = if vx > 0.0 && vy > 0.0 {
             cov / (vx.sqrt() * vy.sqrt())
         } else {
-            0.0
+            f64::NAN
         };
+    } else {
+        res.monotonicity = f64::NAN;
     }
-    res.nav = (0..groups).map(|g| vec![nav[g]]).collect();
     res
 }
 
@@ -625,6 +676,45 @@ mod tests {
             "有效名数 2 < min 3 ⇒ 丢弃该日"
         );
         assert_eq!(ic_series(&f, &r, 2, None).len(), 1);
+    }
+
+    /// R-09 回归：**退化截面**（恒值因子 ⇒ 全部名字落同一组）必须
+    /// ① 上报空组 ② 极差判 NaN（不是 0 —— 0 会伪装成"中性"）。
+    #[test]
+    fn degenerate_section_reports_empty_groups_and_nan_spread() {
+        // 1 天 × 4 只，因子全等 ⇒ 分位数分不出 5 组
+        let f = grid(4, &[&[0.4, 0.4, 0.4, 0.4]]);
+        let r = grid(4, &[&[0.01, -0.01, 0.02, -0.02]]);
+        let g = group_equity(&f, &r, 5, 4, None);
+        assert_eq!(g.dates.len(), 1);
+        assert_eq!(g.n_groups_used, 1, "恒值截面只能有一组非空");
+        assert_eq!(g.empty_groups.len(), 4);
+        assert!(
+            g.spread.is_nan(),
+            "退化截面下极差必须是 NaN；实得 {}（0.0 会伪装成中性）",
+            g.spread
+        );
+        assert!(g.spread_groups.is_none());
+        assert!(g.monotonicity.is_nan(), "非空组 < 2 ⇒ 单调性无定义");
+        let day = &g.group_returns[0].1;
+        assert_eq!(day.iter().filter(|v| !v.is_nan()).count(), 1);
+        assert_eq!(day.iter().filter(|v| v.is_nan()).count(), 4);
+    }
+
+    /// R-09 回归：正常截面下极差**只用非空极端组**，并回报用的是哪两组。
+    #[test]
+    fn spread_uses_non_empty_extremes_and_reports_them() {
+        let f = grid(4, &[&[1.0, 2.0, 3.0, 4.0], &[1.0, 2.0, 3.0, 4.0]]);
+        let r = grid(
+            4,
+            &[&[-0.04, -0.02, 0.02, 0.04], &[-0.04, -0.02, 0.02, 0.04]],
+        );
+        let g = group_equity(&f, &r, 5, 4, None);
+        assert_eq!(g.n_groups_used, 4, "4 只 / 5 组 ⇒ 必然有一组空");
+        assert_eq!(g.spread_groups, Some((0, 4)), "极差用首末非空组");
+        assert!(g.spread > 0.0);
+        assert_eq!(g.nav_by_date.len(), g.dates.len(), "逐日净值与日期一一对应");
+        assert_eq!(g.nav_final.len(), 5);
     }
 
     /// R-01 配套回归：**评估日掩码**只筛日期，不改窗口（窗口口径由 `assemble` 保证）。
