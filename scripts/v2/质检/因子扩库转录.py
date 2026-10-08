@@ -51,10 +51,14 @@ NP_MAP = {
 # 参考实现里的**私有助手** → 本仓算子（读其定义后确认语义一致的才映射）
 HELPER_MAP = {
     "_where_ternary": "where",
+    "where_ternary": "where",
+    "_cross_sectional_zscore": "zscore",  # 横截面 z 分 = 本仓 zscore（同 ddof/NaN 语义由金标裁决）
     "rolling_sum": "ts_sum",
     "_rolling_sum": "ts_sum",
     "rolling_mean": "ts_mean",
 }
+# **透传型**（值不变，只是容器/类型转换）：`float(x)`、`x.to_numpy()`、`pd.DataFrame(x)`
+IDENTITY_FNS = {"float", "to_numpy", "DataFrame", "asarray", "array"}
 # 递归/平滑类助手：本仓 DSL 表达不了（SMMA/Wilder 等）⇒ 明确跳过并登记原因
 RECURSIVE_HELPERS = {"_sma", "_wma", "_ema", "_smma", "sma", "wma", "ema"}
 # pandas 链式方法的可映射子集（`.shift(k)` → delay 等）
@@ -195,10 +199,27 @@ class Translator:
                         raise Skip(f"`.{m}()` 不接在 rolling 后（语义不明）")
                     inner = base2[len("__ROLL__(") : -1]
                     return f"{ROLL_AGG[m]}({inner})"
+                if m == "to_numpy":
+                    # 值不变（pandas → numpy 视图），纯透传
+                    return self.expr(node.func.value, True)
+                if m == "pct_change":
+                    # `x.pct_change(fill_method=None)` = x/x.shift(1) − 1（本仓 / 即 safe_div）
+                    base = self.expr(node.func.value, True)
+                    return f"(safe_div({base}, delay({base}, 1)) - 1)"
             name = _call_name(node.func)
             if name in RECURSIVE_HELPERS:
                 raise Skip(f"递归平滑助手 `{name}`（DSL 无对应）")
             args = [self.expr(a, False) for a in node.args]
+            if name in IDENTITY_FNS and name not in ("float",):
+                # `pd.DataFrame(x)` / `x.to_numpy()` —— 取首个参数透传
+                if not args:
+                    raise Skip(f"`{name}()` 无参数")
+                return args[0]
+            if name == "float":
+                # Python 内建 float(x)：数值转换，对 float 面板值是恒等
+                if len(args) != 1:
+                    raise Skip("`float()` 参数数不符")
+                return args[0]
             if name in HELPER_MAP:
                 mapped = HELPER_MAP[name]
             elif name in FN_MAP:

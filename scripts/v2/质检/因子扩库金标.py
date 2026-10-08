@@ -133,6 +133,7 @@ def main() -> int:
     ap.add_argument("--from-candidates", default="")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--panel-group", default="expand1")
+    ap.add_argument("--force", action="store_true", help="强制重生成基线锚点条目（默认跳过）")
     a = ap.parse_args()
 
     ids: list[str] = []
@@ -147,6 +148,31 @@ def main() -> int:
     if not ids:
         print("bad_args: 没有待生成 id")
         return 2
+
+    # **基线条目保护**（实测教训）：条目面板不是 `panel_expand*` 的 —— 即参考仓自带夹具面板上的
+    # S7 锚点（panel_academic/panel_alpha101/panel_gtja191_p*/panel_qlib158）—— **不许重生成**：
+    # 在合成面板上重算，窗口超过面板长度的因子会得到全 NaN（实测把 academic_carhart_mom 算成
+    # finite=0 并把原条目从 manifest 里冲掉 ⇒ 基线丢失）。可用 `--force` 显式覆盖。
+    man_p0 = GOLDENS / "manifest.json"
+    if man_p0.exists():
+        prev0 = {
+            e["alpha_id"]: e
+            for e in json.loads(man_p0.read_text(encoding="utf-8"))["entries"]
+        }
+        protected = {
+            k
+            for k, v in prev0.items()
+            if not str(v.get("panel", "")).startswith("panel_expand")
+        }
+        if protected and not a.force:
+            before = len(ids)
+            ids = [i for i in ids if i not in protected]
+            hit = before - len(ids)
+            if hit:
+                print(f"基线保护：跳过 {hit} 条（面板非 expand* 的锚点，用 --force 可覆盖）")
+    if not ids:
+        print("提示：待生成的全部是基线锚点，无需重生成")
+        return 0
 
     dates, codes, cols = make_panel()
     GOLDENS.mkdir(parents=True, exist_ok=True)
