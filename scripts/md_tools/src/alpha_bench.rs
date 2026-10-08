@@ -233,12 +233,24 @@ pub fn stats(series: &[(usize, f64)]) -> IcStats {
         0.0
     };
     let pos = vals.iter().filter(|v| **v > 0.0).count() as f64 / n as f64;
+    // ⚠️ 零方差（每天都一样）**不是**"没有效应"：
+    //   mean == 0 ⇒ t = 0；mean ≠ 0 且样本够 ⇒ **±inf**（完美一致）；样本太少 ⇒ NaN。
+    // 旧实现一律给 `0.0`，会把"数值上完美一致的效应"判成无效应（R-11 写测试时抓到）。
     let t = if std > 0.0 {
         mean / (std / (n as f64).sqrt())
-    } else {
+    } else if mean == 0.0 {
         0.0
+    } else if n >= MIN_T_ZERO_VAR_N {
+        if mean > 0.0 {
+            f64::INFINITY
+        } else {
+            f64::NEG_INFINITY
+        }
+    } else {
+        f64::NAN
     };
-    let ir = if std > 0.0 { mean / std } else { 0.0 };
+    // IR 在零方差下无定义（0/0）⇒ NaN（不给 0 也不给 inf）
+    let ir = if std > 0.0 { mean / std } else { f64::NAN };
     IcStats {
         n,
         ic_mean: mean,
@@ -254,6 +266,9 @@ pub fn paired_t(diff: &[(usize, f64)]) -> (f64, usize) {
     let s = stats(diff);
     (s.t, s.n)
 }
+
+/// 零方差时给"无限显著"所需的最小样本数（低于它判 NaN —— 别让 2~3 个点装成铁证）
+pub const MIN_T_ZERO_VAR_N: usize = 5;
 
 // ════════════════════════════════════════════════════════════════ 随机对照（截面内 shuffle）
 
@@ -578,6 +593,91 @@ pub fn categorise_strict(
     }
 }
 
+/// 多折 OOS：把逐日配对差**按时间等分成 `n_folds` 个连续块**，第 i 块为测试、
+/// 其前所有块合并为训练（**扩张窗口**）。
+///
+/// 为什么需要（R-11）：单次 70/30 切分只是**一次抽样** —— 换一个切点结论就可能翻转，
+/// 而报告只给一个 t，读者无法判断稳定性。多折给出"每折都为正吗 / 中位数多少"。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FoldStat {
+    /// 该折测试段（块内）的配对 t
+    pub test_t: f64,
+    /// 该折训练段（块之前的全部）的配对 t；训练段 < 2 个点 ⇒ NaN
+    pub train_t: f64,
+    pub n_test: usize,
+}
+
+pub fn fold_stats(diff: &[(usize, f64)], n_folds: usize) -> Vec<FoldStat> {
+    let n = diff.len();
+    let mut out = Vec::new();
+    if n_folds < 2 || n < n_folds * 2 {
+        return out;
+    }
+    let block = n / n_folds;
+    for i in 1..=n_folds {
+        // 第 i 折测试段 = [start, end)，最后一折吃掉余数
+        let start = (i - 1) * block;
+        let end = if i == n_folds { n } else { i * block };
+        let test = &diff[start..end];
+        let train = &diff[..start];
+        out.push(FoldStat {
+            test_t: paired_t(test).0,
+            train_t: if train.len() >= 2 {
+                paired_t(train).0
+            } else {
+                f64::NAN
+            },
+            n_test: test.len(),
+        });
+    }
+    out
+}
+
+/// 多折版严格门分类（判序，R-11）：
+/// ① IC 天数不足 ⇒ noise；② 全样本配对 t ≤ −thr ⇒ reversed_strict；
+/// ③ **任一折测试 t ≤ −thr ⇒ reversed_strict**（存在反号证据，不因中位数为正就放过）；
+/// ④ 各折测试 t 的**中位数** ≥ thr ⇒ confirmed_alive；
+/// ⑤ 末折训练段 ≥ thr 而测试段不达标 ⇒ train_only；⑥ 其余 ⇒ noise。
+pub fn categorise_strict_folds(
+    ic_count: usize,
+    t_full: f64,
+    folds: &[FoldStat],
+    thr: f64,
+    min_ic_count: usize,
+) -> StrictCategory {
+    if ic_count < min_ic_count {
+        return StrictCategory::Noise;
+    }
+    if t_full <= -thr {
+        return StrictCategory::ReversedStrict;
+    }
+    if folds.is_empty() {
+        return if t_full >= thr {
+            StrictCategory::ConfirmedAlive
+        } else {
+            StrictCategory::Noise
+        };
+    }
+    if folds.iter().any(|f| f.test_t <= -thr) {
+        return StrictCategory::ReversedStrict;
+    }
+    let mut ts: Vec<f64> = folds.iter().map(|f| f.test_t).collect();
+    ts.sort_by(f64::total_cmp);
+    let median = if ts.len() % 2 == 1 {
+        ts[ts.len() / 2]
+    } else {
+        (ts[ts.len() / 2 - 1] + ts[ts.len() / 2]) / 2.0
+    };
+    if median >= thr {
+        return StrictCategory::ConfirmedAlive;
+    }
+    let last_train = folds.last().map(|f| f.train_t).unwrap_or(f64::NAN);
+    if last_train >= thr {
+        return StrictCategory::TrainOnly;
+    }
+    StrictCategory::Noise
+}
+
 // ════════════════════════════════════════════════════════════════ 单测
 
 #[cfg(test)]
@@ -715,6 +815,101 @@ mod tests {
         assert!(g.spread > 0.0);
         assert_eq!(g.nav_by_date.len(), g.dates.len(), "逐日净值与日期一一对应");
         assert_eq!(g.nav_final.len(), 5);
+    }
+
+    /// 零方差的 t 语义：**不是 0**。（R-11 写多折测试时抓到的真 bug）
+    #[test]
+    fn zero_variance_t_is_infinite_or_nan_not_zero() {
+        // 5 个完全相同的正差值 ⇒ 标准差 0 ⇒ t = +inf（"完美一致的正效应"）
+        let s = stats(&[(0, 1.0), (1, 1.0), (2, 1.0), (3, 1.0), (4, 1.0)]);
+        assert!(s.t.is_infinite() && s.t > 0.0, "实得 t={}", s.t);
+        assert!(s.ir.is_nan(), "零方差下 IR 无定义");
+        // 反向 ⇒ -inf
+        let s_neg = stats(&[(0, -1.0), (1, -1.0), (2, -1.0), (3, -1.0), (4, -1.0)]);
+        assert!(s_neg.t.is_infinite() && s_neg.t < 0.0);
+        // 样本太少（< 5）⇒ NaN（零方差不构成铁证）
+        assert!(stats(&[(0, 1.0), (1, 1.0), (2, 1.0)]).t.is_nan());
+        // 零均值 + 零方差 ⇒ 0（真的没有效应）
+        assert_eq!(stats(&[(0, 0.0), (1, 0.0)]).t, 0.0);
+        // 有方差时仍是常规 t
+        let s2 = stats(&[(0, 0.1), (1, 0.2), (2, 0.3)]);
+        assert!((s2.t - 0.2 / (0.1 / 3f64.sqrt())).abs() < 1e-12);
+    }
+
+    /// R-11 回归：多折配对 t 与分类判序。
+    #[test]
+    fn fold_stats_and_multi_fold_gate() {
+        // 8 天、2 折：前半 +1（4 点，零方差 ⇒ 单点 t 见上）、后半 [-1,-2,-1,-3]（均值负且有方差）
+        let diff: Vec<(usize, f64)> = vec![
+            (0, 1.0),
+            (1, 1.0),
+            (2, 1.0),
+            (3, 1.0),
+            (4, -1.0),
+            (5, -2.0),
+            (6, -1.0),
+            (7, -3.0),
+        ];
+        let f = fold_stats(&diff, 2);
+        assert_eq!(f.len(), 2);
+        assert_eq!(f[0].n_test, 4);
+        assert!(
+            f[1].test_t <= -2.0,
+            "第 2 折为负且显著，实得 {}",
+            f[1].test_t
+        );
+        // 全样本 t 不触发 ≤ −thr，但**任一折** ≤ −thr ⇒ reversed_strict
+        let cat = categorise_strict_folds(8, -0.5, &f, 2.0, 2);
+        assert_eq!(
+            cat,
+            StrictCategory::ReversedStrict,
+            "任一折反号必须判 reversed"
+        );
+        // 折数不足（点太少）⇒ 返回空，退回单次切分逻辑
+        assert!(fold_stats(&diff[..4], 5).is_empty());
+
+        // 中位数 ≥ thr ⇒ confirmed_alive
+        let good: Vec<FoldStat> = (0..4)
+            .map(|_| FoldStat {
+                test_t: 3.0,
+                train_t: 3.0,
+                n_test: 10,
+            })
+            .collect();
+        assert_eq!(
+            categorise_strict_folds(40, 3.0, &good, 2.0, 30),
+            StrictCategory::ConfirmedAlive
+        );
+        // 中位数 < thr（4 折里 3 折不达标）但末折训练段强 ⇒ train_only
+        let mut last_bad = good.clone();
+        for f in last_bad.iter_mut().take(4).skip(1) {
+            f.test_t = 0.5;
+        }
+        last_bad[3] = FoldStat {
+            test_t: 0.5,
+            train_t: 4.0,
+            n_test: 10,
+        };
+        assert_eq!(
+            categorise_strict_folds(40, 3.0, &last_bad, 2.0, 30),
+            StrictCategory::TrainOnly
+        );
+        // 若只是"末折弱、其余三折仍强"⇒ 中位数达标 ⇒ confirmed_alive（多数折通过）
+        let mut only_last_weak = good.clone();
+        only_last_weak[3] = FoldStat {
+            test_t: 0.5,
+            train_t: 4.0,
+            n_test: 10,
+        };
+        assert_eq!(
+            categorise_strict_folds(40, 3.0, &only_last_weak, 2.0, 30),
+            StrictCategory::ConfirmedAlive
+        );
+        // IC 天数不足优先判 noise
+        assert_eq!(
+            categorise_strict_folds(5, 9.0, &good, 2.0, 30),
+            StrictCategory::Noise
+        );
     }
 
     /// R-01 配套回归：**评估日掩码**只筛日期，不改窗口（窗口口径由 `assemble` 保证）。

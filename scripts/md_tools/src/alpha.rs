@@ -1366,6 +1366,8 @@ struct BenchArgs {
     min_names: usize,
     strict: bool,
     oos_split: Option<String>,
+    /// 多折 OOS（R-11）：>1 时按时间等分 K 折、扩张训练窗，分类用折中位数（与 --oos-split 互斥）
+    oos_folds: usize,
     random_seeds: usize,
     seed: u64,
     strict_t: f64,
@@ -1387,6 +1389,7 @@ fn parse_bench_args(
     let mut min_names = alpha_bench::MIN_NAMES_DEFAULT;
     let mut strict = false;
     let mut oos_split: Option<String> = None;
+    let mut oos_folds: usize = 1;
     let mut random_seeds = alpha_bench::RANDOM_SEEDS_DEFAULT;
     let mut seed = alpha_bench::BASE_SEED_DEFAULT;
     let mut strict_t = alpha_bench::STRICT_T_DEFAULT;
@@ -1466,6 +1469,19 @@ fn parse_bench_args(
             }
             "--oos-split" => {
                 oos_split = Some(take_val(args, i + 1, "--oos-split")?);
+                i += 2;
+            }
+            "--oos-folds" => {
+                let v = take_val(args, i + 1, "--oos-folds")?;
+                oos_folds = v
+                    .parse()
+                    .map_err(|_| format!("bad_args: --oos-folds 非法: {v}"))?;
+                if oos_folds < 2 {
+                    return Err(
+                        "bad_args: --oos-folds 必须 ≥2（1 折即单次切分，用默认/--oos-split）"
+                            .into(),
+                    );
+                }
                 i += 2;
             }
             "--random-seeds" => {
@@ -1554,6 +1570,14 @@ fn parse_bench_args(
                 .into(),
         );
     }
+    if oos_folds > 1 && !strict {
+        return Err("bad_args: --oos-folds 只在 --strict 下生效".into());
+    }
+    if oos_folds > 1 && oos_split.is_some() {
+        return Err(
+            "bad_args: --oos-folds 与 --oos-split 互斥（前者按时间等分 K 折 + 扩张训练窗）".into(),
+        );
+    }
     Ok((
         BenchArgs {
             panel,
@@ -1565,6 +1589,7 @@ fn parse_bench_args(
             min_names,
             strict,
             oos_split,
+            oos_folds,
             random_seeds,
             seed,
             strict_t,
@@ -1636,6 +1661,8 @@ struct BenchRow {
     spread: f64,
     /// 分层组合完整结果（含空组、极差用的组、逐日净值）
     group: alpha_bench::GroupResult,
+    /// 多折 OOS 的逐折配对 t（`--oos-folds K`；K=1 时为空）
+    fold_stats: Vec<alpha_bench::FoldStat>,
     ic_primary: Vec<(usize, f64)>,
 }
 
@@ -1738,7 +1765,8 @@ fn bench_run(
     }
 
     let nd = panels.n_dates;
-    let split_idx: Option<usize> = if a.strict {
+    // `--oos-folds K>1` 时走多折路径，**不再**算单次 70/30（避免报告里两套 OOS 数字打架）
+    let split_idx: Option<usize> = if a.strict && a.oos_folds <= 1 {
         match &a.oos_split {
             Some(d) => panels.dates.iter().position(|x| x.as_str() > d.as_str()),
             None => Some((nd as f64 * 0.7) as usize),
@@ -1778,6 +1806,7 @@ fn bench_run(
         let primary_ic =
             alpha_bench::ic_series(&f, primary_ret, a.min_names, Some(&panels.eval_keep));
 
+        let mut fold_stats: Vec<alpha_bench::FoldStat> = Vec::new();
         let (t_full, t_train, t_test, ic_count) = if a.strict {
             let rand = alpha_bench::random_ic_series(
                 &f,
@@ -1789,6 +1818,10 @@ fn bench_run(
             );
             let diff = alpha_bench::paired_diff(&primary_ic, &rand);
             let (tf, n) = alpha_bench::paired_t(&diff);
+            if a.oos_folds > 1 {
+                // R-11：多折（按时间等分 + 扩张训练窗）
+                fold_stats = alpha_bench::fold_stats(&diff, a.oos_folds);
+            }
             let (ttr, tte) = match split_idx {
                 Some(sp) => {
                     let tr: Vec<(usize, f64)> =
@@ -1812,14 +1845,24 @@ fn bench_run(
         };
 
         let category = if a.strict {
-            alpha_bench::categorise_strict(
-                ic_count,
-                t_full,
-                t_train,
-                t_test,
-                eff_strict_t,
-                a.min_ic_count,
-            )
+            if fold_stats.is_empty() {
+                alpha_bench::categorise_strict(
+                    ic_count,
+                    t_full,
+                    t_train,
+                    t_test,
+                    eff_strict_t,
+                    a.min_ic_count,
+                )
+            } else {
+                alpha_bench::categorise_strict_folds(
+                    ic_count,
+                    t_full,
+                    &fold_stats,
+                    eff_strict_t,
+                    a.min_ic_count,
+                )
+            }
             .as_str()
             .to_string()
         } else {
@@ -1852,6 +1895,7 @@ fn bench_run(
             monotonicity: g.monotonicity,
             spread: g.spread,
             group: g,
+            fold_stats,
             ic_primary: primary_ic,
         });
     }
@@ -1869,7 +1913,7 @@ fn bench_run(
 
     let mut rows_csv = String::from(
         "id,category,ic_count,ic_mean,ic_std,ic_positive_ratio,t,ir,spread,monotonicity,\
-         groups_used,spread_groups,empty_groups",
+         groups_used,spread_groups,empty_groups,folds,fold_t_min,fold_t_median,fold_t_max,folds_positive",
     );
     for h in &a.horizons {
         rows_csv.push_str(&format!(",ic_mean_h{h},t_h{h},n_h{h}"));
@@ -1911,6 +1955,27 @@ fn bench_run(
                 .join("|")
         };
         rows_csv.push_str(&format!(",{},{},{}", r.group.n_groups_used, sg, eg));
+        // R-11：多折 OOS 的逐折摘要（K=1 时留空）
+        if r.fold_stats.is_empty() {
+            rows_csv.push_str(",,,,");
+        } else {
+            let mut ts: Vec<f64> = r.fold_stats.iter().map(|f| f.test_t).collect();
+            ts.sort_by(f64::total_cmp);
+            let med = if ts.len() % 2 == 1 {
+                ts[ts.len() / 2]
+            } else {
+                (ts[ts.len() / 2 - 1] + ts[ts.len() / 2]) / 2.0
+            };
+            let pos = ts.iter().filter(|t| **t > 0.0).count();
+            rows_csv.push_str(&format!(
+                ",{},{:.4},{:.4},{:.4},{}",
+                ts.len(),
+                ts.first().copied().unwrap_or(f64::NAN),
+                med,
+                ts.last().copied().unwrap_or(f64::NAN),
+                pos
+            ));
+        }
         for h in &a.horizons {
             let st = r
                 .per_h
@@ -1933,6 +1998,12 @@ fn bench_run(
         "horizons": a.horizons, "primary_horizon": a.primary,
         "groups": a.groups, "min_names": a.min_names, "strict": a.strict,
         "oos_split": a.oos_split, "oos_split_index": split_idx,
+        "oos_folds": a.oos_folds,
+        "oos_folds_note": if a.oos_folds > 1 {
+            "按时间等分 K 折 + 扩张训练窗；分类用折中位数，任一折 ≤ -thr 即判 reversed_strict"
+        } else {
+            "单次切分（70/30 或 --oos-split）"
+        },
         "random_seeds": a.random_seeds, "base_seed": a.seed,
         "strict_t": a.strict_t, "strict_t_effective": eff_strict_t,
         "min_ic_count": a.min_ic_count,
@@ -1977,6 +2048,22 @@ fn bench_run(
                 s.push('\n');
             }
             std::fs::write(ge_dir.join(format!("{}.csv", r.id)), s)?;
+            // 多折 OOS 逐折明细（K>1 才有）：折号 / 测试天数 / 测试 t / 训练 t
+            if !r.fold_stats.is_empty() {
+                let fo_dir = run_dir.join("folds");
+                std::fs::create_dir_all(&fo_dir)?;
+                let mut s = String::from("fold,test_days,test_t,train_t\n");
+                for (i, fs) in r.fold_stats.iter().enumerate() {
+                    s.push_str(&format!(
+                        "{},{},{:.6},{:.6}\n",
+                        i + 1,
+                        fs.n_test,
+                        fs.test_t,
+                        fs.train_t
+                    ));
+                }
+                std::fs::write(fo_dir.join(format!("{}.csv", r.id)), s)?;
+            }
         }
     }
 
