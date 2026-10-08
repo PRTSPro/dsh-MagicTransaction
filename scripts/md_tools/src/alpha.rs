@@ -914,6 +914,59 @@ pub fn gate(def: &RawDef) -> CheckOutcome {
     }
 }
 
+// ════════════════════════════════════════════════════════════════ 求值入口（S6 的 compute 也走这里）
+
+/// 把一条因子定义算成值：解析公式与 `defs` → 求值 → 施加 `obs_mask`。
+///
+/// 这是**因子定义 → 数值**的唯一入口：`alpha check --smoke` 与（S6 的）`alpha compute`
+/// 共用它，避免"检查走的路径"与"算值走的路径"不是同一条。
+pub fn eval_def(
+    def: &RawDef,
+    panels: &BTreeMap<String, alpha_ops::Grid>,
+) -> Result<alpha_ops::Grid, String> {
+    let mut def_asts: BTreeMap<String, Expr> = BTreeMap::new();
+    for (name, src) in &def.defs {
+        let e = parse_expr(src).map_err(|e| format!("defs['{name}']: {e}"))?;
+        def_asts.insert(name.clone(), e);
+    }
+    let ast = parse_expr(&def.formula_text).map_err(|e| format!("formula: {e}"))?;
+    let (n_dates, n_codes) = panels
+        .values()
+        .next()
+        .map(|g| (g.n_dates, g.n_codes))
+        .ok_or_else(|| "面板为空".to_string())?;
+    let ctx = alpha_ops::Ctx {
+        panels,
+        n_dates,
+        n_codes,
+        defs: Some(&def_asts),
+    };
+    let g = alpha_ops::eval(&ast, &ctx)?;
+    alpha_ops::apply_obs_mask(&g, panels, &def.obs_mask)
+}
+
+/// `--smoke` 的三条硬门（设计文档 §10）：形状等于 close 矩阵、**禁 ±inf**、**NaN 占比 ≤95%**。
+/// 参考仓的 registry 只做后两条；形状这一条是它"输出必须与 close 同形"的显式化。
+pub fn smoke_judge(g: &alpha_ops::Grid, expect: &alpha_ops::Grid) -> Vec<String> {
+    let mut errs = Vec::new();
+    if g.n_dates != expect.n_dates || g.n_codes != expect.n_codes {
+        errs.push(format!(
+            "smoke: 输出形状 {}×{} 与 close 矩阵 {}×{} 不一致",
+            g.n_codes, g.n_dates, expect.n_codes, expect.n_dates
+        ));
+    }
+    if g.data.iter().any(|v| v.is_infinite()) {
+        errs.push("smoke: 输出含 ±inf（全系统禁 ±inf）".to_string());
+    }
+    if !g.data.is_empty() {
+        let nan = g.data.iter().filter(|v| v.is_nan()).count() as f64 / g.data.len() as f64;
+        if nan > 0.95 {
+            errs.push(format!("smoke: NaN 占比 {:.1}% 超过 95% 硬门", nan * 100.0));
+        }
+    }
+    errs
+}
+
 // ════════════════════════════════════════════════════════════════ 子命令
 
 fn resolve_zoo_dir(args: &[String]) -> Result<PathBuf, Box<dyn std::error::Error>> {
@@ -1207,6 +1260,7 @@ fn cmd_show(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 fn cmd_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut zoo_filter: Option<String> = None;
     let mut alpha_filter: Option<String> = None;
+    let mut smoke = false;
     let mut as_json = false;
     let mut i = 0;
     while i < args.len() {
@@ -1221,6 +1275,10 @@ fn cmd_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             "--zoo-dir" => {
                 i += 2;
+            }
+            "--smoke" => {
+                smoke = true;
+                i += 1;
             }
             "--json" => {
                 as_json = true;
@@ -1251,16 +1309,39 @@ fn cmd_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut n_ok = 0usize;
     let mut n_warn = 0usize;
 
+    // `--smoke`：在确定性合成面板上真跑一遍（形状 / 禁 ±inf / NaN 占比 ≤95% 三条硬门）
+    let smoke_panels =
+        smoke.then(|| alpha_ops::synthetic_panel(alpha_ops::SMOKE_DATES, alpha_ops::SMOKE_CODES));
+
     out(&format!(
-        "静态门 alpha check  {}  抽查 {} 个因子（装载失败 {} 行）",
+        "静态门 alpha check  {}  抽查 {} 个因子（装载失败 {} 行）{}",
         zoo_dir.display(),
         selected.len(),
-        reg.load_errors.len()
+        reg.load_errors.len(),
+        if smoke {
+            format!(
+                "｜smoke 开：合成面板 {}×{}（非真数据）",
+                alpha_ops::SMOKE_CODES,
+                alpha_ops::SMOKE_DATES
+            )
+        } else {
+            String::new()
+        }
     ));
     out(&format!("{} {} {}", pad("状态", 8), pad("ID", 20), "问题"));
     for d in &selected {
         let o = gate(d);
-        if o.errors.is_empty() {
+        let mut errors = o.errors.clone();
+        if let Some((panels, close)) = smoke_panels
+            .as_ref()
+            .and_then(|p| p.get("close").map(|c| (p, c)))
+        {
+            match eval_def(d, panels) {
+                Err(e) => errors.push(format!("smoke: {e}")),
+                Ok(g) => errors.extend(smoke_judge(&g, close)),
+            }
+        }
+        if errors.is_empty() {
             n_ok += 1;
             if !o.warns.is_empty() {
                 n_warn += 1;
@@ -1281,13 +1362,13 @@ fn cmd_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             ));
         } else {
             invalid.push(json!({
-                "id": o.id, "file": o.file, "line": o.line, "errors": o.errors,
+                "id": o.id, "file": o.file, "line": o.line, "errors": errors,
             }));
             out(&format!(
                 "{} {} {}",
                 pad("FAIL", 8),
                 pad(&o.id, 20),
-                o.errors.join("；")
+                errors.join("；")
             ));
         }
     }
@@ -1297,14 +1378,22 @@ fn cmd_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let n_invalid = invalid.len() + reg.load_errors.len();
     let verdict = if n_invalid == 0 { "PASS" } else { "FAIL" };
     out(&format!(
-        "\n判读 {verdict}：{} 通过 / {} 不通过 / {} 有告警（告警不算失败；暖机声明与推导不一致只提示）",
-        n_ok, n_invalid, n_warn
+        "\n判读 {verdict}：{} 通过 / {} 不通过 / {} 有告警（告警不算失败；暖机声明与推导不一致只提示）{}",
+        n_ok,
+        n_invalid,
+        n_warn,
+        if smoke {
+            "；已跑 smoke 三条硬门"
+        } else {
+            "（未跑 smoke，加 --smoke 会在合成面板上真跑一遍）"
+        }
     ));
 
     if as_json {
         let data = json!({
             "verdict": verdict,
             "opset_version": alpha_ops::OPSET_VERSION,
+            "smoke": smoke,
             "zoo_dir": zoo_dir.to_string_lossy(),
             "n_checked": selected.len(),
             "n_ok": n_ok,
@@ -1538,6 +1627,43 @@ mod tests {
         assert_eq!(disp_width("状态"), 4);
         assert_eq!(disp_width("PASS"), 4);
         assert_eq!(pad("状态", 6).len(), 6 + 2);
+    }
+
+    // ── S3：因子定义 → 数值（smoke 三条硬门） ────────────────────────────────
+    #[test]
+    fn smoke_judge_accepts_real_formula_and_rejects_nan_flood() {
+        let panels = alpha_ops::synthetic_panel(alpha_ops::SMOKE_DATES, alpha_ops::SMOKE_CODES);
+        let close = panels.get("close").unwrap();
+
+        let ok = def_from_json(
+            r#"{"id":"tst_smoke1","zoo":"t","formula_text":"close","columns_required":["close"],
+                "universe":["ashare"],"frequency":["day"],"decay_horizon":1,"min_warmup_bars":0}"#,
+        );
+        let g = eval_def(&ok, &panels).unwrap();
+        assert!(smoke_judge(&g, close).is_empty(), "常量公式不该触发硬门");
+
+        // 窗口 299 / 面板 300 根 ⇒ NaN 占比 99.3% > 95% ⇒ 必须判红（参考仓 registry 同判据）
+        let flood = def_from_json(
+            r#"{"id":"tst_smoke2","zoo":"t","formula_text":"ts_mean(close, 299)","columns_required":["close"],
+                "universe":["ashare"],"frequency":["day"],"decay_horizon":1,"min_warmup_bars":298}"#,
+        );
+        let g = eval_def(&flood, &panels).unwrap();
+        let errs = smoke_judge(&g, close);
+        assert!(errs.iter().any(|e| e.contains("NaN 占比")), "{errs:?}");
+    }
+
+    #[test]
+    fn eval_def_applies_obs_mask() {
+        let panels = alpha_ops::synthetic_panel(80, 3);
+        let def = def_from_json(
+            r#"{"id":"tst_mask","zoo":"t","formula_text":"close","columns_required":["close"],
+                "universe":["ashare"],"frequency":["day"],"decay_horizon":1,"min_warmup_bars":0,
+                "obs_mask":[{"col":"close","n":10}]}"#,
+        );
+        let g = eval_def(&def, &panels).unwrap();
+        // 合成面板没有缺口，故只有暖机段被遮：前 9 根（n=10 到达长度）NaN，第 10 根起保留
+        assert!(g.at(0, 8).is_nan(), "暖机段必须被遮罩");
+        assert!(!g.at(0, 10).is_nan(), "观测充分处不该被误遮");
     }
 
     #[test]

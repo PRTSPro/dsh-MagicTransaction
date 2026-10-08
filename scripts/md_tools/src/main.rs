@@ -112,9 +112,10 @@ fn usage_text() -> String {
                 (DuckLake 生命周期维护：过期旧快照 + 清理无引用数据文件；日更收尾跑)
   alpha         list  [--zoo Z] [--theme T] [--universe U] [--limit N] [--zoo-dir D] [--json]
                 show  <alpha_id> [--brief] [--zoo-dir D] [--json]
-                check [--zoo Z] [--alpha ID] [--zoo-dir D] [--json]
-                (因子(alpha)研究系统：S2 只做 DSL 解析 + 注册表 + 静态门；
-                 compute/bench/compare 见 S3~S6。命名消歧：本仓「因子」旧指复权因子
+                check [--zoo Z] [--alpha ID] [--smoke] [--zoo-dir D] [--json]
+                (因子(alpha)研究系统：S3 已含 DSL 解析 + 注册表 + 静态门 + 算子核；
+                 --smoke 在确定性合成面板(5×300，非真数据)上真跑一遍，判形状/禁±inf/NaN≤95%；
+                 compute/bench/compare 见 S5~S6。命名消歧：本仓「因子」旧指复权因子
                  adj_factor，新系统一律叫 alpha；默认 zoo 目录 scripts/md_tools/alpha/zoo)
   backup        snapshot [--tier light|full] [--label S] [--dry-run] [--no-prune]
                          [--dest DIR] [--reserve-gb N] [--keep-full N] [--json]

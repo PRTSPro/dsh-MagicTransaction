@@ -16,7 +16,8 @@
 /// 它是因子指纹的组成部分（见设计文档 §9.3）：
 /// `fingerprint = sha256(id ‖ formula_text ‖ OPSET_VERSION)`。
 /// 递增后历史 IC 报告自动失效，不会出现"报告说 alive、今天复现不出来"却查不出原因。
-pub const OPSET_VERSION: &str = "0.2.0-s2";
+/// `0.2.0-s2` → `0.3.0-s3`：S3 落地全部 19 个基础算子 + 7 个逐元素助手的数值实现。
+pub const OPSET_VERSION: &str = "0.3.0-s3";
 
 /// 参数位的类型约束。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -353,6 +354,681 @@ pub fn derived_ident(name: &str) -> Option<(&'static str, i64)> {
         .map(|(_, dep, cost)| (*dep, *cost))
 }
 
+// ════════════════════════════════════════════════════════════════ 数值实现（S3）
+//
+// 内存布局 `Grid` = **标的为主序**（`code * n_dates + date`）：每个标的的整条时间序列连续，
+// 滚动算子沿时间轴相邻访问；截面算子按日跨块 gather 到一块 `n_codes` 的缓冲。
+//
+// NaN 语义（与 `base.py` 的 docstring 同一条铁律，逐条由单测钉死）：
+// - 只传播、**绝不 fillna(0)**；缺失输入永不变成常数。
+// - 任何算子输出非有限值（±inf）一律归 NaN；`Grid::set` 与 `sanitize` 是唯一写入口。
+// - 全窗口算子（`min_periods == n`）在窗口含任何 NaN 时输出 NaN。
+// - 常数窗口的相关系数 ⇒ NaN（不是 0）；除零 ⇒ NaN（不是 inf）。
+//
+// S3 只求**正确**：中间结果不做缓冲复用、不并行、不按需列装配（那分别是 S6/S5）。
+use crate::alpha::Expr;
+use std::collections::BTreeMap;
+
+#[inline]
+fn sanitize(v: f64) -> f64 {
+    if v.is_finite() { v } else { f64::NAN }
+}
+
+#[inline]
+fn nan_bin(a: f64, b: f64, f: impl Fn(f64, f64) -> f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else {
+        f(a, b)
+    }
+}
+
+/// 宽矩阵：`data[code * n_dates + date]`。
+#[derive(Debug, Clone)]
+pub struct Grid {
+    pub n_dates: usize,
+    pub n_codes: usize,
+    pub data: Vec<f64>,
+}
+
+impl Grid {
+    pub fn new(n_dates: usize, n_codes: usize) -> Self {
+        Self {
+            n_dates,
+            n_codes,
+            data: vec![f64::NAN; n_dates * n_codes],
+        }
+    }
+
+    pub fn filled(n_dates: usize, n_codes: usize, v: f64) -> Self {
+        Self {
+            n_dates,
+            n_codes,
+            data: vec![sanitize(v); n_dates * n_codes],
+        }
+    }
+
+    #[inline]
+    pub fn idx(&self, code: usize, date: usize) -> usize {
+        code * self.n_dates + date
+    }
+
+    #[inline]
+    pub fn at(&self, code: usize, date: usize) -> f64 {
+        self.data[self.idx(code, date)]
+    }
+
+    #[inline]
+    pub fn set(&mut self, code: usize, date: usize, v: f64) {
+        let i = self.idx(code, date);
+        self.data[i] = sanitize(v);
+    }
+}
+
+/// 逐元素一元算子。
+fn map1(g: &Grid, f: impl Fn(f64) -> f64) -> Grid {
+    let mut out = Grid::new(g.n_dates, g.n_codes);
+    for (i, v) in g.data.iter().enumerate() {
+        out.data[i] = sanitize(f(*v));
+    }
+    out
+}
+
+/// 逐元素二元算子（NaN 由 `f` 自己按 `nan_bin` 处理）。
+fn map2(x: &Grid, y: &Grid, f: impl Fn(f64, f64) -> f64) -> Grid {
+    let mut out = Grid::new(x.n_dates, x.n_codes);
+    for i in 0..out.data.len() {
+        out.data[i] = sanitize(f(x.data[i], y.data[i]));
+    }
+    out
+}
+
+/// 逐日截面算子：把一天横截面 gather 到缓冲，交给 `f`，再写回。
+fn per_date(g: &Grid, f: impl Fn(&mut [f64])) -> Grid {
+    let mut out = Grid::new(g.n_dates, g.n_codes);
+    let mut buf = vec![0.0f64; g.n_codes];
+    for d in 0..g.n_dates {
+        for (c, slot) in buf.iter_mut().enumerate() {
+            *slot = g.at(c, d);
+        }
+        f(&mut buf);
+        for (c, v) in buf.iter().enumerate() {
+            out.set(c, d, *v);
+        }
+    }
+    out
+}
+
+/// 截面百分位秩（`method=average, pct=True, na_option=keep`），O(m log m)。
+///
+/// 与 pandas 一致：秩为 1 基、并列取平均、分母是**非 NaN 个数**；全 NaN 的行动保持全 NaN。
+pub fn cross_rank_slice(vals: &mut [f64]) {
+    let mut order: Vec<usize> = (0..vals.len()).filter(|&i| !vals[i].is_nan()).collect();
+    if order.is_empty() {
+        return; // 全 NaN：原样返回（na_option="keep"）
+    }
+    order.sort_by(|&a, &b| {
+        vals[a]
+            .partial_cmp(&vals[b])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let n = order.len() as f64;
+    let mut i = 0usize;
+    while i < order.len() {
+        let mut j = i + 1;
+        while j < order.len() && vals[order[j]] == vals[order[i]] {
+            j += 1;
+        }
+        // 1 基平均秩：less_count + (eq_count + 1) / 2
+        let rank_avg = i as f64 + 0.5 * ((j - i) as f64 + 1.0);
+        let pct = rank_avg / n;
+        for &k in &order[i..j] {
+            vals[k] = pct;
+        }
+        i = j;
+    }
+}
+
+/// 截面 z-score：`(x - 行均值) / 行样本标准差(ddof=1)`；σ ≤ 0 或有效样本 < 2 ⇒ 全 NaN。
+pub fn zscore_slice(vals: &mut [f64]) {
+    let valid: Vec<f64> = vals.iter().copied().filter(|v| !v.is_nan()).collect();
+    if valid.len() < 2 {
+        vals.fill(f64::NAN);
+        return;
+    }
+    let n = valid.len() as f64;
+    let mean = valid.iter().sum::<f64>() / n;
+    let var = valid.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / (n - 1.0);
+    let std = var.sqrt();
+    if std.is_nan() || std <= 0.0 {
+        vals.fill(f64::NAN);
+        return;
+    }
+    for v in vals.iter_mut() {
+        if !v.is_nan() {
+            *v = (*v - mean) / std;
+        }
+    }
+}
+
+/// 截面 L1 归一：`x * a / Σ|x|`；Σ|x| ≤ 0 ⇒ 全 NaN。
+pub fn scale_slice(vals: &mut [f64], a: f64) {
+    let abs_sum: f64 = vals.iter().filter(|v| !v.is_nan()).map(|v| v.abs()).sum();
+    if abs_sum.is_nan() || abs_sum <= 0.0 {
+        vals.fill(f64::NAN);
+        return;
+    }
+    for v in vals.iter_mut() {
+        if !v.is_nan() {
+            *v = *v * a / abs_sum;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Roll {
+    Mean,
+    Sum,
+    Std,
+    Max,
+    Min,
+}
+
+/// 滚动窗口算子：窗口含任何 NaN ⇒ NaN（`min_periods = n`）；前 `n-1` 行 NaN。
+fn rolling(g: &Grid, n: usize, kind: Roll) -> Grid {
+    let mut out = Grid::new(g.n_dates, g.n_codes);
+    if n == 0 {
+        return out;
+    }
+    for c in 0..g.n_codes {
+        let base = c * g.n_dates;
+        for d in n - 1..g.n_dates {
+            let w = &g.data[base + d + 1 - n..base + d + 1];
+            if w.iter().any(|v| v.is_nan()) {
+                continue;
+            }
+            let v = match kind {
+                Roll::Mean => w.iter().sum::<f64>() / n as f64,
+                Roll::Sum => w.iter().sum::<f64>(),
+                Roll::Std => {
+                    if n < 2 {
+                        f64::NAN
+                    } else {
+                        let mean = w.iter().sum::<f64>() / n as f64;
+                        let var =
+                            w.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>() / (n - 1) as f64;
+                        var.sqrt()
+                    }
+                }
+                Roll::Max => w.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                Roll::Min => w.iter().copied().fold(f64::INFINITY, f64::min),
+            };
+            out.data[base + d] = sanitize(v);
+        }
+    }
+    out
+}
+
+/// 窗口内**末值**的百分位秩（平均秩处理并列）；窗口含任何 NaN ⇒ NaN。
+fn ts_rank(g: &Grid, n: usize) -> Grid {
+    let mut out = Grid::new(g.n_dates, g.n_codes);
+    if n == 0 {
+        return out;
+    }
+    for c in 0..g.n_codes {
+        let base = c * g.n_dates;
+        for d in n - 1..g.n_dates {
+            let w = &g.data[base + d + 1 - n..base + d + 1];
+            if w.iter().any(|v| v.is_nan()) {
+                continue;
+            }
+            let last = w[n - 1];
+            let less = w.iter().filter(|x| **x < last).count() as f64;
+            let eq = w.iter().filter(|x| **x == last).count() as f64;
+            out.data[base + d] = sanitize((less + 0.5 * (eq + 1.0)) / n as f64);
+        }
+    }
+    out
+}
+
+/// 滚动 argmax/argmin：窗口内 0 基下标（**从窗口起点数**），并列取最早；窗口含 NaN ⇒ NaN。
+fn ts_arg(g: &Grid, n: usize, want_max: bool) -> Grid {
+    let mut out = Grid::new(g.n_dates, g.n_codes);
+    if n == 0 {
+        return out;
+    }
+    for c in 0..g.n_codes {
+        let base = c * g.n_dates;
+        for d in n - 1..g.n_dates {
+            let w = &g.data[base + d + 1 - n..base + d + 1];
+            if w.iter().any(|v| v.is_nan()) {
+                continue;
+            }
+            let mut best = 0usize;
+            for i in 1..n {
+                let better = if want_max {
+                    w[i] > w[best]
+                } else {
+                    w[i] < w[best]
+                };
+                if better {
+                    best = i;
+                }
+            }
+            out.data[base + d] = best as f64;
+        }
+    }
+    out
+}
+
+/// 线性衰减加权均值：窗口内位置 i（0=最旧）权重 `n-i`，归一化；窗口含任何 NaN ⇒ NaN。
+fn decay_linear(g: &Grid, n: usize) -> Grid {
+    let mut out = Grid::new(g.n_dates, g.n_codes);
+    if n == 0 {
+        return out;
+    }
+    let wsum: f64 = (1..=n).map(|k| k as f64).sum();
+    for c in 0..g.n_codes {
+        let base = c * g.n_dates;
+        for d in n - 1..g.n_dates {
+            let w = &g.data[base + d + 1 - n..base + d + 1];
+            if w.iter().any(|v| v.is_nan()) {
+                continue;
+            }
+            let mut acc = 0.0f64;
+            for (i, v) in w.iter().enumerate() {
+                acc += v * (n - i) as f64 / wsum;
+            }
+            out.data[base + d] = sanitize(acc);
+        }
+    }
+    out
+}
+
+/// 滚动协方差/相关系数（ddof=1）。常数窗口 ⇒ NaN（不是 0）。
+fn ts_cov_corr(x: &Grid, y: &Grid, n: usize, corr: bool) -> Grid {
+    let mut out = Grid::new(x.n_dates, x.n_codes);
+    if n < 2 {
+        return out;
+    }
+    for c in 0..x.n_codes {
+        let base = c * x.n_dates;
+        for d in n - 1..x.n_dates {
+            let wx = &x.data[base + d + 1 - n..base + d + 1];
+            let wy = &y.data[base + d + 1 - n..base + d + 1];
+            if wx.iter().any(|v| v.is_nan()) || wy.iter().any(|v| v.is_nan()) {
+                continue;
+            }
+            let mx = wx.iter().sum::<f64>() / n as f64;
+            let my = wy.iter().sum::<f64>() / n as f64;
+            let mut cov = 0.0f64;
+            let mut vx = 0.0f64;
+            let mut vy = 0.0f64;
+            for i in 0..n {
+                let dx = wx[i] - mx;
+                let dy = wy[i] - my;
+                cov += dx * dy;
+                vx += dx * dx;
+                vy += dy * dy;
+            }
+            let denom = (n - 1) as f64;
+            let cov = cov / denom;
+            let sx = (vx / denom).sqrt();
+            let sy = (vy / denom).sqrt();
+            let v = if !corr {
+                cov
+            } else if sx > 0.0 && sy > 0.0 {
+                cov / (sx * sy)
+            } else {
+                f64::NAN // 常数窗口：相关系数无定义 ⇒ NaN
+            };
+            out.data[base + d] = sanitize(v);
+        }
+    }
+    out
+}
+
+/// 位移：`delay(x, d)`；前 d 行 NaN。`d >= 1` 由静态门与这里双保险。
+fn delay(g: &Grid, d: usize) -> Grid {
+    let mut out = Grid::new(g.n_dates, g.n_codes);
+    if d == 0 || d > g.n_dates {
+        return out; // 禁前视：d=0 视为非法，输出全 NaN（静态门已先拦）
+    }
+    for c in 0..g.n_codes {
+        let base = c * g.n_dates;
+        out.data[base + d..base + g.n_dates].copy_from_slice(&g.data[base..base + g.n_dates - d]);
+    }
+    out
+}
+
+/// `returns = close / close.shift(1) - 1`（`fill_method=None` 语义：缺口不填）。
+fn returns_grid(close: &Grid) -> Grid {
+    let prev = delay(close, 1);
+    let mut out = Grid::new(close.n_dates, close.n_codes);
+    for i in 0..out.data.len() {
+        let c = close.data[i];
+        let p = prev.data[i];
+        out.data[i] = if c.is_nan() || p.is_nan() || p == 0.0 {
+            f64::NAN
+        } else {
+            sanitize(c / p - 1.0)
+        };
+    }
+    out
+}
+
+fn safe_div_grid(a: &Grid, b: &Grid) -> Grid {
+    map2(a, b, |x, y| {
+        if x.is_nan() || y.is_nan() || y == 0.0 {
+            f64::NAN
+        } else {
+            x / (y + 1e-12 * y.signum())
+        }
+    })
+}
+
+/// 观测到达遮罩：把"最近 n 根内列 C 全有观测"之外的格子置 NaN。
+///
+/// 这是 `observed_over` 在本仓的落地形式（元数据 `obs_mask`，不是 DSL 函数）。
+/// 窗口不足 n 根（暖机段）也判未观测 —— 与参考实现 `min_periods=n` 的行为一致。
+pub fn apply_obs_mask(
+    g: &Grid,
+    panels: &BTreeMap<String, Grid>,
+    mask: &[(String, i64)],
+) -> Result<Grid, String> {
+    if mask.is_empty() {
+        return Ok(g.clone());
+    }
+    let mut out = g.clone();
+    for (col, n) in mask {
+        let n = usize::try_from(*n).map_err(|_| format!("obs_mask 的 {col} 长度非法: {n}"))?;
+        let p = panels
+            .get(col)
+            .ok_or_else(|| format!("obs_mask 需要列 '{col}'"))?;
+        for c in 0..g.n_codes {
+            let base = c * g.n_dates;
+            for d in 0..g.n_dates {
+                let observed = d + 1 >= n
+                    && !p.data[base + d + 1 - n..base + d + 1]
+                        .iter()
+                        .any(|v| v.is_nan());
+                if !observed {
+                    out.data[base + d] = f64::NAN;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// 合成面板的默认尺寸：**必须够长以过最长暖机**（纵切里最长是 252 根的
+/// `academic_carhart_mom`，300 根才保证它不会因"全 NaN"被硬门误判成坏因子）。
+pub const SMOKE_DATES: usize = 300;
+/// 合成面板的标的数（够截面算子有量纲，`rank` 在 5 只上仍有区分度）。
+pub const SMOKE_CODES: usize = 5;
+
+/// 确定性合成面板（**不是真数据**）—— `alpha check --smoke` 用它验证"公式真能跑通"。
+///
+/// 为什么需要它：静态门只能证明"定义自洽"，证明不了"这条公式在算子上不会炸、不会全是 NaN"。
+/// 生成规则（固定种子的 LCG，逐次运行完全一致）：价格随机游走且恒正、
+/// `high ≥ max(o,c)`、`low ≤ min(o,c)`、量额为正、`vwap=(o+h+l+c)/4`。
+///
+/// ⚠️ 它与 S4 的金标面板**不是同一个**：金标要用参考仓的 `RandomState(42)` 30×5 生成器做逐值对拍；
+/// 这里只要求"够长能过暖机 + 形状正确 + 数值有限"。
+pub fn synthetic_panel(n_dates: usize, n_codes: usize) -> BTreeMap<String, Grid> {
+    let mut state: u64 = 42;
+    let mut next = move || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((state >> 11) as f64) / ((1u64 << 53) as f64)
+    };
+    let mut close = Grid::new(n_dates, n_codes);
+    let mut open = Grid::new(n_dates, n_codes);
+    let mut high = Grid::new(n_dates, n_codes);
+    let mut low = Grid::new(n_dates, n_codes);
+    let mut volume = Grid::new(n_dates, n_codes);
+    let mut amount = Grid::new(n_dates, n_codes);
+    let mut vwap = Grid::new(n_dates, n_codes);
+    for c in 0..n_codes {
+        let mut px = 10.0 + 5.0 * next();
+        for d in 0..n_dates {
+            let o = px;
+            px = (px * (1.0 + 0.02 * (next() - 0.5))).max(0.5);
+            let cl = px;
+            let hi = o.max(cl) + 0.5 * next();
+            let lo = (o.min(cl) - 0.5 * next()).max(0.01);
+            let vol = 1000.0 + 1000.0 * next();
+            close.set(c, d, cl);
+            open.set(c, d, o);
+            high.set(c, d, hi);
+            low.set(c, d, lo);
+            volume.set(c, d, vol);
+            amount.set(c, d, vol * cl);
+            vwap.set(c, d, (o + hi + lo + cl) / 4.0);
+        }
+    }
+    let mut m = BTreeMap::new();
+    m.insert("close".to_string(), close);
+    m.insert("open".to_string(), open);
+    m.insert("high".to_string(), high);
+    m.insert("low".to_string(), low);
+    m.insert("volume".to_string(), volume);
+    m.insert("amount".to_string(), amount);
+    m.insert("vwap".to_string(), vwap);
+    m
+}
+
+/// 求值上下文。
+pub struct Ctx<'a> {
+    pub panels: &'a BTreeMap<String, Grid>,
+    pub n_dates: usize,
+    pub n_codes: usize,
+    /// 求 `defs` 体时传 `None`（本仓 `defs` 不许引用别的 `defs`，静态门已强制）
+    pub defs: Option<&'a BTreeMap<String, Expr>>,
+}
+
+fn need(args: &[Expr], n: usize, name: &str) -> Result<(), String> {
+    if args.len() == n {
+        Ok(())
+    } else {
+        Err(format!("算子 {name} 需要 {n} 个参数，实得 {}", args.len()))
+    }
+}
+
+fn win_of(e: &Expr, name: &str) -> Result<usize, String> {
+    match e {
+        Expr::Num(v) => Ok(*v as usize),
+        _ => Err(format!("算子 {name} 的窗口/位移参数必须是字面量")),
+    }
+}
+
+/// 表达式求值：**NaN 只传播**；未知列/算子一律 Err（fail-closed，不返回全 NaN 冒充成功）。
+pub fn eval(e: &Expr, ctx: &Ctx) -> Result<Grid, String> {
+    match e {
+        Expr::Num(v) => Ok(Grid::filled(ctx.n_dates, ctx.n_codes, *v)),
+        Expr::Ident(name, pos) => {
+            // defs 里的名字优先（静态门保证 defs 不引用别的 defs，故这里只有一层）
+            if let Some(d) = ctx.defs.and_then(|defs| defs.get(name)) {
+                let sub = Ctx {
+                    panels: ctx.panels,
+                    n_dates: ctx.n_dates,
+                    n_codes: ctx.n_codes,
+                    defs: None,
+                };
+                return eval(d, &sub);
+            }
+            if name == "returns" {
+                let close = ctx
+                    .panels
+                    .get("close")
+                    .ok_or_else(|| format!("位置 {pos}: returns 需要面板列 close"))?;
+                return Ok(returns_grid(close));
+            }
+            ctx.panels
+                .get(name)
+                .cloned()
+                .ok_or_else(|| format!("位置 {pos}: 面板缺列 '{name}'"))
+        }
+        Expr::Call(name, args, pos) => {
+            let a = |i: usize| eval(&args[i], ctx);
+            let bad = |m: String| format!("位置 {pos}: {m}");
+            match name.as_str() {
+                "rank" => {
+                    need(args, 1, name).map_err(bad)?;
+                    Ok(per_date(&a(0)?, cross_rank_slice))
+                }
+                "zscore" => {
+                    need(args, 1, name).map_err(bad)?;
+                    Ok(per_date(&a(0)?, zscore_slice))
+                }
+                "scale" => {
+                    need(args, 1, name).map_err(bad)?;
+                    Ok(per_date(&a(0)?, |s| scale_slice(s, 1.0)))
+                }
+                "ts_mean" | "ts_std" | "ts_max" | "ts_min" | "ts_sum" => {
+                    need(args, 2, name).map_err(bad)?;
+                    let n = win_of(&args[1], name).map_err(bad)?;
+                    let kind = match name.as_str() {
+                        "ts_mean" => Roll::Mean,
+                        "ts_std" => Roll::Std,
+                        "ts_max" => Roll::Max,
+                        "ts_min" => Roll::Min,
+                        _ => Roll::Sum,
+                    };
+                    Ok(rolling(&a(0)?, n, kind))
+                }
+                "ts_rank" => {
+                    need(args, 2, name).map_err(bad)?;
+                    Ok(ts_rank(&a(0)?, win_of(&args[1], name).map_err(bad)?))
+                }
+                "ts_argmax" | "ts_argmin" => {
+                    need(args, 2, name).map_err(bad)?;
+                    Ok(ts_arg(
+                        &a(0)?,
+                        win_of(&args[1], name).map_err(bad)?,
+                        name == "ts_argmax",
+                    ))
+                }
+                "decay_linear" => {
+                    need(args, 2, name).map_err(bad)?;
+                    Ok(decay_linear(&a(0)?, win_of(&args[1], name).map_err(bad)?))
+                }
+                "ts_corr" | "ts_cov" => {
+                    need(args, 3, name).map_err(bad)?;
+                    let n = win_of(&args[2], name).map_err(bad)?;
+                    Ok(ts_cov_corr(&a(0)?, &a(1)?, n, name == "ts_corr"))
+                }
+                "delta" => {
+                    need(args, 2, name).map_err(bad)?;
+                    let d = win_of(&args[1], name).map_err(bad)?;
+                    let x = a(0)?;
+                    let p = delay(&x, d);
+                    Ok(map2(&x, &p, |xx, pp| nan_bin(xx, pp, |u, v| u - v)))
+                }
+                "delay" => {
+                    need(args, 2, name).map_err(bad)?;
+                    Ok(delay(&a(0)?, win_of(&args[1], name).map_err(bad)?))
+                }
+                "signed_power" => {
+                    need(args, 2, name).map_err(bad)?;
+                    Ok(map2(&a(0)?, &a(1)?, |x, p: f64| {
+                        nan_bin(x, p, |xx, pp| xx.signum() * xx.abs().powf(pp))
+                    }))
+                }
+                "safe_div" | "div" => {
+                    need(args, 2, name).map_err(bad)?;
+                    Ok(safe_div_grid(&a(0)?, &a(1)?))
+                }
+                "add" => {
+                    need(args, 2, name).map_err(bad)?;
+                    Ok(map2(&a(0)?, &a(1)?, |x, y| nan_bin(x, y, |u, v| u + v)))
+                }
+                "sub" => {
+                    need(args, 2, name).map_err(bad)?;
+                    Ok(map2(&a(0)?, &a(1)?, |x, y| nan_bin(x, y, |u, v| u - v)))
+                }
+                "mul" => {
+                    need(args, 2, name).map_err(bad)?;
+                    Ok(map2(&a(0)?, &a(1)?, |x, y| nan_bin(x, y, |u, v| u * v)))
+                }
+                "neg" => {
+                    need(args, 1, name).map_err(bad)?;
+                    Ok(map1(&a(0)?, |x| -x))
+                }
+                "abs" => {
+                    need(args, 1, name).map_err(bad)?;
+                    Ok(map1(&a(0)?, f64::abs))
+                }
+                "sign" => {
+                    need(args, 1, name).map_err(bad)?;
+                    Ok(map1(&a(0)?, f64::signum))
+                }
+                "log" => {
+                    need(args, 1, name).map_err(bad)?;
+                    Ok(map1(&a(0)?, |x| if x > 0.0 { x.ln() } else { f64::NAN }))
+                }
+                "log1p" => {
+                    need(args, 1, name).map_err(bad)?;
+                    Ok(map1(
+                        &a(0)?,
+                        |x| if x > -1.0 { x.ln_1p() } else { f64::NAN },
+                    ))
+                }
+                "pow" => {
+                    need(args, 2, name).map_err(bad)?;
+                    Ok(map2(&a(0)?, &a(1)?, |x, p: f64| {
+                        nan_bin(x, p, |xx, pp| xx.powf(pp))
+                    }))
+                }
+                "max2" => {
+                    need(args, 2, name).map_err(bad)?;
+                    Ok(map2(&a(0)?, &a(1)?, |x, y| nan_bin(x, y, f64::max)))
+                }
+                "min2" => {
+                    need(args, 2, name).map_err(bad)?;
+                    Ok(map2(&a(0)?, &a(1)?, |x, y| nan_bin(x, y, f64::min)))
+                }
+                "where" => {
+                    need(args, 3, name).map_err(bad)?;
+                    let (c, x, y) = (a(0)?, a(1)?, a(2)?);
+                    let mut out = Grid::new(c.n_dates, c.n_codes);
+                    for i in 0..out.data.len() {
+                        // cond 严格为 1.0 才取 a，否则取 b（含 cond 为 NaN —— 与 pandas where 一致）
+                        out.data[i] = sanitize(if c.data[i] == 1.0 {
+                            x.data[i]
+                        } else {
+                            y.data[i]
+                        });
+                    }
+                    Ok(out)
+                }
+                "lt" | "le" | "gt" | "ge" | "eq" => {
+                    need(args, 2, name).map_err(bad)?;
+                    let f = |u: f64, v: f64| match name.as_str() {
+                        "lt" => u < v,
+                        "le" => u <= v,
+                        "gt" => u > v,
+                        "ge" => u >= v,
+                        _ => u == v,
+                    };
+                    // 任一操作数 NaN ⇒ NaN（**不是 0.0**）：NaN 比较不得产生"裁决"
+                    Ok(map2(&a(0)?, &a(1)?, |x, y| {
+                        if x.is_nan() || y.is_nan() {
+                            f64::NAN
+                        } else if f(x, y) {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    }))
+                }
+                other => Err(format!("位置 {pos}: 未知算子 '{other}'")),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -428,5 +1104,470 @@ mod tests {
             derived_ident("returns").is_some(),
             "returns 必须是内置派生标识"
         );
+    }
+}
+
+/// S3 数值算子核的单测：**每个算子至少钉一条 NaN/暖机/边界判据**。
+///
+/// 判据来源：参考仓 `base.py` 的 docstring 与 `agent/tests/test_factor_operators.py`
+/// （`ts_rank` 快路径 vs pandas、暖机前 n-1 行 NaN、常数窗口相关为 NaN 等）。
+#[cfg(test)]
+mod eval_tests {
+    use super::*;
+    use crate::alpha::parse_expr;
+
+    /// 按**日期为主序**给测试面板填值：`rows[date][code]`，内部转成标的为主序。
+    fn grid(n_codes: usize, rows: &[&[f64]]) -> Grid {
+        let n_dates = rows.len();
+        let mut g = Grid::new(n_dates, n_codes);
+        for (d, row) in rows.iter().enumerate() {
+            assert_eq!(row.len(), n_codes, "第 {d} 行列数不符");
+            for c in 0..n_codes {
+                g.data[c * n_dates + d] = row[c];
+            }
+        }
+        g
+    }
+
+    /// 单列面板的便捷构造（`rows[d][0]`）。
+    fn g1(vals: &[f64]) -> Grid {
+        let rows: Vec<Vec<f64>> = vals.iter().map(|v| vec![*v]).collect();
+        let refs: Vec<&[f64]> = rows.iter().map(|r| r.as_slice()).collect();
+        grid(1, &refs)
+    }
+
+    fn panels_with(name: &str, g: Grid) -> BTreeMap<String, Grid> {
+        let mut m = BTreeMap::new();
+        m.insert(name.to_string(), g);
+        m
+    }
+
+    fn ev(src: &str, panels: &BTreeMap<String, Grid>) -> Grid {
+        let (nd, nc) = panels
+            .values()
+            .next()
+            .map(|g| (g.n_dates, g.n_codes))
+            .unwrap();
+        let e = parse_expr(src).expect("表达式应可解析");
+        eval(
+            &e,
+            &Ctx {
+                panels,
+                n_dates: nd,
+                n_codes: nc,
+                defs: None,
+            },
+        )
+        .unwrap_or_else(|e| panic!("求值失败 {src}: {e}"))
+    }
+
+    fn col(g: &Grid, c: usize) -> Vec<f64> {
+        (0..g.n_dates).map(|d| g.at(c, d)).collect()
+    }
+
+    fn approx(actual: &[f64], expected: &[f64]) {
+        assert_eq!(actual.len(), expected.len(), "长度不符");
+        for (i, (a, e)) in actual.iter().zip(expected.iter()).enumerate() {
+            if e.is_nan() {
+                assert!(a.is_nan(), "第 {i} 项应为 NaN，实得 {a}");
+            } else {
+                assert!((a - e).abs() <= 1e-12, "第 {i} 项 {a} != {e}");
+            }
+        }
+    }
+
+    // ── 滚动窗口：暖机 + 值 ────────────────────────────────────────────────────
+    #[test]
+    fn rolling_mean_sum_max_min_warmup_and_values() {
+        let p = panels_with("close", g1(&[1.0, 2.0, 3.0, 4.0]));
+        approx(
+            &col(&ev("ts_mean(close, 2)", &p), 0),
+            &[f64::NAN, 1.5, 2.5, 3.5],
+        );
+        approx(
+            &col(&ev("ts_sum(close, 2)", &p), 0),
+            &[f64::NAN, 3.0, 5.0, 7.0],
+        );
+        approx(
+            &col(&ev("ts_max(close, 3)", &p), 0),
+            &[f64::NAN, f64::NAN, 3.0, 4.0],
+        );
+        approx(
+            &col(&ev("ts_min(close, 3)", &p), 0),
+            &[f64::NAN, f64::NAN, 1.0, 2.0],
+        );
+        // 暖机 = 前 n-1 行（n=2 → 1 行；n=3 → 2 行）
+    }
+
+    #[test]
+    fn rolling_std_uses_sample_ddof1() {
+        let p = panels_with("close", g1(&[1.0, 2.0, 3.0]));
+        // 窗口 3：[1,2,3] 样本标准差 ddof=1 = 1.0（总体标准差会是 0.8165…）
+        approx(
+            &col(&ev("ts_std(close, 3)", &p), 0),
+            &[f64::NAN, f64::NAN, 1.0],
+        );
+    }
+
+    // ── 时序秩 / argmax / 衰减 ────────────────────────────────────────────────
+    #[test]
+    fn ts_rank_is_percentile_of_last_value() {
+        let up = panels_with("close", g1(&[1.0, 2.0, 3.0]));
+        approx(
+            &col(&ev("ts_rank(close, 3)", &up), 0),
+            &[f64::NAN, f64::NAN, 1.0],
+        );
+        let down = panels_with("close", g1(&[3.0, 2.0, 1.0]));
+        approx(
+            &col(&ev("ts_rank(close, 3)", &down), 0),
+            &[f64::NAN, f64::NAN, 1.0 / 3.0],
+        );
+        // 并列取平均秩：[1,2,2] 末值 2 → less=1、eq=2 → (1 + (2+1)/2) / 3 = 2.5/3
+        let ties = panels_with("close", g1(&[1.0, 2.0, 2.0]));
+        approx(
+            &col(&ev("ts_rank(close, 3)", &ties), 0),
+            &[f64::NAN, f64::NAN, 2.5 / 3.0],
+        );
+    }
+
+    #[test]
+    fn ts_argmax_argmin_count_from_window_start_and_ties_take_earliest() {
+        let p = panels_with("close", g1(&[5.0, 1.0, 3.0]));
+        approx(
+            &col(&ev("ts_argmax(close, 3)", &p), 0),
+            &[f64::NAN, f64::NAN, 0.0],
+        );
+        let p = panels_with("close", g1(&[1.0, 3.0, 5.0]));
+        approx(
+            &col(&ev("ts_argmax(close, 3)", &p), 0),
+            &[f64::NAN, f64::NAN, 2.0],
+        );
+        approx(
+            &col(&ev("ts_argmin(close, 3)", &p), 0),
+            &[f64::NAN, f64::NAN, 0.0],
+        );
+        // 并列取最早
+        let p = panels_with("close", g1(&[4.0, 4.0, 1.0]));
+        approx(
+            &col(&ev("ts_argmax(close, 3)", &p), 0),
+            &[f64::NAN, f64::NAN, 0.0],
+        );
+    }
+
+    #[test]
+    fn decay_linear_weights_are_n_to_1() {
+        let p = panels_with("close", g1(&[1.0, 2.0, 3.0]));
+        // (1*3 + 2*2 + 3*1) / (3+2+1) = 10/6
+        approx(
+            &col(&ev("decay_linear(close, 3)", &p), 0),
+            &[f64::NAN, f64::NAN, 10.0 / 6.0],
+        );
+    }
+
+    // ── 相关 / 协方差 ─────────────────────────────────────────────────────────
+    #[test]
+    fn ts_corr_perfect_is_one_and_constant_window_is_nan() {
+        let mut m = BTreeMap::new();
+        m.insert("close".to_string(), g1(&[1.0, 2.0, 3.0, 4.0]));
+        m.insert("volume".to_string(), g1(&[2.0, 4.0, 6.0, 8.0]));
+        let got = ev("ts_corr(close, volume, 3)", &m);
+        approx(&col(&got, 0), &[f64::NAN, f64::NAN, 1.0, 1.0]);
+
+        let mut m2 = BTreeMap::new();
+        m2.insert("close".to_string(), g1(&[1.0, 2.0, 3.0, 4.0]));
+        m2.insert("volume".to_string(), g1(&[7.0, 7.0, 7.0, 7.0]));
+        // 常数窗口：相关无定义 ⇒ NaN（绝不是 0）
+        approx(
+            &col(&ev("ts_corr(close, volume, 3)", &m2), 0),
+            &[f64::NAN, f64::NAN, f64::NAN, f64::NAN],
+        );
+    }
+
+    #[test]
+    fn ts_cov_is_sample_covariance() {
+        let mut m = BTreeMap::new();
+        m.insert("close".to_string(), g1(&[1.0, 2.0, 3.0]));
+        m.insert("volume".to_string(), g1(&[1.0, 2.0, 3.0]));
+        // 样本协方差（ddof=1）= ((−1)²+0+1²)/2 = 1.0
+        approx(
+            &col(&ev("ts_cov(close, volume, 3)", &m), 0),
+            &[f64::NAN, f64::NAN, 1.0],
+        );
+    }
+
+    // ── 位移 / 禁前视 ─────────────────────────────────────────────────────────
+    #[test]
+    fn delta_and_delay_shift_with_warmup() {
+        let p = panels_with("close", g1(&[1.0, 3.0, 6.0]));
+        approx(&col(&ev("delay(close, 1)", &p), 0), &[f64::NAN, 1.0, 3.0]);
+        approx(&col(&ev("delta(close, 1)", &p), 0), &[f64::NAN, 2.0, 3.0]);
+        // 双保险：即便绕过静态门，d=0 也不能"看现在"（输出全 NaN 而非原值）
+        approx(
+            &col(&ev("delay(close, 0)", &p), 0),
+            &[f64::NAN, f64::NAN, f64::NAN],
+        );
+    }
+
+    #[test]
+    fn returns_skips_first_bar_and_never_fills_gaps() {
+        let p = panels_with("close", g1(&[100.0, 110.0, 99.0]));
+        approx(&col(&ev("returns", &p), 0), &[f64::NAN, 0.1, -0.1]);
+        // 缺口保持 NaN（fill_method=None 语义）
+        let p = panels_with("close", g1(&[100.0, f64::NAN, 99.0]));
+        approx(&col(&ev("returns", &p), 0), &[f64::NAN, f64::NAN, f64::NAN]);
+    }
+
+    // ── 逐元素：除零 / 定义域 / ±inf ──────────────────────────────────────────
+    #[test]
+    fn division_by_zero_yields_nan_for_both_spellings() {
+        let mut m = BTreeMap::new();
+        m.insert("a".to_string(), g1(&[6.0, 6.0, 6.0]));
+        m.insert("b".to_string(), g1(&[3.0, 0.0, 0.0]));
+        approx(
+            &col(&ev("safe_div(a, b)", &m), 0),
+            &[2.0, f64::NAN, f64::NAN],
+        );
+        approx(&col(&ev("a / b", &m), 0), &[2.0, f64::NAN, f64::NAN]);
+    }
+
+    #[test]
+    fn signed_power_keeps_sign_while_pow_does_not() {
+        let p = panels_with("close", g1(&[-4.0, 4.0, 0.0]));
+        let half = panels_with("p", g1(&[0.5, 0.5, 0.5]));
+        let mut m = p;
+        for (k, v) in half {
+            m.insert(k, v);
+        }
+        // signed_power(-4, .5) = -2；pow(-4, .5) = NaN（IEEE，负底数配非整数指数）
+        approx(
+            &col(&ev("signed_power(close, p)", &m), 0),
+            &[-2.0, 2.0, 0.0],
+        );
+        approx(&col(&ev("pow(close, p)", &m), 0), &[f64::NAN, 2.0, 0.0]);
+    }
+
+    #[test]
+    fn log_and_log1p_domains_are_nan_not_neg_inf() {
+        let p = panels_with("close", g1(&[0.0, -1.0, 1.0]));
+        approx(&col(&ev("log(close)", &p), 0), &[f64::NAN, f64::NAN, 0.0]);
+        approx(
+            &col(&ev("log1p(close)", &p), 0),
+            &[0.0, f64::NAN, std::f64::consts::LN_2],
+        );
+    }
+
+    #[test]
+    fn max2_min2_propagate_nan_do_not_take_the_other_side() {
+        let mut m = BTreeMap::new();
+        m.insert("a".to_string(), g1(&[1.0, f64::NAN, 3.0]));
+        m.insert("b".to_string(), g1(&[9.0, 2.0, 1.0]));
+        approx(&col(&ev("max2(a, b)", &m), 0), &[9.0, f64::NAN, 3.0]);
+        approx(&col(&ev("min2(a, b)", &m), 0), &[1.0, f64::NAN, 1.0]);
+    }
+
+    #[test]
+    fn non_finite_result_is_nanized() {
+        let p = panels_with("close", g1(&[1e308, 1.0, 1.0]));
+        // 1e308 * 1e308 → +inf ⇒ 必须归 NaN（禁 ±inf 是全系统硬门）
+        let out = ev("mul(close, close)", &p);
+        assert!(
+            out.data[0].is_nan(),
+            "±inf 必须归 NaN，实得 {}",
+            out.data[0]
+        );
+    }
+
+    // ── 截面算子 ──────────────────────────────────────────────────────────────
+    #[test]
+    fn rank_is_percentile_with_average_ties() {
+        // 一天 4 只：[1,2,2,3] → 0.25 / 0.625 / 0.625 / 1.0
+        let g = grid(4, &[&[1.0, 2.0, 2.0, 3.0]]);
+        let out = ev("rank(close)", &panels_with("close", g));
+        approx(&col(&out, 0), &[0.25]);
+        approx(&col(&out, 1), &[0.625]);
+        approx(&col(&out, 2), &[0.625]);
+        approx(&col(&out, 3), &[1.0]);
+    }
+
+    #[test]
+    fn rank_all_nan_row_stays_nan() {
+        let g = grid(2, &[&[f64::NAN, f64::NAN]]);
+        let out = ev("rank(close)", &panels_with("close", g));
+        assert!(out.data.iter().all(|v| v.is_nan()));
+    }
+
+    /// 独立实现复核：截面秩用**暴力定义**（1 基平均秩 = 1 + less + (eq−1)/2，再除以非 NaN 个数）
+    /// 与 `cross_rank_slice` 的分组走法互验 —— 防止"写错公式但自测也照着抄"。
+    #[test]
+    fn cross_rank_matches_independent_average_rank_reference() {
+        let mut vals: Vec<f64> = Vec::new();
+        let mut s: u64 = 0x9E37_79B9_7F4A_7C15;
+        for _ in 0..9 {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            vals.push(((s >> 33) % 5) as f64); // 0..5 ⇒ 大量并列，专门压测平均秩
+        }
+        vals[3] = f64::NAN; // 掺一个缺口
+        vals[7] = f64::NAN;
+        let expected: Vec<f64> = {
+            let valid: Vec<f64> = vals.iter().copied().filter(|v| !v.is_nan()).collect();
+            let m = valid.len() as f64;
+            vals.iter()
+                .map(|v| {
+                    if v.is_nan() {
+                        return f64::NAN;
+                    }
+                    let less = valid.iter().filter(|x| **x < *v).count() as f64;
+                    let eq = valid.iter().filter(|x| **x == *v).count() as f64;
+                    (1.0 + less + (eq - 1.0) / 2.0) / m
+                })
+                .collect()
+        };
+        let mut got = vals.clone();
+        cross_rank_slice(&mut got);
+        approx(&got, &expected);
+    }
+
+    #[test]
+    fn zscore_uses_sample_std_and_rejects_zero_variance() {
+        let g = grid(3, &[&[1.0, 2.0, 3.0]]);
+        let out = ev("zscore(close)", &panels_with("close", g));
+        approx(
+            &[out.at(0, 0), out.at(1, 0), out.at(2, 0)],
+            &[-1.0, 0.0, 1.0],
+        );
+
+        let flat = grid(3, &[&[5.0, 5.0, 5.0]]);
+        let out = ev("zscore(close)", &panels_with("close", flat));
+        assert!(
+            out.data.iter().all(|v| v.is_nan()),
+            "σ=0 必须全 NaN（不是 0）"
+        );
+    }
+
+    #[test]
+    fn scale_normalizes_l1_mass() {
+        let g = grid(3, &[&[1.0, -2.0, 3.0]]);
+        let out = ev("scale(close)", &panels_with("close", g));
+        approx(
+            &[out.at(0, 0), out.at(1, 0), out.at(2, 0)],
+            &[1.0 / 6.0, -2.0 / 6.0, 3.0 / 6.0],
+        );
+        let sum: f64 = out.data.iter().map(|v| v.abs()).sum();
+        assert!((sum - 1.0).abs() < 1e-12);
+    }
+
+    // ── 条件门 / 比较门（R11 的核心） ─────────────────────────────────────────
+    #[test]
+    fn where_picks_second_when_cond_is_nan_or_false() {
+        let mut m = BTreeMap::new();
+        m.insert("c".to_string(), g1(&[1.0, 0.0, f64::NAN]));
+        m.insert("a".to_string(), g1(&[10.0, 10.0, 10.0]));
+        m.insert("b".to_string(), g1(&[20.0, 20.0, 20.0]));
+        approx(&col(&ev("where(c, a, b)", &m), 0), &[10.0, 20.0, 20.0]);
+    }
+
+    #[test]
+    fn comparison_with_nan_is_nan_not_zero() {
+        let mut m = BTreeMap::new();
+        m.insert("a".to_string(), g1(&[f64::NAN, 1.0, 2.0]));
+        m.insert("b".to_string(), g1(&[1.0, 2.0, 1.0]));
+        approx(&col(&ev("a < b", &m), 0), &[f64::NAN, 1.0, 0.0]);
+        // 与 pandas 的差异登记：pandas `(a<b).astype(float)` 会把 NaN 变 0.0；
+        // 本仓保留 NaN，靠 where 的"非 1.0 取 b"与 obs_mask 得到与参考实现相同的可观测结果（R11）。
+        approx(&col(&ev("where(a < b, a, b)", &m), 0), &[1.0, 1.0, 1.0]);
+    }
+
+    // ── 缺口与遮罩 ────────────────────────────────────────────────────────────
+    #[test]
+    fn nan_propagates_through_nested_windows() {
+        let p = panels_with("close", g1(&[1.0, f64::NAN, 3.0, 4.0]));
+        approx(
+            &col(&ev("ts_sum(ts_mean(close, 2), 2)", &p), 0),
+            &[f64::NAN, f64::NAN, f64::NAN, f64::NAN],
+        );
+    }
+
+    #[test]
+    fn obs_mask_hides_warmup_and_gap_cells() {
+        let gap = g1(&[1.0, 2.0, f64::NAN, 4.0, 5.0]);
+        let factor = g1(&[9.0, 9.0, 9.0, 9.0, 9.0]);
+        let panels = panels_with("close", gap.clone());
+        let masked = apply_obs_mask(&factor, &panels, &[("close".to_string(), 2)]).unwrap();
+        // n=2：d=0 暖机不足 → 遮蔽；d=1 窗口 [1,2] 全观测 → 保留；
+        // d=2 窗口 [2,NaN] → 遮蔽；d=3 窗口 [NaN,4] → 遮蔽；d=4 窗口 [4,5] → 保留
+        approx(&col(&masked, 0), &[f64::NAN, 9.0, f64::NAN, f64::NAN, 9.0]);
+    }
+
+    // ── fail-closed ──────────────────────────────────────────────────────────
+    #[test]
+    fn eval_missing_column_or_operator_is_error() {
+        let p = panels_with("close", g1(&[1.0, 2.0]));
+        let (nd, nc) = (2usize, 1usize);
+        let err = eval(
+            &parse_expr("market_cap").unwrap(),
+            &Ctx {
+                panels: &p,
+                n_dates: nd,
+                n_codes: nc,
+                defs: None,
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("面板缺列"), "{err}");
+        let err = eval(
+            &parse_expr("ts_wobble(close)").unwrap(),
+            &Ctx {
+                panels: &p,
+                n_dates: nd,
+                n_codes: nc,
+                defs: None,
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("未知算子"), "{err}");
+    }
+
+    #[test]
+    fn defs_resolve_and_returns_needs_close() {
+        let p = panels_with("close", g1(&[10.0, 20.0]));
+        let mut defs = BTreeMap::new();
+        defs.insert("d".to_string(), parse_expr("close * 2").unwrap());
+        let out = eval(
+            &parse_expr("d + close").unwrap(),
+            &Ctx {
+                panels: &p,
+                n_dates: 2,
+                n_codes: 1,
+                defs: Some(&defs),
+            },
+        )
+        .unwrap();
+        approx(&col(&out, 0), &[30.0, 60.0]);
+    }
+
+    // ── 端到端冒烟：一条真实因子定义的公式在真算子上跑通 ──────────────────────
+    #[test]
+    fn qlib_ma5_smoke_matches_hand_value() {
+        let p = panels_with("close", g1(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]));
+        let out = ev("safe_div(ts_mean(close, 5), close)", &p);
+        // d=4: mean(1..5)=3 / 5 = 0.6；d=5: mean(2..6)=4 / 6 = 0.666666…
+        approx(
+            &col(&out, 0),
+            &[f64::NAN, f64::NAN, f64::NAN, f64::NAN, 0.6, 4.0 / 6.0],
+        );
+    }
+
+    #[test]
+    fn grid_layout_is_symbol_major() {
+        let g = grid(2, &[&[1.0, 2.0], &[3.0, 4.0]]);
+        assert_eq!(g.n_dates, 2);
+        assert_eq!(g.n_codes, 2);
+        assert_eq!(g.at(0, 0), 1.0); // code=0,date=0
+        assert_eq!(g.at(1, 0), 2.0); // code=1,date=0
+        assert_eq!(g.at(0, 1), 3.0); // code=0,date=1
+        assert_eq!(g.at(1, 1), 4.0);
+        assert_eq!(g.idx(1, 1), 1 * 2 + 1);
     }
 }
