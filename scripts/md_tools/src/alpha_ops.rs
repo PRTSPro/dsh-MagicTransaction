@@ -17,7 +17,7 @@
 /// `fingerprint = sha256(id ‖ formula_text ‖ OPSET_VERSION)`。
 /// 递增后历史 IC 报告自动失效，不会出现"报告说 alive、今天复现不出来"却查不出原因。
 /// `0.2.0-s2` → `0.3.0-s3`：S3 落地全部 19 个基础算子 + 7 个逐元素助手的数值实现。
-pub const OPSET_VERSION: &str = "0.3.0-s3";
+pub const OPSET_VERSION: &str = "0.3.1-s4";
 
 /// 参数位的类型约束。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -437,6 +437,21 @@ impl Grid {
 }
 
 /// 逐元素一元算子。
+/// `np.sign` 语义：`±0` ⇒ `±0.0`，正 ⇒ 1.0，负 ⇒ -1.0。
+///
+/// ⚠️ **不能用 `f64::signum`** —— 它给 `(0.0).signum() == 1.0`，而参考实现的
+/// `np.sign(0.0) == 0.0`（`agent/src/factors/base.py`：`signed_power` 用
+/// `np.sign(arr) * np.power(np.abs(arr), p)`；`safe_div` 的注释也明写 `b == 0 → sign == 0`）。
+/// 批3 算子 oracle 实测：`sign(0)` 我们给 1、参考给 0；`signed_power(0, 0)` 我们给 1、参考给 0。
+#[inline]
+fn np_sign(x: f64) -> f64 {
+    if x == 0.0 {
+        x // ±0.0 原样返回（保留符号位，与 np.sign 一致）
+    } else {
+        x.signum()
+    }
+}
+
 fn map1(g: &Grid, f: impl Fn(f64) -> f64) -> Grid {
     let mut out = Grid::new(g.n_dates, g.n_codes);
     for (i, v) in g.data.iter().enumerate() {
@@ -977,7 +992,8 @@ pub fn eval(e: &Expr, ctx: &Ctx) -> Result<Grid, String> {
                 "signed_power" => {
                     need(args, 2, name).map_err(bad)?;
                     Ok(map2(&a(0)?, &a(1)?, |x, p: f64| {
-                        nan_bin(x, p, |xx, pp| xx.signum() * xx.abs().powf(pp))
+                        // np_sign（不是 f64::signum）：x=0 时 sign 必须是 0，否则 (0, p=0) 会得 1 而非 0
+                        nan_bin(x, p, |xx, pp| np_sign(xx) * xx.abs().powf(pp))
                     }))
                 }
                 "safe_div" | "div" => {
@@ -1006,7 +1022,7 @@ pub fn eval(e: &Expr, ctx: &Ctx) -> Result<Grid, String> {
                 }
                 "sign" => {
                     need(args, 1, name).map_err(bad)?;
-                    Ok(map1(&a(0)?, f64::signum))
+                    Ok(map1(&a(0)?, np_sign))
                 }
                 "log" => {
                     need(args, 1, name).map_err(bad)?;

@@ -4,6 +4,8 @@ mod alpha_bench;
 #[cfg(test)]
 mod alpha_golden;
 mod alpha_ops;
+#[cfg(test)]
+mod alpha_ops_oracle;
 mod alpha_panel;
 mod backup;
 mod crypto;
