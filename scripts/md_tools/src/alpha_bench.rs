@@ -810,6 +810,29 @@ pub fn take_extreme(members_asc: &[usize], hold_n: Option<usize>, top_side: bool
     }
 }
 
+/// 用**成员名单**合成等权日收益 —— 绩效必须与名单/换手**同源**（2026-10-08 审查 F1）。
+///
+/// 修复前绩效取自 `group_equity` 的**整组**收益，而换手/名单取 `--hold-n` 之后的持仓
+/// ⇒ 同一行并置两个组合且无标注（实测 `--hold-n 10` 的行：整组 +15.79%/年 vs 该组合 +1.62%/年，
+/// 超额 −6.09% vs −20.3% 符号翻转）。
+/// 成员当日在 `ret` 上全为 NaN ⇒ 该日记 NaN（不伪装成 0）；名单里没有该日则不产出。
+pub fn members_returns(ret: &Grid, members: &DayMembers) -> Vec<(usize, f64)> {
+    let mut out = Vec::with_capacity(members.len());
+    for (d, mem) in members {
+        let mut s = 0.0f64;
+        let mut n = 0usize;
+        for c in mem {
+            let r = ret.at(*c, *d);
+            if !r.is_nan() {
+                s += r;
+                n += 1;
+            }
+        }
+        out.push((*d, if n == 0 { f64::NAN } else { s / n as f64 }));
+    }
+    out
+}
+
 /// 等权组合的**单边换手率** `0.5·Σ_i |w_i,t − w_i,t−1|`（等权 ⇒ `w = 1/|S|`）。
 /// 首期没有前一期 ⇒ 不产出（**不是 0** —— 0 会被误读成"零换手"）。
 pub fn turnover_one_way(series: &[(usize, Vec<usize>)]) -> Vec<(usize, f64)> {
@@ -1779,5 +1802,29 @@ mod tests {
         assert_eq!(d.len(), 2);
         assert!((d[0].1 - 0.4).abs() < 1e-15);
         assert!((d[1].1 - 0.3).abs() < 1e-15);
+    }
+
+    #[test]
+    fn members_returns_is_equal_weight_over_the_listed_members_only() {
+        // 2026-10-08 审查 F1：绩效必须由**实际持仓名单**合成（不是整组）。
+        // 3 只、1 天：只买第 0、1 只 ⇒ 期望 (0.10 + 0.30)/2 = 0.20，而不是整组的 0.20(含 0.20)…
+        // 用刻意不等的第三只（0.90）区分两种口径：整组均值 0.4333，名单均值 0.20。
+        let r = grid(3, &[&[0.10, 0.30, 0.90]]);
+        let members: DayMembers = vec![(0usize, vec![0usize, 1usize])];
+        let got = members_returns(&r, &members);
+        assert_eq!(got.len(), 1);
+        assert!((got[0].1 - 0.20).abs() < 1e-15, "实得 {}", got[0].1);
+        // 成员全 NaN 的日子 ⇒ NaN（不伪装成 0）
+        let r2 = grid(3, &[&[f64::NAN, f64::NAN, 0.90]]);
+        let got2 = members_returns(&r2, &members);
+        assert!(got2[0].1.is_nan());
+        // 空名单 ⇒ NaN（不给"看起来中性"的 0）
+        let got3 = members_returns(&r, &vec![(0usize, vec![])]);
+        assert!(got3[0].1.is_nan());
+        // `--hold-n` 之后只留最极端 n 只 ⇒ 名单口径与整组不同（这正是 F1 修的那件事）
+        let all = take_extreme(&[0usize, 1, 2], None, true);
+        let top2 = take_extreme(&[0usize, 1, 2], Some(2), true);
+        assert_eq!(all.len(), 3);
+        assert_eq!(top2, vec![1usize, 2]);
     }
 }

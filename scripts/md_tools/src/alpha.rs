@@ -2010,10 +2010,35 @@ fn bench_run(
                 members,
             });
         }
+
+        // 🔴 2026-10-08 审查 F1/F2：**换手、重合度、绩效必须落在同一批非重叠调仓期上**，
+        // 且都跟着 `--hold-n` 的**实际持仓名单**走。修复前的两处不一致：
+        //   F1：绩效取自整组（`group_equity`），而名单/换手取 `--hold-n` 的前 N 只
+        //       ⇒ 同一行把两个组合并置且无标注（实测 --hold-n 10 的行：整组 +15.79%/年 vs
+        //       该组合 +1.62%/年，超额 −6.09% vs −20.3% 符号翻转）；
+        //   F2：年化换手用**相邻评估日**日频均值 × 244/H，而绩效走 H 日非重叠网格
+        //       ⇒ 实测低估 1.88~2.19 倍（gtja191_001 16.55 → 36.24），且该乘子只在
+        //       「均值=每期换手」时才成立 —— 报告值原本既非日频年化也非每期年化。
+        let eval_dates: Vec<usize> = g.dates.clone();
+        let nl_idx = alpha_bench::nonoverlap_pick(eval_dates.len(), a.primary);
+        let nl_pos: std::collections::BTreeSet<usize> = nl_idx.iter().copied().collect();
+        let pos_of: std::collections::BTreeMap<usize, usize> = eval_dates
+            .iter()
+            .enumerate()
+            .map(|(i, d)| (*d, i))
+            .collect();
+        let nonoverlap_members = |members: &alpha_bench::DayMembers| -> alpha_bench::DayMembers {
+            members
+                .iter()
+                .filter(|(d, _)| pos_of.get(d).map(|p| nl_pos.contains(p)).unwrap_or(false))
+                .cloned()
+                .collect()
+        };
         let mut side_stats: Vec<Value> = Vec::new();
         for sp in &side_series {
-            let tv = alpha_bench::turnover_one_way(&sp.members);
-            let ov = alpha_bench::overlap_ratio(&sp.members);
+            let mem_nl = nonoverlap_members(&sp.members);
+            let tv = alpha_bench::turnover_one_way(&mem_nl);
+            let ov = alpha_bench::overlap_ratio(&mem_nl);
             let n_mean = if sp.members.is_empty() {
                 f64::NAN
             } else {
@@ -2022,7 +2047,7 @@ fn bench_run(
             };
             side_stats.push(json!({
                 "side": sp.side, "group": sp.group,
-                "n_days": sp.members.len(), "hold_n_mean": n_mean,
+                "n_days": sp.members.len(), "n_rebalance": mem_nl.len(), "hold_n_mean": n_mean,
                 "turnover_ann": alpha_bench::annualized_turnover(&tv, 244.0 / a.primary as f64),
                 "turnover_mean": alpha_bench::mean_of(&tv),
                 "overlap_mean": alpha_bench::mean_of(&ov),
@@ -2031,12 +2056,23 @@ fn bench_run(
 
         // ── P0-2 净值级绩效：**非重叠口径为主**（每 H 个评估日取一个 ⇒ 近似"每 H 日调仓一次"），
         // 重叠口径（逐日复利）会把同一段行情重复计入 ⇒ 夏普高估，只作参考并显式标注。
-        let eval_dates: Vec<usize> = g.dates.clone();
-        let nl_idx = alpha_bench::nonoverlap_pick(eval_dates.len(), a.primary);
+        // ⚠️ 2026-10-08 F1：绩效改由**实际持仓名单**（`--hold-n` 之后的）等权合成，与换手/名单同源。
         let ppy = 244.0 / a.primary as f64;
+        let member_returns = |members: &alpha_bench::DayMembers| -> Vec<f64> {
+            let idx = pos_of.clone();
+            let mut out: Vec<f64> = vec![f64::NAN; eval_dates.len()];
+            for (d, r) in alpha_bench::members_returns(primary_ret, members) {
+                if let Some(p) = idx.get(&d) {
+                    out[*p] = r;
+                }
+            }
+            out
+        };
         let gmap: std::collections::BTreeMap<usize, Vec<f64>> =
             g.group_returns.iter().cloned().collect();
-        let take_series = |group: usize| -> Vec<f64> {
+        // ⚠️ 整组收益序列仍保留（供报告里"整组 vs 前 N 只"对照与 IC/分层使用），
+        // 但**绩效主列**自 2026-10-08 F1 起走上面的 `member_returns`（与名单同源）。
+        let whole_group_series = |group: usize| -> Vec<f64> {
             eval_dates
                 .iter()
                 .map(|d| {
@@ -2058,8 +2094,10 @@ fn bench_run(
             |v: &[f64]| -> Vec<f64> { v.iter().copied().filter(|x| !x.is_nan()).collect() };
         // ⚠️ **公平性**：top / bottom / 基准必须落在**同一批非重叠期**上比较 ——
         // 否则"某侧少了几期"会让年化/夏普不可比（实测 alpha101_001 top 28 期 vs bottom 34 期）。
-        let top_all = take_series(hi_g);
-        let bot_all = take_series(lo_g);
+        // 🔴 2026-10-08 F1：两侧改用**实际持仓名单**合成的收益序列（`--hold-n` 之后），
+        // 与 `side_stats` 的换手/重合度同源 ⇒ 同一行的「持仓数/换手」与「年化/超额」是**同一个组合**。
+        let top_all = member_returns(&side_series[0].members);
+        let bot_all = member_returns(&side_series[1].members);
         let common: Vec<usize> = nl_idx
             .iter()
             .copied()
@@ -2069,9 +2107,14 @@ fn bench_run(
             .collect();
         let pick = |v: &[f64]| -> Vec<f64> { common.iter().map(|i| v[*i]).collect() };
         let mut perf = serde_json::Map::new();
-        for (side, series) in [("top", &top_all), ("bottom", &bot_all)] {
+        // ⚠️ 2026-10-08 F1：主列 = **实际持仓组合**（`--hold-n` 之后）；
+        // 同时把「整组」口径并列落进 bench.json（`*_whole_group`）—— 两个组合都有数，
+        // 但**主列只可能是同一个组合**，不再出现"同一行两个口径且无标注"。
+        for (side, series, gi) in [("top", &top_all, hi_g), ("bottom", &bot_all, lo_g)] {
             let p_nl = alpha_bench::perf_from_returns(&pick(series), ppy);
             let p_all = alpha_bench::perf_from_returns(&finite(series), ppy);
+            let wg = whole_group_series(gi);
+            let p_wg = alpha_bench::perf_from_returns(&pick(&wg), ppy);
             perf.insert(
                 side.to_string(),
                 json!({
@@ -2079,6 +2122,8 @@ fn bench_run(
                     "vol": p_nl.vol, "sharpe": p_nl.sharpe, "mdd": p_nl.mdd, "win_rate": p_nl.win_rate,
                     "dropped_nan": series.len() - finite(series).len(),
                     "overlapping_ann": p_all.ann, "overlapping_sharpe": p_all.sharpe,
+                    "ann_whole_group": p_wg.ann, "sharpe_whole_group": p_wg.sharpe,
+                    "n_whole_group": p_wg.n,
                 }),
             );
         }
@@ -2732,8 +2777,34 @@ fn bench_run(
         md.push_str(
             "\n> ⚠️ **交易成本未建模**（见下方未建模清单）：年化换手几十倍时，成本会吃掉大部分价差。\n\
              > ⚠️ 超额 = 组合年化 − 基准年化（同一非重叠日期网格、同一 H 期），**不是**信息比率/回归 alpha。\n\
-             > ⚠️ 指数库没有中证全指：跑 `all_listed` 池时 000300 只是**替代基准**，口径差异会影响超额。\n",
+             > ⚠️ 指数库没有中证全指：跑 `all_listed` 池时 000300 只是**替代基准**，口径差异会影响超额。\n\
+             > ✅ **本表三列同源**（2026-10-08 审查 F1/F2 修）：年化/夏普/回撤、年化换手、持仓重合\n\
+             > 全部取自**实际持仓名单**（`--hold-n` 之后）且落在**同一批非重叠调仓期**上；\n\
+             > 整组（未截断）口径的对照数值见下方「整组对照」行，两者不再混在同一列里。\n",
         );
+        // 整组对照（仅在同一行存在时打印；`--hold-n` 缺省时两者相等，不必重复）
+        let mut wg_line = String::new();
+        if let Some(r0) = ranked.first() {
+            for side in ["top", "bottom"] {
+                let a = g(&r0.perf, &[side, "ann"]);
+                let w = g(&r0.perf, &[side, "ann_whole_group"]);
+                if w.is_nan() || (a - w).abs() < 1e-12 {
+                    continue;
+                }
+                wg_line.push_str(&format!(
+                    "- `{}`：整组口径年化 {:.2}% / 夏普 {:.2}（主表为实际持仓 {:.2}% / {:.2}）\n",
+                    side,
+                    w * 100.0,
+                    g(&r0.perf, &[side, "sharpe_whole_group"]),
+                    a * 100.0,
+                    g(&r0.perf, &[side, "sharpe"]),
+                ));
+            }
+        }
+        if !wg_line.is_empty() {
+            md.push_str("\n**整组对照**（不参与排序，仅供分辨两个组合口径）：\n");
+            md.push_str(&wg_line);
+        }
     }
     md.push_str("\n## 未建模 / 未做（必须与结论一起读）\n\n");
     for u in alpha_panel::UNMODELED {
