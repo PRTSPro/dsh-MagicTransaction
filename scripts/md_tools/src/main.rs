@@ -142,10 +142,14 @@ fn usage_text() -> String {
                 picks   --alpha ID [--run RUN] [--side top|bottom] [--n N] [--date D] [--diff]
                         [--out-dir D] [--json]  照单执行的持仓清单（读 run 的 holdings/*.csv）；
                                                  --diff 给与前一期的**同口径**新增/移出
-                (因子(alpha)研究系统：DSL + 注册表 + 静态门 + 算子核（OPSET 0.3.1-s4）+ 金标对拍
+                (因子(alpha)研究系统：DSL + 注册表 + 静态门 + 算子核（OPSET 0.3.2-s5）+ 金标对拍
                  + 算子边界 oracle（50 例 / 38 算子）+ 面板装配 + bench/compare + run 台账；
                  --smoke 在确定性合成面板(20×300，非真数据)上真跑一遍；
-                 vwap = amount/vol（本仓 vol=股、amount=元，R1 实测；勿抄参考仓的 tushare 公式）；
+                 **视图**：不带前缀的价类列（open/high/low/close/vwap）一律后复权；
+                 raw_*（含 raw_vwap）= 原始价，raw_x = x/adj_factor；
+                 vwap = amount/vol × adj_factor（本仓 vol=股、amount=元，R1 实测；
+                 原始价口径用 raw_vwap；勿抄参考仓的 tushare 公式 amount×(1000 或 1)/(vol×100+1)）；
+                 同一表达式混用 vwap 与 raw_* 会被静态门拒；
                  命名消歧：本仓「因子」旧指复权因子 adj_factor，新系统一律叫 alpha；
                  默认 zoo 目录 scripts/md_tools/alpha/zoo)
   backup        snapshot [--tier light|full] [--label S] [--dry-run] [--no-prune]

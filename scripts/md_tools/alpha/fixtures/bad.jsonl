@@ -1,5 +1,6 @@
 # 负向判据样例（S2）：每行一个**故意写错**的因子，用于验证 alpha check 不是假绿。
-# 期望：10 行全部 FAIL、rc=1、且每条错误指向正确的行号与原因。
+# 期望：11 行全部 FAIL、rc=1、且每条错误指向正确的行号与原因。
+# （条数由 因子对拍.py:check_static_gate 的 _zoo_def_count **派生**，不硬编码 —— 加一条即 11/11。）
 {"id":"bad_unknown_op","zoo":"bad","formula_text":"ts_wobble(close)","columns_required":["close"],"universe":["ashare"],"frequency":["day"],"decay_horizon":1,"min_warmup_bars":0}
 {"id":"bad_unknown_col","zoo":"bad","formula_text":"ts_mean(market_cap, 5)","columns_required":["market_cap"],"universe":["ashare"],"frequency":["day"],"decay_horizon":5,"min_warmup_bars":4}
 {"id":"bad_lookahead","zoo":"bad","formula_text":"delta(close, 0)","columns_required":["close"],"universe":["ashare"],"frequency":["day"],"decay_horizon":1,"min_warmup_bars":0}
@@ -9,4 +10,7 @@
 {"id":"bad_unimplemented","zoo":"bad","formula_text":"close","columns_required":["close"],"universe":["crypto"],"frequency":["1h"],"decay_horizon":1,"min_warmup_bars":0}
 {"id":"BAD_ID_CASE","zoo":"bad","formula_text":"close","columns_required":["close"],"universe":["ashare"],"frequency":["day"],"decay_horizon":1,"min_warmup_bars":0}
 {"id":"bad_defs_chain","zoo":"bad","formula_text":"d1 + d2","columns_required":["close"],"universe":["ashare"],"frequency":["day"],"decay_horizon":1,"min_warmup_bars":0,"defs":{"d1":"close","d2":"d1 * 2"}}
+# 🔴 2026-10-08 新模块审查 CRITICAL-01：跨视图混用（vwap 是后复权派生列、raw_close 是原始价）
+# ⇒ 必须 FAIL（这条判据就是为"防止再写出 vwap-close 这类同层混用"而加的）。
+{"id":"bad_vwap_raw_mix","zoo":"bad","formula_text":"vwap - raw_close","columns_required":["vwap","raw_close"],"universe":["ashare"],"frequency":["day"],"decay_horizon":1,"min_warmup_bars":0}
 {"id":"bad_json_here","zoo":"bad","formula_text":"close","columns_required":["close"],"universe":["ashare"],"frequency":["day"],"decay_horizon":1,"min_warmup_bars":0,}

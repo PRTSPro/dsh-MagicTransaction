@@ -526,8 +526,16 @@ review #56 的数，原写"16 个脚本"曾把 `lakedb.py` 里的**定义**也�
   `--n` 同时截两侧，避免"当前 5 只比前一期 12 只"的误导）/
   P0 组合视角读数（换手率/持仓重合/年化/夏普/回撤/对基准超额）随 `alpha bench` 落
   `rows.csv` 与 `perf\<id>.csv`；口径（非重叠为主、基准=idx.open、成本未建模）见 docs §6.1
-  ⚠ `vwap = amount/vol`（本仓 vol=股/amount=元，
-  R1 实测；参考仓的 tushare 公式差 10 倍，勿抄）；金标对拍是 **Rust 测试**不是 CLI；
+  ⚠ **视图（2026-10-08 审查批2 定稿）**：不带前缀的价类列（`open/high/low/close/vwap`）一律**后复权**；
+  `raw_*`（含 `raw_vwap`）= 原始价（`raw_x = x/adj_factor`）。
+  `vwap = amount/vol × adj_factor`（本仓 vol=股/amount=元，R1 实测；参考仓的 tushare 公式差 10 倍、
+  其内联写法 `amount/(vol*100+1)` 差 **100 倍**，勿抄）；**同一表达式混用 `vwap` 与 `raw_*` 会被静态门拒**。
+  🔴 修复史（两条 critical）：① `vwap` 曾是原始价 ⇒ 7 条 alpha101 因子与后复权 close 同层混用、
+  被 adj_factor 支配（秩相关 0.83~0.88）⇒ 已改为同视图派生；② 15 条 gtja191 内联参考仓单位式
+  ⇒ 真面板上 VWAP 项恒为 1/100（`gtja191_013` 与 `sqrt(high*low)` 秩相关 0.9999）⇒ 已改写用 `vwap` 列，
+  金标在 `panel_refunit.csv` 上重生成。OPSET 随之 `0.3.1-s4 → 0.3.2-s5`（13 条因子 formula_text 未改但值变，
+  只能靠 OPSET 让历史报告失效）。
+  金标对拍是 **Rust 测试**不是 CLI；
   门禁第 18 域 = `scripts\v2\质检\因子对拍.py --fast`（**19 域** = `--status` 查 `--full` 台账新鲜度，
   把「全区间对拍」从可选变成交付要求；台账 `报告\因子\_对拍\<mode>\最新结果.json`）；
   详见 `.agents\docs\因子系统.md` 与技能 `alpha-cli`）/

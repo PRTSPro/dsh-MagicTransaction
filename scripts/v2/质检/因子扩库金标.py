@@ -96,11 +96,19 @@ print(json.dumps(results, ensure_ascii=False))
 '''
 
 
-def make_panel(n_dates: int = 240, n_codes: int = 6, seed: int = 20261008):
+def make_panel(n_dates: int = 240, n_codes: int = 6, seed: int = 20261008,
+               unit: str = "native"):
     """确定性合成面板。
 
     ⚠️ `n_dates` 必须**大于候选里最大窗口**（实测候选最大 200）—— 否则该因子在面板上全 NaN，
     金标就成了"空对拍"（NaN==NaN 恒过，等于没验证）。240 ⇒ window-200 仍有 40 行真值。
+
+    `unit`（2026-10-08 review CRITICAL-02 新增）：
+      · `native`（缺省）—— 本仓单位约定：`amount = vol × vwap` ⇒ `amount/vol == vwap`（R1 实测）；
+      · `reference` —— **参考仓单位约定**：`amount = vwap × (vol×100 + 1)` ⇒ 参考仓内联式
+        `amount/(vol×100+1) == vwap`。给「参考实现把 VWAP 写成 tushare 单位式」的那一族因子用：
+        本仓已把它们的公式改写成 `vwap` 列，只有让夹具满足这个恒等式，两侧才在**同一口径**上对拍
+        （否则金标会 encode 那个 100× 的单位差 —— 实测真面板上该式恒为真 VWAP 的 1/100）。
     """
     import datetime
 
@@ -119,7 +127,10 @@ def make_panel(n_dates: int = 240, n_codes: int = 6, seed: int = 20261008):
     # ⇒ 依赖该差值的 rank 被浮点噪声主导、两侧 1 ulp 解析差就会让秩整体翻转（实测 17 条金标因此不过）。
     # 用典型定义 `(high+low+close)/3`，并保持与本仓口径一致 `vwap = amount/vol`。
     vwap = (high + low + close) / 3.0
-    amount = vol * vwap
+    if unit == "reference":
+        amount = vwap * (vol * 100.0 + 1.0)
+    else:
+        amount = vol * vwap
     return dates, codes, {
         "close": close, "open": open_, "high": high, "low": low,
         "volume": vol, "amount": amount, "vwap": vwap,
@@ -133,6 +144,9 @@ def main() -> int:
     ap.add_argument("--from-candidates", default="")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--panel-group", default="expand1")
+    ap.add_argument("--unit-convention", default="native", choices=["native", "reference"],
+                    help="native=本仓（amount=vol*vwap）；reference=参考仓（amount=vwap*(vol*100+1)，"
+                         "供参考实现在内联式里用了 tushare 单位的因子族；见 make_panel docstring）")
     ap.add_argument("--force", action="store_true", help="强制重生成基线锚点条目（默认跳过）")
     a = ap.parse_args()
 
@@ -174,7 +188,7 @@ def main() -> int:
         print("提示：待生成的全部是基线锚点，无需重生成")
         return 0
 
-    dates, codes, cols = make_panel()
+    dates, codes, cols = make_panel(unit=a.unit_convention)
     GOLDENS.mkdir(parents=True, exist_ok=True)
     panel_path = GOLDENS / f"panel_{a.panel_group}.csv"
     lines = ["date,code," + ",".join(PANEL_COLS)]

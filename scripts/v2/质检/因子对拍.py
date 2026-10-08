@@ -170,6 +170,22 @@ def check_panel(window: dict) -> tuple[bool, dict]:
     if "in_universe" in s2.columns:
         uni_diff = int(((r2["in_universe"].astype(float) == 1.0)
                         != s2["in_universe"].astype(bool)).sum())
+    # 🔴 2026-10-08 新模块审查 CRITICAL-01：`vwap` 是**派生列**（后复权 = amount/vol × adj_factor），
+    # 策略层没有同名列 ⇒ 不能像其它列那样直接配对；改为**跨域派生重算**：用策略层的
+    # amount/vol/adj_factor 按同一公式算 vwap，与 Rust 面板逐格比（含 NaN 模式）。
+    # 加这条的理由（实测教训）：唯一没被跨域对拍检查的就是这列，而口径恰好在这列上分叉过
+    # （Rust 侧曾是原始价 ⇒ 7 条 alpha101 因子被 adj_factor 支配、秩相关 0.83~0.88）。
+    if "vwap" in r2.columns and {"amount", "vol", "adj_factor"}.issubset(s2.columns):
+        rust_vwap = r2["vwap"].astype(float)
+        amt = s2["amount"].astype(float)
+        vol_ = s2["vol"].astype(float)
+        derived = (amt / vol_.where(vol_ > 0)) * s2["adj_factor"].astype(float)
+        nan_diff = int((rust_vwap.isna() != derived.isna()).sum())
+        rel = ((rust_vwap - derived).abs() / derived.abs().where(derived.abs() > 1e-12)).dropna()
+        vwap_rel = float(rel.max()) if len(rel) else 0.0
+        detail["vwap(派生重算)"] = vwap_rel
+        if nan_diff or vwap_rel > 1e-9:
+            worst = float("inf")
     ok = only_r == 0 and only_s == 0 and worst <= 1e-9 and uni_diff == 0
     return ok, {"rows": len(rk), "only_rust": only_r, "only_sources": only_s,
                 "max_rel": worst, "in_universe_diff": uni_diff, "per_col": detail}

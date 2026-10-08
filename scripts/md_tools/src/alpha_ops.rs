@@ -17,7 +17,13 @@
 /// `fingerprint = sha256(id ‖ formula_text ‖ OPSET_VERSION)`。
 /// 递增后历史 IC 报告自动失效，不会出现"报告说 alive、今天复现不出来"却查不出原因。
 /// `0.2.0-s2` → `0.3.0-s3`：S3 落地全部 19 个基础算子 + 7 个逐元素助手的数值实现。
-pub const OPSET_VERSION: &str = "0.3.1-s4";
+/// `0.3.1-s4` → `0.3.2-s5`（2026-10-08 新模块审查 CRITICAL-01）：面板 **`vwap` 改口径** ——
+/// 由「原始价 amount/vol」改为「**与 close 同视图**（后复权）= amount/vol × adj_factor」，
+/// 原始价口径改名 **`raw_vwap`**。13 条引用 `vwap` 的因子（alpha101 11 + gtja191 2）的值因此
+/// **整体改变**（实测 `alpha101_042` 的秩相关语义从 adj_factor 代理变回「收盘对均价」），
+/// 而它们的 `formula_text` 一字未改 ⇒ **只能靠递增 OPSET 让历史报告失效**，
+/// 否则会出现"报告说 alive、今天复现不出"却查不出原因（本常量存在的理由）。
+pub const OPSET_VERSION: &str = "0.3.2-s5";
 
 /// 参数位的类型约束。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -333,8 +339,13 @@ pub fn find_op(name: &str) -> Option<&'static OpSpec> {
 
 /// 面板列白名单（装配层能提供的列）。
 ///
-/// `vwap` 是**装配时派生**的列（A 股：`amount×1000/(vol×100+1)`，单位口径见设计文档 R1，
-/// 开工前实测锚点）；`raw_*` 只用于可交易性判定，因子可引用但不建议。
+/// **视图约定（2026-10-08 新模块审查 CRITICAL-01 定稿）**：不带前缀的价类列
+/// （`open/high/low/close/vwap`）一律是**后复权**（信号/指标视图）；`raw_*`（含 `raw_vwap`）
+/// 是**原始价**（撮合/涨跌停/绝对量视图），`raw_x = x / adj_factor`。
+///
+/// 🔴 `vwap = amount / vol × adj_factor`（A 股：本仓 vol=股、amount=元，R1 全市场实测）。
+/// 参考仓的 `amount×1000/(vol×100+1)` 在本仓差 **10 倍**、`amount/(vol×100+1)` 差 **100 倍** ⇒ **勿抄**。
+/// 同一表达式内**禁止**把 `vwap` 与 `raw_*` 混用（静态门会拒）。
 /// **`returns` 不在本表**：它是内置派生标识（成本 1 根 bar，隐含依赖 `close`）。
 pub const PANEL_COLS: &[&str] = &[
     "open",
@@ -348,6 +359,7 @@ pub const PANEL_COLS: &[&str] = &[
     "raw_high",
     "raw_low",
     "raw_close",
+    "raw_vwap",
     "adj_factor",
     "in_universe",
 ];

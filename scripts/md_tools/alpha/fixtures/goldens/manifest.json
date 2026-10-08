@@ -455,46 +455,10 @@
    "vwap_source": "synthetic"
   },
   {
-   "alpha_id": "gtja191_007",
-   "group": "gtja191",
-   "panel": "panel_expand1.csv",
-   "golden": "gtja191_007.csv",
-   "n_dates": 240,
-   "n_codes": 6,
-   "vwap_source": "synthetic"
-  },
-  {
-   "alpha_id": "gtja191_008",
-   "group": "gtja191",
-   "panel": "panel_expand1.csv",
-   "golden": "gtja191_008.csv",
-   "n_dates": 240,
-   "n_codes": 6,
-   "vwap_source": "synthetic"
-  },
-  {
    "alpha_id": "gtja191_011",
    "group": "gtja191",
    "panel": "panel_expand1.csv",
    "golden": "gtja191_011.csv",
-   "n_dates": 240,
-   "n_codes": 6,
-   "vwap_source": "synthetic"
-  },
-  {
-   "alpha_id": "gtja191_012",
-   "group": "gtja191",
-   "panel": "panel_expand1.csv",
-   "golden": "gtja191_012.csv",
-   "n_dates": 240,
-   "n_codes": 6,
-   "vwap_source": "synthetic"
-  },
-  {
-   "alpha_id": "gtja191_013",
-   "group": "gtja191",
-   "panel": "panel_expand1.csv",
-   "golden": "gtja191_013.csv",
    "n_dates": 240,
    "n_codes": 6,
    "vwap_source": "synthetic"
@@ -518,15 +482,6 @@
    "vwap_source": "synthetic"
   },
   {
-   "alpha_id": "gtja191_016",
-   "group": "gtja191",
-   "panel": "panel_expand1.csv",
-   "golden": "gtja191_016.csv",
-   "n_dates": 240,
-   "n_codes": 6,
-   "vwap_source": "synthetic"
-  },
-  {
    "alpha_id": "gtja191_018",
    "group": "gtja191",
    "panel": "panel_expand1.csv",
@@ -540,15 +495,6 @@
    "group": "gtja191",
    "panel": "panel_expand1.csv",
    "golden": "gtja191_020.csv",
-   "n_dates": 240,
-   "n_codes": 6,
-   "vwap_source": "synthetic"
-  },
-  {
-   "alpha_id": "gtja191_026",
-   "group": "gtja191",
-   "panel": "panel_expand1.csv",
-   "golden": "gtja191_026.csv",
    "n_dates": 240,
    "n_codes": 6,
    "vwap_source": "synthetic"
@@ -610,15 +556,6 @@
    "vwap_source": "synthetic"
   },
   {
-   "alpha_id": "gtja191_036",
-   "group": "gtja191",
-   "panel": "panel_expand1.csv",
-   "golden": "gtja191_036.csv",
-   "n_dates": 240,
-   "n_codes": 6,
-   "vwap_source": "synthetic"
-  },
-  {
    "alpha_id": "gtja191_037",
    "group": "gtja191",
    "panel": "panel_expand1.csv",
@@ -628,46 +565,10 @@
    "vwap_source": "synthetic"
   },
   {
-   "alpha_id": "gtja191_039",
-   "group": "gtja191",
-   "panel": "panel_expand1.csv",
-   "golden": "gtja191_039.csv",
-   "n_dates": 240,
-   "n_codes": 6,
-   "vwap_source": "synthetic"
-  },
-  {
-   "alpha_id": "gtja191_041",
-   "group": "gtja191",
-   "panel": "panel_expand1.csv",
-   "golden": "gtja191_041.csv",
-   "n_dates": 240,
-   "n_codes": 6,
-   "vwap_source": "synthetic"
-  },
-  {
    "alpha_id": "gtja191_042",
    "group": "gtja191",
    "panel": "panel_expand1.csv",
    "golden": "gtja191_042.csv",
-   "n_dates": 240,
-   "n_codes": 6,
-   "vwap_source": "synthetic"
-  },
-  {
-   "alpha_id": "gtja191_044",
-   "group": "gtja191",
-   "panel": "panel_expand1.csv",
-   "golden": "gtja191_044.csv",
-   "n_dates": 240,
-   "n_codes": 6,
-   "vwap_source": "synthetic"
-  },
-  {
-   "alpha_id": "gtja191_045",
-   "group": "gtja191",
-   "panel": "panel_expand1.csv",
-   "golden": "gtja191_045.csv",
    "n_dates": 240,
    "n_codes": 6,
    "vwap_source": "synthetic"
@@ -745,26 +646,6 @@
    "vwap_source": "synthetic"
   },
   {
-   "alpha_id": "gtja191_073",
-   "group": "gtja191",
-   "panel": "panel_expand1.csv",
-   "golden": "gtja191_073.csv",
-   "n_dates": 240,
-   "n_codes": 6,
-   "vwap_source": "synthetic"
-  },
-  {
-   "alpha_id": "gtja191_074",
-   "group": "gtja191",
-   "panel": "panel_expand1.csv",
-   "golden": "gtja191_074.csv",
-   "n_dates": 240,
-   "n_codes": 6,
-   "vwap_source": "synthetic",
-   "tolerance_abs": 1.0,
-   "exception": "rank(ts_cov/ts_corr(rank…)) 族：协方差在离散秩网格上常**精确为 0**，pandas rolling.cov 与本仓 Σdxdy/(n-1) 在 1e-12 内完全一致（实测 0 格超差）但比特级残差不同 ⇒ rank 把 1e-16 放大成秩序翻转，因子值差达 0.667（秩单位）。属登记例外：转录与规则均一致，跨实现比特级不可达。NaN 模式仍逐格强制一致（窗口/列错会立刻红）。"
-  },
-  {
    "alpha_id": "gtja191_076",
    "group": "gtja191",
    "panel": "panel_expand1.csv",
@@ -812,28 +693,10 @@
    "vwap_source": "synthetic"
   },
   {
-   "alpha_id": "gtja191_087",
-   "group": "gtja191",
-   "panel": "panel_expand1.csv",
-   "golden": "gtja191_087.csv",
-   "n_dates": 240,
-   "n_codes": 6,
-   "vwap_source": "synthetic"
-  },
-  {
    "alpha_id": "gtja191_088",
    "group": "gtja191",
    "panel": "panel_expand1.csv",
    "golden": "gtja191_088.csv",
-   "n_dates": 240,
-   "n_codes": 6,
-   "vwap_source": "synthetic"
-  },
-  {
-   "alpha_id": "gtja191_090",
-   "group": "gtja191",
-   "panel": "panel_expand1.csv",
-   "golden": "gtja191_090.csv",
    "n_dates": 240,
    "n_codes": 6,
    "vwap_source": "synthetic"
@@ -2031,6 +1894,143 @@
    "n_dates": 300,
    "n_codes": 8,
    "vwap_source": "absent（本组因子不需要 vwap）"
+  },
+  {
+   "alpha_id": "gtja191_007",
+   "group": "gtja191",
+   "panel": "panel_refunit.csv",
+   "golden": "gtja191_007.csv",
+   "n_dates": 240,
+   "n_codes": 6,
+   "vwap_source": "synthetic"
+  },
+  {
+   "alpha_id": "gtja191_008",
+   "group": "gtja191",
+   "panel": "panel_refunit.csv",
+   "golden": "gtja191_008.csv",
+   "n_dates": 240,
+   "n_codes": 6,
+   "vwap_source": "synthetic"
+  },
+  {
+   "alpha_id": "gtja191_012",
+   "group": "gtja191",
+   "panel": "panel_refunit.csv",
+   "golden": "gtja191_012.csv",
+   "n_dates": 240,
+   "n_codes": 6,
+   "vwap_source": "synthetic"
+  },
+  {
+   "alpha_id": "gtja191_013",
+   "group": "gtja191",
+   "panel": "panel_refunit.csv",
+   "golden": "gtja191_013.csv",
+   "n_dates": 240,
+   "n_codes": 6,
+   "vwap_source": "synthetic"
+  },
+  {
+   "alpha_id": "gtja191_016",
+   "group": "gtja191",
+   "panel": "panel_refunit.csv",
+   "golden": "gtja191_016.csv",
+   "n_dates": 240,
+   "n_codes": 6,
+   "vwap_source": "synthetic"
+  },
+  {
+   "alpha_id": "gtja191_026",
+   "group": "gtja191",
+   "panel": "panel_refunit.csv",
+   "golden": "gtja191_026.csv",
+   "n_dates": 240,
+   "n_codes": 6,
+   "vwap_source": "synthetic"
+  },
+  {
+   "alpha_id": "gtja191_036",
+   "group": "gtja191",
+   "panel": "panel_refunit.csv",
+   "golden": "gtja191_036.csv",
+   "n_dates": 240,
+   "n_codes": 6,
+   "vwap_source": "synthetic"
+  },
+  {
+   "alpha_id": "gtja191_039",
+   "group": "gtja191",
+   "panel": "panel_refunit.csv",
+   "golden": "gtja191_039.csv",
+   "n_dates": 240,
+   "n_codes": 6,
+   "vwap_source": "synthetic"
+  },
+  {
+   "alpha_id": "gtja191_041",
+   "group": "gtja191",
+   "panel": "panel_refunit.csv",
+   "golden": "gtja191_041.csv",
+   "n_dates": 240,
+   "n_codes": 6,
+   "vwap_source": "synthetic"
+  },
+  {
+   "alpha_id": "gtja191_044",
+   "group": "gtja191",
+   "panel": "panel_refunit.csv",
+   "golden": "gtja191_044.csv",
+   "n_dates": 240,
+   "n_codes": 6,
+   "vwap_source": "synthetic"
+  },
+  {
+   "alpha_id": "gtja191_045",
+   "group": "gtja191",
+   "panel": "panel_refunit.csv",
+   "golden": "gtja191_045.csv",
+   "n_dates": 240,
+   "n_codes": 6,
+   "vwap_source": "synthetic"
+  },
+  {
+   "alpha_id": "gtja191_073",
+   "group": "gtja191",
+   "panel": "panel_refunit.csv",
+   "golden": "gtja191_073.csv",
+   "n_dates": 240,
+   "n_codes": 6,
+   "vwap_source": "synthetic"
+  },
+  {
+   "alpha_id": "gtja191_074",
+   "group": "gtja191",
+   "panel": "panel_refunit.csv",
+   "golden": "gtja191_074.csv",
+   "n_dates": 240,
+   "n_codes": 6,
+   "vwap_source": "synthetic",
+   "tolerance_abs": 1.0,
+   "exception": "rank(ts_cov/ts_corr(rank…)) 族：协方差在离散秩网格上常**精确为 0**，pandas rolling.cov 与本仓 Σdxdy/(n-1) 在 1e-12 内完全一致（实测 0 格超差）但比特级残差不同 ⇒ rank 把 1e-16 放大成秩序翻转，因子值差达 0.667（秩单位）。属登记例外：转录与规则均一致，跨实现比特级不可达。NaN 模式仍逐格强制一致（窗口/列错会立刻红）。"
+  },
+  {
+   "alpha_id": "gtja191_087",
+   "group": "gtja191",
+   "panel": "panel_refunit.csv",
+   "golden": "gtja191_087.csv",
+   "n_dates": 240,
+   "n_codes": 6,
+   "vwap_source": "synthetic"
+  },
+  {
+   "alpha_id": "gtja191_090",
+   "group": "gtja191",
+   "panel": "panel_refunit.csv",
+   "golden": "gtja191_090.csv",
+   "n_dates": 240,
+   "n_codes": 6,
+   "vwap_source": "synthetic"
   }
  ],
  "baseline_ids": [

@@ -503,9 +503,12 @@ pub fn assemble(conn: &Connection, req: &PanelRequest) -> Result<Panels, String>
 
     // ── 3. 行情：一次性流式读入（只取采样后的标的）
     let need = |name: &str| req.needed.iter().any(|n| n == name) || name == "close";
-    let need_amount = need("amount") || need("vwap");
-    let need_vol = need("volume") || need("vwap");
+    let need_amount = need("amount") || need("vwap") || need("raw_vwap");
+    let need_vol = need("volume") || need("vwap") || need("raw_vwap");
     let need_fac = need("adj_factor")
+        // 🔴 2026-10-08 CRITICAL-01：`vwap` 现在是后复权派生列 ⇒ 也依赖 adj_factor
+        // （漏了这条会让 vwap 全 NaN 或恒为原始价，正是本次修的那个静默错算）。
+        || need("vwap")
         || need("raw_open")
         || need("raw_high")
         || need("raw_low")
@@ -598,18 +601,38 @@ pub fn assemble(conn: &Connection, req: &PanelRequest) -> Result<Panels, String>
     if need_fac {
         put("adj_factor", g_fac.clone(), &mut grids);
     }
-    if need("vwap") {
-        // R1 定论：本仓 vol 单位=股、amount 单位=元 ⇒ vwap = amount/vol（不是参考仓的 tushare 公式）
+    if need("vwap") || need("raw_vwap") {
+        // R1 定论：本仓 vol 单位=股、amount 单位=元 ⇒ **原始价** vwap = amount/vol
+        // （不是参考仓的 tushare 公式 amount×1000/(vol×100+1)，那在本仓差 10 倍）。
+        //
+        // 🔴 2026-10-08 新模块审查 CRITICAL-01：面板的 `vwap` **必须与 `close` 同视图**，
+        // 否则 `vwap - close` 这类同层混用会被 adj_factor 支配 —— 实测 `alpha101_042` 的值
+        // 与 (1-f)/(1+f) 的逐日秩相关 0.83~0.88（300 只/117 日口径 0.577），
+        // 而与「同视图反事实」只有 0.02~0.07 ⇒ 因子在测复权因子，不是在测「收盘对均价」。
+        // 现口径：`vwap` = amount/vol × adj_factor（后复权，与 open/high/low/close 一致）；
+        // 原始价口径显式命名 `raw_vwap`（与 raw_* 命名约定一致）。
         let mut vw = Grid::new(n_dates, n_codes);
+        let mut raw_vw = Grid::new(n_dates, n_codes);
         for i in 0..vw.data.len() {
-            let (a, v) = (g_amt.data[i], g_vol.data[i]);
-            vw.data[i] = if a.is_nan() || v.is_nan() || v <= 0.0 {
+            let (a, v, f) = (g_amt.data[i], g_vol.data[i], g_fac.data[i]);
+            let base = if a.is_nan() || v.is_nan() || v <= 0.0 {
                 f64::NAN
             } else {
                 a / v
             };
+            raw_vw.data[i] = base;
+            vw.data[i] = if base.is_nan() || f.is_nan() || f <= 0.0 {
+                f64::NAN
+            } else {
+                base * f
+            };
         }
-        put("vwap", vw, &mut grids);
+        if need("vwap") {
+            put("vwap", vw, &mut grids);
+        }
+        if need("raw_vwap") {
+            put("raw_vwap", raw_vw, &mut grids);
+        }
     }
     if need("raw_close") || need("raw_high") || need("raw_low") || need("raw_open") {
         let raw = |src: &Grid| -> Grid {

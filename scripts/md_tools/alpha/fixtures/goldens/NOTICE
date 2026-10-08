@@ -22,8 +22,20 @@
    这里落成 `date,code,value` 与 `date,code,<列…>` 的 long CSV，便于 Rust 侧零依赖解析。
    **数值未做任何加工**（`%.17g` 原样写出）。
 2. **补派生列 vwap**：仅当该组面板没有原生 vwap 而组内因子需要它时，
-   按本仓生产装配口径推导 `vwap = amount*1000/(volume*100 + 1)`（A 股，与参考仓 `base.vwap`
-   的 equity_cn 分支同式）。清单见 `manifest.json` 的 `vwap_source` 字段。
+   按本仓生产装配口径推导 `vwap = amount / vol`（A 股：本仓 vol=股、amount=元，R1 全市场实测）。
+   🔴 **不是**参考仓的 tushare 单位式 `amount*1000/(volume*100 + 1)` —— 那个公式在本仓差 **10 倍**
+   （此前本文件把参考仓公式写成"本仓生产装配口径"，2026-10-08 新模块审查 XD-01 已纠正）。
+   清单见 `manifest.json` 的 `vwap_source` 字段。
+   🔴 **2026-10-08 审查（CRITICAL-01 / CRITICAL-02）之后的口径**：
+     · **真面板** `vwap = amount/vol × adj_factor`（**与 close 同视图**，后复权）；
+       原始价口径另给 `raw_vwap` 列 —— 此前 `vwap` 是原始价，与后复权 close 同层混用会让
+       7 条 alpha101 因子被 adj_factor 支配（实测秩相关 0.83~0.88）；
+     · **合成夹具面板**（`panel_expand1.csv`）保持单视图：它没有 adj_factor，vwap 即同视图值；
+     · **`gtja191` 内联 tushare 单位式的 15 条**（007/008/012/013/016/026/036/039/041/044/045/
+       073/074/087/090）公式已改为直接用 `vwap` 列，其金标在 **`panel_refunit.csv`** 上重生成
+       （该夹具满足 `amount = vwap*(vol*100+1)`，使参考实现的内联式与本仓 `vwap` 列**同口径**；
+       此前真面板上该式恒为真 VWAP 的 1/100，gtja191_013 实测与 `sqrt(high*low)` 秩相关 0.9999）；
+     · 其余条目仍在 `panel_expand1.csv`（逐条记录见 `manifest.json` 的 `panel` 字段）。
    ⚠️ gtja191_p1 的 amount 是 `volume*close*100`（上游刻意如此），故其 vwap 与 close 差一个尺度；
    该组用到 vwap 的两个因子都先过 `rank`，规模不变 ⇒ 数值等价。
 3. **5 个组的面板尺寸/列名各不相同** —— 这是上游的既有事实，不是本仓的选择；

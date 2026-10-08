@@ -837,6 +837,24 @@ pub fn gate(def: &RawDef) -> CheckOutcome {
     // ⑤ columns_required 必须与公式**精确**一致（双向）
     let mut used: HashSet<String> = HashSet::new();
     collect_cols(&ast, &defs, &mut used);
+    // ⑤b **视图守卫**（2026-10-08 新模块审查 CRITICAL-01）：`vwap` 自本次起与 `close` 同视图
+    // （后复权 = amount/vol×adj_factor），与任何 `raw_*` 混用必是笔误 —— 本轮修的真缺陷正是
+    // `vwap - close` 这类的同层混用（实测被 adj_factor 支配：秩相关 0.83~0.88）。
+    // 要跨视图换算请**显式**乘除 `adj_factor`（静态门放行），不要靠混用两种视图"碰对"。
+    {
+        let raw_like = ["raw_open", "raw_high", "raw_low", "raw_close", "raw_vwap"];
+        let raw_hit: Vec<&str> = raw_like
+            .iter()
+            .copied()
+            .filter(|r| used.contains(*r))
+            .collect();
+        if used.contains("vwap") && !raw_hit.is_empty() {
+            errors.push(format!(
+                "同一公式里混用了后复权列 'vwap' 与原始价列 {raw_hit:?} —— 两者视图不同；\
+                 原始价请用 'raw_vwap'，需跨视图换算请显式乘除 'adj_factor'（勿混用两种视图）"
+            ));
+        }
+    }
     let mut used_vec: Vec<String> = used.iter().cloned().collect();
     used_vec.sort();
     let declared: HashSet<String> = def.columns_required.iter().cloned().collect();
@@ -1330,15 +1348,23 @@ fn cmd_compute(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// 因子定义需要的面板列（含间接依赖：vwap←amount+volume、raw_*←adj_factor）。
+/// 因子定义需要的面板列（含间接依赖：vwap←amount+volume+adj_factor、
+/// raw_vwap←amount+volume、raw_*←adj_factor）。
 fn needed_cols(def: &RawDef) -> Vec<String> {
     let mut v: Vec<String> = vec!["close".to_string()];
     for c in &def.columns_required {
         match c.as_str() {
             "vwap" => {
+                // 🔴 2026-10-08 CRITICAL-01：vwap 已是**后复权**派生列 ⇒ 依赖 adj_factor
                 v.push("amount".into());
                 v.push("volume".into());
+                v.push("adj_factor".into());
                 v.push("vwap".into());
+            }
+            "raw_vwap" => {
+                v.push("amount".into());
+                v.push("volume".into());
+                v.push("raw_vwap".into());
             }
             "raw_close" | "raw_open" | "raw_high" | "raw_low" => {
                 v.push("adj_factor".into());
@@ -4019,5 +4045,55 @@ mod tests {
         assert_eq!(fmt_num(2.0), "2");
         assert_eq!(fmt_num(0.5), "0.5");
         assert_eq!(fmt_num(-1.0), "-1");
+    }
+
+    // ── 2026-10-08 新模块审查 CRITICAL-01：面板视图守卫 ─────────────────────
+    #[test]
+    fn vwap_pulls_adj_factor_because_it_is_the_adjusted_view() {
+        // `vwap` 自本轮起是与 close 同视图的派生列（amount/vol × adj_factor）
+        // ⇒ 依赖闭包里必须有 adj_factor。修复前它是原始价、不依赖 adj_factor，
+        // 漏掉这条会让 vwap 静默退回原始价 —— 正是本次修的那个静默错算。
+        let d = def_from_json(
+            r#"{"id":"tst_vwap1","zoo":"t","formula_text":"vwap - close","columns_required":["vwap","close"],
+                "universe":["ashare"],"frequency":["day"],"decay_horizon":1,"min_warmup_bars":0}"#,
+        );
+        let need = needed_cols(&d);
+        for c in ["vwap", "amount", "volume", "adj_factor"] {
+            assert!(
+                need.contains(&c.to_string()),
+                "vwap 的依赖闭包缺 {c}: {need:?}"
+            );
+        }
+        // 原始价口径走 raw_vwap：不需要 adj_factor（它本来就是原始价）
+        let dr = def_from_json(
+            r#"{"id":"tst_vwap2","zoo":"t","formula_text":"raw_vwap - raw_close","columns_required":["raw_vwap","raw_close"],
+                "universe":["ashare"],"frequency":["day"],"decay_horizon":1,"min_warmup_bars":0}"#,
+        );
+        let needr = needed_cols(&dr);
+        for c in ["raw_vwap", "amount", "volume"] {
+            assert!(needr.contains(&c.to_string()), "raw_vwap 缺 {c}: {needr:?}");
+        }
+    }
+
+    #[test]
+    fn view_mixing_vwap_with_raw_is_rejected() {
+        // 同一表达式混用两种视图 ⇒ 必须 FAIL（本轮真缺陷就是 `vwap - close` 这类同层混用）
+        let bad = def_from_json(
+            r#"{"id":"tst_mix1","zoo":"t","formula_text":"vwap - raw_close","columns_required":["vwap","raw_close"],
+                "universe":["ashare"],"frequency":["day"],"decay_horizon":1,"min_warmup_bars":0}"#,
+        );
+        let ob = gate(&bad);
+        assert!(
+            ob.errors.iter().any(|e| e.contains("视图")),
+            "混用视图必须报错，实得 {:?}",
+            ob.errors
+        );
+        // 同视图（vwap 与 close 都是后复权）必须放行
+        let good = def_from_json(
+            r#"{"id":"tst_mix2","zoo":"t","formula_text":"safe_div(rank(vwap - close), rank(vwap + close))","columns_required":["vwap","close"],
+                "universe":["ashare"],"frequency":["day"],"decay_horizon":5,"min_warmup_bars":0}"#,
+        );
+        let og = gate(&good);
+        assert!(og.errors.is_empty(), "同视图不该报错：{:?}", og.errors);
     }
 }
