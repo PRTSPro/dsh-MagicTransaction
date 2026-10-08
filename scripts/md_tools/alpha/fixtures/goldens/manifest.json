@@ -2048,5 +2048,11 @@
   "qlib158_ma5",
   "qlib158_std20",
   "qlib158_vsumd20"
- ]
+ ],
+ "ref_env": {
+  "python": "3.12.13",
+  "pandas": "2.3.3",
+  "numpy": "2.5.3",
+  "bottleneck": "1.6.0"
+ }
 }

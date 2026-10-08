@@ -182,6 +182,22 @@ fn all_manifest_goldens_match_reference_implementation() {
         reg.load_errors
     );
 
+    // 🔴 2026-10-08 新模块审查 ALPHA-OPS-02：金标必须带**生成环境指纹**。
+    // 金标真值固定在参考 venv（pandas 2.3.3 + bottleneck），而本仓 oracle/对拍跑本仓 venv
+    // ⇒ 同一算子的 NaN 判定可以不同（实测 122/1440 格翻转、max diff 0.667）。
+    // 没有 `ref_env` 就分不清"这批金标是用哪套 pandas 语义生成的"，换机/升级后无从追责。
+    {
+        let env = manifest["ref_env"]
+            .as_object()
+            .unwrap_or_else(|| panic!("manifest 缺 ref_env（ALPHA-OPS-02）：生成环境未登记"));
+        for k in ["python", "pandas", "numpy"] {
+            assert!(
+                env.get(k).and_then(|v| v.as_str()).is_some(),
+                "ref_env 缺 {k}：{env:?}"
+            );
+        }
+    }
+
     // 🔴 2026-10-08 新模块审查 L8-03 / ALPHA-OPS-04 / L5-A2（三路独立命中）：
     // **地板断言（>=23）换成集合恒等式**。原断言只要求"不低于 S7 基线 23 条"，而 zoo 已 223 条
     // ⇒ manifest 可以被删到 23 条而本测试与门禁 18/19 域**全绿**；当天真发生过一次

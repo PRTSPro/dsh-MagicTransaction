@@ -31,6 +31,35 @@ WORK = ROOT / "工作区" / "因子系统_20261008" / "_过程"
 
 PANEL_COLS = ["close", "open", "high", "low", "volume", "amount", "vwap"]
 
+# 🔴 2026-10-08 审查 ALPHA-OPS-02：金标真值固定在**参考 venv**（pandas 2.3.3 + bottleneck），
+# 而本仓 oracle/对拍跑本仓 venv（pandas 3.x）—— 同一算子的 NaN 判定可以不同
+# （实测 122/1440 格翻转、max diff 0.667）。manifest 此前**不记生成环境** ⇒
+# 事后换机/升级无法判断"金标是用哪套 pandas 生成的"，两层验收各自建立在不同语义上却看不出来。
+# 现把参考环境指纹写进 manifest（`ref_env`），并在金标测试里断言它存在。
+REF_ENV_PROBE = (
+    "import json,sys\n"
+    "d={'python':sys.version.split()[0]}\n"
+    "import pandas,numpy\n"
+    "d['pandas']=pandas.__version__; d['numpy']=numpy.__version__\n"
+    "try:\n"
+    "    import bottleneck; d['bottleneck']=bottleneck.__version__\n"
+    "except Exception:\n"
+    "    d['bottleneck']=None\n"
+    "print(json.dumps(d))\n"
+)
+
+
+def ref_env() -> dict:
+    """参考解释器的版本指纹（拿不到就返回 {} —— 不阻断，但 manifest 里会显式为空）。"""
+    try:
+        p = subprocess.run([str(REF_PY), "-c", REF_ENV_PROBE], capture_output=True,
+                           text=True, encoding="utf-8", errors="replace")
+        if p.returncode == 0 and (p.stdout or "").strip():
+            return json.loads(p.stdout.strip().splitlines()[-1])
+    except Exception:  # noqa: BLE001
+        pass
+    return {}
+
 # 参考 venv 里跑的驱动（写成文件后再用参考解释器执行）
 DRIVER = '''
 import json, sys
@@ -257,7 +286,12 @@ def main() -> int:
     keep = [e for e in keep if e["alpha_id"] in known]
     dropped = before - len(keep)
     man["entries"] = keep
+    # ALPHA-OPS-02：金标生成环境指纹（参考 venv 的 python/pandas/numpy/bottleneck 版本）
+    env = ref_env()
+    if env:
+        man["ref_env"] = env
     man_p.write_text(json.dumps(man, ensure_ascii=False, indent=1), encoding="utf-8")
+    print(f"  参考环境指纹 ref_env = {env or '（取不到，manifest 未更新该键）'}")
     print(
         f"面板 {panel_path.name}（{len(dates)}×{len(codes)}）｜金标新增 {len(added)}｜"
         f"跳过 {len(skipped)}（其中保留旧金标 {len(kept_old)}）｜清理无定义条目 {dropped}｜"
