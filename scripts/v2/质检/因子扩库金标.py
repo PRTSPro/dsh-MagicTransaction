@@ -1,0 +1,199 @@
+# -*- coding: utf-8 -*-
+"""因子扩库：**参考金标生成器**（跨实现 + 跨进程）。
+
+流程：
+  ① 生成**确定性合成面板**（本仓与参考实现看同一份数据）→ `alpha/fixtures/goldens/panel_<group>.csv`（long, date-major）
+  ② 用**参考仓自己的 venv**（D:\\Vibe trading\\Vibe-Trading\\.venv）跑参考 zoo 的 `compute()` → `<id>.csv`（long: date,code,value）
+  ③ 维护 `manifest.json`（追加条目；**只追加不覆盖**，重复 id 先删旧条目再写）
+  ④ 产出跳过清单（参考实现算不出/缺列/异常）——记原因，不当"通过"
+
+为什么必须跨进程：参考包 import 会拉起它的 config 层，与本仓 venv 不同；用它的解释器跑既避免污染，
+又天然构成"两份实现 + 两套环境"的独立对拍。
+
+用法：
+    python scripts\\v2\\质检\\因子扩库金标.py --zoo qlib158 --ids qlib158_cord10,qlib158_cord20
+    python scripts\\v2\\质检\\因子扩库金标.py --zoo qlib158 --from-candidates 工作区\\...\\扩库候选_qlib158.jsonl --limit 20
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(r"E:\A-data")
+GOLDENS = ROOT / "scripts" / "md_tools" / "alpha" / "fixtures" / "goldens"
+REF_ROOT = Path(r"D:\Vibe trading\Vibe-Trading")
+REF_PY = REF_ROOT / ".venv" / "Scripts" / "python.exe"
+REF_ZOO = REF_ROOT / "agent" / "src" / "factors" / "zoo"
+WORK = ROOT / "工作区" / "因子系统_20261008" / "_过程"
+
+PANEL_COLS = ["close", "open", "high", "low", "volume", "amount", "vwap"]
+
+# 参考 venv 里跑的驱动（写成文件后再用参考解释器执行）
+DRIVER = '''
+import json, sys
+from pathlib import Path
+import numpy as np, pandas as pd
+
+root = Path(r"D:\\Vibe trading\\Vibe-Trading")
+sys.path.insert(0, str(root / "agent"))
+
+panel_csv, out_dir, ids_json, cols_json = sys.argv[1], Path(sys.argv[2]), sys.argv[3], sys.argv[4]
+ids = json.loads(ids_json)
+cols = json.loads(cols_json)
+
+df = pd.read_csv(panel_csv)
+codes = list(dict.fromkeys(df["code"]))
+dates = list(dict.fromkeys(df["date"]))
+panel = {}
+for c in cols:
+    wide = df.pivot(index="date", columns="code", values=c).reindex(index=dates, columns=codes)
+    panel[c] = wide
+
+# id -> module path
+id2mod = {}
+for py in (root / "agent" / "src" / "factors" / "zoo").rglob("*.py"):
+    txt = py.read_text(encoding="utf-8", errors="replace")
+    for line in txt.splitlines():
+        ls = line.strip()
+        if ls.startswith("'id':") or ls.startswith('"id":'):
+            v = ls.split(":", 1)[1].strip().strip(",").strip("'\\"")
+            if v:
+                id2mod[v] = py
+            break
+
+results = {}
+for aid in ids:
+    rec = {"ok": False}
+    try:
+        py = id2mod.get(aid)
+        if py is None:
+            raise RuntimeError("参考 zoo 里找不到该 id")
+        rel = py.relative_to(root / "agent")
+        mod_name = str(rel.with_suffix("")).replace("/", ".").replace("\\\\", ".")
+        mod = __import__(mod_name, fromlist=["compute"])
+        need = list((getattr(mod, "__alpha_meta__", {}) or {}).get("columns_required") or [])
+        missing = [c for c in need if c not in panel]
+        if missing:
+            raise RuntimeError(f"面板缺列 {missing}")
+        res = mod.compute({k: v for k, v in panel.items()})
+        res = res.reindex(index=dates, columns=codes)
+        arr = res.to_numpy(dtype=float)
+        lines = ["date,code,value"]
+        for i, d in enumerate(dates):
+            for j, c in enumerate(codes):
+                v = arr[i, j]
+                lines.append(f"{d},{c},{'' if not np.isfinite(v) else repr(float(v))}")
+        out = out_dir / f"{aid}.csv"
+        out.write_text("\\n".join(lines) + "\\n", encoding="utf-8")
+        rec = {"ok": True, "finite": int(np.isfinite(arr).sum()), "total": int(arr.size), "module": mod_name}
+    except Exception as e:
+        rec = {"ok": False, "error": f"{type(e).__name__}: {e}"[:300]}
+    results[aid] = rec
+print(json.dumps(results, ensure_ascii=False))
+'''
+
+
+def make_panel(n_dates: int = 60, n_codes: int = 6, seed: int = 20261008):
+    import numpy as np
+
+    rng = np.random.default_rng(seed)
+    codes = [f"E{j:02d}" for j in range(n_codes)]
+    dates = [f"2024-{1 + (i // 21):02d}-{1 + (i % 21):02d}" for i in range(n_dates)]
+    close = 50.0 + np.cumsum(rng.normal(0, 1.0, (n_dates, n_codes)), axis=0)
+    high = close + np.abs(rng.normal(0, 0.4, close.shape))
+    low = close - np.abs(rng.normal(0, 0.4, close.shape))
+    open_ = close + rng.normal(0, 0.2, close.shape)
+    vol = np.abs(rng.normal(1.0e6, 1.5e5, close.shape))
+    amount = vol * close
+    return dates, codes, {
+        "close": close, "open": open_, "high": high, "low": low,
+        "volume": vol, "amount": amount, "vwap": amount / vol,
+    }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="用参考 venv 产出扩库金标")
+    ap.add_argument("--zoo", required=True)
+    ap.add_argument("--ids", default="")
+    ap.add_argument("--from-candidates", default="")
+    ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--panel-group", default="expand1")
+    a = ap.parse_args()
+
+    ids: list[str] = []
+    if a.ids:
+        ids = [x for x in a.ids.split(",") if x]
+    elif a.from_candidates:
+        for line in Path(a.from_candidates).read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                ids.append(json.loads(line)["id"])
+    if a.limit:
+        ids = ids[: a.limit]
+    if not ids:
+        print("bad_args: 没有待生成 id")
+        return 2
+
+    dates, codes, cols = make_panel()
+    GOLDENS.mkdir(parents=True, exist_ok=True)
+    panel_path = GOLDENS / f"panel_{a.panel_group}.csv"
+    lines = ["date,code," + ",".join(PANEL_COLS)]
+    for i, d in enumerate(dates):
+        for j, c in enumerate(codes):
+            vals = [repr(float(cols[k][i, j])) for k in PANEL_COLS]
+            lines.append(f"{d},{c}," + ",".join(vals))
+    panel_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    driver = WORK / "_ref_golden_driver.py"
+    driver.write_text(DRIVER, encoding="utf-8")
+    proc = subprocess.run(
+        [str(REF_PY), str(driver), str(panel_path), str(GOLDENS), json.dumps(ids),
+         json.dumps(PANEL_COLS)],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=str(REF_ROOT),
+    )
+    if proc.returncode != 0:
+        print("FAIL: 参考侧执行失败")
+        print((proc.stdout or "")[-800:], (proc.stderr or "")[-800:])
+        return 1
+    results = json.loads(proc.stdout.strip().splitlines()[-1])
+
+    man_p = GOLDENS / "manifest.json"
+    man = json.loads(man_p.read_text(encoding="utf-8"))
+    keep = [e for e in man["entries"] if e["alpha_id"] not in results]
+    added, skipped = [], []
+    for aid, rec in results.items():
+        if not rec.get("ok"):
+            skipped.append((aid, rec.get("error", "?")))
+            continue
+        keep.append({
+            "alpha_id": aid, "group": a.zoo, "panel": panel_path.name,
+            "golden": f"{aid}.csv", "n_dates": len(dates), "n_codes": len(codes),
+            "vwap_source": "synthetic",
+        })
+        added.append(aid)
+    # **按 zoo 清理**：manifest 里的 id 必须都能在 zoo 里找到定义，否则 cargo test 会 panic
+    zoo_dir = ROOT / "scripts" / "md_tools" / "alpha" / "zoo"
+    known = set()
+    for f in zoo_dir.glob("*.jsonl"):
+        for line in f.read_text(encoding="utf-8").splitlines():
+            if line.startswith("{"):
+                known.add(json.loads(line)["id"])
+    before = len(keep)
+    keep = [e for e in keep if e["alpha_id"] in known]
+    dropped = before - len(keep)
+    man["entries"] = keep
+    man_p.write_text(json.dumps(man, ensure_ascii=False, indent=1), encoding="utf-8")
+    print(
+        f"面板 {panel_path.name}（{len(dates)}×{len(codes)}）｜金标新增 {len(added)}｜"
+        f"跳过 {len(skipped)}｜清理无定义条目 {dropped}｜manifest 现 {len(keep)} 条"
+    )
+    for aid, err in skipped[:6]:
+        print(f"  跳过 {aid}: {err}")
+    print("  新增:", " ".join(added[:12]) + (" …" if len(added) > 12 else ""))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -151,7 +151,7 @@ fn compare(alpha: &str, ours: &Grid, want: &Grid) -> Result<(), String> {
 }
 
 #[test]
-fn all_23_goldens_match_reference_implementation() {
+fn all_manifest_goldens_match_reference_implementation() {
     let dir = fixtures_dir();
     let manifest_raw = std::fs::read_to_string(dir.join("manifest.json"))
         .unwrap_or_else(|e| panic!("读不到 manifest.json: {e}"));
@@ -160,7 +160,12 @@ fn all_23_goldens_match_reference_implementation() {
     let entries = manifest["entries"]
         .as_array()
         .expect("manifest.entries 必须是数组");
-    assert_eq!(entries.len(), 23, "金标必须有 23 条（5 zoo 纵切）");
+    // 扩库后条目随 zoo 增长；这里只要求**不低于**基线，且每条都能在 zoo 里找到定义（下面循环会 panic）
+    assert!(
+        entries.len() >= 23,
+        "金标至少 23 条（S7 基线），现有 {}",
+        entries.len()
+    );
 
     let reg = load_registry(&zoo_dir()).expect("加载 zoo 定义失败");
     assert!(

@@ -166,8 +166,10 @@ class Translator:
                     return f"where({self.expr(node.args[0], False)}, {base}, {self.expr(node.args[1], False)})"
                 if m == "rolling":
                     # 只处理 `rolling(n).sum()/.mean()/.std()/.max()/.min()`：把本体与窗口带出去
+                    if not node.args:
+                        raise Skip("`rolling()` 无窗口参数")
                     inner = self.expr(node.func.value, False)
-                    win = self.expr(node.args[0], False) if node.args else "?"
+                    win = self.expr(node.args[0], False)
                     return f"__ROLL__({inner}, {win})"
                 if m in ROLL_AGG:
                     base2 = self.expr(node.func.value, False)
@@ -240,13 +242,20 @@ def translate_module(path: Path, zoo: str) -> dict:
     t = Translator(env)
     formula = t.expr(ret, False)
     aid = meta.get("id") or f"{zoo}_{path.stem}"
+    # ⚠️ `columns_required` 必须**从转录后的公式反推**，不能照抄参考 meta：
+    # 参考声明的列可能被我们的等价改写消掉了（例如把 panel['open'] 换成别名），
+    # 而本仓静态门会判"声明了但公式没引用" = 冗余（FAIL）。
+    import re as _re
+
+    used = set(_re.findall(r"\b(open|high|low|close|volume|amount|vwap)\b", formula))
+    cols = sorted(used)  # 只要公式真引用的（冗余声明会被静态门判 FAIL）
     return {
         "id": aid,
         "zoo": zoo,
         "theme": meta.get("theme") or [],
         "formula_text": formula,
         "formula_latex": meta.get("formula_latex") or "",
-        "columns_required": sorted(set(meta.get("columns_required") or [])),
+        "columns_required": cols,
         "universe": ["ashare"],
         "frequency": ["day"],
         "decay_horizon": int(meta.get("decay_horizon") or 1),

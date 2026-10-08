@@ -5,7 +5,8 @@
 但数值可以是错的（口径分叉、单位差 10 倍、退化窗口判错）。三条判据都必须是
 "两侧独立实现 + 可逐值比"：
 
-  ① **静态门 + 负向夹具**：`alpha check` 23/23 PASS 且 rc=0；故意写错的 10 条必须 10/10 FAIL 且 rc=1
+  ① **静态门 + 负向夹具**：`alpha check --smoke --json` verdict=PASS 且 0 invalid / 0 warn，
+   `n_checked` == zoo 实际定义数（**条数派生**，扩库不失效）；故意写错的 N 条必须 N/N FAIL 且 rc=1
      （负向不红 = 静态门是摆设，这是"假绿"的防线）
   ② **面板装配 vs 策略层 `sources.py`**：键集双向 0 差 + 逐列值相等（两条独立装配链）
   ③ **IC 口径 vs pandas**：逐日 rank IC 序列对齐（远期收益/可交易性/universe 遮罩全在链上）
@@ -40,6 +41,7 @@ ROOT = Path(r"E:\A-data")
 APPS = ROOT / "apps"
 EXE = ROOT / "scripts" / "md_tools" / "target" / "release" / "md_tools.exe"
 ZOO_FIXTURES = ROOT / "scripts" / "md_tools" / "alpha" / "fixtures"
+ZOO = ROOT / "scripts" / "md_tools" / "alpha" / "zoo"  # 正向 zoo（条数从盘上数，不硬编码）
 # R-16：对拍产物落在**稳定位置**（`报告\因子\_对拍\<mode>\`），不再挂任务工作区 ——
 # 工作区目录会随任务清理，门禁/交付档不能依赖它；`--work-dir` 可覆盖（排查用）。
 LEDGER_ROOT = ROOT / "报告" / "因子" / "_对拍"
@@ -61,14 +63,50 @@ def md_tools(*args: str) -> subprocess.CompletedProcess:
                           encoding="utf-8", errors="replace")
 
 
+def _zoo_def_count(zoo_dir: Path) -> int:
+    n = 0
+    for f in sorted(Path(zoo_dir).glob("*.jsonl")):
+        n += sum(1 for l in f.read_text(encoding="utf-8").splitlines() if l.startswith("{"))
+    return n
+
+
 def check_static_gate() -> tuple[bool, str]:
-    """① 正向 23/23 且 rc=0；负向 10/10 且 rc=1。"""
-    pos = md_tools("alpha", "check", "--smoke")
+    """① 正向：`alpha check --smoke --json` 必须 verdict=PASS、0 invalid、**0 warn**，
+    且 `n_checked == zoo 实际定义数`（条数**派生**而非硬编码 —— 扩库后判据不失效，
+    也不许静默丢定义）；负向：故意写错的 N 条必须 N/N FAIL 且 rc=1。"""
+    n_defs = _zoo_def_count(ZOO)
+    n_bad_defs = _zoo_def_count(ZOO_FIXTURES)
+
+    pos = md_tools("alpha", "check", "--smoke", "--json")
     neg = md_tools("alpha", "check", "--zoo-dir", str(ZOO_FIXTURES))
-    ok = (pos.returncode == 0 and "23 通过" in (pos.stderr + pos.stdout)
-          and neg.returncode == 1 and "10 不通过" in (neg.stderr + neg.stdout))
-    msg = (f"静态门 rc={pos.returncode}（期望 0，23/23）｜负向夹具 rc={neg.returncode}"
-           f"（期望 1，10/10 FAIL）")
+    d = {}
+    txt = (pos.stdout or "") + (pos.stderr or "")
+    i = txt.find("{")
+    if i >= 0:
+        try:
+            # ⚠️ 用 raw_decode：stdout 是 JSON、stderr 是人读表头，
+            # 拼起来直接 loads 会撞 "Extra data" ⇒ 静默变 d={} ⇒ 判据全变 -1 假红
+            d, _ = json.JSONDecoder().raw_decode(txt[i:])
+            d = d.get("data", {})
+        except Exception:  # noqa: BLE001
+            d = {}
+    n_checked = d.get("n_checked", -1)
+    n_ok = d.get("n_ok", -1)
+    pos_ok = (
+        pos.returncode == 0
+        and d.get("verdict") == "PASS"
+        and d.get("n_invalid") == 0
+        and d.get("n_warn") == 0
+        and n_checked == n_defs
+        and n_ok == n_checked
+    )
+    neg_txt = (neg.returncode == 1 and f"{n_bad_defs} 不通过" in (neg.stderr + neg.stdout))
+    ok = pos_ok and neg_txt
+    msg = (
+        f"静态门 rc={pos.returncode} verdict={d.get('verdict', '?')} "
+        f"checked={n_checked}/{n_defs} ok={n_ok} invalid={d.get('n_invalid', '?')} warn={d.get('n_warn', '?')}"
+        f"｜负向夹具 rc={neg.returncode}（期望 1，{n_bad_defs}/{n_bad_defs} FAIL）"
+    )
     return ok, msg
 
 

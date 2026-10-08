@@ -1,7 +1,7 @@
 ---
 name: alpha-cli
-description: 'A-data 因子(alpha)研究系统驱动手册(E:\A-data，md_tools alpha + alpha_ops/alpha_panel/alpha_bench)。本技能应在用户要求"加个因子/写个 alpha/因子库有什么/因子能不能用/这个因子有效吗"、"算因子值/对拍因子/因子 IC/IR/分层/严格门"、"跑因子 bench/因子报告在哪/因子指纹"、"因子金标/对拍不合格/因子引擎报错"，或提到 md_tools alpha、alpha/zoo、alpha.jsonl、rank IC、严格门、OPSET_VERSION、vwap=amount/vol 时使用。行情数据与日更走 data-cli；策略文件与回测走 strategy-dev/backtest-cli；"因子"在本仓旧义指复权因子 adj_factor（那是 biz.raw_adj_factor，不是本系统）。'
-whenToUse: '当用户说「加因子/写 alpha/因子清单/算因子/因子对拍/IC IR/分层/严格门/因子 bench/因子报告/因子指纹」等，或 Agent 需要驱动 md_tools alpha、改 scripts\md_tools\alpha\zoo\*.jsonl、判"某因子能不能用"时。'
+description: 'A-data 因子(alpha)研究系统驱动手册(E:\A-data，md_tools alpha + alpha_ops/alpha_panel/alpha_bench)。本技能应在用户要求"加个因子/写个 alpha/因子库有什么/因子能不能用/这个因子有效吗"、"算因子值/对拍因子/因子 IC/IR/分层/严格门"、"跑因子 bench/因子报告在哪/因子指纹"、"因子金标/对拍不合格/因子引擎报错"、"扩库/批量加因子/转录参考因子"，或提到 md_tools alpha、alpha/zoo、alpha.jsonl、rank IC、严格门、OPSET_VERSION、vwap=amount/vol 时使用。行情数据与日更走 data-cli；策略文件与回测走 strategy-dev/backtest-cli；"因子"在本仓旧义指复权因子 adj_factor（那是 biz.raw_adj_factor，不是本系统）。'
+whenToUse: '当用户说「加因子/写 alpha/因子清单/算因子/因子对拍/IC IR/分层/严格门/因子 bench/因子报告/因子指纹/扩库/批量加因子」等，或 Agent 需要驱动 md_tools alpha、改 scripts\md_tools\alpha\zoo\*.jsonl、跑扩库三脚本、判"某因子能不能用"时。'
 ---
 
 # A-data 因子(alpha)研究系统驱动手册(alpha-cli)
@@ -52,7 +52,7 @@ whenToUse: '当用户说「加因子/写 alpha/因子清单/算因子/因子对�
 - **rank IC** = 逐日因子与收益各自求秩后的 Pearson;`mean/std(ddof=1)/t/IR/IC>0`。
 - **严格门**(`--strict`) = 与随机对照(截面内 shuffle,默认 5 seeds)**配对 t** + OOS 70/30;
   阈值默认 2.0,**全量 >100 因子自动抬到 3.5**;分类 `confirmed_alive/train_only/reversed_strict/noise`。
-- **A 股常见"严格反号"**:实测 23 个里有 10 个 `reversed_strict` —— 文献因子原方向失效是**已知现象**,不是 bug。
+- **A 股常见"严格反号"**:2026-10-08 实测（当时 zoo 23 条 / 300 只 / 2022~2026）10 个 `reversed_strict` —— 文献因子原方向失效是**已知现象**,不是 bug。
 - ⚠️ **多重检验=BH-FDR 已实现并报告**(`rows.csv` 的 `p_value/q_bh/reject_bh`;分类列仍是**校正前**口径;deflated Sharpe 未做)、**未建模**:精确涨跌幅/ST/行业市值中性/成本/**T+0 日内卖出**(T+1 卖出约束在评估口径下**自动满足**:T+1 入场、T+1+H 出场,H>=1 ⇒ 最早 T+2 卖出)/流通市值
   —— 产物 `report.md` 与 `_provenance.json` 里逐条写着,**下结论前先读这两块**。
 
@@ -82,3 +82,21 @@ whenToUse: '当用户说「加因子/写 alpha/因子清单/算因子/因子对�
    需要后者时用 `to_float` **显式**包裹,**不要**为单个因子放松全局语义。
 5. **源码改动一律走 edit/write 工具**:用 shell 重定向回写会把 UTF-8 中文写成 `?`(不可逆,实测踩过)。
 6. `clippy`/`test` **不产出 release exe** —— 改完文案要 `build.py build --release` 才是你看的那份输出。
+
+## 6. 扩库（从参考仓批量加因子，23 → 93 起）
+
+参考仓 `D:\Vibe trading\Vibe-Trading` 的 zoo 是**全量**（alpha101 102/gtja191 192/qlib158 155/academic 13），
+且自带可用 venv ⇒ **用它的解释器跑它的实现**产金标（跨实现跨进程）。三步：
+
+```
+① 转录   python scripts\v2\质检\因子扩库转录.py --zoo qlib158     # 参考 compute() 的 AST → DSL 候选
+② 金标   python scripts\v2\质检\因子扩库金标.py --zoo qlib158 --from-candidates <候选文件>
+         # 确定性合成面板 + 参考 venv 产金标 + 维护 manifest(含按 zoo 清理)
+③ 暖机   python scripts\v2\质检\暖机声明同步.py                   # min_warmup_bars ← 引擎推导值
+# 定义追加：字节级写 zoo/*.jsonl(工作区脚本 _append_candidates.py 或 edit 工具)
+# 验收：alpha check(0 invalid/0 warn) + cargo test(金标逐条) + 门禁
+```
+
+⚠️ 转录真相源是**参考代码**不是 `formula_latex`(代码≠论文公式);**自动转录 ≠ 正确** ——
+金标对拍才是裁判,过不了的要么修转录要么登记例外,不许硬塞进库。
+跳过并登记的原因:递归平滑(`_sma/_wma`)、`ind_neutralize`(无行业)、`observed_over`、`.notna/.fillna`。
