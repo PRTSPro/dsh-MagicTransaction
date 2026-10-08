@@ -227,14 +227,19 @@ def _declared_rows(con, dom, days):
     if not key_src or not days:
         return {}
     dlist = ",".join("DATE '%s'" % d for d in days)
-    rows = con.execute(
-        "WITH latest AS ("
-        "  SELECT dataset, freq, CAST(trade_date AS DATE) AS d, symbol, status, rows,"
-        "         row_number() OVER (PARTITION BY dataset, freq, trade_date, symbol"
-        "                            ORDER BY created_at DESC) AS rn"
-        "  FROM import_log WHERE CAST(trade_date AS DATE) IN (%s))"
-        " SELECT dataset, freq, d, sum(rows) FROM latest"
-        " WHERE rn = 1 AND status = 'ok' GROUP BY 1,2,3" % dlist).fetchall()
+    # ⚠️ fail-open：这是**额外**一道守卫（partial 之外的数据面自证）。`import_log` 不存在
+    # 或缺 `rows` 列时（单测夹具、旧库）不许把整个域打成异常 —— 退回「只按 partial 判」的旧口径。
+    try:
+        rows = con.execute(
+            "WITH latest AS ("
+            "  SELECT dataset, freq, CAST(trade_date AS DATE) AS d, symbol, status, rows,"
+            "         row_number() OVER (PARTITION BY dataset, freq, trade_date, symbol"
+            "                            ORDER BY created_at DESC) AS rn"
+            "  FROM import_log WHERE CAST(trade_date AS DATE) IN (%s))"
+            " SELECT dataset, freq, d, sum(rows) FROM latest"
+            " WHERE rn = 1 AND status = 'ok' GROUP BY 1,2,3" % dlist).fetchall()
+    except Exception:  # noqa: BLE001
+        return {}
     return {(ds, (fq or None), d): int(s or 0) for ds, fq, d, s in rows}
 
 

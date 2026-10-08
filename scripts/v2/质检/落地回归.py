@@ -1216,12 +1216,12 @@ def case_FP02_changed_not_washed() -> list:
     def run():
         return mod.process(con, dom, [date(2026, 10, 1)], ['k'], 'fingerprint_log', False)
 
-    cur1, vb1, dup1, _sk1 = run()
+    cur1, vb1, dup1, _sk1, _un1 = run()
     d1 = con.execute('SELECT digest FROM fingerprint_log WHERE freq=' + chr(39) + 'k' + chr(39)).fetchone()[0]
     con.execute('UPDATE t SET v = 2')
-    cur2, vb2, dup2, _sk2 = run()
+    cur2, vb2, dup2, _sk2, _un2 = run()
     d2 = con.execute('SELECT digest FROM fingerprint_log WHERE freq=' + chr(39) + 'k' + chr(39)).fetchone()[0]
-    cur3, vb3, dup3, _sk3 = run()
+    cur3, vb3, dup3, _sk3, _un3 = run()
     return [
         ('FP-02 首次建档 = new 且写回', cur1[0]['state'] == 'new' and bool(d1), cur1[0]['state'])
         ,
@@ -1277,7 +1277,7 @@ def case_FP05_settled_only() -> list:
                                 'WHERE CAST(ts AS DATE) = DATE ' + q + '{d}' + q},
            'key_src': {'kline:1d': ('kline', '1d')}}
     days = [date(2026, 10, 3), date(2026, 10, 4), date(2026, 10, 5), date(2026, 10, 6)]
-    cur, vb, dup, nsk = mod.process(con, dom, days, ['kline:1d'], 'fingerprint_log', False)
+    cur, vb, dup, nsk, _un = mod.process(con, dom, days, ['kline:1d'], 'fingerprint_log', False)
     got = {str(r['date']): r['state'] for r in cur}
     n_ledger = con.execute('SELECT count(*) FROM fingerprint_log').fetchone()[0]
     return [
@@ -1291,9 +1291,58 @@ def case_FP05_settled_only() -> list:
         ('FP-05 账本只落定稿的 3 天', n_ledger == 3, 'ledger=%s' % n_ledger),
     ]
 
+def case_FP07_grown_not_a_rewrite() -> list:
+    """GATE-NEW-07（2026-10-08 新模块审查 L7-02）：**补齐 ≠ 源改历史**。
+
+    修前 `changed` 是"digest 变了"的唯一出口 ⇒ 基线写在数据没长齐的日子（实测 funding
+    10-04/05/06 记 30 行而现值 342、kline:5m 记 0 行而现值 17,280）补全后被报成"源改历史"，
+    门禁**天天假红**（且随 5 日窗滑动自行转绿）。
+    修后三分类：行数增加 = `grown`（补齐，不判红、默认不写回）；行数不变而内容变 = `changed`
+    （真改写）；行数减少 = `shrunk`。`--accept-grown` 才接受补齐。
+    """
+    import duckdb
+    from datetime import date
+    q = chr(39)
+    mod = _load('fp_b7', ROOT / 'scripts' / 'v2' / '质检' / '内容指纹.py')
+    con = duckdb.connect(':memory:')
+    con.execute('CREATE TABLE t (d DATE, v BIGINT)')
+    con.execute('CREATE TABLE fingerprint_log (freq VARCHAR, trade_date DATE, n_rows BIGINT, '
+                'digest VARCHAR, computed_at TIMESTAMP)')
+    con.execute("INSERT INTO t VALUES (DATE '2026-10-01', 1)")
+    dom = {'specs': {'k': 'SELECT count(*), coalesce(sum(v),0), 0, 0, 0.0, 0.0 FROM t '
+                          'WHERE d = DATE ' + q + '{d}' + q}}
+    days = [date(2026, 10, 1)]
+
+    def run(**kw):
+        return mod.process(con, dom, days, ['k'], 'fingerprint_log', False, **kw)
+
+    def dg():
+        return con.execute('SELECT digest FROM fingerprint_log WHERE freq=' + q + 'k' + q).fetchone()[0]
+
+    cur, _vb, _dup, _sk, _un = run()
+    d1 = dg()
+    # 补齐：多了一行（行数 1 → 2）⇒ grown，且默认**不写回**
+    con.execute("INSERT INTO t VALUES (DATE '2026-10-01', 5)")
+    cur2, _vb2, _dup2, _sk2, _un2 = run()
+    d2 = dg()
+    # --accept-grown 才接受补齐（写回后基线行数 = 2）
+    cur3, _vb3, _dup3, _sk3, _un3 = run(accept_grown=True)
+    d3 = dg()
+    # 真改写：行数与基线**相同**（2）而内容变 ⇒ changed
+    con.execute('UPDATE t SET v = 99 WHERE v = 5')
+    cur4, _vb4, _dup4, _sk4, _un4 = run()
+    return [
+        ('FP-07 首次建档 = new', cur[0]['state'] == 'new', cur[0]),
+        ('FP-07 **行数增加 ⇒ grown**（不是 changed）', cur2[0]['state'] == 'grown', cur2[0]),
+        ('FP-07 grown 默认不洗白基线', d2 == d1, 'old=%s now=%s' % (d1, d2)),
+        ('FP-07 --accept-grown 才写回补齐', d3 != d2 and cur3[0]['state'] == 'grown',
+         'd2=%s d3=%s' % (d2, d3)),
+        ('FP-07 行数不变而内容变 ⇒ changed（真改写）', cur4[0]['state'] == 'changed', cur4[0]),
+    ]
+
+
 CASES = {
-    "C-1 财务公告流四关键词共写": case_C1_ann_disclosure_multi_keyword,
-    "C-1b 写后读回核对判据自证": case_C1_merge_readback_guard,
+    "C-1 财务公告流四关键词共写": case_C1_ann_disclosure_multi_keyword,    "C-1b 写后读回核对判据自证": case_C1_merge_readback_guard,
     "C-1c 公告翻页不看 totalpages（修前每日丢尾部）": case_C1c_ann_pagination,
     "C-1d 投影补「公司名：」前缀（下游无形契约）": case_C1d_projection_title_prefix,
     "C-1e md key 范围边界（真实数据标定）": case_C1e_md_scope_rules,
@@ -1313,6 +1362,7 @@ CASES = {
     "AP-01 交易日历水平线 fail-closed": case_AP01_calendar_horizon,
     "GATE-NEW-02 指纹报警不洗白基线": case_FP02_changed_not_washed,
     "GATE-NEW-05 指纹只收定稿日（partial 不进基线）": case_FP05_settled_only,
+    "GATE-NEW-07 补齐（行数增加）≠ 源改历史": case_FP07_grown_not_a_rewrite,
 }
 
 
