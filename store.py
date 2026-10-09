@@ -47,6 +47,10 @@ SCHEMA_SQL = [
     """CREATE TABLE IF NOT EXISTS runs(
            strategy VARCHAR, date DATE, verdict VARCHAR, args VARCHAR, summary VARCHAR,
            seconds DOUBLE, created_at TIMESTAMP)""",
+    """CREATE TABLE IF NOT EXISTS corrections(
+           strategy VARCHAR, ts_code VARCHAR, side VARCHAR, date DATE,
+           price DOUBLE, qty BIGINT, fee DOUBLE, note VARCHAR, reason VARCHAR,
+           created_at VARCHAR, deleted_at TIMESTAMP)""",
     """CREATE TABLE IF NOT EXISTS snapshots(
            strategy VARCHAR, date DATE, ts TIMESTAMP, scope VARCHAR,
            n_codes BIGINT, n_missing BIGINT, path VARCHAR, sources VARCHAR,
@@ -330,5 +334,61 @@ def recent_snapshots(strategy: str | None = None, limit: int = 20) -> list:
             params + [limit]).fetchall()
         return [{"strategy": r[0], "date": r[1], "ts": r[2], "scope": r[3],
                  "n_codes": r[4], "n_missing": r[5], "path": r[6]} for r in rows]
+    finally:
+        con.close()
+
+
+# ---------------------------------------------------------------- 更正（撤销误录成交）
+
+def delete_fill(strategy: str, ts_code: str, side: str | None = None, date: str | None = None,
+                price: float | None = None, qty: int | None = None, reason: str = "",
+                dry_run: bool = True) -> dict:
+    """撤销一笔**误录**成交（默认 dry-run；真删要 dry_run=False）。
+
+    为什么必须有：台账是事实，事实会录错（本轮实测：开发期测试成交混进了生产台账）。
+    删而不留痕比留错更糟 ⇒ 命中唯一才允许删，删除同时把那一行原样写进 `corrections` 台账。
+    返回 {"matched": [...], "deleted": n, "dry_run": bool, "ambiguous": bool}。
+    """
+    with _LOCK, connect() as con:
+        wheres, params = ["strategy=?"], [strategy]
+        if ts_code:
+            wheres.append("ts_code=?"); params.append(ts_code)
+        if side:
+            wheres.append("side=?"); params.append(side.lower())
+        if date:
+            d = date.replace("-", ""); d = f"{d[:4]}-{d[4:6]}-{d[6:8]}"
+            wheres.append("date=CAST(? AS DATE)"); params.append(d)
+        if price is not None:
+            wheres.append("abs(price-?)<1e-9"); params.append(float(price))
+        if qty is not None:
+            wheres.append("qty=?"); params.append(int(qty))
+        sql = "SELECT ts_code, side, CAST(date AS VARCHAR), price, qty, fee, note, CAST(created_at AS VARCHAR) " \
+              "FROM fills WHERE " + " AND ".join(wheres) + " ORDER BY created_at"
+        rows = con.execute(sql, params).fetchall()
+        matched = [{"ts_code": r[0], "side": r[1], "date": r[2], "price": float(r[3]),
+                    "qty": int(r[4]), "fee": float(r[5]), "note": r[6], "created_at": r[7]} for r in rows]
+        if len(matched) != 1 or dry_run:
+            return {"matched": matched, "deleted": 0, "dry_run": bool(dry_run),
+                    "ambiguous": len(matched) != 1}
+        m = matched[0]
+        con.execute("DELETE FROM fills WHERE strategy=? AND ts_code=? AND side=? "
+                    "AND date=CAST(? AS DATE) AND abs(price-?)<1e-9 AND qty=? AND CAST(created_at AS VARCHAR)=?",
+                    [strategy, m["ts_code"], m["side"], m["date"], m["price"], m["qty"], m["created_at"]])
+        con.execute("INSERT INTO corrections VALUES (?,?,?,CAST(? AS DATE),?,?,?,?,?,?,?)",
+                    [strategy, m["ts_code"], m["side"], m["date"], m["price"], m["qty"], m["fee"],
+                     m["note"], reason, m["created_at"], _now()])
+        return {"matched": matched, "deleted": 1, "dry_run": False, "ambiguous": False}
+
+
+def corrections(strategy: str | None = None, limit: int = 50) -> list:
+    con = connect(write=False)
+    try:
+        where, params = ("", []) if not strategy else ("WHERE strategy=?", [strategy])
+        rows = con.execute(
+            f"SELECT strategy, ts_code, side, CAST(date AS VARCHAR), price, qty, note, reason, "
+            f"CAST(deleted_at AS VARCHAR) FROM corrections {where} ORDER BY deleted_at DESC LIMIT ?",
+            params + [limit]).fetchall()
+        return [{"strategy": r[0], "ts_code": r[1], "side": r[2], "date": r[3], "price": float(r[4]),
+                 "qty": int(r[5]), "note": r[6], "reason": r[7], "deleted_at": r[8]} for r in rows]
     finally:
         con.close()

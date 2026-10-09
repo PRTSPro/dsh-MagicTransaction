@@ -27,12 +27,12 @@ from pathlib import Path
 
 from . import advice, config, feeds, report as report_mod, review, signals as sig_mod, store
 
-COMMANDS = ("init", "strategies", "buy", "sell", "cash", "positions", "run", "daily", "freeze", "sheet", "reconcile", "report", "snapshot", "watch",
+COMMANDS = ("init", "strategies", "buy", "sell", "cash", "positions", "run", "daily", "freeze", "sheet", "reconcile", "undo", "report", "snapshot", "watch",
             "eval", "logs", "doctor")
 _VALUE_FLAGS = ("--strategy", "--file", "--capital", "--name", "--code", "--date", "--price",
                 "--qty", "--fee", "--note", "--amount", "--kind", "--window", "--limit",
-                "--pool", "--account", "--days", "--scope", "--snapshot", "--preview")
-_BOOL_FLAGS = ("--json", "--force", "--no-report", "--all", "--backfill", "--realtime", "--frozen", "--run")
+                "--pool", "--account", "--days", "--scope", "--snapshot", "--preview", "--side", "--reason")
+_BOOL_FLAGS = ("--json", "--force", "--no-report", "--all", "--backfill", "--realtime", "--frozen", "--run", "--yes", "--list")
 
 
 class BadArgs(Exception):
@@ -253,7 +253,10 @@ def _run_book(opts: dict, name: str, path: str, as_json: bool, emit: bool = True
         if opts.get("--pool"):
             strat.config["universe"] = [s.strip() for s in opts["--pool"].split(",") if s.strip()]
         # 记住"这个账本是怎么建的"（策略文件 + 生效池 + 参数）—— run --all 靠它复现
-        store.ensure_account(book, strategy_file=path, universe=strat.config.get("universe"),
+        prov = path
+        if frozen_sha:      # 钉版跑：来源仍记源文件（副本只是执行体，别把账本来源写成副本路径）
+            prov = (frozen_manifest(book) or {}).get("source") or path
+        store.ensure_account(book, strategy_file=prov, universe=strat.config.get("universe"),
                              params=strat.params)
 
         # ---- ① 信号（只出信号，不出撮合）----
@@ -614,6 +617,56 @@ def cmd_freeze(opts: dict, as_json: bool) -> int:
 
 # ---------------------------------------------------------------- 组合操作单（跨账本）
 
+def cmd_undo(opts: dict, as_json: bool) -> int:
+    """**撤销误录成交**（更正）：默认 **dry-run** 只显示会删哪一笔；加 --yes 才真删并写 corrections 台账。
+
+    为什么必须有：台账是事实，事实会录错（本轮实测：开发期测试成交混进了生产台账）。
+    判据从严：**命中唯一才允许删**（多了少了都拒绝并列出候选），删了必留痕。
+    --list 看更正台账。退出码：0 成功 / 1 没命中 / 2 用法错误（含候选不唯一）/ 3 内部错误。
+    """
+    name, _ = _resolve_strategy_opt(opts, "undo")
+    book = _book(opts, name)
+    if opts.get("--list"):
+        rows = store.corrections(book)
+        human = (report_mod.table(["代码", "方向", "日期", "价格", "数量", "理由", "更正时间"],
+                                  [[r["ts_code"], r["side"], r["date"][:10], report_mod._num(r["price"]),
+                                    str(r["qty"]), r["reason"] or "—", r["deleted_at"][:19]] for r in rows])
+                 if rows else "（无更正记录）")
+        _emit("undo", {"book": book, "corrections": rows}, as_json, human)
+        return 0
+    code_ = opts.get("--code")
+    if not code_:
+        return _fail("undo", "bad_args", "缺 --code（要撤销哪只票的成交）", as_json, 2)
+    date = str(opts.get("--date") or "").replace("-", "") or None
+    res = store.delete_fill(book, str(code_), side=opts.get("--side"), date=date,
+                            price=(float(opts["--price"]) if opts.get("--price") else None),
+                            qty=(int(opts["--qty"]) if opts.get("--qty") else None),
+                            reason=str(opts.get("--reason") or ""),
+                            dry_run=not opts.get("--yes"))
+    if not res["matched"]:
+        return _fail("undo", "no_data",
+                     f"没匹配到成交：{book} {code_} {date or ''}（先 live positions / live logs 核对）",
+                     as_json, 1)
+    if res["ambiguous"]:
+        detail = "；".join(f"{m['date'][:10]} {m['side']} {m['price']}x{m['qty']}" for m in res["matched"])
+        return _fail("undo", "bad_args",
+                     f"命中 {len(res['matched'])} 笔，不足以唯一定位：{detail}（补 --side/--price/--qty 缩窄）",
+                     as_json, 2)
+    m = res["matched"][0]
+    after = store.positions(book)
+    cash = store.cash_series(book)
+    cash_now = list(cash.values())[-1] if cash else None
+    data = {"book": book, "matched": m, "deleted": res["deleted"], "dry_run": res["dry_run"],
+            "positions_after": after, "cash_after": cash_now,
+            "corrections": store.corrections(book, limit=5)}
+    tag = "将删除（dry-run，加 --yes 才真删）" if res["dry_run"] else "已撤销并留痕"
+    human = (f"=== undo @ {book}：{tag} ===\n"
+             f"  {m['ts_code']} {m['side']} {m['date'][:10]} {m['price']} × {m['qty']}\n"
+             f"  删除后持仓：{after or '（空仓）'}；现金 {report_mod._num(cash_now)}")
+    _emit("undo", data, as_json, human)
+    return 0
+
+
 def cmd_sheet(opts: dict, as_json: bool) -> int:
     """**组合操作单**：把各账本当日的操作单**合成一张人可执行的动作清单**（跨账本）。
 
@@ -920,7 +973,7 @@ def main(argv: list[str] | None = None) -> int:
         cmd, opts, _given = parse(argv)
         as_json = bool(opts.get("--json"))
         fn = {"init": cmd_init, "strategies": cmd_strategies, "positions": cmd_positions,
-              "daily": cmd_daily, "freeze": cmd_freeze, "sheet": cmd_sheet, "reconcile": cmd_reconcile,
+              "daily": cmd_daily, "freeze": cmd_freeze, "sheet": cmd_sheet, "reconcile": cmd_reconcile, "undo": cmd_undo,
               "snapshot": cmd_snapshot, "watch": cmd_watch,
               "run": cmd_run, "report": cmd_report, "eval": cmd_eval, "logs": cmd_logs,
               "doctor": cmd_doctor}

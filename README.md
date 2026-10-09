@@ -29,6 +29,7 @@ cd E:\A-data\apps
 | `init` | 注册策略 + 建账户（`--capital`/`--account`） |
 | `buy` / `sell` | **回填成交**（成交后手工执行一次；重复录入默认拒，`--force` 才记两次） |
 | `cash` | 出入金 |
+| `undo` | **撤销误录成交**（更正）：默认 dry-run，`--yes` 才真删并写 `corrections` 台账；`--list` 看更正记录 |
 | `positions` | 当前持仓（由成交聚合）+ 现金 |
 | `run` | **盘后闭环**：守门 → 信号 → 退出建议 → 台账 → 报告（`--json` 给机器） |
 | `run --all` | **全部已登记账本各跑一遍**（每账本按账户里记的策略文件+池复现） |
@@ -81,3 +82,4 @@ cd E:\A-data\apps\live
    工作日 ⇒ **rc=1 停手**，不静默用旧数据），再逐账本出单并汇总。要抢在日更前看信号用 `run --realtime`。
    想让"哪份策略代码出的单"可复现：`live freeze --strategy b2_lowvol` 钉版，之后 `run --frozen`。
 3. 台账是**事实**：卖了就 `live sell` 记一笔；报告里"计划出场已过期"就是"你该卖而台账还持着"的告警。
+4. **录错了就改**：`live undo --strategy X --code C --date D [--side/--price/--qty] [--yes]`（默认只显示会删哪一笔，加 --yes 才删并写更正台账）。**别用测试数据演练生产账本**——要演练就 `--account test_x` 单开。

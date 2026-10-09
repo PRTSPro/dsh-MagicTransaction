@@ -271,6 +271,28 @@ def t_partial_flag():
 
 
 @case
+def t_undo_correction():
+    """撤销误录：dry-run 不删；候选不唯一拒删；--yes 删且写更正台账；现金回到初始。"""
+    store.ensure_account("t_ud", 100000.0)
+    store.add_fill("t_ud", "000001.SZ", "buy", "2026-09-09", 10.0, 1000)
+    r1 = store.delete_fill("t_ud", "000001.SZ", date="2026-09-09", dry_run=True)
+    assert r1["matched"] and r1["deleted"] == 0 and r1["dry_run"], r1
+    assert len(store.fills("t_ud")) == 1, "dry-run 不该真删"
+    store.add_fill("t_ud", "000001.SZ", "buy", "2026-09-09", 11.0, 1000)   # 同码同日第二笔 ⇒ 不唯一
+    r2 = store.delete_fill("t_ud", "000001.SZ", date="2026-09-09", dry_run=False)
+    assert r2["ambiguous"] and r2["deleted"] == 0 and len(r2["matched"]) == 2, r2
+    r3 = store.delete_fill("t_ud", "000001.SZ", date="2026-09-09", price=10.0, qty=1000, dry_run=False)
+    assert r3["deleted"] == 1, r3
+    assert len(store.fills("t_ud")) == 1
+    c = store.corrections("t_ud")
+    assert c and c[0]["price"] == 10.0 and c[0]["qty"] == 1000, c
+    store.delete_fill("t_ud", "000001.SZ", date="2026-09-09", price=11.0, qty=1000, dry_run=False)
+    assert store.positions("t_ud") == [], store.positions("t_ud")
+    cs = store.cash_series("t_ud")            # ⚠️ 全撤光后没有现金流事件 ⇒ 空 dict（不是 0）
+    assert (not cs) or abs(list(cs.values())[-1] - 100000.0) < 1e-6, cs
+
+
+@case
 def t_account_provenance():
     """账户必须记住"怎么建的"（策略文件/池/参数）—— run --all 靠它复现每个账本。"""
     store.ensure_account("t9", 50000.0, strategy_file=r"E:\x\b2_lowvol.py",
@@ -536,7 +558,7 @@ def main(argv: list[str]) -> int:
     print(f"apps/live 测试（{'full' if full else '快档'}；隔离目录 {_TMP}）")
     fast = [t_store_roundtrip, t_idempotent_logs, t_report_build, t_account_provenance,
             t_aggregate_day, t_partial_flag, t_daily_guard, t_freeze_roundtrip,
-            t_sheet_merges, t_reconcile_detects]
+            t_sheet_merges, t_reconcile_detects, t_undo_correction]
     for t in fast:
         t()
     if full:
