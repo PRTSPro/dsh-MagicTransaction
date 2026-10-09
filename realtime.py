@@ -28,7 +28,8 @@ def _iso(date: str) -> str:
 
 
 def inject_day(bars_path: str, ind_path: str, snap, out_dir, target: str,
-               pool_codes=None, ind_day_path: str | None = None) -> dict:
+               pool_codes=None, ind_day_path: str | None = None,
+               compute_ind: bool = True) -> dict:
     """返回 {bars, ind, notes, n_injected, excluded_adj}（新产物路径 + 口径说明）。"""
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -77,6 +78,19 @@ def inject_day(bars_path: str, ind_path: str, snap, out_dir, target: str,
                 SELECT ts_code, kdj_j, atr_14 FROM read_parquet('{ind_day_path}')
                 WHERE CAST(time AS VARCHAR) LIKE '{iso}%'""")
             kdj_src = "真实 ind（对拍模式）"
+        elif compute_ind:
+            # 现算当天 kdj_j/atr_14（复刻 ind.rs 口径；实测与指标库 ≤8.5e-14 / atr 逐位一致）
+            from . import indicators
+            codes_inj = [r[0] for r in con.execute("SELECT DISTINCT ts_code FROM inj").fetchall()]
+            lit = ",".join("'" + c.replace("'", "''") + "'" for c in codes_inj)
+            frame = con.execute(
+                f"SELECT ts_code, time, high, low, close FROM read_parquet('{bars_out}') "
+                f"WHERE ts_code IN ({lit})").df()
+            calc = indicators.kdj_atr(frame)
+            calc = calc.loc[calc["time"].astype(str).str.startswith(iso)]   # ⚠️ 须是变量：写成 '{iso}' 会变字面量 ⇒ 0 行
+            con.register("ind_calc", calc[["ts_code", "kdj_j", "atr_14"]])
+            con.execute("CREATE TEMP TABLE prev_ind AS SELECT ts_code, kdj_j, atr_14 FROM ind_calc")
+            kdj_src = "现算（复刻 ind.rs：k=ewm(rsv,1/3)/j=3k-2d、atr=ewm(tr,1/14)）"
         else:
             con.execute(f"""CREATE TEMP TABLE prev_ind AS
                 SELECT ts_code, kdj_j, atr_14 FROM (

@@ -73,6 +73,9 @@ def build(payload: dict) -> str:
              ["指标库最新日", g["ind_latest"]],
              ["守门结论", "PASS" if g["ok"] else "**FAIL**"]]
     rows0 += [[f"提示 {i+1}", n] for i, n in enumerate(g.get("notes") or [])]
+    # 实时预演的口径必须**写进正文**（人读报告不该只有机器字段）
+    for i, n in enumerate((d.get("realtime") or {}).get("notes") or []):
+        rows0.append([f"实时口径 {i+1}", n])
     L.append(table(["项", "值"], rows0))
     L.append("")
     # ---- 今日候选 ----

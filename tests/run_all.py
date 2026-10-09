@@ -194,6 +194,65 @@ def t_inject_parity():
 
 
 @case
+def t_inject_parity_computed():
+    """**预演=正式** 的关键判据：不喂真实 ind 行，改用 `indicators.kdj_atr` **现算**当日指标，
+    候选仍须与正式口径一致（验证"现算口径 + warmup 残差"不影响决策）。"""
+    from strategy.loader import load
+    from live import realtime as rt
+    strat = load(str(config.STRATEGY_EXAMPLES / "b2_lowvol.py"))
+    full = feeds.materialize(strat, "20261008", work_dir=Path(_TMP) / "work_full2")
+    import duckdb
+    con = duckdb.connect(":memory:")
+    days = [r[0] for r in con.execute(
+        f"SELECT DISTINCT strftime(time, '%Y-%m-%d') FROM read_parquet('{full['bars']}') ORDER BY 1").fetchall()]
+    target = "2026-09-08"
+    prev = days[days.index(target) - 1]
+    snap = con.execute(f"""
+        SELECT ts_code, raw_open, raw_high, raw_low, raw_close, CAST(vol AS BIGINT) AS vol
+        FROM read_parquet('{full["bars"]}') WHERE strftime(time, '%Y-%m-%d') = '{target}'""").df()
+    pool = set(con.execute(f"""
+        SELECT ts_code FROM read_parquet('{full["bars"]}')
+        WHERE strftime(time, '%Y-%m-%d') = '{target}' AND in_universe""").df()["ts_code"])
+    con.close()
+    scan_full = sig_mod.run_signal_scan(strat, full["bars"], full["ind_sql"], Path(_TMP) / "sig_full2")
+    official = set(sig_mod.entry_candidates(scan_full["decisions"], target.replace("-", ""))["ts_code"])
+    assert official, "该日正式口径无候选 —— 对拍日期选错"
+    base = feeds.materialize(strat, prev.replace("-", ""), work_dir=Path(_TMP) / "work_prev2")
+    inj = rt.inject_day(base["bars"], base["ind"], snap, Path(_TMP) / "work_inj2",
+                        target.replace("-", ""), pool_codes=pool, compute_ind=True)
+    assert inj["n_ind"] > 0, f"现算指标没产出当日行：{inj}"
+    scan_inj = sig_mod.run_signal_scan(strat, inj["bars"], full["ind_sql"], Path(_TMP) / "sig_inj2")
+    got = set(sig_mod.entry_candidates(scan_inj["decisions"], target.replace("-", ""))["ts_code"])
+    assert got == official, f"现算口径 {sorted(got)} != 正式 {sorted(official)}"
+
+
+@case
+def t_indicators_vs_lake():
+    """现算指标 vs **指标库官方值**（ind.rs 口径复刻的独立判据）。"""
+    from live import indicators
+    import duckdb
+    from lakedb import lake_attach
+    strat, mat = _strat_and_bars()
+    con = duckdb.connect(":memory:")
+    lake_attach(con, "ind", alias="indlake", ro=True, use=False)
+    codes = [r[0] for r in con.execute(
+        f"SELECT DISTINCT ts_code FROM read_parquet('{mat['bars']}') ORDER BY ts_code LIMIT 12").fetchall()]
+    lit = ",".join("'" + c + "'" for c in codes)
+    frame = con.execute(f"SELECT ts_code, time, high, low, close FROM read_parquet('{mat['bars']}') "
+                        f"WHERE ts_code IN ({lit})").df()
+    mine = indicators.kdj_atr(frame)
+    off = con.execute(f"SELECT ts_code, CAST(trade_date AS DATE) AS time, kdj_j, atr_14 "
+                      f"FROM indlake.ind_day WHERE ts_code IN ({lit}) "
+                      f"AND CAST(trade_date AS DATE) >= DATE '2026-09-01'").df()
+    con.close()
+    m = mine.merge(off, on=["ts_code", "time"], suffixes=("_mine", "_off"))
+    assert len(m) > 100, f"可比行数太少：{len(m)}"
+    for col, tol in (("kdj_j", 1e-9), ("atr_14", 1e-9)):
+        d = (m[f"{col}_mine"] - m[f"{col}_off"]).abs().max()
+        assert d < tol, f"{col} 最大绝对差 {d:.3e} >= {tol}"
+
+
+@case
 def t_backfill_eval():
     """eval --backfill：把历史买入边沿补登进台账，再评出前向收益（否则新系统复盘恒为灰）。"""
     from strategy.loader import load
@@ -352,7 +411,8 @@ def main(argv: list[str]) -> int:
         t()
     if full:
         for t in (t_parity_oracle, t_advice_overdue, t_late_fills_excluded,
-                  t_backfill_eval, t_doctor_judges, t_inject_parity):
+                  t_backfill_eval, t_doctor_judges, t_inject_parity,
+                  t_inject_parity_computed, t_indicators_vs_lake):
             t()
     else:
         print("  · 跳过需要 lake 的 3 例（--full 开启：双实现对拍/出场计划/未来成交隔离）")
