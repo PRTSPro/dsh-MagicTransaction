@@ -68,6 +68,13 @@ GATES = [
     ("落地脚本回归", [str(ROOT / "scripts" / "v2" / "质检" / "落地回归.py")],
      str(ROOT / "scripts" / "v2" / "质检"),
      "落地脚本离线回归（离线 mock，秒级）：共写表互删/写后读回核对等", True),
+    # 2026-10-09 新增（第 19 域）：**未定义名静态检查** —— 起因是 ③ `复权因子xdxr.py` 在
+    # ASHARE-PIPE-02 改口径时留下旧变量名 `new_days`，`NameError` 潜伏 4 天，首次执行即崩链
+    # （③ 崩 → ④ build-biz 丢行 100% 被拒 → T5 红）。这类错 `compile()` 查不出（语法合法），
+    # T1~T10 也看不到（跑不到那一行），只有真跑到才炸 ⇒ 必须静态拦。
+    ("未定义名检查", [str(ROOT / "scripts" / "v2" / "质检" / "未定义名检查.py"),
+                  "--path", r"scripts\v2", "--path", r"apps\strategy"],
+     str(ROOT), "symtable + 模块级绑定集对照（跳过 import */exec；宿主注入 np/pd 按契约放行）", True),
     ("策略层测试（10 套件）", [str(ROOT / "apps" / "strategy" / "tests" / "run_all.py")],
      str(ROOT / "apps" / "strategy" / "tests"),
      "core/manage/universe/loop/reports/crypto/crypto_xcheck/crypto_manage/ashare_xcheck/backtest", True),

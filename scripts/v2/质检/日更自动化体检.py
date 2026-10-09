@@ -50,6 +50,7 @@ STEP_SCRIPTS = [
     r"scripts\v2\质检\内容指纹.py",
     r"scripts\v2\质检\池库体检.py",
     r"scripts\v2\质检\元数据一致性.py",
+    r"scripts\v2\质检\未定义名检查.py",
     r"scripts\v2\质检\门禁.py",
     r"scripts\v2\交易日历.py",
     r"scripts\v2\落地\交易日历刷新.py",
