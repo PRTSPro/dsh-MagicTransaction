@@ -38,6 +38,7 @@ whenToUse: '当用户说「实盘/操作单/今天买什么/该不该卖/持仓/
 | "预演和正式对不对得上" | `live reconcile --strategy X --date D`(动作集合**不一致即 rc=1**,差异必须留痕) |
 | "盘中看一眼" | `watch --strategy X --scope all`(持仓浮动盈亏 + 止损参考线预警) |
 | "我买了/卖了/出入金" | `live buy` / `sell` / `cash`(必带 --strategy --code --date --price --qty) |
+| "我录错了/这持仓不是我的" | `live undo --strategy X --code C --date D [--yes]`(默认 dry-run;删除留痕在 corrections;别拿生产账本演练) |
 | "持仓多少/现金多少" | `live positions --strategy X [--json]` |
 | "信号准不准/复盘" | `live eval --strategy X`(先 `--backfill --days N` 补登历史边沿,否则新系统无样本) |
 | "实盘自检/上线前" | `live doctor --strategy X`(水位/除权覆盖/池覆盖/策略可加载/台账一致) |
@@ -46,7 +47,7 @@ whenToUse: '当用户说「实盘/操作单/今天买什么/该不该卖/持仓/
 ## 2. 命令与产物
 
 ```
-init | strategies | buy | sell | cash | positions | run | daily | freeze | sheet | reconcile | report | eval | logs | doctor | snapshot | watch
+init | strategies | buy | sell | cash | positions | run | daily | freeze | sheet | reconcile | undo | report | eval | logs | doctor | snapshot | watch
 run 旗标: --strategy F --date D --pool pool:名 --account B --json --no-report --all
          --realtime [--snapshot F] [--scope held|pool|all] [--limit N]
 snapshot/watch: --strategy F [--scope held|pool|all] [--limit N] [--date D] [--json]
