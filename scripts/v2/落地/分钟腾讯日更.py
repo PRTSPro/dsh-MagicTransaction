@@ -27,7 +27,7 @@ for _stream in (_sys_enc.stdout, _sys_enc.stderr):
         pass
 
 import os, sys, time, threading, argparse, json
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import pandas as pd
@@ -59,6 +59,9 @@ META_DIR = ROOT / "元数据"
 GW = "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/kline/mkline"
 JOBS = 4
 PAUSE = 0.3                      # 礼貌间隔(秒/请求,全局)
+#: "长期无数据（停牌/退市）"判据：某码在业务层最后有数据的日子，比本次要拉的**最早**交易日
+#: 还早这么多天 ⇒ 它本来就没有数据可拉，单列 suspended、**不计 fails**（2026-10-09 加，见 classify_no_data）
+SUSPENDED_DAYS = 20
 COLS = ["ts_code", "trade_time", "open", "high", "low", "close", "vol", "amount"]
 _tls = threading.local()
 _pace = threading.Lock()
@@ -223,6 +226,55 @@ def _from_backup(code, want_days):
     return [(str(r[0]) + str(r[1]), r[2], r[3], r[4], r[5], r[6]) for r in rows]
 
 
+def _split_by_marks(codes, marks, cutoff):
+    """纯函数：按"业务层最后有数据的日子"把码分成 (真失败, 长期无数据)。`--self-test` 覆盖。"""
+    real, susp = [], []
+    for c in sorted(codes):
+        t = marks.get(c)
+        d = None
+        if t is not None:
+            try:
+                d = t.date() if hasattr(t, "date") else datetime.strptime(str(t)[:10], "%Y-%m-%d").date()
+            except Exception:                                 # noqa: BLE001
+                d = None
+        (susp if (d is not None and d < cutoff) else real).append(c)
+    return real, susp
+
+
+def classify_no_data(codes, ref_day, suspended_days=SUSPENDED_DAYS):
+    """把"取不到数据"的码分成 (真失败, 长期无数据（停牌/退市）)。
+
+    2026-10-09 加（用户要求）：实测每天都有两只 \\*ST 停牌股（`*ST康佳A` 自 09-03、`*ST萃华` 自 08-31
+    无数据）被记成 `partial_fail` ⇒ **rc=1 长期噪声**；本仓已有两次同型教训（crypto 26h 节奏、
+    健康检查长假假红）——"长期误报会训练人忽略告警"。
+    判据用**业务层实际水位**（`bizck.minute_1_adj` 的 `max(trade_time)`），**不用**元数据
+    `stock_universe.data_last`（后者手工同步、本身滞后）：某码最后有数据的日子比本次要拉的**最早**
+    交易日还早 `suspended_days` 天以上 ⇒ 它本来就没有数据可拉，不算失败。
+    ⚠️ 读库失败 ⇒ **保守全判真失败**（fail-closed，不静默放过）。
+    ⚠️ 只有**长期**（默认 20 天）无数据才豁免：停牌一天或网关抖动仍算真失败。
+    """
+    if not codes:
+        return [], []
+    cutoff = datetime.strptime(ref_day, "%Y%m%d").date() - timedelta(days=suspended_days)
+    try:
+        import duckdb
+        # ⚠️ 必须走统一挂载层（review #17）：**不要**再复制 `ATTACH 'ducklake:sqlite:…catalog.db'`
+        # 字面量 —— 健康检查的「硬编码 biz catalog」计数会把它算成新增（实测我第一版就这么写的，
+        # 计数 15→16 ⇒ 门禁红，当场改回）。
+        from lakedb import lake_attach
+        con = duckdb.connect()
+        lake_attach(con, "biz", ro=True, use=True)
+        marks = dict(con.execute(
+            "SELECT ts_code, max(trade_time) FROM minute_1_adj "
+            "WHERE ts_code IN (%s) GROUP BY ts_code" % ",".join("?" * len(codes)),
+            list(codes)).fetchall())
+        con.close()
+    except Exception as e:                                    # noqa: BLE001
+        log(f"  停牌判定读库失败（保守全判失败）: {str(e)[:80]}")
+        return sorted(codes), []
+    return _split_by_marks(codes, marks, cutoff)
+
+
 def fetch_m1_with_failover(code, want_days):
     """主通道 →（**仅当主通道判失败**时）备用通道。返回 (rows, channel)。
 
@@ -289,13 +341,29 @@ def self_test() -> int:
 
     fetch_m1 = real
     globals()["fetch_m1_any"] = _ORIG_BACKUP
-    print("分钟腾讯日更降级链自检：5 例")
+
+    # ⑥ 停牌分类（纯函数部分）：长期无数据 / 近期有数据 / 库里查无此码
+    from datetime import date as _d
+    cutoff = _d(2026, 9, 18)
+    marks = {"OLD.SZ": datetime(2026, 8, 1, 15, 0), "NEW.SZ": datetime(2026, 10, 7, 15, 0),
+             "GONE.SZ": None}
+    real_c, susp_c = _split_by_marks(["OLD.SZ", "NEW.SZ", "GONE.SZ"], marks, cutoff)
+    if susp_c != ["OLD.SZ"]:
+        bad.append(f"⑥ 长期无数据判定错：susp={susp_c}，期望 ['OLD.SZ']")
+    if real_c != ["GONE.SZ", "NEW.SZ"]:
+        bad.append(f"⑥ 近期有数据/查无此码应算真失败：real={real_c}，期望 ['GONE.SZ','NEW.SZ']")
+    # 边界：正好等于 cutoff 当天 ⇒ 不算长期（保守）
+    if _split_by_marks(["EQ.SZ"], {"EQ.SZ": datetime(2026, 9, 18, 15, 0)}, cutoff)[1]:
+        bad.append("⑥ 边界错：data_last == cutoff 不该判长期无数据")
+
+    print("分钟腾讯日更自检：7 例")
     if bad:
         for b in bad:
             print("  ✗ " + b)
         print("判读：FAIL")
         return 1
-    print("判读：PASS（主成功不碰备用 / 主失败备用命中且列序正确 / 两路皆失败 / 备用缺失 / to_frame 端到端）")
+    print("判读：PASS（主成功不碰备用 / 主失败备用命中且列序正确 / 两路皆失败 / 备用缺失 / "
+          "to_frame 端到端 / 停牌分类三态 + 边界）")
     return 0
 
 
@@ -368,7 +436,9 @@ def main() -> int:
     ap.add_argument("--json", action="store_true", help="机器接口:末尾输出 JSON envelope")
     ap.add_argument("--no-failover", action="store_true",
                     help="关闭备用通道自动降级（缺省开启：主通道空返回/异常时走 分钟备用通道）")
-    ap.add_argument("--self-test", action="store_true", help="只跑降级链自检（不联网/不落盘）")
+    ap.add_argument("--self-test", action="store_true", help="只跑降级链+停牌分类自检（不联网/不落盘）")
+    ap.add_argument("--suspended-days", type=int, default=SUSPENDED_DAYS,
+                    help=f"长期无数据（停牌）判据的天数阈值（缺省 {SUSPENDED_DAYS}）")
     args = ap.parse_args()
 
     if args.self_test:
@@ -412,7 +482,7 @@ def main() -> int:
     log(f"沪深在市 {len(codes)} 只,并发 {JOBS} × {PAUSE}s"
         + ("" if args.no_failover else "（备用通道自动降级：开）"))
     t0 = time.time()
-    by_day, fails, via_backup = {}, [], []
+    by_day, fails, via_backup, no_data_day = {}, [], [], []
     fetcher = fetch_m1 if args.no_failover else fetch_m1_with_failover
     with ThreadPoolExecutor(JOBS) as ex:
         futs = {ex.submit(fetcher, c, missing): c for c in codes}
@@ -432,6 +502,8 @@ def main() -> int:
                 part = [r for r in rows if r[0][:8] == d]
                 if part:
                     by_day.setdefault(d, []).append(to_frame(code, part))
+                else:
+                    no_data_day.append((code, d))
             if k % 500 == 0:
                 log(f"  拉取 {k}/{len(codes)}  已用 {time.time()-t0:.0f}s")
 
@@ -452,9 +524,25 @@ def main() -> int:
             short_days.append((d, med, len(cnts)))
         log(f"  落地 {d}: {n:,} 行 / {len(frames)} 只（根数中位 {med}）")
     unlanded = [d for d in missing if not by_day.get(d)]
+    # 停牌/退市分类（2026-10-09 加）：把"长期无数据"从 fails 里摘出来单列 —— 否则每天都有
+    # 两只 *ST 停牌股把 rc 打成 1，**长期误报会训练人忽略告警**（本仓已有两次同型教训）。
+    suspended = []
+    if fails:
+        fails, suspended = classify_no_data(fails, missing[0], args.suspended_days)
     log(f"完成:落地 {len(by_day)} 日 / 失败 {len(fails)} 只 / 耗时 {time.time()-t0:.0f}s")
     if via_backup:
         log(f"  其中 {len(via_backup)} 只**由备用通道救回**（主通道空返回/异常；前 10: {via_backup[:10]}）")
+    if suspended:
+        log(f"  长期无数据（停牌/退市，> {args.suspended_days} 天，**不计失败**）"
+            f"{len(suspended)} 只: {suspended[:10]}")
+    if no_data_day:
+        # 2026-10-09 加：窗口里有别的交易日、但**目标日无该码** ⇒ 当天停牌/全天无成交。
+        # 此前这种码**既不进 fails 也不报**（静默少码）——实测 10-08 有 4 只（000582/000668/002388/300773，
+        # 源侧最后一根 bar = 202609301500 ⇒ 10-08 起停牌）。信息级，不计失败（日级判据由
+        # unlanded/short_days 承担），但必须**看得见**。
+        uniq = sorted({c for c, _ in no_data_day})
+        log(f"  当日无数据（停牌/全天无成交，不计失败）{len(uniq)} 只"
+            f"（明细 {len(no_data_day)} 条）: {uniq[:10]}")
     if fails:
         log(f"  失败(前 10): {fails[:10]}")
     if unlanded:
@@ -469,8 +557,15 @@ def main() -> int:
         "failed_codes": len(fails), "unlanded_days": unlanded,
         "short_days": short_days, "elapsed_s": round(time.time() - t0),
         "via_backup": len(via_backup), "failover": not args.no_failover,
+        "suspended_codes": len(suspended), "suspended_sample": suspended[:10],
+        "suspended_days": args.suspended_days,
+        "no_data_today": len({c for c, _ in no_data_day}),
+        "no_data_today_sample": sorted({c for c, _ in no_data_day})[:10],
     }, code="partial_fail",
         msg=(f"{len(fails)} 只拉取失败(前 10: {fails[:10]})"
+             + (f"；长期无数据(停牌) {len(suspended)} 只不计失败" if suspended else "")
+             + (f"；当日无数据 {len({c for c, _ in no_data_day})} 只不计失败"
+                if no_data_day else "")
              + (f"；未落地缺失日 {len(unlanded)} 个: {unlanded[:5]}" if unlanded else "")
              + (f"；根数偏少日 {short_days[:3]}" if short_days else "")))
     return 1 if bad else 0
