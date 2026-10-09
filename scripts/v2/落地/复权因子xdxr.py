@@ -259,7 +259,12 @@ def mode_extend(重算自: str | None = None):
         log(f"基线已到 {d0},无新交易日 ✓")
         return 0
     log(f"{'重算 ' + 重算自 if 重算自 else '延续 '}{prev_ref} → {work_days[-1]}（{len(work_days)} 日）")
-    log(f"延续 {d0} → {new_days[-1]}({len(new_days)} 日)")
+    # 🔴 2026-10-09 删除残留行 `log(f"延续 {d0} → {new_days[-1]}…")`：
+    # 它是 ASHARE-PIPE-02（11abd50, 2026-10-05）改口径时留下的**旧变量名** ——
+    # `new_days` 在该函数里从未定义 ⇒ **NameError 直接崩**，而这条路径要等"有新的待处理交易日"
+    # 才会走到，日更自 09-30 后一直没跑 ⇒ 潜伏到 2026-10-09 补数据时才炸，
+    # 且会把 ④ build-biz 连带打挂（丢行 100% 被拒 ⇒ T5 红）。同类"改口径留旧名"一律
+    # 由 `scripts\v2\质检\未定义名检查.py` 静态拦（见该脚本说明）。
 
     # xdxr 事件(全标的,每标的一次调用)
     api = xdxr_api()
