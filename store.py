@@ -33,7 +33,8 @@ _LOCK = threading.Lock()
 SCHEMA_SQL = [
     """CREATE TABLE IF NOT EXISTS accounts(
            strategy VARCHAR PRIMARY KEY, name VARCHAR, initial_capital DOUBLE,
-           created_at TIMESTAMP, note VARCHAR)""",
+           created_at TIMESTAMP, note VARCHAR,
+           strategy_file VARCHAR, universe VARCHAR, params VARCHAR)""",
     """CREATE TABLE IF NOT EXISTS fills(
            strategy VARCHAR, ts_code VARCHAR, side VARCHAR, date DATE, price DOUBLE,
            qty BIGINT, fee DOUBLE, note VARCHAR, created_at TIMESTAMP)""",
@@ -64,31 +65,64 @@ def connect(write: bool = True) -> duckdb.DuckDBPyConnection:
     if write:
         for sql in SCHEMA_SQL:
             con.execute(sql)
+        # 幂等升级（2026-10-09）：账户要记住"怎么建的"，run --all 才能复现每个账本
+        for col, typ in (("strategy_file", "VARCHAR"), ("universe", "VARCHAR"),
+                         ("params", "VARCHAR")):
+            con.execute(f"ALTER TABLE accounts ADD COLUMN IF NOT EXISTS {col} {typ}")
     return con
 
 
 # ---------------------------------------------------------------- 账户
 
-def ensure_account(strategy: str, capital: float | None = None, name: str = "", note: str = "") -> dict:
+def ensure_account(strategy: str, capital: float | None = None, name: str = "", note: str = "",
+                   strategy_file: str | None = None, universe=None, params=None) -> dict:
+    """建/取账户；**顺带回填"怎么建的"**（策略文件/池/参数）—— run --all 靠它复现每个账本。"""
+    uni = None if universe is None else json.dumps(universe, ensure_ascii=False)
+    prm = None if params is None else json.dumps(params, ensure_ascii=False)
     with _LOCK, connect() as con:
         row = con.execute("SELECT strategy, name, initial_capital FROM accounts WHERE strategy=?",
                           [strategy]).fetchone()
         if row is None:
-            con.execute("INSERT INTO accounts VALUES (?,?,?,?,?)",
-                        [strategy, name or strategy, float(capital if capital is not None else config.DEFAULT_CAPITAL),
-                         _now(), note])
-            row = (strategy, name or strategy,
-                   float(capital if capital is not None else config.DEFAULT_CAPITAL))
-        return {"strategy": row[0], "name": row[1], "initial_capital": float(row[2])}
+            con.execute("INSERT INTO accounts VALUES (?,?,?,?,?,?,?,?)",
+                        [strategy, name or strategy,
+                         float(capital if capital is not None else config.DEFAULT_CAPITAL),
+                         _now(), note, strategy_file, uni, prm])
+        else:
+            for col, val in (("strategy_file", strategy_file), ("universe", uni), ("params", prm)):
+                if val is not None:
+                    con.execute(f"UPDATE accounts SET {col}=? WHERE strategy=?", [val, strategy])
+        r = con.execute("SELECT strategy, name, initial_capital, strategy_file, universe, params "
+                        "FROM accounts WHERE strategy=?", [strategy]).fetchone()
+        return {"strategy": r[0], "name": r[1], "initial_capital": float(r[2]),
+                "strategy_file": r[3],
+                "universe": json.loads(r[4]) if r[4] else None,
+                "params": json.loads(r[5]) if r[5] else None}
+
+
+def list_accounts() -> list:
+    """全部账户（run --all 用）——按策略名排序，稳定输出。"""
+    con = connect(write=False)
+    try:
+        rows = con.execute("SELECT strategy, name, initial_capital, strategy_file, universe, params "
+                          "FROM accounts ORDER BY strategy").fetchall()
+        return [{"strategy": r[0], "name": r[1], "initial_capital": float(r[2]),
+                 "strategy_file": r[3],
+                 "universe": json.loads(r[4]) if r[4] else None,
+                 "params": json.loads(r[5]) if r[5] else None} for r in rows]
+    finally:
+        con.close()
 
 
 def get_account(strategy: str) -> dict | None:
     con = connect(write=False)
     try:
-        row = con.execute("SELECT strategy, name, initial_capital FROM accounts WHERE strategy=?",
-                          [strategy]).fetchone()
+        row = con.execute("SELECT strategy, name, initial_capital, strategy_file, universe, params "
+                          "FROM accounts WHERE strategy=?", [strategy]).fetchone()
         return None if row is None else {"strategy": row[0], "name": row[1],
-                                         "initial_capital": float(row[2])}
+                                         "initial_capital": float(row[2]),
+                                         "strategy_file": row[3],
+                                         "universe": json.loads(row[4]) if row[4] else None,
+                                         "params": json.loads(row[5]) if row[5] else None}
     finally:
         con.close()
 

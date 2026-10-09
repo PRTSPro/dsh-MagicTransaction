@@ -26,7 +26,8 @@ sys.path.insert(0, str(APP.parent))   # 让 import live 成立（包目录的父
 _TMP = tempfile.mkdtemp(prefix="live_test_")
 os.environ["LIVE_DATA"] = _TMP          # 隔离：测试台账写临时目录，绝不碰真实台账
 
-from live import advice, config, feeds, report as report_mod, signals as sig_mod, store  # noqa: E402
+from live import (advice, config, feeds, report as report_mod, review,  # noqa: E402
+                  signals as sig_mod, store)
 
 RESULTS: list[tuple[str, bool, str]] = []
 
@@ -123,6 +124,63 @@ def t_report_build():
 
 
 # ---------------------------------------------------------------- 需要 lake（--full）
+
+@case
+def t_account_provenance():
+    """账户必须记住"怎么建的"（策略文件/池/参数）—— run --all 靠它复现每个账本。"""
+    store.ensure_account("t9", 50000.0, strategy_file=r"E:\x\b2_lowvol.py",
+                         universe=["pool:b2_lowvol_800"], params={"stop_loss": -0.1})
+    a = store.get_account("t9")
+    assert a["strategy_file"].endswith("b2_lowvol.py"), a
+    assert a["universe"] == ["pool:b2_lowvol_800"], a
+    assert a["params"] == {"stop_loss": -0.1}, a
+    listed = {x["strategy"]: x for x in store.list_accounts()}
+    assert listed["t9"]["universe"] == ["pool:b2_lowvol_800"], listed["t9"]
+
+
+@case
+def t_backfill_eval():
+    """eval --backfill：把历史买入边沿补登进台账，再评出前向收益（否则新系统复盘恒为灰）。"""
+    from strategy.loader import load
+    from live import cli as live_cli
+    strat = load(str(config.STRATEGY_EXAMPLES / "b2_lowvol.py"))
+    store.ensure_account("t5", 100000.0, strategy_file=str(config.STRATEGY_EXAMPLES / "b2_lowvol.py"),
+                         universe=strat.config.get("universe"))
+    info = live_cli._backfill_signals("t5", strat, 30)
+    assert info["logged"] >= 1, info
+    assert "20260908" in info["signal_days"], info
+    got = store.signals_on("t5", "20260908")
+    assert got and got[0]["kind"] == "buy_candidate" and got[0]["ts_code"] == "000723.SZ", got
+    res = review.evaluate("t5", info["bars"], 20)
+    row = res["rows"][0]
+    assert abs(row["entry"] - 3.85) < 1e-6, row          # 次一交易日开盘（09-09）
+    assert row["d1"] is not None and row["mae"] is not None, row
+
+
+@case
+def t_doctor_judges():
+    """doctor 的三条关键判据必须真的会红：水位、除权覆盖、池覆盖。"""
+    import duckdb
+    from pathlib import Path as _P
+    biz = feeds.latest_trade_day()
+    ind = feeds.ind_latest_day()
+    assert ind >= biz, (ind, biz)
+    files = sorted((config.ROOT / "parquet_v2" / "xdxr").glob("*.parquet"))
+    assert files, "xdxr 事件表缺失"
+    mx = duckdb.connect().execute(
+        f"SELECT max(ex_date) FROM read_parquet('{files[-1].as_posix()}')").fetchone()[0]
+    assert str(mx) >= biz, f"除权事件表落后：{mx} < {biz}"
+    from lakedb import lake_attach
+    con = duckdb.connect(":memory:")
+    try:
+        lake_attach(con, "pools", ro=True, use=False)
+        rows = con.execute("SELECT pool, max(COALESCE(CAST(valid_to AS VARCHAR), '9999-12-31')) "
+                           "FROM pool.pool_members GROUP BY 1").fetchall()
+    finally:
+        con.close()
+    for pool, end in rows:
+        assert str(end).replace("-", "") >= biz, f"池 {pool} 区间末端 {end} < {biz}（未刷新？）"
+
 
 ORACLE_SQL = """
   WITH iv AS (SELECT ts_code, valid_from, valid_to FROM pool.pool_members WHERE pool='b2_lowvol_800'),
@@ -233,11 +291,12 @@ def t_late_fills_excluded():
 def main(argv: list[str]) -> int:
     full = "--full" in argv
     print(f"apps/live 测试（{'full' if full else '快档'}；隔离目录 {_TMP}）")
-    fast = [t_store_roundtrip, t_idempotent_logs, t_report_build]
+    fast = [t_store_roundtrip, t_idempotent_logs, t_report_build, t_account_provenance]
     for t in fast:
         t()
     if full:
-        for t in (t_parity_oracle, t_advice_overdue, t_late_fills_excluded):
+        for t in (t_parity_oracle, t_advice_overdue, t_late_fills_excluded,
+                  t_backfill_eval, t_doctor_judges):
             t()
     else:
         print("  · 跳过需要 lake 的 3 例（--full 开启：双实现对拍/出场计划/未来成交隔离）")

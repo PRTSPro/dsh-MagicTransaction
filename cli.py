@@ -31,8 +31,8 @@ COMMANDS = ("init", "strategies", "buy", "sell", "cash", "positions", "run", "re
             "eval", "logs", "doctor")
 _VALUE_FLAGS = ("--strategy", "--file", "--capital", "--name", "--code", "--date", "--price",
                 "--qty", "--fee", "--note", "--amount", "--kind", "--window", "--limit",
-                "--pool", "--account")
-_BOOL_FLAGS = ("--json", "--force", "--no-report")
+                "--pool", "--account", "--days")
+_BOOL_FLAGS = ("--json", "--force", "--no-report", "--all", "--backfill")
 
 
 class BadArgs(Exception):
@@ -135,9 +135,13 @@ def _unlock(p: Path) -> None:
 
 def cmd_init(opts: dict, as_json: bool) -> int:
     name, path = _resolve_strategy_opt(opts, "init")
+    from strategy.loader import load
+    strat = load(path)
     cap = float(opts.get("--capital", config.DEFAULT_CAPITAL))
     book = _book(opts, name)
-    acct = store.ensure_account(book, cap, name=opts.get("--name", book))
+    acct = store.ensure_account(book, cap, name=opts.get("--name", book),
+                                strategy_file=path, universe=strat.config.get("universe"),
+                                params=strat.params)
     _register(name, path)
     data = {"strategy": name, "book": book, "strategy_file": path, "account": acct,
             "data_dir": str(config.DATA_DIR), "db": str(config.DB_PATH)}
@@ -209,9 +213,9 @@ def cmd_positions(opts: dict, as_json: bool) -> int:
     return 0
 
 
-def cmd_run(opts: dict, as_json: bool) -> int:
+def _run_book(opts: dict, name: str, path: str, as_json: bool, emit: bool = True):
+    """单账本盘后闭环（run 与 run --all 共用）。返回 (rc, payload)。"""
     t0 = time.perf_counter()
-    name, path = _resolve_strategy_opt(opts, "run")
     book = _book(opts, name)
     _register(name, path)
     acct = store.ensure_account(book)
@@ -220,15 +224,18 @@ def cmd_run(opts: dict, as_json: bool) -> int:
 
     gate = feeds.gate(target)
     if not gate["ok"]:
-        return _fail("run", "no_data", "；".join(gate["notes"]), as_json, 1)
+        return _fail("run", "no_data", "；".join(gate["notes"]), as_json, 1), None
 
     lock = None
     try:
-        lock = _lock("run")
+        lock = _lock(f"run_{book}")
         from strategy.loader import load
         strat = load(path)
         if opts.get("--pool"):
             strat.config["universe"] = [s.strip() for s in opts["--pool"].split(",") if s.strip()]
+        # 记住"这个账本是怎么建的"（策略文件 + 生效池 + 参数）—— run --all 靠它复现
+        store.ensure_account(book, strategy_file=path, universe=strat.config.get("universe"),
+                             params=strat.params)
 
         # ---- ① 信号（只出信号，不出撮合）----
         mat = feeds.materialize(strat, target)
@@ -344,11 +351,51 @@ def cmd_run(opts: dict, as_json: bool) -> int:
                  f"暂停开仓 {'是' if sug['blocks'] else '否'}；持仓 {len(pos)} 只；"
                  f"回撤 {dd_txt}\n"
                  f"报告：{paths['markdown']}")
-        _emit("run", payload, as_json, human)
-        return 0
+        if emit:
+            _emit("run", payload, as_json, human)
+        return 0, payload
     finally:
         if lock is not None:
             _unlock(lock)
+
+
+def cmd_run(opts: dict, as_json: bool) -> int:
+    """盘后闭环：单账本（--strategy）或**全部已登记账本**（--all，给日更后自动化用）。"""
+    if opts.get("--all"):
+        rows = store.list_accounts()
+        if not rows:
+            return _fail("run", "no_data", "台账里没有任何账户（先 live init --strategy ...）", as_json, 1)
+        reg = config.load_registry()
+        out, rc_all = [], 0
+        for a in rows:
+            book = a["strategy"]
+            try:
+                path = a.get("strategy_file") or reg.get(book) or config.resolve_strategy(book)
+            except FileNotFoundError as e:
+                out.append({"book": book, "ok": False, "error": str(e)}); rc_all = 1; continue
+            sub = dict(opts); sub.pop("--all", None)
+            sub["--strategy"] = path; sub["--account"] = book
+            if a.get("universe"):        # 池/标的也复现（同一策略文件可用不同池跑不同账本）
+                sub["--pool"] = ",".join(str(u) for u in a["universe"])
+            code, payload = _run_book(sub, book, path, as_json, emit=False)
+            ok = code == 0
+            rc_all = rc_all or (0 if ok else 1)
+            d = payload or {}
+            out.append({"book": book, "ok": ok, "date": d.get("date"),
+                        "candidates": len(d.get("candidates") or []),
+                        "exit_suggests": len(((d.get("suggestions") or {}).get("sells")) or []),
+                        "positions": len(d.get("positions") or []),
+                        "report": ((d.get("report") or {}).get("markdown"))})
+        human = report_mod.table(["账本", "结论", "日期", "候选", "退出建议", "持仓", "报告"],
+                                 [[r["book"], "✓" if r["ok"] else "✗", r.get("date") or "—",
+                                   r.get("candidates", "—"), r.get("exit_suggests", "—"),
+                                   r.get("positions", "—"), r.get("report") or (r.get("error") or "—")]
+                                  for r in out])
+        _emit("run", {"all": out, "verdict": "PASS" if rc_all == 0 else "FAIL"}, as_json, human)
+        return rc_all
+    name, path = _resolve_strategy_opt(opts, "run")
+    rc, _payload = _run_book(opts, name, path, as_json)
+    return rc
 
 
 def cmd_report(opts: dict, as_json: bool) -> int:
@@ -369,12 +416,49 @@ def cmd_report(opts: dict, as_json: bool) -> int:
     return 0
 
 
+def _backfill_signals(book: str, strat, days: int) -> dict:
+    """把最近 N 个交易日的**买入边沿**补登进信号台账（物化一次、扫一遍，逐日切片）。
+
+    为什么需要：eval 只评"已 run 并落台账"的信号 —— 系统刚上线时台账是空的，
+    复盘灯色恒为灰（2026-10-09 实测：首次 eval 无样本）。参考系统用 `eval backfill` 解这个。
+    """
+    end = feeds.latest_trade_day()
+    mat = feeds.materialize(strat, end)
+    scan = sig_mod.run_signal_scan(strat, mat["bars"], mat["ind_sql"],
+                                   config.WORK_DIR / book / end)
+    tdays = feeds.trading_days(mat["bars"], end=feeds._iso(end))[-int(days):]
+    total, hit_days = 0, []
+    for iso in tdays:
+        d8 = iso.replace("-", "")
+        cand = sig_mod.entry_candidates(scan["decisions"], d8)
+        if not len(cand):
+            continue
+        px = feeds.day_frame(mat["bars"], d8, list(cand["ts_code"]))
+        rows = []
+        for r in cand.itertuples(index=False):
+            hit = px.loc[px["ts_code"] == r.ts_code]
+            rows.append({"ts_code": r.ts_code, "kind": "buy_candidate",
+                         "payload": {"ts_code": r.ts_code, "source": "backfill",
+                                     "raw_close": (float(hit.iloc[0]["raw_close"])
+                                                   if len(hit) else None)}})
+        store.log_signals(book, d8, rows)
+        total += len(rows); hit_days.append(d8)
+    return {"days": len(tdays), "logged": total, "signal_days": hit_days,
+            "bars": mat["bars"], "end": end}
+
+
 def cmd_eval(opts: dict, as_json: bool) -> int:
     name, path = _resolve_strategy_opt(opts, "eval")
     book = _book(opts, name)
     from strategy.loader import load
     strat = load(path)
     window = int(opts.get("--window", 20))
+    backfill = None
+    if opts.get("--backfill"):
+        backfill = _backfill_signals(book, strat, int(opts.get("--days", 60)))
+        print(f"[backfill] 最近 {backfill[chr(39)+chr(39)] if False else backfill['days']} 个交易日"
+              f"补登买入边沿 {backfill['logged']} 条（截至 {backfill['end']}）",
+              file=sys.stderr if as_json else sys.stdout)
     # 复用最近一次 run 的 bars（覆盖不足则重新物化）
     latest = None
     wdir = config.WORK_DIR / book
@@ -389,6 +473,7 @@ def cmd_eval(opts: dict, as_json: bool) -> int:
         mat = feeds.materialize(strat, feeds.latest_trade_day())
         latest = mat["bars"]
     res = review.evaluate(book, latest, window)
+    res["backfill"] = backfill
     human = (f"复盘 {book}（窗口 {window} 日；灯色 {res['light']['color']}）：\n" +
              report_mod.table(["信号日", "候选", "已评", "次日胜率", "次日均值", "窗口均值"],
                               [[s["date"], s.get("n"), s.get("evaluated", "—"),
@@ -433,11 +518,22 @@ def cmd_doctor(opts: dict, as_json: bool) -> int:
     except Exception as e:                            # noqa: BLE001
         add("水位", False, f"{type(e).__name__}: {e}")
 
-    # 除权事件表（recon 结论：引擎侧无守门，实盘必须自己判）
+    # 除权事件表（recon 结论：引擎侧 ca.rs **无守门、缺失静默降级** ⇒ 实盘必须自己判）
     try:
+        import duckdb as _dd
         xdir = config.ROOT / "parquet_v2" / "xdxr"
         files = sorted(xdir.glob("*.parquet"))
-        add("除权事件表 parquet_v2/xdxr", len(files) > 0, f"{len(files)} 个年文件：{[f.name for f in files[-3:]]}")
+        add("除权事件表 parquet_v2/xdxr", bool(files),
+            f"{len(files)} 个年文件：{[f.name for f in files[-3:]]}")
+        if files:
+            mx = _dd.connect().execute(
+                f"SELECT max(ex_date) FROM read_parquet('{files[-1].as_posix()}')").fetchone()[0]
+            biz_d = feeds.latest_trade_day()
+            add("除权事件表覆盖", str(mx) >= biz_d,
+                f"{files[-1].name} 最新 ex_date={mx} / 最新交易日={biz_d}"
+                + ("" if str(mx) >= biz_d else "（事件表落后：③ 复权因子xdxr.py 可能没跑）"))
+            age = (time.time() - files[-1].stat().st_mtime) / 86400.0
+            add("除权落地活跃度", age <= 30, f"最新年文件 mtime {age:.1f} 天前", level="warn")
     except Exception as e:                            # noqa: BLE001
         add("除权事件表", False, f"{type(e).__name__}: {e}")
 
@@ -454,6 +550,26 @@ def cmd_doctor(opts: dict, as_json: bool) -> int:
                 else "无 manage（本策略不出退出建议）", level="warn")
             pos = store.positions(book)               # 卖出超过持仓会抛错
             add("台账一致", True, f"持仓 {len(pos)} 只，成交 {len(store.fills(book))} 笔")
+            uni = strat.config.get("universe") or []
+            pools = [str(u).split(":", 1)[1] for u in (uni if isinstance(uni, list) else [uni])
+                     if str(u).startswith("pool:")]
+            if pools:
+                import duckdb as _dd2
+                con = _dd2.connect(":memory:")
+                try:
+                    config.lake_attach(con, config.POOL_KEY, alias="pool")
+                    lit = ",".join("'" + q.replace("'", "''") + "'" for q in pools)
+                    rows = con.execute(
+                        "SELECT pool, max(COALESCE(CAST(valid_to AS VARCHAR), '9999-12-31')) "
+                        f"FROM pool.pool_members WHERE pool IN ({lit}) GROUP BY 1").fetchall()
+                finally:
+                    con.close()
+                biz_d = feeds.latest_trade_day()
+                for pool, mx in rows:
+                    mx8 = str(mx).replace("-", "")   # 池库是 DATE（2026-10-31）、水位是 YYYYMMDD —— 必须先归一
+                    add(f"池覆盖 {pool}", mx8 >= biz_d,
+                        f"成分区间末端 {mx} / 最新交易日 {biz_d}"
+                        + ("" if mx8 >= biz_d else "（池未刷新：strategy pool refresh）"))
             acct = store.get_account(book)
             add("账户存在", acct is not None, json.dumps(acct, ensure_ascii=False) if acct else "未初始化（先 live init）")
         except Exception as e:                        # noqa: BLE001
