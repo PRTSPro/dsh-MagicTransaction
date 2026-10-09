@@ -40,6 +40,19 @@ sys.path.insert(0, r"E:\A-data\scripts\v2")
 from lakedb import notify_backup                         # noqa: E402
 from 交易日历 import load_calendar_or_exit               # noqa: E402
 
+# 备用通道（2026-10-09 接入**自动降级**）：主通道（腾讯 mkline）连续空返回/异常时，
+# 自动改用 分钟备用通道.fetch_m1_any（腾讯/东财双源依次尝试）。此前该模块**只被
+# 通道巡检.py 用来探活**，日更主链失败只记 fails 并 rc=1 ⇒「两通道任一可用即保底成立」
+# 一直是**手动保底**（配方 §①b 2026-10-01 review #55 登记）。此处把它接进主链。
+try:
+    from 分钟备用通道 import fetch_m1_any                # noqa: E402
+except Exception as _e_backup:                           # noqa: BLE001
+    fetch_m1_any = None
+    _BACKUP_IMPORT_ERR = str(_e_backup)
+else:
+    _BACKUP_IMPORT_ERR = ""
+_ORIG_BACKUP = fetch_m1_any          # 自检里会临时替换，跑完复原
+
 ROOT = Path(r"E:\A-data")
 OUT_DIR = ROOT / "parquet_v2" / "1min"
 META_DIR = ROOT / "元数据"
@@ -189,6 +202,103 @@ def fetch_m1(code, want_days):
     return out
 
 
+def _from_backup(code, want_days):
+    """备用通道取数 → 与 `fetch_m1` **同构**的 6 元组列表；不可用/无数据返回 None。
+
+    列序对齐（两模块同源腾讯怪序 O/C/H/L）：
+      `分钟备用通道` 返回 (d8, hm, o, h, l, c, vol手)
+      `分钟腾讯日更` 需要 (ts=YYYYMMDDHHMM, o, h, l, c, vol手)
+    """
+    if fetch_m1_any is None:
+        log(f"  {code} 备用通道不可用（import 失败：{_BACKUP_IMPORT_ERR[:60]}）")
+        return None
+    try:
+        ch, rows = fetch_m1_any(code, want_days)
+    except Exception as e:                                # noqa: BLE001
+        log(f"  {code} 备用通道异常: {str(e)[:80]}")
+        return None
+    if not rows:
+        return None
+    log(f"  {code} 主通道失败 → **备用通道 {ch}** 命中 {len(rows)} 根")
+    return [(str(r[0]) + str(r[1]), r[2], r[3], r[4], r[5], r[6]) for r in rows]
+
+
+def fetch_m1_with_failover(code, want_days):
+    """主通道 →（**仅当主通道判失败**时）备用通道。返回 (rows, channel)。
+
+    ⚠️ 语义边界（刻意保持与修复前一致）：`fetch_m1` 返回**空列表**表示"拿到了数据但目标日
+    不在 800 根窗口内"（如停牌股/窗口外），**不算失败**、也**不触发**降级；只有 `None`
+    （空返回 ×4 或异常）才降级 —— 避免把停牌股误记成 fails 而让日更恒红。
+    """
+    out = fetch_m1(code, want_days)
+    if out is not None:
+        return out, "tencent"
+    out = _from_backup(code, want_days)
+    return (out, "backup") if out is not None else (None, None)
+
+
+def self_test() -> int:
+    """降级链自检（不联网、不落盘；`--self-test`）。
+
+    验牙口径：把 `fetch_m1_with_failover` 里的 `_from_backup` 调用删掉 ⇒ 本自检 FAIL。
+    """
+    global fetch_m1
+    bad = []
+    d8, hm = "20260930", "0931"
+    row7 = (d8, hm, 10.0, 10.5, 9.9, 10.2, 123)      # (d8, hm, o, h, l, c, vol手)
+    real = fetch_m1
+
+    # ① 主通道成功 ⇒ 不碰备用（备用故意设成会炸）
+    fetch_m1 = lambda c, d: [("202609300931", 1.0, 1.0, 1.0, 1.0, 1)]
+    globals()["fetch_m1_any"] = lambda c, d: (_ for _ in ()).throw(RuntimeError("不该被调用"))
+    rows, ch = fetch_m1_with_failover("600519.SH", [d8])
+    if ch != "tencent" or not rows:
+        bad.append(f"① 主通道成功时应返回 tencent，实得 ({ch}, {rows})")
+
+    # ② 主通道失败 + 备用命中 ⇒ 6 元组且 ts 拼接正确
+    fetch_m1 = lambda c, d: None
+    globals()["fetch_m1_any"] = lambda c, d: ("east", [row7])
+    rows, ch = fetch_m1_with_failover("600519.SH", [d8])
+    want = [("202609300931", 10.0, 10.5, 9.9, 10.2, 123)]
+    if ch != "backup":
+        bad.append(f"② 主失败备用命中时应返回 backup，实得 {ch}")
+    if rows != want:
+        bad.append(f"② 列序/时间戳拼接错：实得 {rows}，期望 {want}")
+
+    # ③ 两路都失败 ⇒ (None, None)（保持 fails 计数语义）
+    globals()["fetch_m1_any"] = lambda c, d: (None, [])
+    rows, ch = fetch_m1_with_failover("600519.SH", [d8])
+    if (rows, ch) != (None, None):
+        bad.append(f"③ 两路皆失败应返回 (None, None)，实得 ({rows}, {ch})")
+
+    # ④ 备用 import 不可用 ⇒ 主失败仍是 (None, None)，不抛
+    globals()["fetch_m1_any"] = None
+    rows, ch = fetch_m1_with_failover("600519.SH", [d8])
+    if (rows, ch) != (None, None):
+        bad.append(f"④ 备用模块缺失应安全降级为 (None, None)，实得 ({rows}, {ch})")
+
+    # ⑤ 备用命中后必须能被 to_frame 吃下（列契约端到端）
+    globals()["fetch_m1_any"] = lambda c, d: ("east", [row7])
+    rows, _ = fetch_m1_with_failover("600519.SH", [d8])
+    try:
+        df = to_frame("600519.SH", rows)
+        if len(df) != 1 or df.iloc[0]["ts_code"] != "600519.SH":
+            bad.append(f"⑤ to_frame 吃不下备用行：{df}")
+    except Exception as e:                                # noqa: BLE001
+        bad.append(f"⑤ to_frame 对备用行报错：{type(e).__name__}: {e}")
+
+    fetch_m1 = real
+    globals()["fetch_m1_any"] = _ORIG_BACKUP
+    print("分钟腾讯日更降级链自检：5 例")
+    if bad:
+        for b in bad:
+            print("  ✗ " + b)
+        print("判读：FAIL")
+        return 1
+    print("判读：PASS（主成功不碰备用 / 主失败备用命中且列序正确 / 两路皆失败 / 备用缺失 / to_frame 端到端）")
+    return 0
+
+
 def to_frame(code, rows):
     """条目 → 标准切片行;vol 手→股;amount=vol_股×close(估算)"""
     recs = []
@@ -256,7 +366,13 @@ def main() -> int:
     ap.add_argument("--日期", type=str, default="", help="强制回补指定交易日(逗号分隔)")
     ap.add_argument("--验证", type=str, default="", help="与已入库切片逐值比对")
     ap.add_argument("--json", action="store_true", help="机器接口:末尾输出 JSON envelope")
+    ap.add_argument("--no-failover", action="store_true",
+                    help="关闭备用通道自动降级（缺省开启：主通道空返回/异常时走 分钟备用通道）")
+    ap.add_argument("--self-test", action="store_true", help="只跑降级链自检（不联网/不落盘）")
     args = ap.parse_args()
+
+    if args.self_test:
+        return self_test()
 
     if args.验证:
         # 判据决定退出码（2026-10-02 审查 A6 修）：原先恒 return 0，
@@ -293,17 +409,25 @@ def main() -> int:
         return 1
 
     codes = universe()
-    log(f"沪深在市 {len(codes)} 只,并发 {JOBS} × {PAUSE}s")
+    log(f"沪深在市 {len(codes)} 只,并发 {JOBS} × {PAUSE}s"
+        + ("" if args.no_failover else "（备用通道自动降级：开）"))
     t0 = time.time()
-    by_day, fails = {}, []
+    by_day, fails, via_backup = {}, [], []
+    fetcher = fetch_m1 if args.no_failover else fetch_m1_with_failover
     with ThreadPoolExecutor(JOBS) as ex:
-        futs = {ex.submit(fetch_m1, c, missing): c for c in codes}
+        futs = {ex.submit(fetcher, c, missing): c for c in codes}
         for k, fut in enumerate(as_completed(futs), 1):
             code = futs[fut]
-            rows = fut.result()
+            got = fut.result()
+            if args.no_failover:
+                rows, chan = got, "tencent"
+            else:
+                rows, chan = got
             if rows is None:
                 fails.append(code)
                 continue
+            if chan == "backup":
+                via_backup.append(code)
             for d in missing:
                 part = [r for r in rows if r[0][:8] == d]
                 if part:
@@ -329,6 +453,8 @@ def main() -> int:
         log(f"  落地 {d}: {n:,} 行 / {len(frames)} 只（根数中位 {med}）")
     unlanded = [d for d in missing if not by_day.get(d)]
     log(f"完成:落地 {len(by_day)} 日 / 失败 {len(fails)} 只 / 耗时 {time.time()-t0:.0f}s")
+    if via_backup:
+        log(f"  其中 {len(via_backup)} 只**由备用通道救回**（主通道空返回/异常；前 10: {via_backup[:10]}）")
     if fails:
         log(f"  失败(前 10): {fails[:10]}")
     if unlanded:
@@ -342,6 +468,7 @@ def main() -> int:
         "landed_days": len(by_day), "rows": n_rows,
         "failed_codes": len(fails), "unlanded_days": unlanded,
         "short_days": short_days, "elapsed_s": round(time.time() - t0),
+        "via_backup": len(via_backup), "failover": not args.no_failover,
     }, code="partial_fail",
         msg=(f"{len(fails)} 只拉取失败(前 10: {fails[:10]})"
              + (f"；未落地缺失日 {len(unlanded)} 个: {unlanded[:5]}" if unlanded else "")
