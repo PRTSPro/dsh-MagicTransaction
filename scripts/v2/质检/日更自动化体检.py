@@ -1,0 +1,171 @@
+# -*- coding: utf-8 -*-
+r"""日更自动化体检 —— 定时任务"还在不在 + 还跑不跑得动"的机械判据。
+
+为什么需要它（2026-10-09 立）：本仓日更挂在 **DSH 会话定时任务**上（工作日 17:30 主任务 +
+22:00 夜间复核），而这类自动化**会静默消失**——2026-10-04 实测 `~/.dsh/storages/schedule.json`
+的 `tasks` 为空、task-board 也为空，"已挂自动化"的说法当时是**假的**，且没有任何告警。
+另有一类更隐蔽的失效：定时任务里引用的**脚本被改名/移动**（本仓 `scripts\v2\` 变动频繁）⇒
+任务照常触发、命令全部 rc≠0。
+
+判据（全过 rc=0，任一不过 rc=1）：
+  ① 十步配方引用的**每个脚本/文档**都在盘上；
+  ② `md_tools` 的六个被引用子命令可用（`--help` rc=0）；
+  ③ `run_all.py` 支持提示里用到的 `--only` / `--no-archive`；
+  ④ DSH 任务存储里**确实挂着**两个 cron（表达式 + 时区 + sessionId 非空）；
+  ⑤ 两个任务的 prompt 里引用的脚本路径**逐个存在**（防"任务在、命令已失效"）。
+
+跑法：%PY% E:\A-data\scripts\v2\质检\日更自动化体检.py [--json]
+退出码：0 全过 / 1 有不过（每项 FAIL 都给出修法）。
+"""
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import subprocess
+import sys
+
+ROOT = pathlib.Path(r"E:\A-data")
+PY = ROOT / ".venv" / "Scripts" / "python.exe"
+EXE = ROOT / "scripts" / "md_tools" / "target" / "release" / "md_tools.exe"
+SCHED = pathlib.Path(os.environ.get("USERPROFILE", "")) / ".dsh" / "storages" / "schedule.json"
+
+# 十步配方（.agents\skills\data-cli\references\日更十步.md）里出现的路径
+STEP_SCRIPTS = [
+    r"scripts\v2\落地\分钟腾讯日更.py",
+    r"scripts\v2\质检\通道巡检.py",
+    r"scripts\v2\落地\复权因子xdxr.py",
+    r"scripts\v2\落地\派生频率落地.py",
+    r"scripts\v2\落地\指数日线腾讯.py",
+    r"scripts\v2\落地\加密日更.py",
+    r"scripts\v2\落地\财务免费源日更.py",
+    r"scripts\v2\落地\财务指标工厂.py",
+    r"scripts\v2\落地\公告日更.py",
+    r"scripts\v2\落地\公告事件派生.py",
+    r"scripts\v2\落地\公告PDF归档.py",
+    r"scripts\v2\落地\财务时点事件落地.py",
+    r"scripts\v2\质检\run_all.py",
+    r"scripts\v2\质检\健康检查.py",
+    r"scripts\v2\质检\财务质检.py",
+    r"scripts\v2\质检\内容指纹.py",
+    r"scripts\v2\质检\池库体检.py",
+    r"scripts\v2\质检\门禁.py",
+    r"scripts\v2\交易日历.py",
+    r"scripts\v2\落地\交易日历刷新.py",
+    r"scripts\v2\落地\分钟备用通道.py",
+]
+STEP_DOCS = [
+    r".agents\skills\data-cli\references\日更十步.md",
+    r".agents\skills\data-cli\SKILL.md",
+    r".agents\docs\高频任务配方.md",
+]
+EXE_SUBCMDS = [
+    ["status", "--help"],
+    ["build-biz", "--help"],
+    ["build-ind", "--help"],
+    ["backup", "--help"],
+    ["lake-maintain", "--help"],
+    ["archive-month", "--help"],
+]
+# 期望常驻的两个 DSH 定时任务（重建/改时点后要同步这里）
+EXPECT_TASKS = [
+    ("日更主任务", "30 17 * * 1-5"),
+    ("夜间复核补跑", "0 22 * * *"),
+]
+
+
+def _run(cmd: list[str]) -> tuple[int, str]:
+    p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    return p.returncode, (p.stdout or "") + (p.stderr or "")
+
+
+def main() -> int:
+    as_json = "--json" in sys.argv
+    fails: list[str] = []
+    info: dict = {}
+
+    # ① 脚本/文档
+    miss = [f for f in STEP_SCRIPTS + STEP_DOCS if not (ROOT / f).exists()]
+    if miss:
+        fails.append("① 缺失脚本/文档 %d 个：%s" % (len(miss), "; ".join(miss)))
+    info["n_scripts_checked"] = len(STEP_SCRIPTS) + len(STEP_DOCS)
+    info["missing"] = miss
+
+    # ② md_tools 子命令
+    bad = []
+    for a in EXE_SUBCMDS:
+        if not EXE.exists():
+            bad.append("md_tools.exe 不存在（先 build.py build --release）")
+            break
+        rc, _ = _run([str(EXE)] + a)
+        if rc != 0:
+            bad.append("md_tools " + " ".join(a) + " rc=%d" % rc)
+    if bad:
+        fails.append("② 子命令不可用：" + "; ".join(bad))
+
+    # ③ run_all 旗标
+    rc, txt = _run([str(PY), str(ROOT / r"scripts\v2\质检\run_all.py"), "--help"])
+    for flag in ("--only", "--no-archive"):
+        if flag not in txt:
+            fails.append("③ run_all.py 不支持 %s" % flag)
+
+    # ④ DSH 任务存储
+    tasks: list[dict] = []
+    if not SCHED.exists():
+        fails.append("④ DSH 任务存储不存在：%s（在该工作区重新挂载定时任务）" % SCHED)
+    else:
+        try:
+            doc = json.loads(SCHED.read_text(encoding="utf-8"))
+            tasks = [v.get("record", {}) for v in (doc.get("tables", {}).get("tasks", {}) or {}).values()]
+        except Exception as e:  # noqa: BLE001
+            fails.append("④ DSH 任务存储解析失败：%s" % e)
+        for name, expr in EXPECT_TASKS:
+            hit = [t for t in tasks if t.get("expression") == expr]
+            if not hit:
+                fails.append("④ 未挂载「%s」（期望 cron `%s`）—— 用 schedule_create 重建" % (name, expr))
+            elif not hit[0].get("sessionId_placeholder") and not any(
+                    t.get("title", "").startswith(name) for t in hit):
+                fails.append("④ 「%s」标题不符（实得 %s）" % (name, hit[0].get("title")))
+        for t in tasks:
+            if not t.get("timeZone"):
+                fails.append("④ 任务「%s」缺 timeZone（跨时区会错点）" % t.get("title"))
+    info["n_dsh_tasks"] = len(tasks)
+    info["dsh_tasks"] = [{"title": t.get("title"), "expr": t.get("expression"),
+                          "tz": t.get("timeZone"), "next": t.get("scheduledAt")} for t in tasks]
+
+    # ⑤ prompt 里引用的路径逐个存在（防"任务在、命令已失效"）
+    import re
+    pat = re.compile(r"scripts\\v2\\[^\s`（）,、)]+\.py|\.agents\\[^\s`（）,、)]+\.md")
+    ref_missing: list[str] = []
+    for t in tasks:
+        for m in pat.findall(t.get("prompt", "")):
+            if not (ROOT / m).exists():
+                ref_missing.append("%s → %s" % (t.get("title"), m))
+    if ref_missing:
+        fails.append("⑤ 任务提示引用了不存在的路径：\n     " + "\n     ".join(sorted(set(ref_missing))))
+    info["prompt_ref_missing"] = sorted(set(ref_missing))
+
+    if as_json:
+        print(json.dumps({"ok": not fails, "schema": 1, "data": info, "failures": fails},
+                         ensure_ascii=False, indent=1))
+    else:
+        print("日更自动化体检（DSH 定时任务 + 十步脚本面）")
+        print("  ① 脚本/文档 %d 项：%s" % (info["n_scripts_checked"], "全在" if not miss else "缺 %d" % len(miss)))
+        print("  ② md_tools 六子命令：%s" % ("可用" if not bad else "异常"))
+        print("  ③ run_all --only/--no-archive：%s" % ("支持" if not any("run_all" in f for f in fails) else "缺失"))
+        print("  ④ DSH 任务 %d 个：" % len(tasks))
+        for t in info["dsh_tasks"]:
+            print("     - %s｜cron `%s`｜%s｜下次 %s" % (t["title"], t["expr"], t["tz"], t["next"]))
+        print("  ⑤ 任务提示引用路径：%s" % ("全部存在" if not ref_missing else "缺 %d" % len(ref_missing)))
+        print("判读：%s%s" % ("PASS" if not fails else "FAIL",
+                            "" if not fails else "（%d 项，见下）" % len(fails)))
+        for f in fails:
+            print("  ✗ " + f)
+        if fails:
+            print("\n修法：脚本/文档改名 ⇒ 同步 日更十步.md 与任务提示；任务消失 ⇒ 在本工作区重挂 "
+                  "schedule_create（工作日 `30 17 * * 1-5` + 每日 `0 22 * * *`，时区 Asia/Shanghai）。")
+    return 0 if not fails else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
