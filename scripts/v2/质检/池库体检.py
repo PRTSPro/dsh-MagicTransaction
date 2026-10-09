@@ -42,6 +42,49 @@ EXPECT_INDEX_SIZE = {"000300": 300, "000905": 500, "000906": 800, "000852": 1000
 SAMPLE_DATES = ("2024-01-02", "2025-01-02", "2026-07-14")
 # pit 真伪对拍的两个时点（相隔足够远，真实时点池成员集必然变化）
 PIT_PROBE = ("2024-01-02", "2026-07-14")
+#: 规则池"多久没刷新"就提示（天）。触发式维护没有归属，这里给一条粗粒度看门狗。
+DEFAULT_MAX_AGE_DAYS = 30
+#: 池覆盖末端距今不足这么多天就提示（天）。滚动窗口型池（如月度池 b2_lowvol_800 覆盖到月末）
+#: 到期后消费侧会 `rejected`（alpha panel/bench 的覆盖守卫），提前一个月提醒才来得及刷。
+DEFAULT_COVERAGE_WARN_DAYS = 30
+OPEN_ENDED = date(9999, 12, 31)
+
+
+def pool_coverage_freshness(end: date | None, today: date,
+                            warn_days: int = DEFAULT_COVERAGE_WARN_DAYS):
+    """池覆盖末端的新鲜度 → ("open" | "ok" | "warn" | "expired", days_left|None)。
+
+    2026-10-09 加（用户要求"日更操作别缺漏"）：`pool_members` 的覆盖末端是**消费侧判据**——
+    `alpha panel/bench` 的覆盖守卫会因"窗口超出池覆盖"直接 rejected（fail-closed），
+    但那是"用到才报"。本函数把它提前成体检项：
+      · 末端 = 9999-12-31（开口，如 all_listed/csi*_pit）⇒ open，永不误报；
+      · 末端 < 今天 ⇒ expired（**已过期**，现在拿去跑就会被拒）；
+      · 距今 < warn_days ⇒ warn（**快到期**，滚动窗口型池需刷新）。
+    纯函数，`--self-test` 直接覆盖边界。
+    """
+    if end is None:
+        return "ok", None
+    if end >= OPEN_ENDED:
+        return "open", None
+    days_left = (end - today).days
+    if days_left < 0:
+        return "expired", days_left
+    if days_left < warn_days:
+        return "warn", days_left
+    return "ok", days_left
+
+
+def pool_refresh_age(updated_at, today: date, max_age_days: int = DEFAULT_MAX_AGE_DAYS):
+    """规则池 `updated_at` 距今多少天 → (days|None, level)。None=无时间戳。"""
+    if not updated_at:
+        return None, "unknown"
+    try:
+        d = date.fromisoformat(str(updated_at)[:10])
+    except ValueError:
+        return None, "unknown"
+    days = (today - d).days
+    return days, ("stale" if days > max_age_days else "ok")
+
 
 
 def _members_at(con, pool: str, d: str) -> set:
@@ -82,15 +125,17 @@ def _attach(con, db: str | None) -> str:
     return str(p)
 
 
-def audit(db: str | None = None) -> dict:
+def audit(db: str | None = None, max_age_days: int = DEFAULT_MAX_AGE_DAYS,
+          coverage_warn_days: int = DEFAULT_COVERAGE_WARN_DAYS) -> dict:
     con = duckdb.connect()
     db_desc = _attach(con, db)
     try:
         pools = con.execute(
-            "SELECT name, kind, pit, asof_date, description, source FROM pools "
+            "SELECT name, kind, pit, asof_date, description, source, updated_at FROM pools "
             "ORDER BY kind DESC, name").fetchall()
         out_pools, errors, warnings = [], [], []
-        for name, kind, pit, asof, desc, src in pools:
+        _today = date.today()
+        for name, kind, pit, asof, desc, src, updated_at in pools:
             n_seg, n_code, d0, d1 = con.execute(
                 "SELECT count(*), count(DISTINCT ts_code), min(valid_from), "
                 "max(COALESCE(valid_to, DATE '9999-12-31')) FROM pool_members "
@@ -99,6 +144,32 @@ def audit(db: str | None = None) -> dict:
                     "asof": str(asof) if asof else None,
                     "segments": int(n_seg), "codes": int(n_code),
                     "span": [str(d0), str(d1)], "source": src, "description": desc}
+            # ── 新鲜度两项（2026-10-09 加，用户要求"日更操作别缺漏"）────────────────
+            # ① 覆盖末端：滚动窗口型池（如 b2_lowvol_800 覆盖到月末）到期后，
+            #    消费侧 `alpha panel/bench` 的覆盖守卫会直接 rejected —— 提前一个月提示。
+            _end = None
+            if d1 is not None:
+                _end = d1 if isinstance(d1, date) else date.fromisoformat(str(d1)[:10])
+            cov_level, days_left = pool_coverage_freshness(_end, _today, coverage_warn_days)
+            item["coverage_end"] = str(_end) if _end else None
+            item["coverage_level"] = cov_level
+            item["coverage_days_left"] = days_left
+            if cov_level == "expired":
+                errors.append(
+                    f"{name}: 池覆盖**已过期**（末端 {_end}，距今 {-days_left} 天）——"
+                    "消费侧 alpha panel/bench 会 rejected；按 日更十步 触发式维护登记表刷新")
+            elif cov_level == "warn":
+                warnings.append(
+                    f"{name}: 池覆盖将在 {days_left} 天后到期（末端 {_end}）——"
+                    "滚动窗口型池（月度池等）请按期刷新，见 日更十步 登记表")
+            # ② 规则池刷新年龄：触发式维护没有归属 ⇒ 粗粒度看门狗（阈值可调，默认 30 天）
+            age_days, age_level = pool_refresh_age(updated_at, _today, max_age_days)
+            item["updated_at"] = str(updated_at) if updated_at else None
+            item["refresh_age_days"] = age_days
+            if kind == "rule" and age_level == "stale":
+                warnings.append(
+                    f"{name}: 规则池 {age_days} 天未刷新（> {max_age_days} 天）——"
+                    "触发式维护：元数据变更 / 财报季 / 月度 / 调样公告后，见 日更十步 登记表")
             # 池库卫生（2026-10-03 review doc-pool-probe-row）：
             # ① 规则池必须声明 pit=true —— 规则 SQL 由 index_cons_history 等**时点区间**驱动，
             #    pit=false 会让 universe_mode="daily" 的消费侧拿不到逐日成分却毫无提示；
@@ -251,12 +322,61 @@ def render_md(data: dict) -> str:
     return "\n".join(L) + "\n"
 
 
+def self_test() -> int:
+    """新鲜度两条判据的边界自检（不碰库；`--self-test`）。
+
+    验牙口径：把 `pool_coverage_freshness` 的 `expired` 分支改回 `ok` ⇒ 本自检 FAIL。
+    """
+    import datetime as _dt
+    today = _dt.date(2026, 10, 9)
+    cases = [
+        # (末端, warn_days, 期望 level, 期望 days_left)
+        (None, 30, "ok", None),
+        (_dt.date(9999, 12, 31), 30, "open", None),
+        (today + _dt.timedelta(days=31), 30, "ok", 31),
+        (today + _dt.timedelta(days=29), 30, "warn", 29),
+        (today, 30, "warn", 0),
+        (today - _dt.timedelta(days=1), 30, "expired", -1),
+        (today - _dt.timedelta(days=40), 30, "expired", -40),
+    ]
+    bad = []
+    for end, warn, want_level, want_days in cases:
+        got_level, got_days = pool_coverage_freshness(end, today, warn)
+        if (got_level, got_days) != (want_level, want_days):
+            bad.append(f"coverage_freshness({end}, warn={warn}) = ({got_level}, {got_days})"
+                       f"，期望 ({want_level}, {want_days})")
+    # 刷新年龄：30 天阈值
+    age_cases = [
+        ("2026-09-09 12:00:00", 30, "ok"),      # 30 天整 → 不算 stale
+        ("2026-09-08 12:00:00", 30, "stale"),   # 31 天
+        (None, 30, "unknown"),
+        ("坏时间戳", 30, "unknown"),
+    ]
+    for ua, max_age, want in age_cases:
+        days, level = pool_refresh_age(ua, today, max_age)
+        if level != want:
+            bad.append(f"refresh_age({ua!r}, {max_age}) level = {level}，期望 {want}（days={days}）")
+    print("池库体检自检：%d 例" % (len(cases) + len(age_cases)))
+    if bad:
+        for b in bad:
+            print("  ✗ " + b)
+        print("判读：FAIL")
+        return 1
+    print("判读：PASS（覆盖末端 open/ok/warn/expired 四态 + 刷新年龄 ok/stale/unknown 三态）")
+    return 0
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="池库体检（台账 + pit 真伪 + 区间守恒）")
+    ap = argparse.ArgumentParser(description="池库体检（台账 + pit 真伪 + 区间守恒 + 新鲜度）")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--out", help="另写 Markdown 台账到该路径")
     ap.add_argument("--db", help="池库 lake 目录（缺省 = 在役 ducklake_pools；"
                                  "给目录可体检 scratch/新建池库）")
+    ap.add_argument("--max-age-days", type=int, default=DEFAULT_MAX_AGE_DAYS,
+                    help=f"规则池多久未刷新就提示（缺省 {DEFAULT_MAX_AGE_DAYS} 天）")
+    ap.add_argument("--coverage-warn-days", type=int, default=DEFAULT_COVERAGE_WARN_DAYS,
+                    help=f"池覆盖末端距今不足多少天就提示（缺省 {DEFAULT_COVERAGE_WARN_DAYS} 天）")
+    ap.add_argument("--self-test", action="store_true", help="只跑新鲜度判据的边界自检")
     try:
         args = ap.parse_args()
     except SystemExit as e:
@@ -264,8 +384,10 @@ def main() -> int:
         # 2026-10-01 全项目 review：原 `return 2` 把 --help 也判成 bad_args，
         # 是 CLI接口规范 §6「-h/--help rc=0」在 36 个脚本里仅有的 2 例例外之一。
         return 0 if e.code in (0, None) else 2
+    if args.self_test:
+        return self_test()
     try:
-        data = audit(args.db)
+        data = audit(args.db, args.max_age_days, args.coverage_warn_days)
     except Exception as e:                                          # noqa: BLE001
         print(json.dumps({"schema": 1, "ok": False, "command": "池库体检",
                           "error": {"code": "error",
