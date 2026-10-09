@@ -72,6 +72,8 @@ apps/sim_train_rs/tests/fixtures/work/
 apps/sim_train/
 # ---- 策略层 Python 运行器（阶段 2 打样，Rust 转正走阶段 3；方案 工作区/策略层设计_20260923）----
 apps/strategy/
+# ---- 实盘信号台（2026-10-09 立项）：台账含**个人交易记录**，独立本地仓、永不推送 ----
+apps/live/
 
 # 2026-10-01 前：全测里 curve 的 next_seq 会推进 data/ 的 seq（当时的"只读"实为机器本地的
 # NTFS 属性，git 不记录，新克隆/快照恢复即失效）——零消费，untrack 止脏。

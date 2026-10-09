@@ -137,7 +137,7 @@ E:\A-data\scripts\md_tools\target\release\md_tools.exe lake-maintain      # ⑨b
 %PY% E:\A-data\scripts\v2\质检\加密质检.py                # ⑩a2 加密域质检（离线 C1~C7，秒级；--online 加抽样对拍）
 %PY% E:\A-data\scripts\v2\质检\健康检查.py                # ⑩b 健康检查（3 秒）
 %PY% E:\A-data\scripts\v2\质检\财务质检.py                # ⑩c 财务链路巡检
-%PY% E:\A-data\scripts\v2\质检\门禁.py --fast             # ⑩d 全项目门禁（14 个域：数据层 T1~T10 / 池库体检 / 加密域质检 / 技能体检 / 健康检查 / 财务质检（PIT 事件表）/ 落地脚本回归 / 策略层测试 / Rust test / Rust clippy / Rust fmt / 制品新鲜度 / 契约兼容性 / 内容指纹）
+%PY% E:\A-data\scripts\v2\质检\门禁.py --fast             # ⑩d 全项目门禁（`--fast` = 20 个域，另有非快档「数据层质检 T1~T10」共 21 域：池库体检 / 加密域质检 / 公告域质检 / 技能体检 / 数据层健康检查 / **lake 视图路径** / 财务质检（PIT 事件表）/ 落地脚本回归 / 未定义名检查 / 策略层测试（10 套件）/ Rust test / Rust clippy / Rust fmt / 制品新鲜度 / 内容指纹 / 契约兼容性 / 知识库域 / 知识库检索域 / 因子域 / 因子域交付档）
 %PY% E:\A-data\scripts\v2\质检\内容指纹.py --days 5     # ⑩e 内容指纹**写模式**（建档/重基线；⑩d 门禁用 --no-write 只比对）
 ```
 
@@ -156,6 +156,7 @@ E:\A-data\scripts\md_tools\target\release\md_tools.exe lake-maintain      # ⑨b
 | Rust 引擎 | `scripts\md_tools\` | `build-biz`（复权入库）/ `build-ind`（指标，默认输出 `ducklake_ind`）/ `query-ind`（现算）/ `archive-month`（月归档）/ `lake-maintain`（**lake 生命周期维护**：过期旧快照 + 清理无引用数据文件）/ `status`（全链路新鲜度聚合）/ `backup`（整仓快照：`snapshot\|list\|prune\|verify\|restore\|anchor\|auto\|hook`）/ `mirror`（**已退役**，子命令暂留）——全部支持 `--json`（envelope schema=1）+ 退出码 0/1/2/3，契约见 `.agents\docs\CLI接口规范.md` |
 | 应用 | `apps\sim_train\` | 交易模拟训练（CLI+终端控制台+Web 控制台 serve+操作台账 journal/watch+监督器 supervise.py）：逐日/分钟回放、同行情重练、指标形态训练；行情读业务层 lake（config.py `connect_v2()`）、指标读 `ducklake_ind\`（env SIM_TRAIN_DB_IND 可覆盖指定库；指 `*.duckdb` 走旧单体形态——**该文件已于 2026-09-29 删除，须先从快照恢复出旧库**；`mirror\` 镜像已退役，MVCC 下常驻只读不再阻塞写入方）|
 | 应用（策略层） | `apps\strategy\`（独立仓）+ `apps\strategy_rs\` | 策略层：Python 运行器（loader/ctx/runner + manage 两遍管线 + 回测产物 reports + 股票池 universe）+ Rust 撮合引擎/股票池 CLI（binary `strategy`，workspace 第四成员）；策略样例 `apps\strategy\examples\{ashare,crypto}\`（**分域**：A 股 / 加密，loader 强制校验），产物区 `报告\回测\`；数据源正本 **lake 直连双视图**（`pl["bars"]="lake"`，业务层现场装配：`open/high/low/close`=后复权做信号、`raw_*`=原始价做撮合/涨跌停/资金，无 `f_end` 缩放；`"lake2"` 为等价历史别名；`fin_sql` 财务 PIT 口径正本不变），**除权除息会计层默认开启**（`parquet_v2\xdxr\`；`--no-xdxr` 关闭），分钟级用 `bars_intraday="lake[:5min\|15min\|30min]"`（2009-01-05 起）；`bars="kline"` 与快照两件套均已退役；测试总入口 `tests\run_all.py`（**9 套件 309 例**，退出码可作门禁）；`python -m strategy …` 一律**须在 `E:\A-data\apps` 下运行**（否则 `No module named strategy`）|
+| 应用（实盘信号台） | `apps\live\`（独立仓） | **A 股实盘信号台**（2026-10-09 立项）：盘后跑（数据 17:30 入库后）产操作单 —— 候选清单 + 持仓退出建议（**跑策略自己的 `manage()`**，与回测同源）+ 组合风控读数 + T+1 复盘（纸面执行：次一交易日开盘买入 → d1/d5/d20/MFE/MAE，样本不足=灰灯）；**信号=建议、持仓=事实、不自动下单**；`python -m live init/buy/sell/cash/positions/run/report/eval/logs/doctor`（须在 `E:\A-data\apps` 下跑；`--json` schema=1、退出码 0/1/2/3）；台账 `data\live.duckdb`（成交=事实、持仓=派生；超卖/重复录入当场拒）、报告 `data\reports\<账户>\<日期>\操作单.md`；测试 `tests\run_all.py [--full]`（含**独立 SQL oracle 对拍**：live 候选 == 源表复算）；设计正本 `.agents\docs\实盘系统设计.md` |
 
 Rust 引擎源码改动后：`%PY% scripts\md_tools\build.py build --release`（增量 6.6 秒 / no-op 0.6 秒）。
 

@@ -57,6 +57,16 @@ GATES = [
      str(ROOT / "scripts" / "v2" / "质检"), "frontmatter/引用/行数/镜像/手工副本一致", True),
     ("数据层健康检查", [str(ROOT / "scripts" / "v2" / "质检" / "健康检查.py")],
      str(ROOT / "scripts" / "v2" / "质检"), "磁盘内存/新鲜度/坏文件/挂载层注册表一致", True),
+    # 2026-10-09 新增（第 20 域）：**lake 视图路径** —— 迁 E 盘时 catalog 是整目录带过来的，
+    # 而**视图 SQL 里的绝对路径不会被迁移改写**：biz 的 raw_adj_factor/raw_1min/财务九表 +
+    # idx 的 raw_index_day 共 12 个视图长期仍指 F:/A-data（迁库前冻结副本，止于 09-30）。
+    # 后果完全静默：bars="lake" 装配是 JOIN biz.raw_adj_factor（apps\strategy\sources.py:558）
+    # ⇒ 因子缺的日子**整日消失** —— 实测 2026-10-08（day_adj 5,205 行）在框架装配里
+    # max(d8)=20260930，而 T1~T10 / 健康检查 / 契约兼容性**没有一个域会红**。
+    # 判据含自检（能红）：仓外路径 / 不存在的路径 / data_path 与 data_file 绝对路径。
+    ("lake 视图路径", [str(ROOT / "scripts" / "v2" / "质检" / "lake视图路径.py")],
+     str(ROOT / "scripts" / "v2" / "质检"),
+     "在役 lake 视图/数据文件路径只许引用本仓（迁库残留 F: 冻结副本即红，含判据自检）", True),
     # 2026-10-03 全项目 review 新增两个域：
     #  · 财务质检：MINE-02 指出它**不在门禁**（跑了没人管），而 C-3 的「PIT 事件级守恒」
     #    判据就落在它里面 —— 不进门禁等于新判据也没人跑；
