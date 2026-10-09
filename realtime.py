@@ -29,7 +29,8 @@ def _iso(date: str) -> str:
 
 def inject_day(bars_path: str, ind_path: str, snap, out_dir, target: str,
                pool_codes=None, ind_day_path: str | None = None,
-               compute_ind: bool = True) -> dict:
+               compute_ind: bool = True, partial: bool = False,
+               as_of: str | None = None) -> dict:
     """返回 {bars, ind, notes, n_injected, excluded_adj}（新产物路径 + 口径说明）。"""
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -120,7 +121,11 @@ def inject_day(bars_path: str, ind_path: str, snap, out_dir, target: str,
                   FROM read_parquet('{ind_path}')
                   UNION ALL SELECT * FROM ind_new
                   ORDER BY ts_code, time) TO '{ind_out}' (FORMAT PARQUET)""")
-        notes = [
+        notes = []
+        if partial:
+            notes.append(f"⚠ **盘中快照（截至 {as_of or '?'}）**：当天 bar 未走完 ⇒ 本单是**盘中预演**，"
+                         f"非收盘口径（收盘后请重跑）")
+        notes += [
             f"注入 {n_inj} 行（其中非当日池成分 {n_nouni} 行 in_universe=FALSE）",
             f"后复权价 = 原始价 × 上一交易日 adj_factor（当日因子 17:30 才有；**当日除权会失真**）",
             f"amount = vol × close（**估算**，源不提供成交额）",

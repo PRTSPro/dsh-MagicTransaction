@@ -79,8 +79,12 @@ def fetch_day_bars(codes: list, date: str, *, retries: int = RETRIES,
             bars[code] = {**agg, "source": sources.get(code)}
         if progress:
             progress(i + 1, len(codes), code)
+    # 盘中判据：最后一根 1min 早于 15:00 ⇒ 当天 bar **未走完**（预演口径须显式声明）
+    last = max([v["last_hm"] for v in bars.values()], default="") if bars else ""
+    partial = bool(last) and last < "1500"
     return {"bars": bars, "missing": missing, "errors": errors, "sources": sources,
-            "date": d8, "fetched_at": _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+            "date": d8, "partial": partial, "as_of": last,
+            "fetched_at": _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
 
 
 def snapshot_dir(date: str):
@@ -102,6 +106,8 @@ def save_snapshot(res: dict) -> str:
                      "last_hm": b["last_hm"], "source": b.get("source")})
     df = pd.DataFrame(rows, columns=["ts_code", "raw_open", "raw_high", "raw_low", "raw_close",
                                      "vol", "bars_1m", "first_hm", "last_hm", "source"])
+    df["partial"] = bool(res.get("partial"))     # 当天是否未走完（盘中跑）
+    df["as_of"] = res.get("as_of")
     tmp = p.with_suffix(".parquet.tmp")
     df.to_parquet(tmp, index=False)
     os.replace(tmp, p)

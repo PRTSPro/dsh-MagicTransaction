@@ -50,7 +50,7 @@ SCHEMA_SQL = [
     """CREATE TABLE IF NOT EXISTS snapshots(
            strategy VARCHAR, date DATE, ts TIMESTAMP, scope VARCHAR,
            n_codes BIGINT, n_missing BIGINT, path VARCHAR, sources VARCHAR,
-           created_at TIMESTAMP)""",
+           created_at TIMESTAMP, partial BOOLEAN, as_of VARCHAR)""",
     """CREATE TABLE IF NOT EXISTS evals(
            strategy VARCHAR, signal_date DATE, ts_code VARCHAR, d1 DOUBLE, d5 DOUBLE,
            d20 DOUBLE, mfe DOUBLE, mae DOUBLE, created_at TIMESTAMP)""",
@@ -73,6 +73,8 @@ def connect(write: bool = True) -> duckdb.DuckDBPyConnection:
         for col, typ in (("strategy_file", "VARCHAR"), ("universe", "VARCHAR"),
                          ("params", "VARCHAR")):
             con.execute(f"ALTER TABLE accounts ADD COLUMN IF NOT EXISTS {col} {typ}")
+        for col, typ in (("partial", "BOOLEAN"), ("as_of", "VARCHAR")):
+            con.execute(f"ALTER TABLE snapshots ADD COLUMN IF NOT EXISTS {col} {typ}")
     return con
 
 
@@ -308,13 +310,14 @@ def signals_on(strategy: str, date: str) -> list[dict]:
 # ---------------------------------------------------------------- 实时快照台账（二期）
 
 def log_snapshot(strategy: str, date: str, scope: str, n_codes: int, n_missing: int,
-                 path: str, sources: dict) -> None:
+                 path: str, sources: dict, partial: bool = False, as_of: str | None = None) -> None:
     d = date.replace("-", "")
     d = f"{d[:4]}-{d[4:6]}-{d[6:8]}"
     with _LOCK, connect() as con:
-        con.execute("INSERT INTO snapshots VALUES (?,CAST(? AS DATE),?,?,?,?,?,?,?)",
+        con.execute("INSERT INTO snapshots VALUES (?,CAST(? AS DATE),?,?,?,?,?,?,?,?,?)",
                     [strategy, d, _now(), scope, int(n_codes), int(n_missing), path,
-                     json.dumps(sources or {}, ensure_ascii=False), _now()])
+                     json.dumps(sources or {}, ensure_ascii=False), _now(),
+                     bool(partial), as_of])
 
 
 def recent_snapshots(strategy: str | None = None, limit: int = 20) -> list:

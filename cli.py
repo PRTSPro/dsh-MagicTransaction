@@ -261,15 +261,18 @@ def _run_book(opts: dict, name: str, path: str, as_json: bool, emit: bool = True
                     return _fail("run", "no_data", f"实时通道没取到 {target} 任何数据", as_json, 1), None
                 snap_path = _q.save_snapshot(res)
                 store.log_snapshot(book, target, "pool", len(res["bars"]),
-                                   len(res["missing"]), snap_path, res["sources"])
+                                   len(res["missing"]), snap_path, res["sources"],
+                                   partial=res.get("partial"), as_of=res.get("as_of"))
             snap = _q.load_snapshot(target, snap_path)
             xd = _rt.xdxr_today(list(snap["ts_code"]), target)
             if xd:
                 snap = snap.loc[~snap["ts_code"].isin(xd)]
             pool_codes = set(_resolve_codes(strat, book, "pool", target))
+            _part = bool(snap["partial"].iloc[0]) if "partial" in snap.columns and len(snap) else False
+            _asof = str(snap["as_of"].iloc[0]) if "as_of" in snap.columns and len(snap) else None
             inj = _rt.inject_day(mat["bars"], mat["ind"], snap,
                                  config.WORK_DIR / book / target, target,
-                                 pool_codes=pool_codes)
+                                 pool_codes=pool_codes, partial=_part, as_of=_asof)
             mat = {**mat, "bars": inj["bars"], "ind": inj["ind"], "realtime": inj,
                    "snapshot": snap_path, "xdxr_excluded": xd}
         else:
@@ -695,9 +698,11 @@ def cmd_snapshot(opts: dict, as_json: bool) -> int:
         return _fail("snapshot", "no_data",
                      f"全部 {len(codes)} 只都没取到 {date} 数据（通道挂了？停牌？）", as_json, 1)
     p = quotes.save_snapshot(res)
-    store.log_snapshot(book, date, scope, len(res["bars"]), len(res["missing"]), p, res["sources"])
+    store.log_snapshot(book, date, scope, len(res["bars"]), len(res["missing"]), p, res["sources"],
+                       partial=res.get("partial"), as_of=res.get("as_of"))
     cov = len(res["bars"]) / len(codes)
     data = {"strategy": name, "book": book, "date": date, "scope": scope,
+            "partial": res.get("partial"), "as_of": res.get("as_of"),
             "n_codes": len(codes), "fetched": len(res["bars"]), "missing": res["missing"][:50],
             "n_missing": len(res["missing"]), "coverage": round(cov, 4),
             "sources": {k: sum(1 for v in res["sources"].values() if v == k)

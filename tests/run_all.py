@@ -142,6 +142,24 @@ def t_aggregate_day():
 
 
 @case
+def t_partial_flag():
+    """盘中判据：最后一根 1min < 15:00 ⇒ partial（预演口径必须显式声明）—— 离线判据，不联网。"""
+    from live import quotes
+    day = "20261009"
+    def mk(last_hm):
+        def f(code, dates):
+            return ("tencent", [(dates[0], "0930", 10.0, 10.5, 9.9, 10.2, 100),
+                                (dates[0], last_hm, 10.2, 10.6, 10.1, 10.5, 200)])
+        return f
+    quotes._fetcher = lambda: mk("1000")
+    r1 = quotes.fetch_day_bars(["000001.SZ"], day, retries=1, sleep=0)
+    assert r1["partial"] is True and r1["as_of"] == "1000", r1
+    quotes._fetcher = lambda: mk("1500")
+    r2 = quotes.fetch_day_bars(["000001.SZ"], day, retries=1, sleep=0)
+    assert r2["partial"] is False and r2["as_of"] == "1500", r2
+
+
+@case
 def t_account_provenance():
     """账户必须记住"怎么建的"（策略文件/池/参数）—— run --all 靠它复现每个账本。"""
     store.ensure_account("t9", 50000.0, strategy_file=r"E:\x\b2_lowvol.py",
@@ -406,7 +424,7 @@ def main(argv: list[str]) -> int:
     full = "--full" in argv
     print(f"apps/live 测试（{'full' if full else '快档'}；隔离目录 {_TMP}）")
     fast = [t_store_roundtrip, t_idempotent_logs, t_report_build, t_account_provenance,
-            t_aggregate_day]
+            t_aggregate_day, t_partial_flag]
     for t in fast:
         t()
     if full:
