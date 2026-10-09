@@ -152,7 +152,8 @@ def build(payload: dict) -> str:
     # ---- 口径与来源 ----
     L.append("## 4. 口径与数据来源")
     L.append("")
-    L.append(f"- 策略：`{d['strategy_file']}`（sha256 `{d['strategy_sha'][:16]}…`）；"
+    src = "**钉版副本**" if d.get("strategy_source") == "frozen" else "工作区文件（**未钉版**）"
+    L.append(f"- 策略：`{d['strategy_file']}`（sha256 `{d['strategy_sha'][:16]}…`；来源={src}）；"
              f"池：{d['universe']}；bars_start={d['bars_start']}")
     L.append(f"- 信号链路：`bars=\"lake\"` 双视图（后复权做信号 / `raw_*` 原始价做参考价）+ "
              f"策略 `fin_sql={d['fin_sql']}` 衍生视图 + 指标库 `ind_day`；"

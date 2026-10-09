@@ -142,6 +142,42 @@ def t_aggregate_day():
 
 
 @case
+def t_daily_guard():
+    """daily 的"日更未完成"守门：库里最新 < 今天（工作日）⇒ **rc=1 停手**（自动化不许静默用旧数据）。"""
+    from live import cli as live_cli, feeds as _feeds
+    real = _feeds.latest_trade_day
+    _feeds.latest_trade_day = lambda: "20200101"          # 明显早于今天（工作日）
+    try:
+        rc = live_cli.cmd_daily({"--json": True}, True)
+        assert rc == 1, f"守门没拦：rc={rc}"
+        live_cli._run_all = lambda opts, as_json: (0, [{"book": "x", "ok": True}])
+        rc2 = live_cli.cmd_daily({"--json": True, "--force": True}, True)
+        assert rc2 == 0, f"--force 应越过守门：rc={rc2}"
+    finally:
+        _feeds.latest_trade_day = real
+
+
+@case
+def t_freeze_roundtrip():
+    """策略钉版：副本/manifest/sha 一致、重复钉版幂等、未钉版账本 --frozen 必须拒。"""
+    from live import cli as live_cli
+    from strategy.loader import load
+    src = str(config.STRATEGY_EXAMPLES / "b2_lowvol.py")
+    rc = live_cli.cmd_freeze({"--strategy": src, "--account": "t_fz", "--json": True}, True)
+    assert rc == 0, rc
+    man = live_cli.frozen_manifest("t_fz")
+    assert man and Path(man["copy"]).exists(), man
+    assert load(man["copy"]).sha256 == man["sha256"], "副本 sha 必须与 manifest 一致"
+    assert load(man["copy"]).sha256 == load(src).sha256, "钉版必须与源文件同源"
+    assert man["universe"] == ["pool:b2_lowvol_800"] and man["fin_sql"] == "b2_ind.sql", man
+    rc2 = live_cli.cmd_freeze({"--strategy": src, "--account": "t_fz", "--json": True}, True)
+    assert rc2 == 0 and live_cli.frozen_manifest("t_fz")["sha256"] == man["sha256"], "重复钉版应幂等"
+    code, payload = live_cli._run_book({"--frozen": True, "--json": True}, "no_such_book", src,
+                                       True, emit=False)
+    assert code == 1 and payload is None, f"未钉版账本 --frozen 必须拒：{(code, payload)}"
+
+
+@case
 def t_partial_flag():
     """盘中判据：最后一根 1min < 15:00 ⇒ partial（预演口径必须显式声明）—— 离线判据，不联网。"""
     from live import quotes
@@ -424,7 +460,7 @@ def main(argv: list[str]) -> int:
     full = "--full" in argv
     print(f"apps/live 测试（{'full' if full else '快档'}；隔离目录 {_TMP}）")
     fast = [t_store_roundtrip, t_idempotent_logs, t_report_build, t_account_provenance,
-            t_aggregate_day, t_partial_flag]
+            t_aggregate_day, t_partial_flag, t_daily_guard, t_freeze_roundtrip]
     for t in fast:
         t()
     if full:

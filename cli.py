@@ -27,12 +27,12 @@ from pathlib import Path
 
 from . import advice, config, feeds, report as report_mod, review, signals as sig_mod, store
 
-COMMANDS = ("init", "strategies", "buy", "sell", "cash", "positions", "run", "report", "snapshot", "watch",
+COMMANDS = ("init", "strategies", "buy", "sell", "cash", "positions", "run", "daily", "freeze", "report", "snapshot", "watch",
             "eval", "logs", "doctor")
 _VALUE_FLAGS = ("--strategy", "--file", "--capital", "--name", "--code", "--date", "--price",
                 "--qty", "--fee", "--note", "--amount", "--kind", "--window", "--limit",
                 "--pool", "--account", "--days", "--scope", "--snapshot")
-_BOOL_FLAGS = ("--json", "--force", "--no-report", "--all", "--backfill", "--realtime")
+_BOOL_FLAGS = ("--json", "--force", "--no-report", "--all", "--backfill", "--realtime", "--frozen")
 
 
 class BadArgs(Exception):
@@ -217,6 +217,13 @@ def _run_book(opts: dict, name: str, path: str, as_json: bool, emit: bool = True
     """单账本盘后闭环（run 与 run --all 共用）。返回 (rc, payload)。"""
     t0 = time.perf_counter()
     book = _book(opts, name)
+    frozen_sha = None
+    if opts.get("--frozen"):        # 策略钉版：跑副本而不是工作区文件（可复现"这单是哪份代码出的"）
+        man = frozen_manifest(book)
+        if not man:
+            return _fail("run", "no_data",
+                         f"账本 {book} 没有钉版（先 live freeze --strategy ...）", as_json, 1), None
+        path, frozen_sha = man["copy"], man["sha256"]
     _register(name, path)
     acct = store.ensure_account(book)
     rt = bool(opts.get("--realtime"))
@@ -240,6 +247,9 @@ def _run_book(opts: dict, name: str, path: str, as_json: bool, emit: bool = True
         lock = _lock(f"run_{book}")
         from strategy.loader import load
         strat = load(path)
+        if frozen_sha and strat.sha256 != frozen_sha:
+            return _fail("run", "error", f"钉版副本 sha 与 manifest 不符（副本被改？）："
+                         f"{strat.sha256[:12]}… != {frozen_sha[:12]}…", as_json, 3), None
         if opts.get("--pool"):
             strat.config["universe"] = [s.strip() for s in opts["--pool"].split(",") if s.strip()]
         # 记住"这个账本是怎么建的"（策略文件 + 生效池 + 参数）—— run --all 靠它复现
@@ -359,6 +369,7 @@ def _run_book(opts: dict, name: str, path: str, as_json: bool, emit: bool = True
         store.log_signals(book, target, sig_rows)
         payload = {
             "strategy": name, "book": book, "strategy_file": path, "strategy_sha": strat.sha256,
+            "strategy_source": "frozen" if frozen_sha else "file", "frozen_sha": frozen_sha,
             "date": target, "today": today, "date_is_today": target == today,
             "account": acct, "generated_at": _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "seconds": round(time.perf_counter() - t0, 2),
@@ -400,43 +411,121 @@ def _run_book(opts: dict, name: str, path: str, as_json: bool, emit: bool = True
             _unlock(lock)
 
 
+def _run_all(opts: dict, as_json: bool):
+    """逐账本跑盘后闭环（run --all 与 daily 共用）。返回 (rc, rows)。"""
+    rows = store.list_accounts()
+    if not rows:
+        return 1, [{"book": "—", "ok": False,
+                    "error": "台账里没有任何账户（先 live init --strategy ...）"}]
+    reg = config.load_registry()
+    out, rc_all = [], 0
+    for a in rows:
+        book = a["strategy"]
+        try:
+            path = a.get("strategy_file") or reg.get(book) or config.resolve_strategy(book)
+        except FileNotFoundError as e:
+            out.append({"book": book, "ok": False, "error": str(e)}); rc_all = 1; continue
+        sub = dict(opts); sub.pop("--all", None); sub.pop("--daily", None)
+        sub["--strategy"] = path; sub["--account"] = book
+        if a.get("universe"):        # 池/标的也复现（同一策略文件可用不同池跑不同账本）
+            sub["--pool"] = ",".join(str(u) for u in a["universe"])
+        code, payload = _run_book(sub, book, path, as_json, emit=False)
+        ok = code == 0
+        rc_all = rc_all or (0 if ok else 1)
+        d = payload or {}
+        out.append({"book": book, "ok": ok, "date": d.get("date"),
+                    "candidates": len(d.get("candidates") or []),
+                    "exit_suggests": len(((d.get("suggestions") or {}).get("sells")) or []),
+                    "positions": len(d.get("positions") or []),
+                    "overdue": len([x for x in (d.get("planned_exits") or []) if x.get("overdue")]),
+                    "strategy_source": d.get("strategy_source"),
+                    "report": ((d.get("report") or {}).get("markdown"))})
+    return rc_all, out
+
+
+def _all_human(out: list) -> str:
+    return report_mod.table(["账本", "结论", "日期", "候选", "退出建议", "持仓", "过期计划", "报告"],
+                            [[r["book"], "✓" if r["ok"] else "✗", r.get("date") or "—",
+                              r.get("candidates", "—"), r.get("exit_suggests", "—"),
+                              r.get("positions", "—"), r.get("overdue", "—"),
+                              r.get("report") or (r.get("error") or "—")] for r in out])
+
+
 def cmd_run(opts: dict, as_json: bool) -> int:
     """盘后闭环：单账本（--strategy）或**全部已登记账本**（--all，给日更后自动化用）。"""
     if opts.get("--all"):
-        rows = store.list_accounts()
-        if not rows:
-            return _fail("run", "no_data", "台账里没有任何账户（先 live init --strategy ...）", as_json, 1)
-        reg = config.load_registry()
-        out, rc_all = [], 0
-        for a in rows:
-            book = a["strategy"]
-            try:
-                path = a.get("strategy_file") or reg.get(book) or config.resolve_strategy(book)
-            except FileNotFoundError as e:
-                out.append({"book": book, "ok": False, "error": str(e)}); rc_all = 1; continue
-            sub = dict(opts); sub.pop("--all", None)
-            sub["--strategy"] = path; sub["--account"] = book
-            if a.get("universe"):        # 池/标的也复现（同一策略文件可用不同池跑不同账本）
-                sub["--pool"] = ",".join(str(u) for u in a["universe"])
-            code, payload = _run_book(sub, book, path, as_json, emit=False)
-            ok = code == 0
-            rc_all = rc_all or (0 if ok else 1)
-            d = payload or {}
-            out.append({"book": book, "ok": ok, "date": d.get("date"),
-                        "candidates": len(d.get("candidates") or []),
-                        "exit_suggests": len(((d.get("suggestions") or {}).get("sells")) or []),
-                        "positions": len(d.get("positions") or []),
-                        "report": ((d.get("report") or {}).get("markdown"))})
-        human = report_mod.table(["账本", "结论", "日期", "候选", "退出建议", "持仓", "报告"],
-                                 [[r["book"], "✓" if r["ok"] else "✗", r.get("date") or "—",
-                                   r.get("candidates", "—"), r.get("exit_suggests", "—"),
-                                   r.get("positions", "—"), r.get("report") or (r.get("error") or "—")]
-                                  for r in out])
-        _emit("run", {"all": out, "verdict": "PASS" if rc_all == 0 else "FAIL"}, as_json, human)
+        rc_all, out = _run_all(opts, as_json)
+        _emit("run", {"all": out, "verdict": "PASS" if rc_all == 0 else "FAIL"}, as_json,
+              _all_human(out))
         return rc_all
     name, path = _resolve_strategy_opt(opts, "run")
     rc, _payload = _run_book(opts, name, path, as_json)
     return rc
+
+
+def cmd_daily(opts: dict, as_json: bool) -> int:
+    """**日更后自动化入口**：守门（日更完成没）→ 全部账本各跑一遍 → 汇总。
+
+    为什么单开：自动化最怕"静默用旧数据出单" —— 库内最新交易日 < 今天（交易日）时**停手**，
+    明确说"日更没完成"。要抢先用实时预演（run --realtime），确认接受旧数据才 --force。
+    """
+    today = _dt.date.today()
+    t8 = today.strftime("%Y%m%d")
+    target = str(opts.get("--date") or feeds.latest_trade_day()).replace("-", "")
+    weekend = today.weekday() >= 5
+    stale = (target != t8) and (not weekend) and (not opts.get("--date"))
+    if stale and not opts.get("--force"):
+        return _fail("daily", "no_data",
+                     f"库内最新交易日 {target} < 今天 {t8}：**日更尚未完成**（工作日 17:30 跑）"
+                     f"⇒ 停手，不用旧数据出单。要抢先用实时预演：run --realtime；"
+                     f"确认接受旧数据：daily --force", as_json, 1)
+    rc_all, out = _run_all(dict(opts, **{"--all": True}), as_json)
+    data = {"date": target, "today": t8, "stale_guard": "pass" if not stale else "forced",
+            "books": out, "verdict": "PASS" if rc_all == 0 else "FAIL"}
+    human = (f"=== live daily @ {target}（{len(out)} 个账本）===\n" + _all_human(out)
+             + ("\n⚠ 库内最新 < 今天，本次为 --force 强跑（旧数据）" if stale else ""))
+    _emit("daily", data, as_json, human)
+    return rc_all
+
+
+# ---------------------------------------------------------------- 策略钉版（freeze）
+
+def _frozen_dir(book: str):
+    import pathlib as _pl
+    return config.DATA_DIR / "frozen" / book
+
+
+def frozen_manifest(book: str):
+    """读钉版 manifest（没有则 None）。"""
+    p = _frozen_dir(book) / "manifest.json"
+    return json.loads(p.read_text(encoding="utf-8")) if p.exists() else None
+
+
+def cmd_freeze(opts: dict, as_json: bool) -> int:
+    """钉版：把当前策略文件复制进 data/frozen/<账本>/ 并记 manifest ⇒ run --frozen 复现同一份代码。"""
+    import shutil
+    from pathlib import Path as _P
+    name, path = _resolve_strategy_opt(opts, "freeze")
+    book = _book(opts, name)
+    from strategy.loader import load
+    strat = load(path)
+    d = _frozen_dir(book); d.mkdir(parents=True, exist_ok=True)
+    copy = d / f"{strat.sha256[:8]}_{_P(path).name}"
+    old = frozen_manifest(book)
+    if old and old.get("sha256") == strat.sha256 and _P(old.get("copy", "")).exists():
+        data = {**old, "unchanged": True}
+        _emit("freeze", data, as_json, f"已钉版且未变：{old['copy']}（sha256 {strat.sha256[:12]}…）")
+        return 0
+    shutil.copy2(path, copy)
+    man = {"book": book, "name": name, "sha256": strat.sha256, "source": str(path),
+           "copy": str(copy), "frozen_at": _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+           "universe": strat.config.get("universe"), "fin_sql": strat.config.get("fin_sql"),
+           "bars_start": strat.config.get("bars_start"), "params": strat.params,
+           "previous_sha256": (old or {}).get("sha256")}
+    (d / "manifest.json").write_text(json.dumps(man, ensure_ascii=False, indent=2), encoding="utf-8")
+    _emit("freeze", man, as_json,
+          f"已钉版 {book}：{copy}\n  sha256 {strat.sha256[:16]}…（源 {path}）\n  manifest {d / 'manifest.json'}")
+    return 0
 
 
 def cmd_report(opts: dict, as_json: bool) -> int:
@@ -635,6 +724,7 @@ def main(argv: list[str] | None = None) -> int:
         cmd, opts, _given = parse(argv)
         as_json = bool(opts.get("--json"))
         fn = {"init": cmd_init, "strategies": cmd_strategies, "positions": cmd_positions,
+              "daily": cmd_daily, "freeze": cmd_freeze,
               "snapshot": cmd_snapshot, "watch": cmd_watch,
               "run": cmd_run, "report": cmd_report, "eval": cmd_eval, "logs": cmd_logs,
               "doctor": cmd_doctor}
