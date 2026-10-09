@@ -126,6 +126,22 @@ def t_report_build():
 # ---------------------------------------------------------------- 需要 lake（--full）
 
 @case
+def t_aggregate_day():
+    """1min 行 → 当天日线 partial bar 的聚合口径（纯函数，不联网）。"""
+    from live import quotes
+    rows = [("20261009", "0930", 10.0, 10.5, 9.9, 10.2, 100),
+            ("20261009", "0931", 10.2, 10.8, 10.1, 10.6, 200),
+            ("20261009", "1500", 10.6, 11.0, 10.5, 10.9, 300),
+            ("20261008", "1500", 1.0, 1.0, 1.0, 1.0, 1)]
+    b = quotes.aggregate_day(rows, "20261009")
+    assert b["raw_open"] == 10.0 and b["raw_close"] == 10.9, b
+    assert b["raw_high"] == 11.0 and b["raw_low"] == 9.9, b
+    assert b["bars_1m"] == 3, b
+    assert abs(b["vol"] - 600 * 100) < 1e-9, b        # 手 → 股 ×100
+    assert quotes.aggregate_day(rows, "20261010") is None
+
+
+@case
 def t_account_provenance():
     """账户必须记住"怎么建的"（策略文件/池/参数）—— run --all 靠它复现每个账本。"""
     store.ensure_account("t9", 50000.0, strategy_file=r"E:\x\b2_lowvol.py",
@@ -136,6 +152,45 @@ def t_account_provenance():
     assert a["params"] == {"stop_loss": -0.1}, a
     listed = {x["strategy"]: x for x in store.list_accounts()}
     assert listed["t9"]["universe"] == ["pool:b2_lowvol_800"], listed["t9"]
+
+
+@case
+def t_inject_parity():
+    """注入链路对拍：把**真实某日**的日线注入到"该日之前"的产物上，信号必须与正式口径逐条一致。
+
+    这是"预演信号可信"的前提判据：注入用真实 ind 行（ind_day_path）⇒ 排除近似，只验链路本身
+    （bars 追加 / in_universe / ind 当日行 / 策略 SQL 照跑）。
+    """
+    from strategy.loader import load
+    from live import realtime as rt
+    strat = load(str(config.STRATEGY_EXAMPLES / "b2_lowvol.py"))
+    full = feeds.materialize(strat, "20261008", work_dir=Path(_TMP) / "work_full")
+    import duckdb
+    con = duckdb.connect(":memory:")
+    days = [r[0] for r in con.execute(
+        f"SELECT DISTINCT strftime(time, '%Y-%m-%d') FROM read_parquet('{full['bars']}') ORDER BY 1").fetchall()]
+    target = "2026-09-08"                      # 有信号的日子（000723.SZ）
+    prev = days[days.index(target) - 1]
+    snap = con.execute(f"""
+        SELECT ts_code, raw_open, raw_high, raw_low, raw_close, CAST(vol AS BIGINT) AS vol
+        FROM read_parquet('{full["bars"]}') WHERE strftime(time, '%Y-%m-%d') = '{target}'""").df()
+    pool = set(con.execute(f"""
+        SELECT ts_code FROM read_parquet('{full["bars"]}')
+        WHERE strftime(time, '%Y-%m-%d') = '{target}' AND in_universe""").df()["ts_code"])
+    con.close()
+    # 正式口径：完整产物上该日的候选
+    scan_full = sig_mod.run_signal_scan(strat, full["bars"], full["ind_sql"], Path(_TMP) / "sig_full")
+    official = set(sig_mod.entry_candidates(scan_full["decisions"], target.replace("-", ""))["ts_code"])
+    assert official, "该日正式口径无候选 —— 对拍日期选错"
+    # 注入口径：物化到该日之前 → 注入该日真实 bar（含真实 ind 行）→ 跑信号
+    prev8 = prev.replace("-", "")
+    base = feeds.materialize(strat, prev8, work_dir=Path(_TMP) / "work_prev")
+    inj = rt.inject_day(base["bars"], base["ind"], snap, Path(_TMP) / "work_inj",
+                        target.replace("-", ""), pool_codes=pool, ind_day_path=full["ind"])
+    scan_inj = sig_mod.run_signal_scan(strat, inj["bars"], full["ind_sql"], Path(_TMP) / "sig_inj")
+    got = set(sig_mod.entry_candidates(scan_inj["decisions"], target.replace("-", ""))["ts_code"])
+    assert got == official, f"注入 {sorted(got)} != 正式 {sorted(official)}"
+    assert inj["n_injected"] > 0 and inj["n_ind"] > 0, inj
 
 
 @case
@@ -291,12 +346,13 @@ def t_late_fills_excluded():
 def main(argv: list[str]) -> int:
     full = "--full" in argv
     print(f"apps/live 测试（{'full' if full else '快档'}；隔离目录 {_TMP}）")
-    fast = [t_store_roundtrip, t_idempotent_logs, t_report_build, t_account_provenance]
+    fast = [t_store_roundtrip, t_idempotent_logs, t_report_build, t_account_provenance,
+            t_aggregate_day]
     for t in fast:
         t()
     if full:
         for t in (t_parity_oracle, t_advice_overdue, t_late_fills_excluded,
-                  t_backfill_eval, t_doctor_judges):
+                  t_backfill_eval, t_doctor_judges, t_inject_parity):
             t()
     else:
         print("  · 跳过需要 lake 的 3 例（--full 开启：双实现对拍/出场计划/未来成交隔离）")

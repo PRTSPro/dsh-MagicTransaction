@@ -27,12 +27,12 @@ from pathlib import Path
 
 from . import advice, config, feeds, report as report_mod, review, signals as sig_mod, store
 
-COMMANDS = ("init", "strategies", "buy", "sell", "cash", "positions", "run", "report",
+COMMANDS = ("init", "strategies", "buy", "sell", "cash", "positions", "run", "report", "snapshot", "watch",
             "eval", "logs", "doctor")
 _VALUE_FLAGS = ("--strategy", "--file", "--capital", "--name", "--code", "--date", "--price",
                 "--qty", "--fee", "--note", "--amount", "--kind", "--window", "--limit",
-                "--pool", "--account", "--days")
-_BOOL_FLAGS = ("--json", "--force", "--no-report", "--all", "--backfill")
+                "--pool", "--account", "--days", "--scope", "--snapshot")
+_BOOL_FLAGS = ("--json", "--force", "--no-report", "--all", "--backfill", "--realtime")
 
 
 class BadArgs(Exception):
@@ -219,12 +219,21 @@ def _run_book(opts: dict, name: str, path: str, as_json: bool, emit: bool = True
     book = _book(opts, name)
     _register(name, path)
     acct = store.ensure_account(book)
-    target = str(opts.get("--date") or feeds.latest_trade_day()).replace("-", "")
+    rt = bool(opts.get("--realtime"))
+    target = str(opts.get("--date") or (feeds.today() if rt else feeds.latest_trade_day())).replace("-", "")
     today = _dt.date.today().strftime("%Y%m%d")
 
-    gate = feeds.gate(target)
-    if not gate["ok"]:
-        return _fail("run", "no_data", "；".join(gate["notes"]), as_json, 1), None
+    if rt:
+        prev = feeds.latest_trade_day()
+        if target <= prev:
+            return _fail("run", "bad_args",
+                         f"--realtime 的目标日 {target} 必须晚于库内最新交易日 {prev}", as_json, 2), None
+        gate = {"target": target, "biz_latest": prev, "ind_latest": prev, "ok": True,
+                "notes": [f"实时预演：库内最新 {prev}，当天数据来自实时快照（口径见报告）"]}
+    else:
+        gate = feeds.gate(target)
+        if not gate["ok"]:
+            return _fail("run", "no_data", "；".join(gate["notes"]), as_json, 1), None
 
     lock = None
     try:
@@ -238,7 +247,33 @@ def _run_book(opts: dict, name: str, path: str, as_json: bool, emit: bool = True
                              params=strat.params)
 
         # ---- ① 信号（只出信号，不出撮合）----
-        mat = feeds.materialize(strat, target)
+        if rt:
+            from . import quotes as _q, realtime as _rt
+            mat = feeds.materialize(strat, feeds.latest_trade_day())
+            snap_path = opts.get("--snapshot") or None
+            if not snap_path:
+                codes = _resolve_codes(strat, book, str(opts.get("--scope") or "pool"),
+                                       target, int(opts.get("--limit", 0)))
+                if not codes:
+                    return _fail("run", "no_data", "实时预演标的集为空（池解析 0 行？）", as_json, 1), None
+                res = _q.fetch_day_bars(codes, target)
+                if not res["bars"]:
+                    return _fail("run", "no_data", f"实时通道没取到 {target} 任何数据", as_json, 1), None
+                snap_path = _q.save_snapshot(res)
+                store.log_snapshot(book, target, "pool", len(res["bars"]),
+                                   len(res["missing"]), snap_path, res["sources"])
+            snap = _q.load_snapshot(target, snap_path)
+            xd = _rt.xdxr_today(list(snap["ts_code"]), target)
+            if xd:
+                snap = snap.loc[~snap["ts_code"].isin(xd)]
+            pool_codes = set(_resolve_codes(strat, book, "pool", target))
+            inj = _rt.inject_day(mat["bars"], mat["ind"], snap,
+                                 config.WORK_DIR / book / target, target,
+                                 pool_codes=pool_codes)
+            mat = {**mat, "bars": inj["bars"], "ind": inj["ind"], "realtime": inj,
+                   "snapshot": snap_path, "xdxr_excluded": xd}
+        else:
+            mat = feeds.materialize(strat, target)
         scan = sig_mod.run_signal_scan(strat, mat["bars"], mat["ind_sql"],
                                        config.WORK_DIR / book / target)
         dec = scan["decisions"]
@@ -324,7 +359,10 @@ def _run_book(opts: dict, name: str, path: str, as_json: bool, emit: bool = True
             "date": target, "today": today, "date_is_today": target == today,
             "account": acct, "generated_at": _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "seconds": round(time.perf_counter() - t0, 2),
+            "mode": "realtime" if rt else "close",
             "gate": gate, "materialize": mat, "scan": summary,
+            "realtime": mat.get("realtime"), "snapshot": mat.get("snapshot"),
+            "xdxr_excluded": mat.get("xdxr_excluded") or [],
             "candidates": cand_rows, "candidates_error": None,
             "positions": pos, "positions_after_target": pos_after,
             "suggestions": sug, "planned_exits": planned, "advice_error": advice_error,
@@ -594,6 +632,7 @@ def main(argv: list[str] | None = None) -> int:
         cmd, opts, _given = parse(argv)
         as_json = bool(opts.get("--json"))
         fn = {"init": cmd_init, "strategies": cmd_strategies, "positions": cmd_positions,
+              "snapshot": cmd_snapshot, "watch": cmd_watch,
               "run": cmd_run, "report": cmd_report, "eval": cmd_eval, "logs": cmd_logs,
               "doctor": cmd_doctor}
         if cmd in ("buy", "sell"):
@@ -613,3 +652,141 @@ def main(argv: list[str] | None = None) -> int:
         import traceback
         traceback.print_exc()
         return _fail(cmd, "error", f"{type(e).__name__}: {e}", as_json, 3)
+
+
+# ---------------------------------------------------------------- 实时快照 / 盘中监测（二期）
+
+def _resolve_codes(strat, book: str, scope: str, date: str, limit: int = 0) -> list:
+    """快照标的集：held（台账持仓）/ pool（策略池逐日成分）/ all（并集）。"""
+    codes: list = []
+    if scope in ("held", "all"):
+        codes += [p["ts_code"] for p in store.positions(book)]
+    if scope in ("pool", "all"):
+        from strategy.universe import resolve as _resolve
+        uni = strat.config.get("universe") or []
+        start = str(strat.config.get("bars_start") or "20230101")
+        r = _resolve(uni, start, str(date).replace("-", ""), daily=False)
+        codes += list(r.get("codes") or [])
+    out = sorted(set(codes))
+    return out[:int(limit)] if limit else out
+
+
+def cmd_snapshot(opts: dict, as_json: bool) -> int:
+    """拉当天 1min → 当天日线 partial bar → 落盘 + 台账（二期：17:30 前也能有"今天"）。"""
+    from . import quotes
+    name, path = _resolve_strategy_opt(opts, "snapshot")
+    book = _book(opts, name)
+    from strategy.loader import load
+    strat = load(path)
+    date = str(opts.get("--date") or feeds.today()).replace("-", "")
+    scope = str(opts.get("--scope") or "held")
+    if scope not in ("held", "pool", "all"):
+        raise BadArgs(f"--scope 须为 held|pool|all，得到 {scope!r}")
+    codes = _resolve_codes(strat, book, scope, date, int(opts.get("--limit", 0)))
+    if not codes:
+        return _fail("snapshot", "no_data", f"标的集为空（scope={scope}；持仓/池都空？）", as_json, 1)
+
+    def _prog(i, n, code):
+        if not as_json and (i % 50 == 0 or i == n):
+            print(f"  取数 {i}/{n} …", file=sys.stderr)
+
+    res = quotes.fetch_day_bars(codes, date, progress=_prog)
+    if not res["bars"]:
+        return _fail("snapshot", "no_data",
+                     f"全部 {len(codes)} 只都没取到 {date} 数据（通道挂了？停牌？）", as_json, 1)
+    p = quotes.save_snapshot(res)
+    store.log_snapshot(book, date, scope, len(res["bars"]), len(res["missing"]), p, res["sources"])
+    cov = len(res["bars"]) / len(codes)
+    data = {"strategy": name, "book": book, "date": date, "scope": scope,
+            "n_codes": len(codes), "fetched": len(res["bars"]), "missing": res["missing"][:50],
+            "n_missing": len(res["missing"]), "coverage": round(cov, 4),
+            "sources": {k: sum(1 for v in res["sources"].values() if v == k)
+                        for k in set(res["sources"].values())},
+            "path": p, "fetched_at": res["fetched_at"],
+            "sample": {k: res["bars"][k] for k in list(res["bars"])[:5]}}
+    human = (f"快照 {book} @ {date}（scope={scope}）：取到 {len(res['bars'])}/{len(codes)}"
+             f"（覆盖 {cov*100:.1f}%），源={data['sources']}\n"
+             f"缺 {len(res['missing'])} 只（停牌/北交所不覆盖/源空返回）；快照：{p}\n"
+             + report_mod.table(["代码", "开", "高", "低", "收", "1m根数", "源"],
+                                [[c, f"{b['raw_open']:.3f}", f"{b['raw_high']:.3f}",
+                                  f"{b['raw_low']:.3f}", f"{b['raw_close']:.3f}",
+                                  b["bars_1m"], b.get("source")]
+                                 for c, b in list(res["bars"].items())[:10]]))
+    _emit("snapshot", data, as_json, human)
+    return 0
+
+
+def cmd_watch(opts: dict, as_json: bool) -> int:
+    """盘中/盘后监测：快照 + 持仓风控读数 + 未检测项（**不改台账、不出决策**）。"""
+    from . import quotes
+    name, path = _resolve_strategy_opt(opts, "watch")
+    book = _book(opts, name)
+    from strategy.loader import load
+    strat = load(path)
+    date = str(opts.get("--date") or feeds.today()).replace("-", "")
+    scope = str(opts.get("--scope") or "all")
+    codes = _resolve_codes(strat, book, scope, date, int(opts.get("--limit", 0)))
+    if not codes:
+        return _fail("watch", "no_data", f"标的集为空（scope={scope}）", as_json, 1)
+    res = quotes.fetch_day_bars(codes, date)
+    if not res["bars"]:
+        return _fail("watch", "no_data", f"全部 {len(codes)} 只都没取到 {date} 数据", as_json, 1)
+    p = quotes.save_snapshot(res)
+    store.log_snapshot(book, date, scope, len(res["bars"]), len(res["missing"]), p, res["sources"])
+
+    p_ = strat.params or {}
+    stop_pct = float(p_.get("stop_loss", -0.10))
+    base = feeds.last_raw_close(list(res["bars"]))
+    rows, alerts = [], []
+    for h in store.positions(book):
+        c = h["ts_code"]
+        b = res["bars"].get(c)
+        if not b:
+            rows.append([c, "—", "—", "—", "—", "**无快照**（停牌/源缺）"])
+            continue
+        px = b["raw_close"]
+        pnl = px / h["entry_price"] - 1.0 if h["entry_price"] else None
+        chg = (px / base[c] - 1.0) if base.get(c) else None
+        stop_line = h["entry_price"] * (1.0 + stop_pct)
+        flag = ""
+        if px <= stop_line:
+            flag = f"⚠ 已破止损参考线 {stop_line:.3f}（策略为**收盘确认**，盘中仅提示）"
+            alerts.append(f"{c} 现价 {px:.3f} ≤ 止损参考 {stop_line:.3f}")
+        rows.append([c, f"{px:.3f}", _pct_plain(chg), _pct_plain(pnl), f"{stop_line:.3f}", flag or "持有"])
+    md = [f"# {book} — 盘中/盘后快照（{date} {res['fetched_at'][-5:]}）", "",
+          f"> **快照非决策**：数据源 = 实时通道（腾讯主/东财备），{len(res['bars'])}/{len(codes)} 只"
+          f"（缺 {len(res['missing'])}）；**成交额未检测**（源不提供）；除权除息/停牌可成交性未建模。", "",
+          "## 持仓", "",
+          report_mod.table(["代码", "现价(原始)", "较昨收", "浮动盈亏", "止损参考线", "提示"], rows) or "（空仓）",
+          ""]
+    if alerts:
+        md += ["> 🔴 " + "；".join(alerts), ""]
+    md += [f"## 标的池快照（前 15 只 / 共 {len(res['bars'])}）", "",
+           report_mod.table(["代码", "现价", "较昨收"],
+                            [[c, f"{b['raw_close']:.3f}",
+                              _pct_plain((b["raw_close"] / base[c] - 1.0) if base.get(c) else None)]
+                             for c, b in list(res["bars"].items())[:15]]), ""]
+    out = config.REPORT_DIR / book / date
+    out.mkdir(parents=True, exist_ok=True)
+    f = out / f"盘中快照_{res['fetched_at'][-5:].replace(':', '')}.md"
+    tmp = f.with_suffix(".md.tmp")
+    tmp.write_text("\n".join(md), encoding="utf-8")
+    import os as _os
+    _os.replace(tmp, f)
+
+    data = {"strategy": name, "book": book, "date": date, "scope": scope,
+            "fetched": len(res["bars"]), "n_codes": len(codes), "n_missing": len(res["missing"]),
+            "positions": rows, "alerts": alerts, "snapshot": p, "report": str(f),
+            "not_checked": ["成交额（源不提供）", "指标库当日值（17:30 后才有）",
+                            "涨跌停/停牌可成交性"]}
+    human = (f"=== {book} 盘中/盘后快照 @ {date}（取到 {len(res['bars'])}/{len(codes)}）===\n"
+             + (report_mod.table(["代码", "现价", "较昨收", "浮动盈亏", "止损参考线", "提示"], rows)
+                if rows else "（空仓）")
+             + (f"\n🔴 {'；'.join(alerts)}" if alerts else "")
+             + f"\n报告：{f}")
+    _emit("watch", data, as_json, human)
+    return 0
+
+
+def _pct_plain(x) -> str:
+    return "—" if x is None else f"{float(x)*100:+.2f}%"

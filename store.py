@@ -47,6 +47,10 @@ SCHEMA_SQL = [
     """CREATE TABLE IF NOT EXISTS runs(
            strategy VARCHAR, date DATE, verdict VARCHAR, args VARCHAR, summary VARCHAR,
            seconds DOUBLE, created_at TIMESTAMP)""",
+    """CREATE TABLE IF NOT EXISTS snapshots(
+           strategy VARCHAR, date DATE, ts TIMESTAMP, scope VARCHAR,
+           n_codes BIGINT, n_missing BIGINT, path VARCHAR, sources VARCHAR,
+           created_at TIMESTAMP)""",
     """CREATE TABLE IF NOT EXISTS evals(
            strategy VARCHAR, signal_date DATE, ts_code VARCHAR, d1 DOUBLE, d5 DOUBLE,
            d20 DOUBLE, mfe DOUBLE, mae DOUBLE, created_at TIMESTAMP)""",
@@ -297,5 +301,31 @@ def signals_on(strategy: str, date: str) -> list[dict]:
             "SELECT ts_code, kind, payload FROM signals WHERE strategy=? AND date=CAST(? AS DATE) "
             "ORDER BY kind, ts_code", [strategy, d]).fetchall()
         return [{"ts_code": r[0], "kind": r[1], "payload": json.loads(r[2] or "{}")} for r in rows]
+    finally:
+        con.close()
+
+
+# ---------------------------------------------------------------- 实时快照台账（二期）
+
+def log_snapshot(strategy: str, date: str, scope: str, n_codes: int, n_missing: int,
+                 path: str, sources: dict) -> None:
+    d = date.replace("-", "")
+    d = f"{d[:4]}-{d[4:6]}-{d[6:8]}"
+    with _LOCK, connect() as con:
+        con.execute("INSERT INTO snapshots VALUES (?,CAST(? AS DATE),?,?,?,?,?,?,?)",
+                    [strategy, d, _now(), scope, int(n_codes), int(n_missing), path,
+                     json.dumps(sources or {}, ensure_ascii=False), _now()])
+
+
+def recent_snapshots(strategy: str | None = None, limit: int = 20) -> list:
+    con = connect(write=False)
+    try:
+        where, params = ("", []) if not strategy else ("WHERE strategy=?", [strategy])
+        rows = con.execute(
+            f"SELECT strategy, CAST(date AS VARCHAR), CAST(ts AS VARCHAR), scope, n_codes, "
+            f"n_missing, path FROM snapshots {where} ORDER BY ts DESC LIMIT ?",
+            params + [limit]).fetchall()
+        return [{"strategy": r[0], "date": r[1], "ts": r[2], "scope": r[3],
+                 "n_codes": r[4], "n_missing": r[5], "path": r[6]} for r in rows]
     finally:
         con.close()

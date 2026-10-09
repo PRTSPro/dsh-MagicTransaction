@@ -68,12 +68,12 @@ def build(payload: dict) -> str:
     g = d["gate"]
     L.append("## 0. 数据水位（守门判据）")
     L.append("")
-    L.append(table(["项", "值"],
-                   [["目标日", g["target"]],
-                    ["业务层最新交易日", g["biz_latest"]],
-                    ["指标库最新日", g["ind_latest"]],
-                    ["守门结论", "PASS" if g["ok"] else "**FAIL**"] +
-                   ([[f"提示 {i+1}", n] for i, n in enumerate(g.get("notes") or [])] if g.get("notes") else [])]))
+    # ⚠️ 2026-10-09 修：原写法把"提示行"列表**拼进了同一行**（notes 非空时行多出一格 ⇒ 表格 IndexError）
+    rows0 = [["目标日", g["target"]], ["业务层最新交易日", g["biz_latest"]],
+             ["指标库最新日", g["ind_latest"]],
+             ["守门结论", "PASS" if g["ok"] else "**FAIL**"]]
+    rows0 += [[f"提示 {i+1}", n] for i, n in enumerate(g.get("notes") or [])]
+    L.append(table(["项", "值"], rows0))
     L.append("")
     # ---- 今日候选 ----
     L.append(f"## 1. 今日候选（{d['date']} 收盘信号 → T+1 开盘执行）")

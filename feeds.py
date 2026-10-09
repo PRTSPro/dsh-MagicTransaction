@@ -157,3 +157,28 @@ def _iso(date: str) -> str:
 
 def today() -> str:
     return _dt.date.today().strftime("%Y%m%d")
+
+
+def last_raw_close(codes: list) -> dict:
+    """最近一个交易日的**原始收盘价**（盘中/盘后快照的涨跌基准）—— 直接查库，不物化。"""
+    if not codes:
+        return {}
+    con = _con()
+    try:
+        config.lake_attach(con, config.BIZ_KEY)
+        lit = ",".join("'" + str(c).replace("'", "''") + "'" for c in codes)
+        rows = con.execute(f"""
+            WITH d AS (SELECT max(trade_date) AS d FROM biz.day_adj)
+            SELECT x.ts_code, x.close / f.adj_factor
+            FROM biz.day_adj x JOIN d ON x.trade_date = d.d
+            JOIN biz.raw_adj_factor f
+              ON f.ts_code = x.ts_code AND f.trade_date = strftime(x.trade_date, '%Y%m%d')
+            WHERE x.ts_code IN ({lit})""").fetchall()
+        return {r[0]: float(r[1]) for r in rows if r[1] is not None}
+    finally:
+        con.close()
+
+
+def last_trade_day() -> str:
+    """上一交易日（YYYYMMDD）—— 与 latest_trade_day 同义，语义化别名供实时路径用。"""
+    return latest_trade_day()
