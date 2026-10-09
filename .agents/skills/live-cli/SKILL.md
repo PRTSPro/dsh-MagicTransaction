@@ -33,7 +33,9 @@ whenToUse: '当用户说「实盘/操作单/今天买什么/该不该卖/持仓/
 | 用户说什么 | 跑什么 |
 |:--|:--|
 | "出今天的操作单/盘后信号" | `python -m live run --all`(或 `run --strategy b2_lowvol`) |
+| "日更后自动出单/今天到底做哪几笔" | `live daily`(先判日更完成没,**没完成就停手**) → `live sheet`(跨账本合并成一张动作清单) |
 | "日更还没跑,先出信号" | `run --strategy X --realtime`(收盘后即可;缺省拉全池快照) |
+| "预演和正式对不对得上" | `live reconcile --strategy X --date D`(动作集合**不一致即 rc=1**,差异必须留痕) |
 | "盘中看一眼" | `watch --strategy X --scope all`(持仓浮动盈亏 + 止损参考线预警) |
 | "我买了/卖了/出入金" | `live buy` / `sell` / `cash`(必带 --strategy --code --date --price --qty) |
 | "持仓多少/现金多少" | `live positions --strategy X [--json]` |
@@ -44,7 +46,7 @@ whenToUse: '当用户说「实盘/操作单/今天买什么/该不该卖/持仓/
 ## 2. 命令与产物
 
 ```
-init | strategies | buy | sell | cash | positions | run | report | eval | logs | doctor | snapshot | watch
+init | strategies | buy | sell | cash | positions | run | daily | freeze | sheet | reconcile | report | eval | logs | doctor | snapshot | watch
 run 旗标: --strategy F --date D --pool pool:名 --account B --json --no-report --all
          --realtime [--snapshot F] [--scope held|pool|all] [--limit N]
 snapshot/watch: --strategy F [--scope held|pool|all] [--limit N] [--date D] [--json]
