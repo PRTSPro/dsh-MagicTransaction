@@ -27,12 +27,12 @@ from pathlib import Path
 
 from . import advice, config, feeds, report as report_mod, review, signals as sig_mod, store
 
-COMMANDS = ("init", "strategies", "buy", "sell", "cash", "positions", "run", "daily", "freeze", "report", "snapshot", "watch",
+COMMANDS = ("init", "strategies", "buy", "sell", "cash", "positions", "run", "daily", "freeze", "sheet", "report", "snapshot", "watch",
             "eval", "logs", "doctor")
 _VALUE_FLAGS = ("--strategy", "--file", "--capital", "--name", "--code", "--date", "--price",
                 "--qty", "--fee", "--note", "--amount", "--kind", "--window", "--limit",
                 "--pool", "--account", "--days", "--scope", "--snapshot")
-_BOOL_FLAGS = ("--json", "--force", "--no-report", "--all", "--backfill", "--realtime", "--frozen")
+_BOOL_FLAGS = ("--json", "--force", "--no-report", "--all", "--backfill", "--realtime", "--frozen", "--run")
 
 
 class BadArgs(Exception):
@@ -528,6 +528,113 @@ def cmd_freeze(opts: dict, as_json: bool) -> int:
     return 0
 
 
+# ---------------------------------------------------------------- 组合操作单（跨账本）
+
+def cmd_sheet(opts: dict, as_json: bool) -> int:
+    """**组合操作单**：把各账本当日的操作单**合成一张人可执行的动作清单**（跨账本）。
+
+    为什么需要："人工下单"要的是"今天到底做哪几笔"，而不是 N 份分账本报告。
+    数据源 = 各账本**已生成的** 操作单.json（缺则标"未生成"；--run 先补跑）。
+    """
+    date = str(opts.get("--date") or (feeds.today() if opts.get("--realtime") else feeds.latest_trade_day()))
+    date = date.replace("-", "")
+    runs = []
+    if opts.get("--run"):
+        rc_all, runs = _run_all(dict(opts, **{"--all": True}), as_json)
+    books = [a["strategy"] for a in store.list_accounts()]
+    if not books:
+        return _fail("sheet", "no_data", "台账里没有任何账户", as_json, 1)
+    rows_buy, rows_sell, rows_expire, per_book, missing = [], [], [], [], []
+    for book in books:
+        p = config.REPORT_DIR / book / date / "操作单.json"
+        if not p.exists():
+            missing.append(book); continue
+        d = json.loads(p.read_text(encoding="utf-8"))
+        cash = store.cash_series(book)
+        cash_now = list(cash.values())[-1] if cash else d["account"]["initial_capital"]
+        for c in d.get("candidates") or []:
+            amt = (c.get("suggest_shares") or 0) * (c.get("raw_close") or 0)
+            rows_buy.append({"book": book, "ts_code": c["ts_code"], "price": c.get("raw_close"),
+                             "shares": c.get("suggest_shares"), "amount": amt,
+                             "stop_ref": c.get("stop_ref"), "weight": c.get("suggest_weight"),
+                             "note": d.get("mode")})
+        for s in (d.get("suggestions") or {}).get("sells") or []:
+            pos = next((x for x in (d.get("positions") or []) if x["ts_code"] == s["ts_code"]), {})
+            rows_sell.append({"book": book, "ts_code": s["ts_code"], "qty": s.get("qty"),
+                              "frac": s.get("frac"), "reason": s.get("reason"),
+                              "held": pos.get("qty"), "last": pos.get("last")})
+        for x in d.get("planned_exits") or []:
+            if x.get("overdue"):
+                rows_expire.append({"book": book, "ts_code": x["ts_code"],
+                                    "plan": (x.get("next") or {}).get("date"),
+                                    "reason": (x.get("next") or {}).get("reason")})
+        per_book.append({"book": book, "date": d.get("date"), "mode": d.get("mode"),
+                         "cash": round(float(cash_now), 2),
+                         "equity": (d.get("risk") or {}).get("equity_last"),
+                         "dd": (d.get("risk") or {}).get("dd"),
+                         "candidates": len(d.get("candidates") or []),
+                         "positions": len(d.get("positions") or []),
+                         "strategy_source": d.get("strategy_source")})
+    # 冲突：同一标的既在买入清单又在卖出清单（跨账本）
+    buyset = {r["ts_code"] for r in rows_buy}
+    sells = {r["ts_code"] for r in rows_sell}
+    conflicts = sorted(buyset & sells)
+    need = sum(r["amount"] or 0 for r in rows_buy)
+    L = [f"# 组合操作单（{date}）—— {len(per_book)} 个账本", "",
+         "> **信号 = 建议，持仓 = 事实，系统不自动下单。** 本单只做**合并与提示**：执行仍由人下单，"
+         "成交后用 `python -m live buy/sell` 回填到**对应账本**。", ""]
+    if missing:
+        L += [f"> ⚠ **未生成操作单的账本**：{', '.join(missing)}（先 `live run --all` 或加 `--run`）", ""]
+    L += ["## 1. 今日买入（合并）", ""]
+    L += [(report_mod.table(["账本", "代码", "参考价", "建议股数", "金额", "止损参考"],
+                            [[r["book"], r["ts_code"], report_mod._num(r["price"]), str(r["shares"]),
+                              report_mod._num(r["amount"]), report_mod._num(r["stop_ref"])] for r in rows_buy])
+           if rows_buy else "**无可执行买入**（当日无候选）"), "",
+          f"买入合计约 **{report_mod._num(need)}** 元；各账本可用现金见下。", ""]
+    L += ["## 2. 今日卖出/减仓（合并）", ""]
+    L += [(report_mod.table(["账本", "代码", "方向", "数量", "现价", "理由"],
+                            [[r["book"], r["ts_code"],
+                              ("全部" if not r.get("frac") else f"{r['frac']*100:.0f}%"),
+                              str(r["held"] if r.get("held") else (r.get("qty") or "—")),
+                              report_mod._num(r.get("last")), r.get("reason") or ""] for r in rows_sell])
+           if rows_sell else "**无卖出/减仓建议**"), ""]
+    if rows_expire:
+        L += ["### ⚠ 计划出场已过期（策略早要求卖，台账仍持有）", ""]
+        L += [report_mod.table(["账本", "代码", "计划出场日", "理由"],
+                               [[r["book"], r["ts_code"], str(r["plan"])[:10], r.get("reason") or ""]
+                                for r in rows_expire]), ""]
+    if conflicts:
+        L += [f"> 🔴 **同标的买卖冲突**：{', '.join(conflicts)} —— 一账本建议买、另一账本建议卖；"
+              f"先确认为什么（策略/池不同？）再决定是否净额处理。", ""]
+    L += ["## 3. 各账本状态", ""]
+    L += [report_mod.table(["账本", "日期", "口径", "可用现金", "权益", "回撤", "候选", "持仓", "策略来源"],
+                           [[r["book"], r["date"], r["mode"], report_mod._num(r["cash"]),
+                             report_mod._num(r["equity"]), report_mod._upct(r["dd"]),
+                             r["candidates"], r["positions"],
+                             "钉版" if r.get("strategy_source") == "frozen" else "文件"] for r in per_book]), ""]
+    md = chr(10).join(L)
+    out = config.REPORT_DIR / "_组合" / date
+    out.mkdir(parents=True, exist_ok=True)
+    f = out / "组合操作单.md"
+    tmp = f.with_suffix(".md.tmp")
+    tmp.write_text(md, encoding="utf-8")
+    os.replace(tmp, f)
+    data = {"date": date, "books": per_book, "missing": missing, "buys": rows_buy,
+            "sells": rows_sell, "expired": rows_expire, "conflicts": conflicts,
+            "cash_need": round(float(need), 2), "report": str(f)}
+    human = (f"=== 组合操作单 @ {date}（{len(per_book)} 账本）===\n"
+             + (report_mod.table(["账本", "买入", "卖出", "过期计划", "现金", "权益"],
+                                 [[r["book"], len([x for x in rows_buy if x["book"] == r["book"]]),
+                                   len([x for x in rows_sell if x["book"] == r["book"]]),
+                                   len([x for x in rows_expire if x["book"] == r["book"]]),
+                                   report_mod._num(r["cash"]), report_mod._num(r["equity"])] for r in per_book])
+                if per_book else "（无账本）")
+             + (f"\n🔴 买卖冲突：{', '.join(conflicts)}" if conflicts else "")
+             + f"\n买入合计约 {report_mod._num(need)} 元；报告：{f}")
+    _emit("sheet", data, as_json, human)
+    return 0 if not missing else 1
+
+
 def cmd_report(opts: dict, as_json: bool) -> int:
     name, _ = _resolve_strategy_opt(opts, "report")
     book = _book(opts, name)
@@ -724,7 +831,7 @@ def main(argv: list[str] | None = None) -> int:
         cmd, opts, _given = parse(argv)
         as_json = bool(opts.get("--json"))
         fn = {"init": cmd_init, "strategies": cmd_strategies, "positions": cmd_positions,
-              "daily": cmd_daily, "freeze": cmd_freeze,
+              "daily": cmd_daily, "freeze": cmd_freeze, "sheet": cmd_sheet,
               "snapshot": cmd_snapshot, "watch": cmd_watch,
               "run": cmd_run, "report": cmd_report, "eval": cmd_eval, "logs": cmd_logs,
               "doctor": cmd_doctor}

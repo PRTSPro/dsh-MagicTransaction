@@ -12,6 +12,7 @@ r"""apps/live 测试总入口（照 apps/strategy/tests/run_all.py 的形态：�
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import sys
@@ -139,6 +140,45 @@ def t_aggregate_day():
     assert b["bars_1m"] == 3, b
     assert abs(b["vol"] - 600 * 100) < 1e-9, b        # 手 → 股 ×100
     assert quotes.aggregate_day(rows, "20261010") is None
+
+
+@case
+def t_sheet_merges():
+    """组合操作单：跨账本合并买入/卖出/过期计划 + **同标的买卖冲突**提示（离线合成两份操作单.json）。"""
+    from live import cli as live_cli
+    d8 = "20261008"
+    store.ensure_account("t_bs1", 100000.0)
+    store.ensure_account("t_bs2", 100000.0)
+    for book, payload in (
+        ("t_bs1", {"account": {"initial_capital": 100000.0}, "date": d8, "mode": "close",
+                   "candidates": [{"ts_code": "600026.SH", "raw_close": 22.62, "suggest_shares": 1300,
+                                   "stop_ref": 20.36, "suggest_weight": 0.29}],
+                   "positions": [], "suggestions": {"sells": []}, "planned_exits": [],
+                   "risk": {"equity_last": 100000.0, "dd": 0.0}}),
+        ("t_bs2", {"account": {"initial_capital": 100000.0}, "date": d8, "mode": "close",
+                   "candidates": [], "positions": [{"ts_code": "600026.SH", "qty": 1000, "last": 22.6}],
+                   "suggestions": {"sells": [{"ts_code": "600026.SH", "reason": "破位"}]},
+                   "planned_exits": [{"ts_code": "600026.SH",
+                                     "next": {"date": "2026-09-23", "reason": "止损"}, "overdue": True}],
+                   "risk": {"equity_last": 90000.0, "dd": 0.1}}),
+    ):
+        d = config.REPORT_DIR / book / d8
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "操作单.json").write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    cap = {}
+    real = live_cli._emit
+    live_cli._emit = lambda cmd, data, as_json, human=None: cap.update(data)
+    try:
+        live_cli.cmd_sheet({"--date": d8, "--json": True}, True)
+    finally:
+        live_cli._emit = real
+    assert cap["conflicts"] == ["600026.SH"], cap.get("conflicts")
+    buys = [x for x in cap["buys"] if x["ts_code"] == "600026.SH"]
+    assert buys and abs(buys[0]["amount"] - 1300 * 22.62) < 1e-6, buys
+    sells = [x for x in cap["sells"] if x["ts_code"] == "600026.SH"]
+    assert sells and sells[0]["held"] == 1000, sells
+    assert [x["ts_code"] for x in cap["expired"]] == ["600026.SH"], cap.get("expired")
+    assert Path(cap["report"]).exists(), cap.get("report")
 
 
 @case
@@ -460,7 +500,8 @@ def main(argv: list[str]) -> int:
     full = "--full" in argv
     print(f"apps/live 测试（{'full' if full else '快档'}；隔离目录 {_TMP}）")
     fast = [t_store_roundtrip, t_idempotent_logs, t_report_build, t_account_provenance,
-            t_aggregate_day, t_partial_flag, t_daily_guard, t_freeze_roundtrip]
+            t_aggregate_day, t_partial_flag, t_daily_guard, t_freeze_roundtrip,
+            t_sheet_merges]
     for t in fast:
         t()
     if full:
