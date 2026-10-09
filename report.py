@@ -1,0 +1,182 @@
+# -*- coding: utf-8 -*-
+r"""report.py —— Markdown 报告 + 机器 JSON（人机双接口的人读侧）。
+
+三条硬约定（照参考系统 gates.py 的"不静默失败"）：
+  ① **口径声明置顶**：信号=建议、T+1 开盘执行、人工下单；复权口径与数据来源逐条写明；
+  ② **来源全列**：每个数字都能追到表/文件（报告末尾"数据来源"节）；
+  ③ **未检测就写"未检测"**：某节数据缺失时显式降级，不让整节消失。
+"""
+from __future__ import annotations
+
+import json
+import os
+import unicodedata
+from pathlib import Path
+
+from . import config
+
+
+def w(s: str) -> int:
+    """显示宽度（中文=2）—— 对齐用，禁止 len() 补位。"""
+    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in str(s))
+
+
+def pad(s: str, n: int) -> str:
+    s = str(s)
+    return s + " " * max(0, n - w(s))
+
+
+def table(headers: list[str], rows: list[list], aligns: list[str] | None = None) -> str:
+    if not rows:
+        return "（无）"
+    widths = [w(h) for h in headers]
+    for r in rows:
+        for i, c in enumerate(r):
+            widths[i] = max(widths[i], w(c))
+    out = ["| " + " | ".join(pad(h, widths[i]) for i, h in enumerate(headers)) + " |",
+           "|" + "|".join("-" * (widths[i] + 2) for i in range(len(headers))) + "|"]
+    for r in rows:
+        out.append("| " + " | ".join(pad(c, widths[i]) for i, c in enumerate(r)) + " |")
+    return "\n".join(out)
+
+
+def _pct(x) -> str:
+    return "—" if x is None else f"{float(x)*100:+.2f}%"
+
+
+def _upct(x) -> str:
+    """无符号百分比（回撤/阈值这类"量"而非"盈亏"）——带 + 号会读成收益。"""
+    return "—" if x is None else f"{float(x)*100:.2f}%"
+
+
+def _num(x, nd: int = 2) -> str:
+    return "—" if x is None else f"{float(x):,.{nd}f}"
+
+
+def build(payload: dict) -> str:
+    """payload 由 cli.run 组装（键固定，便于对拍）。"""
+    d = payload
+    L: list[str] = []
+    L.append(f"# {d['strategy']} — 实盘操作单（{d['date']}）")
+    L.append("")
+    L.append(f"> **信号 = 建议，持仓 = 事实，系统不自动下单。** 本单为 {d['date']} 收盘后生成，"
+             f"候选按 **T+1 开盘**执行；成交后请用 `python -m live buy/sell` 回填台账。")
+    L.append(f"> 账户：{d['account']['name']}（初始资金 {_num(d['account']['initial_capital'])}）；"
+             f"生成时间 {d['generated_at']}；耗时 {d['seconds']}s")
+    L.append("")
+    # ---- 数据水位 ----
+    g = d["gate"]
+    L.append("## 0. 数据水位（守门判据）")
+    L.append("")
+    L.append(table(["项", "值"],
+                   [["目标日", g["target"]],
+                    ["业务层最新交易日", g["biz_latest"]],
+                    ["指标库最新日", g["ind_latest"]],
+                    ["守门结论", "PASS" if g["ok"] else "**FAIL**"] +
+                   ([[f"提示 {i+1}", n] for i, n in enumerate(g.get("notes") or [])] if g.get("notes") else [])]))
+    L.append("")
+    # ---- 今日候选 ----
+    L.append(f"## 1. 今日候选（{d['date']} 收盘信号 → T+1 开盘执行）")
+    L.append("")
+    if d.get("candidates_error"):
+        L.append(f"**未检测**：{d['candidates_error']}")
+    elif not d["candidates"]:
+        L.append(f"**无候选**。（当日参与 {d['scan']['rows']} 只，其中 signal=1 共 "
+                 f"{d['scan']['signal_on']} 只，买入边沿 {d['scan']['buy_edges']} 只）")
+    else:
+        rows = []
+        for c in d["candidates"]:
+            rows.append([c["ts_code"], _num(c.get("raw_close"), 3), _pct(c.get("chg_pct")),
+                         _num(c.get("amount_yi"), 2) + "亿",
+                         str(c.get("suggest_shares") or "—"),
+                         _pct(c.get("suggest_weight")), _num(c.get("stop_ref"), 3)])
+        L.append(table(["代码", "T 日收盘(原始价)", "当日涨幅", "成交额", "建议股数", "建议仓位", "止损参考"], rows))
+        L.append("")
+        L.append("> 建议股数 = 策略参数 `pct_per_position` × 当前现金 ÷ 收盘价，向下取整手（100 股）；"
+                 "止损参考 = 入场价 × (1 + 策略 `stop_loss`)。**实际成交价/股数由你决定，回填台账后以台账为准。**")
+    L.append("")
+    # ---- 持仓与退出建议 ----
+    L.append("## 2. 持仓与退出建议（策略 manage 原生口径）")
+    L.append("")
+    if d.get("advice_error"):
+        L.append(f"**未检测**：{d['advice_error']}")
+    elif not d["positions"]:
+        L.append("（空仓）")
+    else:
+        sug = {s["ts_code"]: s for s in d["suggestions"]["sells"]}
+        plan = {x["ts_code"]: x for x in (d.get("planned_exits") or [])}
+        rows = []
+        overdue = []
+        for p in d["positions"]:
+            s = sug.get(p["ts_code"])
+            pl = plan.get(p["ts_code"]) or {}
+            nxt = pl.get("next") or {}
+            plan_txt = "—" if not nxt else (("⚠ " if pl.get("overdue") else "") + str(nxt.get("date"))[:10])
+            if pl.get("overdue"):
+                overdue.append(f"{p['ts_code']}（计划 {str(nxt.get('date'))[:10]}：{nxt.get('reason') or '—'}）")
+            rows.append([p["ts_code"], p["entry_date"], _num(p["entry_price"], 3),
+                         _num(p.get("last"), 3), _pct(p.get("pnl_pct")),
+                         ("卖出" + ("（全部）" if (s or {}).get("frac") is None else
+                                 f"（{(s or {}).get('frac')}）")) if s else "持有",
+                         plan_txt,
+                         (s or {}).get("reason") or (nxt.get("reason") if nxt else "—")])
+        L.append(table(["代码", "入场日", "入场价", "最新价", "浮动盈亏", "今日建议", "计划出场", "理由"], rows))
+        L.append("")
+        if overdue:
+            L.append("> 🔴 **计划出场已过期（台账仍持有）**：" + "；".join(overdue) +
+                     " —— 请核对是否已平仓/是否要补记卖出。")
+        if d["suggestions"]["blocks"]:
+            L.append(f"> ⚠ **暂停开仓**：{json.dumps(d['suggestions']['blocks'], ensure_ascii=False)}")
+        if d["suggestions"]["scales"]:
+            L.append(f"> ⚠ **缩仓**：{json.dumps(d['suggestions']['scales'], ensure_ascii=False)}")
+        if not d["suggestions"]["sells"] and not d["suggestions"]["blocks"]:
+            L.append("> 策略未给出**今日**卖出/暂停建议（见上表「计划出场」列：那是策略为该持仓排的出场日）。")
+    L.append("")
+    # ---- 组合风控 ----
+    L.append("## 3. 组合风控读数")
+    L.append("")
+    r = d.get("risk") or {}
+    if r.get("dd") is None:
+        L.append("**未检测**（权益曲线不可得）")
+    else:
+        L.append(table(["项", "值"],
+                       [["权益（最新）", _num(r.get("equity_last"))],
+                        ["滚动窗口峰值", _num(r.get("peak"))],
+                        ["当前回撤", _upct(r.get("dd")) + "（峰值回落）"],
+                        ["窗口（交易日）", str(r.get("window"))],
+                        ["策略阈值", f"缩仓 {_upct(d['params'].get('dd_reduce'))} / 清仓 {_upct(d['params'].get('dd_liquidate'))}"]]))
+    L.append("")
+    # ---- 口径与来源 ----
+    L.append("## 4. 口径与数据来源")
+    L.append("")
+    L.append(f"- 策略：`{d['strategy_file']}`（sha256 `{d['strategy_sha'][:16]}…`）；"
+             f"池：{d['universe']}；bars_start={d['bars_start']}")
+    L.append(f"- 信号链路：`bars=\"lake\"` 双视图（后复权做信号 / `raw_*` 原始价做参考价）+ "
+             f"策略 `fin_sql={d['fin_sql']}` 衍生视图 + 指标库 `ind_day`；"
+             f"物化 {d['materialize']['rows']} 行 / {d['materialize']['codes']} 码（{d['materialize']['seconds']}s）")
+    L.append(f"- 退出建议：策略自身 `manage(ctx)` 对**实盘台账**合成 state 逐日回放"
+             f"（{d['state']['days']} 个交易日 / {d['state']['fills']} 笔成交）；与回测同源，无第二套止损逻辑")
+    L.append(f"- 原始数据：`biz.day_adj`（后复权）+ `biz.raw_adj_factor`（因子）+ "
+             f"`indlake.ind_day`（kdj_j/atr_14）+ `ducklake_pools`（逐日成分）")
+    L.append(f"- 未建模/未检测：涨跌停与停牌的可成交性、手续费与滑点、除权除息对台账的影响"
+             f"（请按实际成交自行处理）；盘中实时价未接入（二期）")
+    L.append("")
+    L.append("*本报告由 `apps/live` 生成，仅供决策参考，不构成投资建议。*")
+    return "\n".join(L) + "\n"
+
+
+def write(strategy: str, date: str, md: str, payload: dict) -> dict:
+    d = str(date).replace("-", "")
+    out = config.REPORT_DIR / strategy / d
+    out.mkdir(parents=True, exist_ok=True)
+    md_path = out / "操作单.md"
+    js_path = out / "操作单.json"
+    _atomic(md_path, md)
+    _atomic(js_path, json.dumps(payload, ensure_ascii=False, indent=2))
+    return {"markdown": str(md_path), "json": str(js_path)}
+
+
+def _atomic(path: Path, text: str) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)

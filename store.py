@@ -1,0 +1,267 @@
+# -*- coding: utf-8 -*-
+r"""store.py —— 实盘台账（自有 `live.duckdb`，**事实表 append-only + 持仓为派生视图**）。
+
+设计要点（照参考系统与 sim_train 的教训）：
+  · **成交是事实，持仓是派生**：只记 `fills`（买/卖/费用）与 `cash_moves`（出入金），
+    当前持仓由成交聚合而来 —— 单一真相，避免"持仓表与成交表互相矛盾"这类静默失真；
+  · **幂等**：同一 (strategy, ts_code, date, side, price, qty) 重复录入默认拒（`--force` 才写），
+    防止手滑双击把仓位记成两倍；
+  · **不静默**：所有写操作都返回写入行/影响，`--json` 可见；
+  · 单写者纪律：本库只由本应用写（行情库只读），进程内用一把锁串行化写。
+
+表：
+  accounts(strategy PK, name, initial_capital, created_at, note)
+  fills(strategy, ts_code, side, date, price, qty, fee, note, created_at)
+  cash_moves(strategy, date, amount, kind, note, created_at)
+  signals(strategy, date, ts_code, kind, payload, created_at)
+  runs(strategy, date, verdict, args, summary, seconds, created_at)
+  evals(strategy, signal_date, ts_code, d1, d5, d20, mfe, mae, created_at)
+"""
+from __future__ import annotations
+
+import datetime as _dt
+import json
+import threading
+from pathlib import Path
+
+import duckdb
+
+from . import config
+
+_LOCK = threading.Lock()
+
+SCHEMA_SQL = [
+    """CREATE TABLE IF NOT EXISTS accounts(
+           strategy VARCHAR PRIMARY KEY, name VARCHAR, initial_capital DOUBLE,
+           created_at TIMESTAMP, note VARCHAR)""",
+    """CREATE TABLE IF NOT EXISTS fills(
+           strategy VARCHAR, ts_code VARCHAR, side VARCHAR, date DATE, price DOUBLE,
+           qty BIGINT, fee DOUBLE, note VARCHAR, created_at TIMESTAMP)""",
+    """CREATE TABLE IF NOT EXISTS cash_moves(
+           strategy VARCHAR, date DATE, amount DOUBLE, kind VARCHAR, note VARCHAR,
+           created_at TIMESTAMP)""",
+    """CREATE TABLE IF NOT EXISTS signals(
+           strategy VARCHAR, date DATE, ts_code VARCHAR, kind VARCHAR, payload VARCHAR,
+           created_at TIMESTAMP)""",
+    """CREATE TABLE IF NOT EXISTS runs(
+           strategy VARCHAR, date DATE, verdict VARCHAR, args VARCHAR, summary VARCHAR,
+           seconds DOUBLE, created_at TIMESTAMP)""",
+    """CREATE TABLE IF NOT EXISTS evals(
+           strategy VARCHAR, signal_date DATE, ts_code VARCHAR, d1 DOUBLE, d5 DOUBLE,
+           d20 DOUBLE, mfe DOUBLE, mae DOUBLE, created_at TIMESTAMP)""",
+]
+
+
+def _now() -> str:
+    return _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def connect(write: bool = True) -> duckdb.DuckDBPyConnection:
+    """打开台账库（自建目录；读写都走这里 —— 避免同进程混开不同配置）。"""
+    config.ensure_dirs()
+    con = duckdb.connect(str(config.DB_PATH), read_only=not write)
+    con.execute("SET threads=2; SET memory_limit='1GB'")   # 台账很小，温和上限
+    if write:
+        for sql in SCHEMA_SQL:
+            con.execute(sql)
+    return con
+
+
+# ---------------------------------------------------------------- 账户
+
+def ensure_account(strategy: str, capital: float | None = None, name: str = "", note: str = "") -> dict:
+    with _LOCK, connect() as con:
+        row = con.execute("SELECT strategy, name, initial_capital FROM accounts WHERE strategy=?",
+                          [strategy]).fetchone()
+        if row is None:
+            con.execute("INSERT INTO accounts VALUES (?,?,?,?,?)",
+                        [strategy, name or strategy, float(capital if capital is not None else config.DEFAULT_CAPITAL),
+                         _now(), note])
+            row = (strategy, name or strategy,
+                   float(capital if capital is not None else config.DEFAULT_CAPITAL))
+        return {"strategy": row[0], "name": row[1], "initial_capital": float(row[2])}
+
+
+def get_account(strategy: str) -> dict | None:
+    con = connect(write=False)
+    try:
+        row = con.execute("SELECT strategy, name, initial_capital FROM accounts WHERE strategy=?",
+                          [strategy]).fetchone()
+        return None if row is None else {"strategy": row[0], "name": row[1],
+                                         "initial_capital": float(row[2])}
+    finally:
+        con.close()
+
+
+# ---------------------------------------------------------------- 成交（事实）
+
+def add_fill(strategy: str, ts_code: str, side: str, date: str, price: float, qty: int,
+             fee: float = 0.0, note: str = "", force: bool = False) -> dict:
+    side = side.lower()
+    if side not in ("buy", "sell"):
+        raise ValueError(f"side 须为 buy|sell，得到 {side!r}")
+    if price <= 0 or qty <= 0:
+        raise ValueError(f"price/qty 须为正：{price} / {qty}")
+    d = date.replace("-", "")
+    d = f"{d[:4]}-{d[4:6]}-{d[6:8]}"
+    with _LOCK, connect() as con:
+        dup = con.execute(
+            "SELECT count(*) FROM fills WHERE strategy=? AND ts_code=? AND side=? AND date=CAST(? AS DATE) "
+            "AND abs(price-?)<1e-9 AND qty=?", [strategy, ts_code, side, d, price, qty]).fetchone()[0]
+        if dup and not force:
+            raise ValueError(f"疑似重复录入（同码同日同向同价同量已存在 {dup} 条）："
+                             f"{strategy} {ts_code} {side} {d} {price} x{qty}；确认要记两次请加 --force")
+        if side == "sell":
+            # 超卖必须**当场拒**（测试 t_store_roundtrip 抓到的真 bug：原先只在 positions()
+            # 聚合时才炸 —— 等于"先写进事实表、事后才发现台账不可解释"）
+            net = con.execute(
+                "SELECT coalesce(sum(CASE WHEN side='buy' THEN qty ELSE -qty END),0) "
+                "FROM fills WHERE strategy=? AND ts_code=?", [strategy, ts_code]).fetchone()[0]
+            if int(qty) > int(net):
+                raise ValueError(f"卖出超过持仓：{ts_code} 现有 {int(net)} 股，本次卖出 {int(qty)} 股")
+        con.execute("INSERT INTO fills VALUES (?,?,?,CAST(? AS DATE),?,?,?,?,?)",
+                    [strategy, ts_code, side, d, float(price), int(qty), float(fee), note, _now()])
+        return {"strategy": strategy, "ts_code": ts_code, "side": side, "date": d,
+                "price": float(price), "qty": int(qty), "fee": float(fee)}
+
+
+def fills(strategy: str) -> list[dict]:
+    con = connect(write=False)
+    try:
+        cols = [c[0] for c in con.execute("DESCRIBE fills").fetchall()]
+        rows = con.execute(
+            "SELECT ts_code, side, CAST(date AS VARCHAR), price, qty, fee, note, "
+            "CAST(created_at AS VARCHAR) FROM fills WHERE strategy=? ORDER BY date, created_at",
+            [strategy]).fetchall()
+        return [dict(zip(["ts_code", "side", "date", "price", "qty", "fee", "note", "created_at"], r))
+                for r in rows]
+    finally:
+        con.close()
+
+
+def positions(strategy: str) -> list[dict]:
+    """当前持仓（由成交聚合；含摊薄成本价 —— 只作展示，**策略的 entry_price 用最近一笔买入价**）。"""
+    fs = fills(strategy)
+    held: dict[str, dict] = {}
+    for f in fs:
+        c = f["ts_code"]
+        h = held.setdefault(c, {"ts_code": c, "qty": 0, "cost": 0.0, "entry_date": f["date"],
+                                "entry_price": float(f["price"]), "realized": 0.0})
+        if f["side"] == "buy":
+            h["cost"] += float(f["price"]) * int(f["qty"]) + float(f["fee"])
+            h["qty"] += int(f["qty"])
+            h["entry_date"], h["entry_price"] = f["date"], float(f["price"])
+        else:
+            h["qty"] -= int(f["qty"])
+            h["realized"] += (float(f["price"]) * int(f["qty"]) - float(f["fee"]))
+            if h["qty"] < 0:
+                raise ValueError(f"卖出超过持仓：{c} 在 {f['date']} 后为 {h['qty']} 股")
+    out = []
+    for h in held.values():
+        if h["qty"] > 0:
+            h["avg_cost"] = round(h["cost"] / h["qty"], 4) if h["qty"] else 0.0
+            out.append(h)
+    return sorted(out, key=lambda x: x["ts_code"])
+
+
+def cash_series(strategy: str) -> dict[str, float]:
+    """按日现金（含出入金）：date(YYYY-MM-DD) → cash（收盘后口径）。"""
+    con = connect(write=False)
+    try:
+        acct = get_account(strategy)
+        if acct is None:
+            raise ValueError(f"账户不存在：{strategy}（先 python -m live init --strategy ...）")
+        cash = float(acct["initial_capital"])
+        events: list[tuple[str, float]] = []
+        for r in con.execute("SELECT CAST(date AS VARCHAR), amount FROM cash_moves WHERE strategy=?",
+                             [strategy]).fetchall():
+            events.append((r[0], float(r[1])))
+        for f in fills(strategy):
+            amt = -(float(f["price"]) * int(f["qty"]) + float(f["fee"])) if f["side"] == "buy" \
+                else (float(f["price"]) * int(f["qty"]) - float(f["fee"]))
+            events.append((f["date"], amt))
+        events.sort(key=lambda x: x[0])
+        series: dict[str, float] = {}
+        cur = cash
+        for d, amt in events:
+            cur += amt
+            series[d] = cur
+        return series
+    finally:
+        con.close()
+
+
+def add_cash_move(strategy: str, date: str, amount: float, kind: str = "deposit",
+                  note: str = "") -> dict:
+    d = date.replace("-", "")
+    d = f"{d[:4]}-{d[4:6]}-{d[6:8]}"
+    with _LOCK, connect() as con:
+        con.execute("INSERT INTO cash_moves VALUES (?,CAST(? AS DATE),?,?,?,?)",
+                    [strategy, d, float(amount), kind, note, _now()])
+    return {"strategy": strategy, "date": d, "amount": float(amount), "kind": kind}
+
+
+# ---------------------------------------------------------------- 信号 / 运行 / 评估台账
+
+def log_signals(strategy: str, date: str, rows: list[dict]) -> int:
+    """写信号台账（同日同策略同码同 kind **先删后写** —— 重跑幂等）。"""
+    d = date.replace("-", "")
+    d = f"{d[:4]}-{d[4:6]}-{d[6:8]}"
+    with _LOCK, connect() as con:
+        con.execute("DELETE FROM signals WHERE strategy=? AND date=CAST(? AS DATE)", [strategy, d])
+        for r in rows:
+            con.execute("INSERT INTO signals VALUES (?,CAST(? AS DATE),?,?,?,?)",
+                        [strategy, d, r["ts_code"], r["kind"],
+                         json.dumps(r.get("payload") or {}, ensure_ascii=False), _now()])
+    return len(rows)
+
+
+def log_run(strategy: str, date: str, verdict: str, args: dict, summary: dict,
+            seconds: float) -> None:
+    d = date.replace("-", "")
+    d = f"{d[:4]}-{d[4:6]}-{d[6:8]}"
+    with _LOCK, connect() as con:
+        con.execute("DELETE FROM runs WHERE strategy=? AND date=CAST(? AS DATE)", [strategy, d])
+        con.execute("INSERT INTO runs VALUES (?,CAST(? AS DATE),?,?,?,?,?)",
+                    [strategy, d, verdict, json.dumps(args, ensure_ascii=False),
+                     json.dumps(summary, ensure_ascii=False), float(seconds), _now()])
+
+
+def log_eval(strategy: str, signal_date: str, rows: list[dict]) -> int:
+    d = signal_date.replace("-", "")
+    d = f"{d[:4]}-{d[4:6]}-{d[6:8]}"
+    with _LOCK, connect() as con:
+        con.execute("DELETE FROM evals WHERE strategy=? AND signal_date=CAST(? AS DATE)", [strategy, d])
+        for r in rows:
+            con.execute("INSERT INTO evals VALUES (?,CAST(? AS DATE),?,?,?,?,?,?,?)",
+                        [strategy, d, r["ts_code"], r.get("d1"), r.get("d5"), r.get("d20"),
+                         r.get("mfe"), r.get("mae"), _now()])
+    return len(rows)
+
+
+def recent_runs(strategy: str | None = None, limit: int = 30) -> list[dict]:
+    con = connect(write=False)
+    try:
+        where, params = ("", []) if not strategy else ("WHERE strategy=?", [strategy])
+        rows = con.execute(
+            f"SELECT strategy, CAST(date AS VARCHAR), verdict, summary, seconds, "
+            f"CAST(created_at AS VARCHAR) FROM runs {where} ORDER BY date DESC, created_at DESC "
+            f"LIMIT ?", params + [limit]).fetchall()
+        return [{"strategy": r[0], "date": r[1], "verdict": r[2],
+                 "summary": json.loads(r[3] or "{}"), "seconds": r[4], "created_at": r[5]}
+                for r in rows]
+    finally:
+        con.close()
+
+
+def signals_on(strategy: str, date: str) -> list[dict]:
+    d = date.replace("-", "")
+    d = f"{d[:4]}-{d[4:6]}-{d[6:8]}"
+    con = connect(write=False)
+    try:
+        rows = con.execute(
+            "SELECT ts_code, kind, payload FROM signals WHERE strategy=? AND date=CAST(? AS DATE) "
+            "ORDER BY kind, ts_code", [strategy, d]).fetchall()
+        return [{"ts_code": r[0], "kind": r[1], "payload": json.loads(r[2] or "{}")} for r in rows]
+    finally:
+        con.close()

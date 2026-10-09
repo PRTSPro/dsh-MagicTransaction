@@ -1,0 +1,252 @@
+# -*- coding: utf-8 -*-
+r"""apps/live 测试总入口（照 apps/strategy/tests/run_all.py 的形态：退出码可作门禁）。
+
+    python tests\run_all.py            # 快档（台账/报告/口径，秒级）
+    python tests\run_all.py --full     # 加需要 lake 的用例（物化 bars，约 10-20s）
+
+判据不是"跑通"，是**对拍**：
+  · t_parity_candidates：live 的候选清单 == 策略层**另一条实现路径**（runner.run 的 pandas 边沿）
+    的同日 buy 边沿 —— 两条实现（SQL lag vs groupby shift）必须逐条一致；
+  · t_advice_overdue：策略 manage 对**实盘台账**的出场计划必须能判出"计划已过期"；
+  · t_late_fills：晚于目标日的成交不得计入当日权益/持仓（否则权益失真）。
+"""
+from __future__ import annotations
+
+import os
+import shutil
+import sys
+import tempfile
+import traceback
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+APP = HERE.parent                 # apps\live（包目录）
+sys.path.insert(0, str(APP.parent))   # 让 import live 成立（包目录的父目录入路径）
+
+_TMP = tempfile.mkdtemp(prefix="live_test_")
+os.environ["LIVE_DATA"] = _TMP          # 隔离：测试台账写临时目录，绝不碰真实台账
+
+from live import advice, config, feeds, report as report_mod, signals as sig_mod, store  # noqa: E402
+
+RESULTS: list[tuple[str, bool, str]] = []
+
+
+def case(fn):
+    def run():
+        try:
+            fn()
+            RESULTS.append((fn.__name__, True, ""))
+            print(f"  ✓ {fn.__name__}")
+        except Exception as e:                      # noqa: BLE001
+            RESULTS.append((fn.__name__, False, f"{type(e).__name__}: {e}"))
+            print(f"  ✗ {fn.__name__}: {type(e).__name__}: {e}")
+            traceback.print_exc()
+    return run
+
+
+# ---------------------------------------------------------------- 快档
+
+@case
+def t_store_roundtrip():
+    store.ensure_account("t1", 100000.0)
+    store.add_fill("t1", "000001.SZ", "buy", "2026-09-09", 10.0, 1000)
+    try:
+        store.add_fill("t1", "000001.SZ", "buy", "2026-09-09", 10.0, 1000)
+        raise AssertionError("重复录入未被拒")
+    except ValueError:
+        pass
+    store.add_fill("t1", "000001.SZ", "buy", "2026-09-10", 11.0, 1000)
+    pos = store.positions("t1")
+    assert len(pos) == 1 and pos[0]["qty"] == 2000, pos
+    assert abs(pos[0]["entry_price"] - 11.0) < 1e-9, "最近买入价口径错"
+    try:
+        store.add_fill("t1", "000001.SZ", "sell", "2026-09-11", 12.0, 5000)
+        raise AssertionError("超卖未被拒")
+    except ValueError:
+        pass
+    store.add_fill("t1", "000001.SZ", "sell", "2026-09-11", 12.0, 2000)
+    assert store.positions("t1") == [], "清仓后应无持仓"
+    cash = store.cash_series("t1")
+    assert abs(cash["2026-09-11"] - (100000 - 10000 - 11000 + 24000)) < 1e-6, cash
+
+
+@case
+def t_idempotent_logs():
+    rows = [{"ts_code": "000001.SZ", "kind": "buy_candidate", "payload": {"a": 1}}]
+    store.log_signals("t1", "2026-10-08", rows)
+    store.log_signals("t1", "2026-10-08", rows)
+    got = store.signals_on("t1", "2026-10-08")
+    assert len(got) == 1, got
+    store.log_run("t1", "2026-10-08", "ok", {"x": 1}, {"candidates": 1}, 1.0)
+    store.log_run("t1", "2026-10-08", "ok", {"x": 2}, {"candidates": 2}, 2.0)
+    runs = store.recent_runs("t1")
+    assert len(runs) == 1 and runs[0]["summary"]["candidates"] == 2, runs
+
+
+@case
+def t_report_build():
+    payload = {
+        "strategy": "t1", "book": "t1", "strategy_file": "x.py", "strategy_sha": "0" * 64,
+        "date": "20261008", "today": "20261009", "date_is_today": False,
+        "account": {"name": "t1", "initial_capital": 100000.0},
+        "generated_at": "2026-10-09 16:00:00", "seconds": 1.0,
+        "gate": {"target": "20261008", "biz_latest": "20261008", "ind_latest": "20261008",
+                 "ok": True, "notes": []},
+        "materialize": {"rows": 1, "codes": 1, "seconds": 0.1},
+        "scan": {"rows": 1, "signal_on": 1, "buy_edges": 1},
+        "candidates": [{"ts_code": "600026.SH", "raw_close": 22.62, "chg_pct": 0.1,
+                        "amount_yi": 8.7, "suggest_shares": 1300, "suggest_weight": 0.29,
+                        "stop_ref": 20.36}],
+        "positions": [{"ts_code": "000723.SZ", "entry_date": "2026-09-09", "entry_price": 3.85,
+                       "last": 3.54, "pnl_pct": -0.08}],
+        "positions_after_target": 0,
+        "suggestions": {"sells": [{"ts_code": "000723.SZ", "frac": None, "reason": "止损"}],
+                        "blocks": [], "scales": [], "events": 250},
+        "planned_exits": [{"ts_code": "000723.SZ", "entry_date": "2026-09-09",
+                           "next": {"date": "2026-09-23", "reason": "止损", "frac": None},
+                           "planned": [], "overdue": True}],
+        "advice_error": None, "state": {"days": 250, "fills": 1},
+        "risk": {"dd": 0.0221, "peak": 100360.0, "window": 250, "equity_last": 98140.0},
+        "params": {"pct_per_position": 0.3, "stop_loss": -0.1, "dd_reduce": 0.15,
+                   "dd_liquidate": 0.25, "max_positions": 3, "expire_bars": 15},
+        "universe": ["pool:b2_lowvol_800"], "bars_start": "20230701", "fin_sql": "b2_ind.sql",
+        "report": {"markdown": None, "json": None},
+    }
+    md = report_mod.build(payload)
+    for key in ("## 0. 数据水位", "## 1. 今日候选", "## 2. 持仓与退出建议",
+                "## 3. 组合风控读数", "## 4. 口径与数据来源", "计划出场已过期"):
+        assert key in md, f"报告缺节：{key}"
+    # 空候选 + 空持仓也要能出（降级分支不得整节消失）
+    p2 = dict(payload, candidates=[], positions=[], planned_exits=[])
+    md2 = report_mod.build(p2)
+    assert "**无候选**" in md2 and "（空仓）" in md2, md2
+
+
+# ---------------------------------------------------------------- 需要 lake（--full）
+
+ORACLE_SQL = """
+  WITH iv AS (SELECT ts_code, valid_from, valid_to FROM pool.pool_members WHERE pool='b2_lowvol_800'),
+  cal AS (SELECT DISTINCT trade_date AS time FROM biz.day_adj
+          WHERE trade_date BETWEEN DATE '2023-07-01' AND DATE '2026-10-08'),
+  mem AS (SELECT DISTINCT iv.ts_code, c.time FROM iv JOIN cal c
+          ON c.time >= iv.valid_from AND (iv.valid_to IS NULL OR c.time <= iv.valid_to)),
+  src AS (
+    SELECT d.ts_code, d.trade_date AS time, d.open, d.high, d.close, d.amount, i.kdj_j,
+           avg(d.close) OVER w5 ma5, avg(d.close) OVER w10 ma10,
+           avg(d.close) OVER w20 ma20, avg(d.close) OVER w30 ma30,
+           d.close / lag(d.close) OVER (PARTITION BY d.ts_code ORDER BY d.trade_date) - 1 AS pct_chg
+    FROM biz.day_adj d JOIN mem m ON m.ts_code = d.ts_code AND m.time = d.trade_date
+    LEFT JOIN indlake.ind_day i ON i.ts_code = d.ts_code AND i.trade_date = d.trade_date
+    WINDOW w5 AS (PARTITION BY d.ts_code ORDER BY d.trade_date ROWS BETWEEN 4 PRECEDING AND CURRENT ROW),
+           w10 AS (PARTITION BY d.ts_code ORDER BY d.trade_date ROWS BETWEEN 9 PRECEDING AND CURRENT ROW),
+           w20 AS (PARTITION BY d.ts_code ORDER BY d.trade_date ROWS BETWEEN 19 PRECEDING AND CURRENT ROW),
+           w30 AS (PARTITION BY d.ts_code ORDER BY d.trade_date ROWS BETWEEN 29 PRECEDING AND CURRENT ROW)),
+  base AS (SELECT *, min(kdj_j) OVER w1 j_min_lb, arg_min(time, kdj_j) OVER w1 j_low_time,
+           count(kdj_j) OVER w1 j_cnt, min(kdj_j) OVER w2 j_min20 FROM src
+    WINDOW w1 AS (PARTITION BY ts_code ORDER BY time ROWS BETWEEN 10 PRECEDING AND CURRENT ROW),
+           w2 AS (PARTITION BY ts_code ORDER BY time ROWS BETWEEN 20 PRECEDING AND CURRENT ROW)),
+  at_low AS (SELECT b.*, l.close lo_close, l.ma5 lo_ma5, l.ma10 lo_ma10, l.ma20 lo_ma20, l.ma30 lo_ma30
+             FROM base b LEFT JOIN base l ON l.ts_code=b.ts_code AND l.time=b.j_low_time)
+  SELECT strftime(time, '%Y%m%d') AS d, ts_code FROM at_low
+  WHERE j_min_lb < 5 AND lo_close IS NOT NULL AND lo_ma30 IS NOT NULL
+    AND (lo_ma5+lo_ma10+lo_ma20+lo_ma30) > 0
+    AND abs(lo_close/((lo_ma5+lo_ma10+lo_ma20+lo_ma30)/4.0)-1.0) <= 0.05 AND j_cnt >= 3
+    AND close > open AND pct_chg >= 0.04
+    AND (high-close)/NULLIF(close-open,0) <= 0.03
+    AND kdj_j < 55 AND (kdj_j - j_min20) >= 5 AND amount >= 5.0e7
+    AND substr(ts_code,1,3) NOT IN ('300','301','688')
+    AND substr(ts_code,1,1) NOT IN ('4','8')
+"""
+
+
+def _strat_and_bars():
+    from strategy.loader import load
+    strat = load(str(config.STRATEGY_EXAMPLES / "b2_lowvol.py"))
+    mat = feeds.materialize(strat, "20261008", work_dir=Path(_TMP) / "work")
+    return strat, mat
+
+
+@case
+def t_parity_oracle():
+    """独立 oracle 对拍：live 候选（物化 bars → 策略 SQL）== 直接查源表复算的入场清单。
+
+    为什么不用 runner.run 当参考：SQL 信号策略（ctx.sql_signal）在 pandas 路径上**设计性拒绝**
+    （实测 BadArgs：须返回 Series/array，得到 SqlSignal），所以参考实现只能另写一条 ——
+    本用例按 B2 的入场条件在**源表**（biz.day_adj + indlake.ind_day + 池区间）上重算，
+    与策略文件零共享代码；日期挑**有信号**的 2026-09-08（否则 0==0 的对拍没有信息量）。
+    """
+    import duckdb
+    from lakedb import lake_attach
+    strat, mat = _strat_and_bars()
+    out = Path(_TMP) / "sig"
+    scan = sig_mod.run_signal_scan(strat, mat["bars"], mat["ind_sql"], out)
+    live_set = set(sig_mod.entry_candidates(scan["decisions"], "20260908")["ts_code"])
+    con = duckdb.connect(":memory:")
+    con.execute("SET threads=4; SET memory_limit='4GB'")
+    config.lake_attach(con, "biz")
+    lake_attach(con, "ind", alias="indlake", ro=True, use=False)
+    lake_attach(con, "pools", ro=True, use=False)
+    rows = con.execute(ORACLE_SQL).fetchall()
+    con.close()
+    oracle = {c for d, c in rows if d == "20260908"}
+    assert oracle, "oracle 为空 —— 对拍无意义（日期选错）"
+    assert live_set == oracle, f"live={sorted(live_set)} oracle={sorted(oracle)}"
+
+
+@case
+def t_advice_overdue():
+    """实盘台账 → manage 出场计划：早该止损的持仓必须判 overdue，权益 = 现金 + 持仓市值。"""
+    from strategy.loader import load
+    strat = load(str(config.STRATEGY_EXAMPLES / "b2_lowvol.py"))
+    mat = feeds.materialize(strat, "20261008", work_dir=Path(_TMP) / "work")
+    store.ensure_account("t2", 100000.0)
+    store.add_fill("t2", "000723.SZ", "buy", "2026-09-09", 3.85, 6000)
+    info = advice.synth_state("t2", strat, mat["bars"], "20261008")
+    import pandas as pd
+    eq = pd.read_parquet(Path(info["state_dir"]) / "equity.parquet")
+    last = eq.iloc[-1]
+    px = feeds.raw_close_map(mat["bars"], "20261008")["000723.SZ"]
+    assert abs(float(last["equity"]) - (float(last["cash"]) + 6000 * px)) < 1e-6, last
+    mgr = advice.run_advice(strat, info["state_dir"], mat["bars"], mat["ind"])
+    pos = store.positions("t2")
+    planned = advice.planned_exits(mgr, pos, "20261008")
+    assert planned and planned[0]["overdue"] is True, planned
+    assert planned[0]["next"]["date"][:10] < "2026-10-08", planned
+
+
+@case
+def t_late_fills_excluded():
+    """晚于目标日的成交不得进入当日 state（否则现金/权益被未来成交污染）。"""
+    from strategy.loader import load
+    strat = load(str(config.STRATEGY_EXAMPLES / "b2_lowvol.py"))
+    mat = feeds.materialize(strat, "20261008", work_dir=Path(_TMP) / "work")
+    store.ensure_account("t3", 100000.0)
+    store.add_fill("t3", "000723.SZ", "buy", "2026-09-09", 3.85, 1000)
+    store.add_fill("t3", "600026.SH", "buy", "2026-10-09", 22.80, 100)   # 目标日之后
+    info = advice.synth_state("t3", strat, mat["bars"], "20261008")
+    assert info["fills_after_target"] == 1, info
+    import pandas as pd
+    tr = pd.read_parquet(Path(info["state_dir"]) / "trades.parquet")
+    assert set(tr["ts_code"]) == {"000723.SZ"}, tr
+
+
+def main(argv: list[str]) -> int:
+    full = "--full" in argv
+    print(f"apps/live 测试（{'full' if full else '快档'}；隔离目录 {_TMP}）")
+    fast = [t_store_roundtrip, t_idempotent_logs, t_report_build]
+    for t in fast:
+        t()
+    if full:
+        for t in (t_parity_oracle, t_advice_overdue, t_late_fills_excluded):
+            t()
+    else:
+        print("  · 跳过需要 lake 的 3 例（--full 开启：双实现对拍/出场计划/未来成交隔离）")
+    n_ok = sum(1 for _, ok, _ in RESULTS if ok)
+    n_bad = len(RESULTS) - n_ok
+    print(f"==> PASS {n_ok} / FAIL {n_bad}")
+    shutil.rmtree(_TMP, ignore_errors=True)
+    return 0 if n_bad == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

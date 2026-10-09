@@ -1,0 +1,499 @@
+# -*- coding: utf-8 -*-
+r"""cli.py —— 实盘信号台命令面（唯一入口：`python -m live <命令>`，须在 E:\A-data\apps 下跑）。
+
+契约（.agents/docs/CLI接口规范.md）：`--json` 输出 envelope schema=1 于 stdout 末行；
+退出码 0 成功 / 1 业务失败（守门不过、台账缺、无候选等）/ 2 用法错误 / 3 内部错误。
+人读视图与 --json 共用同一份 data（界面层零业务逻辑）。
+
+命令：
+  init      注册策略 + 建账户
+  buy/sell  回填成交（台账事实）
+  cash      出入金
+  positions 当前持仓（由成交聚合）
+  run       盘后闭环：守门 → 信号 → 退出建议 → 台账 → 报告
+  report    重看某日报告
+  eval      T+1 复盘（纸面执行口径）
+  logs      运行台账
+  doctor    自检（水位/除权表/策略/台账）
+"""
+from __future__ import annotations
+
+import datetime as _dt
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+from . import advice, config, feeds, report as report_mod, review, signals as sig_mod, store
+
+COMMANDS = ("init", "strategies", "buy", "sell", "cash", "positions", "run", "report",
+            "eval", "logs", "doctor")
+_VALUE_FLAGS = ("--strategy", "--file", "--capital", "--name", "--code", "--date", "--price",
+                "--qty", "--fee", "--note", "--amount", "--kind", "--window", "--limit",
+                "--pool", "--account")
+_BOOL_FLAGS = ("--json", "--force", "--no-report")
+
+
+class BadArgs(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- 参数解析
+
+def parse(argv: list[str]) -> tuple[str, dict, set]:
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        raise SystemExit(0)
+    cmd = argv[0]
+    if cmd not in COMMANDS:
+        raise BadArgs(f"未知命令 {cmd!r}（可用：{' / '.join(COMMANDS)}）")
+    opts: dict = {}
+    given: set = set()
+    i = 1
+    while i < len(argv):
+        a = argv[i]
+        if a in _BOOL_FLAGS:
+            opts[a] = True
+            given.add(a)
+            i += 1
+        elif a in _VALUE_FLAGS:
+            if i + 1 >= len(argv) or argv[i + 1].startswith("--"):
+                raise BadArgs(f"{a} 缺少值")
+            opts[a] = argv[i + 1]
+            given.add(a)
+            i += 2
+        else:
+            raise BadArgs(f"未知参数 {a}（-h 看用法）")
+    return cmd, opts, given
+
+
+def _emit(cmd: str, data: dict, as_json: bool, human: str = "") -> None:
+    if as_json:
+        print(json.dumps({"schema": config.SCHEMA, "ok": True, "command": f"live {cmd}",
+                          "data": data}, ensure_ascii=False))
+    else:
+        print(human or json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def _fail(cmd: str, code: str, msg: str, as_json: bool, rc: int) -> int:
+    if as_json:
+        print(json.dumps({"schema": config.SCHEMA, "ok": False, "command": f"live {cmd}",
+                          "error": {"code": code, "message": msg}}, ensure_ascii=False))
+    else:
+        print(f"[{code}] {msg}", file=sys.stderr)
+    return rc
+
+
+def _resolve_strategy_opt(opts: dict, cmd: str) -> tuple[str, str]:
+    """返回 (策略名, 策略文件路径)。--strategy 接受文件路径或注册名；--file 为别名。"""
+    spec = opts.get("--strategy") or opts.get("--file")
+    if not spec:
+        raise BadArgs(f"{cmd} 缺少 --strategy <策略文件|注册名>")
+    path = config.resolve_strategy(spec)
+    from strategy.loader import load
+    strat = load(path)
+    return strat.name, path
+
+
+def _book(opts: dict, strategy_name: str) -> str:
+    """台账账户键：**账户 = 账本，策略 = 代码** —— 同一策略文件可用不同池跑不同账本。"""
+    return str(opts.get("--account") or strategy_name)
+
+
+def _register(name: str, path: str) -> None:
+    reg = config.load_registry()
+    if reg.get(name) != path:
+        reg[name] = path
+        config.save_registry(reg)
+
+
+# ---------------------------------------------------------------- 单飞互斥（重活）
+
+def _lock(name: str, stale_min: int = 30):
+    config.ensure_dirs()
+    p = config.DATA_DIR / f".lock_{name}"
+    if p.exists():
+        age = time.time() - p.stat().st_mtime
+        if age < stale_min * 60:
+            raise BadArgs(f"已有同命令在跑（{p}，{int(age)}s 前创建）；等它结束或删锁")
+        print(f"[warn] 陈旧锁（{int(age/60)} 分钟）→ 覆盖 {p}", file=sys.stderr)
+    fd = os.open(str(p), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    os.write(fd, f"{os.getpid()} {_dt.datetime.now().isoformat()}".encode())
+    os.close(fd)
+    return p
+
+
+def _unlock(p: Path) -> None:
+    try:
+        p.unlink()
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------- 命令实现
+
+def cmd_init(opts: dict, as_json: bool) -> int:
+    name, path = _resolve_strategy_opt(opts, "init")
+    cap = float(opts.get("--capital", config.DEFAULT_CAPITAL))
+    book = _book(opts, name)
+    acct = store.ensure_account(book, cap, name=opts.get("--name", book))
+    _register(name, path)
+    data = {"strategy": name, "book": book, "strategy_file": path, "account": acct,
+            "data_dir": str(config.DATA_DIR), "db": str(config.DB_PATH)}
+    _emit("init", data, as_json,
+          f"已初始化：策略 {name}（{path}）\n账户：{acct['name']} 初始资金 {acct['initial_capital']:,.2f}\n"
+          f"台账：{config.DB_PATH}\n下一步：回填成交 → python -m live buy --strategy {name} ...；"
+          f"盘后出单 → python -m live run --strategy {name}")
+    return 0
+
+
+def cmd_strategies(opts: dict, as_json: bool) -> int:
+    reg = config.load_registry()
+    rows = []
+    for n, p in sorted(reg.items()):
+        rows.append([n, p, "存在" if Path(p).exists() else "**缺失**"])
+    human = report_mod.table(["策略", "文件", "状态"], rows)
+    _emit("strategies", {"registry": reg}, as_json, human)
+    return 0
+
+
+def cmd_fill(opts: dict, side: str, as_json: bool) -> int:
+    name, _ = _resolve_strategy_opt(opts, side)
+    book = _book(opts, name)
+    for k in ("--code", "--date", "--price", "--qty"):
+        if k not in opts:
+            raise BadArgs(f"{side} 缺少 {k}")
+    try:
+        rec = store.add_fill(book, opts["--code"], side, opts["--date"], float(opts["--price"]),
+                             int(opts["--qty"]), float(opts.get("--fee", 0.0)),
+                             opts.get("--note", ""), force=bool(opts.get("--force")))
+    except ValueError as e:
+        return _fail(side, "rejected", str(e), as_json, 1)
+    pos = store.positions(book)
+    data = {"fill": rec, "book": book, "positions": pos}
+    human = (f"已记{ '买入' if side == 'buy' else '卖出' }：{rec['ts_code']} {rec['date']} "
+             f"{rec['price']} × {rec['qty']}\n当前持仓：" +
+             (report_mod.table(["代码", "股数", "成本价(摊薄)", "最近买入日"],
+                               [[p["ts_code"], p["qty"], p["avg_cost"], p["entry_date"]] for p in pos])
+              if pos else "（空仓）"))
+    _emit(side, data, as_json, human)
+    return 0
+
+
+def cmd_cash(opts: dict, as_json: bool) -> int:
+    name, _ = _resolve_strategy_opt(opts, "cash")
+    book = _book(opts, name)
+    for k in ("--date", "--amount"):
+        if k not in opts:
+            raise BadArgs(f"cash 缺少 {k}")
+    rec = store.add_cash_move(book, opts["--date"], float(opts["--amount"]),
+                              opts.get("--kind", "deposit"), opts.get("--note", ""))
+    _emit("cash", {"cash_move": rec}, as_json,
+          f"已记出入金：{rec['date']} {rec['amount']:+,.2f}（{rec['kind']}）")
+    return 0
+
+
+def cmd_positions(opts: dict, as_json: bool) -> int:
+    name, _ = _resolve_strategy_opt(opts, "positions")
+    book = _book(opts, name)
+    pos = store.positions(book)
+    acct = store.get_account(book)
+    cash = store.cash_series(book)
+    last_cash = list(cash.values())[-1] if cash else (acct or {}).get("initial_capital")
+    human = report_mod.table(["代码", "股数", "成本价(摊薄)", "最近买入日", "已实现(参考)"],
+                             [[p["ts_code"], p["qty"], p["avg_cost"], p["entry_date"],
+                               f"{p['realized']:+,.2f}"] for p in pos]) if pos else "（空仓）"
+    _emit("positions", {"strategy": name, "book": book, "positions": pos, "cash": last_cash},
+          as_json, f"账户 {book}：持仓 {len(pos)} 只，现金 {last_cash:,.2f}\n{human}")
+    return 0
+
+
+def cmd_run(opts: dict, as_json: bool) -> int:
+    t0 = time.perf_counter()
+    name, path = _resolve_strategy_opt(opts, "run")
+    book = _book(opts, name)
+    _register(name, path)
+    acct = store.ensure_account(book)
+    target = str(opts.get("--date") or feeds.latest_trade_day()).replace("-", "")
+    today = _dt.date.today().strftime("%Y%m%d")
+
+    gate = feeds.gate(target)
+    if not gate["ok"]:
+        return _fail("run", "no_data", "；".join(gate["notes"]), as_json, 1)
+
+    lock = None
+    try:
+        lock = _lock("run")
+        from strategy.loader import load
+        strat = load(path)
+        if opts.get("--pool"):
+            strat.config["universe"] = [s.strip() for s in opts["--pool"].split(",") if s.strip()]
+
+        # ---- ① 信号（只出信号，不出撮合）----
+        mat = feeds.materialize(strat, target)
+        scan = sig_mod.run_signal_scan(strat, mat["bars"], mat["ind_sql"],
+                                       config.WORK_DIR / book / target)
+        dec = scan["decisions"]
+        cand = sig_mod.entry_candidates(dec, target)
+        summary = sig_mod.scan_summary(dec, target)
+
+        # ---- ② 候选富化（参考价/涨幅/建议股数/止损参考）----
+        import duckdb
+        import pandas as pd
+        bars_path = mat["bars"]
+        codes = list(cand["ts_code"]) if len(cand) else []
+        day = feeds.day_frame(bars_path, target, codes)
+        ind_df = pd.DataFrame()
+        if codes:
+            con = duckdb.connect(":memory:")
+            try:
+                lit = ",".join("'" + c.replace("'", "''") + "'" for c in codes)
+                ind_df = con.execute(
+                    f"SELECT ts_code, pct_chg, atr_14 FROM read_parquet('{mat['ind']}') "
+                    f"WHERE strftime(time,'%Y%m%d')='{target}' AND ts_code IN ({lit})").df()
+            finally:
+                con.close()
+        p = strat.params or {}
+        cash = store.cash_series(book)
+        last_cash = list(cash.values())[-1] if cash else acct["initial_capital"]
+        cand_rows = []
+        for c in codes:
+            row = day.loc[day["ts_code"] == c]
+            if not len(row):
+                continue
+            px = float(row.iloc[0]["raw_close"])
+            ir = ind_df.loc[ind_df["ts_code"] == c]
+            chg = float(ir.iloc[0]["pct_chg"]) if len(ir) and pd.notna(ir.iloc[0]["pct_chg"]) else None
+            atr = float(ir.iloc[0]["atr_14"]) if len(ir) and pd.notna(ir.iloc[0]["atr_14"]) else None
+            budget = float(last_cash) * float(p.get("pct_per_position", 0.30))
+            shares = int(budget / (px * 100)) * 100 if px > 0 else 0
+            cand_rows.append({
+                "ts_code": c, "raw_close": px, "chg_pct": chg,
+                "amount_yi": float(row.iloc[0]["amount"]) / 1e8 if pd.notna(row.iloc[0]["amount"]) else None,
+                "atr_14": atr, "suggest_shares": shares,
+                "suggest_weight": (shares * px / float(last_cash)) if last_cash else None,
+                "stop_ref": px * (1.0 + float(p.get("stop_loss", -0.10))),
+                "in_universe": bool(row.iloc[0]["in_universe"]),
+            })
+
+        # ---- ③ 退出/风控建议（策略原生 manage，跑实盘台账）----
+        advice_error = None
+        planned: list = []
+        pos_planned = [h for h in store.positions(book) if h["entry_date"] <= feeds._iso(target)]
+        sug = {"sells": [], "blocks": [], "scales": [], "events": 0}
+        state_info = {"days": 0, "fills": 0}
+        risk = {}
+        try:
+            state_info = advice.synth_state(book, strat, bars_path, target)
+            mgr = advice.run_advice(strat, state_info["state_dir"], bars_path, mat["ind"])
+            sug = advice.today_suggestions(mgr, target)
+            eq = pd.read_parquet(Path(state_info["state_dir"]) / "equity.parquet")
+            risk = advice.risk_snapshot(eq, int(p.get("dd_peak_window", 250) or 250))
+            planned = advice.planned_exits(mgr, pos_planned, target)
+        except Exception as e:                       # noqa: BLE001 —— 台账空/无持仓不阻断信号
+            advice_error = f"{type(e).__name__}: {e}"
+            risk = {"dd": None, "peak": None, "window": int(p.get("dd_peak_window", 250) or 250)}
+
+        # ---- ④ 持仓富化（最新价/浮盈）----
+        pos_all = store.positions(book)
+        t_iso = feeds._iso(target)
+        pos = [h for h in pos_all if h["entry_date"] <= t_iso]      # 目标日已持有的
+        pos_after = len(pos_all) - len(pos)                          # T+1 才成交的（等数据入库）
+        px_map = feeds.raw_close_map(bars_path, target)
+        for h in pos:
+            last = px_map.get(h["ts_code"])
+            h["last"] = last
+            h["pnl_pct"] = (last / h["entry_price"] - 1.0) if (last and h["entry_price"]) else None
+
+        # ---- ⑤ 台账 + 报告 ----
+        sig_rows = [{"ts_code": r["ts_code"], "kind": "buy_candidate", "payload": r}
+                    for r in cand_rows]
+        sig_rows += [{"ts_code": s["ts_code"], "kind": "exit_suggest", "payload": s}
+                     for s in sug["sells"]]
+        store.log_signals(book, target, sig_rows)
+        payload = {
+            "strategy": name, "book": book, "strategy_file": path, "strategy_sha": strat.sha256,
+            "date": target, "today": today, "date_is_today": target == today,
+            "account": acct, "generated_at": _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "seconds": round(time.perf_counter() - t0, 2),
+            "gate": gate, "materialize": mat, "scan": summary,
+            "candidates": cand_rows, "candidates_error": None,
+            "positions": pos, "positions_after_target": pos_after,
+            "suggestions": sug, "planned_exits": planned, "advice_error": advice_error,
+            "state": state_info, "risk": risk,
+            "params": {k: p.get(k) for k in ("pct_per_position", "stop_loss", "dd_reduce",
+                                             "dd_liquidate", "max_positions", "expire_bars")},
+            "universe": strat.config.get("universe"), "bars_start": strat.config.get("bars_start"),
+            "fin_sql": strat.config.get("fin_sql"),
+        }
+        paths = {"markdown": None, "json": None}
+        if not opts.get("--no-report"):
+            md = report_mod.build(payload)
+            paths = report_mod.write(book, target, md, payload)
+        payload["report"] = paths
+        store.log_run(book, target, "ok", {k: v for k, v in opts.items()},
+                      {"candidates": len(cand_rows), "exit_suggests": len(sug["sells"]),
+                       "blocks": len(sug["blocks"]), "positions": len(pos)}, payload["seconds"])
+
+        dd_txt = "—" if risk.get("dd") is None else f"{risk['dd']*100:.2f}%"
+        human = (f"=== {book} @ {target}（{payload['seconds']}s）===\n"
+                 f"数据水位：biz={gate['biz_latest']} ind={gate['ind_latest']}"
+                 + ("" if payload["date_is_today"] else f"  ⚠ 目标日 ≠ 今天({today})") + "\n"
+                 f"候选 {len(cand_rows)} 只；退出建议 {len(sug['sells'])} 条；"
+                 f"暂停开仓 {'是' if sug['blocks'] else '否'}；持仓 {len(pos)} 只；"
+                 f"回撤 {dd_txt}\n"
+                 f"报告：{paths['markdown']}")
+        _emit("run", payload, as_json, human)
+        return 0
+    finally:
+        if lock is not None:
+            _unlock(lock)
+
+
+def cmd_report(opts: dict, as_json: bool) -> int:
+    name, _ = _resolve_strategy_opt(opts, "report")
+    book = _book(opts, name)
+    date = str(opts.get("--date") or feeds.latest_trade_day()).replace("-", "")
+    p = config.REPORT_DIR / book / date / "操作单.md"
+    j = config.REPORT_DIR / book / date / "操作单.json"
+    if not p.exists():
+        return _fail("report", "no_data", f"报告不存在：{p}（先跑 run --date {date}）", as_json, 1)
+    text = p.read_text(encoding="utf-8")
+    data = {"strategy": name, "book": book, "date": date, "markdown": str(p), "json": str(j)}
+    if as_json:
+        data["payload"] = json.loads(j.read_text(encoding="utf-8")) if j.exists() else None
+        _emit("report", data, as_json)
+    else:
+        print(text)
+    return 0
+
+
+def cmd_eval(opts: dict, as_json: bool) -> int:
+    name, path = _resolve_strategy_opt(opts, "eval")
+    book = _book(opts, name)
+    from strategy.loader import load
+    strat = load(path)
+    window = int(opts.get("--window", 20))
+    # 复用最近一次 run 的 bars（覆盖不足则重新物化）
+    latest = None
+    wdir = config.WORK_DIR / book
+    if wdir.exists():
+        cands = sorted([d for d in wdir.iterdir() if d.is_dir()], reverse=True)
+        for d in cands:
+            b = d / "inputs" / "bars.day.parquet"
+            if b.exists():
+                latest = str(b)
+                break
+    if latest is None:
+        mat = feeds.materialize(strat, feeds.latest_trade_day())
+        latest = mat["bars"]
+    res = review.evaluate(book, latest, window)
+    human = (f"复盘 {book}（窗口 {window} 日；灯色 {res['light']['color']}）：\n" +
+             report_mod.table(["信号日", "候选", "已评", "次日胜率", "次日均值", "窗口均值"],
+                              [[s["date"], s.get("n"), s.get("evaluated", "—"),
+                                ("—" if s.get("win_d1") is None else f"{s['win_d1']*100:.0f}%"),
+                                ("—" if s.get("avg_d1") is None else f"{s['avg_d1']*100:+.2f}%"),
+                                ("—" if s.get("avg_dn") is None else f"{s['avg_dn']*100:+.2f}%")]
+                               for s in res["by_date"]]) +
+             f"\n灯色依据：{res['light'].get('reason') or json.dumps(res['light'], ensure_ascii=False)}")
+    _emit("eval", res, as_json, human)
+    return 0
+
+
+def cmd_logs(opts: dict, as_json: bool) -> int:
+    book = None
+    if opts.get("--strategy"):
+        nm, _ = _resolve_strategy_opt(opts, "logs")
+        book = _book(opts, nm)
+    rows = store.recent_runs(book, int(opts.get("--limit", 30)))
+    human = report_mod.table(["策略", "日期", "结论", "候选", "退出建议", "持仓", "耗时", "生成时间"],
+                             [[r["strategy"], r["date"], r["verdict"],
+                               r["summary"].get("candidates", "—"),
+                               r["summary"].get("exit_suggests", "—"),
+                               r["summary"].get("positions", "—"),
+                               f"{r['seconds']:.1f}s", r["created_at"]] for r in rows]) if rows else "（无运行记录）"
+    _emit("logs", {"runs": rows}, as_json, human)
+    return 0
+
+
+def cmd_doctor(opts: dict, as_json: bool) -> int:
+    """自检：水位 / 除权事件表 / 策略可加载 / 台账一致 —— 上线前必跑。"""
+    checks: list[dict] = []
+
+    def add(name: str, ok: bool, detail: str, level: str = "fail"):
+        checks.append({"check": name, "ok": bool(ok), "detail": detail, "level": level})
+
+    try:
+        biz = feeds.latest_trade_day()
+        ind = feeds.ind_latest_day()
+        add("水位 biz.day_adj", True, f"最新交易日 {biz}")
+        add("水位 ind_day", ind >= biz, f"ind={ind} / biz={biz}"
+            + ("" if ind >= biz else "（指标未跟上：build-ind 未跑）"))
+    except Exception as e:                            # noqa: BLE001
+        add("水位", False, f"{type(e).__name__}: {e}")
+
+    # 除权事件表（recon 结论：引擎侧无守门，实盘必须自己判）
+    try:
+        xdir = config.ROOT / "parquet_v2" / "xdxr"
+        files = sorted(xdir.glob("*.parquet"))
+        add("除权事件表 parquet_v2/xdxr", len(files) > 0, f"{len(files)} 个年文件：{[f.name for f in files[-3:]]}")
+    except Exception as e:                            # noqa: BLE001
+        add("除权事件表", False, f"{type(e).__name__}: {e}")
+
+    if opts.get("--strategy"):
+        try:
+            name, path = _resolve_strategy_opt(opts, "doctor")
+            book = _book(opts, name)
+            from strategy.loader import load
+            strat = load(path)
+            add("策略可加载", True, f"{name}（sha256 {strat.sha256[:12]}…，"
+                                f"fin_sql={strat.config.get('fin_sql')}，universe={strat.config.get('universe')}）")
+            add("策略 manage", strat.manage is not None,
+                "有 manage(ctx)（退出建议走策略原生口径）" if strat.manage is not None
+                else "无 manage（本策略不出退出建议）", level="warn")
+            pos = store.positions(book)               # 卖出超过持仓会抛错
+            add("台账一致", True, f"持仓 {len(pos)} 只，成交 {len(store.fills(book))} 笔")
+            acct = store.get_account(book)
+            add("账户存在", acct is not None, json.dumps(acct, ensure_ascii=False) if acct else "未初始化（先 live init）")
+        except Exception as e:                        # noqa: BLE001
+            add("策略/台账", False, f"{type(e).__name__}: {e}")
+
+    bad = [c for c in checks if not c["ok"] and c["level"] == "fail"]
+    human = report_mod.table(["检查", "结论", "明细"],
+                             [[c["check"], "✓" if c["ok"] else ("✗" if c["level"] == "fail" else "⚠"),
+                               c["detail"]] for c in checks])
+    _emit("doctor", {"checks": checks, "verdict": "PASS" if not bad else "FAIL"}, as_json,
+          f"{human}\n==> {'PASS' if not bad else 'FAIL'}（硬失败 %d 条）" % len(bad))
+    return 0 if not bad else 1
+
+
+# ---------------------------------------------------------------- 入口
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    as_json = "--json" in argv
+    cmd = argv[0] if argv else ""
+    try:
+        cmd, opts, _given = parse(argv)
+        as_json = bool(opts.get("--json"))
+        fn = {"init": cmd_init, "strategies": cmd_strategies, "positions": cmd_positions,
+              "run": cmd_run, "report": cmd_report, "eval": cmd_eval, "logs": cmd_logs,
+              "doctor": cmd_doctor}
+        if cmd in ("buy", "sell"):
+            return cmd_fill(opts, cmd, as_json)
+        if cmd == "cash":
+            return cmd_cash(opts, as_json)
+        return fn[cmd](opts, as_json)
+    except SystemExit:
+        raise
+    except BadArgs as e:
+        return _fail(cmd, "bad_args", str(e), as_json, 2)
+    except FileNotFoundError as e:
+        return _fail(cmd, "bad_args", str(e), as_json, 2)
+    except ValueError as e:
+        return _fail(cmd, "rejected", str(e), as_json, 1)
+    except Exception as e:                            # noqa: BLE001
+        import traceback
+        traceback.print_exc()
+        return _fail(cmd, "error", f"{type(e).__name__}: {e}", as_json, 3)
