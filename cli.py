@@ -27,11 +27,11 @@ from pathlib import Path
 
 from . import advice, config, feeds, report as report_mod, review, signals as sig_mod, store
 
-COMMANDS = ("init", "strategies", "buy", "sell", "cash", "positions", "run", "daily", "freeze", "sheet", "report", "snapshot", "watch",
+COMMANDS = ("init", "strategies", "buy", "sell", "cash", "positions", "run", "daily", "freeze", "sheet", "reconcile", "report", "snapshot", "watch",
             "eval", "logs", "doctor")
 _VALUE_FLAGS = ("--strategy", "--file", "--capital", "--name", "--code", "--date", "--price",
                 "--qty", "--fee", "--note", "--amount", "--kind", "--window", "--limit",
-                "--pool", "--account", "--days", "--scope", "--snapshot")
+                "--pool", "--account", "--days", "--scope", "--snapshot", "--preview")
 _BOOL_FLAGS = ("--json", "--force", "--no-report", "--all", "--backfill", "--realtime", "--frozen", "--run")
 
 
@@ -490,6 +490,90 @@ def cmd_daily(opts: dict, as_json: bool) -> int:
 
 # ---------------------------------------------------------------- 策略钉版（freeze）
 
+def cmd_reconcile(opts: dict, as_json: bool) -> int:
+    """**预演 vs 正式 对拍**：同一账本同一天，两份操作单的**动作集合**必须一致。
+
+    为什么单开：预演（实时通道，17:30 前先手）与正式（日更后，口径正本）是两套数据来源，
+    若有差异必须**被人看到并留痕** —— 静默漂移会让"预演"沦为安慰剂。
+    退出码：**0 一致 / 1 有差异**（差异不当通过）/ 2 用法错误 / 3 内部错误。
+    """
+    from pathlib import Path as _P
+    name, _ = _resolve_strategy_opt(opts, "reconcile")
+    book = _book(opts, name)
+    date = str(opts.get("--date") or feeds.latest_trade_day()).replace("-", "")
+    d = config.REPORT_DIR / book / date
+    off_p = d / "操作单.json"
+    pre_p = _P(opts["--preview"]) if opts.get("--preview") else (d / "操作单_预演.json")
+
+    def _load(p):
+        # ⚠️ 容错：真实用户常用 PowerShell '>' 重定向取输出，那会写成 **UTF-16**（带 BOM）——
+        # 只认 utf-8 会当场炸（本轮实测踩到）。
+        raw = _P(p).read_bytes()
+        x = None
+        for enc in ("utf-8-sig", "utf-16", "utf-8", "gbk"):
+            try:
+                x = json.loads(raw.decode(enc))
+                break
+            except Exception:                       # noqa: BLE001
+                continue
+        if x is None:
+            raise ValueError(f"读不出 JSON（编码未知）：{p}")
+        return x.get("data", x) if isinstance(x, dict) and "schema" in x else x
+
+    if not off_p.exists():
+        return _fail("reconcile", "no_data", f"缺正式单：{off_p}（先 live run --date {date}）", as_json, 1)
+    if not pre_p.exists():
+        return _fail("reconcile", "no_data",
+                     f"缺预演单：{pre_p}（先 live run --realtime；或用 --preview 指定路径）", as_json, 1)
+    A, B = _load(off_p), _load(pre_p)
+
+    def buys(x):
+        return {c["ts_code"]: c for c in (x.get("candidates") or [])}
+
+    def sells(x):
+        return {s["ts_code"]: s for s in ((x.get("suggestions") or {}).get("sells") or [])}
+
+    def pos(x):
+        return {p["ts_code"]: p for p in (x.get("positions") or [])}
+
+    def overdue(x):
+        return sorted(p["ts_code"] for p in (x.get("planned_exits") or []) if p.get("overdue"))
+
+    ab, bb, asl, bsl, ap, bp = buys(A), buys(B), sells(A), sells(B), pos(A), pos(B)
+    dims, diffs = [], []
+    def cmp_dim(label, a, b):
+        same = a == b
+        dims.append({"dim": label, "official": a, "preview": b, "same": same})
+        if not same:
+            diffs.append(f"{label}: 正式={a} 预演={b}")
+    cmp_dim("买入候选", sorted(ab), sorted(bb))
+    cmp_dim("卖出建议", sorted(asl), sorted(bsl))
+    cmp_dim("持仓", sorted(ap), sorted(bp))
+    cmp_dim("过期计划", overdue(A), overdue(B))
+    for code in sorted(set(ab) & set(bb)):        # 同候选还要比股数与止损参考
+        for k, tol in (("suggest_shares", 0), ("stop_ref", 1e-6), ("raw_close", 1e-6)):
+            va, vb = ab[code].get(k), bb[code].get(k)
+            if va is None or vb is None:
+                continue
+            if (abs(float(va) - float(vb)) > tol) if tol else (va != vb):
+                diffs.append(f"{code}.{k}: 正式={va} 预演={vb}")
+    ra, rb = (A.get("risk") or {}), (B.get("risk") or {})
+    for k in ("equity_last", "dd"):
+        if ra.get(k) is not None and rb.get(k) is not None and abs(float(ra[k]) - float(rb[k])) > 1e-6:
+            diffs.append(f"组合{k}: 正式={ra[k]} 预演={rb[k]}")
+    data = {"strategy": name, "book": book, "date": date,"official_file": str(off_p),
+            "preview_file": str(pre_p), "dims": dims, "diffs": diffs,
+            "verdict": "一致" if not diffs else "有差异",
+            "modes": {"official": A.get("mode"), "preview": B.get("mode")}}
+    human = (f"=== 预演 vs 正式 @ {book} {date}：{data['verdict']} ===\n"
+             + report_mod.table(["维度", "正式", "预演", "一致"],
+                                 [[x["dim"], ",".join(x["official"]) or "—", ",".join(x["preview"]) or "—",
+                                   "✓" if x["same"] else "✗"] for x in dims])
+             + (("\n".join("🔴 " + x for x in diffs)) if diffs else "\n✓ 动作集合逐项一致"))
+    _emit("reconcile", data, as_json, human)
+    return 0 if not diffs else 1
+
+
 def _frozen_dir(book: str):
     import pathlib as _pl
     return config.DATA_DIR / "frozen" / book
@@ -639,12 +723,17 @@ def cmd_report(opts: dict, as_json: bool) -> int:
     name, _ = _resolve_strategy_opt(opts, "report")
     book = _book(opts, name)
     date = str(opts.get("--date") or feeds.latest_trade_day()).replace("-", "")
-    p = config.REPORT_DIR / book / date / "操作单.md"
-    j = config.REPORT_DIR / book / date / "操作单.json"
+    d = config.REPORT_DIR / book / date
+    p = d / "操作单.md"
+    j = d / "操作单.json"
+    if not p.exists() and (d / "操作单_预演.md").exists():   # 只有预演单时读预演（并显式说明）
+        p = d / "操作单_预演.md"
+        j = d / "操作单_预演.json"
     if not p.exists():
         return _fail("report", "no_data", f"报告不存在：{p}（先跑 run --date {date}）", as_json, 1)
     text = p.read_text(encoding="utf-8")
-    data = {"strategy": name, "book": book, "date": date, "markdown": str(p), "json": str(j)}
+    data = {"strategy": name, "book": book, "date": date, "markdown": str(p), "json": str(j),
+            "mode": "realtime" if "_预演" in p.name else "close"}
     if as_json:
         data["payload"] = json.loads(j.read_text(encoding="utf-8")) if j.exists() else None
         _emit("report", data, as_json)
@@ -831,7 +920,7 @@ def main(argv: list[str] | None = None) -> int:
         cmd, opts, _given = parse(argv)
         as_json = bool(opts.get("--json"))
         fn = {"init": cmd_init, "strategies": cmd_strategies, "positions": cmd_positions,
-              "daily": cmd_daily, "freeze": cmd_freeze, "sheet": cmd_sheet,
+              "daily": cmd_daily, "freeze": cmd_freeze, "sheet": cmd_sheet, "reconcile": cmd_reconcile,
               "snapshot": cmd_snapshot, "watch": cmd_watch,
               "run": cmd_run, "report": cmd_report, "eval": cmd_eval, "logs": cmd_logs,
               "doctor": cmd_doctor}

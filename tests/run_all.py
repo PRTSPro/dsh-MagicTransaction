@@ -143,6 +143,41 @@ def t_aggregate_day():
 
 
 @case
+def t_reconcile_detects():
+    """预演 vs 正式对拍：一致 ⇒ rc=0；动作集合有差 ⇒ **rc=1**（差异不许当通过）；兼容 UTF-16 重定向产物。"""
+    from live import cli as live_cli
+    d8 = "20261007"
+    base = {"account": {"initial_capital": 100000.0}, "date": d8, "positions": [],
+            "suggestions": {"sells": []}, "planned_exits": [],
+            "risk": {"equity_last": 100000.0, "dd": 0.0},
+            "candidates": [{"ts_code": "600026.SH", "raw_close": 22.62, "suggest_shares": 1300,
+                            "stop_ref": 20.358}]}
+    store.ensure_account("t_rc", 100000.0)
+    d = config.REPORT_DIR / "t_rc" / d8
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "操作单.json").write_text(json.dumps({**base, "mode": "close"}, ensure_ascii=False),
+                                  encoding="utf-8")
+    (d / "操作单_预演.json").write_text(json.dumps({**base, "mode": "realtime"}, ensure_ascii=False),
+                                       encoding="utf-16")     # 故意 UTF-16（PowerShell > 的产物）
+    cap = {}
+    real = live_cli._emit
+    live_cli._emit = lambda cmd, data, as_json, human=None: cap.update(data)
+    try:
+        spec = {"--strategy": str(config.STRATEGY_EXAMPLES / "b2_lowvol.py"),
+                "--account": "t_rc", "--date": d8, "--json": True}   # 账本用 t_rc（两份单是合成的）
+        rc = live_cli.cmd_reconcile(spec, True)
+        assert rc == 0 and cap["verdict"] == "一致", (rc, cap.get("verdict"), cap.get("diffs"))
+        bad = json.loads((d / "操作单_预演.json").read_text(encoding="utf-16"))
+        bad["candidates"][0]["suggest_shares"] = 200          # 股数不一致 ⇒ 必须判差异
+        (d / "操作单_预演.json").write_text(json.dumps(bad, ensure_ascii=False), encoding="utf-8")
+        cap.clear()
+        rc2 = live_cli.cmd_reconcile(spec, True)
+        assert rc2 == 1 and cap["diffs"], f"差异未判出：{cap.get('diffs')}"
+    finally:
+        live_cli._emit = real
+
+
+@case
 def t_sheet_merges():
     """组合操作单：跨账本合并买入/卖出/过期计划 + **同标的买卖冲突**提示（离线合成两份操作单.json）。"""
     from live import cli as live_cli
@@ -501,7 +536,7 @@ def main(argv: list[str]) -> int:
     print(f"apps/live 测试（{'full' if full else '快档'}；隔离目录 {_TMP}）")
     fast = [t_store_roundtrip, t_idempotent_logs, t_report_build, t_account_provenance,
             t_aggregate_day, t_partial_flag, t_daily_guard, t_freeze_roundtrip,
-            t_sheet_merges]
+            t_sheet_merges, t_reconcile_detects]
     for t in fast:
         t()
     if full:

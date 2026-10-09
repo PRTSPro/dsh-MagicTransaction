@@ -19,7 +19,8 @@ cd E:\A-data\apps
 - **运行位置**：必须在 `E:\A-data\apps` 下（与 `python -m strategy` 同约定）。
 - **`--date` 缺省 = 库内最新交易日**（盘后就是"今天"）；水位没到会 **rc=1 停手**，不会就近取前一天。
 - **`--pool`**：临时换池（如 `--pool pool:csi800_pit`）；**`--account`**：账本键（账户=账本、策略=代码）。
-- 产物：`data/reports/<账户>/<日期>/操作单.md`（人读）+ `操作单.json`（机器）；台账 `data/live.duckdb`。
+- 产物：`data/reports/<账户>/<日期>/操作单.md`（人读）+ `操作单.json`（机器）；
+  **预演单另存为 `操作单_预演.md/json`**（同一天两份口径都要留着，才谈得上对拍）；台账 `data/live.duckdb`。
 
 ## 命令一览
 
@@ -41,6 +42,7 @@ cd E:\A-data\apps
 | `snapshot` | **实时快照**（二期）：拉当天 1min → 当天日线 partial bar → 落盘 + 台账（`--scope held\|pool\|all`） |
 | `watch` | **盘中/盘后监测**：快照 + 持仓浮动盈亏 + 止损参考线预警（不改台账、不出决策） |
 | `run --realtime` | **预演信号**（二期）：把当天快照**注入**物化 bars/ind，17:30 日更前就出操作单 |
+| `reconcile` | **预演 vs 正式对拍**：动作集合不一致即 **rc=1**（差异不许当通过；`--preview` 可指定历史预演记录） |
 | `logs` | 运行台账 |
 | `doctor` | 自检：biz/ind 水位、**除权事件表覆盖+落地活跃度**、**池成分区间覆盖**、策略可加载、台账一致 |
 

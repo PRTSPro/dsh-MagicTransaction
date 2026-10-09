@@ -170,11 +170,16 @@ def build(payload: dict) -> str:
 
 
 def write(strategy: str, date: str, md: str, payload: dict) -> dict:
+    """落盘操作单。⚠️ 2026-10-09 修：**预演与正式必须分开存** ——
+    原先同一路径 `操作单.md/json`，17:30 后的正式跑会把 16:04 的预演单**覆盖掉**，
+    于是"预演 vs 正式"这条对拍证据当场消失（本轮实测踩到）。现按口径分名：
+    正式 = `操作单.md/json`；预演 = `操作单_预演.md/json`。"""
     d = str(date).replace("-", "")
     out = config.REPORT_DIR / strategy / d
     out.mkdir(parents=True, exist_ok=True)
-    md_path = out / "操作单.md"
-    js_path = out / "操作单.json"
+    tag = "_预演" if (payload or {}).get("mode") == "realtime" else ""
+    md_path = out / f"操作单{tag}.md"
+    js_path = out / f"操作单{tag}.json"
     _atomic(md_path, md)
     _atomic(js_path, json.dumps(payload, ensure_ascii=False, indent=2))
     return {"markdown": str(md_path), "json": str(js_path)}
