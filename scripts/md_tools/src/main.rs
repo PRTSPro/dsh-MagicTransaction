@@ -7,6 +7,7 @@ mod alpha_ops;
 #[cfg(test)]
 mod alpha_ops_oracle;
 mod alpha_panel;
+mod alpha_portfolio;
 mod backup;
 mod crypto;
 mod emit;
