@@ -18,7 +18,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from .errors import BadArgs
+from .errors import BadArgs, Rejected
 from .sources import INTRADAY_KLINE_RETIRED_MSG, KLINE_RETIRED_MSG
 
 STRATEGY_EXE = os.environ.get(
@@ -46,7 +46,18 @@ def _run_exe(exe: str, bars: str, decisions: str, fill_mode: str, defer_max: str
     out = json.loads(r.stdout)
     if not out.get("ok"):
         e = out.get("error") or {}
-        raise BadArgs(f"回测失败 {e.get('code')}: {e.get('message')}")
+        code = str(e.get("code") or "error")
+        msg = f"回测失败 {code}: {e.get('message')}"
+        # 🔴 XD-03（2026-10-11）：引擎已分好的错误类**不许压平** —— 修复前一律 raise
+        # BadArgs ⇒ rejected/db_locked（rc=1）与内部错（rc=3）全变 bad_args(rc=2)，
+        # 上层（loop/CLI/技能）无法分流处置。按引擎 error.code 同类重抛：
+        # bad_args→BadArgs(2)；rejected/db_locked→Rejected(1，同引擎退出码)；
+        # 其余→RuntimeError（cli 兕底 rc=3）。
+        if code == "bad_args":
+            raise BadArgs(msg)
+        if code in ("rejected", "db_locked"):
+            raise Rejected(msg)
+        raise RuntimeError(msg)
     return out["data"]
 
 

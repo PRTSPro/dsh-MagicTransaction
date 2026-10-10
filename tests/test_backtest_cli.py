@@ -91,6 +91,30 @@ def main() -> int:
     rc, out = run_cli(['--help'])
     ok('--help 列出 backtest 用法', rc == 0 and 'strategy backtest --strategy' in out)
 
+    # 🔴 2026-10-11 XD-03（全项目深度review）：引擎已分好的错误类**不许压平** ——
+    # 修复前 _run_exe 对引擎 rejected/db_locked/internal 一律 raise BadArgs ⇒ rc=2，
+    # 调用方（loop/CLI/技能）把"业务拒绝/内部错"当"参数写错"分流。
+    print('[1b] _run_exe 按 error.code 同类重抛（XD-03）')
+    import subprocess as _sp
+    from strategy import pipeline as _pipe
+    from strategy.errors import BadArgs, Rejected
+    _orig_run = _sp.run
+    for _code, _exc in (('rejected', Rejected), ('db_locked', Rejected),
+                        ('bad_args', BadArgs), ('error', RuntimeError)):
+        _env_fail = {'ok': False, 'error': {'code': _code, 'message': ' XD03 测试'}}
+        try:
+            _sp.run = lambda *a, **k: type('R', (), {
+                'stdout': json.dumps(_env_fail), 'stderr': ''})()  # noqa: E731
+            try:
+                _pipe._run_exe('exe', 'bars', 'dec', 'close', '3')
+                ok(f'引擎 code={_code} → {_exc.__name__}', False, '未抛异常')
+            except _exc:
+                ok(f'引擎 code={_code} → {_exc.__name__}（rc 口径不被压平）', True)
+            except Exception as _e:  # noqa: BLE001
+                ok(f'引擎 code={_code} → {_exc.__name__}', False, repr(_e))
+        finally:
+            _sp.run = _orig_run
+
     with tempfile.TemporaryDirectory() as root:
         print('[2] 端到端（单遍路径；真业务库，2 只裸代码 × 1 个月）')
         rc, out = run_cli(['backtest', '--strategy', SINGLE, '--start', '20260901',
