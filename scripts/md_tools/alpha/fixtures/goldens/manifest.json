@@ -2031,6 +2031,26 @@
    "n_dates": 240,
    "n_codes": 6,
    "vwap_source": "synthetic"
+  },
+  {
+   "alpha_id": "adata_etf_accel",
+   "group": "adata",
+   "panel": "panel_academic.csv",
+   "golden": "adata_etf_accel.csv",
+   "n_dates": 300,
+   "n_codes": 8,
+   "vwap_source": "native",
+   "golden_source": "self: 本仓引擎在 panel_academic 上生成（自研因子无第三方参考实现）"
+  },
+  {
+   "alpha_id": "adata_etf_trendq",
+   "group": "adata",
+   "panel": "panel_academic.csv",
+   "golden": "adata_etf_trendq.csv",
+   "n_dates": 300,
+   "n_codes": 8,
+   "vwap_source": "native",
+   "golden_source": "self: 本仓引擎在 panel_academic 上生成（自研因子无第三方参考实现）"
   }
  ],
  "baseline_ids": [

@@ -33,7 +33,7 @@ whenToUse: '当用户说「加因子/写 alpha/因子清单/算因子/因子对�
 
 | 命令 | 用途 | 关键参数 | 退出码 |
 |:--|:--|:--|:--|
-| `alpha list [--zoo Z] [--theme T] [--universe U] [--limit N] [--json]` | 因子清单 | 4 个 zoo:alpha101/gtja191/qlib158/academic | 0 |
+| `alpha list [--zoo Z] [--theme T] [--universe U] [--limit N] [--json]` | 因子清单 | 5 个 zoo:alpha101/gtja191/qlib158/academic/**adata(本仓自研)** | 0 |
 | `alpha show <id> [--brief] [--json]` | 单因子详情(公式/依赖列/暖机/来源) | | 0/2 |
 | `alpha check [--smoke] [--zoo Z] [--alpha ID] [--json]` | **静态门**(禁未来函数/列齐备/暖机/ID/唯一性);`--smoke` 真跑合成面板(20×300)三条硬门 | 不过 ⇒ rc=1 | 0/1/2 |
 | `alpha panel --out F.csv\|.parquet [--pool P\|--codes F] [--universe-mode daily\|static] [--source ashare\|etf]` | 面板装配导出(对拍/排查) | `--start/--end/--min-listed-days/--limit-days/--limit-codes/--sample-seed` | 0/1/2/3 |

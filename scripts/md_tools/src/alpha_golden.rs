@@ -346,3 +346,63 @@ fn dump_gtja130_intermediates() {
         }
     }
 }
+
+/// 自研因子（zoo=adata）的**自金标**生成器（2026-10-10，一次性；产物入库）。
+///
+/// 背景：金标测试要求 zoo 定义集 == manifest 金标集（一一对应）。自研因子没有第三方参考实现
+/// ⇒ 只能用**本仓引擎在同一条 `eval_def` 路径上**生成金标（"自金标"）：它不证明"与文献一致"，
+/// 但能锁住**算子语义回归**（算子/OPSET 变更会让它变红，迫使按契约递增 OPSET）。
+///
+/// 用法：cargo test emit_self_goldens_for_adata -- --ignored --nocapture
+#[test]
+#[ignore]
+fn emit_self_goldens_for_adata() {
+    let dir = fixtures_dir();
+    let reg = load_registry(&zoo_dir()).expect("registry");
+    let text = std::fs::read_to_string(dir.join("manifest.json")).expect("manifest");
+    let v: serde_json::Value = serde_json::from_str(&text).expect("manifest json");
+    let entries = v["entries"].as_array().expect("entries").clone();
+    for id in ["adata_etf_accel", "adata_etf_trendq"] {
+        let ent = entries
+            .iter()
+            .find(|e| e["alpha_id"] == id)
+            .unwrap_or_else(|| panic!("manifest 缺 {id}"));
+        let panel_file = ent["panel"].as_str().unwrap();
+        let def = reg.defs.iter().find(|d| d.id == id).expect("zoo def");
+        let (header, rows) = read_csv(&dir.join(panel_file));
+        let mut panels: BTreeMap<String, Grid> = BTreeMap::new();
+        let mut dates: Vec<String> = Vec::new();
+        let mut codes: Vec<String> = Vec::new();
+        for name in ["close", "open", "high", "low", "volume", "amount", "vwap"] {
+            if !header.iter().any(|h| h == name) {
+                continue;
+            }
+            let (g, d, c) = to_grid(&header, &rows, name);
+            if g.data.iter().all(|x| x.is_nan()) {
+                continue;
+            }
+            if dates.is_empty() {
+                dates = d;
+                codes = c;
+            }
+            panels.insert(name.to_string(), g);
+        }
+        let out = eval_def(def, &panels).expect("eval");
+        let mut s = String::from("date,code,value\n");
+        for (di, d) in dates.iter().enumerate() {
+            for (ci, c) in codes.iter().enumerate() {
+                let val = out.at(ci, di);
+                let cell = if val.is_nan() {
+                    String::new()
+                } else {
+                    format!("{val}")
+                };
+                s.push_str(&format!("{d},{c},{cell}"));
+                s.push('\n');
+            }
+        }
+        let f = dir.join(ent["golden"].as_str().unwrap());
+        std::fs::write(&f, s).expect("write golden");
+        println!("已写 {}", f.display());
+    }
+}
