@@ -37,6 +37,7 @@ STEP_SCRIPTS = [
     r"scripts\v2\落地\复权因子xdxr.py",
     r"scripts\v2\落地\派生频率落地.py",
     r"scripts\v2\落地\指数日线腾讯.py",
+    r"scripts\v2\落地\ETF日更.py",
     r"scripts\v2\落地\加密日更.py",
     r"scripts\v2\落地\财务免费源日更.py",
     r"scripts\v2\落地\财务指标工厂.py",
