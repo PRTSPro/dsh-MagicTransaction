@@ -85,6 +85,11 @@ GATES = [
     ("未定义名检查", [str(ROOT / "scripts" / "v2" / "质检" / "未定义名检查.py"),
                   "--path", r"scripts\v2", "--path", r"apps\strategy"],
      str(ROOT), "symtable + 模块级绑定集对照（跳过 import */exec；宿主注入 np/pd 按契约放行）", True),
+    # 2026-10-10 新增（第 21 域）：**因子组合层** —— 组合层能力全是可静默回退的（旗标消失/列丢失/
+    # 尾部剔除不生效/中性化没真正交），其它域一个都不会红；本域含正反例（K1~K5）。
+    ("因子组合层", [str(ROOT / "scripts" / "v2" / "质检" / "因子组合层.py")],
+     str(ROOT / "scripts" / "v2" / "质检"),
+     "组合层旗标/10 列齐备/尾部剔除生效/中性化自证/越界 fail-closed（正反例，~30s）", True),
     ("策略层测试（10 套件）", [str(ROOT / "apps" / "strategy" / "tests" / "run_all.py")],
      str(ROOT / "apps" / "strategy" / "tests"),
      "core/manage/universe/loop/reports/crypto/crypto_xcheck/crypto_manage/ashare_xcheck/backtest", True),
