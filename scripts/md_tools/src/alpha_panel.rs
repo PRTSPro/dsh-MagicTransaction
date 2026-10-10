@@ -77,8 +77,72 @@ impl UniverseMode {
     }
 }
 
+/// 面板数据源（2026-10-10 新增）：A 股业务层（缺省）或 ETF 事实层。
+///
+/// **为什么需要**：ETF 不在 `biz.day_adj`（那是 A 股个股域），而在独立事实层 `parquet_v2/etf/etf_day`
+/// （CHESHI 迁移 + 腾讯日更，见 `.agents/docs/ETF域迁移与池子系统.md`）。面板口径**完全相同**：
+/// 不带前缀的价类列 = 后复权（ETF 事实层的 `*_adj`）、`adj_factor` 同列、`vol` = 股、`amount` = 元
+/// （`vwap = amount / vol`）⇒ 下游 223 条因子与 bench 判据**零改动**。注意这是「数据源」不是「域」：
+/// ETF 与 A 股同会计口径，故不动 `--market`（域）的 fail-closed 语义。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataSource {
+    Ashare,
+    Etf,
+}
+
+/// ETF 日线事实层 glob（与 apps/strategy/sources.py::_ETF_DAY 同口径）
+pub const ETF_DAY_GLOB: &str = "E:/A-data/parquet_v2/etf/etf_day/*.parquet";
+
+impl DataSource {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "ashare" => Ok(DataSource::Ashare),
+            "etf" => Ok(DataSource::Etf),
+            other => Err(format!("bad_args: --source 只接受 ashare|etf，实得 {other}")),
+        }
+    }
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DataSource::Ashare => "ashare",
+            DataSource::Etf => "etf",
+        }
+    }
+    fn dates_sql(&self) -> String {
+        match self {
+            DataSource::Ashare => "SELECT DISTINCT CAST(trade_date AS VARCHAR) FROM biz.day_adj WHERE trade_date BETWEEN CAST(? AS DATE) AND CAST(? AS DATE) ORDER BY 1".to_string(),
+            DataSource::Etf => format!("SELECT DISTINCT CAST(trade_date AS VARCHAR) FROM read_parquet('{}') WHERE trade_date BETWEEN CAST(? AS DATE) AND CAST(? AS DATE) ORDER BY 1", ETF_DAY_GLOB),
+        }
+    }
+    fn last_date_sql(&self) -> String {
+        match self {
+            DataSource::Ashare => "SELECT CAST(max(trade_date) AS VARCHAR) FROM biz.day_adj".to_string(),
+            DataSource::Etf => format!("SELECT CAST(max(trade_date) AS VARCHAR) FROM read_parquet('{}')", ETF_DAY_GLOB),
+        }
+    }
+    fn calendar_sql(&self) -> String {
+        match self {
+            DataSource::Ashare => "SELECT DISTINCT CAST(trade_date AS VARCHAR) FROM biz.day_adj WHERE trade_date <= CAST(? AS DATE) ORDER BY 1".to_string(),
+            DataSource::Etf => format!("SELECT DISTINCT CAST(trade_date AS VARCHAR) FROM read_parquet('{}') WHERE trade_date <= CAST(? AS DATE) ORDER BY 1", ETF_DAY_GLOB),
+        }
+    }
+    /// 上市日历：A 股读 biz.stock_universe（8 位整数 date）；ETF 没有该表，取**首根 bar**
+    fn listing_sql(&self) -> String {
+        match self {
+            DataSource::Ashare => "SELECT ts_code, CAST(CAST(strptime(CAST(list_date AS VARCHAR), '%Y%m%d') AS DATE) AS VARCHAR) FROM biz.stock_universe".to_string(),
+            DataSource::Etf => format!("SELECT ts_code, CAST(min(trade_date) AS VARCHAR) FROM read_parquet('{}') GROUP BY 1", ETF_DAY_GLOB),
+        }
+    }
+    fn bars_sql(&self) -> String {
+        match self {
+            DataSource::Ashare => "SELECT d.ts_code, CAST(d.trade_date AS VARCHAR), d.open, d.high, d.low, d.close, d.vol, d.amount, f.adj_factor FROM biz.day_adj d JOIN _alpha_codes c ON c.ts_code = d.ts_code LEFT JOIN biz.raw_adj_factor f ON f.ts_code = d.ts_code AND f.trade_date = strftime(d.trade_date, '%Y%m%d') WHERE d.trade_date BETWEEN CAST(? AS DATE) AND CAST(? AS DATE)".to_string(),
+            DataSource::Etf => format!("SELECT d.ts_code, CAST(d.trade_date AS VARCHAR), d.open_adj, d.high_adj, d.low_adj, d.close_adj, d.vol, d.amount, d.adj_factor FROM read_parquet('{}') d JOIN _alpha_codes c ON c.ts_code = d.ts_code WHERE d.trade_date BETWEEN CAST(? AS DATE) AND CAST(? AS DATE)", ETF_DAY_GLOB),
+        }
+    }
+}
 #[derive(Debug, Clone)]
 pub struct PanelRequest {
+    /// 数据源（ashare = biz 业务层；etf = parquet_v2/etf 事实层）
+    pub source: DataSource,
     pub pool: Option<String>,
     pub codes: Option<Vec<String>>,
     pub universe_mode: UniverseMode,
@@ -100,6 +164,7 @@ pub struct PanelRequest {
 impl Default for PanelRequest {
     fn default() -> Self {
         Self {
+            source: DataSource::Ashare,
             pool: None,
             codes: None,
             universe_mode: UniverseMode::Daily,
@@ -205,13 +270,9 @@ pub fn coverage_reject_message(
     )
 }
 
-fn parse_dates(conn: &Connection, start: &str, end: &str) -> Result<Vec<String>, String> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT DISTINCT CAST(trade_date AS VARCHAR) FROM biz.day_adj \
-             WHERE trade_date BETWEEN CAST(? AS DATE) AND CAST(? AS DATE) ORDER BY 1",
-        )
-        .map_err(|e| e.to_string())?;
+fn parse_dates(conn: &Connection, start: &str, end: &str, source: DataSource) -> Result<Vec<String>, String> {
+    let sql = source.dates_sql();
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map([start, end], |r| r.get::<_, String>(0))
         .map_err(|e| e.to_string())?;
@@ -228,11 +289,7 @@ pub fn assemble(conn: &Connection, req: &PanelRequest) -> Result<Panels, String>
     let end: String = match &req.end {
         Some(e) => e.clone(),
         None => conn
-            .query_row(
-                "SELECT CAST(max(trade_date) AS VARCHAR) FROM biz.day_adj",
-                [],
-                |r| r.get(0),
-            )
+            .query_row(&req.source.last_date_sql(), [], |r| r.get(0))
             .map_err(|e| format!("读事实层末日失败: {e}"))?,
     };
     let start = req
@@ -240,7 +297,7 @@ pub fn assemble(conn: &Connection, req: &PanelRequest) -> Result<Panels, String>
         .clone()
         .unwrap_or_else(|| DEFAULT_START.to_string());
 
-    let dates = parse_dates(conn, &start, &end)?;
+    let dates = parse_dates(conn, &start, &end, req.source)?;
     if dates.is_empty() {
         return Err(format!("rejected: 区间 {start}~{end} 内事实层无交易日"));
     }
@@ -268,12 +325,8 @@ pub fn assemble(conn: &Connection, req: &PanelRequest) -> Result<Panels, String>
     //    （窗口起点 ≠ 上市起点；2024Q1 窗口只有 58 天，按窗口位置算"上市满 60 日"会把老票也判未满）；
     //  · **池水位守门**：水位差必须按**交易日**数，而不是自然日（长假后自然日差会把正常运行判失败）。
     let mut cal: Vec<String> = {
-        let mut stmt = conn
-            .prepare(
-                "SELECT DISTINCT CAST(trade_date AS VARCHAR) FROM biz.day_adj \
-                 WHERE trade_date <= CAST(? AS DATE) ORDER BY 1",
-            )
-            .map_err(|e| e.to_string())?;
+        let cal_sql = req.source.calendar_sql();
+        let mut stmt = conn.prepare(&cal_sql).map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([end.as_str()], |r| r.get::<_, String>(0))
             .map_err(|e| e.to_string())?;
@@ -467,13 +520,8 @@ pub fn assemble(conn: &Connection, req: &PanelRequest) -> Result<Panels, String>
         // 必须 strptime 成 DATE 再取 ISO 字符串，否则与 `2024-01-19` 做字符串比较时
         // 字典序会判"所有 ISO 日期都小于它" ⇒ **2024 年以后上市的新股被整体判为未上市**
         // （S5 对拍实测：30 只 2024 新股 × 31 日 = 940 格与策略层不一致，全是这个原因）。
-        let mut stmt = conn
-            .prepare(
-                "SELECT ts_code, \
-                 CAST(CAST(strptime(CAST(list_date AS VARCHAR), '%Y%m%d') AS DATE) AS VARCHAR) \
-                 FROM biz.stock_universe",
-            )
-            .map_err(|e| e.to_string())?;
+        let list_sql = req.source.listing_sql();
+        let mut stmt = conn.prepare(&list_sql).map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
@@ -649,14 +697,8 @@ pub fn assemble(conn: &Connection, req: &PanelRequest) -> Result<Panels, String>
             }
             app.flush().map_err(|e| e.to_string())?;
         }
-        let sql = "SELECT d.ts_code, CAST(d.trade_date AS VARCHAR), d.open, d.high, d.low, d.close, \
-                   d.vol, d.amount, f.adj_factor \
-                   FROM biz.day_adj d \
-                   JOIN _alpha_codes c ON c.ts_code = d.ts_code \
-                   LEFT JOIN biz.raw_adj_factor f \
-                     ON f.ts_code = d.ts_code AND f.trade_date = strftime(d.trade_date, '%Y%m%d') \
-                   WHERE d.trade_date BETWEEN CAST(? AS DATE) AND CAST(? AS DATE)";
-        let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+        let sql = req.source.bars_sql();
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([start.as_str(), end.as_str()], |r| {
                 Ok((
@@ -787,6 +829,7 @@ pub fn assemble(conn: &Connection, req: &PanelRequest) -> Result<Panels, String>
         "pool_coverage_end": pool_coverage_end,
         "pool_coverage_gap_trading_days": pool_coverage_gap_trading,
         "pool_coverage_open_ended": pool_coverage_open_ended,
+        "source": req.source.as_str(),
         "universe_mode": req.universe_mode.as_str(),
         "start": start,
         "end": end,

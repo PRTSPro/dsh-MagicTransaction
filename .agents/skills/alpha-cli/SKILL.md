@@ -36,7 +36,7 @@ whenToUse: '当用户说「加因子/写 alpha/因子清单/算因子/因子对�
 | `alpha list [--zoo Z] [--theme T] [--universe U] [--limit N] [--json]` | 因子清单 | 4 个 zoo:alpha101/gtja191/qlib158/academic | 0 |
 | `alpha show <id> [--brief] [--json]` | 单因子详情(公式/依赖列/暖机/来源) | | 0/2 |
 | `alpha check [--smoke] [--zoo Z] [--alpha ID] [--json]` | **静态门**(禁未来函数/列齐备/暖机/ID/唯一性);`--smoke` 真跑合成面板(20×300)三条硬门 | 不过 ⇒ rc=1 | 0/1/2 |
-| `alpha panel --out F.csv\|.parquet [--pool P\|--codes F] [--universe-mode daily\|static]` | 面板装配导出(对拍/排查) | `--start/--end/--min-listed-days/--limit-days/--limit-codes/--sample-seed` | 0/1/2/3 |
+| `alpha panel --out F.csv\|.parquet [--pool P\|--codes F] [--universe-mode daily\|static] [--source ashare\|etf]` | 面板装配导出(对拍/排查) | `--start/--end/--min-listed-days/--limit-days/--limit-codes/--sample-seed` | 0/1/2/3 |
 | `alpha compute --alpha ID --out F.csv\|.parquet [...]` | 单因子算值(long `ts_code,date,value`;**已按契约遮 universe**) | 同上 | 0/1/2/3 |
 | `alpha bench [--zoo Z\|--alphas a,b] [...] [--strict] [--oos-split D] [--horizons 1,5,20] [--horizon 5] [--groups 5]` | 批量评估:rank IC/IR + 分层 + 随机对照 + 严格门 + 指纹 + run 产物 | `--sort ir\|ic_mean\|t`、`--top N`、`--out-dir D`(默认 `报告/因子`) | 0/1/2/3 |
 | `alpha compare <id1> <id2> [...] [--sort KEY]` | 多因子同判据对比(排序键 = **主期限**口径) | 同 bench | 0/1/2/3 |
@@ -70,6 +70,13 @@ whenToUse: '当用户说「加因子/写 alpha/因子清单/算因子/因子对�
   ② 面板装配 vs 策略层 `apps\strategy\sources.py`(键集双向 0 差 + 逐列值相等)
   ③ IC 口径 vs 独立 pandas 实现(逐日 IC ≤1e-9)。
 - 交付/发版用 `--full`(2022~2026 × 300 只)。对拍记录在 `工作区\因子系统_20261008\对拍记录_S*.md`。
+
+## 4.5 ETF 数据源（2026-10-10）
+
+- `--source ashare`（缺省）与 `--source etf`（`parquet_v2/etf/etf_day`，价列 `*_adj`）—— 五个取数点全按源分派，A 股路径逐位不变；
+- ⚠️ `--pool` 传**裸池名**（`etf_industry`），不是 `pool:etf_industry`；
+- 口径零改动（ETF 同为后复权价列 + raw_* + vwap=amount/vol）；产物 `panel_meta.json` 有 `source`；
+- 对拍口径：`alpha panel --source etf` vs `apps/strategy/sources.py::materialize_bars_etf`（逐列 ≤1e-9）。
 
 ## 5. 已知陷阱
 

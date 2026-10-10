@@ -1006,6 +1006,8 @@ pub fn smoke_judge(g: &alpha_ops::Grid, expect: &alpha_ops::Grid) -> Vec<String>
 
 /// 面板参数（`alpha panel` / `alpha compute` 共用）。
 struct PanelArgs {
+    /// 数据源（ashare|etf，缺省 ashare）
+    source: alpha_panel::DataSource,
     pool: Option<String>,
     codes: Option<Vec<String>>,
     universe_mode: alpha_panel::UniverseMode,
@@ -1025,6 +1027,7 @@ struct PanelArgs {
 
 fn parse_panel_args(args: &[String], cmd: &str) -> Result<PanelArgs, Box<dyn std::error::Error>> {
     let mut a = PanelArgs {
+        source: alpha_panel::DataSource::Ashare,
         pool: None,
         codes: None,
         universe_mode: alpha_panel::UniverseMode::Daily,
@@ -1131,6 +1134,13 @@ fn parse_panel_args(args: &[String], cmd: &str) -> Result<PanelArgs, Box<dyn std
                 i += 1;
             }
             // v1 fail-closed：未实现的域/频率显式报错，不静默跳过（设计 R3Q3）
+            // 数据源（2026-10-10 加）：ashare = biz 业务层（缺省）/ etf = ETF 事实层。
+            // 这是「数据源」不是「域」——ETF 与 A 股同会计口径，故不动 --market 的 fail-closed 语义。
+            "--source" => {
+                let v = take_val(args, i + 1, "--source")?;
+                a.source = alpha_panel::DataSource::parse(&v)?;
+                i += 2;
+            }
             "--market" => {
                 let v = take_val(args, i + 1, "--market")?;
                 if v != "ashare" {
@@ -1233,6 +1243,7 @@ fn cmd_panel(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let req = alpha_panel::PanelRequest {
         pool: a.pool.clone(),
         codes: a.codes.clone(),
+        source: a.source,
         universe_mode: a.universe_mode,
         start: a.start.clone(),
         end: a.end.clone(),
@@ -1314,6 +1325,7 @@ fn cmd_compute(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let req = alpha_panel::PanelRequest {
         pool: a.pool.clone(),
         codes: a.codes.clone(),
+        source: a.source,
         universe_mode: a.universe_mode,
         start: a.start.clone(),
         end: a.end.clone(),
@@ -1645,6 +1657,7 @@ fn parse_bench_args(
                         | "--limit-codes"
                         | "--sample-seed"
                         | "--out"
+                        | "--source"
                         | "--market"
                         | "--freq"
                         | "--zoo-dir"
@@ -1847,6 +1860,7 @@ fn bench_run(
     let req = alpha_panel::PanelRequest {
         pool: a.panel.pool.clone(),
         codes: a.panel.codes.clone(),
+        source: a.panel.source,
         universe_mode: a.panel.universe_mode,
         start: a.panel.start.clone(),
         end: a.panel.end.clone(),
