@@ -48,6 +48,7 @@
 | **因子(alpha)研究系统**（DSL/注册表/静态门 · 算子核与 OPSET · 面板装配口径 · IC/IR/严格门/指纹/多重检验 · 对拍与门禁第 18~19 域 · 加因子流程与陷阱） | .agents/docs/因子系统.md |
 | **技能体系**（frontmatter 铁律 / 技能不存在怎么查 / 体检与镜像 / 自足性判据） | .agents/docs/技能体系.md |
 | **加密域审查与迁移记录**（历次审查的逐条修复：加密 B2 迁移 / 5m 双向 / 两轮全项目审查） | .agents/docs/加密域审查与迁移记录.md |
+| **ETF 域**（CHESHI ETF 库迁移口径 / 单位归一 / 规则池三池 etf_all·etf_liquid·etf_industry / 池调参入口 / 已知缺陷） | .agents/docs/ETF域迁移与池子系统.md |
 | **实盘信号台**（apps\live：盘后候选清单 / 持仓台账 / **策略原生 manage() 退出建议** / T+1 复盘；信号=建议、持仓=事实、不自动下单；参考 D:\quant_live_open 但复用本仓策略层与数据层） | .agents/docs/实盘系统设计.md |
 
 ## 定位
@@ -305,7 +306,7 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4311 交易日，202
 > `业绩预告`/`业绩快报` 的类目码**静默返回全量**（等于没过滤）⇒ md 范围裁剪走标题正则。
 配套**股票池库** `ducklake_pools\`（2026-09-24 新增，2026-09-29 迁 lake：区间制成员 + pit 语义，
 `strategy pool` CLI 12 子命令，`--db` 默认即该目录；策略 `CONFIG.universe=["pool:<名>"]` 一行引用；
-在役 40 池——真时点规则池 all_listed/mainboard/csi800_mainboard +
+在役 43 池（含 2026-10-10 新增的 **ETF 三池**：etf_all 2,514 / etf_liquid 597 / etf_industry 60，见 `.agents\docs\ETF域迁移与池子系统.md`；ETF 日线事实层在 `parquet_v2\etf`）——真时点规则池 all_listed/mainboard/csi800_mainboard +
 **中证宽基族 csi300_pit/csi500_pit/csi800_pit/csi1000_pit/csi_a500_pit**
 （2026-09-30 池资产化：csindex 调样公告链重建 + 官方 cons.xls 锚点 + 成员数守恒断言；
 000852 floor 2022-06-11、000510 floor 2024-12-14）+ 预增池
