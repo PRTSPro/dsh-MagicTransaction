@@ -84,6 +84,23 @@ dd60 = close/max(close,60d)−1（距高点）；rev5 = −(5 日涨幅)；vol20
 ⇒ **是平台不是刀锋**（20/60~20/120、权重 0.5~1.0 等价；短窗 10/30 与长窗 60/120 掉队）。
 正本：工作区/ETF轮动迁移_20261010/因子互证与敏感性_20261010.md。
 
+### 第四轮：消融实验（留一法，2026-10-10）
+
+基准（全条件）= +22.72%。**每次只移除一个条件**：
+
+| 移除 | 结果 | Δ | 判读 |
+|:--|--:|--:|:--|
+| mom20 | +6.13% | −16.6pct | 选品核心 |
+| accel | +9.34% | −13.4pct | 选品核心 |
+| **amt60** | **+25.81%** | **+3.1pct** | ⚠️ **取舍非贡献（夏普不变）⇒ 默认已关** |
+| MA20 入场过滤 | +21.44% | −1.3pct | 微弱正贡献 |
+| 成交额≥1000万 / min_candidates≥5 | +22.72% | 0.0 | **从不触发 = 无用** |
+| **市场闸门 MA30** | **−0.49%** | **−23.2pct** | 🔴 最大风控贡献 |
+| （对照）持有+MA5 → **真周轮动** | **−3.57%** | **−26.3pct** | 🔴 轮动本身毁价值 |
+
+⇒ **本策略 = 动量持有 + 破 MA5 出场**（不是轮动）；命脉 = 市场闸门 + MA5 止损；选品核心 = mom20 + accel。
+正本：工作区/ETF轮动迁移_20261010/消融实验_20261010.md。
+
 ### 另外两步（用户要求依次进行）
 
 **① 放宽集中度（top5 / top10 等权）—— 反而更差**：
@@ -123,7 +140,7 @@ CONFIG = {
         #    其余因子见文件头「实测结论」两轮表；纯动量基线：只留 w_mom20=1。
         "w_mom20": 1.0,               # 4 周动量（原策略 edge）
         "w_mom60": 0.0,               # 12 周动量（实测稀释 +11.86% -> +3.19%，默认关）
-        "w_amt60": 1.0,               # 成交额越小越好（academic_smb 同源）→ 防守型倾斜
+        "w_amt60": 0.0,               # 成交额越小越好（academic_smb 同源）→ 防守型倾斜
         "w_voltr60": 0.0,             # 量能趋势（academic_cma；组合层破坏最大 -26pct，默认关）
         "w_illiq21": 0.0,             # 非流动性（academic_illiq；组合层无增益，默认关）
         "w_pvcorr60": 0.0,            # 量价相关（qlib158_corr60 反向；单加 -23pct，默认关）
@@ -140,6 +157,7 @@ CONFIG = {
         "top_n": 2,
         "use_ma_filter": True,
         "ma_period": 20,
+        "min_hold_days": 2,          # 最短持有期（交易日）：期间忽略均线止损，防同日买加卖撞 T+1
         "stop_type": "ma5",            # ma5 | ma10 | ma20 | none（均线止损）
         "hard_stop_pct": 0.0,         # 硬止损（相对入场价，0=关）：close/entry-1 <= -x
         "take_profit_pct": 0.0,       # 止盈（0=关）：close/entry-1 >= x
@@ -187,6 +205,7 @@ def signals(ctx):
     #    其中"T+1 可卖不足"与"仓位已满"130）⇒ 组合被锁死。要用单遍必须先实现"最短持有期"。
     #    故本策略维持**两遍 manage 路径**（出场由 manage 接管）。
     gate_cond = f"AND coalesce(g.{_gate_col}, FALSE)" if p.get("enable_market_gate", True) else ""
+    mh = int(p.get("min_hold_days", 2))   # 最短持有期：期间忽略止损，防同日买卖撞 T+1
     # 🔴 只要求"有权重"的因子非空：权重 0 = 该因子关闭，不该把候选排除掉
     # （初版写死要求全部 6 列 ⇒ 纯动量对照被额外条件污染，实测 +3.19% vs etf_rotation +11.86%）
     _pairs = [("w_mom20", "mom20"), ("w_mom60", "mom60"), ("w_amt60", "amt60"),
@@ -274,15 +293,28 @@ def signals(ctx):
       LEFT JOIN src g ON g.ts_code = t.ts_code AND g.time = d.time
     )
     SELECT s.ts_code, s.time,
-           (e.ts_code IS NOT NULL AND e.gate_all)::INT AS signal
-    FROM src s
-    LEFT JOIN eff e ON e.ts_code = s.ts_code AND e.time = s.time
+           (s.tg)::INT AS signal
+    FROM (
+      SELECT t.ts_code, t.time, t.close, t.ma5, t.tg,
+             row_number() OVER (PARTITION BY t.ts_code, t.run_id ORDER BY t.time) AS run_day
+      FROM (
+        SELECT b.ts_code, b.time, b.close, b.ma5,
+               (e.ts_code IS NOT NULL AND e.gate_all) AS tg,
+               sum(CASE WHEN (e.ts_code IS NOT NULL AND e.gate_all) THEN 0 ELSE 1 END)
+                 OVER (PARTITION BY b.ts_code ORDER BY b.time) AS run_id
+        FROM src b
+        LEFT JOIN eff e ON e.ts_code = b.ts_code AND e.time = b.time
+      ) t
+    ) s
     ORDER BY s.ts_code, s.time
     """
     return ctx.sql_signal(q)
 
 
 def manage(ctx):
+    """2026-10-10 停用：manage 存在时信号下跌沿不自动卖（managed.py L593），周轮动卖出永不发生。
+    改为单遍路径：轮动卖出与均线止损全部折进 signals（止损带最短持有期 min_hold_days 防 T+1 锁死）。
+    此函数保留仅作参考（两遍路径的统一出场引擎实现）。"""
     r"""⚠️ 已停用（2026-10-10）：两遍 manage 路径下**信号下跌沿不自动卖**（managed.py L593），
     而本策略需要周频轮动卖出 ⇒ 改用**单遍路径**（止损折进 signals）。此函数保留仅作参考。
 
