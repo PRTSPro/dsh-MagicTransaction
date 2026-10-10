@@ -1443,6 +1443,10 @@ struct BenchArgs {
     fdr_alpha: f64,
     /// P0：每期持仓数（None = 整组的全部成员；看板"前 N 只"视图）
     hold_n: Option<usize>,
+    /// A1 组合层：尾部剔除比例（0 = 关闭；剔除该侧最极端 p 比例后再取 --hold-n）
+    tail_cut: f64,
+    /// A2 成本模型：单边成本（bp，含费率+冲击）；0 = 关闭（逐位不变）
+    cost_bps: f64,
     /// P0：基准指数代码（`idx.idx_day` 的 ts_code；默认沪深300）
     benchmark: String,
     random_seeds: usize,
@@ -1469,6 +1473,8 @@ fn parse_bench_args(
     let mut oos_folds: usize = 1;
     let mut fdr_alpha: f64 = 0.05;
     let mut hold_n: Option<usize> = None;
+    let mut tail_cut: f64 = 0.0;
+    let mut cost_bps: f64 = 0.0;
     let mut benchmark = String::from("000300.SH");
     let mut random_seeds = alpha_bench::RANDOM_SEEDS_DEFAULT;
     let mut seed = alpha_bench::BASE_SEED_DEFAULT;
@@ -1583,6 +1589,28 @@ fn parse_bench_args(
                     return Err("bad_args: --hold-n 必须 ≥1".into());
                 }
                 hold_n = Some(n);
+                i += 2;
+            }
+            "--tail-cut" => {
+                let v = take_val(args, i + 1, "--tail-cut")?;
+                let p: f64 = v
+                    .parse()
+                    .map_err(|_| format!("bad_args: --tail-cut 非法: {v}"))?;
+                if !(0.0..=0.5).contains(&p) {
+                    return Err("bad_args: --tail-cut 必须在 [0, 0.5]".into());
+                }
+                tail_cut = p;
+                i += 2;
+            }
+            "--cost-bps" => {
+                let v = take_val(args, i + 1, "--cost-bps")?;
+                let c: f64 = v
+                    .parse()
+                    .map_err(|_| format!("bad_args: --cost-bps 非法: {v}"))?;
+                if c < 0.0 || !c.is_finite() {
+                    return Err("bad_args: --cost-bps 必须 >=0（单边 bp）".into());
+                }
+                cost_bps = c;
                 i += 2;
             }
             "--benchmark" => {
@@ -1701,6 +1729,8 @@ fn parse_bench_args(
             oos_folds,
             fdr_alpha,
             hold_n,
+            tail_cut,
+            cost_bps,
             benchmark,
             random_seeds,
             seed,
@@ -2049,7 +2079,11 @@ fn bench_run(
                 .iter()
                 .map(|(d, per_group)| {
                     let mem = per_group.get(gi).cloned().unwrap_or_default();
-                    (*d, alpha_bench::take_extreme(&mem, a.hold_n, top_side))
+                    let mem = alpha_bench::take_extreme(&mem, a.hold_n, top_side);
+                    // A1 组合层：尾部剔除（动量崩溃对策）—— 该侧最极端的 tail_cut 比例不持有
+                    let (lo, hi) =
+                        crate::alpha_portfolio::tail_cut_bounds(mem.len(), top_side, a.tail_cut);
+                    (*d, mem[lo..hi].to_vec())
                 })
                 .collect();
             side_series.push(alpha_bench::SidePortfolio {
@@ -2154,12 +2188,41 @@ fn bench_run(
             })
             .collect();
         let pick = |v: &[f64]| -> Vec<f64> { common.iter().map(|i| v[*i]).collect() };
+        // ── A2 成本模型（2026-10-10）：逐期单边换手 x 单边 bp 扣在净值上；cost_bps=0 ⇒ 与主列逐位相同 ──
+        let tv_aligned = |sp: &alpha_bench::SidePortfolio| -> Vec<f64> {
+            let all: Vec<f64> = alpha_bench::turnover_one_way(&sp.members)
+                .iter()
+                .map(|(_, x)| *x)
+                .collect();
+            common
+                .iter()
+                .map(|i| all.get(*i).copied().unwrap_or(0.0))
+                .collect()
+        };
+        let net_perf = |series: &[f64], tv: &[f64]| -> alpha_bench::PerfStat {
+            let g = pick(series);
+            let nav = alpha_bench::nav_from_returns(&g);
+            let nav_net = crate::alpha_portfolio::apply_cost_to_nav(&nav, tv, a.cost_bps);
+            let mut rets: Vec<f64> = Vec::with_capacity(nav_net.len());
+            for i in 0..nav_net.len() {
+                if i == 0 {
+                    rets.push(g.first().copied().unwrap_or(0.0));
+                } else {
+                    rets.push(nav_net[i] / nav_net[i - 1] - 1.0);
+                }
+            }
+            alpha_bench::perf_from_returns(&rets, ppy)
+        };
         let mut perf = serde_json::Map::new();
         // ⚠️ 2026-10-08 F1：主列 = **实际持仓组合**（`--hold-n` 之后）；
         // 同时把「整组」口径并列落进 bench.json（`*_whole_group`）—— 两个组合都有数，
         // 但**主列只可能是同一个组合**，不再出现"同一行两个口径且无标注"。
         for (side, series, gi) in [("top", &top_all, hi_g), ("bottom", &bot_all, lo_g)] {
             let p_nl = alpha_bench::perf_from_returns(&pick(series), ppy);
+            let p_net = net_perf(
+                series,
+                &tv_aligned(&side_series[if side == "top" { 0 } else { 1 }]),
+            );
             let p_all = alpha_bench::perf_from_returns(&finite(series), ppy);
             let wg = whole_group_series(gi);
             let p_wg = alpha_bench::perf_from_returns(&pick(&wg), ppy);
@@ -2172,6 +2235,9 @@ fn bench_run(
                     "overlapping_ann": p_all.ann, "overlapping_sharpe": p_all.sharpe,
                     "ann_whole_group": p_wg.ann, "sharpe_whole_group": p_wg.sharpe,
                     "n_whole_group": p_wg.n,
+                    "cost_bps": a.cost_bps, "tail_cut": a.tail_cut,
+                    "total_net": p_net.total, "ann_net": p_net.ann,
+                    "sharpe_net": p_net.sharpe, "mdd_net": p_net.mdd,
                 }),
             );
         }
@@ -2363,6 +2429,8 @@ fn bench_run(
                        turnover_ann_bottom,overlap_bottom,hold_n_bottom,\
                        bench_code,bench_ann,perf_ann_top,perf_sharpe_top,perf_mdd_top,excess_ann_top,\
                        perf_ann_bottom,perf_sharpe_bottom,excess_ann_bottom,perf_n_nonoverlap,\
+                       tail_cut,cost_bps,perf_total_net_top,perf_ann_net_top,\
+                       perf_sharpe_net_top,perf_mdd_net_top,perf_ann_net_bottom,perf_sharpe_net_bottom,\
                        p_value,q_bh,reject_bh,domain_fingerprint,run_fingerprint,fingerprint\n",
     );
     for (ri, r) in rows.iter().enumerate() {
@@ -2459,7 +2527,7 @@ fn bench_run(
                 v.as_f64().unwrap_or(f64::NAN)
             };
             rows_csv.push_str(&format!(
-                ",{},{:.6},{:.6},{:.4},{:.4},{:.6},{:.6},{:.4},{:.6},{}",
+                ",{},{:.6},{:.6},{:.4},{:.4},{:.6},{:.6},{:.4},{:.6},{},{:.4},{:.6},{:.6},{:.6},{:.4},{:.4},{:.6},{:.4}",
                 a.benchmark,
                 g(&["benchmark", "ann"]),
                 g(&["top", "ann"]),
@@ -2470,6 +2538,14 @@ fn bench_run(
                 g(&["bottom", "sharpe"]),
                 g(&["bottom", "excess_ann_vs_benchmark"]),
                 g(&["top", "n_nonoverlap"]) as i64,
+                a.tail_cut,
+                a.cost_bps,
+                g(&["top", "total_net"]),
+                g(&["top", "ann_net"]),
+                g(&["top", "sharpe_net"]),
+                g(&["top", "mdd_net"]),
+                g(&["bottom", "ann_net"]),
+                g(&["bottom", "sharpe_net"]),
             ));
         }
         // R-10：p 值 / BH 校正后 q / 是否拒绝（α 见 provenance）
