@@ -40,6 +40,52 @@ IC 是"全截面平均"，而 top2 只取极端两只 ⇒ 弱 IC 被集中度与
 而池本身已按流动性筛过（≥5000 万），"选最冷门"反而放大噪声与摩擦。
 唯一可兑现的是**风险侧**：小成交额倾斜把 MDD 从 33% 降到 28%、熊半段从 −13.49% 改善到 −6.27%，
 代价是牛半段少赚（+29.39% → +16.61%）—— 防守型取舍，不是免费午餐。
+
+### 第二轮：换正交因子族（价格族，2026-10-10）
+
+第一轮结论：量能/流动性族 6 个因子全部降低收益。第二轮改用**价格族**（与动量正交性更强）：
+
+| 配置 | 全窗 | 夏普 | MDD | 前半 22-09~24-09 | 后半 24-09~26-09 |
+|:--|--:|--:|--:|--:|--:|
+| 纯动量（基准 = etf_rotation） | +11.86% | 0.22 | 33% | −13.49% | +29.39% |
+| **mom20 + accel + amt60（= 现默认）** | **+22.72%** | **0.40** | **26%** | **−6.66%** | +31.48% |
+| mom20 + accel（最高收益） | **+25.81%** | 0.40 | 29% | −10.40% | **+40.41%** |
+| mom20 + accel + trendq | +23.00% | 0.36 | 29% | −8.22% | +34.02% |
+| mom20 + trendq | +21.67% | 0.34 | 33% | −11.30% | +37.25% |
+| mom20 + accel + trendq + amt60 | +21.72% | 0.35 | 29% | −11.35% | +37.29% |
+| mom20 + 距60日高点 | −4.48% | −0.01 | 34% | — | — |
+| mom20 + 20日波动 | −18.26% | −0.23 | 34% | — | — |
+| mom20 + 短期反转 | −45.92% | −0.53 | 51% | — | — |
+
+因子定义：accel = mom20 − mom60/3（动量加速度）；trendq = mom20/(vol20·√20)（趋势质量）；
+dd60 = close/max(close,60d)−1（距高点）；rev5 = −(5 日涨幅)；vol20 = 20 日已实现波动。
+
+🔴 **关键对照**：同一天里，量能/流动性族（第一轮）全部为负，价格族里的 **accel / trendq 显著为正**
+⇒ 结论不是"多因子无效"，而是"**与动量正交的价格族因子有效，量能/流动性族无效**"。
+三个赢家（accel、accel+trendq、accel+amt60）**在两个子区间都优于基准** ⇒ 满足本仓"跨窗同向"的稳健判据。
+
+### 另外两步（用户要求依次进行）
+
+**① 放宽集中度（top5 / top10 等权）—— 反而更差**：
+
+| 配置 | top2（基准） | top5 | top10 |
+|:--|--:|--:|--:|
+| 纯动量 | **+11.86%** | −3.58% | −14.66% |
+| 动量+小成交额 | +9.34% | +1.28% | −13.13% |
+| 六因子全开 | +0.02% | −14.37% | −16.59% |
+
+⇒ 动量 edge 集中在最头部两只，分散即稀释（笔数 189 → 419/728，换手成本翻数倍）。**集中度不是瓶颈**。
+
+**② 因子用于池构建（新池 etf_industry_lc = 行业池 ∩ 低量价相关下半区）—— 防守型**：
+
+| 池 | 全窗 | MDD | 前半 | 后半 | 池等权 |
+|:--|--:|--:|--:|--:|--:|
+| etf_industry（50 只，基准） | **+11.86%** | 33% | −13.49% | **+29.39%** | +25.73% |
+| etf_industry_lc（27 只，低相关） | +3.22% | **21%** | **−2.27%** | +5.59% | +24.58% |
+
+⇒ 池层筛"低相关"确实**大幅降回撤**（MDD 33%→21%、熊半段 −13.49%→−2.27%），但牛半段几乎不涨（+5.59%）
+⇒ 收益代价过大；**因子用在选品（accel）比用在池层更划算**。
+
 """
 
 CONFIG = {
@@ -52,14 +98,21 @@ CONFIG = {
     "bars_start": "20210101",          # 比下单窗口早 1 年：120 根预热（voltr60 要 120）+ MA30
     "params": {
         # ── 复合分权重（横截面 rank z，值域 [-1,1]；0 = 关掉该因子）──
-        # ⚠️ 默认 = defensive 预设（全窗实测最优的风险收益权衡）；其余 4 个因子在组合层被证伪，
-        #    见文件头「实测结论」。纯动量基线：只留 w_mom20=1；全套六因子：六个都置 1。
+        # ⚠️ 默认 = 第二轮实测最优组合（mom20 + accel + amt60）：全窗 +22.72% / 夏普 0.40 / MDD 26%，
+        #    且**两个子区间都优于纯动量基线**（−6.66% / +31.48% vs −13.49% / +29.39%）。
+        #    其余因子见文件头「实测结论」两轮表；纯动量基线：只留 w_mom20=1。
         "w_mom20": 1.0,               # 4 周动量（原策略 edge）
         "w_mom60": 0.0,               # 12 周动量（实测稀释 +11.86% -> +3.19%，默认关）
         "w_amt60": 1.0,               # 成交额越小越好（academic_smb 同源）→ 防守型倾斜
         "w_voltr60": 0.0,             # 量能趋势（academic_cma；组合层破坏最大 -26pct，默认关）
         "w_illiq21": 0.0,             # 非流动性（academic_illiq；组合层无增益，默认关）
         "w_pvcorr60": 0.0,            # 量价相关（qlib158_corr60 反向；单加 -23pct，默认关）
+        # ── 第二轮：价格族（与动量正交性更强，2026-10-10 加，默认关，待实测）──
+        "w_trendq": 0.0,              # 趋势质量 mom20/(vol20*sqrt20)（单加 +21.67%，与 accel 叠加略降）
+        "w_dd60": 0.0,                # 距 60 日高点（越接近 0 越好）
+        "w_accel": 1.0,               # 动量加速度 mom20 - mom60/3（单加 +25.81%，本轮最强）
+        "w_rev5": 0.0,                # 短期反转（已取负号：5 日涨得少更好）
+        "w_vol20": 0.0,               # 20 日已实现波动（方向待实测）
         # ── 组合与风控（与 etf_rotation 同语义）──
         "top_n": 2,
         "use_ma_filter": True,
@@ -79,7 +132,8 @@ CONFIG = {
 
 REQUIRES = {
     "fields": ["close", "ma5", "ma20", "mom20", "mom60", "amt60", "voltr60",
-               "illiq21", "pvcorr60", "amount", "gate_ok"],
+               "illiq21", "pvcorr60", "trendq", "dd60", "accel", "rev5", "vol20",
+               "amount", "gate_ok"],
     "warmup_bars": 130,
 }
 
@@ -100,7 +154,9 @@ def signals(ctx):
     # 🔴 只要求"有权重"的因子非空：权重 0 = 该因子关闭，不该把候选排除掉
     # （初版写死要求全部 6 列 ⇒ 纯动量对照被额外条件污染，实测 +3.19% vs etf_rotation +11.86%）
     _pairs = [("w_mom20", "mom20"), ("w_mom60", "mom60"), ("w_amt60", "amt60"),
-              ("w_voltr60", "voltr60"), ("w_illiq21", "illiq21"), ("w_pvcorr60", "pvcorr60")]
+              ("w_voltr60", "voltr60"), ("w_illiq21", "illiq21"), ("w_pvcorr60", "pvcorr60"),
+              ("w_trendq", "trendq"), ("w_dd60", "dd60"), ("w_accel", "accel"),
+              ("w_rev5", "rev5"), ("w_vol20", "vol20")]
     need_filter = "".join(f"AND s.{c} IS NOT NULL " for k, c in _pairs if float(p[k]) != 0.0)
     score = " + ".join([
         f"{float(p['w_mom20']):.4f} * z_mom20",
@@ -109,12 +165,18 @@ def signals(ctx):
         f"{float(p['w_voltr60']):.4f} * z_voltr60",
         f"{float(p['w_illiq21']):.4f} * z_illiq21",
         f"{float(p['w_pvcorr60']):.4f} * z_pvcorr60",
+        f"{float(p['w_trendq']):.4f} * z_trendq",
+        f"{float(p['w_dd60']):.4f} * z_dd60",
+        f"{float(p['w_accel']):.4f} * z_accel",
+        f"{float(p['w_rev5']):.4f} * z_rev5",
+        f"{float(p['w_vol20']):.4f} * z_vol20",
     ])
 
     q = f"""
     WITH src AS (
       SELECT b.ts_code, b.time, b.close, b.amount, b.in_universe,
-             i.ma20, i.mom20, i.mom60, i.amt60, i.voltr60, i.illiq21, i.pvcorr60, i.gate_ok
+             i.ma20, i.mom20, i.mom60, i.amt60, i.voltr60, i.illiq21, i.pvcorr60, i.gate_ok,
+             i.trendq, i.dd60, i.accel, i.rev5, i.vol20
       FROM bars b
       LEFT JOIN ind i ON i.ts_code = b.ts_code AND i.time = b.time
       WHERE {member_filter}
@@ -124,7 +186,8 @@ def signals(ctx):
     reb AS (SELECT date_trunc('week', time) AS wk, max(time) AS rd FROM days GROUP BY 1),
     reb2 AS (SELECT rd, lead(rd) OVER (ORDER BY rd) AS next_rd FROM reb),
     cand AS (
-      SELECT r.rd, s.ts_code, s.mom20, s.mom60, s.amt60, s.voltr60, s.illiq21, s.pvcorr60
+      SELECT r.rd, s.ts_code, s.mom20, s.mom60, s.amt60, s.voltr60, s.illiq21, s.pvcorr60,
+             s.trendq, s.dd60, s.accel, s.rev5, s.vol20
       FROM reb2 r
       JOIN src s ON s.time = r.rd
       LEFT JOIN gates g ON g.time = r.rd
@@ -140,7 +203,12 @@ def signals(ctx):
              2.0 * (rank() OVER (PARTITION BY rd ORDER BY -amt60) - 1) / greatest(n - 1, 1) - 1 AS z_amt60,
              2.0 * (rank() OVER (PARTITION BY rd ORDER BY voltr60) - 1) / greatest(n - 1, 1) - 1 AS z_voltr60,
              2.0 * (rank() OVER (PARTITION BY rd ORDER BY illiq21) - 1) / greatest(n - 1, 1) - 1 AS z_illiq21,
-             2.0 * (rank() OVER (PARTITION BY rd ORDER BY -pvcorr60) - 1) / greatest(n - 1, 1) - 1 AS z_pvcorr60
+             2.0 * (rank() OVER (PARTITION BY rd ORDER BY -pvcorr60) - 1) / greatest(n - 1, 1) - 1 AS z_pvcorr60,
+             2.0 * (rank() OVER (PARTITION BY rd ORDER BY trendq) - 1) / greatest(n - 1, 1) - 1 AS z_trendq,
+             2.0 * (rank() OVER (PARTITION BY rd ORDER BY dd60) - 1) / greatest(n - 1, 1) - 1 AS z_dd60,
+             2.0 * (rank() OVER (PARTITION BY rd ORDER BY accel) - 1) / greatest(n - 1, 1) - 1 AS z_accel,
+             2.0 * (rank() OVER (PARTITION BY rd ORDER BY rev5) - 1) / greatest(n - 1, 1) - 1 AS z_rev5,
+             2.0 * (rank() OVER (PARTITION BY rd ORDER BY vol20) - 1) / greatest(n - 1, 1) - 1 AS z_vol20
       FROM zz
     ),
     scored AS (SELECT rd, ts_code, n, ({score}) AS score FROM z),

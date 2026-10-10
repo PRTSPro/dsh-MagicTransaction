@@ -1,11 +1,12 @@
--- ETF 多因子指标视图（2026-10-10）—— etf_multifactor 策略专用（不动 etf_ind.sql，避免影响已验收的 etf_rotation）
--- 因子来源：2026-10-10 因子系统实测（工作区/ETF轮动迁移_20261010/因子接入与有效性_20261010.md）
---   · academic_smb   = -(log1p(mean(close*vol,60)))        → amt60（成交额越小分越高）
---   · academic_cma   = -delta(log(mean(vol,60)+1), 60)     → voltr60（量能趋势向下分越高）
---   · academic_illiq = mean(|ret|/(close*vol), 21)         → illiq21（越不流动分越高）
---   · qlib158_corr60 = corr(close, log1p(vol), 60)         → pvcorr60（量价相关越低分越高，实测反向有效）
---   · 价格动量 mom20/mom60（原 etf_rotation 的 edge）
--- 口径：close/ma/mom 全用后复权价；amount/vol 用事实层原值（vol=股、amount=元）
+-- ETF 多因子指标视图（2026-10-10，第二轮扩展：加正交因子族）
+-- 第一轮（量能/流动性族）在组合层被证伪，见 工作区/ETF轮动迁移_20261010/多因子ETF策略_20261010.md
+-- 本轮加 5 个**价格族**因子（与动量正交性更强）：
+--   trendq = mom20 / (vol20*sqrt(20))   趋势质量（动量/波动，Sharpe 式）
+--   dd60   = close/max(close,60d)-1     距 60 日高点（越接近 0 越好）
+--   accel  = mom20 - mom60/3            动量加速度
+--   rev5   = -(5 日涨幅)                短期反转（IC 通常为负 ⇒ 取负号）
+--   vol20  = 20 日已实现波动            方向待实测
+-- 口径：价列一律后复权（close = close_adj）；vol=股、amount=元；闸门列同前。
 CREATE OR REPLACE VIEW ind AS
 WITH base AS (
   SELECT b.ts_code, b.time, b.close, b.close_raw, b.adj_factor, b.vol, b.amount,
@@ -16,30 +17,46 @@ WITH base AS (
   WINDOW wp  AS (PARTITION BY b.ts_code ORDER BY b.time),
          w60 AS (PARTITION BY b.ts_code ORDER BY b.time ROWS BETWEEN 59 PRECEDING AND CURRENT ROW)
 ),
-lv AS (
-  SELECT *, log(coalesce(v60, 0) + 1.0) AS lv60 FROM base
+lv AS (SELECT *, log(coalesce(v60, 0) + 1.0) AS lv60 FROM base),
+f1 AS (
+  SELECT l.ts_code, l.time, l.close, l.close_raw, l.adj_factor, l.vol, l.amount, l.ret, l.lv60,
+         avg(l.close) OVER w5                             AS ma5,
+         avg(l.close) OVER w20                            AS ma20,
+         l.close / nullif(lag(l.close, 20) OVER wp, 0) - 1.0 AS mom20,
+         l.close / nullif(lag(l.close, 60) OVER wp, 0) - 1.0 AS mom60,
+         avg(l.amount) OVER w60                           AS amt60,
+         -(l.lv60 - lag(l.lv60, 60) OVER wp)              AS voltr60,
+         avg(abs(coalesce(l.ret, 0)) / nullif(l.close * l.vol, 0)) OVER w21 AS illiq21,
+         (60.0 * avg(l.close * l.lnv) OVER w60 - avg(l.close) OVER w60 * avg(l.lnv) OVER w60)
+           / nullif(sqrt(greatest(60.0 * avg(l.close * l.close) OVER w60 - avg(l.close) OVER w60 * avg(l.close) OVER w60, 1e-12)
+                         * greatest(60.0 * avg(l.lnv * l.lnv) OVER w60 - avg(l.lnv) OVER w60 * avg(l.lnv) OVER w60, 1e-12)), 0) AS pvcorr60,
+         g.idx_close, g.idx_ma30, g.gate_ok
+  FROM lv l
+  LEFT JOIN (
+    SELECT CAST(trade_date AS TIMESTAMP) AS time, close AS idx_close,
+           avg(close) OVER (ORDER BY trade_date ROWS BETWEEN 29 PRECEDING AND CURRENT ROW) AS idx_ma30,
+           (close > avg(close) OVER (ORDER BY trade_date ROWS BETWEEN 29 PRECEDING AND CURRENT ROW)) AS gate_ok
+    FROM idx.idx_day WHERE ts_code = '000300.SH'
+  ) g ON g.time = l.time
+  WINDOW wp  AS (PARTITION BY l.ts_code ORDER BY l.time),
+         w5  AS (PARTITION BY l.ts_code ORDER BY l.time ROWS BETWEEN 4  PRECEDING AND CURRENT ROW),
+         w20 AS (PARTITION BY l.ts_code ORDER BY l.time ROWS BETWEEN 19 PRECEDING AND CURRENT ROW),
+         w21 AS (PARTITION BY l.ts_code ORDER BY l.time ROWS BETWEEN 20 PRECEDING AND CURRENT ROW),
+         w60 AS (PARTITION BY l.ts_code ORDER BY l.time ROWS BETWEEN 59 PRECEDING AND CURRENT ROW)
+),
+f2 AS (
+  SELECT f1.*,
+         sqrt(greatest(avg(f1.ret * f1.ret) OVER w20 - avg(f1.ret) OVER w20 * avg(f1.ret) OVER w20, 0.0)) AS vol20
+  FROM f1
+  WINDOW w20 AS (PARTITION BY f1.ts_code ORDER BY f1.time ROWS BETWEEN 19 PRECEDING AND CURRENT ROW)
 )
-SELECT l.ts_code, l.time, l.close, l.close_raw, l.adj_factor, l.vol, l.amount,
-       avg(l.close) OVER w5                            AS ma5,
-       avg(l.close) OVER w20                           AS ma20,
-       l.close / nullif(lag(l.close, 20) OVER wp, 0) - 1.0 AS mom20,
-       l.close / nullif(lag(l.close, 60) OVER wp, 0) - 1.0 AS mom60,
-       avg(l.amount) OVER w60                          AS amt60,
-       -(l.lv60 - lag(l.lv60, 60) OVER wp)             AS voltr60,
-       avg(abs(coalesce(l.ret, 0)) / nullif(l.close * l.vol, 0)) OVER w21 AS illiq21,
-       (60.0 * avg(l.close * l.lnv) OVER w60 - avg(l.close) OVER w60 * avg(l.lnv) OVER w60)
-         / nullif(sqrt(greatest(60.0 * avg(l.close * l.close) OVER w60 - avg(l.close) OVER w60 * avg(l.close) OVER w60, 1e-12)
-                       * greatest(60.0 * avg(l.lnv * l.lnv) OVER w60 - avg(l.lnv) OVER w60 * avg(l.lnv) OVER w60, 1e-12)), 0) AS pvcorr60,
-       g.idx_close, g.idx_ma30, g.gate_ok
-FROM lv l
-LEFT JOIN (
-  SELECT CAST(trade_date AS TIMESTAMP) AS time, close AS idx_close,
-         avg(close) OVER (ORDER BY trade_date ROWS BETWEEN 29 PRECEDING AND CURRENT ROW) AS idx_ma30,
-         (close > avg(close) OVER (ORDER BY trade_date ROWS BETWEEN 29 PRECEDING AND CURRENT ROW)) AS gate_ok
-  FROM idx.idx_day WHERE ts_code = '000300.SH'
-) g ON g.time = l.time
-WINDOW wp  AS (PARTITION BY l.ts_code ORDER BY l.time),
-       w5  AS (PARTITION BY l.ts_code ORDER BY l.time ROWS BETWEEN 4  PRECEDING AND CURRENT ROW),
-       w20 AS (PARTITION BY l.ts_code ORDER BY l.time ROWS BETWEEN 19 PRECEDING AND CURRENT ROW),
-       w21 AS (PARTITION BY l.ts_code ORDER BY l.time ROWS BETWEEN 20 PRECEDING AND CURRENT ROW),
-       w60 AS (PARTITION BY l.ts_code ORDER BY l.time ROWS BETWEEN 59 PRECEDING AND CURRENT ROW)
+SELECT f2.ts_code, f2.time, f2.close, f2.close_raw, f2.adj_factor, f2.vol, f2.amount,
+       f2.ma5, f2.ma20, f2.mom20, f2.mom60, f2.amt60, f2.voltr60, f2.illiq21, f2.pvcorr60, f2.vol20,
+       f2.idx_close, f2.idx_ma30, f2.gate_ok,
+       f2.mom20 / nullif(f2.vol20 * sqrt(20.0), 0)                       AS trendq,
+       f2.close / nullif(max(f2.close) OVER w60, 0) - 1.0                AS dd60,
+       f2.mom20 - f2.mom60 / 3.0                                         AS accel,
+       -(f2.close / nullif(lag(f2.close, 5) OVER wp, 0) - 1.0)           AS rev5
+FROM f2
+WINDOW wp  AS (PARTITION BY f2.ts_code ORDER BY f2.time),
+       w60 AS (PARTITION BY f2.ts_code ORDER BY f2.time ROWS BETWEEN 59 PRECEDING AND CURRENT ROW)
