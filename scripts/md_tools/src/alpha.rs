@@ -1961,6 +1961,10 @@ struct BenchRow {
     neut_resid_corr_max: f64,
     /// A6：拥挤度 —— 与其他因子的平均持仓重合度（Jaccard，top 侧；单因子 run 为 NaN）
     crowd_jaccard_mean: f64,
+    /// §9.3#9 归因：名级贡献 `(code, 贡献, 出现期数)`（top 侧；恒等式 Σ贡献 = Σ期收益）
+    name_contrib: Vec<(usize, f64, usize)>,
+    /// §9.3#9 归因：贡献最大的 5 只标的占总收益的份额（总收益 ≤0 ⇒ NaN）
+    ret_top5name_share: f64,
     /// 严格门的全样本配对 t 与 IC 天数（R-10 用它算 p 值；非严格模式不用）
     t_full: f64,
     ic_count: usize,
@@ -2544,6 +2548,56 @@ fn bench_run(
                 v.iter().take(k).sum::<f64>() / total
             }
         };
+        // ── §9.3#9（2026-10-10）：**名级贡献归因** —— 每只标的对 top 侧组合收益的贡献 ──
+        // 恒等式：期收益 = Σ_i w_i·r_i（Σw=1，与 weighted_return 同口径的有限收益归一）
+        // ⇒ 逐期按名累加 w_i·r_i 即得该名贡献；与 `ret_top5pct_share`（期集中度）互补，回答「钱是哪几只赚的」。
+        let mut nc_map: std::collections::BTreeMap<usize, (f64, usize)> =
+            std::collections::BTreeMap::new();
+        for i in &common {
+            let d = eval_dates[*i];
+            let mem = match side_series[0].members.iter().find(|(dd, _)| *dd == d) {
+                Some((_, m)) => m.clone(),
+                None => continue,
+            };
+            if mem.is_empty() {
+                continue;
+            }
+            let scores: Vec<f64> = mem.iter().map(|c| f.at(*c, d)).collect();
+            let vols: Vec<f64> = mem
+                .iter()
+                .map(|c| volg.as_ref().map(|g| g.at(*c, d)).unwrap_or(f64::NAN))
+                .collect();
+            let w = crate::alpha_portfolio::weights(a.weight_mode, &scores, &vols);
+            let mut tot = 0.0;
+            let mut pairs: Vec<(usize, f64)> = Vec::new();
+            for (k, c) in mem.iter().enumerate() {
+                let rr = primary_ret.at(*c, d);
+                if rr.is_finite() {
+                    let ww = w.get(k).copied().unwrap_or(0.0);
+                    tot += ww;
+                    pairs.push((*c, ww * rr));
+                }
+            }
+            if tot <= 0.0 {
+                continue;
+            }
+            for (c, v) in pairs {
+                let e = nc_map.entry(c).or_insert((0.0, 0));
+                e.0 += v / tot;
+                e.1 += 1;
+            }
+        }
+        let mut name_contrib: Vec<(usize, f64, usize)> =
+            nc_map.into_iter().map(|(c, (v, k))| (c, v, k)).collect();
+        name_contrib.sort_by(|x, y| y.1.partial_cmp(&x.1).unwrap_or(std::cmp::Ordering::Equal));
+        let ret_top5name_share = {
+            let total: f64 = name_contrib.iter().map(|(_, v, _)| *v).sum();
+            if name_contrib.is_empty() || total <= 0.0 {
+                f64::NAN
+            } else {
+                name_contrib.iter().take(5).map(|(_, v, _)| *v).sum::<f64>() / total
+            }
+        };
         rows.push(BenchRow {
             id: def.id.clone(),
             per_h,
@@ -2566,6 +2620,8 @@ fn bench_run(
             ret_top5pct_share,
             neut_resid_corr_max,
             crowd_jaccard_mean: f64::NAN,
+            name_contrib,
+            ret_top5name_share,
             ic_primary: primary_ic,
             t_full,
             ic_count,
@@ -2726,7 +2782,7 @@ fn bench_run(
                        tail_cut,cost_bps,weight_mode,perf_total_net_top,perf_ann_net_top,\
                        perf_sharpe_net_top,perf_mdd_net_top,perf_ann_net_bottom,perf_sharpe_net_bottom,\
                        cap_adv_median,cap_pos_pct_median,ret_top5pct_share,neut_resid_corr_max,\
-                       crowd_jaccard_mean,\
+                       crowd_jaccard_mean,ret_top5name_share,\
                        p_value,q_bh,reject_bh,domain_fingerprint,run_fingerprint,fingerprint\n",
     );
     for (ri, r) in rows.iter().enumerate() {
@@ -2823,7 +2879,7 @@ fn bench_run(
                 v.as_f64().unwrap_or(f64::NAN)
             };
             rows_csv.push_str(&format!(
-                ",{},{:.6},{:.6},{:.4},{:.4},{:.6},{:.6},{:.4},{:.6},{},{:.4},{},{:.6},{:.6},{:.6},{:.4},{:.4},{:.6},{:.4},{:.2},{:.6},{:.4},{:.2e},{:.4}",
+                ",{},{:.6},{:.6},{:.4},{:.4},{:.6},{:.6},{:.4},{:.6},{},{:.4},{},{:.6},{:.6},{:.6},{:.4},{:.4},{:.6},{:.4},{:.2},{:.6},{:.4},{:.2e},{:.4},{:.4}",
                 a.benchmark,
                 g(&["benchmark", "ann"]),
                 g(&["top", "ann"]),
@@ -2848,6 +2904,7 @@ fn bench_run(
                 r.ret_top5pct_share,
                 r.neut_resid_corr_max,
                 r.crowd_jaccard_mean,
+                r.ret_top5name_share,
             ));
         }
         // R-10：p 值 / BH 校正后 q / 是否拒绝（α 见 provenance）
@@ -2985,6 +3042,25 @@ fn bench_run(
                     }
                 }
                 std::fs::write(ho_dir.join(format!("{}.csv", r.id)), s)?;
+            }
+            // §9.3#9：名级贡献归因落盘（`attrib/<id>.csv`）—— 回答「钱是哪几只赚的」
+            {
+                let at_dir = run_dir.join("attrib");
+                std::fs::create_dir_all(&at_dir)?;
+                let total: f64 = r.name_contrib.iter().map(|(_, v, _)| *v).sum();
+                let mut s = String::from("ts_code,periods,contrib,share\n");
+                for (c, v, k) in &r.name_contrib {
+                    let share = if total.abs() > 0.0 {
+                        v / total
+                    } else {
+                        f64::NAN
+                    };
+                    s.push_str(&format!(
+                        "{},{},{:.6},{:.6}\n",
+                        panels.codes[*c], k, v, share
+                    ));
+                }
+                std::fs::write(at_dir.join(format!("{}.csv", r.id)), s)?;
             }
             // P0-2：逐期净证明细（**净值只在非重叠期复利**，与年化/夏普口径一致；
             // 重叠行仍输出当期收益与"到目前为止的非重叠净值"，便于对账）
