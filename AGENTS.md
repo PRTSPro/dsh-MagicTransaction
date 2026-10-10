@@ -306,7 +306,7 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4311 交易日，202
 > `业绩预告`/`业绩快报` 的类目码**静默返回全量**（等于没过滤）⇒ md 范围裁剪走标题正则。
 配套**股票池库** `ducklake_pools\`（2026-09-24 新增，2026-09-29 迁 lake：区间制成员 + pit 语义，
 `strategy pool` CLI 12 子命令，`--db` 默认即该目录；策略 `CONFIG.universe=["pool:<名>"]` 一行引用；
-在役 43 池（含 2026-10-10 新增的 **ETF 三池**（**真时点/月度重选**，as-of 2026-10-10：etf_all 2,515 / etf_liquid 588 / etf_industry 60），见 `.agents\docs\ETF域迁移与池子系统.md`；ETF 日线事实层 `parquet_v2\etf`（活水至最新交易日；**日更 = `scripts\v2\落地\ETF日更.py`，腾讯源，⚠️ 尚未挂进日更十步/定时任务，当前手工跑**）；**策略已移植**：`apps\strategy\examples\ashare\etf_rotation.py`（`bars="etf"` 数据源 + `pool:etf_industry`，池不硬编码）——对拍：原 21 只池 +24.19% vs 本仓行业池 −16.81%（**池是主导因素**），见 docs）——真时点规则池 all_listed/mainboard/csi800_mainboard +
+在役 43 池（含 2026-10-10 新增的 **ETF 三池**（**真时点/月度重选**，as-of 2026-10-10：etf_all 2,515 / etf_liquid 588 / etf_industry 60），见 `.agents\docs\ETF域迁移与池子系统.md`；ETF 日线事实层 `parquet_v2\etf`（活水至最新交易日；**日更 = `scripts\v2\落地\ETF日更.py`，腾讯源，⚠️ 尚未挂进日更十步/定时任务，当前手工跑**）；**策略已移植**：`apps\strategy\examples\ashare\etf_rotation.py`（`bars="etf"` 数据源 + `pool:etf_industry`，池不硬编码）——池定稿=每类2/均额>=5000万/上市>=3年 + 允许港股通；**池优化后 +11.35%（夏普 0.23，与 CHESHI +9.41%/0.23 同量级）**，优化前 −16.81% ⇒ 池口径净增约 +28pct，见 docs §6 与 工作区/ETF轮动迁移_20261010/池优化记录_20261010.md）——真时点规则池 all_listed/mainboard/csi800_mainboard +
 **中证宽基族 csi300_pit/csi500_pit/csi800_pit/csi1000_pit/csi_a500_pit**
 （2026-09-30 池资产化：csindex 调样公告链重建 + 官方 cons.xls 锚点 + 成员数守恒断言；
 000852 floor 2022-06-11、000510 floor 2024-12-14）+ 预增池
