@@ -71,3 +71,39 @@
 | 2 | **ETF 日更入链** | 脚本已可用但未挂「日更十步」①步序 ②DSH 定时任务 ③落地回归；补挂时同步 `日更十步.md` 与 `日更自动化体检.py` 的检查清单 |
 | 3 | **实盘接入** | 周频调仓 + MA5 日止损适配 `manage()` ⇒ `apps\live` 的 `etf_rot` 账本 |
 | 4 | 复权因子日更 | 日更只带价量；ETF 分红/折算需更新 `adj_factor`（现靠沿用最后值，除权会发生跳变） |
+
+## 5. 策略移植（2026-10-10 完成）
+
+CHESHI `etf_rotation_final.py` → 本仓契约，**池不硬编码**：
+
+| 产物 | 说明 |
+|:--|:--|
+| `apps\strategy\sources.py::materialize_bars_etf` | 新数据源 `bars="etf"`：从 `parquet_v2\etf` 装配**双视图**（列契约与 `lake2` 逐列相同，含 `in_universe` 逐日成分） |
+| `apps\strategy\fin_sql\etf_ind.sql` | ind 视图：ma5/ma20/ma30/mom20 + **沪深300 MA30 闸门列**（`gate_ok`） |
+| `apps\strategy\examples\ashare\etf_rotation.py` | 策略本体：`universe=["pool:etf_industry"]` + `universe_mode="daily"`；周频轮动做成**状态信号**（0→1 买 / 1→0 卖），manage 只做 MA5 日止损 |
+| `apps\strategy\tests\test_etf_source.py` | 新套件 `etf_source`（10 例：源判定/列契约/口径自洽/ind 列齐/gate_ok），已挂 `run_all.py` |
+| `apps\strategy\dblink.py` | `build_ind_env` 统一挂 `idx`（指数库），fin_sql 可直接 `join idx.idx_day` |
+
+### 对拍结果（窗口 2022-09-16~2026-09-17，正本：`工作区\ETF轮动迁移_20261010\对拍_ETF轮动_20261010.md`）
+
+| 配置 | 总收益 | 夏普 | MDD |
+|:--|--:|--:|--:|
+| CHESHI 原版（其引擎，带闸门） | +9.41% | 0.23 | −23.4% |
+| **原 21 只池** + 闸门（A） | **+24.19%** | 0.42 | −28.4% |
+| 原 21 只池 − 闸门（D） | −2.45% | 0.03 | −32.5% |
+| **etf_industry(60)** + 闸门（默认，B） | **−16.81%** | −0.20 | −44.4% |
+| etf_liquid(588) + 闸门（C） | −18.91% | −0.13 | −40.8% |
+
+**三条结论**：① 逻辑移植正确（原池 +24.19% 与 CHESHI +9.41% 同向同量级）；② **闸门有效**（原池 −2.45%→+24.19%，+26.6pct，与 CHESHI"约 +40pct"方向一致）；③ 🔴 **池是收益主导因素（41pct）** —— 同逻辑只换池就 +24.19% vs −16.81%，这就是"池要可优化"的量化证据，优化方向应在**池的精选质量**（原 21 只是"每行业人工挑一只代表"，本仓行业池是"每类流动性前 2"，混入了较多主题/高波动品种）。
+
+### 本轮修的两个真问题
+
+1. 🔴 **manage 逐事件重算规划**：`manage(ctx)` 是逐事件调用的，初版每个事件都重算全部锚点 × 全部 bar（逐 bar `ctx.field`）⇒ 4 年窗口烧 **34 分钟 CPU 未收敛**；按 `b2_lowvol` 的 `__planned__` 惯例加一次性缓存后 **8.9 秒（约 200 倍）**。
+2. 闸门列必须下推到 fin_sql：manage 路径下 ctx 只装 ind **快照**（不建环境）⇒ `idx.` 前缀不存在；闸门因此在 ind 视图里算（那里 `build_ind_env` 已挂 idx）。
+
+### 仍未做
+
+- 复权因子日更（ETF 分红/折算时 `adj_factor` 会跳变，现沿用最后值）；ETF 日更入链（日更十步/定时任务）；
+- 与 CHESHI 的口径差异逐项对齐（价格序列 adj_nav vs 市价、仓位分配语义、费用缺省）—— 见对拍记录 §3；
+- 池的"精选质量"优化（上面 §对拍结论③）与 `apps\live` 接入（`etf_rot` 账本）。
+
