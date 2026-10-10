@@ -2789,12 +2789,17 @@ fn valid_to_expired(valid_to: &str, ref_date: &str) -> bool {
 }
 /// 卡片的「知识日期」：这条知识在**哪一天**才成立/可得。
 ///
-/// 来源 = id 前缀 `RP-YYYYMMDD-xxxx`（入库时由发布日生成，故与卡片内容天然一致，
-/// 不会像冗余字段那样有"id 说 2019、字段说 2026"的分歧风险）。
-/// 取不到日期的（METHOD/PRAC/DISC 这类**方法论与纪律卡**，本就不随时点变化）返回 None
+/// 来源 = id 前缀 `RP-YYYYMMDD-xxxx` / `LIT-YYYYMMDD-xxxx`（入库规范：两种卡都由发布日生成，
+/// 故与卡片内容天然一致，不会像冗余字段那样有"id 说 2019、字段说 2026"的分歧风险）。
+/// 🔴 KB-01（2026-10-11）：上轮 RP-→LIT- 迁移后本函数只认 `RP-`，vault 里 37 张 LIT- 卡
+/// **0 张可解析日期** ⇒ `--asof` 前视闸门对研报卡主体整体失效。修复 = 两前缀同收；
+/// 新增带日期前缀时**必须**同步这里（self-check S6 会对真库逐卡校验，漏改会 FAIL）。
+/// 取不到日期的（METHOD/QNT/DISC/PRAC 这类**方法论与纪律卡**，本就不随时点变化）返回 None
 /// ⇒ 任何基准日都可引用。
 fn card_known_at(id: &str) -> Option<String> {
-    let rest = id.strip_prefix("RP-")?;
+    let rest = id
+        .strip_prefix("RP-")
+        .or_else(|| id.strip_prefix("LIT-"))?;
     let d = rest.get(0..8)?;
     if !d.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -4302,19 +4307,47 @@ fn cmd_self_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     });
 
     // S6 —— 前视闸门：知识日期早于基准日才算「当时可得」。
-    let known = card_known_at("RP-20191015-abcdef12");
+    // 🔴 KB-02（2026-10-11）：第一版只用合成 id 自测解析器 —— **恒真断言**，从不读真卡；
+    // RP-→LIT- 迁移后真库 37 张 LIT- 卡整体漏过闸门（KB-01），这里照旧 PASS。
+    // 改为两层：合成 id（RP- 与 LIT- 各一条）验解析器 + **真库逐卡**校验
+    // 「带日期前缀的卡都能解析出知识日期」（解析不出 ⇒ --asof 对它不设闸）。
+    let parse_ok = card_known_at("RP-20191015-abcdef12").as_deref() == Some("2019-10-15")
+        && card_known_at("LIT-20170124-62e76a6a").as_deref() == Some("2017-01-24");
+    let dated: Vec<&Card> = indexed
+        .iter()
+        .copied()
+        .filter(|c| c.id.starts_with("RP-") || c.id.starts_with("LIT-"))
+        .collect();
+    let undated: Vec<&str> = dated
+        .iter()
+        .filter(|c| card_known_at(&c.id).is_none())
+        .map(|c| c.id.as_str())
+        .collect();
     checks.push(HonestyCheck {
         id: "S6",
         name: "研报知识日期可解析（前视闸门的前提）",
-        // ⚠️ `card_known_at` 返回**带连字符**的 ISO 日期 —— 与规范化后的 `asof` 同格式，
-        // 所以闸门里的字符串比较是对的。第一版自检期望 "20191015" ⇒ 误判 FAIL。
-        verdict: match known.as_deref() {
-            Some("2019-10-15") => "PASS",
-            _ => "FAIL",
+        verdict: if !parse_ok || !undated.is_empty() {
+            "FAIL"
+        } else if dated.is_empty() {
+            "SKIP"
+        } else {
+            "PASS"
         },
-        detail: match known.as_deref() {
-            Some(d) => format!("RP-20191015-xxxxxxxx ⇒ 知识日期 {d}"),
-            None => "**解析不出来** ⇒ --asof 无法按知识日期截断（前视闸门失效）".to_string(),
+        detail: if !parse_ok {
+            "解析器自检失败（RP-/LIT- 合成 id 解析不出预期日期）⇒ --asof 前视闸门失效".to_string()
+        } else if !undated.is_empty() {
+            format!(
+                "**{} 张带日期前缀却解析不出知识日期 ⇒ --asof 对它们不设闸（前视）**：{}",
+                undated.len(),
+                undated.join("、")
+            )
+        } else if dated.is_empty() {
+            "库里没有带日期前缀（RP-/LIT-）的卡 ⇒ 本条对真库未检验（不是「没问题」）".to_string()
+        } else {
+            format!(
+                "解析器自检 OK（RP- 与 LIT- 均可解析）；真库 {} 张带日期卡全部可解析出知识日期",
+                dated.len()
+            )
         },
     });
 
@@ -6221,6 +6254,15 @@ mod tests {
         assert_eq!(card_known_at("RP-20181345-abcd"), None, "月份非法");
         assert_eq!(card_known_at("RP-二〇一八-abcd"), None, "多字节不许 panic");
         assert_eq!(card_known_at(""), None);
+        // KB-01（2026-10-11）：LIT- 精华卡与 RP- 同构（LIT-<发布日>-<8hex>），必须同样可解析。
+        // 回归锚：修复前这两条断言失败（闸门只认 RP- ⇒ 37 张 LIT- 卡整体漏过 --asof）。
+        assert_eq!(
+            card_known_at("LIT-20170124-62e76a6a"),
+            Some("2017-01-24".to_string()),
+            "LIT- 精华卡的 id 前缀同样是发布日"
+        );
+        assert_eq!(card_known_at("LIT-20181345-abcd"), None, "LIT- 月份非法");
+        assert_eq!(card_known_at("LIT-"), None);
     }
 
     #[test]
@@ -6250,8 +6292,17 @@ mod tests {
             "晚于基准日必须挡"
         );
         assert!(!ok("RP-20260709-46e25ffb", &mut n_future), "7 年后更必须挡");
+        // KB-01 回归：LIT- 卡同样受闸门约束（修复前带未来日期的 LIT- 卡全部漏过）。
+        assert!(
+            !ok("LIT-20260709-46e25ffb", &mut n_future),
+            "LIT- 未来卡必须挡"
+        );
+        assert!(
+            ok("LIT-20170124-62e76a6a", &mut n_future),
+            "LIT- 过去卡应放行"
+        );
         assert!(ok("METHOD-12", &mut n_future), "方法论卡不随时点变化，放行");
-        assert_eq!(n_future, 2, "正好 2 条被挡，且要被计数上报");
+        assert_eq!(n_future, 3, "正好 3 条被挡，且要被计数上报");
     }
     #[test]
     fn shelf_life_is_signed_and_reference_date_dependent() {
