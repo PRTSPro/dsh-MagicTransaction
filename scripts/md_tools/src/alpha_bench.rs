@@ -1017,6 +1017,8 @@ pub fn nonoverlap_pick(n: usize, step: usize) -> Vec<usize> {
 ///
 /// 退化情形**一律返回 `None`**（调用方置 NaN）：样本数 < k+2（自由度不足）/ `XᵀX` 奇异（暴露共线）/
 /// 主元退化。**不许静默给 0**（0 会被误读成「中性化后无暴露」）。
+// 线性代数下标（XᵀX / 消元）用显式下标最清楚，整函数豁免该 lint
+#[allow(clippy::needless_range_loop)]
 pub fn ols_residual(y: &[f64], xs: &[Vec<f64>]) -> Option<Vec<f64>> {
     let n = y.len();
     let k = xs.len();

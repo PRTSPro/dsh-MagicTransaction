@@ -1401,6 +1401,8 @@ fn cmd_compute(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 /// 有效样本 < `min_names.max(3)` 的日期整体置 NaN；回归退化（共线/自由度不足）同样整体置 NaN。
 ///
 /// 返回**自证诊断**：所有日期 × 所有暴露上 `|corr(残差, 暴露)|` 的**最大值**（中性化成功的判据是 ≈0）。
+// 矩阵/截面下标语义比迭代器更清楚（且 `xs[i][t]` 需双下标），整函数豁免该 lint
+#[allow(clippy::needless_range_loop)]
 fn neutralize_grid(
     f: &mut alpha_ops::Grid,
     panels: &alpha_panel::Panels,
