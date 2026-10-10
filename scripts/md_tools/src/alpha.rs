@@ -1449,6 +1449,8 @@ struct BenchArgs {
     cost_bps: f64,
     /// A1 权重方案（equal/score/inv_vol/risk_parity；equal = 历史行为）
     weight_mode: crate::alpha_portfolio::WeightMode,
+    /// A6 容量口径：单笔资金规模（元；缺省 50 万）—— 用于算「单仓占日成交额比」
+    capital: f64,
     /// P0：基准指数代码（`idx.idx_day` 的 ts_code；默认沪深300）
     benchmark: String,
     random_seeds: usize,
@@ -1478,6 +1480,7 @@ fn parse_bench_args(
     let mut tail_cut: f64 = 0.0;
     let mut cost_bps: f64 = 0.0;
     let mut weight_mode = crate::alpha_portfolio::WeightMode::Equal;
+    let mut capital: f64 = 500_000.0;
     let mut benchmark = String::from("000300.SH");
     let mut random_seeds = alpha_bench::RANDOM_SEEDS_DEFAULT;
     let mut seed = alpha_bench::BASE_SEED_DEFAULT;
@@ -1625,6 +1628,17 @@ fn parse_bench_args(
                 })?;
                 i += 2;
             }
+            "--capital" => {
+                let v = take_val(args, i + 1, "--capital")?;
+                let c: f64 = v
+                    .parse()
+                    .map_err(|_| format!("bad_args: --capital 非法: {v}"))?;
+                if c <= 0.0 || !c.is_finite() {
+                    return Err("bad_args: --capital 必须 >0（元）".into());
+                }
+                capital = c;
+                i += 2;
+            }
             "--benchmark" => {
                 benchmark = take_val(args, i + 1, "--benchmark")?;
                 if benchmark.trim().is_empty() {
@@ -1744,6 +1758,7 @@ fn parse_bench_args(
             tail_cut,
             cost_bps,
             weight_mode,
+            capital,
             benchmark,
             random_seeds,
             seed,
@@ -1827,6 +1842,10 @@ struct BenchRow {
     perf: Value,
     /// P0：逐期明细 `(日期下标, 是否非重叠, top 收益, bottom 收益, 基准收益)`
     perf_rows: Vec<(usize, bool, f64, f64, f64)>,
+    /// A6（2026-10-10）：容量/集中度 —— 持仓标的成交额中位数、单仓占日成交额比、最高 5% 期数收益占比
+    cap_adv_median: f64,
+    cap_pos_pct_median: f64,
+    ret_top5pct_share: f64,
     /// 严格门的全样本配对 t 与 IC 天数（R-10 用它算 p 值；非严格模式不用）
     t_full: f64,
     ic_count: usize,
@@ -1892,6 +1911,8 @@ fn bench_run(
         "raw_low".into(),
         // R-06：可交易性还要判"零成交"，故刻意装配 volume
         "volume".into(),
+        // A6（2026-10-10）：容量指标（持仓标的成交额中位数 / 单仓占日成交额比）需要 amount
+        "amount".into(),
     ];
     for d in &sel {
         needed.extend(needed_cols(d));
@@ -2356,6 +2377,52 @@ fn bench_run(
             })
             .collect();
 
+        // ── A6（2026-10-10）：容量 + 收益集中度（因子系统 §9.3 缺口 #8/#9）──
+        // 容量 = 持仓标的的成交额中位数 + 给定资金下**单仓占日成交额比**（`--capital`，缺省 50 万）；
+        // 集中度 = 非重叠期收益里**最高 5% 期数**贡献的占比（回答"收益是否靠少数几期"，本仓多次撞到）。
+        let (cap_adv_median, cap_pos_pct_median) = {
+            let amt = panels.grids.get("amount");
+            let mut advs: Vec<f64> = Vec::new();
+            for (d, mem) in &side_series[0].members {
+                for c in mem {
+                    if let Some(gr) = amt {
+                        let v = gr.at(*c, *d);
+                        if v.is_finite() && v > 0.0 {
+                            advs.push(v);
+                        }
+                    }
+                }
+            }
+            advs.sort_by(f64::total_cmp);
+            if advs.is_empty() {
+                (f64::NAN, f64::NAN)
+            } else {
+                let med = advs[advs.len() / 2];
+                let n_periods = side_series[0].members.len().max(1) as f64;
+                let n_hold = side_series[0]
+                    .members
+                    .iter()
+                    .map(|(_, m)| m.len())
+                    .sum::<usize>() as f64
+                    / n_periods;
+                let pos = a.capital / n_hold.max(1.0);
+                (med, if med > 0.0 { pos / med } else { f64::NAN })
+            }
+        };
+        let ret_top5pct_share = {
+            let mut v: Vec<f64> = pick(&top_all)
+                .into_iter()
+                .filter(|x| x.is_finite())
+                .collect();
+            let total: f64 = v.iter().sum();
+            if v.is_empty() || total <= 0.0 {
+                f64::NAN
+            } else {
+                v.sort_by(|x, y| y.partial_cmp(x).unwrap_or(std::cmp::Ordering::Equal));
+                let k = (((v.len() as f64) * 0.05).ceil() as usize).max(1);
+                v.iter().take(k).sum::<f64>() / total
+            }
+        };
         rows.push(BenchRow {
             id: def.id.clone(),
             per_h,
@@ -2373,6 +2440,9 @@ fn bench_run(
             side_series,
             perf: perf_json,
             perf_rows,
+            cap_adv_median,
+            cap_pos_pct_median,
+            ret_top5pct_share,
             ic_primary: primary_ic,
             t_full,
             ic_count,
@@ -2503,6 +2573,7 @@ fn bench_run(
                        perf_ann_bottom,perf_sharpe_bottom,excess_ann_bottom,perf_n_nonoverlap,\
                        tail_cut,cost_bps,weight_mode,perf_total_net_top,perf_ann_net_top,\
                        perf_sharpe_net_top,perf_mdd_net_top,perf_ann_net_bottom,perf_sharpe_net_bottom,\
+                       cap_adv_median,cap_pos_pct_median,ret_top5pct_share,\
                        p_value,q_bh,reject_bh,domain_fingerprint,run_fingerprint,fingerprint\n",
     );
     for (ri, r) in rows.iter().enumerate() {
@@ -2599,7 +2670,7 @@ fn bench_run(
                 v.as_f64().unwrap_or(f64::NAN)
             };
             rows_csv.push_str(&format!(
-                ",{},{:.6},{:.6},{:.4},{:.4},{:.6},{:.6},{:.4},{:.6},{},{:.4},{},{:.6},{:.6},{:.6},{:.4},{:.4},{:.6},{:.4}",
+                ",{},{:.6},{:.6},{:.4},{:.4},{:.6},{:.6},{:.4},{:.6},{},{:.4},{},{:.6},{:.6},{:.6},{:.4},{:.4},{:.6},{:.4},{:.2},{:.6},{:.4}",
                 a.benchmark,
                 g(&["benchmark", "ann"]),
                 g(&["top", "ann"]),
@@ -2619,6 +2690,9 @@ fn bench_run(
                 g(&["top", "mdd_net"]),
                 g(&["bottom", "ann_net"]),
                 g(&["bottom", "sharpe_net"]),
+                r.cap_adv_median,
+                r.cap_pos_pct_median,
+                r.ret_top5pct_share,
             ));
         }
         // R-10：p 值 / BH 校正后 q / 是否拒绝（α 见 provenance）
