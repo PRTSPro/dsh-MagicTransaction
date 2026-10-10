@@ -49,6 +49,10 @@ kb search/stats 里"等于不存在"，而人以为文件在库里（本项目�
                            （M3 的机械判据：该保证此前**没有自动判据**盯着，长期「以为实现了」）
     K13 卡片禁止裸网络链接  任何卡片正文含 `http(s)://` 即 **FAIL**（`95-网页存档\` 索引豁免）；
                            外部内容须抓到 `95-网页存档\` 并改链本地，抓取不可达则只写「来源名 + 不可达」
+    K14 未加工原文摘录      正文含**报告样板/抽取噪声**（`[Table_` / `免责声明` / `请务必阅读` /
+      （反截断/反样板）      `执业证号` / `投资评级标准` / `本报告仅供` / `资料来源：`）⇒
+                           非 `RP-` 卡 **FAIL**（应提炼，不该有样板）；遗留 `RP-` 截断指针卡 **WARN**
+                           （R9 存量待重做 backlog；**已被取代者不计**，故随重做递减）。来源：入库规范 R2。
 
 用法：
     python 知识库质检.py                  # 人读（结论 + 逐条判据）
@@ -818,6 +822,45 @@ def k13_no_naked_links(root: Path, indexed: list, excluded: list, rep: Report) -
             f"{len(indexed) + len(excluded)} 张卡片（{arch} 索引豁免）均无裸 http(s):// 链接")
 
 
+# ---------------------------------------------------------------- K14 未加工原文摘录（反截断/反样板）
+# 判据来源：investment-desk `references\入库规范.md` R2（精华提取标准：禁整段复制 / 机械截断 / 模板填空）。
+# 机器可检的**代理特征** = 报告样板 / PDF 抽取噪声 —— 这些只出现在「未加工的原文摘录」里，
+# 任何**提炼卡**都不该有（实测 2026-10-11：124 张命中者**全部**是 RP- 截断卡，LIT- 精华卡 0 命中）。
+# 分级（与 K6「inform 过期只报数」同源纪律）：遗留 `RP-` 截断指针卡按 R9 **逐步**重做，
+# 命中只判 **WARN** 并报 backlog（避免上百张长期把门禁判红 ⇒ 告警疲劳）；非 `RP-` 卡命中即 **FAIL**。
+_RAW_MARKERS = ("[Table_", "===== PAGE", "免责声明", "请务必阅读", "执业证号",
+                "投资评级标准", "本报告仅供", "资料来源：")
+
+
+def k14_raw_excerpt(root: Path, indexed: list, excluded: list, rep: Report) -> None:
+    hits_rp, hits_other = [], []
+    for c in indexed + excluded:
+        cid = str(c.get("id", ""))
+        try:
+            raw = (root / c["rel"]).read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            continue
+        fm = raw.split("---", 2)[1] if raw.count("---") >= 2 else ""
+        if re.search(r"^superseded_by:\s*['\"]?\S", fm, re.M):
+            continue  # 已被取代（退出检索面）⇒ 不算 R9 backlog（否则重做了 backlog 也不减）
+        body = raw.split("---", 2)[2] if raw.count("---") >= 2 else raw
+        m = next((k for k in _RAW_MARKERS if k in body), None)
+        if m:
+            (hits_rp if cid.upper().startswith("RP-") else hits_other).append(f"{cid}（「{m}」）")
+    if hits_other:
+        rep.add("K14", "未加工原文摘录（反截断/反样板）", "FAIL",
+                f"{len(hits_other)} 张**非 RP-** 卡片正文含报告样板/抽取噪声（应提炼，不该有）："
+                + _brief(hits_other))
+        return
+    if hits_rp:
+        rep.add("K14", "未加工原文摘录（反截断/反样板）", "WARN",
+                f"{len(hits_rp)} 张遗留 `RP-` 截断指针卡含报告样板（R9 存量待重做 backlog，"
+                f"重做成 LIT- 精华卡后消失）：" + _brief(hits_rp))
+        return
+    rep.add("K14", "未加工原文摘录（反截断/反样板）", "PASS",
+            f"{len(indexed) + len(excluded)} 张卡片正文均无报告样板 / 抽取噪声")
+
+
 # ---------------------------------------------------------------- main
 def resolve_vault(argv: list) -> Path:
     if "--vault" in argv:
@@ -846,6 +889,7 @@ def main(argv: list) -> int:
         k11_symbol_card_no_copied_data(root, indexed, rep)
         k12_expiry_marker_visible(root, indexed, rep)
         k13_no_naked_links(root, indexed, excluded, rep)
+        k14_raw_excerpt(root, indexed, excluded, rep)
     return emit(as_json, rep, t0, root)
 
 
