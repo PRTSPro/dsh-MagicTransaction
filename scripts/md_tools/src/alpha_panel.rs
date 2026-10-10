@@ -98,7 +98,9 @@ impl DataSource {
         match s {
             "ashare" => Ok(DataSource::Ashare),
             "etf" => Ok(DataSource::Etf),
-            other => Err(format!("bad_args: --source 只接受 ashare|etf，实得 {other}")),
+            other => Err(format!(
+                "bad_args: --source 只接受 ashare|etf，实得 {other}"
+            )),
         }
     }
     pub fn as_str(&self) -> &'static str {
@@ -115,8 +117,13 @@ impl DataSource {
     }
     fn last_date_sql(&self) -> String {
         match self {
-            DataSource::Ashare => "SELECT CAST(max(trade_date) AS VARCHAR) FROM biz.day_adj".to_string(),
-            DataSource::Etf => format!("SELECT CAST(max(trade_date) AS VARCHAR) FROM read_parquet('{}')", ETF_DAY_GLOB),
+            DataSource::Ashare => {
+                "SELECT CAST(max(trade_date) AS VARCHAR) FROM biz.day_adj".to_string()
+            }
+            DataSource::Etf => format!(
+                "SELECT CAST(max(trade_date) AS VARCHAR) FROM read_parquet('{}')",
+                ETF_DAY_GLOB
+            ),
         }
     }
     fn calendar_sql(&self) -> String {
@@ -270,7 +277,12 @@ pub fn coverage_reject_message(
     )
 }
 
-fn parse_dates(conn: &Connection, start: &str, end: &str, source: DataSource) -> Result<Vec<String>, String> {
+fn parse_dates(
+    conn: &Connection,
+    start: &str,
+    end: &str,
+    source: DataSource,
+) -> Result<Vec<String>, String> {
     let sql = source.dates_sql();
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
     let rows = stmt
