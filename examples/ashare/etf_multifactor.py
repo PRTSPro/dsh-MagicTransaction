@@ -162,6 +162,9 @@ CONFIG = {
         # B2 骨架参数化（2026-10-10）：调仓频率 —— week | month（月度 = 每月最后一个交易日重选）
         # 依据：因子衰减实测（§12）显示不同因子有不同最优 horizon ⇒ 频率必须是参数而非硬编码
         "reb_freq": "week",
+        # 2026-10-10：调仓周期**由因子衰减曲线决定** —— h* = argmax|t|(h) ⇒ 调仓 = h* 个交易日。
+        # 0 = 用 reb_freq（week/month）；>0 = 每 N 个交易日调仓（如 h60 因子 ⇒ 60、h10 ⇒ 10）。
+        "reb_days": 0,
         "top_n": 2,
         # A1 组合层（2026-10-10）：尾部剔除比例 —— 剔除分数最高的 ceil(n*p) 名后再取 top_n
         # 依据：宽池/行业池长周期因子实测 tc=0.2 使 −62.32%→−5.40% / −34.26%→−4.75%（动量崩溃在极端头部）
@@ -206,6 +209,16 @@ def signals(ctx):
     top_n = int(p["top_n"])
     min_cand = int(p.get("min_candidates", 1))
     reb_freq = str(p.get("reb_freq", "week")).lower()
+    reb_days = int(p.get("reb_days", 0) or 0)
+    if reb_days < 0 or reb_days > 250:
+        raise ValueError("bad_args: reb_days 必须在 [0, 250]")
+    # ⚠️ 窗口函数不能出现在 GROUP BY 里（实测报错 GROUP BY clause cannot contain window functions）
+    # ⇒ 先在子查询里算 row_number，再按 rn 分组
+    reb_sql = (
+        "SELECT floor((rn - 1) / %d) AS wk, max(time) AS rd FROM (SELECT time, row_number() OVER (ORDER BY time) AS rn FROM days) GROUP BY 1" % reb_days
+        if reb_days > 0
+        else "SELECT date_trunc('%s', time) AS wk, max(time) AS rd FROM days GROUP BY 1" % reb_freq
+    )
     if reb_freq not in ("week", "month"):
         raise ValueError("bad_args: reb_freq 必须是 week|month")
     tc = float(p.get("tail_cut", 0.0) or 0.0)
@@ -272,7 +285,7 @@ def signals(ctx):
     ),
     days AS (SELECT DISTINCT time FROM src),
     gates AS (SELECT DISTINCT time, gate_ok, gate_ok_20, gate_ok_60 FROM src),
-    reb AS (SELECT date_trunc('{reb_freq}', time) AS wk, max(time) AS rd FROM days GROUP BY 1),
+    reb AS ({reb_sql}),
     reb2 AS (SELECT rd, lead(rd) OVER (ORDER BY rd) AS next_rd FROM reb),
     cand AS (
       SELECT r.rd, s.ts_code, s.mom20, s.mom60, s.amt60, s.voltr60, s.illiq21, s.pvcorr60,
