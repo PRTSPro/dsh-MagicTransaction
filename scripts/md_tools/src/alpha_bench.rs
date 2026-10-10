@@ -1011,6 +1011,34 @@ pub fn nonoverlap_pick(n: usize, step: usize) -> Vec<usize> {
     (0..n).step_by(step).collect()
 }
 
+/// 两组**逐日成员序列**的平均 Jaccard 重合度（A6 拥挤度口径，2026-10-10）。
+///
+/// 口径：只在**两侧都有成员**的日期上算 `|A∩B| / |A∪B|`，再对日期取均值；
+/// 无公共日期 ⇒ `(NaN, 0)`（不许给 0 —— 0 会被误读成「完全不重叠」）。
+#[allow(clippy::needless_range_loop)]
+pub fn jaccard_mean(a: &DayMembers, b: &DayMembers) -> (f64, usize) {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mb: BTreeMap<usize, &Vec<usize>> = b.iter().map(|(d, m)| (*d, m)).collect();
+    let mut vals: Vec<f64> = Vec::new();
+    for (d, ma) in a {
+        let Some(mbv) = mb.get(d) else { continue };
+        if ma.is_empty() || mbv.is_empty() {
+            continue;
+        }
+        let sa: BTreeSet<usize> = ma.iter().copied().collect();
+        let sb: BTreeSet<usize> = mbv.iter().copied().collect();
+        let inter = sa.intersection(&sb).count() as f64;
+        let uni = sa.union(&sb).count() as f64;
+        if uni > 0.0 {
+            vals.push(inter / uni);
+        }
+    }
+    if vals.is_empty() {
+        (f64::NAN, 0)
+    } else {
+        (vals.iter().sum::<f64>() / vals.len() as f64, vals.len())
+    }
+}
 /// 调仓差分（P0-3）：返回 `(新增, 移出)`，**保持入参顺序**（便于人读与 diff）。
 /// 逐日截面 **OLS 残差化**（A5 中性化，2026-10-10）：给定因变量 `y` 与 k 列暴露 `xs`（同长度、同序），
 /// 解 `y = a + Σ b_k·x_k + e`，返回残差 `e`。

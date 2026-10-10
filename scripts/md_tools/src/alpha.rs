@@ -1959,6 +1959,8 @@ struct BenchRow {
     ret_top5pct_share: f64,
     /// A5：中性化自证 —— 残差与暴露的 |corr| 最大值（未中性化时 NaN）
     neut_resid_corr_max: f64,
+    /// A6：拥挤度 —— 与其他因子的平均持仓重合度（Jaccard，top 侧；单因子 run 为 NaN）
+    crowd_jaccard_mean: f64,
     /// 严格门的全样本配对 t 与 IC 天数（R-10 用它算 p 值；非严格模式不用）
     t_full: f64,
     ic_count: usize,
@@ -2563,6 +2565,7 @@ fn bench_run(
             cap_pos_pct_median,
             ret_top5pct_share,
             neut_resid_corr_max,
+            crowd_jaccard_mean: f64::NAN,
             ic_primary: primary_ic,
             t_full,
             ic_count,
@@ -2677,6 +2680,35 @@ fn bench_run(
         (Vec::new(), Vec::new(), 0usize)
     };
 
+    // ── A6（2026-10-10）：拥挤度 —— 与其他因子的**平均持仓重合度**（top 侧 Jaccard）──
+    // 只有 1 个因子时给 NaN（无对手可比，不许给 0 让人误读成「不拥挤」）。
+    if rows.len() >= 2 {
+        let mut vals: Vec<f64> = Vec::with_capacity(rows.len());
+        for i in 0..rows.len() {
+            let mut acc: Vec<f64> = Vec::new();
+            for j in 0..rows.len() {
+                if i == j {
+                    continue;
+                }
+                let (v, n) = alpha_bench::jaccard_mean(
+                    &rows[i].side_series[0].members,
+                    &rows[j].side_series[0].members,
+                );
+                if n > 0 && v.is_finite() {
+                    acc.push(v);
+                }
+            }
+            vals.push(if acc.is_empty() {
+                f64::NAN
+            } else {
+                acc.iter().sum::<f64>() / acc.len() as f64
+            });
+        }
+        for (i, v) in vals.into_iter().enumerate() {
+            rows[i].crowd_jaccard_mean = v;
+        }
+    }
+
     let mut rows_csv = String::from(
         "id,category,ic_count,ic_mean,ic_std,ic_positive_ratio,t,ir,spread,monotonicity,\
          groups_used,spread_groups,empty_groups,folds,fold_t_min,fold_t_median,fold_t_max,folds_positive",
@@ -2694,6 +2726,7 @@ fn bench_run(
                        tail_cut,cost_bps,weight_mode,perf_total_net_top,perf_ann_net_top,\
                        perf_sharpe_net_top,perf_mdd_net_top,perf_ann_net_bottom,perf_sharpe_net_bottom,\
                        cap_adv_median,cap_pos_pct_median,ret_top5pct_share,neut_resid_corr_max,\
+                       crowd_jaccard_mean,\
                        p_value,q_bh,reject_bh,domain_fingerprint,run_fingerprint,fingerprint\n",
     );
     for (ri, r) in rows.iter().enumerate() {
@@ -2790,7 +2823,7 @@ fn bench_run(
                 v.as_f64().unwrap_or(f64::NAN)
             };
             rows_csv.push_str(&format!(
-                ",{},{:.6},{:.6},{:.4},{:.4},{:.6},{:.6},{:.4},{:.6},{},{:.4},{},{:.6},{:.6},{:.6},{:.4},{:.4},{:.6},{:.4},{:.2},{:.6},{:.4},{:.2e}",
+                ",{},{:.6},{:.6},{:.4},{:.4},{:.6},{:.6},{:.4},{:.6},{},{:.4},{},{:.6},{:.6},{:.6},{:.4},{:.4},{:.6},{:.4},{:.2},{:.6},{:.4},{:.2e},{:.4}",
                 a.benchmark,
                 g(&["benchmark", "ann"]),
                 g(&["top", "ann"]),
@@ -2814,6 +2847,7 @@ fn bench_run(
                 r.cap_pos_pct_median,
                 r.ret_top5pct_share,
                 r.neut_resid_corr_max,
+                r.crowd_jaccard_mean,
             ));
         }
         // R-10：p 值 / BH 校正后 q / 是否拒绝（α 见 provenance）
