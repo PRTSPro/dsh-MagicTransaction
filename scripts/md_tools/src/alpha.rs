@@ -3779,14 +3779,196 @@ pub fn cmd_alpha(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "compare" => cmd_compare(&rest),
         "runs" => cmd_runs(&rest),
         "picks" => cmd_picks(&rest),
+        "corr" => cmd_corr(&rest),
         "" => {
-            Err("bad_args: alpha 需要子命令（list|show|check|panel|compute|bench|compare|runs|picks）".into())
+            Err("bad_args: alpha 需要子命令（list|show|check|panel|compute|bench|compare|runs|picks|corr）".into())
         }
         other => Err(format!(
-            "bad_args: alpha 未知子命令 '{other}'（list|show|check|panel|compute|bench|compare|runs|picks）"
+            "bad_args: alpha 未知子命令 '{other}'（list|show|check|panel|compute|bench|compare|runs|picks|corr）"
         )
         .into()),
     }
+}
+
+/// `alpha corr`（A4，2026-10-10）：读 run 的 `ic_series/*.csv` ⇒ **IC 序列相关矩阵**。
+///
+/// 用途：判断**因子冗余** —— |rho| >= threshold 的对登记为冗余候选（合成/换因子前先看它）。
+/// 口径：按**日期键对齐**（只算两侧都有的日期）；n<3 或方差为 0 ⇒ NaN（不许给看起来中性的 0）。
+fn cmd_corr(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut run: Option<String> = None;
+    let mut alphas: Option<Vec<String>> = None;
+    let mut threshold: f64 = 0.8;
+    let mut as_json = false;
+    let mut out_file: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--run" => {
+                run = Some(take_val(args, i + 1, "--run")?);
+                i += 2;
+            }
+            "--alphas" => {
+                let v = take_val(args, i + 1, "--alphas")?;
+                alphas = Some(
+                    v.split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect(),
+                );
+                i += 2;
+            }
+            "--threshold" => {
+                let v = take_val(args, i + 1, "--threshold")?;
+                threshold = v
+                    .parse()
+                    .map_err(|_| format!("bad_args: --threshold 非法: {v}"))?;
+                if !(0.0..=1.0).contains(&threshold) {
+                    return Err("bad_args: --threshold 必须在 [0,1]".into());
+                }
+                i += 2;
+            }
+            "--out" => {
+                out_file = Some(take_val(args, i + 1, "--out")?);
+                i += 2;
+            }
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            other => return Err(format!("bad_args: alpha corr 未知参数 {other}").into()),
+        }
+    }
+    let dir = match run {
+        Some(r) => std::path::PathBuf::from(r),
+        None => {
+            return Err("bad_args: alpha corr 需要 --run <run 目录>（= alpha bench --json 的 data.out_dir）".into());
+        }
+    };
+    let series_dir = dir.join("ic_series");
+    if !series_dir.is_dir() {
+        return Err(format!(
+            "bad_args: {} 下没有 ic_series/（先跑 alpha bench）",
+            dir.display()
+        )
+        .into());
+    }
+    let mut items: Vec<(String, Vec<(String, f64)>)> = Vec::new();
+    for ent in std::fs::read_dir(&series_dir)? {
+        let p = ent?.path();
+        if p.extension().and_then(|x| x.to_str()) != Some("csv") {
+            continue;
+        }
+        let id = p
+            .file_stem()
+            .and_then(|x| x.to_str())
+            .unwrap_or("")
+            .to_string();
+        if let Some(f) = &alphas {
+            if !f.contains(&id) {
+                continue;
+            }
+        }
+        let text = std::fs::read_to_string(&p)?;
+        let mut ser: Vec<(String, f64)> = Vec::new();
+        for (li, line) in text.lines().enumerate() {
+            if li == 0 {
+                continue;
+            }
+            let mut it = line.split(',');
+            let d = it.next().unwrap_or("").trim().to_string();
+            let v = it
+                .next()
+                .unwrap_or("")
+                .trim()
+                .parse::<f64>()
+                .unwrap_or(f64::NAN);
+            if !d.is_empty() {
+                ser.push((d, v));
+            }
+        }
+        if ser.len() >= 3 {
+            items.push((id, ser));
+        }
+    }
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+    let n = items.len();
+    if n < 2 {
+        return Err(format!("bad_args: ic_series 里可比的序列不足 2 条（实测 {} 条）", n).into());
+    }
+    let mut mat = vec![vec![f64::NAN; n]; n];
+    let mut pairs: Vec<(String, String, f64, usize)> = Vec::new();
+    for x in 0..n {
+        mat[x][x] = 1.0;
+        for y in (x + 1)..n {
+            let (rho, k) = alpha_bench::pearson_by_date(&items[x].1, &items[y].1);
+            mat[x][y] = rho;
+            mat[y][x] = rho;
+            pairs.push((items[x].0.clone(), items[y].0.clone(), rho, k));
+        }
+    }
+    if let Some(f) = &out_file {
+        let mut s = String::from("alpha_a,alpha_b,rho,n_dates");
+        for (a, b, rho, k) in &pairs {
+            s.push_str(&format!("\n{a},{b},{rho:.6},{k}"));
+        }
+        std::fs::write(f, s)?;
+    }
+    let short = |s: &str| -> String {
+        let x = s.strip_prefix("adata_etf_").unwrap_or(s);
+        x.chars().take(9).collect()
+    };
+    let red: Vec<&(String, String, f64, usize)> = pairs
+        .iter()
+        .filter(|(_, _, r, _)| r.is_finite() && r.abs() >= threshold)
+        .collect();
+    if as_json {
+        let d = json!({
+            "run": dir.file_name().map(|f| f.to_string_lossy().to_string()),
+            "run_dir": dir.to_string_lossy().to_string(),
+            "n_alphas": n,
+            "alphas": items.iter().map(|(i, _)| i.clone()).collect::<Vec<_>>(),
+            "corr": mat,
+            "threshold": threshold,
+            "redundant": red.iter().map(|(a, b, r, k)| json!({"a": a, "b": b, "rho": r, "n_dates": k})).collect::<Vec<_>>(),
+            "pairs": pairs.iter().map(|(a, b, r, k)| json!({"a": a, "b": b, "rho": r, "n_dates": k})).collect::<Vec<_>>(),
+            "note": "IC 序列相关（按日期键对齐）；|rho| 大 = 冗余候选，合成前先看这里",
+        });
+        println!("{}", emit::ok("alpha corr", &d));
+        return Ok(());
+    }
+    println!(
+        "IC 序列相关矩阵（run: {}；n={}）",
+        dir.file_name()
+            .map(|f| f.to_string_lossy().to_string())
+            .unwrap_or_default(),
+        n
+    );
+    print!("{:>11}", "");
+    for (id, _) in &items {
+        print!("{:>11}", short(id));
+    }
+    println!();
+    for x in 0..n {
+        print!("{:>11}", short(&items[x].0));
+        for y in 0..n {
+            let v = mat[x][y];
+            if v.is_nan() {
+                print!("{:>11}", "-");
+            } else {
+                print!("{:>11.3}", v);
+            }
+        }
+        println!();
+    }
+    if red.is_empty() {
+        println!("冗余对（|rho| >= {threshold:.2}）：无");
+    } else {
+        println!("冗余对（|rho| >= {threshold:.2}）：");
+        for (a, b, r, k) in &red {
+            println!("  {a} ~ {b}  rho={r:.3}  n={k}");
+        }
+    }
+    Ok(())
 }
 
 fn cmd_list(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {

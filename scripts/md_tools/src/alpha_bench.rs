@@ -1012,6 +1012,41 @@ pub fn nonoverlap_pick(n: usize, step: usize) -> Vec<usize> {
 }
 
 /// 调仓差分（P0-3）：返回 `(新增, 移出)`，**保持入参顺序**（便于人读与 diff）。
+/// 皮尔逊相关系数（按**日期键**对齐；只算两侧都有的日期）。
+/// n<3 或任一侧方差为 0 ⇒ NaN（退化截面不许给「看起来中性」的 0）。
+pub fn pearson_by_date(a: &[(String, f64)], b: &[(String, f64)]) -> (f64, usize) {
+    use std::collections::BTreeMap;
+    let mb: BTreeMap<&str, f64> = b.iter().map(|(d, v)| (d.as_str(), *v)).collect();
+    let mut xs: Vec<f64> = Vec::new();
+    let mut ys: Vec<f64> = Vec::new();
+    for (d, v) in a {
+        if let Some(w) = mb.get(d.as_str()) {
+            if v.is_finite() && w.is_finite() {
+                xs.push(*v);
+                ys.push(*w);
+            }
+        }
+    }
+    let n = xs.len();
+    if n < 3 {
+        return (f64::NAN, n);
+    }
+    let mx = xs.iter().sum::<f64>() / n as f64;
+    let my = ys.iter().sum::<f64>() / n as f64;
+    let (mut sxy, mut sxx, mut syy) = (0.0f64, 0.0f64, 0.0f64);
+    for i in 0..n {
+        let dx = xs[i] - mx;
+        let dy = ys[i] - my;
+        sxy += dx * dy;
+        sxx += dx * dx;
+        syy += dy * dy;
+    }
+    if sxx <= 0.0 || syy <= 0.0 {
+        return (f64::NAN, n);
+    }
+    (sxy / (sxx.sqrt() * syy.sqrt()), n)
+}
+
 pub fn picks_diff(cur: &[String], prev: &[String]) -> (Vec<String>, Vec<String>) {
     let p: std::collections::HashSet<&String> = prev.iter().collect();
     let c: std::collections::HashSet<&String> = cur.iter().collect();
