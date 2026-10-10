@@ -150,7 +150,11 @@ CONFIG = {
         "w_accel": 1.0,               # 动量加速度 mom20 - mom60/3（单加 +25.81%，本轮最强）
         "w_accel_10_30": 0.0,         # 加速度 短窗（10/30）—— 窗口敏感性对照
         "w_accel_60_120": 0.0,        # 加速度 长窗（60/120）
-        "w_accel_20_120": 0.0,        # 加速度 宽窗（20/120）
+        "w_accel_20_120": 0.0,
+        # ── ETF 品类因子（宽池 etf_liquid 严格门筛出，2026-10-10）──
+        "w_umd12_1": 0.0,        # 12-1 动量（两窗均过严格门 t 3.4~3.8）
+        "w_mom250": 0.0,         # 1 年动量（t 3.1~3.7）
+        "w_amtchg": 0.0,         # 量能变化（近窗 t 3.39）        # 加速度 宽窗（20/120）
         "w_rev5": 0.0,                # 短期反转（已取负号：5 日涨得少更好）
         "w_vol20": 0.0,               # 20 日已实现波动（方向待实测）
         # ── 组合与风控（与 etf_rotation 同语义）──
@@ -179,6 +183,7 @@ REQUIRES = {
     "fields": ["close", "ma5", "ma20", "mom20", "mom60", "amt60", "voltr60",
                "illiq21", "pvcorr60", "trendq", "dd60", "accel", "rev5", "vol20",
                "accel_10_30", "accel_60_120", "accel_20_120", "ma10", "gate_ok_20", "gate_ok_60",
+               "mom250", "umd12_1", "amtchg",
                "amount", "gate_ok"],
     "warmup_bars": 130,
 }
@@ -213,6 +218,8 @@ def signals(ctx):
               ("w_trendq", "trendq"), ("w_dd60", "dd60"), ("w_accel", "accel"),
               ("w_accel_10_30", "accel_10_30"), ("w_accel_60_120", "accel_60_120"),
               ("w_accel_20_120", "accel_20_120"),
+              ("w_umd12_1", "umd12_1"), ("w_mom250", "mom250"),
+              ("w_amtchg", "amtchg"),
               ("w_rev5", "rev5"), ("w_vol20", "vol20")]
     need_filter = "".join(f"AND s.{c} IS NOT NULL " for k, c in _pairs if float(p[k]) != 0.0)
     score = " + ".join([
@@ -237,7 +244,7 @@ def signals(ctx):
       SELECT b.ts_code, b.time, b.close, b.amount, b.in_universe,
              i.ma5, i.ma10, i.ma20, i.mom20, i.mom60, i.amt60, i.voltr60, i.illiq21, i.pvcorr60, i.gate_ok,
              i.trendq, i.dd60, i.accel, i.rev5, i.vol20, i.ma10, i.gate_ok_20, i.gate_ok_60,
-             i.accel_10_30, i.accel_60_120, i.accel_20_120
+             i.accel_10_30, i.accel_60_120, i.accel_20_120, i.mom250, i.umd12_1, i.amtchg
       FROM bars b
       LEFT JOIN ind i ON i.ts_code = b.ts_code AND i.time = b.time
       WHERE {member_filter}
@@ -249,7 +256,7 @@ def signals(ctx):
     cand AS (
       SELECT r.rd, s.ts_code, s.mom20, s.mom60, s.amt60, s.voltr60, s.illiq21, s.pvcorr60,
              s.trendq, s.dd60, s.accel, s.rev5, s.vol20,
-             s.accel_10_30, s.accel_60_120, s.accel_20_120
+             s.accel_10_30, s.accel_60_120, s.accel_20_120, s.mom250, s.umd12_1, s.amtchg
       FROM reb2 r
       JOIN src s ON s.time = r.rd
       LEFT JOIN gates g ON g.time = r.rd
@@ -273,7 +280,10 @@ def signals(ctx):
              2.0 * (rank() OVER (PARTITION BY rd ORDER BY vol20) - 1) / greatest(n - 1, 1) - 1 AS z_vol20,
              2.0 * (rank() OVER (PARTITION BY rd ORDER BY accel_10_30) - 1) / greatest(n - 1, 1) - 1 AS z_accel_10_30,
              2.0 * (rank() OVER (PARTITION BY rd ORDER BY accel_60_120) - 1) / greatest(n - 1, 1) - 1 AS z_accel_60_120,
-             2.0 * (rank() OVER (PARTITION BY rd ORDER BY accel_20_120) - 1) / greatest(n - 1, 1) - 1 AS z_accel_20_120
+             2.0 * (rank() OVER (PARTITION BY rd ORDER BY accel_20_120) - 1) / greatest(n - 1, 1) - 1 AS z_accel_20_120,
+             2.0 * (rank() OVER (PARTITION BY rd ORDER BY umd12_1) - 1) / greatest(n - 1, 1) - 1 AS z_umd12_1,
+             2.0 * (rank() OVER (PARTITION BY rd ORDER BY mom250) - 1) / greatest(n - 1, 1) - 1 AS z_mom250,
+             2.0 * (rank() OVER (PARTITION BY rd ORDER BY amtchg) - 1) / greatest(n - 1, 1) - 1 AS z_amtchg
       FROM zz
     ),
     scored AS (SELECT rd, ts_code, n, ({score}) AS score FROM z),

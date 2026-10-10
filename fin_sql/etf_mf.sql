@@ -28,6 +28,9 @@ f1 AS (
          l.close / nullif(lag(l.close, 10) OVER wp, 0) - 1.0 AS mom10,
          l.close / nullif(lag(l.close, 30) OVER wp, 0) - 1.0 AS mom30,
          l.close / nullif(lag(l.close, 120) OVER wp, 0) - 1.0 AS mom120,
+         l.close / nullif(lag(l.close, 250) OVER wp, 0) - 1.0 AS mom250,
+         avg(l.vol) OVER w5  AS v5m,
+         avg(l.vol) OVER w60 AS v60m,
          avg(l.amount) OVER w60                           AS amt60,
          -(l.lv60 - lag(l.lv60, 60) OVER wp)              AS voltr60,
          avg(abs(coalesce(l.ret, 0)) / nullif(l.close * l.vol, 0)) OVER w21 AS illiq21,
@@ -54,12 +57,16 @@ f1 AS (
 ),
 f2 AS (
   SELECT f1.*,
-         sqrt(greatest(avg(f1.ret * f1.ret) OVER w20 - avg(f1.ret) OVER w20 * avg(f1.ret) OVER w20, 0.0)) AS vol20
+         sqrt(greatest(avg(f1.ret * f1.ret) OVER w20 - avg(f1.ret) OVER w20 * avg(f1.ret) OVER w20, 0.0)) AS vol20,
+         log(coalesce(f1.v5m, 0) + 1.0) - log(coalesce(lag(f1.v5m, 5) OVER wp2, 0) + 1.0)
+           - (log(coalesce(f1.v60m, 0) + 1.0) - log(coalesce(lag(f1.v60m, 60) OVER wp2, 0) + 1.0)) AS amtchg
   FROM f1
-  WINDOW w20 AS (PARTITION BY f1.ts_code ORDER BY f1.time ROWS BETWEEN 19 PRECEDING AND CURRENT ROW)
+  WINDOW w20 AS (PARTITION BY f1.ts_code ORDER BY f1.time ROWS BETWEEN 19 PRECEDING AND CURRENT ROW),
+         wp2 AS (PARTITION BY f1.ts_code ORDER BY f1.time)
 )
 SELECT f2.ts_code, f2.time, f2.close, f2.close_raw, f2.adj_factor, f2.vol, f2.amount,
-       f2.ma5, f2.ma10, f2.ma20, f2.mom20, f2.mom60, f2.mom10, f2.mom30, f2.mom120, f2.amt60, f2.voltr60, f2.illiq21, f2.pvcorr60, f2.vol20,
+       f2.ma5, f2.ma10, f2.ma20, f2.mom20, f2.mom60, f2.mom10, f2.mom30, f2.mom120, f2.amt60,
+       f2.mom250, f2.mom250 - f2.mom20 AS umd12_1, f2.amtchg, f2.voltr60, f2.illiq21, f2.pvcorr60, f2.vol20,
        f2.idx_close, f2.idx_ma30, f2.gate_ok, f2.gate_ok_20, f2.gate_ok_60,
        f2.mom20 / nullif(f2.vol20 * sqrt(20.0), 0)                       AS trendq,
        f2.close / nullif(max(f2.close) OVER w60, 0) - 1.0                AS dd60,
