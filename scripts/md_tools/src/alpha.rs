@@ -1447,6 +1447,8 @@ struct BenchArgs {
     tail_cut: f64,
     /// A2 成本模型：单边成本（bp，含费率+冲击）；0 = 关闭（逐位不变）
     cost_bps: f64,
+    /// A1 权重方案（equal/score/inv_vol/risk_parity；equal = 历史行为）
+    weight_mode: crate::alpha_portfolio::WeightMode,
     /// P0：基准指数代码（`idx.idx_day` 的 ts_code；默认沪深300）
     benchmark: String,
     random_seeds: usize,
@@ -1475,6 +1477,7 @@ fn parse_bench_args(
     let mut hold_n: Option<usize> = None;
     let mut tail_cut: f64 = 0.0;
     let mut cost_bps: f64 = 0.0;
+    let mut weight_mode = crate::alpha_portfolio::WeightMode::Equal;
     let mut benchmark = String::from("000300.SH");
     let mut random_seeds = alpha_bench::RANDOM_SEEDS_DEFAULT;
     let mut seed = alpha_bench::BASE_SEED_DEFAULT;
@@ -1613,6 +1616,15 @@ fn parse_bench_args(
                 cost_bps = c;
                 i += 2;
             }
+            "--weight-mode" => {
+                let v = take_val(args, i + 1, "--weight-mode")?;
+                weight_mode = crate::alpha_portfolio::WeightMode::parse(&v).ok_or_else(|| {
+                    format!(
+                        "bad_args: --weight-mode 非法: {v}（可选 equal|score|inv_vol|risk_parity）"
+                    )
+                })?;
+                i += 2;
+            }
             "--benchmark" => {
                 benchmark = take_val(args, i + 1, "--benchmark")?;
                 if benchmark.trim().is_empty() {
@@ -1731,6 +1743,7 @@ fn parse_bench_args(
             hold_n,
             tail_cut,
             cost_bps,
+            weight_mode,
             benchmark,
             random_seeds,
             seed,
@@ -1979,6 +1992,51 @@ fn bench_run(
             let s = alpha_bench::ic_series(&f, r, a.min_names, Some(&panels.eval_keep));
             per_h.push((*h, alpha_bench::stats(&s)));
         }
+        // A1 组合层：波动率网格（60 日已实现波动，供 --weight-mode inv_vol/risk_parity）
+        let volg: Option<alpha_ops::Grid> = panels.grids.get("close").map(|cl| {
+            let mut r = cl.clone();
+            for c in 0..cl.n_codes {
+                let mut prev = f64::NAN;
+                for d in 0..cl.n_dates {
+                    let x = cl.at(c, d);
+                    let v = if prev.is_finite() && x.is_finite() && prev != 0.0 {
+                        x / prev - 1.0
+                    } else {
+                        f64::NAN
+                    };
+                    r.set(c, d, v);
+                    prev = x;
+                }
+            }
+            let w = 60usize;
+            let mut out = cl.clone();
+            for c in 0..cl.n_codes {
+                for d in 0..cl.n_dates {
+                    if d + 1 < w {
+                        out.set(c, d, f64::NAN);
+                        continue;
+                    }
+                    let (mut n, mut s, mut s2) = (0usize, 0.0f64, 0.0f64);
+                    for k in (d + 1 - w)..=d {
+                        let x = r.at(c, k);
+                        if x.is_finite() {
+                            n += 1;
+                            s += x;
+                            s2 += x * x;
+                        }
+                    }
+                    let val = if n >= 2 {
+                        let m = s / n as f64;
+                        let var = (s2 - n as f64 * m * m) / (n as f64 - 1.0);
+                        if var > 0.0 { var.sqrt() } else { f64::NAN }
+                    } else {
+                        f64::NAN
+                    };
+                    out.set(c, d, val);
+                }
+            }
+            out
+        });
         let primary_ret = rets.get(&a.primary).unwrap();
         let primary_ic =
             alpha_bench::ic_series(&f, primary_ret, a.min_names, Some(&panels.eval_keep));
@@ -2140,11 +2198,25 @@ fn bench_run(
         // 重叠口径（逐日复利）会把同一段行情重复计入 ⇒ 夏普高估，只作参考并显式标注。
         // ⚠️ 2026-10-08 F1：绩效改由**实际持仓名单**（`--hold-n` 之后的）等权合成，与换手/名单同源。
         let ppy = 244.0 / a.primary as f64;
-        let member_returns = |members: &alpha_bench::DayMembers| -> Vec<f64> {
+        // A1：加权口径（--weight-mode）；equal 时与历史 members_returns 逐位等价
+        let member_returns = |members: &alpha_bench::DayMembers, top_side: bool| -> Vec<f64> {
             let idx = pos_of.clone();
             let mut out: Vec<f64> = vec![f64::NAN; eval_dates.len()];
-            for (d, r) in alpha_bench::members_returns(primary_ret, members) {
-                if let Some(p) = idx.get(&d) {
+            for (d, mem) in members {
+                let scores: Vec<f64> = mem
+                    .iter()
+                    .map(|c| {
+                        let v = f.at(*c, *d);
+                        if top_side { v } else { -v }
+                    })
+                    .collect();
+                let vols: Vec<f64> = mem
+                    .iter()
+                    .map(|c| volg.as_ref().map(|g| g.at(*c, *d)).unwrap_or(f64::NAN))
+                    .collect();
+                let w = crate::alpha_portfolio::weights(a.weight_mode, &scores, &vols);
+                let r = crate::alpha_portfolio::weighted_return(primary_ret, mem, &w, *d);
+                if let Some(p) = idx.get(d) {
                     out[*p] = r;
                 }
             }
@@ -2178,8 +2250,8 @@ fn bench_run(
         // 否则"某侧少了几期"会让年化/夏普不可比（实测 alpha101_001 top 28 期 vs bottom 34 期）。
         // 🔴 2026-10-08 F1：两侧改用**实际持仓名单**合成的收益序列（`--hold-n` 之后），
         // 与 `side_stats` 的换手/重合度同源 ⇒ 同一行的「持仓数/换手」与「年化/超额」是**同一个组合**。
-        let top_all = member_returns(&side_series[0].members);
-        let bot_all = member_returns(&side_series[1].members);
+        let top_all = member_returns(&side_series[0].members, true);
+        let bot_all = member_returns(&side_series[1].members, false);
         let common: Vec<usize> = nl_idx
             .iter()
             .copied()
@@ -2429,7 +2501,7 @@ fn bench_run(
                        turnover_ann_bottom,overlap_bottom,hold_n_bottom,\
                        bench_code,bench_ann,perf_ann_top,perf_sharpe_top,perf_mdd_top,excess_ann_top,\
                        perf_ann_bottom,perf_sharpe_bottom,excess_ann_bottom,perf_n_nonoverlap,\
-                       tail_cut,cost_bps,perf_total_net_top,perf_ann_net_top,\
+                       tail_cut,cost_bps,weight_mode,perf_total_net_top,perf_ann_net_top,\
                        perf_sharpe_net_top,perf_mdd_net_top,perf_ann_net_bottom,perf_sharpe_net_bottom,\
                        p_value,q_bh,reject_bh,domain_fingerprint,run_fingerprint,fingerprint\n",
     );
@@ -2527,7 +2599,7 @@ fn bench_run(
                 v.as_f64().unwrap_or(f64::NAN)
             };
             rows_csv.push_str(&format!(
-                ",{},{:.6},{:.6},{:.4},{:.4},{:.6},{:.6},{:.4},{:.6},{},{:.4},{:.6},{:.6},{:.6},{:.4},{:.4},{:.6},{:.4}",
+                ",{},{:.6},{:.6},{:.4},{:.4},{:.6},{:.6},{:.4},{:.6},{},{:.4},{},{:.6},{:.6},{:.6},{:.4},{:.4},{:.6},{:.4}",
                 a.benchmark,
                 g(&["benchmark", "ann"]),
                 g(&["top", "ann"]),
@@ -2540,6 +2612,7 @@ fn bench_run(
                 g(&["top", "n_nonoverlap"]) as i64,
                 a.tail_cut,
                 a.cost_bps,
+                a.weight_mode.as_str(),
                 g(&["top", "total_net"]),
                 g(&["top", "ann_net"]),
                 g(&["top", "sharpe_net"]),

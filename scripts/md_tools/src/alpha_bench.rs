@@ -810,6 +810,9 @@ pub fn take_extreme(members_asc: &[usize], hold_n: Option<usize>, top_side: bool
     }
 }
 
+/// ⚠️ 2026-10-10：alpha.rs 的组合收益已改走 alpha_portfolio::weighted_return（支持权重方案），
+/// 本函数保留为 **equal 口径的对照实现**（数值等价性已由 --weight-mode equal 的逐位 parity 验证）。
+#[allow(dead_code)]
 /// 用**成员名单**合成等权日收益 —— 绩效必须与名单/换手**同源**（2026-10-08 审查 F1）。
 ///
 /// 修复前绩效取自 `group_equity` 的**整组**收益，而换手/名单取 `--hold-n` 之后的持仓
