@@ -35,6 +35,9 @@ from pathlib import Path
 VAULT = Path(r"E:\投资知识库")
 DEFAULT_DIRS = ["15-量化通识", "40-投研"]
 MANAGED = ("aliases", "applies_to", "confidence", "answers", "related")
+# 手工撰写的「精华卡」前缀：由人 / 子代理逐张提炼，元数据是**手写**的，机械增强**禁止覆盖**。
+# （LIT- = 文献精华卡，见 investment-desk `references\入库规范.md`。）
+SKIP_PREFIXES = ("LIT-",)
 
 VOCAB_ORDER = ["A股", "ETF", "港股", "美股", "日频", "周频", "高频",
                "横截面", "时序", "做多", "做空", "因子", "组合",
@@ -197,6 +200,8 @@ def render_field(key, val):
 
 
 def process_card(path, rel_dir, dry):
+    if path.name.startswith(SKIP_PREFIXES):
+        return ("skip", "手工精华卡（LIT-）不机械增强", False)
     raw = path.read_text(encoding="utf-8")
     fm_lines, body, nl = split_frontmatter(raw)
     if fm_lines is None:
