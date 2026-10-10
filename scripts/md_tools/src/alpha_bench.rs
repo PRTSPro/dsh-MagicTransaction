@@ -1012,6 +1012,77 @@ pub fn nonoverlap_pick(n: usize, step: usize) -> Vec<usize> {
 }
 
 /// 调仓差分（P0-3）：返回 `(新增, 移出)`，**保持入参顺序**（便于人读与 diff）。
+/// 逐日截面 **OLS 残差化**（A5 中性化，2026-10-10）：给定因变量 `y` 与 k 列暴露 `xs`（同长度、同序），
+/// 解 `y = a + Σ b_k·x_k + e`，返回残差 `e`。
+///
+/// 退化情形**一律返回 `None`**（调用方置 NaN）：样本数 < k+2（自由度不足）/ `XᵀX` 奇异（暴露共线）/
+/// 主元退化。**不许静默给 0**（0 会被误读成「中性化后无暴露」）。
+pub fn ols_residual(y: &[f64], xs: &[Vec<f64>]) -> Option<Vec<f64>> {
+    let n = y.len();
+    let k = xs.len();
+    if k == 0 {
+        return Some(y.to_vec());
+    }
+    if n < k + 2 || xs.iter().any(|c| c.len() != n) {
+        return None;
+    }
+    let m = k + 1;
+    let mut a = vec![vec![0.0f64; m + 1]; m];
+    for i in 0..m {
+        for j in 0..m {
+            let mut s = 0.0;
+            for t in 0..n {
+                let xi = if i == 0 { 1.0 } else { xs[i - 1][t] };
+                let xj = if j == 0 { 1.0 } else { xs[j - 1][t] };
+                s += xi * xj;
+            }
+            a[i][j] = s;
+        }
+        let mut s = 0.0;
+        for t in 0..n {
+            let xi = if i == 0 { 1.0 } else { xs[i - 1][t] };
+            s += xi * y[t];
+        }
+        a[i][m] = s;
+    }
+    for col in 0..m {
+        let mut piv = col;
+        for r in (col + 1)..m {
+            if a[r][col].abs() > a[piv][col].abs() {
+                piv = r;
+            }
+        }
+        if a[piv][col].abs() < 1e-12 {
+            return None;
+        }
+        a.swap(col, piv);
+        let p = a[col][col];
+        for j in col..=m {
+            a[col][j] /= p;
+        }
+        for r in 0..m {
+            if r != col {
+                let fac = a[r][col];
+                if fac != 0.0 {
+                    for j in col..=m {
+                        a[r][j] -= fac * a[col][j];
+                    }
+                }
+            }
+        }
+    }
+    let beta: Vec<f64> = (0..m).map(|i| a[i][m]).collect();
+    let mut out = Vec::with_capacity(n);
+    for t in 0..n {
+        let mut fit = beta[0];
+        for i in 0..k {
+            fit += beta[i + 1] * xs[i][t];
+        }
+        out.push(y[t] - fit);
+    }
+    Some(out)
+}
+
 /// 皮尔逊相关系数（按**日期键**对齐；只算两侧都有的日期）。
 /// n<3 或任一侧方差为 0 ⇒ NaN（退化截面不许给「看起来中性」的 0）。
 pub fn pearson_by_date(a: &[(String, f64)], b: &[(String, f64)]) -> (f64, usize) {

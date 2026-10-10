@@ -1395,6 +1395,102 @@ fn cmd_compute(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
 /// 因子定义需要的面板列（含间接依赖：vwap←amount+volume+adj_factor、
 /// raw_vwap←amount+volume、raw_*←adj_factor）。
+/// A5（2026-10-10）：按暴露列对因子做**逐日截面 OLS 残差化**（中性化）。
+///
+/// 口径：暴露取 `ln(1+x)`（规模/流动性口径，经典做法）；只在该日**因子与全部暴露都非 NaN** 的样本上回归；
+/// 有效样本 < `min_names.max(3)` 的日期整体置 NaN；回归退化（共线/自由度不足）同样整体置 NaN。
+///
+/// 返回**自证诊断**：所有日期 × 所有暴露上 `|corr(残差, 暴露)|` 的**最大值**（中性化成功的判据是 ≈0）。
+fn neutralize_grid(
+    f: &mut alpha_ops::Grid,
+    panels: &alpha_panel::Panels,
+    names: &[String],
+    min_names: usize,
+) -> Result<f64, String> {
+    let mut exps: Vec<alpha_ops::Grid> = Vec::new();
+    for name in names {
+        let g = panels
+            .grids
+            .get(name.as_str())
+            .ok_or_else(|| format!("bad_args: --neutralize 暴露列不存在: {name}（可选 close/open/volume/amount 等面板列）"))?;
+        let mut o = g.clone();
+        for i in 0..o.data.len() {
+            let v = g.data[i];
+            o.data[i] = if v.is_finite() && v >= 0.0 {
+                (1.0 + v).ln()
+            } else {
+                f64::NAN
+            };
+        }
+        exps.push(o);
+    }
+    let nd = f.n_dates;
+    let nc = f.n_codes;
+    let need = min_names.max(3);
+    let mut worst: f64 = 0.0;
+    for d in 0..nd {
+        let mut idx: Vec<usize> = Vec::new();
+        let mut in_sample = vec![false; nc];
+        for c in 0..nc {
+            let mut ok = f.at(c, d).is_finite();
+            for e in &exps {
+                ok = ok && e.at(c, d).is_finite();
+            }
+            if ok {
+                idx.push(c);
+                in_sample[c] = true;
+            }
+        }
+        let blank = |g: &mut alpha_ops::Grid| {
+            for c in 0..nc {
+                g.set(c, d, f64::NAN);
+            }
+        };
+        if idx.len() < need {
+            blank(f);
+            continue;
+        }
+        let y: Vec<f64> = idx.iter().map(|c| f.at(*c, d)).collect();
+        let xs: Vec<Vec<f64>> = exps
+            .iter()
+            .map(|e| idx.iter().map(|c| e.at(*c, d)).collect())
+            .collect();
+        match alpha_bench::ols_residual(&y, &xs) {
+            Some(res) => {
+                for (i, c) in idx.iter().enumerate() {
+                    f.set(*c, d, res[i]);
+                }
+                for c in 0..nc {
+                    if !in_sample[c] {
+                        f.set(c, d, f64::NAN);
+                    }
+                }
+                // 自证：残差与各暴露的 |corr|（样本内）
+                for x in &xs {
+                    let n = res.len() as f64;
+                    let mx = res.iter().sum::<f64>() / n;
+                    let my = x.iter().sum::<f64>() / n;
+                    let (mut sxy, mut sxx, mut syy) = (0.0f64, 0.0f64, 0.0f64);
+                    for i in 0..res.len() {
+                        let dx = res[i] - mx;
+                        let dy = x[i] - my;
+                        sxy += dx * dy;
+                        sxx += dx * dx;
+                        syy += dy * dy;
+                    }
+                    if sxx > 0.0 && syy > 0.0 {
+                        let rho = (sxy / (sxx.sqrt() * syy.sqrt())).abs();
+                        if rho > worst {
+                            worst = rho;
+                        }
+                    }
+                }
+            }
+            None => blank(f),
+        }
+    }
+    Ok(worst)
+}
 fn needed_cols(def: &RawDef) -> Vec<String> {
     let mut v: Vec<String> = vec!["close".to_string()];
     for c in &def.columns_required {
@@ -1451,6 +1547,8 @@ struct BenchArgs {
     weight_mode: crate::alpha_portfolio::WeightMode,
     /// A6 容量口径：单笔资金规模（元；缺省 50 万）—— 用于算「单仓占日成交额比」
     capital: f64,
+    /// A5 中性化：逐日截面 OLS 残差化的暴露列（空 = 不中性化；如 `amount` / `amount,volume`）
+    neutralize: Vec<String>,
     /// P0：基准指数代码（`idx.idx_day` 的 ts_code；默认沪深300）
     benchmark: String,
     random_seeds: usize,
@@ -1481,6 +1579,7 @@ fn parse_bench_args(
     let mut cost_bps: f64 = 0.0;
     let mut weight_mode = crate::alpha_portfolio::WeightMode::Equal;
     let mut capital: f64 = 500_000.0;
+    let mut neutralize: Vec<String> = Vec::new();
     let mut benchmark = String::from("000300.SH");
     let mut random_seeds = alpha_bench::RANDOM_SEEDS_DEFAULT;
     let mut seed = alpha_bench::BASE_SEED_DEFAULT;
@@ -1639,6 +1738,15 @@ fn parse_bench_args(
                 capital = c;
                 i += 2;
             }
+            "--neutralize" => {
+                let v = take_val(args, i + 1, "--neutralize")?;
+                neutralize = v
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty() && s != "none")
+                    .collect();
+                i += 2;
+            }
             "--benchmark" => {
                 benchmark = take_val(args, i + 1, "--benchmark")?;
                 if benchmark.trim().is_empty() {
@@ -1759,6 +1867,7 @@ fn parse_bench_args(
             cost_bps,
             weight_mode,
             capital,
+            neutralize,
             benchmark,
             random_seeds,
             seed,
@@ -1846,6 +1955,8 @@ struct BenchRow {
     cap_adv_median: f64,
     cap_pos_pct_median: f64,
     ret_top5pct_share: f64,
+    /// A5：中性化自证 —— 残差与暴露的 |corr| 最大值（未中性化时 NaN）
+    neut_resid_corr_max: f64,
     /// 严格门的全样本配对 t 与 IC 天数（R-10 用它算 p 值；非严格模式不用）
     t_full: f64,
     ic_count: usize,
@@ -2007,6 +2118,12 @@ fn bench_run(
                 f.data[i] = f64::NAN;
             }
         }
+        // ── A5（2026-10-10）：中性化（逐日截面 OLS 残差化；空 = 跳过 ⇒ 历史行为逐位不变）──
+        let neut_resid_corr_max = if a.neutralize.is_empty() {
+            f64::NAN
+        } else {
+            neutralize_grid(&mut f, &panels, &a.neutralize, a.min_names)?
+        };
         let mut per_h: Vec<(usize, alpha_bench::IcStats)> = Vec::new();
         for h in &a.horizons {
             let r = rets.get(h).unwrap();
@@ -2443,6 +2560,7 @@ fn bench_run(
             cap_adv_median,
             cap_pos_pct_median,
             ret_top5pct_share,
+            neut_resid_corr_max,
             ic_primary: primary_ic,
             t_full,
             ic_count,
@@ -2573,7 +2691,7 @@ fn bench_run(
                        perf_ann_bottom,perf_sharpe_bottom,excess_ann_bottom,perf_n_nonoverlap,\
                        tail_cut,cost_bps,weight_mode,perf_total_net_top,perf_ann_net_top,\
                        perf_sharpe_net_top,perf_mdd_net_top,perf_ann_net_bottom,perf_sharpe_net_bottom,\
-                       cap_adv_median,cap_pos_pct_median,ret_top5pct_share,\
+                       cap_adv_median,cap_pos_pct_median,ret_top5pct_share,neut_resid_corr_max,\
                        p_value,q_bh,reject_bh,domain_fingerprint,run_fingerprint,fingerprint\n",
     );
     for (ri, r) in rows.iter().enumerate() {
@@ -2670,7 +2788,7 @@ fn bench_run(
                 v.as_f64().unwrap_or(f64::NAN)
             };
             rows_csv.push_str(&format!(
-                ",{},{:.6},{:.6},{:.4},{:.4},{:.6},{:.6},{:.4},{:.6},{},{:.4},{},{:.6},{:.6},{:.6},{:.4},{:.4},{:.6},{:.4},{:.2},{:.6},{:.4}",
+                ",{},{:.6},{:.6},{:.4},{:.4},{:.6},{:.6},{:.4},{:.6},{},{:.4},{},{:.6},{:.6},{:.6},{:.4},{:.4},{:.6},{:.4},{:.2},{:.6},{:.4},{:.2e}",
                 a.benchmark,
                 g(&["benchmark", "ann"]),
                 g(&["top", "ann"]),
@@ -2693,6 +2811,7 @@ fn bench_run(
                 r.cap_adv_median,
                 r.cap_pos_pct_median,
                 r.ret_top5pct_share,
+                r.neut_resid_corr_max,
             ));
         }
         // R-10：p 值 / BH 校正后 q / 是否拒绝（α 见 provenance）
