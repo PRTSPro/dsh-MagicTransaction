@@ -48,6 +48,10 @@ SUITES = [
     # 2026-10-07：把「跑一次回测」从"写脚本"变成"一条 CLI 命令"的那一轮 —— 门面/端到端/自建 ind 快照。
     ("backtest", "test_backtest_cli.py",
      "回测 CLI（参数校验/退出码/envelope/人读）+ 端到端九件套 + manage 自建 ind 快照逐位一致"),
+    # 2026-10-10：ETF 域接入策略层（bars="etf" + etf_ind.sql + etf_rotation 策略）——
+    # 源判定 / 双视图列契约 / raw x adj_factor 自洽 / ind 快照列齐（含沪深300 MA30 闸门列）。
+    ("etf_source", "test_etf_source.py",
+     "ETF 数据源（bars=etf：列契约/口径自洽/ind 快照/gate_ok）"),
 ]
 
 

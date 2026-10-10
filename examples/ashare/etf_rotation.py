@@ -138,6 +138,12 @@ def manage(ctx):
     """
     p = CONFIG["params"]
     retry = int(p.get("stop_retry_bars", 3))
+    # 🔴 manage 是**逐事件**调用的：规划必须只做一次（锚点日期/价格跨轮次恒等，契约 §3）。
+    # 初版漏了这个缓存 ⇒ 每个事件重算全部锚点（1 年窗口 1277 事件 x ~25 锚点 x ~250 bar
+    # 的 ctx.field 调用 = 千万次），4 年窗口实测烧 34 分钟 CPU 未收敛。
+    if ctx.st.get("__etf_rot_planned__"):
+        return
+    ctx.st["__etf_rot_planned__"] = True
     for a in ctx.anchors().itertuples(index=False):
         bars = ctx.code_bars(a.ts_code)
         if bars is None or len(bars) == 0:
