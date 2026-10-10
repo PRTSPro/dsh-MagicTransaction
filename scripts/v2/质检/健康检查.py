@@ -298,12 +298,16 @@ def main():
     (STATE / "v2_health.json").write_text(
         json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     if "--json" in sys.argv:
-        env = {"schema": 1, "ok": status == "HEALTHY", "command": "健康检查",
+        # 🔴 AQ-01（2026-10-11）：ok/rc 只由 **fails** 决定 —— WARN 按全项目契约「不算失败」
+        # （门禁.py 对 WARN 域自扫标记、rc=0 归入 warned 而非 failed）。修复前 WARN 折成
+        # ok=false/rc=1 ⇒ 假红：门禁把它当失败，真失败时人反而不惊讶。status 标签仍保留
+        # WARN（供人读与 v2_health.json 存档），只是不再变成退出码。
+        env = {"schema": 1, "ok": not report["fails"], "command": "健康检查",
                "data": {"status": status, "time": report["time"],
                         "checks": report["checks"],
                         "warns": report["warns"], "fails": report["fails"]}}
         print(json.dumps(env, default=str))
-    return 0 if status == "HEALTHY" else 1
+    return 1 if report["fails"] else 0
 
 
 if __name__ == "__main__":
