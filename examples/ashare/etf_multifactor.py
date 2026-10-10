@@ -64,6 +64,26 @@ dd60 = close/max(close,60d)−1（距高点）；rev5 = −(5 日涨幅)；vol20
 ⇒ 结论不是"多因子无效"，而是"**与动量正交的价格族因子有效，量能/流动性族无效**"。
 三个赢家（accel、accel+trendq、accel+amt60）**在两个子区间都优于基准** ⇒ 满足本仓"跨窗同向"的稳健判据。
 
+### 第三轮：因子系统互证 + 参数敏感性（2026-10-10）
+
+- accel/trendq 已注册进因子系统（**新 zoo=adata，本仓自研**，静态门 rc=0）；
+- **互证**：两者 rank IC 只 t≈0.9~1.4（noise，不过严格门），但**组合视角** top 组 4 年净值 **2.53 / 3.12**（基准 1.06 / 0.97）
+  ⇒ **组合有效 ≠ IC 过门**（与第一轮"IC 过门 ≠ 组合可用"互补；rank IC 会系统性低估极端头部驱动的因子）；
+- **敏感性**（mom20+amt60+accel）：
+
+| 变体 | 全窗 | 夏普 | MDD |
+|:--|--:|--:|--:|
+| accel 20/60（默认） | +22.72% | 0.40 | 26% |
+| accel 10/30 | −13.25% | −0.17 | 38% |
+| accel 60/120 | +1.18% | 0.07 | 30% |
+| accel 20/120 | +19.17% | 0.34 | 25% |
+| accel 权重 0.5 | +23.89% | 0.42 | 27% |
+| accel 权重 2.0 | +15.53% | 0.28 | 25% |
+| accel + top3 | +14.26% | 0.30 | 26% |
+
+⇒ **是平台不是刀锋**（20/60~20/120、权重 0.5~1.0 等价；短窗 10/30 与长窗 60/120 掉队）。
+正本：工作区/ETF轮动迁移_20261010/因子互证与敏感性_20261010.md。
+
 ### 另外两步（用户要求依次进行）
 
 **① 放宽集中度（top5 / top10 等权）—— 反而更差**：
@@ -111,6 +131,9 @@ CONFIG = {
         "w_trendq": 0.0,              # 趋势质量 mom20/(vol20*sqrt20)（单加 +21.67%，与 accel 叠加略降）
         "w_dd60": 0.0,                # 距 60 日高点（越接近 0 越好）
         "w_accel": 1.0,               # 动量加速度 mom20 - mom60/3（单加 +25.81%，本轮最强）
+        "w_accel_10_30": 0.0,         # 加速度 短窗（10/30）—— 窗口敏感性对照
+        "w_accel_60_120": 0.0,        # 加速度 长窗（60/120）
+        "w_accel_20_120": 0.0,        # 加速度 宽窗（20/120）
         "w_rev5": 0.0,                # 短期反转（已取负号：5 日涨得少更好）
         "w_vol20": 0.0,               # 20 日已实现波动（方向待实测）
         # ── 组合与风控（与 etf_rotation 同语义）──
@@ -133,6 +156,7 @@ CONFIG = {
 REQUIRES = {
     "fields": ["close", "ma5", "ma20", "mom20", "mom60", "amt60", "voltr60",
                "illiq21", "pvcorr60", "trendq", "dd60", "accel", "rev5", "vol20",
+               "accel_10_30", "accel_60_120", "accel_20_120",
                "amount", "gate_ok"],
     "warmup_bars": 130,
 }
@@ -156,6 +180,8 @@ def signals(ctx):
     _pairs = [("w_mom20", "mom20"), ("w_mom60", "mom60"), ("w_amt60", "amt60"),
               ("w_voltr60", "voltr60"), ("w_illiq21", "illiq21"), ("w_pvcorr60", "pvcorr60"),
               ("w_trendq", "trendq"), ("w_dd60", "dd60"), ("w_accel", "accel"),
+              ("w_accel_10_30", "accel_10_30"), ("w_accel_60_120", "accel_60_120"),
+              ("w_accel_20_120", "accel_20_120"),
               ("w_rev5", "rev5"), ("w_vol20", "vol20")]
     need_filter = "".join(f"AND s.{c} IS NOT NULL " for k, c in _pairs if float(p[k]) != 0.0)
     score = " + ".join([
@@ -168,6 +194,9 @@ def signals(ctx):
         f"{float(p['w_trendq']):.4f} * z_trendq",
         f"{float(p['w_dd60']):.4f} * z_dd60",
         f"{float(p['w_accel']):.4f} * z_accel",
+        f"{float(p['w_accel_10_30']):.4f} * z_accel_10_30",
+        f"{float(p['w_accel_60_120']):.4f} * z_accel_60_120",
+        f"{float(p['w_accel_20_120']):.4f} * z_accel_20_120",
         f"{float(p['w_rev5']):.4f} * z_rev5",
         f"{float(p['w_vol20']):.4f} * z_vol20",
     ])
@@ -176,7 +205,8 @@ def signals(ctx):
     WITH src AS (
       SELECT b.ts_code, b.time, b.close, b.amount, b.in_universe,
              i.ma20, i.mom20, i.mom60, i.amt60, i.voltr60, i.illiq21, i.pvcorr60, i.gate_ok,
-             i.trendq, i.dd60, i.accel, i.rev5, i.vol20
+             i.trendq, i.dd60, i.accel, i.rev5, i.vol20,
+             i.accel_10_30, i.accel_60_120, i.accel_20_120
       FROM bars b
       LEFT JOIN ind i ON i.ts_code = b.ts_code AND i.time = b.time
       WHERE {member_filter}
@@ -187,7 +217,8 @@ def signals(ctx):
     reb2 AS (SELECT rd, lead(rd) OVER (ORDER BY rd) AS next_rd FROM reb),
     cand AS (
       SELECT r.rd, s.ts_code, s.mom20, s.mom60, s.amt60, s.voltr60, s.illiq21, s.pvcorr60,
-             s.trendq, s.dd60, s.accel, s.rev5, s.vol20
+             s.trendq, s.dd60, s.accel, s.rev5, s.vol20,
+             s.accel_10_30, s.accel_60_120, s.accel_20_120
       FROM reb2 r
       JOIN src s ON s.time = r.rd
       LEFT JOIN gates g ON g.time = r.rd
@@ -208,7 +239,10 @@ def signals(ctx):
              2.0 * (rank() OVER (PARTITION BY rd ORDER BY dd60) - 1) / greatest(n - 1, 1) - 1 AS z_dd60,
              2.0 * (rank() OVER (PARTITION BY rd ORDER BY accel) - 1) / greatest(n - 1, 1) - 1 AS z_accel,
              2.0 * (rank() OVER (PARTITION BY rd ORDER BY rev5) - 1) / greatest(n - 1, 1) - 1 AS z_rev5,
-             2.0 * (rank() OVER (PARTITION BY rd ORDER BY vol20) - 1) / greatest(n - 1, 1) - 1 AS z_vol20
+             2.0 * (rank() OVER (PARTITION BY rd ORDER BY vol20) - 1) / greatest(n - 1, 1) - 1 AS z_vol20,
+             2.0 * (rank() OVER (PARTITION BY rd ORDER BY accel_10_30) - 1) / greatest(n - 1, 1) - 1 AS z_accel_10_30,
+             2.0 * (rank() OVER (PARTITION BY rd ORDER BY accel_60_120) - 1) / greatest(n - 1, 1) - 1 AS z_accel_60_120,
+             2.0 * (rank() OVER (PARTITION BY rd ORDER BY accel_20_120) - 1) / greatest(n - 1, 1) - 1 AS z_accel_20_120
       FROM zz
     ),
     scored AS (SELECT rd, ts_code, n, ({score}) AS score FROM z),

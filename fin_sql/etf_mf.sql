@@ -24,6 +24,9 @@ f1 AS (
          avg(l.close) OVER w20                            AS ma20,
          l.close / nullif(lag(l.close, 20) OVER wp, 0) - 1.0 AS mom20,
          l.close / nullif(lag(l.close, 60) OVER wp, 0) - 1.0 AS mom60,
+         l.close / nullif(lag(l.close, 10) OVER wp, 0) - 1.0 AS mom10,
+         l.close / nullif(lag(l.close, 30) OVER wp, 0) - 1.0 AS mom30,
+         l.close / nullif(lag(l.close, 120) OVER wp, 0) - 1.0 AS mom120,
          avg(l.amount) OVER w60                           AS amt60,
          -(l.lv60 - lag(l.lv60, 60) OVER wp)              AS voltr60,
          avg(abs(coalesce(l.ret, 0)) / nullif(l.close * l.vol, 0)) OVER w21 AS illiq21,
@@ -51,11 +54,14 @@ f2 AS (
   WINDOW w20 AS (PARTITION BY f1.ts_code ORDER BY f1.time ROWS BETWEEN 19 PRECEDING AND CURRENT ROW)
 )
 SELECT f2.ts_code, f2.time, f2.close, f2.close_raw, f2.adj_factor, f2.vol, f2.amount,
-       f2.ma5, f2.ma20, f2.mom20, f2.mom60, f2.amt60, f2.voltr60, f2.illiq21, f2.pvcorr60, f2.vol20,
+       f2.ma5, f2.ma20, f2.mom20, f2.mom60, f2.mom10, f2.mom30, f2.mom120, f2.amt60, f2.voltr60, f2.illiq21, f2.pvcorr60, f2.vol20,
        f2.idx_close, f2.idx_ma30, f2.gate_ok,
        f2.mom20 / nullif(f2.vol20 * sqrt(20.0), 0)                       AS trendq,
        f2.close / nullif(max(f2.close) OVER w60, 0) - 1.0                AS dd60,
        f2.mom20 - f2.mom60 / 3.0                                         AS accel,
+       f2.mom10 - f2.mom30 / 3.0                                         AS accel_10_30,
+       f2.mom60 - f2.mom120 / 3.0                                        AS accel_60_120,
+       f2.mom20 - f2.mom120 / 3.0                                        AS accel_20_120,
        -(f2.close / nullif(lag(f2.close, 5) OVER wp, 0) - 1.0)           AS rev5
 FROM f2
 WINDOW wp  AS (PARTITION BY f2.ts_code ORDER BY f2.time),
