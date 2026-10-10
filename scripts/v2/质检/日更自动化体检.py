@@ -148,6 +148,26 @@ def main() -> int:
         fails.append("⑤ 任务提示引用了不存在的路径：\n     " + "\n     ".join(sorted(set(ref_missing))))
     info["prompt_ref_missing"] = sorted(set(ref_missing))
 
+    # ⑥ 步骤覆盖：配方（日更十步.md）步骤表里的每个步骤标记，必须出现在**任务提示**里
+    #    2026-10-10 加：起因是当天配方新增 **⑥c ETF 日线**（`ETF日更.py`），而两条 DSH 任务提示
+    #    仍写"①→⑩f（含 ⑥b…）" ⇒ **自动日更会整步跳过 ETF**，而本体检当时只核"提示里引用的路径
+    #    是否存在"（引用少一步它当然不会报）⇒ 判据缺口。现口径：解析配方步骤表的标记（①…⑩f），
+    #    逐个要求在至少一条任务提示里出现；缺失即 FAIL（新增步骤时先红，逼提示同步）。
+    step_pat = re.compile(r"^\|\s*([①-⑩][a-z]?)\s*\|", re.M)
+    steps = []
+    recipe = ROOT / r".agents\skills\data-cli\references\日更十步.md"
+    if recipe.exists():
+        for m in step_pat.finditer(recipe.read_text(encoding="utf-8")):
+            if m.group(1) not in steps:
+                steps.append(m.group(1))
+    prompt_all = "\n".join(t.get("prompt", "") for t in tasks)
+    uncovered = [s for s in steps if s not in prompt_all]
+    if uncovered:
+        fails.append("⑥ 任务提示未覆盖配方步骤：%s（配方已加步骤，提示词必须同步，否则自动日更会整步跳过）"
+                     % "、".join(uncovered))
+    info["recipe_steps"] = steps
+    info["steps_uncovered"] = uncovered
+
     if as_json:
         print(json.dumps({"ok": not fails, "schema": 1, "data": info, "failures": fails},
                          ensure_ascii=False, indent=1))
@@ -160,6 +180,8 @@ def main() -> int:
         for t in info["dsh_tasks"]:
             print("     - %s｜cron `%s`｜%s｜下次 %s" % (t["title"], t["expr"], t["tz"], t["next"]))
         print("  ⑤ 任务提示引用路径：%s" % ("全部存在" if not ref_missing else "缺 %d" % len(ref_missing)))
+        print("  ⑥ 配方步骤覆盖：配方 %d 步 %s；提示未覆盖 %s"
+              % (len(steps), "/".join(steps), "无" if not uncovered else "、".join(uncovered)))
         print("判读：%s%s" % ("PASS" if not fails else "FAIL",
                             "" if not fails else "（%d 项，见下）" % len(fails)))
         for f in fails:
