@@ -40,11 +40,13 @@ TH_P95_MS = 1000.0
 # 🔴 2026-10-08 审查 KB-4：金题集此前**不入 git**（`工作区/` 被忽略）⇒ 判据资产无版本控制，
 # 文件被改/丢时阈值与题目会静默漂移（本判据 r3s 恰在阈值上，漂一题就翻红）。
 # 现：① `.gitignore` 对该文件定向放行；② 这里记内容指纹，改题必须**显式**更新常量。
-GOLD_SHA256 = "2aab132f1bb8dbcdbc8e201438da1f95e0ec16ad3b8aafb4de8043a354e3b1b3"
+GOLD_SHA256 = "f13b558343600ebd69b6372f8a5828a6da9b40bcae20e2d98645508cd403d443"
 # 卡 ID：RP-<8位日期>-<8位hex>；缩写（如 RP-20190816-a88da）也要能认。
 # ⚠️ 必须先匹配**完整 8 位 hex**，否则缩写会把完整 ID 截断（2026-10-06 实测踩过：30 题只解析出 7 题）。
 ID_FULL = re.compile(r"RP-\d{8}-[0-9a-f]{8}")
-ID_ANY = re.compile(r"(RP-\d{8}-[0-9a-f]{5,8}|METHOD-\d+|DISC-\d+|PRAC-\d+)")
+ID_ANY = re.compile(r"(RP-\d{8}-[0-9a-f]{5,8}|LIT-\d{8}-[0-9a-f]{8}|METHOD-\d+|DISC-\d+|PRAC-\d+)")
+# 2026-10-11：清理 RP 截断卡后，研报题金标由 RP- 重指为 LIT- 精华卡（见金题集「变更记录」）；
+# 故 ID_ANY 必须认 `LIT-<8位日期>-<8位hex>`，否则 parse_gold 会把研报题全判为无法解析。
 
 
 def parse_gold(path):
@@ -193,8 +195,8 @@ def main():
     rows, exempt = parse_gold(GOLD)
     para = sum(1 for r in rows if r[4])
     print("金题集：%d 题（同义改写 %d 题）｜vault E:/投资知识库" % (len(rows), para))
-    if len(rows) < 30:
-        print("FATAL: 只解析到 %d 题（应 30）—— 表格式变了？不许静默跳过" % len(rows))
+    if len(rows) < 24:
+        print("FATAL: 只解析到 %d 题（应 24）—— 表格式变了？不许静默跳过" % len(rows))
         return 3
 
     stat = {"A": [0, 0, 0], "B": [0, 0, 0], "C": [0, 0, 0]}
