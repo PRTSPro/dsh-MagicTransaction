@@ -685,6 +685,25 @@ fn cmd_status(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     });
 
     if as_json {
+        // 🔴 RM-01（2026-10-11）：stale>0 时修复前先吐 ok envelope 再 return Err ⇒
+        // stdout 出现**两个** envelope（ok:true 紧跟 ok:false），机器消费方解析必炸。
+        // 修法：--json 且 stale 时**不吐** ok envelope，直接 Err —— 由 main 统一打
+        // **单个** fail envelope（契约：fail 无 data 字段，stale 明细进 error.message）。
+        if stale > 0 {
+            let bad: Vec<String> = sections
+                .iter()
+                .filter(|s| s["status"].as_str().unwrap_or("") != "ok")
+                .map(|s| {
+                    format!(
+                        "{}={} 滞后{:.0}h",
+                        s["name"].as_str().unwrap_or("?"),
+                        s["status"].as_str().unwrap_or("?"),
+                        s["lag_hours"].as_f64().unwrap_or(0.0)
+                    )
+                })
+                .collect();
+            return Err(format!("rejected: {stale} 个数据节非 ok（{}）", bad.join("、")).into());
+        }
         println!("{}", emit::ok("crypto status", &data));
     } else {
         out(&format!("加密数据层状态（UTC 口径，查询时刻 {now_utc}）"));
@@ -724,7 +743,7 @@ fn cmd_status(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         out("    本命令纯只读、不联网；数据更新请跑 scripts\\v2\\落地\\加密日更.py。");
     }
 
-    if stale > 0 {
+    if !as_json && stale > 0 {
         return Err(format!("rejected: {stale} 个数据节非 ok（stale/empty/missing）").into());
     }
     Ok(())
