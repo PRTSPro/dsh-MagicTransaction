@@ -377,6 +377,9 @@ fn emit_self_goldens_for_adata() {
         "adata_etf_sharpe60",
         "adata_etf_amtchg",
         "adata_etf_magap60",
+        "adata_etf_fuse_eq",
+        "adata_etf_fuse_ic",
+        "adata_etf_fuse_icir",
     ] {
         let ent = entries
             .iter()
