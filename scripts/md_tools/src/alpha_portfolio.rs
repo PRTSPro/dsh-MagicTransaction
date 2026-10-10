@@ -176,6 +176,32 @@ pub fn apply_cost_to_nav(nav_gross: &[f64], turnover: &[f64], cost_bps: f64) -> 
     out
 }
 
+/// AL-01（2026-10-11）：成本模型换手对齐 —— 把「进入日 → 单边换手」映射
+/// （**非重叠调仓期**口径，来源 `alpha_bench::turnover_one_way(&nonoverlap_members)`，
+/// 与 `side_stats` 同源）转成 `apply_cost_to_nav` 期望的逐期序列。
+///
+/// 对齐约定：`apply_cost_to_nav` 取 `turnover[i-1]` 扣第 i 期 ⇒ 本函数第 i 项 =
+/// **进入 common[i+1] 期**的换手；末项不会被读（填 0）。某期在换手映射里缺失
+/// （空成员窗被跳过）记 0 —— 与修复前 `unwrap_or(0.0)` 的兜底一致。
+///
+/// 🔴 修复前 `tv_aligned` 取**逐评估日**单日值取样（`turnover_one_way(&sp.members)`
+/// 再按 common 下标捞），与 side_stats 的非重叠期口径不同源 —— 持有期越长低估越狠
+/// （lane 实测 H=5 ≈2.6×、H=20 ≈26×，推翻「月度成本可控 0.13pct」结论）。
+pub fn align_turnover_for_cost(
+    tv_by_enter: &std::collections::BTreeMap<usize, f64>,
+    common: &[usize],
+    eval_dates: &[usize],
+) -> Vec<f64> {
+    common
+        .iter()
+        .enumerate()
+        .map(|(i, _)| match common.get(i + 1) {
+            Some(j) => tv_by_enter.get(&eval_dates[*j]).copied().unwrap_or(0.0),
+            None => 0.0,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,5 +262,33 @@ mod tests {
         let net = apply_cost_to_nav(&nav, &[0.5, 0.5], 10.0);
         assert!(net[2] < nav[2] && net[1] < nav[1]);
         assert!((net[0] - nav[0]).abs() < 1e-12, "首期无换手 ⇒ 不扣");
+    }
+
+    #[test]
+    fn cost_turnover_aligns_to_entering_period() {
+        // AL-01 回归：换手按非重叠调仓期（键 = 进入日），且与 apply_cost_to_nav 的
+        // 「turnover[i-1] 扣第 i 期」约定对齐 —— 修复前取逐评估日单日值。
+        // 场景：eval_dates = [10,11,12,13]，非重叠网格取第 0、3 位（H=3 调仓一次，
+        // 换手 1.0 发生在进入日期 13）。
+        let eval_dates = [10usize, 11, 12, 13];
+        let common = [0usize, 3];
+        let mut tv_by_enter = std::collections::BTreeMap::new();
+        tv_by_enter.insert(13usize, 1.0f64);
+        let tv = align_turnover_for_cost(&tv_by_enter, &common, &eval_dates);
+        assert_eq!(tv.len(), common.len());
+        assert!(
+            (tv[0] - 1.0).abs() < 1e-12,
+            "tv[0] 必须是「进入 common[1]=日期13」的换手 ⇒ 1.0，实得 {}",
+            tv[0]
+        );
+        assert!((tv[1] - 0.0).abs() < 1e-12, "末项不会被 apply_cost_to_nav 读取");
+        // 端到端：gross nav 两期，进入第 1 期换手 1.0、cost 100bp（=1%）⇒ 第 1 期净值
+        // 恰好乘 0.99，不多不少（对齐错位会放大/缩小扣减）。
+        let nav = vec![1.0f64, 1.2];
+        let net = apply_cost_to_nav(&nav, &tv, 100.0);
+        assert!((net[1] - 1.2 * (1.0 - 0.01)).abs() < 1e-12);
+        // 缺失期（空成员窗被 turnover_one_way 跳过）记 0，不 panic。
+        let tv2 = align_turnover_for_cost(&tv_by_enter, &[0usize, 1, 3], &eval_dates);
+        assert_eq!(tv2, vec![0.0, 1.0, 0.0]);
     }
 }

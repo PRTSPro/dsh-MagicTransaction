@@ -2407,15 +2407,20 @@ fn bench_run(
             .collect();
         let pick = |v: &[f64]| -> Vec<f64> { common.iter().map(|i| v[*i]).collect() };
         // ── A2 成本模型（2026-10-10）：逐期单边换手 x 单边 bp 扣在净值上；cost_bps=0 ⇒ 与主列逐位相同 ──
+        // 🔴 2026-10-11 AL-01（critical）：第一版换手取**逐评估日**单日值取样
+        // （turnover_one_way(&sp.members) 再按 common 下标捞），与 side_stats 的
+        // 非重叠期口径不同源 —— 持有期越长低估越狠（lane 实测 H=5 ≈2.6×、
+        // H=20 ≈26×，推翻「月度成本可控 0.13pct」结论）。修复 = 与 side_stats
+        // 完全同源：换手按非重叠调仓期窗口计算，对齐规则见
+        // alpha_portfolio::align_turnover_for_cost。
         let tv_aligned = |sp: &alpha_bench::SidePortfolio| -> Vec<f64> {
-            let all: Vec<f64> = alpha_bench::turnover_one_way(&sp.members)
-                .iter()
-                .map(|(_, x)| *x)
-                .collect();
-            common
-                .iter()
-                .map(|i| all.get(*i).copied().unwrap_or(0.0))
-                .collect()
+            let mem_nl = nonoverlap_members(&sp.members);
+            let tv_map: std::collections::BTreeMap<usize, f64> =
+                alpha_bench::turnover_one_way(&mem_nl)
+                    .iter()
+                    .map(|(d, x)| (*d, *x))
+                    .collect();
+            crate::alpha_portfolio::align_turnover_for_cost(&tv_map, &common, &eval_dates)
         };
         let net_perf = |series: &[f64], tv: &[f64]| -> alpha_bench::PerfStat {
             let g = pick(series);
