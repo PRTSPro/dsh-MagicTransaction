@@ -12,6 +12,11 @@
 //! 2. 权重一律归一化到 Σw=1（全零/全 NaN ⇒ 回落等权，不静默给 0）；
 //! 3. 成本只在净值层扣（`nav_net = nav_gross × Π(1 − c·turnover_t)`），不改组合收益本身 —— 便于成本前后对照。
 
+#![allow(dead_code)]
+
+// 模块级 allow：本模块先落地、CLI/bench 接线在后（阶段1 下一步）。接线完成后整块删除。
+// 见 .agents/docs/因子系统.md §9 缺口 #1 与 工作区/ETF轮动迁移_20261010/阶段01_组合构建层_20261010.md
+
 use crate::alpha_ops::Grid;
 
 /// 权重方案。
@@ -108,7 +113,7 @@ pub fn weights(mode: WeightMode, scores: &[f64], vols: &[f64]) -> Vec<f64> {
         }
     };
     let s: f64 = raw.iter().sum();
-    if !(s > 0.0) {
+    if !s.is_finite() || s <= 0.0 {
         return equal;
     }
     raw.iter().map(|x| x / s).collect()
