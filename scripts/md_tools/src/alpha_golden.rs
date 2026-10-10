@@ -362,7 +362,7 @@ fn emit_self_goldens_for_adata() {
     let text = std::fs::read_to_string(dir.join("manifest.json")).expect("manifest");
     let v: serde_json::Value = serde_json::from_str(&text).expect("manifest json");
     let entries = v["entries"].as_array().expect("entries").clone();
-    for id in ["adata_etf_accel", "adata_etf_trendq"] {
+    for id in ["adata_etf_accel", "adata_etf_trendq", "adata_etf_mom20", "adata_etf_mf2", "adata_etf_mom60", "adata_etf_mom120", "adata_etf_mom250", "adata_etf_umd12_1", "adata_etf_rev5", "adata_etf_rev10", "adata_etf_lowvol20", "adata_etf_sharpe60", "adata_etf_amtchg", "adata_etf_magap60"] {
         let ent = entries
             .iter()
             .find(|e| e["alpha_id"] == id)
