@@ -16,6 +16,10 @@
   kb search recall@3 >= 0.90  （bigram + BM25：金标卡在前三条里）
   延迟 p95 < 1s
 
+取代链（2026-10-10）：金标卡若 `superseded_by` 非空（存量重做把它升级了），其后继卡**也计命中** ——
+检索侧本就把已被取代的卡排除出检索面，判据必须认得这条链，否则「答案被升级」会被误判成「检索失败」。
+（只读 vault frontmatter 的 id / superseded_by 两行；金题集文件与 GOLD_SHA256 均不变。）
+
 退出码：0 达标 / 1 未达标 / 2 参数错 / 3 内部错。
 """
 import json
@@ -28,6 +32,8 @@ import time
 ROOT = r"E:\A-data"
 EXE = os.path.join(ROOT, "scripts", "md_tools", "target", "release", "md_tools.exe")
 GOLD = os.path.join(ROOT, "工作区", "投资知识库_20261006", "检索金题集_20261006.md")
+# vault 只用来读取代链（superseded_by）；检索仍只经 EXE，判据不读正文。
+VAULT = os.environ.get("ADATA_KB_VAULT", r"E:\投资知识库")
 TH_FIND_R1 = 0.80
 TH_SEARCH_R3 = 0.90
 TH_P95_MS = 1000.0
@@ -112,9 +118,60 @@ def search_ids(term, limit=3):
                 ids.append(h["id"])
     return ids, ms
 
-def hit(gold, hits, allow):
+def load_supersede_map(vault):
+    """扫 vault frontmatter，得 {id: superseded_by}。
+
+    为什么要读 vault（2026-10-10）：金题集把「正确答案」钉在某张卡的 id 上，而存量重做会用
+    supersede 把旧卡换成新卡（**旧卡退出检索面**）—— 判据必须认得这条链，否则「正确答案被升级」
+    会被误判成「检索失败」。只读 frontmatter 的 id / superseded_by 两行，确定性、不外联、不改正文。
+    """
+    smap = {}
+    for dirpath, _dirs, files in os.walk(vault):
+        for fn in files:
+            if not fn.endswith(".md"):
+                continue
+            try:
+                txt = open(os.path.join(dirpath, fn), encoding="utf-8", errors="replace").read()
+            except Exception:
+                continue
+            if not txt.startswith("---"):
+                continue
+            parts = txt.split("---", 2)
+            if len(parts) < 3:
+                continue
+            cid = succ = ""
+            for ln in parts[1].splitlines():
+                t = ln.strip()
+                if t.startswith("id:"):
+                    cid = t[3:].strip().strip("'\"")
+                elif t.startswith("superseded_by:"):
+                    succ = t[len("superseded_by:"):].strip().strip("'\"")
+            if cid and succ:
+                smap[cid] = succ
+    return smap
+
+
+def resolve_gold(gold, smap):
+    """金标 id（金题集里可能是缩写）→ 可直接判命中的 id 集合（含其取代链后继，可多跳）。"""
+    ids = {gold}
+    for k in smap:                      # 缩写金标 → 补全为完整 id
+        if k.startswith(gold):
+            ids.add(k)
+    changed = True
+    while changed:                      # 跟随取代链
+        changed = False
+        for i in list(ids):
+            nxt = smap.get(i)
+            if nxt and nxt not in ids:
+                ids.add(nxt)
+                changed = True
+    return ids
+
+
+def hit(accepted, hits):
+    """accepted = 可判命中的 id 集合（金标 + 其取代链后继 + 近义豁免）。"""
     for i, h in enumerate(hits):
-        for a in [gold] + allow:
+        for a in accepted:
             if a and a in h:
                 return True, i
     return False, -1
@@ -147,8 +204,13 @@ def main():
     # 于是 `r3s = 0.900` 恰好压在阈值上这件事看不出"离失守有多近"（3 题未命中里若有 1 题
     # 只是排在第 4 名，下次任何排序抖动就会翻红）。现补上：各口径**差一点就中**的题数与题号。
     near = {"A": [], "B": [], "C": []}
+    # 取代链：金标卡被 supersede 后，其后继也计命中（存量重做不再误伤判据）
+    smap = load_supersede_map(VAULT)
+    succ_used = {}
     for num, q, gold, terms, _ in rows:
         allow = exempt.get(num, [])
+        accepted = resolve_gold(gold, smap) | set(allow)
+        base = {gold} | set(allow)
         res = {}
         for arm, term in (("A", q), ("B", terms)):
             fh, ms1 = find_files(term, 5)      # 取 5 条 ⇒ 能看到 rank 4~5 的"差一点"
@@ -156,12 +218,15 @@ def main():
             lat += [ms1, ms2]
             # ⚠️ 口径必须**显式切片**：取 5 条只是为了看 near-miss，
             # r1f/r3f/r3s 仍严格按 top-1 / top-3 / top-3 判（否则改 limit 会静默把 @3 变成 @5）
-            res[arm] = [hit(gold, fh[:1], allow)[0], hit(gold, fh[:3], allow)[0],
-                        hit(gold, sh[:3], allow)[0], fh, sh]
+            res[arm] = [hit(accepted, fh[:1])[0], hit(accepted, fh[:3])[0],
+                        hit(accepted, sh[:3])[0], fh, sh]
+            # 命中是**靠后继**（而非金标本身）时记录，供显式上报
+            if res[arm][2] and not hit(base, sh[:3])[0]:
+                succ_used[num] = (gold, sorted(accepted - base))
             # near-miss 定义：@1 未中但 @3 中（find）／@3 未中但 @5 中（search）
             if (not res[arm][0]) and res[arm][1]:
                 near[arm].append(("find@1", num, terms))
-            if (not res[arm][2]) and hit(gold, sh[:5], allow)[0]:
+            if (not res[arm][2]) and hit(accepted, sh[:5])[0]:
                 near[arm].append(("search@3", num, terms))
         for arm in ("A", "B"):
             for k in range(3):
@@ -208,6 +273,13 @@ def main():
              sum(1 for k, _, _ in nb if k == "search@3"), len(nb)))
     for kind, num, terms in nb[:6]:
         print("    %-9s #%d「%s」" % (kind, num, terms))
+    # 取代链命中显式上报（金标卡被升级 ⇒ 后继计命中；**不许静默**）
+    if succ_used:
+        print("")
+        print("== 经取代链命中（金标卡已 superseded，其后继计命中）==")
+        for num in sorted(succ_used):
+            g, succ = succ_used[num]
+            print("  #%d 金标 %s → 后继 %s" % (num, g, "，".join(succ)))
     if r3s < TH_SEARCH_R3 + 1.0 / n and r3s >= TH_SEARCH_R3:
         print("  ⚠️ 判据**贴线**：再错 1 题即翻红（当前 %d/%d，阈值 %.2f）—— 不许当「稳过」读"
               % (b[2], n, TH_SEARCH_R3))
