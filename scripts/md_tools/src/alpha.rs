@@ -3794,6 +3794,8 @@ pub fn cmd_alpha(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 ///
 /// 用途：判断**因子冗余** —— |rho| >= threshold 的对登记为冗余候选（合成/换因子前先看它）。
 /// 口径：按**日期键对齐**（只算两侧都有的日期）；n<3 或方差为 0 ⇒ NaN（不许给看起来中性的 0）。
+// 矩阵写入用下标语义最清楚（二维矩阵 + 对齐的 items），整函数豁免 needless_range_loop
+#[allow(clippy::needless_range_loop)]
 fn cmd_corr(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut run: Option<String> = None;
     let mut alphas: Option<Vec<String>> = None;
@@ -3863,10 +3865,8 @@ fn cmd_corr(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             .and_then(|x| x.to_str())
             .unwrap_or("")
             .to_string();
-        if let Some(f) = &alphas {
-            if !f.contains(&id) {
-                continue;
-            }
+        if alphas.as_ref().map(|f| !f.contains(&id)).unwrap_or(false) {
+            continue;
         }
         let text = std::fs::read_to_string(&p)?;
         let mut ser: Vec<(String, f64)> = Vec::new();

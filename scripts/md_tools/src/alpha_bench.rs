@@ -1020,11 +1020,10 @@ pub fn pearson_by_date(a: &[(String, f64)], b: &[(String, f64)]) -> (f64, usize)
     let mut xs: Vec<f64> = Vec::new();
     let mut ys: Vec<f64> = Vec::new();
     for (d, v) in a {
-        if let Some(w) = mb.get(d.as_str()) {
-            if v.is_finite() && w.is_finite() {
-                xs.push(*v);
-                ys.push(*w);
-            }
+        let w = mb.get(d.as_str()).copied().unwrap_or(f64::NAN);
+        if v.is_finite() && w.is_finite() {
+            xs.push(*v);
+            ys.push(w);
         }
     }
     let n = xs.len();
