@@ -140,7 +140,11 @@ CONFIG = {
         "top_n": 2,
         "use_ma_filter": True,
         "ma_period": 20,
-        "stop_type": "ma5",
+        "stop_type": "ma5",            # ma5 | ma10 | ma20 | none（均线止损）
+        "hard_stop_pct": 0.0,         # 硬止损（相对入场价，0=关）：close/entry-1 <= -x
+        "take_profit_pct": 0.0,       # 止盈（0=关）：close/entry-1 >= x
+        "trail_pct": 0.0,             # 移动止盈（0=关）：close <= 持仓期最高收盘 x (1-x)
+        "gate_mode": "ma30",          # ma30 | ma20 | ma60（市场闸门均线）
         "min_amount": 1.0e7,
         "min_candidates": 5,          # 当日候选不足则空仓（防止 rank 分在 2~3 只上失真）
         "enable_market_gate": True,
@@ -156,7 +160,7 @@ CONFIG = {
 REQUIRES = {
     "fields": ["close", "ma5", "ma20", "mom20", "mom60", "amt60", "voltr60",
                "illiq21", "pvcorr60", "trendq", "dd60", "accel", "rev5", "vol20",
-               "accel_10_30", "accel_60_120", "accel_20_120",
+               "accel_10_30", "accel_60_120", "accel_20_120", "ma10", "gate_ok_20", "gate_ok_60",
                "amount", "gate_ok"],
     "warmup_bars": 130,
 }
@@ -174,7 +178,15 @@ def signals(ctx):
     amt = float(p["min_amount"])
     member_filter = "b.in_universe" if p.get("require_member", True) else "TRUE"
     ma_filter = "AND s.close > s.ma20" if p.get("use_ma_filter", True) else ""
-    gate_cond = "AND coalesce(g.gate_ok, FALSE)" if p.get("enable_market_gate", True) else ""
+    _gate_col = {"ma20": "gate_ok_20", "ma30": "gate_ok", "ma60": "gate_ok_60"}.get(str(p.get("gate_mode", "ma30")), "gate_ok")
+    # 🔴 2026-10-10 关键修正：**manage 存在时，信号下跌沿不自动卖**（managed.py L593 契约）
+    # ⇒ 出场必须由 manage 发；而本策略要的是"周频轮动卖出"，故改为**单遍路径**：
+    #    把均线止损折进状态信号（跌破 MA ⇒ signal=0 ⇒ 引擎自动卖出），并**不再定义 manage**。
+    # ⚠️ 2026-10-10 实测教训（勿再走这条弯路）：把止损折进状态信号改走**单遍路径**会让
+    #    "同日开盘买入 + 收盘止损卖出" 撞上引擎 **T+1 拒单**（实测 16 笔成交 / 264 拒单，
+    #    其中"T+1 可卖不足"与"仓位已满"130）⇒ 组合被锁死。要用单遍必须先实现"最短持有期"。
+    #    故本策略维持**两遍 manage 路径**（出场由 manage 接管）。
+    gate_cond = f"AND coalesce(g.{_gate_col}, FALSE)" if p.get("enable_market_gate", True) else ""
     # 🔴 只要求"有权重"的因子非空：权重 0 = 该因子关闭，不该把候选排除掉
     # （初版写死要求全部 6 列 ⇒ 纯动量对照被额外条件污染，实测 +3.19% vs etf_rotation +11.86%）
     _pairs = [("w_mom20", "mom20"), ("w_mom60", "mom60"), ("w_amt60", "amt60"),
@@ -204,15 +216,15 @@ def signals(ctx):
     q = f"""
     WITH src AS (
       SELECT b.ts_code, b.time, b.close, b.amount, b.in_universe,
-             i.ma20, i.mom20, i.mom60, i.amt60, i.voltr60, i.illiq21, i.pvcorr60, i.gate_ok,
-             i.trendq, i.dd60, i.accel, i.rev5, i.vol20,
+             i.ma5, i.ma10, i.ma20, i.mom20, i.mom60, i.amt60, i.voltr60, i.illiq21, i.pvcorr60, i.gate_ok,
+             i.trendq, i.dd60, i.accel, i.rev5, i.vol20, i.ma10, i.gate_ok_20, i.gate_ok_60,
              i.accel_10_30, i.accel_60_120, i.accel_20_120
       FROM bars b
       LEFT JOIN ind i ON i.ts_code = b.ts_code AND i.time = b.time
       WHERE {member_filter}
     ),
     days AS (SELECT DISTINCT time FROM src),
-    gates AS (SELECT DISTINCT time, gate_ok FROM src),
+    gates AS (SELECT DISTINCT time, gate_ok, gate_ok_20, gate_ok_60 FROM src),
     reb AS (SELECT date_trunc('week', time) AS wk, max(time) AS rd FROM days GROUP BY 1),
     reb2 AS (SELECT rd, lead(rd) OVER (ORDER BY rd) AS next_rd FROM reb),
     cand AS (
@@ -271,11 +283,29 @@ def signals(ctx):
 
 
 def manage(ctx):
-    r"""MA5 日止损（与 etf_rotation 同实现）：逐锚点前瞻，首次收盘 < MA5 即卖；
-    被拒单则 3 根内重试。轮动卖出由状态信号 1->0 承担。
+    r"""⚠️ 已停用（2026-10-10）：两遍 manage 路径下**信号下跌沿不自动卖**（managed.py L593），
+    而本策略需要周频轮动卖出 ⇒ 改用**单遍路径**（止损折进 signals）。此函数保留仅作参考。
+
+    统一出场引擎（2026-10-10 扩展）：逐锚点前瞻，按**优先级**取当日第一个触发的条件卖出；
+    被拒单（跌停/停牌）则随后 stop_retry_bars 根内逐日重试。轮动卖出仍由状态信号 1->0 承担。
+
+    优先级（同日多条件命中时取先者）：
+      1) hard_stop_pct    硬止损：close/entry - 1 <= -x
+      2) trail_pct        移动止盈：close <= 持仓期最高收盘 x (1 - x)
+      3) take_profit_pct  止盈：close/entry - 1 >= x
+      4) stop_type        均线止损：close < ma5 / ma10 / ma20
+    全部关闭（0/none）时本函数直接返回 = 纯轮动（无个股出场）。
+    入场价用锚点 price（与 code_bars 的价列同口径，见 managed.py 口径说明）。
     """
     p = CONFIG["params"]
     retry = int(p.get("stop_retry_bars", 3))
+    ma_col = {"ma5": "ma5", "ma10": "ma10", "ma20": "ma20"}.get(str(p.get("stop_type", "ma5")).lower())
+    hard = float(p.get("hard_stop_pct", 0) or 0)
+    tp = float(p.get("take_profit_pct", 0) or 0)
+    trail = float(p.get("trail_pct", 0) or 0)
+    if ma_col is None and hard <= 0 and tp <= 0 and trail <= 0:
+        return
+    # 🔴 manage 逐事件调用：规划只做一次（锚点日期/价格跨轮次恒等，契约 §3）
     if ctx.st.get("__etf_mf_planned__"):
         return
     ctx.st["__etf_mf_planned__"] = True
@@ -288,16 +318,29 @@ def manage(ctx):
         if len(i0) == 0:
             continue
         b = b.loc[i0[0]:].reset_index(drop=True)
-        hit = None
+        entry = float(a.price)
+        peak = None
+        hit, why = None, ""
         for i, r in enumerate(b.itertuples()):
-            ma5 = ctx.field(a.ts_code, "ma5", at=str(r.t))
-            if ma5 is None:
-                continue
-            if float(r.close) < float(ma5):
-                hit = i
+            c = float(r.close)
+            peak = c if (peak is None or c > peak) else peak
+            if hard > 0 and entry > 0 and c / entry - 1.0 <= -hard:
+                hit, why = i, "硬止损-%.0f%%" % (hard * 100)
                 break
+            if trail > 0 and peak > 0 and c <= peak * (1.0 - trail):
+                hit, why = i, "移动止盈-%.0f%%" % (trail * 100)
+                break
+            if tp > 0 and entry > 0 and c / entry - 1.0 >= tp:
+                hit, why = i, "止盈+%.0f%%" % (tp * 100)
+                break
+            if ma_col:
+                # ⚠️ manage 跑在受限命名空间：不许用 getattr/max 等（实测 NameError: getattr）
+                ma = r.ma5 if ma_col == "ma5" else (r.ma10 if ma_col == "ma10" else r.ma20)
+                if ma is not None and c < float(ma):
+                    hit, why = i, ma_col.upper() + "止损"
+                    break
         if hit is None:
             continue
         for j in range(hit, min(hit + retry + 1, len(b))):
             ctx.sell(a.ts_code, at=str(b.loc[j, "t"]),
-                     reason="MA5止损" + ("（重试）" if j > hit else ""))
+                     reason=why + ("（重试）" if j > hit else ""))
