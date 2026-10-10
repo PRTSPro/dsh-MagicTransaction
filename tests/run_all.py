@@ -52,6 +52,10 @@ SUITES = [
     # 源判定 / 双视图列契约 / raw x adj_factor 自洽 / ind 快照列齐（含沪深300 MA30 闸门列）。
     ("etf_source", "test_etf_source.py",
      "ETF 数据源（bars=etf：列契约/口径自洽/ind 快照/gate_ok）"),
+    # 2026-10-10（B1）：策略层 fin_sql 与因子系统 zoo DSL 的**口径对拍** ——
+    # 同一因子两套实现必须排序等价；数值差异（zscore）显式验等式，防止跨系统串口径。
+    ("etf_factor_parity", "test_etf_factor_parity.py",
+     "B1 口径对拍：策略层 fin_sql ↔ zoo DSL（排序等价 + zscore 等式）"),
 ]
 
 

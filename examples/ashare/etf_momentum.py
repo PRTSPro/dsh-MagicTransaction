@@ -39,7 +39,10 @@ CONFIG = {
         "w_accel": 0.0,
         # ── 骨架 ──
         "reb_freq": "month",          # month | week（长周期因子用 month）
-        "top_n": 5,                   # 分散持仓（长周期动量需要宽度）
+        "top_n": 5,
+        # A1 组合层（2026-10-10 从因子系统搬来）：尾部剔除比例 —— 剔除分数最高的 ceil(n*p) 名
+        # 依据：宽池 bench 实测 tail_cut 0.2 使年化 5.66%->6.98%、MDD 36.3%->31.7%（动量崩溃在极端头部）
+        "tail_cut": 0.0,                   # 分散持仓（长周期动量需要宽度）
         "pct_per_position": 0.2,
         "max_positions": 5,
         "tsmom_gate": True,           # 自身 12 个月动量 > 0 才买（时序动量闸门）
@@ -85,6 +88,9 @@ def signals(ctx):
     gate_cond = ("AND coalesce(g." + _g + ", FALSE)") if p.get("enable_market_gate", False) else ""
     _freq = "week" if str(p.get("reb_freq", "month")).lower() == "week" else "month"
     mh = int(p.get("min_hold_days", 5))
+    tc = float(p.get("tail_cut", 0.0) or 0.0)
+    if not (0.0 <= tc <= 0.5):
+        raise ValueError("bad_args: tail_cut 必须在 [0, 0.5]")
     _stop_col = {"ma20": "ma20", "ma5": "ma5"}.get(str(p.get("stop_type", "none")).lower())
     stop_expr = ("(s.run_day <= " + str(mh) + " OR s." + _stop_col + " IS NULL OR s.close >= s." + _stop_col + ")") if _stop_col else "TRUE"
 
@@ -132,7 +138,7 @@ def signals(ctx):
       SELECT rd, ts_code, score FROM (
         SELECT rd, ts_code, score, row_number() OVER (PARTITION BY rd ORDER BY score DESC, ts_code) AS rk, n
         FROM sc WHERE n >= {min_cand}
-      ) WHERE rk <= {top_n}
+      ) WHERE rk > CAST(ceil(n * {tc}) AS BIGINT) AND rk <= CAST(ceil(n * {tc}) AS BIGINT) + {top_n}
     ),
     eff AS (
       SELECT t.ts_code, t.rd,

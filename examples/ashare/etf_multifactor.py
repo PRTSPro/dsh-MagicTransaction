@@ -158,7 +158,13 @@ CONFIG = {
         "w_rev5": 0.0,                # 短期反转（已取负号：5 日涨得少更好）
         "w_vol20": 0.0,               # 20 日已实现波动（方向待实测）
         # ── 组合与风控（与 etf_rotation 同语义）──
+        # B2 骨架参数化（2026-10-10）：调仓频率 —— week | month（月度 = 每月最后一个交易日重选）
+        # 依据：因子衰减实测（§12）显示不同因子有不同最优 horizon ⇒ 频率必须是参数而非硬编码
+        "reb_freq": "week",
         "top_n": 2,
+        # A1 组合层（2026-10-10）：尾部剔除比例 —— 剔除分数最高的 ceil(n*p) 名后再取 top_n
+        # 依据：宽池/行业池长周期因子实测 tc=0.2 使 −62.32%→−5.40% / −34.26%→−4.75%（动量崩溃在极端头部）
+        "tail_cut": 0.0,
         "use_ma_filter": True,
         "ma_period": 20,
         "min_hold_days": 2,          # 最短持有期（交易日）：期间忽略均线止损，防同日买加卖撞 T+1
@@ -198,6 +204,12 @@ def signals(ctx):
     p = CONFIG["params"]
     top_n = int(p["top_n"])
     min_cand = int(p.get("min_candidates", 1))
+    reb_freq = str(p.get("reb_freq", "week")).lower()
+    if reb_freq not in ("week", "month"):
+        raise ValueError("bad_args: reb_freq 必须是 week|month")
+    tc = float(p.get("tail_cut", 0.0) or 0.0)
+    if not (0.0 <= tc <= 0.5):
+        raise ValueError("bad_args: tail_cut 必须在 [0, 0.5]")
     amt = float(p["min_amount"])
     member_filter = "b.in_universe" if p.get("require_member", True) else "TRUE"
     ma_filter = "AND s.close > s.ma20" if p.get("use_ma_filter", True) else ""
@@ -237,6 +249,13 @@ def signals(ctx):
         f"{float(p['w_accel_20_120']):.4f} * z_accel_20_120",
         f"{float(p['w_rev5']):.4f} * z_rev5",
         f"{float(p['w_vol20']):.4f} * z_vol20",
+        # 🔴 2026-10-10 修正（链路打通实测）：以下三项**此前从未进打分** ——
+        # score 串到 z_vol20 就结束了，而 `_pairs` 里声明了它们的权重 ⇒ `w_umd12_1/w_mom250/w_amtchg`
+        # 是**惰性参数**（实测 w_umd12_1=100 与默认**逐位相同**、w_amtchg=100 同）。
+        # 这三项恰是因子系统决策表里"长周期族（h60 峰值）+ 正交分散腿"⇒ 之前的实验全是空跑。
+        f"{float(p['w_umd12_1']):.4f} * z_umd12_1",
+        f"{float(p['w_mom250']):.4f} * z_mom250",
+        f"{float(p['w_amtchg']):.4f} * z_amtchg",
     ])
 
     q = f"""
@@ -251,7 +270,7 @@ def signals(ctx):
     ),
     days AS (SELECT DISTINCT time FROM src),
     gates AS (SELECT DISTINCT time, gate_ok, gate_ok_20, gate_ok_60 FROM src),
-    reb AS (SELECT date_trunc('week', time) AS wk, max(time) AS rd FROM days GROUP BY 1),
+    reb AS (SELECT date_trunc('{reb_freq}', time) AS wk, max(time) AS rd FROM days GROUP BY 1),
     reb2 AS (SELECT rd, lead(rd) OVER (ORDER BY rd) AS next_rd FROM reb),
     cand AS (
       SELECT r.rd, s.ts_code, s.mom20, s.mom60, s.amt60, s.voltr60, s.illiq21, s.pvcorr60,
@@ -292,7 +311,11 @@ def signals(ctx):
              row_number() OVER (PARTITION BY rd ORDER BY score DESC, ts_code) AS rk
       FROM scored WHERE n >= {min_cand}
     ),
-    tgt AS (SELECT rd, ts_code FROM sel WHERE rk <= {top_n}),
+    tgt AS (
+      SELECT rd, ts_code FROM sel
+      WHERE rk > CAST(ceil(n * {tc}) AS BIGINT)
+        AND rk <= CAST(ceil(n * {tc}) AS BIGINT) + {top_n}
+    ),
     eff AS (
       SELECT d.time, t.ts_code,
              bool_and(coalesce(g.gate_ok, FALSE))
