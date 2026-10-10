@@ -47,6 +47,8 @@ kb search/stats 里"等于不存在"，而人以为文件在库里（本项目�
                            目录为空 ⇒ SKIP（F3 未完成，不是通过）
     K12 过期标记可见      命中过期卡时输出必须含保质期标记 ⇒ 缺标记即 **FAIL**
                            （M3 的机械判据：该保证此前**没有自动判据**盯着，长期「以为实现了」）
+    K13 卡片禁止裸网络链接  任何卡片正文含 `http(s)://` 即 **FAIL**（`95-网页存档\` 索引豁免）；
+                           外部内容须抓到 `95-网页存档\` 并改链本地，抓取不可达则只写「来源名 + 不可达」
 
 用法：
     python 知识库质检.py                  # 人读（结论 + 逐条判据）
@@ -779,6 +781,43 @@ def k12_expiry_marker_visible(root: Path, indexed: list, rep: Report) -> None:
     rep.add("K12", "过期标记可见（命中过期卡必须标出来）", "PASS",
             f"查「{q}」命中过期卡 {pick['id']}，输出含保质期标记（⏳ ⚠ 已过保质期 N 天）")
 
+# ---------------------------------------------------------------- K13 卡片禁止裸网络链接
+def k13_no_naked_links(root: Path, indexed: list, excluded: list, rep: Report) -> None:
+    """2026-10-10 新规（investment-desk 铁律 11）：知识库卡片正文**禁止裸 `http(s)://` 链接**。
+
+    动机：裸网络链接随时可能失效（用户实测「很多打不开」），且会让卡片脱离本地 vault 才能读懂。
+    正解：要引用外部网页/文档，先把内容 `curl` 抓到 `95-网页存档/` 并存为本地副本
+    （PDF/HTML/JSON 均可），卡片内只链接 `95-网页存档/<file>`；原始 URL 仅留在
+    `95-网页存档/README.md` 索引供溯源。**抓取不可达**（付费墙/403/连接失败）的来源不存档，
+    正文只写「来源名 + 不可达」文字、不放任何链接。
+
+    `95-网页存档/` 目录（存档索引本身）豁免本条 —— 它**有意**保留原始 URL 供溯源，
+    不是知识卡。其余所有卡片（纳入检索 + 显式排除）命中 `http(s)://` 即 FAIL。
+    """
+    arch = "95-网页存档/"
+    pat = re.compile(r"https?://")
+    bad = []
+    for c in indexed + excluded:
+        rel = str(c.get("rel", "")).replace("\\", "/")
+        if rel.startswith(arch):
+            continue  # 存档索引本身允许保留原始 URL 供溯源
+        try:
+            raw = (root / c["rel"]).read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            continue
+        for i, ln in enumerate(raw.split("\n"), 1):
+            if pat.search(ln):
+                bad.append(f"{c['id']}（{rel}:{i}）：{ln.strip()[:60]}")
+                break
+    if bad:
+        rep.add("K13", "卡片禁止裸网络链接（http(s)://）", "FAIL",
+                f"{len(bad)} 张卡片含裸网络链接（应抓到 95-网页存档/ 并改链本地）："
+                + _brief(bad))
+        return
+    rep.add("K13", "卡片禁止裸网络链接（http(s)://）", "PASS",
+            f"{len(indexed) + len(excluded)} 张卡片（{arch} 索引豁免）均无裸 http(s):// 链接")
+
+
 # ---------------------------------------------------------------- main
 def resolve_vault(argv: list) -> Path:
     if "--vault" in argv:
@@ -806,6 +845,7 @@ def main(argv: list) -> int:
         k10_lazy_knowledge(root, indexed, rep)
         k11_symbol_card_no_copied_data(root, indexed, rep)
         k12_expiry_marker_visible(root, indexed, rep)
+        k13_no_naked_links(root, indexed, excluded, rep)
     return emit(as_json, rep, t0, root)
 
 
