@@ -324,10 +324,10 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     # bars_intraday="lake[:5min|:15min|:30min]" → 推迟到决策产生后物化（白名单依赖决策日），
     #   数据源 = biz.minute_*_adj（双视图）；"kline…" → bad_args（退役提示）；
     #   其它字符串仍按**显式 parquet 快照路径**透传（既有行为，供测试/手工快照用）。
-    from .sources import (crypto_freq, is_crypto_spec, is_intraday_lake_spec,
-                        is_kline_spec, is_lake_spec, lake_ind_sql,
-                        materialize_bars_crypto, materialize_bars_lake,
-                        materialize_intraday)
+    from .sources import (crypto_freq, is_crypto_spec, is_etf_spec,
+                        is_intraday_lake_spec, is_kline_spec, is_lake_spec, lake_ind_sql,
+                        materialize_bars_crypto, materialize_bars_etf,
+                        materialize_bars_lake, materialize_intraday)
     bars_in = pl["bars"]
     bars_src_meta = None
     ind_sql = None
@@ -424,6 +424,19 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
             crypto_extra += ["--no-funding"]
         if pl.get("no_liquidation") or strat.config.get("no_liquidation"):
             crypto_extra += ["--no-liquidation"]
+    elif is_etf_spec(bars_in):
+        # ETF 事实层（parquet_v2/etf，2026-10-10 新增）：双视图列契约与 lake2 逐列相同，
+        # 数据源换成本仓 ETF 域（CHESHI 库迁移 + 腾讯日更）。ind 快照走同一条
+        # materialize_ind_lake（fin_sql 里用 bars + 需要时 join idx.idx_day）。
+        bars, bars_src_meta = materialize_bars_etf(
+            strat, out_dir, period=(start, end), universe_mode=universe_mode)
+        if not pl.get("ind") and strat.manage is not None and market == "ashare":
+            from .sources import materialize_ind_lake
+            _ind_auto = materialize_ind_lake(strat, bars, out_dir)
+            pl["ind"] = _ind_auto
+            keep["ind"] = _ind_auto
+        elif not pl.get("ind"):
+            ind_sql = lake_ind_sql(strat)
     elif is_lake_spec(bars_in):
         # 双视图（2026-09-29 定稿）：后复权做信号 + 原始价做撮合；引擎按 raw_* 列走真实价。
         # "lake2" 保留为等价别名（历史写法），语义与 "lake" 完全相同。

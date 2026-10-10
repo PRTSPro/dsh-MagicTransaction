@@ -231,6 +231,10 @@ def build_ind_env(con, *, bars_path: str | None = None, with_fin: bool = True) -
         attach_fin(con)
     # 指标库由框架挂载（别名 indlake）——fin_sql 写 indlake.ind_day 即可，不必硬编码 lake 路径
     attach_ind(con, alias="indlake")
+    # 指数日线库（别名 idx，2026-10-10 加）——策略要读指数（市场闸门/基准）时写 idx.idx_day 即可。
+    # 为什么放进统一环境：此前 fin_sql 想用指数只能自己 ATTACH（要 LOAD ducklake+sqlite，
+    # 硬编码 lake 路径），ETF 轮动的"沪深300 MA30 闸门"就会卡在这里。
+    attach_idx(con, alias="idx")
     if with_fin:
         check_point_freshness(con)          # 水位过期即 bad_args（不静默用旧财务数据）
         con.execute(fin_point_alias_sql())  # fin_ttm_ev / fin_share_ev 会话级视图

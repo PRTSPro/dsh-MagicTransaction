@@ -610,3 +610,126 @@ def materialize_bars_lake(strat, out_dir: Path, *,
     (dest / f"bars.{freq}.source.json").write_text(
         json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
     return out, meta
+
+
+# ---------------------------------------------------------------- etf：ETF 事实层双视图（2026-10-10）
+
+_ETF_DAY = Path(r"E:\A-data\parquet_v2\etf\etf_day")
+
+
+def is_etf_spec(spec) -> bool:
+    r"""bars="etf"：本仓 **ETF 事实层**（parquet_v2/etf/etf_day）双视图装配。
+
+    与 bars="lake" 的差别只在**数据源**：ETF 不在业务层 day_adj（那是 A 股个股/指数域），
+    而是独立事实层 parquet_v2/etf —— CHESHI ETF 库迁移 + 腾讯日更，
+    口径与缺陷见 .agents/docs/ETF域迁移与池子系统.md。**列契约与 lake2 逐列相同**，
+    故引擎/ctx/manage 侧零改动即可复用（除权除息会计层不适用：ETF 无 xdxr 事件表）。
+    """
+    return isinstance(spec, str) and spec.strip().lower() in ("etf", "etf:day")
+
+
+def materialize_bars_etf(strat, out_dir: Path, *,
+                         period: tuple[str | None, str | None] | None = None,
+                         universe_mode: str = "union") -> tuple[str, dict]:
+    r"""bars="etf"：ETF 事实层现场装配**双视图**日线宽表（列契约同 materialize_bars_lake）。
+
+    视图（ETF 事实层 16 列里的对应关系）：
+      · open/high/low/close        = *_adj（= raw x adj_factor；信号/指标，历史不变可复现）
+      · raw_open/raw_high/raw_low/raw_close（+ 别名 close_raw） = 市场原始价（撮合/涨跌停/手数/资金）
+      · adj_factor / vol（股）/ amount（元）—— 单位已归一，见 docs 迁移记录 §1.3
+    """
+    from .universe import resolve as _resolve
+
+    freq = str(strat.config.get("freq", "day"))
+    if freq != "day":
+        raise BadArgs(f'bars="etf" 当前仅支持 freq="day"，得到 {freq!r}')
+    spec_u = strat.config.get("universe") or []
+    p = list(strat.config.get("period") or [])
+    if strat.config.get("bars_start"):
+        p0 = str(strat.config["bars_start"])
+    elif period and period[0]:
+        p0 = str(period[0])
+    else:
+        p0 = str(p[0]) if p else "20220101"
+    p1 = str(period[1]) if period and period[1] else (str(p[1]) if len(p) > 1 else "20991231")
+    for v, nm in ((p0, "start"), (p1, "end")):
+        if not (len(v) == 8 and v.isdigit()):
+            raise BadArgs(f"period.{nm} 须为 8 位日期，得到 {v!r}")
+    if universe_mode not in ("union", "daily"):
+        raise BadArgs(f'universe_mode 须为 "union" 或 "daily"，得到 {universe_mode!r}')
+
+    _res = _resolve(spec_u, p0, p1, daily=(universe_mode == "daily"))
+    codes = _res["codes"]
+    intervals = _res.get("intervals") or []
+    if not codes:
+        raise BadArgs(f"池解析为空：{spec_u}（检查池名与区间）")
+
+    d0, d1 = f"{p0[:4]}-{p0[4:6]}-{p0[6:]}", f"{p1[:4]}-{p1[4:6]}-{p1[6:]}"
+    codes_lit = ",".join(_q(c) for c in codes)
+    dest = Path(out_dir) / "inputs"
+    dest.mkdir(parents=True, exist_ok=True)
+    tmp = dest / "tmp"
+    tmp.mkdir(exist_ok=True)
+    out = str(dest / f"bars.{freq}.parquet")
+
+    con = duckdb.connect(":memory:")
+    con.execute("SET threads=4; SET memory_limit='4GB'")
+    con.execute(f"SET temp_directory={_q(str(tmp))}")
+    try:
+        con.execute(f"""
+        COPY (
+          SELECT ts_code, CAST(trade_date AS TIMESTAMP) AS time, strftime(trade_date, '%Y%m%d') AS d8,
+                 open_adj AS open, high_adj AS high, low_adj AS low, close_adj AS close,
+                 open_raw AS raw_open, high_raw AS raw_high, low_raw AS raw_low,
+                 close_raw AS raw_close, close_raw AS close_raw,
+                 adj_factor, vol, amount
+          FROM read_parquet({_q(str(_ETF_DAY / '*.parquet'))})
+          WHERE ts_code IN ({codes_lit})
+            AND trade_date BETWEEN DATE '{d0}' AND DATE '{d1}'
+          ORDER BY ts_code, time
+        ) TO {_q(out)} (FORMAT PARQUET)
+        """)
+        if universe_mode == "daily":
+            import pandas as pd
+            _iv = pd.DataFrame(intervals, columns=["ts_code", "valid_from", "valid_to"])
+            _iv["valid_from"] = pd.to_datetime(_iv["valid_from"])
+            _iv["valid_to"] = pd.to_datetime(_iv["valid_to"])
+            con.register("uni_iv", _iv)
+            staged = str(tmp / "bars.day.uni.parquet")
+            con.execute(f"""
+            COPY (
+              WITH cal AS (SELECT DISTINCT time FROM read_parquet({_q(out)})),
+              mem AS (
+                SELECT DISTINCT iv.ts_code, c.time
+                FROM uni_iv iv JOIN cal c
+                  ON c.time >= iv.valid_from
+                 AND (iv.valid_to IS NULL OR c.time <= iv.valid_to)
+              )
+              SELECT b.*, (m.ts_code IS NOT NULL) AS in_universe
+              FROM read_parquet({_q(out)}) b
+              LEFT JOIN mem m ON m.ts_code = b.ts_code AND m.time = b.time
+              ORDER BY b.ts_code, b.time
+            ) TO {_q(staged)} (FORMAT PARQUET)
+            """)
+            os.replace(staged, out)
+        n, nc, max_d = con.execute(
+            f"SELECT count(*), count(DISTINCT ts_code), max(d8) FROM read_parquet({_q(out)})"
+        ).fetchone()
+    finally:
+        con.close()
+
+    meta = {
+        "source": "etf",
+        "rows": int(n), "codes": int(nc),
+        "data_version": str(max_d),
+        "price_views": {
+            "signal": "open/high/low/close = 后复权（raw x adj_factor）",
+            "execution": "raw_* = 市场原始价（撮合/涨跌停/手数/资金）",
+        },
+        "note": "ETF 事实层 parquet_v2/etf（CHESHI 迁移 + 腾讯日更）；无 xdxr 事件表（ETF 无除权除息会计层）",
+        "universe_mode": universe_mode,
+        **({"universe_intervals": len(intervals)} if universe_mode == "daily" else {}),
+    }
+    (dest / f"bars.{freq}.source.json").write_text(
+        json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    return out, meta
