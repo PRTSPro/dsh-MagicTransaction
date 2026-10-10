@@ -9,7 +9,7 @@
 -- 口径：价列一律后复权（close = close_adj）；vol=股、amount=元；闸门列同前。
 CREATE OR REPLACE VIEW ind AS
 WITH base AS (
-  SELECT b.ts_code, b.time, b.close, b.close_raw, b.adj_factor, b.vol, b.amount,
+  SELECT b.ts_code, b.time, b.close, b.high, b.low, b.close_raw, b.adj_factor, b.vol, b.amount,
          b.close / nullif(lag(b.close) OVER wp, 0) - 1.0 AS ret,
          avg(b.vol) OVER w60 AS v60,
          log(coalesce(b.vol, 0) + 1.0) AS lnv
@@ -19,7 +19,7 @@ WITH base AS (
 ),
 lv AS (SELECT *, log(coalesce(v60, 0) + 1.0) AS lv60 FROM base),
 f1 AS (
-  SELECT l.ts_code, l.time, l.close, l.close_raw, l.adj_factor, l.vol, l.amount, l.ret, l.lv60,
+  SELECT l.ts_code, l.time, l.close, l.high, l.low, l.close_raw, l.adj_factor, l.vol, l.amount, l.ret, l.lv60,
          avg(l.close) OVER w5                             AS ma5,
          avg(l.close) OVER w20                            AS ma20,
          avg(l.close) OVER w10                            AS ma10,
@@ -65,6 +65,9 @@ f2 AS (
          wp2 AS (PARTITION BY f1.ts_code ORDER BY f1.time)
 )
 SELECT f2.ts_code, f2.time, f2.close, f2.close_raw, f2.adj_factor, f2.vol, f2.amount,
+         -- 2026-10-10 因子系统筛选结果接线：qlib158_rsv30（宽池 t_h10 7.58，强于 trendq 6.18）
+         -- 口径与 zoo 完全一致：safe_div(close - ts_min(low,30), ts_max(high,30) - ts_min(low,30))
+         (f2.close - min(f2.low) OVER w30) / nullif(max(f2.high) OVER w30 - min(f2.low) OVER w30, 0) AS rsv30,
        f2.ma5, f2.ma10, f2.ma20, f2.mom20, f2.mom60, f2.mom10, f2.mom30, f2.mom120, f2.amt60,
        f2.mom250, f2.mom250 - f2.mom20 AS umd12_1, f2.amtchg, f2.voltr60, f2.illiq21, f2.pvcorr60, f2.vol20,
        f2.idx_close, f2.idx_ma30, f2.gate_ok, f2.gate_ok_20, f2.gate_ok_60,
@@ -77,4 +80,5 @@ SELECT f2.ts_code, f2.time, f2.close, f2.close_raw, f2.adj_factor, f2.vol, f2.am
        -(f2.close / nullif(lag(f2.close, 5) OVER wp, 0) - 1.0)           AS rev5
 FROM f2
 WINDOW wp  AS (PARTITION BY f2.ts_code ORDER BY f2.time),
+w30 AS (PARTITION BY f2.ts_code ORDER BY f2.time ROWS BETWEEN 29 PRECEDING AND CURRENT ROW),
        w60 AS (PARTITION BY f2.ts_code ORDER BY f2.time ROWS BETWEEN 59 PRECEDING AND CURRENT ROW)
