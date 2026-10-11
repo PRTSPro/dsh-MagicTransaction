@@ -116,6 +116,56 @@ def _benchmark_curve(bars_path: str, start: str, end: str) -> tuple[list[tuple[s
     return [(r[0][:10], round(float(r[1]), 6)) for r in rows], basis
 
 
+def _benchmark_daily_ew(bars_path: str, start: str, end: str) -> tuple[float | None, str]:
+    """**第二基准**：当日成分的**日度等权再平衡**（2026-10-11 新增；与 buy&hold 并列，不是替代）。
+
+    为什么需要（本轮两次踩到）：`_benchmark_curve` 的 buy&hold 口径是"窗口内**首次成为成员时**
+    的收盘锚定"⇒ **锚点随窗口变** —— 全窗 run 的曲线**不能截段当子窗基准**（实测同一段：
+    全窗截段 +4.2% vs 子窗 run +41.9%），而"日度等权再平衡"是**不随窗口变**的对照口径
+    （也是更保守、更接近"随机等权持有池"的基准）。两个都报，避免"换个基准就翻案"。
+
+    口径：逐日取当日成分（bars.in_universe；无该列 = 并集）中**当日与前一日都有价**的标的，
+    等权持有当日**后复权**收益 r_i = close[t]/close[t−1] − 1，组合日收益 = mean(r_i)，
+    累计 = Π(1+r) − 1。只出标量（不出曲线 —— 曲线语义与 buy&hold 不同，避免误读）。
+    """
+    import duckdb
+    start, end = _norm_iso(start), _norm_iso(end)
+    bp = bars_path.replace(chr(39), chr(39) * 2)
+    con = duckdb.connect(":memory:")
+    try:
+        cols = [r[0] for r in con.execute(
+            f"DESCRIBE SELECT * FROM read_parquet('{bp}')").fetchall()]
+        daily = "in_universe" in cols
+        flt_d = "AND in_universe" if daily else ""      # 成员条件用在**取 lag 之后**的聚合里
+        _uni_col = "in_universe" if daily else "TRUE AS in_universe"
+        v = con.execute(
+            f"""WITH x AS (
+                    SELECT ts_code, time, close, {_uni_col},
+                           lag(close) OVER (PARTITION BY ts_code ORDER BY time) AS p
+                    FROM read_parquet('{bp}')      -- 全量：lag 必须跨**连续交易日**算
+                ), d AS (   -- 🔴 成员过滤只能在**取 lag 之后**：若先过滤再 lag，"前一日"会跨过
+                            --    掉出池的日子 ⇒ 把整段缺席期的涨跌算成**一天**的收益（实测同一 run
+                            --    +201.0% vs 正确的 +81.9%）。同"滚动窗跨缺口"缺陷类。
+                    SELECT time, avg(close / nullif(p, 0) - 1.0) AS r
+                    FROM x WHERE p IS NOT NULL AND close IS NOT NULL {flt_d}
+                    GROUP BY 1
+                ), w AS (   -- 必须先按窗口过滤**再**累计：bars 文件含预热段（bars_start 早于 start），
+                            -- 若把日期过滤放在累计之后，算出的是"从 bars 文件起点起"的累计
+                            -- （实测同一 run：+237.8% vs 正确的 +81.9%）
+                    SELECT time, r FROM d
+                    WHERE CAST(time AS VARCHAR) >= '{start}' AND CAST(time AS VARCHAR) <= '{end}'
+                ), c AS (
+                    SELECT time, exp(sum(ln(greatest(1.0 + r, 0.000001)))
+                                     OVER (ORDER BY time)) AS cum FROM w
+                )
+                SELECT max(cum) - 1.0 FROM c""").fetchone()
+    finally:
+        con.close()
+    basis = ("当日成分日度等权再平衡（逐日成分 in_universe）" if daily
+             else "当日成分日度等权再平衡（bars 全量/并集）")
+    return (round(float(v[0]), 6) if v and v[0] is not None else None), basis
+
+
 def _render_chart(eq: list, bc: list, out_path: Path, strategy: str,
                   start: str, end: str, ic: list | None = None,
                   index_code: str | None = None) -> None:
@@ -430,6 +480,14 @@ def write_run_artifacts(
         benchmarks["pool_equal_weight"] = {
             "return": _curve_final(bc), "basis": bc_basis or None,
             "start": bc[0][0], "end": bc[-1][0]}
+    # 第二基准（2026-10-11）：**当日成分日度等权再平衡** —— 与 buy&hold 并列，防"换基准就翻案"
+    try:
+        _ew, _ew_basis = _benchmark_daily_ew(bars_path, run_start, run_end)
+        if _ew is not None:
+            benchmarks["pool_equal_weight_daily"] = {
+                "return": _ew, "basis": _ew_basis, "start": run_start, "end": run_end}
+    except Exception:  # noqa: BLE001 —— 第二基准失败不阻断产物
+        pass
     if ic:
         benchmarks[f"index_{index_code}"] = {
             "return": _curve_final(ic), "basis": "指数收盘（价格指数，不含分红）",
@@ -538,7 +596,9 @@ def write_run_artifacts(
         lines += ["## 基准对照（区间累计收益）", "", "| 基准 | 收益 | 口径 |", "|:--|--:|:--|",
                   f"| **策略（本 run）** | {pct(_wp.get('total_return'))} | 窗口口径 |"]
         for _bk, _bv in benchmarks.items():
-            _bl = "同池等权 buy&hold" if _bk == "pool_equal_weight" else f"指数 {_bk.replace('index_', '')}"
+            _bl = {"pool_equal_weight": "同池等权 buy&hold（锚定首日成分）",
+                   "pool_equal_weight_daily": "同池等权**日度再平衡**"}.get(
+                       _bk, f"指数 {_bk.replace('index_', '')}")
             lines += [f"| {_bl} | {pct(_bv.get('return'))} | {_bv.get('basis') or '—'} |"]
         lines += [""]
     if funnel:

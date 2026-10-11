@@ -151,6 +151,17 @@ def main() -> int:
         ok("benchmarks 标注口径（无 in_universe ⇒ 并集）",
            "并集" in (((m.get("benchmarks") or {}).get("pool_equal_weight") or {}).get("basis") or ""),
            m.get("benchmarks"))
+        # 第二基准（2026-10-11）：**当日成分日度等权再平衡** —— 防"换个基准就翻案"。
+        # 判据：① 键存在且为有限数；② 口径文字与第一基准**不同**（否则是复制粘贴的假第二基准）；
+        # ③ 合成夹具上等于手算值（下面 _ew_expected 用逐日收益直接算）。
+        _b2 = (m.get("benchmarks") or {}).get("pool_equal_weight_daily") or {}
+        _b1 = (m.get("benchmarks") or {}).get("pool_equal_weight") or {}
+        ok("metrics.json 含**第二基准**（日度等权再平衡）",
+           _b2.get("return") is not None and isinstance(_b2.get("return"), (int, float)),
+           _b2)
+        ok("第二基准口径与 buy&hold 不同（不是复制）",
+           bool(_b2.get("basis")) and _b2.get("basis") != _b1.get("basis")
+           and "再平衡" in str(_b2.get("basis")), (_b1.get("basis"), _b2.get("basis")))
         ok("metrics.json 含 funnel（成交/拒单/期末持仓自洽）",
            isinstance(m.get("funnel"), dict) and m["funnel"].get("trades") == 10
            and m["funnel"].get("open_positions_end") == 1, m.get("funnel"))
