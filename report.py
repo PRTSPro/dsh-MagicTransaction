@@ -69,9 +69,16 @@ def build(payload: dict) -> str:
     L.append("## 0. 数据水位（守门判据）")
     L.append("")
     # ⚠️ 2026-10-09 修：原写法把"提示行"列表**拼进了同一行**（notes 非空时行多出一格 ⇒ 表格 IndexError）
-    rows0 = [["目标日", g["target"]], ["业务层最新交易日", g["biz_latest"]],
-             ["指标库最新日", g["ind_latest"]],
-             ["守门结论", "PASS" if g["ok"] else "**FAIL**"]]
+    # 水位行按**数据源**给（2026-10-11 P4.1）：ETF 策略判的是 ETF 事实层，没有 biz/ind 字段
+    #（原先直接取 g["biz_latest"] ⇒ 对 ETF 源 KeyError）
+    if (g.get("source") or "lake") == "etf":
+        rows0 = [["目标日", g["target"]], ["数据源", "ETF 事实层 parquet_v2/etf"],
+                 ["ETF 事实层最新交易日", g.get("etf_latest")],
+                 ["守门结论", "PASS" if g["ok"] else "**FAIL**"]]
+    else:
+        rows0 = [["目标日", g["target"]], ["业务层最新交易日", g.get("biz_latest")],
+                 ["指标库最新日", g.get("ind_latest")],
+                 ["守门结论", "PASS" if g["ok"] else "**FAIL**"]]
     rows0 += [[f"提示 {i+1}", n] for i, n in enumerate(g.get("notes") or [])]
     # 实时预演的口径必须**写进正文**（人读报告不该只有机器字段）
     for i, n in enumerate((d.get("realtime") or {}).get("notes") or []):
@@ -155,7 +162,11 @@ def build(payload: dict) -> str:
     src = "**钉版副本**" if d.get("strategy_source") == "frozen" else "工作区文件（**未钉版**）"
     L.append(f"- 策略：`{d['strategy_file']}`（sha256 `{d['strategy_sha'][:16]}…`；来源={src}）；"
              f"池：{d['universe']}；bars_start={d['bars_start']}")
-    L.append(f"- 信号链路：`bars=\"lake\"` 双视图（后复权做信号 / `raw_*` 原始价做参考价）+ "
+    # 源标签按**实际源**写（2026-10-11 P4.1）：ETF 策略写 lake 是口径漂移
+    _src = str((d.get("materialize") or {}).get("source") or "lake")
+    _src_txt = ("`bars=\"etf\"`（ETF 事实层 parquet_v2/etf）"
+                if _src.startswith("etf") else "`bars=\"lake\"`")
+    L.append(f"- 信号链路：{_src_txt} 双视图（后复权做信号 / `raw_*` 原始价做参考价）+ "
              f"策略 `fin_sql={d['fin_sql']}` 衍生视图 + 指标库 `ind_day`；"
              f"物化 {d['materialize']['rows']} 行 / {d['materialize']['codes']} 码（{d['materialize']['seconds']}s）")
     L.append(f"- 退出建议：策略自身 `manage(ctx)` 对**实盘台账**合成 state 逐日回放"

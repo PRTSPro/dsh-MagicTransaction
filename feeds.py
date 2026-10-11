@@ -41,13 +41,59 @@ def ind_latest_day() -> str:
         con.close()
 
 
-def gate(target: str) -> dict:
-    """数据守门：目标日必须 <= biz/ind 水位；返回判据明细（供 doctor/报告引用）。
+def etf_latest_day() -> str:
+    """**ETF 事实层**最新交易日（YYYYMMDD）—— `bars="etf"` 策略的水位判据。
+
+    🔴 为什么单开：ETF 策略的数据源是独立事实层（`parquet_v2\etf\etf_day`），
+    与业务层 `biz.day_adj`/`indlake.ind_day` **不是同一条链路**（ETF 日更是 ⑥c 步）。
+    用 biz/ind 水位判 ETF 会给出**假绿**（biz 到了、ETF 层没到 ⇒ 拿旧数据出信号）。
+    """
+    import duckdb as _dd
+    con = _dd.connect(":memory:")
+    try:
+        d = con.execute(
+            "SELECT max(trade_date) FROM read_parquet("
+            "'E:/A-data/parquet_v2/etf/etf_day/*.parquet')").fetchone()[0]
+        return d.strftime("%Y%m%d")
+    finally:
+        con.close()
+
+
+def bars_spec_of(path: str) -> str:
+    """**轻量**读策略文件的 `bars` 源（不执行策略、不 import）—— 只为选水位判据。
+
+    🔴 为什么不直接 `load()`：`_run_book` 的既有失败优先级是"**先判水位、再读策略**"
+    （回归 `t_daily_guard` 钉住：水位不过 ⇒ `no_data` 优先于"读策略失败"）。
+    把 load 提前会把这个优先级反过来 ⇒ 用正则从源码里取 bars 键，读不到就按 A 股口径。
+    """
+    import re
+    try:
+        txt = open(path, encoding="utf-8", errors="ignore").read()
+    except OSError:
+        return ""
+    # 双引号/单引号两种写法各试一次（⚠️ 别写成一个含两种引号的字符类：raw 串里的 " 会截断字符串）
+    m = re.search(r'"bars"\s*:\s*"([^"]+)"', txt) or re.search(r"'bars'\s*:\s*'([^']+)'", txt)
+    return m.group(1) if m else ""
+
+
+def gate(target: str, strat=None, spec: str | None = None) -> dict:
+    """数据守门：目标日必须 <= 数据源水位；返回判据明细（供 doctor/报告引用）。
 
     ⚠️ 这是**唯一**能防"用旧数据出信号"的闸门：日更 17:30 才落当天数据，
     盘后运行前若水位没到 T，必须报错停手（`ok=False`），绝不"就近取前一天"。
+
+    `strat` 给了且是 ETF 源（`bars="etf"`）⇒ 判 **ETF 事实层**水位（biz/ind 与本域无关，
+    用它们会假绿/假红）；否则按既有 A 股口径判 biz+ind。
     """
     t = _norm(target)
+    _spec = str(spec or (getattr(strat, "config", {}) or {}).get("bars") or "")
+    if _spec.strip().lower().startswith("etf"):
+        etf = etf_latest_day()
+        ok = t <= etf
+        return {"target": t, "source": "etf", "etf_latest": etf, "ok": ok,
+                "notes": [] if ok else [
+                    f"ETF 事实层最新交易日 {etf} < 目标日 {t}（ETF 日更 ⑥c 未完成？"
+                    f"先跑 scripts\v2\落地\ETF日更.py）"]}
     biz = latest_trade_day()
     ind = ind_latest_day()
     notes = []
@@ -75,18 +121,33 @@ def materialize(strat, end: str, work_dir=None) -> dict:
     import time
     if str(config.APPS) not in sys.path:
         sys.path.insert(0, str(config.APPS))
-    from strategy.sources import (lake_ind_sql, materialize_bars_lake,
-                                  materialize_ind_lake)
+    from strategy.sources import (is_etf_spec, lake_ind_sql, materialize_bars_etf,
+                                  materialize_bars_lake, materialize_ind_lake)
 
     end = _norm(end)
     out = (work_dir or (config.WORK_DIR / strat.name / end))
     out.mkdir(parents=True, exist_ok=True)
     um = str(strat.config.get("universe_mode") or "union")
+    spec = str(strat.config.get("bars") or "lake")
     t0 = time.perf_counter()
-    bars, meta = materialize_bars_lake(strat, out, period=(None, end), universe_mode=um)
+    # 🔴 源分流（2026-10-11 P4.1）：此前**写死 lake** ⇒ ETF 策略（bars="etf"）会拿业务层的
+    #    A 股宽表当行情（池解析到 ETF 代码但价格来自 lake ⇒ 空表或错价）。
+    if is_etf_spec(spec):
+        bars, meta = materialize_bars_etf(strat, out, period=(None, end), universe_mode=um)
+    else:
+        bars, meta = materialize_bars_lake(strat, out, period=(None, end), universe_mode=um)
+    # 🔴 fail-closed（2026-10-11）：物化出 0 码/0 行必须**立刻报错**，不能返回空表让下游
+    #    "出 0 个信号" —— 那与"今天没事做"在报告里长得一模一样（实测：策略 CONFIG 缺 bars 键
+    #    ⇒ 退回 lake 源 ⇒ 0 码 0 行，而 live run 仍 ok=true）。
+    _codes = int(meta.get("codes") or 0)
+    _rows = int(meta.get("rows") or 0)
+    if _codes == 0 or _rows == 0:
+        raise RuntimeError(
+            f"物化出空行情（源={spec}，码={_codes}，行={_rows}）：检查策略 CONFIG 的 bars/universe"
+            f" 与数据源水位（ETF 源要 CONFIG['bars']='etf'）")
     ind_sql = lake_ind_sql(strat)
     ind = materialize_ind_lake(strat, bars, out, ind_sql=ind_sql)
-    return {"bars": bars, "ind": ind, "ind_sql": ind_sql,
+    return {"bars": bars, "ind": ind, "ind_sql": ind_sql, "source": spec,
             "seconds": round(time.perf_counter() - t0, 2),
             "rows": meta.get("rows"), "codes": meta.get("codes"),
             "data_version": meta.get("data_version"), "universe_mode": um}

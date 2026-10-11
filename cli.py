@@ -238,7 +238,9 @@ def _run_book(opts: dict, name: str, path: str, as_json: bool, emit: bool = True
         gate = {"target": target, "biz_latest": prev, "ind_latest": prev, "ok": True,
                 "notes": [f"实时预演：库内最新 {prev}，当天数据来自实时快照（口径见报告）"]}
     else:
-        gate = feeds.gate(target)
+        # 水位判据按**策略的 bars 源**选（ETF 源判 ETF 事实层）；用轻量读 CONFIG（不执行策略），
+        # 不打乱"先判水位、再读策略"的既有失败优先级（见 feeds.bars_spec_of 注释）。
+        gate = feeds.gate(target, spec=feeds.bars_spec_of(path))
         if not gate["ok"]:
             return _fail("run", "no_data", "；".join(gate["notes"]), as_json, 1), None
 
@@ -252,6 +254,7 @@ def _run_book(opts: dict, name: str, path: str, as_json: bool, emit: bool = True
                          f"{strat.sha256[:12]}… != {frozen_sha[:12]}…", as_json, 3), None
         if opts.get("--pool"):
             strat.config["universe"] = [s.strip() for s in opts["--pool"].split(",") if s.strip()]
+
         # 记住"这个账本是怎么建的"（策略文件 + 生效池 + 参数）—— run --all 靠它复现
         prov = path
         if frozen_sha:      # 钉版跑：来源仍记源文件（副本只是执行体，别把账本来源写成副本路径）
@@ -399,8 +402,11 @@ def _run_book(opts: dict, name: str, path: str, as_json: bool, emit: bool = True
                        "blocks": len(sug["blocks"]), "positions": len(pos)}, payload["seconds"])
 
         dd_txt = "—" if risk.get("dd") is None else f"{risk['dd']*100:.2f}%"
+        _wl = (f"ETF 事实层={gate.get('etf_latest')}"
+               if (gate.get("source") or "lake") == "etf"
+               else f"biz={gate.get('biz_latest')} ind={gate.get('ind_latest')}")
         human = (f"=== {book} @ {target}（{payload['seconds']}s）===\n"
-                 f"数据水位：biz={gate['biz_latest']} ind={gate['ind_latest']}"
+                 f"数据水位：{_wl}"
                  + ("" if payload["date_is_today"] else f"  ⚠ 目标日 ≠ 今天({today})") + "\n"
                  f"候选 {len(cand_rows)} 只；退出建议 {len(sug['sells'])} 条；"
                  f"暂停开仓 {'是' if sug['blocks'] else '否'}；持仓 {len(pos)} 只；"
