@@ -358,7 +358,7 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
     """
     strs = {
         "--strategy": "", "--pool": "", "--start": "", "--end": "",
-        "--params": "", "--params-file": "", "--bars": "", "--ind": "",
+        "--params": "", "--params-file": "", "--bars": "", "--bars-intraday": "", "--ind": "",
         "--out-dir": "", "--report-root": "", "--universe-mode": "", "--manage-state-mode": "",
         "--fill-mode": "", "--sell-fill": "", "--mode": "",
     }
@@ -448,6 +448,10 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
         pl["start"] = start
     if end:
         pl["end"] = end
+    if strs["--bars-intraday"]:
+        # 双快照：日线信号 + 分钟成交/出场（2026-10-11）。取值同 pipeline：
+        # lake[:5min|:15min|:30min] 或显式 parquet 快照路径。
+        pl["bars_intraday"] = strs["--bars-intraday"]
     if strs["--pool"]:
         pl["universe"] = [s.strip() for s in strs["--pool"].split(",") if s.strip()]
     if um:

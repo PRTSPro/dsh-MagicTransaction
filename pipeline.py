@@ -563,10 +563,15 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         raise BadArgs(KLINE_RETIRED_MSG)       # fail fast（入口在 sources.materialize_bars 内同样兜底）
     else:
         bars = str(bars_in)
-    intraday_in = pl.get("bars_intraday")
-    if universe_mode == "daily" and intraday_in is not None:
-        raise BadArgs('universe_mode="daily" 目前只覆盖日线（in_universe 列在日线物化里）；'
-                      '分钟级请用 universe_mode="union" 并在信号 SQL 内按日过滤')
+    # 分钟快照来源：pl 显式优先，其次策略 CONFIG["bars_intraday"]（2026-10-11 新增，
+    # 让"日线信号 + 分钟出场"的策略自足可跑，不必每个调用侧都补 pl 键）。
+    intraday_in = pl.get("bars_intraday") or strat.config.get("bars_intraday")
+    # 🔴 2026-10-11 放宽：**daily 与分钟快照可以共存**。
+    # 原先这里硬拒（"daily 只覆盖日线"），理由不成立：逐日成分列 in_universe 物化在**日线**
+    # bars 上，而信号 SQL 查的就是日线 bars；分钟快照只承担**出场/成交时点**（manage 用
+    # ctx.intraday() 推演 touch、引擎按分钟撮合）。两者作用对象不同，无口径冲突。
+    # 实测（csi800_payoff_short）：daily + lake:5min 正常跑通，日线侧 in_universe 语义不变。
+    # ⚠️ 需要分钟级退出精度的策略**不必**再退到 union + 自建成分过滤。
     if intraday_in is None:
         bars_intraday = None
     elif is_kline_spec(intraday_in):
