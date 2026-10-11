@@ -346,6 +346,18 @@ np_growth2_mainboard·np_growth2v2_mainboard + **B2 专用池 b2_lowvol_800**
 （无时点、成分前视知情使用）；池语义与陷阱见 pool-cli 技能；**逐日成分约束 2026-09-30 起可选**
 （策略 `CONFIG.universe_mode="daily"` → 数据源期物化 `bars.in_universe` 列，信号一行过滤；
 并集仍决定物化代码集），池资产体检 `scripts\v2\质检\池库体检.py`（台账 `pool-cli\references\池资产台账.md`））；**新增池**走 `scripts\v2\质检\新池脚手架.py`（模板 SQL/CSV + 五步判据 + 收尾清单，缺省只出计划不写库）与 pool-cli 技能 `references\新增池指南.md`；引擎侧 `pool create --check`＝登记前编译/列契约校验（不过不登记）、`resolve --strict`＝解析 **0 行**（规则池未物化 / 区间不覆盖该时点）即判 rejected rc=1（默认只 warning，`list` 带 `empty` 标记）。
+
+**中证800 短持有高盈亏比因子策略（2026-10-11 新增**，apps\strategy\examples\ashare\csi800_payoff_short.py
++ apps\strategy\fin_sql\csi800_payoff_ind.sql**）**：池 pool:csi800_pit（universe_mode="daily"）
++ 复合因子 z(alpha101_040) + z(gtja191_005) 取前 5 + 池成分等权指数「> MA20 且 > MA60」制度闸门
++ 出场 = 收盘 -3% 止损 / 满 5 交易日到期（**不设止盈**）⇒ **持仓上限 1 周、实测均约 4 个交易日**。
+真引擎实测（2022-01-04~2026-09-30，capital=1e6 五件套变体）：**盈亏比 1.437 / 胜率 44.4% /
+逐笔毛期望 +32.0bp / 全期 +21.22% / 回撤 -8.80% / 夏普 0.523**；子窗 2022-24 **+9.43% vs 池等权 -2.60%**、
+2025-26 +10.91% vs 池等权 +26.09% ⇒ **高盈亏比 + 低回撤的防御型结构，但全期仍跑输同池等权
+（闸 6 红，按「研究/观察」态交付）**；踩坑（🔴 **DuckDB 的 NaN 在 DESC 里排最前** ⇒ 首版买进的全是
+"因子未定义"的票、-57.21%/回撤 59.51% 且 rc=0 不报错；黏性状态信号的入场数 ≠ 每天 top_k；
+槽位争用下离线估计失真）与全部口径见 报告\回测\csi800_payoff_short\NOTES.md（六道闸 6/7），
+研究目录 工作区\因子策略_20261011\。
 配套**整仓快照备份** `G:\A-data_snapshots\`（2026-09-27 新增，G 盘 3 TB 到位后启用）：
 `md_tools backup snapshot|list|prune|verify|restore` —— 硬链接去重（内容未变零成本）+ 时间桶保留
 （7 天全留/30 天每天 1/180 天每周 1/更久每月 1）+ 空间守卫（水位 150 GB）；双档
