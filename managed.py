@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -30,6 +31,10 @@ __all__ = ["TrialState", "ManageCtx", "ManageResult", "run_manage", "merge"]
 
 STATE_FILES = ("trades.parquet", "positions.parquet", "equity.parquet")
 
+#: `_to_td_scalar` 的 ISO 快路径（见该函数注释；只匹配**严格 ISO**，其余走 pandas 原路径）
+_ISO_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
+_ISO_TS_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})$")
+
 
 @dataclass
 class TrialState:
@@ -38,6 +43,8 @@ class TrialState:
     trades: pd.DataFrame
     positions: pd.DataFrame  # ts_code, time, date, qty, entry_price, entry_date, close
     equity: pd.DataFrame     # date, cash, equity
+    #: `_t` → 该时刻行的**原表位置数组**（惰性建；不重排原表、不改行序，见 `held_at`）
+    _idx: dict[str, "np.ndarray"] | None = field(default=None, repr=False, compare=False)
 
     @classmethod
     def load(cls, state_dir: str | os.PathLike) -> "TrialState":
@@ -59,10 +66,38 @@ class TrialState:
         """有持仓的时刻（去重升序）—— manage 的调用时间轴。"""
         return sorted(self.positions["_t"].unique().tolist())
 
+    def _index(self) -> dict[str, "np.ndarray"]:
+        """按 `_t` 建位置索引（惰性、一次）—— 2026-10-11 性能修复。
+
+        🔴 为什么：`held_at` 原先逐事件做 `positions["_t"] == t` 的**全列字符串比较 + 布尔索引**，
+        代价 = 事件数 × 持仓行数。长区间下两者都上万（风险平价全期 run 因此 >2 小时未收敛）
+        ⇒ 改成"一次 argsort + 连续段"索引，单次查询降为 O(组大小)。
+        **行序保证**：argsort 用 `kind="stable"` ⇒ 组内保持原表顺序，与布尔掩码的结果**逐行一致**。
+        """
+        if self._idx is not None:
+            return self._idx
+        tarr = self.positions["_t"].to_numpy()
+        if len(tarr) == 0:
+            self._idx = {}
+            return self._idx
+        order = np.argsort(tarr, kind="stable")
+        st = tarr[order]
+        b = np.flatnonzero(st[1:] != st[:-1]) + 1
+        starts = np.concatenate([[0], b])
+        ends = np.concatenate([b, [len(st)]])
+        self._idx = {st[s]: order[s:e] for s, e in zip(starts, ends)}
+        return self._idx
+
     def held_at(self, t: str) -> pd.DataFrame:
-        """某时刻的持仓明细（ts_code, qty, entry_price, entry_date, close）。"""
-        return self.positions.loc[self.positions["_t"] == t,
-                                  ["ts_code", "qty", "entry_price", "entry_date", "close"]]
+        """某时刻的持仓明细（ts_code, qty, entry_price, entry_date, close）。
+
+        走 `_index()` 的位置索引（结果与"布尔掩码"逐行一致，见 `_index` 的行序保证）。
+        """
+        cols = ["ts_code", "qty", "entry_price", "entry_date", "close"]
+        idx = self._index().get(t)
+        if idx is None:
+            return self.positions.iloc[0:0][cols]
+        return self.positions.iloc[idx][cols]
 
 
 class ManageCtx:
@@ -691,6 +726,21 @@ def _to_td_scalar(s: str, is_ts: bool, *, day_offset_s: float = ASHARE_DAY_OFFSE
       由 pipeline 按 market 传 `day_offset_s`；**缺省仍是 A 股的 15:00**，
       所以既有 A 股调用方逐位不变。
     """
+    # 🔴 ISO 快路径（2026-10-11 性能修复）：原实现对**每一行**调 `pd.to_datetime`，
+    #    它会做格式猜测（正则）——实测 2 年 manage run 里 83,668 次 `_guess_datetime_format_for_array`
+    #    + 1,460 万次 `re.search`，是 manage 单轮 122 秒的主因。纯 ISO 串直接构造 Timestamp
+    #    （免格式猜测），非 ISO 输入仍走原路径 ⇒ **语义与返回类型完全一致**。
+    if isinstance(s, str):
+        m = _ISO_DATE_RE.match(s)
+        if m:
+            y, mo, d = (int(x) for x in m.groups())
+            ts = pd.Timestamp(y, mo, d)
+            return ts + pd.Timedelta(seconds=day_offset_s) if is_ts else ts
+        m = _ISO_TS_RE.match(s)
+        if m:
+            y, mo, d, h, mi, se = (int(x) for x in m.groups())
+            ts = pd.Timestamp(y, mo, d, h, mi, se)
+            return ts if is_ts else ts.normalize()
     ts = pd.to_datetime(s)
     if is_ts:
         if isinstance(s, str) and len(s) == 10:
