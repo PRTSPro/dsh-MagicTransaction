@@ -26,6 +26,11 @@ r"""ETF 行业轮动（etf_rotation）—— CHESHI etf_rotation_final.py 的本
    adj_nav 复权、2022-09-16~2026-09-17）= **带 MA30 闸门 +9.41%（年化 +2.36% / MDD -23.4% /
    Sharpe 0.23）**，无闸门 -36.63%。本文件的对拍基准即前者。
 
+🔴 2026-10-11 修正（同批）：成分过滤**只能作用在候选**，原先写在 `src` 上（掉出池的行整体消失
+  ⇒ 滚动窗被拉长 + 卖出边沿 1→0 不再产生）。本策略有 manage 兜出场、症状被掩盖，
+  **官方窗口（2022-09-16~2026-09-17）实测逐位无变化**（+11.35%/0.23/MDD 33.09%/189 笔/拒 5）；
+  判据与回归见 `apps\strategy\tests\test_etf_source.py` E5 与 `报告\回测\b2_lowvol\NOTES.md` §六.3。
+
 口径差异（已知、如实记录）：
   · **池**：原版 21 只硬编码（含 513090 香港证券 / 159792 港股通互联网 —— 港股类）；
     本版用 etf_industry（按设计排除海外，故不含这两只）+ 每月动态重选成分。
@@ -82,7 +87,12 @@ def signals(ctx):
     amt = float(p["min_amount"])
     gate_ma = int(p["gate_ma_period"])
     idx_code = p["index_code"]
-    member_filter = "b.in_universe" if p.get("require_member", True) else "TRUE"
+    # 🔴 2026-10-11 修正（与 etf_asset_trend 同批的实测教训）：**成分过滤只能作用在候选，
+    #   不能过滤信号序列本身** —— 若 src 就按 in_universe 过滤，标的掉出池后行整体消失 ⇒
+    #   runner 的 lag 边沿看不到 1→0 ⇒ 卖出决策永不产生（僵尸持仓占满 max_positions；
+    #   实测同型缺陷在 etf_asset_trend 上造成 +36% 的假结果）。本策略有 manage 兜出场、
+    #   症状被掩盖，但**滚动窗口与试跑锚点同样失真** ⇒ 统一改为候选级过滤。
+    member_filter = "s.in_universe" if p.get("require_member", True) else "TRUE"
     ma_filter = f"AND s.close > s.ma20 AND s.ma20 IS NOT NULL" if p.get("use_ma_filter", True) else ""
     gate_cond = ("AND coalesce(g.gate_ok, FALSE)" if p.get("enable_market_gate", True) else "")
 
@@ -92,7 +102,6 @@ def signals(ctx):
              i.ma20, i.mom20, i.gate_ok
       FROM bars b
       LEFT JOIN ind i ON i.ts_code = b.ts_code AND i.time = b.time
-      WHERE {member_filter}
     ),
     gates AS (SELECT DISTINCT time, gate_ok FROM src),
     days AS (SELECT DISTINCT time FROM src),
@@ -109,6 +118,7 @@ def signals(ctx):
       JOIN src s ON s.time = r.rd
       LEFT JOIN gates g ON g.time = r.rd
       WHERE s.mom20 IS NOT NULL AND s.mom20 > -1.0
+        AND {member_filter}
         {ma_filter}
         AND (s.amount IS NULL OR s.amount >= {amt})
         {gate_cond}

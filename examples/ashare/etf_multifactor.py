@@ -20,6 +20,11 @@ r"""ETF 多因子选品（etf_multifactor）—— 2026-10-10
   · manage = MA5 日止损（被拒单后 3 根内重试）；
   · 池 = pool:etf_industry（真时点月度重选，不硬编码）+ universe_mode="daily"。
 
+🔴 2026-10-11 修正（同批）：成分过滤**只能作用在候选**，原先写在 `src` 上（掉出池的行整体消失
+⇒ 滚动窗被拉长 + 边沿失真）。本策略走两遍 manage、出场由 manage 接管，症状被掩盖，
+**官方窗口实测逐位无变化**（+25.22%/0.40/MDD 28.75%/194 笔/拒 6）；
+判据与回归见 `apps\strategy\tests\test_etf_source.py` E5 与 `报告\回测\b2_lowvol\NOTES.md` §六.3。
+
 实测结论（2022-09-16~2026-09-17，引擎口径，逐因子加入法；正本见
 工作区/ETF轮动迁移_20261010/多因子ETF策略_20261010.md）：
 
@@ -225,7 +230,11 @@ def signals(ctx):
     if not (0.0 <= tc <= 0.5):
         raise ValueError("bad_args: tail_cut 必须在 [0, 0.5]")
     amt = float(p["min_amount"])
-    member_filter = "b.in_universe" if p.get("require_member", True) else "TRUE"
+    # 🔴 2026-10-11 修正（同批实测教训）：**成分过滤只能作用在候选，不能过滤信号序列本身** ——
+    #   若 src 就按 in_universe 过滤，标的掉出池后行整体消失 ⇒ 边沿检测看不到 1→0 ⇒
+    #   卖出决策永不产生（同型缺陷在 etf_asset_trend 上实测造成 +36% 的假结果）。
+    #   本策略走两遍 manage 路径、出场由 manage 接管，症状被掩盖，但**试跑锚点与滚动窗口同样失真**。
+    member_filter = "s.in_universe" if p.get("require_member", True) else "TRUE"
     ma_filter = "AND s.close > s.ma20" if p.get("use_ma_filter", True) else ""
     _gate_col = {"ma20": "gate_ok_20", "ma30": "gate_ok", "ma60": "gate_ok_60"}.get(str(p.get("gate_mode", "ma30")), "gate_ok")
     # 🔴 2026-10-10 关键修正：**manage 存在时，信号下跌沿不自动卖**（managed.py L593 契约）
@@ -281,7 +290,6 @@ def signals(ctx):
              i.accel_10_30, i.accel_60_120, i.accel_20_120, i.mom250, i.umd12_1, i.amtchg
       FROM bars b
       LEFT JOIN ind i ON i.ts_code = b.ts_code AND i.time = b.time
-      WHERE {member_filter}
     ),
     days AS (SELECT DISTINCT time FROM src),
     gates AS (SELECT DISTINCT time, gate_ok, gate_ok_20, gate_ok_60 FROM src),
@@ -294,7 +302,7 @@ def signals(ctx):
       FROM reb2 r
       JOIN src s ON s.time = r.rd
       LEFT JOIN gates g ON g.time = r.rd
-      WHERE s.ma20 IS NOT NULL {need_filter} {ma_filter}
+      WHERE s.ma20 IS NOT NULL AND {member_filter} {need_filter} {ma_filter}
         AND (s.amount IS NULL OR s.amount >= {amt})
         {gate_cond}
     ),

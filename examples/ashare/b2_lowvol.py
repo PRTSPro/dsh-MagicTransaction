@@ -19,7 +19,15 @@ universe 语义（⚠ 必须 `universe_mode="daily"`）：
   池是**区间制**，默认解析 = 区间重叠**并集** → 会把"窗口内曾出现过的票"全部当候选
   （1,100 只），而研究口径是**逐日成分**。故本文件配 `universe_mode="daily"`
   （数据源期物化 `bars.in_universe` 列，信号 SQL 一行 `WHERE in_universe`），
-  落地口径与研究对拍 **100% 一致（2941 条信号 0 差异）**。
+  落地口径与研究对拍 **成员判定 100% 一致（2941 条信号 0 差异，_13_verify.py）**。
+  🔴 **2026-10-11 修正（成分过滤位置）**：旧版在 `src` 上 `WHERE in_universe` ⇒ 掉出池的行整体消失
+  ⇒ `base` 的滚动窗（ROWS BETWEEN 59 PRECEDING）越过被删掉的日子，`j_min_lb/arg_min` 变成
+  "最近 60 个**在池日**"而非"最近 60 个**交易日**"（实测窗口内 51.4% 的码×日被丢、949/1104 只受影响）；
+  且卖出边沿 1→0 不再产生（本策略有 manage 兜出场，故未致命）。
+  **口径判据 = 研究原型 `_01_signal_study.py` 从 `biz.day_adj` 全量建 base、窗口按连续交易日** ⇒
+  落地必须同口径。现改为：`src` 保留全物化码、成员条件进**入场**表达式（`c_member`），出场不看成分。
+  **实测**：A 池 +80.66% → **+72.44%**（夏普 1.622→1.533、拒单 56→51）；**B/C 两池逐位不变**
+  （低换手池无行被删 ⇒ 印证因果）。详见 `报告\回测\b2_lowvol\NOTES.md` §六.3。
 
 原策略说明（自 b2_managed.py 继承，未改动）：
   原版：D:\CHESHI\strategies\基础B2战法.py（V9 on_bar 格式，日线，中证800池）
@@ -126,6 +134,11 @@ def signals(ctx):
     chg = p["chg_min"] / 100.0
     jo, jover, jrise = p["j_oversold"], p["j_overheat"], p["j_rise_min"]
     wick, bdev, amt = p["upper_wick_max"], p["bbi_dev_max"], p["amount_min"]
+    # 🔴 2026-10-11 修正（同批实测教训）：**成分过滤只能作用在入场条件，不能过滤信号序列本身** ——
+    #   原先 src 直接 WHERE in_universe ⇒ 标的掉出池后行整体消失 ⇒ ① 卖出边沿/试跑锚点失真；
+    #   ② **更隐蔽**：base 的滚动窗（ROWS BETWEEN 59 PRECEDING）会跨过被删掉的日子 ⇒
+    #   j_min/arg_min 实际取的是"非连续交易日"窗口，信号本身被污染。
+    #   现改为：src 保留全物化码（in_universe 作为列），只有入场条件要求成分（出场不看成分）。
     member_filter = "in_universe" if p.get("require_member", True) else "TRUE"
 
     q = f"""
@@ -134,9 +147,8 @@ def signals(ctx):
              i.kdj_j, i.pct_chg, i.ma5, i.ma10, i.ma20, i.ma30
       FROM bars b
       LEFT JOIN ind i ON i.ts_code = b.ts_code AND i.time = b.time
-      WHERE {member_filter}
     ), base AS (
-      SELECT ts_code, time, open, high, close, amount, kdj_j, pct_chg, ma5, ma10, ma20, ma30,
+      SELECT ts_code, time, open, high, close, amount, in_universe, kdj_j, pct_chg, ma5, ma10, ma20, ma30,
              min(kdj_j) OVER w1   AS j_min_lb,
              arg_min(time, kdj_j) OVER w1 AS j_low_time,
              count(kdj_j)  OVER w1 AS j_cnt,
@@ -162,11 +174,14 @@ def signals(ctx):
         (kdj_j IS NOT NULL AND j_min20 IS NOT NULL AND (kdj_j - j_min20) >= {jrise}) AS c_rise,
         (amount IS NOT NULL AND amount >= {amt}) AS c_liquid,
         (substr(ts_code, 1, 3) NOT IN ('300', '301', '688')
-         AND substr(ts_code, 1, 1) NOT IN ('4', '8')) AS c_board
+         AND substr(ts_code, 1, 1) NOT IN ('4', '8')) AS c_board,
+        -- 成分：只在**入场**判定里用（出场由 manage 接管、不看成分，见文件头）
+        ({member_filter}) AS c_member
       FROM at_low
     )
     SELECT ts_code, time,
-           (c_b1 AND c_yang AND c_chg AND c_wick AND c_j AND c_rise AND c_liquid AND c_board)::INT AS signal
+           (c_b1 AND c_yang AND c_chg AND c_wick AND c_j AND c_rise AND c_liquid AND c_board
+            AND c_member)::INT AS signal
     FROM cond ORDER BY ts_code, time
     """
     return ctx.sql_signal(q)

@@ -197,7 +197,7 @@ def score_weight_coverage() -> tuple[list[str], list[str]]:
         return (sorted(declared), [])
     j = src.find('])', i)
     block = src[i:j if j > 0 else len(src)]
-    used = set(re.findall('p\[' + chr(39) + '(w_[a-z0-9_]+)' + chr(39) + ']', block))
+    used = set(re.findall(r'p\[' + chr(39) + '(w_[a-z0-9_]+)' + chr(39) + ']', block))
     return (sorted(declared - used), sorted(used - declared))
 
 def main() -> int:
