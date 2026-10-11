@@ -623,7 +623,11 @@ def is_etf_spec(spec) -> bool:
     与 bars="lake" 的差别只在**数据源**：ETF 不在业务层 day_adj（那是 A 股个股/指数域），
     而是独立事实层 parquet_v2/etf —— CHESHI ETF 库迁移 + 腾讯日更，
     口径与缺陷见 .agents/docs/ETF域迁移与池子系统.md。**列契约与 lake2 逐列相同**，
-    故引擎/ctx/manage 侧零改动即可复用（除权除息会计层不适用：ETF 无 xdxr 事件表）。
+    故引擎/ctx/manage 侧零改动即可复用。
+    ⚠️ 2026-10-11 更正：ETF **有**公司行为（份额折算/分红）—— 除权除息会计层**适用**，
+    事件表 = `parquet_v2/etf/etf_ca.parquet`（`scripts\v2\落地\ETF公司行为.py` 派生；
+    列契约与 A 股 `parquet_v2\xdxr` 同构），由 `pipeline.py` 在 `bars="etf"` 时**缺省挂载**。
+    未挂时实测 8 只 ETF 组合 10.7 年**少算约 130pct**（588200.SH 2026-07-21 原始价一天 −61.9%）。
     """
     return isinstance(spec, str) and spec.strip().lower() in ("etf", "etf:day")
 
@@ -635,6 +639,9 @@ def materialize_bars_etf(strat, out_dir: Path, *,
 
     视图（ETF 事实层 16 列里的对应关系）：
       · open/high/low/close        = *_adj（= raw x adj_factor；信号/指标，历史不变可复现）
+        ⚠️ 该 `adj_factor` 是**前复权序列的因子**（各标的归一化到其自有末日 ⇒ 末值≈1.0），**不是** tushare 式累计因子；
+        比例意义上等价后复权，与 `bars="lake"` 的消费口径一致。因子维护/事故见
+        `.agents\docs\ETF域迁移与池子系统.md` §2.1（2026-10-11 前该层因子曾被日更覆盖成常数）。
       · raw_open/raw_high/raw_low/raw_close（+ 别名 close_raw） = 市场原始价（撮合/涨跌停/手数/资金）
       · adj_factor / vol（股）/ amount（元）—— 单位已归一，见 docs 迁移记录 §1.3
     """
@@ -726,7 +733,7 @@ def materialize_bars_etf(strat, out_dir: Path, *,
             "signal": "open/high/low/close = 后复权（raw x adj_factor）",
             "execution": "raw_* = 市场原始价（撮合/涨跌停/手数/资金）",
         },
-        "note": "ETF 事实层 parquet_v2/etf（CHESHI 迁移 + 腾讯日更）；无 xdxr 事件表（ETF 无除权除息会计层）",
+        "note": "ETF 事实层 parquet_v2/etf（CHESHI 迁移 + 腾讯日更）；公司行为事件表 = parquet_v2/etf/etf_ca.parquet（2026-10-11 起 pipeline 缺省挂载）",
         "universe_mode": universe_mode,
         **({"universe_intervals": len(intervals)} if universe_mode == "daily" else {}),
     }

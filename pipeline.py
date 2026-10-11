@@ -27,6 +27,12 @@ STRATEGY_EXE = os.environ.get(
 )
 
 
+# ETF 公司行为事件表（2026-10-11 新增）：ETF 事实层是「原始价 + 复权因子」双视图，撮合走原始价，
+# 而 A 股除权除息事件表 parquet_v2\xdxr **不含 ETF** ⇒ 份额折算/分红当日持仓市值凭空跳空。
+# 事件表由 scripts\v2\落地\ETF公司行为.py 从复权因子阶跃派生（列契约与 xdxr 同构）。
+ETF_CA_EVENTS = Path(r"E:\A-data\parquet_v2\etf\etf_ca.parquet")
+
+
 def _run_exe(exe: str, bars: str, decisions: str, fill_mode: str, defer_max: str,
              extra: list[str] | None = None) -> dict[str, Any]:
     """调 strategy.exe backtest，返回 envelope data（失败 → BadArgs）。"""
@@ -512,6 +518,18 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     # 仓位口径（policy 在策略 CONFIG）：params.size_fraction / params.pct_per_position → 引擎
     _sf = (strat.params or {}).get("size_fraction") or (strat.params or {}).get("pct_per_position")
     size_extra = ["--size-fraction", str(float(_sf))] if _sf else []
+    # ETF 域公司行为（2026-10-11）：ETF run 缺省挂 ETF 专用除权除息事件表 ——
+    # 实测未挂时 8 只 ETF 组合 10.7 年**少算约 130pct 累计收益**（588200.SH 2026-07-21
+    # 原始价一天 −61.9% 而真实 +14.3%；513100.SH 2022-01-14 k=5.0）。A 股路径逐位不变。
+    # pl["no_xdxr"] 关闭；pl["xdxr"] 显式给路径时尊重调用侧（与引擎旗标同名同义）。
+    if is_etf_spec(bars_in):
+        if pl.get("no_xdxr"):
+            size_extra += ["--no-xdxr"]
+        else:
+            _ca = pl.get("xdxr") or ETF_CA_EVENTS
+            if Path(_ca).exists():
+                size_extra += ["--xdxr", str(_ca)]
+                keep["xdxr"] = str(_ca)
     if pl.get("capital"):                    # 同资金对照用（lot 取整粒度受资金规模影响）
         size_extra += ["--capital", str(float(pl["capital"]))]
     else:
