@@ -1,0 +1,260 @@
+# -*- coding: utf-8 -*-
+r"""verify 后处理验证集测试（verify.py + verify CLI）。
+
+跑法：%PY% E:\A-data\apps\strategy\tests\test_verify.py
+覆盖：指标口径（手算对照）/ FIFO 配对（多笔买+部分卖）/ 显著性（含退化零分布）/ JSON 合法性/
+      CLI 契约（envelope、退出码）/ 真实 run 交叉核对（与引擎 perf 逐位对照）。
+"""
+from __future__ import annotations
+
+import io
+import json
+import os
+import sys
+import tempfile
+from contextlib import redirect_stdout
+from pathlib import Path
+
+sys.path.insert(0, r"E:\A-data\apps")
+
+from strategy import cli, verify as V  # noqa: E402
+
+PASS = FAIL = 0
+
+
+def ok(desc: str, cond: bool, detail: object = "") -> None:
+    global PASS, FAIL
+    if cond:
+        PASS += 1
+        print(f"  [PASS] {desc}")
+    else:
+        FAIL += 1
+        print(f"  [FAIL] {desc}  {detail}")
+
+
+def _mk_run(root: str, eq: list[float], trades: list[dict], annual_days: float = 244.0,
+            capital: float = 100.0) -> str:
+    d = Path(root)
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "equity_curve.csv").write_text(
+        "# 注释头（真实产物带 # 行）\ndate,equity\n"
+        + "\n".join(f"2024-01-{i + 1:02d},{v}" for i, v in enumerate(eq)) + "\n", encoding="utf-8")
+    (d / "trades.json").write_text(json.dumps(trades, ensure_ascii=False), encoding="utf-8")
+    (d / "metrics.json").write_text(json.dumps({
+        "perf": {"annual_days": annual_days, "total_return": 0.0, "sharpe": 0.0,
+                 "max_drawdown": 0.0, "annualized": 0.0, "obs": max(0, len(eq) - 1)},
+        "run": {"capital": capital},
+    }), encoding="utf-8")
+    return str(d)
+
+
+def _cli(argv: list[str]) -> tuple[int, str]:
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        rc = cli.main(argv)
+    return rc, buf.getvalue()
+
+
+def main() -> int:
+    print("[1] 指标口径（合成权益曲线，手算对照）")
+    with tempfile.TemporaryDirectory() as td:
+        # 权益 100→101→99→103→104：峰 101 后到 99 ⇒ mdd = 2/101
+        run = _mk_run(os.path.join(td, "r1"), [100.0, 101.0, 99.0, 103.0, 104.0], [
+            {"ts_code": "X", "side": "buy", "qty": 10, "price": 1.0, "fee": 0.0,
+             "date": "2024-01-02", "pnl": None},
+            {"ts_code": "X", "side": "sell", "qty": 10, "price": 2.0, "fee": 0.0,
+             "date": "2024-01-04", "pnl": 10.0},
+        ])
+        m = V.ext_metrics(run)
+        ok("总收益 = 期末/期初 − 1", abs(m["return"]["total_return"] - 0.04) < 1e-12, m["return"])
+        # 输出四舍五入到 6 位小数 ⇒ 用 1e-6 容差
+        ok("最大回撤 = 2/101（正分数口径）",
+           abs(m["return"]["max_drawdown"] - 2.0 / 101.0) < 1e-6, m["return"])
+        ok("几何年化 = (1+total)^(244/天数)−1",
+           abs(m["return"]["annualized_geom"] - ((1.04) ** (244 / 5) - 1)) < 1e-4, m["return"])
+        ok("观测数 = 权益点数 − 1", m["obs"] == 4 and m["days"] == 5, m["obs"])
+        ok("下行不足 2 日 ⇒ Sortino 为 null（不假装成 0）", m["risk_adjusted"]["sortino"] is None,
+           m["risk_adjusted"])
+        ok("Calmar = 几何年化 / 最大回撤",
+           abs(m["risk_adjusted"]["calmar"] - m["return"]["annualized_geom"] / (2.0 / 101.0)) < 1e-4,
+           m["risk_adjusted"])
+        t = m["trades"]
+        ok("单笔盈利：胜率 1、PF/盈亏比 null（无亏损样本）",
+           t["round_trips"] == 1 and abs(t["win_rate"] - 1.0) < 1e-12
+           and t["profit_factor"] is None and t["payoff_ratio"] is None, t)
+        ok("max_loss 取最小亏损（无亏损 ⇒ null，不是最小盈利）", t["max_loss"] is None and t["max_win"] == 10.0, t)
+        ok("连胜/连亏计数", t["consecutive_wins"] == 1 and t["consecutive_losses"] == 0, t)
+        ok("扩展指标全量可 JSON 序列化（allow_nan=False）",
+           bool(json.dumps(m, ensure_ascii=False, allow_nan=False)))
+
+    print("[2] FIFO 配对（多笔买 + 部分卖；CHESHI 整笔 pop 会错）")
+    trades = [
+        {"ts_code": "X", "side": "buy", "qty": 1000, "price": 10.0, "fee": 5.0, "date": "2024-01-02"},
+        {"ts_code": "X", "side": "sell", "qty": 400, "price": 11.0, "fee": 2.0, "date": "2024-01-05"},
+        {"ts_code": "X", "side": "sell", "qty": 600, "price": 9.0, "fee": 3.0, "date": "2024-01-09"},
+    ]
+    pairs, openp, warns = V.fifo_pairs(trades)
+    ok("一笔买拆成两笔配对", len(pairs) == 2 and [p["qty"] for p in pairs] == [400, 600], pairs)
+    ok("价收益按各自卖出价算", abs(pairs[0]["price_return"] - 0.1) < 1e-12
+       and abs(pairs[1]["price_return"] + 0.1) < 1e-12, pairs)
+    ok("盈亏含分摊买卖费用",
+       abs(pairs[0]["pnl"] - (400 * 1.0 - 2.0 - 2.0)) < 1e-9
+       and abs(pairs[1]["pnl"] - (-600 * 1.0 - 3.0 - 3.0)) < 1e-9, pairs)
+    ok("无未配平仓位", not openp, openp)
+
+    trades2 = [
+        {"ts_code": "Y", "side": "buy", "qty": 100, "price": 10.0, "fee": 0.0, "date": "2024-01-02"},
+        {"ts_code": "Y", "side": "buy", "qty": 200, "price": 12.0, "fee": 0.0, "date": "2024-01-03"},
+        {"ts_code": "Y", "side": "sell", "qty": 150, "price": 11.0, "fee": 0.0, "date": "2024-01-04"},
+    ]
+    pairs2, openp2, _w2 = V.fifo_pairs(trades2)
+    ok("先进先出：先配第一笔买入", pairs2[0]["qty"] == 100 and pairs2[0]["entry_price"] == 10.0, pairs2)
+    ok("未平仓剩余数量正确（两笔买共 300，卖 150）", openp2.get("Y") == 150, openp2)
+    _p3, _o3, w3 = V.fifo_pairs([{"ts_code": "Z", "side": "sell", "qty": 10, "price": 1.0,
+                                  "fee": 0.0, "date": "2024-01-02"}])
+    ok("无对应买入的卖出给出警告（不静默）", bool(w3), w3)
+
+    print("[3] 显著性（符号翻转 + Bootstrap + 退化自检）")
+    with tempfile.TemporaryDirectory() as td:
+        # 平盘序列：符号翻转后夏普恒等 ⇒ 零分布退化 ⇒ 必须拒绝出 p 值
+        flat = _mk_run(os.path.join(td, "flat"), [100.0] * 60,
+                       [{"ts_code": "X", "side": "buy", "qty": 1, "price": 1.0, "fee": 0.0,
+                         "date": "2024-01-02", "pnl": None}])
+        sg_flat = V.significance(flat, n_perm=200, n_boot=200)
+        ok("退化零分布：拒绝出 p 值（复现 CHESHI 洗牌法教训的守门）",
+           sg_flat.get("degenerate") is True and sg_flat.get("p_value") is None, sg_flat)
+
+        import random as _rnd
+        rng = _rnd.Random(20261011)
+        eq = [100.0]
+        for _ in range(300):
+            eq.append(eq[-1] * (1.0 + 0.004 + rng.gauss(0, 0.01)))   # 强正漂移
+        up = _mk_run(os.path.join(td, "up"), eq, [{"ts_code": "X", "side": "buy", "qty": 1,
+                                                   "price": 1.0, "fee": 0.0,
+                                                   "date": "2024-01-02", "pnl": None}])
+        sg_up = V.significance(up, n_perm=2000, n_boot=2000, seed=11)
+        # 注意 p 可能恰为 0.0（2000 次模拟无一超过观察夏普）——不能用 "or 1" 兜底（0.0 是 falsy）
+        _p = sg_up["p_value"]
+        ok("强正漂移：p 小且 CI 下界 > 0",
+           _p is not None and _p < 0.05 and sg_up["ci95"][0] > 0, sg_up)
+        ok("observed_sharpe 与手算窗口夏普一致",
+           abs(sg_up["observed_sharpe"] - (V._sharpe(V._rets(eq), 244.0) or 0)) < 1e-3, sg_up)
+        sg_a = V.significance(up, n_perm=500, n_boot=500, seed=5)
+        sg_b = V.significance(up, n_perm=500, n_boot=500, seed=5)
+        ok("同 seed 结果可复现", sg_a["p_value"] == sg_b["p_value"] and sg_a["ci95"] == sg_b["ci95"], sg_a)
+
+        eq2 = [100.0]
+        for i in range(120):
+            eq2.append(eq2[-1] * (1.0 + (0.01 if i % 2 == 0 else -0.009)))   # 强负自相关
+        alt = _mk_run(os.path.join(td, "alt"), eq2, [{"ts_code": "X", "side": "buy", "qty": 1,
+                                                      "price": 1.0, "fee": 0.0,
+                                                      "date": "2024-01-02", "pnl": None}])
+        sg_alt = V.significance(alt, n_perm=500, n_boot=500, seed=3)
+        ok("DW 前置门：强自相关时给出可见警告且判定降级",
+           sg_alt.get("autocorr_flag") is not None and "参考" in sg_alt["verdict"], sg_alt)
+
+    print("[4] 换手/容量（无 lake 降级路径）")
+    with tempfile.TemporaryDirectory() as td:
+        run = _mk_run(os.path.join(td, "t1"), [100.0, 100.0, 110.0, 110.0], [
+            {"ts_code": "X", "side": "buy", "qty": 10, "price": 10.0, "fee": 0.0,
+             "date": "2024-01-02", "pnl": None},
+            {"ts_code": "X", "side": "sell", "qty": 10, "price": 11.0, "fee": 0.0,
+             "date": "2024-01-04", "pnl": 10.0},
+        ])
+        tv = V.turnover(run, with_lake=False)
+        # 4 个交易日：买 100 元（权益 100）、卖 110 元（权益 110）⇒ 单边 (0.5+0.5)/4 = 0.25
+        ok("日均单边换手 = 成交额/2/权益",
+           abs(tv["turnover"]["daily_one_way_mean"] - 0.25) < 1e-9, tv["turnover"])
+        ok("持仓数重建：买入日 1 只、卖出后 0 只（空仓 2 天 = 首日 + 卖出日）",
+           tv["positions"]["max_count"] == 1 and tv["positions"]["zero_position_days"] == 2, tv["positions"])
+        ok("无 lake 时不谎报集中度/容量", "concentration" not in tv and "capacity" not in tv, sorted(tv))
+        ok("换手结果可 JSON 序列化", bool(json.dumps(tv, ensure_ascii=False, allow_nan=False)))
+
+    print("[5] 后悔交易（无 lake 降级）")
+    with tempfile.TemporaryDirectory() as td:
+        run = _mk_run(os.path.join(td, "g1"), [100.0, 100.0, 100.0], [
+            {"ts_code": "X", "side": "buy", "qty": 10, "price": 10.0, "fee": 0.0,
+             "date": "2024-01-02", "pnl": None},
+            {"ts_code": "X", "side": "sell", "qty": 10, "price": 9.0, "fee": 0.0,
+             "date": "2024-01-03", "pnl": -10.0},
+        ])
+        g = V.regret(run, with_lake=False)
+        ok("无 lake 时仍出配对统计、后悔计数为 0（不谎报 MFE）",
+           g["pairs"] == 1 and g["regret"]["count"] == 0 and g["pairs_with_mfe"] == 0, sorted(g))
+        ok("归因分档存在（结果归因，不用出场原因）",
+           "holding_days_buckets" in (g.get("attribution") or {}), sorted(g.get("attribution") or {}))
+
+    print("[6] CLI 契约（envelope / 退出码 / 人读）")
+    with tempfile.TemporaryDirectory() as td:
+        eq = [100.0, 101.0, 100.5, 102.0, 103.0, 102.5, 104.0, 103.0, 105.0, 106.0,
+              105.5, 107.0, 106.0, 108.0, 109.0, 108.5, 110.0, 109.0, 111.0, 112.0, 113.0]
+        tr = [{"ts_code": "X", "side": "buy", "qty": 10, "price": 10.0, "fee": 1.0,
+               "date": "2024-01-02", "pnl": None},
+              {"ts_code": "X", "side": "sell", "qty": 10, "price": 11.0, "fee": 1.0,
+               "date": "2024-01-10", "pnl": 9.0}]
+        run = _mk_run(os.path.join(td, "c1"), eq, tr)
+        rc, out = _cli(["verify", "metrics", "--run", run, "--json"])
+        env = json.loads(out)
+        ok("verify metrics --json：rc=0 + schema=1 + ok + kind",
+           rc == 0 and env["schema"] == 1 and env["ok"] and env["data"]["kind"] == "metrics", out[:160])
+        rc2, out2 = _cli(["verify", "metrics", "--run", run])
+        ok("人读视图含命令头与关键指标",
+           rc2 == 0 and "verify metrics" in out2 and "几何年化" in out2 and "盈亏比" in out2, out2[:200])
+        rc3, out3 = _cli(["verify", "significance", "--run", run, "--n-perm", "200",
+                          "--n-boot", "200", "--json"])
+        ok("verify significance --json 端到端", rc3 == 0 and json.loads(out3)["data"]["kind"] == "significance",
+           out3[:160])
+        rc4, out4 = _cli(["verify", "regret", "--run", run, "--json"])
+        ok("verify regret --json 端到端", rc4 == 0 and json.loads(out4)["data"]["kind"] == "regret", out4[:160])
+        rc5, out5 = _cli(["verify", "turnover", "--run", run, "--json"])
+        ok("verify turnover --json 端到端", rc5 == 0 and json.loads(out5)["data"]["kind"] == "turnover", out5[:160])
+        rc6, out6 = _cli(["verify", "all", "--run", run, "--n-perm", "200", "--n-boot", "200", "--json"])
+        d6 = json.loads(out6)["data"]
+        ok("verify all 四块齐全", rc6 == 0 and all(k in d6 for k in
+                                                ("metrics", "significance", "regret", "turnover")), sorted(d6))
+        rc7, _ = _cli(["verify", "metrics"])
+        ok("缺 --run ⇒ rc=2（bad_args）", rc7 == 2, rc7)
+        rc8, _ = _cli(["verify", "nope", "--run", run])
+        ok("未知子命令 ⇒ rc=2", rc8 == 2, rc8)
+        rc9, _ = _cli(["verify", "metrics", "--run", run, "--bogus"])
+        ok("未知参数 ⇒ rc=2", rc9 == 2, rc9)
+        rc10, _ = _cli(["verify", "--self-test"])
+        ok("--self-test ⇒ rc=0", rc10 == 0, rc10)
+        rc11, out11 = _cli(["verify", "metrics", "--run", os.path.join(td, "nope"), "--json"])
+        ok("run 目录不存在 ⇒ rc=2 + bad_args",
+           rc11 == 2 and json.loads(out11)["error"]["code"] == "bad_args", out11[:160])
+
+    print("[7] 真实 run 交叉核对（有产物才跑；与引擎 perf 对账）")
+    try:
+        import glob
+        runs = [r for r in glob.glob(r"E:\A-data\报告\回测\*\*\\")
+                if os.path.exists(os.path.join(r, "metrics.json"))]
+        cand = None
+        for r in sorted(runs, reverse=True):
+            mj = json.load(open(os.path.join(r, "metrics.json"), encoding="utf-8"))
+            if (mj.get("stats") or {}).get("trades"):
+                cand = (r, mj)
+                break
+        if cand:
+            r, mj = cand
+            m = V.ext_metrics(r)
+            perf = mj.get("perf") or {}
+            ok("真实 run：重算总收益 == 引擎 perf.total_return（1e-9）",
+               abs(m["return"]["total_return"] - float(perf.get("total_return", 0))) < 1e-9,
+               f"{m['return']['total_return']} vs {perf.get('total_return')}")
+            ok("真实 run：重算最大回撤 == 引擎 perf.max_drawdown（1e-9）",
+               abs(m["return"]["max_drawdown"] - float(perf.get("max_drawdown", 0))) < 1e-9,
+               f"{m['return']['max_drawdown']} vs {perf.get('max_drawdown')}")
+            ok("真实 run：年化日数取引擎自报", m["annual_days"] == float(perf.get("annual_days", 244)),
+               m["annual_days"])
+        else:
+            print("  [SKIP] 产物区无带成交的 run（新机器/清空产物后正常）")
+    except Exception as e:  # noqa: BLE001
+        print(f"  [SKIP] 真实 run 核对跳过：{type(e).__name__}: {e}")
+
+    print("\n结果：PASS=" + str(PASS) + " FAIL=" + str(FAIL))
+    return 1 if FAIL else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -88,6 +88,18 @@ step backtest 自动管线（payload 带 strategy/bars 时）：
   python -m strategy study trades --run <run目录> [--bars base.parquet] [--out x.csv] [--json]
       run 产物 trades.json → FIFO 买卖对（持有时间/盈亏清单/胜率）
 
+后处理验证集（2026-10-11；移植自 CHESHI bt/ 工具箱，口径本地化见 verify.py 头部）：
+  python -m strategy verify metrics      --run <run目录> [--annual-days N] [--json]
+  python -m strategy verify significance --run <run目录> [--n-perm N] [--n-boot N] [--seed S] [--json]
+  python -m strategy verify regret       --run <run目录> [--min-profit 0.01] [--json]
+  python -m strategy verify turnover     --run <run目录> [--json]
+  python -m strategy verify all          --run <run目录> [--json]
+  python -m strategy verify --self-test
+      只读产物 + 只读 lake，不重跑回测：metrics=Sortino/Calmar/Sterling/盈亏比/连胜连亏；
+      significance=符号翻转 p 值 + Bootstrap 95%CI + DW 前置门；regret=FIFO 逐笔配对 + 持有期
+      MFE/MAE + 后悔交易占比与止盈线指引；turnover=换手/持仓数/集中度/容量占比。
+      ⚠️ 年化日数取引擎自报（A股 244 / 加密 365）；全部分量按**窗口口径**（equity_curve.csv）。
+
 验收 oracle（收益率路径；2026-09-30 CLI 审计 P2-7 补 CLI——此前只能 import）：
   python -m strategy returns --bars base.parquet --weights w.parquet
                              [--price-col close] [--initial 1.0] [--annual-days 365]
@@ -238,6 +250,8 @@ def _print_human(cmd: str, data: dict[str, Any]) -> None:
               f"回撤 {-(m.get('max_drawdown') or 0) * 100:.2f}%")
         if data.get("out_csv"):
             print(f"  明细 {data['out_csv']}")
+    elif cmd.startswith("verify"):
+        _print_verify(data)
     elif cmd == "runs list":
         rows = data.get("runs") or []
         print(f"产物区 {data.get('root')}"
@@ -262,6 +276,132 @@ def _print_human(cmd: str, data: dict[str, Any]) -> None:
         for r in rows:
             print(f"  #{r['seq']:>4} r{r.get('round')} {r.get('actor')}/{r.get('source'):<6} "
                   f"{r.get('kind'):<20} {_short(r.get('payload'))}")
+    else:
+        print(json.dumps(data, ensure_ascii=False, indent=1))
+
+
+def _dw(s: Any) -> int:
+    """显示宽度：东亚宽/全角字符算 2（硬性约定 3 —— 中文对齐不能用 len()）。"""
+    import unicodedata
+    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in str(s))
+
+
+def _pad(s: Any, width: int, right: bool = False) -> str:
+    gap = max(0, width - _dw(s))
+    return (" " * gap + str(s)) if right else (str(s) + " " * gap)
+
+
+def _vpct(v: Any, signed: bool = True) -> str:
+    if not isinstance(v, (int, float)):
+        return "—"
+    return f"{v * 100:+.2f}%" if signed else f"{v * 100:.2f}%"
+
+
+def _vnum(v: Any, digits: int = 3) -> str:
+    return "—" if not isinstance(v, (int, float)) else f"{v:.{digits}f}"
+
+
+def _print_verify(data: dict[str, Any]) -> None:
+    """verify 的人读视图（三形态之一；与 --json 同一份数据，界面层零业务逻辑）。"""
+    kind = data.get("kind")
+    if kind == "all":
+        first = True
+        for sec in ("metrics", "significance", "regret", "turnover"):
+            sub = data.get(sec)
+            if isinstance(sub, dict):
+                if not first:
+                    print()
+                first = False
+                _print_verify({**sub, "kind": sec, "run_dir": data.get("run_dir")})
+        return
+    run = os.path.basename(str(data.get("run_dir") or "").rstrip("\\/")) or "?"
+    if kind == "metrics":
+        r = data["return"]
+        ra = data["risk_adjusted"]
+        t = data["trades"]
+        ep = data.get("engine_perf") or {}
+        p = data.get("period") or {}
+        print(f"verify metrics  {run}")
+        print(f"  区间 {p.get('start')}~{p.get('end')}（{data['days']} 天 / {data['obs']} 个收益观测，"
+              f"年化 {data['annual_days']:.0f} 日）")
+        print(f"  窗口口径  总收益 {_vpct(r['total_return'])}   几何年化 {_vpct(r['annualized_geom'])}   "
+              f"算术年化 {_vpct(r['annualized_arith'])}   最大回撤 {_vpct(r['max_drawdown'], False)}   "
+              f"平均回撤 {_vpct(r['avg_drawdown_window'], False)}")
+        print(f"  引擎口径  总收益 {_vpct(ep.get('total_return'))}   年化 {_vpct(ep.get('annualized'))}   "
+              f"回撤 {_vpct(ep.get('max_drawdown'), False)}   夏普 {_vnum(ep.get('sharpe'), 4)}"
+              f"（整段 bars，obs={ep.get('obs')}）")
+        print(f"  风险调整  Sortino {_vnum(ra['sortino'])}   Calmar {_vnum(ra['calmar'])}   "
+              f"Sterling {_vnum(ra['sterling'])}（下行观测 {ra['downside_obs']}）")
+        print(f"  逐笔      {t['round_trips']} 回合   胜率 {_vpct(t['win_rate'], False)}   "
+              f"盈亏比 {_vnum(t['payoff_ratio'])}   PF {_vnum(t['profit_factor'])}   "
+              f"均盈 {t['avg_win']} / 均亏 {t['avg_loss']}")
+        print(f"            最大连胜 {t['consecutive_wins']} / 最大连亏 {t['consecutive_losses']}"
+              f"   最大单笔盈 {t['max_win']} / 亏 {t['max_loss']}")
+    elif kind == "significance":
+        ci = data.get("ci95")
+        print(f"verify significance  {run}")
+        print(f"  窗口夏普 {_vnum(data.get('observed_sharpe'), 4)}"
+              f"（{data['obs']} obs，年化 {data['annual_days']:.0f} 日）"
+              f"   p = {data.get('p_value')}   "
+              f"95%CI [{_vnum(ci[0], 4) if ci else '—'}, {_vnum(ci[1], 4) if ci else '—'}]   "
+              f"DW {_vnum(data.get('dw'))}")
+        print(f"  判定  {data.get('verdict')}")
+        if data.get("autocorr_flag"):
+            print(f"  ⚠ {data['autocorr_flag']}")
+        if data.get("reason"):
+            print(f"  ⚠ {data['reason']}")
+    elif kind == "regret":
+        reg = data.get("regret") or {}
+        np_ = data.get("never_profit_loss") or {}
+        h = data.get("holding_return") or {}
+        print(f"verify regret  {run}")
+        if not data.get("pairs"):
+            print(f"  {data.get('verdict')}")
+            return
+        print(f"  配对 {data['pairs']} 笔（MFE 可算 {data.get('pairs_with_mfe')}）   "
+              f"未平仓 {sum((data.get('open_positions') or {}).values())} 股"
+              f"{('  ⚠ ' + str(data['warnings'][:2])) if data.get('warnings') else ''}")
+        print(f"  后悔交易 {reg.get('count')} 笔（占全部 {_vpct(reg.get('ratio_of_all'), False)}，"
+              f"占亏损笔 {_vpct(reg.get('ratio_of_losers'), False)}）"
+              f"   平均曾涨 {_vpct(reg.get('mean_mfe'))}   平均最终 {_vpct(reg.get('mean_final_return'))}")
+        print(f"  从未浮盈的亏损 {np_.get('count')} 笔（{_vpct(np_.get('ratio_of_all'), False)}）"
+              f"   持有期 MFE 均值 {_vpct(h.get('mean_mfe'))} / MAE 均值 {_vpct(h.get('mean_mae'))}")
+        att = data.get("attribution") or {}
+        hb = att.get("holding_days_buckets") or {}
+        rb = att.get("return_buckets") or {}
+        print("  持有期分档  " + "   ".join(f"{k} {v}" for k, v in hb.items()))
+        print("  收益分档    " + "   ".join(f"{k} {v}" for k, v in rb.items()))
+        tp = data.get("take_profit_table") or []
+        if tp:
+            print("  " + _pad("止盈线", 8) + _pad("触发后悔交易", 14) + _pad("占后悔笔", 10)
+                  + _pad("平均较实际增益", 16) + "组合均摊")
+            for row in tp:
+                print("  " + _pad(_vpct(row["line"], False), 8)
+                      + _pad(f"{row['hit_pairs']} 笔", 14)
+                      + _pad(_vpct(row["hit_ratio_of_regret"], False), 10)
+                      + _pad(_vpct(row["avg_gain_vs_actual"]), 16)
+                      + _vpct(row["portfolio_avg_delta"]))
+            print("  ⚠ 反事实估计：假设止盈线精确成交、不计滑点与跳空（偏乐观上界）")
+    elif kind == "turnover":
+        tv = data["turnover"]
+        po = data["positions"]
+        print(f"verify turnover  {run}")
+        print(f"  换手  日均单边 {_vpct(tv['daily_one_way_mean'], False)}   "
+              f"年化单边 {_vpct(tv['annualized_one_way'], False)}   "
+              f"有成交 {tv['days_with_trades']}/{data['days']} 天   最大单日 {_vpct(tv['max_daily_one_way'], False)}")
+        print(f"  持仓  均值 {_vnum(po['mean_count'], 2)} 只（活跃日均 {_vnum(po['mean_count_when_active'], 2)}）"
+              f"   最多 {po['max_count']}   P95 {po['p95_count']}   空仓 {po['zero_position_days']} 天")
+        c = data.get("concentration")
+        if c:
+            print(f"  集中度  top1 {_vpct(c['top1_mean'], False)}   top3 {_vpct(c['top3_mean'], False)}   "
+                  f"HHI {_vnum(c['hhi_mean'], 4)}（{c['days_measured']} 天）")
+        cap = data.get("capacity")
+        if cap:
+            print(f"  容量  占当日成交额 P50 {cap['share_of_daily_amount_p50'] * 100:.4f}%   "
+                  f"P95 {cap['share_of_daily_amount_p95'] * 100:.4f}%   最大 {cap['share_of_daily_amount_max'] * 100:.4f}%"
+                  f"   超 10% 的观测 {cap['days_over_10pct']} 个")
+        if data.get("lake_error"):
+            print(f"  ⚠ lake 取数失败，集中度/容量缺省：{data['lake_error']}")
     else:
         print(json.dumps(data, ensure_ascii=False, indent=1))
 
@@ -308,7 +448,7 @@ def main(argv: list[str] | None = None) -> int:
         print(USAGE)
         return 0 if argv else 2
 
-    cmd = (" ".join(argv[:2]) if len(argv) >= 2 and argv[0] in ("loop", "runs", "study")
+    cmd = (" ".join(argv[:2]) if len(argv) >= 2 and argv[0] in ("loop", "runs", "study", "verify")
            else (argv[0] if argv else ""))
     try:
         if len(argv) >= 2 and argv[0] == "loop":
@@ -317,6 +457,8 @@ def main(argv: list[str] | None = None) -> int:
             return _runs(argv[1:], cmd, as_json)
         if len(argv) >= 2 and argv[0] == "study":
             return _study(argv[1:], cmd, as_json)
+        if len(argv) >= 2 and argv[0] == "verify":
+            return _verify(argv[1:], cmd, as_json)
         if argv and argv[0] == "snapshot":
             return _snapshot(argv[1:], cmd, as_json)
         if argv and argv[0] == "backtest":
@@ -797,6 +939,71 @@ def _study(args: list[str], cmd: str, as_json: bool) -> int:
         data.pop("pairs", None)          # 人读/JSON 不带全量明细（CSV 里有）
     else:
         raise BadArgs(f"未知 study 子命令 {act}（events/trades）")
+    _ok(cmd, data, as_json)
+    return 0
+
+
+def _verify(args: list[str], cmd: str, as_json: bool) -> int:
+    r"""后处理验证集（verify）—— 移植自 CHESHI bt/ 工具箱并按本仓口径本地化（2026-10-11）。
+
+    只读产物 + 只读 lake，**不重跑回测**：metrics（扩展指标）/ significance（显著性）/
+    regret（后悔交易）/ turnover（换手容量）。口径与本地化差异见 verify.py 模块 docstring。
+    """
+    if args and args[0] == "--self-test":
+        from .verify import _self_test
+        return _self_test()
+    if not args or args[0].startswith("-"):
+        raise BadArgs("verify 缺少子命令（metrics/significance/regret/turnover/all）")
+    act, rest = args[0], args[1:]
+    opts: dict[str, str] = {}
+    i = 0
+    while i < len(rest):
+        k = rest[i]
+        if k in ("--run", "--min-profit", "--n-perm", "--n-boot", "--seed", "--annual-days"):
+            opts[k] = _get(rest, k, i)
+            i += 2
+        elif k == "--self-test":
+            from .verify import _self_test
+            return _self_test()
+        elif k.startswith("-"):
+            raise BadArgs(f"未知参数 {k}")
+        else:
+            raise BadArgs(f"多余的位置参数 {k!r}")
+
+    def _num(key: str, default):
+        v = opts.get(key)
+        if v in (None, ""):
+            return default
+        try:
+            return float(v)
+        except ValueError:
+            raise BadArgs(f"{key} 须为数值，得到 {v!r}") from None
+
+    if not opts.get("--run"):
+        raise BadArgs("verify 缺少 --run <run目录>（python -m strategy --help）")
+    run = opts["--run"]
+    nd = _num("--annual-days", None)
+    from . import verify as V
+    try:
+        if act == "metrics":
+            data = V.ext_metrics(run, nd)
+        elif act == "significance":
+            data = V.significance(run, int(_num("--n-perm", 10000)), int(_num("--n-boot", 10000)),
+                                  int(_num("--seed", 42)), nd)
+        elif act == "regret":
+            data = V.regret(run, _num("--min-profit", 0.01))
+        elif act == "turnover":
+            data = V.turnover(run, nd)
+        elif act == "all":
+            data = V.verify_all(run, int(_num("--n-perm", 10000)), int(_num("--n-boot", 10000)),
+                                int(_num("--seed", 42)), _num("--min-profit", 0.01), nd)
+        else:
+            raise BadArgs(f"未知 verify 子命令 {act}（metrics/significance/regret/turnover/all）")
+    except BadArgs:
+        raise
+    except FileNotFoundError as e:
+        raise BadArgs(str(e)) from None
+    data["kind"] = act
     _ok(cmd, data, as_json)
     return 0
 

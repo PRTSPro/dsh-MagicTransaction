@@ -56,6 +56,11 @@ SUITES = [
     # 同一因子两套实现必须排序等价；数值差异（zscore）显式验等式，防止跨系统串口径。
     ("etf_factor_parity", "test_etf_factor_parity.py",
      "B1 口径对拍：策略层 fin_sql ↔ zoo DSL（排序等价 + zscore 等式）"),
+    # 2026-10-11：移植 CHESHI（D:CHESHI）bt/ 工具箱的后处理验证集 verify ——
+    # 指标口径（Sortino/Calmar/Sterling/盈亏比）/ FIFO 逐笔配对 / 显著性（含退化零分布守门）/
+    # 换手容量；含与引擎 perf 的真实 run 对账（总收益、最大回撤逐位一致）。
+    ("verify", "test_verify.py",
+     "后处理验证集（verify：指标/配对/显著性/换手 + CLI 契约 + 真实 run 对账）"),
 ]
 
 
