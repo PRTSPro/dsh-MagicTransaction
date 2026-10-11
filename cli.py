@@ -652,6 +652,12 @@ def cmd_undo(opts: dict, as_json: bool) -> int:
         return _fail("undo", "bad_args",
                      f"命中 {len(res['matched'])} 笔，不足以唯一定位：{detail}（补 --side/--price/--qty 缩窄）",
                      as_json, 2)
+    # 🔴 LV-01（2026-10-11）：删除前下游校验不过 ⇒ 拒绝（台账未动，rc=1）。
+    if res.get("blocked"):
+        return _fail("undo", "rejected",
+                     f"删除将使台账变坏账，已拒绝：{res['blocked']}"
+                     f"（先撤销依赖这笔成交的后续卖单，或用 corrections 审计）",
+                     as_json, 1)
     m = res["matched"][0]
     after = store.positions(book)
     cash = store.cash_series(book)

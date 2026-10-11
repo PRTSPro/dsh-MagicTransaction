@@ -369,15 +369,36 @@ def delete_fill(strategy: str, ts_code: str, side: str | None = None, date: str 
                     "qty": int(r[4]), "fee": float(r[5]), "note": r[6], "created_at": r[7]} for r in rows]
         if len(matched) != 1 or dry_run:
             return {"matched": matched, "deleted": 0, "dry_run": bool(dry_run),
-                    "ambiguous": len(matched) != 1}
+                    "ambiguous": len(matched) != 1, "blocked": None}
         m = matched[0]
+        # 🔴 LV-01（2026-10-11 全项目深度review，high）：真删之前**先验下游** ——
+        # 修复前先 DELETE 后（cli）才算 positions，若后续已有同代码卖单引用这笔买单，
+        # 删除后净持仓变负，台账先变坏账才被人看见。现口径：把这笔成交从序列里
+        # 拿掉后按日期重放净持仓，任一时点 <0 ⇒ 拒绝删除（rc=1 rejected），台账不动。
+        rows2 = con.execute(
+            "SELECT side, CAST(date AS VARCHAR), qty, CAST(created_at AS VARCHAR) FROM fills "
+            "WHERE strategy=? AND ts_code=? ORDER BY date, created_at",
+            [strategy, m["ts_code"]]).fetchall()
+        seq = [r for r in rows2
+               if not (r[0] == m["side"] and r[1] == m["date"] and int(r[2]) == m["qty"]
+                       and r[3] == m["created_at"])]
+        net, blocked = 0, None
+        for r in seq:
+            net += int(r[2]) if r[0] == "buy" else -int(r[2])
+            if net < 0:
+                blocked = f"删除后 {r[1]} 的 {r[0]} {r[2]} 股将使 {m['ts_code']} 净持仓变 {net}"
+                break
+        if blocked:
+            return {"matched": matched, "deleted": 0, "dry_run": False,
+                    "ambiguous": False, "blocked": blocked}
         con.execute("DELETE FROM fills WHERE strategy=? AND ts_code=? AND side=? "
                     "AND date=CAST(? AS DATE) AND abs(price-?)<1e-9 AND qty=? AND CAST(created_at AS VARCHAR)=?",
                     [strategy, m["ts_code"], m["side"], m["date"], m["price"], m["qty"], m["created_at"]])
         con.execute("INSERT INTO corrections VALUES (?,?,?,CAST(? AS DATE),?,?,?,?,?,?,?)",
                     [strategy, m["ts_code"], m["side"], m["date"], m["price"], m["qty"], m["fee"],
                      m["note"], reason, m["created_at"], _now()])
-        return {"matched": matched, "deleted": 1, "dry_run": False, "ambiguous": False}
+        return {"matched": matched, "deleted": 1, "dry_run": False, "ambiguous": False,
+                "blocked": None}
 
 
 def corrections(strategy: str | None = None, limit: int = 50) -> list:

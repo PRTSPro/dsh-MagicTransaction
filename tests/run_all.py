@@ -293,6 +293,25 @@ def t_undo_correction():
 
 
 @case
+def t_undo_blocks_downstream():
+    """🔴 LV-01（2026-10-11 全项目深度review）：删除被后续卖单依赖的买单必须被拒 ——
+    修复前先 DELETE 后（cli）才报 positions，台账先变坏账。修后：删除前重放净持仓，
+    任一时点 <0 ⇒ blocked、台账不动（rc=1 rejected 由 cli 映射）。"""
+    store.ensure_account("t_ud2", 100000.0)
+    store.add_fill("t_ud2", "000001.SZ", "buy", "2026-09-09", 10.0, 1000)
+    store.add_fill("t_ud2", "000001.SZ", "sell", "2026-09-10", 11.0, 1000)
+    r = store.delete_fill("t_ud2", "000001.SZ", date="2026-09-09", dry_run=False)
+    assert r["deleted"] == 0 and r.get("blocked"), r
+    assert len(store.fills("t_ud2")) == 2, "台账必须原封不动"
+    # 先撤卖单（删除卖单只会抬净持仓，不构成下游依赖）⇒ 买单随后可正常撤
+    r2 = store.delete_fill("t_ud2", "000001.SZ", date="2026-09-10", dry_run=False)
+    assert r2["deleted"] == 1 and not r2.get("blocked"), r2
+    r3 = store.delete_fill("t_ud2", "000001.SZ", date="2026-09-09", dry_run=False)
+    assert r3["deleted"] == 1 and not r3.get("blocked"), r3
+    assert store.positions("t_ud2") == [], store.positions("t_ud2")
+
+
+@case
 def t_account_provenance():
     """账户必须记住"怎么建的"（策略文件/池/参数）—— run --all 靠它复现每个账本。"""
     store.ensure_account("t9", 50000.0, strategy_file=r"E:\x\b2_lowvol.py",
@@ -558,7 +577,8 @@ def main(argv: list[str]) -> int:
     print(f"apps/live 测试（{'full' if full else '快档'}；隔离目录 {_TMP}）")
     fast = [t_store_roundtrip, t_idempotent_logs, t_report_build, t_account_provenance,
             t_aggregate_day, t_partial_flag, t_daily_guard, t_freeze_roundtrip,
-            t_sheet_merges, t_reconcile_detects, t_undo_correction]
+            t_sheet_merges, t_reconcile_detects, t_undo_correction,
+            t_undo_blocks_downstream]
     for t in fast:
         t()
     if full:
