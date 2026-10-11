@@ -261,6 +261,32 @@ def _emit_report(res: dict, *, strat, strategy_path: str, bars: str, out_dir, pl
               file=sys.stderr)
 
 
+def _patch_sizing_ref(run_dir: "str | None", meta: dict) -> None:
+    """把「权益反馈轮」信息补进产物（run.json / metrics.json）。
+
+    产物由**最后一轮**写出，而反馈轮次信息在它之后才知道 ⇒ 显式回填（原子写）。
+    复现凭据必须自证"这次的目标金额是按哪一轮的权益算的"——否则事后无法分辨
+    某次 run 用的是 NAV 代理（近似）还是实际权益（精确）。
+    """
+    if not run_dir:
+        return
+    import json
+    import os
+    for name in ("run.json", "metrics.json"):
+        p = Path(run_dir) / name
+        if not p.exists():
+            continue
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+            d["sizing_ref"] = meta
+            tmp = p.with_suffix(p.suffix + ".tmp")
+            tmp.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
+            os.replace(tmp, p)
+        except Exception as e:                       # noqa: BLE001 —— 回填失败不阻断
+            print(f"[warn] sizing_ref 回填 {name} 失败：{type(e).__name__}: {e}",
+                  file=sys.stderr)
+
+
 def _capital_effective(engine_json: dict) -> float | None:
     """引擎**自报的生效 capital**（`config.capital`）。
 
@@ -304,6 +330,61 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     if pl.get("universe"):
         # 池覆盖（2026-09-27）：换池 = 调用侧一行参数（kline 源按此解析成分；快照源不受影响）
         strat.config["universe"] = list(pl["universe"])
+    # 目标金额口径的**权益反馈通道**（2026-10-11）：管线把上一轮的**实际权益**（parquet 路径）
+    # 注入 params，策略侧 `p.get("equity_ref")` 读取；未注入时策略用自己的近似口径（NAV 代理）。
+    # 🔴 必须写 `strat.config["params"]`（= 模块级 `CONFIG["params"]` 本体）：
+    #   `strat.params` 是**副本**（loader L114 `return dict(...)`），而策略读的是
+    #   `p = CONFIG["params"]` ⇒ 写副本是**惰性注入**（实测：机制"跑了"、轮次与指纹都记了，
+    #   但 qty 逐值不变、结果与关闭时逐位相同 —— 与本仓"惰性参数"是同一类静默失效）。
+    if pl.get("equity_ref"):
+        strat.config.setdefault("params", {})["equity_ref"] = str(pl["equity_ref"])
+
+    # ---- 目标金额口径：**权益反馈轮**（2026-10-11 新增，opt-in） ----
+    # 问题：引擎买入口径 = 「可用现金 × 比例」**逐笔顺序扣减** ⇒ 表达不了目标权重/等权组合
+    # （实测 8 只组合 top1 权重 0.80、top3 0.95；同一份信号换 prio 从 −12% 摆到 +107%）。
+    # 正解是策略侧输出 `qty`（显式股数，引擎支持），但**单遍路径没有账户态** ⇒ 目标金额
+    # 只能估（NAV 代理）—— 实测残留 7 笔"资金不足"拒单、权重偏离（top1 0.14 vs 目标 0.125）。
+    # 本机制：策略声明 `CONFIG["sizing_ref"]="equity"` ⇒ 管线先跑一轮（近似），把该轮引擎
+    # 返回的逐日权益写成 parquet，注入 `params["equity_ref"]` 再跑一轮 ⇒ **每个调仓日的
+    # 目标金额按实际权益算**（代理误差归零）。中间轮 `report_root=None`（只做反馈、不污染
+    # 产物区），最后一轮正常落盘；轮次与决策指纹进产物 `sizing_ref`（可自证收敛与否）。
+    # ⚠️ 缺省不启用（策略未声明即不走这里）⇒ 既有 run 逐位不变。
+    _sr = strat.config.get("sizing_ref")
+    _n_sr = int(pl.get("sizing_ref_rounds") or 2)
+    if _sr and pl.get("equity_ref") is None and not pl.get("_sizing_inner") and _n_sr >= 2:
+        _scratch = Path(out_dir) / "_sizing_ref"
+        _scratch.mkdir(parents=True, exist_ok=True)
+        _log: list[dict[str, Any]] = []
+        _ref: str | None = None
+        _res: dict[str, Any] | None = None
+        for _r in range(1, _n_sr + 1):
+            _inner = dict(pl)
+            _inner["_sizing_inner"] = True
+            _inner["sizing_ref_rounds"] = 1
+            if _ref:
+                _inner["equity_ref"] = _ref
+            if _r < _n_sr:
+                _inner["out_dir"] = str(_scratch)
+                _inner["report_root"] = None        # 中间轮不落产物区（只做反馈）
+            _res = run_backtest_pipeline(_inner)
+            _dig = _decisions_digest(pd.read_parquet(_res["decisions"]))
+            _log.append({"round": _r, "digest": _dig[:16],
+                         "equity_rows": len(_res.get("equity") or []),
+                         "rejects": int((_res.get("stats") or {}).get("rejects") or 0)})
+            if _r >= _n_sr:
+                break
+            _eq = _res.get("equity") or []
+            if len(_eq) < 2:
+                raise BadArgs(f"sizing_ref={_sr!r}：引擎未返回权益序列（无法反馈目标金额口径）")
+            _ref = str(_scratch / f"equity_ref_r{_r}.parquet")
+            pd.DataFrame({"time": pd.to_datetime([e[0] for e in _eq]),
+                          "equity": [float(e[1]) for e in _eq]}).to_parquet(_ref, index=False)
+        assert _res is not None
+        _meta = {"declared": str(_sr), "rounds": len(_log), "log": _log, "ref": _ref,
+                 "converged": len(_log) >= 2 and _log[-1]["digest"] == _log[-2]["digest"]}
+        _res["sizing_ref"] = _meta
+        _patch_sizing_ref(_res.get("run_dir"), _meta)
+        return _res
     # 🔴 **代码缺省必须等于《契约速查》的五件套**（2026-10-03 review MINE-01）：
     # 旧实现写死 `pl.get("fill_mode","close")` / `pl.get("defer_max",0)` —— 与文档口径
     # （`next_open` / `3`）**相反**，而产物又只记"传入值" ⇒ 漏传即静默换口径。

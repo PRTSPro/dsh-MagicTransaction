@@ -6,7 +6,8 @@ r'''回测 CLI（python -m strategy backtest）与管线自建 ind 快照的验�
 其中 5 个是在补框架本该给的东西）。本套件钉死三件事：
   ① CLI 门面：参数校验 / 退出码 / envelope / help / 人读视图；
   ② 端到端：CLI → 管线 → 引擎 → 九件套产物（含 window_perf / benchmarks / funnel 新块）；
-  ③ manage 两遍路径的 **ind 快照由管线自建**（消灭调用侧 prep_ind），且与显式 --ind 逐位一致。
+  ③ manage 两遍路径的 **ind 快照由管线自建**（消灭调用侧 prep_ind），且与显式 --ind 逐位一致；
+  ④ 权益反馈轮（sizing_ref，2026-10-11）：opt-in、真跑两轮、反馈非惰性、产物可自证。
 
 ⚠️ 本套件要真业务库（2 只裸代码 × 1 个月窗口），与 test_crypto_manage 同属「真跑一次」档。
 跑法：python apps/strategy/tests/test_backtest_cli.py
@@ -223,6 +224,38 @@ def main() -> int:
                 msg = f'{type(e).__name__}: {e}'
                 ok('财务类 fin_sql：至少不是「表不存在」（环境装配已生效）',
                    'does not exist' not in msg, msg[:200])
+
+    with tempfile.TemporaryDirectory() as root2:
+        print('[6] 权益反馈轮（sizing_ref：opt-in / 非惰性 / 产物可自证）')
+        # 2026-10-11 新增能力：策略声明 CONFIG["sizing_ref"]="equity" 后，管线先跑一轮取
+        # **实际权益**、再按实际权益定股数（qty 协议的目标金额口径）。三条判据：
+        #   ① 真跑两轮；② **反馈真的改变了 qty**（两轮决策指纹不同）—— 防"注入写进
+        #   `strat.params` 副本"这类**惰性注入**（实测踩到：机制跑了、轮次也记了，qty 逐值不变）；
+        #   ③ 关闭开关（--sizing-ref-rounds 1）时机制完全不介入。
+        SR = os.path.join(HERE, 'fixtures', 't_cli_sizing_ref.py')
+        rc, out = run_cli(['backtest', '--strategy', SR, '--start', '20260901', '--end', '20260930',
+                           '--out-dir', os.path.join(root2, 'w_sr'),
+                           '--sizing-ref-rounds', '2', '--json'])
+        ok('声明 sizing_ref 的策略可跑（rc=0）', rc == 0, out.strip()[-300:])
+        if rc == 0:
+            dsr = _env(out).get('data') or {}
+            sr = dsr.get('sizing_ref') or {}
+            ok('权益反馈轮跑了两轮', sr.get('rounds') == 2, sr)
+            log = sr.get('log') or []
+            ok('反馈真的改变了 qty（两轮决策指纹不同）—— 防惰性注入',
+               len(log) == 2 and log[0].get('digest') != log[1].get('digest'), log)
+            rd = dsr.get('run_dir')
+            rj = {}
+            if rd:
+                with open(os.path.join(rd, 'run.json'), encoding='utf-8') as fh:
+                    rj = json.load(fh)
+            ok('产物自证用了哪一轮权益（run.json 有 sizing_ref）',
+               bool(rj.get('sizing_ref')), list(rj.keys())[:6])
+        rc, out = run_cli(['backtest', '--strategy', SR, '--start', '20260901', '--end', '20260930',
+                           '--out-dir', os.path.join(root2, 'w_sr1'),
+                           '--sizing-ref-rounds', '1', '--json'])
+        ok('--sizing-ref-rounds 1 ⇒ 机制完全不介入（无 sizing_ref，既有 run 逐位不变）',
+           rc == 0 and (_env(out).get('data') or {}).get('sizing_ref') is None, out.strip()[-200:])
 
     print(f'\n结果：PASS={PASS} FAIL={FAIL}')
     return 1 if FAIL else 0

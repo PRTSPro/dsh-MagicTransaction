@@ -360,7 +360,8 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
             strs[k] = _get(args, k, i)
             given.add(k)
             i += 2
-        elif k in ("--defer-max", "--capital", "--converge", "--max-positions"):
+        elif k in ("--defer-max", "--capital", "--converge", "--max-positions",
+                   "--sizing-ref-rounds"):
             try:
                 nums[k] = float(_get(args, k, i))
             except ValueError:
@@ -414,6 +415,10 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
         raise BadArgs(f"--capital 须为正，得到 {capital}")
     if defer_max < 0 or converge < 1:
         raise BadArgs(f"--defer-max 须 ≥0、--converge 须 ≥1（得到 {defer_max} / {converge}）")
+    # 权益反馈轮（2026-10-11）：策略声明 CONFIG["sizing_ref"] 时才生效；1 = 关闭（单轮近似口径）。
+    _sr_rounds = int(nums.get("--sizing-ref-rounds", 2.0))
+    if _sr_rounds < 1:
+        raise BadArgs(f"--sizing-ref-rounds 须 ≥1（1 = 关闭反馈轮），得到 {_sr_rounds}")
     cli_defaulted = [n for n, f in (("fill_mode", "--fill-mode"), ("sell_fill", "--sell-fill"),
                                      ("defer_max", "--defer-max"), ("capital", "--capital"),
                                      ("converge", "--converge")) if f not in given
@@ -424,6 +429,7 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
         "fill_mode": fill_mode, "sell_fill": sell_fill, "defer_max": defer_max,
         "capital": capital, "converge": converge, "mode": mode,
     }
+    pl["sizing_ref_rounds"] = _sr_rounds
     if start:
         pl["start"] = start
     if end:
@@ -481,12 +487,15 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
     # 新块（window_perf / benchmarks / funnel）由产物层算并落 metrics.json；
     # 这里**读回产物**而不是复算 —— 人读/JSON 展示的就是磁盘上那一份，口径不会二次分裂。
     run_dir = res.get("run_dir")
-    wp = bench = funnel = None
+    wp = bench = funnel = sr_meta = None
     if run_dir and os.path.exists(os.path.join(run_dir, "metrics.json")):
         try:
             with open(os.path.join(run_dir, "metrics.json"), encoding="utf-8") as f:
                 _m = json.load(f)
             wp, bench, funnel = _m.get("window_perf"), _m.get("benchmarks"), _m.get("funnel")
+            # 权益反馈轮（2026-10-11）：机制在管线里跑完后由 _patch_sizing_ref 回填产物 ⇒
+            # 这里同样**读回**（机器接口必须看得见"目标金额是按哪一轮权益算的"）。
+            sr_meta = _m.get("sizing_ref")
         except Exception:                    # noqa: BLE001 —— 读回失败不阻断回测结果
             pass
 
@@ -497,6 +506,7 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
         "out_dir": out_dir, "run_dir": run_dir, "seconds": round(elapsed, 2),
         "perf": res.get("perf"), "window_perf": wp, "stats": res.get("stats"),
         "manage": res.get("manage"), "benchmarks": bench, "funnel": funnel,
+        "sizing_ref": sr_meta or res.get("sizing_ref"),
         "effective_params": res.get("effective_params"),
         "cli_defaulted": cli_defaulted,
         "report_error": res.get("report_error"),

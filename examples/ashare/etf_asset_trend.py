@@ -49,6 +49,12 @@ CONFIG = {
     "freq": "day",
     "universe": ["pool:etf_asset"],
     "universe_mode": "daily",
+    # 目标金额口径的**权益反馈轮**（2026-10-11）：声明后管线先跑一轮取实际权益、再跑一轮按
+    # 实际权益定股数。**本策略实测无增益 ⇒ 默认关**（见 NOTES「口径升级」）：
+    #   ref@0.90 +159.63%/5 拒 vs proxy@0.90 +158.13%/7 拒（打平）；hc≥0.93 时 ref **拒单更多**
+    #   （0.93:16 / 0.95:36 / 0.97:28 vs proxy 7/11/23）—— 约束是 **T 收盘→T+1 开盘跳空**，
+    #   不是权益估计误差（NAV 代理系统性偏低，恰好充当了缓冲）。要开就 `"equity"`。
+    "sizing_ref": "",
     "fin_sql": "etf_asset_trend.sql",
     "period": ["20160104", "20260917"],
     # 12-1 动量要 250 根；ETF 事实层自 2015-01-05 起 ⇒ 预热取全历史起点
@@ -73,11 +79,13 @@ CONFIG = {
         # 🔴 2026-10-11 实测：引擎缺省「每笔买入 = 可用现金 × pct_per_position」**无法表达等权 K 只组合** ——
         #   首笔吃掉 f×现金 ⇒ 实测组合 top1 权重 0.80（≈单资产），且结果对买入顺序（prio）从 −12% 摆到 +107%。
         #   故本策略用 **qty 协议**（信号 SQL 直出股数，runner 原样直通，引擎支持）：
-        #   目标金额 = capital_ref × NAV代理 × qty_haircut / top_n，股数 = floor(金额/close_raw/100)*100。
-        #   NAV代理 = 各期「目标集等权收益」的累计乘积（只用已实现期，无前视；不含成本与成交错位 ⇒ 略偏高，故留 haircut）。
+        #   目标金额 = 基准权益 × qty_haircut / top_n，股数 = floor(金额/close_raw/100)*100。
+        #   **基准权益**优先取管线权益反馈轮注入的**实际权益**（CONFIG["sizing_ref"]="equity"）；
+        #   第一轮兜底用 NAV代理 = 各期「目标集等权收益」累计乘积（只用已实现期，无前视）。
         "sizing": "target_qty",         # target_qty（默认，等权近似）| cash_fraction（框架缺省口径，对照用）
         "capital_ref": 1000000.0,       # 须与回测 --capital 一致（qty 协议无账户态，只能按名义本金折算）
-        "qty_haircut": 0.90,            # 目标金额折扣：抵 NAV 代理偏高（成本/错位）⇒ 防资金不足拒单
+        "qty_haircut": 0.90,            # 目标金额折扣：抵 NAV 代理偏高 + T→T+1 跳空（防资金不足拒单）
+        "equity_ref": "",               # 管线权益反馈通道（只读，勿手填；见 pipeline 的 sizing_ref 块）
         "max_positions": 8,
         "pct_per_position": 0.45,       # 仅 sizing=cash_fraction 时生效
         "require_member": True,
@@ -150,13 +158,24 @@ def signals(ctx):
     _pm = str(p.get("prio_mode", "none")).lower()
     if _pm not in ("none", "score", "revscore"):
         raise ValueError("bad_args: prio_mode 必须是 none|score|revscore")
+    # ---- 目标金额口径（2026-10-11 升级）----
+    # ① 首选：管线**权益反馈轮**注入的**实际权益**（`CONFIG["sizing_ref"]="equity"` ⇒ 管线先跑
+    #    一轮拿到引擎的逐日权益、写成 parquet 后注入 `params["equity_ref"]`）——
+    #    目标金额 = 决策日**实际权益** × 1/K ⇒ 代理误差归零（见 NOTES「口径升级」）。
+    # ② 兜底：第一轮（或未启用反馈）用 NAV 代理：只用**已实现期收益**累计，无前视。
+    eq_ref = str(p.get("equity_ref") or "")
+    ref_cte = ("ref AS (SELECT time, equity FROM read_parquet('%s')),"
+               % eq_ref.replace("'", "''")) if eq_ref else ""
     if sizing == "target_qty":
         _cap = float(p.get("capital_ref", 0) or 0)
         _hc = float(p.get("qty_haircut", 0) or 0)
         if _cap <= 0 or not (0 < _hc <= 1.0):
             raise ValueError("bad_args: capital_ref 须 >0、qty_haircut 须在 (0,1]")
-        qty_expr = ("CAST(floor(%f * coalesce(n.mult, 1.0) * %f / %d.0 / nullif(c.close_raw, 0) / 100.0) * 100 AS BIGINT)"
-                    % (_cap, _hc, max(top_n, 1)))
+        _base = ("coalesce((SELECT rf.equity FROM ref rf WHERE rf.time <= t.rd "
+                 "ORDER BY rf.time DESC LIMIT 1), %f * coalesce(n.mult, 1.0))" % _cap
+                 if eq_ref else "%f * coalesce(n.mult, 1.0)" % _cap)
+        qty_expr = ("CAST(floor(%s * %f / %d.0 / nullif(c.close_raw, 0) / 100.0) * 100 AS BIGINT)"
+                    % (_base, _hc, max(top_n, 1)))
     else:
         qty_expr = "NULL::BIGINT"
     prio_expr = {"none": "NULL::DOUBLE", "score": "e.score", "revscore": "-e.score"}[_pm]
@@ -197,7 +216,8 @@ def signals(ctx):
       WHERE rk > CAST(ceil(n * __TC__) AS BIGINT)
         AND rk <= CAST(ceil(n * __TC__) AS BIGINT) + __TOPN__
     ),
-    perf AS (   -- 每期目标集等权收益（用后复权收盘；仅用于 NAV 代理，不含成本）
+    __REF__
+    perf AS (   -- 每期目标集等权收益（用后复权收盘；仅用于 NAV 代理兜底，不含成本）
       SELECT t.rd, avg(c2.close / nullif(c1.close, 0) - 1.0) AS r
       FROM tgt t
       JOIN reb2 r ON r.rd = t.rd
@@ -238,5 +258,6 @@ def signals(ctx):
           .replace("__TC__", str(float(tc))).replace("__TOPN__", str(top_n))
           .replace("__PRIO__", prio_expr)
           .replace("__QTY__", qty_expr)
-          .replace("__MOM__", mom_expr).replace("__SKIPMOM__", skip_expr))
+          .replace("__MOM__", mom_expr).replace("__SKIPMOM__", skip_expr)
+          .replace("__REF__", ref_cte))
     return ctx.sql_signal(q)
