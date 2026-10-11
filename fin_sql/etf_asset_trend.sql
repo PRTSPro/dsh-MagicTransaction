@@ -11,6 +11,24 @@ WITH base AS (
   FROM bars b
   WINDOW wp AS (PARTITION BY b.ts_code ORDER BY b.time)
 ),
+cls AS (   -- 资产类别（2026-10-11 风控轮）：板块上限用；名称关键词匹配，优先级取小（与建池同一套元数据）
+  -- ⚠️ 必须在**同一条语句**里（fin_sql 只支持单语句：多语句会被消费方包进一个查询 ⇒ ParserException）
+  SELECT b.ts_code,
+         coalesce(arg_min(k.类别, k.prio),
+                  CASE WHEN arg_min(i.行业, i.prio) IS NOT NULL THEN '行业' ELSE '其他' END) AS asset_class
+  FROM read_parquet('E:/A-data/parquet_v2/etf/etf_basic.parquet') b
+  LEFT JOIN (SELECT 关键词, 类别, CAST(优先级 AS INTEGER) AS prio
+             FROM read_csv('E:/A-data/元数据/etf_pools/资产类别关键词.csv', header=true)
+             UNION ALL
+             SELECT 关键词, 类别, 100 FROM (
+               SELECT * FROM read_csv('E:/A-data/元数据/etf_pools/排除关键词.csv', header=true)
+             ) WHERE 类别 IN ('海外', '港股', '宽基', '风格')) k
+    ON b.name LIKE '%' || k.关键词 || '%'
+  LEFT JOIN (SELECT 行业, 关键词, CAST(优先级 AS INTEGER) AS prio
+             FROM read_csv('E:/A-data/元数据/etf_pools/行业关键词.csv', header=true)) i
+    ON b.name LIKE '%' || i.关键词 || '%'
+  GROUP BY 1
+),
 f1 AS (
   SELECT b.ts_code, b.time, b.close, b.close_raw, b.adj_factor, b.vol, b.amount, b.ret,
          -- 长周期动量（12-1 口径 = 跳过最近 20 日的 250 日动量；筛选族里最强的组合）
@@ -38,6 +56,13 @@ SELECT f1.ts_code, f1.time, f1.close, f1.close_raw, f1.adj_factor, f1.vol, f1.am
          * sqrt(244.0)                                                 AS vol60,
        -- 趋势闸门（供可选参数）：收盘 > 120 日均线
        (f1.close > f1.ma120)                                           AS above_ma120,
-       (f1.close > f1.ma60)                                            AS above_ma60
+       (f1.close > f1.ma60)                                            AS above_ma60,
+       coalesce(cls.asset_class, '其他')                              AS asset_class
 FROM f1
+LEFT JOIN cls ON cls.ts_code = f1.ts_code
 WINDOW w60 AS (PARTITION BY f1.ts_code ORDER BY f1.time ROWS BETWEEN 59 PRECEDING AND CURRENT ROW)
+-- 资产类别（2026-10-11 风控轮新增）：给策略侧做**板块上限**用（回撤归因显示深回撤来自同主题集中暴露：
+-- 2026-08 谷底 7 只持仓里 4~5 只是半导体/科技主题 ETF）。
+-- 口径：名称关键词匹配，优先级取小（与建池同一套元数据）；宽基/风格/港股/海外 来自 资产类别关键词 + 排除关键词，
+--       行业 来自 行业关键词（命中行业关键词即归 行业），都未命中 ⇒ 其他。
+-- ⚠️ 只加列、不动既有列与行 ⇒ 既有结果逐位不变（已用 base 跑回归确认）。

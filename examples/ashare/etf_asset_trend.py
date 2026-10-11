@@ -78,6 +78,16 @@ CONFIG = {
         # ── 可选过滤（默认全关：因子口径对齐 —— 见 S5 教训）──
         "require_above_ma120": False,   # 只买站上 120 日均线的标的（探针实测降低收益，默认关）
         "vol_ceiling": 0.0,             # 年化波动上限（0=关）
+        # ── 风控出场（2026-10-11 新增；默认全关 ⇒ SQL 逐字节不变）──
+        "exit_below_ma": 0,             # 持有期内收盘跌破 MA_n 即出场（0=关 | 20 | 60），当期不再买回
+        "trail_stop": 0.0,              # 移动止损：自**当期最高收盘**回撤 ≥X 即出场（0=关，如 0.15）
+        "dd_guard": 0.0,                # 回撤守卫：代理 NAV 回撤 ≥X 时**空仓一期**（0=关，如 0.15）
+        "vol_target": 0.0,              # 波动率目标：按代理 NAV 近 6 期年化波动缩敞口（0=关，如 0.15）
+        # 板块上限：每类最多 N 只（0=关）。**2026-10-11 风控轮定为 3** —— 全期扫描里唯一"几乎免费"的风控项：
+        #   收益 −2.6pct（158.13→155.56）、MDD −1.2pct（30.52→29.34）、**夏普反升 0.541→0.550**；
+        #   而更严的 2 会掉 79pct（保留"每类分数最高者"的机制在 2 只时过度约束）。
+        #   若要"显著压回撤"，改用 top_n=12（MDD 22.97%、夏普 0.559，代价 −42pct 收益）—— 见 NOTES §七。
+        "class_cap": 3,
         "min_amount": 0.0,              # 20 日均额下限（元；0=关，池本身已按流动性筛过）
         # ── 引擎仓位 ──
         # 🔴 2026-10-11 实测：引擎缺省「每笔买入 = 可用现金 × pct_per_position」**无法表达等权 K 只组合** ——
@@ -87,6 +97,7 @@ CONFIG = {
         #   **基准权益**优先取管线权益反馈轮注入的**实际权益**（CONFIG["sizing_ref"]="equity"）；
         #   第一轮兜底用 NAV代理 = 各期「目标集等权收益」累计乘积（只用已实现期，无前视）。
         "sizing": "target_qty",         # target_qty（默认，等权近似）| cash_fraction（框架缺省口径，对照用）
+        "weight_mode": "equal",         # equal（缺省，等权）| invvol（逆波动权重：波动大的少配）
         "capital_ref": 1000000.0,       # 须与回测 --capital 一致（qty 协议无账户态，只能按名义本金折算）
         "qty_haircut": 0.90,            # 目标金额折扣：抵 NAV 代理偏高 + T→T+1 跳空（防资金不足拒单）
         "equity_ref": "",               # 管线权益反馈通道（只读，勿手填；见 pipeline 的 sizing_ref 块）
@@ -162,6 +173,65 @@ def signals(ctx):
     _pm = str(p.get("prio_mode", "none")).lower()
     if _pm not in ("none", "score", "revscore"):
         raise ValueError("bad_args: prio_mode 必须是 none|score|revscore")
+    # ---- 风控出场（2026-10-11 新增；两者默认 0 ⇒ SQL 与改动前**逐字节相同**）----
+    # 动机（回撤归因）：日收益与同池等权基准相关 0.82（主要是 beta），但两段回撤远超基准
+    #   （2026-07 −30.5% vs −11.4%、2025-10 −16.4% vs −8.0%）⇒ 板块集中 + **出场太慢**。
+    # 口径：出场后**当期不再买回**（等下一个调仓日重排）—— 与"月度重排 + 期间持有"的设计一致。
+    _eb = int(p.get("exit_below_ma", 0) or 0)
+    _ts_ = float(p.get("trail_stop", 0.0) or 0.0)
+    if _eb not in (0, 20, 60):
+        raise ValueError("bad_args: exit_below_ma 须为 0|20|60")
+    if not (0.0 <= _ts_ < 1.0):
+        raise ValueError("bad_args: trail_stop 须在 [0,1)")
+    # 回撤守卫（2026-10-11 风控轮）：用**代理 NAV**（目标集等权、仅已实现期）算回撤，
+    #   在**调仓日**判定 —— 回撤超过阈值就**空仓一期**（不建新仓），恢复后再入场。
+    #   与逐标的止损的区别：它砍的是"风险预算"而不是"赢家"（不动已有持仓直到下个调仓日）。
+    _dd = float(p.get("dd_guard", 0.0) or 0.0)
+    if not (0.0 <= _dd < 1.0):
+        raise ValueError("bad_args: dd_guard 须在 [0,1)")
+    # 板块上限（2026-10-11 风控轮，**针对性最强的一项**）：回撤谷底 7 只里 4~5 只是半导体/科技主题，
+    #   同主题同时崩 ⇒ 限制"每类最多 N 只"。与 top_n 稀释不同：它保留**每类里分数最高**的，
+    #   砍的是"重复暴露"而不是"次优标的"。
+    _cc = int(p.get("class_cap", 0) or 0)
+    if _cc < 0:
+        raise ValueError("bad_args: class_cap 须 ≥0（0=关）")
+    _classcap = "TRUE" if _cc <= 0 else ("crk <= %d" % _cc)
+    # 波动率目标（2026-10-11 风控轮）：用**代理 NAV 的滚动波动**（近 6 期，年化）缩放总敞口 ——
+    #   min(1, 目标波动/实现波动)。与逐标的止损不同：它在**平稳期满仓、动荡期缩仓**，
+    #   不砍赢家、只调风险预算 ⇒ 是"降回撤但少损收益"最有希望的一类。
+    _vt = float(p.get("vol_target", 0.0) or 0.0)
+    if not (0.0 <= _vt < 1.0):
+        raise ValueError("bad_args: vol_target 须在 [0,1)")
+    _dd_guard = ("TRUE" if _dd <= 0 else
+                 "(SELECT nd.dd FROM navdd nd WHERE nd.rd = t.rd) > -%.6f" % _dd)
+    _conds = []
+    if _eb:
+        _conds.append("close < ma%d" % _eb)
+    if _ts_ > 0:
+        _conds.append("close / nullif(pk, 0) - 1.0 <= -%.6f" % _ts_)
+    if _conds:
+        _exit_ctes = ("""
+    win AS (   -- 持有期内逐日（含"期初至今最高收盘"用于移动止损）
+      SELECT t.rd, t.ts_code, s.time, s.close, s.ma20, s.ma60,
+             max(s.close) OVER (PARTITION BY t.ts_code, t.rd ORDER BY s.time) AS pk
+      FROM tgt2 t
+      JOIN src s ON s.ts_code = t.ts_code AND s.time > t.rd
+                AND (t.next_rd IS NULL OR s.time <= t.next_rd)
+    ),
+    exits AS (   -- 每期**首次**触发出场的日子（之后当期不再持有）
+      SELECT rd, ts_code, min(time) AS exit_t FROM win
+      WHERE %s GROUP BY 1, 2
+    ),""" % " OR ".join(_conds))
+        _eff_body = """SELECT d.time, t.ts_code, t.score, t.qty
+      FROM tgt2 t
+      JOIN days d ON d.time > t.rd AND (t.next_rd IS NULL OR d.time <= t.next_rd)
+      LEFT JOIN exits x ON x.ts_code = t.ts_code AND x.rd = t.rd
+      WHERE x.exit_t IS NULL OR d.time < x.exit_t"""
+    else:
+        _exit_ctes = ""
+        _eff_body = """SELECT d.time, t.ts_code, t.score, t.qty
+      FROM tgt2 t
+      JOIN days d ON d.time > t.rd AND (t.next_rd IS NULL OR d.time <= t.next_rd)"""
     # ---- 目标金额口径（2026-10-11 升级）----
     # ① 首选：管线**权益反馈轮**注入的**实际权益**（`CONFIG["sizing_ref"]="equity"` ⇒ 管线先跑
     #    一轮拿到引擎的逐日权益、写成 parquet 后注入 `params["equity_ref"]`）——
@@ -170,6 +240,12 @@ def signals(ctx):
     eq_ref = str(p.get("equity_ref") or "")
     ref_cte = ("ref AS (SELECT time, equity FROM read_parquet('%s')),"
                % eq_ref.replace("'", "''")) if eq_ref else ""
+    # 权重口径（2026-10-11 风控轮）：equal = 等权（缺省，SQL 逐字节不变）| invvol = **逆波动权重**
+    #   动机：回撤归因显示两段深回撤（2026-07 −30.5% vs 基准 −11.4%）来自**高波动板块 ETF 的集中暴露**
+    #   ⇒ 让权重 ∝ 1/vol60（波动大的少配），是"不砍赢家、只降风险预算"的组合层手段。
+    _wm = str(p.get("weight_mode", "equal")).lower()
+    if _wm not in ("equal", "invvol"):
+        raise ValueError("bad_args: weight_mode 必须是 equal|invvol")
     if sizing == "target_qty":
         _cap = float(p.get("capital_ref", 0) or 0)
         _hc = float(p.get("qty_haircut", 0) or 0)
@@ -178,16 +254,28 @@ def signals(ctx):
         _base = ("coalesce((SELECT rf.equity FROM ref rf WHERE rf.time <= t.rd "
                  "ORDER BY rf.time DESC LIMIT 1), %f * coalesce(n.mult, 1.0))" % _cap
                  if eq_ref else "%f * coalesce(n.mult, 1.0)" % _cap)
-        qty_expr = ("CAST(floor(%s * %f / %d.0 / nullif(c.close_raw, 0) / 100.0) * 100 AS BIGINT)"
-                    % (_base, _hc, max(top_n, 1)))
+        if _vt > 0:
+            # 敞口缩放：实现波动 > 目标波动 ⇒ 按比例缩仓（≤1 倍，不放大）
+            _base = ("(%s) * least(1.0, %.6f / nullif(nv.vol, 0))" % (_base, _vt))
+        if _wm == "invvol":
+            # vol60 缺失/为 0 时回退等权；权重按**当期目标集**归一（窗口分区 = 调仓日）
+            _iv = "1.0 / nullif(c.vol60, 0)"
+            _w = ("coalesce((%s) / nullif(sum(%s) OVER (PARTITION BY t.rd), 0), 1.0 / %d.0)"
+                  % (_iv, _iv, max(top_n, 1)))
+        else:
+            _w = "1.0 / %d.0" % max(top_n, 1)
+        qty_expr = ("CAST(floor(%s * %f * %s / nullif(c.close_raw, 0) / 100.0) * 100 AS BIGINT)"
+                    % (_base, _hc, _w))
     else:
         qty_expr = "NULL::BIGINT"
     prio_expr = {"none": "NULL::DOUBLE", "score": "e.score", "revscore": "-e.score"}[_pm]
     q = """
     WITH src AS (
       SELECT b.ts_code, b.time, b.close, b.close_raw, b.amount, b.in_universe,
-             i.mom120, i.mom250, i.mom20, i.vol60, i.above_ma120, i.amt20, i.amt60, i.ma120,
-             (__MOM__) AS mom_long, (__SKIPMOM__) AS mom_skip
+             i.mom120, i.mom250, i.mom20, i.vol60, i.above_ma120, i.amt20, i.amt60,
+             i.ma20, i.ma60, i.ma120,
+             (__MOM__) AS mom_long, (__SKIPMOM__) AS mom_skip,
+             i.asset_class
       FROM bars b
       LEFT JOIN ind i ON i.ts_code = b.ts_code AND i.time = b.time
       WINDOW wp AS (PARTITION BY b.ts_code ORDER BY b.time)
@@ -196,29 +284,33 @@ def signals(ctx):
     reb AS (__REB__),
     reb2 AS (SELECT rd, lead(rd) OVER (ORDER BY rd) AS next_rd FROM reb),
     cand AS (
-      SELECT r.rd, s.ts_code, (s.mom_long - s.mom_skip) AS mom12_1, s.mom120, s.vol60, s.amt20
+      SELECT r.rd, s.ts_code, (s.mom_long - s.mom_skip) AS mom12_1, s.mom120, s.vol60, s.amt20,
+             coalesce(s.asset_class, '其他') AS asset_class
       FROM reb2 r
       JOIN src s ON s.time = r.rd
       WHERE s.mom_long IS NOT NULL AND s.mom_skip IS NOT NULL AND __MEMBER__ __NEED__ __MA__ __AMT__ __VOL__
     ),
     zz AS (SELECT c.*, count(*) OVER (PARTITION BY rd) AS n FROM cand c),
     z AS (
-      SELECT rd, ts_code, n,
+      SELECT rd, ts_code, n, asset_class,
              2.0 * (rank() OVER (PARTITION BY rd ORDER BY mom12_1) - 1) / greatest(n - 1, 1) - 1 AS z_mom12_1,
              2.0 * (rank() OVER (PARTITION BY rd ORDER BY mom120) - 1) / greatest(n - 1, 1) - 1 AS z_mom120,
              2.0 * (rank() OVER (PARTITION BY rd ORDER BY -vol60) - 1) / greatest(n - 1, 1) - 1 AS z_lowvol
       FROM zz
     ),
-    scored AS (SELECT rd, ts_code, n, (__SCORE__) AS score FROM z),
+    scored AS (SELECT rd, ts_code, n, asset_class, (__SCORE__) AS score FROM z),
     sel AS (
-      SELECT rd, ts_code, n, score,
-             row_number() OVER (PARTITION BY rd ORDER BY score DESC, ts_code) AS rk
+      SELECT rd, ts_code, n, score, asset_class,
+             row_number() OVER (PARTITION BY rd ORDER BY score DESC, ts_code) AS rk,
+             -- 类别内名次（板块上限用；2026-10-11 风控轮）
+             row_number() OVER (PARTITION BY rd, asset_class ORDER BY score DESC, ts_code) AS crk
       FROM scored WHERE n >= __MINCAND__
     ),
     tgt AS (
       SELECT rd, ts_code, score FROM sel
       WHERE rk > CAST(ceil(n * __TC__) AS BIGINT)
         AND rk <= CAST(ceil(n * __TC__) AS BIGINT) + __TOPN__
+        AND (__CLASSCAP__)
     ),
     __REF__
     perf AS (   -- 每期目标集等权收益（用后复权收盘；仅用于 NAV 代理兜底，不含成本）
@@ -235,17 +327,28 @@ def signals(ctx):
                  OVER (ORDER BY rd ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)) AS mult
       FROM perf
     ),
+    navvol AS (  -- 代理 NAV 的滚动波动（近 6 期年化；波动率目标用）
+      SELECT rd, stddev_samp(r) OVER (ORDER BY rd ROWS BETWEEN 5 PRECEDING AND CURRENT ROW)
+                 * sqrt(244.0 / __REBD__) AS vol
+      FROM perf
+    ),
+    navdd AS (  -- 代理 NAV 的回撤（每期一次；守卫用）
+      SELECT rd, mult / nullif(max(mult) OVER (ORDER BY rd
+               ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), 0) - 1.0 AS dd
+      FROM nav
+    ),
     tgt2 AS (   -- 目标股数（qty 协议；sizing=cash_fraction 时置 NULL 交回引擎缺省口径）
       SELECT t.rd, t.ts_code, t.score, r.next_rd, __QTY__ AS qty
       FROM tgt t
       JOIN reb2 r ON r.rd = t.rd
       LEFT JOIN nav n ON n.rd = t.rd
       JOIN src c ON c.ts_code = t.ts_code AND c.time = t.rd
+      LEFT JOIN navvol nv ON nv.rd = t.rd
+      WHERE (__DDGUARD__)
     ),
+    __EXITCTE__
     eff AS (
-      SELECT d.time, t.ts_code, t.score, t.qty
-      FROM tgt2 t
-      JOIN days d ON d.time > t.rd AND (t.next_rd IS NULL OR d.time <= t.next_rd)
+      __EFFBODY__
     )
     SELECT b.ts_code, b.time,
            (e.ts_code IS NOT NULL)::INT AS signal,
@@ -263,5 +366,8 @@ def signals(ctx):
           .replace("__PRIO__", prio_expr)
           .replace("__QTY__", qty_expr)
           .replace("__MOM__", mom_expr).replace("__SKIPMOM__", skip_expr)
-          .replace("__REF__", ref_cte))
+          .replace("__REF__", ref_cte)
+          .replace("__EXITCTE__", _exit_ctes).replace("__EFFBODY__", _eff_body)
+          .replace("__DDGUARD__", _dd_guard).replace("__CLASSCAP__", _classcap)
+          .replace("__REBD__", str(max(int(p["reb_days"]), 1))))
     return ctx.sql_signal(q)
