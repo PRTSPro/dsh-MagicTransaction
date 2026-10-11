@@ -8,7 +8,8 @@ r'''回测 CLI（python -m strategy backtest）与管线自建 ind 快照的验�
   ② 端到端：CLI → 管线 → 引擎 → 九件套产物（含 window_perf / benchmarks / funnel 新块）；
   ③ manage 两遍路径的 **ind 快照由管线自建**（消灭调用侧 prep_ind），且与显式 --ind 逐位一致；
   ④ 权益反馈轮（sizing_ref，2026-10-11）：opt-in、真跑两轮、反馈非惰性、产物可自证；
-  ⑤ manage 买入契约（契约 v5，2026-10-11）：目标权重再平衡能表达（等权 HHI ≈ 1/K）。
+  ⑤ manage 买入契约（契约 v5，2026-10-11）：目标权重再平衡能表达（等权 HHI ≈ 1/K）；
+  ⑥ 六道闸 checklist（gates，P3.2）：缺闸/空实测/机械判据（池引用/窗口数/跑赢基准/笔数）能红。
 
 ⚠️ 本套件要真业务库（2 只裸代码 × 1 个月窗口），与 test_crypto_manage 同属「真跑一次」档。
 跑法：python apps/strategy/tests/test_backtest_cli.py
@@ -357,6 +358,29 @@ def main() -> int:
                bool(w) and (w.get('invested_avg') or 0) >= 0.5, w)
         else:
             print('  [SKIP] [8] 依赖端到端回测')
+
+    with tempfile.TemporaryDirectory() as root5:
+        print('[9] 六道闸 checklist（gates：缺闸 / 空实测 / 机械判据都能红）')
+        rc, out = run_cli(['gates', '--self-test'])
+        ok('gates --self-test 通过（三种台账分类落在已知档）', rc == 0, out.strip()[-140:])
+        rc, out = run_cli(['gates'])
+        ok('缺 --strategy → rc=2', rc == 2, out.strip()[:100])
+        # 夹具策略没有台账/报告区 ⇒ 闸 0~6 全缺行；闸 0 无 pool: 引用 ⇒ 硬性 fail
+        rc, out = run_cli(['gates', '--strategy', os.path.join(HERE, 'fixtures', 't_cli_single.py'),
+                           '--report-root', os.path.join(root5, 'rep_g'), '--json'])
+        j = _env(out).get('data') or {}
+        s = j.get('summary') or {}
+        # 闸 0 因"无 pool: 引用"被机械判据升为 fail ⇒ 其余 6 闸 missing（状态优先级 fail > missing）
+        ok('无台账 ⇒ 6 闸 missing + 闸 0 fail，rc=1',
+           rc == 1 and len(s.get('missing') or []) == 6 and s.get('fail') == ['0'], s)
+        ok('闸 0 无 pool: 引用 ⇒ fail（裸代码列表 = 手挑）',
+           (j.get('gates') or {}).get('0', {}).get('status') == 'fail',
+           (j.get('gates') or {}).get('0', {}))
+        rc, out = run_cli(['gates', '--strategy',
+                           os.path.join(HERE, '..', 'examples', 'ashare', 'etf_asset_trend.py'),
+                           '--report-root', os.path.join(root5, 'rep_g2'), '--json'])
+        ok('真策略 + 空报告区仍可跑（不炸）', rc in (0, 1) and 'gates' in (_env(out).get('data') or {}),
+           rc)
 
     print(f'\n结果：PASS={PASS} FAIL={FAIL}')
     return 1 if FAIL else 0

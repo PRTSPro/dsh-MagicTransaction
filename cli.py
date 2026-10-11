@@ -45,6 +45,9 @@ strategy —— A-data 策略层 CLI（阶段 5：研发循环）
   python -m strategy diagnose --run <run目录> [--bars <bars.parquet>] [--top 10]
                               [--zombie-days 40] [--self-test] [--json]
 
+  六道闸 checklist 体检（方法论判据可跑：缺闸/空实测/机械判据失败都能红）
+  python -m strategy gates --strategy <策略文件> [--report-root 报告/回测] [--self-test] [--json]
+
   python -m strategy loop init    --work <dir> --name <n> [--baseline-id ID] [--json]
   python -m strategy loop status  --work <dir> [--json]
   python -m strategy loop resume  --work <dir> [--json]
@@ -322,6 +325,8 @@ def main(argv: list[str] | None = None) -> int:
             return _returns(argv[1:], cmd, as_json)
         if argv and argv[0] == "diagnose":
             return _diagnose(argv[1:], cmd, as_json)
+        if argv and argv[0] == "gates":
+            return _gates(argv[1:], cmd, as_json)
         raise BadArgs(f"未知命令 {argv[0]}（python -m strategy --help）")
     except BadArgs as e:
         return _err(cmd or "strategy", e.code, e.message, as_json, 2)
@@ -595,6 +600,52 @@ def _diagnose(args: list[str], cmd: str, as_json: bool) -> int:
     else:
         print("④ 权重：跳过（未找到 bars —— 传 --bars 或确认 metrics.json 的 out_dir 下 inputs/bars.day.parquet）")
     return 0
+
+def _gates(args: list[str], cmd: str, as_json: bool) -> int:
+    r"""六道闸 checklist 体检（P3.2）：把"方法论判据"变成可跑的判据（缺闸/空实测/机械判据失败都能红）。"""
+    strat = ""
+    root = ""                                   # 空 ⇒ gates() 用 reports.DEFAULT_ROOT（绝对路径）
+    i = 0
+    while i < len(args):
+        k = args[i]
+        if k in ("--strategy", "--report-root"):
+            v = args[i + 1] if i + 1 < len(args) else ""
+            if k == "--strategy":
+                strat = v
+            else:
+                root = v
+            i += 2
+        elif k == "--self-test":
+            from .gates import _self_test
+            return _self_test()
+        else:
+            raise BadArgs(f"未知参数 {k}")
+    if not strat:
+        raise BadArgs("gates 缺少 --strategy <策略文件>（python -m strategy --help）")
+    from .gates import gates
+    r = gates(strat, report_root=(root or None))
+    _rc = 0 if not r["summary"]["fail"] and not r["summary"]["missing"] else 1
+    if as_json:
+        # ⚠️ 退出码必须与人读路径一致（缺闸/判据不过 ⇒ 1）：否则 `--json` 在 CI 里恒绿
+        #（实测踩到：测试断言 rc=1 拿到 0）。
+        _ok(cmd, r, True)
+        return _rc
+    _MARK = {"ok": "[✓]", "thin": "[~]", "fail": "[✗]", "missing": "[ ]"}
+    print(f"六道闸体检：{r['strategy']}")
+    print(f"  台账 {r['notes']}{'' if r['notes_exists'] else '（**不存在** ⇒ 闸 0~6 全缺留痕）'}")
+    for g in sorted(r["gates"]):
+        v = r["gates"][g]
+        print(f"  {_MARK.get(v['status'], '[?]')} 闸{g} {v['name']}")
+        if v["evidence"]:
+            print(f"        证据：{v['evidence']}")
+        if v["action"]:
+            print(f"        ⇒ {v['action']}")
+    s = r["summary"]
+    print(f"  汇总：ok {s['ok']}/{s['total']}"
+          + (f" | 缺行 {s['missing']}" if s["missing"] else "")
+          + (f" | 判据不过 {s['fail']}" if s["fail"] else "")
+          + (f" | 实测空 {s['thin']}" if s["thin"] else ""))
+    return _rc
 
 def _returns(args: list[str], cmd: str, as_json: bool) -> int:
     """returns 子命令：验收 oracle（收益率路径净值）—— 2026-09-30 CLI 审计 P2-7 补 CLI。
