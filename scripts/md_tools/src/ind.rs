@@ -324,9 +324,21 @@ fn fetch_sql(
     } else {
         format!(" AND {tcol} < TIMESTAMP '{} 00:00:00'", fmt_days(end_next))
     };
+    // 🔴 FP-01（2026-10-11 全项目深度review，high）：**日频**表含停牌占位 bar
+    // （vol=0、o=h=l=c=前收；实测 day_adj 62,968 行，600890 2022-06 停牌 3 天
+    // ⇒ MACD dif 被递推填平到 2.3e-11、ATR 同理失真）。占位 bar 不承载任何
+    // 信息却参与指标递推 ⇒ 日频口径**排除 vol=0**；消费侧（sources.py 等）
+    // 对 ind_day 一律 LEFT JOIN，缺行 = NULL 可见，优于静默假值。
+    // 分钟表**不过滤**：分钟级 vol=0（实测 2.04 亿行）是盘中无成交分钟的
+    // 真实价格（o=h=l=c 未变），过滤会人为开洞。
+    let live_cond = if tab == "day_adj" {
+        " AND vol > 0".to_string()
+    } else {
+        String::new()
+    };
     Ok(format!(
         "SELECT ts_code, {tsel} AS t, high, low, close FROM bizread.{tab} \
-         WHERE 1=1{lo_cond}{hi_cond}{in_cond} ORDER BY ts_code, {tcol}"
+         WHERE 1=1{lo_cond}{hi_cond}{in_cond}{live_cond} ORDER BY ts_code, {tcol}"
     ))
 }
 
@@ -942,6 +954,23 @@ mod tests {
         assert!(code_in_clause(&set).is_err());
         let set2: HashSet<String> = ["600519.SH".to_string()].into_iter().collect();
         assert!(code_in_clause(&set2).is_ok());
+    }
+
+    /// FP-01（2026-10-11 全项目深度review）：日频取数必须排除停牌占位 bar（vol=0），
+    /// 分钟表不过滤（盘中无成交分钟是真实价格，过滤会人为开洞）。
+    #[test]
+    fn fetch_sql_filters_zero_volume_only_for_day_table() {
+        let empty: HashSet<String> = HashSet::new();
+        let day = fetch_sql("day_adj", "trade_date", "DATE", None, 20000, &empty).unwrap();
+        assert!(day.contains("AND vol > 0"), "{day}");
+        assert!(
+            day.find("AND vol > 0").unwrap() < day.find("ORDER BY").unwrap(),
+            "过滤条件在 ORDER BY 之前"
+        );
+        for tab in ["minute_1_adj", "minute_5_adj", "minute_15_adj", "minute_30_adj"] {
+            let m = fetch_sql(tab, "trade_time", "TIMESTAMP", None, 20000, &empty).unwrap();
+            assert!(!m.contains("vol > 0"), "{tab} 不应过滤 vol=0：{m}");
+        }
     }
 
     #[test]
