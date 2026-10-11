@@ -561,7 +561,33 @@ fn cmd_status(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         );
         stale += 1;
     } else {
-        for (f, cn) in [("1m", "K 线 1m"), ("1h", "K 线 1h"), ("1d", "K 线 1d")] {
+        // 🔴 CR-01（2026-10-11 全项目深度review，high）：freq 清单**动态取库** ——
+        // 修复前硬编码 [("1m","1h","1d")]，对 5m/15m 派生档全盲（实测断更 89h/169h
+        // 而本节照报 ok）。kline 里有什么 freq 就逐档报什么；排序按主流速（未知档排后）。
+        let mut fl: Vec<String> = match conn
+            .prepare("SELECT DISTINCT freq FROM kline")
+            .and_then(|mut s| s.query_map([], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>())
+        {
+            Ok(v) => v,
+            Err(_) => vec!["1m".into(), "1h".into(), "1d".into()],
+        };
+        let order = ["1m", "5m", "15m", "30m", "1h", "1d"];
+        fl.sort_by(|a, b| {
+            let ka = order.iter().position(|x| x == a).unwrap_or(order.len());
+            let kb = order.iter().position(|x| x == b).unwrap_or(order.len());
+            (ka, a).cmp(&(kb, b))
+        });
+        for f in &fl {
+            let cn = match f.as_str() {
+                "1m" => "K 线 1m",
+                "5m" => "K 线 5m",
+                "15m" => "K 线 15m",
+                "30m" => "K 线 30m",
+                "1h" => "K 线 1h",
+                "1d" => "K 线 1d",
+                other => other, // 未知档：原样展示，宁可多报不可漏报
+            };
             let n = q_f64(
                 &conn,
                 &format!("SELECT count(*) FROM kline WHERE freq='{f}'"),

@@ -595,10 +595,16 @@ def c7_freshness(con, rep: Report) -> None:
         if v is not None:
             lags[tab] = float(v)
     # ① kline 各 freq 相对 1m 的滞后
-    for f in ("1h", "1d"):
+    # 🔴 CR-01（2026-10-11 全项目深度review，high）：freq 清单**动态取库** ——
+    #    修复前硬编码 ("1h","1d")，对 5m/15m 派生档全盲（实测断更 89h/169h，
+    #    三处看门狗无一报红）。库里有什么 freq 就查什么；阈值用缺省 3.0h
+    #    （相对 1m 水位，5m/15m 正常滞后只有分钟级，1h/1d 仍有专属 26h 限）。
+    for (f,) in con.execute(
+            "SELECT DISTINCT freq FROM kline WHERE freq <> '1m' ORDER BY 1").fetchall():
+        key = f"kline:{f}"
         mx = q1(con, "SELECT max(ts) FROM kline WHERE freq=?", [f])[0]
         if mx is not None:
-            lags[f"kline:{f}"] = float(
+            lags[key] = float(
                 q1(con, "SELECT date_diff('minute', CAST(? AS TIMESTAMP), CAST(? AS TIMESTAMP))/60.0",
                    [mx, base])[0])
     # ② 1m 自身相对 now（宽松阈值：按日更节奏）

@@ -81,7 +81,13 @@ DEFAULT_SYMBOLS = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT",
 #: 385,968 条账本行**全部写于建库日**（528 只 × 731 天，`created_at = 2026-10-02`），
 #: 此后日更从不碰 1h ⇒ **1h 静默停在建库日**；而 `crypto status` 的 kline 节取
 #: 全 freq 的 `max(ts)`、质检 C3 只查 `freq='1m'` ⇒ 三处看门狗**都看不见**。
-DEFAULT_FREQS = ("1m", "1h", "1d")
+#:
+#: 🔴 **5m/15m 同理必须进缺省集（2026-10-11 全项目深度review CR-01，high）**：
+#: 缺省集不带它们 ⇒ 日更永不刷新（实测 5m 断更 89h、15m 断更 169h），
+#: 且修复前三处看门狗（status 逐 freq / C7 / C3）对这两档全盲。
+#: 注意：日更缺省窗口只补最近 3 天 ⇒ **进缺省集之前产生的缺口要用
+#: `--freqs "5m,15m" --start <缺口日>` 显式回补一次**，否则永远不收敛。
+DEFAULT_FREQS = ("1m", "5m", "15m", "1h", "1d")
 
 #: 合约统计类数据集的统计周期（交易所只给这几档）
 STATS_PERIOD = "1h"
