@@ -1341,6 +1341,37 @@ def case_FP07_grown_not_a_rewrite() -> list:
     ]
 
 
+#: 🔴 TE-01（2026-10-11 全项目深度review，high）：回归网**覆盖清单** ——
+#: `落地\*.py` 共 23 个，用例实际加载的只有 5 个（公告事件派生/公告日更/加密日更/
+#: 指数日线腾讯/财务免费源日更），**新增/改造脚本默认不在回归网内**。本清单 =
+#: 人工登记的「已知未覆盖」存量（18 个）：任何**名单外**的未覆盖脚本（= 新增脚本
+#: 没补用例也没登记）⇒ 覆盖守门用例 FAIL，把"静默盲区"变成"必须显式登记"。
+#: 逐脚本离线用例仍是待补缺口（见审查报告 §3 TE-01），清掉一个就从名单摘一个。
+KNOWN_UNCOVERED = frozenset({
+    "ETF日更.py", "中证成分区间重建.py", "中证调样公告落地.py", "交易日历刷新.py",
+    "公告PDF归档.py", "分钟备用通道.py", "分钟腾讯日更.py", "复权因子xdxr.py",
+    "复权因子落地.py", "指数成分月度落地.py", "日切片落地.py", "派生频率落地.py",
+    "知识库元数据增强.py", "知识库入库.py", "财务公告流.py", "财务指标工厂.py",
+    "财务数据落地.py", "财务时点事件落地.py",
+})
+
+
+def case_TE01_coverage_inventory():
+    """覆盖守门：落地/*.py 里「未被任何用例加载 且 不在已知名单」的脚本 = FAIL。"""
+    src = Path(__file__).read_text(encoding="utf-8")
+    actual = sorted(
+        p.name for p in LANDING.glob("*.py")
+        if p.name != "__init__.py" and f'LANDING / "{p.name}"' not in src)
+    unknown = [n for n in actual if n not in KNOWN_UNCOVERED]
+    stale = sorted(KNOWN_UNCOVERED - set(actual))          # 名单膨胀（脚本已删/已被覆盖）
+    return [
+        ("TE-01 覆盖守门：无「名单外」未覆盖脚本", not unknown,
+         f"名单外（须补用例或登记）={unknown or '无'}"),
+        ("TE-01 已知名单与实际一致（只许缩小不许膨胀）", not stale,
+         f"名单过期项（脚本已覆盖/已删，请摘除）={stale or '无'}"),
+    ]
+
+
 CASES = {
     "C-1 财务公告流四关键词共写": case_C1_ann_disclosure_multi_keyword,    "C-1b 写后读回核对判据自证": case_C1_merge_readback_guard,
     "C-1c 公告翻页不看 totalpages（修前每日丢尾部）": case_C1c_ann_pagination,
@@ -1363,6 +1394,7 @@ CASES = {
     "GATE-NEW-02 指纹报警不洗白基线": case_FP02_changed_not_washed,
     "GATE-NEW-05 指纹只收定稿日（partial 不进基线）": case_FP05_settled_only,
     "GATE-NEW-07 补齐（行数增加）≠ 源改历史": case_FP07_grown_not_a_rewrite,
+    "TE-01 回归网覆盖守门（名单外未覆盖脚本=FAIL）": case_TE01_coverage_inventory,
 }
 
 
