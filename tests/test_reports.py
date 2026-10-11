@@ -91,6 +91,19 @@ def main() -> int:
         ok("目录名规范", os.path.basename(rd).endswith("_20240116-20260828_full"), rd)
         for fn in ("metrics.json", "run.json", "report.md", "trades.json", "equity_curve.csv"):
             ok(f"产物 {fn}", fn in files, files)
+        # 🔴 AG-01（2026-10-11 全项目深度review）：report_root 已是策略同名目录时
+        # **不再重复拼接** strategy_name —— 修复前产出 双嵌套 `…/<名>/<名>/<run>`，
+        # runs list 检索不到（macd_csi1000 实测 4 个 run 失联）。
+        rd_same = write_run_artifacts(
+            res, strategy_path=sfile, strategy_name="t_strat", out_dir=root,
+            report_root=os.path.join(root, "t_strat"), start="20240116", end="20260828",
+            mode="full", params={"k": 1}, capital=100000.0,
+            fill_mode="next_open", sell_fill="close", converge=4,
+            bars_path=bars_pq, index_code="000300.SH", index_db=idb)
+        ok("report_root=策略同名目录 ⇒ 不双嵌套（AG-01）",
+           os.path.basename(os.path.dirname(rd_same)) == "t_strat"
+           and os.path.dirname(os.path.dirname(rd_same)) == root,
+           rd_same)
         btxt = open(os.path.join(rd, "benchmark_curve.csv"), encoding="utf-8").read()
         ok("benchmark 三列（等权+指数）",
            "date,equal_weight,index_000300.SH" in btxt and "0.05" in btxt,

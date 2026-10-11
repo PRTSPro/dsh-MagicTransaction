@@ -316,9 +316,15 @@ def write_run_artifacts(
     `result` = pipeline 返回值（含 perf/stats/manage；trades/equity 从引擎 data 重算 json 由调用方打包）。
     """
     root = Path(report_root or DEFAULT_ROOT)
+    # 🔴 AG-01（2026-10-11 全项目深度review，high）：调用方把 `report_root` 直接指到
+    # 「报告/回测/<strategy_name>」（如 macd_csi1000 实测）时，这里再拼一层 strategy_name
+    # ⇒ **双嵌套** `报告/回测/macd_csi1000/macd_csi1000/<run>`，runs list 检索不到这批
+    # run（实测 4 个）。修法：root 已是策略同名目录时**不再重复拼接**（调用方意图明确
+    # = "run 落这里"），其余路径行为不变。
+    root = root if root.name == strategy_name else root / strategy_name
     run_start = (start or (result.get("equity") or [["", ""]])[0][0] or "00000000").replace("-", "")
     run_end = (end or (result.get("equity") or [["", ""]])[-1][0] or "00000000").replace("-", "")
-    run_dir = root / strategy_name / build_run_dir_name(datetime.now(), run_start, run_end, mode)
+    run_dir = root / build_run_dir_name(datetime.now(), run_start, run_end, mode)
     if run_dir.exists():
         run_dir = run_dir.with_name(run_dir.name + "_r2")   # 同秒重跑避让（罕见）
     run_dir.mkdir(parents=True, exist_ok=True)
