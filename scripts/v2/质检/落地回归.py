@@ -1341,6 +1341,52 @@ def case_FP07_grown_not_a_rewrite() -> list:
     ]
 
 
+def case_ETF_CA_events() -> list:
+    """ETF-CA-01：ETF 公司行为事件表 —— 份额折算/分红必须从复权因子阶跃派生且价值连续。
+
+    背景（2026-10-11）：ETF 双视图下撮合走**原始价**，而 A 股事件表 parquet_v2/xdxr **不含 ETF**
+    ⇒ 份额折算/分红当日持仓市值凭空跳空（实测 588200.SH 2026-07-21 原始价 3.539→1.349 = −61.9%，
+    而当日真实收益 +14.3%；513100.SH 2022-01-14 k=5.0）—— 一个 8 只 ETF 的组合 10.7 年
+    **少算约 130pct 累计收益**。本用例把「事实层复权因子阶跃 → 事件表」的关系钉住：
+    列契约与 A 股 xdxr 同构、两个金标事件必须命中、价值连续性误差有界、产物已落盘。
+    """
+    mod = _load("etf_ca", LANDING / "ETF公司行为.py")
+    df = mod.build()
+    res = []
+    want = ["ts_code", "ex_date", "category", "div_per_share",
+            "send_per_share", "pei_per_share", "pei_price"]
+    cols = [c for c in df.columns if c != "_err"]
+    res.append(("ETF-CA-01 列契约与 A 股 xdxr 同构（7 列）", cols == want, f"cols={cols}"))
+    res.append(("ETF-CA-01 事件非空（事实层确有折算/分红）",
+                len(df) > 1000 and df.ts_code.nunique() > 500,
+                f"rows={len(df)} codes={df.ts_code.nunique()}"))
+    hit = df[(df.ts_code == "588200.SH") & (df.ex_date == "20260721")]
+    ok = (len(hit) == 1 and abs(float(hit.iloc[0]["send_per_share"]) - 2.0) < 0.01
+          and abs(float(hit.iloc[0]["div_per_share"])) < 1e-9)
+    res.append(("ETF-CA-01 金标 588200.SH 2026-07-21 = 1:3 折算（send≈2、div=0）", ok,
+                hit[["ts_code", "ex_date", "div_per_share", "send_per_share"]].to_dict("records")[:1]))
+    hit2 = df[(df.ts_code == "513100.SH") & (df.ex_date == "20220114")]
+    ok2 = (len(hit2) == 1 and abs(float(hit2.iloc[0]["send_per_share"]) - 4.0) < 0.05)
+    res.append(("ETF-CA-01 金标 513100.SH 2022-01-14 = 1:5 折算（send≈4）", ok2,
+                hit2[["ts_code", "ex_date", "send_per_share"]].to_dict("records")[:1]))
+    err = df["_err"] if "_err" in df.columns else None
+    res.append(("ETF-CA-01 价值连续性误差中位 < 1e-3",
+                err is not None and float(err.median()) < 1e-3,
+                f"median={float(err.median()):.2e} max={float(err.max()):.2e}" if err is not None else "无 _err"))
+    p = mod.OUT
+    ok3, det3 = p.exists(), str(p)
+    if ok3:
+        import duckdb
+        con = duckdb.connect()
+        try:
+            n, nc = con.execute(
+                f"SELECT count(*), count(DISTINCT ts_code) FROM read_parquet('{p.as_posix()}')").fetchone()
+            ok3, det3 = int(n) == len(df) and int(nc) == df.ts_code.nunique(), f"落盘 rows={n} codes={nc}"
+        finally:
+            con.close()
+    res.append(("ETF-CA-01 产物已落盘且行数一致（parquet_v2/etf/etf_ca.parquet）", ok3, det3))
+    return res
+
 #: 🔴 TE-01（2026-10-11 全项目深度review，high）：回归网**覆盖清单** ——
 #: `落地\*.py` 共 23 个，用例实际加载的只有 5 个（公告事件派生/公告日更/加密日更/
 #: 指数日线腾讯/财务免费源日更），**新增/改造脚本默认不在回归网内**。本清单 =
@@ -1395,6 +1441,7 @@ CASES = {
     "GATE-NEW-05 指纹只收定稿日（partial 不进基线）": case_FP05_settled_only,
     "GATE-NEW-07 补齐（行数增加）≠ 源改历史": case_FP07_grown_not_a_rewrite,
     "TE-01 回归网覆盖守门（名单外未覆盖脚本=FAIL）": case_TE01_coverage_inventory,
+    "ETF-CA-01 公司行为事件表（折算/分红派生 + 金标 + 价值连续）": case_ETF_CA_events,
 }
 
 
