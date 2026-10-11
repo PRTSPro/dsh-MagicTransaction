@@ -10,7 +10,9 @@ mark 持仓时，**份额折算/分红当日持仓市值凭空跳空**（实测 
 **来源**：ETF 事实层的复权因子阶跃（腾讯 qfq/bfq 比例口径，ETF日更.py 维护）。
   k = adj_factor[t] / adj_factor[t-1]      （= 除权调整比例，close_adj = close_raw × adj_factor）
   |k-1| <= 1e-3            → 非事件（舍入/噪声）
-  k >= 1.15 或 k <= 0.87   → 份额折算：send_per_share = k - 1（k<1 = 反向折算 ⇒ 负值）
+  k >= 1.15 或 k < 1-1e-3   → 份额折算：send_per_share = k - 1（k<1 = 反向折算 ⇒ 负值）
+      （2026-10-11 修正：**向下跳变一律算折算** —— 原先只认 k<=0.87，使 0.87<k<1 落进分红分支
+        产生 1,261 条"负分红"，见 build() 内注释）
   1.001 < k < 1.15         → 现金分红：div_per_share = close_raw[t] × (k-1)/k
       （推导：价值连续 ⇒ (1+send)·raw_ratio + div/prev_close = adj_ratio = k·raw_ratio；
         send=0 时 div = prev_close·raw_ratio·(k-1) = close_raw[t]·(k-1)/k）
@@ -26,6 +28,7 @@ import argparse
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 import duckdb
@@ -33,6 +36,10 @@ import duckdb
 ROOT = Path(r"E:\A-data")
 ETF_DAY = ROOT / "parquet_v2" / "etf" / "etf_day"
 OUT = ROOT / "parquet_v2" / "etf" / "etf_ca.parquet"
+#: 侧车元数据（2026-10-11）：记录**输入水位**（事实层最新交易日）与构建时刻 ——
+#: 事件表本身是稀疏的（折算/分红不是天天有），所以"新鲜度"**不能**用 max(ex_date) 判，
+#: 只能拿"构建时看到的输入水位"与"当前事实层水位"比。门禁「ETF 域质检」按此判红。
+META = ROOT / "parquet_v2" / "etf" / "etf_ca.meta.json"
 TOL = 1e-3          # |k-1| 低于此值不算事件
 SPLIT_UP = 1.15     # k >= 此值 ⇒ 份额折算（拆细）
 SPLIT_DOWN = 0.87   # k <= 此值 ⇒ 反向折算（合并）
@@ -63,9 +70,16 @@ def build() -> "duckdb.DuckDBPyRelation":
         return pd.DataFrame(columns=["ts_code", "ex_date", "category", "div_per_share",
                                      "send_per_share", "pei_per_share", "pei_price"])
     k = df["k"].astype(float)
-    is_split = (k >= SPLIT_UP) | (k <= SPLIT_DOWN)
+    # 🔴 2026-10-11 修正（新增的 ETF 域质检 E4 首跑抓到）：**向下跳变一律算份额折算（含反向折算）**。
+    #   原判据只认 `k <= 0.87` 为折算 ⇒ `0.87 < k < 1` 这一段落进"分红"分支，
+    #   `div = close_raw*(k-1)/k` **为负**（实测 1,261 条"负分红"，如 159333.SZ 2026-08-17
+    #   div=−0.0041）—— 负分红在引擎里是**现金流出**，且与价值连续性的解释不符。
+    #   按价值连续性：向下跳变 = 反向折算，send = k−1 < 0 ⇒ 引擎 s2 = s0*(1+send) = s0*k，
+    #   与因子阶跃**逐位一致**（§自检的误差式同样成立）。向上跳变才分「折算(k≥1.15)」与「分红(1.001~1.15)」。
+    is_split = (k >= SPLIT_UP) | (k < 1.0 - TOL)
+    is_div = (~is_split) & (k > 1.0 + TOL)
     send = (k - 1.0).where(is_split, 0.0)
-    div = (df["close_raw"].astype(float) * (k - 1.0) / k).where(~is_split, 0.0)
+    div = (df["close_raw"].astype(float) * (k - 1.0) / k).where(is_div, 0.0)
     # 价值连续性自检：误差 = |(1+send)·raw_ratio + div/prev_close − k·raw_ratio|
     err = ((1.0 + send) * df["raw_ratio"].astype(float)
            + div / df["pr"].astype(float) - k * df["raw_ratio"].astype(float)).abs()
@@ -82,7 +96,7 @@ def build() -> "duckdb.DuckDBPyRelation":
     out.attrs["err_median"] = float(err.median())
     out.attrs["err_max"] = float(err.max())
     out.attrs["n_split"] = int(is_split.sum())
-    out.attrs["n_div"] = int((~is_split).sum())
+    out.attrs["n_div"] = int(is_div.sum())
     return out
 
 
@@ -108,6 +122,21 @@ def main(argv=None) -> int:
         tmp = OUT.with_suffix(".parquet.tmp")
         df.to_parquet(tmp, index=False)
         os.replace(tmp, OUT)
+        # 侧车：输入水位 + 构建时刻（新鲜度判据的**唯一**依据，见 META 注释）
+        try:
+            import duckdb as _dd
+            _c = _dd.connect()
+            _mx = _c.execute(
+                "SELECT max(trade_date) FROM read_parquet('%s')"
+                % str(ETF_DAY / "*.parquet").replace("\\", "/")).fetchone()[0]
+            _c.close()
+            _meta = dict(meta, fact_max_date=str(_mx), built_at=time.strftime("%Y-%m-%dT%H:%M:%S"))
+            _mt = META.with_suffix(".json.tmp")
+            _mt.write_text(json.dumps(_meta, ensure_ascii=False, indent=1), encoding="utf-8")
+            os.replace(_mt, META)
+            meta["fact_max_date"] = str(_mx)
+        except Exception as _e:      # noqa: BLE001 —— 侧车失败不阻断落盘，但要看得见
+            print("⚠️ 侧车元数据写入失败（门禁新鲜度判据将报缺失）：%s" % _e, file=sys.stderr)
         try:
             sys.path.insert(0, str(ROOT / "scripts" / "v2"))
             from lakedb import notify_backup  # noqa: PLC0415
