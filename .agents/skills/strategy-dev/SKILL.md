@@ -98,7 +98,7 @@ python -m strategy loop journal --work <dir> [--since-seq N] [--json]
 | 策略文件契约(CONFIG/REQUIRES)与 ctx API 速查 | references\策略开发循环.md §4 |
 | **契约速查**(CONFIG 全键/signals·decide·manage 契约/ctx 原语表/pl 键/口径正本索引) | references\契约速查.md |
 | 审阅门语义/回测步口径/卡住处置 | references\策略开发循环.md §1 |
-| 策略性能与刀锋纪律 | references\策略开发循环.md §5 |
+| 策略性能与刀锋纪律 / **六道闸上线体检**（`python -m strategy gates --strategy F`，缺闸/空实测/机械判据都红） | references\策略开发循环.md §5 |
 | 回测怎么跑/复现/产物解读/数据源 | 技能 **backtest-cli** |
 | 股票池(pool:/csv: 与区间语义) | 技能 **pool-cli** |
 | 行情/指标/财务数据本身 | 技能 **data-cli** |
