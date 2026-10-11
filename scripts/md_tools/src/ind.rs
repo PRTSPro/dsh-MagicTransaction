@@ -967,7 +967,12 @@ mod tests {
             day.find("AND vol > 0").unwrap() < day.find("ORDER BY").unwrap(),
             "过滤条件在 ORDER BY 之前"
         );
-        for tab in ["minute_1_adj", "minute_5_adj", "minute_15_adj", "minute_30_adj"] {
+        for tab in [
+            "minute_1_adj",
+            "minute_5_adj",
+            "minute_15_adj",
+            "minute_30_adj",
+        ] {
             let m = fetch_sql(tab, "trade_time", "TIMESTAMP", None, 20000, &empty).unwrap();
             assert!(!m.contains("vol > 0"), "{tab} 不应过滤 vol=0：{m}");
         }

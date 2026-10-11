@@ -3806,8 +3806,7 @@ fn cmd_runs(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "prune" => {
             if keep == 0 {
                 return Err(
-                    "bad_args: prune 需要 --keep N（N≥1；--keep 0 显式拒绝，不静默清空）"
-                        .into(),
+                    "bad_args: prune 需要 --keep N（N≥1；--keep 0 显式拒绝，不静默清空）".into(),
                 );
             }
             let ts: Vec<i64> = runs.iter().map(|(_, t, _, _)| *t).collect();

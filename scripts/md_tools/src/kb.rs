@@ -2797,9 +2797,7 @@ fn valid_to_expired(valid_to: &str, ref_date: &str) -> bool {
 /// 取不到日期的（METHOD/QNT/DISC/PRAC 这类**方法论与纪律卡**，本就不随时点变化）返回 None
 /// ⇒ 任何基准日都可引用。
 fn card_known_at(id: &str) -> Option<String> {
-    let rest = id
-        .strip_prefix("RP-")
-        .or_else(|| id.strip_prefix("LIT-"))?;
+    let rest = id.strip_prefix("RP-").or_else(|| id.strip_prefix("LIT-"))?;
     let d = rest.get(0..8)?;
     if !d.bytes().all(|b| b.is_ascii_digit()) {
         return None;

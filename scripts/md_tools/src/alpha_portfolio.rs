@@ -281,7 +281,10 @@ mod tests {
             "tv[0] 必须是「进入 common[1]=日期13」的换手 ⇒ 1.0，实得 {}",
             tv[0]
         );
-        assert!((tv[1] - 0.0).abs() < 1e-12, "末项不会被 apply_cost_to_nav 读取");
+        assert!(
+            (tv[1] - 0.0).abs() < 1e-12,
+            "末项不会被 apply_cost_to_nav 读取"
+        );
         // 端到端：gross nav 两期，进入第 1 期换手 1.0、cost 100bp（=1%）⇒ 第 1 期净值
         // 恰好乘 0.99，不多不少（对齐错位会放大/缩小扣减）。
         let nav = vec![1.0f64, 1.2];
