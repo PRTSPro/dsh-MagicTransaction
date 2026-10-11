@@ -41,6 +41,10 @@ strategy —— A-data 策略层 CLI（阶段 5：研发循环）
       `cli_defaulted` 里回报。manage 策略要的 ind 快照由管线自建，调用侧无需准备。
       产物：报告/回测/<策略名>/<时刻>_<区间>_<模式>/（九件套），可 `runs list` 检索。
 
+  回测结果归因（只读产物，不重跑；四步：持仓结构 / 逐日残差 / 权益极值 / 权重结构）
+  python -m strategy diagnose --run <run目录> [--bars <bars.parquet>] [--top 10]
+                              [--zombie-days 40] [--self-test] [--json]
+
   python -m strategy loop init    --work <dir> --name <n> [--baseline-id ID] [--json]
   python -m strategy loop status  --work <dir> [--json]
   python -m strategy loop resume  --work <dir> [--json]
@@ -316,6 +320,8 @@ def main(argv: list[str] | None = None) -> int:
             return _backtest(argv[1:], cmd, as_json)
         if argv and argv[0] == "returns":
             return _returns(argv[1:], cmd, as_json)
+        if argv and argv[0] == "diagnose":
+            return _diagnose(argv[1:], cmd, as_json)
         raise BadArgs(f"未知命令 {argv[0]}（python -m strategy --help）")
     except BadArgs as e:
         return _err(cmd or "strategy", e.code, e.message, as_json, 2)
@@ -512,6 +518,77 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
         "report_error": res.get("report_error"),
     }
     _ok(cmd, data, as_json)
+    return 0
+
+def _diagnose(args: list[str], cmd: str, as_json: bool) -> int:
+    r"""回测结果异常的**四步归因**（2026-10-11；方法正本 backtest-cli\references\回测与产物.md §7）。
+
+    只读产物、不重跑回测：持仓结构（含僵尸长尾）/ 逐日残差 top-N + 逐年 / 权益极值 /
+    权重结构（top1·top3·HHI·持仓比，需 bars）。人机双接口：默认人读，`--json` 出 envelope。
+    """
+    run = ""
+    bars = ""
+    top, zombie = 10, 40
+    i = 0
+    while i < len(args):
+        k = args[i]
+        if k in ("--run", "--bars"):
+            v = args[i + 1] if i + 1 < len(args) else ""
+            if k == "--run":
+                run = v
+            else:
+                bars = v
+            i += 2
+        elif k in ("--top", "--zombie-days"):
+            try:
+                v = int(args[i + 1])
+            except (IndexError, ValueError):
+                raise BadArgs(f"{k} 须为整数") from None
+            if k == "--top":
+                top = v
+            else:
+                zombie = v
+            i += 2
+        elif k == "--self-test":
+            from .diagnose import _self_test
+            return _self_test()
+        else:
+            raise BadArgs(f"未知参数 {k}")
+    if not run:
+        raise BadArgs("diagnose 缺少 --run <run目录>（python -m strategy --help）")
+    from .diagnose import diagnose
+    try:
+        r = diagnose(run, bars=bars or None, top=top, zombie_days=zombie)
+    except FileNotFoundError as e:
+        raise BadArgs(str(e)) from None
+    if as_json:
+        _ok(cmd, r, True)
+        return 0
+    m, h, rs, ex, w = r["meta"], r["holdings"], r["residual"], r["equity"], r["weights"]
+    print(f"归因：{r['run_dir']}")
+    print(f"  策略 {m.get('strategy')} | {m.get('start')}~{m.get('end')} | {m.get('fill_mode')} | capital={m.get('capital')}")
+    st = m.get("stats") or {}
+    print(f"  成交 {st.get('trades')} / 拒单 {st.get('rejects')} | 期末权益 {st.get('equity_final')}")
+    print(f"① 持仓：交易过 {h['codes_traded']} 只 | 并发峰值 {h['peak_concurrent']} | 平仓 {h['closed']} 笔 | "
+          f"期末未平 {h['open']} | 持有期 p50 {h['hold_p50']}d / p90 {h['hold_p90']}d / max {h['hold_max']}d")
+    print(f"   **持仓 vs 信号**：orphan（持仓但当日 signal=0）**{h['orphan_days']} 个持仓日**"
+          + (f"，涉及 {len(h['orphan_codes'])} 只（{h['orphan_codes'][:3]}）" if h["orphan_codes"] else "")
+          + ("  ⇒ 干净（边沿正常）" if h["orphan_days"] == 0
+             else ("  ⇒ 基本干净（≤2 个持仓日，多为拒单/停牌推迟）" if h["orphan_days"] <= 2
+                   else "  ⇒ **异常**：卖出边沿未产生或卖出被拒（僵尸持仓特征，见 NOTES §六.3）")))
+    print(f"② 逐日残差（vs {rs['bench_col']}）：{rs['days']} 天 | 残差累计 {rs['resid_sum']*100:+.2f}% | top{len(rs['top'])}：")
+    for t in rs["top"][:5]:
+        print(f"     · {t['date']} 组合 {t['port']*100:+.2f}% vs 基准 {t['bench']*100:+.2f}% ⇒ **{t['resid']*100:+.2f}%**")
+    print("   逐年（组合 / 基准 / 残差）：")
+    for y, a in rs["by_year"].items():
+        print(f"     {y}  {a['port']*100:+7.2f}% / {a['bench']*100:+7.2f}% / {a['resid']*100:+6.2f}%")
+    print(f"③ 权益极值：最差日 {ex['worst'][0]['date']} {ex['worst'][0]['ret']*100:+.2f}% | "
+          f"最好日 {ex['best'][0]['date']} {ex['best'][0]['ret']*100:+.2f}%")
+    if w:
+        print(f"④ 权重（{w['days']} 天）：top1 {w['top1_avg']:.3f} | top3 {w['top3_avg']:.3f} | "
+              f"HHI {w['hhi_avg']:.3f} | 持仓比 {w['invested_avg']:.3f}")
+    else:
+        print("④ 权重：跳过（未找到 bars —— 传 --bars 或确认 metrics.json 的 out_dir 下 inputs/bars.day.parquet）")
     return 0
 
 def _returns(args: list[str], cmd: str, as_json: bool) -> int:

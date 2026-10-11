@@ -257,6 +257,38 @@ def main() -> int:
         ok('--sizing-ref-rounds 1 ⇒ 机制完全不介入（无 sizing_ref，既有 run 逐位不变）',
            rc == 0 and (_env(out).get('data') or {}).get('sizing_ref') is None, out.strip()[-200:])
 
+    with tempfile.TemporaryDirectory() as root3:
+        print('[7] 结果归因（diagnose：四步 + 自检）')
+        rc, out = run_cli(['diagnose', '--self-test'])
+        ok('diagnose --self-test 通过（合成数据给出已知答案）', rc == 0, out.strip()[-160:])
+        rc, out = run_cli(['diagnose'])
+        ok('缺 --run → rc=2', rc == 2, out.strip()[:120])
+        rc, out = run_cli(['diagnose', '--run', os.path.join(root3, 'no_such'), '--json'])
+        ok('run 目录不存在 → bad_args（rc=2）', rc == 2, out.strip()[:140])
+        wd = os.path.join(root3, 'w_diag')
+        rc, out = run_cli(['backtest', '--strategy', SINGLE, '--start', '20260901',
+                           '--end', '20260930', '--out-dir', wd,
+                           '--report-root', os.path.join(root3, 'rep_diag'), '--json'])
+        if rc == 0:
+            rd = (_env(out).get('data') or {}).get('run_dir')
+            rc2, out2 = run_cli(['diagnose', '--run', rd, '--json'])
+            dj = _env(out2).get('data') or {}
+            ok('diagnose 在真 run 上可跑（rc=0 + 四段齐）',
+               rc2 == 0 and all(k in dj for k in ('holdings', 'residual', 'equity', 'weights')),
+               list(dj.keys()))
+            rs = dj.get('residual') or {}
+            ok('逐日残差口径正确（基准列是累计收益 ⇒ 必须还原成净值；越界值 |resid| < 1）',
+               bool(rs.get('days')) and all(abs(x['resid']) < 1.0 for x in (rs.get('top') or [])),
+               (rs.get('bench_col'), (rs.get('top') or [])[:2]))
+            hh = dj.get('holdings') or {}
+            ok('持仓段含 orphan 判据（持仓 vs 信号）与持有期分布',
+               'orphan_days' in hh and 'hold_p50' in hh, list(hh.keys())[:8])
+            rc3, out3 = run_cli(['diagnose', '--run', rd])
+            ok('人读视图含四步标题', rc3 == 0 and '①' in out3 and '②' in out3 and '④' in out3,
+               out3.strip()[:120])
+        else:
+            print('  [SKIP] [7] 依赖端到端回测')
+
     print(f'\n结果：PASS={PASS} FAIL={FAIL}')
     return 1 if FAIL else 0
 
