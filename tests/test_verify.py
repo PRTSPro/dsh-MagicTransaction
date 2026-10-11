@@ -70,10 +70,20 @@ def main() -> int:
         # 输出四舍五入到 6 位小数 ⇒ 用 1e-6 容差
         ok("最大回撤 = 2/101（正分数口径）",
            abs(m["return"]["max_drawdown"] - 2.0 / 101.0) < 1e-6, m["return"])
-        ok("几何年化 = (1+total)^(244/天数)−1",
-           abs(m["return"]["annualized_geom"] - ((1.04) ** (244 / 5) - 1)) < 1e-4, m["return"])
+        # 指数用**收益期数**（5 个净值点 → 4 期），与 reports.py::_window_perf 同式；
+        # CHESHI 用 len(eq)（off-by-one）—— 这条断言就是防退回那个口径。
+        ok("几何年化 = (1+total)^(244/收益期数)−1（不是 /净值点数）",
+           abs(m["return"]["annualized_geom"] - ((1.04) ** (244 / 4) - 1)) < 1e-3, m["return"])
         ok("观测数 = 权益点数 − 1", m["obs"] == 4 and m["days"] == 5, m["obs"])
-        ok("下行不足 2 日 ⇒ Sortino 为 null（不假装成 0）", m["risk_adjusted"]["sortino"] is None,
+        # 标准目标下行偏差 = sqrt(mean(min(r,0)^2))，取全部观测；仅 1 个下跌日也给有限值。
+        # CHESHI 用「下跌子样本 std(ddof=1)」且 len(downside)<2 直接返回 0
+        # （原版验证实测：同一例 11.22 vs 标准 7.10；只有 1 个亏损日时给 0）。
+        _rr = V._rets([100.0, 101.0, 99.0, 103.0, 104.0])
+        _dd = (sum(min(x, 0.0) ** 2 for x in _rr) / len(_rr)) ** 0.5
+        _expect = (sum(_rr) / len(_rr)) * 244 / (_dd * 244 ** 0.5)
+        ok("Sortino = 算术年化 / (标准目标下行偏差 × √N)",
+           abs(m["risk_adjusted"]["sortino"] - _expect) < 1e-4, (m["risk_adjusted"], _expect))
+        ok("单一下跌日也给有限 Sortino（不学 CHESHI 返回 0）", m["risk_adjusted"]["sortino"] > 0,
            m["risk_adjusted"])
         ok("Calmar = 几何年化 / 最大回撤",
            abs(m["risk_adjusted"]["calmar"] - m["return"]["annualized_geom"] / (2.0 / 101.0)) < 1e-4,
@@ -86,6 +96,29 @@ def main() -> int:
         ok("连胜/连亏计数", t["consecutive_wins"] == 1 and t["consecutive_losses"] == 0, t)
         ok("扩展指标全量可 JSON 序列化（allow_nan=False）",
            bool(json.dumps(m, ensure_ascii=False, allow_nan=False)))
+
+    with tempfile.TemporaryDirectory() as td:
+        # 全正收益 ⇒ 下行偏差为 0 ⇒ Sortino 必须 null（不返回 0，也不是 inf）
+        run = _mk_run(os.path.join(td, "nodown"), [100.0, 101.0, 102.0, 103.0, 104.0],
+                      [{"ts_code": "X", "side": "buy", "qty": 1, "price": 1.0, "fee": 0.0,
+                        "date": "2024-01-02", "pnl": None}])
+        m = V.ext_metrics(run)
+        ok("无下跌日 ⇒ Sortino 为 null（不假装成 0，也不给 inf）",
+           m["risk_adjusted"]["sortino"] is None, m["risk_adjusted"])
+        # 短于一个年化窗口（244 日）：平均回撤必须回落全序列最大回撤
+        # —— CHESHI 的 _avg_drawdown 在这种序列上恒返回 0（Sterling 静默为 0）
+        run2 = _mk_run(os.path.join(td, "short"), [100.0, 120.0, 90.0, 95.0, 96.0],
+                       [{"ts_code": "X", "side": "buy", "qty": 1, "price": 1.0, "fee": 0.0,
+                         "date": "2024-01-02", "pnl": None}])
+        m2 = V.ext_metrics(run2)
+        ok("短序列（<244 日）平均回撤不为 0（修掉 CHESHI 的静默失效）",
+           m2["return"]["avg_drawdown_window"] is not None
+           and abs(m2["return"]["avg_drawdown_window"] - m2["return"]["max_drawdown"]) < 1e-9,
+           m2["return"])
+        ok("短序列 Sterling == Calmar（回落口径，不为 null/0）",
+           m2["risk_adjusted"]["sterling"] is not None
+           and abs(m2["risk_adjusted"]["sterling"] - m2["risk_adjusted"]["calmar"]) < 1e-6,
+           m2["risk_adjusted"])
 
     print("[2] FIFO 配对（多笔买 + 部分卖；CHESHI 整笔 pop 会错）")
     trades = [

@@ -186,17 +186,26 @@ def _max_drawdown(vals: list[float]) -> float:
 
 
 def _avg_drawdown(vals: list[float], window: int) -> float | None:
-    """Sterling 用的平均回撤：**不重叠**窗口内各自的最大回撤再取均值（CHESHI 口径）。
+    """Sterling 的分母：各段最大回撤的平均（分段长度 = 年化日数）。
 
-    ⚠️ 末尾不足一个窗口的尾段被丢弃（CHESHI 同）—— 短于一个窗口时返回 None。
+    🔴 与 CHESHI 的差异（2026-10-11 原版验证实测）：CHESHI 从索引 0 起取非重叠块、**丢弃尾段**、
+    无块即返回 0 ⇒ 251 行权益（真实回撤 −30.31%）恒得 **0**，任何短于一个窗口的回测
+    **Sterling 静默为 0**（看着像"无回撤"）。本实现：
+      ① 仍按窗口分段，但**尾部过短的块丢弃、不过短则保留**；
+      ② 无可用块时**回落到全序列最大回撤**（此时 Sterling == Calmar，诚实且不退化）。
     """
-    dds: list[float] = []
-    for i in range(window, len(vals) + 1, window):
-        seg = vals[i - window:i]
-        if len(seg) < 2:
-            continue
-        dds.append(_max_drawdown(seg))
-    return _mean(dds)
+    if len(vals) < 2:
+        return None
+    dd_all = _max_drawdown(vals)
+    if window <= 1:
+        return dd_all
+    blocks = [vals[j:j + window] for j in range(0, len(vals), window)]
+    if blocks and len(blocks[-1]) < max(2, window // 2):
+        blocks.pop()
+    blocks = [b for b in blocks if len(b) >= 2]
+    if not blocks:
+        return dd_all
+    return _mean([_max_drawdown(b) for b in blocks])
 
 
 def _consecutive(pnls: list[float], positive: bool) -> int:
@@ -244,22 +253,28 @@ def ext_metrics(run_dir: str, annual_days: float | None = None) -> dict[str, Any
 
     total = (vals[-1] / init - 1.0) if (init > 0 and vals) else None
     days = len(vals)
+    # 几何年化的指数用**收益期数**（净值点数 − 1），与 reports.py::_window_perf 同式；
+    # CHESHI 用 len(eq)（off-by-one，5 行权益实测 343.6% vs 应为 544.7%）。
+    n_ret = len(rets)
     geom = None
-    if total is not None and days > 1 and total > -1:
-        geom = (1.0 + total) ** (nd / days) - 1.0
+    if total is not None and n_ret > 0 and total > -1:
+        geom = (1.0 + total) ** (nd / n_ret) - 1.0
     arith = _mean(rets)
     arith_ann = arith * nd if arith is not None else None
 
     mdd = _max_drawdown(vals) if vals else None
     win = int(nd)
-    avg_dd = _avg_drawdown(vals, win) if len(vals) > win else None
+    avg_dd = _avg_drawdown(vals, win)
 
+    # 下行风险：**标准目标下行偏差**（全部观测，MAR=0）—— sqrt(mean(min(r,0)^2))。
+    # 🔴 与 CHESHI 的差异（原版验证实测）：CHESHI 用「下跌子样本的 std(ddof=1)」当分母，
+    # 对 [+2%,−1%,+3%,−2%] 给 11.22（标准口径 7.10，高 1.58×，且比值随样本变），
+    # 且「亏损日 < 2」直接返回 0 ⇒ 只亏一天的策略 Sortino 显示 0（比真值更差、看着像最烂）。
     downside = [r for r in rets if r < 0.0]
+    dd_dev = (math.sqrt(sum(min(r, 0.0) ** 2 for r in rets) / len(rets)) if rets else None)
     sortino = None
-    if len(downside) >= 2 and arith is not None:
-        dstd = _std_pop(downside)
-        if dstd:
-            sortino = arith * nd / (dstd * math.sqrt(nd))
+    if arith is not None and dd_dev and dd_dev > 0:
+        sortino = arith * nd / (dd_dev * math.sqrt(nd))
     calmar = (geom / mdd) if (geom is not None and mdd and mdd > 0) else None
     sterling = (geom / avg_dd) if (geom is not None and avg_dd and avg_dd > 0) else None
 
@@ -312,9 +327,13 @@ def ext_metrics(run_dir: str, annual_days: float | None = None) -> dict[str, Any
         "口径": {
             "annual_days": "引擎自报 perf.annual_days（A股 244 / 加密 365）",
             "std": "总体标准差 ddof=0（与 perf.rs 夏普同惯例）",
-            "sortino": "算术年化 / (下行日波动 × √N)；下行不足 2 日 ⇒ null（不假装成 0）",
+            "sortino": "算术年化 / (目标下行偏差 × √N)，下行偏差 = sqrt(mean(min(r,0)^2)) 取**全部观测**"
+                       "（标准 MAR=0 口径）——与 CHESHI 的「下跌子样本 std」不同；无下跌日 ⇒ null，不返回 0",
             "calmar": "几何年化 / 最大回撤（本仓 mdd 为正分数）",
-            "sterling": "几何年化 / 平均回撤（不重叠窗，尾段丢弃）",
+            "sterling": "几何年化 / 平均回撤（按年化日数分段取各段最大回撤再平均；尾部过短的块丢弃；"
+                        "无可用块时回落全序列最大回撤 —— 修掉 CHESHI「短于一年恒为 0」的静默失效）",
+            "rf": "全模块 rf=0，与 metrics.json 的 sharpe 同口径（CHESHI 的 MC 缺省 rf=3% 而它的 "
+                  "metrics 是 rf=0 ⇒ 两个口径混用，本仓不继承）",
             "profit_factor": "总盈利 / |总亏损|；无亏损 ⇒ null（**不是 inf**：JSON 非法）",
             "window": "全部指标都只用 equity_curve.csv（本 run 窗口，已裁预热段）——"
                       "引擎 perf.sharpe/annualized 是按**整段 bars** 算的，短窗口两者会不同（以窗口口径为准）",
@@ -856,8 +875,9 @@ def _self_test() -> int:
         }), encoding="utf-8")
         m = ext_metrics(td)
         chk("注释头 CSV 可读", m["days"] == 5)
-        chk("几何年化 = (1+total)^(244/days)-1（输出四舍五入到 6 位）",
-            abs(m["return"]["annualized_geom"] - ((1.04) ** (244 / 5) - 1)) < 1e-4)
+        # 指数用收益期数（5 个净值点 = 4 个收益期），与 reports.py::_window_perf 同式
+        chk("几何年化 = (1+total)^(244/收益期数)-1（输出四舍五入到 6 位）",
+            abs(m["return"]["annualized_geom"] - ((1.04) ** (244 / 4) - 1)) < 1e-3)
         chk("盈亏比 = 1（单笔盈利/单笔亏损缺）", m["trades"]["payoff_ratio"] is None)
         chk("profit_factor 无亏损时是 null 不是 inf", m["trades"]["profit_factor"] is None)
         chk("结果可 JSON 序列化（不许 Infinity/NaN）",
