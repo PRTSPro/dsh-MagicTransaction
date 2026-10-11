@@ -41,7 +41,7 @@ $ST  = E:\A-data\scripts\md_tools\target\release\strategy.exe
 | `md_tools crypto status` | 各表水位/规模（**只读、不联网**） | `sections[{name,status,rows,latest,lag_hours}]`、`stale` |
 | `md_tools crypto query` | 导出数据集（`--dataset kline\|funding`） | `dataset,symbol,freq,rows,min_ts,max_ts,out`（**`--json` 须配 `--out`**） |
 | `md_tools crypto overview` | 辅助面板（最新价/24h/资金费+年化/持仓量/多空比/主动买占比） | `as_of`、`symbols[{…}]` |
-| `md_tools status` | 全链路新鲜度；**第 8 节 `crypto` 只报不判** | `summary{stale,missing,busy}` |
+| `md_tools status` | 全链路新鲜度；**`crypto` 节只报不判** | `summary{stale,missing,busy}` |
 | `strategy backtest --market crypto` | 加密回测 | `perf{annual_days:365}`、`stats`、`crypto{funding_paid,liquidations,…}` |
 
 ## 2. 日更（⑥b 步）

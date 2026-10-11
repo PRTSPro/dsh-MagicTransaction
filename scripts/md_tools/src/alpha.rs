@@ -3806,7 +3806,7 @@ fn cmd_runs(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "prune" => {
             if keep == 0 {
                 return Err(
-                    "bad_args: prune 需要 --keep N（N≥1；0 不会删任何东西，但请显式表达意图）"
+                    "bad_args: prune 需要 --keep N（N≥1；--keep 0 显式拒绝，不静默清空）"
                         .into(),
                 );
             }

@@ -1,7 +1,7 @@
 ---
 name: live-cli
 description: A-data 实盘信号台(apps\live)驱动手册。本技能应在用户要求"出今天的操作单/盘后信号/实盘信号"、"我今天该买什么/该卖什么"、"记一笔成交/我买了/我卖了/持仓多少/现金多少"、"盘中看一下/实时快照/尾盘预演/不用等日更先出信号"、"复盘一下/信号准不准/T+1 表现/灯色"、"实盘自检/doctor/守门不过"、"实盘系统怎么用/实盘对接/人工下单"时使用,或提到 python -m live、live.duckdb、操作单.md、操作单.json、snapshot/watch/run --realtime、planned_exits、盘中快照、预演信号、台账回填时使用。数据日更与行情本身走 data-cli;策略文件(信号/manage 怎么写)走 strategy-dev;回测与复现走 backtest-cli;股票池走 pool-cli。
-whenToUse: '当用户说「实盘/操作单/今天买什么/该不该卖/持仓/记成交/回填/盘中/实时/快照/尾盘/预演/复盘/信号准不准/doctor/守门/人工下单」等,或 Agent 要驱动 apps\live 的 python -m live 十三个子命令、读操作单.md、回填台账、跑盘中快照与预演、排查"守门不过/rc=1"时。'
+whenToUse: '当用户说「实盘/操作单/今天买什么/该不该卖/持仓/记成交/回填/盘中/实时/快照/尾盘/预演/复盘/信号准不准/doctor/守门/人工下单」等,或 Agent 要驱动 apps\live 的 python -m live 十八个子命令、读操作单.md、回填台账、跑盘中快照与预演、排查"守门不过/rc=1"时。'
 ---
 
 # A-data 实盘信号台手册(live-cli)
@@ -86,5 +86,6 @@ eval: --strategy F [--window 20] [--backfill --days 60] [--json]
 - **日更/行情/指标本身** → `data-cli`(本应用只读 lake,不写库、不跑日更);
 - **策略文件(信号条件/manage 怎么写)** → `strategy-dev`;回测与复现 → `backtest-cli`;池 → `pool-cli`;
 - **免费源协议(腾讯/东财 m1)** → `free-source-data`(本应用只调用 `scripts\v2\落地\分钟备用通道.py`,不重写协议);
-- 测试总入口 `apps\live\tests\run_all.py [--full]`(**14 例**:独立 SQL oracle 对拍 / 注入链路对拍 /
-  现算指标对拍 / 台账与报告判据);改代码后**必须**跑它,判据资产改动要留痕。
+- **事实数据路由** → `investment-desk`（知识库检索/`kb advise` 证据面）；live-cli 只管**账本与操作单**；
+- 测试总入口 `apps\live\tests\run_all.py [--full]`（**15 例** = 快档 12 + `--full` 3（2026-10-11 实测）：独立 SQL oracle 对拍 / 注入链路对拍 /
+  现算指标对拍 / 台账与报告判据）;改代码后**必须**跑它,判据资产改动要留痕。

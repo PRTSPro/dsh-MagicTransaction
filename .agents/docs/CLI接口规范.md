@@ -3,7 +3,7 @@
 > 全项目机器接口的统一契约。新增/修改任何 CLI(含 md_tools 子命令、apps 侧、
 > scripts\v2 落地与质检脚本)一律照此执行;Agent 驱动 CLI 时按本规范解析。
 > **契约版本：schema=1 语义版 1.0**（2026-10-04 冻结）—— 正本 .agents\docs\契约冻结清单.md，
-> 机器判据 scripts\v2\质检\契约兼容性.py（已挂门禁第 14 域）；
+> 机器判据 scripts\v2\质检\契约兼容性.py（已挂门禁「契约兼容性」域）；
 > 变更须三处同改版本号：本行 · lakedb.py::CONTRACT_VERSION · 契约兼容性.py::EXPECT_VERSION。
 
 ## 1. envelope schema=1(机器输出,全项目逐字段一致)
@@ -77,7 +77,7 @@
 
 - `md_tools status [--json]`:只读聚合各库最新日,秒级;基准=**事实层最新日**
   (链条起点;不用"今天"——非交易日/未到日更时间会误报)
-- 节名固定**八**节:`fact_1min` / `biz_1min` / `indicators` / `index_db` / `finance` / **`crypto`**（加密域,2026-10-02 新增的第 8 个节;只报不判,与 A 股故障域不串线）/ `channel` / `v2_health`
+- 节名固定**九**节:`fact_1min` / `biz_1min` / `indicators` / `index_db` / `finance` / **`crypto`**（加密域,2026-10-02 新增;只报不判,与 A 股故障域不串线）/ **`ann`**（公告域,2026-10-05 新增;只报不判）/ `channel` / `v2_health`
   （2026-09-29 起 `indicators`/`index_db`/`finance` 三节已切 lake 直读,实跑全绿:
   `indicators ✓ 2026-09-28`、`index_db ✓ 19 只,8562 日`、`finance ✓ 20260630`）
 - 层间比较:biz_1min 落后 fact → stale;indicators 落后 biz → stale;

@@ -7,7 +7,7 @@
 
 | 技能 | 入口 | 用途 |
 |:--|:--|:--|
-| data-cli | [skills/data-cli/SKILL.md](skills/data-cli/SKILL.md) | 数据层：日更十步、七子命令（build-biz/build-ind/query-ind/archive-month/lake-maintain/status/backup）、status 判读、查询与质检、整仓快照备份 |
+| data-cli | [skills/data-cli/SKILL.md](skills/data-cli/SKILL.md) | 数据层：日更十步、11 顶层子命令（build-biz/build-ind/query-ind/archive-month/mirror(退役)/status/crypto/kb/lake-maintain/alpha/backup）、status 判读、查询与质检、整仓快照备份 |
 | strategy-dev | [skills/strategy-dev/SKILL.md](skills/strategy-dev/SKILL.md) | 策略文件本身：CONFIG/REQUIRES 契约、信号形态、manage、loop 研发循环、参数规范（params_override） |
 | backtest-cli | [skills/backtest-cli/SKILL.md](skills/backtest-cli/SKILL.md) | 回测规范：`bars="lake"` **双视图**数据源（后复权信号＋原始价撮合）、**除权除息会计层**（xdxr）、复现五件套、重放对拍、9 件套产物、研究统计（study）；kline 冻结库与快照均已退役 |
 | pool-cli | [skills/pool-cli/SKILL.md](skills/pool-cli/SKILL.md) | 股票池（`ducklake_pools`，2026-09-29 由 pools.duckdb 迁入）：12 子命令、区间制语义、pit 真伪判定、csi800/预增池刷新 |
@@ -17,13 +17,17 @@
 | doc-sync | [skills/doc-sync/SKILL.md](skills/doc-sync/SKILL.md) | 文档同步：事实基线探针 → 过期十六类清单处置（改/补/标史/登记待修）→ 终检核验与提交 |
 | deep-review | [skills/deep-review/SKILL.md](skills/deep-review/SKILL.md) | 全项目深度审查：分批编排（**并发 ≤4**）+ **结论强制落盘** + 分档对抗式证伪 + 分级 + 预算与收敛 DoD + 修复批次纪律 |
 | backup-cli | [skills/backup-cli/SKILL.md](skills/backup-cli/SKILL.md) | 整仓快照备份与灾备：snapshot/list/prune/verify/**restore**/anchor/auto/hook 八子命令、保留策略与空间守卫、恢复与演练 |
-| investment-desk | [skills/investment-desk/SKILL.md](skills/investment-desk/SKILL.md) | 投研台：知识库（`E:\投资知识库`，`md_tools kb stats/search/advise/log/review`）＋下单前建议闭环（底线集裁决、**基率默认关闭**、DEC-4 未签字只有引用权、DEC-10 来源四分类、DEC-11 解析回显）；门禁第 16 域「知识库域」 |
+| investment-desk | [skills/investment-desk/SKILL.md](skills/investment-desk/SKILL.md) | 投研台：知识库（`E:\投资知识库`，`md_tools kb stats/search/advise/log/review`）＋下单前建议闭环（底线集裁决、**基率默认关闭**、DEC-4 未签字只有引用权、DEC-10 来源四分类、DEC-11 解析回显）；门禁「知识库域」 |
+| alpha-cli | [skills/alpha-cli/SKILL.md](skills/alpha-cli/SKILL.md) | 因子(alpha)研究系统（`md_tools alpha` + alpha_ops/panel/bench）：加因子/算因子/对拍/IC·IR·分层·严格门/扩库；行情与日更走 data-cli，策略与回测走 strategy-dev/backtest-cli |
+| live-cli | [skills/live-cli/SKILL.md](skills/live-cli/SKILL.md) | 实盘信号台（`apps\live`，独立本地仓）：出操作单/回填成交/持仓台账/盘中快照/尾盘预演/T+1 复盘/doctor 自检；信号=建议、不自动下单 |
+| ann-cli | [skills/ann-cli/SKILL.md](skills/ann-cli/SKILL.md) | 公告域（`ducklake_ann`）：全量公告检索/markdown 正文（ann_md）/日更 ⑧c·⑧d/fin 投影契约/翻页与日期陷阱 |
 
 ## 常驻文档（`.agents/docs\`，AGENTS.md 索引按需读）
 
 `产品方向与推进` / `Rust工作流与分层` / `关键路径与数据规格` / `高频任务配方` / `CLI接口规范` /
 `已知陷阱` / `文件与工作区约定` / `sim_train迁Rust契约映射` / `回测产物规范` /
-`对拍规范` / `备份体系` / `技能体系` / `加密域审查与迁移记录`（共 13 篇，与 `AGENTS.md` 索引一致）。
+`对拍规范` / `备份体系` / `技能体系` / `加密域审查与迁移记录` / `ETF域迁移与池子系统` /
+`因子系统` / `契约冻结清单` / `实盘系统设计`（共 17 篇，2026-10-11 实测，与 `AGENTS.md` 索引一致）。
 
 ## 约定
 

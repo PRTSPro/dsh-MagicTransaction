@@ -80,7 +80,7 @@ strategy.exe pool resolve mypool --from 20220101 --to 20260828
 
 ## 3. ducklake_pools 现状（结论 + 路由）
 
-> **40 个池 = 11 个规则池（全 pit=true）+ 29 个静态迁移池（pit=false，无时点）**；库形态 `E:\A-data\ducklake_pools\`
+> **44 个池（2026-10-11 `pool list` 实测：15 规则池 + 29 静态池；11 规则池全 pit=true，ETF 池族 2026-10-10 起加入）**；库形态 `E:\A-data\ducklake_pools\`
 > （lake：catalog.db + data\*.parquet；**小表数据多内联在 catalog**，别扫 parquet 核对）。
 > 逐池清单（口径/规模/floor/归档脚本）、口径注意、刷新节奏、体检与台账 → **references\池清单与刷新节奏.md**。
 > 2026-10-01 新增 **`b2_lowvol_800`**（B2 专用：中证800真时点 ∩ 上月末60日波动率∈(1.2%,3%)，月度调仓；
@@ -117,4 +117,4 @@ strategy.exe pool resolve mypool --from 20220101 --to 20260828
 | 判时点正确性、写规则 SQL、指纹与 universe 解析、池层设计 | references\池语义与设计.md |
 | 动 csi800_mainboard、建池前、评估前视对结论的影响 | references\已知问题与陷阱.md |
 | **新增池（五步清单 / 规则 SQL / 静默空池 / 收尾）** | references\新增池指南.md |
-| 40 池逐池清单、刷新节奏、体检与台账限制 | references\池清单与刷新节奏.md |
+| 44 池逐池清单、刷新节奏、体检与台账限制 | references\池清单与刷新节奏.md |

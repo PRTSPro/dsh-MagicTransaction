@@ -33,7 +33,7 @@ whenToUse: '当用户说「写个策略/改策略/迭代策略/新策略上机/�
 6. **策略内禁止逐事件全表操作**:单标的序列用 `ctx.code_bars(code)`(零拷贝切片)、单点取值用
    `ctx.field(...)`(段内二分);旧式"每事件 filter/copy 全表"是单轮数百秒级性能事故源。
    资源与性能纪律见 AGENTS.md 硬约束 8。
-7. **消费查询直连 lake,不再有镜像层**（2026-09-29 **在役 6 库**全 lake:biz/fin/idx/pools/ind/crypto;
+7. **消费查询直连 lake,不再有镜像层**（**在役 7 库**全 lake:biz/fin/idx/pools/ind/crypto/ann;crypto 2026-10-02、ann 2026-10-05 加入;
    `bt` 注册项暂留、目录已删）:读行情/指标一律走
    `scripts\v2\lakedb.py` 的 `lake_attach`（biz/ind/… ）或 `apps\strategy\dblink.py`，
    **`mirror\minute_v2.duckdb` 与 `mirror\indicators.duckdb` 都已退役**（原日更 ⑨b `md_tools mirror --verify`
@@ -88,8 +88,8 @@ python -m strategy loop journal --work <dir> [--since-seq N] [--json]
 - 退出码映射 `BadArgs→2 / StrategyError→1 / 兜底→3`,envelope 照抄 `apps\strategy\cli.py`
   的 `_ok()/_err()` 不改 schema;**口径变更(费用/舍入/撮合规则)必须走 `crates\sim_core`**
   (sim_train_rs 与 strategy_rs 共用,防口径分裂),两侧 golden 互验后才能动引擎;改完四环必过。
-- 任何策略层代码改动后:跑 `apps\strategy\tests\run_all.py`(总入口,**9 套件 309 例** = core 26 /
-  manage 41 / universe 52 / loop 15 / reports 40 / crypto 52 / crypto_xcheck 18 / crypto_manage 57 / ashare_xcheck 8;
+- 任何策略层代码改动后:跑 `apps\strategy\tests\run_all.py`(总入口,**12 套件**（例数以 run_all 实跑汇总为准;
+  2026-10-10 起含 etf_source / etf_factor_parity）;
   退出码 0/1 可直接作门禁)。
   ⚠ 2026-10-01 起才有总入口 —— 此前只跑 `run_tests.py`(26 例),另四个文件长期无人跑,
   `test_manage.py` 曾有 1 个 FAIL(拒单剪枝时间键与 merge 判据分裂 → pruned 静默为 0)未被发现。

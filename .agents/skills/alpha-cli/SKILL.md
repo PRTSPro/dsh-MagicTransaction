@@ -40,7 +40,7 @@ whenToUse: '当用户说「加因子/写 alpha/因子清单/算因子/因子对�
 | `alpha compute --alpha ID --out F.csv\|.parquet [...]` | 单因子算值(long `ts_code,date,value`;**已按契约遮 universe**) | 同上 | 0/1/2/3 |
 | `alpha bench [--zoo Z\|--alphas a,b] [...] [--strict] [--oos-split D] [--horizons 1,5,20] [--horizon 5] [--groups 5]` | 批量评估:rank IC/IR + 分层 + 随机对照 + 严格门 + 指纹 + run 产物 | `--sort ir\|ic_mean\|t`、`--top N`、`--out-dir D`(默认 `报告/因子`) | 0/1/2/3 |
 | `alpha compare <id1> <id2> [...] [--sort KEY]` | 多因子同判据对比(排序键 = **主期限**口径) | 同 bench | 0/1/2/3 |
-| `alpha runs list\|prune [--keep N] [--yes] [--dir D] [--json]` | **run 台账与保留**(产物只增不减):`list` 以磁盘目录为准并合并 `_台账.jsonl`(旧 run 标「无台账」);`prune` 缺省 **dry-run**,`--yes` 才删,`--keep 0` **不删任何东西** | `--keep N` | 0/2/3 |
+| `alpha runs list\|prune [--keep N] [--yes] [--dir D] [--json]` | **run 台账与保留**(产物只增不减):`list` 以磁盘目录为准并合并 `_台账.jsonl`(旧 run 标「无台账」);`prune` 缺省 **dry-run**,`--yes` 才删,`--keep 0` = **bad_args rc=2（拒绝；须 N≥1）** | `--keep N` | 0/2/3 |
 | `alpha picks --alpha ID [--run R] [--side top\|bottom] [--n N] [--date D] [--diff] [--json]` | **照单执行清单**(P0-3):读 run 的 `holdings/<id>.csv`,默认最新一期;`--diff` 给与前一期的**同口径**新增/移出(`--n` 同时截两侧) | `--n`(默认 20)、`--diff` | 0/2/3 |
 
 退出码:`0` 正常 / `1` 判据不过(负向夹具、静态门、池水位) / `2` 参数错 / `3` 运行错。
@@ -53,7 +53,7 @@ whenToUse: '当用户说「加因子/写 alpha/因子清单/算因子/因子对�
 - **严格门**(`--strict`) = 与随机对照(截面内 shuffle,默认 5 seeds)**配对 t** + OOS 70/30;
   阈值默认 2.0,**全量 >100 因子自动抬到 3.5**;分类 `confirmed_alive/train_only/reversed_strict/noise`。
 - **A 股常见"严格反号"**:2026-10-08 实测（当时 zoo 23 条 / 300 只 / 2022~2026）10 个 `reversed_strict` —— 文献因子原方向失效是**已知现象**,不是 bug。
-- ⚠️ **多重检验=BH-FDR 已实现并报告**(`rows.csv` 的 `p_value/q_bh/reject_bh`;分类列仍是**校正前**口径;deflated Sharpe 未做)、**未建模**:精确涨跌幅/ST/行业市值中性/成本/**T+0 日内卖出**(T+1 卖出约束在评估口径下**自动满足**:T+1 入场、T+1+H 出场,H>=1 ⇒ 最早 T+2 卖出)/流通市值
+- ⚠️ **多重检验=BH-FDR 已实现并报告**(`rows.csv` 的 `p_value/q_bh/reject_bh`;分类列仍是**校正前**口径;deflated Sharpe 未做)、**未建模**:精确涨跌幅/ST/**行业中性（市值中性化诊断已实现=`neut_resid_corr_max` 列,见因子系统.md §15）/**T+0 日内卖出**(T+1 卖出约束在评估口径下**自动满足**:T+1 入场、T+1+H 出场,H>=1 ⇒ 最早 T+2 卖出)/流通市值;**成本已实现**:`--cost-bps`(A2 成本模型,换手与 side_stats 同源)——不传=0(不扣)
   —— 产物 `report.md` 与 `_provenance.json` 里逐条写着,**下结论前先读这两块**。
 
 ## 3. 产物与复现
@@ -65,7 +65,7 @@ whenToUse: '当用户说「加因子/写 alpha/因子清单/算因子/因子对�
 
 ## 4. 对拍与门禁
 
-- 门禁第 18 域「因子域」= `python scripts\v2\质检\因子对拍.py --fast`(实测 9s,rc=0):
+- 门禁「因子域」域 = `python scripts\v2\质检\因子对拍.py --fast`(实测 9s,rc=0):
   ① 静态门正向 23/23 **且**负向夹具 10/10 rc=1(负向不红 = 静态门是摆设)
   ② 面板装配 vs 策略层 `apps\strategy\sources.py`(键集双向 0 差 + 逐列值相等)
   ③ IC 口径 vs 独立 pandas 实现(逐日 IC ≤1e-9)。

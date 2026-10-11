@@ -1,14 +1,14 @@
 ---
 name: data-cli
 description: A-data 数据层(E:\A-data)CLI 驱动手册。本技能应在用户要求"跑日更"、"数据更新/补数据/回补"、"查数据/查行情/查K线/查某只票"、"算指标/MACD/KDJ"、"数据状态/新鲜度/缺哪天/数据落后了吗"、"健康检查/质检/对账不过"、"备份/快照/灾备/恢复整仓"、"lake 维护/清快照",或提到 md_tools、build-biz、build-ind、query-ind、archive-month、lake-maintain、backup、import_log、ducklake、parquet_v2,或需要解析这些 CLI 的 --json/退出码/失败处置时使用——涉及驱动 DuckDB 行情库与日更链路的一切操作,即使没点明"数据层"也应使用。股票池(ducklake_pools)走 pool-cli;回测规范(数据源/产物/复现)走 backtest-cli,策略文件开发走 strategy-dev;数据源协议与接入配方走 free-source-data。
-whenToUse: "当用户说「跑日更/今天数据更了吗/补数据/回补/缺日/查行情/查K线/查茅台/算指标/数据状态/新鲜度/健康检查/质检/T几挂了/build-biz 报错/query-ind/建快照/备份/恢复/核验快照/清快照/lake 维护」等,或 Agent 要读写 ducklake **在役 6 个 lake(biz/fin/idx/pools/ind/crypto;bt 注册项暂留、目录已退役删除)**、跑 md_tools 或 v2 落地/质检脚本、建或清理整仓快照时。"
+whenToUse: "当用户说「跑日更/今天数据更了吗/补数据/回补/缺日/查行情/查K线/查茅台/算指标/数据状态/新鲜度/健康检查/质检/T几挂了/build-biz 报错/query-ind/建快照/备份/恢复/核验快照/清快照/lake 维护」等,或 Agent 要读写 ducklake **在役 7 个 lake(biz/fin/idx/pools/ind/crypto/ann;bt 注册项暂留、目录已退役删除)**、跑 md_tools 或 v2 落地/质检脚本、建或清理整仓快照时。"
 ---
 
 # A-data 数据层 CLI 驱动手册
 
 > 契约正本 `.agents\docs\CLI接口规范.md`(envelope schema=1 / 退出码 / data 字段);
 > 命令正本 `.agents\docs\高频任务配方.md`;坑集 `.agents\docs\已知陷阱.md`。
-> 本文件=铁律+机器接口+七子命令+status 判读(高频热路径);
+> 本文件=铁律+机器接口+11 顶层子命令+status 判读(高频热路径);
 > **日更十步逐步操作** → `references\日更十步.md`;**查询三路径与质检** → `references\查询与质检.md`;
 > **整仓快照备份/核验/清理/恢复** → `references\备份快照.md`。
 > ⚙️ 日更**已挂自动化**(DSH 会话定时任务:工作日 **17:30 主任务** + 每日 **22:00 复核补跑**),
@@ -24,7 +24,7 @@ whenToUse: "当用户说「跑日更/今天数据更了吗/补数据/回补/缺�
 
 1. **退出码是成败判据**:0 成功 / 1 业务失败(部分拉取失败、校验不过、库锁)/ 2 用法错误 / 3 内部错误。
    **禁止用 `| tail` 等管道收尾**(吞退出码,2026-09-24 fmt 门破防实锤)——单独跑看 `$?`,或 `${PIPESTATUS[0]}`。
-2. **写入互斥只剩「同一 catalog 不并发写」**（2026-09-29 全线 lake 化、2026-10-02 起 **在役 6 库**）：biz/fin/idx/pools/ind/crypto 都是
+2. **写入互斥只剩「同一 catalog 不并发写」**（2026-09-29 全线 lake 化；2026-10-05 起 **在役 7 库**）：biz/fin/idx/pools/ind/crypto/ann 都是
    DuckLake（`bt` 注册项暂留、目录 2026-09-29 已删），**读者可在写入期间并发查询**，不再需要避开写窗口；唯一约束是 catalog.db 为 SQLite WAL
    **单写者**——`build-biz`/`派生频率落地`/`build-ind`/`pool refresh` 等**写方之间**不要并发。
    老语义（写时独占、常驻只读挡写方）只在 `ADATA_DB_MODE=legacy` 回落单体 `.duckdb` 时成立。
@@ -50,7 +50,7 @@ whenToUse: "当用户说「跑日更/今天数据更了吗/补数据/回补/缺�
 - 退出码优先于 JSON 判断成败;`error.code`:`bad_args`(2) / `rejected`·`partial_fail`·`no_data`·
   `period_fail`·`db_locked`(1) / `error`(3)。
 
-## 2. md_tools 七子命令(`E:\A-data\scripts\md_tools\target\release\md_tools.exe`)
+## 2. md_tools 顶层子命令（11 个，`E:\A-data\scripts\md_tools\target\release\md_tools.exe`）
 
 | 子命令 | 关键参数 | 幂等载体 | data 关键字段 |
 |:--|:--|:--|:--|
@@ -58,11 +58,15 @@ whenToUse: "当用户说「跑日更/今天数据更了吗/补数据/回补/缺�
 | `build-ind` | `--freq day\|30min\|15min\|5min\|1min --date D`;全量 `--full`;⚠ `--out` 传 **lake 目录**(默认 `E:/A-data/ducklake_ind`),传 `.duckdb` 报 bad_args | ind_log | stocks、out_rows、booked_days |
 | `query-ind` | `--codes A,B --date/--start+--end --out x.parquet`(现算不进库) | —(无副作用) | rows、out;⚠ `--json` 必须配 `--out` |
 | `archive-month` | `--ym YYYY-MM`(次月首个交易日跑;当月拒绝) | 月文件存在性 | files、rows、deleted |
+| `mirror` | （**已退役**：调用即 rejected；lake 化后指标消费直连 `ducklake_ind`） | — | — |
+| `crypto` | `status` / `query --symbol S [--freq]` / `overview`（**只读不联网**，落地在 Python 侧 `加密日更.py`） | — | 水位/规模、K 线导出、市场总览；细目走 `crypto-cli` 技能 |
+| `kb` | `stats/find/search/advise/log/review/decide/self-check`（**投资知识库 + 投研台**，2026-10-06 新增） | `--vault D`（默认 `E:\投资知识库`） | 细目走 `investment-desk` 技能 |
+| `alpha` | `list/show/check/panel/compute/bench/compare/runs/picks`（**因子(alpha)研究系统**，2026-10-08 起） | `--zoo/--alpha/--pool/--source` | 细目走 `alpha-cli` 技能与 `.agents\docs\因子系统.md` |
 | `lake-maintain` | `[--key biz\|fin\|idx\|pools\|ind\|bt\|all] [--keep-snapshots N] [--dry-run]` | —(就地维护) | lakes[{key,snapshots_before/after,expired,pending_before,deleted_files}]、total_deleted_files |
 | `status` | 无参(只读,秒级) | — | sections[{name,status,latest}]、summary |
-| `backup` | `snapshot [--tier light\|full]` / `list` / `prune` / `verify <stamp>` / `restore <stamp> [--to DIR] [--yes] [--verify] [--rewrite-catalog]`（2026-09-30 新增） / `anchor` / `auto` / `hook install\|status\|uninstall`（**8 个子命令**，细目见 `backup-cli` 技能） | 快照目录+`_COMPLETE` | snapshot:stamp、files、bytes_copied/linked、skipped_big_dbs、link_fallbacks;verify 不过→退出码 1;restore 只增不删、覆盖在役仓库须 `--yes`;light 档排除 `mirror`（**在役 6 个 lake 全在 light 档**） |
+| `backup` | `snapshot [--tier light\|full]` / `list` / `prune` / `verify <stamp>` / `restore <stamp> [--to DIR] [--yes] [--verify] [--rewrite-catalog]`（2026-09-30 新增） / `anchor` / `auto` / `hook install\|status\|uninstall`（**8 个子命令**，细目见 `backup-cli` 技能） | 快照目录+`_COMPLETE` | snapshot:stamp、files、bytes_copied/linked、skipped_big_dbs、link_fallbacks;verify 不过→退出码 1;restore 只增不删、覆盖在役仓库须 `--yes`;light 档排除 `mirror`（**在役 7 个 lake 全在 light 档**） |
 
-- `mirror` 子命令**已退役**(2026-09-29):指标消费直连 `ducklake_ind`,不再是日更步骤,本文不再列
+- `mirror` 子命令**已退役**(2026-09-29):指标消费直连 `ducklake_ind`,不再是日更步骤,**调用即 rejected**(子命令本体暂留)
 - **`lake-maintain` 挂在日更收尾(⑨b,快照之后、质检之前)**——清过期旧快照与无引用数据文件;
   实测 ind 快照 12→8 / 清理 3 文件 / 行数不变;先 `--dry-run` 预览
 
@@ -73,10 +77,10 @@ whenToUse: "当用户说「跑日更/今天数据更了吗/补数据/回补/缺�
 | ok | 不落后基准 | 继续 |
 | stale | 该层落后上游(基准=事实层最新日) | 跑对应日更步(biz_1min→build-biz;indicators→build-ind;index_db→指数日线腾讯;channel→通道巡检) |
 | busy | 库被占用(写入中?) | **不算失败**,等写入步结束再查(lake 化后已少见) |
-| missing | 库/文件/状态文件不存在 | 查库路径(**在役 6 个 lake 目录**，见 `.agents\docs\关键路径与数据规格.md`)与上游是否跑过;v2_health/channel missing → 补跑健康检查/通道巡检 |
+| missing | 库/文件/状态文件不存在 | 查库路径(**在役 7 个 lake 目录**，见 `.agents\docs\关键路径与数据规格.md`)与上游是否跑过;v2_health/channel missing → 补跑健康检查/通道巡检 |
 | finance stale | fin_import_log 有 fail 期文件 | 重跑 财务免费源日更.py(hash 幂等)或排查网络 |
 
-七节固定:`fact_1min` / `biz_1min` / `indicators` / `index_db` / `finance` / `channel` / `v2_health`
+九节固定:`fact_1min` / `biz_1min` / `indicators` / `index_db` / `finance` / `crypto`(2026-10-02 新增) / `ann`(2026-10-05 新增;两节只报不判) / `channel` / `v2_health`
 (2026-09-29 起 indicators/index_db/finance 三节已切 lake 直读)。退出码:0 全新鲜;1 有 stale/missing(busy 不计)。
 
 ## 4. 任务路由(做什么 → 读哪份)
