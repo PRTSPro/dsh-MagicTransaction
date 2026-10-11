@@ -17,6 +17,36 @@ import pandas as pd  # noqa: E402
 from strategy.errors import BadArgs  # noqa: E402
 from strategy.loader import loads  # noqa: E402
 from strategy.managed import ManageCtx, ManageResult, TrialState, merge, run_manage  # noqa: E402
+
+
+def _check_time_format_fix() -> None:
+    """回归（2026-10-11）：快照 t 是时间戳串、manage 事件是裸日期 ⇒ 两条都必须对。
+
+    ① field() 要能取到值（此前精确匹配必失败 ⇒ ETF 目标权重策略 0 决策）；
+    ② price_now() **不得**回退到整段最后一行（那是未来价 = 前视；此前字符串比较失败即回退）。
+    """
+    ok("_norm_t 裸日期 → 时间戳串", ManageCtx._norm_t("2025-09-01", "2025-09-01 00:00:00")
+       == "2025-09-01 00:00:00")
+    ok("_norm_t 时间戳串 → 裸日期", ManageCtx._norm_t("2025-09-01 00:00:00", "2025-09-01")
+       == "2025-09-01")
+    ok("_norm_t 同格式原样返回", ManageCtx._norm_t("2025-09-01", "2025-09-01") == "2025-09-01")
+
+    class _Fake:
+        today = "2020-01-01"
+        _norm_t = staticmethod(ManageCtx._norm_t)
+
+        def _code_frame(self, code):
+            return pd.DataFrame({"ts_code": [code] * 3,
+                                 "t": ["2020-01-02 00:00:00", "2020-01-03 00:00:00",
+                                       "2020-01-06 00:00:00"],
+                                 "close_raw": [1.0, 2.0, 3.0]})
+
+    f = _Fake()
+    ok("price_now 查询时刻早于全部行 ⇒ None（不回退到未来价）",
+       ManageCtx.price_now(f, "X") is None)
+    f.today = "2020-01-03"
+    ok("price_now 裸日期 vs 时间戳串 ⇒ 取到当日价 2.0",
+       ManageCtx.price_now(f, "X") == 2.0)
 from strategy.pipeline import STRATEGY_EXE, run_backtest_pipeline  # noqa: E402
 
 PASS = FAIL = 0
@@ -129,6 +159,9 @@ def _pos_df() -> pd.DataFrame:
 
 
 def main() -> int:
+    print("[0] 时间格式对齐（2026-10-11 修复回归）")
+    _check_time_format_fix()
+
     print("[1] loader：manage 检测")
     loads(MANAGED_SRC, "t")  # 不抛即过
     ok("可调用 manage 通过", True)

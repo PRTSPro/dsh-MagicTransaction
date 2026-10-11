@@ -412,10 +412,12 @@ class ManageCtx:
         col = "close_raw" if "close_raw" in df.columns else ("close" if "close" in df.columns else None)
         if col is None:
             return None
-        t = str(at or self.today)
+        t = self._norm_t(str(at or self.today), str(df["t"].iloc[0]))
         sub = df[df["t"] <= t]
         if sub.empty:
-            sub = df
+            # ⚠️ 取不到"≤ 查询时刻"的行 ⇒ 该码此刻还没有行情 ⇒ **返回 None**，
+            #    绝不回退到整段（那是未来价 = 前视，实测踩到）。
+            return None
         v = sub[col].iloc[-1]
         return None if pd.isna(v) else float(v)
 
@@ -445,6 +447,24 @@ class ManageCtx:
                 v = v * (self._capital / first)      # 试跑权益 → 真实本金尺度（见 __init__ 注释）
         return v
 
+    @staticmethod
+    def _norm_t(t: str, sample: str) -> str:
+        """把查询时刻对齐到快照 `t` 的格式（2026-10-11）。
+
+        🔴 为什么需要：**ETF 快照的 time 是 TIMESTAMP**（`CAST(time AS VARCHAR)` = "2025-09-01 00:00:00"），
+        而 manage 事件里**权益日期是裸日期**（"2025-09-01"）⇒ `field()` 的精确匹配必然失败
+        （实测：ETF 风险平价策略 manage 全部取不到 `tgt_w` ⇒ 0 决策），
+        而 `price_now` 的字符串比较 "…00:00:00" <= "2025-09-01" 为假 ⇒ **回退到整段最后一行 = 未来价**
+        （前视！）⇒ 目标金额按未来价算。两条都由此函数消掉。
+        """
+        if not sample:
+            return t
+        if " " in sample and " " not in t:
+            return t + " 00:00:00"
+        if " " not in sample and " " in t:
+            return t[:10]
+        return t
+
     def field(self, code: str, name: str, at: str | None = None) -> Any:
         """单标的字段值（默认 ctx.today 时刻；无该行/NaN → None；列未声明 → bad_args）。
 
@@ -460,7 +480,14 @@ class ManageCtx:
         s, e = sl
         i = s + int(np.searchsorted(c["tarr"][s:e], t, side="left"))
         if i >= e or c["tarr"][i] != t:
-            return None
+            # 格式错配回退（见 _norm_t）：**只在格式确实不同**时按对齐后的时刻重查，
+            # 避免把"真缺行"变成有值（既有策略的 None 语义逐位不变）。
+            t2 = self._norm_t(t, str(c["tarr"][s]) if e > s else "")
+            if t2 == t:
+                return None
+            i = s + int(np.searchsorted(c["tarr"][s:e], t2, side="left"))
+            if i >= e or c["tarr"][i] != t2:
+                return None
         v = c["df"][name].iat[i]
         return None if pd.isna(v) else v
 
