@@ -7,7 +7,8 @@ r'''回测 CLI（python -m strategy backtest）与管线自建 ind 快照的验�
   ① CLI 门面：参数校验 / 退出码 / envelope / help / 人读视图；
   ② 端到端：CLI → 管线 → 引擎 → 九件套产物（含 window_perf / benchmarks / funnel 新块）；
   ③ manage 两遍路径的 **ind 快照由管线自建**（消灭调用侧 prep_ind），且与显式 --ind 逐位一致；
-  ④ 权益反馈轮（sizing_ref，2026-10-11）：opt-in、真跑两轮、反馈非惰性、产物可自证。
+  ④ 权益反馈轮（sizing_ref，2026-10-11）：opt-in、真跑两轮、反馈非惰性、产物可自证；
+  ⑤ manage 买入契约（契约 v5，2026-10-11）：目标权重再平衡能表达（等权 HHI ≈ 1/K）。
 
 ⚠️ 本套件要真业务库（2 只裸代码 × 1 个月窗口），与 test_crypto_manage 同属「真跑一次」档。
 跑法：python apps/strategy/tests/test_backtest_cli.py
@@ -288,6 +289,48 @@ def main() -> int:
                out3.strip()[:120])
         else:
             print('  [SKIP] [7] 依赖端到端回测')
+
+    with tempfile.TemporaryDirectory() as root4:
+        print('[8] manage 买入契约（目标权重再平衡：ctx.target_weight/target_value/target_qty）')
+        # 2026-10-11 契约 v5：此前 manage **只有卖** ⇒ 目标权重在框架里表达不了。
+        # 判据：① 有买入成交（不是只卖不买）；② K 只等权 ⇒ HHI ≈ 1/K、top3 占比高；
+        #       ③ 未持有码也能定价（冷码读取，否则 target_value 直接 bad_args）。
+        MT = os.path.join(HERE, 'fixtures', 't_manage_target.py')
+        # ⚠️ 必须放大本金：3×30% 的目标里 600519 一手就要 13 万，1e5 本金下**整手约束**让它建不了仓
+        #    （实测：1e5 只成交 2 只；1e6 三只齐）—— 这是真实的整手约束，不是缺陷。
+        rc, out = run_cli(['backtest', '--strategy', MT, '--start', '20260901', '--end', '20260930',
+                           '--capital', '1000000',
+                           '--out-dir', os.path.join(root4, 'w_mt'),
+                           '--report-root', os.path.join(root4, 'rep_mt'), '--json'])
+        ok('目标权重夹具可跑（rc=0）', rc == 0, out.strip()[-300:])
+        if rc == 0:
+            dmt = _env(out).get('data') or {}
+            st = dmt.get('stats') or {}
+            ok('产生了买入成交（manage 买入原语生效）', int(st.get('trades') or 0) >= 3, st)
+            from strategy.diagnose import weights as _w
+            import json as _json
+            _rd = dmt.get('run_dir')
+            with open(os.path.join(_rd, 'trades.json'), encoding='utf-8') as fh:
+                _tr = _json.load(fh)
+            # 判据落在**成交金额**上（不依赖持仓重建的价格对齐）：3 只目标各 30% 本金 ⇒
+            # 各码累计买入金额应彼此接近（±35%；高价码受整手约束，600519 一手 = 13 万）。
+            _val: dict = {}
+            for _t in _tr:
+                if _t.get('side') == 'buy':
+                    _val[_t['ts_code']] = _val.get(_t['ts_code'], 0.0) + _t['qty'] * _t['price']
+            ok('三只都被建仓（目标权重覆盖全 universe）', len(_val) == 3, _val)
+            if _val:
+                _mean = sum(_val.values()) / len(_val)
+                _dev = max(abs(v - _mean) / _mean for v in _val.values())
+                ok('各码买入金额接近等权（±35%；高价码受整手约束）', _dev <= 0.35,
+                   f"金额={ {k: round(v) for k, v in _val.items()} } 最大偏离={_dev:.1%}")
+            w = _w(_rd, _tr, os.path.join(root4, 'w_mt', 'inputs', 'bars.day.parquet'))
+            ok('diagnose 权重段可用（HHI < 1 ⇒ 非单资产）',
+               bool(w) and (w.get('last') or {}).get('hhi', 1.0) < 0.8, w.get('last'))
+            ok('持仓比接近目标（3×30% ⇒ ≥0.5 的资金在仓）',
+               bool(w) and (w.get('invested_avg') or 0) >= 0.5, w)
+        else:
+            print('  [SKIP] [8] 依赖端到端回测')
 
     print(f'\n结果：PASS={PASS} FAIL={FAIL}')
     return 1 if FAIL else 0

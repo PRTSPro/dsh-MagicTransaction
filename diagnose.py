@@ -223,15 +223,25 @@ def weights(run_dir: str, trades: list[dict], bars: str | None, top: int = 10) -
     eq = {r["date"][:10]: _num(r.get("equity")) for r in _read_csv(Path(run_dir) / "equity_curve.csv")}
     cur: dict[str, int] = {}
     by_day: dict[str, dict] = {}
-    for t in sorted(trades, key=lambda x: (str(x.get("date") or ""), str(x.get("time") or ""))):
-        code, qty, day = str(t.get("ts_code") or ""), int(t.get("qty") or 0), str(t.get("date") or "")[:10]
-        if not code or qty <= 0:
-            continue
-        cur[code] = cur.get(code, 0) + (qty if str(t.get("side")) == "buy" else -qty)
-        if cur[code] <= 0:
-            cur.pop(code, None)
+    # 🔴 逐日持仓必须覆盖**每个交易日**（成交日重建 + 其余日顺延）：原实现只在成交日落行
+    # ⇒ 权重结构只反映"下单瞬间"（实测夹具 days=2、top1 0.59 的假象）。顺延后末行 = 期末结构。
+    _tdays: dict[str, list] = {}
+    for t in trades:
+        d = str(t.get("date") or "")[:10]
+        if d:
+            _tdays.setdefault(d, []).append(t)
+    for day in sorted(set(eq) | set(_tdays)):
+        for t in sorted(_tdays.get(day, []),
+                        key=lambda x: (str(x.get("date") or ""), str(x.get("time") or ""))):
+            code, qty = str(t.get("ts_code") or ""), int(t.get("qty") or 0)
+            if not code or qty <= 0:
+                continue
+            cur[code] = cur.get(code, 0) + (qty if str(t.get("side")) == "buy" else -qty)
+            if cur[code] <= 0:
+                cur.pop(code, None)
         by_day[day] = dict(cur)
     t1, t3, hhi, inv = [], [], [], []
+    last: dict | None = None
     for day, pos in by_day.items():
         tot = eq.get(day)
         if not tot:
@@ -249,11 +259,15 @@ def weights(run_dir: str, trades: list[dict], bars: str | None, top: int = 10) -
         t3.append(sum(w[:3]))
         hhi.append(sum(x * x for x in w))
         inv.append(s / tot)
+        last = {"date": day, "n_positions": len(vals), "top1": round(w[0], 4),
+                "top3": round(sum(w[:3]), 4), "hhi": round(sum(x * x for x in w), 4),
+                "invested": round(s / tot, 4)}
     if not t1:
         return None
     n = len(t1)
     return {"days": n, "top1_avg": round(sum(t1) / n, 4), "top3_avg": round(sum(t3) / n, 4),
-            "hhi_avg": round(sum(hhi) / n, 4), "invested_avg": round(sum(inv) / n, 4)}
+            "hhi_avg": round(sum(hhi) / n, 4), "invested_avg": round(sum(inv) / n, 4),
+            "last": last}
 
 
 def _signals(run_dir: str) -> dict | None:

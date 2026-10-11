@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import math
 import os
 import time
 from dataclasses import dataclass, field
@@ -79,7 +80,12 @@ class ManageCtx:
                  anchors_state: "TrialState | None" = None,
                  intraday_path: str | os.PathLike | None = None,
                  intraday_cache: dict[str, Any] | None = None,
-                 ind_path: str | os.PathLike | None = None):
+                 ind_path: str | os.PathLike | None = None,
+                 capital: float | None = None):
+        # 真实本金（2026-10-11）：试跑态是**幻想资金**（引擎按 1e9 跑，避免试跑被资金约束），
+        # 而 `target_weight` 的分母必须是**真实账户权益** ⇒ 按 `capital / 试跑首行权益` 缩放。
+        # 不缩放会把目标金额算成 3e8（实测：1e9×0.3）而真实本金只有 1e5 ⇒ 拒单/畸形成交。
+        self._capital = float(capital) if capital else None
         self._state = state
         self.today = today
         self.held = sorted(held["ts_code"].tolist())
@@ -348,6 +354,97 @@ class ManageCtx:
             return c["df"].iloc[0:0]
         return c["df"].iloc[sl[0]:sl[1]]
 
+    def _code_frame(self, code: str) -> pd.DataFrame:
+        """任意码的 bars 切片（**不限于** 持仓 ∪ 锚点）。
+
+        🔴 为什么需要（2026-10-11，目标仓位原语）：`_ensure_bars` 只加载 状态∪锚点 的码，
+        而"目标权重再平衡"必须能给**尚未持有**的候选码定价（买多少股）——
+        旧契约下 `code_bars(未持有码)` 返回空 ⇒ 目标金额算不出来、只能退到单遍 qty + 代理估计。
+        冷码按 ts_code 过滤读一次（谓词下推，单码毫秒级）并缓存；已有码走缓存零拷贝。
+        """
+        c = self._ensure_bars()
+        if code in c["runs"]:
+            s, e = c["runs"][code]
+            f = c["df"].iloc[s:e]
+            # ⚠️ 缓存子集只含 `REQUIRES.fields`（**不含价格列**）⇒ 命中缓存也可能定价不了；
+            #    缺价格列时继续走冷读（实测踩到：夹具未声明 REQUIRES ⇒ 命中缓存返回 2 列，
+            #    price_now 恒 None、target_value 直接 bad_args）。
+            if "close_raw" in f.columns or "close" in f.columns:
+                return f
+        cold = self._cache.setdefault("cold", {})
+        if code in cold:
+            return cold[code]
+        if self._bars_path is None:
+            cold[code] = c["df"].iloc[0:0]
+            return cold[code]
+        import duckdb
+        con = duckdb.connect(":memory:")
+        try:
+            bp = self._bars_path.replace(chr(39), chr(39) * 2)
+            cols = {r[0] for r in con.execute(
+                f"DESCRIBE SELECT * FROM read_parquet('{bp}')").fetchall()}
+            # 价格列恒取（目标金额定价要用）；REQUIRES.fields 里**快照真有的**列一并取
+            want = [f for f in self._fields if f in cols]
+            for pc in ("close_raw", "close"):
+                if pc in cols and pc not in want:
+                    want.append(pc)
+            sel = ", ".join(["ts_code", "CAST(time AS VARCHAR) AS t"] + want)
+            df = con.execute(
+                f"SELECT {sel} FROM read_parquet('{bp}') WHERE ts_code = ?",
+                [code]).df()
+        except duckdb.Error as e:
+            raise BadArgs(f"ctx._code_frame 读取快照失败（码 {code}）：{e}") from e
+        finally:
+            con.close()
+        if len(df):
+            df = df.sort_values("t", kind="stable").reset_index(drop=True)
+        cold[code] = df
+        return df
+
+    def price_now(self, code: str, at: str | None = None) -> float | None:
+        """该码在 `at`（缺省 ctx.today）之前的最近收盘**原始价**（= 引擎撮合口径）。
+
+        取不到 → None（调用方须显式处理，不静默按 0 算）。
+        """
+        df = self._code_frame(code)
+        if df is None or df.empty:
+            return None
+        col = "close_raw" if "close_raw" in df.columns else ("close" if "close" in df.columns else None)
+        if col is None:
+            return None
+        t = str(at or self.today)
+        sub = df[df["t"] <= t]
+        if sub.empty:
+            sub = df
+        v = sub[col].iloc[-1]
+        return None if pd.isna(v) else float(v)
+
+    def equity_now(self, at: str | None = None) -> float:
+        """当前账户权益（试跑权益表里 ≤ `at` 的最后一行；无则 0.0）。
+
+        口径 = 引擎试跑权益（含持仓市值与现金），是"目标权重"的分母。
+        """
+        e = self.equity()
+        if e is None or e.empty:
+            return 0.0
+        col = "equity" if "equity" in e.columns else None
+        if col is None:
+            return 0.0
+        t = str(at or self.today)[:10]
+        dcol = "_d" if "_d" in e.columns else ("date" if "date" in e.columns else None)
+        sub = e[e[dcol].astype(str).str[:10] <= t] if dcol else e
+        if sub.empty:
+            sub = e
+        v = sub[col].iloc[-1]
+        if pd.isna(v):
+            return 0.0
+        v = float(v)
+        if self._capital and self._capital > 0:
+            first = float(e[col].iloc[0]) if not pd.isna(e[col].iloc[0]) else 0.0
+            if first > 0:
+                v = v * (self._capital / first)      # 试跑权益 → 真实本金尺度（见 __init__ 注释）
+        return v
+
     def field(self, code: str, name: str, at: str | None = None) -> Any:
         """单标的字段值（默认 ctx.today 时刻；无该行/NaN → None；列未声明 → bad_args）。
 
@@ -384,6 +481,72 @@ class ManageCtx:
             "qty": int(qty) if qty is not None else None,
             "frac": float(frac) if frac is not None else None, "note": reason,
         })
+
+    def buy(self, code: str, qty: int, reason: str = "", at: str | None = None) -> None:
+        """买入决策（**显式股数**）。与 `sell` 一样只**登记**，由 merge → 终跑执行。
+
+        🔴 2026-10-11 新增（契约 v5）：此前 manage **只有卖**，而单遍路径没有账户态 ⇒
+        "目标权重再平衡"在框架里**表达不了**（只能退到 qty + NAV 代理估计，见
+        strategy-dev 契约速查 §8.2b）。两遍路径有账户态（`pos()/equity()`）⇒ 这里补齐。
+        """
+        if not isinstance(qty, (int, float)) or int(qty) <= 0:
+            raise BadArgs(f"ctx.buy qty 须为正整数：{qty!r}")
+        self._decisions.append({
+            "ts_code": code, "time": at or self.today, "action": "buy",
+            "qty": int(qty), "frac": None, "note": reason,
+        })
+
+    def target_qty(self, code: str, qty: int, reason: str = "", at: str | None = None) -> None:
+        """把该标的持仓调到**恰好 qty 股**（差额下单：多则卖、少则买、qty<=0 = 清仓）。
+
+        目标权重再平衡的最小原语 —— 策略不必自己读持仓/判方向。
+        """
+        cur = 0
+        p = self.pos(code)
+        if p is not None:
+            cur = int(p["qty"])
+        d = int(qty) - cur
+        if d > 0:
+            self.buy(code, d, reason or f"target_qty {int(qty)}", at)
+        elif d < 0:
+            self.sell(code, -d, reason or f"target_qty {int(qty)}", at)
+
+    def target_value(self, code: str, amount: float, price: float | None = None,
+                     lot: int = 100, reason: str = "", at: str | None = None) -> None:
+        """按**目标金额**调仓：股数 = floor(amount / price / lot) × lot，再走 `target_qty`。
+
+        price 缺省 = `price_now(code)`（**原始价**，引擎撮合口径；与 `pos().close` 同尺度）。
+        取不到价且未显式给 ⇒ **bad_args**（不静默按 0 算）。`amount<=0` ⇒ 清仓。
+        """
+        if amount is not None and float(amount) < 0:
+            raise BadArgs(f"ctx.target_value amount 须 ≥0：{amount!r}")
+        if float(amount) <= 0:
+            self.target_qty(code, 0, reason or "target_value 0", at)
+            return
+        p = float(price) if price else self.price_now(code, at)
+        if not p or p <= 0:
+            raise BadArgs(
+                f"ctx.target_value 取不到 {code} 的价格（不在 bars 快照内？）—— 请显式传 price=")
+        # 就近取整（**不是 floor**）：目标金额不足一手时 floor 会给出 0 股 ⇒ `target_qty` 把它当
+        # "清仓"执行 —— 实测夹具的 600519（价格 1302 元/手 130,293 元）因目标金额略降被整只卖掉
+        # （期末只剩 2 只）。就近取整下"不足一手"取 1 手、真 0 元才清仓。
+        _lot = max(int(lot), 1)
+        q = int(math.floor(float(amount) / p / _lot + 0.5)) * _lot
+        self.target_qty(code, q, reason or f"target_value {float(amount):.0f}@{p:.4f}", at)
+
+    def target_weight(self, code: str, weight: float, lot: int = 100,
+                      reason: str = "", at: str | None = None) -> None:
+        """按**权益比例**调仓：目标金额 = `equity_now()` × weight（weight=0 ⇒ 清仓）。
+
+        这是"等权 K 只 / 风险平价 / 波动率目标"的通用表达 —— 组合侧只需给出权重。
+        """
+        w = float(weight)
+        if not (0.0 <= w <= 1.0):
+            raise BadArgs(f"ctx.target_weight weight 须在 [0,1]：{weight!r}")
+        eq = self.equity_now(at)
+        if eq <= 0:
+            raise BadArgs("ctx.target_weight 取不到权益（试跑权益表为空）")
+        self.target_value(code, eq * w, lot=lot, reason=reason or f"target_weight {w:.4f}", at=at)
 
     def sell_all(self, reason: str = "", at: str | None = None) -> None:
         for c in self.held:
@@ -429,7 +592,8 @@ def run_manage(strategy: LoadedStrategy, state_dir: str | os.PathLike,
                anchors_dir: str | os.PathLike | None = None,
                bars_intraday_path: str | os.PathLike | None = None,
                intraday_cache: dict[str, Any] | None = None,
-               ind_path: str | os.PathLike | None = None) -> ManageResult:
+               ind_path: str | os.PathLike | None = None,
+               capital: float | None = None) -> ManageResult:
     """逐事件驱动 manage(ctx)：**持仓时刻 ∪ 全部交易日（日结）**各调用一次；st 跨调用持久。
 
     日结事件的理由（契约 §3 修订）：组合风控在**空仓期**仍需推进 —— 清仓后暂停开仓
@@ -459,7 +623,7 @@ def run_manage(strategy: LoadedStrategy, state_dir: str | os.PathLike,
                         anchors_state=anchors_state,
                         intraday_path=bars_intraday_path,
                         intraday_cache=intraday_cache,
-                        ind_path=ind_path)
+                        ind_path=ind_path, capital=capital)
         try:
             strategy.manage(ctx)
         except BadArgs:

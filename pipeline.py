@@ -827,7 +827,11 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
             mgr = run_manage_crypto(strat, _anchor, bars_path=bars,
                                     equity_state_dir=state_in)
         else:
+            # 真实本金（2026-10-11）：manage 的 target_weight 需要**真实权益分母**；
+            # 缺省 = 引擎缺省 capital 1e6（与 `_eff_params` 的口径一致）。
+            _capital = float(pl["capital"]) if pl.get("capital") is not None else 1_000_000.0
             mgr = run_manage(strat, state_in, bars_path=bars, anchors_dir=str(state_dir),
+                             capital=_capital,
                              bars_intraday_path=bars_intraday,
                              intraday_cache=mgr_intraday_cache,
                              ind_path=pl.get("ind"))
