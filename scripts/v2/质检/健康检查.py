@@ -183,6 +183,13 @@ def main():
         _keys = set()
         for _m in __import__("re").finditer(r'\("(\w+)",\s*"(ducklake\w*)"\)', _rs):
             _keys.add((_m.group(1), _m.group(2)))
+        # 🔴 XD-01（2026-10-11 全项目深度review，high）：**main.rs::LAKES（Rust 引擎的
+        # 挂载注册表）也要逐键核对** —— 修复前本判据只对 backup.rs::LAKE_DIRS，
+        # main.rs 缺键（md_tools 挂载即失败）无机验判据，冻结清单 §1.B 形同虚设。
+        _mainrs = (Path(r"E:\A-data\scripts\md_tools\src\main.rs")).read_text(encoding="utf-8")
+        _l0 = _mainrs.find("const LAKES")
+        _lake_region = _mainrs[_l0:_mainrs.find("];", _l0)] if _l0 >= 0 else ""
+        _mkeys = set(__import__("re").findall(r'key:\s*"(\w+)"', _lake_region))
         _drift = []
         for _k, _v in _LAKES.items():
             _dir = _v.catalog.parent.name
@@ -194,7 +201,10 @@ def main():
                 _drift.append(f"lakedb.{_k} 目录 {_dir} ≠ 约定 {_want}")
             if _k not in {x[0] for x in _keys}:
                 _drift.append(f"backup.rs::LAKE_DIRS 缺 {_k}")
-        report["checks"]["挂载层注册表"] = f"lakedb {len(_LAKES)} 条 / backup.rs {len(_keys)} 条"
+            if _k not in _mkeys:
+                _drift.append(f"main.rs::LAKES 缺 {_k}")
+        report["checks"]["挂载层注册表"] = (
+            f"lakedb {len(_LAKES)} 条 / backup.rs {len(_keys)} 条 / main.rs {len(_mkeys)} 条")
         if _drift:
             report["fails"].append("挂载层注册表漂移：" + "；".join(_drift))
         # 硬编码存量统计（仅提示）
