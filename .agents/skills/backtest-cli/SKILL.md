@@ -91,8 +91,8 @@ whenToUse: '当用户说「跑回测/回测一下/复现上次 run/重放对拍/
 | 三口径实测对照 / 验收断言 / returns_oracle 用法 | references\数据源.md §6 |
 | 引擎参数与五件套展开 / 重放对拍 | references\回测与产物.md §1~3 |
 | 分钟撮合(--bars-intraday)与实测结论 | references\回测与产物.md §4 |
-| 产物 9 件套 / 基准口径 / run 检索 | references\回测与产物.md §5 |
-| 事件研究 / 成交配对(study) | references\回测与产物.md §6 |
+| 产物 9 件套 / 基准口径（含**第二基准**日度再平衡）/ run 检索 | references\回测与产物.md §5 |
+| 事件研究 / 成交配对(study) / **结果异常四步归因**（`strategy diagnose`） | references\回测与产物.md §6~§7 |
 | **契约速查**(pl 键全表/引擎参数/run.json 指纹字段/decisions 契约/size_fraction·prio/常见 bad_args) | references\契约速查.md |
 | 策略文件怎么建/改/迭代(loop/防前视/契约) | 技能 **strategy-dev** |
 | 股票池(选池/区间语义/pit) | 技能 **pool-cli** |
