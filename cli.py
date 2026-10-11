@@ -354,7 +354,7 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
     strs = {
         "--strategy": "", "--pool": "", "--start": "", "--end": "",
         "--params": "", "--params-file": "", "--bars": "", "--ind": "",
-        "--out-dir": "", "--report-root": "", "--universe-mode": "",
+        "--out-dir": "", "--report-root": "", "--universe-mode": "", "--manage-state-mode": "",
         "--fill-mode": "", "--sell-fill": "", "--mode": "",
     }
     nums: dict[str, float] = {}          # 只在显式给出时进 pl（缺省由本函数补五件套）
@@ -402,6 +402,9 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
     mode = strs["--mode"] or "full"
     if mode not in ("full", "rolling", "signal"):
         raise BadArgs(f"--mode 须为 full|rolling|signal，得到 {mode!r}")
+    _msm = strs["--manage-state-mode"]
+    if _msm and _msm not in ("trial", "prev"):
+        raise BadArgs(f"--manage-state-mode 须为 trial|prev，得到 {_msm!r}")
     um = strs["--universe-mode"]
     if um and um not in ("union", "daily"):
         raise BadArgs(f"--universe-mode 须为 union|daily，得到 {um!r}")
@@ -444,6 +447,8 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
         pl["universe"] = [s.strip() for s in strs["--pool"].split(",") if s.strip()]
     if um:
         pl["universe_mode"] = um
+    if _msm:
+        pl["manage_state_mode"] = _msm      # manage 参考态模式（目标仓位原语需要 prev）
     if strs["--ind"]:
         # 🔴 2026-10-08 review L7-03：此前只判非空不判存在 ⇒ 路径写错逃逸成
         # `rc=3 error: FileNotFoundError`（内部错误），而这是**用户输入错**（rc=2）。

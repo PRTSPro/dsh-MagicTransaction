@@ -327,6 +327,32 @@ def main() -> int:
             w = _w(_rd, _tr, os.path.join(root4, 'w_mt', 'inputs', 'bars.day.parquet'))
             ok('diagnose 权重段可用（HHI < 1 ⇒ 非单资产）',
                bool(w) and (w.get('last') or {}).get('hhi', 1.0) < 0.8, w.get('last'))
+            # manage 参考态模式（2026-10-11）：目标仓位原语的差额必须对着**当前轮状态**算；
+            # 缺省"冻结首轮幻想态"会让差额按幻想持仓算 ⇒ 真实账户买不进（实测现金 78 万/100 万）。
+            rc_t, out_t = run_cli(['backtest', '--strategy', MT, '--start', '20260901',
+                                   '--end', '20260930', '--capital', '1000000',
+                                   '--out-dir', os.path.join(root4, 'w_mt_trial'),
+                                   '--report-root', os.path.join(root4, 'rep_mt_t'),
+                                   '--json'])
+            rc_p, out_p = run_cli(['backtest', '--strategy', MT, '--start', '20260901',
+                                   '--end', '20260930', '--capital', '1000000',
+                                   '--manage-state-mode', 'prev',
+                                   '--out-dir', os.path.join(root4, 'w_mt_prev'),
+                                   '--report-root', os.path.join(root4, 'rep_mt_p'),
+                                   '--json'])
+            st_t = ((_env(out_t).get('data') or {}).get('stats') or {}) if rc_t == 0 else {}
+            st_p = ((_env(out_p).get('data') or {}).get('stats') or {}) if rc_p == 0 else {}
+            _cash_t = (st_t.get('cash_final') or 0) / max(st_t.get('equity_final') or 1, 1)
+            _cash_p = (st_p.get('cash_final') or 0) / max(st_p.get('equity_final') or 1, 1)
+            # ⚠️ 本夹具"只调仓一次"⇒ 两种模式部署率相同（都 0.01），**对比判据在这里测不出来**：
+            #    幻想态问题只在"反复对着变化的目标调仓"时暴露（实测 ETF 目标权重变体：trial 模式
+            #    现金比 0.76 vs prev 0.003）⇒ 语义效果由策略级 A/B 留痕（报告\回测\etf_asset_trend*
+            #    与 工作区\优化升级_20261011\），本套件只钉**接线**（两种模式都能跑、非法值拒绝）。
+            ok('两种 manage_state_mode 都能跑（接线正确）',
+               rc_t == 0 and rc_p == 0 and isinstance(st_p.get('trades'), int),
+               f"trial rc={rc_t} prev rc={rc_p} trades={st_p.get('trades')}")
+            ok('--manage-state-mode 非法值 → rc=2',
+               run_cli(['backtest', '--strategy', MT, '--manage-state-mode', 'x', '--json'])[0] == 2)
             ok('持仓比接近目标（3×30% ⇒ ≥0.5 的资金在仓）',
                bool(w) and (w.get('invested_avg') or 0) >= 0.5, w)
         else:

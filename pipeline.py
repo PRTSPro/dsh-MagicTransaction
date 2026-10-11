@@ -801,8 +801,17 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     # 决策集按构造确定 → 迭代必然收敛（否则"风控→状态→风控"相互反馈会持续震荡）。
     ref_state: str | None = None
     mgr_intraday_cache: dict = {}            # 分钟 df 跨轮共享（与轮次/持仓无关，2026-09-27 性能优化）
+    # 🔴 A 股参考态模式（2026-10-11，manage 契约 v5 配套）：
+    #   目标仓位原语（`target_qty/target_value/target_weight`）的差额必须对着**当前轮状态**算，
+    #   而缺省"冻结首轮幻想态"会让差额按**幻想持仓**算（实测：目标权重变体只用了 24% 资金 ——
+    #   首轮试跑按信号 entries 用现金比例建仓 ⇒ 幻想持仓是 1e9 规模 ⇒ 差额全是"卖" ⇒
+    #   真实账户一股也买不进）。与加密 `crypto_anchor` 同构，命名保持一致：
+    #     · `"trial"`（**缺省，既有行为逐位不变**）：恒用首轮产物（风控惰性、决策集按构造确定）；
+    #     · `"prev"`：此后用**上一轮产物**（参考态随轮次推进、迭代趋向不动点）。
+    _st_mode = str(pl.get("manage_state_mode") or "trial")
     for i in range(converge):
-        state_in = ref_state if ref_state is not None else cur_state
+        state_in = (cur_state if (market != "crypto" and _st_mode == "prev")
+                    else (ref_state if ref_state is not None else cur_state))
         if market == "crypto":
             # 加密：单开的状态读取与 ctx（锚点规划/分钟推演是 A 股专用，不适用）
             #
@@ -862,8 +871,9 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         rounds.append({"round": i + 1, "manage_rejects": mr, "pruned": len(keys),
                        "stable": bool(stable)})
         prev_sig = sig
-        if ref_state is None and more_first:
+        if ref_state is None and more_first and _st_mode != "prev":
             ref_state = nxt_state          # 第一轮产物 = 参考状态（无风控覆盖的真实路径）
+            # ⚠️ `prev` 模式下**不冻结**参考态：state_in 随轮次推进（见循环开头）
         more = (i + 1 < converge) and not stable
         if stable and mr == 0:
             converged = True
