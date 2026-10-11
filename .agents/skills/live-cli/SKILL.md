@@ -84,6 +84,17 @@ eval: --strategy F [--window 20] [--backfill --days 60] [--json]
 ## 5. 分工边界
 
 - **日更/行情/指标本身** → `data-cli`(本应用只读 lake,不写库、不跑日更);
+
+### 数据源分流（2026-10-11 起，ETF 策略可用）
+
+物化/水位守门**按策略的 `CONFIG["bars"]` 分流**：`bars="etf"` → ETF 事实层
+`parquet_v2\etf\etf_day`，水位判 **ETF 层最新交易日**（`feeds.etf_latest_day`）；其余按 A 股
+biz+ind。⚠️ 三条实测坑：
+1. **策略 CONFIG 必须写 `"bars"`** —— 回测 CLI 传 `--bars etf` 时看不出来，但 live 按 CONFIG 取源
+   ⇒ 缺键会退回 lake 源，拿 A 股宽表当 ETF 行情（实测 0 码 0 行而 live 仍 `ok=true`）；
+2. 空物化**已 fail-closed**（0 码/0 行直接报错）——"出 0 个信号"与"今天没事做"在报告里长得一样；
+3. 水位判据要按源选：用 biz/ind 判 ETF 会**假绿**（biz 到了、ETF 层没到）。
+   命令：`python -m live run --strategy etf_asset_trend`（工作目录 `E:\A-data\apps`）。
 - **策略文件(信号条件/manage 怎么写)** → `strategy-dev`;回测与复现 → `backtest-cli`;池 → `pool-cli`;
 - **免费源协议(腾讯/东财 m1)** → `free-source-data`(本应用只调用 `scripts\v2\落地\分钟备用通道.py`,不重写协议);
 - **事实数据路由** → `investment-desk`（知识库检索/`kb advise` 证据面）；live-cli 只管**账本与操作单**；
