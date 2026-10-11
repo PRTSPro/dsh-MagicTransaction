@@ -49,6 +49,10 @@ CONFIG = {
     "freq": "day",
     "universe": ["pool:etf_asset"],
     "universe_mode": "daily",
+    # 🔴 bars 必须写进 CONFIG（2026-10-11 P4.1）：回测 CLI 显式传 --bars etf 时看不出来，
+    #    但**任何按 CONFIG 取源的消费方**（实盘 apps/live 的物化/水位守门）会因此退回 lake 源
+    #    ⇒ 拿 A 股宽表当 ETF 行情（实测：0 码 0 行，而 live 仍报 ok ⇒ 静默空结果）。
+    "bars": "etf",
     # 目标金额口径的**权益反馈轮**（2026-10-11）：声明后管线先跑一轮取实际权益、再跑一轮按
     # 实际权益定股数。**本策略实测无增益 ⇒ 默认关**（见 NOTES「口径升级」）：
     #   ref@0.90 +159.63%/5 拒 vs proxy@0.90 +158.13%/7 拒（打平）；hc≥0.93 时 ref **拒单更多**
