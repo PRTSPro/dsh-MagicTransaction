@@ -58,8 +58,17 @@ BOARD_LIMIT = {"主板": 0.10, "创业板": 0.20, "科创板": 0.20, "北交所"
 ST_SWITCH = "2026-07-06"                                     # 2026 年修订《交易规则》施行日
 
 
+# ── 统一日志（2026-10-12 接入）：人读输出照旧走下面那个 print，同一条同时落盘 logs\
+# 契约正本 .agents\docs\日志系统.md（一次进程运行 = 一个 logs\<日期>\<run_id>.jsonl）
+import os as _os_log, sys as _sys_log
+_sys_log.path.insert(0, _os_log.path.dirname(_os_log.path.dirname(_os_log.path.abspath(__file__))))
+from 日志 import setup as _日志setup
+_LOG = _日志setup("A股制度与流动性实测")
+
+
 def log(m: str) -> None:
     print(f"[{time.strftime('%H:%M:%S')}] {m}", flush=True)
+    _LOG.info(m, quiet=True)   # 只落盘：人读那行仍由上面的 print 出
 
 
 def files_for_window(start: str, end: str) -> list[str]:
@@ -309,7 +318,7 @@ def main() -> int:
 
 if __name__ == "__main__":
     try:
-        sys.exit(main())
+        sys.exit(_LOG.run(main))
     except SystemExit:                                           # 正常退出码不是错误
         raise
     except BaseException as e:                                   # noqa: BLE001

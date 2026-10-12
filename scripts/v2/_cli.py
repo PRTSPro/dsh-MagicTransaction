@@ -35,10 +35,21 @@ for _stream in (sys.stdout, sys.stderr):
 def guard(argv, known=(), usage="", value_flags=(), command="", allow_positional=True):
     """校验命令行参数。命中即 SystemExit(0/2)，否则原样返回 argv。"""
     argv = list(argv)
+    # 2026-10-12：本函数的两条早退路径（--help / bad_args）是**正常运行**，不是崩溃 ——
+    # 但 `raise SystemExit(...)` 绕过日志的 sys.exit 补丁 ⇒ 会被 atexit 记成"未收尾"，
+    # 而每次 --help 都留下一条假告警（实测 22 条）。这里显式收尾把 rc 落账（rc=0 或 2）。
+    def _done(rc: int) -> None:
+        try:
+            m = sys.modules.get("日志")            # 软依赖：没接日志的脚本零影响
+            if m is not None:
+                m.get().done(rc)
+        except Exception:                                          # noqa: BLE001 -- fail-open
+            pass
     for a in argv:
         if a in ("-h", "--help"):
             text = (usage or "").strip()
             print(text if text else f"用法：{command or '本脚本'} [--help]")
+            _done(0)
             raise SystemExit(0)
 
     known = set(known)
@@ -52,10 +63,12 @@ def guard(argv, known=(), usage="", value_flags=(), command="", allow_positional
         if a.startswith("-"):
             if a not in known:
                 print(f"bad_args: {command} 未知参数 {a}（--help 看用法）", file=sys.stderr)
+                _done(2)
                 raise SystemExit(2)
             if a in value_flags:
                 if i + 1 >= len(argv) or argv[i + 1].startswith("--"):
                     print(f"bad_args: {command} {a} 缺少值（--help 看用法）", file=sys.stderr)
+                    _done(2)
                     raise SystemExit(2)
                 i += 2
                 continue
@@ -63,6 +76,7 @@ def guard(argv, known=(), usage="", value_flags=(), command="", allow_positional
             continue
         if not allow_positional:
             print(f"bad_args: {command} 多余的位置参数 {a!r}（--help 看用法）", file=sys.stderr)
+            _done(2)
             raise SystemExit(2)
         i += 1
     return argv

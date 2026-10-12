@@ -42,8 +42,17 @@ META_DIR = ROOT / "元数据"
 SERVERS = [("119.97.185.59", 7709), ("124.70.133.119", 7709), ("123.60.73.44", 7709)]
 
 
+# ── 统一日志（2026-10-12 接入）：人读输出照旧走下面那个 print，同一条同时落盘 logs\
+# 契约正本 .agents\docs\日志系统.md（一次进程运行 = 一个 logs\<日期>\<run_id>.jsonl）
+import os as _os_log, sys as _sys_log
+_sys_log.path.insert(0, _os_log.path.dirname(_os_log.path.dirname(_os_log.path.abspath(__file__))))
+from 日志 import setup as _日志setup
+_LOG = _日志setup("复权因子xdxr")
+
+
 def log(msg):
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+    _LOG.info(msg, quiet=True)   # 只落盘：人读那行仍由上面的 print 出
 
 
 def xdxr_api():
@@ -474,4 +483,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    _LOG.run(main)

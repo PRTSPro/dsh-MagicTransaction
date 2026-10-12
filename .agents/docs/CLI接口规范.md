@@ -11,6 +11,11 @@
 正本实现:`apps\sim_train_rs\src\emit.rs`(Rust 完整版,含 LAST 记账)、
 `scripts\md_tools\src\emit.rs`(精简版)、`apps\strategy\cli.py`(Python 版)。
 
+> 🆕 **运行账本（2026-10-12 起）**：所有 CLI 与脚本每次运行都落
+> `logs\<YYYY-MM-DD>\<run_id>.jsonl`（契约 `.agents\docs\日志系统.md`，驱动技能 `log-cli`）。
+> 它是**旁路**：人读输出与本 envelope **一字未变**，`run.start / run.finish(rc) / run.abort` 恒只落盘、
+> 不上 console。查：`python scripts\v2\日志.py list|tail|stats|grep|prune`（同样遵守本节 schema 与 §2 退出码）。
+
 ```json
 // 成功(退出码 0)
 {"schema": 1, "ok": true,  "command": "build-biz", "data": {...}}

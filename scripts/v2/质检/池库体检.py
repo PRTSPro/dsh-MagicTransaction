@@ -366,6 +366,15 @@ def self_test() -> int:
     return 0
 
 
+# ── 统一日志（2026-10-12 接入）：人读 print 照旧（_LOG.tee 先写原流），逐行同时落盘 logs\
+# 契约正本 .agents\docs\日志系统.md（一次进程运行 = 一个 logs\<日期>\<run_id>.jsonl）
+import os as _os_log, sys as _sys_log
+_sys_log.path.insert(0, _os_log.path.dirname(_os_log.path.dirname(_os_log.path.abspath(__file__))))
+from 日志 import setup as _日志setup
+_LOG = _日志setup("池库体检")
+_LOG.tee()          # 人读输出字节不变；逐行落盘（上限 20000 行）
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="池库体检（台账 + pit 真伪 + 区间守恒 + 新鲜度）")
     ap.add_argument("--json", action="store_true")

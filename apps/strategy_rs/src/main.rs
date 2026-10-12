@@ -126,7 +126,39 @@ strategy —— A-data 策略层（阶段 3：撮合引擎）
   strategy backtest --bars snap/bars_30min.parquet --decisions snap/dec.parquet --json
 ";
 
+/// 进程入口：**先接统一日志**（契约 .agents\docs\日志系统.md §4.2）——init（幂等、永不 panic、
+/// 失败降级 console）→ 一条 info（含子命令名）→ 返回前 finish(rc)（写 run.finish，flush）。
+/// 原 main 主体**一行未改**，只是挪进 dispatch()，好让所有分支的 rc 都能落账。
+///
+/// ⚠️ 人读/机器输出与退出码逐字节不变：dispatch 仍把原 ExitCode 原样返回给 main。
 fn main() -> ExitCode {
+    // ⚠️ 不打 console 行（2026-10-12 实测修正）：多一行会破坏「接入后人读输出逐字节不变」
+    // （sim_train 的 human_contract.rs 把 stdout+stderr 与 golden 逐字节比，就是这么红的）。
+    adata_log::init("strategy");
+    let ec = dispatch();
+    adata_log::finish(code_of(&ec));
+    ec
+}
+
+/// ExitCode → 数值码（rc 落账用）。
+///
+/// 为什么不直接取值：stable（本机 1.98.1 实测）上 ExitCode **没有公开取值接口**
+/// （exit_code() 不存在，编译期实测 E0599），而 pool 子命令的分派落在 pool.rs —— 本次
+/// 只允许改 main.rs。值域由 CLI接口规范 §2 钉死（0 成功 / 1 业务失败 / 2 bad_args / 3 内部错误），
+/// 故按值域比对即可。**退出码本身一个比特都没改**（main 原样返回 dispatch 的 ExitCode）。
+fn code_of(ec: &ExitCode) -> i32 {
+    if *ec == ExitCode::SUCCESS {
+        0
+    } else if *ec == ExitCode::from(1) {
+        1
+    } else if *ec == ExitCode::from(2) {
+        2
+    } else {
+        3
+    }
+}
+
+fn dispatch() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
         eprintln!("{USAGE}");

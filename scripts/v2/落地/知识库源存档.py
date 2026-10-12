@@ -87,8 +87,17 @@ CT_MAP = (("application/pdf", ".pdf"), ("application/json", ".json"),
           ("text/csv", ".csv"), ("application/xml", ".xml"))
 
 
+# ── 统一日志（2026-10-12 接入）：人读输出照旧走下面那个 print，同一条同时落盘 logs\
+# 契约正本 .agents\docs\日志系统.md（一次进程运行 = 一个 logs\<日期>\<run_id>.jsonl）
+import os as _os_log, sys as _sys_log
+_sys_log.path.insert(0, _os_log.path.dirname(_os_log.path.dirname(_os_log.path.abspath(__file__))))
+from 日志 import setup as _日志setup
+_LOG = _日志setup("知识库源存档")
+
+
 def log(msg: str) -> None:
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+    _LOG.info(msg, quiet=True)   # 只落盘：人读那行仍由上面的 print 出
 
 
 def _w(s) -> int:
@@ -543,7 +552,7 @@ if __name__ == "__main__":
     import os as _os_cli
     _sys.path.insert(0, _os_cli.path.dirname(_os_cli.path.dirname(_os_cli.path.abspath(__file__))))
     try:
-        _sys.exit(main())
+        _sys.exit(_LOG.run(main))
     except SystemExit:
         raise
     except BaseException as _e:                                  # noqa: BLE001

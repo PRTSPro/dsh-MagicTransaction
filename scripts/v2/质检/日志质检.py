@@ -1,0 +1,517 @@
+# -*- coding: utf-8 -*-
+r"""日志域质检（门禁「日志域质检」，2026-10-12 新增 · 第 30 域）
+================================================================
+**为什么单开一域**：日志系统最典型的失效是「静默退化成没有」——
+脚本还在跑、终端还在滚，但 logs\ 里什么都没留下（接入被回退 / 目录不可写 / 字段被改残 /
+令牌明文进盘 / 无人剪枝撑爆盘）。这些**没有任何数据域会红**：T1~T10 查的是库里的数、
+健康检查查的是新鲜度。本域把「日志系统本身还活着、且没在漏水」变成机械判据。
+
+判据（每条都有**必然失败的负例**，--self-test 自证能红，见 .agents\docs\日志系统.md §6.1）：
+  L1 布局与字段：目录/文件名/必填字段/类型/run_id 与文件名一致/ts 格式/level 值域/无越界字段
+  L2 完整性：每行可解析、seq 恰为 1..N 的排列、只有最新文件末行可为截断（在跑的 run）、其余坏行=0
+  L3 覆盖：登记表（日更十步写方 + 门禁入口）里的脚本必须**源码级已接入**（缺 = FAIL）
+             动态部分（近 N 天真跑过）只报 WARN —— 今天没跑不等于坏
+  L4 脱敏：近期日志里不得出现已注册令牌字面量 / token 类键名的明文值 / Bearer 明文
+  L5 保留：最老日期不得超期、总量不得超上限、prune 计划可算、目录里不得有非日志垃圾
+  L6 跨语言同构：Rust adata_log::SCHEMA 与 Python 日志.SCHEMA 同值；两侧记录字段集合一致
+
+用法：
+    python 日志质检.py [--json] [--days 3] [--root DIR] [--keep-days 30]
+    python 日志质检.py --self-test        # 判据自证（正例必过 + 负例必红）
+退出码：0 PASS（含 WARN）/ 1 FAIL / 2 bad_args
+"""
+_KNOWN_FLAGS = ("--json", "--days", "--root", "--keep-days", "--self-test")
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(r"E:\A-data")
+V2 = ROOT / "scripts" / "v2"
+sys.path.insert(0, str(ROOT / "scripts" / "v2" / "质检"))
+from _common import emit_verdict, out                                  # noqa: E402
+
+sys.path.insert(0, str(V2))
+import 日志 as LOGMOD                                                  # noqa: E402
+
+PY = str(ROOT / ".venv" / "Scripts" / "python.exe")
+MD_TOOLS = ROOT / "scripts" / "md_tools" / "target" / "release" / "md_tools.exe"
+ADATA_LOG_RS = ROOT / "crates" / "adata_log" / "src"
+
+REQUIRED = list(LOGMOD.REQUIRED_FIELDS)
+OPTIONAL = ["chain_id", "dur_ms", "rc", "ok", "data", "err"]
+LEVELS_OK = {"DEBUG", "INFO", "WARN", "ERROR", "CRITICAL"}
+RUN_RE = re.compile(r"^(\d{8}-\d{6})-(\d+)-(.+?)\.jsonl(\.\d+)?$")
+TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}\+08:00$")
+DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+# 接入登记表（契约 §6.2 正本）：日更十步写方 + 质检/门禁入口。改名单 = 改判据。
+ADOPTED = [
+    "落地/交易日历刷新.py", "落地/日切片落地.py", "落地/分钟腾讯日更.py", "落地/复权因子xdxr.py",
+    "落地/复权因子落地.py", "落地/派生频率落地.py", "落地/加密日更.py", "落地/公告日更.py",
+    "落地/公告事件派生.py", "落地/公告PDF归档.py", "落地/研报日更.py", "落地/研报汇总.py",
+    "落地/ETF日更.py", "落地/ETF公司行为.py", "落地/财务数据落地.py", "落地/财务免费源日更.py",
+    "落地/财务指标工厂.py", "落地/财务时点事件落地.py", "落地/指数日线腾讯.py",
+    "落地/知识库入库.py", "落地/知识库源存档.py", "落地/分钟备用通道.py",
+    "元数据/元数据清洗.py", "元数据/同步元数据表.py",
+    "质检/门禁.py", "质检/run_all.py", "质检/健康检查.py", "质检/未定义名检查.py", "质检/_common.py",
+]
+
+
+def _bootstrap_ok(rel: str) -> bool:
+    p = V2 / rel
+    if not p.is_file():
+        return False
+    t = p.read_text(encoding="utf-8", errors="replace")
+    return ("from 日志 import setup" in t) or ("from _common import" in t) or ("import _common" in t)
+
+
+# ---------------------------------------------------------------- 扫描
+def scan(root: Path, days: int) -> dict:
+    st = {"root": str(root), "exists": root.is_dir(), "files": 0, "records": 0, "bytes": 0,
+          "l1": [], "l2": [], "days": {}, "oldest": "", "newest": "", "raw_hits": []}
+    if not root.is_dir():
+        return st
+    day_dirs = [p for p in root.iterdir() if p.is_dir() and DAY_RE.fullmatch(p.name)]
+    day_dirs.sort(key=lambda p: p.name, reverse=True)
+    picked = day_dirs[: max(1, days)]
+    if day_dirs:
+        st["oldest"], st["newest"] = day_dirs[-1].name, day_dirs[0].name
+    for d in picked:
+        sizes = 0
+        for f in sorted(d.iterdir()):
+            if not f.is_file():
+                continue
+            sizes += f.stat().st_size
+            st["bytes"] += f.stat().st_size
+            if f.name == "README.md":
+                continue
+            m = RUN_RE.match(f.name)
+            if not m:
+                st["l1"].append("L1 文件名不合契约：%s（应为 <YYYYMMDD-HHMMSS>-<pid>-<slug>.jsonl[.N]）" % f)
+                continue
+            st["files"] += 1
+            run_id = f.name.split(".jsonl")[0]
+            seqs, bad, trunc, n = [], 0, False, 0
+            with open(f, "r", encoding="utf-8", errors="replace") as fh:
+                pend = None
+                lines = []
+                for line in fh:
+                    lines.append(line)
+                for i, line in enumerate(lines):
+                    is_last = (i == len(lines) - 1)
+                    s = line.rstrip("\n")
+                    if not s.strip():
+                        continue
+                    try:
+                        r = json.loads(s)
+                    except Exception:                            # noqa: BLE001
+                        if is_last:
+                            trunc = True
+                        else:
+                            bad += 1
+                        continue
+                    n += 1
+                    st["records"] += 1
+                    for k in REQUIRED:
+                        if k not in r:
+                            st["l1"].append("L1 缺必填字段 %s：%s:seq=%s" % (k, f.name, r.get("seq")))
+                    for k in r:
+                        if k not in REQUIRED and k not in OPTIONAL:
+                            st["l1"].append("L1 越界字段 %s：%s" % (k, f.name))
+                    if r.get("schema") != LOGMOD.SCHEMA:
+                        st["l1"].append("L1 schema != %s：%s" % (LOGMOD.SCHEMA, f.name))
+                    if r.get("level") not in LEVELS_OK:
+                        st["l1"].append("L1 level 非法 %r：%s" % (r.get("level"), f.name))
+                    if not TS_RE.match(str(r.get("ts", ""))):
+                        st["l1"].append("L1 ts 不合契约 %r：%s" % (r.get("ts"), f.name))
+                    if str(r.get("run_id")) != run_id:
+                        st["l1"].append("L1 run_id(%s) 与文件名(%s) 不一致" % (r.get("run_id"), run_id))
+                    if not isinstance(r.get("seq"), int):
+                        st["l1"].append("L1 seq 非整数：%s" % f.name)
+                    if not isinstance(r.get("pid"), int):
+                        st["l1"].append("L1 pid 非整数：%s" % f.name)
+                    seqs.append(r.get("seq"))
+                    lvl = str(r.get("level"))
+                    st.setdefault("by_level", {})
+                    st["by_level"][lvl] = st["by_level"].get(lvl, 0) + 1
+                    if r.get("event") == "run.finish":
+                        st.setdefault("finished", 0)
+                        st["finished"] = st.get("finished", 0) + 1
+                        st.setdefault("rcs", {})
+                        st["rcs"][str(r.get("rc"))] = st["rcs"].get(str(r.get("rc")), 0) + 1
+            if bad:
+                st["l2"].append("L2 中间坏行 %d 条：%s" % (bad, f.name))
+            if seqs and sorted(x for x in seqs if isinstance(x, int)) != list(range(1, len(seqs) + 1)):
+                st["l2"].append("L2 seq 不是 1..N 的排列（重复/跳号）：%s（n=%d, uniq=%d）"
+                                % (f.name, len(seqs), len(set(seqs))))
+        st["days"][d.name] = sizes
+    st["l1"] = st["l1"][:20]
+    st["l2"] = st["l2"][:20]
+    return st
+
+
+# ---------------------------------------------------------------- 脱敏扫描（L4）
+def scan_secrets(root: Path, days: int) -> list:
+    hits = []
+    try:
+        LOGMOD._load_token_file()
+        literals = [v for v in list(LOGMOD._LITERALS) if len(v) >= 8]
+    except Exception:                                                # noqa: BLE001
+        literals = []
+    literals += [s for s in (os.environ.get("ADATA_LOG_SECRETS") or "").split(",") if len(s.strip()) >= 8]
+    key_re = re.compile(r'"(token|secret|password|passwd|pwd|authorization|cookie|api[_-]?key|'
+                        r'access[_-]?key|private[_-]?key)"\s*:\s*"([^"]{6,})"', re.I)
+    bearer_re = re.compile(r'(?i)\b(?:bearer|authorization)\b\s*[:=]?\s*[A-Za-z0-9._\-]{8,}')
+    if not root.is_dir():
+        return hits
+    day_dirs = sorted([p for p in root.iterdir() if p.is_dir() and DAY_RE.fullmatch(p.name)],
+                      key=lambda p: p.name, reverse=True)[: max(1, days)]
+    for d in day_dirs:
+        for f in sorted(d.iterdir()):
+            if not f.is_file() or f.name == "README.md":
+                continue
+            try:
+                txt = f.read_text(encoding="utf-8", errors="replace")
+            except Exception:                                        # noqa: BLE001
+                continue
+            for lit in literals:
+                if lit and lit in txt:
+                    hits.append("L4 已注册令牌明文出现在 %s" % f.name)
+            for m in key_re.finditer(txt):
+                if m.group(2).strip() not in ("***", "", "null"):
+                    hits.append("L4 键名 %s 的明文值出现在 %s" % (m.group(1), f.name))
+            for m in bearer_re.finditer(txt):
+                if "***" not in m.group(0):
+                    hits.append("L4 Bearer/Authorization 明文出现在 %s" % f.name)
+            if len(hits) > 20:
+                return hits[:20]
+    return hits[:20]
+
+
+# ---------------------------------------------------------------- L6 跨语言同构
+def rust_schema() -> "tuple[int | None, str]":
+    """从 Rust 源里取 pub const SCHEMA（源级比对，不依赖 exe 是否重建）。"""
+    if not ADATA_LOG_RS.is_dir():
+        return None, "crates/adata_log/src 不存在（Rust 侧未落地）"
+    for f in sorted(ADATA_LOG_RS.glob("*.rs")):
+        t = f.read_text(encoding="utf-8", errors="replace")
+        m = re.search(r"pub const SCHEMA:\s*i64\s*=\s*(\d+)", t)
+        if m:
+            return int(m.group(1)), f.name
+    return None, "未找到 pub const SCHEMA"
+
+
+def l6_compare(py_schema, rs_schema, py_keys, rs_keys) -> "tuple[str, list]":
+    """纯函数：同构判据本体（自检可直接喂负例）。"""
+    notes = []
+    if rs_schema is None:
+        return "WARN", ["L6 无法比对：Rust adata_log 未落地或未找到 SCHEMA"]
+    if int(py_schema) != int(rs_schema):
+        notes.append("L6 SCHEMA 不一致：Python=%s Rust=%s" % (py_schema, rs_schema))
+    allowed = set(REQUIRED) | set(OPTIONAL)
+    for who, keys in (("Python", py_keys), ("Rust", rs_keys)):
+        miss = [k for k in REQUIRED if k not in keys]
+        if miss:
+            notes.append("L6 %s 记录缺必填字段：%s" % (who, miss))
+        extra = [k for k in keys if k not in allowed]
+        if extra:
+            notes.append("L6 %s 记录含越界字段：%s" % (who, extra))
+    if rs_keys and py_keys and set(rs_keys) - set(py_keys):
+        notes.append("L6 Rust 有 Python 没有的字段：%s" % sorted(set(rs_keys) - set(py_keys)))
+    if notes:
+        return "FAIL", notes
+    return "PASS", ["L6 两侧 SCHEMA=%s 且字段集合同构（%d 必填 + %d 可选）"
+                    % (py_schema, len(REQUIRED), len(OPTIONAL))]
+
+
+def rust_runtime_keys(tmp: Path) -> "tuple[list, str]":
+    """实跑 md_tools.exe（无参，rc=2）写进临时日志目录，取一条记录的字段集合。"""
+    if not MD_TOOLS.is_file():
+        return [], "md_tools.exe 不存在"
+    d = tmp / "rust"
+    d.mkdir(parents=True, exist_ok=True)
+    env = {**os.environ, "ADATA_LOG_DIR": str(d), "ADATA_LOG_CONSOLE": "0"}
+    try:
+        subprocess.run([str(MD_TOOLS)], capture_output=True, env=env, timeout=60)
+    except Exception as e:                                           # noqa: BLE001
+        return [], "跑 md_tools.exe 失败：%s" % e
+    files = sorted(d.rglob("*.jsonl"))
+    if not files:
+        return [], "md_tools.exe 未写出日志（未接入 adata_log 或未重建）"
+    for line in files[-1].read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            return sorted(json.loads(line).keys()), files[-1].name
+        except Exception:                                            # noqa: BLE001
+            continue
+    return [], "Rust 日志无可解析记录"
+
+
+def python_keys(tmp: Path) -> "tuple[list, str]":
+    """子进程用 Python 内核写一条记录，取字段集合（与 Rust 侧同法比对）。"""
+    d = tmp / "py"
+    code = ("import sys,os;sys.path.insert(0,%r);import 日志;"
+            "lg=日志.setup('契约探针');lg.info('x');lg.done(0)") % str(V2)
+    env = {**os.environ, "ADATA_LOG_DIR": str(d), "ADATA_LOG_CONSOLE": "0"}
+    try:
+        subprocess.run([PY, "-c", code], capture_output=True, env=env, timeout=120)
+    except Exception as e:                                           # noqa: BLE001
+        return [], "跑 Python 探针失败：%s" % e
+    files = sorted(d.rglob("*.jsonl"))
+    if not files:
+        return [], "Python 探针未写出日志"
+    for line in files[-1].read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            return sorted(json.loads(line).keys()), files[-1].name
+        except Exception:                                            # noqa: BLE001
+            continue
+    return [], "Python 日志无可解析记录"
+
+
+# ---------------------------------------------------------------- 判据汇总
+def run_checks(root: Path, days: int = 3, keep_days: int = 30, adopted=None, tmp=None,
+               with_runtime: bool = True) -> list:
+    adopted = ADOPTED if adopted is None else adopted
+    res = []
+    st = scan(root, days)
+    if not st["exists"]:
+        res.append({"id": "L1", "verdict": "FAIL", "notes": ["L1 日志根不存在：%s" % root]})
+    else:
+        v = "FAIL" if st["l1"] else "PASS"
+        res.append({"id": "L1", "verdict": v,
+                    "notes": st["l1"][:6] or ["L1 %d 个 run 文件 / %d 条记录：目录·文件名·必填字段·类型·ts·level 全合规"
+                                              % (st["files"], st["records"])]})
+    v = "FAIL" if st["l2"] else "PASS"
+    res.append({"id": "L2", "verdict": v,
+                "notes": st["l2"][:6] or ["L2 seq 均为 1..N 排列、无中间坏行（末行截断=在跑的 run，允许）"]})
+    # L3 覆盖：静态 FAIL / 动态 WARN
+    static_bad = [r for r in adopted if not _bootstrap_ok(r)]
+    # ⚠️ 必须是 set：写成 [] 时 dyn.add(...) 会抛 AttributeError，且被外层 except 静默吞掉
+    # —— 症状就是"近 N 天没有任何收尾记录"的假 WARN（2026-10-12 实测踩过）
+    dyn, seen = set(), set()
+    for r in adopted:
+        stem = Path(r).stem
+        if stem in ("_common",):
+            continue
+        if stem in seen:
+            continue
+        seen.add(stem)
+    if root.is_dir():
+        for d in sorted([p for p in root.iterdir() if p.is_dir() and DAY_RE.fullmatch(p.name)],
+                        key=lambda p: p.name, reverse=True)[: max(1, days)]:
+            for f in d.glob("*.jsonl"):
+                try:
+                    with open(f, "r", encoding="utf-8", errors="replace") as fh:
+                        for line in fh:
+                            try:
+                                r = json.loads(line)
+                            except Exception:                        # noqa: BLE001
+                                continue
+                            if r.get("event") == "run.finish":
+                                dyn.add(str(r.get("logger")))
+                except Exception:                                    # noqa: BLE001
+                    pass
+    res.append({"id": "L3a", "verdict": "FAIL" if static_bad else "PASS",
+                "notes": (["L3 登记表里有脚本未接入统一日志：%s" % ", ".join(static_bad)] if static_bad
+                          else ["L3 登记表 %d 个脚本源码级均已接入（日更十步写方 + 门禁入口）" % len(adopted)])})
+    res.append({"id": "L3b", "verdict": "WARN" if not dyn else "PASS",
+                "notes": (["L3 近 %d 天没有任何 run.finish 记录（日志系统可能整体没在跑）" % days] if not dyn
+                          else ["L3 近 %d 天收到 %d 个命令的收尾记录：%s"
+                                % (days, len(dyn), ", ".join(sorted(dyn)[:8]))])})
+    # L4 脱敏
+    hits = scan_secrets(root, days)
+    res.append({"id": "L4", "verdict": "FAIL" if hits else "PASS",
+                "notes": hits[:6] or ["L4 近 %d 天日志无令牌/密钥明文（已注册字面量 %d 个参与扫描）"
+                                      % (days, len(LOGMOD._LITERALS))]})
+    # L5 保留
+    notes, v = [], "PASS"
+    if st["oldest"]:
+        from datetime import date, datetime
+        try:
+            age = (date.today() - datetime.strptime(st["oldest"], "%Y-%m-%d").date()).days
+            if age > keep_days + 1:
+                v = "FAIL"
+                notes.append("L5 最老日志 %s 已 %d 天 > 保留 %d 天（prune 没跑）" % (st["oldest"], age, keep_days))
+        except Exception:                                            # noqa: BLE001
+            pass
+    cap = LOGMOD._env_float("ADATA_LOG_TOTAL_GB", LOGMOD.DEFAULT_TOTAL_GB) * 1024 ** 3
+    if st["bytes"] > cap:
+        v = "FAIL"
+        notes.append("L5 日志总量 %.2f GB 超上限 %.2f GB" % (st["bytes"] / 1024 ** 3, cap / 1024 ** 3))
+    try:
+        plan = LOGMOD.prune(keep_days=keep_days, total_gb=cap / 1024 ** 3, dry_run=True, root=root)
+        notes.append("L5 prune 计划可算：待删 %d 个 / 保留 %d 个（%s -> %s）"
+                     % (plan["deleted_n"], plan["kept"],
+                        LOGMOD._fmt_bytes(plan["bytes_before"]), LOGMOD._fmt_bytes(plan["bytes_after"])))
+    except Exception as e:                                           # noqa: BLE001
+        v = "FAIL"
+        notes.append("L5 prune 计划算不出来：%s" % e)
+    res.append({"id": "L5", "verdict": v, "notes": notes})
+    # L6 跨语言
+    rs_val, where = rust_schema()
+    py_keys, py_file = python_keys(tmp) if (tmp and with_runtime) else (list(REQUIRED), "")
+    rs_keys, rs_file = rust_runtime_keys(tmp) if (tmp and with_runtime) else ([], "")
+    if with_runtime and (not rs_keys or not py_keys):
+        rv, rnotes = l6_compare(LOGMOD.SCHEMA, rs_val, list(py_keys), list(rs_keys))
+        if rv == "FAIL":
+            rnotes = ["L6 源级 SCHEMA 比对失败"] + rnotes
+        else:
+            rv = "WARN"
+            rnotes = ["L6 源级 SCHEMA：Python=%s Rust=%s（%s）" % (LOGMOD.SCHEMA, rs_val, where),
+                      "L6 运行时字段集合比对跳过：%s" % (rs_file or py_file)]
+    else:
+        rv, rnotes = l6_compare(LOGMOD.SCHEMA, rs_val, list(py_keys), list(rs_keys))
+    res.append({"id": "L6", "verdict": rv, "notes": rnotes})
+    return res
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="日志域质检（门禁第 30 域）")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--days", type=int, default=3)
+    ap.add_argument("--root", default=str(LOGMOD.DEFAULT_DIR))
+    ap.add_argument("--keep-days", type=int, default=LOGMOD.DEFAULT_KEEP_DAYS)
+    ap.add_argument("--self-test", action="store_true")
+    a = ap.parse_args()
+    if a.self_test:
+        return self_test()
+
+    root = Path(a.root)
+    tmp = Path(tempfile.mkdtemp(prefix="adata_logqc_"))
+    try:
+        res = run_checks(root, days=max(1, a.days), keep_days=max(1, a.keep_days), tmp=tmp)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    fails = [r for r in res if r["verdict"] == "FAIL"]
+    warns = [r for r in res if r["verdict"] == "WARN"]
+    out("日志域质检：根 %s   窗口 %d 天" % (root, a.days))
+    for r in res:
+        mark = {"PASS": "✓", "WARN": "!", "FAIL": "✗"}[r["verdict"]]
+        out("  %s %-4s %s" % (mark, r["id"], r["notes"][0] if r["notes"] else ""))
+        for n in r["notes"][1:]:
+            out("           %s" % n)
+    verdict = "FAIL" if fails else ("WARN" if warns else "PASS")
+    out("判读：%s（FAIL %d / WARN %d）" % (verdict, len(fails), len(warns)))
+    if a.json:
+        emit_verdict("日志域质检", verdict, notes=[n for r in res for n in r["notes"]],
+                     extra={"checks": res, "root": str(root), "days": a.days,
+                            "keep_days": a.keep_days})
+    return 1 if fails else 0
+
+
+# ---------------------------------------------------------------- 判据自证（正例必过 / 负例必红）
+def _fixture(root: Path, *, good: bool = True, day: str = "", drop: str = "", dup_seq: bool = False,
+             bad_line: bool = False, secret: bool = False, name: str = "", days_old: int = 0) -> Path:
+    from datetime import date, timedelta
+    d = root / (day or (date.today() - timedelta(days=days_old)).isoformat())
+    d.mkdir(parents=True, exist_ok=True)
+    run_id = name or "20261012-120000-4242-夹具"
+    rec = {"schema": 1, "ts": "2026-10-12T12:00:00.000+08:00", "level": "INFO", "logger": "夹具",
+           "event": "msg", "msg": "ok", "run_id": run_id, "pid": 4242, "seq": 1}
+    if secret:
+        rec["data"] = {"token": "PLAIN-SECRET-abcdef"}
+    if drop:
+        rec.pop(drop, None)
+    lines = [json.dumps(rec, ensure_ascii=False)]
+    r2 = dict(rec, seq=1 if dup_seq else 2, event="run.finish", rc=0)
+    if dup_seq:
+        r2["seq"] = 1
+    lines.append(json.dumps(r2, ensure_ascii=False))
+    if bad_line:
+        lines.insert(1, "{ 这不是 JSON")
+    if not good and not any([drop, dup_seq, bad_line, secret, name, days_old]):
+        pass
+    (d / (run_id + ".jsonl")).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return d
+
+
+def self_test() -> int:
+    tmp = Path(tempfile.mkdtemp(prefix="adata_logqc_st_"))
+    n_pass = n_fail = 0
+
+    def check(name: str, cond: bool, note: str = "") -> None:
+        nonlocal n_pass, n_fail
+        if cond:
+            n_pass += 1
+        else:
+            n_fail += 1
+        out(("PASS  " if cond else "FAIL  ") + name + (("    " + note) if note and not cond else ""))
+
+    def verdict(res, cid):
+        return [r["verdict"] for r in res if r["id"] == cid][0]
+
+    try:
+        # 正例：全判据（除 L3 动态/L6 运行时）都必须 PASS
+        g = tmp / "good"
+        _fixture(g)
+        res = run_checks(g, days=3, keep_days=30, adopted=[], tmp=None, with_runtime=False)
+        for cid in ("L1", "L2", "L4", "L5"):
+            check("正例 %s 应 PASS" % cid, verdict(res, cid) == "PASS", str(res))
+
+        # L1 负例：缺必填字段
+        b = tmp / "bad_field"
+        _fixture(b, drop="msg")
+        check("负例 L1 缺必填字段必须红", verdict(run_checks(b, adopted=[], with_runtime=False), "L1") == "FAIL")
+
+        # L1 负例：文件名不合契约
+        b2 = tmp / "bad_name"
+        _fixture(b2, name="随便起的名字")
+        check("负例 L1 文件名不合契约必须红", verdict(run_checks(b2, adopted=[], with_runtime=False), "L1") == "FAIL")
+
+        # L2 负例：seq 重复
+        b3 = tmp / "bad_seq"
+        _fixture(b3, dup_seq=True)
+        check("负例 L2 seq 重复必须红", verdict(run_checks(b3, adopted=[], with_runtime=False), "L2") == "FAIL")
+
+        # L2 负例：中间坏行
+        b4 = tmp / "bad_line"
+        _fixture(b4, bad_line=True)
+        check("负例 L2 中间坏行必须红", verdict(run_checks(b4, adopted=[], with_runtime=False), "L2") == "FAIL")
+
+        # L3 负例：登记表里有未接入的脚本
+        check("负例 L3 未接入脚本必须红",
+              verdict(run_checks(g, adopted=["落地/不存在的脚本.py"], with_runtime=False), "L3a") == "FAIL")
+        check("正例 L3 已接入脚本应 PASS",
+              verdict(run_checks(g, adopted=["质检/日志质检.py"], with_runtime=False), "L3a") == "PASS")
+
+        # L4 负例：token 明文
+        b5 = tmp / "bad_secret"
+        _fixture(b5, secret=True)
+        check("负例 L4 token 明文必须红", verdict(run_checks(b5, adopted=[], with_runtime=False), "L4") == "FAIL")
+
+        # L5 负例：超期未剪
+        b6 = tmp / "old"
+        _fixture(b6, days_old=45)
+        check("负例 L5 超期日志必须红", verdict(run_checks(b6, keep_days=30, adopted=[], with_runtime=False), "L5") == "FAIL")
+
+        # L6 纯函数正/负例
+        pk = list(REQUIRED) + ["data"]
+        check("正例 L6 字段同构应 PASS",
+              l6_compare(1, 1, pk, pk)[0] == "PASS", str(l6_compare(1, 1, pk, pk)))
+        check("负例 L6 SCHEMA 不一致必须红", l6_compare(1, 2, pk, pk)[0] == "FAIL")
+        check("负例 L6 越界字段必须红", l6_compare(1, 1, pk + ["nope"], pk)[0] == "FAIL")
+
+        # 真库：只验 L6 源级（Rust 至少要有 SCHEMA 常量或明确 WARN）
+        real = Path(LOGMOD.DEFAULT_DIR)
+        if real.is_dir():
+            rs, where = rust_schema()
+            check("现网 L6 源级：Python SCHEMA=%s 且 Rust 侧可识别或明确 WARN"
+                  % LOGMOD.SCHEMA, rs is None or rs == LOGMOD.SCHEMA, "Rust=%s (%s)" % (rs, where))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    out("")
+    out("判据自证：%d PASS / %d FAIL（正例必过、负例必红才算数）" % (n_pass, n_fail))
+    return 0 if n_fail == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -124,6 +124,14 @@ COLS = {
 
 # ---------------------------------------------------------------- 基础设施
 
+# ── 统一日志（2026-10-12 接入）：人读输出照旧走下面那个 print，同一条同时落盘 logs\
+# 契约正本 .agents\docs\日志系统.md（一次进程运行 = 一个 logs\<日期>\<run_id>.jsonl）
+import os as _os_log, sys as _sys_log
+_sys_log.path.insert(0, _os_log.path.dirname(_os_log.path.dirname(_os_log.path.abspath(__file__))))
+from 日志 import setup as _日志setup
+_LOG = _日志setup("加密日更")
+
+
 def log(msg: str) -> None:
     """人读日志 → **stderr**（envelope 恒走 stdout，见 CLI 接口规范 §1）。
 
@@ -134,6 +142,7 @@ def log(msg: str) -> None:
     与 `_utcnow()` 同源，日志与库内口径自此一致。
     """
     print(f"[{_utcnow():%H:%M:%S}] {msg}", file=sys.stderr, flush=True)
+    _LOG.info(msg, quiet=True)   # 只落盘：人读那行仍由上面的 print 出
 
 
 def emit_json(ok: bool, data=None, code: str = "", msg: str = "") -> None:
@@ -828,4 +837,4 @@ if __name__ == "__main__":
            value_flags=("--symbols", "--freqs", "--start", "--end", "--datasets",
                         "--budget", "--pause", "--force-days"),
            command=CMD, allow_positional=False)
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(_LOG.run(main, sys.argv[1:]))

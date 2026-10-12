@@ -1,0 +1,100 @@
+---
+name: log-cli
+description: A-data 统一日志系统驱动手册(E:\A-data)：JSONL 契约/字段/目录布局、人读与落盘双 sink、接入配方(Python setup/tee/_common 桥接、Rust adata_log)、查询 CLI(日志.py list/tail/stats/grep/prune)、门禁「日志域质检」L1~L6 判读与排障。本技能应在用户要求"查日志/看日志/这次日更跑到哪了/为什么失败/有没有报错/rc 几/多久/日志怎么接/给脚本加日志/日志格式是什么/日志太大/清理日志/保留多久/prune/未收尾是什么/崩溃了吗/日志质检不过/日志域红/run_id 怎么串/chain_id"时使用,或提到 logs 目录、日志.py、adata_log、run.start、run.finish、run.abort、ADATA_LOG、JSONL 记录时使用。数据层日更本身走 data-cli;备份与快照走 backup-cli;文档同步走 doc-sync。
+whenToUse: "当用户说「查日志/看日志/今天日更跑到哪一步/为什么失败/rc 几/耗时多少/日志怎么接/日志太大/清日志/日志质检红/未收尾」,或 Agent 要排查无人值守日更与质检的历史运行、给新脚本接统一日志、读 logs 目录下的 JSONL 记录时。"
+---
+
+# A-data 统一日志系统（log-cli）
+
+> 契约正本 `.agents\docs\日志系统.md`（v1 冻结）；实现 = `scripts\v2\日志.py`（Python）+
+> `crates\adata_log\`（Rust，零新增外部依赖）；判据 = `scripts\v2\质检\日志质检.py`（门禁第 30 域）。
+> 落盘：`logs\<YYYY-MM-DD>\<YYYYMMDD-HHMMSS>-<pid>-<命令>.jsonl`，**一次进程运行 = 一个文件**。
+
+## 1. 三条铁律
+
+1. **不许改人读输出**：接入后 console 与旧实现**逐字节一致**（`[HH:MM:SS] msg`）；
+   `run.start / run.finish / run.abort` 恒 quiet（只落盘）—— 要看就 `log.done(rc, quiet=False)` 显式打开。
+2. **fail-open**：目录不可写 / 磁盘满 / 字段序列化失败 —— **绝不能让业务脚本失败**；写不了盘就只留 console。
+3. **不许污染 stdout 的 envelope 行**：机器接口只认最后一行 JSON（CLI 规范 §1）；落盘与 console 是两个 sink。
+
+## 2. 查询（人机双接口，schema=1）
+
+| 命令 | 用途 | data 关键字段 |
+|:--|:--|:--|
+| `日志.py list --days N [--day D] [--command C]` | 运行清单（rc/耗时/级别计数/体积） | n, runs[{run_id,command,rc,finished,ms,levels,bytes}] |
+| `日志.py tail latest|-n N [--level L]` | 某次运行的尾部事件（**排障主入口**） | run_id, n, events[] |
+| `日志.py stats --days N` | 按天/命令/级别汇总 + **失败(rc≠0) / 未收尾** 清单 | by_day, by_command, by_level, failed[], unfinished[] |
+| `日志.py grep PATTERN --days N` | 正则检索消息/事件/结构化字段 | pattern, n, hits[] |
+| `日志.py prune --keep-days 30 [--yes]` | 保留剪枝（**默认 dry-run**） | deleted[], kept, bytes_before/after |
+| `日志.py path` | 打印落盘根/今日目录（脚本里取路径用） | dir, today, files, bytes |
+
+- 全部子命令 `--json` 走 envelope（追加在 stdout 末行）；退出码 0/1/2/3；
+  `--keep-days 0` 显式 `bad_args`（防静默清空历史）；
+- **排障顺序**：`stats`（有没有失败/未收尾）→ `tail <run_id>`（尾部 30 条）→ `grep 关键词`。
+
+## 3. 判读口径（别误读）
+
+| 现象 | 含义 | 处置 |
+|:--|:--|:--|
+| `finished=false`（未收尾） | 没走到 `run.finish`：崩溃 / 被 kill / 脚本没接收尾 | `tail` 看末条 + 有无 `err.tb`；已修则重跑同一命令 |
+| `run.abort` | atexit/panic 兜底写的"没正常收尾"（**rc 缺省是设计如此**） | 同上 |
+| `rc≠0` | 业务失败/用法错误/内部错误（CLI 规范 §2） | 按 rc 语义处置，别只看日志 |
+| `WARN` 记录 | 不阻断（如"未调 done"、"人读行达上限"） | 逐条看，不整片忽略 |
+| `E`（ERROR/CRITICAL 计数） | 有 error 事件（含未捕获异常栈） | `grep --level ERROR` 或 `tail` |
+
+> ⚠️ **"未收尾"是重要信号不是噪声**：修这类误报要修**根因**（漏接 done / 惰性建立日志），
+> 不许把判据放宽 —— 长期误报会训练人忽略告警。
+
+## 4. 接入配方（新脚本照抄）
+
+**A. 普通脚本（有 `def log(msg)` 的那种，调用点零改动）**
+```python
+import sys; sys.path.insert(0, r"E:\A-data\scripts\v2")
+from 日志 import setup as _日志setup
+_LOG = _日志setup("公告日更")        # 模块级！见下方陷阱①
+log = _LOG.info                    # 旧 log("...") 调用点原样可用（__call__ 也行）
+...
+with _LOG.step("③ 复权入库"):        # step.start / step.finish(+dur_ms/ok)，失败自动记 err.tb
+    ...
+raise SystemExit(_LOG.run(main))   # rc 落账（覆盖正常返回 / 内部 sys.exit / 未捕获异常）
+```
+
+**B. 裸 print 型脚本（改不动调用点）**：`_LOG = 日志setup("X")` 后加一行 `_LOG.tee()`
+—— 人读字节不变，逐行同时落盘（上限 20000 行）。
+
+**C. 质检脚本**：`from _common import out` 即自动桥接（`out()` 仍 print，同时落盘）；无需逐个改。
+
+**D. Rust**：`adata_log::init("md_tools")` → `info/warn/error/event`、`scope(name)`、`finish(rc)`。
+零新增外部依赖（只用 workspace 已有的 serde_json）；**必须重建 exe**，否则门禁「制品新鲜度」域红。
+
+### 两个实测陷阱（各踩过一次，勿重犯）
+1. **`sys.exit(main())` 先解析 `sys.exit`、再调用 `main()`** ⇒ 惰性建立日志的模块解析到的是
+   **内建 exit**，补丁装了却永不触发（症状：那些脚本永远"未收尾"）。⇒ **必须模块级建立**。
+2. **`RotatingFileHandler.shouldRollover()` 会二次调用 `format()`** ⇒ `seq` 不能在 formatter 里分配
+   （实测跳号 `1,3,5,…`），内核已在 `_emit` 里分配（改内核时别挪回去）。
+
+## 5. 保留、快照与判据
+
+- 保留：**30 天 / 总量 2 GB**（`ADATA_LOG_KEEP_DAYS` / `ADATA_LOG_TOTAL_GB`）；`prune` 护栏：
+  今日目录与 **30 分钟内改过**的文件永不删；日更/夜间复核可顺手 `日志.py prune --yes`。
+- **日志进 G 盘快照**（用户 2026-10-12 定）：`backup.rs::always_copy` 已把 `logs/**` 钉成**实拷**
+  —— 追加写文件若与旧快照共享 inode，快照会随后续写入一起长（= 快照被改写）。
+- 门禁「日志域质检」L1~L6：布局与字段 · 完整性(seq 恰为 1..N) · 接入覆盖(静态) ·
+  脱敏 · 保留 · **Rust-Python 跨语言同构**；每条都有必然失败的负例（`日志质检.py --self-test`）。
+  红了的修法就在判据输出里（哪条、哪个文件、哪一行）。
+
+## 6. 环境开关（Python / Rust 同名同义）
+
+| 变量 | 默认 | 说明 |
+|:--|:--|:--|
+| `ADATA_LOG` | 1 | 0/off = 关文件 sink（console 不变） |
+| `ADATA_LOG_LEVEL` | INFO | DEBUG/INFO/WARN/ERROR（非法值回落 INFO） |
+| `ADATA_LOG_DIR` | E:\A-data\logs | 落盘根（**测试务必换成临时目录**） |
+| `ADATA_LOG_CONSOLE` | 1 | 0 = 静默 console（仍落盘） |
+| `ADATA_LOG_SECRETS` | — | 逗号分隔字面量，出现即打码（≥8 字符才登记） |
+| `ADATA_RUN_ID` / `ADATA_CHAIN_ID` | — | 显式 run_id（复跑对拍）/ 跨进程链路号 |
+
+## 7. 关联技能
+
+数据层日更与 status → `data-cli`；备份/快照/恢复 → `backup-cli`；
+改本技能后跑 `python scripts\v2\质检\技能体检.py` 再 `--sync`（frontmatter 一律单引号/无反斜杠）。

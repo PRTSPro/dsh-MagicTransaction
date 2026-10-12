@@ -7,6 +7,7 @@ fn canonical_from_stdout(args: &[&str]) -> String {
     let dir = env!("CARGO_MANIFEST_DIR");
     let out = Command::new(bin)
         .env("SIM_TRAIN_DATA", format!("{dir}/tests/fixtures/data"))
+        .env("ADATA_LOG", "0") // 夹具 run 不进生产账本（2026-10-12）
         .args(args)
         .output()
         .expect("spawn sim_train");

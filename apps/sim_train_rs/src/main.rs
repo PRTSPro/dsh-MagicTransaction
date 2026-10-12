@@ -122,7 +122,40 @@ impl From<String> for Fail {
 
 type CmdResult = Result<(), Fail>;
 
+/// 进程入口：**先接统一日志**（契约 .agents\docs\日志系统.md §4.2）——init（幂等、永不 panic、
+/// 失败降级 console）→ 一条 info（含子命令名）→ 返回前 finish(rc)（写 run.finish，flush）。
+/// 原 main 主体**一行未改**，只是挪进 dispatch()，好让所有分支（含无参/--help/bad_args）的 rc 都落账。
+///
+/// ⚠️ 人读/机器输出与退出码逐字节不变：dispatch 仍把原 ExitCode 原样返回给 main。
 fn main() -> ExitCode {
+    // ⚠️ 不打 console 行（2026-10-12 实测修正）：本 crate 的 tests/human_contract.rs 把
+    // stdout+stderr 与 golden **逐字节**比对，接入时多打一行 "sim_train <cmd>" 直接 rc=101。
+    // 命令名不丢：run.start 的 data.argv 已含它。
+    adata_log::init("sim_train");
+    let ec = dispatch();
+    adata_log::finish(code_of(&ec));
+    ec
+}
+
+/// ExitCode → 数值码（rc 落账用）。
+///
+/// 为什么不直接取值：stable（本机 1.98.1 实测）上 ExitCode **没有公开取值接口**
+/// （exit_code() 不存在，编译期实测 E0599），而 pool 子命令的分派落在 pool.rs —— 本次
+/// 只允许改 main.rs。值域由 CLI接口规范 §2 钉死（0 成功 / 1 业务失败 / 2 bad_args / 3 内部错误），
+/// 故按值域比对即可。**退出码本身一个比特都没改**（main 原样返回 dispatch 的 ExitCode）。
+fn code_of(ec: &ExitCode) -> i32 {
+    if *ec == ExitCode::SUCCESS {
+        0
+    } else if *ec == ExitCode::from(1) {
+        1
+    } else if *ec == ExitCode::from(2) {
+        2
+    } else {
+        3
+    }
+}
+
+fn dispatch() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     // 顶层帮助（2026-09-30 CLI 审计 P1-4）：--help/help/-h 打用法退出 0；无参打用法+错误退出 2
     if matches!(
