@@ -50,9 +50,23 @@ WITH b AS (
          CASE WHEN count(c5) OVER w3 = 3 THEN (-1.0) * max(c5) OVER w3 END AS g005_raw
   FROM c
   WINDOW w3 AS (PARTITION BY ts_code ORDER BY time ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)
+), v AS (
+  -- qlib158_std60 = ts_std(close, 60) / close（20 日已实现波动的 60 日版）。
+  -- 为什么加它：全库 240 因子 × 固定持有期盈亏比扫描（工作区 _63_all240.py）里，
+  -- 它是**唯一同时满足**「BH 显著（IC t=-4.15）+ 前 10 均值显著为正（h5 +67.3bp, t=3.39）
+  -- + 盈亏比最高（1.374）」的因子；且容量最大（cap_adv 5.1 亿）、换手最低（7.1x/年）。
+  -- 盈亏比之所以高，是因为它选的是**高波动**篮子（avg_win 8.31% / avg_loss -6.05%）——
+  -- 这正是 §一 的机制：盈亏比 ≈ 波动率量级，与 alpha 强度正交。
+  SELECT *, CASE WHEN lag(close) OVER (PARTITION BY ts_code ORDER BY time) > 0
+                 THEN close / lag(close) OVER (PARTITION BY ts_code ORDER BY time) - 1.0 END AS r1
+  FROM g
+), v2 AS (
+  SELECT *, stddev_samp(r1) OVER (PARTITION BY ts_code ORDER BY time
+                                  ROWS BETWEEN 59 PRECEDING AND CURRENT ROW) AS std60
+  FROM v
 ), f AS (
   SELECT *, (-1.0 * rank() OVER (PARTITION BY time ORDER BY std10) * corr10) AS apv_raw
-  FROM g
+  FROM v2
 -- z 在「当日池成员且因子有限」的子集上标准化；非有限（NaN，含恒值窗口 / 暖机不足）
 -- 一律排除出统计量（DuckDB 的 stddev_samp 遇到 NaN 会报 out of range，必须显式 isfinite 兜住）。
 ), z AS (
@@ -62,9 +76,13 @@ WITH b AS (
                OVER (PARTITION BY time), 0) AS za,
     (g005_raw - avg(CASE WHEN in_universe AND isfinite(g005_raw) THEN g005_raw END) OVER (PARTITION BY time))
       / nullif(stddev_samp(CASE WHEN in_universe AND isfinite(g005_raw) THEN g005_raw END)
-               OVER (PARTITION BY time), 0) AS zg
+               OVER (PARTITION BY time), 0) AS zg,
+    -- std60 的池内 z（可作 rank_key 直接与前两者同尺度比较）
+    (std60 - avg(CASE WHEN in_universe AND isfinite(std60) THEN std60 END) OVER (PARTITION BY time))
+      / nullif(stddev_samp(CASE WHEN in_universe AND isfinite(std60) THEN std60 END)
+               OVER (PARTITION BY time), 0) AS zs60
   FROM f
 )
 SELECT ts_code, time, open, high, low, close, vol, amount, in_universe,
-       apv_raw, g005_raw, za, zg, ((za + zg) / 2.0) AS alpha_score
+       apv_raw, g005_raw, std60, za, zg, zs60, ((za + zg) / 2.0) AS alpha_score
 FROM z;

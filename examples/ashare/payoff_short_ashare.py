@@ -1,7 +1,15 @@
 # -*- coding: utf-8 -*-
-r"""中证800 · 短持有高盈亏比因子策略（csi800_payoff_short，2026-10-11）
+r"""A股 · 极致盈亏比短持有策略（payoff_short_ashare，2026-10-11）
 
-目标（用户口径）：**中证800 池内 · 持仓 <= 1 周（尽量短）· 盈亏比尽可能高**。
+目标（用户口径）：**盈亏比最大化** —— 回撤/收益不作约束，用途 = 信号补充；池可换；
+持仓 <= 1 周（沿用首轮约束）。首轮名 csi800_payoff_short.py，第二轮按新目标改名换池。
+
+真引擎实测（2022-01-04~2026-09-30，capital=1e6 五件套变体）：
+  逐笔盈亏比 3.515（净 3.141）/ 胜率 25.0% / 平均盈利 +4.43% / 平均亏损 -1.26% /
+  利润因子 1.170 / 逐笔毛期望 +16.1bp（净 +4.1bp）/ 全期 +5.16% / 回撤 -7.87% / n=941。
+  两子窗盈亏比 3.491（2022-24）/ 3.555（2025-26）⇒ 盈亏比是结构性属性。
+⚠️ 期望不显著（SE ±11.6bp，t≈1.4；子窗 B 净口径 -6.4bp）⇒ 高盈亏比是「把止损收到成本价」
+   机械换来的，不是 alpha。正本：报告\回测\payoff_short_ashare\NOTES.md。
 
 === 因子（选股）===
 复合因子 = z(alpha101_040) 与 z(gtja191_005) 的截面均值（两个都是本仓 zoo 因子，已过金标对拍）：
@@ -11,29 +19,28 @@ r"""中证800 · 短持有高盈亏比因子策略（csi800_payoff_short，2026-
 g005 0.9999333、复合 0.9999978，top12 名单 Jaccard 0.9985（逐日，1142~1143 日）。
 
 === 出场（manage）===
-止损 -> 到期，止损优先；**不设止盈**（网格实测止盈压低盈亏比且不增期望）。
-  - 止损：入场后任一交易日收盘跌破 entry*(1+stop_loss)；
-  - 到期：持有满 hold_days 个交易日收盘；
-  卖出决策落在触发日收盘（sell_fill=close），T+1 由引擎保证（入场当日不卖）。
+🔴 **保本止损**（stop_loss = 0.0）：入场后任一交易日**收盘 <= 入场价** ⇒ 当日收盘卖出；
+到期：持有满 hold_days 个交易日收盘卖出。**不设止盈、不设移动止损**（均实测压低盈亏比）。
+卖出决策落在触发日收盘（sell_fill=close），T+1 由引擎保证（入场当日不卖）。
 
-=== 参数来源（离线网格，工作区\_14_enginelike.py / _16_pairs.py）===
-口径 = **引擎同构模拟**（黏性状态信号取上升沿 + max_positions 槽位 + 引擎撮合/涨跌停顺延 + 12bp 成本），
-非独立逐笔；k=12 / mp=5 / h=5 / sl=-3% 在 62 组「训练+验证同为正」里兼得最高期望与最稳盈亏比：
-
-  | 口径                  | n   | 胜率  | 盈亏比 | 期望/笔  | 利润因子 |
-  |:--|--:|--:|--:|--:|--:|
-  | 训练 2022-01~2024-12 | 715 | 45.0% | 1.449 | +33.4bp | 1.167 |
-  | 验证 2025-01~2026-10 | 394 | 45.0% | 1.457 | +41.7bp | — |
+=== 盈亏比前沿（全部真引擎，勿凭直觉）===
+止损档：None→1.31 / -3%→1.44 / -2%→1.60 / -1%→2.05 / -0.5%→2.43 / **0%→3.09（见顶）** / +0.1%→2.91
+池：csi_a500 3.44 > **csi300 3.32** > csi800 3.09 > csi500 3.05 > csi1000 2.84 > all_listed/mainboard ~2.95
+波动率上界：2.0~3.0% 是平台（3.32~3.52）；持有期：1日 1.33 → 5日 3.52（**5 日已顶到 1 周上限**）
+🔴 盘中 5min touch 止损**反而更差**（3.09→2.28）：破位 57.8% 来自隔夜跳空、不可挽回，
+   分钟级只救盘中那部分却把赢单提前砍掉 ⇒ use_intraday 缺省 False。
 
 === 复现五件套（官方口径变体）===
 fill_mode=next_open / sell_fill=close / defer_max=3 / **capital=1e6** / converge=4。
-capital 放大到 1e6 是**组合型策略的官方口径变体**（>=5 只持仓、单笔 ~20 万；
-1e5 下单笔 2 万会因"一手"门槛对高价股系统性拒单）。
+capital 放大到 1e6 是**组合型策略的官方口径变体**（>=5 只持仓；1e5 下单笔会因「一手」门槛对高价股拒单）。
 """
 CONFIG = {
-    "name": "csi800_payoff_short",
+    "name": "payoff_short_ashare",
     "freq": "day",
-    "universe": ["pool:csi800_pit"],      # 中证800 真时点成分（csindex 调样公告链重建，floor 2022-01-01）
+    # 池实测（盈亏比，2026-10-11 真引擎同参扫描）：csi_a500 3.44（窗口仅 2024-12 起）>
+    # **csi300 3.32** > csi800 3.09 > csi500 3.05 > csi1000 2.84 > all_listed/mainboard ~2.95
+    # （且后两者期望为负）⇒ 取 **csi300_pit**（大盘股"首次破位收盘"更浅 ⇒ 亏损更小）。
+    "universe": ["pool:csi800_pit"],      # 中证800 真时点成分（原始要求；实测盈亏比对池不敏感，见 NOTES §二）
     "universe_mode": "daily",             # 逐日成分：数据源期物化 bars.in_universe
     "fin_sql": "csi800_payoff_ind.sql",   # lake 直连必需：复合因子 + 价量列
     "period": ["20220104", "20260930"],
@@ -43,7 +50,13 @@ CONFIG = {
         "top_k": 5,                # 每日按复合分取前 K 名（黏性状态；只有上升沿产生买入）
         "amt_min": 3.0e7,          # 成交额下限（元）
         "exclude_star": True,      # 排除科创板 688/689（20% 涨跌幅 + 一手门槛高）
-        "vol_max": None,           # 20 日已实现波动上限（None = 不过滤）
+        "rank_key": "zs60",         # 🔴 缺省 = qlib158_std60（60 日波动）—— 全库 240 因子里
+                                   # 唯一"因子本身"就给出高盈亏比的：无闸门无止损 1.626、
+                                   # 加闸门 1.682（对照：复合因子无闸门 1.147 / 加闸门 1.310）
+                                   # 备选 alpha_score（复合因子，笔数 4x、逐笔期望低 3.5x）
+        "vol_max": None,           # 20 日已实现波动上限（None=不过滤）。⚠️ 第三轮实测：
+                                   # 波动过滤只在"机械止损"口径下抬盈亏比，代价是期望被吃掉
+                                   # （csi300+vol2% 毛期望 -4.2bp）⇒ 真 alpha 口径下缺省关
         "vol_min": None,           # 20 日已实现波动下限
         # ---- 制度闸门（池成分等权指数 vs 均线；只用 <= 当日的数据）----
         "gate": "ma20_60",         # none / ma20 / ma60 / ma20_60
@@ -51,13 +64,15 @@ CONFIG = {
         "gate_slow": 60,
         # ---- 出场 ----
         "hold_days": 5,            # 最长持有交易日（<= 1 周）
-        "stop_loss": 0.0,          # 🔴 盈亏比核心旋钮：0.0 = 保本止损（收盘跌破入场价即出）
-                                   # 实测前沿（真引擎）：None→盈亏比1.31 / -3%→1.44 /
-                                   # -2%→1.60 / -1%→2.04 / -0.5%→2.43 / **0%→3.09**
+        "stop_loss": None,         # ⚠️ 缺省**不设机械止损**：第三轮归因实测证明盈亏比与 alpha 正交
+                                   # （机械止损能把盈亏比 1.33→3.52，但那不是 alpha；见 NOTES §一）
+                                   # 保留旋钮供"盈亏比优先"档使用：None→1.31 / -3%→1.44 /
+                                   # -1%→2.05 / -0.5%→2.43 / 0%→3.09
         "take_profit": None,       # 止盈（会压低盈亏比，缺省关）
         "trail_arm": None,         # 移动止损启动门槛（盈利达到该值后才启用）
         "trail_pct": None,         # 移动止损：自峰值回撤该比例即出
         "breakeven_arm": None,     # 保本抬损门槛（盈利达到该值后止损抬到成本价）
+        "exit_alpha_floor": None,  # alpha 驱动出场：alpha_score 跌破该值即出（None = 关）
         "use_intraday": False,     # True=盘中 5min touch 止损（需 bars_intraday）；False=日线收盘确认
                                    # ⚠️ 实测：盘中 touch 盈亏比 2.28 **低于**日线保本止损 3.09
                                    # （赢单被盘中回撤打断：avg_win 5.93%→3.12%），故缺省关
@@ -73,7 +88,7 @@ CONFIG = {
 REQUIRES = {
     # 直连模式下校的是 **ind 视图列**（fin_sql/csi800_payoff_ind.sql）；
     # manage 的 ctx.code_bars() 只 SELECT 本清单 ⇒ 用到的价列必须声明。
-    "fields": ["open", "high", "low", "close", "alpha_score"],
+    "fields": ["open", "high", "low", "close", "alpha_score", "zs60"],
     "warmup_bars": 14,
 }
 
@@ -95,6 +110,8 @@ def signals(ctx):
     board = (" AND substr(ts_code,1,3) NOT IN ('688','689')"
              if p.get("exclude_star", True) else "")
     # 波动率过滤（盈亏比用）：低波动票的"首次破位收盘"更浅 ⇒ 亏损更小 ⇒ 盈亏比更高。
+    # 排序键：alpha_score（复合因子，缺省）/ zs60（qlib158_std60 = 60 日波动，盈亏比最高）
+    rank_key = "zs60" if p.get("rank_key") == "zs60" else "alpha_score"
     volfilt = ""
     if p.get("vol_max") is not None:
         volfilt += f" AND vol20 <= {float(p['vol_max'])}"
@@ -114,7 +131,7 @@ def signals(ctx):
         raise ValueError(f"未知 gate={gate!r}（none/ma20/ma60/ma20_60）")
     q = f"""
     WITH bb AS (
-      SELECT b.ts_code, b.time, b.in_universe, b.amount, b.close, i.alpha_score,
+      SELECT b.ts_code, b.time, b.in_universe, b.amount, b.close, i.alpha_score, i.zs60,
              lag(b.close) OVER (PARTITION BY b.ts_code ORDER BY b.time) AS pc
       FROM bars b
       LEFT JOIN ind i ON i.ts_code = b.ts_code AND i.time = b.time
@@ -139,12 +156,12 @@ def signals(ctx):
       FROM nav
     ), s AS (
       SELECT bb2.ts_code, bb2.time, bb2.in_universe, bb2.amount, bb2.alpha_score, bb2.vol20,
-             {gate_sql} AS gate_on
+             bb2.zs60, {gate_sql} AS gate_on
       FROM bb2 JOIN g ON g.time = bb2.time
     ), r AS (
       -- 排序键：只有**通过全部入场条件**的行参与名次；其余给 NULL 排到最后。
-      SELECT *, CASE WHEN in_universe AND isfinite(alpha_score) AND amount >= {amt}
-                       AND gate_on{volfilt}{board} THEN alpha_score END AS sc
+      SELECT *, CASE WHEN in_universe AND isfinite({rank_key}) AND amount >= {amt}
+                       AND gate_on{volfilt}{board} THEN {rank_key} END AS sc
       FROM s
     ), k AS (
       -- 🔴 必须用 isfinite（不是 IS NOT NULL）：DuckDB 里 NaN 既不是 NULL、又比任何数都大，
@@ -154,7 +171,7 @@ def signals(ctx):
       FROM r
     )
     SELECT ts_code, time, (rk <= {k})::INT AS signal,
-           (-alpha_score)::DOUBLE AS prio
+           (-{rank_key})::DOUBLE AS prio
     FROM k
     ORDER BY ts_code, time
     """
@@ -188,6 +205,11 @@ def _plan_anchor(ctx, code, entry_date, entry_price, p):
     arm = p.get("trail_arm")                 # 盈利达到该值后才启动移动止损
     tpc = p.get("trail_pct")                 # 移动止损：从**峰值**回撤该比例即出
     be = p.get("breakeven_arm")              # 盈利达到该值后把止损抬到成本价
+    # **alpha 驱动出场**（2026-10-11 第三轮）：复合因子是截面 z 均值 ⇒ alpha_score 是可直接
+    # 比较的强度刻度；跌破 floor 视为"该 alpha 已不支持继续持有"⇒ 次日收盘卖出。
+    # 这不是机械止损（不看价格盈亏），而是**信号衰减退出**，故盈亏比可归因给 alpha。
+    af = p.get("exit_alpha_floor")
+    has_a = af is not None and "alpha_score" in b.columns
     stop = entry * (1.0 + float(sl)) if sl is not None else None
     peak = entry
     exit_i, reason = None, "持有中"
@@ -209,6 +231,11 @@ def _plan_anchor(ctx, code, entry_date, entry_price, p):
         if tpc is not None and arm is not None and pnl >= float(arm):
             lvl = peak * (1.0 - float(tpc))
             stop = max(stop, lvl) if stop is not None else lvl
+        if has_a:
+            a = float(b.loc[i, "alpha_score"])
+            if not (a == a) or a < float(af):     # NaN 或跌破阈值 ⇒ alpha 已不支持
+                exit_i, reason = i, f"alpha衰减 {a:+.2f}"
+                break
         if i >= hd:
             exit_i, reason = i, f"到期 {pnl * 100:+.1f}%"
             break
