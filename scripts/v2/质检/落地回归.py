@@ -1418,6 +1418,88 @@ def case_TE01_coverage_inventory():
     ]
 
 
+def case_KB_SRC01_archive_guards() -> list:
+    """KB-SRC-01：知识库信源存档（R11 落地）的离线守门。
+
+    覆盖 2026-10-12 实现期实测踩到的两个坑：
+      (a) 存档 `.md` 缺 frontmatter ⇒ kb 判「解析失败」⇒ 质检 K2 判红、**门禁红**
+          （项目口径：不确定的排除必须显式 `kb_index: false`，不许靠解析失败排除）；
+      (b) 索引里的「不可达」行被误判为「已存档」⇒ 该重试的付费墙 URL 被静默跳过。
+    另含站点样板清洗与正文行计数的基本性质（宁多留噪声，不许删句子）。
+    """
+    import tempfile
+    mod = _load("kbsrc", LANDING / "知识库源存档.py")
+    res = []
+
+    html_md = ("### 财政部微信\n\n  Android下载\n\n* ![](../../images/a.jpg)\n\n"
+               "网站标识码：bm14000001  京ICP备05002860号\n\n"
+               "返回主站\n\n当前位置：首页>政策发布\n\n"
+               "## 关于减半征收证券交易印花税的公告\n\n"
+               "**财政部 税务总局公告2023年第39号**\n\n"
+               "　　为活跃资本市场、提振投资者信心，自2023年8月28日起，证券交易印花税实施减半征收。\n\n"
+               "　　特此公告。\n")
+    cleaned, dropped = mod.clean_md(html_md)
+    res.append(("KB-SRC-01 清洗删掉站点样板行（备案/导航/图片）", dropped >= 4, f"dropped={dropped}"))
+    res.append(("KB-SRC-01 清洗后正文句仍在（宁多留噪声不删句子）",
+                "证券交易印花税实施减半征收" in cleaned and "特此公告" in cleaned,
+                f"chars={len(cleaned)}"))
+    res.append(("KB-SRC-01 正文行计数只数实质内容",
+                mod.content_lines(cleaned) >= 2 and mod.content_lines("* ![](a.jpg)") == 0,
+                f"lines={mod.content_lines(cleaned)}"))
+
+    fm = mod.ensure_md_frontmatter("正文第一行", "标题'带引号", "2026-10-12T00:00:00")
+    res.append(("KB-SRC-01 存档 md 注入 kb_index:false（否则 K2 判解析失败）",
+                fm.startswith("---") and "kb_index: false" in fm and "正文第一行" in fm,
+                f"head={fm.splitlines()[1] if chr(10) in fm else fm[:40]}"))
+    res.append(("KB-SRC-01 已有 frontmatter 不重复注入",
+                mod.ensure_md_frontmatter("---\na: 1\n---\nx", "t", "ts").count("kb_index") == 0,
+                "已带 frontmatter 原样返回"))
+
+    with tempfile.TemporaryDirectory() as td:
+        idx = Path(td) / "README.md"
+        idx.write_text("| 本地文件 | 来源名 | 原始 URL | 状态 |\n|:--|:--|:--|:--|\n"
+                       "| a.md | A | https://x/1 | 已存档（转出 10 字）|\n"
+                       "| — | B | https://y/2 | 不可达（403）|\n", encoding="utf-8")
+        ln_a, f_a, arch_a = mod.index_find_row(idx, "https://x/1")
+        ln_b, f_b, arch_b = mod.index_find_row(idx, "https://y/2")
+        res.append(("KB-SRC-01 已存档行判 archived=True", arch_a and f_a == "a.md",
+                    f"line={ln_a} file={f_a}"))
+        res.append(("KB-SRC-01 「不可达」行不算已存档（须重试抓取）",
+                    ln_b is not None and not arch_b, f"line={ln_b} file={f_b} archived={arch_b}"))
+
+        mod.index_write_row(idx, ln_b, "| b.md | B | https://y/2 | 已存档（转出 20 字）|")
+        txt = idx.read_text(encoding="utf-8")
+        res.append(("KB-SRC-01 重抓写回替换原行、不留重复行",
+                    txt.count("https://y/2") == 1 and "b.md" in txt,
+                    f"count={txt.count('https://y/2')}"))
+        mod.index_write_row(idx, None, "| c.md | C | https://z/3 | 已存档（转出 5 字）|")
+        lines = idx.read_text(encoding="utf-8").splitlines()
+        res.append(("KB-SRC-01 新行追加进表（表尾仍是表格行，未被截断）",
+                    any(l.startswith("| c.md") for l in lines) and lines[-1].startswith("|"),
+                    f"尾行={lines[-1][:28]}"))
+
+    with tempfile.TemporaryDirectory() as td2:                   # 独立场景：不可达行仍在时，新行须插到它之前
+        idx2 = Path(td2) / "README.md"
+        idx2.write_text("| 本地文件 | 来源名 | 原始 URL | 状态 |\n|:--|:--|:--|:--|\n"
+                        "| a.md | A | https://x/1 | 已存档 |\n"
+                        "| — | B | https://y/2 | 不可达（403）|\n", encoding="utf-8")
+        mod.index_write_row(idx2, None, "| n.md | N | https://z/3 | 已存档 |")
+        rows = [l for l in idx2.read_text(encoding="utf-8").splitlines() if l.startswith("|")]
+        i_new = next((i for i, r in enumerate(rows) if r.startswith("| n.md")), -1)
+        i_dash = next((i for i, r in enumerate(rows) if r.startswith("| —")), -1)
+        res.append(("KB-SRC-01 新行插到不可达区之前（已存档区与不可达区不混排）",
+                    0 < i_new < i_dash, f"i_new={i_new} i_dash={i_dash} rows={len(rows)}"))
+
+    res.append(("KB-SRC-01 slug 只留安全字符",
+                mod.slugify("a b/c:d?e", "fb") == "a-b-c-d-e"
+                and mod.slugify("///", "fb") == "fb",
+                mod.slugify("a b/c:d?e", "fb")))
+    res.append(("KB-SRC-01 可转类型覆盖 pdf/html（转换优先的判据面）",
+                {".pdf", ".html", ".htm", ".docx"} <= set(mod.CONVERTIBLE),
+                f"n={len(mod.CONVERTIBLE)}"))
+    return res
+
+
 CASES = {
     "C-1 财务公告流四关键词共写": case_C1_ann_disclosure_multi_keyword,    "C-1b 写后读回核对判据自证": case_C1_merge_readback_guard,
     "C-1c 公告翻页不看 totalpages（修前每日丢尾部）": case_C1c_ann_pagination,
@@ -1441,6 +1523,7 @@ CASES = {
     "GATE-NEW-05 指纹只收定稿日（partial 不进基线）": case_FP05_settled_only,
     "GATE-NEW-07 补齐（行数增加）≠ 源改历史": case_FP07_grown_not_a_rewrite,
     "TE-01 回归网覆盖守门（名单外未覆盖脚本=FAIL）": case_TE01_coverage_inventory,
+    "KB-SRC-01 知识库信源存档守门（md 显式排除 / 不可达需重试 / 样板清洗）": case_KB_SRC01_archive_guards,
     "ETF-CA-01 公司行为事件表（折算/分红派生 + 金标 + 价值连续）": case_ETF_CA_events,
 }
 
