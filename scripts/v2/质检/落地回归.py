@@ -1945,7 +1945,149 @@ def case_EM05_minute_unit_selftest() -> list:
     ]
 
 
+def case_RT_SNAP01_snapshot_channel() -> list:
+    r"""RT-SNAP-01（2026-10-12）：实时快照通道 `实时快照.py`（apps\live 的取数正本）离线判据。
+
+    为什么要有牙：实盘信号台 17:30 前的预演信号全靠它，而它的错法**都是静默的** ——
+    单位错（"手"当"股"）⇒ 成交额闸差 100 倍；单请求超量 ⇒ HTTP 200 但 0 行（none_match）；
+    北交所前缀写错 ⇒ 整块缺；主源（通达信）连上死服务器 ⇒ 恒 0 行而调用方以为"没数据"。
+    故按"纯函数 + 假通道"两步钉住（零联网）。
+    """
+    mod = _load("rtsnap", LANDING / "实时快照.py")
+    res: list = []
+    f = [""] * 88
+    f[1], f[2], f[3], f[4], f[5], f[6] = "浦发银行", "600000", "9.66", "9.54", "9.59", "630383"
+    f[30], f[33], f[34], f[37] = "20261012145042", "9.70", "9.55", "60909"
+    bar = mod.parse_tencent_text('v_sh600000="' + "~".join(f) + '";').get("600000")
+    res.append(("RT-SNAP-01 解析出快照行", bar is not None, f"bar={bool(bar)}"))
+    if bar:
+        res.append(("RT-SNAP-01 单位：手→股 ×100", abs(bar["vol"] - 630383 * 100) < 1e-6,
+                    f"vol={bar['vol']}"))
+        res.append(("RT-SNAP-01 单位：万元→元 ×1e4", abs(bar["amount"] - 60909 * 1e4) < 1e-6,
+                    f"amount={bar['amount']}"))
+        implied = 100.0 * 60909 / 630383          # 100×额(万)/量(手) ≈ 现价 = 字段索引自洽判据
+        res.append(("RT-SNAP-01 字段索引自洽（100×额万/量手≈现价）", abs(implied - 9.66) < 0.02,
+                    f"implied={implied:.4f} vs 9.66"))
+        res.append(("RT-SNAP-01 时间戳透传（partial 判据）", bar["quote_ts"] == "20261012145042",
+                    bar["quote_ts"]))
+    res.append(("RT-SNAP-01 none_match 不当数据",
+                mod.parse_tencent_text('v_pv_none_match="1";') == {}, "空 dict"))
+    f2 = list(f); f2[3] = "0.00"
+    res.append(("RT-SNAP-01 停牌(price<=0) 跳过，不造 0 价",
+                mod.parse_tencent_text('v_sz000001="' + "~".join(f2) + '";') == {}, "空 dict"))
+    res.append(("RT-SNAP-01 北交所前缀 bj（含 920xxx 新段）",
+                mod.tx_symbol("920002.BJ") == "bj920002" and mod.tx_symbol("430047") == "bj430047",
+                f"{mod.tx_symbol('920002.BJ')} / {mod.tx_symbol('430047')}"))
+    res.append(("RT-SNAP-01 沪/深前缀", mod.tx_symbol("600000.SH") == "sh600000"
+                and mod.tx_symbol("000001") == "sz000001", "sh600000 / sz000001"))
+    res.append(("RT-SNAP-01 分批切块",
+                mod.chunks(list(range(10)), 4) == [[0, 1, 2, 3], [4, 5, 6, 7], [8, 9]],
+                str(mod.chunks(list(range(10)), 4))))
+    real = dict(mod.SOURCES)
+
+    def dead(codes, batch, timeout):
+        return {}, {c: "dead" for c in codes}, 1
+
+    def alive(codes, batch, timeout):
+        return {c: {"raw_open": 1.0, "raw_high": 2.0, "raw_low": 0.5, "raw_close": 1.5,
+                    "last_close": 1.4, "vol": 100.0, "amount": 150.0,
+                    "quote_ts": "20261012145042", "source": "fake"} for c in codes}, {}, 1
+    try:
+        mod.SOURCES.update({"mootdx": dead, "tencent": alive})
+        r1 = mod.fetch_snapshot(["600000.SH", "000001.SZ"])
+        res.append(("RT-SNAP-01 主源 0 行 ⇒ 备源兜住",
+                    len(r1["bars"]) == 2 and r1["source"] == "tencent",
+                    f"source={r1['source']} n={len(r1['bars'])}"))
+        mod.SOURCES["tencent"] = dead
+        r2 = mod.fetch_snapshot(["600000.SH"])
+        res.append(("RT-SNAP-01 两源全空 ⇒ bars 空且记账（不静默成“没数据”）",
+                    not r2["bars"] and bool(r2["errors"]),
+                    f"errors={list(r2['errors'].values())[:1]}"))
+    finally:
+        mod.SOURCES.update(real)
+    return res
+
+
+def case_REP01_report_domain() -> list:
+    r"""REP-01（2026-10-12 新增）：研报域（ducklake_rep）落地/汇总离线判据。
+
+    为什么要有牙（下面每条都对应一次**首日实测**的真错法，不是假想）：
+    ① 源 record 里**没有 qType 字段** ⇒ 类别全落「其他」（首轮 79 篇）；
+    ② 路径拼接按紧凑 YYYYMMDD 写死 ⇒ ISO 输入拼出目录 2026--1-0-09；
+    ③ pandas 可空列读回 NaN ⇒ front-matter 写出 aim_price: 'nan'；
+    ④ 派生表 DDL 列名 eps_prev_date 而代码产 prev_date ⇒ 到写库才 BinderException；
+    ⑤ pdf.dfcfw.com 的 EdgeOne 挑战页返回 200 + application/pdf ⇒ 只看状态码会把
+       987 字节 script 存成「PDF」。
+    全程离线（合成 record / 合成挑战页 / 内存 DuckDB），秒级。
+    """
+    import duckdb
+
+    res: list = []
+    sys.path.insert(0, str(ROOT / "scripts" / "v2"))
+    sys.path.insert(0, str(LANDING))
+    import 研报规则 as R
+    import 研报汇总 as SUM
+
+    fails = R.self_test()
+    res.append(("REP-01 口径自检（类别/代码/评级方向/cookie/NaN/渲染）", not fails,
+                ("失败=" + str(fails[:3])) if fails else "全过"))
+
+    path = R.md_paths("2026-10-09", "AP1")[0]
+    res.append(("REP-01 日期归一（ISO/紧凑同解，路径不得出现 2026--）",
+                R.iso_day("2026-10-09") == R.iso_day("20261009") == "2026-10-09"
+                and "2026--" not in str(path), str(path)))
+
+    cats = [R.record_to_row({"infoCode": "x", "_qtype": q, "column": c})["category"]
+            for q, c in ((0, "002004001002"), (1, "002002003002"), (2, "002003001"),
+                         (2, "002001001005004"), (2, "002001002006008"))]
+    res.append(("REP-01 类别映射（个股/行业/晨会/宏观/策略）",
+                cats == ["个股研报", "行业研报", "券商晨会", "宏观研究", "策略报告"], str(cats)))
+
+    txt = R.render_md({"rep_id": "A", "pub_date": "2026-10-12", "title": "t",
+                       "aim_price_t": float("nan"), "eps_this_year": float("nan")},
+                      "x", "pdfium").decode("utf-8")
+    res.append(("REP-01 NaN 归空（front-matter 不得出现 nan / nan/nan）",
+                "'nan'" not in txt and "nan/nan" not in txt,
+                next((ln for ln in txt.splitlines() if ln.startswith("aim_price")), "")))
+
+    chal = ('<script>t=a[_0x649a("0x7")](t,1928986624);'
+            'var e={A:897787281,B:724639575,C:34885945}</script>')
+    res.append(("REP-01 反爬判据：挑战页识别 + cookie 解出 + 真 PDF 不误判",
+                R.is_challenge(chal.encode("utf-8")) and not R.is_challenge(b"%PDF-1.7\n...")
+                and R.edgeone_cookies(chal) == {"__tst_status": "1657312801#", "EO_Bot_Ssid": "1928986624"},
+                str(R.edgeone_cookies(chal))))
+
+    mcon = duckdb.connect()
+    for _n, _ddl in R.DDL.items():
+        mcon.execute(_ddl)
+    mcon.execute("""INSERT INTO rep_master (rep_id, pub_date, org_sname, ts_code, stock_name,
+                    eps_this_year, rating_name, category, title)
+                    VALUES ('A1','2026-10-12','甲证券','600000.SH','浦发银行',1.0,'买入','个股研报','机器人丝杠')""")
+    probe = SUM.derive(SUM.load(mcon, "2026-10-12"), "2026-10-12")
+    probe["rep_eps_revision"] = SUM.eps_revision(mcon, "2026-10-12")
+    bad_cols = {t: [c for c in df.columns if c not in R.ddl_columns(t)]
+                for t, df in probe.items() if [c for c in df.columns if c not in R.ddl_columns(t)]}
+    mcon.close()
+    res.append(("REP-01 派生列名 ⊆ DDL（抓 eps_prev_date/prev_date 这类只在写库才炸的错）",
+                not bad_cols, str(bad_cols) if bad_cols else "5 表列名一致"))
+
+    import subprocess
+    # ⚠️ 路径必须写成 LANDING / "<脚本名>" 字面量：TE-01 覆盖守门就是 grep 这个串
+    # （写成 subprocess + 拼字符串会让「已覆盖」判定看不见 ⇒ 门禁红，实测踩过）。
+    for tag, path in (("研报日更", LANDING / "研报日更.py"),
+                      ("研报汇总", LANDING / "研报汇总.py"),
+                      ("研报质检", QC / "研报质检.py")):
+        r = subprocess.run([sys.executable, str(path), "--self-test"],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
+        t = ((r.stdout or "") + (r.stderr or "")).strip()
+        res.append(("REP-01 %s --self-test rc=0" % tag, r.returncode == 0 and "PASS" in t,
+                    t.splitlines()[-1][:100] if t else ""))
+    return res
+
+
 CASES = {
+    "REP-01 研报域（类别·路径·NaN·反爬·派生列名·三脚本自检）": case_REP01_report_domain,
+    "RT-SNAP-01 实时快照通道（单位/停牌/前缀/failover）": case_RT_SNAP01_snapshot_channel,
     "C-1 财务公告流四关键词共写": case_C1_ann_disclosure_multi_keyword,    "C-1b 写后读回核对判据自证": case_C1_merge_readback_guard,
     "C-1c 公告翻页不看 totalpages（修前每日丢尾部）": case_C1c_ann_pagination,
     "C-1d 投影补「公司名：」前缀（下游无形契约）": case_C1d_projection_title_prefix,

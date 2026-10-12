@@ -57,6 +57,20 @@ GATES = [
     ("公告域质检", [str(ROOT / "scripts" / "v2" / "质检" / "公告质检.py")],
      str(ROOT / "scripts" / "v2" / "质检"),
      "表齐备/ann_id 唯一/逐日账本/markdown 落地/派生一致（**离线**，秒级）", True),
+    # 2026-10-12 新增：研报域（第 8 个在役 lake）—— 权威性与"零漏篇"分开判：
+    # R2 账本核"源声明 vs 实存"、R3 全量核 markdown 落地（含日索引链接数 == 磁盘文件数，
+    # 公告域曾整片刷空）、R5 把派生表重算逐值比对（抓"落地成功但派生是旧的"）、
+    # R7 三处注册表路径级同构（漏 backup.rs 会让数据层锚点看不见研报库）。
+    ("研报域质检", [str(ROOT / "scripts" / "v2" / "质检" / "研报质检.py")],
+     str(ROOT / "scripts" / "v2" / "质检"),
+     "表齐备/rep_id 唯一/逐日账本/markdown 全量落地/派生重算一致/注册表同构（**离线**，秒级）", True),
+    # 2026-10-12 新增（第 30 域）：**日志域质检** —— 日志系统最典型的失效是"静默退化成没有"：
+    # 脚本照跑、终端照滚，而 logs\ 里什么都没留下（接入被回退 / 目录不可写 / 字段被改残 /
+    # 令牌明文进盘 / 无人剪枝撑爆），**T1~T10 与健康检查全都看不见**。判据 L1~L6 每条都有
+    # 必然失败的负例（--self-test 16 项自证能红）。
+    ("日志域质检", [str(ROOT / "scripts" / "v2" / "质检" / "日志质检.py"), "--days", "3"],
+     str(ROOT / "scripts" / "v2" / "质检"),
+     "布局/字段 · 完整性(seq/坏行) · 接入覆盖 · 脱敏 · 保留剪枝 · Rust-Python 跨语言同构", True),
     ("技能体检", [str(ROOT / "scripts" / "v2" / "质检" / "技能体检.py")],
      str(ROOT / "scripts" / "v2" / "质检"), "frontmatter/引用/行数/镜像/手工副本一致", True),
     ("数据层健康检查", [str(ROOT / "scripts" / "v2" / "质检" / "健康检查.py")],
@@ -235,6 +249,16 @@ def scan_verdict(text: str) -> 'tuple[bool, bool]':
     return bool(_WARN_PAT.search(tail)), bool(_SKIP_PAT.search(tail))
 
 
+# ── 统一日志（2026-10-12 接入）：人读 print 照旧（_LOG.tee 先写原流），逐行同时落盘 logs\
+# 契约正本 .agents\docs\日志系统.md（一次进程运行 = 一个 logs\<日期>\<run_id>.jsonl）
+import os as _os_log, sys as _sys_log
+_sys_log.path.insert(0, _os_log.path.dirname(_os_log.path.dirname(_os_log.path.abspath(__file__))))
+from 日志 import setup as _日志setup
+_LOG = _日志setup("门禁")
+_LOG.tee()          # 人读输出字节不变；逐行落盘（上限 20000 行）
+# 本脚本退出码统一由 _LOG.run(main) 落账（见文件末），逐域结构化事件见下方 gate.domain
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="全项目统一门禁（复用各域既有体检脚本）")
     ap.add_argument("--fast", action="store_true", help="跳过数据层全量质检（省 3~5 分钟）")
@@ -272,6 +296,12 @@ def main() -> int:
         tail = [ln.strip() for ln in out_all.splitlines() if ln.strip()][-1:] or ["（无输出）"]
         has_warn, has_skip = scan_verdict(out_all)
         rows.append((name, r.returncode, round(el, 1), why, tail[0][:90], has_warn, has_skip))
+        # 统一日志：逐域一条结构化事件（谁跑多久、rc 几、WARN/SKIP 判读、尾行）
+        # —— 人读表已由 tee 收进日志，这条让它能被 日志.py stats/grep 按域直接筛（域级耗时对比）
+        # quiet=True：人读表已由 tee 收进日志，这条只为机器侧按域筛（别污染门禁的人读表格）
+        _LOG.event("gate.domain", f"{name} rc={r.returncode}", quiet=True,
+                   rc=r.returncode, seconds=round(el, 1), warn=has_warn, skip=has_skip, why=why,
+                   tail=tail[0][:200])
         if r.returncode != 0:
             failed.append((name, r.returncode, out_all))
         elif has_warn:
@@ -315,4 +345,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(_LOG.run(main))          # rc 落账（run.finish）；日志见 logs\<日期>\<run_id>.jsonl

@@ -1,10 +1,10 @@
 # A-data 分钟库
 
-A 股分钟级行情数据库（事实层 Parquet + **七个在役 DuckLake**：业务层 / 财务 / 指数 / 股票池 / 指标 / 加密 / 公告）。**现行系统 = v2 单层**：
+A 股分钟级行情数据库（事实层 Parquet + **八个在役 DuckLake**：业务层 / 财务 / 指数 / 股票池 / 指标 / 加密 / 公告 / 研报）。**现行系统 = v2 单层**：
 
 | 层 | 定位 | 内容 | 覆盖 |
 |:--|:--|:--|:--|
-| **v2 活层** | 生产主线 | `parquet_v2\`（月分区事实层）+ **七个在役 DuckLake**：`ducklake\`（业务层）+ `ducklake_fin\`（财务）+ `ducklake_idx\`（指数日线）+ `ducklake_pools\`（股票池）+ `ducklake_ind\`（指标）+ `ducklake_crypto\`（加密）+ `ducklake_ann\`（公告）| 至最新交易日 |
+| **v2 活层** | 生产主线 | `parquet_v2\`（月分区事实层）+ **八个在役 DuckLake**：`ducklake\`（业务层）+ `ducklake_fin\`（财务）+ `ducklake_idx\`（指数日线）+ `ducklake_pools\`（股票池）+ `ducklake_ind\`（指标）+ `ducklake_crypto\`（加密）+ `ducklake_ann\`（公告）| 至最新交易日 |
 | **回测冻结层**（**已退役删除**，2026-09-29） | 曾为静态冻结（不参与日更） | `ducklake_bt\`（前复权 5/15/30/60min + 日线，**曾 22.16 GB**）——职责由「业务层双视图现场装配 + `parquet_v2\xdxr\` 事件表」承接，见 §1 `ducklake_bt` 行 | — |
 
 > 🗄️ **v1 冻结层已于 2026-09-22 退役删除**（`parquet\1min\` 62.3 GB / 5841 文件 / 3,529,767,283 行、
@@ -29,6 +29,7 @@ A 股分钟级行情数据库（事实层 Parquet + **七个在役 DuckLake**：
 | `ducklake_pools\` | **股票池 lake**（2026-09-29 迁，原 `pools.duckdb` 已于 2026-09-29 删除）：`pools`（池元数据 kind=static/rule + provenance）/ `pool_members`（**区间制成员** valid_from~valid_to）/ `pool_log`（变更留痕）/ 侧表 `index_cons_history`、`np_growth2*_intervals` / 视图 `v_pool_now`；由 `strategy pool` CLI 管理（12 子命令，`--db` 默认即本目录），策略 `CONFIG.universe = ["pool:<名>"]` 一行引用；在役 44 池（2026-10-11 实测；真时点：`all_listed`/`mainboard`/`csi800_mainboard`/中证宽基族 `csi300_pit`·`csi500_pit`·`csi800_pit`·`csi1000_pit`·`csi_a500_pit`/预增池 `np_growth2_mainboard`·`np_growth2v2_mainboard`/**B2 专用池 `b2_lowvol_800`**（2026-10-01：中证800真时点 ∩ 上月末60日波动率∈(1.2%,3%)，月度调仓）/ETF 池族）；逐日成分 = `universe_mode="daily"` → `bars.in_universe`；体检/台账 `scripts\v2\质检\池库体检.py` | 2.4 MB（2026-10-03 实测 40 池 / 77,426 区间行） |　**2026-10-10 追加 ETF 池族**（规则池，参数在 `元数据\etf_pools\`：`etf_all` 2,514 / `etf_liquid` 597 / `etf_industry` 60；2026-10-11 实测共 44 池；数据 = `parquet_v2\etf\`，见 `.agents\docs\ETF域迁移与池子系统.md`）|
 | `ducklake_idx\` + `parquet_v2\index_day\` | **指数日线库**（2026-09-25 新增，2026-09-29 迁 lake）：19 只 = 9 宽基 + 10 中证行业（上证指数 1990-12-19 起）；`idx_day` + `index_universe` + `import_log`；视图 `raw_index_day`、`week_idx` 周K；腾讯 fqkline 免费源，独立库与业务层并行互不影响 | 97,171 行，至 2026-10-09 |
 | `ducklake_crypto\` | **加密库 lake**（2026-10-02 新增，**在役第 6 个 lake**（注册项第 7 条），`key=crypto`）：`kline`（K 线 symbol×freq×ts）/ `funding`（资金费 per-8h）/ `open_interest`（持仓量）/ `long_short`（多空比三口径）/ `taker_ratio`（主动买卖量）/ `symbol_meta`（标的静态信息）/ `import_log`（幂等账本）/ `fingerprint_log`（内容指纹账本，2026-10-04 新增）；Binance U 本位永续免费公共源（**无需 API key**，**必须走代理**）；落地 `scripts\v2\落地\加密日更.py`，CLI `md_tools crypto status\|query\|overview`，质检 `scripts\v2\质检\加密质检.py`（已挂门禁）；**独立成域，不与 A 股混合**——UTC naive 时间、日频 = UTC 日、绩效年化 365（A 股 244），回测走 `strategy backtest --market crypto`。⚠️ 持仓量/多空比/主动买卖量交易所**只保留最近 30 天** | **528 标的 / 13,151,167 K 线行**（**8 张表合计 17,461,107 行**（K 线 13,151,167 = 含 5m/15m/30m）；2026-10-05 实测） |
+| `ducklake_rep\` | **研报库 lake**（2026-10-12 新增，**在役第 8 个 lake**（注册项第 9 条），`key=rep`）：`rep_master`（东财研报中心**全市场按日枚举**，1 行 = 1 篇，唯一键 `rep_id`＝infoCode）/ `rep_import_log`（逐日账本：源声明 `hits` vs 实存）/ `rep_md_index`（正文 markdown 索引）+ 5 张派生（`rep_daily_stats` / `rep_stock_daily` / `rep_org_daily` / `rep_eps_revision` / `rep_theme_daily`）；落地 `scripts\v2\落地\研报日更.py` + `研报汇总.py`，规则层 `scripts\v2\研报规则.py`；正文 markdown 正本 `rep_md\`（+ `rep_sum\` 日汇总）；质检 `scripts\v2\质检\研报质检.py`（R1~R8，已挂门禁）；CLI `md_tools rep status|query|summary|find`；**独立成域**，日更挂 DSH「研报域日更 22:40」独立任务 | 137 篇 / 2 个发布日（2026-10-12 建库当日实测） |
 | `ducklake_ann\` | **公告库 lake**（2026-10-05 新增，**在役第 7 个 lake**（注册项第 8 条），`key=ann`）：`ann_master`（全量公告元数据，1 行 = 1 条，唯一键 `ann_id`＝PDF 文件名数字）/ `ann_import_log`（逐日账本 + **完整性门**：源声明 `totalAnnouncement` vs 实存，容差 0.2%）/ `ann_md_index`（正文 markdown 索引）；落地 `scripts\v2\落地\公告日更.py`（巨潮 cninfo 全量公告，**日更 ⑧c 步**）+ `公告事件派生.py`（**投影** → `ducklake_fin.ann_forecast/ann_express/ann_disclosure`，下游契约不变；旧 `财务公告流.py` 已退役）；**正文 markdown 持久层** `ann_md\<YYYY>\<YYYY-MM-DD>\<ann_id>.md` + 同日 `_index.md`（AI 读一天公告的入口）；质检 `scripts\v2\质检\公告质检.py`（A1~A7，已挂门禁，A7 判**注册表三处同构**）；`md_tools status` 第 9 节 `ann`（只报不判）。⚠️ `pageSize` 硬固定 30/页、**`ann_date` = 源分组日**（≠上传时刻日）、翻页**不能信 `totalpages`**、**单查询最多 100 页/3000 条**（已按 `plate` 三分区绕过） | 2026-10-05 新增；**2026-10-06 交付：111,177 行 / 67 个交易日**（0715~1002 全窗口）、正文 md 2,500 篇、门禁 15 域全绿 |
 | ~~`ducklake_bt\`~~ | **回测冻结 K 线库 —— 已退役删除**（2026-09-29；2026-09-27 新增 → 2026-09-29 迁 lake 并逐表对拍 PASS，**曾 22.16 GB**）：`day_qfq`（2009 起供预热）/ `min5/15/30/60_qfq`（2016 起）+ `qfq_factor` + `stock_universe` + `meta`（`day_qfq` 曾 14,673,637 行 / `min5_qfq` 曾 534,803,390 行，对拍记录 `工作区\数据库DuckLake化_20260929\对拍记录_bt.md`）；口径 `qfq = 后复权 ÷ f_end`（每码全年份因子末值），锚定 2026-09-24。**退役理由**：它冻的是**前复权视图**（不可复现、改区间就改价）；行业做法是冻不可变事实 = 原始价 + 因子 + 公司行为表 —— 事实层 + `ducklake\raw_adj_factor` + `parquet_v2\xdxr\` 已齐备，业务层覆盖更广（分钟 2009-01-05 起）且现场装配 1.6s。建库/验证脚本归档 `工作区\回测复权口径_20260929\_退役归档\`；`bars="kline"` 已 fail fast | 已删除（F 盘可用 624.6 GB） |
 | `报告\回测\` | 回测产物区：`<策略名>\<运行时刻>_<区间>_<模式>\` 每轮 9 件套（metrics/run/report/trades/equity/benchmark/performance.png/decisions/state），检索 `python -m strategy runs list [策略名] [--json]`（**须在 `E:\A-data\apps` 下运行**）；规范正本 `.agents\docs\回测产物规范.md`；不入 git | 2026-09-24 新增 |
@@ -47,7 +48,7 @@ A 股分钟级行情数据库（事实层 Parquet + **七个在役 DuckLake**：
 
 ```python
 import sys; sys.path.insert(0, r"E:\A-data\scripts\v2")
-from lakedb import lake_attach          # 7 个在役 lake 的统一挂载层（注册项八条，含已退役的 bt；ADATA_DB_MODE=legacy 回落旧单体库）
+from lakedb import lake_attach          # 8 个在役 lake 的统一挂载层（注册项九条，含已退役的 bt；ADATA_DB_MODE=legacy 回落旧单体库）
 
 con = duckdb.connect()                  # 内存库；内部 LOAD ducklake + LOAD sqlite
 lake_attach(con, "biz", ro=True, use=True)     # 业务层 → USE biz
@@ -137,13 +138,34 @@ E:\A-data\scripts\md_tools\target\release\md_tools.exe lake-maintain      # ⑨b
 %PY% E:\A-data\scripts\v2\质检\加密质检.py                # ⑩a2 加密域质检（离线 C1~C7，秒级；--online 加抽样对拍）
 %PY% E:\A-data\scripts\v2\质检\健康检查.py                # ⑩b 健康检查（3 秒）
 %PY% E:\A-data\scripts\v2\质检\财务质检.py                # ⑩c 财务链路巡检
-%PY% E:\A-data\scripts\v2\质检\门禁.py --fast             # ⑩d 全项目门禁（`--fast` = **21 个域**（2026-10-11 实测；非快档另有「数据层质检 T1~T10」）：池库体检 / 加密域质检 / 公告域质检 / 技能体检 / 数据层健康检查 / **lake 视图路径** / 财务质检（PIT 事件表）/ 落地脚本回归 / 未定义名检查 / 因子组合层 / 策略层测试（12 套件）/ Rust test / Rust clippy / Rust fmt / 制品新鲜度 / 内容指纹 / 契约兼容性 / 知识库域 / 知识库检索域 / 因子域 / 因子域交付档）
+%PY% E:\A-data\scripts\v2\质检\门禁.py --fast             # ⑩d 全项目门禁（`--fast` = **29 个域**（2026-10-12 实测；非快档另有「数据层质检 T1~T10」）：池库体检 / 加密域质检 / 公告域质检 / 研报域质检 / 技能体检 / 数据层健康检查 / **lake 视图路径** / 财务质检（PIT 事件表）/ 落地脚本回归 / 未定义名检查 / 因子组合层 / 策略层测试（12 套件）/ Rust test / Rust clippy / Rust fmt / 制品新鲜度 / 内容指纹 / 契约兼容性 / 知识库域 / 知识库检索域 / 因子域 / 因子域交付档）
 %PY% E:\A-data\scripts\v2\质检\内容指纹.py --days 5     # ⑩e 内容指纹**写模式**（建档/重基线；⑩d 门禁用 --no-write 只比对）
 ```
 
 - 质检：`run_all.py`（T1~T10，~3 分钟，T8 缺口归因 + T9 口径回归 + T10 统计异常写质量台账）→ 结果写 `_state\质检\`；`健康检查.py`（3 秒）→ `_state\v2_health.json`；`财务质检.py` → `_state\财务\质检.json`
 - 故障自检：`质检\缺口归因.py`（事实层 − 业务层差额是否对平）
 - ⚠️ **重拉已入库日**（腾讯补拉/回溯）后业务层不会自动跟上，修复配方见 `AGENTS.md` 已知陷阱
+
+## 3b. 日志（统一日志系统，2026-10-12 起）
+
+> 契约正本 `.agents\docs\日志系统.md`，驱动技能 `log-cli`。
+> **一次进程运行 = 一个 JSONL 文件**：`logs\<YYYY-MM-DD>\<YYYYMMDD-HHMMSS>-<pid>-<命令>.jsonl`。
+> 人读输出与旧实现**逐字节一致**（`[HH:MM:SS] msg`），落盘与 console 是两个独立 sink；
+> 日更十步写方 + 质检/门禁 + Rust 三个程序（md_tools/strategy/sim_train）**全部接入**。
+> 日志**进 G 盘快照**（`backup.rs::always_copy` 已钉成实拷：追加写文件与旧快照共享 inode 会污染快照）。
+
+```bash
+set PY=E:\A-data\.venv\Scripts\python.exe
+%PY% scripts\v2\日志.py list --days 2             # 这两天跑了什么、rc 几、多久、体积
+%PY% scripts\v2\日志.py stats --days 1            # 汇总 + **失败(rc≠0) / 未收尾(崩溃或被 kill)** 清单
+%PY% scripts\v2\日志.py tail latest -n 30         # 最近一次运行的尾部事件（含结构化字段）
+%PY% scripts\v2\日志.py grep "失败|Error" --days 3
+%PY% scripts\v2\日志.py prune --keep-days 30      # 保留剪枝（默认 dry-run，--yes 才真删）
+```
+
+> 排障顺序：先 `stats` 看**失败/未收尾**，再 `tail <run_id>` 看尾部，最后 `grep` 关键词定位。
+> 环境开关：`ADATA_LOG=0` 关落盘 · `ADATA_LOG_LEVEL=DEBUG|INFO|WARN|ERROR` · `ADATA_LOG_DIR` 换目录 ·
+> `ADATA_CHAIN_ID` 串同一条日更链。判据 = 门禁「日志域质检」（L1~L6，每条都带必然失败的负例）。
 
 ## 4. 脚本清单
 
@@ -166,7 +188,7 @@ Rust 引擎源码改动后：`%PY% scripts\md_tools\build.py build --release`（
    确需 glob 时用 `*.parquet` 并排除名字含 `.tmp` 的半成品。⚠️ 历史文案写的 `?????????.parquet`
    （9 个 `?`）与实际命名脱节 —— 事实层是 `parquet_v2\1min\<YYYY-MM>\<YYYY-MM-DD>.parquet`，
    照字面 glob 会**扫不到任何文件**（静默漏数据）；2026-10-01 全项目 review 更正。
-2. **写入互斥**：lake 注册项八条（在役 7 个 = biz/fin/idx/pools/ind/crypto/ann；**`bt` 目录已于 2026-09-29 退役删除**，注册项暂留）
+2. **写入互斥**：lake 注册项八条（在役 8 个 = biz/fin/idx/pools/ind/crypto/ann/rep；**`bt` 目录已于 2026-09-29 退役删除**，注册项暂留）
    MVCC 并发，读者可在写入期间查询；
    但**同一 catalog 是 SQLite WAL 单写者**——两个写入方勿并发。只有 `ADATA_DB_MODE=legacy`
    回落旧单体 `.duckdb` 时才有「写时独占 / 常驻只读挡写方」。

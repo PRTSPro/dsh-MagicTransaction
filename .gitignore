@@ -87,6 +87,13 @@ apps/sim_train_rs/tests/fixtures/data/journal.jsonl.seq
 # ---- 本地令牌(2026-09-26 审查 P0-3 出库;*.local 永不入库) ----
 *.local
 
+# ---- 统一日志落盘层（2026-10-12 起）----
+# 运行日志是**运行产物**：不入 git（体量 + 噪音），但**进 G 盘快照**（用户 2026-10-12 明确定）。
+# ⚠️ 用 `logs/*` 而不是 `logs/`：后者会让 git 不进该目录，`!logs/README.md` 放行即失效
+#    （同下方"工作区"那条的 Git 语义）。契约见 .agents\docs\日志系统.md。
+logs/*
+!logs/README.md
+
 # ---- 元数据/中证调样公告(2026-09-26 用户定:抓取数据产物 41MB 不入 git,留盘) ----
 元数据/中证调样公告/
 
@@ -96,3 +103,11 @@ apps/sim_train_rs/tests/fixtures/data/journal.jsonl.seq
 # 只留目录说明 README.md —— 它是资产文档，不是数据。
 ann_md/*
 !ann_md/README.md
+
+# ---- 研报正文 markdown 持久层与日汇总（2026-10-12）----
+# 与 ann_md/ 同待遇：rep_md 正文 markdown（持久层/AI 可读）与 rep_sum 日汇总都是**派生数据资产**，
+# 不入 git，备份走 G 盘整仓快照（md_tools backup snapshot）；只留目录说明 README.md。
+rep_md/*
+!rep_md/README.md
+rep_sum/*
+!rep_sum/README.md
