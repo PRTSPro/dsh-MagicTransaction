@@ -88,6 +88,18 @@ step backtest 自动管线（payload 带 strategy/bars 时）：
   python -m strategy study trades --run <run目录> [--bars base.parquet] [--out x.csv] [--json]
       run 产物 trades.json → FIFO 买卖对（持有时间/盈亏清单/胜率）
 
+
+参数寻优（2026-10-12；移植自 CHESHI optimize/ 并按本仓口径重写）：
+  python -m strategy sweep --spec <spec.json> [--limit N] [--dry-run] [--no-oos]
+                            [--keep-inputs] [--out-root DIR] [--json]
+  python -m strategy sweep --self-test
+      spec：{strategy, period:{start,end}, grid:{参数:[候选值…]}, oos?:{start,end},
+             metric?（缺省 window_sharpe）, pool?/universe?, bars?, capital?, max_combos?}
+      流程：网格扫描 → 逐参数边际效应/平坦区/稳定性 → 推荐「已测值中距平坦区中点最近者」
+            → OOS 只验证（同时跑推荐组与 train 峰顶组做对照）→ 落 _sweep/<批次>/ 三件产物。
+      ⚠️ 平坦区 = 向零方向放宽 5%（修掉 CHESHI 在负指标上恒为单点的符号 bug）；
+         train 调参 / OOS 只验证；单组大中间件跑完即删，decisions 保留可重放。
+
 后处理验证集（2026-10-11；移植自 CHESHI bt/ 工具箱，口径本地化见 verify.py 头部）：
   python -m strategy verify metrics      --run <run目录> [--annual-days N] [--json]
   python -m strategy verify significance --run <run目录> [--n-perm N] [--n-boot N] [--seed S] [--json]
@@ -250,6 +262,8 @@ def _print_human(cmd: str, data: dict[str, Any]) -> None:
               f"回撤 {-(m.get('max_drawdown') or 0) * 100:.2f}%")
         if data.get("out_csv"):
             print(f"  明细 {data['out_csv']}")
+    elif cmd == "sweep":
+        _print_sweep(data)
     elif cmd.startswith("verify"):
         _print_verify(data)
     elif cmd == "runs list":
@@ -299,6 +313,62 @@ def _vpct(v: Any, signed: bool = True) -> str:
 
 def _vnum(v: Any, digits: int = 3) -> str:
     return "—" if not isinstance(v, (int, float)) else f"{v:.{digits}f}"
+
+
+def _print_sweep(data: dict[str, Any]) -> None:
+    """sweep 的人读视图（与 --json 同一份数据；界面层零业务逻辑）。"""
+    def _g(v: Any) -> str:
+        if v is None:
+            return "—"
+        if isinstance(v, bool):
+            return "True" if v else "False"
+        return f"{v:g}" if isinstance(v, (int, float)) else str(v)
+
+    if data.get("dry_run"):
+        p = data["plan"]
+        print(f"sweep 计划（dry-run）  {p['strategy_name']}")
+        print(f"  区间 {p['period']['start']}~{p['period']['end']}"
+              + (f"   样本外 {p['oos']['start']}~{p['oos']['end']}" if p.get("oos") else "   样本外 无"))
+        print(f"  排序指标 {p['metric']}   池 {p.get('universe') or '（策略 CONFIG）'}")
+        print("  网格 " + "   ".join(f"{k}×{v}" for k, v in p["grid_sizes"].items())
+              + f"  ⇒ 组合 {p['combos']}（上限 {p['max_combos']}）")
+        if p.get("overflow"):
+            print(f"  ⚠ 超上限 {p['overflow']} 组 —— 缩小网格或调大 spec.max_combos，否则拒跑")
+        return
+    plan, an = data["plan"], data["analysis"]
+    print(f"sweep  {plan['strategy_name']}   批次 {data['batch']}")
+    print(f"  区间 {plan['period']['start']}~{plan['period']['end']}   指标 {an['metric']}"
+          f"   组合 {an['n_total']}（成功 {an['n_ok']} / 可用 {an['n_usable']}）"
+          f"   用时 {data.get('seconds')}s"
+          + ("   ⚠ limited（只跑了前 N 组）" if data.get("limited") else ""))
+    print("  " + _pad("参数", 16) + _pad("最佳值", 10) + _pad("平坦区", 16)
+          + _pad("推荐值", 10) + _pad("稳定性", 8) + "边际（值:指标）")
+    for p in an["params"]:
+        i = an["params"][p]
+        marg = "  ".join(f"{_g(v)}:{_g(m)}" for v, m in (i.get("marginal") or []))
+        fr = "—" if not i.get("flat_region") else f"{_g(i['flat_region'][0])}~{_g(i['flat_region'][1])}"
+        print("  " + _pad(p, 16) + _pad(_g(i.get("best")), 10) + _pad(fr, 16)
+              + _pad(_g(i.get("recommended")), 10) + _pad(_g(i.get("stability")), 8) + marg[:60])
+    n_fail = an["n_total"] - an["n_ok"]
+    if n_fail:
+        print(f"  ⚠ 失败 {n_fail} 组（原因见产物 rows[].error）")
+    oos = data.get("oos")
+    if oos:
+        print(f"  样本外 {oos['period']['start']}~{oos['period']['end']}（只验证、不改参）")
+        for label, key in (("推荐组", "recommended"), ("峰顶组", "peak")):
+            blk = oos.get(key)
+            if blk:
+                m = blk["metrics"]
+                print(f"    {label}   窗口夏普 {_vnum(m.get('window_sharpe'), 4)}   "
+                      f"总收益 {_vpct(m.get('window_total_return'))}   "
+                      f"回撤 {_vpct(m.get('window_max_drawdown'), False)}   成交 {m.get('trades')}")
+        if oos.get("verdict"):
+            print(f"    判读：{oos['verdict']}")
+    else:
+        print("  ⚠ 无样本外证据（未配 spec.oos 或 --no-oos）—— 不得据此宣称稳健")
+    art = data.get("artifacts") or {}
+    if art.get("report"):
+        print(f"  产物 {art['report']}")
 
 
 def _print_verify(data: dict[str, Any]) -> None:
@@ -459,6 +529,8 @@ def main(argv: list[str] | None = None) -> int:
             return _study(argv[1:], cmd, as_json)
         if len(argv) >= 2 and argv[0] == "verify":
             return _verify(argv[1:], cmd, as_json)
+        if argv and argv[0] == "sweep":
+            return _sweep(argv[1:], cmd, as_json)
         if argv and argv[0] == "snapshot":
             return _snapshot(argv[1:], cmd, as_json)
         if argv and argv[0] == "backtest":
@@ -939,6 +1011,73 @@ def _study(args: list[str], cmd: str, as_json: bool) -> int:
         data.pop("pairs", None)          # 人读/JSON 不带全量明细（CSV 里有）
     else:
         raise BadArgs(f"未知 study 子命令 {act}（events/trades）")
+    _ok(cmd, data, as_json)
+    return 0
+
+
+def _sweep(args: list[str], cmd: str, as_json: bool) -> int:
+    r"""参数寻优（sweep）—— 网格扫描 → 平坦区稳健推荐 → 样本外只验证（2026-10-12）。
+
+    移植自 CHESHI optimize/ 并按本仓口径重写（修掉原版平坦区的符号 bug 等，见 sweep.py 头部）；
+    单组不落产物区（只留 decisions 可重放），整批落 报告\回测\<策略>\_sweep\<批次>\。
+    """
+    if args and args[0] == "--self-test":
+        from .sweep import _self_test
+        return _self_test()
+    spec = ""
+    limit = 0
+    out_root = ""
+    dry = no_oos = keep_inputs = False
+    i = 0
+    while i < len(args):
+        k = args[i]
+        if k in ("--spec", "--limit", "--out-root"):
+            v = _get(args, k, i)
+            if k == "--spec":
+                spec = v
+            elif k == "--out-root":
+                out_root = v
+            else:
+                try:
+                    limit = int(v)
+                except ValueError:
+                    raise BadArgs(f"--limit 须为整数，得到 {v!r}") from None
+            i += 2
+        elif k == "--dry-run":
+            dry = True
+            i += 1
+        elif k == "--no-oos":
+            no_oos = True
+            i += 1
+        elif k == "--keep-inputs":
+            keep_inputs = True
+            i += 1
+        elif k.startswith("-"):
+            raise BadArgs(f"未知参数 {k}")
+        else:
+            raise BadArgs(f"多余的位置参数 {k!r}")
+    if not spec:
+        raise BadArgs("sweep 缺少 --spec <spec.json>（python -m strategy --help）")
+    from . import sweep as S
+    if dry:
+        data = S.sweep(spec, dry_run=True)
+        data["kind"] = "dry"
+        _ok(cmd, data, as_json)
+        return 0
+
+    def _prog(done: int, total: int, row: dict) -> None:
+        if as_json:
+            return
+        flag = "✓" if row.get("ok") else "✗"
+        m = (row.get("metrics") or {}).get("window_sharpe")
+        print(f"  [{done}/{total}] {flag} {_short(row.get('params'))}"
+              f"{'' if row.get('ok') else '  ' + str(row.get('error'))[:80]}"
+              f"{f'  窗口夏普 {m:.4f}' if isinstance(m, (int, float)) else ''}"
+              f"  {row.get('seconds')}s", file=sys.stderr)
+
+    data = S.sweep(spec, limit=limit or None, with_oos=not no_oos,
+                   keep_inputs=keep_inputs, out_root=out_root or None, progress=_prog)
+    data["kind"] = "result"
     _ok(cmd, data, as_json)
     return 0
 

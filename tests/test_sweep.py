@@ -1,0 +1,236 @@
+# -*- coding: utf-8 -*-
+r"""参数寻优（sweep）测试：spec 校验 / 网格展开 / 平坦区符号（含全负回归）/ 类别与布尔 /
+推荐值必为已测值 / 编排（**打桩管线**，不跑真回测）/ OOS 只验证 / 产物 / CLI 契约。
+
+跑法：%PY% E:\A-data\apps\strategy\tests\test_sweep.py
+真实端到端（真回测，慢）不进本套件：用 python -m strategy sweep --spec <真 spec> 手工跑一次。
+"""
+from __future__ import annotations
+
+import io
+import json
+import os
+import sys
+import tempfile
+from contextlib import redirect_stdout
+from pathlib import Path
+
+sys.path.insert(0, r"E:\A-data\apps")
+
+from strategy import cli, sweep as S  # noqa: E402
+
+PASS = FAIL = 0
+
+
+def ok(desc: str, cond: bool, detail: object = "") -> None:
+    global PASS, FAIL
+    if cond:
+        PASS += 1
+        print(f"  [PASS] {desc}")
+    else:
+        FAIL += 1
+        print(f"  [FAIL] {desc}  {detail}")
+
+
+def _cli(argv: list[str]) -> tuple[int, str]:
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        rc = cli.main(argv)
+    return rc, buf.getvalue()
+
+
+def _spec(tmp: str, name: str = "spec.json", **over) -> str:
+    strat = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                         "examples", "ashare", "b2_foundation.py")
+    body = {
+        "strategy": strat,
+        "period": {"start": "20240116", "end": "20260630"},
+        "grid": {"x": [0.3, 0.5, 0.7]},
+    }
+    body.update(over)
+    # ⚠️ 每个用例用**不同文件名**：否则后面的用例会把 spec.json 覆盖掉，
+    # 使前面创建的路径指向新内容（本仓自测抓到过：全失败用例读到了 81 组合的 spec）
+    p = os.path.join(tmp, name)
+    Path(p).write_text(json.dumps(body, ensure_ascii=False), encoding="utf-8")
+    return p
+
+
+def main() -> int:
+    print("[1] spec 校验（fail loudly，不静默）")
+    with tempfile.TemporaryDirectory() as td:
+        good = S.load_spec(_spec(td))
+        ok("合法 spec 可读", good["metric"] == S.DEFAULT_METRIC and good["max_combos"] == 60, good["metric"])
+        cases = [
+            ({"grid": {}}, "空网格"),
+            ({"grid": {"x": []}}, "空值列表"),
+            ({"strategy": ""}, "缺策略"),
+            ({"strategy": r"Z:\nope.py"}, "策略文件不存在"),
+            ({"period": {"start": "20241301", "end": "20260630"}}, "非法日历日"),
+            ({"period": {"start": "2024011", "end": "20260630"}}, "日期位数不足"),
+            ({"metric": "no_such"}, "未知指标"),
+            ({"max_combos": 0}, "max_combos < 1"),
+            ({"bogus_key": 1}, "未知键"),
+            ({"oos": {"start": "20260630", "end": "20240116"}}, "oos 起止颠倒"),
+        ]
+        for over, name in cases:
+            try:
+                S.load_spec(_spec(td, **over))
+                ok(f"{name} ⇒ BadArgs", False, "没报错")
+            except Exception as e:  # noqa: BLE001
+                ok(f"{name} ⇒ BadArgs", type(e).__name__ == "BadArgs", f"{type(e).__name__}: {e}")
+
+    print("[2] 网格展开（确定性顺序）")
+    combos = S.expand_grid({"a": [1, 2], "b": ["x", "y"]})
+    ok("笛卡尔积数量", len(combos) == 4, combos)
+    ok("键按声明序、末键最快",
+       [c["b"] for c in combos] == ["x", "y", "x", "y"] and [c["a"] for c in combos] == [1, 1, 2, 2], combos)
+
+    print("[3] 平坦区（含负指标回归 —— 修 CHESHI 的符号 bug）")
+    ms = [0.80, 1.00, 1.05, 0.95, 0.70]
+    ok("正指标：多点平坦区", S.flat_region(ms, 2, 0.05) == (1, 2), S.flat_region(ms, 2, 0.05))
+    ms_neg = [-1.20, -0.96, -0.95, -1.05, -1.30]
+    ok("负指标：多点平坦区（原版此处恒为单点）",
+       S.flat_region(ms_neg, 2, 0.05) == (1, 2), S.flat_region(ms_neg, 2, 0.05))
+    ok("对照：CHESHI 原式在负指标上无邻居达标",
+       all(not (ms_neg[i] >= ms_neg[2] * 0.95) for i in (1, 3)))
+    # best_idx 必须是真实 argmax（means=[1,2,3] ⇒ 2）：thr=2.85 ⇒ 左邻 2.0 不达标 ⇒ 单点
+    ok("平坦区严格按 5% 衰减（2.0→3.0 的落差 50% 不放过）",
+       S.flat_region([1.0, 2.0, 3.0], 2, 0.05) == (2, 2), S.flat_region([1.0, 2.0, 3.0], 2, 0.05))
+
+    print("[4] 逐参数分析")
+    def row(p: dict, m) -> dict:
+        return {"ok": True, "params": p, "metrics": {"window_sharpe": m}}
+
+    an = S.analyze([row({"p": 1.0}, 1.0), row({"p": 2.0}, 2.0), row({"p": 3.0}, 3.0)], ["p"],
+                   "window_sharpe")
+    ok("稳定性 = 1 − CV（ddof=0）⇒ 0.592", abs(an["params"]["p"]["stability"] - 0.592) < 1e-9,
+       an["params"]["p"]["stability"])
+    ok("推荐值是已测值", an["params"]["p"]["recommended"] in (1.0, 2.0, 3.0), an["params"]["p"])
+    ok("peak 与 recommended 都可查", an["peak"]["p"] == 3.0 and an["recommended"]["p"] is not None, an)
+
+    an_c = S.analyze([row({"mode": "a"}, 0.2), row({"mode": "b"}, 0.9), row({"mode": "c"}, 0.5)],
+                     ["mode"], "window_sharpe")
+    ok("类别参数：不崩 + 取最优组 + 无平坦区",
+       an_c["params"]["mode"]["recommended"] == "b" and an_c["params"]["mode"]["flat_region"] is None,
+       an_c["params"]["mode"])
+    an_b = S.analyze([row({"flag": True}, 0.7), row({"flag": False}, 0.3)], ["flag"], "window_sharpe")
+    ok("布尔参数：推荐更好的那一组（原版并列会推 False）",
+       an_b["params"]["flag"]["recommended"] is True, an_b["params"]["flag"])
+    def row_d(p: dict, m: float) -> dict:
+        return {"ok": True, "params": p, "metrics": {"window_max_drawdown": m}}
+
+    an_l = S.analyze([row_d({"d": 0.1}, 0.1), row_d({"d": 0.2}, 0.2)], ["d"], "window_max_drawdown")
+    ok("越小越好的指标：推荐最小回撤", an_l["params"]["d"]["recommended"] == 0.1, an_l["params"]["d"])
+    an_n = S.analyze([row({"p": 1.0}, 1.0), {"ok": True, "params": {"p": 2.0},
+                                             "metrics": {"window_sharpe": None}},
+                      {"ok": False, "params": {"p": 3.0}, "error": "boom", "metrics": {}}],
+                     ["p"], "window_sharpe")
+    ok("None/失败行被剔除且计数可见",
+       an_n["n_total"] == 3 and an_n["n_ok"] == 2 and an_n["n_usable"] == 1, an_n)
+
+    print("[5] 编排（打桩管线，不跑真回测）")
+    import strategy.pipeline as PIPE
+    real = PIPE.run_backtest_pipeline
+    state = {"oos_mult": 1.0, "calls": 0}
+
+    def fake(pl):
+        state["calls"] += 1
+        x = float(pl["params_override"].get("x", 0.0))
+        base = 1.0 - abs(x - 0.5) * 2.0                       # x=0.5 最优，0.3/0.7 对称
+        is_oos = "2027" in str(pl["start"])
+        v = base * (state["oos_mult"] if is_oos else 1.0)
+        # 收益必须**有波动**：常数日收益 ⇒ std=0 ⇒ 窗口夏普恒 None（所有行都会被判不可用）
+        eq = [("2024-01-01", 100.0)]
+        for i in range(1, 30):
+            step = 0.002 if i % 3 else -0.0012
+            eq.append((f"2024-01-{i+1:02d}", eq[-1][1] * (1.0 + step * (1.0 if v > 0 else -1.0))))
+        return {"perf": {"sharpe": v, "annualized": v, "total_return": 0.01, "max_drawdown": 0.005,
+                         "annual_days": 244.0, "obs": 29},
+                "stats": {"trades": 3, "rejects": 0, "win_rate": 0.5},
+                "equity": eq, "out_dir": pl["out_dir"],
+                "effective_params": {"fill_mode": pl.get("fill_mode")}}
+
+    PIPE.run_backtest_pipeline = fake
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            out = os.path.join(td, "sweepout")
+            sp = _spec(td, name="main.json", oos={"start": "20270101", "end": "20270630"})
+            r = S.sweep(sp, out_root=out)
+            ok("跑满网格", r["analysis"]["n_ok"] == 3 and state["calls"] == 5, (r["analysis"], state["calls"]))
+            ok("推荐组 = 平坦区内的已测值", r["analysis"]["recommended"]["x"] in (0.3, 0.5, 0.7),
+               r["analysis"]["recommended"])
+            arts = r["artifacts"]
+            ok("三件产物落盘", all(os.path.exists(arts[k]) for k in ("sweep", "recommended", "report")), arts)
+            md = Path(arts["report"]).read_text(encoding="utf-8")
+            ok("report.md 含口径纪律段与样本外段",
+               "口径与纪律" in md and "样本外验证" in md and "只验证" in md, md[:200])
+            rec = json.loads(Path(arts["recommended"]).read_text(encoding="utf-8"))
+            ok("recommended.json 可 JSON 解析且有推荐组", rec["recommended"].get("x") is not None, rec)
+            ok("OOS 两端都跑（推荐组 + 峰顶组对照或同组对照）",
+               r["oos"] and r["oos"].get("recommended") and r["oos"].get("verdict"), r.get("oos"))
+
+            # OOS 只验证：把 OOS 指标改坏，推荐组必须一字不变
+            rec_before = json.dumps(r["analysis"]["recommended"], sort_keys=True)
+            state["oos_mult"] = -9.0
+            r2 = S.sweep(sp, out_root=out + "_2")
+            ok("OOS 只验证：OOS 结果改坏后推荐组不变",
+               json.dumps(r2["analysis"]["recommended"], sort_keys=True) == rec_before,
+               (rec_before, r2["analysis"]["recommended"]))
+            state["oos_mult"] = 1.0
+
+            r3 = S.sweep(sp, out_root=out + "_3", limit=2)
+            ok("limit 只跑前 N 组并标 limited", r3["limited"] and len(r3["rows"]) == 2, len(r3["rows"]))
+
+            d = S.sweep(sp, dry_run=True)
+            ok("dry-run 不跑回测、只出计划", d["dry_run"] and d["plan"]["combos"] == 3, d["plan"])
+
+            # 组合数超上限 ⇒ 拒跑
+            try:
+                S.sweep(_spec(td, name="big.json", grid={"x": list(range(1, 10)), "y": list(range(1, 10))},
+                              max_combos=5), out_root=out + "_4")
+                ok("超 max_combos ⇒ BadArgs", False, "没报错")
+            except Exception as e:  # noqa: BLE001
+                ok("超 max_combos ⇒ BadArgs", type(e).__name__ == "BadArgs", f"{type(e).__name__}: {e}")
+
+            # 全失败 ⇒ StrategyError（且错误可见）
+            def boom(pl):
+                raise ValueError("合成失败")
+            PIPE.run_backtest_pipeline = boom
+            try:
+                S.sweep(sp, out_root=out + "_5")
+                ok("全组失败 ⇒ StrategyError", False, "没报错")
+            except Exception as e:  # noqa: BLE001
+                from strategy.errors import StrategyError
+                ok("全组失败 ⇒ StrategyError 子类 + code=rejected（rc=1，不是内部错误 rc=3）",
+                   isinstance(e, StrategyError) and getattr(e, "code", "") == "rejected",
+                   f"{type(e).__name__}: {e}")
+            PIPE.run_backtest_pipeline = fake
+    finally:
+        PIPE.run_backtest_pipeline = real
+
+    print("[6] CLI 契约")
+    with tempfile.TemporaryDirectory() as td:
+        sp = _spec(td)
+        rc, out = _cli(["sweep", "--spec", sp, "--dry-run", "--json"])
+        env = json.loads(out)
+        ok("dry-run --json：rc=0 + schema=1 + 计划",
+           rc == 0 and env["schema"] == 1 and env["ok"] and env["data"]["plan"]["combos"] == 3, out[:160])
+        rc2, out2 = _cli(["sweep", "--spec", sp, "--dry-run"])
+        ok("dry-run 人读含网格与组合数", rc2 == 0 and "dry-run" in out2 and "组合 3" in out2, out2[:200])
+        rc3, _ = _cli(["sweep"])
+        ok("缺 --spec ⇒ rc=2", rc3 == 2, rc3)
+        rc4, _ = _cli(["sweep", "--spec", sp, "--bogus"])
+        ok("未知参数 ⇒ rc=2", rc4 == 2, rc4)
+        rc5, _ = _cli(["sweep", "--spec", os.path.join(td, "nope.json"), "--dry-run", "--json"])
+        ok("spec 不存在 ⇒ rc=2 + bad_args",
+           rc5 == 2 and json.loads(_cli(["sweep", "--spec", os.path.join(td, "nope.json"),
+                                         "--dry-run", "--json"])[1])["error"]["code"] == "bad_args", rc5)
+        rc6, _ = _cli(["sweep", "--self-test"])
+        ok("--self-test ⇒ rc=0", rc6 == 0, rc6)
+
+    print("\n结果：PASS=" + str(PASS) + " FAIL=" + str(FAIL))
+    return 1 if FAIL else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

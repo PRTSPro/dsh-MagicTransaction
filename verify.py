@@ -228,6 +228,21 @@ def _dw(rets: list[float]) -> float | None:
     return num / den if den > 0 else None
 
 
+def sortino_of_returns(rets: list[float], annual_days: float) -> float | None:
+    """标准目标下行偏差口径的 Sortino —— **单一来源**（verify 与 sweep 共用，禁止两套算式）。
+
+    = 算术年化 / (下行偏差 × √N)，下行偏差 = sqrt(mean(min(r,0)²))（**全部观测**，MAR=0）。
+    无下跌日 ⇒ None（分母为 0，不返回 0/inf）。
+    """
+    if not rets:
+        return None
+    mean = sum(rets) / len(rets)
+    dd = math.sqrt(sum(min(r, 0.0) ** 2 for r in rets) / len(rets))
+    if dd <= 0:
+        return None
+    return mean * annual_days / (dd * math.sqrt(annual_days))
+
+
 def _sharpe(rets: list[float], annual_days: float) -> float | None:
     if len(rets) < 2:
         return None
@@ -271,10 +286,7 @@ def ext_metrics(run_dir: str, annual_days: float | None = None) -> dict[str, Any
     # 对 [+2%,−1%,+3%,−2%] 给 11.22（标准口径 7.10，高 1.58×，且比值随样本变），
     # 且「亏损日 < 2」直接返回 0 ⇒ 只亏一天的策略 Sortino 显示 0（比真值更差、看着像最烂）。
     downside = [r for r in rets if r < 0.0]
-    dd_dev = (math.sqrt(sum(min(r, 0.0) ** 2 for r in rets) / len(rets)) if rets else None)
-    sortino = None
-    if arith is not None and dd_dev and dd_dev > 0:
-        sortino = arith * nd / (dd_dev * math.sqrt(nd))
+    sortino = sortino_of_returns(rets, nd)     # 单一来源（sweep 也用同一函数）
     calmar = (geom / mdd) if (geom is not None and mdd and mdd > 0) else None
     sterling = (geom / avg_dd) if (geom is not None and avg_dd and avg_dd > 0) else None
 
