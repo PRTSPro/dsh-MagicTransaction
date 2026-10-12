@@ -106,6 +106,16 @@ def _t_two_sided_p(t: float, df: float) -> float:
     return float(min(max(_betai(df / 2.0, 0.5, df / (df + t * t)), 0.0), 1.0))
 
 
+def _ffill_only(s):
+    """股本快照 → 逐日：**只用 ≤ 当日的快照**（ffill；禁止 bfill）。
+
+    🔴 2026-10-12 review L7-02（medium）：原先 ffill().bfill() —— bfill 会把**未来快照**回填到更早的
+    日期（显式前视，实测 19/1003 只受影响、最长 92 天）；而股本变动不小（Q1→Q2 有 11.4% 标的
+    变动 >5%、p99 +116%）。本函数是**纯函数**，便于被自检钉住（注入回 ffill+bfill 必须红）。
+    """
+    return s.ffill()
+
+
 def newey_west(x, max_lags: int | None = None):
     """(se, t, p, lags)：Bartlett 核 NW 稳健标准误。
 
@@ -391,6 +401,16 @@ def _self_test() -> int:
         ok = ok and cond
 
     print("因子统计 自检：")
+    # L7-02：股本快照只用**≤ 当日**（禁止 bfill —— 那会把未来股本用到过去）
+    import pandas as _pd
+    _s = _pd.Series([10.0, None, None, 20.0, None])
+    _f = _ffill_only(_s)
+    chk("股本快照 ffill-only：[10,None,None,20,None] ⇒ [10,10,10,20,20]",
+        list(_f) == [10.0, 10.0, 10.0, 20.0, 20.0], list(_f))
+    _s2 = _pd.Series([None, None, 30.0, None])
+    _f2 = _ffill_only(_s2)
+    chk("**首个快照之前保持 NaN**（bfill 会拿未来数填上 ⇒ 本判据即验牙）",
+        bool(_f2.isna().iloc[0]) and bool(_f2.isna().iloc[1]) and float(_f2.iloc[2]) == 30.0, list(_f2))
     rng = np.random.default_rng(20261012)
 
     # ── NW：正自相关下 SE 必须**大于**朴素 SE（否则稳健性没生效）
@@ -613,9 +633,19 @@ def run_panel(start: str, end: str, limit: int, as_json: bool = False) -> int:
     #    **前后向填充**（股本变动慢，可接受的近似；首跑 turn20 全 NaN 就是这么来的 ——
     #    而 dropna() 会把整张面板清空、C2 期数变 0，两个症状同源）。
     fs = df["free_shares"].notna().mean()
-    df["free_shares"] = df.groupby("ts_code")["free_shares"].transform(
-        lambda x: x.ffill().bfill())
+    # 🔴 2026-10-12 review L7-02：原先 **ffill().bfill()** —— bfill 会把**未来的股本快照**回填到
+    #    更早的日期 ⇒ 显式前视（实测 1003 只里有 19 只被 bfill 影响，最长 92 天）。股本变动不小
+    #    （Q1→Q2 有 11.4% 的标的变动 >5%、p99 +116%）⇒ 这不是"可忽略的近似"。
+    #    改为**只用 ≤ 当日**的快照（ffill），并报出「距最近快照的天数」上限，让读者知道陈旧度。
+    df["free_shares"] = df.groupby("ts_code")["free_shares"].transform(_ffill_only)
     df.attrs["free_shares_coverage"] = float(fs)
+    # 陈旧度：该行用的快照日期距当日的交易日数（仅统计有值的行）
+    _snap = df["free_shares"].notna()
+    df["_fs_snap_idx"] = np.where(_snap, np.arange(len(df)), np.nan)
+    df["_fs_snap_idx"] = pd.Series(df["_fs_snap_idx"]).groupby(df["ts_code"]).transform(
+        lambda x: pd.Series(x).ffill())
+    df.attrs["free_shares_max_stale_days"] = int(
+        (np.arange(len(df)) - df["_fs_snap_idx"].to_numpy(dtype=float)).max()) if _snap.any() else None
     df["turn"] = (df["vol"] / df["free_shares"]).replace([np.inf, -np.inf], np.nan)
     df["turn20"] = df.groupby("ts_code")["turn"].transform(lambda s: s.rolling(20).mean())
     for k in (1, 5, 10, 20):
@@ -645,6 +675,10 @@ def run_panel(start: str, end: str, limit: int, as_json: bool = False) -> int:
            "pit_membership_filter": bool(pit_membership),
            "window": [s, e], "codes": int(df["ts_code"].nunique()), "rows": int(len(df)),
            "free_shares_raw_coverage": round(float(df.attrs.get("free_shares_coverage", 0)), 4),
+           # 股本快照陈旧度（交易日数）：em_valuation 只有 13 个快照日 ⇒ 换手率分母最大可能陈旧这么久
+           "free_shares_max_stale_days": df.attrs.get("free_shares_max_stale_days"),
+           "free_shares_口径": ("只用 ≤ 当日的快照（ffill，**禁止 bfill**）—— bfill 会把未来股本用到过去"
+                                "（L7-02）；股本变动不小：实测 Q1→Q2 有 11.4% 标的变动 >5%、p99 +116%"),
            "c1": {}, "c2": {}, "c4": {}}
     out_c4: dict = {}
     rows_txt = []

@@ -149,17 +149,41 @@ def _jump_sentinel(df, spec: dict, prev_close: dict[str, float], events: set,
             susp.add(code)
     gaps: dict[str, int] = {}
     try:
+        from datetime import date as _date
+
+        def _cal_days(d8: str) -> int:       # YYYYMMDD → 儒略日序（**日历差**，不是数值相减）
+            return _date(int(d8[:4]), int(d8[4:6]), int(d8[6:8])).toordinal()
+
         tmp = df[[code_col, date_col]].copy()
         tmp["_d"] = tmp[date_col].astype(str).str.replace("-", "", regex=False)
         tmp = tmp.sort_values([code_col, "_d"])
-        gaps = {str(k): int(g.iloc[-1]) - int(g.iloc[0])
-                for k, g in tmp.groupby(code_col)["_d"]}
+        # 🔴 2026-10-12 review L6-03：原先 `int(末) - int(首)` 是**数值相减** —— 跨月批次会算出
+        #    20261009-20260924=85 ⇒ 所有标的被判「长间隔」而整体豁免（实测 300/300 超限仍 bad=0）。
+        #    改为日历日差（等价语义：>20 天）。
+        gaps = {str(k): _cal_days(str(g["_d"].iloc[-1])) - _cal_days(str(g["_d"].iloc[0]))
+                for k, g in tmp.groupby(code_col)}
     except Exception:                    # noqa: BLE001 —— 间隔算不出来不阻断判据
         gaps = {}
     dates_by_code: dict[str, set] = {}
     for code, d in zip(df[code_col].astype(str), df[date_col].astype(str)):
         dates_by_code.setdefault(code, set()).add(str(d).replace("-", ""))
 
+    # 🔴 L6-03：prev_close 与批内 close **必须同空间**（都后复权或都原始价）。实测按文档口径
+    # 传「原始价 prev_close」而批内是后复权 close 时，比值 = 复权因子 ⇒ 4192/5206 只误报
+    # （比值均值 10.09、最大 10055）。用**批内中位比值**判定空间是否自洽：偏离 1 太远即判口径问题，
+    # 而不是把 4000 多只都报成跳变（那会训练人忽略哨兵）。
+    ratios_pre = [cur[k] / float(prev_close[k]) for k in cur
+                  if prev_close.get(k) and float(prev_close.get(k, 0)) > 0 and cur[k] > 0]
+    # 只在**足够大**的批次上用中位比值判空间（小夹具里"中位比值"就是被检的那个跳变本身）
+    if len(ratios_pre) >= 50:
+        ratios_pre.sort()
+        med_ratio = ratios_pre[len(ratios_pre) // 2]
+        if not (0.9 <= med_ratio <= 1.1):
+            return ("jump_sentinel", False,
+                    f"口径不一致：批内 close 与 prev_close 不在同一空间（中位比值 {med_ratio:.4f}）"
+                    f"—— 请统一为后复权或原始价（本仓缺省双视图：信号用后复权、撮合用 raw_*）",
+                    {"median_ratio": round(med_ratio, 4), "checked": len(cur),
+                     "hint": "prev_close 原始价 vs close 后复权 是典型误配（比值=复权因子）"})
     bad = []
     for code, c in cur.items():
         p = prev_close.get(code)
@@ -176,7 +200,10 @@ def _jump_sentinel(df, spec: dict, prev_close: dict[str, float], events: set,
             reason = "长间隔(>20 天缺行)"
         elif mode == "raw" and any((code, d) in events for d in dates_by_code.get(code, ())):
             reason = "除权除息事件(原始价模式)"
-        elif bars_seen.get(code, 0) <= new_stock_bars:
+        elif bars_seen.get(code, 0) <= new_stock_bars and not prev_close.get(code):
+            # 🔴 L6-03：原先只看「批次内 bar 数 ≤ 5」⇒ **单日全市场批次**里每只都满足，
+            #    全部被判"新股首期"而豁免（实测注入 50 只 close×3 仍然 10 项全过 rc=0）。
+            #    新股的定义必须是"**上一交易日没有它**"：给了 prev_close 就不是新股。
             reason = "新股首期"
         if reason is None:
             bad.append((code, round(float(p), 4), round(c, 4), round(ratio, 4), board_of(code)))
@@ -419,8 +446,15 @@ def _self_test() -> int:
     chk("北交所 +25% **不**报（30% 限内）", "jump_sentinel" not in rr2.failures, rr2.to_dict()["items"][-1])
     rr = gate_batch(jump_case(5.0, vol=0.0), sp2, complete=True, prev_close=base_prev)
     chk("停牌复牌（批次内 vol=0）⇒ 豁免", "jump_sentinel" not in rr.failures, rr.to_dict()["items"][-1])
+    # 🔴 L6-03：新股的**定义**是「上一交易日没有它」= 不在 prev_close 里；
+    #    原先只看「批次内 bar 数 ≤5」⇒ 单日全市场批次里每只都"是"新股、哨兵恒过（实测注入 50 只
+    #    close×3 仍 10 项全过 rc=0）。下面两条夹具互为反面，钉住新语义。
+    rr = gate_batch(jump_case(5.0, bars=3), sp2, complete=True, prev_close={})
+    chk("真·新股（不在 prev_close 里）⇒ 豁免", "jump_sentinel" not in rr.failures,
+        rr.to_dict()["items"][-1])
     rr = gate_batch(jump_case(5.0, bars=3), sp2, complete=True, prev_close=base_prev)
-    chk("新股首期（bar 数 <= 5）⇒ 豁免", "jump_sentinel" not in rr.failures, rr.to_dict()["items"][-1])
+    chk("**有 prev_close 时不再豁免**（bar 数少 ≠ 新股；单日全市场批次的假绿根源）",
+        "jump_sentinel" in rr.failures, rr.to_dict()["items"][-1])
     sp_raw = {**sp2, "mode": "raw"}
     ev = {("600000.SH", "20261006")}
     rr = gate_batch(jump_case(5.0), sp_raw, complete=True, prev_close=base_prev, events=ev)

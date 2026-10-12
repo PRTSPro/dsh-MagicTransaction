@@ -1401,7 +1401,7 @@ def case_ETF_CA_events() -> list:
 #: 逐脚本离线用例仍是待补缺口（见审查报告 §3 TE-01），清掉一个就从名单摘一个。
 KNOWN_UNCOVERED = frozenset({
     "ETF日更.py", "中证成分区间重建.py", "中证调样公告落地.py", "交易日历刷新.py",
-    "公告PDF归档.py", "分钟备用通道.py", "分钟腾讯日更.py", "复权因子xdxr.py",
+    "公告PDF归档.py", "分钟备用通道.py", "复权因子xdxr.py",
     "复权因子落地.py", "指数成分月度落地.py", "日切片落地.py", "派生频率落地.py",
     "知识库元数据增强.py", "知识库入库.py", "财务公告流.py", "财务指标工厂.py",
     "财务数据落地.py", "财务时点事件落地.py",
@@ -1815,9 +1815,14 @@ def case_EM02_cyq_chips() -> list:
     with_fs = [("20260101", 10.0, 10.1, 10.05, 1e6, 1e8, None),
                ("20260102", 10.0, 10.2, 10.1, 2e6, None, None)]
     rows, meta = mod.load_rows(_FakeCon(with_fs), "600000.SH", "20260101", "20260102")
-    res.append(("EM-02 缺股本日按最近可用值回填并计数（换手 = vol/流通股本）",
-                meta["fallback_days"] == 1 and abs(rows[0]["turnover"] - 1e6 / 1e8) < 1e-12,
-                f"fallback={meta['fallback_days']} turnover0={rows[0]['turnover']}"))
+    # 2026-10-12 L5-01：回填口径由「窗口末值」改为 **as-of（≤ 当日最近快照）**，
+    # meta 键相应改为 asof_backfilled_days（旧名 fallback_days 保留为别名）。
+    res.append(("EM-02 缺股本日按 **as-of** 最近快照回填并计数（换手 = vol/流通股本）",
+                meta["asof_backfilled_days"] == 1 and meta["max_stale_days"] == 1
+                and abs(rows[0]["turnover"] - 1e6 / 1e8) < 1e-12
+                and abs(rows[1]["turnover"] - 2e6 / 1e8) < 1e-12,          # 用 ≤ 当日 的 1e8，而非未来值
+                f"backfilled={meta['asof_backfilled_days']} stale={meta['max_stale_days']} "
+                f"turn1={rows[1]['turnover']}"))
 
     # (d) 不变量（换成"支撑集/均价"这类**成立**的断言）
     m = mod.cyq_series(mk([10, 10, 20], turn=1.0))
@@ -1920,6 +1925,26 @@ def case_EM04_unit_repair() -> list:
     return out
 
 
+def case_EM05_minute_unit_selftest() -> list:
+    """EM-05：写盘路径「分钟腾讯日更」的自检进回归网（L7-03）。
+
+    为何要单列：该脚本的 _vol_to_shares 是 CRITICAL-01（科创板 ×100）的根因函数，
+    自检第 ⑦ 例对它**有牙**（打回恒 ×100 ⇒ rc=1），但原先它被登记在 KNOWN_UNCOVERED 里、
+    门禁链**从不执行**它 ⇒ 退化回 ×100 时所有域照绿（只有第 27 域 M4 事后兜底）。
+    本用例离线跑 --self-test 并断言 rc=0 + 判读为 PASS。
+    """
+    import subprocess
+    mod = LANDING / "分钟腾讯日更.py"
+    r = subprocess.run([sys.executable, str(mod), "--self-test"], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
+    txt = ((r.stdout or "") + (r.stderr or "")).strip()
+    return [
+        ("EM-05 分钟腾讯日更 --self-test 全过（含第⑦例：科创板量不得 ×100 / 主板 ×100）",
+         r.returncode == 0 and ("判读：PASS" in txt or "全部通过" in txt),
+         (txt.splitlines()[-1][:120] if txt else "")),
+    ]
+
+
 CASES = {
     "C-1 财务公告流四关键词共写": case_C1_ann_disclosure_multi_keyword,    "C-1b 写后读回核对判据自证": case_C1_merge_readback_guard,
     "C-1c 公告翻页不看 totalpages（修前每日丢尾部）": case_C1c_ann_pagination,
@@ -1949,6 +1974,7 @@ CASES = {
     "EM-02 筹码分布 CYQ（固定网格/股本回填/换手单位/不变量）": case_EM02_cyq_chips,
     "EM-03 行业分类维表（build/四判据/时点性诊断/负例）": case_EM03_industry_dim,
     "EM-04 分钟单位修正（科创板 ×100 回修 / 幂等 / --only-extra 安全阀）": case_EM04_unit_repair,
+    "EM-05 写盘路径「分钟腾讯日更」自检进回归网（L7-03）": case_EM05_minute_unit_selftest,
 }
 
 

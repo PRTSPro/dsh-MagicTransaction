@@ -74,27 +74,53 @@ def j_m3_coverage(rows, drop: float = 0.03, top: int = 5) -> dict:
         prev, cur = rows[i - 1][1], rows[i][1]
         if prev and cur < prev * (1 - drop):
             bad.append((rows[i][0], cur, prev, 1 - cur / prev))
+    # 结构化键（YYYY-MM-DD）—— 注意 rows 里的日期可能已是 ISO（"2026-09-21"）也可能是紧凑
+    # （"20260921"），先归一化再去格式化，否则会切出 "2026--0-9-21" 这种键、例外永远匹配不上
+    def _iso(d) -> str:
+        s = str(d).replace("-", "")
+        return f"{s[:4]}-{s[4:6]}-{s[6:]}"
+
+    iso = [_iso(b[0]) for b in bad]
     return {"id": "M3", "level": "FAIL" if bad else "PASS", "n": len(rows), "bad": len(bad),
             "worst": (max((b[3] for b in bad), default=None)),
             "examples": [f"{b[0]} {b[2]}→{b[1]} (−{b[3]:.1%})" for b in bad[:top]],
+            "hit_keys": iso,                                       # 行级例外匹配（L6-02）
             "why": f"标的总数骤减 > {drop:.0%}：{len(bad)} 天" if bad else f"{len(rows)} 天覆盖稳定"}
 
 
-def j_m4_price_consistency(rows, lo: float = 0.5, hi: float = 2.0, tol: float = 0.02) -> dict:
+def j_m4_price_consistency(rows, lo: float = 0.5, hi: float = 2.0, tol: float = 0.02,
+                           day_tol: float = 0.20) -> dict:
     """M4：逐标的 amount /(vol × 原始价) 应≈1（VWAP 与收盘价同量级）。
-    rows = [(ts_code, d8, ratio)] —— 单边错 100 倍时该比值会变成 ~0.01 或 ~100。"""
+    rows = [(ts_code, d8, ratio)] —— 单边错 100 倍时该比值会变成 ~0.01 或 ~100。
+
+    🔴 2026-10-12 review L6-04：原先只按**全窗口占比**判（容差 2%）⇒ 块级单边 ×100 被稀释：
+    实测全市场单日 ×100 = 1.05%、科创板连续 9 个交易日 ≈ 1.11%，都 <2% 而不报，中位数还被
+    其余行钉在 1.0003。现补**逐日**判据（任一天内超界占比 > day_tol 即 FAIL）—— 这才对应
+    「某天/某板块被系统性写错」的实际形态，与 M1/M2/M3 的「任一行/任一天即红」一致。
+    """
     vals = sorted(r[2] for r in rows if r[2] and r[2] > 0)
     if not vals:
-        return {"id": "M4", "level": "SKIP", "n": 0, "bad": 0, "why": "无可用行"}
+        return {"id": "M4", "level": "SKIP", "n": 0, "bad": 0, "why": "无可用行", "hit_keys": []}
     med = vals[len(vals) // 2]
     bad = [r for r in rows if r[2] and (r[2] < lo or r[2] > hi)]
     frac = len(bad) / max(1, len(rows))
-    lvl = "FAIL" if (frac > tol or med < lo or med > hi) else "PASS"
+    by_day: dict = {}
+    for r in rows:
+        d = str(r[1])
+        st = by_day.setdefault(d, [0, 0])
+        st[1] += 1
+        if r[2] and (r[2] < lo or r[2] > hi):
+            st[0] += 1
+    bad_days = {d: c / n for d, (c, n) in by_day.items() if n >= 50 and c / n > day_tol}
+    lvl = "FAIL" if (frac > tol or med < lo or med > hi or bad_days) else "PASS"
     return {"id": "M4", "level": lvl, "n": len(rows), "bad": len(bad), "median": round(med, 4),
             "bad_frac": round(frac, 4),
+            "bad_days": {d: round(v, 4) for d, v in sorted(bad_days.items())[:5]},
+            "hit_keys": sorted(bad_days),
             "examples": [f"{r[0]} {r[1]} {r[2]:.3f}" for r in bad[:5]],
-            "why": (f"量价不自洽：中位比 {med:.3f}、超界占比 {frac:.1%}（阈值 {tol:.0%}）"
-                    if lvl == "FAIL" else f"中位比 {med:.3f}、超界 {frac:.1%} 在容差内")}
+            "why": (f"量价不自洽：中位比 {med:.3f}、全窗超界 {frac:.1%}（阈值 {tol:.0%}）、"
+                    f"逐日超界 {sorted(bad_days)[:3]}（阈值 {day_tol:.0%}/日）"
+                    if lvl == "FAIL" else f"中位比 {med:.3f}、全窗超界 {frac:.1%}、逐日超界 0 天 在容差内")}
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -153,14 +179,27 @@ KNOWN: dict[str, str] = {
 
 
 def _apply_known(judges: list) -> list:
+    """**行级**例外：只摘掉命中登记键的**那一行**；同判据的其它命中保持 FAIL。
+
+    🔴 2026-10-12 review L6-02：原先只要任一行命中登记键就把**整条判据**降成 WARN ⇒
+    同判据里的**新异常被一并吞掉**（打桩实测：M3 上「已登记 09-21」+「新的 10-08 −4.0%」
+    两条并存时整条降 WARN、run() 仍 ok=true rc=0）。现按 judges 返回的 hit_keys 做差集。
+    """
     for j in judges:
-        hits = [e for e in j.get("examples", [])]
-        keys = [k for k in KNOWN if k.startswith(j["id"] + ":")
-                and any(k.split(":", 1)[1][-8:] in e or k.split(":", 1)[1] in e for e in hits)]
-        if keys and j["level"] == "FAIL":
+        pref = str(j["id"]) + ":"
+        keys = [k for k in KNOWN if k.startswith(pref)]
+        hit = [str(k) for k in (j.get("hit_keys") or [])]
+        matched = [k for k in keys if any(k.split(":", 1)[1] == h for h in hit)]
+        rest = [h for h in hit if not any(k.split(":", 1)[1] == h for k in keys)]
+        if not matched:
+            continue
+        j["known"] = [{"key": k, "why": KNOWN[k], "hit": k.split(":", 1)[1]} for k in matched]
+        if rest:
+            j["why"] += ("｜⚠ 已登记例外 " + str(len(matched)) + " 条；**另有未登记命中** "
+                         + str(rest[:5]) + " ⇒ 仍判 FAIL")
+        else:
             j["level"] = "WARN"
-            j["known"] = [{"key": k, "why": KNOWN[k]} for k in keys]
-            j["why"] += "｜⚠ 已登记例外：" + "；".join(KNOWN[k] for k in keys)
+            j["why"] += "｜⚠ 全部命中均已登记例外（" + "；".join(KNOWN[k] for k in matched) + "）"
     return judges
 
 
@@ -173,8 +212,12 @@ def run(days: int = 90) -> dict:
     return {"schema": 1, "ok": not fails, "command": "量级合理性",
             "window": data["window"],
             "data": {"judges": judges, "n_fail": len(fails)},
-            "why": ("判读：FAIL " + str(len(fails)) + " 项（" +
-                    "；".join(j["id"] for j in fails) + "）" if fails else "判读：PASS（4 项判据全过）")}
+            # 判读行必须带门禁 scan_verdict 认的前缀（总体/结论/verdict/==>），否则 WARN 不进判读列
+            "why": ("==> 量级合理性 FAIL " + str(len(fails)) + " 项（"
+                    + "；".join(str(j["id"]) for j in fails) + "）" if fails
+                    else "==> 量级合理性 PASS（4 项判据全过"
+                         + ("；含已登记例外 " + str(sum(1 for j in judges if j.get("known"))) + " 项）"
+                            if any(j.get("known") for j in judges) else "）"))}
 
 
 def _self_test() -> int:
@@ -186,6 +229,30 @@ def _self_test() -> int:
         ok = ok and cond
 
     print("量级合理性 自检：")
+    # L6-02：已登记例外不得吞掉同判据的**新**异常（行级例外）
+    _jk = _apply_known([{"id": "M3", "level": "FAIL", "hit_keys": ["2026-09-21"],
+                        "examples": [], "why": ""}])
+    chk("已登记例外单独命中 ⇒ 降 WARN", _jk[0]["level"] == "WARN", _jk[0]["level"])
+    _jm = _apply_known([{"id": "M3", "level": "FAIL", "hit_keys": ["2026-09-21", "2026-10-08"],
+                        "examples": [], "why": ""}])
+    chk("例外 + 新异常并存 ⇒ 必须仍判 FAIL（不被整条吞掉）",
+        _jm[0]["level"] == "FAIL" and "另有未登记命中" in _jm[0]["why"],
+        (_jm[0]["level"], _jm[0]["why"][:70]))
+    _jn = _apply_known([{"id": "M3", "level": "FAIL", "hit_keys": ["2026-10-08"],
+                        "examples": [], "why": ""}])
+    chk("只有新异常（无登记）⇒ FAIL 且不标 known",
+        _jn[0]["level"] == "FAIL" and "known" not in _jn[0], _jn[0].get("known"))
+    # L6-04：块级单边 ×100 在全窗占比 <2% 时也须由**逐日**判据抓出
+    _rows_m4 = [("X%d.SH" % i, "20261009", 1.0) for i in range(2000)]
+    _rows_m4 += [("BAD%d.SH" % i, "20261010", 100.0) for i in range(30)]
+    _rows_m4 += [("Y%d.SH" % i, "20261010", 1.0) for i in range(30)]
+    _m4d = j_m4_price_consistency(_rows_m4)
+    chk("逐日判据：单日 50% 超界（全窗仅 1.46% < 2%）也必须 FAIL",
+        _m4d["level"] == "FAIL" and "20261010" in _m4d.get("bad_days", {}),
+        (_m4d["level"], _m4d.get("bad_frac"), _m4d.get("bad_days")))
+    _m4ok = j_m4_price_consistency([("X%d.SH" % i, "2026100%d" % (i % 3 + 1), 0.95 + i * 1e-5)
+                                    for i in range(3000)])
+    chk("逐日判据不误报（正常分布）", _m4ok["level"] == "PASS", _m4ok.get("bad_days"))
     # M1：注入一条 231% 的科创板行（2026-10-09 事故真值）
     r1 = j_m1_amt_over_mcap([("600519.SH", "20261009", 0.015), ("688806.SH", "20261009", 2.3128)])
     chk("M1 抓到 231% 的成交额/流通市值", r1["level"] == "FAIL" and r1["bad"] == 1, r1)

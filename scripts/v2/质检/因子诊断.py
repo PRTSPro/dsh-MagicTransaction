@@ -55,6 +55,18 @@ from 因子统计 import _spearman, newey_west          # noqa: E402  （同一 
 # C5：分组缩尾（镜像 pandas quantile 线性插值）
 # ══════════════════════════════════════════════════════════════════
 
+def _sma_avail(x, span: int):
+    """移动平均：**前置不足处用已观测部分的均值**（docstring 口径，2026-10-12 review L4-02 落实）。
+
+    span 之前：cumsum[0..i] / (i+1)；span 之后：cumsum 差分 / span（与 np.convolve 逐位相同）。
+    """
+    c = np.cumsum(x)
+    n = np.arange(1, x.size + 1)
+    tail = np.concatenate(([0.0], c[:-span])) if x.size > span else np.zeros(x.size)
+    num = np.where(n >= span, c - tail, c)
+    return num / np.minimum(n, span)
+
+
 def winsorize(a, ql: float = 0.01, qh: float = 0.99):
     """极值缩尾：超出 [q_low, q_high] 分位的值截到分位点。
 
@@ -63,7 +75,10 @@ def winsorize(a, ql: float = 0.01, qh: float = 0.99):
     """
     x = np.asarray(a, dtype=float)
     ok = ~np.isnan(x)
-    if ok.sum() < 3:
+    # 🔴 2026-10-12 review L4-03：原先 ok.sum() < 3 直接原样返回 ⇒ n=2 时**偏离**本函数声明的
+    #    「镜像 pandas quantile」（实测 mine [1,2] vs pandas [1.01,1.99]）。numpy 的 linear 插值在
+    #    n=1/2 与 pandas 完全一致，故只在**全 NaN** 时短路，其余交给 quantile。
+    if ok.sum() == 0:
         return x.copy()
     lo, hi = np.quantile(x[ok], ql), np.quantile(x[ok], qh)
     out = x.copy()
@@ -164,10 +179,12 @@ def market_breadth(con, start: str, end: str) -> list:
                     "state": classify_state(ratio, nh_nl)})
     dif = np.array(diff_hist, dtype=float)
     if dif.size:
-        for i in (18, 38):                                          # 19/39 窗口的前置不足处用可得部分
-            pass
-        sma19 = np.convolve(dif, np.ones(19) / 19, mode="full")[:dif.size]
-        sma39 = np.convolve(dif, np.ones(39) / 39, mode="full")[:dif.size]
+        # 🔴 2026-10-12 review L4-02：原先直接 convolve/span —— 分子只累加**可得**观测、
+        #    分母恒 19/39 ⇒ 前 18/38 行的值被系统性夸大（实测起点=库起点时 i=17 得 +179.8，
+        #    而「可得观测均值」是 +0.0）。原 docstring 说「前置不足处用可得部分」，代码里却是个空循环。
+        #    现按 docstring 实现：前 span-1 行用**已观测部分的均值**；span 之后与卷积逐位相同。
+        sma19 = _sma_avail(dif, 19)
+        sma39 = _sma_avail(dif, 39)
         ema19, ema39 = _ema(dif, 19), _ema(dif, 39)
         for i, rec in enumerate(out):
             rec["mc_osc_sma"] = float(sma19[i] - sma39[i])
@@ -321,27 +338,40 @@ def run_panel(start: str, end: str, as_json: bool = False) -> int:
     s = f"{start[:4]}-{start[4:6]}-{start[6:8]}"
     e = f"{end[:4]}-{end[4:6]}-{end[6:8]}"
     # 宇宙：csi800_pit 真时点（别名 pool 单数；valid_to IS NULL = 仍在池）
+    # 🔴 2026-10-12 review L4-01：口径曾是「**终点仍在池**」（valid_from ≤ 起点 且 valid_to ≥ 终点）
+    #    却标注为「真时点」—— 与 因子统计.py 的 L3-02 同一缺陷类，实测 587 只 vs 真·出现过 **1003** 只
+    #    （排除 41.5%，且被排的正是期间被调出的成分）。现改为「出现过」+ 逐日 EXISTS 过滤成员。
     uni = None
+    pit_membership = False
     try:
         lake_attach(con, "pools", ro=True, use=False)
         uni = [r[0] for r in con.execute("""
             SELECT DISTINCT ts_code FROM pool.pool_members
              WHERE pool='csi800_pit' AND CAST(valid_from AS DATE) <= CAST(? AS DATE)
                AND (valid_to IS NULL OR CAST(valid_to AS DATE) >= CAST(? AS DATE))""",
-            [s, e]).fetchall()]
+            [e, s]).fetchall()]
+        pit_membership = bool(uni)
     except Exception:                                     # noqa: BLE001
         uni = None
-    note = "csi800_pit 真时点"
+    note = f"csi800_pit 真时点（窗口内出现过 {len(uni)} 只，逐日按有效区间过滤）" if pit_membership else "csi800_pit 真时点"
     if not uni:
         uni = [r[0] for r in con.execute("""
             SELECT ts_code FROM day_adj WHERE trade_date BETWEEN CAST(? AS DATE) AND CAST(? AS DATE)
              GROUP BY ts_code ORDER BY SUM(amount) DESC LIMIT 300""", [s, e]).fetchall()]
         note = "成交额前 300（流动性宇宙，有存活/前视偏差）"
     ph = ",".join("?" for _ in uni)
+    member_pred = ""
+    if pit_membership:                                    # 逐日成分过滤（否则窗口内被调出的票仍在样本里）
+        member_pred = """
+           AND EXISTS (SELECT 1 FROM pool.pool_members m
+                        WHERE m.pool = 'csi800_pit' AND m.ts_code = d.ts_code
+                          AND CAST(m.valid_from AS DATE) <= d.trade_date
+                          AND (m.valid_to IS NULL OR CAST(m.valid_to AS DATE) >= d.trade_date))"""
     df = con.execute(f"""
         SELECT d.ts_code, strftime(d.trade_date,'%Y%m%d') AS d8, d.close
           FROM day_adj d
          WHERE d.ts_code IN ({ph}) AND d.trade_date BETWEEN CAST(? AS DATE) AND CAST(? AS DATE)
+         {member_pred}
          ORDER BY d.ts_code, d.trade_date""", uni + [s, e]).df()
     breadth = market_breadth(con, start, end)
     con.close()
