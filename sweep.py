@@ -489,7 +489,12 @@ def _report_md(payload: dict[str, Any]) -> str:
             if plan.get("oos") else ""),
          f"- 排序指标：{an['metric']} —— " + METRICS[an["metric"]],
          f"- 组合：{plan['combos']}（成功 {an['n_ok']} / 可用 {an['n_usable']}）　网格："
-         + "，".join(f"{k}×{v}" for k, v in plan["grid_sizes"].items()),
+         + "，".join(f"{k}×{v}" for k, v in plan["grid_sizes"].items())
+         # 2026-10-12 review L2-02：--limit 截断原先只写进 sweep.json ⇒ report.md 读起来
+         # 像「6 组里 4 组失败」，recommended.json 更没有任何痕迹、会被当成完整网格结论。
+         + (f"　⚠️ **本批为截断扫描**：只跑了前 {payload.get('scanned', plan['combos'])} 组"
+            f"（全网格 {payload.get('combos_total', plan['combos'])} 组）⇒ 推荐/峰顶只在跑过的组里产生，"
+            f"未扫到的参数值没有任何证据" if payload.get("limited") else ""),
          f"- 生成：{payload['generated_at']}", "",
          "## 逐参数推荐", "",
          "| 参数 | 类型 | 最佳值 | 平坦区 | 推荐值 | 稳定性 | 边际（值:指标） |",
@@ -561,6 +566,12 @@ def _write_artifacts(out_root: str, payload: dict[str, Any]) -> dict[str, str]:
     rec_p = os.path.join(out_root, "recommended.json")
     Path(rec_p).write_text(json.dumps({
         "schema": 1, "generated_at": payload["generated_at"],
+        # L2-02：把「是否截断 / 实扫多少组 / 全网格多少组」一并落进 recommended.json，
+        # 免得下游拿一份冒烟批次的推荐当完整网格结论喂 --params
+        "limited": bool(payload.get("limited")),
+        "scanned": payload.get("scanned"),
+        "combos_total": payload.get("combos_total"),
+        "grid_scanned": payload.get("grid_scanned"),
         "strategy": payload["plan"]["strategy"], "batch": payload["batch"],
         "metric": payload["analysis"]["metric"],
         "recommended": payload["analysis"]["recommended"],
@@ -675,6 +686,11 @@ def sweep(spec_path: str, *, limit: int | None = None, dry_run: bool = False,
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "batch": batch,
         "limited": limited,
+        # L2-02：截断时必须能追溯「实扫了什么」—— 只写 limited=true 读不出被砍掉了哪些取值
+        "scanned": len(rows),
+        "combos_total": len(expand_grid(spec["grid"])),
+        "grid_scanned": {k: sorted({r["params"].get(k) for r in rows}, key=lambda x: (x is None, x))
+                         for k in spec["grid"]},
         "spec": spec,
         "plan": plan,
         "five": {"fill_mode": spec.get("fill_mode") or "next_open",
@@ -788,13 +804,24 @@ def overfit_guard(train_metric: float | None, oos_metric: float | None, metric: 
     hi = _higher_is_better(metric)
     gap = (train_metric - oos_metric) if hi else (oos_metric - train_metric)
     absolute = ("sharpe" in (metric or "").lower())
-    thr = sharpe_gap if absolute else (abs(train_metric) * rel_gap)
+    # 🔴 2026-10-12 review L2-03：非 Sharpe 类的相对阈值原先只用 |IS| 定标 ⇒
+    #    IS≈0（盈亏平衡/总收益类）时 thr→0，闸门对**任何**微小退化都报警（实测
+    #    overfit_guard(0.002,-0.5)=warn，thr=0.001 形同虚设）⇒ 长期假告警会训练人忽略它。
+    #    改为 max(|IS|,|OOS|,eps) 定标；两者都≈0 时退回绝对口径并显式标 basis。
+    eps = 1e-9
+    scale = max(abs(train_metric), abs(oos_metric))
+    if absolute:
+        thr, basis = sharpe_gap, "absolute(Sharpe 0.5)"
+    elif scale < eps:
+        thr, basis = sharpe_gap, "absolute(fallback: IS≈OOS≈0，相对阈值无意义)"
+    else:
+        thr, basis = scale * rel_gap, f"relative({rel_gap:.0%} of max(|IS|,|OOS|))"
     if gap > thr:
         lvl, why = ("fail" if absolute else "warn"), f"超过阈值 {_fmt(thr)}"
     else:
         lvl, why = "ok", f"未超阈值 {_fmt(thr)}"
     return {"level": lvl, "gap": round(gap, 6), "threshold": round(thr, 6),
-            "basis": "absolute(Sharpe 0.5)" if absolute else "relative(50%)",
+            "basis": basis,
             "verdict": f"IS {_fmt(train_metric)} → OOS {_fmt(oos_metric)}，退化 {_fmt(gap)}：{why}"
                        + ("（E1.9：疑似严重过拟合）" if lvl != "ok" else "")}
 
@@ -808,46 +835,90 @@ def neighborhood_guard(rows: list[dict[str, Any]], analysis: dict[str, Any], met
     宁可放宽口径也要给出可判读的数字，但**不许**假装它是严格邻域。
     """
     rec = analysis.get("recommended") or {}
+    peak = analysis.get("peak") or {}
     hi = _higher_is_better(metric)
     rows_ok = [r for r in rows if r.get("ok") and _metric_of(r, metric) is not None]
-    detail, worst_all, used_fallback = {}, None, False
+    detail, used_fallback, uncovered = {}, False, []
+    # ① 先为每个数值维定窗（含 0 值绝对窗）——「单维」与「盒式」两种口径共用
+    windows: dict[str, tuple[float, float]] = {}
     for p, v in rec.items():
         vv = _num(v)
-        if vv is None or abs(vv) < 1e-12:
+        vals_p = sorted({_num(r["params"].get(p)) for r in rows_ok
+                         if _num(r["params"].get(p)) is not None})
+        if vv is None:
+            detail[p] = {"recommended": v, "skipped": "非数值参数"}
             continue
-        lo, hi_v = vv * (1 - rel), vv * (1 + rel)
-        subset = [r for r in rows_ok
-                  if r["params"].get(p) == v and all(k == p or r["params"].get(k) == rec.get(k)
-                                                     for k in rec)]
-        strict = [r for r in subset]
-        # 严格邻域 = 其余参数等于推荐值、p 在 ±rel 内（含推荐值本身）
+        if len(vals_p) < 2:
+            detail[p] = {"recommended": v, "skipped": "该维在网格上只有 1 个取值 ⇒ 无邻域可比"}
+            uncovered.append(p)
+            continue
+        if abs(vv) >= 1e-12:
+            lo, hi_v = vv * (1 - rel), vv * (1 + rel)
+            win = f"±{rel:.0%}"
+        else:
+            span = rel * max(abs(x) for x in vals_p)      # 0 值：按网格量级取绝对窗
+            lo, hi_v = -span, span
+            win = f"±{span:g}（0 值绝对窗）"
+        windows[p] = (lo, hi_v)
+        detail[p] = {"recommended": v, "window": win}
+    def _inside(p: str, r: dict) -> bool:
+        x = _num(r["params"].get(p))
+        return x is not None and windows[p][0] <= x <= windows[p][1]
+    # ② 单维口径：其余维钉在峰顶值（峰顶本身就是一组已测组合）
+    worst_single = None
+    for p in list(windows):
         strict = [r for r in rows_ok
-                  if all(k == p or r["params"].get(k) == rec.get(k) for k in rec)
-                  and _num(r["params"].get(p)) is not None and lo <= _num(r["params"].get(p)) <= hi_v]
+                  if all(k == p or r["params"].get(k) == peak.get(k, rec.get(k)) for k in rec)
+                  and _inside(p, r)]
         use = strict
         if not use:
-            use = [r for r in rows_ok if _num(r["params"].get(p)) is not None
-                   and lo <= _num(r["params"].get(p)) <= hi_v]
+            use = [r for r in rows_ok if _inside(p, r)]
             used_fallback = used_fallback or bool(use)
         if not use:
+            detail[p].update({"n_rows": 0, "skipped": "窗口内无已测行"})
+            if p not in uncovered:
+                uncovered.append(p)
             continue
         vals = [_metric_of(r, metric) for r in use]
         worst = min(vals) if hi else max(vals)
-        detail[p] = {"recommended": v, "n_rows": len(use), "worst": round(worst, 6),
-                     "strict": bool(strict)}
-        worst_all = worst if worst_all is None else (min(worst_all, worst) if hi else max(worst_all, worst))
-    if worst_all is None:
-        return {"level": "unknown", "verdict": "无可用邻域行（网格太稀疏或全为类别参数）"}
+        detail[p].update({"n_rows": len(use), "worst": round(worst, 6),
+                          "strict": bool(strict), "pinned_others": "peak" if strict else "none"})
+        if len(use) < 2 and p not in uncovered:
+            uncovered.append(p)
+        worst_single = worst if worst_single is None else (min(worst_single, worst) if hi else max(worst_single, worst))
+    # ③ 盒式口径（E1.10 的本义）：所有数值维**同时**落在各自窗口内 ⇒ 覆盖角落单元。
+    #    单维口径看不到 (a3,b2)=0.10 这类「两维同时偏离」的劣化（2026-10-12 review L2-01）。
+    box = [r for r in rows_ok
+           if all(_inside(p, r) for p in windows)
+           and all(r["params"].get(k) == peak.get(k, rec.get(k))
+                   for k in rec if k not in windows)]
+    box_worst = None
+    if windows and box:
+        bvals = [_metric_of(r, metric) for r in box]
+        box_worst = min(bvals) if hi else max(bvals)
+    if worst_single is None and box_worst is None:
+        return {"level": "unknown", "verdict": "无可用邻域行（网格太稀疏或全为类别参数）",
+                "detail": detail, "uncovered": uncovered}
+    # 判读用盒式最差（覆盖角落）；单维最差留作明细对照
+    worst_all = box_worst if box_worst is not None else worst_single
     is_sharpe = "sharpe" in (metric or "").lower()
     lvl = "ok"
     if is_sharpe and worst_all < floor:
         lvl = "warn"
+    if uncovered and lvl == "ok":
+        lvl = "unknown"                     # 有维未覆盖 ⇒ 不许给「稳」的结论
     return {"level": lvl, "rel": rel, "floor": (floor if is_sharpe else None),
-            "worst": round(worst_all, 6), "detail": detail, "fallback": used_fallback,
+            "worst": round(worst_all, 6),
+            "worst_box": (round(box_worst, 6) if box_worst is not None else None),
+            "worst_single_dim": (round(worst_single, 6) if worst_single is not None else None),
+            "box_rows": len(box),
+            "detail": detail, "fallback": used_fallback, "uncovered": uncovered,
             "verdict": (f"推荐值 ±{rel:.0%} 邻域内最差 {_fmt(worst_all)}"
-                        + (f"（阈值 {floor}）" if is_sharpe else "（非 Sharpe 类不设绝对阈值）")
+                        + (f"（盒式 {len(box)} 行；阈值 {floor}）" if is_sharpe
+                           else f"（盒式 {len(box)} 行；非 Sharpe 类不设绝对阈值）")
                         + ("⚠ 含放宽口径的行" if used_fallback else "")
-                        + ("⇒ E1.10：邻域不稳，别只看峰值" if lvl != "ok" else ""))}
+                        + (f"⚠ 未覆盖维 {uncovered}（单点/窗口空）⇒ 该维无邻域证据" if uncovered else "")
+                        + ("⇒ E1.10：邻域不稳，别只看峰值" if lvl == "warn" else ""))}
 
 
 def _self_test() -> int:
@@ -901,11 +972,48 @@ def _self_test() -> int:
         _metric_of({"ok": False, "metrics": {"window_sharpe": 1.5}}, "window_sharpe") is None, "ok")
     chk("E1.9 过拟合：差 0.3 ⇒ ok；非 Sharpe 指标退回相对口径",
         overfit_guard(0.9, 0.6, "window_sharpe")["level"] == "ok"
-        and overfit_guard(1.0, 0.4, "window_total_return")["basis"] == "relative(50%)", "ok")
+        and overfit_guard(1.0, 0.4, "window_total_return")["basis"]
+        == "relative(50% of max(|IS|,|OOS|))", overfit_guard(1.0, 0.4, "window_total_return")["basis"])
+    # 2026-10-12 review L2-03：非 Sharpe 类阈值原先只用 |IS| 定标 ⇒ IS≈0 时塌成 0.001
+    _of = overfit_guard(0.002, -0.5, "window_total_return")
+    chk("E1.9 非 Sharpe 阈值以 max(|IS|,|OOS|) 定标（不再塌成 0.001）",
+        _of["threshold"] > 0.2, _of)
+    chk("E1.9 IS≈OOS≈0 ⇒ 退回绝对口径并标 basis",
+        overfit_guard(0.0, 0.0, "window_total_return")["basis"].startswith("absolute(fallback"),
+        overfit_guard(0.0, 0.0, "window_total_return")["basis"])
     chk("E1.10 邻域：±50% 内最差 0.65 < 0.7 ⇒ warn",
         neighborhood_guard(rows_e1, an_fake, "window_sharpe")["level"] == "warn",
         neighborhood_guard(rows_e1, an_fake, "window_sharpe"))
     rows_e1b = [_mkrow({"p": 1.0}, 0.80), _mkrow({"p": 2.0}, 1.00), _mkrow({"p": 3.0}, 0.90)]
+    # 2026-10-12 review L2-01：**盒式**邻域须覆盖「两维同时偏离」的角落单元。
+    # 判别性：单维口径最差 0.72 ≥ floor 0.7（旧逻辑⇒ok），盒式最差 0.10 < 0.7 ⇒ 必须 warn。
+    _grid2 = [
+        {"ok": True, "params": {"a": 1, "b": 4}, "metrics": {"window_sharpe": 0.75}},
+        {"ok": True, "params": {"a": 2, "b": 4}, "metrics": {"window_sharpe": 0.80}},
+        {"ok": True, "params": {"a": 3, "b": 4}, "metrics": {"window_sharpe": 0.72}},
+        {"ok": True, "params": {"a": 1, "b": 2}, "metrics": {"window_sharpe": 0.75}},
+        {"ok": True, "params": {"a": 2, "b": 2}, "metrics": {"window_sharpe": 0.78}},
+        {"ok": True, "params": {"a": 3, "b": 2}, "metrics": {"window_sharpe": 0.10}},
+    ]
+    _ng = neighborhood_guard(_grid2, {"metric": "window_sharpe", "recommended": {"a": 2, "b": 4},
+                                      "peak": {"a": 2, "b": 4}}, "window_sharpe")
+    chk("E1.10 盒式邻域覆盖角落（(a3,b2)=0.10 ⇒ warn；单维口径只看得到 0.72 ⇒ ok）",
+        _ng["level"] == "warn" and abs(_ng["worst"] - 0.10) < 1e-9
+        and abs(_ng["worst_single_dim"] - 0.72) < 1e-9, _ng.get("worst_single_dim"))
+    # 2026-10-12 review L2-04：推荐值恰为 0 的参数不得被静默跳过
+    _grid0 = [
+        {"ok": True, "params": {"premium": 0.0, "w": 1.0}, "metrics": {"window_sharpe": 1.00}},
+        {"ok": True, "params": {"premium": 0.05, "w": 1.0}, "metrics": {"window_sharpe": -2.00}},
+        {"ok": True, "params": {"premium": 0.1, "w": 1.0}, "metrics": {"window_sharpe": -3.00}},
+        {"ok": True, "params": {"premium": 0.0, "w": 2.0}, "metrics": {"window_sharpe": 1.00}},
+    ]
+    _n0 = neighborhood_guard(_grid0, {"metric": "window_sharpe", "recommended": {"premium": 0.0, "w": 1.0},
+                                      "peak": {"premium": 0.0, "w": 1.0}}, "window_sharpe")
+    chk("E1.10 推荐值 0 的参数不再静默丢维（detail 有该维且带窗口）",
+        "premium" in _n0["detail"] and _n0["detail"]["premium"].get("skipped") is None,
+        _n0["detail"].get("premium"))
+    chk("E1.10 单点维必须计入 uncovered 且结论不得为 ok",
+        bool(_n0["uncovered"]) and _n0["level"] != "ok", (_n0["uncovered"], _n0["level"]))
     chk("E1.10 邻域：最差 0.80 ≥ 0.7 ⇒ ok",
         neighborhood_guard(rows_e1b, an_fake, "window_sharpe")["level"] == "ok", "ok")
 
