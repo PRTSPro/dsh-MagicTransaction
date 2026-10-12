@@ -6,7 +6,10 @@ r"""东财域质检（只读）：账本/实存/接口声明三向对账 + 结�
 
 判据（每条都能红）：
   A1 表与账本存在（首次未落地 ⇒ SKIP 不算红，见 A0）
-  A2 **三向对账**：账本 rows == 表实存 == 接口声明（少一行即 FAIL —— 防"翻页截断"这类静默丢行）
+  A2 **三向对账**：账本 rows == 表实存 == 接口声明（少一行即 FAIL —— 防"翻页截断"这类静默丢行）。
+     ⚠️ 窗口型数据集（holder/lockup）是**滑动窗口**：落盘按窗口 DELETE+INSERT ⇒ 新窗口一落就改写
+     重叠区旧行，旧批的"实存 == 账本"不再是有效不变量 ⇒ 只对**未被后续窗口覆盖**的批次严格对账
+     （`superseded_batches()`；被覆盖的旧批在输出里显式标注，不静默跳过）
   A3 ts_code 格式：必须 \`.SH\`/\`.SZ\`/\`.BJ\` 结尾（东财给 SECUCODE，映射错会串市场）
   A4 规模/金额列非负（rzye/deal_amt/free_shares/…；负数多为单位或字段错位）
   A5 主键唯一性（**allow_dup 的族只报组数**：大宗交易无自然键，见落地脚本注释）
@@ -70,6 +73,33 @@ def gap_trading_days(con, latest, base) -> int:
         [latest, base]).fetchone()[0]
 
 
+def superseded_batches(led) -> set:
+    """窗口型数据集（holder/lockup）：返回「已被**更晚的重叠窗口**改写」的批次键集合。
+
+    led 行 = (batch_key, rows, api_count, fetched_at)。落盘是「按窗口 DELETE + INSERT」
+    （东财落地.py land()），所以新窗口一落，**重叠区的旧行就被改写** —— 旧批的
+    "实存 == 账本" 不再是有效不变量（2026-10-12 补跑实测：lockup 旧批 451→456、
+    holder 旧批 5438→5428，而两个**新窗口自身**的三向对账都通过 ⇒ 是判据错，不是数据错）。
+    ⇒ 只对未被覆盖的批次严格对账（含最新窗口），被覆盖的旧批显式标注、不静默跳过。
+    回归：本文件 `--self-test` + 落地回归 EM-06；落地回归 EM-01 复用本函数。
+    """
+    items = []
+    for row in led:
+        key = str(row[0])
+        a, b = (key.split("~") + [""])[:2]
+        if not b:
+            b = a
+        ts = str(row[3]) if len(row) > 3 and row[3] is not None else ""
+        items.append((key, a, b, ts))
+    out = set()
+    for i, (k1, a1, b1, t1) in enumerate(items):
+        for j, (k2, a2, b2, t2) in enumerate(items):
+            if i != j and t2 > t1 and a2 <= b1 and a1 <= b2:   # 更晚创建 + 窗口重叠
+                out.add(k1)
+                break
+    return out
+
+
 def _self_test() -> int:
     """纯自检（不连库、不联网）：钉住 A6 的语义 —— 数**交易日**，不是数行。"""
     import duckdb
@@ -95,6 +125,26 @@ def _self_test() -> int:
          f"gap={gap_trading_days(con, '2026-10-12', '2026-10-09')}"),
         ("阈值常量 = 5（改阈值须显式改这里，不许静默漂移）",
          FRESH_TRADING_DAYS == 5, f"FRESH_TRADING_DAYS={FRESH_TRADING_DAYS}"),
+        ("窗口覆盖：日更型不重叠批次 ⇒ 谁都不被标记",
+         superseded_batches([("2026-10-09~2026-10-09", 82, 82, "2026-10-12 10:00:47"),
+                             ("2026-10-12~2026-10-12", 83, 83, "2026-10-12 20:36:42")]) == set(),
+         "日更型不重叠"),
+        ("窗口覆盖：旧窗口被更晚的重叠窗口覆盖 ⇒ 标记（holder 实测形态）",
+         superseded_batches([("2026-06-11~2026-10-09", 5438, 5438, "2026-10-12 10:01:17"),
+                             ("2026-06-14~2026-10-12", 5438, 5438, "2026-10-12 20:36:42")])
+         == {"2026-06-11~2026-10-09"}, "只标旧批"),
+        ("窗口覆盖：旧窗口被新窗口完全包含 ⇒ 也标记",
+         superseded_batches([("2026-06-11~2026-06-20", 10, 10, "2026-10-12 09:00:00"),
+                             ("2026-06-14~2026-10-12", 5438, 5438, "2026-10-12 20:36:42")])
+         == {"2026-06-11~2026-06-20"}, "包含"),
+        ("窗口覆盖：完全不重叠（早窗在晚窗之前）⇒ 不标记",
+         superseded_batches([("2026-01-01~2026-01-31", 10, 10, "2026-02-01 09:00:00"),
+                             ("2026-06-14~2026-10-12", 5438, 5438, "2026-10-12 20:36:42")]) == set(),
+         "不重叠"),
+        ("窗口覆盖：同刻（fetched_at 相同）不误杀",
+         superseded_batches([("2026-10-09~2027-01-07", 451, 451, "2026-10-12 10:01:02"),
+                             ("2026-10-12~2027-01-10", 456, 456, "2026-10-12 10:01:02")]) == set(),
+         "同刻"),
     ]
     bad = [c for c in checks if not c[1]]
     print(f"【东财质检 自检】{len(checks)} 项（不连库、不联网）")
@@ -134,17 +184,22 @@ def main(as_json: bool = False) -> int:
             continue
         n = con.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
         # A2 三向对账
-        led = con.execute("SELECT batch_key, rows, api_count FROM em_import_log WHERE dataset=?",
-                          [tbl.replace("em_", "")]).fetchall()
+        led = con.execute("SELECT batch_key, rows, api_count, fetched_at FROM em_import_log "
+                          "WHERE dataset=?", [tbl.replace("em_", "")]).fetchall()
         if not led:
             add(f"{tbl}.账本", n == 0, f"表 {tbl} 有 {n} 行但账本无记录（绕过落地脚本写入？）")
         else:
             # 🔴 必须**按批次**对账，不能拿"整表行数"跟每批的账本比 ——
             # 2026-10-12 实测：valuation 回填 13 个季度快照后，整表 70,328 行
             # 与任何单批的账本行数都不等 ⇒ 误报 FAIL（门禁当场抓到）。
+            # ⚠️ 窗口型数据集（holder/lockup）的批次是**滑动窗口**：新窗口一落就改写重叠区旧行
+            # ⇒ 旧批的"实存 == 账本"不再成立（2026-10-12 补跑实测，见 superseded_batches）。
+            sup = superseded_batches(led)
             dcol = dcols[0]
             bad = []
-            for k, r, a in led:
+            for k, r, a, _ts in led:
+                if k in sup:
+                    continue
                 a0, b0 = (str(k).split("~") + [""])[:2]
                 try:
                     real = con.execute(
@@ -157,8 +212,12 @@ def main(as_json: bool = False) -> int:
                     bad.append(f"{k}: 账本 {r} ≠ 实存 {real}")
                 if a and r != a:
                     bad.append(f"{k}: 落盘 {r} ≠ 接口声明 {a}")
-            add(f"{tbl}.三向对账", not bad, f"账本 {len(led)} 批 / 表 {n} 行" + (f"｜{bad}" if bad else ""),
-                batches=len(led), rows=n)
+            msg = f"账本 {len(led)} 批 / 表 {n} 行"
+            if sup:
+                msg += f"｜旧窗口已被后续窗口改写、不再对账 {len(sup)} 批（{'、'.join(sorted(sup))}）"
+            if bad:
+                msg += f"｜{bad}"
+            add(f"{tbl}.三向对账", not bad, msg, batches=len(led), rows=n, superseded=sorted(sup))
         # A3 ts_code 格式
         badcode = con.execute(
             f"SELECT COUNT(*) FROM {tbl} WHERE ts_code IS NULL OR NOT regexp_matches(ts_code, '\\.(SH|SZ|BJ)$')"

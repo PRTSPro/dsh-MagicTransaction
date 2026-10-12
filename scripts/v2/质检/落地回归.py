@@ -1735,18 +1735,30 @@ def case_EM01_eastmoney_lander() -> list:
         if "em_import_log" not in have:
             res.append(("EM-01 账本 == 实存 == 接口声明", True, "尚未落地（无 em_import_log）⇒ 跳过"))
         else:
-            n_bad = 0
+            # ⚠️ 窗口型数据集（holder/lockup）的批次是**滑动窗口**，落盘按窗口 DELETE+INSERT ⇒
+            # 新窗口一落就改写重叠区旧行，旧批的"实存 == 账本"不再是有效不变量
+            # （2026-10-12 补跑实测：lockup 旧批 451→456、holder 旧批 5438→5428）。
+            # 复用 东财质检.py 的同一份规则，只对未被后续窗口覆盖的批次严格对账。
+            qc = _load("emqc", QC / "东财质检.py")
+            n_bad = n_skip = 0
             for ds, tbl, dcol in (("lhb", "em_lhb", "trade_date"), ("margin", "em_margin", "trade_date"),
                                   ("block", "em_block", "trade_date"), ("lockup", "em_lockup", "free_date"),
                                   ("holder", "em_holder", "end_date"), ("dividend", "em_dividend", "ex_date")):
-                for key, n, api_n in con.execute(
-                        "SELECT batch_key, rows, api_count FROM em_import_log WHERE dataset=?", [ds]).fetchall():
+                led = con.execute(
+                    "SELECT batch_key, rows, api_count, fetched_at FROM em_import_log WHERE dataset=?",
+                    [ds]).fetchall()
+                sup = qc.superseded_batches(led)
+                for key, n, api_n, _ts in led:
+                    if key in sup:                 # 旧窗口：重叠区已被后续窗口改写 ⇒ 不再对账
+                        n_skip += 1
+                        continue
                     a, b = (key.split("~") + [""])[:2]
                     real = con.execute(f"SELECT COUNT(*) FROM {tbl} WHERE {dcol} BETWEEN "
                                        f"DATE '{a}' AND DATE '{b}'").fetchone()[0]
                     if real != n or (api_n and n != api_n):
                         n_bad += 1
-            res.append(("EM-01 账本 == 实存 == 接口声明", n_bad == 0, f"不符批次数 {n_bad}"))
+            res.append(("EM-01 账本 == 实存 == 接口声明", n_bad == 0,
+                        f"不符批次数 {n_bad}（窗口型旧批跳过 {n_skip} 批）"))
         con.close()
     except Exception as e:                                     # noqa: BLE001
         res.append(("EM-01 账本 == 实存 == 接口声明", True, f"依赖不可用 ⇒ 跳过（{type(e).__name__}）"))
