@@ -20,6 +20,8 @@
 //!      - `catalog.db*`（DuckLake 的 SQLite catalog，2026-09-28 起业务层=lake）：WAL 模式下 checkpoint
 //!        就地回写主库文件，硬链接共享 inode 会污染旧快照；`catalog.db-wal`/`-shm` 同理
 //!      - `_state/**` 的 json/log/txt/csv：`write_text`/`json.dump` 直写，非原子替换（实测 健康检查.py:163）
+//!      - `logs/**`：统一日志的 jsonl 在**进程存活期间持续 append**（2026-10-12 新增日志系统；
+//!        用户定"日志进快照"）—— 与 `_state/**` 同属就地改写型，实拷是纵深防御
 //!      - `.git/` 下 <1 MiB 的小文件：index/refs/reflog/config 均就地改写（大 pack 对象不可变，可硬链接）
 //!
 //! parquet 事实层安全：落盘走 `.tmp` + `os.replace`（新 inode），旧快照的硬链接保留旧内容；
@@ -288,6 +290,12 @@ fn always_copy(rel: &str, size: u64) -> bool {
         return true;
     }
     if rel.starts_with("_state/") && matches!(e, "json" | "log" | "txt" | "csv") {
+        return true;
+    }
+    // logs/**（2026-10-12 统一日志系统）：单次运行的 .jsonl 边跑边追加（进程存活期持续 append），
+    // 与 _state/** 同理 —— (size, mtime) 对它是"未变"的弱证据，一律实拷。
+    // 代价受保留策略约束（30 天 / 总量 2 GB，见 .agents\docs\日志系统.md §3）。
+    if rel.starts_with("logs/") {
         return true;
     }
     if rel.starts_with(".git/") && size < 1024 * 1024 {
@@ -1786,7 +1794,7 @@ pub fn cmd_restore(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 // ---------------------------------------------------------------- 数据层锚点 / 自动备份
 
 /// lake 注册表（key → 目录名），与 lakedb.py 的 LAKES 同构
-/// （2026-10-02 加 `crypto`；2026-10-05 加 `ann`；`bt` 目录已退役但仍列出，
+/// （2026-10-02 加 `crypto`；2026-10-05 加 `ann`；2026-10-12 加 `rep`；`bt` 目录已退役但仍列出，
 ///  lake_snapshot_stat 对不存在目录返回 (-1,-1)）
 const LAKE_DIRS: &[(&str, &str)] = &[
     ("biz", "ducklake"),
@@ -1796,6 +1804,7 @@ const LAKE_DIRS: &[(&str, &str)] = &[
     ("ind", "ducklake_ind"),
     ("crypto", "ducklake_crypto"),
     ("ann", "ducklake_ann"),
+    ("rep", "ducklake_rep"),
     ("bt", "ducklake_bt"),
 ];
 
@@ -2550,6 +2559,11 @@ mod tests {
         assert!(always_copy("tushare_token.local", 56));
         assert!(always_copy("_state/v2_health.json", 100));
         assert!(always_copy("_state/财务/质检.json", 100));
+        // logs/**（2026-10-12 日志系统）：运行期持续 append → 实拷（不与旧快照共享 inode）
+        assert!(always_copy(
+            "logs/2026-10-12/20261012-163615-1234-公告日更.jsonl",
+            4096
+        ));
         assert!(always_copy(".git/index", 500));
         // 不可变 → 可硬链接去重
         assert!(!always_copy(

@@ -11,6 +11,7 @@ r"""v2 共享层 —— 路径常量 + DuckLake 挂载正本（2026-09-29 数据
     ind    indicators        E:\A-data\ducklake_ind\            DuckLake(新)       ✗ 可重建
     crypto 加密货币          E:\A-data\ducklake_crypto\         DuckLake(10-02新)  ✓ 可重建
     ann    公告域            E:\A-data\ducklake_ann\            DuckLake(10-05新)  ✓ 权威
+    rep    研报域            E:\A-data\ducklake_rep\            DuckLake(10-12新)  ✓ 权威
     bt     backtest_kline    E:\A-data\ducklake_bt\             DuckLake(新)       ✗ 可重建
 
 挂载模板（AGENTS.md 硬约束 1，Python/Rust 同构）：
@@ -80,6 +81,13 @@ LAKES: dict[str, Lake] = {
     # （下游消费端契约不变），事实源唯一化到本库。
     "ann": Lake("ann", ROOT / "ducklake_ann" / "catalog.db", ROOT / "ducklake_ann" / "data",
                 "ann", None),
+    # rep：研报域（2026-10-12 新增，第 8 个在役库；独立成域，与行情/财务/公告解耦）。
+    # 三张基表 = rep_master（东财研报中心全市场按日枚举，唯一键 rep_id=infoCode）/
+    # rep_import_log（逐日账本：源声明 hits vs 实存）/ rep_md_index（正文 markdown 索引）；
+    # 四张派生表（rep_daily_stats/rep_stock_daily/rep_org_daily/rep_eps_revision）由
+    # scripts\v2\落地\研报汇总.py 重建。正文 markdown 持久层在 E:\A-data\rep_md\。
+    "rep": Lake("rep", ROOT / "ducklake_rep" / "catalog.db", ROOT / "ducklake_rep" / "data",
+                "rep", None),
     # bt：注册项暂留、目录 2026-09-29 已删（挂载即失败）；保留供退役检测与错误文案引用
     "bt": Lake("bt", ROOT / "ducklake_bt" / "catalog.db", ROOT / "ducklake_bt" / "data",
                "bt", ROOT / "backtest_kline.duckdb"),

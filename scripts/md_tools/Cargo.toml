@@ -10,3 +10,5 @@ path = "src/main.rs"
 [dependencies]
 duckdb = { version = "1.10505.0", features = ["bundled", "parquet"] }
 serde_json = "1"
+# 统一日志（契约 .agents\docs\日志系统.md §4.2）：只在 main 里 init/info/finish 三处接入。
+adata_log = { path = "../../crates/adata_log" }
