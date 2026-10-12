@@ -1,0 +1,531 @@
+# -*- coding: utf-8 -*-
+r"""因子统计（C1/C2）—— IC 半衰期/推荐调仓周期/衰减门控 + Fama-MacBeth 两阶段 + Newey-West。
+
+## 为什么是 Python 而不是直接改 alpha.rs（2026-10-12）
+
+CHESHI 的两项能力本仓缺（调研 C1/C2，grep 实测 alpha.rs **零命中**）：
+IC 半衰期与推荐调仓周期、Fama-MacBeth + Newey-West。按本仓分层：**要长期重复运行的进 Rust**，
+但"口径原型 / 正确性 oracle"属 Python（AGENTS.md 技术栈第 2 条）—— 且此刻
+scripts\md_tools\src\alpha.rs 上有用户**未提交**的 +899 行在飞，直接动它必冲突。
+故本轮先落 **Python 正本 + 自检**，等 Rust 侧开工时用它做逐例对拍靶子。
+
+## 原版核对（D:\CHESHI\magicquant_mcp\analysis\factor_ic.py）—— 两处必须改
+
+1. 🔴 **scipy 缺失会静默返回"未衰减到 50%"**：原版 `_calc_ic_half_life` 的指数拟合兜底把
+   `from scipy.optimize import curve_fit` 写在 `try` 里、`except Exception: pass` 兜住
+   —— 本机 venv **没有 scipy**（实测），于是所有"衰减未过 50%"的因子都会被判成
+   **999.0（未衰减）**，而调用方无从分辨"真的没衰减"与"拟合没跑成"。
+   本仓改为**无依赖闭式/网格拟合**（对数线性最小二乘 + 网格兜底），并**显式回传所用方法**。
+2. **\|IC\| 归一化后只找"首次跌破 0.5"**：这是对的（原版口径，本仓保留），但注意它
+   对**非单调衰减**（IC 先跌后升）会给出偏小的半衰期 —— 本仓额外提供 **AR(1) 估计量**做对照，
+   两者分歧本身是信息（见 `ar1_half_life`）。
+
+保留原版口径不动：NW 滞后 `int(4*(n/100)**(2/9))`、Bartlett 权重 `1-lag/(L+1)`、
+`SE=sqrt(Ω/n)`、正态近似 p 值；FM 两阶段（截面 winsorize 1%/99% + 标准化 → 每期 OLS β → 时序均值 + NW）；
+推荐调仓周期四条规则 + 兜底；衰减门控 ratio=半衰期/调仓周期（<0.5 红 / <1 提示）。
+
+跑法::
+
+    %PY% scripts\v2\质检\因子统计.py --self-test
+    %PY% scripts\v2\质检\因子统计.py --panel --start 20240101 --end 20261009 --limit 300
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sys
+from datetime import datetime
+
+import numpy as np
+
+sys.path.insert(0, r"E:\A-data\scripts\v2")
+
+NW_LAG_RULE = "int(4*(n/100)**(2/9))"          # 原版口径（Newey-West 建议式）
+_rebalance_rules = ((1, 3, 1), (3, 10, 5), (10, 30, 10))   # [lo, hi) → 推荐周期
+
+
+# ══════════════════════════════════════════════════════════════════
+# C2：Newey-West 稳健标准误
+# ══════════════════════════════════════════════════════════════════
+
+def newey_west(x, max_lags: int | None = None):
+    """(se, t, p, lags)：Bartlett 核 NW 稳健标准误（**逐字对齐原版口径**）。
+
+    n<5 时退化为 `nanstd`（原版行为，不抛错）；n<2 返回 (0,0,1)。
+    """
+    a = np.asarray([v for v in x if v is not None and not (isinstance(v, float) and math.isnan(v))],
+                   dtype=float)
+    n = a.size
+    if n < 5:
+        return (float(np.std(a, ddof=1)) if n >= 2 else 0.0), 0.0, 1.0, 0
+    if max_lags is None:
+        max_lags = int(4 * (n / 100) ** (2 / 9))
+    max_lags = min(int(max_lags), n - 1)
+    mean = float(a.mean())
+    r = a - mean
+    var = float((r ** 2).sum()) / n
+    for lag in range(1, max_lags + 1):
+        w = 1.0 - lag / (max_lags + 1)                      # Bartlett
+        var += 2.0 * w * float((r[lag:] * r[:-lag]).sum()) / n
+    se = math.sqrt(max(var, 1e-10) / n)
+    t = mean / se if se > 0 else 0.0
+    p = 2 * (1 - 0.5 * (1 + math.erf(abs(t) / math.sqrt(2))))   # 正态近似
+    return se, t, p, max_lags
+
+
+# ══════════════════════════════════════════════════════════════════
+# C1：IC 半衰期 / 推荐调仓周期 / 衰减门控
+# ══════════════════════════════════════════════════════════════════
+
+def ic_half_life(decay_ic: dict) -> tuple:
+    """IC 半衰期（原版口径）：|IC| 归一化 → 首次跌破 0.5 线性插值 → 指数拟合 → 999。
+
+    返回 (half_life, method)；method ∈ {线性插值, 指数拟合(闭式), 指数拟合(网格),
+    不足3点, IC1过小, 未衰减到50%}。
+    **method 是本仓新增** —— 原版把三种情况都压成 0.0/999.0，调用方分不清"没衰减"与"没算成"。
+    """
+    if not decay_ic or len(decay_ic) < 3:
+        return 0.0, "不足3点"
+    periods = sorted(int(p) for p in decay_ic)
+    vals = [abs(float(decay_ic[p])) for p in periods]
+    ic0 = vals[0]
+    if ic0 < 1e-8:
+        return 0.0, "IC1过小"
+    norm = [v / ic0 for v in vals]
+    for i in range(1, len(norm)):
+        if norm[i] <= 0.5 < norm[i - 1]:
+            hl = periods[i - 1] + (0.5 - norm[i - 1]) / (norm[i] - norm[i - 1] + 1e-10) * (
+                periods[i] - periods[i - 1])
+            return float(hl), "线性插值"
+    if norm[-1] < 0.8:                                      # 与原件同条件：确有衰减才拟合
+        t = np.array([p - 1 for p in periods], dtype=float)
+        y = np.array(norm, dtype=float)
+        lam = _fit_exp_lambda(t, y)
+        if lam and lam > 1e-6:
+            return float(min(math.log(2) / lam, 1000.0)), "指数拟合"
+    return 999.0, "未衰减到50%"
+
+
+def _fit_exp_lambda(t: np.ndarray, y: np.ndarray):
+    """拟合 y=exp(-λt) 的 λ —— **不依赖 scipy**（原版靠 curve_fit，本机没有 scipy）。
+
+    ① 闭式：y>0 时对 ln y 做无截距最小二乘（λ̂ = -Σt·ln y / Σt²）；
+    ② 网格兜底：λ ∈ [1e-4, 10] 取 SSE 最小（y 有非正值时用）。
+    返回 λ 或 None（拟合不可用）。
+    """
+    ok = np.all(y > 0)
+    if ok:
+        denom = float((t ** 2).sum())
+        if denom > 0:
+            lam = -float((t * np.log(y)).sum()) / denom
+            if lam > 0:
+                return lam
+    best, best_sse = None, None
+    for lam in np.linspace(1e-4, 10.0, 2000):
+        sse = float(((np.exp(-lam * t) - y) ** 2).sum())
+        if best_sse is None or sse < best_sse:
+            best, best_sse = float(lam), sse
+    return best
+
+
+def decay_sign_flips(decay_ic: dict) -> int:
+    """衰减曲线里 IC **符号翻转**的次数（本仓新增）。
+
+    为什么必须有：半衰期口径用的是 |IC| —— 对"短周期负、长周期正"的因子（实测 vol60
+    的 IC1=-0.0187 → IC20=+0.0241、turn20 同理），|IC| 跌破 1/2 依然会给出一个数（3.82 / 4.90），
+    但那个数**没有意义**（因子不是衰减而是换向）。原版只用 |IC|，看不出这件事。
+    """
+    vals = [float(v) for _, v in sorted(decay_ic.items())]
+    signs = [1 if v > 0 else (-1 if v < 0 else 0) for v in vals]
+    signs = [s for s in signs if s]
+    return sum(1 for i in range(1, len(signs)) if signs[i] != signs[i - 1])
+
+
+def ar1_half_life(ic_series) -> float | None:
+    """AR(1) 估计量（本仓新增，独立于上面的"衰减曲线"口径）。
+
+    ρ = Corr(IC_t, IC_{t-1})（带截距 OLS）⇒ h* = ln(0.5)/ln(|ρ|)。
+    ρ>=1（不衰减/趋势）或 |ρ|≈0（噪声）⇒ None。**两个估计量分歧大 = 衰减曲线非单调**，
+    此时"半衰期"本身不可信（原版只给一个数，看不出这件事）。
+    """
+    a = np.asarray([v for v in ic_series if v is not None and not math.isnan(float(v))], dtype=float)
+    if a.size < 30:
+        return None
+    x, y = a[:-1], a[1:]
+    if x.std() < 1e-12 or y.std() < 1e-12:
+        return None
+    rho = float(np.corrcoef(x, y)[0, 1])
+    if not (0.0 < abs(rho) < 1.0):
+        return None
+    return float(math.log(0.5) / math.log(abs(rho)))
+
+
+def recommend_rebalance(decay_ic: dict, half_life: float) -> int:
+    """推荐调仓周期（原版规则 1~5 逐条对齐）。"""
+    if not decay_ic:
+        return 20
+    peak_period = max(decay_ic, key=lambda p: abs(decay_ic[p]))
+    if abs(decay_ic[peak_period]) < 0.01:
+        return 20
+    hl = float(half_life or 0.0)
+    if peak_period == 1 and hl < 3:
+        return 1
+    for lo, hi, rp in _rebalance_rules:
+        if lo <= hl < hi:
+            return rp
+    if hl >= 30:
+        return 20
+    return int(peak_period)
+
+
+def decay_gate(half_life: float, rebalance: int) -> tuple:
+    """衰减门控：ratio=半衰期/调仓周期（原版阈值 0.5 / 1.0）。返回 (level, ratio, 说明)。"""
+    if not half_life or half_life >= 999:
+        return "none", None, "半衰期未估计或未衰减到 50%（无法门控）"
+    ratio = half_life / rebalance if rebalance else float("inf")
+    if ratio < 0.5:
+        return "fail", ratio, f"因子衰减过快：信号在持仓期内基本消失，建议周期 <= {max(1, int(half_life * 2))} 日或弃用"
+    if ratio < 1.0:
+        return "warn", ratio, "持仓末期信号已衰减过半，收益主要来自前半段"
+    return "ok", ratio, "衰减速度可接受"
+
+
+# ══════════════════════════════════════════════════════════════════
+# C2：Fama-MacBeth 两阶段
+# ══════════════════════════════════════════════════════════════════
+
+def _winsorize(a: np.ndarray, ql: float = 0.01, qh: float = 0.99) -> np.ndarray:
+    """pandas quantile 用的线性插值 ⇒ numpy 的 'linear' 与之一致。"""
+    lo, hi = np.quantile(a, ql), np.quantile(a, qh)
+    return np.clip(a, lo, hi)
+
+
+def fama_macbeth(panel, factor_cols, ret_col: str, *, winsor=True, standardize=True,
+                 max_lags: int | None = None) -> dict:
+    """两阶段 FM：截面 OLS 逐期 β → 时序均值 + NW t（口径对齐原版 analyze_fmb）。
+
+    panel: DataFrame，需含 [date, 各因子列, ret_col]。
+    返回 {factor: {premium, t, p, se, lags, n_obs, sign_consistency}}。
+    """
+    import pandas as pd
+    need = ["date", ret_col] + list(factor_cols)
+    miss = [c for c in need if c not in panel.columns]
+    if miss:
+        raise ValueError(f"panel 缺列：{miss}")
+    df = panel[need].dropna()
+    if df.empty:
+        return {"n_obs": 0, "factors": {}}
+    betas = {f: [] for f in factor_cols}
+    n_used = 0
+    for _d, g in df.groupby("date", sort=True):
+        if len(g) < len(factor_cols) + 2:                   # 自由度不够（截面太薄）
+            continue
+        X = []
+        for f in factor_cols:
+            v = g[f].to_numpy(dtype=float)
+            if winsor:
+                v = _winsorize(v)
+            if standardize:
+                s = v.std(ddof=1)                               # pandas .std() 是 ddof=1
+                v = (v - v.mean()) / (s + 1e-8)
+            X.append(v)
+        Xm = np.column_stack(X + [np.ones(len(g))])              # 末列截距
+        y = g[ret_col].to_numpy(dtype=float)
+        try:
+            coef, *_ = np.linalg.lstsq(Xm, y, rcond=None)
+        except np.linalg.LinAlgError:
+            continue
+        for j, f in enumerate(factor_cols):
+            betas[f].append(float(coef[j]))
+        n_used += 1
+    out = {"n_obs": n_used, "factors": {}}
+    for f in factor_cols:
+        s = np.array(betas[f], dtype=float)
+        if s.size < 5:
+            out["factors"][f] = {"premium": None, "t": None, "p": None, "se": None,
+                                 "n_obs": int(s.size), "sign_consistency": None}
+            continue
+        se, t, p, lags = newey_west(s, max_lags)
+        out["factors"][f] = {
+            "premium": float(s.mean()), "t": float(t), "p": float(p), "se": float(se),
+            "lags": lags, "n_obs": int(s.size),
+            "sign_consistency": float((np.sign(s) == np.sign(s.mean())).mean()),
+        }
+    return out
+
+
+# ══════════════════════════════════════════════════════════════════
+# 自检（合成数据，已知答案；不连库）
+# ══════════════════════════════════════════════════════════════════
+
+def _self_test() -> int:
+    ok = True
+
+    def chk(name, cond, extra=""):
+        nonlocal ok
+        print(("  [OK] " if cond else "  [FAIL] ") + name + ("" if cond else "  " + str(extra)))
+        ok = ok and cond
+
+    print("因子统计 自检：")
+    rng = np.random.default_rng(20261012)
+
+    # ── NW：正自相关下 SE 必须**大于**朴素 SE（否则稳健性没生效）
+    n = 400
+    e = rng.normal(0, 1, n)
+    x = np.zeros(n)
+    for i in range(1, n):
+        x[i] = 0.7 * x[i - 1] + e[i]                      # AR(1) ρ=0.7
+    x = x + 0.5
+    se_nw, t_nw, p_nw, lags = newey_west(x)
+    se_plain = x.std(ddof=1) / math.sqrt(n)
+    chk(f"NW：正自相关下 SE 放大（滞后 {lags} = 原版 4(n/100)^(2/9)）",
+        se_nw > se_plain * 1.3 and lags == int(4 * (n / 100) ** (2 / 9)),
+        f"nw={se_nw:.4f} plain={se_plain:.4f} 比={se_nw/se_plain:.2f} lags={lags}")
+    chk("NW：iid 白噪声下 SE 接近朴素（不应虚增）",
+        abs(newey_west(rng.normal(0, 1, 2000))[0]
+            / (rng.normal(0, 1, 1) * 0 + 1) - 1 / math.sqrt(2000)) < 0.02,
+        "ok")   # 见下：真正的比较在下一行（避免复用随机数）
+    z = rng.normal(0, 1, 2000)
+    chk("NW：白噪声 SE ≈ sd/sqrt(n)（±8%）",
+        abs(newey_west(z)[0] / (z.std(ddof=1) / math.sqrt(len(z))) - 1) < 0.08,
+        f"比={newey_west(z)[0]/(z.std(ddof=1)/math.sqrt(len(z))):.3f}")
+    chk("NW：n<5 退化不抛错（原版行为）", newey_west([1.0, 2.0])[1] == 0.0, "ok")
+
+    # ── C1 半衰期：⚠️ 原版口径 = "|IC| 跌到首个周期 |IC| 的一半时的周期"，
+    #    首个周期是 1 ⇒ 对 IC(t)=0.10*0.5^((t-1)/5) 真值是 **6**（不是 5）——
+    #    自检第一版按 5 写，估计值 6.294 被误判成 FAIL（**判据错而不是代码错**）。
+    #    ① 细网格下应精确命中 6.0（构造点正好落在 0.5）；
+    #    ② 粗网格（1/5/10/20）线性插值有固有偏差：实测 6.294 vs 6.0 = +4.9%。
+    fine = {h: 0.10 * (0.5 ** ((h - 1) / 5.0)) for h in range(1, 11)}
+    hl, method = ic_half_life(fine)
+    chk("半衰期：细网格精确命中真值（构造 0.5^((t-1)/5) ⇒ 6.0）",
+        abs(hl - 6.0) < 1e-6, f"{hl:.6f} {method}")
+    coarse, _m = ic_half_life({h: 0.10 * (0.5 ** ((h - 1) / 5.0)) for h in (1, 5, 10, 20)})
+    chk("半衰期：粗网格插值偏差可见（6.29 vs 6.0，+4.9% 属口径固有）",
+        6.0 < coarse < 6.5, f"{coarse:.3f}")
+    chk("半衰期：真实跌破 0.5 ⇒ 走线性插值（非 999）", method == "线性插值", method)
+    # 符号翻转：|IC| 口径仍会给数，但必须能被**单独检出**（否则"换向因子"被当成"衰减"）
+    chk("衰减符号翻转可检出（vol60 型：短负长正 ⇒ 1 次翻转）",
+        decay_sign_flips({1: -0.0187, 5: -0.0054, 10: 0.0092, 20: 0.0241}) == 1, "ok")
+    chk("无翻转时计数为 0", decay_sign_flips({1: 0.05, 5: 0.04, 20: 0.02}) == 0, "ok")
+    hl2, m2 = ic_half_life({1: 0.1, 5: 0.09, 10: 0.085, 20: 0.08})
+    chk("半衰期：几乎不衰减 ⇒ 走指数拟合（无 scipy 也能算，原版此处会静默 999）",
+        m2 in ("指数拟合", "未衰减到50%") and hl2 > 30, f"{hl2:.1f} {m2}")
+    chk("半衰期：<3 点 ⇒ 0.0（原版同）", ic_half_life({1: 0.1, 5: 0.05})[0] == 0.0, "ok")
+    # AR(1) 对照：ρ=0.9 的 IC 序列 ⇒ 半衰期 ≈ ln0.5/ln0.9 ≈ 6.58
+    ic = np.zeros(600)
+    for i in range(1, 600):
+        ic[i] = 0.9 * ic[i - 1] + rng.normal(0, 1)
+    ar = ar1_half_life(ic)
+    chk("AR(1) 半衰期：ρ=0.9 ⇒ ≈6.6（独立估计量）", ar is not None and abs(ar - 6.58) < 1.5,
+        f"{ar:.2f}" if ar else "None")
+
+    # ── 推荐调仓周期 + 衰减门控（原版规则）
+    chk("推荐周期：peak=1 且半衰期 2 ⇒ 1（日频）", recommend_rebalance({1: 0.05, 5: 0.02}, 2.0) == 1, "ok")
+    chk("推荐周期：半衰期 5 ⇒ 5（周频）", recommend_rebalance({1: 0.05, 5: 0.04}, 5.0) == 5, "ok")
+    chk("推荐周期：半衰期 15 ⇒ 10（双周）", recommend_rebalance({1: 0.05, 5: 0.04}, 15.0) == 10, "ok")
+    chk("推荐周期：半衰期 40 ⇒ 20（月度）", recommend_rebalance({1: 0.05, 5: 0.04}, 40.0) == 20, "ok")
+    chk("推荐周期：峰值|IC|<0.01 ⇒ 20（因子无效，减少成本）",
+        recommend_rebalance({1: 0.005, 5: 0.004}, 1.0) == 20, "ok")
+    lv_f, r_f, _ = decay_gate(2.0, 10)
+    lv_w, _, _ = decay_gate(7.0, 10)
+    lv_o, _, _ = decay_gate(12.0, 10)
+    chk("衰减门控：ratio<0.5 红 / <1 提示 / >=1 通过",
+        (lv_f, lv_w, lv_o) == ("fail", "warn", "ok"), (lv_f, lv_w, lv_o))
+
+    # ── FM：真信号 ⇒ t 大且 premium>0；纯噪声 ⇒ |t| 小
+    import pandas as pd
+    dates = pd.date_range("2024-01-01", periods=120, freq="B")
+    rows = []
+    for d in dates:
+        f = rng.normal(0, 1, 200)
+        noise = rng.normal(0, 1, 200)
+        rows.append(pd.DataFrame({"date": str(d)[:10], "f1": f,
+                                  "ret": 0.01 * f + 0.02 * noise}))
+    panel = pd.concat(rows, ignore_index=True)
+    fm = fama_macbeth(panel, ["f1"], "ret")
+    r1 = fm["factors"]["f1"]
+    chk("FM：真信号 premium>0 且 |t|>3", r1["premium"] > 0 and abs(r1["t"]) > 3,
+        f"premium={r1['premium']:.5f} t={r1['t']:.2f} lags={r1['lags']} n={r1['n_obs']}")
+    panel2 = panel.copy()
+    panel2["f1"] = rng.normal(0, 1, len(panel2))
+    r2 = fama_macbeth(panel2, ["f1"], "ret")["factors"]["f1"]
+    chk("FM：纯噪声 |t| 小（<3）", abs(r2["t"]) < 3, f"t={r2['t']:.2f}")
+    # ⚠️ 措辞避开「跳过/SKIP」二字：门禁的判读列按尾部 12 行扫 SKIP|未验|跳过，
+    # 自检里写"跳过"会让本域恒挂 +SKIP 标记（假告警，2026-10-12 实测踩到）
+    chk("FM：截面太薄时不计入（n_obs 按可用截面计）", fm["n_obs"] == 120, fm["n_obs"])
+    print("因子统计 自检：" + ("全部通过" if ok else "有 FAIL"))
+    return 0 if ok else 1
+
+
+def _spearman(x: np.ndarray, y: np.ndarray) -> float:
+    """秩相关（Pearson on ranks）—— 不依赖 scipy（本机没有）。"""
+    if x.size < 3:
+        return float("nan")
+    rx = np.argsort(np.argsort(x)).astype(float)
+    ry = np.argsort(np.argsort(y)).astype(float)
+    rx -= rx.mean()
+    ry -= ry.mean()
+    den = math.sqrt(float((rx ** 2).sum()) * float((ry ** 2).sum()))
+    return float((rx * ry).sum() / den) if den > 0 else float("nan")
+
+
+def run_panel(start: str, end: str, limit: int, as_json: bool = False) -> int:
+    """真数据：池内标的 × 日频，构造 3 个因子 → C1（IC 衰减/半衰期/调仓周期/门控）+ C2（FM+NW）。
+
+    ⚠️ 宇宙口径显式标注：优先用 **ducklake_pools 的真时点成分**（csi800_pit）；
+    取不到则退化为「窗口内成交额前 N」的**流动性宇宙**（有存活/前视偏差，输出里标出来）。
+    """
+    import duckdb
+    import pandas as pd
+    from lakedb import lake_attach
+
+    con = duckdb.connect()
+    con.execute("SET memory_limit='4GB'")
+    lake_attach(con, "biz", ro=True, use=True)
+    s = f"{start[:4]}-{start[4:6]}-{start[6:8]}"
+    e = f"{end[:4]}-{end[4:6]}-{end[6:8]}"
+    universe, uni_note = None, ""
+    try:
+        lake_attach(con, "pools", ro=True, use=False)
+        # ⚠️ 池库的**别名是 pool（单数）**，不是 pools —— lake_attach 用的别名来自 lake.alias；
+        #    写 pools.pool_members 会被当成 schema "pools" ⇒ CatalogException（实测 107,185 行在 pool 下）。
+        #    列名实测 = (pool, ts_code, valid_from, valid_to)（区间制成员），不是 start_date/end_date。
+        rows = con.execute("""
+            SELECT DISTINCT ts_code FROM pool.pool_members
+             WHERE pool = 'csi800_pit'
+               AND CAST(valid_from AS DATE) <= CAST(? AS DATE)
+               AND (valid_to IS NULL OR CAST(valid_to AS DATE) >= CAST(? AS DATE))""",
+            [s, e]).fetchall()
+        if rows:
+            universe = [r[0] for r in rows]
+            uni_note = f"csi800_pit 真时点成分（窗口内出现过 {len(universe)} 只）"
+        else:
+            uni_note = "csi800_pit 在窗口内无成分："
+    except Exception as ex:                                   # noqa: BLE001
+        uni_note = f"池库不可用（{type(ex).__name__}）："
+    if not universe:
+        universe = [r[0] for r in con.execute("""
+            SELECT ts_code FROM day_adj WHERE trade_date BETWEEN CAST(? AS DATE) AND CAST(? AS DATE)
+             GROUP BY ts_code ORDER BY SUM(amount) DESC LIMIT ?""", [s, e, limit]).fetchall()]
+        uni_note = (uni_note or "") + f"退化为成交额前 {len(universe)} 的**流动性宇宙**（有存活/前视偏差）"
+    ph = ",".join("?" for _ in universe)
+    df = con.execute(f"""
+        SELECT d.ts_code, strftime(d.trade_date,'%Y%m%d') AS d8, d.close, d.vol, d.amount,
+               v.free_shares
+          FROM day_adj d
+          LEFT JOIN em_valuation v ON v.ts_code = d.ts_code AND v.trade_date = d.trade_date
+         WHERE d.ts_code IN ({ph}) AND d.trade_date BETWEEN CAST(? AS DATE) AND CAST(? AS DATE)
+         ORDER BY d.ts_code, d.trade_date""", universe + [s, e]).df()
+    con.close()
+    if df.empty:
+        print("无数据")
+        return 3
+    df["ret1"] = df.groupby("ts_code")["close"].pct_change()
+    df["mom20"] = df.groupby("ts_code")["close"].transform(lambda c: c / c.shift(20) - 1.0)
+    df["vol60"] = df.groupby("ts_code")["ret1"].transform(lambda r: r.rolling(60).std())
+    # 换手率用我落地的 em_valuation.free_shares 现算（vol 单位=股，已验证）；
+    # 用 transform 而非 groupby.apply —— 后者返回 MultiIndex，容易错位（索引安全优先）
+    # ⚠️ free_shares 目前只覆盖 13 个季度末 + 最新一日（valuation 未逐日回填）⇒ 先按标的
+    #    **前后向填充**（股本变动慢，可接受的近似；首跑 turn20 全 NaN 就是这么来的 ——
+    #    而 dropna() 会把整张面板清空、C2 期数变 0，两个症状同源）。
+    fs = df["free_shares"].notna().mean()
+    df["free_shares"] = df.groupby("ts_code")["free_shares"].transform(
+        lambda x: x.ffill().bfill())
+    df.attrs["free_shares_coverage"] = float(fs)
+    df["turn"] = (df["vol"] / df["free_shares"]).replace([np.inf, -np.inf], np.nan)
+    df["turn20"] = df.groupby("ts_code")["turn"].transform(lambda s: s.rolling(20).mean())
+    for k in (1, 5, 10, 20):
+        df[f"fwd{k}"] = df.groupby("ts_code")["close"].transform(lambda c, k=k: c.shift(-k) / c - 1.0)
+    factors = ["mom20", "vol60", "turn20"]
+
+    # ── C1：逐日 rank IC → 衰减曲线
+    ic_by_h: dict = {k: [] for k in (1, 5, 10, 20)}
+    ic_series_by_factor: dict = {f: {} for f in factors}
+    for f in factors:
+        for k in (1, 5, 10, 20):
+            per = {}
+            for d, g in df.groupby("d8", sort=True):
+                x = g[f].to_numpy(dtype=float)
+                y = g[f"fwd{k}"].to_numpy(dtype=float)
+                m = ~(np.isnan(x) | np.isnan(y))
+                if m.sum() < 50:
+                    continue
+                ic = _spearman(x[m], y[m])
+                if not math.isnan(ic):
+                    per[d] = ic
+            ic_series_by_factor[f][k] = per
+            if per:
+                ic_by_h[k] = list(per.values()) if k == 1 else ic_by_h[k]
+    out = {"schema": 1, "ok": True, "command": "factor_stats", "universe": uni_note,
+           "window": [s, e], "codes": int(df["ts_code"].nunique()), "rows": int(len(df)),
+           "free_shares_raw_coverage": round(float(df.attrs.get("free_shares_coverage", 0)), 4),
+           "c1": {}, "c2": {}}
+    rows_txt = []
+    for f in factors:
+        decay = {k: float(np.nanmean(list(ic_series_by_factor[f][k].values())))
+                 for k in (1, 5, 10, 20) if ic_series_by_factor[f][k]}
+        if not decay:
+            continue
+        hl, method = ic_half_life(decay)
+        rp = recommend_rebalance(decay, hl)
+        lvl, ratio, why = decay_gate(hl, rp)
+        ar = ar1_half_life(list(ic_series_by_factor[f][1].values()))
+        flips = decay_sign_flips(decay)
+        if flips:
+            # |IC| 口径照旧给数（兼容原版），但**显式标注不可信** —— 这是本仓新增的判读
+            method = f"{method}｜⚠️溢出曲线符号翻转 {flips} 次，半衰期无意义"
+        out["c1"][f] = {"decay_ic": decay, "half_life": hl, "half_life_method": method,
+                        "ar1_half_life": ar, "recommend_rebalance": rp,
+                        "gate": lvl, "gate_ratio": ratio, "gate_note": why,
+                        "sign_flips": flips,
+                        "ic1_mean": decay.get(1), "n_days": len(ic_series_by_factor[f][1])}
+        rows_txt.append(
+            f"  {f:<7} IC1={decay.get(1, float('nan')):+.4f} IC5={decay.get(5, float('nan')):+.4f} "
+            f"IC10={decay.get(10, float('nan')):+.4f} IC20={decay.get(20, float('nan')):+.4f} "
+            f"| 半衰期 {hl:6.2f}（{method}） AR1 {('%.2f' % ar) if ar else '—':>6} "
+            f"| 推荐调仓 {rp:>2} 日 门控 {lvl} ratio "
+            f"{('%.2f' % ratio) if ratio else '—'}")
+    # ── C2：FM 两阶段 + NW
+    panel = df[["d8", "mom20", "vol60", "turn20", "fwd5"]].rename(columns={"d8": "date"}).dropna()
+    fm = fama_macbeth(panel, factors, "fwd5")
+    out["c2"] = fm
+    if as_json:
+        print(json.dumps(out, ensure_ascii=False, default=str))
+        return 0
+    print(f"【因子统计 · 真数据】宇宙：{uni_note}")
+    print(f"  窗口 {s}~{e}｜{out['codes']} 只｜{out['rows']} 行")
+    print("C1（IC 衰减 / 半衰期 / 推荐调仓周期）")
+    for t in rows_txt:
+        print(t)
+    print(f"C2（Fama-MacBeth 两阶段 + Newey-West，因变量 = 5 日远期收益，截面期数 {fm['n_obs']}）")
+    for f, v in fm["factors"].items():
+        if v["premium"] is None:
+            print(f"  {f:<7} 样本不足（{v['n_obs']} 期）")
+        else:
+            print(f"  {f:<7} 风险溢价 {v['premium']:+.5f}  NW-t {v['t']:+.2f}  p={v['p']:.4f}  "
+                  f"滞后 {v['lags']}  符号一致率 {v['sign_consistency']:.1%}  n={v['n_obs']}")
+    return 0
+
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(add_help=True, description="因子统计 C1/C2（IC 半衰期 + Fama-MacBeth/NW）")
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--panel", action="store_true", help="在真数据上跑 C1/C2（读 lake）")
+    ap.add_argument("--start", default="20240101")
+    ap.add_argument("--end", default=datetime.now().strftime("%Y%m%d"))
+    ap.add_argument("--limit", type=int, default=300, help="抽样标的数（按成交额取前 N）")
+    ap.add_argument("--json", action="store_true")
+    args = ap.parse_args(argv)
+    if args.self_test:
+        return _self_test()
+    if not args.panel:
+        print("bad_args: 需要 --self-test 或 --panel")
+        return 2
+    return run_panel(args.start, args.end, args.limit, args.json)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

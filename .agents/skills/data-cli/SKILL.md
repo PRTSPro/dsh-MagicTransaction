@@ -96,6 +96,7 @@ whenToUse: "当用户说「跑日更/今天数据更了吗/补数据/回补/缺�
 | 跑日更 / 补数据 / 某步失败处置 | references\日更十步.md(逐步:命令→判据→处置) |
 | 查行情/指标(选路径,选错慢 10 倍) | references\查询与质检.md §1 |
 | 跑质检 / 健康检查 / 判读 FAIL 项 | references\查询与质检.md §2 |
+| 因子 IC 半衰期/推荐调仓周期/Fama-MacBeth+Newey-West | references\因子统计C1C2.md |
 | 单模块质检（不经 run_all） | `%PY% scripts\v2\质检\t5_业务层.py --json` —— 2026-09-30 起 T1~T10/财务质检/性能验收 均支持 `--json` 且 **FAIL→rc=1**（可作门禁） |
 | 元数据变更(退市/新上市/缺因子) | 高频任务配方.md ⑤ 元数据段(元数据清洗.py) |
 | 月归档时点与操作 | references\日更十步.md 第⑩步后收尾段 |
