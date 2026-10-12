@@ -1832,6 +1832,64 @@ def case_EM02_cyq_chips() -> list:
     return res
 
 
+def case_EM03_industry_dim() -> list:
+    """EM-03：行业分类维表（2026-10-12 新落）的**离线**守门。
+
+    覆盖实现期实测到的关键事实与坑：
+      (a) 🔴 **时点性存疑**：13 个季度快照里 industry/name **零变化**，而 free_shares 变化 30.74%；
+          公告域独立证据（2026-07 有 4 只公告"拟变更公司名称/证券简称"）显示其 06-30 与 09-30
+          的 name 仍完全相同 ⇒ 东财该报表疑似把这些列当"当前主表"join，
+          **as_of 是抓取日不是生效日**（非 PIT）。这条必须**可复现**，不许只写在文档里；
+      (b) 稳定性判据**不能**被当成 PIT 证明（零切换率既可能是"分类真的极少变"，
+          也可能是"只存当前分类"）—— 故把时点性做成**诊断项**显式打出；
+      (c) 夹具规模要像真实数据（首版夹具只造 2 个行业 ⇒ 被自己的"行业数>=50"判据判红）。
+    """
+    mod = _load("industry", LANDING / "行业分类.py")
+    import duckdb
+    res = []
+    con = duckdb.connect()
+    con.execute("""CREATE TABLE em_valuation (ts_code VARCHAR, trade_date DATE, industry VARCHAR,
+                                              name VARCHAR, free_shares DOUBLE)""")
+    con.execute("CREATE TABLE day_adj (ts_code VARCHAR, trade_date DATE)")
+    for i in range(60):
+        code, ind = f"{600000 + i}.SH", f"行业{i:02d}"
+        for d, extra in (("2026-03-31", 0), ("2026-06-30", 1000)):
+            con.execute("INSERT INTO em_valuation VALUES (?,?,?,?,?)",
+                        [code, d, ind, f"简称{i:02d}", 1e8 + i + extra])
+            con.execute("INSERT INTO day_adj VALUES (?,?)", [code, d])
+    info = mod.build(con)
+    res.append(("EM-03 build：行数/快照/行业数", info == {"rows": 120, "snapshots": 2, "industries": 60},
+                str(info)))
+    good, items = mod.audit(con)
+    res.append(("EM-03 audit：结构正常时全过（覆盖 60/60、唯一、切换 0%）", good,
+                str([i["name"] for i in items if not i["ok"]])))
+    # (a) 时点性诊断必须**显式出现**（这是本轮最重要的结论，不许静默消失）
+    diag = [i for i in items if i["name"].startswith("字段时点性")]
+    ok_diag = bool(diag) and diag[0]["details"].get("free_shares_changed", 0) > 0 \
+        and diag[0]["details"].get("industry_changed") == 0
+    res.append(("EM-03 时点性诊断可见（行业零变化 + 股本有变化 ⇒ 标为存疑）", ok_diag,
+                diag[0]["message"][:80] if diag else "无诊断项"))
+    # 负例：重复键 / 大面积切换
+    con.execute("INSERT INTO em_valuation VALUES ('600000.SH','2026-06-30','非银金融','简称00',1e8)")
+    mod.build(con)
+    bad_dup, items_dup = mod.audit(con)
+    res.append(("EM-03 重复键 ⇒ 红", not bad_dup and any(
+        i["name"].startswith("唯一性") and not i["ok"] for i in items_dup), "ok"))
+    con.execute("UPDATE em_valuation SET industry='漂移行业' WHERE trade_date=DATE '2026-06-30'")
+    mod.build(con)
+    bad_sw, items_sw = mod.audit(con)
+    sw = [i for i in items_sw if i["name"].startswith("相邻快照切换率")]
+    res.append(("EM-03 大面积切换 ⇒ 红（口径漂移可见）", not bad_sw and sw and not sw[0]["ok"],
+                sw[0]["message"] if sw else "无判据"))
+    con.close()
+    import subprocess
+    p = subprocess.run([sys.executable, str(LANDING / "行业分类.py"), "--self-test"],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    res.append(("EM-03 --self-test 全过（不连库）", p.returncode == 0 and "全部通过" in p.stdout,
+                (p.stdout or p.stderr).strip().splitlines()[-1] if (p.stdout or p.stderr) else "无输出"))
+    return res
+
+
 CASES = {
     "C-1 财务公告流四关键词共写": case_C1_ann_disclosure_multi_keyword,    "C-1b 写后读回核对判据自证": case_C1_merge_readback_guard,
     "C-1c 公告翻页不看 totalpages（修前每日丢尾部）": case_C1c_ann_pagination,
@@ -1859,6 +1917,7 @@ CASES = {
     "ETF-CA-01 公司行为事件表（折算/分红派生 + 金标 + 价值连续）": case_ETF_CA_events,
     "EM-01 东财六族落地（列名/单位/主键策略/缺键拒/自检/三向对账）": case_EM01_eastmoney_lander,
     "EM-02 筹码分布 CYQ（固定网格/股本回填/换手单位/不变量）": case_EM02_cyq_chips,
+    "EM-03 行业分类维表（build/四判据/时点性诊断/负例）": case_EM03_industry_dim,
 }
 
 

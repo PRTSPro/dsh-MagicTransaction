@@ -80,9 +80,24 @@ def main(as_json: bool = False) -> int:
         if not led:
             add(f"{tbl}.账本", n == 0, f"表 {tbl} 有 {n} 行但账本无记录（绕过落地脚本写入？）")
         else:
-            cur = con.execute("SELECT COUNT(*) FROM (SELECT * FROM " + tbl + ")").fetchone()[0]
-            bad = [f"{k}: 账本 {r} ≠ 实存 {cur}" for k, r, _a in led if r != cur]
-            bad += [f"{k}: 落盘 {r} ≠ 接口声明 {a}" for k, r, a in led if a and r != a]
+            # 🔴 必须**按批次**对账，不能拿"整表行数"跟每批的账本比 ——
+            # 2026-10-12 实测：valuation 回填 13 个季度快照后，整表 70,328 行
+            # 与任何单批的账本行数都不等 ⇒ 误报 FAIL（门禁当场抓到）。
+            dcol = dcols[0]
+            bad = []
+            for k, r, a in led:
+                a0, b0 = (str(k).split("~") + [""])[:2]
+                try:
+                    real = con.execute(
+                        f"SELECT COUNT(*) FROM {tbl} WHERE {dcol} BETWEEN CAST(? AS DATE) "
+                        f"AND CAST(? AS DATE)", [a0, b0]).fetchone()[0]
+                except Exception as ex:                              # noqa: BLE001
+                    bad.append(f"{k}: 对账查询失败 {type(ex).__name__}")
+                    continue
+                if real != r:
+                    bad.append(f"{k}: 账本 {r} ≠ 实存 {real}")
+                if a and r != a:
+                    bad.append(f"{k}: 落盘 {r} ≠ 接口声明 {a}")
             add(f"{tbl}.三向对账", not bad, f"账本 {len(led)} 批 / 表 {n} 行" + (f"｜{bad}" if bad else ""),
                 batches=len(led), rows=n)
         # A3 ts_code 格式
