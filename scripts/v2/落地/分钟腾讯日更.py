@@ -372,7 +372,7 @@ def self_test() -> int:
     if _split_by_marks(["EQ.SZ"], {"EQ.SZ": datetime(2026, 9, 18, 15, 0)}, cutoff)[1]:
         bad.append("⑥ 边界错：data_last == cutoff 不该判长期无数据")
 
-    print("分钟腾讯日更自检：8 例")
+    print("分钟腾讯日更自检：7 例")          # ①~⑦（L7-03 指出此前写 8 例与实际编号不符）
     if bad:
         for b in bad:
             print("  ✗ " + b)

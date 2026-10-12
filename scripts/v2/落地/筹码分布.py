@@ -93,8 +93,11 @@ def cyq_series(rows: list[dict], *, bins: int = BINS, method: str = "triangle",
     lows = [float(r["low"]) for r in rows]
     highs = [float(r["high"]) for r in rows]
     if fixed_grid:
-        # 本仓缺省：**一次划定**全窗口网格（旧筹码永远不会因为网格变化被摊薄）
-        g_lo, g_hi = min(lows) * (1 - PAD), max(highs) * (1 + PAD)
+        # 🔴 2026-10-12 review L5-02（medium）：原先取**全窗口**极值 ⇒ 历史某天的指标会随**未来**价格
+        #    漂移（实测同一天 maxΔ获利盘 0.3068/0.830；docstring「后复权 ⇒ 可复现」不成立），
+        #    整段算完再按日切片喂回测就等于带前视。现改为**因果锚定**：网格从首日起、只在当日价格
+        #    越界时扩张，扩张时把旧筹码**保质量重采样**（避免原版 np.interp 后的摊薄）。
+        g_lo, g_hi = lows[0] * (1 - PAD), highs[0] * (1 + PAD)
     else:
         # 复刻原版：网格从**首日**价格区间起、逐日按当日 [low,high] 扩张。
         # 🔴 自检抓到过我这里写错：初始若用全窗口网格，扩张分支**永不触发** ⇒
@@ -102,14 +105,26 @@ def cyq_series(rows: list[dict], *, bins: int = BINS, method: str = "triangle",
         g_lo, g_hi = lows[0] * (1 - PAD), highs[0] * (1 + PAD)
     if not (g_hi > g_lo):
         g_hi = g_lo + 1e-6
-    grid = np.linspace(g_lo, g_hi, bins)
+    grid = np.geomspace(g_lo, g_hi, bins) if fixed_grid else np.linspace(g_lo, g_hi, bins)
     chips = None
     out: list[dict] = []
     prev_close = None
+    grid_expansions = 0
     for r in rows:
         low, high, close = float(r["low"]), float(r["high"]), float(r["close"])
         turn = float(r.get("turnover") or 0.0)
         capped = False
+        # 因果扩张（仅 fixed_grid）：越界才扩，且旧筹码保质量重采样
+        if fixed_grid and chips is not None and (low < grid[0] or high > grid[-1]):
+            new_grid = np.geomspace(min(grid[0], low * (1 - PAD)), max(grid[-1], high * (1 + PAD)), bins)
+            cum = np.concatenate(([0.0], np.cumsum(chips)))
+            cdf = np.interp(new_grid, grid, cum[1:], left=0.0, right=float(chips.sum()))
+            new_chips = np.diff(np.concatenate(([0.0], cdf)))
+            tot = float(new_chips.sum())
+            if tot > 0:
+                new_chips *= float(chips.sum()) / tot      # **质量守恒**（否则旧筹码被摊薄）
+            chips, grid = new_chips, new_grid
+            grid_expansions += 1
         if chips is None:
             chips = daily_distribution(low, high, close, grid, method)      # 首日全量初始化
         elif turn > 0:
@@ -144,6 +159,7 @@ def cyq_series(rows: list[dict], *, bins: int = BINS, method: str = "triangle",
         out.append({
             "date": str(r["date"]), "close": close, "turnover": turn,
             "decay_capped": bool(capped),          # True ⇒ 换手率 >100%，当日筹码被整段替换
+            "grid_lo": float(grid[0]), "grid_hi": float(grid[-1]),   # 网格边界（L5-02：可复现性可查）
             "turnover_suspect": bool(r.get("turnover_suspect", False)),
             "avg_cost": float((chips * grid).sum() / total) if total > 0 else None,
             "winner": float(below), "active_chips": float(active), "penetration": pen,
@@ -188,25 +204,40 @@ def load_rows(con, code: str, start: str, end: str) -> tuple[list[dict], dict]:
     if not fs_known:
         raise ValueError(f"{code}: 窗口内无任何流通股本数据（em_valuation 未覆盖该区间）"
                          f"—— 换手率无从计算，拒绝产出（先跑 东财落地.py --dataset valuation）")
-    fs_fix = fs_known[-1]                     # 最近可用值（窗口内最后一天）
-    rows, miss, fb, suspect = [], 0, 0, 0
-    max_turn = 0.0
-    for d, lo, hi, c, vol, fs, to in raw:
-        if fs is None or float(fs) <= 0:
-            miss += 1
+    # 🔴 2026-10-12 review L5-01（high）：原先回填取 fs_known[-1] = **窗口最后一天**的股本 ⇒
+    #    em_valuation 只有 13 个季末快照（实测窗口 3,613,812 stock-day 里 98.2% 无当日值），
+    #    等于**拿未来股本算过去**（PIT 违规）；且股本跳变不小（as-of 对照 P90=1.68、P99=4.69、
+    #    最大 37.8；>1.2 占 20.2%），实测 001289.SZ 两种口径 maxΔ获利盘 **0.8422**、
+    #    301165.SZ maxΔ90 集中度 **49.24**。现改为 **as-of 回填**（只用 ≤ 当日的最近快照）。
+    rows, miss, fb, suspect, fresh = [], 0, 0, 0, 0
+    max_turn, max_stale, last_fs, last_idx = 0.0, 0, None, None
+    for i, (d, lo, hi, c, vol, fs, to) in enumerate(raw):
+        if fs is not None and float(fs) > 0:
+            last_fs, last_idx = float(fs), i       # 当日就是快照日 ⇒ 更新 as-of 值
+            use_fs, fresh = last_fs, fresh + 1
+        elif last_fs is not None:
+            use_fs = last_fs                         # as-of 回填：≤ 当日的最近快照（不是窗口末值）
             fb += 1
-            use_fs = fs_fix
+            max_stale = max(max_stale, i - (last_idx if last_idx is not None else i))
         else:
-            use_fs = float(fs)
-        turn = max(0.0, (float(vol) / use_fs) if use_fs > 0 else 0.0)
+            use_fs = None                            # 窗口开头尚无任何快照 ⇒ 换手无从计算
+            miss += 1
+        turn = max(0.0, (float(vol) / use_fs) if use_fs else 0.0)
         max_turn = max(max_turn, turn)
         bad = turn > MAX_TURNOVER
         suspect += int(bad)
         rows.append({"date": d, "low": float(lo), "high": float(hi), "close": float(c),
                      "turnover": turn, "turnover_suspect": bad})
-    return rows, {"code": code, "days": len(rows),
-                  "suspect_turnover_days": suspect, "max_turnover": round(max_turn, 4), "missing_free_shares": miss,
-                  "fallback_days": fb, "free_shares_used": fs_fix,
+    n = len(rows)
+    ratio = (fb / n) if n else 0.0
+    return rows, {"code": code, "days": n,
+                  "suspect_turnover_days": suspect, "max_turnover": round(max_turn, 4),
+                  "missing_free_shares": miss,
+                  "asof_backfilled_days": fb,
+                  "fallback_days": fb,                 # 旧键别名（兼容既有消费者/用例）
+                  "backfill_ratio": round(ratio, 4), "fresh_snapshot_days": fresh,
+                  "max_stale_days": max_stale, "free_shares_last": last_fs,
+                  "stale_free_shares": bool(ratio > 0.9),
                   "start": rows[0]["date"], "end": rows[-1]["date"]}
 
 
@@ -221,9 +252,28 @@ def land_code(code: str, metrics: list[dict], root: str) -> str:
     import pyarrow.parquet as pq
     os.makedirs(root, exist_ok=True)
     path = os.path.join(root, f"{code}.parquet")
+    # 🔴 2026-10-12 review L5-03：两处修正 ——
+    #  ① 守卫标记列（decay_capped / turnover_suspect）必须落盘：否则 --allow-suspect-turnover
+    #     放行后的产物里 turnover=42.077 看不出"这天已失效"（本次事故正是这么被静默消费的）；
+    #  ② 覆盖式落盘改**按 date 合并**：同标的用更短窗口重跑会把历史静默截断（实测 668→286 行，
+    #     重叠日 maxΔwinner=0.651）⇒ 现在保留旧文件中不在本次窗口内的日期（新值优先）。
     cols = ["date", "close", "turnover", "avg_cost", "winner", "active_chips", "penetration",
-            "cost05", "cost15", "cost50", "cost85", "cost95", "conc_90", "conc_70"]
-    tbl = pa.table({c: [m.get(c) for m in metrics] for c in cols})
+            "cost05", "cost15", "cost50", "cost85", "cost95", "conc_90", "conc_70",
+            "decay_capped", "turnover_suspect", "grid_lo", "grid_hi"]
+    new_rows = {str(m.get("date")): {c: m.get(c) for c in cols} for m in metrics}
+    merged: dict = {}
+    if os.path.exists(path):
+        try:
+            old_tbl = pq.read_table(path)
+            for r in old_tbl.to_pylist():
+                d = str(r.get("date"))
+                if d and d not in new_rows:                 # 旧文件里本次窗口外的日期 → 保留
+                    merged[d] = {c: r.get(c) for c in cols}
+        except Exception:                                   # noqa: BLE001 —— 旧文件损坏则只写新数据
+            merged = {}
+    merged.update(new_rows)                                 # 新值优先（重叠日被本次重算覆盖）
+    ordered = [merged[d] for d in sorted(merged)]
+    tbl = pa.table({c: [r.get(c) for r in ordered] for c in cols})
     tmp = path + ".tmp"
     pq.write_table(tbl, tmp)
     os.replace(tmp, path)
@@ -244,7 +294,15 @@ def run(codes: list[str], start: str, end: str, *, land: bool = True,
     out = []
     try:
         for code in codes:
-            rows, meta = load_rows(con, code, start, end)
+            # 🔴 2026-10-12 review L5-04：单只失败（如无 valuation 覆盖的退市股，实测 83/5,665 只）
+            #    原先直接抛 ValueError ⇒ **整批中止**、无 JSON 信封、连第一只的结果也丢。现单只隔离。
+            try:
+                rows, meta = load_rows(con, code, start, end)
+            except Exception as e:                     # noqa: BLE001
+                out.append({"code": code, "ok": False, "why": f"{type(e).__name__}: {e}"})
+                if progress:
+                    progress(f"  {code}  ✗ 跳过：{type(e).__name__}: {str(e)[:60]}")
+                continue
             if not rows:
                 out.append({**meta, "ok": False, "why": "无数据（代码错/区间空）"})
                 if progress:
@@ -370,6 +428,20 @@ def _self_test() -> int:
         (c1[-1]["winner"], c2[-1]["winner"], c1[-1]["avg_cost"], c2[-1]["avg_cost"]))
     chk("uniform 分布也能跑（和=1、获利盘 ∈ [0,1]）",
         0.0 <= cyq_series(mk([10, 10, 10], turn=0.5), method="uniform")[-1]["winner"] <= 1.0)
+    # 🔴 L5-02 决定性判据：**因果性** —— 追加一行"未来极值"不得改变已有日期的输出。
+    # 旧实现（网格取全窗口极值）会因这一行改变全部历史日 ⇒ 本用例必须红（验牙）。
+    _base = mk([10.0, 10.2, 10.1, 10.3, 10.2], turn=0.1)
+    _fut = _base + [{"date": "d9999", "low": 1.0, "high": 100.0, "close": 50.0, "turnover": 0.1}]
+    _a = cyq_series(_base)
+    _b = cyq_series(_fut)
+    chk("因果性：追加未来极值行**不改变**已有日期的获利盘/均价（网格因果锚定）",
+        all(abs(_a[i]["winner"] - _b[i]["winner"]) < 1e-12
+            and abs(_a[i]["avg_cost"] - _b[i]["avg_cost"]) < 1e-12 for i in range(len(_a))),
+        [(round(_a[i]["winner"], 6), round(_b[i]["winner"], 6)) for i in range(len(_a))][:3])
+    chk("网格边界逐日落盘（可复现性可查）",
+        all("grid_lo" in x and "grid_hi" in x and x["grid_hi"] > x["grid_lo"] for x in _a),
+        _a[0].get("grid_hi"))
+
     print("筹码分布 自检：" + ("全部通过" if ok else "有 FAIL"))
     return 0 if ok else 1
 
@@ -382,6 +454,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--end", default=datetime.now().strftime("%Y%m%d"))
     ap.add_argument("--bins", type=int, default=BINS)
     ap.add_argument("--method", default="triangle", choices=["triangle", "uniform"])
+
     ap.add_argument("--root", default=CYQ_ROOT)
     ap.add_argument("--no-land", action="store_true", help="只算不落盘")
     ap.add_argument("--json", action="store_true")
