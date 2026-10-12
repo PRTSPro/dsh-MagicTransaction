@@ -256,6 +256,59 @@ def fama_macbeth(panel, factor_cols, ret_col: str, *, winsor=True, standardize=T
 
 
 # ══════════════════════════════════════════════════════════════════
+# C4：滚动 WFO 稳定性列
+# ══════════════════════════════════════════════════════════════════
+
+def wfo_stability(ic_by_day: dict, *, train: int = 60, val: int = 20, step: int = 20,
+                  min_obs: int = 5) -> dict:
+    """滚动 walk-forward 稳定性（逐日 IC 再窗内平均，**拒绝 pooled flatten**）。
+
+    原版（\`compute_wfo_ic\`）：train=60 / val=20 / step=20，逐窗算验证窗 IC，
+    \`stability_score\` = **验证窗 IC > 0 的比例**。
+
+    🔴 **原版的这个口径是错的（本仓修正并保留兼容列）**：IC 恒为负的因子（本仓真数据里
+    mom20/vol60 就是）在"IC>0 比例"下**恒等于 0 = 判成极不稳定**，而它其实非常稳定（一致为负）。
+    故本仓以 \`stability_sign\`（**验证窗符号与训练窗一致的比例**）为主判据，
+    原口径作为 \`stability_pos\` 兼容列一并输出（对拍/历史可比）。
+
+    另给 \`degradation\` = |训练窗 IC| 均值 − |验证窗 IC| 均值（IS→OOS 衰减，对应 E1.9「IS−OOS 差」）。
+    """
+    days = sorted(ic_by_day)
+    arr = np.array([ic_by_day[d] for d in days], dtype=float)
+    windows = []
+    i = 0
+    while i + train + val <= len(days):
+        tr, va = arr[i:i + train], arr[i + train:i + train + val]
+        if np.isfinite(tr).sum() >= min_obs and np.isfinite(va).sum() >= min_obs:
+            windows.append({
+                "train": f"{days[i]}~{days[i + train - 1]}",
+                "val": f"{days[i + train]}~{days[i + train + val - 1]}",
+                "ic_train": float(np.nanmean(tr)), "ic_val": float(np.nanmean(va))})
+        i += step
+    if not windows:
+        return {"n_windows": 0, "windows": [], "stability_sign": None,
+                "stability_pos": None, "mean_oos_ic": None, "ir_oos": None,
+                "degradation": None, "verdict": "样本不足"}
+    tr_m = np.array([w["ic_train"] for w in windows])
+    va_m = np.array([w["ic_val"] for w in windows])
+    agree = float(np.mean(np.sign(va_m) == np.sign(tr_m)))
+    pos = float(np.mean(va_m > 0))
+    sd = float(va_m.std(ddof=1)) if va_m.size > 1 else 0.0
+    deg = float(np.mean(np.abs(tr_m)) - np.mean(np.abs(va_m)))
+    if agree >= 0.7 and deg <= 0.01:
+        verdict = "稳定"
+    elif agree >= 0.5:
+        verdict = "弱稳定"
+    else:
+        verdict = "不稳定（训练窗方向不延续到验证窗）"
+    return {"n_windows": len(windows), "windows": windows,
+            "stability_sign": agree, "stability_pos": pos,
+            "mean_oos_ic": float(va_m.mean()),
+            "ir_oos": (float(va_m.mean() / sd) if sd > 0 else None),
+            "degradation": deg, "verdict": verdict}
+
+
+# ══════════════════════════════════════════════════════════════════
 # 自检（合成数据，已知答案；不连库）
 # ══════════════════════════════════════════════════════════════════
 
@@ -355,6 +408,25 @@ def _self_test() -> int:
     # ⚠️ 措辞避开「跳过/SKIP」二字：门禁的判读列按尾部 12 行扫 SKIP|未验|跳过，
     # 自检里写"跳过"会让本域恒挂 +SKIP 标记（假告警，2026-10-12 实测踩到）
     chk("FM：截面太薄时不计入（n_obs 按可用截面计）", fm["n_obs"] == 120, fm["n_obs"])
+
+    # ── C4 滚动 WFO：稳定因子 vs 不稳定因子；**负 IC 因子不许被判成不稳定**（原版口径的错）
+    days = [f"d{i:04d}" for i in range(300)]
+    stable_neg = {d: -0.03 + rng.normal(0, 0.01) for d in days}          # 恒负且稳
+    r_neg = wfo_stability(stable_neg, train=60, val=20, step=20)
+    # 窗口数 = floor((300-60-20)/20)+1 = 12（自检首版写 11，是**判据算错**而不是代码错）
+    chk("WFO：恒负且稳的因子 ⇒ stability_sign 高",
+        r_neg["stability_sign"] == 1.0 and r_neg["n_windows"] == 12, r_neg["n_windows"])
+    chk("🔴 WFO：同因子在原版口径（IC>0 比例）下恒为 0 = 误判极不稳定（本仓修正点）",
+        r_neg["stability_pos"] == 0.0 and r_neg["verdict"] == "稳定",
+        f"stability_pos={r_neg['stability_pos']} verdict={r_neg['verdict']}")
+    flipping = {d: (0.05 if (i // 40) % 2 == 0 else -0.05) + rng.normal(0, 0.01)
+                for i, d in enumerate(days)}
+    r_flip = wfo_stability(flipping, train=60, val=20, step=20)
+    chk("WFO：方向翻转的因子 ⇒ stability_sign 低 + 判不稳定",
+        r_flip["stability_sign"] < 0.7 and "不稳定" in r_flip["verdict"],
+        f"{r_flip['stability_sign']:.2f} {r_flip['verdict']}")
+    chk("WFO：样本不足时不编造数字",
+        wfo_stability({d: 0.01 for d in days[:40]})["verdict"] == "样本不足", "ok")
     print("因子统计 自检：" + ("全部通过" if ok else "有 FAIL"))
     return 0 if ok else 1
 
@@ -461,7 +533,8 @@ def run_panel(start: str, end: str, limit: int, as_json: bool = False) -> int:
     out = {"schema": 1, "ok": True, "command": "factor_stats", "universe": uni_note,
            "window": [s, e], "codes": int(df["ts_code"].nunique()), "rows": int(len(df)),
            "free_shares_raw_coverage": round(float(df.attrs.get("free_shares_coverage", 0)), 4),
-           "c1": {}, "c2": {}}
+           "c1": {}, "c2": {}, "c4": {}}
+    out_c4: dict = {}
     rows_txt = []
     for f in factors:
         decay = {k: float(np.nanmean(list(ic_series_by_factor[f][k].values())))
@@ -476,6 +549,8 @@ def run_panel(start: str, end: str, limit: int, as_json: bool = False) -> int:
         if flips:
             # |IC| 口径照旧给数（兼容原版），但**显式标注不可信** —— 这是本仓新增的判读
             method = f"{method}｜⚠️溢出曲线符号翻转 {flips} 次，半衰期无意义"
+        wfo = wfo_stability(ic_series_by_factor[f][1])
+        out_c4[f] = wfo
         out["c1"][f] = {"decay_ic": decay, "half_life": hl, "half_life_method": method,
                         "ar1_half_life": ar, "recommend_rebalance": rp,
                         "gate": lvl, "gate_ratio": ratio, "gate_note": why,
@@ -499,6 +574,14 @@ def run_panel(start: str, end: str, limit: int, as_json: bool = False) -> int:
     print("C1（IC 衰减 / 半衰期 / 推荐调仓周期）")
     for t in rows_txt:
         print(t)
+    print(f"C4（滚动 WFO 稳定性：train 60 / val 20 / step 20，验证窗逐日 IC 均值）")
+    for f, v in out_c4.items():
+        if not v["n_windows"]:
+            print(f"  {f:<7} {v['verdict']}")
+            continue
+        print(f"  {f:<7} 窗口 {v['n_windows']}｜符号一致率 {v['stability_sign']:.1%}｜"
+              f"OOS 均值 {v['mean_oos_ic']:+.4f}｜OOS IR {('%.2f' % v['ir_oos']) if v['ir_oos'] else '—'}｜"
+              f"衰减 {v['degradation']:+.4f}｜原版口径(IC>0 比例) {v['stability_pos']:.1%}｜{v['verdict']}")
     print(f"C2（Fama-MacBeth 两阶段 + Newey-West，因变量 = 5 日远期收益，截面期数 {fm['n_obs']}）")
     for f, v in fm["factors"].items():
         if v["premium"] is None:
