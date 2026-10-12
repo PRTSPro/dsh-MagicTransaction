@@ -1012,6 +1012,25 @@ def _self_test() -> int:
         print(("  [OK] " if cond else "  [FAIL] ") + name + ("" if cond else "  " + extra))
         ok = ok and cond
 
+    # 🔴 2026-10-12 review L7-01（high）：加密平仓腿**零测试保护** —— 注入旧口径（只认 side==sell）
+    # 时本自检原先全绿。加密平空是 side="buy" + action="close"（A 股恒 side="sell"）。
+    _crypto_run = {"trades": [
+        {"symbol": "BTCUSDT", "side": "sell", "action": "open", "size": 1.0, "pnl": None},
+        {"symbol": "BTCUSDT", "side": "buy", "action": "close", "size": 1.0, "pnl": 10.0},
+        {"symbol": "ETHUSDT", "side": "buy", "action": "open", "size": 2.0, "pnl": None},
+        {"symbol": "ETHUSDT", "side": "sell", "action": "close", "size": 2.0, "pnl": -5.0},
+    ]}
+    _s = _sells(_crypto_run)
+    chk("加密平仓腿：action=close 的两条都算平仓（含 side=buy 的平空腿）", len(_s) == 2, str(len(_s)))
+    chk("加密字段适配：symbol 能取到标的（fifo 不落空）",
+        len(fifo_pairs(_crypto_run["trades"])[0]) == 2,
+        str(len(fifo_pairs(_crypto_run["trades"])[0])))
+    # 反例：A 股语义（无 action 时回退 side）不受影响
+    _ashare = {"trades": [{"ts_code": "X.SZ", "side": "buy", "qty": 10, "pnl": None},
+                          {"ts_code": "X.SZ", "side": "sell", "qty": 10, "pnl": 1.0}]}
+    chk("A 股无 action 时仍按 side 判平仓（逐位不变）", len(_sells(_ashare)) == 1,
+        str(len(_sells(_ashare))))
+
     print("verify 自测：")
     vals = [100.0, 110.0, 99.0, 120.0]
     chk("日收益只认正分母（分母<=0 的段跳过，正分母段照算）",
