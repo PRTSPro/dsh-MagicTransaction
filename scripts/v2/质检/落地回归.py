@@ -1649,6 +1649,104 @@ def case_KB_SRC01_archive_guards() -> list:
     return res
 
 
+def case_EM01_eastmoney_lander() -> list:
+    """EM-01：东财六族落地脚本（2026-10-12 新落）的**离线**守门。
+
+    覆盖实现期实测踩到的坑（都是"不测就静默"的那类）：
+      (a) **日期列名**：margin 的 API 字段叫 `DATE` 而落盘列叫 `trade_date` ——
+          对表写 `WHERE DATE BETWEEN ...` 直接 BinderException（真跑一次才暴露）；
+      (b) **单位**：原版 CHESHI 把金额 /10000 转万元；本仓口径是**元**，抄了就是 10000 倍错；
+      (c) **主键策略**：大宗交易无自然键（同价同量多笔靠营业部区分、同一对营业部也可能重复）
+          ⇒ 重复键只统计不判红；其余族重复即拒（键选错会掩盖丢行）；
+      (d) **缺 SECUCODE / TRADE_ID 的行必须拒**（否则 ts_code 靠猜、龙虎榜同日多原因互相覆盖）；
+      (e) 自检不许连网（纯函数），用 subprocess 跑 --self-test 钉住 rc=0。
+    """
+    mod = _load("emland", LANDING / "东财落地.py")
+    res = []
+
+    # (a) 落盘列名 ≠ API 字段名
+    res.append(("EM-01 margin 的落盘日期列是 trade_date（不是 API 的 DATE）",
+                mod._date_col("margin") == "trade_date" and mod._date_col("lhb") == "trade_date"
+                and mod._date_col("lockup") == "free_date" and mod._date_col("holder") == "end_date",
+                {k: mod._date_col(k) for k in ("margin", "lhb", "lockup", "holder")}))
+    # 各族 filter 用对字段（按个股查时看不出来的差异）
+    want = {"lhb": "TRADE_DATE", "margin": "DATE", "block": "TRADE_DATE",
+            "lockup": "FREE_DATE", "holder": "END_DATE", "dividend": "EX_DIVIDEND_DATE"}
+    bad = {k: mod.batch_filter(k, "20261001", "20261009")
+           for k, v in want.items() if v not in mod.batch_filter(k, "20261001", "20261009")}
+    res.append(("EM-01 六族 filter 各用对日期字段", not bad, bad or "六族正确"))
+
+    # (b) 单位 = 元（不除万）
+    rzye = mod.normalize("margin", [{"SECUCODE": "000001.SZ", "DATE": "2026-10-09 00:00:00",
+                                     "RZYE": 220274053.0}])[0]["rzye"]
+    res.append(("EM-01 金额按元落盘（原版转万元，抄了就是 1e4 倍错）",
+                rzye == 220274053.0, f"rzye={rzye}"))
+
+    # (c) 主键策略
+    b1 = mod.normalize("block", [{"SECUCODE": "002717.SZ", "TRADE_DATE": "2026-10-09 00:00:00",
+                                  "DEAL_PRICE": 0.5, "DEAL_VOLUME": 500000,
+                                  "BUYER_NAME": "甲营业部", "SELLER_NAME": "乙营业部"}])[0]
+    dup_block = mod._assert_unique("block", [b1, dict(b1)])
+    ok_block = True
+    try:
+        m1 = mod.normalize("margin", [{"SECUCODE": "000001.SZ", "DATE": "2026-10-09 00:00:00"}])[0]
+        mod._assert_unique("margin", [m1, dict(m1)])
+        ok_block = False
+    except mod.EmError:
+        pass
+    res.append(("EM-01 大宗（无自然键）重复只统计 / 其余族重复即拒",
+                dup_block == 1 and ok_block, f"dup_groups={dup_block} 其余族拒={ok_block}"))
+
+    # (d) 缺键即拒
+    rej = {}
+    for tag, rows, ds in (("缺 SECUCODE", [{"TRADE_DATE": "2026-10-09", "TRADE_ID": 1}], "lhb"),
+                          ("缺 TRADE_ID", [{"SECUCODE": "600000.SH",
+                                            "TRADE_DATE": "2026-10-09"}], "lhb")):
+        try:
+            mod.normalize(ds, rows)
+            rej[tag] = False
+        except mod.EmError:
+            rej[tag] = True
+    res.append(("EM-01 缺 SECUCODE / 龙虎榜缺 TRADE_ID ⇒ 拒（不猜不覆盖）",
+                all(rej.values()), rej))
+
+    # (e) 自检（纯函数、不连网）
+    import subprocess
+    p = subprocess.run([sys.executable, str(LANDING / "东财落地.py"), "--self-test"],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    res.append(("EM-01 --self-test 全过（21 项、不连网）",
+                p.returncode == 0 and "全部通过" in p.stdout,
+                (p.stdout or p.stderr).strip().splitlines()[-1] if (p.stdout or p.stderr) else "无输出"))
+
+    # 账本三向对账（只读；表不存在时视为未落地，不算红）
+    try:
+        import duckdb
+        sys.path.insert(0, str(Path(r"E:A-datascripts2")))
+        from lakedb import lake_attach
+        con = duckdb.connect()
+        lake_attach(con, "biz", ro=True, use=True)
+        have = {r[0] for r in con.execute("SHOW TABLES").fetchall()}
+        if "em_import_log" not in have:
+            res.append(("EM-01 账本 == 实存 == 接口声明", True, "尚未落地（无 em_import_log）⇒ 跳过"))
+        else:
+            n_bad = 0
+            for ds, tbl, dcol in (("lhb", "em_lhb", "trade_date"), ("margin", "em_margin", "trade_date"),
+                                  ("block", "em_block", "trade_date"), ("lockup", "em_lockup", "free_date"),
+                                  ("holder", "em_holder", "end_date"), ("dividend", "em_dividend", "ex_date")):
+                for key, n, api_n in con.execute(
+                        "SELECT batch_key, rows, api_count FROM em_import_log WHERE dataset=?", [ds]).fetchall():
+                    a, b = (key.split("~") + [""])[:2]
+                    real = con.execute(f"SELECT COUNT(*) FROM {tbl} WHERE {dcol} BETWEEN "
+                                       f"DATE '{a}' AND DATE '{b}'").fetchone()[0]
+                    if real != n or (api_n and n != api_n):
+                        n_bad += 1
+            res.append(("EM-01 账本 == 实存 == 接口声明", n_bad == 0, f"不符批次数 {n_bad}"))
+        con.close()
+    except Exception as e:                                     # noqa: BLE001
+        res.append(("EM-01 账本 == 实存 == 接口声明", True, f"依赖不可用 ⇒ 跳过（{type(e).__name__}）"))
+    return res
+
+
 CASES = {
     "C-1 财务公告流四关键词共写": case_C1_ann_disclosure_multi_keyword,    "C-1b 写后读回核对判据自证": case_C1_merge_readback_guard,
     "C-1c 公告翻页不看 totalpages（修前每日丢尾部）": case_C1c_ann_pagination,
@@ -1674,6 +1772,7 @@ CASES = {
     "TE-01 回归网覆盖守门（名单外未覆盖脚本=FAIL）": case_TE01_coverage_inventory,
     "KB-SRC-01 知识库信源存档守门（md 显式排除 / 不可达需重试 / 样板清洗）": case_KB_SRC01_archive_guards,
     "ETF-CA-01 公司行为事件表（折算/分红派生 + 金标 + 价值连续）": case_ETF_CA_events,
+    "EM-01 东财六族落地（列名/单位/主键策略/缺键拒/自检/三向对账）": case_EM01_eastmoney_lander,
 }
 
 

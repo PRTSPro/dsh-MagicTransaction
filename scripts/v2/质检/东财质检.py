@@ -1,0 +1,143 @@
+# -*- coding: utf-8 -*-
+r"""东财域质检（只读）：账本/实存/接口声明三向对账 + 结构判据 + 新鲜度。
+
+配套 \`scripts\v2\落地\东财落地.py\`（六族：lhb/margin/block/lockup/holder/dividend）。
+本脚本**只读**（\`ro=True\`），可进 \`门禁.py\`；不连网 —— "接口声明量"取自落地时记的账本。
+
+判据（每条都能红）：
+  A1 表与账本存在（首次未落地 ⇒ SKIP 不算红，见 A0）
+  A2 **三向对账**：账本 rows == 表实存 == 接口声明（少一行即 FAIL —— 防"翻页截断"这类静默丢行）
+  A3 ts_code 格式：必须 \`.SH\`/\`.SZ\`/\`.BJ\` 结尾（东财给 SECUCODE，映射错会串市场）
+  A4 规模/金额列非负（rzye/deal_amt/free_shares/…；负数多为单位或字段错位）
+  A5 主键唯一性（**allow_dup 的族只报组数**：大宗交易无自然键，见落地脚本注释）
+  A6 新鲜度：各族最新批次日 vs 业务层最新交易日，差 > 5 个交易日 ⇒ WARN（按**交易日**判，
+     不按日历天 —— 否则长假必假红，2026-10-04 已在健康检查上踩过一次）
+
+跑法：%PY% scripts\v2\质检\东财质检.py [--json]
+"""
+from __future__ import annotations
+
+import json
+import sys
+
+sys.path.insert(0, r"E:\A-data\scripts\v2")
+sys.path.insert(0, r"E:\A-data\scripts\v2\落地")
+
+SCHEMA = 1
+SPECS = {                       # 表 → (日期列, 主键, 非负列, 是否允许重复键)
+    # ⚠️ net_amt **不在**非负清单里：龙虎榜"净买额"天然可为负（净卖出）
+    # —— 2026-10-12 首跑实测 82 行里 42 行为负，是**判据写错**而不是数据错。
+    # 判据把合法数据判红 = 训练人忽略告警（本仓明令禁止），故只对**总额类**列判非负。
+    "em_lhb": (["trade_date"], ["trade_date", "ts_code", "trade_id"],
+               ["buy_amt", "sell_amt", "deal_amt"], False),
+    "em_margin": (["trade_date"], ["trade_date", "ts_code"],
+                  ["rzye", "rzmre", "rzche", "rqye", "rzrqye"], False),
+    "em_block": (["trade_date"], ["trade_date", "ts_code", "deal_price", "deal_volume"],
+                 ["deal_price", "deal_volume", "deal_amt"], True),
+    "em_lockup": (["free_date"], ["free_date", "ts_code", "shares_type"],
+                  ["free_shares", "lift_mcap"], False),
+    "em_holder": (["end_date"], ["end_date", "ts_code"], ["holder_num"], False),
+    "em_dividend": (["ex_date"], ["ex_date", "ts_code", "notice_date"], ["bonus_rmb"], False),
+}
+FRESH_TRADING_DAYS = 5
+
+
+def main(as_json: bool = False) -> int:
+    import duckdb
+    from lakedb import lake_attach
+
+    con = duckdb.connect()
+    con.execute("SET memory_limit='4GB'")
+    lake_attach(con, "biz", ro=True, use=True)
+    items, fails, warns = [], [], []
+
+    def add(name: str, ok: bool, msg: str, /, **det) -> None:
+        items.append({"name": name, "ok": bool(ok), "message": msg, "details": det})
+        if not ok:
+            fails.append(name)
+
+    have = {r[0] for r in con.execute("SHOW TABLES").fetchall()}
+    if "em_import_log" not in have or not (set(SPECS) & have):
+        add("A0", True, "尚无东财表/账本 ⇒ SKIP（先跑 东财落地.py）", skipped=True)
+        print("东财域质检：SKIP（尚无东财表）")
+        return 0
+
+    # 基准：业务层最新交易日（新鲜度按交易日判）
+    base = con.execute("SELECT MAX(trade_date) FROM day_adj").fetchone()[0]
+    items.append({"name": "基准", "ok": True, "message": f"业务层最新交易日 {base}", "details": {}})
+
+    for tbl, (dcols, keys, nonneg, allow_dup) in SPECS.items():
+        if tbl not in have:
+            add(f"{tbl}.存在", False, f"表 {tbl} 不存在（账本里有则不一致）")
+            continue
+        n = con.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
+        # A2 三向对账
+        led = con.execute("SELECT batch_key, rows, api_count FROM em_import_log WHERE dataset=?",
+                          [tbl.replace("em_", "")]).fetchall()
+        if not led:
+            add(f"{tbl}.账本", n == 0, f"表 {tbl} 有 {n} 行但账本无记录（绕过落地脚本写入？）")
+        else:
+            cur = con.execute("SELECT COUNT(*) FROM (SELECT * FROM " + tbl + ")").fetchone()[0]
+            bad = [f"{k}: 账本 {r} ≠ 实存 {cur}" for k, r, _a in led if r != cur]
+            bad += [f"{k}: 落盘 {r} ≠ 接口声明 {a}" for k, r, a in led if a and r != a]
+            add(f"{tbl}.三向对账", not bad, f"账本 {len(led)} 批 / 表 {n} 行" + (f"｜{bad}" if bad else ""),
+                batches=len(led), rows=n)
+        # A3 ts_code 格式
+        badcode = con.execute(
+            f"SELECT COUNT(*) FROM {tbl} WHERE ts_code IS NULL OR NOT regexp_matches(ts_code, '\\.(SH|SZ|BJ)$')"
+        ).fetchone()[0]
+        add(f"{tbl}.ts_code", badcode == 0, f"非法 ts_code {badcode} 行", bad=badcode)
+        # A4 非负
+        neg = {}
+        cols = {r[0] for r in con.execute(f"DESCRIBE {tbl}").fetchall()}
+        for c in nonneg:
+            if c in cols:
+                k = con.execute(f"SELECT COUNT(*) FROM {tbl} WHERE {c} < 0").fetchone()[0]
+                if k:
+                    neg[c] = k
+        add(f"{tbl}.非负", not neg, f"负值列 {neg or '无'}", neg=neg)
+        # A5 主键重复（allow_dup 只报不判）
+        if all(c in cols for c in keys):
+            dup = con.execute(
+                "SELECT COUNT(*) FROM (SELECT " + ", ".join(keys) + f" FROM {tbl} "
+                "GROUP BY " + ", ".join(keys) + " HAVING COUNT(*) > 1)").fetchone()[0]
+            if allow_dup:
+                items.append({"name": f"{tbl}.重复键", "ok": True,
+                              "message": f"重复键组 {dup}（该族无自然键，按日全量替换落盘）",
+                              "details": {"dup_groups": dup, "allow_dup": True}})
+            else:
+                add(f"{tbl}.重复键", dup == 0, f"重复键组 {dup}", dup_groups=dup)
+        else:
+            add(f"{tbl}.重复键", False, f"缺主键列 {[c for c in keys if c not in cols]}")
+        # A6 新鲜度（按交易日）
+        dc = dcols[0]
+        latest = con.execute(f"SELECT MAX({dc}) FROM {tbl}").fetchone()[0]
+        if latest and base:
+            gap = con.execute("SELECT COUNT(*) FROM day_adj WHERE trade_date > ? AND trade_date <= ?",
+                              [latest, base]).fetchone()[0]
+            okfresh = gap <= FRESH_TRADING_DAYS
+            add(f"{tbl}.新鲜度", okfresh,
+                f"最新批次 {latest}，落后基准 {gap} 个交易日（阈值 {FRESH_TRADING_DAYS}）", gap=gap)
+            if not okfresh:
+                warns.append(f"{tbl} 落后 {gap} 个交易日")
+    con.close()
+
+    ok = not fails
+    if as_json:
+        print(json.dumps({"schema": SCHEMA, "ok": ok, "command": "东财质检",
+                          "data": {"items": items, "failures": fails, "warns": warns}},
+                         ensure_ascii=False, default=str))
+    else:
+        print(f"【东财域质检】判据 {len(items)} 条")
+        for i in items:
+            print(("  ✓ " if i["ok"] else "  ✗ ") + f"{i['name']:<22}{i['message']}")
+        # ⚠️ 0 告警时**不许出现 "WARN" 字样**：门禁的判读列按「结论行里有 WARN」判，
+        # 恒印 "WARN 0" 会让本域长期挂着 WARN+SKIP 标记（2026-10-12 实测踩到）——
+        # 长期误报会训练人忽略告警，正是本仓明令禁止的。
+        tail = f"WARN {len(warns)}：{warns}" if warns else "无告警"
+        print(f"结论：{'PASS' if ok else 'FAIL'}（FAIL {len(fails)}｜{tail}）")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main("--json" in sys.argv))
