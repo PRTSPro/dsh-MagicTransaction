@@ -101,9 +101,39 @@ def _equity_series(run: dict[str, Any]) -> tuple[list[str], list[float]]:
     return dates, vals
 
 
+def _code_of(t: dict[str, Any]) -> str:
+    """标的键：A 股 ts_code / 加密 symbol（2026-10-12 review L1-03 修）。"""
+    return str(t.get("ts_code") or t.get("symbol") or "")
+
+
+def _qty_of(t: dict[str, Any]) -> float:
+    """数量键：A 股 qty / 加密 size（同上）。"""
+    v = t.get("qty")
+    if v is None:
+        v = t.get("size")
+    return float(v or 0.0)
+
+
 def _sells(run: dict[str, Any]) -> list[dict[str, Any]]:
-    return [t for t in (run["trades"] or [])
-            if str(t.get("side", "")).lower() == "sell" and t.get("pnl") is not None]
+    """平仓腿。
+
+    🔴 2026-10-12 review L1-01：原先只认 side=='sell' ⇒ **加密域丢掉全部平空腿**
+    （平空是 side='buy' + action='close'）。实测某加密 run：verify 报 1620 笔 /
+    胜率 45.62% / 盈亏比 1.216，而同 run 引擎 stats 是 3202 笔 / 48.00% /
+    1.010 —— 丢了 49.4% 的样本，且丢的那半**系统性更优**，两者在一次阅读里互相矛盾。
+    现按 action 判（close/liquidation），无 action 才回退 side=='sell'（A 股逐位不变）。
+    """
+    out = []
+    for t in (run["trades"] or []):
+        if t.get("pnl") is None:
+            continue
+        act = str(t.get("action") or "").lower()
+        if act:
+            if act in ("close", "liquidation"):
+                out.append(t)
+        elif str(t.get("side", "")).lower() == "sell":
+            out.append(t)
+    return out
 
 
 def _annual_days(run: dict[str, Any], override: float | None = None) -> float:
@@ -467,7 +497,7 @@ def fifo_pairs(trades: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict
     warns: list[str] = []
     by_code: dict[str, list[dict[str, Any]]] = {}
     for t in trades or []:
-        code = str(t.get("ts_code") or "")
+        code = _code_of(t)                      # A 股 ts_code / 加密 symbol（L1-03）
         if code:
             by_code.setdefault(code, []).append(t)
 
@@ -478,19 +508,27 @@ def fifo_pairs(trades: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict
         queue: list[list[Any]] = []            # [剩余股数, 买入日, 买入价, 分摊买入费]
         for t in ts:
             try:
-                qty = abs(int(float(t.get("qty") or 0)))
+                qty = abs(int(_qty_of(t)))      # A 股 qty / 加密 size（L1-03）
                 price = float(t.get("price") or 0.0)
                 fee = float(t.get("fee") or 0.0)
             except (TypeError, ValueError):
                 continue
             side = str(t.get("side") or "").lower()
+            act = str(t.get("action") or "").lower()
             if qty <= 0:
                 continue
-            if side == "buy":
+            # 入场/出场判定：有 action 时以它为准（加密：open=入场、close/liquidation=出场，
+            # 方向由 side 表达）—— 否则空头腿的买卖方向会被反过来（L1-03）
+            if act:
+                is_entry = act == "open"
+                is_exit = act in ("close", "liquidation")
+            else:
+                is_entry, is_exit = side == "buy", side == "sell"
+            if is_entry:
                 # 记原始股数：拆分配对时费用必须按 take/原始股数 分摊，
                 # 否则一笔买被拆给两笔卖时费用会被重复计入（2026-10-11 自测抓到）。
                 queue.append([qty, str(t.get("date") or ""), price, fee, qty])
-            elif side == "sell":
+            elif is_exit:
                 left, sell_fee_left = qty, fee
                 while left > 0 and queue:
                     lot = queue[0]
@@ -590,6 +628,15 @@ def regret(run_dir: str, min_profit: float = 0.01, with_lake: bool = True) -> di
             daily = _lake_daily(codes, start, end)
         except Exception as e:  # noqa: BLE001 —— 无库/无网时降级：只出配对统计，不出 MFE
             daily, warns = {}, warns + [f"lake 取数失败，MFE/MAE 不可用：{type(e).__name__}: {e}"]
+        # 🔴 2026-10-12 review L1-02：_lake_daily 查 0 行时返回 {} 且**不抛异常** ⇒
+        #    非 A 股标的（ETF/加密）会得到"配对 191 笔（MFE 可算 0）… 后悔交易 0 笔"这种
+        #    **看着完整、其实是不可用**的报告。这里必须显式判空并给出 verdict。
+        if codes and not daily:
+            out["lake_error"] = (f"标的在 biz.day_adj 无日线（{len(codes)} 只，"
+                                 f"{codes[0]} 等）—— 该表只含 A 股股票（.SH/.SZ/.BJ），"
+                                 f"ETF/加密标的的 MFE 与后悔交易**不可用**，不是 0 笔")
+            out["verdict"] = "不可用：lake 无该标的日线（非 A 股标的）"
+            return out
         for p in pairs:
             rows = daily.get(p["ts_code"]) or []
             win = [(d, r) for d, r in rows
@@ -727,18 +774,35 @@ def turnover(run_dir: str, annual_days: float | None = None, with_lake: bool = T
     daily_traded: list[tuple[str, float]] = []
     counts: list[int] = []
     holdings_by_date: dict[str, dict[str, int]] = {}
+    # 🔴 2026-10-12 review L1-04：重建是「纯买卖加减」，**不认除权送转** ⇒ 除权日之后
+    #    引擎的股数与重建股数不同口径，卖出会"卖超"而被静默 pop（活仓整只消失）。
+    #    实测全库 1100 个 run：150 个出现过卖超、3 个活仓被丢。本轮先做到**可见**
+    #    （显式计数 + 上报，不再静默），按复权因子归一化股数留待下一批。
+    oversell_events = 0
+    oversell_codes: list[str] = []
     for d in dates:
         gross = 0.0
         for t in by_date.get(d, []):
             try:
-                q = abs(int(float(t.get("qty") or 0)))
+                q = abs(int(_qty_of(t)))        # A 股 qty / 加密 size（L1-03）
                 px = float(t.get("price") or 0.0)
             except (TypeError, ValueError):
                 continue
+            code = _code_of(t)
+            if not code:
+                continue
             gross += q * px
-            qty[t["ts_code"]] = qty.get(t["ts_code"], 0) + (q if str(t.get("side")) == "buy" else -q)
-            if qty[t["ts_code"]] <= 0:
-                qty.pop(t["ts_code"], None)
+            act = str(t.get("action") or "").lower()
+            is_entry = (act == "open") if act else (str(t.get("side")) == "buy")
+            nxt = qty.get(code, 0) + (q if is_entry else -q)
+            if nxt <= 0:
+                if nxt < 0:                     # 卖超 ⇒ 除权/字段口径不一致，显式记账
+                    oversell_events += 1
+                    if code not in oversell_codes:
+                        oversell_codes.append(code)
+                qty.pop(code, None)
+            else:
+                qty[code] = nxt
         daily_traded.append((d, gross))
         counts.append(len(qty))
         holdings_by_date[d] = dict(qty)
@@ -758,6 +822,10 @@ def turnover(run_dir: str, annual_days: float | None = None, with_lake: bool = T
             "max_daily_one_way": _r(max(one_way)) if one_way else None,
             "days_with_trades": sum(1 for _, g in daily_traded if g > 0),
         },
+        "oversell_events": oversell_events,
+        "oversell_codes": oversell_codes[:5],
+        "oversell_note": ("卖出股数 > 重建持仓（除权送转未归一化 / 字段口径不一致）⇒ "
+                          "集中度与容量可能偏低；0 = 未出现"), 
         "positions": {
             "mean_count": _r(_mean(counts), 3),
             "mean_count_when_active": _r(_mean(active), 3) if active else None,
@@ -774,6 +842,11 @@ def turnover(run_dir: str, annual_days: float | None = None, with_lake: bool = T
         except Exception as e:  # noqa: BLE001
             out["lake_error"] = f"{type(e).__name__}: {e}"
             daily = {}
+        if not daily:
+            # L1-02：空结果必须显式（否则集中度/容量整块消失、报告却看着完整）
+            out["lake_error"] = (out.get("lake_error") or
+                                 f"标的在 biz.day_adj 无日线（{len(codes)} 只）—— "
+                                 f"集中度与容量**不可用**（该表只含 A 股股票），不是 0")
         if daily:
             top1, top3, hhi, cap_share = [], [], [], []
             for d, hold in holdings_by_date.items():
