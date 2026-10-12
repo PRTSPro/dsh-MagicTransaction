@@ -1,0 +1,94 @@
+---
+name: mode-preset
+description: 'DSH 双模式预设（dev 开发模式 / prod 生产模式）的装配·自检·改动·卸载手册(E:\A-data)。本技能应在用户要求"装预设/换模式/切开发模式/切生产模式/预设不生效/预设选不到/预设坏了/改预设/给预设加工具/卸载预设"，或 Agent 需要核对预设装配状态（Loader 行是否 active、preset 行数、源码目录是否还在、两个预设有没有漂移）、按协议改 persona/工具矩阵并重新装配时使用。⚠️ 管的是**预设这条 Harness 侧落地链**(bundle→install_bundle→Loader 行→新会话验证)与**两个预设有无漂移**；系统定义走 .agents\docs\投资系统总纲.md §6，开发岗位走 dev-mode，投资服务岗位走 prod-mode。'
+whenToUse: '当用户说「装预设/切模式/开发模式/生产模式/这个预设选不到/没生效/改一下你的人设或工具/卸载预设」，或 Agent 要核对装配状态（Loader 行 / preset 行数 / 源码目录）、按顺序改 persona 与工具矩阵、或排查「预设声明了但会话里没人格」时。'
+---
+
+# 双模式预设装配手册（mode-preset）
+
+> 权威口径：`AGENTS.md`（技能资产化/新鲜度约定）、`.agents\docs\投资系统总纲.md` §6（双模式设计正本）、
+> `.agents\docs\技能体系.md`（frontmatter 铁律/体检与镜像）。
+> 本文件 = 铁律 + 装配流程 + 判据；排障见 §5。
+
+## 0. 铁律（违反本轮作废）
+
+1. **预设不是安全边界**：管的是 Agent 级**身份/工具/提示词**；沙箱权限、模型选择、审批策略属
+   会话/部署级 —— 别承诺"装了预设就自动只读/自动放行"。
+2. **源码目录不可挪、不可删**：profile 侧是 **junction**（`link:E:/A-data/apps/dsh_modes_preset`）。
+   要挪：`remove_bundle` → 挪目录 → 从新路径 `install_bundle`。
+3. **改完必须在\*新会话\*验证**：已开会话保留它启动时的插件 revision —— 拿老会话"验证"是假阴性。
+4. **注册表不扫目录、不接受预设路径**：唯一入口 = bundle patch 插一行 `@deepseek-ai/dsh-agent-preset`
+   ＋ `plugin_manager install_bundle`。
+5. **一处两模式**：`dev` 与 `prod` 的声明写在**同一个** `cordis.patch.yml` 里，别分裂成两份
+   （分裂就会漂移；漂移是这条链最典型的失效）。
+6. **persona 文本内联**：不写外链 —— `cordis:include` 只挂载入口列表、不检视文本文件，
+   外链一失败就是**静默无人格**。改 persona 就改 YAML 里那段文本。
+7. **改完必跑判据**：`%PY% scripts\v2\质检\预设体检.py`（门禁「预设域」，含 **11 例**负例自证）——
+   它判「两个预设的行集与值只允许差在声明过的差异上」；`--self-test` 证明判据**能红**。
+8. **不动内置预设与用户选择**：`standard`/`ptc`/`minimal`/`cordis` 一行不改；
+   `agent-preset-registry` 的 `default`/`selectedDefault` 也不动。
+
+## 1. 资产位置（改一处要核三处）
+
+| 角色 | 路径 |
+|:--|:--|
+| **源码正本**（改动只改这里） | `E:\A-data\apps\dsh_modes_preset\`（`package.json` + `cordis.patch.yml` + `README.md`） |
+| 设计正本（为什么这么设计） | `.agents\docs\投资系统总纲.md` §6 |
+| 岗位手册 | `.agents\skills\dev-mode\SKILL.md` · `.agents\skills\prod-mode\SKILL.md` |
+| 机械判据 | `scripts\v2\质检\预设体检.py`（门禁「预设域」） |
+| profile 侧装配 | `~\.dsh\profiles\web\node_modules\@local\dsh-modes-preset`（**junction**） |
+
+## 2. 装配 / 重装 / 卸载 / 迁移
+
+```
+# 首次安装（或依赖版本会变时）
+plugin_manager install_bundle  target=E:\A-data\apps\dsh_modes_preset
+# ★ 改完 YAML 让它**立刻生效**（热重载）—— 重装的正道，见下方 ⚠️
+plugin_manager set_bundle      target=@local/dsh-modes-preset  enabled=true
+plugin_manager remove_bundle   target=@local/dsh-modes-preset
+# 迁移（不可直接 Move）：remove_bundle → 挪目录 → install_bundle(新路径) → §3 四条
+```
+
+⚠️ **`install_bundle target=<路径>` 不幂等**（2026-10-13 实测）：对**已装且版本未变**的 bundle 会抛
+`ambiguous-install`（源码 `dsh-plugin-manager/lib/index.js:1778-1782` —— `installed` 只收**版本有变化**
+的依赖，为空时回退按 `spec === name` 匹配，而**路径 spec 匹配不上包名** `@local/dsh-modes-preset`
+⇒ `target === undefined`）。**改完 patch 要用 `set_bundle`**（它 `selectBundle` + `reload()` 热重载；
+实测 `application: applied`、`listConfigs` 7 → 6 条、Loader 行同步消失），`install_bundle` 只用于首次安装。
+
+## 3. 自检四条（装完必跑，全过才算成）
+
+| # | 判据 | 怎么看 |
+|:--|:--|:--|
+| ① | Loader 行在且 active | `list_plugins` → `include:preset-dev` / `include:preset-prod`：`enabled: true` + `fiberPhase: active` —— ⚠️ **这只证明"声明行在"，不证明"预设健康"**（`activate()` 把异常吞进 `record.broken`，行照样 active）⇒ 真正的判据是 ④ |
+| ② | 注册表登记 | `cordis_inspect_query` host/Config/listConfigs `{name:'@deepseek-ai/dsh-agent-preset'}` → 内置 4 + 本包 2 = **6** 条（排障期临时加的诊断预设会让它变多；临时预设也必须登记进 `预设体检.py`，否则判红） |
+| ③ | bundle 在册 | `list_bundles` → `@local/dsh-modes-preset`：`installed: true`，rows 含 `preset-dev`/`preset-prod` |
+| ④ | **真在会话里生效** | **开新会话分别选两个模式**，看人格是否生效（唯一真判据）；预设"坏"了会在 `retain` 拒启动会话，起不来就是它 |
+
+补充：`%PY% scripts\v2\质检\预设体检.py`（改过 YAML 后必跑）+ `--dump-rows` 看解析出的行集合
+（本文件第一次写就靠它发现"差异表写错了"）。
+
+## 4. 改动后的收尾
+
+1. 技能有改动 → `%PY% scripts\v2\质检\技能体检.py` 再 `--sync` 同步 `.dsh\skills\` 镜像。
+2. 结构/参数变了 → 先改总纲 §6 与 `AGENTS.md` 索引，再交付（新鲜度约定）。
+3. 门禁「预设域」是这条链的判据；**它不是投资域**，别塞进 `run_all` 的 T1~T10。
+
+## 5. 故障处置（实测过的坑）
+
+| 现象 | 成因 | 处置 |
+|:--|:--|:--|
+| 新会话选不到模式 | bundle 未装 / 行非 active | §3 ①③ 先核；看 `list_plugins` 有无 `broken` 诊断 |
+| 行是 schema 但会话没人格 | persona 渲染失败（插值变量未注册 / `prefix` 非字符串） | 预设体检会判 `{{…}}` 白名单（只允许 `cwd`/`model`）；渲染失败是**静默**的 |
+| 两个模式行为越差越远 | 声明被分裂/单边改动 | `预设体检` 会红（差异集 + 值级比对）；恢复"一处两模式" |
+| `Packages: -2` / pnpm 骂 peer deps | 与本包无关：`dsh-find-plugin@0.4.0` 与 runtime 不兼容、本就 disabled，装 bundle 时被顺带清掉 | 无需处置 |
+| 目录一挪预设就挂 | junction 不是拷贝 | 按 §2 顺序 remove → 挪 → install |
+| 装了但"没变化" | 在**老会话**里验证 | 开新会话 |
+| `install_bundle` 报 `ambiguous-install`（`application: failed`、`changed: false`） | 该 bundle **已装且版本未变**，路径 spec 匹配不上包名 | 改完 patch 用 `set_bundle target=@local/dsh-modes-preset enabled=true` 热重载；`install_bundle target=<路径>` 只用于**首次安装** |
+| 🔴 设置页"加载失败"／会话起不来，而 `list_plugins` 全绿 | **声明行 active ≠ 预设健康**（`activate()` 把异常吞进 `record.broken`）+ 插件**必填 Config 缺项** —— 实锤：`@deepseek-ai/dsh-plan-mode` 的 `section` 必填非空，当时**三个预设都省了它** ⇒ 三条**全部**激活失败 | 跑 `预设体检.py`（「必填 Config」组会点名）→ 补必填项 → `install_bundle` → **开新会话**验证；**别拿 `list_plugins` 当判据** |
+| 开发模式少了"预设作者"技能（`cordis-plugin-development` 等） | `skill-filesystem.customSkillDirs` 的 `!!js` 求值失败**被兜底吃掉**（返回 `[]`）—— 兜底是为了"绝不拖垮挂载"，代价是**静默少技能** | 核表达式是否锚定 `%APPDATA%` 全局安装（`~\.dsh\profiles\...\node_modules` 下**没有** `@deepseek-ai/dsh-agent-preset`，只有 junction 到全局）；可用 node 复算该表达式；体检有 2 条负例盯它 |
+| 要二分定位"哪一行弄坏了预设" | 探针已删（它只在排障期存在） | 模板 `工作区\投资系统定义_20261012\探针预设_已删除_模板.yml` → 粘回 patch 的 `- insert:` 下 → **在 `预设体检.py` 的 `PID_NAMES`/`SHARED_EXPECTED_LEN` 登记**（不登记判红）→ `install_bundle` → 开新会话看能否起手；**用完删掉** |
+
+## 6. 这个预设层**不做**什么
+
+- 不改模型/推理档、沙箱与审批（会话级）；不装第三方插件（`dev` 有装插件能力但那是给"改这两个预设"用的）；
+- 不代替各域技能：预设有**身份与路由**，命令正本永远在各域 `SKILL.md`。
