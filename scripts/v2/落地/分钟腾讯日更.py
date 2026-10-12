@@ -339,6 +339,22 @@ def self_test() -> int:
     except Exception as e:                                # noqa: BLE001
         bad.append(f"⑤ to_frame 对备用行报错：{type(e).__name__}: {e}")
 
+    # ⑦ 成交量单位按板块折算（2026-10-12 修的真 bug：科创板被多乘 100）
+    #    验牙：把 _vol_to_shares 改成恒 ×100 ⇒ 本用例必须 FAIL
+    row_kcb = ("202610090931", 30.0, 30.4, 30.5, 29.9, 1000)      # 科创板：源已是「股」
+    row_main = ("202610090931", 1200.0, 1201.0, 1202.0, 1199.0, 35)  # 主板：源是「手」
+    try:
+        v_kcb = float(to_frame("688806.SH", [row_kcb]).iloc[0]["vol"])
+        v_main = float(to_frame("600519.SH", [row_main]).iloc[0]["vol"])
+        if v_kcb != 1000.0:
+            bad.append(f"⑦ 科创板成交量不得 ×100：实得 {v_kcb}，期望 1000")
+        if v_main != 3500.0:
+            bad.append(f"⑦ 主板成交量须由手折股（×100）：实得 {v_main}，期望 3500")
+        if float(to_frame("689009.SH", [row_kcb]).iloc[0]["vol"]) != 1000.0:
+            bad.append("⑦ 689（科创板 CDR）同样不得 ×100")
+    except Exception as e:                                # noqa: BLE001
+        bad.append(f"⑦ 单位折算自检异常：{type(e).__name__}: {e}")
+
     fetch_m1 = real
     globals()["fetch_m1_any"] = _ORIG_BACKUP
 
@@ -356,22 +372,39 @@ def self_test() -> int:
     if _split_by_marks(["EQ.SZ"], {"EQ.SZ": datetime(2026, 9, 18, 15, 0)}, cutoff)[1]:
         bad.append("⑥ 边界错：data_last == cutoff 不该判长期无数据")
 
-    print("分钟腾讯日更自检：7 例")
+    print("分钟腾讯日更自检：8 例")
     if bad:
         for b in bad:
             print("  ✗ " + b)
         print("判读：FAIL")
         return 1
     print("判读：PASS（主成功不碰备用 / 主失败备用命中且列序正确 / 两路皆失败 / 备用缺失 / "
-          "to_frame 端到端 / 停牌分类三态 + 边界）")
+          "to_frame 端到端 / 停牌分类三态 + 边界 / **成交量单位按板块折算**）")
     return 0
 
 
+def _vol_to_shares(code, v_raw):
+    """腾讯 mkline 的成交量单位**按板块不同** → 统一折算成「股」。
+
+    🔴 2026-10-12 实测（本修复的根据，外部锚 = 腾讯行情 + 库内东财龙虎榜对拍）：
+      · **科创板 688/689（含 689 CDR）返回「股」** —— 实测 sh688806 在 2026-10-09 原始合计
+        **21,470,049**，正是当日真实成交股数；而本脚本原先无条件 ×100 ⇒ 写成 2,147,004,900
+        （**100 倍**），并由此污染 day_adj / 5·15·30min / 全部吃 vol·amount 的下游
+        （CYQ 换手率变 4208%、容量被高估 100×）。同源证据：腾讯日线 5 只 688 量比精确 = 100.0；
+        东财龙虎榜自报当日成交额 6.31 亿 vs 库内 631.23 亿。
+      · **沪深主板/创业板/深主板返回「手」** —— 实测 sh600519 同日合计 35,111 手 = 3,511,100 股 ✓，
+        故这些板块必须 ×100（原行为正确）。
+    口径来源：科创板最小交易单位本来就是 1 股（不是 100 股），源侧按股给量。
+    """
+    base = str(code).split(".")[0]
+    return float(v_raw) if base.startswith(("688", "689")) else float(v_raw) * 100.0
+
+
 def to_frame(code, rows):
-    """条目 → 标准切片行;vol 手→股;amount=vol_股×close(估算)"""
+    """条目 → 标准切片行;vol 按板块折算为股(见 _vol_to_shares);amount=vol_股×close(估算)"""
     recs = []
-    for dt, o, h, l, c, v_hand in rows:
-        v = v_hand * 100.0
+    for dt, o, h, l, c, v_raw in rows:
+        v = _vol_to_shares(code, v_raw)
         recs.append((code, pd.Timestamp(dt), o, h, l, c, v, round(v * c, 2)))
     return pd.DataFrame(recs, columns=COLS)
 
