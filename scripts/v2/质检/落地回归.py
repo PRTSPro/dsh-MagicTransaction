@@ -1945,6 +1945,43 @@ def case_EM05_minute_unit_selftest() -> list:
     ]
 
 
+def case_EM06_eastmoney_qc_freshness() -> list:
+    """EM-06：东财域质检 A6 新鲜度判据的语义进回归网（2026-10-12 门禁抓到 5,208 的假红）。
+
+    为何要单列：A6 原用 `COUNT(*) FROM day_adj` 数"交易日"，而 `day_adj` 是**每票一行**的
+    日线表 ⇒ 2026-10-12 实测区间 (2026-10-09, 2026-10-12] 有 **5,208 行**、去重后只有
+    **1 个交易日**，"落后 1 天"被放大成"落后 5,208 天" ⇒ 判据恒红（阈值 5）。
+    修法 = `COUNT(DISTINCT trade_date)`；本用例两部分：
+      ① 子进程跑 `东财质检.py --self-test`（不连库、不联网）—— 钉住**真实实现**；
+      ② 本地合成表自证"数行 ≠ 数交易日"（6 行 / 2 天），退化回 COUNT(*) 即 rc=1。
+    """
+    import subprocess
+    import duckdb
+
+    mod = QC / "东财质检.py"
+    r = subprocess.run([sys.executable, str(mod), "--self-test"], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
+    txt = ((r.stdout or "") + (r.stderr or "")).strip()
+    con = duckdb.connect()
+    try:
+        con.execute("CREATE TABLE day_adj(trade_date DATE, ts_code VARCHAR)")
+        for d in ("2026-10-09", "2026-10-12"):
+            for c in ("600000.SH", "000001.SZ", "920002.BJ"):
+                con.execute("INSERT INTO day_adj VALUES (CAST(? AS DATE), ?)", [d, c])
+        rows, days = con.execute(
+            "SELECT COUNT(*), COUNT(DISTINCT trade_date) FROM day_adj "
+            "WHERE trade_date > CAST('2026-10-08' AS DATE) "
+            "AND trade_date <= CAST('2026-10-12' AS DATE)").fetchone()
+    finally:
+        con.close()
+    return [
+        ("EM-06 东财质检 --self-test 全过（A6 = 数交易日，不是数行）",
+         r.returncode == 0 and "全部通过" in txt,
+         (txt.splitlines()[-1][:120] if txt else "")),
+        ("EM-06 反例自证：同区间 COUNT(*)=6 行 ≠ COUNT(DISTINCT)=2 交易日（旧写法必判红）",
+         (rows, days) == (6, 2), f"rows={rows} days={days}"),
+    ]
+
 def case_RT_SNAP01_snapshot_channel() -> list:
     r"""RT-SNAP-01（2026-10-12）：实时快照通道 `实时快照.py`（apps\live 的取数正本）离线判据。
 
@@ -2117,6 +2154,7 @@ CASES = {
     "EM-03 行业分类维表（build/四判据/时点性诊断/负例）": case_EM03_industry_dim,
     "EM-04 分钟单位修正（科创板 ×100 回修 / 幂等 / --only-extra 安全阀）": case_EM04_unit_repair,
     "EM-05 写盘路径「分钟腾讯日更」自检进回归网（L7-03）": case_EM05_minute_unit_selftest,
+    "EM-06 东财质检 A6 新鲜度（数交易日 ≠ 数行；自检进回归网）": case_EM06_eastmoney_qc_freshness,
 }
 
 

@@ -10,8 +10,11 @@ r"""东财域质检（只读）：账本/实存/接口声明三向对账 + 结�
   A3 ts_code 格式：必须 \`.SH\`/\`.SZ\`/\`.BJ\` 结尾（东财给 SECUCODE，映射错会串市场）
   A4 规模/金额列非负（rzye/deal_amt/free_shares/…；负数多为单位或字段错位）
   A5 主键唯一性（**allow_dup 的族只报组数**：大宗交易无自然键，见落地脚本注释）
-  A6 新鲜度：各族最新批次日 vs 业务层最新交易日，差 > 5 个交易日 ⇒ WARN（按**交易日**判，
-     不按日历天 —— 否则长假必假红，2026-10-04 已在健康检查上踩过一次）
+  A6 新鲜度：各族最新批次日 vs 业务层最新交易日，差 > 5 个交易日 ⇒ **FAIL（rc=1）**（按**交易日**判，
+     不按日历天 —— 否则长假必假红，2026-10-04 已在健康检查上踩过一次）。
+     ⚠️ 交易日数**必须** `COUNT(DISTINCT trade_date)`：`day_adj` 是「每票一行」的日线表，
+     `COUNT(*)` 数的是"股票-日行数" —— 2026-10-12 实测区间内 5,208 行其实只有 **1 个交易日**，
+     于是"落后 1 天"被放大成"落后 5,208 天"、判据恒红。语义由 `--self-test` 钉住（落地回归 EM-06）
 
 跑法：%PY% scripts\v2\质检\东财质检.py [--json]
 """
@@ -52,6 +55,53 @@ _sys_log.path.insert(0, _os_log.path.dirname(_os_log.path.dirname(_os_log.path.a
 from 日志 import setup as _日志setup
 _LOG = _日志setup("东财质检")
 _LOG.tee()          # 人读输出字节不变；逐行落盘（上限 20000 行）
+
+
+def gap_trading_days(con, latest, base) -> int:
+    """A6 新鲜度差距 = 区间 (latest, base] 内的**交易日**数（左开右闭）。
+
+    🔴 必须 COUNT(DISTINCT trade_date)（2026-10-12 修的真 bug）：day_adj 是**每票一行**的日线表，
+    COUNT(*) 数出来的是"股票-日行数" —— 实测区间 (2026-10-09, 2026-10-12] 有 5,208 行，
+    去重后只有 **1 个交易日**，于是"落后 1 个交易日"被判成"落后 5,208 个交易日"、判据恒红。
+    语义回归：本文件 `--self-test` + `落地回归` EM-06。
+    """
+    return con.execute(
+        "SELECT COUNT(DISTINCT trade_date) FROM day_adj WHERE trade_date > ? AND trade_date <= ?",
+        [latest, base]).fetchone()[0]
+
+
+def _self_test() -> int:
+    """纯自检（不连库、不联网）：钉住 A6 的语义 —— 数**交易日**，不是数行。"""
+    import duckdb
+
+    con = duckdb.connect()
+    con.execute("CREATE TABLE day_adj(trade_date DATE, ts_code VARCHAR)")
+    for d in ("2026-10-09", "2026-10-12"):                      # 2 个交易日
+        for c in ("600000.SH", "000001.SZ", "920002.BJ"):       # × 3 只票 ⇒ 6 行
+            con.execute("INSERT INTO day_adj VALUES (CAST(? AS DATE), ?)", [d, c])
+    rows = con.execute("SELECT COUNT(*) FROM day_adj").fetchone()[0]
+    checks = [
+        ("合成表 = 6 行（每票一行，每日 3 行）", rows == 6, f"rows={rows}"),
+        ("🔴 (10-08, 10-12] = 2 个**交易日**（COUNT(*) 会数成 6 ⇒ 本判据就是抓这个）",
+         gap_trading_days(con, "2026-10-08", "2026-10-12") == 2,
+         f"gap={gap_trading_days(con, '2026-10-08', '2026-10-12')}"),
+        ("左开右闭：latest 当日不计 / base 当日计入",
+         gap_trading_days(con, "2026-10-09", "2026-10-12") == 1,
+         f"gap={gap_trading_days(con, '2026-10-09', '2026-10-12')}"),
+        ("同一日 ⇒ 0", gap_trading_days(con, "2026-10-12", "2026-10-12") == 0,
+         f"gap={gap_trading_days(con, '2026-10-12', '2026-10-12')}"),
+        ("入参乱序（latest > base）⇒ 0，不出负数",
+         gap_trading_days(con, "2026-10-12", "2026-10-09") == 0,
+         f"gap={gap_trading_days(con, '2026-10-12', '2026-10-09')}"),
+        ("阈值常量 = 5（改阈值须显式改这里，不许静默漂移）",
+         FRESH_TRADING_DAYS == 5, f"FRESH_TRADING_DAYS={FRESH_TRADING_DAYS}"),
+    ]
+    bad = [c for c in checks if not c[1]]
+    print(f"【东财质检 自检】{len(checks)} 项（不连库、不联网）")
+    for name, ok, detail in checks:
+        print(("  ✓ " if ok else "  ✗ ") + f"{name}｜{detail}")
+    print(f"结论：{'全部通过' if not bad else 'FAIL ' + str(len(bad))}")
+    return 0 if not bad else 1
 
 
 def main(as_json: bool = False) -> int:
@@ -140,8 +190,7 @@ def main(as_json: bool = False) -> int:
         dc = dcols[0]
         latest = con.execute(f"SELECT MAX({dc}) FROM {tbl}").fetchone()[0]
         if latest and base:
-            gap = con.execute("SELECT COUNT(*) FROM day_adj WHERE trade_date > ? AND trade_date <= ?",
-                              [latest, base]).fetchone()[0]
+            gap = gap_trading_days(con, latest, base)
             okfresh = gap <= FRESH_TRADING_DAYS
             add(f"{tbl}.新鲜度", okfresh,
                 f"最新批次 {latest}，落后基准 {gap} 个交易日（阈值 {FRESH_TRADING_DAYS}）", gap=gap)
@@ -167,4 +216,6 @@ def main(as_json: bool = False) -> int:
 
 
 if __name__ == "__main__":
+    if "--self-test" in sys.argv:                 # 纯自检：钉 A6 语义（不连库、不联网）
+        sys.exit(_self_test())
     sys.exit(main("--json" in sys.argv))
