@@ -12,9 +12,14 @@ r"""知识库信源存档：URL / 本地正本 → 抓存到 E:\投资知识库\
     3. **转换优先**：markitdown 转 Markdown，成功且正文长度 ≥ --最小字数 ⇒ 清洗站点样板后存 `.md`
        （存档 md **一律带 `kb_index: false` frontmatter** —— vault 里任何 .md 都会被 kb 当卡片解析，
        缺 frontmatter = 解析失败 ⇒ 质检 K2 判红；项目口径是**显式排除**，不许靠解析失败排除）；
+       **HTML 转出来丢正文时改走 bs4 正文抽取兜底**（`extract_html_main`：去噪 → 取文本量前几大容器 →
+       挑链接密度最低者 → 按块级元素逐段还原；两个解析器都试，取正文量长的那份 ——
+       lxml 遇「提前出现的 `</html>`」会整段丢正文）。
        失败 / 太短（扫描件无文本层）/ 类型不支持 ⇒ **原样存档**（保留真实扩展名）。
        转出来的正文行（剔除图片/导航行）少于 8 行 ⇒ 判**噪声重**，`.md` 之外**同时保留原始件**（`.htm`/`.pdf`）。
-    4. 落盘 `95-网页存档\<slug>.<ext>`；重名不覆盖，自动加 `-2` / `-3` 后缀（--force 重抓则覆盖原文件）。
+    4. 落盘 `95-网页存档\<slug>.<ext>`；重名不覆盖，自动加 `-2` / `-3` 后缀。
+       `--force` 重抓 ⇒ 落到「旧文件名主干 + **本次应有的**扩展名」（上次原样存档、这次转出正文时
+       扩展名会从 `.htm` 变 `.md`），并把因此变陈旧、且索引已不再引用的旧件**回收**（不留孤儿）。
     5. 向 `95-网页存档\README.md` 索引表追加一行（本地文件 / 来源名 / 原始 URL / 状态）。
        **原始 URL 只允许出现在该索引**（卡片正文禁裸链接，质检 K13）。
     6. 打印卡片里该写的引用串：`[外部: <来源名>](95-网页存档/<file>)（抓取 YYYY-MM-DD）`。
@@ -194,6 +199,72 @@ def convert_md(src: Path, min_chars: int) -> tuple[str | None, str]:
     return text, f"markitdown 转出 {len(text)} 字"
 
 
+# ---------------------------------------------------------------- HTML 正文兜底抽取
+#: 非正文标签（脚本/导航/页脚/表单）
+_HTML_DROP = ("script", "style", "nav", "footer", "header", "aside", "form",
+              "noscript", "iframe", "svg", "button", "select", "option")
+#: 段落级标签（各自成行）
+_HTML_BLOCK = ("h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "td", "th",
+               "blockquote", "pre", "dt", "dd")
+
+
+def _html_best_text(raw: str, parser: str) -> str:
+    """单解析器下的正文抽取：去噪 → 文本量前 5 大容器 → 选链接密度最低者 → 按块级元素逐段还原。"""
+    from bs4 import BeautifulSoup
+    soup = BeautifulSoup(raw, parser)
+    for tag in soup(_HTML_DROP):
+        tag.decompose()
+    best, best_density = "", 2.0
+    for el in sorted(soup.find_all(("div", "article", "section", "main", "td")),
+                     key=lambda e: len(e.get_text("", strip=True)), reverse=True)[:5]:
+        txt = el.get_text("", strip=True)
+        if len(txt) < 300:
+            continue
+        density = sum(len(a.get_text("", strip=True)) for a in el.find_all("a")) / len(txt)
+        if density >= min(best_density, 0.5):                    # 链接过半 ⇒ 导航块，不要
+            continue
+        leaves = [b for b in el.find_all(_HTML_BLOCK) if not b.find(_HTML_BLOCK)]
+        seg = [s for s in (b.get_text(" ", strip=True) for b in leaves) if s]
+        if seg:
+            best, best_density = "\n".join(seg), density
+    return best
+
+
+def extract_html_main(src: Path) -> tuple[str | None, str]:
+    """HTML 正文抽取：markitdown 转不出 / 只转出站点框架时的兜底。
+
+    做法：去噪标签 → 按整块文本量取前 5 大容器 → 在其中挑**链接密度最低**的一个 →
+    按块级元素逐段还原。**不含任何站点特例**，只看结构与链接密度。
+
+    已知边界（宁缺勿错）：候选容器文本 <300 字直接跳过、抽出的正文 <200 字即判失败 ⇒
+    **只有链接导航的极短页面不会被"兜"出一个正文**（那种页面按「转不动」原样存档，反而是对的）。
+
+    ⚠️ 两个解析器都要跑，**按抽出的正文量择优**：
+    实测机理（2026-10-12，gov.cn 公报页 content_5750630.htm）：该页在页头后**提前出现一个 `</html>`**，
+    正文排在它后面 —— **libxml2（lxml 后端）遇到 `</html>` 就收尾，其后整棵子树全丢**
+    （实测该页 lxml 只抽出 99 字，连"佣金"都搜不到；html.parser 抽出 8273 字）。
+    所以"解析没抛异常"绝不能当成功，必须拿 html.parser 的结果比对取长。
+    """
+    try:
+        from bs4 import BeautifulSoup                    # noqa: F401
+    except Exception as e:                                       # noqa: BLE001
+        return None, f"bs4 不可用（{type(e).__name__}）"
+    raw = src.read_bytes().decode("utf-8", errors="replace")
+    if len(raw) > 3_000_000:
+        return None, f"页面过大（{len(raw) // 1024} KB），跳过正文兜底"
+    best_txt, best_parser = "", ""
+    for parser in ("lxml", "html.parser"):
+        try:
+            t = _html_best_text(raw, parser)
+        except Exception:                                        # noqa: BLE001
+            continue
+        if len(t) > len(best_txt):
+            best_txt, best_parser = t, parser
+    if len(best_txt) < 200:
+        return None, f"bs4 正文过短（{len(best_txt)} 字）"
+    return best_txt, f"bs4 正文抽取 {len(best_txt)} 字（{best_parser}）"
+
+
 def ensure_md_frontmatter(text: str, title: str, ts: str) -> str:
     """存档 `.md` 必须带 frontmatter + `kb_index: false`。
 
@@ -274,6 +345,42 @@ def index_find_row(idx: Path, url: str) -> tuple[int | None, str | None, bool]:
     return None, None, False
 
 
+def index_mentions(idx: Path, fname: str) -> bool:
+    """索引里是否还有行以该文件名为「本地文件」列（**精确匹配单元格**，不用子串）。
+
+    为什么必须精确：`x.md` 是 `x-raw.md` 的子串，用 `in` 会把「已被回收」误判成「仍被引用」，
+    于是陈旧件永远删不掉；反过来 `x-raw.md` 也可能因为行文本里提到过它而误判。
+    """
+    if not idx.exists():
+        return False
+    for ln in idx.read_text(encoding="utf-8", errors="replace").splitlines():
+        if ln.startswith("|"):
+            cells = [c.strip() for c in ln.strip().strip("|").split("|")]
+            if cells and cells[0] == fname:
+                return True
+    return False
+
+
+def retire_superseded(archive: Path, idx: Path, keep: set, cands: list) -> list:
+    """回收 --force 重抓后被取代的旧件（换扩展名必然留下旧文件）。
+
+    只在 `--force` 路径调用。两道保险缺一不可：
+      (a) 不是这次写出的新件（`keep`）；
+      (b) **索引里已无任何行引用它** —— 否则可能删掉别的 URL 的存档。
+    回收失败不抛（留痕即可）：存档目录里多一个文件，比因删不掉而中断重抓轻。
+    """
+    gone = []
+    for c in cands:
+        if c is None or c in keep or not c.exists() or index_mentions(idx, c.name):
+            continue
+        try:
+            c.unlink()
+            gone.append(c.name)
+        except OSError as e:                                     # noqa: BLE001
+            log(f"旧件回收失败（{type(e).__name__}）：{c}")
+    return gone
+
+
 def index_write_row(idx: Path, lineno: int | None, row: str) -> None:
     """行号给定 ⇒ 替换该行（--force 重抓，不许留重复行）；否则插到不可达区之前。"""
     text = idx.read_text(encoding="utf-8") if idx.exists() else ""
@@ -347,6 +454,12 @@ def main() -> int:
     dropped = 0
     if ext in CONVERTIBLE:
         md_text, why = convert_md(tmp, a["最小字数"])
+        if ext in (".html", ".htm") and (not md_text or content_lines(md_text) < MIN_CONTENT_LINES):
+            lost = not md_text                                   # 先记状态，再覆盖 md_text
+            fb, why_fb = extract_html_main(tmp)                  # markitdown 丢正文 ⇒ 自己抽
+            if fb and len(fb) > len(md_text or ""):
+                md_text = fb
+                why = f"markitdown {'失败' if lost else '只转出站点框架'}，改走 {why_fb}"
         if md_text:
             md_text, dropped = clean_md(md_text)
             why += f"；清洗样板 {dropped} 行"
@@ -362,12 +475,16 @@ def main() -> int:
              code="dry_run")
         return 0
 
-    # 落盘（--force 重抓覆盖同一文件；否则重名不覆盖，自动加序号）
+    # 落盘：--force 重抓 ⇒ 落到「原标题主干 + **本次应有的**扩展名」，不许沿用旧扩展名。
+    # 实测教训（2026-10-12）：旧写法 `out = archive / prev_file` 在「上次原样存档 .htm、
+    # 这次兜底抽出正文 ⇒ out_ext=.md」时会把 Markdown **写进 .htm**，紧接着原始件同存又把同一个
+    # 路径覆盖回原始字节 ⇒ 转出的正文**静默丢失**，索引却照记「已存档」。
     out_ext = ".md" if md_text else (ext if ext else ".bin")
+    stale = []                                                   # 换扩展名后可能变陈旧的旧件
     if a["force"] and prev_file:
-        out = archive / prev_file
-        if not out.exists():
-            out = archive / f"{Path(prev_file).stem}{out_ext}"
+        stem = Path(prev_file).stem
+        out = archive / f"{stem}{out_ext}"
+        stale = [archive / prev_file, archive / f"{stem}{ext}", archive / f"{stem}-raw{ext}"]
     else:
         out = archive / f"{slug}{out_ext}"
         n = 2
@@ -384,14 +501,17 @@ def main() -> int:
         out.write_bytes(Path(tmp).read_bytes())
     log(f"已存档 {out}（{(out.stat().st_size / 1024):.0f} KB）")
 
-    raw_name = None
-    if noisy or not md_text:                                     # 噪声重 / 转不动 ⇒ 原始件同存
+    # 原始件同存**只在「转出了正文、但正文行太少（噪声重）」时**做。
+    # 转不动（md_text 为空）时 out 本身就是原始件，再"同存"一次只会把 out 覆盖一遍，
+    # 日志还会打出「原始件同时保留 <与 out 同一路径>」这种误导行。
+    raw = None
+    if noisy:
         raw = archive / f"{Path(out.stem)}{ext}"
-        if raw.exists() and raw != out:
+        if raw == out or raw.exists():
             raw = archive / f"{Path(out.stem)}-raw{ext}"
         raw.write_bytes(Path(tmp).read_bytes())
-        raw_name = raw.name
         log(f"原始件同时保留 {raw}")
+    raw_name = raw.name if raw else None
 
     # 索引登记（原始 URL 只允许出现在这里）
     if md_text:
@@ -405,13 +525,16 @@ def main() -> int:
         sha = hashlib.sha256(Path(tmp).read_bytes()).hexdigest()[:12]
         row = f"| {out.name} | {name}（本地正本，不联网） | —（本地：{Path(tmp)}；sha256:{sha}） | {status} |"
     index_write_row(idx, prev_lineno if a["url"] else None, row)
+    gone = retire_superseded(archive, idx, {out} | ({raw} if raw else set()), stale)
+    for g in gone:
+        log(f"旧件已回收 {archive / g}（重抓换了扩展名，索引已不再引用 ⇒ 不留孤儿）")
     log(f"索引已更新 {idx}")
 
     cite = f"[外部: {name}](95-网页存档/{out.name})（抓取 {TODAY}）"
     log("卡片里写这一行引用（**禁裸 http(s)://**）：")
     print(f"    {cite}", flush=True)
     emit(True, {"url": a["url"], "file": a["file"], "archived": str(out),
-                "raw_kept": raw_name, "converted": bool(md_text), "noisy": noisy,
+                "raw_kept": raw_name, "retired": gone, "converted": bool(md_text), "noisy": noisy,
                 "reason": why, "index": str(idx), "citation": cite}, code="ok")
     return 0
 

@@ -1421,10 +1421,15 @@ def case_TE01_coverage_inventory():
 def case_KB_SRC01_archive_guards() -> list:
     """KB-SRC-01：知识库信源存档（R11 落地）的离线守门。
 
-    覆盖 2026-10-12 实现期实测踩到的两个坑：
+    覆盖 2026-10-12 实现期实测踩到的坑：
       (a) 存档 `.md` 缺 frontmatter ⇒ kb 判「解析失败」⇒ 质检 K2 判红、**门禁红**
           （项目口径：不确定的排除必须显式 `kb_index: false`，不许靠解析失败排除）；
-      (b) 索引里的「不可达」行被误判为「已存档」⇒ 该重试的付费墙 URL 被静默跳过。
+      (b) 索引里的「不可达」行被误判为「已存档」⇒ 该重试的付费墙 URL 被静默跳过；
+      (c) markitdown 对政府站只转出站点框架 ⇒ HTML 必须走 bs4 正文兜底，
+          且**两个解析器都要跑按正文量取长**（lxml 遇提前出现的 `</html>` 会静默丢整段正文）；
+      (d) `--force` 重抓换了扩展名（上次原样存档 `.htm`、这次转出正文 ⇒ `.md`）时，
+          旧写法把 Markdown 写进 `.htm`，又立刻被「原始件同存」覆盖回原始字节
+          ⇒ **转出的正文静默丢失**，索引却照记「已存档」。
     另含站点样板清洗与正文行计数的基本性质（宁多留噪声，不许删句子）。
     """
     import tempfile
@@ -1497,6 +1502,150 @@ def case_KB_SRC01_archive_guards() -> list:
     res.append(("KB-SRC-01 可转类型覆盖 pdf/html（转换优先的判据面）",
                 {".pdf", ".html", ".htm", ".docx"} <= set(mod.CONVERTIBLE),
                 f"n={len(mod.CONVERTIBLE)}"))
+
+    # ---- (c) HTML 正文兜底：复现实测形态（`</html>` 提前出现，正文排在其后）----
+    # 为什么正文容器要 ≥300 字：`_html_best_text` 只在前 5 大容器里挑，且跳过 <300 字的块。
+    # 为什么要有 9 段：正文行数 ≥8 才不算「噪声重」，否则主流程会刻意同时保留原始件（那是另一条路径）。
+    para = ["第一条 为了规范证券经纪业务，保护投资者合法权益，维护证券市场秩序，"
+            "根据《中华人民共和国证券法》《证券公司监督管理条例》等法律、行政法规，制定本办法。",
+            "第二条 经中国证券监督管理委员会核准，证券公司可以经营证券经纪业务。"
+            "除证券公司外，任何单位和个人不得从事证券经纪业务。",
+            "第三条 证券公司从事证券经纪业务，应当依法履行以下职责：（一）规范开展营销活动；"
+            "（二）充分了解投资者，履行适当性管理义务；（三）落实账户实名制要求。",
+            "第四条 证券公司应当建立健全证券经纪业务管理制度，对证券经纪业务实施集中统一管理，"
+            "防范公司与客户之间的利益冲突，切实履行反洗钱义务。",
+            "第五条 证券公司应当对证券经纪业务实行集中运营管理，统一客户资料、统一账户管理、"
+            "统一资金存管，并对分支机构证券经纪业务实施统一管理。",
+            "第六条 证券公司应当妥善保管客户开户资料、委托记录、交易记录和与内部管理、"
+            "业务经营有关的各项资料，任何人不得隐匿、伪造、篡改或者毁损。",
+            "第七条 证券公司及其从业人员从事证券经纪业务，不得接受客户的全权委托而决定"
+            "证券买卖、选择证券种类、决定买卖数量或者买卖价格。",
+            "第八条 证券公司应当向客户提供证券经纪业务的相关信息，保证所提供信息的真实、"
+            "准确、完整，不得有虚假记载、误导性陈述或者重大遗漏。",
+            "第二十八条 证券公司收取证券交易佣金，应当符合国务院有关部门的规定，"
+            "不得违反规定向投资者收取费用或者变相收费。"]
+    nav = "".join(f'<a href="/n{i}">导航项{i}</a>' for i in range(20))
+    page = ('<html><head><title>国务院公报</title></head><body>'
+            f'<div class="nav">{nav}</div><!--end header-->\n</html>\n'
+            '<div class="content">' + "".join(f"<p>{t}</p>" for t in para)
+            + "</div></body></html>")
+    with tempfile.TemporaryDirectory() as td3:
+        p3 = Path(td3) / "bulletin.htm"
+        p3.write_text(page, encoding="utf-8")
+        txt, why = mod.extract_html_main(p3)
+        per = {ps: len(mod._html_best_text(page, ps)) for ps in ("lxml", "html.parser")}
+        res.append(("KB-SRC-01 HTML 兜底抽回被 markitdown 丢掉的正文（含第 28 条佣金句）",
+                    bool(txt) and "佣金" in txt and "第二十八条" in txt,
+                    f"{why}；两解析器各自抽到 {per}"))
+        res.append(("KB-SRC-01 兜底按正文量取长，不认定某一个解析器",
+                    bool(txt) and len(txt) == max(per.values()),
+                    f"兜底 {len(txt) if txt else 0} 字 = max{tuple(per.values())}"))
+        res.append(("KB-SRC-01 兜底正文行数 ≥8（噪声重阈值外侧，不会被当框架页）",
+                    mod.content_lines(txt or "") >= mod.MIN_CONTENT_LINES,
+                    f"content_lines={mod.content_lines(txt or '')} 阈值={mod.MIN_CONTENT_LINES}"))
+
+        # 纯导航页：整块文本都是链接 ⇒ 密度 ≥0.5 必须跳过，不许把导航当正文
+        navonly = ("<html><body><div class=\"nav\">"
+                   + "".join(f'<a href="/m{i}">导航栏目编号{i:02d}</a>' for i in range(60))
+                   + "</div></body></html>")
+        p4 = Path(td3) / "navonly.htm"
+        p4.write_text(navonly, encoding="utf-8")
+        t4, w4 = mod.extract_html_main(p4)
+        res.append(("KB-SRC-01 纯导航页不当作正文（返回空 + 说明理由）",
+                    t4 is None and "过短" in w4, f"why={w4}"))
+
+        # 单解析器炸了不得整体失败（代码里对两个解析器分别 try/except continue）
+        real_best = mod._html_best_text
+        try:
+            def _flaky(raw, parser):
+                if parser == "lxml":
+                    raise ValueError("模拟 libxml2 解析异常")
+                return real_best(raw, parser)
+            mod._html_best_text = _flaky
+            t5, w5 = mod.extract_html_main(p3)
+        finally:
+            mod._html_best_text = real_best
+        res.append(("KB-SRC-01 单解析器抛异常时仍能出正文（不是整体失败）",
+                    bool(t5) and "佣金" in t5, f"why={w5}"))
+
+        # 页面过大 ⇒ 明确返回空 + 理由（不许静默当成"没正文"）
+        p6 = Path(td3) / "huge.htm"
+        p6.write_bytes(("<html><body>" + "x" * 3_100_000 + "</body></html>").encode())
+        t6, w6 = mod.extract_html_main(p6)
+        res.append(("KB-SRC-01 超大页面跳过兜底并给出理由",
+                    t6 is None and "过大" in w6, f"why={w6}"))
+
+    # ---- (d) --force 换扩展名重抓：正文不许丢、旧件不许留孤儿 ----
+    with tempfile.TemporaryDirectory() as td4:
+        arch = Path(td4) / "95-网页存档"
+        arch.mkdir()
+        src = Path(td4) / "page.htm"
+        src.write_text(page, encoding="utf-8")
+        url = "https://www.gov.cn/gongbao/content/2023/content_5750630.htm"
+        saved = (sys.argv, mod.fetch, mod.convert_md, mod.extract_html_main, mod.emit, mod.log)
+        real_extract = mod.extract_html_main
+
+        def _run(extra):
+            sys.argv = ["知识库源存档.py", "--url", url, "--存档目录", str(arch)] + extra
+            return mod.main()
+
+        try:
+            mod.fetch = lambda u, t: (src, ".htm", "text/html")
+            mod.log = lambda m: None                             # 不污染回归报告
+            mod.emit = lambda *a, **k: None
+            # 第一遍：模拟「兜底还没实现」的时代 ⇒ markitdown 转不动 + 兜底不可用 ⇒ 原样存档 .htm
+            mod.convert_md = lambda s, n: (None, "转换正文过短（0 < 400 字）")
+            mod.extract_html_main = lambda p: (None, "模拟兜底尚未实现")
+            _run([])
+            first = sorted(p.name for p in arch.iterdir() if p.name != "README.md")
+
+            # 第二遍：--force，兜底已可用 ⇒ 转出正文，扩展名从 .htm 变 .md
+            mod.extract_html_main = real_extract
+            mod.convert_md = lambda s, n: ("### 导航 首页", "markitdown 只转出站点框架")
+            _run(["--force"])
+            files = sorted(p.name for p in arch.iterdir() if p.name != "README.md")
+            md = arch / "content-5750630.md"
+            body = md.read_text(encoding="utf-8") if md.exists() else ""
+            rows = [l for l in (arch / "README.md").read_text(encoding="utf-8").splitlines()
+                    if l.startswith("|") and url in l]
+        finally:
+            (sys.argv, mod.fetch, mod.convert_md, mod.extract_html_main,
+             mod.emit, mod.log) = saved
+
+        res.append(("KB-SRC-01 前置条件成立：首轮确为「不可转 ⇒ 原样存档 .htm」",
+                    first == ["content-5750630.htm"], f"首轮={first}"))
+        res.append(("KB-SRC-01 --force 换扩展名重抓：正文落 .md 且内容完整"
+                    "（修前写进 .htm 又被「原始件同存」覆盖回原始字节 ⇒ 正文丢光）",
+                    "第二十八条" in body and "佣金" in body,
+                    f"重抓后={files} md={len(body)} 字"))
+        res.append(("KB-SRC-01 --force 重抓回收旧扩展名件（不留索引外孤儿）",
+                    "content-5750630.htm" not in files and "content-5750630.md" in files,
+                    f"重抓后={files}"))
+        res.append(("KB-SRC-01 --force 重抓后该 URL 索引只有一行（不重复登记）",
+                    len(rows) == 1 and "content-5750630.md" in rows[0],
+                    f"行数={len(rows)}"))
+
+    # ---- 主流程接线：markitdown 只转出框架时必须真的改走兜底 ----
+    with tempfile.TemporaryDirectory() as td5:
+        arch = Path(td5) / "95-网页存档"
+        arch.mkdir()
+        src = Path(td5) / "page.htm"
+        src.write_text(page, encoding="utf-8")
+        saved = (sys.argv, mod.fetch, mod.convert_md, mod.emit, mod.log)
+        seen = {}
+        try:
+            mod.fetch = lambda u, t: (src, ".htm", "text/html")
+            mod.convert_md = lambda s, n: ("### 导航 首页", "markitdown 只转出站点框架")
+            mod.emit = lambda ok, data, code="", msg="": seen.update(data)
+            mod.log = lambda m: None
+            sys.argv = ["知识库源存档.py", "--url", "https://x.example/gongbao/a.htm",
+                        "--存档目录", str(arch)]
+            mod.main()
+        finally:
+            sys.argv, mod.fetch, mod.convert_md, mod.emit, mod.log = saved
+        res.append(("KB-SRC-01 主流程在 markitdown 丢正文时改走 bs4 兜底（reason 留痕）",
+                    "改走" in seen.get("reason", "") and "bs4" in seen.get("reason", ""),
+                    f"reason={seen.get('reason', '')[:70]}"))
     return res
 
 
