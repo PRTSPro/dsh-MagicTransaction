@@ -41,10 +41,34 @@ SINCE = "2026-09-21"                      # 膨胀起始交易日（实测）
 CODE_LIKE = ("688", "689")                # 科创板 + 科创板 CDR
 
 
+#: --only-extra：**只**匹配显式补丁目标。
+#: 🔴 为什么必须有这个开关：基准谓词（688/689 且 ≥ SINCE）是「目标」谓词，对**已修过**的行
+#: 依然成立 ⇒ 若把补丁与基准混在一起重跑，会把已 ÷100 的 133 万行**再除一次**（100 倍反向损坏）。
+#: 补丁必须走 --only-extra + 独立台账。
+ONLY_EXTRA = False
+
+
 def _pred(code_col: str, ts_col: str) -> str:
-    """受影响行的 SQL 谓词（科创板 且 日期 ≥ SINCE）。"""
+    """受影响行的 SQL 谓词：科创板 且 日期 ≥ SINCE，**或**显式补丁目标（EXTRA）。"""
     likes = " OR ".join(f"{code_col} LIKE '{p}%'" for p in CODE_LIKE)
-    return f"(({likes}) AND CAST({ts_col} AS DATE) >= DATE '{SINCE}')"
+    base = f"(({likes}) AND CAST({ts_col} AS DATE) >= DATE '{SINCE}')"
+    if ONLY_EXTRA:
+        return _extra_pred(code_col, ts_col)
+    return f"({base} OR {_extra_pred(code_col, ts_col)})"
+
+
+#: 显式补丁目标（code:YYYYMMDD）—— 用于「量级合理性」判据后续发现的**孤立**异常
+#: （2026-10-12 实测：688602.SH 2026-09-17 单只单日 ×100，板块其余标的正常，
+#:  故不属于「板块级、按起始日」那类，必须按 (标的, 日) 精确指定）。
+EXTRA: list[tuple[str, str]] = []
+
+
+def _extra_pred(code_col: str, ts_col: str) -> str:
+    if not EXTRA:
+        return "FALSE"
+    ors = " OR ".join(f"({code_col} = '{c}' AND CAST({ts_col} AS DATE) = DATE '{d}')"
+                      for c, d in EXTRA)
+    return f"({ors})"
 
 
 def affected_files() -> list:
@@ -135,6 +159,18 @@ def _self_test() -> int:
         ok = ok and cond
 
     print("分钟单位修正 自检：")
+    # 安全：--only-extra 下谓词不得再匹配基准行（否则已修数据会被二次除 100）
+    global ONLY_EXTRA, EXTRA
+    _saved_extra, _saved_only = list(EXTRA), ONLY_EXTRA
+    EXTRA.clear(); EXTRA.append(("688602.SH", "2026-09-17"))
+    ONLY_EXTRA = True
+    p_only = _pred("ts_code", "trade_time")
+    chk("--only-extra 谓词只含补丁目标（不含 688/689 基准式）",
+        "688602.SH" in p_only and "LIKE '688%'" not in p_only, p_only)
+    ONLY_EXTRA = False
+    p_mix = _pred("ts_code", "trade_time")
+    chk("默认谓词同时含基准与补丁目标", "LIKE '688%'" in p_mix and "688602.SH" in p_mix, p_mix[:80])
+    EXTRA.clear(); EXTRA.extend(_saved_extra); ONLY_EXTRA = _saved_only
     con = duckdb.connect()
     td = tempfile.mkdtemp()
     p = os.path.join(td, "2026-10-09.parquet")
@@ -182,7 +218,26 @@ def main(argv=None) -> int:
     ap.add_argument("--check", action="store_true", help="只报告受影响行数")
     ap.add_argument("--apply", action="store_true", help="执行回修（幂等，带台账）")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--extra", default="",
+                    help="显式补丁目标，逗号分隔 code:YYYYMMDD（用于孤立的单只单日异常）")
+    ap.add_argument("--new-ledger", default="",
+                    help="台账路径覆盖（补丁批次单独记账，避免与板块级批次互相跳过）")
+    ap.add_argument("--only-extra", action="store_true",
+                    help="**只**处理 --extra 指定的 (标的, 日)；防止把已回修的基准行再除一次")
     args = ap.parse_args(argv)
+    global LEDGER, ONLY_EXTRA
+    if args.new_ledger:
+        LEDGER = args.new_ledger
+    ONLY_EXTRA = bool(args.only_extra)
+    if ONLY_EXTRA and not args.extra:
+        print("bad_args: --only-extra 必须与 --extra 同时使用")
+        return 2
+    for item in [x.strip() for x in args.extra.split(",") if x.strip()]:
+        code, _, d8 = item.partition(":")
+        if not (code and len(d8) == 8 and d8.isdigit()):
+            print(f"bad_args: --extra 需形如 688602.SH:20260917，得到 {item!r}")
+            return 2
+        EXTRA.append((code, f"{d8[:4]}-{d8[4:6]}-{d8[6:]}"))
     if args.self_test:
         return _self_test()
     if not (args.check or args.apply):

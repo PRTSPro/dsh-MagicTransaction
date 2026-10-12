@@ -253,7 +253,8 @@ def _is_underfilled(dom, declared, key, d, actual):
     return dec is not None and actual < dec
 
 
-def process(con, dom, days, keys, table, no_write, accept_grown=False):
+def process(con, dom, days, keys, table, no_write, accept_grown=False,
+            accept_changed=False):
     stored = read_stored(con, table)
     # 🔴 2026-10-07：**数据未定稿的日子不进基线**（判据见 _unsettled 的 docstring）。
     # 这是「历史某天也可能是 partial」的正解 —— 原先只有 exclude_today 排当天，不够。
@@ -298,7 +299,11 @@ def process(con, dom, days, keys, table, no_write, accept_grown=False):
     # （自证实测：run2 changed 当次即写新 digest，run3 就 same）。
     # 🔴 2026-10-08 L7-02：`grown`（补齐）同样默认不写回 —— 保持可见；确认后用 --accept-grown
     # 一次性接受（否则每次运行都报同一批「补齐」，也会变成噪声）。
-    _hold = {"changed", "shrunk"} | (set() if accept_grown else {"grown"})
+    # 🔴 2026-10-12 新增 --accept-changed：数据修复（如科创板 ×100 回修）会让一批**已知来因**
+    # 的日期指纹变化，而 --rebaseline 是**清空整个账本**（连带丢掉其它历史的检测能力）⇒
+    # 需要一个「只接受本次已确认改写」的手闸，与既有 --accept-grown 同模式。
+    _hold = (set() if accept_changed else {"changed", "shrunk"}) | \
+            (set() if accept_grown else {"grown"})
     write_rows = [r for r in cur if r["state"] not in _hold]
     rows = [rw for rw, r in zip(rows, cur) if r["state"] not in _hold]
     df = pd.DataFrame(rows, columns=["freq", "trade_date", "n_rows", "digest", "computed_at"])
@@ -355,7 +360,8 @@ def run_domain(con, name, a, quiet=False):
     allcur, vb_all, dup, skipped, under = [], [], 0, 0, 0
     for si, slab in enumerate(slabs, 1):
         cur, vb, d, nsk, nu = process(con, dom, slab, keys, table, a.no_write,
-                                      accept_grown=bool(getattr(a, "accept_grown", False)))
+                                      accept_grown=bool(getattr(a, "accept_grown", False)),
+                              accept_changed=bool(getattr(a, "accept_changed", False)))
         skipped += nsk
         under += nu
         allcur += cur
@@ -386,6 +392,9 @@ def main() -> int:
                     help="先清空该域账本再建（改公式后用；旧行会全部失配）")
     ap.add_argument("--no-write", action="store_true",
                     help="只读校验（门禁用）：不落盘，只比对已存指纹")
+    ap.add_argument("--accept-changed", action="store_true",
+                    help="接受本次报出的 changed（历史改写已人工确认，如数据修复）⇒ 写回新基线；"
+                         "不确认就保持报警可见（不是洗白，是签字）")
     ap.add_argument("--accept-grown", action="store_true",
                     help="把「补齐」（行数增加）的条目写回基线（默认不写、保持可见）")
     ap.add_argument("--json", action="store_true")
