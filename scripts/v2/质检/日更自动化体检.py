@@ -139,8 +139,12 @@ def main() -> int:
                     t.get("title", "").startswith(name) for t in hit):
                 fails.append("④ 「%s」标题不符（实得 %s）" % (name, hit[0].get("title")))
         for t in tasks:
-            if not t.get("timeZone"):
-                fails.append("④ 任务「%s」缺 timeZone（跨时区会错点）" % t.get("title"))
+            # ⚠️ 只对**周期任务（有 cron 表达式）**要求 timeZone —— 2026-10-12 实测踩过：
+            # 当晚另一会话挂了 2 个**一次性 `at` 任务**（「两融 10-12 复查/补跑」，cron=None、
+            # timeZone=None），绝对时刻本身已带时区偏移 ⇒ 无 tz 是正常的；旧判据一律要求 tz
+            # 会把它判红（**假红**，正是本仓"长期误报会训练人忽略告警"那一类）。
+            if t.get("expression") and not t.get("timeZone"):
+                fails.append("④ 周期任务「%s」缺 timeZone（cron 按本地时区解释，缺了会错点）" % t.get("title"))
     info["n_dsh_tasks"] = len(tasks)
     info["dsh_tasks"] = [{"title": t.get("title"), "expr": t.get("expression"),
                           "tz": t.get("timeZone"), "next": t.get("scheduledAt")} for t in tasks]
