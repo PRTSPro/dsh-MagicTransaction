@@ -128,6 +128,22 @@ def main() -> int:
     ok("None/失败行被剔除且计数可见",
        an_n["n_total"] == 3 and an_n["n_ok"] == 2 and an_n["n_usable"] == 1, an_n)
 
+    print("[4b] 窗口裁剪（口径单一来源：reports.window_equity）")
+    from strategy.sweep import metrics_from_result
+    _res = {"perf": {"sharpe": 1.0, "obs": 10, "annual_days": 244.0}, "stats": {"trades": 1},
+            "equity": [("2024-01-01", 100.0), ("2024-01-02", 101.0), ("2024-01-03", 100.5)]}
+    _m_all = metrics_from_result(_res)
+    _m_win = metrics_from_result(_res, "20240102", "20240103")
+    ok("不传区间 = 全量曲线（days = 点数-1）", _m_all["days"] == 2, _m_all["days"])
+    ok("传区间 = 按窗口裁剪（区间外被裁掉）", _m_win["days"] == 1, _m_win["days"])
+    ok("裁剪后窗口收益按裁剪段算（100.5/101-1）",
+       _m_win["window_total_return"] is not None
+       and abs(_m_win["window_total_return"] - (100.5 / 101.0 - 1.0)) < 1e-6,
+       _m_win["window_total_return"])
+    ok("日期全在区间外 ⇒ 窗口口径为 None（不给垃圾数）",
+       metrics_from_result(_res, "20250101", "20250131")["days"] == 0,
+       metrics_from_result(_res, "20250101", "20250131"))
+
     print("[5] 编排（打桩管线，不跑真回测）")
     import strategy.pipeline as PIPE
     real = PIPE.run_backtest_pipeline
@@ -139,11 +155,17 @@ def main() -> int:
         base = 1.0 - abs(x - 0.5) * 2.0                       # x=0.5 最优，0.3/0.7 对称
         is_oos = "2027" in str(pl["start"])
         v = base * (state["oos_mult"] if is_oos else 1.0)
+        # 日期标签必须落在**本次区间内**：窗口口径按 [start,end] 裁剪（reports.window_equity），
+        # 区间外全被裁掉 ⇒ window_* 全 None（本仓 2026-10-12 加裁剪后自测抓到的用例假设错误）。
+        from datetime import date, timedelta
+        _s = str(pl.get("start") or "20240101")
+        d0 = date(int(_s[:4]), int(_s[4:6]), int(_s[6:8]))
         # 收益必须**有波动**：常数日收益 ⇒ std=0 ⇒ 窗口夏普恒 None（所有行都会被判不可用）
-        eq = [("2024-01-01", 100.0)]
+        eq = [(d0.isoformat(), 100.0)]
         for i in range(1, 30):
             step = 0.002 if i % 3 else -0.0012
-            eq.append((f"2024-01-{i+1:02d}", eq[-1][1] * (1.0 + step * (1.0 if v > 0 else -1.0))))
+            eq.append(((d0 + timedelta(days=i)).isoformat(),
+                       eq[-1][1] * (1.0 + step * (1.0 if v > 0 else -1.0))))
         return {"perf": {"sharpe": v, "annualized": v, "total_return": 0.01, "max_drawdown": 0.005,
                          "annual_days": 244.0, "obs": 29},
                 "stats": {"trades": 3, "rejects": 0, "win_rate": 0.5},

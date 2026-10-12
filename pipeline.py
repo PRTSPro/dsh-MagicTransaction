@@ -188,6 +188,9 @@ def _eff_params(engine_json: dict, fill_mode: str, defer_max: str, sell_fill,
         "sell_fill": sell_fill,
         "defer_max": None if _is_crypto else defer_max,
         "capital": _capital_effective(engine_json),
+        # A 股成本四件套的**实际生效值**（引擎回显，含 overridden 清单）—— 加密域无此键 ⇒ None。
+        # 成本假设必须进产物：看不见"按什么费率算的"就无法复现（2026-10-12）。
+        "fees": _cfg.get("fees"),
         "converge_rounds": rounds,
         "defaults_applied": list(defaults_applied),
     }
@@ -413,7 +416,7 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
 
     keep = {k: v for k, v in pl.items()
             if k in ("strategy", "bars", "ind", "bars_intraday", "out_dir", "fill_mode",
-                     "defer_max", "params_override", "universe")}
+                     "defer_max", "params_override", "universe", "fees")}
     # 回测区间过滤（可选）：快照可向前多备预热余量（指标预热），下单窗口用 start/end 界定
     start, end = pl.get("start"), pl.get("end")
 
@@ -438,6 +441,21 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     _day_off_s: float = ASHARE_DAY_OFFSET_S
     crypto_extra: list[str] = []          # 引擎侧的加密专属参数（--market/资金费/杠杆）
     universe_mode = _universe_mode(pl, strat)     # union（默认）| daily（逐日成分列）
+    # 🔴 A 股成本覆盖的守卫必须**在数据源解析之前**（2026-10-12 自测抓到）：原先放在
+    # size_extra 组装处（数据源之后）⇒ 加密 run 会先撞上「加密 bars 源要求显式声明标的」
+    # 这种**次要**错误，用户拿到的是错误的修法方向。守卫要 fail fast 且指对问题。
+    _FEE_FLAGS = {"commission_rate": "--commission-rate", "min_commission": "--min-commission",
+                  "stamp_tax": "--stamp-tax", "slippage_bp": "--slippage-bp"}
+    _fees = pl.get("fees")
+    if _fees:
+        if is_crypto_spec(bars_in):
+            raise BadArgs('pl["fees"] 是 **A 股**成本覆盖；加密域用 pl["taker_rate"]/["maker_rate"]/'
+                          '["slippage"] + pl["exit_fill"]（两套成本模型刻意独立，不通用）')
+        if not isinstance(_fees, dict):
+            raise BadArgs('pl["fees"] 须为对象：{commission_rate, min_commission, stamp_tax, slippage_bp}')
+        _bad = sorted(set(map(str, _fees)) - set(_FEE_FLAGS))
+        if _bad:
+            raise BadArgs(f'pl["fees"] 含未知键 {_bad}；可用：{sorted(_FEE_FLAGS)}')
     if is_crypto_spec(bars_in):
         # 加密域（2026-10-02）：独立成域，**不走** A 股任何环节（池/fin_sql/xdxr/指标）。
         # 时间 UTC naive、无复权（恒等双视图）、7×24 无停牌涨跌停 —— 见 sources 段注释。
@@ -632,6 +650,12 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         size_extra += ["--sell-fill", str(_sell_fill)]
     # 优先级：pl 覆盖 > 策略 CONFIG.params（2026-10-01 全项目 review 修复）—— 原顺序反了，
     # 使文档承诺的「pl["max_positions"] 覆盖」在策略已声明该参数时**静默失效**。
+    # A 股成本覆盖（2026-10-12）：pl["fees"] 已在上方校验过；这里只透传为引擎旗标。
+    # ⚠️ 只传**给到的键**：没给的键由引擎 pf_of 回落 defaults（缺省值不会因为传了别的键而变）。
+    if _fees:
+        for _k, _flag in _FEE_FLAGS.items():
+            if _fees.get(_k) is not None:
+                size_extra += [_flag, repr(float(_fees[_k]))]
     _mp = int(pl.get("max_positions") or (strat.params or {}).get("max_positions") or 0)
     if _mp:                                  # 单/两遍路径都必须带上（2026-09-25 修复：单遍漏传
         size_extra += ["--max-positions", str(_mp)]   #   致仓位上限静默失效，重放同决策集结果不一致）

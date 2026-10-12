@@ -89,6 +89,16 @@ step backtest 自动管线（payload 带 strategy/bars 时）：
       run 产物 trades.json → FIFO 买卖对（持有时间/盈亏清单/胜率）
 
 
+
+成本压力测试（2026-10-12；真引擎重放 —— 与 verify 的「只读不重跑」是两条纪律）：
+  python -m strategy stress --run <run目录> [--strategy F] [--only base,worst]
+                            [--scenarios '{"my":{"commission_rate":0.001}}']
+                            [--keep-inputs] [--out-root DIR] [--json]
+  python -m strategy stress --self-test
+      场景：base / comm_x2 / comm_x3 / stamp_x2 / slip_x2 / slip_x3 / worst（同向叠加）。
+      基线费率取 run 的 effective_params.fees（早于 2026-10-12 的 run ⇒ 引擎缺省并在产物标注）。
+      产物：报告\回测\<策略>\_stress\<批次>\{stress.json, report.md}。
+
 参数寻优（2026-10-12；移植自 CHESHI optimize/ 并按本仓口径重写）：
   python -m strategy sweep --spec <spec.json> [--limit N] [--dry-run] [--no-oos]
                             [--keep-inputs] [--out-root DIR] [--json]
@@ -264,6 +274,8 @@ def _print_human(cmd: str, data: dict[str, Any]) -> None:
             print(f"  明细 {data['out_csv']}")
     elif cmd == "sweep":
         _print_sweep(data)
+    elif cmd == "stress":
+        _print_stress(data)
     elif cmd.startswith("verify"):
         _print_verify(data)
     elif cmd == "runs list":
@@ -313,6 +325,102 @@ def _vpct(v: Any, signed: bool = True) -> str:
 
 def _vnum(v: Any, digits: int = 3) -> str:
     return "—" if not isinstance(v, (int, float)) else f"{v:.{digits}f}"
+
+
+def _stress(args: list[str], cmd: str, as_json: bool) -> int:
+    r"""A 股成本压力测试（真引擎重放）—— 同一策略/区间/参数只改成本口径重跑 N 次。
+
+    ⚠️ 与 verify 的纪律差异：verify 只读产物不重跑；stress **必然重跑**（成本进撮合，
+    会改成交价/可买手数/拒单）。故独立成子命令，命令名就把这件事说出来。
+    """
+    if args and args[0] == "--self-test":
+        from .stress import _self_test
+        return _self_test()
+    run = ""
+    strategy = ""
+    out_root = ""
+    only: list[str] = []
+    customs = None
+    keep_inputs = False
+    i = 0
+    while i < len(args):
+        k = args[i]
+        if k in ("--run", "--strategy", "--out-root", "--only", "--scenarios"):
+            v = _get(args, k, i)
+            if k == "--run":
+                run = v
+            elif k == "--strategy":
+                strategy = v
+            elif k == "--out-root":
+                out_root = v
+            elif k == "--only":
+                only = [s.strip() for s in v.split(",") if s.strip()]
+            else:
+                try:
+                    customs = json.loads(v)
+                except json.JSONDecodeError as e:
+                    raise BadArgs(f"--scenarios 不是合法 JSON：{e}") from None
+                if not isinstance(customs, dict):
+                    raise BadArgs("--scenarios 须为对象：{场景名: {费率键: 值}}")
+            i += 2
+        elif k == "--keep-inputs":
+            keep_inputs = True
+            i += 1
+        elif k.startswith("-"):
+            raise BadArgs(f"未知参数 {k}")
+        else:
+            raise BadArgs(f"多余的位置参数 {k!r}")
+    if not run:
+        raise BadArgs("stress 缺少 --run <run目录>（产物区 报告\\回测\\<策略>\\<时刻>_<区间>_<模式>）")
+    from . import stress as S
+    scenarios = S.default_scenarios(S.DEFAULT_RATES)
+    total = len([n for n in only] if only else scenarios)
+
+    def _prog(done: int, tot: int, row: dict) -> None:
+        if as_json:
+            return
+        m = (row.get("metrics") or {})
+        print(f"  [{done}/{tot}] " + ("✓ " if row.get("ok") else "✗ ") + str(row.get("name"))
+              + ("" if row.get("ok") else "  " + str(row.get("error"))[:70])
+              + (f"   总收益 {m.get('total_return'):+.4f}  夏普 {m.get('sharpe'):+.4f}  "
+                 f"费用 {m.get('fees_total')}" if row.get("ok") else ""), file=sys.stderr)
+
+    data = S.stress(run, strategy=strategy, only=only or None, customs=customs,
+                    keep_inputs=keep_inputs, out_root=out_root or None, progress=_prog)
+    _ok(cmd, data, as_json)
+    return 0
+
+
+def _print_stress(data: dict[str, Any]) -> None:
+    """stress 人读视图（与 --json 同一份数据；零业务逻辑）。"""
+    def _f(v: Any, d: int = 4) -> str:
+        if v is None:
+            return "—"
+        return f"{v:+.{d}f}" if isinstance(v, float) else str(v)
+
+    print(f"stress  {os.path.splitext(os.path.basename(data['strategy']))[0]}   批次 {data['batch']}")
+    print(f"  run {data['run']}")
+    print(f"  区间 {data['period']['start']}~{data['period']['end']}"
+          f"   费率来源 {data['base_fees_source']}")
+    bf = data["base_fees"]
+    print(f"  基线 佣金 {bf['commission_rate']:g} / 最低 {bf['min_commission']:g} 元 / "
+          f"印花 {bf['stamp_tax']:g} / 滑点 {bf['slippage_bp']:g}bp")
+    print("  " + _pad("场景", 10) + _pad("佣金率", 9) + _pad("印花税", 9) + _pad("滑点bp", 8)
+          + _pad("总收益", 11) + _pad("年化", 10) + _pad("夏普", 9) + _pad("回撤", 8) + "费用")
+    for r in data["rows"]:
+        f, m = r["fees"], r["metrics"]
+        if not r["ok"]:
+            print("  " + _pad(r["name"], 10) + "失败：" + str(r["error"])[:70])
+            continue
+        print("  " + _pad(r["name"], 10) + _pad(f"{f['commission_rate']:g}", 9)
+              + _pad(f"{f['stamp_tax']:g}", 9) + _pad(f"{f['slippage_bp']:g}", 8)
+              + _pad(_f(m.get("total_return")), 11) + _pad(_f(m.get("annualized")), 10)
+              + _pad(_f(m.get("sharpe")), 9) + _pad(f"{m.get('max_drawdown')}", 8)
+              + f"{m.get('fees_total')}")
+    print(f"  判读：{data['verdict']}")
+    art = data.get("artifacts") or {}
+    if art.get("report"):
+        print(f"  产物 {art['report']}（用时 {data['seconds']}s）")
 
 
 def _print_sweep(data: dict[str, Any]) -> None:
@@ -531,6 +639,8 @@ def main(argv: list[str] | None = None) -> int:
             return _verify(argv[1:], cmd, as_json)
         if argv and argv[0] == "sweep":
             return _sweep(argv[1:], cmd, as_json)
+        if argv and argv[0] == "stress":
+            return _stress(argv[1:], cmd, as_json)
         if argv and argv[0] == "snapshot":
             return _snapshot(argv[1:], cmd, as_json)
         if argv and argv[0] == "backtest":

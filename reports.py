@@ -264,6 +264,19 @@ def _curve_final(curve) -> float | None:
     return round(float(curve[-1][1]), 6) if curve else None
 
 
+def window_equity(eq, start, end) -> list:
+    r"""把（含预热余量的）权益曲线**裁剪到下单窗口** [start, end]（YYYYMMDD，可空）。
+
+    🔴 单一来源（2026-10-12）：产物层与 sweep/stress 都必须用**同一套裁剪规则**算窗口口径，
+    否则两边给出不同的 window_perf（实测：同一 run 全量曲线算 sharpe 0.66896、
+    按窗口裁剪算 0.67563 —— 差别就是区间前那段平坦预热日）。
+    """
+    s, e = str(start or "").replace("-", ""), str(end or "").replace("-", "")
+    return [(d, v) for d, v in (eq or [])
+            if (not s or s == "00000000" or str(d).replace("-", "") >= s)
+            and (not e or e == "00000000" or str(d).replace("-", "") <= e)]
+
+
 def _window_perf(eq, annual_days, engine_obs=None) -> dict:
     r"""**窗口口径**绩效：用裁剪到本区间的净值曲线现算（2026-10-07 产物增强）。
 
@@ -386,11 +399,8 @@ def write_run_artifacts(
     _is_crypto = str(market) == "crypto"
     exe = os.environ.get("STRATEGY_EXE", r"E:\A-data\scripts\md_tools\target\release\strategy.exe")
     # 2026-09-24 review：快照常带预热余量（区间早于 start）→ 曲线按目录声称的区间裁剪
-    def _in_range(d: str) -> bool:
-        k = str(d).replace("-", "")
-        return (not run_start or run_start == "00000000" or k >= run_start) and \
-               (not run_end or run_end == "00000000" or k <= run_end)
-    eq = [(d, v) for d, v in (result.get("equity") or []) if _in_range(d)]
+    # 2026-10-12：裁剪规则提为 reports.window_equity（sweep/stress 共用，避免两套窗口口径）
+    eq = window_equity(result.get("equity") or [], run_start, run_end)
     slim = {k: v for k, v in (result or {}).items()
             if k not in ("trades_all", "trades_head", "equity")}   # 逐笔/曲线各归其位（见 8 件套）
     # ---- 绩效口径提前到产物落盘之前（2026-10-07）：窗口口径块与人读报告共用同一份定义 ----

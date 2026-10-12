@@ -384,32 +384,32 @@ def _clean_inputs(out_dir: str) -> list[str]:
     return removed
 
 
-def _one(spec: dict[str, Any], params: dict[str, Any], tag: str, out_root: str,
-         period: dict[str, str], keep_inputs: bool = False) -> dict[str, Any]:
-    """跑一组：返回 metrics / seconds / out_dir / removed_inputs。"""
-    from .pipeline import run_backtest_pipeline
-    from .reports import _window_perf
-    from .verify import sortino_of_returns
+def metrics_from_result(res: dict[str, Any], start: str = "", end: str = "") -> dict[str, Any]:
+    """从一次回测的返回值提指标（**单一来源**：sweep / stress 共用，禁止各写一套算式）。
 
-    pl = _base_pl(spec)
-    pl["params_override"] = {**(spec.get("base_params") or {}), **params}
-    pl["start"], pl["end"] = period["start"], period["end"]
-    out_dir = os.path.join(out_root, "runs", tag)
-    pl["out_dir"] = out_dir
-    t0 = time.time()
-    res = run_backtest_pipeline(pl)
-    seconds = round(time.time() - t0, 2)
+    含引擎口径（perf）与窗口口径（reports._window_perf）+ calmar/sortino（verify.sortino_of_returns）。
+    窗口口径是短窗口唯一诚实的口径（引擎 perf.sharpe 按整段 bars 算、被区间前平坦段稀释）。
+
+    🔴 start/end **必须传**（2026-10-12 实测踩到）：引擎权益含 bars 预热段（策略 bars_start
+    比下单窗口早，实测 1172 vs 窗口 1149 天），不裁剪就得到**稀释过的**「窗口」夏普
+    （同一 run：裁剪 0.67563 vs 不裁剪 0.66896）—— 那正是本函数要避免的坑。
+    裁剪规则与产物层共用 reports.window_equity（单一来源）。
+    """
+    from .reports import _window_perf, window_equity
+    from .verify import sortino_of_returns
 
     perf = res.get("perf") or {}
     stats = res.get("stats") or {}
-    eq = list(res.get("equity") or [])
+    eq = window_equity(res.get("equity") or [], start, end)
     nd = float(perf.get("annual_days") or 244.0)
-    wp = _window_perf(eq, nd, perf.get("obs")) if eq else {}
+    # ⚠️ 即使裁剪后为空也要调用（返回 days=0 + 各项 None 的**稳定形状**）：
+    # 返回 {} 会让调用侧看到 None 而分不清"没算"与"窗口内无数据"（2026-10-12 自测抓到）。
+    wp = _window_perf(eq, nd, perf.get("obs"))
     vals = [v for _, v in eq]
     rets = [vals[i] / vals[i - 1] - 1.0 for i in range(1, len(vals)) if vals[i - 1] > 0]
     w_ann = _num(wp.get("annualized_geom"))
     w_mdd = _num(wp.get("max_drawdown"))
-    metrics = {
+    return {
         "window_sharpe": wp.get("sharpe"),
         "window_annualized": wp.get("annualized_geom"),
         "window_total_return": wp.get("total_return"),
@@ -420,12 +420,30 @@ def _one(spec: dict[str, Any], params: dict[str, Any], tag: str, out_root: str,
         "max_drawdown": perf.get("max_drawdown"),
         "calmar": round(w_ann / w_mdd, 6) if (w_ann is not None and w_mdd) else None,
         "sortino": sortino_of_returns(rets, nd),
+        "fees_total": stats.get("total_fees"),
         "trades": stats.get("trades"),
         "rejects": stats.get("rejects"),
         "win_rate": stats.get("win_rate"),
         "days": wp.get("days"),
         "obs": perf.get("obs"),
     }
+
+
+def _one(spec: dict[str, Any], params: dict[str, Any], tag: str, out_root: str,
+         period: dict[str, str], keep_inputs: bool = False) -> dict[str, Any]:
+    """跑一组：返回 metrics / seconds / out_dir / removed_inputs。"""
+    from .pipeline import run_backtest_pipeline
+
+    pl = _base_pl(spec)
+    pl["params_override"] = {**(spec.get("base_params") or {}), **params}
+    pl["start"], pl["end"] = period["start"], period["end"]
+    out_dir = os.path.join(out_root, "runs", tag)
+    pl["out_dir"] = out_dir
+    t0 = time.time()
+    res = run_backtest_pipeline(pl)
+    seconds = round(time.time() - t0, 2)
+
+    metrics = metrics_from_result(res, period.get("start", ""), period.get("end", ""))
     removed = [] if keep_inputs else _clean_inputs(out_dir)
     return {"metrics": metrics, "seconds": seconds, "out_dir": out_dir,
             "removed_inputs": removed, "effective_params": res.get("effective_params")}
