@@ -405,28 +405,36 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
                 match flag.as_str() {
                     "--commission-rate" => {
                         if r > 0.1 {
-                            return Err(format!("bad_args: --commission-rate 看着像百分数（{r}）；本仓口径是**小数**（万 2.5 = 0.00025，缺省 0.00025）"));
+                            return Err(format!(
+                                "bad_args: --commission-rate 看着像百分数（{r}）；本仓口径是**小数**（万 2.5 = 0.00025，缺省 0.00025）"
+                            ));
                         }
                         a.commission_rate = Some(r);
                         a.commission_rate_explicit = true;
                     }
                     "--min-commission" => {
                         if r > 100.0 {
-                            return Err(format!("bad_args: --min-commission 过大（{r} 元）；缺省 5 元"));
+                            return Err(format!(
+                                "bad_args: --min-commission 过大（{r} 元）；缺省 5 元"
+                            ));
                         }
                         a.min_commission = Some(r);
                         a.min_commission_explicit = true;
                     }
                     "--stamp-tax" => {
                         if r > 0.1 {
-                            return Err(format!("bad_args: --stamp-tax 看着像百分数（{r}）；本仓口径是**小数**（现行卖出印花税 0.0005）"));
+                            return Err(format!(
+                                "bad_args: --stamp-tax 看着像百分数（{r}）；本仓口径是**小数**（现行卖出印花税 0.0005）"
+                            ));
                         }
                         a.stamp_tax = Some(r);
                         a.stamp_tax_explicit = true;
                     }
                     _ => {
                         if r > 1000.0 {
-                            return Err(format!("bad_args: --slippage-bp 过大（{r} bp）；缺省 1.0 bp"));
+                            return Err(format!(
+                                "bad_args: --slippage-bp 过大（{r} bp）；缺省 1.0 bp"
+                            ));
                         }
                         a.slippage_bp = Some(r);
                         a.slippage_bp_explicit = true;
