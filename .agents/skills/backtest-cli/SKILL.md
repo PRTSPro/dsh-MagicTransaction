@@ -73,7 +73,7 @@ whenToUse: '当用户说「跑回测/回测一下/复现上次 run/重放对拍/
 | `strategy.exe backtest` | 单次撮合(重放对拍/参数实验;decisions 由管线产出);`--xdxr <目录\|parquet>`(默认 `E:\A-data\parquet_v2\xdxr`)/ `--no-xdxr` 关闭会计层 |
 | `python -m strategy runs list [策略名]`（apps 下执行） | 产物区检索（Rust 二进制无此子命令） |
 | `python -m strategy study events\|trades` | 研究统计(事件研究 / 成交配对) |
-| **`python -m strategy verify metrics\|significance\|regret\|turnover\|all --run <run目录>`** / **`python -m strategy sweep --spec <spec.json>`**(apps 下执行) | **后处理验证集 + 参数寻优(2026-10-11/12,移植自 CHESHI bt/ 与 optimize/,口径本地化)**:verify=扩展指标(Sortino/Calmar/Sterling/盈亏比/连胜连亏)/显著性(符号翻转 p + Bootstrap CI + DW 门)/后悔交易(FIFO + MFE/MAE + 止盈线指引)/换手·持仓·集中度·容量;只读产物+只读 lake 不重跑。sweep=网格→逐参数平坦区/稳定性→推荐**已测值中距平坦区中点最近者**→OOS 只验证(推荐组 vs train 峰顶组对照),产物落 `_sweep/<批次>/`。两者均 `--self-test` 自检 |
+| **`python -m strategy verify metrics\|significance\|regret\|turnover\|all --run <run目录>`** / **`python -m strategy sweep --spec <spec.json>`** / **`python -m strategy stress --run <run目录>`**(apps 下执行) | **后处理验证集 + 参数寻优(2026-10-11/12,移植自 CHESHI bt/ 与 optimize/,口径本地化)**:verify=扩展指标(Sortino/Calmar/Sterling/盈亏比/连胜连亏)/显著性(符号翻转 p + Bootstrap CI + DW 门)/后悔交易(FIFO + MFE/MAE + 止盈线指引)/换手·持仓·集中度·容量;只读产物+只读 lake 不重跑。sweep=网格→逐参数平坦区/稳定性→推荐**已测值中距平坦区中点最近者**→OOS 只验证(推荐组 vs train 峰顶组对照),产物落 `_sweep/<批次>/`。两者均 `--self-test` 自检 |
 | `python -m strategy returns --bars F --weights F [--price-col close] [--initial 1.0] [--out nav.csv]`（apps 下执行） | **收益率路径 oracle CLI**（2026-09-30 审计 P2-7 补：此前只能 import）:权重 × 后复权收益率 → 净值;因子研究快路径 + 撮合引擎独立验收基准。⚠ 无撮合,不能替代引擎验收 |
 
 - 退出码同契约:BadArgs→2 / 业务拒绝→1 / 兜底→3;`--json` envelope schema=1。`returns` 的库实现 = `apps\strategy\returns_oracle.py`（`nav_from_weights()`/`metrics()`）；`snapshot` **已退役**（2026-09-28，存档）。
@@ -92,7 +92,7 @@ whenToUse: '当用户说「跑回测/回测一下/复现上次 run/重放对拍/
 | 分钟撮合(--bars-intraday)与实测结论 | references\回测与产物.md §4 |
 | 产物 9 件套 / 基准口径（含**第二基准**日度再平衡）/ run 检索 | references\回测与产物.md §5 |
 | 事件研究 / 成交配对(study) / **结果异常四步归因**（`strategy diagnose`） | references\回测与产物.md §6~§7 |
-| **后处理验证集 + 参数寻优**（`strategy verify` / `strategy sweep`：口径、本地化差异表、平坦区符号回归、移植判据清单） | references\回测与产物.md §8~§10 |
+| **后处理验证集 + 参数寻优 + 成本压力**（`strategy verify`/`sweep`/`stress`：口径、本地化差异表、平坦区符号回归、成本开关与真引擎重放、移植判据清单） | references\回测与产物.md §8~§11 |
 | **契约速查**(pl 键全表/引擎参数/run.json 指纹字段/decisions 契约/size_fraction·prio/常见 bad_args) | references\契约速查.md |
 | 策略文件怎么建/改/迭代(loop/防前视/契约) | 技能 **strategy-dev** |
 | 股票池(选池/区间语义/pit) | 技能 **pool-cli** |

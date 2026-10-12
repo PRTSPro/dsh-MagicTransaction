@@ -61,6 +61,11 @@ pub struct Cfg {
     /// 除权除息事件表（`parquet_v2\xdxr` 目录或单个 .parquet；None = 不启用会计层，
     /// 行为与改造前逐位一致）。路径不存在 → 静默降级为"无事件"。
     pub xdxr: Option<String>,
+    /// A 股成本覆盖（键 = commission_rate / min_commission / stamp_tax / slippage_bp）。
+    /// **None = 用 sim_core::portfolio::defaults**（= 改造前行为，逐位不变）；
+    /// Some 时只覆盖给到的键、其余仍走 defaults（由 pf_of 的 and_then 兜底）。
+    /// 用途：成本压力测试（真引擎重放）与无成本对拍（2026-10-12）。
+    pub fees: Option<serde_json::Value>,
 }
 
 impl Default for Cfg {
@@ -75,6 +80,7 @@ impl Default for Cfg {
             max_positions: 0,
             emit_state: None,
             xdxr: None,
+            fees: None,
         }
     }
 }
@@ -296,7 +302,9 @@ pub fn run(
     });
 
     // ---------- C 执行（统一现金池 = 单个 Pf，多标的 positions） ----------
-    let fees = None::<&serde_json::Value>; // 缺省费率（与 sim_train DEFAULT 一致）
+    // 成本费率：cfg.fees 给了就用它（只覆盖给到的键），否则 None ⇒ pf_of 回落 defaults。
+    // **不传 ⇒ 逐位不变**（2026-10-12 加开关时的硬约束）。
+    let fees = cfg.fees.as_ref();
     let mut pf: Pf = sim_core::portfolio::pf_of(&json!({}), cfg.capital, fees)?;
     let mut trades: Vec<Trade> = Vec::new();
     let mut rejects: Vec<Reject> = Vec::new();

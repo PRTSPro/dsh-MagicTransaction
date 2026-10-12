@@ -102,6 +102,12 @@ strategy —— A-data 策略层（阶段 3：撮合引擎）
   --fill-mode     成交时点：next_open（默认，次根开盘）| next_close（次根收盘，择时双基准的
                   「收盘买」端）| close（当根收盘，**对齐 sim_train**）
   --max-positions 持仓槽位上限（机制：0=不限；数字由策略给 —— 加仓不占新槽）
+  --commission-rate R  佣金率覆盖（缺省 0.00025 = 万 2.5；传 0 做无成本对拍）
+  --min-commission R   最低佣金覆盖（缺省 5 元）
+  --stamp-tax R        印花税覆盖（缺省 0.0005，现行卖出单边）—— 传 0 = 2023-08 前后对照
+  --slippage-bp R      滑点覆盖（bp，缺省 1.0 = 万分之一）—— 成本压力测试用
+                       ⚠️ 与加密的 --slippage（小数）是**两条独立路径**，异域传会 bad_args
+                       ⚠️ 四个都不传 ⇒ 走缺省值且**逐位不变**（成本敏感性靠它们做真引擎重放）
   --xdxr          除权除息事件表（目录或单个 .parquet；默认 E:\\A-data\\parquet_v2\\xdxr）：
                   除权日开盘前调整持仓（分红入现金 / 配股（现金不足放弃）/ 送转翻股数摊薄成本），
                   当日涨跌停基准用除权参考价 —— 不开则除权日持仓会凭空跳空
@@ -198,6 +204,19 @@ struct BacktestArgs {
     liq_forfeit_margin: bool,
     /// 加密：关闭强平检查（对拍用 —— 无约束场景不该被强平打断）
     no_liquidation: bool,
+    /// A 股：成本覆盖四件套（佣金率 / 最低佣金 / 印花税 / 滑点 bp）。None = 用
+    /// sim_core::portfolio::defaults（0.00025 / 5.0 / 0.0005 / 1.0）。
+    ///
+    /// 为什么要有（2026-10-12）：A 股路径此前 let fees = None（费率写死），于是
+    /// **成本敏感性只能靠事后摊派估算**（CHESHI 的 bt/stress.py 就是那么做的、自承简化：
+    /// 用笔数反推成交额、成本均摊到每天、不改成交价/股数/拒单）。
+    /// 有了开关才能**用真引擎重放**做成本压力测试（费率×2/×3、滑点×2/×3），
+    /// 也才能把成本归零做跨实现对拍（与加密域同款用途）。
+    /// **一个都不传 ⇒ fees=None ⇒ 逐位不变**（缺省仍走 defaults）。
+    commission_rate: Option<f64>,
+    min_commission: Option<f64>,
+    stamp_tax: Option<f64>,
+    slippage_bp: Option<f64>,
     // ---- 「用户**显式**给过该旗标」标记（2026-10-02 审查 rust-strategy-02）----
     //
     // 为什么需要：解析层对所有旗标一视同仁，而 A 股/加密两个引擎各读各的
@@ -213,6 +232,10 @@ struct BacktestArgs {
     defer_max_explicit: bool,
     limit_tol_explicit: bool,
     sell_fill_explicit: bool,
+    commission_rate_explicit: bool,
+    min_commission_explicit: bool,
+    stamp_tax_explicit: bool,
+    slippage_bp_explicit: bool,
 }
 
 fn cmd_backtest(args: &[String]) -> ExitCode {
@@ -302,6 +325,14 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
         defer_max_explicit: false,
         limit_tol_explicit: false,
         sell_fill_explicit: false,
+        commission_rate: None,
+        min_commission: None,
+        stamp_tax: None,
+        slippage_bp: None,
+        commission_rate_explicit: false,
+        min_commission_explicit: false,
+        stamp_tax_explicit: false,
+        slippage_bp_explicit: false,
     };
     let mut i = 0usize;
     let take = |i: &mut usize, name: &str| -> Result<String, String> {
@@ -356,6 +387,51 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
                         ));
                     }
                 };
+            }
+            // A 股成本覆盖四件套（2026-10-12）：量级守卫防「把 2.5% 写成 2.5」这类 1000 倍误用
+            "--commission-rate" | "--min-commission" | "--stamp-tax" | "--slippage-bp" => {
+                // 🔴 旗标名必须取 args[i]（此刻 i 指向旗标本身）：take 会把 i 推到**值**上，
+                // 用 args[i-1] 拿到的是 argv 里的**前一项** ⇒ 四个旗标全部落进通配分支
+                // 被当成 --slippage-bp（2026-10-12 自测实测：佣金×2 的费用纹丝不动、
+                // 零成本的费用仍是 208.62 —— 表面上跑了，其实只有最后那个旗标生效）。
+                let flag = args[i].clone();
+                let v = take(&mut i, &flag)?;
+                let r: f64 = v
+                    .parse()
+                    .map_err(|_| format!("bad_args: {flag} 须为数值，得到 {v:?}"))?;
+                if !(r.is_finite() && r >= 0.0) {
+                    return Err(format!("bad_args: {flag} 须为非负的有限数，得到 {r}"));
+                }
+                match flag.as_str() {
+                    "--commission-rate" => {
+                        if r > 0.1 {
+                            return Err(format!("bad_args: --commission-rate 看着像百分数（{r}）；本仓口径是**小数**（万 2.5 = 0.00025，缺省 0.00025）"));
+                        }
+                        a.commission_rate = Some(r);
+                        a.commission_rate_explicit = true;
+                    }
+                    "--min-commission" => {
+                        if r > 100.0 {
+                            return Err(format!("bad_args: --min-commission 过大（{r} 元）；缺省 5 元"));
+                        }
+                        a.min_commission = Some(r);
+                        a.min_commission_explicit = true;
+                    }
+                    "--stamp-tax" => {
+                        if r > 0.1 {
+                            return Err(format!("bad_args: --stamp-tax 看着像百分数（{r}）；本仓口径是**小数**（现行卖出印花税 0.0005）"));
+                        }
+                        a.stamp_tax = Some(r);
+                        a.stamp_tax_explicit = true;
+                    }
+                    _ => {
+                        if r > 1000.0 {
+                            return Err(format!("bad_args: --slippage-bp 过大（{r} bp）；缺省 1.0 bp"));
+                        }
+                        a.slippage_bp = Some(r);
+                        a.slippage_bp_explicit = true;
+                    }
+                }
             }
             "--sell-fill" => {
                 a.sell_fill_explicit = true;
@@ -524,6 +600,10 @@ fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             (a.defer_max_explicit, "--defer-max"),
             (a.limit_tol_explicit, "--limit-tol"),
             (a.sell_fill_explicit, "--sell-fill"),
+            (a.commission_rate_explicit, "--commission-rate"),
+            (a.min_commission_explicit, "--min-commission"),
+            (a.stamp_tax_explicit, "--stamp-tax"),
+            (a.slippage_bp_explicit, "--slippage-bp"),
         ]
         .iter()
         .filter(|(set, _)| *set)
@@ -594,6 +674,32 @@ fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
         } else {
             Some(a.xdxr.clone())
         },
+        // A 股成本覆盖（2026-10-12）：四个开关**任一显式给过**才构造 fees 对象；
+        // 一个都不给 ⇒ None ⇒ pf_of 回落 defaults ⇒ **与改造前逐位不变**。
+        fees: {
+            if a.commission_rate.is_none()
+                && a.min_commission.is_none()
+                && a.stamp_tax.is_none()
+                && a.slippage_bp.is_none()
+            {
+                None
+            } else {
+                let mut m = serde_json::Map::new();
+                if let Some(v) = a.commission_rate {
+                    m.insert("commission_rate".to_string(), serde_json::json!(v));
+                }
+                if let Some(v) = a.min_commission {
+                    m.insert("min_commission".to_string(), serde_json::json!(v));
+                }
+                if let Some(v) = a.stamp_tax {
+                    m.insert("stamp_tax".to_string(), serde_json::json!(v));
+                }
+                if let Some(v) = a.slippage_bp {
+                    m.insert("slippage_bp".to_string(), serde_json::json!(v));
+                }
+                Some(serde_json::Value::Object(m))
+            }
+        },
     };
     let s = engine::run(&store, intraday.as_ref(), &cfg)?;
 
@@ -662,11 +768,42 @@ fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
         "pei_skipped": ca.pei_skipped,
         "path": ca.path,
     });
+    // A 股成本四件套**实际生效值** + 覆盖清单（2026-10-12）。
+    // 在 json! 之外算好：宏里塞方法链/条件数组会报 "no rules expected ."（实测踩到）。
+    // 为什么要回显：成本假设会改变结论（加密域实测平仓口径差 3pp）——
+    // 产物里看不见"这笔费用按什么费率算的"就无法复现与追责。
+    let mut fees_overridden: Vec<&str> = Vec::new();
+    if a.commission_rate.is_some() {
+        fees_overridden.push("commission_rate");
+    }
+    if a.min_commission.is_some() {
+        fees_overridden.push("min_commission");
+    }
+    if a.stamp_tax.is_some() {
+        fees_overridden.push("stamp_tax");
+    }
+    if a.slippage_bp.is_some() {
+        fees_overridden.push("slippage_bp");
+    }
+    let fees_json = json!({
+        "commission_rate": a.commission_rate
+            .unwrap_or(sim_core::portfolio::defaults::COMMISSION_RATE),
+        "min_commission": a.min_commission
+            .unwrap_or(sim_core::portfolio::defaults::MIN_COMMISSION),
+        "stamp_tax": a.stamp_tax.unwrap_or(sim_core::portfolio::defaults::STAMP_TAX),
+        "slippage_bp": a.slippage_bp.unwrap_or(sim_core::portfolio::defaults::SLIPPAGE_BP),
+        "overridden": fees_overridden,
+    });
     Ok(json!({
         "config": {"capital": a.capital, "size_fraction": a.size_fraction,
                    "defer_max": a.defer_max, "limit_tol": a.limit_tol,
                    "max_positions": a.max_positions, "trial": a.trial,
-                   "xdxr": a.xdxr},
+                   "xdxr": a.xdxr,
+                   // A 股成本四件套**实际生效值**（2026-10-12）：缺省来自
+                   // sim_core::portfolio::defaults；overridden 列出用户显式覆盖了哪几项。
+                   // 为什么要回显：成本假设会改变结论（加密域实测平仓口径差 3pp），
+                   // 产物里看不见"这笔费用是按什么费率算的"就无法复现与追责。
+                   "fees": fees_json},
         "perf": {
             "total_return": sim_core::fmt::round_n(m.total_return, 6),
             "annualized": sim_core::fmt::round_n(m.annualized, 6),
