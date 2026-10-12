@@ -203,6 +203,45 @@ def main() -> int:
         ok("无 lake 时不谎报集中度/容量", "concentration" not in tv and "capacity" not in tv, sorted(tv))
         ok("换手结果可 JSON 序列化", bool(json.dumps(tv, ensure_ascii=False, allow_nan=False)))
 
+    print("[4b] 除权送转归一化（L1-04：xdxr 股数倍数）")
+    # ① 纯函数：真事件表里 300661.SZ 20220622 是 10 送 5 ⇒ scale = 1.5（口径对齐 ca.rs::qty_scale）
+    ev, err = V._xdxr_qty_events(["300661.SZ"], "2022-06-01", "2022-07-15")
+    ok("xdxr 股数倍数：300661.SZ 20220622 ⇒ 1.5（无误差）",
+       err is None and any(d == "20220622" and abs(s - 1.5) < 1e-12 for d, c, s in ev), (ev[:2], err))
+    ok("xdxr 股数倍数：无关标的/区间 ⇒ 空且无错",
+       V._xdxr_qty_events(["600519.SH"], "1990-01-01", "1990-12-31")[0] == [])
+    ev_bad, err_bad = V._xdxr_qty_events(["300661.SZ"], "2022-06-01", "2022-07-15",
+                                         root=os.path.join(tempfile.gettempdir(), "_no_such_xdxr"))
+    ok("xdxr 表缺失 ⇒ 显式 error（不静默按 1.0 处理）", not ev_bad and bool(err_bad), err_bad)
+
+    # ② 端到端：买 100 → 送 0.5 → 卖 150。归一化后恰好平仓（oversell=0、卖后持仓归零）；
+    #    退回「纯买卖加减」时 150 > 100 ⇒ 卖超（本用例必须 FAIL）—— 这就是验牙。
+    with tempfile.TemporaryDirectory() as td:
+        run = _mk_run(os.path.join(td, "s1"), [100.0] * 6, [
+            # ⚠️ 日期必须在 _mk_run 生成的权益日序列（2024-01-01 起）内，否则重建循环看不到这些成交
+            {"ts_code": "300661.SZ", "side": "buy", "qty": 100, "price": 10.0, "fee": 0.0,
+             "date": "2024-01-02", "pnl": None},
+            {"ts_code": "300661.SZ", "side": "sell", "qty": 150, "price": 11.0, "fee": 0.0,
+             "date": "2024-01-05", "pnl": 500.0},
+        ])
+        real_ev = V._xdxr_qty_events
+        try:
+            V._xdxr_qty_events = lambda codes, s, e, root=None: ([("20240103", "300661.SZ", 1.5)], None)
+            tv2 = V.turnover(run, with_lake=True)          # 事件走桩；lake 不可用 ⇒ 容量降级，不影响股数逻辑
+        finally:
+            V._xdxr_qty_events = real_ev
+        ok("送转归一化：卖 150 恰好平掉「买 100 + 送 0.5」⇒ 无卖超",
+           tv2["oversell_events"] == 0 and tv2["positions"]["max_count"] == 1, tv2["positions"])
+        ok("送转归一化：事件已应用并标出口径",
+           tv2["ca_events_applied"] == 1 and "xdxr_normalized" in tv2["share_space"], tv2["share_space"])
+        try:
+            V._xdxr_qty_events = lambda codes, s, e, root=None: ([], None)   # 验牙：无事件 ⇒ 应卖超
+            tv3 = V.turnover(run, with_lake=True)
+        finally:
+            V._xdxr_qty_events = real_ev
+        ok("验牙：去掉送转事件 ⇒ 该场景必须判卖超（说明用例真的在测归一化）",
+           tv3["oversell_events"] == 1, tv3["oversell_events"])
+
     print("[5] 后悔交易（无 lake 降级）")
     with tempfile.TemporaryDirectory() as td:
         run = _mk_run(os.path.join(td, "g1"), [100.0, 100.0, 100.0], [

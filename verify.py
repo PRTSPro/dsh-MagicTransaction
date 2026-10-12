@@ -754,6 +754,49 @@ def _attribution(pairs: list[dict[str, Any]], run: dict[str, Any]) -> dict[str, 
 # 4. 换手 / 持仓 / 集中度 / 容量（实现全部重写，不用 CHESHI 的笔数估法）
 # ══════════════════════════════════════════════════════════════════
 
+def _xdxr_qty_events(codes: list[str], start: str, end: str, root: str | None = None
+                     ) -> tuple[list[tuple[str, str, float]], str | None]:
+    """送转/配股的**股数倍数**事件，口径对齐引擎 ca.rs::qty_scale：
+    scale = 1 + send_per_share + pei_per_share（配股须 pei_price > 0 才算参与，实测有 5 行缺价）。
+    返回 ([(date8, code, scale)], error) —— date8 = YYYYMMDD，按日期升序。
+
+    ⚠️ 为什么不用复权因子做归一化：**复权因子含现金分红**（分红不改股数）⇒ 用它折算会留下
+    与送转比例不等的残差（实测 300661.SZ：买 100 → 送 0.5 → 卖 150，adj 比 1.5027 而股数比 1.5，
+    折算后仍「卖超」0.05 股）。股数只能按**送转/配股比例**折算。
+    """
+    import duckdb
+
+    if not codes:
+        return [], None
+    root = root or str(Path(__file__).resolve().parents[2] / "parquet_v2" / "xdxr")
+    y0, y1 = int(start[:4]), int(end[:4])
+    files = [str(Path(root) / f"{y}.parquet") for y in range(y0, y1 + 1)]
+    files = [f for f in files if Path(f).exists()]
+    if not files:
+        return [], f"xdxr 事件表缺失（{root}）⇒ 股数未按送转归一化"
+    con = duckdb.connect()
+    try:
+        ph = ",".join("?" * len(codes))
+        rows = con.execute(
+            f"""SELECT ts_code, ex_date,
+                       COALESCE(send_per_share, 0)
+                       + CASE WHEN COALESCE(pei_price, 0) > 0 THEN COALESCE(pei_per_share, 0) ELSE 0 END AS scale
+                  FROM read_parquet({files!r})
+                 WHERE ts_code IN ({ph})
+                   AND ex_date BETWEEN ? AND ?
+                   AND (COALESCE(send_per_share, 0) > 0
+                        OR (COALESCE(pei_per_share, 0) > 0 AND COALESCE(pei_price, 0) > 0))
+                 ORDER BY ex_date""",
+            [*codes, start.replace("-", ""), end.replace("-", "")]).fetchall()
+    except Exception as e:  # noqa: BLE001
+        return [], f"xdxr 读取失败：{type(e).__name__}: {e}"
+    finally:
+        con.close()
+    ev = [(str(d), str(c), 1.0 + float(s)) for c, d, s in rows if s is not None]
+    ev.sort(key=lambda x: (x[0], x[1]))
+    return ev, None
+
+
 def turnover(run_dir: str, annual_days: float | None = None, with_lake: bool = True) -> dict[str, Any]:
     """逐日持仓重建 → 换手率 / 持仓数分布 / 集中度 / 容量上界。
 
@@ -770,21 +813,64 @@ def turnover(run_dir: str, annual_days: float | None = None, with_lake: bool = T
     for t in trades:
         by_date.setdefault(str(t.get("date") or ""), []).append(t)
 
-    qty: dict[str, int] = {}
+    # 🔴 2026-10-12 review L1-04（本轮修完）：持仓重建原先只做「买卖加减」，**不认除权送转** ——
+    #    而引擎的成交股数是**当时口径**的股数（送转后自动变大）⇒ 除权日之后卖出会"卖超"，
+    #    原来的写法直接静默 pop（活仓整只消失）。实测全库 1100 run：150 个出现过卖超、3 个丢活仓。
+    #    修法：按**各自交易日的复权因子**把股数折算到同一「归一化股数」空间再加减 ——
+    #    买入 100 股（adj=a1）与 10 送 5 后卖出 150 股（adj=1.5·a1）折算后恰好相等，账自然平。
+    #    容量侧同步改用「归一化股数 × 后复权价」，与原「原始股数 × 原始价」等值。
+    codes_all = sorted({_code_of(t) for t in trades if _code_of(t)})
+    daily: dict[str, list[tuple[str, dict[str, float]]]] = {}
+    adj_at: dict[tuple[str, str], float] = {}
+    close_adj_at: dict[tuple[str, str], float] = {}
+    lake_error = None
+    if with_lake and codes_all and dates:
+        try:
+            daily = _lake_daily(codes_all, dates[0], dates[-1])
+        except Exception as e:  # noqa: BLE001
+            lake_error = f"{type(e).__name__}: {e}"
+            daily = {}
+        for c, rows in daily.items():
+            for dd, r in rows:
+                a = r.get("adj")
+                if a and a > 0:
+                    adj_at[(c, dd)] = float(a)
+                if r.get("close"):
+                    close_adj_at[(c, dd)] = float(r["close"])
+        if codes_all and not daily:
+            lake_error = (lake_error or
+                          f"标的在 biz.day_adj 无日线（{len(codes_all)} 只）—— 复权归一化与容量**不可用**"
+                          f"（该表只含 A 股股票），不是 0")
+    elif not with_lake:
+        lake_error = "with_lake=False ⇒ 未做复权归一化（除权送转日可能卖超）"
+
+    qty: dict[str, float] = {}
     daily_traded: list[tuple[str, float]] = []
     counts: list[int] = []
-    holdings_by_date: dict[str, dict[str, int]] = {}
-    # 🔴 2026-10-12 review L1-04：重建是「纯买卖加减」，**不认除权送转** ⇒ 除权日之后
-    #    引擎的股数与重建股数不同口径，卖出会"卖超"而被静默 pop（活仓整只消失）。
-    #    实测全库 1100 个 run：150 个出现过卖超、3 个活仓被丢。本轮先做到**可见**
-    #    （显式计数 + 上报，不再静默），按复权因子归一化股数留待下一批。
+    holdings_by_date: dict[str, dict[str, float]] = {}
+    cum_by_date: dict[str, dict[str, float]] = {}
     oversell_events = 0
     oversell_codes: list[str] = []
+    adj_missing = 0
+    # 送转/配股事件（股数倍数）—— 逐日推进，把股数折算到「归一化股数」空间
+    ev_flat: list[tuple[str, str, float]] = []
+    ca_error: str | None = None
+    if with_lake and codes_all and dates:
+        ev_flat, ca_error = _xdxr_qty_events(codes_all, dates[0], dates[-1])
+    cum: dict[str, float] = {}
+    ev_ptr = 0
+    ca_applied = 0
     for d in dates:
+        d8 = d.replace("-", "")
+        while ev_ptr < len(ev_flat) and ev_flat[ev_ptr][0] <= d8:
+            _, c0, sc = ev_flat[ev_ptr]
+            cum[c0] = cum.get(c0, 1.0) * sc
+            ev_ptr += 1
+            ca_applied += 1
         gross = 0.0
         for t in by_date.get(d, []):
             try:
-                q = abs(int(_qty_of(t)))        # A 股 qty / 加密 size（L1-03）
+                q = abs(float(_qty_of(t)))      # A 股 qty / 加密 size（L1-03）
                 px = float(t.get("price") or 0.0)
             except (TypeError, ValueError):
                 continue
@@ -794,9 +880,11 @@ def turnover(run_dir: str, annual_days: float | None = None, with_lake: bool = T
             gross += q * px
             act = str(t.get("action") or "").lower()
             is_entry = (act == "open") if act else (str(t.get("side")) == "buy")
-            nxt = qty.get(code, 0) + (q if is_entry else -q)
-            if nxt <= 0:
-                if nxt < 0:                     # 卖超 ⇒ 除权/字段口径不一致，显式记账
+            # 股数归一化：除以该标的**截至当日**的累计送转/配股倍数（无事件/加密/ETF ⇒ 1.0 恒等）
+            qn = q / cum.get(code, 1.0)
+            nxt = qty.get(code, 0.0) + (qn if is_entry else -qn)
+            if nxt <= 1e-9:
+                if nxt < -1e-9:                  # 仍卖超 ⇒ 真·口径不一致，显式记账
                     oversell_events += 1
                     if code not in oversell_codes:
                         oversell_codes.append(code)
@@ -806,6 +894,7 @@ def turnover(run_dir: str, annual_days: float | None = None, with_lake: bool = T
         daily_traded.append((d, gross))
         counts.append(len(qty))
         holdings_by_date[d] = dict(qty)
+        cum_by_date[d] = dict(cum)               # 当日累计送转倍数（容量换算用）
 
     one_way = [(g / 2.0 / eq_by_date[d]) for d, g in daily_traded if eq_by_date.get(d, 0) > 0]
     mean_ow = _mean(one_way)
@@ -822,10 +911,15 @@ def turnover(run_dir: str, annual_days: float | None = None, with_lake: bool = T
             "max_daily_one_way": _r(max(one_way)) if one_way else None,
             "days_with_trades": sum(1 for _, g in daily_traded if g > 0),
         },
+        "share_space": ("xdxr_normalized（按送转/配股比例折算股数后加减；"
+                        "容量 = 归一化股数 × 当日累计送转倍数 × 原始价 = 原始股数 × 原始价）"
+                        if ca_applied else "raw（窗口内无送转/配股事件或未取到事件表）"),
+        "ca_events_applied": ca_applied,
+        "ca_error": ca_error,
         "oversell_events": oversell_events,
         "oversell_codes": oversell_codes[:5],
-        "oversell_note": ("卖出股数 > 重建持仓（除权送转未归一化 / 字段口径不一致）⇒ "
-                          "集中度与容量可能偏低；0 = 未出现"), 
+        "oversell_note": ("归一化后仍「卖出股数 > 重建持仓」的次数（真·口径不一致，或该标的当日缺复权因子）"
+                          "⇒ 集中度与容量可能偏低；0 = 未出现"), 
         "positions": {
             "mean_count": _r(_mean(counts), 3),
             "mean_count_when_active": _r(_mean(active), 3) if active else None,
@@ -835,24 +929,23 @@ def turnover(run_dir: str, annual_days: float | None = None, with_lake: bool = T
         },
     }
 
+    if lake_error:
+        out["lake_error"] = lake_error
     if with_lake and any(counts):
-        codes = sorted({c for h in holdings_by_date.values() for c in h})
-        try:
-            daily = _lake_daily(codes, dates[0], dates[-1])
-        except Exception as e:  # noqa: BLE001
-            out["lake_error"] = f"{type(e).__name__}: {e}"
-            daily = {}
-        if not daily:
-            # L1-02：空结果必须显式（否则集中度/容量整块消失、报告却看着完整）
-            out["lake_error"] = (out.get("lake_error") or
-                                 f"标的在 biz.day_adj 无日线（{len(codes)} 只）—— "
-                                 f"集中度与容量**不可用**（该表只含 A 股股票），不是 0")
+        codes = codes_all
         if daily:
             top1, top3, hhi, cap_share = [], [], [], []
             for d, hold in holdings_by_date.items():
                 if not hold:
                     continue
-                px = {c: next((r["close_raw"] for dd, r in daily.get(c, []) if dd == d), None) for c in hold}
+                # 容量口径（L1-04 精确式）：**原始股数 × 原始价** = 归一化股数 × 当日累计送转倍数 × 原始价。
+                # ⚠️ 不能直接用「归一化股数 × 后复权价」——后复权因子还含**红利再投资**（分红不改股数），
+                #    对分红股会高估持仓市值（实测 300661.SZ adj 比 1.5027 vs 股数比 1.5）。
+                cum_d = cum_by_date.get(d) or {}
+                # 每「归一化股」的市值 = 原始价 × 当日累计送转倍数（下游 vals_by = hold × px ✓）
+                px = {c: (next((r["close_raw"] for dd, r in daily.get(c, []) if dd == d), None) or None)
+                      for c in hold}
+                px = {c: (v * cum_d.get(c, 1.0) if v else None) for c, v in px.items()}
                 vals_by = {c: hold[c] * px[c] for c in hold if px.get(c)}
                 tot = sum(vals_by.values())
                 if tot <= 0:
