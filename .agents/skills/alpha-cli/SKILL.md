@@ -1,6 +1,6 @@
 ---
 name: alpha-cli
-description: 'A-data 因子(alpha)研究系统驱动手册(E:\A-data，md_tools alpha + alpha_ops/alpha_panel/alpha_bench)。本技能应在用户要求"加个因子/写个 alpha/因子库有什么/因子能不能用/这个因子有效吗"、"算因子值/对拍因子/因子 IC/IR/分层/严格门"、"跑因子 bench/因子报告在哪/因子指纹"、"因子金标/对拍不合格/因子引擎报错"、"扩库/批量加因子/转录参考因子"，或提到 md_tools alpha、alpha/zoo、alpha.jsonl、rank IC、严格门、OPSET_VERSION、vwap=amount/vol 时使用。行情数据与日更走 data-cli；策略文件与回测走 strategy-dev/backtest-cli；"因子"在本仓旧义指复权因子 adj_factor（那是 biz.raw_adj_factor，不是本系统）。'
+description: 'A-data 因子(alpha)研究系统驱动手册(E:\A-data，md_tools alpha + alpha_ops/alpha_panel/alpha_bench)。本技能应在用户要求"加个因子/写个 alpha/因子库有什么/因子能不能用/这个因子有效吗"、"算因子值/对拍因子/因子 IC/IR/分层/严格门"、"跑因子 bench/因子报告在哪/因子指纹"、"因子金标/对拍不合格/因子引擎报错"、"扩库/批量加因子/转录参考因子"、"这个因子研究过吗/记录一下这条因子的结论/因子研究台账"，或提到 md_tools alpha、alpha note、alpha/zoo、notes/、alpha.jsonl、rank IC、严格门、OPSET_VERSION、vwap=amount/vol 时使用。行情数据与日更走 data-cli；策略文件与回测走 strategy-dev/backtest-cli；"因子"在本仓旧义指复权因子 adj_factor（那是 biz.raw_adj_factor，不是本系统）。'
 whenToUse: '当用户说「加因子/写 alpha/因子清单/算因子/因子对拍/IC IR/分层/严格门/因子 bench/因子报告/因子指纹/扩库/批量加因子」等，或 Agent 需要驱动 md_tools alpha、改 scripts\md_tools\alpha\zoo\*.jsonl、跑扩库三脚本、判"某因子能不能用"时。'
 ---
 
@@ -42,6 +42,7 @@ whenToUse: '当用户说「加因子/写 alpha/因子清单/算因子/因子对�
 | `alpha compare <id1> <id2> [...] [--sort KEY]` | 多因子同判据对比(排序键 = **主期限**口径) | 同 bench | 0/1/2/3 |
 | `alpha runs list\|prune [--keep N] [--yes] [--dir D] [--json]` | **run 台账与保留**(产物只增不减):`list` 以磁盘目录为准并合并 `_台账.jsonl`(旧 run 标「无台账」);`prune` 缺省 **dry-run**,`--yes` 才删,`--keep 0` = **bad_args rc=2（拒绝；须 N≥1）** | `--keep N` | 0/2/3 |
 | `alpha picks --alpha ID [--run R] [--side top\|bottom] [--n N] [--date D] [--diff] [--json]` | **照单执行清单**(P0-3):读 run 的 `holdings/<id>.csv`,默认最新一期;`--diff` 给与前一期的**同口径**新增/移出(`--n` 同时截两侧) | `--n`(默认 20)、`--diff` | 0/2/3 |
+| `alpha note add\|list\|show\|check\|rm` | **因子研究记录(2026-10-12)**:把"什么数据范围 / 做了什么测试 / 得出什么结论"记在**因子自己身上**。三段必填 `--window/--test/--finding`;`--verdict usable\|watch\|rejected\|pending` 闭集;正本 = `<zoo>/notes/<id>.jsonl`(**只增不改**,随注册表入库)+ 同目录 `.md` 人读视图;`show` 里 `alpha show` 也带出来;`rm --rid` 纠错(缺省 dry-run)。口径 docs §19 | `--tag/--evidence/--metrics JSON/--run/--by` | 0/1/2 |
 
 退出码:`0` 正常 / `1` 判据不过(负向夹具、静态门、池水位) / `2` 参数错 / `3` 运行错。
 

@@ -143,8 +143,18 @@ fn usage_text() -> String {
                 picks   --alpha ID [--run RUN] [--side top|bottom] [--n N] [--date D] [--diff]
                         [--out-dir D] [--json]  照单执行的持仓清单（读 run 的 holdings/*.csv）；
                                                  --diff 给与前一期的**同口径**新增/移出
+                note    add --alpha ID --window W --test T --finding F [--verdict V]
+                        [--tag T]... [--evidence P]... [--metrics JSON] [--by NAME] [--run ID]
+                        [--json]        记一条**因子研究记录**（三段必填：数据范围/测试/结论）
+                        list [--alpha ID] [--verdict V] [--tag T] [--limit N] [--json]
+                        show <alpha_id> [--json]        某因子的全部研究记录
+                        check [--json]                  台账结构体检（解析/必填/因子存在/rid 唯一）
+                        rm --alpha ID --rid RID [--yes] 纠错删除（缺省 dry-run）
+                                                正本 = <zoo>/notes/<alpha_id>.jsonl（只增不改，
+                                                随注册表入库）；人读视图 = 同目录 .md（自动重生成）；
+                                                alpha show 会带出记录数与最新结论
                 (因子(alpha)研究系统：DSL + 注册表 + 静态门 + 算子核（OPSET 0.3.2-s5）+ 金标对拍
-                 + 算子边界 oracle（50 例 / 38 算子）+ 面板装配 + bench/compare + run 台账；
+                 + 算子边界 oracle（50 例 / 38 算子）+ 面板装配 + bench/compare + run 台账 + 研究记录；
                  --smoke 在确定性合成面板(20×300，非真数据)上真跑一遍；
                  **视图**：不带前缀的价类列（open/high/low/close/vwap）一律后复权；
                  raw_*（含 raw_vwap）= 原始价，raw_x = x/adj_factor；
