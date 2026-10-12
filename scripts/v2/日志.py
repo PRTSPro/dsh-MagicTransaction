@@ -72,6 +72,15 @@ _SECRET_KEY = re.compile(
 # 保留关键字的理由：人读上下文还在（看得出这里是个凭据），且短令牌不漏。
 _SECRET_PAT = re.compile(
     r"(?i)\b(bearer|authorization)\b(\s*[:=]?\s*)(?:(?:bearer|authorization)\s+)?([A-Za-z0-9._\-]{1,})")
+# 2026-10-12 追加（操作台账上线后必需）：台账会记**命令行**，而内联凭据在自由文本里没有"键名"可用
+# （--token XXX / TUSHARE_TOKEN=xxx 都不是 dict key）⇒ 必须按**标志形式**再兜一层。
+_SECRET_FLAG = re.compile(
+    r"(?i)((?:^|\s)-{1,2}(?:token|password|passwd|pwd|secret|api[_-]?key|access[_-]?key"
+    r"|private[_-]?key|auth[_-]?token)\s*[= ]\s*)([^\s'\"]+)")
+_SECRET_ENV = re.compile(
+    r"\b([A-Z][A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|APIKEY|API_KEY|ACCESS_KEY|PRIVATE_KEY))\s*=\s*([^\s'\"]+)")
+_FLAG_HINTS = ("token", "password", "passwd", "pwd", "secret", "api_key", "apikey",
+               "access_key", "private_key")
 _LITERALS: set = set()
 _LIT_LOCK = threading.Lock()
 
@@ -100,6 +109,9 @@ def _redact_text(s: str) -> str:
         low = s.lower()
         if "bearer" in low or "authorization" in low:
             s = _SECRET_PAT.sub(r"\1\2***", s)
+        if any(k in low for k in _FLAG_HINTS):
+            s = _SECRET_FLAG.sub(r"\1***", s)
+            s = _SECRET_ENV.sub(r"\1=***", s)
         with _LIT_LOCK:
             lits = tuple(_LITERALS)
         for v in lits:
@@ -1283,6 +1295,12 @@ def _self_test(verbose: bool = True) -> int:
         check("⑤ Bearer 脱敏", "abcdef123456" not in body)
         check("⑤ ADATA_LOG_SECRETS 字面量脱敏", "supersecretvalue" not in body)
         check("⑤ 负例：sha256 不被打码（判据哈希必须留）", sha in body)
+        check("⑤ 命令行内联凭据打码（--token / ENV_TOKEN=）",
+              "PLAINTOKEN123" not in _redact_text("pwsh api --token PLAINTOKEN123")
+              and "ENVSECRET999" not in _redact_text("TUSHARE_TOKEN=ENVSECRET999 python x.py"))
+        check("⑤ 负例：普通命令行不被误伤",
+              _redact_text("python 日志.py list --days 3") == "python 日志.py list --days 3"
+              and _redact_text("--limit 30 --json") == "--limit 30 --json")
         os.environ.pop("ADATA_LOG_SECRETS", None)
 
         # ⑥ step 计时 + 异常路径 ok=False 且异常继续外抛

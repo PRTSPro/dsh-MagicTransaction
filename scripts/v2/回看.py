@@ -1,0 +1,1070 @@
+# -*- coding: utf-8 -*-
+r"""回看与自我优化 —— 一个模块管两件资产：① **DSH 会话归档** ② **操作台账（含结果）**
+
+**为什么合并（2026-10-12 用户要求）**：这两件事本来就是一件事的两面 ——
+  · 日志系统只覆盖"经过已接入脚本"的运行；
+  · dsh-session-miner 只挖会话、不管操作台账；
+  · 而"回看操作 → 找出缺陷 → 找优化方向 → 自我优化"需要**同一份解码结果**（会话是 zstd 的 v4 事件流，
+    解两次纯属浪费）。⇒ 合并成本模块 + 一个资产目录。
+  · 合并前：`工作区\DSH会话盘点\`（技能 dsh-session-miner 的产物）+ `操作台账.py`；
+    合并后：本模块 + **根目录资产 `dsh_sessions\`**（工作区只放临时/过程性文件 —— 用户 2026-10-12 定）。
+
+🔴 **只收 E:\A-data 这一个工作区**：本机 .dsh\sessions 下有 13 个工作区
+（--F-A-data-- 237 段是旧 F 盘、--D-... 若干），**一个都不许混进来**（用户明确要求）。
+过滤在解码器里做（源目录 + 逐会话 cwd 纵深防御），非本工作区的会话跳过并计数上报。
+
+**被动来源（不需要任何人配合记日志）**：
+  ① DSH 会话轨迹（本工作区 --E-A-data--）：tool/ptc-dispatch 事件 = 真正执行的动作
+     （pwsh/read/write/edit/grep/glob/job_output…），自带 arguments + content(**结果文本**) + isError，
+     并与 ptc-dispatch-start 按 subCallId 配对 ⇒ 可算耗时。⚠️ 解码要 zstandard，项目 venv 不装
+     ⇒ 由 _dsh解码.py 在**隔离解释器**里跑（技能 dsh-session-miner 铁律 1/2），本脚本只做落盘/判据。
+  ② PowerShell 命令历史（PSReadLine ConsoleHost_history.txt）= 人手工敲过的命令。
+  ③ **已接入脚本的运行**（日志.py 的 run.* 记录）本来就在同一本账里。
+  ④ 兜底：命令「回看.py run -- <任意命令>」包装（rc/耗时/输出尾/产物变更全记）。
+
+**落盘**：与统一日志同一本账（logs\<日期>\<run_id>.jsonl，一次 ingest = 一个 run 文件），
+事件名 op.*（op.call / op.human / op.run / op.ingest），字段契约见 .agents\docs\日志系统.md §9。
+"操作时刻"记在 data.op_ts（记录自身的 ts 是**写入时刻**，两回事）。
+
+用法：
+    回看.py ingest   [--source dsh|ps|all] [--since YYYY-MM-DD] [--full] [--max-ops N] [--json]
+                     # 采集：会话归档（对话/轨迹/状态）+ 操作台账 + PS 历史 + 重建索引
+    回看.py list     [--days N] [--source X] [--tool T] [--errors] [--limit N] [--json]   # 操作流水
+    回看.py stats    [--days N] [--json]                        # 操作汇总（按来源/工具/天）
+    回看.py sessions [--days N] [--limit N] [--json]            # 会话清单（归档资产）
+    回看.py show SID [--head N]                                 # 看某段会话：路径 + 首问 + 摘要
+    回看.py 分析     [--json]                                   # 四维度复盘（自动化/backlog/效率/洞察）
+    回看.py 索引     [--json]                                   # 只重建 索引.md / 索引.json
+    回看.py run -- <命令...>                                    # 兜底：包一层，rc/输出尾/产物全记
+    回看.py hook     install|status|uninstall [--every MIN=30] [--json]   # 被动触发（计划任务）
+    回看.py --self-test
+退出码：0 成功 / 1 业务失败（如隔离解释器缺失、schtasks 失败）/ 2 bad_args / 3 内部错误
+
+资产（落 <仓库根>\dsh_sessions\，入 G 盘快照、不入 git）：
+    对话\<sid>.md · 轨迹\<sid>.jsonl · 状态.json · 索引.md/.json · 分析报告\总览.md,<日期>.md
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+ROOT = Path(r"E:\A-data")
+V2 = ROOT / "scripts" / "v2"
+sys.path.insert(0, str(V2))
+import 日志 as LOG                                                    # noqa: E402
+
+DECODER = V2 / "_dsh解码.py"
+CST = LOG.CST                                                                   # 时区（内核正本）
+ARCHIVE = Path(os.environ.get("ADATA_DSH_ARCHIVE") or (ROOT / "dsh_sessions"))   # 会话归档（资产）
+WORKSPACE = os.environ.get("ADATA_WS") or r"E:\A-data"                          # 只收这一个工作区
+ISO_PY_DEFAULT = Path(r"C:\Users/<user>\.workbuddy\binaries\python\envs\default\Scripts\python.exe")
+PS_HISTORY = Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "PowerShell" / "PSReadLine" / "ConsoleHost_history.txt"
+TASK = "A-data review ingest"          # 计划任务名（2026-10-12 由 A-data ops ingest 更名）
+OPS_PREFIX = "op."
+_DRY_RUN = False                      # 由 main() 设置：干跑时不许写归档/索引/报告
+STATE_DSH = LOG.DEFAULT_DIR / ".ops_state.json"
+STATE_PS = LOG.DEFAULT_DIR / ".ops_ps_state.json"
+SEEN = LOG.DEFAULT_DIR / ".ops_seen.json"        # 已入账操作的 subCallId 指纹（防 --full/重叠窗口重复入账）
+
+
+def _iso_py() -> Path:
+    return Path(os.environ.get("ADATA_ISO_PY") or ISO_PY_DEFAULT)
+
+
+def _now_iso() -> str:
+    return datetime.now(LOG.CST).isoformat(timespec="milliseconds")
+
+
+def _env(command: str, ok: bool, data: dict, code: str = "", msg: str = "") -> None:
+    env = {"schema": 1, "ok": bool(ok), "command": command}
+    if ok:
+        env["data"] = data
+    else:
+        env["error"] = {"code": code or "error", "message": msg}
+    print(json.dumps(env))
+
+
+def _summary_of(tool: str, args) -> str:
+    """人读一行摘要：命令/路径/模式优先。"""
+    if not isinstance(args, dict):
+        return str(args)[:120]
+    for k in ("command", "file_path", "pattern", "path", "description", "name", "url"):
+        v = args.get(k)
+        if isinstance(v, str) and v:
+            if k == "path" and args.get("pattern"):
+                return str(args["pattern"])[:60] + "  in  " + v[:60]
+            return v.replace("\n", " ")[:140]
+    try:
+        return json.dumps(args, ensure_ascii=False)[:140]
+    except Exception:                                                 # noqa: BLE001
+        return str(args)[:140]
+
+
+# ---------------------------------------------------------------- ① DSH 轨迹
+def ingest_dsh(log, *, since: str = "", full: bool = False, max_ops: int = 20000,
+               dry_run: bool = False) -> dict:
+    iso = _iso_py()
+    if not DECODER.is_file():
+        return {"ok": False, "reason": "解码器不存在：%s" % DECODER}
+    if not iso.is_file():
+        return {"ok": False, "reason": "隔离解释器不存在：%s（装 zstandard 的那个；可用 ADATA_ISO_PY 覆盖）" % iso}
+    if not since and not full:
+        since = (date.today() - timedelta(days=7)).isoformat()        # 默认回看 7 天（有水位后自动增量）
+    cmd = [str(iso), str(DECODER), "--state", str(STATE_DSH), "--seen", str(SEEN),
+           "--archive", str(ARCHIVE), "--workspace", WORKSPACE]
+    if since:
+        cmd += ["--since", since]
+    if full:
+        cmd += ["--full"]
+    if dry_run:
+        cmd += ["--dry-run"]        # 干跑不许推进解码器水位（否则真跑时那批操作永远拿不回来）
+    t0 = time.time()
+    p = subprocess.run(cmd, capture_output=True)
+    out = p.stdout.decode("utf-8", "replace")
+    if p.returncode != 0:
+        return {"ok": False, "reason": "解码器 rc=%s: %s" % (p.returncode, p.stderr.decode("utf-8", "replace")[:300])}
+    n = bad = dup = 0
+    summary = {}
+    by_tool: dict = {}
+    sess_meta: list = []
+    seen: set = set()
+    if SEEN.is_file():
+        try:
+            seen = set(json.loads(SEEN.read_text(encoding="utf-8")).get("subs") or [])
+        except Exception:                                             # noqa: BLE001
+            seen = set()
+    seeded = False
+    if not seen and not dry_run:
+        seen = _seed_seen(7)                                          # 首次：从既有账本播种
+        seeded = bool(seen)
+    for line in out.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except Exception:                                             # noqa: BLE001
+            bad += 1
+            continue
+        if rec.get("_summary"):
+            summary = rec
+            continue
+        if rec.get("_session"):                                       # 会话元数据（归档产物）
+            sess_meta.append(rec.get("meta") or {})
+            continue
+        if rec.get("error"):
+            bad += 1
+            continue
+        fp = hashlib.sha1(("%s|%s" % (rec.get("sid"), rec.get("sub"))).encode("utf-8")).hexdigest()[:16]
+        if fp in seen:
+            dup += 1
+            continue
+        n += 1
+        seen.add(fp)
+        by_tool[rec.get("tool", "?")] = by_tool.get(rec.get("tool", "?"), 0) + 1
+        if n > max_ops or dry_run:
+            continue
+        log.event("op.call", "%s %s" % (rec.get("tool"), _summary_of(rec.get("tool"), rec.get("args"))),
+                  data={"source": "dsh", "session": rec.get("sid"), "tool": rec.get("tool"),
+                        "ok": rec.get("ok"), "dur_ms": rec.get("dur_ms"), "op_ts": rec.get("op_ts"),
+                        "turn": rec.get("turn"), "step": rec.get("step"), "top": rec.get("top"),
+                        "args": rec.get("args"), "result_len": rec.get("result_len"),
+                        "result": rec.get("result"), "sub": rec.get("sub")})
+    if not dry_run:
+        LOG.DEFAULT_DIR.mkdir(parents=True, exist_ok=True)
+        SEEN.write_text(json.dumps({"subs": sorted(seen)[-200000:], "updated": _now_iso()},
+                                   ensure_ascii=False), encoding="utf-8")
+    res = {"ok": True, "ops": n, "dup_skipped": dup, "seen_seeded": seeded, "bad_lines": bad, "by_tool": by_tool,
+           "sessions_total": summary.get("sessions_total"), "sessions_skipped": summary.get("sessions_skipped"),
+           "sessions_archived": summary.get("sessions_archived"),
+           "sessions_foreign": summary.get("sessions_foreign"),       # 🔴 非本工作区、被挡掉的段数
+           "foreign_cwd_sample": summary.get("foreign_cwd_sample"),
+           "sessions_new": len(sess_meta), "archive": None if dry_run else str(ARCHIVE),
+           "since": since or "(水位增量)", "dry_run": dry_run, "elapsed_s": round(time.time() - t0, 1),
+           "capped": max(0, n - max_ops)}
+    if not dry_run and sess_meta:
+        res["index"] = build_index()                                  # 归档有新增 ⇒ 重建索引
+    if not dry_run:
+        log.event("op.ingest", "DSH 会话归档 %d 段 / 操作入账 %d 条" % (res.get("sessions_new") or 0, n),
+                  data=dict(res, source="dsh"))
+    return res
+
+
+# ---------------------------------------------------------------- ② PSReadLine 历史
+def ingest_ps(log, *, dry_run: bool = False, max_ops: int = 5000) -> dict:
+    if not PS_HISTORY.is_file():
+        return {"ok": True, "ops": 0, "reason": "无 PSReadLine 历史：%s" % PS_HISTORY}
+    st = {"done": []}
+    if STATE_PS.is_file():
+        try:
+            st = json.loads(STATE_PS.read_text(encoding="utf-8"))
+        except Exception:                                             # noqa: BLE001
+            pass
+    done = set(st.get("done") or [])
+    lines = PS_HISTORY.read_text(encoding="utf-8", errors="replace").splitlines()
+    mt = datetime.fromtimestamp(PS_HISTORY.stat().st_mtime, LOG.CST).isoformat(timespec="milliseconds")
+    n = 0
+    for i, ln in enumerate(lines):
+        s = ln.strip()
+        if not s or s.startswith("#"):
+            continue
+        h = hashlib.sha1(s.encode("utf-8")).hexdigest()
+        if h in done:
+            continue
+        done.add(h)
+        n += 1
+        if dry_run or n > max_ops or log is None:
+            continue
+        log.event("op.human", s[:200],
+                  data={"source": "human", "tool": "console", "ok": None, "line": i + 1,
+                        "sha1": h[:12], "op_ts": mt, "note": "PSReadLine 历史（时刻取历史文件 mtime，近似）"})
+    if not dry_run:
+        LOG.DEFAULT_DIR.mkdir(parents=True, exist_ok=True)
+        keep = sorted(done)[-20000:]
+        STATE_PS.write_text(json.dumps({"done": keep, "updated": _now_iso()}, ensure_ascii=False, indent=1),
+                            encoding="utf-8")
+    return {"ok": True, "ops": n, "path": str(PS_HISTORY), "total_lines": len(lines)}
+
+
+# ---------------------------------------------------------------- ② 会话归档：索引 / 查询 / 分析
+def _load_archive() -> dict:
+    p = ARCHIVE / "状态.json"
+    if not p.is_file():
+        return {"sessions": {}, "last_run": None}
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+        d.setdefault("sessions", {})
+        return d
+    except Exception:                                                 # noqa: BLE001
+        return {"sessions": {}, "last_run": None}
+
+
+def _sessions_sorted(arc: dict) -> list:
+    ss = list((arc.get("sessions") or {}).values())
+    ss.sort(key=lambda m: (m.get("createdAt") or m.get("tmin") or 0), reverse=True)
+    return ss
+
+
+def build_index(arc: dict | None = None) -> dict:
+    """从 状态.json 重建 索引.md / 索引.json（人读 + 机器接口）。
+
+    口径与合并前的 dsh-session-miner 提取.py 保持一致（字段名不变），只是搬到了这里。
+    """
+    arc = arc or _load_archive()
+    ss = _sessions_sorted(arc)
+    g_ptc, g_top = {}, {}
+    for m in ss:
+        for k, v in (m.get("ptc_tools") or {}).items():
+            g_ptc[k] = g_ptc.get(k, 0) + v
+        for k, v in (m.get("topcall_tools") or {}).items():
+            g_top[k] = g_top.get(k, 0) + v
+    md = ["# DSH 在 E:\\A-data 的会话归档（增量）",
+          "",
+          "生成：%s ｜ 工作区：%s ｜ 会话总数：**%d**" % (datetime.now(CST).strftime("%Y-%m-%d %H:%M"), WORKSPACE, len(ss)),
+          "",
+          "> 只收本工作区（非本工作区的会话在解码器里就被挡掉了，见 回看.py ingest 的 sessions_foreign）。",
+          "", "## 一、全局轨迹调用汇总（底层 tool/ptc-dispatch）", "", "| 工具 | 次数 |", "|:--|--:|"]
+    for nm, c in sorted(g_ptc.items(), key=lambda x: -x[1]):
+        md.append("| %s | %d |" % (nm, c))
+    md += ["", "## 二、全局顶层调用（tool/call）", "", "| 工具 | 次数 |", "|:--|--:|"]
+    for nm, c in sorted(g_top.items(), key=lambda x: -x[1]):
+        md.append("| %s | %d |" % (nm, c))
+    md += ["", "## 三、会话清单（倒序）", "",
+           "| # | 时间 | 标题 | 用户 | 助手 | 顶层 | 底层 | 主要底层 |", "|:--:|:--|:--|--:|--:|--:|--:|:--|"]
+    for i, m in enumerate(ss, 1):
+        top = ", ".join("%s×%d" % (k, v) for k, v in
+                        sorted((m.get("ptc_tools") or {}).items(), key=lambda x: -x[1])[:6])
+        md.append("| %d | %s | %s | %s | %s | %s | %s | %s |"
+                  % (i, _ms2txt(m.get("createdAt") or m.get("tmin")), m.get("title") or "(无标题)",
+                     m.get("n_user"), m.get("n_asst"), m.get("n_call"), m.get("n_ptc"), top))
+    md += ["", "## 四、首问预览"]
+    for i, m in enumerate(ss, 1):
+        if m.get("first_user"):
+            md.append("")
+            md.append("**%d. %s · %s**" % (i, _ms2txt(m.get("createdAt") or m.get("tmin")),
+                                           m.get("title") or "(无标题)"))
+            md.append("> " + str(m["first_user"]))
+    if not _DRY_RUN:
+        ARCHIVE.mkdir(parents=True, exist_ok=True)
+        (ARCHIVE / "索引.md").write_text("\n".join(md), encoding="utf-8")
+        (ARCHIVE / "索引.json").write_text(json.dumps(
+            {"count": len(ss), "workspace": WORKSPACE, "generated": _now_iso(),
+             "global_ptc": g_ptc, "global_topcall": g_top, "sessions": ss},
+            ensure_ascii=False, indent=1), encoding="utf-8")
+    return {"count": len(ss), "global_ptc": g_ptc, "global_topcall": g_top,
+            "total_ptc": sum(g_ptc.values()), "total_topcall": sum(g_top.values())}
+
+
+def _short_sid(sid) -> str:
+    s = str(sid or "")
+    return (s[8:] if s.startswith("session-") else s)[:8]
+
+
+def _ms2txt(ms) -> str:
+    try:
+        return datetime.fromtimestamp(int(ms) / 1000, CST).strftime("%Y-%m-%d %H:%M")
+    except Exception:                                                 # noqa: BLE001
+        return "-"
+
+
+def cmd_sessions(a) -> int:
+    arc = _load_archive()
+    ss = _sessions_sorted(arc)
+    if getattr(a, "days", 0):
+        cutoff = (datetime.now(CST) - timedelta(days=a.days)).timestamp() * 1000
+        ss = [m for m in ss if (m.get("createdAt") or m.get("tmin") or 0) >= cutoff]
+    total = len(ss)
+    if getattr(a, "limit", 0):
+        ss = ss[: a.limit]
+    if not a.json:
+        print("会话归档：%s    命中 %d 段（显示 %d）" % (ARCHIVE, total, len(ss)))
+        rows = [[str(i), _ms2txt(m.get("createdAt") or m.get("tmin")), _short_sid(m.get("id")),
+                 str(m.get("title") or "")[:30], m.get("n_user"), m.get("n_ptc")]
+                for i, m in enumerate(ss, 1)]
+        print(LOG._table([("#", True), ("时间", False), ("会话", False), ("标题", False),
+                          ("用户轮", True), ("底层调用", True)], rows))
+    if a.json:
+        _env("sessions", True, {"n": total, "shown": len(ss), "archive": str(ARCHIVE), "sessions": ss})
+    return 0
+
+
+def cmd_show(a) -> int:
+    sid = a.sid
+    arc = _load_archive()
+    meta = None
+    for m in arc.get("sessions", {}).values():
+        if m.get("id") == sid or str(m.get("id", "")).startswith(sid):
+            meta = m
+            break
+    if meta is None:
+        print("rejected: 归档里没有这段会话（%s）；用 回看.py sessions 看清单" % sid, file=sys.stderr)
+        _env("show", False, {}, code="rejected", msg="no such session: %s" % sid)
+        return 1
+    md_path = ARCHIVE / "对话" / (meta["id"] + ".md")
+    tr_path = ARCHIVE / "轨迹" / (meta["id"] + ".jsonl")
+    head = []
+    if md_path.is_file():
+        head = md_path.read_text(encoding="utf-8", errors="replace").splitlines()[: a.head]
+    if not a.json:
+        print("会话 %s" % meta["id"])
+        print("  标题：%s ｜ 时间：%s" % (meta.get("title") or "(无标题)", _ms2txt(meta.get("createdAt") or meta.get("tmin"))))
+        print("  轮次：用户 %s / 助手 %s ｜ 顶层调用 %s ｜ 底层调用 %s"
+              % (meta.get("n_user"), meta.get("n_asst"), meta.get("n_call"), meta.get("n_ptc")))
+        print("  对话：%s（%s）" % (md_path, _fmt_size(md_path)))
+        print("  轨迹：%s（%s）" % (tr_path, _fmt_size(tr_path)))
+        print("  ---- 开头 %d 行 ----" % a.head)
+        for ln in head:
+            print("  " + ln)
+    if a.json:
+        _env("show", True, {"session": meta, "对话": str(md_path), "轨迹": str(tr_path), "head": head})
+    return 0
+
+
+def _fmt_size(p: Path) -> str:
+    try:
+        return LOG._fmt_bytes(p.stat().st_size)
+    except Exception:                                                 # noqa: BLE001
+        return "-"
+
+
+def cmd_分析(a) -> int:
+    """四维度复盘（合并自 dsh-session-miner 的 分析.py）：自动化机会 / backlog / 效率 / 洞察。"""
+    import collections
+    import re
+    arc = _load_archive()
+    ss = _sessions_sorted(arc)
+    if not ss:
+        print("没有归档会话：先跑 回看.py ingest", file=sys.stderr)
+        _env("分析", False, {}, code="rejected", msg="archive empty")
+        return 1
+    pair = collections.Counter()
+    re_read = collections.Counter()
+    for fp in (ARCHIVE / "轨迹").glob("*.jsonl"):
+        names = []
+        seen_read = collections.Counter()
+        for line in fp.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                t = json.loads(line)
+            except Exception:                                         # noqa: BLE001
+                continue
+            nm = t.get("name")
+            # ⚠️ 只统计**底层操作**序列（kind=ptc）：混进顶层 tool/call 会让
+            # "pwsh → run_code" 这类无意义组合霸榜（2026-10-12 实测），失去"可脚本化环节"的意义。
+            if nm and t.get("kind") == "ptc":
+                names.append(nm)
+            if nm == "read":
+                mm = re.search(r'file_path["\s:]+([^"\}\s,]+)', t.get("args") or "")
+                if mm:
+                    seen_read[mm.group(1).strip()] += 1
+        for x, y in zip(names, names[1:]):
+            pair[(x, y)] += 1
+        for f, c in seen_read.items():
+            if c >= 3:
+                re_read[f] += 1
+    backlog_pat = re.compile(r"(待办|待完成|未完成|技术债|待决策|待定|遗留|未决|下一步|TODO|待跟进|待修复|待验证|待补|待升级|待签字|待处理)", re.I)
+    pit_pat = re.compile(r"(踩坑|报错|失败|异常|修复|bug|Error|fix)", re.I)
+    backlog, pits = [], []
+    for fp in (ARCHIVE / "对话").glob("*.md"):
+        for line in fp.read_text(encoding="utf-8", errors="replace").splitlines():
+            if 4 < len(line) < 200 and backlog_pat.search(line):
+                backlog.append((fp.stem[:8], line.strip()[:160]))
+            if 4 < len(line) < 200 and pit_pat.search(line) and len(pits) <= 240:
+                pits.append(line.strip()[:160])
+    eff = sorted(((m.get("id", ""), m.get("title"), m.get("n_ptc", 0), m.get("n_user", 0),
+                   (m.get("ptc_tools") or {}).get("read", 0), (m.get("ptc_tools") or {}).get("write", 0))
+                  for m in ss), key=lambda x: -x[2])[:15]
+    today = datetime.now(CST).strftime("%Y-%m-%d")
+    md = ["# DSH 会话四维度复盘（总览）", "",
+          "生成：%s ｜ 工作区：%s ｜ 会话 **%d** 段 ｜ 底层调用累计 **%d** 次"
+          % (datetime.now(CST).strftime("%Y-%m-%d %H:%M"), WORKSPACE, len(ss),
+             sum(m.get("n_ptc", 0) for m in ss)),
+          "", "> 用途：回看操作 -> 找缺陷 -> 找优化方向（自我优化）。操作流水用 回看.py list/stats。",
+          "", "## 一、工作流自动化机会（可脚本化/技能化的环节）",
+          "", "### 高频相邻工具对（常连续出现 ⇒ 可合并成一步或固化成技能）", "",
+          "| 工具对 | 次数 |", "|:--|--:|"]
+    for (x, y), c in pair.most_common(20):
+        md.append("| %s → %s | %d |" % (x, y, c))
+    md += ["", "### 同一会话内被反复读取的同一文件（≥3 次 ⇒ 提示可缓存/批量/常驻上下文）", "",
+           "| 文件 | 被反复读取的会话数 |", "|:--|--:|"]
+    for f, c in re_read.most_common(15):
+        md.append("| %s | %d |" % (f, c))
+    md += ["", "## 二、项目 backlog 与待决策（对话里命中的待办信号）",
+           "", "命中线数：**%d**" % len(backlog), "", "### 抽样（≤30 条）"]
+    for sid, line in backlog[:30]:
+        md.append("- %s %s" % (sid, line))
+    md += ["", "## 三、调用效率（按底层调用数 Top 会话）", "",
+           "| 会话 | 标题 | 底层调用 | 用户轮 | read | write |", "|:--|:--|--:|--:|--:|--:|"]
+    for sid, title, n_ptc, n_user, r, w in eff:
+        md.append("| %s | %s | %d | %d | %d | %d |" % (sid[:8], str(title or "")[:24], n_ptc, n_user, r, w))
+    md += ["", "## 四、内容洞察（踩坑/报错信号抽样 ≤30 条）"]
+    for p in pits[:30]:
+        md.append("- " + p)
+    rep = ARCHIVE / "分析报告"
+    if not _DRY_RUN:
+        rep.mkdir(parents=True, exist_ok=True)
+        (rep / "总览.md").write_text("\n".join(md), encoding="utf-8")
+        last = (arc.get("last_run") or "")[:10]
+        new = [m for m in ss if str(m.get("processed_at") or "") >= (arc.get("last_run") or "")]
+        day = ["# DSH 会话复盘 · %s 快照" % today, "",
+               "会话总数 %d ｜ 本次新增 **%d** 段（上次采集 %s）" % (len(ss), len(new), last or "-"),
+               "", "## 本次新增会话", "", "| 会话 | 标题 | 底层调用 | 用户轮 |", "|:--|:--|--:|--:|"]
+        for m in new:
+            day.append("| %s | %s | %s | %s |" % (m.get("id", "")[:8], str(m.get("title") or "")[:30],
+                                                  m.get("n_ptc", 0), m.get("n_user", 0)))
+        start = next((i for i, t in enumerate(md) if t.startswith("## 一、")), 0)
+        day += ["", "## 四维度要点（同总览）", ""] + md[start:]
+        (rep / ("%s.md" % today)).write_text("\n".join(day), encoding="utf-8")
+    if not a.json:
+        print("四维度复盘已生成：%s" % (rep / "总览.md"))
+        print("  会话 %d 段 ｜ 高频工具对 %d 组 ｜ 反复读同一文件 %d 个 ｜ 待办信号 %d 条 ｜ 踩坑信号 %d 条"
+              % (len(ss), len(pair), len(re_read), len(backlog), len(pits)))
+        print("  当日快照：%s" % (rep / ("%s.md" % today)))
+    if a.json:
+        _env("分析", True, {"report": str(rep / "总览.md"), "day": str(rep / ("%s.md" % today)),
+                            "sessions": len(ss), "tool_pairs": [["%s→%s" % k, v] for k, v in pair.most_common(20)],
+                            "repeat_reads": re_read.most_common(15), "backlog_n": len(backlog),
+                            "pit_n": len(pits)})
+    return 0
+
+
+# ---------------------------------------------------------------- 查询
+def _collect_ops(days: int):
+    ops = []
+    for r in LOG.iter_runs(days=days):
+        for e in LOG.read_events(r):
+            if str(e.get("event", "")).startswith(OPS_PREFIX):
+                e["_run_id"] = r.run_id
+                ops.append(e)
+    return ops
+
+
+def _seed_seen(days: int = 7) -> set:
+    """从既有账本回填"已入账操作"指纹 —— 首次引入去重时用，防 --full 把历史又写一遍。
+
+    2026-10-12 实测踩过：seen 是空集时 --full 回补会把同一批操作再写一次（查询侧去重只救了人读视图，
+    文件体积照样翻倍）。故 SEEN 缺失/为空时先播种。
+    """
+    seen = set()
+    for r in LOG.iter_runs(days=days):
+        for e in LOG.read_events(r):
+            if e.get("event") != "op.call":
+                continue
+            d = e.get("data") or {}
+            if d.get("session") and d.get("sub"):
+                seen.add(hashlib.sha1(("%s|%s" % (d["session"], d["sub"])).encode("utf-8")).hexdigest()[:16])
+    return seen
+
+
+def _dedup(ops: list) -> list:
+    """同一操作只留最早那条（防 --full 回补与增量窗口重叠造成重复行）。"""
+    best = {}
+    for e in ops:
+        d = e.get("data") or {}
+        k = (d.get("session"), d.get("sub"))
+        if k == (None, None):
+            best[id(e)] = e
+            continue
+        cur = best.get(k)
+        if cur is None or _op_time(e) < _op_time(cur):
+            best[k] = e
+    return list(best.values())
+
+
+def _op_time(e) -> str:
+    d = e.get("data") or {}
+    return str(d.get("op_ts") or e.get("ts") or "")
+
+
+def cmd_list(a) -> int:
+    ops = _dedup([e for e in _collect_ops(a.days)
+                  if e.get("event") in ("op.call", "op.human", "op.run")])
+    cutoff = (datetime.now(LOG.CST) - timedelta(days=a.days)).isoformat()
+    ops = [e for e in ops if _op_time(e) >= cutoff]
+    if a.source:
+        ops = [e for e in ops if (e.get("data") or {}).get("source") == a.source]
+    if a.tool:
+        ops = [e for e in ops if (e.get("data") or {}).get("tool") == a.tool]
+    if a.errors:
+        ops = [e for e in ops if (e.get("data") or {}).get("ok") is False]
+    ops.sort(key=_op_time, reverse=True)
+    total = len(ops)
+    ops = ops[: a.limit]
+    if not a.json:
+        print("操作台账：窗口 %d 天    命中 %d 条（显示前 %d）" % (a.days, total, len(ops)))
+        rows = []
+        for e in ops:
+            d = e.get("data") or {}
+            ok = {True: "✓", False: "✗", None: "-"}.get(d.get("ok"), "-")
+            rows.append([_op_time(e)[11:19], d.get("source") or "", d.get("tool") or "",
+                         ok, d.get("dur_ms") if d.get("dur_ms") is not None else "-",
+                         str(e.get("msg", ""))[:88]])
+        print(LOG._table([("时刻", False), ("来源", False), ("工具", False), ("结果", False),
+                          ("耗时ms", True), ("操作/摘要", False)], rows))
+    if a.json:
+        _env("ops list", True, {"days": a.days, "n": total, "shown": len(ops),
+                                "ops": [{k: v for k, v in e.items() if k != "_run_id"} for e in ops]})
+    return 0
+
+
+def cmd_stats(a) -> int:
+    ops = _collect_ops(a.days)
+    calls = _dedup([e for e in ops if e.get("event") in ("op.call", "op.human", "op.run")])
+    cutoff = (datetime.now(LOG.CST) - timedelta(days=a.days)).isoformat()
+    calls = [e for e in calls if _op_time(e) >= cutoff]
+    by_src, by_tool, by_day, fails = {}, {}, {}, []
+    for e in calls:
+        d = e.get("data") or {}
+        src = d.get("source") or "?"
+        by_src[src] = by_src.get(src, 0) + 1
+        tool = d.get("tool") or "?"
+        t = by_tool.setdefault(tool, {"tool": tool, "n": 0, "ok": 0, "err": 0, "ms": 0})
+        t["n"] += 1
+        t["ms"] += int(d.get("dur_ms") or 0)
+        if d.get("ok") is False:
+            t["err"] += 1
+            fails.append({"op_ts": _op_time(e), "tool": tool, "msg": str(e.get("msg"))[:120],
+                          "result": str(d.get("result"))[:160]})
+        elif d.get("ok") is True:
+            t["ok"] += 1
+        day = _op_time(e)[:10]
+        by_day[day] = by_day.get(day, 0) + 1
+    ingests = [e for e in ops if e.get("event") == "op.ingest"]
+    newest = max([_op_time(e) for e in calls], default="")
+    lag_h = None
+    if newest:
+        try:
+            lag_h = round((datetime.now(LOG.CST) - datetime.fromisoformat(newest)).total_seconds() / 3600, 1)
+        except Exception:                                             # noqa: BLE001
+            pass
+    if not a.json:
+        print("操作台账：窗口 %d 天    操作 %d 条    最新一条 %s（%s 小时前）"
+              % (a.days, len(calls), newest or "-", lag_h if lag_h is not None else "-"))
+        if by_src:
+            print("  来源：" + "  ".join("%s=%d" % kv for kv in sorted(by_src.items(), key=lambda x: -x[1])))
+        if by_day:
+            print(LOG._table([("日期", False), ("操作", True)],
+                             [[k, v] for k, v in sorted(by_day.items(), reverse=True)]))
+        if by_tool:
+            print(LOG._table([("工具", False), ("次数", True), ("成功", True), ("失败", True), ("总耗时ms", True)],
+                             [[t["tool"], t["n"], t["ok"], t["err"], t["ms"]]
+                              for t in sorted(by_tool.values(), key=lambda x: -x["n"])]))
+        if fails:
+            print("最近失败操作（前 8）：")
+            for f in fails[:8]:
+                print("  %s  %-8s %s" % (f["op_ts"][11:19], f["tool"], f["msg"]))
+        if ingests:
+            last = ingests[-1]
+            print("最近入库：%s  %s" % (_op_time(last), str(last.get("msg"))[:80]))
+    if a.json:
+        _env("ops stats", True, {"days": a.days, "n_ops": len(calls), "by_source": by_src,
+                                 "by_day": by_day, "by_tool": sorted(by_tool.values(), key=lambda x: -x["n"]),
+                                 "fails": fails[:50], "newest_op": newest, "lag_hours": lag_h,
+                                 "last_ingest": (str(ingests[-1].get("msg")) if ingests else None)})
+    return 0
+
+
+# ---------------------------------------------------------------- ④ run 包装
+def _git_changed() -> set:
+    try:
+        p = subprocess.run(["git", "-C", str(ROOT), "status", "--porcelain"],
+                           capture_output=True, timeout=30)
+        return set(p.stdout.decode("utf-8", "replace").splitlines())
+    except Exception:                                                 # noqa: BLE001
+        return set()
+
+
+def cmd_run(a) -> int:
+    if not a.cmd:
+        print("bad_args: run 需要命令（用法：回看.py run -- <cmd...>）", file=sys.stderr)
+        return 2
+    log = LOG.setup("回看", console=False)
+    before = _git_changed()
+    t0 = time.time()
+    p = subprocess.run(a.cmd, capture_output=True, cwd=str(ROOT))
+    dur = int((time.time() - t0) * 1000)
+    out = p.stdout.decode("utf-8", "replace")
+    err = p.stderr.decode("utf-8", "replace")
+    changed = sorted(_git_changed() - before)[:50]
+    log.event("op.run", " ".join(a.cmd)[:200],
+              data={"source": "wrapped", "tool": "run", "ok": p.returncode == 0, "dur_ms": dur,
+                    "op_ts": _now_iso(), "rc": p.returncode, "args": {"command": " ".join(a.cmd)[:400]},
+                    "result_len": len(out) + len(err),
+                    "result": (out[-300:] + ("\n[stderr]\n" + err[-300:] if err else "")).strip(),
+                    "artifacts": changed})
+    log.done(p.returncode)
+    if out:
+        print(out, end="" if out.endswith("\n") else "\n")
+    if err:
+        print(err, end="" if err.endswith("\n") else "\n", file=sys.stderr)
+    if a.json:
+        _env("ops run", p.returncode == 0, {"rc": p.returncode, "dur_ms": dur, "artifacts": changed,
+                                            "stdout_tail": out[-500:], "stderr_tail": err[-500:]},
+             code="rejected", msg="rc=%d" % p.returncode)
+    return p.returncode
+
+
+# ---------------------------------------------------------------- ③ 被动触发（计划任务）
+def cmd_hook(a) -> int:
+    action = a.action
+    every = a.every
+    py = str(ROOT / ".venv" / "Scripts" / "python.exe")
+    script = str(Path(__file__).resolve())
+    tr = '"%s" "%s" ingest --source all' % (py, script)
+    if action == "install":
+        p = subprocess.run(["schtasks", "/Create", "/TN", TASK, "/TR", tr,
+                            "/SC", "MINUTE", "/MO", str(every), "/F"], capture_output=True)
+        ok = p.returncode == 0
+        sout = p.stdout.decode("utf-8", "replace").strip()
+        serr = p.stderr.decode("utf-8", "replace").strip()
+        if not a.json:
+            if ok:
+                print("[hook] 已注册计划任务「%s」：每 %d 分钟 ingest 一次（被动采集，无需人管）" % (TASK, every))
+                print("[hook] 命令: %s" % tr)
+            else:
+                print("[hook] 注册失败：%s%s" % (sout, serr), file=sys.stderr)
+        if a.json:
+            _env("ops hook install", ok, {"action": "install", "task": TASK, "every_min": every,
+                                          "cmd": tr, "stdout": sout, "stderr": serr},
+                 code="rejected", msg=serr or sout)
+        return 0 if ok else 1
+    if action in ("uninstall", "remove"):
+        p = subprocess.run(["schtasks", "/Delete", "/TN", TASK, "/F"], capture_output=True)
+        ok = p.returncode == 0
+        if not a.json:
+            print("[hook] %s「%s」" % ("已注销" if ok else "注销失败", TASK))
+        if a.json:
+            _env("ops hook uninstall", ok, {"action": "uninstall", "task": TASK,
+                                            "stdout": p.stdout.decode("utf-8", "replace").strip()},
+                 code="rejected", msg=p.stderr.decode("utf-8", "replace").strip())
+        return 0 if ok else 1
+    p = subprocess.run(["schtasks", "/Query", "/TN", TASK, "/FO", "LIST", "/V"], capture_output=True)
+    registered = p.returncode == 0
+    text = p.stdout.decode("utf-8", "replace") if registered else ""
+    next_run = last_run = last_result = ""
+    for ln in text.splitlines():
+        if ":" not in ln:
+            continue
+        k, _, v = ln.partition(":")
+        k, v = k.strip().lower(), v.strip()
+        if k in ("next run time", "下次运行时间"):
+            next_run = v
+        elif k in ("last run time", "上次运行时间"):
+            last_run = v
+        elif k in ("last result", "上次结果"):
+            last_result = v
+    if not a.json:
+        if registered:
+            print("[hook] 「%s」已注册：下次 %s ｜ 上次 %s（结果 %s）" % (TASK, next_run or "-", last_run or "-", last_result or "-"))
+        else:
+            print("[hook] 「%s」未注册 —— 用 回看.py hook install 注册（否则只能手动 ingest）" % TASK)
+    if a.json:
+        _env("ops hook status", True, {"action": "status", "task": TASK, "registered": registered,
+                                       "next_run": next_run, "last_run": last_run, "last_result": last_result})
+    return 0 if registered else 1
+
+
+# ---------------------------------------------------------------- 自检
+def self_test() -> int:
+    n_pass = n_fail = 0
+    results = []
+
+    def check(name: str, cond: bool, note: str = "") -> None:
+        nonlocal n_pass, n_fail
+        if cond:
+            n_pass += 1
+        else:
+            n_fail += 1
+        results.append((name, bool(cond), note))
+        print(("PASS  " if cond else "FAIL  ") + name + (("    " + note) if note and not cond else ""))
+
+    env_back = {k: os.environ.get(k) for k in ("ADATA_LOG_DIR", "ADATA_LOG_CONSOLE", "ADATA_LOG")}
+    tmp = Path(tempfile.mkdtemp(prefix="adata_ops_st_"))
+    global PS_HISTORY, STATE_PS, STATE_DSH
+    keep_ps = (PS_HISTORY, STATE_PS)
+    keep_dsh = STATE_DSH
+    try:
+        os.environ["ADATA_LOG_DIR"] = str(tmp)
+        os.environ["ADATA_LOG_CONSOLE"] = "0"
+        LOG._reset_for_test()
+        lg = LOG.setup("回看自检", console=False)
+        lg.event("op.call", "edit x.py",
+                 data={"source": "dsh", "session": "s1", "tool": "edit", "ok": True, "dur_ms": 12,
+                       "op_ts": "2026-10-12T16:36:37.459+08:00",
+                       "args": {"file_path": r"E:\A-data\x.py", "new_string_chars": 999},
+                       "result_len": 5, "result": "Done"})
+        lg.event("op.call", "grep bad", data={"source": "dsh", "tool": "grep", "ok": False,
+                                              "op_ts": "2026-10-12T16:40:00.000+08:00"})
+        lg.event("op.call", "pwsh token", data={"source": "dsh", "tool": "pwsh", "ok": True,
+                                                "op_ts": "2026-10-12T16:41:00.000+08:00",
+                                                "args": {"command": "curl -H 'Authorization: Bearer abcdef123456' --token SUPERSECRET123456"}})
+        lg.done(0)
+        f = Path(lg.path)
+        recs = [json.loads(l) for l in f.read_text(encoding="utf-8").strip().splitlines()]
+        call = [r for r in recs if r.get("event") == "op.call"]
+        check("① 一条操作落一条 op.call（含结果与耗时）",
+              len(call) == 3 and call[0]["data"]["dur_ms"] == 12 and call[0]["data"]["result"] == "Done")
+        check("① 内容类参数不落正文（只记 *_chars）",
+              "new_string_chars" in call[0]["data"]["args"] and "new_string" not in call[0]["data"]["args"])
+        check("② 失败操作 ok=false 且级别不误报（INFO）",
+              any((r.get("data") or {}).get("ok") is False and r.get("level") == "INFO" for r in call))
+        txt = f.read_text(encoding="utf-8")
+        check("③ 负例：Bearer/令牌明文不得进盘", "abcdef123456" not in txt and "SUPERSECRET123456" not in txt)
+        check("④ 摘要优先取 command/file_path",
+              _summary_of("pwsh", {"command": "echo hi"}).startswith("echo hi")
+              and _summary_of("read", {"file_path": r"E:\A-data\a.py"}).endswith("a.py"))
+
+        hist = tmp / "ConsoleHost_history.txt"
+        hist.write_text("git status\npython 日志.py list\n", encoding="utf-8")
+        PS_HISTORY, STATE_PS = hist, tmp / ".ops_ps_state.json"
+        r1 = ingest_ps(None, dry_run=True)
+        check("⑤ PS 历史识别 2 条（dry-run）", r1["ops"] == 2, str(r1))
+        if _iso_py().is_file() and DECODER.is_file():
+            STATE_DSH = tmp / ".ops_state.json"
+            r1 = ingest_dsh(None, since=(date.today() - timedelta(days=1)).isoformat(),
+                            max_ops=50, dry_run=True)
+            r2 = ingest_dsh(None, since=(date.today() - timedelta(days=1)).isoformat(),
+                            max_ops=50, dry_run=True)
+            check("⑥ 解码器可用（首次入账计数 > 0 或 0 由窗口决定）", r1.get("ok") and r2.get("ok"), str(r1)[:200])
+        else:
+            check("⑥ 解码器（跳过：隔离解释器缺失）", True, "skip")
+
+        LOG._reset_for_test()
+        lg2 = LOG.setup("回看自检2", console=False)
+
+        class _R:
+            cmd = [sys.executable, "-c", "import sys;print('hello-ops');sys.exit(3)"]
+            json = False
+        rc = cmd_run(_R())
+        lg2._flush()
+        recs = [json.loads(l) for l in Path(lg2.path).read_text(encoding="utf-8").strip().splitlines()]
+        runs = [r for r in recs if r.get("event") == "op.run"]
+        check("⑦ run 包装：rc=3 且输出尾落账", rc == 3 and runs and runs[0]["data"]["rc"] == 3
+              and "hello-ops" in runs[0]["data"]["result"], str(runs[:1])[:200])
+
+        class _L:
+            days, source, tool, errors, limit, json = 3, "dsh", "", True, 50, False
+        buf = io.StringIO()
+        old = sys.stdout
+        sys.stdout = buf
+        try:
+            cmd_list(_L())
+        finally:
+            sys.stdout = old
+        check("⑧ list --errors 能跑出人读表", "命中" in buf.getvalue(), buf.getvalue()[:120])
+
+        class _H:
+            action, every, json = "status", 30, False
+        rc = cmd_hook(_H())
+        # ⚠️ 不许写成"未注册 ⇒ rc=1"这种**环境相关**断言（2026-10-12 踩过：装上计划任务后自检就红了）。
+        # 正确的不变量：rc 必须与 schtasks 的真实状态一致（在挂=0 / 没挂=1），且不许假报在挂。
+        reg = subprocess.run(["schtasks", "/Query", "/TN", TASK], capture_output=True).returncode == 0
+        check("⑨ hook status 的 rc 与计划任务真实状态一致", rc == (0 if reg else 1),
+              "schtasks registered=%s rc=%s" % (reg, rc))
+
+        # ⑩ 工作区过滤（负例 + 正例）：夹具会话 cwd 不在 E:\A-data 的**必须被挡掉**
+        if _iso_py().is_file() and DECODER.is_file():
+            fix = tmp / "sessions"
+            mk = ("import sys,zstandard;"
+                  "open(sys.argv[2],'wb').write(zstandard.ZstdCompressor().compress(open(sys.argv[1],'rb').read()))")
+            for name, cwd in (("ours", r"E:\A-data"), ("theirs", r"D:\other")):
+                d = fix / "--E-A-data--" / name
+                d.mkdir(parents=True, exist_ok=True)
+                payload = "\n".join([
+                    json.dumps({"type": "session", "cwd": cwd, "time": 1791800000000}),
+                    json.dumps({"type": "tool/ptc-dispatch-start", "time": 1791800000000,
+                                "data": {"name": "pwsh", "subCallId": "c:1", "arguments": {"command": "echo hi"}}}),
+                    json.dumps({"type": "tool/ptc-dispatch", "time": 1791800001000,
+                                "data": {"name": "pwsh", "subCallId": "c:1", "arguments": {"command": "echo hi"},
+                                         "isError": False, "content": [{"type": "text", "text": "hi"}]}}),
+                ])
+                src = tmp / ("payload_%s.jsonl" % name)
+                src.write_text(payload, encoding="utf-8")
+                subprocess.run([str(_iso_py()), "-c", mk, str(src), str(d / "session.v4.jsonl.zstd")],
+                               capture_output=True)
+            pp = subprocess.run([str(_iso_py()), str(DECODER), "--root", str(fix), "--workspace", r"E:\A-data",
+                                 "--state", str(tmp / "ops_ws.json"), "--dry-run"], capture_output=True)
+            ls = [json.loads(l) for l in pp.stdout.decode("utf-8", "replace").splitlines() if l.strip()]
+            summ = ([x for x in ls if x.get("_summary")] or [{}])[-1]
+            check(r"⑩ 负例：非本工作区会话被挡掉（cwd=D:\other）", summ.get("sessions_foreign") == 1, str(summ)[:220])
+            check(r"⑩ 正例：本工作区会话照收（cwd=E:\A-data）",
+                  summ.get("sessions_archived") == 1 and summ.get("ops") == 1, str(summ)[:220])
+        else:
+            check("⑩ 工作区过滤（跳过：隔离解释器缺失）", True, "skip")
+
+        # ⑪⑫⑬ 归档三件套（索引用**临时归档**，不动真资产）
+        global ARCHIVE
+        keep_arc, ARCHIVE = ARCHIVE, tmp / "arc"
+        (ARCHIVE / "对话").mkdir(parents=True, exist_ok=True)
+        (ARCHIVE / "轨迹").mkdir(parents=True, exist_ok=True)
+        (ARCHIVE / "状态.json").write_text(json.dumps(
+            {"last_run": "2026-10-12T00:00:00",
+             "sessions": {"s1": {"id": "s1", "title": "示例会话", "n_user": 2, "n_asst": 3, "n_call": 4, "n_ptc": 5,
+                                 "ptc_tools": {"read": 3, "write": 2}, "topcall_tools": {"run_code": 4},
+                                 "createdAt": 1791800000000, "first_user": "帮我看看日志",
+                                 "processed_at": "2026-10-12T01:00:00"}}}, ensure_ascii=False), encoding="utf-8")
+        (ARCHIVE / "对话" / "s1.md").write_text("### 用户\n帮我看看日志\n### 助手\n踩坑：这里失败过\n", encoding="utf-8")
+        (ARCHIVE / "轨迹" / "s1.jsonl").write_text("\n".join([
+            json.dumps({"session": "s1", "time": 1, "kind": "ptc", "name": "read",
+                        "args": json.dumps({"file_path": r"E:\A-data\a.py"})}),
+            json.dumps({"session": "s1", "time": 2, "kind": "ptc", "name": "read",
+                        "args": json.dumps({"file_path": r"E:\A-data\a.py"})}),
+            json.dumps({"session": "s1", "time": 3, "kind": "ptc", "name": "edit", "args": "{}"}),
+        ]) + "\n", encoding="utf-8")
+        info = build_index()
+        check("⑪ 索引重建：会话数 + 汇总 + 两个文件落盘",
+              info["count"] == 1 and (ARCHIVE / "索引.md").is_file() and (ARCHIVE / "索引.json").is_file()
+              and "示例会话" in (ARCHIVE / "索引.md").read_text(encoding="utf-8"), str(info)[:160])
+
+        class _A:
+            json = False
+        buf, old = io.StringIO(), sys.stdout
+        sys.stdout = buf
+        try:
+            rc_an = cmd_分析(_A())
+        finally:
+            sys.stdout = old
+        check("⑫ 四维度复盘：报告落盘且不炸", rc_an == 0 and (ARCHIVE / "分析报告" / "总览.md").is_file(),
+              buf.getvalue()[:160])
+
+        class _S:
+            days, limit, json = 0, 5, False
+        buf, old = io.StringIO(), sys.stdout
+        sys.stdout = buf
+        try:
+            rc_s = cmd_sessions(_S())
+        finally:
+            sys.stdout = old
+        check("⑬ 会话清单能出人读表", rc_s == 0 and "示例会话" in buf.getvalue(), buf.getvalue()[:140])
+        ARCHIVE = keep_arc
+
+        # ⑭ 增量：**同一会话继续产生新调用**时只入账新操作（按指纹判新，不看时间戳）
+        if _iso_py().is_file() and DECODER.is_file():
+            inc_root = tmp / "inc"
+            d = inc_root / "sessions" / "--E-A-data--" / "s"
+            d.mkdir(parents=True, exist_ok=True)
+            seen_f = tmp / "inc_seen.json"
+            seen_f.write_text(json.dumps({"subs": []}), encoding="utf-8")
+
+            def _zipev(events):
+                src = tmp / "inc_raw.jsonl"
+                src.write_text("\n".join(json.dumps(e, ensure_ascii=False) for e in events), encoding="utf-8")
+                subprocess.run([str(_iso_py()), "-c", mk, str(src), str(d / "session.v4.jsonl.zstd")],
+                               capture_output=True)
+
+            def _ev(t, sub):
+                return {"type": "tool/ptc-dispatch", "time": t,
+                        "data": {"name": "pwsh", "subCallId": sub, "arguments": {"command": "echo " + sub},
+                                 "content": [{"type": "text", "text": "ok"}]}}
+
+            sess_ev = {"type": "session", "cwd": r"E:\A-data", "time": 1791800000000}
+
+            def _run():
+                p = subprocess.run([str(_iso_py()), str(DECODER), "--root", str(inc_root / "sessions"),
+                                    "--workspace", r"E:\A-data", "--no-archive",
+                                    "--state", str(tmp / "inc_ops.json"), "--seen", str(seen_f)],
+                                   capture_output=True)
+                got = [json.loads(l) for l in p.stdout.decode("utf-8", "replace").splitlines() if l.strip()]
+                return [x for x in got if not x.get("_session") and not x.get("_summary")]
+
+            _zipev([sess_ev, _ev(1791800001000, "s:1")])
+            first = _run()
+            subs = set(json.loads(seen_f.read_text(encoding="utf-8"))["subs"])
+            for o in first:                       # 模拟台账"已入账"登记指纹
+                subs.add(hashlib.sha1(("%s|%s" % (o["sid"], o["sub"])).encode("utf-8")).hexdigest()[:16])
+            seen_f.write_text(json.dumps({"subs": sorted(subs)}), encoding="utf-8")
+            time.sleep(1.05)                      # 让 mtime 明确前进
+            _zipev([sess_ev, _ev(1791800001000, "s:1"), _ev(1791800002000, "s:2"),
+                    _ev(1791800000500, "s:9")])   # s:9 时间戳**早于** s:2（乱序）
+            second = _run()
+            check("⑭ 增量：续聊只入账新操作 + 乱序也抓到（不看时间戳）",
+                  len(first) == 1 and sorted(o["sub"] for o in second) == ["s:2", "s:9"],
+                  "first=%s second=%s" % ([o["sub"] for o in first], [o["sub"] for o in second]))
+        else:
+            check("⑭ 增量（跳过：隔离解释器缺失）", True, "skip")
+    finally:
+        LOG._reset_for_test()
+        PS_HISTORY, STATE_PS = keep_ps
+        STATE_DSH = keep_dsh
+        for k, v in env_back.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("")
+    print("自检：%d PASS / %d FAIL" % (n_pass, n_fail))
+    return 0 if n_fail == 0 else 1
+
+
+# ---------------------------------------------------------------- CLI
+def main() -> int:
+    for s in (sys.stdout, sys.stderr):
+        try:
+            s.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:                                             # noqa: BLE001
+            pass
+    ap = argparse.ArgumentParser(description="回看（DSH 会话归档 + 操作台账 + 四维度复盘）")
+    sub = ap.add_subparsers(dest="sub")
+
+    p = sub.add_parser("ingest", help="采集（DSH 轨迹 / PS 历史）")
+    p.add_argument("--source", default="all", choices=["dsh", "ps", "all"])
+    p.add_argument("--since", default="")
+    p.add_argument("--full", action="store_true")
+    p.add_argument("--max-ops", type=int, default=20000)
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("list", help="列出操作")
+    p.add_argument("--days", type=int, default=3)
+    p.add_argument("--source", default="")
+    p.add_argument("--tool", default="")
+    p.add_argument("--errors", action="store_true")
+    p.add_argument("--limit", type=int, default=40)
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("stats", help="汇总")
+    p.add_argument("--days", type=int, default=7)
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("run", help="包装任意命令并记账")
+    p.add_argument("cmd", nargs=argparse.REMAINDER)
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("sessions", help="会话清单（归档资产）")
+    p.add_argument("--days", type=int, default=0)
+    p.add_argument("--limit", type=int, default=40)
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("show", help="看某段会话（归档）")
+    p.add_argument("sid")
+    p.add_argument("--head", type=int, default=20)
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("分析", help="四维度复盘（自我优化）")
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("索引", help="只重建索引")
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("hook", help="计划任务（被动触发）")
+    p.add_argument("action", choices=["install", "status", "uninstall", "remove"])
+    p.add_argument("--every", type=int, default=30)
+    p.add_argument("--json", action="store_true")
+
+    ap.add_argument("--self-test", action="store_true")
+    a = ap.parse_args()
+    if a.self_test:
+        return self_test()
+    if not a.sub:
+        ap.print_help()
+        return 2
+    if a.sub == "run":
+        a.cmd = [c for c in a.cmd if c != "--"]
+        # REMAINDER 会把 run 之后的 --json 一并吞给被包装的命令 ⇒ 只认**紧跟 run 的那一个**
+        if a.cmd and a.cmd[0] == "--json":
+            a.cmd = a.cmd[1:]
+            a.json = True
+        return cmd_run(a)
+    global _DRY_RUN
+    _DRY_RUN = bool(getattr(a, "dry_run", False))
+    log = LOG.setup("回看", console=False)
+    if a.sub == "ingest":
+        out = {}
+        if a.source in ("dsh", "all"):
+            out["dsh"] = ingest_dsh(log, since=a.since, full=a.full, max_ops=a.max_ops, dry_run=a.dry_run)
+        if a.source in ("ps", "all"):
+            out["ps"] = ingest_ps(log, dry_run=a.dry_run)
+        ok = all(v.get("ok") for v in out.values())
+        for k, v in out.items():
+            if not v.get("ok"):                                       # 失败原因**必须进账本**
+                log.error("采集失败[%s]：%s" % (k, v.get("reason") or "未知"),
+                          data={kk: vv for kk, vv in v.items() if kk != "by_tool"})
+        if not a.json:
+            for k, v in out.items():
+                print("  %-4s %s" % (k, json.dumps(v, ensure_ascii=False)[:220]))
+            if not ok:
+                print("  提示：DSH 侧缺隔离解释器/解码器时，台账只收 PS 历史与已接入脚本的运行。", file=sys.stderr)
+        rc = 0 if ok else 1
+        if a.json:
+            _env("ops ingest", ok, out, code="rejected", msg="部分来源失败")
+    elif a.sub == "list":
+        rc = cmd_list(a)
+    elif a.sub == "stats":
+        rc = cmd_stats(a)
+    elif a.sub == "hook":
+        rc = cmd_hook(a)
+    elif a.sub == "sessions":
+        rc = cmd_sessions(a)
+    elif a.sub == "show":
+        rc = cmd_show(a)
+    elif a.sub == "分析":
+        rc = cmd_分析(a)
+    elif a.sub == "索引":
+        info = build_index()
+        if getattr(a, "json", False):
+            _env("索引", True, info)
+        else:
+            print("索引已重建：%s（会话 %d 段 ｜ 底层调用累计 %d）"
+                  % (ARCHIVE / "索引.md", info["count"], info["total_ptc"]))
+        rc = 0
+    else:
+        rc = 2
+    # ⚠️ 必须**显式**收尾：sys.exit(main()) 会在 main() 之前就解析好内建 sys.exit，
+    # 而 setup() 是在 main 内部才装"sys.exit 补丁"的 ⇒ 靠补丁的路径全部落 run.abort
+    # （2026-10-12 实测踩过：list/stats/hook 共 12 条全记"未收尾"，正是契约 §2.6 陷阱①）。
+    log.done(rc)
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

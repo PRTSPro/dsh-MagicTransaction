@@ -27,6 +27,9 @@ whenToUse: "当用户说「查日志/看日志/今天日更跑到哪一步/为�
 | `日志.py grep PATTERN --days N` | 正则检索消息/事件/结构化字段 | pattern, n, hits[] |
 | `日志.py prune --keep-days 30 [--yes]` | 保留剪枝（**默认 dry-run**） | deleted[], kept, bytes_before/after |
 | `日志.py path` | 打印落盘根/今日目录（脚本里取路径用） | dir, today, files, bytes |
+| `操作台账.py list|stats [--days N] [--errors] [--source dsh\|human\|wrapped]` | **操作台账**：人对本项目的操作 + 结果（脚本之外的也记） | n, ops[{op_ts,tool,ok,dur_ms,args,result}], by_tool |
+| `操作台账.py run -- <命令>` | 临时包一层：rc/耗时/输出尾/**产物变更**全记 | rc, dur_ms, artifacts |
+| `操作台账.py hook install\|status` | 被动采集的 Windows 计划任务（每 30 分钟 ingest） | registered, next_run |
 
 - 全部子命令 `--json` 走 envelope（追加在 stdout 末行）；退出码 0/1/2/3；
   `--keep-days 0` 显式 `bad_args`（防静默清空历史）；
@@ -94,7 +97,22 @@ raise SystemExit(_LOG.run(main))   # rc 落账（覆盖正常返回 / 内部 sys
 | `ADATA_LOG_SECRETS` | — | 逗号分隔字面量，出现即打码（≥8 字符才登记） |
 | `ADATA_RUN_ID` / `ADATA_CHAIN_ID` | — | 显式 run_id（复跑对拍）/ 跨进程链路号 |
 
-## 7. 关联技能
+## 7. 回看模块 `回看.py`（会话归档 + 操作台账 + 四维度复盘，2026-10-12）
 
+> 用户要求：① 日志系统要**被动运行**（"我调用本项目的操作应该被记录，结果也是"）；
+> ② 本仓日志系统与 **DSH 会话挖掘**（原技能 `dsh-session-miner`）**合并成一个模块**；
+> ③ **只收 E:\A-data 这一个工作区**的 DSH 记录；④ 会话数据是**资产** ⇒ 落**仓库根 `dsh_sessions\`**
+> （`工作区\` 只放临时/过程性文件）。
+
+| 子命令 | 用途 |
+|:--|:--|
+| `ingest` / `索引` | 采集（会话归档 + 操作台账 + PS 历史 + 重建索引） / 只重建 `索引.md/.json` |
+| `list\|stats` / `sessions\|show <sid>` | 操作流水（含失败+结果尾，`--errors` 只看失败） / 会话清单与单段会话 |
+| `分析` / `run -- <cmd>` / `hook install\|status` | 四维度复盘 / 兜底包装（rc+产物变更） / 被动触发（计划任务 30 分钟） |
+
+- **资产** = 仓库根 `dsh_sessions\`（对话/轨迹/状态/索引/分析报告）；**入 G 盘快照、不入 git**（除 README）；
+  🔴 **只收 E:\A-data 这一个工作区**（源目录按工作区编码 + 逐会话 `cwd` 纵深防御，非本工作区的段跳过并
+  计数 `sessions_foreign`）。台账来源：DSH 轨迹 `tool/ptc-dispatch`（自带结果文本+isError+耗时）·
+  PSReadLine 手工命令 · 已接入脚本的 `run.*`。**细节 → `references\回看模块.md`**。
 数据层日更与 status → `data-cli`；备份/快照/恢复 → `backup-cli`；
 改本技能后跑 `python scripts\v2\质检\技能体检.py` 再 `--sync`（frontmatter 一律单引号/无反斜杠）。

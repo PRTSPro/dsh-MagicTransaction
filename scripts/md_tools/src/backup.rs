@@ -298,6 +298,12 @@ fn always_copy(rel: &str, size: u64) -> bool {
     if rel.starts_with("logs/") {
         return true;
     }
+    // dsh_sessions/**（2026-10-12 回看模块的会话归档资产）：对话/轨迹是**就地重写**型
+    // （open(w) 截断重写同一 inode；索引/状态每次采集都重写）—— 硬链接会让旧快照跟着变，
+    // 故与 logs 同口径一律实拷。体量见 dsh_sessions/README.md（当前 ~60 MB）。
+    if rel.starts_with("dsh_sessions/") {
+        return true;
+    }
     if rel.starts_with(".git/") && size < 1024 * 1024 {
         return true;
     }
@@ -2564,6 +2570,13 @@ mod tests {
             "logs/2026-10-12/20261012-163615-1234-公告日更.jsonl",
             4096
         ));
+        // dsh_sessions/**（2026-10-12 回看模块）：就地重写型（对话/轨迹/索引/状态）→ 实拷
+        assert!(always_copy(
+            "dsh_sessions/对话/b3754252-e767-4338-90d7-a3ca40f0ee0b.md",
+            526_000
+        ));
+        assert!(always_copy("dsh_sessions/索引.json", 300_000));
+        assert!(always_copy("dsh_sessions/状态.json", 120_000));
         assert!(always_copy(".git/index", 500));
         // 不可变 → 可硬链接去重
         assert!(!always_copy(

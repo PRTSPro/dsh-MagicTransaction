@@ -74,6 +74,11 @@ apps/sim_train/
 apps/strategy/
 # ---- 实盘信号台（2026-10-09 立项）：台账含**个人交易记录**，独立本地仓、永不推送 ----
 apps/live/
+# ---- DSH 双模式预设 bundle（2026-10-12 立；2026-10-13 入库）：独立本地仓、永不推送
+#      （总纲 §6.3「apps 下独立本地仓」；同 sim_train/strategy/live 口径）。
+#      ⚠️ 不加这行，主仓 `git add -A` 会把它记成 **gitlink（假 submodule）** —— 它自带 .git。
+#      装配/自检/排障见 .agents\skills\mode-preset\SKILL.md。
+apps/dsh_modes_preset/
 
 # 2026-10-01 前：全测里 curve 的 next_seq 会推进 data/ 的 seq（当时的"只读"实为机器本地的
 # NTFS 属性，git 不记录，新克隆/快照恢复即失效）——零消费，untrack 止脏。
@@ -93,6 +98,13 @@ apps/sim_train_rs/tests/fixtures/data/journal.jsonl.seq
 #    （同下方"工作区"那条的 Git 语义）。契约见 .agents\docs\日志系统.md。
 logs/*
 !logs/README.md
+
+# ---- DSH 会话归档（资产层，2026-10-12 起）----
+# 会话与轨迹是**资产**（不是运行产物）：放仓库根专门目录、**入 G 盘快照**；但不入 git
+# （体量 + 对话正文噪音）。⚠️ 同 logs 的 Git 语义：用 `dsh_sessions/*` 而不是 `dsh_sessions/`。
+# 口径见 .agents\docs\日志系统.md §9 与 dsh_sessions/README.md。
+dsh_sessions/*
+!dsh_sessions/README.md
 
 # ---- 元数据/中证调样公告(2026-09-26 用户定:抓取数据产物 41MB 不入 git,留盘) ----
 元数据/中证调样公告/

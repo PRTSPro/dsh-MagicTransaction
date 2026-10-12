@@ -153,6 +153,9 @@ E:\A-data\scripts\md_tools\target\release\md_tools.exe lake-maintain      # ⑨b
 > 人读输出与旧实现**逐字节一致**（`[HH:MM:SS] msg`），落盘与 console 是两个独立 sink；
 > 日更十步写方 + 质检/门禁 + Rust 三个程序（md_tools/strategy/sim_train）**全部接入**。
 > 日志**进 G 盘快照**（`backup.rs::always_copy` 已钉成实拷：追加写文件与旧快照共享 inode 会污染快照）。
+> **回看模块**（2026-10-12 合并）：`scripts\v2\回看.py` = DSH **会话归档**（资产 `dsh_sessions\`）
+> + **操作台账**（脚本之外的操作用它兜）+ **四维度复盘**（自动化机会/backlog/效率/踩坑）—— 用于回看操作、找缺陷、自我优化；
+> 🔴 **只收 E:\A-data 这一个工作区**的 DSH 记录；计划任务「A-data review ingest」每 30 分钟被动采集。
 
 ```bash
 set PY=E:\A-data\.venv\Scripts\python.exe
@@ -165,7 +168,21 @@ set PY=E:\A-data\.venv\Scripts\python.exe
 
 > 排障顺序：先 `stats` 看**失败/未收尾**，再 `tail <run_id>` 看尾部，最后 `grep` 关键词定位。
 > 环境开关：`ADATA_LOG=0` 关落盘 · `ADATA_LOG_LEVEL=DEBUG|INFO|WARN|ERROR` · `ADATA_LOG_DIR` 换目录 ·
-> `ADATA_CHAIN_ID` 串同一条日更链。判据 = 门禁「日志域质检」（L1~L6，每条都带必然失败的负例）。
+> `ADATA_CHAIN_ID` 串同一条日更链。判据 = 门禁「日志域质检」（L1~L6 + O1/O2，每条都带必然失败的负例）。
+
+**回看模块（2026-10-12，与 DSH 会话记录合并）—— 被动记录"我对本项目的操作 + 结果" + 会话归档**：
+脚本之外的操作用它兜（直接敲的命令、管道查询、改文件、跑门禁）。来源 = DSH 会话轨迹（自带**结果文本**与耗时）
++ PSReadLine 历史 + 已接入脚本的运行；**Windows 计划任务「A-data review ingest」每 30 分钟自动采集**，不需要人管。
+会话正文归档在 **[dsh_sessions/](dsh_sessions/)（资产，入快照不入 git；只收 E:\A-data 工作区）**。
+
+```bash
+%PY% scripts\v2\回看.py stats --days 7           # 这些天做了什么：按工具/按天/失败清单
+%PY% scripts\v2\回看.py list --errors            # 失败的操作 + 参数 + 结果尾部
+%PY% scripts\v2\回看.py sessions --limit 20      # 会话清单（归档资产）
+%PY% scripts\v2\回看.py show <sid> --head 40     # 看某段会话
+%PY% scripts\v2\回看.py 分析                     # 四维度复盘（自动化/backlog/效率/踩坑）
+%PY% scripts\v2\回看.py hook status              # 被动采集还挂着吗
+```
 
 ## 4. 脚本清单
 

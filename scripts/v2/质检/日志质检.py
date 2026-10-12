@@ -30,6 +30,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from datetime import datetime, timedelta
 from pathlib import Path
 
 ROOT = Path(r"E:\A-data")
@@ -277,6 +278,93 @@ def python_keys(tmp: Path) -> "tuple[list, str]":
     return [], "Python 日志无可解析记录"
 
 
+# ---------------------------------------------------------------- O1/O2 操作台账（2026-10-12 新增）
+OPS_HOOK = "A-data review ingest"      # 2026-10-12 由 A-data ops ingest 更名（模块合并为 回看.py）
+OPS_STATE = LOGMOD.DEFAULT_DIR / ".ops_state.json"
+
+
+def _ops_source_dir() -> Path:
+    env = os.environ.get("ADATA_DSH_SESSIONS")
+    if env:
+        return Path(env)
+    return Path(os.environ.get("USERPROFILE", "")) / ".dsh" / "sessions" / "--E-A-data--"
+
+
+def ops_freshness(root: Path) -> list:
+    """O1 台账新鲜度 + O2 被动触发是否挂着（操作台账：人对本项目的操作 + 结果）。
+
+    判据口径：**源有新活动、台账没跟上**才算问题；源本身不动（没人用机器）⇒ PASS，不误报。
+      · 源 = DSH 会话文件最新 mtime（本工作区 --E-A-data--）
+      · 水位 = logs 目录下 .ops_state.json 的 updated（每次成功 ingest 都写）
+      · 滞后 > 3h ⇒ WARN；> 24h ⇒ FAIL（等于被动采集死了）
+    ⚠️ 没有 op 记录且没有水位文件 ⇒ 视为"操作台账未启用"PASS（不拿未启用的功能判红）。
+    """
+    import datetime as _dt
+    res = []
+    has_ops = False
+    if root.is_dir():
+        for d in sorted([p for p in root.iterdir() if p.is_dir() and DAY_RE.fullmatch(p.name)],
+                        key=lambda p: p.name, reverse=True)[:2]:
+            for f in d.glob("*.jsonl"):
+                try:
+                    with open(f, "r", encoding="utf-8", errors="replace") as fh:
+                        for line in fh:
+                            if '"event":"op.' in line.replace(" ", ""):
+                                has_ops = True
+                                break
+                except Exception:                                    # noqa: BLE001
+                    pass
+                if has_ops:
+                    break
+            if has_ops:
+                break
+    state = root / ".ops_state.json"
+    if not state.is_file() and not has_ops:
+        res.append({"id": "O1", "verdict": "PASS", "notes": ["O1 操作台账未启用（无 op.* 记录、无水位文件）"]})
+        return res
+    src = _ops_source_dir()
+    files = sorted(src.glob("*/session.v4.jsonl.zstd")) if src.is_dir() else []
+    if not files:
+        res.append({"id": "O1", "verdict": "WARN",
+                    "notes": ["O1 观测不到 DSH 会话源（%s）⇒ 台账新鲜度本次未验" % src]})
+    else:
+        newest = max(f.stat().st_mtime for f in files)
+        wm = None
+        try:
+            upd = json.loads(state.read_text(encoding="utf-8")).get("updated") if state.is_file() else None
+            if upd:
+                wm = _dt.datetime.fromisoformat(upd)
+        except Exception:                                            # noqa: BLE001
+            wm = None
+        if wm is None:
+            res.append({"id": "O1", "verdict": "WARN",
+                        "notes": ["O1 台账有记录但读不到水位（%s 缺失/坏）⇒ 跑 回看.py ingest" % state.name]})
+        else:
+            lag_h = (newest - wm.timestamp()) / 3600.0
+            if lag_h > 24:
+                res.append({"id": "O1", "verdict": "FAIL",
+                            "notes": ["O1 台账滞后 %.1f 小时（源已更新、水位没动）—— 被动采集死了："
+                                      "跑 回看.py ingest 或 hook install" % lag_h]})
+            elif lag_h > 3:
+                res.append({"id": "O1", "verdict": "WARN",
+                            "notes": ["O1 台账滞后 %.1f 小时（>3h）—— 计划任务可能没在跑：回看.py hook status" % lag_h]})
+            else:
+                src_txt = _dt.datetime.fromtimestamp(newest, LOGMOD.CST).strftime("%m-%d %H:%M")
+                res.append({"id": "O1", "verdict": "PASS",
+                            "notes": ["O1 台账新鲜：源最新 %s，水位滞后 %.1f 小时，观测 %d 个会话"
+                                      % (src_txt, lag_h, len(files))]})
+    try:
+        p = subprocess.run(["schtasks", "/Query", "/TN", OPS_HOOK, "/FO", "LIST"],
+                           capture_output=True, timeout=30)
+        reg = p.returncode == 0
+    except Exception:                                                # noqa: BLE001
+        reg = False
+    res.append({"id": "O2", "verdict": "PASS" if reg else "WARN",
+                "notes": (["O2 被动采集计划任务「%s」在挂着（每 30 分钟 ingest）" % OPS_HOOK] if reg
+                          else ["O2 计划任务「%s」未注册 ⇒ 台账只能手动 ingest：回看.py hook install" % OPS_HOOK])})
+    return res
+
+
 # ---------------------------------------------------------------- 判据汇总
 def run_checks(root: Path, days: int = 3, keep_days: int = 30, adopted=None, tmp=None,
                with_runtime: bool = True) -> list:
@@ -371,6 +459,7 @@ def run_checks(root: Path, days: int = 3, keep_days: int = 30, adopted=None, tmp
     else:
         rv, rnotes = l6_compare(LOGMOD.SCHEMA, rs_val, list(py_keys), list(rs_keys))
     res.append({"id": "L6", "verdict": rv, "notes": rnotes})
+    res.extend(ops_freshness(root))                                  # O1 台账新鲜度 / O2 被动触发
     return res
 
 
@@ -499,6 +588,30 @@ def self_test() -> int:
               l6_compare(1, 1, pk, pk)[0] == "PASS", str(l6_compare(1, 1, pk, pk)))
         check("负例 L6 SCHEMA 不一致必须红", l6_compare(1, 2, pk, pk)[0] == "FAIL")
         check("负例 L6 越界字段必须红", l6_compare(1, 1, pk + ["nope"], pk)[0] == "FAIL")
+
+        # O1 操作台账新鲜度：源新 + 水位旧 ⇒ 必须红；水位跟上 ⇒ 必须 PASS（负例+正例都自证）
+        import time as _t
+        src = tmp / "dsh_src"
+        (src / "sess1").mkdir(parents=True, exist_ok=True)
+        (src / "sess1" / "session.v4.jsonl.zstd").write_bytes(b"x")
+        o1root = tmp / "ops_stale"
+        (o1root / "2026-10-12").mkdir(parents=True, exist_ok=True)
+        (o1root / "2026-10-12" / "20261012-000000-1-x.jsonl").write_text(
+            json.dumps({"schema": 1, "ts": "2026-10-12T00:00:00+08:00", "level": "INFO",
+                        "logger": "回看", "event": "op.call", "msg": "x",
+                        "run_id": "r", "pid": 1, "seq": 1}) + chr(10), encoding="utf-8")
+        old = (tmp / "ops_old")
+        (o1root / ".ops_state.json").write_text(
+            json.dumps({"updated": (datetime.now().astimezone() - timedelta(days=3)).isoformat()}),
+            encoding="utf-8")
+        os.environ["ADATA_DSH_SESSIONS"] = str(src)
+        check("负例 O1 台账滞后 3 天必须红", verdict(run_checks(o1root, adopted=[], with_runtime=False), "O1") == "FAIL")
+        (o1root / ".ops_state.json").write_text(
+            json.dumps({"updated": datetime.now().astimezone().isoformat()}), encoding="utf-8")
+        check("正例 O1 水位跟得上应 PASS", verdict(run_checks(o1root, adopted=[], with_runtime=False), "O1") == "PASS")
+        check("O2 计划任务判据不该崩（在挂 PASS / 没挂 WARN）",
+              verdict(run_checks(o1root, adopted=[], with_runtime=False), "O2") in ("PASS", "WARN"))
+        os.environ.pop("ADATA_DSH_SESSIONS", None)
 
         # 真库：只验 L6 源级（Rust 至少要有 SCHEMA 常量或明确 WARN）
         real = Path(LOGMOD.DEFAULT_DIR)
