@@ -1,0 +1,17 @@
+# ---- 行尾策略（2026-10-12）----
+# 背景：2026-10-12 git 清理时发现 **51 个 Python 脚本被批量改写工具从 LF 变成 CRLF**，
+#       产生约 1.9 万行**假 diff**（真实改动只有 1,215 行）；根因 = Windows 上文本模式写盘
+#       把 \n 翻成 \r\n，而此前 git 对行尾**没有任何声明**（本仓 core.autocrlf=false）。
+#       同族事故另有 2026-09-25 的 `sed -i` 把 CRLF 改回 LF（见 .agents\docs\已知陷阱.md）。
+#
+# 策略：**Python 源码一律 LF**（仓内绝大多数已是 LF，本次把存量 CRLF 的 .py 一并归位）。
+#       ⇒ 之后任何工具把 .py 写成 CRLF，`git add` / `git diff` 会经 clean 过滤器规范成 LF，
+#         不再产生全文件重写的假 diff（两个方向都堵住）。
+*.py text eol=lf
+#
+# ⚠️ 刻意**不写** `* text=auto`：本仓 385/691 个受控文件**本来就是 CRLF**，其中
+#    `apps/sim_train_rs/tests/fixtures/**`（*.golden / args.txt / journal.jsonl / sessions/*.json）
+#    是 human_contract 的**逐字节**期望输出，`元数据/**` 与各 `*.csv` 是数据文件 ——
+#    全库规范化会改动它们的内容并可能打挂 Rust 契约测试。
+#    要扩到其它类型前先数清存量（2026-10-12 实测 385 个受控文件含 CR）：
+#      PowerShell: git grep -l -F -e ([char]13) HEAD
