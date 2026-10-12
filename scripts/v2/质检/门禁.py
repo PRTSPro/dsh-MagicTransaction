@@ -17,6 +17,10 @@ r"""全项目统一门禁（2026-10-01 全项目 review #28 新增）
 import argparse
 import json
 import os
+
+# 子进程编码自洽（2026-10-12）：门禁各域与其子进程统一按 UTF-8 输出/解码，
+# 免得「中文判读串」在 cp936 环境下互相误解（实测落地回归在缺该变量时误报 3 例）。
+os.environ.setdefault("PYTHONIOENCODING", "utf-8")
 import re
 import subprocess
 import sys

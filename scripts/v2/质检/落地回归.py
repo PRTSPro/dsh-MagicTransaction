@@ -16,8 +16,14 @@ T1~T10 查的是"库里的数据对不对"，而这些脚本的 bug 表现为"�
 _KNOWN_FLAGS = ("--json",)   # CLI 参数白名单（2026-09-30 审计 P0-2）
 
 import importlib.util
+import os
 import sys
 from pathlib import Path
+
+# 子进程编码自洽（2026-10-12）：本套件用 encoding="utf-8" 解码子进程输出，故**必须**让子进程也按
+# UTF-8 输出。Windows 下缺省是 locale(cp936) ⇒ 中文比对失配，直接表现为 EM-01/02/03 误报 FAIL
+# （实测：只设调用方环境变量才通过 = 套件对调用环境有隐性依赖）。这里显式注入，不再依赖调用方。
+os.environ.setdefault("PYTHONIOENCODING", "utf-8")
 
 from _common import emit_verdict, out
 
