@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+
 r"""量级合理性判据（数据层）
 
 ## 为什么需要这一域（2026-10-12 深度审查 M-01）
@@ -22,6 +23,16 @@ r"""量级合理性判据（数据层）
 """
 from __future__ import annotations
 
+# ── stdout/stderr 编码兜底（2026-09-30 CLI 审计 P0-1）─────────────────────────
+# Windows 下 stdout 为管道/文件时 Python 按 locale(cp936) 编码，打印 ✓/✗/⚠/⇒ 会
+# UnicodeEncodeError → rc=1 且 --json envelope 丢失。统一转 UTF-8（仓库统一口径）。
+import sys as _sys_enc
+for _stream in (_sys_enc.stdout, _sys_enc.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 import argparse
 import json
 import math
@@ -29,7 +40,6 @@ import sys
 from datetime import date as _date
 
 JUDGES = ("M1 成交额市值比上界", "M2 日比阶跃", "M3 横向覆盖", "M4 量价自洽")
-
 
 def j_m1_amt_over_mcap(rows, cap: float = 1.0, top: int = 5) -> dict:
     """M1：amount / free_mcap ≤ cap（100%）。rows = [(ts_code, d8, ratio)]"""
@@ -39,7 +49,6 @@ def j_m1_amt_over_mcap(rows, cap: float = 1.0, top: int = 5) -> dict:
             "examples": [f"{r[0]} {r[1]} {r[2]:.2f}" for r in bad[:top]],
             "why": f"成交额/流通市值 > {cap:.0%} 不可能（换手上界），命中 {len(bad)} 行" if bad
                    else f"{len(rows)} 行全部 ≤ {cap:.0%}"}
-
 
 def j_m2_jump(rows, ratio: float = 50.0, floor_amt: float = 1e8, top: int = 5) -> dict:
     """M2：同标的相邻交易日 amount **向上**阶跃 > ratio（前一日起额 ≥ floor_amt 才算）。

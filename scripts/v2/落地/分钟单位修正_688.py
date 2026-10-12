@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+
 r"""分钟事实层『科创板成交量×100』回修（2026-10-12）
 
 ## 背景（审查报告 CRITICAL-01）
@@ -25,6 +26,16 @@ r"""分钟事实层『科创板成交量×100』回修（2026-10-12）
 """
 from __future__ import annotations
 
+# ── stdout/stderr 编码兜底（2026-09-30 CLI 审计 P0-1）─────────────────────────
+# Windows 下 stdout 为管道/文件时 Python 按 locale(cp936) 编码，打印 ✓/✗/⚠/⇒ 会
+# UnicodeEncodeError → rc=1 且 --json envelope 丢失。统一转 UTF-8（仓库统一口径）。
+import sys as _sys_enc
+for _stream in (_sys_enc.stdout, _sys_enc.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 import argparse
 import glob
 import hashlib
@@ -40,13 +51,11 @@ LEDGER = os.path.join(DIR_1MIN, "_单位修正台账.json")
 SINCE = "2026-09-21"                      # 膨胀起始交易日（实测）
 CODE_LIKE = ("688", "689")                # 科创板 + 科创板 CDR
 
-
 #: --only-extra：**只**匹配显式补丁目标。
 #: 🔴 为什么必须有这个开关：基准谓词（688/689 且 ≥ SINCE）是「目标」谓词，对**已修过**的行
 #: 依然成立 ⇒ 若把补丁与基准混在一起重跑，会把已 ÷100 的 133 万行**再除一次**（100 倍反向损坏）。
 #: 补丁必须走 --only-extra + 独立台账。
 ONLY_EXTRA = False
-
 
 def _pred(code_col: str, ts_col: str) -> str:
     """受影响行的 SQL 谓词：科创板 且 日期 ≥ SINCE，**或**显式补丁目标（EXTRA）。"""

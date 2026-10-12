@@ -1890,6 +1890,30 @@ def case_EM03_industry_dim() -> list:
     return res
 
 
+def case_EM04_unit_repair() -> list:
+    """EM-04：分钟事实层单位回修（2026-10-12 审查 CRITICAL-01 的修复脚本）。
+
+    覆盖：① 脚本自检全过（÷100 / 非科创板不动 / 起始日之前不动 / 台账幂等 / 不二次除 / 中断态拒跑 /
+    --only-extra 谓词边界）；② **安全阀契约**：--only-extra 缺 --extra 必须 bad_args rc=2
+    （否则补丁路径可能带着基准谓词重跑，把已修数据再除一次）。
+    """
+    import subprocess
+    out = []
+    mod = LANDING / "分钟单位修正_688.py"
+    r = subprocess.run([sys.executable, str(mod), "--self-test"], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
+    txt = (r.stdout or "") + (r.stderr or "")
+    out.append(("EM-04 --self-test 全过（8 例：÷100 / 不误改 / 幂等 / 不二次除 / 中断态拒跑 / only-extra 谓词）",
+                r.returncode == 0 and "全部通过" in txt,
+                (txt.strip().splitlines()[-1][:120] if txt.strip() else "")))
+    r2 = subprocess.run([sys.executable, str(mod), "--check", "--only-extra"], capture_output=True,
+                        text=True, encoding="utf-8", errors="replace")
+    t2 = ((r2.stdout or "") + (r2.stderr or "")).strip()
+    out.append(("EM-04 --only-extra 缺 --extra ⇒ bad_args rc=2（安全阀不可绕过）",
+                r2.returncode == 2 and "bad_args" in t2, t2.splitlines()[-1][:110] if t2 else ""))
+    return out
+
+
 CASES = {
     "C-1 财务公告流四关键词共写": case_C1_ann_disclosure_multi_keyword,    "C-1b 写后读回核对判据自证": case_C1_merge_readback_guard,
     "C-1c 公告翻页不看 totalpages（修前每日丢尾部）": case_C1c_ann_pagination,
@@ -1918,6 +1942,7 @@ CASES = {
     "EM-01 东财六族落地（列名/单位/主键策略/缺键拒/自检/三向对账）": case_EM01_eastmoney_lander,
     "EM-02 筹码分布 CYQ（固定网格/股本回填/换手单位/不变量）": case_EM02_cyq_chips,
     "EM-03 行业分类维表（build/四判据/时点性诊断/负例）": case_EM03_industry_dim,
+    "EM-04 分钟单位修正（科创板 ×100 回修 / 幂等 / --only-extra 安全阀）": case_EM04_unit_repair,
 }
 
 
