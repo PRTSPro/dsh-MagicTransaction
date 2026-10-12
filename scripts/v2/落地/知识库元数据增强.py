@@ -237,6 +237,14 @@ def process_card(path, rel_dir, dry):
     return ("done", fields, changed)
 
 
+# ── 统一日志（2026-10-12 接入）：人读输出照旧走下面那个 print，同一条同时落盘 logs\
+# 契约正本 .agents\docs\日志系统.md（一次进程运行 = 一个 logs\<日期>\<run_id>.jsonl）
+import os as _os_log, sys as _sys_log
+_sys_log.path.insert(0, _os_log.path.dirname(_os_log.path.dirname(_os_log.path.abspath(__file__))))
+from 日志 import setup as _日志setup
+_LOG = _日志setup("知识库元数据增强")
+
+
 def main():
     ap = argparse.ArgumentParser(description="知识库卡片元数据增强（幂等后处理器）")
     ap.add_argument("dirs", nargs="*", default=None, help="相对 vault 的目录（默认 15-量化通识 40-投研）")
@@ -284,4 +292,4 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(_LOG.run(main))

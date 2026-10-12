@@ -16,6 +16,14 @@ from pathlib import Path
 
 import duckdb
 
+# ── 统一日志（2026-10-12 接入）：人读 print 照旧（_LOG.tee 先写原流），逐行同时落盘 logs\
+# 契约正本 .agents\docs\日志系统.md（一次进程运行 = 一个 logs\<日期>\<run_id>.jsonl）
+import os as _os_log, sys as _sys_log
+_sys_log.path.insert(0, _os_log.path.dirname(_os_log.path.dirname(_os_log.path.abspath(__file__))))
+from 日志 import setup as _日志setup
+_LOG = _日志setup("同步元数据表")
+_LOG.tee()          # 人读输出字节不变；逐行落盘（上限 20000 行）
+
 # 2026-09-28 DuckLake 切换:业务层 = ducklake(catalog+data)
 META = Path(r"E:\A-data\元数据")
 u = (META / "标的可用性.csv").as_posix()
@@ -39,6 +47,7 @@ if "--table" in _sys_cli.argv:
     if _bad:
         print(f"bad_args: --table 未知表 {','.join(_bad)}（可选 stock_universe|factor_gap|all）",
               file=_sys_cli.stderr)
+        _LOG.done(2)                     # 显式收尾（raise SystemExit 绕过 sys.exit 补丁）
         raise SystemExit(2)
 else:
     sel = ["stock_universe", "factor_gap"]
@@ -55,3 +64,6 @@ print(f"耗时 {time.time() - t0:.1f}s")
 if "--json" in _sys_cli.argv:
     print(json.dumps({"schema": 1, "ok": True, "command": "同步元数据表",
                       "data": {"tables": counts, "elapsed_s": round(time.time() - t0, 1)}}))
+
+# 自然结束也要收尾（2026-10-12）：模块级脚本、末尾不调 sys.exit ⇒ 不收尾就被 atexit 记成"未收尾"。
+_LOG.done(0)

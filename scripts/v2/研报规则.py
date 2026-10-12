@@ -1,0 +1,668 @@
+# -*- coding: utf-8 -*-
+r"""研报域公共规则（ducklake_rep）：**落地脚本与质检/汇总共用一份口径**。
+
+为什么不把 DDL 与映射写在落地脚本里（照 `公告规则.py` 的分工）：研报域有三类消费方
+（`落地\研报日更.py` 写元数据与正文、`落地\研报汇总.py` 算派生、`质检\研报质检.py` 判一致性），
+若各写一份类别映射/PK/字段表，就会出现"落地按 A 算、质检按 B 判"的静默分歧
+—— 公告域当年就是为此抽出 `公告规则.py`。
+
+## 源协议（东财研报中心 reportapi，2026-10-12 本机实测）
+- 列表：`GET https://reportapi.eastmoney.com/report/list`，免 key，`code=*` = **全市场按日枚举**
+  （不必逐票循环；实测 `industryCode`/`rating` 传不传结果一致）。
+  `qType=0` 个股研报 / `1` 行业研报 / `2` 策略·宏观·晨会（`reportType` 分别为 2/3/4）；
+  `qType>=3` 实测恒 0 条（不要照文档猜还有宏观/晨报的独立 qType）。
+  分页靠首页 `hits`（总数）+ `TotalPage`；`pageSize` 上限实测 500 可用（本域用 100）。
+  单日规模实测：平日 个股 15 / 行业 26 / 策略 38；**峰值日**（2026-04-29）个股 250 / 行业 28 / 策略 41。
+- 正文 PDF：`https://pdf.dfcfw.com/pdf/H3_<infoCode>_1.pdf`（明细页里的真实链接同此，仅多一个时间戳 query）。
+  🔴 **TencentEdgeOne 反爬**：裸请求返回 987 字节 `<script>`（Content-Type 仍写 application/pdf，
+  故**必须验 `%PDF` 魔数**，不能只看状态码）。该脚本用 `document.cookie` 写两个 cookie 后 reload，
+  实测按 `edgeone_cookies()` 解出后**同一会话**再取即得真 PDF（5/5、0.05~0.36s、0.4~1.8 MB）。
+  cookie 生命周期**未测**（保守做法 = 出现挑战就重解，期间继续用缓存，失效再解）。
+
+## 口径要点
+- `category` 由 qType + `column` 码细分：`002003001`=券商晨会；`002001001*`=宏观研究；
+  `002001002*`=策略报告；其余 qType=2 记「策略报告」。（实测样本：晨会纪要 column 全为 002003001）
+- `ratingChange` 字段的**数值语义未解码**（实测取值 {0,2,3,4}，官方无文档）⇒ 原样存
+  `rating_change_raw`，评级方向一律由 `emRatingName` vs `lastEmRatingName` 的**评级档位**推导，
+  不用猜的数值口径。（硬性约定 4：不确定就查；查不到就显式标"未解码"。）
+- `ts_code` 由 6 位代码前缀归一（6/9→SH、0/3→SZ、4/8→BJ）；与 A 股事实层口径一致。
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+from pathlib import Path
+
+ROOT = Path(r"E:\A-data")
+MD_ROOT = ROOT / "rep_md"                 # 正文 markdown 存档（持久层，随快照）
+SUM_ROOT = ROOT / "rep_sum"               # 日汇总 md/json（可重算，但随快照省事）
+PDF_TMP = ROOT / "_tmp" / "rep_pdf"       # PDF 临时缓存（**不进快照**：可重下）
+STATE = ROOT / "_state" / "研报" / "研报日更_状态.json"
+
+REPORT_API = "https://reportapi.eastmoney.com/report/list"
+PDF_TPL = "https://pdf.dfcfw.com/pdf/H3_{info_code}_1.pdf"
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+PAGE_SIZE = 100
+QTYPES = (0, 1, 2)
+SOURCE = "eastmoney"
+
+CATEGORY_Q = {0: "个股研报", 1: "行业研报", 2: "策略报告"}
+COL_CATEGORY = (("002003001", "券商晨会"), ("002001001", "宏观研究"), ("002001002", "策略报告"))
+CATEGORIES = ("个股研报", "行业研报", "策略报告", "宏观研究", "券商晨会")
+
+#: 评级档位（用于"上调/下调/首次"推导，不依赖 ratingChange 数值）
+RATING_RANK = {"买入": 5, "强烈推荐": 5, "强推": 5, "推荐": 4, "增持": 4, "优于大市": 4,
+               "跑赢行业": 4, "强于大市": 4, "谨慎推荐": 3, "中性": 3, "持有": 3, "同步大市": 3,
+               "减持": 2, "回避": 2, "弱于大市": 2, "卖出": 1}
+RATING_BUCKET = {5: "买入", 4: "增持", 3: "中性", 2: "减持", 1: "卖出"}
+
+#: 主题词表（研报标题的主题识别；命中即计数，一篇可命中多个主题）
+THEMES = (
+    ("AI算力", ("算力", "英伟达", "GPU", "AI服务器", "光模块", "液冷", "CPO")),
+    ("大模型", ("大模型", "ChatGPT", "AI应用", "智能体", "Agent", "多模态")),
+    ("机器人", ("机器人", "人形", "减速器", "丝杠", "灵巧手", "谐波")),
+    ("半导体", ("半导体", "芯片", "晶圆", "封测", "存储", "光刻", "EDA", "IC设计")),
+    ("消费电子", ("消费电子", "手机产业链", "折叠屏", "折叠机", "AR", "VR", "MR", "耳机")),
+    ("智能驾驶", ("智能驾驶", "自动驾驶", "智驾", "激光雷达", "域控", "车路云")),
+    ("新能源车", ("新能源车", "电动车", "锂电", "电池", "充电桩", "固态电池", "换电")),
+    ("光伏", ("光伏", "硅料", "硅片", "组件", "逆变器", "HJT", "TOPCon", "BC电池")),
+    ("风电", ("风电", "海风", "塔筒", "风机", "海上风电")),
+    ("储能", ("储能", "电化学储能", "抽水蓄能", "构网")),
+    ("电力公用", ("电力", "电价", "电网", "特高压", "核电", "火电", "水电", "绿电", "环保", "水务")),
+    ("医药生物", ("医药", "创新药", "CXO", "医疗器械", "疫苗", "中药", "生物制品", "GLP-1", "减肥药")),
+    ("白酒食品", ("白酒", "食品饮料", "啤酒", "调味品", "乳制品", "零食", "预制菜")),
+    ("农业", ("农林牧渔", "养殖", "生猪", "种业", "饲料", "宠物")),
+    ("银行", ("银行", "信贷", "息差", "社融")),
+    ("非银金融", ("券商", "保险", "证券", "非银", "多元金融")),
+    ("地产链", ("房地产", "地产", "建筑", "建材", "水泥", "家居", "物业")),
+    ("军工", ("军工", "国防", "航空发动机", "导弹", "卫星", "商业航天")),
+    ("有色钢铁", ("有色", "黄金", "铜", "铝", "锂矿", "稀土", "钢铁", "贵金属")),
+    ("煤炭石油化工", ("煤炭", "石油", "原油", "天然气", "油服", "化工", "炼化")),
+    ("交运物流", ("交运", "物流", "航运", "港口", "航空", "快递", "铁路")),
+    ("机械制造", ("机械", "工程机械", "机床", "刀具", "注塑机", "叉车")),
+    ("通信", ("通信", "运营商", "5G", "6G", "卫星互联网", "光纤")),
+    ("计算机软件", ("计算机", "软件", "信创", "网络安全", "SaaS", "云计算", "数据要素")),
+    ("传媒互联网", ("传媒", "游戏", "影视", "广告", "直播", "电商", "IP")),
+    ("纺织服装", ("纺织", "服装", "鞋帽", "品牌服饰")),
+    ("轻工家电", ("家电", "轻工", "造纸", "包装", "出口链")),
+    ("零售社服", ("零售", "社服", "旅游", "酒店", "免税", "餐饮", "教育")),
+    ("宏观策略", ("宏观", "策略", "流动性", "美联储", "关税", "财政", "降息", "加息", "A股")),
+    ("央企国企", ("央企", "国企", "中特估", "市值管理", "并购重组")),
+    ("低空经济", ("低空经济", "eVTOL", "无人机", "通航")),
+    ("脑机接口", ("脑机接口", "神经调控")),
+    ("合成生物", ("合成生物", "生物制造", "酶")),
+    ("量子科技", ("量子", "量子计算", "量子通信")),
+    ("数据要素", ("数据要素", "数据资产", "数据交易所")),
+)
+
+# ---------------------------------------------------------------- DDL（落地与质检共用）
+DDL = {
+    "rep_master": """
+        CREATE TABLE IF NOT EXISTS rep_master (
+            rep_id VARCHAR, pub_date DATE, pub_time TIMESTAMP,
+            qtype INTEGER, report_type INTEGER, column_code VARCHAR, category VARCHAR,
+            title VARCHAR, org_code VARCHAR, org_name VARCHAR, org_sname VARCHAR,
+            author VARCHAR, researcher VARCHAR,
+            stock_code VARCHAR, ts_code VARCHAR, stock_name VARCHAR, market VARCHAR,
+            industry_name VARCHAR, industry_code VARCHAR, indv_indu_name VARCHAR, indv_indu_code VARCHAR,
+            em_industry_code VARCHAR,
+            rating_name VARCHAR, rating_code VARCHAR, rating_value DOUBLE,
+            last_rating_name VARCHAR, last_rating_code VARCHAR, last_rating_value DOUBLE,
+            rating_dir VARCHAR,
+            s_rating_name VARCHAR, s_rating_code VARCHAR,
+            aim_price_t DOUBLE, aim_price_l DOUBLE,
+            eps_this_year DOUBLE, eps_next_year DOUBLE, eps_next2_year DOUBLE, eps_last_year DOUBLE,
+            pe_this_year DOUBLE, pe_next_year DOUBLE, pe_next2_year DOUBLE, pe_last_year DOUBLE,
+            actual_last_year_eps DOUBLE, actual_last_two_year_eps DOUBLE,
+            attach_pages INTEGER, attach_size INTEGER, attach_type VARCHAR,
+            encode_url VARCHAR, is_new BOOLEAN,
+            new_issue_price DOUBLE, new_listing_date VARCHAR, new_pe_issue_a DOUBLE,
+            new_purchase_date VARCHAR,
+            md_path VARCHAR, md_chars INTEGER, md_pages INTEGER, md_status VARCHAR,
+            rating_change_raw VARCHAR, raw_json VARCHAR,
+            source VARCHAR, fetched_at TIMESTAMP
+        )""",
+    "rep_import_log": """
+        CREATE TABLE IF NOT EXISTS rep_import_log (
+            pub_date DATE, source VARCHAR, status VARCHAR,
+            declared_hits INTEGER, stored_rows INTEGER,
+            n_q0 INTEGER, n_q1 INTEGER, n_q2 INTEGER,
+            md_ok INTEGER, md_empty INTEGER, md_fail INTEGER,
+            pdf_ok INTEGER, pdf_fail INTEGER, md_fail_ids VARCHAR,
+            requests INTEGER, elapsed_s DOUBLE,
+            first_ok_at TIMESTAMP, last_run_at TIMESTAMP, note VARCHAR
+        )""",
+    "rep_md_index": """
+        CREATE TABLE IF NOT EXISTS rep_md_index (
+            rep_id VARCHAR, pub_date DATE, md_path VARCHAR, md_chars INTEGER, md_pages INTEGER,
+            engine VARCHAR, status VARCHAR, sha256 VARCHAR, created_at TIMESTAMP
+        )""",
+    "rep_daily_stats": """
+        CREATE TABLE IF NOT EXISTS rep_daily_stats (
+            pub_date DATE, category VARCHAR, n_reports INTEGER, n_orgs INTEGER, n_stocks INTEGER,
+            n_rating INTEGER, n_rating_up INTEGER, n_rating_down INTEGER, n_first INTEGER,
+            n_aim_price INTEGER, md_ok INTEGER, md_empty INTEGER,
+            top_orgs_json VARCHAR, top_industries_json VARCHAR
+        )""",
+    "rep_stock_daily": """
+        CREATE TABLE IF NOT EXISTS rep_stock_daily (
+            pub_date DATE, ts_code VARCHAR, stock_name VARCHAR, n_reports INTEGER,
+            n_buy INTEGER, n_add INTEGER, n_neutral INTEGER, n_reduce INTEGER, n_sell INTEGER,
+            n_rating_up INTEGER, n_rating_down INTEGER, n_first INTEGER, n_aim_price INTEGER,
+            aim_price_med DOUBLE, aim_price_max DOUBLE, eps_this_year_med DOUBLE,
+            orgs VARCHAR, categories VARCHAR, rating_names VARCHAR
+        )""",
+    "rep_org_daily": """
+        CREATE TABLE IF NOT EXISTS rep_org_daily (
+            pub_date DATE, org_sname VARCHAR, n_reports INTEGER, n_stocks INTEGER,
+            n_industries INTEGER, n_rating_up INTEGER, n_rating_down INTEGER, categories VARCHAR
+        )""",
+    "rep_eps_revision": """
+        CREATE TABLE IF NOT EXISTS rep_eps_revision (
+            pub_date DATE, org_sname VARCHAR, ts_code VARCHAR, stock_name VARCHAR,
+            eps_this_year DOUBLE, eps_prev DOUBLE, prev_date DATE, delta_pct DOUBLE,
+            direction VARCHAR
+        )""",
+    "rep_theme_daily": """
+        CREATE TABLE IF NOT EXISTS rep_theme_daily (
+            pub_date DATE, theme VARCHAR, n_reports INTEGER, n_stocks INTEGER,
+            sample_titles_json VARCHAR
+        )""",
+}
+
+MASTER_COLS = (
+    "rep_id", "pub_date", "pub_time", "qtype", "report_type", "column_code", "category",
+    "title", "org_code", "org_name", "org_sname", "author", "researcher",
+    "stock_code", "ts_code", "stock_name", "market",
+    "industry_name", "industry_code", "indv_indu_name", "indv_indu_code", "em_industry_code",
+    "rating_name", "rating_code", "rating_value", "last_rating_name", "last_rating_code",
+    "last_rating_value", "rating_dir", "s_rating_name", "s_rating_code",
+    "aim_price_t", "aim_price_l",
+    "eps_this_year", "eps_next_year", "eps_next2_year", "eps_last_year",
+    "pe_this_year", "pe_next_year", "pe_next2_year", "pe_last_year",
+    "actual_last_year_eps", "actual_last_two_year_eps",
+    "attach_pages", "attach_size", "attach_type", "encode_url", "is_new",
+    "new_issue_price", "new_listing_date", "new_pe_issue_a", "new_purchase_date",
+    "md_path", "md_chars", "md_pages", "md_status",
+    "rating_change_raw", "raw_json", "source", "fetched_at",
+)
+
+
+def ddl_columns(table: str) -> list:
+    """从 DDL 文本取列名（离线自检用：抓"代码写的列名 ≠ DDL 列名"这类只在运行时才炸的错）。"""
+    body = DDL[table].split("(", 1)[1].rsplit(")", 1)[0]
+    return [ln.strip().split()[0] for ln in body.split(",") if ln.strip()]
+
+
+def ensure_columns(con, table: str, ddl: str) -> list:
+    """按 DESCRIBE 差集补列（DuckLake 的 ALTER ADD 幂等；旧库加列不必重建）。"""
+    body = ddl.split("(", 1)[1].rsplit(")", 1)[0]
+    want = [ln.strip().split()[0] for ln in body.split(",") if ln.strip()]
+    have = {r[0] for r in con.execute("DESCRIBE " + table).fetchall()}
+    added = []
+    for c in want:
+        if c not in have:
+            con.execute("ALTER TABLE " + table + " ADD COLUMN " + c + " VARCHAR")
+            added.append(c)
+    return added
+
+
+# ---------------------------------------------------------------- 规则（纯函数）
+def category_of(qtype, report_type=None, column_code=None, title="") -> str:
+    """qType + column 码 → 人读类别（见模块 docstring 的实测依据）。"""
+    col = str(column_code or "").strip()
+    if col in ("002003001", "002003002"):
+        return "券商晨会"
+    if col.startswith("002001001"):
+        return "宏观研究"
+    if col.startswith("002001002"):
+        return "策略报告"
+    try:
+        return CATEGORY_Q.get(int(qtype), "其他")
+    except (TypeError, ValueError):
+        return "其他"
+
+
+def ts_code_of(stock_code, market="") -> str:
+    """6 位代码 → 带交易所后缀（与 A 股事实层口径一致）。"""
+    c = str(stock_code or "").strip()
+    if not c:
+        return ""
+    if "." in c:
+        return c.upper()
+    m = str(market or "").strip().lower()
+    suf = ""
+    if m in ("sh", "sse", "1"):
+        suf = "SH"
+    elif m in ("sz", "szse", "2"):
+        suf = "SZ"
+    elif m in ("bj", "bse", "3"):
+        suf = "BJ"
+    elif c[0] == "6" or c[0] == "9":
+        suf = "SH"
+    elif c[0] in ("0", "3"):
+        suf = "SZ"
+    elif c[0] in ("4", "8"):
+        suf = "BJ"
+    return c + "." + suf if suf else c
+
+
+def rating_bucket(name) -> str:
+    """评级名 → 五档（买入/增持/中性/减持/卖出）；未知返回 ''。"""
+    s = str(name or "").strip()
+    if not s:
+        return ""
+    rank = RATING_RANK.get(s)
+    if rank:
+        return RATING_BUCKET[rank]
+    for k, r in RATING_RANK.items():
+        if k in s:
+            return RATING_BUCKET[r]
+    return ""
+
+
+def rating_dir(rating_name, last_rating_name) -> str:
+    """评级方向：首次 / 上调 / 下调 / 维持 / 未知（**不用 ratingChange 数值**）。"""
+    cur, last = str(rating_name or "").strip(), str(last_rating_name or "").strip()
+    if not cur:
+        return ""
+    if not last:
+        return "首次"
+    r1, r2 = RATING_RANK.get(cur), RATING_RANK.get(last)
+    if r1 is None:
+        for k, v in RATING_RANK.items():
+            if k in cur:
+                r1 = v
+                break
+    if r2 is None:
+        for k, v in RATING_RANK.items():
+            if k in last:
+                r2 = v
+                break
+    if r1 is None or r2 is None:
+        return "未知"
+    return "上调" if r1 > r2 else ("下调" if r1 < r2 else "维持")
+
+
+def themes_in(text) -> list:
+    """标题命中主题（一篇可多个）。"""
+    t = str(text or "")
+    return [name for name, kws in THEMES if any(k in t for k in kws)]
+
+
+def _f(v):
+    """宽松浮点：源里空串/None/带逗号都要安全。"""
+    s = str(v if v is not None else "").strip().replace(",", "")
+    if not s:
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def _i(v):
+    s = str(v if v is not None else "").strip()
+    if not s:
+        return None
+    try:
+        return int(float(s))
+    except ValueError:
+        return None
+
+
+def _s(v) -> str:
+    """宽松字符串：源里 author/researcher 实测**可能是 list**（2026-10-12 首跑即 AttributeError）。"""
+    if v is None:
+        return ""
+    if isinstance(v, (list, tuple)):
+        return "、".join(_s(x) for x in v if _s(x))
+    if isinstance(v, dict):
+        return "、".join(_s(v[k]) for k in v if _s(v[k]))
+    return str(v).strip()
+
+
+def record_to_row(rec: dict) -> dict:
+    """东财 record → rep_master 行（**字段映射唯一处**）。
+
+    ⚠️ 源字段类型不齐：author/researcher 实测会返回 list
+    （2026-10-12 首跑 AttributeError: 'list' object has no attribute 'strip'）
+    ⇒ 进函数先做一次**容器展平**，后面所有 (rec.get(x) or "").strip() 才安全。
+    """
+    rec = {k: (_s(v) if isinstance(v, (list, tuple, dict)) else v) for k, v in dict(rec).items()}
+    pub = str(rec.get("publishDate") or "").strip()
+    day = pub[:10]
+    rating = (rec.get("emRatingName") or "").strip()
+    last = (rec.get("lastEmRatingName") or "").strip()
+    return {
+        "rep_id": (rec.get("infoCode") or "").strip(),
+        "pub_date": day,
+        "pub_time": pub.replace("T", " ")[:19] or None,
+        "qtype": _i(rec.get("qType") if rec.get("qType") is not None else rec.get("_qtype")),
+        "report_type": _i(rec.get("reportType")),
+        "column_code": (rec.get("column") or "").strip(),
+        # ⚠️ 源 record **没有 qType 字段**（实测字段集里只有 reportType/column）⇒ 类别必须靠
+        # 落地脚本注入的 _qtype（按请求的 qType 打标）：2026-10-12 首轮全量 79 篇里，
+        # 凡 column 前缀不在显式表内的行业研报全部落成「其他」——静默错分类。
+        "category": category_of(rec.get("qType") if rec.get("qType") is not None else rec.get("_qtype"),
+                                rec.get("reportType"), rec.get("column"), rec.get("title")),
+        "title": _s(rec.get("title")),
+        "org_code": (rec.get("orgCode") or "").strip(),
+        "org_name": (rec.get("orgName") or "").strip(),
+        "org_sname": (rec.get("orgSName") or "").strip(),
+        "author": _s(rec.get("author")),
+        "researcher": _s(rec.get("researcher")),
+        "stock_code": (rec.get("stockCode") or "").strip(),
+        "ts_code": ts_code_of(rec.get("stockCode"), rec.get("market")),
+        "stock_name": (rec.get("stockName") or "").strip(),
+        "market": (rec.get("market") or "").strip(),
+        "industry_name": (rec.get("industryName") or "").strip(),
+        "industry_code": (rec.get("industryCode") or "").strip(),
+        "indv_indu_name": (rec.get("indvInduName") or "").strip(),
+        "indv_indu_code": (rec.get("indvInduCode") or "").strip(),
+        "em_industry_code": (rec.get("emIndustryCode") or "").strip(),
+        "rating_name": rating,
+        "rating_code": (rec.get("emRatingCode") or "").strip(),
+        "rating_value": _f(rec.get("emRatingValue")),
+        "last_rating_name": last,
+        "last_rating_code": (rec.get("lastEmRatingCode") or "").strip(),
+        "last_rating_value": _f(rec.get("lastEmRatingValue")),
+        "rating_dir": rating_dir(rating, last),
+        "s_rating_name": (rec.get("sRatingName") or "").strip(),
+        "s_rating_code": (rec.get("sRatingCode") or "").strip(),
+        "aim_price_t": _f(rec.get("indvAimPriceT")),
+        "aim_price_l": _f(rec.get("indvAimPriceL")),
+        "eps_this_year": _f(rec.get("predictThisYearEps")),
+        "eps_next_year": _f(rec.get("predictNextYearEps")),
+        "eps_next2_year": _f(rec.get("predictNextTwoYearEps")),
+        "eps_last_year": _f(rec.get("predictLastYearEps")),
+        "pe_this_year": _f(rec.get("predictThisYearPe")),
+        "pe_next_year": _f(rec.get("predictNextYearPe")),
+        "pe_next2_year": _f(rec.get("predictNextTwoYearPe")),
+        "pe_last_year": _f(rec.get("predictLastYearPe")),
+        "actual_last_year_eps": _f(rec.get("actualLastYearEps")),
+        "actual_last_two_year_eps": _f(rec.get("actualLastTwoYearEps")),
+        "attach_pages": _i(rec.get("attachPages")),
+        "attach_size": _i(rec.get("attachSize")),
+        "attach_type": str(rec.get("attachType") or "").strip(),
+        "encode_url": (rec.get("encodeUrl") or "").strip(),
+        "is_new": (str(rec.get("indvIsNew") or "").strip() in ("1", "true", "True")) or None,
+        "new_issue_price": _f(rec.get("newIssuePrice")),
+        "new_listing_date": (rec.get("newListingDate") or "").strip(),
+        "new_pe_issue_a": _f(rec.get("newPeIssueA")),
+        "new_purchase_date": (rec.get("newPurchaseDate") or "").strip(),
+        "rating_change_raw": str(rec.get("ratingChange") if rec.get("ratingChange") is not None else "").strip(),
+    }
+
+
+# ---------------------------------------------------------------- markdown 渲染
+def _yq(s) -> str:
+    """YAML 标量：一律单引号包裹、内部单引号翻倍（照公告域的教训：裸写会静默坏 front-matter）。
+
+    🔴 NaN/NaT 必须归空：pandas 可空数值列读回来是 float('nan')，实测第一版把
+    aim_price: 'nan' / EPS：nan/nan/nan 写进了 79 篇 front-matter（既脏又误导）。
+    """
+    if s is None or (isinstance(s, float) and s != s):
+        return "''"
+    return "'" + str(s).replace("'", "''").replace("\n", " ") + "'"
+
+
+def clean_row(row: dict) -> dict:
+    """把 pandas 读回的 NaN/NaT 归 None（渲染与汇总共用；不吃 nan 的 if 判定）。"""
+    out = {}
+    for k, v in dict(row).items():
+        if v is None:
+            out[k] = None
+        elif isinstance(v, float) and v != v:
+            out[k] = None
+        elif hasattr(v, "to_pydatetime"):
+            out[k] = v.to_pydatetime()
+        elif isinstance(v, float) and hasattr(v, "is_integer") and v.is_integer():
+            out[k] = v
+        else:
+            out[k] = v
+    return out
+
+
+_SPACED = re.compile(r"(?<![A-Za-z])(?:[A-Za-z] ){2,}[A-Za-z](?![A-Za-z])")
+
+
+def normalize_text(text: str) -> str:
+    """抽取文本归一：CRLF、行内多空格、连续空行、**逐字符空格噪声**。
+
+    🔴 实测（2026-10-12）：pypdfium2 对少数嵌入字体的英文会逐字符插空格
+    （"C o m p a n y U p d a t e"），中文不受影响。这里只合并「≥3 个单字母被空格隔开」的
+    片段，且要求两侧不是更多字母 —— 正常英文单词（≥2 字母连续）不会命中。
+    """
+    t = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    t = _SPACED.sub(lambda m: m.group(0).replace(" ", ""), t)
+    t = re.sub(r"[ \t]+", " ", t)
+    t = re.sub(r"\n{3,}", "\n\n", t)
+    return t.strip()
+
+
+def iso_day(day) -> str:
+    """日期归一 → YYYY-MM-DD。
+
+    🔴 2026-10-12 实测踩坑：落地脚本传的是 ISO（2026-10-09），而路径层照公告域写法
+    假设是紧凑 YYYYMMDD，于是 day[4:6] 取到 '-1' ⇒ 目录被建成 **2026--1-0-09**（静默、不报错）。
+    ⇒ 所有"取年月/拼路径"的地方**必须先过这里**，两种输入都接受。
+    """
+    d = str(day or "").replace("-", "").strip()
+    if len(d) != 8 or not d.isdigit():
+        raise ValueError("日期格式需为 YYYY-MM-DD 或 YYYYMMDD，收到 %r" % (day,))
+    return d[:4] + "-" + d[4:6] + "-" + d[6:8]
+
+
+def md_paths(day: str, rep_id: str) -> tuple:
+    r"""(日目录, md 文件) —— rep_md\<YYYY>\<YYYY-MM-DD>\<rep_id>.md。"""
+    d = iso_day(day)
+    base = MD_ROOT / d[:4] / d
+    return base, base / (rep_id + ".md")
+
+
+def pdf_url(rep_id: str) -> str:
+    return PDF_TPL.format(info_code=rep_id)
+
+
+def meta_line(row: dict) -> str:
+    """人读一行元数据（评级/目标价/EPS）。调用方应先过 clean_row（NaN→None）。"""
+    bits = [str(row.get("org_sname") or "—")]
+    if row.get("category"):
+        bits.append(str(row["category"]))
+    r = row.get("rating_name")
+    if r:
+        d = row.get("rating_dir")
+        bits.append("评级：" + str(r) + (("（" + str(d) + "）") if d and d != "维持" else ""))
+    ap = row.get("aim_price_t")
+    if ap:
+        bits.append("目标价：" + format(float(ap), "g") + " 元")
+    eps = [row.get("eps_this_year"), row.get("eps_next_year"), row.get("eps_next2_year")]
+    if any(e is not None for e in eps):
+        bits.append("EPS：" + "/".join(format(float(e), "g") if e is not None else "—" for e in eps))
+    ind = row.get("industry_name") or row.get("indv_indu_name")
+    if ind:
+        bits.append("行业：" + str(ind))
+    return "｜".join(bits)
+
+
+def render_md(row: dict, body: str, engine: str, empty: bool = False) -> bytes:
+    """渲染单篇研报 markdown（front-matter + 元数据 + 正文），返回 UTF-8 字节。"""
+    rep_id = str(row.get("rep_id") or "")
+    title = str(row.get("title") or rep_id)
+    url = pdf_url(rep_id)
+    fm = [
+        "---",
+        "rep_id: " + _yq(rep_id),
+        "pub_date: " + _yq(row.get("pub_date")),
+        "category: " + _yq(row.get("category")),
+        "title: " + _yq(title),
+        "org: " + _yq(row.get("org_sname") or row.get("org_name")),
+        "author: " + _yq(row.get("author") or row.get("researcher")),
+        "ts_code: " + _yq(row.get("ts_code")),
+        "stock_name: " + _yq(row.get("stock_name")),
+        "industry: " + _yq(row.get("industry_name") or row.get("indv_indu_name")),
+        "rating: " + _yq(row.get("rating_name")),
+        "rating_dir: " + _yq(row.get("rating_dir")),
+        "aim_price: " + _yq(row.get("aim_price_t")),
+        "eps_this_year: " + _yq(row.get("eps_this_year")),
+        "eps_next_year: " + _yq(row.get("eps_next_year")),
+        "pdf_url: " + _yq(url),
+        "source: " + _yq(SOURCE + " reportapi"),
+        "engine: " + _yq(engine),
+        "---",
+        "",
+        "# " + title,
+        "",
+        "> " + meta_line(row),
+        "> 原文 PDF：" + url,
+        "",
+    ]
+    if body.strip():
+        fm += ["## 正文", "", body.strip(), ""]
+    else:
+        fm += ["## 正文", "",
+               ("（**无文本层/抽取为空**：该 PDF 不含可抽取文本，需要 OCR 才能补全正文 —— "
+                "front-matter 与上方元数据仍然有效）" if empty else "（正文抽取为空）"), ""]
+    return "\n".join(fm).encode("utf-8")
+
+
+def build_index(day: str, rows: list, md_status: dict) -> str:
+    """当日 _index.md（AI 读一天研报的入口）。行序：类别 → 机构 → 标题。"""
+    d = iso_day(day)
+    base = MD_ROOT / d[:4] / d
+    base.mkdir(parents=True, exist_ok=True)
+    n_md = sum(1 for st in md_status.values() if st == "ok")
+    n_empty = sum(1 for st in md_status.values() if st == "empty")
+    n_fail = sum(1 for st in md_status.values() if st == "fail")
+    lines = ["# " + d + " 研报索引（" + str(len(rows)) + " 篇）", "",
+             "markdown 已生成 " + str(n_md) + " / 共 " + str(len(rows)) + " 篇"
+             + ("；无文本层 " + str(n_empty) + " 篇" if n_empty else "")
+             + ("；**抽取失败 " + str(n_fail) + " 篇**" if n_fail else "") + "。", "",
+             "| 类别 | 机构 | 代码 | 名称 | 评级 | 标题 | markdown |",
+             "|:--|:--|:--|:--|:--|:--|:--|"]
+    for r in sorted(rows, key=lambda x: (str(x.get("category") or ""), str(x.get("org_sname") or ""),
+                                         str(x.get("title") or ""))):
+        st = md_status.get(r.get("rep_id"))
+        rid = r.get("rep_id")
+        if st == "ok":
+            link = "[" + str(rid) + "](" + str(rid) + ".md)"
+        elif st == "empty":
+            link = "[无文本层](" + str(rid) + ".md)"
+        elif st == "fail":
+            link = "抽取失败"
+        else:
+            link = "—"
+        title = str(r.get("title") or "").replace("|", chr(92) + "|")
+        org = str(r.get("org_sname") or "").replace("|", chr(92) + "|")
+        name = str(r.get("stock_name") or "").replace("|", chr(92) + "|")
+        lines.append("| " + str(r.get("category") or "") + " | " + org + " | "
+                     + str(r.get("ts_code") or r.get("stock_code") or "") + " | " + name + " | "
+                     + str(r.get("rating_name") or "") + " | " + title + " | " + link + " |")
+    lines += ["", "上游源：东财研报中心 reportapi（code=* 全市场按日枚举）；PDF："
+                  + PDF_TPL.format(info_code="<rep_id>"), ""]
+    path = base / "_index.md"
+    tmp = Path(str(path) + ".tmp")
+    tmp.write_text("\n".join(lines), encoding="utf-8")
+    os.replace(tmp, path)
+    return str(path)
+
+
+def write_md(day: str, row: dict, body: str, engine: str, empty: bool = False) -> tuple:
+    """原子写单篇 markdown（.tmp → os.replace），返回 (path, bytes, sha256)。"""
+    base, path = md_paths(day, row["rep_id"])
+    base.mkdir(parents=True, exist_ok=True)
+    data = render_md(row, body, engine, empty=empty)
+    tmp = Path(str(path) + ".tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+    return str(path), len(data), hashlib.sha256(data).hexdigest()
+
+
+# ---------------------------------------------------------------- EdgeOne 反爬（纯函数）
+def edgeone_cookies(html: str) -> dict:
+    """从 EdgeOne 挑战页解出 __tst_status / EO_Bot_Ssid（**纯函数，可离线单测**）。
+
+    页面 987 字节，形如 t=a[_0x649a("0x7")](t,<SID>); 且 var e={K1:<N1>,...,K3:<N3>,...}；
+    脚本最终 document.cookie="__tst_status="+a(0)+"#;" 与 "+a(1)+";"。
+    本机实测（2026-10-12，两次抓取 + Node 现地求值对照）：
+      - EO_Bot_Ssid = (t,<SID>) 里的 **SID 字面量**；
+      - __tst_status = 脚本里**其余大整数之和**（两次抓取都等于 1657312801，
+        但三个加数每次被拆成不同随机组合 ⇒ 不能硬编码，必须现算）。
+    调用方必须验 %PDF 魔数：解错时源会**再次**返回挑战页（200/application/pdf），
+    只看状态码会把挑战页当 PDF 存下来。
+    """
+    m = re.search(r"\(t,\s*(\d+)\)", html or "")
+    if not m:
+        return {}
+    sid = int(m.group(1))
+    nums = {int(x) for x in re.findall(r"\b\d{6,}\b", html or "")}
+    nums.discard(sid)
+    if not nums:
+        return {}
+    return {"__tst_status": str(sum(nums)) + "#", "EO_Bot_Ssid": str(sid)}
+
+
+def is_challenge(content: bytes) -> bool:
+    """响应是否 EdgeOne 挑战页（真 PDF 起手必为 %PDF-）。"""
+    return content[:5] != b"%PDF-" and b"<script>" in content[:600]
+
+
+def self_test() -> list:
+    """离线自检（不联网）：类别/代码/评级/主题/markdown/cookie 解析。返回失败清单。"""
+    bad = []
+
+    def ck(name, got, want):
+        if got != want:
+            bad.append(name + ": got=" + repr(got) + " want=" + repr(want))
+
+    ck("category.q0", category_of(0, 2, "002004001002"), "个股研报")
+    ck("category.q1", category_of(1, 3, "002002003002"), "行业研报")
+    ck("category.q2_chenhui", category_of(2, 4, "002003001", "晨会纪要"), "券商晨会")
+    ck("category.q2_macro", category_of(2, 4, "002001001005004"), "宏观研究")
+    ck("category.q2_strategy", category_of(2, 4, "002001002006008"), "策略报告")
+    ck("category.q2_chenbao", category_of(2, 4, "002003002", "研究早观点"), "券商晨会")
+    ck("category.q2_fallback", category_of(2, 4, "", "没见过的栏目"), "策略报告")
+    ck("ts.sh", ts_code_of("600176", ""), "600176.SH")
+    ck("ts.sz", ts_code_of("300673"), "300673.SZ")
+    ck("ts.bj", ts_code_of("830799"), "830799.BJ")
+    ck("rating_dir.first", rating_dir("买入", ""), "首次")
+    ck("rating_dir.up", rating_dir("买入", "增持"), "上调")
+    ck("rating_dir.down", rating_dir("中性", "买入"), "下调")
+    ck("rating_dir.keep", rating_dir("买入", "买入"), "维持")
+    ck("bucket", rating_bucket("增持"), "增持")
+    ck("theme", "机器人" in themes_in("人形机器人丝杠专题"), True)
+    ck("list_field", _s(["张三", "李四"]), "张三、李四")
+    ck("ddl_cols.has_prev_date", "prev_date" in ddl_columns("rep_eps_revision"), True)
+    ck("nan_yq", _yq(float("nan")), "''")
+    ck("nan_clean", clean_row({"a": float("nan"), "b": 1.0})["a"], None)
+    ck("qtype_inject", record_to_row({"infoCode": "Y", "_qtype": 1, "column": "002002003002"})["category"], "行业研报")
+    ck("iso_day.iso", iso_day("2026-10-09"), "2026-10-09")
+    ck("iso_day.compact", iso_day("20261009"), "2026-10-09")
+    ck("md_paths.day", str(md_paths("2026-10-09", "AP1")[0]).endswith("2026\\2026-10-09"), True)
+    ck("list_in_row", record_to_row({"infoCode": "X", "author": ["甲", "乙"]})["author"], "甲、乙")
+    a = ('<script>var e={A:897787281,B:724639575,f:function(x,y){return x+y},C:34885945},'
+         't=0;t=a[_0x649a("0x7")](t,1928986624)</script>')
+    ck("cookie.a", edgeone_cookies(a), {"__tst_status": "1657312801#", "EO_Bot_Ssid": "1928986624"})
+    b = (a.replace("897787281", "1124228829").replace("724639575", "336699185")
+         .replace("34885945", "196384787").replace("1928986624", "3182821376"))
+    ck("cookie.b", edgeone_cookies(b), {"__tst_status": "1657312801#", "EO_Bot_Ssid": "3182821376"})
+    ck("cookie.none", edgeone_cookies("no challenge here"), {})
+    ck("despace", normalize_text("C o m p a n y U p d a t e\nHello World 中文"), "CompanyUpdate\nHello World 中文")
+    data = render_md({"rep_id": "AP1", "pub_date": "2026-10-12", "title": "标题: 带冒号",
+                      "org_sname": "某证券", "rating_name": "买入", "rating_dir": "首次",
+                      "eps_this_year": 1.23}, "正文", "pdfium")
+    txt = data.decode("utf-8")
+    if "title: '标题: 带冒号'" not in txt or not txt.startswith("---\n"):
+        bad.append("render_md: front-matter 形态不符")
+    return bad
+
+
+if __name__ == "__main__":
+    fails = self_test()
+    print("研报规则 self-test:", "PASS" if not fails else "FAIL")
+    for f in fails:
+        print("  -", f)
+    raise SystemExit(0 if not fails else 1)

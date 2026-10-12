@@ -4088,15 +4088,817 @@ pub fn cmd_alpha(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "compare" => cmd_compare(&rest),
         "runs" => cmd_runs(&rest),
         "picks" => cmd_picks(&rest),
+        "note" => cmd_note(&rest),
         "corr" => cmd_corr(&rest),
         "" => {
-            Err("bad_args: alpha 需要子命令（list|show|check|panel|compute|bench|compare|runs|picks|corr）".into())
+            Err("bad_args: alpha 需要子命令（list|show|check|panel|compute|bench|compare|runs|picks|corr|note）".into())
         }
         other => Err(format!(
-            "bad_args: alpha 未知子命令 '{other}'（list|show|check|panel|compute|bench|compare|runs|picks|corr）"
+            "bad_args: alpha 未知子命令 '{other}'（list|show|check|panel|compute|bench|compare|runs|picks|corr|note）"
         )
         .into()),
     }
+}
+
+// ════════════════════════════════════════════════════════════════ 因子研究记录（alpha note）
+//
+// 2026-10-12 用户要求：「对我们研究过的因子，把针对它的研究记录下来 —— 在什么样的数据范围下
+// 做了什么样的测试、得出了什么结论」。
+//
+// 设计要点：
+//   · 正本 = zoo 目录下 notes/<alpha_id>.jsonl：**只增不改**的追加式台账，一行一条记录。
+//     放 zoo 目录下（不是 报告/因子/）的理由：报告/ 已 gitignore，而研究结论必须
+//     **随因子注册表入库**、并跟着 --zoo-dir 走（换 zoo 就换记录集）。
+//   · 人类视图 = 同目录 <alpha_id>.md，每次 add 后**整文件重生成**（不手改，避免双写漂移）。
+//   · load_registry 只认 *.jsonl **文件**、目录直接跳过 ⇒ notes/ 子目录不会污染注册表。
+//   · 三条必填：--window（数据范围）/ --test（做了什么测试）/ --finding（结论）——
+//     正是用户点名的三段；缺一条即 bad_args（rc=2），不许留空壳记录。
+//   · fail-closed：alpha_id 不在注册表 ⇒ bad_args；verdict 不在枚举 ⇒ bad_args。
+
+const NOTE_VERDICTS: &[&str] = &["usable", "watch", "rejected", "pending"];
+
+fn notes_dir(zoo_dir: &Path) -> PathBuf {
+    zoo_dir.join("notes")
+}
+
+fn note_path(zoo_dir: &Path, alpha_id: &str) -> PathBuf {
+    notes_dir(zoo_dir).join(format!("{alpha_id}.jsonl"))
+}
+
+/// 读单个因子的研究记录（文件顺序 = 记录顺序）；文件不存在 ⇒ 空表（不是错误）。
+fn load_notes(zoo_dir: &Path, alpha_id: &str) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
+    let p = note_path(zoo_dir, alpha_id);
+    let mut v: Vec<Value> = Vec::new();
+    let Ok(txt) = std::fs::read_to_string(&p) else {
+        return Ok(v);
+    };
+    for (i, line) in txt.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut j: Value = serde_json::from_str(line).map_err(|e| {
+            format!(
+                "rejected: {} 第 {} 行不是合法 JSON：{e}",
+                p.display(),
+                i + 1
+            )
+        })?;
+        if j.get("rid").is_none() {
+            j["rid"] = json!(format!("{alpha_id}#{}", i + 1));
+        }
+        v.push(j);
+    }
+    Ok(v)
+}
+
+/// 扫描 notes/ 下**所有**因子的记录（按文件名排序，再按记录顺序）。
+fn load_all_notes(zoo_dir: &Path) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
+    let d = notes_dir(zoo_dir);
+    let mut all: Vec<Value> = Vec::new();
+    let Ok(rd) = std::fs::read_dir(&d) else {
+        return Ok(all);
+    };
+    let mut files: Vec<PathBuf> = rd
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().map(|x| x == "jsonl").unwrap_or(false))
+        .collect();
+    files.sort();
+    for p in files {
+        let id = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        all.extend(load_notes(zoo_dir, &id)?);
+    }
+    Ok(all)
+}
+
+/// 按**显示宽度**截断（硬性约定 3：绝不能用 len()，CJK 两字宽会整体错位）。
+fn trunc_dw(s: &str, max: usize) -> String {
+    let s = s.trim();
+    if disp_width(s) <= max {
+        return s.to_string();
+    }
+    let mut acc = String::new();
+    let mut w = 0usize;
+    for ch in s.chars() {
+        let cw = if is_wide(ch) { 2 } else { 1 };
+        if w + cw > max.saturating_sub(1) {
+            break;
+        }
+        acc.push(ch);
+        w += cw;
+    }
+    format!("{acc}…")
+}
+
+/// 记录摘要里取一个可读的短标签（用于人读表格）。
+fn note_headline(rec: &Value, max: usize) -> String {
+    trunc_dw(
+        &rec.get("finding")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .replace(['\n', '\r'], " "),
+        max,
+    )
+}
+
+/// 紧凑时间戳 -> 人读形式：20261012T001117515Z => 2026-10-12 00:11Z（UTC，保持与台账一致）。
+/// 认不出就原样返回（不猜、不截断成误导性的东西）。
+fn fmt_stamp(s: &str) -> String {
+    if s.len() >= 15 && s.as_bytes()[8] == b'T' && s.ends_with('Z') {
+        let (d, t) = (&s[0..8], &s[9..15]);
+        if d.chars().all(|c| c.is_ascii_digit()) && t.chars().all(|c| c.is_ascii_digit()) {
+            return format!(
+                "{}-{}-{} {}:{}Z",
+                &d[0..4],
+                &d[4..6],
+                &d[6..8],
+                &t[0..2],
+                &t[2..4]
+            );
+        }
+    }
+    s.to_string()
+}
+
+/// 人类视图：把某因子的全部记录重渲染成 markdown（整文件覆盖写）。
+fn render_note_md(alpha_id: &str, recs: &[Value]) -> String {
+    let mut s = String::new();
+    s.push_str(&format!("# {alpha_id} —— 因子研究记录\n\n"));
+    s.push_str(&format!(
+        "> 本文件由 md_tools alpha note **自动生成**，勿手改（正本 = {alpha_id}.jsonl，只增不改）。\n\
+         > 因子定义见 zoo 里的同名 *.jsonl。\n\n"
+    ));
+    if recs.is_empty() {
+        s.push_str(&format!(
+            "（暂无记录：md_tools alpha note add --alpha {alpha_id} --window ... --test ... --finding ...）\n"
+        ));
+        return s;
+    }
+    let latest = recs.last().unwrap();
+    let lv = latest
+        .get("verdict")
+        .and_then(|x| x.as_str())
+        .unwrap_or("-");
+    let lt = fmt_stamp(
+        latest
+            .get("recorded_at")
+            .and_then(|x| x.as_str())
+            .unwrap_or("-"),
+    );
+    s.push_str("## 汇总\n\n");
+    s.push_str(&format!(
+        "- 记录数 **{}** ｜ 最新结论 **{}**（{}）\n",
+        recs.len(),
+        lv,
+        lt
+    ));
+    let mut wins: Vec<String> = Vec::new();
+    for r in recs {
+        let w = r.get("window").and_then(|x| x.as_str()).unwrap_or("");
+        if !w.is_empty() && !wins.iter().any(|x| x == w) {
+            wins.push(w.to_string());
+        }
+    }
+    if !wins.is_empty() {
+        s.push_str(&format!("- 数据范围：{}\n", wins.join(" ／ ")));
+    }
+    s.push_str("\n## 逐条\n");
+    for r in recs.iter() {
+        let g = |k: &str| r.get(k).and_then(|x| x.as_str()).unwrap_or("-");
+        s.push_str(&format!(
+            "\n### {}　{}　·　{}\n\n",
+            r.get("rid").and_then(|x| x.as_str()).unwrap_or("?"),
+            fmt_stamp(g("recorded_at")),
+            g("verdict")
+        ));
+        s.push_str(&format!("- **数据范围**　{}\n", g("window")));
+        s.push_str(&format!("- **测试**　{}\n", g("test")));
+        s.push_str(&format!("- **结论**　{}\n", g("finding")));
+        if let Some(m) = r.get("metrics").and_then(|x| x.as_object())
+            && !m.is_empty()
+        {
+            let kv: Vec<String> = m.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            s.push_str(&format!("- 指标　{}\n", kv.join(", ")));
+        }
+        if let Some(t) = r.get("tags").and_then(|x| x.as_array()) {
+            let t: Vec<String> = t
+                .iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect();
+            if !t.is_empty() {
+                s.push_str(&format!("- 标签　{}\n", t.join(", ")));
+            }
+        }
+        if let Some(e) = r.get("evidence").and_then(|x| x.as_array()) {
+            let e: Vec<String> = e
+                .iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect();
+            if !e.is_empty() {
+                s.push_str(&format!("- 证据　{}\n", e.join(" ／ ")));
+            }
+        }
+        if let Some(run) = r.get("run").and_then(|x| x.as_str())
+            && !run.is_empty()
+        {
+            s.push_str(&format!("- run　{run}\n"));
+        }
+        if let Some(b) = r.get("recorded_by").and_then(|x| x.as_str()) {
+            s.push_str(&format!("- 记录人　{b}\n"));
+        }
+    }
+    s
+}
+
+fn cmd_note(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("");
+    let rest: Vec<String> = args.iter().skip(1).cloned().collect();
+    match sub {
+        "add" => cmd_note_add(&rest),
+        "list" => cmd_note_list(&rest),
+        "show" => cmd_note_show(&rest),
+        "check" => cmd_note_check(&rest),
+        "rm" => cmd_note_rm(&rest),
+        "" => Err("bad_args: alpha note 需要子命令（add|list|show|check|rm）".into()),
+        other => Err(format!(
+            "bad_args: alpha note 未知子命令 '{other}'（add|list|show|check|rm）"
+        )
+        .into()),
+    }
+}
+
+fn cmd_note_add(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let zoo_dir = resolve_zoo_dir(args)?;
+    let mut alpha: Option<String> = None;
+    let mut window = String::new();
+    let mut test = String::new();
+    let mut finding = String::new();
+    let mut verdict = String::from("watch");
+    let mut tags: Vec<String> = Vec::new();
+    let mut evidence: Vec<String> = Vec::new();
+    let mut metrics: Option<Value> = None;
+    let mut by = String::from("agent");
+    let mut run_id: Option<String> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--alpha" => {
+                alpha = Some(take_val(args, i + 1, "--alpha")?);
+                i += 2;
+            }
+            "--window" => {
+                window = take_val(args, i + 1, "--window")?;
+                i += 2;
+            }
+            "--test" => {
+                test = take_val(args, i + 1, "--test")?;
+                i += 2;
+            }
+            "--finding" => {
+                finding = take_val(args, i + 1, "--finding")?;
+                i += 2;
+            }
+            "--verdict" => {
+                verdict = take_val(args, i + 1, "--verdict")?;
+                i += 2;
+            }
+            "--tag" => {
+                tags.push(take_val(args, i + 1, "--tag")?);
+                i += 2;
+            }
+            "--evidence" => {
+                evidence.push(take_val(args, i + 1, "--evidence")?);
+                i += 2;
+            }
+            "--metrics" => {
+                let s = take_val(args, i + 1, "--metrics")?;
+                let v: Value = serde_json::from_str(&s)
+                    .map_err(|e| format!("bad_args: --metrics 不是合法 JSON：{e}"))?;
+                if !v.is_object() {
+                    return Err(
+                        "bad_args: --metrics 必须是 JSON 对象（如 '{\"payoff\":1.68}'）".into(),
+                    );
+                }
+                metrics = Some(v);
+                i += 2;
+            }
+            "--by" => {
+                by = take_val(args, i + 1, "--by")?;
+                i += 2;
+            }
+            "--run" => {
+                run_id = Some(take_val(args, i + 1, "--run")?);
+                i += 2;
+            }
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            "--zoo-dir" => {
+                i += 2;
+            }
+            other => return Err(format!("bad_args: alpha note add 未知参数 {other}").into()),
+        }
+    }
+    let alpha = alpha.ok_or("bad_args: alpha note add 需要 --alpha <id>")?;
+    if !NOTE_VERDICTS.contains(&verdict.as_str()) {
+        return Err(format!(
+            "bad_args: --verdict 须为 {} 之一，得到 '{verdict}'",
+            NOTE_VERDICTS.join("|")
+        )
+        .into());
+    }
+    for (name, val) in [
+        ("--window", &window),
+        ("--test", &test),
+        ("--finding", &finding),
+    ] {
+        if val.trim().is_empty() {
+            return Err(format!(
+                "bad_args: {name} 必填且不许为空（三段式：数据范围 / 做了什么测试 / 得出什么结论）"
+            )
+            .into());
+        }
+    }
+    // fail-closed：未知因子不许留记录（否则台账会积累指向空气的结论）
+    let reg = load_registry(&zoo_dir)?;
+    if !reg.defs.iter().any(|d| d.id == alpha) {
+        return Err(format!(
+            "bad_args: 未知 alpha id '{alpha}'（先 alpha list 看清单；本记录拒绝落在未注册因子上）"
+        )
+        .into());
+    }
+    let existing = load_notes(&zoo_dir, &alpha)?;
+    let rid = format!("{}#{}", alpha, existing.len() + 1);
+    let mut rec = json!({
+        "schema": 1,
+        "rid": rid,
+        "alpha_id": alpha,
+        "recorded_at": utc_stamp(),
+        "recorded_by": by,
+        "window": window,
+        "test": test,
+        "finding": finding,
+        "verdict": verdict,
+        "tags": tags,
+        "evidence": evidence,
+    });
+    if let Some(m) = metrics {
+        rec["metrics"] = m;
+    }
+    if let Some(r) = run_id
+        && !r.is_empty()
+    {
+        rec["run"] = json!(r);
+    }
+    let dir = notes_dir(&zoo_dir);
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("rejected: 建不了记录目录 {}：{e}", dir.display()))?;
+    let p = note_path(&zoo_dir, &alpha);
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&p)
+            .map_err(|e| format!("rejected: 打不开记录文件 {}：{e}", p.display()))?;
+        writeln!(f, "{}", serde_json::to_string(&rec)?)
+            .map_err(|e| format!("rejected: 写记录失败 {}：{e}", p.display()))?;
+    }
+    let all = load_notes(&zoo_dir, &alpha)?;
+    let md = render_note_md(&alpha, &all);
+    let mp = notes_dir(&zoo_dir).join(format!("{alpha}.md"));
+    std::fs::write(&mp, md).map_err(|e| format!("rejected: 写人类视图 {}：{e}", mp.display()))?;
+
+    if as_json {
+        let data = json!({
+            "alpha_id": alpha,
+            "record": rec,
+            "n_records": all.len(),
+            "file": p.display().to_string(),
+            "md": mp.display().to_string(),
+        });
+        println!("{}", emit::ok("alpha note add", &data));
+    }
+    out(&format!(
+        "已记录　{}　[{}]　{}",
+        alpha,
+        rec["verdict"].as_str().unwrap_or("-"),
+        rec["recorded_at"].as_str().unwrap_or("-")
+    ));
+    out(&format!(
+        "  数据范围  {}",
+        rec["window"].as_str().unwrap_or("-")
+    ));
+    out(&format!(
+        "  测试      {}",
+        rec["test"].as_str().unwrap_or("-")
+    ));
+    out(&format!(
+        "  结论      {}",
+        rec["finding"].as_str().unwrap_or("-")
+    ));
+    out(&format!("  正本      {}", p.display()));
+    out(&format!("  人读视图  {}", mp.display()));
+    Ok(())
+}
+
+fn cmd_note_list(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let zoo_dir = resolve_zoo_dir(args)?;
+    let mut alpha: Option<String> = None;
+    let mut verdict: Option<String> = None;
+    let mut tag: Option<String> = None;
+    let mut limit: usize = 50;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--alpha" => {
+                alpha = Some(take_val(args, i + 1, "--alpha")?);
+                i += 2;
+            }
+            "--verdict" => {
+                verdict = Some(take_val(args, i + 1, "--verdict")?);
+                i += 2;
+            }
+            "--tag" => {
+                tag = Some(take_val(args, i + 1, "--tag")?);
+                i += 2;
+            }
+            "--limit" => {
+                limit = take_val(args, i + 1, "--limit")?
+                    .parse()
+                    .map_err(|_| "bad_args: --limit 须为整数")?;
+                i += 2;
+            }
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            "--zoo-dir" => {
+                i += 2;
+            }
+            other => return Err(format!("bad_args: alpha note list 未知参数 {other}").into()),
+        }
+    }
+    let recs: Vec<Value> = match &alpha {
+        Some(a) => load_notes(&zoo_dir, a)?,
+        None => load_all_notes(&zoo_dir)?,
+    };
+    let mut rows: Vec<Value> = recs
+        .into_iter()
+        .filter(|r| {
+            verdict
+                .as_deref()
+                .map(|v| r.get("verdict").and_then(|x| x.as_str()) == Some(v))
+                .unwrap_or(true)
+        })
+        .filter(|r| {
+            tag.as_deref()
+                .map(|t| {
+                    r.get("tags")
+                        .and_then(|x| x.as_array())
+                        .map(|a| a.iter().any(|x| x.as_str() == Some(t)))
+                        .unwrap_or(false)
+                })
+                .unwrap_or(true)
+        })
+        .collect();
+    rows.reverse(); // 新→旧
+    let total = rows.len();
+    rows.truncate(limit);
+    if as_json {
+        let data = json!({
+            "dir": notes_dir(&zoo_dir).display().to_string(),
+            "n_total": total,
+            "n": rows.len(),
+            "filter": {"alpha": alpha, "verdict": verdict, "tag": tag, "limit": limit},
+            "records": rows,
+        });
+        println!("{}", emit::ok("alpha note list", &data));
+        return Ok(());
+    }
+    if rows.is_empty() {
+        out(
+            "（暂无因子研究记录：md_tools alpha note add --alpha <id> --window ... --test ... --finding ...）",
+        );
+        return Ok(());
+    }
+    out(&format!(
+        "因子研究记录　{} 条（目录 {}）",
+        total,
+        notes_dir(&zoo_dir).display()
+    ));
+    out(&format!(
+        "{} {} {} {} {}",
+        pad("因子", 22),
+        pad("日期", 20),
+        pad("结论", 10),
+        pad("数据范围", 34),
+        "结论摘要"
+    ));
+    for r in &rows {
+        let g = |k: &str| r.get(k).and_then(|x| x.as_str()).unwrap_or("-");
+        out(&format!(
+            "{} {} {} {} {}",
+            pad(g("alpha_id"), 22),
+            pad(&fmt_stamp(g("recorded_at")), 20),
+            pad(g("verdict"), 10),
+            pad(&trunc_dw(g("window"), 32), 34),
+            note_headline(r, 60)
+        ));
+    }
+    Ok(())
+}
+
+fn cmd_note_show(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let zoo_dir = resolve_zoo_dir(args)?;
+    let mut alpha: Option<String> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            "--zoo-dir" => {
+                i += 2;
+            }
+            other if !other.starts_with("--") => {
+                if alpha.is_some() {
+                    return Err(
+                        format!("bad_args: alpha note show 只接受一个 id，多余的 {other}").into(),
+                    );
+                }
+                alpha = Some(other.to_string());
+                i += 1;
+            }
+            other => return Err(format!("bad_args: alpha note show 未知参数 {other}").into()),
+        }
+    }
+    let alpha = alpha.ok_or("bad_args: alpha note show 需要一个 alpha_id")?;
+    let reg = load_registry(&zoo_dir)?;
+    if !reg.defs.iter().any(|d| d.id == alpha) {
+        return Err(format!("bad_args: 未知 alpha id '{alpha}'").into());
+    }
+    let recs = load_notes(&zoo_dir, &alpha)?;
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for r in &recs {
+        *counts
+            .entry(
+                r.get("verdict")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("-")
+                    .to_string(),
+            )
+            .or_insert(0) += 1;
+    }
+    if as_json {
+        let data = json!({
+            "alpha_id": alpha,
+            "n": recs.len(),
+            "verdict_counts": counts,
+            "file": note_path(&zoo_dir, &alpha).display().to_string(),
+            "md": notes_dir(&zoo_dir).join(format!("{alpha}.md")).display().to_string(),
+            "records": recs,
+        });
+        println!("{}", emit::ok("alpha note show", &data));
+        return Ok(());
+    }
+    out(&format!("{} —— 因子研究记录　{} 条", alpha, recs.len()));
+    if recs.is_empty() {
+        out("（暂无记录）");
+        return Ok(());
+    }
+    let vs: Vec<String> = counts.iter().map(|(k, v)| format!("{k}×{v}")).collect();
+    out(&format!("  结论分布  {}", vs.join("　")));
+    out(&format!(
+        "  正本      {}",
+        note_path(&zoo_dir, &alpha).display()
+    ));
+    for r in &recs {
+        let g = |k: &str| r.get(k).and_then(|x| x.as_str()).unwrap_or("-");
+        out("");
+        out(&format!(
+            "{}　{}　·　{}",
+            g("rid"),
+            fmt_stamp(g("recorded_at")),
+            g("verdict")
+        ));
+        out(&format!("  数据范围  {}", g("window")));
+        out(&format!("  测试      {}", g("test")));
+        out(&format!("  结论      {}", g("finding")));
+        if let Some(m) = r.get("metrics").and_then(|x| x.as_object())
+            && !m.is_empty()
+        {
+            let kv: Vec<String> = m.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            out(&format!("  指标      {}", kv.join(", ")));
+        }
+        if let Some(e) = r.get("evidence").and_then(|x| x.as_array()) {
+            let e: Vec<String> = e
+                .iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect();
+            if !e.is_empty() {
+                out(&format!("  证据      {}", e.join(" ／ ")));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// alpha note rm：删掉一条记错的记录（**纠错通道**）。
+///
+/// 台账默认只增不改，但"写错了"必须可纠 —— 否则错的结论会永久留在因子档案里。
+/// 缺省 dry-run（只报会删哪条），要真删必须显式 --yes（与 alpha runs prune 同约定）。
+/// 删完**整文件重写 + 重生成 md**；rid 不重编号（保持历史 rid 稳定，宁可留空号）。
+fn cmd_note_rm(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let zoo_dir = resolve_zoo_dir(args)?;
+    let mut alpha: Option<String> = None;
+    let mut rid: Option<String> = None;
+    let mut yes = false;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--alpha" => {
+                alpha = Some(take_val(args, i + 1, "--alpha")?);
+                i += 2;
+            }
+            "--rid" => {
+                rid = Some(take_val(args, i + 1, "--rid")?);
+                i += 2;
+            }
+            "--yes" => {
+                yes = true;
+                i += 1;
+            }
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            "--zoo-dir" => {
+                i += 2;
+            }
+            other => return Err(format!("bad_args: alpha note rm 未知参数 {other}").into()),
+        }
+    }
+    let alpha = alpha.ok_or("bad_args: alpha note rm 需要 --alpha <id>")?;
+    let rid = rid.ok_or("bad_args: alpha note rm 需要 --rid <alpha_id#n>（先 alpha note show）")?;
+    let recs = load_notes(&zoo_dir, &alpha)?;
+    let idx = recs
+        .iter()
+        .position(|r| r.get("rid").and_then(|x| x.as_str()) == Some(rid.as_str()))
+        .ok_or_else(|| format!("bad_args: {alpha} 里没有 rid = {rid} 的记录"))?;
+    let keep: Vec<Value> = recs
+        .iter()
+        .enumerate()
+        .filter(|(j, _)| *j != idx)
+        .map(|(_, r)| r.clone())
+        .collect();
+    if !yes {
+        if as_json {
+            let data = json!({"alpha_id": alpha, "rid": rid, "dry_run": true,
+                              "would_remove": recs[idx], "n_after": keep.len()});
+            println!("{}", emit::ok("alpha note rm", &data));
+        }
+        out(&format!(
+            "[dry-run] 将删除 {rid}（{} 条 → {} 条）",
+            recs.len(),
+            keep.len()
+        ));
+        out(&format!(
+            "  结论  {}",
+            recs[idx]
+                .get("finding")
+                .and_then(|x| x.as_str())
+                .unwrap_or("-")
+        ));
+        out("  确认删除请加 --yes");
+        return Ok(());
+    }
+    let p = note_path(&zoo_dir, &alpha);
+    let mut body = String::new();
+    for r in &keep {
+        body.push_str(&serde_json::to_string(r)?);
+        body.push('\n');
+    }
+    std::fs::write(&p, body).map_err(|e| format!("rejected: 重写 {} 失败：{e}", p.display()))?;
+    let md = render_note_md(&alpha, &keep);
+    let mp = notes_dir(&zoo_dir).join(format!("{alpha}.md"));
+    std::fs::write(&mp, md).map_err(|e| format!("rejected: 写人类视图 {}：{e}", mp.display()))?;
+    if as_json {
+        let data = json!({"alpha_id": alpha, "rid": rid, "removed": true,
+                          "n_before": recs.len(), "n_after": keep.len(),
+                          "file": p.display().to_string()});
+        println!("{}", emit::ok("alpha note rm", &data));
+    }
+    out(&format!(
+        "已删除 {rid}（{} 条 → {} 条）　{}",
+        recs.len(),
+        keep.len(),
+        p.display()
+    ));
+    Ok(())
+}
+
+/// alpha note check：台账结构体检（解析 / 必填 / 因子存在 / 文件名一致 / rid 不重复）。
+fn cmd_note_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let zoo_dir = resolve_zoo_dir(args)?;
+    let mut as_json = false;
+    for a in args {
+        if a == "--json" {
+            as_json = true;
+        }
+    }
+    let reg = load_registry(&zoo_dir)?;
+    let ids: HashSet<String> = reg.defs.iter().map(|d| d.id.clone()).collect();
+    let d = notes_dir(&zoo_dir);
+    let mut errors: Vec<String> = Vec::new();
+    let mut warns: Vec<String> = Vec::new();
+    let mut n_rec = 0usize;
+    let mut n_files = 0usize;
+    if let Ok(rd) = std::fs::read_dir(&d) {
+        let mut files: Vec<PathBuf> = rd
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().map(|x| x == "jsonl").unwrap_or(false))
+            .collect();
+        files.sort();
+        for p in files {
+            n_files += 1;
+            let id = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            if !ids.contains(&id) {
+                errors.push(format!("{}: 因子 '{id}' 不在注册表里", p.display()));
+            }
+            let recs = load_notes(&zoo_dir, &id)?;
+            let mut seen: HashSet<String> = HashSet::new();
+            for r in &recs {
+                n_rec += 1;
+                let rid = r
+                    .get("rid")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if !seen.insert(rid.clone()) {
+                    errors.push(format!("{}: rid 重复 {rid}", p.display()));
+                }
+                if r.get("alpha_id").and_then(|x| x.as_str()) != Some(id.as_str()) {
+                    errors.push(format!("{}: {rid} 的 alpha_id 与文件名不一致", p.display()));
+                }
+                for k in ["window", "test", "finding", "verdict", "recorded_at"] {
+                    let v = r.get(k).and_then(|x| x.as_str()).unwrap_or("");
+                    if v.trim().is_empty() {
+                        errors.push(format!("{}: {rid} 缺必填字段 {k}", p.display()));
+                    }
+                }
+                let v = r.get("verdict").and_then(|x| x.as_str()).unwrap_or("");
+                if !NOTE_VERDICTS.contains(&v) {
+                    errors.push(format!("{}: {rid} verdict '{v}' 不在枚举里", p.display()));
+                }
+            }
+            if !d.join(format!("{id}.md")).exists() {
+                warns.push(format!("{}: 缺人读视图 {id}.md", p.display()));
+            }
+        }
+    }
+    if as_json {
+        let data = json!({
+            "dir": d.display().to_string(),
+            "n_files": n_files, "n_records": n_rec,
+            "errors": errors, "warns": warns,
+        });
+        println!("{}", emit::ok("alpha note check", &data));
+    } else {
+        out(&format!(
+            "因子研究记录体检　{} 个文件 / {} 条记录（目录 {}）",
+            n_files,
+            n_rec,
+            d.display()
+        ));
+        for w in &warns {
+            out(&format!("  [WARN] {w}"));
+        }
+        for e in &errors {
+            out(&format!("  [FAIL] {e}"));
+        }
+        out(&format!(
+            "结果：{}",
+            if errors.is_empty() { "PASS" } else { "FAIL" }
+        ));
+    }
+    if !errors.is_empty() {
+        return Err(format!("rejected: 因子研究记录体检不过（{} 条 FAIL）", errors.len()).into());
+    }
+    Ok(())
 }
 
 /// `alpha corr`（A4，2026-10-10）：读 run 的 `ic_series/*.csv` ⇒ **IC 序列相关矩阵**。
@@ -4450,6 +5252,16 @@ fn cmd_show(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
     let outcome = gate(def);
     let canonical = parse_expr(&def.formula_text).ok().map(|e| to_text(&e));
+    // 研究记录（2026-10-12）：show 里带一眼可见的"研究过没有、结论是什么"，
+    // 省得每次都要另开 alpha note show。缺记录不是错误（返回 n=0）。
+    let nrecs = load_notes(&zoo_dir, &def.id)?;
+    let latest = nrecs.last();
+    let research = json!({
+        "n": nrecs.len(),
+        "latest_verdict": latest.and_then(|r| r.get("verdict")).and_then(|x| x.as_str()),
+        "latest_at": latest.and_then(|r| r.get("recorded_at")).and_then(|x| x.as_str()),
+        "file": note_path(&zoo_dir, &def.id).display().to_string(),
+    });
 
     if as_json {
         let data = json!({
@@ -4473,6 +5285,7 @@ fn cmd_show(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "file": def.file,
             "line": def.line,
             "gate": {"errors": outcome.errors, "warns": outcome.warns},
+            "research": research,
         });
         println!("{}", emit::ok("alpha show", &data));
     }
@@ -4517,6 +5330,27 @@ fn cmd_show(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
     if !brief && !def.source.is_empty() {
         out(&format!("  出处      {}", def.source));
+    }
+    if nrecs.is_empty() {
+        out(&format!(
+            "  研究记录  0 条（md_tools alpha note add --alpha {} --window ... --test ... --finding ...）",
+            def.id
+        ));
+    } else {
+        out(&format!(
+            "  研究记录  {} 条　最新 {} @ {}",
+            nrecs.len(),
+            research["latest_verdict"].as_str().unwrap_or("-"),
+            fmt_stamp(research["latest_at"].as_str().unwrap_or("-"))
+        ));
+        for r in &nrecs {
+            out(&format!(
+                "            {}　[{}]　{}",
+                fmt_stamp(r.get("recorded_at").and_then(|x| x.as_str()).unwrap_or("-")),
+                r.get("verdict").and_then(|x| x.as_str()).unwrap_or("-"),
+                note_headline(r, 70)
+            ));
+        }
     }
     for e in &outcome.errors {
         out(&format!("  ✗ {e}"));
@@ -4861,6 +5695,67 @@ mod tests {
             "{:?}",
             o.errors
         );
+    }
+
+    // ── 因子研究记录（alpha note，2026-10-12）────────────────────────────
+
+    #[test]
+    fn note_verdicts_are_a_closed_set() {
+        // verdict 是 --verdict 过滤/体检的枚举依据，改动必须显式（不能悄悄加值）
+        assert_eq!(NOTE_VERDICTS, &["usable", "watch", "rejected", "pending"]);
+    }
+
+    #[test]
+    fn trunc_dw_never_exceeds_budget_and_counts_cjk_as_two() {
+        // 8 个汉字 = 16 显示宽度，预算 10 ⇒ 必须截断（用 len() 会以为只有 8、不截）
+        let s = trunc_dw("因子研究记录功能测试", 10);
+        assert!(disp_width(&s) <= 10, "{s} 宽度 {}", disp_width(&s));
+        assert!(s.ends_with('…'));
+        // 预算够就原样返回、不加省略号
+        assert_eq!(trunc_dw("abc", 10), "abc");
+        assert_eq!(trunc_dw("  前后空白  ", 20), "前后空白");
+    }
+
+    #[test]
+    fn fmt_stamp_renders_human_readable_utc() {
+        assert_eq!(fmt_stamp("20261012T001117515Z"), "2026-10-12 00:11Z");
+        // 认不出就原样返回（不猜）
+        assert_eq!(fmt_stamp("-"), "-");
+        assert_eq!(fmt_stamp("20261012"), "20261012");
+    }
+
+    #[test]
+    fn render_note_md_carries_the_three_mandatory_sections() {
+        let recs = vec![json!({
+            "schema": 1, "rid": "x_1#1", "alpha_id": "x_1",
+            "recorded_at": "20261012T001117515Z", "recorded_by": "t",
+            "window": "池A 2022~2026", "test": "跑了什么", "finding": "得出什么",
+            "verdict": "usable", "tags": ["payoff"],
+            "evidence": ["报告/x.md"], "metrics": {"payoff": 1.68},
+        })];
+        let md = render_note_md("x_1", &recs);
+        for k in [
+            "数据范围",
+            "测试",
+            "结论",
+            "池A 2022~2026",
+            "跑了什么",
+            "得出什么",
+        ] {
+            assert!(md.contains(k), "缺 {k}：\n{md}");
+        }
+        assert!(md.contains("2026-10-12 00:11Z"));
+        assert!(md.contains("payoff=1.68"));
+        // 空表也要给出可执行的下一步，而不是空白文件
+        let empty = render_note_md("x_1", &[]);
+        assert!(empty.contains("暂无记录") && empty.contains("alpha note add"));
+    }
+
+    #[test]
+    fn note_headline_falls_back_when_finding_missing() {
+        // 不是 Value::Object 时不许 panic、也不许伪造内容
+        assert_eq!(note_headline(&json!("just a string"), 40), "");
+        assert_eq!(note_headline(&json!({"finding": "短结论"}), 40), "短结论");
     }
 
     #[test]

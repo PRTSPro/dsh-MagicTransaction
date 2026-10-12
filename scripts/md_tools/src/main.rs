@@ -14,6 +14,7 @@ mod emit;
 mod ind;
 mod kb;
 mod lake;
+mod rep;
 mod status;
 
 use duckdb::Connection;
@@ -21,6 +22,7 @@ use serde_json::json;
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::Path;
+use std::process::ExitCode;
 
 pub(crate) fn out(s: &str) {
     let mut f = std::io::stderr().lock();
@@ -52,6 +54,10 @@ fn classify(msg: &str) -> (&'static str, u8) {
         ("bad_args", 2)
     } else if msg.starts_with("rejected:") {
         ("rejected", 1)
+    } else if msg.starts_with("no_data:") {
+        // 2026-10-12 研报域新增：no_data 是**业务状态**（如"该日汇总还没生成"），
+        // 不是内部错误 —— CLI接口规范 §2 表里它就是 rc=1（此前无人产此前缀，故缺这条）。
+        ("no_data", 1)
     } else {
         let low = msg.to_ascii_lowercase();
         if msg.contains("另一个程序") || low.contains("lock") {
@@ -88,7 +94,7 @@ pub(crate) fn harden(conn: &Connection) -> Result<(), duckdb::Error> {
 pub(crate) const LOCAL_NOW_SQL: &str = "CAST(now() AS TIMESTAMP) + INTERVAL 8 HOUR";
 
 fn usage_text() -> String {
-    "usage: md_tools <build-biz | build-ind | query-ind | archive-month | status | crypto | lake-maintain | alpha | backup> [...]
+    "usage: md_tools <build-biz | build-ind | query-ind | archive-month | status | crypto | rep | lake-maintain | alpha | backup> [...]
   子命令级帮助：md_tools <子命令> --help（打印本用法并退出 0；2026-09-30 审计 P1-5 新增）
   build-biz     --full | --date YYYYMMDD | --auto [--force] [--lake] [--db DB] [--raw DIR] [--fac GLOB] [--json]
                 (--auto: 自愈补做 P = 事实层日期 − import_log 日期,幂等;--lake: 双写 DuckLake 并行观察期)
@@ -115,6 +121,17 @@ fn usage_text() -> String {
                 overview [--symbols A,B] [--json]      加密市场总览面板（辅助功能）
                 (加密独立成域：UTC 时间口径，与 A 股 Asia/Shanghai 交易日正交；
                  资金费年化 = per-8h 费率 ×3×365；纯只读不联网，落地走 scripts/v2/落地/加密日更.py)
+  rep           status   [--json] [--cadence-hours N]  研报数据层水位/账本/派生覆盖（第 8 个在役库 ducklake_rep）
+                query    [--date D | --start D --end D] [--category C] [--org S]
+                         [--code 600176] [--rating-dir 首次|上调|下调|维持|未知]
+                         [--theme T] [--limit N(30)] [--json]
+                                                       查研报（按发布日 DESC；--theme 只按该主题当日）
+                summary  --date D [--window N(1)] [--json]
+                                                       读 rep_sum\\<日期>.json 日汇总（人读表 / 原样透传 JSON）
+                find     --keyword K [--limit N(20)] [--json]
+                                                       关键词检索（title/stock_name/org_sname/ts_code，未命中 rc=1）
+                (研报独立成域：按**发布日** pub_date 推进，周末/假期本就没有研报 ⇒ status 只报不判；
+                 纯只读不联网，落地走 scripts/v2/落地/研报日更.py、派生与汇总走 研报汇总.py)
   lake-maintain [--key biz|fin|idx|pools|ind|bt|all] [--keep-snapshots N] [--dry-run] [--json]
                 (DuckLake 生命周期维护：过期旧快照 + 清理无引用数据文件；日更收尾跑)
   alpha         list  [--zoo Z] [--theme T] [--universe U] [--limit N] [--zoo-dir D] [--json]
@@ -143,8 +160,18 @@ fn usage_text() -> String {
                 picks   --alpha ID [--run RUN] [--side top|bottom] [--n N] [--date D] [--diff]
                         [--out-dir D] [--json]  照单执行的持仓清单（读 run 的 holdings/*.csv）；
                                                  --diff 给与前一期的**同口径**新增/移出
+                note    add --alpha ID --window W --test T --finding F [--verdict V]
+                        [--tag T]... [--evidence P]... [--metrics JSON] [--by NAME] [--run ID]
+                        [--json]        记一条**因子研究记录**（三段必填：数据范围/测试/结论）
+                        list [--alpha ID] [--verdict V] [--tag T] [--limit N] [--json]
+                        show <alpha_id> [--json]        某因子的全部研究记录
+                        check [--json]                  台账结构体检（解析/必填/因子存在/rid 唯一）
+                        rm --alpha ID --rid RID [--yes] 纠错删除（缺省 dry-run）
+                                                正本 = <zoo>/notes/<alpha_id>.jsonl（只增不改，
+                                                随注册表入库）；人读视图 = 同目录 .md（自动重生成）；
+                                                alpha show 会带出记录数与最新结论
                 (因子(alpha)研究系统：DSL + 注册表 + 静态门 + 算子核（OPSET 0.3.2-s5）+ 金标对拍
-                 + 算子边界 oracle（50 例 / 38 算子）+ 面板装配 + bench/compare + run 台账；
+                 + 算子边界 oracle（50 例 / 38 算子）+ 面板装配 + bench/compare + run 台账 + 研究记录；
                  --smoke 在确定性合成面板(20×300，非真数据)上真跑一遍；
                  **视图**：不带前缀的价类列（open/high/low/close/vwap）一律后复权；
                  raw_*（含 raw_vwap）= 原始价，raw_x = x/adj_factor；
@@ -517,6 +544,15 @@ pub(crate) const LAKES: &[LakeSpec] = &[
         catalog: "ducklake:sqlite:E:/A-data/ducklake_ann/catalog.db",
         data: "E:/A-data/ducklake_ann/data",
         alias: "ann",
+        legacy: None,
+    },
+    // rep：研报域（2026-10-12 新增，第 8 个在役库；独立成域）。
+    // 东财研报中心按日全市场枚举 + 正文 markdown 存档索引（文件在 E:\A-data\rep_md\）。
+    LakeSpec {
+        key: "rep",
+        catalog: "ducklake:sqlite:E:/A-data/ducklake_rep/catalog.db",
+        data: "E:/A-data/ducklake_rep/data",
+        alias: "rep",
         legacy: None,
     },
 ];
@@ -1274,7 +1310,31 @@ fn cmd_mirror_legacy(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     Ok(())
 }
 
-fn main() {
+/// 进程入口：**先接统一日志**（契约 .agents\docs\日志系统.md §4.2）。
+///
+/// 三处接入：init（幂等、永不 panic、失败降级 console）→ 一条 info（含子命令名）→
+/// 返回前 finish(rc)（写 run.finish：rc/dur_ms/各级计数，flush）。
+///
+/// 为什么把原 main 主体挪进 real_main：原主体在 --help / 未知子命令 / 出错三条分支上直接
+/// std::process::exit（跳过一切收尾），而这三条正是**最常被驱动的**（md_tools help、bad_args）；
+/// 改成返回 i32 后所有分支都过 finish(rc)。机器接口（stdout envelope）与人读文本**逐字节不变**，
+/// 退出码也不变。
+///
+/// ⚠️ 各子命令模块内仍有个别 std::process::exit（alpha/kb/lake/status/backup，不在本次改动
+/// 范围）—— 那些路径不会写 run.finish，在日志里就是「未收尾的 run」（§2.6：未收尾本身是
+/// 重要信号，logs stats 会单列 unfinished）。
+fn main() -> ExitCode {
+    // ⚠️ 只 init/finish，**不打任何 console 行**（2026-10-12 实测修正）：Rust 侧人读走 stderr，
+    // 多打一行就破坏「接入后输出逐字节不变」的承诺 —— sim_train 的 tests/human_contract.rs
+    // 正是把 stdout+stderr 与 golden 逐字节比对，接入时多的一行直接让它 rc=101。
+    // 子命令名不丢：run.start 的 data.argv 已含它，logs list 也按 logger/command 显示。
+    adata_log::init("md_tools");
+    let rc = real_main();
+    adata_log::finish(rc);
+    ExitCode::from(rc as u8)
+}
+
+fn real_main() -> i32 {
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("").to_string();
     let rest: Vec<String> = args.iter().skip(2).cloned().collect();
@@ -1283,7 +1343,7 @@ fn main() {
     // 参数面只能读 usage 全文或源码；现统一打 usage 并退出 0。
     if rest.iter().any(|a| a == "--help" || a == "-h") {
         out(&format!("帮助：md_tools {cmd}\n{}", usage_text()));
-        std::process::exit(0);
+        return 0;
     }
     let r = match cmd.as_str() {
         "build-biz" => cmd_build_biz(&rest),
@@ -1293,6 +1353,7 @@ fn main() {
         "mirror" => cmd_mirror(&rest),
         "status" => status::cmd_status(&rest),
         "crypto" => crypto::cmd_crypto(&rest),
+        "rep" => rep::cmd_rep(&rest),
         "kb" => kb::cmd_kb(&rest),
         "lake-maintain" => lake::cmd_lake_maintain(&rest),
         "alpha" => alpha::cmd_alpha(&rest),
@@ -1326,7 +1387,7 @@ fn main() {
                     emit::fail(&cmd, "bad_args", &format!("未知子命令 {cmd}"))
                 );
             }
-            std::process::exit(2);
+            return 2;
         }
     };
     if let Err(e) = r {
@@ -1339,11 +1400,13 @@ fn main() {
             let clean = msg
                 .strip_prefix("bad_args: ")
                 .or_else(|| msg.strip_prefix("rejected: "))
+                .or_else(|| msg.strip_prefix("no_data: "))
                 .unwrap_or(&msg);
             println!("{}", emit::fail(&cmd, code, clean));
         }
-        std::process::exit(exit as i32);
+        return exit as i32;
     }
+    0
 }
 
 #[cfg(test)]

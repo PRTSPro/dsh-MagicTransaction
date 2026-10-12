@@ -4,6 +4,15 @@ import re
 import sys
 from pathlib import Path
 
+# stdout/stderr 强制 UTF-8（2026-10-12，与 _cli.py / 门禁.py 同款）：质检脚本大量打印 ✓/✗/⚠，
+# 而 Windows 管道/重定向下默认是 locale(cp936) ⇒ UnicodeEncodeError 崩在判据之前
+# （实测：日志质检.py 裸 GBK 控制台跑不出来，加 PYTHONIOENCODING 才行）。
+for _stream_enc in (sys.stdout, sys.stderr):
+    try:
+        _stream_enc.reconfigure(encoding="utf-8", errors="replace")   # type: ignore[union-attr]
+    except Exception:                                                 # noqa: BLE001
+        pass
+
 V2 = Path(r"E:\A-data\parquet_v2")                 # v2 事实层根
 V2_GLOB = "E:/A-data/parquet_v2/1min/**/*.parquet"
 
@@ -17,8 +26,52 @@ RESULT_DIR = Path(r"E:\A-data\_state\质检")
 SEED = 20260918
 
 
+# ---- 统一日志（2026-10-12）：质检脚本的人读行（out）同时落盘 logs\（契约 .agents\docs\日志系统.md）
+# 这样 T1~T10 / 健康检查 / 池库体检 / 加密质检 / 公告质检 / 研报质检 … 无需逐个改就有了 run 账本。
+# 惰性建立：只 print 不落盘的脚本（纯计算）不必为它开文件；命令名取调用方脚本名。
+# ⚠️ 必须**导入即建立**（不能等第一次 out() 再惰性建）：脚本收尾写的是 sys.exit(main())，
+# 而 Python 求值顺序是「先解析 sys.exit，再算 main()」—— 惰性建立时解析到的是**内建 exit**，
+# 于是 patch 装上了却从未被调用，那些脚本会永远显示"未收尾"（2026-10-12 实测踩了这个坑）。
+# 模块级建立 ⇒ sys.exit 早在 __main__ 那一行求值前就已打补丁。
+_OUT_LOGGED = 0
+_OUT_CAP = 20000          # 人读行上限：超过就不再落盘（防 T1~T10 的大量表格把日志撑爆）
+try:
+    import sys as _sys_log
+    _sys_log.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from 日志 import setup as _日志setup
+    _LOG = _日志setup(Path(_sys_log.argv[0]).name if _sys_log.argv and _sys_log.argv[0] else "质检")
+except Exception:                                                # noqa: BLE001 -- fail-open：没日志也要能跑
+    _LOG = False
+
+
+def _log():
+    return _LOG
+
+
+def run_log(fn, *args, **kw):
+    """收尾包装（2026-10-12）：给 "raise SystemExit(main())" 型脚本一行接入 rc 落账。
+
+    ⚠️ 为什么需要它：`raise SystemExit(...)` **绕过** `sys.exit` 补丁（补丁只截 sys.exit 调用），
+    于是那些脚本会被记成"未收尾"（把真崩溃淹没在噪声里）。`_LOG` 不可用时原样调用（fail-open）。
+    """
+    if not _LOG:
+        return fn(*args, **kw)
+    return _LOG.run(fn, *args, **kw)
+
+
 def out(msg=""):
+    global _OUT_LOGGED
     print(msg, flush=True)
+    lg = _log()
+    if lg and _OUT_LOGGED < _OUT_CAP:
+        _OUT_LOGGED += 1
+        try:
+            lg.info(msg, quiet=True)                             # quiet：人读那行已由上面的 print 出
+            if _OUT_LOGGED == _OUT_CAP:
+                lg.warn("人读行已达 %d 条上限，后续不再落盘（人读输出不受影响）" % _OUT_CAP,
+                        event="out.cap", quiet=True)
+        except Exception:                                        # noqa: BLE001
+            pass
 
 
 def scan_parquet_files(root: Path):

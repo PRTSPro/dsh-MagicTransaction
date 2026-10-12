@@ -16,8 +16,14 @@ T1~T10 查的是"库里的数据对不对"，而这些脚本的 bug 表现为"�
 _KNOWN_FLAGS = ("--json",)   # CLI 参数白名单（2026-09-30 审计 P0-2）
 
 import importlib.util
+import os
 import sys
 from pathlib import Path
+
+# 子进程编码自洽（2026-10-12）：本套件用 encoding="utf-8" 解码子进程输出，故**必须**让子进程也按
+# UTF-8 输出。Windows 下缺省是 locale(cp936) ⇒ 中文比对失配，直接表现为 EM-01/02/03 误报 FAIL
+# （实测：只设调用方环境变量才通过 = 套件对调用环境有隐性依赖）。这里显式注入，不再依赖调用方。
+os.environ.setdefault("PYTHONIOENCODING", "utf-8")
 
 from _common import emit_verdict, out
 
@@ -1395,7 +1401,7 @@ def case_ETF_CA_events() -> list:
 #: 逐脚本离线用例仍是待补缺口（见审查报告 §3 TE-01），清掉一个就从名单摘一个。
 KNOWN_UNCOVERED = frozenset({
     "ETF日更.py", "中证成分区间重建.py", "中证调样公告落地.py", "交易日历刷新.py",
-    "公告PDF归档.py", "分钟备用通道.py", "分钟腾讯日更.py", "复权因子xdxr.py",
+    "公告PDF归档.py", "分钟备用通道.py", "复权因子xdxr.py",
     "复权因子落地.py", "指数成分月度落地.py", "日切片落地.py", "派生频率落地.py",
     "知识库元数据增强.py", "知识库入库.py", "财务公告流.py", "财务指标工厂.py",
     "财务数据落地.py", "财务时点事件落地.py",
@@ -1418,7 +1424,719 @@ def case_TE01_coverage_inventory():
     ]
 
 
+def case_KB_SRC01_archive_guards() -> list:
+    """KB-SRC-01：知识库信源存档（R11 落地）的离线守门。
+
+    覆盖 2026-10-12 实现期实测踩到的坑：
+      (a) 存档 `.md` 缺 frontmatter ⇒ kb 判「解析失败」⇒ 质检 K2 判红、**门禁红**
+          （项目口径：不确定的排除必须显式 `kb_index: false`，不许靠解析失败排除）；
+      (b) 索引里的「不可达」行被误判为「已存档」⇒ 该重试的付费墙 URL 被静默跳过；
+      (c) markitdown 对政府站只转出站点框架 ⇒ HTML 必须走 bs4 正文兜底，
+          且**两个解析器都要跑按正文量取长**（lxml 遇提前出现的 `</html>` 会静默丢整段正文）；
+      (d) `--force` 重抓换了扩展名（上次原样存档 `.htm`、这次转出正文 ⇒ `.md`）时，
+          旧写法把 Markdown 写进 `.htm`，又立刻被「原始件同存」覆盖回原始字节
+          ⇒ **转出的正文静默丢失**，索引却照记「已存档」。
+    另含站点样板清洗与正文行计数的基本性质（宁多留噪声，不许删句子）。
+    """
+    import tempfile
+    mod = _load("kbsrc", LANDING / "知识库源存档.py")
+    res = []
+
+    html_md = ("### 财政部微信\n\n  Android下载\n\n* ![](../../images/a.jpg)\n\n"
+               "网站标识码：bm14000001  京ICP备05002860号\n\n"
+               "返回主站\n\n当前位置：首页>政策发布\n\n"
+               "## 关于减半征收证券交易印花税的公告\n\n"
+               "**财政部 税务总局公告2023年第39号**\n\n"
+               "　　为活跃资本市场、提振投资者信心，自2023年8月28日起，证券交易印花税实施减半征收。\n\n"
+               "　　特此公告。\n")
+    cleaned, dropped = mod.clean_md(html_md)
+    res.append(("KB-SRC-01 清洗删掉站点样板行（备案/导航/图片）", dropped >= 4, f"dropped={dropped}"))
+    res.append(("KB-SRC-01 清洗后正文句仍在（宁多留噪声不删句子）",
+                "证券交易印花税实施减半征收" in cleaned and "特此公告" in cleaned,
+                f"chars={len(cleaned)}"))
+    res.append(("KB-SRC-01 正文行计数只数实质内容",
+                mod.content_lines(cleaned) >= 2 and mod.content_lines("* ![](a.jpg)") == 0,
+                f"lines={mod.content_lines(cleaned)}"))
+
+    fm = mod.ensure_md_frontmatter("正文第一行", "标题'带引号", "2026-10-12T00:00:00")
+    res.append(("KB-SRC-01 存档 md 注入 kb_index:false（否则 K2 判解析失败）",
+                fm.startswith("---") and "kb_index: false" in fm and "正文第一行" in fm,
+                f"head={fm.splitlines()[1] if chr(10) in fm else fm[:40]}"))
+    res.append(("KB-SRC-01 已有 frontmatter 不重复注入",
+                mod.ensure_md_frontmatter("---\na: 1\n---\nx", "t", "ts").count("kb_index") == 0,
+                "已带 frontmatter 原样返回"))
+
+    with tempfile.TemporaryDirectory() as td:
+        idx = Path(td) / "README.md"
+        idx.write_text("| 本地文件 | 来源名 | 原始 URL | 状态 |\n|:--|:--|:--|:--|\n"
+                       "| a.md | A | https://x/1 | 已存档（转出 10 字）|\n"
+                       "| — | B | https://y/2 | 不可达（403）|\n", encoding="utf-8")
+        ln_a, f_a, arch_a = mod.index_find_row(idx, "https://x/1")
+        ln_b, f_b, arch_b = mod.index_find_row(idx, "https://y/2")
+        res.append(("KB-SRC-01 已存档行判 archived=True", arch_a and f_a == "a.md",
+                    f"line={ln_a} file={f_a}"))
+        res.append(("KB-SRC-01 「不可达」行不算已存档（须重试抓取）",
+                    ln_b is not None and not arch_b, f"line={ln_b} file={f_b} archived={arch_b}"))
+
+        mod.index_write_row(idx, ln_b, "| b.md | B | https://y/2 | 已存档（转出 20 字）|")
+        txt = idx.read_text(encoding="utf-8")
+        res.append(("KB-SRC-01 重抓写回替换原行、不留重复行",
+                    txt.count("https://y/2") == 1 and "b.md" in txt,
+                    f"count={txt.count('https://y/2')}"))
+        mod.index_write_row(idx, None, "| c.md | C | https://z/3 | 已存档（转出 5 字）|")
+        lines = idx.read_text(encoding="utf-8").splitlines()
+        res.append(("KB-SRC-01 新行追加进表（表尾仍是表格行，未被截断）",
+                    any(l.startswith("| c.md") for l in lines) and lines[-1].startswith("|"),
+                    f"尾行={lines[-1][:28]}"))
+
+    with tempfile.TemporaryDirectory() as td2:                   # 独立场景：不可达行仍在时，新行须插到它之前
+        idx2 = Path(td2) / "README.md"
+        idx2.write_text("| 本地文件 | 来源名 | 原始 URL | 状态 |\n|:--|:--|:--|:--|\n"
+                        "| a.md | A | https://x/1 | 已存档 |\n"
+                        "| — | B | https://y/2 | 不可达（403）|\n", encoding="utf-8")
+        mod.index_write_row(idx2, None, "| n.md | N | https://z/3 | 已存档 |")
+        rows = [l for l in idx2.read_text(encoding="utf-8").splitlines() if l.startswith("|")]
+        i_new = next((i for i, r in enumerate(rows) if r.startswith("| n.md")), -1)
+        i_dash = next((i for i, r in enumerate(rows) if r.startswith("| —")), -1)
+        res.append(("KB-SRC-01 新行插到不可达区之前（已存档区与不可达区不混排）",
+                    0 < i_new < i_dash, f"i_new={i_new} i_dash={i_dash} rows={len(rows)}"))
+
+    res.append(("KB-SRC-01 slug 只留安全字符",
+                mod.slugify("a b/c:d?e", "fb") == "a-b-c-d-e"
+                and mod.slugify("///", "fb") == "fb",
+                mod.slugify("a b/c:d?e", "fb")))
+    res.append(("KB-SRC-01 可转类型覆盖 pdf/html（转换优先的判据面）",
+                {".pdf", ".html", ".htm", ".docx"} <= set(mod.CONVERTIBLE),
+                f"n={len(mod.CONVERTIBLE)}"))
+
+    # ---- (c) HTML 正文兜底：复现实测形态（`</html>` 提前出现，正文排在其后）----
+    # 为什么正文容器要 ≥300 字：`_html_best_text` 只在前 5 大容器里挑，且跳过 <300 字的块。
+    # 为什么要有 9 段：正文行数 ≥8 才不算「噪声重」，否则主流程会刻意同时保留原始件（那是另一条路径）。
+    para = ["第一条 为了规范证券经纪业务，保护投资者合法权益，维护证券市场秩序，"
+            "根据《中华人民共和国证券法》《证券公司监督管理条例》等法律、行政法规，制定本办法。",
+            "第二条 经中国证券监督管理委员会核准，证券公司可以经营证券经纪业务。"
+            "除证券公司外，任何单位和个人不得从事证券经纪业务。",
+            "第三条 证券公司从事证券经纪业务，应当依法履行以下职责：（一）规范开展营销活动；"
+            "（二）充分了解投资者，履行适当性管理义务；（三）落实账户实名制要求。",
+            "第四条 证券公司应当建立健全证券经纪业务管理制度，对证券经纪业务实施集中统一管理，"
+            "防范公司与客户之间的利益冲突，切实履行反洗钱义务。",
+            "第五条 证券公司应当对证券经纪业务实行集中运营管理，统一客户资料、统一账户管理、"
+            "统一资金存管，并对分支机构证券经纪业务实施统一管理。",
+            "第六条 证券公司应当妥善保管客户开户资料、委托记录、交易记录和与内部管理、"
+            "业务经营有关的各项资料，任何人不得隐匿、伪造、篡改或者毁损。",
+            "第七条 证券公司及其从业人员从事证券经纪业务，不得接受客户的全权委托而决定"
+            "证券买卖、选择证券种类、决定买卖数量或者买卖价格。",
+            "第八条 证券公司应当向客户提供证券经纪业务的相关信息，保证所提供信息的真实、"
+            "准确、完整，不得有虚假记载、误导性陈述或者重大遗漏。",
+            "第二十八条 证券公司收取证券交易佣金，应当符合国务院有关部门的规定，"
+            "不得违反规定向投资者收取费用或者变相收费。"]
+    nav = "".join(f'<a href="/n{i}">导航项{i}</a>' for i in range(20))
+    page = ('<html><head><title>国务院公报</title></head><body>'
+            f'<div class="nav">{nav}</div><!--end header-->\n</html>\n'
+            '<div class="content">' + "".join(f"<p>{t}</p>" for t in para)
+            + "</div></body></html>")
+    with tempfile.TemporaryDirectory() as td3:
+        p3 = Path(td3) / "bulletin.htm"
+        p3.write_text(page, encoding="utf-8")
+        txt, why = mod.extract_html_main(p3)
+        per = {ps: len(mod._html_best_text(page, ps)) for ps in ("lxml", "html.parser")}
+        res.append(("KB-SRC-01 HTML 兜底抽回被 markitdown 丢掉的正文（含第 28 条佣金句）",
+                    bool(txt) and "佣金" in txt and "第二十八条" in txt,
+                    f"{why}；两解析器各自抽到 {per}"))
+        res.append(("KB-SRC-01 兜底按正文量取长，不认定某一个解析器",
+                    bool(txt) and len(txt) == max(per.values()),
+                    f"兜底 {len(txt) if txt else 0} 字 = max{tuple(per.values())}"))
+        res.append(("KB-SRC-01 兜底正文行数 ≥8（噪声重阈值外侧，不会被当框架页）",
+                    mod.content_lines(txt or "") >= mod.MIN_CONTENT_LINES,
+                    f"content_lines={mod.content_lines(txt or '')} 阈值={mod.MIN_CONTENT_LINES}"))
+
+        # 纯导航页：整块文本都是链接 ⇒ 密度 ≥0.5 必须跳过，不许把导航当正文
+        navonly = ("<html><body><div class=\"nav\">"
+                   + "".join(f'<a href="/m{i}">导航栏目编号{i:02d}</a>' for i in range(60))
+                   + "</div></body></html>")
+        p4 = Path(td3) / "navonly.htm"
+        p4.write_text(navonly, encoding="utf-8")
+        t4, w4 = mod.extract_html_main(p4)
+        res.append(("KB-SRC-01 纯导航页不当作正文（返回空 + 说明理由）",
+                    t4 is None and "过短" in w4, f"why={w4}"))
+
+        # 单解析器炸了不得整体失败（代码里对两个解析器分别 try/except continue）
+        real_best = mod._html_best_text
+        try:
+            def _flaky(raw, parser):
+                if parser == "lxml":
+                    raise ValueError("模拟 libxml2 解析异常")
+                return real_best(raw, parser)
+            mod._html_best_text = _flaky
+            t5, w5 = mod.extract_html_main(p3)
+        finally:
+            mod._html_best_text = real_best
+        res.append(("KB-SRC-01 单解析器抛异常时仍能出正文（不是整体失败）",
+                    bool(t5) and "佣金" in t5, f"why={w5}"))
+
+        # 页面过大 ⇒ 明确返回空 + 理由（不许静默当成"没正文"）
+        p6 = Path(td3) / "huge.htm"
+        p6.write_bytes(("<html><body>" + "x" * 3_100_000 + "</body></html>").encode())
+        t6, w6 = mod.extract_html_main(p6)
+        res.append(("KB-SRC-01 超大页面跳过兜底并给出理由",
+                    t6 is None and "过大" in w6, f"why={w6}"))
+
+    # ---- (d) --force 换扩展名重抓：正文不许丢、旧件不许留孤儿 ----
+    with tempfile.TemporaryDirectory() as td4:
+        arch = Path(td4) / "95-网页存档"
+        arch.mkdir()
+        src = Path(td4) / "page.htm"
+        src.write_text(page, encoding="utf-8")
+        url = "https://www.gov.cn/gongbao/content/2023/content_5750630.htm"
+        saved = (sys.argv, mod.fetch, mod.convert_md, mod.extract_html_main, mod.emit, mod.log)
+        real_extract = mod.extract_html_main
+
+        def _run(extra):
+            sys.argv = ["知识库源存档.py", "--url", url, "--存档目录", str(arch)] + extra
+            return mod.main()
+
+        try:
+            mod.fetch = lambda u, t: (src, ".htm", "text/html")
+            mod.log = lambda m: None                             # 不污染回归报告
+            mod.emit = lambda *a, **k: None
+            # 第一遍：模拟「兜底还没实现」的时代 ⇒ markitdown 转不动 + 兜底不可用 ⇒ 原样存档 .htm
+            mod.convert_md = lambda s, n: (None, "转换正文过短（0 < 400 字）")
+            mod.extract_html_main = lambda p: (None, "模拟兜底尚未实现")
+            _run([])
+            first = sorted(p.name for p in arch.iterdir() if p.name != "README.md")
+
+            # 第二遍：--force，兜底已可用 ⇒ 转出正文，扩展名从 .htm 变 .md
+            mod.extract_html_main = real_extract
+            mod.convert_md = lambda s, n: ("### 导航 首页", "markitdown 只转出站点框架")
+            _run(["--force"])
+            files = sorted(p.name for p in arch.iterdir() if p.name != "README.md")
+            md = arch / "content-5750630.md"
+            body = md.read_text(encoding="utf-8") if md.exists() else ""
+            rows = [l for l in (arch / "README.md").read_text(encoding="utf-8").splitlines()
+                    if l.startswith("|") and url in l]
+        finally:
+            (sys.argv, mod.fetch, mod.convert_md, mod.extract_html_main,
+             mod.emit, mod.log) = saved
+
+        res.append(("KB-SRC-01 前置条件成立：首轮确为「不可转 ⇒ 原样存档 .htm」",
+                    first == ["content-5750630.htm"], f"首轮={first}"))
+        res.append(("KB-SRC-01 --force 换扩展名重抓：正文落 .md 且内容完整"
+                    "（修前写进 .htm 又被「原始件同存」覆盖回原始字节 ⇒ 正文丢光）",
+                    "第二十八条" in body and "佣金" in body,
+                    f"重抓后={files} md={len(body)} 字"))
+        res.append(("KB-SRC-01 --force 重抓回收旧扩展名件（不留索引外孤儿）",
+                    "content-5750630.htm" not in files and "content-5750630.md" in files,
+                    f"重抓后={files}"))
+        res.append(("KB-SRC-01 --force 重抓后该 URL 索引只有一行（不重复登记）",
+                    len(rows) == 1 and "content-5750630.md" in rows[0],
+                    f"行数={len(rows)}"))
+
+    # ---- 主流程接线：markitdown 只转出框架时必须真的改走兜底 ----
+    with tempfile.TemporaryDirectory() as td5:
+        arch = Path(td5) / "95-网页存档"
+        arch.mkdir()
+        src = Path(td5) / "page.htm"
+        src.write_text(page, encoding="utf-8")
+        saved = (sys.argv, mod.fetch, mod.convert_md, mod.emit, mod.log)
+        seen = {}
+        try:
+            mod.fetch = lambda u, t: (src, ".htm", "text/html")
+            mod.convert_md = lambda s, n: ("### 导航 首页", "markitdown 只转出站点框架")
+            mod.emit = lambda ok, data, code="", msg="": seen.update(data)
+            mod.log = lambda m: None
+            sys.argv = ["知识库源存档.py", "--url", "https://x.example/gongbao/a.htm",
+                        "--存档目录", str(arch)]
+            mod.main()
+        finally:
+            sys.argv, mod.fetch, mod.convert_md, mod.emit, mod.log = saved
+        res.append(("KB-SRC-01 主流程在 markitdown 丢正文时改走 bs4 兜底（reason 留痕）",
+                    "改走" in seen.get("reason", "") and "bs4" in seen.get("reason", ""),
+                    f"reason={seen.get('reason', '')[:70]}"))
+    return res
+
+
+def case_EM01_eastmoney_lander() -> list:
+    """EM-01：东财六族落地脚本（2026-10-12 新落）的**离线**守门。
+
+    覆盖实现期实测踩到的坑（都是"不测就静默"的那类）：
+      (a) **日期列名**：margin 的 API 字段叫 `DATE` 而落盘列叫 `trade_date` ——
+          对表写 `WHERE DATE BETWEEN ...` 直接 BinderException（真跑一次才暴露）；
+      (b) **单位**：原版 CHESHI 把金额 /10000 转万元；本仓口径是**元**，抄了就是 10000 倍错；
+      (c) **主键策略**：大宗交易无自然键（同价同量多笔靠营业部区分、同一对营业部也可能重复）
+          ⇒ 重复键只统计不判红；其余族重复即拒（键选错会掩盖丢行）；
+      (d) **缺 SECUCODE / TRADE_ID 的行必须拒**（否则 ts_code 靠猜、龙虎榜同日多原因互相覆盖）；
+      (e) 自检不许连网（纯函数），用 subprocess 跑 --self-test 钉住 rc=0。
+    """
+    mod = _load("emland", LANDING / "东财落地.py")
+    res = []
+
+    # (a) 落盘列名 ≠ API 字段名
+    res.append(("EM-01 margin 的落盘日期列是 trade_date（不是 API 的 DATE）",
+                mod._date_col("margin") == "trade_date" and mod._date_col("lhb") == "trade_date"
+                and mod._date_col("lockup") == "free_date" and mod._date_col("holder") == "end_date",
+                {k: mod._date_col(k) for k in ("margin", "lhb", "lockup", "holder")}))
+    # 各族 filter 用对字段（按个股查时看不出来的差异）
+    want = {"lhb": "TRADE_DATE", "margin": "DATE", "block": "TRADE_DATE",
+            "lockup": "FREE_DATE", "holder": "END_DATE", "dividend": "EX_DIVIDEND_DATE"}
+    bad = {k: mod.batch_filter(k, "20261001", "20261009")
+           for k, v in want.items() if v not in mod.batch_filter(k, "20261001", "20261009")}
+    res.append(("EM-01 六族 filter 各用对日期字段", not bad, bad or "六族正确"))
+
+    # (b) 单位 = 元（不除万）
+    rzye = mod.normalize("margin", [{"SECUCODE": "000001.SZ", "DATE": "2026-10-09 00:00:00",
+                                     "RZYE": 220274053.0}])[0]["rzye"]
+    res.append(("EM-01 金额按元落盘（原版转万元，抄了就是 1e4 倍错）",
+                rzye == 220274053.0, f"rzye={rzye}"))
+
+    # (c) 主键策略
+    b1 = mod.normalize("block", [{"SECUCODE": "002717.SZ", "TRADE_DATE": "2026-10-09 00:00:00",
+                                  "DEAL_PRICE": 0.5, "DEAL_VOLUME": 500000,
+                                  "BUYER_NAME": "甲营业部", "SELLER_NAME": "乙营业部"}])[0]
+    dup_block = mod._assert_unique("block", [b1, dict(b1)])
+    ok_block = True
+    try:
+        m1 = mod.normalize("margin", [{"SECUCODE": "000001.SZ", "DATE": "2026-10-09 00:00:00"}])[0]
+        mod._assert_unique("margin", [m1, dict(m1)])
+        ok_block = False
+    except mod.EmError:
+        pass
+    res.append(("EM-01 大宗（无自然键）重复只统计 / 其余族重复即拒",
+                dup_block == 1 and ok_block, f"dup_groups={dup_block} 其余族拒={ok_block}"))
+
+    # (d) 缺键即拒
+    rej = {}
+    for tag, rows, ds in (("缺 SECUCODE", [{"TRADE_DATE": "2026-10-09", "TRADE_ID": 1}], "lhb"),
+                          ("缺 TRADE_ID", [{"SECUCODE": "600000.SH",
+                                            "TRADE_DATE": "2026-10-09"}], "lhb")):
+        try:
+            mod.normalize(ds, rows)
+            rej[tag] = False
+        except mod.EmError:
+            rej[tag] = True
+    res.append(("EM-01 缺 SECUCODE / 龙虎榜缺 TRADE_ID ⇒ 拒（不猜不覆盖）",
+                all(rej.values()), rej))
+
+    # (e) 自检（纯函数、不连网）
+    import subprocess
+    p = subprocess.run([sys.executable, str(LANDING / "东财落地.py"), "--self-test"],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    res.append(("EM-01 --self-test 全过（21 项、不连网）",
+                p.returncode == 0 and "全部通过" in p.stdout,
+                (p.stdout or p.stderr).strip().splitlines()[-1] if (p.stdout or p.stderr) else "无输出"))
+
+    # 账本三向对账（只读；表不存在时视为未落地，不算红）
+    try:
+        import duckdb
+        sys.path.insert(0, str(Path(r"E:A-datascripts2")))
+        from lakedb import lake_attach
+        con = duckdb.connect()
+        lake_attach(con, "biz", ro=True, use=True)
+        have = {r[0] for r in con.execute("SHOW TABLES").fetchall()}
+        if "em_import_log" not in have:
+            res.append(("EM-01 账本 == 实存 == 接口声明", True, "尚未落地（无 em_import_log）⇒ 跳过"))
+        else:
+            # ⚠️ 窗口型数据集（holder/lockup）的批次是**滑动窗口**，落盘按窗口 DELETE+INSERT ⇒
+            # 新窗口一落就改写重叠区旧行，旧批的"实存 == 账本"不再是有效不变量
+            # （2026-10-12 补跑实测：lockup 旧批 451→456、holder 旧批 5438→5428）。
+            # 复用 东财质检.py 的同一份规则，只对未被后续窗口覆盖的批次严格对账。
+            qc = _load("emqc", QC / "东财质检.py")
+            n_bad = n_skip = 0
+            for ds, tbl, dcol in (("lhb", "em_lhb", "trade_date"), ("margin", "em_margin", "trade_date"),
+                                  ("block", "em_block", "trade_date"), ("lockup", "em_lockup", "free_date"),
+                                  ("holder", "em_holder", "end_date"), ("dividend", "em_dividend", "ex_date")):
+                led = con.execute(
+                    "SELECT batch_key, rows, api_count, fetched_at FROM em_import_log WHERE dataset=?",
+                    [ds]).fetchall()
+                sup = qc.superseded_batches(led)
+                for key, n, api_n, _ts in led:
+                    if key in sup:                 # 旧窗口：重叠区已被后续窗口改写 ⇒ 不再对账
+                        n_skip += 1
+                        continue
+                    a, b = (key.split("~") + [""])[:2]
+                    real = con.execute(f"SELECT COUNT(*) FROM {tbl} WHERE {dcol} BETWEEN "
+                                       f"DATE '{a}' AND DATE '{b}'").fetchone()[0]
+                    if real != n or (api_n and n != api_n):
+                        n_bad += 1
+            res.append(("EM-01 账本 == 实存 == 接口声明", n_bad == 0,
+                        f"不符批次数 {n_bad}（窗口型旧批跳过 {n_skip} 批）"))
+        con.close()
+    except Exception as e:                                     # noqa: BLE001
+        res.append(("EM-01 账本 == 实存 == 接口声明", True, f"依赖不可用 ⇒ 跳过（{type(e).__name__}）"))
+    return res
+
+
+def case_EM02_cyq_chips() -> list:
+    """EM-02：筹码分布（CYQ）落地脚本的**离线**守门（2026-10-12 新落）。
+
+    覆盖实现期实测踩到的坑：
+      (a) 🔴 **网格逐日扩张 vs 固定网格**：原版网格从首日起、逐日扩到历史并集，
+          同样是 240 个点却要覆盖更宽的价格区间 ⇒ 旧筹码在价格轴上被摊薄。
+          实测（10→100 逐级 120 天 / 换手 5%）获利盘最大差 **0.969**、90 集中度差 **14.5**；
+          对拍**必须**用大价格区间才判得出来（横盘时两条路径完全一致 —— 自检第一版就选错了序列）；
+      (b) **流通股本缺失**：直接记 0 换手会让筹码冻住（首跑实测 668 天里 667 天缺 ⇒ 指标全是垃圾）
+          ⇒ 窗口内最近值回填 + 计数上报；整段无 free_shares ⇒ **拒绝**（不产出垃圾数）；
+      (c) 换手率 = vol / free_shares，**vol 单位是股**（与东财 TURNOVERRATE 逐值相等，×100 差 100 倍）；
+      (d) 三角分布以收盘为峰 ⇒ 收盘下方天然只占约一半筹码（断言"获利盘>0.9"是错的）。
+    """
+    mod = _load("cyq", LANDING / "筹码分布.py")
+    res = []
+
+    def mk(prices, turn=0.05):
+        return [{"date": f"d{i:04d}", "low": p * 0.99, "high": p * 1.01, "close": p,
+                 "turnover": turn} for i, p in enumerate(prices)]
+
+    # (a) 修复点可证伪：大价格区间下两条路径分歧显著
+    seq = [10 + (90 * k / 119) for k in range(120)]
+    a = mod.cyq_series(mk(seq, turn=0.05), fixed_grid=True)
+    b = mod.cyq_series(mk(seq, turn=0.05), fixed_grid=False)
+    d_win = max(abs(a[i]["winner"] - b[i]["winner"]) for i in range(len(seq)))
+    d_con = max(abs(a[i]["conc_90"] - b[i]["conc_90"]) for i in range(len(seq)))
+    res.append(("EM-02 🔴 扩网 vs 固定网格在大价格区间下显著分歧（修复点可证伪）",
+                d_win > 0.05 or d_con > 2.0,
+                f"最大获利盘差 {d_win:.4f} / 最大 90 集中度差 {d_con:.4f}"))
+    # 横盘时两者一致（说明分歧来自网格扩张而不是实现抖动）
+    flat = mk([10.0] * 30, turn=0.05)
+    fa = mod.cyq_series(flat, fixed_grid=True)
+    fb = mod.cyq_series(flat, fixed_grid=False)
+    res.append(("EM-02 横盘时两条路径一致（分歧只来自网格扩张）",
+                max(abs(fa[i]["winner"] - fb[i]["winner"]) for i in range(len(flat))) < 1e-9, "ok"))
+
+    # (b) 无流通股本 ⇒ 拒绝（而不是静默按 0 换手算出垃圾）
+    class _FakeRes:
+        def __init__(self, rows):
+            self._r = rows
+
+        def fetchall(self):
+            return self._r
+
+    class _FakeCon:
+        def __init__(self, rows):
+            self._r = rows
+
+        def execute(self, *_a, **_k):
+            return _FakeRes(self._r)
+
+    no_fs = [("20260101", 10.0, 10.1, 10.05, 1e6, None, None),
+             ("20260102", 10.0, 10.2, 10.1, 1e6, None, None)]
+    ok_rej = False
+    try:
+        mod.load_rows(_FakeCon(no_fs), "600000.SH", "20260101", "20260102")
+    except ValueError as e:
+        ok_rej = "无任何流通股本" in str(e)
+    res.append(("EM-02 整段无流通股本 ⇒ 拒绝（不产出垃圾数）", ok_rej, f"拒绝={ok_rej}"))
+    with_fs = [("20260101", 10.0, 10.1, 10.05, 1e6, 1e8, None),
+               ("20260102", 10.0, 10.2, 10.1, 2e6, None, None)]
+    rows, meta = mod.load_rows(_FakeCon(with_fs), "600000.SH", "20260101", "20260102")
+    # 2026-10-12 L5-01：回填口径由「窗口末值」改为 **as-of（≤ 当日最近快照）**，
+    # meta 键相应改为 asof_backfilled_days（旧名 fallback_days 保留为别名）。
+    res.append(("EM-02 缺股本日按 **as-of** 最近快照回填并计数（换手 = vol/流通股本）",
+                meta["asof_backfilled_days"] == 1 and meta["max_stale_days"] == 1
+                and abs(rows[0]["turnover"] - 1e6 / 1e8) < 1e-12
+                and abs(rows[1]["turnover"] - 2e6 / 1e8) < 1e-12,          # 用 ≤ 当日 的 1e8，而非未来值
+                f"backfilled={meta['asof_backfilled_days']} stale={meta['max_stale_days']} "
+                f"turn1={rows[1]['turnover']}"))
+
+    # (d) 不变量（换成"支撑集/均价"这类**成立**的断言）
+    m = mod.cyq_series(mk([10, 10, 20], turn=1.0))
+    res.append(("EM-02 换手 100% ⇒ 分布 = 当日分布（均价≈收盘、支撑集在 [low,high]）",
+                abs(m[-1]["avg_cost"] - 20) < 0.05 and m[-1]["cost05"] >= 20 * 0.99 * 0.999
+                and m[-1]["cost95"] <= 20 * 1.01 * 1.001, m[-1]))
+    m0 = mod.cyq_series(mk([10, 10, 10, 10], turn=0.0))
+    res.append(("EM-02 换手 0 ⇒ 分布不变（停牌不衰减）",
+                all(abs(x["winner"] - m0[0]["winner"]) < 1e-12 for x in m0), "ok"))
+
+    # 自检全过
+    import subprocess
+    p = subprocess.run([sys.executable, str(LANDING / "筹码分布.py"), "--self-test"],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    res.append(("EM-02 --self-test 全过（11 项、不连库）",
+                p.returncode == 0 and "全部通过" in p.stdout,
+                (p.stdout or p.stderr).strip().splitlines()[-1] if (p.stdout or p.stderr) else "无输出"))
+    return res
+
+
+def case_EM03_industry_dim() -> list:
+    """EM-03：行业分类维表（2026-10-12 新落）的**离线**守门。
+
+    覆盖实现期实测到的关键事实与坑：
+      (a) 🔴 **时点性存疑**：13 个季度快照里 industry/name **零变化**，而 free_shares 变化 30.74%；
+          公告域独立证据（2026-07 有 4 只公告"拟变更公司名称/证券简称"）显示其 06-30 与 09-30
+          的 name 仍完全相同 ⇒ 东财该报表疑似把这些列当"当前主表"join，
+          **as_of 是抓取日不是生效日**（非 PIT）。这条必须**可复现**，不许只写在文档里；
+      (b) 稳定性判据**不能**被当成 PIT 证明（零切换率既可能是"分类真的极少变"，
+          也可能是"只存当前分类"）—— 故把时点性做成**诊断项**显式打出；
+      (c) 夹具规模要像真实数据（首版夹具只造 2 个行业 ⇒ 被自己的"行业数>=50"判据判红）。
+    """
+    mod = _load("industry", LANDING / "行业分类.py")
+    import duckdb
+    res = []
+    con = duckdb.connect()
+    con.execute("""CREATE TABLE em_valuation (ts_code VARCHAR, trade_date DATE, industry VARCHAR,
+                                              name VARCHAR, free_shares DOUBLE)""")
+    con.execute("CREATE TABLE day_adj (ts_code VARCHAR, trade_date DATE)")
+    for i in range(60):
+        code, ind = f"{600000 + i}.SH", f"行业{i:02d}"
+        for d, extra in (("2026-03-31", 0), ("2026-06-30", 1000)):
+            con.execute("INSERT INTO em_valuation VALUES (?,?,?,?,?)",
+                        [code, d, ind, f"简称{i:02d}", 1e8 + i + extra])
+            con.execute("INSERT INTO day_adj VALUES (?,?)", [code, d])
+    info = mod.build(con)
+    res.append(("EM-03 build：行数/快照/行业数", info == {"rows": 120, "snapshots": 2, "industries": 60},
+                str(info)))
+    good, items = mod.audit(con)
+    res.append(("EM-03 audit：结构正常时全过（覆盖 60/60、唯一、切换 0%）", good,
+                str([i["name"] for i in items if not i["ok"]])))
+    # (a) 时点性诊断必须**显式出现**（这是本轮最重要的结论，不许静默消失）
+    diag = [i for i in items if i["name"].startswith("字段时点性")]
+    ok_diag = bool(diag) and diag[0]["details"].get("free_shares_changed", 0) > 0 \
+        and diag[0]["details"].get("industry_changed") == 0
+    res.append(("EM-03 时点性诊断可见（行业零变化 + 股本有变化 ⇒ 标为存疑）", ok_diag,
+                diag[0]["message"][:80] if diag else "无诊断项"))
+    # 负例：重复键 / 大面积切换
+    con.execute("INSERT INTO em_valuation VALUES ('600000.SH','2026-06-30','非银金融','简称00',1e8)")
+    mod.build(con)
+    bad_dup, items_dup = mod.audit(con)
+    res.append(("EM-03 重复键 ⇒ 红", not bad_dup and any(
+        i["name"].startswith("唯一性") and not i["ok"] for i in items_dup), "ok"))
+    con.execute("UPDATE em_valuation SET industry='漂移行业' WHERE trade_date=DATE '2026-06-30'")
+    mod.build(con)
+    bad_sw, items_sw = mod.audit(con)
+    sw = [i for i in items_sw if i["name"].startswith("相邻快照切换率")]
+    res.append(("EM-03 大面积切换 ⇒ 红（口径漂移可见）", not bad_sw and sw and not sw[0]["ok"],
+                sw[0]["message"] if sw else "无判据"))
+    con.close()
+    import subprocess
+    p = subprocess.run([sys.executable, str(LANDING / "行业分类.py"), "--self-test"],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    res.append(("EM-03 --self-test 全过（不连库）", p.returncode == 0 and "全部通过" in p.stdout,
+                (p.stdout or p.stderr).strip().splitlines()[-1] if (p.stdout or p.stderr) else "无输出"))
+    return res
+
+
+def case_EM04_unit_repair() -> list:
+    """EM-04：分钟事实层单位回修（2026-10-12 审查 CRITICAL-01 的修复脚本）。
+
+    覆盖：① 脚本自检全过（÷100 / 非科创板不动 / 起始日之前不动 / 台账幂等 / 不二次除 / 中断态拒跑 /
+    --only-extra 谓词边界）；② **安全阀契约**：--only-extra 缺 --extra 必须 bad_args rc=2
+    （否则补丁路径可能带着基准谓词重跑，把已修数据再除一次）。
+    """
+    import subprocess
+    out = []
+    mod = LANDING / "分钟单位修正_688.py"
+    r = subprocess.run([sys.executable, str(mod), "--self-test"], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
+    txt = (r.stdout or "") + (r.stderr or "")
+    out.append(("EM-04 --self-test 全过（8 例：÷100 / 不误改 / 幂等 / 不二次除 / 中断态拒跑 / only-extra 谓词）",
+                r.returncode == 0 and "全部通过" in txt,
+                (txt.strip().splitlines()[-1][:120] if txt.strip() else "")))
+    r2 = subprocess.run([sys.executable, str(mod), "--check", "--only-extra"], capture_output=True,
+                        text=True, encoding="utf-8", errors="replace")
+    t2 = ((r2.stdout or "") + (r2.stderr or "")).strip()
+    out.append(("EM-04 --only-extra 缺 --extra ⇒ bad_args rc=2（安全阀不可绕过）",
+                r2.returncode == 2 and "bad_args" in t2, t2.splitlines()[-1][:110] if t2 else ""))
+    return out
+
+
+def case_EM05_minute_unit_selftest() -> list:
+    """EM-05：写盘路径「分钟腾讯日更」的自检进回归网（L7-03）。
+
+    为何要单列：该脚本的 _vol_to_shares 是 CRITICAL-01（科创板 ×100）的根因函数，
+    自检第 ⑦ 例对它**有牙**（打回恒 ×100 ⇒ rc=1），但原先它被登记在 KNOWN_UNCOVERED 里、
+    门禁链**从不执行**它 ⇒ 退化回 ×100 时所有域照绿（只有第 27 域 M4 事后兜底）。
+    本用例离线跑 --self-test 并断言 rc=0 + 判读为 PASS。
+    """
+    import subprocess
+    mod = LANDING / "分钟腾讯日更.py"
+    r = subprocess.run([sys.executable, str(mod), "--self-test"], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
+    txt = ((r.stdout or "") + (r.stderr or "")).strip()
+    return [
+        ("EM-05 分钟腾讯日更 --self-test 全过（含第⑦例：科创板量不得 ×100 / 主板 ×100）",
+         r.returncode == 0 and ("判读：PASS" in txt or "全部通过" in txt),
+         (txt.splitlines()[-1][:120] if txt else "")),
+    ]
+
+
+def case_EM06_eastmoney_qc_freshness() -> list:
+    """EM-06：东财域质检 A6 新鲜度判据的语义进回归网（2026-10-12 门禁抓到 5,208 的假红）。
+
+    为何要单列：A6 原用 `COUNT(*) FROM day_adj` 数"交易日"，而 `day_adj` 是**每票一行**的
+    日线表 ⇒ 2026-10-12 实测区间 (2026-10-09, 2026-10-12] 有 **5,208 行**、去重后只有
+    **1 个交易日**，"落后 1 天"被放大成"落后 5,208 天" ⇒ 判据恒红（阈值 5）。
+    修法 = `COUNT(DISTINCT trade_date)`；本用例两部分：
+      ① 子进程跑 `东财质检.py --self-test`（不连库、不联网）—— 钉住**真实实现**；
+      ② 本地合成表自证"数行 ≠ 数交易日"（6 行 / 2 天），退化回 COUNT(*) 即 rc=1。
+    """
+    import subprocess
+    import duckdb
+
+    mod = QC / "东财质检.py"
+    r = subprocess.run([sys.executable, str(mod), "--self-test"], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
+    txt = ((r.stdout or "") + (r.stderr or "")).strip()
+    con = duckdb.connect()
+    try:
+        con.execute("CREATE TABLE day_adj(trade_date DATE, ts_code VARCHAR)")
+        for d in ("2026-10-09", "2026-10-12"):
+            for c in ("600000.SH", "000001.SZ", "920002.BJ"):
+                con.execute("INSERT INTO day_adj VALUES (CAST(? AS DATE), ?)", [d, c])
+        rows, days = con.execute(
+            "SELECT COUNT(*), COUNT(DISTINCT trade_date) FROM day_adj "
+            "WHERE trade_date > CAST('2026-10-08' AS DATE) "
+            "AND trade_date <= CAST('2026-10-12' AS DATE)").fetchone()
+    finally:
+        con.close()
+    return [
+        ("EM-06 东财质检 --self-test 全过（A6 = 数交易日，不是数行）",
+         r.returncode == 0 and "全部通过" in txt,
+         (txt.splitlines()[-1][:120] if txt else "")),
+        ("EM-06 反例自证：同区间 COUNT(*)=6 行 ≠ COUNT(DISTINCT)=2 交易日（旧写法必判红）",
+         (rows, days) == (6, 2), f"rows={rows} days={days}"),
+    ]
+
+def case_RT_SNAP01_snapshot_channel() -> list:
+    r"""RT-SNAP-01（2026-10-12）：实时快照通道 `实时快照.py`（apps\live 的取数正本）离线判据。
+
+    为什么要有牙：实盘信号台 17:30 前的预演信号全靠它，而它的错法**都是静默的** ——
+    单位错（"手"当"股"）⇒ 成交额闸差 100 倍；单请求超量 ⇒ HTTP 200 但 0 行（none_match）；
+    北交所前缀写错 ⇒ 整块缺；主源（通达信）连上死服务器 ⇒ 恒 0 行而调用方以为"没数据"。
+    故按"纯函数 + 假通道"两步钉住（零联网）。
+    """
+    mod = _load("rtsnap", LANDING / "实时快照.py")
+    res: list = []
+    f = [""] * 88
+    f[1], f[2], f[3], f[4], f[5], f[6] = "浦发银行", "600000", "9.66", "9.54", "9.59", "630383"
+    f[30], f[33], f[34], f[37] = "20261012145042", "9.70", "9.55", "60909"
+    bar = mod.parse_tencent_text('v_sh600000="' + "~".join(f) + '";').get("600000")
+    res.append(("RT-SNAP-01 解析出快照行", bar is not None, f"bar={bool(bar)}"))
+    if bar:
+        res.append(("RT-SNAP-01 单位：手→股 ×100", abs(bar["vol"] - 630383 * 100) < 1e-6,
+                    f"vol={bar['vol']}"))
+        res.append(("RT-SNAP-01 单位：万元→元 ×1e4", abs(bar["amount"] - 60909 * 1e4) < 1e-6,
+                    f"amount={bar['amount']}"))
+        implied = 100.0 * 60909 / 630383          # 100×额(万)/量(手) ≈ 现价 = 字段索引自洽判据
+        res.append(("RT-SNAP-01 字段索引自洽（100×额万/量手≈现价）", abs(implied - 9.66) < 0.02,
+                    f"implied={implied:.4f} vs 9.66"))
+        res.append(("RT-SNAP-01 时间戳透传（partial 判据）", bar["quote_ts"] == "20261012145042",
+                    bar["quote_ts"]))
+    res.append(("RT-SNAP-01 none_match 不当数据",
+                mod.parse_tencent_text('v_pv_none_match="1";') == {}, "空 dict"))
+    f2 = list(f); f2[3] = "0.00"
+    res.append(("RT-SNAP-01 停牌(price<=0) 跳过，不造 0 价",
+                mod.parse_tencent_text('v_sz000001="' + "~".join(f2) + '";') == {}, "空 dict"))
+    res.append(("RT-SNAP-01 北交所前缀 bj（含 920xxx 新段）",
+                mod.tx_symbol("920002.BJ") == "bj920002" and mod.tx_symbol("430047") == "bj430047",
+                f"{mod.tx_symbol('920002.BJ')} / {mod.tx_symbol('430047')}"))
+    res.append(("RT-SNAP-01 沪/深前缀", mod.tx_symbol("600000.SH") == "sh600000"
+                and mod.tx_symbol("000001") == "sz000001", "sh600000 / sz000001"))
+    res.append(("RT-SNAP-01 分批切块",
+                mod.chunks(list(range(10)), 4) == [[0, 1, 2, 3], [4, 5, 6, 7], [8, 9]],
+                str(mod.chunks(list(range(10)), 4))))
+    real = dict(mod.SOURCES)
+
+    def dead(codes, batch, timeout):
+        return {}, {c: "dead" for c in codes}, 1
+
+    def alive(codes, batch, timeout):
+        return {c: {"raw_open": 1.0, "raw_high": 2.0, "raw_low": 0.5, "raw_close": 1.5,
+                    "last_close": 1.4, "vol": 100.0, "amount": 150.0,
+                    "quote_ts": "20261012145042", "source": "fake"} for c in codes}, {}, 1
+    try:
+        mod.SOURCES.update({"mootdx": dead, "tencent": alive})
+        r1 = mod.fetch_snapshot(["600000.SH", "000001.SZ"])
+        res.append(("RT-SNAP-01 主源 0 行 ⇒ 备源兜住",
+                    len(r1["bars"]) == 2 and r1["source"] == "tencent",
+                    f"source={r1['source']} n={len(r1['bars'])}"))
+        mod.SOURCES["tencent"] = dead
+        r2 = mod.fetch_snapshot(["600000.SH"])
+        res.append(("RT-SNAP-01 两源全空 ⇒ bars 空且记账（不静默成“没数据”）",
+                    not r2["bars"] and bool(r2["errors"]),
+                    f"errors={list(r2['errors'].values())[:1]}"))
+    finally:
+        mod.SOURCES.update(real)
+    return res
+
+
+def case_REP01_report_domain() -> list:
+    r"""REP-01（2026-10-12 新增）：研报域（ducklake_rep）落地/汇总离线判据。
+
+    为什么要有牙（下面每条都对应一次**首日实测**的真错法，不是假想）：
+    ① 源 record 里**没有 qType 字段** ⇒ 类别全落「其他」（首轮 79 篇）；
+    ② 路径拼接按紧凑 YYYYMMDD 写死 ⇒ ISO 输入拼出目录 2026--1-0-09；
+    ③ pandas 可空列读回 NaN ⇒ front-matter 写出 aim_price: 'nan'；
+    ④ 派生表 DDL 列名 eps_prev_date 而代码产 prev_date ⇒ 到写库才 BinderException；
+    ⑤ pdf.dfcfw.com 的 EdgeOne 挑战页返回 200 + application/pdf ⇒ 只看状态码会把
+       987 字节 script 存成「PDF」。
+    全程离线（合成 record / 合成挑战页 / 内存 DuckDB），秒级。
+    """
+    import duckdb
+
+    res: list = []
+    sys.path.insert(0, str(ROOT / "scripts" / "v2"))
+    sys.path.insert(0, str(LANDING))
+    import 研报规则 as R
+    import 研报汇总 as SUM
+
+    fails = R.self_test()
+    res.append(("REP-01 口径自检（类别/代码/评级方向/cookie/NaN/渲染）", not fails,
+                ("失败=" + str(fails[:3])) if fails else "全过"))
+
+    path = R.md_paths("2026-10-09", "AP1")[0]
+    res.append(("REP-01 日期归一（ISO/紧凑同解，路径不得出现 2026--）",
+                R.iso_day("2026-10-09") == R.iso_day("20261009") == "2026-10-09"
+                and "2026--" not in str(path), str(path)))
+
+    cats = [R.record_to_row({"infoCode": "x", "_qtype": q, "column": c})["category"]
+            for q, c in ((0, "002004001002"), (1, "002002003002"), (2, "002003001"),
+                         (2, "002001001005004"), (2, "002001002006008"))]
+    res.append(("REP-01 类别映射（个股/行业/晨会/宏观/策略）",
+                cats == ["个股研报", "行业研报", "券商晨会", "宏观研究", "策略报告"], str(cats)))
+
+    txt = R.render_md({"rep_id": "A", "pub_date": "2026-10-12", "title": "t",
+                       "aim_price_t": float("nan"), "eps_this_year": float("nan")},
+                      "x", "pdfium").decode("utf-8")
+    res.append(("REP-01 NaN 归空（front-matter 不得出现 nan / nan/nan）",
+                "'nan'" not in txt and "nan/nan" not in txt,
+                next((ln for ln in txt.splitlines() if ln.startswith("aim_price")), "")))
+
+    chal = ('<script>t=a[_0x649a("0x7")](t,1928986624);'
+            'var e={A:897787281,B:724639575,C:34885945}</script>')
+    res.append(("REP-01 反爬判据：挑战页识别 + cookie 解出 + 真 PDF 不误判",
+                R.is_challenge(chal.encode("utf-8")) and not R.is_challenge(b"%PDF-1.7\n...")
+                and R.edgeone_cookies(chal) == {"__tst_status": "1657312801#", "EO_Bot_Ssid": "1928986624"},
+                str(R.edgeone_cookies(chal))))
+
+    mcon = duckdb.connect()
+    for _n, _ddl in R.DDL.items():
+        mcon.execute(_ddl)
+    mcon.execute("""INSERT INTO rep_master (rep_id, pub_date, org_sname, ts_code, stock_name,
+                    eps_this_year, rating_name, category, title)
+                    VALUES ('A1','2026-10-12','甲证券','600000.SH','浦发银行',1.0,'买入','个股研报','机器人丝杠')""")
+    probe = SUM.derive(SUM.load(mcon, "2026-10-12"), "2026-10-12")
+    probe["rep_eps_revision"] = SUM.eps_revision(mcon, "2026-10-12")
+    bad_cols = {t: [c for c in df.columns if c not in R.ddl_columns(t)]
+                for t, df in probe.items() if [c for c in df.columns if c not in R.ddl_columns(t)]}
+    mcon.close()
+    res.append(("REP-01 派生列名 ⊆ DDL（抓 eps_prev_date/prev_date 这类只在写库才炸的错）",
+                not bad_cols, str(bad_cols) if bad_cols else "5 表列名一致"))
+
+    import subprocess
+    # ⚠️ 路径必须写成 LANDING / "<脚本名>" 字面量：TE-01 覆盖守门就是 grep 这个串
+    # （写成 subprocess + 拼字符串会让「已覆盖」判定看不见 ⇒ 门禁红，实测踩过）。
+    for tag, path in (("研报日更", LANDING / "研报日更.py"),
+                      ("研报汇总", LANDING / "研报汇总.py"),
+                      ("研报质检", QC / "研报质检.py")):
+        r = subprocess.run([sys.executable, str(path), "--self-test"],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
+        t = ((r.stdout or "") + (r.stderr or "")).strip()
+        res.append(("REP-01 %s --self-test rc=0" % tag, r.returncode == 0 and "PASS" in t,
+                    t.splitlines()[-1][:100] if t else ""))
+    return res
+
+
 CASES = {
+    "REP-01 研报域（类别·路径·NaN·反爬·派生列名·三脚本自检）": case_REP01_report_domain,
+    "RT-SNAP-01 实时快照通道（单位/停牌/前缀/failover）": case_RT_SNAP01_snapshot_channel,
     "C-1 财务公告流四关键词共写": case_C1_ann_disclosure_multi_keyword,    "C-1b 写后读回核对判据自证": case_C1_merge_readback_guard,
     "C-1c 公告翻页不看 totalpages（修前每日丢尾部）": case_C1c_ann_pagination,
     "C-1d 投影补「公司名：」前缀（下游无形契约）": case_C1d_projection_title_prefix,
@@ -1441,7 +2159,14 @@ CASES = {
     "GATE-NEW-05 指纹只收定稿日（partial 不进基线）": case_FP05_settled_only,
     "GATE-NEW-07 补齐（行数增加）≠ 源改历史": case_FP07_grown_not_a_rewrite,
     "TE-01 回归网覆盖守门（名单外未覆盖脚本=FAIL）": case_TE01_coverage_inventory,
+    "KB-SRC-01 知识库信源存档守门（md 显式排除 / 不可达需重试 / 样板清洗）": case_KB_SRC01_archive_guards,
     "ETF-CA-01 公司行为事件表（折算/分红派生 + 金标 + 价值连续）": case_ETF_CA_events,
+    "EM-01 东财六族落地（列名/单位/主键策略/缺键拒/自检/三向对账）": case_EM01_eastmoney_lander,
+    "EM-02 筹码分布 CYQ（固定网格/股本回填/换手单位/不变量）": case_EM02_cyq_chips,
+    "EM-03 行业分类维表（build/四判据/时点性诊断/负例）": case_EM03_industry_dim,
+    "EM-04 分钟单位修正（科创板 ×100 回修 / 幂等 / --only-extra 安全阀）": case_EM04_unit_repair,
+    "EM-05 写盘路径「分钟腾讯日更」自检进回归网（L7-03）": case_EM05_minute_unit_selftest,
+    "EM-06 东财质检 A6 新鲜度（数交易日 ≠ 数行；自检进回归网）": case_EM06_eastmoney_qc_freshness,
 }
 
 

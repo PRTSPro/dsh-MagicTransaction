@@ -1215,6 +1215,89 @@ fn sec_ann() -> Section {
     }
 }
 
+/// 研报域（2026-10-12 新增，第 10 节）：`ducklake_rep` 水位 + 逐日账本 + 正文 markdown 计数。
+/// ⚠️ **只报不判**（与 `finance`/`crypto`/`ann` 同待遇）：研报按**发布日**（pub_date）推进，
+/// 周末与假期本来就没有研报 —— 计入 stale/missing 会让 A 股链路逢假必红，
+/// 长期误报会把真正的告警一起训练掉（同 `crypto status` 的 2h/3h 阈值教训）。
+fn sec_rep() -> Section {
+    let name = "rep";
+    let conn = match crate::lake_ro_open("rep", "rep") {
+        Ok(c) => c,
+        Err(e) => {
+            let msg = e.to_string();
+            let (st, note) = if is_lock_msg(&msg) {
+                (St::Busy, "研报库被占用(写入中?)".to_string())
+            } else if is_missing_msg(&msg) {
+                (St::Missing, format!("研报库(lake)不存在或未建: {msg}"))
+            } else {
+                (St::Unknown, format!("打开失败: {msg}"))
+            };
+            return Section {
+                name,
+                st,
+                latest: String::new(),
+                note,
+                detail: json!(null),
+            };
+        }
+    };
+    let (rows, latest): (i64, Option<String>) = conn
+        .query_row(
+            "SELECT count(*), CAST(max(pub_date) AS VARCHAR) FROM rep.rep_master",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap_or((0, None));
+    let days: i64 = conn
+        .query_row(
+            "SELECT count(DISTINCT pub_date) FROM rep.rep_master",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let (md_ok, md_bad): (i64, i64) = conn
+        .query_row(
+            "SELECT count(*) FILTER (WHERE status = 'ok'), \
+                    count(*) FILTER (WHERE status <> 'ok') \
+             FROM rep.rep_md_index",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap_or((0, 0));
+    // 最近一个发布日的账本状态（活数据：盘后还在发，partial 是常态而非故障）
+    let led: Option<String> = conn
+        .query_row(
+            "SELECT COALESCE(status,'') FROM rep.rep_import_log ORDER BY pub_date DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    let latest_s = latest.clone().unwrap_or_default();
+    let note = if rows == 0 {
+        "研报库为空(先跑 落地\\研报日更.py，再跑 研报汇总.py)".to_string()
+    } else if md_bad > 0 {
+        // 只报不判：md 非 ok（empty=扫描件无文本层 / fail=取数失败 / gone=源侧删除）如实说
+        format!(
+            "研报 {rows} 篇 / {days} 发布日;正文 md {md_ok} 篇(非 ok {md_bad});\
+             最近发布日账本 {}",
+            led.as_deref().unwrap_or("--")
+        )
+    } else {
+        format!(
+            "研报 {rows} 篇 / {days} 发布日;正文 md {md_ok} 篇;最近发布日账本 {}",
+            led.as_deref().unwrap_or("--")
+        )
+    };
+    Section {
+        name,
+        st: St::Ok,
+        latest: latest_s,
+        note,
+        detail: json!({"rows": rows, "days": days, "md_ok": md_ok, "md_bad": md_bad,
+                       "ledger_latest_status": led}),
+    }
+}
+
 /// 错误串截断（note 里放完整堆栈会把表格撑爆）
 fn short(s: &str) -> String {
     s.chars().take(80).collect()
@@ -1338,11 +1421,14 @@ pub fn cmd_status(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let finance = sec_finance();
     let crypto = sec_crypto();
     let ann = sec_ann();
+    let rep = sec_rep();
     let (channel, health) = sec_state();
-    let sections = vec![fact, biz, ind, index, finance, crypto, ann, channel, health];
-    // 判据只统计 A 股链路 + 通道/健康；`crypto`/`ann` 与 `finance` 一样是**独立节奏，只报不判**
-    // （加密 7×24、公告按公告日期，都由独立脚本驱动；算进来会让两个域的故障域串在一起）
-    const NOT_JUDGED: [&str; 3] = ["finance", "crypto", "ann"];
+    let sections = vec![
+        fact, biz, ind, index, finance, crypto, ann, rep, channel, health,
+    ];
+    // 判据只统计 A 股链路 + 通道/健康；`crypto`/`ann`/`rep` 与 `finance` 一样是**独立节奏，只报不判**
+    // （加密 7×24、公告按公告日期、研报按发布日，都由独立脚本驱动；算进来会让各域的故障域串在一起）
+    const NOT_JUDGED: [&str; 4] = ["finance", "crypto", "ann", "rep"];
     let (mut n_stale, mut n_missing, mut n_busy) = (0, 0, 0);
     for s in &sections {
         if NOT_JUDGED.contains(&s.name) {

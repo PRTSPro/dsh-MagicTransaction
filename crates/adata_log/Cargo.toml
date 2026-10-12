@@ -1,0 +1,16 @@
+[package]
+name = "adata_log"
+version = "0.1.0"
+edition = "2024"
+
+# 全项目统一日志的 Rust 侧内核（契约正本 .agents\docs\日志系统.md，契约 v1 冻结）。
+# 依赖铁律：**零新增外部 crate** —— 只有 workspace 已有的 serde_json。
+# 不许引 tracing/log/env_logger：它们带自己的字段模型，与 Python 侧（scripts\v2\日志.py）
+# 的 §2.2 字段集合对不上，接起来反而要写适配层，且门禁 L6（跨语言同构）会因字段名漂移判红。
+
+[dependencies]
+serde_json = "1"
+
+[dev-dependencies]
+# 集成测试（tests/）是独立 crate，需要自己声明 —— 仍是同一个 serde_json，不引入新依赖。
+serde_json = "1"

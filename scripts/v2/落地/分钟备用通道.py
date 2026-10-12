@@ -25,6 +25,14 @@ _tls = threading.local()
 _em_last = [0.0]
 
 
+# ── 统一日志（2026-10-12 接入）：人读输出照旧走下面那个 print，同一条同时落盘 logs\
+# 契约正本 .agents\docs\日志系统.md（一次进程运行 = 一个 logs\<日期>\<run_id>.jsonl）
+import os as _os_log, sys as _sys_log
+_sys_log.path.insert(0, _os_log.path.dirname(_os_log.path.dirname(_os_log.path.abspath(__file__))))
+from 日志 import setup as _日志setup
+_LOG = _日志setup("分钟备用通道")
+
+
 def _sess():
     if not hasattr(_tls, "s"):
         s = requests.Session()
@@ -106,3 +114,7 @@ if __name__ == "__main__":
     day = sys.argv[2] if len(sys.argv) > 2 else "20260918"
     ch, rows = fetch_m1_any(code, [day])
     print(f"通道 {ch}: {len(rows)} 条" + (f", 首条 {rows[0]}" if rows else ""))
+
+# 自然结束也要收尾（2026-10-12）：本脚本是**模块级**结构、末尾不调 sys.exit ⇒ 不收尾的话
+# 每次运行都会被 atexit 记成"未收尾"（实测踩过）。rc=0 在正常路径恒成立。
+_LOG.done(0)

@@ -19,9 +19,12 @@ whenToUse: '当用户说「实盘/操作单/今天买什么/该不该卖/持仓/
    没成交就别写;写了就等于说"我成交了"。
 3. **数据守门 fail-closed**:`--date` 目标日 > 库内水位 ⇒ **rc=1 停手**,不会就近取前一天。
    日更(17:30)前要出信号 ⇒ 用 `run --realtime`(走实时通道,口径见下),**别改 `--date` 骗过守门**。
-4. **预演 ≠ 正式**:`run --realtime` 的当日 bar 来自免费源(腾讯主/东财备),口径 = 后复权价 = 原始价 ×
-   **上一交易日**因子(当日除权码已按 `xdxr` 排除)、`amount` = vol×close **估算**、`kdj_j/atr_14` **现算**
-   (复刻 `ind.rs` 口径;对拍指标库 atr_14 逐位一致 / kdj_j ≤8.5e-14)、**盘中跑为 partial**(报告标"截至 HH:MM")。
+4. **预演 ≠ 正式**:`run --realtime` 的当日 bar 来自**批量快照通道**
+   (`scripts\v2\落地\实时快照.py`:腾讯 `qt.gtimg.cn` **80 码/请求**,mootdx 主源可选,failover) ——
+   口径 = 后复权价 = 原始价 × **上一交易日**因子(当日除权码已按 `xdxr` 排除)、**`amount` = 真实成交额(元)**、
+   `kdj_j/atr_14` **现算**(复刻 `ind.rs` 口径;对拍指标库 atr_14 逐位一致 / kdj_j ≤8.5e-14)、
+   **盘中跑为 partial**(按**快照时间戳**判,报告标"截至 HH:MM")。
+   ⚠️ **快照只有当天有效**(非当天 fail-closed,历史日走正式口径);实测 456 码 6 请求 / **0.73s**。
    **正式口径一律以 17:30 后的 `live run` 为准**;两者不一致时以正式为准并留痕。
 5. **退出/风控建议走策略自己的 `manage(ctx)`**:不另写止损阈值。实盘台账 → 合成引擎口径 state 三件套
    → `strategy.managed.run_manage` ⇒ 与回测同源。策略改了止损,实盘跟着变。
@@ -34,7 +37,7 @@ whenToUse: '当用户说「实盘/操作单/今天买什么/该不该卖/持仓/
 |:--|:--|
 | "出今天的操作单/盘后信号" | `python -m live run --all`(或 `run --strategy b2_lowvol`) |
 | "日更后自动出单/今天到底做哪几笔" | `live daily`(先判日更完成没,**没完成就停手**) → `live sheet`(跨账本合并成一张动作清单) |
-| "日更还没跑,先出信号" | `run --strategy X --realtime`(收盘后即可;缺省拉全池快照) |
+| "日更还没跑,先出信号" | `run --strategy X --realtime`(盘中即可;取数 = **当日成分 ∪ 台账持仓**,批量快照口径) |
 | "预演和正式对不对得上" | `live reconcile --strategy X --date D`(动作集合**不一致即 rc=1**,差异必须留痕) |
 | "盘中看一眼" | `watch --strategy X --scope all`(持仓浮动盈亏 + 止损参考线预警) |
 | "我买了/卖了/出入金" | `live buy` / `sell` / `cash`(必带 --strategy --code --date --price --qty) |
@@ -79,7 +82,7 @@ eval: --strategy F [--window 20] [--backfill --days 60] [--json]
 | rc=1 全部取不到数据 | 实时通道挂了 ⇒ 查 `free-source-data`;或改用正式口径(等日更) |
 | "卖出超过持仓" | 台账与事实不符 ⇒ 先 `live positions` 核对,别 `--force` 硬塞 |
 | "疑似重复录入" | 同码同日同向同价同量已存在 ⇒ 确认真的两次才 `--force` |
-| 预演与正式不一致 | 先看报告"实时口径"行(partial/估算成交额/除权);**以正式为准**,差异记工作区留痕 |
+| 预演与正式不一致 | 先看报告"实时口径"行(partial/成交额口径/除权/快照通道);**以正式为准**,差异记工作区留痕 |
 
 ## 5. 分工边界
 
@@ -96,7 +99,9 @@ biz+ind。⚠️ 三条实测坑：
 3. 水位判据要按源选：用 biz/ind 判 ETF 会**假绿**（biz 到了、ETF 层没到）。
    命令：`python -m live run --strategy etf_asset_trend`（工作目录 `E:\A-data\apps`）。
 - **策略文件(信号条件/manage 怎么写)** → `strategy-dev`;回测与复现 → `backtest-cli`;池 → `pool-cli`;
-- **免费源协议(腾讯/东财 m1)** → `free-source-data`(本应用只调用 `scripts\v2\落地\分钟备用通道.py`,不重写协议);
+- **免费源协议(腾讯批量快照 / 东财 m1)** → `free-source-data`(本应用只调用 `scripts\v2\落地\实时快照.py`,
+  不重写协议;分钟通道 `分钟备用通道.py` 仍服务日更/分钟级用途);
 - **事实数据路由** → `investment-desk`（知识库检索/`kb advise` 证据面）；live-cli 只管**账本与操作单**；
-- 测试总入口 `apps\live\tests\run_all.py [--full]`（**15 例** = 快档 12 + `--full` 3（2026-10-11 实测）：独立 SQL oracle 对拍 / 注入链路对拍 /
-  现算指标对拍 / 台账与报告判据）;改代码后**必须**跑它,判据资产改动要留痕。
+- 测试总入口 `apps\live\tests\run_all.py [--full]`（**21 例** = 快档 12 + `--full` 9（2026-10-12 实测）：
+  oracle 对拍 / 出场计划 / 未来成交隔离 / 边沿回填 / doctor / **池当日成分** / 注入对拍×2 / 现算指标对拍）;
+  落地层另有 `落地回归` 的 **RT-SNAP-01**（快照通道 12 条判据）;改代码后**必须**跑它,判据资产改动要留痕。

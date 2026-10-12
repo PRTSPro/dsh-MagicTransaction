@@ -53,6 +53,9 @@ fn run_human(args: &[&str], work: Option<&PathBuf>) -> String {
     } else {
         cmd.env("SIM_TRAIN_DATA", fixtures().join("data"));
     }
+    // 统一日志（2026-10-12）：夹具跑出来的 run **不写生产账本**（logs\）—— 与 journal 的
+    // 「夹具目录一律不记账」同一原则；本套件只比对人读文本，不需要账本。
+    cmd.env("ADATA_LOG", "0");
     let out = cmd.args(args).output().expect("spawn sim_train");
     assert!(
         out.status.success(),
@@ -136,6 +139,7 @@ fn run_write_human(case: &str) {
         let argv: Vec<&str> = line.split_whitespace().filter(|a| *a != "--json").collect();
         let out = Command::new(bin)
             .env("SIM_TRAIN_DATA", &work)
+            .env("ADATA_LOG", "0") // 夹具 run 不进生产账本（同上）
             .args(&argv)
             .output()
             .expect("spawn");
@@ -209,6 +213,7 @@ fn watch_timeout_exits_2() {
     let bin = env!("CARGO_BIN_EXE_sim_train");
     let out = Command::new(bin)
         .env("SIM_TRAIN_DATA", &work)
+        .env("ADATA_LOG", "0") // 夹具 run 不进生产账本（同上）
         .args([
             "watch",
             "--once",

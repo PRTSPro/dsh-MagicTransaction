@@ -17,3 +17,5 @@ path = "src/main.rs"
 serde_json = "1"
 duckdb = { version = "1.10505.0", features = ["bundled", "parquet"] }
 sim_core = { path = "../../crates/sim_core" }
+# 统一日志（契约 .agents\docs\日志系统.md §4.2）：零外部依赖，不动 duckdb features。
+adata_log = { path = "../../crates/adata_log" }

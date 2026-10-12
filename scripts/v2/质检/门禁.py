@@ -17,6 +17,10 @@ r"""全项目统一门禁（2026-10-01 全项目 review #28 新增）
 import argparse
 import json
 import os
+
+# 子进程编码自洽（2026-10-12）：门禁各域与其子进程统一按 UTF-8 输出/解码，
+# 免得「中文判读串」在 cp936 环境下互相误解（实测落地回归在缺该变量时误报 3 例）。
+os.environ.setdefault("PYTHONIOENCODING", "utf-8")
 import re
 import subprocess
 import sys
@@ -53,6 +57,20 @@ GATES = [
     ("公告域质检", [str(ROOT / "scripts" / "v2" / "质检" / "公告质检.py")],
      str(ROOT / "scripts" / "v2" / "质检"),
      "表齐备/ann_id 唯一/逐日账本/markdown 落地/派生一致（**离线**，秒级）", True),
+    # 2026-10-12 新增：研报域（第 8 个在役 lake）—— 权威性与"零漏篇"分开判：
+    # R2 账本核"源声明 vs 实存"、R3 全量核 markdown 落地（含日索引链接数 == 磁盘文件数，
+    # 公告域曾整片刷空）、R5 把派生表重算逐值比对（抓"落地成功但派生是旧的"）、
+    # R7 三处注册表路径级同构（漏 backup.rs 会让数据层锚点看不见研报库）。
+    ("研报域质检", [str(ROOT / "scripts" / "v2" / "质检" / "研报质检.py")],
+     str(ROOT / "scripts" / "v2" / "质检"),
+     "表齐备/rep_id 唯一/逐日账本/markdown 全量落地/派生重算一致/注册表同构（**离线**，秒级）", True),
+    # 2026-10-12 新增（第 30 域）：**日志域质检** —— 日志系统最典型的失效是"静默退化成没有"：
+    # 脚本照跑、终端照滚，而 logs\ 里什么都没留下（接入被回退 / 目录不可写 / 字段被改残 /
+    # 令牌明文进盘 / 无人剪枝撑爆），**T1~T10 与健康检查全都看不见**。判据 L1~L6 每条都有
+    # 必然失败的负例（--self-test 16 项自证能红）。
+    ("日志域质检", [str(ROOT / "scripts" / "v2" / "质检" / "日志质检.py"), "--days", "3"],
+     str(ROOT / "scripts" / "v2" / "质检"),
+     "布局/字段 · 完整性(seq/坏行) · 接入覆盖 · 脱敏 · 保留剪枝 · Rust-Python 跨语言同构", True),
     ("技能体检", [str(ROOT / "scripts" / "v2" / "质检" / "技能体检.py")],
      str(ROOT / "scripts" / "v2" / "质检"), "frontmatter/引用/行数/镜像/手工副本一致", True),
     ("数据层健康检查", [str(ROOT / "scripts" / "v2" / "质检" / "健康检查.py")],
@@ -161,6 +179,56 @@ GATES = [
                   "--status", "--max-age-days", "14"],
      str(ROOT / "scripts" / "v2" / "质检"),
      "--full 对拍台账新鲜度（最近一次 PASS 且 ≤14 天）；把「全区间对拍」从可选变成交付要求", True),
+    # 2026-10-12 新增：**第 23 域 —— 落地前门禁**。
+    # 为何单独成域：CHESHI 的 staging 判据集（complete / 必需列 / 主键 / 行数 / 标的数 / NULL /
+    # 声明区间 / OHLC / 跳变哨兵）在本仓**没有对应物** —— T1~T10 都是**入库之后**的巡检，
+    # 坏批次照样先落盘、靠事后发现（跳变类还只 WARN+台账）。
+    # 本域跑该模块的 --self-test：10 项判据 + 17 个夹具（**每条判据都有必然失败的负例** ⇒ 能红），
+    # 秒级、不连库。真库扫描（--factor-scan，约 10s / 1470 万行）**刻意不进 --fast 门禁**，
+    # 由 data-cli 的质检配方按日/按需跑。
+    ("落地前门禁", [str(ROOT / "scripts" / "v2" / "质检" / "落地前门禁.py"), "--self-test"],
+     str(ROOT / "scripts" / "v2" / "质检"),
+     "批次写入前判据集（complete/列/主键/行数/标的数/NULL/区间/OHLC/板块感知跳变哨兵）+ 17 个正反例", True),
+    # 2026-10-12 新增：**第 24 域 —— 东财域质检**（六族：龙虎榜/两融/大宗/解禁/股东户数/分红）。
+    # 为何单独成域：这批表是**新落的数据**（落地脚本 scripts2落地东财落地.py），
+    # 而"新表没人看"是数据层的典型漏检（表建了、行数也在，但账本/接口声明/实存三者
+    # 各说各话也无人发现）。判据只连库**不连网**：三向对账（账本==实存==落地时记的接口声明量）
+    # / ts_code 格式 / 总额类非负 / 主键重复（大宗无自然键只报组数）/ 新鲜度（按**交易日**判）。
+    ("东财域质检", [str(ROOT / "scripts" / "v2" / "质检" / "东财质检.py")],
+     str(ROOT / "scripts" / "v2" / "质检"),
+     "东财六族：账本==实存==接口声明 / ts_code 格式 / 非负 / 重复键 / 新鲜度（按交易日）", True),
+    # 2026-10-12 新增：**第 25 域 —— 因子统计**（C1 IC 半衰期/推荐调仓周期 · C2 Fama-MacBeth+Newey-West）。
+    # 为何单独成域：这两个统计量的失败模式是"**给得出数、但口径错了也看不出来**"
+    # （scipy 缺失时原版静默返回"未衰减"、换向因子的半衰期无意义、NW 自相关校正没生效），
+    # 只有"已知答案的合成数据 + 正反例"能兜住。判据不连库、秒级。
+    ("因子统计", [str(ROOT / "scripts" / "v2" / "质检" / "因子统计.py"), "--self-test"],
+     str(ROOT / "scripts" / "v2" / "质检"),
+     "C1/C2 统计量：NW 自相关校正/NW 白噪声不虚增/半衰期已知答案/换向检出/调仓周期规则/FM 正反例", True),
+    # 2026-10-12 新增：**第 26 域 —— 因子诊断**（C3 regime 分层条件诊断 · C5 分组缩尾）。
+    # 为何单独成域：这两个东西的失败模式都是"**判据不判别 = 白写**"——
+    # 缩尾若跨组泄漏（用全局分位）等于没分组；条件诊断若夹具不判别，检出状态依赖的能力就是空的
+    # （本轮自检前两版就是这么错的，被自己的正反例抓住）。另有 PIT 守门：广度 SQL 不许出现前视算子。
+    ("因子诊断", [str(ROOT / "scripts" / "v2" / "质检" / "因子诊断.py"), "--self-test"],
+     str(ROOT / "scripts" / "v2" / "质检"),
+     "C3/C5：缩尾镜像 pandas 逐值一致 · 分组缩尾不跨组泄漏 · 状态分档阈值 · 条件诊断检出/不误报 · PIT 无前视算子", True),
+    # 2026-10-12 新增：**第 27 域 —— 数据量级合理性**（M1~M4）。
+    # 为何要单独成域：26 个域的数据判据**全是结构性的**（行数/主键/NULL/账本/日期边界），
+    # 没有一条比对「量级」。2026-09-21 的两条静默损坏（科创板 vol/amount ×100、北交所整块消失）
+    # 因此在 T1~T10 / 健康检查 / 内容指纹 / 契约兼容性 / 门禁全绿的情况下存在了 9 个交易日。
+    # 判据：M1 成交额/流通市值 ≤100% · M2 单标的成交额日比 >50x · M3 标的总数日降 >3% · M4 量价自洽。
+    ("数据量级合理性", [str(ROOT / "scripts" / "v2" / "质检" / "量级合理性.py"), "--self-test"],
+     str(ROOT / "scripts" / "v2" / "质检"),
+     "M1 成交额市值比上界 · M2 日比阶跃 · M3 横向覆盖骤减 · M4 量价自洽（每条都带正反例）", True),
+    # 2026-10-12 补（L6-01，high）：**数据量级合理性（真跑档）**。
+    # 为何要单开：上一域只跑 `--self-test`（纯函数、不连库）⇒ M1~M4 的**真库判据事实上从不执行**，
+    # 与「因子域」当年 `--full` 从不执行是同一个坑（见上方第 19 域注释）。
+    # 本域真跑 `--days 30`：判据 = rc=0（任何**未登记**异常即 rc=1 ⇒ 门禁变红）+ 输出含判读行
+    # （`==> 量级合理性 …`，让 WARN 也进得了「判读」列 —— L6-01 附加发现：原先人读行前缀不被 scan_verdict 认）。
+    # 已登记例外（北交所缺口 `M3:2026-09-21`）走脚本内 KNOWN，降 WARN 但仍报出。--fast 实测约 60~90s。
+    ("数据量级合理性（真跑档）", [str(ROOT / "scripts" / "v2" / "质检" / "量级合理性.py"),
+                          "--days", "30"],
+     str(ROOT / "scripts" / "v2" / "质检"),
+     "M1~M4 真库判据实际执行（非仅自检）：未登记异常即红；已登记例外走 KNOWN 降 WARN", True),
 ]
 
 
@@ -179,6 +247,16 @@ def scan_verdict(text: str) -> 'tuple[bool, bool]':
     """(有 WARN, 有 SKIP) —— 只看尾部 12 行。"""
     tail = '\n'.join([ln for ln in text.splitlines() if ln.strip()][-12:])
     return bool(_WARN_PAT.search(tail)), bool(_SKIP_PAT.search(tail))
+
+
+# ── 统一日志（2026-10-12 接入）：人读 print 照旧（_LOG.tee 先写原流），逐行同时落盘 logs\
+# 契约正本 .agents\docs\日志系统.md（一次进程运行 = 一个 logs\<日期>\<run_id>.jsonl）
+import os as _os_log, sys as _sys_log
+_sys_log.path.insert(0, _os_log.path.dirname(_os_log.path.dirname(_os_log.path.abspath(__file__))))
+from 日志 import setup as _日志setup
+_LOG = _日志setup("门禁")
+_LOG.tee()          # 人读输出字节不变；逐行落盘（上限 20000 行）
+# 本脚本退出码统一由 _LOG.run(main) 落账（见文件末），逐域结构化事件见下方 gate.domain
 
 
 def main() -> int:
@@ -218,6 +296,12 @@ def main() -> int:
         tail = [ln.strip() for ln in out_all.splitlines() if ln.strip()][-1:] or ["（无输出）"]
         has_warn, has_skip = scan_verdict(out_all)
         rows.append((name, r.returncode, round(el, 1), why, tail[0][:90], has_warn, has_skip))
+        # 统一日志：逐域一条结构化事件（谁跑多久、rc 几、WARN/SKIP 判读、尾行）
+        # —— 人读表已由 tee 收进日志，这条让它能被 日志.py stats/grep 按域直接筛（域级耗时对比）
+        # quiet=True：人读表已由 tee 收进日志，这条只为机器侧按域筛（别污染门禁的人读表格）
+        _LOG.event("gate.domain", f"{name} rc={r.returncode}", quiet=True,
+                   rc=r.returncode, seconds=round(el, 1), warn=has_warn, skip=has_skip, why=why,
+                   tail=tail[0][:200])
         if r.returncode != 0:
             failed.append((name, r.returncode, out_all))
         elif has_warn:
@@ -261,4 +345,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(_LOG.run(main))          # rc 落账（run.finish）；日志见 logs\<日期>\<run_id>.jsonl

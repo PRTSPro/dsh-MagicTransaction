@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 
 from _common import (V2, V2_GLOB, ADJ_DIR, STATE, duck, out,
-                     scan_parquet_files, pullers_running)
+                     scan_parquet_files, pullers_running, run_log)
 
 JUNK_DIRS = [
     ("T0 迁移临时库", Path(r"E:\A-data\工作区\架构迁移_20260917\_T0临时库")),
@@ -328,4 +328,4 @@ if __name__ == "__main__":
     from _cli import guard_argv as _guard_argv
     _guard_argv(_KNOWN_FLAGS, __doc__, value_flags=(), command='健康检查',
                 allow_positional=False)
-    raise SystemExit(main())
+    raise SystemExit(run_log(main))

@@ -37,15 +37,16 @@
 另 `知识库域`/`知识库检索域`；⚠️ 2026-10-08 审查 L11-04 更正：本行长期只写到 15 域）；
 **2026-10-09 再加第 19 域「未定义名检查」**（symtable + 模块级绑定集对照：抓"改口径留旧名"这类
 只有运行时才炸的 `NameError` —— 起因是 ③ `复权因子xdxr.py` 的 `new_days` 潜伏 4 天，
-首次执行即崩链：③ 崩 → ④ `build-biz` 丢行 100% 被拒 → T5 红）；**2026-10-09 再加第 20 域「lake 视图路径」**（迁 E 盘时 catalog 整目录带过来、而**视图 SQL 里的绝对路径不会被迁移改写** —— 实测 12 个视图仍指 `F:/A-data` 冻结副本（止于 09-30），其中 `biz.raw_adj_factor` 被 `bars="lake"` 装配 `JOIN` 消费 ⇒ 因子缺的日子**整日消失**（10-08 实测 `day_adj` 5,205 行、装配出来 `max(d8)=20260930`），而 T1~T10/健康检查/契约兼容性**全绿** ⇒ 这类"少一天"必须由路径判据兜住；判据含自检、能红）；**2026-10-05 修复批次**：门禁新增「判读」列（只看输出**尾部 12 行**里的 WARN/SKIP 并显式标出，`--fail-on-warn` 可判红）、`内容指纹` 排除当日且 `changed` 不写回基线）—— **当前 21 域**（`--fast` 实测，2026-10-11） |
+首次执行即崩链：③ 崩 → ④ `build-biz` 丢行 100% 被拒 → T5 红）；**2026-10-09 再加第 20 域「lake 视图路径」**（迁 E 盘时 catalog 整目录带过来、而**视图 SQL 里的绝对路径不会被迁移改写** —— 实测 12 个视图仍指 `F:/A-data` 冻结副本（止于 09-30），其中 `biz.raw_adj_factor` 被 `bars="lake"` 装配 `JOIN` 消费 ⇒ 因子缺的日子**整日消失**（10-08 实测 `day_adj` 5,205 行、装配出来 `max(d8)=20260930`），而 T1~T10/健康检查/契约兼容性**全绿** ⇒ 这类"少一天"必须由路径判据兜住；判据含自检、能红）；**2026-10-05 修复批次**：门禁新增「判读」列（只看输出**尾部 12 行**里的 WARN/SKIP 并显式标出，`--fail-on-warn` 可判红）、`内容指纹` 排除当日且 `changed` 不写回基线；2026-10-12 增 `--accept-changed`：数据修复这类**已知来因**的历史改写可一次性签字接受，不必清空整个账本）—— **当前 30 域**（`--fast`，2026-10-12 实测；第 29 域 = **「研报域质检」**（ducklake_rep：8 表齐备/`rep_id` 唯一/逐日账本/markdown **全量**落地/派生 5 表重算逐值/注册表三处路径级同构，离线秒级）、第 30 域 = **「日志域质检」**（`logs\` 布局/字段/seq 完整性/接入覆盖/脱敏/保留剪枝 + Rust-Python 跨语言同构，`--self-test` 16 项负例自证能红 —— 抓「脚本照跑但 logs 里什么都没留下」这类 T1~T10 看不见的静默失效）；本轮补：第 26 域「因子诊断」、**第 27 域「数据量级合理性」（自检）** 与 **第 28 域「数据量级合理性（真跑档）」**—— 后者是补审 L6-01 的产物：头一个只跑 `--self-test`（纯函数不连库）⇒ M1~M4 的真库判据**事实上从不执行**，与「因子域」当年 `--full` 从不执行是同一个坑）。⚠️ **第 27 域的存在理由**（2026-10-12 深度审查 CRITICAL-01/02）：26 个域的数据判据**全是结构性的**（行数/主键/NULL/账本/日期边界），**没有一条比对量级** —— 于是「2026-09-21 起科创板 vol/amount 被放大 100 倍」与「北交所 343 只整块消失」两条静默损坏并存了 9 个交易日而门禁全绿。新域四判据：M1 成交额/流通市值 ≤100%（换手上界）· M2 单标的成交额日比 >50x（抓孤立单只异常，实测抓到 688602.SH 2026-09-17）· M3 标的总数日降 >3%（抓整块消失，实测抓到 2026-09-21 的 5550→5207）· M4 量价自洽（抓单边 100 倍）。已知例外走 `KNOWN` 登记（现登记 `M3:2026-09-21` 北交所缺口，降 WARN 但不失效） |
 | 工作区目录 / 命名 / 存放边界细则 | .agents/docs/文件与工作区约定.md |
 | sim_train 迁移进度 / 契约映射（Python→Rust） | .agents/docs/sim_train迁Rust契约映射.md |
 | 回测产物规范（策略层，参照 CHESHI 规则） | .agents/docs/回测产物规范.md |
 | **对拍验收**（改动配可证伪的对拍 / 四种形式判据 / 留痕与例外登记） | .agents/docs/对拍规范.md |
 | 备份 / 灾备 / 快照 / 自动备份 hook / 恢复演练 | .agents/docs/备份体系.md |
-| 技能库（按域：数据 / 备份 / 策略文件 / 回测 / 股票池 / **加密** / **公告** / **因子(alpha)** / 数据源 / 文档同步 / **深度审查** / **投研台(investment-desk)** / **实盘(live-cli)** / `/mtw`） | .agents/skills/<名字>/SKILL.md |
+| **统一日志系统**（JSONL 契约 · 人读格式 · 接入配方 · 日志.py list/tail/stats/grep/prune · 门禁「日志域质检」L1~L6） | .agents/docs/日志系统.md（驱动技能 `log-cli`） |
+| 技能库（按域：数据 / 备份 / 策略文件 / 回测 / 股票池 / **加密** / **公告** / **研报(rep-cli)** / **因子(alpha)** / 数据源 / 文档同步 / **深度审查** / **投研台(investment-desk)** / **实盘(live-cli)** / `/mtw`） | .agents/skills/<名字>/SKILL.md |
 | **深度审查**（**并发守卫·结论落盘·预算与收敛 DoD** / 判据与分级 / 分档对抗式证伪 / 修复批次纪律 / 报告模板） | .agents/skills/deep-review/SKILL.md |
-| **因子(alpha)研究系统**（DSL/注册表/静态门 · 算子核与 OPSET · 面板装配口径 · IC/IR/严格门/指纹/多重检验 · 对拍与门禁「因子域/因子域交付档」 · **组合层/成本/尾部剔除/合成/相关性与衰减/中性化/容量与拥挤度/归因（§10~§18）** · 加因子流程与陷阱） | .agents/docs/因子系统.md |
+| **因子(alpha)研究系统**（DSL/注册表/静态门 · 算子核与 OPSET · 面板装配口径 · IC/IR/严格门/指纹/多重检验 · 对拍与门禁「因子域/因子域交付档」 · **组合层/成本/尾部剔除/合成/相关性与衰减/中性化/容量与拥挤度/归因（§10~§18）** · **因子研究记录 alpha note（§19）** · 加因子流程与陷阱） | .agents/docs/因子系统.md |
 | **因子→策略方法论（六道闸）**：池先行(筛选池=策略池) → 全库筛选(240条不手挑) → 诊断(衰减h*/中性化/拥挤度/容量) → 组合(尾部/权重/成本) → **策略化口径对齐清单** → 验证(walk-forward/子窗双赢/邻域/多重检验) → 上线(全期跑赢池等权+笔数+容量+实盘折扣) | .agents/docs/因子系统.md §18；知识库 METHOD-005 |
 | **因子→组合已落地**（A1 组合构建层 · A2 成本 · A3 合成 · A4 相关性与衰减 · A5 中性化 · A6 容量/拥挤度 · #9 归因；门禁「因子组合层」域，含正反例） | .agents/docs/因子系统.md §10~§17 |
 | **因子→组合的接口缺口**（2026-10-10 调研 + 本机实测：缺组合构建层/尾部处理/成本/合成方法/中性化；含路线图） | .agents/docs/因子系统.md §9 |
@@ -53,6 +54,8 @@
 | **加密域审查与迁移记录**（历次审查的逐条修复：加密 B2 迁移 / 5m 双向 / 两轮全项目审查） | .agents/docs/加密域审查与迁移记录.md |
 | **ETF 域**（CHESHI ETF 库迁移口径 / 单位归一 / 规则池三池 etf_all·etf_liquid·etf_industry / 池调参入口 / 已知缺陷） | .agents/docs/ETF域迁移与池子系统.md |
 | **实盘信号台**（apps\live：盘后候选清单 / 持仓台账 / **策略原生 manage() 退出建议** / T+1 复盘；信号=建议、持仓=事实、不自动下单；参考 D:\quant_live_open 但复用本仓策略层与数据层） | .agents/docs/实盘系统设计.md |
+
+| **研报域**（ducklake_rep：东财全市场按日枚举 / PDF→markdown 存档 / 5 派生表 + rep_sum 日汇总 / R1~R8 质检 / md_tools rep） | .agents/docs/研报系统.md |
 
 ## 定位
 
@@ -307,6 +310,21 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4313 交易日，202
 > （实测同一 `seDate` 查询里 245 条落在次日 00:0x）⇒ **按日聚合一律用 `ann_date`**。
 > ⚠️ 接口 `category=` 只有**定期报告四类**有效（`category_bndbg_szsh` 实测 1,463 vs 全量 6,537）；
 > `业绩预告`/`业绩快报` 的类目码**静默返回全量**（等于没过滤）⇒ md 范围裁剪走标题正则。
+配套**研报库** `ducklake_rep\\`（**2026-10-12 新增，第 8 个在役库**，`key=rep`；**独立成域**）：
+8 张表 = `rep_master`（东财研报中心**全市场按日枚举**，1 行 = 1 篇，唯一键 `rep_id`＝infoCode）/
+`rep_import_log`（逐日账本：源声明 `hits` vs 实存）/ `rep_md_index`（正文 markdown 索引）
++ 5 张派生（`rep_daily_stats`/`rep_stock_daily`/`rep_org_daily`/`rep_eps_revision`/`rep_theme_daily`）；
+落地 = `scripts\v2\落地\研报日更.py`（拉取 + PDF→markdown）+ `scripts\v2\落地\研报汇总.py`（派生 + `rep_sum\<日期>.md/.json` 日汇总）；
+规则层 = `scripts\v2\研报规则.py`（DDL / 字段映射 / 类别 / 评级 / 主题 / markdown 渲染 —— 落地与质检**共用一份**）；
+正文 markdown 存档 = `E:\A-data\rep_md\<YYYY>\<YYYY-MM-DD>\<rep_id>.md` + 当日 `_index.md`（**持久层、AI 可读**），
+PDF 只是中间物（`--keep-pdf` 才落 `_tmp\rep_pdf\`，不进快照）；
+质检 = `scripts\v2\质检\研报质检.py`（R1~R8，**已挂 门禁.py**；R5 派生重算逐值对拍、R7 注册表三处同构、R8 `--online` 抽样重下 PDF 重抽）；
+查询 = `md_tools rep status|query|summary|find`；`md_tools status` 增第 10 节 `rep`（**只报不判** —— 研报按发布日推进，周末/假期本就 0 篇）。
+> 🔴 **源侧三个坑（写死）**：① `pdf.dfcfw.com` 有 **TencentEdgeOne 反爬** —— 挑战页也返回 200 + `application/pdf`（987 字节 script）⇒ **必须验 %PDF 魔数**；② 源 record **没有 qType 字段**，类别靠按请求 qType 注入的 `_qtype` + `column` 码（`002003001/2`=券商晨会、`002001001*`=宏观研究、`002001002*`=策略报告）；③ `ratingChange` 数值语义**未解码**（实测 {0,2,3,4}，官方无文档）⇒ 评级方向只看 `ratingName` vs `lastRatingName` 档位，原样存 `rating_change_raw` **不当口径用**。
+> ⚠️ **研报是"活"数据**：盘后持续发布（2026-10-12 15:00 仅 6 篇个股研报、全天 58 篇）⇒ 日更挂 **DSH 定时任务「研报域日更 22:40」**（与 17:30 主任务解耦），漏日靠 `--补漏` 重跑账本里非 ok 的日子。
+> **建库当日实测（2026-10-12）**：2026-10-09 源声明 79 / 实存 79、markdown 79 ok（57s）；2026-10-12 58/58（43s）；
+> 派生 2 日 × 5 表逐值一致；质检 PASS（FAIL 0 / WARN 0）、`--online` 3 篇逐字符相同；门禁「研报域质检」判读干净；落地回归 REP-01 全过。
+> 口径正本见 **.agents\docs\研报系统.md**；驱动技能 `rep-cli`。
 配套**股票池库** `ducklake_pools\`（2026-09-24 新增，2026-09-29 迁 lake：区间制成员 + pit 语义，
 `strategy pool` CLI 12 子命令，`--db` 默认即该目录；策略 `CONFIG.universe=["pool:<名>"]` 一行引用；
 在役 44 池（2026-10-11 实测；2026-10-10 起新增 ETF 池族，首批 `etf_all` 2,515 / `etf_liquid` 588 / `etf_industry` 60，见 `.agents\docs\ETF域迁移与池子系统.md`；ETF 日线事实层 `parquet_v2\etf`（**266.7 万行 / 2,515 只 / 至 2026-10-09**，近 5 日活跃 1,970 只；2026-10-10 修掉 1,953 只的 08-22~09-09 中间缺口，见 docs §1 数据完整性；**日更 = `scripts\v2\落地\ETF日更.py`（腾讯源：bfq 价量 + qfq 复权事件），已挂日更十步 ⑥c 步**（2026-10-10；体检脚本面 27 项全在、PASS rc=0；实跑 3,909 行/失败 0）；**2026-10-11 起带复权因子维护** —— qfq/bfq 比例阶跃识别份额折算/分红，新行因子 = 末行顺延 × 事件比例、覆盖写**只覆盖价量**、窗口内漏记自愈（🔴 2026-10-10 的 `--since 2026-06-01` 补漏曾把 6/1 起 **79,069 行因子覆盖成 1.0** ⇒ 45+ 起折算变 −50%~−77% 假暴跌；已按 shadow 权威值 + 腾讯事件修复：金标 4/4、全库复权断裂 0；口径与边界见 `.agents\docs\ETF域迁移与池子系统.md` §2.1、留痕 `工作区\ETF数据库完善_20261011\`））；**策略已移植**：`apps\strategy\examples\ashare\etf_rotation.py`（`bars="etf"` 数据源 + `pool:etf_industry`，池不硬编码）——池定稿=每类2/均额>=5000万/上市>=3年 + 允许港股通；**池优化后 +11.35%（夏普 0.23，与 CHESHI +9.41%/0.23 同量级）**，优化前 −16.81% ⇒ 池口径净增约 +28pct，见 docs §6 与 工作区/ETF轮动迁移_20261010/池优化记录_20261010.md）；**已接因子系统**：`alpha --source etf`，本池近 3 年仅 `academic_cma` 过严格门、跨窗无稳定因子，见 docs §7；**多因子两轮实测**（`etf_multifactor.py`）：量能/流动性族 6 因子全无效（六因子全开 +0.02% vs 纯动量 +11.86%），但**价格族有效** —— 现默认 `mom20+accel+amt60` = **+22.72%/夏普 0.40/MDD 26%**（单加 accel +25.81%），两子区间均优于基准；另证伪「放宽集中度」与「因子用于池层」；**出场/风控扫描**：MA5 已最优（MA10 +11.23%/MA20 −35.79%），
@@ -347,39 +365,54 @@ np_growth2_mainboard·np_growth2v2_mainboard + **B2 专用池 b2_lowvol_800**
 （策略 `CONFIG.universe_mode="daily"` → 数据源期物化 `bars.in_universe` 列，信号一行过滤；
 并集仍决定物化代码集），池资产体检 `scripts\v2\质检\池库体检.py`（台账 `pool-cli\references\池资产台账.md`））；**新增池**走 `scripts\v2\质检\新池脚手架.py`（模板 SQL/CSV + 五步判据 + 收尾清单，缺省只出计划不写库）与 pool-cli 技能 `references\新增池指南.md`；引擎侧 `pool create --check`＝登记前编译/列契约校验（不过不登记）、`resolve --strict`＝解析 **0 行**（规则池未物化 / 区间不覆盖该时点）即判 rejected rc=1（默认只 warning，`list` 带 `empty` 标记）。
 
-**中证800 短持有高盈亏比因子策略（2026-10-11 新增**，apps\strategy\examples\ashare\csi800_payoff_short.py
-+ apps\strategy\fin_sql\csi800_payoff_ind.sql**）**：池 pool:csi800_pit（universe_mode="daily"）
-+ 复合因子 z(alpha101_040) + z(gtja191_005) 取前 5 + 池成分等权指数「> MA20 且 > MA60」制度闸门
-+ 出场 = 收盘 -3% 止损 / 满 5 交易日到期（**不设止盈**）⇒ **持仓上限 1 周、实测均约 4 个交易日**。
-真引擎实测（2022-01-04~2026-09-30，capital=1e6 五件套变体）：**盈亏比 1.437 / 胜率 44.4% /
-逐笔毛期望 +32.0bp / 全期 +21.22% / 回撤 -8.80% / 夏普 0.523**；子窗 2022-24 **+9.43% vs 池等权 -2.60%**、
-2025-26 +10.91% vs 池等权 +26.09% ⇒ **高盈亏比 + 低回撤的防御型结构，但全期仍跑输同池等权
-（闸 6 红，按「研究/观察」态交付）**；踩坑（🔴 **DuckDB 的 NaN 在 DESC 里排最前** ⇒ 首版买进的全是
-"因子未定义"的票、-57.21%/回撤 59.51% 且 rc=0 不报错；黏性状态信号的入场数 ≠ 每天 top_k；
-槽位争用下离线估计失真）与全部口径见 报告\回测\csi800_payoff_short\NOTES.md（六道闸 6/7），
-研究目录 工作区\因子策略_20261011\。
+**A股 真 alpha 盈亏比短持有策略（2026-10-11 第三轮定稿**，apps\strategy\examples\ashare\payoff_short_ashare.py
++ apps\strategy\fin_sql\csi800_payoff_ind.sql**；一/二/三轮同名演进，第三轮把目标改成「盈亏比必须来自因子本身」**）**：
+池 pool:csi800_pit（universe_mode="daily"）+ **qlib158_std60**（`ts_std(close,60)/close`，60 日波动）池内 z 取前 5
++ 池成分等权指数「> MA20 且 > MA60」闸门 + **持有 5 交易日、零止损零止盈**。
+真引擎实测（2022-01-04~2026-09-30，capital=1e6）：**盈亏比 1.682（净 1.649）/ 两子窗 1.719 · 1.627 /
+胜率 47.3% / 平均盈利 +9.35% · 平均亏损 -5.56% / 逐笔毛期望 +149.8bp（净 +137.8bp，t=2.23）/
+全期 +32.41% / 回撤 -11.59% / 夏普 0.676 / n=281 笔**；重放逐位相同。
+🔴 **盈亏比来自因子本身**：去掉闸门与一切出场规则，该因子前 5 名照样 **1.626**
+（对照：上一轮复合因子同条件只有 1.147）⇒ 选股口径的盈亏比，不是出场制造的。
+**归因实验（同池同区间，真引擎）—— 本仓最重要的一条方法论结论**：
+**机械止损 +2.19**（1.33→3.52，即前两轮的 3.5 全部来自这里）> **择时 alpha +0.16**（闸门）>
+**alpha 驱动出场 +0.08** > **截面 alpha ±0.08 且方向为负**（28 个 BH 显著因子前 10 盈亏比 1.060~1.218，
+全池基线 1.140；最强 alpha `alpha101_016` t=11.3 的盈亏比 1.110 **低于基线**；IC 最高的低波动类
+`adata_etf_lowvol20` IC 0.052 → 盈亏比 1.095）⇒ **"高盈亏比"与"有 alpha"在结构上对立**。
+**全库 240 因子 × 固定持有期扫描**（工作区 _63_all240.py，无止损无出场）：前 10 名盈亏比**中位数 ≈ 基线**
+（h3 1.142 vs 1.140）；盈亏比随持有期单调升（h1 1.11→h5 1.16→h20 1.27→h60 1.46，漂移效应）；
+**「t_day≥2 且均值>0」的因子 h1 有 0/240、h3 有 4/240（最高 1.328）、h5 有 8/240（最高 1.374）**
+⇒ 1 天持有期在日频**没有可靠 alpha**。**机制**：全池按 20 日波动五分组盈亏比 1.151→1.195 而均值
++9.5bp→+0.2bp ⇒ 盈亏比 ≈ 波动率量级。std60 的因子侧证据：BH-FDR 显著（IC t=-4.15）、4 折方向一致、
+分层组合净年化 **11.01%（全库最高）**、容量 5.15 亿（最高）、换手 6.56x（低）。
+⚠️ 局限：std60 是**同一样本内**从 240 因子里挑的（选择偏差，缓解 = BH-FDR + 4 折 + 双窗一致，
+真样本外切分未做）；高波动篮子单笔风险大、n 仅 281 笔（逐笔 t=2.23 / 日聚类 t=1.49）。
+全部口径与前沿见 报告\回测\payoff_short_ashare\NOTES.md（六道闸 6/7），研究目录 工作区\因子策略_20261011\。
+📌 前两轮口径保留为可选档：`stop_loss=0.0`（机械保本止损 3.515）/ `rank_key=alpha_score`（复合因子 1.310）。
+📌 同轮框架侧：`pipeline.py` 放开 `universe_mode="daily"` + `bars_intraday` 的硬拒，CLI 新增 `--bars-intraday`；
+策略层 13 套件全绿。
 配套**整仓快照备份** `G:\A-data_snapshots\`（2026-09-27 新增，G 盘 3 TB 到位后启用）：
 `md_tools backup snapshot|list|prune|verify|restore` —— 硬链接去重（内容未变零成本）+ 时间桶保留
 （7 天全留/30 天每天 1/180 天每周 1/更久每月 1）+ 空间守卫（水位 150 GB）；双档
-light（**2026-10-03 实测 11,583 文件 / 174.9 GB 逻辑（1000 进制）；2026-10-05 复测 13,008~13,488 文件**：含**在役 7 个 lake 全部**（biz/fin/idx/pools/ind/crypto/ann）、
+light（**2026-10-03 实测 11,583 文件 / 174.9 GB 逻辑（1000 进制）；2026-10-05 复测 13,008~13,488 文件**：含**在役 8 个 lake 全部**（biz/fin/idx/pools/ind/crypto/ann/rep）、
 事实层与 `tsh_*` 基线；首次纳入 ind/bt 实拷 32.6 GB / 5 分钟，**其后每份增量 MB 级**——DuckLake 的 data 文件
 append-only，未改写即走硬链接，故“大 lake 每份实拷 42 GB”的旧判断有误；`mirror/` 只读镜像走 EXCLUDE 不进档；
 `ducklake_ind` 随 light 档（2026-09-29 修正：曾误列 EXCLUDE 致 full 名不副实）；`ducklake_bt`
 （**已于 2026-09-29 退役删除**：注册项暂留、目录不存在，**新快照不再含**、历史快照内仍有其数据））/
-full（**与 light 等同** —— 在役 7 个 lake 已全部纳入 light 档，full 不再有额外内容）；
+full（**与 light 等同** —— 在役 8 个 lake 已全部纳入 light 档，full 不再有额外内容）；
 **挂日更序列第 ⑨ 步**（⑧ 财务四步＋财务时点事件落地之后）；**数据层锚点自动备份已改为「写方挂钩为主 + 计划任务兜底」**：
 **数据写方收尾即自动触发**（Rust `build-biz`/`build-ind`/`strategy pool` 写命令；Python **18 个落地脚本
 25 处** `notify_backup()` —— 2026-10-02 实测校正（新增 `加密日更.py` 2 处；上一版记 15/21 是 2026-10-01
 review #56 的数，原写"16 个脚本"曾把 `lakedb.py` 里的**定义**也数进去）。⚠️ **元数据两个写方
 （`元数据\元数据清洗.py`/`同步元数据表.py`）未挂钩**：
 它们的产物进备份锚点的 `meta` 维，改了**不会**触发自动备份，需靠 `backup hook` 逐时兜底或手工 `backup snapshot`）
-→ `backup auto` 按数据层锚点判定（锚点=**在役 7 个 lake** 的 catalog 快照水位
+→ `backup auto` 按数据层锚点判定（锚点=**在役 8 个 lake** 的 catalog 快照水位
 ＋`bt`（注册项暂留，恒 `-1/-1`）＋`parquet_v2` 全量＋
 元数据目录），变了才打；另有 `backup hook install` 注册的 Windows 计划任务「A-data backup auto」逐时兜底
 （**每 60 分钟、最小间隔 30 分钟**）；**不替代日更 ⑨ 步**；细节见
 `.agents/docs/备份体系.md` 与 `backup-cli` 技能；方案正本 `工作区\数据库审计与备份_20260927\快照备份方案_20260927.md`。
 **恢复演练已实演（2026-09-27 首演 PASS）**：快照实拷恢复 62GB/14.7 分钟 + 914 parquet/18 表
-行数逐一一致；季度演练流程与时间基线（**在役 7 个 lake 全在快照内** → **恢复=纯回拷**，完整份约 40 分钟级外推；
+行数逐一一致；季度演练流程与时间基线（**在役 8 个 lake 全在快照内** → **恢复=纯回拷**，完整份约 40 分钟级外推；
 重建链路只在极端场景才用）见
 `docs\质检\恢复演练_20260927.md`。
 本目录（`E:\A-data`）自包含：数据/脚本/元数据/文档。
@@ -417,18 +450,18 @@ review #56 的数，原写"16 个脚本"曾把 `lakedb.py` 里的**定义**也�
 ## 硬约束（违反会出错或损坏数据）
 
 1. **查询一律 `read_only=True` 打开 duckdb**（**全线已 lake 化，2026-09-29**：业务层 biz +
-   fin/idx/pools/ind/crypto/ann **在役七个 lake**（`crypto` 2026-10-02 新增、`ann` 2026-10-05 新增）都是 DuckLake
-   （**注册项共八条**（含 `ann`），其中 **`bt` 目录已于 2026-09-29
+   fin/idx/pools/ind/crypto/ann/rep **在役八个 lake**（`crypto` 2026-10-02、`ann` 2026-10-05、`rep` 2026-10-12 新增）都是 DuckLake
+   （**注册项共九条**（含 `ann`、`rep`），其中 **`bt` 目录已于 2026-09-29
    退役删除**、注册项暂留、挂载即失败）；
    旧单体 `.duckdb` 已于 2026-09-29 删除，
    仓库只留最前沿、冗余与历史交给 G 盘快照）。统一挂载层 **`scripts\v2\lakedb.py`（Python）/ `main.rs::LakeSpec`（Rust）**：
    ```python
    import sys; sys.path.insert(0, r"E:\A-data\scripts\v2")
-   from lakedb import lake_attach                    # LAKES：biz/fin/idx/pools/ind/crypto + 已退役的 bt
+   from lakedb import lake_attach                    # LAKES：biz/fin/idx/pools/ind/crypto/ann/rep + 已退役的 bt
    con = duckdb.connect()                            # 内部 LOAD ducklake + LOAD sqlite
    lake_attach(con, "biz", ro=True, use=True)        # 业务层 → USE biz
    lake_attach(con, "ind", ro=True, use=False)       # 指标库 → ind.<表> 前缀访问
-   # 等价手写（biz 为例；fin/idx/pools/ind/crypto 换 catalog/data 路径即可）：
+   # 等价手写（biz 为例；fin/idx/pools/ind/crypto/ann/rep 换 catalog/data 路径即可）：
    # ATTACH 'ducklake:sqlite:E:/A-data/ducklake/catalog.db' AS biz
    #        (DATA_PATH 'E:/A-data/ducklake/data', READ_ONLY)  → USE biz
    ```
@@ -444,8 +477,8 @@ review #56 的数，原写"16 个脚本"曾把 `lakedb.py` 里的**定义**也�
    （2026-10-01 全项目 review 更正：旧文案写的 `?????????.parquet` 全仓零使用、且与命名脱节。）
 3. **禁止直接写事实层 `parquet_v2\` 目录**：写入必须走脚本（原子落盘 `.tmp` → `os.replace`）。
    自造写入绕过原子性，断电时会损坏数据。
-4. **文件级读写互斥只对 legacy 单体库成立；在役 7 个 lake 走 MVCC（2026-09-29 起；crypto 2026-10-02、ann 2026-10-05 加入）**：
-   biz/fin/idx/pools/ind/crypto/ann 七个在役 lake（`bt` 注册项暂留、目录已删）全部 DuckLake 化后，**读者可在写入期间并发查询**，
+4. **文件级读写互斥只对 legacy 单体库成立；在役 8 个 lake 走 MVCC（2026-09-29 起；crypto 2026-10-02、ann 2026-10-05、rep 2026-10-12 加入）**：
+   biz/fin/idx/pools/ind/crypto/ann/rep 八个在役 lake（`bt` 注册项暂留、目录已删）全部 DuckLake 化后，**读者可在写入期间并发查询**，
    产线不再需要「避开写入窗口」；唯一残留约束是 **catalog.db 是 SQLite WAL 单写者**——
    **两个写入方不要并发跑**（如 `build-biz` × `派生频率落地`、`strategy pool refresh` × 池库维护）。
    独立 `.duckdb` 文件的「写时独占、常驻只读挡写方」语义随旧库删除一并失效
@@ -496,6 +529,9 @@ review #56 的数，原写"16 个脚本"曾把 `lakedb.py` 里的**定义**也�
    2026-09-24 新增**策略层 Python 运行器** `apps\strategy\`（loader/ctx/runner + manage 两遍管线 +
    回测产物 reports + 股票池 universe；独立本地仓永不推送；Rust 侧 = `apps\strategy_rs`）。
    **2026-10-09 新增实盘信号台 `apps\live\`**（盘后候选清单/持仓台账/操作单，独立本地仓永不推送——台账含个人交易记录）。
+   2026-10-12 其**实时一拍换通道**：新增落地层协议正本 `scripts\v2\落地\实时快照.py`（腾讯批量快照
+   80 码/请求 + mootdx 主源可选，带真实成交额、覆盖北交所），`run --realtime` 实测 **200.7s → 8.3s**；
+   同轮修 **pool scope 用区间并集**导致盘中 `in_universe` 整片 TRUE、**成分闸失效**的 bug（改按当日成分解析）。
    **2026-09-28 直连改造（快照机制退役）**：回测数据源改 `bars="lake"`（业务层现场
    装配 + `CONFIG["fin_sql"]` 衍生视图现算，`dblink.py` 统一挂载与事件表水位守门）；
    **2026-09-29 复权口径定稿（双视图 + 会计层 + 冻结库退役）**：装配改**双视图**（后复权做信号/指标、
@@ -579,6 +615,18 @@ review #56 的数，原写"16 个脚本"曾把 `lakedb.py` 里的**定义**也�
   **`picks --alpha ID [--side top|bottom] [--n N] [--diff]`**（**照单执行，2026-10-08 P0-3**：
   读 run 的 `holdings/<id>.csv` 给最新一期清单，`--diff` 给与前一期的**同口径**新增/移出 ——
   `--n` 同时截两侧，避免"当前 5 只比前一期 12 只"的误导）/
+ **`note add|list|show|check|rm`**（**因子研究记录，2026-10-12 用户要求**：把"在什么数据范围下
+ 做了什么测试、得出了什么结论"记在**因子自己身上**。三段必填 `--window`/`--test`/`--finding`，
+ 加 `--verdict usable|watch|rejected|pending`（枚举 fail-closed）、`--tag`/`--evidence`/`--metrics JSON`/`--run`。
+ 正本 = `<zoo>/notes/<alpha_id>.jsonl`（**只增不改**的追加台账，随注册表入库 —— 不放 `报告/`，
+ 那里已 gitignore）；人读视图 = 同目录 `.md`（每次 add 后整文件重生成，勿手改）；
+ `list` 支持 `--alpha/--verdict/--tag/--limit` 过滤；`check` 做结构体检（解析/必填/因子存在/
+ 文件名一致/rid 唯一，rc=1）；`rm --rid` 是**纠错通道**（缺省 dry-run，`--yes` 才删，rid 不重编号）；
+ `alpha show` 会带出记录数与最新结论。⚠️ 未知因子 id 拒绝落记录（fail-closed）；
+ `load_registry` 只认 `*.jsonl` **文件** ⇒ `notes/` 子目录不污染注册表）/
+ **首条实战记录**：`qlib158_std60` 5 条（240 因子盈亏比第一 → 策略盈亏比 1.682 → bench/4 折 OOS →
+ 风险与局限），另有 alpha101_040 / gtja191_005 / alpha101_016 / adata_etf_lowvol20 / academic_rmw /
+ academic_cma 各 1 条（共 10 条 / 7 因子）；口径见 docs §19
   P0 组合视角读数（换手率/持仓重合/年化/夏普/回撤/对基准超额）随 `alpha bench` 落
   `rows.csv` 与 `perf\<id>.csv`；口径（非重叠为主、基准=idx.open、成本未建模）见 docs §6.1
   ⚠ **视图（2026-10-08 审查批2 定稿）**：不带前缀的价类列（`open/high/low/close/vwap`）一律**后复权**；
