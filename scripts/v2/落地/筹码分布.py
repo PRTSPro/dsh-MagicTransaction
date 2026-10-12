@@ -105,7 +105,9 @@ def cyq_series(rows: list[dict], *, bins: int = BINS, method: str = "triangle",
         g_lo, g_hi = lows[0] * (1 - PAD), highs[0] * (1 + PAD)
     if not (g_hi > g_lo):
         g_hi = g_lo + 1e-6
-    grid = np.geomspace(g_lo, g_hi, bins) if fixed_grid else np.linspace(g_lo, g_hi, bins)
+    # ⚠️ 两条路径都用**线性**间距：固定网格与"复刻原版"路径的差异必须**只来自网格扩张**，
+    #    否则 EM-02 的对照用例（横盘时两条路径应一致）会因间距类型不同而失去意义（本仓实测踩过）。
+    grid = np.linspace(g_lo, g_hi, bins)
     chips = None
     out: list[dict] = []
     prev_close = None
@@ -116,7 +118,7 @@ def cyq_series(rows: list[dict], *, bins: int = BINS, method: str = "triangle",
         capped = False
         # 因果扩张（仅 fixed_grid）：越界才扩，且旧筹码保质量重采样
         if fixed_grid and chips is not None and (low < grid[0] or high > grid[-1]):
-            new_grid = np.geomspace(min(grid[0], low * (1 - PAD)), max(grid[-1], high * (1 + PAD)), bins)
+            new_grid = np.linspace(min(grid[0], low * (1 - PAD)), max(grid[-1], high * (1 + PAD)), bins)
             cum = np.concatenate(([0.0], np.cumsum(chips)))
             cdf = np.interp(new_grid, grid, cum[1:], left=0.0, right=float(chips.sum()))
             new_chips = np.diff(np.concatenate(([0.0], cdf)))
