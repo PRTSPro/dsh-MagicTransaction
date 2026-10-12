@@ -1,0 +1,372 @@
+# -*- coding: utf-8 -*-
+r"""筹码分布（CYQ）—— 移动成本分布 + 集中度/获利盘/穿透率，落 `parquet_v2\cyq`。
+
+## 来源与移植说明（2026-10-12）
+
+移植自 CHESHI `magicquant_mcp/cyq_engine.py`（陈浩筹码理论 / 同花顺 CYQ 口径）。
+**先核原版，再本地化**，四处差异必须知道：
+
+| 原版 | 问题 | 本仓 |
+|:--|:--|:--|
+| 用**前复权**价（`*_qfq`） | 前复权锚定在**区间末** ⇒ 每次除权整段历史价平移，**同一历史日的 CYQ 会变**（不可复现） | 用**后复权** `biz.day_adj`（历史不变 ⇒ 可复现，与策略层信号口径一致） |
+| 价格网格**逐日扩张**（`new_min/new_max` 取历史并集）且只对**数值**做 `np.interp` | 网格变宽时 Δ 变大、旧筹码被**摊薄到更宽的价格区间**（形状被抹平、集中度被高估"分散"） | **全程固定网格**（窗口 [min_low×0.9, max_high×1.1]，一次划定，不随日扩张） |
+| 换手率来自 `daily_basic.turnover_rate`，缺失 **ffill** | 本仓无 daily_basic；ffill 会把停牌日的换手率当真实换手（停牌不该衰减） | 由 `vol / 流通股本` **现算**（实测与东财 TURNOVERRATE 逐值相等，72 例）；停牌日 vol=0 ⇒ 换手 0 ⇒ 不衰减（正确） |
+| 逐股单跑、无批量 | 只能研究单只 | 提供批量接口（研究用；全市场 × 长历史在 Python 里是小时级 —— 长期重复运行应迁 Rust） |
+
+**算法**（与原版一致的部分）：`chips_t = chips_{t-1} × (1 − decay) + daily_dist × decay`，
+`decay = min(换手率 × 系数, 1)`；当日成交按**三角分布**（峰值=收盘价，向 low/high 线性衰减）
+或均匀分布摊在 [low, high]；首日全量筹码按当日分布初始化。
+
+指标口径（与原版一致，**符号方向容易看反**）：
+- `winner`（获利盘比例）= 成本 < 收盘 的筹码占比；
+- `conc_90` = (c95 − c5) / (c95 + c5) × 100 —— **数值越小越集中**（同花顺口径）；
+- `active_chips` = winner(close×1.1) − winner(close×0.9)（活跃筹码）；
+- `penetration` = 当日价格穿越区间内的筹码占比。
+
+跑法::
+
+    %PY% scripts\v2\落地\筹码分布.py --self-test
+    %PY% scripts\v2\落地\筹码分布.py --codes 600519.SH,000001.SZ --start 20240101 --end 20261009
+    %PY% scripts\v2\落地\筹码分布.py --codes 600519.SH --out-dir E:\A-data\工作区\cyq --no-land
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from datetime import datetime
+from typing import Any
+
+import numpy as np
+
+sys.path.insert(0, r"E:\A-data\scripts\v2")
+
+BINS = 240
+PAD = 0.10          # 价格网格上下各留 10%（与原版一致）
+
+
+def daily_distribution(low: float, high: float, close: float, grid: np.ndarray,
+                       method: str = "triangle") -> np.ndarray:
+    """当日成交在固定价格网格上的分布（和为 1）。
+
+    · high<=low（一字板/停牌）⇒ 全部落在最近的网格点；
+    · triangle：以 close 为峰，向 low/high 线性衰减（原版口径）；
+    · uniform：区间内等权。
+    """
+    d = np.zeros(len(grid))
+    if not (high > low):
+        d[int(np.argmin(np.abs(grid - close)))] = 1.0
+        return d
+    if method == "uniform":
+        d[(grid >= low) & (grid <= high)] = 1.0
+    else:
+        lo_m = (grid >= low) & (grid <= close)
+        hi_m = (grid > close) & (grid <= high)
+        if close > low:
+            d[lo_m] = (grid[lo_m] - low) / (close - low)
+        else:
+            d[lo_m] = 1.0
+        if high > close:
+            d[hi_m] = (high - grid[hi_m]) / (high - close)
+        else:
+            d[hi_m] = 1.0
+    s = d.sum()
+    return d / s if s > 0 else d
+
+
+def cyq_series(rows: list[dict], *, bins: int = BINS, method: str = "triangle",
+               decay_k: float = 1.0, fixed_grid: bool = True) -> list[dict]:
+    """逐日移动成本分布。
+
+    rows：按日期升序的 [{date, low, high, close, turnover}]（turnover = 换手率**小数**）。
+    fixed_grid=True（本仓缺省）：网格一次划定（窗口极值 ±10%），不随日扩张 —— 修原版"网格扩张
+    摊薄旧筹码"的缺陷；False 复刻原版行为（用于对拍差异）。
+    返回逐日指标（含 cost 分位、集中度、获利盘、活跃筹码、穿透率）。
+    """
+    if not rows:
+        return []
+    lows = [float(r["low"]) for r in rows]
+    highs = [float(r["high"]) for r in rows]
+    if fixed_grid:
+        # 本仓缺省：**一次划定**全窗口网格（旧筹码永远不会因为网格变化被摊薄）
+        g_lo, g_hi = min(lows) * (1 - PAD), max(highs) * (1 + PAD)
+    else:
+        # 复刻原版：网格从**首日**价格区间起、逐日按当日 [low,high] 扩张。
+        # 🔴 自检抓到过我这里写错：初始若用全窗口网格，扩张分支**永不触发** ⇒
+        #    对拍退化成"两条完全一样的路径"（差异恒 0，根本证伪不了原版缺陷）。
+        g_lo, g_hi = lows[0] * (1 - PAD), highs[0] * (1 + PAD)
+    if not (g_hi > g_lo):
+        g_hi = g_lo + 1e-6
+    grid = np.linspace(g_lo, g_hi, bins)
+    chips = None
+    out: list[dict] = []
+    prev_close = None
+    for r in rows:
+        low, high, close = float(r["low"]), float(r["high"]), float(r["close"])
+        turn = float(r.get("turnover") or 0.0)
+        if chips is None:
+            chips = daily_distribution(low, high, close, grid, method)      # 首日全量初始化
+        elif turn > 0:
+            decay = min(turn * decay_k, 1.0)
+            if fixed_grid:
+                use_grid, old = grid, chips
+            else:                                                            # 原版：网格逐日扩张
+                lo2, hi2 = low * (1 - PAD), high * (1 + PAD)
+                use_grid = np.linspace(min(grid[0], lo2), max(grid[-1], hi2), bins)
+                old = np.interp(use_grid, grid, chips)
+            chips = old * (1 - decay) + daily_distribution(low, high, close, use_grid, method) * decay
+            if not fixed_grid:
+                grid = use_grid
+        # 指标
+        total = chips.sum()
+        below = chips[grid < close].sum() / total if total > 0 else 0.0
+        active = ((chips[grid < close * 1.1].sum() - chips[grid < close * 0.9].sum()) / total
+                  if total > 0 else 0.0)
+        pen = None
+        if prev_close is not None and total > 0:
+            lo_, hi_ = min(prev_close, close), max(prev_close, close)
+            pen = float(chips[(grid >= lo_) & (grid <= hi_)].sum() / total)
+        cum = np.cumsum(chips) / total if total > 0 else np.zeros_like(chips)
+
+        def cost(p: float) -> float:
+            i = int(np.searchsorted(cum, p / 100.0))
+            return float(grid[min(i, len(grid) - 1)])
+
+        c5, c15, c50, c85, c95 = (cost(x) for x in (5, 15, 50, 85, 95))
+        out.append({
+            "date": str(r["date"]), "close": close, "turnover": turn,
+            "avg_cost": float((chips * grid).sum() / total) if total > 0 else None,
+            "winner": float(below), "active_chips": float(active), "penetration": pen,
+            "cost05": c5, "cost15": c15, "cost50": c50, "cost85": c85, "cost95": c95,
+            "conc_90": ((c95 - c5) / (c95 + c5) * 100) if (c95 + c5) > 0 else None,
+            "conc_70": ((c85 - c15) / (c85 + c15) * 100) if (c85 + c15) > 0 else None,
+        })
+        prev_close = close
+    return out
+
+
+# ══════════════════════════════════════════════════════════════════
+# 数据加载（业务层 后复权 OHLC + 东财流通股本 → 换手率）
+# ══════════════════════════════════════════════════════════════════
+
+def load_rows(con, code: str, start: str, end: str) -> tuple[list[dict], dict]:
+    """读某标的的日线（**后复权**）+ 流通股本，现算换手率。
+
+    🔴 换手率 = vol / free_shares（**vol 单位是股**，2026-10-12 实测：与东财自己的
+    TURNOVERRATE 在 72 只龙虎榜股上逐值相等；×100 那版会差 100 倍）。
+    free_shares 缺失的日子换手记 0（不衰减）并**计数上报** —— 静默按 0 会让筹码"冻住"。
+    """
+    q = """
+    SELECT strftime(d.trade_date,'%Y%m%d') AS date, d.low, d.high, d.close, d.vol,
+           v.free_shares,
+           CASE WHEN v.free_shares > 0 THEN d.vol / v.free_shares END AS turnover
+      FROM day_adj d
+      LEFT JOIN em_valuation v ON v.ts_code = d.ts_code AND v.trade_date = d.trade_date
+     WHERE d.ts_code = ? AND d.trade_date BETWEEN CAST(? AS DATE) AND CAST(? AS DATE)
+     ORDER BY d.trade_date"""
+    s = f"{start[:4]}-{start[4:6]}-{start[6:8]}"
+    e = f"{end[:4]}-{end[4:6]}-{end[6:8]}"
+    raw = con.execute(q, [code, s, e]).fetchall()
+    if not raw:
+        return [], {"code": code, "days": 0, "missing_free_shares": 0, "fallback_days": 0,
+                    "start": None, "end": None}
+    # 流通股本缺失的日子：**用窗口内最近的可用值回填**（可见计数）——
+    #   · 直接记 0 换手会让筹码"冻住"（首跑实测：668 天里 667 天缺 ⇒ 获利盘/集中度全是垃圾）；
+    #   · 股本随时间变动（增发/回购/解禁），回填是**近似**，误差随 valuation 铺开自动消失；
+    #   · 一只股票整段窗口都没有 free_shares ⇒ **拒绝**（fail loudly，不产出垃圾数）。
+    fs_known = [float(r[5]) for r in raw if r[5] and float(r[5]) > 0]
+    if not fs_known:
+        raise ValueError(f"{code}: 窗口内无任何流通股本数据（em_valuation 未覆盖该区间）"
+                         f"—— 换手率无从计算，拒绝产出（先跑 东财落地.py --dataset valuation）")
+    fs_fix = fs_known[-1]                     # 最近可用值（窗口内最后一天）
+    rows, miss, fb = [], 0, 0
+    for d, lo, hi, c, vol, fs, to in raw:
+        if fs is None or float(fs) <= 0:
+            miss += 1
+            fb += 1
+            use_fs = fs_fix
+        else:
+            use_fs = float(fs)
+        turn = (float(vol) / use_fs) if use_fs > 0 else 0.0
+        rows.append({"date": d, "low": float(lo), "high": float(hi), "close": float(c),
+                     "turnover": max(0.0, turn)})
+    return rows, {"code": code, "days": len(rows), "missing_free_shares": miss,
+                  "fallback_days": fb, "free_shares_used": fs_fix,
+                  "start": rows[0]["date"], "end": rows[-1]["date"]}
+
+
+def land_code(code: str, metrics: list[dict], root: str) -> str:
+    """落 `parquet_v2\\cyq\\<code>.parquet`（**原子写**：.tmp → os.replace）。
+
+    为什么按标的分文件：逐标的幂等（重算某只只覆盖它自己的文件，不需要读改写整份大表），
+    消费者用 `read_parquet('.../cyq/*.parquet')` 一次读全。
+    """
+    import os
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    os.makedirs(root, exist_ok=True)
+    path = os.path.join(root, f"{code}.parquet")
+    cols = ["date", "close", "turnover", "avg_cost", "winner", "active_chips", "penetration",
+            "cost05", "cost15", "cost50", "cost85", "cost95", "conc_90", "conc_70"]
+    tbl = pa.table({c: [m.get(c) for m in metrics] for c in cols})
+    tmp = path + ".tmp"
+    pq.write_table(tbl, tmp)
+    os.replace(tmp, path)
+    return path
+
+
+CYQ_ROOT = r"E:\A-data\parquet_v2\cyq"
+
+
+def run(codes: list[str], start: str, end: str, *, land: bool = True,
+        bins: int = BINS, method: str = "triangle", root: str = CYQ_ROOT,
+        progress=None) -> list[dict]:
+    import duckdb
+    from lakedb import lake_attach, notify_backup
+    con = duckdb.connect()
+    con.execute("SET memory_limit='4GB'")
+    lake_attach(con, "biz", ro=True, use=True)
+    out = []
+    try:
+        for code in codes:
+            rows, meta = load_rows(con, code, start, end)
+            if not rows:
+                out.append({**meta, "ok": False, "why": "无数据（代码错/区间空）"})
+                if progress:
+                    progress(f"  {code}  跳过：无数据")
+                continue
+            m = cyq_series(rows, bins=bins, method=method)
+            path = land_code(code, m, root) if land else None
+            last = m[-1]
+            out.append({**meta, "ok": True, "path": path, "bins": bins,
+                        "last": {k: last[k] for k in ("date", "close", "winner", "avg_cost",
+                                                      "conc_90", "active_chips")}})
+            if progress:
+                progress(f"  {code}  {meta['days']} 天  末日 {last['date']} "
+                         f"获利盘 {last['winner']:.3f}  90集中度 {last['conc_90']:.2f}"
+                         + (f"  ⚠ 缺流通股本 {meta['missing_free_shares']} 天"
+                            if meta["missing_free_shares"] else ""))
+    finally:
+        con.close()
+    if land:
+        try:
+            notify_backup()
+        except Exception:                    # noqa: BLE001
+            pass
+    return out
+
+
+# ══════════════════════════════════════════════════════════════════
+# 自检（纯函数，不连库）
+# ══════════════════════════════════════════════════════════════════
+
+def _self_test() -> int:
+    ok = True
+
+    def chk(name: str, cond: bool, extra: object = "") -> None:
+        nonlocal ok
+        print(("  [OK] " if cond else "  [FAIL] ") + name + ("" if cond else "  " + str(extra)))
+        ok = ok and cond
+
+    print("筹码分布 自检：")
+
+    def mk(prices, turn=0.05):
+        return [{"date": f"d{i:04d}", "low": p * 0.99, "high": p * 1.01, "close": p,
+                 "turnover": turn} for i, p in enumerate(prices)]
+
+    # 1) 不变量
+    m = cyq_series(mk([10, 10.2, 9.8, 10.5, 11.0, 10.6, 11.2]))
+    last = m[-1]
+    chk("获利盘 ∈ [0,1]", 0.0 <= last["winner"] <= 1.0, last["winner"])
+    chk("活跃筹码 ∈ [0,1]", 0.0 <= last["active_chips"] <= 1.0, last["active_chips"])
+    chk("集中度 ≥ 0 且 cost 分位单调",
+        last["conc_90"] >= 0 and last["cost05"] <= last["cost50"] <= last["cost95"],
+        (last["conc_90"], last["cost05"], last["cost50"], last["cost95"]))
+    chk("平均成本落在价格区间内",
+        min(r["low"] for r in mk([10, 10.2, 9.8, 10.5, 11.0, 10.6, 11.2])) * 0.9
+        <= last["avg_cost"] <= max(r["high"] for r in mk([10, 10.2, 9.8, 10.5, 11.0, 10.6, 11.2])) * 1.1,
+        last["avg_cost"])
+    chk("穿透率 ∈ [0,1]（首日为 None）", m[0]["penetration"] is None
+        and all(0.0 <= x["penetration"] <= 1.0 for x in m[1:]), [x["penetration"] for x in m[1:]])
+
+    # 2) 换手 100% ⇒ 旧筹码全被替换：分布完全等于当日分布
+    #    ⚠️ 不要断言 winner > 0.9 —— 三角分布以收盘为峰，**收盘下方天然只有约一半筹码**
+    #    （对称区间理论 50%，离散网格上因峰值 bin 归属会偏到 55~60%）。可断言的是
+    #    "支撑集落在当日 [low,high] 内 + 平均成本≈收盘"。
+    seq20 = [10, 10, 20]
+    a = cyq_series(mk(seq20, turn=1.0))
+    lo20, hi20 = 20 * 0.99, 20 * 1.01
+    chk("换手 100%：筹码 = 当日分布（旧的全被替换）",
+        abs(a[-1]["avg_cost"] - 20) < 0.05 and a[-1]["cost05"] >= lo20 * 0.999
+        and a[-1]["cost95"] <= hi20 * 1.001, a[-1])
+
+    # 3) 换手 0 ⇒ 分布不变（停牌不该衰减）
+    b = cyq_series(mk([10, 10, 10, 10], turn=0.0))
+    chk("换手 0：分布与指标不变（停牌不衰减）",
+        all(abs(x["winner"] - b[0]["winner"]) < 1e-12 for x in b), [x["winner"] for x in b])
+
+    # 4) 🔴 网格扩张 vs 固定网格（本仓修复点）—— 必须用**大价格区间**才判得出来：
+    #    横盘时两者一致（网格不变）；价格区间放大后，原版路径的网格步长被拉大
+    #    （同样是 240 点，要覆盖 10 倍价格区间）⇒ 旧筹码在价格轴上被摊薄。
+    #    实测（10→100 逐级 120 天 / 换手 5%）：获利盘最大绝对差 **0.969**、
+    #    90 集中度最大绝对差 **14.5** —— 是口径分歧，不是舍入噪声。
+    seq = [10 + (90 * k / 119) for k in range(120)]
+    fixed = cyq_series(mk(seq, turn=0.05), fixed_grid=True)
+    naive = cyq_series(mk(seq, turn=0.05), fixed_grid=False)
+    d_win = max(abs(fixed[i]["winner"] - naive[i]["winner"]) for i in range(len(seq)))
+    d_con = max(abs(fixed[i]["conc_90"] - naive[i]["conc_90"]) for i in range(len(seq)))
+    chk("固定网格：末段筹码收敛（90 集中度 < 40、均价 < 最高价）",
+        fixed[-1]["conc_90"] < 40 and fixed[-1]["avg_cost"] < 100,
+        (fixed[-1]["conc_90"], fixed[-1]["avg_cost"]))
+    chk("🔴 扩网 vs 固定网格：指标显著分歧（本仓修复点，差异可证伪）",
+        d_win > 0.05 or d_con > 2.0,
+        {"max_winner_diff": round(d_win, 4), "max_conc90_diff": round(d_con, 4)})
+
+    # 5) 收敛性：bins 加倍后关键指标变化应很小（离散化误差可控）
+    c1 = cyq_series(mk([10, 10.3, 9.7, 10.8, 11.5, 10.9, 11.8, 12.2]), bins=120)
+    c2 = cyq_series(mk([10, 10.3, 9.7, 10.8, 11.5, 10.9, 11.8, 12.2]), bins=480)
+    chk("网格加倍：获利盘/平均成本变化 < 2%",
+        abs(c1[-1]["winner"] - c2[-1]["winner"]) < 0.02
+        and abs(c1[-1]["avg_cost"] - c2[-1]["avg_cost"]) / c2[-1]["avg_cost"] < 0.02,
+        (c1[-1]["winner"], c2[-1]["winner"], c1[-1]["avg_cost"], c2[-1]["avg_cost"]))
+    chk("uniform 分布也能跑（和=1、获利盘 ∈ [0,1]）",
+        0.0 <= cyq_series(mk([10, 10, 10], turn=0.5), method="uniform")[-1]["winner"] <= 1.0)
+    print("筹码分布 自检：" + ("全部通过" if ok else "有 FAIL"))
+    return 0 if ok else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(add_help=True, description="筹码分布（CYQ）")
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--codes", default="", help="逗号分隔的 ts_code")
+    ap.add_argument("--start", default="20240101")
+    ap.add_argument("--end", default=datetime.now().strftime("%Y%m%d"))
+    ap.add_argument("--bins", type=int, default=BINS)
+    ap.add_argument("--method", default="triangle", choices=["triangle", "uniform"])
+    ap.add_argument("--root", default=CYQ_ROOT)
+    ap.add_argument("--no-land", action="store_true", help="只算不落盘")
+    ap.add_argument("--json", action="store_true")
+    args = ap.parse_args(argv)
+    if args.self_test:
+        return _self_test()
+    codes = [c.strip() for c in args.codes.split(",") if c.strip()]
+    if not codes:
+        print("bad_args: 需要 --codes（或 --self-test）")
+        return 2
+    out = run(codes, args.start, args.end, land=not args.no_land, bins=args.bins,
+              method=args.method, root=args.root,
+              progress=(None if args.json else print))
+    if args.json:
+        print(json.dumps({"schema": 1, "ok": all(o["ok"] for o in out), "command": "cyq",
+                          "data": out}, ensure_ascii=False))
+    else:
+        bad = [o for o in out if not o["ok"]]
+        print(f"完成 {len(out) - len(bad)}/{len(out)} 只"
+              + (f"；失败：{[o['code'] for o in bad]}" if bad else "")
+              + (f"；落盘目录 {args.root}" if not args.no_land else "（未落盘）"))
+    return 0 if all(o["ok"] for o in out) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+

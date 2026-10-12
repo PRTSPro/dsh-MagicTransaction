@@ -28,6 +28,9 @@ SPECS = {                       # 表 → (日期列, 主键, 非负列, 是否�
     # ⚠️ net_amt **不在**非负清单里：龙虎榜"净买额"天然可为负（净卖出）
     # —— 2026-10-12 首跑实测 82 行里 42 行为负，是**判据写错**而不是数据错。
     # 判据把合法数据判红 = 训练人忽略告警（本仓明令禁止），故只对**总额类**列判非负。
+    # 每日估值/股本：流通股本（CYQ 换手率的输入）+ 流通市值 + 东财行业
+    "em_valuation": (["trade_date"], ["trade_date", "ts_code"],
+                     ["free_shares", "total_shares", "free_mcap", "total_mcap"], False),
     "em_lhb": (["trade_date"], ["trade_date", "ts_code", "trade_id"],
                ["buy_amt", "sell_amt", "deal_amt"], False),
     "em_margin": (["trade_date"], ["trade_date", "ts_code"],

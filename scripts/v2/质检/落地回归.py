@@ -1747,6 +1747,91 @@ def case_EM01_eastmoney_lander() -> list:
     return res
 
 
+def case_EM02_cyq_chips() -> list:
+    """EM-02：筹码分布（CYQ）落地脚本的**离线**守门（2026-10-12 新落）。
+
+    覆盖实现期实测踩到的坑：
+      (a) 🔴 **网格逐日扩张 vs 固定网格**：原版网格从首日起、逐日扩到历史并集，
+          同样是 240 个点却要覆盖更宽的价格区间 ⇒ 旧筹码在价格轴上被摊薄。
+          实测（10→100 逐级 120 天 / 换手 5%）获利盘最大差 **0.969**、90 集中度差 **14.5**；
+          对拍**必须**用大价格区间才判得出来（横盘时两条路径完全一致 —— 自检第一版就选错了序列）；
+      (b) **流通股本缺失**：直接记 0 换手会让筹码冻住（首跑实测 668 天里 667 天缺 ⇒ 指标全是垃圾）
+          ⇒ 窗口内最近值回填 + 计数上报；整段无 free_shares ⇒ **拒绝**（不产出垃圾数）；
+      (c) 换手率 = vol / free_shares，**vol 单位是股**（与东财 TURNOVERRATE 逐值相等，×100 差 100 倍）；
+      (d) 三角分布以收盘为峰 ⇒ 收盘下方天然只占约一半筹码（断言"获利盘>0.9"是错的）。
+    """
+    mod = _load("cyq", LANDING / "筹码分布.py")
+    res = []
+
+    def mk(prices, turn=0.05):
+        return [{"date": f"d{i:04d}", "low": p * 0.99, "high": p * 1.01, "close": p,
+                 "turnover": turn} for i, p in enumerate(prices)]
+
+    # (a) 修复点可证伪：大价格区间下两条路径分歧显著
+    seq = [10 + (90 * k / 119) for k in range(120)]
+    a = mod.cyq_series(mk(seq, turn=0.05), fixed_grid=True)
+    b = mod.cyq_series(mk(seq, turn=0.05), fixed_grid=False)
+    d_win = max(abs(a[i]["winner"] - b[i]["winner"]) for i in range(len(seq)))
+    d_con = max(abs(a[i]["conc_90"] - b[i]["conc_90"]) for i in range(len(seq)))
+    res.append(("EM-02 🔴 扩网 vs 固定网格在大价格区间下显著分歧（修复点可证伪）",
+                d_win > 0.05 or d_con > 2.0,
+                f"最大获利盘差 {d_win:.4f} / 最大 90 集中度差 {d_con:.4f}"))
+    # 横盘时两者一致（说明分歧来自网格扩张而不是实现抖动）
+    flat = mk([10.0] * 30, turn=0.05)
+    fa = mod.cyq_series(flat, fixed_grid=True)
+    fb = mod.cyq_series(flat, fixed_grid=False)
+    res.append(("EM-02 横盘时两条路径一致（分歧只来自网格扩张）",
+                max(abs(fa[i]["winner"] - fb[i]["winner"]) for i in range(len(flat))) < 1e-9, "ok"))
+
+    # (b) 无流通股本 ⇒ 拒绝（而不是静默按 0 换手算出垃圾）
+    class _FakeRes:
+        def __init__(self, rows):
+            self._r = rows
+
+        def fetchall(self):
+            return self._r
+
+    class _FakeCon:
+        def __init__(self, rows):
+            self._r = rows
+
+        def execute(self, *_a, **_k):
+            return _FakeRes(self._r)
+
+    no_fs = [("20260101", 10.0, 10.1, 10.05, 1e6, None, None),
+             ("20260102", 10.0, 10.2, 10.1, 1e6, None, None)]
+    ok_rej = False
+    try:
+        mod.load_rows(_FakeCon(no_fs), "600000.SH", "20260101", "20260102")
+    except ValueError as e:
+        ok_rej = "无任何流通股本" in str(e)
+    res.append(("EM-02 整段无流通股本 ⇒ 拒绝（不产出垃圾数）", ok_rej, f"拒绝={ok_rej}"))
+    with_fs = [("20260101", 10.0, 10.1, 10.05, 1e6, 1e8, None),
+               ("20260102", 10.0, 10.2, 10.1, 2e6, None, None)]
+    rows, meta = mod.load_rows(_FakeCon(with_fs), "600000.SH", "20260101", "20260102")
+    res.append(("EM-02 缺股本日按最近可用值回填并计数（换手 = vol/流通股本）",
+                meta["fallback_days"] == 1 and abs(rows[0]["turnover"] - 1e6 / 1e8) < 1e-12,
+                f"fallback={meta['fallback_days']} turnover0={rows[0]['turnover']}"))
+
+    # (d) 不变量（换成"支撑集/均价"这类**成立**的断言）
+    m = mod.cyq_series(mk([10, 10, 20], turn=1.0))
+    res.append(("EM-02 换手 100% ⇒ 分布 = 当日分布（均价≈收盘、支撑集在 [low,high]）",
+                abs(m[-1]["avg_cost"] - 20) < 0.05 and m[-1]["cost05"] >= 20 * 0.99 * 0.999
+                and m[-1]["cost95"] <= 20 * 1.01 * 1.001, m[-1]))
+    m0 = mod.cyq_series(mk([10, 10, 10, 10], turn=0.0))
+    res.append(("EM-02 换手 0 ⇒ 分布不变（停牌不衰减）",
+                all(abs(x["winner"] - m0[0]["winner"]) < 1e-12 for x in m0), "ok"))
+
+    # 自检全过
+    import subprocess
+    p = subprocess.run([sys.executable, str(LANDING / "筹码分布.py"), "--self-test"],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    res.append(("EM-02 --self-test 全过（11 项、不连库）",
+                p.returncode == 0 and "全部通过" in p.stdout,
+                (p.stdout or p.stderr).strip().splitlines()[-1] if (p.stdout or p.stderr) else "无输出"))
+    return res
+
+
 CASES = {
     "C-1 财务公告流四关键词共写": case_C1_ann_disclosure_multi_keyword,    "C-1b 写后读回核对判据自证": case_C1_merge_readback_guard,
     "C-1c 公告翻页不看 totalpages（修前每日丢尾部）": case_C1c_ann_pagination,
@@ -1773,6 +1858,7 @@ CASES = {
     "KB-SRC-01 知识库信源存档守门（md 显式排除 / 不可达需重试 / 样板清洗）": case_KB_SRC01_archive_guards,
     "ETF-CA-01 公司行为事件表（折算/分红派生 + 金标 + 价值连续）": case_ETF_CA_events,
     "EM-01 东财六族落地（列名/单位/主键策略/缺键拒/自检/三向对账）": case_EM01_eastmoney_lander,
+    "EM-02 筹码分布 CYQ（固定网格/股本回填/换手单位/不变量）": case_EM02_cyq_chips,
 }
 
 

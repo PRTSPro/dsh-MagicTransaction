@@ -83,6 +83,29 @@ def _iso(d: str) -> str:
 # ── 数据集规格：报表名 / 过滤字段 / 拉取模式 / 列映射 / 主键 ──
 # 列映射 = {api 字段: 本仓列}；未列的 api 字段不落盘（防无约束扩列）。
 DATASETS: dict[str, dict[str, Any]] = {
+    "valuation": {
+        # 每日估值/股本（全市场 5,573 只，2026-10-09 实测）——**本仓此前最缺的一张表**：
+        # FREE_SHARES_A 是流通 A 股股本（CYQ 筹码分布要 换手率 = 成交量/流通股本），
+        # NOTLIMITED_MARKETCAP_A 是流通市值（市值中性化/规模因子），BOARD_NAME 是东财行业
+        # （轻量行业分类；本仓此前无行业表），PE/PB/PS 补估值面。
+        "report": "RPT_VALUEANALYSIS_DET", "mode": "day", "date_field": "TRADE_DATE",
+        "sort": "TRADE_DATE", "table": "em_valuation",
+        "keys": ["trade_date", "ts_code"],
+        "cols": {
+            "SECUCODE": "ts_code", "TRADE_DATE": "trade_date",
+            "SECURITY_NAME_ABBR": "name", "BOARD_NAME": "industry",
+            "CLOSE_PRICE": "close", "CHANGE_RATE": "pct_chg",
+            "FREE_SHARES_A": "free_shares", "NOTLIMITED_MARKETCAP_A": "free_mcap",
+            "TOTAL_SHARES": "total_shares", "TOTAL_MARKET_CAP": "total_mcap",
+            "PE_TTM": "pe_ttm", "PE_LAR": "pe_lar", "PB_MRQ": "pb", "PS_TTM": "ps_ttm",
+            "PCF_OCF_TTM": "pcf_ttm", "PEG_CAR": "peg",
+        },
+        "float": ["close", "pct_chg", "free_shares", "free_mcap", "total_shares", "total_mcap",
+                  "pe_ttm", "pe_lar", "pb", "ps_ttm", "pcf_ttm", "peg"],
+        "str": ["ts_code", "name", "industry"],
+        "int": [],
+        "date": ["trade_date"],
+    },
     "lhb": {
         "report": "RPT_DAILYBILLBOARD_DETAILSNEW", "mode": "day", "date_field": "TRADE_DATE",
         "sort": "TRADE_DATE", "table": "em_lhb",
