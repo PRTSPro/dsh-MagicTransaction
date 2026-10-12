@@ -178,7 +178,15 @@ def main() -> int:
             out = os.path.join(td, "sweepout")
             sp = _spec(td, name="main.json", oos={"start": "20270101", "end": "20270630"})
             r = S.sweep(sp, out_root=out)
-            ok("跑满网格", r["analysis"]["n_ok"] == 3 and state["calls"] == 5, (r["analysis"], state["calls"]))
+            # E1.1（2026-10-12）：基线点**必真跑** ⇒ 调用数 = 网格 3 + 基线 1 + OOS 2 = 6
+            # （此前是 5；这不是回归，是新契约 —— 测试跟着行为改，并顺手把它钉住）
+            ok("跑满网格 + 基线点真跑",
+               r["analysis"]["n_ok"] == 3 and state["calls"] == 6, (r["analysis"], state["calls"]))
+            ok("E1 判据块齐全（baseline / compare / neighborhood）",
+               bool(r["e1"]["baseline"].get("ok")) and "compare" in r["e1"]
+               and "neighborhood" in r["e1"], list(r.get("e1") or {}))
+            ok("E1 基线指标拿到了（不许是 unknown）",
+               r["e1"]["compare"]["level"] != "unknown", r["e1"]["compare"])
             ok("推荐组 = 平坦区内的已测值", r["analysis"]["recommended"]["x"] in (0.3, 0.5, 0.7),
                r["analysis"]["recommended"])
             arts = r["artifacts"]
@@ -186,6 +194,8 @@ def main() -> int:
             md = Path(arts["report"]).read_text(encoding="utf-8")
             ok("report.md 含口径纪律段与样本外段",
                "口径与纪律" in md and "样本外验证" in md and "只验证" in md, md[:200])
+            ok("report.md 含 E1 判据段（人读视图与机器接口同源）",
+               "E1 判据" in md and "基线" in md, md[:400])
             rec = json.loads(Path(arts["recommended"]).read_text(encoding="utf-8"))
             ok("recommended.json 可 JSON 解析且有推荐组", rec["recommended"].get("x") is not None, rec)
             ok("OOS 两端都跑（推荐组 + 峰顶组对照或同组对照）",

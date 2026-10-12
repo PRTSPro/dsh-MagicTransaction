@@ -517,6 +517,24 @@ def _report_md(payload: dict[str, Any]) -> str:
                      + " | ".join(_fmt(m.get(c), 4) for c in cols) + " |")
         if oos.get("verdict"):
             L += ["", "**判读**：" + str(oos["verdict"])]
+    e1 = payload.get("e1") or {}
+    L += ["", "## E1 判据（基线协议 / 过拟合闸门 / 邻域稳健性）", ""]
+    b = e1.get("baseline") or {}
+    if b:
+        L.append("- **基线点**（不改参数）：" + json.dumps(b.get("params") or {}, ensure_ascii=False)
+                 + " → " + _fmt((b.get("metrics") or {}).get(an["metric"]), 4)
+                 + ("" if b.get("ok") else f" ⚠ 基线跑失败：{b.get('error')}"))
+    cmp_ = e1.get("compare")
+    if cmp_:
+        L.append(f"- **相对基线**：{cmp_['verdict']}"
+                 + (f"（delta {_fmt(cmp_.get('delta'), 4)}，口径 {an['metric']}）"
+                    if cmp_.get("delta") is not None else ""))
+    of = e1.get("overfit")
+    if of:
+        L.append(f"- **过拟合闸门（E1.9）**：{of['verdict']}｜口径 {of.get('basis')}")
+    nb = e1.get("neighborhood")
+    if nb:
+        L.append(f"- **邻域稳健性（E1.10）**：{nb['verdict']}")
     L += ["", "## 口径与纪律", "",
           "- 五件套：fill_mode=" + str(payload["five"]["fill_mode"])
           + " / sell_fill=" + str(payload["five"].get("sell_fill"))
@@ -604,6 +622,19 @@ def sweep(spec_path: str, *, limit: int | None = None, dry_run: bool = False,
         raise Rejected(f"全部 {len(rows)} 组都失败；第一组错误：{rows[0]['error']}")
 
     analysis = analyze(rows, list(spec["grid"]), spec["metric"])
+
+    # ── E1.1 寻优前基线协议：基线点**真跑**（不是拿某个网格点冒充"不改参数"）
+    base_p = baseline_params(spec)
+    try:
+        base_row = {"ok": True, "params": base_p,
+                    **_one(spec, base_p, "baseline", out_root, spec["period"], keep_inputs)}
+    except Exception as e:  # noqa: BLE001 —— 基线跑失败必须显式可见，不能默认它"没变化"
+        base_row = {"ok": False, "params": base_p, "metrics": {},
+                    "error": f"{type(e).__name__}: {e}"}
+    e1: dict[str, Any] = {
+        "baseline": {k: base_row[k] for k in ("ok", "params", "metrics", "error") if k in base_row},
+        "compare": compare_baseline(analysis, rows, base_row, spec["metric"])}
+
     oos = None
     if with_oos and spec.get("oos") and analysis["recommended"]:
         oos = {"period": spec["oos"]}
@@ -622,6 +653,23 @@ def sweep(spec_path: str, *, limit: int | None = None, dry_run: bool = False,
         else:
             oos["verdict"] = "推荐组 == 峰顶组（train 上没有分叉），OOS 只作单点对照"
 
+    # ── E1.9 过拟合闸门 + E1.10 邻域稳健性（都算在**推荐组合**上，口径写进产物）
+    if oos and oos.get("recommended"):
+        rec = analysis.get("recommended") or {}
+        rec_train = next((r for r in rows if r.get("ok") and r.get("params") == rec), None)
+        if rec_train is None and rec:      # 逐参数推荐的**组合**常不在网格里 ⇒ 补跑一次 train
+            try:
+                rec_train = {"ok": True, "params": rec,
+                             **_one(spec, rec, "recommended_train", out_root, spec["period"],
+                                    keep_inputs)}
+            except Exception as e:         # noqa: BLE001
+                rec_train = {"ok": False, "params": rec, "metrics": {},
+                             "error": f"{type(e).__name__}: {e}"}
+        e1["recommended_train"] = {k: rec_train.get(k) for k in ("ok", "params", "metrics", "error")}
+        e1["overfit"] = overfit_guard(_metric_of(rec_train, spec["metric"]),
+                                      _metric_of(oos["recommended"], spec["metric"]), spec["metric"])
+    e1["neighborhood"] = neighborhood_guard(rows, analysis, spec["metric"])
+
     payload = {
         "schema": 1,
         "generated_at": datetime.now().isoformat(timespec="seconds"),
@@ -638,11 +686,168 @@ def sweep(spec_path: str, *, limit: int | None = None, dry_run: bool = False,
         "rows": rows,
         "analysis": analysis,
         "oos": oos,
+        "e1": e1,
         "seconds": round(time.time() - t_all, 2),
         "out_root": out_root,
     }
     payload["artifacts"] = _write_artifacts(out_root, payload)
     return payload
+
+
+# ══════════════════════════════════════════════════════════════════
+# E1 判据（2026-10-12）：把 CHESHI 散落的方法论教训变成**可执行判据**
+# 来源与出处见 .agents\skills\strategy-dev\references\移植方法论判据.md
+# ══════════════════════════════════════════════════════════════════
+
+def baseline_params(spec: dict[str, Any]) -> dict[str, Any]:
+    """基线参数 = spec["base_params"]（**spec 里已有的键**，不是新造的）；不给则 {} = 不改任何参数。
+
+    ⚠️ 2026-10-12 实测：spec 有**严格键白名单**，我首版用 `baseline` 键直接被拒
+    （bad_args: spec 含未知键 ['baseline']）—— 这正是"fail loudly"该有的样子；
+    改用既有的 `base_params`，不扩键。
+
+    E1.1「寻优前基线协议」：任何寻优结论都要能回答"相对**不改**提升了多少"，
+    因此基线点**必须**被实际跑到（不是事后拿某个网格点冒充）。
+    """
+    b = spec.get("base_params")
+    if b is None:
+        return {}
+    if not isinstance(b, dict):
+        raise BadArgs(f"spec.base_params 必须是对象（参数名→值），得到 {type(b).__name__}")
+    return dict(b)
+
+
+def _higher_is_better(metric: str) -> bool:
+    """指标方向：回撤类越小越好，其余（sharpe/收益/IR…）越大越好。"""
+    m = (metric or "").lower()
+    return not any(k in m for k in ("drawdown", "mdd", "回撤", "volatility", "波动"))
+
+
+def _metric_of(row: dict[str, Any], metric: str) -> float | None:
+    """取一行的指标值。**只有显式 ok=False 才算失败** —— 缺 ok 键不等于失败。
+
+    🔴 2026-10-12 真跑抓到：`oos["recommended"]` 的键是
+    `{params, period, metrics, seconds, out_dir, ...}`，**没有 ok** ⇒ 原写法（`if not row.get("ok")`）
+    把有指标的行判成 None，过拟合闸门恒输出"缺 IS 或 OOS 指标 ⇒ 无法判定"，
+    而**单测全绿**（夹具都带 ok）—— 只有端到端真跑才暴露。
+    """
+    if not row or row.get("ok") is False:
+        return None
+    return _num((row.get("metrics") or {}).get(metric))
+
+
+def compare_baseline(analysis: dict[str, Any], rows: list[dict[str, Any]], base: dict[str, Any],
+                     metric: str, *, min_gain: float = 0.10) -> dict[str, Any]:
+    """E1.1/E1.10：**推荐/峰顶 vs 基线**（同一 spec、同一区间、同代码）。
+
+    · 基线拿不到指标 ⇒ `level="unknown"`（**不许**静默当成 0 或跳过）；
+    · 提升 < min_gain（缺省 10%，E1.10「复杂化收益提升 <10% 不值得」）⇒ 明确写"不值得改"。
+    """
+    hi = _higher_is_better(metric)
+    peak = analysis.get("peak")
+    peak_row = next((r for r in rows if r.get("ok") and r.get("params") == peak), None)
+    if peak_row is None:
+        usable = [r for r in rows if r.get("ok") and _metric_of(r, metric) is not None]
+        peak_row = max(usable, key=lambda r: _metric_of(r, metric), default=None) if hi else \
+            min(usable, key=lambda r: _metric_of(r, metric), default=None)
+    m_peak = _metric_of(peak_row, metric) if peak_row else None
+    m_base = _metric_of(base, metric)
+    out: dict[str, Any] = {"metric": metric, "higher_is_better": hi, "min_gain": min_gain,
+                           "baseline_params": base,
+                           "baseline_metric": m_base,
+                           "peak_params": (peak_row or {}).get("params"),
+                           "peak_metric": m_peak}
+    if m_base is None or m_peak is None:
+        out.update({"level": "unknown", "delta": None, "gain_ratio": None,
+                    "verdict": "基线或峰顶缺指标 ⇒ 无法判定（不许当成 0）"})
+        return out
+    delta = (m_peak - m_base) if hi else (m_base - m_peak)
+    ratio = delta / abs(m_base) if abs(m_base) > 1e-12 else None
+    out.update({"delta": round(delta, 6), "gain_ratio": (round(ratio, 4) if ratio is not None else None)})
+    if delta <= 0:
+        out.update({"level": "warn", "verdict": f"峰顶({_fmt(m_peak)}) 不优于基线({_fmt(m_base)}) "
+                                                f"⇒ **维持现状**（改参数只会更差或持平）"})
+    elif ratio is not None and ratio < min_gain:
+        out.update({"level": "warn", "verdict": f"提升 {ratio:.1%} < {min_gain:.0%} "
+                                                f"⇒ E1.10：不值得为这点提升复杂化"})
+    else:
+        out.update({"level": "ok", "verdict": f"相对基线提升 {delta:+.4f}"
+                                              + (f"（{ratio:+.1%}）" if ratio is not None else "")})
+    return out
+
+
+def overfit_guard(train_metric: float | None, oos_metric: float | None, metric: str, *,
+                  sharpe_gap: float = 0.5, rel_gap: float = 0.5) -> dict[str, Any]:
+    """E1.9：`IS − OOS` 差 > 0.5（Sharpe 类）⇒ **严重过拟合**。
+
+    非 Sharpe 类指标没有公认的绝对阈值 ⇒ 退回**相对**口径（退化 > 50% 记 warn），
+    并在产物里标出口径（不许拿一个 Sharpe 阈值套所有指标）。
+    """
+    if train_metric is None or oos_metric is None:
+        return {"level": "unknown", "gap": None, "verdict": "缺 IS 或 OOS 指标 ⇒ 无法判定"}
+    hi = _higher_is_better(metric)
+    gap = (train_metric - oos_metric) if hi else (oos_metric - train_metric)
+    absolute = ("sharpe" in (metric or "").lower())
+    thr = sharpe_gap if absolute else (abs(train_metric) * rel_gap)
+    if gap > thr:
+        lvl, why = ("fail" if absolute else "warn"), f"超过阈值 {_fmt(thr)}"
+    else:
+        lvl, why = "ok", f"未超阈值 {_fmt(thr)}"
+    return {"level": lvl, "gap": round(gap, 6), "threshold": round(thr, 6),
+            "basis": "absolute(Sharpe 0.5)" if absolute else "relative(50%)",
+            "verdict": f"IS {_fmt(train_metric)} → OOS {_fmt(oos_metric)}，退化 {_fmt(gap)}：{why}"
+                       + ("（E1.9：疑似严重过拟合）" if lvl != "ok" else "")}
+
+
+def neighborhood_guard(rows: list[dict[str, Any]], analysis: dict[str, Any], metric: str, *,
+                       rel: float = 0.5, floor: float = 0.7) -> dict[str, Any]:
+    """E1.10：**参数 ±rel 邻域**内最差表现（Sharpe 类低于 floor 即 warn）。
+
+    口径：对每个**数值**参数 p，取"其余参数 = 推荐值、p ∈ 推荐值×(1±rel)"的已测行；
+    该子集为空时退回"只按 p 在 ±rel 内、其余不限"（并在产物里标 `fallback`）——
+    宁可放宽口径也要给出可判读的数字，但**不许**假装它是严格邻域。
+    """
+    rec = analysis.get("recommended") or {}
+    hi = _higher_is_better(metric)
+    rows_ok = [r for r in rows if r.get("ok") and _metric_of(r, metric) is not None]
+    detail, worst_all, used_fallback = {}, None, False
+    for p, v in rec.items():
+        vv = _num(v)
+        if vv is None or abs(vv) < 1e-12:
+            continue
+        lo, hi_v = vv * (1 - rel), vv * (1 + rel)
+        subset = [r for r in rows_ok
+                  if r["params"].get(p) == v and all(k == p or r["params"].get(k) == rec.get(k)
+                                                     for k in rec)]
+        strict = [r for r in subset]
+        # 严格邻域 = 其余参数等于推荐值、p 在 ±rel 内（含推荐值本身）
+        strict = [r for r in rows_ok
+                  if all(k == p or r["params"].get(k) == rec.get(k) for k in rec)
+                  and _num(r["params"].get(p)) is not None and lo <= _num(r["params"].get(p)) <= hi_v]
+        use = strict
+        if not use:
+            use = [r for r in rows_ok if _num(r["params"].get(p)) is not None
+                   and lo <= _num(r["params"].get(p)) <= hi_v]
+            used_fallback = used_fallback or bool(use)
+        if not use:
+            continue
+        vals = [_metric_of(r, metric) for r in use]
+        worst = min(vals) if hi else max(vals)
+        detail[p] = {"recommended": v, "n_rows": len(use), "worst": round(worst, 6),
+                     "strict": bool(strict)}
+        worst_all = worst if worst_all is None else (min(worst_all, worst) if hi else max(worst_all, worst))
+    if worst_all is None:
+        return {"level": "unknown", "verdict": "无可用邻域行（网格太稀疏或全为类别参数）"}
+    is_sharpe = "sharpe" in (metric or "").lower()
+    lvl = "ok"
+    if is_sharpe and worst_all < floor:
+        lvl = "warn"
+    return {"level": lvl, "rel": rel, "floor": (floor if is_sharpe else None),
+            "worst": round(worst_all, 6), "detail": detail, "fallback": used_fallback,
+            "verdict": (f"推荐值 ±{rel:.0%} 邻域内最差 {_fmt(worst_all)}"
+                        + (f"（阈值 {floor}）" if is_sharpe else "（非 Sharpe 类不设绝对阈值）")
+                        + ("⚠ 含放宽口径的行" if used_fallback else "")
+                        + ("⇒ E1.10：邻域不稳，别只看峰值" if lvl != "ok" else ""))}
 
 
 def _self_test() -> int:
@@ -661,6 +866,48 @@ def _self_test() -> int:
     chk("笛卡尔积数量与顺序（末键最快）",
         len(combos) == 4 and combos[0] == {"a": 1, "b": "x"}
         and combos[1] == {"a": 1, "b": "y"} and combos[3] == {"a": 2, "b": "y"}, combos)
+
+    # ── E1 判据（2026-10-12）：基线协议 / 过拟合闸门 / 邻域稳健性
+    # ⚠️ 本块在 `def row` 之前 —— 自建最小行构造器，别用后面的局部函数（首版用了 ⇒ NameError rc=3）
+    def _mkrow(p, m):
+        return {"ok": True, "params": p, "metrics": {"window_sharpe": m}}
+
+    an_fake = {"metric": "window_sharpe", "peak": {"p": 2.0}, "recommended": {"p": 2.0}}
+    # 邻域要看 p=1.0（±50% 边界上）的表现 ⇒ 夹具里把它做差，否则"最差 0.80 ≥ 0.7"判不出 warn
+    # （自检首版夹具最差就是 0.80，与断言"0.65 < 0.7"自相矛盾 —— 判据错，已修）
+    rows_e1 = [_mkrow({"p": 1.0}, 0.60), _mkrow({"p": 2.0}, 1.00), _mkrow({"p": 3.0}, 0.95)]
+    r_base_bad = compare_baseline(an_fake, rows_e1, {"ok": True, "metrics": {"window_sharpe": 1.00}},
+                                  "window_sharpe")
+    chk("E1.1 基线：峰顶不优于基线 ⇒ 判 warn（维持现状）",
+        r_base_bad["level"] == "warn" and "维持现状" in r_base_bad["verdict"], r_base_bad["verdict"])
+    r_base_good = compare_baseline(an_fake, rows_e1, {"ok": True, "metrics": {"window_sharpe": 0.50}},
+                                   "window_sharpe")
+    chk("E1.1 基线：提升 ≥10% ⇒ 判 ok",
+        r_base_good["level"] == "ok" and r_base_good["gain_ratio"] == 1.0, r_base_good)
+    r_base_small = compare_baseline(an_fake, rows_e1, {"ok": True, "metrics": {"window_sharpe": 0.98}},
+                                    "window_sharpe")
+    chk("E1.10 基线：提升 <10% ⇒ 判 warn（不值得复杂化）",
+        r_base_small["level"] == "warn" and "不值得" in r_base_small["verdict"], r_base_small["verdict"])
+    chk("E1.1 基线：基线缺指标 ⇒ unknown（**不许当 0**）",
+        compare_baseline(an_fake, rows_e1, {"ok": False, "metrics": {}}, "window_sharpe")["level"]
+        == "unknown", "ok")
+    chk("E1.9 过拟合：Sharpe IS 0.9 → OOS 0.2（差 0.7 > 0.5）⇒ fail",
+        overfit_guard(0.9, 0.2, "window_sharpe")["level"] == "fail", "ok")
+    # 🔴 回归：**缺 ok 键**的行（OOS 块就是这个形状）必须照样能取到指标
+    # （真跑实测：原写法把有指标的行判成 None，闸门恒"无法判定"，而单测全绿）
+    chk("E1 取指标：缺 ok 键的行不算失败（OOS 块形状）",
+        _metric_of({"params": {}, "metrics": {"window_sharpe": 1.5}}, "window_sharpe") == 1.5, "ok")
+    chk("E1 取指标：显式 ok=False 才算失败",
+        _metric_of({"ok": False, "metrics": {"window_sharpe": 1.5}}, "window_sharpe") is None, "ok")
+    chk("E1.9 过拟合：差 0.3 ⇒ ok；非 Sharpe 指标退回相对口径",
+        overfit_guard(0.9, 0.6, "window_sharpe")["level"] == "ok"
+        and overfit_guard(1.0, 0.4, "window_total_return")["basis"] == "relative(50%)", "ok")
+    chk("E1.10 邻域：±50% 内最差 0.65 < 0.7 ⇒ warn",
+        neighborhood_guard(rows_e1, an_fake, "window_sharpe")["level"] == "warn",
+        neighborhood_guard(rows_e1, an_fake, "window_sharpe"))
+    rows_e1b = [_mkrow({"p": 1.0}, 0.80), _mkrow({"p": 2.0}, 1.00), _mkrow({"p": 3.0}, 0.90)]
+    chk("E1.10 邻域：最差 0.80 ≥ 0.7 ⇒ ok",
+        neighborhood_guard(rows_e1b, an_fake, "window_sharpe")["level"] == "ok", "ok")
 
     ms = [0.80, 1.00, 1.05, 0.95, 0.70]
     lo, hi = flat_region(ms, 2, 0.05)          # thr = 0.9975 ⇒ 左侧 1.00 达标、0.95 不达标

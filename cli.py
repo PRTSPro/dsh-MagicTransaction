@@ -474,6 +474,24 @@ def _print_sweep(data: dict[str, Any]) -> None:
             print(f"    判读：{oos['verdict']}")
     else:
         print("  ⚠ 无样本外证据（未配 spec.oos 或 --no-oos）—— 不得据此宣称稳健")
+    # ── E1 判据（2026-10-12）：人读视图与 --json 的 e1 块**同源**（界面层零业务逻辑）
+    e1 = data.get("e1") or {}
+    if e1:
+        print("  E1 判据")
+        b = e1.get("baseline") or {}
+        if b:
+            bm = (b.get("metrics") or {}).get(an["metric"])
+            print(f"    基线点（不改参数）{json.dumps(b.get('params') or {}, ensure_ascii=False)}"
+                  f" → {_vnum(bm, 4)}" + ("" if b.get("ok") else f"   ⚠ 跑失败：{b.get('error')}"))
+        c = e1.get("compare") or {}
+        if c.get("verdict"):
+            print(f"    相对基线：{c['verdict']}")
+        o = e1.get("overfit") or {}
+        if o.get("verdict"):
+            print(f"    过拟合闸门（E1.9）：{o['verdict']}")
+        nb = e1.get("neighborhood") or {}
+        if nb.get("verdict"):
+            print(f"    邻域稳健性（E1.10）：{nb['verdict']}")
     art = data.get("artifacts") or {}
     if art.get("report"):
         print(f"  产物 {art['report']}")
