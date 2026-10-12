@@ -49,11 +49,76 @@ _rebalance_rules = ((1, 3, 1), (3, 10, 5), (10, 30, 10))   # [lo, hi) → 推荐
 # C2：Newey-West 稳健标准误
 # ══════════════════════════════════════════════════════════════════
 
-def newey_west(x, max_lags: int | None = None):
-    """(se, t, p, lags)：Bartlett 核 NW 稳健标准误（**逐字对齐原版口径**）。
+def _betacf(a: float, b: float, x: float) -> float:
+    """连分式（Lentz 法）—— 不完全 beta 的数值内核（Numerical Recipes 口径，无 scipy）。"""
+    tiny, itmax, eps = 1e-30, 200, 3e-12
+    qab, qap, qam = a + b, a + 1.0, a - 1.0
+    c, d = 1.0, 1.0 - qab * x / qap
+    if abs(d) < tiny:
+        d = tiny
+    d = 1.0 / d
+    h = d
+    for m in range(1, itmax + 1):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if abs(d) < tiny:
+            d = tiny
+        c = 1.0 + aa / c
+        if abs(c) < tiny:
+            c = tiny
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if abs(d) < tiny:
+            d = tiny
+        c = 1.0 + aa / c
+        if abs(c) < tiny:
+            c = tiny
+        d = 1.0 / d
+        de = d * c
+        h *= de
+        if abs(de - 1.0) < eps:
+            break
+    return h
 
-    n<5 时退化为 `nanstd`（原版行为，不抛错）；n<2 返回 (0,0,1)。
+
+def _betai(a: float, b: float, x: float) -> float:
+    """正则化不完全 beta I_x(a,b)（0≤x≤1）。"""
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    bt = math.exp(math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b)
+                  + a * math.log(x) + b * math.log(1.0 - x))
+    if x < (a + 1.0) / (a + b + 2.0):
+        return bt * _betacf(a, b, x) / a
+    return 1.0 - bt * _betacf(b, a, 1.0 - x) / b
+
+
+def _t_two_sided_p(t: float, df: float) -> float:
+    """双侧 t 检验 p 值（df>0）。t 分布与正态在 n 小时差别很大：
+    实测 n=5、t=2.57 ⇒ t 精确 0.0620 而正态近似 0.0102（**6.1 倍夸大**，会把 12 期
+    月度 FM 的偶然结果判成显著）—— 2026-10-12 review L3-04 修。"""
+    if df <= 0 or not math.isfinite(t):
+        return 1.0
+    return float(min(max(_betai(df / 2.0, 0.5, df / (df + t * t)), 0.0), 1.0))
+
+
+def newey_west(x, max_lags: int | None = None):
+    """(se, t, p, lags)：Bartlett 核 NW 稳健标准误。
+
+    口径（2026-10-12 review L3-04 修）：
+      · n<5 ⇒ **se=None**（样本不足，返回 None 让调用侧显式判，而不是拿样本 SD 冒充 SE）；
+      · p 用 **t 分布（df=n-1）**，不再用正态近似（n 小时后者严重夸大显著性）；
+      · 方差 1/n 归一 + Bartlett 权重 + 滞后上限 int(4*(n/100)**(2/9))（与原版一致）。
     """
+    a = np.asarray([v for v in x if v is not None and not (isinstance(v, float) and math.isnan(v))],
+                   dtype=float)
+    n = a.size
+    if n < 5:
+        return None, 0.0, 1.0, 0
     a = np.asarray([v for v in x if v is not None and not (isinstance(v, float) and math.isnan(v))],
                    dtype=float)
     n = a.size
@@ -70,7 +135,7 @@ def newey_west(x, max_lags: int | None = None):
         var += 2.0 * w * float((r[lag:] * r[:-lag]).sum()) / n
     se = math.sqrt(max(var, 1e-10) / n)
     t = mean / se if se > 0 else 0.0
-    p = 2 * (1 - 0.5 * (1 + math.erf(abs(t) / math.sqrt(2))))   # 正态近似
+    p = _t_two_sided_p(t, float(n - 1))                         # t 分布（df=n-1）
     return se, t, p, max_lags
 
 
@@ -247,6 +312,11 @@ def fama_macbeth(panel, factor_cols, ret_col: str, *, winsor=True, standardize=T
                                  "n_obs": int(s.size), "sign_consistency": None}
             continue
         se, t, p, lags = newey_west(s, max_lags)
+        if se is None:                          # 样本不足（n<5）：显式标出，不给伪 SE
+            out["factors"][f] = {"premium": float(s.mean()), "t": None, "p": None, "se": None,
+                                 "n_obs": int(s.size), "sign_consistency": None,
+                                 "note": "期数 <5，NW 不可估"}
+            continue
         out["factors"][f] = {
             "premium": float(s.mean()), "t": float(t), "p": float(p), "se": float(se),
             "lags": lags, "n_obs": int(s.size),
@@ -362,9 +432,35 @@ def _self_test() -> int:
     chk("衰减符号翻转可检出（vol60 型：短负长正 ⇒ 1 次翻转）",
         decay_sign_flips({1: -0.0187, 5: -0.0054, 10: 0.0092, 20: 0.0241}) == 1, "ok")
     chk("无翻转时计数为 0", decay_sign_flips({1: 0.05, 5: 0.04, 20: 0.02}) == 0, "ok")
-    hl2, m2 = ic_half_life({1: 0.1, 5: 0.09, 10: 0.085, 20: 0.08})
-    chk("半衰期：几乎不衰减 ⇒ 走指数拟合（无 scipy 也能算，原版此处会静默 999）",
-        m2 in ("指数拟合", "未衰减到50%") and hl2 > 30, f"{hl2:.1f} {m2}")
+    # 🔴 2026-10-12 review L3-03：原断言写成 in ("指数拟合","未衰减到50%") ⇒ 把 _fit_exp_lambda
+    # 换成恒返回 None（= 原版 scipy 缺失时的静默 999）该用例**照样通过**（假绿）。
+    # 判据必须是"实现有效时唯一可能的取值"：只接受"指数拟合"，并要求半衰期落在真值附近。
+    # 构造成 0.5^((t-1)/h) 形状 ⇒ 真半衰期 h+1；这里 h=15 系列 ⇒ ≈21.5（实测 21.55）
+    _fx = {1: 0.10, 5: 0.075, 10: 0.065, 20: 0.06}
+    hl2, m2 = ic_half_life(_fx)
+    chk("半衰期：几乎不衰减 ⇒ **必须**走指数拟合（无 scipy 也能算，原版此处会静默 999）",
+        m2 == "指数拟合", f"{hl2:.2f} {m2}")
+    chk("半衰期：指数拟合值落在真值 ±15%（21.55±15%）",
+        abs(hl2 - 21.55) / 21.55 < 0.15, f"{hl2:.2f}")
+    _t = np.array([0.0, 4.0, 9.0, 19.0])
+    _y = 0.5 ** (_t / 5.0)          # 与 _t 同源的精确指数序列（先前写成等间距 y ⇒ 期望值算错）
+    _lam = _fit_exp_lambda(_t, _y)
+    chk("指数拟合器本身有效：y=0.5^(t/5) ⇒ λ=ln2/5=0.1386",
+        _lam is not None and abs(_lam - math.log(2) / 5.0) < 1e-9, _lam)
+    chk("NW 小样本：n<5 ⇒ se 为 None（不再拿样本 SD 冒充 SE）",
+        newey_west([1.0, 2.0, 3.0])[0] is None, newey_west([1.0, 2.0, 3.0])[0])
+    # t 分布 vs 正态：n=5 的序列 [0,0.5,1,1.5,2] ⇒ t=2.828（df=4）
+    # 精确 p=0.0473，而正态近似只有 0.0047（**10 倍夸大**）—— 判据要能分辨这两者
+    _se5, _t5, _p5, _ = newey_west([0.0, 0.5, 1.0, 1.5, 2.0])
+    _p_norm5 = 2 * (1 - 0.5 * (1 + math.erf(abs(_t5) / math.sqrt(2))))
+    chk("NW p 值用 t 分布（n=5：p 比正态近似大 3 倍以上）",
+        _p5 > 3 * _p_norm5, f"p_t={_p5:.4f} p_norm={_p_norm5:.4f} t={_t5:.3f}")
+    chk("NW p 与 t(df=n-1) 自洽（同一 t、同一 df 必得同一 p）",
+        abs(_p5 - _t_two_sided_p(_t5, 4)) < 1e-12, f"{_p5:.6f} vs {_t_two_sided_p(_t5,4):.6f}")
+    chk("t 双侧 p 与已知值一致：t=2.57,df=4 ⇒ 0.0620",
+        abs(_t_two_sided_p(2.57, 4) - 0.0620) < 0.001, f"{_t_two_sided_p(2.57, 4):.4f}")
+    chk("t 双侧 p 大样本退化为正态：t=1.96,df=100000 ⇒ ≈0.0500",
+        abs(_t_two_sided_p(1.96, 100000) - 0.05) < 0.001, f"{_t_two_sided_p(1.96, 100000):.4f}")
     chk("半衰期：<3 点 ⇒ 0.0（原版同）", ic_half_life({1: 0.1, 5: 0.05})[0] == 0.0, "ok")
     # AR(1) 对照：ρ=0.9 的 IC 序列 ⇒ 半衰期 ≈ ln0.5/ln0.9 ≈ 6.58
     ic = np.zeros(600)
@@ -458,21 +554,26 @@ def run_panel(start: str, end: str, limit: int, as_json: bool = False) -> int:
     lake_attach(con, "biz", ro=True, use=True)
     s = f"{start[:4]}-{start[4:6]}-{start[6:8]}"
     e = f"{end[:4]}-{end[4:6]}-{end[6:8]}"
-    universe, uni_note = None, ""
+    universe, uni_note, pit_membership = None, "", False
     try:
         lake_attach(con, "pools", ro=True, use=False)
         # ⚠️ 池库的**别名是 pool（单数）**，不是 pools —— lake_attach 用的别名来自 lake.alias；
         #    写 pools.pool_members 会被当成 schema "pools" ⇒ CatalogException（实测 107,185 行在 pool 下）。
         #    列名实测 = (pool, ts_code, valid_from, valid_to)（区间制成员），不是 start_date/end_date。
+        # 🔴 2026-10-12 review L3-02：口径曾是「**全窗成分**」（valid_from ≤ 起点 且 valid_to ≥ 终点），
+        #    却标成「窗口内出现过」—— 实测 587 vs 真·出现过 1003（**41% 中途被调出的成分被静默剔除**，
+        #    等于未声明的存活筛选）。现改为真·出现过 + **逐日按有效区间过滤成员**（下面的 EXISTS 谓词），
+        #    并在 uni_note 里报出两个数，读者能分辨。
         rows = con.execute("""
             SELECT DISTINCT ts_code FROM pool.pool_members
              WHERE pool = 'csi800_pit'
                AND CAST(valid_from AS DATE) <= CAST(? AS DATE)
                AND (valid_to IS NULL OR CAST(valid_to AS DATE) >= CAST(? AS DATE))""",
-            [s, e]).fetchall()
+            [e, s]).fetchall()
         if rows:
             universe = [r[0] for r in rows]
-            uni_note = f"csi800_pit 真时点成分（窗口内出现过 {len(universe)} 只）"
+            pit_membership = True
+            uni_note = f"csi800_pit 真时点成分（窗口内出现过 {len(universe)} 只，逐日按有效区间过滤）"
         else:
             uni_note = "csi800_pit 在窗口内无成分："
     except Exception as ex:                                   # noqa: BLE001
@@ -483,12 +584,21 @@ def run_panel(start: str, end: str, limit: int, as_json: bool = False) -> int:
              GROUP BY ts_code ORDER BY SUM(amount) DESC LIMIT ?""", [s, e, limit]).fetchall()]
         uni_note = (uni_note or "") + f"退化为成交额前 {len(universe)} 的**流动性宇宙**（有存活/前视偏差）"
     ph = ",".join("?" for _ in universe)
+    # 真时点成员过滤：只在**该标的当日确为成分**时保留该行（否则窗口内被调出的票仍在样本里）
+    member_pred = ""
+    if pit_membership:
+        member_pred = """
+           AND EXISTS (SELECT 1 FROM pool.pool_members m
+                        WHERE m.pool = 'csi800_pit' AND m.ts_code = d.ts_code
+                          AND CAST(m.valid_from AS DATE) <= d.trade_date
+                          AND (m.valid_to IS NULL OR CAST(m.valid_to AS DATE) >= d.trade_date))"""
     df = con.execute(f"""
         SELECT d.ts_code, strftime(d.trade_date,'%Y%m%d') AS d8, d.close, d.vol, d.amount,
                v.free_shares
           FROM day_adj d
           LEFT JOIN em_valuation v ON v.ts_code = d.ts_code AND v.trade_date = d.trade_date
          WHERE d.ts_code IN ({ph}) AND d.trade_date BETWEEN CAST(? AS DATE) AND CAST(? AS DATE)
+         {member_pred}
          ORDER BY d.ts_code, d.trade_date""", universe + [s, e]).df()
     con.close()
     if df.empty:
@@ -531,6 +641,8 @@ def run_panel(start: str, end: str, limit: int, as_json: bool = False) -> int:
             if per:
                 ic_by_h[k] = list(per.values()) if k == 1 else ic_by_h[k]
     out = {"schema": 1, "ok": True, "command": "factor_stats", "universe": uni_note,
+           "universe_ever": (len(universe) if pit_membership else None),
+           "pit_membership_filter": bool(pit_membership),
            "window": [s, e], "codes": int(df["ts_code"].nunique()), "rows": int(len(df)),
            "free_shares_raw_coverage": round(float(df.attrs.get("free_shares_coverage", 0)), 4),
            "c1": {}, "c2": {}, "c4": {}}
@@ -562,6 +674,9 @@ def run_panel(start: str, end: str, limit: int, as_json: bool = False) -> int:
             f"| 半衰期 {hl:6.2f}（{method}） AR1 {('%.2f' % ar) if ar else '—':>6} "
             f"| 推荐调仓 {rp:>2} 日 门控 {lvl} ratio "
             f"{('%.2f' % ratio) if ratio else '—'}")
+    out["c4"] = out_c4      # 🔴 2026-10-12 review L3-01：原先 C4 只写局部变量 out_c4，
+    #                         --json 的 c4 段恒为 {}（文本视图却是全的）⇒ 必须回填。
+
     # ── C2：FM 两阶段 + NW
     panel = df[["d8", "mom20", "vol60", "turn20", "fwd5"]].rename(columns={"d8": "date"}).dropna()
     fm = fama_macbeth(panel, factors, "fwd5")

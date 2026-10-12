@@ -43,6 +43,11 @@ sys.path.insert(0, r"E:\A-data\scripts\v2")
 
 BINS = 240
 PAD = 0.10          # 价格网格上下各留 10%（与原版一致）
+# 🔴 换手率上界守卫（2026-10-12 深度审查 H-01）：A 股 T+1 下**单日换手率 > 100% 已属异常**
+#（真实极端值 ~90%），而 decay=min(turnover,1) 会把异常值**静默**变成"当日筹码全替换"
+#（= 分布每天被重置、指标看着有数其实已失效）。触发场景实测过：2026-09-21 起科创板
+# 成交量在事实层被放大 100 倍 ⇒ 换手率 4208%，本模块当时照跑不误、无任何告警。
+MAX_TURNOVER = 1.0
 
 
 def daily_distribution(low: float, high: float, close: float, grid: np.ndarray,
@@ -104,10 +109,13 @@ def cyq_series(rows: list[dict], *, bins: int = BINS, method: str = "triangle",
     for r in rows:
         low, high, close = float(r["low"]), float(r["high"]), float(r["close"])
         turn = float(r.get("turnover") or 0.0)
+        capped = False
         if chips is None:
             chips = daily_distribution(low, high, close, grid, method)      # 首日全量初始化
         elif turn > 0:
-            decay = min(turn * decay_k, 1.0)
+            decay = turn * decay_k
+            if decay > 1.0:                     # 守卫：不静默夹断（正常 A 股不该到这里）
+                decay, capped = 1.0, True
             if fixed_grid:
                 use_grid, old = grid, chips
             else:                                                            # 原版：网格逐日扩张
@@ -135,6 +143,8 @@ def cyq_series(rows: list[dict], *, bins: int = BINS, method: str = "triangle",
         c5, c15, c50, c85, c95 = (cost(x) for x in (5, 15, 50, 85, 95))
         out.append({
             "date": str(r["date"]), "close": close, "turnover": turn,
+            "decay_capped": bool(capped),          # True ⇒ 换手率 >100%，当日筹码被整段替换
+            "turnover_suspect": bool(r.get("turnover_suspect", False)),
             "avg_cost": float((chips * grid).sum() / total) if total > 0 else None,
             "winner": float(below), "active_chips": float(active), "penetration": pen,
             "cost05": c5, "cost15": c15, "cost50": c50, "cost85": c85, "cost95": c95,
@@ -179,7 +189,8 @@ def load_rows(con, code: str, start: str, end: str) -> tuple[list[dict], dict]:
         raise ValueError(f"{code}: 窗口内无任何流通股本数据（em_valuation 未覆盖该区间）"
                          f"—— 换手率无从计算，拒绝产出（先跑 东财落地.py --dataset valuation）")
     fs_fix = fs_known[-1]                     # 最近可用值（窗口内最后一天）
-    rows, miss, fb = [], 0, 0
+    rows, miss, fb, suspect = [], 0, 0, 0
+    max_turn = 0.0
     for d, lo, hi, c, vol, fs, to in raw:
         if fs is None or float(fs) <= 0:
             miss += 1
@@ -187,10 +198,14 @@ def load_rows(con, code: str, start: str, end: str) -> tuple[list[dict], dict]:
             use_fs = fs_fix
         else:
             use_fs = float(fs)
-        turn = (float(vol) / use_fs) if use_fs > 0 else 0.0
+        turn = max(0.0, (float(vol) / use_fs) if use_fs > 0 else 0.0)
+        max_turn = max(max_turn, turn)
+        bad = turn > MAX_TURNOVER
+        suspect += int(bad)
         rows.append({"date": d, "low": float(lo), "high": float(hi), "close": float(c),
-                     "turnover": max(0.0, turn)})
-    return rows, {"code": code, "days": len(rows), "missing_free_shares": miss,
+                     "turnover": turn, "turnover_suspect": bad})
+    return rows, {"code": code, "days": len(rows),
+                  "suspect_turnover_days": suspect, "max_turnover": round(max_turn, 4), "missing_free_shares": miss,
                   "fallback_days": fb, "free_shares_used": fs_fix,
                   "start": rows[0]["date"], "end": rows[-1]["date"]}
 
@@ -220,7 +235,7 @@ CYQ_ROOT = r"E:\A-data\parquet_v2\cyq"
 
 def run(codes: list[str], start: str, end: str, *, land: bool = True,
         bins: int = BINS, method: str = "triangle", root: str = CYQ_ROOT,
-        progress=None) -> list[dict]:
+        progress=None, allow_suspect: bool = False) -> list[dict]:
     import duckdb
     from lakedb import lake_attach, notify_backup
     con = duckdb.connect()
@@ -235,10 +250,22 @@ def run(codes: list[str], start: str, end: str, *, land: bool = True,
                 if progress:
                     progress(f"  {code}  跳过：无数据")
                 continue
+            if meta.get("suspect_turnover_days") and not allow_suspect:
+                out.append({**meta, "ok": False,
+                            "why": (f"换手率异常：{meta['suspect_turnover_days']} 天 > "
+                                    f"{MAX_TURNOVER:.0%}（最大 {meta['max_turnover']:.2f}）"
+                                    f"—— 筹码分布已失真（decay 被夹成 1）。"
+                                    f"先核 vol 数据（见 审查报告 CRITICAL-01），"
+                                    f"确需产出请加 --allow-suspect-turnover")})
+                if progress:
+                    progress(f"  {code}  ✗ 拒跑：{meta['suspect_turnover_days']} 天换手率异常"
+                             f"（最大 {meta['max_turnover']:.2f}）")
+                continue
             m = cyq_series(rows, bins=bins, method=method)
             path = land_code(code, m, root) if land else None
             last = m[-1]
             out.append({**meta, "ok": True, "path": path, "bins": bins,
+                        "capped_days": int(sum(1 for x in m if x.get("decay_capped"))),
                         "last": {k: last[k] for k in ("date", "close", "winner", "avg_cost",
                                                       "conc_90", "active_chips")}})
             if progress:
@@ -269,6 +296,18 @@ def _self_test() -> int:
         ok = ok and cond
 
     print("筹码分布 自检：")
+
+    # 🔴 H-01 守卫（2026-10-12 审查）：换手率 >100% 必须可见且拒跑，不许静默夹成 1.0
+    _hi = [{"date": "d1", "low": 9.9, "high": 10.1, "close": 10.0, "turnover": 0.5,
+            "turnover_suspect": False},
+           {"date": "d2", "low": 9.9, "high": 10.1, "close": 10.0, "turnover": 42.077,
+            "turnover_suspect": True}]
+    _m = cyq_series(_hi)
+    chk("守卫：换手率 0.5 不触发夹断", _m[0].get("decay_capped") is False, _m[0].get("decay_capped"))
+    chk("守卫：换手率 42.077（科创板事故值）⇒ decay 被夹且逐日标记",
+        _m[1].get("decay_capped") is True and _m[1].get("turnover_suspect") is True,
+        _m[1].get("decay_capped"))
+    chk("守卫阈值常量存在且 =1.0", MAX_TURNOVER == 1.0, MAX_TURNOVER)
 
     def mk(prices, turn=0.05):
         return [{"date": f"d{i:04d}", "low": p * 0.99, "high": p * 1.01, "close": p,
@@ -346,6 +385,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--root", default=CYQ_ROOT)
     ap.add_argument("--no-land", action="store_true", help="只算不落盘")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--allow-suspect-turnover", action="store_true",
+                    help="换手率 >100% 时仍然产出（缺省=拒跑，避免静默产出失效的筹码分布）")
     args = ap.parse_args(argv)
     if args.self_test:
         return _self_test()
@@ -355,7 +396,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     out = run(codes, args.start, args.end, land=not args.no_land, bins=args.bins,
               method=args.method, root=args.root,
-              progress=(None if args.json else print))
+              progress=(None if args.json else print),
+              allow_suspect=args.allow_suspect_turnover)
     if args.json:
         print(json.dumps({"schema": 1, "ok": all(o["ok"] for o in out), "command": "cyq",
                           "data": out}, ensure_ascii=False))
