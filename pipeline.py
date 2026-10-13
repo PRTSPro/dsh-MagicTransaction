@@ -902,8 +902,7 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         state_in = (cur_state if (market != "crypto" and _st_mode == "prev")
                     else (ref_state if ref_state is not None else cur_state))
         if market == "crypto":
-            # 加密：单开的状态读取与 ctx（锚点规划/分钟推演是 A 股专用，不适用）
-            #
+            # 加密：单开的状态读取与 ctx（锚点规划/分钟推演是 A 股专用，不适用）            #
             # 🔴 **持仓锚点恒用首轮幻想态 `state_dir`，权益用当前轮 `state_in`**
             # （2026-10-03 修的结构性缺陷，与 A 股 `run_manage(..., anchors_dir=state_dir)`
             # 同构）：原先两者都用随轮次变化的 `state_in` ⇒ 第 2 轮起 manage 看到的持仓
@@ -924,6 +923,26 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
             _anchor = str(state_dir) if (i == 0 or _anchor_mode != "prev") else cur_state
             mgr = run_manage_crypto(strat, _anchor, bars_path=bars,
                                     equity_state_dir=state_in)
+        elif market == "fut":
+            # 期货：单开的状态读取与 ctx（整手/方向/平今平昨/换月，见 managed_fut 模块头对照表）
+            #
+            # 🔴 **锚点恒用首轮幻想态**（与加密 `equity_state_dir` 同构）：
+            # `state_dir` 是"只喂买入"的首轮产物 ⇒ 保证"每一笔信号开仓都有出场计划"；
+            # 权益用当前轮 `state_in` ⇒ 滚动回撤类风控基于真实权益才可能触发。
+            from .managed_fut import run_manage_fut
+            _anchor_mode = str(pl.get("fut_anchor") or pl.get("crypto_anchor") or "trial")
+            _anchor = str(state_dir) if (i == 0 or _anchor_mode != "prev") else cur_state
+            mgr = run_manage_fut(strat, _anchor, bars_path=bars, equity_state_dir=state_in)
+            # 🔴 **决策时刻必须是完整时刻**（`YYYY-MM-DD HH:MM:SS`）：期货的收市时刻随品种与
+            # 日/夜盘变化（15:00 / 23:00 / 次日 02:30…）⇒ **没有固定 offset** 能把"交易日"
+            # 变成可执行时刻，`merge` 的 `day_offset_s` 那套在期货上必错。`ctx` 一律给完整
+            # 时刻；这里对纯日期决策 **fail-closed**，绝不让它被静默挪到某个错误的时刻。
+            _bad_t = [t for t in mgr.decisions["time"].astype(str) if " " not in t]
+            if _bad_t:
+                raise BadArgs(
+                    f"期货 manage 的决策时刻必须是完整时刻（含时钟），实测有 {len(_bad_t)} 条是"
+                    f"纯日期/异常值，例：{_bad_t[:3]}。期货收市时刻随品种与日/夜盘变化 ⇒ "
+                    f"没有固定 offset 可用；请用 ctx 的方法（它自动带**该交易日末根 bar 时刻**）")
         else:
             # 真实本金（2026-10-11）：manage 的 target_weight 需要**真实权益分母**；
             # 缺省 = 引擎缺省 capital 1e6（与 `_eff_params` 的口径一致）。

@@ -237,8 +237,8 @@ if files == {"trades.parquet", "positions.parquet", "equity.parquet"}:
     ok("恒等式 Σ浮盈 = 权益−现金（逐日）", n_bad == 0, f"破式 {n_bad} 日")
     cols_p = [r[0] for r in c3.execute(
         f"DESCRIBE SELECT * FROM read_parquet('{sp}/positions.parquet')").fetchall()]
-    ok("positions 列契约（手数/方向/今仓/保证金/交易日）",
-       cols_p == ["trading_day", "symbol", "side", "lots", "lots_today", "entry_price",
+    ok("positions 列契约（交易日/时刻/手数/方向/今仓/保证金）",
+       cols_p == ["trading_day", "time", "symbol", "side", "lots", "lots_today", "entry_price",
                   "entry_trading_day", "mark_price", "margin", "unrealized"], str(cols_p))
 
 # Python CLI 转发（三域共用：`crypto_extra` 在数据源分派之前组装）—— 窄窗口 1d，快且确定
@@ -254,6 +254,60 @@ ok("CLI 接受 --emit-state 且 rc=0", cli.returncode == 0, cli.stderr[-200:])
 ok("CLI 转发后三件套落盘（不是静默吞旗标）",
    (ST2 / "positions.parquet").exists() and (ST2 / "equity.parquet").exists(),
    sorted(p.name for p in ST2.glob("*.parquet")))
+
+# ---------------------------------------------------------------------------
+# == 7. manage 两遍路径（`managed_fut`，2026-10-13 接续轮）==
+# ---------------------------------------------------------------------------
+# 判据不止"能跑"：① 决策时刻必须**带时钟**（期货收市时刻随品种/日夜盘变化 ⇒ 纯日期
+# 决策会被挪到错误时刻；管线对此 fail-closed）；② manage 决策必须**真的产生成交**
+# （决策对不上 bar 时引擎**不报错**、只是永不成交 —— 本域最贵的静默失败）。
+import shutil as _sh2                                        # noqa: E402
+_MRUN = TMP / "manage_run"
+_sh2.rmtree(_MRUN, ignore_errors=True)
+cli2 = subprocess.run([sys.executable, "-m", "strategy", "backtest",
+                       "--strategy", r"strategy\examples\fut\fut_manage_demo.py",
+                       "--bars", "fut:1d", "--start", "20260601", "--end", "20261013",
+                       "--capital", "10000", "--json",
+                       "--out-dir", str(_MRUN), "--no-report"],
+                      capture_output=True, text=True, encoding="utf-8", errors="replace",
+                      cwd=r"E:\A-data\apps")
+ok("期货 manage 两遍路径 rc=0", cli2.returncode == 0, cli2.stderr[-200:])
+_j2 = json.loads(cli2.stdout) if cli2.stdout.strip().startswith("{") else {}
+_d2 = _j2.get("data", _j2)
+_mg = _d2.get("manage") or {}
+ok("manage 有事件与决策（两遍路径真的跑了）",
+   int(_mg.get("events") or 0) > 0 and int(_mg.get("decisions") or 0) > 0, str(_mg)[:160])
+_dfiles = list(_MRUN.rglob("decisions_final.parquet"))
+ok("决策文件落盘", bool(_dfiles), str(_MRUN))
+if _dfiles:
+    _c = duckdb.connect()
+    _p = _dfiles[-1].as_posix()
+    _n_clock = _c.execute(f"SELECT count(*) FROM read_parquet('{_p}') "
+                          f"WHERE strpos(CAST(time AS VARCHAR),' ')>0").fetchone()[0]
+    _n_all = _c.execute(f"SELECT count(*) FROM read_parquet('{_p}')").fetchone()[0]
+    ok("全部决策时刻都带时钟（期货没有固定 offset 可用）", _n_clock == _n_all,
+       f"{_n_clock}/{_n_all}")
+    _mgr_t = {r[0] for r in _c.execute(
+        f"""SELECT DISTINCT CAST(time AS VARCHAR) FROM read_parquet('{_p}')
+            WHERE note IS NOT NULL AND note <> '' AND note NOT LIKE 'sig:%'""").fetchall()}
+    ok("manage 类决策进了决策文件", len(_mgr_t) > 0, f"{len(_mgr_t)} 个时刻")
+    # 🔴 **拿决策文件重跑引擎**，证 manage 决策真的成交（对不上 bar 时不会报错、只会 0 成交）
+    _bars = sorted(_MRUN.rglob("bars.fut.*.parquet"))
+    _specs = sorted(_MRUN.rglob("specs.fut.*.parquet"))
+    if _bars and _specs and _mgr_t:
+        _r3 = subprocess.run([str(EXE), "backtest", "--market", "fut", "--bars", str(_bars[-1]),
+                              "--decisions", str(_dfiles[-1]), "--specs", str(_specs[-1]),
+                              "--capital", "10000", "--json"],
+                             capture_output=True, text=True, encoding="utf-8", errors="replace")
+        _o3 = json.loads(_r3.stdout) if _r3.stdout.strip().startswith("{") else {}
+        _o3 = _o3.get("data", _o3)
+        _hit = [t for t in (_o3.get("trades") or []) if t.get("decision_time") in _mgr_t]
+        ok("manage 决策**真的产生成交**（不是静默丢弃）", len(_hit) > 0,
+           f"命中 {len(_hit)}/{len(_o3.get('trades') or [])} 笔")
+        # 成交错位口径：决策在 D 日 → 成交在**下一交易日**（1d 下 D 的 bar 时刻 = 00:00）
+        _later = [t for t in _hit if str(t.get("trading_day")) > str(t.get("decision_time"))[:10].replace("-", "")]
+        ok("成交落在决策日之后（next_open 口径）", len(_later) == len(_hit),
+           f"{len(_later)}/{len(_hit)}")
 
 print(f"\n结果：PASS={PASS} FAIL={FAIL}")
 sys.exit(1 if FAIL else 0)
