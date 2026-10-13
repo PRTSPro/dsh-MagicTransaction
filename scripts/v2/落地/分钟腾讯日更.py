@@ -53,6 +53,32 @@ else:
     _BACKUP_IMPORT_ERR = ""
 _ORIG_BACKUP = fetch_m1_any          # 自检里会临时替换，跑完复原
 
+# ── 原始层（2026-10-14 接入）────────────────────────────────────────────────────
+# 规则（AGENTS.md 硬约束 3b / scripts\v2\原始层.py）：**进 DuckLake 的数据必须先落原始层**
+# （源返回的原样字节；gzip 只是容器）。
+#
+# 为什么这条对本脚本最要紧：腾讯 mkline 的 m1 只有 **800 根 ≈ 3.3 个交易日**
+# （本文件 L195 已记："过了窗口就只能人工补"），而事实层 / 业务层 / 指标 / 因子 / 回测
+# 全建立在 1min 之上 ⇒ 一旦**解析口径**出错，唯一的修复路径是"拿源字节重放"。
+# 本项目已实锤过一次：科创板 vol 被无条件 ×100（存活 9 个交易日，污染 day_adj 与全部
+# 吃 vol·amount 的下游）。没有原始层时，超窗的历史**无法重放**。
+#
+# 口径（与东财 / 公告 / 期货同语义）：
+#   · 一次请求 = 一只票 800 根，**无分页** ⇒ 直接落，不需要"退出时合并成数组"；
+#   · 只落**成功且非空**的那次响应（空返回 / 网关错误页不是"源给的数据"）；
+#   · ident = ts_code；目录日 = 该响应里**实际取到 bar 的每个交易日**各落一份
+#     —— 窗口制源的必然结果（800 根跨 3~4 日），也是 RW-1 判据（按 lake 日核对）能对上的前提；
+#   · **fail-open**：写失败只告警不抛（原始层是新增要求，不该拖垮生产链路）；
+#     缺口由门禁「原始层质检」与凌晨补拉任务兜住。`ADATA_RAW_LAYER=0` 可整体关。
+try:
+    import 原始层 as _RAW                                  # noqa: E402
+    _RAW_OK = True
+    _RAW_IMPORT_ERR = ""
+except Exception as _e_raw:                                # noqa: BLE001
+    _RAW = None
+    _RAW_OK = False
+    _RAW_IMPORT_ERR = str(_e_raw)
+
 ROOT = Path(r"E:\A-data")
 OUT_DIR = ROOT / "parquet_v2" / "1min"
 META_DIR = ROOT / "元数据"
@@ -162,6 +188,22 @@ def missing_days(days):
     return [d for d in days if d[:6] not in mc and d not in dh]
 
 
+def _raw_land(code, content, days):
+    """把**源原样字节**落进原始层（域 `ashare_minute`）：每个被覆盖的交易日各一份。
+
+    `days` = 该响应里实际取到 bar 的交易日集合（`YYYYMMDD`）。
+    fail-open：任何异常都吞掉并告警（见文件头「原始层」段）；不落 = 缺口，由判据/补拉兜。
+    """
+    if not _RAW_OK or content is None or not days:
+        return
+    for d in sorted(days):
+        try:
+            _RAW.write("ashare_minute", f"{d[:4]}-{d[4:6]}-{d[6:8]}", code, content,
+                       url=GW, note="腾讯 mkline m1 800 根窗口（含该日 bar）")
+        except Exception as e:                             # noqa: BLE001
+            log(f"  ⚠️ 原始层写失败 {code}@{d}：{type(e).__name__}: {e}（已继续取数）")
+
+
 def fetch_m1(code, want_days):
     """拉单只 m1 800 根,过滤出目标交易日的条目;返回 [(HHMM, o, h, l, c, vol手)]
     网关偶发空返回(负载均衡节点差异),空结果与异常均重试并换新连接"""
@@ -169,6 +211,7 @@ def fetch_m1(code, want_days):
     pfx = "sh" if base.startswith(("6", "9")) else "sz"
     key = f"{pfx}{base}"
     bars = []
+    raw_content = None                     # 原始层：只记**成功且非空**那次的响应字节
     for attempt in range(4):
         if attempt:                        # 重试换新连接(规避节点粘性)
             try:
@@ -185,6 +228,7 @@ def fetch_m1(code, want_days):
             node = r.json().get("data", {}).get(key, {})
             bars = node.get("m1") or []
             if bars:
+                raw_content = r.content        # 原始层：源原样字节（此处即"源给的数据"）
                 break
             if attempt == 3:
                 # 🔴 **空返回必须当失败**（2026-10-02 全项目审查 A1 修的真 bug）。
@@ -211,6 +255,10 @@ def fetch_m1(code, want_days):
         if b[0][:8] in want:
             out.append((b[0], float(b[1]), float(b[3]), float(b[4]),
                         float(b[2]), float(b[5])))
+    # 原始层：按**本响应覆盖到的全部交易日**各落一份（不只 want_days 内的那几天）——
+    # 窗口制的必然结果，也让 RW-1（按 lake 日核对）能对上；失败不阻断（见 _raw_land）。
+    if raw_content is not None:
+        _raw_land(code, raw_content, {b[0][:8] for b in bars})
     return out
 
 
@@ -364,6 +412,40 @@ def self_test() -> int:
     except Exception as e:                                # noqa: BLE001
         bad.append(f"⑦ 单位折算自检异常：{type(e).__name__}: {e}")
 
+    # ⑧ 原始层落盘口径（2026-10-14 接入）：**每个被覆盖的交易日各落一份** + day 带横线
+    #    + fail-open。验牙：把 _raw_land 的循环改成只落 days 里的第一个 ⇒ 本用例必须 FAIL。
+    _saved_raw, _saved_ok = globals().get("_RAW"), globals().get("_RAW_OK")
+
+    class _FakeRAW:                                       # 不碰生产原始层：只记账
+        calls = []
+
+        @staticmethod
+        def write(dom, day, ident, payload, **kw):
+            _FakeRAW.calls.append((dom, day, ident, bytes(payload)))
+            return {"bytes": len(payload), "new": True, "changed": False}
+
+    try:
+        globals()["_RAW"], globals()["_RAW_OK"] = _FakeRAW, True
+        _raw_land("600519.SH", b'{"d":1}', {"20261013", "20261012"})
+        got = {(c[0], c[1], c[2]) for c in _FakeRAW.calls}
+        exp = {("ashare_minute", "2026-10-12", "600519.SH"),
+               ("ashare_minute", "2026-10-13", "600519.SH")}
+        if got != exp:
+            bad.append(f"⑧ 原始层应按覆盖日各落一份且 day 带横线：实得 {sorted(got)}，期望 {sorted(exp)}")
+        _FakeRAW.calls.clear()
+        _raw_land("600519.SH", None, {"20261013"})        # 无字节 ⇒ 不落
+        _raw_land("600519.SH", b"x", set())               # 无覆盖日 ⇒ 不落
+        if _FakeRAW.calls:
+            bad.append(f"⑧ 空字节/空日期不应落盘，实得 {_FakeRAW.calls}")
+        globals()["_RAW_OK"] = False                      # 导入失败 ⇒ 安全空转，不抛
+        _raw_land("600519.SH", b"x", {"20261013"})
+        if _FakeRAW.calls:
+            bad.append(f"⑧ _RAW_OK=False 时应空转（fail-open），实得 {_FakeRAW.calls}")
+    except Exception as e:                                # noqa: BLE001
+        bad.append(f"⑧ 原始层自检异常：{type(e).__name__}: {e}")
+    finally:
+        globals()["_RAW"], globals()["_RAW_OK"] = _saved_raw, _saved_ok
+
     fetch_m1 = real
     globals()["fetch_m1_any"] = _ORIG_BACKUP
 
@@ -381,14 +463,15 @@ def self_test() -> int:
     if _split_by_marks(["EQ.SZ"], {"EQ.SZ": datetime(2026, 9, 18, 15, 0)}, cutoff)[1]:
         bad.append("⑥ 边界错：data_last == cutoff 不该判长期无数据")
 
-    print("分钟腾讯日更自检：7 例")          # ①~⑦（L7-03 指出此前写 8 例与实际编号不符）
+    print("分钟腾讯日更自检：8 例")          # ①~⑧（①~⑦ 曾因"写 8 例与实际编号不符"被 L7-03 纠正；⑧ 为 2026-10-14 原始层接入）
     if bad:
         for b in bad:
             print("  ✗ " + b)
         print("判读：FAIL")
         return 1
     print("判读：PASS（主成功不碰备用 / 主失败备用命中且列序正确 / 两路皆失败 / 备用缺失 / "
-          "to_frame 端到端 / 停牌分类三态 + 边界 / **成交量单位按板块折算**）")
+          "to_frame 端到端 / 停牌分类三态 + 边界 / **成交量单位按板块折算** / "
+          "**原始层按覆盖日各落一份 + fail-open**）")
     return 0
 
 
