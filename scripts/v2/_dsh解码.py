@@ -36,6 +36,18 @@ import sys
 
 BT = chr(96)                                   # 反引号（归档 md 的格式要与既有文件逐字一致）
 CST = datetime.timezone(datetime.timedelta(hours=8))
+
+# 🔴 **stdout 一律 UTF-8**（2026-10-13 接续轮修的真 bug）：本脚本往 stdout 吐 NDJSON，
+#    内含 `✓` 这类非 GBK 字符；而 Windows 下以子进程（`回看.py ingest`）拉起时 stdout 默认是
+#    **cp936(GBK)** ⇒ `print(...)` 直接 `UnicodeEncodeError: 'gbk' codec can't encode character
+#    '\u2713'`，**整条 ingest 链被一个勾号打断**（当时的绕法是 `PYTHONIOENCODING=utf-8`，
+#    而"得靠环境变量才不崩"本身就是缺陷）。`reconfigure` 对已是 UTF-8 的场景是 no-op。
+#    ⚠️ 只改编码、**不改换行**（NDJSON 每行一条，换行语义由调用方解析）。
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:                              # noqa: BLE001 —— 老 Python/被重定向为管道时忽略
+    pass
 WS_DEFAULT = r"E:\A-data"
 ARCHIVE_DEFAULT = r"E:\A-data\dsh_sessions"
 # 纯 harness 内部动作（对项目无副作用）默认不记；要记加 --keep-harness
