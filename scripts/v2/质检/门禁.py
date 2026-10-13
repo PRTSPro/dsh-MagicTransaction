@@ -281,8 +281,17 @@ GATES = [
 #: 只看 FAIL ⇒ 「总体: WARN」「结论 WARN（FAIL 0 / WARN 4 / SKIP 1）」也打印
 #: 「全部门禁通过 ✓」。这里把 WARN/SKIP **显式标出**（默认仍不红，`--fail-on-warn` 才红）——
 #: WARN 是否该红取决于域（T3 零量/NULL 价属源固有），所以默认交给人判，但**必须看得见**。
-_WARN_PAT = re.compile(r'(?:总体|结论|verdict|==>)[^\n]{0,24}?WARN')
-_SKIP_PAT = re.compile(r'(?:SKIP|未验|跳过)')
+#: 🔴 **2026-10-13 接续轮修**：「零计数」不算告警 —— 原两个模式对
+#: `结论 PASS（FAIL 0 / WARN 0 / SKIP 0）` 也命中（`结论` 与 `WARN` 之间只隔 14 字符、
+#: `SKIP` 更是裸词匹配）⇒ **任何把「WARN 0 / SKIP 0」写进结论行的域都被误标 WARN**。
+#: 实测「公告域质检」明明 PASS（FAIL 0 / WARN 0 / SKIP 0）却进了 WARN 名单，
+#: 且 `--fail-on-warn` 会因此**误红** —— 误报会训练人忽略告警（本仓反复记录的失效模式）。
+#: 现口径：`WARN` / `SKIP` **后面跟 0**（`0` / `0 条` / `：0`）视为零计数，不算；
+#: `未验`/`跳过` 仍一律算（它们是"这条判据没跑"的真实信号）。
+#: ⚠️ 判据**没有变松**：非零计数（`WARN 4` / `SKIP 1`）与 `结论 WARN（…）` 照旧命中，
+#: 反向自证见 `工作区\期货接续_20261013\_自证判读零计数.py`（加密/知识库**仍被标出**）。
+_WARN_PAT = re.compile(r'(?:总体|结论|verdict|==>)[^\n]{0,24}?WARN(?!\s*[:：]?\s*0\b)')
+_SKIP_PAT = re.compile(r'(?:SKIP(?!\s*[:：]?\s*0\b)|未验|跳过)')
 
 
 def scan_verdict(text: str) -> 'tuple[bool, bool]':
