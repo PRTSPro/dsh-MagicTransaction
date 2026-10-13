@@ -39,9 +39,11 @@ for _stream in (_sys_enc.stdout, _sys_enc.stderr):
         _stream.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
-_KNOWN_FLAGS = ('--json', '--回填', '--期', '--重建视图', '--no-raw')   # CLI 参数白名单（2026-09-30 审计 P0-2）
+_KNOWN_FLAGS = ('--json', '--回填', '--期', '--重建视图', '--no-raw',
+                '--self-test', '--force-unavailable')   # CLI 参数白名单（2026-09-30 审计 P0-2）
 
 import os, sys, time, json, hashlib, zipfile
+from datetime import date, datetime
 from pathlib import Path
 
 for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]:
@@ -66,6 +68,105 @@ os.makedirs(DOWNDIR, exist_ok=True)
 RAW_DOMAIN = "gpcw"
 #: 本次进程的原始层计数：{"new": 新增, "changed": 内容变化, "reuse": 原始层命中, "bad": 坏包}
 RAW_STAT = {"new": 0, "changed": 0, "reuse": 0, "bad": 0}
+
+# ── 「源不可得」登记（2026-10-14）──────────────────────────────────────────────
+# 为什么要它：这些期文件**源侧根本不存在**（TDX 已下架早年包 / 期还没到），而日更每天都会
+# 按 `todo=全部期文件` 重试一遍 ⇒ 每天把 rc 打成 1、把 `status` 的 finance 打成 ✗，
+# **淹没真失败**（本仓铁律：长期误报会训练人忽略告警）。
+#
+# 证据（2026-10-14 实测，`fin_import_log`）：
+#   - 下面 26 期各有 2 条 `fail`、**从来没有 `ok` 记录**；源一律返回 **164 B 空包**。
+#   - 同期源**能**给的期都已是 `ok`（如 `19901231`/`19911231`/`19921231`…）
+#     ⇒ 所以判据**不许**写成"早于某年一律跳过"这种日期规则（会吞掉源能给的期）。
+#   - 另加**未来期**规则：期号 > 今天 ⇒ 未发布（如 2026-10 时的 `20261231`），自维护、不用改表。
+UNAVAILABLE_PERIODS = {
+    "19881231", "19891231", "19900630",
+    "19910331", "19910630", "19910930",
+    "19920331", "19920630", "19920930",
+    "19930331", "19930630", "19930930",
+    "19940331", "19940930",
+    "19950331", "19950930",
+    "19960331", "19960930",
+    "19970331", "19970930",
+    "19980331", "19980930",
+    "19990331", "19990930",
+    "20000331", "20000930",
+}
+#: `--force-unavailable` 置 True ⇒ 忽略登记（源若补档，用它能立刻重试）
+FORCE_UNAVAILABLE = False
+
+
+def _is_source_unavailable(period: str) -> bool:
+    """期文件是否**源侧不可得**：登记表命中 或 期未到。
+
+    ⚠️ 判据必须**窄**（见 `UNAVAILABLE_PERIODS` 的证据）：只认显式登记 + 未来期。
+    """
+    p = str(period)
+    if p in UNAVAILABLE_PERIODS:
+        return True
+    try:
+        return datetime.strptime(p, "%Y%m%d").date() > date.today()
+    except ValueError:
+        return False
+
+
+def _unavail_why(period: str) -> str:
+    return "源已下架早年包（登记）" if str(period) in UNAVAILABLE_PERIODS else "期未到（未发布）"
+
+
+def _unavail_ok(period: str) -> bool:
+    return (not FORCE_UNAVAILABLE) and _is_source_unavailable(period)
+
+
+def _rc_of(fail_total: int, unavailable_total: int = 0) -> int:
+    """rc 语义（抽成纯函数，便于 `--self-test` 断言"真失败仍红"）：
+    只有**真 fail** 才 rc=1；源不可得（unavailable）不算失败。"""
+    return 1 if fail_total else 0
+
+
+def _record_period(con, filename: str, period: str, filehash: str, status: str) -> None:
+    con.execute("INSERT INTO fin_import_log VALUES (?,?,?,?,?,now(),?)",
+                ("gpcw", filename, period, filehash or "", 0, status))
+
+
+def _mark_unavailable(con, filename: str, period: str, filehash: str) -> None:
+    """记 `unavailable` 并**把该期历史 `fail` 行改判**（自愈：旧账不清会让 rc 永远为 1）。"""
+    con.execute("UPDATE fin_import_log SET status='unavailable' "
+                "WHERE source='gpcw' AND period=? AND status='fail'", [period])
+    _record_period(con, filename, period, filehash, "unavailable")
+
+
+def _self_test() -> int:
+    """`--self-test`：断言"源不可得"判据**窄**、且 rc 语义**真失败仍红**。"""
+    bad = []
+
+    def ck(name, cond, extra=""):
+        print(("  ✓ " if cond else "  ✗ ") + name + (("  " + extra) if extra else ""))
+        if not cond:
+            bad.append(name)
+
+    ck("登记命中：19881231（源已下架早年包）", _is_source_unavailable("19881231"))
+    ck("未到期：20261231（未来期）", _is_source_unavailable("20261231"))
+    ck("**不吞正常期**：20260930", not _is_source_unavailable("20260930"))
+    ck("**不吞源能给的早年期**：19901231", not _is_source_unavailable("19901231"))
+    ck("rc 语义：真 fail ⇒ 1", _rc_of(1, 27) == 1)
+    ck("rc 语义：只有 unavailable ⇒ 0", _rc_of(0, 27) == 0)
+    ck("登记表形状：26 个 8 位期号", len(UNAVAILABLE_PERIODS) == 26
+       and all(len(p) == 8 and p.isdigit() for p in UNAVAILABLE_PERIODS))
+    try:                                   # 账本一致性（只读；库不可用则显式跳过，不假绿）
+        import duckdb
+        con = duckdb.connect()
+        lake_attach(con, "fin", ro=True, use=True)
+        n_ok = con.execute(
+            "SELECT count(*) FROM fin_import_log WHERE source='gpcw' AND status='ok' "
+            "AND period IN (%s)" % ",".join("?" * len(UNAVAILABLE_PERIODS)),
+            sorted(UNAVAILABLE_PERIODS)).fetchone()[0]
+        con.close()
+        ck("账本一致：登记的 26 期从无 ok 记录", n_ok == 0, "ok 命中 %d" % n_ok)
+    except Exception as e:                  # noqa: BLE001
+        print("  ⚠ 账本一致性检查**跳过**（库不可用：%s）" % str(e)[:60])
+    print("判读：%s（%d 项断言，%d 失败）" % ("PASS" if not bad else "FAIL", 8, len(bad)))
+    return 0 if not bad else 1
 
 
 def _period_of(filename: str) -> str:
@@ -231,9 +332,12 @@ def import_period(con, filename, filehash, force=False):
     # ── 期文件来源：**原始层优先** → `_state` 缓存 → 下载（2026-10-13 原始层接入） ──
     state, why = _ensure_state_zip(period, filename)
     if state == "fail":
+        if _unavail_ok(period):                # 源不可得 ⇒ 记 unavailable，不计 fail
+            log(f"  {filename} 源不可得（{_unavail_why(period)}）—— 记 unavailable，不计 fail")
+            _mark_unavailable(con, filename, period, filehash)
+            return 0
         log(f"  {filename} FAIL 期文件不可用（{why}）")
-        con.execute("INSERT INTO fin_import_log VALUES (?,?,?,?,?,now(),?)",
-                    ("gpcw", filename, period, filehash or "", 0, "fail"))
+        _record_period(con, filename, period, filehash, "fail")
         return 0
     for attempt in range(3):
         try:
@@ -250,9 +354,12 @@ def import_period(con, filename, filehash, force=False):
         except Exception as e:
             state = "download"                 # 解析/校验失败 ⇒ 下一轮强制重下
             if attempt == 2:
+                if _unavail_ok(period):        # 源不可得 ⇒ 记 unavailable，不计 fail
+                    log(f"  {filename} 源不可得（{_unavail_why(period)}）—— 记 unavailable，不计 fail")
+                    _mark_unavailable(con, filename, period, filehash)
+                    return 0
                 log(f"  {filename} FAIL {str(e)[:80]}")
-                con.execute("INSERT INTO fin_import_log VALUES (?,?,?,?,?,now(),?)",
-                            ("gpcw", filename, period, filehash or "", 0, "fail"))
+                _record_period(con, filename, period, filehash, "fail")
                 return 0
             log(f"  {filename} 重试 {attempt+1}/2: {str(e)[:60]}")
             if os.path.exists(zp):
@@ -296,6 +403,12 @@ def rebuild_core_view(con):
 
 def main() -> int:
     import duckdb
+    global FORCE_UNAVAILABLE
+    if "--self-test" in sys.argv:
+        return _self_test()
+    if "--force-unavailable" in sys.argv:
+        FORCE_UNAVAILABLE = True
+        log("源不可得登记：**已忽略**（--force-unavailable，源若补档可借此重试）")
     if "--no-raw" in sys.argv:
         set_raw(False)
         log(f"原始层:关闭（{raw_state()}）")
@@ -359,8 +472,11 @@ def main() -> int:
             log(f"  进度 {i}/{len(todo)}(导入 {n_new} 跳过 {n_skip})")
     fail_total = con.execute(
         "SELECT COUNT(*) FROM fin_import_log WHERE status='fail'").fetchone()[0]
+    unavail_total = con.execute(
+        "SELECT COUNT(*) FROM fin_import_log WHERE status='unavailable'").fetchone()[0]
     log(f"完成:导入 {n_new} 个(其中强制重导 {n_forced} 个),"
-        f"hash 跳过 {n_skip} 个(累计 fail {fail_total} 期待补)")
+        f"hash 跳过 {n_skip} 个(累计 fail {fail_total} 期待补；"
+        f"源不可得 {unavail_total} 已登记、**不计失败**)")
     log(f"原始层 gpcw:新增 {RAW_STAT['new']} / 内容变化 {RAW_STAT['changed']} / "
         f"命中复用 {RAW_STAT['reuse']} / 坏包重下 {RAW_STAT['bad']}"
         f"（开关 {raw_state()}）")
@@ -376,13 +492,14 @@ def main() -> int:
     emit(not fail_total, {
         "mode": "rebuild_view" if "--重建视图" in sys.argv else "daily",
         "imported": n_new, "skipped": n_skip, "fail_total": fail_total,
+        "unavailable_total": unavail_total,
         # 留痕（F-GW-03）：强制重导的计数与清单 —— 机器接口也要能看见"这次是强制重导"
         "forced": n_forced, "forced_files": sorted(forced),
         "raw": dict(RAW_STAT), "raw_state": raw_state(),
         "elapsed_s": round(time.time() - t0),
     }, code="period_fail",
         msg=f"累计 {fail_total} 个期文件 fail(重跑本脚本或排查网络)")
-    return 1 if fail_total else 0
+    return _rc_of(fail_total, unavail_total)
 
 
 if __name__ == "__main__":

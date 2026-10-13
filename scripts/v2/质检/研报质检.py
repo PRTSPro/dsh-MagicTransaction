@@ -192,6 +192,14 @@ def r3_markdown(con, rep, limit=0):
     rep.add("R3 日索引自洽", not bad_idx, "；".join(bad_idx[:6]) if bad_idx else "逐日一致")
 
 
+#: R4 `org_sname` 判据（2026-10-14）：**只抓"源侧有值却空"= 映射漏**。
+#: 源侧 JSON 的 `orgSName` 本身为空（实测 2 条 `orgType='white'` 的非券商机构）不算缺陷
+#: —— 此前只数总和 ⇒ 源侧缺字段也判 FAIL（长期假红会训练人忽略告警）。
+#: 抽成常量是为了让 `--self-test` 用**同一段 SQL** 自证牙口（避免判据与自检各写一份而漂移）。
+ORG_SNAME_MISS_SQL = ("coalesce(org_sname,'') = '' "
+                      "AND coalesce(json_extract_string(raw_json, '$.orgSName'), '') <> ''")
+
+
 def r4_fields(con, rep):
     n = q1(con, "SELECT count(*) FROM rep_master")[0]
     if not n:
@@ -199,6 +207,13 @@ def r4_fields(con, rep):
         return
     for col, is_date in (("rep_id", False), ("pub_date", True), ("title", False), ("org_sname", False)):
         cond = "%s IS NULL" % col if is_date else ("%s IS NULL OR %s = ''" % (col, col))
+        if col == "org_sname":
+            k = q1(con, "SELECT count(*) FROM rep_master WHERE " + ORG_SNAME_MISS_SQL)[0]
+            n_src = q1(con, "SELECT count(*) FROM rep_master WHERE coalesce(org_sname,'') = '' "
+                            "AND coalesce(json_extract_string(raw_json, '$.orgSName'), '') = ''")[0]
+            rep.add("R4 org_sname 非空（映射漏 %d）" % k, k == 0,
+                    "空 %d/%d，其中源侧本就空 %d" % (k + n_src, n, n_src))
+            continue
         k = q1(con, "SELECT count(*) FROM rep_master WHERE " + cond)[0]
         rep.add("R4 %s 非空" % col, k == 0, "空 %d/%d" % (k, n))
     bad_cat = q1(con, """SELECT count(*) FROM rep_master
@@ -338,7 +353,25 @@ def cmd_self_test() -> int:
     if set(R.DDL) != set(TABLES):
         print("研报质检 self-test: FAIL（DDL 与质检表清单不一致）")
         return 1
-    print("研报质检 self-test: PASS（口径自检 + 表清单一致）")
+    # 判据牙口自证（2026-10-14）：用**与 r4_fields 同一段 SQL** 打合成表 ——
+    # 源侧有值却空 ⇒ 必须命中（映射漏要红）；源侧本就空 ⇒ 不许命中（不许假红）。
+    try:
+        import duckdb as _dd
+        _c = _dd.connect()
+        _c.execute("CREATE TABLE t(rep_id VARCHAR, org_sname VARCHAR, raw_json VARCHAR)")
+        _c.execute("""INSERT INTO t VALUES
+            ('A','','{"orgSName":""}'),
+            ('B','','{"orgSName":"券商"}'),
+            ('C','券商','{"orgSName":"券商"}')""")
+        hit = _c.execute("SELECT count(*) FROM t WHERE " + ORG_SNAME_MISS_SQL).fetchone()[0]
+        _c.close()
+        if hit != 1:
+            print("研报质检 self-test: FAIL（R4 org_sname 判据牙口：期望命中 1，实得 %d）" % hit)
+            return 1
+    except Exception as e:                                              # noqa: BLE001
+        print("研报质检 self-test: FAIL（R4 牙口自检无法执行：%s）" % str(e)[:80])
+        return 1
+    print("研报质检 self-test: PASS（口径自检 + 表清单一致 + R4 牙口命中 1/3）")
     return 0
 
 
