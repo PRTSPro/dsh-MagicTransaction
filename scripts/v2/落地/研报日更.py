@@ -6,7 +6,10 @@ r"""研报日更（东财研报中心 → ducklake_rep + rep_md\ 正文存档）
 2. **正文存档**：逐篇取 PDF → pypdfium2 抽文本 → markdown 落
    `E:\A-data\rep_md\<YYYY>\<YYYY-MM-DD>\<rep_id>.md` + 当日 `_index.md`（**持久层、AI 可读**）；
 3. **账本**：`rep_import_log` 记源声明量 vs 实存、md 成功/无文本层/失败、请求数、耗时（幂等重跑）；
-4. **索引**：`rep_md_index` 记每篇 md 的路径/字符数/页数/引擎/状态/指纹。
+4. **索引**：`rep_md_index` 记每篇 md 的路径/字符数/页数/引擎/状态/指纹；
+5. **原始层**（2026-10-13 接入）：`parquet_v2\raw\rep\<pub_date>\rep_<pub_date>_q<Q>.gz` ——
+   把东财 `reportapi` 每次响应的**源原样字节**留一份（按 qType 分文件，同 qType 的多页合并成
+   一个 JSON 数组）。与 `rep_master.raw_json`（记录级，49 键）**并存**，职责不同，见下方注释。
 
 ## 源协议与实测（详见 `scripts\v2\研报规则.py` 模块 docstring）
 - `reportapi.eastmoney.com/report/list`，`code=*` 全市场按日枚举；`qType=0/1/2`；`hits`=总数、`TotalPage` 翻页；
@@ -48,6 +51,7 @@ _KNOWN_SWITCHES = ()
 _VALUE_FLAGS = ("--date", "--start", "--end", "--limit", "--interval", "--md-scope")
 
 import argparse                                                 # noqa: E402
+import contextlib                                               # noqa: E402
 import hashlib                                                  # noqa: E402
 import json                                                     # noqa: E402
 import os                                                       # noqa: E402
@@ -97,6 +101,164 @@ def throttle(sec: float) -> None:
     _last[0] = time.time()
 
 
+# ---------------------------------------------------------------- 原始层接线
+# 2026-10-13 老板指示：**进 DuckLake 的数据必须先落原始层**（源原样字节，见 scripts\v2\原始层.py）。
+# ⚠️ 与既有 `rep_master.raw_json` 的关系（**两份都要，职责不同，别互相替代**）：
+#   · `raw_json` 列 = **记录级**留存（源 record 全部 49 键，但已经是"解析 → 再序列化"的产物，
+#     且带上了我们注入的 `_qtype`）；本文件化原始层 = **响应级**留存（HTTP 响应的原样字节，
+#     含分页/总数等**不在 record 里的字段**，可确定性重放"换一套映射重算"）。
+#   ⇒ 本次是**加法**：raw_json 一行未动。
+#
+# 存储：`parquet_v2\raw\rep\<YYYY-MM-DD>\rep_<YYYY-MM-DD>_q<Q>.gz`
+#   · **按 qType 分文件**（0 个股 / 1 行业 / 2 策略·宏观·晨会）：三者是**独立的翻页作用域**
+#     （各自的 hits/TotalPage），合一份会让"某类翻页失败"污染另两类的完整性判读；
+#   · 一天内**同一 qType 的全部页合并成一个 JSON 数组** `[页1,页2,…]`——分页不合并会互相覆盖、
+#     **静默丢第一页**（2026-10-13 实测，与加密域同因）；
+#   · 日期用 `pub_date`（源按发布日枚举，与 lake 的 `rep_master.pub_date` 同口径）。
+#   · **PDF 不进原始层**：`rep_md\` 已是正文持久层，PDF 只是中间物（原始层只存 JSON 响应）。
+#   · EdgeOne 挑战页（反爬）也不进：它不是数据（`fetch_pdf` 里那一步只解 cookie）。
+RAW_DOMAIN = "rep"
+#: 原始层缓冲：ident → [(分片标签, 源原样字节), …]。
+#: 🔴 **为什么必须缓冲到"该 qType 翻完"再落**（2026-10-13 实测踩到）：分页响应共用同一个
+#: 文件名时**会互相覆盖** —— 后写的把先写的顶掉，**丢的是第一页**；而文件名、sha 校验、索引、
+#: 门禁覆盖判据**全都正常** ⇒ **静默丢数据**。
+_RAW_BUF: dict[str, list] = {}
+_RAW_CTX: dict[str, dict] = {}
+_RAW_STAT = {"files": 0, "chunks": 0, "unchanged": 0, "kept": 0, "failed": 0}
+
+
+def _raw_on() -> bool:
+    """落盘开关（`ADATA_RAW_LAYER=0` 关闭）：关掉时**不缓冲也不落盘**，取数照常。"""
+    return os.environ.get("ADATA_RAW_LAYER", "1").strip().lower() not in (
+        "0", "false", "no", "off")
+
+
+def _raw_ident(day: str, qtype: int) -> str:
+    """原始层自然键（**带横线**，与 原始层规则.py 的 `rep_{pub_date}*` 模板同形）。"""
+    return "rep_%s_q%d" % (R.iso_day(day), int(qtype))
+
+
+def _raw_note(msg: str) -> None:
+    """原始层相关的人读告警（同时落统一日志 logs\\）。"""
+    print("  " + msg, flush=True)
+    try:
+        _LOG.info(msg, quiet=True)
+    except Exception:                                             # noqa: BLE001
+        pass
+
+
+def _raw_join(parts: list) -> bytes:
+    """同 ident 的多个分片 → **一个 JSON 数组**（逐片保留原样字节，可逐片还原）。
+
+    形状 `[<页1 原文>,<页2 原文>,…]`；单分片时不拼（与源逐字节一致）。
+    """
+    return b"[" + b",".join(parts) + b"]"
+
+
+def _raw_land(day: str, qtype: int, r, *, tag: str = "",
+              url: str = "", params: dict = None) -> None:
+    """把**源返回的原样字节**暂存进缓冲（真正的落盘在 `_raw_flush`）。
+
+    ⚠️ 只在**响应成功且可解析（`resp.json()` 已通过）**处调用：非 200 / 非 JSON 的那几次
+      重试不是数据（HTML 错误页混进合并数组会让整份 `json.loads` 失败，也违背"原始层 =
+      源数据原样"）⇒ 失败页**不落**；重取由 `--补漏` 与凌晨补拉任务负责。
+    """
+    if not _raw_on():
+        return
+    ident = _raw_ident(day, qtype)
+    try:
+        try:
+            payload = r.content          # 真·源原样（等价 requests 的 r.content：Content-Encoding 解压后的响应体）
+            tag = tag or ("q%d" % qtype)
+        except Exception:                # noqa: BLE001 拿不到响应体才退化（并在标签里标 reserialized）
+            payload = json.dumps(r.json(), ensure_ascii=False,
+                                 separators=(",", ":")).encode("utf-8")
+            tag = (tag or ("q%d" % qtype)) + "+reserialized"
+        _RAW_BUF.setdefault(ident, []).append((tag, payload))
+        _RAW_CTX.setdefault(ident, {"date": day, "url": url, "params": dict(params or {})})
+    except Exception as e:                                        # noqa: BLE001
+        _RAW_STAT["failed"] += 1
+        if _RAW_STAT["failed"] <= 3:
+            _raw_note("⚠️ 原始层暂存失败（%s: %s）—— 已继续取数" % (type(e).__name__, e))
+
+
+def _raw_old_chunks(day: str, qtype: int, ident: str) -> int:
+    """已落盘那份的**分片数**（读不回/坏文件都当 0：宁可覆盖，也别卡住取数）。"""
+    try:
+        import 原始层 as _R
+        old = _R.read(RAW_DOMAIN, day, ident)
+        if not old:
+            return 0
+        v = json.loads(old)
+        return len(v) if isinstance(v, list) else 1
+    except Exception:                                             # noqa: BLE001
+        return 0
+
+
+def _raw_flush(day: str, qtype: int) -> dict:
+    """把该 (日, qType) 攒下的分片**合并成一份**落盘（同 (域,日,ident) 覆盖 = 幂等）。**绝不抛**。
+
+    🔴 **只增不减**：重跑同一日时若本次拿到的分片比已落盘的少（限流丢页 / 中途失败），
+       **拒绝覆盖**并告警 —— 原始层是"当前已知的源原样"，不该被更差的一份替换
+       （若放行，一次不完整的重跑会把完整的那份抹掉，而 `.meta`/索引看起来一切正常）。
+    """
+    ident = _raw_ident(day, qtype)
+    parts = _RAW_BUF.pop(ident, [])
+    ctx = _RAW_CTX.pop(ident, {})
+    if not parts:
+        return {"files": 0, "chunks": 0}      # 一片都没攒到（整天失败/页级全跳过）⇒ 不落空文件
+    chunks = [p for (_tag, p) in parts]
+    tags: dict = {}
+    for tg, _p in parts:
+        tags[tg] = tags.get(tg, 0) + 1
+    layout = " ".join("%s×%d" % (k, v) for k, v in tags.items())
+    note = "http-bytes x%dchunks [%s]" % (len(chunks), layout)
+    try:
+        n_old = _raw_old_chunks(day, qtype, ident)
+        if n_old > len(chunks):
+            _RAW_STAT["kept"] += 1
+            _raw_note("⚠️ 原始层：本次只拿到 %d 片 < 已落盘 %d 片（%s）"
+                      "—— **拒绝覆盖**，保留完整的那份（缺页由 --补漏/凌晨补拉重取）"
+                      % (len(chunks), n_old, ident))
+            return {"files": 0, "chunks": len(chunks), "kept": True}
+        import 原始层 as _R
+        res = _R.write(RAW_DOMAIN, day, ident,
+                       chunks[0] if len(chunks) == 1 else _raw_join(chunks),
+                       url=ctx.get("url", ""), params=ctx.get("params"), note=note)
+        if res.get("error"):
+            raise RuntimeError(res["error"])
+        if res.get("skipped"):
+            return {"files": 0, "chunks": len(chunks), "skipped": res["skipped"]}
+        _RAW_STAT["files"] += 1
+        _RAW_STAT["chunks"] += len(chunks)
+        if not res.get("new") and not res.get("changed"):
+            _RAW_STAT["unchanged"] += 1
+        return {"files": 1, "chunks": len(chunks), "new": res.get("new"),
+                "changed": res.get("changed")}
+    except Exception as e:                                        # noqa: BLE001
+        _RAW_STAT["failed"] += 1
+        _raw_note("⚠️ 原始层落盘失败（%s: %s）—— 已继续取数（缺口由补拉兜）"
+                  % (type(e).__name__, e))
+        return {"files": 0, "chunks": len(chunks), "error": str(e)[:200]}
+
+
+@contextlib.contextmanager
+def _raw_scope(day: str, qtype: int):
+    """一个 qType 的翻页作用域：**退出时**才把攒下的分片合并落盘。
+
+    分页必须在作用域退出时才落（否则后页覆盖前页）；异常路径也走 flush（尽力留痕，
+    且"只增不减"保证不会把完整的那份弄丢）。flush 自身抛异常也不影响取数结果。
+    """
+    try:
+        yield
+    finally:
+        try:
+            _raw_flush(day, qtype)
+        except Exception as e:                                    # noqa: BLE001
+            _RAW_STAT["failed"] += 1
+            _raw_note("⚠️ 原始层合并落盘失败（%s: %s）" % (type(e).__name__, e))
+
+
 def hard_get(url: str, params: dict = None, timeout=(10, 60)) -> requests.Response:
     """带硬超时的 GET（工作线程 + join）。
 
@@ -124,6 +286,15 @@ def hard_get(url: str, params: dict = None, timeout=(10, 60)) -> requests.Respon
 
 
 def fetch_qtype(day: str, qtype: int) -> tuple:
+    """单日单 qType 全量翻页 → (rows, declared_hits, pages, requests)。
+
+    **原始层作用域在此**：该 qType 全部页退出时合并成一个 JSON 数组落一份（见 `_fetch_qtype`）。
+    """
+    with _raw_scope(day, qtype):
+        return _fetch_qtype(day, qtype)
+
+
+def _fetch_qtype(day: str, qtype: int) -> tuple:
     """单日单 qType 全量翻页 → (rows, declared_hits, pages, requests)。"""
     rows, page, declared, req = [], 1, 0, 0
     while page <= 60:
@@ -140,6 +311,10 @@ def fetch_qtype(day: str, qtype: int) -> tuple:
                 if resp.status_code != 200:
                     raise RuntimeError("HTTP %s" % resp.status_code)
                 d = resp.json()
+                # 原始层（2026-10-13）：**成功且可解析**的这一页原样字节入缓冲；
+                # 落盘在 `fetch_qtype` 的作用域退出时（合并成一个 JSON 数组，见 _RAW_BUF 注释）。
+                _raw_land(day, qtype, resp, tag="q%d" % qtype,
+                          url=R.REPORT_API, params=params)
                 last_err = None
                 break
             except Exception as e:                                # noqa: BLE001
@@ -190,19 +365,38 @@ def ensure_tables(con) -> None:
         R.ensure_columns(con, name, ddl)
 
 
-def master_df(rows: list) -> pd.DataFrame:
-    """record → DataFrame（**列序 = MASTER_COLS**，数值用可空 dtype 以便落 NULL）。"""
+def master_df(rows: list, md_prev: dict | None = None) -> pd.DataFrame:
+    """record → DataFrame（**列序 = MASTER_COLS**，数值用可空 dtype 以便落 NULL）。
+
+    `md_prev` = 当日 `rep_md_index` 的既有 md 元数据（`{rep_id: {md_path, md_chars,
+    md_pages, status}}`），用于**回填**而不是清空 md 四列。
+
+    🔴 为什么需要它（2026-10-13 实测修）：原先这四列**无条件置 None**，
+    而 `md_candidates` 判定"已做"看的是 `rep_md_index`（不看 rep_master）⇒
+    一旦重取某日的元数据（任何 `--no-md` 重跑、或重跑已 md 完成的日子），
+    `rep_master.md_*` 就**永久变 NULL 且永不自愈**（`md_candidates` 认为无需重做）。
+    实测：10-09 的 79 行入库 2 秒后 md 四列已填，`--no-md` 重跑后 79/79 全 NULL。
+    """
     now = pd.Timestamp.now()
+    md_prev = md_prev or {}
     recs = []
     for r in rows:
         row = R.record_to_row(r)
         row["raw_json"] = json.dumps(r, ensure_ascii=False)
         row["source"] = R.SOURCE
         row["fetched_at"] = now
-        row["md_path"] = row.get("md_path") or None
-        row["md_chars"] = None
-        row["md_pages"] = None
-        row["md_status"] = None
+        # md 四列：**有既有索引就回填**，没有才留空（由正文阶段去生成）
+        prev = md_prev.get(row.get("rep_id") or "")
+        if prev:
+            row["md_path"] = prev.get("md_path")
+            row["md_chars"] = prev.get("md_chars")
+            row["md_pages"] = prev.get("md_pages")
+            row["md_status"] = prev.get("status")
+        else:
+            row["md_path"] = row.get("md_path") or None
+            row["md_chars"] = None
+            row["md_pages"] = None
+            row["md_status"] = None
         recs.append({c: row.get(c) for c in R.MASTER_COLS})
     df = pd.DataFrame(recs, columns=list(R.MASTER_COLS))
     for c in ("qtype", "report_type", "rating_change_raw"):
@@ -224,7 +418,12 @@ def master_df(rows: list) -> pd.DataFrame:
 def write_day(con, day: str, rows: list, stats: dict, requests_n: int, elapsed: float,
               note: str = "") -> dict:
     """幂等写一天：DELETE 当日 → INSERT → 读回核对 → 账本。"""
-    df = master_df(rows)
+    # 读当日既有 md 索引 ⇒ 重取元数据时**回填**而不是清空（见 master_df 的注释）
+    md_prev = {r[0]: {"md_path": r[1], "md_chars": r[2], "md_pages": r[3], "status": r[4]}
+               for r in con.execute(
+                   "SELECT rep_id, md_path, md_chars, md_pages, status "
+                   "FROM rep_md_index WHERE pub_date = ?", [day]).fetchall()}
+    df = master_df(rows, md_prev)
     if list(df.columns) != list(R.MASTER_COLS):
         raise RuntimeError("列序与 MASTER_COLS 不一致（写库前 fail-closed）")
     con.execute("BEGIN")
@@ -654,6 +853,13 @@ def main() -> int:
             result["requests"] += got["requests"]
             result["days"].append({"date": d, "declared": w["declared"], "stored": w["stored"],
                                    "status": w["status"], "requests": got["requests"]})
+        # 原始层小结（2026-10-13 接入）：失败**不阻断链路**，但必须看得见（不许静默）
+        result["raw"] = dict(_RAW_STAT)
+        if not args.json:
+            print("原始层：落盘 %d 份 / %d 片（内容未变 %d、拒绝覆盖 %d、失败 %d）"
+                  % (_RAW_STAT["files"], _RAW_STAT["chunks"], _RAW_STAT["unchanged"],
+                     _RAW_STAT["kept"], _RAW_STAT["failed"])
+                  + ("；开关关闭（ADATA_RAW_LAYER=0）" if not _raw_on() else ""))
         if not args.dry_run:
             scope = "none" if args.no_md else args.md_scope
             mdstat = do_markdown(con, days, scope, args.force_md, args.limit, args.keep_pdf)

@@ -1,0 +1,231 @@
+# -*- coding: utf-8 -*-
+r"""原始层覆盖规则（配置正本）—— "某个 lake 表的日子，原始层该有什么文件"。
+
+为什么要有这个文件
+==================
+判据（`质检\原始层质检.py`）与补拉任务（`scripts\v2\补拉原始层.py`）都要回答同一个问题：
+**"lake 里有数据的那一天，原始层该有哪些文件？"** —— 这个映射是**域特有的知识**，
+写死在代码里会让"加一个域"变成"改两个脚本"。所以单独成配置。
+
+字段
+====
+    key         lake 注册表的键（biz/fin/idx/pools/ind/crypto/ann/rep），"" 表示不查 lake
+    table       要对照的表（视图也行）
+    date_col    该表的"日"列（用于按日列出 lake 有数据的日子）
+    lake_since  只从这个日期起要求原始层有文件（**存量不补** ⇒ 早于它的不算缺口）
+                · `None` = 从该表最早日开始要求（慎用：会把历史存量全算缺口）
+                · 字符串 YYYY-MM-DD = 硬起点
+                · "@INIT" = 用「已接受缺口」账本里的 `init_date`（推荐）
+    ident_lag   原始层文件的 ident 模板（按 lake 的一行推导）；`None` = 只判"该日有文件"
+    spec        说明（给人读，会在 FAIL 明细里带出来）
+    known       已知/已接受的缺口（登记在 `_state\原始层\已接受缺口.json`，补拉修好后要清）
+
+⚠️ **不许为了让判据变绿而放宽这里** —— 放宽 = 静默降级，是本仓铁律禁的。
+   真有不补的存量，登记进「已接受缺口」账本并写理由。
+"""
+from __future__ import annotations
+
+#: lake 表 → 原始层覆盖规则
+RULES: list[dict] = [
+    # ── 加密：源窗口最紧（OI/多空/主动买卖 30 天），P0 ──────────────────────
+    {
+        "name": "crypto.kline",
+        "domain": "crypto",
+        "key": "crypto",
+        "table": "kline",
+        "date_col": "trade_date",       # 不存在时回落到 CAST(ts AS DATE)
+        "lake_since": "@INIT",
+        "ident_lag": "{symbol}.klines",
+        "spec": "每个有 K 线的 (UTC 日 × 标的) 都该有原始层文件",
+    },
+    {
+        "name": "crypto.funding",
+        "domain": "crypto",
+        "key": "crypto",
+        "table": "funding",
+        "date_col": "",                 # 用 CAST(funding_time AS DATE)
+        "lake_since": "@INIT",
+        "ident_lag": "{symbol}.funding",
+        "spec": "每个有资金费的 (UTC 日 × 标的) 都该有原始层文件",
+    },
+    # ── 公告：按 ann_date（源分组日）────────────────────────────────────────
+    {
+        "name": "ann.master",
+        "domain": "ann",
+        "key": "ann",
+        "table": "ann_master",
+        "date_col": "ann_date",
+        "lake_since": "@INIT",
+        # 一天内的多页合并成一份；若实现按页分文件，这里要改成前缀匹配（见 质检 的 glob 支持）
+        "ident_lag": "ann_{ann_date}*",
+        "spec": "每个有公告的 (ann_date) 都该有原始层响应文件",
+    },
+    # ── 研报：按 pub_date（发布日）──────────────────────────────────────────
+    {
+        "name": "rep.master",
+        "domain": "rep",
+        "key": "rep",
+        "table": "rep_master",
+        "date_col": "pub_date",
+        "lake_since": "@INIT",
+        "ident_lag": "rep_{pub_date}*",
+        "spec": "每个有研报的 (pub_date) 都该有原始层响应文件（qType 可多份）",
+    },
+    # ── 东财：**只登记日频四族**（2026-10-13，B 路接入后补）────────────────
+    #
+    # ⚠️ 窗口族（em_lockup / em_holder / em_dividend）**刻意不登记**：它们的日期列是
+    #    `free_date`（解禁日）/`end_date`（报告期末）/`ex_date`（除权日），**不是请求日**，
+    #    且落地时目录用的是"请求日"⇒ 拿这些列逐日对照会**一片假红**。
+    #    正确做法是等"非日频维度判据"（见 `原始层质检.py` 的 RW-1b），本轮先不登记。
+    # 东财原始层的 ident = `<dataset>`（日已在目录上；跨日批次无唯一数据日）。
+    # ⚠️ `fresh_tol_days` 显式放宽到 5：源侧**发布有延迟**（两融 T+1、10-12 是周一
+    #    则最新交易日 10-12 而 margin 只到 10-09 = 落后 3 天，属**正常**不是缺陷）。
+    #    不显式写明就会被判成"告警"，而**长期误报会训练人忽略告警**（总纲 §7 明列此教训）。
+    *[
+        {
+            "name": f"eastmoney.{ds}",
+            "domain": "eastmoney",
+            "key": "biz",
+            "table": table,
+            "date_col": "trade_date",
+            # 东财是有账本的（em_import_log），但窗口语义复杂 ⇒ 与别的域一样按上线日起算
+            "lake_since": "@INIT",
+            "ident_lag": f"{ds}",
+            "fresh_tol_days": 5,
+            "spec": f"每个有 {ds} 数据的交易日都该有原始层响应文件（ident={ds}）",
+        }
+        for ds, table in (("margin", "em_margin"), ("lhb", "em_lhb"),
+                          ("block", "em_block"), ("valuation", "em_valuation"))
+    ],
+    # ── 股票池：规则 SQL 快照（2026-10-13，B 路接入后补）────────────────────
+    # ⚠️ **非日频**：按 `updated_at` 日组织（SQL 变更才新增一份，不覆盖）。
+    #    目录键是 `updated_at` 的日，与"每天都要有一份"无关 ⇒ 判据只能看"最新快照够不够新"。
+    {
+        "name": "pool.rules",
+        "domain": "pool",
+        "key": "",
+        "table": "",
+        "date_col": "",
+        "lake_since": "@INIT",
+        "ident_lag": "rules_*",          # 池名不定 ⇒ 用前缀
+        "period_keyed": True,            # ⚠️ 标记"非日频"：check_rw1 只做存在性与新鲜度
+        "spec": "规则池的 rule_sql 快照（权威来源 = ducklake_pools.pools.rule_sql）",
+    },
+]
+
+#: 非日频域（目录键不是"每天一个"）：判据只做**存在性 + 新鲜度**，不做逐日覆盖。
+#: ⚠️ gpcw 的目录键是**报告期**（`2026-06-30`），拿它当交易日逐日比对会一片假红；
+#:    它的正确判据是"每个 lake 有数据的**期**都该有 zip"（见 `原始层质检.gpcw_check`）。
+NON_DAILY_DOMAINS: dict[str, str] = {
+    "gpcw": "目录键 = 报告期（20260630→2026-06-30），不是运行日/交易日",
+    "pool": "目录键 = 规则 SQL 的 updated_at（变更才新增），不是日频",
+}
+
+#: 各域的"原始层从哪天起算"（首次上线日；`@INIT` 会落进已接受缺口账本的 init_date）
+#: 语义：**这一条是为了"存量不补"** —— 上线日之前的历史一律不要求原始层。
+INIT_HINT: dict[str, str] = {
+    "crypto": "2026-10-13",
+    "ann": "2026-10-13",
+    "rep": "2026-10-13",
+    "eastmoney": "2026-10-13",
+    "industry": "2026-10-13",
+    "gpcw": "2026-10-13",
+    "pool": "2026-10-13",
+}
+
+#: 补拉任务的每域预算（秒）与回看天数（避免凌晨跑不完）
+#: ⚠️ `lookback_days` **不做上限**（不像判据用 init_date 卡存量）：补拉的职责就是把
+#:    历史缺口逐轮回填。公告域例外 —— 老板 2026-10-13 明确**存量不补**（见 NEVER_BACKFILL）。
+LIMITS: dict[str, dict] = {
+    # 加密：528 只 × 5 周期 × 多数据集 ⇒ 单晚跑不完是**正常**的（账本按 symbol×freq 记，
+    # 下一晚自动续；这也是为什么 rc=1 不算编排失败，见 补拉原始层.ACCEPT_RC）。
+    # ⚠️ `budget_s` 要 ≥ 该域各命令 `timeout_s` 之和（现在 950+1300+1000=3250）——
+    #    否则后面的命令会被"域总预算用尽"提前掐掉（这正是统计类一直没更新的机制）。
+    "crypto": {"budget_s": 3300, "lookback_days": 30},
+    # 公告：源限流敏感（2.5s/页 稳、1.1s 连发约 6 次即 504）。
+    # ⚠️ 实测（2026-10-13）：**显式窗口重拉一天 ≈ 300s**（含 101 篇正文 md）⇒ 窗口天数
+    #    必须小（否则一晚跑不完）：7 天 ≈ 35 分钟，配合 3600s 预算。
+    "ann": {"budget_s": 3600, "lookback_days": 7},
+    "rep": {"budget_s": 900, "lookback_days": 14},
+    "eastmoney": {"budget_s": 900, "lookback_days": 30},
+    "industry": {"budget_s": 300, "lookback_days": 30},
+    "gpcw": {"budget_s": 900, "lookback_days": 400},
+    "pool": {"budget_s": 300, "lookback_days": 400},
+}
+
+#: 每域的补拉入口（**复用各域已有的补漏命令**，不另写拉取逻辑）。
+#: 占位符：{PY} / {DAYS} / {END} / {START}（由 补拉原始层.py 填）。
+#: 语义 = "把最近 {DAYS} 天的缺口重做一遍"；这些命令都自带幂等（账本/缺口判定）。
+BACKFILL: dict[str, dict] = {
+    # 加密：⚠️ 必须带 --symbols all（缺省只有 10 只主流币，日更踩过这个坑）
+    # ⚠️ **必须带显式 --start/--end**（2026-10-13 实测）：脚本缺省只补"最近 3 个 UTC 日"，
+    #    而存量缺口（10-05~10-10 的 518 只）比 3 天更早 ⇒ 只靠缺省**永远补不上**。
+    # 🔴 **必须按数据集拆成多条命令**（2026-10-13 第二轮实测）：脚本按 `ALL_DATASETS`
+    #    顺序串行跑，**kline 会吃光预算** ⇒ 后面的 open_interest/long_short/taker_ratio
+    #    **永远轮不到**（实测它们停在 10-12 没动，而 kline 补到 434/528）。
+    #    拆开后每条独立计时 ⇒ 统计类（小、快）先跑完，kline（大）尽力而为。
+    # ⚠️ 每条的 `timeout_s` 之和 = 该域总上限（凌晨窗口）；超时的留给下一晚（幂等续跑）。
+    "crypto": {
+        "cmds": [
+            # ① 统计类三兄弟：源侧**只保留最近 30 天** ⇒ 过期不可再生，最优先。
+            # ⚠️ 它们**每个标的要单独请求**（不是一次全量）：实测 525 只 × 3 数据集
+            #    在 240s 内跑不完（`open_interest` 先跑完，`long_short`/`taker_ratio`
+            #    全超预算 ⇒ ok=0 failed=525）。故预算给到 900s，跑不完下一晚续（幂等）。
+            {"cmd": ["{PY}", r"scripts\v2\落地\加密日更.py", "--symbols", "all",
+                     "--datasets", "open_interest,long_short,taker_ratio",
+                     "--start", "{START}", "--end", "{END}", "--budget", "900",
+                     "--pause", "0.15"],
+             "timeout_s": 950,
+             "note": "统计三兄弟（源侧只留 30 天，过期不可再生；每标的单独请求，较慢）"},
+            # ② 日线/小时线：体量最小、对研究最有用
+            {"cmd": ["{PY}", r"scripts\v2\落地\加密日更.py", "--symbols", "all",
+                     "--freqs", "1d,1h", "--datasets", "kline,funding",
+                     "--start", "{START}", "--end", "{END}", "--budget", "1200",
+                     "--pause", "0.15"],
+             "timeout_s": 1300,
+             "note": "1d+1h K 线与资金费（体量小、研究最常用）"},
+            # ③ 分钟线：体量最大（4000 万行级）⇒ 最后跑，跑不完下一晚续
+            {"cmd": ["{PY}", r"scripts\v2\落地\加密日更.py", "--symbols", "all",
+                     "--freqs", "1m,5m,15m,30m", "--datasets", "kline",
+                     "--start", "{START}", "--end", "{END}", "--budget", "900",
+                     "--pause", "0.15"],
+             "timeout_s": 1000,
+             "note": "分钟线（最大头；跑不完下一晚续）"},
+        ],
+        "note": "按数据集拆三条（否则 kline 吃光预算、统计类永远轮不到）",
+    },
+    "ann": {
+        # ⚠️ **不能用 `--补漏`**（2026-10-13 实测）：它 `忽略传入的窗口`（`公告日更.py:1170`），
+        #    会遍历账本里**全部**非 ok 的日子 —— 跨整段历史 ⇒ 每轮必然超时。
+        #    老板明确"存量不补" ⇒ 用**显式窗口**只重做最近 N 天（幂等：窗口内已 ok 的日子会跳过）。
+        "cmd": ["{PY}", r"scripts\v2\落地\公告日更.py", "--起", "{START8}", "--止", "{END8}"],
+        "note": "只做最近 N 天的显式窗口；存量历史按老板指示**永久不补**",
+    },
+    "rep": {
+        "cmd": ["{PY}", r"scripts\v2\落地\研报日更.py", "--补漏"],
+        "note": "补最近 14 天账本非 ok 的日子",
+    },
+    "eastmoney": {
+        # ⚠️ 该脚本**不支持 `--dataset all`**（实测 rc=2 bad_args）⇒ 七个数据集逐条跑。
+        # 顺序按"对研究有用 + 源侧及时性"排：valuation（全市场估值，最常用）→ lhb/block/margin
+        # → holder/lockup/dividend（窗口族，低频）。
+        "cmds": [
+            ["{PY}", r"scripts\v2\落地\东财落地.py", "--dataset", ds, "--date", "{END}"]
+            for ds in ("valuation", "lhb", "block", "margin", "holder", "lockup", "dividend")
+        ],
+        "note": "七数据集逐条（脚本无 all）；两融等源侧常在次日才发布，缺一天属正常",
+    },
+    "gpcw": {
+        "cmd": ["{PY}", r"scripts\v2\落地\财务免费源日更.py"],
+        "note": "按源声明 hash 判定，仅重下变化的期文件（含老期被更正的重打包）",
+    },
+    "pool": {
+        "cmd": ["{PY}", r"scripts\v2\落地\中证调样公告落地.py"],
+        "note": "调样公告原件（含 2010~2019 附件官网已丢的缺口，不可再生）",
+    },
+}
+
+#: 永久不补的存量（老板 2026-10-13 明确）：公告域的历史一律不回补
+NEVER_BACKFILL: dict[str, str] = {
+    "ann": "老板 2026-10-13 明确：公告存量历史成本过高，不补；只从上线日起覆盖",
+}

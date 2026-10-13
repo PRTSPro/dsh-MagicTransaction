@@ -767,9 +767,17 @@ def main(argv: list) -> int:
         emit_json(True, plan)
         return 0
 
-    http = CS.HttpClient(budget_s=float(a["budget"]) or 900.0, pause=float(a["pause"]))
+    # 原始层（2026-10-13 老板指示）：**源原样字节**先落 `parquet_v2\raw\crypto\<UTC 日>\`
+    # 再进 lake。挂在 HttpClient 上 ⇒ 本脚本所有端点自动覆盖，业务侧零改动。
+    # 关掉的方式（应急）：`set ADATA_RAW_LAYER=0`。
+    http = CS.HttpClient(budget_s=float(a["budget"]) or 900.0, pause=float(a["pause"]),
+                         raw_domain="crypto")
     con = connect_db(read_only=False, create=True)
     ensure_schema(con)
+    if CS.raw_state()["enabled"]:
+        log(f"原始层：开启（{CS.RAW_DOMAIN} → parquet_v2/raw/{CS.RAW_DOMAIN}/<UTC 日>/）")
+    else:
+        log("原始层：⚠️ 已关闭（ADATA_RAW_LAYER=0）—— 本轮不落源原样字节")
 
     sym_arg = a["symbols"].strip()
     if sym_arg.lower() == "all":
@@ -817,6 +825,19 @@ def main(argv: list) -> int:
 
     con.close()
     summary["elapsed_s"] = round(time.time() - _t0, 1)
+    # 原始层统计进 summary（可判读）：写了几份 / 失败几次。
+    # ⚠️ 失败**不阻断**取数（原始层是新增要求），但必须显式报出 —— 缺口由门禁
+    # 「原始层质检」与凌晨补拉任务兜住，不许静默。
+    summary["raw_layer"] = {
+        "domain": CS.RAW_DOMAIN, "enabled": CS.raw_state()["enabled"],
+        "chunks": http.raw_written, "files": http.raw_files,
+        "failed": http.raw_failed,
+        "root": "parquet_v2/raw/" + CS.RAW_DOMAIN,
+    }
+    if http.raw_failed:
+        log(f"⚠️ 原始层写失败 {http.raw_failed} 次（取数未受影响；缺口待门禁/补拉发现）")
+    else:
+        log(f"原始层：{http.raw_files} 份文件 / {http.raw_written} 个分片（源原样字节）")
 
     if summary["failed"]:
         log(f"完成（有失败）：{summary['failed']} 项失败，见上方 ✗ 行；重跑本命令会自动重做失败项")

@@ -56,6 +56,11 @@ STEP_SCRIPTS = [
     r"scripts\v2\交易日历.py",
     r"scripts\v2\落地\交易日历刷新.py",
     r"scripts\v2\落地\分钟备用通道.py",
+    # ── 原始层（2026-10-13 老板指示：进 DuckLake 的数据必须先落原始层）─────────
+    r"scripts\v2\原始层.py",
+    r"scripts\v2\原始层规则.py",
+    r"scripts\v2\补拉原始层.py",
+    r"scripts\v2\质检\原始层质检.py",
 ]
 STEP_DOCS = [
     r".agents\skills\data-cli\references\日更十步.md",
@@ -70,10 +75,15 @@ EXE_SUBCMDS = [
     ["lake-maintain", "--help"],
     ["archive-month", "--help"],
 ]
-# 期望常驻的两个 DSH 定时任务（重建/改时点后要同步这里）
+# 期望常驻的 DSH 定时任务（重建/改时点后要同步这里）
+# ⚠️ 第三个（2026-10-13 加）＝ 原始层补拉：老板指示"进 DuckLake 的数据必须先落原始层"
+#    ⇒ 凌晨（03:30）在无人使用系统时把"lake 有、原始层缺"的日子逐域回填。
+#    它同样会**静默消失**（本脚本存在的理由），故一并纳入期望。
 EXPECT_TASKS = [
     ("日更主任务", "30 17 * * 1-5"),
     ("夜间复核补跑", "0 22 * * *"),
+    # ⚠️ 前缀要与实际标题一致（`startswith` 匹配）：本任务的标题带 `A-data ` 前缀
+    ("A-data 原始层补拉", "30 3 * * *"),
 ]
 
 
@@ -89,6 +99,23 @@ _sys_log.path.insert(0, _os_log.path.dirname(_os_log.path.dirname(_os_log.path.a
 from 日志 import setup as _日志setup
 _LOG = _日志setup("日更自动化体检")
 _LOG.tee()          # 人读输出字节不变；逐行落盘（上限 20000 行）
+
+
+def _spec_of(t: dict) -> str:
+    """任务的周期规格：`cron` 直接用；`daily HH:MM:SS` 归一成 5 段 cron。
+
+    为什么需要（2026-10-13 实测）：`schedule_create --daily` 落库时 `expression` 是 **None**、
+    只有 `time`（如 `03:30:00`）＋ `timeZone` ⇒ 判据若只认 `expression`，
+    会把"已经挂上了"误报成"未挂载"（假红）。
+    """
+    expr = (t.get("expression") or "").strip()
+    if expr:
+        return expr
+    hhmmss = (t.get("time") or "").strip()
+    parts = hhmmss.split(":")
+    if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+        return f"{int(parts[1])} {int(parts[0])} * * *"
+    return ""
 
 
 def main() -> int:
@@ -132,19 +159,23 @@ def main() -> int:
         except Exception as e:  # noqa: BLE001
             fails.append("④ DSH 任务存储解析失败：%s" % e)
         for name, expr in EXPECT_TASKS:
-            hit = [t for t in tasks if t.get("expression") == expr]
+            hit = [t for t in tasks if _spec_of(t) == expr]
             if not hit:
-                fails.append("④ 未挂载「%s」（期望 cron `%s`）—— 用 schedule_create 重建" % (name, expr))
+                fails.append("④ 未挂载「%s」（期望 `%s`）—— 用 schedule_create 重建" % (name, expr))
             elif not hit[0].get("sessionId_placeholder") and not any(
                     t.get("title", "").startswith(name) for t in hit):
                 fails.append("④ 「%s」标题不符（实得 %s）" % (name, hit[0].get("title")))
         for t in tasks:
-            # ⚠️ 只对**周期任务（有 cron 表达式）**要求 timeZone —— 2026-10-12 实测踩过：
+            # ⚠️ 只对**周期任务**要求 timeZone —— 2026-10-12 实测踩过：
             # 当晚另一会话挂了 2 个**一次性 `at` 任务**（「两融 10-12 复查/补跑」，cron=None、
             # timeZone=None），绝对时刻本身已带时区偏移 ⇒ 无 tz 是正常的；旧判据一律要求 tz
             # 会把它判红（**假红**，正是本仓"长期误报会训练人忽略告警"那一类）。
-            if t.get("expression") and not t.get("timeZone"):
-                fails.append("④ 周期任务「%s」缺 timeZone（cron 按本地时区解释，缺了会错点）" % t.get("title"))
+            # 2026-10-13 补：`schedule_create --daily` 落库时 `expression` **是 None**、
+            # 只有 `time` + `timeZone`（实测「原始层补拉 03:30」就是这个形态）
+            # ⇒ 判据必须认 daily，否则会把"挂上了"误报成"没挂"。
+            if _spec_of(t) and not t.get("timeZone"):
+                fails.append("④ 周期任务「%s」缺 timeZone（cron 按本地时区解释，缺了会错点）"
+                             % t.get("title"))
     info["n_dsh_tasks"] = len(tasks)
     info["dsh_tasks"] = [{"title": t.get("title"), "expr": t.get("expression"),
                           "tz": t.get("timeZone"), "next": t.get("scheduledAt")} for t in tasks]
@@ -180,6 +211,37 @@ def main() -> int:
                      % "、".join(uncovered))
     info["recipe_steps"] = steps
     info["steps_uncovered"] = uncovered
+
+    # ⑤b **关键参数覆盖**（2026-10-13 加）：步骤标记在了、参数没写 = 静默降级。
+    #
+    # 起因（实测）：⑥b 加密日更的**脚本缺省只补 10 只主流币**（`DEFAULT_SYMBOLS`），
+    # 而配方与两条任务提示词都没写 `--symbols all` ⇒ 528 只标的里 **518 只从 2026-10-05
+    # 起 9 天没更新**，而 `status`/门禁只给一条 WARN（"逐标的覆盖 1d 10/528"）。
+    # 步骤标记检查（⑥）抓不到它 —— 标记在、参数缺，流程照跑、数据静默变少。
+    # 口径：**每个关键步骤必须出现的字面量**（缺一个即 FAIL），跟配方同步维护。
+    # ⚠️ 本块必须在 ⑥ 之后（依赖 steps / prompt_all）。
+    # ⚠️ 带扩展名的关键词（`X.py`）**允许用简称匹配**（去掉扩展名）：任务提示词里惯用
+    #    "公告日更"这种简称，那不算缺参数（实测：首版这么写把 ⑧ 误报成 FAIL）。
+    #    真正要抓的是**参数级**缺失（如 `--symbols all`）—— 那类没有简称可言。
+    STEP_REQUIRED = {
+        "⑥b": ["--symbols", "all"],     # 加密：不写 all 就只有 10 只（实测踩过）
+        "⑥c": ["ETF日更.py"],            # ETF：确保那一步真被点名
+        "⑧": ["公告日更.py", "公告事件派生.py"],   # 公告两步缺一 ⇒ 下游投影空
+    }
+    param_missing: list[str] = []
+    for step, kws in STEP_REQUIRED.items():
+        if step not in steps:            # 配方里已删该步 ⇒ 别拿旧口径误报
+            continue
+        for kw in kws:
+            if kw in prompt_all:
+                continue
+            if kw.endswith(".py") and kw[:-3] in prompt_all:
+                continue                 # 简称命中 ⇒ 视为已点名
+            param_missing.append(f"{step} 缺关键参数/路径 `{kw}`")
+    if param_missing:
+        fails.append("⑤b 任务提示缺关键参数（步骤在、参数不在 = 静默降级）："
+                     + "；".join(param_missing))
+    info["step_param_missing"] = param_missing
 
     if as_json:
         print(json.dumps({"ok": not fails, "schema": 1, "data": info, "failures": fails},

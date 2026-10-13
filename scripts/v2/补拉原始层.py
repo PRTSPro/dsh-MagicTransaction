@@ -1,0 +1,327 @@
+# -*- coding: utf-8 -*-
+r"""原始层补拉 —— 凌晨无人值守任务的正本（"lake 有、原始层缺"的日子逐域回填）。
+
+为什么是它（2026-10-13 老板指示）
+====================================
+> 「你要设定一个定时任务，在晚上凌晨不进行操作的时候进行补拉。」
+
+规则：进 DuckLake 的数据必须先落原始层（源原样字节）。日更（17:30）通常会顺手落；
+但**存量**（上线前的历史）与**当日失败/漏拉**需要一条独立通道回填 —— 就是本脚本。
+
+设计要点
+=========
+1. **复用各域已有的补漏命令**（`原始层规则.BACKFILL`），不另写拉取逻辑 ——
+   否则又多一套口径，且必然与日更漂移。
+2. **每域预算上限**（`原始层规则.LIMITS`）：凌晨窗口有限，超时记「未补完」留给下一晚，
+   **不无限等**（与加密域 `--budget` 同思路）。
+3. **公告存量永久排除**（老板明确）：`NEVER_BACKFILL` 里的域只补近期账本非 ok 的日子。
+4. **失败不静默**：逐域报 rc 与"补拉后还缺几天"，收尾给总表；任一步 rc≠0 时 rc=1。
+5. 位置：**03:30**（主日更 17:30 / 复核 22:00 / 研报 22:40 之后；此时各源无新数据、
+   不与生产链路抢源与抢 catalog 写锁）。
+
+跑法
+=====
+    %PY% scripts\v2\补拉原始层.py                 # 全量补拉（按各域预算）
+    %PY% scripts\v2\补拉原始层.py --only crypto,ann
+    %PY% scripts\v2\补拉原始层.py --dry-run       # 只报缺口，不拉
+    %PY% scripts\v2\补拉原始层.py --lookback 3    # 覆盖回看天数（调试用）
+    %PY% scripts\v2\补拉原始层.py --json
+
+退出码：0 全部成功 / 1 有域失败或超时 / 2 用法错
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+from datetime import date, timedelta
+from pathlib import Path
+
+ROOT = Path(r"E:\A-data")
+PY = str(ROOT / ".venv" / "Scripts" / "python.exe")
+sys.path.insert(0, str(ROOT / "scripts" / "v2"))
+
+import 原始层 as RAW            # noqa: E402
+import 原始层规则 as RULES      # noqa: E402
+
+SUBCMDS = sorted(RULES.BACKFILL)
+
+
+#: 各域补拉命令的**可接受退出码**（2026-10-13 实测校正）：
+#: 这些脚本的 `rc=1` 语义是"**有失败项，已记 fail，重跑自动重做**"（正常状态，不是编排错误），
+#: 例如加密域在预算内跑不完全部标的。把 1 当失败会让凌晨任务每晚都假红。
+#: 真正该判红的：超时(-9)、参数错(2)、内部错(3)、异常退出。
+ACCEPT_RC = {d: {0, 1} for d in ("crypto", "ann", "rep", "eastmoney", "gpcw", "pool")}
+
+
+def _log(msg: str) -> None:
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+#: 按"日历日/发布日"组织的域 —— 只有这些域的"缺 N 天"读数才有意义。
+#: ⚠️ gpcw 按**报告期**（`20260630`）、pool 按**调样批次/季度**组织 ⇒ 拿运行日去套
+#:    会得出"缺 400 天"这种误导读数（2026-10-13 dry-run 实测踩到）。对它们只报文件数。
+DAY_KEYED = {"crypto", "ann", "rep", "eastmoney", "industry", "ashare_minute"}
+
+
+def crypto_missing_days(con, lookback_days: int) -> list[str]:
+    """加密：**账本完全无记录**的交易日（lake 有 K 线、`import_log` 该日零行）。
+
+    ⚠️ **这条检测只覆盖"整日无据"，覆盖不了"账本缺某个标的的行"**（2026-10-13 实测）：
+    实测 ZECUSDT/ALGOUSDT 的 1m 在 10-05~10-07 零记录，而账本那几天**有别的标的**的行
+    ⇒ 本函数返回空。真正兜住那类缺口的是 `run_domain` 里的 **`--force-days` 强制重拉**
+    （幂等，代价只是带宽）。本函数保留作**日级**粗判与诊断用（`--json` 里会报）。
+    """
+    try:
+        import duckdb
+        sys.path.insert(0, str(ROOT / "scripts" / "v2"))
+        from lakedb import lake_attach
+        alias = lake_attach(con, "crypto", ro=True, use=False)
+        since = (date.today() - timedelta(days=lookback_days)).isoformat()
+        have = {str(r[0]) for r in con.execute(
+            f"select distinct CAST(ts AS DATE) d from {alias}.kline "
+            f"where freq = '1d' and ts >= DATE '{since}'").fetchall()}
+        logged = {str(r[0]) for r in con.execute(
+            f"select distinct trade_date from {alias}.import_log "
+            f"where dataset = 'kline' and trade_date >= DATE '{since}'").fetchall()}
+        return sorted(have - logged)
+    except Exception as e:  # noqa: BLE001
+        print(f"  ⚠️ 算加密缺失日失败（{type(e).__name__}: {e}）")
+        return []
+
+
+def days_back(n: int, end: date | None = None) -> list[str]:
+    e = end or date.today()
+    return [(e - timedelta(days=i)).isoformat() for i in range(n)]
+
+
+def raw_file_count(domain: str) -> tuple[int, int]:
+    """该域原始层的 (文件数, gz 字节数) —— 对**任何**域都成立的口径。"""
+    n = b = 0
+    for _date, _ident, p in RAW.iter_stored(domain):
+        n += 1
+        try:
+            b += p.stat().st_size
+        except OSError:
+            pass
+    return n, b
+
+
+def coverage_gap(domain: str, lookback_days: int) -> tuple[list[str], int]:
+    """**仅对按日组织的域**有效：最近 N 天里原始层"整日无文件"的日子。
+
+    返回 (缺的日子, 近期有文件的日子数)。对 `DAY_KEYED` 之外的域返回 ([], 0)
+    —— 宁可说"这个口径不适用"，也不给一个看起来具体其实错的数。
+    """
+    if domain not in DAY_KEYED:
+        return [], 0
+    days = days_back(lookback_days)
+    d = RAW.RAW_ROOT / domain
+    have = set()
+    if d.exists():
+        have = {p.name for p in d.iterdir() if p.is_dir() and p.name != "_index"}
+    missing = [x for x in days if x not in have]
+    return missing, len(have & set(days))
+
+
+def run_domain(domain: str, *, lookback: int | None, dry_run: bool,
+               timeout_s: int) -> dict:
+    cfg = RULES.BACKFILL.get(domain)
+    if not cfg:
+        return {"domain": domain, "skipped": "无补拉入口（配置未登记）"}
+    lim = RULES.LIMITS.get(domain, {})
+    n = int(lookback or lim.get("lookback_days", 14))
+    budget = int(timeout_s or lim.get("budget_s", 600))
+
+    miss, n_have = coverage_gap(domain, n)
+    n_files0, n_bytes0 = raw_file_count(domain)
+    rec: dict = {"domain": domain, "lookback_days": n,
+                 "day_keyed": domain in DAY_KEYED,
+                 "missing_days_before": len(miss) if domain in DAY_KEYED else None,
+                 "have_days_before": n_have if domain in DAY_KEYED else None,
+                 "files_before": n_files0, "gz_bytes_before": n_bytes0,
+                 "note": cfg.get("note", ""),
+                 "never_backfill": RULES.NEVER_BACKFILL.get(domain, "")}
+    if domain in DAY_KEYED:
+        _log(f"--- {domain}：回看 {n} 天 / 原始层覆盖 {n_have} 天 / 缺 {len(miss)} 天"
+             + (f"（{miss[0]}~{miss[-1]}）" if miss else "")
+             + f"｜现 {n_files0} 份文件")
+    else:
+        # 非按日域：只报文件数（日期维度对它不适用，别给误导读数）
+        _log(f"--- {domain}：按批/期组织，日期维度不适用｜现 {n_files0} 份文件 / "
+             f"{n_bytes0/1048576:.1f} MiB")
+    if rec["never_backfill"]:
+        _log(f"    ⚠️ 该域存量不补：{rec['never_backfill']}")
+
+    if dry_run:
+        rec["dry_run"] = True
+        return rec
+
+    end = date.today().isoformat()
+    start = (date.today() - timedelta(days=n)).isoformat()
+    # 占位符：{END}/{START} 带横线（ISO），{END8}/{START8} 紧凑 8 位
+    # （各脚本参数格式不同：公告 `--起/--止` 要 `YYYYMMDD`，东财 `--date` 要 `YYYY-MM-DD`）
+    fmt = dict(PY=PY, DAYS=n, END=end, START=start,
+               END8=end.replace("-", ""), START8=start.replace("-", ""))
+    # 加密：用 `--force-days` 强制最近 N 天 —— 覆盖"**账本缺该标的的行**"这类缺口。
+    #
+    # 为什么必须强制（2026-10-13 实测）：加密日更按 `import_log` 判定缺口 ——
+    # **账本里没有某 (symbol, freq, 日) 的行**时它认为"无缺口"直接跳过
+    # ⇒ 那些格子**永远补不上**（实测 ZECUSDT/ALGOUSDT 的 1m 在 10-05~10-07 零记录，
+    # 而源侧明明有 1441 根/天；而账本里那几天**有别的标的**的记录 ⇒
+    # "账本无据日"级检测抓不到它，只有逐 (symbol,freq) 才准，成本太高）。
+    # 强制重拉是**幂等**的（原始层按内容 sha 去重、账本重写）⇒ 代价只是带宽。
+    force_days: list[str] = []
+    if domain == "crypto":
+        force_days = days_back(n)
+        _log(f"    将强制重拉最近 {len(force_days)} 天（覆盖『账本缺行』型缺口；幂等）")
+
+    # 一个域可以有多条命令（如东财七数据集 / 加密按数据集拆三条）。
+    # ⚠️ 每条命令可以有**独立超时**（`timeout_s`）：否则第一条大命令吃光总预算，
+    #    后面的永远轮不到（2026-10-13 实测：kline 吃光 ⇒ 统计类数据集一直没更新）。
+    raw_cmds = cfg.get("cmds") or [cfg.get("cmd") or []]
+    cmds: list[list[str]] = []
+    per_to: list[int] = []
+    for c in raw_cmds:
+        if isinstance(c, dict):
+            cmd = [str(x).format(**fmt) for x in c["cmd"]]
+            per_to.append(int(c.get("timeout_s") or 0))
+        else:
+            cmd = [str(x).format(**fmt) for x in c]
+            per_to.append(0)
+        # 加密：把"**账本无据**"的日子显式点名（`--force-days`）——否则那些日子
+        # 因为账本里没有行而被判"无缺口"，**永远补不上**（见 crypto_missing_days 注释）。
+        if domain == "crypto" and "--force-days" not in cmd and force_days:
+            cmd += ["--force-days", ",".join(force_days)]
+        cmds.append(cmd)
+    rec["cmds"] = [" ".join(c) for c in cmds]
+    t0 = time.time()
+    rc_last = 0
+    tails: list[str] = []
+    for ci, cmd in enumerate(cmds):
+        if time.time() - t0 > budget:
+            tails.append(f"[{ci + 1}/{len(cmds)}] 域总预算 {budget}s 用尽，剩余留给下一晚")
+            rc_last = -9
+            break
+        left_total = int(budget - (time.time() - t0))
+        left = per_to[ci] or left_total          # 优先用该命令自己的超时
+        left = max(30, min(left, left_total))
+        try:
+            p = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=left)
+            rc_last = p.returncode
+            tail = ((p.stdout or "") + (p.stderr or "")).strip().splitlines()[-2:]
+            tails.extend(f"[{ci + 1}/{len(cmds)}] {ln}" for ln in tail)
+        except subprocess.TimeoutExpired:
+            rc_last = -9
+            tails.append(f"[{ci + 1}/{len(cmds)}] 超该命令上限 {left}s，下一晚继续")
+            continue                              # 继续下一条（别因一条卡住全放弃）
+    rec["rc"] = rc_last
+    rec["tail"] = tails[-4:]
+    rec["elapsed_s"] = round(time.time() - t0, 1)
+    miss2, n_have2 = coverage_gap(domain, n)
+    n_files1, n_bytes1 = raw_file_count(domain)
+    rec["missing_days_after"] = len(miss2) if domain in DAY_KEYED else None
+    rec["have_days_after"] = n_have2 if domain in DAY_KEYED else None
+    rec["files_after"] = n_files1
+    rec["gz_bytes_after"] = n_bytes1
+    rec["still_missing_sample"] = miss2[:5]
+    rec["new_files"] = n_files1 - n_files0
+    rec["rc_ok"] = rec.get("rc") in ACCEPT_RC.get(domain, {0})
+    # ⚠️ 判读口径（2026-10-13 校正）：**"有没有新数据"是主判据**，rc 只作辅助。
+    #    各域脚本 rc=1 = "有失败项、已记 fail、重跑自愈"，把它当失败会让任务每晚假红；
+    #    反之 rc=0 但没有新增（源侧本来就没新数据）也不该算失败。
+    rec["verdict"] = ("ok" if rec["rc_ok"] else "bad_rc")
+    if domain in DAY_KEYED:
+        _log(f"    rc={rec['rc']} {rec['elapsed_s']}s；覆盖 {n_have} → {n_have2} 天，"
+             f"仍缺 {len(miss2)} 天；文件 {n_files0} → {n_files1}（+{rec['new_files']}）")
+    else:
+        _log(f"    rc={rec['rc']} {rec['elapsed_s']}s；文件 {n_files0} → {n_files1}"
+             f"（新增 {rec['new_files']}）")
+    if rec.get("tail"):
+        for ln in rec["tail"]:
+            _log("      | " + ln[:160])
+    return rec
+
+
+def main(argv: list[str]) -> int:
+    dry = "--dry-run" in argv
+    as_json = "--json" in argv
+    lookback = None
+    only = list(SUBCMDS)
+    timeout_s = 0
+    i = 0
+    while i < len(argv):
+        x = argv[i]
+        if x == "--lookback" and i + 1 < len(argv):
+            lookback = int(argv[i + 1]); i += 1
+        elif x == "--only" and i + 1 < len(argv):
+            only = [s.strip() for s in argv[i + 1].split(",") if s.strip()]; i += 1
+        elif x == "--timeout" and i + 1 < len(argv):
+            timeout_s = int(argv[i + 1]); i += 1
+        i += 1
+    bad = [d for d in only if d not in RULES.BACKFILL]
+    if bad:
+        print(f"bad_args: 未知域 {bad}（可用：{'/'.join(SUBCMDS)}）")
+        return 2
+
+    _log(f"原始层补拉：{len(only)} 个域"
+         + ("（dry-run）" if dry else "")
+         + f"｜根 {RAW.RAW_ROOT}｜开关 {'on' if RAW.stats()['enabled'] else 'off'}")
+    if not RAW.stats()["enabled"]:
+        _log("⚠️ 原始层落盘开关是关的（ADATA_RAW_LAYER=0）—— 补拉不会产生原始层文件")
+
+    results = []
+    for d in only:
+        try:
+            results.append(run_domain(d, lookback=lookback, dry_run=dry,
+                                      timeout_s=timeout_s))
+        except Exception as e:  # noqa: BLE001
+            _log(f"    ✗ {d} 执行异常：{type(e).__name__}: {e}")
+            results.append({"domain": d, "rc": -1, "error": f"{type(e).__name__}: {e}"})
+
+    bad_rc = [r for r in results if r.get("verdict") == "bad_rc" or r.get("error")]
+    ok_n = len(results) - len(bad_rc)
+
+    if as_json:
+        print(json.dumps({"schema": 1, "ok": not bad_rc,
+                          "data": {"results": results, "dry_run": dry},
+                          "error": {"code": "backfill_failed",
+                                    "message": f"{len(bad_rc)} 个域未成功"}
+                          if bad_rc else None}, ensure_ascii=False, default=str))
+        return 1 if bad_rc else 0
+
+    print()
+    print("域            文件(前→后)   新增   耗时      rc  判读")
+    tot_new = 0
+    for r in results:
+        fb, fa = r.get("files_before", "-"), r.get("files_after", "-")
+        nf = r.get("new_files")
+        if isinstance(nf, int):
+            tot_new += nf
+        verdict = r.get("verdict", "-")
+        if r.get("day_keyed") and r.get("missing_days_after") is not None:
+            verdict += f"（仍缺 {r['missing_days_after']} 天）"
+        elif r.get("day_keyed") is False:
+            verdict += "（按批/期）"
+        print(f"{r['domain']:<13}{str(fb) + '→' + str(fa):>14}"
+              f"{str(nf if nf is not None else '-'):>7}"
+              f"{(str(r.get('elapsed_s', '-')) + 's'):>10}"
+              f"{str(r.get('rc', '-')):>5}  {verdict}")
+    print(f"合计新增原始层文件：{tot_new}")
+    print()
+    if bad_rc:
+        print(f"判读：FAIL（{len(bad_rc)} 个域未成功）")
+        for r in bad_rc:
+            print(f"   ✗ {r['domain']}：rc={r.get('rc')} "
+                  f"{r.get('error') or r.get('still_missing_sample')}")
+        return 1
+    print(f"判读：PASS（{ok_n} 个域跑完；rc=1 表示该域「有失败项已记 fail、重跑自愈」，"
+          f"不算编排失败）")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

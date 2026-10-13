@@ -19,6 +19,12 @@ r"""
     E:\A-data\ann_md\<YYYY>\<YYYY-MM-DD>\<ann_id>.md   单条公告(front-matter + 正文)
     E:\A-data\ann_md\<YYYY>\<YYYY-MM-DD>\_index.md     当日索引(AI 读一天的入口)
 
+原始层(2026-10-13 接入;**每个 HTTP 响应都留一份源原样字节**,见 scripts\v2\原始层.py):
+    E:\A-data\parquet_v2\raw\ann\<YYYY-MM-DD>\ann_<YYYY-MM-DD>.gz
+    → 一天一份;当日**全部页合并成一个 JSON 数组** `[页1,页2,…]`(分页不合并会互相覆盖、静默丢页)
+    → 落盘失败**不阻断取数**(告警 + 计数),缺口由门禁 RW-1 与凌晨补拉任务兜住
+    → PDF 正文不进原始层(ann_md\ 已是正文持久层;raw 只存 JSON 响应)
+
 源实测特征(2026-10-05,详见 工作区\公告库建设_20261005\设计方案_公告库_20261005.md):
     · pageSize **硬固定 30/页**(填别的值只回 30,非标值直接返回非 JSON)
     · 限流敏感:1.1s 间隔连发 ~6 次即 504;**2.5s 间隔连发 5 页 5/5 成功**,静默 90s 恢复
@@ -54,6 +60,7 @@ _KNOWN_FLAGS = ("--起", "--止", "--md-scope", "--md-limit", "--json", "--只�
 # ⇒ 与其让人以为"传了就做 md"，不如让未知参数 fail fast（rc=2）。做 md 用 `--md-scope key|all`。
 _KNOWN_SWITCHES = ()
 
+import contextlib                                               # noqa: E402
 import hashlib                                                  # noqa: E402
 import json                                                     # noqa: E402
 import os                                                       # noqa: E402
@@ -259,6 +266,168 @@ def log(msg: str) -> None:
     _LOG.info(msg, quiet=True)   # 只落盘：人读那行仍由上面的 print 出
 
 
+# ---------------------------------------------------------------- 原始层接线
+# 2026-10-13 老板指示：**进 DuckLake 的数据必须先落原始层**（源原样字节，见 scripts\v2\原始层.py）。
+# 为什么挂在"请求成功处"而不是业务层：原始层要求**每个请求都落**，挂在最靠近 HTTP 的地方
+# 最不容易漏、业务逻辑零改动。参考实现 = 加密域 `_cryptosrc.py`（`_RAW_BUF`/`_raw_land`/`_raw_flush`）。
+#
+# ⚠️ 落盘失败**不阻断取数**（原始层是新增要求，不该拖垮生产链路）：捕获 → 告警 → 计数
+#    `raw_failed`，链路照跑；缺口由门禁判据（质检\原始层质检.py 的 RW-1/RW-3）与凌晨
+#    补拉任务（scripts\v2\补拉原始层.py）兜住。
+#
+# 文件 = `parquet_v2\raw\ann\<YYYY-MM-DD>\ann_<YYYY-MM-DD>.gz`，**一天一份**：
+#   · 一天内的全部页（含按 plate 分流的三段扫描）合并成**一个 JSON 数组** `[页1,页2,…]`；
+#   · 名字取**源分组日 `ann_date`**（不是 `pub_date`）—— 与 `ann_master` 的入库日同口径，
+#     也与 `原始层规则.py` 的 `ann_{ann_date}*` 对上（见 `ts_parts()` 的口径说明）；
+#   · 不带页码：同一天的所有分页本就是一个"请求作用域"的产物，一份更好读、重放时不必
+#     自己拼盘（页码信息在 `.meta` 的 params 与 note 的分片布局里，`r.content` 本身不含页码）。
+RAW_DOMAIN = "ann"
+#: 原始层缓冲：ident → [(分片标签, 源原样字节), …]。
+#: 🔴 **为什么必须缓冲到"本日抓完"再落**（2026-10-13 实测踩到，与加密域同因）：
+#: 分页响应共用同一个文件名时**会互相覆盖** —— 后写的把先写的顶掉，**丢的是第一页**；
+#: 而文件名、sha 校验、索引、门禁覆盖判据**全都正常** ⇒ **静默丢数据**。
+_RAW_BUF: dict[str, list] = {}
+_RAW_CTX: dict[str, dict] = {}
+_RAW_STAT = {"files": 0, "chunks": 0, "unchanged": 0, "kept": 0, "failed": 0}
+
+
+def _raw_on() -> bool:
+    """落盘开关（`ADATA_RAW_LAYER=0` 关闭）：关掉时**不缓冲也不落盘**，取数照常。"""
+    return os.environ.get("ADATA_RAW_LAYER", "1").strip().lower() not in (
+        "0", "false", "no", "off")
+
+
+def _raw_ident(day: str) -> str:
+    """原始层自然键（**带横线**的 `ann_YYYY-MM-DD`，与 原始层规则.py 的模板同形）。"""
+    d = str(day).replace("-", "").strip()
+    return f"ann_{d[:4]}-{d[4:6]}-{d[6:8]}"
+
+
+def _raw_join(parts: list) -> bytes:
+    """同 ident 的多个分片 → **一个 JSON 数组**（逐片保留原样字节，可逐片还原）。
+
+    形状 `[<页1 原文>,<页2 原文>,…]`；单分片时不拼（与源逐字节一致）。
+    """
+    return b"[" + b",".join(parts) + b"]"
+
+
+def _raw_land(day: str, r, *, tag: str = "", url: str = "", params: dict | None = None) -> None:
+    """把**源返回的原样字节**暂存进缓冲（真正的落盘在 `_raw_flush`）。
+
+    ⚠️ 只在**响应成功且可解析（`r.json()` 已通过）**处调用：源限流时回的是 504 网关的 HTML
+      错误页，它不是数据 —— 混进合并数组会让整份 `json.loads` 失败，也违背"原始层 = 源数据原样"。
+      （失败页的选择：**不落**。缺的页本来就由 `_fetch_pages` 记进 `gaps` 判 partial，并交给
+      `--补漏`/凌晨补拉重取；落一串 HTML 反而会污染唯一的那份原始层。）
+    """
+    if not _raw_on():
+        return
+    ident = _raw_ident(day)
+    try:
+        try:
+            payload = r.content          # 真·源原样（等价 requests 的 r.content：Content-Encoding 解压后的响应体）
+            tag = tag or "page"
+        except Exception:                # noqa: BLE001 拿不到响应体才退化（并在标签里标 reserialized）
+            payload = json.dumps(r.json(), ensure_ascii=False,
+                                 separators=(",", ":")).encode("utf-8")
+            tag = (tag or "page") + "+reserialized"
+        _RAW_BUF.setdefault(ident, []).append((tag, payload))
+        _RAW_CTX.setdefault(ident, {"date": day, "url": url, "params": dict(params or {})})
+    except Exception as e:                                            # noqa: BLE001
+        _RAW_STAT["failed"] += 1
+        if _RAW_STAT["failed"] <= 3:
+            log(f"  ⚠️ 原始层暂存失败（{type(e).__name__}: {e}）—— 已继续取数")
+
+
+def _raw_mark_probe(day: str, start: int) -> None:
+    """把刚进缓冲的那一片标成 `probe`（**首页探针**）。
+
+    为什么要标：`_fetch_day` 先用 `fetch_page(day, 1)` 读一次"源声明总量"，随后主扫描
+    **会再取一次第 1 页** ⇒ 合并数组里必然出现"同一页两片"（实测 2026-10-12：21 片 = 探针 1 + 主页 20，
+    逐片记录数合计 613 而源声明 583，差额就是那重复的第 1 页 30 条）。
+    为什么不干脆不落探针片：原始层的口径是"源返回的原样字节"，探针是**真实请求**，缺它才是留白；
+    标出来，重放侧按 `announcementId` 去重即可（生产入库 `_fetch_pages` 的 `seen_ids` 就是这么做的）。
+    """
+    buf = _RAW_BUF.get(_raw_ident(day))
+    if buf and 0 <= start < len(buf):
+        tag, payload = buf[start]
+        buf[start] = ("probe", payload)
+
+
+def _raw_old_chunks(day: str, ident: str) -> int:
+    """已落盘那份的**分片数**（读不回/坏文件都当 0：宁可覆盖，也别卡住取数）。"""
+    try:
+        import 原始层 as _R
+        old = _R.read(RAW_DOMAIN, day, ident)
+        if not old:
+            return 0
+        v = json.loads(old)
+        return len(v) if isinstance(v, list) else 1
+    except Exception:                                                 # noqa: BLE001
+        return 0
+
+
+def _raw_flush(day: str) -> dict:
+    """把本日攒下的分片**合并成一份**落盘（同 (域,日,ident) 覆盖 = 幂等）。**绝不抛异常**。
+
+    🔴 **只增不减**：重跑同一天时若本次拿到的分片比已落盘的少（限流丢页 / 中途失败），
+       **拒绝覆盖**并告警 —— 原始层是"当前已知的源原样"，不该被更差的一份替换
+       （若放行，一次不完整的重跑会把完整的那份抹掉，而 `.meta`/索引看起来一切正常）。
+    """
+    ident = _raw_ident(day)
+    parts = _RAW_BUF.pop(ident, [])
+    ctx = _RAW_CTX.pop(ident, {})
+    if not parts:
+        return {"files": 0, "chunks": 0}      # 一片都没攒到（整天失败/页级全跳过）⇒ 不落空文件
+    chunks = [p for (_tag, p) in parts]
+    tags: dict = {}
+    for tg, _p in parts:
+        tags[tg] = tags.get(tg, 0) + 1
+    layout = " ".join(f"{k}×{v}" for k, v in tags.items())
+    note = f"http-bytes x{len(chunks)}chunks [{layout}]"
+    try:
+        n_old = _raw_old_chunks(day, ident)
+        if n_old > len(chunks):
+            _RAW_STAT["kept"] += 1
+            log(f"  ⚠️ 原始层：本次只拿到 {len(chunks)} 片 < 已落盘 {n_old} 片（{ident}）"
+                f"—— **拒绝覆盖**，保留完整的那份（缺页由 --补漏/凌晨补拉重取）")
+            return {"files": 0, "chunks": len(chunks), "kept": True}
+        import 原始层 as _R
+        res = _R.write(RAW_DOMAIN, day, ident,
+                       chunks[0] if len(chunks) == 1 else _raw_join(chunks),
+                       url=ctx.get("url", ""), params=ctx.get("params"), note=note)
+        if res.get("error"):
+            raise RuntimeError(res["error"])
+        if res.get("skipped"):
+            return {"files": 0, "chunks": len(chunks), "skipped": res["skipped"]}
+        _RAW_STAT["files"] += 1
+        _RAW_STAT["chunks"] += len(chunks)
+        if not res.get("new") and not res.get("changed"):
+            _RAW_STAT["unchanged"] += 1
+        return {"files": 1, "chunks": len(chunks), "new": res.get("new"),
+                "changed": res.get("changed")}
+    except Exception as e:                                            # noqa: BLE001
+        _RAW_STAT["failed"] += 1
+        log(f"  ⚠️ 原始层落盘失败（{type(e).__name__}: {e}）—— 已继续取数（缺口由补拉兜）")
+        return {"files": 0, "chunks": len(chunks), "error": str(e)[:200]}
+
+
+@contextlib.contextmanager
+def _raw_scope(day: str):
+    """本日的取数作用域：**退出时**才把攒下的分片合并落盘。
+
+    分页必须在作用域退出时才落（否则后页覆盖前页）；异常路径也走 flush（尽力留痕，
+    且"只增不减"保证不会把完整的那份弄丢）。flush 自身抛异常也不会影响取数结果。
+    """
+    try:
+        yield
+    finally:
+        try:
+            _raw_flush(day)
+        except Exception as e:                                        # noqa: BLE001
+            _RAW_STAT["failed"] += 1
+            log(f"  ⚠️ 原始层合并落盘失败（{type(e).__name__}: {e}）")
+
+
 # ---------------------------------------------------------------- 表结构
 DDL = {
     "ann_master": """(ann_id VARCHAR, ts_code VARCHAR, sec_code VARCHAR, sec_name VARCHAR,
@@ -328,6 +497,9 @@ def fetch_page(day: str, page: int, retries: int = 3, plate: str = ""):
         try:
             r = request_with_watchdog("POST", URL_QUERY, data=data)
             j = r.json()
+            # 原始层（2026-10-13）：**成功且可解析**的这一页原样字节入缓冲；
+            # 落盘在 `fetch_day` 的作用域退出时（合并成一个 JSON 数组，见 _RAW_BUF 注释）。
+            _raw_land(day, r, tag=(plate or "all"), url=URL_QUERY, params=data)
             rate_feedback(True)
             return (j.get("announcements") or [], int(j.get("totalAnnouncement") or 0),
                     int(j.get("totalpages") or 1))
@@ -343,6 +515,15 @@ def fetch_page(day: str, page: int, retries: int = 3, plate: str = ""):
 
 
 def fetch_day(day: str) -> tuple:
+    """拉一整天（**原始层作用域在此**：本日全部页退出时合并成一份落盘）。
+
+    取数逻辑见 `_fetch_day`（本函数只多套一层原始层作用域，业务一行未改）。
+    """
+    with _raw_scope(day):
+        return _fetch_day(day)
+
+
+def _fetch_day(day: str) -> tuple:
     """拉一整天 → (rows, src_total, n_pages, dropped, page_sizes, gaps, short_mid)。
 
     dropped = 源里有、但不进库的条目（**必须计数并留痕**，否则"源 722 / 入库 720"
@@ -360,7 +541,11 @@ def fetch_day(day: str) -> tuple:
     那部分拿不到 —— 由完整性门如实记成 partial（不掩盖）。
     """
     t_day = time.time()
+    # 首页探针（读"源声明总量"）——只标原始层分片标签，**不改任何取数语义**：
+    # ⚠️ 刻意不给 `fetch_page` 加参数（落地回归 C-1c/C-1i 会用 4 参签名替换它，加参会把回归打红）。
+    _probe_at = len(_RAW_BUF.get(_raw_ident(day), []))
     _, total0, _ = fetch_page(day, 1)                    # 先拿"全量声明"当 src_total 的基准
+    _raw_mark_probe(day, _probe_at)
     if total0 <= PLATE_SPLIT_MIN:
         rows, _st, sizes, dropped, gaps, short_mid = _fetch_pages(day, "", t_day)
         src_total = max(_st, total0)
@@ -956,6 +1141,25 @@ def main() -> int:
         RATE["base"] = RATE["cur"] = gap
 
     ws_given, we_given = val("--起"), val("--止")      # `--补漏` 无视它们，但要如实告知（见下）
+    # 🔴 **日期格式先规范化 + 校验**（2026-10-13 修）：原先直接拿原值去 `daterange`，
+    # 传带横线的 `2026-10-12` 会在 `datetime.strptime(..., "%Y%m%d")` 抛 ValueError
+    # ⇒ **rc=1（业务失败）而不是 rc=2（bad_args）**，把"参数写错"伪装成"业务出错"，
+    # 使用者会去查数据而不是查参数。现在统一：横线/无横线都接受，其余显式 bad_args。
+    def _norm_date(v: str | None, flag: str) -> str | None:
+        if v is None:
+            return None
+        s = str(v).strip().replace("-", "").replace("/", "")
+        if len(s) != 8 or not s.isdigit():
+            raise ValueError(f"{flag} 需 YYYYMMDD 或 YYYY-MM-DD（收到 {v!r}）")
+        return s
+
+    try:
+        ws_given = _norm_date(ws_given, "--起")
+        we_given = _norm_date(we_given, "--止")
+    except ValueError as e:
+        log(f"bad_args: {e}")
+        emit(False, code="bad_args", msg=str(e))
+        return 2
     ws, we = ws_given, we_given
     if ws is None:
         st = load_state()
@@ -1032,6 +1236,12 @@ def main() -> int:
         if r["status"] != "ok":
             bad.append(d)
 
+    # 原始层小结（2026-10-13 接入）：失败**不阻断链路**，但必须看得见（不许静默）
+    log(f"原始层：落盘 {_RAW_STAT['files']} 份 / {_RAW_STAT['chunks']} 片"
+        f"（内容未变 {_RAW_STAT['unchanged']}、拒绝覆盖 {_RAW_STAT['kept']}、"
+        f"失败 {_RAW_STAT['failed']}）"
+        + ("；开关关闭（ADATA_RAW_LAYER=0）" if not _raw_on() else ""))
+
     md = {"done": 0, "failed": 0, "skipped": 0, "backlog": 0, "index": []}
     if not only_index:
         try:
@@ -1070,6 +1280,7 @@ def main() -> int:
     log("公告日更完成" + (f"（{len(bad)} 项异常：{', '.join(map(str, bad))[:120]}）" if bad else ""))
     emit(not bad, {"window": [ws, we], "days": len(days), "total_rows": n_total,
                    "abnormal": bad, "md": {k: md.get(k) for k in ("done", "failed", "backlog")},
+                   "raw": dict(_RAW_STAT),          # 原始层计数（2026-10-13 接入，附加上报）
                    "results": results}, code="partial_fail",
          msg=f"{len(bad)} 天异常或 md 失败")
     return 1 if bad else 0

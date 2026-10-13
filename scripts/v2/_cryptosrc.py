@@ -62,6 +62,7 @@ from __future__ import annotations
 
 import os
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable
 
@@ -118,6 +119,47 @@ MAX_PAGES = 400                      # 硬上限：再多说明区间/周期配�
 
 class CryptoSourceError(RuntimeError):
     """取数失败（含超预算、取不满、业务错误码）。"""
+
+
+# ---------------------------------------------------------------- 原始层接线
+# 2026-10-13 老板指示：**进 DuckLake 的数据必须先落原始层**（源原样字节，见 scripts\v2\原始层.py）。
+# 本模块是加密域唯一的 HTTP 出入口 ⇒ 在这里挂钩子最不易漏（业务侧零改动）。
+# 语义：缺省挂/"crypto"；`set_raw(False)`、`--no-raw` 或 `ADATA_RAW_LAYER=0` 关闭。
+RAW_DOMAIN: str = "crypto"
+RAW_ENABLED: bool = True
+
+
+def set_raw(enabled: bool | None = None) -> dict:
+    """开/关原始层落盘；`None` = 只读状态。"""
+    global RAW_ENABLED
+    if enabled is not None:
+        RAW_ENABLED = bool(enabled)
+    return raw_state()
+
+
+def raw_state() -> dict:
+    return {"domain": RAW_DOMAIN, "enabled": bool(RAW_ENABLED) and _raw_on(),
+            "env": os.environ.get("ADATA_RAW_LAYER", "1")}
+
+
+def _raw_on() -> bool:
+    if not RAW_ENABLED:
+        return False
+    return os.environ.get("ADATA_RAW_LAYER", "1").strip().lower() not in (
+        "0", "false", "no", "off")
+
+
+def now_utc() -> datetime:
+    """当前 **UTC naive** 时间（与全模块口径一致；`datetime.utcnow()` 已废弃）。"""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+#: 原始层写入缓冲：`(key, 分片序号) -> bytes`。
+#: 为什么要缓冲（2026-10-13 实测踩到）：**分页响应会互相覆盖** ——
+#: 1m×2 天 = 2 页，若每页写同一个键，后写的把先写的顶掉（`195,862 B` 被 `183,599 B` 覆盖），
+#: 丢的是**第一页**，而且文件看起来完全正常。⇒ 缓冲到作用域退出时**合并成一个 JSON 数组**。
+_RAW_BUF: dict[tuple[str, int], bytes] = {}
+_RAW_SEQ: dict[str, int] = {}
 
 
 # ---------------------------------------------------------------- 时间工具
@@ -180,7 +222,8 @@ class HttpClient:
     def __init__(self, *, timeout: float = DEFAULT_TIMEOUT_S, retry: int = DEFAULT_RETRY,
                  backoff: Iterable[float] = DEFAULT_BACKOFF,
                  budget_s: float = DEFAULT_BUDGET_S, pause: float = 0.0,
-                 proxy: str | None = None):
+                 proxy: str | None = None,
+                 raw_domain: str = "", raw_date: str = ""):
         self.timeout = float(timeout)
         self.retry = int(retry)
         self.backoff = tuple(backoff)
@@ -192,6 +235,17 @@ class HttpClient:
         self._deadline = time.monotonic() + self.budget_s
         self.calls = 0                                  # 供测试断言"调用次数有界"
         self.proxy = resolve_proxy() if proxy is None else proxy
+        # ── 原始层（2026-10-13 老板指示）：**源原样字节**先落盘再进 lake ──────────
+        # 挂在请求层是刻意的：每个端点的每次请求都自动覆盖，业务侧零改动、不会漏。
+        # ⚠️ 落盘失败**不阻断取数**（原始层是新增要求，不该拖垮生产链路）；
+        #    缺口由门禁判据（质检\原始层质检.py）与凌晨补拉任务兜住。
+        self.raw_domain = str(raw_domain or "")
+        self.raw_date = str(raw_date or "")   # 空 ⇒ 按 UTC 日（加密域口径）
+        self.raw_key: str = ""                # 主流程按"当前标的/数据集"设置
+        self.raw_written = 0                  # 暂存的**分片数**（= HTTP 响应份数）
+        self.raw_files = 0                     # 实际**落盘文件数**（多分片合并后）
+        self.raw_failed = 0
+        self._raw_first_meta: dict[str, dict] = {}   # 键 → 首个请求的 url/params
         s = requests.Session()
         s.trust_env = False                             # 不读环境变量/注册表代理
         s.headers.update({"User-Agent": "A-data-crypto/1.0"})
@@ -205,7 +259,11 @@ class HttpClient:
 
     def get_json(self, url: str, params: dict[str, Any] | None = None, *,
                  label: str = "") -> Any:
-        """GET → JSON。瞬态错误有界重试；超预算/重试耗尽抛 CryptoSourceError。"""
+        """GET → JSON。瞬态错误有界重试；超预算/重试耗尽抛 CryptoSourceError。
+
+        成功时**先把响应原始字节交给原始层**（`_raw_land`），再返回解析结果 ——
+        原始层是"每个请求都落"，挂在这里业务侧零改动、也不会漏。
+        """
         last: Exception | None = None
         for attempt in range(self.retry + 1):
             left = self._left()
@@ -219,6 +277,7 @@ class HttpClient:
             try:
                 r = self._s.get(url, params=params, timeout=self.timeout)
                 if r.status_code == 200:
+                    self._raw_land(url, params, r)      # 原始层：源原样字节入缓冲
                     return r.json()
                 # 429/5xx 瞬态；其余（400/404 等）是请求本身的问题，重试无益
                 if r.status_code == 429 or 500 <= r.status_code < 600:
@@ -234,8 +293,126 @@ class HttpClient:
                 time.sleep(min(self.backoff[attempt], max(0.0, self._left())))
         raise CryptoSourceError(f"{label or url} 重试 {self.retry} 次仍失败：{last}")
 
+    def _raw_land(self, url: str, params: dict | None, r) -> None:
+        """把**源返回的原始字节**暂存进缓冲（真正的落盘在 `_raw_scope` 退出时）。
 
-# ---------------------------------------------------------------- 解析（纯函数，可单测）
+        缓冲而非即刻写：分页场景下同键会来多份，即刻写会互相覆盖（见 `_RAW_BUF` 注释）。
+        """
+        if not self.raw_domain or not _raw_on():
+            return
+        try:
+            key = self.raw_key
+            if not key:
+                key = url.rsplit("/", 1)[-1] or "resp"
+            # 优先用响应**原始字节**（真·源原样）；只有拿不到响应体时才退化重序列化。
+            try:
+                payload = r.content
+            except Exception:  # noqa: BLE001
+                import json as _j
+                payload = _j.dumps(r.json(), ensure_ascii=False,
+                                   separators=(",", ":")).encode("utf-8")
+            if key not in _RAW_SEQ:
+                _RAW_SEQ[key] = 0
+                if key not in self._raw_first_meta:
+                    self._raw_first_meta[key] = {"url": url, "params": dict(params or {})}
+            _RAW_BUF[(key, _RAW_SEQ[key])] = payload
+            _RAW_SEQ[key] += 1
+            self.raw_written += 1
+        except Exception as e:  # noqa: BLE001
+            self.raw_failed += 1
+            if self.raw_failed <= 3:
+                print(f"  ⚠️ 原始层暂存失败（{type(e).__name__}: {e}）", flush=True)
+
+    def _raw_flush(self) -> dict:
+        """把本实例**本次作用域**攒下的分片合并落盘（同键多分片 → JSON 数组）。
+
+        返回 {落盘份数, 分片数}。失败计入 `raw_failed`，不抛（不阻断取数）。
+        """
+        if not self.raw_domain or not self.raw_failed and not _RAW_BUF:
+            return {"files": 0, "chunks": 0}
+        keys = {k for (k, _s) in _RAW_BUF}
+        files = chunks = 0
+        for key in sorted(keys):
+            parts = [_RAW_BUF.pop((key, i)) for i in sorted(
+                s for (k, s) in _RAW_BUF if k == key)]
+            if not parts:
+                continue
+            chunks += len(parts)
+            payload = parts[0] if len(parts) == 1 else _join_chunks(parts)
+            meta = self._raw_first_meta.get(key, {})
+            try:
+                import 原始层 as _R
+                # ⚠️ 归到**数据日期**（请求区间起点），不是运行日 —— 否则多天补拉会互相覆盖
+                day = self.raw_date or _raw_day_of(meta.get("params"))
+                res = _R.write(self.raw_domain, day, key, payload,
+                               url=meta.get("url", ""), params=meta.get("params"),
+                               note=("http-bytes" if len(parts) == 1
+                                     else f"http-bytes x{len(parts)}chunks"))
+                if not res.get("error") and not res.get("skipped"):
+                    files += 1
+            except Exception as e:  # noqa: BLE001
+                self.raw_failed += 1
+                if self.raw_failed <= 3:
+                    print(f"  ⚠️ 原始层写失败（{type(e).__name__}: {e}）—— 已继续取数",
+                          flush=True)
+        for k in list(_RAW_SEQ):
+            if k in keys:
+                _RAW_SEQ.pop(k, None)
+        return {"files": files, "chunks": chunks}
+
+
+def _join_chunks(parts: list[bytes]) -> bytes:
+    """把同键的多个分片拼成**一个 JSON 数组**（保留每片的原始字节，逐片可还原）。
+
+    形状：`[<页1 原文>,<页2 原文>,…]` —— 单分片时不拼（保持与源逐字节一致）。
+    """
+    return b"[" + b",".join(parts) + b"]"
+
+
+@contextmanager
+def _raw_scope(http: HttpClient, key: str):
+    """临时设定 `http.raw_key`（原始层分组键）；**退出时把本作用域的分片合并落盘**。
+
+    为什么用作用域：
+      - `HttpClient` 实例跨标的/跨数据集共享，裸赋值会互相覆盖（写错文件 = 原始层错位）；
+      - 分页（一个作用域内多次请求）必须在**退出时**才落盘，否则后页覆盖前页（实测踩到）。
+    """
+    prev = getattr(http, "raw_key", "")
+    try:
+        http.raw_key = key or prev
+        yield http
+    finally:
+        http.raw_key = prev
+        try:
+            st = http._raw_flush()
+            http.raw_files += st.get("files", 0)
+        except Exception as e:  # noqa: BLE001
+            http.raw_failed += 1
+            print(f"  ⚠️ 原始层合并落盘失败（{type(e).__name__}: {e}）", flush=True)
+
+
+
+
+def _raw_day_of(params: dict | None) -> str:
+    """原始层该归到哪个**UTC 日**目录 —— 取**请求区间的起点**，不是运行日。
+
+    为什么（2026-10-13 实测踩到）：补拉会用 `--start 2026-10-05 --end 2026-10-13` 一次性
+    拉多天，若按**运行日**归档，146 份文件会全落进 `2026-10-13/` —— 而它们装的是
+    10-05~10-12 的数据 ⇒ **下一轮补拉同名覆盖，历史那几天的原始层永远留不下**。
+    按数据日期归档后：`2026-10-05/` 装 10-05 起的那批，重跑幂等且可逐日对照。
+    """
+    st = None
+    if params:
+        st = params.get("startTime") or params.get("start")
+    if st is not None:
+        try:
+            d = ms_to_dt(int(st))
+            if d is not None:
+                return d.strftime("%Y-%m-%d")
+        except (TypeError, ValueError):
+            pass
+    return now_utc().strftime("%Y-%m-%d")      # 无区间参数（如 exchangeInfo）⇒ 用当前 UTC 日
+
 
 def parse_binance_klines(raw: list) -> list[tuple]:
     """Binance K 线数组 → 归一化行。
@@ -367,7 +544,8 @@ def parse_exchange_info(raw: dict) -> list[tuple]:
 
 def _page_binance_klines(http: HttpClient, base: str, path: str, symbol: str,
                          interval: str, start_ms: int, end_ms: int, *,
-                         limit: int = 1000, label: str = "") -> list[tuple]:
+                         limit: int = 1000, label: str = "",
+                         raw_key: str = "klines") -> list[tuple]:
     """Binance K 线分页（前向游标：用上一页最后一根的 openTime + 周期 推进）。
 
     「取不满即 fail fast」：翻到 MAX_PAGES 而末根仍早于 `end_ms - 周期` → 抛错。
@@ -376,26 +554,28 @@ def _page_binance_klines(http: HttpClient, base: str, path: str, symbol: str,
     rows: list[tuple] = []
     cur = start_ms
     pages = 0
-    while cur < end_ms:
-        pages += 1
-        if pages > MAX_PAGES:
-            raise CryptoSourceError(
-                f"{label or symbol} 分页超过硬上限 {MAX_PAGES} 页（start={ms_to_dt(start_ms)} "
-                f"interval={interval}）—— 检查区间与周期是否配错")
-        raw = http.get_json(f"{base}{path}", {
-            "symbol": symbol, "interval": interval,
-            "startTime": cur, "endTime": end_ms, "limit": limit,
-        }, label=f"{label or symbol} klines")
-        if not raw:
-            break
-        chunk = parse_binance_klines(raw)
-        rows.extend(chunk)
-        nxt = int(raw[-1][0]) + span
-        if nxt <= cur:                       # 防御：游标不前进说明接口口径变了
-            raise CryptoSourceError(f"{label or symbol} 分页游标未推进（cur={cur}），已中止")
-        cur = nxt
-        if len(raw) < limit:                 # 不足一页 = 已到区间末尾
-            break
+    with _raw_scope(http, raw_key):
+        while cur < end_ms:
+            pages += 1
+            if pages > MAX_PAGES:
+                raise CryptoSourceError(
+                    f"{label or symbol} 分页超过硬上限 {MAX_PAGES} 页（start={ms_to_dt(start_ms)} "
+                    f"interval={interval}）—— 检查区间与周期是否配错")
+            raw = http.get_json(f"{base}{path}", {
+                "symbol": symbol, "interval": interval,
+                "startTime": cur, "endTime": end_ms, "limit": limit,
+            }, label=f"{label or symbol} klines")
+            if not raw:
+                break
+            chunk = parse_binance_klines(raw)
+            rows.extend(chunk)
+            nxt = int(raw[-1][0]) + span
+            if nxt <= cur:                   # 防御：游标不前进说明接口口径变了
+                raise CryptoSourceError(
+                    f"{label or symbol} 分页游标未推进（cur={cur}），已中止")
+            cur = nxt
+            if len(raw) < limit:             # 不足一页 = 已到区间末尾
+                break
     # 越界裁剪：Binance 的 endTime 是"闭区间近似"，最后一页可能带出 end 之后的 bar
     rows = [r for r in rows if r[0] is not None and start_ms <= dt_to_ms(r[0]) <= end_ms]
     if rows and dt_to_ms(rows[-1][0]) < end_ms - span and pages >= MAX_PAGES:
@@ -405,10 +585,14 @@ def _page_binance_klines(http: HttpClient, base: str, path: str, symbol: str,
 
 def binance_klines(http: HttpClient, symbol: str, interval: str,
                    start: datetime | str, end: datetime | str, *,
-                   market: str = "um", limit: int = 1000) -> list[tuple]:
+                   market: str = "um", limit: int = 1000,
+                   raw_key: str = "") -> list[tuple]:
     """Binance K 线（`market="um"` 合约 / `"spot"` 现货），返回归一化行。
 
     合约单页上限 1500，现货 1000 —— 这里统一按调用方给的 limit 走（缺省给现货的安全值）。
+
+    `raw_key`：原始层分组键（缺省 `klines`）——**同一标的的多个分页会写进同一份原始文件**，
+    从而可逐字节还原整个响应序列（不要传每页不同的键，否则会碎片化）。
     """
     if interval not in BINANCE_INTERVALS:
         raise CryptoSourceError(
@@ -423,12 +607,13 @@ def binance_klines(http: HttpClient, symbol: str, interval: str,
     if s_ms is None or e_ms is None:
         raise CryptoSourceError("start/end 不可为空")
     return _page_binance_klines(http, base, path, symbol, interval, s_ms, e_ms,
-                                limit=limit, label=f"{market}:{symbol}")
+                                limit=limit, label=f"{market}:{symbol}",
+                                raw_key=raw_key or f"{symbol}.klines")
 
 
 def okx_candles(http: HttpClient, inst_id: str, bar: str,
                 start: datetime | str, end: datetime | str, *,
-                limit: int = 300) -> list[tuple]:
+                limit: int = 300, raw_key: str = "") -> list[tuple]:
     """OKX K 线兜底（倒序游标 `after`：取比 after 更**老**的数据）。
 
     OKX 用**带连字符的 instId**（`BTC-USDT-SWAP`），不是 Binance 的 `BTCUSDT`。
@@ -446,70 +631,73 @@ def okx_candles(http: HttpClient, inst_id: str, bar: str,
     rows: list[tuple] = []
     cursor = e_ms                                   # after = 取更老的 → 从 end 往过去翻
     pages = 0
-    while cursor > s_ms:
-        pages += 1
-        if pages > MAX_PAGES:
-            raise CryptoSourceError(f"OKX:{inst_id} 分页超过硬上限 {MAX_PAGES} 页")
-        js = http.get_json(f"{OKX_API}{path}", {
-            "instId": inst_id, "bar": OKX_BARS[bar],
-            "after": cursor, "limit": limit,
-        }, label=f"okx:{inst_id}")
-        if str(js.get("code")) != "0":
-            raise CryptoSourceError(f"OKX:{inst_id} 业务错误 code={js.get('code')} {js.get('msg')}")
-        data = js.get("data") or []
-        if not data:
-            break
-        chunk = parse_okx_candles(data)
-        rows.extend(chunk)
-        oldest = min(dt_to_ms(r[0]) for r in chunk)
-        if oldest >= cursor:                        # 游标不前进 → 中止（防死循环）
-            break
-        cursor = oldest
-        if len(data) < limit:
-            break
-    rows = [r for r in rows if s_ms <= dt_to_ms(r[0]) <= e_ms]
-    rows.sort(key=lambda r: r[0])
-    _ = span
+    with _raw_scope(http, raw_key or f"{inst_id}.okx_candles"):
+        while cursor > s_ms:
+            pages += 1
+            if pages > MAX_PAGES:
+                raise CryptoSourceError(f"OKX:{inst_id} 分页超过硬上限 {MAX_PAGES} 页")
+            js = http.get_json(f"{OKX_API}{path}", {
+                "instId": inst_id, "bar": OKX_BARS[bar],
+                "after": cursor, "limit": limit,
+            }, label=f"okx:{inst_id}")
+            if str(js.get("code")) != "0":
+                raise CryptoSourceError(f"OKX:{inst_id} 业务错误 code={js.get('code')} {js.get('msg')}")
+            data = js.get("data") or []
+            if not data:
+                break
+            chunk = parse_okx_candles(data)
+            rows.extend(chunk)
+            oldest = min(dt_to_ms(r[0]) for r in chunk)
+            if oldest >= cursor:                        # 游标不前进 → 中止（防死循环）
+                break
+            cursor = oldest
+            if len(data) < limit:
+                break
+        rows = [r for r in rows if s_ms <= dt_to_ms(r[0]) <= e_ms]
+        rows.sort(key=lambda r: r[0])
+        _ = span
     return rows
 
 
 def binance_funding(http: HttpClient, symbol: str,
                     start: datetime | str, end: datetime | str, *,
-                    limit: int = 1000) -> list[tuple]:
+                    limit: int = 1000, raw_key: str = "") -> list[tuple]:
     """Binance 资金费历史（`startTime`/`endTime` 为闭区间，前向游标）。"""
     s_ms, e_ms = dt_to_ms(start), dt_to_ms(end)
     rows: list[tuple] = []
     cur = s_ms
     pages = 0
-    while cur < e_ms:
-        pages += 1
-        if pages > MAX_PAGES:
-            raise CryptoSourceError(f"{symbol} 资金费分页超过硬上限 {MAX_PAGES} 页")
-        raw = http.get_json(f"{BINANCE_FAPI}/fapi/v1/fundingRate", {
-            "symbol": symbol, "startTime": cur, "endTime": e_ms, "limit": limit,
-        }, label=f"{symbol} funding")
-        if not raw:
-            break
-        rows.extend(parse_funding(raw))
-        nxt = int(raw[-1]["fundingTime"]) + 1
-        if nxt <= cur:
-            raise CryptoSourceError(f"{symbol} 资金费游标未推进（cur={cur}），已中止")
-        cur = nxt
-        if len(raw) < limit:
-            break
-    seen: set[datetime] = set()
-    uniq: list[tuple] = []
-    for r in rows:
-        if r[0] is not None and r[0] not in seen:
-            seen.add(r[0])
-            uniq.append(r)
-    uniq.sort(key=lambda r: r[0])
+    with _raw_scope(http, raw_key):
+        while cur < e_ms:
+            pages += 1
+            if pages > MAX_PAGES:
+                raise CryptoSourceError(f"{symbol} 资金费分页超过硬上限 {MAX_PAGES} 页")
+            raw = http.get_json(f"{BINANCE_FAPI}/fapi/v1/fundingRate", {
+                "symbol": symbol, "startTime": cur, "endTime": e_ms, "limit": limit,
+            }, label=f"{symbol} funding")
+            if not raw:
+                break
+            rows.extend(parse_funding(raw))
+            nxt = int(raw[-1]["fundingTime"]) + 1
+            if nxt <= cur:
+                raise CryptoSourceError(f"{symbol} 资金费游标未推进（cur={cur}），已中止")
+            cur = nxt
+            if len(raw) < limit:
+                break
+        seen: set[datetime] = set()
+        uniq: list[tuple] = []
+        for r in rows:
+            if r[0] is not None and r[0] not in seen:
+                seen.add(r[0])
+                uniq.append(r)
+        uniq.sort(key=lambda r: r[0])
     return uniq
 
 
 def _page_binance_stats(http: HttpClient, path: str, symbol: str, period: str,
                         start_ms: int, end_ms: int, parse, *,
-                        limit: int = 500, label: str = "") -> list[tuple]:
+                        limit: int = 500, label: str = "",
+                        raw_key: str = "stats") -> list[tuple]:
     r"""`/futures/data/*` 系列端点的分页（**倒序游标**）。
 
     🔴 **为什么必须倒序**（2026-10-02 扩库时实测，前向分页是错的）：
@@ -534,27 +722,28 @@ def _page_binance_stats(http: HttpClient, path: str, symbol: str, period: str,
     pages = 0
     # 覆盖性断言用的**实际最早时间戳**（见函数末尾；CD-05）
     oldest_seen: int | None = None
-    while cur_end > start_ms:
-        pages += 1
-        if pages > MAX_PAGES:
-            raise CryptoSourceError(f"{label or symbol} 分页超过硬上限 {MAX_PAGES} 页")
-        raw = http.get_json(f"{BINANCE_FAPI}{path}", {
-            "symbol": symbol, "period": period,
-            "startTime": start_ms, "endTime": cur_end, "limit": limit,
-        }, label=f"{label or symbol}")
-        if not raw:
-            break
-        rows.extend(parse(raw))
-        oldest = int(raw[0]["timestamp"])
-        oldest_seen = oldest if oldest_seen is None else min(oldest_seen, oldest)
-        if oldest <= start_ms:
-            break
-        nxt = oldest - span
-        if nxt >= cur_end:                       # 游标不前进 → 防死循环
-            break
-        cur_end = nxt
-        if len(raw) < limit:                     # 不足一页 = 已翻到区间开头
-            break
+    with _raw_scope(http, raw_key):
+        while cur_end > start_ms:
+            pages += 1
+            if pages > MAX_PAGES:
+                raise CryptoSourceError(f"{label or symbol} 分页超过硬上限 {MAX_PAGES} 页")
+            raw = http.get_json(f"{BINANCE_FAPI}{path}", {
+                "symbol": symbol, "period": period,
+                "startTime": start_ms, "endTime": cur_end, "limit": limit,
+            }, label=f"{label or symbol}")
+            if not raw:
+                break
+            rows.extend(parse(raw))
+            oldest = int(raw[0]["timestamp"])
+            oldest_seen = oldest if oldest_seen is None else min(oldest_seen, oldest)
+            if oldest <= start_ms:
+                break
+            nxt = oldest - span
+            if nxt >= cur_end:                   # 游标不前进 → 防死循环
+                break
+            cur_end = nxt
+            if len(raw) < limit:                 # 不足一页 = 已翻到区间开头
+                break
     # 越界裁剪（端点对边界是近似处理）
     rows = [r for r in rows if r[0] is not None and start_ms <= dt_to_ms(r[0]) <= end_ms]
     rows.sort(key=lambda r: r[0])
@@ -582,7 +771,7 @@ def _page_binance_stats(http: HttpClient, path: str, symbol: str, period: str,
 
 def binance_open_interest(http: HttpClient, symbol: str, period: str,
                           start: datetime | str, end: datetime | str, *,
-                          limit: int = 500) -> list[tuple]:
+                          limit: int = 500, raw_key: str = "") -> list[tuple]:
     """Binance 持仓量历史。⚠ 该端点**只保留最近 30 天**（交易所限制，无法回补更早）。
 
     ⚠️ 且**窗口起点不能正好是 30 天前**（`code=-1130 startTime is invalid`）——
@@ -593,7 +782,8 @@ def binance_open_interest(http: HttpClient, symbol: str, period: str,
     s_ms, e_ms = dt_to_ms(start), dt_to_ms(end)
     return _page_binance_stats(http, "/futures/data/openInterestHist", symbol, period,
                                s_ms, e_ms, parse_open_interest,
-                               limit=limit, label=f"{symbol} openInterest")
+                               limit=limit, label=f"{symbol} openInterest",
+                               raw_key=raw_key or f"{symbol}.open_interest")
 
 
 #: 多空比三种口径 → Binance 端点路径（字段名同构，语义不同，落库用 kind 区分）
@@ -606,7 +796,7 @@ LONG_SHORT_KINDS = {
 
 def binance_long_short(http: HttpClient, kind: str, symbol: str, period: str,
                        start: datetime | str, end: datetime | str, *,
-                       limit: int = 500) -> list[tuple]:
+                       limit: int = 500, raw_key: str = "") -> list[tuple]:
     """Binance 多空比（`kind` ∈ `LONG_SHORT_KINDS`）。⚠ 同样只保留最近 30 天。"""
     if kind not in LONG_SHORT_KINDS:
         raise CryptoSourceError(
@@ -616,24 +806,28 @@ def binance_long_short(http: HttpClient, kind: str, symbol: str, period: str,
     s_ms, e_ms = dt_to_ms(start), dt_to_ms(end)
     return _page_binance_stats(http, LONG_SHORT_KINDS[kind], symbol, period,
                                s_ms, e_ms, parse_long_short,
-                               limit=limit, label=f"{symbol} {kind}")
+                               limit=limit, label=f"{symbol} {kind}",
+                               raw_key=raw_key or f"{symbol}.long_short.{kind}")
 
 
 def binance_taker(http: HttpClient, symbol: str, period: str,
                   start: datetime | str, end: datetime | str, *,
-                  limit: int = 500) -> list[tuple]:
+                  limit: int = 500, raw_key: str = "") -> list[tuple]:
     """Binance 主动买卖量（taker buy/sell）。⚠ 同样只保留最近 30 天。"""
     if period not in DATA_PERIODS:
         raise CryptoSourceError(f"主动买卖量 period 非法 {period!r}")
     s_ms, e_ms = dt_to_ms(start), dt_to_ms(end)
     return _page_binance_stats(http, "/futures/data/takerlongshortRatio", symbol, period,
                                s_ms, e_ms, parse_taker,
-                               limit=limit, label=f"{symbol} taker")
+                               limit=limit, label=f"{symbol} taker",
+                               raw_key=raw_key or f"{symbol}.taker_ratio")
 
 
-def binance_exchange_info(http: HttpClient) -> list[tuple]:
+def binance_exchange_info(http: HttpClient, *, raw_key: str = "") -> list[tuple]:
     """Binance U 本位合约标的表（一次全量，无分页）。"""
-    raw = http.get_json(f"{BINANCE_FAPI}/fapi/v1/exchangeInfo", {}, label="exchangeInfo")
+    with _raw_scope(http, raw_key or "exchange_info"):
+        raw = http.get_json(f"{BINANCE_FAPI}/fapi/v1/exchangeInfo", {},
+                            label="exchangeInfo")
     return parse_exchange_info(raw)
 
 

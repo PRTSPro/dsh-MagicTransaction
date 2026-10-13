@@ -31,6 +31,23 @@ r"""东财数据中心落地（龙虎榜 / 两融 / 大宗 / 解禁 / 股东户�
 | \`biz.em_dividend\` | 分红送转（按除权除息日） | (ex_date, ts_code, notice_date) |
 | \`biz.em_import_log\` | 幂等账本：dataset × 批次键 → 状态/行数/API 声明量/时刻 | — |
 
+## 原始层（2026-10-13 老板指示：进 lake 的数据必须先落源原样字节）
+
+落点：\`parquet_v2\\raw\\eastmoney\\<请求作用域末日>\\<dataset>.gz\`（载荷 = HTTP 响应
+**原样字节**，gzip 只是容器；\`原始层.read()\` 读回逐字节等于源响应）。
+
+- **为什么文件名是 \`<dataset>\` 而不是 \`<dataset>_<date>\`**：原始层目录已经按日落
+  （\`raw\\<域>\\<日>\\\`），"日"在**目录**上；文件名再带一次日会多一层同义反复，且
+  \`--start --end\` 跨日批次没有唯一"数据日"。**请求范围**（含 filter 串）在 \`.meta\`
+  的 \`params.scope\` / \`params.filter\` 与索引 \`note\` 里留全，可完整回放。
+- **日期口径** = \`run_batch\` 实际请求区间的**末日**（= 账本 \`batch_key\` 右端）：
+  日频族（估值/龙虎榜/两融/大宗）就是那个交易日；窗口族（解禁 +90 天、股东户数 -120 天）
+  是"这次请求覆盖到的最后一天"。
+- **分页合并**：一个数据集一次批次的**所有页**在作用域退出时合并成**一个 JSON 数组**
+  （\`[<页1原文>,<页2原文>,…]\`）。⚠️ 逐页落盘会互相覆盖、**静默丢第一页** —— 这是
+  \`_cryptosrc\` 2026-10-13 的实测教训，\`_原始层助手\` 沿用同一语义。
+- 关掉：\`--no-raw\` 或 \`ADATA_RAW_LAYER=0\`（只影响落盘，取数照常）。落盘失败**不阻断取数**。
+
 跑法::
 
     %PY% scripts\v2\落地\东财落地.py --self-test
@@ -49,6 +66,8 @@ from datetime import date, datetime, timedelta
 from typing import Any
 
 sys.path.insert(0, r"E:\A-data\scripts\v2")
+sys.path.insert(0, r"E:\A-data\scripts\v2\落地")     # `_原始层助手` 与落地脚本同目录
+from _原始层助手 import raw_scope, set_raw, raw_state            # noqa: E402
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0 Safari/537.36"
 API = "https://datacenter-web.eastmoney.com/api/data/v1/get"
@@ -241,8 +260,13 @@ def _session():
     return _SESSION
 
 
-def _http(params: dict) -> dict:
-    """单次请求（含重试）；网络层失败一律抛 EmError —— **不返回空数据**。"""
+def _http(params: dict, *, sink=None) -> dict:
+    """单次请求（含重试）；网络层失败一律抛 EmError —— **不返回空数据**。
+
+    `sink`（可选）= 原始层写入器：**只在这一刻**把响应的原始字节交出去
+    （`r.content`，不是 `r.json()` 的再序列化）—— 这是"源原样"的唯一正确来源，
+    重试失败的那几次响应**不入原始层**（它们不是"源给的数据"）。
+    """
     last = None
     for i in range(RETRY):
         try:
@@ -254,6 +278,8 @@ def _http(params: dict) -> dict:
             if r.status_code != 200:
                 last = f"HTTP {r.status_code}"
             else:
+                if sink is not None:
+                    sink.feed(r)                 # 原始层：源原样字节（分页在作用域退出时合并）
                 return r.json()
         except Exception as e:                       # noqa: BLE001
             last = f"{type(e).__name__}: {str(e)[:150]}"
@@ -262,15 +288,19 @@ def _http(params: dict) -> dict:
     raise EmError(f"东财接口请求失败（重试 {RETRY} 次）：{last}")
 
 
-def fetch(report: str, filter_str: str, sort: str, *, page_size: int = PAGE_SIZE) -> tuple[list, int]:
+def fetch(report: str, filter_str: str, sort: str, *, page_size: int = PAGE_SIZE,
+          sink=None) -> tuple[list, int]:
     """按 reportName 拉全量（**翻页到 pages**），返回 (rows, api_declared_count)。
 
     🔴 「空结果」与「翻页越界」的返回值**完全一样**（success=False + 返回数据为空）
     ⇒ 首页判"空批次"、后续页判"错误"，并用 count 做行数对账。
+
+    `sink` = 原始层写入器：**每一页**的响应都交给它（它在作用域退出时才合并落盘 ——
+    逐页落盘会互相覆盖，丢第一页，见 `原始层` 与 `_cryptosrc._RAW_BUF` 的实测记录）。
     """
     common = {"reportName": report, "columns": "ALL", "sortColumns": sort, "sortTypes": "-1",
               "source": "WEB", "client": "WEB", "pageSize": str(page_size)}
-    d = _http({**common, "pageNumber": "1", "filter": filter_str})
+    d = _http({**common, "pageNumber": "1", "filter": filter_str}, sink=sink)
     if not d.get("success"):
         msg = str(d.get("message") or d.get("code") or "未知")
         if "报表配置不存在" in msg:
@@ -283,7 +313,7 @@ def fetch(report: str, filter_str: str, sort: str, *, page_size: int = PAGE_SIZE
     count = int(res.get("count") or 0)
     pages = int(res.get("pages") or 0)
     for pg in range(2, pages + 1):
-        d2 = _http({**common, "pageNumber": str(pg), "filter": filter_str})
+        d2 = _http({**common, "pageNumber": str(pg), "filter": filter_str}, sink=sink)
         if not d2.get("success"):
             # 首页说还有 pages，这里却失败 ⇒ 只能是错误（越界/限流/接口抖动），不许当空
             raise EmError(f"翻页失败：{report} 第 {pg}/{pages} 页：{d2.get('message')}")
@@ -345,6 +375,19 @@ def normalize(name: str, rows: list) -> list[dict]:
 _DUCK = {"float": "DOUBLE", "date": "DATE", "int": "BIGINT", "str": "VARCHAR"}
 
 
+def _rows_frame(recs: list[dict], cols: list[str]):
+    """归一化记录 → 定好列序/列型的 DataFrame（供 `register` + `INSERT ... SELECT`）。
+
+    为什么不用 `executemany`（本仓纪律）：实测 4320 行 **157 秒**、且出现过"跑完
+    `count(*)`=0"的静默不提交；换批量 INSERT 后 0.04 秒。列序必须显式定死，
+    否则 `SELECT *` 会按 DataFrame 的列序插（表列序不同 ⇒ **静默错位**）。
+    """
+    import pandas as pd
+
+    data = {c: [r.get(c) for r in recs] for c in cols}
+    return pd.DataFrame(data, columns=cols)
+
+
 def _col_types(name: str) -> dict[str, str]:
     spec = DATASETS[name]
     t = {}
@@ -377,26 +420,54 @@ def ensure_tables(con) -> None:
         fetched_at TIMESTAMP, note VARCHAR)""")
 
 
-def land(con, name: str, start: str, end: str, *, rows: list | None = None) -> dict:
-    """拉 + 归一 + 幂等落盘 + 记账。返回批次摘要。"""
+def land(con, name: str, start: str, end: str, *, rows: list | None = None,
+         req_day: str = "") -> dict:
+    """拉 + 归一 + 幂等落盘 + 记账。返回批次摘要。
+
+    `req_day` = **请求日**（原始层目录键），缺省今天。
+    """
     spec = DATASETS[name]
     key = f"{_iso(start)}~{_iso(end)}"
-    if rows is None:
-        raw, api_count = fetch(spec["report"], batch_filter(name, start, end), spec["sort"])
-    else:                                             # 自检/离线路径
-        raw, api_count = rows, len(rows)
-    recs = normalize(name, raw)
+    # ── 原始层（2026-10-13 老板指示）：源原样字节先落盘，再归一进 lake ──────────
+    # 🔴 **目录键必须是"请求日"，不能是数据末日**（2026-10-13 实测修）：
+    #    窗口族（解禁 `+90 天` / 股东户数 `-120 天`）的 `end` 是**未来日**（实测跑
+    #    `--date 2026-10-12` 落进了 `2027-01-11/`）⇒ 换一天再跑，`<dataset>.gz`
+    #    会落进**同一目录同名覆盖**，历史请求的原始字节就没了。
+    #    用请求日后：`eastmoney/<请求日>/<dataset>.gz` —— 一天一份、重跑幂等（内容变则标 changed），
+    #    而"这次请求覆盖的数据区间"仍完整记在 `.meta.params`（scope/batch/filter）里可查。
+    day = req_day or _iso(date.today())
+    if rows is not None:            # 离线/自检路径：没有 HTTP 响应可落
+        raw = None
+        api_count = len(rows)
+        raw_info = {"domain": "eastmoney", "day": day, "ident": name,
+                    "skipped": "offline"}
+    else:
+        scope_key = (f"{name}_{_iso(start)}" if _iso(start) == _iso(end)
+                     else f"{name}_{_iso(start)}~{_iso(end)}")
+        filter_str = batch_filter(name, start, end)
+        with raw_scope(None, domain="eastmoney", day=day, ident=f"{name}",
+                       url=API, params={"reportName": spec["report"], "filter": filter_str,
+                                        "scope": scope_key, "batch": key}) as sink:
+            raw, api_count = fetch(spec["report"], filter_str, spec["sort"], sink=sink)
+            raw_info = {"domain": "eastmoney", "day": day, "ident": name,
+                        "scope": scope_key, "chunks": len(sink.chunks),
+                        "reserialized": sink.reserialized, "failed": sink.failed}
+    recs = normalize(name, raw or [])
     dup_groups = _assert_unique(name, recs) if recs else 0
     tbl = spec["table"]
     f = _date_col(name)                       # ⚠️ 落盘列名，不是 API 字段名
     cols = list(_col_types(name).keys())
+    # 写库：**显式事务 + register + INSERT ... SELECT**（本仓纪律：写 DuckLake 禁用
+    # `executemany` —— 实测 4320 行 157 秒且出现过"跑完 count(*)=0"的静默不提交；
+    # 改批量 INSERT ... SELECT 后 0.04 秒）。幂等语义不变：先按日区间 DELETE 再全量插。
     con.execute("BEGIN TRANSACTION")
     try:
         con.execute(f"DELETE FROM {tbl} WHERE {f} BETWEEN DATE '{_iso(start)}' AND DATE '{_iso(end)}'")
         if recs:
-            ph = ", ".join("?" for _ in cols)
-            con.executemany(f"INSERT INTO {tbl} ({', '.join(cols)}) VALUES ({ph})",
-                            [[r.get(c) for c in cols] for r in recs])
+            con.register("df_em_new", _rows_frame(recs, cols))
+            con.execute(f"INSERT INTO {tbl} ({', '.join(cols)}) "
+                        f"SELECT {', '.join(cols)} FROM df_em_new")
+            con.unregister("df_em_new")
         con.execute("DELETE FROM em_import_log WHERE dataset=? AND batch_key=?", [name, key])
         con.execute("INSERT INTO em_import_log VALUES (?,?,?,?,?,?,?)",
                     [name, key, "ok" if recs or api_count == 0 else "empty", len(recs), api_count,
@@ -406,7 +477,7 @@ def land(con, name: str, start: str, end: str, *, rows: list | None = None) -> d
         con.execute("ROLLBACK")
         raise
     return {"dataset": name, "batch": key, "rows": len(recs), "api_count": api_count,
-            "table": tbl, "dup_key_groups": dup_groups}
+            "table": tbl, "dup_key_groups": dup_groups, "raw": raw_info}
 
 
 def run_batch(datasets: list[str], start: str, end: str, *, status=None) -> list[dict]:
@@ -430,10 +501,17 @@ def run_batch(datasets: list[str], start: str, end: str, *, status=None) -> list
             elif spec["mode"] == "period":           # 股东户数：报告期，向前看 days
                 s = (datetime.strptime(_iso(start), "%Y-%m-%d")
                      - timedelta(days=int(spec.get("days") or 0))).strftime("%Y-%m-%d")
-            info = land(con, name, s, e)
+            info = land(con, name, s, e, req_day=_iso(end))
+            # ⚠️ `req_day=_iso(end)` = **用户给的请求日**（不是被窗口扩过的 `e`）——
+            #    窗口族的 `e` 是未来日，拿它当目录键会让跨日批次互相覆盖（见 land 的注释）。
             out.append(info)
             if status:
-                status(f"  {name:<9} {info['batch']}  行 {info['rows']}（接口声明 {info['api_count']}）")
+                r = info.get("raw") or {}
+                tail = (f"  原始层 {r.get('day')}/{r.get('ident')}.gz "
+                        f"（{r.get('chunks', 0)} 响应片）" if r and not r.get("skipped")
+                        else ("  原始层 跳过（离线）" if r else ""))
+                status(f"  {name:<9} {info['batch']}  行 {info['rows']}"
+                       f"（接口声明 {info['api_count']}）{tail}")
     finally:
         con.close()
     # 数据写方收尾即通知自动备份（本仓惯例：18 个落地脚本 25 处 notify_backup）
@@ -631,9 +709,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--verify", action="store_true", help="账本 vs 实存对账（不拉数）")
     ap.add_argument("--interval", type=float, default=MIN_INTERVAL,
                     help="请求间隔秒（源级实测 >5/s 会封 IP；缺省 1.0）")
+    ap.add_argument("--no-raw", action="store_true",
+                    help="本次不落原始层（等价 ADATA_RAW_LAYER=0；只影响落盘，不影响取数）")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
     set_interval(args.interval)
+    if args.no_raw:
+        set_raw(False)
+        print(f"原始层：关闭（{raw_state()}）", flush=True)
 
     if args.self_test:
         return _self_test()

@@ -36,6 +36,10 @@ $ST  = E:\A-data\scripts\md_tools\target\release\strategy.exe
 全部支持 `--json` → **envelope schema=1 走 stdout**（人读日志走 stderr）；子命令级 `--help` 退出 0；
 未知参数 fail fast（rc=2）。
 
+> ⚠️ 两条"像 bug 其实不是"：**标的符号含 CJK 是正常的**（`牛来USDT` 等 meme 币名）；
+> **统计类端点每标的单独请求**（525 只 × 3 数据集 > 240s ⇒ 补拉预算给 900s、跑不完续）。
+> 细节见 `references\质检与运维.md`。
+
 | 命令 | 作用 | data 关键字段 |
 |:--|:--|:--|
 | `md_tools crypto status` | 各表水位/规模（**只读、不联网**） | `sections[{name,status,rows,latest,lag_hours}]`、`stale` |
@@ -86,13 +90,7 @@ $ST backtest --market crypto ... --no-funding             # ③ 关闭（只测�
 
 ⚠️ 表列契约**不可改名**（`symbol, funding_time, funding_rate, mark_price`）；缺表标的 **拒单**、表未覆盖区间（头/尾缺 >24h）**拒跑**（否则静默按 0 计，实测年化稀释 3.53×）；`crypto.funding_mode` = `real`/`fixed`/`off` —— **年化含义随口径变**（详见 `references\…` §7）。
 
-**决策语义 = 目标方向协议**（复用既有 decisions 契约，不新增列）：
-```text
-  buy  = 目标「持多」： 无仓→开多   持多→加多   持空→平空（全部）
-  sell = 目标「持空」： 无仓→开空   持空→加空   持多→平多（全部）
-```
-
-⚠️ **与 A 股的 `sell`（减多头）语义不同** —— 拿到加密决策文件时别看错。
+**决策语义 = 目标方向协议**（复用既有 decisions 契约，不新增列）：`buy` = 目标「持多」（无仓→开多 / 持多→加多 / 持空→平空）；`sell` = 目标「持空」（无仓→开空 / 持空→加空 / 持多→平多）。⚠️ **与 A 股的 `sell`（减多头）语义不同**，拿到加密决策文件时别看错。
 
 🔴 **`reduce_only` 决策契约（2026-10-03 review C-2）**：manage 的 `ctx.close()`（含 `target()` 平旧步）发出的决策带 `reduce_only=true`，引擎对这类决策**只允许平掉反向持仓**，空仓/已持同向**一律拒单**（进 rejects，可见）—— 两遍管线 manage 读**冻结参考态**、与终跑实时态可能分叉，而加密是目标方向协议 ⇒ 无此位时陈旧的平仓单会变成**反向开仓**（实测真实 run 125 笔成交全是 buy）。详见 `references\表结构与引擎口径.md` §8。
 
@@ -103,7 +101,6 @@ $ST backtest --market crypto ... --no-funding             # ③ 关闭（只测�
   ⚠️ `frac=1.0` 因还要留手续费**仍会被拒**（用 0.99）；杠杆 `[1,125]` 越界 fail-closed
 - **manage 的日结决策戳当日末刻（23:59:59）** —— 加密 7×24 无收盘时刻，照抄 A 股的 15:00 会让 1h 网格上的
   决策在 D 16:00 成交（依据的 `equity[D]` 到 D 24:00 才可知）⇒ **前视 ≤8h**
-- 尺寸：`frac` = 可用现金比例（**作保证金**，仓位 = 保证金×杠杆/价格）；`qty` = 直接数量（整数）
 - 年化 **365**；`--emit-state` **已支持**（单开 `state_crypto`：`size` DOUBLE + `direction`，
   与 A 股 `qty BIGINT`/恒多头不同；持仓行 > 200 万即 bad_args）
 
@@ -115,5 +112,5 @@ $MD lake-maintain --key crypto                        # 过期快照 + 无引用
 $MD backup anchor                                     # 数据层锚点（含 crypto=快照数/最新）
 ```
 
-- `加密质检.py` 已挂 `质检\门禁.py`（2026-10-02 加入；现门禁共 **14 域**）；`--json` → `{verdict, notes, checks, failed}`，**FAIL → rc=1**。备份：`ducklake_crypto` 随 light 档自动纳入
+- `加密质检.py` 已挂 `质检\门禁.py`（域数见 `AGENTS.md`）；`--json` → `{verdict, notes, checks, failed}`，**FAIL → rc=1**。备份：`ducklake_crypto` 随 light 档自动纳入
 - 🔴 **C4 只判结构、缺条靠 C8**（2026-10-03 重定）：FAIL 仅限「间隔众数 ∉ {1,2,4,8}h / 非整小时 / 非整分秒」；周期切换残留、次数异常日、`>24h` 空洞只记 WARN（源站全史对拍证明是交易所行为）；真缺条用 `--online --funding-xcheck N` 的**资金费集合对拍**（详见 `references\表结构与引擎口径.md` §10.6）

@@ -81,8 +81,13 @@ def derive(df: pd.DataFrame, day: str) -> dict:
 
     rows = []
     for cat, g in df.groupby("category", dropna=False):
-        top_orgs = g["org_sname"].value_counts().head(5)
-        top_inds = g.loc[g["ind"] != "", "ind"].value_counts().head(5)
+        # 🔴 **必须用稳定排序**（2026-10-13 实测修）：`value_counts().head(5)` 在
+        # **计数并列**时按行序取，而重取某日会让行序变 ⇒ `top_*_json` 内容变 ⇒
+        # R5（派生 vs 重算逐值对拍）**必红**（实测差异只在 JSON 列，计数列全同）。
+        # 口径：`(-count, 名称)` —— 与 `_top()`、与加密域当年 `ORDER BY fsum DESC, ts_code`
+        # 打破并列是同一个坑、同一个解法。
+        top_orgs = dict(_top(g["org_sname"].value_counts().to_dict(), 5))
+        top_inds = dict(_top(g.loc[g["ind"] != "", "ind"].value_counts().to_dict(), 5))
         rows.append({
             "pub_date": day, "category": cat, "n_reports": int(len(g)),
             "n_orgs": int(g["org_sname"].nunique()),
@@ -140,7 +145,9 @@ def derive(df: pd.DataFrame, day: str) -> dict:
             continue
         trows.append({"pub_date": day, "theme": theme, "n_reports": int(len(hit)),
                       "n_stocks": int(hit.loc[hit["ts_code"] != "", "ts_code"].nunique()),
-                      "sample_titles_json": json.dumps(list(hit["title"].head(3)), ensure_ascii=False)})
+                      # ⚠️ 取样也要**稳定排序**（否则重取某日后主题摘要的标题顺序变、R5 红）
+                      "sample_titles_json": json.dumps(
+                          sorted(hit["title"].dropna().unique())[:3], ensure_ascii=False)})
     theme = pd.DataFrame(trows)
 
     return {"rep_daily_stats": daily, "rep_stock_daily": stock, "rep_org_daily": org,

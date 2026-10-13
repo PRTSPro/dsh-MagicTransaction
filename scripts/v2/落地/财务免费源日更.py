@@ -15,6 +15,20 @@
     python 财务免费源日更.py --回填     # 全量回填全部 120 期(实测可用期数;首次建库用,断点续跑)
     python 财务免费源日更.py --重建视图 # 按 dic_gpcw_item 重建 v_gpcw_core
     python 财务免费源日更.py --期 20260630,20260331   # 强制重导指定期(hash 未变也重导;留痕见日志/JSON)
+
+原始层(2026-10-13 老板指示:进 lake 的数据必须先落源原样字节)
+================================================================
+- 落点 `parquet_v2/raw/gpcw/<报告期>/gpcw<报告期>.gz`(如 `raw/gpcw/2026-06-30/gpcw20260630.gz`),
+  载荷 = **下载到的 zip 原样字节**(gzip 只是容器,无损)。
+  ⚠️ **gpcw 的"日期"是报告期**(`20260630`),不是运行日 ⇒ 目录用**期**(`原始层._day()` 会把它
+  规范化成 `2026-06-30`),标识用 `gpcw<期>` —— 这样 `原始层.read("gpcw","20260630","gpcw20260630")`
+  与文件名双向自解释。⚠️ 代价:期目录**不是"某天落盘"的意思**,按日遍历的判据(RW-1)不能
+  直接拿它当交易日的键(见 工作区\原始层_20261013\设计 与 质检\原始层质检.py 的 RULES)。
+- **读取优先级**:原始层 → `_state/财务/gpcw/`(过渡缓存) → 下载。
+  原始层没有而 `_state` 有时,当作"已下载"复用并**顺手补录进原始层**(存量回填的正道)。
+- **独立校验**(原先缺):本地复用时用 `zipfile.ZipFile(...).namelist()` 验一遍,
+  坏包当场删除并重下 —— 此前的幂等键只有"源声明 hash",本地 zip 从未被独立校验过。
+- 关掉:`--no-raw` 或 `ADATA_RAW_LAYER=0`(只影响落盘,取数照常)。
 """
 # ── stdout/stderr 编码兜底（2026-09-30 CLI 审计 P0-1）─────────────────────────
 # Windows 下 stdout 为管道/文件时 Python 按 locale(cp936) 编码，打印 ✓/✗/⚠ 会
@@ -25,22 +39,133 @@ for _stream in (_sys_enc.stdout, _sys_enc.stderr):
         _stream.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
-_KNOWN_FLAGS = ('--json', '--回填', '--期', '--重建视图')   # CLI 参数白名单（2026-09-30 审计 P0-2）
+_KNOWN_FLAGS = ('--json', '--回填', '--期', '--重建视图', '--no-raw')   # CLI 参数白名单（2026-09-30 审计 P0-2）
 
-import os, sys, time, json
+import os, sys, time, json, hashlib, zipfile
+from pathlib import Path
 
 for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]:
     os.environ.pop(k, None)
 
 sys.path.insert(0, r"E:\A-data\scripts\v2")
+sys.path.insert(0, r"E:\A-data\scripts\v2\落地")     # `_原始层助手` 与落地脚本同目录
 from lakedb import LAKES, lake_attach, notify_backup                    # noqa: E402
+from _原始层助手 import set_raw, raw_state                              # noqa: E402
 
 # 2026-09-29 DuckLake 化：财务库 = ducklake_fin（catalog.db + parquet 数据）；
 # 旧 financial.duckdb 保留作回滚（ADATA_DB_MODE=legacy 可一键切回）
 FIN_DIR = LAKES["fin"].catalog.parent
 FDB = LAKES["fin"].legacy
+# ⚠️ 老下载目录 = **过渡期缓存**（2026-10-13 起真相在原始层 `parquet_v2\raw\gpcw\`）：
+#    原始层没有、这里有时，当作"已下载"复用并**顺手补录进原始层**（见 `_ensure_state_zip`）。
+#    双写观察期内两边并存；何时可删见 工作区\原始层_20261013\报告_原始层接入_20261013.md。
 DOWNDIR = r"E:\A-data\_state\财务\gpcw"
 os.makedirs(DOWNDIR, exist_ok=True)
+
+#: 原始层域（`scripts\v2\原始层.py` 的 DOMAINS 里登记的就是 gpcw）
+RAW_DOMAIN = "gpcw"
+#: 本次进程的原始层计数：{"new": 新增, "changed": 内容变化, "reuse": 原始层命中, "bad": 坏包}
+RAW_STAT = {"new": 0, "changed": 0, "reuse": 0, "bad": 0}
+
+
+def _period_of(filename: str) -> str:
+    return str(filename).replace("gpcw", "").replace(".zip", "")
+
+
+def _zip_ok(path) -> bool:
+    """本地 zip 的**独立校验**（2026-10-13 加的，补一个实测过的隐患）。
+
+    原实现的幂等键用的是**源声明的 hash**（`Affair.files()` 给的 `hash`），本地 zip
+    从来没有被独立校验过 —— 文件被截断/写坏时，只要源声明 hash 不变就会被当成
+    "已下载"直接拿去解析（`Affair.parse` 对坏包的表现取决于 mootdx 版本）。
+    这里用 `zipfile` 打开并枚举成员：目录结构坏 / CRC 表坏 / 文件被截断都过不去。
+
+    ⚠️ **不再按"<1024 B 即视为空壳"判**（2026-10-13 实测）：`_state/财务/gpcw/` 里
+    27 个 <1024 B 的文件（如 `gpcw19881231.zip` 164 B）**全是能被 `zipfile` 打开的
+    合法空壳 zip**，不是坏包。旧代码把"小"当"要重下"，白跑一次下载；现在只认
+    "zipfile 能不能打开"，空壳照旧走 `parse_period_file` → `df is None` → 记 `empty`。
+    """
+    try:
+        p = Path(path)
+        if not p.exists():
+            return False
+        with zipfile.ZipFile(p) as z:
+            z.namelist()
+        return True
+    except Exception:                                      # noqa: BLE001
+        return False
+
+
+def _land_raw(period: str, filename: str, payload: bytes, *, note: str) -> str:
+    """把**下载到的 zip 原样字节**落进原始层（域 gpcw）。
+
+    ⚠️ gpcw 的"日期"是**报告期**（如 20260630），不是运行日 ⇒ 用期当日目录、
+    标识 `gpcw<期>`（文件 `raw/gpcw/2026-06-30/gpcw20260630.gz`）。
+    返回 ""（成功）/ 原因字符串（失败，**不抛** —— 落盘失败不阻断取数）。
+    """
+    try:
+        import 原始层 as RAW
+        res = RAW.write(RAW_DOMAIN, period, f"gpcw{period}", payload,
+                        url="mootdx:Affair.fetch", params={"filename": filename,
+                                                           "period": period,
+                                                           "sha256": hashlib.sha256(payload).hexdigest()},
+                        note=f"zip-bytes x1chunk {note}")
+        if res.get("error") or res.get("skipped"):
+            return str(res.get("error") or res.get("skipped"))
+        if res.get("new"):
+            RAW_STAT["new"] += 1
+        elif res.get("changed"):
+            RAW_STAT["changed"] += 1
+        else:
+            RAW_STAT["reuse"] += 1
+        return ""
+    except Exception as e:                                  # noqa: BLE001
+        return f"{type(e).__name__}: {e}"
+
+
+def _ensure_state_zip(period: str, filename: str) -> tuple:
+    """**优先读原始层**；退化到 `_state/财务/gpcw/`；都没有才下载。
+
+    返回 `(状态, 说明)`：`state` 路径 / `raw` 路径 / `download` 需要下载 / `fail`。
+    - 原始层命中且 zip 校验通过 ⇒ 顺带把字节写回 `DOWNDIR`（双写观察期的缓存；
+      mootdx 的 `Affair.parse(downdir=...)` 要求 `<downdir>/<filename>` 存在）。
+    - 原始层没有、`DOWNDIR` 有 ⇒ 当作"已下载"复用，**顺手补录进原始层**（回填存量）。
+    - 两边都没有 / 两边都坏 ⇒ 返回 `download`（坏文件当场删掉，不留着被复用）。
+    """
+    import 原始层 as RAW
+    zp = Path(DOWNDIR) / filename
+    raw_bytes = RAW.read(RAW_DOMAIN, period, f"gpcw{period}")
+    if raw_bytes:
+        tmp = zp.with_name(zp.name + ".tmp")
+        tmp.write_bytes(raw_bytes)
+        os.replace(tmp, zp)                     # 原子恢复缓存副本
+        if _zip_ok(zp):
+            RAW_STAT["reuse"] += 1
+            return ("raw", f"{len(raw_bytes):,} B")
+        RAW_STAT["bad"] += 1
+        log(f"  {filename} 原始层那份不是有效 zip（{len(raw_bytes):,} B）—— 重下")
+        try:
+            zp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return ("download", "raw-corrupt")
+    if zp.exists():
+        if _zip_ok(zp):
+            try:
+                payload = zp.read_bytes()
+                err = _land_raw(period, filename, payload, note="state-backfill")
+                if err:
+                    log(f"  ⚠ {filename} 补录原始层失败（{err}）—— 已继续取数")
+            except OSError as e:
+                log(f"  ⚠ {filename} 补录原始层失败（{e}）—— 已继续取数")
+            return ("state", f"{zp.stat().st_size:,} B（已补录原始层）")
+        RAW_STAT["bad"] += 1
+        log(f"  {filename} 本地 zip 校验不过（{zp.stat().st_size:,} B）—— 删除重下")
+        try:
+            zp.unlink()
+        except OSError:
+            pass
+    return ("download", "")
 
 
 # ── 统一日志（2026-10-12 接入）：人读输出照旧走下面那个 print，同一条同时落盘 logs\
@@ -103,13 +228,27 @@ def import_period(con, filename, filehash, force=False):
             f"({done[0][:8]}→{filehash[:8]}),原 {done[1]:,} 行")
     t0 = time.time()
     zp = os.path.join(DOWNDIR, filename)
+    # ── 期文件来源：**原始层优先** → `_state` 缓存 → 下载（2026-10-13 原始层接入） ──
+    state, why = _ensure_state_zip(period, filename)
+    if state == "fail":
+        log(f"  {filename} FAIL 期文件不可用（{why}）")
+        con.execute("INSERT INTO fin_import_log VALUES (?,?,?,?,?,now(),?)",
+                    ("gpcw", filename, period, filehash or "", 0, "fail"))
+        return 0
     for attempt in range(3):
         try:
-            if not (os.path.exists(zp) and os.path.getsize(zp) > 1024):
+            if state == "download" or not (os.path.exists(zp) and os.path.getsize(zp) > 1024):
                 Affair.fetch(downdir=DOWNDIR, filename=filename)
+                if not (os.path.exists(zp) and os.path.getsize(zp) > 1024):
+                    raise RuntimeError(f"下载后文件仍不存在/过小（{zp}）")
+                payload = Path(zp).read_bytes()
+                err = _land_raw(period, filename, payload, note="download")
+                if err:
+                    log(f"  ⚠ {filename} 原始层落盘失败（{err}）—— 已继续取数")
             df = parse_period_file(zp)
             break
         except Exception as e:
+            state = "download"                 # 解析/校验失败 ⇒ 下一轮强制重下
             if attempt == 2:
                 log(f"  {filename} FAIL {str(e)[:80]}")
                 con.execute("INSERT INTO fin_import_log VALUES (?,?,?,?,?,now(),?)",
@@ -157,6 +296,9 @@ def rebuild_core_view(con):
 
 def main() -> int:
     import duckdb
+    if "--no-raw" in sys.argv:
+        set_raw(False)
+        log(f"原始层:关闭（{raw_state()}）")
     con = duckdb.connect()
     con.execute("SET threads=4")
     con.execute("SET memory_limit='4GB'")
@@ -219,6 +361,9 @@ def main() -> int:
         "SELECT COUNT(*) FROM fin_import_log WHERE status='fail'").fetchone()[0]
     log(f"完成:导入 {n_new} 个(其中强制重导 {n_forced} 个),"
         f"hash 跳过 {n_skip} 个(累计 fail {fail_total} 期待补)")
+    log(f"原始层 gpcw:新增 {RAW_STAT['new']} / 内容变化 {RAW_STAT['changed']} / "
+        f"命中复用 {RAW_STAT['reuse']} / 坏包重下 {RAW_STAT['bad']}"
+        f"（开关 {raw_state()}）")
 
     if n_new > 0:
         rebuild_core_view(con)
@@ -233,6 +378,7 @@ def main() -> int:
         "imported": n_new, "skipped": n_skip, "fail_total": fail_total,
         # 留痕（F-GW-03）：强制重导的计数与清单 —— 机器接口也要能看见"这次是强制重导"
         "forced": n_forced, "forced_files": sorted(forced),
+        "raw": dict(RAW_STAT), "raw_state": raw_state(),
         "elapsed_s": round(time.time() - t0),
     }, code="period_fail",
         msg=f"累计 {fail_total} 个期文件 fail(重跑本脚本或排查网络)")
