@@ -4,8 +4,19 @@
 指标口径冻结:md_tools/src/ind.rs 头注释;深度 ad-hoc 互验用 工作区\指标库_20260919\01_指标互验.py。
 NaN 边界(2026-09-27 裁定):rsi NaN=合法边界(上市首日 pc=NaN / 长期一字板 au=ad=0,全库
 ~8,162 行),rel_worst 已按 both_nan 一致处理;下游消费须自行过滤。口径冻结值回归见 T9。
+
+🔴 2026-10-13 深度审查修的口径缺陷(本判据曾连红 2 天并被误定性为"库真错"):
+   `md_tools/src/ind.rs` 于 2026-10-11(FP-01)把**日频**指标的输入改成排除停牌占位 bar
+   (`live_cond = AND vol > 0`,因为 `vol=0` 的 `o=h=l=c=前收` 占位行会把 MACD 递推填平),
+   而本判据的取数与 oracle **当时不含任何 vol 过滤** ⇒ 凡近两年有停牌日的标的(实测 382 只)
+   一律"数值超差",最差 11.3%,**全市场 338 只假红**;生产口径下真差异为 **0**(逐位 rel=0.000e+00,
+   2026-10-13 全市场 5207 只复核)。
+   现按产线同构处理:`LIVE_COND` 只对日频表(`day_adj`)加 `vol > 0`,**分钟表不过滤**
+   (ind.rs 同注:分钟级 vol=0 是盘中无成交的真实价,过滤会人为开洞)。
+   ⇒ **产线改口径时,本文件的 LIVE_COND 必须同步**;`--self-test` 专门断言这条过滤不是可有可无的
+   (未过滤 ⇒ 结论翻转),防止再次静默脱钩。
 """
-_KNOWN_FLAGS = ("--json",)   # CLI 参数白名单（2026-09-30 审计 P0-2）
+_KNOWN_FLAGS = ("--json", "--self-test")   # CLI 参数白名单（2026-09-30 审计 P0-2）
 
 import numpy as np
 import pandas as pd
@@ -28,6 +39,9 @@ WARMUP = 900
 STOCKS_FULL = ["600519.SH", "000001.SZ", "688121.SH"]   # 688121=一字板/hhv==llv 边界
 N_DATES = 3                                   # 记账对账最近 N 日
 SAMPLE_N = 20                                 # 30min 单日抽验样本数
+# 🔴 与 md_tools/src/ind.rs::live_cond 同构（日频剔停牌占位 bar；分钟表不过滤）。
+#    改这里 = 宣告与产线同步改口径，必须同时核对 ind.rs 与 T9 fixture。
+LIVE_COND = {"day_adj": " AND vol > 0"}
 
 
 def ewm(s, a):
@@ -81,7 +95,7 @@ def compare_stocks(con, freq, tab, tcol, stocks):
     for code in stocks:
         b = con.execute(
             f"SELECT CAST({tcol} AS VARCHAR) AS t, high, low, close FROM biz.{tab} "
-            f"WHERE ts_code = ? ORDER BY {tcol}", [code]).fetchdf()
+            f"WHERE ts_code = ?{LIVE_COND.get(tab, '')} ORDER BY {tcol}", [code]).fetchdf()
         o = oracle_one(b)
         o.insert(0, "t", b["t"].values)
         r = con.execute(
@@ -106,7 +120,7 @@ def compare_market_day(con, freq, tab, tcol, d):
           FROM (SELECT ts_code, {tcol}, high, low, close,
                        ROW_NUMBER() OVER (PARTITION BY ts_code ORDER BY {tcol} DESC) AS rn
                   FROM biz.{tab}
-                 WHERE {tcol} < DATE '{d}' + INTERVAL 1 DAY)
+                 WHERE {tcol} < DATE '{d}' + INTERVAL 1 DAY{LIVE_COND.get(tab, '')})
          WHERE rn <= {WARMUP} + 8
          ORDER BY ts_code, {tcol}""").fetchdf()
     g = b.groupby("ts_code", sort=False, observed=True)
@@ -149,6 +163,54 @@ def compare_market_day(con, freq, tab, tcol, d):
     mm = m[m["_merge"] == "both"]
     worst, bad = rel_worst(mm, INDS)
     return len(b), len(mm), miss, worst, bad
+
+
+def _selftest():
+    """离线负例自证（不连库、不写任何文件）。
+
+    为什么需要：本判据曾因"产线改口径、判据未同步"连红 2 天，并被误定性为"指标库真错、
+    需全量重建"（2026-10-13 深度审查）。没有负例的判据在口径漂移时是**无声的** ——
+    这里把三条前提钉成断言：① 过滤只作用于日频；② 过滤确实改变结论（不是可有可无的装饰）；
+    ③ 判据对真实偏差仍然会红。
+    """
+    out("【T6 自检】")
+    ok = True
+
+    def chk(name, cond, detail=""):
+        nonlocal ok
+        out(f"  {'✓' if cond else '✗'} {name}{('  ' + detail) if detail else ''}")
+        ok = ok and bool(cond)
+
+    chk("LIVE_COND 只作用于日频表（分钟表不过滤）",
+        LIVE_COND.get("day_adj") is not None and LIVE_COND.get("minute_30_adj") is None,
+        str(LIVE_COND))
+
+    rng = np.random.default_rng(20261013)
+    n = 900
+    close = 10.0 + np.cumsum(rng.normal(0, 0.05, n))
+    df = pd.DataFrame({"high": close * 1.01, "low": close * 0.99,
+                       "close": close, "vol": 1000.0})
+    for i in (400, 700, 880):                    # 3 个停牌占位 bar（o=h=l=c=前收, vol=0）
+        df.loc[i, ["high", "low", "close"]] = close[i - 1]
+        df.loc[i, "vol"] = 0.0
+
+    o_all = oracle_one(df)                                        # 旧路径：不过滤
+    o_live = oracle_one(df[df["vol"] > 0].reset_index(drop=True))  # 产线路径：过滤
+    d = float(np.nanmax(np.abs(o_all[INDS].to_numpy(dtype=float)[-1]
+                               - o_live[INDS].to_numpy(dtype=float)[-1])))
+    chk("vol=0 占位行确实改变末行指标（过滤不是可有可无）", d > TOL, f"末行最大差 {d:.3e}")
+
+    m_ok = pd.DataFrame({"macd_dif_o": o_live["macd_dif"],
+                         "macd_dif_r": o_live["macd_dif"]})
+    w_ok, bad_ok = rel_worst(m_ok, ["macd_dif"])
+    m_bad = pd.DataFrame({"macd_dif_o": o_live["macd_dif"],
+                          "macd_dif_r": o_live["macd_dif"] + 1e-3})
+    w_bad, bad_bad = rel_worst(m_bad, ["macd_dif"])
+    chk("无偏差 → 不判坏", not bad_ok, f"worst={w_ok:.1e}")
+    chk("注入 1e-3 偏差 → 判坏（判据能红）", bool(bad_bad), f"worst={w_bad:.1e}")
+
+    out(f"  ==> 自检 {'PASS' if ok else 'FAIL'}")
+    return ok
 
 
 def main(allow_partial=False):
@@ -250,6 +312,8 @@ if __name__ == "__main__":
     from _cli import guard_argv as _guard_argv
     _guard_argv(_KNOWN_FLAGS, __doc__, value_flags=(), command='T6 指标库',
                 allow_positional=False)
+    if "--self-test" in _sys_cli.argv:
+        _sys_cli.exit(0 if _selftest() else 1)
     verdict, notes = main()
     if "--json" in _sys_cli.argv:
         from _common import emit_verdict
