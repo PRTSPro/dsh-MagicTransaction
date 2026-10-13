@@ -280,13 +280,24 @@ def build_index(arc: dict | None = None) -> dict:
     for nm, c in sorted(g_top.items(), key=lambda x: -x[1]):
         md.append("| %s | %d |" % (nm, c))
     md += ["", "## 三、会话清单（倒序）", "",
-           "| # | 时间 | 标题 | 用户 | 助手 | 顶层 | 底层 | 主要底层 |", "|:--:|:--|:--|--:|--:|--:|--:|:--|"]
+           "| # | 时间 | 模式 | 标题 | 用户 | 助手 | 顶层 | 底层 | 主要底层 |",
+           "|:--:|:--|:--|:--|--:|--:|--:|--:|:--|"]
     for i, m in enumerate(ss, 1):
         top = ", ".join("%s×%d" % (k, v) for k, v in
                         sorted((m.get("ptc_tools") or {}).items(), key=lambda x: -x[1])[:6])
-        md.append("| %d | %s | %s | %s | %s | %s | %s | %s |"
-                  % (i, _ms2txt(m.get("createdAt") or m.get("tmin")), m.get("title") or "(无标题)",
+        md.append("| %d | %s | %s | %s | %s | %s | %s | %s | %s |"
+                  % (i, _ms2txt(m.get("createdAt") or m.get("tmin")), _preset_label(m),
+                     m.get("title") or "(无标题)",
                      m.get("n_user"), m.get("n_asst"), m.get("n_call"), m.get("n_ptc"), top))
+    n_sel = sum(1 for m in ss if m.get("preset_source") == "selected")
+    n_ses = sum(1 for m in ss if m.get("preset") and m.get("preset_source") != "selected")
+    n_none = sum(1 for m in ss if not m.get("preset"))
+    md += ["", "> **模式**：`selected` 值取自会话流 `agent-preset/selected` 事件（**权威**）；",
+           "> 带 `*` 的取自 `session` 事件（**会话创建快照**，新建会话常是创建瞬间的默认值 `PTC`，",
+           "> 而老会话（该 selected 事件出现之前）里它就是当时真实用的原生预设）⇒ 标来源、不臆断。",
+           "> 图例：开发/生产 = 本仓预设；创造/PTC/标准/极简 = DSH 原生（**`ptc` = PTC 模式，不是「未选」**）。",
+           "> 分布：selected **%d** ｜ 会话快照 **%d** ｜ 无记录 **%d** ／ 共 %d 段。"
+           % (n_sel, n_ses, n_none, len(ss))]
     md += ["", "## 四、首问预览"]
     for i, m in enumerate(ss, 1):
         if m.get("first_user"):
@@ -317,22 +328,68 @@ def _ms2txt(ms) -> str:
         return "-"
 
 
+#: DSH 预设的中文名（**原生 4 个 + 本仓 2 个**）。
+#: 原生名取自 DSH 自带 UI 文案 `dsh-client-ui-agent-preset\lib\client.js`
+#: （`presetStandardName/presetPtcName/presetMinimalName/presetCordisName`，2026-10-13 实测）。
+#: 🔴 **`ptc` 不是"未选模式/占位"** —— 它是 DSH 的 **PTC 模式**（"包含标准模式的所有能力，
+#: 更适合批量调用工具…"，2026-10-13 老板纠正 + 实测确认）。
+_PRESET_NAMES = {
+    "dev": "开发",        # 本仓（**改造自原生「创造模式」**：33/33 插件相同、只换 persona）
+    "prod": "生产",       # 本仓（dev 去掉 tool-cordis、加上 tool-presentation）
+    "cordis": "创造",     # DSH 原生
+    "ptc": "PTC",         # DSH 原生
+    "standard": "标准",   # DSH 原生
+    "minimal": "极简",    # DSH 原生
+}
+
+
+def _preset_label(m: dict) -> str:
+    """会话的**模式**标签 —— 人读。带 `*` = 该值来自**会话创建快照**（未经 selected 确认）。
+
+    数据来源（2026-10-13 实测确认）：
+    - `agent-preset/selected` 事件 → `data.agentPreset` ⇒ **权威**（用户选定/切换的那一刻）；
+    - 没有该事件时回落 `session` 事件的 `agentPreset` ⇒ **会话创建时的快照**。
+
+    ⚠️ 为什么要区分来源：**新建会话**的 `session.agentPreset` 常是 `ptc`（创建瞬间的默认值），
+    而用户随后在任务开始处选了 dev/prod —— 那种会话的 `session` 值**不代表实际模式**（要靠 selected 覆盖）。
+    但**老会话**（`agent-preset/selected` 这个事件出现之前，约 2026-10-11 前）没有 selected，
+    它们的 `session.agentPreset` 是**当时真实使用的原生预设**（实测有 `standard`/`cordis`/`ptc`）
+    ⇒ 所以**不能一律说"session 值不可信"**，只能标来源、让人自己判。
+    """
+    p = m.get("preset")
+    if not p:
+        return "?"
+    name = _PRESET_NAMES.get(p, p)
+    return name if m.get("preset_source") == "selected" else name + "*"
+
+
 def cmd_sessions(a) -> int:
     arc = _load_archive()
     ss = _sessions_sorted(arc)
     if getattr(a, "days", 0):
         cutoff = (datetime.now(CST) - timedelta(days=a.days)).timestamp() * 1000
         ss = [m for m in ss if (m.get("createdAt") or m.get("tmin") or 0) >= cutoff]
+    want = (getattr(a, "preset", "") or "").strip()
+    if want:
+        ss = [m for m in ss if (m.get("preset") or "") == want]
     total = len(ss)
     if getattr(a, "limit", 0):
         ss = ss[: a.limit]
     if not a.json:
         print("会话归档：%s    命中 %d 段（显示 %d）" % (ARCHIVE, total, len(ss)))
         rows = [[str(i), _ms2txt(m.get("createdAt") or m.get("tmin")), _short_sid(m.get("id")),
-                 str(m.get("title") or "")[:30], m.get("n_user"), m.get("n_ptc")]
+                 _preset_label(m), str(m.get("title") or "")[:30], m.get("n_user"), m.get("n_ptc")]
                 for i, m in enumerate(ss, 1)]
-        print(LOG._table([("#", True), ("时间", False), ("会话", False), ("标题", False),
-                          ("用户轮", True), ("底层调用", True)], rows))
+        print(LOG._table([("#", True), ("时间", False), ("会话", False), ("模式", False),
+                          ("标题", False), ("用户轮", True), ("底层调用", True)], rows))
+        all_ = _sessions_sorted(arc)
+        n_sel = sum(1 for m in all_ if m.get("preset_source") == "selected")
+        n_ses = sum(1 for m in all_ if m.get("preset") and m.get("preset_source") != "selected")
+        n_none = sum(1 for m in all_ if not m.get("preset"))
+        print("  模式来源：selected（权威）%d ｜ 会话快照（带 *）%d ｜ 无记录（?）%d ／ 共 %d 段"
+              % (n_sel, n_ses, n_none, len(all_)))
+        print("  图例：开发/生产 = 本仓预设 ｜ 创造/PTC/标准/极简 = DSH 原生 ｜ "
+              "* = 值来自会话创建快照（未经 selected 确认）")
     if a.json:
         _env("sessions", True, {"n": total, "shown": len(ss), "archive": str(ARCHIVE), "sessions": ss})
     return 0
@@ -983,6 +1040,7 @@ def main() -> int:
     p = sub.add_parser("sessions", help="会话清单（归档资产）")
     p.add_argument("--days", type=int, default=0)
     p.add_argument("--limit", type=int, default=40)
+    p.add_argument("--preset", default="", help="按模式过滤：dev / prod（只认 agent-preset/selected 记录）")
     p.add_argument("--json", action="store_true")
 
     p = sub.add_parser("show", help="看某段会话（归档）")

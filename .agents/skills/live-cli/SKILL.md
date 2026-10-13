@@ -50,12 +50,25 @@ whenToUse: '当用户说「实盘/操作单/今天买什么/该不该卖/持仓/
 ## 2. 命令与产物
 
 ```
-init | strategies | buy | sell | cash | positions | run | daily | freeze | sheet | reconcile | undo | report | eval | logs | doctor | snapshot | watch
+init | strategies | buy | sell | cash | positions | run | daily | freeze | sheet | reconcile | undo | report | eval | logs | doctor | snapshot | watch | market | news
 run 旗标: --strategy F --date D --pool pool:名 --account B --json --no-report --all
          --realtime [--snapshot F] [--scope held|pool|all] [--limit N]
 snapshot/watch: --strategy F [--scope held|pool|all] [--limit N] [--date D] [--json]
 eval: --strategy F [--window 20] [--backfill --days 60] [--json]
+market: [--date D] [--json]      # 市场状态一站式(水位/宽度/判读/指数/行业/量能/两融) — 实测 ~1.1s
+news:   [--days N] [--json]      # 消息面(快讯三源 → 按持仓两级关联) — 实测 ~0.6s
 ```
+
+- **`market` / `news` = 「一次给全」的两个入口**（2026-10-13 加，**优先用它们**）：
+  此前 Agent 问"现在A股状态"要 **26 次 `run_code` 逐项探查**（每次写 Python + duckdb 冷启动）
+  ⇒ 单轮 **469.5 秒**；现在 `live market` **1.1 秒**（约 400×）。同理别逐条问消息。
+  - `market` 带**判读**（普涨/分化/普跌 + 放量/缩量 + 量价背离），阈值固化在 `market.py::_regime()`
+    —— 人机共用同一口径，别自己另定阈值。
+  - `news` 是**两级关联**：**精确**（源侧标注 `symbols`）/ **可能**（标题正文含标的名称，
+    **仅提示未证实**）—— 别把后者当事实用。事实层 `~14%` 行有 symbols 属正常
+    （宏观/政策类本就不关个股；新浪源不给；东财的板块/港股已按规则丢弃）。
+  - 两者的**数据都来自盘后/定时任务**：快讯由 DSH 任务「A-data 快讯拉取」按小时抓
+    （工作日 9-15 + 17 点）；日线水位由日更 17:30 推进 ⇒ **盘中看 `market` 要留意水位日期**。
 
 - 产物:报告 `apps\live\data\reports\<账户>\<日期>\操作单.md`(人读)+ `操作单.json`(机器);
   盘中 `盘中快照_HHMM.md`;快照 `data\intraday\<YYYY-MM-DD>\<HHMM>.parquet`;

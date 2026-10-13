@@ -1964,6 +1964,28 @@ def case_EM05_minute_unit_selftest() -> list:
     ]
 
 
+def case_NW01_news_selftest() -> list:
+    """NW-01：消息面「快讯日更」的**解析口径**自检进回归网（2026-10-13 新脚本）。
+
+    为何要单列：该脚本的 `_syms` 是**关联股票**的唯一入口，而三源的格式**各不相同** ——
+    东财 `["1.688379"]`（`<market>.<code>`）· 财联社 `[{"StockID": "sz002692"}]`。
+    首版只认**纯 6 位数字** ⇒ 实测**一条都解析不出**（事实层 105 行 `symbols` 全空）；
+    自检对它**有牙**（改回只认 6 位 ⇒ rc=1）。
+    另一层理由：新脚本**不许往 `KNOWN_UNCOVERED` 里塞**（那张表只许缩小），
+    所以必须先有用例 —— 本用例即 TE-01 覆盖守门的入口（源码里出现 `LANDING / "快讯日更.py"`）。
+    """
+    import subprocess
+    mod = LANDING / "快讯日更.py"
+    r = subprocess.run([sys.executable, str(mod), "--self-test"], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
+    txt = ((r.stdout or "") + (r.stderr or "")).strip()
+    return [
+        ("NW-01 快讯日更 --self-test 全过（解析口径 22 例：东财/财联社两格式 + 不猜）",
+         r.returncode == 0 and "全部通过" in txt,
+         (txt.splitlines()[-1][:120] if txt else "")),
+    ]
+
+
 def case_EM06_eastmoney_qc_freshness() -> list:
     """EM-06：东财域质检 A6 新鲜度判据的语义进回归网（2026-10-12 门禁抓到 5,208 的假红）。
 
@@ -2173,6 +2195,7 @@ CASES = {
     "EM-03 行业分类维表（build/四判据/时点性诊断/负例）": case_EM03_industry_dim,
     "EM-04 分钟单位修正（科创板 ×100 回修 / 幂等 / --only-extra 安全阀）": case_EM04_unit_repair,
     "EM-05 写盘路径「分钟腾讯日更」自检进回归网（L7-03）": case_EM05_minute_unit_selftest,
+    "NW-01 消息面「快讯日更」解析口径自检进回归网（2026-10-13 新脚本）": case_NW01_news_selftest,
     "EM-06 东财质检 A6 新鲜度（数交易日 ≠ 数行；自检进回归网）": case_EM06_eastmoney_qc_freshness,
 }
 

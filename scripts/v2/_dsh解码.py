@@ -203,6 +203,30 @@ def scan_session(fp: str, sid: str, ws: str, keep_harness: bool) -> dict:
             meta["createdAt"] = o.get("createdAt")
             meta["origin"] = o.get("origin")
             meta["parentSession"] = o.get("parentSession")
+            # 会话创建时的**初始**预设（实测多为 "ptc"，即"还没选"）
+            meta["preset"] = o.get("agentPreset")
+        elif t == "agent-preset/selected":
+            # 🔴 **用户选定/切换的模式**（权威）—— 优先于 session 的创建快照值。
+            #
+            # DSH 预设全景（2026-10-13 实测，**别把 ptc 当"未选/占位"**）：
+            #   原生 4 个（中文名取自 DSH 自带 UI 文案 `dsh-client-ui-agent-preset/lib/client.js`）：
+            #     `standard` 标准模式 · `ptc` **PTC 模式**（"更适合批量调用工具…"）
+            #     · `minimal` 极简模式 · `cordis` **创造模式**（"编写插件、组合工具与提示词创建自己的模式"）
+            #   本仓 2 个：`dev` 开发模式（**改造自原生「创造模式」**：33/33 插件相同、只换 persona）
+            #     · `prod` 生产模式（dev 去掉 tool-cordis、加上 tool-presentation）
+            #
+            # 为什么必须优先 selected：**新建会话**的 `session.agentPreset` 是创建瞬间的默认值
+            # （实测多为 `ptc`），而用户在任务开始处选的是 dev/prod ⇒ 只看 session 会**判错模式**
+            # （实测：老板的生产会话 session=ptc / selected=prod；本开发会话 session=ptc / selected=dev）。
+            # ⚠️ 但**老会话**（该 selected 事件出现之前，约 2026-10-11 前）没有它，
+            # 那时 `session.agentPreset` 就是**当时真实用的原生预设**（实测有 standard/cordis/ptc）
+            # ⇒ 不能一律说"session 值不可信"，故 `preset_source` 显式记录来源、由人判读。
+            sel = d.get("agentPreset")
+            if sel:
+                meta["preset"] = sel
+                meta["preset_source"] = "selected"      # 显式记录来源，便于判读可靠性
+        elif t == "permission/preset":
+            meta["permission_preset"] = d.get("preset")  # danger-full-access 等（**不是**模式）
         elif t == "session/title" and not title:
             title = d.get("title")
         elif t == "user/message":
@@ -243,13 +267,30 @@ def scan_session(fp: str, sid: str, ws: str, keep_harness: bool) -> dict:
     meta.update(n_user=n_user, n_asst=n_asst, n_call=n_call, n_ptc=n_ptc, title=title,
                 first_user=first_user, ptc_tools=dict(ptc_tools), topcall_tools=dict(topcall_tools),
                 tmin=min(times) if times else None, tmax=max(times) if times else None,
+                preset=meta.get("preset"),            # dev / prod / cordis / standard / ptc(初始)
+                preset_source=meta.get("preset_source") or ("session" if meta.get("preset") else None),
                 processed_at=datetime.datetime.now(CST).isoformat(timespec="seconds"))
     return {"meta": meta, "conv": conv, "traces": traces, "ops": ops}
+
+
+def preset_label(meta: dict) -> str:
+    """模式标签（人读）：dev=开发 / prod=生产 / 其他原样 / 未知显式标出。
+
+    ⚠️ **不许把"未记录"猜成 dev 或 prod** —— 老会话没有 `agent-preset/selected` 事件，
+    猜错会让"按模式复盘"拿到错样本（比不报更坏）。
+    """
+    p = meta.get("preset")
+    if not p or p == "ptc":
+        return "未知（该会话未记录 agent-preset/selected）"
+    name = {"dev": "开发模式", "prod": "生产模式"}.get(p, p)
+    src = meta.get("preset_source")
+    return name + ("（selected）" if src == "selected" else "（初始值）")
 
 
 def conv_md(meta: dict, conv: list) -> str:
     head = ["# %s — %s%s%s" % (meta.get("title") or "(无标题)", BT, meta["id"], BT),
             "- 时间：%s ｜ 来源：%s" % (fmt_ts(meta.get("createdAt") or meta.get("tmin")), meta.get("origin") or ""),
+            "- **模式：%s**" % preset_label(meta),
             "- 用户轮：%s ｜ 助手轮：%s ｜ 顶层调用：%s ｜ 底层调用：%s"
             % (meta.get("n_user"), meta.get("n_asst"), meta.get("n_call"), meta.get("n_ptc")),
             "- 父会话：%s" % (meta.get("parentSession") or "无"), "", "## 对话记录"]

@@ -34,6 +34,8 @@ whenToUse: "当用户说「查日志/看日志/今天日更跑到哪一步/为�
 - 全部子命令 `--json` 走 envelope（追加在 stdout 末行）；退出码 0/1/2/3；
   `--keep-days 0` 显式 `bad_args`（防静默清空历史）；
 - **排障顺序**：`stats`（有没有失败/未收尾）→ `tail <run_id>`（尾部 30 条）→ `grep 关键词`。
+- 🔴 **会话有「模式」了**（dev 开发 / prod 生产；来源 = `agent-preset/selected` 事件，**不是** `session.agentPreset`）：
+  `回看.py sessions --preset prod|dev` 按模式过滤；**未记录的老会话显示 `?`，不许猜** —— 见 `references\回看模块.md` §2.1。
 
 ## 3. 判读口径（别误读）
 
