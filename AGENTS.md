@@ -416,8 +416,17 @@ PDF 只是中间物（`--keep-pdf` 才落 `_tmp\rep_pdf\`，不进快照）；
 > ② **水位判据不按周期 ⇒ 假绿**：`1m` 已到 10-13 而 `1d` 只到 10-12 ⇒ 对 `fut:1d` 判 PASS、
 > 当日日线却没有 ⇒ 报告"候选 0 只"看着像"今天没事做"、实际是"数据没到"；已改按 `fut_freq(spec)` 判。
 > 回归：`apps\live\tests\run_all.py` **PASS 20/FAIL 0**（A 股与 ETF 路径无回归）。
-> ⬜ **live 仍未做**：**4 实时快照源**（`quotes.fetch_day_bars` 是 A 股通道；期货 partial bar 必须按
-> `trading_day` 归集）· **5 台账手数语义**（A 股=股数，期货=**手数+保证金**）——
+> ⬜ **live 仍未做**：**4 实时快照源** —— ✅ **已完成（2026-10-13 接续轮，仅 `live snapshot` 面）**：
+> `apps\live\quotes_fut.py`（新浪 `nf_` 批量快照，**码必须大写 + 必须带 Referer**、GBK、44 字段、
+> 一次请求覆盖 49 合约、**源侧没有成交额**）；`quotes.fetch_day_bars` 按码分派、两域混取 fail-closed；
+> 🔴 **trading_day 自己算**（阈值 **21:00/<03:00**，**不能**用 bar 侧的 18:00 —— 快照会落在
+> 15:00~21:00 空档）+ **当前场次 = 最新快照归属**，其余按陈旧剔出（49 合约实测会算出 3 个交易日：
+> 不活跃合约 + 无夜盘品种 ⇒ 夜盘时段 36/49 在场是正常的）；CFFEX 是 50 字段另一套结构（扩域须显式分派）。
+> 实测 `cd apps && %PY% -m live snapshot --strategy strategy\examples\fut\fut_trend_ma.py --scope pool`
+> ⇒ 4/4、`sina-nf`、1 次请求、rc=0；回归 4 例进 `apps\live\tests\run_all.py`（离线夹具，**已自证能红**）；
+> 口径与坑见 `live-cli` references §10。
+> ⬜ **`run --realtime` 的期货分支仍未接**（要过 `_rt.inject_day`：A 股列契约 + ind + xdxr，期货都没有）·
+> **5 台账手数语义**（A 股=股数，期货=**手数+保证金**）——
 > ⚠️ 后者会动 `apps\live\data\live.duckdb` 的 schema/语义 ⇒ **属"不得改生产台账"的边界，
 > 只能由老板拍板**，开发者只出方案；它同时卡住 `live review`（T+1 复盘）在期货上的验证。
 > ✅ **因子层 `alpha --source fut` 已打通（2026-10-13）**：`alpha_panel.rs` 加 `DataSource::Fut`

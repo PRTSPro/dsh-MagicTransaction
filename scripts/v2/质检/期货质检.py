@@ -160,41 +160,77 @@ def f4_magnitude(con) -> tuple[str, str, list[str]]:
 
 
 def f5_ledger(con) -> tuple[str, str, list[str]]:
+    r"""F5 账本一致性 —— **口径（2026-10-13 接续轮修正）**：
+
+    ① 账本记 **`ok`** 的 (symbol,freq,日) 必须与湖内行数**逐值相等** ⇒ 不等即 FAIL；
+    ② 湖里有、账本**任何状态都没有** ⇒ **漏记**，FAIL；
+    ③ `partial` / `fail` / `empty` 只**报数**不判红 —— `partial` 是**在途**（盘中/夜盘跑过一次，
+       `logged_days` 只认 ok ⇒ 下次重取），判它红等于"**跑一次盘中质检就红一整晚**"。
+
+    🔴 修前是**不对称 join**：账本侧 `where status='ok'`、湖侧不加任何过滤 ⇒ 只要有一个交易日
+    在途，该日就落进 diff ⇒ **F5 必红**（实测 2026-10-13 21:04 盘中跑日更：`partial=156` ⇒ F5 红）。
+    这与 `加密质检` C3 当年"只看 1m"是同一类**判据构造错**，不是数据错。
+    ⚠️ 判据**没有变松**：漏记（②）与 ok 日行数不符（①）都仍然 FAIL，且 `--self-test` 两例覆盖。
+    """
     diff = con.execute("""
         with k as (
             select symbol, freq, trading_day, count(*) n from fut.fut_kline group by 1,2,3
         ), l as (
-            select symbol, freq, trade_date, sum(rows) n from fut.fut_import_log
-            where status='ok' group by 1,2,3
+            select symbol, freq, trade_date,
+                   sum(case when status='ok' then rows else 0 end) ok_rows,
+                   sum(case when status='ok' then 1 else 0 end) n_ok,
+                   count(*) n_any
+            from fut.fut_import_log group by 1,2,3
+        ), j as (
+            select coalesce(k.symbol,l.symbol) s, coalesce(k.freq,l.freq) f,
+                   coalesce(k.trading_day,l.trade_date) d,
+                   coalesce(k.n,0) kn, coalesce(l.ok_rows,0) ln,
+                   coalesce(l.n_ok,0) n_ok, coalesce(l.n_any,0) n_any
+            from k full outer join l
+              on k.symbol=l.symbol and k.freq=l.freq and k.trading_day=l.trade_date
         )
-        select coalesce(k.symbol,l.symbol) s, coalesce(k.freq,l.freq) f,
-               coalesce(k.trading_day,l.trade_date) d, coalesce(k.n,0) kn, coalesce(l.n,0) ln
-        from k full outer join l on k.symbol=l.symbol and k.freq=l.freq and k.trading_day=l.trade_date
-        where coalesce(k.n,0) <> coalesce(l.n,0)
+        -- ① 有 ok 账本行的键：湖内行数必须等于账本 ok 行数之和
+        select 'ok 日行数不符' kind, s, f, d, kn, ln from j where n_ok > 0 and kn <> ln
+        union all
+        -- ② 湖内有、账本**任何状态都没有** ⇒ 漏记
+        select '湖内有账本没有（漏记）', s, f, d, kn, 0 from j where n_any = 0
     """).fetchall()
     others = con.execute(
         "select status, count(*) from fut.fut_import_log where status <> 'ok' group by 1").fetchall()
-    det = f"账本与库内行数逐日一致" if not diff else f"不一致 {len(diff)} 组（例 {diff[:3]}）"
+    det = "账本与库内行数逐日一致（ok 日）" if not diff else f"不一致 {len(diff)} 组（例 {diff[:3]}）"
     if others:
-        det += "；非 ok 账本 " + ", ".join(f"{a}={b}" for a, b in others)
+        det += "；非 ok 账本（在途/失败，只报数） " + ", ".join(f"{a}={b}" for a, b in others)
     return ("FAIL" if diff else "PASS"), det, [str(x) for x in diff[:5]]
 
 
 def f6_main(con) -> tuple[str, str, list[str]]:
+    r"""F6 主力自洽 —— **口径（2026-10-13 接续轮修正）**：只在**最新一个交易日**上核。
+
+    🔴 修前：三条子判据都拿 `fut_main` **全部历史行**去 join `fut_contract`
+    （而后者只有**当天一份快照**，852 行 / 单一 `updated_at`）⇒ 一旦主力换月
+    （实测 PB：10-13 主力 `PB2611` 持仓 55807 ⇒ 10-14 换成 `PB2612`），
+    **陈旧行必然与当天最大值不符** ⇒ F6 假红（实测 `PB2611 54657 < 55030`）。
+    同族风险：陈旧行的合约可能已不在当天清单里 ⇒ `main_symbol 不在合约清单` 也会假红。
+
+    ⚠️ 这不是放松：**同日**比较才是"主力 = 当日持仓量最大者"的原意；
+    `fut_contract` 只留一份快照 ⇒ 历史主力**本来就无法**用当前快照验证（要验得先把
+    逐日快照累积起来，属未来工作）。判据仍能红：`test` 里 `main=True` 那条正例覆盖。
+    """
     bad: list[str] = []
+    latest = con.execute("select max(trading_day) from fut.fut_main").fetchone()[0]
     miss = con.execute("""
         select m.variety, m.main_symbol from fut.fut_main m
         left join fut.fut_contract c on c.symbol = m.main_symbol
-        where c.symbol is null
-    """).fetchall()
+        where c.symbol is null and m.trading_day = ?
+    """, [latest]).fetchall()
     if miss:
-        bad.append(f"main_symbol 不在合约清单 {len(miss)} 条（例 {miss[:2]}）")
+        bad.append(f"[{latest}] main_symbol 不在合约清单 {len(miss)} 条（例 {miss[:2]}）")
     wrongvar = con.execute("""
         select count(*) from fut.fut_main m join fut.fut_contract c on c.symbol = m.main_symbol
-        where c.variety <> m.variety
-    """).fetchone()[0]
+        where c.variety <> m.variety and m.trading_day = ?
+    """, [latest]).fetchone()[0]
     if wrongvar:
-        bad.append(f"main_symbol 品种不匹配 {wrongvar} 条")
+        bad.append(f"[{latest}] main_symbol 品种不匹配 {wrongvar} 条")
     # 主力 = 同品种持仓量最大者（当日快照口径，`rule='oi_max'`）
     notmax = con.execute("""
         with top as (
@@ -204,12 +240,13 @@ def f6_main(con) -> tuple[str, str, list[str]]:
         from fut.fut_main m
         join fut.fut_contract c on c.symbol = m.main_symbol
         join top t on t.variety = m.variety
-        where m.rule='oi_max' and c.open_interest < t.oi
-    """).fetchall()
+        where m.rule='oi_max' and c.open_interest < t.oi and m.trading_day = ?
+    """, [latest]).fetchall()
     if notmax:
-        bad.append(f"主力非持仓量最大 {len(notmax)} 条（例 {notmax[:2]}）")
+        bad.append(f"[{latest}] 主力非持仓量最大 {len(notmax)} 条（例 {notmax[:2]}）")
     n = con.execute("select count(*) from fut.fut_main").fetchone()[0]
-    return ("FAIL" if bad else "PASS"), (f"{n} 条主力映射" if not bad else "; ".join(bad)), bad
+    return ("FAIL" if bad else "PASS"), (f"{n} 条主力映射（最新 {latest} 自洽）" if not bad
+                                         else "; ".join(bad)), bad
 
 
 def f7_params(con) -> tuple[str, str, list[str]]:
@@ -314,7 +351,7 @@ def _st_con():
 
 
 def _st_env(con, *, bad_day=False, dup=False, big=False, ohlc=False, ledger=False,
-            main=False, param=False):
+            main=False, param=False, partial=False, unlogged=False, stale_main=False):
     """造一个**最小合法集**，再按开关注入一类坏数据。"""
     con.execute("DELETE FROM fut.fut_kline; DELETE FROM fut.fut_contract; DELETE FROM fut.fut_main;"
                 " DELETE FROM fut.fut_variety; DELETE FROM fut.fut_import_log")
@@ -368,17 +405,45 @@ def _st_env(con, *, bad_day=False, dup=False, big=False, ohlc=False, ledger=Fals
                         "select count(*) from fut.fut_kline where freq='5m'").fetchone()[0],
                      datetime(2026, 10, 13)])
     con.execute("DELETE FROM fut.fut_import_log WHERE rows = 0")
+    # ── 在途日（2026-10-13 接续轮加的夹具）：夜盘/盘中跑过一次 ⇒ 账本记 `partial` ──
+    #    这是**设计内的合法状态**（`logged_days` 只认 ok ⇒ 下次重取）⇒ F5 **不许**因此判红。
+    if partial:
+        # ⚠️ 夹具要点：用**日盘**时刻（09:05）而不是夜盘 21:05 —— 夜盘 21:05 归次一交易日，
+        #    写成 2026-10-14 会被 F3 正确地判红（第一版夹具就是这么错的，被自检当场抓到）。
+        con.execute("INSERT INTO fut.fut_kline VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'sina')",
+                    ["C2701.DCE", "1m", datetime(2026, 10, 14, 9, 5),
+                     date.fromisoformat("2026-10-14"), 2200.0, 2201.0, 2199.0, 2200.5,
+                     10.0, None, 1000.0, None])
+        con.execute("INSERT INTO fut.fut_import_log VALUES ('kline','C2701.DCE','1m',?,?, "
+                    "'partial',0,?,'盘中')",
+                    [date.fromisoformat("2026-10-14"), 1, datetime(2026, 10, 14, 9, 6)])
+    # 陈旧主力行（前一日换月）：**不许**拿它跟当天快照比 ⇒ F6 必须仍绿
+    if stale_main:
+        con.execute("INSERT INTO fut.fut_main VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    [date.fromisoformat("2026-10-12"), "C", "C2705.DCE", "C2701.DCE", "oi_max",
+                     None, None, None, False, datetime(2026, 10, 13)])
+    # 真漏记：湖里有行、账本**任何状态都没有** ⇒ F5 必须判红
+    if unlogged:
+        con.execute("INSERT INTO fut.fut_kline VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'sina')",
+                    ["C2701.DCE", "5m", datetime(2026, 10, 12, 9, 5),
+                     date.fromisoformat(td_ok), 2200.0, 2201.0, 2199.0, 2200.5,
+                     10.0, None, 1000.0, None])
 
 
 def self_test() -> int:
-    open_days = {"20261009", "20261012", "20261013"}
+    open_days = {"20261009", "20261012", "20261013", "20261014"}
     checks = [
         ("干净数据全过", {}, []),
         ("夜盘归属错（归当日）⇒ F3 红", {"bad_day": True}, [("F3", "FAIL")]),
         ("主键重复 ⇒ F2 红", {"dup": True}, [("F2", "FAIL")]),
         ("行数爆量/OHLC 越界 ⇒ F4 红", {"big": True, "ohlc": True}, [("F4", "FAIL")]),
         ("账本行数不一致 ⇒ F5 红", {"ledger": True}, [("F5", "FAIL")]),
+        # 2026-10-13 接续轮加的两条（一正一反，证明 F5 修正后**没变松**）：
+        ("湖内有账本没有（漏记）⇒ F5 红", {"unlogged": True}, [("F5", "FAIL")]),
+        ("在途日（账本 partial）⇒ F5 **不**判红", {"partial": True}, []),
         ("主力非持仓量最大 ⇒ F6 红", {"main": True}, [("F6", "FAIL")]),
+        # 2026-10-13 接续轮：陈旧主力行（换月后仍留在表里）**不许**误报 F6
+        ("陈旧主力行（换月前一日）⇒ F6 不判红", {"stale_main": True}, []),
         ("公司保证金低于交易所 ⇒ F7 红", {"param": True}, [("F7", "FAIL")]),
     ]
     ok_all = True
@@ -398,7 +463,8 @@ def self_test() -> int:
         ok_all = ok_all and ok
         out(f"  {'✓' if ok else '✗'} {name}：{got}" + ("" if ok else f"  ← 期望 {expect}，不符 {bad}"))
         con.close()
-    out(f"自检结论 {'PASS（7 例负例/正例全部符合预期）' if ok_all else 'FAIL'}")
+    # ⚠️ 例数**动态取**：写死数字在加用例后会变成假陈述（本轮加 3 例即踩）。
+    out(f"自检结论 {'PASS（%d 例负例/正例全部符合预期）' % len(checks) if ok_all else 'FAIL'}")
     return 0 if ok_all else 1
 
 

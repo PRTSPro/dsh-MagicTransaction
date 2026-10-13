@@ -61,6 +61,9 @@ STEP_SCRIPTS = [
     r"scripts\v2\原始层规则.py",
     r"scripts\v2\补拉原始层.py",
     r"scripts\v2\质检\原始层质检.py",
+    # ── 期货域（2026-10-13 接续轮）：独立域、独立任务（17:50），脚本面一并纳入体检 ──
+    r"scripts\v2\落地\期货日更.py",
+    r"scripts\v2\质检\期货质检.py",
 ]
 STEP_DOCS = [
     r".agents\skills\data-cli\references\日更十步.md",
@@ -84,7 +87,18 @@ EXPECT_TASKS = [
     ("夜间复核补跑", "0 22 * * *"),
     # ⚠️ 前缀要与实际标题一致（`startswith` 匹配）：本任务的标题带 `A-data ` 前缀
     ("A-data 原始层补拉", "30 3 * * *"),
+    # 🔴 期货域日更（**2026-10-13 接续轮新增**）：起因是**期货日更从来没有挂在任何任务/配方里**
+    #    —— 十步配方里 grep「期货/fut」**零命中**、6 个任务也都不跑它 ⇒ 期货库不会被自动更新。
+    #    而期货源（新浪）**每次只给固定 1023 根**（1m ≈ 4 个交易日）⇒ **当天不跑就永久丢那天的
+    #    1 分钟**（滚动窗口补不回来）。这正是本脚本存在的理由（"脚本在、任务没挂"＝静默停摆）。
+    #    时点 17:50（主任务之后）：夜盘 21:00 起归**下一交易日** ⇒ 17:50 时当天的日线/分钟已完整。
+    ("A-data 期货域日更", "50 17 * * 1-5"),
 ]
+#: 每个**独立任务**的提示词里必须点名的脚本（防治"任务在、内容被改空"）——
+#: 与 ⑤b（配方步骤的关键参数）同性质，只是作用在"独立任务"而不是"配方步骤"上。
+TASK_REQUIRED = {
+    "A-data 期货域日更": ["期货日更.py", "期货质检.py", "原始层质检.py"],
+}
 
 
 def _run(cmd: list[str]) -> tuple[int, str]:
@@ -191,6 +205,23 @@ def main() -> int:
     if ref_missing:
         fails.append("⑤ 任务提示引用了不存在的路径：\n     " + "\n     ".join(sorted(set(ref_missing))))
     info["prompt_ref_missing"] = sorted(set(ref_missing))
+
+    # ⑤b-2 独立任务的**内容点名**（2026-10-13 加）：任务挂着、提示词里却没点名关键脚本
+    #      ⇒ "任务在、内容空转"（与 ⑤b 同性质）。现只登记期货域日更这一条。
+    task_missing: list[str] = []
+    for name, kws in TASK_REQUIRED.items():
+        hit = [t for t in tasks if t.get("title", "").startswith(name)]
+        if not hit:
+            continue                      # 任务缺失已由 ④ 报，这里不重复
+        pr = hit[0].get("prompt", "")
+        for kw in kws:
+            if kw not in pr and (kw.endswith(".py") and kw[:-3] in pr):
+                continue
+            if kw not in pr:
+                task_missing.append(f"{name} 提示未点名 `{kw}`")
+    if task_missing:
+        fails.append("⑤b-2 独立任务提示缺关键脚本：" + "；".join(task_missing))
+    info["task_required_missing"] = task_missing
 
     # ⑥ 步骤覆盖：配方（日更十步.md）步骤表里的每个步骤标记，必须出现在**任务提示**里
     #    2026-10-10 加：起因是当天配方新增 **⑥c ETF 日线**（`ETF日更.py`），而两条 DSH 任务提示
