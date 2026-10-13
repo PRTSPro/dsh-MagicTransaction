@@ -425,12 +425,27 @@ impl FutStore {
                         "bad_args: {sym} 的 fee_mode={mode_s:?} 无法识别（只认 by_lot|by_amount）"
                     )
                 })?;
+                // 🔴 **费率 NULL 必须在引擎侧也给出可读的 bad_args**（2026-10-13 接续轮）：
+                // 原先用非 `Option` 的 `r.get::<f64>` 读 `fee_open`/`fee_close` ⇒ NULL 时报的是
+                // **duckdb 底层错误** `Invalid column type Null at index: 4, name:
+                // CAST(fee_open AS "DOUBLE")` + **rc=3（内部错误）**，读的人根本看不出
+                // "缺手续费率、去补 `fut_variety`"（本仓反复吃过的"报错指向错方向"）。
+                // 装配器守卫已同步收紧（`_SPEC_GAP_SQL` 对 by_lot/by_amount 都判），
+                // 这里是**纵深防御**：引擎也被测试与其它调用方直接调用。
+                let fee_open: f64 = r
+                    .get::<_, Option<f64>>(4)
+                    .map_err(|e| format!("error: {sym} 读 fee_open 失败: {e}"))?
+                    .ok_or_else(|| fee_gap_msg(&sym, "fee_open", "手续费率"))?;
+                let fee_close: f64 = r
+                    .get::<_, Option<f64>>(5)
+                    .map_err(|e| format!("error: {sym} 读 fee_close 失败: {e}"))?
+                    .ok_or_else(|| fee_gap_msg(&sym, "fee_close", "手续费率（平昨档）"))?;
                 let spec = FutSpec::new(
                     r.get(1).map_err(|e| format!("error: {e}"))?,
                     r.get(2).map_err(|e| format!("error: {e}"))?,
                     r.get(3).map_err(|e| format!("error: {e}"))?,
-                    r.get(4).map_err(|e| format!("error: {e}"))?,
-                    r.get(5).map_err(|e| format!("error: {e}"))?,
+                    fee_open,
+                    fee_close,
                     r.get::<_, Option<f64>>(6).unwrap_or(None),
                     fee_mode,
                 );
@@ -762,6 +777,17 @@ pub fn run(store: &FutStore, cfg: &FutCfg) -> Result<FutSummary, String> {
         open_symbols,
         unmodeled,
     })
+}
+
+/// 规格表**费率缺档**的可读报错（`bad_args` 级：这是数据/输入问题，不是内部错误）。
+fn fee_gap_msg(sym: &str, col: &str, what: &str) -> String {
+    format!(
+        "bad_args: {sym} 的 `{col}` 为空 ⇒ **缺{what}**。期货没有手续费率就算不出净收益，\
+         本仓 fail-closed（**绝不按 0 糊** —— 那会得到「能跑、指标自洽、但全错」的回测）。\
+         三条出路：① 把费率补进 `ducklake_fut.fut_variety`（正本 `scripts\\v2\\期货规则.py::SPEC`，\
+         口径锚点必须来自交易所/公司公开页）；② 换参数齐备的品种；\
+         ③ 研究场景手工造 `--specs` 并在结论里写明是**假设值**。"
+    )
 }
 
 /// 执行一条决策（目标方向协议 + `reduce_only` + 手数/比例两种数量口径）
@@ -1291,6 +1317,37 @@ mod tests {
         let (b, d, s) = fixture(&dir, &bars, &dec, &specs);
         let e = FutStore::open(&b, &d, &s).expect_err("缺规格必须拒跑");
         assert!(e.contains("没有规格"), "{e}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 🔴 **费率缺档必须报成可读的 `bad_args`**（2026-10-13 接续轮）：
+    /// 原先读 NULL 的 `fee_open` 会抛 **duckdb 底层错误**
+    /// （`Invalid column type Null at index: 4, name: CAST(fee_open AS "DOUBLE")`）+ rc=3，
+    /// 读的人看不出"缺费率、去补 fut_variety" —— 报错方向错比没报错更坏。
+    /// 实测触发源：真库 `RB`（`by_amount` + 三档费率全 NULL，全库唯一）。
+    #[test]
+    fn null_fee_rate_is_readable_bad_args_not_duckdb_error() {
+        let dir = tmpdir("null_fee");
+        let bars = [
+            "'T1.X','2026-10-13 09:00:00','20261013',3000.0,3010.0,2990.0,3000.0,10.0,true",
+            "'T1.X','2026-10-13 09:01:00','20261013',3000.0,3010.0,2990.0,3005.0,10.0,true",
+        ];
+        let dec = ["'T1.X','2026-10-13 09:00:00','buy',1,NULL,false,0"];
+        for tag in ["by_amount", "by_lot"] {
+            // fee_open/fee_close = NULL；fee_close_today 也 NULL（合法：平今缺档）
+            let specs = [&format!("'T1.X',10.0,1.0,0.10,NULL,NULL,NULL,'{tag}'")[..]];
+            let (b, d, s) = fixture(&dir, &bars, &dec, &specs);
+            let e = FutStore::open(&b, &d, &s).expect_err("缺费率必须拒跑");
+            assert!(
+                e.contains("缺手续费率"),
+                "{tag}: 文案要指名缺什么；实得 {e}"
+            );
+            assert!(e.contains("fut_variety"), "{tag}: 要指出补哪儿；实得 {e}");
+            assert!(
+                !e.contains("Invalid column type"),
+                "{tag}: 不该漏底层 duckdb 错误"
+            );
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 
