@@ -458,6 +458,31 @@ def fut_freq(spec: Any) -> str:
     return f
 
 
+#: 期货规格**缺项判据**（唯一正本；装配器守卫与测试共用同一段 SQL，防两处漂移）。
+#: `{src}` = 规格表的 SQL 源（如 `read_parquet('...')`）。
+#: ⚠️ 费率（`fee_open`/`fee_close`）**对两种 fee_mode 都是必填**：`by_lot` 按手、
+#: `by_amount` 按成交额万分之几，缺了就算不出净收益；`fee_close_today` 可为 NULL
+#: （= 平今缺档，引擎退回平昨并标 `fee_approx`）。
+_SPEC_GAP_SQL = """
+    SELECT symbol,
+           CASE WHEN multiplier  IS NULL THEN '乘数 ' ELSE '' END ||
+           CASE WHEN price_tick  IS NULL THEN 'tick ' ELSE '' END ||
+           CASE WHEN margin_rate IS NULL THEN '保证金率 ' ELSE '' END ||
+           CASE WHEN coalesce(fee_mode,'') = '' THEN 'fee_mode ' ELSE '' END ||
+           CASE WHEN fee_open IS NULL OR fee_close IS NULL THEN '手续费 ' ELSE '' END
+           AS missing
+    FROM {src}
+    WHERE multiplier IS NULL OR price_tick IS NULL OR margin_rate IS NULL
+       OR coalesce(fee_mode, '') = ''
+       OR fee_open IS NULL OR fee_close IS NULL
+    ORDER BY 1"""
+
+
+def spec_gaps(con, specs_src: str) -> list:
+    """规格表里**参数缺项**的 `(symbol, 缺失清单)` 列表（守卫与测试共用同一判据）。"""
+    return con.execute(_SPEC_GAP_SQL.format(src=specs_src)).fetchall()
+
+
 def materialize_bars_fut(strat, out_dir: Path, *,
                          period: tuple[str | None, str | None] | None = None,
                          freq: str = FUT_DEFAULT_FREQ,
@@ -573,23 +598,16 @@ def materialize_bars_fut(strat, out_dir: Path, *,
         # 🔴 **规格完整度前置校验**（2026-10-13 实测暴露）：引擎对缺参数 fail-closed，
         # 但它的报错只点一个合约名（`CS0.DCE 的 fee_mode="" 无法识别`），用户分不清是
         # "数据没抓到"还是"填错了"。这里**提前**把缺项逐项列出来。
-        # 实测：全库 82 品种里 **75 个 fee_mode 为空**（只有 7 个抓到源参数），
+        # 实测：全库 82 品种里 **73 个 fee_mode 为空**（9 个非空、其中 RB 费率缺 ⇒ 实际可跑 8 个），
         # 1 万元档主池 5 个品种里 **CS/RM 缺 tick + 手续费** ⇒ 它们跑不了回测，
         # 不是引擎苛刻 —— 没有手续费率就算不出净收益（按 0 糊 = 假结论）。
-        bad_spec = con.execute(f"""
-            SELECT symbol,
-                   CASE WHEN multiplier  IS NULL THEN '乘数 ' ELSE '' END ||
-                   CASE WHEN price_tick  IS NULL THEN 'tick ' ELSE '' END ||
-                   CASE WHEN margin_rate IS NULL THEN '保证金率 ' ELSE '' END ||
-                   CASE WHEN coalesce(fee_mode,'') = '' THEN 'fee_mode ' ELSE '' END ||
-                   CASE WHEN fee_mode = 'by_lot'
-                             AND (fee_open IS NULL OR fee_close IS NULL) THEN '手续费 ' ELSE '' END
-                   AS missing
-            FROM read_parquet({_q(specs_w)})
-            WHERE multiplier IS NULL OR price_tick IS NULL OR margin_rate IS NULL
-               OR coalesce(fee_mode, '') = ''
-               OR (fee_mode = 'by_lot' AND (fee_open IS NULL OR fee_close IS NULL))
-            ORDER BY 1""").fetchall()
+        # 🔴 **费率缺档判据必须对** `by_lot` **和** `by_amount` **都成立**（2026-10-13 接续轮实测修正）：
+        # 原先只覆盖 `by_lot`，于是 **RB 这种 `by_amount` + 三档费率全 NULL** 的规格**能过守卫**，
+        # 一路走到引擎深处才炸 —— 实测报的是 **duckdb 的底层错误**
+        # `Invalid column type Null at index: 4, name: CAST(fee_open AS "DOUBLE")` + **rc=3（内部错误）**，
+        # **指不出"去补 fut_variety 的费率"**（本仓反复吃过的"报错指向错方向"）。
+        # ⚠️ 好消息：引擎**没有**按 0 收费（不是"静默免费"，是 fail-closed）—— 但错误的**位置与文案**都要修。
+        bad_spec = spec_gaps(con, f"read_parquet({_q(specs_w)})")
         # `fut_main`（逐日主力/次主力映射）在本窗口的覆盖天数 —— 真实合约的 `in_universe`
         # 完全依赖它（见下方 fail-closed 守卫）。
         n_main, mn_main, mx_main = con.execute(
@@ -643,8 +661,9 @@ def materialize_bars_fut(strat, out_dir: Path, *,
             raise BadArgs(
                 f"期货规格表有**参数缺失**：{_det}。\n"
                 f"成因是**数据层缺口**（不是引擎苛刻）：`ducklake_fut.fut_variety` 目前只有少数"
-                f"品种抓到了交易所/公司参数页（实测 82 个品种里 75 个 `fee_mode` 为空，"
-                f"1 万元档主池 5 个品种里 CS/RM 缺 tick + 手续费）。\n"
+                f"品种抓到了交易所/公司参数页（**精确口径 2026-10-13 实测**：82 个品种里"
+                f"`fee_mode` 非空只有 9 个、其中 **RB 费率三档全空 ⇒ 实际可跑 8 个**；"
+                f"`price_tick` 只有 10 个品种有值；⚠️ 其余 73 行是**空串不是 NULL**）。\n"
                 f"没有手续费率/乘数/保证金率就算不出净收益 —— 本仓 fail-closed，**绝不按 0 糊**。\n"
                 f"三条出路：① 换参数齐备的品种（当前 1 万元档可跑的是 C / FG / SA）；"
                 f"② 补 `scripts\\v2\\落地\\期货日更.py` 的参数抓取（看 `fut_variety.fee_src` "

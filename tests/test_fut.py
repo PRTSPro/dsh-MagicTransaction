@@ -36,6 +36,7 @@ from strategy.sources import (  # noqa: E402
     fut_freq,
     is_fut_spec,
     materialize_bars_fut,
+    spec_gaps,
 )
 from strategy.universe import fut_symbols_of, validate_universe  # noqa: E402
 
@@ -308,6 +309,33 @@ if _dfiles:
         _later = [t for t in _hit if str(t.get("trading_day")) > str(t.get("decision_time"))[:10].replace("-", "")]
         ok("成交落在决策日之后（next_open 口径）", len(_later) == len(_hit),
            f"{len(_later)}/{len(_hit)}")
+
+# ---------------------------------------------------------------------------
+# == 8. 规格**缺项判据**（`sources._SPEC_GAP_SQL`，2026-10-13 接续轮）==
+# ---------------------------------------------------------------------------
+# 为什么单列：装配器守卫**曾经只覆盖 `by_lot`** ⇒ `by_amount` + 费率全 NULL（**真库 RB 的现状，
+# 全库唯一**）能**过守卫**，一路走到引擎深处才炸——实测报的是 duckdb 底层错误
+# `Invalid column type Null at index: 4, name: CAST(fee_open AS "DOUBLE")` + **rc=3（内部错误）**，
+# 指不出"去补 fut_variety 的费率"（报错指向错方向比没报错更坏）。
+# 判据用**同一段 SQL**（正本）在合成规格表上跑，避免与守卫两处漂移。
+import tempfile as _tf                                          # noqa: E402
+_SP = Path(_tf.mkdtemp()) / "specs_gap.parquet"
+_c5 = duckdb.connect()
+_c5.execute("CREATE TABLE s(symbol VARCHAR, multiplier DOUBLE, price_tick DOUBLE, "
+            "margin_rate DOUBLE, fee_open DOUBLE, fee_close DOUBLE, "
+            "fee_close_today DOUBLE, fee_mode VARCHAR)")
+_c5.execute("""INSERT INTO s VALUES
+    ('A.X',10.0,1.0,0.10,NULL,NULL,NULL,'by_amount'),
+    ('B.X',10.0,1.0,0.10,1.0,1.0,NULL,'by_lot'),
+    ('C.X',10.0,1.0,0.10,NULL,NULL,NULL,'by_lot'),
+    ('D.X',10.0,NULL,0.10,1.0,1.0,NULL,'by_lot')""")
+_c5.execute(f"COPY s TO '{_SP.as_posix()}' (FORMAT PARQUET)")
+_gaps = dict(spec_gaps(_c5, f"read_parquet('{_SP.as_posix()}')"))
+ok("by_amount 缺费率**也**判缺项（曾是缺口 ⇒ RB 能过守卫）",
+   "A.X" in _gaps and "手续费" in _gaps["A.X"], str(_gaps))
+ok("by_lot 缺费率判缺项（既有行为）", "C.X" in _gaps, str(_gaps))
+ok("缺 tick 仍判缺项", "D.X" in _gaps and "tick" in _gaps["D.X"], str(_gaps))
+ok("费率齐备的不报缺项（不误报）", "B.X" not in _gaps, str(_gaps))
 
 print(f"\n结果：PASS={PASS} FAIL={FAIL}")
 sys.exit(1 if FAIL else 0)
