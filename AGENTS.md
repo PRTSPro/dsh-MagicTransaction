@@ -462,14 +462,21 @@ PDF 只是中间物（`--keep-pdf` 才落 `_tmp\rep_pdf\`，不进快照）；
 > 🔴 **容量诊断在期货上不可用**（无成交额、无市值 ⇒ `cap_adv_median`/`neut_resid_corr_max` 全 NaN，
 > 「能装多少钱」目前答不了）· `gtja191_054` 前 5% 样本贡献 109% 收益 ⇒ 只登记不上线。
 > 留痕：`alpha note --tag fut` 6 条（4 usable / 2 watch）+ `报告\因子\` 8 个 run。
-> ⬜ **仍剩**：换月真数据验证 —— ✅ **脚本已就位、真换月已发生，但被参数缺口挡住**（详见
-> `.agents/docs/期货域.md` §11）：`fut_main` 实测 `PB` 品种 `PB2611.SHFE`(20261013)→`PB2612.SHFE`(20261014)
-> **第一次真实换月**；新资产 `scripts\v2\质检\期货换月对拍.py`（5 条判据含"连续码不产生 roll"的反向对照，
-> 自足补 bar）——但 **PB 缺 `price_tick`/`fee_mode`** ⇒ 装配器 fail-closed ⇒ 脚本以 **rc=2「没条件验」**
-> 显式报出（与 rc=1 判据失败刻意区分）。解除阻塞 = 补 PB 参数（口径锚点须外部证据）。
-> 🟢 顺手验证 SHFE 一条可用通道（给参数抓取器）：
-> `https://www.shfe.com.cn/data/busiparamdata/future/ContractDailyTradeArgument<YYYYMMDD>.dat`
-> **HTTP 200**，逐合约给保证金率/涨跌停比（实测 `pb2611`/`pb2612` 均 11%）——tick 与手续费不在此端点。
+> ✅ **换月真数据验证已跑通（2026-10-13 第 5 轮）—— 且顺手修掉一个"规则在真数据上永不触发"的缺陷**：
+> `scripts\v2\质检\期货换月对拍.py` 实测 PB2611→PB2612（20261013→20261014，5m）**11 条判据全绿 rc=0**
+> （含"连续码不产生 roll"的反向对照）。🔴 **根因**：装配器把 `in_universe` 定义为**主力∪次主力**
+> （策略要的"可交易集合"），而真库换月当天旧主力**立刻降为次主力** ⇒ `in_universe` **仍为 True**
+> ⇒ 引擎原规则「掉出 `in_universe` ⇒ 平旧仓（`action=roll`）」**在真数据上一次都不触发**
+> （全库仅 2 次主力切换 SS/PB 无一例外；单测因合成数据直接翻 `in_universe` 而一直绿）。
+> **修法**：装配器新增 **`is_main`** 列（主力专属；连续码恒 TRUE），引擎按 `is_main` 判换月并
+> **缺列时回退旧口径**（逐位不变 + `fut.unmodeled` 显式提示）；回归 2 例
+> （`roll_uses_is_main_not_in_universe` / `roll_without_is_main_column_keeps_legacy_semantics`）+
+> **自证能红**（退回旧口径 ⇒ 前者 FAILED）+ 策略层钉子 `test_fut.py` §9（两列必须都在，**64 例**全绿）。
+> 口径与证据见 `.agents/docs/期货域.md` §12.7、陷阱见 已知陷阱「规则那一维必须真的会翻」。
+> ⚠️ 该次运行用 `--assume-specs`（PB 真库仍缺 tick/费率）：乘数 5 吨/手、tick 5 元/吨有出处（SHFE 铅合约页），
+> **费率为判别假设值** ⇒ **验的是换月机制，不验成本数值**；装配器把覆盖内容如实回报在 `meta["assumed_specs"]`，
+> **生产路径永不传**该参数。⬜ **仍剩**：PB 的**费率**（SHFE 收费标准页是 Vue 现拉、无 `.dat`；
+> 下一步走官方公告文本）；`run --realtime` 期货分支。
 > ⬜ 台账手数语义 —— **方案已写好等拍板**：`工作区\期货接续_20261013\方案_live台账手数语义_20261013.md`
 > （现状逐处行号 + 三方案 + 推荐"只加列不回填"+ 前两步不需拍板）。
 > ✅ **状态三件套 `state_fut` 已打通（2026-10-13 接续轮）**：新模块 `apps\strategy_rs\src\state_fut.rs`

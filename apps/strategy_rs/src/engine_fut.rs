@@ -194,7 +194,7 @@ pub struct FutSummary {
     pub unmodeled: Vec<String>,
 }
 
-/// 一行 bars（期货版：比 A 股/加密多 `trading_day`，可选 `in_universe`）
+/// 一行 bars（期货版：比 A 股/加密多 `trading_day`，可选 `in_universe`，可选 `is_main`）
 #[derive(Debug, Clone)]
 struct FutBar {
     symbol: String,
@@ -206,6 +206,11 @@ struct FutBar {
     close: f64,
     vol: f64,
     in_universe: bool,
+    /// **主力标记**（2026-10-13 接续轮新增，可选列）。
+    /// `None` = bars 没这列 ⇒ 换月判定**回退旧口径**（按 `in_universe`），行为逐位不变。
+    /// 起因：真库换月当天旧主力立刻变**次主力** ⇒ `in_universe` 仍 True ⇒ 旧口径的换月
+    /// **一次都不触发**（实测 PB 20261014）—— 装配器现已输出本列，见 `sources.materialize_bars_fut`。
+    is_main: Option<bool>,
 }
 
 /// 一条决策
@@ -229,7 +234,10 @@ pub struct FutStore {
     bars: HashMap<String, Vec<FutBar>>,
     decisions: HashMap<String, Vec<FutDecision>>,
     pub specs: SpecTable,
+    /// bars 是否带 `in_universe` 列（构造时探测；供 `unmodeled` 提示用）
     pub universe_col: bool,
+    /// bars 是否带 `is_main` 列（2026-10-13 接续轮新增；缺列 ⇒ 换月回退旧口径）
+    pub main_col: bool,
 }
 
 fn harden(con: &Connection) {
@@ -320,7 +328,20 @@ impl FutStore {
             ));
         }
         let universe_col = bcols.iter().any(|x| x == "in_universe");
-        let vcol = if universe_col { ", in_universe" } else { "" };
+        let main_col = bcols.iter().any(|x| x == "is_main");
+        let mut vcol = String::new();
+        if universe_col {
+            vcol.push_str(", in_universe");
+        }
+        if main_col {
+            vcol.push_str(", is_main");
+        }
+        let uni_ix = if universe_col { Some(8) } else { None };
+        let main_ix = if main_col {
+            Some(8 + usize::from(universe_col))
+        } else {
+            None
+        };
 
         // ① bars
         let mut bars: HashMap<String, Vec<FutBar>> = HashMap::new();
@@ -343,12 +364,16 @@ impl FutStore {
                     low: r.get(5).map_err(|e| format!("error: {e}"))?,
                     close: r.get(6).map_err(|e| format!("error: {e}"))?,
                     vol: r.get(7).map_err(|e| format!("error: {e}"))?,
-                    in_universe: if universe_col {
-                        r.get::<_, Option<bool>>(8)
+                    in_universe: match uni_ix {
+                        Some(i) => r
+                            .get::<_, Option<bool>>(i)
                             .unwrap_or(Some(true))
-                            .unwrap_or(true)
-                    } else {
-                        true
+                            .unwrap_or(true),
+                        None => true,
+                    },
+                    is_main: match main_ix {
+                        Some(i) => r.get::<_, Option<bool>>(i).unwrap_or(None),
+                        None => None,
                     },
                 };
                 bars.entry(sym).or_default().push(bar);
@@ -481,6 +506,7 @@ impl FutStore {
             decisions,
             specs,
             universe_col,
+            main_col,
         })
     }
 
@@ -567,8 +593,15 @@ pub fn run(store: &FutStore, cfg: &FutCfg) -> Result<FutSummary, String> {
         }
         prev_time = bar.time.clone();
 
-        // ② 换月/退市：合约掉出 universe 且仍有仓 ⇒ 以本 bar 开盘平掉（记 action=roll）
-        if cfg.roll_close && !bar.in_universe && pf.positions.contains_key(&sym) {
+        // ② 换月/退市：合约**掉出主力**且仍有仓 ⇒ 以本 bar 开盘平掉（记 action=roll）
+        //    🔴 判据 = `is_main`（有该列时）；缺列回退 `in_universe`（旧口径，行为逐位不变）。
+        //    为什么不能只用 `in_universe`：装配器把它定义为**主力∪次主力**，而真库换月当天
+        //    旧主力**立刻变次主力**（实测 PB 20261014）⇒ 旧口径的换月**在真数据上永不触发**。
+        let left_main = match bar.is_main {
+            Some(m) => !m,
+            None => !bar.in_universe,
+        };
+        if cfg.roll_close && left_main && pf.positions.contains_key(&sym) {
             let lots = pf.positions[&sym].total_lots();
             let dir = pf.positions[&sym].dir;
             let before = pf.trades.len();
@@ -591,7 +624,11 @@ pub fn run(store: &FutStore, cfg: &FutCfg) -> Result<FutSummary, String> {
                     fee_approx: t.fee_approx,
                     close_today: t.close_today,
                     pnl: t.pnl,
-                    note: "合约掉出 in_universe ⇒ 换月平仓（主力切换）".into(),
+                    note: match bar.is_main {
+                        Some(_) => "合约掉出**主力**（`is_main` 落下）⇒ 换月平仓".into(),
+                        None => "合约掉出 in_universe ⇒ 换月平仓（旧口径；bars 无 is_main 列）"
+                            .to_string(),
+                    },
                 });
             }
         }
@@ -750,6 +787,14 @@ pub fn run(store: &FutStore, cfg: &FutCfg) -> Result<FutSummary, String> {
     if !store.universe_col && cfg.roll_close {
         unmodeled.push(
             "bars 无 `in_universe` 列 ⇒ **换月平仓未生效**（主力切换时旧仓位会一直持有）".into(),
+        );
+    }
+    if store.universe_col && !store.main_col && cfg.roll_close {
+        unmodeled.push(
+            "bars 无 `is_main` 列 ⇒ 换月按**旧口径**判（合约掉出 `in_universe` = 主力∪次主力）。\
+             ⚠️ 真库换月当天旧主力常立刻变次主力 ⇒ 该口径**可能一次都不触发**；\
+             装配器（`sources.materialize_bars_fut`）现已输出 `is_main`，请用它重跑。"
+                .into(),
         );
     }
     if cfg.slippage_ticks == 0.0 {
@@ -998,16 +1043,29 @@ mod tests {
         dec: &[&str],
         specs: &[&str],
     ) -> (String, String, String) {
+        fixture_cols(
+            dir,
+            "ts_code, time, trading_day, open, high, low, close, vol, in_universe",
+            bars,
+            dec,
+            specs,
+        )
+    }
+
+    /// 同上，但 bars 的列清单可自定义（用于**可选列**场景，如 2026-10-13 新增的 `is_main`）
+    fn fixture_cols(
+        dir: &std::path::Path,
+        bars_cols: &str,
+        bars: &[&str],
+        dec: &[&str],
+        specs: &[&str],
+    ) -> (String, String, String) {
         let con = C2::open_in_memory().unwrap();
         let b = dir.join("bars.parquet");
         let d = dir.join("decisions.parquet");
         let s = dir.join("specs.parquet");
         for (path, cols, body) in [
-            (
-                &b,
-                "ts_code, time, trading_day, open, high, low, close, vol, in_universe",
-                bars,
-            ),
+            (&b, bars_cols, bars),
             (
                 &d,
                 "ts_code, time, action, qty, frac, reduce_only, step",
@@ -1302,6 +1360,69 @@ mod tests {
         assert!((roll.price - 3050.0).abs() < 1e-9);
         assert!((roll.pnl - 500.0).abs() < 1e-9, "{}", roll.pnl);
         assert_eq!(sum.open_positions, 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 🔴 **真数据实测出来的那条**（2026-10-13 第 5 轮）：换月当天旧主力**立刻变次主力**
+    /// ⇒ `in_universe`（主力∪次主力）仍为 True。所以换月必须看 **`is_main`**：
+    /// 本用例里 `in_universe` 全程 True 而 `is_main` 第 2 日落下 ⇒ 仍要换月平仓。
+    #[test]
+    fn roll_uses_is_main_not_in_universe() {
+        let dir = tmpdir("roll_main");
+        let bars = [
+            // ts_code,time,trading_day,o,h,l,c,vol,in_universe,is_main
+            "'T1.X','2026-10-13 09:00:00','20261013',3000.0,3000.0,3000.0,3000.0,1.0,true,true",
+            "'T1.X','2026-10-13 09:01:00','20261013',3000.0,3000.0,3000.0,3000.0,1.0,true,true",
+            // 换月日：**仍在 universe（次主力），但不是主力了**
+            "'T1.X','2026-10-14 09:00:00','20261014',3050.0,3050.0,3050.0,3050.0,1.0,true,false",
+        ];
+        let dec = ["'T1.X','2026-10-13 09:00:00','buy',1,NULL,false,0"];
+        let (b, d, s) = fixture_cols(
+            &dir,
+            "ts_code, time, trading_day, open, high, low, close, vol, in_universe, is_main",
+            &bars,
+            &dec,
+            &spec_row(),
+        );
+        let store = FutStore::open(&b, &d, &s).unwrap();
+        assert!(store.universe_col && store.main_col);
+        let mut cfg = FutCfg::default();
+        cfg.slippage_ticks = 0.0;
+        let sum = run(&store, &cfg).unwrap();
+        let roll = sum
+            .trades
+            .iter()
+            .find(|t| t.action == "roll")
+            .expect("`is_main` 落下就必须换月（哪怕 in_universe 还是 True）");
+        assert!((roll.price - 3050.0).abs() < 1e-9);
+        assert!(roll.note.contains("主力"), "{}", roll.note);
+        assert_eq!(sum.open_positions, 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 反向：**没有** `is_main` 列时，旧口径（`in_universe`）必须仍然生效且行为一致
+    /// —— 这是"加列不改旧行为"的可证伪判据。
+    #[test]
+    fn roll_without_is_main_column_keeps_legacy_semantics() {
+        let dir = tmpdir("roll_legacy");
+        let bars = [
+            // 仍在 universe（True）但**没有 is_main 列** ⇒ 不该换月（旧口径本来就不触发）
+            "'T1.X','2026-10-13 09:00:00','20261013',3000.0,3000.0,3000.0,3000.0,1.0,true",
+            "'T1.X','2026-10-13 09:01:00','20261013',3000.0,3000.0,3000.0,3000.0,1.0,true",
+            "'T1.X','2026-10-14 09:00:00','20261014',3050.0,3050.0,3050.0,3050.0,1.0,true",
+        ];
+        let dec = ["'T1.X','2026-10-13 09:00:00','buy',1,NULL,false,0"];
+        let (b, d, s) = fixture(&dir, &bars, &dec, &spec_row());
+        let store = FutStore::open(&b, &d, &s).unwrap();
+        assert!(store.universe_col && !store.main_col);
+        let mut cfg = FutCfg::default();
+        cfg.slippage_ticks = 0.0;
+        let sum = run(&store, &cfg).unwrap();
+        assert!(
+            !sum.trades.iter().any(|t| t.action == "roll"),
+            "旧口径下不应换月"
+        );
+        assert_eq!(sum.open_positions, 1, "旧口径：仓位一直持有");
         std::fs::remove_dir_all(&dir).ok();
     }
 

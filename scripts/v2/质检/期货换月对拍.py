@@ -87,10 +87,15 @@ def need_bars(con, syms: list, d0: str, d1: str) -> bool:
     return all(have(s) for s in syms)
 
 
-def run_engine(con, syms: list, d0: str, d1: str, dec_rows: list, tag: str) -> dict:
-    """装配 bars（真库）+ 手造决策 + 跑引擎；返回引擎 --json 输出。"""
+def run_engine(con, syms: list, d0: str, d1: str, dec_rows: list, tag: str,
+               spec_override: dict | None = None) -> dict:
+    """装配 bars（真库）+ 手造决策 + 跑引擎；返回引擎 --json 输出。
+
+    `spec_override` 透传给装配器（`--assume-specs` 时非空；见 main 里的说明）。
+    """
     strat = SimpleNamespace(config={"universe": [f"fut:{','.join(syms)}"], "period": [d0, d1]})
-    bars, meta = sources.materialize_bars_fut(strat, OUT / tag, freq=FREQ)
+    bars, meta = sources.materialize_bars_fut(strat, OUT / tag, freq=FREQ,
+                                              spec_override=spec_override)
     specs = meta["specs"]
     c = duckdb.connect()
     c.execute("CREATE TABLE d (ts_code VARCHAR, time VARCHAR, action VARCHAR, qty BIGINT,"
@@ -133,8 +138,33 @@ def main(argv: list[str]) -> int:
     #    换月验证会被"参数抓取器"那个大缺口挡住。这里把它做成**显式状态**（rc=2 + 说清缺什么），
     #    而不是让 BadArgs 的 traceback 冒充判据失败 —— 判据没被证伪，只是**没条件跑**（不许假绿）。
     strat0 = SimpleNamespace(config={"universe": [f"fut:{old},{new}"], "period": [d0, d1]})
+    # 🔴 **`--assume-specs`：走守卫的三条出路 ③**（2026-10-13 第 5 轮加）——
+    #    真库参数缺口（PB 缺 tick/费率）不再让这条判据**永远是 rc=2**：
+    #    · 乘数/tick **有出处**（SHFE 铅合约页内嵌 JSON：5 吨/手、5 元/吨，见 docs §11.2b）；
+    #    · 保证金率取真库 `fut_variety.margin_rate`（公司口径，缺则回落交易所 11%）；
+    #    · **费率是判别用的假设值**（平昨 3.0 / 平今 0.0，by_lot）—— 只为让"roll 走哪一档"
+    #      这条判据**有判别力**（若都取 0，判据会平凡成立 = 假绿）；
+    #    ⇒ 本次运行验证的是**换月机制**（in_universe 翻转 / engine 记 roll / 档位 / 新主力可开仓），
+    #      **不验证**成本数值本身（成本路径由 `期货口径对拍.py` 的 1,431 例金标负责）。
+    assume = "--assume-specs" in argv
+    _mr = con.execute("""SELECT variety, margin_rate FROM fut.fut_variety
+                         WHERE upper(variety) IN (upper(?), upper(?))""",
+                      [var, var]).fetchone()
+    _mrate = float(_mr[1]) if (_mr and _mr[1]) else 0.11
+    override = {str(var).upper(): {
+        "multiplier": 5.0, "price_tick": 5.0, "margin_rate": _mrate,
+        "fee_mode": "by_lot", "fee_open": 3.0, "fee_close": 3.0, "fee_close_today": 0.0,
+    }} if assume else None
+    if assume:
+        log(f"⚠️ **`--assume-specs` 已启用** —— 本品种真库参数缺口未补，本次用**假设规格**跑：")
+        log(f"   乘数 5 吨/手、tick 5 元/吨（SHFE 铅合约页，有出处）；保证金率 {_mrate}（真库/交易所）；")
+        log("   费率为**判别假设值**（平昨 3.0 / 平今 0.0）—— 只验『roll 走哪一档』，不验真实成本。")
     try:
-        bars_p, meta = sources.materialize_bars_fut(strat0, OUT / "probe", freq=FREQ)
+        bars_p, meta = sources.materialize_bars_fut(strat0, OUT / "probe", freq=FREQ,
+                                                   spec_override=override)
+        if meta.get("assumed_specs"):
+            log(f"   ⚠️ 装配器如实回报假设值：{json.dumps(meta['assumed_specs'], ensure_ascii=False)}"
+                f"（原缺口 {meta.get('spec_gaps_before_assume')}）")
     except Exception as e:                                       # noqa: BLE001
         msg = str(e)
         if "参数缺失" in msg:
@@ -152,17 +182,25 @@ def main(argv: list[str]) -> int:
             return 2
         raise
     grid = con.execute(f"""
-        SELECT ts_code, CAST(trading_day AS VARCHAR) td, bool_or(in_universe) iu, count(*) n
+        SELECT ts_code, CAST(trading_day AS VARCHAR) td, bool_or(in_universe) iu,
+               bool_or(is_main) im, count(*) n
         FROM read_parquet('{Path(bars_p).as_posix()}') GROUP BY 1,2 ORDER BY 1,2""").fetchall()
     got = {(r[0], r[1].replace("-", "")): r[2] for r in grid}
-    checks.append((f"装配器 in_universe：{old} 在 {d0} 为 True",
-                   got.get((old, d0)) is True, str(got.get((old, d0)))))
-    checks.append((f"装配器 in_universe：{old} 在 {d1} 为 False（掉出主力）",
-                   got.get((old, d1)) is False, str(got.get((old, d1)))))
-    checks.append((f"装配器 in_universe：{new} 在 {d1} 为 True（新主力）",
-                   got.get((new, d1)) is True, str(got.get((new, d1)))))
-    checks.append((f"装配器 in_universe：{new} 在 {d0} 为 False",
-                   got.get((new, d0)) is False, str(got.get((new, d0)))))
+    got_im = {(r[0], r[1].replace("-", "")): r[3] for r in grid}
+    # 🔴 **判据按真数据的事实写**（2026-10-13 第 5 轮实测修正）：换月当天旧主力**立刻变次主力**
+    # ⇒ `in_universe`（主力∪次主力）**仍为 True**；真正翻的是 **`is_main`**。
+    # 改前这条写成"old 在 d1 的 in_universe 为 False" —— 按事实它永远是 True，判据必然假红；
+    # 更糟的是滑过去：引擎原先按 `in_universe` 判换月 ⇒ 真数据上**一次都不触发**。
+    checks.append((f"装配器 is_main：{old} 在 {d0} 为 True（当时是主力）",
+                   got_im.get((old, d0)) is True, str(got_im.get((old, d0)))))
+    checks.append((f"装配器 is_main：{old} 在 {d1} 为 False（**掉出主力**）",
+                   got_im.get((old, d1)) is False, str(got_im.get((old, d1)))))
+    checks.append((f"装配器 in_universe：{old} 在 {d1} **仍为 True**（降为次主力 ⇒ 不是它判换月）",
+                   got.get((old, d1)) is True, str(got.get((old, d1)))))
+    checks.append((f"装配器 is_main：{new} 在 {d1} 为 True（新主力）",
+                   got_im.get((new, d1)) is True, str(got_im.get((new, d1)))))
+    checks.append((f"装配器 is_main：{new} 在 {d0} 为 False",
+                   got_im.get((new, d0)) is False, str(got_im.get((new, d0)))))
 
     # ---- 决策：换月前后各发一次 buy（策略"想持续持有多头"）----
     rows2 = con.execute(f"""
@@ -178,18 +216,18 @@ def main(argv: list[str]) -> int:
         return 1
     dec_rows = [(old, t_old0, "buy", 1, None, False, 0),      # 换月前开旧主力
                 (new, t_new1, "buy", 1, None, False, 0)]      # 换月后开新主力
-    res = run_engine(con, [old, new], d0, d1, dec_rows, "roll")
+    res = run_engine(con, [old, new], d0, d1, dec_rows, "roll", spec_override=override)
     trades = res["out"]["trades"]
     sp = con.execute(f"""SELECT fee_close, fee_close_today, fee_open, multiplier
                          FROM read_parquet('{Path(res['specs']).as_posix()}')
-                         WHERE ts_code = '{old}'""").fetchone()
+                         WHERE symbol = '{old}'""").fetchone()
     fee_close, fee_ct, fee_open, mult = sp
     rolls = [t for t in trades if t.get("action") == "roll"]
     opens = [t for t in trades if t.get("action") == "open"]
-    log(f"  引擎成交 {len(trades)} 笔：{[ (t['ts_code'], t['action']) for t in trades ]}")
-    checks.append((f"引擎记 `action=roll` 平掉旧主力（{old}）",
-                   bool(rolls) and all(t["ts_code"] == old for t in rolls),
-                   json.dumps([(t.get("ts_code"), t.get("action")) for t in rolls],
+    log(f"  引擎成交 {len(trades)} 笔：{[ (t['symbol'], t['action']) for t in trades ]}")
+    checks.append((f"引擎记 `action=roll` 平掉旧主力（{old}）—— 按 `is_main` 判，且 in_universe 还是 True",
+                   bool(rolls) and all(t["symbol"] == old for t in rolls),
+                   json.dumps([(t.get("symbol"), t.get("action")) for t in rolls],
                               ensure_ascii=False)))
     if rolls:
         r0 = rolls[0]
@@ -200,8 +238,8 @@ def main(argv: list[str]) -> int:
         checks.append(("roll 笔 close 与 fee_close_today 档**不同**时才具判别力",
                        True, f"平昨 {fee_close} vs 平今 {fee_ct}"))
     checks.append((f"新主力 {new} 能开仓（保证金/规格走 --specs）",
-                   any(t["ts_code"] == new for t in opens),
-                   json.dumps([t["ts_code"] for t in opens], ensure_ascii=False)))
+                   any(t["symbol"] == new for t in opens),
+                   json.dumps([t["symbol"] for t in opens], ensure_ascii=False)))
 
     # ---- 反向对照：连续码不产生 roll（判据 ④）----
     cont = f"{var}0.{old.split('.', 1)[1]}"
@@ -212,18 +250,20 @@ def main(argv: list[str]) -> int:
             if cont in {r[0] for r in grid} else []
         if not crows:
             sp2 = SimpleNamespace(config={"universe": [f"fut:{cont}"], "period": [d0, d1]})
-            bp2, _ = sources.materialize_bars_fut(sp2, OUT / "cont", freq=FREQ)
+            bp2, _ = sources.materialize_bars_fut(sp2, OUT / "cont", freq=FREQ,
+                                                  spec_override=override)
             crows = con.execute(f"""SELECT CAST(time AS VARCHAR), CAST(trading_day AS VARCHAR)
                                     FROM read_parquet('{Path(bp2).as_posix()}') ORDER BY time"""
                                 ).fetchall()
         t_c0 = next((t for t, td in crows if td.replace("-", "") == d0), None)
         if t_c0:
             res2 = run_engine(con, [cont], d0, d1,
-                              [(cont, t_c0, "buy", 1, None, False, 0)], "cont")
+                              [(cont, t_c0, "buy", 1, None, False, 0)], "cont",
+                              spec_override=override)
             t2 = res2["out"]["trades"]
             checks.append((f"连续码 {cont} **不产生 roll**（恒 in_universe=True）",
                            not [x for x in t2 if x.get("action") == "roll"],
-                           json.dumps([(x.get("ts_code"), x.get("action")) for x in t2],
+                           json.dumps([(x.get("symbol"), x.get("action")) for x in t2],
                                       ensure_ascii=False)))
         else:
             checks.append((f"连续码 {cont} 窗口内无 bar ⇒ 反向对照**未验**", False, "无 bar"))
