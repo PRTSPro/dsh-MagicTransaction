@@ -311,6 +311,44 @@ def signals_on(strategy: str, date: str) -> list[dict]:
         con.close()
 
 
+def all_signals(strategy: str | None = None, days: int = 90, limit: int = 500) -> list[dict]:
+    """信号台账（按日期倒序，最多回看 `days` 天）—— **时效判定在 `cli.cmd_signals`**，本函数只取数。
+
+    2026-10-13 加：此前没有"取全部信号"的入口 ⇒ Agent 只能自己翻报告/拼表，
+    把历史信号与今日清点并列（老板实测差点照旧信号下单）。
+    """
+    since = (_dt.date.today() - _dt.timedelta(days=int(days))).strftime("%Y-%m-%d")
+    where = ["date >= CAST(? AS DATE)"]
+    params: list = [since]
+    if strategy:
+        where.append("strategy=?")
+        params.append(strategy)
+    con = connect(write=False)
+    try:
+        rows = con.execute(
+            "SELECT strategy, CAST(date AS VARCHAR), ts_code, kind, payload, CAST(created_at AS VARCHAR) "
+            f"FROM signals WHERE {' AND '.join(where)} "
+            "ORDER BY date DESC, strategy, kind, ts_code LIMIT ?", params + [int(limit)]).fetchall()
+        return [{"strategy": r[0], "date": r[1], "ts_code": r[2], "kind": r[3],
+                 "payload": json.loads(r[4] or "{}"), "created_at": r[5]} for r in rows]
+    finally:
+        con.close()
+
+
+def fills_since(strategy: str, since: str) -> list[dict]:
+    """某账本自 `since`（含）起的成交 —— **判定"这条信号已执行"用**（台账事实，非建议）。"""
+    d = str(since).replace("-", "")
+    d = f"{d[:4]}-{d[4:6]}-{d[6:8]}"
+    con = connect(write=False)
+    try:
+        rows = con.execute(
+            "SELECT ts_code, side, CAST(date AS VARCHAR), qty FROM fills "
+            "WHERE strategy=? AND date >= CAST(? AS DATE) ORDER BY date", [strategy, d]).fetchall()
+        return [{"ts_code": r[0], "side": r[1], "date": r[2], "qty": r[3]} for r in rows]
+    finally:
+        con.close()
+
+
 # ---------------------------------------------------------------- 实时快照台账（二期）
 
 def log_snapshot(strategy: str, date: str, scope: str, n_codes: int, n_missing: int,

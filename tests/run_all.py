@@ -736,6 +736,86 @@ def t_report_unheld_hint():
 
 
 @case
+def t_signals_freshness():
+    """**信号时效**：历史信号不得与「有效信号」并列（2026-10-13 老板实测事故）。
+
+    事故：Agent 手工拼表，把 2026-09-08 的 000723「建议 7700 股」与今日清点**并列**（无过期标记）
+    ⇒ 老板差点照旧信号下单。根因是系统没有"信号时效"口径与入口 ⇒ 本用例钉住新入口 `live signals`：
+      ① 缺省**只列有效信号**，历史标的**不出现**；
+      ② `--all` 时历史必须标「已过期」+「不可作为下单依据」；
+      ③ JSON 里历史条目 `actionable=False`、`stale_days>0`；
+      ④ 有成交的判「已执行」（既不是"有效"、也不只是"过期"）。
+    """
+    import contextlib
+    import io
+    from live import cli, feeds, store
+    store.ensure_account("sf", 100000.0)
+    store.log_signals("sf", "2026-10-12", [{"ts_code": "600026.SH", "kind": "buy_candidate",
+                                            "payload": {"suggest_shares": 1300}}])
+    store.log_signals("sf", "2026-09-08", [{"ts_code": "000723.SZ", "kind": "buy_candidate",
+                                            "payload": {"suggest_shares": 7700, "stop_ref": 3.492}}])
+    store.log_signals("sf", "2026-08-17", [{"ts_code": "603766.SH", "kind": "buy_candidate",
+                                            "payload": {}}])
+    store.add_fill("sf", "000723.SZ", "buy", "2026-09-09", 3.85, 100)     # 这条已执行
+    real_latest, real_after = feeds.latest_trade_day, feeds.trade_days_after
+    feeds.latest_trade_day = lambda: "20261012"
+    feeds.trade_days_after = lambda d8, upto=None: (
+        0 if str(d8).replace("-", "") == "20261012" else 18)
+    try:
+        def _run(argv):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = cli.main(argv)
+            return rc, buf.getvalue()
+
+        _spec = ["--strategy", str(config.STRATEGY_EXAMPLES / "b2_lowvol.py"), "--account", "sf"]
+        rc, out = _run(["signals"] + _spec)
+        assert rc == 0, rc
+        assert "600026.SH" in out and "有效信号" in out, out
+        assert "000723.SZ" not in out and "603766.SH" not in out, \
+            f"缺省输出里出现了历史信号（会把老板带到旧信号上）：{out}"
+        assert "不可作为下单依据" in out, out
+        rc2, js_out = _run(["signals"] + _spec + ["--all", "--json"])
+        assert rc2 == 0, rc2
+        data = json.loads(js_out.strip().splitlines()[-1])["data"]
+        assert data["n_valid"] == 1 and data["n_stale"] == 2, data
+        stale = {x["ts_code"]: x for x in data["stale"]}
+        assert stale["603766.SH"]["actionable"] is False and stale["603766.SH"]["stale_days"] == 18, stale
+        assert "已过期" in stale["603766.SH"]["status"], stale
+        assert stale["000723.SZ"]["status"].startswith("已执行"), stale
+        assert data["valid"][0]["actionable"] is True
+    finally:
+        feeds.latest_trade_day, feeds.trade_days_after = real_latest, real_after
+
+
+@case
+def t_strategies_books_vs_registry():
+    """「在跑的账本」与「策略注册表」必须分开呈现（2026-10-13 修）。
+
+    修前 `live strategies` 只列 registry ⇒ 问"我目前正在运行的策略有几个"会把**注册表键**当在跑清单
+    （实测其中 `b2_csi800` 是**账户别名**，指向 b2_lowvol 的冻结副本）。
+    """
+    import contextlib
+    import io
+    from live import cli, config, store
+    store.ensure_account("bk1", 100000.0)
+    reg = config.load_registry()
+    reg["alias_x"] = str(config.STRATEGY_EXAMPLES / "macd_csi1000.py")
+    config.save_registry(reg)
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        assert cli.main(["strategies", "--json"]) == 0
+    data = json.loads(buf.getvalue().strip().splitlines()[-1])["data"]
+    assert any(a["strategy"] == "bk1" for a in data["accounts"]), data["accounts"]
+    buf2 = io.StringIO()
+    with contextlib.redirect_stdout(buf2):
+        assert cli.main(["strategies"]) == 0
+    out = buf2.getvalue()
+    assert "在跑的账本" in out and "策略注册表" in out, out[:400]
+    assert "账户别名" in out, "注册表里名字≠策略名 的条目必须标『账户别名』"
+
+
+@case
 def t_backfill_eval():
     """eval --backfill：把历史买入边沿补登进台账，再评出前向收益（否则新系统复盘恒为灰）。"""
     from strategy.loader import load
@@ -924,7 +1004,8 @@ def main(argv: list[str]) -> int:
             t_quote_snapshot_units, t_partial_flag, t_daily_guard, t_freeze_roundtrip,
             t_sheet_merges, t_reconcile_detects, t_undo_correction,
             t_undo_blocks_downstream, t_market_snapshot, t_news_digest,
-            t_usage_help, t_strategy_alias_failclosed, t_output_hardened, t_report_unheld_hint]
+            t_usage_help, t_strategy_alias_failclosed, t_output_hardened, t_report_unheld_hint,
+            t_signals_freshness, t_strategies_books_vs_registry]
     full_cases = [t_parity_oracle, t_advice_overdue, t_late_fills_excluded,
                   t_backfill_eval, t_doctor_judges, t_pool_scope_daily, t_inject_parity,
                   t_inject_parity_computed, t_indicators_vs_lake, t_inject_parity_etf]

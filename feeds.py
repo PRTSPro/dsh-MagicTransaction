@@ -41,6 +41,28 @@ def ind_latest_day() -> str:
         con.close()
 
 
+def trade_days_after(d8: str, upto: str | None = None) -> int:
+    """严格晚于 `d8`、且不晚于 `upto`（缺省 = 库内最新交易日）的**交易日个数**。
+
+    🔴 信号时效判定的**唯一口径**（2026-10-13 加，起因见 `cli.cmd_signals` 注释）：
+    买入候选只在**信号日之后的下一个交易日开盘**有效 —— 只要其后已经走完 ≥1 个交易日，
+    这条候选就**不能再拿来下单**。修前系统没有这个口径，Agent 只能自己拼表 ⇒
+    把 09-08/10-08 的历史信号与今日清点并列（还带着"建议 7700 股"），老板差点照旧信号下单。
+    """
+    con = _con()
+    try:
+        d = _norm(d8)
+        hi = _norm(upto) if upto else latest_trade_day()
+        if hi <= d:
+            return 0
+        return int(con.execute(
+            "SELECT count(*) FROM (SELECT DISTINCT trade_date FROM biz.day_adj) "
+            "WHERE strftime(trade_date,'%Y%m%d') > ? AND strftime(trade_date,'%Y%m%d') <= ?",
+            [d, hi]).fetchone()[0])
+    finally:
+        con.close()
+
+
 def etf_latest_day() -> str:
     """**ETF 事实层**最新交易日（YYYYMMDD）—— `bars="etf"` 策略的水位判据。
 

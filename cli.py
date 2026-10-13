@@ -28,7 +28,7 @@ from pathlib import Path
 from . import advice, config, feeds, market, news, report as report_mod, review, signals as sig_mod, store
 
 COMMANDS = ("init", "strategies", "buy", "sell", "cash", "positions", "run", "daily", "freeze", "sheet", "reconcile", "undo", "report", "snapshot", "watch",
-            "market", "news", "eval", "logs", "doctor")
+            "market", "news", "eval", "signals", "logs", "doctor")
 _VALUE_FLAGS = ("--strategy", "--file", "--capital", "--name", "--code", "--date", "--price",
                 "--qty", "--fee", "--note", "--amount", "--kind", "--window", "--limit",
                 "--pool", "--account", "--days", "--scope", "--snapshot", "--preview", "--side", "--reason")
@@ -64,6 +64,8 @@ _USAGE = {
     "news": ("消息面（快讯三源 → 按持仓两级关联）", "[--days N]"),
     "eval": ("T+1 复盘（灯色；样本不足判灰）", "--strategy F [--window N] [--backfill --days N]"),
     "logs": ("运行台账", "[--strategy F] [--days N] [--limit N]"),
+    "signals": ("**信号清单 + 时效判定**（问『有没有信号』先跑它）",
+                "[--strategy F] [--days N] [--all]"),
     "doctor": ("实盘自检（水位/除权/池覆盖/策略可加载/台账一致）", "--strategy F [--account B]"),
 }
 
@@ -220,12 +222,53 @@ def cmd_init(opts: dict, as_json: bool) -> int:
 
 
 def cmd_strategies(opts: dict, as_json: bool) -> int:
+    """**在跑的账本**（台账 `accounts` 表 = "正在运行"的权威口径）+ 策略注册表（registry）。
+
+    🔴 2026-10-13 修（老板实测混淆）：原实现只列 registry ⇒ 问"我目前正在运行的策略有几个"时
+    会把**注册表的键**当成在跑清单（其中 `b2_csi800` 是**账户别名**、指向 b2_lowvol 的冻结副本；
+    键数恰好=账本数时看不出问题）。现在两节分开，且注册表逐条标"策略名 / 账户别名"。
+    """
+    books = store.list_accounts()
+    rows_b = []
+    for a in books:
+        b = str(a["strategy"])
+        try:
+            n_pos = len(store.positions(b))
+        except Exception:                                  # noqa: BLE001 —— 台账异常不阻断清单
+            n_pos = "?"
+        try:
+            cash = store.cash_series(b)
+            cash_now = list(cash.values())[-1] if cash else float(a.get("initial_capital") or 0)
+        except Exception:                                  # noqa: BLE001
+            cash_now = float(a.get("initial_capital") or 0)
+        rows_b.append([b, Path(str(a.get("strategy_file") or "—")).name,
+                       "、".join(a.get("universe") or []) or "—",
+                       f"{float(a.get('initial_capital') or 0):,.0f}", str(n_pos),
+                       f"{float(cash_now):,.0f}"])
     reg = config.load_registry()
-    rows = []
+    rows_r = []
     for n, p in sorted(reg.items()):
-        rows.append([n, p, "存在" if Path(p).exists() else "**缺失**"])
-    human = report_mod.table(["策略", "文件", "状态"], rows)
-    _emit("strategies", {"registry": reg}, as_json, human)
+        exists = Path(p).exists()
+        kind = "—"
+        if exists:
+            try:
+                from strategy.loader import load
+                nm = load(p).name
+                kind = "策略名" if nm == n else f"**账户别名**（策略实为 {nm}）"
+            except Exception as e:                          # noqa: BLE001
+                kind = f"**加载失败**：{type(e).__name__}"
+        rows_r.append([n, p, kind, "存在" if exists else "**缺失**"])
+    human = "\n".join([
+        f"=== 在跑的账本（台账 accounts =『正在运行』的权威口径）：{len(rows_b)} 个 ===",
+        report_mod.table(["账本", "策略文件", "池", "初始资金", "持仓", "现金"], rows_b) if rows_b
+        else "（无 —— 先 `live init --strategy <策略文件> --account <账本>`）",
+        "",
+        "=== 策略注册表（registry：名字 → 文件；**不等于在跑清单**）===",
+        report_mod.table(["注册名", "文件", "性质", "状态"], rows_r) if rows_r else "（空）",
+    ])
+    _emit("strategies", {"accounts": books, "registry": reg,
+                         "returns_not_orders": "账本数 = 在跑口径；registry 键数 ≠ 在跑策略数"},
+          as_json, human)
     return 0
 
 
@@ -981,6 +1024,97 @@ def cmd_eval(opts: dict, as_json: bool) -> int:
     return 0
 
 
+_SIGNAL_KIND = {"buy_candidate": "买入候选", "exit_suggest": "退出建议"}
+
+
+def _sig_brief(kind: str, p: dict) -> str:
+    """一条信号的"当时建议"摘要（**历史上的一行** —— 历史条目必须连同"已失效"一起读）。"""
+    if kind == "buy_candidate":
+        parts = []
+        if p.get("suggest_shares"):
+            parts.append(f"{p['suggest_shares']} 股")
+        if p.get("suggest_weight") is not None:
+            parts.append(f"仓位 {float(p['suggest_weight']) * 100:.1f}%")
+        if p.get("stop_ref"):
+            parts.append(f"止损参考 {float(p['stop_ref']):.3f}")
+        return "；".join(parts) or "—"
+    return str(p.get("reason") or "—")
+
+
+def cmd_signals(opts: dict, as_json: bool) -> int:
+    """**信号清单 + 时效判定** —— 回答"现在有哪些信号 / 今天有没有信号"的**唯一入口**。
+
+    🔴 为什么单开（2026-10-13 老板实测事故）：此前系统**没有"信号时效"口径**、也没有"取全部
+    信号"的入口 ⇒ Agent 只能自己翻报告拼表，把**历史信号**（09-08 的 000723「建议 7700 股」、
+    10-08 的 600026「建议 1300 股」）与**今日清点并列**，老板差点照旧信号下单。
+    事实：**候选只在信号日之后的下一个交易日开盘有效**，其后过期 —— 该判定必须由系统给出
+    （`feeds.trade_days_after`），不能靠 Agent 自觉。
+
+    口径（写死）：
+      · `有效`   = 信号日 == 库内最新交易日（对应"下一个交易日开盘执行"）
+      · `已执行` = 台账里有该标的、该方向、信号日之后的**成交**（事实，不是建议）
+      · `已过期` = 其余；显示 **已过期 N 个交易日**，并标 ⛔ **不可作为下单依据**
+    缺省**只列有效信号**（历史只给计数）；历史明细只在 `--all` 下出现，且**不给裸的"建议 N 股"**。
+    """
+    book = None
+    if opts.get("--strategy"):
+        nm, _ = _resolve_strategy_opt(opts, "signals")
+        book = _book(opts, nm)
+    latest = feeds.latest_trade_day()
+    today = feeds.today()
+    raw = store.all_signals(book, int(opts.get("--days", 90)))
+    fills_cache: dict = {}
+    items: list = []
+    for s in raw:
+        st = s["strategy"]
+        if st not in fills_cache:
+            fills_cache[st] = store.fills_since(st, "1990-01-01")
+        want = "buy" if s["kind"] == "buy_candidate" else "sell"
+        executed = any(f["ts_code"] == s["ts_code"] and f["side"] == want and f["date"] >= s["date"]
+                       for f in fills_cache[st])
+        stale = int(feeds.trade_days_after(s["date"], latest))
+        status = ("已执行" if executed
+                  else ("有效（待下一交易日开盘执行）" if stale == 0
+                        else f"⛔ 已过期 {stale} 个交易日"))
+        items.append({**s, "kind_cn": _SIGNAL_KIND.get(s["kind"], s["kind"]),
+                      "brief": _sig_brief(s["kind"], s["payload"]),
+                      "status": status, "stale_days": stale, "executed": executed,
+                      "actionable": (not executed) and stale == 0})
+    valid = [x for x in items if x["actionable"]]
+    stale_items = [x for x in items if not x["actionable"]]
+    show_all = bool(opts.get("--all"))
+    show_stale = stale_items if show_all else []
+
+    head = (f"=== 信号清单 · 目标日 = 库内最新交易日 {latest}（今天 {today}）===")
+    lines = [head]
+    if today > latest:
+        lines.append(f"⚠ 今天（{today}）的正式信号要等 17:30 日更后 `python -m live run --all`；"
+                     f"盘中要先用 `python -m live run --strategy X --realtime`（预演口径）。")
+    lines.append(f"有效信号（待下一交易日开盘执行）：**{len(valid)} 条**")
+    if valid:
+        lines.append(report_mod.table(
+            ["账本", "信号日", "标的", "类型", "当时建议"],
+            [[x["strategy"], x["date"], x["ts_code"], x["kind_cn"], x["brief"]] for x in valid]))
+    else:
+        lines.append("（无 —— 没有待执行的买入候选/退出建议）")
+    if stale_items:
+        lines.append(f"另有历史信号 {len(stale_items)} 条（已过期/已执行）："
+                     + ("明细见下；" if show_all else "缺省不列，加 `--all` 看明细；")
+                     + "⛔ **历史信号不可作为下单依据**（候选只在信号日次一交易日开盘有效）")
+    if show_stale:
+        lines.append("")
+        lines.append(report_mod.table(
+            ["账本", "信号日", "标的", "类型", "当时建议（**已失效**）", "状态"],
+            [[x["strategy"], x["date"], x["ts_code"], x["kind_cn"], x["brief"], x["status"]]
+             for x in show_stale]))
+    data = {"target_latest": latest, "today": today, "days": int(opts.get("--days", 90)),
+            "n_total": len(items), "n_valid": len(valid), "n_stale": len(stale_items),
+            "valid": valid, "stale": show_stale,
+            "note": "候选只在信号日次一交易日开盘有效；历史信号（status 含『已过期』）不可作为下单依据"}
+    _emit("signals", data, as_json, "\n".join(lines))
+    return 0
+
+
 def cmd_logs(opts: dict, as_json: bool) -> int:
     book = None
     if opts.get("--strategy"):
@@ -1107,7 +1241,7 @@ def main(argv: list[str] | None = None) -> int:
               "daily": cmd_daily, "freeze": cmd_freeze, "sheet": cmd_sheet, "reconcile": cmd_reconcile, "undo": cmd_undo,
               "snapshot": cmd_snapshot, "watch": cmd_watch, "market": cmd_market, "news": cmd_news,
               "run": cmd_run, "report": cmd_report, "eval": cmd_eval, "logs": cmd_logs,
-              "doctor": cmd_doctor}
+              "signals": cmd_signals, "doctor": cmd_doctor}
         if cmd in ("buy", "sell"):
             return cmd_fill(opts, cmd, as_json)
         if cmd == "cash":
