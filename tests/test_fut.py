@@ -337,5 +337,17 @@ ok("by_lot 缺费率判缺项（既有行为）", "C.X" in _gaps, str(_gaps))
 ok("缺 tick 仍判缺项", "D.X" in _gaps and "tick" in _gaps["D.X"], str(_gaps))
 ok("费率齐备的不报缺项（不误报）", "B.X" not in _gaps, str(_gaps))
 
+# ---------------------------------------------------------------------------
+# == 9. bars 的 `is_main` 列（换月判据，2026-10-13 第 5 轮）==
+# ---------------------------------------------------------------------------
+# 为什么钉住：真库换月当天旧主力**立刻变次主力** ⇒ `in_universe`（主力∪次主力）**仍为 True**
+# ⇒ 引擎若只按 `in_universe` 判换月，**在真数据上一次都不触发**（实测 PB 20261014）。
+# 装配器必须同时输出 `is_main`；这一列**静默消失**就会让换月机制整体失效（而别的判据全绿）。
+_cols9 = [r[0] for r in duckdb.connect().execute(
+    f"DESCRIBE SELECT * FROM read_parquet('{Path(bars).as_posix()}')").fetchall()]
+ok("bars 带 `is_main` 列（换月判据的正本）", "is_main" in _cols9, str(_cols9))
+ok("bars 仍带 `in_universe` 列（可交易集合＝主力∪次主力，语义未变）",
+   "in_universe" in _cols9, str(_cols9))
+
 print(f"\n结果：PASS={PASS} FAIL={FAIL}")
 sys.exit(1 if FAIL else 0)

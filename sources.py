@@ -486,14 +486,27 @@ def spec_gaps(con, specs_src: str) -> list:
 def materialize_bars_fut(strat, out_dir: Path, *,
                          period: tuple[str | None, str | None] | None = None,
                          freq: str = FUT_DEFAULT_FREQ,
-                         codes: list | None = None) -> tuple[str, dict]:
+                         codes: list | None = None,
+                         spec_override: dict | None = None) -> tuple[str, dict]:
     r"""`bars="fut[:<freq>]"`：从 `ducklake_fut` 装配 bars 宽表 **并导出 specs.parquet**。
 
     返回 `(bars_path, meta)`；`meta["specs"]` 是规格表路径（pipeline 把它传给
     `--market fut --specs`）。
 
+    ⚠️ **`spec_override`（2026-10-13 接续轮新增，缺省 None = 行为逐位不变）**：
+    **只给质检/研究脚本**用的显式假设通道 —— 形如
+    `{"PB": {"multiplier": 5.0, "price_tick": 5.0, "margin_rate": 0.16,
+             "fee_mode": "by_lot", "fee_open": 3.0, "fee_close": 3.0,
+             "fee_close_today": 0.0}}`（键 = **品种码**，大小写不敏感）。
+    只有**真库参数缺项**（`_SPEC_GAP_SQL` 判出缺）的品种会被覆盖，且覆盖后仍会**复核一遍**：
+    还缺就照样 fail-closed（假设值不能把缺项糊过去）。
+    效果会如实记进 `meta["assumed_specs"]`（含原缺口清单），调用方**必须**把它打出来并标注
+    「结论含假设值」—— 这是守卫给的三条出路里的 ③，不是放行通道：
+    **生产路径（pipeline）永不传它**，缺参数的品种照旧跑不了。
+
     标的必须**显式声明**（fail-closed）：`CONFIG.universe=["fut:MA0.CZCE,RB0.SHFE"]`
     （推荐）或 `CONFIG.fut_symbols=[...]` 或调用侧 `codes=[...]`。
+
     ⚠️ 与加密同理：**不推断市场** —— 本项目记录过"按数据源猜市场"的事故（全 A 股篮子
     被路由到加密引擎，回测成功但全错）。
 
@@ -568,7 +581,20 @@ def materialize_bars_fut(strat, out_dir: Path, *,
                    ELSE EXISTS (SELECT 1 FROM fut.fut_main m
                                 WHERE m.trading_day = k.trading_day
                                   AND (m.main_symbol = k.symbol OR m.second_symbol = k.symbol))
-                 END AS in_universe
+                 END AS in_universe,
+                 -- 🔴 **`is_main`：主力专属**（2026-10-13 接续轮新增）。
+                 -- 起因（真数据实测）：换月当天旧主力**立刻变成次主力** ⇒ `in_universe` 仍为 True
+                 -- （实测 PB 20261014 主力 PB2612 / 次主力 PB2611）⇒ 引擎原先那条
+                 -- 「合约掉出 `in_universe` ⇒ 平旧仓（action=roll）」**在真数据上一次都不会触发**
+                 -- （全库两次主力切换 SS/PB 无一例外）—— 就是"看着判了其实没判"。
+                 -- `in_universe` 语义**保持不动**（策略/仓位闸看的是"可交易集合" = 主力∪次主力），
+                 -- 换月改由 `is_main` 判；连续码（`MA0.CZCE`）无合约到期概念 ⇒ 恒 TRUE。
+                 CASE
+                   WHEN regexp_matches(k.symbol, {_q(_FUT_CONT_RE)}) THEN TRUE
+                   ELSE EXISTS (SELECT 1 FROM fut.fut_main m
+                                WHERE m.trading_day = k.trading_day
+                                  AND m.main_symbol = k.symbol)
+                 END AS is_main
           FROM fut.fut_kline k
           WHERE k.freq = {_q(freq)} AND k.symbol IN ({sym_lit})
             AND k.trading_day BETWEEN DATE {_q(d0)} AND DATE {_q(d1)}
@@ -608,6 +634,37 @@ def materialize_bars_fut(strat, out_dir: Path, *,
         # **指不出"去补 fut_variety 的费率"**（本仓反复吃过的"报错指向错方向"）。
         # ⚠️ 好消息：引擎**没有**按 0 收费（不是"静默免费"，是 fail-closed）—— 但错误的**位置与文案**都要修。
         bad_spec = spec_gaps(con, f"read_parquet({_q(specs_w)})")
+        gaps0 = list(bad_spec)
+        assumed: dict = {}
+        if bad_spec and spec_override:
+            # 显式假设通道（只有质检/研究脚本会传；见 docstring）。**只补缺项**，
+            # 且只对 `spec_override` 里点名的品种；补完**再复核一遍**。
+            import pandas as pd
+
+            ov = {str(k).upper(): v for k, v in spec_override.items()}
+            df = con.execute(f"SELECT * FROM read_parquet({_q(specs_w)})").df()
+            var_of = df["symbol"].astype(str).str.upper().str.extract(r"^([A-Za-z]+)")[0]
+            for i in df.index:
+                key = str(var_of.iloc[i]).upper()
+                if key not in ov:
+                    continue
+                row = ov[key]
+                miss = [c for c in row if c in df.columns]
+                if not miss:
+                    continue
+                for c in miss:
+                    df.loc[i, c] = row[c]
+                assumed[key] = {c: row[c] for c in miss}
+            if assumed:
+                con.register("_df_ov", df)
+                con.execute(f"COPY (SELECT * FROM _df_ov) TO {_q(specs_w)} (FORMAT PARQUET)")
+                con.unregister("_df_ov")
+                bad_spec = spec_gaps(con, f"read_parquet({_q(specs_w)})")
+                if bad_spec:
+                    raise BadArgs(
+                        f"期货规格表仍有**参数缺失**（假设值没盖全）："
+                        f"{'；'.join(f'{s} 缺 {m.strip()}' for s, m in bad_spec)} —— "
+                        f"`spec_override` 只能补真库缺口，补不齐就照样 fail-closed。")
         # `fut_main`（逐日主力/次主力映射）在本窗口的覆盖天数 —— 真实合约的 `in_universe`
         # 完全依赖它（见下方 fail-closed 守卫）。
         n_main, mn_main, mx_main = con.execute(
@@ -695,6 +752,9 @@ def materialize_bars_fut(strat, out_dir: Path, *,
         "market": "fut", "calendar": "shanghai_futures", "adjust": "none",
         "specs": specs_out, "spec_rows": int(ns),
         "sha256": _sha256(out),
+        # 🔴 **假设值的如实留痕**（非空即表示本次装配含手工假设 ⇒ 调用方必须打出来标注）
+        "assumed_specs": assumed,
+        "spec_gaps_before_assume": [[s, m.strip()] for s, m in (gaps0 or [])],
     }
     return out, meta
 
