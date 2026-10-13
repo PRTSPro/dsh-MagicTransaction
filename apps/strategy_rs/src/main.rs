@@ -16,6 +16,7 @@ mod input;
 mod pool;
 mod state;
 mod state_crypto;
+mod state_fut;
 
 use std::process::ExitCode;
 
@@ -1242,6 +1243,15 @@ fn run_backtest_fut(a: &BacktestArgs) -> Result<serde_json::Value, String> {
     };
     let s = engine_fut::run(&store, &cfg)?;
 
+    // 状态三件套（`--emit-state`，2026-10-13 接续轮打通）：期货**日级**持仓快照 + 成交 + 权益。
+    // 此前 `--market fut` 见到 `--emit-state` 会**静默忽略**（旗标被接受、什么都不写）——
+    // 与「加密域当年 A 股旗标静默互串」同类，现在要么真写、要么报错，绝不假装。
+    let state_info = if a.emit_state.is_empty() {
+        None
+    } else {
+        Some(state_fut::emit(&s.trades, &s.positions, &s.equity, &a.emit_state)?)
+    };
+
     // ⚠️ 年化天数 = **244**（国内期货与 A 股同口径的交易日数）—— 不是加密的 365
     let eq_vals: Vec<f64> = s.equity.iter().map(|e| e.2).collect();
     let m = sim_core::perf::metrics_with_days(&eq_vals, a.capital, 244.0);
@@ -1354,7 +1364,15 @@ fn run_backtest_fut(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             // 未建模清单由引擎给（口径近似必须显式回显）
             "unmodeled": s.unmodeled,
         },
-        "state": serde_json::Value::Null,
+        "state": match &state_info {
+            Some(si) => json!({
+                "dir": si.dir,
+                "trades": si.trades as u64,
+                "positions": si.positions as u64,
+                "equity_days": si.equity_days as u64,
+            }),
+            None => serde_json::Value::Null,
+        },
         "trades": trades_json,
         "rejects": rejects_json,
         "equity": equity_json,

@@ -465,7 +465,16 @@ PDF 只是中间物（`--keep-pdf` 才落 `_tmp\rep_pdf\`，不进快照）；
 > `https://www.shfe.com.cn/data/busiparamdata/future/ContractDailyTradeArgument<YYYYMMDD>.dat`
 > **HTTP 200**，逐合约给保证金率/涨跌停比（实测 `pb2611`/`pb2612` 均 11%）——tick 与手续费不在此端点。
 > ⬜ 台账手数语义 —— **方案已写好等拍板**：`工作区\期货接续_20261013\方案_live台账手数语义_20261013.md`
-> （现状逐处行号 + 三方案 + 推荐"只加列不回填"+ 前两步不需拍板）。· `state_fut`/`managed_fut` · **CS 费率**
+> （现状逐处行号 + 三方案 + 推荐"只加列不回填"+ 前两步不需拍板）。
+> ✅ **状态三件套 `state_fut` 已打通（2026-10-13 接续轮）**：新模块 `apps\strategy_rs\src\state_fut.rs`
+> （**交易日级** positions：`trading_day,symbol,side,lots,lots_today,entry_price,entry_trading_day,mark_price,margin,unrealized`；
+> 唯一键 `(trading_day,symbol)` fail-closed）+ `engine_fut` 日切落快照 + Python CLI `--emit-state`
+> （**三域通用**，在数据源分派前组装）。🔴 修掉"**`--market fut` 接受 `--emit-state` 却什么都不写**"
+> （静默忽略、rc=0）—— 现在要么真写要么报错。实测：`-m strategy backtest ... --emit-state <目录>` ⇒
+> rc=0 / 1.33s / 三张表落盘（trades 110 = `stats.trades`）；策略层回归 `test_fut.py` **41 → 51 例**全绿，
+> **两条变异自证能红**（注释掉转发 ⇒ CLI 判据红；标记价换成开仓价 ⇒ 引擎恒等式判据红）。
+> 口径与列契约见 `.agents/docs/期货域.md` §12。⬜ 仍剩 **`managed_fut`**（Python manage 两遍路径 +
+> ctx 的整手/方向/平今平昨/换月表达）。· `run --realtime` 期货分支 · **CS 费率**
 > （DCE 端点整体 500 ⇒ 过几天重试）· CJ/RM 之外的 `est:em` 品种 · 期货「成交额源」（容量诊断的前提）。
 配套**股票池库** `ducklake_pools\`（2026-09-24 新增，2026-09-29 迁 lake：区间制成员 + pit 语义，
 `strategy pool` CLI 12 子命令，`--db` 默认即该目录；策略 `CONFIG.universe=["pool:<名>"]` 一行引用；

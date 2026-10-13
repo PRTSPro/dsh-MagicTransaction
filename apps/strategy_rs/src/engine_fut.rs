@@ -96,12 +96,69 @@ pub struct FutReject {
     pub reason: String,
 }
 
+/// 某交易日的持仓快照 —— **日级**：每个 `(trading_day, symbol)` 一行。
+///
+/// 为什么是日级而不是逐 bar（加密那版是逐 bar）：期货的口径天然按**交易日**
+/// （夜盘归下一交易日），权益/保证金/浮盈都在**日切**用当日最后一根 bar 的收盘价算；
+/// 逐 bar 输出在 `1m × 多标的 × 长区间` 下会爆量且没人看（加密域当年为此加过
+/// 200 万行上限）。日级快照足以支撑 `manage()` 的持仓判断（换月/平今平昨/保证金）。
+#[derive(Debug, Clone)]
+pub struct FutPosSnap {
+    pub trading_day: String,
+    pub symbol: String,
+    /// long / short
+    pub side: String,
+    pub lots: i64,
+    /// 该交易日开的**今仓**手数（其余为昨仓）—— 分档判据在账本里按批次走，这里只作展示
+    pub lots_today: i64,
+    /// 加权平均开仓价（**报告口径**；成本口径用批次，见 `pf_fut`）
+    pub entry_price: f64,
+    /// 首个批次的开仓交易日（报告用，**不用于分档**）
+    pub entry_trading_day: String,
+    pub mark_price: f64,
+    pub margin: f64,
+    pub unrealized: f64,
+}
+
+/// 日切时对**全部持仓**各落一行；按 `symbol` 排序（输出确定，便于逐位复现）。
+fn snap_positions(pf: &PfFut, day: &str, marks: &HashMap<String, f64>) -> Vec<FutPosSnap> {
+    let mut out: Vec<FutPosSnap> = pf
+        .positions
+        .iter()
+        .map(|(sym, p)| {
+            let mark = marks.get(sym).copied().unwrap_or(0.0);
+            FutPosSnap {
+                trading_day: day.to_string(),
+                symbol: sym.clone(),
+                side: if p.dir > 0 { "long".into() } else { "short".into() },
+                lots: p.total_lots(),
+                lots_today: p.lots_on(day),
+                entry_price: p.avg_entry(),
+                entry_trading_day: p.first_day(),
+                mark_price: mark,
+                margin: sim_core::fut::margin_required(mark, p.total_lots(), &p.spec),
+                unrealized: sim_core::fut::unrealized(
+                    p.avg_entry(),
+                    mark,
+                    p.total_lots(),
+                    p.dir,
+                    p.spec.multiplier,
+                ),
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| a.symbol.cmp(&b.symbol));
+    out
+}
+
 #[derive(Debug)]
 pub struct FutSummary {
     pub trades: Vec<FutTrade>,
     pub rejects: Vec<FutReject>,
     /// 交易日级 `(trading_day, 现金, 权益, 占用保证金, 浮盈)` —— **当日收盘计价**
     pub equity: Vec<(String, f64, f64, f64, f64)>,
+    /// 交易日级持仓快照（`(trading_day, symbol)` 唯一）—— `--emit-state` 的 positions 来源
+    pub positions: Vec<FutPosSnap>,
     pub decisions_total: usize,
     /// `action="hold"` 行数（显式无操作）；`decisions_total + holds_total` = 决策文件行数
     pub holds_total: usize,
@@ -428,6 +485,7 @@ pub fn run(store: &FutStore, cfg: &FutCfg) -> Result<FutSummary, String> {
     let mut trades: Vec<FutTrade> = Vec::new();
     let mut rejects: Vec<FutReject> = Vec::new();
     let mut equity: Vec<(String, f64, f64, f64, f64)> = Vec::new();
+    let mut positions: Vec<FutPosSnap> = Vec::new();
     let mut marks: HashMap<String, f64> = HashMap::new();
     let mut liquidations = 0usize;
 
@@ -460,6 +518,9 @@ pub fn run(store: &FutStore, cfg: &FutCfg) -> Result<FutSummary, String> {
                 let eq = pf.equity(&marks);
                 let mg = pf.margin_required(&marks).unwrap_or(0.0);
                 equity.push((cur_day.clone(), pf.cash, eq, mg, eq - pf.cash));
+                // 同一次日切落**持仓快照**（与权益同源同价 ⇒ 两者必然自洽）
+                let mut snaps = snap_positions(&pf, &cur_day, &marks);
+                positions.append(&mut snaps);
             }
             cur_day = bar.trading_day.clone();
         }
@@ -620,11 +681,13 @@ pub fn run(store: &FutStore, cfg: &FutCfg) -> Result<FutSummary, String> {
             }
         }
     }
-    // 收尾：最后一天的权益
+    // 收尾：最后一天的权益 + 持仓快照
     if !cur_day.is_empty() {
         let eq = pf.equity(&marks);
         let mg = pf.margin_required(&marks).unwrap_or(0.0);
         equity.push((cur_day.clone(), pf.cash, eq, mg, eq - pf.cash));
+        let mut snaps = snap_positions(&pf, &cur_day, &marks);
+        positions.append(&mut snaps);
     }
 
     let mut unmodeled: Vec<String> = vec![
@@ -659,6 +722,7 @@ pub fn run(store: &FutStore, cfg: &FutCfg) -> Result<FutSummary, String> {
         trades,
         rejects,
         equity,
+        positions,
         decisions_total: store.decisions_total(),
         holds_total: store.holds_total(),
         cash_final: pf.cash,
@@ -989,9 +1053,65 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// **日级持仓快照**：手数/今仓/保证金/浮盈逐项手算核对，**并与同日的权益行交叉验证**
+    /// （浮盈之和必须等于 `equity − cash` —— 两条独立算出来的数对不上就是 bug）。
     #[test]
-    fn equity_uses_same_day_close_not_next_day_open() {
-        // 第 1 日收盘 3000（决策已成交），第 2 日首根开盘 3900 且无成交 ⇒
+    fn positions_snapshot_is_day_level_and_matches_equity() {
+        let dir = tmpdir("pos_snap");
+        let bars = [
+            "'T1.X','2026-10-13 09:00:00','20261013',3000.0,3010.0,2990.0,3000.0,10.0,true",
+            "'T1.X','2026-10-13 09:01:00','20261013',3000.0,3010.0,2990.0,3005.0,10.0,true",
+            // 第 2 日**无决策**（继续持有）⇒ 仍要落一行快照
+            "'T1.X','2026-10-14 09:00:00','20261014',3050.0,3110.0,3040.0,3080.0,10.0,true",
+            "'T1.X','2026-10-14 09:01:00','20261014',3080.0,3120.0,3070.0,3100.0,10.0,true",
+        ];
+        let dec = ["'T1.X','2026-10-13 09:00:00','buy',1,NULL,false,0"];
+        let (b, d, s) = fixture(&dir, &bars, &dec, &spec_row());
+        let store = FutStore::open(&b, &d, &s).unwrap();
+        let mut cfg = FutCfg::default();
+        cfg.slippage_ticks = 0.0;
+        let sum = run(&store, &cfg).unwrap();
+
+        assert_eq!(sum.positions.len(), 2, "两个交易日各一行：{:?}", sum.positions);
+        let p1 = &sum.positions[0];
+        assert_eq!(
+            (p1.trading_day.as_str(), p1.symbol.as_str(), p1.side.as_str(), p1.lots),
+            ("20261013", "T1.X", "long", 1)
+        );
+        assert_eq!(p1.lots_today, 1, "第 1 日开仓 ⇒ 今仓 1 手");
+        assert!((p1.entry_price - 3000.0).abs() < 1e-9, "开仓价 {}", p1.entry_price);
+        assert!((p1.mark_price - 3005.0).abs() < 1e-9, "标记价 {}", p1.mark_price);
+        // 保证金 = 3005 × 10 × 10% = 3005；浮盈 = (3005-3000)×10×1 = 50
+        assert!((p1.margin - 3005.0).abs() < 1e-9, "保证金 {}", p1.margin);
+        assert!((p1.unrealized - 50.0).abs() < 1e-9, "浮盈 {}", p1.unrealized);
+
+        let p2 = &sum.positions[1];
+        assert_eq!(p2.trading_day.as_str(), "20261014");
+        assert_eq!(p2.lots_today, 0, "第 2 日没开仓 ⇒ 今仓 0（全是昨仓）");
+        assert!((p2.mark_price - 3100.0).abs() < 1e-9);
+        assert!((p2.margin - 3100.0).abs() < 1e-9);
+        assert!((p2.unrealized - 1000.0).abs() < 1e-9);
+
+        // 交叉验证：同一天的「浮盈之和」必须等于「权益 − 现金」
+        for day in ["20261013", "20261014"] {
+            let un_snap: f64 = sum
+                .positions
+                .iter()
+                .filter(|p| p.trading_day == day)
+                .map(|p| p.unrealized)
+                .sum();
+            let e = sum.equity.iter().find(|e| e.0 == day).unwrap();
+            assert!(
+                (un_snap - (e.2 - e.1)).abs() < 1e-9,
+                "{day}: 快照浮盈 {un_snap} ≠ 权益-现金 {}",
+                e.2 - e.1
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn equity_uses_same_day_close_not_next_day_open() {        // 第 1 日收盘 3000（决策已成交），第 2 日首根开盘 3900 且无成交 ⇒
         // 第 1 日权益必须是 3000 计价的 9999，不是 3900 计价的 8999
         let dir = tmpdir("eq_day");
         let bars = [

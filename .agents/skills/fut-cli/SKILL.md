@@ -91,6 +91,11 @@ cd E:\A-data\apps
 > 会直接 `bad_args: 策略文件不存在`）。同理 `-m live` 也必须在 `apps` 下跑。
 - `--bars "fut[:1m|5m|15m|30m|60m|1d]"`（缺省 1d）；策略 `CONFIG.universe` 写 `fut:<码>`。
 - **五件套**落 `报告\回测\<策略名>\<run>\`；`--json` 给 `perf`/`window_perf`/`stats`/`benchmarks`/`funnel`。
+- **状态三件套**（`--emit-state DIR`，2026-10-13 接续轮打通）：额外汇出 `trades.parquet` /
+  `positions.parquet`（**交易日级**，每 `(trading_day, symbol)` 一行：手数/方向/今仓/保证金/浮盈）/
+  `equity.parquet`（`trading_day, cash, equity, margin_used, unrealized`）。
+  ⚠️ 引擎侧 `--market fut` 曾**接受该旗标却什么都不写**（静默忽略）—— 现在要么真写、要么报错；
+  列契约与恒等式（**Σ浮盈 = 权益−现金**）见 `.agents\docs\期货域.md` §12。
 - ⚠️ **`bars` 由 CLI 的 `--bars` 决定**，策略 `CONFIG["bars"]` 只作文档（不传就默认 `lake` ⇒ 报"要 fin_sql"）。
 
 🔴 **三条会让人读错数的口径**（都实测踩过）：
