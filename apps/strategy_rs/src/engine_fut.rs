@@ -130,7 +130,11 @@ fn snap_positions(pf: &PfFut, day: &str, marks: &HashMap<String, f64>) -> Vec<Fu
             FutPosSnap {
                 trading_day: day.to_string(),
                 symbol: sym.clone(),
-                side: if p.dir > 0 { "long".into() } else { "short".into() },
+                side: if p.dir > 0 {
+                    "long".into()
+                } else {
+                    "short".into()
+                },
                 lots: p.total_lots(),
                 lots_today: p.lots_on(day),
                 entry_price: p.avg_entry(),
@@ -1072,18 +1076,40 @@ mod tests {
         cfg.slippage_ticks = 0.0;
         let sum = run(&store, &cfg).unwrap();
 
-        assert_eq!(sum.positions.len(), 2, "两个交易日各一行：{:?}", sum.positions);
+        assert_eq!(
+            sum.positions.len(),
+            2,
+            "两个交易日各一行：{:?}",
+            sum.positions
+        );
         let p1 = &sum.positions[0];
         assert_eq!(
-            (p1.trading_day.as_str(), p1.symbol.as_str(), p1.side.as_str(), p1.lots),
+            (
+                p1.trading_day.as_str(),
+                p1.symbol.as_str(),
+                p1.side.as_str(),
+                p1.lots
+            ),
             ("20261013", "T1.X", "long", 1)
         );
         assert_eq!(p1.lots_today, 1, "第 1 日开仓 ⇒ 今仓 1 手");
-        assert!((p1.entry_price - 3000.0).abs() < 1e-9, "开仓价 {}", p1.entry_price);
-        assert!((p1.mark_price - 3005.0).abs() < 1e-9, "标记价 {}", p1.mark_price);
+        assert!(
+            (p1.entry_price - 3000.0).abs() < 1e-9,
+            "开仓价 {}",
+            p1.entry_price
+        );
+        assert!(
+            (p1.mark_price - 3005.0).abs() < 1e-9,
+            "标记价 {}",
+            p1.mark_price
+        );
         // 保证金 = 3005 × 10 × 10% = 3005；浮盈 = (3005-3000)×10×1 = 50
         assert!((p1.margin - 3005.0).abs() < 1e-9, "保证金 {}", p1.margin);
-        assert!((p1.unrealized - 50.0).abs() < 1e-9, "浮盈 {}", p1.unrealized);
+        assert!(
+            (p1.unrealized - 50.0).abs() < 1e-9,
+            "浮盈 {}",
+            p1.unrealized
+        );
 
         let p2 = &sum.positions[1];
         assert_eq!(p2.trading_day.as_str(), "20261014");
@@ -1111,7 +1137,8 @@ mod tests {
     }
 
     #[test]
-    fn equity_uses_same_day_close_not_next_day_open() {        // 第 1 日收盘 3000（决策已成交），第 2 日首根开盘 3900 且无成交 ⇒
+    fn equity_uses_same_day_close_not_next_day_open() {
+        // 第 1 日收盘 3000（决策已成交），第 2 日首根开盘 3900 且无成交 ⇒
         // 第 1 日权益必须是 3000 计价的 9999，不是 3900 计价的 8999
         let dir = tmpdir("eq_day");
         let bars = [

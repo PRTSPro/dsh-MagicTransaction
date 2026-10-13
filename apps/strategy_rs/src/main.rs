@@ -1249,7 +1249,12 @@ fn run_backtest_fut(a: &BacktestArgs) -> Result<serde_json::Value, String> {
     let state_info = if a.emit_state.is_empty() {
         None
     } else {
-        Some(state_fut::emit(&s.trades, &s.positions, &s.equity, &a.emit_state)?)
+        Some(state_fut::emit(
+            &s.trades,
+            &s.positions,
+            &s.equity,
+            &a.emit_state,
+        )?)
     };
 
     // ⚠️ 年化天数 = **244**（国内期货与 A 股同口径的交易日数）—— 不是加密的 365
