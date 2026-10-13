@@ -225,7 +225,9 @@ def main() -> int:
     msg = str((out.get("error") or {}).get("message") or r.stderr or r.stdout)
     ok("引擎侧：加密 run 带 A 股成本旗标 ⇒ rc=2 + bad_args（A 股专属）",
        r.returncode == 2 and (out.get("error") or {}).get("code") == "bad_args"
-       and "A 股专属" in msg, f"rc={r.returncode} {msg[:130]}")
+       # 措辞自 2026-10-13 起为「A 股/期货专属」—— 断言按**语义**（点名 A 股 + 判为专属旗标），
+       # 不锁死整串（锁死整串会让"新增一域"这类正确的文案更新变成假红）
+       and "专属" in msg and "A 股" in msg, f"rc={r.returncode} {msg[:130]}")
 
     print(f"\n结果：PASS={PASS} FAIL={FAIL}")
     return 1 if FAIL else 0

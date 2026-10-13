@@ -758,12 +758,12 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
 
     # ---- 五件套：缺省显式注入（不让引擎缺省静默接管），并记录哪些是 CLI 补的 ----
     fill_mode = strs["--fill-mode"] or "next_open"
-    # 🔴 加密域不吃 `--sell-fill`（引擎 fail-closed：A 股专属旗标）—— 2026-10-07 修：
+    # 🔴 加密/期货域不吃 `--sell-fill`（引擎 fail-closed：A 股专属旗标）—— 2026-10-07 修加密：
     # 此前 CLI **恒**补缺省 "close" ⇒ `--bars crypto:5m` 的回测一条都跑不起来
     # （实测 `bad_args: --sell-fill 是 A 股专属旗标，不能用于 --market crypto`）。
-    # 加密下不注入该缺省（空串 = 不传），与 pipeline 的"只对 A 股补缺省"口径一致。
-    _crypto_bars = (strs["--bars"] or "").strip().lower().startswith("crypto")
-    sell_fill = strs["--sell-fill"] or ("" if _crypto_bars else "close")
+    # 2026-10-13 期货域同理（`--bars fut:1d` 撞同一堵墙）⇒ 判据扩成"非 A 股一律不注入"。
+    _foreign_bars = (strs["--bars"] or "").strip().lower().startswith(("crypto", "fut"))
+    sell_fill = strs["--sell-fill"] or ("" if _foreign_bars else "close")
     defer_max = int(nums.get("--defer-max", 3.0))
     capital = float(nums.get("--capital", 100000.0))
     converge = int(nums.get("--converge", 4.0))
@@ -778,7 +778,7 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
     cli_defaulted = [n for n, f in (("fill_mode", "--fill-mode"), ("sell_fill", "--sell-fill"),
                                      ("defer_max", "--defer-max"), ("capital", "--capital"),
                                      ("converge", "--converge")) if f not in given
-                     and not (n == "sell_fill" and _crypto_bars)]
+                     and not (n == "sell_fill" and _foreign_bars)]
 
     pl: dict[str, Any] = {
         "strategy": strategy, "bars": strs["--bars"] or "lake",

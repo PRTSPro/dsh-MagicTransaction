@@ -419,6 +419,268 @@ def materialize_bars_crypto(strat, out_dir: Path, *,
 
 
 # ---------------------------------------------------------------------------
+# 期货源（2026-10-13，期货域 阶段 3 接线）：从 `ducklake_fut` 装配 bars + **规格表**
+# ---------------------------------------------------------------------------
+# 与加密源的**关键差异**（写在这里，免得照抄加密时漏项）：
+#   ① bars 必须带 **`trading_day`**（夜盘归下一交易日）—— 引擎缺它就拒跑；
+#   ② bars 要带 **`in_universe`**（当日是否主力/次主力）—— **换月平仓全靠它**，
+#      没有它引擎会打印 `unmodeled` 里的"换月未生效"；连续码（`XX0.`）恒为 True
+#      （它本身就是主力序列，不需要换月）；
+#   ③ 除 bars 外还要**单独导出 `specs.parquet`**（品种级：乘数/tick/保证金率/三档手续费）
+#      —— 期货没有保证金与手续费率就算不出任何结论，引擎对缺规格 fail-closed；
+#   ④ 无复权 → 价类列恒等（`raw_*` = 价、`adj_factor` = 1.0），与加密同理写成**显式恒等**。
+
+FUT_FREQS = ("1m", "5m", "15m", "30m", "60m", "1d")
+FUT_DEFAULT_FREQ = "1d"
+#: bars 里 `in_universe` 的判定：连续码后缀（`<品种>0.`）恒 True；真实合约看当日主力/次主力
+_FUT_CONT_RE = r"^([A-Za-z]+)0\.[A-Z]+$"
+
+
+def is_fut_spec(x: Any) -> bool:
+    """期货源判定：`"fut"` 或 `"fut:<freq>"`（与 `crypto:`/`etf`/`pool:` **刻意不重叠**）。"""
+    if not isinstance(x, str):
+        return False
+    s = x.strip().lower()
+    return s == "fut" or s.startswith("fut:")
+
+
+def fut_freq(spec: Any) -> str:
+    """解析期货源的 freq 后缀（缺省 `1d`）；非法 → bad_args。"""
+    s = str(spec).strip().lower()
+    if s == "fut":
+        return FUT_DEFAULT_FREQ
+    f = s.split(":", 1)[1].strip()
+    if not f:
+        return FUT_DEFAULT_FREQ
+    if f not in FUT_FREQS:
+        raise BadArgs(f"期货 bars 周期不支持 {f!r}：可用 {'/'.join(FUT_FREQS)}"
+                      f"（实际落了哪些周期见 md_tools status 的 fut 节）")
+    return f
+
+
+def materialize_bars_fut(strat, out_dir: Path, *,
+                         period: tuple[str | None, str | None] | None = None,
+                         freq: str = FUT_DEFAULT_FREQ,
+                         codes: list | None = None) -> tuple[str, dict]:
+    r"""`bars="fut[:<freq>]"`：从 `ducklake_fut` 装配 bars 宽表 **并导出 specs.parquet**。
+
+    返回 `(bars_path, meta)`；`meta["specs"]` 是规格表路径（pipeline 把它传给
+    `--market fut --specs`）。
+
+    标的必须**显式声明**（fail-closed）：`CONFIG.universe=["fut:MA0.CZCE,RB0.SHFE"]`
+    （推荐）或 `CONFIG.fut_symbols=[...]` 或调用侧 `codes=[...]`。
+    ⚠️ 与加密同理：**不推断市场** —— 本项目记录过"按数据源猜市场"的事故（全 A 股篮子
+    被路由到加密引擎，回测成功但全错）。
+
+    ⚠️ 区间按 **`trading_day`**（不是 `ts` 的自然日）过滤 —— 夜盘归属由落地层算好，
+    按自然日切会**错一天 = 前视一天**。
+    """
+    from . import dblink
+    from .universe import fut_symbols_of
+
+    spec_codes = codes or strat.config.get("fut_symbols") or fut_symbols_of(
+        strat.config.get("universe"))
+    syms = [str(c).strip().upper() for c in spec_codes if str(c).strip()]
+    if not syms:
+        raise BadArgs('期货 bars 源要求显式声明标的：在策略 CONFIG 写 '
+                      'universe=["fut:MA0.CZCE,RB0.SHFE"]（推荐），'
+                      '或 fut_symbols=[...]，或在调用侧传 codes=[...]')
+    p = list(strat.config.get("period") or [])
+    p0 = str(period[0]) if period and period[0] else (str(p[0]) if p else "20090101")
+    p1 = str(period[1]) if period and period[1] else (str(p[1]) if len(p) > 1 else "20991231")
+    for v, nm in ((p0, "start"), (p1, "end")):
+        if not (len(v) == 8 and v.isdigit()):
+            raise BadArgs(f"period.{nm} 须为 8 位日期，得到 {v!r}")
+    d0 = f"{p0[:4]}-{p0[4:6]}-{p0[6:]}"
+    d1 = f"{p1[:4]}-{p1[4:6]}-{p1[6:]}"
+    sym_lit = ",".join(_q(c) for c in syms)
+
+    dest = Path(out_dir) / "inputs"
+    dest.mkdir(parents=True, exist_ok=True)
+    tmp = dest / "tmp"
+    tmp.mkdir(exist_ok=True)
+    # 🔴 **产物文件名带请求指纹**（2026-10-13 修 wart）：装配器是「先落 bars/specs → 再做
+    # 守卫校验」⇒ 失败的那次会把半成品留在目标目录。固定文件名时，失败的那次会**覆盖**掉
+    # 另一个 universe 已装配好的 specs —— 实测 `CS0.DCE`（缺参数）的失败装配把 specs 覆盖成
+    # 缺参数版，让紧接着的引擎调用报出完全误导人的错误方向（看着像引擎的错）。
+    # 按（标的集 × 周期 × 区间）取指纹后，**失败只污染自己那一份**，别人的产物完好。
+    # ✅ **根治已做（2026-10-13 接续轮）**：产物先写 `<名字>.parquet.tmp`，**全部守卫通过后**
+    #    才 `os.replace` 到正式名（与本仓事实层 `.tmp` → `os.replace` 的原子落盘纪律同款），
+    #    任何守卫失败都会删掉临时文件 ⇒ 目标目录里**只有完整产物**，不再有"看着像产品、
+    #    其实缺参数"的半成品（半成品比没产品更坏：下游会拿着它报出误导人的错误方向）。
+    #    指纹命名保留 —— 它额外保证**不同 universe 之间不会互相覆盖**。
+    import hashlib
+    _tag = hashlib.sha256(
+        ("|".join(sorted(syms)) + f"|{freq}|{p0}|{p1}").encode("utf-8")).hexdigest()[:8]
+    out = str(dest / f"bars.fut.{freq}.{_tag}.parquet")
+    specs_out = str(dest / f"specs.fut.{_tag}.parquet")
+    out_w = out + ".tmp"          # 落盘用名（守门通过前不出现正式名）
+    specs_w = specs_out + ".tmp"
+
+    con = duckdb.connect(":memory:")
+    con.execute("SET threads=4; SET memory_limit='4GB'")
+    con.execute(f"SET temp_directory='{tmp}'")
+    try:
+        dblink.attach_fut(con)
+        # ORDER BY 勿省：行序确定 → parquet sha 可复现（与其它源同规矩）
+        con.execute(f"""
+        COPY (
+          SELECT k.symbol AS ts_code, CAST(k.ts AS VARCHAR) AS time,
+                 -- 🔴 `trading_day` **必须归一成 YYYYMMDD**（`strftime`），不能直接
+                 -- `CAST(... AS VARCHAR)`：DuckDB 会把 DATE 渲染成带横杠的 ISO
+                 -- （实测引擎 equity 键变成 `2026-10-09`，与全项目 `d8` 惯例不一致，
+                 --  且与 Rust 单测里的 `20261013` 口径对不上）。同一个值另出 `d8` 列。
+                 strftime(k.trading_day, '%Y%m%d') AS trading_day,
+                 strftime(k.trading_day, '%Y%m%d') AS d8,
+                 k.open, k.high, k.low, k.close,
+                 k.open AS raw_open,  k.high AS raw_high,
+                 k.low  AS raw_low,   k.close AS raw_close,
+                 k.close AS close_raw,        -- 别名：与 A 股双视图同名列对齐
+                 1.0 AS adj_factor,           -- 期货无复权 → 恒等（显式写成 1.0，不是缺列）
+                 k.volume AS vol, k.amount, k.open_interest, k.settle,
+                 CASE
+                   WHEN regexp_matches(k.symbol, {_q(_FUT_CONT_RE)}) THEN TRUE
+                   ELSE EXISTS (SELECT 1 FROM fut.fut_main m
+                                WHERE m.trading_day = k.trading_day
+                                  AND (m.main_symbol = k.symbol OR m.second_symbol = k.symbol))
+                 END AS in_universe
+          FROM fut.fut_kline k
+          WHERE k.freq = {_q(freq)} AND k.symbol IN ({sym_lit})
+            AND k.trading_day BETWEEN DATE {_q(d0)} AND DATE {_q(d1)}
+          ORDER BY k.symbol, k.ts
+        ) TO {_q(out_w)} (FORMAT PARQUET)
+        """)
+        # 规格表：**按 bars 里出现的 symbol 逐行给**（连续码也要有 —— 它照品种参数收费）。
+        # 品种码取 symbol 的前导字母（`MA0.CZCE`/`MA2701.CZCE` → `MA`），与 fut_variety 对齐。
+        con.execute(f"""
+        COPY (
+          SELECT DISTINCT k.symbol AS symbol, v.multiplier, v.price_tick,
+                 v.margin_rate, v.fee_open, v.fee_close, v.fee_close_today, v.fee_mode
+          FROM fut.fut_kline k
+          JOIN fut.fut_variety v
+            ON upper(v.variety) = upper(regexp_extract(k.symbol, '^([A-Za-z]+)', 1))
+          WHERE k.freq = {_q(freq)} AND k.symbol IN ({sym_lit})
+            AND k.trading_day BETWEEN DATE {_q(d0)} AND DATE {_q(d1)}
+          ORDER BY 1
+        ) TO {_q(specs_w)} (FORMAT PARQUET)
+        """)
+        n, nc, mn, mx = con.execute(
+            f"SELECT count(*), count(DISTINCT ts_code), min(time), max(time) "
+            f"FROM read_parquet({_q(out_w)})").fetchone()
+        got = {r[0] for r in con.execute(
+            f"SELECT DISTINCT ts_code FROM read_parquet({_q(out_w)})").fetchall()}
+        ns = con.execute(f"SELECT count(*) FROM read_parquet({_q(specs_w)})").fetchone()[0]
+        # 🔴 **规格完整度前置校验**（2026-10-13 实测暴露）：引擎对缺参数 fail-closed，
+        # 但它的报错只点一个合约名（`CS0.DCE 的 fee_mode="" 无法识别`），用户分不清是
+        # "数据没抓到"还是"填错了"。这里**提前**把缺项逐项列出来。
+        # 实测：全库 82 品种里 **75 个 fee_mode 为空**（只有 7 个抓到源参数），
+        # 1 万元档主池 5 个品种里 **CS/RM 缺 tick + 手续费** ⇒ 它们跑不了回测，
+        # 不是引擎苛刻 —— 没有手续费率就算不出净收益（按 0 糊 = 假结论）。
+        bad_spec = con.execute(f"""
+            SELECT symbol,
+                   CASE WHEN multiplier  IS NULL THEN '乘数 ' ELSE '' END ||
+                   CASE WHEN price_tick  IS NULL THEN 'tick ' ELSE '' END ||
+                   CASE WHEN margin_rate IS NULL THEN '保证金率 ' ELSE '' END ||
+                   CASE WHEN coalesce(fee_mode,'') = '' THEN 'fee_mode ' ELSE '' END ||
+                   CASE WHEN fee_mode = 'by_lot'
+                             AND (fee_open IS NULL OR fee_close IS NULL) THEN '手续费 ' ELSE '' END
+                   AS missing
+            FROM read_parquet({_q(specs_w)})
+            WHERE multiplier IS NULL OR price_tick IS NULL OR margin_rate IS NULL
+               OR coalesce(fee_mode, '') = ''
+               OR (fee_mode = 'by_lot' AND (fee_open IS NULL OR fee_close IS NULL))
+            ORDER BY 1""").fetchall()
+        # `fut_main`（逐日主力/次主力映射）在本窗口的覆盖天数 —— 真实合约的 `in_universe`
+        # 完全依赖它（见下方 fail-closed 守卫）。
+        n_main, mn_main, mx_main = con.execute(
+            f"SELECT count(*), min(trading_day), max(trading_day) FROM fut.fut_main "
+            f"WHERE trading_day BETWEEN DATE {_q(d0)} AND DATE {_q(d1)}").fetchone()
+        n_days = con.execute(
+            f"SELECT count(DISTINCT trading_day) FROM read_parquet({_q(out_w)})").fetchone()[0]
+    finally:
+        con.close()
+
+    # 🔴 **半成品清理 + 原子提升**（2026-10-13 接续轮根治）：下面任何一个守卫 raise，都要删掉
+    #    临时产物 —— 正式名此刻还没出现 ⇒ "失败" = 目标目录里什么都没留下（而不是留一份
+    #    缺参数的假产品：那种东西会让下游拿着它报出误导人的错误方向）。
+    try:
+        if not n:
+            raise BadArgs(
+                f"期货装配为空：{len(syms)} 个合约 × freq={freq} × [{d0} ~ {d1}] 没有任何 K 线。"
+                f"检查 ① 该周期是否已落库（`md_tools status` 的 fut 节）；"
+                f"② **1 分钟只有 1023 根滚动窗口**（≈4 个交易日）—— 长历史只能用 5m/60m/日线；"
+                f"③ 合约码是否正确（郑商所 4 位年码，如 MA2701.CZCE）。")
+        missing = [s for s in syms if s not in got]
+        if missing:
+            raise BadArgs(
+                f"期货装配缺合约：声明 {len(syms)} 个，实得 {len(got)} 个；**库里查不到** {missing}。"
+                f"常见原因：① 合约码拼错（郑商所是 4 位年码 `MA2701.CZCE`）；"
+                f"② 该周期未覆盖（1m 只有最近 1023 根）；③ 区间内该合约未上市/已到期。")
+        # 🔴 **真实合约的 `in_universe` 覆盖守卫**（2026-10-13 实测发现，fail-closed）：
+        # `fut_main` 目前是**单日快照**（实测 82 行、全是同一个交易日 —— 落地脚本每次只写当天，
+        # 历史靠日更逐日累积）。而真实合约（`MA2701.CZCE` 这类）的 `in_universe` **完全靠
+        # `JOIN fut_main ON trading_day`** ⇒ 窗口内没有映射的那些日子**全部 false** ⇒
+        # 引擎按"掉出主力"处理 ⇒ **开仓次日就换月平仓**，策略看起来在交易、其实一天都没持有，
+        # 而所有结构性判据（行数/主键/夜盘归属）**全绿**。这是最坏的一类错（静默全错）。
+        # 连续码（`MA0.`）不受影响（恒 True，不需要换月）。
+        _real = []
+        for _s in syms:
+            _code = _s.split(".")[0]
+            if not (_code[:-1].isalpha() and _code.endswith("0")):
+                _real.append(_s)
+        if _real and n_days and (n_main or 0) < n_days:
+            raise BadArgs(
+                f"期货装配含**真实合约** {_real}，但 `fut_main`（逐日主力/次主力映射）在本窗口只覆盖 "
+                f"**{n_main or 0} / {n_days} 个交易日**（{mn_main} ~ {mx_main}）—— 覆盖不到的日子 "
+                f"`in_universe` 会全为 false ⇒ 引擎按「掉出主力」处理 ⇒ **开仓次日就换月平仓**，"
+                f"回测看起来在跑、其实一天都没持有，而结构性判据全绿（静默全错）。\n"
+                f"三条出路：① **研究用连续码**（`MA0.CZCE` —— 恒 `in_universe=True`，无需换月；"
+                f"代价是换月点不产生跳空成本，属知情近似）；② 等 `fut_main` 逐日累积够窗口"
+                f"（落地脚本每次写当天，历史只会往前走）；③ 自己按真实合约造一份 `in_universe` 列"
+                f"并用 `--bars` 直调引擎（此时引擎的换月逻辑才是被验对象）。")
+        if bad_spec:
+            _det = "；".join(f"{s} 缺 {m.strip()}" for s, m in bad_spec)
+            raise BadArgs(
+                f"期货规格表有**参数缺失**：{_det}。\n"
+                f"成因是**数据层缺口**（不是引擎苛刻）：`ducklake_fut.fut_variety` 目前只有少数"
+                f"品种抓到了交易所/公司参数页（实测 82 个品种里 75 个 `fee_mode` 为空，"
+                f"1 万元档主池 5 个品种里 CS/RM 缺 tick + 手续费）。\n"
+                f"没有手续费率/乘数/保证金率就算不出净收益 —— 本仓 fail-closed，**绝不按 0 糊**。\n"
+                f"三条出路：① 换参数齐备的品种（当前 1 万元档可跑的是 C / FG / SA）；"
+                f"② 补 `scripts\\v2\\落地\\期货日更.py` 的参数抓取（看 `fut_variety.fee_src` "
+                f"非空的那几个品种是怎么拿到的）；③ 研究场景可用 `--specs` 手工给自造规格表，"
+                f"但**结论必须标明是假设值**。")
+        if not ns:
+            raise BadArgs(
+                f"期货装配缺**规格表**：bars 有 {n} 行，但按合约前导字母 join `fut_variety` "
+                f"没得到任何参数行。规格（乘数/tick/保证金率/手续费）是期货引擎的**硬输入**，"
+                f"缺它就 fail-closed（不按 0 糊）。检查 `ducklake_fut.fut_variety` 的 `variety` 列。")
+    except BaseException:
+        for _p in (out_w, specs_w):
+            try:
+                os.remove(_p)
+            except OSError:
+                pass
+        raise
+    # 守卫全过 ⇒ **原子提升**为正式名（同目录 rename；与本仓事实层 `.tmp → os.replace` 同款）。
+    os.replace(out_w, out)
+    os.replace(specs_w, specs_out)
+
+    meta = {
+        "source": "fut", "db": "fut", "db_mode": "lake",
+        "table": "fut_kline", "freq": freq,
+        "rows": int(n), "codes": int(nc),
+        "time_min": str(mn), "time_max": str(mx),
+        "period": [p0, p1],
+        # 口径标记：下游据此知道"年化 244、Asia/Shanghai + 夜盘归下一交易日、无复权、可双向 T+0"
+        "market": "fut", "calendar": "shanghai_futures", "adjust": "none",
+        "specs": specs_out, "spec_rows": int(ns),
+        "sha256": _sha256(out),
+    }
+    return out, meta
+
+
+# ---------------------------------------------------------------------------
 # lake 直连源（2026-09-28）：bars 从业务层现场前复权化装配；ind 由策略 fin_sql 现算
 # ---------------------------------------------------------------------------
 

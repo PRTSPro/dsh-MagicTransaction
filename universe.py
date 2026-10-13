@@ -110,12 +110,13 @@ def validate_universe(universe: object) -> list[str]:
         if not isinstance(it, str) or not it:
             raise BadArgs(f"CONFIG.universe 元素须为非空 str：{it!r}")
         if (_POOL_RE.match(it) or _CSV_RE.match(it) or _TSCODE_RE.match(it)
-                or _CRYPTO_RE.match(it)):
+                or _CRYPTO_RE.match(it) or _FUT_RE.match(it)):
             out.append(it)
         else:
             raise BadArgs(
                 f"CONFIG.universe 语法非法：{it!r}"
-                "（须 pool:<名> | csv:<路径> | 裸 ts_code 600000.SH | crypto:BTCUSDT,ETHUSDT）"
+                "（须 pool:<名> | csv:<路径> | 裸 ts_code 600000.SH | "
+                "crypto:BTCUSDT,ETHUSDT | fut:MA2701.CZCE,RB0.SHFE）"
             )
     return out
 
@@ -130,6 +131,29 @@ def crypto_symbols_of(universe: object) -> list[str]:
     for it in items:
         if isinstance(it, str) and (m := _CRYPTO_RE.match(it)):
             out += [s.strip().upper() for s in m.group(1).split(",") if s.strip()]
+    seen, uniq = set(), []
+    for s in out:
+        if s not in seen:
+            seen.add(s)
+            uniq.append(s)
+    return uniq
+
+
+_FUT_RE = re.compile(r"^fut:([A-Za-z0-9]+\.[A-Z]{2,6}(?:,[A-Za-z0-9]+\.[A-Z]{2,6})*)$")
+
+
+def fut_symbols_of(universe: object) -> list[str]:
+    """从 universe 里取期货合约（`fut:` 项）；无则空列表。
+
+    语法 = `fut:<合约>[,<合约>]`，合约形如 `MA2701.CZCE`（郑商所 4 位年码）或
+    `MA0.CZCE`（主力连续 —— **只作研究序列，不可用于撮合/盈亏**，见 docs §2）。
+    只做**提取**不做校验；多个 `fut:` 项合并去重（保持大小写：合约码大小写即语义）。
+    """
+    items = [universe] if isinstance(universe, str) else (universe or [])
+    out: list[str] = []
+    for it in items:
+        if isinstance(it, str) and (m := _FUT_RE.match(it.strip())):
+            out += [s.strip() for s in m.group(1).split(",") if s.strip()]
     seen, uniq = set(), []
     for s in out:
         if s not in seen:
@@ -275,13 +299,28 @@ def resolve(universe: object, start: str, end: str, *, daily: bool = False) -> d
             pit = False
             src = spec
             ivs = [(c, _d0, _d1) for c in codes]
+        elif spec.startswith("fut:"):
+            # 期货合约（2026-10-13 新增）：与 crypto: 同构 —— **不参与 A 股池/时点解析**，
+            # 只做语法校验 + 原样回传，并标 `pit=False`（期货无"池"概念；主力与次主力的
+            # 逐日切换由 `fut_main` 在装配阶段落成 `in_universe` 列，不在 universe 层管）。
+            from .universe import fut_symbols_of as _fso
+            _fs = _fso([spec])
+            if not _fs:
+                raise BadArgs(
+                    f"fut: 声明语法非法：{spec!r}（应形如 fut:MA2701.CZCE,RB0.SHFE —— "
+                    f"交易所后缀 + 合约码；郑商所是 4 位年码）")
+            codes = list(_fs)
+            pit = False
+            src = spec
+            ivs = [(c, _d0, _d1) for c in codes]
         else:
             m = _TSCODE_RE.match(spec)
             if m is None:
                 # fail-closed 且**说清楚**：别再让 AttributeError 被上层吞掉
                 raise BadArgs(
-                    f"universe 项无法识别：{spec!r}。支持三种写法 —— "
-                    f"`pool:<池名>` / `csv:<路径>` / `crypto:<SYM,SYM>` / 6 位裸代码（如 600519.SH）")
+                    f"universe 项无法识别：{spec!r}。支持四种写法 —— "
+                    f"`pool:<池名>` / `csv:<路径>` / `crypto:<SYM,SYM>` / `fut:<合约,合约>` / "
+                    f"6 位裸代码（如 600519.SH）")
             codes = [m.group(0)]
             pit = True  # 裸代码视为恒定存在（调用方负责其生命周期）
             src = spec

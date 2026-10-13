@@ -272,9 +272,18 @@ def window_equity(eq, start, end) -> list:
     按窗口裁剪算 0.67563 —— 差别就是区间前那段平坦预热日）。
     """
     s, e = str(start or "").replace("-", ""), str(end or "").replace("-", "")
-    return [(d, v) for d, v in (eq or [])
-            if (not s or s == "00000000" or str(d).replace("-", "") >= s)
-            and (not e or e == "00000000" or str(d).replace("-", "") <= e)]
+    # ⚠️ 权益行的**列数随域不同**：A 股/加密是 `(date, equity, …)`（≥2 列），
+    # **期货是 5 列** `(trading_day, 权益, 现金, 占用保证金, 浮盈)`。
+    # 原先写 `for d, v in eq` ⇒ 期货一跑就 `ValueError: too many values to unpack`，
+    # 产物五件套**整批不落盘**（回测结果本身是好的，所以只表现为一条 warn —— 很容易被忽略）。
+    # 判据改成"取前两列"，对三域都成立。
+    out = []
+    for row in (eq or []):
+        d, v = row[0], row[1]
+        if (not s or s == "00000000" or str(d).replace("-", "") >= s) \
+                and (not e or e == "00000000" or str(d).replace("-", "") <= e):
+            out.append((d, v))
+    return out
 
 
 def _window_perf(eq, annual_days, engine_obs=None) -> dict:

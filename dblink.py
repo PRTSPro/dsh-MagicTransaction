@@ -192,6 +192,26 @@ def attach_crypto(con, alias: str = "crypto", use: bool = False) -> str:
     return alias
 
 
+# ---- 期货库（ducklake_fut，2026-10-13 新增）----
+
+
+def attach_fut(con, alias: str = "fut", use: bool = False) -> str:
+    """期货库只读挂载（AS fut；下游 SQL 用 `fut.fut_kline` 前缀）。
+
+    2026-10-13 新增（期货域接入策略层）。与 crypto/ind 同一套 lake 挂载模板，只是 key 换 `fut`
+    —— 注册表在 `scripts\\v2\\lakedb.py`，**不在这里另写路径**（避免两处口径分裂）。
+
+    ⚠️ **期货与 A 股/加密是三个域**：本函数只负责把库挂上，**不做任何口径转换**。
+    `ts` 是 Asia/Shanghai naive 且**标签是分钟结束时刻**；**夜盘归下一交易日** ——
+    消费方一律按 `trading_day` 列聚合（见 `sources.materialize_bars_fut`）。
+    """
+    if not _attached(con, alias):
+        _lakedb().lake_attach(con, "fut", alias=alias, ro=True)
+    if use:
+        con.execute(f"USE {alias}")
+    return alias
+
+
 # ---- 回测冻结 K 线库（ducklake_bt，**已于 2026-09-29 退役删除**）----
 # 2026-10-01 全项目 review 清理：`attach_bt`/`bt_spec` 两个函数**已不存在**，原注释仍描述
 # 「dict 之外的调用方用 bt_spec()/attach_bt()」= 悬空引用。冻结库退役后 `bars="kline"` /

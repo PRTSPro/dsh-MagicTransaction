@@ -36,6 +36,10 @@ SUITES = [
     ("loop", "test_loop.py", "研发循环状态机"),
     ("reports", "test_reports.py", "回测产物 9 件套/复现"),
     ("crypto", "test_crypto.py", "加密域：源判定/universe/装配口径/市场路由/两域守卫"),
+    # 2026-10-13 期货域接线轮：把当轮手工验过的三件事转成**永久钉子** ——
+    # 市场路由（年化 244 而非加密的 365）、`trading_day` 必须 8 位 YYYYMMDD、
+    # 真实合约的 `in_universe` 覆盖守卫（`fut_main` 只有单日快照 ⇒ 覆盖不到就静默全错）。
+    ("fut", "test_fut.py", "期货域：源判定/universe/域目录/装配口径/三道守卫/引擎路由"),
     ("crypto_xcheck", "test_crypto_xcheck.py",
      "加密收益路径跨实现对拍（returns_oracle ↔ 引擎；无成本口径）"),
     ("crypto_manage", "test_crypto_manage.py",

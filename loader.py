@@ -26,20 +26,25 @@ from .universe import validate_universe
 VALID_FREQS = ("1min", "5min", "15min", "30min", "60min", "day")
 
 #: 分域目录（2026-10-03 用户要求「A 股策略与加密策略的管理要明显分开」）：
-#: `examples\ashare\` = A 股策略、`examples\crypto\` = 加密策略。
+#: `examples\ashare\` = A 股策略、`examples\crypto\` = 加密策略、`examples\fut\` = 期货策略。
 #: **目录即域**，与 `CONFIG.universe` 推断出的域必须一致（见 `_check_domain_dir`）。
-DOMAIN_DIRS = ("ashare", "crypto")
+DOMAIN_DIRS = ("ashare", "crypto", "fut")
 
 
 def _domain_of_universe(universe: Any) -> str:
-    """从 `CONFIG.universe` 推断域：含 `crypto:` 项 ⇒ `crypto`，否则 `ashare`。
+    """从 `CONFIG.universe` 推断域：`crypto:` ⇒ crypto、`fut:` ⇒ fut，否则 ashare。
 
-    （与 `universe.resolve` 的判据同源：两域语法刻意不重叠，`crypto:` 前缀是唯一入口。）
+    （与 `universe.resolve` 的判据同源：三域语法刻意不重叠，前缀是唯一入口。
+    ⚠️ **不按数据源猜市场** —— 本项目记录过"按数据源推断市场"把全 A 股篮子
+    路由到加密引擎的事故。）
     """
     items = universe if isinstance(universe, (list, tuple)) else [universe]
     for x in items:
-        if str(x).strip().lower().startswith("crypto:"):
+        s = str(x).strip().lower()
+        if s.startswith("crypto:"):
             return "crypto"
+        if s.startswith("fut:"):
+            return "fut"
     return "ashare"
 
 
@@ -58,19 +63,21 @@ def _check_domain_dir(source: str, cfg: dict) -> None:
     tail = s.split("\\examples\\", 1)[1]
     if "\\" not in tail:
         raise BadArgs(
-            "策略文件必须放在分域目录下：`examples\\ashare\\`（A 股）或 "
-            f"`examples\\crypto\\`（加密）—— 当前直接放在 examples 根：{source}")
+            "策略文件必须放在分域目录下：`examples\\ashare\\`（A 股）/ "
+            f"`examples\\crypto\\`（加密）/ `examples\\fut\\`（期货）"
+            f"—— 当前直接放在 examples 根：{source}")
     sub = tail.split("\\", 1)[0]
     if sub not in DOMAIN_DIRS:
         raise BadArgs(f"examples 下的策略目录须为 {'/'.join(DOMAIN_DIRS)}，"
                       f"得到 {sub!r}：{source}")
     want = _domain_of_universe(cfg.get("universe"))
     if sub != want:
-        why = "含 `crypto:` 前缀" if want == "crypto" else "无 `crypto:` 前缀"
+        why = {"crypto": "含 `crypto:` 前缀", "fut": "含 `fut:` 前缀"}.get(
+            want, "无 `crypto:`/`fut:` 前缀")
         raise BadArgs(
             f"策略域与目录不符：universe 推断为 **{want}**（{why}），"
             f"但文件位于 `examples\\{sub}\\` ⇒ 请移到 `examples\\{want}\\`"
-            f"（A 股与加密策略分域管理，禁止混放）：{source}")
+            f"（各域策略分域管理，禁止混放）：{source}")
 
 # 策略可见的 builtins 白名单：纯函数与字面量，不含 open/__import/exec/eval
 _ALLOWED_BUILTINS: dict[str, Any] = {

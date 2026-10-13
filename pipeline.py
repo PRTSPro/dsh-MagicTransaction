@@ -40,10 +40,13 @@ def _run_exe(exe: str, bars: str, decisions: str, fill_mode: str, defer_max: str
     cmd = [exe, "backtest", "--bars", bars, "--decisions", decisions,
            "--fill-mode", fill_mode]
     # 🔴 `--defer-max` **只在 A 股侧注入**（2026-10-02 全项目审查 rust-strategy-02）：
-    # 它是 A 股专属（"推迟成交上限"，配合涨跌停/停牌），加密 7×24 无此概念。
-    # 引擎侧现在对异域旗标 **fail-closed**（bad_args），而本函数原先**恒定**注入它
-    # ⇒ 加密 run 会被直接拒掉。判据用 `extra` 里有没有 `crypto`（即 `--market crypto`）。
-    if "crypto" not in extra:
+    # 它是 A 股专属（"推迟成交上限"，配合涨跌停/停牌），加密 7×24 无此概念，期货无涨跌停停牌
+    # 撮合推迟概念。引擎侧对异域旗标 **fail-closed**（bad_args）。
+    # ⚠️ 2026-10-13：判据原先是 `"crypto" not in extra`（**对列表做子串匹配**）—— 期货域
+    # 加进来后它命中"非 crypto"分支 ⇒ 注入空值 `--defer-max ""` ⇒ 引擎报"非整数"而回测
+    # 一条都跑不起来。改成**读 `--market` 的实际取值**（新增域自动正确，不再逐个加名字）。
+    _mkt = extra[extra.index("--market") + 1] if "--market" in extra else "ashare"
+    if _mkt not in ("crypto", "fut"):
         cmd += ["--defer-max", defer_max]
     cmd += extra + ["--json"]
     r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
@@ -257,6 +260,12 @@ def _emit_report(res: dict, *, strat, strategy_path: str, bars: str, out_dir, pl
             comparison_md=pl.get("comparison_md"))
         res["run_dir"] = run_dir
     except Exception as e:                       # noqa: BLE001 —— 产物失败不阻断回测结果
+        # 🔴 2026-10-13：`{type}: {msg}` 对"元组解包失败"这类错误**完全不够定位**
+        # （实测只得到 `ValueError: too many values to unpack (expected 2)`，
+        #  连是哪个函数、哪一行都没有）。`ADATA_DEBUG=1` 时打印完整栈。
+        if os.environ.get("ADATA_DEBUG"):
+            import traceback
+            traceback.print_exc()
         res["report_error"] = f"{type(e).__name__}: {e}"
         # ⚠️ 静默吞掉产物错误会让"报告没生成"变成无声事件（本会话就踩了）——
         # 至少打到 stderr，别让人对着空目录猜。
@@ -425,10 +434,10 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     # bars_intraday="lake[:5min|:15min|:30min]" → 推迟到决策产生后物化（白名单依赖决策日），
     #   数据源 = biz.minute_*_adj（双视图）；"kline…" → bad_args（退役提示）；
     #   其它字符串仍按**显式 parquet 快照路径**透传（既有行为，供测试/手工快照用）。
-    from .sources import (crypto_freq, is_crypto_spec, is_etf_spec,
-                        is_intraday_lake_spec, is_kline_spec, is_lake_spec, lake_ind_sql,
-                        materialize_bars_crypto, materialize_bars_etf,
-                        materialize_bars_lake, materialize_intraday)
+    from .sources import (crypto_freq, fut_freq, is_crypto_spec, is_etf_spec,
+                        is_fut_spec, is_intraday_lake_spec, is_kline_spec, is_lake_spec,
+                        lake_ind_sql, materialize_bars_crypto, materialize_bars_etf,
+                        materialize_bars_fut, materialize_bars_lake, materialize_intraday)
     bars_in = pl["bars"]
     bars_src_meta = None
     ind_sql = None
@@ -448,9 +457,10 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
                   "stamp_tax": "--stamp-tax", "slippage_bp": "--slippage-bp"}
     _fees = pl.get("fees")
     if _fees:
-        if is_crypto_spec(bars_in):
+        if is_crypto_spec(bars_in) or is_fut_spec(bars_in):
             raise BadArgs('pl["fees"] 是 **A 股**成本覆盖；加密域用 pl["taker_rate"]/["maker_rate"]/'
-                          '["slippage"] + pl["exit_fill"]（两套成本模型刻意独立，不通用）')
+                          '["slippage"] + pl["exit_fill"]，期货域用**规格表**'
+                          '（`--specs`：乘数/tick/保证金率/三档手续费）—— 三套成本模型刻意独立，不通用')
         if not isinstance(_fees, dict):
             raise BadArgs('pl["fees"] 须为对象：{commission_rate, min_commission, stamp_tax, slippage_bp}')
         _bad = sorted(set(map(str, _fees)) - set(_FEE_FLAGS))
@@ -540,6 +550,50 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
             crypto_extra += ["--no-funding"]
         if pl.get("no_liquidation") or strat.config.get("no_liquidation"):
             crypto_extra += ["--no-liquidation"]
+    elif is_fut_spec(bars_in):
+        # 期货域（2026-10-13）：与加密同构，但**多一张规格表**（乘数/tick/保证金率/三档手续费）
+        # —— 期货没有这些参数就算不出任何结论，引擎对缺规格 fail-closed（不按 0 糊）。
+        # 三条与加密同源的硬边界：① 时间 Asia/Shanghai 且**夜盘归下一交易日**（装配层已算好
+        # `trading_day`，引擎按它聚合；按 `ts` 自然日切 = 错一天 = 前视一天）；② 无复权
+        # （恒等双视图）；③ 目标方向协议（`buy`=目标持多 / `sell`=目标持空，反手要两条决策）。
+        market = "fut"
+        if "fill_mode" not in pl:
+            fill_mode = "next_open"      # 期货无收盘集合竞价，"次根开盘"更贴近真实成交
+        _ff = fut_freq(bars_in)
+        # 守卫①：**三域不混跑**（一个回测只能属于一个市场）
+        from .universe import fut_symbols_of
+        _uni = strat.config.get("universe") or []
+        _fs = fut_symbols_of(_uni)
+        _other = [u for u in ([_uni] if isinstance(_uni, str) else _uni)
+                  if not str(u).startswith("fut:")]
+        if _fs and _other:
+            raise BadArgs(f'CONFIG.universe 混了两个市场：期货项 {_fs} 与其它项 {_other}。'
+                          '期货回测的 universe 只能有 fut: 项（A 股池/代码与加密符号在期货域无意义）')
+        # 守卫②：CONFIG.freq 与 bars 粒度必须一致（不一致时"能跑但时间对不上"，比报错难查）
+        _want = {"1m": "1min", "5m": "5min", "15m": "15min",
+                 "30m": "30min", "60m": "60min", "1d": "day"}[_ff]
+        if str(strat.config.get("freq")) != _want:
+            raise BadArgs(f'CONFIG.freq 与 bars 粒度不一致：bars="fut:{_ff}" 要求 '
+                          f'freq="{_want}"，得到 {strat.config.get("freq")!r}')
+        bars, bars_src_meta = materialize_bars_fut(
+            strat, out_dir, period=(start, end), freq=_ff, codes=pl.get("codes"))
+        _specs = str((bars_src_meta or {}).get("specs") or "")
+        if not _specs:
+            raise BadArgs("期货装配没产出规格表（specs）—— 引擎 `--specs` 必填，"
+                          "缺它就没有保证金/手续费可言；检查 ducklake_fut.fut_variety")
+        crypto_extra += ["--market", "fut", "--specs", _specs]
+        # 期货专属可覆盖项（缺省走引擎缺省：滑点 1 跳 / 平仓优先平昨 / 换月平仓开）
+        if pl.get("slippage_ticks") is not None:
+            crypto_extra += ["--slippage-ticks", str(float(pl["slippage_ticks"]))]
+        _cp = pl.get("close_pref") or strat.config.get("close_pref")
+        if _cp:
+            crypto_extra += ["--close-pref", str(_cp)]
+        if pl.get("no_roll") or strat.config.get("no_roll"):
+            crypto_extra.append("--no-roll")
+        # `--defer-max`（推迟成交上限，配合涨跌停/停牌）是 **A 股专属** —— 期货引擎对
+        # 异域旗标 fail-closed。置 `None` 即不进命令行（`_run_exe` 按 `--market` 取值判），
+        # 同时让产物 `effective_params.defer_max` 如实记 None（不谎报 3）。
+        defer_max = None
     elif is_etf_spec(bars_in):
         # ETF 事实层（parquet_v2/etf，2026-10-10 新增）：双视图列契约与 lake2 逐列相同，
         # 数据源换成本仓 ETF 域（CHESHI 库迁移 + 腾讯日更）。ind 快照走同一条
@@ -673,7 +727,7 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         # 而不是反向开仓 —— 与两遍路径（2026-10-03 C-2 修复）口径一致。
         # A 股传 False ⇒ SQL 与输出 schema **逐位不变**。
         info = run_to_parquet(strat, bars, dec, ind=pl.get("ind"), ind_sql=ind_sql,
-                              allow_short=(market == "crypto"))
+                              allow_short=(market in ("crypto", "fut")))
         if start or end:
             # 单遍路径决策裁剪（2026-09-25 补齐，对齐两遍 _clip 语义）：信号 SQL 仍可
             # 全量算（含预热状态演化），窗外决策不进引擎；冷启动语义由策略信号自己声明
@@ -763,7 +817,7 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     # 反手发两条同刻决策（step=0 平旧 + reduce_only / step=1 开新）。A 股传 False ⇒
     # SQL 与输出 schema 逐位不变。
     info = run_to_parquet(strat, bars, entries, ind=pl.get("ind"), ind_sql=ind_sql,
-                          allow_short=(market == "crypto"))
+                          allow_short=(market in ("crypto", "fut")))
     entries_df = _clip(pd.read_parquet(entries))
     if is_intraday_lake_spec(intraday_in):   # 分钟快照：种子=buy 边沿 (码,日) 对（出场/重试/defer 由 41 日窗覆盖）
         bars_intraday, _m = materialize_intraday(
