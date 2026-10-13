@@ -112,9 +112,16 @@ def lake_days(con, key: str, table: str, date_col: str) -> list[str]:
             break
     if not pick:
         return []
-    # ⚠️ 日期类型两种：DATE / VARCHAR('YYYYMMDD') / TIMESTAMP —— 统一成 'YYYY-MM-DD'
+    # ⚠️ 日期类型三种：DATE / VARCHAR('YYYYMMDD') / TIMESTAMP —— 统一成 'YYYY-MM-DD'
+    # 🔴 2026-10-13 修：**TIMESTAMP 列必须先 CAST 成 DATE 再格式化**。原先只对
+    # `ts/funding_time/time` 走 `strftime(CAST(... AS DATE))`，其余一律
+    # `replace(CAST(col AS VARCHAR),'-','')` ⇒ 对 `updated_at`（TIMESTAMP）会得到
+    # `20261013 15:22:23`（**时间部分没被去掉**）⇒ 与原始层目录名对不上 ⇒
+    # 该规则的逐日覆盖**空转**（实测 `fut.contract` 报 "lake 0 天"）。
+    # 判据：任何 TIMESTAMP 作 `date_col` 的规则都应正常归一（本条不影响 DATE/VARCHAR 列）。
+    _TS_COLS = ("ts", "funding_time", "time", "updated_at")
     expr = (f"CAST(strftime(CAST(\"{pick}\" AS DATE), '%Y-%m-%d') AS VARCHAR)"
-            if pick in ("ts", "funding_time", "time")
+            if pick in _TS_COLS
             else f"replace(CAST(\"{pick}\" AS VARCHAR), '-', '')" if pick.endswith("_date") or pick == "date"
             else f"replace(CAST(\"{pick}\" AS VARCHAR), '-', '')")
     rows = con.execute(
@@ -354,6 +361,24 @@ def check_rw3(con) -> dict:
 
 # ---------------------------------------------------------------- 自检
 
+def _self_test_domains() -> list[str]:
+    """自检要"逐域补一天"的域集合 —— **从规则表推导**，不硬编码。
+
+    🔴 为什么要有这个函数（2026-10-13 接续轮）：原自检只写 crypto/ann/rep 三个域，
+    而断言遍历 `RULES.RULES` **全表** ⇒ 规则表每登记一个新日频域（先 `eastmoney.*`、
+    后 `fut.*`）这两项就**恒 FAIL** —— 是"自检前提与实现漂移"，不是实现缺陷。
+    推导式写法让"以后再加域"自动跟上：漏写某个域 ⇒ 下面"每条规则缺口恰降 1"立刻红。
+    `period_keyed`（`pool.rules`，按报告期不按日）与无 key 的规则跳过。
+    """
+    doms: list[str] = []
+    for r in RULES.RULES:
+        if r.get("period_keyed") or not r.get("key"):
+            continue
+        if r["domain"] not in doms:
+            doms.append(r["domain"])
+    return doms
+
+
 def _self_test() -> int:
     """负例自证：构造一个"lake 有、原始层没有"的日子 ⇒ RW-1 必红。"""
     ok = True
@@ -382,15 +407,27 @@ def _self_test() -> int:
             ok &= n_missing > 0
 
             # 补齐 10-12（只补一天）⇒ 缺口应只剩 10-11
-            RAW.write("crypto", "2026-10-12", "BTCUSDT.klines", b'[["x"]]')
-            RAW.write("ann", "2026-10-12", "ann_2026-10-12", b'{"a":1}')
-            RAW.write("rep", "2026-10-12", "rep_2026-10-12_q0", b'{"a":1}')
+            # 🔴 **逐域补**（2026-10-13 修）：域集合从规则表推导，漏一个域下面立刻红。
+            doms = _self_test_domains()
+            for _dom in doms:
+                RAW.write(_dom, "2026-10-12", f"selftest.{_dom}", b'[["selftest"]]')
             r1 = _me.check_rw1(_FakeCon(), ledger)
             detail = {k: v.get("missing_days") for k, v in r1.items()}
             print(f"  ② 补一天后各规则仍缺的天数：{detail}")
-            gone = all(v.get("missing_days", 1) < 2 for v in r1.values() if "error" not in v)
-            print("     补过的那天不再算缺口：", "OK" if gone else "FAIL")
-            ok &= gone
+            # 断言升级：**每条规则恰降 1**（原写法是"每规则都 <2"，对"规则表多一个域"不敏感
+            # —— 没被补到的域停在 2 也照样 <2 之外……实测原写法正是因此假 FAIL/漏判并存）。
+            worse = []
+            for k, v in r1.items():
+                if "error" in v or v.get("period_keyed"):
+                    continue
+                want = (r0.get(k) or {}).get("missing_days", 0) - 1
+                if v.get("missing_days", 0) != want:
+                    worse.append(f"{k}: 期望 {want}，实得 {v.get('missing_days')}")
+            print(f"     补过的那天不再算缺口（{len(doms)} 个域，每条规则恰降 1）：",
+                  "OK" if not worse else "FAIL（没被补到的域会停住不动）")
+            for w in worse:
+                print("       ✗", w)
+            ok &= not worse
 
             # 把剩下的登记进账本 ⇒ 应变成"不判红"
             r2 = _me.check_rw1(_FakeCon(), {"init_date": "2026-10-11", "rules": {

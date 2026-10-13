@@ -1800,8 +1800,8 @@ pub fn cmd_restore(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 // ---------------------------------------------------------------- 数据层锚点 / 自动备份
 
 /// lake 注册表（key → 目录名），与 lakedb.py 的 LAKES 同构
-/// （2026-10-02 加 `crypto`；2026-10-05 加 `ann`；2026-10-12 加 `rep`；`bt` 目录已退役但仍列出，
-///  lake_snapshot_stat 对不存在目录返回 (-1,-1)）
+/// （2026-10-02 加 `crypto`；2026-10-05 加 `ann`；2026-10-12 加 `rep`；2026-10-13 加 `fut`；
+///  `bt` 目录已退役但仍列出， lake_snapshot_stat 对不存在目录返回 (-1,-1)）
 const LAKE_DIRS: &[(&str, &str)] = &[
     ("biz", "ducklake"),
     ("fin", "ducklake_fin"),
@@ -1811,6 +1811,7 @@ const LAKE_DIRS: &[(&str, &str)] = &[
     ("crypto", "ducklake_crypto"),
     ("ann", "ducklake_ann"),
     ("rep", "ducklake_rep"),
+    ("fut", "ducklake_fut"),
     ("bt", "ducklake_bt"),
 ];
 

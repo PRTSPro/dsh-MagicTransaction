@@ -12,6 +12,7 @@ r"""v2 共享层 —— 路径常量 + DuckLake 挂载正本（2026-09-29 数据
     crypto 加密货币          E:\A-data\ducklake_crypto\         DuckLake(10-02新)  ✓ 可重建
     ann    公告域            E:\A-data\ducklake_ann\            DuckLake(10-05新)  ✓ 权威
     rep    研报域            E:\A-data\ducklake_rep\            DuckLake(10-12新)  ✓ 权威
+    fut    期货域            E:\A-data\ducklake_fut\            DuckLake(10-13新)  ✓ 可重建
     bt     backtest_kline    E:\A-data\ducklake_bt\             DuckLake(新)       ✗ 可重建
 
 挂载模板（AGENTS.md 硬约束 1，Python/Rust 同构）：
@@ -88,6 +89,16 @@ LAKES: dict[str, Lake] = {
     # scripts\v2\落地\研报汇总.py 重建。正文 markdown 持久层在 E:\A-data\rep_md\。
     "rep": Lake("rep", ROOT / "ducklake_rep" / "catalog.db", ROOT / "ducklake_rep" / "data",
                 "rep", None),
+    # fut：期货域（2026-10-13 新增，第 9 个在役库；**独立成域**，不与 A 股/加密混合）。
+    # 覆盖 5 家交易所的商品/金融期货（SHFE/DCE/CZCE/INE/CFFEX），只落"1 万元本金可做"的品种。
+    # 表：fut_kline（分钟/日 K）× fut_contract（合约级）× fut_variety（品种级参数：
+    # 乘数/tick/保证金/手续费/夜盘收盘）× fut_main（主力映射，派生）× fut_import_log（账本）。
+    # ⚠️ **时间口径**：`ts` 一律 **Asia/Shanghai naive**（与 A 股同时区、与加密 UTC 不同）；
+    #    `trading_day` 显式落列 —— **夜盘（21:00 起）归属下一交易日**，跨零点后的
+    #    00:00~02:30 bar 与前一晚 21:00 的 bar 同属一个 trading_day。日历用 A 股交易日历
+    #    （节假日一致），但**日盘/夜盘边界不能套 A 股的 09:30~15:00 语义**。
+    "fut": Lake("fut", ROOT / "ducklake_fut" / "catalog.db", ROOT / "ducklake_fut" / "data",
+                "fut", None),
     # bt：注册项暂留、目录 2026-09-29 已删（挂载即失败）；保留供退役检测与错误文案引用
     "bt": Lake("bt", ROOT / "ducklake_bt" / "catalog.db", ROOT / "ducklake_bt" / "data",
                "bt", ROOT / "backtest_kline.duckdb"),

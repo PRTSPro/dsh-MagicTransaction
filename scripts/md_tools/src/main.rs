@@ -555,6 +555,15 @@ pub(crate) const LAKES: &[LakeSpec] = &[
         alias: "rep",
         legacy: None,
     },
+    // fut：期货域（2026-10-13 新增，第 9 个在役库；独立成域，不与 A 股/加密混合）。
+    // 时间口径 = **Asia/Shanghai naive**，且 `trading_day` 显式落列（夜盘归下一交易日）。
+    LakeSpec {
+        key: "fut",
+        catalog: "ducklake:sqlite:E:/A-data/ducklake_fut/catalog.db",
+        data: "E:/A-data/ducklake_fut/data",
+        alias: "fut",
+        legacy: None,
+    },
 ];
 
 pub(crate) fn lake_spec(key: &str) -> Result<&'static LakeSpec, Box<dyn std::error::Error>> {

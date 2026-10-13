@@ -11,6 +11,7 @@ mod ca;
 mod emit;
 mod engine;
 mod engine_crypto;
+mod engine_fut;
 mod input;
 mod pool;
 mod state;
@@ -33,6 +34,8 @@ use crate::input::Store;
 enum Market {
     AShare,
     Crypto,
+    /// 国内期货（2026-10-13 新增）：走 `engine_fut`，与 A 股/加密**三条路径零共享规则代码**
+    Fut,
 }
 
 impl Market {
@@ -40,8 +43,9 @@ impl Market {
         match s {
             "a_share" | "ashare" | "a" => Ok(Market::AShare),
             "crypto" => Ok(Market::Crypto),
+            "fut" | "futures" => Ok(Market::Fut),
             other => Err(format!(
-                "bad_args: --market 须为 a_share|crypto，得到 {other:?}"
+                "bad_args: --market 须为 a_share|crypto|fut，得到 {other:?}"
             )),
         }
     }
@@ -206,6 +210,15 @@ struct BacktestArgs {
     xdxr: String,
     /// 市场域（默认 A 股；`crypto` 走 `engine_crypto`，两条路径完全独立）
     market: Market,
+    /// 期货：规格表路径（parquet/csv；列契约见 `engine_fut::FutStore::open`）。
+    ///
+    /// **必填**（`--market fut` 时）：期货没有保证金/手续费率就算不出任何结论，
+    /// 缺席即 `bad_args` 拒跑 —— 不许按 0 费率糊过去。
+    specs: String,
+    /// 期货：滑点 = `slippage_ticks × price_tick`（缺省 1 跳）
+    slippage_ticks: f64,
+    /// 期货：平仓批次优先顺序（`prev` 平昨优先 = 缺省 / `today` 平今优先）
+    close_pref: String,
     /// 加密：默认杠杆（决策无覆盖时）
     leverage: f64,
     /// 加密：固定资金费率（per-8h 小数）—— **仅在未给 --funding 时生效**
@@ -268,6 +281,13 @@ struct BacktestArgs {
     min_commission_explicit: bool,
     stamp_tax_explicit: bool,
     slippage_bp_explicit: bool,
+    /// 期货专属旗标的显式标记（用于三域互斥守卫：A 股/加密路径见到它们即 bad_args，
+    /// 不许静默忽略 —— 见 `run_backtest` 里的两处 fail-closed 白名单）
+    specs_explicit: bool,
+    slippage_ticks_explicit: bool,
+    no_roll: bool,
+    no_roll_explicit: bool,
+    close_pref_explicit: bool,
 }
 
 fn cmd_backtest(args: &[String]) -> ExitCode {
@@ -337,6 +357,10 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
         xdxr: crate::ca::DEFAULT_DIR.to_string(),
         // 默认 A 股 —— **默认值不变 = A 股路径逐位回归**（加密必须显式 --market crypto）
         market: Market::AShare,
+        // 期货（`--market fut` 才用到）：规格表必填；滑点缺省 1 跳；平仓批次缺省平昨优先
+        specs: String::new(),
+        slippage_ticks: 1.0,
+        close_pref: "prev".to_string(),
         leverage: 1.0,
         funding_rate: 0.0001,
         funding: String::new(),
@@ -354,6 +378,11 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
         funding_rate_explicit: false,
         funding_explicit: false,
         xdxr_explicit: false,
+        specs_explicit: false,
+        slippage_ticks_explicit: false,
+        no_roll: false,
+        no_roll_explicit: false,
+        close_pref_explicit: false,
         defer_max_explicit: false,
         limit_tol_explicit: false,
         sell_fill_explicit: false,
@@ -520,6 +549,38 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
                 let v = take(&mut i, "--market")?;
                 a.market = Market::parse(&v)?;
             }
+            "--specs" => {
+                a.specs_explicit = true;
+                a.specs = take(&mut i, "--specs")?;
+            }
+            "--slippage-ticks" => {
+                a.slippage_ticks_explicit = true;
+                let v = take(&mut i, "--slippage-ticks")?;
+                a.slippage_ticks = v
+                    .parse()
+                    .map_err(|_| format!("bad_args: --slippage-ticks 须为数字: {v}"))?;
+                if !(a.slippage_ticks.is_finite() && a.slippage_ticks >= 0.0) {
+                    return Err(format!(
+                        "bad_args: --slippage-ticks 须为非负的有限数，得到 {}",
+                        a.slippage_ticks
+                    ));
+                }
+            }
+            "--no-roll" => {
+                a.no_roll = true;
+                a.no_roll_explicit = true;
+            }
+            "--close-pref" => {
+                a.close_pref_explicit = true;
+                let v = take(&mut i, "--close-pref")?;
+                if v != "prev" && v != "today" {
+                    return Err(format!(
+                        "bad_args: --close-pref 须为 prev|today，得到 {v:?}\
+                         （各交易所对「未指定平今/平昨时先平哪个」并不一致 ⇒ 本仓不猜，必须显式给）"
+                    ));
+                }
+                a.close_pref = v;
+            }
             "--leverage" => {
                 a.leverage_explicit = true;
                 let v = take(&mut i, "--leverage")?;
@@ -644,6 +705,12 @@ fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             (a.min_commission_explicit, "--min-commission"),
             (a.stamp_tax_explicit, "--stamp-tax"),
             (a.slippage_bp_explicit, "--slippage-bp"),
+            // 期货专属（2026-10-13）：见到即拒。**反向守卫同样要补** —— 只挡一个方向
+            // 等于把「两域旗标静默互串」这个已修过的 bug 换个方向再犯一次。
+            (a.specs_explicit, "--specs"),
+            (a.slippage_ticks_explicit, "--slippage-ticks"),
+            (a.no_roll_explicit, "--no-roll"),
+            (a.close_pref_explicit, "--close-pref"),
         ]
         .iter()
         .filter(|(set, _)| *set)
@@ -651,13 +718,52 @@ fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
         .collect();
         if !bad.is_empty() {
             return Err(format!(
-                "bad_args: {} 是 **A 股专属**旗标，不能用于 `--market crypto`（加密 7×24、\
+                "bad_args: {} 是 **A 股/期货专属**旗标，不能用于 `--market crypto`（加密 7×24、\
                  无涨跌停/停牌/复权/除权除息，这些参数没有对应语义）。\
                  要么去掉它们，要么把 --market 改回 ashare。",
                 bad.join(" / ")
             ));
         }
         return run_backtest_crypto(a);
+    }
+    if a.market == Market::Fut {
+        // 期货专属旗标与另两域的**互斥守卫**（照加密域 rust-strategy-02 的教训：
+        // 参数被静默吃掉是最坏的一类错 —— 结论变了却没有任何信号）
+        let bad: Vec<&str> = [
+            (a.xdxr_explicit, "--xdxr"),
+            (a.defer_max_explicit, "--defer-max"),
+            (a.limit_tol_explicit, "--limit-tol"),
+            (a.sell_fill_explicit, "--sell-fill"),
+            (a.commission_rate_explicit, "--commission-rate"),
+            (a.min_commission_explicit, "--min-commission"),
+            (a.stamp_tax_explicit, "--stamp-tax"),
+            (a.slippage_bp_explicit, "--slippage-bp"),
+            (a.leverage_explicit, "--leverage"),
+            (a.funding_rate_explicit, "--funding-rate"),
+            (a.no_funding, "--no-funding"),
+            (a.funding_explicit, "--funding"),
+            (a.taker_rate.is_some(), "--taker-rate"),
+            (a.maker_rate.is_some(), "--maker-rate"),
+            (a.slippage.is_some(), "--slippage"),
+            (a.exit_fill.is_some(), "--exit-fill"),
+            (a.liq_fee_rate.is_some(), "--liq-fee-rate"),
+            (a.liq_forfeit_margin, "--liq-forfeit-margin"),
+            (a.no_liquidation, "--no-liquidation"),
+        ]
+        .iter()
+        .filter(|(set, _)| *set)
+        .map(|(_, name)| *name)
+        .collect();
+        if !bad.is_empty() {
+            return Err(format!(
+                "bad_args: {} 属于 A 股/加密专属旗标，不能用于 `--market fut`。\
+                 期货的口径是**整手 / 三档手续费 / 品种保证金率 / 按 tick 滑点**，\
+                 这些参数没有对应语义（此前会静默忽略 ⇒ 结论变了却无任何信号）。\
+                 要么去掉它们，要么改回 --market ashare|crypto。",
+                bad.join(" / ")
+            ));
+        }
+        return run_backtest_fut(a);
     }
     // A 股方向：加密专属旗标一律拒绝（见上）
     let bad_crypto: Vec<&str> = [
@@ -672,6 +778,11 @@ fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
         (a.liq_fee_rate.is_some(), "--liq-fee-rate"),
         (a.liq_forfeit_margin, "--liq-forfeit-margin"),
         (a.no_liquidation, "--no-liquidation"),
+        // 期货专属（2026-10-13）：见到即拒（静默忽略 = 结论变了却无任何信号）
+        (a.specs_explicit, "--specs"),
+        (a.slippage_ticks_explicit, "--slippage-ticks"),
+        (a.no_roll_explicit, "--no-roll"),
+        (a.close_pref_explicit, "--close-pref"),
     ]
     .iter()
     .filter(|(set, _)| *set)
@@ -679,9 +790,9 @@ fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
     .collect();
     if !bad_crypto.is_empty() {
         return Err(format!(
-            "bad_args: {} 是 **加密专属**旗标，不能用于 A 股回测（缺省 --market 即 ashare）。\
-             A 股没有杠杆/资金费/强平概念，这些参数此前被**静默忽略**、结果与不传时逐字节相同。\
-             要么去掉它们，要么加 `--market crypto`。",
+            "bad_args: {} 是 **加密/期货专属**旗标，不能用于 A 股回测（缺省 --market 即 ashare）。\
+             A 股没有杠杆/资金费/强平/整手保证金概念，这些参数此前被**静默忽略**、结果与不传时逐字节相同。\
+             要么去掉它们，要么加 `--market crypto`（或 `--market fut`）。",
             bad_crypto.join(" / ")
         ));
     }
@@ -1081,6 +1192,169 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             }),
             None => serde_json::Value::Null,
         },
+        "trades": trades_json,
+        "rejects": rejects_json,
+        "equity": equity_json,
+    }))
+}
+
+/// 期货回测（`--market fut`，2026-10-13 新增）—— 与 A 股/加密**零共享规则代码**，
+/// 只对齐 JSON 交付契约（否则消费侧要学第三套 schema）。
+///
+/// 输入：`--bars`（**必须带 `trading_day` 列**）+ `--decisions` + **`--specs`**（品种规格表）
+/// 输出：同一 envelope，外加 `fut` 块（成本口径回显 + **未建模清单**）。
+fn run_backtest_fut(a: &BacktestArgs) -> Result<serde_json::Value, String> {
+    if a.specs.is_empty() {
+        return Err(
+            "bad_args: `--market fut` 必须给 `--specs <规格表>`（parquet/csv；列 = \
+             symbol,multiplier,price_tick,margin_rate,fee_open,fee_close,fee_close_today,fee_mode）。\
+             期货没有保证金率/合约乘数/手续费档就算不出任何结论 —— 本仓 fail-closed，\
+             绝不按 0 糊过去（那会产出一个「能跑、指标自洽、但全错」的回测）。"
+                .into(),
+        );
+    }
+    if !a.bars_intraday.is_empty() {
+        return Err(
+            "bad_args: fut 路径不支持 --bars-intraday（期货的分钟粒度直接物化成 bars 即可）".into(),
+        );
+    }
+    if a.trial {
+        return Err(
+            "bad_args: fut 路径暂不支持 --trial（`state_fut` 状态三件套尚未落地；\
+             单遍信号路径不受影响）"
+                .into(),
+        );
+    }
+    let store = engine_fut::FutStore::open(&a.bars, &a.decisions, &a.specs)?;
+    let cfg = engine_fut::FutCfg {
+        capital: a.capital,
+        size_fraction: a.size_fraction,
+        fill_mode: a.fill_mode,
+        max_positions: a.max_positions,
+        slippage_ticks: a.slippage_ticks,
+        close_pref: if a.close_pref == "today" {
+            sim_core::pf_fut::ClosePref::TodayFirst
+        } else {
+            sim_core::pf_fut::ClosePref::PrevFirst
+        },
+        liquidation_enabled: true,
+        roll_close: !a.no_roll,
+    };
+    let s = engine_fut::run(&store, &cfg)?;
+
+    // ⚠️ 年化天数 = **244**（国内期货与 A 股同口径的交易日数）—— 不是加密的 365
+    let eq_vals: Vec<f64> = s.equity.iter().map(|e| e.2).collect();
+    let m = sim_core::perf::metrics_with_days(&eq_vals, a.capital, 244.0);
+
+    let (mut wins, mut losses, mut closes) = (0.0, 0.0, 0.0);
+    for t in &s.trades {
+        if t.action == "close"
+            || t.action == "reduce"
+            || t.action == "roll"
+            || t.action == "liquidation"
+        {
+            closes += 1.0;
+            if t.pnl > 0.0 {
+                wins += 1.0;
+            } else {
+                losses += 1.0;
+            }
+        }
+    }
+
+    let trades_json: Vec<serde_json::Value> = s
+        .trades
+        .iter()
+        .map(|t| {
+            json!({
+                "decision_time": t.decision_time, "symbol": t.symbol, "time": t.time,
+                // 期货用**交易日**（夜盘归下一交易日）—— 消费侧按它聚合，别用 time 的自然日
+                "trading_day": t.trading_day, "action": t.action, "side": t.side,
+                // ⚠️ `lots` 是**整数手**（A 股的 qty 也是整数但含义不同：股）
+                "lots": t.lots,
+                "price": sim_core::fmt::round_n(t.price, 6),
+                "fee": sim_core::fmt::round_n(t.fee, 6),
+                // 平今档缺档 ⇒ 费用是近似值（消费侧必须知道，别当成"已精确建模"）
+                "fee_approx": t.fee_approx,
+                "close_today": t.close_today,
+                "pnl": sim_core::fmt::round_n(t.pnl, 4),
+                "note": t.note,
+            })
+        })
+        .collect();
+    let rejects_json: Vec<serde_json::Value> = s
+        .rejects
+        .iter()
+        .map(|r| {
+            json!({"decision_time": r.decision_time, "symbol": r.symbol,
+                   "side": r.side, "reason": r.reason})
+        })
+        .collect();
+    let equity_json: Vec<serde_json::Value> = s
+        .equity
+        .iter()
+        .map(|(d, cash, eq, mg, un)| {
+            json!([
+                d,
+                sim_core::fmt::round_n(*eq, 4),
+                sim_core::fmt::round_n(*cash, 2),
+                sim_core::fmt::round_n(*mg, 2),
+                sim_core::fmt::round_n(*un, 2)
+            ])
+        })
+        .collect();
+
+    let final_eq = eq_vals.last().copied().unwrap_or(a.capital);
+    let margin_final = s.equity.last().map(|e| e.3).unwrap_or(0.0);
+
+    Ok(json!({
+        "config": {"market": "fut", "capital": a.capital,
+                   "size_fraction": a.size_fraction, "max_positions": a.max_positions,
+                   "specs": a.specs, "fill_mode": format!("{:?}", a.fill_mode)},
+        "perf": {
+            "total_return": sim_core::fmt::round_n(m.total_return, 6),
+            "annualized": sim_core::fmt::round_n(m.annualized, 6),
+            "max_drawdown": sim_core::fmt::round_n(m.max_drawdown, 6),
+            "sharpe": sim_core::fmt::round_n(m.sharpe, 4),
+            "annual_days": m.annual_days, "obs": m.obs,
+        },
+        "stats": {
+            "decisions": s.decisions_total as u64,
+            "decisions_real": s.decisions_total as u64,
+            "holds": s.holds_total as u64,
+            "trades": s.trades.len() as u64,
+            "rejects": s.rejects.len() as u64,
+            "closes": closes as u64, "wins": wins as u64, "losses": losses as u64,
+            "win_rate": if closes > 0.0 { wins / closes } else { 0.0 },
+            "total_fees": sim_core::fmt::round_n(s.fees_total, 4),
+            "cash_final": sim_core::fmt::round_n(s.cash_final, 2),
+            "equity_final": sim_core::fmt::round_n(final_eq, 2),
+            "equity_points": s.equity.len() as u64,
+            "codes": store.codes().len() as u64,
+        },
+        "fut": {
+            "realized_pnl": sim_core::fmt::round_n(s.realized_pnl, 4),
+            "liquidations": s.liquidations as u64,
+            "open_positions": s.open_positions as u64,
+            "open_symbols": s.open_symbols,
+            "margin_final": sim_core::fmt::round_n(margin_final, 2),
+            "bankrupt": sim_core::perf::ever_nonpositive(&eq_vals),
+            // 口径回显：本次实际生效的成本与批次口径（消费侧不必猜）
+            "costs": {
+                "slippage_ticks": cfg.slippage_ticks,
+                "close_pref": if cfg.close_pref == sim_core::pf_fut::ClosePref::TodayFirst {
+                    "today"
+                } else {
+                    "prev"
+                },
+                "roll_close": cfg.roll_close,
+                "liquidation_enabled": cfg.liquidation_enabled,
+                "fee_basis": "specs（品种级；交易所口径还是公司口径由 --specs 的生成方决定）",
+            },
+            // 未建模清单由引擎给（口径近似必须显式回显）
+            "unmodeled": s.unmodeled,
+        },
+        "state": serde_json::Value::Null,
         "trades": trades_json,
         "rejects": rejects_json,
         "equity": equity_json,

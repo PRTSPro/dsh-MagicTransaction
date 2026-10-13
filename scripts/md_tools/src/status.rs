@@ -1298,6 +1298,99 @@ fn sec_rep() -> Section {
     }
 }
 
+/// 期货域（2026-10-13 新增，第 11 节）：`ducklake_fut` 水位 + 周期覆盖 + 1 万元档品种数。
+/// ⚠️ **只报不判**（与 `finance`/`crypto`/`ann`/`rep` 同待遇）：期货按**交易日**推进，
+/// 而夜盘属下一交易日、各品种夜盘收盘时点不同（23:00/01:00/02:30/无）—— 拿统一的
+/// "今天有没有数据"判 stale 会逢夜盘/逢假必红，长期误报会把真告警一起训练掉。
+fn sec_fut() -> Section {
+    let name = "fut";
+    let conn = match crate::lake_ro_open("fut", "fut") {
+        Ok(c) => c,
+        Err(e) => {
+            let msg = e.to_string();
+            let (st, note) = if is_lock_msg(&msg) {
+                (St::Busy, "期货库被占用(写入中?)".to_string())
+            } else if is_missing_msg(&msg) {
+                (St::Missing, format!("期货库(lake)不存在或未建: {msg}"))
+            } else {
+                (St::Unknown, format!("打开失败: {msg}"))
+            };
+            return Section {
+                name,
+                st,
+                latest: String::new(),
+                note,
+                detail: json!(null),
+            };
+        }
+    };
+    let _ = conn.execute("USE fut", []);
+    let (rows, syms, latest): (i64, i64, Option<String>) = conn
+        .query_row(
+            "SELECT count(*), count(DISTINCT symbol), CAST(max(trading_day) AS VARCHAR) \
+             FROM fut.fut_kline",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap_or((0, 0, None));
+    // 逐周期覆盖：1 分钟只覆盖最近 1023 根（源硬限制），与 60m/日线的历史深度**天然不同**
+    let per_freq: Vec<String> = match conn.prepare(
+        "SELECT freq, count(DISTINCT symbol), CAST(min(trading_day) AS VARCHAR) \
+         FROM fut.fut_kline GROUP BY freq ORDER BY freq",
+    ) {
+        Ok(mut st) => st
+            .query_map([], |r| {
+                Ok(format!(
+                    "{}:{}({}起)",
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?
+                ))
+            })
+            .and_then(|it| it.collect::<Result<Vec<_>, _>>())
+            .unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
+    let (in_scope, watch): (i64, i64) = conn
+        .query_row(
+            "SELECT count(*) FILTER (WHERE in_scope), \
+                    count(*) FILTER (WHERE reject_reason LIKE 'watch%') \
+             FROM fut.fut_variety",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap_or((0, 0));
+    let (ok_n, bad_n): (i64, i64) = conn
+        .query_row(
+            "SELECT count(*) FILTER (WHERE status = 'ok'), \
+                    count(*) FILTER (WHERE status <> 'ok') FROM fut.fut_import_log",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap_or((0, 0));
+    let main_n: i64 = conn
+        .query_row("SELECT count(*) FROM fut.fut_main", [], |r| r.get(0))
+        .unwrap_or(0);
+    let latest_s = latest.clone().unwrap_or_default();
+    let note = if rows == 0 {
+        "期货库为空(先跑 落地\\期货日更.py)".to_string()
+    } else {
+        format!(
+            "{rows} 行 / {syms} 合约;1 万元档 {in_scope} 品种(观察 {watch});\
+             账本 ok={ok_n} 非 ok={bad_n};主力映射 {main_n} 行"
+        )
+    };
+    Section {
+        name,
+        st: St::Ok,
+        latest: latest_s,
+        note,
+        detail: json!({"rows": rows, "symbols": syms, "per_freq": per_freq,
+                       "in_scope": in_scope, "watch": watch,
+                       "ledger_ok": ok_n, "ledger_bad": bad_n, "main_rows": main_n}),
+    }
+}
+
 /// 错误串截断（note 里放完整堆栈会把表格撑爆）
 fn short(s: &str) -> String {
     s.chars().take(80).collect()
@@ -1422,13 +1515,15 @@ pub fn cmd_status(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let crypto = sec_crypto();
     let ann = sec_ann();
     let rep = sec_rep();
+    let fut = sec_fut();
     let (channel, health) = sec_state();
     let sections = vec![
-        fact, biz, ind, index, finance, crypto, ann, rep, channel, health,
+        fact, biz, ind, index, finance, crypto, ann, rep, fut, channel, health,
     ];
-    // 判据只统计 A 股链路 + 通道/健康；`crypto`/`ann`/`rep` 与 `finance` 一样是**独立节奏，只报不判**
-    // （加密 7×24、公告按公告日期、研报按发布日，都由独立脚本驱动；算进来会让各域的故障域串在一起）
-    const NOT_JUDGED: [&str; 4] = ["finance", "crypto", "ann", "rep"];
+    // 判据只统计 A 股链路 + 通道/健康；`crypto`/`ann`/`rep`/`fut` 与 `finance` 一样是**独立节奏，只报不判**
+    // （加密 7×24、公告按公告日期、研报按发布日、期货按交易日+夜盘归属，都由独立脚本驱动；
+    //  算进来会让各域的故障域串在一起）
+    const NOT_JUDGED: [&str; 5] = ["finance", "crypto", "ann", "rep", "fut"];
     let (mut n_stale, mut n_missing, mut n_busy) = (0, 0, 0);
     for s in &sections {
         if NOT_JUDGED.contains(&s.name) {

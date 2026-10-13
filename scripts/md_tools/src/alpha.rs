@@ -1211,6 +1211,11 @@ fn open_biz() -> Result<duckdb::Connection, Box<dyn std::error::Error>> {
     conn.execute("SET memory_limit='4GB'", [])?;
     conn.execute("SET threads=4", [])?;
     crate::lake_attach(&conn, "biz", "biz", true)?;
+    // 期货 lake（2026-10-13 加，供 `--source fut` 用）：**故意忽略失败** ——
+    // fut 是**可选源**，而 A 股/ETF 路径（list/compute/bench 默认）不该因为期货库异常
+    // 而**新增硬依赖**（那是对无关路径的回归）。真要用 `--source fut` 时，
+    // `fut.fut_kline` 查不到会**明确报错**（不是静默降级成空面板）。
+    let _ = crate::lake_attach(&conn, "fut", "fut", true);
     Ok(conn)
 }
 

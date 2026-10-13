@@ -88,6 +88,15 @@ impl UniverseMode {
 pub enum DataSource {
     Ashare,
     Etf,
+    /// 期货（2026-10-13 加）：读 `ducklake_fut.fut_kline` 的**日线**（`freq='1d'`）。
+    /// 🔴 三条口径（写死，见 `.agents\docs\期货域.md` §8）：
+    /// ① **恒等双视图** —— 期货无复权概念 ⇒ `adj_factor` 恒 **1.0**（与加密域同款先例：
+    ///    写成恒等而非缺列，让下游 223 条因子与 bench 判据零改动）；
+    /// ② 日期列一律用 **`trading_day`**（**夜盘归下一交易日**后的交易日列），
+    ///    **不是 `ts`/`time`**（后者在期货里还是 VARCHAR）；
+    /// ③ 横截面用**主力连续码**（`XX0.EXCH`）⇒ **换月跳空未建模**（知情近似，
+    ///    与 `fut_trend_ma` 用连续码做研究同一类）。
+    Fut,
 }
 
 /// ETF 日线事实层 glob（与 apps/strategy/sources.py::_ETF_DAY 同口径）
@@ -98,8 +107,9 @@ impl DataSource {
         match s {
             "ashare" => Ok(DataSource::Ashare),
             "etf" => Ok(DataSource::Etf),
+            "fut" => Ok(DataSource::Fut),
             other => Err(format!(
-                "bad_args: --source 只接受 ashare|etf，实得 {other}"
+                "bad_args: --source 只接受 ashare|etf|fut，实得 {other}"
             )),
         }
     }
@@ -107,12 +117,14 @@ impl DataSource {
         match self {
             DataSource::Ashare => "ashare",
             DataSource::Etf => "etf",
+            DataSource::Fut => "fut",
         }
     }
     fn dates_sql(&self) -> String {
         match self {
             DataSource::Ashare => "SELECT DISTINCT CAST(trade_date AS VARCHAR) FROM biz.day_adj WHERE trade_date BETWEEN CAST(? AS DATE) AND CAST(? AS DATE) ORDER BY 1".to_string(),
             DataSource::Etf => format!("SELECT DISTINCT CAST(trade_date AS VARCHAR) FROM read_parquet('{}') WHERE trade_date BETWEEN CAST(? AS DATE) AND CAST(? AS DATE) ORDER BY 1", ETF_DAY_GLOB),
+            DataSource::Fut => "SELECT DISTINCT CAST(trading_day AS VARCHAR) FROM fut.fut_kline WHERE freq = '1d' AND trading_day BETWEEN CAST(? AS DATE) AND CAST(? AS DATE) ORDER BY 1".to_string(),
         }
     }
     fn last_date_sql(&self) -> String {
@@ -124,25 +136,36 @@ impl DataSource {
                 "SELECT CAST(max(trade_date) AS VARCHAR) FROM read_parquet('{}')",
                 ETF_DAY_GLOB
             ),
+            DataSource::Fut => {
+                "SELECT CAST(max(trading_day) AS VARCHAR) FROM fut.fut_kline WHERE freq = '1d'"
+                    .to_string()
+            }
         }
     }
     fn calendar_sql(&self) -> String {
         match self {
             DataSource::Ashare => "SELECT DISTINCT CAST(trade_date AS VARCHAR) FROM biz.day_adj WHERE trade_date <= CAST(? AS DATE) ORDER BY 1".to_string(),
             DataSource::Etf => format!("SELECT DISTINCT CAST(trade_date AS VARCHAR) FROM read_parquet('{}') WHERE trade_date <= CAST(? AS DATE) ORDER BY 1", ETF_DAY_GLOB),
+            DataSource::Fut => "SELECT DISTINCT CAST(trading_day AS VARCHAR) FROM fut.fut_kline WHERE freq = '1d' AND trading_day <= CAST(? AS DATE) ORDER BY 1".to_string(),
         }
     }
-    /// 上市日历：A 股读 biz.stock_universe（8 位整数 date）；ETF 没有该表，取**首根 bar**
+    /// 上市日历：A 股读 biz.stock_universe（8 位整数 date）；ETF 没有该表，取**首根 bar**；
+    /// 期货同理取**首根日线 bar**（连续码没有"上市日"概念，首根 bar 即其可用起点）
     fn listing_sql(&self) -> String {
         match self {
             DataSource::Ashare => "SELECT ts_code, CAST(CAST(strptime(CAST(list_date AS VARCHAR), '%Y%m%d') AS DATE) AS VARCHAR) FROM biz.stock_universe".to_string(),
             DataSource::Etf => format!("SELECT ts_code, CAST(min(trade_date) AS VARCHAR) FROM read_parquet('{}') GROUP BY 1", ETF_DAY_GLOB),
+            DataSource::Fut => "SELECT symbol AS ts_code, CAST(min(trading_day) AS VARCHAR) FROM fut.fut_kline WHERE freq = '1d' GROUP BY 1".to_string(),
         }
     }
     fn bars_sql(&self) -> String {
         match self {
             DataSource::Ashare => "SELECT d.ts_code, CAST(d.trade_date AS VARCHAR), d.open, d.high, d.low, d.close, d.vol, d.amount, f.adj_factor FROM biz.day_adj d JOIN _alpha_codes c ON c.ts_code = d.ts_code LEFT JOIN biz.raw_adj_factor f ON f.ts_code = d.ts_code AND f.trade_date = strftime(d.trade_date, '%Y%m%d') WHERE d.trade_date BETWEEN CAST(? AS DATE) AND CAST(? AS DATE)".to_string(),
             DataSource::Etf => format!("SELECT d.ts_code, CAST(d.trade_date AS VARCHAR), d.open_adj, d.high_adj, d.low_adj, d.close_adj, d.vol, d.amount, d.adj_factor FROM read_parquet('{}') d JOIN _alpha_codes c ON c.ts_code = d.ts_code WHERE d.trade_date BETWEEN CAST(? AS DATE) AND CAST(? AS DATE)", ETF_DAY_GLOB),
+            // 期货：**恒等双视图**（无复权 ⇒ adj_factor 恒 1.0，与加密域同款先例）
+            // ⚠️ 列名是 **`volume`** 不是 `vol`（实测 Binder Error 抓出来的：fut_kline 的列是
+            //    volume/amount/open/high/low/close —— 与 biz.day_adj 的 `vol` 不同名）
+            DataSource::Fut => "SELECT k.symbol AS ts_code, CAST(k.trading_day AS VARCHAR), k.open, k.high, k.low, k.close, k.volume AS vol, k.amount, 1.0 AS adj_factor FROM fut.fut_kline k JOIN _alpha_codes c ON c.ts_code = k.symbol WHERE k.freq = '1d' AND k.trading_day BETWEEN CAST(? AS DATE) AND CAST(? AS DATE)".to_string(),
         }
     }
 }
@@ -721,7 +744,13 @@ pub fn assemble(conn: &Connection, req: &PanelRequest) -> Result<Panels, String>
                     r.get::<_, f64>(4)?,
                     r.get::<_, f64>(5)?,
                     r.get::<_, f64>(6)?,
-                    r.get::<_, f64>(7)?,
+                    // ⚠️ `amount` 允许 NULL（2026-10-13 加，为期货源）：**期货源侧没有成交额**
+                    // （新浪响应只有 d/o/h/l/c/v/p ⇒ `fut_kline.amount` 全周期 100% NULL，
+                    // 见 `.agents\docs\期货域.md` §8），而 A 股/ETF 恒非空 ⇒ 行为不变。
+                    // 🔴 **缺值用 `NAN` 不用 `0`**：`0` 会让 `vwap = amount/vol` 静默算出 0，
+                    // 下游因子照跑、数字自洽但**全错**；`NAN` 则会让相关因子产出 NaN 被过滤
+                    // （"明确不可用"优于"静默错"）。元组类型不变 ⇒ 下游零改动。
+                    r.get::<_, Option<f64>>(7)?.unwrap_or(f64::NAN),
                     r.get::<_, Option<f64>>(8)?,
                 ))
             })

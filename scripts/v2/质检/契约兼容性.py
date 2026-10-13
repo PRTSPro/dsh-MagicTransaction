@@ -37,7 +37,8 @@ MD = ROOT / "scripts" / "md_tools" / "target" / "release" / "md_tools.exe"
 # 三处一起改，git diff 会替审阅者把这次"故意的破坏"标出来。
 EXPECT_VERSION = "1.0"
 # 允许加，不许减（2026-10-05 加 `ann`：公告域成为第 7 个在役库，消费方按这些列编程）
-FROZEN_LAKE_KEYS = {"biz", "fin", "idx", "pools", "ind", "crypto", "bt", "ann"}
+#                （2026-10-12 加 `rep`；2026-10-13 加 `fut`：期货域第 9 个在役库）
+FROZEN_LAKE_KEYS = {"biz", "fin", "idx", "pools", "ind", "crypto", "bt", "ann", "rep", "fut"}
 FROZEN_COLS = {
     ("biz", "minute_1_adj"): ["ts_code", "trade_time", "open", "high", "low", "close", "vol", "amount"],
     ("biz", "day_adj"): ["ts_code", "trade_date", "open", "high", "low", "close", "vol", "amount"],
@@ -47,6 +48,10 @@ FROZEN_COLS = {
     # 两者可跨零点，2026-10-05 实测 245 条；下游按日聚合一律用 ann_date）。
     ("ann", "ann_master"): ["ann_id", "ts_code", "sec_code", "sec_name", "ann_date", "ann_time",
                             "pub_date", "ann_ts_ms", "title", "pdf_url", "src", "fetched_at"],
+    # 期货域（2026-10-13）：`trading_day` 是**必须**冻结的列 —— 夜盘 bar 归下一交易日，
+    # 消费方一律按 trading_day 聚合，**不许**按 ts 的自然日切（那是本域最贵的一个坑）。
+    ("fut", "fut_kline"): ["symbol", "freq", "ts", "trading_day", "open", "high", "low",
+                           "close", "volume", "open_interest"],
 }
 FROZEN_MARKERS = [
     ("apps/strategy_rs/src/input.rs", "reduce_only",

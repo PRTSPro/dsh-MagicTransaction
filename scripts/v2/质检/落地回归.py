@@ -1986,6 +1986,30 @@ def case_NW01_news_selftest() -> list:
     ]
 
 
+def case_FUT01_fut_landing_selftest() -> list:
+    """FUT-01：期货域「期货日更」的**口径纯逻辑**自检进回归网（2026-10-13 新脚本）。
+
+    为何要单列（本域最贵的一条口径）：**夜盘 bar 属下一交易日** —— 归错一天 = 前视一天，
+    而行数/主键/账本判据**全绿**（门禁 F3 是唯一能兜住它的判据，但它跑在真库上、日更改了也不一定立刻红）。
+    同轮钉住的还有：**不可能值过滤**（源侧新浪主力连续早年日线 OHLC 自洽违反 139 行）
+    与 **结算价不可用置 NULL**（`FU0` 2011 年 settle≈5×价）—— 放行一行就会让质检 F4 天天红；
+    以及**逐合约保证金例外**（`MA611保证金0.13` —— 正则写成 `合约?` 时它会**静默全丢**，
+    筛选于是用了偏低的品种级费率，属结论级误差）。
+    另一层理由：新脚本**不许往 `KNOWN_UNCOVERED` 里塞**（那张表只许缩小），所以必须先有用例
+    —— 本用例即 TE-01 覆盖守门的入口（源码里出现 `LANDING / "期货日更.py"`）。
+    """
+    import subprocess
+    mod = LANDING / "期货日更.py"
+    r = subprocess.run([sys.executable, str(mod), "--self-test"], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
+    txt = ((r.stdout or "") + (r.stderr or "")).strip()
+    return [
+        ("FUT-01 期货日更 --self-test 全过（夜盘归属/不可能值过滤/结算价置 NULL/逐合约例外 共 10 例）",
+         r.returncode == 0 and "全部通过" in txt,
+         (txt.splitlines()[-1][:120] if txt else "")),
+    ]
+
+
 def case_EM06_eastmoney_qc_freshness() -> list:
     """EM-06：东财域质检 A6 新鲜度判据的语义进回归网（2026-10-12 门禁抓到 5,208 的假红）。
 
@@ -2191,6 +2215,7 @@ CASES = {
     "KB-SRC-01 知识库信源存档守门（md 显式排除 / 不可达需重试 / 样板清洗）": case_KB_SRC01_archive_guards,
     "ETF-CA-01 公司行为事件表（折算/分红派生 + 金标 + 价值连续）": case_ETF_CA_events,
     "EM-01 东财六族落地（列名/单位/主键策略/缺键拒/自检/三向对账）": case_EM01_eastmoney_lander,
+    "FUT-01 期货日更口径（夜盘归属/不可能值/结算价/逐合约保证金例外）": case_FUT01_fut_landing_selftest,
     "EM-02 筹码分布 CYQ（固定网格/股本回填/换手单位/不变量）": case_EM02_cyq_chips,
     "EM-03 行业分类维表（build/四判据/时点性诊断/负例）": case_EM03_industry_dim,
     "EM-04 分钟单位修正（科创板 ×100 回修 / 幂等 / --only-extra 安全阀）": case_EM04_unit_repair,

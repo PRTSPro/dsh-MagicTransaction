@@ -1,0 +1,1151 @@
+//! 期货撮合引擎（国内商品/金融期货）—— 2026-10-13 新增（期货域 阶段 3）。
+//!
+//! **与 A 股 `engine.rs`、加密 `engine_crypto.rs` 并列且互斥**，三条路径零共享规则代码
+//! （只有 I/O 形态与 JSON 交付契约对齐）。会计口径**全部**委托给 `sim_core::pf_fut` /
+//! `sim_core::fut` —— 引擎里**不许再写一遍**保证金/手续费公式，否则口径分裂立刻发生。
+//!
+//! ## 与加密引擎的逐条差异（写在这里，免得改一处忘一处）
+//!
+//! | 维度 | 期货（本模块） | 加密（engine_crypto） |
+//! |:--|:--|:--|
+//! | 数量 | **整手 `i64`**（`qty` 手 / `frac` 占可用资金） | `f64` size（6 位小数） |
+//! | 保证金 | `名义 × 品种率`（**率随品种/合约变，由 `--specs` 给**） | `名义 / 杠杆` |
+//! | 手续费 | **开/平昨/平今三档**，按手或按成交额万分之几 | maker/taker 两档 |
+//! | 平仓批次 | **按 `trading_day` 分今/昨**逐批计费 | 不区分 |
+//! | 资金费 | 无 | 每 8h |
+//! | 换月 | **合约掉出 `in_universe` ⇒ 平旧仓**（记录 `action=roll`） | 无 |
+//! | 滑点 | **按 tick 整数倍** | 按比例 |
+//! | 强平 | 权益 < 持仓保证金 | 维持保证金档位 |
+//!
+//! ## 三条写死的口径（本域最贵的地方）
+//!
+//! 1. **交易日一律取 bars 的 `trading_day` 列**（夜盘归下一交易日由落地层算好）——
+//!    缺列即 `bad_args` 拒跑，**绝不按 `time` 的自然日推**（错一天 = 前视一天，而行情判据全绿）。
+//! 2. **`equity[日]` 用**当日最后一根 bar**的收盘计价**（加密域曾因用"次日首根"而日期标签整体前移，
+//!    能跑、指标也像样，但按日期 join 基准就是前视）。实现方式：进入新交易日的**第一根 bar 之前**
+//!    先按当前 marks 落上一日的权益。
+//! 3. **平今/平昨按批次判定**（`sim_core::pf_fut::ClosePref`），缺档（上期所）会回传 `fee_approx`
+//!    —— 消费方须把它写进 `unmodeled`，不许当成"已精确建模"。
+
+use crate::engine::FillMode;
+use duckdb::Connection;
+use sim_core::fut::{self, FeeMode, FutSpec};
+use sim_core::pf_fut::{ClosePref, PfFut};
+use std::collections::HashMap;
+
+/// 引擎配置（缺省值 = 保守可用；调用方按需覆盖）
+#[derive(Debug, Clone)]
+pub struct FutCfg {
+    pub capital: f64,
+    /// `frac` 决策缺省投入比例（占**可用资金**；作为**保证金**，不是名义额）
+    pub size_fraction: f64,
+    pub fill_mode: FillMode,
+    /// 最多同时持仓标的数（0 = 不限）
+    pub max_positions: usize,
+    /// 滑点 = `slippage_ticks × price_tick`（缺省 1 跳；`--no-slippage` 置 0）
+    pub slippage_ticks: f64,
+    /// 平仓批次优先顺序（缺省平昨优先）
+    pub close_pref: ClosePref,
+    /// 强平开关（诊断用；缺省开）
+    pub liquidation_enabled: bool,
+    /// 换月/退市平仓（`in_universe=false` ⇒ 平旧仓）；缺省开
+    pub roll_close: bool,
+}
+
+impl Default for FutCfg {
+    fn default() -> Self {
+        FutCfg {
+            capital: 10_000.0,
+            size_fraction: 1.0,
+            fill_mode: FillMode::NextOpen,
+            max_positions: 0,
+            slippage_ticks: 1.0,
+            close_pref: ClosePref::PrevFirst,
+            liquidation_enabled: true,
+            roll_close: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FutTrade {
+    pub decision_time: String,
+    pub symbol: String,
+    pub time: String,
+    pub trading_day: String,
+    /// open / add / reduce / close / liquidation / roll
+    pub action: String,
+    /// long / short
+    pub side: String,
+    pub lots: i64,
+    pub price: f64,
+    pub fee: f64,
+    /// 手续费用了近似档（平今缺档退回平昨）
+    pub fee_approx: bool,
+    /// 本笔走平今档
+    pub close_today: bool,
+    pub pnl: f64,
+    pub note: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct FutReject {
+    pub decision_time: String,
+    pub symbol: String,
+    pub side: String,
+    pub reason: String,
+}
+
+#[derive(Debug)]
+pub struct FutSummary {
+    pub trades: Vec<FutTrade>,
+    pub rejects: Vec<FutReject>,
+    /// 交易日级 `(trading_day, 现金, 权益, 占用保证金, 浮盈)` —— **当日收盘计价**
+    pub equity: Vec<(String, f64, f64, f64, f64)>,
+    pub decisions_total: usize,
+    /// `action="hold"` 行数（显式无操作）；`decisions_total + holds_total` = 决策文件行数
+    pub holds_total: usize,
+    pub cash_final: f64,
+    pub fees_total: f64,
+    pub realized_pnl: f64,
+    pub liquidations: usize,
+    pub open_positions: usize,
+    /// 收盘时仍持仓的合约（报告用）
+    pub open_symbols: Vec<String>,
+    /// **未建模清单**（口径近似必须显式回显，不许沉默）
+    pub unmodeled: Vec<String>,
+}
+
+/// 一行 bars（期货版：比 A 股/加密多 `trading_day`，可选 `in_universe`）
+#[derive(Debug, Clone)]
+struct FutBar {
+    symbol: String,
+    time: String,
+    trading_day: String,
+    open: f64,
+    high: f64,
+    low: f64,
+    close: f64,
+    vol: f64,
+    in_universe: bool,
+}
+
+/// 一条决策
+#[derive(Debug, Clone)]
+struct FutDecision {
+    time: String,
+    action: String,
+    qty: Option<i64>,
+    frac: Option<f64>,
+    reduce_only: bool,
+    step: i64,
+}
+
+/// 品种/合约规格表：`symbol → FutSpec`
+pub type SpecTable = HashMap<String, FutSpec>;
+
+/// 引擎自己的读取层（**不复用 `input.rs::Store`** —— 期货要 `trading_day`/`in_universe`，
+/// 且"混价/契约串线"在跨域共用读取层时最难发现；宁可贵一点换独立性）。
+#[derive(Debug)]
+pub struct FutStore {
+    bars: HashMap<String, Vec<FutBar>>,
+    decisions: HashMap<String, Vec<FutDecision>>,
+    pub specs: SpecTable,
+    pub universe_col: bool,
+}
+
+fn harden(con: &Connection) {
+    // 与 pool.rs::harden() 同规矩：本机坏代理下 icu autoload 会无限挂死
+    for s in [
+        "SET autoinstall_known_extensions=false",
+        "SET autoload_known_extensions=false",
+    ] {
+        let _ = con.execute(s, []);
+    }
+}
+
+fn q(path: &str) -> String {
+    path.replace('\\', "/").replace('\'', "''")
+}
+
+impl FutStore {
+    /// 打开 bars（parquet）+ decisions（parquet）+ 规格表（parquet 或 csv）
+    pub fn open(bars: &str, decisions: &str, specs: &str) -> Result<FutStore, String> {
+        for (name, p) in [
+            ("--bars", bars),
+            ("--decisions", decisions),
+            ("--specs", specs),
+        ] {
+            if !std::path::Path::new(p).exists() {
+                return Err(format!("bad_args: {name} 路径不存在：{p}"));
+            }
+        }
+        let con = Connection::open_in_memory().map_err(|e| format!("error: {e}"))?;
+        harden(&con);
+        let src = |p: &str| -> String {
+            let lower = p.to_ascii_lowercase();
+            if lower.ends_with(".csv") {
+                format!("read_csv_auto('{}')", q(p))
+            } else {
+                format!("read_parquet('{}')", q(p))
+            }
+        };
+        con.execute(&format!("CREATE VIEW b AS SELECT * FROM {}", src(bars)), [])
+            .map_err(|e| format!("error: bars 读取失败：{e}"))?;
+        con.execute(
+            &format!("CREATE VIEW d AS SELECT * FROM {}", src(decisions)),
+            [],
+        )
+        .map_err(|e| format!("error: decisions 读取失败：{e}"))?;
+        con.execute(
+            &format!("CREATE VIEW s AS SELECT * FROM {}", src(specs)),
+            [],
+        )
+        .map_err(|e| format!("error: specs 读取失败：{e}"))?;
+
+        let cols = |view: &str| -> Result<Vec<String>, String> {
+            let mut stmt = con
+                .prepare(&format!(
+                    "SELECT group_concat(column_name) FROM (DESCRIBE {view})"
+                ))
+                .map_err(|e| format!("error: {e}"))?;
+            let mut rows = stmt.query([]).map_err(|e| format!("error: {e}"))?;
+            Ok(rows
+                .next()
+                .map_err(|e| format!("error: {e}"))?
+                .map(|r| r.get::<_, String>(0).unwrap_or_default())
+                .unwrap_or_default()
+                .split(',')
+                .map(|x| x.trim().to_string())
+                .collect())
+        };
+        let bcols = cols("b")?;
+        let need = [
+            "ts_code",
+            "time",
+            "open",
+            "high",
+            "low",
+            "close",
+            "trading_day",
+        ];
+        let missing: Vec<&str> = need
+            .iter()
+            .copied()
+            .filter(|c| !bcols.iter().any(|x| x == c))
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "bad_args: bars 缺必需列 {missing:?}（实际 {bcols:?}）。\
+                 ⚠️ `trading_day` 是期货域的**硬要求**：夜盘归下一交易日，缺它就只能按自然日推 \
+                 = 错一天 = 前视一天。请在装配阶段由 `fut_kline.trading_day` 带出来。"
+            ));
+        }
+        let universe_col = bcols.iter().any(|x| x == "in_universe");
+        let vcol = if universe_col { ", in_universe" } else { "" };
+
+        // ① bars
+        let mut bars: HashMap<String, Vec<FutBar>> = HashMap::new();
+        {
+            let sql = format!(
+                "SELECT ts_code, CAST(time AS VARCHAR), CAST(trading_day AS VARCHAR), \
+                        open, high, low, close, COALESCE(vol, 0) {vcol} \
+                 FROM b ORDER BY ts_code, time"
+            );
+            let mut stmt = con.prepare(&sql).map_err(|e| format!("error: {e}"))?;
+            let mut rows = stmt.query([]).map_err(|e| format!("error: {e}"))?;
+            while let Some(r) = rows.next().map_err(|e| format!("error: {e}"))? {
+                let sym: String = r.get(0).map_err(|e| format!("error: {e}"))?;
+                let bar = FutBar {
+                    symbol: sym.clone(),
+                    time: r.get(1).map_err(|e| format!("error: {e}"))?,
+                    trading_day: r.get(2).map_err(|e| format!("error: {e}"))?,
+                    open: r.get(3).map_err(|e| format!("error: {e}"))?,
+                    high: r.get(4).map_err(|e| format!("error: {e}"))?,
+                    low: r.get(5).map_err(|e| format!("error: {e}"))?,
+                    close: r.get(6).map_err(|e| format!("error: {e}"))?,
+                    vol: r.get(7).map_err(|e| format!("error: {e}"))?,
+                    in_universe: if universe_col {
+                        r.get::<_, Option<bool>>(8)
+                            .unwrap_or(Some(true))
+                            .unwrap_or(true)
+                    } else {
+                        true
+                    },
+                };
+                bars.entry(sym).or_default().push(bar);
+            }
+        }
+        if bars.is_empty() {
+            return Err("error: bars 无数据".into());
+        }
+
+        // ② decisions（按 action 值域 fail-closed：未知 action 直接拒，不许当 buy —— 加密域踩过）
+        let dcols = cols("d")?;
+        let opt = |name: &str, ty: &str| -> String {
+            if dcols.iter().any(|x| x == name) {
+                format!("CAST({name} AS {ty})")
+            } else {
+                format!("CAST(NULL AS {ty})")
+            }
+        };
+        let mut decisions: HashMap<String, Vec<FutDecision>> = HashMap::new();
+        {
+            let sql = format!(
+                "SELECT ts_code, CAST(time AS VARCHAR) t, CAST(action AS VARCHAR) a, \
+                        {} AS qty, {} AS frac, {} AS reduce_only, {} AS step \
+                 FROM d ORDER BY ts_code, t, step",
+                opt("qty", "BIGINT"),
+                opt("frac", "DOUBLE"),
+                opt("reduce_only", "BOOLEAN"),
+                opt("step", "BIGINT"),
+            );
+            // ⚠️ 同时刻决策的执行顺序**只能按 `step`**（框架专为此设的列）：
+            // 首版写 `ORDER BY ts_code, t, qty` ⇒ 手数小的先执行，同刻的
+            // 「先平后开/多腿」顺序被打乱（实测把一条 sell 5 + 一条 sell 1 的执行结果换了位）。
+            let mut stmt = con.prepare(&sql).map_err(|e| format!("error: {e}"))?;
+            let mut rows = stmt.query([]).map_err(|e| format!("error: {e}"))?;
+            while let Some(r) = rows.next().map_err(|e| format!("error: {e}"))? {
+                let sym: String = r.get(0).map_err(|e| format!("error: {e}"))?;
+                let action: String = r.get(2).map_err(|e| format!("error: {e}"))?;
+                if !matches!(action.as_str(), "buy" | "sell" | "hold") {
+                    return Err(format!(
+                        "bad_args: 未知 action {action:?}（symbol={sym}）。\
+                         期货域只认 buy/sell/hold —— 未知动作一律拒跑，**不许当 buy**（加密域踩过）。"
+                    ));
+                }
+                let d = FutDecision {
+                    time: r.get(1).map_err(|e| format!("error: {e}"))?,
+                    action,
+                    qty: r.get::<_, Option<i64>>(3).unwrap_or(None),
+                    frac: r.get::<_, Option<f64>>(4).unwrap_or(None),
+                    reduce_only: r.get::<_, Option<bool>>(5).unwrap_or(None).unwrap_or(false),
+                    step: r.get::<_, Option<i64>>(6).unwrap_or(None).unwrap_or(0),
+                };
+                decisions.entry(sym).or_default().push(d);
+            }
+        }
+
+        // ③ 规格表
+        let mut specs = SpecTable::new();
+        {
+            let mut stmt = con
+                .prepare(
+                    "SELECT CAST(symbol AS VARCHAR), CAST(multiplier AS DOUBLE), \
+                            CAST(price_tick AS DOUBLE), CAST(margin_rate AS DOUBLE), \
+                            CAST(fee_open AS DOUBLE), CAST(fee_close AS DOUBLE), \
+                            CAST(fee_close_today AS DOUBLE), CAST(fee_mode AS VARCHAR) \
+                     FROM s ORDER BY 1",
+                )
+                .map_err(|e| format!("error: specs 列不符（需 symbol/multiplier/price_tick/margin_rate/fee_open/fee_close/fee_close_today/fee_mode）：{e}"))?;
+            let mut rows = stmt.query([]).map_err(|e| format!("error: {e}"))?;
+            while let Some(r) = rows.next().map_err(|e| format!("error: {e}"))? {
+                let sym: String = r.get(0).map_err(|e| format!("error: {e}"))?;
+                let mode_s: String = r.get(7).map_err(|e| format!("error: {e}"))?;
+                let fee_mode = FeeMode::parse(&mode_s).ok_or_else(|| {
+                    format!(
+                        "bad_args: {sym} 的 fee_mode={mode_s:?} 无法识别（只认 by_lot|by_amount）"
+                    )
+                })?;
+                let spec = FutSpec::new(
+                    r.get(1).map_err(|e| format!("error: {e}"))?,
+                    r.get(2).map_err(|e| format!("error: {e}"))?,
+                    r.get(3).map_err(|e| format!("error: {e}"))?,
+                    r.get(4).map_err(|e| format!("error: {e}"))?,
+                    r.get(5).map_err(|e| format!("error: {e}"))?,
+                    r.get::<_, Option<f64>>(6).unwrap_or(None),
+                    fee_mode,
+                );
+                if !spec.is_valid() {
+                    return Err(format!(
+                        "bad_args: {sym} 的规格非法（乘数/tick/保证金率/手续费）"
+                    ));
+                }
+                specs.insert(sym, spec);
+            }
+        }
+        if specs.is_empty() {
+            return Err(
+                "bad_args: --specs 无有效规格（期货没有保证金/手续费就算不出任何结论）".into(),
+            );
+        }
+
+        // 决策标的必须有规格，否则 fail-closed（不许按 0 费率跑）
+        let miss: Vec<String> = decisions
+            .keys()
+            .filter(|k| !specs.contains_key(*k))
+            .cloned()
+            .collect();
+        if !miss.is_empty() {
+            return Err(format!(
+                "bad_args: 以下决策标的在 --specs 里没有规格：{miss:?} —— \
+                 缺规格时保证金/手续费只能猜，直接拒跑（fail-closed）。"
+            ));
+        }
+
+        Ok(FutStore {
+            bars,
+            decisions,
+            specs,
+            universe_col,
+        })
+    }
+
+    /// **真决策条数**（供 `stats.decisions`）：**排除 `action="hold"`**。
+    ///
+    /// 🔴 2026-10-13 修：此前把**所有**行都算成决策 —— 而框架在目标方向协议下
+    /// 每根 bar 都落一行（`hold` = 显式无操作）。实测一笔真实回测里
+    /// `decisions=2007`（= bars 行数）而真决策只有 **190** 条 ⇒ 读产物的人会以为
+    /// "1779 条决策凭空消失"，把排查方向引到执行链路上（我本人就这么绕过一圈）。
+    /// `hold` 数另用 `holds_total()` 报，两个数都可见。
+    pub fn decisions_total(&self) -> usize {
+        self.decisions
+            .values()
+            .map(|v| v.iter().filter(|d| d.action != "hold").count())
+            .sum()
+    }
+
+    /// `action="hold"`（显式无操作）的条数 —— 与 `decisions_total` 互补，
+    /// 两者之和 = 决策文件行数。
+    pub fn holds_total(&self) -> usize {
+        self.decisions
+            .values()
+            .map(|v| v.iter().filter(|d| d.action == "hold").count())
+            .sum()
+    }
+
+    /// 决策标的清单（排序；供 `stats.codes`）
+    pub fn codes(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.decisions.keys().cloned().collect();
+        v.sort();
+        v
+    }
+}
+
+/// 跑一次期货回测（纯函数式：只读 store，产出 summary；落盘由调用方负责）
+pub fn run(store: &FutStore, cfg: &FutCfg) -> Result<FutSummary, String> {
+    let mut pf = PfFut::new(cfg.capital);
+    let mut trades: Vec<FutTrade> = Vec::new();
+    let mut rejects: Vec<FutReject> = Vec::new();
+    let mut equity: Vec<(String, f64, f64, f64, f64)> = Vec::new();
+    let mut marks: HashMap<String, f64> = HashMap::new();
+    let mut liquidations = 0usize;
+
+    // 把 (symbol, bar_index) 展平成按时间排序的事件流
+    let mut events: Vec<(String, usize)> = Vec::new();
+    for (sym, bars) in store.bars.iter() {
+        for i in 0..bars.len() {
+            events.push((sym.clone(), i));
+        }
+    }
+    events.sort_by(|a, b| {
+        let ta = &store.bars[&a.0][a.1];
+        let tb = &store.bars[&b.0][b.1];
+        (ta.time.as_str(), ta.symbol.as_str()).cmp(&(tb.time.as_str(), tb.symbol.as_str()))
+    });
+
+    let mut cur_day = String::new();
+    let mut dptr: HashMap<String, usize> = HashMap::new();
+
+    for (sym, bi) in events {
+        let bar = &store.bars[&sym][bi];
+        let spec = *store
+            .specs
+            .get(&sym)
+            .ok_or_else(|| format!("error: {sym} 缺规格（应在 open 阶段拦下）"))?;
+
+        // ① 日切：**先按当日最后一根 bar 的 marks 落上一天权益**（不是次日首根 —— 加密域前视 bug）
+        if bar.trading_day != cur_day {
+            if !cur_day.is_empty() {
+                let eq = pf.equity(&marks);
+                let mg = pf.margin_required(&marks).unwrap_or(0.0);
+                equity.push((cur_day.clone(), pf.cash, eq, mg, eq - pf.cash));
+            }
+            cur_day = bar.trading_day.clone();
+        }
+
+        // ② 换月/退市：合约掉出 universe 且仍有仓 ⇒ 以本 bar 开盘平掉（记 action=roll）
+        if cfg.roll_close && !bar.in_universe && pf.positions.contains_key(&sym) {
+            let lots = pf.positions[&sym].total_lots();
+            let dir = pf.positions[&sym].dir;
+            let before = pf.trades.len();
+            pf.close(&sym, lots, bar.open, &bar.trading_day, cfg.close_pref)?;
+            for t in &pf.trades[before..] {
+                trades.push(FutTrade {
+                    decision_time: String::new(),
+                    symbol: sym.clone(),
+                    time: bar.time.clone(),
+                    trading_day: bar.trading_day.clone(),
+                    action: "roll".into(),
+                    side: if dir > 0 {
+                        "long".into()
+                    } else {
+                        "short".into()
+                    },
+                    lots: t.lots,
+                    price: t.price,
+                    fee: t.fee,
+                    fee_approx: t.fee_approx,
+                    close_today: t.close_today,
+                    pnl: t.pnl,
+                    note: "合约掉出 in_universe ⇒ 换月平仓（主力切换）".into(),
+                });
+            }
+        }
+
+        // ③ 撮合本 bar 上应当执行的决策
+        let idx = dptr.entry(sym.clone()).or_insert(0);
+        let ds = store.decisions.get(&sym);
+        if let Some(ds) = ds {
+            while *idx < ds.len() {
+                let d = &ds[*idx];
+                let exec_here = match cfg.fill_mode {
+                    FillMode::NextOpen | FillMode::NextClose => d.time.as_str() < bar.time.as_str(),
+                    FillMode::Close => d.time == bar.time,
+                };
+                if !exec_here {
+                    if d.time.as_str() >= bar.time.as_str() {
+                        // `>` 未来决策；`==` **本 bar 刚产生的决策** —— NextOpen/NextClose
+                        // 要等它的**下一根**才成交，所以这里必须**留住**（`break`）。
+                        // 🔴 首版写成 `>` 才 break、`==` 走"过期丢弃" ⇒ **所有决策在产生的那根
+                        // bar 就被吃掉**，回测 0 笔成交（本文件的单日手算对拍当场抓到）。
+                        break;
+                    }
+                    // 只剩 `Close` 模式：决策时刻已过、而该合约**没有对应 bar**
+                    //（未上市/已到期/缺数据）⇒ 必须显式记一笔拒单。此前是**静默丢弃**：
+                    // 交易数少了几笔而没有任何信号，排查时会一路怀疑到策略逻辑上
+                    //（加密域"孤儿仓位"的同族问题）。
+                    rejects.push(FutReject {
+                        decision_time: d.time.clone(),
+                        symbol: sym.clone(),
+                        side: d.action.clone(),
+                        reason: format!(
+                            "决策时刻 {t} 在该合约无 bar（未上市/已到期/缺数据）⇒ 丢弃（step={}）",
+                            d.step,
+                            t = d.time
+                        ),
+                    });
+                    *idx += 1;
+                    continue;
+                }
+                // 涨跌停封板/停牌：该 bar 无成交量 ⇒ 成交不了（期货这一条**必须**建模：
+                // 板上一字未开时 vol=0，而价格看着"可以成交"）
+                if bar.vol <= 0.0 {
+                    rejects.push(FutReject {
+                        decision_time: d.time.clone(),
+                        symbol: sym.clone(),
+                        side: d.action.clone(),
+                        reason: format!(
+                            "该 bar 无成交（vol={}）⇒ 疑涨跌停封板/停牌，拒单（step={}）",
+                            bar.vol, d.step
+                        ),
+                    });
+                    *idx += 1;
+                    continue;
+                }
+                // 不可能 bar（开/收 落在 [low, high] 之外）⇒ 数据坏，拒单而不是照价撮合
+                let px_check = match cfg.fill_mode {
+                    FillMode::NextOpen => bar.open,
+                    FillMode::NextClose | FillMode::Close => bar.close,
+                };
+                if px_check < bar.low - 1e-9 || px_check > bar.high + 1e-9 {
+                    rejects.push(FutReject {
+                        decision_time: d.time.clone(),
+                        symbol: sym.clone(),
+                        side: d.action.clone(),
+                        reason: format!(
+                            "不可能 bar：成交价 {px_check} 不在 [low={}, high={}] 内 ⇒ 拒单",
+                            bar.low, bar.high
+                        ),
+                    });
+                    *idx += 1;
+                    continue;
+                }
+                let px_raw = match cfg.fill_mode {
+                    FillMode::NextOpen => bar.open,
+                    FillMode::NextClose | FillMode::Close => bar.close,
+                };
+                exec_decision(
+                    &mut pf,
+                    &mut trades,
+                    &mut rejects,
+                    cfg,
+                    &sym,
+                    d,
+                    px_raw,
+                    &bar.trading_day,
+                    &bar.time,
+                    &marks,
+                    &mut liquidations,
+                    spec,
+                )?;
+                *idx += 1;
+                if cfg.fill_mode == FillMode::Close {
+                    break;
+                }
+            }
+        }
+
+        // ④ 更新标记价（**用本 bar 收盘**）
+        marks.insert(sym.clone(), bar.close);
+
+        // ⑤ 强平复查（权益 < 持仓保证金 ⇒ 全平）
+        if cfg.liquidation_enabled && !pf.positions.is_empty() {
+            let need_liquidate = pf.margin_call(&marks).unwrap_or(false);
+            if need_liquidate {
+                let before = trades.len();
+                let (n, _) = pf.liquidate_all(&marks, &bar.trading_day)?;
+                liquidations += n;
+                for t in pf.trades[before..].iter() {
+                    trades.push(FutTrade {
+                        decision_time: String::new(),
+                        symbol: t.symbol.clone(),
+                        time: bar.time.clone(),
+                        trading_day: bar.trading_day.clone(),
+                        action: "liquidation".into(),
+                        side: if t.dir > 0 {
+                            "long".into()
+                        } else {
+                            "short".into()
+                        },
+                        lots: t.lots,
+                        price: t.price,
+                        fee: t.fee,
+                        fee_approx: t.fee_approx,
+                        close_today: t.close_today,
+                        pnl: t.pnl,
+                        note: format!("强平：权益 {:.2} < 所需保证金", pf.equity(&marks)),
+                    });
+                }
+            }
+        }
+    }
+    // 收尾：最后一天的权益
+    if !cur_day.is_empty() {
+        let eq = pf.equity(&marks);
+        let mg = pf.margin_required(&marks).unwrap_or(0.0);
+        equity.push((cur_day.clone(), pf.cash, eq, mg, eq - pf.cash));
+    }
+
+    let mut unmodeled: Vec<String> = vec![
+        "涨跌停/熔断未建模（bars 里若有 limit_up/limit_down 且引擎未用，属已知缺口）".into(),
+        "交割月强制平仓未建模（只在 in_universe 落下时按 roll 平仓）".into(),
+        "交易所每日结算价的官方算法未复刻（用当日最后一根 bar 的收盘近似）".into(),
+    ];
+    if pf.close_today_approx > 0 {
+        unmodeled.push(format!(
+            "**平今手续费缺档**（上期所参数文件无该字段）⇒ {} 笔平仓按平昨档近似计费，可能低估成本",
+            pf.close_today_approx
+        ));
+    }
+    if !store.specs.values().any(|s| s.fee_close_today.is_some()) {
+        unmodeled.push("全部合约缺平今档 ⇒ 平今费一律近似为平昨".into());
+    }
+    if !store.universe_col && cfg.roll_close {
+        unmodeled.push(
+            "bars 无 `in_universe` 列 ⇒ **换月平仓未生效**（主力切换时旧仓位会一直持有）".into(),
+        );
+    }
+    if cfg.slippage_ticks == 0.0 {
+        unmodeled.push("滑点关闭（--no-slippage）".into());
+    }
+
+    let open_symbols: Vec<String> = {
+        let mut v: Vec<String> = pf.positions.keys().cloned().collect();
+        v.sort();
+        v
+    };
+    Ok(FutSummary {
+        trades,
+        rejects,
+        equity,
+        decisions_total: store.decisions_total(),
+        holds_total: store.holds_total(),
+        cash_final: pf.cash,
+        fees_total: pf.fees_paid,
+        realized_pnl: pf.realized,
+        liquidations,
+        open_positions: pf.positions.len(),
+        open_symbols,
+        unmodeled,
+    })
+}
+
+/// 执行一条决策（目标方向协议 + `reduce_only` + 手数/比例两种数量口径）
+#[allow(clippy::too_many_arguments)]
+fn exec_decision(
+    pf: &mut PfFut,
+    trades: &mut Vec<FutTrade>,
+    rejects: &mut Vec<FutReject>,
+    cfg: &FutCfg,
+    sym: &str,
+    d: &FutDecision,
+    px: f64,
+    day: &str,
+    bar_time: &str,
+    marks: &HashMap<String, f64>,
+    liquidations: &mut usize,
+    spec: FutSpec,
+) -> Result<(), String> {
+    if d.action == "hold" {
+        return Ok(()); // 显式无操作（比"当 buy"诚实）
+    }
+    if px <= 0.0 || !px.is_finite() {
+        rejects.push(FutReject {
+            decision_time: d.time.clone(),
+            symbol: sym.to_string(),
+            side: d.action.clone(),
+            reason: format!("成交价非法（{px}）"),
+        });
+        return Ok(());
+    }
+    let dir_want = if d.action == "buy" { 1 } else { -1 };
+    let cur_dir = pf.positions.get(sym).map(|p| p.dir).unwrap_or(0);
+    let cur_lots = pf.positions.get(sym).map(|p| p.total_lots()).unwrap_or(0);
+
+    // ① 反手/平仓腿：当前持反向仓 ⇒ 先平（这是"朝目标走一步"的一半）
+    if cur_dir != 0 && cur_dir != dir_want {
+        let lots = match d.qty {
+            Some(q) if q > 0 => q.min(cur_lots),
+            _ => cur_lots,
+        };
+        let before = pf.trades.len();
+        let (fee, pnl, approx) = pf.close(sym, lots, px, day, cfg.close_pref)?;
+        let after = pf.trades[before..].to_vec();
+        for t in after.iter() {
+            trades.push(FutTrade {
+                decision_time: d.time.clone(),
+                symbol: sym.to_string(),
+                time: bar_time.to_string(),
+                trading_day: day.to_string(),
+                action: if t.lots == cur_lots {
+                    "close".into()
+                } else {
+                    "reduce".into()
+                },
+                side: if t.dir > 0 {
+                    "long".into()
+                } else {
+                    "short".into()
+                },
+                lots: t.lots,
+                price: t.price,
+                fee: t.fee,
+                fee_approx: t.fee_approx,
+                close_today: t.close_today,
+                pnl: t.pnl,
+                note: format!("腿1 平仓（反向信号）；fee={fee:.4} pnl={pnl:.2} approx={approx}"),
+            });
+        }
+        // 平仓腿完成后**到此为止** —— 与加密域同口径：反向信号 = 平仓，
+        // **不自动反手**（反手要两条决策；manage 的 `ctx.target` 会展开成两条并带 `step`，
+        // 且 `step` 正是 `merge` 去重键的一部分 —— 加密域曾因 `step` 缺位把反手折叠成平仓）
+        return Ok(());
+    }
+
+    // ② `reduce_only` 的语义边界：它**只能平反向仓**（空仓/同向一律拒单）。
+    // 走到这里说明要么空仓、要么同向持仓 —— 两种都不该由 reduce_only 开仓。
+    if d.reduce_only {
+        rejects.push(FutReject {
+            decision_time: d.time.clone(),
+            symbol: sym.to_string(),
+            side: d.action.clone(),
+            reason: format!(
+                "reduce_only 决策只允许平反向仓（当前{}）⇒ 拒单",
+                if cur_dir == 0 {
+                    "空仓"
+                } else {
+                    "同向持仓"
+                }
+            ),
+        });
+        return Ok(());
+    }
+
+    // ③ 开仓/加仓腿
+    let eq = pf.equity(marks);
+    let required_now = pf.margin_required(marks).unwrap_or(0.0);
+    let available = (eq - required_now).max(0.0);
+    let one = fut::margin_required(px, 1, &spec) + fut::open_fee(px, 1, &spec);
+    if one <= 0.0 {
+        rejects.push(FutReject {
+            decision_time: d.time.clone(),
+            symbol: sym.to_string(),
+            side: d.action.clone(),
+            reason: "单保证金为 0（规格异常）".into(),
+        });
+        return Ok(());
+    }
+    let lots_want: i64 = match (d.qty, d.frac) {
+        (Some(q), _) => q,
+        (None, Some(f)) => fut::round_lots(f * available / one),
+        (None, None) => fut::round_lots(cfg.size_fraction * available / one),
+    };
+    // 已有同向仓时，`available` 已扣掉本仓占用 ⇒ 加仓所需按增量算
+    let held = pf.positions.get(sym).map(|p| p.total_lots()).unwrap_or(0);
+    if held > 0 && d.qty.is_none() && d.frac.is_none() {
+        rejects.push(FutReject {
+            decision_time: d.time.clone(),
+            symbol: sym.to_string(),
+            side: d.action.clone(),
+            reason: "已持同向仓且未给 qty/frac ⇒ 拒绝重复加仓（避免每根 bar 满仓叠加）".into(),
+        });
+        return Ok(());
+    }
+    if lots_want <= 0 {
+        rejects.push(FutReject {
+            decision_time: d.time.clone(),
+            symbol: sym.to_string(),
+            side: d.action.clone(),
+            reason: format!("可用资金 {available:.2} 不足一手（单手需 {one:.2}）"),
+        });
+        return Ok(());
+    }
+    // max_positions：新标的才计数
+    if cfg.max_positions > 0 && held == 0 && pf.positions.len() >= cfg.max_positions {
+        rejects.push(FutReject {
+            decision_time: d.time.clone(),
+            symbol: sym.to_string(),
+            side: d.action.clone(),
+            reason: format!("超过 max_positions={}", cfg.max_positions),
+        });
+        return Ok(());
+    }
+    // 资金约束：按可用资金缩手数，缩到 0 就拒单（不静默超卖）
+    let affordable = fut::round_lots(available / one);
+    let lots = lots_want.min(affordable);
+    if lots <= 0 {
+        rejects.push(FutReject {
+            decision_time: d.time.clone(),
+            symbol: sym.to_string(),
+            side: d.action.clone(),
+            reason: format!("可用资金 {available:.2} 开不起 {lots_want} 手"),
+        });
+        return Ok(());
+    }
+    // 滑点：买加价、卖减价（按 tick 整数倍）
+    let px_fill = fut::apply_slippage_ticks(px, dir_want, cfg.slippage_ticks, spec.price_tick);
+    let before = pf.trades.len();
+    pf.open(sym, dir_want, lots, px_fill, spec, day)?;
+    let t = &pf.trades[before];
+    trades.push(FutTrade {
+        decision_time: d.time.clone(),
+        symbol: sym.to_string(),
+        time: bar_time.to_string(),
+        trading_day: day.to_string(),
+        action: if held == 0 {
+            "open".into()
+        } else {
+            "add".into()
+        },
+        side: if dir_want > 0 {
+            "long".into()
+        } else {
+            "short".into()
+        },
+        lots: t.lots,
+        price: t.price,
+        fee: t.fee,
+        fee_approx: false,
+        close_today: false,
+        pnl: 0.0,
+        note: format!("滑点 {} tick ⇒ 成交价 {px_fill}", cfg.slippage_ticks),
+    });
+    let _ = liquidations;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use duckdb::Connection as C2;
+
+    fn tmpdir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "adata_fut_{tag}_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// 造 bars.parquet / decisions.parquet / specs.parquet（列契约与装配侧一致）
+    fn fixture(
+        dir: &std::path::Path,
+        bars: &[&str],
+        dec: &[&str],
+        specs: &[&str],
+    ) -> (String, String, String) {
+        let con = C2::open_in_memory().unwrap();
+        let b = dir.join("bars.parquet");
+        let d = dir.join("decisions.parquet");
+        let s = dir.join("specs.parquet");
+        for (path, cols, body) in [
+            (
+                &b,
+                "ts_code, time, trading_day, open, high, low, close, vol, in_universe",
+                bars,
+            ),
+            (
+                &d,
+                "ts_code, time, action, qty, frac, reduce_only, step",
+                dec,
+            ),
+            (
+                &s,
+                "symbol, multiplier, price_tick, margin_rate, fee_open, fee_close, \
+                 fee_close_today, fee_mode",
+                specs,
+            ),
+        ] {
+            let p = q(&path.to_string_lossy());
+            // ⚠️ 两处 VALUES 语法硬要求（都踩过）：
+            //   ① 每一行**必须自己带括号**（`VALUES (…),(…)`）—— 漏了报
+            //      `Parser Error: syntax error at or near "'T1.X'"`（看着像引号问题，实为缺括号）；
+            //   ② 别名列表**只能是列名、不能带类型**（`AS v(a,b)` ✓ / `AS v(a VARCHAR,…)` ✗
+            //      报 `syntax error at or near "VARCHAR"`）。
+            let rows: Vec<String> = body.iter().map(|r| format!("({r})")).collect();
+            let sql = format!(
+                "COPY (SELECT * FROM (VALUES {}) AS v({cols})) TO '{p}' (FORMAT PARQUET)",
+                rows.join(",")
+            );
+            con.execute(&sql, []).unwrap();
+        }
+        (
+            b.to_string_lossy().into_owned(),
+            d.to_string_lossy().into_owned(),
+            s.to_string_lossy().into_owned(),
+        )
+    }
+
+    fn spec_row() -> Vec<&'static str> {
+        // 类螺纹：乘数 10、tick 1、保证金 10%、开/平昨 1 元/手（按手）、平今缺档
+        vec!["'T1.X',10.0,1.0,0.10,1.0,1.0,NULL,'by_lot'"]
+    }
+
+    /// **单日手算对拍**：开仓 → 次日平仓，逐项与手算值核对。
+    ///
+    /// 手算（保证金 10%、乘数 10、手续费 1 元/手、滑点 0）：
+    /// · 第 1 日 09:00 决策 buy 1 手 → 次根开盘 3000 成交 ⇒ 保证金 3000、手续费 1、现金 9999
+    /// · 第 2 日 09:00 决策 sell（持多 ⇒ 平仓）→ 次根开盘 3100 成交
+    ///   ⇒ 盈亏 (3100-3000)×10×1 = **1000**、平昨费 1、现金 = 9999 + 1000 - 1 = **10998**
+    /// · 权益（第 2 日收盘 3100、无仓）= 10998
+    #[test]
+    fn single_day_hand_computed_matches_engine() {
+        let dir = tmpdir("hand");
+        let bars = [
+            // 第 1 日：两根（决策落在第一根，次根开盘成交）
+            "'T1.X','2026-10-13 09:00:00','20261013',3000.0,3010.0,2990.0,3000.0,10.0,true",
+            "'T1.X','2026-10-13 09:01:00','20261013',3000.0,3010.0,2990.0,3005.0,10.0,true",
+            // 第 2 日：决策落在第一根，次根开盘成交
+            "'T1.X','2026-10-14 09:00:00','20261014',3050.0,3110.0,3040.0,3080.0,10.0,true",
+            "'T1.X','2026-10-14 09:01:00','20261014',3100.0,3120.0,3090.0,3100.0,10.0,true",
+        ];
+        let dec = [
+            "'T1.X','2026-10-13 09:00:00','buy',1,NULL,false,0",
+            "'T1.X','2026-10-14 09:00:00','sell',1,NULL,false,0",
+        ];
+        let (b, d, s) = fixture(&dir, &bars, &dec, &spec_row());
+        let store = FutStore::open(&b, &d, &s).expect("open");
+        let mut cfg = FutCfg::default();
+        cfg.capital = 10_000.0;
+        cfg.slippage_ticks = 0.0;
+        let sum = run(&store, &cfg).expect("run");
+
+        assert_eq!(sum.trades.len(), 2, "应恰好开/平各一笔：{:?}", sum.trades);
+        let open = &sum.trades[0];
+        assert_eq!(
+            (open.action.as_str(), open.lots, open.fee),
+            ("open", 1, 1.0)
+        );
+        assert!((open.price - 3000.0).abs() < 1e-9, "开仓价 {}", open.price);
+        let close = &sum.trades[1];
+        assert_eq!(close.action.as_str(), "close");
+        assert!((close.pnl - 1000.0).abs() < 1e-9, "平仓盈亏 {}", close.pnl);
+        assert!(
+            (sum.cash_final - 10_998.0).abs() < 1e-9,
+            "期末现金 {}",
+            sum.cash_final
+        );
+        assert!((sum.fees_total - 2.0).abs() < 1e-9);
+        // 权益：第 1 日收盘（3005）× 1 手 ⇒ 9999 + 50 = 10049；第 2 日 10998
+        assert_eq!(sum.equity.len(), 2, "{:?}", sum.equity);
+        assert_eq!(sum.equity[0].0, "20261013");
+        assert!(
+            (sum.equity[0].2 - 10_049.0).abs() < 1e-9,
+            "{:?}",
+            sum.equity[0]
+        );
+        assert_eq!(sum.equity[1].0, "20261014");
+        assert!(
+            (sum.equity[1].2 - 10_998.0).abs() < 1e-9,
+            "{:?}",
+            sum.equity[1]
+        );
+        assert_eq!(sum.open_positions, 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn equity_uses_same_day_close_not_next_day_open() {
+        // 第 1 日收盘 3000（决策已成交），第 2 日首根开盘 3900 且无成交 ⇒
+        // 第 1 日权益必须是 3000 计价的 9999，不是 3900 计价的 8999
+        let dir = tmpdir("eq_day");
+        let bars = [
+            "'T1.X','2026-10-13 09:00:00','20261013',3000.0,3000.0,3000.0,3000.0,1.0,true",
+            "'T1.X','2026-10-13 09:01:00','20261013',3000.0,3000.0,3000.0,3000.0,1.0,true",
+            "'T1.X','2026-10-14 09:00:00','20261014',3900.0,3900.0,3900.0,3900.0,1.0,true",
+        ];
+        let dec = ["'T1.X','2026-10-13 09:00:00','buy',1,NULL,false,0"];
+        let (b, d, s) = fixture(&dir, &bars, &dec, &spec_row());
+        let store = FutStore::open(&b, &d, &s).unwrap();
+        let mut cfg = FutCfg::default();
+        cfg.slippage_ticks = 0.0;
+        let sum = run(&store, &cfg).unwrap();
+        let d1 = sum
+            .equity
+            .iter()
+            .find(|e| e.0 == "20261013")
+            .expect("第1日");
+        assert!(
+            (d1.2 - 9_999.0).abs() < 1e-9,
+            "第 1 日权益须按当日收盘 3000 计（9999），得 {} —— 若得 18999 说明取了下一天的开盘价",
+            d1.2
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn unknown_action_is_rejected_not_treated_as_buy() {
+        let dir = tmpdir("bad_action");
+        let bars = [
+            "'T1.X','2026-10-13 09:00:00','20261013',3000.0,3000.0,3000.0,3000.0,1.0,true",
+            "'T1.X','2026-10-13 09:01:00','20261013',3000.0,3000.0,3000.0,3000.0,1.0,true",
+        ];
+        let dec = ["'T1.X','2026-10-13 09:00:00','enter',1,NULL,false,0"];
+        let (b, d, s) = fixture(&dir, &bars, &dec, &spec_row());
+        let e = FutStore::open(&b, &d, &s).expect_err("未知 action 必须拒跑");
+        assert!(e.contains("未知 action"), "{e}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn missing_trading_day_is_rejected() {
+        // 缺 trading_day 列 ⇒ 拒跑（夜盘归属是硬要求，不许按自然日推）
+        let dir = tmpdir("no_day");
+        let con = C2::open_in_memory().unwrap();
+        let b = dir.join("bars.parquet");
+        con.execute(
+            &format!(
+                "COPY (SELECT * FROM (VALUES ('T1.X','2026-10-13 09:00:00',3000.0,3000.0,3000.0,3000.0,1.0)) \
+                 v(ts_code, time, open, high, low, close, vol)) TO '{}' (FORMAT PARQUET)",
+                q(&b.to_string_lossy())
+            ),
+            [],
+        )
+        .unwrap();
+        let dec = dir.join("decisions.parquet");
+        con.execute(
+            &format!(
+                "COPY (SELECT * FROM (VALUES ('T1.X','2026-10-13 09:00:00','buy')) \
+                 v(ts_code, time, action)) TO '{}' (FORMAT PARQUET)",
+                q(&dec.to_string_lossy())
+            ),
+            [],
+        )
+        .unwrap();
+        let sp = dir.join("specs.parquet");
+        con.execute(
+            &format!(
+                "COPY (SELECT * FROM (VALUES ({})) AS v(symbol, multiplier, price_tick, margin_rate, \
+                 fee_open, fee_close, fee_close_today, fee_mode)) TO '{}' (FORMAT PARQUET)",
+                spec_row()[0],
+                q(&sp.to_string_lossy())
+            ),
+            [],
+        )
+        .unwrap();
+        let e = FutStore::open(
+            &b.to_string_lossy(),
+            &dec.to_string_lossy(),
+            &sp.to_string_lossy(),
+        )
+        .expect_err("缺 trading_day 必须拒跑");
+        assert!(e.contains("trading_day"), "{e}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn roll_closes_position_when_symbol_leaves_universe() {
+        // 第 2 日主力切走（in_universe=false）⇒ 以该 bar 开盘平仓，记 action=roll
+        let dir = tmpdir("roll");
+        let bars = [
+            "'T1.X','2026-10-13 09:00:00','20261013',3000.0,3000.0,3000.0,3000.0,1.0,true",
+            "'T1.X','2026-10-13 09:01:00','20261013',3000.0,3000.0,3000.0,3000.0,1.0,true",
+            "'T1.X','2026-10-14 09:00:00','20261014',3050.0,3050.0,3050.0,3050.0,1.0,false",
+        ];
+        let dec = ["'T1.X','2026-10-13 09:00:00','buy',1,NULL,false,0"];
+        let (b, d, s) = fixture(&dir, &bars, &dec, &spec_row());
+        let store = FutStore::open(&b, &d, &s).unwrap();
+        let mut cfg = FutCfg::default();
+        cfg.slippage_ticks = 0.0;
+        let sum = run(&store, &cfg).unwrap();
+        let roll = sum
+            .trades
+            .iter()
+            .find(|t| t.action == "roll")
+            .expect("应有换月平仓");
+        assert!((roll.price - 3050.0).abs() < 1e-9);
+        assert!((roll.pnl - 500.0).abs() < 1e-9, "{}", roll.pnl);
+        assert_eq!(sum.open_positions, 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn missing_spec_for_decision_symbol_is_fail_closed() {
+        let dir = tmpdir("no_spec");
+        let bars = [
+            "'T1.X','2026-10-13 09:00:00','20261013',3000.0,3000.0,3000.0,3000.0,1.0,true",
+            "'T1.X','2026-10-13 09:01:00','20261013',3000.0,3000.0,3000.0,3000.0,1.0,true",
+        ];
+        let dec = ["'T1.X','2026-10-13 09:00:00','buy',1,NULL,false,0"];
+        let specs = ["'OTHER.Y',10.0,1.0,0.10,1.0,1.0,NULL,'by_lot'"];
+        let (b, d, s) = fixture(&dir, &bars, &dec, &specs);
+        let e = FutStore::open(&b, &d, &s).expect_err("缺规格必须拒跑");
+        assert!(e.contains("没有规格"), "{e}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn short_side_and_margin_gate() {
+        // 1 万本金、保证金 10%、价 3000×10 = 名义 30000 ⇒ 单手保证金 3000
+        // frac=1.0 时最多 3 手（3×3001 = 9003 ≤ 10000）⇒ 第 4 手被资金约束挡掉
+        let dir = tmpdir("gate");
+        let bars = [
+            "'T1.X','2026-10-13 09:00:00','20261013',3000.0,3000.0,3000.0,3000.0,1.0,true",
+            "'T1.X','2026-10-13 09:01:00','20261013',3000.0,3000.0,3000.0,3000.0,1.0,true",
+        ];
+        let dec = [
+            "'T1.X','2026-10-13 09:00:00','sell',5,NULL,false,0",
+            "'T1.X','2026-10-13 09:00:00','sell',1,NULL,false,1",
+        ];
+        let (b, d, s) = fixture(&dir, &bars, &dec, &spec_row());
+        let store = FutStore::open(&b, &d, &s).unwrap();
+        let mut cfg = FutCfg::default();
+        cfg.slippage_ticks = 0.0;
+        let sum = run(&store, &cfg).unwrap();
+        // 第一条 sell 5 手 ⇒ 缩到 3 手；第二条 sell 1 手 ⇒ 已持同向且给了 qty，受资金约束 → 拒或缩
+        let opens: i64 = sum.trades.iter().map(|t| t.lots).sum();
+        assert!(opens <= 3, "总开仓手数 {opens} 超过资金约束");
+        assert!(
+            sum.rejects
+                .iter()
+                .any(|r| r.reason.contains("可用资金") || r.reason.contains("开不起"))
+        );
+        assert!(sum.cash_final > 0.0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

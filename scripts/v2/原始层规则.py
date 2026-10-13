@@ -27,6 +27,45 @@ from __future__ import annotations
 
 #: lake 表 → 原始层覆盖规则
 RULES: list[dict] = [
+    # ── 期货：**窗口制源**，一个响应覆盖多日 ──────────────────────────────────
+    #
+    # ⚠️ 与其它域**语义不同**：新浪分钟端点每次固定返回最近 1023 根（1m≈4 交易日、
+    #    60m≈9 个月），**一个响应同时覆盖很多交易日**，且根数不随请求参数变。
+    #    原始层的自然键因此是「**请求日** × 合约」，不是「被覆盖的交易日」——
+    #    逐交易日对照会要求把同一份响应在几百个日期目录下复制一份（首版实测 60m 会
+    #    产生 ~7,700 份重复文件），既无信息量又把快照备份撑爆。
+    #    ⚠️ 但**每期货合约**在 lake 里有数据的日子仍必须有原始层（RW-1 细判按 symbol 逐日），
+    #       因为日更窗口是"最近 3 个交易日"，每个被落地的交易日都会各写一份。
+    {
+        "name": "fut.kline",
+        "domain": "fut",
+        "key": "fut",
+        "table": "fut_kline",
+        "date_col": "trading_day",      # 夜盘归下一交易日后的交易日列
+        "lake_since": "@INIT",
+        "id_col": "symbol",
+        "ident_lag": "{symbol}",
+        "spec": "每个有 K 线的 (交易日 × 合约) 都该有原始层文件（窗口制源，同日多周期合并为一份）",
+    },
+    # 合约清单（2026-10-13 登记）：**全量快照表**（每次覆盖写 852 行）⇒ 拿 `updated_at`
+    # （写入时刻）判"哪天刷新过"。⚠️ 首次登记时**空转**（报 "lake 0 天"），根因不在本规则，
+    # 而在 `原始层质检.lake_days` 对 **TIMESTAMP 列**的归一化（时间部分没去掉，与目录名对不上）
+    # —— 已修（把 `updated_at` 并入 strftime 分支）。
+    # ⚠️ `ident_lag=None`：原始层是 `contracts_<market>`（6 家交易所各一份），lake 行里只有
+    #    `exch`（SHFE/DCE/…）推不出 market 号 ⇒ **只判"该日有文件"**，不逐 ident 核；
+    #    字节层由 RW-2 覆盖（实测 116 份抽样 0 不符）。
+    # 背景：这份接线原先**没把 sink 传给 `em_list`** ⇒ 原始层一份都不落（2026-10-13 修）。
+    {
+        "name": "fut.contract",
+        "domain": "fut",
+        "key": "fut",
+        "table": "fut_contract",
+        "date_col": "updated_at",
+        "lake_since": "@INIT",
+        "id_col": None,
+        "ident_lag": None,
+        "spec": "合约清单刷新的那天，原始层该有 contracts_* 文件（ident 按 market 分 6 份）",
+    },
     # ── 加密：源窗口最紧（OI/多空/主动买卖 30 天），P0 ──────────────────────
     {
         "name": "crypto.kline",
@@ -131,6 +170,7 @@ INIT_HINT: dict[str, str] = {
     "industry": "2026-10-13",
     "gpcw": "2026-10-13",
     "pool": "2026-10-13",
+    "fut": "2026-10-13",
 }
 
 #: 补拉任务的每域预算（秒）与回看天数（避免凌晨跑不完）
@@ -151,6 +191,9 @@ LIMITS: dict[str, dict] = {
     "industry": {"budget_s": 300, "lookback_days": 30},
     "gpcw": {"budget_s": 900, "lookback_days": 400},
     "pool": {"budget_s": 300, "lookback_days": 400},
+    # 期货：源窗口最紧的也是 1 分钟（≈4 交易日）⇒ 回看天数给 10 够用；
+    # ⚠️ 本轮日更落地 49 个 symbol × 6 周期 ≈ 88s，回补窗口放大后要留足预算。
+    "fut": {"budget_s": 1200, "lookback_days": 10},
 }
 
 #: 每域的补拉入口（**复用各域已有的补漏命令**，不另写拉取逻辑）。
@@ -222,6 +265,13 @@ BACKFILL: dict[str, dict] = {
     "pool": {
         "cmd": ["{PY}", r"scripts\v2\落地\中证调样公告落地.py"],
         "note": "调样公告原件（含 2010~2019 附件官网已丢的缺口，不可再生）",
+    },
+    "fut": {
+        # ⚠️ 必须带**显式区间**：脚本缺省只补"最近 3 个交易日"，更早的缺口（`--full` 首次
+        #    回补落下的深窗口）不会自动回头；显式区间会把窗口内所有交易日按账本重取。
+        "cmd": ["{PY}", r"scripts\v2\落地\期货日更.py",
+                "--since", "{START}", "--until", "{END}"],
+        "note": "按显式区间重取分钟/日线（幂等：区间内已有的按账本覆盖写）",
     },
 }
 

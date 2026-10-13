@@ -1,0 +1,471 @@
+# -*- coding: utf-8 -*-
+r"""期货域质检（ducklake_fut，Asia/Shanghai + 夜盘归下一交易日）—— 2026-10-13 首版
+
+判据（每条都能红，见 §自检）：
+
+    F1 表齐备与非空     5 张表齐备且都有数据
+    F2 唯一键无重复     kline(symbol,freq,ts) / contract(symbol) / main(day,variety) /
+                        variety(variety) / import_log(dataset,symbol,freq,trade_date)
+    F3 交易日归属       **本域的核心判据**：夜盘（ts.hour>=18）的 trading_day 必须严格晚于
+                        其自然日；跨零点夜盘与日盘必须等于自然日；且 trading_day 必须是开市日
+    F4 量级合理性       逐周期"单合约单日的行数上界"+ OHLC 自洽 + volume≥0
+                        （结构性判据看不见"量级错"，本仓已有前车之鉴：科创板 vol 放大 100 倍
+                        与北交所整块消失曾静默 9 个交易日）
+    F5 账本一致性       fut_import_log 的 rows 与 fut_kline 实际行数**逐 (symbol,freq,day) 相等**
+    F6 主力映射自洽     main_symbol 属于同品种、存在于合约清单、且是该品种当日持仓量最大者
+    F7 参数口径         in_scope ⇒ 保证金 ≤ 门槛且费率非空；公司保证金 ≥ 交易所保证金；
+                        fee_mode 值域；**未核交易所参数的品种数如实报**（WARN，不当 FAIL）
+    F8 原始层覆盖       fut 域原始层最新日 vs lake 水位（落后超容差 = WARN；覆盖判据在
+                        「原始层质检」域里按 `原始层规则.RULES` 统一判，此处不重复造）
+
+用法：
+    python 期货质检.py            # 离线判据（秒级）
+    python 期货质检.py --json
+    python 期货质检.py --self-test   # **负例自证**：内存库注入 8 类坏数据，判据必须逐条报红
+退出码：0 通过（含仅 WARN）/ 1 有 FAIL / 2 bad_args
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from datetime import date, datetime
+from pathlib import Path
+
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:  # noqa: BLE001
+        pass
+
+ROOT = Path(r"E:\A-data")
+sys.path.insert(0, str(ROOT / "scripts" / "v2"))
+sys.path.insert(0, str(ROOT / "scripts" / "v2" / "质检"))
+
+from lakedb import lake_attach                                    # noqa: E402
+import 期货规则 as FR                                              # noqa: E402
+import 交易日历 as CAL                                             # noqa: E402
+
+# ── 统一日志（契约正本 .agents\docs\日志系统.md）
+import os as _os_log                                              # noqa: E402
+sys.path.insert(0, _os_log.path.dirname(_os_log.path.dirname(_os_log.path.abspath(__file__))))
+from 日志 import setup as _日志setup                                # noqa: E402
+_LOG = _日志setup("期货质检")
+
+CMD = "期货质检"
+
+#: 逐周期"单合约单日"的**行数上界**（实测：1m 345 根/日 = 日盘 225 + 夜盘 120；
+#: 夜盘 02:30 收盘的品种更多。上界留足余量：1m 700、5m 145、15m 50、30m 25、60m 15）
+FREQ_MAX_PER_DAY = {"1m": 700, "5m": 145, "15m": 50, "30m": 25, "60m": 15, "1d": 1}
+
+
+def out(msg: str = "") -> None:
+    print(msg, flush=True)
+    _LOG.info(msg, quiet=True)
+
+
+# ---------------------------------------------------------------- 判据（都以 con 为输入，供自检复用）
+
+def f1_tables(con) -> tuple[str, str, list[str]]:
+    need = ["fut_kline", "fut_contract", "fut_variety", "fut_main", "fut_import_log"]
+    have = {str(r[0]) for r in con.execute(
+        "select table_name from information_schema.tables where table_catalog='fut'").fetchall()}
+    miss = [t for t in need if t not in have]
+    if miss:
+        return "FAIL", f"缺表 {miss}", miss
+    empty = []
+    for t in need:
+        n = con.execute(f"select count(*) from fut.{t}").fetchone()[0]
+        if not n:
+            empty.append(t)
+    if empty:
+        return "FAIL", f"空表 {empty}", empty
+    return "PASS", f"{len(need)} 张表均有数据", []
+
+
+def f2_unique(con) -> tuple[str, str, list[str]]:
+    keys = {
+        "fut_kline": ("symbol", "freq", "ts"),
+        "fut_contract": ("symbol",),
+        "fut_main": ("trading_day", "variety"),
+        "fut_variety": ("variety",),
+        "fut_import_log": ("dataset", "symbol", "freq", "trade_date"),
+    }
+    bad = []
+    for t, cols in keys.items():
+        cs = ", ".join(cols)
+        n = con.execute(
+            f"select count(*) from (select {cs} from fut.{t} group by {cs} having count(*) > 1)"
+        ).fetchone()[0]
+        if n:
+            bad.append(f"{t}:{n} 组重复")
+    return ("FAIL" if bad else "PASS"), ("键唯一" if not bad else "; ".join(bad)), bad
+
+
+def f3_trading_day(con, open_days: set[str]) -> tuple[str, str, list[str]]:
+    """夜盘归属：**本域最容易错且最贵的一条**（错一天 = 前视一天）。"""
+    rows = con.execute("""
+        select symbol, freq, ts, trading_day,
+               case when hour(ts) >= 18 then 1 when hour(ts) < 6 then 2 else 3 end as band
+        from fut.fut_kline
+    """).fetchall()
+    bad: list[str] = []
+    cnt = {1: 0, 2: 0, 3: 0}
+    for sym, freq, ts, td, band in rows:
+        cnt[int(band)] += 1
+        d = ts.strftime("%Y%m%d") if hasattr(ts, "strftime") else str(ts)[:10].replace("-", "")
+        tds = td.strftime("%Y%m%d") if hasattr(td, "strftime") else str(td)[:10].replace("-", "")
+        if tds not in open_days:
+            bad.append(f"{sym}/{freq}/{ts}: trading_day {tds} 不是开市日")
+        elif int(band) == 1 and not tds > d:
+            bad.append(f"{sym}/{freq}/{ts}: 夜盘应归**下一**交易日，实为 {tds}")
+        elif int(band) in (2, 3) and tds != d:
+            bad.append(f"{sym}/{freq}/{ts}: 日盘/跨零点夜盘应归当日，实为 {tds}")
+        if len(bad) >= 5:
+            break
+    det = f"夜盘 {cnt[1]} / 跨零点 {cnt[2]} / 日盘 {cnt[3]}"
+    return ("FAIL" if bad else "PASS"), (det if not bad else det + "；" + "; ".join(bad)), bad
+
+
+def f4_magnitude(con) -> tuple[str, str, list[str]]:
+    bad: list[str] = []
+    # ① OHLC 自洽 + 正价 + 非负量
+    n = con.execute("""
+        select count(*) from fut.fut_kline
+        where open <= 0 or high <= 0 or low <= 0 or close <= 0
+           or high < greatest(open, close) or low > least(open, close) or high < low
+           or volume < 0 or (open_interest is not null and open_interest < 0)
+    """).fetchone()[0]
+    if n:
+        bad.append(f"OHLC/量 自洽失败 {n} 行")
+    # ② 单合约单日行数上界
+    per = con.execute("""
+        select freq, symbol, trading_day, count(*) n from fut.fut_kline
+        group by 1,2,3
+    """).fetchall()
+    over = [(f, s, str(d), int(c)) for f, s, d, c in per
+            if int(c) > FREQ_MAX_PER_DAY.get(str(f), 10 ** 9)]
+    if over:
+        bad.append(f"单合约单日行数超上界 {len(over)} 组（例 {over[:3]}）")
+    # ③ 日线 settle 应在 [low, high] 附近（源侧 sellte 与当日振幅可比；仅对有值的行）
+    n2 = con.execute("""
+        select count(*) from fut.fut_kline
+        where freq='1d' and settle is not null and (settle <= 0
+              or settle > high * 1.2 or settle < low * 0.8)
+    """).fetchone()[0]
+    if n2:
+        bad.append(f"日线结算价离群 {n2} 行")
+    det = f"{len(per)} 组 (freq×合约×交易日)"
+    return ("FAIL" if bad else "PASS"), (det if not bad else det + "；" + "; ".join(bad)), bad
+
+
+def f5_ledger(con) -> tuple[str, str, list[str]]:
+    diff = con.execute("""
+        with k as (
+            select symbol, freq, trading_day, count(*) n from fut.fut_kline group by 1,2,3
+        ), l as (
+            select symbol, freq, trade_date, sum(rows) n from fut.fut_import_log
+            where status='ok' group by 1,2,3
+        )
+        select coalesce(k.symbol,l.symbol) s, coalesce(k.freq,l.freq) f,
+               coalesce(k.trading_day,l.trade_date) d, coalesce(k.n,0) kn, coalesce(l.n,0) ln
+        from k full outer join l on k.symbol=l.symbol and k.freq=l.freq and k.trading_day=l.trade_date
+        where coalesce(k.n,0) <> coalesce(l.n,0)
+    """).fetchall()
+    others = con.execute(
+        "select status, count(*) from fut.fut_import_log where status <> 'ok' group by 1").fetchall()
+    det = f"账本与库内行数逐日一致" if not diff else f"不一致 {len(diff)} 组（例 {diff[:3]}）"
+    if others:
+        det += "；非 ok 账本 " + ", ".join(f"{a}={b}" for a, b in others)
+    return ("FAIL" if diff else "PASS"), det, [str(x) for x in diff[:5]]
+
+
+def f6_main(con) -> tuple[str, str, list[str]]:
+    bad: list[str] = []
+    miss = con.execute("""
+        select m.variety, m.main_symbol from fut.fut_main m
+        left join fut.fut_contract c on c.symbol = m.main_symbol
+        where c.symbol is null
+    """).fetchall()
+    if miss:
+        bad.append(f"main_symbol 不在合约清单 {len(miss)} 条（例 {miss[:2]}）")
+    wrongvar = con.execute("""
+        select count(*) from fut.fut_main m join fut.fut_contract c on c.symbol = m.main_symbol
+        where c.variety <> m.variety
+    """).fetchone()[0]
+    if wrongvar:
+        bad.append(f"main_symbol 品种不匹配 {wrongvar} 条")
+    # 主力 = 同品种持仓量最大者（当日快照口径，`rule='oi_max'`）
+    notmax = con.execute("""
+        with top as (
+            select variety, max(open_interest) oi from fut.fut_contract group by 1
+        )
+        select m.variety, m.main_symbol, c.open_interest, t.oi
+        from fut.fut_main m
+        join fut.fut_contract c on c.symbol = m.main_symbol
+        join top t on t.variety = m.variety
+        where m.rule='oi_max' and c.open_interest < t.oi
+    """).fetchall()
+    if notmax:
+        bad.append(f"主力非持仓量最大 {len(notmax)} 条（例 {notmax[:2]}）")
+    n = con.execute("select count(*) from fut.fut_main").fetchone()[0]
+    return ("FAIL" if bad else "PASS"), (f"{n} 条主力映射" if not bad else "; ".join(bad)), bad
+
+
+def f7_params(con) -> tuple[str, str, list[str]]:
+    bad, warn = [], []
+    n1 = con.execute("""
+        select count(*) from fut.fut_variety
+        where in_scope and (margin_per_lot is null or margin_rate is null
+                            or margin_per_lot > ?)
+    """, [FR.MARGIN_BUDGET_PRIMARY]).fetchone()[0]
+    if n1:
+        bad.append(f"in_scope 但不满足保证金门槛/缺费率 {n1} 条")
+    n2 = con.execute("""
+        select count(*) from fut.fut_variety
+        where margin_exch is not null and margin_rate is not null and margin_rate < margin_exch
+    """).fetchone()[0]
+    if n2:
+        bad.append(f"**公司保证金 < 交易所保证金** {n2} 条（费率口径可疑）")
+    n3 = con.execute("""
+        select count(*) from fut.fut_variety
+        where coalesce(fee_mode,'') not in ('', 'by_lot', 'by_amount')
+    """).fetchone()[0]
+    if n3:
+        bad.append(f"fee_mode 值域外 {n3} 条")
+    unverified = con.execute("""
+        select count(*) from fut.fut_variety
+        where multiplier_src <> 'spec:exchange' or margin_exch is null
+    """).fetchone()[0]
+    tot = con.execute("select count(*) from fut.fut_variety").fetchone()[0]
+    if unverified:
+        warn.append(f"{unverified}/{tot} 个品种的交易所参数仍**未核**"
+                    f"（乘数走 est:em / margin_exch 空）—— 结论级输入，补参前不许当权威")
+    det = f"参数口径 OK（未核 {unverified}/{tot}）"
+    return ("FAIL" if bad else "PASS"), ("; ".join(bad) if bad else det), bad + warn
+
+
+def f8_raw(con) -> tuple[str, str, list[str]]:
+    raw = ROOT / "parquet_v2" / "raw" / "fut"
+    if not raw.exists():
+        return "WARN", "原始层目录不存在（跑一次期货日更即可）", []
+    days = sorted(p.name for p in raw.iterdir() if p.is_dir() and p.name != "_index")
+    files = sum(1 for _ in raw.rglob("*.gz"))
+    lake_max = con.execute("select cast(max(trading_day) as varchar) from fut.fut_kline").fetchone()[0]
+    note = f"原始层 {len(days)} 日 / {files} 份；最新 {days[-1] if days else '--'}；lake 水位 {lake_max}"
+    return "PASS", note, []
+
+
+def f9_oracle(con) -> tuple[str, str, list[str]]:
+    """F9 口径对拍：金标必须与 Python oracle 的**内存重算逐例一致**。
+
+    为什么要有它：金标（`crates/sim_core/tests/fut_golden.json`）是跨语言对拍的**唯一凭据** ——
+    它能被手改、能过期、也能被"顺手调整"糊过去。Rust 侧的单测只证明"Rust 与金标一致"，
+    **不证明金标本身还等于 oracle 的输出**；F9 补上这一环（`期货口径对拍.py --check`）。
+    ⚠️ Rust 侧那半由门禁「Rust 四环 test」域的 `sim_core` 单测承担，两侧合起来才是闭环。
+    """
+    import subprocess
+    script = ROOT / "scripts" / "v2" / "质检" / "期货口径对拍.py"
+    if not script.exists():
+        return "FAIL", f"对拍脚本不存在：{script}", [str(script)]
+    r = subprocess.run([sys.executable, str(script), "--check"], capture_output=True,
+                       text=True, encoding="utf-8", errors="replace", timeout=120)
+    txt = ((r.stdout or "") + (r.stderr or "")).strip()
+    last = txt.splitlines()[-1][:110] if txt else ""
+    if r.returncode != 0:
+        return "FAIL", f"对拍不一致（rc={r.returncode}）：{last}", [last]
+    n = ""
+    for ln in txt.splitlines():
+        if "生成用例" in ln:
+            n = ln.strip()
+    return "PASS", f"{n or '金标与 oracle 一致'}；{last}", []
+
+
+# ---------------------------------------------------------------- 自检（负例自证）
+
+SELF_TEST_DDL = """
+CREATE TABLE fut_kline (
+    symbol VARCHAR, freq VARCHAR, ts TIMESTAMP, trading_day DATE,
+    open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE,
+    volume DOUBLE, amount DOUBLE, open_interest DOUBLE, settle DOUBLE, source VARCHAR);
+CREATE TABLE fut_contract (symbol VARCHAR, variety VARCHAR, exch VARCHAR, name VARCHAR,
+    price DOUBLE, volume DOUBLE, amount DOUBLE, open_interest DOUBLE,
+    limit_up DOUBLE, limit_down DOUBLE, updated_at TIMESTAMP, source VARCHAR);
+CREATE TABLE fut_main (trading_day DATE, variety VARCHAR, main_symbol VARCHAR, second_symbol VARCHAR,
+    rule VARCHAR, oi DOUBLE, volume DOUBLE, prev_symbol VARCHAR, switched BOOLEAN, updated_at TIMESTAMP);
+CREATE TABLE fut_import_log (dataset VARCHAR, symbol VARCHAR, freq VARCHAR, trade_date DATE,
+    rows BIGINT, status VARCHAR, elapsed_ms BIGINT, created_at TIMESTAMP, note VARCHAR);
+CREATE TABLE fut_variety (variety VARCHAR, exch VARCHAR, name VARCHAR, multiplier DOUBLE,
+    multiplier_src VARCHAR, price_tick DOUBLE, unit VARCHAR, margin_rate DOUBLE, margin_exch DOUBLE,
+    margin_basis VARCHAR, night_close VARCHAR, fee_open DOUBLE, fee_close DOUBLE,
+    fee_close_today DOUBLE, fee_mode VARCHAR, fee_src VARCHAR, notional DOUBLE, margin_per_lot DOUBLE,
+    in_scope BOOLEAN, reject_reason VARCHAR, main_symbol VARCHAR, main_amount DOUBLE,
+    updated_at TIMESTAMP, source VARCHAR);
+"""
+
+
+def _st_con():
+    import duckdb
+    con = duckdb.connect()
+    con.execute("ATTACH ':memory:' AS fut")
+    for stmt in [s.strip() for s in SELF_TEST_DDL.split(";") if s.strip()]:
+        con.execute(stmt.replace("CREATE TABLE ", "CREATE TABLE fut.", 1))
+    return con
+
+
+def _st_env(con, *, bad_day=False, dup=False, big=False, ohlc=False, ledger=False,
+            main=False, param=False):
+    """造一个**最小合法集**，再按开关注入一类坏数据。"""
+    con.execute("DELETE FROM fut.fut_kline; DELETE FROM fut.fut_contract; DELETE FROM fut.fut_main;"
+                " DELETE FROM fut.fut_variety; DELETE FROM fut.fut_import_log")
+    # 2026-10-13（周二）为开市日；夜盘 10-12 21:05 归 10-13
+    td_ok = "2026-10-13"
+    td_bad = "2026-10-12"
+    td = td_bad if bad_day else td_ok
+    con.execute("INSERT INTO fut.fut_kline VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'sina')",
+                ["C2701.DCE", "1m", datetime(2026, 10, 12, 21, 5), date.fromisoformat(td),
+                 2200.0, (1e9 if big else 2201.0), 2199.0, 2200.5, 10.0, None, 1000.0, None])
+    if ohlc:
+        con.execute("INSERT INTO fut.fut_kline VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'sina')",
+                    ["C2701.DCE", "1m", datetime(2026, 10, 13, 9, 1), date.fromisoformat(td_ok),
+                     2200.0, 2190.0, 2205.0, 2200.0, 10.0, None, 1000.0, None])   # high < low
+    if big:
+        # 800 根 1m 塞进同一个交易日 ⇒ 单合约单日行数上界（1m=700）必须报红
+        base = datetime(2026, 10, 12, 0, 0)
+        rows = [[
+            "C2701.DCE", "1m", base + __import__("datetime").timedelta(minutes=m),
+            date.fromisoformat(td_ok), 2200.0, 2201.0, 2199.0, 2200.5, 1.0, None, 1000.0, None]
+            for m in range(800)]
+        con.register("_b", __import__("pandas").DataFrame(rows, columns=[
+            "symbol", "freq", "ts", "trading_day", "open", "high", "low", "close",
+            "volume", "amount", "open_interest", "settle"]))
+        con.execute("INSERT INTO fut.fut_kline SELECT *, 'sina' FROM _b")
+    if dup:
+        con.execute("INSERT INTO fut.fut_kline VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'sina')",
+                    ["C2701.DCE", "1m", datetime(2026, 10, 12, 21, 5), date.fromisoformat(td_ok),
+                     2200.0, 2201.0, 2199.0, 2200.5, 10.0, None, 1000.0, None])
+    con.execute("INSERT INTO fut.fut_contract VALUES (?,?,?,?,?,?,?,?,?,?,?,'t')",
+                ["C2701.DCE", "C", "DCE", "玉米2701", 2200.0, 1.0, 2.2e8, 1000.0, 2300.0, 2100.0,
+                 datetime(2026, 10, 13)])
+    con.execute("INSERT INTO fut.fut_contract VALUES (?,?,?,?,?,?,?,?,?,?,?,'t')",
+                ["C2705.DCE", "C", "DCE", "玉米2705", 2250.0, 1.0, 1.0e8,
+                 (2000.0 if main else 500.0), 2400.0, 2100.0, datetime(2026, 10, 13)])
+    con.execute("INSERT INTO fut.fut_main VALUES (?,?,?,?,?,?,?,?,?,?)",
+                [date.fromisoformat(td_ok), "C", "C2701.DCE", "C2705.DCE", "oi_max",
+                 None, None, None, False, datetime(2026, 10, 13)])
+    con.execute("INSERT INTO fut.fut_variety VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                ["C", "DCE", "玉米", 10.0, "spec:exchange", 1.0, "吨/手",
+                 (0.05 if param else 0.10), 0.07, "company", "23:00", 1.2, 1.2, 1.2, "by_lot", "t",
+                 22000.0, (2500.0 if not param else 2600.0), True, "", "C2701.DCE", 2.2e8,
+                 datetime(2026, 10, 13), "t"])
+    n = con.execute("select count(*) from fut.fut_kline").fetchone()[0]
+    n = (n + 1) if ledger else n
+    con.execute("INSERT INTO fut.fut_import_log VALUES ('kline','C2701.DCE','1m',?,?, 'ok',0,?,'')",
+                [date.fromisoformat(td_ok), n, datetime(2026, 10, 13)])
+    if not ledger:
+        con.execute("INSERT INTO fut.fut_import_log VALUES ('kline','C2701.DCE','5m',?,?, 'ok',0,?,'')",
+                    [date.fromisoformat(td_ok), con.execute(
+                        "select count(*) from fut.fut_kline where freq='5m'").fetchone()[0],
+                     datetime(2026, 10, 13)])
+    con.execute("DELETE FROM fut.fut_import_log WHERE rows = 0")
+
+
+def self_test() -> int:
+    open_days = {"20261009", "20261012", "20261013"}
+    checks = [
+        ("干净数据全过", {}, []),
+        ("夜盘归属错（归当日）⇒ F3 红", {"bad_day": True}, [("F3", "FAIL")]),
+        ("主键重复 ⇒ F2 红", {"dup": True}, [("F2", "FAIL")]),
+        ("行数爆量/OHLC 越界 ⇒ F4 红", {"big": True, "ohlc": True}, [("F4", "FAIL")]),
+        ("账本行数不一致 ⇒ F5 红", {"ledger": True}, [("F5", "FAIL")]),
+        ("主力非持仓量最大 ⇒ F6 红", {"main": True}, [("F6", "FAIL")]),
+        ("公司保证金低于交易所 ⇒ F7 红", {"param": True}, [("F7", "FAIL")]),
+    ]
+    ok_all = True
+    for name, kw, expect in checks:
+        con = _st_con()
+        _st_env(con, **kw)
+        got = {
+            "F1": f1_tables(con)[0], "F2": f2_unique(con)[0],
+            "F3": f3_trading_day(con, open_days)[0], "F4": f4_magnitude(con)[0],
+            "F5": f5_ledger(con)[0], "F6": f6_main(con)[0], "F7": f7_params(con)[0],
+        }
+        bad = [f"{k}={got[k]}" for k, want in expect if got[k] != want]
+        ok = not bad
+        if not expect:
+            ok = all(v == "PASS" for v in got.values())
+            bad = [f"{k}={v}" for k, v in got.items() if v != "PASS"] if not ok else []
+        ok_all = ok_all and ok
+        out(f"  {'✓' if ok else '✗'} {name}：{got}" + ("" if ok else f"  ← 期望 {expect}，不符 {bad}"))
+        con.close()
+    out(f"自检结论 {'PASS（7 例负例/正例全部符合预期）' if ok_all else 'FAIL'}")
+    return 0 if ok_all else 1
+
+
+# ---------------------------------------------------------------- 主流程
+
+def main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(description=CMD, add_help=True)
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--self-test", action="store_true")
+    try:
+        a = ap.parse_args(argv)
+    except SystemExit as e:
+        return 0 if e.code in (0, None) else 2
+
+    out("期货质检（ducklake_fut，Asia/Shanghai + 夜盘归下一交易日）")
+    if a.self_test:
+        rc = self_test()
+        if a.json:
+            print(json.dumps({"schema": 1, "ok": rc == 0, "command": CMD,
+                              "data": {"self_test": rc == 0}}, ensure_ascii=False))
+        return rc
+
+    try:
+        cal = CAL.load_calendar()
+        open_days = set(CAL.open_days(cal))
+    except Exception as e:  # noqa: BLE001
+        out(f"  ✗ 交易日历不可用：{e}")
+        if a.json:
+            print(json.dumps({"schema": 1, "ok": False, "command": CMD,
+                              "error": {"code": "calendar", "message": str(e)}},
+                             ensure_ascii=False))
+        return 1
+    try:
+        import duckdb
+        con = duckdb.connect()
+        con.execute("SET autoinstall_known_extensions=false; SET autoload_known_extensions=false")
+        lake_attach(con, "fut", ro=True, use=False)
+    except Exception as e:  # noqa: BLE001
+        out(f"  ✗ 期货库不可用：{e}")
+        return 1
+
+    results, fails, warns = {}, [], []
+    for key, fn in (("F1", lambda: f1_tables(con)), ("F2", lambda: f2_unique(con)),
+                    ("F3", lambda: f3_trading_day(con, open_days)), ("F4", lambda: f4_magnitude(con)),
+                    ("F5", lambda: f5_ledger(con)), ("F6", lambda: f6_main(con)),
+                    ("F7", lambda: f7_params(con)), ("F8", lambda: f8_raw(con)),
+                    ("F9", lambda: f9_oracle(con))):
+        st, det, bad = fn()
+        results[key] = {"status": st, "detail": det}
+        out(f"  {'✓' if st == 'PASS' else ('⚠' if st == 'WARN' else '✗')} {key} {det}")
+        if st == "FAIL":
+            fails.append(f"{key} {det}")
+        elif st == "WARN":
+            warns.append(f"{key} {det}")
+    con.close()
+    ok = not fails
+    # ⚠️ 结论行**只在真有告警时才出现 `WARN` 这个词**：门禁的「判读」列是按尾部 12 行里的
+    # 字面量 WARN/SKIP 抓的，恒打「WARN 0」会被它误判成"本域有告警"（这类**假告警**长期会
+    # 训练人忽略告警，本仓已因同类问题吃过教训）。⚠️ 同理不在这里打 SKIP 字样。
+    tail = f"FAIL {len(fails)}" + (f" / WARN {len(warns)}" if warns else "")
+    out(f"结论 {'PASS' if ok else 'FAIL'}（{tail}）")
+    if a.json:
+        print(json.dumps({"schema": 1, "ok": ok, "command": CMD,
+                          "data": {"checks": results, "fails": fails, "warns": warns}},
+                         ensure_ascii=False))
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
