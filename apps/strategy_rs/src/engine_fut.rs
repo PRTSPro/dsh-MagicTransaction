@@ -105,6 +105,13 @@ pub struct FutReject {
 #[derive(Debug, Clone)]
 pub struct FutPosSnap {
     pub trading_day: String,
+    /// 该交易日**最后一根 bar 的时刻**（= 日结决策的可执行时刻）。
+    ///
+    /// 🔴 为什么必须带它：manage 层的决策 `time` 要能对上 bar 才会成交，而期货的收市
+    /// 时刻**随品种与日/夜盘变化**（15:00 / 23:00 / 次日 02:30…）⇒ **没有任何固定
+    /// offset 能把"交易日"变成可执行时刻**（A 股用 15:00、加密用 23:59:59 都可以，
+    /// 期货不行）。所以由引擎把当日末根 bar 的时刻**如实**给出来。
+    pub time: String,
     pub symbol: String,
     /// long / short
     pub side: String,
@@ -121,7 +128,13 @@ pub struct FutPosSnap {
 }
 
 /// 日切时对**全部持仓**各落一行；按 `symbol` 排序（输出确定，便于逐位复现）。
-fn snap_positions(pf: &PfFut, day: &str, marks: &HashMap<String, f64>) -> Vec<FutPosSnap> {
+/// `last_time` = 该交易日最后一根 bar 的时刻（见 [`FutPosSnap::time`]）。
+fn snap_positions(
+    pf: &PfFut,
+    day: &str,
+    last_time: &str,
+    marks: &HashMap<String, f64>,
+) -> Vec<FutPosSnap> {
     let mut out: Vec<FutPosSnap> = pf
         .positions
         .iter()
@@ -129,6 +142,7 @@ fn snap_positions(pf: &PfFut, day: &str, marks: &HashMap<String, f64>) -> Vec<Fu
             let mark = marks.get(sym).copied().unwrap_or(0.0);
             FutPosSnap {
                 trading_day: day.to_string(),
+                time: last_time.to_string(),
                 symbol: sym.clone(),
                 side: if p.dir > 0 {
                     "long".into()
@@ -163,6 +177,9 @@ pub struct FutSummary {
     pub equity: Vec<(String, f64, f64, f64, f64)>,
     /// 交易日级持仓快照（`(trading_day, symbol)` 唯一）—— `--emit-state` 的 positions 来源
     pub positions: Vec<FutPosSnap>,
+    /// `(交易交易日, 该日末根 bar 时刻)` —— `--emit-state` 的 equity 行要带 `time`，
+    /// 因为**空仓日没有 positions 行**、manage 无法从快照里拿到可执行时刻。
+    pub day_last_time: Vec<(String, String)>,
     pub decisions_total: usize,
     /// `action="hold"` 行数（显式无操作）；`decisions_total + holds_total` = 决策文件行数
     pub holds_total: usize,
@@ -490,6 +507,7 @@ pub fn run(store: &FutStore, cfg: &FutCfg) -> Result<FutSummary, String> {
     let mut rejects: Vec<FutReject> = Vec::new();
     let mut equity: Vec<(String, f64, f64, f64, f64)> = Vec::new();
     let mut positions: Vec<FutPosSnap> = Vec::new();
+    let mut day_last_time: Vec<(String, String)> = Vec::new();
     let mut marks: HashMap<String, f64> = HashMap::new();
     let mut liquidations = 0usize;
 
@@ -507,6 +525,8 @@ pub fn run(store: &FutStore, cfg: &FutCfg) -> Result<FutSummary, String> {
     });
 
     let mut cur_day = String::new();
+    //: 上一根已处理 bar 的时刻 —— 日切时它正是**上一交易日的末根 bar**（事件按时间排序）
+    let mut prev_time = String::new();
     let mut dptr: HashMap<String, usize> = HashMap::new();
 
     for (sym, bi) in events {
@@ -522,12 +542,15 @@ pub fn run(store: &FutStore, cfg: &FutCfg) -> Result<FutSummary, String> {
                 let eq = pf.equity(&marks);
                 let mg = pf.margin_required(&marks).unwrap_or(0.0);
                 equity.push((cur_day.clone(), pf.cash, eq, mg, eq - pf.cash));
-                // 同一次日切落**持仓快照**（与权益同源同价 ⇒ 两者必然自洽）
-                let mut snaps = snap_positions(&pf, &cur_day, &marks);
+                // 同一次日切落**持仓快照**（与权益同源同价 ⇒ 两者必然自洽）；
+                // `prev_time` = 上一交易日的末根 bar（本 bar 已属新交易日）
+                let mut snaps = snap_positions(&pf, &cur_day, &prev_time, &marks);
                 positions.append(&mut snaps);
+                day_last_time.push((cur_day.clone(), prev_time.clone()));
             }
             cur_day = bar.trading_day.clone();
         }
+        prev_time = bar.time.clone();
 
         // ② 换月/退市：合约掉出 universe 且仍有仓 ⇒ 以本 bar 开盘平掉（记 action=roll）
         if cfg.roll_close && !bar.in_universe && pf.positions.contains_key(&sym) {
@@ -690,8 +713,9 @@ pub fn run(store: &FutStore, cfg: &FutCfg) -> Result<FutSummary, String> {
         let eq = pf.equity(&marks);
         let mg = pf.margin_required(&marks).unwrap_or(0.0);
         equity.push((cur_day.clone(), pf.cash, eq, mg, eq - pf.cash));
-        let mut snaps = snap_positions(&pf, &cur_day, &marks);
+        let mut snaps = snap_positions(&pf, &cur_day, &prev_time, &marks);
         positions.append(&mut snaps);
+        day_last_time.push((cur_day.clone(), prev_time.clone()));
     }
 
     let mut unmodeled: Vec<String> = vec![
@@ -727,6 +751,7 @@ pub fn run(store: &FutStore, cfg: &FutCfg) -> Result<FutSummary, String> {
         rejects,
         equity,
         positions,
+        day_last_time,
         decisions_total: store.decisions_total(),
         holds_total: store.holds_total(),
         cash_final: pf.cash,
@@ -1092,6 +1117,9 @@ mod tests {
             ),
             ("20261013", "T1.X", "long", 1)
         );
+        // 🔴 `time` = 该交易日**末根 bar 的时刻**（= manage 决策的可执行时刻）
+        assert_eq!(p1.time, "2026-10-13 09:01:00", "快照时刻 {}", p1.time);
+        assert_eq!(sum.positions[1].time, "2026-10-14 09:01:00");
         assert_eq!(p1.lots_today, 1, "第 1 日开仓 ⇒ 今仓 1 手");
         assert!(
             (p1.entry_price - 3000.0).abs() < 1e-9,

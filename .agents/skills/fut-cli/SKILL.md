@@ -96,6 +96,12 @@ cd E:\A-data\apps
   `equity.parquet`（`trading_day, cash, equity, margin_used, unrealized`）。
   ⚠️ 引擎侧 `--market fut` 曾**接受该旗标却什么都不写**（静默忽略）—— 现在要么真写、要么报错；
   列契约与恒等式（**Σ浮盈 = 权益−现金**）见 `.agents\docs\期货域.md` §12。
+- **`manage(ctx)` 两遍路径已打通**（2026-10-13 接续轮）：`apps\strategy\managed_fut.py` +
+  `apps\strategy\examples\fut\fut_manage_demo.py`。ctx = `pos/held/ids/history/field/
+  open(lots|frac)/close/target/roll`；**事件轴是交易日级**（空仓日也调，风控才有执行点）。
+  🔴 **决策时刻一律用 `ctx.at`**（该交易日**末根 bar 时刻**）—— 期货收市时刻随品种与日/夜盘
+  变化（15:00/23:00/次日 02:30）⇒ **没有固定 offset 可用**；纯日期决策被管线 fail-closed 拒跑。
+  平仓走 `ctx.close()/target()`（带 `reduce_only`），**别手写裸反向决策**（会变成开反向仓）。
 - ⚠️ **`bars` 由 CLI 的 `--bars` 决定**，策略 `CONFIG["bars"]` 只作文档（不传就默认 `lake` ⇒ 报"要 fin_sql"）。
 
 🔴 **三条会让人读错数的口径**（都实测踩过）：

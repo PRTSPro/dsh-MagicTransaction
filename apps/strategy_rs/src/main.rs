@@ -1219,13 +1219,10 @@ fn run_backtest_fut(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             "bad_args: fut 路径不支持 --bars-intraday（期货的分钟粒度直接物化成 bars 即可）".into(),
         );
     }
-    if a.trial {
-        return Err(
-            "bad_args: fut 路径暂不支持 --trial（`state_fut` 状态三件套尚未落地；\
-             单遍信号路径不受影响）"
-                .into(),
-        );
-    }
+    // `--trial` 的守卫**已撤**（2026-10-13 接续轮）：`state_fut` 三件套已落地，
+    // `--market fut --trial --emit-state` = manage 两遍路径的首轮/终跑调用。
+    // ⚠️ `--trial` 本身**不改撮合行为**（只在 `--json` 里回显），它只是语义标记：
+    // 「这是一次试跑，状态表给 manage 用」。原来那条"暂不支持"的文案已过时。
     let store = engine_fut::FutStore::open(&a.bars, &a.decisions, &a.specs)?;
     let cfg = engine_fut::FutCfg {
         capital: a.capital,
@@ -1253,6 +1250,7 @@ fn run_backtest_fut(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             &s.trades,
             &s.positions,
             &s.equity,
+            &s.day_last_time,
             &a.emit_state,
         )?)
     };

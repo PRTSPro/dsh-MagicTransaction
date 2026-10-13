@@ -473,9 +473,18 @@ PDF 只是中间物（`--keep-pdf` 才落 `_tmp\rep_pdf\`，不进快照）；
 > （静默忽略、rc=0）—— 现在要么真写要么报错。实测：`-m strategy backtest ... --emit-state <目录>` ⇒
 > rc=0 / 1.33s / 三张表落盘（trades 110 = `stats.trades`）；策略层回归 `test_fut.py` **41 → 51 例**全绿，
 > **两条变异自证能红**（注释掉转发 ⇒ CLI 判据红；标记价换成开仓价 ⇒ 引擎恒等式判据红）。
-> 口径与列契约见 `.agents/docs/期货域.md` §12。⬜ 仍剩 **`managed_fut`**（Python manage 两遍路径 +
-> ctx 的整手/方向/平今平昨/换月表达）。· `run --realtime` 期货分支 · **CS 费率**
-> （DCE 端点整体 500 ⇒ 过几天重试）· CJ/RM 之外的 `est:em` 品种 · 期货「成交额源」（容量诊断的前提）。
+> 口径与列契约见 `.agents/docs/期货域.md` §12。✅ **`managed_fut` 已打通（2026-10-13 接续轮）**：
+> 新模块 `apps\strategy\managed_fut.py`（**交易日级**事件轴 + 整手/方向/保证金 ctx：
+> `pos/held/ids/history/field/open(lots|frac)/close/target/roll`，平仓带 `reduce_only`）+ 管线分派
+> + 示例 `strategy\examples\fut\fut_manage_demo.py`；同轮撤掉 `main.rs` 里"fut 不支持 `--trial`"
+> 的**过时守卫**。🔴 **期货 manage 的决策时刻 = 该交易日末根 bar 时刻**（`ctx.at`）——
+> 收市时刻随品种与日/夜盘变化（15:00/23:00/次日 02:30）⇒ **没有固定 offset** 可用，
+> 管线对纯日期决策 **fail-closed**（自证：换成纯日期 ⇒ rc=2 / "实测有 84 条纯日期"）。
+> 实测 2 年窗口：rc=0 / 17.3s / manage decisions 26 / **拿决策文件重跑引擎 ⇒ 70 笔成交里
+> 29 笔的 `decision_time` 命中 manage 时刻**、且成交交易日均晚于决策日（`next_open`）；
+> `test_fut.py` **51 → 58 例**全绿（含"manage 决策真的成交"这条）。口径见 docs §12.5。
+> ⬜ **仍剩**：`run --realtime` 期货分支 · **CS 费率**（DCE 端点整体 500 ⇒ 过几天重试）·
+> CJ/RM 之外的 `est:em` 品种 · 期货「成交额源」（容量诊断的前提）· 换月真数据验证（被 PB 参数缺口挡住）。
 配套**股票池库** `ducklake_pools\`（2026-09-24 新增，2026-09-29 迁 lake：区间制成员 + pit 语义，
 `strategy pool` CLI 12 子命令，`--db` 默认即该目录；策略 `CONFIG.universe=["pool:<名>"]` 一行引用；
 在役 44 池（2026-10-11 实测；2026-10-10 起新增 ETF 池族，首批 `etf_all` 2,515 / `etf_liquid` 588 / `etf_industry` 60，见 `.agents\docs\ETF域迁移与池子系统.md`；ETF 日线事实层 `parquet_v2\etf`（**266.7 万行 / 2,515 只 / 至 2026-10-09**，近 5 日活跃 1,970 只；2026-10-10 修掉 1,953 只的 08-22~09-09 中间缺口，见 docs §1 数据完整性；**日更 = `scripts\v2\落地\ETF日更.py`（腾讯源：bfq 价量 + qfq 复权事件），已挂日更十步 ⑥c 步**（2026-10-10；体检脚本面 27 项全在、PASS rc=0；实跑 3,909 行/失败 0）；**2026-10-11 起带复权因子维护** —— qfq/bfq 比例阶跃识别份额折算/分红，新行因子 = 末行顺延 × 事件比例、覆盖写**只覆盖价量**、窗口内漏记自愈（🔴 2026-10-10 的 `--since 2026-06-01` 补漏曾把 6/1 起 **79,069 行因子覆盖成 1.0** ⇒ 45+ 起折算变 −50%~−77% 假暴跌；已按 shadow 权威值 + 腾讯事件修复：金标 4/4、全库复权断裂 0；口径与边界见 `.agents\docs\ETF域迁移与池子系统.md` §2.1、留痕 `工作区\ETF数据库完善_20261011\`））；**策略已移植**：`apps\strategy\examples\ashare\etf_rotation.py`（`bars="etf"` 数据源 + `pool:etf_industry`，池不硬编码）——池定稿=每类2/均额>=5000万/上市>=3年 + 允许港股通；**池优化后 +11.35%（夏普 0.23，与 CHESHI +9.41%/0.23 同量级）**，优化前 −16.81% ⇒ 池口径净增约 +28pct，见 docs §6 与 工作区/ETF轮动迁移_20261010/池优化记录_20261010.md）；**已接因子系统**：`alpha --source etf`，本池近 3 年仅 `academic_cma` 过严格门、跨窗无稳定因子，见 docs §7；**多因子两轮实测**（`etf_multifactor.py`）：量能/流动性族 6 因子全无效（六因子全开 +0.02% vs 纯动量 +11.86%），但**价格族有效** —— 现默认 `mom20+accel+amt60` = **+22.72%/夏普 0.40/MDD 26%**（单加 accel +25.81%），两子区间均优于基准；另证伪「放宽集中度」与「因子用于池层」；**出场/风控扫描**：MA5 已最优（MA10 +11.23%/MA20 −35.79%），

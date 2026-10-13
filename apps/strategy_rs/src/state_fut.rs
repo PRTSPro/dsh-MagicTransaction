@@ -20,13 +20,17 @@
 //! - `trading_day`（**不是** `time` 的自然日）：夜盘 21:00 起归下一交易日 —— 聚合一律用它
 //!
 //! **positions.parquet**（**交易日级**：每个 `(trading_day, symbol)` 一行）
-//! `trading_day, symbol, side, lots, lots_today, entry_price, entry_trading_day,
+//! `trading_day, time, symbol, side, lots, lots_today, entry_price, entry_trading_day,
 //!  mark_price, margin, unrealized`
 //! - `side` ∈ `long|short`（双向；A 股无此列）
 //! - `lots` 为**带符号语义的绝对手数** + `side` 表方向（**不**用负手数表示空头：
 //!   下游按 `side` 分派，避免"负手数"这种要靠读代码猜的口径）
 //! - `lots_today` = 该交易日开的今仓手数（其余为昨仓）；**分档判据在账本里按批次走**，
 //!   这一列只作展示 —— 别用它自己重算费率
+//! - `time` = 该交易日**最后一根 bar 的时刻** —— **日结决策的可执行时刻**。
+//!   🔴 期货的收市时刻随品种与日/夜盘变化（15:00 / 23:00 / 次日 02:30…）⇒ **没有固定
+//!   offset 能把"交易日"变成可执行时刻**（A 股 15:00、加密 23:59:59 那套在期货上必错）；
+//!   manage 层发决策要用它当 `time`，否则对不上任何 bar ⇒ **一条都不成交而且不报错**。
 //! - `mark_price` = 该交易日**当日最后一根 bar 的收盘**（与同一日 equity 行同源同价）
 //! - `margin` = 该仓按 mark 价重估的占用保证金
 //!
@@ -57,11 +61,14 @@ pub struct FutStateInfo {
 /// 持仓行上限（交易日 × 持仓标的；正常的日线/分钟级 manage 场景远低于它）。
 pub const MAX_STATE_ROWS: usize = 2_000_000;
 
-/// 落三件套。`equity` 用引擎的 `(trading_day, cash, equity, margin_used, unrealized)`。
+/// 落三件套。`equity` 用引擎的 `(trading_day, cash, equity, margin_used, unrealized)`；
+/// `day_times` = `(trading_day, 该日末根 bar 时刻)` —— equity 行要带 `time`，
+/// 因为**空仓日没有 positions 行**，manage 在那些日子拿不到可执行时刻（就发不出决策）。
 pub fn emit(
     trades: &[FutTrade],
     positions: &[FutPosSnap],
     equity: &[(String, f64, f64, f64, f64)],
+    day_times: &[(String, String)],
     dir: &str,
 ) -> Result<FutStateInfo, String> {
     // 🔴 **唯一性断言（fail-closed）**：positions 契约是「每个交易日每个标的一行」。
@@ -126,9 +133,9 @@ pub fn emit(
 
     // ---------- positions ----------
     con.execute(
-        "CREATE TABLE p_out(trading_day VARCHAR, symbol VARCHAR, side VARCHAR, lots BIGINT, \
-         lots_today BIGINT, entry_price DOUBLE, entry_trading_day VARCHAR, mark_price DOUBLE, \
-         margin DOUBLE, unrealized DOUBLE)",
+        "CREATE TABLE p_out(trading_day VARCHAR, time VARCHAR, symbol VARCHAR, side VARCHAR, \
+         lots BIGINT, lots_today BIGINT, entry_price DOUBLE, entry_trading_day VARCHAR, \
+         mark_price DOUBLE, margin DOUBLE, unrealized DOUBLE)",
         [],
     )
     .map_err(|e| format!("error: 建 positions 表失败: {e}"))?;
@@ -139,6 +146,7 @@ pub fn emit(
         for p in positions {
             app.append_row(params![
                 p.trading_day.as_str(),
+                p.time.as_str(),
                 p.symbol.as_str(),
                 p.side.as_str(),
                 p.lots,
@@ -155,17 +163,29 @@ pub fn emit(
 
     // ---------- equity ----------
     con.execute(
-        "CREATE TABLE e_out(trading_day VARCHAR, cash DOUBLE, equity DOUBLE, \
+        "CREATE TABLE e_out(trading_day VARCHAR, time VARCHAR, cash DOUBLE, equity DOUBLE, \
          margin_used DOUBLE, unrealized DOUBLE)",
         [],
     )
     .map_err(|e| format!("error: 建 equity 表失败: {e}"))?;
     {
+        // 交易日 → 末根 bar 时刻（fail-closed：缺映射就报错，别写空 time 让下游静默发不出决策）
+        let tmap: std::collections::HashMap<&str, &str> = day_times
+            .iter()
+            .map(|(d, t)| (d.as_str(), t.as_str()))
+            .collect();
         let mut app = con
             .appender("e_out")
             .map_err(|e| format!("error: equity appender 失败: {e}"))?;
         for d in equity {
-            app.append_row(params![d.0.as_str(), d.1, d.2, d.3, d.4])
+            let t = tmap.get(d.0.as_str()).ok_or_else(|| {
+                format!(
+                    "error: equity 的交易日 {} 缺末根 bar 时刻（day_last_time 未覆盖该日）—— \
+                     下游 manage 无从构造可执行决策时刻",
+                    d.0
+                )
+            })?;
+            app.append_row(params![d.0.as_str(), *t, d.1, d.2, d.3, d.4])
                 .map_err(|e| format!("error: equity 写入失败: {e}"))?;
         }
     }
@@ -217,6 +237,7 @@ mod tests {
     fn snap(day: &str, symbol: &str) -> FutPosSnap {
         FutPosSnap {
             trading_day: day.into(),
+            time: format!("{}-{}-{} 15:00:00", &day[..4], &day[4..6], &day[6..8]),
             symbol: symbol.into(),
             side: "long".into(),
             lots: 1,
@@ -245,6 +266,10 @@ mod tests {
             &[
                 ("20261013".into(), 100000.0, 100100.0, 2200.0, 100.0),
                 ("20261014".into(), 100000.0, 100050.0, 0.0, 50.0),
+            ],
+            &[
+                ("20261013".into(), "2026-10-13 15:00:00".into()),
+                ("20261014".into(), "2026-10-14 15:00:00".into()),
             ],
             dir.to_str().unwrap(),
         )
@@ -276,6 +301,7 @@ mod tests {
                 "positions",
                 vec![
                     "trading_day",
+                    "time",
                     "symbol",
                     "side",
                     "lots",
@@ -290,7 +316,14 @@ mod tests {
             ),
             (
                 "equity",
-                vec!["trading_day", "cash", "equity", "margin_used", "unrealized"],
+                vec![
+                    "trading_day",
+                    "time",
+                    "cash",
+                    "equity",
+                    "margin_used",
+                    "unrealized",
+                ],
                 2,
             ),
         ] {
@@ -329,10 +362,28 @@ mod tests {
             &[],
             &[snap("20261013", "C2701.DCE"), snap("20261013", "C2701.DCE")],
             &[],
+            &[],
             dir.to_str().unwrap(),
         );
         assert!(e.is_err(), "重复行必须报错");
         assert!(e.unwrap_err().contains("重复"), "报错要指名重复键");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **缺「交易日 → 末根 bar 时刻」映射必须 fail-closed**：否则 equity 写出空 time，
+    /// 下游 manage 在那些日子构造不出可执行时刻 ⇒ 决策静默不被执行（无报错）。
+    #[test]
+    fn missing_day_last_time_is_rejected() {
+        let dir = tmp_dir("noday");
+        let e = emit(
+            &[],
+            &[],
+            &[("20261013".into(), 100000.0, 100000.0, 0.0, 0.0)],
+            &[],
+            dir.to_str().unwrap(),
+        );
+        assert!(e.is_err(), "缺映射必须报错");
+        assert!(e.unwrap_err().contains("末根 bar 时刻"), "报错要指明白");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
