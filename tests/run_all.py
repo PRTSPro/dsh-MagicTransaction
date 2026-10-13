@@ -997,6 +997,169 @@ def t_late_fills_excluded():
     assert set(tr["ts_code"]) == {"000723.SZ"}, tr
 
 
+# ---------------------------------------------------------------- 期货实时快照（2026-10-13 接续轮）
+
+class _FakeResp:
+    def __init__(self, text: str):
+        self.content = text.encode("gbk", "replace")
+
+    def raise_for_status(self):
+        return None
+
+
+class _FakeSession:
+    """假会话：把 `hq.sinajs.cn/list=nf_X,nf_Y` 的请求映射回预置行。
+
+    ⚠️ 刻意**大小写敏感**：新浪期货码必须大写（`nf_ma0` 返回空串 —— 真机实测踩过），
+    fixture 也照真机行为实现，好让"谁把码小写了"这类改动**当场红**。
+    """
+
+    def __init__(self, lines: dict):
+        self.lines = lines
+        self.urls: list[str] = []
+
+    def get(self, url, timeout=None):          # noqa: ARG002
+        self.urls.append(url)
+        codes = url.split("list=", 1)[1].split(",")
+        body = "".join(f'var hq_str_{c}="{self.lines.get(c, "")}";\n' for c in codes)
+        return _FakeResp(body)
+
+
+def _nf_line(*, ts="210500", date="2026-10-13", o=3220.0, h=3262.0, l=3220.0,  # noqa: E741
+              last=3234.0, prev_settle=3233.0, vol=153897.0, oi=771633.0, n=44) -> str:
+    """造一条 **44 字段**的新浪期货快照（字段序见 quotes_fut 模块 docstring）。"""
+    p = [""] * n
+    p[0], p[1] = "甲醇连续", ts
+    p[2], p[3], p[4] = f"{o:.3f}", f"{h:.3f}", f"{l:.3f}"
+    p[8], p[10] = f"{last:.3f}", f"{prev_settle:.3f}"
+    p[13], p[14] = f"{oi:.1f}", f"{vol:.1f}"
+    p[15], p[16] = "郑", "甲醇"
+    p[17] = date
+    return ",".join(p)
+
+
+@case
+def t_fut_symbol_detect_and_dispatch():
+    """期货码识别 + **两域不许混取**（混了必须报错，不许静默按 A 股口径取）。"""
+    from live import quotes, quotes_fut
+    for c in ("MA0.CZCE", "RB2701.SHFE", "IF2612.CFFEX", "lc2701.GFEX"):
+        assert quotes_fut.is_fut_symbol(c), c
+    for c in ("600000.SH", "000001.SZ", "830799.BJ", "BTCUSDT", ""):
+        assert not quotes_fut.is_fut_symbol(c), c
+    try:
+        quotes.fetch_day_bars(["600000.SH", "MA0.CZCE"], "20261013")
+    except ValueError as e:
+        assert "期货" in str(e) and "A 股" in str(e), e
+    else:
+        raise AssertionError("期货码与 A 股码混取必须 fail-closed")
+
+
+@case
+def t_fut_trading_day_attribution():
+    """**夜盘归下一交易日** —— 纯函数表驱动（本域最贵的口径，单独钉住）。
+
+    规则正本只在 `期货规则.Calendar`（`is_open`/`next_open`）；这里用**桩日历**（2026-10-09 周五、
+    10-12 周一、10-13 周二、10-14 周三 开市）验证窗口划分与快照/bar 的差异。
+    """
+    import datetime as dt
+    from live import quotes_fut
+
+    class _Cal:
+        days = ["20261009", "20261012", "20261013", "20261014"]
+
+        def is_open(self, d):
+            return d in self.days
+
+        def next_open(self, d):
+            for x in self.days:
+                if x > d:
+                    return x
+            return None
+
+    cal = _Cal()
+    cases = {
+        (2026, 10, 9, 21, 5): "20261012",    # 周五夜盘 ⇒ 下周一
+        (2026, 10, 10, 0, 30): "20261012",   # 周六凌晨（周五夜盘尾段）⇒ 下周一
+        (2026, 10, 13, 0, 30): "20261013",   # 周二凌晨 ⇒ **周二**（当日开市；用 18:00 阈值的旧规则会给周三）
+        (2026, 10, 13, 9, 30): "20261013",   # 日盘
+        (2026, 10, 13, 20, 41): "20261013",  # 日盘后/夜盘前的空档 ⇒ 仍是当日
+        (2026, 10, 13, 21, 5): "20261014",   # 夜盘开场 ⇒ 次一交易日
+        (2026, 10, 11, 12, 0): None,         # 周日空档 ⇒ 无归属（调用方丢弃）
+    }
+    for (y, mo, d, hh, mi), want in cases.items():
+        got = quotes_fut.trading_day_of_snapshot(dt.datetime(y, mo, d, hh, mi), cal)
+        assert got == want, f"{y}-{mo}-{d} {hh}:{mi:02d} ⇒ {got}，期望 {want}"
+
+
+@case
+def t_fut_snapshot_channel():
+    """期货快照一跳：字段映射 / 大写码 / 陈旧剔出 / 44 字段 fail-closed / partial。"""
+    import datetime as dt
+    from live import quotes_fut
+    now = dt.datetime(2026, 10, 13, 21, 30)
+    # ① 夜盘：两个合约都在场 ⇒ trading_day=20261014、partial=True、1 次请求
+    sess = _FakeSession({"nf_MA0": _nf_line(ts="210500"),
+                         "nf_RB0": _nf_line(ts="210500", o=3510.0, h=3520.0, l=3500.0,
+                                            last=3515.0, vol=1000.0, oi=2000.0)})
+    r = quotes_fut.fetch_fut_day_bars(["MA0.CZCE", "RB0.SHFE"], "20261013", sess=sess,
+                                      now=now)
+    assert r["requests"] == 1 and len(r["bars"]) == 2, r
+    assert r["trading_day"] == "20261014" and r["partial"] is True, r
+    assert r["as_of"] == "210500", r
+    b = r["bars"]["MA0.CZCE"]
+    assert (b["raw_open"], b["raw_high"], b["raw_low"], b["raw_close"]) == (3220.0, 3262.0,
+                                                                           3220.0, 3234.0), b
+    assert b["vol"] == 153897.0 and b["oi"] == 771633.0 and b["last_close"] == 3233.0, b
+    assert b["amount"] is None and b["trading_day"] == "20261014", b
+    # ② 无夜盘品种（最后成交停在 15:00）在场次之外 ⇒ 剔出 + 写明原因，不许当今天的 bar
+    sess2 = _FakeSession({"nf_MA0": _nf_line(ts="210500"),
+                          "nf_JD0": _nf_line(ts="150000", date="2026-10-13")})
+    r2 = quotes_fut.fetch_fut_day_bars(["MA0.CZCE", "JD0.DCE"], "20261013", sess=sess2, now=now)
+    assert list(r2["bars"]) == ["MA0.CZCE"], r2["bars"]
+    assert r2["missing"] == ["JD0.DCE"] and "陈旧" in r2["errors"]["JD0.DCE"], r2
+    assert r2["off_session"] == 1, r2
+    # ③ 字段数不是 44 ⇒ fail-closed 进 missing（CFFEX 是 50 字段的另一套结构）
+    sess3 = _FakeSession({"nf_MA0": _nf_line(n=43)})
+    r3 = quotes_fut.fetch_fut_day_bars(["MA0.CZCE"], "20261013", sess=sess3, now=now)
+    assert not r3["bars"] and r3["missing"] == ["MA0.CZCE"], r3
+    assert "字段数" in r3["errors"]["MA0.CZCE"], r3
+    # ④ 小写码 ⇒ 源侧空回 ⇒ 全部 missing（真机行为；这条钉住"谁把码小写了"）
+    sess4 = _FakeSession({"nf_ma0": _nf_line()})
+    r4 = quotes_fut.fetch_fut_day_bars(["MA0.CZCE"], "20261013", sess=sess4, now=now)
+    assert not r4["bars"] and r4["missing"] == ["MA0.CZCE"], r4
+    # ⑤ 非当天请求 ⇒ fail-closed（快照只有当天，历史日必须走正式口径）
+    try:
+        quotes_fut.fetch_fut_day_bars(["MA0.CZCE"], "20261010", sess=sess, now=now)
+    except ValueError as e:
+        assert "当天" in str(e), e
+    else:
+        raise AssertionError("非当天快照必须拒跑")
+
+
+@case
+def t_fut_snapshot_saves_with_extra_columns():
+    """快照落盘：期货多带 `trading_day`/`oi` 两列，A 股列契约不变（list+tuple 拼接曾当场炸）。"""
+    import datetime as dt
+    import pandas as pd
+    from live import quotes, quotes_fut
+    now = dt.datetime(2026, 10, 13, 21, 30)
+    sess = _FakeSession({"nf_MA0": _nf_line(), "nf_RB0": _nf_line(o=3510.0, last=3515.0)})
+    r = quotes_fut.fetch_fut_day_bars(["MA0.CZCE", "RB0.SHFE"], "20261013", sess=sess, now=now)
+    p = quotes.save_snapshot(r)
+    df = pd.read_parquet(p)
+    assert set(df["ts_code"]) == {"MA0.CZCE", "RB0.SHFE"}, df
+    assert {"trading_day", "oi"} <= set(df.columns), list(df.columns)
+    assert set(df["trading_day"]) == {"20261014"}, df["trading_day"].tolist()
+    assert bool(df["partial"].iloc[0]) is True, df
+    # A 股契约不变：不带期货两列（`extra` 只随数据出现而出现）
+    res = {"bars": {"600000.SH": {"raw_open": 1.0, "raw_high": 1.1, "raw_low": 0.9,
+                                  "raw_close": 1.0, "last_close": 0.95, "vol": 100.0,
+                                  "amount": 1000.0, "quote_ts": "150000", "source": "tencent"}},
+           "date": "20261013", "partial": False, "as_of": "150000"}
+    df2 = pd.read_parquet(quotes.save_snapshot(res))
+    assert "trading_day" not in df2.columns and "oi" not in df2.columns, list(df2.columns)
+
+
 def main(argv: list[str]) -> int:
     full = "--full" in argv
     print(f"apps/live 测试（{'full' if full else '快档'}；隔离目录 {_TMP}）")
@@ -1005,7 +1168,10 @@ def main(argv: list[str]) -> int:
             t_sheet_merges, t_reconcile_detects, t_undo_correction,
             t_undo_blocks_downstream, t_market_snapshot, t_news_digest,
             t_usage_help, t_strategy_alias_failclosed, t_output_hardened, t_report_unheld_hint,
-            t_signals_freshness, t_strategies_books_vs_registry]
+            t_signals_freshness, t_strategies_books_vs_registry,
+            # 2026-10-13 接续轮：期货实时快照通道（离线夹具，不联网）
+            t_fut_symbol_detect_and_dispatch, t_fut_trading_day_attribution,
+            t_fut_snapshot_channel, t_fut_snapshot_saves_with_extra_columns]
     full_cases = [t_parity_oracle, t_advice_overdue, t_late_fills_excluded,
                   t_backfill_eval, t_doctor_judges, t_pool_scope_daily, t_inject_parity,
                   t_inject_parity_computed, t_indicators_vs_lake, t_inject_parity_etf]

@@ -43,13 +43,23 @@ def _fetcher():
     return fetch_snapshot
 
 
-def fetch_day_bars(codes: list, date: str, *, batch: int = BATCH, source_order=None) -> dict:
-    """批量快照 → 当天日线 partial bar。
+def fetch_day_bars(codes: list, date: str, *, batch: int = BATCH, source_order=None,
+                   now=None) -> dict:
+    """批量快照 → 当天日线 partial bar（**按码分派**：期货走 `quotes_fut`，其余走 A 股通道）。
+
+    期货规范码（`MA0.CZCE` / `RB2701.SHFE`）与 A 股码（`600000.SH`）**不许混在一次快照里** ——
+    两域的"今天"含义不同（期货有 trading_day / 夜盘归属、且**源侧没有成交额**）⇒ 混取必然有人读错。
 
     返回 {bars, missing, errors, sources, channel, requests, date, partial, as_of, fetched_at}；
     `bars[code] = {raw_open, raw_high, raw_low, raw_close, last_close, vol(股), amount(元),
-    quote_ts, source}`。
+    quote_ts, source}`；期货另带 `trading_day` / `oi`、`amount` 恒 None。
     """
+    from . import quotes_fut
+    if codes and all(quotes_fut.is_fut_symbol(c) for c in codes):
+        return quotes_fut.fetch_fut_day_bars(codes, date, now=now)
+    if any(quotes_fut.is_fut_symbol(c) for c in codes):
+        raise ValueError("快照标的集里**同时**有期货码与 A 股码 —— 两域口径不同（交易日/成交额），"
+                         "请分开取数（期货：`MA0.CZCE` 形态；A 股：`600000.SH` 形态）")
     d8 = str(date).replace("-", "")
     today = _dt.date.today().strftime("%Y%m%d")
     if d8 != today:
@@ -85,13 +95,19 @@ def snapshot_dir(date: str):
 
 
 def save_snapshot(res: dict) -> str:
-    """落盘快照（列契约：ts_code + raw OHLC + last_close + vol/amount + quote_ts + source）。"""
+    """落盘快照（列契约：ts_code + raw OHLC + last_close + vol/amount + quote_ts + source）。
+
+    期货另带 `trading_day`（夜盘归属后的交易日）与 `oi`（持仓量）—— **列随数据出现而出现**，
+    A 股快照的列不变（下游读 parquet 时按列名取，不该假设列数）。
+    """
     hhmm = _dt.datetime.now().strftime("%H%M")
     p = snapshot_dir(res["date"]) / f"{hhmm}.parquet"
     cols = ["ts_code", "raw_open", "raw_high", "raw_low", "raw_close", "last_close",
             "vol", "amount", "quote_ts", "source"]
-    rows = [{"ts_code": c, **{k: b.get(k) for k in cols[1:]}} for c, b in res["bars"].items()]
-    df = pd.DataFrame(rows, columns=cols)
+    extra = [c for c in ("trading_day", "oi") if any(c in b for b in res["bars"].values())]
+    rows = [{"ts_code": c, **{k: b.get(k) for k in cols[1:] + extra}}
+            for c, b in res["bars"].items()]
+    df = pd.DataFrame(rows, columns=cols + extra)
     df["partial"] = bool(res.get("partial"))     # 当天是否未走完（盘中跑）
     df["as_of"] = res.get("as_of")
     tmp = p.with_suffix(".parquet.tmp")

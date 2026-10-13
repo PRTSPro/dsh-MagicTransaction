@@ -1308,7 +1308,11 @@ def cmd_snapshot(opts: dict, as_json: bool) -> int:
         return _fail("snapshot", "no_data", f"标的集为空（scope={scope}；持仓/池都空？）", as_json, 1)
 
     if not as_json:
-        sys.stderr.write(f"  快照取数（批量 {quotes.BATCH}/请求，{len(codes)} 只）…\n")
+        # 批量口径随通道变：期货走新浪 nf_（`quotes_fut.BATCH`），A 股走腾讯（`quotes.BATCH`）
+        from . import quotes_fut
+        _b = quotes_fut.BATCH if all(quotes_fut.is_fut_symbol(c) for c in codes) else quotes.BATCH
+        _ch = "新浪 nf_（期货）" if _b == quotes_fut.BATCH else "腾讯（A 股）"
+        sys.stderr.write(f"  快照取数（{_ch}，批量 {_b}/请求，{len(codes)} 只）…\n")
     res = quotes.fetch_day_bars(codes, date)
     if not res["bars"]:
         return _fail("snapshot", "no_data",
