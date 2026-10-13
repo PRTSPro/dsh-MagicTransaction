@@ -38,6 +38,7 @@ import json
 import math
 import sys
 from datetime import date as _date
+from pathlib import Path
 
 JUDGES = ("M1 成交额市值比上界", "M2 日比阶跃", "M3 横向覆盖", "M4 量价自洽")
 
@@ -123,6 +124,48 @@ def j_m4_price_consistency(rows, lo: float = 0.5, hi: float = 2.0, tol: float = 
                     if lvl == "FAIL" else f"中位比 {med:.3f}、全窗超界 {frac:.1%}、逐日超界 0 天 在容差内")}
 
 
+def j_m5_field_absurd(rows, k: float = 2.0, top: int = 5) -> dict:
+    """M5 **单 bar 字段荒谬**：`high` 远超同行价 / `low` 远低于同行价 —— 抓"单字段被污染"。
+
+    为什么需要（2026-10-13 深度审查 F1，经对抗式证伪后定级 medium）：
+      M1~M4 全是**量级/横向**判据（成交额市值比 / 日比阶跃 / 覆盖骤减 / 量价自洽），
+      **没有一条比对单根 bar 内部的字段关系** ⇒ 2013-11-07 那批（`high` 被上游污染，
+      最大 `601599.SH` = 同行价的 **15,325 倍**）在门禁全绿的情况下存活了 13 年；
+      而 `quality_events` 台账对这批只覆盖 **1/20** 条。
+
+    口径：`high > k × max(open, close)` 或 `low < min(open, close) / k`（k 缺省 2.0）。
+    ⚠️ **必须排除两类"合法的大幅跳动"**（否则判据自己会变成假红源）：
+      ① **该码首根 bar**（新股上市首日无涨跌幅限制；实测 26 行命中里 5 行属此类：
+         300869 康泰医学 2020-08-24 等）—— 在 SQL 里用 `trade_date > MIN(trade_date)` 排除；
+      ② **复牌首日**（前一交易日 `vol=0` 停牌 ⇒ 复牌当天同样无涨跌幅限制）—— 用第 9 列
+         `pvol`（前一交易日成交量）判：`pvol == 0` 即豁免。
+         实测（2026-10-14 首跑）：`605081.SH 2026-06-08`（前两日四价平盘 vol=0，复牌当天
+         `low=0.1506` 而 `close=0.6024` = 0.25×）、`600766.SH 2024-06-05`（同形态）——
+         两行都是**合法复牌**，首版把它们报成污染（误报），已修。
+    ⚠️ 已知例外**不写死在脚本里**，走 `_state\\判据\\已知异常.json`（老板可签字）——
+      见 `_ledger_known()` 的说明。
+    """
+    def _legit(r):                                  # 复牌首日豁免（pvol=0）
+        return r[8] is not None and float(r[8]) <= 0
+    hi = [r for r in rows if (r[6] or 0) > k and not _legit(r)]
+    lo = [r for r in rows if r[7] is not None and r[7] < 1.0 / k and not _legit(r)]
+    bad = hi + lo
+    if not bad:
+        return {"id": "M5", "level": "PASS", "n": 0, "hit_keys": [],
+                "why": (f"单 bar 字段自洽（high ≤ {k}×max(o,c) 且 low ≥ min(o,c)/{k}；"
+                        f"已排除新股首日与复牌首日）")}
+    bad.sort(key=lambda r: -max((r[6] or 0), (1.0 / r[7]) if r[7] else 0))
+    keys = sorted({r[1] for r in bad})
+    worst = bad[0]
+    return {"id": "M5", "level": "FAIL", "n": len(bad), "hit_keys": keys,
+            "top": [{"ts_code": r[0], "date": r[1], "open": r[2], "high": r[3], "low": r[4],
+                     "close": r[5], "ratio_high": r[6], "ratio_low": r[7]} for r in bad[:top]],
+            "why": (f"单 bar 字段荒谬 {len(bad)} 行 / {len(keys)} 个交易日；"
+                    f"最严重 {worst[0]} {worst[1]}：high={worst[3]} 而同行价≈"
+                    f"{max(worst[2] or 0, worst[5] or 0):.4g}（{worst[6]:.0f}×）"
+                    if worst[6] else f"单 bar 字段荒谬 {len(bad)} 行")}
+
+
 # ══════════════════════════════════════════════════════════════════
 # 只读数据侧（biz lake）
 # ══════════════════════════════════════════════════════════════════
@@ -165,8 +208,34 @@ def collect(days: int = 90):
          WHERE d.vol > 0 AND d.amount > 0 AND d.close > 0 AND d.trade_date >= CAST(? AS DATE)""",
         [lo]).fetchall()
     m4 = [(a, b, float(c)) for a, b, c in m4 if c is not None]
+
+    # M5 单 bar 字段荒谬：**全历史**扫日线（1,465 万行，秒级），排除每码首根 bar（新股首日合法）。
+    # ⚠️ 分钟层同批污染（minute_1_adj 同 20 行、全在 15:00 那根）不在此扫：35.4 亿行全扫不可行，
+    #    而按 `--days` 窗口扫又抓不到 2013 年 ⇒ 留给"入库侧守卫 + 日线判据"覆盖（见 F1 结论）。
+    m5 = con.execute("""
+        WITH f AS (SELECT ts_code, MIN(trade_date) AS d0 FROM day_adj GROUP BY 1),
+             p AS (SELECT ts_code, trade_date,
+                          LAG(vol) OVER (PARTITION BY ts_code ORDER BY trade_date) AS pvol
+                     FROM day_adj)
+        SELECT d.ts_code, CAST(d.trade_date AS VARCHAR), d.open, d.high, d.low, d.close,
+               d.high / NULLIF(GREATEST(d.open, d.close), 0) AS rh,
+               d.low  / NULLIF(LEAST(d.open, d.close), 0)    AS rl,
+               p.pvol
+          FROM day_adj d
+          JOIN f ON f.ts_code = d.ts_code
+          JOIN p ON p.ts_code = d.ts_code AND p.trade_date = d.trade_date
+         WHERE d.trade_date > f.d0
+           AND (d.high > 2.0 * GREATEST(d.open, d.close)
+                OR (LEAST(d.open, d.close) > 0 AND d.low < LEAST(d.open, d.close) / 2.0))""").fetchall()
+    m5 = [(a, b, float(c) if c is not None else None, float(d) if d is not None else None,
+           float(e) if e is not None else None, float(f_) if f_ is not None else None,
+           float(g) if g is not None else None, float(h) if h is not None else None,
+           float(i) if i is not None else None)
+          for a, b, c, d, e, f_, g, h, i in m5]
+
     con.close()
-    return {"window": [str(lo), str(maxd)], "rows": {"M1": m1, "M2": m2, "M3": m3, "M4": m4}}
+    return {"window": [str(lo), str(maxd)],
+            "rows": {"M1": m1, "M2": m2, "M3": m3, "M4": m4, "M5": m5}}
 
 
 #: 例外登记（**已知且已接受**的缺口）：键 = "判据:模式"，值 = 理由。
@@ -176,6 +245,37 @@ KNOWN: dict[str, str] = {
     "M3:2026-09-21": "北交所 343 只自该日起从分钟通道消失（腾讯不覆盖 BJ，日更 ① 步无法补）；"
                      "历史 09-21~10-09 的 BJ 分钟数据本机取不到 ⇒ 已登记为已知缺口，待接 BJ 源后消除",
 }
+
+#: 老板可签字的例外台账（状态 accepted/known 才生效）—— 见 `_ledger_known()`。
+LEDGER = Path(r"E:\A-data\_state\判据\已知异常.json")
+
+
+def _ledger_known() -> dict:
+    """从**老板可签字的台账**读已接受例外（`状态 ∈ {accepted, known}`）→ 并入 KNOWN。
+
+    🔴 为什么要上移（2026-10-14，老板定标准 ②③）：脚本内硬编码 KNOWN 的后果是
+    "例外由**写判据的人自己登记**"，而那正是硬边界第③类（把已知缺陷登记成豁免）
+    **不许开发者自决**的事。上移后：判据照报，豁免权在台账、签字权在老板。
+    ⚠️ `状态=open` 的条目**不降级**（open = 已知待处置，不是豁免）。
+    匹配：条目需给 `判据id`（如 M5）与 `命中键`（如 2013-11-07）。
+    """
+    out: dict[str, str] = {}
+    try:
+        doc = json.loads(LEDGER.read_text(encoding="utf-8"))
+    except Exception:
+        return out
+    for it in (doc.get("items") or []):
+        if str(it.get("状态", "")).lower() not in ("accepted", "known"):
+            continue
+        jid = str(it.get("判据id", "")).strip()
+        for k in (it.get("命中键") or []):
+            if jid and k:
+                out[f"{jid}:{k}"] = f"[台账 {it.get('id', '?')}] " + str(it.get("定性", ""))[:140]
+    return out
+
+
+def _known_all() -> dict:
+    return {**KNOWN, **_ledger_known()}
 
 
 def _apply_known(judges: list) -> list:
@@ -187,19 +287,20 @@ def _apply_known(judges: list) -> list:
     """
     for j in judges:
         pref = str(j["id"]) + ":"
-        keys = [k for k in KNOWN if k.startswith(pref)]
+        kn = _known_all()                      # 脚本内 KNOWN + 台账已签字例外
+        keys = [k for k in kn if k.startswith(pref)]
         hit = [str(k) for k in (j.get("hit_keys") or [])]
         matched = [k for k in keys if any(k.split(":", 1)[1] == h for h in hit)]
         rest = [h for h in hit if not any(k.split(":", 1)[1] == h for k in keys)]
         if not matched:
             continue
-        j["known"] = [{"key": k, "why": KNOWN[k], "hit": k.split(":", 1)[1]} for k in matched]
+        j["known"] = [{"key": k, "why": kn[k], "hit": k.split(":", 1)[1]} for k in matched]
         if rest:
             j["why"] += ("｜⚠ 已登记例外 " + str(len(matched)) + " 条；**另有未登记命中** "
                          + str(rest[:5]) + " ⇒ 仍判 FAIL")
         else:
             j["level"] = "WARN"
-            j["why"] += "｜⚠ 全部命中均已登记例外（" + "；".join(KNOWN[k] for k in matched) + "）"
+            j["why"] += "｜⚠ 全部命中均已登记例外（" + "；".join(kn[k] for k in matched) + "）"
     return judges
 
 
@@ -207,7 +308,8 @@ def run(days: int = 90) -> dict:
     data = collect(days)
     r = data["rows"]
     judges = _apply_known([j_m1_amt_over_mcap(r["M1"]), j_m2_jump(r["M2"]),
-                           j_m3_coverage(r["M3"]), j_m4_price_consistency(r["M4"])])
+                           j_m3_coverage(r["M3"]), j_m4_price_consistency(r["M4"]),
+                           j_m5_field_absurd(r["M5"])])
     fails = [j for j in judges if j["level"] == "FAIL"]
     return {"schema": 1, "ok": not fails, "command": "量级合理性",
             "window": data["window"],
@@ -215,7 +317,7 @@ def run(days: int = 90) -> dict:
             # 判读行必须带门禁 scan_verdict 认的前缀（总体/结论/verdict/==>），否则 WARN 不进判读列
             "why": ("==> 量级合理性 FAIL " + str(len(fails)) + " 项（"
                     + "；".join(str(j["id"]) for j in fails) + "）" if fails
-                    else "==> 量级合理性 PASS（4 项判据全过"
+                    else "==> 量级合理性 PASS（5 项判据全过"
                          + ("；含已登记例外 " + str(sum(1 for j in judges if j.get("known"))) + " 项）"
                             if any(j.get("known") for j in judges) else "）"))}
 
@@ -257,6 +359,48 @@ def _self_test() -> int:
     r1 = j_m1_amt_over_mcap([("600519.SH", "20261009", 0.015), ("688806.SH", "20261009", 2.3128)])
     chk("M1 抓到 231% 的成交额/流通市值", r1["level"] == "FAIL" and r1["bad"] == 1, r1)
     chk("M1 正常值不误报", j_m1_amt_over_mcap([("600519.SH", "20261009", 0.015)])["level"] == "PASS")
+
+    # M5（2026-10-14 新增）：单 bar 字段荒谬 —— 用 2013-11-07 的真实形态做夹具
+    # 行形态：(ts_code, date, open, high, low, close, ratio_high, ratio_low, pvol)
+    _m5_bad = ("601599.SH", "2013-11-07", 10.43, 165265.15, 10.40, 10.43,
+               165265.15 / 10.43, None, 1.0e6)
+    _m5_ok = ("600519.SH", "2026-10-13", 1287.0, 1290.0, 1280.0, 1285.0,
+              1290.0 / 1287.0, 1280.0 / 1285.0, 1.0e6)
+    _r5 = j_m5_field_absurd([_m5_bad, _m5_ok])
+    chk("M5 抓到 15,325× 的 high 污染", _r5["level"] == "FAIL" and _r5["n"] == 1
+        and "2013-11-07" in _r5["hit_keys"], (_r5["level"], _r5["n"]))
+    chk("M5 正常行不误报", j_m5_field_absurd([_m5_ok])["level"] == "PASS")
+    _r5l = j_m5_field_absurd([("X.SH", "2020-01-02", 10.0, 10.2, 0.5, 10.1, 1.02, 0.5 / 10.0, 1.0e6)])
+    chk("M5 对称抓 low 侧荒谬", _r5l["level"] == "FAIL" and _r5l["n"] == 1, _r5l["level"])
+    # 复牌首日豁免（pvol=0）：605081.SH 2026-06-08 的真实形态 —— 首版误报过，必须防回归
+    _m5_reopen = ("605081.SH", "2026-06-08", 7.5752, 7.5752, 0.1506, 0.6024, 1.0, 0.25, 0.0)
+    chk("M5 复牌首日（前一日 vol=0）不误报", j_m5_field_absurd([_m5_reopen])["level"] == "PASS",
+        j_m5_field_absurd([_m5_reopen]))
+    _m5_still = ("605081.SH", "2026-06-09", 0.6626, 0.6626, 0.15, 0.6626, 1.0, 0.23, 2.5e7)
+    chk("M5 豁免只对 pvol=0 那行生效（同码次日仍判）",
+        j_m5_field_absurd([_m5_still])["level"] == "FAIL", j_m5_field_absurd([_m5_still])["level"])
+
+    # 台账例外（2026-10-14）：只有 accepted/known 才降级；open = 已知待处置 ⇒ **不降级**
+    import tempfile as _tf, pathlib as _pl                     # noqa: PLC0415
+    global LEDGER
+    _saved_led = LEDGER
+    try:
+        _d = _pl.Path(_tf.mkdtemp())
+        (_d / "open.json").write_text(json.dumps({"items": [
+            {"id": "K-o", "状态": "open", "判据id": "M5", "命中键": ["2013-11-07"], "定性": "待处置"}]},
+            ensure_ascii=False), encoding="utf-8")
+        (_d / "acc.json").write_text(json.dumps({"items": [
+            {"id": "K-a", "状态": "accepted", "判据id": "M5", "命中键": ["2013-11-07"], "定性": "源侧固有"}]},
+            ensure_ascii=False), encoding="utf-8")
+        LEDGER = _d / "open.json"
+        _jo = _apply_known([{"id": "M5", "level": "FAIL", "hit_keys": ["2013-11-07"], "why": ""}])
+        chk("台账 open ⇒ **不降级**（open 不是豁免）", _jo[0]["level"] == "FAIL", _jo[0]["level"])
+        LEDGER = _d / "acc.json"
+        _ja = _apply_known([{"id": "M5", "level": "FAIL", "hit_keys": ["2013-11-07"], "why": ""}])
+        chk("台账 accepted ⇒ 降 WARN 且标 known", _ja[0]["level"] == "WARN" and _ja[0].get("known"),
+            (_ja[0]["level"], str(_ja[0].get("known"))[:50]))
+    finally:
+        LEDGER = _saved_led
     # M2：注入 09-21 的 96.8x 阶跃
     r2 = j_m2_jump([("688806.SH", "20260921", 3.5005e8 * 100, 3.5005e8),
                     ("600519.SH", "20260921", 4.5e9, 4.4e9)])
