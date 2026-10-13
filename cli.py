@@ -547,7 +547,9 @@ def _run_book(opts: dict, name: str, path: str, as_json: bool, emit: bool = True
         dd_txt = "—" if risk.get("dd") is None else f"{risk['dd']*100:.2f}%"
         _wl = (f"ETF 事实层={gate.get('etf_latest')}"
                if (gate.get("source") or "lake") == "etf"
-               else f"biz={gate.get('biz_latest')} ind={gate.get('ind_latest')}")
+               else (f"期货库={gate.get('fut_latest')}（trading_day，夜盘归下一交易日）"
+                     if (gate.get("source") or "") == "fut"
+                     else f"biz={gate.get('biz_latest')} ind={gate.get('ind_latest')}"))
         human = (f"=== {book} @ {target}（{payload['seconds']}s）===\n"
                  f"数据水位：{_wl}"
                  + ("" if payload["date_is_today"] else f"  ⚠ 目标日 ≠ 今天({today})") + "\n"

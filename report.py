@@ -75,6 +75,12 @@ def build(payload: dict) -> str:
         rows0 = [["目标日", g["target"]], ["数据源", "ETF 事实层 parquet_v2/etf"],
                  ["ETF 事实层最新交易日", g.get("etf_latest")],
                  ["守门结论", "PASS" if g["ok"] else "**FAIL**"]]
+    elif (g.get("source") or "") == "fut":
+        # 期货（2026-10-13 加）：独立库、夜盘归下一交易日 ⇒ **没有 biz/ind 字段**
+        #（落进 else 会打印 biz=None/ind=None ⇒ 报告说假话）
+        rows0 = [["目标日", g["target"]], ["数据源", "期货库 ducklake_fut"],
+                 ["期货库最新交易日（trading_day，夜盘归下一交易日）", g.get("fut_latest")],
+                 ["守门结论", "PASS" if g["ok"] else "**FAIL**"]]
     else:
         rows0 = [["目标日", g["target"]], ["业务层最新交易日", g.get("biz_latest")],
                  ["指标库最新日", g.get("ind_latest")],
@@ -172,12 +178,23 @@ def build(payload: dict) -> str:
     src = "**钉版副本**" if d.get("strategy_source") == "frozen" else "工作区文件（**未钉版**）"
     L.append(f"- 策略：`{d['strategy_file']}`（sha256 `{d['strategy_sha'][:16]}…`；来源={src}）；"
              f"池：{d['universe']}；bars_start={d['bars_start']}")
-    # 源标签按**实际源**写（2026-10-11 P4.1）：ETF 策略写 lake 是口径漂移
+    # 源标签按**实际源**写（2026-10-11 P4.1；**2026-10-13 加期货域**）：写错 = 口径漂移
     _src = str((d.get("materialize") or {}).get("source") or "lake")
-    _src_txt = ("`bars=\"etf\"`（ETF 事实层 parquet_v2/etf）"
-                if _src.startswith("etf") else "`bars=\"lake\"`")
-    L.append(f"- 信号链路：{_src_txt} 双视图（后复权做信号 / `raw_*` 原始价做参考价）+ "
-             f"策略 `fin_sql={d['fin_sql']}` 衍生视图 + 指标库 `ind_day`；"
+    if _src.startswith("etf"):
+        _src_txt = "`bars=\"etf\"`（ETF 事实层 parquet_v2/etf）"
+        _chain = ("双视图（后复权做信号 / `raw_*` 原始价做参考价）+ "
+                  f"策略 `fin_sql={d['fin_sql']}` 衍生视图 + 指标库 `ind_day`")
+    elif _src.startswith("fut"):
+        # 期货是**独立域**：恒等双视图（无复权）+ 夜盘归下一交易日 + 规格表；**不物化 ind**
+        _src_txt = f"`bars=\"{_src}\"`（期货库 ducklake_fut）"
+        _chain = ("恒等双视图（期货无复权概念）+ **按 `trading_day` 聚合**（夜盘归下一交易日，"
+                  "按自然日切会错一天）+ 规格表 `specs`（保证金/三档手续费）；"
+                  "**不物化 ind**（期货策略无 `fin_sql`）")
+    else:
+        _src_txt = "`bars=\"lake\"`"
+        _chain = ("双视图（后复权做信号 / `raw_*` 原始价做参考价）+ "
+                  f"策略 `fin_sql={d['fin_sql']}` 衍生视图 + 指标库 `ind_day`")
+    L.append(f"- 信号链路：{_src_txt} {_chain}；"
              f"物化 {d['materialize']['rows']} 行 / {d['materialize']['codes']} 码（{d['materialize']['seconds']}s）")
     L.append(f"- 退出建议：策略自身 `manage(ctx)` 对**实盘台账**合成 state 逐日回放"
              f"（{d['state']['days']} 个交易日 / {d['state']['fills']} 笔成交）；与回测同源，无第二套止损逻辑")

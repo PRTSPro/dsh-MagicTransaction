@@ -35,7 +35,11 @@ def day_slice(decisions: str, date: str) -> "object":
     try:
         return con.execute(
             f"SELECT ts_code, signal, action, note FROM read_parquet('{decisions}') "
-            f"WHERE strftime(time,'%Y%m%d')='{d}' ORDER BY ts_code").df()
+            # 🔴 `CAST(time AS TIMESTAMP)`（2026-10-13 加）：**期货的 `time` 是 VARCHAR**
+            # （装配器刻意 `CAST(k.ts AS VARCHAR)`，见 strategy/sources.py L522），
+            # 而 A 股/加密是 TIMESTAMP ⇒ 直接 `strftime(time,…)` 在期货上会 BinderException
+            # （"选不出最佳重载"）。CAST 对 TIMESTAMP 是 no-op ⇒ 其他域逐位不变。
+            f"WHERE strftime(CAST(time AS TIMESTAMP),'%Y%m%d')='{d}' ORDER BY ts_code").df()
     finally:
         con.close()
 

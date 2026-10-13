@@ -64,7 +64,7 @@ def trade_days_after(d8: str, upto: str | None = None) -> int:
 
 
 def etf_latest_day() -> str:
-    """**ETF 事实层**最新交易日（YYYYMMDD）—— `bars="etf"` 策略的水位判据。
+    r"""**ETF 事实层**最新交易日（YYYYMMDD）—— `bars="etf"` 策略的水位判据。
 
     🔴 为什么单开：ETF 策略的数据源是独立事实层（`parquet_v2\etf\etf_day`），
     与业务层 `biz.day_adj`/`indlake.ind_day` **不是同一条链路**（ETF 日更是 ⑥c 步）。
@@ -76,6 +76,30 @@ def etf_latest_day() -> str:
         d = con.execute(
             "SELECT max(trade_date) FROM read_parquet("
             "'E:/A-data/parquet_v2/etf/etf_day/*.parquet')").fetchone()[0]
+        return d.strftime("%Y%m%d")
+    finally:
+        con.close()
+
+
+def fut_latest_day(freq: str = "1d") -> str:
+    """**期货库**最新交易日（YYYYMMDD）—— `bars="fut:..."` 策略的水位判据。
+
+    🔴 为什么单开（与 `etf_latest_day` 同理）：期货是**独立域 + 独立库**（`ducklake_fut`），
+    与 biz/ind **不是一条链路**（日更是独立脚本）。用 biz/ind 水位判期货会**假绿**
+    （biz 到了、期货库没到 ⇒ 拿旧数据出信号）。
+    ⚠️ 口径：一律用 `trading_day`（**夜盘归下一交易日**后的交易日列），**不是 `ts` 的自然日**；
+    按自然日比会**错一天 = 前视一天**（见 `.agents/docs/期货域.md`）。
+    """
+    con = _con()
+    try:
+        config.lake_attach(con, "fut", alias="futlake")
+        # 🔴 **必须按 `freq` 过滤**（2026-10-13 端到端实测踩到）：期货库各周期水位**不同** ——
+        # 实测 `1m` 已到 2026-10-13 而 **`1d` 只到 2026-10-12**（当日日线要收盘后才成 bar）。
+        # 首版读全周期 `max(trading_day)` ⇒ 对 `fut:1d` 策略判 **PASS**，而当日日线根本没有
+        # ⇒ 报告显示"候选 0 只"，**看着像"今天没事做"、实际是"数据没到"** ——
+        # 正是这道闸门要防的那类假绿。
+        d = con.execute("SELECT max(trading_day) FROM futlake.fut_kline WHERE freq = ?",
+                        [freq]).fetchone()[0]
         return d.strftime("%Y%m%d")
     finally:
         con.close()
@@ -115,7 +139,19 @@ def gate(target: str, strat=None, spec: str | None = None) -> dict:
         return {"target": t, "source": "etf", "etf_latest": etf, "ok": ok,
                 "notes": [] if ok else [
                     f"ETF 事实层最新交易日 {etf} < 目标日 {t}（ETF 日更 ⑥c 未完成？"
-                    f"先跑 scripts\v2\落地\ETF日更.py）"]}
+                    rf"先跑 scripts\v2\落地\ETF日更.py）"]}
+    if _spec.strip().lower().startswith("fut"):
+        # 期货域（2026-10-13 接入）：独立库 + 夜盘归下一交易日 ⇒ 只判 ducklake_fut 水位。
+        # ⚠️ **按策略实际周期判**（`fut:1d` ⇒ 只看日线水位）：各周期水位不同，
+        # 读全周期会把"当日日线还没成 bar"误判成 PASS（见 `fut_latest_day` 注释）。
+        from strategy.sources import fut_freq as _ff
+        _fq = _ff(_spec)
+        fut = fut_latest_day(_fq)
+        ok = t <= fut
+        return {"target": t, "source": "fut", "fut_latest": fut, "fut_freq": _fq, "ok": ok,
+                "notes": [] if ok else [
+                    f"期货库（{_fq}）最新交易日 {fut} < 目标日 {t}（期货日更未完成？"
+                    f"先跑 scripts\\v2\\落地\\期货日更.py；口径是 trading_day，夜盘归下一交易日）"]}
     biz = latest_trade_day()
     ind = ind_latest_day()
     notes = []
@@ -143,7 +179,8 @@ def materialize(strat, end: str, work_dir=None) -> dict:
     import time
     if str(config.APPS) not in sys.path:
         sys.path.insert(0, str(config.APPS))
-    from strategy.sources import (is_etf_spec, lake_ind_sql, materialize_bars_etf,
+    from strategy.sources import (fut_freq, is_etf_spec, is_fut_spec, lake_ind_sql,
+                                  materialize_bars_etf, materialize_bars_fut,
                                   materialize_bars_lake, materialize_ind_lake)
 
     end = _norm(end)
@@ -156,6 +193,11 @@ def materialize(strat, end: str, work_dir=None) -> dict:
     #    A 股宽表当行情（池解析到 ETF 代码但价格来自 lake ⇒ 空表或错价）。
     if is_etf_spec(spec):
         bars, meta = materialize_bars_etf(strat, out, period=(None, end), universe_mode=um)
+    elif is_fut_spec(spec):
+        # 期货域（2026-10-13 接入）：独立域（`ducklake_fut`，夜盘归下一交易日）。
+        # ⚠️ **不接受 `universe_mode`**（期货用 `fut:<码>` 语法 + `in_universe` 列自管成分），
+        # 且**多产出 specs 表**（保证金/手续费）—— 出信号不用它，但持仓/保证金展示要用。
+        bars, meta = materialize_bars_fut(strat, out, period=(None, end), freq=fut_freq(spec))
     else:
         bars, meta = materialize_bars_lake(strat, out, period=(None, end), universe_mode=um)
     # 🔴 fail-closed（2026-10-11）：物化出 0 码/0 行必须**立刻报错**，不能返回空表让下游
@@ -166,9 +208,17 @@ def materialize(strat, end: str, work_dir=None) -> dict:
     if _codes == 0 or _rows == 0:
         raise RuntimeError(
             f"物化出空行情（源={spec}，码={_codes}，行={_rows}）：检查策略 CONFIG 的 bars/universe"
-            f" 与数据源水位（ETF 源要 CONFIG['bars']='etf'）")
-    ind_sql = lake_ind_sql(strat)
-    ind = materialize_ind_lake(strat, bars, out, ind_sql=ind_sql)
+            f" 与数据源水位（ETF 源要 CONFIG['bars']='etf'；期货源要 'fut:1d' 且 `fut_variety` 里"
+            f"该品种参数齐备 —— 缺费率/tick 时装配器会 fail-closed）")
+    if is_fut_spec(spec):
+        # 🔴 **期货必须跳过 ind 物化整段**（2026-10-13）：`lake_ind_sql()` 要求策略声明
+        # `fin_sql`，而**期货策略没有 `fin_sql`**（它不需要衍生视图）⇒ 照走会在这一步抛
+        # "要求策略 CONFIG 声明 fin_sql"，报错方向与真实原因（域不匹配）**完全无关**。
+        # 期货信号只读 `bars`（`ctx.sql_signal` 直接查 bars）⇒ ind 传 None 即可。
+        ind_sql, ind = None, None
+    else:
+        ind_sql = lake_ind_sql(strat)
+        ind = materialize_ind_lake(strat, bars, out, ind_sql=ind_sql)
     return {"bars": bars, "ind": ind, "ind_sql": ind_sql, "source": spec,
             "seconds": round(time.perf_counter() - t0, 2),
             "rows": meta.get("rows"), "codes": meta.get("codes"),
@@ -182,7 +232,8 @@ def day_frame(bars_path: str, date: str, codes: list[str] | None = None) -> "obj
     con = duckdb.connect(":memory:")
     try:
         q = (f"SELECT ts_code, raw_open, raw_high, raw_low, raw_close, vol, amount, in_universe "
-             f"FROM read_parquet('{bars_path}') WHERE strftime(time,'%Y%m%d')='{d}'")
+             f"FROM read_parquet('{bars_path}') "
+             f"WHERE strftime(CAST(time AS TIMESTAMP),'%Y%m%d')='{d}'")   # 期货 time=VARCHAR
         if codes:
             lit = ",".join("'" + str(c).replace("'", "''") + "'" for c in codes)
             q += f" AND ts_code IN ({lit})"
@@ -201,7 +252,8 @@ def trading_days(bars_path: str, start: str | None = None, end: str | None = Non
     """物化 bars 覆盖的交易日（YYYY-MM-DD，升序）—— 台账权益曲线与持有期都用它。"""
     con = duckdb.connect(":memory:")
     try:
-        q = "SELECT DISTINCT strftime(time,'%Y-%m-%d') AS d FROM read_parquet(?)"
+        q = "SELECT DISTINCT strftime(CAST(time AS TIMESTAMP),'%Y-%m-%d') AS d " \
+            "FROM read_parquet(?)"   # 期货 time=VARCHAR ⇒ 必须 CAST
         params: list = [bars_path]
         cond = []
         if start:
@@ -225,8 +277,10 @@ def close_matrix(bars_path: str, codes: list[str], days: list[str]) -> dict:
         cl = ",".join("'" + str(c).replace("'", "''") + "'" for c in codes)
         d0, d1 = days[0], days[-1]
         rows = con.execute(
-            f"SELECT ts_code, strftime(time,'%Y-%m-%d'), raw_close FROM read_parquet('{bars_path}') "
-            f"WHERE ts_code IN ({cl}) AND strftime(time,'%Y-%m-%d') BETWEEN '{d0}' AND '{d1}'"
+            f"SELECT ts_code, strftime(CAST(time AS TIMESTAMP),'%Y-%m-%d'), raw_close "
+            f"FROM read_parquet('{bars_path}') "
+            f"WHERE ts_code IN ({cl}) "
+            f"AND strftime(CAST(time AS TIMESTAMP),'%Y-%m-%d') BETWEEN '{d0}' AND '{d1}'"
         ).fetchall()
         return {(r[0], r[1]): float(r[2]) for r in rows if r[2] is not None}
     finally:

@@ -20,8 +20,13 @@ def _forward(bars_path: str, codes: list[str], signal_date: str, window: int) ->
     try:
         cl = ",".join("'" + c.replace("'", "''") + "'" for c in codes)
         df = con.execute(
-            f"SELECT ts_code, strftime(time,'%Y-%m-%d') AS d, raw_open, raw_high, raw_low, raw_close "
-            f"FROM read_parquet('{bars_path}') WHERE ts_code IN ({cl}) AND strftime(time,'%Y-%m-%d') >= '{d0}' "
+            # 🔴 `CAST(time AS TIMESTAMP)`（2026-10-13 加）：**期货的 `time` 是 VARCHAR**
+            # （装配器刻意 `CAST(k.ts AS VARCHAR)`）⇒ 直接 `strftime(time,…)` 会 BinderException
+            # （选不出最佳重载）。CAST 对 TIMESTAMP 是 no-op ⇒ 其他域逐位不变。
+            f"SELECT ts_code, strftime(CAST(time AS TIMESTAMP),'%Y-%m-%d') AS d, "
+            f"raw_open, raw_high, raw_low, raw_close "
+            f"FROM read_parquet('{bars_path}') WHERE ts_code IN ({cl}) "
+            f"AND strftime(CAST(time AS TIMESTAMP),'%Y-%m-%d') >= '{d0}' "
             f"ORDER BY ts_code, d").df()
     finally:
         con.close()
