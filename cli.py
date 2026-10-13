@@ -34,6 +34,51 @@ _VALUE_FLAGS = ("--strategy", "--file", "--capital", "--name", "--code", "--date
                 "--pool", "--account", "--days", "--scope", "--snapshot", "--preview", "--side", "--reason")
 _BOOL_FLAGS = ("--json", "--force", "--no-report", "--all", "--backfill", "--realtime", "--frozen", "--run", "--yes", "--list")
 
+#: 子命令用法（`python -m live <命令> -h`）—— 与 `md_tools` 同口径：**退出 0**、纯文本。
+#: 每条 = (一句话说明, 常用式)。⚠️ 这里出现的旗标必须 ∈ `_VALUE_FLAGS ∪ _BOOL_FLAGS`
+#: （回归 `t_usage_flags` 钉住）—— 不许写本 CLI 不接受的旗标。
+_USAGE = {
+    "init": ("注册策略 + 建账户（账户 = 账本，策略 = 代码）",
+             "--strategy <策略文件|注册名> [--account <账本>] [--capital N] [--name S]"),
+    "strategies": ("列出注册表（注册名 → 策略文件）", ""),
+    "buy": ("回填一笔买入成交（台账事实；重复录入当场拒，--force 才记两次）",
+            "--strategy F --code C --date D --price P --qty N [--fee X] [--note T] [--account B] [--force]"),
+    "sell": ("回填一笔卖出成交（超卖当场拒）",
+             "--strategy F --code C --date D --price P --qty N [--fee X] [--note T] [--account B] [--force]"),
+    "cash": ("出入金", "--strategy F --date D --amount X [--kind deposit|withdraw] [--note T] [--account B]"),
+    "positions": ("当前持仓与现金（由成交聚合）", "--strategy F [--account B]"),
+    "run": ("盘后闭环：守门 → 信号 → 退出建议 → 台账 → 报告",
+            "--strategy F [--account B] [--date D] [--pool pool:名] [--realtime [--snapshot F] "
+            "[--scope held|pool|all] [--limit N]] [--frozen] [--no-report]  ｜  --all"),
+    "daily": ("日更后自动化入口：日更没完成就停手（--force 强跑）", "[--date D] [--force]"),
+    "freeze": ("策略钉版（把当前策略文件冻结进账本，run --frozen 跑副本）", "--strategy F"),
+    "sheet": ("跨账本合并成一张动作清单（日更后 / 盘中预演）", "[--date D] [--run] [--realtime]"),
+    "reconcile": ("预演 vs 正式对拍：动作集合不一致 ⇒ rc=1", "--strategy F [--date D] [--account B] [--preview F]"),
+    "undo": ("撤销一笔成交（缺省 dry-run；--yes 才真删，留痕在 corrections）",
+             "--strategy F --code C --date D [--account B] [--side buy|sell] [--price P] [--qty N] "
+             "[--reason T] [--list] [--yes]"),
+    "report": ("重看某日操作单", "--strategy F [--date D] [--account B]"),
+    "snapshot": ("盘中快照（批量快照通道 → 落盘 + 台账）", "--strategy F [--scope held|pool|all] [--limit N] [--date D]"),
+    "watch": ("盘中监测：持仓浮动盈亏 + 止损参考线预警", "--strategy F [--scope held|pool|all] [--limit N] [--date D]"),
+    "market": ("市场状态一站式（水位/宽度/判读/指数/行业/量能/两融）", "[--date D]"),
+    "news": ("消息面（快讯三源 → 按持仓两级关联）", "[--days N]"),
+    "eval": ("T+1 复盘（灯色；样本不足判灰）", "--strategy F [--window N] [--backfill --days N]"),
+    "logs": ("运行台账", "[--strategy F] [--days N] [--limit N]"),
+    "doctor": ("实盘自检（水位/除权/池覆盖/策略可加载/台账一致）", "--strategy F [--account B]"),
+}
+
+
+def _usage_text(cmd: str) -> str:
+    head, flags = _USAGE.get(cmd, ("见命令表", ""))
+    return "\n".join([
+        f"用法：python -m live {cmd} {flags}".rstrip(),
+        f"      {head}",
+        "",
+        f"通用旗标：--json（机器接口，末行 envelope schema={config.SCHEMA}）",
+        "退出码：0 成功 / 1 业务失败（守门不过·台账不可解释·标的集空）/ 2 用法错误 / 3 内部错误",
+        "全部命令：python -m live --help",
+    ])
+
 
 class BadArgs(Exception):
     pass
@@ -53,6 +98,12 @@ def parse(argv: list[str]) -> tuple[str, dict, set]:
     i = 1
     while i < len(argv):
         a = argv[i]
+        if a in ("-h", "--help"):
+            # 🔴 2026-10-13 修（生产模式会话缺陷单 ③）：此前 `run --help`/`-h` 都报
+            # "未知参数（-h 看用法）" —— **提示让人用 -h，而 -h 不被接受**（自相矛盾）。
+            # 现与 md_tools 同口径：子命令级 -h/--help 打印用法并 **rc=0**。
+            print(_usage_text(cmd))
+            raise SystemExit(0)
         if a in _BOOL_FLAGS:
             opts[a] = True
             given.add(a)
@@ -86,13 +137,29 @@ def _fail(cmd: str, code: str, msg: str, as_json: bool, rc: int) -> int:
 
 
 def _resolve_strategy_opt(opts: dict, cmd: str) -> tuple[str, str]:
-    """返回 (策略名, 策略文件路径)。--strategy 接受文件路径或注册名；--file 为别名。"""
+    """返回 (策略名, 策略文件路径)。--strategy 接受文件路径或注册名；--file 为别名。
+
+    🔴 2026-10-13 修（生产模式会话缺陷单 ②）：**按名字解析时，策略自身 `CONFIG.name` 必须等于该名字**。
+    反例（修前实测）：注册表里 `b2_csi800` 是**账户别名**（指向 b2_lowvol 的冻结副本）⇒
+    `--strategy b2_csi800` 不报错，实际跑成 **b2_lowvol** 账本（报告也写进 b2_lowvol 目录）
+    ⇒ 决策依据错账本 = 静默降级。本应用「账户 = 账本、策略 = 代码」（live-cli 铁律 6），
+    名字点的是 A 而跑的是 B 必须 **fail-closed**，并给出可复制的正确命令。
+    给了 `--account` 时放行（账本由它显式决定），但在 stderr 留一行提示 —— 不静默。
+    """
     spec = opts.get("--strategy") or opts.get("--file")
     if not spec:
         raise BadArgs(f"{cmd} 缺少 --strategy <策略文件|注册名>")
     path = config.resolve_strategy(spec)
     from strategy.loader import load
     strat = load(path)
+    if not Path(spec).exists() and strat.name != spec:
+        if not opts.get("--account"):
+            raise BadArgs(
+                f"--strategy {spec} 解析到的是**策略 {strat.name}**（{path}）—— 名字不一致，拒绝执行。"
+                f"`{spec}` 是**账户（账本）名**，不是策略名（本应用：账户 = 账本、策略 = 代码）。"
+                f"正确用法：--strategy {path} --account {spec}")
+        print(f"[warn] --strategy {spec} 是账户名；策略代码实际取 {strat.name}（{path}）；"
+              f"账本由 --account {opts['--account']} 决定", file=sys.stderr)
     return strat.name, path
 
 
@@ -292,7 +359,8 @@ def _run_book(opts: dict, name: str, path: str, as_json: bool, emit: bool = True
             _asof = str(snap["as_of"].iloc[0]) if "as_of" in snap.columns and len(snap) else None
             inj = _rt.inject_day(mat["bars"], mat["ind"], snap,
                                  config.WORK_DIR / book / target, target,
-                                 pool_codes=pool_codes, partial=_part, as_of=_asof)
+                                 pool_codes=pool_codes, partial=_part, as_of=_asof,
+                                 strat=strat, ind_sql=mat["ind_sql"])
             inj["notes"].append(
                 f"快照通道：{res.get('channel')}（批量 {_q.BATCH}/请求 × {res.get('requests')} 次；"
                 f"当日成分 {len(pool_codes)} 只 / 取数 {len(res['bars'])} 只）")
@@ -316,9 +384,15 @@ def _run_book(opts: dict, name: str, path: str, as_json: bool, emit: bool = True
         if codes:
             con = duckdb.connect(":memory:")
             try:
+                # 🔴 2026-10-13 修：`pct_chg`/`atr_14` 是 **B2 的 ind 列**，不是所有策略都有
+                #   （ETF 的 ind 列是 ma20/ma60/ma120/mom250/amt20）—— 写死列名 ⇒ 换策略即
+                #   BinderException。按 ind 快照 schema 取交集；缺列留空（报告显示 "—"）。
+                have = [r[0] for r in con.execute(
+                    f"DESCRIBE SELECT * FROM read_parquet('{mat['ind']}')").fetchall()]
+                want = [c for c in ("pct_chg", "atr_14") if c in have]
                 lit = ",".join("'" + c.replace("'", "''") + "'" for c in codes)
                 ind_df = con.execute(
-                    f"SELECT ts_code, pct_chg, atr_14 FROM read_parquet('{mat['ind']}') "
+                    f"SELECT {', '.join(['ts_code'] + want)} FROM read_parquet('{mat['ind']}') "
                     f"WHERE strftime(time,'%Y%m%d')='{target}' AND ts_code IN ({lit})").df()
             finally:
                 con.close()
@@ -331,9 +405,17 @@ def _run_book(opts: dict, name: str, path: str, as_json: bool, emit: bool = True
             if not len(row):
                 continue
             px = float(row.iloc[0]["raw_close"])
-            ir = ind_df.loc[ind_df["ts_code"] == c]
-            chg = float(ir.iloc[0]["pct_chg"]) if len(ir) and pd.notna(ir.iloc[0]["pct_chg"]) else None
-            atr = float(ir.iloc[0]["atr_14"]) if len(ir) and pd.notna(ir.iloc[0]["atr_14"]) else None
+            ir = ind_df.loc[ind_df["ts_code"] == c] if len(ind_df) else ind_df
+
+            def _ival(col):
+                """ind 富化列的安全取值：**列不存在 = 无该口径**（不是 0），显示为 "—"。"""
+                if not len(ir) or col not in ir.columns:
+                    return None
+                v = ir.iloc[0][col]
+                return float(v) if pd.notna(v) else None
+
+            chg = _ival("pct_chg")
+            atr = _ival("atr_14")
             budget = float(last_cash) * float(p.get("pct_per_position", 0.30))
             shares = int(budget / (px * 100)) * 100 if px > 0 else 0
             cand_rows.append({
@@ -374,6 +456,16 @@ def _run_book(opts: dict, name: str, path: str, as_json: bool, emit: bool = True
             h["last"] = last
             h["pnl_pct"] = (last / h["entry_price"] - 1.0) if (last and h["entry_price"]) else None
 
+        # ---- ④b 目标持有 vs 台账（2026-10-13 加，消灭信息盲区）----
+        # 为什么：live 的候选**只从 0→1 边沿产生**；若边沿发生在账本上线之前（实测：ETF 账本
+        # 2026-10-09 才建，而目标集自 09-01 恒 signal=1），报告只写"0 候选" ⇒ 读成"今天没事做"，
+        # 实际是"策略目标持有 8 只、账本空仓、系统不补发建仓候选"。这里把**差额显式写出来**
+        # —— 不建仓、不改任何约束，只让盲区可见（是否建仓是老板的仓位决策）。
+        ds = sig_mod.day_slice(dec, target)
+        target_hold = sorted(ds.loc[ds["signal"] == 1, "ts_code"].tolist()) if len(ds) else []
+        held_now = {h["ts_code"] for h in pos_all}
+        unheld_targets = [c for c in target_hold if c not in held_now]
+
         # ---- ⑤ 台账 + 报告 ----
         sig_rows = [{"ts_code": r["ts_code"], "kind": "buy_candidate", "payload": r}
                     for r in cand_rows]
@@ -391,6 +483,7 @@ def _run_book(opts: dict, name: str, path: str, as_json: bool, emit: bool = True
             "realtime": mat.get("realtime"), "snapshot": mat.get("snapshot"),
             "xdxr_excluded": mat.get("xdxr_excluded") or [],
             "candidates": cand_rows, "candidates_error": None,
+            "target_hold": target_hold, "unheld_targets": unheld_targets,
             "positions": pos, "positions_after_target": pos_after,
             "suggestions": sug, "planned_exits": planned, "advice_error": advice_error,
             "state": state_info, "risk": risk,
@@ -418,7 +511,11 @@ def _run_book(opts: dict, name: str, path: str, as_json: bool, emit: bool = True
                  f"候选 {len(cand_rows)} 只；退出建议 {len(sug['sells'])} 条；"
                  f"暂停开仓 {'是' if sug['blocks'] else '否'}；持仓 {len(pos)} 只；"
                  f"回撤 {dd_txt}\n"
-                 f"报告：{paths['markdown']}")
+                 + (f"📌 策略目标持有 {len(target_hold)} 只，其中 {len(unheld_targets)} 只台账未持有"
+                    f"（{', '.join(unheld_targets[:8])}{'…' if len(unheld_targets) > 8 else ''}）"
+                    f" —— live 只出 0→1 边沿，**不补发建仓候选**，是否建仓由你定\n"
+                    if unheld_targets else "")
+                 + f"报告：{paths['markdown']}")
         if emit:
             _emit("run", payload, as_json, human)
         return 0, payload
@@ -984,7 +1081,22 @@ def cmd_doctor(opts: dict, as_json: bool) -> int:
 
 # ---------------------------------------------------------------- 入口
 
+def _harden_output() -> None:
+    """输出编码兜底：中文 Windows 控制台（cp936）下，**消息含非 GBK 字符**（⇒ / ⚠ / emoji）
+    会让 `print` 抛 `UnicodeEncodeError` ⇒ 消息丢失 **且退出码变 1**（2026-10-13 实测：
+    `positions --strategy b2_csi800` 的 fail-closed 消息含 `⇒`，`_fail` 二次崩溃）。
+    这里统一把不可编码字符降级为 `?` —— **保住退出码与消息主体**（不改 encoding，
+    消费者的解码假设不变；Rust 侧 `md_tools` 一直是 UTF-8）。
+    """
+    for s in (sys.stdout, sys.stderr):
+        try:
+            s.reconfigure(errors="replace")
+        except (AttributeError, ValueError, OSError):        # 非 TextIOWrapper（嵌入式调用）
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _harden_output()
     argv = list(sys.argv[1:] if argv is None else argv)
     as_json = "--json" in argv
     cmd = argv[0] if argv else ""

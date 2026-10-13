@@ -104,6 +104,16 @@ def build(payload: dict) -> str:
         L.append("")
         L.append("> 建议股数 = 策略参数 `pct_per_position` × 当前现金 ÷ 收盘价，向下取整手（100 股）；"
                  "止损参考 = 入场价 × (1 + 策略 `stop_loss`)。**实际成交价/股数由你决定，回填台账后以台账为准。**")
+    # 目标持有 vs 台账（2026-10-13 加）：把"0 候选"背后的盲区显式写出来
+    _unheld = d.get("unheld_targets") or []
+    if _unheld:
+        L.append("")
+        L.append(f"> 📌 **策略目标持有 {len(d.get('target_hold') or [])} 只，其中 {len(_unheld)} 只台账未持有**："
+                 + "、".join(_unheld))
+        L.append("> live 的候选**只从 0→1 边沿产生**（signal 由 0 变 1 的那一天）；这些标的的边沿"
+                 "发生在账本上线之前 ⇒ **系统不会补发建仓候选**（设计如此，不是缺陷）。"
+                 "下一次调仓日若目标集变化，边沿才会重新出现。")
+        L.append("> ⚠️ **是否手工建仓属仓位决策，由你定**（本报告只提示差异，不做建议）。")
     L.append("")
     # ---- 持仓与退出建议 ----
     L.append("## 2. 持仓与退出建议（策略 manage 原生口径）")

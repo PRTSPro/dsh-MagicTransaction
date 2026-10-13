@@ -11,6 +11,9 @@ r"""apps/live 测试总入口（照 apps/strategy/tests/run_all.py 的形态：�
   · t_late_fills：晚于目标日的成交不得计入当日权益/持仓（否则权益失真）；
   · t_quote_snapshot_units：实时快照的**单位（股/元）+ 非当天 fail-closed** 判据（2026-10-12 快照通道）；
   · t_pool_scope_daily：pool scope 必须是**当日成分**（区间并集曾让盘中成分闸失效 —— 2026-10-12 修）。
+  · t_usage_help / t_strategy_alias_failclosed / t_output_hardened / t_inject_parity_etf：
+    2026-10-13 生产模式会话缺陷单的四条回归（帮助可达 / 账户别名 fail-closed / 非 GBK 字符不崩 /
+    **跨策略**注入 —— 指标集不再写死）。
 """
 from __future__ import annotations
 
@@ -559,6 +562,179 @@ def t_indicators_vs_lake():
         assert d < tol, f"{col} 最大绝对差 {d:.3e} >= {tol}"
 
 
+# ---------------------------------------------------------------- 2026-10-13 缺陷修复回归
+
+@case
+def t_usage_help():
+    """`live <命令> -h/--help` 必须可用且 **rc=0**（缺陷单 ③，2026-10-13）。
+
+    修前：`run --help` / `-h` 都报 `[bad_args] 未知参数 --help（-h 看用法）` —— 提示让人用 `-h`，
+    而 `-h` 本身不被接受（自相矛盾），Agent 只能从技能文档反推旗标。
+    另钉一条：用法表里出现的旗标必须是本 CLI **真正接受**的（`_VALUE_FLAGS ∪ _BOOL_FLAGS`），
+    防"文档编出不存在的旗标"。
+    """
+    import contextlib
+    import io
+    import re
+    from live import cli
+    for cmd in ("run", "positions", "market", "buy", "watch"):
+        for flag in ("-h", "--help"):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                try:
+                    cli.parse([cmd, flag])
+                except SystemExit as e:
+                    assert e.code == 0, f"{cmd} {flag} 退出码 {e.code}（应为 0）"
+                else:
+                    raise AssertionError(f"{cmd} {flag} 未打印用法并退出 0")
+            assert f"python -m live {cmd}" in buf.getvalue(), (cmd, flag)
+    known = set(cli._VALUE_FLAGS) | set(cli._BOOL_FLAGS)
+    for cmd, (_head, flags) in cli._USAGE.items():
+        for f in re.findall(r"--[a-z-]+", flags):
+            assert f in known, f"用法表 {cmd} 里的旗标 {f} 不是本 CLI 的旗标"
+
+
+@case
+def t_strategy_alias_failclosed():
+    """`--strategy <账户名>` 不得**静默落到别的账本**（缺陷单 ②，2026-10-13）。
+
+    修前形态（真注册表）：`b2_csi800` 是账户别名，指向 b2_lowvol 的冻结副本 ⇒
+    `--strategy b2_csi800` 不报错、实际跑成 **b2_lowvol** 账本（报告也写进 b2_lowvol 目录），
+    `runs.account` 也是 b2_lowvol ⇒ 决策依据错账本（违反"不许静默降级"）。
+    判据：① 无 `--account` ⇒ **rc=2**；② 给了 `--account` ⇒ 放行且账本 = 点名值；
+    ③ 正常裸名 / 文件路径**不受影响**（不得误伤）。
+    """
+    import contextlib
+    import io
+    from live import cli
+    other = config.STRATEGY_EXAMPLES / "macd_csi1000.py"      # name 与别名不同的另一个策略
+    reg = config.load_registry()
+    reg["alias_acct"] = str(other)
+    config.save_registry(reg)
+    store.ensure_account("alias_acct", 100000.0)
+    store.ensure_account("b2_lowvol", 100000.0)      # 正常裸名解析出的默认账本（账户 = 策略名）
+
+    def _rc(argv):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return cli.main(argv)
+
+    assert _rc(["positions", "--strategy", "alias_acct", "--json"]) == 2, \
+        "账户别名未被拒 ⇒ 静默落到别的账本"
+    assert _rc(["positions", "--strategy", "alias_acct", "--account", "alias_acct", "--json"]) == 0
+    assert _rc(["positions", "--strategy", "b2_lowvol", "--json"]) == 0, "正常裸名被误伤"
+    assert _rc(["positions", "--strategy", str(config.STRATEGY_EXAMPLES / "b2_lowvol.py"),
+                "--json"]) == 0, "文件路径被误伤"
+
+
+@case
+def t_output_hardened():
+    """输出必须扛得住**非 GBK 字符**（2026-10-13 实测缺陷）。
+
+    中文 Windows 控制台（cp936）下，fail 消息里的 `⇒`/`⚠` 会让 `print` 抛 `UnicodeEncodeError`
+    ⇒ 消息丢失 **且退出码从 2 变 1**（`_fail` 二次崩溃，实测于 `positions --strategy b2_csi800`）。
+    加固后不可编码字符降级为 `?`，**不抛**。
+    """
+    from live import cli
+    cli._harden_output()
+    sys.stderr.write("hardened-check: ⇒ ⚠ ≥ ≤\n")
+    sys.stderr.flush()
+
+
+@case
+def t_inject_parity_etf():
+    """**跨策略**注入对拍：ETF 策略（指标集与 B2 完全不同）必须能走实时通道（缺陷单 ①）。
+
+    修前：`inject_day` 把 ind 列**写死**成 B2 的 `ma5..atr_14` ⇒ ETF（ma20/ma60/ma120/mom250/
+    amt20/mom12_1/…）在 COPY 处 `BinderException` → rc=3，`run --all --realtime` 整体不可用。
+    判据三条：
+      ① 注入不崩，且当日 ind 行**列集合 == 策略 ind 快照 schema**（不再是 B2 的列集）；
+      ② 当日行由策略 `fin_sql` 现算 ⇒ `reused_cols` 为空（没有"沿用上一日"的列）；
+      ③ 注入后当日 **signal=1 集合 == 正式口径**（预演 = 正式）。
+    """
+    from strategy.loader import load
+    from live import realtime as rt
+    import duckdb
+    strat = load(str(config.STRATEGY_EXAMPLES / "etf_asset_trend.py"))
+    full = feeds.materialize(strat, "20261012", work_dir=Path(_TMP) / "work_etf_full")
+    con = duckdb.connect(":memory:")
+    days = [r[0] for r in con.execute(
+        f"SELECT DISTINCT strftime(time, '%Y-%m-%d') FROM read_parquet('{full['bars']}') "
+        f"ORDER BY 1").fetchall()]
+    target, prev = days[-1], days[-2]
+    snap = con.execute(f"""
+        SELECT ts_code, raw_open, raw_high, raw_low, raw_close, CAST(vol AS BIGINT) AS vol, amount
+        FROM read_parquet('{full["bars"]}') WHERE strftime(time, '%Y-%m-%d') = '{target}'""").df()
+    pool = set(con.execute(f"""
+        SELECT ts_code FROM read_parquet('{full["bars"]}')
+        WHERE strftime(time, '%Y-%m-%d') = '{target}' AND in_universe""").df()["ts_code"])
+    ind_cols = [r[0] for r in con.execute(
+        f"DESCRIBE SELECT * FROM read_parquet('{full['ind']}')").fetchall()]
+    con.close()
+    assert ind_cols and "ma5" not in ind_cols, f"ETF 的 ind 列集不该含 B2 列：{ind_cols}"
+
+    def _signal_on(decisions: str) -> set:
+        con2 = duckdb.connect(":memory:")
+        try:
+            df = con2.execute(
+                f"SELECT ts_code FROM read_parquet('{decisions}') "
+                f"WHERE strftime(time,'%Y%m%d')='{target.replace('-', '')}' AND signal = 1").df()
+            return set(df["ts_code"])
+        finally:
+            con2.close()
+
+    scan_full = sig_mod.run_signal_scan(strat, full["bars"], full["ind_sql"], Path(_TMP) / "sig_etf_full")
+    official = _signal_on(scan_full["decisions"])
+    assert len(official) >= 5, f"该日正式口径 signal=1 只有 {len(official)} 只 —— 对拍日期选错"
+    base = feeds.materialize(strat, prev.replace("-", ""), work_dir=Path(_TMP) / "work_etf_prev")
+    inj = rt.inject_day(base["bars"], base["ind"], snap, Path(_TMP) / "work_etf_inj",
+                        target.replace("-", ""), pool_codes=pool,
+                        strat=strat, ind_sql=full["ind_sql"])
+    con3 = duckdb.connect(":memory:")
+    try:
+        got_cols = [r[0] for r in con3.execute(
+            f"DESCRIBE SELECT * FROM read_parquet('{inj['ind']}')").fetchall()]
+    finally:
+        con3.close()
+    assert got_cols == ind_cols, f"注入后 ind 列集漂移：{got_cols} != {ind_cols}"
+    assert inj["n_ind"] > 0, inj
+    assert not inj["reused_cols"], f"仍有用例沿用上一交易日的列：{inj['reused_cols']}"
+    scan_inj = sig_mod.run_signal_scan(strat, inj["bars"], full["ind_sql"], Path(_TMP) / "sig_etf_inj")
+    got = _signal_on(scan_inj["decisions"])
+    assert got == official, f"注入 {sorted(got)} != 正式 {sorted(official)}"
+
+
+@case
+def t_report_unheld_hint():
+    """报告必须显式写出"**策略目标持有、而台账未持有**"的差额（2026-10-13 加）。
+
+    背景：live 的候选只从 0→1 边沿产生 ⇒ "账本空仓而策略目标持有 N 只"时报告原先只写"0 候选"，
+    读起来像"今天没事做"（生产模式会话实测：ETF 目标持有 8 只、边沿发生在账本上线之前）。
+    判据：差额非空 ⇒ 正文出现差额标的；差额为空 ⇒ **不出现**（不许无条件加噪音）。
+    """
+    payload = {
+        "strategy": "x", "book": "x", "date": "20261013",
+        "account": {"name": "x", "initial_capital": 100000.0},
+        "generated_at": "t", "seconds": 0.1, "mode": "close",
+        "gate": {"target": "20261013", "ok": True, "biz_latest": "20261012", "ind_latest": "20261012"},
+        "materialize": {"rows": 1, "codes": 1, "seconds": 0.1, "source": "lake"},
+        "realtime": None, "snapshot": None, "xdxr_excluded": [],
+        "candidates": [], "candidates_error": None,
+        "scan": {"rows": 3, "signal_on": 2, "buy_edges": 0},
+        "target_hold": ["A.SH", "B.SH"], "unheld_targets": ["B.SH"],
+        "positions": [], "positions_after_target": 0,
+        "suggestions": {"sells": [], "blocks": [], "scales": [], "events": 0},
+        "planned_exits": [], "advice_error": None,
+        "state": {"days": 0, "fills": 0},
+        "risk": {"dd": None, "peak": None, "window": 250},
+        "params": {}, "universe": [], "bars_start": "20230101", "fin_sql": "x.sql",
+        "strategy_file": "/x.py", "strategy_sha": "0" * 64, "strategy_source": "file",
+    }
+    md = report_mod.build(payload)
+    assert "台账未持有" in md and "B.SH" in md, md[-900:]
+    md2 = report_mod.build({**payload, "unheld_targets": []})
+    assert "台账未持有" not in md2, "差额为空却仍报提示（噪音）"
+
+
 @case
 def t_backfill_eval():
     """eval --backfill：把历史买入边沿补登进台账，再评出前向收益（否则新系统复盘恒为灰）。"""
@@ -747,10 +923,11 @@ def main(argv: list[str]) -> int:
     fast = [t_store_roundtrip, t_idempotent_logs, t_report_build, t_account_provenance,
             t_quote_snapshot_units, t_partial_flag, t_daily_guard, t_freeze_roundtrip,
             t_sheet_merges, t_reconcile_detects, t_undo_correction,
-            t_undo_blocks_downstream, t_market_snapshot, t_news_digest]
+            t_undo_blocks_downstream, t_market_snapshot, t_news_digest,
+            t_usage_help, t_strategy_alias_failclosed, t_output_hardened, t_report_unheld_hint]
     full_cases = [t_parity_oracle, t_advice_overdue, t_late_fills_excluded,
                   t_backfill_eval, t_doctor_judges, t_pool_scope_daily, t_inject_parity,
-                  t_inject_parity_computed, t_indicators_vs_lake]
+                  t_inject_parity_computed, t_indicators_vs_lake, t_inject_parity_etf]
     for t in fast:
         t()
     if full:
@@ -758,7 +935,7 @@ def main(argv: list[str]) -> int:
             t()
     else:
         print(f"  · 跳过需要 lake 的 {len(full_cases)} 例（--full 开启：oracle 对拍/出场计划/"
-              f"未来成交隔离/边沿回填/doctor/池当日成分/注入对拍×2/指标对拍）")
+              f"未来成交隔离/边沿回填/doctor/池当日成分/注入对拍×3（含 ETF 跨策略）/指标对拍）")
     n_ok = sum(1 for _, ok, _ in RESULTS if ok)
     n_bad = len(RESULTS) - n_ok
     print(f"==> PASS {n_ok} / FAIL {n_bad}")
