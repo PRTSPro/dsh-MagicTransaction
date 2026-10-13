@@ -33,7 +33,8 @@ for _p in (str(APPS), str(V2)):
         sys.path.insert(0, _p)
 
 #: 交易日历/水位判据用的 lake（读只读）
-BIZ_KEY, IND_KEY, POOL_KEY = "biz", "ind", "pools"
+#: `IDX_KEY` = 指数库（`market.py` 的市场状态要读指数/行业指数；2026-10-13 加）
+BIZ_KEY, IND_KEY, POOL_KEY, IDX_KEY = "biz", "ind", "pools", "idx"
 
 #: 默认初始资金（与策略层五件套缺省一致：10 万）
 DEFAULT_CAPITAL = 100_000.0

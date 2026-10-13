@@ -25,10 +25,10 @@ import sys
 import time
 from pathlib import Path
 
-from . import advice, config, feeds, report as report_mod, review, signals as sig_mod, store
+from . import advice, config, feeds, market, news, report as report_mod, review, signals as sig_mod, store
 
 COMMANDS = ("init", "strategies", "buy", "sell", "cash", "positions", "run", "daily", "freeze", "sheet", "reconcile", "undo", "report", "snapshot", "watch",
-            "eval", "logs", "doctor")
+            "market", "news", "eval", "logs", "doctor")
 _VALUE_FLAGS = ("--strategy", "--file", "--capital", "--name", "--code", "--date", "--price",
                 "--qty", "--fee", "--note", "--amount", "--kind", "--window", "--limit",
                 "--pool", "--account", "--days", "--scope", "--snapshot", "--preview", "--side", "--reason")
@@ -270,6 +270,10 @@ def _run_book(opts: dict, name: str, path: str, as_json: bool, emit: bool = True
             if not snap_path:
                 codes = _resolve_codes(strat, book, str(opts.get("--scope") or "pool"),
                                        target, int(opts.get("--limit", 0)))
+                # 台账持仓必须也有**当天价**：它们可能已掉出池（scope=pool 就取不到了），
+                # 而 manage 的出场判定要用当天 bar ⇒ 取数集 = scope ∪ 持仓
+                # （成分标记仍只用当日成分，见下面 pool_codes —— 两者刻意分开）
+                codes = sorted(set(codes) | {h["ts_code"] for h in store.positions(book)})
                 if not codes:
                     return _fail("run", "no_data", "实时预演标的集为空（池解析 0 行？）", as_json, 1), None
                 res = _q.fetch_day_bars(codes, target)
@@ -289,6 +293,9 @@ def _run_book(opts: dict, name: str, path: str, as_json: bool, emit: bool = True
             inj = _rt.inject_day(mat["bars"], mat["ind"], snap,
                                  config.WORK_DIR / book / target, target,
                                  pool_codes=pool_codes, partial=_part, as_of=_asof)
+            inj["notes"].append(
+                f"快照通道：{res.get('channel')}（批量 {_q.BATCH}/请求 × {res.get('requests')} 次；"
+                f"当日成分 {len(pool_codes)} 只 / 取数 {len(res['bars'])} 只）")
             mat = {**mat, "bars": inj["bars"], "ind": inj["ind"], "realtime": inj,
                    "snapshot": snap_path, "xdxr_excluded": xd}
         else:
@@ -986,7 +993,7 @@ def main(argv: list[str] | None = None) -> int:
         as_json = bool(opts.get("--json"))
         fn = {"init": cmd_init, "strategies": cmd_strategies, "positions": cmd_positions,
               "daily": cmd_daily, "freeze": cmd_freeze, "sheet": cmd_sheet, "reconcile": cmd_reconcile, "undo": cmd_undo,
-              "snapshot": cmd_snapshot, "watch": cmd_watch,
+              "snapshot": cmd_snapshot, "watch": cmd_watch, "market": cmd_market, "news": cmd_news,
               "run": cmd_run, "report": cmd_report, "eval": cmd_eval, "logs": cmd_logs,
               "doctor": cmd_doctor}
         if cmd in ("buy", "sell"):
@@ -1011,15 +1018,27 @@ def main(argv: list[str] | None = None) -> int:
 # ---------------------------------------------------------------- 实时快照 / 盘中监测（二期）
 
 def _resolve_codes(strat, book: str, scope: str, date: str, limit: int = 0) -> list:
-    """快照标的集：held（台账持仓）/ pool（策略池逐日成分）/ all（并集）。"""
+    """快照标的集：held（台账持仓）/ pool（**策略池当日成分**）/ all（并集）。
+
+    🔴 2026-10-12 修（实测驱动）：pool 原先走 `bars_start~date` 的**区间并集**（实测 1004 码），
+    而当日真成分只有 456 ⇒ 两个后果：① 快照取数多拉 2.2 倍（994 请求 / 200.7s）；
+    ② 注入行的 `in_universe` 被整片标 TRUE（实测 994/994，报告还写"非当日池成分 0 行"）
+    ⇒ **成分闸在盘中那天等于被摘掉**（同区间量化：无闸 345 条买入边沿 vs 有闸 149 条）。
+    现改为按**目标日**解析（start=end=date ⇒ 区间重叠即当日成分）。
+    """
     codes: list = []
     if scope in ("held", "all"):
         codes += [p["ts_code"] for p in store.positions(book)]
     if scope in ("pool", "all"):
+        from strategy.errors import BadArgs as _BadArgs
         from strategy.universe import resolve as _resolve
         uni = strat.config.get("universe") or []
-        start = str(strat.config.get("bars_start") or "20230101")
-        r = _resolve(uni, start, str(date).replace("-", ""), daily=False)
+        d8 = str(date).replace("-", "")
+        try:
+            r = _resolve(uni, d8, d8, daily=False)          # 同日区间 = 逐日成分
+        except _BadArgs as e:
+            raise ValueError(
+                f"池解析为空（{e}）—— 池未刷新或区间不覆盖 {d8}：先 strategy pool refresh") from e
         codes += list(r.get("codes") or [])
     out = sorted(set(codes))
     return out[:int(limit)] if limit else out
@@ -1040,11 +1059,9 @@ def cmd_snapshot(opts: dict, as_json: bool) -> int:
     if not codes:
         return _fail("snapshot", "no_data", f"标的集为空（scope={scope}；持仓/池都空？）", as_json, 1)
 
-    def _prog(i, n, code):
-        if not as_json and (i % 50 == 0 or i == n):
-            print(f"  取数 {i}/{n} …", file=sys.stderr)
-
-    res = quotes.fetch_day_bars(codes, date, progress=_prog)
+    if not as_json:
+        sys.stderr.write(f"  快照取数（批量 {quotes.BATCH}/请求，{len(codes)} 只）…\n")
+    res = quotes.fetch_day_bars(codes, date)
     if not res["bars"]:
         return _fail("snapshot", "no_data",
                      f"全部 {len(codes)} 只都没取到 {date} 数据（通道挂了？停牌？）", as_json, 1)
@@ -1061,12 +1078,13 @@ def cmd_snapshot(opts: dict, as_json: bool) -> int:
             "path": p, "fetched_at": res["fetched_at"],
             "sample": {k: res["bars"][k] for k in list(res["bars"])[:5]}}
     human = (f"快照 {book} @ {date}（scope={scope}）：取到 {len(res['bars'])}/{len(codes)}"
-             f"（覆盖 {cov*100:.1f}%），源={data['sources']}\n"
-             f"缺 {len(res['missing'])} 只（停牌/北交所不覆盖/源空返回）；快照：{p}\n"
-             + report_mod.table(["代码", "开", "高", "低", "收", "1m根数", "源"],
-                                [[c, f"{b['raw_open']:.3f}", f"{b['raw_high']:.3f}",
-                                  f"{b['raw_low']:.3f}", f"{b['raw_close']:.3f}",
-                                  b["bars_1m"], b.get("source")]
+             f"（覆盖 {cov*100:.1f}%），通道={res.get('channel')}（{res.get('requests')} 次请求）\n"
+             f"缺 {len(res['missing'])} 只（停牌/源空返回/码不匹配）；截至 {res.get('as_of') or '—'}；快照：{p}\n"
+             + report_mod.table(["代码", "开", "高", "低", "收", "成交额(亿)", "快照时间", "源"],
+                                [[c, _px(b["raw_open"]), _px(b["raw_high"]), _px(b["raw_low"]),
+                                  _px(b["raw_close"]),
+                                  "—" if b.get("amount") is None else f"{b['amount']/1e8:.2f}",
+                                  b.get("quote_ts") or "—", b.get("source")]
                                  for c, b in list(res["bars"].items())[:10]]))
     _emit("snapshot", data, as_json, human)
     return 0
@@ -1110,8 +1128,9 @@ def cmd_watch(opts: dict, as_json: bool) -> int:
             alerts.append(f"{c} 现价 {px:.3f} ≤ 止损参考 {stop_line:.3f}")
         rows.append([c, f"{px:.3f}", _pct_plain(chg), _pct_plain(pnl), f"{stop_line:.3f}", flag or "持有"])
     md = [f"# {book} — 盘中/盘后快照（{date} {res['fetched_at'][-5:]}）", "",
-          f"> **快照非决策**：数据源 = 实时通道（腾讯主/东财备），{len(res['bars'])}/{len(codes)} 只"
-          f"（缺 {len(res['missing'])}）；**成交额未检测**（源不提供）；除权除息/停牌可成交性未建模。", "",
+          f"> **快照非决策**：数据源 = 批量快照通道（{res.get('channel')}；腾讯 qt.gtimg.cn，"
+          f"mootdx 主源可选），{len(res['bars'])}/{len(codes)} 只（缺 {len(res['missing'])}）；"
+          f"**成交额 = 快照真实值**、截至 {res.get('as_of') or '—'}；除权除息/停牌可成交性未建模。", "",
           "## 持仓", "",
           report_mod.table(["代码", "现价(原始)", "较昨收", "浮动盈亏", "止损参考线", "提示"], rows) or "（空仓）",
           ""]
@@ -1133,7 +1152,7 @@ def cmd_watch(opts: dict, as_json: bool) -> int:
     data = {"strategy": name, "book": book, "date": date, "scope": scope,
             "fetched": len(res["bars"]), "n_codes": len(codes), "n_missing": len(res["missing"]),
             "positions": rows, "alerts": alerts, "snapshot": p, "report": str(f),
-            "not_checked": ["成交额（源不提供）", "指标库当日值（17:30 后才有）",
+            "not_checked": ["指标库当日值（17:30 后才有）",
                             "涨跌停/停牌可成交性"]}
     human = (f"=== {book} 盘中/盘后快照 @ {date}（取到 {len(res['bars'])}/{len(codes)}）===\n"
              + (report_mod.table(["代码", "现价", "较昨收", "浮动盈亏", "止损参考线", "提示"], rows)
@@ -1144,5 +1163,56 @@ def cmd_watch(opts: dict, as_json: bool) -> int:
     return 0
 
 
+def cmd_news(opts: dict, as_json: bool) -> int:
+    """**消息面**：读快讯事实层 → 按**持仓**两级关联（精确 symbols / 文本命中）→ 一次给全。
+
+    为什么要有它（2026-10-13 老板点名）：`live market` 只给行情面，Agent 对"今天出了什么消息、
+    有没有影响持仓的事件"**零感知**。事实层由 `scripts\\v2\\落地\\快讯日更.py` 产出（三源）。
+    缺省关联**全部已登记账本的持仓并集**；`--strategy` 可只看单账本。
+    """
+    days = int(opts.get("--days") or 1)
+    codes: list[str] = []
+    books: list[str] = []
+    try:
+        for nm in (config.load_registry() or {}):
+            try:
+                b = _book(opts, nm)
+                books.append(b)
+                for p in store.positions(b):
+                    codes.append(p["ts_code"])
+            except Exception:                                  # noqa: BLE001
+                continue
+    except Exception:                                          # noqa: BLE001
+        pass
+    codes = sorted(set(codes))
+    d = news.digest(days=days, codes=codes)
+    if not d.get("ok"):
+        return _fail("news", "no_data", d.get("note") or "无消息面数据", as_json, 1)
+    d["books"] = books
+    d["watch_codes"] = codes
+    d["n_watch"] = len(codes)
+    _emit("news", d, as_json, news.render(d))
+    return 0
+
+
+def cmd_market(opts: dict, as_json: bool) -> int:
+    """**市场状态一站式**：一次调用给出全景（水位 / 宽度 / 判读 / 指数 / 行业 / 量能 / 两融）。
+
+    为什么要有它（2026-10-13 实测驱动）：生产模式 Agent 被问"现在的A股状态"时，
+    用 **26 次 `run_code`** 逐项探查（每次写 Python + duckdb 冷启动）⇒ 那一轮 **469.5 秒**。
+    本命令一次给全，实测 **~1.1 秒**；`--date` 可回看历史某日（缺省 = 最新交易日）。
+    """
+    m = market.snapshot(opts.get("--date") or None)
+    if not m.get("ok"):
+        return _fail("market", "no_data", m.get("note") or "取数失败", as_json, 1)
+    _emit("market", m, as_json, market.render(m))
+    return 0
+
+
 def _pct_plain(x) -> str:
     return "—" if x is None else f"{float(x)*100:+.2f}%"
+
+
+def _px(x) -> str:
+    """价格打印（快照的开/高/低在停牌等情况下可为 None —— 不打印 'nan'）。"""
+    return "—" if x is None else f"{float(x):.3f}"

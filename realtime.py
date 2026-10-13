@@ -7,8 +7,8 @@ r"""realtime.py —— **当天 partial bar 注入**：把"今天"塞进物化 b
 口径（逐条进报告，不许含糊）：
   · `open/high/low/close`（后复权）= raw × **上一交易日** `adj_factor`（当日因子 17:30 才有）
     ⇒ **当日除权除息会失真**：调用方须先用 `xdxr` 事件表排掉当天有事件的码（本模块只报告，不静默）；
-  · `amount` = vol(股) × close —— **估算值**（腾讯/东财 m1 都不给成交额）；
-    它只喂策略的流动性闸（如 B2 的 `amount >= 5e7`），不参与任何绝对量计算；
+  · `amount`：**快照通道给真实成交额**（元，直接用）；只有旧分钟通道无成交额时才退回
+    vol(股) × close 的**估算值** —— 报告 note 必须说清是哪一种（估算不许伪装成真实值）；
   · `ind` 的 `kdj_j/atr_14` = **沿用上一交易日值**（当日指标要 build-ind）；
     `ma*/pct_chg` 由注入后的 bars 现算（与策略 `fin_sql` 同式）。
   · 历史对拍用 `ind_day_path` 传"当日真实 ind 行"⇒ 可验证注入链路本身（不含近似）。
@@ -41,6 +41,10 @@ def inject_day(bars_path: str, ind_path: str, snap, out_dir, target: str,
     con.execute("SET threads=4; SET memory_limit='4GB'")
     try:
         con.register("snap_df", snap)
+        # 成交额口径：快照通道 = **真实值**（元）；旧分钟通道没有成交额 ⇒ 才退回 vol×close 估算。
+        # 报告 note 里必须说清是哪种（估算值不得伪装成真实成交额）。
+        _has_amt = "amount" in [str(c) for c in list(getattr(snap, "columns", []))]
+        amt_expr = "s.amount" if _has_amt else "s.raw_close * s.vol"
         # 上一交易日的因子（注入行按它换算后复权价）
         con.execute(f"""
             CREATE TEMP TABLE prev AS
@@ -61,7 +65,7 @@ def inject_day(bars_path: str, ind_path: str, snap, out_dir, target: str,
                    s.raw_open AS raw_open, s.raw_high AS raw_high, s.raw_low AS raw_low,
                    s.raw_close AS raw_close, s.raw_close AS close_raw,
                    p.adj_factor AS adj_factor, CAST(s.vol AS BIGINT) AS vol,
-                   s.raw_close * s.vol AS amount, {uni} AS in_universe
+                   {amt_expr} AS amount, {uni} AS in_universe
             FROM snap_df s JOIN prev p USING (ts_code)""")
         n_inj = con.execute("SELECT count(*) FROM inj").fetchone()[0]
         n_nouni = con.execute("SELECT count(*) FROM inj WHERE NOT in_universe").fetchone()[0]
@@ -128,7 +132,8 @@ def inject_day(bars_path: str, ind_path: str, snap, out_dir, target: str,
         notes += [
             f"注入 {n_inj} 行（其中非当日池成分 {n_nouni} 行 in_universe=FALSE）",
             f"后复权价 = 原始价 × 上一交易日 adj_factor（当日因子 17:30 才有；**当日除权会失真**）",
-            f"amount = vol × close（**估算**，源不提供成交额）",
+            ("amount = **快照真实成交额**（源提供，单位：元）" if _has_amt
+             else "amount = vol × close（**估算**，源不提供成交额）"),
             f"ind 当日行 {n_ind} 条：ma*/pct_chg 现算，kdj_j/atr_14 {kdj_src}",
         ]
         return {"bars": bars_out, "ind": ind_out, "notes": notes, "n_injected": n_inj,

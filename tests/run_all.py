@@ -8,7 +8,9 @@ r"""apps/live 测试总入口（照 apps/strategy/tests/run_all.py 的形态：�
   · t_parity_candidates：live 的候选清单 == 策略层**另一条实现路径**（runner.run 的 pandas 边沿）
     的同日 buy 边沿 —— 两条实现（SQL lag vs groupby shift）必须逐条一致；
   · t_advice_overdue：策略 manage 对**实盘台账**的出场计划必须能判出"计划已过期"；
-  · t_late_fills：晚于目标日的成交不得计入当日权益/持仓（否则权益失真）。
+  · t_late_fills：晚于目标日的成交不得计入当日权益/持仓（否则权益失真）；
+  · t_quote_snapshot_units：实时快照的**单位（股/元）+ 非当天 fail-closed** 判据（2026-10-12 快照通道）；
+  · t_pool_scope_daily：pool scope 必须是**当日成分**（区间并集曾让盘中成分闸失效 —— 2026-10-12 修）。
 """
 from __future__ import annotations
 
@@ -127,19 +129,46 @@ def t_report_build():
 # ---------------------------------------------------------------- 需要 lake（--full）
 
 @case
-def t_aggregate_day():
-    """1min 行 → 当天日线 partial bar 的聚合口径（纯函数，不联网）。"""
+def t_quote_snapshot_units():
+    """实时快照一拍：**通道口径 → live bar** 的离线判据（假取数注入，不联网）。
+
+    覆盖本轮（2026-10-12）实测确定下来的三件事：
+      ① 单位：腾讯给"手/万元" ⇒ 本仓"股/元"（vol×100、amount×1e4，落盘/注入都不再换算）；
+      ② 停牌（price<=0）不算数据 ⇒ 进 missing，而不是造 0 价 bar；
+      ③ **非当天必须 fail-closed**（历史日不许拿快照顶替正式口径）。
+    """
+    import datetime as _dt
     from live import quotes
-    rows = [("20261009", "0930", 10.0, 10.5, 9.9, 10.2, 100),
-            ("20261009", "0931", 10.2, 10.8, 10.1, 10.6, 200),
-            ("20261009", "1500", 10.6, 11.0, 10.5, 10.9, 300),
-            ("20261008", "1500", 1.0, 1.0, 1.0, 1.0, 1)]
-    b = quotes.aggregate_day(rows, "20261009")
-    assert b["raw_open"] == 10.0 and b["raw_close"] == 10.9, b
-    assert b["raw_high"] == 11.0 and b["raw_low"] == 9.9, b
-    assert b["bars_1m"] == 3, b
-    assert abs(b["vol"] - 600 * 100) < 1e-9, b        # 手 → 股 ×100
-    assert quotes.aggregate_day(rows, "20261010") is None
+    seen = {}
+
+    def fake_fetch(codes, **kw):
+        seen.update(kw)
+        return {"source": "tencent",
+                "bars": {"600000.SH": {"raw_open": 9.59, "raw_high": 9.70, "raw_low": 9.55,
+                                       "raw_close": 9.66, "last_close": 9.54,
+                                       "vol": 63038300.0, "amount": 609090000.0,
+                                       "quote_ts": "20261012145042", "source": "tencent"}},
+                "missing": ["000001.SZ"], "errors": {"000001.SZ": "tencent: 无该码返回"},
+                "coverage": 0.5, "requests": 1, "as_of": "1450",
+                "ts": "20261012145042", "batch": 80}
+
+    d8 = _dt.date.today().strftime("%Y%m%d")
+    real = quotes._fetcher
+    quotes._fetcher = lambda: fake_fetch
+    try:
+        res = quotes.fetch_day_bars(["600000.SH", "000001.SZ"], d8)
+    finally:
+        quotes._fetcher = real
+    b = res["bars"]["600000.SH"]
+    assert b["vol"] == 63038300.0 and b["amount"] == 609090000.0, b      # 股 / 元
+    assert res["partial"] is True and res["as_of"] == "1450", res        # 盘中口径
+    assert res["missing"] == ["000001.SZ"] and res["errors"], res
+    assert seen.get("batch") == 80, seen
+    try:
+        quotes.fetch_day_bars(["600000.SH"], "20200101")
+        raise AssertionError("历史日没被拒 —— 快照只有当天，必须 fail-closed")
+    except ValueError as e:
+        assert "当天" in str(e), e
 
 
 @case
@@ -217,6 +246,100 @@ def t_sheet_merges():
 
 
 @case
+def t_news_digest():
+    """消息面消费：**两级关联口径** + **不猜**（文本命中只作提示）+ 无数据不抛。
+
+    为什么单列：`live news` 的价值全在"关联口径可信" ——
+    把"文本命中"当成"精确相关"会让 Agent 把**未证实**的消息当事实用。
+    """
+    from live import news
+
+    # ① 无数据路径：查一个不可能有事实层的天数 ⇒ 返回空表 + 明确 error（**不抛**）
+    df = news.load(days=1)
+    assert hasattr(df, "columns"), "load 必须返回 DataFrame"
+    for c in ("ts", "source", "title", "symbols"):
+        assert c in df.columns, f"事实层列契约缺 {c}"
+
+    d = news.digest(days=1)
+    if not d.get("ok"):
+        # 无事实层（没跑过快讯日更）⇒ 必须给修法提示，而不是静默空
+        assert d.get("hint"), "无数据时必须给 hint（怎么补）"
+        print(f"    （跳过真库部分：{d.get('note')}）")
+        return
+    for k in ("n_total", "by_source", "hit_exact", "hit_text", "other", "ts_min", "ts_max"):
+        assert k in d, f"结构缺 {k}"
+    assert d["n_total"] == len(d["hit_exact"]) + len(d["hit_text"]) + len(d["other"]) \
+        or d["n_total"] >= len(d["hit_exact"]) + len(d["hit_text"]) + len(d["other"]), \
+        "总数与三类之和不一致"
+    # ② 两级关联：给一个不存在的 code ⇒ 不应有精确命中；文本级必须标 level='text'
+    d2 = news.digest(days=1, codes=["999999.SZ"])
+    assert not d2["hit_exact"], "不存在的 code 不该有精确命中"
+    for x in d2["hit_text"]:
+        assert x["level"] == "text", "文本命中必须标 level=text"
+    for x in d2["hit_exact"]:
+        assert x["level"] == "exact", "精确命中必须标 level=exact"
+
+    # ③ render 必须把"文本命中"显式标为**未证实**（否则 Agent 会当事实用）
+    txt = news.render(d2)
+    assert "可能相关" in txt and "未证实" in txt, \
+        "render 必须把文本命中标为『可能相关/未证实』"
+    assert "精确相关" in txt, "render 必须区分精确与文本两级"
+
+
+@case
+def t_market_snapshot():
+    """市场状态一站式：**判读阈值**（纯函数）+ **水位一致性**（修过的假告警回归）。
+
+    为什么单列：`live market` 的存在理由是"**一次给全**，替代 26 次逐项探查"
+    （2026-10-13 实测：生产模式那一轮 469.5s ⇒ 本命令 1.1s）。它的价值全在**口径正确**：
+    阈值写错 ⇒ 判读误导；水位比错 ⇒ 假告警刷屏（真踩过）。
+    连库部分不可用时只跑纯函数部分（判读与水位口径是纯逻辑，不该依赖库可用性）。
+    """
+    from live import market
+
+    # ① 判读阈值（改阈值即红）
+    R = market._regime
+    assert R({"up_ratio": 90, "median_pct": 1.0}, {})["breadth_band"] == "普涨"
+    assert R({"up_ratio": 70, "median_pct": 0.5}, {})["breadth_band"] == "偏强"
+    assert R({"up_ratio": 50, "median_pct": 0.0}, {})["breadth_band"] == "分化"
+    assert R({"up_ratio": 30, "median_pct": -1.0}, {})["breadth_band"] == "偏弱"
+    assert R({"up_ratio": 10, "median_pct": -3.0}, {})["breadth_band"] == "普跌"
+    assert R({"up_ratio": 50, "median_pct": 0.0}, {"amount_ratio_vs5": 1.5})["volume_band"] == "放量"
+    assert R({"up_ratio": 50, "median_pct": 0.0}, {"amount_ratio_vs5": 0.5})["volume_band"] == "缩量"
+    assert R({"up_ratio": 50, "median_pct": 0.0}, {"amount_ratio_vs5": 1.0})["volume_band"] == "平量"
+    # 量价背离（涨家数多但中位为负 / 反之）—— 少数权重股拉指数的识别
+    assert R({"up_ratio": 70, "median_pct": -0.5}, {})["diverge"] is not None
+    assert R({"up_ratio": 30, "median_pct": 0.5}, {})["diverge"] is not None
+    assert R({"up_ratio": 70, "median_pct": 0.5}, {})["diverge"] is None
+
+    # ② 真库（无 lake 则只跑上面）
+    try:
+        m = market.snapshot()
+    except Exception as e:                                   # noqa: BLE001
+        print(f"    （跳过连库部分：{type(e).__name__}: {str(e)[:60]}）")
+        return
+    if not m.get("ok"):
+        print(f"    （跳过连库部分：{m.get('note') or m.get('error')}）")
+        return
+    for k in ("watermark", "breadth", "indices", "sectors", "money", "margin", "regime"):
+        assert k in m, f"结构缺 {k}"
+    assert len(m["indices"]) >= 19, f"指数应 ≥19 只，实得 {len(m['indices'])}"
+    assert m["breadth"]["n"] > 3000, f"宽度样本太少：{m['breadth']['n']}"
+    assert m["breadth"]["up"] + m["breadth"]["dn"] + m["breadth"]["flat"] <= m["breadth"]["n"]
+
+    # ③ **水位一致性回归**：曾拿 ISO 与紧凑格式比 ⇒ **每层都报"落后"**（假告警刷屏，2026-10-13 修）
+    day_iso = f"{m['as_of'][:4]}-{m['as_of'][4:6]}-{m['as_of'][6:8]}"
+    for k, v in m["watermark"].items():
+        if not v:
+            continue
+        if v == day_iso:
+            assert k not in m["stale_layers"], \
+                f"{k} 与基准日相同却被报『落后』（假告警回归）"
+        else:
+            assert k in m["stale_layers"], f"{k}={v} 落后于 {day_iso} 却没报"
+
+
+@case
 def t_daily_guard():
     """daily 的"日更未完成"守门：库里最新 < 今天（工作日）⇒ **rc=1 停手**（自动化不许静默用旧数据）。"""
     from live import cli as live_cli, feeds as _feeds
@@ -254,20 +377,32 @@ def t_freeze_roundtrip():
 
 @case
 def t_partial_flag():
-    """盘中判据：最后一根 1min < 15:00 ⇒ partial（预演口径必须显式声明）—— 离线判据，不联网。"""
+    """盘中判据：**快照时间戳 < 15:00 ⇒ partial**（预演口径必须显式声明）—— 离线判据，不联网。"""
+    import datetime as _dt
     from live import quotes
-    day = "20261009"
-    def mk(last_hm):
-        def f(code, dates):
-            return ("tencent", [(dates[0], "0930", 10.0, 10.5, 9.9, 10.2, 100),
-                                (dates[0], last_hm, 10.2, 10.6, 10.1, 10.5, 200)])
+    d8 = _dt.date.today().strftime("%Y%m%d")
+
+    def mk(as_of):
+        def f(codes, **kw):
+            return {"source": "tencent",
+                    "bars": {c: {"raw_open": 1.0, "raw_high": 1.2, "raw_low": 0.9,
+                                 "raw_close": 1.1, "last_close": 1.0, "vol": 100.0,
+                                 "amount": 110.0, "quote_ts": f"{d8}{as_of}00",
+                                 "source": "tencent"} for c in codes},
+                    "missing": [], "errors": {}, "coverage": 1.0, "requests": 1,
+                    "as_of": as_of, "ts": f"{d8}{as_of}00", "batch": 80}
         return f
-    quotes._fetcher = lambda: mk("1000")
-    r1 = quotes.fetch_day_bars(["000001.SZ"], day, retries=1, sleep=0)
-    assert r1["partial"] is True and r1["as_of"] == "1000", r1
-    quotes._fetcher = lambda: mk("1500")
-    r2 = quotes.fetch_day_bars(["000001.SZ"], day, retries=1, sleep=0)
-    assert r2["partial"] is False and r2["as_of"] == "1500", r2
+
+    real = quotes._fetcher
+    try:
+        quotes._fetcher = lambda: mk("1000")
+        r1 = quotes.fetch_day_bars(["000001.SZ"], d8)
+        assert r1["partial"] is True and r1["as_of"] == "1000", r1
+        quotes._fetcher = lambda: mk("1500")
+        r2 = quotes.fetch_day_bars(["000001.SZ"], d8)
+        assert r2["partial"] is False and r2["as_of"] == "1500", r2
+    finally:
+        quotes._fetcher = real
 
 
 @case
@@ -361,6 +496,8 @@ def t_inject_parity():
     got = set(sig_mod.entry_candidates(scan_inj["decisions"], target.replace("-", ""))["ts_code"])
     assert got == official, f"注入 {sorted(got)} != 正式 {sorted(official)}"
     assert inj["n_injected"] > 0 and inj["n_ind"] > 0, inj
+    # 成分闸必须真的被施加：当天全部物化码里只有一部分是成分（2026-09-08：454/995）
+    assert inj["n_not_in_universe"] > 0, ("注入行没有非成分 —— 说明 in_universe 被整片标 TRUE", inj)
 
 
 @case
@@ -464,6 +601,38 @@ def t_doctor_judges():
         con.close()
     for pool, end in rows:
         assert str(end).replace("-", "") >= biz, f"池 {pool} 区间末端 {end} < {biz}（未刷新？）"
+
+
+@case
+def t_pool_scope_daily():
+    """🔴 2026-10-12 修（实测）：pool scope 必须是**当日成分**，不是 bars_start~date 的区间并集。
+
+    并集口径的两个后果（本轮实测）：
+      ① 快照取数多拉 2.2 倍（并集 1004 码 vs 当日 456 码 ⇒ 994 请求 / 200.7s）；
+      ② 注入行 in_universe 被整片标 TRUE ⇒ **成分闸在盘中那天等于被摘掉**
+         （同区间量化：无闸 345 条买入边沿 vs 有闸 149 条，涉 129 个交易日）。
+    """
+    import duckdb
+    from live import cli as live_cli
+    from strategy.loader import load
+    from strategy.universe import resolve
+    strat = load(str(config.STRATEGY_EXAMPLES / "b2_lowvol.py"))
+    target = "20261012"
+    got = live_cli._resolve_codes(strat, "t_scope", "pool", target)
+    con = duckdb.connect(":memory:")
+    try:
+        config.lake_attach(con, "pools", alias="pool")
+        want = [r[0] for r in con.execute(
+            "SELECT DISTINCT ts_code FROM pool.pool_members WHERE pool='b2_lowvol_800' "
+            "AND valid_from <= DATE '2026-10-12' "
+            "AND COALESCE(valid_to, DATE '9999-12-31') >= DATE '2026-10-12' "
+            "ORDER BY ts_code").fetchall()]
+    finally:
+        con.close()
+    assert got == want, f"当日成分不一致：live {len(got)} 只 vs 池库 {len(want)} 只"
+    uni = resolve(strat.config.get("universe"), str(strat.config.get("bars_start")), target,
+                  daily=False)["codes"]
+    assert len(uni) > len(want), f"并集({len(uni)}) 应显著大于当日成分({len(want)})"
 
 
 ORACLE_SQL = """
@@ -576,18 +745,20 @@ def main(argv: list[str]) -> int:
     full = "--full" in argv
     print(f"apps/live 测试（{'full' if full else '快档'}；隔离目录 {_TMP}）")
     fast = [t_store_roundtrip, t_idempotent_logs, t_report_build, t_account_provenance,
-            t_aggregate_day, t_partial_flag, t_daily_guard, t_freeze_roundtrip,
+            t_quote_snapshot_units, t_partial_flag, t_daily_guard, t_freeze_roundtrip,
             t_sheet_merges, t_reconcile_detects, t_undo_correction,
-            t_undo_blocks_downstream]
+            t_undo_blocks_downstream, t_market_snapshot, t_news_digest]
+    full_cases = [t_parity_oracle, t_advice_overdue, t_late_fills_excluded,
+                  t_backfill_eval, t_doctor_judges, t_pool_scope_daily, t_inject_parity,
+                  t_inject_parity_computed, t_indicators_vs_lake]
     for t in fast:
         t()
     if full:
-        for t in (t_parity_oracle, t_advice_overdue, t_late_fills_excluded,
-                  t_backfill_eval, t_doctor_judges, t_inject_parity,
-                  t_inject_parity_computed, t_indicators_vs_lake):
+        for t in full_cases:
             t()
     else:
-        print("  · 跳过需要 lake 的 3 例（--full 开启：双实现对拍/出场计划/未来成交隔离）")
+        print(f"  · 跳过需要 lake 的 {len(full_cases)} 例（--full 开启：oracle 对拍/出场计划/"
+              f"未来成交隔离/边沿回填/doctor/池当日成分/注入对拍×2/指标对拍）")
     n_ok = sum(1 for _, ok, _ in RESULTS if ok)
     n_bad = len(RESULTS) - n_ok
     print(f"==> PASS {n_ok} / FAIL {n_bad}")

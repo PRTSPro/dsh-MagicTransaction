@@ -174,7 +174,8 @@ def build(payload: dict) -> str:
     L.append(f"- 原始数据：`biz.day_adj`（后复权）+ `biz.raw_adj_factor`（因子）+ "
              f"`indlake.ind_day`（kdj_j/atr_14）+ `ducklake_pools`（逐日成分）")
     L.append(f"- 未建模/未检测：涨跌停与停牌的可成交性、手续费与滑点、除权除息对台账的影响"
-             f"（请按实际成交自行处理）；盘中实时价未接入（二期）")
+             f"（请按实际成交自行处理）；盘中价为**实时快照**（腾讯批量快照通道，含真实成交额；"
+             f"预演口径，非收盘口径）")
     L.append("")
     L.append("*本报告由 `apps/live` 生成，仅供决策参考，不构成投资建议。*")
     return "\n".join(L) + "\n"
