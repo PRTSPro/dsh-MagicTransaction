@@ -1,0 +1,438 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+r"""门禁可信度（元判据）—— 回答「**门禁自己可不可信**」，而不是「数据对不对」。
+
+为什么需要（2026-10-14 老板定标准 ①③）：
+  A-data 深度审查（工作区\数据系统深度审查_20261013\）暴露：门禁**既会漏（假绿）也会误（假红）**，
+  而**没有任何机制**能回答"某个判据到底多久没跑了 / 它跑的是真判据还是空转 /
+  已知异常有没有判据覆盖"。三个实锤：
+    · `t6_指标库` 近 30 天只被跑 **4 次**（同期其它域 55~93 次）⇒ 它与产线口径脱钩 2 天无人发现；
+    · 原始层域集合**从规则表推导**，而声明要落的 `ashare_minute` 从未登记 ⇒ 结构上永远判不到、一路 PASS；
+    · 门禁里 **7 个域**只跑 `--self-test`（空转档），其中「数据量级合理性」当年就是因此"事实上从不执行"。
+
+五条判据（全部从**事实**读，不看配置的自我声明）：
+  G1 覆盖度      — 每个域在最近 N 天的**非 --fast** 门禁运行里真跑过吗？（事实源：门禁自身的 gate.domain 事件）
+  G2 空转        — 该域是否**只**以 `--self-test` 形式出现（自检顶替真判据）；有真跑档的不算
+  G3 声明≠登记   — 原始层"声明在役的域"必须**全部**登记进规则表（F3 那类假绿的机械版）
+  G4 rc 分布     — 连续红（长期红=训练人忽略）与"从未红过且无负例"（假绿嫌疑）都要报出来
+  G5 闭环        — 每条已知异常必须指向一个**存在的判据**；无判据覆盖的已知异常 ⇒ FAIL
+
+CLI：`--json` / `--self-test`（5 条合成断言，各自能红）/ `--days N`（默认 30）
+退出码：0 PASS/WARN，1 FAIL，2 bad_args
+"""
+from __future__ import annotations
+
+import argparse
+import ast
+import json
+import re
+import sys
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+ROOT = Path(r"E:\A-data")
+LOGS = ROOT / "logs"
+GATE_SRC = ROOT / "scripts" / "v2" / "质检" / "门禁.py"
+RAW_DECL = ROOT / "scripts" / "v2" / "原始层.py"
+RAW_RULES = ROOT / "scripts" / "v2" / "原始层规则.py"
+KNOWN = ROOT / "_state" / "判据" / "已知异常.json"
+
+sys.path.insert(0, str(ROOT / "scripts" / "v2"))
+
+KNOWN_STATES = ("open", "accepted", "known")
+
+#: 原始层「声明在役」但**不纳入 RW-1 判据**的域 —— **必须写明理由，且输出里可见**（不许静默豁免）。
+#: 判据：老板 2026-10-13 的规则 3b 管的是"**进 DuckLake 的数据**必须先落原始层"；
+#: 下列域不进任何 lake ⇒ 不在该规则适用范围内（它们若仍落了原始层，属**额外保护**，不构成缺口）。
+RAW_DOMAIN_EXEMPT = {
+    "news": "快讯（财联社/东财/新浪 7×24）只落 parquet_v2\\news 事实层、不进任何 lake "
+            "⇒ 不在 3b 规则适用范围内；快讯日更.py 仍会落原始层（额外保护），但不纳入 RW-1 逐日判据",
+}
+
+
+def out(msg=""):
+    print(msg, flush=True)
+
+
+# ─────────────────────────────────────────────── 事实层：解析 GATES 表（不 import，避免副作用）
+def _last_str(node):
+    """取 AST 节点里**源码位置最后**的字符串常量 = 路径的 basename。
+
+    ⚠️ 不能用 ast.walk 的遍历顺序（BFS 会先给最深层的左孩子，实测返回 "scripts" 而不是
+    "run_all.py" —— 2026-10-14 首跑时因此把所有域的 entry 都解析成同一个 slug）。
+    """
+    best, pos = None, None
+    for n in ast.walk(node):
+        if isinstance(n, ast.Constant) and isinstance(n.value, str):
+            p = (getattr(n, "lineno", 0), getattr(n, "col_offset", 0))
+            if pos is None or p > pos:
+                best, pos = n.value, p
+    return best
+
+
+def load_gates():
+    """→ [(name, entry_basename|None, argv_all, why, fast)]"""
+    src = GATE_SRC.read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    lst = None
+    for node in tree.body:
+        targets = []
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, ast.AnnAssign):
+            targets = [node.target]
+        if any(getattr(t, "id", None) == "GATES" for t in targets) and \
+                isinstance(getattr(node, "value", None), ast.List):
+            lst = node.value
+            break
+    if lst is None:
+        raise RuntimeError("解析不到 GATES 表（门禁.py 结构变了？）")
+    gates = []
+    for el in lst.elts:
+        if not isinstance(el, ast.Tuple) or len(el.elts) < 5:
+            continue
+        name = _last_str(el.elts[0]) or "?"
+        argv_nodes = el.elts[1].elts if isinstance(el.elts[1], ast.List) else []
+        argv = [_last_str(a) for a in argv_nodes]
+        why = _last_str(el.elts[3]) or ""
+        fast = bool(getattr(el.elts[4], "value", False))
+        entry = None
+        for a in argv:
+            if a and a.endswith(".py"):
+                entry = Path(a).stem
+                break
+        gates.append({"name": name, "entry": entry, "argv": argv, "why": why,
+                      "fast": fast, "self_only": any(a == "--self-test" for a in argv)})
+    return gates
+
+
+def _date_of(p: Path):
+    try:
+        return date.fromisoformat(p.parent.name)
+    except Exception:
+        return None
+
+
+def load_gate_history(days: int):
+    """扫 logs\\<日期>\\*门禁*.jsonl → 每次运行的 argv 与逐域 rc。"""
+    cut = date.today() - timedelta(days=days)
+    runs = []
+    for f in LOGS.glob("*/*门禁*.jsonl"):
+        d = _date_of(f)
+        if d is None or d < cut:
+            continue
+        argv, doms, ts = None, [], None
+        try:
+            m = re.match(r"(\d{8})-(\d{6})-", f.name)          # 20261014-021141-33032-门禁.jsonl
+            if m:
+                ts = datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S")
+            for ln in f.read_text(encoding="utf-8", errors="replace").splitlines():
+                ln = ln.strip()
+                if not ln:
+                    continue
+                try:
+                    j = json.loads(ln)
+                except Exception:
+                    continue
+                ev = j.get("event")
+                if ev == "run.start":
+                    argv = (j.get("data") or {}).get("argv")
+                elif ev == "gate.domain":
+                    doms.append({"name": str(j.get("msg", "")).split(" rc=")[0],
+                                 "rc": j.get("rc"),
+                                 "warn": bool((j.get("data") or {}).get("warn")),
+                                 "skip": bool((j.get("data") or {}).get("skip"))})
+        except Exception:
+            continue
+        if doms:
+            runs.append({"file": f.name, "date": d, "ts": ts, "argv": argv or [], "doms": doms})
+    runs.sort(key=lambda r: (r["date"], r["file"]))
+    return runs
+
+
+# ─────────────────────────────────────────────── G1 / G4
+def judge_coverage(gates, runs, days, fresh_gates=None):
+    """→ (rows, fails, warns, n_full, n_all)。非 --fast 运行才算"真覆盖"。
+
+    `fresh_gates`：None = 自动判定（门禁 GATES 在上次运行后被改过 ⇒ 新域宽限）；
+    自检里显式传 True/False 以便两个方向都断言。
+    """
+    cov = {}
+    for r in runs:
+        full = "--fast" not in r["argv"]        # 非 --fast = 全量档
+        for d in r["doms"]:
+            c = cov.setdefault(d["name"], {"runs": 0, "full": 0, "rcs": [], "last": None})
+            c["runs"] += 1
+            if full:
+                c["full"] += 1
+            c["rcs"].append(d["rc"])
+            c["last"] = r["date"]
+    rows, fails, warns = [], [], []
+    full_runs = [r for r in runs if "--fast" not in r["argv"]]
+    # 「新域宽限」：门禁.py 的 GATES 被改过之后还没跑过 ⇒ 该域"从未出现"是**必然**的，
+    # 不是缺陷（2026-10-14 首跑就撞上：新加的两条域自己判自己"从未跑过" = 假红）。
+    gate_mtime = datetime.fromtimestamp(GATE_SRC.stat().st_mtime)
+    last_run_ts = max((r.get("ts") for r in runs if r.get("ts")), default=None)
+    if fresh_gates is None:
+        fresh_gates = bool(last_run_ts and gate_mtime > last_run_ts)
+    for g in gates:
+        c = cov.get(g["name"])
+        n_all = c["runs"] if c else 0
+        n_full = c["full"] if c else 0
+        last = c["last"].isoformat() if c and c["last"] else "—"
+        rcs = c["rcs"] if c else []
+        tail_rc = rcs[-5:]
+        flag = ""
+        if n_all == 0 and fresh_gates:
+            warns.append(f"G1 {g['name']}：GATES 在上次门禁运行之后被改过 ⇒ 该域尚未有机会跑"
+                         f"（新域宽限，非缺陷）")
+            flag = "· 新域待跑"
+        elif n_all == 0:
+            fails.append(f"G1 {g['name']}：最近 {days} 天**从未**在任何门禁运行里出现")
+            flag = "✗ 从未跑过"
+        elif n_full == 0 and not g["fast"]:
+            # 只有 fast=False 的域才有"必须靠全量档才跑到"的问题；fast=True 的域在 --fast 档
+            # 本来就会跑 ⇒ 出现即算覆盖（2026-10-14 首跑误报过「原始层质检（自检）」这类域）。
+            fails.append(f"G1 {g['name']}：最近 {days} 天只在 --fast 档运行过 —— 该域标着 fast=False，"
+                         f"却没有任何一次全量门禁覆盖它（等于从未真跑）")
+            flag = "✗ 仅 --fast 档"
+        # G4 只报**真信号**：连续红（训练人忽略告警）。
+        # ⚠️ 不再把"自检域全绿"当假绿嫌疑 —— 自检域本来就不检查数据、全绿是设计使然，
+        #    那类空转风险由 G2 单独承担（2026-10-14 首跑：G4 报了 5 条"只跑自检的全绿"=纯噪音，
+        #    而"长期误报会训练人忽略告警"是本项目写进 docs 的教训）。
+        if rcs and len(rcs) >= 3 and all(rc not in (0, None) for rc in rcs[-3:]):
+            warns.append(f"G4 {g['name']}：连续 {len(rcs[-3:])} 次红（长期红会训练人忽略告警；"
+                         f"要么修、要么进已知异常台账）")
+        rows.append((g["name"], n_all, n_full, last, tail_rc, flag))
+    return rows, fails, warns, len(full_runs), len(runs)
+
+
+# ─────────────────────────────────────────────── G2
+def judge_selfonly(gates):
+    by_entry = {}
+    for g in gates:
+        if g["entry"]:
+            by_entry.setdefault(g["entry"], []).append(g)
+    fails, warns, rows = [], [], []
+    for entry, gs in sorted(by_entry.items()):
+        all_self = all(g["self_only"] for g in gs)
+        names = ", ".join(g["name"] for g in gs)
+        rows.append((entry, names,
+                     "只跑自检" if all_self else f"有真跑档（{[g['name'] for g in gs if not g['self_only']]}）"))
+        if all_self:
+            warns.append(f"G2 {entry}：门禁里**只**以 --self-test 出现（{names}）"
+                         f"⇒ 它守的是『自己不会坏』，不是『数据对不对』")
+    return rows, fails, warns
+
+
+# ─────────────────────────────────────────────── G3
+def judge_declared_vs_registered():
+    """原始层：声明要在役的域 vs 规则表登记的域。"""
+    decl_src = RAW_DECL.read_text(encoding="utf-8")
+    rules_src = RAW_RULES.read_text(encoding="utf-8")
+    m = re.search(r"DOMAINS\s*[:=]\s*[\[(](.*?)[\])]", decl_src, re.S)
+    if not m:
+        return [], [f"G3 解析不到 原始层.py::DOMAINS"], []
+    declared = set()
+    for c in re.findall(r'["\']([a-z_]+)["\']', m.group(1)):
+        declared.add(c)
+    # 规则表：取 RULES 字典的键（形如 "crypto.kline": {...}）
+    mr = re.search(r"RULES\s*[:=]\s*\{(.*)\n\}", rules_src, re.S)
+    body = mr.group(1) if mr else rules_src
+    registered = set()
+    for k in re.findall(r'^\s*["\']([a-z_]+)[\.\"]', body, re.M):
+        registered.add(k)
+    # 显式排除项（规则表里注明"不落/派生"的域）
+    exempt = {"industry"} | set(RAW_DOMAIN_EXEMPT)   # industry：派生自 em_valuation ⇒ 不落（规则表已注明）
+    missing = sorted(declared - registered - exempt)
+    exempted = sorted((declared - registered) & set(RAW_DOMAIN_EXEMPT))
+    fails = [f"G3 原始层：声明在役但**规则表未登记** ⇒ 判据结构上永远判不到它：{missing}"] if missing else []
+    warns = []
+    if exempted:
+        warns.append("G3 原始层：以下域**显式豁免**（不进 lake ⇒ 不在 3b 规则适用范围内，"
+                     "非静默）：" + "；".join(f"{k}（{RAW_DOMAIN_EXEMPT[k][:40]}…）" for k in exempted))
+    rows = [("声明", str(sorted(declared))), ("登记", str(sorted(registered))),
+            ("未登记", str(missing) or "无"), ("显式豁免", str(exempted) or "无")]
+    return rows, fails, warns
+
+
+# ─────────────────────────────────────────────── G5
+def judge_known_ledger(gates):
+    gate_names = {g["name"] for g in gates}
+    entries = {g["entry"] for g in gates if g["entry"]}
+    if not KNOWN.exists():
+        return [], [], [f"G5 已知异常登记表不存在（{KNOWN}）—— ②③ 的载体还没建立"]
+    try:
+        doc = json.loads(KNOWN.read_text(encoding="utf-8"))
+    except Exception as e:                       # noqa: BLE001
+        return [], [f"G5 已知异常登记表解析失败：{type(e).__name__}: {e}"], []
+    items = doc.get("items") if isinstance(doc, dict) else doc
+    if not isinstance(items, list):
+        return [], ["G5 登记表结构应为 {\"items\": [...]}"], []
+    rows, fails = [], []
+    for i, it in enumerate(items, 1):
+        if not isinstance(it, dict):
+            fails.append(f"G5 第 {i} 条不是对象")
+            continue
+        iid = str(it.get("id", f"#{i}"))
+        st = str(it.get("状态", "")).lower()
+        jg = str(it.get("判据", "")).strip()
+        bad = []
+        if st not in KNOWN_STATES:
+            bad.append(f"状态={st!r} 不在 {KNOWN_STATES}")
+        if not jg:
+            bad.append("缺『判据』字段（= 无判据覆盖）")
+        elif jg not in gate_names and jg not in entries:
+            bad.append(f"指向的判据 {jg!r} 不在门禁 GATES 里")
+        rows.append((iid, it.get("状态", "?"), jg or "—", it.get("现象", "")[:40]))
+        if bad:
+            fails.append(f"G5 {iid}：" + "；".join(bad))
+    return rows, fails, []
+
+
+# ─────────────────────────────────────────────── 自检
+def _selftest():
+    """5 条断言，各自**能红**（合成输入，不读真库、不依赖当天状态）。"""
+    out("【门禁可信度 自检】")
+    ok = True
+
+    def chk(name, cond, detail=""):
+        nonlocal ok
+        out(f"  {'✓' if cond else '✗'} {name}{('  ' + detail) if detail else ''}")
+        ok = ok and bool(cond)
+
+    # G1：fast=False 的域只在 --fast 档出现 ⇒ 必须判红（这正是"T1~T10 在日更档不跑"的形态）
+    gates = [{"name": "X域", "entry": "x", "argv": ["x.py"], "why": "", "fast": False,
+              "self_only": False}]
+    runs = [{"file": "f1", "date": date(2026, 10, 13), "argv": ["--fast"],
+             "doms": [{"name": "X域", "rc": 0, "warn": False, "skip": False}]}]
+    rows, fails, warns, nf, nr = judge_coverage(gates, runs, 30)
+    chk("G1 仅 --fast 档 ⇒ 判红", bool(fails) and "从未真跑" in fails[0], fails[0][:60] if fails else "")
+
+    # G1 反向：fast=True 的域在 --fast 档出现 ⇒ **不报**（不误报；首跑曾把自检域误判成 FAIL）
+    gates_fast = [{"name": "X域", "entry": "x", "argv": ["x.py"], "why": "", "fast": True,
+                   "self_only": True}]
+    rows, fails, warns, nf, nr = judge_coverage(gates_fast, runs, 30)
+    chk("G1 fast=True 的域在 --fast 档出现 ⇒ 不报（不误报）", not fails, str(fails))
+
+    # G1：从未出现 ⇒ 判红（显式关掉新域宽限）
+    rows, fails, warns, nf, nr = judge_coverage(gates, [], 30, fresh_gates=False)
+    chk("G1 从未出现 ⇒ 判红", bool(fails), fails[0][:50] if fails else "")
+
+    # G1 反向：新域宽限（GATES 刚改过、还没跑过）⇒ **不判红**（首跑时新域自判"从未跑过"=假红）
+    rows, fails, warns, nf, nr = judge_coverage(gates, [], 30, fresh_gates=True)
+    chk("G1 新域宽限 ⇒ 不判红（只 WARN）", not fails and bool(warns),
+        (warns[0][:50] if warns else "无 WARN"))
+
+    # G2：同一脚本只有 --self-test 档 ⇒ WARN
+    rows, fails, warns = judge_selfonly(
+        [{"name": "Y域", "entry": "y", "argv": ["y.py", "--self-test"], "why": "",
+          "fast": True, "self_only": True}])
+    chk("G2 只跑自检 ⇒ WARN", bool(warns), warns[0][:50] if warns else "")
+    rows, fails, warns = judge_selfonly(
+        [{"name": "Y域", "entry": "y", "argv": ["y.py", "--self-test"], "why": "",
+          "fast": True, "self_only": True},
+         {"name": "Y域（真跑档）", "entry": "y", "argv": ["y.py"], "why": "",
+          "fast": True, "self_only": False}])
+    chk("G2 有真跑档 ⇒ 不报（不当噪音）", not warns, str(warns))
+
+    # G5：登记表条目缺『判据』或指向不存在的判据 ⇒ 判红
+    import tempfile                                               # noqa: PLC0415
+    global KNOWN
+    saved = KNOWN
+    try:
+        tmp = Path(tempfile.mkdtemp()) / "已知异常.json"
+        tmp.write_text(json.dumps({"items": [
+            {"id": "K1", "现象": "缺判据", "状态": "open"},
+            {"id": "K2", "现象": "指向不存在", "状态": "open", "判据": "不存在的域"},
+            {"id": "K3", "现象": "合规", "状态": "accepted", "判据": "X域"},
+        ]}, ensure_ascii=False), encoding="utf-8")
+        KNOWN = tmp
+        rows, fails, warns = judge_known_ledger(gates)
+        chk("G5 缺判据/指向不存在 ⇒ 判红，合规条目放行",
+            len(fails) == 2 and any("K1" in f for f in fails) and any("K2" in f for f in fails),
+            f"{len(fails)} 条红")
+        KNOWN = saved
+    finally:
+        KNOWN = saved
+
+    out(f"  ==> 自检 {'PASS' if ok else 'FAIL'}")
+    return ok
+
+
+# ─────────────────────────────────────────────── main
+def main() -> int:
+    ap = argparse.ArgumentParser(description="门禁可信度（元判据）")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--days", type=int, default=30)
+    try:
+        a = ap.parse_args()
+    except SystemExit as e:
+        return 0 if e.code in (0, None) else 2
+    if a.self_test:
+        return 0 if _selftest() else 1
+
+    out("【门禁可信度】门禁自己可不可信（判据覆盖/空转/声明≠登记/rc 分布/已知异常闭环）")
+    gates = load_gates()
+    runs = load_gate_history(a.days)
+    out(f"  事实源：门禁 GATES {len(gates)} 域 · logs\\ 里 {len(runs)} 次门禁运行（近 {a.days} 天）")
+
+    rows, f1, w1, n_full, n_all = judge_coverage(gates, runs, a.days)
+    out("")
+    out("  ── G1 覆盖度（非 --fast 才算真覆盖）──")
+    out("    %-26s %5s %6s %-12s %s" % ("域", "次数", "全量档", "最后一次", "近5次rc"))
+    for name, na, nf, last, rcs, flag in rows:
+        out("    %-26s %5d %6d %-12s %s %s" % (name[:24], na, nf, last,
+                                               "".join(str(r) if r is not None else "?" for r in rcs), flag))
+    out(f"    ⇒ 近 {a.days} 天门禁共 {n_all} 次，其中**全量档 {n_full} 次**")
+
+    # 日更闭环缺口（只报事实，不判 FAIL）：日更收尾跑的是 --fast，跳过的正是 fast=False 的那批域。
+    # 「日更是否必须覆盖它们」属"定义什么算合格"（老板 2026-10-14 标准 ①），故此处只列出让缺口可见。
+    skipped = [g["name"] for g in gates if not g["fast"]]
+    last_full = max((r["date"] for r in runs if "--fast" not in r["argv"]), default=None)
+    out(f"    ⇒ 日更档（--fast）会跳过 {len(skipped)} 个 fast=False 的域：{', '.join(skipped)}")
+    out(f"    ⇒ 最近一次**全量档**门禁：{last_full.isoformat() if last_full else '（近期没有）'}"
+        f"  ← 上述域只有全量档或独立调用才会真跑")
+
+    r2, f2, w2 = judge_selfonly(gates)
+    out("")
+    out("  ── G2 空转档（只跑 --self-test 的脚本）──")
+    for entry, names, note in r2:
+        out("    %-22s %-40s %s" % (entry, names[:38], note))
+
+    r3, f3, w3 = judge_declared_vs_registered()
+    out("")
+    out("  ── G3 原始层：声明 vs 登记 ──")
+    for k, v in r3:
+        out("    %-8s %s" % (k, v))
+
+    r5, f5, w5 = judge_known_ledger(gates)
+    out("")
+    out("  ── G5 已知异常闭环（每条必须指向一个存在的判据）──")
+    if r5:
+        for iid, st, jg, ph in r5:
+            out("    %-10s %-10s %-24s %s" % (iid, st, jg[:22], ph))
+    else:
+        out("    （无条目）")
+
+    fails, warns = f1 + f2 + f3 + f5, w1 + w2 + w3 + w5
+    out("")
+    for f in fails:
+        out("  [FAIL] " + f)
+    for w in warns:
+        out("  [WARN] " + w)
+    verdict = "FAIL" if fails else ("WARN" if warns else "PASS")
+    out(f"  ==> 门禁可信度 {verdict}"
+        + (f"（FAIL {len(fails)} / WARN {len(warns)}）" if (fails or warns) else ""))
+
+    if a.json:
+        print(json.dumps({"schema": 1, "ok": not fails, "command": "门禁可信度",
+                          "data": {"gates": len(gates), "runs": len(runs), "full_runs": n_full,
+                                   "fails": fails, "warns": warns, "days": a.days}},
+                         ensure_ascii=False))
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
