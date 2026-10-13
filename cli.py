@@ -703,6 +703,10 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
         "--params": "", "--params-file": "", "--bars": "", "--bars-intraday": "", "--ind": "",
         "--out-dir": "", "--report-root": "", "--universe-mode": "", "--manage-state-mode": "",
         "--fill-mode": "", "--sell-fill": "", "--mode": "",
+        # 状态三件套输出目录（manage 契约）。**三域共用**：引擎 `--emit-state` 落
+        # trades/positions/equity 三张表；此前只有 Python 侧直接调 exe 的 manage 路径能用，
+        # CLI 用户拿不到（2026-10-13 接续轮补齐，期货域同时打通 `--market fut` 的落盘）。
+        "--emit-state": "",
     }
     nums: dict[str, float] = {}          # 只在显式给出时进 pl（缺省由本函数补五件套）
     given: set[str] = set()
@@ -806,6 +810,9 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
         if not os.path.exists(strs["--ind"]):
             raise BadArgs(f"--ind 指向的文件不存在：{strs['--ind']}")
         pl["ind"] = strs["--ind"]
+    if strs["--emit-state"]:
+        # 状态三件套输出目录（manage 契约）：三域通用，引擎侧落 trades/positions/equity。
+        pl["emit_state"] = strs["--emit-state"]
     if "--max-positions" in nums:
         pl["max_positions"] = int(nums["--max-positions"])
     if strs["--params-file"]:

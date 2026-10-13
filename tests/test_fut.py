@@ -193,5 +193,67 @@ ok("平今两档生效（TA 平今 0 / 平昨 3.0）",
    abs(tr["close"]["fee"] - 0.0) < 1e-9 and tr["close"]["close_today"] is True,
    f"fee={tr['close']['fee']} close_today={tr['close']['close_today']}")
 
+# ---------------------------------------------------------------------------
+# 状态三件套（`--emit-state`，2026-10-13 接续轮）：引擎直调 + **Python CLI 转发**两条路都要能落盘
+# ---------------------------------------------------------------------------
+# 为什么钉它：`--market fut` 此前**接受 `--emit-state` 却什么都不写**（静默忽略、rc=0）——
+# 与加密域「两域旗标静默互串」同类（旗标被吞=结论变了却无任何信号）。现在必须"要么真写、
+# 要么报错"。判据不止"文件在不在"：**恒等式 Σ浮盈 = 权益−现金** 逐日成立才是真落对了。
+ST = TMP / "state"
+# 🔴 **先清空目录**（2026-10-13 自证时抓到的假绿）：初版没清，`--emit-state` 被吞掉时
+# 断言读的是**上一轮留下的文件** ⇒ 判据恒绿。任何"文件是否落盘"的判据都必须先删旧产物
+# （同族坑见 .agents\docs\已知陷阱.md：陈旧产物让判据失效）。
+import shutil as _sh                                      # noqa: E402
+for _d in (ST, TMP / "state_cli", TMP / "cli_run"):
+    _sh.rmtree(_d, ignore_errors=True)
+ST.mkdir(parents=True, exist_ok=True)
+r2 = subprocess.run([str(EXE), "backtest", "--market", "fut", "--bars", bars,
+                     "--decisions", str(dec), "--specs", meta["specs"],
+                     "--capital", "100000", "--emit-state", str(ST), "--json"],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace")
+out2 = json.loads(r2.stdout) if r2.stdout.strip().startswith("{") else {}
+out2 = out2.get("data", out2)
+st = out2.get("state")
+ok("--emit-state 回显计数（不再静默忽略）",
+   isinstance(st, dict) and st.get("trades") == len(out2.get("trades", [])), str(st))
+files = {p.name for p in ST.glob("*.parquet")}
+ok("三件套落盘（trades/positions/equity）",
+   files == {"trades.parquet", "positions.parquet", "equity.parquet"}, sorted(files))
+if files == {"trades.parquet", "positions.parquet", "equity.parquet"}:
+    c3 = duckdb.connect()
+    sp = ST.as_posix()
+    n_tr = c3.execute(f"SELECT count(*) FROM read_parquet('{sp}/trades.parquet')").fetchone()[0]
+    ok("trades 行数 = 引擎成交数", n_tr == len(out2.get("trades", [])),
+       f"{n_tr} vs {len(out2.get('trades', []))}")
+    n_dup = c3.execute(f"""SELECT count(*) FROM (SELECT trading_day, symbol
+        FROM read_parquet('{sp}/positions.parquet') GROUP BY 1,2 HAVING count(*)>1)""").fetchone()[0]
+    ok("positions 唯一键 (trading_day, symbol)", n_dup == 0, f"重复组 {n_dup}")
+    # 🔴 两条独立路径算出来的数必须一致：快照的浮盈之和 == 权益 − 现金
+    n_bad = c3.execute(f"""
+        WITH p AS (SELECT trading_day, sum(unrealized) u
+                   FROM read_parquet('{sp}/positions.parquet') GROUP BY 1)
+        SELECT count(*) FROM p JOIN read_parquet('{sp}/equity.parquet') e USING(trading_day)
+        WHERE abs(p.u - (e.equity - e.cash)) > 1e-6""").fetchone()[0]
+    ok("恒等式 Σ浮盈 = 权益−现金（逐日）", n_bad == 0, f"破式 {n_bad} 日")
+    cols_p = [r[0] for r in c3.execute(
+        f"DESCRIBE SELECT * FROM read_parquet('{sp}/positions.parquet')").fetchall()]
+    ok("positions 列契约（手数/方向/今仓/保证金/交易日）",
+       cols_p == ["trading_day", "symbol", "side", "lots", "lots_today", "entry_price",
+                  "entry_trading_day", "mark_price", "margin", "unrealized"], str(cols_p))
+
+# Python CLI 转发（三域共用：`crypto_extra` 在数据源分派之前组装）—— 窄窗口 1d，快且确定
+ST2 = TMP / "state_cli"
+cli = subprocess.run([sys.executable, "-m", "strategy", "backtest",
+                      "--strategy", r"strategy\examples\fut\fut_trend_ma.py",
+                      "--bars", "fut:1d", "--start", "20261001", "--end", "20261013",
+                      "--capital", "10000", "--emit-state", str(ST2), "--json",
+                      "--out-dir", str(TMP / "cli_run"), "--no-report"],
+                     capture_output=True, text=True, encoding="utf-8", errors="replace",
+                     cwd=r"E:\A-data\apps")
+ok("CLI 接受 --emit-state 且 rc=0", cli.returncode == 0, cli.stderr[-200:])
+ok("CLI 转发后三件套落盘（不是静默吞旗标）",
+   (ST2 / "positions.parquet").exists() and (ST2 / "equity.parquet").exists(),
+   sorted(p.name for p in ST2.glob("*.parquet")))
+
 print(f"\n结果：PASS={PASS} FAIL={FAIL}")
 sys.exit(1 if FAIL else 0)

@@ -448,7 +448,13 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     # 收盘（D 24:00 才可知）⇒ **前视 ≤8h**。必须与 `merge`/拒单键三处同源。
     from .managed import ASHARE_DAY_OFFSET_S, CRYPTO_DAY_OFFSET_S
     _day_off_s: float = ASHARE_DAY_OFFSET_S
-    crypto_extra: list[str] = []          # 引擎侧的加密专属参数（--market/资金费/杠杆）
+    crypto_extra: list[str] = []          # 引擎侧的非 A 股参数（--market/资金费/杠杆/期货规格）
+    # 状态三件套（`--emit-state`，manage 契约）：**三域通用**的引擎旗标 —— 放在这里
+    # （数据源分派**之前**）保证 A 股/加密/期货三条路都带上，不会出现"某一域静默忽略"
+    # （加密域 2026-10-02 已吃过「旗标静默互串」的亏：旗标被接受、什么都不发生、rc=0）。
+    _es = pl.get("emit_state") or strat.config.get("emit_state")
+    if _es:
+        crypto_extra += ["--emit-state", str(_es)]
     universe_mode = _universe_mode(pl, strat)     # union（默认）| daily（逐日成分列）
     # 🔴 A 股成本覆盖的守卫必须**在数据源解析之前**（2026-10-12 自测抓到）：原先放在
     # size_extra 组装处（数据源之后）⇒ 加密 run 会先撞上「加密 bars 源要求显式声明标的」
