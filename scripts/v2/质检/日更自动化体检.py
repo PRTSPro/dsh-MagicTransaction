@@ -83,7 +83,10 @@ EXE_SUBCMDS = [
 #    ⇒ 凌晨（03:30）在无人使用系统时把"lake 有、原始层缺"的日子逐域回填。
 #    它同样会**静默消失**（本脚本存在的理由），故一并纳入期望。
 EXPECT_TASKS = [
-    ("日更主任务", "30 17 * * 1-5"),
+    # ⚠️ 2026-10-14：本任务的**标题与职责都改了**（老板定分工）—— 机械式更新下沉 Windows 计划任务
+    #    「A-data 日更机械」，本任务改为**每日质检**（读机械层台账 → T1~T10/健康/门禁全量 → 主动筛查）。
+    #    判据只锚**稳定前缀**（`A-data 每日质检`），不锚易变的副标题。
+    ("A-data 每日质检", "30 17 * * 1-5"),
     ("夜间复核补跑", "0 22 * * *"),
     # ⚠️ 前缀要与实际标题一致（`startswith` 匹配）：本任务的标题带 `A-data ` 前缀
     ("A-data 原始层补拉", "30 3 * * *"),
@@ -223,11 +226,18 @@ def main() -> int:
         fails.append("⑤b-2 独立任务提示缺关键脚本：" + "；".join(task_missing))
     info["task_required_missing"] = task_missing
 
-    # ⑥ 步骤覆盖：配方（日更十步.md）步骤表里的每个步骤标记，必须出现在**任务提示**里
+    # ⑥ 步骤覆盖：配方（日更十步.md）步骤表里的每个步骤标记，必须出现在**载体**里
     #    2026-10-10 加：起因是当天配方新增 **⑥c ETF 日线**（`ETF日更.py`），而两条 DSH 任务提示
     #    仍写"①→⑩f（含 ⑥b…）" ⇒ **自动日更会整步跳过 ETF**，而本体检当时只核"提示里引用的路径
     #    是否存在"（引用少一步它当然不会报）⇒ 判据缺口。现口径：解析配方步骤表的标记（①…⑩f），
-    #    逐个要求在至少一条任务提示里出现；缺失即 FAIL（新增步骤时先红，逼提示同步）。
+    #    逐个要求在载体里出现；缺失即 FAIL（新增步骤时先红，逼载体同步）。
+    #
+    # 🔴 **载体变了（2026-10-14 老板定分工）**：机械式步骤（⓪~⑨b）的命令**下沉到 Windows 计划任务**
+    #    的编排器 `scripts\v2\日更机械.py`（其 `build_steps()` 的 STEPS 表就是配方落点），
+    #    而 DSH 任务提示只承载**质检类步骤**（⑩/⑩e/⑩f 与主动筛查）。
+    #    ⇒ 覆盖检查必须对 **「任务提示 + 机械脚本源码」合并文本** 做 —— 只看 prompt 会在改分工后假红
+    #    （2026-10-14 实测：改完分工首跑，⑥ 报 ⑩e 未覆盖、⑤b 报 ⑥b/⑧ 缺参数，全是假红）。
+    #    同族教训见 `.agents\docs\已知陷阱.md`「产线改口径、判据没跟着改」。
     step_pat = re.compile(r"^\|\s*([①-⑩][a-z]?)\s*\|", re.M)
     steps = []
     recipe = ROOT / r".agents\skills\data-cli\references\日更十步.md"
@@ -236,12 +246,21 @@ def main() -> int:
             if m.group(1) not in steps:
                 steps.append(m.group(1))
     prompt_all = "\n".join(t.get("prompt", "") for t in tasks)
-    uncovered = [s for s in steps if s not in prompt_all]
+    mech = ROOT / "scripts" / "v2" / "日更机械.py"
+    if not mech.exists():
+        fails.append("⑥ 机械层编排器不存在：%s —— 机械式更新已下沉 Windows 计划任务，"
+                     "这个脚本是它的载体（缺了则日更只剩质检、数据不再更新）" % mech)
+        mech_src = ""
+    else:
+        mech_src = mech.read_text(encoding="utf-8")
+    covered_text = prompt_all + "\n" + mech_src
+    uncovered = [s for s in steps if s not in covered_text]
     if uncovered:
-        fails.append("⑥ 任务提示未覆盖配方步骤：%s（配方已加步骤，提示词必须同步，否则自动日更会整步跳过）"
+        fails.append("⑥ 配方步骤未被覆盖：%s（配方已加步骤，载体必须同步，否则自动日更会整步跳过）"
                      % "、".join(uncovered))
     info["recipe_steps"] = steps
     info["steps_uncovered"] = uncovered
+    info["covered_by"] = {"task_prompt": True, "mechanical_script": mech.exists()}
 
     # ⑤b **关键参数覆盖**（2026-10-13 加）：步骤标记在了、参数没写 = 静默降级。
     #
@@ -250,7 +269,9 @@ def main() -> int:
     # 起 9 天没更新**，而 `status`/门禁只给一条 WARN（"逐标的覆盖 1d 10/528"）。
     # 步骤标记检查（⑥）抓不到它 —— 标记在、参数缺，流程照跑、数据静默变少。
     # 口径：**每个关键步骤必须出现的字面量**（缺一个即 FAIL），跟配方同步维护。
-    # ⚠️ 本块必须在 ⑥ 之后（依赖 steps / prompt_all）。
+    # ⚠️ 本块必须在 ⑥ 之后（依赖 steps / covered_text）。
+    # ⚠️ 2026-10-14：检查对象从 `prompt_all` 改为 `covered_text`（提示 + 机械脚本）——
+    #    机械步骤的参数现在写在 `日更机械.py` 里，只看提示会假红。
     # ⚠️ 带扩展名的关键词（`X.py`）**允许用简称匹配**（去掉扩展名）：任务提示词里惯用
     #    "公告日更"这种简称，那不算缺参数（实测：首版这么写把 ⑧ 误报成 FAIL）。
     #    真正要抓的是**参数级**缺失（如 `--symbols all`）—— 那类没有简称可言。
@@ -264,13 +285,13 @@ def main() -> int:
         if step not in steps:            # 配方里已删该步 ⇒ 别拿旧口径误报
             continue
         for kw in kws:
-            if kw in prompt_all:
+            if kw in covered_text:
                 continue
-            if kw.endswith(".py") and kw[:-3] in prompt_all:
+            if kw.endswith(".py") and kw[:-3] in covered_text:
                 continue                 # 简称命中 ⇒ 视为已点名
             param_missing.append(f"{step} 缺关键参数/路径 `{kw}`")
     if param_missing:
-        fails.append("⑤b 任务提示缺关键参数（步骤在、参数不在 = 静默降级）："
+        fails.append("⑤b 关键参数缺失（步骤在、参数不在 = 静默降级）："
                      + "；".join(param_missing))
     info["step_param_missing"] = param_missing
 
