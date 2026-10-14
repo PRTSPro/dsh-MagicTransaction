@@ -7,7 +7,7 @@ whenToUse: "当用户说「查日志/看日志/今天日更跑到哪一步/为�
 # A-data 统一日志系统（log-cli）
 
 > 契约正本 `.agents\docs\日志系统.md`（v1 冻结）；实现 = `scripts\v2\日志.py`（Python）+
-> `crates\adata_log\`（Rust，零新增外部依赖）；判据 = `scripts\v2\质检\日志质检.py`（门禁第 30 域）。
+> `crates\adata_log\`（Rust，零新增外部依赖）；判据 = `scripts\v2\质检\日志质检.py`（**已挂门禁**；域序号随新增域漂移，以门禁输出「覆盖：N 个域」为准 —— 2026-10-14 起日志域在第 31 位）。
 > 落盘：`logs\<YYYY-MM-DD>\<YYYYMMDD-HHMMSS>-<pid>-<命令>.jsonl`，**一次进程运行 = 一个文件**。
 
 ## 1. 三条铁律
