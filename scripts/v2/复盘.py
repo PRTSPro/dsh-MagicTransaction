@@ -1,0 +1,1910 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+r"""复盘日报 —— 把「今天一天的工作」按 **日 × 模式（开发 / 生产）** 拼成证据包，并管改进台账闭环。
+
+## 为什么需要（2026-10-14 老板要求）
+
+老板要："**每天凌晨开一个自动化任务，专门复盘今天一天的所有工作，区分生产模式和开发模式，
+从中查找不足、实现自我优化自我迭代**"。已有的两块各只覆盖一半：
+
+- `回看.py`：会话归档 + 操作台账 + 四维度复盘 —— 但**不分模式、不分天**（它看的是工具模式，不是"干了什么"）；
+- `日志.py`：一次运行的 rc/耗时 —— 但**只覆盖已接入脚本**，看不见会话里的真实工作。
+
+本模块把两者**按"日 × 模式"拼成一份证据包**，再交给夜间 DSH 复盘会话写判断篇 + 登记改进项；
+下次复盘先查台账的闭环状态 ⇒ 计划→执行→检查→处置（PDCA）闭环，而闭环率本身就是判据。
+
+## 三层落盘（都在 `报告\复盘\`，随 G 盘快照走；`报告/` 与 `_state/` 均不入 git）
+
+| 层 | 谁写 | 路径 |
+|:--|:--|:--|
+| ① 证据包（事实） | **本脚本唯一写者** | `报告\复盘\<D>\证据.json` + `证据.md` |
+| ② 判断篇 | **夜间复盘会话（开发模式）** | `报告\复盘\<D>\复盘.md` |
+| ③ 改进台账 | **本脚本 `台账` 子命令唯一写者** | `报告\复盘\改进台账.jsonl` + `改进台账.md` |
+
+🔴 **边界（本模块只做事，不做决定）**：它只**读**事实（日志/会话归档/git/工作区/报告/知识库建议）
+并落**证据**与**台账**；不写生产台账、不改判据、不放宽任何约束 —— 那些是老板的签字权。
+
+## 用法
+
+```powershell
+%PY% scripts\v2\复盘.py 日报 [--date YYYY-MM-DD]     # 缺省 = 昨天（凌晨跑 ⇒ 刚结束的那一天）
+%PY% scripts\v2\复盘.py 台账 add --mode dev --title "..." --action "..." --accept "..." [--evidence ...] [--ref ...] [--severity high|mid|low]
+%PY% scripts\v2\复盘.py 台账 list [--open] [--limit N]
+%PY% scripts\v2\复盘.py 台账 close --id IMP-20261014-01 --note "证据"
+%PY% scripts\v2\复盘.py 台账 drop  --id IMP-... --why "理由"
+%PY% scripts\v2\复盘.py 体检 [--days 3]              # 门禁「复盘域」入口：自检 + 判断篇新鲜度 + 台账结构
+%PY% scripts\v2\复盘.py --self-test                  # 夹具负例自证（不碰真库）
+```
+
+退出码：0 成功 / 1 业务失败（判据不过、id 不存在、日期没活动）/ 2 bad_args / 3 内部错误。
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unicodedata
+from collections import Counter
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+# 脚本所在目录 = scripts\v2（**不能**用 --root 推：夹具模式下 root 是临时目录，而 日志 内核只在真仓里）
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+import 日志 as LOG                                                      # noqa: E402
+# ⚠️ 这一行**不是**冗余：日志质检 L3a 的静态接入判据按字面量 `from 日志 import setup` 认接入
+#    （只 `import 日志 as LOG` 会被判"未接入" —— 2026-10-14 实测：加进 ADOPTED 登记表后 L3a 判红）。
+from 日志 import setup as _日志setup                                     # noqa: E402
+
+CST = LOG.CST
+DEFAULT_ROOT = Path(os.environ.get("ADATA_ROOT") or r"E:\A-data")
+DEFAULT_VAULT = Path(os.environ.get("ADATA_KB_VAULT") or r"E:\投资知识库")
+REPORT_SUB = Path("报告") / "复盘"
+LEDGER = "改进台账.jsonl"
+LEDGER_MD = "改进台账.md"
+DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+LINE_CAP = 30                     # 人读清单每节最多列多少条
+OVERDUE_DAYS = 3                  # 改进项超过几天未闭环算逾期（只在报告里标，不判红）
+SYS_PREFIXES = ("scripts/", "crates/", "apps/", ".agents/", "docs/", ".dsh/")
+SYS_FILES = ("AGENTS.md", "README.md", "Cargo.toml", "Cargo.lock")
+
+
+# ---------------------------------------------------------------- 小工具
+def _now_iso() -> str:
+    return datetime.now(CST).isoformat(timespec="seconds")
+
+
+def _today() -> date:
+    return datetime.now(CST).date()
+
+
+def _env(command: str, ok: bool, data: dict, code: str = "", msg: str = "") -> None:
+    env = {"schema": 1, "ok": bool(ok), "command": command}
+    if ok:
+        env["data"] = data
+    else:
+        env["error"] = {"code": code or "error", "message": msg}
+    print(json.dumps(env, ensure_ascii=False))
+
+
+def _disp_w(s: str) -> int:
+    """显示宽度（中文按 2 列）—— 对齐不能用 len()。"""
+    return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in str(s))
+
+
+def _pad(s: str, w: int, right: bool = False) -> str:
+    s = str(s)
+    gap = max(0, w - _disp_w(s))
+    return (" " * gap + s) if right else (s + " " * gap)
+
+
+def _table(headers: list, rows: list) -> str:
+    """headers = [(标题, 右对齐?)]；rows = [[单元格, ...]]。返回多行文本。"""
+    rows = [[str(c) for c in r] for r in rows]
+    widths = []
+    for i, (h, _r) in enumerate(headers):
+        widths.append(max([_disp_w(h)] + [_disp_w(r[i]) for r in rows] if rows else [_disp_w(h)]))
+    out = ["| " + " | ".join(_pad(h, widths[i], r) for i, (h, r) in enumerate(headers)) + " |"]
+    out.append("|" + "|".join("-" * (w + 2) for w in widths) + "|")
+    for r in rows:
+        out.append("| " + " | ".join(_pad(r[i], widths[i], headers[i][1]) for i in range(len(headers))) + " |")
+    return "\n".join(out)
+
+
+def _rel(root: Path, p) -> str:
+    try:
+        return str(Path(p).relative_to(root)).replace("\\", "/")
+    except Exception:                                                   # noqa: BLE001
+        return str(p)
+
+
+def _mtime_day(p: Path):
+    try:
+        return datetime.fromtimestamp(p.stat().st_mtime, CST).date().isoformat()
+    except Exception:                                                   # noqa: BLE001
+        return None
+
+
+def _read_json(p: Path):
+    try:
+        return json.loads(Path(p).read_text(encoding="utf-8"))
+    except Exception:                                                   # noqa: BLE001
+        return None
+
+
+def _sid_key(s) -> str:
+    """会话 id 归一：归档里主会话带 `session-` 前缀、子会话不带 ⇒ 两边都能对上。"""
+    s = str(s or "")
+    return s[len("session-"):] if s.startswith("session-") else s
+
+
+def _short(s, n: int = 8) -> str:
+    return (str(s or "")[:n])
+
+
+def _day_bounds(d: str):
+    lo = datetime.strptime(d, "%Y-%m-%d").replace(tzinfo=CST)
+    return lo, lo + timedelta(days=1)
+
+
+def _in_day(ts: str, d: str) -> bool:
+    """ISO 时间戳（可带偏移）是否落在本地日 d 内。"""
+    if not ts:
+        return False
+    return str(ts)[:10] == d
+
+
+# ---------------------------------------------------------------- ① 运行账本 + 操作台账
+def scan_logs(root: Path, d: str, around: int = 1) -> dict:
+    """扫 `logs\\<D±around>\\*.jsonl`。
+
+    - `runs`：**只取 D 当天写入**目录（文件在 run.start 时创建 ⇒ 归属明确）；
+    - `ops`：按 `data.op_ts` 判归属，所以要扫**前后各一天**（回看 ingest 每 30 分钟，
+      D 晚发生的操作可能落在 D+1 的目录里；乱序落盘也见过）。
+    """
+    days = []
+    base = datetime.strptime(d, "%Y-%m-%d")
+    for k in range(-around, around + 1):
+        days.append((base + timedelta(days=k)).strftime("%Y-%m-%d"))
+    day_dir = root / "logs" / d
+    runs: dict = {}
+    ops: list = []
+    errors: list = []
+    n_files = 0
+    for dd in days:
+        lg = root / "logs" / dd
+        if not lg.is_dir():
+            continue
+        for f in sorted(lg.glob("*.jsonl")):
+            n_files += 1
+            try:
+                fh = f.open("r", encoding="utf-8", errors="replace")
+            except Exception:                                           # noqa: BLE001
+                continue
+            with fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except Exception:                                   # noqa: BLE001
+                        continue
+                    ev = rec.get("event") or ""
+                    rid = rec.get("run_id") or ""
+                    is_day = dd == d
+                    if ev == "run.start" and is_day:
+                        r = runs.setdefault(rid, {})
+                        r.update(run_id=rid, command=rec.get("logger") or "?", start=rec.get("ts") or "",
+                                 file=_rel(root, f), finished=False, rc=None, ms=None, aborted=False)
+                    elif ev == "run.finish" and is_day:
+                        r = runs.setdefault(rid, {})
+                        r.update(run_id=rid, command=rec.get("logger") or "?", finished=True, rc=rec.get("rc"),
+                                 ms=rec.get("dur_ms"), file=_rel(root, f))
+                    elif ev == "run.abort" and is_day:
+                        r = runs.setdefault(rid, {})
+                        r.update(run_id=rid, aborted=True, file=_rel(root, f),
+                                 command=r.get("command") or "?")
+                    elif ev.startswith("op."):
+                        data = rec.get("data") or {}
+                        if not _in_day(data.get("op_ts"), d):
+                            continue
+                        args = data.get("args") if isinstance(data.get("args"), dict) else {}
+                        ops.append({
+                            "ts": data.get("op_ts") or rec.get("ts"),
+                            "source": data.get("source"), "tool": data.get("tool"),
+                            "ok": bool(data.get("ok")), "session": data.get("session"),
+                            "dur_ms": data.get("dur_ms"),
+                            "path": args.get("file_path") or args.get("path") or "",
+                            "summary": (rec.get("msg") or "")[:200],
+                            "result": (data.get("result") or "")[:200],
+                        })
+                    elif str(rec.get("level") or "").upper() in ("ERROR", "CRITICAL") and is_day:
+                        errors.append({"run_id": rid, "logger": rec.get("logger"),
+                                       "ts": rec.get("ts"), "msg": (rec.get("msg") or "")[:200]})
+    failed = [r for r in runs.values() if r.get("finished") and (r.get("rc") or 0) != 0]
+    unfinished = [r for r in runs.values() if not r.get("finished")]
+    unfinished.sort(key=lambda r: r.get("start") or "")
+    failed.sort(key=lambda r: r.get("start") or "")
+    # ⚠️ 汇总必须基于**全量**列表：明细被 LINE_CAP 截断，若拿截断后的算汇总，
+    #    会给出"只有 28 条失败"的错觉（实测 498 条、前 30 条只覆盖 28 条）。
+    return {"n_files": n_files, "runs": list(runs.values()), "n_runs": len(runs),
+            "failed": failed, "unfinished": unfinished, "errors": errors,
+            "ops": ops, "n_ops": len(ops),
+            "n_failed": len(failed), "n_unfinished": len(unfinished), "n_errors": len(errors),
+            "failed_by": [[str(k[0]), k[1], v]
+                          for k, v in Counter((r.get("command"), r.get("rc")) for r in failed).most_common(15)],
+            "unfinished_by": [[str(k), v] for k, v in Counter(r.get("command") for r in unfinished).most_common(10)],
+            "day_dir_exists": day_dir.is_dir()}
+
+
+# ---------------------------------------------------------------- ② 会话（按模式）
+MODE_CN = {"dev": "开发", "prod": "生产", "cordis": "创造", "ptc": "PTC",
+           "standard": "标准", "minimal": "极简"}
+
+
+def mode_label(m: dict) -> str:
+    """会话模式标签：中文名 +（`*` = 值来自**会话创建快照**，未经 `agent-preset/selected` 确认）。
+
+    ⚠️ 铁律（`回看.py` §2.1）：`ptc` 是 DSH 的 **PTC 模式**，**不许**当"未选/占位"；无记录写 `?`。
+    """
+    p = m.get("preset") or ""
+    if not p:
+        return "?"
+    return MODE_CN.get(p, p) + ("" if m.get("preset_source") == "selected" else "*")
+
+
+def scan_sessions(root: Path, d: str, op_sids: set) -> dict:
+    arc = _read_json(root / "dsh_sessions" / "状态.json") or {}
+    ss = list((arc.get("sessions") or {}).values())
+    lo, hi = _day_bounds(d)
+    lo_ms, hi_ms = lo.timestamp() * 1000, hi.timestamp() * 1000
+    by_key = {}
+    for m in ss:
+        by_key[_sid_key(m.get("id"))] = m
+        by_key[str(m.get("id"))] = m
+    active, unknown_ops = [], set()
+    for m in ss:
+        tmin, tmax = m.get("tmin") or 0, m.get("tmax") or 0
+        sid_key = _sid_key(m.get("id"))
+        hit = (tmin and tmax and tmin < hi_ms and tmax >= lo_ms) or (sid_key in op_sids)
+        if hit:
+            active.append(m)
+    for s in op_sids:
+        if s and _sid_key(s) not in by_key and s not in by_key:
+            unknown_ops.add(_sid_key(s))
+    buckets: dict = {}
+    for m in active:
+        lab = mode_label(m)
+        b = buckets.setdefault(lab, {"label": lab, "sessions": [], "n_user": 0, "n_ptc": 0,
+                                     "n_call": 0, "tools": Counter(), "subagent": 0})
+        b["sessions"].append({
+            "id": _sid_key(m.get("id")), "title": (m.get("title") or "(无标题)")[:80],
+            "origin": m.get("origin") or "main", "parent": _sid_key(m.get("parentSession")) or None,
+            "tmin": m.get("tmin"), "tmax": m.get("tmax"),
+            "n_user": m.get("n_user") or 0, "n_asst": m.get("n_asst") or 0,
+            "n_ptc": m.get("n_ptc") or 0, "preset": m.get("preset") or "",
+            "preset_source": m.get("preset_source") or "",
+        })
+        b["n_user"] += m.get("n_user") or 0
+        b["n_ptc"] += m.get("n_ptc") or 0
+        b["n_call"] += m.get("n_call") or 0
+        if (m.get("origin") or "main") != "main":
+            b["subagent"] += 1
+        for k, v in (m.get("topcall_tools") or {}).items():
+            b["tools"][k] += v
+    mode_of_sid = {}
+    for m in ss:
+        mode_of_sid[_sid_key(m.get("id"))] = mode_label(m)
+    return {"n_archive": len(ss), "buckets": buckets, "active": active,
+            "mode_of_sid": mode_of_sid, "unknown_ops_sids": sorted(unknown_ops)}
+
+
+def scan_traces(root: Path, d: str) -> dict:
+    """从 `dsh_sessions\\轨迹\\*.jsonl` 统计**当天**的顶层工具调用（全量），并派生三类信号。
+
+    为什么不能只看操作台账（2026-10-14 实测）：台账的 `op.*` 来自 DSH 的 `tool/ptc-dispatch`
+    （**批量调用风格**的会话才产出），普通会话的工具调用只落在**轨迹归档**里（`kind=call`）。
+    实测当天台账 192 条操作**全部来自生产会话**，四个开发会话在台账里是 **0 条** ⇒ 只看台账，
+    开发模式这一半会凭空消失。两个来源都要看：轨迹给"谁干了多少"（全量、无结果文本），
+    台账给"结果是什么"（局部、带 rc/输出尾）。
+
+    返回值：
+      `sessions` {sid: {n, tools, paths}} · `n_calls`
+      `retry`   [(tool, sig, n)] —— 同一调用**完整参数一致**当天重复 ≥3 次（轮询/编排类工具已排除：
+                `job_output`/`todo_write`/… 重复是正常行为）。含义：`read` 类 = 反复读同一文件
+                （缓存/常驻上下文问题）；`pwsh`/`run_code` 类 = **返工/卡住，或该固化成脚本·技能·插件**
+                （2026-10-14 实测：早先按"参数前缀"归组会把样板相同的几百条命令并成一组 = 假信号，
+                 故改为按工具类型取签名 + 全参数指纹判同一）
+      `skills`  {skill_name: n} —— `skill` 工具的调用次数（**技能触发面**）
+      `todos`   {sid: [{content, status}]} —— 每段会话**最后一次** todo_write 的内容（遗留项从这里看）
+    """
+    lo, hi = _day_bounds(d)
+    lo_ms, hi_ms = lo.timestamp() * 1000, hi.timestamp() * 1000
+    out: dict = {"sessions": {}, "retry": [], "skills": Counter(), "todos": {}, "n_calls": 0}
+    tr = root / "dsh_sessions" / "轨迹"
+    if not tr.is_dir():
+        return out
+    retry: Counter = Counter()
+    retry_sample: dict = {}
+    for f in tr.glob("*.jsonl"):
+        try:
+            if datetime.fromtimestamp(f.stat().st_mtime, CST).date().isoformat() < d:
+                continue                     # 会话文件早于该日就不再触碰 ⇒ 不可能有当天的调用
+        except Exception:                                               # noqa: BLE001
+            pass
+        n, tools, paths = 0, Counter(), set()
+        last_todo = None
+        try:
+            fh = f.open("r", encoding="utf-8", errors="replace")
+        except Exception:                                               # noqa: BLE001
+            continue
+        with fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except Exception:                                       # noqa: BLE001
+                    continue
+                t = rec.get("time") or 0
+                if not (lo_ms <= t < hi_ms):
+                    continue
+                nm = rec.get("name") or "?"
+                n += 1
+                tools[nm] += 1
+                raw = rec.get("args") or ""
+                if nm == "skill":
+                    try:
+                        out["skills"][str((json.loads(raw) or {}).get("name") or "?")] += 1
+                    except Exception:                                   # noqa: BLE001
+                        out["skills"]["?"] += 1
+                elif nm == "todo_write":
+                    try:
+                        last_todo = (json.loads(raw) or {}).get("todos") or []
+                    except Exception:                                   # noqa: BLE001
+                        last_todo = None
+                elif nm not in POLL_TOOLS:
+                    key = (nm, _fingerprint(raw))
+                    retry[key] += 1
+                    retry_sample.setdefault(key, _sig(nm, raw))
+                if nm in ("write", "edit", "notebook_edit"):
+                    try:
+                        args = json.loads(raw or "{}")
+                    except Exception:                                   # noqa: BLE001
+                        args = {}
+                    p = str(args.get("file_path") or "")
+                    if p:
+                        paths.add(p)
+        if n:
+            out["sessions"][_sid_key(f.stem)] = {"n": n, "tools": dict(tools.most_common()),
+                                                 "paths": sorted(paths)}
+            out["n_calls"] += n
+        if last_todo:
+            out["todos"][_sid_key(f.stem)] = [
+                {"content": str(x.get("content") or "")[:160], "status": str(x.get("status") or "")}
+                for x in last_todo if isinstance(x, dict)]
+    out["retry"] = [[k[0], retry_sample.get(k, ""), v] for k, v in retry.most_common(40) if v >= 3]
+    out["skills"] = dict(out["skills"].most_common())
+    return out
+
+
+#: 轮询/编排类工具：重复调用是**正常行为**（等作业、看目标），不算"返工"
+POLL_TOOLS = {"job_output", "job_list", "get_goal", "list_agents", "wait_agent", "todo_write",
+              "present", "read_image", "schedule_list", "send_message"}
+_BOILER_RE = re.compile(r"^(?:cd\s+[^;]{1,90};\s*)?(?:\$env:[A-Za-z_0-9]+=[^;]*;\s*)*")
+_PYCALL_RE = re.compile(r'&?\s*"?[^"\s]*python(?:\.exe)?"?\s+')
+
+
+def _sig(tool: str, args_raw: str) -> str:
+    """给一次工具调用一个人读签名（**用于"同一条命令反复敲"的归组**，不是完整参数）。
+
+    ⚠️ 不能直接取 args 的前 120 字：本仓的 pwsh 命令**开头样板一样**
+    （`cd E:\\A-data; $env:PYTHONIOENCODING="utf-8"; & ...python.exe ...`）⇒ 截断前缀会把
+    "几百条不同命令"并成一组（2026-10-14 实测：假信号 `pwsh×71`）。所以按**工具类型**取特征：
+    写文件→路径；检索→模式+范围；命令→**去掉样板后的命令文本**。
+    """
+    try:
+        args = json.loads(args_raw or "{}")
+    except Exception:                                                   # noqa: BLE001
+        args = {}
+    if not isinstance(args, dict):
+        args = {}
+    if tool in ("read", "write", "edit", "notebook_edit"):
+        return str(args.get("file_path") or " ".join(str(args_raw).split()))[:140]
+    if tool in ("grep", "glob", "find"):
+        return ("%s @ %s" % (args.get("pattern") or "", args.get("path") or args.get("glob") or ""))[:140]
+    if tool in ("pwsh", "run_code", "bash", "shell"):
+        txt = " ".join(str(args.get("command") or args.get("code") or args_raw).split())
+        txt = _BOILER_RE.sub("", txt)
+        txt = _PYCALL_RE.sub("python ", txt)
+        return txt[:140]
+    return " ".join(str(args_raw).split())[:140]
+
+
+# ---------------------------------------------------------------- ③b 错误 / 遗留 / 技能 / 模块 / harness
+#: 用户"纠正/不满"的信号词（**启发式**：命中只代表"值得人工看一眼"，不代表真是错）。
+CORRECTION_RE = re.compile(
+    r"(不对|不是这个|不是这样|错了|搞错|弄错|理解错|误解|我说的是|我的意思是|我指的是|我让你|"
+    r"重新(做|来|写|跑|想|查)|别(用|改|动|碰)|不要(用|改|动)|你搞反|反了|没听懂|没明白|"
+    r"再想想|谁让你|不应该)")
+_REMINDER_RE = re.compile(r"<system-reminder>.*?</system-reminder>", re.S | re.I)
+
+#: 质检/门禁类命令名（用于"当天哪些判据红了"视图 —— 只筛名字，不跑任何东西）
+GATE_CMDS = ("门禁", "run_all", "健康检查", "财务质检", "内容指纹", "元数据一致性", "未定义名检查",
+             "lake视图路径", "落地回归", "原始层质检", "加密质检", "公告质检", "研报质检", "期货质检",
+             "ETF质检", "东财质检", "知识库质检", "知识库检索验收", "因子对拍", "因子统计", "因子诊断",
+             "量级合理性", "日志质检", "技能体检", "预设体检", "日更自动化体检", "复盘", "门禁可信度",
+             "池库体检", "契约兼容性", "引擎对拍", "制品新鲜度", "内存守卫", "复盘体检")
+
+
+def _fingerprint(*parts) -> str:
+    import hashlib
+    return hashlib.sha1("|".join(str(x) for x in parts).encode("utf-8")).hexdigest()[:12]
+
+
+def _seen_path(root: Path) -> Path:
+    return root / REPORT_SUB / ".seen.json"
+
+
+def _seen_load(root: Path) -> dict:
+    return _read_json(_seen_path(root)) or {"schema": 1, "seen": {}}
+
+
+def _seen_save(root: Path, doc: dict) -> None:
+    p = _seen_path(root)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def scan_dialogue(root: Path, d: str, active_ids: set, seen: dict, cap: int = 20) -> list:
+    """从 `dsh_sessions\\对话\\<sid>.md` 抽**用户纠正信号**（"我犯的错 / 误读需求"的证据面）。
+
+    口径（**启发式，必须人工确认**）：
+      · 只看当天**活跃会话**；只看 `### 用户` 块，且剔除 `<system-reminder>` 注入块
+        （那是系统提示，不是老板的话 —— 不剔会把系统提示里的"不要…"全算成纠正）；
+      · **排除子代理会话**（那里的"用户"其实是 Lead 派的活/任务书，不是老板在纠正 —— 2026-10-14 实测：
+        不过滤时 6 条命中**全**是子代理任务书里的"不要碰这个文件"）；
+      · **只认短句**（≤600 字：老板的纠正通常是短句，而任务书很长）；
+      · 命中 `CORRECTION_RE` 即取该行（≤160 字）；
+      · **指纹去重**（`报告\\复盘\\.seen.json`）：同一句只算"新"一次，但**条目仍列出**并标
+        `first_seen` —— 证据包保持可重建，只有"新不新"依赖时间。
+    """
+    out = []
+    dr = root / "dsh_sessions" / "对话"
+    if not dr.is_dir():
+        return out
+    for sid in sorted(active_ids):
+        f = dr / ("%s.md" % sid)
+        if not f.is_file():
+            f = dr / ("session-%s.md" % sid)
+        if not f.is_file():
+            continue
+        try:
+            text = f.read_text(encoding="utf-8", errors="replace")
+        except Exception:                                               # noqa: BLE001
+            continue
+        text = _REMINDER_RE.sub(" ", text)
+        blocks, cur = [], None
+        for ln in text.splitlines():
+            s = ln.strip()
+            if s.startswith("### "):
+                if cur is not None:
+                    blocks.append(cur)
+                cur = [] if s == "### 用户" else None
+                continue
+            if cur is not None:
+                cur.append(ln)
+        if cur is not None:
+            blocks.append(cur)
+        for blk in blocks:
+            body = " ".join(" ".join(blk).split())
+            if not body or len(body) > 600:          # 长文 = 任务书，不是纠正
+                continue
+            m = CORRECTION_RE.search(body)
+            if not m:
+                continue
+            i = max(0, m.start() - 60)
+            excerpt = body[i:i + 160]
+            fp = _fingerprint("corr", sid, excerpt[:80])
+            first = (seen.get("seen") or {}).get(fp)
+            out.append({"session": sid[:8], "hit": m.group(1), "excerpt": excerpt,
+                        "fingerprint": fp, "first_seen": first or d, "new": first is None})
+            if len(out) >= cap:
+                return out
+    return out
+
+
+def scan_modules(root: Path, d: str, runs: list, external: bool = True, timeout: int = 120) -> dict:
+    """模块级健康：`md_tools status`（全链路新鲜度）+ 当天质检/门禁类命令的 rc 视图。
+
+    ⚠️ `status` 要连库（实测 ~6s）⇒ 可 `--no-external` 跳过，但跳过时**显式记缺口**（不静默空着）。
+    """
+    out: dict = {"status": None, "gate": {"n_runs": 0, "red": [], "by_cmd": {}}, "gaps": []}
+    if external:
+        exe = root / "scripts" / "md_tools" / "target" / "release" / "md_tools.exe"
+        if not exe.is_file():
+            out["status"] = {"error": "md_tools.exe 不在盘（未构建？）"}
+        else:
+            try:
+                p = subprocess.run([str(exe), "status", "--json"], capture_output=True, text=True,
+                                   encoding="utf-8", errors="replace", timeout=timeout)
+                tail = [x for x in (p.stdout or "").strip().splitlines() if x.strip()]
+                doc = json.loads(tail[-1]) if tail else {}
+                data = doc.get("data") or {}
+                out["status"] = {
+                    "rc": p.returncode, "basis": data.get("basis"),
+                    "sections": [{"name": s.get("name"), "status": s.get("status"),
+                                  "latest": s.get("latest"),
+                                  "note": str(s.get("note") or "")[:110]}
+                                 for s in (data.get("sections") or [])],
+                }
+            except Exception as e:                                      # noqa: BLE001
+                out["status"] = {"error": str(e)[:200]}
+    else:
+        out["gaps"].append("模块健康（md_tools status）本次未跑：--no-external")
+    by: dict = {}
+    for r in runs:
+        cmd = str(r.get("command") or "")
+        if cmd not in GATE_CMDS:
+            continue
+        b = by.setdefault(cmd, {"n": 0, "red": 0, "rcs": Counter(), "last": ""})
+        b["n"] += 1
+        if r.get("finished") and (r.get("rc") or 0) != 0:
+            b["red"] += 1
+            b["last"] = r.get("start") or ""
+        if r.get("finished"):
+            b["rcs"][str(r.get("rc"))] += 1
+    out["gate"] = {"n_runs": sum(b["n"] for b in by.values()),
+                   "by_cmd": {k: {"n": v["n"], "red": v["red"], "rcs": dict(v["rcs"]), "last": v["last"]}
+                              for k, v in sorted(by.items(), key=lambda x: -x[1]["red"])},
+                   "red": [[k, v["red"], v["last"]] for k, v in
+                           sorted(by.items(), key=lambda x: -x[1]["red"]) if v["red"]]}
+    return out
+
+
+def scan_harness(root: Path, external: bool = True, timeout: int = 120) -> dict:
+    """harness 工程面：预设体检（facts/problems）+ profile 声明的 bundles + patch 指纹 + 技能清单。"""
+    out: dict = {"preset_check": None, "profile_bundles": None, "patch": None,
+                 "skills_available": [], "gaps": []}
+    py = root / ".venv" / "Scripts" / "python.exe"
+    pp = root / "scripts" / "v2" / "质检" / "预设体检.py"
+    if external and pp.is_file() and py.is_file():
+        try:
+            p = subprocess.run([str(py), str(pp), "--json"], capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=timeout)
+            tail = [x for x in (p.stdout or "").strip().splitlines() if x.strip()]
+            doc = json.loads(tail[-1]) if tail else {}
+            out["preset_check"] = {"rc": p.returncode, "ok": doc.get("ok"),
+                                   "problems": (doc.get("problems") or [])[:5],
+                                   "facts": doc.get("facts") or {}}
+        except Exception as e:                                          # noqa: BLE001
+            out["preset_check"] = {"error": str(e)[:200]}
+    else:
+        out["gaps"].append("预设体检本次未跑（--no-external 或脚本缺失）")
+    prof = Path(os.environ.get("USERPROFILE", "")) / ".dsh" / "profiles" / "desktop"
+    pkg = _read_json(prof / "package.json") or {}
+    out["profile_bundles"] = (((pkg.get("dsh") or {}).get("profile") or {}).get("bundles")) or None
+    pf = root / "apps" / "dsh_modes_preset" / "cordis.patch.yml"
+    if pf.is_file():
+        try:
+            raw = pf.read_bytes()
+            out["patch"] = {"path": _rel(root, pf), "bytes": len(raw),
+                            "mtime_day": _mtime_day(pf),
+                            "sha1_12": _fingerprint(raw[:200000])}
+        except Exception:                                               # noqa: BLE001
+            pass
+    sk = root / ".agents" / "skills"
+    if sk.is_dir():
+        out["skills_available"] = sorted(x.name for x in sk.iterdir() if (x / "SKILL.md").is_file())
+    return out
+
+
+def classify_scale(ev_like: dict) -> dict:
+    """**轻量 / 常规 / 大型** —— 决定复盘会话花多少力气（老板："什么都没做也可能很轻量"）。
+
+    大型 = 轨迹调用 ≥1500 或 会话≥15 或 系统本体改动 ≥8 或 提交 ≥5 或 机械层 FAIL ≥3；
+    轻量 = 轨迹 <200 且 台账 <50 且 无提交 且 无系统改动；
+    其余 = 常规。**只给读数与建议，不替代判断**（阈值写在 `why` 里，便于事后调）。
+    """
+    a = ev_like.get("activity") or {}
+    calls = a.get("n_trace_calls", 0)
+    ops = a.get("n_ops", 0)
+    sess = a.get("n_sessions_active", 0)
+    commits = len(((ev_like.get("dev") or {}).get("git") or {}).get("commits") or [])
+    sysf = len(((ev_like.get("dev") or {}).get("system_files") or []))
+    mech_fail = sum(1 for m in (ev_like.get("machine") or []) if (m.get("verdict") or "") == "FAIL")
+    why = {"轨迹调用": calls, "台账操作": ops, "活跃会话": sess, "git 提交": commits,
+           "系统本体改动": sysf, "机械层 FAIL": mech_fail}
+    if calls >= 1500 or sess >= 15 or sysf >= 8 or commits >= 5 or mech_fail >= 3:
+        lvl = "大型"
+    elif calls < 200 and ops < 50 and commits == 0 and sysf == 0:
+        lvl = "轻量"
+    else:
+        lvl = "常规"
+    hint = {
+        "轻量": "≤10 行结论 + 更新判断篇；**不动代码**；只清台账（把过期/无效项 drop 或说明）",
+        "常规": "按七节写全；改进项照常登记；低风险项可直接处置（改完跑门禁 --fast）",
+        "大型": "七节写全 + **逐项深入**：长程任务的未闭环项、模块缺陷、技能/预设/harness 面都要给结论与动作",
+    }[lvl]
+    return {"level": lvl, "why": why, "hint": hint}
+
+
+def _classify_path(root: Path, p: str) -> tuple:
+    """→ (类别, 相对路径)：system / workspace / report / other / outside。"""
+    if not p:
+        return "", ""
+    q = p.replace("\\", "/")
+    r = str(root).replace("\\", "/")
+    if not q.startswith(r + "/"):
+        return "outside", q
+    rel = q[len(r) + 1:]
+    if rel.startswith("工作区/"):
+        return "workspace", rel
+    if rel.startswith("报告/"):
+        return "report", rel
+    if rel.startswith(SYS_PREFIXES) or rel in SYS_FILES:
+        return "system", rel
+    return "other", rel
+
+
+# ---------------------------------------------------------------- ③ git / 机械层 / 目录活跃
+def scan_git(root: Path, d: str) -> dict:
+    nxt = (datetime.strptime(d, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
+    if not (root / ".git").exists():
+        return {"available": False, "reason": "不是 git 仓（夹具/恢复场景）", "commits": []}
+    cmd = ["git", "-C", str(root), "log", "--no-merges",
+           "--since=%s 00:00:00" % d, "--until=%s 00:00:00" % nxt,
+           "--date=format:%H:%M", "--pretty=format:%h|%ad|%s", "--", ".",
+           ":(exclude)apps/sim_train"]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=60)
+    except Exception as e:                                              # noqa: BLE001
+        return {"available": False, "reason": "git 调用失败：%s" % e, "commits": []}
+    if p.returncode != 0:
+        return {"available": False, "reason": (p.stderr or "").strip()[:200], "commits": []}
+    commits = []
+    for ln in (p.stdout or "").splitlines():
+        if "|" in ln:
+            h, t, s = ln.split("|", 2)
+            commits.append({"hash": h, "time": t, "subject": s[:120]})
+    return {"available": True, "commits": commits}
+
+
+def scan_machine(root: Path, d: str) -> list:
+    """Windows 机械层台账：`_state\\日更\\机械_*.json`（字段见 日更编排.md §4）。"""
+    out = []
+    base = root / "_state" / "日更"
+    if not base.is_dir():
+        return out
+    for f in sorted(base.glob("机械_*.json")):
+        if _mtime_day(f) != d:
+            continue
+        doc = _read_json(f) or {}
+        steps = doc.get("steps") or []
+        out.append({
+            "file": f.name, "phase": doc.get("phase"), "verdict": doc.get("verdict"),
+            "ok": doc.get("ok"), "elapsed_s": doc.get("elapsed_s"),
+            "failed": (doc.get("failed") or [])[:8], "n_steps": len(steps) if isinstance(steps, list) else None,
+            "busy": "busy" in f.name,
+        })
+    out.sort(key=lambda x: (str(x.get("phase")), str(x.get("file"))))
+    return out
+
+
+def scan_dirs(base: Path, d: str, cap: int = 400) -> list:
+    """`base` 下一层子目录中，**当天有文件改动**的目录（用于"今天产出了什么"）。"""
+    out = []
+    if not base.is_dir():
+        return out
+    for sub in sorted(base.iterdir()):
+        if not sub.is_dir():
+            continue
+        n, newest = 0, 0.0
+        try:
+            for f in sub.rglob("*"):
+                if not f.is_file():
+                    continue
+                try:
+                    mt = f.stat().st_mtime
+                except Exception:                                       # noqa: BLE001
+                    continue
+                if datetime.fromtimestamp(mt, CST).date().isoformat() == d:
+                    n += 1
+                    newest = max(newest, mt)
+                if n >= cap:
+                    break
+        except Exception:                                               # noqa: BLE001
+            continue
+        if n:
+            out.append({"dir": sub.name, "files_today": n,
+                        "last": datetime.fromtimestamp(newest, CST).strftime("%H:%M") if newest else "-",
+                        "has_notes": (sub / "NOTES.md").is_file()})
+    out.sort(key=lambda x: -x["files_today"])
+    return out
+
+
+def scan_workspace(root: Path, d: str) -> list:
+    ws = root / "工作区"
+    out = []
+    if not ws.is_dir():
+        return out
+    for sub in sorted(ws.iterdir()):
+        if not sub.is_dir():
+            continue
+        files = [f for f in sub.glob("*") if f.is_file()]
+        today = [f for f in files if _mtime_day(f) == d]
+        if not today and _mtime_day(sub) != d:
+            continue
+        out.append({"task": sub.name, "files_today": len(today),
+                    "defect": sorted(f.name for f in files if f.name.startswith("缺陷单")),
+                    "deliverables": sorted(f.name for f in files
+                                           if f.name.endswith((".md", ".json")) and not f.name.startswith("_"))[:6]})
+    out.sort(key=lambda x: (-x["files_today"], x["task"]))
+    return out
+
+
+# ---------------------------------------------------------------- ④ 生产侧产物
+def scan_prod(root: Path, d: str, vault: Path) -> dict:
+    out: dict = {"backtests": scan_dirs(root / "报告" / "回测", d),
+                 "alpha_runs": scan_dirs(root / "报告" / "因子", d),
+                 "live_orders": [], "kb_advice": [], "kb_review": []}
+    rep = root / "apps" / "live" / "data" / "reports"
+    if rep.is_dir():
+        for pat in ("*/%s/操作单*.json" % d, "*/%s/操作单*.md" % d, "%s/操作单*.json" % d):
+            for f in rep.glob(pat):
+                out["live_orders"].append(_rel(root, f))
+        out["live_orders"] = sorted(set(out["live_orders"]))
+    adv = vault / "90-日志" / "建议"
+    if adv.is_dir():
+        for f in sorted(adv.glob("%s-*.json" % d)):
+            doc = _read_json(f) or {}
+            parts = f.stem.split("-")
+            code = doc.get("code") or (parts[1] if len(parts) > 1 else f.stem)
+            out["kb_advice"].append({"file": f.name, "code": code,
+                                     "dir": doc.get("dir") or doc.get("side") or "",
+                                     "verdict": doc.get("verdict") or doc.get("decision") or ""})
+    mon = vault / "90-日志" / "月报"
+    if mon.is_dir():
+        out["kb_review"] = [f.name for f in sorted(mon.glob("%s.md" % d[:7]))]
+    return out
+
+
+def scan_defects(root: Path, d: str, days_back: int = 30) -> list:
+    """缺陷单 = 生产模式交给开发模式的输入（`工作区\\<任务>_<日期>\\缺陷单_*.md`）。"""
+    ws = root / "工作区"
+    out = []
+    if not ws.is_dir():
+        return out
+    for pat in ("*/缺陷单*.md", "*/*/缺陷单*.md"):
+        for f in ws.glob(pat):
+            md = _mtime_day(f)
+            if not md:
+                continue
+            if (datetime.strptime(d, "%Y-%m-%d") - datetime.strptime(md, "%Y-%m-%d")).days > days_back:
+                continue
+            head = ""
+            try:
+                for ln in f.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if ln.strip().startswith("#"):
+                        head = ln.strip().lstrip("# ").strip()[:100]
+                        break
+            except Exception:                                           # noqa: BLE001
+                pass
+            out.append({"path": _rel(root, f), "mtime_day": md, "on_day": md == d, "title": head})
+    out.sort(key=lambda x: (not x["on_day"], x["path"]))
+    return out
+
+
+def scan_known_anomalies(root: Path) -> list:
+    doc = _read_json(root / "_state" / "判据" / "已知异常.json") or {}
+    out = []
+    for it in (doc.get("items") or []):
+        out.append({"id": it.get("id"), "status": it.get("状态"), "judge": it.get("判据"),
+                    "what": str(it.get("现象") or "")[:90]})
+    return out
+
+
+# ---------------------------------------------------------------- ⑤ 改进台账
+LEDGER_REQ = ("id", "created", "date", "mode", "title", "action", "accept", "status")
+
+
+def ledger_path(root: Path) -> Path:
+    return root / REPORT_SUB / LEDGER
+
+
+def ledger_load(root: Path) -> tuple:
+    """→ (items, bad_lines)。坏行不抛异常（fail-open 读、fail-closed 判 —— 由 体检 判红）。"""
+    p = ledger_path(root)
+    items, bad = [], []
+    if not p.is_file():
+        return items, bad
+    for i, ln in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+        ln = ln.strip()
+        if not ln:
+            continue
+        try:
+            doc = json.loads(ln)
+        except Exception as e:                                          # noqa: BLE001
+            bad.append("第 %d 行不是 JSON：%s" % (i, e))
+            continue
+        miss = [k for k in LEDGER_REQ if not str(doc.get(k) or "").strip()]
+        if miss:
+            bad.append("第 %d 行缺必填 %s" % (i, ",".join(miss)))
+        if doc.get("status") not in ("open", "done", "dropped"):
+            bad.append("第 %d 行 status 非法：%r" % (i, doc.get("status")))
+        items.append(doc)
+    ids = [x.get("id") for x in items]
+    dup = [k for k, v in Counter(ids).items() if v > 1]
+    if dup:
+        bad.append("id 重复：%s" % ",".join(map(str, dup)))
+    return items, bad
+
+
+def ledger_save(root: Path, items: list) -> None:
+    p = ledger_path(root)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".jsonl.tmp")
+    tmp.write_text("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in items), encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def ledger_render(root: Path, items: list) -> list:
+    order = {"open": 0, "done": 1, "dropped": 2}
+    rows = []
+    for x in sorted(items, key=lambda t: (order.get(t.get("status"), 9), str(t.get("id")))):
+        age = ""
+        if x.get("status") == "open":
+            try:
+                age = "%d 天" % (_today() - date.fromisoformat(x["date"])).days
+            except Exception:                                           # noqa: BLE001
+                age = "-"
+        rows.append([x.get("id") or "", x.get("date") or "", x.get("mode") or "",
+                     x.get("severity") or "", (x.get("title") or "")[:60],
+                     x.get("status") or "", age, (x.get("note") or "")[:40]])
+    md = ["# 改进台账（复盘闭环）", "",
+          "> 由 `scripts\\v2\\复盘.py 台账` 维护（**唯一写者**）；每次写入自动重生成本视图。",
+          "> 口径：`open` = 待处置；`done` = 已闭环（须有 note 证据）；`dropped` = 明确不做（须有 why）。",
+          "> ⚠️ 涉及**放宽判据/动生产台账/改预设立场**的条目**只能老板拍板**，不得由 Agent 自行闭环。",
+          "", "生成：%s ｜ 共 %d 条（open %d / done %d / dropped %d）"
+          % (_now_iso(), len(items),
+             sum(1 for x in items if x.get("status") == "open"),
+             sum(1 for x in items if x.get("status") == "done"),
+             sum(1 for x in items if x.get("status") == "dropped")), ""]
+    if rows:
+        md.append(_table([("id", False), ("登记日", False), ("模式", False), ("严重度", False),
+                          ("标题", False), ("状态", False), ("年龄", True), ("闭环备注", False)], rows))
+    else:
+        md.append("（空）")
+    (root / REPORT_SUB).mkdir(parents=True, exist_ok=True)
+    (root / REPORT_SUB / LEDGER_MD).write_text("\n".join(md) + "\n", encoding="utf-8")
+    return md
+
+
+def ledger_open_summary(root: Path) -> dict:
+    items, bad = ledger_load(root)
+    opens = [x for x in items if x.get("status") == "open"]
+    overdue = []
+    for x in opens:
+        try:
+            age = (_today() - date.fromisoformat(x["date"])).days
+        except Exception:                                               # noqa: BLE001
+            age = 0
+        if age >= OVERDUE_DAYS:
+            overdue.append({"id": x.get("id"), "age_days": age, "title": x.get("title"),
+                            "mode": x.get("mode")})
+    return {"n": len(items), "open": opens, "n_open": len(opens), "overdue": overdue,
+            "n_done": sum(1 for x in items if x.get("status") == "done"),
+            "n_dropped": sum(1 for x in items if x.get("status") == "dropped"), "bad": bad}
+
+
+# ---------------------------------------------------------------- ⑥ 证据包
+def build_evidence(root: Path, d: str, vault: Path, external: bool = True,
+                   seen: dict | None = None) -> dict:
+    lg = scan_logs(root, d)
+    op_sids = {o.get("session") for o in lg["ops"] if o.get("session")}
+    se = scan_sessions(root, d, op_sids)
+    tr_all = scan_traces(root, d)
+    tr = tr_all["sessions"]
+    for _lab, _b in se["buckets"].items():
+        for _s in _b["sessions"]:
+            _t = tr.get(_s["id"]) or {}
+            _s["calls"] = _t.get("n") or 0
+            _s["calls_tools"] = list((_t.get("tools") or {}).items())[:6]
+        _b["n_calls"] = sum(_s["calls"] for _s in _b["sessions"])
+    # 操作（台账：带结果，只覆盖 ptc 来源）与轨迹（全量：谁干了多少）**双源**合并
+    per_mode: dict = {}
+
+    def _bucket(lab: str) -> dict:
+        return per_mode.setdefault(lab, {"n": 0, "fail": 0, "tools": Counter(), "call_tools": Counter(),
+                                         "systems": [], "workspace": [], "reports": [], "failures": [],
+                                         "n_calls": 0})
+
+    def _put(b: dict, cat: str, rel: str) -> None:
+        if cat == "workspace":
+            b["workspace"].append(rel)
+        elif cat == "report":
+            b["reports"].append(rel)
+        elif cat == "system":
+            b["systems"].append(rel)
+
+    for o in lg["ops"]:
+        sid = _sid_key(o.get("session"))
+        lab = se["mode_of_sid"].get(sid, "未归档")
+        b = _bucket(lab)
+        b["n"] += 1
+        b["tools"][o.get("tool") or "?"] += 1
+        if not o.get("ok"):
+            b["fail"] += 1
+            if len(b["failures"]) < LINE_CAP:
+                b["failures"].append({"session": sid[:8], "tool": o.get("tool"),
+                                      "when": (o.get("ts") or "")[11:16], "what": o.get("summary")})
+        _put(b, *_classify_path(root, o.get("path") or ""))
+    for _m in se["active"]:
+        _sid = _sid_key(_m.get("id"))
+        _t = tr.get(_sid)
+        if not _t:
+            continue
+        b = _bucket(se["mode_of_sid"].get(_sid, "未归档"))
+        b["n_calls"] += _t["n"]
+        for _k, _v in (_t.get("tools") or {}).items():
+            b["call_tools"][_k] += _v
+        for _p in _t.get("paths") or []:
+            _put(b, *_classify_path(root, _p))
+    for k, b in per_mode.items():
+        b["tools"] = dict(b["tools"].most_common())
+        b["call_tools"] = dict(b["call_tools"].most_common())
+        for key in ("systems", "workspace", "reports"):
+            b[key] = sorted(set(b[key]))
+    dev_sys = sorted({p for lab, b in per_mode.items() if lab.startswith("开发")
+                      for p in b["systems"]})
+    dev_reports = sorted({p for lab, b in per_mode.items() if lab.startswith("开发")
+                          for p in b["reports"]})
+    # ── 错误面（老板 2026-10-14 明确要求："总结工作中遇到的问题和你犯的错误，比如错误地调用了什么工具、
+    #    错误地理解了需求"）：三个来源——① 台账里 ok=false 的工具调用（带结果尾）
+    #    ② 轨迹里**同一条命令反复敲**（≥3 次 ⇒ 返工/卡住/该固化成脚本·技能·插件）
+    #    ③ 对话归档里**用户纠正信号**（启发式，必须人工确认）
+    _seen = seen if seen is not None else {"schema": 1, "seen": {}}
+    _seen.setdefault("seen", {})
+    _sub_ids = {_sid_key(m.get("id")) for m in se["active"] if (m.get("origin") or "main") != "main"}
+    active_ids = ({_sid_key(m.get("id")) for m in se["active"]} | set(tr.keys())) - _sub_ids
+    corrections = scan_dialogue(root, d, active_ids, _seen)
+    for _c in corrections:
+        if _c["new"]:
+            _seen["seen"][_c["fingerprint"]] = d
+    tool_fail = [{"session": (o.get("session") or "")[:8], "tool": o.get("tool"),
+                  "when": (o.get("ts") or "")[11:16], "what": o.get("summary")}
+                 for o in lg["ops"] if not o.get("ok")][:LINE_CAP]
+    todos = []
+    for _sid, _items in (tr_all["todos"] or {}).items():
+        for _it in _items:
+            if str(_it.get("status") or "") in ("completed", "done", "cancelled"):
+                continue
+            _fp = _fingerprint("todo", _sid, _it.get("content"))
+            _first = _seen["seen"].get(_fp)
+            if _first is None:
+                _seen["seen"][_fp] = d
+            todos.append({"session": _sid[:8], "content": _it.get("content"),
+                          "status": _it.get("status"), "fingerprint": _fp,
+                          "first_seen": _first or d, "new": _first is None})
+    todos = todos[:40]
+    mod = scan_modules(root, d, lg["runs"], external=external)
+    har = scan_harness(root, external=external)
+    _used = tr_all.get("skills") or {}
+    har["skills_used"] = _used
+    har["skills_unused"] = [s for s in (har.get("skills_available") or []) if s not in _used][:40]
+    ev = {
+        "schema": 1, "date": d, "generated": _now_iso(), "root": str(root), "vault": str(vault),
+        "activity": {"log_files": lg["n_files"], "n_runs": lg["n_runs"], "n_ops": lg["n_ops"],
+                     "n_sessions_active": len(se["active"]),
+                     "n_sessions_archive": se["n_archive"],
+                     "n_trace_calls": tr_all["n_calls"],
+                     "n_trace_sessions": len(tr)},
+        "runs": {"failed": lg["failed"][:LINE_CAP], "unfinished": lg["unfinished"][:LINE_CAP],
+                 "n_failed": lg["n_failed"], "n_unfinished": lg["n_unfinished"],
+                 "failed_by": lg["failed_by"], "unfinished_by": lg["unfinished_by"],
+                 "by_command": dict(Counter(r.get("command") for r in lg["runs"]).most_common(15)),
+                 "errors": lg["errors"][:LINE_CAP], "n_errors": lg["n_errors"]},
+        "modes": per_mode,
+        "sessions": {lab: {k: v for k, v in b.items() if k != "tools"}
+                     for lab, b in se["buckets"].items()},
+        "modes_tools": {lab: dict(b["tools"]) for lab, b in se["buckets"].items()},
+        "unknown_session_ops": se["unknown_ops_sids"][:20],
+        "machine": scan_machine(root, d),
+        "dev": {"git": scan_git(root, d), "system_files": dev_sys, "report_files": dev_reports,
+                "workspace": scan_workspace(root, d)},
+        "prod": scan_prod(root, d, vault),
+        "defects": scan_defects(root, d),
+        "known_anomalies": scan_known_anomalies(root),
+        "improvements": ledger_open_summary(root),
+        "mistakes": {
+            "tool_fail": tool_fail,
+            "retry": [{"tool": x[0], "args_head": x[1], "n": x[2]} for x in (tr_all["retry"] or [])],
+            "corrections": corrections,
+            "notes": [
+                "口径：`tool_fail` 来自操作台账（**只覆盖 ptc 来源**）；`retry` 来自轨迹"
+                "（同一调用**完整参数一致** ≥3 次；`read` 类命中 = 反复读同一文件 ⇒ 提示缓存/常驻上下文）",
+                "`corrections` 是**启发式**（词表命中 + 已剔除 system-reminder 注入块）—— 只代表「值得人工看一眼」，"
+                "不等于真是错；`new=false` 表示该句之前已报过",
+                "轨迹**不带结果文本** ⇒ 「工具调用本身失败」只在台账覆盖的会话里可见，轨迹侧只能靠「反复重试」间接反映",
+            ],
+        },
+        "todos": todos,
+        "modules": mod,
+        "harness": har,
+        "scale": {"level": None},          # 由 classify_scale 在下面填（它要读整个 ev 的读数）
+        "gaps": [
+            "实盘成交/持仓台账（apps\\live\\data\\live.duckdb）**不在本证据包内** —— 属生产模式自证范围（本脚本不读个人台账）",
+            "会话正文**只用于抽纠正信号**（启发式），正文原文仍在 dsh_sessions\\对话\\",
+            "操作台账 `op.*` **只覆盖 ptc 来源**（批量调用风格的会话）：2026-10-14 实测当天 192 条全部来自生产会话，"
+            "开发会话是 0 条 ⇒ 开发侧读数以**轨迹调用**（全量、无结果文本）为准；要结果文本用 `日志.py grep` / `回看.py list`",
+            "外部访问（网页/搜索）只以工具调用的摘要形态出现",
+            "工作区只统计**一层**任务目录（更深层用 回看.py list 查）",
+            "skill 调用只见「调了哪个」（轨迹的 `skill` 工具）—— 调了但**内容不合用**无从自动判定，需人工看对话",
+        ],
+    }
+    ev["scale"] = classify_scale(ev)
+    return ev
+
+
+def _span(tmin, tmax) -> str:
+    """会话时间跨度：跨天时必须带日期（只印 HH:MM 会显示成 `21:23~09:23` 这种看起来倒着走的）。"""
+    if not tmin or not tmax:
+        return "-"
+    try:
+        a = datetime.fromtimestamp(tmin / 1000, CST)
+        b = datetime.fromtimestamp(tmax / 1000, CST)
+    except Exception:                                                   # noqa: BLE001
+        return "-"
+    if a.date() != b.date():
+        return "%s~%s" % (a.strftime("%m-%d %H:%M"), b.strftime("%m-%d %H:%M"))
+    return "%s~%s" % (a.strftime("%H:%M"), b.strftime("%H:%M"))
+
+
+def render_evidence_md(ev: dict) -> str:
+    d = ev["date"]
+    a = ev["activity"]
+    sc = ev.get("scale") or {}
+    L = ["# 复盘证据包 · %s" % d, "",
+         "> 生成 %s ｜ 库根 `%s`" % (ev["generated"], ev["root"]),
+         "> **本文件是事实层**（由 `scripts\\v2\\复盘.py 日报` 生成，唯一写者）；",
+         "> **判断篇**由夜间复盘会话写：`报告\\复盘\\%s\\复盘.md`。" % d,
+         "> 判断篇**八节模板**（老板 2026-10-14 定）：① 一句话结论与规模 ② 做了什么（开发/生产分列）"
+         " ③ **我犯的错与遇到的问题**（工具误用/误读需求/返工，逐条给证据） ④ **系统模块缺陷**（要改代码的写这里）"
+         " ⑤ **技能体系**（触发/执行/编排升级/新增/退役） ⑥ **模式与预设 / harness 工程**（预设调整、要不要写插件）"
+         " ⑦ **遗留问题一并处置**（白天遗留 + 本次发现 → 统一进改进台账） ⑧ 未验证项与怎么验证。", "",
+         "## 〇、读数", "",
+         "- **规模判定：%s**（%s）—— %s" % (sc.get("level") or "?", 
+                                          "、".join("%s %s" % (k, v) for k, v in (sc.get("why") or {}).items()),
+                                          sc.get("hint") or ""),
+         "- 活动：日志文件 **%d**（扫 D-1~D+1）｜ 运行 **%d** 次 ｜ 轨迹调用 **%d** 次（**全量**，%d 段会话）"
+         " ｜ 台账操作 **%d** 条（**只覆盖 ptc 来源**）｜ 当天活跃会话 **%d** 段"
+         % (a["log_files"], a["n_runs"], a.get("n_trace_calls", 0), a.get("n_trace_sessions", 0),
+            a["n_ops"], a["n_sessions_active"]),
+         "- 运行异常：rc≠0 **%d** ｜ 未收尾 **%d** ｜ ERROR 事件 **%d**"
+         % (ev["runs"]["n_failed"], ev["runs"]["n_unfinished"], ev["runs"]["n_errors"]),
+         "- 操作失败：%s" % ("、".join("%s %d/%d" % (k, v["fail"], v["n"])
+                                       for k, v in sorted(ev["modes"].items())) or "无"),
+         "- 错误面：工具失败 **%d** ｜ 反复重试 **%d** 组 ｜ 用户纠正信号 **%d**（新 %d）｜ 未完成 todo **%d**"
+         % (len((ev.get("mistakes") or {}).get("tool_fail") or []),
+            len((ev.get("mistakes") or {}).get("retry") or []),
+            len((ev.get("mistakes") or {}).get("corrections") or []),
+            sum(1 for x in ((ev.get("mistakes") or {}).get("corrections") or []) if x.get("new")),
+            len(ev.get("todos") or [])),
+         "- 改进台账：未闭环 **%d**（逾期 %d）／ 已闭环 %d ／ 不做 %d"
+         % (ev["improvements"]["n_open"], len(ev["improvements"]["overdue"]),
+            ev["improvements"]["n_done"], ev["improvements"]["n_dropped"]),
+         "", "## 一、会话与操作（按模式）", ""]
+    rows = []
+    for lab, b in sorted(ev["sessions"].items()):
+        op = ev["modes"].get(lab, {})
+        tools = "、".join("%s×%d" % (k, v) for k, v in list((op.get("call_tools") or {}).items())[:3])
+        rows.append([lab, str(len(b["sessions"])), str(b["subagent"]), str(b["n_user"]),
+                     str(b.get("n_calls", 0)), str(op.get("n", 0)), str(op.get("fail", 0)), tools])
+    for lab, op in sorted(ev["modes"].items()):
+        if lab not in ev["sessions"]:
+            tools = "、".join("%s×%d" % (k, v) for k, v in list((op.get("call_tools") or {}).items())[:3])
+            rows.append([lab, "0", "0", "0", str(op.get("n_calls", 0)), str(op.get("n", 0)),
+                         str(op.get("fail", 0)), tools])
+    L.append(_table([("模式", False), ("会话", True), ("其中子代理", True), ("用户轮", True),
+                     ("轨迹调用", True), ("台账操作", True), ("失败", True), ("主要工具", False)],
+                    rows) if rows else "（无活动）")
+    if ev.get("unknown_session_ops"):
+        L += ["", "> ⚠️ 有操作来自**未归档会话**（回看 ingest 每 30 分钟一轮，当天新会话可能还没归档）：%s"
+              % "、".join(ev["unknown_session_ops"][:8])]
+    L += ["", "### 会话清单", ""]
+    for lab, b in sorted(ev["sessions"].items()):
+        for s in b["sessions"][:12]:
+            tools = "、".join("%s×%d" % (k, v) for k, v in (s.get("calls_tools") or [])[:4])
+            L.append("- **%s** %s ｜ %s ｜ %s ｜ 轮 %s ／ 轨迹 %s%s%s"
+                     % (s["id"][:8], lab, _span(s["tmin"], s["tmax"]), s["title"],
+                        s["n_user"], s.get("calls", 0),
+                        (" ／ " + tools) if tools else "",
+                        "（子代理）" if s["origin"] != "main" else ""))
+    L += ["", "## 二、运行账本（rc≠0 / 未收尾 / ERROR）", ""]
+    if ev["runs"]["failed"]:
+        L.append("**rc≠0 按命令 × rc**（**全量 %d 条**；rc=1 业务失败 / rc=2 bad_args·用法错 / rc=3 内部错误）"
+                 % ev["runs"]["n_failed"])
+        L.append(_table([("命令", False), ("rc", True), ("次数", True)],
+                        [[str(x[0]), str(x[1]), str(x[2])] for x in ev["runs"]["failed_by"]]))
+        L += ["", "**明细**（共 %d 条，列前 %d）" % (ev["runs"]["n_failed"], LINE_CAP)]
+        L.append(_table([("run_id", False), ("命令", False), ("起始", False), ("rc", True), ("耗时ms", True)],
+                        [[r.get("run_id", ""), r.get("command"), (r.get("start") or "")[11:19],
+                          str(r.get("rc")), str(r.get("ms") or "-")] for r in ev["runs"]["failed"]]))
+    else:
+        L.append("**rc≠0**：无 ✓")
+    if ev["runs"]["unfinished"]:
+        L += ["", "**未收尾**（全量 %d 条 —— 崩溃/被 kill/漏 done；按命令：%s）"
+              % (ev["runs"]["n_unfinished"],
+                 "、".join("%s×%d" % (x[0], x[1]) for x in ev["runs"]["unfinished_by"]) or "-"),
+              "`日志.py tail <run_id>` 看末条",
+              _table([("run_id", False), ("命令", False), ("起始", False), ("文件", False)],
+                     [[r.get("run_id", ""), r.get("command"), (r.get("start") or "")[11:19],
+                       (r.get("file") or "").split("/")[-1]] for r in ev["runs"]["unfinished"]])]
+    else:
+        L += ["", "**未收尾**：无 ✓"]
+    if ev["runs"]["errors"]:
+        L += ["", "**ERROR/CRITICAL 事件**（%d 条，列前 %d）" % (ev["runs"]["n_errors"], LINE_CAP)]
+        for e in ev["runs"]["errors"][:12]:
+            L.append("- `%s` %s ｜ %s" % (e["logger"], (e["ts"] or "")[11:19], e["msg"]))
+    L += ["", "## 三、机械层（Windows 计划任务台账）", ""]
+    if ev["machine"]:
+        L.append(_table([("phase", False), ("结论", False), ("耗时s", True), ("步数", True),
+                         ("失败步", False), ("台账文件", False)],
+                        [[m.get("phase") or "-", m.get("verdict"), str(m.get("elapsed_s") or "-"),
+                          str(m.get("n_steps") or "-"),
+                          ",".join(map(str, m.get("failed") or [])) or "-",
+                          ("(busy) " if m.get("busy") else "") + str(m.get("file"))]
+                         for m in ev["machine"]]))
+    else:
+        L.append("（当天无机械台账 —— 也许是非交易日/机器没开）")
+    L += ["", "## 四、开发侧（改了什么）", ""]
+    g = ev["dev"]["git"]
+    if g.get("available"):
+        if g["commits"]:
+            L.append("**git 提交**（%d 条）" % len(g["commits"]))
+            for c in g["commits"][:20]:
+                L.append("- `%s` %s %s" % (c["hash"], c["time"], c["subject"]))
+        else:
+            L.append("**git 提交**：当天无提交")
+    else:
+        L.append("**git 提交**：不可用（%s）" % g.get("reason"))
+    if ev["dev"]["system_files"]:
+        L += ["", "**系统本体被写入的文件**（来自会话轨迹/台账的 write·edit；%d 个）"
+              % len(ev["dev"]["system_files"])]
+        for p in ev["dev"]["system_files"][:40]:
+            L.append("- `%s`" % p)
+    else:
+        L += ["", "**系统本体被写入的文件**：无（当天没改系统？）"]
+    if ev["dev"].get("report_files"):
+        L += ["", "**开发侧写入的报告类文件**：%d 个（如审查报告）" % len(ev["dev"]["report_files"])]
+        for p in ev["dev"]["report_files"][:15]:
+            L.append("- `%s`" % p)
+    L += ["", "### 工作区留痕（当天有改动）", ""]
+    if ev["dev"]["workspace"]:
+        L.append(_table([("任务目录", False), ("当天文件", True), ("缺陷单", False)],
+                        [[w["task"], str(w["files_today"]), ",".join(w["defect"]) or "-"]
+                         for w in ev["dev"]["workspace"]]))
+    else:
+        L.append("（无）")
+    L += ["", "## 五、生产侧（产出了什么）", ""]
+    p = ev["prod"]
+    for key, name in (("backtests", "回测产物 `报告\\回测\\`"), ("alpha_runs", "因子 run `报告\\因子\\`")):
+        if p[key]:
+            L.append("**%s**：%s" % (name, "、".join("%s（%d 文件）" % (x["dir"], x["files_today"])
+                                                   for x in p[key][:10])))
+        else:
+            L.append("**%s**：当天无" % name)
+    if p["live_orders"]:
+        L.append("**实盘操作单**：" + "、".join("`%s`" % x for x in p["live_orders"][:10]))
+    else:
+        L.append("**实盘操作单**：当天无（`apps\\live\\data\\reports\\<账本>\\<日期>\\操作单.json`）")
+    if p["kb_advice"]:
+        L.append("**知识库建议台账**：%d 条 —— %s" % (len(p["kb_advice"]),
+                 "、".join(x["file"] for x in p["kb_advice"][:10])))
+    else:
+        L.append("**知识库建议台账**：当天无")
+    L += ["", "## 六、我犯的错 / 遇到的问题（**老板 2026-10-14 明确要求的重点**）", ""]
+    mk = ev.get("mistakes") or {}
+    retry = mk.get("retry") or []
+    corr = mk.get("corrections") or []
+    tf = mk.get("tool_fail") or []
+    L.append("- 工具调用失败（台账口径，**只覆盖 ptc 来源**）：**%d** 条%s"
+             % (len(tf), "" if tf else " ✓"))
+    for x in tf[:12]:
+        L.append("    - `%s` %s ｜ %s" % (x["tool"], x["when"], (x["what"] or "")[:110]))
+    L.append("- **反复重试/反复读同一处**（同一调用**完整参数一致** ≥3 次 ⇒ 返工、卡住，或**该固化成"
+             "脚本·技能·插件**）：**%d** 组" % len(retry))
+    for x in retry[:12]:
+        L.append("    - `%s`×%d ｜ %s" % (x["tool"], x["n"], (x["args_head"] or "")[:110]))
+    L.append("- **用户纠正信号**（启发式；新 %d / 共 %d）—— 逐条人工确认，别当成结论："
+             % (sum(1 for x in corr if x.get("new")), len(corr)))
+    for x in corr[:12]:
+        L.append("    - %s%s ｜ %s" % ("🆕 " if x.get("new") else "", x["session"], (x["excerpt"] or "")[:130]))
+    for n in (mk.get("notes") or []):
+        L.append("")
+        L.append("> ⚠️ " + n)
+    L += ["", "## 七、白天没做完的事（遗留项）", ""]
+    td = ev.get("todos") or []
+    if td:
+        L.append("**未完成 todo %d 条**（取每段会话**最后一次** todo_write 的状态；`new=false` = 之前已报过）" % len(td))
+        L.append(_table([("会话", False), ("状态", False), ("新", False), ("内容", False)],
+                        [[x["session"], x["status"], "🆕" if x.get("new") else "", (x["content"] or "")[:70]]
+                         for x in td[:20]]))
+    else:
+        L.append("**未完成 todo**：无 ✓（或当天没建过 todo）")
+    L += ["", "## 八、模块级健康（系统各块）", ""]
+    mod = ev.get("modules") or {}
+    st = mod.get("status")
+    if st and st.get("sections"):
+        bad = [s for s in st["sections"] if (s.get("status") or "") != "ok"]
+        L.append("`md_tools status`（基准日 %s）：**%d 节，非 ok %d 节**"
+                 % (st.get("basis"), len(st["sections"]), len(bad)))
+        L.append(_table([("节", False), ("状态", False), ("最新", False), ("说明", False)],
+                        [[s.get("name"), s.get("status"), str(s.get("latest") or "-"),
+                          (s.get("note") or "")[:60]] for s in st["sections"]]))
+    else:
+        L.append("`md_tools status`：**未取得**（%s）" % ((st or {}).get("error") or "未跑"))
+    gate = mod.get("gate") or {}
+    L.append("")
+    L.append("**当天质检/门禁类命令**：共 %d 次运行；**报红的域**：%s"
+             % (gate.get("n_runs", 0),
+                "、".join("%s×%d" % (k, n) for k, n, _t in (gate.get("red") or [])[:12]) or "无 ✓"))
+    L += ["", "## 九、技能与 harness（触发面 / 预设 / 插件）", ""]
+    har = ev.get("harness") or {}
+    used = har.get("skills_used") or {}
+    avail = har.get("skills_available") or []
+    L.append("- **技能调用**（轨迹里的 `skill` 工具）：%s"
+             % ("、".join("%s×%d" % (k, v) for k, v in sorted(used.items(), key=lambda x: -x[1])) or "当天没调任何技能"))
+    L.append("- 在册技能 **%d** 个；当天**未触发** %d 个（不代表有问题 —— 但连续多天未触发就该考虑退役/合并）：%s"
+             % (len(avail), len(har.get("skills_unused") or []),
+                "、".join((har.get("skills_unused") or [])[:18])))
+    pc = har.get("preset_check")
+    if pc and pc.get("facts"):
+        f = pc["facts"]
+        L.append("- **预设体检** rc=%s ｜ problems=%s ｜ dev %s 行/persona %s 字；prod %s 行/persona %s 字；patch %s B"
+                 % (pc.get("rc"), pc.get("problems") or "无",
+                    (f.get("preset:dev") or {}).get("rows"), (f.get("preset:dev") or {}).get("persona_chars"),
+                    (f.get("preset:prod") or {}).get("rows"), (f.get("preset:prod") or {}).get("persona_chars"),
+                    f.get("bytes:cordis.patch.yml")))
+    else:
+        L.append("- **预设体检**：未取得（%s）" % ((pc or {}).get("error") or "未跑"))
+    if har.get("profile_bundles") is not None:
+        L.append("- profile 声明的 bundles（%d）：%s"
+                 % (len(har["profile_bundles"]), "、".join(har["profile_bundles"])))
+    pt = har.get("patch")
+    if pt:
+        L.append("- 预设源码指纹：`%s` %s B ｜ sha1[:12]=%s ｜ mtime %s"
+                 % (pt.get("path"), pt.get("bytes"), pt.get("sha1_12"), pt.get("mtime_day")))
+    L += ["", "## 十、缺陷单（生产 → 开发的输入）", ""]
+    if ev["defects"]:
+        for x in ev["defects"][:20]:
+            L.append("- %s `%s` ｜ %s" % ("🆕" if x["on_day"] else "  ", x["path"], x["title"]))
+    else:
+        L.append("（近 30 天无缺陷单）")
+    L += ["", "## 十一、已知异常登记（**已见过**，别当新缺陷重复报）", ""]
+    if ev["known_anomalies"]:
+        for x in ev["known_anomalies"]:
+            L.append("- `%s` [%s] %s（判据：%s）" % (x["id"], x["status"], x["what"], x["judge"]))
+    else:
+        L.append("（空）")
+    L += ["", "## 十二、改进台账（闭环检查）", ""]
+    imp = ev["improvements"]
+    if imp["open"]:
+        L.append("**未闭环 %d 条**（逾期 ≥%d 天：%d）" % (imp["n_open"], OVERDUE_DAYS, len(imp["overdue"])))
+        L.append(_table([("id", False), ("登记", False), ("模式", False), ("严重度", False), ("标题", False)],
+                        [[x.get("id"), x.get("date"), x.get("mode"), x.get("severity") or "-",
+                          (x.get("title") or "")[:60]] for x in imp["open"][:20]]))
+    else:
+        L.append("**未闭环**：无 ✓")
+    if imp["bad"]:
+        L.append("")
+        L.append("🔴 **台账结构问题**（体检会判红）：" + "；".join(imp["bad"][:5]))
+    L += ["", "## 十三、本证据包看不到的（诚实边界）", ""]
+    for x in ev["gaps"]:
+        L.append("- " + x)
+    return "\n".join(L) + "\n"
+
+
+def write_evidence(root: Path, ev: dict) -> tuple:
+    day_dir = root / REPORT_SUB / ev["date"]
+    day_dir.mkdir(parents=True, exist_ok=True)
+    jp, mp = day_dir / "证据.json", day_dir / "证据.md"
+    jp.write_text(json.dumps(ev, ensure_ascii=False, indent=1), encoding="utf-8")
+    mp.write_text(render_evidence_md(ev), encoding="utf-8")
+    return jp, mp
+
+
+# ---------------------------------------------------------------- ⑦ 子命令
+def cmd_日报(root: Path, a) -> int:
+    d = getattr(a, "date", "") or (_today() - timedelta(days=1)).isoformat()
+    if not DAY_RE.match(d):
+        print("bad_args: --date 必须是 YYYY-MM-DD（实得 %r）" % d, file=sys.stderr)
+        if getattr(a, "json", False):
+            _env("复盘 日报", False, {}, code="bad_args", msg="--date 格式错")
+        return 2
+    seen_doc = _seen_load(root)
+    ev = build_evidence(root, d, Path(getattr(a, "vault", DEFAULT_VAULT)),
+                        external=not getattr(a, "no_external", False), seen=seen_doc)
+    # ⚠️ 先判"这天有没有活动"，**再**决定落不落盘：空日不落证据文件
+    #    （否则会给 freshness 判据留下一份"有证据、没判断"的空壳，把判据搞脏）
+    if ev["activity"]["n_ops"] == 0 and ev["activity"]["n_runs"] == 0:
+        print("rejected: %s 没有任何活动记录（logs\\%s 无内容）—— 确认日期/机器是否开着" % (d, d),
+              file=sys.stderr)
+        if getattr(a, "json", False):
+            _env("复盘 日报", False, ev, code="rejected", msg="该日无活动记录")
+        return 1
+    if not getattr(a, "no_write", False):
+        jp, mp = write_evidence(root, ev)
+        # ⚠️ 只有**真落盘**时才推进"已报过"水位：干跑不许推进（同 回看.py 的教训：
+        #    `--dry-run` 忘了传 ⇒ 13,323 条操作被永久跳过）
+        _seen_save(root, seen_doc)
+    else:
+        jp = mp = Path("(no-write)")
+    if not getattr(a, "json", False):
+        print(render_evidence_md(ev))
+        print("证据包已落盘：")
+        print("  机器：%s" % jp)
+        print("  人读：%s" % mp)
+    else:
+        _env("复盘 日报", True, {"date": d, "evidence_json": str(jp), "evidence_md": str(mp),
+                                 "scale": (ev.get("scale") or {}).get("level"),
+                                 "activity": ev["activity"], "improvements": {
+                                     "n_open": ev["improvements"]["n_open"],
+                                     "overdue": ev["improvements"]["overdue"]},
+                                 "mistakes": {"tool_fail": len((ev.get("mistakes") or {}).get("tool_fail") or []),
+                                              "retry": len((ev.get("mistakes") or {}).get("retry") or []),
+                                              "corrections": len((ev.get("mistakes") or {}).get("corrections") or [])},
+                                 "todos_open": len(ev.get("todos") or [])})
+    return 0
+
+
+def _next_id(items: list, d: str) -> str:
+    n = 0
+    for x in items:
+        m = re.match(r"^IMP-(\d{8})-(\d+)$", str(x.get("id") or ""))
+        if m and m.group(1) == d.replace("-", ""):
+            n = max(n, int(m.group(2)))
+    return "IMP-%s-%02d" % (d.replace("-", ""), n + 1)
+
+
+def cmd_台账(root: Path, a) -> int:
+    items, bad = ledger_load(root)
+    act = getattr(a, "action", "") or ""
+    if act == "add":
+        miss = [k for k, v in (("title", a.title), ("action", a.action_txt), ("accept", a.accept))
+                if not str(v or "").strip()]
+        if miss or a.mode not in ("dev", "prod", "both"):
+            msg = ("缺必填：" + ",".join(miss)) if miss else "mode 必须是 dev|prod|both"
+            print("bad_args: %s" % msg, file=sys.stderr)
+            if getattr(a, "json", False):
+                _env("复盘 台账 add", False, {}, code="bad_args", msg=msg)
+            return 2
+        d = getattr(a, "date", "") or _today().isoformat()
+        if not DAY_RE.match(d):
+            print("bad_args: --date 必须是 YYYY-MM-DD", file=sys.stderr)
+            return 2
+        sev = getattr(a, "severity", "") or "mid"
+        if sev not in ("high", "mid", "low"):
+            print("bad_args: --severity 必须是 high|mid|low", file=sys.stderr)
+            return 2
+        rec = {"id": _next_id(items, d), "created": _now_iso(), "date": d, "mode": a.mode,
+               "severity": sev, "title": a.title.strip(), "evidence": (getattr(a, "evidence", "") or "").strip(),
+               "action": a.action_txt.strip(), "accept": a.accept.strip(),
+               "ref": (getattr(a, "ref", "") or "").strip(), "status": "open", "note": "", "closed": ""}
+        items.append(rec)
+        ledger_save(root, items)
+        ledger_render(root, items)
+        if getattr(a, "json", False):
+            _env("复盘 台账 add", True, rec)
+        else:
+            print("已登记改进项 %s（%s / %s）" % (rec["id"], rec["mode"], rec["severity"]))
+            print("  标题：%s" % rec["title"])
+            print("  验收：%s" % rec["accept"])
+        return 0
+    if act in ("close", "drop"):
+        tid = getattr(a, "id", "") or ""
+        hit = next((x for x in items if x.get("id") == tid), None)
+        if hit is None:
+            print("rejected: 台账里没有 id=%s" % tid, file=sys.stderr)
+            if getattr(a, "json", False):
+                _env("复盘 台账 %s" % act, False, {}, code="rejected", msg="id 不存在：%s" % tid)
+            return 1
+        if hit.get("status") != "open":
+            print("rejected: %s 已是 %s（不许静默改写历史）" % (tid, hit.get("status")), file=sys.stderr)
+            if getattr(a, "json", False):
+                _env("复盘 台账 %s" % act, False, {}, code="rejected", msg="状态已是 %s" % hit.get("status"))
+            return 1
+        note = (getattr(a, "note", "") or "").strip()
+        why = (getattr(a, "why", "") or "").strip()
+        if act == "close" and not note:
+            print("bad_args: close 必须给 --note（闭环证据）", file=sys.stderr)
+            return 2
+        if act == "drop" and not why:
+            print("bad_args: drop 必须给 --why（理由）", file=sys.stderr)
+            return 2
+        hit["status"] = "done" if act == "close" else "dropped"
+        hit["note"] = note or why
+        hit["closed"] = _now_iso()
+        ledger_save(root, items)
+        ledger_render(root, items)
+        if getattr(a, "json", False):
+            _env("复盘 台账 %s" % act, True, hit)
+        else:
+            print("%s → %s（%s）" % (tid, hit["status"], hit["note"][:60]))
+        return 0
+    if act == "list":
+        rows = [[x.get("id"), x.get("date"), x.get("mode"), x.get("severity") or "-",
+                 (x.get("title") or "")[:50], x.get("status")] for x in items]
+        if getattr(a, "open_only", False):
+            rows = [r for r in rows if r[5] == "open"]
+        rows = rows[: (getattr(a, "limit", 0) or 40)]
+        if not getattr(a, "json", False):
+            print("改进台账：%s" % ledger_path(root))
+            print(_table([("id", False), ("登记", False), ("模式", False), ("严重度", False),
+                          ("标题", False), ("状态", False)], rows) if rows else "（空）")
+            if bad:
+                print("⚠️ 台账结构问题：%s" % "；".join(bad[:5]))
+        else:
+            _env("复盘 台账 list", True, {"n": len(items), "shown": len(rows), "bad": bad, "items": items})
+        return 0
+    print("bad_args: 台账 需要 add|list|close|drop", file=sys.stderr)
+    return 2
+
+
+# ---------------------------------------------------------------- ⑧ 体检（门禁入口）
+def check_freshness(root: Path, days: int = 3) -> dict:
+    """**最新一个有活动的工作日**必须有判断篇（`报告\\复盘\\<D>\\复盘.md`）。
+
+    为什么这样定口径（防假红，同 `日志质检` O1 的思路）：机器没开/没人用 ⇒ 没有 logs 目录 ⇒
+    **不报**（否则长期误报会训练人忽略告警）；但只要有活动，夜间复盘就必须真的发生过。
+    更早的日子缺判断篇只 WARN（补历史不该堵住今天）。
+    """
+    today = _today()
+    act, fails, warns = [], [], []
+    for k in range(1, days + 1):
+        d = (today - timedelta(days=k)).isoformat()
+        ld = root / "logs" / d
+        if ld.is_dir() and any(f for f in ld.glob("*.jsonl") if f.stat().st_size > 0):
+            act.append(d)
+    act.sort(reverse=True)
+    for i, d in enumerate(act):
+        day_dir = root / REPORT_SUB / d
+        miss = [n for n in ("复盘.md", "证据.md", "证据.json") if not (day_dir / n).is_file()]
+        if not miss:
+            continue
+        txt = "%s 缺 %s" % (d, "、".join(miss))
+        (fails if i == 0 else warns).append(txt)
+    return {"activity_days": act, "fails": fails, "warns": warns}
+
+
+def cmd_体检(root: Path, a, with_self_test: bool = True) -> int:
+    days = int(getattr(a, "days", 3) or 3)
+    fails, warns = [], []
+    # ⚠️ 自检里会调本函数（要验"缺判断篇必须红"）⇒ 必须可关掉内嵌自检，否则**互递归**。
+    #    门禁入口（CLI）缺省 True：判据既要"脚本自身没错"，也要"日报真的在跑"。
+    # 静音：自检夹具里的子命令会 print（会污染门禁「结论」列 —— 2026-10-14 实测，门禁那行显示成
+    # 夹具里那句 "rejected: …无活动"，而不是本域的判读）
+    if with_self_test:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            st_rc, st_fail = self_test()[:2]
+    else:
+        st_rc, st_fail = 0, []
+    if st_rc != 0:
+        fails.append("自检 %d 项不过：%s" % (len(st_fail), "；".join(st_fail[:4])))
+    fr = check_freshness(root, days)
+    fails += ["最新有活动日（%s）的判断篇/证据包缺失：%s" % (fr["activity_days"][0] if fr["activity_days"] else "-", x)
+              for x in fr["fails"]]
+    warns += fr["warns"]
+    items, bad = ledger_load(root)
+    if bad:
+        fails.append("改进台账结构问题：%s" % "；".join(bad[:5]))
+    n_open = sum(1 for x in items if x.get("status") == "open")
+    info = {"root": str(root), "self_test": {"rc": st_rc, "fails": st_fail},
+            "freshness": fr, "ledger": {"n": len(items), "n_open": n_open, "bad": bad},
+            "activity_days_checked": days}
+    if getattr(a, "json", False):
+        _env("复盘 体检", not fails, info, code="rejected", msg="；".join(fails[:3]))
+    else:
+        print("复盘域体检（自检 + 判断篇新鲜度 + 台账结构）")
+        print("  ① 夹具自检：%s" % ("PASS" if st_rc == 0 else "FAIL"))
+        print("  ② 有活动的日（近 %d 天）：%s" % (days, "、".join(fr["activity_days"]) or "无"))
+        print("     判断篇缺失：%s" % ("无" if not fr["fails"] and not fr["warns"]
+                                    else "；".join(fr["fails"] + fr["warns"])))
+        print("  ③ 改进台账：%d 条（未闭环 %d）｜结构：%s"
+              % (len(items), n_open, "OK" if not bad else "；".join(bad[:3])))
+        print("判读：%s" % ("PASS" if not fails else "FAIL"))
+        for f in fails:
+            print("  ✗ " + f)
+        for w in warns:
+            print("  ⚠ " + w)
+        if fails:
+            print("\n修法：缺判断篇 ⇒ 跑 `%PY% scripts\\v2\\复盘.py 日报` 再让复盘会话写 `报告\\复盘\\<D>\\复盘.md`；")
+            print("      台账坏行 ⇒ 用 `复盘.py 台账 list` 看是哪一行（坏行必须手工修，脚本不猜）。")
+    return 0 if not fails else 1
+
+
+# ---------------------------------------------------------------- ⑨ 自检
+def _mklog(p: Path, recs: list) -> None:
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in recs), encoding="utf-8")
+
+
+def _touch(p: Path, d: str, hhmm: str = "12:00") -> None:
+    """把文件 mtime 设成指定日（夹具要测"当天有改动"这类判据，不能用"刚刚"）。"""
+    dt = datetime.strptime("%s %s" % (d, hhmm), "%Y-%m-%d %H:%M").replace(tzinfo=CST)
+    os.utime(p, (dt.timestamp(), dt.timestamp()))
+
+
+def _fixture(root: Path) -> tuple:
+    """造一个最小真仓结构（夹具）→ (D, D+1)。"""
+    d0 = _today() - timedelta(days=1)
+    D, D1 = d0.isoformat(), _today().isoformat()
+    ms0 = datetime.strptime(D + " 09:00", "%Y-%m-%d %H:%M").replace(tzinfo=CST).timestamp() * 1000
+    ms1 = ms0 + 3 * 3600 * 1000
+    _mklog(root / "logs" / D / ("%s-100000-1-演示脚本.jsonl" % D.replace("-", "")), [
+        {"schema": 1, "ts": D + "T10:00:00.000+08:00", "level": "INFO", "logger": "演示脚本",
+         "event": "run.start", "msg": "开始", "run_id": "r-ok", "seq": 1, "data": {"argv": []}},
+        {"schema": 1, "ts": D + "T10:00:01.000+08:00", "level": "INFO", "logger": "演示脚本",
+         "event": "run.finish", "msg": "结束 rc=0", "run_id": "r-ok", "seq": 2, "rc": 0, "dur_ms": 1000},
+    ])
+    _mklog(root / "logs" / D / ("%s-110000-2-坏脚本.jsonl" % D.replace("-", "")), [
+        {"schema": 1, "ts": D + "T11:00:00.000+08:00", "level": "INFO", "logger": "坏脚本",
+         "event": "run.start", "msg": "开始", "run_id": "r-bad", "seq": 1},
+        {"schema": 1, "ts": D + "T11:00:02.000+08:00", "level": "ERROR", "logger": "坏脚本",
+         "event": "error", "msg": "炸了", "run_id": "r-bad", "seq": 2, "err": {"type": "X", "msg": "炸了", "tb": ""}},
+        {"schema": 1, "ts": D + "T11:00:02.100+08:00", "level": "INFO", "logger": "坏脚本",
+         "event": "run.finish", "msg": "结束 rc=1", "run_id": "r-bad", "seq": 3, "rc": 1, "dur_ms": 2100},
+    ])
+    _mklog(root / "logs" / D / ("%s-120000-3-崩溃.jsonl" % D.replace("-", "")), [
+        {"schema": 1, "ts": D + "T12:00:00.000+08:00", "level": "INFO", "logger": "崩溃",
+         "event": "run.start", "msg": "开始", "run_id": "r-crash", "seq": 1},
+    ])
+    ops = [
+        {"schema": 1, "ts": D + "T13:00:00.000+08:00", "level": "INFO", "logger": "回看", "event": "op.call",
+         "msg": "edit scripts/v2/demo.py", "run_id": "r-ops", "seq": 1,
+         "data": {"source": "dsh", "session": "session-aaa", "tool": "edit", "ok": True, "op_ts": D + "T13:00:00.000+08:00",
+                  "args": {"file_path": str(root / "scripts" / "v2" / "demo.py"), "old_string_chars": 1}, "result": "ok"}},
+        {"schema": 1, "ts": D + "T13:05:00.000+08:00", "level": "INFO", "logger": "回看", "event": "op.call",
+         "msg": "pwsh 不存在的命令", "run_id": "r-ops", "seq": 2,
+         "data": {"source": "dsh", "session": "session-aaa", "tool": "pwsh", "ok": False, "op_ts": D + "T13:05:00.000+08:00",
+                  "args": {"command": "nosuchcmd"}, "result": "not recognized"}},
+        {"schema": 1, "ts": D + "T14:00:00.000+08:00", "level": "INFO", "logger": "回看", "event": "op.call",
+         "msg": "write 工作区产出", "run_id": "r-ops", "seq": 3,
+         "data": {"source": "dsh", "session": "session-bbb", "tool": "write", "ok": True, "op_ts": D + "T14:00:00.000+08:00",
+                  "args": {"file_path": str(root / "工作区" / "演示任务_20260101" / "产出.md")}, "result": "ok"}},
+        {"schema": 1, "ts": D + "T14:10:00.000+08:00", "level": "INFO", "logger": "回看", "event": "op.call",
+         "msg": "边界外操作（属次日）", "run_id": "r-ops", "seq": 4,
+         "data": {"source": "dsh", "session": "session-bbb", "tool": "read", "ok": True, "op_ts": D1 + "T00:10:00.000+08:00",
+                  "args": {"file_path": str(root / "AGENTS.md")}, "result": "ok"}},
+    ]
+    _mklog(root / "logs" / D / ("%s-140000-4-回看.jsonl" % D.replace("-", "")), ops)
+    # 乱序落盘：op_ts 属 D，但写在 D+1 的目录里（必须也计入）
+    _mklog(root / "logs" / D1 / ("%s-000500-5-回看.jsonl" % D1.replace("-", "")),
+           [dict(ops[2], seq=1, data=dict(ops[2]["data"], op_ts=D + "T23:30:00.000+08:00",
+                                          session="session-aaa"))])
+    # 会话归档（模式标签：selected 权威 / session 快照带 *）
+    (root / "dsh_sessions").mkdir(parents=True, exist_ok=True)
+    (root / "dsh_sessions" / "状态.json").write_text(json.dumps({"last_run": D1 + "T00:30:00+08:00", "sessions": {
+        "x1": {"id": "session-aaa", "cwd": str(root), "createdAt": ms0, "preset": "dev", "preset_source": "selected",
+               "title": "开发会话", "n_user": 3, "n_asst": 5, "n_call": 9, "n_ptc": 4, "topcall_tools": {"edit": 2},
+               "tmin": ms0, "tmax": ms1},
+        "x2": {"id": "session-bbb", "cwd": str(root), "createdAt": ms0, "preset": "prod", "preset_source": "selected",
+               "title": "生产会话", "n_user": 2, "n_asst": 4, "n_call": 6, "n_ptc": 3, "topcall_tools": {"write": 1},
+               "tmin": ms0, "tmax": ms1},
+        "x3": {"id": "ccc", "cwd": str(root), "createdAt": ms0, "preset": "ptc", "preset_source": "session",
+               "title": "PTC 会话", "n_user": 1, "n_asst": 1, "n_call": 1, "n_ptc": 0, "topcall_tools": {},
+               "tmin": ms0, "tmax": ms1},
+    }}, ensure_ascii=False), encoding="utf-8")
+    # 轨迹归档（全量调用，含窗口外的一条：必须不计入）
+    tr = root / "dsh_sessions" / "轨迹"
+    tr.mkdir(parents=True, exist_ok=True)
+    t0 = datetime.strptime(D + " 10:00", "%Y-%m-%d %H:%M").replace(tzinfo=CST).timestamp() * 1000
+    t_out = datetime.strptime(D1 + " 09:00", "%Y-%m-%d %H:%M").replace(tzinfo=CST).timestamp() * 1000
+    (tr / "session-aaa.jsonl").write_text("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in [
+        {"session": "session-aaa", "time": t0, "kind": "call", "name": "pwsh", "args": '{"command":"ls"}'},
+        {"session": "session-aaa", "time": t0 + 60000, "kind": "call", "name": "edit",
+         "args": json.dumps({"file_path": str(root / "scripts" / "v2" / "demo2.py")}, ensure_ascii=False)},
+        {"session": "session-aaa", "time": t_out, "kind": "call", "name": "read", "args": "{}"},
+    ]), encoding="utf-8")
+    # 错误面/遗留/技能：3 次同命令（重试）+ 1 次 skill + 1 次 todo_write（1 条未完成）
+    _mklog(root / "logs" / D / ("%s-150000-6-回看.jsonl" % D.replace("-", "")), [
+        {"schema": 1, "ts": D + "T15:00:%02d.000+08:00" % i, "level": "INFO", "logger": "回看",
+         "event": "op.call", "msg": "pwsh 同一条命令", "run_id": "r-fl", "seq": i,
+         "data": {"source": "dsh", "session": "session-aaa", "tool": "pwsh", "ok": True,
+                  "op_ts": D + "T15:00:%02d.000+08:00" % i,
+                  "args": {"command": "python -m strategy backtest --strategy X"}, "result": "ok"}}
+        for i in (1, 2, 3)])
+    (tr / "session-aaa.jsonl").write_text(
+        (tr / "session-aaa.jsonl").read_text(encoding="utf-8") + "".join(
+            json.dumps(x, ensure_ascii=False) + "\n" for x in [
+                {"session": "session-aaa", "time": t0 + 120000, "kind": "call", "name": "skill",
+                 "args": json.dumps({"name": "dev-mode"}, ensure_ascii=False)},
+                {"session": "session-aaa", "time": t0 + 180000, "kind": "call", "name": "todo_write",
+                 "args": json.dumps({"todos": [
+                     {"content": "收尾：把 X 判据补上", "status": "pending"},
+                     {"content": "侦察", "status": "completed"}]}, ensure_ascii=False)},
+                {"session": "session-aaa", "time": t0 + 240000, "kind": "call", "name": "pwsh",
+                 "args": json.dumps({"command": "python -m strategy backtest --strategy X"}, ensure_ascii=False)},
+                {"session": "session-aaa", "time": t0 + 300000, "kind": "call", "name": "pwsh",
+                 "args": json.dumps({"command": "python -m strategy backtest --strategy X"}, ensure_ascii=False)},
+                {"session": "session-aaa", "time": t0 + 360000, "kind": "call", "name": "pwsh",
+                 "args": json.dumps({"command": "python -m strategy backtest --strategy X"}, ensure_ascii=False)},
+            ]), encoding="utf-8")
+    # 对话归档（纠正信号）：一条真纠正 + 一条**只出现在 system-reminder 里**的（不许算）
+    (root / "dsh_sessions" / "对话").mkdir(parents=True, exist_ok=True)
+    (root / "dsh_sessions" / "对话" / "session-aaa.md").write_text(
+        "# 夹具会话\n\n## 对话记录\n\n### 用户\n你搞错了，我说的是另一个口径\n\n### 助手\n收到\n\n"
+        "### 用户\n<system-reminder>不要用这个工具</system-reminder>\n好的，继续\n", encoding="utf-8")
+    sk = root / ".agents" / "skills"
+    for nm in ("dev-mode", "unused-skill"):
+        (sk / nm).mkdir(parents=True, exist_ok=True)
+        (sk / nm / "SKILL.md").write_text("# %s\n" % nm, encoding="utf-8")
+    # 工作区 + 缺陷单 + 已知异常 + 机械台账
+    ws = root / "工作区" / ("演示任务_%s" % D.replace("-", ""))
+    ws.mkdir(parents=True, exist_ok=True)
+    (ws / ("缺陷单_演示缺陷_%s.md" % D.replace("-", ""))).write_text("# 缺陷：演示用的假缺陷\n\n现象...\n", encoding="utf-8")
+    (ws / "交付物.md").write_text("# 交付\n", encoding="utf-8")
+    for f in ws.iterdir():
+        _touch(f, D, "16:00")
+    (root / "_state" / "判据").mkdir(parents=True, exist_ok=True)
+    (root / "_state" / "判据" / "已知异常.json").write_text(json.dumps(
+        {"schema": 1, "items": [{"id": "KE-000", "现象": "夹具假异常", "状态": "open", "判据": "复盘域"}]},
+        ensure_ascii=False), encoding="utf-8")
+    (root / "_state" / "日更").mkdir(parents=True, exist_ok=True)
+    mech = root / "_state" / "日更" / ("机械_main_%s.json" % D.replace("-", ""))
+    mech.write_text(json.dumps(
+        {"schema": 1, "day": D, "phase": "main", "verdict": "FAIL", "ok": False, "elapsed_s": 12.5,
+         "steps": [{"id": "f1"}, {"id": "f2"}], "failed": ["f2"], "failed_critical": ["f2"]},
+        ensure_ascii=False), encoding="utf-8")
+    _touch(mech, D, "17:30")
+    # 生产侧产物
+    bt = root / "报告" / "回测" / "demo_strategy"
+    bt.mkdir(parents=True, exist_ok=True)
+    (bt / "NOTES.md").write_text("# demo\n", encoding="utf-8")
+    _touch(bt / "NOTES.md", D, "18:00")
+    lo = root / "apps" / "live" / "data" / "reports" / "主账户" / D
+    lo.mkdir(parents=True, exist_ok=True)
+    (lo / "操作单.json").write_text('{"schema":1}', encoding="utf-8")
+    adv = root / "vault" / "90-日志" / "建议"
+    adv.mkdir(parents=True, exist_ok=True)
+    (adv / ("%s-600000.SH-1.json" % D)).write_text(json.dumps(
+        {"schema": 1, "code": "600000.SH", "dir": "long"}, ensure_ascii=False), encoding="utf-8")
+    return D, D1
+
+
+def self_test() -> tuple:
+    """夹具负例自证 —— **不碰真库**（--root 走临时目录）。→ (rc, fails, n_checks)"""
+    tmp = Path(tempfile.mkdtemp(prefix="复盘自检_"))
+    fails: list = []
+    n = 0
+
+    def chk(name: str, cond: bool, detail: str = "") -> None:
+        nonlocal n
+        n += 1
+        if not cond:
+            fails.append("%s%s" % (name, ("（%s）" % detail) if detail else ""))
+
+    try:
+        D, D1 = _fixture(tmp)
+        root = tmp
+        ev = build_evidence(root, D, tmp / "vault")
+        # ① 运行账本：rc≠0 与未收尾都被抓到
+        chk("① rc≠0 必须进 failed", any(r.get("command") == "坏脚本" for r in ev["runs"]["failed"]),
+            json.dumps(ev["runs"]["failed"], ensure_ascii=False)[:200])
+        chk("① 未收尾必须进 unfinished", any(r.get("command") == "崩溃" for r in ev["runs"]["unfinished"]))
+        chk("① ERROR 事件被抓到", ev["runs"]["n_errors"] >= 1)
+        # ② 操作按模式分组 + 边界（夹具：edit + 失败 pwsh + 跨目录乱序 write + 3 条重试 pwsh = 开发 6）
+        chk("② 开发模式操作数 = 6", ev["modes"].get("开发", {}).get("n") == 6,
+            str({k: v.get("n") for k, v in ev["modes"].items()}))
+        chk("② 生产模式操作数 = 1", ev["modes"].get("生产", {}).get("n") == 1)
+        chk("② 窗口外（次日 00:10）的 op 不得计入", ev["activity"]["n_ops"] == 7,
+            "n_ops=%s" % ev["activity"]["n_ops"])
+        chk("② 失败操作被抓到", ev["modes"].get("开发", {}).get("fail") == 1)
+        # ②b 轨迹（全量调用）：按调用时刻算，窗口外的一条必须排除（夹具：2 原有 + 5 新增 = 7）
+        chk("②b 轨迹调用按天计数（窗口外不计）",
+            ev["activity"]["n_trace_calls"] == 7 and ev["modes"]["开发"]["n_calls"] == 7,
+            "trace=%s modes=%s" % (ev["activity"]["n_trace_calls"],
+                                   {k: v.get("n_calls") for k, v in ev["modes"].items()}))
+        chk("②b 会话行的轨迹调用数进了归档视图", ev["sessions"]["开发"]["n_calls"] == 7)
+        # ③ 系统本体改动按模式归属（台账来源 + 轨迹来源都算）
+        chk("③ 开发侧系统文件被抓到（台账来源）", "scripts/v2/demo.py" in ev["dev"]["system_files"],
+            str(ev["dev"]["system_files"]))
+        chk("③ 开发侧系统文件被抓到（轨迹来源）", "scripts/v2/demo2.py" in ev["dev"]["system_files"],
+            str(ev["dev"]["system_files"]))
+        # ④ 模式标签：ptc 不许当"未选"，快照值带 *
+        chk("④ PTC 必须显示为 PTC*（不是未选/占位）", "PTC*" in ev["sessions"], str(list(ev["sessions"])))
+        # ⑤ 缺陷单 / 已知异常 / 机械台账
+        chk("⑤ 缺陷单被发现", any("缺陷单_演示缺陷" in x["path"] for x in ev["defects"]))
+        chk("⑤ 已知异常登记被读入", ev["known_anomalies"][0]["id"] == "KE-000")
+        chk("⑤ 机械台账 verdict 被读入", ev["machine"] and ev["machine"][0]["verdict"] == "FAIL")
+        # ⑥ 生产侧：回测产物 / 操作单 / 知识库建议
+        chk("⑥ 回测产物被发现", any(x["dir"] == "demo_strategy" for x in ev["prod"]["backtests"]))
+        chk("⑥ 实盘操作单被发现", any("操作单.json" in x for x in ev["prod"]["live_orders"]))
+        chk("⑥ 知识库建议台账被发现", len(ev["prod"]["kb_advice"]) == 1, str(ev["prod"]["kb_advice"]))
+        chk("⑥ 工作区留痕（当天改动）被发现",
+            any(w["task"].startswith("演示任务") and w["files_today"] >= 2 for w in ev["dev"]["workspace"]),
+            str(ev["dev"]["workspace"]))
+        # ⑦ 渲染 + 落盘
+        md = render_evidence_md(ev)
+        chk("⑦ 人读证据包含关键节", all(k in md for k in ("读数", "运行账本", "改进台账", "看不到的")))
+        jp, mp = write_evidence(root, ev)
+        chk("⑦ 证据包落盘", jp.is_file() and mp.is_file())
+
+        # ⑧ 台账：add 缺必填 ⇒ bad_args 且不落盘
+        before = ledger_path(root).exists()
+        ns = argparse.Namespace(action="add", mode="dev", title="缺验收", action_txt="做点事",
+                                accept="", evidence="", ref="", severity="mid", date=D, json=True)
+        rc = cmd_台账(root, ns)
+        chk("⑧ add 缺 --accept ⇒ rc=2 且不落盘", rc == 2 and ledger_path(root).exists() == before)
+        ns2 = argparse.Namespace(action="add", mode="dev", title="夹具改进项", action_txt="改 X",
+                                 accept="跑 复盘.py 体检 rc=0", evidence="证据", ref="scripts/v2/复盘.py",
+                                 severity="high", date=D, json=True)
+        chk("⑧ add 正例 rc=0", cmd_台账(root, ns2) == 0)
+        items, bad = ledger_load(root)
+        chk("⑧ 台账 id 形如 IMP-<日期>-NN 且无坏行",
+            items and re.match(r"^IMP-\d{8}-\d{2}$", items[0]["id"]) and not bad, str(bad))
+        tid = items[0]["id"]
+        chk("⑧ close 缺 --note ⇒ rc=2", cmd_台账(root, argparse.Namespace(
+            action="close", id=tid, note="", why="", json=True)) == 2)
+        chk("⑧ close 未知 id ⇒ rc=1", cmd_台账(root, argparse.Namespace(
+            action="close", id="IMP-19700101-99", note="x", why="", json=True)) == 1)
+        chk("⑧ close 正例 ⇒ status=done", cmd_台账(root, argparse.Namespace(
+            action="close", id=tid, note="已修，判据转绿", why="", json=True)) == 0)
+        items2, _ = ledger_load(root)
+        chk("⑧ close 后状态与闭环时间都落了", items2[0]["status"] == "done" and items2[0]["closed"])
+        chk("⑧ 台账人读视图重生成", (root / REPORT_SUB / LEDGER_MD).is_file())
+        chk("⑧ 重复 close 必须被拒（不许改写历史）", cmd_台账(root, argparse.Namespace(
+            action="close", id=tid, note="再来一次", why="", json=True)) == 1)
+
+        # ⑨ 体检：缺判断篇 ⇒ 红；补上 ⇒ 绿（with_self_test=False：避免自检↔体检互递归）
+        a = argparse.Namespace(days=3, json=True)
+        rc_fail = cmd_体检(root, a, with_self_test=False)
+        chk("⑨ 有活动日缺判断篇 ⇒ 体检 rc=1", rc_fail == 1)
+        (root / REPORT_SUB / D / "复盘.md").write_text("# 判断篇\n", encoding="utf-8")
+        chk("⑨ 判断篇补齐 ⇒ 体检 rc=0", cmd_体检(root, a, with_self_test=False) == 0)
+        # ⑩ 台账坏行 ⇒ 体检必须红（否则"静默降级"会从这里爬进来）
+        with ledger_path(root).open("a", encoding="utf-8") as fh:
+            fh.write("{不是 JSON\n")
+        chk("⑩ 台账坏行 ⇒ 体检 rc=1", cmd_体检(root, a, with_self_test=False) == 1)
+        # ⑪ 无活动日不得误报（防长期假红）
+        empty = tmp / "empty"
+        empty.mkdir()
+        chk("⑪ 无活动 ⇒ 体检不因缺日报判红", cmd_体检(empty, a, with_self_test=False) == 0)
+        # ⑫ 日报：无活动日 ⇒ rc=1（rejected，别假装有内容）
+        chk("⑫ 无活动日跑日报 ⇒ rc=1", cmd_日报(empty, argparse.Namespace(
+            date=D, json=True, no_write=True, vault=str(tmp / "vault"))) == 1)
+        # ⑬ 门禁入口必须**默认**带自检（否则判据变成"只查新鲜度"，脚本烂了也不红）
+        import inspect
+        chk("⑬ 体检缺省 with_self_test=True（门禁入口带自检）",
+            inspect.signature(cmd_体检).parameters["with_self_test"].default is True)
+
+        # ⑭ 错误面 / 遗留 / 技能 / harness / 规模（老板 2026-10-14 追加的四个维度）
+        _seen = {"schema": 1, "seen": {}}
+        ev2 = build_evidence(root, D, tmp / "vault", external=False, seen=_seen)
+        mk = ev2.get("mistakes") or {}
+        chk("⑭ 反复重试被抓到（同一条命令 5 次 ⇒ ≥3 组内）",
+            any(x["n"] >= 3 and "strategy backtest" in x["args_head"] for x in (mk.get("retry") or [])),
+            str(mk.get("retry"))[:200])
+        chk("⑭ 用户纠正信号抓到 1 条，且 system-reminder 里那句**不算**",
+            len(mk.get("corrections") or []) == 1
+            and "搞错" in (mk["corrections"][0]["excerpt"] or ""),
+            str(mk.get("corrections"))[:200])
+        chk("⑭ 未完成 todo 被抓到（completed 的不算）",
+            len(ev2.get("todos") or []) == 1 and "收尾" in ev2["todos"][0]["content"],
+            str(ev2.get("todos"))[:200])
+        har2 = ev2.get("harness") or {}
+        chk("⑭ 技能触发面：dev-mode 记为用过，unused-skill 进未用清单",
+            (har2.get("skills_used") or {}).get("dev-mode") == 1
+            and "unused-skill" in (har2.get("skills_unused") or []), str(har2.get("skills_used")))
+        chk("⑭ --no-external 必须**显式记缺口**（不许静默空着）",
+            any("--no-external" in g for g in ((ev2.get("modules") or {}).get("gaps") or []))
+            and any("未跑" in g for g in (har2.get("gaps") or [])),
+            str((ev2.get("modules") or {}).get("gaps")) + str(har2.get("gaps")))
+        chk("⑭ 规模判定：空日=轻量 / 大日=大型",
+            classify_scale({"activity": {"n_trace_calls": 0, "n_ops": 0, "n_sessions_active": 0},
+                            "dev": {}, "machine": []})["level"] == "轻量"
+            and classify_scale({"activity": {"n_trace_calls": 3000}, "dev": {"git": {"commits": []}},
+                                "machine": []})["level"] == "大型")
+        chk("⑭ 水位推进：第二次同 seen 构建时 new 必须为 False（同一句不重复报）",
+            all(not x["new"] for x in (build_evidence(root, D, tmp / "vault", external=False,
+                                                     seen=_seen).get("mistakes") or {}).get("corrections") or []))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return (0 if not fails else 1), fails, n
+
+
+# ---------------------------------------------------------------- main
+def main() -> int:
+    for s in (sys.stdout, sys.stderr):
+        try:
+            s.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:                                               # noqa: BLE001
+            pass
+    ap = argparse.ArgumentParser(description="复盘日报（按日 × 模式复盘 + 改进台账闭环）")
+    ap.add_argument("--root", default=str(DEFAULT_ROOT), help="库根（自检用夹具目录）")
+    ap.add_argument("--vault", default=str(DEFAULT_VAULT), help="投资知识库根")
+    ap.add_argument("--self-test", action="store_true")
+    sub = ap.add_subparsers(dest="sub")
+
+    p = sub.add_parser("日报", help="采集一天的事实 → 证据包")
+    p.add_argument("--date", default="")
+    p.add_argument("--no-write", action="store_true")
+    p.add_argument("--no-external", action="store_true",
+                   help="不跑外部探针（md_tools status / 预设体检）；会在证据里**登记缺口**")
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("台账", help="改进项台账（闭环）")
+    nest = p.add_subparsers(dest="action")
+    q = nest.add_parser("add")
+    q.add_argument("--mode", required=True, choices=["dev", "prod", "both"])
+    q.add_argument("--title", required=True)
+    q.add_argument("--action", dest="action_txt", required=True)
+    q.add_argument("--accept", required=True)
+    q.add_argument("--evidence", default="")
+    q.add_argument("--ref", default="")
+    q.add_argument("--severity", default="mid", choices=["high", "mid", "low"])
+    q.add_argument("--date", default="")
+    q.add_argument("--json", action="store_true")
+    q = nest.add_parser("list")
+    q.add_argument("--open", dest="open_only", action="store_true")
+    q.add_argument("--limit", type=int, default=40)
+    q.add_argument("--json", action="store_true")
+    q = nest.add_parser("close")
+    q.add_argument("--id", required=True)
+    q.add_argument("--note", required=True)
+    q.add_argument("--json", action="store_true")
+    q = nest.add_parser("drop")
+    q.add_argument("--id", required=True)
+    q.add_argument("--why", required=True)
+    q.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("体检", help="门禁入口：自检 + 判断篇新鲜度 + 台账结构")
+    p.add_argument("--days", type=int, default=3)
+    p.add_argument("--json", action="store_true")
+
+    a = ap.parse_args()
+    if a.self_test:
+        # 自检不写生产账本（临时夹具）；夹具输出**一律静音**（只留最后的判读行）
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            rc, fails, n = self_test()
+        print("复盘自检：%s（%d 项检查，失败 %d）" % ("PASS" if rc == 0 else "FAIL", n, len(fails)))
+        for f in fails:
+            print("  ✗ " + f)
+        return rc
+    if not a.sub:
+        ap.print_help()
+        return 2
+    root = Path(a.root)
+    log = _日志setup("复盘", console=False)
+    if a.sub == "日报":
+        rc = cmd_日报(root, a)
+    elif a.sub == "台账":
+        if not getattr(a, "action", ""):
+            print("bad_args: 台账 需要 add|list|close|drop", file=sys.stderr)
+            rc = 2
+        else:
+            rc = cmd_台账(root, a)
+    elif a.sub == "体检":
+        rc = cmd_体检(root, a)
+    else:
+        rc = 2
+    # ⚠️ 必须显式收尾（契约 §2.6 陷阱①：sys.exit(main()) 先解析内建 exit）
+    log.done(rc)
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

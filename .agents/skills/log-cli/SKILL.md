@@ -1,6 +1,6 @@
 ---
 name: log-cli
-description: A-data 统一日志系统驱动手册(E:\A-data)：JSONL 契约/字段/目录布局、人读与落盘双 sink、接入配方(Python setup/tee/_common 桥接、Rust adata_log)、查询 CLI(日志.py list/tail/stats/grep/prune)、门禁「日志域质检」L1~L6 判读与排障。本技能应在用户要求"查日志/看日志/这次日更跑到哪了/为什么失败/有没有报错/rc 几/多久/日志怎么接/给脚本加日志/日志格式是什么/日志太大/清理日志/保留多久/prune/未收尾是什么/崩溃了吗/日志质检不过/日志域红/run_id 怎么串/chain_id"时使用,或提到 logs 目录、日志.py、adata_log、run.start、run.finish、run.abort、ADATA_LOG、JSONL 记录时使用。数据层日更本身走 data-cli;备份与快照走 backup-cli;文档同步走 doc-sync。
+description: A-data 统一日志系统驱动手册(E:\A-data)：JSONL 契约/字段/目录布局、人读与落盘双 sink、接入配方(Python setup/tee/_common 桥接、Rust adata_log)、查询 CLI(日志.py list/tail/stats/grep/prune)、门禁「日志域质检」L1~L7 判读与排障；另含回看模块(回看.py：会话归档+操作台账+四维度复盘)与每日复盘(复盘.py：分开发/生产两模式证据包 + 改进台账闭环 + 门禁「复盘域」)。本技能应在用户要求"查日志/看日志/这次日更跑到哪了/为什么失败/有没有报错/rc 几/多久/日志怎么接/给脚本加日志/日志格式是什么/日志太大/清理日志/保留多久/prune/未收尾是什么/崩溃了吗/日志质检不过/日志域红/run_id 怎么串/chain_id"时使用,或提到 logs 目录、日志.py、adata_log、run.start、run.finish、run.abort、ADATA_LOG、JSONL 记录、每日复盘/改进台账/复盘域时使用。数据层日更本身走 data-cli;备份与快照走 backup-cli;文档同步走 doc-sync。
 whenToUse: "当用户说「查日志/看日志/今天日更跑到哪一步/为什么失败/rc 几/耗时多少/日志怎么接/日志太大/清日志/日志质检红/未收尾」,或 Agent 要排查无人值守日更与质检的历史运行、给新脚本接统一日志、读 logs 目录下的 JSONL 记录时。"
 ---
 
@@ -84,9 +84,8 @@ raise SystemExit(_LOG.run(main))   # rc 落账（覆盖正常返回 / 内部 sys
   今日目录与 **30 分钟内改过**的文件永不删；日更/夜间复核可顺手 `日志.py prune --yes`。
 - **日志进 G 盘快照**（用户 2026-10-12 定）：`backup.rs::always_copy` 已把 `logs/**` 钉成**实拷**
   —— 追加写文件若与旧快照共享 inode，快照会随后续写入一起长（= 快照被改写）。
-- 门禁「日志域质检」L1~L6：布局与字段 · 完整性(seq 恰为 1..N) · 接入覆盖(静态) ·
-  脱敏 · 保留 · **Rust-Python 跨语言同构**；每条都有必然失败的负例（`日志质检.py --self-test`）。
-  红了的修法就在判据输出里（哪条、哪个文件、哪一行）。
+- 门禁「日志域质检」L1~L7（布局字段/完整性 seq/接入覆盖/脱敏/保留/跨语言同构/**未收尾**）：每条都有
+  必然失败的负例（`日志质检.py --self-test`）；红了的修法就在判据输出里（哪条、哪个文件、哪一行）。
 
 ## 6. 环境开关（Python / Rust 同名同义）
 
@@ -101,10 +100,8 @@ raise SystemExit(_LOG.run(main))   # rc 落账（覆盖正常返回 / 内部 sys
 
 ## 7. 回看模块 `回看.py`（会话归档 + 操作台账 + 四维度复盘，2026-10-12）
 
-> 用户要求：① 日志系统要**被动运行**（"我调用本项目的操作应该被记录，结果也是"）；
-> ② 本仓日志系统与 **DSH 会话挖掘**（原技能 `dsh-session-miner`）**合并成一个模块**；
-> ③ **只收 E:\A-data 这一个工作区**的 DSH 记录；④ 会话数据是**资产** ⇒ 落**仓库根 `dsh_sessions\`**
-> （`工作区\` 只放临时/过程性文件）。
+> 用户要求：① 日志系统要**被动运行**（操作与结果都留账）；② 与 DSH 会话挖掘（原 `dsh-session-miner`）
+> 合并成一个模块；③ **只收 E:\A-data 一个工作区**；④ 会话数据是**资产** ⇒ 落仓库根 `dsh_sessions\`。
 
 | 子命令 | 用途 |
 |:--|:--|
@@ -116,5 +113,8 @@ raise SystemExit(_LOG.run(main))   # rc 落账（覆盖正常返回 / 内部 sys
   🔴 **只收 E:\A-data 这一个工作区**（源目录按工作区编码 + 逐会话 `cwd` 纵深防御，非本工作区的段跳过并
   计数 `sessions_foreign`）。台账来源：DSH 轨迹 `tool/ptc-dispatch`（自带结果文本+isError+耗时）·
   PSReadLine 手工命令 · 已接入脚本的 `run.*`。**细节 → `references\回看模块.md`**。
+- **每日复盘不在本技能范围内**（2026-10-14 起独立成技能）：`复盘.py` 分开发/生产两模式复盘一天的工作 +
+  找自己的错 + 模块/技能/预设/harness 四面体检 + 改进台账闭环 ⇒ 见技能 **`daily-review`** 与
+  `.agents\docs\复盘日报.md`。本技能只管"回看模块"（会话归档 + 操作台账 + 四维度复盘）。
 数据层日更与 status → `data-cli`；备份/快照/恢复 → `backup-cli`；
 改本技能后跑 `python scripts\v2\质检\技能体检.py` 再 `--sync`（frontmatter 一律单引号/无反斜杠）。
