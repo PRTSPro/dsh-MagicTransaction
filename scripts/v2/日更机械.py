@@ -325,19 +325,26 @@ def build_steps(phase: str, day: str, today: str):
         ]
     # main（缺省）：日更十步 ⓪~⑨b
     return [
-        ("0",   "前置检查（日更自动化体检）", [PY, str(ROOT / "scripts" / "v2" / "质检" / "日更自动化体检.py")], [], True, 120),
+        # 🔴 2026-10-14 质检夜修：`critical` 从 True 降为 **False**。
+        #    起因（实测事故）：当天第 0 步因 schtasks 查询**偶发失败**而假红（报"backup auto /
+        #    review ingest 未挂载"，而几分钟后同一判据 PASS）⇒ 依赖链 fail-closed ⇒
+        #    **整条 A 股主链（①分钟拉取/③因子/④入库/⑤派生/⑥指数/⑦指标/⑨快照）全被跳过**
+        #    ⇒ 当天 10-14 的数据**根本没更新**，而机械层台账只显示"0 失败"。
+        #    口径：**前置体检失败不该阻塞数据链** —— 数据链的正确性由各步自己的判据保证；
+        #    体检的 rc 仍记进 `failed_any`（整轮照旧 FAIL ⇒ 可见，不会被吞掉）。
+        ("0",   "前置检查（日更自动化体检）", [PY, str(ROOT / "scripts" / "v2" / "质检" / "日更自动化体检.py")], [], False, 120),
         ("1",   "①分钟切片拉取", P("落地", "分钟腾讯日更.py"), ["0"], True, 3600),
         ("2",   "②通道巡检", [PY, str(ROOT / "scripts" / "v2" / "质检" / "通道巡检.py")], ["1"], False, 300),
         ("3",   "③复权因子", P("落地", "复权因子xdxr.py"), ["1"], True, 1800),
-        ("4",   "④复权入库 build-biz", [MDT, "build-biz", "--date", day], ["3"], True, 1800),
+        ("4",   "④复权入库 build-biz", [MDT, "build-biz", "--auto"], ["3"], True, 1800),
         ("5",   "⑤派生频率落地", P("落地", "派生频率落地.py"), ["4"], True, 1800),
         ("5g",  "⑤门禁 T5", [PY, str(ROOT / "scripts" / "v2" / "质检" / "run_all.py"), "--only", "T5", "--no-archive"], ["5"], True, 600),
         ("6",   "⑥指数日线", P("落地", "指数日线腾讯.py"), ["1"], False, 900),
         # ⚠️ ⑥b 加密**已移出 main**（2026-10-14）：它现在独立成 `--phase crypto` + 每小时 Windows 任务
         #    （老板要求"频率快一点"）。留在 main 里会变成"两处各跑一遍"= 并发写同一 lake。
         ("6c",  "⑥c ETF 日线", P("落地", "ETF日更.py"), [], False, 1200),
-        ("7",   "⑦指标 day", [MDT, "build-ind", "--freq", "day", "--date", day], ["5g"], True, 1800),
-        ("7b",  "⑦指标 30min", [MDT, "build-ind", "--freq", "30min", "--date", day], ["7"], True, 1800),
+        ("7",   "⑦指标 day", [MDT, "build-ind", "--freq", "day", "--date", "{day}"], ["5g"], True, 1800),
+        ("7b",  "⑦指标 30min", [MDT, "build-ind", "--freq", "30min", "--date", "{day}"], ["7"], True, 1800),
         ("7g",  "⑦门禁 T6", [PY, str(ROOT / "scripts" / "v2" / "质检" / "run_all.py"), "--only", "T6", "--no-archive"], ["7"], True, 600),
         ("8a",  "⑧财务免费源日更", P("落地", "财务免费源日更.py"), [], False, 2400),
         ("8b",  "⑧财务指标工厂", P("落地", "财务指标工厂.py"), ["8a"], False, 1800),
@@ -351,6 +358,14 @@ def build_steps(phase: str, day: str, today: str):
 
 def run_step(st: tuple, env: dict):
     sid, name, argv, deps, crit, tmo = st
+    # `{day}` = **执行时**才解析的事实层最新交易日（不是构建计划时）。
+    # 🔴 为什么（2026-10-14 质检夜修）：当天第 0 步假红把整链跳过 ⇒ 次日补跑时，
+    #    `latest_fact_day()` 若在**开跑前**算，拿到的是**旧日**（当天还没拉）⇒
+    #    `build-ind --date 旧日` 只算旧日、新拉的当天**不算指标**。改为执行时解析后，
+    #    ① 拉完当天 ⇒ ⑦ 自然就算到当天。
+    if any("{day}" in a for a in argv):
+        d = latest_fact_day()
+        argv = [a.replace("{day}", d) for a in argv]
     t0 = time.time()
     try:
         r = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8",

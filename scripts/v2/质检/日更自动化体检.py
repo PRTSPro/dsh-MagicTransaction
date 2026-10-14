@@ -83,11 +83,19 @@ EXE_SUBCMDS = [
 #    ⇒ 凌晨（03:30）在无人使用系统时把"lake 有、原始层缺"的日子逐域回填。
 #    它同样会**静默消失**（本脚本存在的理由），故一并纳入期望。
 EXPECT_TASKS = [
-    # ⚠️ 2026-10-14（老板："DSH 的自动化任务有点太多了"）：**收敛到 1 个**。
-    #    机械式全下沉 Windows（8 个任务，见 EXPECT_WIN_TASKS）；DSH 只留当天唯一一道质检。
+    # ⚠️ 2026-10-14（老板："DSH 的自动化任务有点太多了"）：**机械式全下沉 Windows**（8 个任务，
+    #    见 EXPECT_WIN_TASKS）；DSH 只留两道 —— 23:00 质检 + **03:00 复盘**（下面那条）。
     #    23:00 这个时点是为了覆盖当天全部机械层（main 17:00 / futures 17:40 / crypto 每小时 /
     #    research 22:40）。判据只锚**稳定前缀**，不锚易变的副标题。
     ("A-data 每日质检", "0 23 * * *"),
+    # ✅ 2026-10-14 当晚新增（老板直接要求）：**每日复盘** —— 复盘"刚结束的那一天"的
+    #    全部工作，**分开发 / 生产两种模式**找不足并登记改进项（自我迭代闭环）。
+    #    时点：**老板 2026-10-14 23:2x 指定改到 03:00**（原 01:00）。取舍：仍要等 23:00 质检
+    #    （含门禁全量）跑完才读得到结论；与 03:30「原始层补拉」**首尾相接**（复盘只读 + 写
+    #    `报告\复盘\`，补拉写原始层/lake ⇒ 不冲突；但**大型日**的会话若要在里面跑
+    #    `门禁 --fast`，先看 `内存守卫.py --check`，别与补拉抢内存）。
+    #    它与 23:00 质检**不是重复**：质检判"数据/系统对不对"，复盘判"这一天干了什么、缺什么"。
+    ("A-data 每日复盘", "0 3 * * *"),
 ]
 
 #: **Windows 计划任务**（机械式更新的载体）—— 2026-10-14 老板定"机械式下沉 Windows"。
@@ -108,34 +116,59 @@ EXPECT_WIN_TASKS = {
 #: 与 ⑤b（配方步骤的关键参数）同性质，只是作用在"独立任务"而不是"配方步骤"上。
 #: 2026-10-14：原「A-data 期货域日更」已下沉 Windows ⇒ 该条随之删除（改由 EXPECT_WIN_TASKS 的
 #: `--phase futures` 参数保证"那一步真被跑到"）。
-TASK_REQUIRED: dict[str, list[str]] = {}
+TASK_REQUIRED: dict[str, list[str]] = {
+    # 复盘任务必须点名驱动脚本与产物路径：否则"任务在、内容被改空"会静默变成
+    # "每天晚上有人复盘"的假象（⑤ 只核路径存在性，核不出"提示里根本没提"）。
+    "A-data 每日复盘": ["scripts\\v2\\复盘.py", "报告\\复盘"],
+}
 
 
-def _win_tasks() -> dict[str, str]:
-    """→ {任务名: Task To Run 命令行}（逐个查 `schtasks /query /tn <名> /fo LIST /v`）。
+#: `schtasks` 明确"任务不存在"的输出特征（中文 PS 5.1 / 英文两套都收）。
+#: ⚠️ 必须与"查询本身失败"区分开 —— 见 `_win_tasks()` 的根因注释。
+_MISSING_HINTS = ("找不到", "cannot find", "不存在", "does not exist", "指定的文件")
+
+
+def _win_tasks() -> tuple[dict[str, str], list[str]]:
+    """→ ({任务名: Task To Run 命令行}, [**查询失败**的任务名])。
 
     ⚠️ 默认 `/fo CSV` 只有 3 列（TaskName/Next Run Time/Status），**拿不到 `/TR`**
     ⇒ 必须用 LIST/verbose 解析 `Task To Run:`（判据要核的是"参数有没有被改掉"）。
+
+    🔴 **2026-10-14 实测事故（本函数是起因）**：原实现把"`schtasks` 返回非 0 / 输出里没有
+    `TaskName`"**一律当成"任务未挂载"**。而 `schtasks` 在**并发/瞬时**情况下会偶发失败
+    ⇒ 报出"`A-data backup auto：未挂载（或查不到）`"这种**假红**（几分钟后同一判据 PASS）。
+    后果不只是噪声：编排器把第 0 步设为关键步 ⇒ 假红 ⇒ **依赖链 fail-closed ⇒
+    整条 A 股主链当天全被跳过**（数据没拉/没入库/没派生/没算指标）。
+    ⇒ 现口径：**重试 3 次**；只有拿到"明确不存在"的特征串才判红；其余情况归入"查询失败"，
+    由判据**显式报出但不判红**（既不掩盖，也不误伤）。
     """
     out: dict[str, str] = {}
+    qfail: list[str] = []
     for name in EXPECT_WIN_TASKS:
-        try:
-            r = subprocess.run(["schtasks", "/query", "/tn", name, "/fo", "LIST", "/v"],
-                               capture_output=True, text=True, encoding="utf-8",
-                               errors="replace", timeout=60)
-        except Exception:                                           # noqa: BLE001
-            continue
-        txt = (r.stdout or "")
-        if r.returncode != 0 or "TaskName" not in txt:
-            out[name] = ""                      # 不存在（或查不到）⇒ 空串，由判据报"未挂载"
-            continue
-        for ln in txt.splitlines():
-            if ln.strip().startswith("Task To Run:"):
-                out[name] = ln.split(":", 1)[1].strip()
+        tr, missing = "", False
+        for attempt in range(3):
+            try:
+                r = subprocess.run(["schtasks", "/query", "/tn", name, "/fo", "LIST", "/v"],
+                                   capture_output=True, text=True, encoding="utf-8",
+                                   errors="replace", timeout=60)
+            except Exception:                                       # noqa: BLE001
+                time.sleep(1)
+                continue
+            txt = (r.stdout or "") + (r.stderr or "")
+            if "Task To Run:" in txt:
+                for ln in txt.splitlines():
+                    if ln.strip().startswith("Task To Run:"):
+                        tr = ln.split(":", 1)[1].strip()
+                        break
                 break
-        else:
-            out[name] = ""
-    return out
+            if any(h in txt for h in _MISSING_HINTS):
+                missing = True
+                break
+            time.sleep(1)                       # 既非成功也非"不存在" ⇒ 查询失败，重试
+        if not tr and not missing:
+            qfail.append(name)                  # 重试后仍查不到 ⇒ 报"查询失败"（不判红）
+        out[name] = tr
+    return out, qfail
 
 
 def _run(cmd: list[str]) -> tuple[int, str]:
@@ -338,19 +371,29 @@ def main() -> int:
     #    判据：任务必须**在挂**且 `/TR` 里带着期望的 phase 参数 —— 防两类失效：
     #    ① 任务被删/被禁（机械层静默停摆 ⇒ 数据不更新，而质检只读旧数据、可能全绿）；
     #    ② 任务在、参数被改掉（跑错 phase ⇒ 有的域永远不更新）。
-    win = _win_tasks()
+    #    ⚠️ "查询失败"与"任务不存在"**必须分开**（2026-10-14 事故）：前者只报不判红，
+    #       后者才判红 —— 否则 schtasks 偶发失败会造成假红，进而（编排器把第 0 步当关键步时）
+    #       让整条主链当天停摆。
+    win, win_qfail = _win_tasks()
     win_bad = []
     for name, must in EXPECT_WIN_TASKS.items():
         tr = win.get(name, "")
         if not tr:
-            win_bad.append(f"{name}：未挂载（或查不到）")
+            if name in win_qfail:
+                continue                     # 查询失败 ⇒ 已在 info 里显式报出，不判红
+            win_bad.append(f"{name}：未挂载")
         elif must and must not in tr:
             win_bad.append(f"{name}：Task To Run 缺 `{must}`（实得 `{tr[:70]}`）")
     if win_bad:
         fails.append("⑦ Windows 机械任务不齐（机械式更新会静默停摆，而质检看不出来）：\n     "
                      + "\n     ".join(win_bad))
+    if win_qfail:
+        # 显式报出（不判红）：既不掩盖"查不到"，也不把它误当成"没挂载"
+        print("  ⚠️ ⑦ 有 %d 个任务**查询失败**（schtasks 未给出确定答复，本次不计入判红）：%s"
+              % (len(win_qfail), "、".join(win_qfail)))
     info["win_tasks"] = {k: (v[:80] if v else None) for k, v in win.items()}
     info["win_task_bad"] = win_bad
+    info["win_task_query_failed"] = win_qfail
 
     if as_json:
         print(json.dumps({"ok": not fails, "schema": 1, "data": info, "failures": fails},
