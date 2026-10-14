@@ -198,6 +198,7 @@ pub fn cmd_lake_maintain(args: &[String]) -> Result<(), Box<dyn std::error::Erro
             pending_errs.len(),
             pending_errs.join("; ")
         ));
+        adata_log::finish(1);
         std::process::exit(1);
     }
     Ok(())

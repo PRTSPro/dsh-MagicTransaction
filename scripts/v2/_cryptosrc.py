@@ -257,6 +257,21 @@ class HttpClient:
     def _left(self) -> float:
         return self._deadline - time.monotonic()
 
+    def new_budget_window(self, label: str = "") -> float:
+        """**重置墙钟预算窗口**（同一进程内换个阶段重新计时）→ 返回新窗口秒数。
+
+        🔴 为什么需要（2026-10-14 实测的**系统性缺陷**）：预算原先是**整轮共用一个 deadline**，
+        而 `加密日更.py` 按 `ALL_DATASETS` 顺序跑 kline → funding → open_interest → long_short
+        → taker_ratio。实测每次都是 **kline 自己把预算烧光**（10:00 那轮 10:20:04 就打满了
+        1200s，之后每次请求都立刻抛"取数超预算"），⇒ **后四个数据集一次都没轮上**。
+        症状不是"报错"而是"水位长期停在过去"：门禁 C7 一直报
+        `funding 滞后 18h / long_short 16h / taker_ratio 17h / open_interest 7h`，
+        而 kline 水位一直新鲜 —— 看起来像"交易所不给数据"，实际是**我们自己把它们饿死了**。
+        ⇒ 每个数据集各给一个窗口，谁也别想独占（窗口总量仍受单轮墙钟上限约束）。
+        """
+        self._deadline = time.monotonic() + self.budget_s
+        return self.budget_s
+
     def get_json(self, url: str, params: dict[str, Any] | None = None, *,
                  label: str = "") -> Any:
         """GET → JSON。瞬态错误有界重试；超预算/重试耗尽抛 CryptoSourceError。

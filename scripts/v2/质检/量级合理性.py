@@ -300,7 +300,11 @@ def _apply_known(judges: list) -> list:
                          + str(rest[:5]) + " ⇒ 仍判 FAIL")
         else:
             j["level"] = "WARN"
-            j["why"] += "｜⚠ 全部命中均已登记例外（" + "；".join(kn[k] for k in matched) + "）"
+            _seen = []
+            for k in matched:                       # 同一台账条目可能命中多天 ⇒ 理由去重
+                if kn[k] not in _seen:
+                    _seen.append(kn[k])
+            j["why"] += "｜⚠ 全部命中均已登记例外（" + "；".join(_seen) + "）"
     return judges
 
 

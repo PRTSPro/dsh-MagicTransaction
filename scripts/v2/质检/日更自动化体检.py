@@ -366,6 +366,19 @@ def main() -> int:
         print("  ⑤ 任务提示引用路径：%s" % ("全部存在" if not ref_missing else "缺 %d" % len(ref_missing)))
         print("  ⑥ 配方步骤覆盖：配方 %d 步 %s；提示未覆盖 %s"
               % (len(steps), "/".join(steps), "无" if not uncovered else "、".join(uncovered)))
+        # ⑦ 必须**打出来**（2026-10-14 实测缺口）：判据一直在跑，人读视图却只印 ①~⑥ ——
+        #    于是"机械层任务在不在挂"这条判据的读数**只能靠读源码或 --json** 才知道，
+        #    而它的失效形态恰恰是"任务没了/phase 被改错"⇒ 数据不更新而质检全绿。
+        #    ⚠️ 不许改成"没红就不打印"：跳过码/参数都必须可见。
+        _wt = info.get("win_tasks") or {}
+        _wbad = set(info.get("win_task_bad") or [])
+        print("  ⑦ Windows 机械任务 %d 个（在挂 + phase 参数对）：%s"
+              % (len(_wt), "全过" if not _wbad else "有 %d 个不合格" % len(_wbad)))
+        for _n in sorted(_wt):
+            _tr = _wt.get(_n)
+            _hit = any(b.startswith(_n + "：") for b in _wbad)
+            _mark = "✗" if _hit else ("✓" if _tr else "✗")
+            print("     %s %s｜%s" % (_mark, _n, (_tr or "未挂载（或查不到）")[:72]))
         print("判读：%s%s" % ("PASS" if not fails else "FAIL",
                             "" if not fails else "（%d 项，见下）" % len(fails)))
         for f in fails:

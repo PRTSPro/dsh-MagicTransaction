@@ -1396,6 +1396,7 @@ pub fn cmd_verify(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     if !ok {
+        adata_log::finish(1);
         std::process::exit(1);
     }
     Ok(())

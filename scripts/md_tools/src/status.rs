@@ -1573,6 +1573,7 @@ pub fn cmd_status(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", emit::ok("status", &data));
     }
     if n_stale + n_missing > 0 {
+        adata_log::finish(1);
         std::process::exit(1);
     }
     Ok(())

@@ -5516,6 +5516,7 @@ fn cmd_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
     if n_invalid > 0 {
         // 与 backup verify 同型：先吐完整 envelope，再用退出码表达失败
+        adata_log::finish(1);
         std::process::exit(1);
     }
     Ok(())

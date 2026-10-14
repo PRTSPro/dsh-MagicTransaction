@@ -793,8 +793,20 @@ def main(argv: list) -> int:
     summary: dict = {"symbols": len(symbols), "days": len(days), "datasets": {}, "failed": 0,
                      "proxy": http.proxy or "direct"}
     force_all = force or bool(force_set & set(days))
-    for ds in datasets:
+    # 🔴 数据集轮转 + 每集独立预算窗口（2026-10-14 实测的**系统性饿死**的修法）：
+    #   原实现按固定顺序 kline→funding→…→taker_ratio 跑，而预算**整轮共用** ⇒ kline 每次
+    #   都把 1200s 烧光、后四个数据集**一次都没跑过**（实测门禁 C7：funding 滞后 18h、
+    #   long_short 16h、taker_ratio 17h，而 kline 水位一直新鲜 —— 不是源不给，是我们没去取）。
+    #   两处改动配套：① `http.new_budget_window()` 每集重新计时；② 起始数据集按
+    #   "今天第几天 % 集数"轮转 ⇒ 谁也不会永远排最后（长尾数据集能吃上自己的那口）。
+    _order = list(datasets)
+    if len(_order) > 1:
+        _rot = datetime.now(timezone.utc).toordinal() % len(_order)
+        _order = _order[_rot:] + _order[:_rot]
+        log(f"数据集顺序（按日轮转，防空头部队饿死后队）：{' → '.join(_order)}")
+    for ds in _order:
         agg = {"ok": 0, "skipped": 0, "failed": 0, "rows": 0}
+        http.new_budget_window(ds)      # 每集独立墙钟窗口（整轮仍受编排器超时约束）
         t_ds = time.time()
         if ds == "symbol_meta":
             agg = land_symbol_meta(con, http, symbols)

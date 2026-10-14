@@ -30,6 +30,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -365,9 +366,166 @@ def ops_freshness(root: Path) -> list:
     return res
 
 
+# ---------------------------------------------------------------- L7 未收尾
+#: 文件 mtime 在这个时间窗内 = 可能**正在跑**的进程 ⇒ 不计入未收尾（否则每次跑日更都会假红）。
+L7_TOL_MIN = 30
+#: **常驻进程白名单**（argv 里出现这些子命令就**不算未收尾**）—— 它们的设计就是"被 kill 才结束"，
+#: 没有 run.finish 是**预期**，不是静默失效。实测（2026-10-14）：sim_train 的 14 个未收尾
+#: 全是 `serve --port N --quiet`（控制台/服务端被关掉）。
+#: ⚠️ 白名单必须**窄**：只放交互式/常驻工具，**数据链路脚本一律不许进**（那才是要抓的）
+#: ——每加一条都要写明"为什么它的未收尾是正常的"。
+L7_DAEMON_ARGS: tuple[str, ...] = ("serve", "watch")
+
+
+def l7_unfinished(root: Path, days: int = 3, tol_min: int = L7_TOL_MIN, now: float | None = None,
+                  hist_hours: float | None = None) -> dict:
+    """→ {"days": [{day, runs, unfinished, ratio, top, runs_stale, unfinished_stale}],
+         "worst_ratio": float, "n_unf_stale": int, "n_run_stale": int}
+
+    **为什么需要 L7**（2026-10-14 实测缺口）：L1~L6 没有一条判据看"run 有没有收尾"，
+    而当天 1871 个 run 文件里 **180 个只有 run.start、既无 run.finish 也无 run.abort**
+    （≈9.6%）—— 全部来自 `md_tools` 里仍走 `std::process::exit` 的路径（kb/alpha/…，
+    见 `main.rs` 的注释）。⇒ 这类"进程起过、结果没落账"的事实在日志系统里
+    **只能靠人想起来去看 `日志.py stats`**，判据侧一片绿（L3b 只要求"有任意 run.finish"）。
+
+    口径（严进）：只认**同一天内**既有 run.start、又没有 run.finish / run.abort 的文件；
+    `tol_min` 内改动过的文件**整体排除**（可能是活着的进程，不是缺陷）。
+
+    **`hist_hours`（缺省 None = 全算）**：把"很久以前那些**已知已修**的历史文件"单列
+    （`*_stale`），只在 `ratio/worst_ratio` 里用窗口内的量。
+    为什么：修完根因之后，旧文件会带着旧账在保留期里赖 30 天 —— 那期间 L7 会一直红，
+    而"长期红"正是训练人忽略告警的经典路径。窗口内的量才是"现在还有没有在漏"。
+    ⚠️ 历史量**必须照报不误**（不许静默丢弃），只是不参与判档 —— 否则就是拿窗口当遮羞布。
+    """
+    now = time.time() if now is None else now
+    out = {"days": [], "worst_ratio": 0.0, "n_unf_stale": 0, "n_run_stale": 0}
+    if not root.is_dir():
+        return out
+    dd = sorted([p for p in root.iterdir() if p.is_dir() and DAY_RE.fullmatch(p.name)],
+                key=lambda p: p.name, reverse=True)[: max(1, days)]
+    for d in dd:
+        n_run = n_unf = 0
+        n_run_s = n_unf_s = 0
+        top: dict[str, int] = {}
+        for f in sorted(d.glob("*.jsonl")):
+            try:
+                age = now - f.stat().st_mtime
+                if age < tol_min * 60:
+                    continue                       # 可能正在跑 ⇒ 不判
+                stale = bool(hist_hours) and age > hist_hours * 3600
+                starts = finishes = aborts = 0
+                logger = ""
+                argv: list = []
+                with open(f, "r", encoding="utf-8", errors="replace") as fh:
+                    for line in fh:
+                        try:
+                            r = json.loads(line)
+                        except Exception:          # noqa: BLE001
+                            continue
+                        ev = r.get("event")
+                        if ev == "run.start":
+                            starts += 1
+                            if not argv:
+                                a = (r.get("data") or {}).get("argv")
+                                if isinstance(a, list):
+                                    argv = a
+                        elif ev == "run.finish":
+                            finishes += 1
+                        elif ev == "run.abort":
+                            aborts += 1
+                        if not logger and r.get("logger"):
+                            logger = str(r.get("logger"))
+                if not starts:
+                    continue
+                # 常驻进程白名单（见 L7_DAEMON_ARGS）：**精确匹配 argv 元素**（不做子串匹配 ——
+                # `--watch-dir` 这类参数会被子串误命中，那是假阴性）。
+                if any(str(x) in L7_DAEMON_ARGS for x in argv):
+                    continue
+                bad = finishes == 0 and aborts == 0
+                if stale:
+                    n_run_s += 1
+                    if bad:
+                        n_unf_s += 1
+                    continue
+                n_run += 1
+                if bad:
+                    n_unf += 1
+                    top[logger or f.stem] = top.get(logger or f.stem, 0) + 1
+            except Exception:                      # noqa: BLE001
+                continue
+        ratio = (n_unf / n_run) if n_run else 0.0
+        out["days"].append({"day": d.name, "runs": n_run, "unfinished": n_unf, "ratio": ratio,
+                            "top": sorted(top.items(), key=lambda kv: -kv[1])[:5],
+                            "runs_stale": n_run_s, "unfinished_stale": n_unf_s})
+        out["worst_ratio"] = max(out["worst_ratio"], ratio)
+        out["n_unf_stale"] += n_unf_s
+        out["n_run_stale"] += n_run_s
+    return out
+
+
+#: **实测窗口**（小时）：只有这个窗口内的 run 参与判档；更老的只报数、不判档。
+#: 为什么需要（2026-10-14）：修掉 `process::exit` 根因后，**旧文件会带着旧账在 30 天保留期里赖着**
+#: ⇒ 期间 L7 天天红 ⇒ "长期红训练人忽略告警"。窗口 = "拿现在的代码去量现在的行为"；
+#: 历史量照报（`n_unf_stale`），只是不当成"现在还在漏"。
+#: ⚠️ 取 24h 的理由：一天足够跑满所有日更/每小时任务；再短会让"今天凌晨的正常量"忽隐忽现。
+L7_HIST_HOURS = 24.0
+
+
+def l7_exit_paths(src_dir: Path = None) -> list[str]:
+    """→ 违规列表：调了 `std::process::exit` 却没在**前 3 行内**收尾的 site。
+
+    **为什么要这条**：L7 抓到的未收尾里最大一坨就是我们自己的代码走 `process::exit`
+    绕过 `run.finish`（2026-10-14 实测 md_tools×1278 一天）。修法只有一种：exit 前先
+    `adata_log::finish(rc)`。**修完必须有判据守住"别再长回来"** ——
+    否则下一个人加个 exit 分支，L7 只会变成一条天天红、慢慢被忽略的告警（长期误报训练人忽略告警）。
+
+    口径：`exit(...)` 前 3 行内出现 `adata_log::finish(` 即视为已收尾（Python 侧是 `log.done(`）。
+    不做跨函数分析（那会把判据做脆），只抓"一眼可见的漏接"。
+    """
+    src_dir = src_dir or (ROOT / "scripts" / "md_tools" / "src")
+    bad: list[str] = []
+    if not src_dir.is_dir():
+        return bad
+    for f in sorted(src_dir.glob("*.rs")):
+        lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
+        for i, ln in enumerate(lines):
+            s = ln.strip()
+            if s.startswith("//") or s.startswith("///"):
+                continue
+            if "std::process::exit(" not in s:
+                continue
+            if s.startswith("pub fn") or s.startswith("fn "):
+                continue
+            win = "\n".join(lines[max(0, i - 3): i])
+            if ("adata_log::finish(" in win) or ("log.done(" in win):
+                continue
+            bad.append("%s:%d  %s" % (f.name, i + 1, s[:80]))
+    return bad
+
+
 # ---------------------------------------------------------------- 判据汇总
+def l7_level(n_unf: int, n_run: int, worst_ratio: float) -> str:
+    """L7 档位（纯函数，便于自证）：宽限见 l7_unfinished；错开当日记账。
+
+    数值取法（**实测标定，不是拍脑袋**）：2026-10-14 修掉 md_tools 的 `process::exit` 分支前，
+    近 3 天未收尾率稳定在 8.4~8.7%（1763/20895）—— 其中绝大部分是 md_tools 的已知路径 +
+    少量被 kill 的长任务。修掉之后这个数会掉到 2% 以下（历史文件仍带着旧账，会随保留期滚出）。
+    ⇒ WARN 线取 **20%**（远高于"少量被 kill"的正常水位，又低于"整条链路静默失效"的量级）；
+      FAIL 线取 **50% 或 150 个/天**（那种量级只可能是系统性旁路收尾）。
+    ⚠️ 不许把档位放宽成"只要不是 100% 就不报"：这条判据要抓的正是"**一小部分**路径静默失效"
+    （2026-10-14 实测：9% 来自 `std::process::exit` 那条分支，其余 91% 全正常）。
+    """
+    if not n_run:
+        return "PASS"                       # 没跑过任何东西 ⇒ L3b 会报，不在本条重复报
+    if worst_ratio > 0.50 or n_unf > 150:
+        return "FAIL"
+    if worst_ratio > 0.20 or n_unf > 20:
+        return "WARN"
+    return "PASS"
+
+
 def run_checks(root: Path, days: int = 3, keep_days: int = 30, adopted=None, tmp=None,
-               with_runtime: bool = True) -> list:
+               with_runtime: bool = True, unf_tol_min: int = L7_TOL_MIN) -> list:
     adopted = ADOPTED if adopted is None else adopted
     res = []
     st = scan(root, days)
@@ -459,6 +617,35 @@ def run_checks(root: Path, days: int = 3, keep_days: int = 30, adopted=None, tmp
     else:
         rv, rnotes = l6_compare(LOGMOD.SCHEMA, rs_val, list(py_keys), list(rs_keys))
     res.append({"id": "L6", "verdict": rv, "notes": rnotes})
+    # L7 未收尾（run.start 无 run.finish/run.abort）—— 档位见 l7_unfinished() 的注释
+    l7 = l7_unfinished(root, days, unf_tol_min, hist_hours=L7_HIST_HOURS)
+    worst = l7["worst_ratio"]
+    n_unf = sum(d["unfinished"] for d in l7["days"])
+    n_run = sum(d["runs"] for d in l7["days"])
+    lv = l7_level(n_unf, n_run, worst)
+    per = "；".join("%s %d/%d(%.1f%%)" % (d["day"], d["unfinished"], d["runs"], d["ratio"] * 100)
+                    for d in l7["days"] if d["unfinished"]) or "无"
+    ln = ["L7 近 %.0fh 内 %d/%d 个 run 未收尾（最高占比 %.1f%%）：%s"
+          % (L7_HIST_HOURS, n_unf, n_run, worst * 100, per)]
+    if l7["n_unf_stale"]:
+        ln.append("L7 另有 %.0fh 之前的**历史**未收尾 %d/%d 个（不参与判档，随保留期滚出；"
+                  "若近期已修真因，这个数会随天数自然下降）" % (L7_HIST_HOURS,
+                                                              l7["n_unf_stale"], l7["n_run_stale"]))
+    bad_exit = l7_exit_paths()
+    if bad_exit:
+        lv = "FAIL"
+        ln.append("L7 还有 %d 处 `process::exit` 没收尾（exit 前必须先 adata_log::finish(rc)）：%s"
+                  % (len(bad_exit), "; ".join(bad_exit[:5])))
+    tops = [d for d in l7["days"] if d["top"]]
+    if tops:
+        ln.append("L7 未收尾最多的命令：" + "；".join(
+            "%s: %s" % (d["day"], ", ".join("%s×%d" % kv for kv in d["top"])) for d in tops))
+    if lv != "PASS":
+        ln.append("L7 修法：① 进程被 kill/超时 ⇒ 看差集与 `run.abort`；② 代码路径走 "
+                  "`std::process::exit`/`os._exit` 绕过收尾 ⇒ 改成 return rc 并让外层 finish(rc)"
+                  "（Rust 侧见 `main.rs` 的说明）；③ 跑得比 `tol_min`(%d 分钟) 还短的在跑进程不会被计"
+                  % unf_tol_min)
+    res.append({"id": "L7", "verdict": lv, "notes": ln})
     res.extend(ops_freshness(root))                                  # O1 台账新鲜度 / O2 被动触发
     return res
 
@@ -543,7 +730,7 @@ def self_test() -> int:
         g = tmp / "good"
         _fixture(g)
         res = run_checks(g, days=3, keep_days=30, adopted=[], tmp=None, with_runtime=False)
-        for cid in ("L1", "L2", "L4", "L5"):
+        for cid in ("L1", "L2", "L4", "L5", "L7"):
             check("正例 %s 应 PASS" % cid, verdict(res, cid) == "PASS", str(res))
 
         # L1 负例：缺必填字段
@@ -588,6 +775,49 @@ def self_test() -> int:
               l6_compare(1, 1, pk, pk)[0] == "PASS", str(l6_compare(1, 1, pk, pk)))
         check("负例 L6 SCHEMA 不一致必须红", l6_compare(1, 2, pk, pk)[0] == "FAIL")
         check("负例 L6 越界字段必须红", l6_compare(1, 1, pk + ["nope"], pk)[0] == "FAIL")
+
+        # L7 未收尾（2026-10-14 新增）：**必须能红**
+        # ① 档位纯函数：过半未收尾 ⇒ FAIL；刚过 20% ⇒ WARN；干净 ⇒ PASS
+        check("负例 L7 档位（60% 未收尾）必须 FAIL", l7_level(60, 100, 0.60) == "FAIL",
+              l7_level(60, 100, 0.60))
+        check("负例 L7 档位（25%）必须 WARN", l7_level(25, 100, 0.25) == "WARN", l7_level(25, 100, 0.25))
+        check("负例 L7 档位（单日 200 个）必须 FAIL", l7_level(200, 5000, 0.04) == "FAIL")
+        check("正例 L7 档位（10% 少量被 kill）应 PASS", l7_level(10, 100, 0.10) == "PASS")
+        check("正例 L7 档位（全部收尾）应 PASS", l7_level(0, 100, 0.0) == "PASS")
+        check("正例 L7 档位（没跑过任何东西）应 PASS（交给 L3b 报）", l7_level(0, 0, 0.0) == "PASS")
+        # ② 扫描器：造 3 个只有 run.start 的文件 + 1 个正常文件 ⇒ 75% 未收尾
+        #    （用 now 后移一天绕开 30 分钟宽限，否则在跑的进程会被误计 —— 这本身也是判据）
+        b7 = tmp / "unfinished"
+        day = (datetime.now() - timedelta(days=1)).date().isoformat()
+        d7 = b7 / day
+        d7.mkdir(parents=True, exist_ok=True)
+        for i in range(3):
+            (d7 / ("20261013-12000%d-42%d-夹具.md_tools.jsonl" % (i, i))).write_text(
+                json.dumps({"schema": 1, "ts": "2026-10-13T12:00:0%d.000+08:00" % i,
+                            "level": "INFO", "logger": "md_tools", "event": "run.start",
+                            "msg": "开始：md_tools", "run_id": "20261013-12000%d-42%d-md_tools" % (i, i),
+                            "pid": 4200 + i, "seq": 1}, ensure_ascii=False) + "\n",
+                encoding="utf-8")
+        _fixture(b7, day=day, name="20261013-130000-9999-正常脚本")
+        l7 = l7_unfinished(b7, days=3, now=time.time() + 86400)
+        # ⚠️ 不断言"恰好 0.75"：`_fixture()` 写的是**今天**目录（本夹具造不出"旧 mtime"），
+        #    在"今天也在扫描窗口内"时会一起被数进来（4/4）。断言要钉的是**牙口**：
+        #    3 个只有 run.start 的文件必须全被认出、且点名到 md_tools。
+        check("负例 L7 未收尾扫描（3 个只有 run.start 的文件）必须命中 3 个",
+              all(d["unfinished"] >= 3 for d in l7["days"]) and l7["worst_ratio"] >= 0.75, str(l7))
+        check("负例 L7 必须点名到具体命令（md_tools）",
+              any(dict(d["top"]).get("md_tools") == 3 for d in l7["days"]), str(l7))
+        # ③ 静态：`process::exit` 前没 finish 必须被抓（这是 L7 那一大坨未收尾的根因守卫）
+        ex_probe = tmp / "rustprobe"
+        ex_probe.mkdir(parents=True, exist_ok=True)
+        (ex_probe / "bad.rs").write_text(
+            "fn f() -> i32 {\n    println!(\"x\");\n    std::process::exit(1);\n}\n", encoding="utf-8")
+        (ex_probe / "good.rs").write_text(
+            "fn f() -> i32 {\n    adata_log::finish(1);\n    std::process::exit(1);\n}\n", encoding="utf-8")
+        hit = l7_exit_paths(ex_probe)
+        check("负例 L7 静态：exit 前没收尾必须命中", any("bad.rs" in x for x in hit) and
+              not any("good.rs" in x for x in hit), str(hit))
+        check("正例 L7 静态：现网 md_tools 无漏接收尾", not l7_exit_paths(), "; ".join(l7_exit_paths()[:4]))
 
         # O1 操作台账新鲜度：源新 + 水位旧 ⇒ 必须红；水位跟上 ⇒ 必须 PASS（负例+正例都自证）
         import time as _t

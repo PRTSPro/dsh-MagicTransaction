@@ -614,8 +614,16 @@ def c7_freshness(con, rep: Report) -> None:
     # 拿 now 当基准会在两次日更之间必然误报（② 用单独的宽松阈值处理这一点）
     stale = {k: round(v, 2) for k, v in lags.items() if v > LAG_LIMIT.get(k, 3.0)}
     if stale:
+        # ⚠️ 读法提示（2026-10-14 加，**不改判据口径、只给排查方向**）：
+        #    "kline 新鲜、而 funding/open_interest/long_short/taker_ratio 一起落后十几小时"
+        #    的形态**多半不是源不给**，而是**取数预算把它们饿死了** —— 实测那正是
+        #    `加密日更.py` 的整轮共用 deadline 被 kline 烧光所致（已修为"每数据集独立窗口 +
+        #    数据集按日轮转"）。看到这条先看当轮日志里的 `[<数据集>] ok=…` 有没有打印出来。
         rep.add("C7", "水位新鲜度", "FAIL",
-                f"相对 K 线 {base} 滞后超限：{stale}（限 {LAG_LIMIT}）")
+                f"相对 K 线 {base} 滞后超限：{stale}（限 {LAG_LIMIT}）"
+                f"—— 若 kline 新鲜而统计类/资金费成组落后，先查**当轮数据集有没有跑到**"
+                f"（`logs\\<日>\\*加密日更*.jsonl` 里的 `[<数据集>] ok=…` 行），"
+                f"别默认是源侧不给")
     else:
         rep.add("C7", "水位新鲜度", "PASS",
                 f"基准 {base}；滞后 { {k: round(v, 1) for k, v in lags.items()} }")

@@ -166,6 +166,39 @@ def wait_writers_free(max_wait_s: int, quiet: bool = False) -> tuple[bool, list[
         time.sleep(20)
 
 
+def summarize(results: list) -> tuple[str, list, list, list]:
+    """→ (verdict, failed_any, hard, warn)。
+
+    🔴 **为什么抽成纯函数**（2026-10-14 实测事故）：原实现
+    `state = "ok" if rc == 0 else ("warn" if rc in (1,) and not crit else "fail")`，
+    而 verdict 只看 `state == "fail"` ⇒ **非关键步 rc=1 被降级成 warn，整轮仍报 PASS**。
+    实测：09:00 `--phase crypto` 的 c1（加密日更）rc=1、c2 因上游失败被跳过，
+    编排器却打印「结论 PASS：成功 0 / 失败 0 / 共 2 步」并 **rc=0 退出**
+    ⇒ 23:00 的质检任务读台账**看不见这次失败**，"静默失效"再次出现（与门禁那类同族）。
+
+    现行口径（判据与实现同口径）：
+      · `rc == 0`                        → 记 ok
+      · `rc != 0` 且 `critical is False` → 记 fail，**计入 failed_any**（下游照旧会跳过）
+      · `rc != 0` 且 `critical is True`  → 记 fail，计入 failed_any 与 failed_critical
+      · `rc is None`（`--skip` 人工跳过）  → 不计失败
+    `failed_any` 决定**整轮退出码**（0 = 全成功；1 = 有任一失败）；
+    `failed_critical` 仅用于报告"有没有关键步失败"。**缺省 rc=0 才算成功，这条不许放宽**。
+    """
+    ok, fail = [], []
+    for s in results:
+        rc, state = s.get("rc"), s.get("state") or ""
+        if rc is None and state.startswith("skipped"):
+            continue
+        if rc == 0:
+            ok.append(s["id"])
+        else:
+            fail.append((s["id"], bool(s.get("critical"))))
+    failed_any = [i for i, _ in fail]
+    failed_critical = [i for i, c in fail if c]
+    verdict = "PASS" if not failed_any else "FAIL"
+    return verdict, failed_any, failed_critical
+
+
 def _month_first_trading_day() -> bool:
     """今天是否**本月第一个交易日** —— `--phase pools` 的月度守卫。
 
@@ -253,11 +286,16 @@ def build_steps(phase: str, day: str, today: str):
         #   · 528 只 × 5 周期 × 6 数据集**单轮跑不完是设计允许的**（--budget 到点优雅退出、
         #     import_log 记 fail、下一轮按 symbol×freq 续跑）⇒ 高频跑正好让它滚动推进；
         #   · 持仓量/多空比/主动买卖量**交易所只保留最近 30 天** ⇒ 跑得越勤越不漏。
-        # budget 取 1200s（20 分钟）：留足余量给下一小时的窗口，避免与下一轮自己重叠。
+        # budget 取 240s **每数据集**（2026-10-14 改为"每集独立窗口 + 数据集轮转"）：
+        #    原本 1200s 是**整轮共用**的 deadline，实测 kline 每次都把它烧光 ⇒ funding/open_interest/
+        #    long_short/taker_ratio **一次都没跑过**（门禁 C7 一直在报它们滞后 16~18h，而 kline 新鲜）。
+        #    现在 6 个数据集 × 240s ≈ 24 分钟（含 pause），仍在单轮墙钟之内，长尾数据集也吃得上。
+        # ⚠️ 本参数**必须与** `EXPECT_WIN_TASKS`/配方载体同步（`--budget` 变了要一起改，
+        #    否则日更自动化体检的 ⑤b 关键参数判据会红 —— 那是它的职责，别绕过）。
         return [
             ("c1", "加密日更（滚动续跑）",
-             P("落地", "加密日更.py") + ["--symbols", "all", "--budget", "1200", "--pause", "0.15"],
-             [], False, 1500),
+             P("落地", "加密日更.py") + ["--symbols", "all", "--budget", "240", "--pause", "0.15"],
+             [], False, 2400),
             ("c2", "加密质检（离线）", Q("加密质检.py"), ["c1"], False, 300),
         ]
     if phase == "futures":
@@ -427,6 +465,23 @@ def _selftest() -> int:
         chk("写锁排他（重复获取必须失败）", got2 is False, "第二次获取竟然成功 = 锁形同虚设")
         chk("写锁可释放后重拿", got3 is True, why3)
 
+    # ⑦ 结论口径（2026-10-14 实测事故的回归）：**非关键步 rc=1 必须让整轮 FAIL**
+    #    事故形态：c1 失败被降级成 warn ⇒ 打印"结论 PASS：失败 0"、rc=0
+    #    ⇒ 23:00 的质检任务读台账看不见这次失败。这里把三种组合钉死。
+    _r = lambda i, rc, crit: {"id": i, "rc": rc, "state": ("ok" if rc == 0 else "fail"),
+                              "critical": bool(crit)}
+    v1, fa1, fc1 = summarize([_r("c1", 1, False),
+                              {"id": "c2", "rc": None, "state": "skipped(上游失败 c1)",
+                               "critical": False}])
+    chk("非关键步 rc=1 ⇒ verdict=FAIL 且计入 failed", v1 == "FAIL" and fa1 == ["c1"],
+        f"实得 verdict={v1} failed={fa1}（旧实现会给出 PASS/[]）")
+    chk("非关键步失败不计入 failed_critical", fc1 == [], fc1)
+    v2, fa2, fc2 = summarize([_r("a", 0, True), _r("b", 124, True)])
+    chk("关键步超时 rc=124 ⇒ FAIL 且在 failed_critical",
+        v2 == "FAIL" and fa2 == ["b"] and fc2 == ["b"], (v2, fa2, fc2))
+    v3, fa3, _ = summarize([_r("a", 0, True), {"id": "z", "rc": None, "state": "skipped(人工)"}])
+    chk("人工 --skip 不算失败（全 0 才 PASS）", v3 == "PASS" and fa3 == [], (v3, fa3))
+
     print("  ==> 自检 " + ("PASS" if ok else "FAIL"))
     return 0 if ok else 1
 
@@ -441,8 +496,10 @@ def main() -> int:
     ap.add_argument("--only", help="只跑这些步（逗号分隔 id）")
     ap.add_argument("--skip", help="跳过这些步（逗号分隔 id）")
     ap.add_argument("--status", type=int, metavar="N", help="打印最近 N 次执行台账后退出")
-    ap.add_argument("--wait-writers", type=int, default=900, metavar="S",
-                    help="检测到别的日更写方时最多等多久（缺省 900s；0 = 不等待直接退出）")
+    ap.add_argument("--wait-writers", type=int, default=2400, metavar="S",
+                    help="检测到别的日更写方时最多等多久（缺省 2400s；0 = 不等待直接退出）。"
+                         "⚠️ 2026-10-14：原缺省 900s **短于单轮加密日更**（budget 1200s、墙钟实测可达 "
+                         "33 分钟）⇒ 每小时的加密任务会以 rc=3 空转；改 2400s 覆盖单轮墙钟上限")
     ap.add_argument("--no-writer-guard", action="store_true",
                     help="关掉并发守卫（**只在确认无并发风险时用**；默认必须开）")
     ap.add_argument("--force", action="store_true",
@@ -467,9 +524,15 @@ def main() -> int:
         print("%-22s %-10s %6s %8s  %s" % ("开始", "结论", "步数", "耗时", "失败步"))
         for f in files:
             d = json.loads(f.read_text(encoding="utf-8"))
-            bad = [s["id"] for s in d["steps"] if s["rc"] not in (0,)]
+            # ⚠️ 失败步**从 steps 现算**，不信台账里的 `failed` 字段 ——
+            #    2026-10-14 前写下的台账把"非关键 rc≠0"记成 warn 且 `failed` 为空，
+            #    直接读字段会把那次失败显示成"无"（历史台账同样按新口径重判）。
+            v, f_any, f_crit = summarize(d.get("steps") or [])
+            bad = ",".join(f_any) or "无"
+            if f_any and v == "PASS":                   # 旧台账：当时判成了 PASS
+                bad += "（旧台账记为 PASS，按现口径重判为 FAIL）"
             print("%-22s %-10s %6d %7.0fs  %s" % (
-                d["started"][:19], d["verdict"], len(d["steps"]), d["elapsed_s"], ",".join(bad) or "无"))
+                d["started"][:19], v, len(d.get("steps") or []), d.get("elapsed_s") or 0, bad))
         return 0
 
     day = latest_fact_day()
@@ -550,8 +613,11 @@ def main() -> int:
             continue
         print(f"\n▶ {sid} {name} …", flush=True)
         rc, el, tail, out = run_step(st, env)
-        state = "ok" if rc == 0 else ("warn" if rc in (1,) and not crit else "fail")
+        # 🔴 rc≠0 一律记 fail（**不再按 critical 降级成 warn**）—— 见 summarize() 的根因注释。
+        #    critical 只决定"下游是否被跳过"，不决定"这算不算失败"。
+        state = "ok" if rc == 0 else "fail"
         results.append({"id": sid, "name": name, "rc": rc, "state": state,
+                        "critical": bool(crit),
                         "elapsed_s": el, "tail": tail,
                         "argv": subprocess.list2cmdline(argv)})
         if LOG:
@@ -566,34 +632,34 @@ def main() -> int:
             failed.add(sid)
 
     elapsed = round(time.time() - t_all, 1)
-    hard = [s["id"] for s in results if s["state"] == "fail"]
-    verdict = "PASS" if not hard else "FAIL"
+    verdict, failed_any, failed_crit = summarize(results)
     release_lock()                      # 写锁：本轮结束即放（残锁 2 小时后自动清）
     STATE.mkdir(parents=True, exist_ok=True)
     stamp = started.strftime("%Y%m%d-%H%M%S")
     doc = {"schema": 1, "started": started.isoformat(), "day": day, "phase": a.phase,
            "verdict": verdict, "elapsed_s": elapsed, "steps": results,
-           "failed": hard, "ok": sorted(done_ok)}
+           "failed": failed_any, "failed_critical": failed_crit, "ok": sorted(done_ok)}
     (STATE / f"机械_{a.phase}_{stamp}.json").write_text(json.dumps(doc, ensure_ascii=False, indent=1),
                                                         encoding="utf-8")
 
     print("\n" + "=" * 88)
-    print(f"结论 {verdict}：成功 {len(done_ok)} / 失败 {len(hard)} / 共 {len(results)} 步，耗时 {elapsed}s")
-    if hard:
-        print("失败步：" + ", ".join(hard))
+    print(f"结论 {verdict}：成功 {len(done_ok)} / 失败 {len(failed_any)}"
+          f"（其中关键 {len(failed_crit)}） / 共 {len(results)} 步，耗时 {elapsed}s")
+    if failed_any:
+        print("失败步：" + ", ".join(failed_any))
     print(f"台账：{STATE / ('机械_' + stamp + '.json')}")
     print("查日志：%PY% scripts\\v2\\日志.py list --command 日更机械 --limit 5")
     print("        %PY% scripts\\v2\\日志.py grep --days 1 \"日更机械.step\" --limit 30")
     print("=" * 88)
     if a.json:
-        print(json.dumps({"schema": 1, "ok": not hard, "command": "日更机械",
+        print(json.dumps({"schema": 1, "ok": not failed_any, "command": "日更机械",
                           "data": doc}, ensure_ascii=False))
     if LOG:
         try:
-            LOG.done(0 if not hard else 1)      # 日志契约：正常收尾（否则每次留 run.abort WARN）
+            LOG.done(0 if not failed_any else 1)  # 日志契约：正常收尾（否则每次留 run.abort WARN）
         except Exception:                                           # noqa: BLE001
             pass
-    return 1 if hard else 0
+    return 1 if failed_any else 0
 
 
 if __name__ == "__main__":

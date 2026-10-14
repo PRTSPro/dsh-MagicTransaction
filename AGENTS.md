@@ -44,7 +44,7 @@
 | 回测产物规范（策略层，参照 CHESHI 规则） | .agents/docs/回测产物规范.md |
 | **对拍验收**（改动配可证伪的对拍 / 四种形式判据 / 留痕与例外登记） | .agents/docs/对拍规范.md |
 | 备份 / 灾备 / 快照 / 自动备份 hook / 恢复演练 | .agents/docs/备份体系.md |
-| **统一日志系统 + 回看模块**（JSONL 契约 · 人读格式 · 接入配方 · 日志.py list/tail/stats/grep/prune · **`回看.py`：DSH 会话归档 + 操作台账（被动记录人对本项目的操作与结果：DSH 轨迹/PS 历史/run 包装）+ 四维度复盘 · 资产 `dsh_sessions\`（只收 E:\A-data 工作区、入快照不入 git）· 计划任务「A-data review ingest」每 30 分钟 · 门禁「日志域质检」L1~L6 + O1/O2） | .agents/docs/日志系统.md（驱动技能 `log-cli`；原 `dsh-session-miner` 已并入） |
+| **统一日志系统 + 回看模块**（JSONL 契约 · 人读格式 · 接入配方 · 日志.py list/tail/stats/grep/prune · **`回看.py`：DSH 会话归档 + 操作台账（被动记录人对本项目的操作与结果：DSH 轨迹/PS 历史/run 包装）+ 四维度复盘 · 资产 `dsh_sessions\`（只收 E:\A-data 工作区、入快照不入 git）· 计划任务「A-data review ingest」每 30 分钟 · 门禁「日志域质检」**L1~L7** + O1/O2 —— **2026-10-14 加 L7「未收尾」**（`run.start` 写了却既无 `run.finish` 也无 `run.abort`；实测 8~10%，最大一坨是 `md_tools` 里走 `std::process::exit` 的 15 处路径 ⇒ 已全部补 `adata_log::finish(rc)`）+ **静态守卫 `l7_exit_paths()`**（新加 `process::exit` 而没收尾 ⇒ 判红）；档位与"24h 实测窗口/常驻白名单"的取舍见 已知陷阱「日志'未收尾'」条） | .agents/docs/日志系统.md（驱动技能 `log-cli`；原 `dsh-session-miner` 已并入） |
 | 技能库（按域：数据 / 备份 / 策略文件 / 回测 / 股票池 / **加密** / **公告** / **研报(rep-cli)** / **因子(alpha)** / 数据源 / 文档同步 / **深度审查** / **投研台(investment-desk)** / **实盘(live-cli)** / **双模式预设(mode-preset·dev-mode·prod-mode)** / `/mtw`） | .agents/skills/<名字>/SKILL.md |
 | **深度审查**（**并发守卫·结论落盘·预算与收敛 DoD** / 判据与分级 / 分档对抗式证伪 / 修复批次纪律 / 报告模板） | .agents/skills/deep-review/SKILL.md |
 | **因子(alpha)研究系统**（DSL/注册表/静态门 · 算子核与 OPSET · 面板装配口径 · IC/IR/严格门/指纹/多重检验 · 对拍与门禁「因子域/因子域交付档」 · **组合层/成本/尾部剔除/合成/相关性与衰减/中性化/容量与拥挤度/归因（§10~§18）** · **因子研究记录 alpha note（§19）** · 加因子流程与陷阱） | .agents/docs/因子系统.md |

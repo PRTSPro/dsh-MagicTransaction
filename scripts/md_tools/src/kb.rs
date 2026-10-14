@@ -2171,6 +2171,7 @@ fn cmd_advise_batch(
         }
     }
     if n_reject > 0 {
+        adata_log::finish(1);
         std::process::exit(1);
     }
     Ok(())
@@ -2192,6 +2193,7 @@ fn cmd_advise(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
     if o.verdict == "reject" {
         // rc=1 不是「命令出错」，是「不许做」—— 与契约 §3 一致。
+        adata_log::finish(1);
         std::process::exit(1);
     }
     Ok(())
@@ -4453,6 +4455,7 @@ fn cmd_self_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     if n_fail > 0 {
+        adata_log::finish(1);
         std::process::exit(1);
     }
     Ok(())
@@ -4903,6 +4906,7 @@ fn parse_find_args(args: &[String]) -> Result<FindArgs, Box<dyn std::error::Erro
         match s {
             "--help" | "-h" => {
                 out(find_usage());
+                adata_log::finish(0);
                 std::process::exit(0);
             }
             "--glob" => a.glob = true,
@@ -5156,6 +5160,7 @@ fn cmd_find(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", emit::ok("kb find", &payload));
         // 与人读视图**同口径**：未命中 ⇒ rc=1（数据仍在 envelope 里，方便机器判"确实没有"）
         if total == 0 {
+            adata_log::finish(1);
             std::process::exit(1);
         }
         return Ok(());
@@ -5179,6 +5184,7 @@ fn cmd_find(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     ));
     if groups.is_empty() {
         out("未命中任何行。建议：换更短的关键词 / 去掉 --glob / 确认 vault 路径。");
+        adata_log::finish(1);
         std::process::exit(1);
     }
     for g in &shown {
@@ -5283,6 +5289,7 @@ fn parse_decide_args(args: &[String]) -> Result<DecideArgs, Box<dyn std::error::
         match s {
             "--help" | "-h" => {
                 out(decide_usage());
+                adata_log::finish(0);
                 std::process::exit(0);
             }
             "--date" => {
