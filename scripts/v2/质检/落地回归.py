@@ -1997,6 +1997,13 @@ def case_FUT01_fut_landing_selftest() -> list:
     筛选于是用了偏低的品种级费率，属结论级误差）。
     另一层理由：新脚本**不许往 `KNOWN_UNCOVERED` 里塞**（那张表只许缩小），所以必须先有用例
     —— 本用例即 TE-01 覆盖守门的入口（源码里出现 `LANDING / "期货日更.py"`）。
+
+    🔴 **2026-10-14（FUT-20261014-01）新增第 11/12 例**（本用例自动跟着覆盖）：
+    `fut_main` 的 `prev_symbol`/`switched` 必须在**同一天被重写**后逐位不变 ——
+    修复前拿 `max(trading_day)` 当比较基准 ⇒ 当天一重写基准就变成自己
+    （机械任务 17:40 先写 partial、此后必重跑 ⇒ 必然复发；实测 164 行全部污染）。
+    ⚠️ 例数是**动态取**的（`期货日更.py` 打印 `全部通过（N 例）`），本用例只断言 rc=0 + "全部通过"，
+    **不锁死例数** —— 锁死数字会在下次加例时变成假陈述（本仓踩过）。
     """
     import subprocess
     mod = LANDING / "期货日更.py"
@@ -2004,7 +2011,8 @@ def case_FUT01_fut_landing_selftest() -> list:
                        encoding="utf-8", errors="replace")
     txt = ((r.stdout or "") + (r.stderr or "")).strip()
     return [
-        ("FUT-01 期货日更 --self-test 全过（夜盘归属/不可能值过滤/结算价置 NULL/逐合约例外 共 10 例）",
+        ("FUT-01 期货日更 --self-test 全过（夜盘归属/不可能值过滤/结算价置 NULL/逐合约例外"
+         "/fut_main 同日重写逐位不变 等）",
          r.returncode == 0 and "全部通过" in txt,
          (txt.splitlines()[-1][:120] if txt else "")),
     ]
@@ -2187,6 +2195,59 @@ def case_REP01_report_domain() -> list:
     return res
 
 
+def case_FUT02_fut_qa_selftest() -> list:
+    """FUT-02（2026-10-14）：把 `期货质检.py --self-test` 拉进自动化网。
+
+    🔴 **为什么必须单列**（本仓记过的一类坑：`已知陷阱.md`「判据/自检类」首条）：
+    `期货质检.py::main()` 是 `if a.self_test: return self_test()` —— **`--self-test` 只跑自检、
+    不跑真判据**。门禁「期货域质检」跑的是**不带** `--self-test` 的那条命令（真判据，对真库），
+    于是**13 例负例/正例从来没被任何自动化执行过** —— 判据会漂移成"看着判了其实没判"
+    而门禁全绿（原始层质检的自检当年就是这么漂移成恒 FAIL 的）。
+    ⇒ 按既有的「自检 / 真跑档」先例（门禁第 27/28 域、EM-06 东财质检）**单列一条**，
+    **不**把它塞进「期货域质检」那条命令（塞进去会用自检**顶掉**真判据 = 放宽）。
+
+    覆盖什么：F1~F7 每条都有必然失败的负例夹具（夜盘归属 / 主键重复 / OHLC 越界 /
+    账本漏记 / 主力非最大 / `prev_symbol` 写成自己 / 周五夜盘周六尾巴的一正一反 / 参数口径）。
+    """
+    import subprocess
+    mod = QC / "期货质检.py"
+    r = subprocess.run([sys.executable, str(mod), "--self-test"],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    t = ((r.stdout or "") + (r.stderr or "")).strip()
+    return [
+        ("FUT-02 期货质检 --self-test 全过（F1~F7 负例自证：夜盘归属/主键/量级/账本/"
+         "主力链接自洽/周六尾巴/参数口径）",
+         r.returncode == 0 and "自检结论 PASS" in t,
+         (t.splitlines()[-1][:120] if t else "")),
+    ]
+
+
+def case_CRYPTO03_budget_failfast_selftest() -> list:
+    """CRYPTO-03（2026-10-14）：把「预算耗尽 ⇒ fail-fast」的自检拉进自动化网。
+
+    事故（实测）：加密机械每小时跑一次 `c1 加密日更（滚动续跑）`，每次都 **rc=124 超时（>2400s）**。
+    日志拆开后真因**不是源坏**（实测同栈打 `/fapi/v1/fundingRate` 2.01s 拿回 6 行）：
+    每个数据集只完成 ~160/525 个标的（240s 预算 ÷ ~1.5s/标的），
+    **预算耗尽后主循环仍逐项空转**（每项先查一次 DuckDB 账本 ~0.4s、再抛"超预算"、再打一行日志）
+    ⇒ **2,574 项白烧 36 分钟**，最后被编排器超时杀掉。每小时重来一次，数据一直没推进。
+
+    🔴 这条判据守的是 `_budget_gate` 的三件事（每件都对应一次真实误判风险）：
+    ① 窗口内**不许**停手（否则正常取数被误判成预算耗尽 ⇒ 本可完成的数据被丢弃）；
+    ② 窗口耗尽时"未跑项数" = 总数 − 已完成（不许把已完成的重算成未跑 ⇒ 虚报缺口）；
+    ③ 做满/做超时未跑必须为 0（不许出现负 pending）。
+    """
+    import subprocess
+    mod = LANDING / "加密日更.py"
+    r = subprocess.run([sys.executable, str(mod), "--self-test"],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    t = ((r.stdout or "") + (r.stderr or "")).strip()
+    return [
+        ("CRYPTO-03 加密日更 --self-test 全过（预算闸：窗口内不停手/耗尽停手/未跑数正确/无负 pending）",
+         r.returncode == 0 and "自检：全部通过" in t,
+         (t.splitlines()[-1][:120] if t else "")),
+    ]
+
+
 CASES = {
     "REP-01 研报域（类别·路径·NaN·反爬·派生列名·三脚本自检）": case_REP01_report_domain,
     "RT-SNAP-01 实时快照通道（单位/停牌/前缀/failover）": case_RT_SNAP01_snapshot_channel,
@@ -2206,6 +2267,7 @@ CASES = {
     "F-GW-03 财务 --期 强制重导": case_FGW03_force_period,
     "F-IDX-04 指数 --json 活开关": case_FIDX04_json_alive,
     "B1-residual 加密账本「该日已闭合」守门": case_B1residual_closed_day,
+    "CRYPTO-03 加密日更预算闸 fail-fast（自检）": case_CRYPTO03_budget_failfast_selftest,
     "CD-CR-04 加密逐标的覆盖判据": case_CDCR04_symbol_coverage,
     "AP-01 交易日历水平线 fail-closed": case_AP01_calendar_horizon,
     "GATE-NEW-02 指纹报警不洗白基线": case_FP02_changed_not_washed,
@@ -2216,6 +2278,7 @@ CASES = {
     "ETF-CA-01 公司行为事件表（折算/分红派生 + 金标 + 价值连续）": case_ETF_CA_events,
     "EM-01 东财六族落地（列名/单位/主键策略/缺键拒/自检/三向对账）": case_EM01_eastmoney_lander,
     "FUT-01 期货日更口径（夜盘归属/不可能值/结算价/逐合约保证金例外）": case_FUT01_fut_landing_selftest,
+    "FUT-02 期货质检自检（F1~F7 负例，此前从不被自动化执行）": case_FUT02_fut_qa_selftest,
     "EM-02 筹码分布 CYQ（固定网格/股本回填/换手单位/不变量）": case_EM02_cyq_chips,
     "EM-03 行业分类维表（build/四判据/时点性诊断/负例）": case_EM03_industry_dim,
     "EM-04 分钟单位修正（科创板 ×100 回修 / 幂等 / --only-extra 安全阀）": case_EM04_unit_repair,

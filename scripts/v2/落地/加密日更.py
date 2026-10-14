@@ -47,7 +47,7 @@ import os
 import sys
 import time
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, date as _date
 
 # ⚠️ 与项目其他数据源**相反**：加密交易所直连不通（DNS 污染 + 连接超时），
 # 必须走 Clash 代理。这里清掉通用代理环境变量只是防"半路被别的脚本设上"，
@@ -63,7 +63,7 @@ import _cryptosrc as CS                                                  # noqa:
 
 # CLI 参数白名单（2026-09-30 审计 P0-2：未知旗标 fail fast，不静默忽略）
 _KNOWN_FLAGS = (
-    "--dry-run", "--full", "--json", "--help",
+    "--dry-run", "--full", "--json", "--help", "--self-test",
     "--symbols", "--freqs", "--start", "--end", "--datasets",
     "--budget", "--pause", "--force-days", "--no-verify",
 )
@@ -91,6 +91,8 @@ DEFAULT_FREQS = ("1m", "5m", "15m", "1h", "1d")
 
 #: 合约统计类数据集的统计周期（交易所只给这几档）
 STATS_PERIOD = "1h"
+#: 排序用的"下界日期"（水位为 None 的标的视为"从未取到"⇒ 排最前；这里只用于排序键，不参与业务）
+_MIN_DAY = _date(1970, 1, 1)
 
 #: 交易所对以下三个数据集**只保留最近 30 天**（硬限制，回补更早拿不到）
 RECENT_ONLY_DAYS = 30
@@ -498,7 +500,7 @@ def land_kline(con, http, symbol: str, freq: str, days: list, *, force: bool) ->
     """K 线：按**连续缺口区间**取数、一次删一次插（幂等；见 `contiguous_runs`）。"""
     done = logged_days(con, "kline", symbol, freq=freq)
     todo = [d for d in days if force or d not in done]
-    ok = failed = row_total = 0
+    ok = failed = deferred = row_total = 0
     for run in contiguous_runs(todo):
         t = time.time()
         s = datetime(run[0].year, run[0].month, run[0].day)
@@ -535,11 +537,19 @@ def land_kline(con, http, symbol: str, freq: str, days: list, *, force: bool) ->
                 failed += len(run)
         except CS.CryptoSourceError as ex:
             ms = int((time.time() - t) * 1000)
-            # 失败日：逐日记 0（整段失败，没有"哪天多少行"可言）
-            mark_many(con, "kline", symbol, run, 0, "fail", ms, freq=freq)
-            log(f"  ✗ kline {symbol} {freq} {run[0]}~{run[-1]} 失败：{str(ex)[:140]}")
-            failed += len(run)
-    return {"ok": ok, "skipped": len(days) - len(todo), "failed": failed, "rows": row_total}
+            if classify_source_error(ex) == "defer":
+                # 预算窗口切在这一段中间 ⇒ **本轮没真正尝试**，不记 fail（下一轮续跑）。
+                # 不写 mark 行是刻意的：import_log 只有 ok/fail 两种语义，塞第三种状态会污染
+                # `加密质检` C6（它按 fail 计数）与所有按"非 ok"计数的消费方。
+                log(f"  ⏱ kline {symbol} {freq} {run[0]}~{run[-1]} 超预算未跑（下轮续）")
+                deferred += len(run)
+            else:
+                # 失败日：逐日记 0（整段失败，没有"哪天多少行"可言）
+                mark_many(con, "kline", symbol, run, 0, "fail", ms, freq=freq)
+                log(f"  ✗ kline {symbol} {freq} {run[0]}~{run[-1]} 失败：{str(ex)[:140]}")
+                failed += len(run)
+    return {"ok": ok, "skipped": len(days) - len(todo), "failed": failed,
+            "deferred": deferred, "rows": row_total}
 
 
 def land_funding(con, http, symbol: str, days: list, *, force: bool) -> dict:
@@ -549,7 +559,7 @@ def land_funding(con, http, symbol: str, days: list, *, force: bool) -> dict:
     """
     done = logged_days(con, "funding", symbol)
     todo = [d for d in days if force or d not in done]
-    ok = failed = row_total = 0
+    ok = failed = deferred = row_total = 0
     for run in contiguous_runs(todo):
         t = time.time()
         s = datetime(run[0].year, run[0].month, run[0].day)
@@ -569,10 +579,15 @@ def land_funding(con, http, symbol: str, days: list, *, force: bool) -> dict:
             ok += len(run)
         except CS.CryptoSourceError as ex:
             ms = int((time.time() - t) * 1000)
-            mark_many(con, "funding", symbol, run, 0, "fail", ms)
-            log(f"  ✗ funding {symbol} {run[0]}~{run[-1]} 失败：{str(ex)[:140]}")
-            failed += len(run)
-    return {"ok": ok, "skipped": len(days) - len(todo), "failed": failed, "rows": row_total}
+            if classify_source_error(ex) == "defer":
+                log(f"  ⏱ funding {symbol} {run[0]}~{run[-1]} 超预算未跑（下轮续）")
+                deferred += len(run)
+            else:
+                mark_many(con, "funding", symbol, run, 0, "fail", ms)
+                log(f"  ✗ funding {symbol} {run[0]}~{run[-1]} 失败：{str(ex)[:140]}")
+                failed += len(run)
+    return {"ok": ok, "skipped": len(days) - len(todo), "failed": failed,
+            "deferred": deferred, "rows": row_total}
 
 
 def land_recent_stats(con, http, symbol: str, days: list, *, datasets: tuple) -> dict:
@@ -597,7 +612,7 @@ def land_recent_stats(con, http, symbol: str, days: list, *, datasets: tuple) ->
     floor = (_utcnow() - timedelta(days=RECENT_ONLY_DAYS - 1)).date()
     in_win = [d for d in days if d >= floor]
     out_win = len(days) - len(in_win)
-    res = {"ok": 0, "failed": 0, "out_of_window": out_win, "rows": 0}
+    res = {"ok": 0, "failed": 0, "deferred": 0, "out_of_window": out_win, "rows": 0}
     if not in_win:
         return res
     s = datetime(in_win[0].year, in_win[0].month, in_win[0].day)
@@ -652,10 +667,14 @@ def land_recent_stats(con, http, symbol: str, days: list, *, datasets: tuple) ->
             res["rows"] += n
             log(f"  {dataset}{'/' + kind if kind else ''} {symbol} → {n} 行")
         except CS.CryptoSourceError as ex:
-            mark(con, dataset, symbol, _utcnow().date(), 0, "fail",
-                 int((time.time() - t) * 1000), period=STATS_PERIOD, kind=kind)
-            log(f"  ✗ {dataset}{'/' + kind if kind else ''} {symbol} 失败：{str(ex)[:140]}")
-            res["failed"] += 1
+            if classify_source_error(ex) == "defer":
+                log(f"  ⏱ {dataset}{'/' + kind if kind else ''} {symbol} 超预算未跑（下轮续）")
+                res["deferred"] += 1
+            else:
+                mark(con, dataset, symbol, _utcnow().date(), 0, "fail",
+                     int((time.time() - t) * 1000), period=STATS_PERIOD, kind=kind)
+                log(f"  ✗ {dataset}{'/' + kind if kind else ''} {symbol} 失败：{str(ex)[:140]}")
+                res["failed"] += 1
     return res
 
 
@@ -682,6 +701,178 @@ def land_symbol_meta(con, http, symbols: list) -> dict:
 
 
 # ---------------------------------------------------------------- 主流程
+
+def _budget_gate(http, done: int, total: int) -> tuple:
+    """预算窗口是否已耗尽 ⇒ `(是否停手, 未跑项数)`。
+
+    🔴 **为什么必须有这个闸**（2026-10-14 实测，缺陷单见本文件 §预算）：
+    预算耗尽后，`HttpClient.get_json` 对每次调用都**立刻**抛"取数超预算"，但主循环**仍在逐项转** ——
+    而每项都要先查一次账本（DuckLake 查询，~0.4s/次）再抛异常、再打一行日志。
+    实测 20:00 那轮：每个数据集只完成 ~160/525 个标的（240s ÷ ~1.5s），
+    剩下的 **2,574 项**就这么空转了 **36 分钟**，最后被编排器 2400s 超时杀掉
+    （`日更机械.step c1 rc=124`，每小时重来一次，数据却一直没推进）。
+
+    修法：窗口耗尽 ⇒ **立刻停手**，把剩余标的如实记成"未跑（下轮续）"，
+    而不是记成 2,574 条失败。**语义未放宽**：这些项本来就不可能成功
+    （`get_json` 必然抛超预算），所以"失败"与"未跑"在**数据结果上完全一致**，
+    变的只是**不再白烧 36 分钟机器时间**、以及日志里不再出现一屏假失败。
+    """
+    if http.left() > 0:
+        return False, 0
+    return True, max(0, total - done)
+
+
+def sort_by_watermark(pairs: list) -> list:
+    """按**水位升序**给标的排序 —— Q9(a)「账本即游标，缺口驱动轮转」（工单 §2，老板已批）。
+
+    `pairs = [(symbol, watermark)]`，`watermark = date | None`（None = 账本里查不到"取到过数据"）。
+    规则（工单给的判据）：
+      ① `None`（从未取到）**排最前** —— 它们最该被尝试；
+      ② 其余按日期升序（最落后在前）；
+      ③ 水位相同时**保持输入相对顺序**（稳定排序 ⇒ 同一输入两次调用结果一致，**不许随机**）；
+      ④ 不改入参。
+
+    🔴 为什么需要它（2026-10-14 实测）：预算窗口每次都在**同一个位置**切掉尾巴 ——
+    `for sym in symbols` 每轮都从第 0 个开始 ⇒ 固定的一批标的**永远轮不上**。
+    实测 kline 有 **90 只（1d）/ 106 只（1h）**的水位停在 2026-09-12，而库整体已到 10-13。
+    """
+    return [s for s, _ in sorted(pairs, key=lambda p: (p[1] is not None, p[1] or _MIN_DAY))]
+
+
+def watermarks(con, dataset: str, *, freq: str = "", period: str = "") -> dict:
+    """每个标的的最新水位 = `import_log` 里 **status ∈ (ok, partial)** 的 `max(trade_date)`。
+
+    🔴 为什么**必须含 `partial`**（2026-10-15 实测）：统计族（`open_interest`/`long_short`/
+    `taker_ratio`）**从不写 `ok`** —— 30 天墙外的日子按 `partial` 记（实测三族 `ok` 行数 = **0**）。
+    只认 `ok` ⇒ 这三族的水位恒为 `None` ⇒ 排序对它们完全失效（达不到 Q9 的目的）。
+      · 含 `partial` = "我们真的取到过数据"（与 `fail` 区分开）；
+      · 纯 `fail` **不算水位** —— 否则"取过一次错的"会被当成"已经新鲜"，永远排在后面。
+    """
+    q = ["SELECT symbol, max(trade_date) FROM import_log",
+         "WHERE dataset=? AND status IN ('ok','partial')"]
+    args: list = [dataset]
+    for col, val in (("freq", freq), ("period", period)):
+        if val:
+            q.append("AND %s=?" % col)
+            args.append(val)
+    q.append("GROUP BY symbol")
+    return {r[0]: r[1] for r in con.execute(" ".join(q), args).fetchall()}
+
+
+def classify_source_error(ex: BaseException) -> str:
+    """把一个取数异常归类成 **"defer"（本轮没跑，下轮续）** 或 **"fail"（真失败）**。
+
+    🔴 为什么要有这个函数（2026-10-15 实测的**假失败**，机械层 `c1` 因此每小时 rc=1）：
+    预算窗口正好切在某个标的的取数过程中 ⇒ 抛的是"取数超预算"，但调用方
+    `except CryptoSourceError` 一律记 `fail` + `import_log.status='fail'`，日志出现
+    `✗ long_short/top_position AAVEUSDT 失败：取数超预算（240s）`，而**这一项本轮根本没被真正尝试**。
+
+    ⚠️ 归类**只能靠类型**，不许靠消息文本（`startswith("取数超预算")` 之类）：
+    判据一旦靠文案，就会在文案微调时静默退化 —— 而退化的方向恰好是"把真失败当未跑"（掩盖坏消息）。
+    ⚠️ 未知异常一律 `fail`（**永不**把不认识的东西当"未跑"）。
+    """
+    return "defer" if isinstance(ex, CS.CryptoBudgetError) else "fail"
+
+
+def self_test() -> int:
+    """自检：只验"预算闸"的判定与报数，不连库、不联网。
+
+    判据要点（每条都对应一次真事故）：
+    ① 窗口内 ⇒ **不许**停手（否则正常取数会被误判成预算耗尽）；
+    ② 窗口耗尽 ⇒ 停手，且"未跑项数" = 总数 − 已完成（不许把已完成的重算成未跑）；
+    ③ 刚好做完 ⇒ 未跑 0（不许报出负数的 pending）。
+    """
+    ok = True
+
+    class _FakeHttp:
+        def __init__(self, left_s: float):
+            self._l = left_s
+
+        def left(self) -> float:
+            return self._l
+
+    cases = [
+        ("窗口内 100s", _FakeHttp(100.0), 160, 525, (False, 0)),
+        ("窗口耗尽 0s", _FakeHttp(0.0), 160, 525, (True, 365)),
+        ("已耗尽 -3s", _FakeHttp(-3.0), 1, 525, (True, 524)),
+        ("刚好做完", _FakeHttp(-1.0), 525, 525, (True, 0)),
+        ("做超了(不许负数)", _FakeHttp(-1.0), 530, 525, (True, 0)),
+    ]
+    for name, http, done, total, want in cases:
+        got = _budget_gate(http, done, total)
+        flag = "✓" if got == want else "✗"
+        if got != want:
+            ok = False
+        print(f"  {flag} {name}：done={done}/{total} ⇒ 停手={got[0]} 未跑={got[1]}（期望 {want}）")
+
+    # 反向用例：窗口哪怕只剩 0.1s 也不许停（避免"临结束时把整批判死"）
+    got = _budget_gate(_FakeHttp(0.1), 10, 100)
+    if got != (False, 0):
+        ok = False
+        print(f"  ✗ 窗口剩 0.1s 不许停手，实得 {got}")
+    else:
+        print("  ✓ 窗口剩 0.1s 不停手")
+
+    # ── 假失败归因（2026-10-15 实测：机械层 c1 每小时 rc=1 的真因）────────────────
+    # 判据：**超预算 ⇒ 未跑（defer）**；**其余（含"取不满"、未知异常）⇒ 真失败（fail）**。
+    # ⚠️ 第 3 条是**负例**：故意用父类 `CryptoSourceError` 承载"取数超预算"的文案 ⇒ 必须归成 fail。
+    #    它锁死"**只能按类型归类，不许按文案**"——否则文案一改就静默把真失败当未跑（掩盖坏消息）。
+    for name, ex, want in [
+        ("超预算（类型）⇒ 未跑", CS.CryptoBudgetError("取数超预算（240s）：AAVEUSDT top_position"), "defer"),
+        ("取不满 ⇒ 失败", CS.CryptoSourceError("取不满：区间内只取到 0 行"), "fail"),
+        ("父类带同款文案 ⇒ 仍失败（负例：不许按文案判）",
+         CS.CryptoSourceError("取数超预算（240s）：文案一样但类型不对"), "fail"),
+        ("未知异常 ⇒ 失败（不许掩盖）", RuntimeError("boom"), "fail"),
+    ]:
+        got = classify_source_error(ex)
+        if got != want:
+            ok = False
+            print(f"  ✗ {name}：实得 {got}（期望 {want}）")
+        else:
+            print(f"  ✓ {name}")
+
+    # 源侧端到端：预算 0 ⇒ 第一个请求立刻抛 CryptoBudgetError（left≤0 直接抛，**不联网**）
+    try:
+        _h = CS.HttpClient(budget_s=0.0, pause=0.0, proxy="direct")
+        _h.get_json("https://example.invalid/budget-probe", label="budget-probe")
+        ok = False
+        print("  ✗ 预算 0 竟未抛异常（源侧类型断言失效）")
+    except CS.CryptoBudgetError as ex:
+        print(f"  ✓ 预算 0 ⇒ CryptoBudgetError（{str(ex)[:44]}）")
+    except Exception as ex:                                             # noqa: BLE001
+        ok = False
+        print(f"  ✗ 预算 0 抛的是 {type(ex).__name__}，应为 CryptoBudgetError")
+
+    # ── Q9(a) 缺口驱动轮转：账本即游标（工单 §2，老板 2026-10-14 22:45 已批）──────────
+    # 判据（工单原文）：① 最落后者在首位；② 全平水位时顺序稳定（不许随机）。
+    # 实测动机：kline 1d 有 90 只、1h 有 106 只的水位停在 2026-09-12，而库整体已到 10-13
+    # —— 因为预算每次都在同一位置切尾巴，固定的一批标的永远轮不上。
+    _p = [("A", _date(2026, 10, 13)), ("B", None), ("C", _date(2026, 9, 12)),
+          ("D", _date(2026, 10, 13))]
+    for name, got, want in [
+        ("Q9 从未取到最先 + 最落后者在前 + 同水位保持输入序", sort_by_watermark(_p),
+         ["B", "C", "A", "D"]),
+        ("Q9 稳定排序（不许与输入序无关/不许随机）", sort_by_watermark(list(reversed(_p))),
+         ["B", "C", "D", "A"]),
+        ("Q9 全平水位 ⇒ 顺序与输入一致（原样）",
+         sort_by_watermark([("X", _date(2026, 10, 13)), ("Y", _date(2026, 10, 13))]), ["X", "Y"]),
+        ("Q9 空输入", sort_by_watermark([]), []),
+    ]:
+        if got != want:
+            ok = False
+            print(f"  ✗ {name}：实得 {got}（期望 {want}）")
+        else:
+            print(f"  ✓ {name}")
+    # 不许改入参（否则调用方拿到的 symbols 顺序会被悄悄改掉）
+    if _p[0][0] != "A" or len(_p) != 4:
+        ok = False
+        print("  ✗ Q9 改了入参（sort_by_watermark 必须无副作用）")
+    else:
+        print("  ✓ Q9 不改入参")
+
+    print("自检：全部通过" if ok else "自检：**有失败**")
+    return 0 if ok else 1
+
 
 def parse_args(argv: list) -> dict:
     """手写解析（与 md_tools 同风格：未知参数已由 guard 拦下，这里只取值）。"""
@@ -713,6 +904,8 @@ def main(argv: list) -> int:
     JSON_MODE = "--json" in argv
     a = parse_args(argv)
     VERIFY = not a["no_verify"]
+    if "--self-test" in argv:
+        return self_test()
 
     end = _d(a["end"]) if a["end"] else _utcnow()
     if a["full"]:
@@ -805,7 +998,7 @@ def main(argv: list) -> int:
         _order = _order[_rot:] + _order[:_rot]
         log(f"数据集顺序（按日轮转，防空头部队饿死后队）：{' → '.join(_order)}")
     for ds in _order:
-        agg = {"ok": 0, "skipped": 0, "failed": 0, "rows": 0}
+        agg = {"ok": 0, "skipped": 0, "failed": 0, "deferred": 0, "rows": 0}
         http.new_budget_window(ds)      # 每集独立墙钟窗口（整轮仍受编排器超时约束）
         t_ds = time.time()
         if ds == "symbol_meta":
@@ -813,27 +1006,62 @@ def main(argv: list) -> int:
         elif ds in ("open_interest", "long_short", "taker_ratio"):
             # 统计类是"一次请求覆盖整个区间"的形态 → 按**标的**循环，
             # 且只跑本轮点名的这一个数据集（见 land_recent_stats docstring）
-            for sym in symbols:
+            # Q9(a)：按水位升序 ⇒ 最落后的那批先跑（否则它们永远轮不上，见 sort_by_watermark）
+            _wm = watermarks(con, ds, period=STATS_PERIOD)
+            _ordered = sort_by_watermark([(s, _wm.get(s)) for s in symbols])
+            log(f"[{ds}] 按水位排序（Q9）：最落后在首位 = {_ordered[0]}")
+            for i_sym, sym in enumerate(_ordered):
+                stop, pending = _budget_gate(http, i_sym, len(_ordered))
+                if stop:
+                    agg["budget_exhausted"] = True
+                    agg["pending"] = pending
+                    break
                 r = land_recent_stats(con, http, sym, days, datasets=(ds,))
-                for k in ("ok", "failed", "rows"):
+                for k in ("ok", "failed", "deferred", "rows"):
                     agg[k] += r.get(k, 0)
                 agg["skipped"] += r.get("out_of_window", 0)
         else:
-            for sym in symbols:
+            # Q9(a)：kline 取"**最差周期**的水位"（任一周期落后 ⇒ 该标的排前面）；
+            # funding 取其自身水位。统计族在上一支路。
+            if ds == "kline":
+                _by_f = {f: watermarks(con, "kline", freq=f) for f in freqs}
+                _key = {s: min([_by_f[f][s] for f in freqs if s in _by_f[f]], default=None)
+                        for s in symbols}
+            else:
+                _wm = watermarks(con, ds)
+                _key = {s: _wm.get(s) for s in symbols}
+            _ordered = sort_by_watermark([(s, _key.get(s)) for s in symbols])
+            log(f"[{ds}] 按水位排序（Q9）：最落后在首位 = {_ordered[0]}")
+            for i_sym, sym in enumerate(_ordered):
+                stop, pending = _budget_gate(http, i_sym, len(_ordered))
+                if stop:
+                    agg["budget_exhausted"] = True
+                    agg["pending"] = pending
+                    break
                 if ds == "kline":
                     for f in freqs:
                         r = land_kline(con, http, sym, f, days, force=force_all)
-                        for k in ("ok", "skipped", "failed", "rows"):
+                        for k in ("ok", "skipped", "failed", "deferred", "rows"):
                             agg[k] += r.get(k, 0)
                 elif ds == "funding":
                     r = land_funding(con, http, sym, days, force=force_all)
-                    for k in ("ok", "skipped", "failed", "rows"):
+                    for k in ("ok", "skipped", "failed", "deferred", "rows"):
                         agg[k] += r.get(k, 0)
         agg["elapsed_s"] = round(time.time() - t_ds, 1)
         summary["datasets"][ds] = agg
         summary["failed"] += agg.get("failed", 0)
-        log(f"[{ds}] ok={agg['ok']} skipped={agg['skipped']} "
-            f"failed={agg['failed']} rows={agg['rows']} ({agg['elapsed_s']}s)")
+        summary["deferred_total"] = summary.get("deferred_total", 0) + agg.get("deferred", 0)
+        if agg.get("budget_exhausted"):
+            # 如实报"没跑完"，与"失败"分开 —— 否则看日志的人分不清"源坏了"与"时间不够"
+            log(f"[{ds}] ok={agg['ok']} skipped={agg['skipped']} "
+                f"failed={agg['failed']} deferred={agg['deferred']} rows={agg['rows']} ({agg['elapsed_s']}s) "
+                f"⏱ 预算窗口耗尽 ⇒ 剩余 {agg['pending']} 个标的**未跑**（下一轮续跑；"
+                f"这不是失败，别再按失败排查）")
+            summary.setdefault("pending_total", 0)
+            summary["pending_total"] += agg["pending"]
+        else:
+            log(f"[{ds}] ok={agg['ok']} skipped={agg['skipped']} "
+                f"failed={agg['failed']} deferred={agg['deferred']} rows={agg['rows']} ({agg['elapsed_s']}s)")
 
     con.close()
     summary["elapsed_s"] = round(time.time() - _t0, 1)
@@ -855,6 +1083,19 @@ def main(argv: list) -> int:
         log(f"完成（有失败）：{summary['failed']} 项失败，见上方 ✗ 行；重跑本命令会自动重做失败项")
         emit_json(False, summary, code="partial_fail",
                   msg=f"{summary['failed']} 项失败（import_log 已记 fail，重跑自动重做）")
+        notify_backup()
+        return 1
+
+    # 🔴 **预算耗尽 ≠ 完成**（2026-10-14，CRYPTO-BUDGET-01）：fail-fast 让"未跑"不再伪装成"失败"，
+    # 但**退出码不放松** —— 编排器/人看到 `c1` 仍应是"这一步没做完"，否则"只做了 30% 却报成功"
+    # 正是最该防的那种静默降级（本缺陷当初连续 4 小时报 FAIL 而无人查，靠的正是 rc≠0 这条线）。
+    # 区别只在于**文案与 code**：`budget_exhausted`（时间不够，下轮续，**不是数据/源的问题**）
+    # 与 `partial_fail`（真失败，import_log 已记 fail）必须能一眼分开。
+    if summary.get("pending_total"):
+        log(f"完成（**未跑完**）：{summary['pending_total']} 个标的因预算窗口耗尽未跑 —— "
+            f"下一轮按滚动续跑自动继续；这不是失败，别按失败排查")
+        emit_json(False, summary, code="budget_exhausted",
+                  msg=f"预算窗口耗尽：{summary['pending_total']} 个标的未跑（可续跑；非失败）")
         notify_backup()
         return 1
 

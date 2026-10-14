@@ -121,6 +121,21 @@ class CryptoSourceError(RuntimeError):
     """取数失败（含超预算、取不满、业务错误码）。"""
 
 
+class CryptoBudgetError(CryptoSourceError):
+    """**墙钟预算窗口耗尽**（不是源/oracle 的问题，是"这一轮时间到了"）。
+
+    🔴 为什么单独立一个类型（2026-10-15 实测的**假失败**）：预算窗口正好切在某个标的的
+    取数过程中 ⇒ `get_json` 抛错的**同一条消息**与"源坏"混在一起，调用方 `except
+    CryptoSourceError` 一律记 `fail` ⇒ 日志出现
+    `✗ long_short/top_position AAVEUSDT 失败：取数超预算（240s）`、
+    `import_log` 记 `fail`、`加密质检` C6（fail 计数）跟着报、机械层 `c1` 每小时 `rc=1`。
+    **而这一项本轮根本没被真正尝试**（下一轮会续跑）⇒ 归因错了。
+
+    修法：超预算单独抛 `CryptoBudgetError`，调用方据此记"**未跑（下轮续）**"而不是"失败"。
+    继承 `CryptoSourceError` ⇒ 旧调用方（没有单独分支的）行为**不变**，不会因本改动而静默放行。
+    """
+
+
 # ---------------------------------------------------------------- 原始层接线
 # 2026-10-13 老板指示：**进 DuckLake 的数据必须先落原始层**（源原样字节，见 scripts\v2\原始层.py）。
 # 本模块是加密域唯一的 HTTP 出入口 ⇒ 在这里挂钩子最不易漏（业务侧零改动）。
@@ -257,6 +272,17 @@ class HttpClient:
     def _left(self) -> float:
         return self._deadline - time.monotonic()
 
+    def left(self) -> float:
+        """**本预算窗口还剩多少秒**（≤0 = 已耗尽）。
+
+        🔴 公开出来的理由（2026-10-14 实测）：预算耗尽后，`get_json` 对**每一次**调用都立刻抛
+        "取数超预算"，但**调用方仍在逐项循环** —— 而每次循环都先查一次账本（DuckLake，~0.4s/次）
+        再抛异常。实测 `加密日更.py` 因此把 **2,574 项**逐个空转掉了 **36 分钟**，
+        最后被编排器的 2400s 超时杀掉（`c1 加密日更 rc=124`）。
+        ⇒ 调用方需要这个数来**在窗口耗尽时立刻停手**（fail-fast），而不是把剩下的项一条条"报失败"。
+        """
+        return self._left()
+
     def new_budget_window(self, label: str = "") -> float:
         """**重置墙钟预算窗口**（同一进程内换个阶段重新计时）→ 返回新窗口秒数。
 
@@ -283,7 +309,7 @@ class HttpClient:
         for attempt in range(self.retry + 1):
             left = self._left()
             if left <= 0:
-                raise CryptoSourceError(
+                raise CryptoBudgetError(
                     f"取数超预算（{self.budget_s:.0f}s）：{label or url}"
                     + (f"（最后一次错误：{last}）" if last else ""))
             if self.pause > 0:

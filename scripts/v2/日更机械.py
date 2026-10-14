@@ -95,12 +95,32 @@ def latest_fact_day() -> str:
 
 #: 会**写 lake / 事实层**的日更脚本（硬约束 4：同一 catalog 的写方永不并发）。
 #: 本编排器启动前要确认这些都不在跑 —— 否则两个日更链并发写库会损坏数据。
+#:
+#: 🔴 **2026-10-14 23:45 修死锁（实测事故）**：本表原先还含 `"日更机械.py"` 与 `"backup"`，造成
+#: **两条编排器互等、双双跑到 2400s 上限**（`--phase research` 等 88 次、`--phase main` 等 76 次，
+#: 23:00 的 DSH 任务并发拉起两条；日志实测两者都把对方列进"写方"）。两处删改理由：
+#:   ① **`日更机械.py` 不该在这里** —— 编排器之间已由**文件锁** `_state/.mech.lock` 串行化
+#:      （锁是权威且 fail-closed），再按进程表互相阻塞就是**循环等待**：A 等 B、B 等 A，永不结束。
+#:      ⇒ 删掉；进程表只保留"抓**非锁感知**的外部写方"这个用途（DSH 会话直接跑的落地脚本）。
+#:   ② **`backup` 不该在这里** —— 快照是**纯读者**：它不碰任何 DuckLake catalog、不取任何写锁，
+#:      并发只影响**它自己**的一致性，**不可能损坏日更写入**（硬约束 4 管的是"两个写方"）。
+#:      实测代价：机械盘上一份快照 **68~69 分钟**，每小时都有 ~70 分钟存在"写方"⇒ **日更几乎永远等不到窗口**
+#:      （今天 17:00 整日更 rc=1 = 等待 114 次从未 finish）。
+#:      ⇒ 改成只认 `backup restore`（它**会覆盖整仓**，是真写方）。
+#: ⚠️ **残留风险（已登记，未解决）**：快照若与湖写入并发，**快照自身**可能捕获"catalog 与 data 不同步"
+#: 的一刻。这是 `backup` 自己的一致性问题，应由 backup 侧解决（写前查锚点/写后自检），
+#: **不该用"堵死日更"来回避**。见 工作区\期货链路修复_20261014\交接工单_20261014.md §6。
 WRITERS = (
     "分钟腾讯日更.py", "日切片落地.py", "复权因子xdxr.py", "派生频率落地.py",
     "加密日更.py", "ETF日更.py", "指数日线腾讯.py", "公告日更.py", "公告事件派生.py",
     "财务免费源日更.py", "财务指标工厂.py", "财务时点事件落地.py",
-    "日更机械.py", "build-biz", "build-ind", "backup",
+    "build-biz", "build-ind",
 )
+
+#: 只在**特定子命令**下才是写方的（子串匹配整条命令行）——
+#: `backup auto`/`snapshot`/`list`/`verify`/`prune`/`anchor` 全是只读或只写目标盘，**唯 `restore` 覆盖整仓**。
+WRITERS_SUBCMD = ("backup restore",)
+
 
 
 def other_writer_running() -> list[tuple[int, str]]:
@@ -142,12 +162,28 @@ def other_writer_running() -> list[tuple[int, str]]:
             continue
         if pid in exclude or ppid in exclude:      # 自己 / 自己的父（redirector）/ 自己的子
             continue
-        cmd = parts[2]
-        for w in WRITERS:
-            if w in cmd:
-                hits.append((pid, w))
-                break
+        h = writer_hit(parts[2])
+        if h:
+            hits.append((pid, h))
     return sorted(set(hits))
+
+
+def writer_hit(cmd: str) -> str | None:
+    """命令行 → 命中的**阻塞写方**名字；None = 不是写方（可以并发）。
+
+    🔴 抽成纯函数是为了**可单测**（2026-10-14 死锁事故的教训）：
+    "哪些进程算写方"必须能直接被断言 ——
+      · `backup auto|snapshot|list|verify|prune|anchor` ⇒ **None**（纯读者/只写目标盘，不碰 catalog）
+      · `backup restore` ⇒ 命中（**它会覆盖整仓**，是真写方）
+      · 别的 `日更机械.py` ⇒ **None**（编排器之间由**文件锁**串行；按进程表互相阻塞 = 循环等待）
+    """
+    for w in WRITERS:
+        if w in cmd:
+            return w
+    for w in WRITERS_SUBCMD:                    # 只有 `backup restore` 这类才按子命令判
+        if w in cmd:
+            return w
+    return None
 
 
 def wait_writers_free(max_wait_s: int, quiet: bool = False) -> tuple[bool, list[tuple[int, str]]]:
@@ -286,15 +322,20 @@ def build_steps(phase: str, day: str, today: str):
         #   · 528 只 × 5 周期 × 6 数据集**单轮跑不完是设计允许的**（--budget 到点优雅退出、
         #     import_log 记 fail、下一轮按 symbol×freq 续跑）⇒ 高频跑正好让它滚动推进；
         #   · 持仓量/多空比/主动买卖量**交易所只保留最近 30 天** ⇒ 跑得越勤越不漏。
-        # budget 取 240s **每数据集**（2026-10-14 改为"每集独立窗口 + 数据集轮转"）：
+        # budget 取 **350s 每数据集**（2026-10-14 改为"每集独立窗口 + 数据集轮转"；
+        #    2026-10-15 按工单 §2 **Q2**（老板 2026-10-14 22:45 已批）由 240 → 350）：
         #    原本 1200s 是**整轮共用**的 deadline，实测 kline 每次都把它烧光 ⇒ funding/open_interest/
         #    long_short/taker_ratio **一次都没跑过**（门禁 C7 一直在报它们滞后 16~18h，而 kline 新鲜）。
-        #    现在 6 个数据集 × 240s ≈ 24 分钟（含 pause），仍在单轮墙钟之内，长尾数据集也吃得上。
+        #    240s 的残留问题（实测 2026-10-14~15）：每集只够 ~118~160 标的（525 只），
+        #    且切在标的中途会把"时间到"记成"这个标的失败"⇒ 机械层 c1 每小时 rc=1（假失败）。
+        #    改 350s：6×350 = 2100s < 编排器 2400s 上限 ⇒ **一轮可跑完**（24 → ~35 分钟/轮）。
+        #    ⚠️ 与之配套的两处已同轮修掉：① `CryptoBudgetError` 类型化（超预算记"未跑"而非"失败"）；
+        #       ② Q9(a) 水位驱动的标的排序（否则跑不完时固定的一批永远轮不上）。
         # ⚠️ 本参数**必须与** `EXPECT_WIN_TASKS`/配方载体同步（`--budget` 变了要一起改，
         #    否则日更自动化体检的 ⑤b 关键参数判据会红 —— 那是它的职责，别绕过）。
         return [
             ("c1", "加密日更（滚动续跑）",
-             P("落地", "加密日更.py") + ["--symbols", "all", "--budget", "240", "--pause", "0.15"],
+             P("落地", "加密日更.py") + ["--symbols", "all", "--budget", "350", "--pause", "0.15"],
              [], False, 2400),
             ("c2", "加密质检（离线）", Q("加密质检.py"), ["c1"], False, 300),
         ]
@@ -480,6 +521,25 @@ def _selftest() -> int:
         chk("写锁排他（重复获取必须失败）", got2 is False, "第二次获取竟然成功 = 锁形同虚设")
         chk("写锁可释放后重拿", got3 is True, why3)
 
+    # ⑦ 写方分类（2026-10-14 死锁事故的**回归**）—— 能红：把 backup 放回 WRITERS 就必 FAIL
+    mt = r"E:\A-data\scripts\md_tools\target\release\md_tools.exe"
+    chk("`backup auto` 不算阻塞写方（快照是纯读者，堵它就是堵死日更）",
+        writer_hit(f'"{mt}" backup auto') is None, writer_hit(f'"{mt}" backup auto'))
+    chk("`backup snapshot` 不算阻塞写方",
+        writer_hit(f'"{mt}" backup snapshot') is None, writer_hit(f'"{mt}" backup snapshot'))
+    chk("`backup restore` **算**写方（它会覆盖整仓）",
+        writer_hit(f'"{mt}" backup restore --to X --yes') == "backup restore",
+        writer_hit(f'"{mt}" backup restore --to X --yes'))
+    chk("别的 `日更机械.py` 不算阻塞写方（否则两实例互等 = 循环等待）",
+        writer_hit(r"E:\A-data\.venv\Scripts\python.exe scripts\v2\日更机械.py --phase main") is None,
+        "循环等待会复现：A 等 B、B 等 A")
+    chk("真正的落地脚本仍算写方（守卫没被改瞎）",
+        writer_hit(r"python.exe scripts\v2\落地\加密日更.py --symbols all") == "加密日更.py",
+        writer_hit(r"python.exe scripts\v2\落地\加密日更.py --symbols all"))
+    chk("`build-biz` 仍算写方",
+        writer_hit(f'"{mt}" build-biz --auto') == "build-biz",
+        writer_hit(f'"{mt}" build-biz --auto'))
+
     # ⑦ 结论口径（2026-10-14 实测事故的回归）：**非关键步 rc=1 必须让整轮 FAIL**
     #    事故形态：c1 失败被降级成 warn ⇒ 打印"结论 PASS：失败 0"、rc=0
     #    ⇒ 23:00 的质检任务读台账看不见这次失败。这里把三种组合钉死。
@@ -601,13 +661,25 @@ def main() -> int:
         LOG = None
 
     # 并发守卫（硬约束 4）：机械层与别的实例/DSH 会话任务可能同时触发 ⇒ **让路不抢写**。
-    # 双判据：① **文件锁**（不依赖外部命令，fail-closed）② 进程表（抓 DSH 任务跑的写库脚本）。
+    # 判据 = **文件锁可获取**（权威、fail-closed、不依赖外部命令）**且进程表无外部写方**（抓非锁感知脚本）。
+    # 🔴 **绝不用"进程表为空"当唯一出口**：进程表会包含**别的编排器实例** ⇒ 两个实例互等、永不结束
+    #    （2026-10-14 实测：research/main 双双重试 88/76 次后各跑到 2400s 上限）。编排器之间由文件锁串行。
     if not a.no_writer_guard:
-        got, why = acquire_lock(a.phase)
-        if not got:
-            print(f"⚠️ {why} —— 进入等待（上限 {a.wait_writers}s）")
-            ok_free, last = wait_writers_free(a.wait_writers)
-            got, why = acquire_lock(a.phase) if ok_free else (False, why)
+        got, why, busy = False, "", []
+        t_wait = time.time()
+        while True:
+            busy = other_writer_running()
+            got, why = acquire_lock(a.phase)
+            if got and not busy:
+                break
+            if got:                                  # 有外部写方 ⇒ **让出锁**再等，别占着门
+                release_lock()
+                why = f"外部写方：{_fmt_busy(busy)}"
+            waited = time.time() - t_wait
+            if a.wait_writers <= 0 or waited >= a.wait_writers:
+                break
+            print(f"  ⏳ 等空闲：{why} —— 等待中（{int(waited)}s / 上限 {a.wait_writers}s）", flush=True)
+            time.sleep(20)
         if not got:
             busy = other_writer_running()
             print(f"✗ 等不到空闲（{why}；进程表：{_fmt_busy(busy) or '空'}）⇒ **本轮不写库**，退出 rc=3。")
@@ -619,9 +691,6 @@ def main() -> int:
                             "failed": [], "busy": busy, "why": why}, ensure_ascii=False, indent=1),
                 encoding="utf-8")
             return 3
-        busy = other_writer_running()
-        if busy:
-            print(f"⚠️ 进程表显示别的写方在跑：{_fmt_busy(busy)} —— 但锁在我手上，继续。")
         print("  ✓ 拿到写锁（本轮独占）")
 
     env = {**os.environ, "PYTHONIOENCODING": "utf-8"}

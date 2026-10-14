@@ -35,6 +35,7 @@ r"""
     python 期货日更.py --since 2026-10-08 --until 2026-10-13
     python 期货日更.py --full                    # 首次建库：把窗口内能拿的全拿（同上，语义显式）
     python 期货日更.py --json
+    python 期货日更.py --heal-main               # 存量修复：只重算 fut_main 的 prev_symbol/switched
 
 ⚠️ 逗号列表在 PowerShell 下**必须加引号**（`--freqs "1m,5m"`；否则 `1m,5m` 里的字母会被当数值后缀吞掉）。
 """
@@ -66,7 +67,8 @@ _LOG = _日志setup("期货日更")
 CMD = "期货日更"
 _KNOWN_FLAGS = ("--dry-run", "--full", "--json", "--help", "--refresh-contracts",
                 "--varieties", "--contracts", "--freqs", "--since", "--until",
-                "--budget", "--pause", "--no-raw", "--no-verify", "--self-test")
+                "--budget", "--pause", "--no-raw", "--no-verify", "--self-test",
+                "--heal-main")
 
 # stdout/stderr 强制 UTF-8（2026-10-02 门禁踩过：Windows 管道默认 GBK ⇒ 中文日志乱码 /
 # UnicodeEncodeError 让 rc 变 1，Agent 拿到的是崩溃而不是结果）
@@ -315,26 +317,92 @@ def pick_main(rows: list[dict], *, today_open: str) -> list[dict]:
     return out
 
 
+def _link_expect_sql(tname: str) -> str:
+    """`prev_symbol` / `switched` 的**期望值**表达式（单一正本）。
+
+    ⚠️ 质检 `期货质检.py::f6_main` 的「链接自洽」子判据用**同一个口径**；
+    改这里的 `lag(...)` 语义必须同步改质检（两侧各有测试覆盖）。
+    """
+    cols = ", ".join(COLS["main"])
+    return f"""
+        WITH h AS (
+            SELECT {cols},
+                   lag(main_symbol) OVER (PARTITION BY variety ORDER BY trading_day) AS expect_prev
+            FROM {tname}
+        )
+        SELECT * FROM h
+    """
+
+
+def heal_main_links(con, *, quiet: bool = False) -> int:
+    """由 `main_symbol` 的**逐品种逐日历史**重算 `prev_symbol` / `switched`（幂等、可自愈）。
+
+    🔴 为什么必须有这一步（缺陷 FUT-20261014-01，2026-10-14 生产模式实测）：
+    原 `settle_main` 拿 `WHERE trading_day = (SELECT max(trading_day) FROM fut_main)` 当基准
+    —— **当天一旦被重写，基准就变成自己**。机械任务 `17:40` 跑时夜盘未开 ⇒ 当天先写一次，
+    此后任何重跑都命中；而留库的最终版本恰好总是重写后的那一版 ⇒ 污染必然复发。
+    实测（修复前）：82 品种 × 2 天 = 164 行**全部** `prev_symbol == main_symbol`，
+    `switched` 恒 false；当天真换月的 5 个品种（NI/PB/SF/SS/ZN）只标对 2 个。
+
+    修法要点：**「上一交易日的主力」只由历史决定，与"今天写了几次"无关** —— 所以把它做成
+    全表重算式自愈，任何历史污染（含本缺陷造成的存量）在下次运行时一并修正。
+    值不变 ⇒ **一行都不写**（不产生无谓的 DuckLake 版本膨胀）。
+
+    返回被改写的**行数**（不是被改写的交易日数）。
+    """
+    tname = TABLE["main"]
+    cols = list(COLS["main"])
+    rows = con.execute(_link_expect_sql(tname)).fetchall()
+    need: dict = {}
+    for r in rows:
+        d = dict(zip(cols, r[:len(cols)]))
+        expect_prev = r[len(cols)]
+        expect_sw = bool(expect_prev is not None and expect_prev != d["main_symbol"])
+        cur_sw = d["switched"]
+        if d["prev_symbol"] != expect_prev or bool(cur_sw) != expect_sw or cur_sw is None:
+            need.setdefault(d["trading_day"], {})[d["variety"]] = (expect_prev, expect_sw)
+    if not need:
+        return 0
+    total = 0
+    for day in sorted(need):
+        fix = need[day]
+        day_rows = con.execute(
+            f"SELECT {', '.join(cols)} FROM {tname} WHERE trading_day = ?", [day]).fetchall()
+        out_rows = []
+        for r in day_rows:
+            d = dict(zip(cols, r))
+            if d["variety"] in fix:
+                d["prev_symbol"], d["switched"] = fix[d["variety"]]
+            out_rows.append(d)
+        n = bulk_replace(con, "main", "trading_day = ?", [day], out_rows)
+        if VERIFY:
+            verify_rows(con, "main", "trading_day = ?", [day], n)
+        total += len(fix)
+        if not quiet:
+            log(f"  fut_main 链接修复 [{day}]：改写 {len(fix)} / {len(out_rows)} 行")
+    return total
+
+
 def settle_main(con, rows: list[dict]) -> int:
-    """写 `fut_main`：与上一交易日快照比对，填 `prev_symbol` / `switched`。"""
+    """写 `fut_main` 当天切片；`prev_symbol` / `switched` 交给 `heal_main_links` 统一重算。
+
+    🔴 缺陷 FUT-20261014-01（本仓修复，2026-10-14）：见 `heal_main_links` 的 docstring。
+    这里刻意**不再查库取基准**（"写什么日子"与"库里已有哪几天"无关），
+    占位值 `prev_symbol=None` / `switched=False` 随即被 `heal_main_links` 覆盖：
+    无前一日 ⇒ `prev=None, switched=False`；有换月 ⇒ `switched=True`。
+    """
     if not rows:
         return 0
-    prev: dict[str, str] = {}
-    try:
-        cur = con.execute(
-            f"SELECT variety, main_symbol FROM {TABLE['main']} "
-            "WHERE trading_day = (SELECT max(trading_day) FROM fut_main)").fetchall()
-        prev = {str(a): str(b) for a, b in cur}
-    except Exception:  # noqa: BLE001 —— 空表/首次运行
-        prev = {}
     for r in rows:
-        p = prev.get(r["variety"])
-        r["prev_symbol"] = p
-        r["switched"] = bool(p and p != r["main_symbol"])
+        r["prev_symbol"] = None
+        r["switched"] = False
     where = "trading_day = ?"
     n = bulk_replace(con, "main", where, [rows[0]["trading_day"]], rows)
     if VERIFY:
         verify_rows(con, "main", where, [rows[0]["trading_day"]], n)
+    fixed = heal_main_links(con, quiet=True)
+    if fixed:
+        log(f"  fut_main 链接自洽：修正 {fixed} 行（含历史存量）")
     return n
 
 
@@ -628,6 +696,37 @@ def self_test() -> int:
                    and FS.resolve_margin("MA", "MA2703.CZCE", row)[0] == 0.16
                    and FS.resolve_margin("MA", "MA2701.CZCE", row)[0] == 0.11), ""))
 
+    # ④ **FUT-20261014-01 回归**：`fut_main` 的 `prev_symbol`/`switched` 在**同一天重写**后
+    #    必须逐位不变。修复前拿 `max(trading_day)` 当比较基准 ⇒ 当天一重写基准就变成自己
+    #    （机械任务 17:40 先写一次 partial，之后任何重跑都命中；留库的恰好总是重写后那一版）。
+    import duckdb as _dd
+    con = _dd.connect()
+    con.execute(
+        "CREATE TABLE fut_main (trading_day DATE, variety VARCHAR, main_symbol VARCHAR,"
+        " second_symbol VARCHAR, rule VARCHAR, oi DOUBLE, volume DOUBLE, prev_symbol VARCHAR,"
+        " switched BOOLEAN, updated_at TIMESTAMP)")
+
+    def _mk(day: str, sym: str) -> dict:
+        return {"trading_day": date.fromisoformat(day), "variety": "C", "main_symbol": sym,
+                "second_symbol": None, "rule": "oi_max", "oi": None, "volume": None,
+                "prev_symbol": None, "switched": False,
+                "updated_at": datetime(2026, 10, 13)}
+
+    def _q():
+        return con.execute("select trading_day, main_symbol, prev_symbol, switched from fut_main"
+                           " order by trading_day").fetchall()
+
+    settle_main(con, [_mk("2026-10-13", "C2701.DCE")])          # 首日：无前一日
+    settle_main(con, [_mk("2026-10-14", "C2705.DCE")])          # 换月日：C2701 → C2705
+    want = _q()
+    cases.append(("fut_main 首日 prev=NULL/switched=false；换月日 prev=旧主力/switched=true",
+                  (want[0][2] is None and want[0][3] is False
+                   and want[1][2] == "C2701.DCE" and want[1][3] is True), f"{want}"))
+    settle_main(con, [_mk("2026-10-14", "C2705.DCE")])          # 🔴 同一天**重写**
+    cases.append(("fut_main 同一天重写后 prev/switched 逐位不变（FUT-20261014-01 回归）",
+                  _q() == want, f"{_q()}"))
+    con.close()
+
     bad = [n for n, ok, _ in cases if not ok]
     for n, ok, det in cases:
         print(f"  {'✓' if ok else '✗'} {n}" + (f"   [{det}]" if (det and not ok) else ""), flush=True)
@@ -654,6 +753,7 @@ def parse_args(argv: list[str]) -> dict:
     ap.add_argument("--no-raw", action="store_true")
     ap.add_argument("--no-verify", action="store_true")
     ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--heal-main", action="store_true")
     for a in argv:
         if a.startswith("--") and a not in _KNOWN_FLAGS:
             raise SystemExit(f"bad_args: 未知参数 {a}")
@@ -676,6 +776,21 @@ def main(argv: list[str]) -> int:
         return 0
     if args["self_test"]:
         return self_test()
+    if args["heal_main"]:
+        # 存量修复通道（FUT-20261014-01）：只连库跑一遍链接自愈，不取数、不落原始层。
+        try:
+            con = connect_db(read_only=False, create=True)
+        except Exception as e:  # noqa: BLE001
+            print(f"error: 挂库失败：{e}", file=sys.stderr)
+            emit_json(False, code="db_open_failed", msg=str(e))
+            return 1
+        try:
+            n = heal_main_links(con)
+        finally:
+            con.close()
+        log(f"fut_main 链接自洽修复完成：改写 {n} 行")
+        emit_json(True, {"healed_rows": n})
+        return 0
     JSON_MODE, VERIFY, DRY = args["json"], not args["no_verify"], args["dry_run"]
     PAUSE, BUDGET_S = args["pause"], args["budget"]
     RAW_ON = (not args["no_raw"]) and (not DRY)      # dry-run 不落原始层（只探数、给计划）

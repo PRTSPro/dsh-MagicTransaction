@@ -24,6 +24,7 @@ os.environ.setdefault("PYTHONIOENCODING", "utf-8")
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -78,11 +79,15 @@ GATES = [
     ("期货域质检", [str(ROOT / "scripts" / "v2" / "质检" / "期货质检.py")],
      str(ROOT / "scripts" / "v2" / "质检"),
      "表齐备/唯一键/**夜盘归属**/量级与OHLC/账本逐日一致/主力自洽/参数口径/原始层"
-     "（**离线**秒级，`--self-test` 7 例负例自证能红）", True),
+     "（**离线**秒级，`--self-test` **13 例**负例自证能红 —— 2026-10-14 由 10 例增至 13："
+     "加 `prev_symbol 写成自己 ⇒ F6 红`（FUT-20261014-01 回归）与"
+     "周五夜盘周六尾巴的**一正一反**两例（FUT-JUDGE-02））", True),
     # 2026-10-12 新增（第 30 域）：**日志域质检** —— 日志系统最典型的失效是"静默退化成没有"：
     # 脚本照跑、终端照滚，而 logs\ 里什么都没留下（接入被回退 / 目录不可写 / 字段被改残 /
-    # 令牌明文进盘 / 无人剪枝撑爆），**T1~T10 与健康检查全都看不见**。判据 L1~L6 每条都有
-    # 必然失败的负例（--self-test 16 项自证能红）。
+    # 令牌明文进盘 / 无人剪枝撑爆），**T1~T10 与健康检查全都看不见**。判据 L1~L7，每条都有
+    # 必然失败的负例（`--self-test` **30 项**自证能红）。
+    # ⚠️ 但那 30 例**原先从不被执行** —— 本域这条命令只带 `--days 3`（不带 `--self-test`），
+    #    所以 2026-10-14 该自检真崩过一次而门禁全绿。自检现**单列在第 39 域**（见 GATES 末尾）。
     ("日志域质检", [str(ROOT / "scripts" / "v2" / "质检" / "日志质检.py"), "--days", "3"],
      str(ROOT / "scripts" / "v2" / "质检"),
      "布局/字段 · 完整性(seq/坏行) · 接入覆盖 · 脱敏 · 保留剪枝 · Rust-Python 跨语言同构", True),
@@ -209,6 +214,18 @@ GATES = [
     # 本域跑该模块的 --self-test：10 项判据 + 17 个夹具（**每条判据都有必然失败的负例** ⇒ 能红），
     # 秒级、不连库。真库扫描（--factor-scan，约 10s / 1470 万行）**刻意不进 --fast 门禁**，
     # 由 data-cli 的质检配方按日/按需跑。
+    # 2026-10-14 新增：**第 39 域 —— 日更编排（自检）**。
+    # 为何必须单独成域：`日更机械.py --self-test` **此前没有任何域跑它** ⇒
+    # 它里面的判据（写方名单是否在盘上 / 是否排除自身与 venv redirector 父进程 /
+    # 5 个 phase 依赖图 / main 关键步齐备 / **写锁排他** / **写方分类**）
+    # **事实上从不执行** —— 这与「原始层质检自检」「因子域 --full」是同一个坑（本仓栽过两次）。
+    # 起因（2026-10-14 实测事故）：写方名单里混进了 `日更机械.py` 与 `backup`（纯读者）⇒
+    # 两条编排器互等、双双跑到 2400s 上限（research 等 88 次 / main 等 76 次，各写 busy 台账 rc=3），
+    # 而 17:00 的整日日更因此**从未 finish**（rc=1）。修复 = 删掉这两个名单项 + 守卫改"锁为权威"
+    # + ⑥⑦ 两组可单测的判据（变异测试证能红：把 backup 放回名单 ⇒ 立即 3 条 FAIL、rc=1）。
+    ("日更编排（自检）", [str(ROOT / "scripts" / "v2" / "日更机械.py"), "--self-test"],
+     str(ROOT / "scripts" / "v2"),
+     "编排器 18 判据自检（写方分类/写锁排他/依赖图/关键步/汇总口径），含 6 条死锁回归", True),
     ("落地前门禁", [str(ROOT / "scripts" / "v2" / "质检" / "落地前门禁.py"), "--self-test"],
      str(ROOT / "scripts" / "v2" / "质检"),
      "批次写入前判据集（complete/列/主键/行数/标的数/NULL/区间/OHLC/板块感知跳变哨兵）+ 17 个正反例", True),
@@ -296,6 +313,34 @@ GATES = [
     ("门禁可信度（自检）", [str(ROOT / "scripts" / "v2" / "质检" / "门禁可信度.py"), "--self-test"],
      str(ROOT),
      "元判据自身 6 条负例（含『不误报』反向断言：fast=True 的域在 --fast 档出现不得判红）", True),
+    # 2026-10-14 新增（**第 38 域**）：**复盘域** —— 每日复盘（老板 2026-10-14 要求"每天凌晨复盘
+    # 今天一天的所有工作，区分开发/生产模式，找不足、自我迭代"）的判据。
+    # ⚠️ 追加在**末尾**（不插在中间）：既有注释里的「第 N 域」是**当时**的编号，
+    #    中间插入会让全部历史编号漂移（同族教训见 已知陷阱「产线改口径、判据没跟着改」）。
+    # 为什么必须进门前判：这条自动化的失效形态是"**静默变成没发生**"——
+    # ① 复盘脚本自己烂了（夹具自检能红）；② **有活动的工作日却没有判断篇**（任务被删/没触发/
+    # 会话跑空，而任何数据类判据都看不见"昨晚没人复盘"）；③ 改进台账被写坏（闭环链断裂）。
+    # 口径：最新一个**有机器活动**的日子必须有 `报告\复盘\<D>\复盘.md`（机器没开/没人用 ⇒ 不报，
+    # 防长期假红）；更早的日子缺只 WARN。自检 36 项负例在脚本内自证能红。
+    ("复盘域", [str(ROOT / "scripts" / "v2" / "复盘.py"), "体检", "--days", "3"],
+     str(ROOT / "scripts" / "v2"),
+     "夹具自检 · 判断篇新鲜度（最新有活动日必须有 复盘.md，无活动不误报） · 改进台账结构", True),
+    # 2026-10-15 新增（**第 39 域**）：**日志域质检（自检）** —— 回答"日志域那 30 条判据自己还准不准"。
+    #
+    # 🔴 为什么单列一域（同一个坑的**第三次**）：`日志质检.py --self-test` 有 30 例（正例必过 +
+    #    **负例必红**），但门禁那条命令只有 `--days 3`（上面 L89）—— 也就是说这 30 例**从不执行**。
+    #    这与第 34 域「原始层质检（自检）」、第 27/28 域「量级合理性（自检/真跑档）」是**同族问题**：
+    #    判据会随产线改动而漂移，而"漂移"本身没人测 ⇒ 只能等它某天真的判错才发现。
+    #    实证：2026-10-14 09:52 该自检**真的崩过一次**（`run 20261014-095241-26972`：
+    #    `dictionary update sequence element #0 has length 6; 2 is required` + 未收尾），
+    #    而门禁全程没红（因为门禁根本没跑它）。
+    #
+    # ⚠️ 为什么不并进上面那条：`--self-test` 是"只跑自检、**不跑**全量判据"（脚本自身约定）。
+    #    并进去 = 用自检**顶掉**真判据 = **放宽**。所以按第 27/28、34 域先例**单列一域**，两条都留。
+    # 判据：自检 30 例全过 ⇒ 域绿；任一负例不再变红（判据漂移）⇒ 域红。
+    ("日志域质检（自检）", [str(ROOT / "scripts" / "v2" / "质检" / "日志质检.py"), "--self-test"],
+     str(ROOT / "scripts" / "v2" / "质检"),
+     "日志域 L1~L7 判据的**负例自证**（30 例：正例必过 / 负例必红）—— 门禁原先只跑 --days 3，这 30 例从不执行", True),
 ]
 
 
@@ -369,20 +414,33 @@ def main() -> int:
         # 现在超时即判 rc=124（与 Unix timeout 同约定）+ 显式文案，**不再无限等**。
         # 缺省 1800s：够覆盖实测最慢的域（原始层质检 ~180s、期货质检 184s→3.3s、策略层 120s），
         # 又远小于"挂死到没人管"。可用 --timeout 覆盖。
+        # 🔴 **不要用 `capture_output=True`（管道）接域输出**（2026-10-14 实测改掉）。
+        # 现场：门禁跑到「Rust 四环 test」后**整整 12.4 分钟一字不写**，而该域**单独计时只要 32.3s**；
+        # 卡住期间门禁两个进程 **CPU≈0、无任何子进程**（四次采样一致）；
+        # 杀掉一个**父进程已死**的孤儿 `md_tools backup auto` 后 **25 秒内连过 6 个域**。
+        # 管道的语义是"**所有**持有写端句柄的进程都退出才 EOF" —— 只要有任何被异步拉起的后裔
+        # （本仓确有：写方 hook 会 fire-and-forget 拉 `backup auto`）握着句柄，
+        # `subprocess.run` 就会一直等，而它等的对象**根本不在它的进程树里**，`kill` 都找不到。
+        # ⇒ 改成**重定向到临时文件**：父进程只等直接子进程，句柄不共享，该类阻塞从机理上消失。
+        # 顺带一个副作用是好的：超时也能拿到**部分输出**（旧写法超时后 e.stdout 常为 None ⇒ 丢现场）。
+        _fo, _fe = tempfile.TemporaryFile(), tempfile.TemporaryFile()
         try:
-            r = subprocess.run([PY] + argv, capture_output=True, text=True,
-                               encoding="utf-8", errors="replace", cwd=cwd, timeout=a.timeout,
-                               # 子进程也钉 UTF-8（2026-10-02 交付评估）：`tests/run_all.py`
-                               # 汇总行同样打印 `✓`，默认 GBK 下会崩 ⇒ 本域**假红**
-                               # （实测门禁同款调用 rc=1 + UnicodeEncodeError，而套件本身全绿）。
-                               env={**os.environ, "PYTHONIOENCODING": "utf-8"})
-            rc, out_all = r.returncode, (r.stdout or "") + (r.stderr or "")
-        except subprocess.TimeoutExpired as e:
-            rc = 124
-            out_all = ((e.stdout or b"").decode("utf-8", "replace") if isinstance(e.stdout, bytes)
-                       else (e.stdout or "")) + \
-                      ((e.stderr or b"").decode("utf-8", "replace") if isinstance(e.stderr, bytes)
-                       else (e.stderr or ""))
+            try:
+                r = subprocess.run([PY] + argv, stdout=_fo, stderr=_fe, cwd=cwd, timeout=a.timeout,
+                                   # 子进程也钉 UTF-8（2026-10-02 交付评估）：`tests/run_all.py`
+                                   # 汇总行同样打印 `✓`，默认 GBK 下会崩 ⇒ 本域**假红**
+                                   # （实测门禁同款调用 rc=1 + UnicodeEncodeError，而套件本身全绿）。
+                                   env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+                rc = r.returncode
+            except subprocess.TimeoutExpired:
+                rc = 124
+            _fo.seek(0)
+            _fe.seek(0)
+            out_all = _fo.read().decode("utf-8", "replace") + _fe.read().decode("utf-8", "replace")
+        finally:
+            _fo.close()
+            _fe.close()
+        if rc == 124:
             out_all += (f"\n⏱ 超时 {a.timeout}s 未退出（rc=124）—— 该域**没跑完**，"
                         f"不是通过；查它是不是卡在子进程/网络等待，或 --timeout 放宽")
         el = time.time() - t0

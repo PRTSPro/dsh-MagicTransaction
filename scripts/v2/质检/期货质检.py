@@ -103,27 +103,39 @@ def f2_unique(con) -> tuple[str, str, list[str]]:
 
 
 def _expected_td(ts, days: list, open_set: set) -> str | None:
-    """按**修正后**的口径算期望 trading_day（与 scripts\\v2\\期货规则.py::Calendar.trading_day 同构）。
+    """按**修正后**的口径算期望 trading_day（必须与 `scripts\\v2\\期货规则.py::Calendar.trading_day` **同构**）。
 
     🔴 2026-10-14（深度审查 FUT-DOMAIN-01）：原判据把 band=2（hour<6）一律要求 `tds == d`，
     而**跨零点夜盘的尾巴**（周五夜盘的周六 00:xx、长假期次晨）本就该归"下一个开市日"——
     落地代码、口径正本、质检判据三处复述同一错规则，于是"按正本修反而被判红"。
+
+    🔴🔴 **2026-10-14 第二轮（本仓修复，FUT-JUDGE-02）**：上面那次改**只对了一半** ——
+    `h < 6` 分支写成 `days[i-1]`（最近一个 ≤ d 的开市日），它与正本
+    `next_open(最后一个严格早于 d 的开市日)` **只在"d 本身是开市日"时相等**；
+    d 是**非开市日**（周六/长假期）时两者分岔：判据给"周五"、正本给"周一"。
+    实测（325,848 行逐行对拍）：**库 ≠ 口径正本 = 0 行**，**判据 ≠ 口径正本 = 24 行**
+    （全是 `NI2611.SHFE/5m` 2026-10-10 00:05~01:00 的周五夜盘尾巴）
+    ⇒ **库是对的、判据是错的**，F3 一直在报假红（而 F3 是"错一天=前视一天"的贵判据，
+    假红会掩盖真红）。修法：
+      - d **是**开市日 ⇒ `days[i-1]`（= d，凌晨 bar 属于本自然日所开的那场夜盘）；
+      - d **不是**开市日 ⇒ `days[i]`（= 下一个开市日，即正本的 `next_open(prev)`）。
+
     ⚠️ 性能：`days`/`open_set` 由调用方**预排好一次**传入（首版在函数内 sorted(open_days)
     被逐行调用 ⇒ 31 万行 × 排序，实测该域从 ~3s 涨到 184s）。
     """
     import bisect
     d = ts.strftime("%Y%m%d") if hasattr(ts, "strftime") else str(ts)[:10].replace("-", "")
     h = ts.hour if hasattr(ts, "hour") else int(str(ts)[11:13])
-    i = bisect.bisect_right(days, d)          # days[i-1] = 最近一个 < d 的开市日
+    i = bisect.bisect_right(days, d)          # days[i-1] ≤ d < days[i]
     if h >= 18:
         return days[i] if i < len(days) else None
     if h < 6:
-        # 凌晨 bar 归"上一个开市日所开的那场夜盘" ⇒ 最近一个 < d 的开市日：
-        #   周一 00:30（周五夜盘尾巴）→ 周五 → 归周一；周六 00:30 → 周五 → 归周一；
-        #   周二 00:30 → 周一 → 归周二。
-        # ⚠️ 首版在这里绕了两步（next_open(prev)）⇒ 实测把 2026-10-12 00:00 判成 20261013；
-        #    库内数据其实是**对的**（PB2611 trading_day=20261012 的 ts 覆盖 10-09 21:01 ~ 10-12 15:00）。
-        return days[i - 1] if i > 0 else None
+        # 凌晨 bar 归"上一个开市日所开的那场夜盘" = next_open(最近一个严格早于 d 的开市日)：
+        #   周二 00:30（周一开的夜盘）→ 周二；周一 00:00（周五开的夜盘）→ 周一；
+        #   **周六 00:30（周五开的夜盘）→ 周一**（不是周五！）。
+        if d in open_set:
+            return days[i - 1]                # days[i-1] == d
+        return days[i] if (i > 0 and i < len(days)) else None
     return d if d in open_set else None
 
 
@@ -136,6 +148,10 @@ def f3_trading_day(con, open_days: set[str]) -> tuple[str, str, list[str]]:
     """).fetchall()
     bad: list[str] = []
     cnt = {1: 0, 2: 0, 3: 0}
+    #: 最新交易日的**日盘**行数（band=3）：`0` ⇒ 该日只有夜盘（日更 17:40 跑时夜盘未开，
+    #: 或次日盘中查询）⇒ **水位看着新、内容不全**。**只报数不判红**（见下）。
+    latest = con.execute("select max(trading_day) from fut.fut_kline").fetchone()[0]
+    latest_day_bars = 0
     # ⚠️ 预排一次（31 万行逐行排序会把该域从 ~3s 拖到 184s —— 2026-10-14 实测）
     days = sorted(open_days)
     for sym, freq, ts, td, band in rows:
@@ -152,6 +168,8 @@ def f3_trading_day(con, open_days: set[str]) -> tuple[str, str, list[str]]:
             if tds != d1:
                 bad.append(f"{sym}/{freq}/{ts}: 日线 trading_day 应等于该日，实为 {tds}")
             continue
+        if band == 3 and td == latest:
+            latest_day_bars += 1
         want = _expected_td(ts, days, open_days)
         if want is not None and tds != want:
             band_name = {1: "夜盘", 2: "跨零点夜盘", 3: "日盘"}[int(band)]
@@ -159,6 +177,15 @@ def f3_trading_day(con, open_days: set[str]) -> tuple[str, str, list[str]]:
         if len(bad) >= 5:
             break
     det = f"夜盘 {cnt[1]} / 跨零点 {cnt[2]} / 日盘 {cnt[3]}"
+    # ── R1（生产模式 2026-10-14 体检提出的"最要紧一条"）：**水位看着新、内容不全** ──
+    #    `fut_kline.trading_day` 是 max() ⇒ 夜盘 bar 一到，该"交易日"就被点亮，
+    #    而**日盘还没落地**（机械任务 17:40 跑时夜盘未开 ⇒ 该日只有前一夜的夜盘段）。
+    #    消费方若按 `trading_day = 最新日` 聚合出评估，拿到的是一天里的一个夜盘段。
+    #    ⇒ **只报数不判红**（"日盘未到"是**正常在途**，判红等于"每晚 17:40~次日 15:00 必红"）。
+    #    这一条不改任何判据强度，只让"日期新 ≠ 内容全"变得**当场可见**。
+    if latest is not None:
+        tag = "" if latest_day_bars > 0 else "　⚠️ 该日**只有夜盘**（日盘未落地）⇒ 别据此出评估"
+        det += f"；最新交易日 {latest} 日盘 bar {latest_day_bars} 根{tag}"
     return ("FAIL" if bad else "PASS"), (det if not bad else det + "；" + "; ".join(bad)), bad
 
 
@@ -279,6 +306,26 @@ def f6_main(con) -> tuple[str, str, list[str]]:
     """, [latest]).fetchall()
     if notmax:
         bad.append(f"[{latest}] 主力非持仓量最大 {len(notmax)} 条（例 {notmax[:2]}）")
+    # ④ `prev_symbol` / `switched` 与 `main_symbol` 历史自洽（**FUT-20261014-01 的回归判据**）
+    #    🔴 起因：2026-10-14 生产模式实测 —— 82 品种 × 2 天 **164 行全部** `prev_symbol == main_symbol`、
+    #    `switched` 恒 false，当天真换月的 5 个品种只标对 2 个。根因是落地脚本拿
+    #    `max(trading_day)` 当比较基准 ⇒ 当天一重写基准就变成自己。**F6 原先完全不核这两列**
+    #    （全仓除建表 DDL 外零判据）⇒ 缺陷连续多日静默。
+    #    「上一交易日的主力」只由历史决定 ⇒ 期望值就是 `lag(main_symbol)`；任何重写都不该改变它。
+    link = con.execute("""
+        with h as (
+            select trading_day, variety, main_symbol, prev_symbol, switched,
+                   lag(main_symbol) over (partition by variety order by trading_day) as expect_prev
+            from fut.fut_main
+        )
+        select trading_day, variety, main_symbol, prev_symbol, expect_prev, switched
+        from h
+        where prev_symbol is distinct from expect_prev
+           or switched is distinct from (expect_prev is not null and expect_prev <> main_symbol)
+    """).fetchall()
+    if link:
+        bad.append(f"[全历史] prev_symbol/switched 与 main_symbol 历史不符 {len(link)} 条"
+                   f"（例 {[(r[0], r[1], r[3], r[4]) for r in link[:2]]}）")
     n = con.execute("select count(*) from fut.fut_main").fetchone()[0]
     return ("FAIL" if bad else "PASS"), (f"{n} 条主力映射（最新 {latest} 自洽）" if not bad
                                          else "; ".join(bad)), bad
@@ -386,7 +433,8 @@ def _st_con():
 
 
 def _st_env(con, *, bad_day=False, dup=False, big=False, ohlc=False, ledger=False,
-            main=False, param=False, partial=False, unlogged=False, stale_main=False):
+            main=False, param=False, partial=False, unlogged=False, stale_main=False,
+            link_bad=False, weekend_tail=False, weekend_tail_bad=False):
     """造一个**最小合法集**，再按开关注入一类坏数据。"""
     con.execute("DELETE FROM fut.fut_kline; DELETE FROM fut.fut_contract; DELETE FROM fut.fut_main;"
                 " DELETE FROM fut.fut_variety; DELETE FROM fut.fut_import_log")
@@ -412,6 +460,10 @@ def _st_env(con, *, bad_day=False, dup=False, big=False, ohlc=False, ledger=Fals
             "symbol", "freq", "ts", "trading_day", "open", "high", "low", "close",
             "volume", "amount", "open_interest", "settle"]))
         con.execute("INSERT INTO fut.fut_kline SELECT *, 'sina' FROM _b")
+    # 周五夜盘的**周六凌晨尾巴**（FUT-DOMAIN-01 确立的口径：归**下一个开市日** = 周一 10-12）。
+    # 这一对是 FUT-JUDGE-02 的回归：修前 `_expected_td` 在"非开市自然日"上给 **周五** ⇒ 正例被误判红。
+    if weekend_tail or weekend_tail_bad:
+        pass  # 见下方「账本插入之后」的块（必须同时补账本行，否则 F5 漏记判红——那是 F5 的正确行为）
     if dup:
         con.execute("INSERT INTO fut.fut_kline VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'sina')",
                     ["C2701.DCE", "1m", datetime(2026, 10, 12, 21, 5), date.fromisoformat(td_ok),
@@ -440,6 +492,17 @@ def _st_env(con, *, bad_day=False, dup=False, big=False, ohlc=False, ledger=Fals
                         "select count(*) from fut.fut_kline where freq='5m'").fetchone()[0],
                      datetime(2026, 10, 13)])
     con.execute("DELETE FROM fut.fut_import_log WHERE rows = 0")
+    # 周五夜盘的**周六凌晨尾巴**（FUT-DOMAIN-01 确立的口径：归**下一个开市日** = 周一 10-12）。
+    # 这一对是 FUT-JUDGE-02 的回归：修前 `_expected_td` 在"非开市自然日"上给 **周五** ⇒ 正例被误判红。
+    # ⚠️ 必须**连账本行一起补**（否则 F5 的「湖内有、账本没有 ⇒ 漏记」会正确地判红；
+    #    那是 F5 在正常工作，不是被测行为）。freq 用 1m 以免扰动夹具里 5m 的算术约定。
+    if weekend_tail or weekend_tail_bad:
+        tail_td = date.fromisoformat("2026-10-09" if weekend_tail_bad else "2026-10-12")
+        con.execute("INSERT INTO fut.fut_kline VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'sina')",
+                    ["C2701.DCE", "1m", datetime(2026, 10, 10, 0, 5), tail_td,
+                     2200.0, 2201.0, 2199.0, 2200.5, 10.0, None, 1000.0, None])
+        con.execute("INSERT INTO fut.fut_import_log VALUES ('kline','C2701.DCE','1m',?,1,'ok',0,?,'')",
+                    [tail_td, datetime(2026, 10, 13)])
     # ── 在途日（2026-10-13 接续轮加的夹具）：夜盘/盘中跑过一次 ⇒ 账本记 `partial` ──
     #    这是**设计内的合法状态**（`logged_days` 只认 ok ⇒ 下次重取）⇒ F5 **不许**因此判红。
     if partial:
@@ -454,9 +517,18 @@ def _st_env(con, *, bad_day=False, dup=False, big=False, ohlc=False, ledger=Fals
                     [date.fromisoformat("2026-10-14"), 1, datetime(2026, 10, 14, 9, 6)])
     # 陈旧主力行（前一日换月）：**不许**拿它跟当天快照比 ⇒ F6 必须仍绿
     if stale_main:
+        # ⚠️ 夹具必须**自洽**（2026-10-14 修 FUT-20261014-01 时顺手补对）：10-12 主力 C2705、
+        #    10-13 换成 C2701 ⇒ 10-13 那行**本来就该** prev=C2705/switched=true。
+        #    这条夹具的意图是"陈旧行不许被拿去跟**当天快照**比"，不是"链接列可以乱写"。
+        con.execute("UPDATE fut.fut_main SET prev_symbol=?, switched=? WHERE variety='C'"
+                    " AND trading_day=?", ["C2705.DCE", True, date.fromisoformat("2026-10-13")])
         con.execute("INSERT INTO fut.fut_main VALUES (?,?,?,?,?,?,?,?,?,?)",
                     [date.fromisoformat("2026-10-12"), "C", "C2705.DCE", "C2701.DCE", "oi_max",
                      None, None, None, False, datetime(2026, 10, 13)])
+    # 🔴 FUT-20261014-01 的负例：`prev_symbol` 被写成自己（= 修复前 164 行的真实形态）⇒ F6 必须判红
+    if link_bad:
+        con.execute("UPDATE fut.fut_main SET prev_symbol=main_symbol, switched=false"
+                    " WHERE variety='C'")
     # 真漏记：湖里有行、账本**任何状态都没有** ⇒ F5 必须判红
     if unlogged:
         con.execute("INSERT INTO fut.fut_kline VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'sina')",
@@ -479,6 +551,11 @@ def self_test() -> int:
         ("主力非持仓量最大 ⇒ F6 红", {"main": True}, [("F6", "FAIL")]),
         # 2026-10-13 接续轮：陈旧主力行（换月后仍留在表里）**不许**误报 F6
         ("陈旧主力行（换月前一日）⇒ F6 不判红", {"stale_main": True}, []),
+        # 2026-10-14 修 FUT-20261014-01：新增「链接自洽」子判据，一负一正自证有牙口
+        ("prev_symbol 写成自己（修复前真实形态）⇒ F6 红", {"link_bad": True}, [("F6", "FAIL")]),
+        # 2026-10-14 修 FUT-JUDGE-02：周五夜盘的周六尾巴（归周一）—— 一正一反
+        ("周五夜盘的周六尾巴归下周一 ⇒ F3 **不**判红", {"weekend_tail": True}, []),
+        ("周六尾巴被归到周五（旧判据口径）⇒ F3 红", {"weekend_tail_bad": True}, [("F3", "FAIL")]),
         ("公司保证金低于交易所 ⇒ F7 红", {"param": True}, [("F7", "FAIL")]),
     ]
     ok_all = True
