@@ -134,7 +134,13 @@ fn usage_text() -> String {
                  纯只读不联网，落地走 scripts/v2/落地/研报日更.py、派生与汇总走 研报汇总.py)
   lake-maintain [--key biz|fin|idx|pools|ind|bt|all] [--keep-snapshots N] [--dry-run] [--json]
                 (DuckLake 生命周期维护：过期旧快照 + 清理无引用数据文件；日更收尾跑)
-  alpha         list  [--zoo Z] [--theme T] [--universe U] [--limit N] [--zoo-dir D] [--json]
+  alpha         list  [--zoo Z] [--theme T]... [--family F] [--universe U] [--limit N] [--zoo-dir D] [--json]
+                        --theme 可多次/逗号分隔（多主题=**并集**）；--family = **构造族**过滤
+                        ⚠️ **family（构造族）≠ 有效性方向**：它只说『因子怎么造的』
+                        （由 id 前缀 + formula_text 派生，规则表见 src/alpha.rs::FAMILY_RULES），
+                        **不代表 IC 正负** —— 实测 adata_etf_mom60 构造上是动量、IC 却是 −0.10。
+                        `theme` 是手写主题标签（口径未文档化、会漂移：`--theme momentum` 实测
+                        命中 97/240，混着 rev/lowvol/std 族）⇒ 选族优先用 `--family` 或 id 前缀。
                 show  <alpha_id> [--brief] [--zoo-dir D] [--json]
                 check [--zoo Z] [--alpha ID] [--smoke] [--zoo-dir D] [--json]
                 panel   --out FILE.csv|.parquet [--pool P | --codes FILE] [--universe-mode daily|static]
@@ -146,14 +152,26 @@ fn usage_text() -> String {
                            （默认 fail-closed：static 池跑 pit、池区间覆盖不全 ⇒ 拒跑 rc=2）
                 compute --alpha ID --out FILE.csv|.parquet [同上池/区间/采样参数] [--json]
                                                         单因子算值（long: ts_code,date,value）
-                bench   [--zoo Z | --alphas a,b] [--pool P | --codes FILE] [--start D] [--end D]
+                bench   [--zoo Z | --alphas a,b | --theme T]... [--pool P | --codes FILE] [--start D] [--end D]
                         [--horizons 1,5,20] [--horizon 5] [--groups 5] [--min-names 5]
                         [--strict] [--oos-split D | --oos-folds K] [--random-seeds 5] [--seed 42]
                         [--strict-t T] [--min-ic-count N] [--fdr-alpha A] [--top N] [--sort ir|ic_mean|t]
+                        [--tail-cut P] [--weight-mode equal|score|inv_vol|risk_parity] [--cost-bps B]
+                        [--capital YUAN] [--neutralize COLS] [--benchmark CODE]
+                        [--margin-budget F] [--margin-max-names N]   (仅 --source fut)
                         [--out-dir D] [--limit-days N] [--limit-codes N] [--json]
                                                         批量评估：rank IC/IR + 分层组合 + 严格门 + 随机对照
                                                         + 多折 OOS + BH-FDR + 因子/数据域指纹 + run 产物
-                compare <id1> <id2> [...] [同上参数] [--sort KEY] [--json]
+                        --theme 与 --alphas **并集**（`--zoo` 是硬范围）；report.md 回显命中数与
+                          **构造族 family 分布**（theme 与 family 不一致当场可见）
+                        --margin-budget：期货保证金预算比（缺省 0.9；预算 = --capital × 该值），
+                          只在 `--source fut` 下生效（给了就按元/手 保证金整手量化，见 `fut.fut_variety`）；
+                          **增产物**：`perf/<id>.csv` 的 `ls_ret/ls_nav/top_nav_net/bottom_nav_net/
+                          ls_nav_net`、`rows.csv` 的 `ls_*`（多空合成）与 `margin_*`（可行性）、
+                          `margin/<id>.csv`（逐期可负担名数/剔除原因/保证金占用率）
+                        ⚠️ 池宽 < 2×组数时报告顶部给「组合视角不可读」警告（`group_power_warning`），
+                          **不自动改 --groups**（改分组=改用户口径）
+                compare <id1> <id2> [...] [--theme T]... [同上参数] [--sort KEY] [--json]
                                                         多因子同判据对比（排序键 = 主期限口径）
                 runs    list  [--dir D] [--json]        列 run 台账（磁盘为准，合并 报告/因子/_台账.jsonl）
                         prune --keep N [--dir D] [--yes] 保留最新 N 个；缺省 dry-run；--keep 0 不删任何东西
@@ -172,6 +190,9 @@ fn usage_text() -> String {
                                                 alpha show 会带出记录数与最新结论
                 (因子(alpha)研究系统：DSL + 注册表 + 静态门 + 算子核（OPSET 0.3.2-s5）+ 金标对拍
                  + 算子边界 oracle（50 例 / 38 算子）+ 面板装配 + bench/compare + run 台账 + 研究记录；
+                 2026-10-14 修 5 条：F-1 期货保证金组合层（--margin-*）· F-2 多空合成列（ls_*）·
+                 F-4 family 构造族 + bench/compare 的 --theme · F-5 `unavailable` 类别 ·
+                 F-7 池宽/分组统计功效警告（详见 工作区/期货链路修复_20261014/alpha流_文档要点.md）；
                  --smoke 在确定性合成面板(20×300，非真数据)上真跑一遍；
                  **视图**：不带前缀的价类列（open/high/low/close/vwap）一律后复权；
                  raw_*（含 raw_vwap）= 原始价，raw_x = x/adj_factor；

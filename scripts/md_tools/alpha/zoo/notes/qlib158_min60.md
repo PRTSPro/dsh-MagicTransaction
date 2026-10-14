@@ -5,8 +5,8 @@
 
 ## 汇总
 
-- 记录数 **1** ｜ 最新结论 **usable**（2026-10-13 12:56Z）
-- 数据范围：2016-01-04~2026-10-12 · 29 只主力连续码（fut 日线面板 2613 日 / in_universe 85.8%）
+- 记录数 **2** ｜ 最新结论 **usable**（2026-10-14 08:45Z）
+- 数据范围：2016-01-04~2026-10-12 · 29 只主力连续码（fut 日线面板 2613 日 / in_universe 85.8%） ／ 期货日线 2015-01-05~2026-10-13（2858 交易日）；池A=8 品种主力连续码(C/FG/RM/SA/CS/M/MA/RB)，池B=1万元档 4 品种(C/FG/RM/SA)
 
 ## 逐条
 
@@ -20,3 +20,13 @@
 - 证据　报告\因子\alpha_bench_sel_auto_auto_20261013T125315349Z\rows.csv
 - run　alpha_bench_sel_auto_auto_20261013T124927823Z
 - 记录人　agent
+
+### qlib158_min60#2　2026-10-14 08:45Z　·　usable
+
+- **数据范围**　期货日线 2015-01-05~2026-10-13（2858 交易日）；池A=8 品种主力连续码(C/FG/RM/SA/CS/M/MA/RB)，池B=1万元档 4 品种(C/FG/RM/SA)
+- **测试**　alpha bench --source fut H=20 + 严格门(BH-FDR α=0.05 + 随机对照 5 seeds + OOS 70/30)，两池各跑一遍
+- **结论**　两池唯一同时 confirmed_alive 的因子。池A IC_h20=+0.0492 t=+5.43 q=1.79e-06；池B IC_h20=+0.0889 t=+5.96 q=1.91e-07（小池更强）。IC 随 horizon 单调升(1→5→20)，属反转族(ts_min(low,60)/close)。⚠️ 组合视角 ordTop 池A +9.5%/池B −2.1%，因 hold_n_top≈1（top 组只持 1 个合约）⇒ 单票特质风险主导，IC 显著但组合层不可直接兑现。年换手 6.9~7.9x。
+- 指标　hold_n_top=1.0, ic_h20_a=0.0492, ic_h20_b=0.0889, q_bh_a=1.79e-6, q_bh_b=1.91e-7, t_h20_a=5.43, t_h20_b=5.96, turnover_ann=6.9
+- 标签　fut,reversal,liquidity
+- run　alpha_bench_sel_2015-01-01_2026-10-13_20261014T084412857Z
+- 记录人　prod-mode

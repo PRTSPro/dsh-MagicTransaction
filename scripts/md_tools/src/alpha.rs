@@ -462,6 +462,101 @@ pub struct Registry {
     pub load_errors: Vec<String>,
 }
 
+// ════════════════════════════════════════════════════════════════ F-4（2026-10-14）：family 构造族
+
+/// **构造族（family）** 的声明式规则表 —— `(族名, 前缀关键词)`，**按表序**取第一个命中。
+///
+/// ⚠️⚠️ **命名要诚实**：这是**构造族**（因子是**怎么造出来的**），
+/// **不是有效性方向**（IC 正负由数据决定，名字靠不住 ——
+/// 生产模式实测 `adata_etf_mom60`（构造上是动量）在 ETF 池的 IC 是 **−0.10**）。
+/// 看到 `family=trend` **不许**推断"IC 应当为正"；方向一律以 `bench` 的 IC/严格门为准。
+///
+/// 为什么要有它：手写的 `theme` 是**主题标签**（谁在用、属于哪个研究主题），
+/// 口径未文档化且会漂移 —— 实测 `--theme momentum` 命中 97/240，里面混着
+/// `adata_etf_rev5/rev10`（反转）、`adata_etf_lowvol20`（低波）、
+/// `qlib158_min*/rsv*/std*`（反转/波动）⇒ **拿 theme 选"动量族"会选进方向相反的因子**。
+/// `family` 从 `id` 前缀 + `formula_text` **可机检地**派生，与 `theme` **并存、互不覆盖**
+/// （不手改 240 条既有 `theme` —— 那是口径重定义，需老板拍板）。
+pub const FAMILY_RULES: &[(&str, &[&str])] = &[
+    // 反转/极值/位置类：id 前缀或公式起始算子
+    (
+        "reversal",
+        &[
+            "rev", "imin", "imax", "imxd", "min", "max", "rsv", "rank", "resi", "ma",
+        ],
+    ),
+    // 趋势/动量类
+    ("trend", &["mom", "roc", "umd", "carhart", "accel", "trend"]),
+    // 波动率类
+    ("volatility", &["std", "lowvol", "vol"]),
+    // 相对/相关类
+    ("relative", &["beta", "corr", "sharpe"]),
+];
+
+/// 规则表全不命中时的族名（**不是"未知"** —— 就是"由上述构造族之外的算子拼出来的"）。
+pub const FAMILY_DEFAULT: &str = "composite";
+
+/// `id` → 待匹配 token：去 zoo 前缀（`qlib158_`/`alpha101_`/`gtja191_`/`academic_`/`adata_`…）
+/// 再去资产类中缀（`etf_`/`ashare_`/`crypto_`/`fut_`），小写。
+///
+/// 例：`adata_etf_rev5` → `rev5`；`qlib158_min60` → `min60`；`academic_umd12_1` → `umd12_1`。
+fn family_token(id: &str) -> String {
+    let mut t = id.to_ascii_lowercase();
+    if let Some(p) = t.find('_') {
+        t = t[p + 1..].to_string();
+    }
+    for infix in ["etf_", "ashare_", "crypto_", "fut_"] {
+        if let Some(rest) = t.strip_prefix(infix) {
+            t = rest.to_string();
+        }
+    }
+    t
+}
+
+/// 由 `id` 前缀 + `formula_text` 派生**构造族**（见 [`FAMILY_RULES`] 的诚实性声明）。
+/// 判序：① id token 前缀命中 ⇒ 该族；② 公式起始算子在表内 ⇒ 该族；③ 否则 `composite`。
+pub fn family_of(id: &str, formula_text: &str) -> &'static str {
+    let token = family_token(id);
+    for (fam, keys) in FAMILY_RULES {
+        if keys.iter().any(|k| token.starts_with(k)) {
+            return fam;
+        }
+    }
+    let fx = formula_text.trim_start().to_ascii_lowercase();
+    for (fam, keys) in FAMILY_RULES {
+        if keys.iter().any(|k| fx.starts_with(k)) {
+            return fam;
+        }
+    }
+    FAMILY_DEFAULT
+}
+
+impl RawDef {
+    /// 本因子的构造族（每次调用重算：纯函数、无缓存 ⇒ 改规则表立刻全库生效）。
+    pub fn family(&self) -> &'static str {
+        family_of(&self.id, &self.formula_text)
+    }
+}
+
+/// ⚠️ **`--theme` 的唯一筛选口径**（`alpha list` 与 `bench`/`compare` **共用这一份**）。
+///
+/// 复制第二份 = "两个入口两个口径"的老坑（本仓已撞过：picks/runs 的 `keep=0` 文案与实现不符）。
+/// `want` 为空 ⇒ 不筛（返回 true）；多个主题为**并集**（任一命中即可）。
+pub fn theme_match(theme: &[String], want: &[String]) -> bool {
+    if want.is_empty() {
+        return true;
+    }
+    want.iter().any(|t| theme.iter().any(|x| x == t))
+}
+
+/// `--theme a,b --theme c` ⇒ `["a","b","c"]`（可多次、逗号分隔；空项丢弃）。
+pub fn parse_list_flag(v: &str) -> Vec<String> {
+    v.split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 fn get_str(v: &Value, key: &str) -> Option<String> {
     v.get(key).and_then(|x| x.as_str()).map(|s| s.to_string())
 }
@@ -1534,6 +1629,9 @@ struct BenchArgs {
     panel: PanelArgs,
     alphas: Option<Vec<String>>,
     zoo: Option<String>,
+    /// F-4（2026-10-14）：主题筛选（可多次 / 逗号分隔）—— 与 `--alphas` **并集**；
+    /// 与 `alpha list --theme` 共用 `theme_match` 一份口径。
+    themes: Vec<String>,
     horizons: Vec<usize>,
     primary: usize,
     groups: usize,
@@ -1554,6 +1652,12 @@ struct BenchArgs {
     weight_mode: crate::alpha_portfolio::WeightMode,
     /// A6 容量口径：单笔资金规模（元；缺省 50 万）—— 用于算「单仓占日成交额比」
     capital: f64,
+    /// F-1（2026-10-14）：期货保证金预算比（`None` = 组合层**未启用**保证金量化）。
+    /// 只在 `--source fut` 下允许（A 股/ETF 无保证金语义 ⇒ fail-closed rc=2）。
+    margin_budget: Option<f64>,
+    /// F-1：每期名数上限（`--margin-max-names`；`None` = 不截断）。
+    /// 单独给出时用缺省预算 `MARGIN_BUDGET_DEFAULT`。
+    margin_max_names: Option<usize>,
     /// A5 中性化：逐日截面 OLS 残差化的暴露列（空 = 不中性化；如 `amount` / `amount,volume`）
     neutralize: Vec<String>,
     /// P0：基准指数代码（`idx.idx_day` 的 ts_code；默认沪深300）
@@ -1573,6 +1677,7 @@ fn parse_bench_args(
 ) -> Result<(BenchArgs, Vec<String>), Box<dyn std::error::Error>> {
     let mut alphas: Option<Vec<String>> = None;
     let mut zoo: Option<String> = None;
+    let mut themes: Vec<String> = Vec::new();
     let mut horizons: Vec<usize> = vec![1, 5, 20];
     let mut primary: usize = 5;
     let mut groups = alpha_bench::GROUPS_DEFAULT;
@@ -1586,6 +1691,8 @@ fn parse_bench_args(
     let mut cost_bps: f64 = 0.0;
     let mut weight_mode = crate::alpha_portfolio::WeightMode::Equal;
     let mut capital: f64 = 500_000.0;
+    let mut margin_budget: Option<f64> = None;
+    let mut margin_max_names: Option<usize> = None;
     let mut neutralize: Vec<String> = Vec::new();
     let mut benchmark = String::from("000300.SH");
     let mut random_seeds = alpha_bench::RANDOM_SEEDS_DEFAULT;
@@ -1614,6 +1721,45 @@ fn parse_bench_args(
             }
             "--zoo" => {
                 zoo = Some(take_val(args, i + 1, "--zoo")?);
+                i += 2;
+            }
+            // F-4：主题筛选（可多次 / 逗号分隔）。与 `--alphas` 并集；与 list 共用 theme_match。
+            "--theme" => {
+                let v = take_val(args, i + 1, "--theme")?;
+                let parts = parse_list_flag(&v);
+                if parts.is_empty() {
+                    return Err(
+                        "bad_args: --theme 不能为空（如 momentum 或 momentum,reversal）".into(),
+                    );
+                }
+                themes.extend(parts);
+                i += 2;
+            }
+            // F-1：期货保证金预算比（只在 --source fut 下生效）
+            "--margin-budget" => {
+                let v = take_val(args, i + 1, "--margin-budget")?;
+                let f: f64 = v
+                    .parse()
+                    .map_err(|_| format!("bad_args: --margin-budget 非法: {v}"))?;
+                if !(f > 0.0 && f.is_finite()) || f > 1.0 {
+                    return Err(format!(
+                        "bad_args: --margin-budget 必须落在 (0,1]（保证金预算比；缺省 {}）",
+                        crate::alpha_portfolio::MARGIN_BUDGET_DEFAULT
+                    )
+                    .into());
+                }
+                margin_budget = Some(f);
+                i += 2;
+            }
+            "--margin-max-names" => {
+                let v = take_val(args, i + 1, "--margin-max-names")?;
+                let n: usize = v
+                    .parse()
+                    .map_err(|_| format!("bad_args: --margin-max-names 非法: {v}"))?;
+                if n == 0 {
+                    return Err("bad_args: --margin-max-names 必须 ≥1（0 等于不许持仓）".into());
+                }
+                margin_max_names = Some(n);
                 i += 2;
             }
             "--horizons" => {
@@ -1856,11 +2002,24 @@ fn parse_bench_args(
             "bad_args: --oos-folds 与 --oos-split 互斥（前者按时间等分 K 折 + 扩张训练窗）".into(),
         );
     }
+    // F-1（2026-10-14）：保证金量化**只在 `--source fut` 下有意义** ——
+    // A 股/ETF 没有保证金/整手语义，给了就 fail-closed（**不静默忽略**：
+    // 静默忽略会让用户以为"已经按保证金算过了"，而产物里其实没变）。
+    if (margin_budget.is_some() || margin_max_names.is_some())
+        && panel.source != alpha_panel::DataSource::Fut
+    {
+        return Err(
+            "bad_args: --margin-budget / --margin-max-names 只在 --source fut 下生效\
+             （A 股/ETF 无保证金语义；见 .agents/docs/因子系统.md §9 F-1）"
+                .into(),
+        );
+    }
     Ok((
         BenchArgs {
             panel,
             alphas,
             zoo,
+            themes,
             horizons,
             primary,
             groups,
@@ -1874,6 +2033,8 @@ fn parse_bench_args(
             cost_bps,
             weight_mode,
             capital,
+            margin_budget,
+            margin_max_names,
             neutralize,
             benchmark,
             random_seeds,
@@ -1938,6 +2099,131 @@ fn utc_stamp() -> String {
     )
 }
 
+/// `fut.fut_variety` 的一行（F-1 保证金量化的输入）。
+/// `margin_per_lot` 单位 = **元/手**（实测 C≈2216 / SA≈2266 / FG≈2568 / RM≈2648，公司保证金口径）。
+#[derive(Debug, Clone, Default)]
+struct FutSpec {
+    margin_per_lot: Option<f64>,
+    /// 是否在「1 万元档」筛选范围内（**只报告不强制剔除**：本金放大后它们就该可做）
+    in_scope: bool,
+    reject_reason: String,
+}
+
+/// F-1 逐期可行性读数（落 `margin/<id>.csv`）。
+#[derive(Debug, Clone)]
+struct MarginRow {
+    date: usize,
+    side: &'static str,
+    /// 该期该侧名单人数（量化前）
+    n_in: usize,
+    n_affordable: usize,
+    n_excluded: usize,
+    margin_used: f64,
+    /// 保证金占用率（分母 = 本金，不是预算）
+    usage: f64,
+    reasons: String,
+}
+
+/// F-1 单因子单侧的汇总读数（落 `rows.csv` 的 top 侧四列）。
+#[derive(Debug, Clone, Default)]
+struct MarginStats {
+    n_periods: usize,
+    affordable_sum: usize,
+    excluded_sum: usize,
+    usage_sum: f64,
+    usage_max: f64,
+    reasons: BTreeMap<String, usize>,
+}
+
+impl MarginStats {
+    /// 把另一个统计量并入本统计量（跨因子累加：run 级读数 = 逐因子读数之和，
+    /// 均值用**合计/合计期数**算，不是"均值的均值"）。
+    fn absorb(&mut self, other: &MarginStats) {
+        self.n_periods += other.n_periods;
+        self.affordable_sum += other.affordable_sum;
+        self.excluded_sum += other.excluded_sum;
+        self.usage_sum += other.usage_sum;
+        if other.usage_max > self.usage_max {
+            self.usage_max = other.usage_max;
+        }
+        for (k, v) in &other.reasons {
+            *self.reasons.entry(k.clone()).or_insert(0) += *v;
+        }
+    }
+    fn mean_affordable(&self) -> f64 {
+        if self.n_periods == 0 {
+            f64::NAN
+        } else {
+            self.affordable_sum as f64 / self.n_periods as f64
+        }
+    }
+    fn mean_excluded(&self) -> f64 {
+        if self.n_periods == 0 {
+            f64::NAN
+        } else {
+            self.excluded_sum as f64 / self.n_periods as f64
+        }
+    }
+    fn mean_usage(&self) -> f64 {
+        if self.n_periods == 0 {
+            f64::NAN
+        } else {
+            self.usage_sum / self.n_periods as f64
+        }
+    }
+    fn reasons_text(&self) -> String {
+        if self.reasons.is_empty() {
+            "-".into()
+        } else {
+            self.reasons
+                .iter()
+                .map(|(k, v)| format!("{k}:{v}"))
+                .collect::<Vec<_>>()
+                .join("|")
+        }
+    }
+}
+
+/// F-1：读 `fut.fut_variety`（**唯一**保证金来源；缺表/缺列 ⇒ 明确报错，不静默降级）。
+fn load_fut_specs(
+    conn: &duckdb::Connection,
+) -> Result<BTreeMap<String, FutSpec>, Box<dyn std::error::Error>> {
+    let mut stmt = conn
+        .prepare("SELECT variety, margin_per_lot, in_scope, reject_reason FROM fut.fut_variety")
+        .map_err(|e| {
+            format!(
+                "error: --margin-budget/--margin-max-names 需要 fut.fut_variety（元/手 保证金）：{e}\
+                 —— 期货库未挂载或表缺失；不静默降级为『无保证金约束』"
+            )
+        })?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<f64>>(1)?,
+            r.get::<_, Option<bool>>(2)?,
+            r.get::<_, Option<String>>(3)?,
+        ))
+    })?;
+    let mut m: BTreeMap<String, FutSpec> = BTreeMap::new();
+    for row in rows {
+        let (v, mpl, in_scope, reason) = row?;
+        m.insert(
+            v.to_ascii_uppercase(),
+            FutSpec {
+                margin_per_lot: mpl,
+                in_scope: in_scope.unwrap_or(false),
+                reject_reason: reason.unwrap_or_default(),
+            },
+        );
+    }
+    if m.is_empty() {
+        return Err(
+            "error: fut.fut_variety 为空 —— 无法做保证金量化（先跑期货日更/规则落地）".into(),
+        );
+    }
+    Ok(m)
+}
+
 /// 一条 bench 结果行（同一因子多期限）。
 struct BenchRow {
     id: String,
@@ -1958,6 +2244,10 @@ struct BenchRow {
     perf: Value,
     /// P0：逐期明细 `(日期下标, 是否非重叠, top 收益, bottom 收益, 基准收益)`
     perf_rows: Vec<(usize, bool, f64, f64, f64)>,
+    /// F-2（2026-10-14）：`perf/<id>.csv` 的追加列（与 `perf_rows` **逐期对齐**）：
+    /// `(ls_ret, ls_nav, top_nav_net, bottom_nav_net)`。
+    /// `ls_nav` 只在非重叠期复利（与 `top_nav` 同一规则）；`*_nav_net` 按 `cost_bps` 各自扣成本。
+    perf_extras: Vec<(f64, f64, f64, f64)>,
     /// A6（2026-10-10）：容量/集中度 —— 持仓标的成交额中位数、单仓占日成交额比、最高 5% 期数收益占比
     cap_adv_median: f64,
     cap_pos_pct_median: f64,
@@ -1974,9 +2264,24 @@ struct BenchRow {
     t_full: f64,
     ic_count: usize,
     ic_primary: Vec<(usize, f64)>,
+    /// F-1（2026-10-14）：期货保证金可行性逐期读数（未启用保证金量化时为空）
+    margin_rows: Vec<MarginRow>,
+    /// F-1：top 侧汇总读数（落 rows.csv 四列）
+    margin_top: MarginStats,
 }
 
-fn bench_select<'a>(reg: &'a Registry, a: &BenchArgs) -> Result<Vec<&'a RawDef>, String> {
+/// 选择结果：`(实际入选项, --theme 命中项)` —— 后者只用于 **report.md 回显**
+/// （命中数 + family 分布），不参与求值口径。
+type BenchSelection<'a> = (Vec<&'a RawDef>, Vec<&'a RawDef>);
+
+/// 选择因子。合并语义（F-4，2026-10-14）：
+/// - 都没给 ⇒ 全库（受 `--zoo` 限制）；
+/// - 只给 `--alphas` ⇒ 恰好这些 id；只给 `--theme` ⇒ 主题命中项；
+/// - **两者都给 ⇒ 并集**（`∪`）—— 想"主题 + 额外指定几条"不必再手工列 id；
+/// - `--zoo` 是**硬范围**（对以上所有条件取交，含 theme 命中计数）。
+///
+/// 主题口径与 `alpha list --theme` 共用 [`theme_match`]（**同一份**，不许复制）。
+fn bench_select<'a>(reg: &'a Registry, a: &BenchArgs) -> Result<BenchSelection<'a>, String> {
     if let Some(v) = &a.alphas {
         for id in v {
             if !reg.defs.iter().any(|d| &d.id == id) {
@@ -1984,22 +2289,53 @@ fn bench_select<'a>(reg: &'a Registry, a: &BenchArgs) -> Result<Vec<&'a RawDef>,
             }
         }
     }
+    let in_zoo = |d: &RawDef| a.zoo.as_deref().map(|z| d.zoo == z).unwrap_or(true);
+    let theme_hits: Vec<&RawDef> = reg
+        .defs
+        .iter()
+        .filter(|d| in_zoo(d) && !a.themes.is_empty() && theme_match(&d.theme, &a.themes))
+        .collect();
+    let no_filter = a.alphas.is_none() && a.themes.is_empty();
     let mut sel: Vec<&RawDef> = reg
         .defs
         .iter()
-        .filter(|d| a.zoo.as_deref().map(|z| d.zoo == z).unwrap_or(true))
+        .filter(|d| in_zoo(d))
         .filter(|d| {
-            a.alphas
-                .as_ref()
-                .map(|v| v.iter().any(|x| x == &d.id))
-                .unwrap_or(true)
+            no_filter
+                || a.alphas
+                    .as_ref()
+                    .map(|v| v.iter().any(|x| x == &d.id))
+                    .unwrap_or(false)
+                || (!a.themes.is_empty() && theme_match(&d.theme, &a.themes))
         })
         .collect();
     sel.sort_by(|x, y| x.id.cmp(&y.id));
     if sel.is_empty() {
-        return Err("bad_args: 选择条件没命中任何因子（检查 --zoo/--alphas）".to_string());
+        return Err("bad_args: 选择条件没命中任何因子（检查 --zoo/--alphas/--theme）".to_string());
     }
-    Ok(sel)
+    Ok((sel, theme_hits))
+}
+
+/// `family` 分布（有序，供 report.md 与 json 回显）：`[(族名, 个数)]`，按个数降序、同数按名升序。
+pub fn family_histogram<'a, I: Iterator<Item = &'a RawDef>>(it: I) -> Vec<(String, usize)> {
+    let mut m: BTreeMap<String, usize> = BTreeMap::new();
+    for d in it {
+        *m.entry(d.family().to_string()).or_insert(0) += 1;
+    }
+    let mut v: Vec<(String, usize)> = m.into_iter().collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    v
+}
+
+/// 分布 → 一行文本：`trend 12 / reversal 40 / composite 5`。
+pub fn hist_text(h: &[(String, usize)]) -> String {
+    if h.is_empty() {
+        return "-".into();
+    }
+    h.iter()
+        .map(|(k, n)| format!("{k} {n}"))
+        .collect::<Vec<_>>()
+        .join(" / ")
 }
 
 /// bench 的返回值：`(json 数据, 人读摘要, 逐因子结果, 面板, run 目录)`
@@ -2016,7 +2352,9 @@ fn bench_run(
     }
     let zoo_dir = resolve_zoo_dir(args)?;
     let reg = load_registry(&zoo_dir)?;
-    let sel = bench_select(&reg, &a)?;
+    let (sel, theme_hits) = bench_select(&reg, &a)?;
+    // F-4：`--theme` 命中项的 family 分布（"theme 与 family 不一致"当场可见）
+    let theme_family_hist = family_histogram(theme_hits.iter().copied());
 
     // 严格门阈值：**全量批次（>100 个因子）强制抬到 3.5**（Harvey-Liu-Zhu 2016：
     // 全库挖因子的 |t| 门槛不是 2）—— 纵切 23 个仍可用 2.0。
@@ -2065,6 +2403,37 @@ fn bench_run(
     let panels = alpha_panel::assemble(&conn, &req)?;
     warn_partial_coverage(&panels);
 
+    // ── F-1（2026-10-14）：期货保证金量化（**只在 --source fut + 给了保证金参数时启用**）──
+    // 口径：`margin_per_lot` 一律读 `fut.fut_variety`（元/手，公司保证金口径）；
+    // 品种由面板代码派生（`C0.DCE` → `C`，见 `alpha_portfolio::variety_of_symbol`）。
+    // 预算 = `--capital × --margin-budget`（缺省 0.9）；**整手向下取整**，
+    // 保证金缺失/超预算的名**剔除并上报**（不静默按 0 处理）。
+    let margin_on = a.margin_budget.is_some() || a.margin_max_names.is_some();
+    let margin_budget_eff = a
+        .margin_budget
+        .unwrap_or(crate::alpha_portfolio::MARGIN_BUDGET_DEFAULT);
+    let fut_specs: BTreeMap<String, FutSpec> = if margin_on {
+        load_fut_specs(&conn)?
+    } else {
+        BTreeMap::new()
+    };
+    let code_margin: Vec<Option<f64>> = panels
+        .codes
+        .iter()
+        .map(|c| {
+            crate::alpha_portfolio::variety_of_symbol(c)
+                .and_then(|v| fut_specs.get(&v))
+                .and_then(|s| s.margin_per_lot)
+        })
+        .collect();
+    let margin_missing_codes: Vec<String> = panels
+        .codes
+        .iter()
+        .zip(code_margin.iter())
+        .filter(|(_, m)| m.is_none())
+        .map(|(c, _)| c.clone())
+        .collect();
+
     // ── P0-2 基准：指数库 idx 未必在（缺则**显式降级**为 NaN 并记 provenance，不让 bench 整体失败）
     let idx_attach_err = crate::lake_attach(&conn, "idx", "idx", false).err();
     let (bench_px, bench_miss, bench_err) = if idx_attach_err.is_none() {
@@ -2112,6 +2481,8 @@ fn bench_run(
 
     let mut rows: Vec<BenchRow> = Vec::new();
     let mut skipped: Vec<Value> = Vec::new();
+    // F-1（2026-10-14）：run 级（跨因子）保证金读数累加器 —— [0]=top 侧、[1]=bottom 侧
+    let mut margin_run: Vec<MarginStats> = vec![MarginStats::default(), MarginStats::default()];
     for def in &sel {
         let gate_out = gate(def);
         if !gate_out.errors.is_empty() {
@@ -2253,12 +2624,10 @@ fn bench_run(
             .to_string()
         } else {
             let st = alpha_bench::stats(&primary_ic);
-            match alpha_bench::categorise_loose(&st) {
-                alpha_bench::LooseCategory::Alive => "alive",
-                alpha_bench::LooseCategory::Reversed => "reversed",
-                alpha_bench::LooseCategory::Dead => "dead",
-            }
-            .to_string()
+            // F-5（2026-10-14）：`ic_count == 0` ⇒ `unavailable`（算不出值）与 `dead`（算了但无效）分列。
+            alpha_bench::categorise_loose(&st, a.min_ic_count)
+                .as_str()
+                .to_string()
         };
 
         let g = alpha_bench::group_equity(
@@ -2281,8 +2650,18 @@ fn bench_run(
             .into());
         }
         let (lo_g, hi_g) = g.spread_groups.unwrap_or((0, a.groups.saturating_sub(1)));
+        // F-1（2026-10-14）：启用保证金量化时，`side_series` 里的成员**已是可建仓名单**
+        // （权重改由保证金占比给出，见 `margin_w`）—— 这样换手/重合/持仓数/holdings 落盘
+        // 与本行绩效仍然同源（同一批名单），不会出现"能算收益但下不了单"的组合。
+        let mut margin_w: Vec<BTreeMap<usize, Vec<f64>>> = vec![BTreeMap::new(), BTreeMap::new()];
+        let mut margin_sides: Vec<MarginStats> =
+            vec![MarginStats::default(), MarginStats::default()];
+        let mut margin_rows: Vec<MarginRow> = Vec::new();
         let mut side_series: Vec<alpha_bench::SidePortfolio> = Vec::new();
-        for (side, gi, top_side) in [("top", hi_g, true), ("bottom", lo_g, false)] {
+        for (si, (side, gi, top_side)) in [("top", hi_g, true), ("bottom", lo_g, false)]
+            .into_iter()
+            .enumerate()
+        {
             let members: alpha_bench::DayMembers = sel
                 .members
                 .iter()
@@ -2292,7 +2671,64 @@ fn bench_run(
                     // A1 组合层：尾部剔除（动量崩溃对策）—— 该侧最极端的 tail_cut 比例不持有
                     let (lo, hi) =
                         crate::alpha_portfolio::tail_cut_bounds(mem.len(), top_side, a.tail_cut);
-                    (*d, mem[lo..hi].to_vec())
+                    let mem = mem[lo..hi].to_vec();
+                    if !margin_on {
+                        return (*d, mem);
+                    }
+                    let spec: Vec<Option<f64>> = mem.iter().map(|c| code_margin[*c]).collect();
+                    let alloc = crate::alpha_portfolio::margin_quantize(
+                        a.capital,
+                        margin_budget_eff,
+                        &spec,
+                        a.margin_max_names,
+                    );
+                    let mut kept: Vec<usize> = Vec::with_capacity(alloc.n_affordable);
+                    let mut w: Vec<f64> = Vec::with_capacity(alloc.n_affordable);
+                    for (k, c) in mem.iter().enumerate() {
+                        if alloc.lots[k] > 0 {
+                            kept.push(*c);
+                            w.push(alloc.weights[k]);
+                        }
+                    }
+                    if !w.is_empty() {
+                        margin_w[si].insert(*d, w);
+                    }
+                    let st = &mut margin_sides[si];
+                    st.n_periods += 1;
+                    st.affordable_sum += alloc.n_affordable;
+                    st.excluded_sum += alloc.excluded.len();
+                    if alloc.usage.is_finite() {
+                        st.usage_sum += alloc.usage;
+                        if alloc.usage > st.usage_max {
+                            st.usage_max = alloc.usage;
+                        }
+                    }
+                    for (_, r) in &alloc.excluded {
+                        *st.reasons.entry(r.to_string()).or_insert(0) += 1;
+                    }
+                    let reasons = if alloc.excluded.is_empty() {
+                        "-".to_string()
+                    } else {
+                        let mut m: BTreeMap<&str, usize> = BTreeMap::new();
+                        for (_, r) in &alloc.excluded {
+                            *m.entry(r).or_insert(0) += 1;
+                        }
+                        m.iter()
+                            .map(|(k, v)| format!("{k}:{v}"))
+                            .collect::<Vec<_>>()
+                            .join("|")
+                    };
+                    margin_rows.push(MarginRow {
+                        date: *d,
+                        side,
+                        n_in: mem.len(),
+                        n_affordable: alloc.n_affordable,
+                        n_excluded: alloc.excluded.len(),
+                        margin_used: alloc.margin_used,
+                        usage: alloc.usage,
+                        reasons,
+                    });
+                    (*d, kept)
                 })
                 .collect();
             side_series.push(alpha_bench::SidePortfolio {
@@ -2301,6 +2737,8 @@ fn bench_run(
                 members,
             });
         }
+        margin_run[0].absorb(&margin_sides[0]);
+        margin_run[1].absorb(&margin_sides[1]);
 
         // 🔴 2026-10-08 审查 F1/F2：**换手、重合度、绩效必须落在同一批非重叠调仓期上**，
         // 且都跟着 `--hold-n` 的**实际持仓名单**走。修复前的两处不一致：
@@ -2349,29 +2787,47 @@ fn bench_run(
         // 重叠口径（逐日复利）会把同一段行情重复计入 ⇒ 夏普高估，只作参考并显式标注。
         // ⚠️ 2026-10-08 F1：绩效改由**实际持仓名单**（`--hold-n` 之后的）等权合成，与换手/名单同源。
         let ppy = 244.0 / a.primary as f64;
-        // A1：加权口径（--weight-mode）；equal 时与历史 members_returns 逐位等价
-        let member_returns = |members: &alpha_bench::DayMembers, top_side: bool| -> Vec<f64> {
-            let idx = pos_of.clone();
-            let mut out: Vec<f64> = vec![f64::NAN; eval_dates.len()];
-            for (d, mem) in members {
+        // A1：加权口径（--weight-mode）；equal 时与历史 members_returns 逐位等价。
+        // F-1：启用保证金量化时，权重改由 `margin_w`（保证金占比）给出 ——
+        // **同一个 `weights()` 分支只在未启用时走**，所以两条路径不会各算一套。
+        let weights_for =
+            |top_side: bool, d: usize, mem: &[usize], mw: &BTreeMap<usize, Vec<f64>>| -> Vec<f64> {
+                if let Some(w) = mw.get(&d).filter(|w| w.len() == mem.len()) {
+                    return w.clone();
+                }
                 let scores: Vec<f64> = mem
                     .iter()
                     .map(|c| {
-                        let v = f.at(*c, *d);
+                        let v = f.at(*c, d);
                         if top_side { v } else { -v }
                     })
                     .collect();
                 let vols: Vec<f64> = mem
                     .iter()
-                    .map(|c| volg.as_ref().map(|g| g.at(*c, *d)).unwrap_or(f64::NAN))
+                    .map(|c| volg.as_ref().map(|g| g.at(*c, d)).unwrap_or(f64::NAN))
                     .collect();
-                let w = crate::alpha_portfolio::weights(a.weight_mode, &scores, &vols);
+                crate::alpha_portfolio::weights(a.weight_mode, &scores, &vols)
+            };
+        let member_returns = |members: &alpha_bench::DayMembers,
+                              top_side: bool,
+                              mw: &BTreeMap<usize, Vec<f64>>|
+         -> Vec<f64> {
+            let idx = pos_of.clone();
+            let mut out: Vec<f64> = vec![f64::NAN; eval_dates.len()];
+            for (d, mem) in members {
+                let w = weights_for(top_side, *d, mem, mw);
                 let r = crate::alpha_portfolio::weighted_return(primary_ret, mem, &w, *d);
                 if let Some(p) = idx.get(d) {
                     out[*p] = r;
                 }
             }
             out
+        };
+        let mw_empty: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
+        let (mw_top, mw_bot) = if margin_on {
+            (margin_w[0].clone(), margin_w[1].clone())
+        } else {
+            (mw_empty.clone(), mw_empty.clone())
         };
         let gmap: std::collections::BTreeMap<usize, Vec<f64>> =
             g.group_returns.iter().cloned().collect();
@@ -2401,8 +2857,8 @@ fn bench_run(
         // 否则"某侧少了几期"会让年化/夏普不可比（实测 alpha101_001 top 28 期 vs bottom 34 期）。
         // 🔴 2026-10-08 F1：两侧改用**实际持仓名单**合成的收益序列（`--hold-n` 之后），
         // 与 `side_stats` 的换手/重合度同源 ⇒ 同一行的「持仓数/换手」与「年化/超额」是**同一个组合**。
-        let top_all = member_returns(&side_series[0].members, true);
-        let bot_all = member_returns(&side_series[1].members, false);
+        let top_all = member_returns(&side_series[0].members, true, &mw_top);
+        let bot_all = member_returns(&side_series[1].members, false, &mw_bot);
         let common: Vec<usize> = nl_idx
             .iter()
             .copied()
@@ -2427,10 +2883,8 @@ fn bench_run(
                     .collect();
             crate::alpha_portfolio::align_turnover_for_cost(&tv_map, &common, &eval_dates)
         };
-        let net_perf = |series: &[f64], tv: &[f64]| -> alpha_bench::PerfStat {
-            let g = pick(series);
-            let nav = alpha_bench::nav_from_returns(&g);
-            let nav_net = crate::alpha_portfolio::apply_cost_to_nav(&nav, tv, a.cost_bps);
+        // 净值序列 → 绩效（`cost_bps=0` 时 `nav_net` 与 `nav_gross` 逐位相同 ⇒ 与旧口径逐位一致）
+        let net_perf_from_nav = |nav_net: &[f64], g: &[f64]| -> alpha_bench::PerfStat {
             let mut rets: Vec<f64> = Vec::with_capacity(nav_net.len());
             for i in 0..nav_net.len() {
                 if i == 0 {
@@ -2445,12 +2899,58 @@ fn bench_run(
         // ⚠️ 2026-10-08 F1：主列 = **实际持仓组合**（`--hold-n` 之后）；
         // 同时把「整组」口径并列落进 bench.json（`*_whole_group`）—— 两个组合都有数，
         // 但**主列只可能是同一个组合**，不再出现"同一行两个口径且无标注"。
+        // ── F-2（2026-10-14）：**多空合成层** ──
+        // 缺陷（生产模式实测）：`perf/<id>.csv` 只有 top/bottom/bench 三侧数列，**无任何合成列**；
+        // `rows.csv` 的 `spread` 是"首末分层**净值**之差"（group_equity 口径），**不是**可交易的
+        // 多空收益；成本模型只建 top 侧换手 ⇒ 真多空不可复现。
+        // 合成口径（写清，别混）：
+        //   ① `ls_ret = top_ret − bottom_ret`（同一批**非重叠期**，等价于两腿等名义额的多空组合期收益）；
+        //   ② `ls_nav` = 由 `ls_ret` 在非重叠期复利（**与 `top_nav` 完全同一条规则**）；
+        //   ③ 绩效 `ls_ann/ls_vol/ls_sharpe/ls_mdd/ls_total/ls_n_periods` **复用同一个
+        //      `perf_from_returns`**（不另造统计）；
+        //   ④ 成本**两侧都进**：两腿各自按自己的单边换手 × `cost_bps` 扣成本，
+        //      统计口径的净多空 = 两腿**净收益之差**的绩效（`ls_*_net`），
+        //      展示口径的 `ls_nav_net`（perf csv）= **两腿净净值之差**（`top_nav_net − bottom_nav_net`）。
+        //      两者构造不同（一个复利收益差、一个净值差），报告里分别标注，别当同一个数用。
+        let ls_all: Vec<f64> = (0..eval_dates.len())
+            .map(|i| top_all[i] - bot_all[i])
+            .collect();
+        let ls_perf = alpha_bench::perf_from_returns(&pick(&ls_all), ppy);
+        let tv_top = tv_aligned(&side_series[0]);
+        let tv_bot = tv_aligned(&side_series[1]);
+        let g_top = pick(&top_all);
+        let g_bot = pick(&bot_all);
+        let nav_net_top = crate::alpha_portfolio::apply_cost_to_nav(
+            &alpha_bench::nav_from_returns(&g_top),
+            &tv_top,
+            a.cost_bps,
+        );
+        let nav_net_bot = crate::alpha_portfolio::apply_cost_to_nav(
+            &alpha_bench::nav_from_returns(&g_bot),
+            &tv_bot,
+            a.cost_bps,
+        );
+        let p_net_top = net_perf_from_nav(&nav_net_top, &g_top);
+        let p_net_bot = net_perf_from_nav(&nav_net_bot, &g_bot);
+        let ls_net_rets: Vec<f64> = (0..nav_net_top.len())
+            .map(|i| {
+                let rt = if i == 0 {
+                    g_top.first().copied().unwrap_or(0.0)
+                } else {
+                    nav_net_top[i] / nav_net_top[i - 1] - 1.0
+                };
+                let rb = if i == 0 {
+                    g_bot.first().copied().unwrap_or(0.0)
+                } else {
+                    nav_net_bot[i] / nav_net_bot[i - 1] - 1.0
+                };
+                rt - rb
+            })
+            .collect();
+        let ls_net_perf = alpha_bench::perf_from_returns(&ls_net_rets, ppy);
         for (side, series, gi) in [("top", &top_all, hi_g), ("bottom", &bot_all, lo_g)] {
             let p_nl = alpha_bench::perf_from_returns(&pick(series), ppy);
-            let p_net = net_perf(
-                series,
-                &tv_aligned(&side_series[if side == "top" { 0 } else { 1 }]),
-            );
+            let p_net = if side == "top" { p_net_top } else { p_net_bot };
             let p_all = alpha_bench::perf_from_returns(&finite(series), ppy);
             let wg = whole_group_series(gi);
             let p_wg = alpha_bench::perf_from_returns(&pick(&wg), ppy);
@@ -2487,6 +2987,21 @@ fn bench_run(
                 m.insert("excess_ann_vs_benchmark".into(), json!(ex));
             }
         }
+        // F-2：多空合成口径的绩效（与 top 侧**同一个** `perf_from_returns`）
+        perf.insert(
+            "long_short".to_string(),
+            json!({
+                "n_periods": ls_perf.n, "total": ls_perf.total, "ann": ls_perf.ann,
+                "vol": ls_perf.vol, "sharpe": ls_perf.sharpe, "mdd": ls_perf.mdd,
+                "win_rate": ls_perf.win_rate,
+                "total_net": ls_net_perf.total, "ann_net": ls_net_perf.ann,
+                "vol_net": ls_net_perf.vol, "sharpe_net": ls_net_perf.sharpe,
+                "mdd_net": ls_net_perf.mdd,
+                "cost_bps": a.cost_bps,
+                "note": "ls_ret = top_ret − bottom_ret（同一批非重叠期）；绩效用与 top 侧同一个 perf_from_returns；\
+                         净口径 = 两腿**各自**按自身单边换手扣成本后的收益差（perf/<id>.csv 的 ls_nav_net 是净值差，构造不同）",
+            }),
+        );
         perf.insert("periods_per_year".to_string(), json!(ppy));
         perf.insert(
             "nonoverlap_note".to_string(),
@@ -2511,6 +3026,43 @@ fn bench_run(
                 )
             })
             .collect();
+
+        // ── F-2（2026-10-14）：`perf/<id>.csv` 的追加列（逐期，与 `perf_rows` 对齐）──
+        // `ls_ret = top_ret − bottom_ret`（NaN 传播）；`ls_nav` 只在该期**非重叠**时复利（与 top_nav 同规则）；
+        // `top_nav_net / bottom_nav_net` = 各自按自身单边换手 × cost_bps 扣成本后的净值
+        // （`cost_bps=0` ⇒ **逐位等于** gross 净值；乘的是 `1.0`，不是"近似"）。
+        // `ls_nav_net = top_nav_net − bottom_nav_net`（两腿净值之差 —— 展示口径，与统计口径的 `ls_*_net` 构造不同）。
+        let perf_extras: Vec<(f64, f64, f64, f64)> = {
+            let c = a.cost_bps / 10_000.0;
+            let common_pos: std::collections::BTreeMap<usize, usize> =
+                common.iter().enumerate().map(|(k, i)| (*i, k)).collect();
+            let (mut ls_nav, mut nt_n, mut nb_n) = (1.0f64, 1.0f64, 1.0f64);
+            let mut out: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(perf_rows.len());
+            for (i, (_, is_nl, t, b, _)) in perf_rows.iter().enumerate() {
+                if *is_nl {
+                    let ft = match common_pos.get(&i) {
+                        Some(k) => 1.0 - c * tv_top.get(*k).copied().unwrap_or(0.0).max(0.0),
+                        None => 1.0,
+                    };
+                    let fb = match common_pos.get(&i) {
+                        Some(k) => 1.0 - c * tv_bot.get(*k).copied().unwrap_or(0.0).max(0.0),
+                        None => 1.0,
+                    };
+                    if !t.is_nan() {
+                        nt_n *= (1.0 + t) * ft;
+                    }
+                    if !b.is_nan() {
+                        nb_n *= (1.0 + b) * fb;
+                    }
+                    let lr = t - b;
+                    if !lr.is_nan() {
+                        ls_nav *= 1.0 + lr;
+                    }
+                }
+                out.push((t - b, ls_nav, nt_n, nb_n));
+            }
+            out
+        };
 
         // ── A6（2026-10-10）：容量 + 收益集中度（因子系统 §9.3 缺口 #8/#9）──
         // 容量 = 持仓标的的成交额中位数 + 给定资金下**单仓占日成交额比**（`--capital`，缺省 50 万）；
@@ -2572,12 +3124,8 @@ fn bench_run(
             if mem.is_empty() {
                 continue;
             }
-            let scores: Vec<f64> = mem.iter().map(|c| f.at(*c, d)).collect();
-            let vols: Vec<f64> = mem
-                .iter()
-                .map(|c| volg.as_ref().map(|g| g.at(*c, d)).unwrap_or(f64::NAN))
-                .collect();
-            let w = crate::alpha_portfolio::weights(a.weight_mode, &scores, &vols);
+            // F-1：权重与组合收益**同源**（启用保证金量化时走保证金占比，否则走 weight_mode）
+            let w = weights_for(true, d, &mem, &mw_top);
             let mut tot = 0.0;
             let mut pairs: Vec<(usize, f64)> = Vec::new();
             for (k, c) in mem.iter().enumerate() {
@@ -2625,6 +3173,7 @@ fn bench_run(
             side_series,
             perf: perf_json,
             perf_rows,
+            perf_extras,
             cap_adv_median,
             cap_pos_pct_median,
             ret_top5pct_share,
@@ -2635,8 +3184,95 @@ fn bench_run(
             ic_primary: primary_ic,
             t_full,
             ic_count,
+            margin_rows,
+            margin_top: margin_sides[0].clone(),
         });
     }
+
+    // ── F-7（2026-10-14）：池宽 × 分组数 —— 每组不足 2 名 ⇒ 组合视角不可读（只警告，不改 groups）──
+    // 实测（生产模式）：`--groups 5` + 4 只池 ⇒ `hold_n_top=1.00`，`perf_ann_top` 是"排名第一那个合约"
+    // 的收益；同一个 `min60` 的 8 只池 top 年化 +9.5%、4 只池 −2.1% ⇒ 单票特质风险 100% 主导。
+    let group_power_warn = alpha_bench::group_power(panels.n_codes, a.groups);
+    // ── F-1：期货保证金量化的 run 级读数（未启用时 enabled=false 且说明未启用）──
+    // `panel_allocation` = **池级**静态读数：把**全部面板代码**一次性过 `margin_quantize`
+    // （顺序 = 面板代码序），回答"这个池 + 这个本金，一手一手买得起几个" ——
+    // 逐期读数（`margin/<id>.csv`）只覆盖当期入选名单，池级读数才是"池宽 × 保证金"的判据。
+    let panel_alloc = if margin_on {
+        Some(crate::alpha_portfolio::margin_quantize(
+            a.capital,
+            margin_budget_eff,
+            &code_margin,
+            a.margin_max_names,
+        ))
+    } else {
+        None
+    };
+    let margin_json = if margin_on {
+        let alloc = panel_alloc.as_ref().unwrap();
+        let side_json = |i: usize| -> Value {
+            let st = &margin_run[i];
+            json!({
+                "n_periods": st.n_periods,
+                "mean_affordable": st.mean_affordable(),
+                "mean_excluded": st.mean_excluded(),
+                "mean_usage": st.mean_usage(),
+                "max_usage": st.usage_max,
+                "excluded_by_reason": st.reasons.iter()
+                    .map(|(k, v)| json!({"reason": k, "n": v})).collect::<Vec<_>>(),
+            })
+        };
+        json!({
+            "enabled": true,
+            "capital": a.capital,
+            "margin_budget": margin_budget_eff,
+            "margin_budget_given": a.margin_budget.is_some(),
+            "margin_max_names": a.margin_max_names,
+            "budget_yuan": a.capital * margin_budget_eff,
+            "source": "fut.fut_variety.margin_per_lot（元/手，公司保证金口径）；品种由 symbol 前缀派生",
+            "rule": "预算 = capital × margin_budget；**顺序贪心、一位一手、整手向下取整**；\
+                     保证金缺失 ⇒ margin_missing 剔除（不静默按 0）；超预算 ⇒ margin_budget 剔除；\
+                     超名数上限 ⇒ max_names 剔除。权重 = lots·margin_per_lot / Σ（保证金占比）。\
+                     ⚠️ 两侧各自按同一预算量化（top/bottom 视为两个独立组合）",
+            "lots_per_name_max": 1,
+            "usage_denominator": "capital（本金，不是预算）",
+            "specs": panels.codes.iter().zip(code_margin.iter()).map(|(c, m)| {
+                let v = crate::alpha_portfolio::variety_of_symbol(c).unwrap_or_default();
+                let sp = fut_specs.get(&v);
+                json!({
+                    "ts_code": c, "variety": v,
+                    "margin_per_lot": m,
+                    "in_scope": sp.map(|s| s.in_scope).unwrap_or(false),
+                    "reject_reason": sp.map(|s| s.reject_reason.clone()).unwrap_or_else(|| "variety_not_found".into()),
+                })
+            }).collect::<Vec<_>>(),
+            "codes_without_margin": margin_missing_codes,
+            // 池级静态读数（全面板代码一次量化；与逐期读数互补）
+            "panel_allocation": {
+                "n_names": code_margin.len(),
+                "n_affordable": alloc.n_affordable,
+                "margin_used": alloc.margin_used,
+                "budget": alloc.budget,
+                "usage": alloc.usage,
+                "excluded": alloc.excluded.iter().map(|(i, r)| json!({
+                    "ts_code": panels.codes[*i], "reason": r,
+                    "margin_per_lot": code_margin[*i],
+                })).collect::<Vec<_>>(),
+            },
+            "top": side_json(0),
+            "bottom": side_json(1),
+        })
+    } else {
+        json!({
+            "enabled": false,
+            "reason": if a.panel.source == alpha_panel::DataSource::Fut {
+                "未传 --margin-budget/--margin-max-names ⇒ 组合层**未**按期货保证金量化（权重与手数无约束）"
+            } else {
+                "非期货源（--source != fut）无保证金语义"
+            },
+            "capital": a.capital,
+            "hint": "启用：--source fut --margin-budget 0.9 [--margin-max-names N]",
+        })
+    };
 
     // ── 落盘
     let run_id = format!(
@@ -2783,7 +3419,7 @@ fn bench_run(
         rows_csv.push_str(&format!(",ic_mean_h{h},t_h{h},n_h{h}"));
     }
     // ⚠️ 列序必须与下面的行写入**逐列一致**：
-    // id..folds → 各期限 → 换手/重合(6) → 绩效(10) → p/q/reject(3) → 指纹(3)
+    // id..folds → 各期限 → 换手/重合(6) → 绩效(10) → p/q/reject(3) → 指纹(3) → **追加块**
     rows_csv.push_str(
         ",turnover_ann_top,overlap_top,hold_n_top,\
                        turnover_ann_bottom,overlap_bottom,hold_n_bottom,\
@@ -2793,7 +3429,15 @@ fn bench_run(
                        perf_sharpe_net_top,perf_mdd_net_top,perf_ann_net_bottom,perf_sharpe_net_bottom,\
                        cap_adv_median,cap_pos_pct_median,ret_top5pct_share,neut_resid_corr_max,\
                        crowd_jaccard_mean,ret_top5name_share,\
-                       p_value,q_bh,reject_bh,domain_fingerprint,run_fingerprint,fingerprint\n",
+                       p_value,q_bh,reject_bh,domain_fingerprint,run_fingerprint,fingerprint",
+    );
+    // ── 追加块（2026-10-14）：**只增不改** —— 既有列的名字与位置一个不动，
+    // 新列一律追加在行尾（`cost_bps=0` 时新列不会改变任何既有列的数值，逐位可验）。
+    // F-2 多空合成：ls_*（gross，复用 perf_from_returns）+ ls_*_net（两腿各自扣成本后的**收益差**统计口径）。
+    rows_csv.push_str(
+        ",ls_total,ls_ann,ls_vol,ls_sharpe,ls_mdd,ls_n_periods,\
+         ls_total_net,ls_ann_net,ls_sharpe_net,ls_mdd_net,\
+         margin_affordable_mean,margin_excluded_mean,margin_usage_mean,margin_usage_max\n",
     );
     for (ri, r) in rows.iter().enumerate() {
         let s = r
@@ -2918,21 +3562,39 @@ fn bench_run(
             ));
         }
         // R-10：p 值 / BH 校正后 q / 是否拒绝（α 见 provenance）
-        match p_vals.get(ri) {
-            Some(p) if !p.is_nan() => {
-                let q = q_vals.get(ri).copied().unwrap_or(f64::NAN);
-                // ⚠️ 用科学计数法：p 常小到 1e-20，`{:.6}` 会显示成 0.000000（与"真的 0"无法区分）
-                rows_csv.push_str(&format!(
-                    ",{p:.6e},{q:.6e},{}",
-                    if q <= a.fdr_alpha { 1 } else { 0 }
-                ));
-            }
-            _ => rows_csv.push_str(",,"),
-        }
+        // 🔴 2026-10-14 回归：这一块**恒为 3 个字段**（早前无 p 值时写 2 个逗号 ⇒ 整行左移、
+        // `domain_fingerprint` 被读成 `reject_bh`、末列 `fingerprint` 整列消失）。
+        let pq = p_vals
+            .get(ri)
+            .filter(|p| !p.is_nan())
+            .map(|p| (*p, q_vals.get(ri).copied().unwrap_or(f64::NAN)));
+        rows_csv.push_str(&alpha_bench::csv_pq_block(pq, a.fdr_alpha));
+        // ⚠️ 这一行**不写 `\n`**：换行由追加块的末尾写（追加块是同一逻辑行的一部分）
         rows_csv.push_str(&format!(
-            ",{domain_fp},{},{}\n",
+            ",{domain_fp},{},",
             alpha_bench::run_fingerprint(&r.fingerprint, &domain_fp),
-            r.fingerprint
+        ));
+        rows_csv.push_str(&r.fingerprint);
+        // 追加块（顺序必须与 header 的追加块逐列一致）
+        let lsp = &r.perf["long_short"];
+        let lf = |k: &str| lsp[k].as_f64().unwrap_or(f64::NAN);
+        let ms = &r.margin_top;
+        rows_csv.push_str(&format!(
+            ",{:.6},{:.6},{:.6},{:.6},{:.6},{},{:.6},{:.6},{:.6},{:.6},{:.4},{:.4},{:.6},{:.6}\n",
+            lf("total"),
+            lf("ann"),
+            lf("vol"),
+            lf("sharpe"),
+            lf("mdd"),
+            lf("n_periods") as i64,
+            lf("total_net"),
+            lf("ann_net"),
+            lf("sharpe_net"),
+            lf("mdd_net"),
+            ms.mean_affordable(),
+            ms.mean_excluded(),
+            ms.mean_usage(),
+            ms.usage_max,
         ));
     }
     std::fs::write(run_dir.join("rows.csv"), rows_csv)?;
@@ -2958,6 +3620,28 @@ fn bench_run(
             "run": "sha256(definition ‖ 0x1f ‖ domain)"
         },
         "filters": {"zoo": a.zoo, "alphas": a.alphas},
+        // F-4（2026-10-14）：`--theme` 也进了 bench/compare；口径与命中/入选计数一并落盘，报告可复核
+        "filters_ext": {
+            "themes": a.themes,
+            "merge_semantics": "theme ∪ alphas（并集）；--zoo 是硬范围（取交）",
+            "n_selected": sel.len(),
+            "n_theme_hits": theme_hits.len(),
+            "theme_family_histogram": theme_family_hist
+                .iter().map(|(k, n)| json!({"family": k, "n": n})).collect::<Vec<_>>(),
+            "family_note": "family = **构造族**（因子怎么造的，由 id 前缀 + formula_text 派生）；\
+                            不是有效性方向 —— IC 正负由数据决定（实测 adata_etf_mom60 的 IC 为 −0.10）",
+        },
+        // F-7（2026-10-14）：池宽 × 分组数的统计功效警告（`null` = 未触发）
+        "group_power_warning": match group_power_warn {
+            Some(gp) => json!({
+                "n_names": gp.n_names, "groups": gp.groups, "per_group": gp.per_group,
+                "message": "每组不足 2 名 ⇒ 多数组恒 1 只：perf_ann_top/bottom ≈ 单标的收益，组合视角不可读；\
+                            本工具**不自动改 --groups**（那会悄悄改用户口径）",
+            }),
+            None => Value::Null,
+        },
+        // F-1（2026-10-14）：期货保证金量化读数（未启用时 enabled=false）
+        "futures_margin": margin_json,
         "horizons": a.horizons, "primary_horizon": a.primary,
         "groups": a.groups, "min_names": a.min_names, "strict": a.strict,
         "oos_split": a.oos_split, "oos_split_index": split_idx,
@@ -3074,14 +3758,17 @@ fn bench_run(
             }
             // P0-2：逐期净证明细（**净值只在非重叠期复利**，与年化/夏普口径一致；
             // 重叠行仍输出当期收益与"到目前为止的非重叠净值"，便于对账）
+            // F-2（2026-10-14）：追加 `ls_ret / ls_nav / top_nav_net / bottom_nav_net / ls_nav_net`
+            // —— 既有 8 列的名字、位置、数值一律不动（纯追加）。
             {
                 let pf_dir = run_dir.join("perf");
                 std::fs::create_dir_all(&pf_dir)?;
                 let mut s = String::from(
-                    "date,is_nonoverlap,top_ret,bottom_ret,bench_ret,top_nav,bottom_nav,bench_nav\n",
+                    "date,is_nonoverlap,top_ret,bottom_ret,bench_ret,top_nav,bottom_nav,bench_nav,\
+                     ls_ret,ls_nav,top_nav_net,bottom_nav_net,ls_nav_net\n",
                 );
                 let (mut nt, mut nb, mut nm) = (1.0f64, 1.0f64, 1.0f64);
-                for (d, is_nl, t, b, bm) in &r.perf_rows {
+                for (i, (d, is_nl, t, b, bm)) in r.perf_rows.iter().enumerate() {
                     if *is_nl {
                         if !t.is_nan() {
                             nt *= 1.0 + t;
@@ -3093,8 +3780,14 @@ fn bench_run(
                             nm *= 1.0 + bm;
                         }
                     }
+                    let (ls_ret, ls_nav, ntn, nbn) = r.perf_extras.get(i).copied().unwrap_or((
+                        f64::NAN,
+                        f64::NAN,
+                        f64::NAN,
+                        f64::NAN,
+                    ));
                     s.push_str(&format!(
-                        "{},{},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6}\n",
+                        "{},{},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6}\n",
                         panels.dates[*d],
                         i32::from(*is_nl),
                         t,
@@ -3102,10 +3795,37 @@ fn bench_run(
                         bm,
                         nt,
                         nb,
-                        nm
+                        nm,
+                        ls_ret,
+                        ls_nav,
+                        ntn,
+                        nbn,
+                        ntn - nbn
                     ));
                 }
                 std::fs::write(pf_dir.join(format!("{}.csv", r.id)), s)?;
+            }
+            // F-1（2026-10-14）：保证金可行性逐期明细（**只在启用保证金量化时**产出）
+            if !r.margin_rows.is_empty() {
+                let mg_dir = run_dir.join("margin");
+                std::fs::create_dir_all(&mg_dir)?;
+                let mut s = String::from(
+                    "date,side,n_in,n_affordable,n_excluded,margin_used,usage,reasons\n",
+                );
+                for m in &r.margin_rows {
+                    s.push_str(&format!(
+                        "{},{},{},{},{},{:.2},{:.6},{}\n",
+                        panels.dates[m.date],
+                        m.side,
+                        m.n_in,
+                        m.n_affordable,
+                        m.n_excluded,
+                        m.margin_used,
+                        m.usage,
+                        m.reasons
+                    ));
+                }
+                std::fs::write(mg_dir.join(format!("{}.csv", r.id)), s)?;
             }
             // 多折 OOS 逐折明细（K>1 才有）：折号 / 测试天数 / 测试 t / 训练 t
             if !r.fold_stats.is_empty() {
@@ -3128,6 +3848,17 @@ fn bench_run(
 
     let mut md = String::new();
     md.push_str(&format!("# 因子 bench 报告 {run_id}\n\n"));
+    // ── F-7（2026-10-14）：**报告顶部**的池宽警告（每组不足 2 名 ⇒ 组合视角不可读）──
+    if let Some(gp) = group_power_warn {
+        md.push_str(&format!(
+            "> 🔴 **池宽警告（F-7）：组合视角不可读** —— 面板 **{} 只** ÷ `--groups {}` = 每组 **{:.2} 名**（< 2）。\n\
+             > 分位数分桶后**大多数组恒 1 只**：`perf_ann_top` / `perf_ann_bottom` ≈ **排名第一那个标的**的收益，\n\
+             > 单标的特质风险主导（同一个因子在 8 只池与 4 只池上的 top 年化可以符号相反）。\n\
+             > 本工具**不自动改 `--groups`**（那会悄悄改用户口径）：要组合视角，请**放宽池**或显式降 `--groups`。\n\
+             > 结构化字段见 `bench.json` 的 `group_power_warning`。\n\n",
+            gp.n_names, gp.groups, gp.per_group
+        ));
+    }
     md.push_str(&format!(
         "- 面板：{} 只 × {} 日（{} ~ {}）｜池 `{}`（pit={}，水位 {}）｜universe={}\n",
         panels.n_codes,
@@ -3158,6 +3889,72 @@ fn bench_run(
         "- 指纹：`sha256(id ‖ 0x1f ‖ formula_text ‖ 0x1f ‖ OPSET_VERSION)`，OPSET={}\n",
         alpha_ops::OPSET_VERSION
     ));
+    // ── F-5（2026-10-14）：`unavailable`（算不出值）与 `dead`（算了但无效）**分列计数** ──
+    {
+        let n_unavail = rows.iter().filter(|r| r.category == "unavailable").count();
+        let n_dead = rows.iter().filter(|r| r.category == "dead").count();
+        let unavail_ids: Vec<&str> = rows
+            .iter()
+            .filter(|r| r.category == "unavailable")
+            .map(|r| r.id.as_str())
+            .take(6)
+            .collect();
+        if n_unavail > 0 {
+            md.push_str(&format!(
+                "- 🔴 **`unavailable`（F-5）：{} 个因子算不出值**（`ic_count == 0`）—— 与 `dead`（{} 个，算了但无效）\
+                 **分开计数**。`unavailable` 是**数据/依赖问题**（缺列、整列 NULL、装配空），不是『因子无效』；\
+                 旧口径把两者合并 ⇒ 无效数虚增 {} 个（+{:.0}%）。\
+                 样例：{}。排查看 `alpha compute --alpha ID` 的 long 输出是否全 NaN。\n",
+                n_unavail,
+                n_dead,
+                n_unavail,
+                if n_dead > 0 {
+                    100.0 * n_unavail as f64 / n_dead as f64
+                } else {
+                    f64::INFINITY
+                },
+                unavail_ids.join(", ")
+            ));
+        }
+        md.push_str(&format!(
+            "- 分类计数：{}（`unavailable` = 算不出值 / `dead` = 算了但无效 / 宽松门口径）\n",
+            hist_text(
+                &rows
+                    .iter()
+                    .fold(BTreeMap::<String, usize>::new(), |mut m, r| {
+                        *m.entry(r.category.clone()).or_insert(0) += 1;
+                        m
+                    })
+                    .into_iter()
+                    .collect::<Vec<_>>()
+            )
+        ));
+    }
+    // ── F-4（2026-10-14）：用了 `--theme` ⇒ 回显命中数与 **family 分布**（"theme 与 family 不一致"当场可见）──
+    if !a.themes.is_empty() {
+        md.push_str(&format!(
+            "- **主题筛选（F-4）**：`--theme {}` 命中 **{}** 条；与 `--alphas` **并集**后实际入选 **{}** 条\
+             （`--zoo` 为硬范围）。\n",
+            a.themes.join(","),
+            theme_hits.len(),
+            sel.len()
+        ));
+        md.push_str(&format!(
+            "- ⚠️ 命中项的**构造族分布**：{}\n  —— `theme`（手写主题标签）与 `family`（构造族）**不一致是常态**：\
+             实测 `--theme momentum` 命中 97/240，里面混着 `adata_etf_rev5/rev10`（反转）、\
+             `adata_etf_lowvol20`（低波）、`qlib158_min*/rsv*/std*`（反转/波动）。\
+             选『动量族』请用 `id`/`family` 判，别只信 `theme`。\n",
+            hist_text(&theme_family_hist)
+        ));
+        md.push_str(&format!(
+            "- `family` 是**构造族**（因子怎么造的），**不是有效性方向**：IC 正负由数据决定\
+             （实测 `adata_etf_mom60` 构造上是动量、IC 却是 −0.10）。入选项族分布：{}\n",
+            hist_text(&family_histogram(
+                rows.iter()
+                    .filter_map(|r| sel.iter().find(|d| d.id == r.id).copied())
+            ))
+        ));
+    }
     // R-10：多重检验结果（**报不改分类**）；按 id 建索引供报告表逐行取用
     let pq_by_id: std::collections::BTreeMap<&str, (f64, f64)> = rows
         .iter()
@@ -3330,6 +4127,158 @@ fn bench_run(
             md.push_str("\n**整组对照**（不参与排序，仅供分辨两个组合口径）：\n");
             md.push_str(&wg_line);
         }
+        // ── F-2（2026-10-14）：多空合成（ls）—— 报告里与 top/bottom 并排，口径写清 ──
+        md.push_str("\n### 多空合成（F-2：`ls_ret = top_ret − bottom_ret`，同一批非重叠期）\n\n");
+        md.push_str(
+            "两腿**等名义额**（1 多 1 空）的多空组合期收益 = `ls_ret`；绩效由**与 top 侧同一个** \
+             `perf_from_returns` 算出（不另造统计）。⚠️ 与 `rows.csv` 的 `spread`（分层**首末净值之差**，\
+             `group_equity` 口径）**不是一回事** —— 后者不可交易。\n\n",
+        );
+        md.push_str(
+            "| 因子 | 年化 | 夏普 | 波动 | 最大回撤 | 累计 | 非重叠期数 | 年化(净) | 夏普(净) |\n",
+        );
+        md.push_str("|:--|--:|--:|--:|--:|--:|--:|--:|--:|\n");
+        for r in ranked.iter() {
+            let pf = &r.perf;
+            let lsv = &pf["long_short"];
+            let f = |k: &str| lsv[k].as_f64().unwrap_or(f64::NAN);
+            let pct = |v: f64| {
+                if v.is_nan() {
+                    "n/a".to_string()
+                } else {
+                    format!("{:.2}%", v * 100.0)
+                }
+            };
+            md.push_str(&format!(
+                "| {} | {} | {:.2} | {} | {} | {} | {} | {} | {:.2} |\n",
+                r.id,
+                pct(f("ann")),
+                f("sharpe"),
+                pct(f("vol")),
+                pct(f("mdd")),
+                pct(f("total")),
+                f("n_periods") as i64,
+                pct(f("ann_net")),
+                f("sharpe_net"),
+            ));
+        }
+        md.push_str(&format!(
+            "\n> **成本口径（F-2）**：`cost_bps={}`；净口径 = 两腿**各自**按自身单边换手扣成本后的\
+             **收益差**（`rows.csv` 的 `ls_ann_net/ls_sharpe_net/...`）；\
+             `perf/<id>.csv` 的 `ls_nav_net` 是**两腿净值之差**（`top_nav_net − bottom_nav_net`，展示口径）\
+             —— 两者构造不同（一个复利收益差、一个净值差），别当同一个数用。\n\
+             > ⚠️ `ls_nav`/`ls_nav_net` 只在**非重叠期**复利（与 `top_nav` 同规则）；\
+             重叠行的 `ls_ret` 仍在，但**不进净值**。\n",
+            a.cost_bps
+        ));
+    }
+    // ── F-1（2026-10-14）：期货保证金可行性读数（未启用时明写"未启用"）──
+    md.push_str("\n## 期货保证金可行性（F-1）\n\n");
+    if margin_on {
+        let t = &margin_run[0];
+        md.push_str(&format!(
+            "- ✅ **组合层已按期货保证金量化**：本金 `--capital {:.0}` 元 × 预算比 \
+             `--margin-budget {:.2}`（{}）= **{:.0} 元**预算；口径 = 顺序贪心、**一位一手、整手向下取整**，\
+             保证金来源 `fut.fut_variety.margin_per_lot`（元/手）。\n",
+            a.capital,
+            margin_budget_eff,
+            if a.margin_budget.is_some() {
+                "显式给出"
+            } else {
+                "缺省"
+            },
+            a.capital * margin_budget_eff
+        ));
+        md.push_str(&format!(
+            "- 名数上限：{}｜**每期可负担名数（top 侧均值）{:.2}**｜\
+             每期被剔名数（整手/保证金/缺保证金）{:.2}｜\
+             **保证金占用率**（分母 = 本金）：均值 **{:.2}%**、最大 **{:.2}%**\n",
+            a.margin_max_names
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "不限".into()),
+            t.mean_affordable(),
+            t.mean_excluded(),
+            t.mean_usage() * 100.0,
+            t.usage_max * 100.0
+        ));
+        md.push_str(&format!(
+            "- 剔除原因计数（top 侧，全期累计）：{}\n",
+            t.reasons_text()
+        ));
+        if !margin_missing_codes.is_empty() {
+            md.push_str(&format!(
+                "- ⚠️ **拿不到保证金的代码**（按 `margin_missing` 剔除、**不按 0 处理**）：{}\n",
+                margin_missing_codes.join(", ")
+            ));
+        }
+        // 池级静态读数：回答"这个池 + 这个本金，一手一手买得起几个"
+        if let Some(alloc) = panel_alloc.as_ref() {
+            let mut detail: Vec<String> = Vec::new();
+            for (i, c) in panels.codes.iter().enumerate() {
+                match code_margin[i] {
+                    Some(m) if alloc.lots[i] > 0 => detail.push(format!(
+                        "{c} 1 手 {m:.0} 元（占权益 {:.1}%）",
+                        m / a.capital * 100.0
+                    )),
+                    Some(m) => detail.push(format!("{c} **剔**（1 手 {m:.0} 元）")),
+                    None => detail.push(format!("{c} **剔**（无保证金数据）")),
+                }
+            }
+            md.push_str(&format!(
+                "- **池级可建仓读数（全部 {} 个代码一次量化）**：可负担 **{}** 个 → 占用保证金 {:.0} 元 = \
+                 **权益的 {:.1}%**（预算 {:.0} 元）｜逐名：{}\n",
+                code_margin.len(),
+                alloc.n_affordable,
+                alloc.margin_used,
+                alloc.usage * 100.0,
+                alloc.budget,
+                detail.join("；")
+            ));
+            if alloc.excluded.iter().any(|(_, r)| *r == "margin_budget") {
+                let n_excluded = alloc
+                    .excluded
+                    .iter()
+                    .filter(|(_, r)| *r == "margin_budget")
+                    .count();
+                md.push_str(&format!(
+                    "- ⚠️ **{n_excluded} 个品种买不起 1 手**（预算 {:.0} 元 < 剩余一手保证金）⇒ 想持满全池，\
+                     要么加本金（`--capital`）、要么放宽预算比（`--margin-budget`，代价是抗波动缓冲变薄）、\
+                     要么用 `--margin-max-names` 显式限定名数。\n",
+                    alloc.budget
+                ));
+            }
+        }
+        let out_scope: Vec<String> = panels
+            .codes
+            .iter()
+            .filter_map(|c| {
+                let v = crate::alpha_portfolio::variety_of_symbol(c)?;
+                fut_specs
+                    .get(&v)
+                    .filter(|s| !s.in_scope)
+                    .map(|s| format!("{}（{}{}）", c, v, s.reject_reason))
+            })
+            .collect();
+        if !out_scope.is_empty() {
+            md.push_str(&format!(
+                "- ℹ️ 池内**不在「1 万元档」筛选范围**的品种（**只报告不强制剔除** —— 本金放大后它们就该可做）：{}\n",
+                out_scope.join(", ")
+            ));
+        }
+        md.push_str(
+            "- ⚠️ **两侧各自按同一预算量化**（框架把 top/bottom 当两个独立组合）；本版**每位至多 1 手**\
+             （名内加手需要先定义目标权重口径，未做）。逐期明细见 `margin/<id>.csv`。\n",
+        );
+    } else {
+        md.push_str(&format!(
+            "- ⚠️ **组合层未启用保证金量化**：{}。\n  {} \n",
+            if a.panel.source == alpha_panel::DataSource::Fut {
+                "本次 `--source fut` 但没传 `--margin-budget`/`--margin-max-names`"
+            } else {
+                "非期货源（`--source != fut`），无保证金语义"
+            },
+            margin_json["hint"].as_str().unwrap_or("")
+        ));
     }
     md.push_str("\n## 未建模 / 未做（必须与结论一起读）\n\n");
     for u in alpha_panel::UNMODELED {
@@ -3353,6 +4302,13 @@ fn bench_run(
     for r in &rows {
         *by_cat.entry(r.category.clone()).or_insert(0) += 1;
     }
+    // F-4：构造族分布 —— 按**入选因子**（`sel`）统计，与 `--theme` 的命中项分布分开看
+    let by_family: BTreeMap<String, usize> =
+        sel.iter()
+            .fold(BTreeMap::new(), |mut m: BTreeMap<String, usize>, d| {
+                *m.entry(d.family().to_string()).or_insert(0) += 1;
+                m
+            });
     let top5: Vec<Value> = ranked
         .iter()
         .take(5)
@@ -3379,6 +4335,23 @@ fn bench_run(
         "n_skipped": skipped.len(),
         "domain_fingerprint": domain_fp,
         "by_category": by_cat,
+        // F-4（2026-10-14）：入选因子的**构造族**分布（与手写 theme 并存；不是有效性方向）
+        "by_family": by_family,
+        "themes": a.themes,
+        "n_theme_hits": theme_hits.len(),
+        "theme_family_histogram": theme_family_hist
+            .iter().map(|(k, n)| json!({"family": k, "n": n})).collect::<Vec<_>>(),
+        // F-7：`null` = 未触发（池宽足够）；触发时给出 n_names/groups/per_group
+        "group_power_warning": match group_power_warn {
+            Some(gp) => json!({
+                "n_names": gp.n_names, "groups": gp.groups, "per_group": gp.per_group,
+                "message": "每组不足 2 名 ⇒ 多数组恒 1 只：perf_ann_top/bottom ≈ 单标的收益，组合视角不可读；\
+                            本工具不自动改 --groups（那会悄悄改用户口径）",
+            }),
+            None => Value::Null,
+        },
+        // F-1：期货保证金量化读数（`enabled=false` = 组合层未按保证金量化）
+        "futures_margin": margin_json,
         "top5": top5,
         "skipped": skipped,
         // ⚠️ 与 `_provenance.json` 必须同源：原先这里硬写 "v1 只报不做"，而 R-10 已实现 BH-FDR
@@ -3394,14 +4367,39 @@ fn bench_run(
         "elapsed_ms": t0.elapsed().as_millis() as i64,
     });
     let human = format!(
-        "bench {}｜{} 只 × {} 日｜{} 个因子｜主期限 H={}｜分类 {:?}｜{} ms",
+        "bench {}｜{} 只 × {} 日｜{} 个因子｜主期限 H={}｜分类 {:?}｜{} ms{}",
         run_id,
         panels.n_codes,
         panels.n_dates,
         rows.len(),
         a.primary,
         by_cat,
-        t0.elapsed().as_millis()
+        t0.elapsed().as_millis(),
+        // F-7 / F-1：控制台也给一眼可见的警告（报告与 json 里有结构化版本）
+        {
+            let mut extra = String::new();
+            if let Some(gp) = group_power_warn {
+                extra.push_str(&format!(
+                    "\n  ⚠️ 池宽警告：{n} 只 ÷ {g} 组 = 每组 {p:.2} 名（< 2）⇒ 组合视角不可读：\
+                     perf_ann_top/bottom ≈ 单标的收益（未自动改 --groups）",
+                    n = gp.n_names,
+                    g = gp.groups,
+                    p = gp.per_group
+                ));
+            }
+            if margin_on {
+                extra.push_str(&format!(
+                    "\n  期货保证金已量化：本金 {:.0} × 预算 {:.2}｜每期可负担 {:.2} 名｜\
+                     保证金占用率均值 {:.2}% / 最大 {:.2}%",
+                    a.capital,
+                    margin_budget_eff,
+                    margin_run[0].mean_affordable(),
+                    margin_run[0].mean_usage() * 100.0,
+                    margin_run[0].usage_max * 100.0
+                ));
+            }
+            extra
+        }
     );
     Ok((
         data,
@@ -3470,7 +4468,12 @@ fn cmd_bench(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     out(&format!(
-        "产物：{out_dir}（report.md / bench.json / rows.csv / panel_meta.json / _provenance.json / ic_series/ / group_equity/ / holdings/ / perf/）"
+        "产物：{out_dir}（report.md / bench.json / rows.csv / panel_meta.json / _provenance.json / ic_series/ / group_equity/ / holdings/ / perf/{}）",
+        if _rows.iter().any(|r| !r.margin_rows.is_empty()) {
+            " / margin/"
+        } else {
+            ""
+        }
     ));
     std::fs::write(
         std::path::Path::new(&out_dir).join("bench.json"),
@@ -3485,8 +4488,15 @@ fn cmd_bench(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 fn cmd_compare(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let as_json = args.iter().any(|a| a == "--json");
     let (mut a, ids) = parse_bench_args(args, "compare")?;
-    if ids.is_empty() && a.alphas.as_ref().map(|v| v.len() < 2).unwrap_or(true) && a.zoo.is_none() {
-        return Err("bad_args: alpha compare 需要至少 2 个 alpha_id（或 --zoo/--alphas）".into());
+    // F-4（2026-10-14）：`--theme` 也能凑够因子集 ⇒ 它必须在"够不够 2 个"的判据里（否则给了 --theme 仍被拒）
+    if ids.is_empty()
+        && a.alphas.as_ref().map(|v| v.len() < 2).unwrap_or(true)
+        && a.zoo.is_none()
+        && a.themes.is_empty()
+    {
+        return Err(
+            "bad_args: alpha compare 需要至少 2 个 alpha_id（或 --zoo/--alphas/--theme）".into(),
+        );
     }
     if !ids.is_empty() {
         a.alphas = Some(ids.clone());
@@ -5089,7 +6099,10 @@ fn cmd_corr(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
 fn cmd_list(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut zoo_filter: Option<String> = None;
-    let mut theme_filter: Option<String> = None;
+    // F-4（2026-10-14）：`--theme` 可多次/逗号分隔（**并集**），与 `bench`/`compare` 共用 `theme_match`
+    let mut theme_filter: Vec<String> = Vec::new();
+    // F-4：构造族过滤（`--family reversal|trend|volatility|relative|composite`）
+    let mut family_filter: Option<String> = None;
     let mut universe_filter: Option<String> = None;
     let mut limit: i64 = 50;
     let mut as_json = false;
@@ -5101,7 +6114,30 @@ fn cmd_list(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 i += 2;
             }
             "--theme" => {
-                theme_filter = Some(take_val(args, i + 1, "--theme")?);
+                let v = take_val(args, i + 1, "--theme")?;
+                let parts = parse_list_flag(&v);
+                if parts.is_empty() {
+                    return Err("bad_args: --theme 不能为空".into());
+                }
+                theme_filter.extend(parts);
+                i += 2;
+            }
+            "--family" => {
+                let v = take_val(args, i + 1, "--family")?;
+                let f = v.trim().to_ascii_lowercase();
+                let known =
+                    FAMILY_RULES.iter().any(|(n, _)| *n == f.as_str()) || f == FAMILY_DEFAULT;
+                if !known {
+                    let opts: Vec<&str> = FAMILY_RULES
+                        .iter()
+                        .map(|(n, _)| *n)
+                        .chain(std::iter::once(FAMILY_DEFAULT))
+                        .collect();
+                    return Err(
+                        format!("bad_args: --family 非法: {v}（可选 {}）", opts.join("|")).into(),
+                    );
+                }
+                family_filter = Some(f);
                 i += 2;
             }
             "--universe" => {
@@ -5135,10 +6171,11 @@ fn cmd_list(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         .defs
         .iter()
         .filter(|d| zoo_filter.as_deref().map(|z| d.zoo == z).unwrap_or(true))
+        .filter(|d| theme_match(&d.theme, &theme_filter))
         .filter(|d| {
-            theme_filter
+            family_filter
                 .as_deref()
-                .map(|t| d.theme.iter().any(|x| x == t))
+                .map(|f| d.family() == f)
                 .unwrap_or(true)
         })
         .filter(|d| {
@@ -5149,6 +6186,8 @@ fn cmd_list(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         })
         .collect();
     let total = selected.len();
+    // F-4：过滤后的构造族分布（必须在 `shown` 取走 `selected` 之前算）
+    let list_family_hist = family_histogram(selected.iter().copied());
     let shown: Vec<&RawDef> = if limit == 0 {
         selected
     } else {
@@ -5163,6 +6202,8 @@ fn cmd_list(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     "id": d.id,
                     "zoo": d.zoo,
                     "theme": d.theme,
+                    // F-4：**构造族**（由 id 前缀 + formula_text 派生；不是有效性方向）
+                    "family": d.family(),
                     "universe": d.universe,
                     "frequency": d.frequency,
                     "columns_required": d.columns_required,
@@ -5178,6 +6219,13 @@ fn cmd_list(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "limit": limit,
             "alphas": arr,
             "load_errors": reg.load_errors,
+            "filters": {"zoo": zoo_filter, "theme": theme_filter, "family": family_filter,
+                        "universe": universe_filter,
+                        "theme_semantics": "多个主题取**并集**；与 bench/compare 共用同一筛选函数"},
+            "family_histogram": list_family_hist
+                .iter().map(|(k, n)| json!({"family": k, "n": n})).collect::<Vec<_>>(),
+            "family_note": "family = **构造族**（因子怎么造的：id 前缀 + formula_text 派生），\
+                            **不是有效性方向** —— IC 正负由数据决定（实测 adata_etf_mom60 构造上是动量、IC 为 −0.10）",
         });
         println!("{}", emit::ok("alpha list", &data));
     }
@@ -5189,20 +6237,25 @@ fn cmd_list(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         limit,
         shown.len()
     ));
+    out(
+        "  ⚠️ family = **构造族**（因子怎么造的），不是有效性方向（IC 正负由数据决定，名字靠不住）",
+    );
     out(&format!(
-        "{} {} {} {} {}",
+        "{} {} {} {} {} {}",
         pad("ID", 18),
         pad("ZOO", 10),
         pad("主题", 18),
+        pad("构造族", 12),
         pad("列", 30),
         pad("decay/warmup", 14)
     ));
     for d in &shown {
         out(&format!(
-            "{} {} {} {} {}",
+            "{} {} {} {} {} {}",
             pad(&d.id, 18),
             pad(&d.zoo, 10),
             pad(&d.theme.join(","), 18),
+            pad(d.family(), 12),
             pad(&d.columns_required.join(","), 30),
             pad(&format!("{}/{}", d.decay_horizon, d.min_warmup_bars), 14)
         ));
@@ -5273,6 +6326,9 @@ fn cmd_show(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "id": def.id,
             "zoo": def.zoo,
             "theme": def.theme,
+            // F-4：构造族（id 前缀 + formula_text 派生；**不是有效性方向**）
+            "family": def.family(),
+            "family_note": "构造族 = 因子怎么造的；**不代表 IC 方向** —— 实测 adata_etf_mom60 构造上是动量、IC 为 −0.10",
             "formula_text": def.formula_text,
             "formula_canonical": canonical,
             "formula_latex": def.formula_latex,
@@ -5297,6 +6353,10 @@ fn cmd_show(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
     out(&format!("{}  [{}]  {}", def.id, def.zoo, def.file));
     out(&format!("  主题      {}", def.theme.join(", ")));
+    out(&format!(
+        "  构造族    {}  ⚠️ 构造族 ≠ 有效性方向（因子怎么造的；IC 正负由数据决定，实测 adata_etf_mom60 的 IC 为 −0.10）",
+        def.family()
+    ));
     out(&format!("  公式      {}", def.formula_text));
     out(&format!(
         "  规范形式  {}",
@@ -5908,5 +6968,171 @@ mod tests {
         );
         let og = gate(&good);
         assert!(og.errors.is_empty(), "同视图不该报错：{:?}", og.errors);
+    }
+
+    // ════════════════════════════════════════════════════════════ F-4（2026-10-14）：family / --theme
+
+    #[test]
+    fn family_rules_cover_every_branch_and_default_to_composite() {
+        // ① id 前缀命中：规则表**每一条**都要有正例（漏一条就是静默落 composite）
+        for (fam, keys) in FAMILY_RULES {
+            for k in *keys {
+                let id = format!("somezoo_{k}zz9");
+                assert_eq!(
+                    family_of(&id, ""),
+                    *fam,
+                    "id 前缀 `{k}` 应命中 `{fam}`（id={id}）"
+                );
+            }
+        }
+        // ② 真实形态的 id（zoo 前缀 + etf 中缀都要能被剥掉）
+        assert_eq!(family_of("adata_etf_rev5", ""), "reversal");
+        assert_eq!(family_of("adata_etf_lowvol20", ""), "volatility");
+        assert_eq!(family_of("adata_etf_mom60", ""), "trend");
+        assert_eq!(family_of("qlib158_min60", ""), "reversal");
+        assert_eq!(family_of("qlib158_imin20", ""), "reversal");
+        assert_eq!(family_of("qlib158_std60", ""), "volatility");
+        assert_eq!(family_of("qlib158_beta60", ""), "relative");
+        assert_eq!(family_of("academic_umd12_1", ""), "trend");
+        assert_eq!(family_of("academic_carhart_mom", ""), "trend");
+        // ③ 公式起始算子命中（id 看不出构造时）
+        assert_eq!(
+            family_of("alpha101_001", "rank(ts_argmax(x, 20))"),
+            "reversal"
+        );
+        assert_eq!(family_of("alpha101_040", "std(close, 20)"), "volatility");
+        assert_eq!(
+            family_of("gtja191_005", "corr(close, volume, 10)"),
+            "relative"
+        );
+        // ④ 未知 id / 未知公式 ⇒ composite（**不是空**，也不是猜一个族）
+        assert_eq!(
+            family_of("gtja191_042", "-1 * rank(ts_std(high, 10))"),
+            "composite"
+        );
+        assert_eq!(
+            family_of("whatever_nosuchthing", "weird_op(x)"),
+            "composite"
+        );
+        assert_eq!(family_of("", ""), "composite");
+        // ⑤ "ma" 规则是**前缀**匹配：`cma`（学术保守减激进）不得被误判成 reversal
+        assert_eq!(
+            family_of("academic_cma", "zscore(neg(delta(log(x), 60)))"),
+            "composite"
+        );
+    }
+
+    /// 全量断言（跑真注册表）：**每个 zoo 因子都能派生出 family 且不是空的**。
+    /// 这条钉的是"派生函数不会漏" —— 漏了会返回空串，而空串在报告/筛选里会静默变成"没有族"。
+    #[test]
+    fn every_zoo_factor_has_a_nonempty_family() {
+        let dir = std::path::Path::new(DEFAULT_ZOO_DIR);
+        assert!(
+            dir.is_dir(),
+            "真注册表目录不在：{}（本测试按设计跑真 zoo）",
+            dir.display()
+        );
+        let reg = load_registry(dir).expect("装载真 zoo 失败");
+        assert!(
+            reg.load_errors.is_empty(),
+            "真 zoo 有解析失败行：{:?}",
+            reg.load_errors
+        );
+        assert!(
+            reg.defs.len() >= 200,
+            "真 zoo 条数异常少：{}（预期 200+）",
+            reg.defs.len()
+        );
+        let known: Vec<&str> = FAMILY_RULES
+            .iter()
+            .map(|(n, _)| *n)
+            .chain(std::iter::once(FAMILY_DEFAULT))
+            .collect();
+        let mut hist: BTreeMap<&str, usize> = BTreeMap::new();
+        for d in &reg.defs {
+            let f = d.family();
+            assert!(!f.is_empty(), "因子 {} 的 family 为空", d.id);
+            assert!(
+                known.contains(&f),
+                "因子 {} 的 family `{f}` 不在规则表里（拼错族名？）",
+                d.id
+            );
+            *hist.entry(f).or_insert(0) += 1;
+        }
+        // 至少要有一个因子**不是** composite —— 否则说明规则表整体失效（全落默认值也能过上面两条）
+        let named: usize = hist
+            .iter()
+            .filter(|(k, _)| **k != FAMILY_DEFAULT)
+            .map(|(_, v)| *v)
+            .sum();
+        assert!(
+            named > 0,
+            "所有因子都落 composite ⇒ 规则表失效（分布 {hist:?}）"
+        );
+    }
+
+    #[test]
+    fn theme_match_is_union_and_empty_means_no_filter() {
+        let th = vec!["momentum".to_string(), "volatility".to_string()];
+        assert!(theme_match(&th, &[]), "空 want = 不筛");
+        assert!(theme_match(&th, &["momentum".to_string()]));
+        assert!(theme_match(&th, &["volatility".to_string()]));
+        // 并集：任一命中即算中
+        assert!(theme_match(
+            &th,
+            &["nope".to_string(), "volatility".to_string()]
+        ));
+        assert!(!theme_match(&th, &["nope".to_string()]));
+        // 逗号列表解析（`--theme a,b` 与 `--theme a --theme b` 等价）
+        assert_eq!(parse_list_flag("a, b ,,c"), vec!["a", "b", "c"]);
+        assert!(parse_list_flag("  ").is_empty());
+    }
+
+    /// F-4：`bench --theme` 与 `--alphas` 的**合并语义 = 并集**（跑真注册表 + 真参数解析）。
+    #[test]
+    fn bench_select_unions_theme_with_explicit_alphas() {
+        let dir = std::path::Path::new(DEFAULT_ZOO_DIR);
+        assert!(dir.is_dir(), "真注册表目录不在：{}", dir.display());
+        let reg = load_registry(dir).expect("装载真 zoo 失败");
+        let mk = |args: Vec<&str>| -> BenchArgs {
+            let owned: Vec<String> = args.into_iter().map(|s| s.to_string()).collect();
+            parse_bench_args(&owned, "bench").expect("参数解析").0
+        };
+        // ① 只给 --theme ⇒ 恰好命中项
+        let a1 = mk(vec!["--theme", "momentum"]);
+        let (sel1, hits1) = bench_select(&reg, &a1).unwrap();
+        assert!(!hits1.is_empty(), "真 zoo 里 `momentum` 应当有命中项");
+        assert_eq!(
+            sel1.len(),
+            hits1.len(),
+            "只给 --theme 时入选集应恰等于命中集"
+        );
+        // ② --theme + --alphas ⇒ **并集**（且不重复）
+        let extra = "gtja191_005";
+        let a2 = mk(vec!["--theme", "momentum", "--alphas", extra]);
+        let (sel2, hits2) = bench_select(&reg, &a2).unwrap();
+        let ids: Vec<&str> = sel2.iter().map(|d| d.id.as_str()).collect();
+        assert!(ids.contains(&extra), "--alphas 指定的 id 必须在入选集里");
+        assert!(
+            hits2.iter().all(|h| ids.contains(&h.id.as_str())),
+            "theme 命中项必须全部在并集里"
+        );
+        assert_eq!(
+            sel2.len(),
+            hits2.len() + 1,
+            "并集大小 = 命中数 + 那一条 --alphas（该 id 不在 momentum 命中集里时）"
+        );
+        assert!(
+            ids.windows(2).all(|w| w[0] < w[1]),
+            "入选集必须按 id 升序且不重复：{ids:?}"
+        );
+        // ③ 两个 --theme（多次传参）= 并集
+        let a3 = mk(vec!["--theme", "momentum", "--theme", "volatility"]);
+        let (sel3, hits3) = bench_select(&reg, &a3).unwrap();
+        assert_eq!(sel3.len(), hits3.len());
+        assert!(sel3.len() >= sel1.len(), "并入 volatility 后不应变少");
+        // ④ 未知 id ⇒ fail-closed（不许静默忽略）
+        let a4 = mk(vec!["--alphas", "no_such_alpha_id_xyz"]);
+        assert!(bench_select(&reg, &a4).is_err());
     }
 }

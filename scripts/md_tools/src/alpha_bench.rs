@@ -520,10 +520,42 @@ pub fn group_equity(
 pub enum LooseCategory {
     Alive,
     Reversed,
+    /// F-5（2026-10-14）：**因子根本算不出值**（`ic_count == 0`）—— 与"算了但无效"（`Dead`）**分开**。
+    ///
+    /// 起因（生产模式实测）：期货面板 `amount` 列全 NULL ⇒ 31 条 amount 族因子 `ic_count == 0`，
+    /// 旧实现与"算了但 IC 不显著"一起判 `dead` ⇒ 「无效」从 151 虚增到 **182（+20%）**。
+    /// 两者修法完全不同：`unavailable` 是**数据/依赖问题**（缺列、全 NULL、装配空），
+    /// `dead` 是**结论**（算了、有值、就是没用）。
+    Unavailable,
     Dead,
 }
 
-pub fn categorise_loose(s: &IcStats) -> LooseCategory {
+impl LooseCategory {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            LooseCategory::Alive => "alive",
+            LooseCategory::Reversed => "reversed",
+            LooseCategory::Unavailable => "unavailable",
+            LooseCategory::Dead => "dead",
+        }
+    }
+}
+
+/// 宽松门分类（判序，F-5 起）：
+/// ① `ic_count == 0` ⇒ **unavailable** —— 注意"不是 `min_ic_count` 阈值造成的"：
+///    阈值只能把"有值但天数少"的压成 ②，**不可能**把 `ic_count` 压到 0；
+/// ② `0 < ic_count < min_ic_count` ⇒ `Dead`（与严格门的 `noise` 对齐：天数不足，但仍属"算了"）；
+/// ③ 其余照参考仓阈值判 `Alive` / `Reversed` / `Dead`。
+///
+/// ⚠️ ①②③ 三档**不许合并**：合并 ①③ 就是本次要修的缺陷（无效数虚增），
+/// 合并 ②③ 会把"新因子刚上、天数还少"读成"已失效"。
+pub fn categorise_loose(s: &IcStats, min_ic_count: usize) -> LooseCategory {
+    if s.n == 0 {
+        return LooseCategory::Unavailable;
+    }
+    if s.n < min_ic_count {
+        return LooseCategory::Dead;
+    }
     if s.ic_mean > ALIVE_IC_MEAN && s.ic_positive_ratio >= ALIVE_POS_RATIO && s.t.abs() > ALIVE_T {
         LooseCategory::Alive
     } else if s.ic_mean < -ALIVE_IC_MEAN && s.t.abs() > ALIVE_T {
@@ -693,6 +725,23 @@ pub fn run_fingerprint(def_fp: &str, domain_fp: &str) -> String {
     sha256_hex(s.as_bytes())
 }
 
+/// R-10 的 p / q / reject 三列在 `rows.csv` 里的落盘片段（**恰好 3 个字段**）。
+///
+/// 🔴 回归（2026-10-14 实测）：无 p 值时早前写的是 `",,"` —— **2 个逗号 = 2 个空字段**，
+/// 而表头有 `p_value / q_bh / reject_bh` **三列** ⇒ 非 `--strict` 的 run 每行只有 63 个字段：
+/// `domain_fingerprint` 被读成 `reject_bh`、末列 `fingerprint` 整列消失
+/// （生产模式把 `reject_bh` 读成"指纹哈希"并据此怀疑列错位，根因就在这里）。
+/// 抽成纯函数是为了让"字段数恒为 3"可被单测钉住（写死在 `bench_run` 里没法回归）。
+pub fn csv_pq_block(pq: Option<(f64, f64)>, fdr_alpha: f64) -> String {
+    match pq {
+        Some((p, q)) if !p.is_nan() => {
+            // ⚠️ p 常小到 1e-20，`{:.6}` 会显示成 0.000000（与"真的 0"无法区分）⇒ 科学计数法
+            format!(",{p:.6e},{q:.6e},{}", if q <= fdr_alpha { 1 } else { 0 })
+        }
+        _ => ",,,".to_string(),
+    }
+}
+
 /// R-14：保留最新的 `keep` 个 run，返回**应当删除**的下标（升序）。
 ///
 /// 安全约定：`keep == 0` ⇒ **一个都不删**（防止把"忘传参数"变成"清空全部产物"）；
@@ -719,6 +768,42 @@ pub fn select_prune(created_unix: &[i64], keep: usize) -> Vec<usize> {
 // 看板级"这因子能不能交易"要看三件事：**持仓是什么 / 换手多高 / 绩效如何**。
 // 这三件都依赖"逐日入选名单"，而旧实现把它算在 `group_equity` 内部**用完即丢** ⇒ 无法算换手，
 // 也给不出"照单执行"的清单。这里把名单抽成独立产物。
+
+/// F-7（2026-10-14）：**池宽 × 分组数**的统计功效读数 —— 池太窄时"组合"其实是单标的。
+///
+/// 起因（生产模式实测）：`--groups 5` 遇到 4 只标的 ⇒ `assign_groups` 平均秩分桶后
+/// **每组恒 1 只**（实测 `hold_n_top = 1.00`），于是 `perf_ann_top` / `perf_ann_bottom`
+/// 是"排名第一那一个合约"的收益，而报告没有任何提示（同一个 `min60` 因子：
+/// 8 只池 top 年化 +9.5%、4 只池 −2.1% ⇒ 单票特质风险 100% 主导）。
+///
+/// ⚠️ **只警告，不自动改 `groups`**：改分组数等于改用户口径（历史 run 的可比性会被悄悄破坏）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GroupPower {
+    /// 面板标的数（池宽）
+    pub n_names: usize,
+    /// 分组数（`--groups`）
+    pub groups: usize,
+    /// 每组平均名额 = `n_names / groups`
+    pub per_group: f64,
+}
+
+/// `per_group < 2` ⇒ 返回 `Some`（触发警告）；否则 `None`。
+/// `groups == 0` 不可能（CLI 已拒），此处保守返回 `None`（不除零）。
+pub fn group_power(n_names: usize, groups: usize) -> Option<GroupPower> {
+    if groups == 0 {
+        return None;
+    }
+    let per_group = n_names as f64 / groups as f64;
+    if per_group < 2.0 {
+        Some(GroupPower {
+            n_names,
+            groups,
+            per_group,
+        })
+    } else {
+        None
+    }
+}
 
 /// 单日单组的成员（`code` 下标，按因子值升序）
 pub type DayGroupMembers = Vec<Vec<usize>>;
@@ -1905,13 +1990,81 @@ mod tests {
             t,
             ir: 0.0,
         };
-        assert_eq!(categorise_loose(&mk(0.05, 0.6, 2.5)), LooseCategory::Alive);
-        assert_eq!(categorise_loose(&mk(0.05, 0.6, 1.5)), LooseCategory::Dead);
+        // 阈值不参与（min_ic_count=1 表示"只要算得出值就照常判"）⇒ 与改动前逐位同结论
+        let c = |s: &IcStats| categorise_loose(s, 1);
+        assert_eq!(c(&mk(0.05, 0.6, 2.5)), LooseCategory::Alive);
+        assert_eq!(c(&mk(0.05, 0.6, 1.5)), LooseCategory::Dead);
+        assert_eq!(c(&mk(-0.05, 0.4, -2.5)), LooseCategory::Reversed);
+        assert_eq!(c(&mk(0.01, 0.9, 9.0)), LooseCategory::Dead);
+    }
+
+    /// F-5 负例自证（2026-10-14）：`ic_count == 0`（因子算不出值）判 `unavailable`；
+    /// `ic_count = 1 < min_ic_count = 10`（算了但天数不够）**不是** unavailable。
+    /// 两条判据不许合并 —— 合并就是缺陷单 F-5/`FUT-ALPHA-01` 说的"无效数虚增 20%"。
+    #[test]
+    fn unavailable_is_ic_count_zero_not_the_min_ic_count_threshold() {
+        // 算不出值：stats(&[]) ⇒ n=0（ic_mean/t 全 0）—— 若只按阈值判会落到 Dead
+        let empty = stats(&[]);
+        assert_eq!(empty.n, 0);
+        assert_eq!(categorise_loose(&empty, 10), LooseCategory::Unavailable);
         assert_eq!(
-            categorise_loose(&mk(-0.05, 0.4, -2.5)),
-            LooseCategory::Reversed
+            categorise_loose(&empty, 10).as_str(),
+            "unavailable",
+            "落盘字符串必须是 unavailable（report/rows.csv/bench.json 靠它分列计数）"
         );
-        assert_eq!(categorise_loose(&mk(0.01, 0.9, 9.0)), LooseCategory::Dead);
+        // 阈值再大也不改变"算不出值"这一事实（0 永远不会 ≥ 阈值）
+        assert_eq!(categorise_loose(&empty, 1), LooseCategory::Unavailable);
+        assert_eq!(categorise_loose(&empty, 0), LooseCategory::Unavailable);
+
+        // 算了但天数不足：ic_count=1 < min_ic_count=10 ⇒ Dead（**不是** unavailable）
+        let one = stats(&[(0usize, 0.5)]);
+        assert_eq!(one.n, 1);
+        assert_eq!(categorise_loose(&one, 10), LooseCategory::Dead);
+        assert_ne!(
+            categorise_loose(&one, 10),
+            LooseCategory::Unavailable,
+            "ic_count>0 但 < min_ic_count 仍属『算了但不足』，不许并进 unavailable"
+        );
+        // 天数够 ⇒ 照常判 alive（阈值不误伤正常因子）；同一条序列把阈值抬到 11 ⇒ 变 Dead
+        // —— 这一对断言证明「0 < n < min_ic_count ⇒ Dead」这一支真的由阈值驱动，
+        //    而不是把"算不出值"顺手判死。
+        let many = stats(&[(0usize, 0.5); 10]);
+        assert_eq!(many.n, 10);
+        assert_eq!(categorise_loose(&many, 10), LooseCategory::Alive);
+        assert_eq!(categorise_loose(&many, 11), LooseCategory::Dead);
+    }
+
+    /// F-7 负例自证（2026-10-14）：4 名 / 5 组 ⇒ 触发（每组 0.8 名）；20 名 / 5 组 ⇒ 不触发。
+    #[test]
+    fn group_power_triggers_below_two_per_group() {
+        let w = group_power(4, 5).expect("4 名 / 5 组必须触发警告（每组 < 2 名）");
+        assert_eq!(w.n_names, 4);
+        assert_eq!(w.groups, 5);
+        assert!((w.per_group - 0.8).abs() < 1e-12, "实得 {}", w.per_group);
+        assert!(
+            group_power(20, 5).is_none(),
+            "20 名 / 5 组 = 每组 4 名，不该报警"
+        );
+        // 边界：恰好 2 名/组 ⇒ 不触发（判据是 < 2，不是 ≤ 2）
+        assert!(group_power(10, 5).is_none());
+        assert!(group_power(9, 5).is_some(), "1.8 名/组仍不足 2");
+        // 退化输入不 panic、不除零
+        assert!(group_power(0, 5).is_some());
+        assert!(group_power(4, 0).is_none());
+    }
+
+    /// 2026-10-14 回归：`rows.csv` 的 p/q/reject 块**必须恒为 3 个字段**
+    /// （早前无 p 值时写 2 个逗号 ⇒ 整行左移、`fingerprint` 整列消失）。
+    #[test]
+    fn csv_pq_block_always_has_three_fields() {
+        let n_fields = |s: &str| s.split(',').count() - 1; // 前导逗号 ⇒ "-1"
+        assert_eq!(n_fields(&csv_pq_block(None, 0.05)), 3);
+        assert_eq!(n_fields(&csv_pq_block(Some((f64::NAN, f64::NAN)), 0.05)), 3);
+        let s = csv_pq_block(Some((1e-20, 1e-20)), 0.05);
+        assert_eq!(n_fields(&s), 3);
+        assert!(s.contains("e-20"), "小 p 值必须走科学计数法，实得 {s}");
+        assert!(s.ends_with(",1"), "q ≤ α ⇒ reject_bh=1，实得 {s}");
+        assert!(csv_pq_block(Some((0.5, 0.9)), 0.05).ends_with(",0"));
     }
 
     #[test]

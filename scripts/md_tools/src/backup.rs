@@ -344,7 +344,119 @@ fn mtime_of(md: &fs::Metadata) -> SystemTime {
     md.modified().unwrap_or(UNIX_EPOCH)
 }
 
+/// 诊断开关：`ADATA_BACKUP_TRACE=1` ⇒ `walk` 每进一个目录向 **stderr** 打一行（无缓冲 ⇒ 立即可见）。
+///
+/// 🔴 **为什么留成常驻开关而不是临时 patch**（BACKUP-HANG-20261014，2026-10-14）：
+/// `backup auto/snapshot` 的挂死是**「0 CPU + 0 I/O 增长 + 输出为空」**型 ——
+/// 没有任何输出，所以"卡在哪"只能靠**加探针再复现**；而临时 patch 一旦撤掉，
+/// 下次复发又要重做一遍。留成 env 开关：**一次复现就能定位到具体目录**，代价是默认零开销
+/// （`OnceLock` 只读一次环境变量，关闭时不产生任何输出）。
+fn backup_trace() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| {
+        std::env::var("ADATA_BACKUP_TRACE")
+            .map(|v| v == "1" || v == "true")
+            .unwrap_or(false)
+    })
+}
+
+// ── 进度管道（BACKUP-HANG-20261014）：让"慢"与"停"从**外部**可区分 ──────────────────
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+
+/// 已推进的项数（目录粒度 + 文件粒度不细分；只看**动不动**）。
+static BACKUP_PROGRESS: AtomicU64 = AtomicU64::new(0);
+/// 上一次心跳的 epoch 秒（`walk` 单线程写，看门狗只读 ⇒ 用原子即可，无需锁）。
+static LAST_BEAT: AtomicI64 = AtomicI64::new(0);
+
+fn unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// 推进一次进展并返回累计值（`walk` 与拷贝循环共用同一条管道）。
+fn progress_bump(n: u64) -> u64 {
+    BACKUP_PROGRESS.fetch_add(n, Ordering::Relaxed) + n
+}
+
+/// 🔴 看门狗：**`backup` 最贵的失效模式不是"崩"，是"不动了还什么都不说"**。
+///
+/// 缺省 `ADATA_BACKUP_STALL_SECS=900`（15 分钟**完全零进展**才判停；正常整仓快照只需 2~3 分钟，
+/// 见 2026-10-14 实测 10:19/10:56/11:16 三次）。判停时：
+/// ① 打红字（含已推进项数、已用时长、目标目录）；② 落 `dest\.aborted-<epoch>` 标记；
+/// ③ `adata_log::finish(1)` + `std::process::exit(1)` —— 让"停"变成**外部判据能发现的终态**，
+///    （**rc=1 而不是 3**：本仓契约里 3 = `db_locked`，看门狗若也用 3 会与真实 db_locked 撞码 ——
+///     见下方 `exit(1)` 处的长注释）
+/// 而不是一个永远转圈、还占着 `md_tools.exe` 的进程。
+/// `ADATA_BACKUP_STALL_SECS=0` 显式关闭（诊断用）。
+fn spawn_watchdog(dest: PathBuf) {
+    let stall = std::env::var("ADATA_BACKUP_STALL_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(900);
+    if stall == 0 {
+        return;
+    }
+    let dest_for_msg = dest.clone();
+    std::thread::spawn(move || {
+        let t0 = Instant::now();
+        let mut last = BACKUP_PROGRESS.load(Ordering::Relaxed);
+        let mut quiet_since = Instant::now();
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            let cur = BACKUP_PROGRESS.load(Ordering::Relaxed);
+            if cur != last {
+                last = cur;
+                quiet_since = Instant::now();
+                continue;
+            }
+            let quiet = quiet_since.elapsed().as_secs();
+            if quiet >= stall {
+                let msg = format!(
+                    "[backup] 🔴 **无进展 {quiet}s**（阈值 {stall}s，ADATA_BACKUP_STALL_SECS 可调）\
+                     ⇒ 判定为停住并主动中止：已推进 {cur} 项 / 已用 {:.0}s / 目标 {}。\
+                     排查见 .agents\\docs\\已知陷阱.md「BACKUP-HANG」条。",
+                    t0.elapsed().as_secs_f64(),
+                    dest_for_msg.display()
+                );
+                out(&msg);
+                let _ = fs::write(
+                    dest_for_msg.join(format!(".aborted-{}", unix_secs())),
+                    msg.as_bytes(),
+                );
+                // ⚠️ **必须用 rc=1，不能用 3**（2026-10-14 自查发现）：本仓退出码契约里
+                // **3 = `db_locked`**（见 .agents\docs\CLI接口规范.md），而 rc=3 在
+                // 04:37/09:20/10:28/16:23 都真实出现过（那是旧的 db_locked）。
+                // 看门狗若也用 3，就会被读成"被数据库锁挡住"——**这正是本仓最忌讳的
+                // "两种不同性质的东西共用一个信号"**。改用 1（failed），并用
+                // `dest\.aborted-<epoch>` 标记 + 上面那行红字承担"是看门狗判的停"这个信息。
+                adata_log::finish(1);
+                std::process::exit(1);
+            }
+        }
+    });
+}
+
 fn walk(dir: &Path, rel: &str, tier: &str, prev: Option<&Path>, plan: &mut Plan) {
+    // ── 进展计数 + 心跳（BACKUP-HANG-20261014 的正面修法）────────────────────────────
+    // 实测（2026-10-14）：`backup snapshot` 以 **~1% CPU / 0 读字节 / ~15 秒每目录** 的速率在推进，
+    // 而扫描阶段**完全没有任何输出** ⇒ 从外部看"慢"与"死"**一模一样**，于是它被连续强杀 5 次
+    // （见 工作区\期货链路修复_20261014\缺陷单_BACKUP-HANG-20261014.md），
+    // 留下 `_INCOMPLETE` + 陈旧 `.auto.lock` + **被占住的 `md_tools.exe`（连带堵住制品重建）**。
+    // 这里每 ≥5 秒打一行**心跳**（走 `out()` ⇒ stderr + flush，不污染 --json 的 stdout）。
+    let seen = progress_bump(1);
+    let now = unix_secs();
+    if now.saturating_sub(LAST_BEAT.swap(now, Ordering::Relaxed)) >= 5 {
+        out(&format!(
+            "[backup] 扫描中：已过 {seen} 个目录/文件（{rel}）"
+        ));
+    }
+    if backup_trace() {
+        use std::io::Write as _;
+        // stderr 在 Rust 里是**无缓冲**的 ⇒ 挂死时这一行一定已经落盘，能当"最后进入的目录"
+        let _ = writeln!(std::io::stderr(), "[trace] walk -> {rel}");
+    }
     let rd = match fs::read_dir(dir) {
         Ok(r) => r,
         Err(e) => {
@@ -352,6 +464,33 @@ fn walk(dir: &Path, rel: &str, tier: &str, prev: Option<&Path>, plan: &mut Plan)
             return;
         }
     };
+    // ── 🔴 上一份镜像的**目录级索引**（BACKUP-HANG-20261014 的真正修法）───────────────────
+    // 旧写法：对**每一个源文件**做 `fs::metadata(prev.join(rel))` —— 在真树上就是 **11 万次
+    // "按完整路径查一个冷文件"**。2026-10-14 实测：G: 卷上**冷路径查找 46~824 ms/次**（热 0.01 ms，
+    // 而对照卷 C: 冷查找 0.12 ms）⇒ 扫描阶段从"秒级"退化到"十几分钟到几小时"，
+    // 从外部看与**挂死**完全一样（0 CPU 增长、无输出）。
+    // 改法：**每个目录只枚举一次**镜像里的同名目录（`read_dir` 走批量索引读取，
+    // 实测 132 项 0.08 ms），把 size+mtime 读进内存表，后续逐文件只查表。
+    // ⇒ 冷路径查找从 **11 万次** 降到 **1.1 万次目录枚举**（数量级下降，语义**逐字不变**：
+    //    仍是"镜像存在同名文件 且 size 与 mtime 都相等 ⇒ 可硬链接"，否则实拷）。
+    let prev_dir: Option<PathBuf> =
+        prev.map(|p| p.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR)));
+    let prev_index: Option<std::collections::HashMap<std::ffi::OsString, (u64, SystemTime)>> =
+        prev_dir.as_ref().and_then(|pd| {
+            let rd = fs::read_dir(pd).ok()?;
+            Some(
+                rd.filter_map(|e| e.ok())
+                    .filter_map(|e| {
+                        let md = e.metadata().ok()?;
+                        if md.is_file() {
+                            Some((e.file_name(), (md.len(), mtime_of(&md))))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect(),
+            )
+        });
     let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).collect();
     entries.sort_by_key(|e| e.file_name());
     for e in entries {
@@ -394,17 +533,16 @@ fn walk(dir: &Path, rel: &str, tier: &str, prev: Option<&Path>, plan: &mut Plan)
         let link_from = if always_copy(&child_rel, size) {
             None
         } else {
-            prev.and_then(|p| {
-                let pp = p.join(child_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
-                match fs::metadata(&pp) {
-                    Ok(pm)
-                        if pm.is_file() && pm.len() == size && mtime_of(&pm) == mtime_of(&md) =>
-                    {
-                        Some(pp)
+            // 查**目录级索引**（见上方 prev_index 的说明）—— 不再做逐文件冷路径查找
+            match (&prev_dir, &prev_index) {
+                (Some(pd), Some(idx)) => match idx.get(&e.file_name()) {
+                    Some((plen, pmt)) if *plen == size && *pmt == mtime_of(&md) => {
+                        Some(pd.join(&name))
                     }
                     _ => None,
-                }
-            })
+                },
+                _ => None,
+            }
         };
         plan.items.push(Item {
             rel: child_rel,
@@ -672,6 +810,8 @@ pub fn cmd_snapshot(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         return Err(format!("rejected: 源根不存在 {SRC_ROOT}").into());
     }
     fs::create_dir_all(&a.dest)?;
+    // 看门狗在这里起（覆盖**扫描 + 拷贝**两段）—— BACKUP-HANG-20261014 的正面修法，见其 docstring
+    spawn_watchdog(a.dest.clone());
     let dest_free_before = free_space(&a.dest.to_string_lossy()).unwrap_or(0);
     let prev = latest_complete_mirror(&a.dest);
 
@@ -801,6 +941,7 @@ pub fn cmd_snapshot(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut bytes_total_actual = 0u64;
     let mut last_tick = Instant::now();
     for it in &plan.items {
+        progress_bump(1); // 拷贝阶段也算进展（看门狗据此区分"在拷"与"停住"）
         let dst = mirror.join(it.rel.replace('/', std::path::MAIN_SEPARATOR_STR));
         let (used_link, fell_back) = materialize(it, &dst, &mut fallback_first_err)?;
         // ⚠️ 统计一律以**落盘后的实际大小**为准，不用扫描时刻的 it.size：
@@ -2528,6 +2669,81 @@ mod tests {
         assert_eq!(a.keep_full, 1, "full 档默认只保 1 份");
         assert_eq!(a.reserve_gb, 150, "空间守卫默认水位 150 GB");
         assert!(!a.dry_run && !a.no_prune);
+    }
+
+    /// 🔴 **BACKUP-HANG-20261014 的回归**：`walk` 判定"能否硬链接"必须
+    /// **按目录一次性枚举镜像**得出 size+mtime（而不是对每个源文件做一次冷路径查找），
+    /// 且判定语义与旧实现**逐字等价**：
+    /// 「镜像里存在同名文件 且 size 与 mtime 都相等 ⇒ 可链接；否则实拷」。
+    ///
+    /// 自证能红：把 `link_from` 直接改回 `None`（或让 `prev_index` 恒为 None）⇒ 第 1 条断言失败；
+    /// 把索引的比较去掉 size 或 mtime 任一项 ⇒ 第 2 条失败。
+    #[test]
+    fn walk_links_via_dir_index_with_same_semantics() {
+        let base = std::env::temp_dir().join(format!("md_backup_walkidx_{}", std::process::id()));
+        let src = base.join("src");
+        let prev = base.join("prev");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::create_dir_all(prev.join("sub")).unwrap();
+        fs::write(src.join("sub/a.txt"), b"hello").unwrap(); // 同名同 size ⇒ 可链接
+        fs::write(prev.join("sub/a.txt"), b"hello").unwrap();
+        fs::write(src.join("sub/b.txt"), b"hello world").unwrap(); // size 不同 ⇒ 实拷
+        fs::write(prev.join("sub/b.txt"), b"hi").unwrap();
+        fs::write(src.join("sub/c.txt"), b"cc").unwrap(); // 镜像没有 ⇒ 实拷
+        // 把镜像侧的 mtime **显式对齐**到源侧：新建文件的 mtime 可能差几微秒，会导致判定不稳
+        for n in ["a.txt", "b.txt"] {
+            let mt = fs::metadata(src.join("sub").join(n))
+                .unwrap()
+                .modified()
+                .unwrap();
+            fs::File::options()
+                .write(true)
+                .open(prev.join("sub").join(n))
+                .unwrap()
+                .set_modified(mt)
+                .unwrap();
+        }
+        let mut plan = Plan {
+            items: Vec::new(),
+            dirs: 0,
+            skipped_big: Vec::new(),
+            unreadable: Vec::new(),
+            symlinks: Vec::new(),
+        };
+        walk(&src, "", "light", Some(&prev), &mut plan);
+        let get = |n: &str| {
+            plan.items
+                .iter()
+                .find(|i| i.rel.ends_with(n))
+                .unwrap_or_else(|| panic!("plan 里没有 {n}：{:?}", plan.items.len()))
+        };
+        assert!(
+            get("sub/a.txt").link_from.is_some(),
+            "同名 + 同 size + 同 mtime ⇒ **必须**可硬链接（否则每次快照全量实拷）"
+        );
+        assert!(
+            get("sub/b.txt").link_from.is_none(),
+            "size 不同 ⇒ 必须实拷（不许链接到内容不同的文件）"
+        );
+        assert!(
+            get("sub/c.txt").link_from.is_none(),
+            "镜像里没有同名文件 ⇒ 必须实拷"
+        );
+        // 反向对照：没有 prev（首份快照）⇒ 一项都不许链接
+        let mut plan2 = Plan {
+            items: Vec::new(),
+            dirs: 0,
+            skipped_big: Vec::new(),
+            unreadable: Vec::new(),
+            symlinks: Vec::new(),
+        };
+        walk(&src, "", "light", None, &mut plan2);
+        assert!(
+            plan2.items.iter().all(|i| i.link_from.is_none()),
+            "无上一份镜像 ⇒ 全部实拷"
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

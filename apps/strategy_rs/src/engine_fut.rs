@@ -14,6 +14,7 @@
 //! | 平仓批次 | **按 `trading_day` 分今/昨**逐批计费 | 不区分 |
 //! | 资金费 | 无 | 每 8h |
 //! | 换月 | **合约掉出 `in_universe` ⇒ 平旧仓**（记录 `action=roll`） | 无 |
+//! | **换月价差** | **`roll_gap` 非 0 时按 `gap × lots × mult × dir` 记账**（2026-10-14 F-3；缺列/全 0/`--roll-cost off` ⇒ 逐位不变） | 无 |
 //! | 滑点 | **按 tick 整数倍** | 按比例 |
 //! | 强平 | 权益 < 持仓保证金 | 维持保证金档位 |
 //!
@@ -50,6 +51,18 @@ pub struct FutCfg {
     pub liquidation_enabled: bool,
     /// 换月/退市平仓（`in_universe=false` ⇒ 平旧仓）；缺省开
     pub roll_close: bool,
+    /// **换月价差（展期价差）记账**（2026-10-14 缺陷单 F-3 ②）；缺省 **开**。
+    ///
+    /// 记的是"主力连续码在**拼接点**多出来的那笔价差"：连续码把 A 合约换成 B 合约的那一天，
+    /// 序列收益 = `P_B(t)/P_A(t−1) − 1`，而真滚动持仓是 `P_B(t)/P_B(t−1) − 1`
+    /// ⇒ 序列凭空多出 `gap := P_B(t−1) − P_A(t−1)`（口径与推导见装配层
+    /// `apps\strategy\sources.py::_fut_roll_ctes` 的长注释）。
+    ///
+    /// **缺省开 = 把"假收益"改回真值**（缺省关会让所有连续码回测都偏高/偏低）。
+    /// 关掉只有三种正当理由：① 与改这一列之前的 run 做**逐位对拍**；② `roll_gap` 列
+    /// 缺失/全 0（此时开与关**逐位相同**，无需旗标）；③ 显式声明"不模拟展期价差"。
+    /// 生效状态一律回显进 `unmodeled`（不许沉默）。
+    pub roll_cost: bool,
 }
 
 impl Default for FutCfg {
@@ -63,6 +76,7 @@ impl Default for FutCfg {
             close_pref: ClosePref::PrevFirst,
             liquidation_enabled: true,
             roll_close: true,
+            roll_cost: true,
         }
     }
 }
@@ -190,6 +204,15 @@ pub struct FutSummary {
     pub open_positions: usize,
     /// 收盘时仍持仓的合约（报告用）
     pub open_symbols: Vec<String>,
+    /// **换月价差已记掉的总成本**（`roll_gap × lots × multiplier × sign(持仓)` 求和；
+    /// 正 = 从权益里扣掉，负 = 反向展期反而增收）。会计恒等式：
+    /// `cash = capital + realized − fees − roll_cost_total`（见 `run()` 里的记账处）。
+    pub roll_cost_total: f64,
+    /// bars 里 `roll_gap ≠ 0` 的**换月事件数**（按 `(标的, 交易日)` 去重 —— 一个换月日
+    /// 在 1m/5m 下有很多根 bar，但只该记一次账）
+    pub roll_events: usize,
+    /// 其中**真的落在持仓上**、因此记了账的次数（无持仓的换月 = 0 元）
+    pub roll_charged: usize,
     /// **未建模清单**（口径近似必须显式回显，不许沉默）
     pub unmodeled: Vec<String>,
 }
@@ -211,6 +234,10 @@ struct FutBar {
     /// 起因：真库换月当天旧主力立刻变**次主力** ⇒ `in_universe` 仍 True ⇒ 旧口径的换月
     /// **一次都不触发**（实测 PB 20261014）—— 装配器现已输出本列，见 `sources.materialize_bars_fut`。
     is_main: Option<bool>,
+    /// **换月价差**（2026-10-14 F-3，可选列）：装配层在连续码的**拼接点**那一根 bar 上给出
+    /// `新码(t−1) − 旧码(t−1)` 的日末价差；其余 bar 恒 0，真实合约恒 0。
+    /// 缺列 ⇒ 恒 0 ⇒ 引擎行为与加这一列之前**逐位相同**（见 `FutCfg::roll_cost`）。
+    roll_gap: f64,
 }
 
 /// 一条决策
@@ -238,6 +265,8 @@ pub struct FutStore {
     pub universe_col: bool,
     /// bars 是否带 `is_main` 列（2026-10-13 接续轮新增；缺列 ⇒ 换月回退旧口径）
     pub main_col: bool,
+    /// bars 是否带 `roll_gap` 列（2026-10-14 F-3 新增；缺列 ⇒ 换月价差恒 0）
+    pub roll_col: bool,
 }
 
 fn harden(con: &Connection) {
@@ -329,6 +358,7 @@ impl FutStore {
         }
         let universe_col = bcols.iter().any(|x| x == "in_universe");
         let main_col = bcols.iter().any(|x| x == "is_main");
+        let roll_col = bcols.iter().any(|x| x == "roll_gap");
         let mut vcol = String::new();
         if universe_col {
             vcol.push_str(", in_universe");
@@ -336,9 +366,18 @@ impl FutStore {
         if main_col {
             vcol.push_str(", is_main");
         }
+        if roll_col {
+            vcol.push_str(", roll_gap");
+        }
         let uni_ix = if universe_col { Some(8) } else { None };
         let main_ix = if main_col {
             Some(8 + usize::from(universe_col))
+        } else {
+            None
+        };
+        // ⚠️ 索引必须与上面 `vcol` 的**追加顺序**严格一致（uni → main → roll）
+        let roll_ix = if roll_col {
+            Some(8 + usize::from(universe_col) + usize::from(main_col))
         } else {
             None
         };
@@ -374,6 +413,11 @@ impl FutStore {
                     is_main: match main_ix {
                         Some(i) => r.get::<_, Option<bool>>(i).unwrap_or(None),
                         None => None,
+                    },
+                    // 缺列 / NULL ⇒ 0.0（= 不记账 ⇒ 与加这一列之前逐位相同）
+                    roll_gap: match roll_ix {
+                        Some(i) => r.get::<_, Option<f64>>(i).unwrap_or(None).unwrap_or(0.0),
+                        None => 0.0,
                     },
                 };
                 bars.entry(sym).or_default().push(bar);
@@ -507,6 +551,7 @@ impl FutStore {
             specs,
             universe_col,
             main_col,
+            roll_col,
         })
     }
 
@@ -551,6 +596,15 @@ pub fn run(store: &FutStore, cfg: &FutCfg) -> Result<FutSummary, String> {
     let mut day_last_time: Vec<(String, String)> = Vec::new();
     let mut marks: HashMap<String, f64> = HashMap::new();
     let mut liquidations = 0usize;
+    // 换月价差（F-3）：`roll_cost_total` = 已记掉的总额；`roll_events` = 换月事件数
+    // （按 (标的, 交易日) 去重）；`roll_charged` = 其中真有持仓、因而记了账的次数。
+    let mut roll_cost_total = 0.0_f64;
+    let mut roll_events = 0usize;
+    let mut roll_charged = 0usize;
+    //: 已记账的 `(标的, 交易日)` —— **一天只记一次**：1m/5m 下一个换月日有几十~几百根 bar
+    //: （装配层把 `roll_gap` 落在该交易日的**每一根** bar 上），逐根记就是几十倍假成本。
+    let mut roll_done: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
 
     // 把 (symbol, bar_index) 展平成按时间排序的事件流
     let mut events: Vec<(String, usize)> = Vec::new();
@@ -592,6 +646,37 @@ pub fn run(store: &FutStore, cfg: &FutCfg) -> Result<FutSummary, String> {
             cur_day = bar.trading_day.clone();
         }
         prev_time = bar.time.clone();
+
+        // ②′ **换月价差记账**（2026-10-14 缺陷单 F-3 ②）：连续码的拼接点那一天，
+        //     序列收益里混进了 `gap = 新码(t−1) − 旧码(t−1)`（推导见装配层
+        //     `sources._fut_roll_ctes` 的长注释）。缺口口径 =「**带进来的**手数 × 乘数 × 方向」：
+        //       cost = roll_gap × lots × multiplier × dir     （dir: 多 +1 / 空 −1）
+        //     方向推导（**符号必须自己推，不能凭感觉**）：拼接日 t 上
+        //       · 序列给多仓的收益 = P_B(t) − P_A(t−1)；真滚动持仓 = P_B(t) − P_B(t−1)
+        //         ⇒ 序列**多给** `P_B(t−1) − P_A(t−1) = gap` ⇒ 多仓要**扣** `gap`。
+        //       · 空仓符号相反（序列少给 `gap` ⇒ 要**加**回来）⇒ 统一写成 `× dir`。
+        //     ①**必须在任何成交之前**记：本 bar 上若发生平仓/换月平仓，那笔成交价已经是
+        //       新码的价（`avg_entry` 是旧码的价），价差会在成交里被**实现掉** ⇒ 记账晚了
+        //       就只剩 0 手（第一版就是这么错的：先平仓再记 ⇒ 永远记 0）。
+        //     ②**一个换月日只记一次**：装配层把 `roll_gap` 落在该交易日**每一根** bar 上
+        //       （1m/5m 下几十~几百根），逐根记 = 几十倍假成本。
+        //     ③ 无持仓 / `roll_gap = 0` / 缺列 / `--roll-cost off` ⇒ **一分钱都不动**
+        //       （`cash` 不变 ⇒ 成交、权益、绩效与改动前**逐位相同**，这是硬约束）。
+        if bar.roll_gap != 0.0 {
+            let key = (sym.clone(), bar.trading_day.clone());
+            if roll_done.insert(key) {
+                roll_events += 1;
+                if cfg.roll_cost
+                    && let Some(p) = pf.positions.get(&sym)
+                {
+                    let lots = p.total_lots();
+                    let cost = bar.roll_gap * lots as f64 * spec.multiplier * p.dir as f64;
+                    pf.cash -= cost;
+                    roll_cost_total += cost;
+                    roll_charged += 1;
+                }
+            }
+        }
 
         // ② 换月/退市：合约**掉出主力**且仍有仓 ⇒ 以本 bar 开盘平掉（记 action=roll）
         //    🔴 判据 = `is_main`（有该列时）；缺列回退 `in_universe`（旧口径，行为逐位不变）。
@@ -757,6 +842,19 @@ pub fn run(store: &FutStore, cfg: &FutCfg) -> Result<FutSummary, String> {
                         note: format!("强平：权益 {:.2} < 所需保证金", pf.equity(&marks)),
                     });
                 }
+                // 🔴 **输出顺序必须钉死**（2026-10-14 实测，非本轮引入的缺陷）：`pf.liquidate_all`
+                // 逐标的遍历的是 `HashMap` ⇒ **同一天的强平成交顺序随进程而变**。实测三次同配置
+                // 运行：`trades` 数组顺序不同 / **多重集相同** / 绩效逐位相同 ⇒ 产物 `trades.json`
+                // 逐字节不可复现（"复现"纪律与"逐位对拍"判据全被它削弱）。
+                // 这里按 `(symbol, lots, price)` 排序把顺序钉死：**只改输出顺序，不改任何金额**
+                // （手续费/已实现盈亏/权益在 `PfFut` 内都是求和，与顺序无关）。
+                let after = trades.len();
+                trades[before..after].sort_by(|a, b| {
+                    a.symbol
+                        .cmp(&b.symbol)
+                        .then(a.lots.cmp(&b.lots))
+                        .then(a.price.total_cmp(&b.price))
+                });
             }
         }
     }
@@ -770,11 +868,63 @@ pub fn run(store: &FutStore, cfg: &FutCfg) -> Result<FutSummary, String> {
         day_last_time.push((cur_day.clone(), prev_time.clone()));
     }
 
+    // ---------------------------------------------------------------------
+    // **未建模清单 —— 期货域专属，按市场分派**（2026-10-14 缺陷单 F-3 ①）
+    //
+    // 🔴 为什么单列一段说明：三域的"未建模项"**语义完全不同，不许互相抄/透传**。
+    //    此前期货面板只写了一句笼统话，而 A 股/ETF 的同类清单在
+    //    `scripts\md_tools\src\alpha_panel.rs::UNMODELED`（`10/20/20/30% 板块规则 + 新股前 5 日
+    //    不设限 + ST + 行业中性`）—— 研究者若把那份清单当成"期货的已知近似"，
+    //    就会拿 A 股制度去解释期货结论（这是**错误信息进报告**，比缺信息更坏）。
+    //    三域各自的**正本**：
+    //      · A 股 / ETF → `alpha_panel::UNMODELED`（`md_tools alpha panel` 的 `unmodeled`）
+    //      · **期货     → 本段**（`--market fut` 产物里的 `fut.unmodeled`）
+    //      · 加密       → `engine_crypto` 的 `crypto.unmodeled`
+    //    钉子（`apps\strategy\tests\test_fut.py`）：期货清单**不含**"新股 / 10/20/20/30% /
+    //    ST 状态 / 行业中性"；A 股清单**不含**"换月 / 展期 / 整手保证金"这类期货条目。
     let mut unmodeled: Vec<String> = vec![
-        "涨跌停/熔断未建模（bars 里若有 limit_up/limit_down 且引擎未用，属已知缺口）".into(),
-        "交割月强制平仓未建模（只在 in_universe 落下时按 roll 平仓）".into(),
-        "交易所每日结算价的官方算法未复刻（用当日最后一根 bar 的收盘近似）".into(),
+        // ① 涨跌停板：**写清"为什么"未建模**（不是"忘了做"）—— 需要逐日历史涨跌停价，
+        //    而本仓只有**当日快照**（`ducklake_fut.fut_contract.limit_up/limit_down` 每次日更
+        //    覆盖写当天一行，无历史）⇒ 历史某日到底封没封板**无法还原**。
+        //    期货的涨跌停是**按品种设板**、还会随行情临时调整，**不能套 A 股的 10/20/30% 板块规则**。
+        "**涨跌停板未建模**：判定「某根历史 bar 是否封板 / 能否成交」需要**逐日**的涨跌停价，\
+         而本仓 `ducklake_fut.fut_contract.limit_up/limit_down` 只有**当日快照**（每次日更覆盖，\
+         无历史）⇒ 历史涨跌停价不可回溯。现只有一条**廉价近似**：该 bar `vol<=0` 即拒单\
+         （在 `rejects` 里逐笔可见，文案为「疑涨跌停封板/停牌」）。\
+         ⚠️ 期货按**品种**设板且可能临时调整，**不得套用 A 股的板块涨跌停制度**。"
+            .into(),
+        "**交割月强制平仓未建模**（只在 `is_main` 落下时按 roll 平仓；交易所的限仓/强减规则未复刻）"
+            .into(),
+        "**交易所每日结算价的官方算法未复刻**（用当日最后一根 bar 的收盘近似；\
+         结算价会影响当日保证金占用与强平判定）"
+            .into(),
     ];
+    // ② 换月价差（F-3 ②）：**回显生效状态**（列在不在 / 旗标开没开 / 实际记了多少）。
+    //    "开"的时候也必须把**覆盖度**说清楚 —— 识别不到拼接点（库里缺该主力/次主力同日行情）
+    //    的日子仍按 0 计，那是知情近似，不许当成已精确建模。
+    if !store.roll_col {
+        unmodeled.push(
+            "**换月价差（展期价差）未建模**：bars 无 `roll_gap` 列 ⇒ 主力连续码在拼接点\
+             多出来的那笔价差仍被当成策略收益。装配器 `sources.materialize_bars_fut` 已输出该列，\
+             用它重跑即可（`--market fut` 缺省 `--roll-cost on`）。"
+                .into(),
+        );
+    } else if !cfg.roll_cost {
+        unmodeled.push(
+            "**换月价差未建模**：`--roll-cost off` 显式关闭（`roll_gap` 列存在但**不记账**）\
+             ⇒ 连续码拼接点的价差仍被当成收益（该档只用于逐位对拍/敏感性，不是缺省口径）。"
+                .into(),
+        );
+    } else {
+        unmodeled.push(format!(
+            "换月价差**已建模**（口径 = 拼接点实测；记账式 `roll_gap × lots × multiplier × \
+             sign(持仓)`）：本次 bars 里 **{roll_events}** 个换月事件，其中 **{roll_charged}** 次\
+             落在持仓上，合计记掉 **{cost:.4}** 元（负 = 反向展期反而增收）。\
+             ⚠️ **覆盖度**：识别不到拼接点的换月（库里缺该主力/次主力同日行情）按 0 计 ⇒ \
+             仍属知情近似，装配层 `meta[\"roll\"][\"idt_days\"]` 是本次的覆盖天数。",
+            cost = roll_cost_total
+        ));
+    }
     if pf.close_today_approx > 0 {
         unmodeled.push(format!(
             "**平今手续费缺档**（上期所参数文件无该字段）⇒ {} 笔平仓按平昨档近似计费，可能低估成本",
@@ -820,6 +970,9 @@ pub fn run(store: &FutStore, cfg: &FutCfg) -> Result<FutSummary, String> {
         liquidations,
         open_positions: pf.positions.len(),
         open_symbols,
+        roll_cost_total,
+        roll_events,
+        roll_charged,
         unmodeled,
     })
 }
@@ -1499,6 +1652,277 @@ mod tests {
                 .any(|r| r.reason.contains("可用资金") || r.reason.contains("开不起"))
         );
         assert!(sum.cash_final > 0.0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // -----------------------------------------------------------------------
+    // == 换月价差（roll_gap，2026-10-14 缺陷单 F-3 ②）==
+    // -----------------------------------------------------------------------
+    // 方言：装配层把 `roll_gap` 落在连续码**拼接交易日**的每一根 bar 上（当日的日末价差）。
+    // 引擎必须：① 只记一次（1m/5m 下一天有几十~几百根 bar）；② 在任何成交**之前**记
+    // （本 bar 上的平仓会把价差实现掉 ⇒ 记晚了只剩 0 手）；③ 无持仓/值为 0/缺列 ⇒ 一分不动。
+
+    /// 造一个"跨换月日持有"的场景：第 1 日开多/开空，第 2 日带 `roll_gap`。
+    /// 手算（乘数 10 / tick 1 / 保证金 10% / 开平各 1 元/手 / 滑点 0 / 本金 10000）：
+    ///   · D1 09:00 决策 → 09:01 开盘 3000 成交 ⇒ 手续费 1，现金 9999
+    ///   · D2 首根 bar 带 roll_gap = +29 ⇒ 记账 = 29 × 1 手 × 10 × dir = **290**（多 +290 / 空 −290）
+    ///   · D2 收盘 3029 ⇒ 浮盈：多 +290 / 空 −290
+    /// ⇒ **开 roll cost**：多仓权益 = (9999 − 290) + 290 = **9999**；空仓 = (9999 + 290) − 290 = **9999**
+    ///   （两边都回到「1 万 − 手续费 1」—— 序列里那 +29 的假收益被精确抵消，这正是判据的价值）
+    /// ⇒ **关 roll cost**：多仓 = 9999 + 290 = 10289（假收益留在账上）；空仓 = 9999 − 290 = 9709
+    fn roll_fixture(dir: &std::path::Path, side: &str) -> (String, String, String) {
+        let bars = [
+            // ts_code,time,trading_day,o,h,l,c,vol,in_universe,is_main,roll_gap
+            "'T1.X','2026-10-13 09:00:00','20261013',3000.0,3000.0,3000.0,3000.0,1.0,true,true,0.0",
+            "'T1.X','2026-10-13 09:01:00','20261013',3000.0,3000.0,3000.0,3000.0,1.0,true,true,0.0",
+            // 换月日：**每一根 bar 都带 roll_gap**（装配层就是这么落的）⇒ 只能记一次
+            "'T1.X','2026-10-14 09:00:00','20261014',3029.0,3029.0,3029.0,3029.0,1.0,true,true,29.0",
+            "'T1.X','2026-10-14 09:01:00','20261014',3029.0,3029.0,3029.0,3029.0,1.0,true,true,29.0",
+        ];
+        let dec = [&format!("'T1.X','2026-10-13 09:00:00','{side}',1,NULL,false,0")[..]];
+        fixture_cols(
+            dir,
+            "ts_code, time, trading_day, open, high, low, close, vol, in_universe, is_main, roll_gap",
+            &bars,
+            &dec,
+            &spec_row(),
+        )
+    }
+
+    fn run_roll(dir: &std::path::Path, side: &str, on: bool) -> FutSummary {
+        let (b, d, s) = roll_fixture(dir, side);
+        let store = FutStore::open(&b, &d, &s).unwrap();
+        assert!(store.roll_col, "bars 应被识别出 roll_gap 列");
+        let mut cfg = FutCfg::default();
+        cfg.slippage_ticks = 0.0;
+        cfg.roll_cost = on;
+        run(&store, &cfg).unwrap()
+    }
+
+    #[test]
+    fn roll_gap_long_is_deducted_exactly_and_once() {
+        let dir = tmpdir("rollgap_long");
+        let on = run_roll(&dir, "buy", true);
+        let off = run_roll(&dir, "buy", false);
+        let eq = |s: &FutSummary| s.equity.last().unwrap().2;
+        // 手算：29 × 1 手 × 乘数 10 × (+1) = 290
+        assert!(
+            (on.roll_cost_total - 290.0).abs() < 1e-9,
+            "记账额应 = gap 29 × 手 1 × 乘数 10 = 290；实得 {}",
+            on.roll_cost_total
+        );
+        assert_eq!(
+            (on.roll_events, on.roll_charged),
+            (1, 1),
+            "换月事件只该记一次"
+        );
+        assert!(
+            (eq(&off) - 10289.0).abs() < 1e-9,
+            "关掉时权益 10289（= 1 万 − 手续费 1 + 假收益 290）；实得 {}",
+            eq(&off)
+        );
+        assert!(
+            (eq(&on) - 9999.0).abs() < 1e-9,
+            "开启时权益 9999（= 1 万 − 手续费 1，假收益被抵消）；实得 {}",
+            eq(&on)
+        );
+        assert!(
+            (eq(&off) - eq(&on) - 290.0).abs() < 1e-9,
+            "开/关差异必须恰好 = 290（gap×手×乘数）"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn roll_gap_short_sign_is_opposite() {
+        let dir = tmpdir("rollgap_short");
+        let on = run_roll(&dir, "sell", true);
+        let off = run_roll(&dir, "sell", false);
+        let eq = |s: &FutSummary| s.equity.last().unwrap().2;
+        // 空仓：cost = 29 × 1 × 10 × (−1) = −290 ⇒ 现金**增加** 290
+        assert!(
+            (on.roll_cost_total + 290.0).abs() < 1e-9,
+            "空仓记账应为 −290（反向展期把少给的收益加回来）；实得 {}",
+            on.roll_cost_total
+        );
+        assert!(
+            (eq(&off) - 9709.0).abs() < 1e-9,
+            "关掉时 9709；实得 {}",
+            eq(&off)
+        );
+        assert!(
+            (eq(&on) - 9999.0).abs() < 1e-9,
+            "开启时 9999；实得 {}",
+            eq(&on)
+        );
+        assert!(
+            (eq(&on) - eq(&off) - 290.0).abs() < 1e-9,
+            "空仓方向相反：开启后权益应比关闭时**多** 290"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn roll_gap_zero_or_missing_column_is_bitwise_identical() {
+        // 铁律（缺陷单原文）：`roll_gap` 缺失 / 为 0 / 未启用 ⇒ 成交、权益、绩效**逐位相同**。
+        let dir = tmpdir("rollgap_zero");
+        for (tag, gap) in [("值为 0", "0.0"), ("值为 NULL", "NULL")] {
+            let bars = [
+                format!(
+                    "'T1.X','2026-10-13 09:00:00','20261013',3000.0,3000.0,3000.0,3000.0,1.0,{gap}"
+                ),
+                format!(
+                    "'T1.X','2026-10-13 09:01:00','20261013',3000.0,3000.0,3000.0,3000.0,1.0,{gap}"
+                ),
+                format!(
+                    "'T1.X','2026-10-14 09:00:00','20261014',3029.0,3029.0,3029.0,3029.0,1.0,{gap}"
+                ),
+                format!(
+                    "'T1.X','2026-10-14 09:01:00','20261014',3010.0,3010.0,3010.0,3010.0,1.0,{gap}"
+                ),
+            ];
+            let dec = ["'T1.X','2026-10-13 09:00:00','buy',1,NULL,false,0"];
+            let (b, d, s) = fixture_cols(
+                &dir,
+                "ts_code, time, trading_day, open, high, low, close, vol, roll_gap",
+                &bars.iter().map(|x| &x[..]).collect::<Vec<_>>(),
+                &dec,
+                &spec_row(),
+            );
+            let store = FutStore::open(&b, &d, &s).unwrap();
+            let mut cfg = FutCfg::default();
+            cfg.slippage_ticks = 0.0;
+            cfg.roll_cost = true;
+            let on = run(&store, &cfg).unwrap();
+            cfg.roll_cost = false;
+            let off = run(&store, &cfg).unwrap();
+            // 逐位：用 f64::to_bits 比，而不是 |a-b| < eps（后者会放过 ulp 级差异）
+            assert_eq!(
+                on.cash_final.to_bits(),
+                off.cash_final.to_bits(),
+                "{tag}: 现金必须逐位相同"
+            );
+            assert_eq!(on.roll_cost_total.to_bits(), 0.0f64.to_bits());
+            assert_eq!(on.roll_events, 0, "{tag}: 不该有换月事件");
+            assert_eq!(on.equity.len(), off.equity.len());
+            for (x, y) in on.equity.iter().zip(off.equity.iter()) {
+                assert_eq!(
+                    (x.1.to_bits(), x.2.to_bits(), x.3.to_bits(), x.4.to_bits()),
+                    (y.1.to_bits(), y.2.to_bits(), y.3.to_bits(), y.4.to_bits()),
+                    "{tag}: 权益序列必须逐位相同（{} vs {}）",
+                    x.2,
+                    y.2
+                );
+            }
+            for (x, y) in on.trades.iter().zip(off.trades.iter()) {
+                assert_eq!(
+                    (x.lots, x.price.to_bits(), x.fee.to_bits(), x.pnl.to_bits()),
+                    (y.lots, y.price.to_bits(), y.fee.to_bits(), y.pnl.to_bits())
+                );
+            }
+        }
+        // 连**列都没有**的 bars（= 加这一列之前的形态）⇒ 同样逐位相同
+        let bars = [
+            "'T1.X','2026-10-13 09:00:00','20261013',3000.0,3000.0,3000.0,3000.0,1.0,true",
+            "'T1.X','2026-10-13 09:01:00','20261013',3000.0,3000.0,3000.0,3000.0,1.0,true",
+            "'T1.X','2026-10-14 09:00:00','20261014',3029.0,3029.0,3029.0,3029.0,1.0,true",
+        ];
+        let dec = ["'T1.X','2026-10-13 09:00:00','buy',1,NULL,false,0"];
+        let (b, d, s) = fixture(&dir, &bars, &dec, &spec_row());
+        let store = FutStore::open(&b, &d, &s).unwrap();
+        assert!(!store.roll_col, "无 roll_gap 列时应探测为 false");
+        let mut cfg = FutCfg::default();
+        cfg.slippage_ticks = 0.0;
+        cfg.roll_cost = true;
+        let on = run(&store, &cfg).unwrap();
+        cfg.roll_cost = false;
+        let off = run(&store, &cfg).unwrap();
+        assert_eq!(on.cash_final.to_bits(), off.cash_final.to_bits());
+        assert_eq!(on.roll_events, 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// ① 未建模清单**按市场分派**：期货清单不许出现 A 股制度条目（缺陷单 F-3 ① 的钉子）。
+    #[test]
+    fn unmodeled_is_futures_specific_not_ashare() {
+        let dir = tmpdir("unmodeled");
+        let sum = run_roll(&dir, "buy", true);
+        let all = sum.unmodeled.join("\n");
+        for bad in ["新股", "10/20/20/30", "ST 状态", "行业中性", "流通市值"] {
+            assert!(
+                !all.contains(bad),
+                "期货清单里不该有 A 股条目 {bad:?}：\n{all}"
+            );
+        }
+        assert!(
+            all.contains("涨跌停板未建模") && all.contains("当日快照"),
+            "涨跌停必须写清**为什么**未建模（当日快照、无历史）：\n{all}"
+        );
+        assert!(
+            all.contains("换月价差**已建模**") && all.contains("290.0000"),
+            "换月价差要回显生效状态与金额：\n{all}"
+        );
+        // 关掉 ⇒ 改为"未建模"，并指出是旗标造成的（不许沉默）
+        let off = run_roll(&dir, "buy", false);
+        let all_off = off.unmodeled.join("\n");
+        assert!(
+            all_off.contains("换月价差未建模") && all_off.contains("--roll-cost off"),
+            "关掉时必须显式回显未建模与原因：\n{all_off}"
+        );
+        // 缺列 ⇒ 指出"用装配器重跑"
+        let bars = [
+            "'T1.X','2026-10-13 09:00:00','20261013',3000.0,3000.0,3000.0,3000.0,1.0,true",
+            "'T1.X','2026-10-13 09:01:00','20261013',3000.0,3000.0,3000.0,3000.0,1.0,true",
+        ];
+        let dec = ["'T1.X','2026-10-13 09:00:00','buy',1,NULL,false,0"];
+        let (b, d, s) = fixture(&dir, &bars, &dec, &spec_row());
+        let store = FutStore::open(&b, &d, &s).unwrap();
+        let cfg = FutCfg::default();
+        let sum = run(&store, &cfg).unwrap();
+        let all2 = sum.unmodeled.join("\n");
+        assert!(
+            all2.contains("无 `roll_gap` 列"),
+            "缺列要指名是列的问题、并给出重跑路径：\n{all2}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 🔴 **一天只记一次**（1m/5m 下一个换月日有几十~几百根 bar）：4 根带 gap 的 bar
+    /// ⇒ `roll_events == 1`、金额只算一次 290（不是 1160）。
+    #[test]
+    fn roll_gap_is_charged_once_per_trading_day() {
+        let dir = tmpdir("rollgap_once");
+        let bars = [
+            "'T1.X','2026-10-13 09:00:00','20261013',3000.0,3000.0,3000.0,3000.0,1.0,0.0",
+            "'T1.X','2026-10-13 09:01:00','20261013',3000.0,3000.0,3000.0,3000.0,1.0,0.0",
+            // 换月日 4 根 bar，全部带同一个 gap
+            "'T1.X','2026-10-14 09:00:00','20261014',3029.0,3029.0,3029.0,3029.0,1.0,29.0",
+            "'T1.X','2026-10-14 09:01:00','20261014',3029.0,3029.0,3029.0,3029.0,1.0,29.0",
+            "'T1.X','2026-10-14 09:02:00','20261014',3029.0,3029.0,3029.0,3029.0,1.0,29.0",
+            "'T1.X','2026-10-14 09:03:00','20261014',3029.0,3029.0,3029.0,3029.0,1.0,29.0",
+        ];
+        let dec = ["'T1.X','2026-10-13 09:00:00','buy',1,NULL,false,0"];
+        let (b, d, s) = fixture_cols(
+            &dir,
+            "ts_code, time, trading_day, open, high, low, close, vol, roll_gap",
+            &bars,
+            &dec,
+            &spec_row(),
+        );
+        let store = FutStore::open(&b, &d, &s).unwrap();
+        let mut cfg = FutCfg::default();
+        cfg.slippage_ticks = 0.0;
+        let sum = run(&store, &cfg).unwrap();
+        assert_eq!(
+            sum.roll_events, 1,
+            "4 根 bar 同属一个换月日 ⇒ 只算 1 个事件"
+        );
+        assert_eq!(sum.roll_charged, 1);
+        assert!(
+            (sum.roll_cost_total - 290.0).abs() < 1e-9,
+            "只该记 290（不是 4×290 = 1160）；实得 {}",
+            sum.roll_cost_total
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -91,6 +91,26 @@ strategy —— A-data 策略层（阶段 3：撮合引擎）
                   `qty BIGINT` 且恒多头）—— 见 `.agents/skills/crypto-cli/references/`。
                   ⚠️ 规模守卫：持仓行 > 200 万即 bad_args（1m × 多标的 × 长区间会爆量）。
 
+期货域（**必须显式 --market fut**；与 A 股/加密**零共享规则代码**）：
+  strategy backtest --market fut --bars <bars.parquet> --decisions <decisions.parquet>
+                    --specs <specs.parquet|csv>
+                    [--capital N] [--size-fraction F] [--slippage-ticks T]
+                    [--close-pref prev|today] [--no-roll] [--roll-cost on|off]
+                    [--fill-mode next_open|next_close|close] [--max-positions N] [--json]
+  ⚠️ bars 必须带 `trading_day` 列（夜盘归**下一**交易日）—— 缺列即 bad_args，绝不按自然日推。
+  ⚠️ 决策语义 = **目标方向协议**（与加密同）：buy = 目标持多 / sell = 目标持空。
+  --specs         品种规格表（乘数/tick/保证金率/三档手续费）—— **必填**，缺它 fail-closed。
+  --slippage-ticks 滑点 = N × price_tick（缺省 1 跳）；0 = 关闭
+  --close-pref    平今/平昨谁先（缺省 prev = 平昨优先；各交易所默认不一致 ⇒ 本仓不猜）
+  --no-roll       关闭「合约掉出主力 ⇒ 平旧仓」（缺省开）
+  --roll-cost     **换月价差（展期价差）记账**，缺省 **on**（2026-10-14 F-3）：
+                  `on` = 主力连续码在拼接点把「新码(t−1) − 旧码(t−1)」这笔
+                  **序列凭空多出来的价差**按 `gap × lots × multiplier × sign(持仓)` 记掉
+                  （多仓正向展期 ⇒ 扣）；`off` 只用于与改动前的 run 逐位对拍 / 敏感性分析。
+                  bars 无 `roll_gap` 列或该列全 0 时，on/off **逐位相同**（无需此旗标）。
+                  生效状态回显在产物 `fut.costs.roll_cost` 与 `fut.unmodeled`。
+  --emit-state    状态三件套（trades/positions/equity，**交易日级**；列契约见 state_fut）
+
 参数：
   --bars          bar 快照 parquet（必需列：ts_code,time,open,high,low,close,vol,amount；额外列放行。
                   可选 raw_open/raw_high/raw_low/raw_close = 原始价（双视图 bars=lake2）——
@@ -220,6 +240,14 @@ struct BacktestArgs {
     slippage_ticks: f64,
     /// 期货：平仓批次优先顺序（`prev` 平昨优先 = 缺省 / `today` 平今优先）
     close_pref: String,
+    /// 期货：**换月价差（展期价差）记账**开关（`--roll-cost on|off`，缺省 **on**）。
+    ///
+    /// 2026-10-14 缺陷单 F-3 ②。缺省 on = 把主力连续码拼接点上的"假收益"改回真值；
+    /// off 只用于与改动前的 run 做**逐位对拍**或敏感性分析。生效状态回显在
+    /// `fut.costs.roll_cost` 与 `fut.unmodeled` 两处（不许沉默）。
+    roll_cost: bool,
+    /// 期货：`--roll-cost` 是否**显式给过**（异域见到即拒 —— 与另三域旗标同规矩）
+    roll_cost_explicit: bool,
     /// 加密：默认杠杆（决策无覆盖时）
     leverage: f64,
     /// 加密：固定资金费率（per-8h 小数）—— **仅在未给 --funding 时生效**
@@ -383,6 +411,9 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
         slippage_ticks_explicit: false,
         no_roll: false,
         no_roll_explicit: false,
+        // 换月价差缺省**开**（把连续码拼接点的假收益改回真值；见 FutCfg::roll_cost）
+        roll_cost: true,
+        roll_cost_explicit: false,
         close_pref_explicit: false,
         defer_max_explicit: false,
         limit_tol_explicit: false,
@@ -571,6 +602,24 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
                 a.no_roll = true;
                 a.no_roll_explicit = true;
             }
+            "--roll-cost" => {
+                // 2026-10-14 缺陷单 F-3 ②：换月价差（展期价差）记账开关。
+                // 只认 on|off（**fail-closed**：写 true/1/yes 一律拒 —— 静默按缺省处理
+                // 就是"看着生效了其实没生效"，本仓反复吃过这个亏）。
+                a.roll_cost_explicit = true;
+                let v = take(&mut i, "--roll-cost")?;
+                a.roll_cost = match v.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    other => {
+                        return Err(format!(
+                            "bad_args: --roll-cost 须为 on|off，得到 {other:?}\
+                             （缺省 on = 把主力连续码换月日的假收益改回真值；\
+                             off 只用于逐位对拍/敏感性分析）"
+                        ));
+                    }
+                };
+            }
             "--close-pref" => {
                 a.close_pref_explicit = true;
                 let v = take(&mut i, "--close-pref")?;
@@ -711,6 +760,7 @@ fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             (a.specs_explicit, "--specs"),
             (a.slippage_ticks_explicit, "--slippage-ticks"),
             (a.no_roll_explicit, "--no-roll"),
+            (a.roll_cost_explicit, "--roll-cost"),
             (a.close_pref_explicit, "--close-pref"),
         ]
         .iter()
@@ -783,6 +833,7 @@ fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
         (a.specs_explicit, "--specs"),
         (a.slippage_ticks_explicit, "--slippage-ticks"),
         (a.no_roll_explicit, "--no-roll"),
+        (a.roll_cost_explicit, "--roll-cost"),
         (a.close_pref_explicit, "--close-pref"),
     ]
     .iter()
@@ -1237,6 +1288,7 @@ fn run_backtest_fut(a: &BacktestArgs) -> Result<serde_json::Value, String> {
         },
         liquidation_enabled: true,
         roll_close: !a.no_roll,
+        roll_cost: a.roll_cost,
     };
     let s = engine_fut::run(&store, &cfg)?;
 
@@ -1361,6 +1413,12 @@ fn run_backtest_fut(a: &BacktestArgs) -> Result<serde_json::Value, String> {
                     "prev"
                 },
                 "roll_close": cfg.roll_close,
+                // 🔴 **换月价差口径回显**（2026-10-14 缺陷单 F-3 ②）：开关状态 + 实际记账额。
+                // 消费侧靠它区分"没建模""显式关了""建了但本次没有换月事件"三种情况。
+                "roll_cost": cfg.roll_cost,
+                "roll_cost_total": sim_core::fmt::round_n(s.roll_cost_total, 4),
+                "roll_events": s.roll_events as u64,
+                "roll_charged": s.roll_charged as u64,
                 "liquidation_enabled": cfg.liquidation_enabled,
                 "fee_basis": "specs（品种级；交易所口径还是公司口径由 --specs 的生成方决定）",
             },

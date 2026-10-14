@@ -51,6 +51,37 @@ pub const UNMODELED: &[&str] = &[
     "流通市值（本仓只有总股本 total_share）",
 ];
 
+/// `unmodeled` 的**唯一分派点**（按数据源）。
+///
+/// 为什么做成函数而不是内联 `match`：这条判据要能被单测钉住 ——
+/// 「期货面板不得回显 A 股未建模清单」是**信息正确性**问题（错误信息会让研究者去补
+/// 期货根本不存在的概念），靠人读代码守不住（F-3 就是这么漏的：`unmodeled` 与 source 无关）。
+pub fn unmodeled_for(source: DataSource) -> &'static [&'static str] {
+    match source {
+        DataSource::Fut => UNMODELED_FUT,
+        _ => UNMODELED,
+    }
+}
+
+///
+/// 生产模式 2026-10-14 实测原话：「面板 `unmodeled` 里写的还是 **A 股规则**（10/20/20/30% + 新股），
+/// **期货无对应建模**」—— 这比"少写一行"更坏：**错误信息进到研究者的报告里**，
+/// 拿它当"已知缺口清单"会去补一个期货根本就没有的概念（新股/ST/板块涨跌幅）。
+///
+/// 三条都是**期货的真实缺口**，不是套话：
+/// - 涨跌停：期货有板，但**逐日历史涨跌停价本仓拿不到**（`fut_contract.limit_up/limit_down`
+///   只有**当日快照**）⇒ 建模缺数据，属**架构性**限制，须显式说明为什么；
+/// - 保证金强平：`crates/sim_core/src/fut.rs` 只按**收盘 mark**判强平，盘中穿仓不建模；
+/// - 交易成本：手续费已按 `fut_variety` 建（含平今/平昨），但滑点/冲击只有固定跳数近似。
+pub const UNMODELED_FUT: &[&str] = &[
+    "涨跌停板（期货有板，但**逐日历史涨跌停价本仓拿不到**：`ducklake_fut.fut_contract` 的 \
+     `limit_up/limit_down` 只有**当日快照**，历史上无法还原）⇒ 未按板过滤成交",
+    "保证金强平的**盘中**穿仓（`sim_core::fut` 只按收盘 mark 判强平；日内最低价击穿保证金线不建模）",
+    "交易成本：手续费按品种表建（含平今/平昨），但滑点/冲击只有固定跳数近似",
+    "换月价差：**已按连续码实测拼接点建模**（`roll_gap`，见 `apps\\strategy\\sources.py`）—— \
+     但仅在合约级 K 线覆盖到的窗口内可识别，识别不到时按 0 处理（**不收费**，偏保守）",
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UniverseMode {
     /// 逐日成分（默认）：区间制成员工按 valid_from≤d≤valid_to 生效
@@ -889,7 +920,7 @@ pub fn assemble(conn: &Connection, req: &PanelRequest) -> Result<Panels, String>
         "limit_days_is_eval_only": true,
         "mem_estimate_gb": est_gb,
         "sampled": {"days": req.limit_days, "codes": req.limit_codes, "seed": req.sample_seed},
-        "unmodeled": UNMODELED,
+        "unmodeled": unmodeled_for(req.source),
     });
 
     Ok(Panels {
@@ -1055,8 +1086,35 @@ pub fn write_long(
 mod tests {
     use super::*;
 
-    /// L3-02（2026-10-08 审查）：池水位判据从"写入时间"改成**内容覆盖**后，
-    /// 严格分支在真实数据上跑不到（今天所有池都有覆盖）⇒ 用纯函数单测钉住四种情形。
+    /// 🔴 F-3（2026-10-14 缺陷单）：`unmodeled` 必须**按数据源分派**。
+    /// 修前 `UNMODELED` 是常量、与 source 无关 ⇒ `panel --source fut` 回显
+    /// 「10/20/20/30% 板块规则 + 新股前 5 日不设限 / ST 状态」—— **期货没有这些概念**，
+    /// 等于把错误信息交给研究者（生产模式 2026-10-14 实测原话）。
+    /// 负例自证：把 `unmodeled_for` 改回无条件返回 `UNMODELED` ⇒ 本用例红。
+    #[test]
+    fn unmodeled_is_dispatched_by_source() {
+        let fut = unmodeled_for(DataSource::Fut);
+        let ash = unmodeled_for(DataSource::Ashare);
+        // 期货清单：必须提"涨跌停"，**不得**出现 A 股专有概念
+        assert!(
+            fut.iter().any(|s| s.contains("涨跌停")),
+            "期货清单必须写涨跌停缺口：{fut:?}"
+        );
+        for bad in ["新股", "ST 状态", "板块规则", "流通市值"] {
+            assert!(
+                !fut.iter().any(|s| s.contains(bad)),
+                "期货 unmodeled 混入 A 股概念 {bad:?}：{fut:?}"
+            );
+        }
+        // A 股清单**逐字不变**（历史结论与文档引用都对着它）
+        assert!(
+            ash.iter().any(|s| s.contains("新股前 5 日不设限")),
+            "{ash:?}"
+        );
+        assert!(ash.iter().any(|s| s.contains("ST 状态")), "{ash:?}");
+        assert_ne!(fut, ash, "两源清单不应相同");
+    }
+
     #[test]
     fn coverage_gate_is_content_based_not_write_time() {
         // 开口成员（静态池/未关区间）⇒ 永不拒，哪怕写入时间很旧（这正是修复前的假阳性来源）
