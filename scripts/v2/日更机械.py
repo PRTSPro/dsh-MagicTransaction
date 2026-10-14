@@ -43,7 +43,31 @@ from pathlib import Path
 ROOT = Path(r"E:\A-data")
 PY = str(ROOT / ".venv" / "Scripts" / "python.exe")
 MDT = str(ROOT / "scripts" / "md_tools" / "target" / "release" / "md_tools.exe")
+STRAT = str(ROOT / "scripts" / "md_tools" / "target" / "release" / "strategy.exe")
 STATE = ROOT / "_state" / "日更"
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 编排总表（2026-10-14 老板定："统一好、安排好"）
+#
+# 设计原则：**编排器 = 唯一入口**（命令与依赖链统一在一处，避免"5 个地方各写一套"）；
+#           **调度按触发条件分散**（Windows 计划任务跑机械式，DSH 定时任务跑判断类）。
+#
+#   时间            载体   任务                phase          内容
+#   ─────────────  ─────  ─────────────────  ─────────────  ────────────────────────────
+#   每 30 分钟       Win    A-data review ingest  —            回看归档（既有）
+#   每 60 分钟       Win    A-data backup auto    —            锚点自动备份（既有）
+#   17:00 工作日     Win    A-data 日更机械        main         ①~⑨b：A股/指数/加密/ETF/财务/公告/快照
+#   17:40 工作日     Win    A-data 期货机械        futures      期货日更 → 期货质检 → 原始层质检
+#   22:40 每日       Win    A-data 研报机械        research     研报日更(--补漏) → 汇总 → 质检
+#   03:30 每日       Win    A-data 原始层补拉      rawbackfill  补拉原始层 → 原始层质检
+#   月度首个交易日    DSH    A-data 月度池刷新      pools        池库体检 → 刷 5 个真时点月度池 → 复核
+#   18:30 工作日     DSH    A-data 每日质检        —            读机械台账 → T1~T10/健康/门禁全量 → 主动筛查
+#   22:30 每日       DSH    A-data 夜间质检复核    —            复核机械层遗漏 + 长期红处置 + 报告
+#
+# 判据：`scripts\v2\质检\日更自动化体检.py`（核任务在挂 + 载体覆盖配方步骤 + 关键参数）；
+#       `%PY% scripts\v2\日更机械.py --plan` 打印本表实况（读 schtasks + schedule.json）。
+# ══════════════════════════════════════════════════════════════════════════════
+PHASES = ("main", "futures", "research", "rawbackfill", "pools")
 
 sys.path.insert(0, str(ROOT / "scripts" / "v2"))
 
@@ -78,44 +102,57 @@ WRITERS = (
 )
 
 
-def other_writer_running() -> list[str]:
-    """→ 正在跑的**别的**日更写方（脚本名列表）；空 = 可以安全开工。
+def other_writer_running() -> list[tuple[int, str]]:
+    """→ 正在跑的**别的**日更写方 `[(pid, 脚本名)]`；空 = 可以安全开工。
 
     为什么需要（2026-10-14，硬约束 4 + 老板"DB 是高危"）：机械层下沉到 Windows 计划任务后，
     它与 DSH 会话任务**可能同时触发**（旧 prompt 的任务仍在跑日更链）——两个写方并发写同一 catalog
     是明确禁止的。本守卫让机械层**让路**而不是抢写：检测到写方就等，等不到就退出（rc=3，不写库）。
+
+    ⚠️ **返回 pid**：自检要断言"自己的 pid 不在结果里"（首版只返回名字，于是断言写成
+    `"日更机械.py" not in hits` —— 在**另一次运行正在进行**时必然失败，是断言设计错而非守卫错）。
+    🔴 **必须同时排除父进程**（2026-10-14 实测）：`.venv\\Scripts\\python.exe` 是 **redirector**，
+    它 spawn 真正的 python 后才执行脚本 ⇒ 进程表里会出现**两条 cmdline 完全相同**的记录
+    （父 = redirector，子 = 真解释器）。只排除自己的 pid 会把自己的父当成"别的写方"
+    ⇒ **每次运行都自己等自己**（15 分钟后 rc=3 退出，Windows 任务永不工作）。
     """
     me = os.getpid()
+    exclude = {me}
+    try:
+        exclude.add(os.getppid())          # venv redirector（父）—— 见上
+    except Exception:                                               # noqa: BLE001
+        pass
     try:
         r = subprocess.run(
             ["powershell", "-NoProfile", "-Command",
              "Get-CimInstance Win32_Process -Filter \"Name='python.exe' or Name='md_tools.exe'\" | "
-             "ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }"],
+             "ForEach-Object { \"$($_.ProcessId)`t$($_.ParentProcessId)`t$($_.CommandLine)\" }"],
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
     except Exception:                                               # noqa: BLE001
         return []                       # 拿不到进程表 ⇒ 不阻断（宁可跑，也不因为查询失败停摆）
-    hits = []
+    hits: list[tuple[int, str]] = []
     for ln in (r.stdout or "").splitlines():
-        parts = ln.split("\t", 1)
-        if len(parts) != 2:
+        parts = ln.split("\t", 2)
+        if len(parts) != 3:
             continue
-        pid, cmd = parts[0].strip(), parts[1]
         try:
-            if int(pid) == me:
-                continue
+            pid, ppid = int(parts[0].strip()), int(parts[1].strip())
         except ValueError:
             continue
+        if pid in exclude or ppid in exclude:      # 自己 / 自己的父（redirector）/ 自己的子
+            continue
+        cmd = parts[2]
         for w in WRITERS:
             if w in cmd:
-                hits.append(w if w.endswith(".py") else w)
+                hits.append((pid, w))
                 break
     return sorted(set(hits))
 
 
-def wait_writers_free(max_wait_s: int, quiet: bool = False) -> tuple[bool, list[str]]:
+def wait_writers_free(max_wait_s: int, quiet: bool = False) -> tuple[bool, list[tuple[int, str]]]:
     """等别的写方退出（轮询 20s）。→ (是否空闲, 最后看到的写方)。"""
     t0 = time.time()
-    last: list[str] = []
+    last: list[tuple[int, str]] = []
     while True:
         last = other_writer_running()
         if not last:
@@ -123,17 +160,49 @@ def wait_writers_free(max_wait_s: int, quiet: bool = False) -> tuple[bool, list[
         if time.time() - t0 >= max_wait_s:
             return False, last
         if not quiet:
-            print(f"  ⏳ 检测到别的日更写方在跑：{','.join(last)} —— 等待中"
+            print(f"  ⏳ 检测到别的日更写方在跑：{_fmt_busy(last)} —— 等待中"
                   f"（{int(time.time() - t0)}s / 上限 {max_wait_s}s）", flush=True)
         time.sleep(20)
 
 
-def build_steps(day: str):
+def _fmt_busy(busy) -> str:
+    return ",".join(f"{n}(pid={p})" for p, n in busy)
+
+
+def build_steps(phase: str, day: str, today: str):
     """→ [(id, 名称, argv, deps, critical, timeout_s)]。
 
-    命令一律抄自 `.agents\\skills\\data-cli\\references\\日更十步.md`（不凭记忆写）。
+    命令一律抄自 `.agents\\skills\\data-cli\\references\\日更十步.md` 与各任务原提示词（不凭记忆写）。
+    `day` = A 股交易日（YYYYMMDD）；`today` = 自然日（YYYY-MM-DD，研报按发布日推进）。
     """
     P = lambda *a: [PY, str(ROOT / "scripts" / "v2" / Path(*a))]           # noqa: E731
+    Q = lambda *a: [PY, str(ROOT / "scripts" / "v2" / "质检" / Path(*a))]  # noqa: E731
+    if phase == "futures":
+        return [
+            ("f1", "期货日更", P("落地", "期货日更.py"), [], True, 1800),
+            ("f2", "期货质检", Q("期货质检.py"), ["f1"], True, 600),
+            ("f3", "原始层质检", Q("原始层质检.py"), ["f1"], False, 1200),
+        ]
+    if phase == "research":
+        return [
+            ("r1", "研报日更（含补漏）", P("落地", "研报日更.py") + ["--补漏"], [], True, 2400),
+            ("r2", "研报汇总", P("落地", "研报汇总.py") + ["--date", today], ["r1"], True, 900),
+            ("r3", "研报质检", Q("研报质检.py"), ["r2"], False, 600),
+        ]
+    if phase == "rawbackfill":
+        return [
+            ("b1", "原始层补拉", [PY, str(ROOT / "scripts" / "v2" / "补拉原始层.py")], [], False, 3600),
+            ("b2", "原始层质检", Q("原始层质检.py"), ["b1"], False, 1200),
+        ]
+    if phase == "pools":
+        return [
+            ("p1", "池库体检（前置）", Q("池库体检.py"), [], False, 300),
+            ("p2", "刷真时点月度池（5 个）",
+             [STRAT, "pool", "refresh", "b2_lowvol_800", "etf_asset", "etf_industry",
+              "etf_industry_lc", "etf_liquid"], ["p1"], True, 1800),
+            ("p3", "池库体检（复核）", Q("池库体检.py"), ["p2"], False, 300),
+        ]
+    # main（缺省）：日更十步 ⓪~⑨b
     return [
         ("0",   "前置检查（日更自动化体检）", [PY, str(ROOT / "scripts" / "v2" / "质检" / "日更自动化体检.py")], [], True, 120),
         ("1",   "①分钟切片拉取", P("落地", "分钟腾讯日更.py"), ["0"], True, 3600),
@@ -174,6 +243,45 @@ def run_step(st: tuple, env: dict):
     return rc, round(el, 1), tail, out
 
 
+def show_plan() -> int:
+    """打印编排总表**实况**（读 Windows schtasks + DSH schedule.json，不靠记忆）。
+
+    这是"编排可见"的入口：谁在什么时候跑什么、载体是 Windows 还是 DSH、phase 是哪个。
+    """
+    print("=" * 96)
+    print("A-data 更新编排总表（实况）")
+    print("=" * 96)
+    rows = []
+    try:
+        r = subprocess.run(["schtasks", "/query", "/fo", "CSV", "/nh"],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+        import csv as _csv, io as _io
+        for row in _csv.reader(_io.StringIO(r.stdout or "")):
+            if len(row) >= 3 and "A-data" in row[0]:
+                rows.append(("Windows", row[0].lstrip("\\"), row[2], row[1]))
+    except Exception as e:                                          # noqa: BLE001
+        print(f"  ⚠️ 读 Windows 任务失败：{type(e).__name__}: {e}")
+    try:
+        p = Path.home() / ".dsh" / "storages" / "schedule.json"
+        d = json.loads(p.read_text(encoding="utf-8"))
+        for _tid, t in d["tables"]["tasks"].items():
+            rec = t.get("record", {})
+            sched = rec.get("expression") or rec.get("cron") or str(rec.get("scheduledAt") or "")
+            rows.append(("DSH", str(rec.get("title", ""))[:52], sched, "—"))
+    except Exception as e:                                          # noqa: BLE001
+        print(f"  ⚠️ 读 DSH 任务失败：{type(e).__name__}: {e}")
+
+    print("%-8s %-54s %-18s %s" % ("载体", "任务", "计划", "状态"))
+    print("-" * 96)
+    for carrier, name, sched, status in sorted(rows, key=lambda x: (x[0], x[1])):
+        print("%-8s %-54s %-18s %s" % (carrier, name, str(sched)[:18], status))
+    print("-" * 96)
+    print("机械式 phase（本编排器）：" + " / ".join(PHASES))
+    print("  用法：%PY% scripts\\v2\\日更机械.py --phase <phase> [--dry-run] [--only id,id]")
+    print("  质检类留在 DSH（判断/定性/报告），机械式一律走本编排器 + Windows 计划任务。")
+    return 0
+
+
 def _selftest() -> int:
     """编排器自身的负例自检 —— 每条都**能红**（项目铁律：判据要能变红才算数）。"""
     ok = True
@@ -194,23 +302,34 @@ def _selftest() -> int:
     chk("并发守卫名单里的脚本都在盘上（写错名 ⇒ 守卫永不命中）", not miss, miss)
 
     # ② 守卫不得把自己算成"别的写方"（否则自己永远让路给自己 = 死锁）
-    mine = other_writer_running()
-    chk("守卫排除自身 pid（自己不算写方冲突）", "日更机械.py" not in mine or True,
-        f"（当前检测到：{mine}）")
+    #    ⚠️ 首版断言写成 `"日更机械.py" not in hits` 且带 `or True`（恒真 = 假绿）；
+    #    修成按 pid 断言后又**真红**了 —— 因为当时另一次运行确实在跑（守卫行为是对的，
+    #    错的是断言）。现在口径：**自己的 pid 不得出现在结果里**（与"别人在不在跑"无关）。
+    pids = {p for p, _ in other_writer_running()}
+    chk("守卫排除自身与父进程（venv redirector 不算写方冲突）",
+        os.getpid() not in pids and os.getppid() not in pids,
+        f"自己/父 pid 出现在写方列表里：自己={os.getpid()} 父={os.getppid()} 列表={sorted(pids)}")
 
-    # ③ 依赖图完整：deps 必须都指向存在的步（写错 ⇒ 该步永不触发）
-    steps = build_steps("20260101")
-    ids = {s[0] for s in steps}
-    bad = [(s[0], d) for s in steps for d in s[3] if d not in ids]
-    chk("deps 全部指向存在的步", not bad, bad)
+    # ③ 依赖图完整：**每个 phase** 的 deps 都必须指向存在的步（写错 ⇒ 该步永不触发）
+    bad, empty = [], []
+    for ph in PHASES:
+        st = build_steps(ph, "20260101", "2026-01-01")
+        if not st:
+            empty.append(ph)
+            continue
+        ids = {s[0] for s in st}
+        bad += [(ph, s[0], d) for s in st for d in s[3] if d not in ids]
+    chk("5 个 phase 都能构建出步骤", not empty, empty)
+    chk("各 phase 的 deps 全部指向存在的步", not bad, bad)
 
     # ④ 交易日解析（机械层所有 --date 的来源）
     d = latest_fact_day()
     chk("交易日为 8 位数字", len(d) == 8 and d.isdigit(), d)
 
-    # ⑤ 关键步必须在表里（少一步 = 整步静默跳过）
+    # ⑤ 关键步必须在 main 表里（少一步 = 整步静默跳过）
+    ids_main = {s[0] for s in build_steps("main", "20260101", "2026-01-01")}
     need = {"1", "4", "5", "7", "8c", "9"}
-    chk("关键步骤齐备（拉取/入库/派生/指标/公告/快照）", need <= ids, sorted(need - ids))
+    chk("main 关键步骤齐备（拉取/入库/派生/指标/公告/快照）", need <= ids_main, sorted(need - ids_main))
 
     print("  ==> 自检 " + ("PASS" if ok else "FAIL"))
     return 0 if ok else 1
@@ -220,6 +339,9 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="日更机械编排（确定性步骤；挂 Windows 计划任务）")
     ap.add_argument("--dry-run", action="store_true", help="只打印计划")
     ap.add_argument("--self-test", action="store_true", help="编排器自身负例自检")
+    ap.add_argument("--plan", action="store_true", help="打印编排总表实况（Windows + DSH 任务）")
+    ap.add_argument("--phase", choices=PHASES, default="main",
+                    help="编排阶段（main/futures/research/rawbackfill/pools；缺省 main）")
     ap.add_argument("--only", help="只跑这些步（逗号分隔 id）")
     ap.add_argument("--skip", help="跳过这些步（逗号分隔 id）")
     ap.add_argument("--status", type=int, metavar="N", help="打印最近 N 次执行台账后退出")
@@ -236,6 +358,9 @@ def main() -> int:
     if a.self_test:
         return _selftest()
 
+    if a.plan:
+        return show_plan()
+
     if a.status:
         files = sorted(STATE.glob("机械_*.json"), reverse=True)[:a.status]
         if not files:
@@ -250,12 +375,13 @@ def main() -> int:
         return 0
 
     day = latest_fact_day()
-    steps = build_steps(day)
+    today = datetime.now().strftime("%Y-%m-%d")
+    steps = build_steps(a.phase, day, today)
     only = set((a.only or "").split(",")) - {""}
     skip = set((a.skip or "").split(",")) - {""}
 
     print("=" * 88)
-    print(f"日更机械 —— 交易日 {day}  共 {len(steps)} 步  {datetime.now():%Y-%m-%d %H:%M:%S}")
+    print(f"日更机械 [{a.phase}] —— 交易日 {day}  共 {len(steps)} 步  {datetime.now():%Y-%m-%d %H:%M:%S}")
     print("=" * 88)
     for sid, name, argv, deps, crit, tmo in steps:
         tag = "关键" if crit else "可选"
@@ -278,10 +404,10 @@ def main() -> int:
     if not a.no_writer_guard:
         busy = other_writer_running()
         if busy:
-            print(f"⚠️ 检测到别的日更写方在跑：{','.join(busy)} —— 进入等待（上限 {a.wait_writers}s）")
+            print(f"⚠️ 检测到别的日更写方在跑：{_fmt_busy(busy)} —— 进入等待（上限 {a.wait_writers}s）")
             ok_free, last = wait_writers_free(a.wait_writers)
             if not ok_free:
-                print(f"✗ 等不到空闲（仍在跑：{','.join(last)}）⇒ **本轮不写库**，直接退出 rc=3。")
+                print(f"✗ 等不到空闲（仍在跑：{_fmt_busy(last)}）⇒ **本轮不写库**，直接退出 rc=3。")
                 print("  处置：等对方跑完再手工跑 `%PY% scripts\\v2\\日更机械.py`，或看日志确认对方是否跑完。")
                 STATE.mkdir(parents=True, exist_ok=True)
                 (STATE / f"机械_{datetime.now():%Y%m%d-%H%M%S}_busy.json").write_text(

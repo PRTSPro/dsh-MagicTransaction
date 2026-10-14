@@ -83,25 +83,58 @@ EXE_SUBCMDS = [
 #    ⇒ 凌晨（03:30）在无人使用系统时把"lake 有、原始层缺"的日子逐域回填。
 #    它同样会**静默消失**（本脚本存在的理由），故一并纳入期望。
 EXPECT_TASKS = [
-    # ⚠️ 2026-10-14：本任务的**标题与职责都改了**（老板定分工）—— 机械式更新下沉 Windows 计划任务
-    #    「A-data 日更机械」，本任务改为**每日质检**（读机械层台账 → T1~T10/健康/门禁全量 → 主动筛查）。
-    #    判据只锚**稳定前缀**（`A-data 每日质检`），不锚易变的副标题。
-    ("A-data 每日质检", "30 17 * * 1-5"),
-    ("夜间复核补跑", "0 22 * * *"),
-    # ⚠️ 前缀要与实际标题一致（`startswith` 匹配）：本任务的标题带 `A-data ` 前缀
-    ("A-data 原始层补拉", "30 3 * * *"),
-    # 🔴 期货域日更（**2026-10-13 接续轮新增**）：起因是**期货日更从来没有挂在任何任务/配方里**
-    #    —— 十步配方里 grep「期货/fut」**零命中**、6 个任务也都不跑它 ⇒ 期货库不会被自动更新。
-    #    而期货源（新浪）**每次只给固定 1023 根**（1m ≈ 4 个交易日）⇒ **当天不跑就永久丢那天的
-    #    1 分钟**（滚动窗口补不回来）。这正是本脚本存在的理由（"脚本在、任务没挂"＝静默停摆）。
-    #    时点 17:50（主任务之后）：夜盘 21:00 起归**下一交易日** ⇒ 17:50 时当天的日线/分钟已完整。
-    ("A-data 期货域日更", "50 17 * * 1-5"),
+    # ⚠️ 2026-10-14：**编排统一**后 DSH 只留质检类（机械式全下沉 Windows 计划任务）。
+    #    DSH 最终 3 个：每日质检 18:30（工作日）· 夜间质检复核 22:30（每日）· 月度池刷新（一次性 at）。
+    #    判据只锚**稳定前缀**，不锚易变的副标题。
+    ("A-data 每日质检", "30 18 * * 1-5"),
+    ("A-data 夜间质检复核", "30 22 * * *"),
+    ("A-data 月度池刷新", None),          # kind=at（一次性），无 cron 表达式
 ]
+
+#: **Windows 计划任务**（机械式更新的载体）—— 2026-10-14 老板定"机械式下沉 Windows"。
+#: 值 = `/TR` 里必须出现的字面量（None = 只要任务在挂）。
+#: 为什么必须核：这类自动化的失效形态是"**任务在、参数被改掉**"或"**脚本改了名、任务照跑但全败**"
+#: （与 ⑤b 同族）；而机械层一旦不跑，**数据就不更新**，质检却可能全绿（它只读已有数据）。
+EXPECT_WIN_TASKS = {
+    "A-data 日更机械": "--phase main",
+    "A-data 期货机械": "--phase futures",
+    "A-data 研报机械": "--phase research",
+    "A-data 原始层补拉": "--phase rawbackfill",
+    "A-data backup auto": None,
+    "A-data review ingest": None,
+}
 #: 每个**独立任务**的提示词里必须点名的脚本（防治"任务在、内容被改空"）——
 #: 与 ⑤b（配方步骤的关键参数）同性质，只是作用在"独立任务"而不是"配方步骤"上。
-TASK_REQUIRED = {
-    "A-data 期货域日更": ["期货日更.py", "期货质检.py", "原始层质检.py"],
-}
+#: 2026-10-14：原「A-data 期货域日更」已下沉 Windows ⇒ 该条随之删除（改由 EXPECT_WIN_TASKS 的
+#: `--phase futures` 参数保证"那一步真被跑到"）。
+TASK_REQUIRED: dict[str, list[str]] = {}
+
+
+def _win_tasks() -> dict[str, str]:
+    """→ {任务名: Task To Run 命令行}（逐个查 `schtasks /query /tn <名> /fo LIST /v`）。
+
+    ⚠️ 默认 `/fo CSV` 只有 3 列（TaskName/Next Run Time/Status），**拿不到 `/TR`**
+    ⇒ 必须用 LIST/verbose 解析 `Task To Run:`（判据要核的是"参数有没有被改掉"）。
+    """
+    out: dict[str, str] = {}
+    for name in EXPECT_WIN_TASKS:
+        try:
+            r = subprocess.run(["schtasks", "/query", "/tn", name, "/fo", "LIST", "/v"],
+                               capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=60)
+        except Exception:                                           # noqa: BLE001
+            continue
+        txt = (r.stdout or "")
+        if r.returncode != 0 or "TaskName" not in txt:
+            out[name] = ""                      # 不存在（或查不到）⇒ 空串，由判据报"未挂载"
+            continue
+        for ln in txt.splitlines():
+            if ln.strip().startswith("Task To Run:"):
+                out[name] = ln.split(":", 1)[1].strip()
+                break
+        else:
+            out[name] = ""
+    return out
 
 
 def _run(cmd: list[str]) -> tuple[int, str]:
@@ -176,10 +209,15 @@ def main() -> int:
         except Exception as e:  # noqa: BLE001
             fails.append("④ DSH 任务存储解析失败：%s" % e)
         for name, expr in EXPECT_TASKS:
-            hit = [t for t in tasks if _spec_of(t) == expr]
+            # `expr=None` ⇒ 只核"任务在挂"（月度 `kind=at` 的一次性任务没有 cron 表达式）
+            if expr is None:
+                hit = [t for t in tasks if str(t.get("title", "")).startswith(name)]
+            else:
+                hit = [t for t in tasks if _spec_of(t) == expr]
             if not hit:
-                fails.append("④ 未挂载「%s」（期望 `%s`）—— 用 schedule_create 重建" % (name, expr))
-            elif not hit[0].get("sessionId_placeholder") and not any(
+                fails.append("④ 未挂载「%s」%s —— 用 schedule_create 重建"
+                             % (name, "" if expr is None else "（期望 `%s`）" % expr))
+            elif expr is not None and not any(
                     t.get("title", "").startswith(name) for t in hit):
                 fails.append("④ 「%s」标题不符（实得 %s）" % (name, hit[0].get("title")))
         for t in tasks:
@@ -294,6 +332,24 @@ def main() -> int:
         fails.append("⑤b 关键参数缺失（步骤在、参数不在 = 静默降级）："
                      + "；".join(param_missing))
     info["step_param_missing"] = param_missing
+
+    # ⑦ **Windows 计划任务**（机械式更新的载体，2026-10-14 老板定"机械式下沉 Windows"）
+    #    判据：任务必须**在挂**且 `/TR` 里带着期望的 phase 参数 —— 防两类失效：
+    #    ① 任务被删/被禁（机械层静默停摆 ⇒ 数据不更新，而质检只读旧数据、可能全绿）；
+    #    ② 任务在、参数被改掉（跑错 phase ⇒ 有的域永远不更新）。
+    win = _win_tasks()
+    win_bad = []
+    for name, must in EXPECT_WIN_TASKS.items():
+        tr = win.get(name, "")
+        if not tr:
+            win_bad.append(f"{name}：未挂载（或查不到）")
+        elif must and must not in tr:
+            win_bad.append(f"{name}：Task To Run 缺 `{must}`（实得 `{tr[:70]}`）")
+    if win_bad:
+        fails.append("⑦ Windows 机械任务不齐（机械式更新会静默停摆，而质检看不出来）：\n     "
+                     + "\n     ".join(win_bad))
+    info["win_tasks"] = {k: (v[:80] if v else None) for k, v in win.items()}
+    info["win_task_bad"] = win_bad
 
     if as_json:
         print(json.dumps({"ok": not fails, "schema": 1, "data": info, "failures": fails},
