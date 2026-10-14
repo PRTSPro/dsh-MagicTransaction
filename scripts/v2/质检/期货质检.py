@@ -102,28 +102,29 @@ def f2_unique(con) -> tuple[str, str, list[str]]:
     return ("FAIL" if bad else "PASS"), ("键唯一" if not bad else "; ".join(bad)), bad
 
 
-def _expected_td(ts, open_days: set[str]) -> str | None:
+def _expected_td(ts, days: list, open_set: set) -> str | None:
     """按**修正后**的口径算期望 trading_day（与 scripts\\v2\\期货规则.py::Calendar.trading_day 同构）。
 
     🔴 2026-10-14（深度审查 FUT-DOMAIN-01）：原判据把 band=2（hour<6）一律要求 `tds == d`，
     而**跨零点夜盘的尾巴**（周五夜盘的周六 00:xx、长假期次晨）本就该归"下一个开市日"——
     落地代码、口径正本、质检判据三处复述同一错规则，于是"按正本修反而被判红"。
+    ⚠️ 性能：`days`/`open_set` 由调用方**预排好一次**传入（首版在函数内 sorted(open_days)
+    被逐行调用 ⇒ 31 万行 × 排序，实测该域从 ~3s 涨到 184s）。
     """
+    import bisect
     d = ts.strftime("%Y%m%d") if hasattr(ts, "strftime") else str(ts)[:10].replace("-", "")
     h = ts.hour if hasattr(ts, "hour") else int(str(ts)[11:13])
-    days = sorted(open_days)
-    nxt = next((x for x in days if x > d), None)
+    i = bisect.bisect_right(days, d)          # days[i-1] = 最近一个 < d 的开市日
     if h >= 18:
-        return nxt
+        return days[i] if i < len(days) else None
     if h < 6:
-        prev = None
-        for x in days:
-            if x < d:
-                prev = x
-            else:
-                break
-        return next((x for x in days if x > prev), None) if prev else None
-    return d if d in open_days else None
+        # 凌晨 bar 归"上一个开市日所开的那场夜盘" ⇒ 最近一个 < d 的开市日：
+        #   周一 00:30（周五夜盘尾巴）→ 周五 → 归周一；周六 00:30 → 周五 → 归周一；
+        #   周二 00:30 → 周一 → 归周二。
+        # ⚠️ 首版在这里绕了两步（next_open(prev)）⇒ 实测把 2026-10-12 00:00 判成 20261013；
+        #    库内数据其实是**对的**（PB2611 trading_day=20261012 的 ts 覆盖 10-09 21:01 ~ 10-12 15:00）。
+        return days[i - 1] if i > 0 else None
+    return d if d in open_set else None
 
 
 def f3_trading_day(con, open_days: set[str]) -> tuple[str, str, list[str]]:
@@ -135,13 +136,23 @@ def f3_trading_day(con, open_days: set[str]) -> tuple[str, str, list[str]]:
     """).fetchall()
     bad: list[str] = []
     cnt = {1: 0, 2: 0, 3: 0}
+    # ⚠️ 预排一次（31 万行逐行排序会把该域从 ~3s 拖到 184s —— 2026-10-14 实测）
+    days = sorted(open_days)
     for sym, freq, ts, td, band in rows:
         cnt[int(band)] += 1
         tds = td.strftime("%Y%m%d") if hasattr(td, "strftime") else str(td)[:10].replace("-", "")
         if tds not in open_days:
             bad.append(f"{sym}/{freq}/{ts}: trading_day {tds} 不是开市日")
             continue
-        want = _expected_td(ts, open_days)
+        # ⚠️ 日线单列一支：`fut_kline` 的日线 bar 用**当日 00:00:00** 作 ts（日线约定），
+        # hour<6 会把它误判成"跨零点夜盘"（2026-10-14 修 FUT-DOMAIN-01 时实测踩到：
+        # B0.DCE/1d 的 ts 与 trading_day 同日却报"跨零点夜盘应归次日"）。日线判据 = 两者同日。
+        if freq == "1d":
+            d1 = ts.strftime("%Y%m%d") if hasattr(ts, "strftime") else str(ts)[:10].replace("-", "")
+            if tds != d1:
+                bad.append(f"{sym}/{freq}/{ts}: 日线 trading_day 应等于该日，实为 {tds}")
+            continue
+        want = _expected_td(ts, days, open_days)
         if want is not None and tds != want:
             band_name = {1: "夜盘", 2: "跨零点夜盘", 3: "日盘"}[int(band)]
             bad.append(f"{sym}/{freq}/{ts}: {band_name}应归 {want}，实为 {tds}")
