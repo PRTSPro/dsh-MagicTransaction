@@ -504,6 +504,8 @@ def main() -> int:
                     help="关掉并发守卫（**只在确认无并发风险时用**；默认必须开）")
     ap.add_argument("--force", action="store_true",
                     help="忽略月度守卫（`--phase pools` 在非月初交易日也跑）")
+    ap.add_argument("--ignore-memory", action="store_true",
+                    help="忽略内存红线前置自检（**只在确认机器状态可控时用**；默认必须过 85% 红线）")
     ap.add_argument("--json", action="store_true")
     try:
         a = ap.parse_args()
@@ -560,6 +562,25 @@ def main() -> int:
     if a.dry_run:
         print("\n（--dry-run：未执行）")
         return 0
+
+    # 🔴 2026-10-14 新增：**内存红线前置自检**（老板定的顶层约束：任何操作不得让内存 >85%）。
+    # 为什么放在"要真跑了"这个点：dry-run/plan/status 不干活，没必要拦；而真跑日更会起
+    # 一串重子进程（加密日更/期货日更/研报 PDF 抽取…），内存已超限时硬跑 = 把机器推到
+    # 不可控（DuckDB 退化成溢写、子进程被 OOM 杀 → 会表现成"某步莫名 rc≠0"）。
+    # 判据与 `scripts\v2\内存守卫.py` 同源（一处口径）；`--ignore-memory` 是显式逃生门。
+    if not a.ignore_memory:
+        from 内存守卫 import judge, mem
+        m = mem()
+        ok, why = judge(m, 85.0, 0.0)
+        print(f"内存自检：占用 {m['used_pct']:.1f}% / 红线 85%（可用 {m['avail_gb']:.1f} GB）"
+              f"{' ✓' if ok else ' ✗'}")
+        if not ok:
+            print("  ✗ 内存已超红线 ⇒ **不启动日更**（不是数据问题，是机器状态问题）")
+            for w in why:
+                print("     -", w)
+            print("  处置：① 等占用降下来再跑 ② 查是谁在吃内存（长任务/子代理/无界扫描）"
+                  "③ 确认要硬跑：加 --ignore-memory（留痕，别当默认）")
+            return 1
 
     # 统一日志（老板要求"更新都要留有可查的日志"）：与其它脚本同契约，进 logs\
     try:

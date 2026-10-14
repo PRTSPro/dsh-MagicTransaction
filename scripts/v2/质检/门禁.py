@@ -44,6 +44,12 @@ ROOT = Path(r"E:\A-data")
 
 # (域名, 命令 argv 额外部分, cwd, 说明, 是否属"快档")
 GATES = [
+    # 2026-10-14 新增：**第 37 域「内存红线」**（老板定的顶层约束：任何操作不得让系统内存 >85%）。
+    # 为什么进门前判：内存超限时**后续任何域的结果都不可信**（DuckDB 会退化成溢写/被 OOM 杀，
+    # 判据可能假绿或假红）—— 所以它必须是**第一个**跑的域，红了就该停在这里查内存，别读后面的结论。
+    # ⚠️ 它不是"资源统计"：rc=1 即表示"现在不该跑重活"（fail-fast），处置见脚本自带的三个出路。
+    ("内存红线（占用 ≤85%）", [str(ROOT / "scripts" / "v2" / "内存守卫.py"), "--check"],
+     str(ROOT / "scripts" / "v2"), "任何操作不得让系统内存 >85%（老板 2026-10-14 定，全系统适用）", True),
     ("数据层质检 T1~T10", [str(ROOT / "scripts" / "v2" / "质检" / "run_all.py"), "--no-archive"],
      str(ROOT / "scripts" / "v2" / "质检"), "结构/对账/质量/因子/业务/指标/指数/缺口/口径/统计", False),
     ("池库体检", [str(ROOT / "scripts" / "v2" / "质检" / "池库体检.py")],
@@ -336,6 +342,8 @@ def main() -> int:
     ap.add_argument("--fail-on-warn", action="store_true",
                     help="把「有域报 WARN」也当失败（默认只标注不红）")
     ap.add_argument("--only", help="只跑名字含该子串的域（如 --only 策略）")
+    ap.add_argument("--timeout", type=int, default=1800, metavar="SEC",
+                    help="单个域的超时秒数（缺省 1800；超时判 rc=124，不再无限等）")
     try:
         a = ap.parse_args()
     except SystemExit as e:
@@ -355,25 +363,40 @@ def main() -> int:
     rows, warned, failed = [], [], []
     for name, argv, cwd, why in picked:
         t0 = time.time()
-        r = subprocess.run([PY] + argv, capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", cwd=cwd,
-                           # 子进程也钉 UTF-8（2026-10-02 交付评估）：`tests/run_all.py`
-                           # 汇总行同样打印 `✓`，默认 GBK 下会崩 ⇒ 本域**假红**
-                           # （实测门禁同款调用 rc=1 + UnicodeEncodeError，而套件本身全绿）。
-                           env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+        # 🔴 2026-10-14 加超时（起因：实测门禁在「Rust 四环 test」卡死 22 分钟、
+        # CPU 零增长，而我当时误判成"卡死"并 kill 掉 —— 复盘发现真相是**慢**（策略层套件
+        # 120s + 机械任务在并发争 I/O）。但"卡住无输出且无退出"这种形态必须能被区分出来：
+        # 现在超时即判 rc=124（与 Unix timeout 同约定）+ 显式文案，**不再无限等**。
+        # 缺省 1800s：够覆盖实测最慢的域（原始层质检 ~180s、期货质检 184s→3.3s、策略层 120s），
+        # 又远小于"挂死到没人管"。可用 --timeout 覆盖。
+        try:
+            r = subprocess.run([PY] + argv, capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", cwd=cwd, timeout=a.timeout,
+                               # 子进程也钉 UTF-8（2026-10-02 交付评估）：`tests/run_all.py`
+                               # 汇总行同样打印 `✓`，默认 GBK 下会崩 ⇒ 本域**假红**
+                               # （实测门禁同款调用 rc=1 + UnicodeEncodeError，而套件本身全绿）。
+                               env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+            rc, out_all = r.returncode, (r.stdout or "") + (r.stderr or "")
+        except subprocess.TimeoutExpired as e:
+            rc = 124
+            out_all = ((e.stdout or b"").decode("utf-8", "replace") if isinstance(e.stdout, bytes)
+                       else (e.stdout or "")) + \
+                      ((e.stderr or b"").decode("utf-8", "replace") if isinstance(e.stderr, bytes)
+                       else (e.stderr or ""))
+            out_all += (f"\n⏱ 超时 {a.timeout}s 未退出（rc=124）—— 该域**没跑完**，"
+                        f"不是通过；查它是不是卡在子进程/网络等待，或 --timeout 放宽")
         el = time.time() - t0
-        out_all = (r.stdout or "") + (r.stderr or "")
         tail = [ln.strip() for ln in out_all.splitlines() if ln.strip()][-1:] or ["（无输出）"]
         has_warn, has_skip = scan_verdict(out_all)
-        rows.append((name, r.returncode, round(el, 1), why, tail[0][:90], has_warn, has_skip))
+        rows.append((name, rc, round(el, 1), why, tail[0][:90], has_warn, has_skip))
         # 统一日志：逐域一条结构化事件（谁跑多久、rc 几、WARN/SKIP 判读、尾行）
         # —— 人读表已由 tee 收进日志，这条让它能被 日志.py stats/grep 按域直接筛（域级耗时对比）
         # quiet=True：人读表已由 tee 收进日志，这条只为机器侧按域筛（别污染门禁的人读表格）
-        _LOG.event("gate.domain", f"{name} rc={r.returncode}", quiet=True,
-                   rc=r.returncode, seconds=round(el, 1), warn=has_warn, skip=has_skip, why=why,
+        _LOG.event("gate.domain", f"{name} rc={rc}", quiet=True,
+                   rc=rc, seconds=round(el, 1), warn=has_warn, skip=has_skip, why=why,
                    tail=tail[0][:200])
-        if r.returncode != 0:
-            failed.append((name, r.returncode, out_all))
+        if rc != 0:
+            failed.append((name, rc, out_all))
         elif has_warn:
             warned.append(name)
 
