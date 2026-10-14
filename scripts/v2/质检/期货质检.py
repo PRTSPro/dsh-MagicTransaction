@@ -102,6 +102,30 @@ def f2_unique(con) -> tuple[str, str, list[str]]:
     return ("FAIL" if bad else "PASS"), ("键唯一" if not bad else "; ".join(bad)), bad
 
 
+def _expected_td(ts, open_days: set[str]) -> str | None:
+    """按**修正后**的口径算期望 trading_day（与 scripts\\v2\\期货规则.py::Calendar.trading_day 同构）。
+
+    🔴 2026-10-14（深度审查 FUT-DOMAIN-01）：原判据把 band=2（hour<6）一律要求 `tds == d`，
+    而**跨零点夜盘的尾巴**（周五夜盘的周六 00:xx、长假期次晨）本就该归"下一个开市日"——
+    落地代码、口径正本、质检判据三处复述同一错规则，于是"按正本修反而被判红"。
+    """
+    d = ts.strftime("%Y%m%d") if hasattr(ts, "strftime") else str(ts)[:10].replace("-", "")
+    h = ts.hour if hasattr(ts, "hour") else int(str(ts)[11:13])
+    days = sorted(open_days)
+    nxt = next((x for x in days if x > d), None)
+    if h >= 18:
+        return nxt
+    if h < 6:
+        prev = None
+        for x in days:
+            if x < d:
+                prev = x
+            else:
+                break
+        return next((x for x in days if x > prev), None) if prev else None
+    return d if d in open_days else None
+
+
 def f3_trading_day(con, open_days: set[str]) -> tuple[str, str, list[str]]:
     """夜盘归属：**本域最容易错且最贵的一条**（错一天 = 前视一天）。"""
     rows = con.execute("""
@@ -113,14 +137,14 @@ def f3_trading_day(con, open_days: set[str]) -> tuple[str, str, list[str]]:
     cnt = {1: 0, 2: 0, 3: 0}
     for sym, freq, ts, td, band in rows:
         cnt[int(band)] += 1
-        d = ts.strftime("%Y%m%d") if hasattr(ts, "strftime") else str(ts)[:10].replace("-", "")
         tds = td.strftime("%Y%m%d") if hasattr(td, "strftime") else str(td)[:10].replace("-", "")
         if tds not in open_days:
             bad.append(f"{sym}/{freq}/{ts}: trading_day {tds} 不是开市日")
-        elif int(band) == 1 and not tds > d:
-            bad.append(f"{sym}/{freq}/{ts}: 夜盘应归**下一**交易日，实为 {tds}")
-        elif int(band) in (2, 3) and tds != d:
-            bad.append(f"{sym}/{freq}/{ts}: 日盘/跨零点夜盘应归当日，实为 {tds}")
+            continue
+        want = _expected_td(ts, open_days)
+        if want is not None and tds != want:
+            band_name = {1: "夜盘", 2: "跨零点夜盘", 3: "日盘"}[int(band)]
+            bad.append(f"{sym}/{freq}/{ts}: {band_name}应归 {want}，实为 {tds}")
         if len(bad) >= 5:
             break
     det = f"夜盘 {cnt[1]} / 跨零点 {cnt[2]} / 日盘 {cnt[3]}"

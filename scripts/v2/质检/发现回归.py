@@ -37,6 +37,16 @@ import re
 import sys
 from pathlib import Path
 
+# stdout/stderr 强制 UTF-8（2026-10-12 起全仓质检脚本同款；与 _common.py 的教训一致）：
+# Windows 管道/重定向下默认 locale(cp936) ⇒ 打印 ✓/✗ 会在判据之前 UnicodeEncodeError 崩掉，
+# 而 rc=1 会被读成"判据判红"= 假红（2026-10-14 深度审查 DELTA-SCRIPTS-01 / TEST-EFFICACY-01）。
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+    except Exception:  # noqa: BLE001
+        pass
+
+
 ROOT = Path(r"E:\A-data")
 LEDGER = ROOT / ".agents" / "state" / "发现台账.jsonl"
 STATES = ("open", "still", "changed", "stale", "fixed")
@@ -91,12 +101,29 @@ def block_fingerprint(path: Path, symbol: str, window: int = 400) -> tuple[str |
         f"{path.name}:{start + 1}-{end}"
 
 
+# ------------------------------------------------------------------ 位置解析
+#: location 可能带补充说明（如 `apps\strategy\sources.py:865（对照 apps\...）`）——
+#: **不要用末尾锚定** `$`：那会让整串被当文件路径 → "文件不存在" → 静默跳过（2026-10-14 实锤：
+#: 16 条新发现里 13 条因此补不上基线指纹，而 --baseline 只打印"补 0 条"不报错）。
+LOC_RX = re.compile(r"^(.*?):(\d+)")
+
+
+def split_location(loc: str) -> tuple[str, int | None]:
+    """`路径:行号（补充说明…）` → (路径, 行号)。路径统一成反斜杠。"""
+    m = LOC_RX.match(loc or "")
+    if not m:
+        return (loc or "").replace("/", "\\"), None
+    return m.group(1).replace("/", "\\"), int(m.group(2))
+
+
 # ------------------------------------------------------------------ 台账 IO
 def load_ledger() -> list[dict]:
     if not LEDGER.exists():
         return []
     rows = []
-    for i, ln in enumerate(LEDGER.read_text(encoding="utf-8").splitlines(), 1):
+    # ⚠️ utf-8-sig：带 BOM 的台账若按 utf-8 读，首行 JSON 解析失败会被"跳过坏行"静默吃掉
+    # ⇒ 整个台账被当空台账、rc=0 静默行事（2026-10-14 深度审查 TEST-EFFICACY-02 实锤）
+    for i, ln in enumerate(LEDGER.read_text(encoding="utf-8-sig").splitlines(), 1):
         ln = ln.strip()
         if not ln or ln.startswith("//"):
             continue
@@ -123,9 +150,7 @@ def check(rows: list[dict], only: str | None):
         if only and r.get("state") != only:
             continue
         rec = dict(r)
-        loc = r.get("location") or ""
-        m = re.match(r"^(.*?):(\d+)(?:-\d+)?$", loc)
-        rel = (m.group(1) if m else loc).replace("/", "\\")
+        rel, _ln = split_location(r.get("location") or "")
         p = ROOT / rel if rel else None
         sym = r.get("symbol") or ""
         if p is None or not sym:
@@ -208,13 +233,13 @@ def cmd_set(rows: list[dict], fid: str, state: str, note: str | None, fp: str | 
 def cmd_baseline(rows: list[dict]) -> int:
     """给缺 fingerprint 的记录补基线指纹（**只补空，不覆盖已签字的值**）。"""
     n = 0
+    miss = []
     for r in rows:
         if r.get("fingerprint"):
             continue
-        loc = r.get("location") or ""
-        m = re.match(r"^(.*?):(\d+)(?:-\d+)?$", loc)
-        rel = (m.group(1) if m else loc).replace("/", "\\")
+        rel, _ln = split_location(r.get("location") or "")
         if not rel or not r.get("symbol"):
+            miss.append(f"{r.get('id')}: 缺 location/symbol")
             continue
         fp, why = block_fingerprint(ROOT / rel, r["symbol"])
         if fp:
@@ -222,9 +247,16 @@ def cmd_baseline(rows: list[dict]) -> int:
             r["fingerprint_at"] = __import__("datetime").date.today().isoformat()
             n += 1
             print(f"  + {r['id']} {fp}  ({why})")
+        else:
+            miss.append(f"{r.get('id')}: {why}（锚：{rel} / {r['symbol']}）")
     save_ledger(rows)
     print(f"补基线指纹 {n} 条")
-    return 0
+    if miss:
+        # ⚠️ 静默跳过 = 台账永远补不上基线而没人知道 ⇒ 必须点名（2026-10-14 实锤）
+        print(f"⚠️ {len(miss)} 条**没能补上**（要修锚或改 location）：")
+        for x in miss:
+            print("   -", x)
+    return 1 if miss else 0
 
 
 def main(argv=None) -> int:

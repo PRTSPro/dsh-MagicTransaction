@@ -15,14 +15,38 @@
       "authority_note": "LAKES 注册项 10 条，其中 bt 已退役（catalog 不存在）⇒ 在役 9：biz/fin/idx/pools/ind/crypto/ann/rep/fut",
       "measured": "2026-10-14",
       "claims": [
-        {"file": "AGENTS.md", "pattern": "(在役|在册)[^。\\n]{0,14}(个)?\\s*lake|[0-9一二三四五六七八九十]+\\s*个\\s*在役", "mode": "exact"},
-        {"file": ".agents/docs/关键路径与数据规格.md", "pattern": "在役[^。\\n]{0,14}(个)?\\s*lake|[0-9一二三四五六七八九十]+\\s*个\\s*在役", "mode": "exact"},
-        {"file": ".agents/docs/备份体系.md", "pattern": "在役[^。\\n]{0,14}(个)?\\s*lake|[0-9一二三四五六七八九十]+\\s*个\\s*在役", "mode": "exact"},
-        {"file": "README.md", "pattern": "在役[^。\\n]{0,14}(个)?\\s*lake|[0-9一二三四五六七八九十]+\\s*个\\s*在役", "mode": "exact"}
+        {
+          "file": "AGENTS.md",
+          "pattern": "(在役|在册)[^。\\n]{0,14}(个)?\\s*lake|[0-9一二三四五六七八九十]+\\s*个\\s*在役",
+          "mode": "exact"
+        },
+        {
+          "file": ".agents/docs/关键路径与数据规格.md",
+          "pattern": "在役[^。\\n]{0,14}(个)?\\s*lake|[0-9一二三四五六七八九十]+\\s*个\\s*在役",
+          "mode": "exact"
+        },
+        {
+          "file": ".agents/docs/备份体系.md",
+          "pattern": "在役[^。\\n]{0,14}(个)?\\s*lake|[0-9一二三四五六七八九十]+\\s*个\\s*在役",
+          "mode": "exact"
+        },
+        {
+          "file": "README.md",
+          "pattern": "在役[^。\\n]{0,14}(个)?\\s*lake|[0-9一二三四五六七八九十]+\\s*个\\s*在役",
+          "mode": "exact"
+        }
       ],
       "known_legit": [
         "备份体系.md 记录历史时点的『当时在役 5 lake / 2026-10-02 起为 6 个』—— 历史说明，不是漂移",
-        "备份体系.md『条目 0（在役库全 lake 化后仓库已无单体库）』—— 同名不同义，指的是单体库条目数"
+        "备份体系.md『条目 0（在役库全 lake 化后仓库已无单体库）』—— 同名不同义，指的是单体库条目数",
+        "「第 7 个在役库」（公告库加入时的序号，历史陈述）",
+        "「第 8 个在役库」（研报库加入时的序号，历史陈述）",
+        "「在役第 6 个 lake」（加密库加入时的序号，历史陈述）",
+        "「在役第 7 个 lake」/「在役第 8 个 lake」（各自加入时的序号，历史陈述）",
+        "「在役 7 个 lake 全部随 light 档」旧口径转述（同句含『现行是』时为旧记）",
+        "「6 个在役 lake 挂载」（2026-10-05 时点的恢复演练结论，历史陈述）",
+        "「条目 0」（同名不同义：指单体库条目数，不是 lake 数）",
+        "「条目 0」（同名不同义：指『单体库条目数』=0，不是 lake 数）"
       ],
       "history": "2026-10-11 记为「停在 6、共 26 处」；2026-10-14 实测仍不一致：`在役 7 个 lake` 42 处/13 文件、`在役 7 库` 8 处、`在役 8 个 lake` 5 处、`在役九个` 1 处、`八个在役 lake` 1 处 —— 其中 7/8 均为旧值"
     },
@@ -42,8 +66,16 @@
       "authority_note": "2026-10-14 实测 47 行输出 ⇒ 45 池；文档多处仍写 44（2026-10-11 值）",
       "measured": "2026-10-14",
       "claims": [
-        {"file": ".agents/docs/关键路径与数据规格.md", "pattern": "在役\\s*\\d+\\s*池", "mode": "exact"},
-        {"file": "AGENTS.md", "pattern": "在役\\s*\\d+\\s*池", "mode": "exact"}
+        {
+          "file": ".agents/docs/关键路径与数据规格.md",
+          "pattern": "在役\\s*\\d+\\s*池",
+          "mode": "exact"
+        },
+        {
+          "file": "AGENTS.md",
+          "pattern": "在役\\s*\\d+\\s*池",
+          "mode": "exact"
+        }
       ],
       "known_legit": [
         "『首批 etf_all/etf_liquid/etf_industry』等池名枚举不是计数，模式已用『在役 N 池』限定"
@@ -74,8 +106,16 @@
       "authority_note": "三处口径已统一（AGENTS.md / 技能体检.py / 技能体系.md）；历史上曾出现 ≤100 / 120 两种写法",
       "measured": "2026-10-14",
       "claims": [
-        {"file": "AGENTS.md", "pattern": "上限\\s*\\d+\\s*行", "mode": "exact"},
-        {"file": ".agents/docs/技能体系.md", "pattern": "上限\\s*\\d+\\s*行", "mode": "exact"}
+        {
+          "file": "AGENTS.md",
+          "pattern": "上限\\s*\\d+\\s*行",
+          "mode": "exact"
+        },
+        {
+          "file": ".agents/docs/技能体系.md",
+          "pattern": "上限\\s*\\d+\\s*行",
+          "mode": "exact"
+        }
       ]
     },
     "xdxr事件行数": {

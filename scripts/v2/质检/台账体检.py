@@ -27,6 +27,16 @@ import re
 import sys
 from pathlib import Path
 
+# stdout/stderr 强制 UTF-8（2026-10-12 起全仓质检脚本同款；与 _common.py 的教训一致）：
+# Windows 管道/重定向下默认 locale(cp936) ⇒ 打印 ✓/✗ 会在判据之前 UnicodeEncodeError 崩掉，
+# 而 rc=1 会被读成"判据判红"= 假红（2026-10-14 深度审查 DELTA-SCRIPTS-01 / TEST-EFFICACY-01）。
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+    except Exception:  # noqa: BLE001
+        pass
+
+
 ROOT = Path(r"E:\A-data")
 FACTS = ROOT / ".agents" / "state" / "事实台账.json"
 FINDINGS = ROOT / ".agents" / "state" / "发现台账.jsonl"
@@ -41,7 +51,7 @@ def check_facts() -> list[str]:
     if not FACTS.exists():
         return [f"事实台账不存在：{FACTS}"]
     try:
-        d = json.loads(FACTS.read_text(encoding="utf-8"))
+        d = json.loads(FACTS.read_text(encoding="utf-8-sig"))   # 带 BOM 也认（同 TEST-EFFICACY-02）
     except json.JSONDecodeError as e:
         return [f"事实台账不是合法 JSON：{e}"]
     if int(d.get("_schema", 0)) != 1:
@@ -103,10 +113,12 @@ def check_findings() -> list[str]:
         if r.get("symbol") and not r.get("fingerprint"):
             bad.append(f"{pre}: 有 symbol 却无 fingerprint → 先跑 `发现回归.py --baseline` 补基线")
         loc = r.get("location") or ""
-        m = re.match(r"^(.*?):(\d+)", loc)
         if not loc:
             bad.append(f"{pre}: 缺 location")
         else:
+            # ⚠️ 不要末尾锚定：location 允许带补充说明（`file.py:12（对照 …）`）——
+            # 末尾锚定会让整串被当路径 → 假报"指针腐烂"（2026-10-14 实锤）
+            m = re.match(r"^(.*?):(\d+)", loc)
             rel = (m.group(1) if m else loc).replace("/", "\\")
             p = ROOT / rel
             if not p.exists():

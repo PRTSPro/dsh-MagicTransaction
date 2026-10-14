@@ -1,6 +1,6 @@
 ---
 name: backup-cli
-description: A-data 整仓快照备份与灾备手册(E:\A-data → G:\A-data_snapshots)。本技能应在用户要求"备份/打个快照/快照备份/灾备/容灾"、"数据变了吗/有没有备份/上次备份是什么时候/备份落后了吗"、"自动备份/定时备份/hook/计划任务/一改数据就备份"、"恢复/恢复演练/灾难恢复/回滚到某时刻/快照能不能用"、"核验快照/verify 不过/快照坏了吗"、"清理旧快照/prune/空间不够/空间水位/G 盘快照"、"锚点/anchor/锚点变了"、"硬链接去重/为什么实拷这么小",或提到 md_tools backup、backup snapshot·list·prune·verify·restore·anchor·auto·hook、_snapshot.json、_COMPLETE、保留策略、快照硬链接边界时使用。日更十步本身(⑨ 步挂在序列哪里、怎么跑日更/补数据)走 data-cli;在役 7 个 lake 的数据语义与查询走 data-cli;回测/股票池/策略文件分别走 backtest-cli/pool-cli/strategy-dev。
+description: A-data 整仓快照备份与灾备手册(E:\A-data → G:\A-data_snapshots)。本技能应在用户要求"备份/打个快照/快照备份/灾备/容灾"、"数据变了吗/有没有备份/上次备份是什么时候/备份落后了吗"、"自动备份/定时备份/hook/计划任务/一改数据就备份"、"恢复/恢复演练/灾难恢复/回滚到某时刻/快照能不能用"、"核验快照/verify 不过/快照坏了吗"、"清理旧快照/prune/空间不够/空间水位/G 盘快照"、"锚点/anchor/锚点变了"、"硬链接去重/为什么实拷这么小",或提到 md_tools backup、backup snapshot·list·prune·verify·restore·anchor·auto·hook、_snapshot.json、_COMPLETE、保留策略、快照硬链接边界时使用。日更十步本身(⑨ 步挂在序列哪里、怎么跑日更/补数据)走 data-cli;在役 9 个 lake 的数据语义与查询走 data-cli;回测/股票池/策略文件分别走 backtest-cli/pool-cli/strategy-dev。
 whenToUse: '当用户说「备份/快照/灾备/恢复/恢复演练/自动备份/hook/锚点/anchor/有没有备份/数据变了吗/G 盘快照/空间水位/硬链接去重/verify/prune/快照占用」等,或 Agent 要驱动 md_tools backup 八个子命令(snapshot|list|prune|verify|restore|anchor|auto|hook)、判读快照清单与核验结果、设计恢复步骤、排查"自动备份怎么没跑"时。'
 ---
 
@@ -25,7 +25,7 @@ whenToUse: '当用户说「备份/快照/灾备/恢复/恢复演练/自动备份
    ⚠ 历史坑:`anchor`/`auto`/`hook` 曾误发到人读通道 **stderr**(`2>$null` 就把 JSON 丢了),已统一;
    解析时取 stdout 最后一行以 `{` 开头者即可,保险起见可 `2>&1` 合并(兼容老二进制)。
    `auto` 真打快照时是**转调 `snapshot`**:给的是**清单本体、没有 `action` 字段**(看 `data.stamp`)。
-3. **档位现状(2026-09-29 修正;2026-10-05 起 7 个)**:**在役 7 个 lake(biz/fin/idx/pools/ind/crypto/ann)全部随 light 档**,
+3. **档位现状(2026-09-29 修正;2026-10-05 起 7 个)**:**在役 9 个 lake(biz/fin/idx/pools/ind/crypto/ann)全部随 light 档**,
    `full` 目前**与 light 等同**。`ducklake_bt` 已于 2026-09-29 **退役删除**(注册项暂留、目录不存在 →
    **新快照不再含 bt**;历史快照内仍有其数据)。配置两套语义极易混:
    **`EXCLUDE_PREFIXES` = 任何档都不进**(`.venv`/`_tmp`/`scripts/md_tools/target`/`parquet_v2_test`/
@@ -42,7 +42,7 @@ whenToUse: '当用户说「备份/快照/灾备/恢复/恢复演练/自动备份
    **2026-09-30 起有 CLI**:`backup restore <stamp> [--to DIR] [--yes] [--verify] [--rewrite-catalog] [--dry-run]`
    —— 只增不删、覆盖在役仓库须 `--yes`、`--rewrite-catalog` 改写**副本** catalog 的
    `ducklake_metadata.data_path`(源快照不动)。**先 `--dry-run` 看计划**。
-6. **`anchor` 只反映"数据层变化"**(**在役 7 个 lake** 的 catalog 快照水位 + `bt`(注册项暂留,
+6. **`anchor` 只反映"数据层变化"**(**在役 9 个 lake** 的 catalog 快照水位 + `bt`(注册项暂留,
    目录已删 → **恒输出 `-1/-1`**,优雅降级) + **`parquet_v2` 全量**(2026-09-29 扩维:
    补上 `adj_factor`/财务九表/补写历史月份这类"不动 1min 最新月"的写入) + 事实层最新月细节 + 元数据目录),
    **不含代码/文档/工作区** → 纯改代码文档**不会**触发 `auto` 打快照(要保就手动 `snapshot`)。

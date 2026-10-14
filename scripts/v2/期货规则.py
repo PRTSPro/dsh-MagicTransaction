@@ -78,10 +78,27 @@ class Calendar:
         return None
 
     def trading_day(self, ts: datetime) -> str | None:
-        r"""bar 时刻 → 交易日（夜盘归下一交易日）。非开市日返回 None（调用方丢弃）。"""
+        r"""bar 时刻 → 交易日（夜盘归下一交易日）。非开市日返回 None（调用方丢弃）。
+
+        🔴 **跨零点夜盘尾巴（2026-10-14 深度审查 FUT-DOMAIN-01 修）**：
+        原实现 `hour<6` 分支只在"自然日=开市日"时才给 trading_day，否则返回 None ⇒
+        **周五夜盘的 00:00–收盘段被整段静默丢弃**（实测：原始层 PB2611 有 68 条周六
+        2026-10-10 00:01–01:00 真实成交，账本记 `drop:non_trading=56`，库内周六行数 0）。
+        正确口径：**凌晨 bar 属于"上一个开市日所开的那场夜盘"** ⇒ 归属
+        `next_open(上一个开市日)`；周六 00:30 → next_open(周五)=周一，长假期次晨同理。
+        """
         d = ts.strftime("%Y%m%d")
         if ts.hour >= 18:
             return self.next_open(d)
+        if ts.hour < 6:
+            # 找"严格早于该自然日的最近一个开市日" = 本场夜盘的起始日
+            prev = None
+            for x in self.days:
+                if x < d:
+                    prev = x
+                else:
+                    break
+            return self.next_open(prev) if prev else None
         return d if self.is_open(d) else None
 
     def window(self, end: str, n: int) -> list[str]:

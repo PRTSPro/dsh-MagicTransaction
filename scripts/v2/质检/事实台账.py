@@ -31,6 +31,16 @@ import subprocess
 import sys
 from pathlib import Path
 
+# stdout/stderr 强制 UTF-8（2026-10-12 起全仓质检脚本同款；与 _common.py 的教训一致）：
+# Windows 管道/重定向下默认 locale(cp936) ⇒ 打印 ✓/✗ 会在判据之前 UnicodeEncodeError 崩掉，
+# 而 rc=1 会被读成"判据判红"= 假红（2026-10-14 深度审查 DELTA-SCRIPTS-01 / TEST-EFFICACY-01）。
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+    except Exception:  # noqa: BLE001
+        pass
+
+
 ROOT = Path(r"E:\A-data")
 LEDGER = ROOT / ".agents" / "state" / "事实台账.json"
 PY = str(ROOT / ".venv" / "Scripts" / "python.exe")
@@ -100,13 +110,37 @@ def iter_docs():
             yield p
 
 
+#: 显式历史/对照标记词 —— 只有上下文里**真的出现**这些词，才认它是"合法旧值"。
+#: ⚠️ 为什么不用 known_legit 说明里的任意词（2026-10-14 实锤）：那会把"当时在役"这类
+#: 泛词拿去子串匹配，结果 **38 处被降噪、其中大半是真漂移** ⇒ 判据被我自己放松了。
+#: 现在的规则：标记词（严） + known_legit 里**带引号的原文片段**（人工指定的精确串）。
+LEGIT_MARKERS = ("当时", "历史", "此前", "原写", "原记", "旧值", "旧记", "曾", "追溯", "当时口径", "登记")
+
+
+def _legit_hit(spec: dict, ctx: str) -> bool:
+    """上下文是否命中「合法旧值」判据（严格版）。
+
+    设计取舍：宁可漏降噪（多报几条让人判）也不能过宽（把真漂移吞掉）。
+    人工指定的精确串写法：在 known_legit 条目里用「」或 " " 包住片段，例如
+      "记录历史时点的「当时在役 5 lake」—— 历史说明，不是漂移"
+    其中「」内的片段按**原文**匹配上下文。
+    """
+    for k in (spec.get("known_legit") or []):
+        for quoted in re.findall(r"[「“\"]([^」”\"]{4,})[」”\"]", k):
+            if quoted in ctx:
+                return True
+        if any(mk in ctx for mk in LEGIT_MARKERS):
+            return True
+    return False
+
+
 def scan_fact(key: str, spec: dict, docs=None):
-    """返回 (rows, n_pattern_hit)：rows = [{'file','line','text','parsed','ok'}]"""
+    """返回 (rows, n_pattern_hit, n_legit)：rows = [{'file','line','text','parsed','ok','legit'}]"""
     want = spec.get("value")
     claims = spec.get("claims") or []
-    rows, n_hit = [], 0
+    rows, n_hit, n_legit = [], 0, 0
     if want is None:
-        return rows, n_hit
+        return rows, n_hit, n_legit
     for c in claims:
         cfile = (ROOT / c["file"]).resolve() if c.get("file") else None
         pat = re.compile(c["pattern"])
@@ -132,9 +166,13 @@ def scan_fact(key: str, spec: dict, docs=None):
                         rel = str(p.relative_to(ROOT))
                     except ValueError:
                         rel = str(p)
+                    ok = (got == want)
+                    legit = (not ok) and _legit_hit(spec, ctx)
+                    if legit:
+                        n_legit += 1
                     rows.append({"file": rel, "line": i, "text": ctx.strip(),
-                                 "parsed": got, "ok": (got == want)})
-    return rows, n_hit
+                                 "parsed": got, "ok": ok, "legit": legit})
+    return rows, n_hit, n_legit
 
 
 # --------------------------------------------------------------------------- 重测权威源
@@ -204,23 +242,26 @@ def cmd_check(d: dict) -> int:
 
 def cmd_drift(d: dict, only=None, as_json=False) -> int:
     keys = [only] if only else list(d["facts"])
-    report, drift_n, hit_n = {}, 0, 0
+    report, drift_n, hit_n, legit_n = {}, 0, 0, 0
     for k in keys:
         s = fact_value(d, k)
-        rows, n_hit = scan_fact(k, s)
+        rows, n_hit, n_legit = scan_fact(k, s)
         hit_n += n_hit
-        bad = [r for r in rows if not r["ok"]]
+        legit_n += n_legit
+        bad = [r for r in rows if not r["ok"] and not r.get("legit")]
+        legit_rows = [r for r in rows if r.get("legit")]
         # 自然增长类：不判漂移，只提示命中数
         if s.get("decay") == "grows":
-            report[k] = {"value": s.get("value"), "hits": n_hit, "drift": [],
+            report[k] = {"value": s.get("value"), "hits": n_hit, "drift": [], "n_legit": n_legit,
                          "note": "自然增长类，不判漂移"}
             continue
         drift_n += len(bad)
-        report[k] = {"value": s.get("value"), "hits": n_hit, "drift": bad,
-                     "no_pattern_hit": n_hit == 0}
+        report[k] = {"value": s.get("value"), "hits": n_hit, "drift": bad, "n_legit": n_legit,
+                     "legit": legit_rows, "no_pattern_hit": n_hit == 0}
     if as_json:
         print(json.dumps({"schema": 1, "ledger": str(LEDGER), "n_drift": drift_n,
-                          "n_pattern_hit": hit_n, "facts": report}, ensure_ascii=False, indent=2))
+                          "n_pattern_hit": hit_n, "n_legit": legit_n, "facts": report},
+                         ensure_ascii=False, indent=2))
         return 1 if drift_n else 0
 
     print(f"文案漂移扫描（台账 {LEDGER}）")
@@ -232,9 +273,11 @@ def cmd_drift(d: dict, only=None, as_json=False) -> int:
             print(f"  ? {k} = {r['value']}  ⚠️ 模式未命中任何处 —— 先怀疑声明模式过期，不是『没有漂移』")
             continue
         if not r["drift"]:
-            print(f"  ✓ {k} = {r['value']}  命中 {r['hits']} 处，全部同值")
+            tail = f"，另有 {r['n_legit']} 处已登记为合法旧值（known_legit，未计入漂移）" if r.get("n_legit") else ""
+            print(f"  ✓ {k} = {r['value']}  命中 {r['hits']} 处，全部同值{tail}")
             continue
-        print(f"  ✗ {k} = {r['value']}  命中 {r['hits']} 处，其中 **{len(r['drift'])} 处不同值**：")
+        print(f"  ✗ {k} = {r['value']}  命中 {r['hits']} 处，其中 **{len(r['drift'])} 处不同值**"
+              + (f"（另有 {r['n_legit']} 处已登记为合法旧值）" if r.get("n_legit") else "") + "：")
         seen = set()
         for x in r["drift"]:
             sig = (x["file"], x["line"], x["parsed"])
@@ -242,8 +285,11 @@ def cmd_drift(d: dict, only=None, as_json=False) -> int:
                 continue
             seen.add(sig)
             print(f"       {x['file']}:{x['line']}  写的是 {x['parsed']!r}   ← {x['text'][:90]}")
+        for x in (r.get("legit") or [])[:3]:
+            print(f"       （合法旧值，已降噪）{x['file']}:{x['line']} 写的是 {x['parsed']!r}")
     print(f"\n判读：{'**有漂移，逐个改到与台账同值**' if drift_n else '无漂移'}"
-          "（合法旧值 / 历史说明 的命中请人工判一次，并在台账该条的 history 里说明）")
+          + (f"；另有 {legit_n} 处按 known_legit 降噪（在报告里点名，不是静默吞）" if legit_n else "")
+          + "\n      合法旧值/历史说明判完后**写进台账该条的 known_legit**（否则下次还会报出来）")
     return 1 if drift_n else 0
 
 
