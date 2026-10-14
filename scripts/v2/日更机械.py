@@ -45,6 +45,7 @@ PY = str(ROOT / ".venv" / "Scripts" / "python.exe")
 MDT = str(ROOT / "scripts" / "md_tools" / "target" / "release" / "md_tools.exe")
 STRAT = str(ROOT / "scripts" / "md_tools" / "target" / "release" / "strategy.exe")
 STATE = ROOT / "_state" / "日更"
+LOCK = STATE / ".mech.lock"          # 写锁（硬约束 4：同一时刻只能有一个机械层在写库）
 
 # ══════════════════════════════════════════════════════════════════════════════
 # 编排总表（2026-10-14 老板定："统一好、安排好"）
@@ -67,7 +68,7 @@ STATE = ROOT / "_state" / "日更"
 # 判据：`scripts\v2\质检\日更自动化体检.py`（核任务在挂 + 载体覆盖配方步骤 + 关键参数）；
 #       `%PY% scripts\v2\日更机械.py --plan` 打印本表实况（读 schtasks + schedule.json）。
 # ══════════════════════════════════════════════════════════════════════════════
-PHASES = ("main", "futures", "research", "rawbackfill", "pools")
+PHASES = ("main", "crypto", "futures", "research", "rawbackfill", "pools")
 
 sys.path.insert(0, str(ROOT / "scripts" / "v2"))
 
@@ -165,6 +166,75 @@ def wait_writers_free(max_wait_s: int, quiet: bool = False) -> tuple[bool, list[
         time.sleep(20)
 
 
+def _month_first_trading_day() -> bool:
+    """今天是否**本月第一个交易日** —— `--phase pools` 的月度守卫。
+
+    为什么需要：月度池刷新只在"月初首个交易日"有意义（5 个真时点月度池延长覆盖），
+    而 Windows 的 `/SC MONTHLY /D 1` 只能表达"每月 1 日"（1 日可能放假）。
+    拿不到日历时**不阻断**（池刷新幂等，空跑无害）—— 宁可跑一次也不因查询失败停摆。
+    """
+    try:
+        import 交易日历 as CAL
+        days = CAL.open_days(CAL.read_calendar())
+    except Exception:                                               # noqa: BLE001
+        return True
+    today = datetime.now().strftime("%Y%m%d")
+    same = sorted(d for d in days if d[:6] == today[:6])
+    return bool(same) and same[0] == today
+
+
+def _pid_alive(pid: int) -> bool:
+    """进程是否还活着（tasklist 查询；失败返回 True = 保守当活着，不抢锁）。"""
+    if pid <= 0:
+        return False
+    try:
+        r = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=30)
+        return str(pid) in (r.stdout or "")
+    except Exception:                                               # noqa: BLE001
+        return True
+
+
+def acquire_lock(phase: str) -> tuple[bool, str]:
+    """**文件锁**（硬约束 4 的 fail-closed 守卫）→ (是否拿到, 说明)。
+
+    为什么必须加（2026-10-14 实测事故）：进程表扫描在"由 schtasks 启动的会话"里会失败，
+    而原实现**失败即放行**（fail-open）⇒ 09:00 的 `--phase crypto` 与 08:29 的 main 实例
+    **并发写同一 lake**，报 `_duckdb.TransactionException: cannot rollback - no transaction is active`。
+    ⇒ 现在改成**文件锁为主 + 进程表为辅**：锁不依赖任何外部命令，能拿到就说明"只有我在跑"。
+    残锁处理：pid 不活、或超过 2 小时 ⇒ 视为残锁清掉（崩溃不会永久堵死）。
+    """
+    STATE.mkdir(parents=True, exist_ok=True)
+    if LOCK.exists():
+        pid, started = 0, 0.0
+        try:
+            d = json.loads(LOCK.read_text(encoding="utf-8"))
+            pid, started = int(d.get("pid", 0)), float(d.get("t", 0))
+        except Exception:                                           # noqa: BLE001
+            pass
+        age = time.time() - started if started else 1e9
+        if pid and age < 7200 and _pid_alive(pid):
+            return False, f"锁被 pid={pid} 持有（已 {int(age / 60)} 分钟）"
+        try:
+            LOCK.unlink()                                           # 残锁 ⇒ 清掉
+        except Exception:                                           # noqa: BLE001
+            pass
+    LOCK.write_text(json.dumps({"pid": os.getpid(), "t": time.time(), "phase": phase},
+                               ensure_ascii=False), encoding="utf-8")
+    return True, ""
+
+
+def release_lock() -> None:
+    """只在锁**是自己持有**时删（防止误删别人的锁）。"""
+    try:
+        d = json.loads(LOCK.read_text(encoding="utf-8"))
+        if int(d.get("pid", 0)) == os.getpid():
+            LOCK.unlink()
+    except Exception:                                               # noqa: BLE001
+        pass
+
+
 def _fmt_busy(busy) -> str:
     return ",".join(f"{n}(pid={p})" for p, n in busy)
 
@@ -177,6 +247,19 @@ def build_steps(phase: str, day: str, today: str):
     """
     P = lambda *a: [PY, str(ROOT / "scripts" / "v2" / Path(*a))]           # noqa: E731
     Q = lambda *a: [PY, str(ROOT / "scripts" / "v2" / "质检" / Path(*a))]  # noqa: E731
+    if phase == "crypto":
+        # 加密**独立成 phase**（2026-10-14 老板要求"频率快一点，比如一个小时一次"）：
+        #   · 24h 连续交易（UTC 日，与 A 股交易日正交）+ 自有源/自有 lake/自有日历 ⇒ 与 A 股链零依赖；
+        #   · 528 只 × 5 周期 × 6 数据集**单轮跑不完是设计允许的**（--budget 到点优雅退出、
+        #     import_log 记 fail、下一轮按 symbol×freq 续跑）⇒ 高频跑正好让它滚动推进；
+        #   · 持仓量/多空比/主动买卖量**交易所只保留最近 30 天** ⇒ 跑得越勤越不漏。
+        # budget 取 1200s（20 分钟）：留足余量给下一小时的窗口，避免与下一轮自己重叠。
+        return [
+            ("c1", "加密日更（滚动续跑）",
+             P("落地", "加密日更.py") + ["--symbols", "all", "--budget", "1200", "--pause", "0.15"],
+             [], False, 1500),
+            ("c2", "加密质检（离线）", Q("加密质检.py"), ["c1"], False, 300),
+        ]
     if phase == "futures":
         return [
             ("f1", "期货日更", P("落地", "期货日更.py"), [], True, 1800),
@@ -212,7 +295,8 @@ def build_steps(phase: str, day: str, today: str):
         ("5",   "⑤派生频率落地", P("落地", "派生频率落地.py"), ["4"], True, 1800),
         ("5g",  "⑤门禁 T5", [PY, str(ROOT / "scripts" / "v2" / "质检" / "run_all.py"), "--only", "T5", "--no-archive"], ["5"], True, 600),
         ("6",   "⑥指数日线", P("落地", "指数日线腾讯.py"), ["1"], False, 900),
-        ("6b",  "⑥b加密日更", P("落地", "加密日更.py") + ["--symbols", "all", "--budget", "1500", "--pause", "0.15"], [], False, 2400),
+        # ⚠️ ⑥b 加密**已移出 main**（2026-10-14）：它现在独立成 `--phase crypto` + 每小时 Windows 任务
+        #    （老板要求"频率快一点"）。留在 main 里会变成"两处各跑一遍"= 并发写同一 lake。
         ("6c",  "⑥c ETF 日线", P("落地", "ETF日更.py"), [], False, 1200),
         ("7",   "⑦指标 day", [MDT, "build-ind", "--freq", "day", "--date", day], ["5g"], True, 1800),
         ("7b",  "⑦指标 30min", [MDT, "build-ind", "--freq", "30min", "--date", day], ["7"], True, 1800),
@@ -331,6 +415,18 @@ def _selftest() -> int:
     need = {"1", "4", "5", "7", "8c", "9"}
     chk("main 关键步骤齐备（拉取/入库/派生/指标/公告/快照）", need <= ids_main, sorted(need - ids_main))
 
+    # ⑥ 写锁的排他性（硬约束 4 的核心判据）—— 能红：锁形同虚设时 got2 会是 True
+    got1, why1 = acquire_lock("selftest")
+    if not got1:
+        print(f"  [SKIP] 写锁排他性（锁当前被别人持有：{why1}）")
+    else:
+        got2, _ = acquire_lock("selftest")          # 同一进程再拿 ⇒ 必须被挡住
+        release_lock()
+        got3, why3 = acquire_lock("selftest")       # 释放后应能重拿
+        release_lock()
+        chk("写锁排他（重复获取必须失败）", got2 is False, "第二次获取竟然成功 = 锁形同虚设")
+        chk("写锁可释放后重拿", got3 is True, why3)
+
     print("  ==> 自检 " + ("PASS" if ok else "FAIL"))
     return 0 if ok else 1
 
@@ -349,6 +445,8 @@ def main() -> int:
                     help="检测到别的日更写方时最多等多久（缺省 900s；0 = 不等待直接退出）")
     ap.add_argument("--no-writer-guard", action="store_true",
                     help="关掉并发守卫（**只在确认无并发风险时用**；默认必须开）")
+    ap.add_argument("--force", action="store_true",
+                    help="忽略月度守卫（`--phase pools` 在非月初交易日也跑）")
     ap.add_argument("--json", action="store_true")
     try:
         a = ap.parse_args()
@@ -376,6 +474,14 @@ def main() -> int:
 
     day = latest_fact_day()
     today = datetime.now().strftime("%Y-%m-%d")
+
+    # 月度守卫：`--phase pools` 只在"本月首个交易日"跑（Windows 的 /SC MONTHLY /D 1 表达不了
+    # "1 日可能放假"这件事）。
+    if a.phase == "pools" and not a.force and not _month_first_trading_day():
+        print(f"今天（{datetime.now():%Y-%m-%d}）不是本月首个交易日 ⇒ `--phase pools` 跳过。")
+        print("  月度池刷新只在月初首个交易日有意义；确需强制：加 --force。")
+        return 0
+
     steps = build_steps(a.phase, day, today)
     only = set((a.only or "").split(",")) - {""}
     skip = set((a.skip or "").split(",")) - {""}
@@ -400,22 +506,29 @@ def main() -> int:
     except Exception:                                               # noqa: BLE001
         LOG = None
 
-    # 并发守卫（硬约束 4）：机械层与 DSH 会话任务可能同时触发 ⇒ **让路不抢写**。
+    # 并发守卫（硬约束 4）：机械层与别的实例/DSH 会话任务可能同时触发 ⇒ **让路不抢写**。
+    # 双判据：① **文件锁**（不依赖外部命令，fail-closed）② 进程表（抓 DSH 任务跑的写库脚本）。
     if not a.no_writer_guard:
+        got, why = acquire_lock(a.phase)
+        if not got:
+            print(f"⚠️ {why} —— 进入等待（上限 {a.wait_writers}s）")
+            ok_free, last = wait_writers_free(a.wait_writers)
+            got, why = acquire_lock(a.phase) if ok_free else (False, why)
+        if not got:
+            busy = other_writer_running()
+            print(f"✗ 等不到空闲（{why}；进程表：{_fmt_busy(busy) or '空'}）⇒ **本轮不写库**，退出 rc=3。")
+            print("  处置：等对方跑完再手工跑 `%PY% scripts\\v2\\日更机械.py --phase <名>`。")
+            STATE.mkdir(parents=True, exist_ok=True)
+            (STATE / f"机械_{a.phase}_{datetime.now():%Y%m%d-%H%M%S}_busy.json").write_text(
+                json.dumps({"schema": 1, "verdict": "SKIP(busy)", "started": datetime.now().isoformat(),
+                            "day": day, "phase": a.phase, "steps": [], "elapsed_s": 0,
+                            "failed": [], "busy": busy, "why": why}, ensure_ascii=False, indent=1),
+                encoding="utf-8")
+            return 3
         busy = other_writer_running()
         if busy:
-            print(f"⚠️ 检测到别的日更写方在跑：{_fmt_busy(busy)} —— 进入等待（上限 {a.wait_writers}s）")
-            ok_free, last = wait_writers_free(a.wait_writers)
-            if not ok_free:
-                print(f"✗ 等不到空闲（仍在跑：{_fmt_busy(last)}）⇒ **本轮不写库**，直接退出 rc=3。")
-                print("  处置：等对方跑完再手工跑 `%PY% scripts\\v2\\日更机械.py`，或看日志确认对方是否跑完。")
-                STATE.mkdir(parents=True, exist_ok=True)
-                (STATE / f"机械_{datetime.now():%Y%m%d-%H%M%S}_busy.json").write_text(
-                    json.dumps({"schema": 1, "verdict": "SKIP(busy)", "started": datetime.now().isoformat(),
-                                "day": day, "steps": [], "elapsed_s": 0, "failed": [],
-                                "busy": last}, ensure_ascii=False, indent=1), encoding="utf-8")
-                return 3
-            print("  ✓ 对方已退出，继续。")
+            print(f"⚠️ 进程表显示别的写方在跑：{_fmt_busy(busy)} —— 但锁在我手上，继续。")
+        print("  ✓ 拿到写锁（本轮独占）")
 
     env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
     started = datetime.now()
@@ -455,13 +568,14 @@ def main() -> int:
     elapsed = round(time.time() - t_all, 1)
     hard = [s["id"] for s in results if s["state"] == "fail"]
     verdict = "PASS" if not hard else "FAIL"
+    release_lock()                      # 写锁：本轮结束即放（残锁 2 小时后自动清）
     STATE.mkdir(parents=True, exist_ok=True)
     stamp = started.strftime("%Y%m%d-%H%M%S")
-    doc = {"schema": 1, "started": started.isoformat(), "day": day, "verdict": verdict,
-           "elapsed_s": elapsed, "steps": results,
+    doc = {"schema": 1, "started": started.isoformat(), "day": day, "phase": a.phase,
+           "verdict": verdict, "elapsed_s": elapsed, "steps": results,
            "failed": hard, "ok": sorted(done_ok)}
-    (STATE / f"机械_{stamp}.json").write_text(json.dumps(doc, ensure_ascii=False, indent=1),
-                                              encoding="utf-8")
+    (STATE / f"机械_{a.phase}_{stamp}.json").write_text(json.dumps(doc, ensure_ascii=False, indent=1),
+                                                        encoding="utf-8")
 
     print("\n" + "=" * 88)
     print(f"结论 {verdict}：成功 {len(done_ok)} / 失败 {len(hard)} / 共 {len(results)} 步，耗时 {elapsed}s")
@@ -474,6 +588,11 @@ def main() -> int:
     if a.json:
         print(json.dumps({"schema": 1, "ok": not hard, "command": "日更机械",
                           "data": doc}, ensure_ascii=False))
+    if LOG:
+        try:
+            LOG.done(0 if not hard else 1)      # 日志契约：正常收尾（否则每次留 run.abort WARN）
+        except Exception:                                           # noqa: BLE001
+            pass
     return 1 if hard else 0
 
 

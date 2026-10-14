@@ -83,12 +83,11 @@ EXE_SUBCMDS = [
 #    ⇒ 凌晨（03:30）在无人使用系统时把"lake 有、原始层缺"的日子逐域回填。
 #    它同样会**静默消失**（本脚本存在的理由），故一并纳入期望。
 EXPECT_TASKS = [
-    # ⚠️ 2026-10-14：**编排统一**后 DSH 只留质检类（机械式全下沉 Windows 计划任务）。
-    #    DSH 最终 3 个：每日质检 18:30（工作日）· 夜间质检复核 22:30（每日）· 月度池刷新（一次性 at）。
-    #    判据只锚**稳定前缀**，不锚易变的副标题。
-    ("A-data 每日质检", "30 18 * * 1-5"),
-    ("A-data 夜间质检复核", "30 22 * * *"),
-    ("A-data 月度池刷新", None),          # kind=at（一次性），无 cron 表达式
+    # ⚠️ 2026-10-14（老板："DSH 的自动化任务有点太多了"）：**收敛到 1 个**。
+    #    机械式全下沉 Windows（8 个任务，见 EXPECT_WIN_TASKS）；DSH 只留当天唯一一道质检。
+    #    23:00 这个时点是为了覆盖当天全部机械层（main 17:00 / futures 17:40 / crypto 每小时 /
+    #    research 22:40）。判据只锚**稳定前缀**，不锚易变的副标题。
+    ("A-data 每日质检", "0 23 * * *"),
 ]
 
 #: **Windows 计划任务**（机械式更新的载体）—— 2026-10-14 老板定"机械式下沉 Windows"。
@@ -97,9 +96,11 @@ EXPECT_TASKS = [
 #: （与 ⑤b 同族）；而机械层一旦不跑，**数据就不更新**，质检却可能全绿（它只读已有数据）。
 EXPECT_WIN_TASKS = {
     "A-data 日更机械": "--phase main",
+    "A-data 加密机械": "--phase crypto",        # 每小时（24h 交易，滚动续跑）
     "A-data 期货机械": "--phase futures",
     "A-data 研报机械": "--phase research",
     "A-data 原始层补拉": "--phase rawbackfill",
+    "A-data 月度池刷新": "--phase pools",        # 每月 1 日（脚本内判"本月首个交易日"）
     "A-data backup auto": None,
     "A-data review ingest": None,
 }
