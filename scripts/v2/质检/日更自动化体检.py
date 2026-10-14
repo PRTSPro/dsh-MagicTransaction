@@ -24,6 +24,8 @@ import os
 import pathlib
 import subprocess
 import sys
+import time          # 2026-10-15：`_win_tasks()` 的重试用 `time.sleep` —— fb487ce 加了重试却没 import，
+                    # 潜伏 NameError（被门禁「未定义名检查」域抓到）。判据：该域 ✓0；且带重试的路径真能跑。
 
 ROOT = pathlib.Path(r"E:\A-data")
 PY = ROOT / ".venv" / "Scripts" / "python.exe"
