@@ -697,7 +697,7 @@ def land_symbol_meta(con, http, symbols: list) -> dict:
                 ",".join("?" * len(symbols)) + ")", list(symbols), n)
     mark(con, "symbol_meta", "*", now.date(), n, "ok", int((time.time() - t) * 1000))
     log(f"  symbol_meta → {n} 个标的（请求 {len(symbols)} 只，已写后核对）")
-    return {"ok": 1, "skipped": 0, "failed": 0, "rows": n}
+    return {"ok": 1, "skipped": 0, "failed": 0, "deferred": 0, "rows": n}
 
 
 # ---------------------------------------------------------------- 主流程
@@ -720,6 +720,21 @@ def _budget_gate(http, done: int, total: int) -> tuple:
     if http.left() > 0:
         return False, 0
     return True, max(0, total - done)
+
+
+def _fmt_ds_line(agg: dict) -> str:
+    """**单个数据集**的收尾日志行（纯函数，自检可喂各种 agg 形状）。
+
+    🔴 为什么单独抽函数 + 一律 `.get(..., 0)`（2026-10-15 实测事故，就在本函数抽出前）：
+    `agg` 有**两种形状** —— 主循环给的是 `{"ok","skipped","failed","deferred","rows"}`，
+    而 `land_symbol_meta()` 返回的是**它自己的** `{"ok","skipped","failed","rows"}`（无 `deferred`）。
+    直接 `agg['deferred']` ⇒ 跑到 symbol_meta 这一步就 `KeyError: 'deferred'` ⇒
+    **整轮 rc=3 崩**（实测 07:00 轮：前 4 个数据集跑完、968s 处崩在这一行）。
+    ⇒ 键必须**带缺省**读；且这个形状差异要有自检兜住（见 self_test 的 `_fmt_ds_line` 用例）。
+    """
+    return (f"ok={agg.get('ok', 0)} skipped={agg.get('skipped', 0)} "
+            f"failed={agg.get('failed', 0)} deferred={agg.get('deferred', 0)} "
+            f"rows={agg.get('rows', 0)} ({agg.get('elapsed_s', 0)}s)")
 
 
 def sort_by_watermark(pairs: list) -> list:
@@ -869,6 +884,27 @@ def self_test() -> int:
         print("  ✗ Q9 改了入参（sort_by_watermark 必须无副作用）")
     else:
         print("  ✓ Q9 不改入参")
+
+    # ── 两种 agg 形状都必须能格式化（2026-10-15 实测 KeyError 事故的回归）──────────────
+    # 负例：`land_symbol_meta()` 的返回**没有** `deferred` 键 ⇒ 直接下标就 KeyError ⇒ 整轮 rc=3 崩。
+    for name, shape, want in [
+        ("symbol_meta 形状（无 deferred 键）不许抛",
+         {"ok": 1, "skipped": 0, "failed": 0, "rows": 525}, "deferred=0"),
+        ("主循环形状（有 deferred）",
+         {"ok": 120, "skipped": 240, "failed": 0, "deferred": 2, "rows": 41296,
+          "elapsed_s": 240.7}, "deferred=2"),
+        ("空 dict 也不许抛", {}, "deferred=0"),
+    ]:
+        try:
+            line = _fmt_ds_line(shape)
+            if want not in line:
+                ok = False
+                print(f"  ✗ {name}：实得 {line!r}")
+            else:
+                print(f"  ✓ {name}")
+        except Exception as ex:                                         # noqa: BLE001
+            ok = False
+            print(f"  ✗ {name}：抛了 {type(ex).__name__}: {ex}")
 
     print("自检：全部通过" if ok else "自检：**有失败**")
     return 0 if ok else 1
@@ -1053,15 +1089,13 @@ def main(argv: list) -> int:
         summary["deferred_total"] = summary.get("deferred_total", 0) + agg.get("deferred", 0)
         if agg.get("budget_exhausted"):
             # 如实报"没跑完"，与"失败"分开 —— 否则看日志的人分不清"源坏了"与"时间不够"
-            log(f"[{ds}] ok={agg['ok']} skipped={agg['skipped']} "
-                f"failed={agg['failed']} deferred={agg['deferred']} rows={agg['rows']} ({agg['elapsed_s']}s) "
-                f"⏱ 预算窗口耗尽 ⇒ 剩余 {agg['pending']} 个标的**未跑**（下一轮续跑；"
+            log(f"[{ds}] {_fmt_ds_line(agg)} "
+                f"⏱ 预算窗口耗尽 ⇒ 剩余 {agg.get('pending', 0)} 个标的**未跑**（下一轮续跑；"
                 f"这不是失败，别再按失败排查）")
             summary.setdefault("pending_total", 0)
             summary["pending_total"] += agg["pending"]
         else:
-            log(f"[{ds}] ok={agg['ok']} skipped={agg['skipped']} "
-                f"failed={agg['failed']} deferred={agg['deferred']} rows={agg['rows']} ({agg['elapsed_s']}s)")
+            log(f"[{ds}] {_fmt_ds_line(agg)}")
 
     con.close()
     summary["elapsed_s"] = round(time.time() - _t0, 1)
