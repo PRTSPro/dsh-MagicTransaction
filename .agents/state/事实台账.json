@@ -55,7 +55,7 @@
       "unit": "个",
       "authority": "%PY% -c \"import re,pathlib;print(len(re.findall(r'^\\\\s{4}\\\\(\\\\s*[\\\"\\']([^\\\"\\']+)[\\\"\\']\\\\s*,\\\\s*\\\\[', pathlib.Path(r'E:/A-data/scripts/v2/质检/门禁.py').read_text(encoding='utf-8'), re.M)))\"（或直接看门禁输出末行「覆盖：N 个域」）",
       "authority_note": "门禁自身不硬编码域数（门禁.py:400 用 len(rows)）—— 文档凡写死域数即过期风险点，宜改为『以输出为准』",
-      "measured": 37,
+      "measured": "2026-10-14",
       "claims": [
         {
           "file": "AGENTS.md",
@@ -78,8 +78,7 @@
           "pattern": "门禁\\.py --fast\\`?\\（(\\d+)\\s*域"
         }
       ],
-      "history": "10-11 报告记『14/15/18/19/20/21 六种说法』；10-13 实测 34；2026-10-14 10:38 实测 36（--fast）",
-      "measured_at": "2026-10-14"
+      "history": "10-11 报告记『14/15/18/19/20/21 六种说法』；10-13 实测 34；2026-10-14 10:38 实测 36（--fast）"
     },
     "池数": {
       "value": 45,
