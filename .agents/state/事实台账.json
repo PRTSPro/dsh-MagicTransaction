@@ -113,11 +113,12 @@
       "coverage_note": "技能清单以『名字枚举』形式书写，没有可靠的数字锚 → 本事实**不做数字扫描**，靠 .agents\\README.md 与 AGENTS.md 两处清单逐名对照（属人工判据）"
     },
     "git跟踪md数": {
-      "value": 128,
+      "value": 131,
       "unit": "篇",
       "authority": "git -c core.quotePath=false ls-files '*.md'",
-      "authority_note": "doc-sync 的分工与工作量估算基准；2026-10-02 文档同步曾记『97 篇』",
+      "authority_note": "doc-sync 的分工与工作量估算基准；2026-10-02 文档同步曾记『97 篇』，2026-10-14 上午记 128 篇",
       "measured": "2026-10-14",
+      "decay": "grows",
       "claims": []
     },
     "SKILL行数上限": {

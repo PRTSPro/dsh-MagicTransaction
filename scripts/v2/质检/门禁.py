@@ -137,7 +137,7 @@ GATES = [
     ("因子组合层", [str(ROOT / "scripts" / "v2" / "质检" / "因子组合层.py")],
      str(ROOT / "scripts" / "v2" / "质检"),
      "组合层旗标/10 列齐备/尾部剔除生效/中性化自证/越界 fail-closed（正反例，~30s）", True),
-    ("策略层测试（10 套件）", [str(ROOT / "apps" / "strategy" / "tests" / "run_all.py")],
+    ("策略层测试（17 套件）", [str(ROOT / "apps" / "strategy" / "tests" / "run_all.py")],
      str(ROOT / "apps" / "strategy" / "tests"),
      "core/manage/universe/loop/reports/crypto/crypto_xcheck/crypto_manage/ashare_xcheck/backtest", True),
     ("Rust 四环 test", [str(ROOT / "scripts" / "md_tools" / "build.py"), "test", "--release"],
