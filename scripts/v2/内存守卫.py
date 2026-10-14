@@ -69,6 +69,23 @@ def judge(m: dict, limit: float, require_gb: float) -> tuple[bool, list[str]]:
     return (not why), why
 
 
+def check_or_die(limit: float = LIMIT_PCT, require_gb: float = 0.0, quiet: bool = False) -> tuple[bool, str]:
+    """给**编排器/长任务**用的一行式前置自检（单一正本：红线只在本文件定义一次）。
+
+    返回 `(ok, 一行摘要)`。调用方决定"超限了要不要中止"（编排器中止并 rc=1；只读动作可只告警）。
+    2026-10-14：`日更机械.py` 与 `门禁.py` 第 37 域都走这里，避免 85% 这个数在多处各写一份。
+    """
+    m = mem()
+    ok, why = judge(m, limit, require_gb)
+    msg = (f"内存自检：占用 {m['used_pct']:.1f}% / 红线 {limit:.0f}%"
+           f"（可用 {m['avail_gb']:.1f} GB）{' ✓' if ok else ' ✗'}")
+    if not quiet:
+        print(msg)
+        for w in why:
+            print("     -", w)
+    return ok, msg
+
+
 def report(m: dict, ok: bool, why: list[str], as_json: bool, limit: float) -> int:
     if as_json:
         print(json.dumps({"schema": 1, "ok": ok, "limit_pct": limit, "used_pct": round(m["used_pct"], 2),

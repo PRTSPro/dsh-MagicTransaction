@@ -569,15 +569,10 @@ def main() -> int:
     # 不可控（DuckDB 退化成溢写、子进程被 OOM 杀 → 会表现成"某步莫名 rc≠0"）。
     # 判据与 `scripts\v2\内存守卫.py` 同源（一处口径）；`--ignore-memory` 是显式逃生门。
     if not a.ignore_memory:
-        from 内存守卫 import judge, mem
-        m = mem()
-        ok, why = judge(m, 85.0, 0.0)
-        print(f"内存自检：占用 {m['used_pct']:.1f}% / 红线 85%（可用 {m['avail_gb']:.1f} GB）"
-              f"{' ✓' if ok else ' ✗'}")
+        from 内存守卫 import LIMIT_PCT, check_or_die
+        ok, _ = check_or_die(quiet=False)
         if not ok:
-            print("  ✗ 内存已超红线 ⇒ **不启动日更**（不是数据问题，是机器状态问题）")
-            for w in why:
-                print("     -", w)
+            print(f"  ✗ 内存已超红线 {LIMIT_PCT:.0f}% ⇒ **不启动日更**（不是数据问题，是机器状态问题）")
             print("  处置：① 等占用降下来再跑 ② 查是谁在吃内存（长任务/子代理/无界扫描）"
                   "③ 确认要硬跑：加 --ignore-memory（留痕，别当默认）")
             return 1
