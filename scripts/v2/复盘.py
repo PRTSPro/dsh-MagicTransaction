@@ -843,8 +843,12 @@ def ledger_load(root: Path) -> tuple:
         miss = [k for k in LEDGER_REQ if not str(doc.get(k) or "").strip()]
         if miss:
             bad.append("第 %d 行缺必填 %s" % (i, ",".join(miss)))
-        if doc.get("status") not in ("open", "done", "dropped"):
+        if doc.get("status") not in ("open", "done", "dropped", "blocked"):
+            # `blocked`（2026-10-15 加）= 卡在外部、带"理由 + 触发条件"的挂起态；
+            # 判据见 check_closeout：blocked 降级为 WARN，但**仍然可见**（不许当 done 悄悄消掉）。
             bad.append("第 %d 行 status 非法：%r" % (i, doc.get("status")))
+        if doc.get("kind") not in (None, "", "approved", "track"):
+            bad.append("第 %d 行 kind 非法：%r（只允许 approved|track）" % (i, doc.get("kind")))
         items.append(doc)
     ids = [x.get("id") for x in items]
     dup = [k for k, v in Counter(ids).items() if v > 1]
@@ -1400,8 +1404,14 @@ def cmd_台账(root: Path, a) -> int:
         if sev not in ("high", "mid", "low"):
             print("bad_args: --severity 必须是 high|mid|low", file=sys.stderr)
             return 2
+        kind = (getattr(a, "kind", "") or "track").strip()
+        if kind not in ("approved", "track"):
+            print("bad_args: --kind 必须是 approved（老板已批/已下达，**要求当天清**）| track（长期跟踪）",
+                  file=sys.stderr)
+            return 2
         rec = {"id": _next_id(items, d), "created": _now_iso(), "date": d, "mode": a.mode,
-               "severity": sev, "title": a.title.strip(), "evidence": (getattr(a, "evidence", "") or "").strip(),
+               "severity": sev, "kind": kind, "title": a.title.strip(),
+               "evidence": (getattr(a, "evidence", "") or "").strip(),
                "action": a.action_txt.strip(), "accept": a.accept.strip(),
                "ref": (getattr(a, "ref", "") or "").strip(), "status": "open", "note": "", "closed": ""}
         items.append(rec)
@@ -1410,9 +1420,47 @@ def cmd_台账(root: Path, a) -> int:
         if getattr(a, "json", False):
             _env("复盘 台账 add", True, rec)
         else:
-            print("已登记改进项 %s（%s / %s）" % (rec["id"], rec["mode"], rec["severity"]))
+            print("已登记改进项 %s（%s / %s / %s）" % (rec["id"], rec["mode"], rec["severity"], kind))
             print("  标题：%s" % rec["title"])
             print("  验收：%s" % rec["accept"])
+            if kind == "approved":
+                print("  ⚠️ kind=approved ⇒ **当天必须清**（跨天即判红；卡外部就 `台账 block --why '理由 + 触发条件'`）")
+        return 0
+    if act in ("block", "kind"):
+        tid = getattr(a, "id", "") or ""
+        hit = next((x for x in items if x.get("id") == tid), None)
+        if hit is None:
+            print("rejected: 台账里没有 id=%s" % tid, file=sys.stderr)
+            return 1
+        if act == "block":
+            why = (getattr(a, "why", "") or "").strip()
+            if not why:
+                print("bad_args: block 必须给 --why（**理由 + 触发条件**，只有理由不算）", file=sys.stderr)
+                return 2
+            if "触发" not in why and "条件" not in why:
+                print("bad_args: --why 必须写清**触发条件**（什么时候该动它），否则等于把它藏起来",
+                      file=sys.stderr)
+                return 2
+            if hit.get("status") != "open":
+                print("rejected: %s 已是 %s" % (tid, hit.get("status")), file=sys.stderr)
+                return 1
+            hit["status"] = "blocked"
+            hit["note"] = why
+            hit["closed"] = _now_iso()
+            msg = "%s → blocked（%s）" % (tid, why[:70])
+        else:
+            k2 = (getattr(a, "to_kind", "") or "").strip()
+            if k2 not in ("approved", "track"):
+                print("bad_args: --kind 必须是 approved|track", file=sys.stderr)
+                return 2
+            hit["kind"] = k2
+            msg = "%s kind → %s" % (tid, k2)
+        ledger_save(root, items)
+        ledger_render(root, items)
+        if getattr(a, "json", False):
+            _env("复盘 台账 %s" % act, True, hit)
+        else:
+            print(msg)
         return 0
     if act in ("close", "drop"):
         tid = getattr(a, "id", "") or ""
@@ -1447,20 +1495,20 @@ def cmd_台账(root: Path, a) -> int:
         return 0
     if act == "list":
         rows = [[x.get("id"), x.get("date"), x.get("mode"), x.get("severity") or "-",
-                 (x.get("title") or "")[:50], x.get("status")] for x in items]
+                 x.get("kind") or "track", (x.get("title") or "")[:50], x.get("status")] for x in items]
         if getattr(a, "open_only", False):
-            rows = [r for r in rows if r[5] == "open"]
+            rows = [r for r in rows if r[6] in ("open", "blocked")]
         rows = rows[: (getattr(a, "limit", 0) or 40)]
         if not getattr(a, "json", False):
             print("改进台账：%s" % ledger_path(root))
             print(_table([("id", False), ("登记", False), ("模式", False), ("严重度", False),
-                          ("标题", False), ("状态", False)], rows) if rows else "（空）")
+                          ("类型", False), ("标题", False), ("状态", False)], rows) if rows else "（空）")
             if bad:
                 print("⚠️ 台账结构问题：%s" % "；".join(bad[:5]))
         else:
             _env("复盘 台账 list", True, {"n": len(items), "shown": len(rows), "bad": bad, "items": items})
         return 0
-    print("bad_args: 台账 需要 add|list|close|drop", file=sys.stderr)
+    print("bad_args: 台账 需要 add|list|close|drop|block|kind", file=sys.stderr)
     return 2
 
 
@@ -1490,6 +1538,42 @@ def check_freshness(root: Path, days: int = 3) -> dict:
     return {"activity_days": act, "fails": fails, "warns": warns}
 
 
+def check_closeout(items: list, today=None) -> dict:
+    """**收尾判据**（老板 2026-10-15 定：“不想再听到有什么未做的工单/未实施的工单”）。
+
+    台账项分两类（`kind` 字段）：
+      · `approved` = **老板已批 / 已下达的改动**（工单类）—— 要求**当天清**；
+      · `track`    = 长期跟踪/观察项（缺省）—— 允许跨天，只 WARN。
+
+    判红（FAIL）条件：`kind=approved` 且 `status=open` 且登记日**早于今天**
+      ⇒ 也就是"批准的活跨天了还没做" —— 这正是老板明确不要再看到的东西。
+    为什么不是"所有 open 都判红"：那会把长期跟踪项（如"日志未收尾率"）也烧成红 ⇒ 假红泛滥 ⇒
+    训练人忽略告警（同 `日志质检` O1 的取舍）。
+    为什么要有 `blocked` 通道：有些项**卡在外部**（要老板决策 / 要外部条件），不给出口就会逼人说谎
+    或反复假红 ⇒ `blocked` 必须写**理由 + 触发条件**，降级为 WARN 但**仍然可见**。
+    """
+    today = today or _today()
+    reds, warns = [], []
+    for x in items:
+        st = x.get("status") or "open"
+        d = str(x.get("date") or "")
+        try:
+            old = bool(d) and date.fromisoformat(d) < today
+        except ValueError:
+            old = False
+        kind = x.get("kind") or "track"
+        if kind == "approved" and st == "open" and old:
+            reds.append("%s（%s 登记，已批未实施跨天）%s" % (x.get("id"), d, (x.get("title") or "")[:40]))
+        elif st == "blocked" and old:
+            warns.append("%s blocked：%s" % (x.get("id"), (x.get("note") or "")[:60]))
+            age = (today - date.fromisoformat(d)).days if d else 0
+            if age > 14:
+                warns.append("%s blocked 已 %d 天 —— 触发条件到了吗？（到了就该做，不该一直挂着）" % (x.get("id"), age))
+        elif st == "open" and old:
+            warns.append("%s（%s 登记，跨天未闭环）%s" % (x.get("id"), d, (x.get("title") or "")[:40]))
+    return {"reds": reds, "warns": warns}
+
+
 def cmd_体检(root: Path, a, with_self_test: bool = True) -> int:
     days = int(getattr(a, "days", 3) or 3)
     fails, warns = [], []
@@ -1508,31 +1592,48 @@ def cmd_体检(root: Path, a, with_self_test: bool = True) -> int:
     fails += ["最新有活动日（%s）的判断篇/证据包缺失：%s" % (fr["activity_days"][0] if fr["activity_days"] else "-", x)
               for x in fr["fails"]]
     warns += fr["warns"]
+    # ⑨ 判断篇必须含「机制迭代」节（2026-10-15 老板定：复盘的一等产出是"改这套自动化本身"）。
+    # 只 WARN 不判红：这是散文内容，硬判红会逼人写空话（同"已知异常登记"的思路）；但要可见。
+    if fr["activity_days"]:
+        jd = root / REPORT_SUB / fr["activity_days"][0] / "复盘.md"
+        if jd.is_file() and "机制迭代" not in jd.read_text(encoding="utf-8", errors="replace"):
+            warns.append("最新判断篇（%s）缺「机制迭代」节 —— 没改机制也要写「无 + 为什么」" % jd.name)
     items, bad = ledger_load(root)
     if bad:
         fails.append("改进台账结构问题：%s" % "；".join(bad[:5]))
+    co = check_closeout(items)
+    fails += ["收尾未清（已批未实施跨天）：%s" % x for x in co["reds"]]
+    warns += co["warns"]
     n_open = sum(1 for x in items if x.get("status") == "open")
+    n_appr = sum(1 for x in items if (x.get("kind") or "track") == "approved" and x.get("status") == "open")
     info = {"root": str(root), "self_test": {"rc": st_rc, "fails": st_fail},
-            "freshness": fr, "ledger": {"n": len(items), "n_open": n_open, "bad": bad},
-            "activity_days_checked": days}
+            "freshness": fr, "ledger": {"n": len(items), "n_open": n_open, "n_approved_open": n_appr,
+                                        "bad": bad},
+            "closeout": co, "activity_days_checked": days}
     if getattr(a, "json", False):
         _env("复盘 体检", not fails, info, code="rejected", msg="；".join(fails[:3]))
     else:
-        print("复盘域体检（自检 + 判断篇新鲜度 + 台账结构）")
+        print("复盘域体检（自检 + 判断篇新鲜度 + 台账结构 + **收尾判据**）")
         print("  ① 夹具自检：%s" % ("PASS" if st_rc == 0 else "FAIL"))
         print("  ② 有活动的日（近 %d 天）：%s" % (days, "、".join(fr["activity_days"]) or "无"))
         print("     判断篇缺失：%s" % ("无" if not fr["fails"] and not fr["warns"]
                                     else "；".join(fr["fails"] + fr["warns"])))
-        print("  ③ 改进台账：%d 条（未闭环 %d）｜结构：%s"
-              % (len(items), n_open, "OK" if not bad else "；".join(bad[:3])))
-        print("判读：%s" % ("PASS" if not fails else "FAIL"))
+        print("  ③ 改进台账：%d 条（未闭环 %d，其中**已批未实施** %d）｜结构：%s"
+              % (len(items), n_open, n_appr, "OK" if not bad else "；".join(bad[:3])))
+        print("  ④ 收尾：已批未实施跨天 %d 条（判红量）｜其余跨天未闭环 %d 条（WARN）"
+              % (len(co["reds"]), len(co["warns"])))
         for f in fails:
             print("  ✗ " + f)
         for w in warns:
             print("  ⚠ " + w)
         if fails:
             print("\n修法：缺判断篇 ⇒ 跑 `%PY% scripts\\v2\\复盘.py 日报` 再让复盘会话写 `报告\\复盘\\<D>\\复盘.md`；")
-            print("      台账坏行 ⇒ 用 `复盘.py 台账 list` 看是哪一行（坏行必须手工修，脚本不猜）。")
+            print("      台账坏行 ⇒ 用 `复盘.py 台账 list` 看是哪一行（坏行必须手工修，脚本不猜）；")
+            print("      已批未实施跨天 ⇒ **当天做完**（做完 `台账 close --id … --note 证据`）；")
+            print("      确实卡在外部（要老板决策/要外部条件）⇒ `台账 block --id … --why '理由 + 触发条件'`。")
+        # ⚠️ 「判读」必须是**最后一行**：门禁的「判读」列取输出尾部 12 行（2026-10-15 实测被修法文字顶掉过）
+        print("判读：%s（收尾判据：已批未实施跨天 %d 条 / 跨天未闭环 %d 条）"
+              % ("PASS" if not fails else "FAIL", len(co["reds"]), len(co["warns"])))
     return 0 if not fails else 1
 
 
@@ -1791,6 +1892,60 @@ def self_test() -> tuple:
         chk("⑬ 体检缺省 with_self_test=True（门禁入口带自检）",
             inspect.signature(cmd_体检).parameters["with_self_test"].default is True)
 
+        # ⑭ 收尾判据（老板 2026-10-15：不想再看到"未实施的工单"）—— 已批项跨天必须红
+        from datetime import date as _d
+        T = _d(2026, 10, 15)
+        y = "2026-10-14"
+        co = check_closeout([
+            {"id": "A1", "date": y, "status": "open", "kind": "approved", "title": "已批未做"},
+            {"id": "A2", "date": "2026-10-15", "status": "open", "kind": "approved", "title": "今天刚批"},
+            {"id": "A3", "date": y, "status": "open", "kind": "track", "title": "长期跟踪"},
+            {"id": "A4", "date": y, "status": "blocked", "kind": "approved", "title": "卡外部",
+             "note": "要老板决策；触发条件=他下次提这件事"},
+            {"id": "A5", "date": y, "status": "done", "kind": "approved", "title": "做完了"},
+            {"id": "A6", "date": y, "status": "open", "title": "无 kind 字段（老条目）"},
+        ], today=T)
+        chk("⑭ 已批未实施跨天 ⇒ 判红恰 1 条（且指名 A1）",
+            len(co["reds"]) == 1 and "A1" in co["reds"][0], str(co["reds"]))
+        chk("⑭ 当天刚批 / 已完成 / track / blocked 都不判红",
+            not any(x in " ".join(co["reds"]) for x in ("A2", "A5", "A3", "A4")), str(co["reds"]))
+        chk("⑭ 老条目缺 kind ⇒ 按 track 处理（不追溯判红，防上线即红一片）",
+            any("A6" in w for w in co["warns"]), str(co["warns"]))
+
+        # ⑭b CLI：--kind approved 落盘；block 缺"触发条件"必须拒（否则等于把事藏起来）
+        ns3 = argparse.Namespace(action="add", mode="dev", title="已批的活", action_txt="今天做完",
+                                 accept="做完并 close", evidence="", ref="", severity="high",
+                                 kind="approved", date=y, json=True)
+        chk("⑭b add --kind approved 落盘", cmd_台账(root, ns3) == 0)
+        it3, _ = ledger_load(root)
+        ap = [x for x in it3 if x.get("title") == "已批的活"]
+        chk("⑭b kind=approved 写进了台账", ap and ap[0].get("kind") == "approved", str(ap[:1]))
+        # ⑩ 往夹具账本里塞过坏行 ⇒ 这里先"治好"再验收尾判据（否则红的是坏行，不是收尾）
+        ledger_save(root, it3)
+        chk("⑭b 该条目跨天 ⇒ 体检判红（收尾判据真的接进了门禁入口）",
+            cmd_体检(root, a, with_self_test=False) == 1)
+        chk("⑭b block 缺 --why ⇒ rc=2", cmd_台账(root, argparse.Namespace(
+            action="block", id=ap[0]["id"], why="", json=True)) == 2)
+        chk("⑭b block 写了理由但没写触发条件 ⇒ rc=2", cmd_台账(root, argparse.Namespace(
+            action="block", id=ap[0]["id"], why="因为不好做", json=True)) == 2)
+        chk("⑭b block 正例（理由 + 触发条件）⇒ rc=0 且转 blocked",
+            cmd_台账(root, argparse.Namespace(
+                action="block", id=ap[0]["id"],
+                why="卡外部：要老板拍板；触发条件=他下次提到这条时", json=True)) == 0)
+        it4, _ = ledger_load(root)
+        blocked_ok = next(x for x in it4 if x["id"] == ap[0]["id"])["status"] == "blocked"
+        _buf = io.StringIO()
+        with contextlib.redirect_stdout(_buf):
+            # ⚠️ 诊断用 json=False：json=True 时体检只打 JSON 信封，抓不到 ✗ 行（2026-10-15 踩过）
+            rc_green = cmd_体检(root, argparse.Namespace(days=3, json=False), with_self_test=False)
+        _tail = [l.strip() for l in _buf.getvalue().splitlines() if l.strip().startswith("✗")]
+        chk("⑭b blocked 后体检转绿（豁免通道有效）", blocked_ok and rc_green == 0,
+            "status=%s rc=%s | 仍红：%s" % (next(x for x in it4 if x["id"] == ap[0]["id"])["status"],
+                                        rc_green, _tail[:2]))
+        chk("⑭b 已完成项再 block 必须被拒（不许把 done 改回挂起）",
+            cmd_台账(root, argparse.Namespace(action="block", id=tid, why="想撤回；触发条件=x",
+                                              json=True)) == 1)
+
         # ⑭ 错误面 / 遗留 / 技能 / harness / 规模（老板 2026-10-14 追加的四个维度）
         _seen = {"schema": 1, "seen": {}}
         ev2 = build_evidence(root, D, tmp / "vault", external=False, seen=_seen)
@@ -1856,11 +2011,21 @@ def main() -> int:
     q.add_argument("--evidence", default="")
     q.add_argument("--ref", default="")
     q.add_argument("--severity", default="mid", choices=["high", "mid", "low"])
+    q.add_argument("--kind", default="track", choices=["approved", "track"],
+                   help="approved = 老板已批/已下达（**要求当天清**，跨天判红）；track = 长期跟踪（缺省）")
     q.add_argument("--date", default="")
     q.add_argument("--json", action="store_true")
     q = nest.add_parser("list")
     q.add_argument("--open", dest="open_only", action="store_true")
     q.add_argument("--limit", type=int, default=40)
+    q.add_argument("--json", action="store_true")
+    q = nest.add_parser("block", help="卡在外部 ⇒ 挂起（**必须写理由 + 触发条件**，降级为 WARN 但仍可见）")
+    q.add_argument("--id", required=True)
+    q.add_argument("--why", required=True)
+    q.add_argument("--json", action="store_true")
+    q = nest.add_parser("kind", help="改 kind（approved ⇄ track）")
+    q.add_argument("--id", required=True)
+    q.add_argument("--kind", dest="to_kind", required=True, choices=["approved", "track"])
     q.add_argument("--json", action="store_true")
     q = nest.add_parser("close")
     q.add_argument("--id", required=True)
@@ -1893,7 +2058,7 @@ def main() -> int:
         rc = cmd_日报(root, a)
     elif a.sub == "台账":
         if not getattr(a, "action", ""):
-            print("bad_args: 台账 需要 add|list|close|drop", file=sys.stderr)
+            print("bad_args: 台账 需要 add|list|close|drop|block|kind", file=sys.stderr)
             rc = 2
         else:
             rc = cmd_台账(root, a)
