@@ -512,12 +512,37 @@ def _make_run(command: str, directory: Path, file_on: bool, max_mb: float):
     return _Run(run_id, directory, path), handler
 
 
+def force_utf8(stream=None) -> None:
+    r"""把输出流切成 UTF-8（`errors="replace"`）—— **接入日志的脚本自动获得**（见 `setup`）。
+
+    为什么必须是**公共设施**而不是各脚本各写一遍（2026-10-15 两次实测事故）：
+      · `日更机械.py --with-lock` 排队时打印 `⏳`（`\u23f3`）⇒ Windows **计划任务的命令行不带
+        `PYTHONIOENCODING`** ⇒ stdout=gbk(cp936) ⇒ `UnicodeEncodeError` ⇒ **"排队等锁"变成"崩溃"**；
+      · `门禁可信度.py` 打印 `⇒`（`\u21d2`）⇒ 被管道/重定向接管时**同样崩**（实测 rc=1），
+        而它正是门禁的一个域入口。
+    实测范围：全仓**21 个脚本**会打印 GBK 编码不下的字符（`⇒ ✓ ✗ ⏳ 🔴` 等），且多数没有守卫
+    ⇒ 这是**一类**缺陷，不是一处。放在 `setup()` 里 = 所有接日志的脚本一次性获得防护
+    （`errors="replace"` 保证怪字符最多显示成 `?`，**永不再让脚本崩**）。
+    """
+    for s in ([stream] if stream is not None else (sys.stdout, sys.stderr)):
+        if s is None:
+            continue
+        try:
+            s.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:                                            # noqa: BLE001
+            pass
+
+
 def setup(command: str, *, level=None, console=None, file=None,
           dir=None, max_mb=None, console_stream=None, run_start: bool = True, argv=None) -> Log:
     """建立/复用本进程的日志句柄。幂等；任何失败都降级为 console-only，绝不抛异常。
 
     command：命令名（写进每条的 logger 字段；质检脚本传脚本名即可）。
+
+    🔴 本函数**顺带把 stdout/stderr 切成 UTF-8**（见 `force_utf8`）—— 这是接入日志的免费收益：
+    计划任务不带 `PYTHONIOENCODING` 时 stdout=gbk，脚本里任何一个 `✓`/`⏳` 都会让它崩在打印上。
     """
+    force_utf8()
     global _RUN
     name = _slug(command)
     with _LOCK:
@@ -1418,6 +1443,29 @@ def _self_test(verbose: bool = True) -> int:
         p3 = Path(lg.path)
         ri3 = _scan_run(p3.parent, p3.name.split(".jsonl")[0], [p3.name])
         check("⑫ 未调 done ⇒ finished=False（stats 单列未收尾）", ri3.finished is False)
+
+        # ⑮ force_utf8：GBK 流里的 `⇒`/`⏳` 不许再让脚本崩（2026-10-15 两次实测事故的正面修法）
+        #    负例形态：`io.TextIOWrapper(BytesIO(), encoding="gbk")` 打印 `⇒` ⇒ UnicodeEncodeError。
+        #    实测 GI 路径：日更机械 `--with-lock` 打印 ⏳（计划任务不带 PYTHONIOENCODING）、
+        #    门禁可信度打印 ⇒（被重定向接管）—— 两条都把"输出一行字"变成"整脚本崩"。
+        import io as _io
+        _buf = _io.BytesIO()
+        _gbk = _io.TextIOWrapper(_buf, encoding="gbk", errors="strict")
+        _raised = False
+        try:
+            _gbk.write("⇒")                       # 修前：这里必抛 UnicodeEncodeError
+        except UnicodeEncodeError:
+            _raised = True
+        force_utf8(_gbk)                          # 切流
+        _after = None
+        try:
+            _gbk.write("⇒")
+            _gbk.flush()
+            _after = _gbk.encoding
+        except Exception as e:                                        # noqa: BLE001
+            _after = type(e).__name__
+        check("⑮ force_utf8：GBK 流打印 `⇒` 修前崩、修后不崩（且编码已切成 utf-8）",
+              _raised and _after == "utf-8", "修前崩=%s｜修后 encoding=%s" % (_raised, _after))
     finally:
         _reset_for_test()
         for k, v in env_backup.items():
