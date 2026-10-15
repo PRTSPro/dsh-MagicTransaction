@@ -1040,7 +1040,10 @@ def show_plan() -> int:
     print("  质检类留在 DSH（判断/定性/报告），机械式一律走本编排器 + Windows 计划任务。")
     # ── 写锁策略（2026-10-15）：必须**可见**（判据不能只活在源码里，同 ⑦ 那条教训）──
     print("-" * 96)
-    print("写锁（优先级 / FIFO 排队 / 让路）：")
+    print("写锁（**分域键** / 优先级 / FIFO 排队 / 让路）：")
+    print("  域键（A 案 2026-10-15）：main·pools→ashare · crypto→crypto · futures→fut · "
+          "research→rep · rawbackfill→raw；认不出/临时会话→global（保守）")
+    print("  ⇒ **同域仍严格互斥**（同一 catalog 永不并发）；**跨域可并行**")
     print(f"  载体：{LOCK}（持有者）· {QUEUE}\\q_*.json（等待票据；**等待者不持锁** ⇒ 死锁不可能）")
     print("  仲裁：优先级↓ 再入队时刻↑（同优先级 FIFO）；**持锁者不被抢占**（不杀他人进程）")
     print(f"  回收：持有者 pid 不存在 ⇒ 立刻回收 · 心跳停 > {HOLDER_MAX_S}s ⇒ 回收"
