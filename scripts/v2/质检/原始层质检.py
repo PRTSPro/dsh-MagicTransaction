@@ -456,7 +456,18 @@ def _self_test() -> int:
 
 # ---------------------------------------------------------------- 主流程
 
+def _force_utf8() -> None:
+    """输出流切 UTF-8（errors=replace）—— 管道 + GBK 控制台下打印 ✓ 会 UnicodeEncodeError
+    （2026-10-15 实测：子代理 C 在计划任务式环境里撞到），那样整条判据会静默消失。"""
+    for s in (sys.stdout, sys.stderr):
+        try:
+            s.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:                                           # noqa: BLE001
+            pass
+
+
 def main(argv: list[str]) -> int:
+    _force_utf8()          # 🔴 必须最先：见函数 docstring 的事故注
     if "--self-test" in argv:
         return _self_test()
     as_json = "--json" in argv
