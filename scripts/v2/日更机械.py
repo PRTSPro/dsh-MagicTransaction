@@ -38,6 +38,7 @@ CLI：
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import re
@@ -199,6 +200,29 @@ def writer_hit(cmd: str) -> str | None:
         if w in cmd:
             return w
     return None
+
+
+def _force_utf8(stream=None):
+    """把输出流切成 UTF-8（errors=replace）—— **为什么必须有**（2026-10-15 实测事故）：
+
+    写锁的「等锁/让路」提示里有 `\\u23f3`（⏳），日志/文件里还有 🔴 🆕 等字符。
+    当 stdout 是**管道/文件**且**没有**设 `PYTHONIOENCODING` 时，Windows 上默认编码是
+    **gbk（cp936）** ⇒ `print("⏳ …")` 抛 `UnicodeEncodeError`，**把"排队等锁"变成"崩溃"**。
+    实测：`--with-lock` 撞上别人持锁（09:00 那轮 crypto 正在跑）⇒ rc=1 +
+    `UnicodeEncodeError: 'gbk' codec can't encode character '\\u23f3'`；
+    而 Windows 计划任务的命令行是 `python.exe …\\日更机械.py --phase crypto`（**不带** PYTHONIOENCODING）
+    ⇒ **这是产线可达路径**，不是我的临时环境问题。
+    ⇒ 启动即切 UTF-8；`errors="replace"` 保证任何怪字符都不会再让编排器崩掉。
+    `stream` 参数只为自检可测（传一个 GBK 流进来断言它被切成 UTF-8）。
+    """
+    for s in ([stream] if stream is not None else (sys.stdout, sys.stderr)):
+        if s is None:
+            continue
+        try:
+            s.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:                                           # noqa: BLE001
+            pass
+    return stream
 
 
 def _step_tail(s) -> str:
@@ -1156,6 +1180,23 @@ def _selftest() -> int:
     chk("⑦ **关键步**即便有未跑完标记也判 FAIL（不接受 pending 分类）",
         vc == "FAIL" and fac == ["k1"] and fcc == ["k1"] and pc == [], (vc, fac, fcc, pc))
 
+    # ══════════════════════════════════════════════════════════════════════════
+    # ⑦c 输出编码：GBK 管道下不许把「排队等锁」变成「崩溃」（2026-10-15 实测事故的回归）
+    #   事故：`--with-lock` 撞上 09:00 那轮 crypto 持锁 ⇒ 打印 ⏳ 时 UnicodeEncodeError ⇒ rc=1。
+    #   根因：Windows 计划任务命令行**不带** PYTHONIOENCODING ⇒ stdout 默认 gbk（cp936）。
+    # ══════════════════════════════════════════════════════════════════════════
+    _gbk = io.TextIOWrapper(io.BytesIO(), encoding="gbk")       # 模拟计划任务的管道/文件
+    _force_utf8(stream=_gbk)
+    try:
+        _gbk.write("⏳ 排队等锁 · 🔴 · 🆕")                        # 打回修法 ⇒ 这里抛 UnicodeEncodeError
+        _gbk.flush()
+        _enc_err = None
+    except Exception as e:                                          # noqa: BLE001
+        _enc_err = f"{type(e).__name__}: {e}"
+    chk("GBK 输出流经 _force_utf8 后 ⏳/🔴/🆕 可写（否则等锁路径在产线上崩）",
+        _enc_err is None and _gbk.encoding.lower().startswith("utf"),
+        f"encoding={_gbk.encoding} err={_enc_err}")
+
 
     # ══════════════════════════════════════════════════════════════════════════
     # ⑧ 写锁：优先级 / FIFO / 回收 / 让路（2026-10-15 重构的回归）
@@ -1366,6 +1407,7 @@ def _selftest() -> int:
 
 
 def main() -> int:
+    _force_utf8()          # 🔴 必须最先：否则 GBK 控制台/管道下打印 ⏳ 会崩（见 _force_utf8 的事故注）
     ap = argparse.ArgumentParser(description="日更机械编排（确定性步骤；挂 Windows 计划任务）")
     ap.add_argument("--dry-run", action="store_true", help="只打印计划")
     ap.add_argument("--self-test", action="store_true", help="编排器自身负例自检")
