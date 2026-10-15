@@ -66,8 +66,8 @@ const STALE_INCOMPLETE_DAYS: i64 = 30;
 
 /// 排除目录（相对库根前缀匹配）：可重建 / 工具态 / 临时
 const EXCLUDE_PREFIXES: &[&str] = &[
-    ".venv",                   // 自包含虚拟环境，可重建
-    "_tmp",                    // 溢写与临时产物
+    ".venv",                                 // 自包含虚拟环境，可重建
+    "_tmp",                                  // 溢写与临时产物
     "scripts/md_tools/target", // Rust 构建产物 7.15 GB，可重建（build.py build --release）
     "parquet_v2_test",         // 测试事实层
     "mirror",                  // 指标只读镜像（2026-09-29 已退役删除；条目保留以防再被建出）
@@ -79,11 +79,11 @@ const EXCLUDE_PREFIXES: &[&str] = &[
     //    ⚠️ 代价（明示）：**日志不再有快照副本** —— 恢复时 `logs/` 为空（判据/查询不受影响，
     //    它们只读在役目录）。若要找回历史日志，只能靠当时导出的文件。
     "logs",
-                                             // ⚠ 2026-09-29 修正：ducklake_ind / ducklake_bt 曾误列于此 —— 本列表是"任何档都不进"，
-                                             //   导致 full 档名不副实（dry-run 与 light 同值）。现两个 lake 一律**随 light 档走**：
-                                             //   bt 静态冻结（文件不再改写 → 首拷后全走硬链接，零增量）；
-                                             //   ind 为日更产物（每次 build 新增 data 文件，日常增量百 MB 级）。
-                                             //   七个在役 lake（biz/fin/idx/pools/ind/crypto/ann；bt 退役后由 crypto 补位）自此全部纳入 light 档。
+    // ⚠ 2026-09-29 修正：ducklake_ind / ducklake_bt 曾误列于此 —— 本列表是"任何档都不进"，
+    //   导致 full 档名不副实（dry-run 与 light 同值）。现两个 lake 一律**随 light 档走**：
+    //   bt 静态冻结（文件不再改写 → 首拷后全走硬链接，零增量）；
+    //   ind 为日更产物（每次 build 新增 data 文件，日常增量百 MB 级）。
+    //   七个在役 lake（biz/fin/idx/pools/ind/crypto/ann；bt 退役后由 crypto 补位）自此全部纳入 light 档。
 ];
 
 /// 🔴 **原始层大域单列 `raw` 档**（2026-10-15 老板批 a）。
@@ -1040,7 +1040,9 @@ fn parse_argv(rest: &[String], default_tier: &str) -> Result<Argv, Box<dyn std::
                 let t = take_val(rest, i + 1, "--tier")?;
                 // `raw` 档 = 原始层大域专用（2026-10-15 老板批 a；语义见 RAW_TIER 的注释）
                 if t != "light" && t != "full" && t != "raw" {
-                    return Err(format!("bad_args: --tier 只接受 light|full|raw（收到 {t}）").into());
+                    return Err(
+                        format!("bad_args: --tier 只接受 light|full|raw（收到 {t}）").into(),
+                    );
                 }
                 a.tier = t;
                 i += 2;
@@ -3114,8 +3116,14 @@ mod tests {
     fn raw_tier_and_logs_exclusion() {
         // 原始层**大域**（ashare_minute 52,155 + crypto 16,626 文件）⇒ 在 RAW_TIER 内
         assert_eq!(raw_tier_rel("parquet_v2/raw/ashare_minute"), 2);
-        assert_eq!(raw_tier_rel("parquet_v2/raw/ashare_minute/2026-10/2026-10-15.parquet"), 2);
-        assert_eq!(raw_tier_rel("parquet_v2/raw/crypto/2026-10-15/BTCUSDT.klines.gz"), 2);
+        assert_eq!(
+            raw_tier_rel("parquet_v2/raw/ashare_minute/2026-10/2026-10-15.parquet"),
+            2
+        );
+        assert_eq!(
+            raw_tier_rel("parquet_v2/raw/crypto/2026-10-15/BTCUSDT.klines.gz"),
+            2
+        );
         // 原始层**小域**（ann/rep/eastmoney/gpcw/pool/fut/news，合计 ~1,300 文件）⇒ 无关
         assert_eq!(raw_tier_rel("parquet_v2/raw/ann/2026-10-15/x.gz"), 0);
         assert_eq!(raw_tier_rel("parquet_v2/raw/fut"), 0);
@@ -3151,7 +3159,9 @@ mod tests {
 
         // `logs` 任何档都不进（老板批 b）
         assert!(is_excluded("logs"));
-        assert!(is_excluded("logs/2026-10-15/20261015-230004-1-日更机械.jsonl"));
+        assert!(is_excluded(
+            "logs/2026-10-15/20261015-230004-1-日更机械.jsonl"
+        ));
         // 反向：别把 `logs_old` 这类前缀误伤（EXCLUDE_PREFIXES 是"等于或带 /"）
         assert!(!is_excluded("logs_old"));
     }
@@ -3169,9 +3179,16 @@ mod tests {
         let e = Error::from(ErrorKind::PermissionDenied);
         assert!(is_transient(&e as &dyn std::error::Error));
         // 真错误仍要冒泡（磁盘满/IO 错/写入失败 ⇒ 必须暴露，不许静默跳过）
-        for k in [ErrorKind::WriteZero, ErrorKind::Other, ErrorKind::UnexpectedEof] {
+        for k in [
+            ErrorKind::WriteZero,
+            ErrorKind::Other,
+            ErrorKind::UnexpectedEof,
+        ] {
             let e = Error::from(k);
-            assert!(!is_transient(&e as &dyn std::error::Error), "{k:?} 不该被判为瞬态");
+            assert!(
+                !is_transient(&e as &dyn std::error::Error),
+                "{k:?} 不该被判为瞬态"
+            );
         }
         // 非 IO 错误（如业务错）一律真错误
         let e: Box<dyn std::error::Error> = "业务错".into();
@@ -3202,7 +3219,10 @@ mod tests {
             .iter()
             .filter(|s| s.tier == "raw" && dels.contains(&s.stamp))
             .count();
-        assert_eq!(raw_dels, 2, "raw 档应只删后 2 份（保最新 2 份），实删 {raw_dels}");
+        assert_eq!(
+            raw_dels, 2,
+            "raw 档应只删后 2 份（保最新 2 份），实删 {raw_dels}"
+        );
     }
 
     /// 2026-09-27 用户定：full 档不 scale → 默认只保 1 份；默认档位必须是 light
