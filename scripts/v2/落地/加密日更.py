@@ -95,7 +95,13 @@ DEFAULT_SYMBOLS = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT",
 #: 且修复前三处看门狗（status 逐 freq / C7 / C3）对这两档全盲。
 #: 注意：日更缺省窗口只补最近 3 天 ⇒ **进缺省集之前产生的缺口要用
 #: `--freqs "5m,15m" --start <缺口日>` 显式回补一次**，否则永远不收敛。
-DEFAULT_FREQS = ("1m", "5m", "15m", "1h", "1d")
+#: ⚠️ **30m 是同一个坑的第三个**（2026-10-15 质检夜修）：`加密质检.py` 的 `BARS_PER_DAY`
+#: 与 C3/C7 判据**都按 6 档判**（含 30m），而缺省集只有 5 档 ⇒ 实测 `kline` 里 `30m`
+#: **只有 29 只、最新停在 2026-10-14 20:00**（其余档都在当天更新）⇒ **产线与判据脱钩**
+#: （同 FUT-JUDGE-02 的同类问题）。补进缺省集后，存量由 Q9(a) 水位排序滚动补齐。
+#: 注：`--budget` 是**按数据集**算的（kline/funding/open_interest/long_short/taker_ratio/…），
+#: 与 freq 档数无关 ⇒ **加档不必改预算**（只是 kline 这一集的工作量 +20%）。
+DEFAULT_FREQS = ("1m", "5m", "15m", "30m", "1h", "1d")
 
 #: 合约统计类数据集的统计周期（交易所只给这几档）
 STATS_PERIOD = "1h"
