@@ -38,6 +38,15 @@
 //!   age < 7 天 → 全留；7~30 天 → 每天留最新 1 份；30~180 天 → 每 7 天留最新 1 份；≥180 天 → 每月留最新 1 份
 //!   带 --label 的快照永不自动删；full 档额外限最近 N 份（**默认 1**，2026-09-27 用户定）；永远保留最新一份。
 //! 空间守卫：预估实拷字节；G 盘余量 < 预估 + 保留水位（默认 150 GB）→ 先按桶删最老，仍不够则拒绝（rc=1）。
+//!
+//! Q5(c)（2026-10-15，老板 2026-10-14 22:45 已批）：`prune` 增「**孤儿不完整档**」规则 ——
+//!   `_INCOMPLETE` 标记在、`_snapshot.json` **缺**、标记 mtime **> 30 天** ⇒ 待删。
+//!   为什么需要：`read_snap` 要求 `_snapshot.json` 可解析，否则整条**不进 `list_snaps`**
+//!   ⇒ 崩溃留下的孤儿（有 `_INCOMPLETE`、无清单）在保留策略里根本不存在，会永远堆着
+//!   （2026-10-14 实测 **46 个 / 最早静默 295 小时**，且它们互相硬链接、占的是 MFT 而非数据块）。
+//!   ⚠️ `prune` 自 2026-10-15 起**缺省 dry-run**（只列待删清单），**`--yes` 才真删**
+//!   （与 `alpha runs prune` / `alpha note rm` 同一约定）；`--dry-run` 仍接受（等价，向后兼容）。
+//!   `--self-test` 跑 4 例夹具自检（1 正 3 负，见 `prune_self_test`）。
 
 use crate::{emit, out, take_val};
 use serde_json::{Value, json};
@@ -52,6 +61,8 @@ const MIRROR: &str = "repo";
 const MANIFEST: &str = "_snapshot.json";
 const COMPLETE: &str = "_COMPLETE";
 const INCOMPLETE: &str = "_INCOMPLETE";
+/// Q5(c)：孤儿不完整档的年龄阈值（天）—— 超此天数仍只有 `_INCOMPLETE`、没有清单 ⇒ 判死。
+const STALE_INCOMPLETE_DAYS: i64 = 30;
 
 /// 排除目录（相对库根前缀匹配）：可重建 / 工具态 / 临时
 const EXCLUDE_PREFIXES: &[&str] = &[
@@ -148,6 +159,31 @@ fn days_from_civil(y: i32, m: i32, d: i32) -> i64 {
     let doy = (153 * mp + 2) / 5 + d as i64 - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era as i64 * 146097 + doe - 719468
+}
+
+/// civil_from_days（`days_from_civil` 的逆）：把 days_since_epoch 还原成 `YYYYMMDD`。
+/// Q5(c) 自检要造「距今 N 天」的夹具 stamp（相对日期 ⇒ 自检不会随日历过期而失效）。
+fn ymd(days: i64) -> String {
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}{m:02}{d:02}")
+}
+
+/// 距今 `ago` 天的 stamp（`YYYYMMDD_HHMMSS`，时刻固定 03:03:03）—— 夹具用。
+fn stamp_days_ago(ago: i64) -> String {
+    let (y, m, d, ..) = now_parts();
+    format!(
+        "{}_030303",
+        ymd(days_from_civil(y, m as i32, d as i32) - ago)
+    )
 }
 
 /// stamp "YYYYMMDD_HHMMSS" → (days_since_epoch, "YYYYMMDD", "YYYYMM")
@@ -708,6 +744,157 @@ fn delete_snapshot(dir: &Path) -> Result<u64, Box<dyn std::error::Error>> {
     Ok(n)
 }
 
+// ---------------------------------------------------------------- Q5(c)：孤儿不完整档回收
+/// 一个「孤儿不完整档」：有 `_INCOMPLETE`、**无** `_snapshot.json`、且标记已老于阈值。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Orphan {
+    stamp: String,
+    /// `_INCOMPLETE` 标记的年龄（天，向下取整）
+    age_days: i64,
+}
+
+/// 孤儿档扫描结果：`candidates` = 待删（标记超阈值）；`scanned` = 命中外形（有 `_INCOMPLETE`、无清单）
+/// 的**全部**份数 —— 打印/JSON 一律带上它，避免「没报 ≠ 没有」（本仓栽过这类静默）。
+struct OrphanScan {
+    candidates: Vec<Orphan>,
+    scanned: usize,
+}
+
+/// Q5(c)（2026-10-15，老板已批）：扫出**孤儿不完整档** ——
+/// `_INCOMPLETE` 标记存在 且 无 `_snapshot.json` 且 标记 mtime 早于 `max_age_days` ⇒ 待删。
+///
+/// 四条边界（每条都有自检/理由）：
+/// ① **缺 `_INCOMPLETE` 的目录一律不碰** —— 可能是人工放进来的别的东西（快照根目录下不该有，
+///    但"凭 mtime 就删"是错误的默认），也不接受空目录被顺带清掉；
+/// ② **有 `_snapshot.json` 的一律不碰** —— 完整/半完整档走保留策略（`retention_deletes`），不归本规则；
+/// ③ 目录名必须能按 `stamp_parts` 解析（不是快照目录名 ⇒ 不碰）；
+/// ④ 年龄取 **`_INCOMPLETE` 标记自身的 mtime**：写方开打时创建它、完成时删掉它 ⇒
+///    「有标记 + 标记很老」= 这份快照早已死掉（快照实测 68~69 分钟，孤儿按天计不会误伤在跑的）。
+///    不用**目录** mtime 的理由：Windows 上目录 mtime 只在直属条目增删时刷新（写 `repo/**` 刷不到它）、
+///    且 std 没有设置目录 mtime 的接口 ⇒ 判据将**无法自检**（本仓纪律：不能变红的自检不算交付）。
+///    解析不出 mtime（权限/竞态）⇒ **跳过**（保守，宁可不删）。
+fn stale_incomplete_orphans(dest: &Path, now: SystemTime, max_age_days: i64) -> OrphanScan {
+    let mut candidates: Vec<Orphan> = Vec::new();
+    let mut scanned = 0usize;
+    let Ok(rd) = fs::read_dir(dest) else {
+        return OrphanScan {
+            candidates,
+            scanned,
+        };
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let stamp = e.file_name().to_string_lossy().to_string();
+        if stamp_parts(&stamp).is_none() {
+            continue; // ③ 不是快照目录名
+        }
+        if !p.join(INCOMPLETE).exists() || p.join(MANIFEST).exists() {
+            continue; // ①②
+        }
+        scanned += 1;
+        let Ok(mt) = fs::metadata(p.join(INCOMPLETE)).and_then(|m| m.modified()) else {
+            continue; // ④ 取不到 mtime ⇒ 不删
+        };
+        // 未来时间（时钟回拨）⇒ duration_since 报错 ⇒ 记 0 天（同样是不删）
+        let age_days = match now.duration_since(mt) {
+            Ok(d) => (d.as_secs() / 86_400) as i64,
+            Err(_) => 0,
+        };
+        if age_days > max_age_days {
+            candidates.push(Orphan { stamp, age_days });
+        }
+    }
+    candidates.sort_by(|a, b| b.stamp.cmp(&a.stamp)); // 新 → 旧（与 list_snaps 同序）
+    OrphanScan {
+        candidates,
+        scanned,
+    }
+}
+
+/// prune 的计划：**保留策略**待删 + **孤儿不完整档**待删（只算不删）。
+struct PrunePlan {
+    /// 计划时点的快照份数（`list_snaps` 可见的那些；孤儿档不在其中）
+    n_snaps: usize,
+    /// `(stamp, tier, 逻辑字节)`
+    retention: Vec<(String, String, u64)>,
+    orphans: Vec<Orphan>,
+    /// 命中外形（有 `_INCOMPLETE`、无清单）的**全部**份数 —— 用于"没报 ≠ 没有"
+    orphans_scanned: usize,
+}
+
+fn prune_plan(
+    dest: &Path,
+    keep_full: usize,
+    include_labeled: bool,
+) -> Result<PrunePlan, Box<dyn std::error::Error>> {
+    let snaps = list_snaps(dest);
+    let mut retention = Vec::new();
+    for stamp in retention_deletes(&snaps, keep_full, include_labeled) {
+        let s = snaps
+            .iter()
+            .find(|x| x.stamp == stamp)
+            .ok_or_else(|| format!("internal: {stamp} 不在快照列表"))?;
+        retention.push((s.stamp.clone(), s.tier.clone(), s.bytes_total));
+    }
+    let scan = stale_incomplete_orphans(dest, SystemTime::now(), STALE_INCOMPLETE_DAYS);
+    Ok(PrunePlan {
+        n_snaps: snaps.len(),
+        retention,
+        orphans: scan.candidates,
+        orphans_scanned: scan.scanned,
+    })
+}
+
+/// prune 的执行体（**`cmd_prune` 与 `--self-test` 共用** ⇒ 自检验的是真路径，不是复刻）。
+/// `dry=true` 只打印"将删"，一个字都不删；返回逻辑释放字节数（保留策略 + 孤儿档）。
+fn prune_execute(
+    dest: &Path,
+    plan: &PrunePlan,
+    dry: bool,
+    sink: &mut dyn FnMut(String),
+) -> Result<u64, Box<dyn std::error::Error>> {
+    let mut freed = 0u64;
+    for (stamp, tier, bytes) in &plan.retention {
+        freed += bytes;
+        if dry {
+            sink(format!(
+                "[prune] (dry-run) 将删 {stamp} ({tier}, 逻辑 {})",
+                human_bytes(*bytes)
+            ));
+        } else {
+            delete_snapshot(&dest.join(stamp))?;
+            sink(format!(
+                "[prune] 已删 {stamp} ({tier}, 逻辑 {})",
+                human_bytes(*bytes)
+            ));
+        }
+    }
+    for o in &plan.orphans {
+        if dry {
+            sink(format!(
+                "[prune] (dry-run) 将删孤儿不完整档 {}（有 {INCOMPLETE}、无 {MANIFEST}、标记已 {} 天）",
+                o.stamp, o.age_days
+            ));
+        } else {
+            delete_snapshot(&dest.join(&o.stamp))?;
+            sink(format!(
+                "[prune] 已删孤儿不完整档 {}（标记已 {} 天）",
+                o.stamp, o.age_days
+            ));
+        }
+    }
+    Ok(freed)
+}
+
+/// Q5(c)：`prune` 是否**只列不删** —— 缺省 dry-run，`--yes` 才真删（`--dry-run` 仍兼容）。
+/// 单测锁定"缺省必须不删"这条 fail-safe（`prune_defaults_to_dry_run_until_yes`）。
+fn prune_dry(a: &Argv) -> bool {
+    a.dry_run || !a.yes
+}
+
 // ---------------------------------------------------------------- 子命令：snapshot
 struct Argv {
     pos: Vec<String>,
@@ -721,6 +908,10 @@ struct Argv {
     include_labeled: bool,
     deep: bool,
     json: bool,
+    /// Q5(c)：`prune` 的真删开关（缺省 false ⇒ dry-run；见 `prune_dry`）
+    yes: bool,
+    /// Q5(c)：跑 `prune` 的 4 例夹具自检（1 正 3 负），不碰真 dest
+    self_test: bool,
 }
 
 /// 统一参数解析：位置参数进 pos；带值开关在缺值时 bad_args（不静默取默认）
@@ -741,6 +932,8 @@ fn parse_argv(rest: &[String], default_tier: &str) -> Result<Argv, Box<dyn std::
         include_labeled: false,
         deep: false,
         json: false,
+        yes: false,
+        self_test: false,
     };
     let mut i = 0;
     while i < rest.len() {
@@ -787,6 +980,15 @@ fn parse_argv(rest: &[String], default_tier: &str) -> Result<Argv, Box<dyn std::
             }
             "--json" => {
                 a.json = true;
+                i += 1;
+            }
+            // Q5(c)（2026-10-15）：`prune` 真删开关（缺省 dry-run）+ 自检入口
+            "--yes" => {
+                a.yes = true;
+                i += 1;
+            }
+            "--self-test" => {
+                a.self_test = true;
                 i += 1;
             }
             other if other.starts_with("--") => {
@@ -1177,43 +1379,52 @@ pub fn cmd_list(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 // ---------------------------------------------------------------- 子命令：prune
 pub fn cmd_prune(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let a = parse_argv(rest, "light")?;
+    if a.self_test {
+        return prune_self_test();
+    }
     let dest = a.dest.clone();
     let as_json = a.json;
     let include_labeled = a.include_labeled;
+    // 🔴 Q5(c)（2026-10-15，老板已批）：**缺省 dry-run** —— 删除动作必须显式 `--yes`。
+    // 与 `alpha runs prune` / `alpha note rm` 同一约定（破坏性操作默认只列不删）；
+    // `--dry-run` 仍接受（等价，向后兼容旧脚本/文档）。
+    let dry = prune_dry(&a);
     if !dest.exists() {
         return Err(format!("rejected: 目标目录不存在 {}", dest.display()).into());
     }
-    let snaps = list_snaps(&dest);
-    let dels = retention_deletes(&snaps, a.keep_full, include_labeled);
+    let plan = prune_plan(&dest, a.keep_full, include_labeled)?;
     let free_before = free_space(&dest.to_string_lossy()).unwrap_or(0);
-    let mut freed_logical = 0u64;
-    for stamp in &dels {
-        let s = snaps.iter().find(|x| x.stamp == *stamp).unwrap();
-        freed_logical += s.bytes_total;
-        if a.dry_run {
-            out(&format!(
-                "[prune] (dry-run) 将删 {} ({}, 逻辑 {})",
-                stamp,
-                s.tier,
-                human_bytes(s.bytes_total)
-            ));
-        } else {
-            delete_snapshot(&dest.join(stamp))?;
-            out(&format!(
-                "[prune] 已删 {} ({}, 逻辑 {})",
-                stamp,
-                s.tier,
-                human_bytes(s.bytes_total)
-            ));
-        }
-    }
+    let freed_logical = prune_execute(&dest, &plan, dry, &mut |s| out(&s))?;
     let free_after = free_space(&dest.to_string_lossy()).unwrap_or(0);
-    let keep = snaps.len() - dels.len();
+    let kept = plan.n_snaps - plan.retention.len();
+    let dels: Vec<String> = plan.retention.iter().map(|(s, _, _)| s.clone()).collect();
+    // 孤儿档一律报读数（哪怕待删 0 份）——「没报 ≠ 没有」：不打印会让人以为没扫
+    out(&format!(
+        "[prune] 孤儿不完整档扫描（有 {INCOMPLETE}、无 {MANIFEST}）：{} 份，其中标记 > {} 天 ⇒ 待删 {} 份{}",
+        plan.orphans_scanned,
+        STALE_INCOMPLETE_DAYS,
+        plan.orphans.len(),
+        if plan.orphans.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " —— {}",
+                plan.orphans
+                    .iter()
+                    .map(|o| format!("{}({}天)", o.stamp, o.age_days))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
+    ));
+    if dry {
+        out("[prune] 缺省 dry-run ⇒ 只列不删；确认无误后加 --yes 真删");
+    }
     out(&format!(
         "[prune] {} 份 → 保留 {} / 删除 {}；逻辑释放 {}，盘余 {} → {}（实际释放 {}）",
-        snaps.len(),
-        keep,
-        dels.len(),
+        kept + plan.retention.len(),
+        kept,
+        plan.retention.len(),
         human_bytes(freed_logical),
         human_bytes(free_before),
         human_bytes(free_after),
@@ -1225,12 +1436,168 @@ pub fn cmd_prune(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             emit::ok(
                 "backup",
                 &json!({
-                    "dry_run": a.dry_run, "deleted": dels, "kept": keep,
+                    "dry_run": dry,
+                    "deleted": dels,
+                    "stale_incomplete": plan.orphans.iter().map(|o| o.stamp.clone()).collect::<Vec<_>>(),
+                    "stale_incomplete_scanned": plan.orphans_scanned,
+                    "stale_incomplete_days": plan.orphans.iter().map(|o| o.age_days).collect::<Vec<_>>(),
+                    "stale_incomplete_threshold_days": STALE_INCOMPLETE_DAYS,
+                    "kept": kept,
                     "bytes_logical_freed": freed_logical,
                     "free_before": free_before, "free_after": free_after,
+                    "note": "缺省 dry-run；--yes 才真删（deleted = 保留策略待删/已删，stale_incomplete = 孤儿不完整档）",
                 })
             )
         );
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- Q5(c) 自检夹具与自检
+/// 夹具：造一个「不完整档」——`_INCOMPLETE` 标记 + 可选 `repo/`（真文件，让 hardlink/删除路径有东西可删）。
+/// `marker_age_days = None` ⇒ 标记 mtime = 现在（模拟"操作中"）。
+fn fixture_incomplete(
+    root: &Path,
+    stamp: &str,
+    marker_age_days: Option<i64>,
+) -> std::io::Result<()> {
+    let d = root.join(stamp);
+    fs::create_dir_all(d.join(MIRROR))?;
+    fs::write(d.join(MIRROR).join("dummy.bin"), b"q5c")?;
+    let marker = d.join(INCOMPLETE);
+    fs::write(&marker, b"")?;
+    if let Some(age) = marker_age_days {
+        backdate(&marker, age)?;
+    }
+    Ok(())
+}
+
+/// 夹具：造一个「完整档」——`_snapshot.json`（可被 `read_snap` 解析）+ `_COMPLETE`。
+fn fixture_complete(root: &Path, stamp: &str, age_days: i64) -> std::io::Result<()> {
+    let d = root.join(stamp);
+    fs::create_dir_all(d.join(MIRROR))?;
+    fs::write(d.join(MIRROR).join("dummy.bin"), b"complete")?;
+    fs::write(
+        d.join(MANIFEST),
+        "{\"tier\":\"light\",\"files\":1,\"bytes_total\":1024,\"bytes_copied\":0,\
+         \"files_copied\":0,\"files_linked\":1,\"seconds\":0.1}",
+    )?;
+    fs::write(d.join(COMPLETE), b"")?;
+    backdate(&d.join(MANIFEST), age_days)?;
+    Ok(())
+}
+
+/// 把文件 mtime 回拨 `age_days` 天（夹具用）。⚠️ 只对**文件**有效：Windows 上目录 mtime
+/// 没有 std 接口可设 —— 这也是判据取 `_INCOMPLETE` 标记 mtime 的原因之一。
+fn backdate(p: &Path, age_days: i64) -> std::io::Result<()> {
+    let t = SystemTime::now() - std::time::Duration::from_secs(age_days as u64 * 86_400 + 3_600);
+    fs::File::options().write(true).open(p)?.set_modified(t)
+}
+
+/// Q5(c) 自检（**4 例：1 正 + 3 负**）—— 在临时目录里造**真夹具**（真文件、真 mtime），
+/// 走 `prune_plan` + `prune_execute`（与 `prune --yes` **同一条路径**）后断言：
+/// - ① 20 天前的不完整档（阈值内）⇒ **不删**
+/// - ② 完整档（有 `_snapshot.json`）⇒ **永不删**（不进待删清单；真删后仍在）
+/// - ③ 有 `_INCOMPLETE` 但**刚写**（操作中）⇒ **不删**
+/// - ④ 40 天前的不完整档 ⇒ **列进待删**，且 dry-run 真的一个字都不删、`--yes` 路径真的删掉它
+///
+/// 自证能红：把 `stale_incomplete_orphans` 的 `age_days > max_age_days` 改成 `<` ⇒ ①③④ 全红；
+/// 去掉 `!p.join(MANIFEST).exists()` 那半个条件 ⇒ ② 红；把 `prune_dry` 改成恒 false ⇒ ③ 的
+/// "dry-run 不删"断言红。跑法：`md_tools backup prune --self-test`（`cargo test` 也会跑它）。
+fn prune_self_test() -> Result<(), Box<dyn std::error::Error>> {
+    let base =
+        std::env::temp_dir().join(format!("md_backup_prune_selftest_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base)?;
+    let stale = stamp_days_ago(STALE_INCOMPLETE_DAYS + 10); // ④ 40 天前的不完整档
+    let young = stamp_days_ago(20); // ① 阈值内的不完整档
+    let inprogress = stamp_now(); // ③ 刚写（操作中）
+    let complete_old = stamp_days_ago(STALE_INCOMPLETE_DAYS + 14); // ② 老完整档
+    let complete_new = stamp_days_ago(3); // ② 新完整档
+    fixture_incomplete(&base, &stale, Some(STALE_INCOMPLETE_DAYS + 10))?;
+    fixture_incomplete(&base, &young, Some(20))?;
+    fixture_incomplete(&base, &inprogress, None)?;
+    fixture_complete(&base, &complete_old, STALE_INCOMPLETE_DAYS + 14)?;
+    fixture_complete(&base, &complete_new, 3)?;
+
+    let (mut ok, mut bad) = (0usize, 0usize);
+    let mut check = |cond: bool, msg: String| {
+        if cond {
+            ok += 1;
+            out(&format!("[prune --self-test] ✓ {msg}"));
+        } else {
+            bad += 1;
+            out(&format!("[prune --self-test] ✗ {msg}"));
+        }
+    };
+    // 待删清单（**只列不删**的语义 = 本规则的判据）
+    let scan = stale_incomplete_orphans(&base, SystemTime::now(), STALE_INCOMPLETE_DAYS);
+    let cand = &scan.candidates;
+    let stamps: Vec<String> = cand.iter().map(|o| o.stamp.clone()).collect();
+    check(
+        stamps == vec![stale.clone()],
+        format!(
+            "④ 待删清单应恰为 [{stale}]（超 {STALE_INCOMPLETE_DAYS} 天的孤儿），实得 {stamps:?}"
+        ),
+    );
+    check(
+        scan.scanned == 3,
+        format!(
+            "「命中外形」读数应 = 3（3 个不完整档；2 个完整档不算），实得 {}",
+            scan.scanned
+        ),
+    );
+    check(
+        cand.first()
+            .is_some_and(|o| o.age_days >= STALE_INCOMPLETE_DAYS),
+        format!(
+            "④ 年龄读数应 ≥ {STALE_INCOMPLETE_DAYS} 天，实得 {:?}",
+            cand.first()
+        ),
+    );
+    check(
+        !stamps.contains(&complete_old) && !stamps.contains(&complete_new),
+        "② 完整档（有 _snapshot.json）**永不**进待删清单".to_string(),
+    );
+    // dry-run：一个字都不删（这是"缺省必须只列不删"的落地判据）
+    let plan0 = prune_plan(&base, 1, false)?;
+    prune_execute(&base, &plan0, true, &mut |_s| {})?;
+    check(
+        plan0.orphans.iter().any(|o| o.stamp == stale) && base.join(&stale).exists(),
+        format!("④ dry-run 必须列出 {stale} 且**不删**它"),
+    );
+    // 真删路径（= `prune --yes`）
+    let plan1 = prune_plan(&base, 1, false)?;
+    prune_execute(&base, &plan1, false, &mut |_s| {})?;
+    check(
+        !base.join(&stale).exists(),
+        "④ --yes 路径必须真删孤儿档".to_string(),
+    );
+    check(
+        base.join(&young).exists(),
+        "① 阈值内的不完整档必须保留".to_string(),
+    );
+    check(
+        base.join(&inprogress).exists(),
+        "③ 操作中（刚写）的目录必须保留".to_string(),
+    );
+    check(
+        base.join(&complete_old).exists(),
+        "② 老完整档必须保留".to_string(),
+    );
+    check(
+        base.join(&complete_new).exists(),
+        "② 新完整档必须保留".to_string(),
+    );
+    let _ = fs::remove_dir_all(&base);
+    out(&format!(
+        "[prune --self-test] {} 例：{} 通过 / {} 失败",
+        ok + bad,
+        ok,
+        bad
+    ));
+    if bad > 0 {
+        return Err(format!("rejected: prune 自检 {bad} 例失败").into());
     }
     Ok(())
 }
@@ -2591,21 +2958,6 @@ fn count_parquet(p: &Path) -> Result<i64, Box<dyn std::error::Error>> {
 mod tests_support {
     use super::*;
 
-    /// civil_from_days（测试用）：把 days_since_epoch 还原成 YYYYMMDD
-    pub fn ymd(days: i64) -> String {
-        let z = days + 719468;
-        let era = if z >= 0 { z } else { z - 146096 } / 146097;
-        let doe = z - era * 146097;
-        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-        let y = yoe + era * 400;
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-        let mp = (5 * doy + 2) / 153;
-        let d = doy - (153 * mp + 2) / 5 + 1;
-        let m = if mp < 10 { mp + 3 } else { mp - 9 };
-        let y = if m <= 2 { y + 1 } else { y };
-        format!("{y:04}{m:02}{d:02}")
-    }
-
     pub fn today_days() -> i64 {
         let (y, m, d, ..) = now_parts();
         days_from_civil(y, m as i32, d as i32)
@@ -2669,6 +3021,38 @@ mod tests {
         assert_eq!(a.keep_full, 1, "full 档默认只保 1 份");
         assert_eq!(a.reserve_gb, 150, "空间守卫默认水位 150 GB");
         assert!(!a.dry_run && !a.no_prune);
+    }
+
+    /// Q5(c)（2026-10-15）：`prune` **缺省必须只列不删**，`--yes` 才真删。
+    /// ⚠️ 与 `defaults_are_light_and_single_full` 不冲突：那条锁的是 **snapshot**（必须真写），
+    /// 本条的 fail-safe 只在 `cmd_prune` 里生效（`prune_dry`）。
+    /// 自证能红：把 `prune_dry` 改成 `a.dry_run`（丢掉 `!a.yes`）⇒ 第 2 条断言红。
+    #[test]
+    fn prune_defaults_to_dry_run_until_yes() {
+        assert!(
+            prune_dry(&parse_argv(&[], "light").unwrap()),
+            "缺省必须 dry-run（只列待删清单）"
+        );
+        assert!(
+            !prune_dry(&parse_argv(&["--yes".to_string()], "light").unwrap()),
+            "--yes 才真删"
+        );
+        assert!(
+            prune_dry(&parse_argv(&["--yes".into(), "--dry-run".into()], "light").unwrap()),
+            "--yes --dry-run 并存时以 dry-run 为准（保守）"
+        );
+        // 自检入口必须能被解析（否则 `backup prune --self-test` 直接 bad_args）
+        assert!(
+            parse_argv(&["--self-test".to_string()], "light")
+                .unwrap()
+                .self_test
+        );
+    }
+
+    /// Q5(c) 自检本体（4 例：1 正 3 负）必须在 `cargo test` 里也跑 —— 免人工记得跑 CLI。
+    #[test]
+    fn prune_self_test_passes_all_four_cases() {
+        prune_self_test().expect("Q5(c) 自检必须全绿");
     }
 
     /// 🔴 **BACKUP-HANG-20261014 的回归**：`walk` 判定"能否硬链接"必须

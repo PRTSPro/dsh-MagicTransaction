@@ -202,6 +202,72 @@ pub fn align_turnover_for_cost(
         .collect()
 }
 
+/// Q4（2026-10-15，老板 2026-10-14 22:45 已批）：`perf/<id>.csv` 的逐期追加列 —— **一次算完 5 列**
+/// （与 `perf_rows` 逐期对齐；纯函数 ⇒ 可单测，调用方 `alpha.rs::bench_once` 只负责喂参数）。
+///
+/// 返回 `(ls_ret, ls_nav, top_nav_net, bottom_nav_net, ls_nav_net_both)`：
+/// - `ls_ret = top_ret − bottom_ret`（NaN 传播）；
+/// - `ls_nav` 只在**非重叠期**复利（与 `top_nav` 同一条规则）；
+/// - `top_nav_net / bottom_nav_net` = 两腿各自按自身单边换手 × `cost_bps` 扣成本后的净值
+///   （`cost_bps = 0` ⇒ **逐位等于** gross 净值：乘的是 `1.0`，不是"近似"）；
+/// - `ls_nav_net_both`（**Q4 新增**）= **两腿成本都算**的多空净值。
+///
+/// 🔴 两个多空净口径**构造不同**，别当同一个数用（报告里并排标注，见 `alpha.rs` 的 report 段）：
+/// - `ls_nav_net = top_nav_net − bottom_nav_net`（F-2 展示口径 = 两腿各自扣成本后做差）——
+///   空腿的成本在价差里表现为**对冲增益** ⇒ 净口径**未必**比 gross 差
+///   （实测 mom60 −36.878% → −36.863%，见 `.agents/docs/因子系统.md` §20）；
+/// - `ls_nav_net_both`（Q4）= **真多空总成本**口径：长腿扣 `(1 − c·tv_top)`，空腿是**义务**、
+///   做空方**付**成本 ⇒ 义务变大 `(1 + c·tv_bot)` ⇒ 多空净值变小。
+///   两条恒等关系（单测锁定，且是判据）：
+///   ① `cost_bps = 0` ⇒ `ls_nav_net_both == ls_nav_net`（**逐位**：两个累乘子都退化成 `× 1.0`）；
+///   ② `cost_bps > 0` 且空腿有换手 ⇒ `ls_nav_net_both ≤ ls_nav_net`
+///   （等号仅当 `tv_bot = 0`；两腿都是多头组合 ⇒ 期收益 > −100%，不会出现负因子翻转序）。
+///
+/// `common` = 三侧均非 NaN 的非重叠期下标（`alpha.rs` 的 `common`，原样传入）。
+pub fn perf_extras_series(
+    perf_rows: &[(usize, bool, f64, f64, f64)],
+    common: &[usize],
+    tv_top: &[f64],
+    tv_bot: &[f64],
+    cost_bps: f64,
+) -> Vec<(f64, f64, f64, f64, f64)> {
+    let c = cost_bps / 10_000.0;
+    let common_pos: std::collections::BTreeMap<usize, usize> =
+        common.iter().enumerate().map(|(k, i)| (*i, k)).collect();
+    let (mut ls_nav, mut nt_n, mut nb_n, mut nb_n_both) = (1.0f64, 1.0f64, 1.0f64, 1.0f64);
+    let mut out: Vec<(f64, f64, f64, f64, f64)> = Vec::with_capacity(perf_rows.len());
+    for (i, (_, is_nl, t, b, _)) in perf_rows.iter().enumerate() {
+        if *is_nl {
+            let ft = match common_pos.get(&i) {
+                Some(k) => 1.0 - c * tv_top.get(*k).copied().unwrap_or(0.0).max(0.0),
+                None => 1.0,
+            };
+            let fb = match common_pos.get(&i) {
+                Some(k) => 1.0 - c * tv_bot.get(*k).copied().unwrap_or(0.0).max(0.0),
+                None => 1.0,
+            };
+            // Q4：空腿是**义务**（做空方付成本 ⇒ 义务变大），与长腿的扣减反号
+            let fb_both = match common_pos.get(&i) {
+                Some(k) => 1.0 + c * tv_bot.get(*k).copied().unwrap_or(0.0).max(0.0),
+                None => 1.0,
+            };
+            if !t.is_nan() {
+                nt_n *= (1.0 + t) * ft;
+            }
+            if !b.is_nan() {
+                nb_n *= (1.0 + b) * fb;
+                nb_n_both *= (1.0 + b) * fb_both;
+            }
+            let lr = t - b;
+            if !lr.is_nan() {
+                ls_nav *= 1.0 + lr;
+            }
+        }
+        out.push((t - b, ls_nav, nt_n, nb_n, nt_n - nb_n_both));
+    }
+    out
+}
+
 // ════════════════════════════════════════════════════════════════ F-1：期货保证金量化
 //
 // 缺的是什么（缺陷单 F-1，🔴 阻塞）：`Equal/Score/InvVol/RiskParity` 四种权重**与保证金、
@@ -435,6 +501,159 @@ mod tests {
         let hi = apply_cost_to_nav(&top_nav, &tv, 100.0);
         let hi_b = apply_cost_to_nav(&bot_nav, &tv, 100.0);
         assert!((hi[3] - hi_b[3]) < (top_net[3] - bot_net[3]));
+    }
+
+    /// F-2 时代的逐期追加列**逐字复刻**（4 列）—— 作为 Q4 的 oracle：
+    /// 新实现的前 4 列必须与它**逐位**相同（"纯增量"的算术保证）。
+    fn old_four(
+        perf_rows: &[(usize, bool, f64, f64, f64)],
+        common: &[usize],
+        tv_top: &[f64],
+        tv_bot: &[f64],
+        cost_bps: f64,
+    ) -> Vec<(f64, f64, f64, f64)> {
+        let c = cost_bps / 10_000.0;
+        let common_pos: std::collections::BTreeMap<usize, usize> =
+            common.iter().enumerate().map(|(k, i)| (*i, k)).collect();
+        let (mut ls_nav, mut nt_n, mut nb_n) = (1.0f64, 1.0f64, 1.0f64);
+        let mut out: Vec<(f64, f64, f64, f64)> = Vec::new();
+        for (i, (_, is_nl, t, b, _)) in perf_rows.iter().enumerate() {
+            if *is_nl {
+                let ft = match common_pos.get(&i) {
+                    Some(k) => 1.0 - c * tv_top.get(*k).copied().unwrap_or(0.0).max(0.0),
+                    None => 1.0,
+                };
+                let fb = match common_pos.get(&i) {
+                    Some(k) => 1.0 - c * tv_bot.get(*k).copied().unwrap_or(0.0).max(0.0),
+                    None => 1.0,
+                };
+                if !t.is_nan() {
+                    nt_n *= (1.0 + t) * ft;
+                }
+                if !b.is_nan() {
+                    nb_n *= (1.0 + b) * fb;
+                }
+                let lr = t - b;
+                if !lr.is_nan() {
+                    ls_nav *= 1.0 + lr;
+                }
+            }
+            out.push((t - b, ls_nav, nt_n, nb_n));
+        }
+        out
+    }
+
+    /// Q4 夹具：6 期全非重叠，top 恒涨 / bottom 恒跌，两侧换手都非零（含一个 0 期）。
+    fn q4_fixture() -> (
+        Vec<(usize, bool, f64, f64, f64)>,
+        Vec<usize>,
+        Vec<f64>,
+        Vec<f64>,
+    ) {
+        let rows: Vec<(usize, bool, f64, f64, f64)> = (0..6)
+            .map(|i| (i, true, 0.18 + 0.01 * i as f64, -0.09, 0.002))
+            .collect();
+        let common: Vec<usize> = (0..6).collect();
+        let tv_top = vec![1.0, 0.5, 0.0, 0.25, 1.0, 0.75];
+        let tv_bot = vec![0.4, 0.0, 0.8, 0.5, 0.25, 1.0];
+        (rows, common, tv_top, tv_bot)
+    }
+
+    /// Q4 判据①（零成本逐位相等）+ 判据③（**既有 4 列逐位不变**，与 F-2 oracle 对拍）。
+    /// 自证能红：把新列写成 `nt_n - nb_n * (1.0 + c*tv)` 这类"另一种构造" ⇒ ① 立即红；
+    /// 把 `fb_both` 的乘子塞进 `nb_n` 的累乘 ⇒ ③ 立即红（既有列被动）。
+    #[test]
+    fn q4_zero_cost_equals_ls_nav_net_bitwise_and_keeps_old_columns() {
+        let (rows, common, tv_top, tv_bot) = q4_fixture();
+        let new = perf_extras_series(&rows, &common, &tv_top, &tv_bot, 0.0);
+        let old = old_four(&rows, &common, &tv_top, &tv_bot, 0.0);
+        for (i, (n, o)) in new.iter().zip(old.iter()).enumerate() {
+            assert_eq!(
+                (n.0, n.1, n.2, n.3),
+                (o.0, o.1, o.2, o.3),
+                "第 {i} 期既有 4 列必须逐位不变（Q4 = 纯增量）"
+            );
+            assert_eq!(
+                n.4,
+                n.2 - n.3,
+                "第 {i} 期 cost_bps=0 ⇒ ls_nav_net_both 必须**逐位**等于 ls_nav_net"
+            );
+        }
+        // 非零成本下同样逐位锁定既有 4 列（成本路径也没被动）
+        let (n10, o10) = (
+            perf_extras_series(&rows, &common, &tv_top, &tv_bot, 10.0),
+            old_four(&rows, &common, &tv_top, &tv_bot, 10.0),
+        );
+        for (i, (n, o)) in n10.iter().zip(o10.iter()).enumerate() {
+            assert_eq!(
+                (n.0, n.1, n.2, n.3),
+                (o.0, o.1, o.2, o.3),
+                "第 {i} 期既有 4 列在 cost>0 下也必须逐位不变"
+            );
+        }
+    }
+
+    /// Q4 判据②（正成本 ⇒ 新列 ≤ 旧列，且空腿换手单独就能驱动），外加两条方向性证据：
+    /// ① 空腿成本在**旧口径**下是"对冲增益"（ls_nav_net 反而变大），在**新口径**下是净扣减；
+    /// ② 成本越大新列越小（单调）—— 抓"成本没进新列"或"进错侧"。
+    /// 自证能红：`fb_both` 写成 `1.0 - c*tv`（= 与 `fb` 同式）⇒ 下面 3 条断言全红。
+    #[test]
+    fn q4_both_leg_costs_lower_ls_nav_and_short_leg_alone_drives_it() {
+        let (rows, common, tv_top, tv_bot) = q4_fixture();
+        let e0 = perf_extras_series(&rows, &common, &tv_top, &tv_bot, 0.0);
+        let e10 = perf_extras_series(&rows, &common, &tv_top, &tv_bot, 10.0);
+        let e100 = perf_extras_series(&rows, &common, &tv_top, &tv_bot, 100.0);
+        for i in 0..rows.len() {
+            let old10 = e10[i].2 - e10[i].3;
+            assert!(
+                e10[i].4 <= e0[i].4,
+                "第 {i} 期：正成本只会让「两腿成本都算」的净值变小"
+            );
+            assert!(
+                e10[i].4 <= old10,
+                "第 {i} 期 ls_nav_net_both {} 必须 ≤ ls_nav_net {old10}（两腿成本都算）",
+                e10[i].4
+            );
+            if tv_bot[i] > 0.0 {
+                assert!(
+                    e10[i].4 < old10,
+                    "第 {i} 期空腿有换手（tv_bot={}）⇒ 必须**严格**更小",
+                    tv_bot[i]
+                );
+                assert!(e100[i].4 < e10[i].4, "第 {i} 期：成本越大新列越小（单调）");
+            } else if tv_bot[..=i].iter().all(|x| *x == 0.0) {
+                // 空腿**到该期为止**零换手 ⇒ 两口径逐位相等（空腿成本差恰为 0）
+                assert_eq!(
+                    e10[i].4, old10,
+                    "第 {i} 期：空腿至今零换手 ⇒ 两口径必须逐位相等"
+                );
+            }
+        }
+        // 空腿前 2 期零换手 ⇒ 这两期两口径逐位相等，第 3 期起才分叉（把"等号条件"钉死）
+        let tv_bot_late = vec![0.0, 0.0, 0.8, 0.5, 0.25, 1.0];
+        let l10 = perf_extras_series(&rows, &common, &tv_top, &tv_bot_late, 10.0);
+        for i in [0usize, 1] {
+            assert_eq!(l10[i].4, l10[i].2 - l10[i].3);
+        }
+        assert!(
+            l10[2].4 < l10[2].2 - l10[2].3,
+            "第 3 期空腿开始换手 ⇒ 必须分叉"
+        );
+        // ② 只动空腿（top 侧零换手）：旧口径 = 对冲增益（变大）；新口径 = 净扣减（变小）
+        let tv_top0 = vec![0.0f64; rows.len()];
+        let (o0, o10) = (
+            perf_extras_series(&rows, &common, &tv_top0, &tv_bot, 0.0),
+            perf_extras_series(&rows, &common, &tv_top0, &tv_bot, 10.0),
+        );
+        let last = rows.len() - 1;
+        assert!(
+            o10[last].2 - o10[last].3 > o0[last].2 - o0[last].3,
+            "旧口径（两腿各自扣成本后做差）：空腿成本是**对冲增益** ⇒ ls_nav_net 变大"
+        );
+        assert!(
+            o10[last].4 < o0[last].4,
+            "新口径（两腿成本都算）：空腿成本是**净扣减** ⇒ ls_nav_net_both 必须变小"
+        );
     }
 
     /// F-1 负例自证（2026-10-14）：预算贪心 + 整手。

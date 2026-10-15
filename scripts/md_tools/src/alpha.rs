@@ -2244,10 +2244,12 @@ struct BenchRow {
     perf: Value,
     /// P0：逐期明细 `(日期下标, 是否非重叠, top 收益, bottom 收益, 基准收益)`
     perf_rows: Vec<(usize, bool, f64, f64, f64)>,
-    /// F-2（2026-10-14）：`perf/<id>.csv` 的追加列（与 `perf_rows` **逐期对齐**）：
-    /// `(ls_ret, ls_nav, top_nav_net, bottom_nav_net)`。
-    /// `ls_nav` 只在非重叠期复利（与 `top_nav` 同一规则）；`*_nav_net` 按 `cost_bps` 各自扣成本。
-    perf_extras: Vec<(f64, f64, f64, f64)>,
+    /// F-2（2026-10-14）/ Q4（2026-10-15）：`perf/<id>.csv` 的追加列（与 `perf_rows` **逐期对齐**）：
+    /// `(ls_ret, ls_nav, top_nav_net, bottom_nav_net, ls_nav_net_both)`。
+    /// `ls_nav` 只在非重叠期复利（与 `top_nav` 同一规则）；`*_nav_net` 按 `cost_bps` 各自扣成本；
+    /// `ls_nav_net_both`（Q4）= **两腿成本都算**（与 `ls_nav_net`「两腿各自扣成本后做差」并列）——
+    /// 口径与两条恒等关系见 `alpha_portfolio::perf_extras_series` 的 docstring（有单测锁定）。
+    perf_extras: Vec<(f64, f64, f64, f64, f64)>,
     /// A6（2026-10-10）：容量/集中度 —— 持仓标的成交额中位数、单仓占日成交额比、最高 5% 期数收益占比
     cap_adv_median: f64,
     cap_pos_pct_median: f64,
@@ -3027,42 +3029,17 @@ fn bench_run(
             })
             .collect();
 
-        // ── F-2（2026-10-14）：`perf/<id>.csv` 的追加列（逐期，与 `perf_rows` 对齐）──
-        // `ls_ret = top_ret − bottom_ret`（NaN 传播）；`ls_nav` 只在该期**非重叠**时复利（与 top_nav 同规则）；
-        // `top_nav_net / bottom_nav_net` = 各自按自身单边换手 × cost_bps 扣成本后的净值
-        // （`cost_bps=0` ⇒ **逐位等于** gross 净值；乘的是 `1.0`，不是"近似"）。
-        // `ls_nav_net = top_nav_net − bottom_nav_net`（两腿净值之差 —— 展示口径，与统计口径的 `ls_*_net` 构造不同）。
-        let perf_extras: Vec<(f64, f64, f64, f64)> = {
-            let c = a.cost_bps / 10_000.0;
-            let common_pos: std::collections::BTreeMap<usize, usize> =
-                common.iter().enumerate().map(|(k, i)| (*i, k)).collect();
-            let (mut ls_nav, mut nt_n, mut nb_n) = (1.0f64, 1.0f64, 1.0f64);
-            let mut out: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(perf_rows.len());
-            for (i, (_, is_nl, t, b, _)) in perf_rows.iter().enumerate() {
-                if *is_nl {
-                    let ft = match common_pos.get(&i) {
-                        Some(k) => 1.0 - c * tv_top.get(*k).copied().unwrap_or(0.0).max(0.0),
-                        None => 1.0,
-                    };
-                    let fb = match common_pos.get(&i) {
-                        Some(k) => 1.0 - c * tv_bot.get(*k).copied().unwrap_or(0.0).max(0.0),
-                        None => 1.0,
-                    };
-                    if !t.is_nan() {
-                        nt_n *= (1.0 + t) * ft;
-                    }
-                    if !b.is_nan() {
-                        nb_n *= (1.0 + b) * fb;
-                    }
-                    let lr = t - b;
-                    if !lr.is_nan() {
-                        ls_nav *= 1.0 + lr;
-                    }
-                }
-                out.push((t - b, ls_nav, nt_n, nb_n));
-            }
-            out
-        };
+        // ── F-2（2026-10-14）/ Q4（2026-10-15）：`perf/<id>.csv` 的追加列（逐期，与 `perf_rows` 对齐）──
+        // 5 列**一次算完**（纯函数在 `alpha_portfolio::perf_extras_series`，带单测与 F-2 oracle 对拍）：
+        //   `ls_ret = top_ret − bottom_ret`（NaN 传播）；`ls_nav` 只在该期**非重叠**时复利（与 top_nav 同规则）；
+        //   `top_nav_net / bottom_nav_net` = 各自按自身单边换手 × cost_bps 扣成本后的净值
+        //   （`cost_bps=0` ⇒ **逐位等于** gross 净值；乘的是 `1.0`，不是"近似"）。
+        //   `ls_nav_net = top_nav_net − bottom_nav_net`（两腿各自扣成本后做差 —— F-2 展示口径）。
+        //   `ls_nav_net_both`（Q4）= **两腿成本都算**：长腿扣 `(1 − c·tv_top)`、空腿**义务**加
+        //   `(1 + c·tv_bot)`（做空方付成本 ⇒ 义务变大）⇒ `cost=0` 逐位等于 `ls_nav_net`、`cost>0` 时 ≤ 它。
+        let perf_extras = crate::alpha_portfolio::perf_extras_series(
+            &perf_rows, &common, &tv_top, &tv_bot, a.cost_bps,
+        );
 
         // ── A6（2026-10-10）：容量 + 收益集中度（因子系统 §9.3 缺口 #8/#9）──
         // 容量 = 持仓标的的成交额中位数 + 给定资金下**单仓占日成交额比**（`--capital`，缺省 50 万）；
@@ -3759,13 +3736,14 @@ fn bench_run(
             // P0-2：逐期净证明细（**净值只在非重叠期复利**，与年化/夏普口径一致；
             // 重叠行仍输出当期收益与"到目前为止的非重叠净值"，便于对账）
             // F-2（2026-10-14）：追加 `ls_ret / ls_nav / top_nav_net / bottom_nav_net / ls_nav_net`
-            // —— 既有 8 列的名字、位置、数值一律不动（纯追加）。
+            // Q4（2026-10-15）：再追加 `ls_nav_net_both`（两腿成本都算）—— **既有 13 列的名字、位置、
+            // 数值一律不动（纯追加）**，逐位由 A 股/ETF 对拍（新旧二进制，cost 0/10）锁定。
             {
                 let pf_dir = run_dir.join("perf");
                 std::fs::create_dir_all(&pf_dir)?;
                 let mut s = String::from(
                     "date,is_nonoverlap,top_ret,bottom_ret,bench_ret,top_nav,bottom_nav,bench_nav,\
-                     ls_ret,ls_nav,top_nav_net,bottom_nav_net,ls_nav_net\n",
+                     ls_ret,ls_nav,top_nav_net,bottom_nav_net,ls_nav_net,ls_nav_net_both\n",
                 );
                 let (mut nt, mut nb, mut nm) = (1.0f64, 1.0f64, 1.0f64);
                 for (i, (d, is_nl, t, b, bm)) in r.perf_rows.iter().enumerate() {
@@ -3780,14 +3758,13 @@ fn bench_run(
                             nm *= 1.0 + bm;
                         }
                     }
-                    let (ls_ret, ls_nav, ntn, nbn) = r.perf_extras.get(i).copied().unwrap_or((
-                        f64::NAN,
-                        f64::NAN,
-                        f64::NAN,
-                        f64::NAN,
-                    ));
+                    let (ls_ret, ls_nav, ntn, nbn, ls_net_both) = r
+                        .perf_extras
+                        .get(i)
+                        .copied()
+                        .unwrap_or((f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN));
                     s.push_str(&format!(
-                        "{},{},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6}\n",
+                        "{},{},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6}\n",
                         panels.dates[*d],
                         i32::from(*is_nl),
                         t,
@@ -3800,7 +3777,8 @@ fn bench_run(
                         ls_nav,
                         ntn,
                         nbn,
-                        ntn - nbn
+                        ntn - nbn,
+                        ls_net_both
                     ));
                 }
                 std::fs::write(pf_dir.join(format!("{}.csv", r.id)), s)?;
@@ -4163,11 +4141,15 @@ fn bench_run(
             ));
         }
         md.push_str(&format!(
-            "\n> **成本口径（F-2）**：`cost_bps={}`；净口径 = 两腿**各自**按自身单边换手扣成本后的\
+            "\n> **成本口径（F-2 / Q4）**：`cost_bps={}`；净口径 = 两腿**各自**按自身单边换手扣成本后的\
              **收益差**（`rows.csv` 的 `ls_ann_net/ls_sharpe_net/...`）；\
              `perf/<id>.csv` 的 `ls_nav_net` 是**两腿净值之差**（`top_nav_net − bottom_nav_net`，展示口径）\
              —— 两者构造不同（一个复利收益差、一个净值差），别当同一个数用。\n\
-             > ⚠️ `ls_nav`/`ls_nav_net` 只在**非重叠期**复利（与 `top_nav` 同规则）；\
+             > **Q4 新增 `ls_nav_net_both` = 两腿成本都算**（长腿扣成本、空腿是**义务** ⇒ 加成本）：\
+             与 `ls_nav_net`（两腿各自扣成本后做差）并列 —— 空腿成本在旧口径里表现为**对冲增益**\
+             （净口径未必更差），在新口径里是**净扣减**；`cost_bps=0` 时两者**逐位相等**，\
+             `cost_bps>0` 时 `ls_nav_net_both ≤ ls_nav_net`（等号仅当该期空腿零换手）。\n\
+             > ⚠️ `ls_nav`/`ls_nav_net`/`ls_nav_net_both` 只在**非重叠期**复利（与 `top_nav` 同规则）；\
              重叠行的 `ls_ret` 仍在，但**不进净值**。\n",
             a.cost_bps
         ));
