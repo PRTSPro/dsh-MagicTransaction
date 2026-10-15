@@ -2248,8 +2248,32 @@ def case_CRYPTO03_budget_failfast_selftest() -> list:
     ]
 
 
-CASES = {
-    "REP-01 研报域（类别·路径·NaN·反爬·派生列名·三脚本自检）": case_REP01_report_domain,
+def case_CRYPTO04_archive_source_check_selftest() -> list:
+    """CRYPTO-04（2026-10-15）：把「加密归档源」的两套判据拉进自动化网。
+
+    工单 §5 D1/D2。为什么必须挂进回归（不是"跑过就算"）：
+      · **D1 落地**（归档 zip → metrics_5m/funding）：82 条自检里有 7 条红例证明过的
+        「目录名 / 成员名 / 上界夹取 / 404 策略」——这些错了不会崩，只会**静默少数据**；
+      · **D2 判据**（账本 ↔ S3 归档清单对拍）：它是 C3/Q12 的机器可判版本，判据本身也会腐烂
+        （本仓三次先例：原始层自检漂移成恒 FAIL / 量级合理性 `--full` 从不执行 /
+        日志自检 30 例从不执行）⇒ 自检必须**每次门禁都跑一遍**。
+    本用例只跑 `--self-test`（**不联网、不连库、秒级**）；真库对拍用
+    `--source-check --sample N`（要联网，不进 CI）。
+    """
+    import subprocess
+    mod = LANDING / "加密归档源.py"
+    r = subprocess.run([sys.executable, str(mod), "--self-test"],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    t = ((r.stdout or "") + (r.stderr or "")).strip()
+    return [
+        ("CRYPTO-04 加密归档源 --self-test 全过（82 条：URL/成员名/上界夹取/404 策略/"
+         "D2 清单解析·翻页·窗口夹取·三路径账本并集）",
+         r.returncode == 0 and "全部通过" in t,
+         (t.splitlines()[-1][:140] if t else "")),
+    ]
+
+
+CASES = {    "REP-01 研报域（类别·路径·NaN·反爬·派生列名·三脚本自检）": case_REP01_report_domain,
     "RT-SNAP-01 实时快照通道（单位/停牌/前缀/failover）": case_RT_SNAP01_snapshot_channel,
     "C-1 财务公告流四关键词共写": case_C1_ann_disclosure_multi_keyword,    "C-1b 写后读回核对判据自证": case_C1_merge_readback_guard,
     "C-1c 公告翻页不看 totalpages（修前每日丢尾部）": case_C1c_ann_pagination,
@@ -2268,6 +2292,7 @@ CASES = {
     "F-IDX-04 指数 --json 活开关": case_FIDX04_json_alive,
     "B1-residual 加密账本「该日已闭合」守门": case_B1residual_closed_day,
     "CRYPTO-03 加密日更预算闸 fail-fast（自检）": case_CRYPTO03_budget_failfast_selftest,
+    "CRYPTO-04 加密归档源（D1 落地 + D2 账本↔S3 对拍判据，自检）": case_CRYPTO04_archive_source_check_selftest,
     "CD-CR-04 加密逐标的覆盖判据": case_CDCR04_symbol_coverage,
     "AP-01 交易日历水平线 fail-closed": case_AP01_calendar_horizon,
     "GATE-NEW-02 指纹报警不洗白基线": case_FP02_changed_not_washed,

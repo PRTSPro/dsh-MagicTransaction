@@ -110,10 +110,14 @@ r"""加密归档源落地（Binance 官方公共数据归档 data.binance.vision
     %PY% scripts\v2\落地\加密归档源.py --datasets metrics --symbols all --start 2025-01-01 --limit 200
     %PY% scripts\v2\落地\加密归档源.py --datasets funding --symbols all --start 2020-01 --end 2021-12
     %PY% scripts\v2\落地\加密归档源.py --self-test                  # 判据自证（不联网不连库）
+    %PY% scripts\v2\落地\加密归档源.py --source-check --sample 10  # **D2**：账本 ↔ S3 归档清单对拍（只列举，不下载）
     %PY% scripts\v2\落地\加密归档源.py --json                       # 机器接口（envelope schema=1）
 
     ⚠️ `--limit N` = **每个数据集各限 N 个文件**（不是全局），否则前一个数据集会把额度吃光、
        后一个**一个都不跑**且看起来正常结束（本仓刚踩过同形的"头部队饿死后队"）。
+    ⚠️ `--source-check` 是**独立模式**（不下载、不写库、不写原始层；只读挂库 + 逐符号 S3 列举）：
+       每个(dataset, 符号) 1 次 HTTP ⇒ `--sample N` 控制抽检规模。判红两类：
+       「归档有 / 我们无账本」（覆盖缺口）与「账本 ok / 归档没有」（🔴 账本在撒谎）。
 
 ⚠️ **逗号列表一律加引号**（PowerShell 会把 `1d`/`1l` 当数值字面量后缀，本仓已踩过）。
 ⚠️ 网络：加密源**必须显式走代理**，只认 `ADATA_CRYPTO_PROXY`（缺省 `http://127.0.0.1:7897`；
@@ -132,8 +136,10 @@ import re
 import sys
 import time
 import zipfile
+import xml.etree.ElementTree as _ET
 from datetime import date as _date, datetime, timedelta, timezone
 from typing import Any, Callable, Iterable
+from urllib.parse import quote as _quote
 
 # ⚠️ 与项目其他数据源**相反**：加密交易所直连不通（DNS 污染 + 超时），必须走 Clash 代理。
 # 这里清掉通用代理变量只是防"半路被别的脚本设上"，真正的代理由 `_cryptosrc.resolve_proxy()`
@@ -152,14 +158,35 @@ _KNOWN_FLAGS = (
     "--dry-run", "--json", "--help", "--self-test",
     "--symbols", "--datasets", "--start", "--end",
     "--budget", "--pause", "--limit",
+    "--source-check", "--sample", "--compare-symbols",
 )
 
 CMD = "加密归档源"
 
 #: 归档基址（data.binance.vision 由 S3 直供；U 本位合约 = futures/um）
 ARCHIVE_BASE = "https://data.binance.vision/data/futures/um"
-#: S3 列举入口（免鉴权；本模块目前只用它做探针/文档，主流程按符号白名单拼 URL）
+#: S3 列举入口（免鉴权；D2 的「账本 ↔ 归档清单」对拍走它，主流程按符号白名单拼 URL）
 S3_LIST = "https://s3-ap-northeast-1.amazonaws.com/data.binance.vision"
+#: S3 ListObjectsV2 响应的 XML 命名空间（`Contents`/`CommonPrefixes`/`NextContinuationToken`）
+_S3_KV = "{http://s3.amazonaws.com/doc/2006-03-01/}"
+#: S3 每页上限（实测 1000；**不翻页会静默截断** ⇒ 见 `s3_list_prefix` 的红字）
+S3_PAGE_ITEMS = 1000
+#: D2 数据集 → S3 前缀段（daily metrics / monthly fundingRate）
+ARCHIVE_SET = {
+    "metrics": ("daily", "metrics"),
+    "funding": ("monthly", "fundingRate"),
+}
+
+
+def _set_name(dataset: str) -> str:
+    """数据集的**归档目录名**（`metrics` / `fundingRate`）。
+
+    抽成函数不是为了好看：`--source-check` 的前缀与 `parse_archive_keys` 的**文件名模式**
+    必须来自同一个源，否则"列举前缀改了、解析模式没改"会让每个 key 都变成 extra。
+    **测试与红例证明靠替换本函数来注入坏前缀**（比替换整个 dict 更小、更精确）。
+    """
+    return ARCHIVE_SET[dataset][1]
+
 
 #: metrics 归档 CSV 的列（**按列名取值，不按位置** —— 位置解析在源加列时会静默错位）
 METRICS_SRC = ("create_time", "symbol", "sum_open_interest", "sum_open_interest_value",
@@ -1067,6 +1094,259 @@ def land_funding_month(con, http, month: _date, symbols: list, *,
     return stat, marks
 
 
+# ---------------------------------------------------------------- D2 账本 ↔ 归档清单对拍
+#
+# 工单 §5 D2（老板 2026-10-14 22:45 批、2026-10-15 实施）：把「我们以为取过 / 归档到底有没有」
+# 变成**机器可判**。C3/Q12(a) 只能按 `import_log` 分档（never/broken），它**永远分不出**
+# 「账本说 ok 而归档里根本没这个文件」——那才是"持久化层撒谎"的形状，只有跟源清单对拍才看得见。
+#
+# 判据三类（每类的修法不同；**都不是"解码失败"这类噪声**）：
+#   · `no_ledger`（归档有文件 / 我们没账本）⇒ **覆盖缺口**：Q9 水位轮转还没轮到它（加轮转/加预算）
+#   · `retry`    （归档有文件 / 账本记了 partial|fail）⇒ 下一轮日更会重取，不判红（**可见但不算错**）
+#   · `empty`    （归档有文件 / 大小 0 字节）⇒ 源侧占位文件，下不到东西；记数不判红
+#   · `extra`    （归档**没有** / 账本 ok）⇒ 🔴 **最硬的一条**：我们不是"没取"，是**记了一个源侧
+#                 不存在的单元** ⇒ 账本在撒谎（URL 拼错 / 归档事后修订删件 / 数据集名写错）
+#                 实测例证：`加密质检` C6 的 `fail` 里有 **744,300 条在上市日之前**（结构性不可愈），
+#                 那类行**只能是**账本侧的产物 —— 本判据就是用来抓它同族的。
+# 判红只认 `extra` 与 `no_ledger`；`retry`/`empty` 单列计数（**不许静默吞掉**：全都进 summary）。
+#
+# ⚠️ 与归档"会改历史"的关系：归档有 `updates/` 修订表，事后删件是真实存在的
+#    （2022-08-08 kline / 2022-04-21 aggTrades，见官方 README）⇒ `extra` 也可能是源侧修订，
+#    故 summary 里带 `extra_sample` 给出具体 (符号, 单元)，供人工三秒定性。
+
+
+def s3_list_prefix(http, prefix: str, *, max_pages: int = 50) -> dict:
+    """S3 ListObjectsV2 逐页列举（返回 `{keys, truncated, pages}`）。
+
+    🔴 **必须翻页，且 `continuation-token` 必须 URL 编码** —— 两条都是实测踩出来的：
+      ① 每页最多 1000 项，不翻页会**静默截断**：2026-10-14 的调研就因此把"1038 个符号目录"
+         读成"973 个"、进而得出"缺 65 个符号"的**假结论**（后来撤回）；
+      ② token 是 base64（含 `+` `/` `=`），不编码时 `+` 被服务端解成空格 ⇒ **HTTP 400**。
+    `truncated=True` 表示页数上限先到了（结果**不完整**）——调用方**不许**拿它当"源侧没有"。
+    """
+    keys: list = []
+    tok, pages = "", 0
+    while pages < max_pages:
+        url = (f"{S3_LIST}?list-type=2&prefix={_quote(prefix, safe='')}"
+               + (f"&continuation-token={_quote(tok, safe='')}" if tok else ""))
+        xml = fetch_bytes(http, url, label=f"list {prefix}")
+        root = _ET.fromstring(xml)
+        for c in root.iter(f"{_S3_KV}Contents"):
+            k = c.find(f"{_S3_KV}Key")
+            s = c.find(f"{_S3_KV}Size")
+            if k is not None and k.text:
+                keys.append((k.text, int(s.text) if s is not None and s.text else 0))
+        pages += 1
+        trunc = root.find(f"{_S3_KV}IsTruncated")
+        if trunc is None or (trunc.text or "").strip().lower() != "true":
+            return {"keys": keys, "truncated": False, "pages": pages}
+        nxt = root.find(f"{_S3_KV}NextContinuationToken")
+        tok = (nxt.text or "") if nxt is not None else ""
+        if not tok:
+            return {"keys": keys, "truncated": False, "pages": pages}
+    return {"keys": keys, "truncated": True, "pages": pages}
+
+
+def parse_archive_keys(keys: list, *, dataset: str, expect_symbol: str = "") -> dict:
+    """把 S3 的 key 列表解析成 `{symbol: {单元: 字节数}}`（**只认 `<SYM>-<set>-<期>.zip`**）。
+
+    `expect_symbol` 非空时做**交叉自证**：实际目录名与期望值不一致 ⇒ 记进 `mismatch[]`
+    （源侧改目录布局 / 我们拼错前缀都会命中；**不许静默丢弃**）。
+    返回 `{units, extras, mismatch, keys, pages, truncated}`：
+      · `units`   —— `{sym: {期: 字节}}`，期 = `date`（metrics）或 `date`（该月 1 日）
+      · `extras`  —— 同目录里**不匹配**的 key（如 `.zip.CHECKSUM`）⇒ 只计数，不当缺口
+    """
+    setname = _set_name(dataset)
+    pat = re.compile(rf"^(?P<sym>[A-Z0-9_]{{2,{MAX_SYMBOL_LEN}}})-(?P<m>{re.escape(setname)})"
+                     r"-(?P<per>\d{4}-\d{2}(?:-\d{2})?)\.zip$")
+    units: dict = {}
+    extras: list = []
+    mismatch: list = []
+    for key, size in keys:
+        base = key.rsplit("/", 1)[-1]
+        m = pat.match(base)
+        if not m:
+            extras.append(base)
+            continue
+        sym = m.group("sym")
+        if expect_symbol and sym != expect_symbol:
+            mismatch.append(base)
+            continue
+        try:
+            per = parse_day(m.group("per")) if dataset == "metrics" else parse_month(m.group("per"))
+        except ValueError:
+            extras.append(base)                    # 期不合法（如 2026-13）⇒ 不算单元
+            continue
+        units.setdefault(sym, {})[per] = int(size)
+    return {"units": units, "extras": extras, "mismatch": mismatch,
+            "keys": len(keys), "truncated": False}
+
+
+def compare_ledger_archive(units: dict, led: dict, *, dataset: str, tail: _date,
+                           today: _date, win: tuple | None = None) -> dict:
+    """**纯函数**：逐 (符号, 单元) 对拍「归档清单」与「账本」，返回四类计数 + 样本。
+
+    参数：
+      · `units` —— **单符号**的 `{单元: 字节数}`（来自 `parse_archive_keys(...)["units"][sym]`；
+                   该符号在归档里没有目录时传 `{}`）
+      · `led`   —— **单符号**的 `{单元: status}`（来自 `ledger_units(...)[sym]`）
+      · `tail`  —— 窗口最新的**已发布**单元（metrics = `today − TAIL_LAG_DAYS`；
+                   funding = 上一个完整月）。**晚于 tail 的单元不参与判红** —— 归档按
+                   "次日/下月第一个周一"发布，把没发布的日算成缺口就是自造假红。
+      · `today` —— UTC 今天（仅用于诊断打印；判红口径只看 `tail`，见下）
+      · `win`   —— `(lo, hi)` **判据窗口**；`None` = 不夹。🔴 必须给：S3 列举回来的是该符号的
+                   **全史**（BTCUSDT 有 4468 个 key），不夹窗口就会把"2020 年的历史还没回补"
+                   算成 1594 个覆盖缺口 —— 判据会天天红成一堵墙，等于没有判据。
+
+    🔴 `no_ledger` 只数 `≤ tail` 的单元：`tail` 之后的日**归档本来就没有**（所以不在 units 里），
+       不在 units 里的东西不进这个桶，天然豁免；这里显式写出来是防止将来有人把窗口放宽。
+    🔴 `extra` 也只在 `单元 < tail` 时判 —— 归档按"次日/下月第一个周一"发布，**我们当天就会写
+       账本**（REST 路径 + 归档路径都写）⇒ 处在"尚未发布"窗口里的 ok **不是撒谎**，是正常的。
+    🔴 `extra` 只在**该符号在归档里确实有单元**时才判：若整个符号目录返回空，那是"符号不在归档
+       体系里"（CJK 目录名 / TRADIFI / 目录枚举被截断），**不是账本撒谎** —— 把它算成 extra
+       会让一个前缀写错就产出几百条假红，判据就废了。空目录单列 `empty_dir` 计数。
+    """
+    out = {"no_ledger": [], "retry": [], "empty": [], "extra": [], "matched": 0, "empty_dir": 0}
+    lo_w, hi_w = (win if win else (None, None))
+    _in = (lambda d: (lo_w is None or d >= lo_w) and (hi_w is None or d <= hi_w))
+    units = {d: v for d, v in units.items() if _in(d)}
+    led = {d: v for d, v in led.items() if _in(d)}
+    for per, size in sorted(units.items()):
+        if size <= 0:
+            out["empty"].append(str(per))
+            continue
+        st = led.get(per)
+        if st is None:
+            if per <= tail:
+                out["no_ledger"].append(str(per))
+        elif st == "ok":
+            out["matched"] += 1
+        else:
+            out["retry"].append((str(per), st))
+    if not units:
+        out["empty_dir"] = 1
+        return out
+    for per, status in sorted(led.items()):
+        if per > tail:
+            continue                                # 尚未发布窗口（见 docstring 红字）
+        if status == "ok" and per not in units:
+            out["extra"].append(str(per))
+    return out
+
+
+def _key_of(dataset: str, d: _date) -> _date:
+    """账本单元键：funding 按**月**归并（该月头一天）、其余按**日**。"""
+    return _date(d.year, d.month, 1) if dataset == "funding" else d
+
+
+#: 账本状态"取最好"的排序（`ledger_units` 月归并、`ledger_units_any` 多路径并集都用它）
+_STATUS_RANK = {"ok": 2, "partial": 1, "fail": 0}
+
+
+def ledger_units(con, dataset: str, lo: _date, hi: _date) -> dict:
+    """账本按符号归组：`{symbol: {单元: status}}`（**全状态**，不只 ok —— D2 要分档）。
+
+    🔴 `dataset` 必须是 `import_log.dataset` 的**真名**（实测口径，2026-10-15 逐表点数）：
+
+      | 归档数据集 | 生产侧真正落地的账本 dataset | 键列 |
+      |:--|:--|:--|
+      | `metrics`（daily 统计族） | **`kline`（freq='5m'）** —— 同一份 5 分钟归档的 OHLCV 部分 | `freq` |
+      |                          | `metrics_5m` —— **只有归档路径**才写的统计族本身 | `period` |
+      | `funding`（monthly 费率） | **`funding`** —— REST 路径与归档路径**共用**这张表 | 无（`period`/`freq` 皆空） |
+
+      ⚠️ 只认 `metrics_5m` 是**错的**：实测它只有 2 行（归档路径刚接上），而 5m 的覆盖
+      全在 `kline`（58,936 行 / 457 符号）⇒ 对拍会产出满屏假缺口（12 符号 × 7 日 = 84 个
+      "归档有/我们无账本"，实测**就是这么来的**）。
+      ⚠️ 只认 `kline` 也不够：归档补的**统计族**落在 `metrics_5m` ⇒ 两条都要认（见 `ledger_units_any`）。
+    """
+    col = "freq" if dataset == "kline" else "period"
+    val = {"kline": "5m", "metrics_5m": METRICS_PERIOD}.get(dataset, "")
+    rows = con.execute(
+        f"SELECT symbol, trade_date, status FROM import_log "
+        f"WHERE dataset=? AND {col}=? AND trade_date >= ? AND trade_date <= ?",
+        [dataset, val, lo, hi]).fetchall()
+    out: dict = {}
+    for s, d, st in rows:
+        # ⚠️ 月归并时同一个月会有多行（逐日账本）⇒ **取最好状态**（ok > partial > fail），
+        # 不能"后写的覆盖先写的" —— 否则同月里先 ok 后 fail 会翻成 fail（实测自检抓到）。
+        slot = out.setdefault(s, {})
+        k = _key_of(dataset, d)
+        if k not in slot or _STATUS_RANK.get(st, -1) > _STATUS_RANK.get(slot[k], -1):
+            slot[k] = st
+    return out
+
+
+def ledger_units_any(con, dataset: str, lo: _date, hi: _date) -> dict:
+    """`{symbol: {单元: status}}`，把**所有能证明这一格取到过的账本路径**并起来。
+
+    并的规则（每条都对应实测事实，不是"想当然"）：
+      · 归档 `metrics` ← `kline(freq=5m)` **或** `metrics_5m`：同一份归档文件的两条落地路径；
+      · 归档 `funding` ← `funding`（REST + 归档共用，按**月**归并）。
+    并集取"最好状态"（ok > partial > fail）：一格只要有一条路径说 ok，就算**取到过**
+    —— D2 问的是"我们有没有取到"，不是"哪条路径取的"。反之全部都非 ok 才算 retry。
+    """
+    names = ("kline", "metrics_5m") if dataset == "metrics" else ("funding",)
+    out: dict = {}
+    for nm in names:
+        for sym, units in ledger_units(con, nm, lo, hi).items():
+            slot = out.setdefault(sym, {})
+            for u, st in units.items():
+                if u not in slot or _STATUS_RANK.get(st, -1) > _STATUS_RANK.get(slot[u], -1):
+                    slot[u] = st
+    return out
+
+
+def source_check(con, http, datasets: tuple, symbols: list, *, m_start: _date, m_end: _date,
+                 f_start: _date, f_end: _date, today: _date, sample: int = 10,
+                 compare_symbols: list | None = None) -> dict:
+    """跑 D2 对拍：**每个数据集每个符号 1 次 S3 列举**（= `len(symbols)` 次 HTTP/数据集）。
+
+    `sample > 0` ⇒ 只取前 N 个符号（S3 列举按符号、免鉴权、零成本，但 525 符号 × 2 数据集
+    全量跑一遍没必要 —— 它是**抽检**判据）。
+    `compare_symbols` 非空 ⇒ 只对**这些符号**做账本对拍（S3 清单仍然全列，用于报 `empty_dir`）
+    —— 这是给 `--compare-symbols` 用的：把"源说了算"（零成本列举）与"我们记了什么"分开。
+    """
+    sets = symbols[:sample] if sample and sample > 0 else list(symbols)
+    cmpset = set(compare_symbols) if compare_symbols else None
+    report: dict = {"symbols_checked": len(sets), "datasets": {}, "verdict": "PASS",
+                    "truncated": 0, "by_dataset": {}}
+    for ds in datasets:
+        lo, hi = (m_start, m_end) if ds == "metrics" else (f_start, f_end)
+        tail = (today - timedelta(days=TAIL_LAG_DAYS)) if ds == "metrics" else f_end
+        agg = {"no_ledger": 0, "retry": 0, "empty": 0, "extra": 0, "matched": 0,
+               "empty_dir": 0, "no_ledger_sample": [], "extra_sample": [], "keys": 0,
+               "pages": 0, "mismatch": 0, "truncated": False, "symbols": 0}
+        led_all = ledger_units_any(con, ds, lo, hi)
+        for sym in sets:
+            pre = f"{ARCHIVE_SET[ds][0]}/{_set_name(ds)}/{sym}/"
+            res = s3_list_prefix(http, f"data/futures/um/{pre}")
+            if res["truncated"]:
+                agg["truncated"] = True
+            agg["keys"] += len(res["keys"])
+            agg["pages"] += res["pages"]
+            parsed = parse_archive_keys(res["keys"], dataset=ds, expect_symbol=sym)
+            agg["mismatch"] += len(parsed["mismatch"])
+            agg["symbols"] += 1
+            units = parsed["units"].get(sym, {})
+            if cmpset is not None and sym not in cmpset:
+                continue                       # 只列清单、不对账（见 docstring）
+            one = compare_ledger_archive(units, led_all.get(sym, {}), dataset=ds,
+                                         tail=tail, today=today, win=(lo, hi))
+            for k in ("no_ledger", "retry", "empty", "extra", "matched", "empty_dir"):
+                agg[k] += one[k] if isinstance(one[k], int) else len(one[k])
+            agg["no_ledger_sample"] += [(sym,) + tuple(str(x) for x in one["no_ledger"][:3])]
+            agg["extra_sample"] += [(sym,) + tuple(str(x) for x in one["extra"][:3])]
+        agg["no_ledger_sample"] = agg["no_ledger_sample"][:10]
+        agg["extra_sample"] = agg["extra_sample"][:10]
+        report["datasets"][ds] = agg
+        report["by_dataset"][ds] = {
+            "no_ledger": agg["no_ledger"], "retry": agg["retry"], "empty": agg["empty"],
+            "extra": agg["extra"], "matched": agg["matched"], "empty_dir": agg["empty_dir"]}
+        if agg["no_ledger"] or agg["extra"] or agg["truncated"]:
+            report["verdict"] = "FAIL"
+    return report
+
+
 # ---------------------------------------------------------------- 自检
 
 def self_test() -> int:
@@ -1283,6 +1563,150 @@ def self_test() -> int:
     chk("今天−2 的 404 ⇒ partial（尚未发布）", decide_absent(today - timedelta(days=2), today),
         ("partial", "absent_recent"))
 
+    # ── ⑧ D2：账本 ↔ S3 归档清单对拍（工单 §5 D2） ────────────────────────────────────
+    # 每条判据都对应一类**性质完全不同**的缺口（修法不同）—— 混在一起就分不清该"加轮转"
+    # 还是"查账本"。判据能红：故意把任一条的分类改错 ⇒ 本段立刻 rc=1
+    # （红例证明：`工作区\工单清算_20261015\_d2_红例证明.py`）。
+    print("\n【⑧ D2 账本 ↔ 归档清单对拍】")
+    _mk = lambda per: f"data/futures/um/daily/metrics/BTCUSDT/BTCUSDT-metrics-{per}.zip"
+    class _FakeS3:
+        """与真 `HttpClient` 同接口的假货（只实现 `left/calls`；`fetch_bytes` 用不上）。"""
+
+        def __init__(self):
+            self.calls = 0
+
+        def left(self):
+            return 999.0
+
+    _resp1 = (b'<?xml version="1.0" encoding="UTF-8"?>'
+              b'<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+              b'<IsTruncated>true</IsTruncated><NextContinuationToken>1+ab/cd=</NextContinuationToken>'
+              b'<Contents><Key>a.zip</Key><Size>11</Size></Contents></ListBucketResult>')
+    _resp2 = (b'<?xml version="1.0" encoding="UTF-8"?>'
+              b'<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+              b'<IsTruncated>false</IsTruncated>'
+              b'<Contents><Key>b.zip</Key><Size>22</Size></Contents></ListBucketResult>')
+    _urls: list = []
+
+    def _fake_fetch(http, url, *, label=""):
+        _urls.append(url)
+        return _resp1 if len(_urls) == 1 else _resp2
+
+    _orig_fetch = globals()["fetch_bytes"]
+    globals()["fetch_bytes"] = _fake_fetch
+    try:
+        _r = s3_list_prefix(_FakeS3(), "data/futures/um/daily/metrics/BTCUSDT/")
+    finally:
+        globals()["fetch_bytes"] = _orig_fetch
+    chk("S3 列举**翻页**（两页都取到，不许静默截断）", [_k for _k, _s in _r["keys"]], ["a.zip", "b.zip"])
+    chk("continuation-token 被 URL 编码（+ 不许原样发出 ⇒ 服务端 400）",
+        "continuation-token=1%2Bab%2Fcd%3D" in _urls[1], True)
+    chk("翻页到底 ⇒ truncated=False", _r["truncated"], False)
+    chk("页数上限先到 ⇒ truncated=True（调用方不许当'源侧没有'）",
+        s3_list_prefix(_FakeS3(), "x/", max_pages=0)["truncated"], True)
+
+    _keys = [(_mk("2026-10-13"), 11508), (_mk("2026-10-12"), 11500),          # 真单元 ×2
+             (_mk("2026-10-13") + ".CHECKSUM", 80),                             # extras
+             (_mk("2026-10-13").replace("metrics", "klines"), 999),             # extras（别数据集）
+             (_mk("2026-13-01"), 1),                                            # extras（非法期）
+             (_mk("2026-10-11").replace("BTCUSDT", "OTHERUSDT"), 5)]            # mismatch（别符号）
+    _p = parse_archive_keys(_keys, dataset="metrics", expect_symbol="BTCUSDT")
+    chk("归档清单解析出 2 个真单元（CHECKSUM/别的数据集/非法期都不算）",
+        sorted(str(k) for k in _p["units"]["BTCUSDT"]), ["2026-10-12", "2026-10-13"])
+    chk("不匹配的 key 单列 extras（CHECKSUM / 别数据集 / 非法期 各 1）", len(_p["extras"]), 3)
+    chk("符号与期望不符 ⇒ 单列 mismatch（既不算单元、也不算 extras）",
+        (_p["mismatch"], sorted(_p["units"])), (["OTHERUSDT-metrics-2026-10-11.zip"], ["BTCUSDT"]))
+    chk("目录名与期望符号不符 ⇒ 记 mismatch（不许静默丢）",
+        len(parse_archive_keys([(_mk("2026-10-13").replace("BTCUSDT", "OTHERUSDT"), 5)],
+                               dataset="metrics", expect_symbol="BTCUSDT")["mismatch"]), 1)
+
+    _tail, _today = _date(2026, 10, 13), _date(2026, 10, 15)
+    _win = (_date(2026, 10, 1), _date(2026, 10, 13))
+
+    def _cmp(units, led, **kw):
+        return compare_ledger_archive(units, led, dataset="metrics",
+                                      tail=kw.pop("tail", _tail),
+                                      today=kw.pop("today", _today),
+                                      win=kw.pop("win", _win), **kw)
+
+    _u = {_date(2026, 10, 13): 1, _date(2026, 10, 12): 1}
+    _c = _cmp(_u, {_date(2026, 10, 13): "ok"})
+    chk("归档有 + 账本 ok ⇒ matched", (_c["matched"], _c["no_ledger"], _c["extra"]), (1, ["2026-10-12"], []))
+    chk("归档有 + 账本无据 ⇒ no_ledger（覆盖缺口：加轮转/加预算）",
+        _c["no_ledger"], ["2026-10-12"])
+    _c = _cmp(_u, {_date(2026, 10, 13): "ok", _date(2026, 10, 12): "partial"})
+    chk("归档有 + 账本 partial ⇒ retry（不判红，但**不许静默吞**）",
+        (_c["retry"], _c["no_ledger"]), ([("2026-10-12", "partial")], []))
+    _c = _cmp(_u, {_date(2026, 10, 13): "ok", _date(2026, 10, 12): "fail"})
+    chk("归档有 + 账本 fail ⇒ 同样进 retry", len(_c["retry"]), 1)
+    _c = _cmp({_date(2026, 10, 13): 0}, {_date(2026, 10, 13): "ok"})
+    chk("归档有 + 0 字节 ⇒ empty（源侧占位，不算缺口）", (_c["empty"], _c["matched"]), (["2026-10-13"], 0))
+    _c = _cmp({_date(2026, 10, 12): 1}, {_date(2026, 10, 13): "ok"})
+    chk("🔴 归档**没有**这一格 + 账本 ok ⇒ extra（账本在撒谎：我们不是没取）",
+        _c["extra"], ["2026-10-13"])
+    _c = _cmp({}, {_date(2026, 10, 13): "ok"})
+    chk("整符号目录空（前缀写错/符号不在归档体系）⇒ 只记 empty_dir，**不产出 extra 假红**",
+        (_c["empty_dir"], _c["extra"]), (1, []))
+    _c = _cmp({}, {_date(2026, 10, 14): "ok"})
+    chk("归档尚未发布窗口内的 ok **不算撒谎**（归档滞后 2 天，当天就写账本是正常的）",
+        _c["extra"], [])
+    _c = _cmp({_date(2026, 10, 14): 1}, {}, win=(_date(2026, 10, 1), _date(2026, 10, 14)))
+    chk("归档有但**晚于 tail**（不该参与判红）⇒ 不记 no_ledger", _c["no_ledger"], [])
+    _c = _cmp({_date(2020, 9, 1): 1}, {})
+    chk("🔴 窗口外的归档单元不许算缺口（BTCUSDT 全史 4468 key ⇒ 不夹窗口会红成一堵墙）",
+        (_c["no_ledger"], _c["empty_dir"]), ([], 1))
+    _c = _cmp({}, {})
+    chk("空对空 ⇒ 全 0（不许出现负计数或异常）",
+        (_c["matched"], len(_c["no_ledger"]), len(_c["retry"]), len(_c["empty"]), len(_c["extra"])),
+        (0, 0, 0, 0, 0))
+    _f = parse_archive_keys(
+        [("BTCUSDT-fundingRate-2026-09.zip", 9), ("BTCUSDT-fundingRate-2026-9.zip", 9)],
+        dataset="funding", expect_symbol="BTCUSDT")
+    chk("funding 归档期解析（补零写法；不补零的写法不算单元）",
+        sorted(str(k) for k in _f["units"]["BTCUSDT"]), ["2026-09-01"])
+
+    # ── 账本单元键 / 多路径并集（2026-10-15 实测踩到的真错：只认 metrics_5m ⇒ 满屏假缺口）──
+    chk("kline 单元键 = 当日", _key_of("kline", _date(2026, 10, 13)), _date(2026, 10, 13))
+    chk("funding 单元键 = 该月 1 日（月粒度归档 ↔ 逐日账本）",
+        _key_of("funding", _date(2026, 10, 13)), _date(2026, 10, 1))
+
+    class _FakeCon:
+        """假连接：按 SQL 里的 `dataset=?` 字面值返回预置行（只为验并集规则）。"""
+
+        def __init__(self, rows_by_ds):
+            self.by_ds = rows_by_ds
+
+        def execute(self, sql, params):
+            ds = params[0]
+            class _R:
+                def __init__(self, rows):
+                    self.rows = rows
+
+                def fetchall(self):
+                    return self.rows
+            return _R(self.by_ds.get(ds, []))
+
+    _lo, _hi = _date(2026, 10, 1), _date(2026, 10, 15)
+    _fc = _FakeCon({
+        "kline": [("BTCUSDT", _date(2026, 10, 13), "ok"),
+                  ("ETHUSDT", _date(2026, 10, 13), "partial")],
+        "metrics_5m": [("ETHUSDT", _date(2026, 10, 13), "ok"),
+                       ("SOLUSDT", _date(2026, 10, 13), "ok")],
+    })
+    _u = ledger_units_any(_fc, "metrics", _lo, _hi)
+    chk("多路径取并集：kline 说 ok ⇒ 认", _u["BTCUSDT"][_date(2026, 10, 13)], "ok")
+    chk("多路径取并集：kline partial + metrics_5m ok ⇒ **取最好**（ok）",
+        _u["ETHUSDT"][_date(2026, 10, 13)], "ok")
+    chk("只有归档路径写过的符号也认（metrics_5m）", _u["SOLUSDT"][_date(2026, 10, 13)], "ok")
+    _fc2 = _FakeCon({"kline": [("BTCUSDT", _date(2026, 10, 13), "fail")],
+                     "metrics_5m": [("BTCUSDT", _date(2026, 10, 13), "partial")]})
+    chk("两条路径都没 ok ⇒ 取较好的那个（partial，进 retry 不进 matched）",
+        ledger_units_any(_fc2, "metrics", _lo, _hi)["BTCUSDT"][_date(2026, 10, 13)], "partial")
+    _fc3 = _FakeCon({"funding": [("BTCUSDT", _date(2026, 4, 17), "ok"),
+                                 ("BTCUSDT", _date(2026, 4, 18), "fail")]})
+    chk("funding 逐日账本 ⇒ 归并成月单元（同月有 ok 即 ok；fail 不覆盖 ok）",
+        ledger_units_any(_fc3, "funding", _lo, _hi)["BTCUSDT"], {_date(2026, 4, 1): "ok"})
+
     print(f"\n自检：{checks} 条判据" + ("全部通过" if ok else "**有失败**"))
     return 0 if ok else 1
 
@@ -1291,13 +1715,17 @@ def self_test() -> int:
 
 def parse_args(argv: list) -> dict:
     a = {"dry_run": False, "symbols": "", "datasets": "", "start": "", "end": "",
-         "budget": 0.0, "pause": 0.0, "limit": 0}
+         "budget": 0.0, "pause": 0.0, "limit": 0,
+         "source_check": False, "sample": None, "compare_symbols": ""}
     i = 0
     while i < len(argv):
         x = argv[i]
         if x == "--dry-run":
             a["dry_run"] = True
-        elif x in ("--symbols", "--datasets", "--start", "--end", "--budget", "--pause", "--limit"):
+        elif x == "--source-check":
+            a["source_check"] = True
+        elif x in ("--symbols", "--datasets", "--start", "--end", "--budget", "--pause",
+                   "--limit", "--sample", "--compare-symbols"):
             v = argv[i + 1] if i + 1 < len(argv) else ""
             a[x[2:].replace("-", "_")] = v
             i += 1
@@ -1394,6 +1822,45 @@ def main(argv: list) -> int:
                 f"A-Z0-9_）：{skipped_syms[:5]}{' …' if len(skipped_syms) > 5 else ''}"
                 f" —— 不是静默跳过：已计入 summary.skipped_symbols；要接它们需先建符号映射（D4）")
     onboard = _onboard_map(con) if con is not None else {}
+
+    # ── D2 模式：账本 ↔ 归档清单对拍（**只读 + 只列举**，不下载、不写库、不写原始层）──────
+    # 放在取数之前短路：`--source-check` 是**独立模式**，不与该模块的落地路径混跑
+    # （混跑会让"判据跑了没有"变成"看日志才知道"）。
+    if a["source_check"]:
+        try:
+            sample = int(a["sample"]) if a["sample"] not in (None, "") else 10
+        except ValueError:
+            log("bad_args: --sample 必须是整数")
+            return 2
+        if sample < 1:
+            log("bad_args: --sample 必须 >= 1（0 会退化成「一个符号都不查」而看起来 PASS）")
+            return 2
+        cmp_syms = [norm_symbol(s) for s in str(a["compare_symbols"]).split(",") if s.strip()]
+        rep = source_check(con, http, datasets, symbols, m_start=m_start, m_end=m_end,
+                           f_start=f_start, f_end=f_end, today=today, sample=sample,
+                           compare_symbols=cmp_syms or None)
+        log(f"D2 账本 ↔ 归档清单对拍：{rep['symbols_checked']} 符号 × {len(datasets)} 数据集"
+            f"｜窗口 metrics {m_start}~{m_end}｜funding {f_start}~{f_end}")
+        for ds, g in rep["by_dataset"].items():
+            a2 = rep["datasets"][ds]
+            log(f"  [{ds}] 匹配 {g['matched']}｜**归档有/我们无账本 {g['no_ledger']}**"
+                f"｜待重取 {g['retry']}｜0 字节 {g['empty']}｜**账本 ok/归档没有 {g['extra']}**"
+                f"｜空目录 {g['empty_dir']}｜keys {a2['keys']}/页 {a2['pages']}"
+                f"｜mismatch {a2['mismatch']}")
+            if a2["no_ledger_sample"]:
+                log(f"      未取样本（符号, 单元…）：{a2['no_ledger_sample'][:5]}")
+            if a2["extra_sample"]:
+                log(f"      🔴 账本 ok 而归档没有：{a2['extra_sample'][:5]}")
+        if rep["truncated"]:
+            log("  ⚠️ 有列举被页数上限截断 ⇒ 结果**不完整**（判据按不完整处理，不许当'源侧没有'）")
+        ok_d2 = (rep["verdict"] == "PASS")
+        log(f"D2 结论 {'PASS' if ok_d2 else 'FAIL'}"
+            f"（判红只认「归档有 / 我们无账本」与「账本 ok / 归档没有」两类；"
+            f"待重取与 0 字节单列计数，**不静默吞**）")
+        emit_json(ok_d2, {"mode": "source-check", **rep},
+                  code="" if ok_d2 else "archive_ledger_mismatch",
+                  msg="" if ok_d2 else "账本与归档清单对不上（见 data.datasets）")
+        return 0 if ok_d2 else 1
 
     log(f"标的 {len(symbols)} 只｜代理={http.proxy or 'direct'}｜预算={http.budget_s:.0f}s"
         f"｜数据集={'/'.join(datasets)}｜原始层={'开' if CS.raw_state()['enabled'] else '⚠️ 关'}")
@@ -1557,6 +2024,7 @@ if __name__ == "__main__":
     from _cli import guard_argv as _guard
     _guard(_KNOWN_FLAGS, __doc__,
            value_flags=("--symbols", "--datasets", "--start", "--end",
-                        "--budget", "--pause", "--limit"),
+                        "--budget", "--pause", "--limit",
+                        "--sample", "--compare-symbols"),
            command=CMD, allow_positional=False)
     sys.exit(_LOG.run(main, sys.argv[1:]))
