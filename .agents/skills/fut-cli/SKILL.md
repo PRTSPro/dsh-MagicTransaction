@@ -91,26 +91,11 @@ cd E:\A-data\apps
 > 会直接 `bad_args: 策略文件不存在`）。同理 `-m live` 也必须在 `apps` 下跑。
 - `--bars "fut[:1m|5m|15m|30m|60m|1d]"`（缺省 1d）；策略 `CONFIG.universe` 写 `fut:<码>`。
 - **五件套**落 `报告\回测\<策略名>\<run>\`；`--json` 给 `perf`/`window_perf`/`stats`/`benchmarks`/`funnel`。
-- **状态三件套**（`--emit-state DIR`，2026-10-13 接续轮打通）：额外汇出 `trades.parquet` /
-  `positions.parquet`（**交易日级**，每 `(trading_day, symbol)` 一行：手数/方向/今仓/保证金/浮盈）/
-  `equity.parquet`（`trading_day, cash, equity, margin_used, unrealized`）。
-  ⚠️ 引擎侧 `--market fut` 曾**接受该旗标却什么都不写**（静默忽略）—— 现在要么真写、要么报错；
-  列契约与恒等式（**Σ浮盈 = 权益−现金**）见 `.agents\docs\期货域.md` §12。
-- **`manage(ctx)` 两遍路径已打通**（2026-10-13 接续轮）：`apps\strategy\managed_fut.py` +
-  `apps\strategy\examples\fut\fut_manage_demo.py`。ctx = `pos/held/ids/history/field/
-  open(lots|frac)/close/target/roll`；**事件轴是交易日级**（空仓日也调，风控才有执行点）。
-  🔴 **决策时刻一律用 `ctx.at`**（该交易日**末根 bar 时刻**）—— 期货收市时刻随品种与日/夜盘
-  变化（15:00/23:00/次日 02:30）⇒ **没有固定 offset 可用**；纯日期决策被管线 fail-closed 拒跑。
-  平仓走 `ctx.close()/target()`（带 `reduce_only`），**别手写裸反向决策**（会变成开反向仓）。
-- 🔴 **换月看 `is_main`，不看 `in_universe`**（2026-10-13 第 5 轮真数据实测）：装配器把
-  `in_universe` 定义为**主力∪次主力**（= 策略的"可交易集合"，语义未变），而真库换月当天旧主力
-  **立刻降为次主力** ⇒ `in_universe` **仍为 True**（实测 PB 20261014）⇒ 引擎原规则「掉出
-  `in_universe` 才平旧仓」**在真数据上一次都不触发**。现装配器额外输出 **`is_main`** 列
-  （主力专属；连续码恒 TRUE），引擎按它判换月；**bars 缺该列 ⇒ 逐位回退旧口径**并在
-  `fut.unmodeled` 提示。验证脚本 `scripts\v2\质检\期货换月对拍.py`（11 条判据；真库参数缺档时
-  加 `--assume-specs` 走假设规格并**大声标注** —— 验机制不验成本）。口径见 docs §12.7。
-- ⚠️ **`bars` 由 CLI 的 `--bars` 决定**，策略 `CONFIG["bars"]` 只作文档（不传就默认 `lake` ⇒ 报"要 fin_sql"）。
-
+- **状态三件套**（`--emit-state DIR`）：`trades/positions/equity.parquet`（**交易日级**；恒等式与列契约见 docs §12）。
+- **`manage(ctx)`**（`managed_fut.py`）：**决策时刻一律用 `ctx.at`**（末根 bar，无固定 offset）；平仓走
+  `ctx.close()/target()`（`reduce_only`），**别手写裸反向决策**；事件轴 = 交易日级（空仓日也调）。
+- 🔴 **换月看 `is_main` 不看 `in_universe`**（后者 = 主力∪次主力 ⇒ 换月当天旧主力仍 True、原规则从不触发）；
+  bars 缺该列 ⇒ 回退旧口径并在 `fut.unmodeled` 提示。对拍 `scripts\v2\质检\期货换月对拍.py`。
 🔴 **三条会让人读错数的口径**（都实测踩过）：
 1. **`size_fraction` = 保证金占权益比**（不是名义额占比！保证金率 ~9~15% ⇒ `0.95` ≈ **9.5 倍名义杠杆**，
    实测 1 万元撞 **10 次强平、−77%**）；1 万元下 `0.20`（=2000 元）又**一手都买不起**（单手保证金
