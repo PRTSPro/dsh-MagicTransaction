@@ -454,8 +454,22 @@ def _require_cols(hdr: list[str], want: Iterable[str], what: str) -> dict:
     return idx
 
 
-def _fnum(s: str, col: str, *, negative_ok: bool = False) -> float:
-    """字符串 → float（严格：非数/非有限数/（可选）负数一律拒）。"""
+def _fnum(s: str, col: str, *, negative_ok: bool = False, allow_empty: bool = False):
+    """字符串 → float（严格：非数/非有限数/（可选）负数一律拒）。
+
+    🔴 **`allow_empty`（默认 False）**：`True` 时**空字符串/纯空白 ⇒ None（NULL）**，
+    其余判据**一条不减**。为什么必须区分（2026-10-15 实测 + 老板当场批准）：
+      归档 `metrics` 里**确实有空数值** —— 实测 5 个符号的 `2026-10-13` 有比率列是 `''`
+      （`1000000BOBUSDT` / `BASUSDT` / `PROMPTUSDT` / `PUMPBTCUSDT` / `TOSHIUSDT`）。
+      原实现把空串当"不是数" ⇒ **整份 zip 判 `解析拒绝入库`**：① 同一份文件里**其他列**
+      （持仓量/主动买卖）也一起丢；② 每小时重下重判、**永远 fail**（c3 载体每轮都报这几条）。
+      比率列（top-trader / taker 那几个）本来就允许缺 —— 交易所对流动性差的合约就是不给，
+      把它记成 NULL 是**如实**，不是"放过坏数据"。
+    ⚠️ 放宽的**只到"空"这一格**：非空但非数（`abcd`）、`NaN`/`inf`、负值仍全部拒
+    （`--self-test` 有专门的反例钉死这一点）。
+    """
+    if allow_empty and (s is None or str(s).strip() == ""):
+        return None
     try:
         v = float(s)
     except (TypeError, ValueError) as e:
@@ -518,12 +532,18 @@ def parse_metrics_csv(text: str, *, symbol: str, day: _date) -> tuple[list[tuple
             raise ArchiveParseError(f"create_time {ts} 不属于请求日 {d} —— 文件与请求不匹配")
         out.append((
             sym, METRICS_PERIOD, ts,
+            # ⚠️ 比率四列允许**空**（⇒ NULL，实测确有，见 _fnum 注释）；持仓量/持仓额两列**不许空**
+            #    （它们是该数据集的主体，空了说明文件不对）⇒ allow_empty 只给比率列。
             _fnum(r[idx["sum_open_interest"]], "sum_open_interest"),
             _fnum(r[idx["sum_open_interest_value"]], "sum_open_interest_value"),
-            _fnum(r[idx["count_toptrader_long_short_ratio"]], "count_toptrader_long_short_ratio", negative_ok=False),
-            _fnum(r[idx["sum_toptrader_long_short_ratio"]], "sum_toptrader_long_short_ratio", negative_ok=False),
-            _fnum(r[idx["count_long_short_ratio"]], "count_long_short_ratio", negative_ok=False),
-            _fnum(r[idx["sum_taker_long_short_vol_ratio"]], "sum_taker_long_short_vol_ratio", negative_ok=False),
+            _fnum(r[idx["count_toptrader_long_short_ratio"]], "count_toptrader_long_short_ratio",
+                  negative_ok=False, allow_empty=True),
+            _fnum(r[idx["sum_toptrader_long_short_ratio"]], "sum_toptrader_long_short_ratio",
+                  negative_ok=False, allow_empty=True),
+            _fnum(r[idx["count_long_short_ratio"]], "count_long_short_ratio",
+                  negative_ok=False, allow_empty=True),
+            _fnum(r[idx["sum_taker_long_short_vol_ratio"]], "sum_taker_long_short_vol_ratio",
+                  negative_ok=False, allow_empty=True),
             SOURCE_METRICS,
         ))
     uniq, dup = _dedupe(out, 2, "metrics")
@@ -1548,6 +1568,28 @@ def self_test() -> int:
                symbol="BTCUSDT", day=_date(2026, 10, 13))
     chk_raises("同键不同值（自相矛盾）⇒ 拒", parse_metrics_csv,
                _csv(_good, _good.replace("93000.1", "93001.9")),
+               symbol="BTCUSDT", day=_date(2026, 10, 13))
+    # ── ⑨ 空数值（2026-10-15 老板批准的放宽，**只到"空"这一格**）────────────────────────
+    # 实测依据：归档 metrics 里 5 个符号的 2026-10-13 有比率列为 ''（PUMPBTCUSDT 等）
+    # ⇒ 原实现整份 zip 判 fail（其他列也丢、每轮重判）。放开的**只有空值**：
+    print("\n【⑨ 空数值 ⇒ NULL（只放宽到这一格）】")
+    _empty_ratio = _csv("2026-10-13 00:05:00,BTCUSDT,93000.1,7500000000.1,,1.6,1.4,")
+    _er_rows, _ = parse_metrics_csv(_empty_ratio, symbol="BTCUSDT", day=_date(2026, 10, 13))
+    chk("比率列为空 ⇒ 记 NULL（不再整份拒）",
+        (_er_rows[0][5], _er_rows[0][6], _er_rows[0][7], _er_rows[0][8]), (None, 1.6, 1.4, None))
+    chk("同一行**非空**的列照常入库（持仓量/主动买卖不被空值连累）",
+        (_er_rows[0][3], _er_rows[0][4]), (93000.1, 7500000000.1))
+    chk_raises("空值放宽**不覆盖**非空非数：`abcd` 仍拒", parse_metrics_csv,
+               _csv("2026-10-13 00:05:00,BTCUSDT,93000.1,7500000000.1,abcd,1.6,1.4,0.9"),
+               symbol="BTCUSDT", day=_date(2026, 10, 13))
+    chk_raises("空值放宽**不覆盖**负数：比率 −1.5 仍拒", parse_metrics_csv,
+               _csv("2026-10-13 00:05:00,BTCUSDT,93000.1,7500000000.1,-1.5,1.6,1.4,0.9"),
+               symbol="BTCUSDT", day=_date(2026, 10, 13))
+    chk_raises("**持仓量/持仓额不许空**（主体列空了说明文件不对）", parse_metrics_csv,
+               _csv("2026-10-13 00:05:00,BTCUSDT,,7500000000.1,1.5,1.6,1.4,0.9"),
+               symbol="BTCUSDT", day=_date(2026, 10, 13))
+    chk_raises("空值放宽**不覆盖** NaN/inf 形态", parse_metrics_csv,
+               _csv("2026-10-13 00:05:00,BTCUSDT,93000.1,7500000000.1,NaN,1.6,1.4,inf"),
                symbol="BTCUSDT", day=_date(2026, 10, 13))
     chk_raises("zip 不是 zip ⇒ 拒", read_zip_csv, b"not a zip at all")
     chk_raises("zip 成员名不符 ⇒ 拒", read_zip_csv,

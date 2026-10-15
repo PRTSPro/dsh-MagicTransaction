@@ -2266,7 +2266,7 @@ def case_CRYPTO04_archive_source_check_selftest() -> list:
                        capture_output=True, text=True, encoding="utf-8", errors="replace")
     t = ((r.stdout or "") + (r.stderr or "")).strip()
     return [
-        ("CRYPTO-04 加密归档源 --self-test 全过（84 条：URL/成员名/上界夹取/404 策略/"
+        ("CRYPTO-04 加密归档源 --self-test 全过（90 条：URL/成员名/上界夹取/404 策略/空值⇒NULL/"
          "D2 清单解析·翻页·窗口夹取·三路径账本并集·候选水位排序）",
          r.returncode == 0 and "全部通过" in t,
          (t.splitlines()[-1][:140] if t else "")),
