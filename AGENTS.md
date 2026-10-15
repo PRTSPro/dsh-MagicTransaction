@@ -465,7 +465,7 @@ light 档）；**挂日更序列第 ⑨ 步**；**自动备份 = 写方挂钩为
  `list` 新增 `--family` 与派生字段 **`family`（构造族）**——⚠️ 它是**构造族不是有效性方向**，
  实测 `theme=momentum` 97 条里 **48 条构造族是 reversal**；240 条既有 `theme` **未重标**（需老板拍板）。
  `ic_count==0` 从 `dead` 里分出来单列 **`unavailable`**；`n_names/groups<2` 时 report **顶部**警告
- （`group_power_warning`）；`perf/<id>.csv` 追加 `ls_ret/ls_nav/top_nav_net/bottom_nav_net/ls_nav_net`
+ （`group_power_warning`）；`perf/<id>.csv` 追加 `ls_ret/ls_nav/top_nav_net/bottom_nav_net/ls_nav_net` + **`ls_nav_net_both`（14 列）** = 长腿净 − 空腿**义务**净（两腿成本都算；`cost=0` 时与 `ls_nav_net` 逐位相等）
  （**F-2 合成口径 = 两腿各自扣成本后做差**，不是两腿成本之和 —— 净口径未必更差，见 docs §20）；
  `bench --source fut` 新增 **`--margin-budget` / `--margin-max-names`**（非 fut 源给了 ⇒ rc=2 fail-closed）
  + 新产物 `margin/<id>.csv`。A 股/ETF 路径**逐位不变**已对拍（451 项 ×2 全过）。

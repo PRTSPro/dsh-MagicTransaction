@@ -60,7 +60,7 @@ whenToUse: '当用户说「备份/快照/灾备/恢复/恢复演练/自动备份
 |:--|:--|:--|
 | `snapshot` | 打一份整仓快照 | `--tier light\|full`(默认 light) `--label S`(永不自动删) `--dry-run` `--no-prune` `--reserve-gb N`(150) |
 | `list` | 份数/逻辑/实占/盘余 | **真实占用看"实占"列**(= size ÷ st_nlink 分摊);资源管理器"大小"列会偏大 |
-| `prune` | 按保留策略清理 | `--dry-run` `--include-labeled`(会释放 label 保护) |
+| `prune` | 按保留策略清理 | **缺省 dry-run**、`--yes` 才真删（2026-10-15 起变严）· `--dry-run` `--include-labeled`(会释放 label 保护) · `--self-test` · 新规则：`_INCOMPLETE` 且无 `_snapshot.json` 且 mtime>**30 天** ⇒ 待删（今天 0 候选，~2026-11 起生效） |
 | `verify <stamp>` | 可恢复性核验 | 树 vs 清单 + duckdb 只读打开 + **逐 lake catalog 引用完整性(文件名+大小;在役 7 个 + 历史快照里的 `bt`)** + parquet 抽样 12 个;`--deep` 加行数对拍;不过 rc=1 |
 | `restore <stamp>` | 回拷恢复(**唯一推荐恢复路径**,2026-09-30 新增) | `--to DIR`(缺省原路径 `E:/A-data`)`--yes`(覆盖在役仓库必给,否则 bad_args)`--verify`(逐文件核对)`--rewrite-catalog`(异路径改写副本 catalog)`--dry-run`;**只增不删**(与 robocopy `/MIR` 相反) |
 | `anchor` | 打印数据层锚点 | `--json`;排障/编排用 |

@@ -204,7 +204,7 @@ fn usage_text() -> String {
   backup        snapshot [--tier light|full] [--label S] [--dry-run] [--no-prune]
                          [--dest DIR] [--reserve-gb N] [--keep-full N] [--json]
                 list [--dest DIR] [--json]
-                prune [--dry-run] [--include-labeled] [--keep-full N] [--dest DIR] [--json]
+                prune [--dry-run] [--include-labeled] [--keep-full N] [--dest DIR] [--json] [--yes] [--self-test]（缺省 dry-run；--yes 才真删；另清【不完整档且无 _snapshot.json 且 >30 天】）
                 verify <stamp> [--deep] [--dest DIR] [--json]
                 restore <stamp> [--to DIR] [--yes] [--verify] [--rewrite-catalog]
                         [--dry-run] [--dest DIR] [--json]
