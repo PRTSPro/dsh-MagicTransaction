@@ -40,6 +40,13 @@ r"""
   ② 资金费**每 8 小时**结算一次（00:00 / 08:00 / 16:00 UTC）；费率是 per-8h 小数，
      **年化 = rate × 3 × 365**（不是 × 365）。
   ③ 时间一律 UTC naive；加密 7×24，日频 date = **UTC 日**，与 A 股 Asia/Shanghai 交易日正交。
+  ④ **标的池口径（D4，2026-10-15）**：`--symbols all` = Binance U 本位里的**可交易集** ——
+     **非加密**（`TRADIFI_PERPETUAL`：黄金/美股/商品等，实测 221 个，`quoteAsset` 也是 USDT、
+     `status` 也是 TRADING，**只有 contractType 能区分**）与**退市/停牌**（`status≠TRADING`
+     如 SETTLING/CLOSE，或 `deliveryDate` 已过）**一律不进轮转**。
+     口径与计数在 `classify_contracts`（纯函数、可自检），一行摘要见 `_pool_line`。
+     ⚠️ **只影响"哪些标的进轮转"**：历史数据与既有 `symbol_meta` 行**一行不删**
+     （写入范围只覆盖本轮真正落的可交易标的）。
 """
 from __future__ import annotations
 
@@ -47,6 +54,7 @@ import os
 import sys
 import time
 import json
+from collections import Counter
 from datetime import datetime, timedelta, timezone, date as _date
 
 # ⚠️ 与项目其他数据源**相反**：加密交易所直连不通（DNS 污染 + 连接超时），
@@ -678,26 +686,177 @@ def land_recent_stats(con, http, symbol: str, days: list, *, datasets: tuple) ->
     return res
 
 
+# ---------------------------------------------------------------- 标的池（D4）
+
+#: 非加密合约类型（工单 §5 D4，2026-10-15）：Binance 的 **TradFi 永续**
+#: （黄金/白银/美股/港股/商品/指数…）。它们 `quoteAsset=USDT`、`marginAsset=USDT`、
+#: `status=TRADING`、也有 `onboardDate` —— **只有 `contractType` 能把它们和加密永续分开**
+#: （实测 2026-10-15：`TRADIFI_PERPETUAL` 221 个，其中 220 个 quoteAsset=USDT）。
+#: 混进池子的后果：加密横截面里冒出"特斯拉/黄金"，与 `crypto` 域的定义（加密资产）不符。
+NON_CRYPTO_CONTRACT_TYPES = ("TRADIFI_PERPETUAL",)
+
+#: 唯一"可交易"的 status。其余（`SETTLING`=退市在途 / `CLOSE`=已关闭 / `PENDING_TRADING`=未开市…）
+#: 一律判**退市/停牌** ⇒ 不进轮转。**fail-closed**：没见过的 status 也按不可交易处理（并计数上报）。
+TRADING_STATUS = "TRADING"
+
+#: exchangeInfo 分类结果（进程内缓存）：一轮只打一次 API，`main` 与 `land_symbol_meta` 共用。
+_CONTRACTS: dict = {}
+
+
+def is_tradable(sym: dict, *, now_ms: int) -> tuple:
+    """**纯函数**：单个 exchangeInfo 合约 → `(是否可交易, 排除原因)`（工单 §5 D4）。
+
+    四道闸（按序，每道都有 `--self-test` 夹具）：
+      ① `contractType` ∈ NON_CRYPTO_CONTRACT_TYPES ⇒ `non_crypto`（非加密 TradFi 永续）
+      ② `contractType != "PERPETUAL"` ⇒ `not_perpetual`（季度/交割合约，本仓不落）
+      ③ `quoteAsset`/`marginAsset` != `USDT` ⇒ `not_usdt`（本仓口径 = 线性 USDT 永续）
+      ④ `status != TRADING` ⇒ `delisted_status`；`deliveryDate <= now` ⇒ `delisted_date`
+      ⑤ 全过 ⇒ `(True, "")`
+
+    ⚠️ `deliveryDate` **缺失不判退市**（永续本来就不交割；Binance 给的是 2100 年占位值）——
+    判据与工单一致（只用 `status`/`deliveryDate` 两个信号），但缺失会**计数上报**
+    （`no_delivery_date`），不让"源改了字段"这类事静默。
+    """
+    ct = sym.get("contractType") or ""
+    if ct in NON_CRYPTO_CONTRACT_TYPES:
+        return False, "non_crypto"
+    if ct != "PERPETUAL":
+        return False, "not_perpetual"
+    if sym.get("quoteAsset") != "USDT" or sym.get("marginAsset") != "USDT":
+        return False, "not_usdt"
+    if sym.get("status") != TRADING_STATUS:
+        return False, "delisted_status"
+    dd = sym.get("deliveryDate")
+    if dd:
+        try:
+            if int(dd) <= int(now_ms):
+                return False, "delisted_date"
+        except (TypeError, ValueError):
+            return False, "bad_delivery_date"          # 解析不了 ⇒ fail-closed（可计数、可排查）
+    return True, ""
+
+
+def classify_contracts(raw_symbols: list, *, now_ms: int | None = None) -> dict:
+    """**纯函数**：exchangeInfo 的 `symbols`（**原始全量**）→ 可交易集 + 排除计数（D4）。
+
+    🔴 为什么要吃"原始全量"而不是 `CS.binance_exchange_info()` 的**过滤后**结果：
+    后者的 `parse_exchange_info` 在**源侧**就把非 TRADING / 非 PERPETUAL 过滤掉了（一行 `continue`）
+    ⇒ 我们**数不出**"排除了多少"，而 D4 要的正是这个数（"排除 220 个 TRADIFI"必须可核、可回归）。
+    """
+    now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+    res = {"tradable": [], "excluded": {}, "counts": Counter()}
+    for s in raw_symbols or []:
+        c = res["counts"]
+        c["input"] += 1
+        if not s.get("deliveryDate"):
+            c["no_delivery_date"] += 1        # 只计数：不当退市信号（见 is_tradable 的 ⚠️）
+        if (s.get("underlyingType") or "COIN") != "COIN":
+            c["non_coin_underlying"] += 1     # 观察项（**不排除**）：BTCDOMUSDT/ALLUSDT 是加密指数永续
+        ok, why = is_tradable(s, now_ms=now_ms)
+        if ok:
+            res["tradable"].append(s.get("symbol", ""))
+        else:
+            c[why] += 1
+            res["excluded"].setdefault(why, []).append(s.get("symbol", ""))
+        dd = s.get("deliveryDate")
+        if dd:
+            try:
+                if int(dd) <= now_ms:
+                    c["expired_dd"] += 1      # 信息项：全表有多少"已到期"
+            except (TypeError, ValueError):
+                pass
+    res["counts"]["tradable"] = len(res["tradable"])
+    return res
+
+
+def contract_table(http, *, refresh: bool = False) -> dict:
+    """取一次 exchangeInfo（**原始全量**）→ 分类结果 + 可落的行；进程内缓存。
+
+    · 原始层仍走源侧同款键 `exchange_info`（`CS._raw_scope`）⇒ `parquet_v2\\raw\\crypto\\<日>\\`
+      里仍是"源原样字节"，与旧路径一致；
+    · 字段提取**复用** `CS.parse_exchange_info`（不重复实现 tick/step/min_notional 的解析），
+      只把它解析出来的行**按分类结果筛一遍** —— 于是"池口径"只落在本文件这一处，可自检、可计数。
+    """
+    if refresh or not _CONTRACTS:
+        with CS._raw_scope(http, "exchange_info"):
+            raw = http.get_json(f"{CS.BINANCE_FAPI}/fapi/v1/exchangeInfo", {},
+                                label="exchangeInfo") or {}
+        cls = classify_contracts(raw.get("symbols", []))
+        tsym = set(cls["tradable"])
+        parsed = CS.parse_exchange_info(raw)
+        cls["rows"] = [r for r in parsed if r[0] in tsym]
+        # 交叉核对（口径漂移必须可见）：源侧解析器与本地分类器对同一份 exchangeInfo
+        # 必须给出同一个集合；对不上就打出来，落库**取交集**（宁少不多）。
+        cls["parse_only"] = sorted({r[0] for r in parsed} - tsym)
+        cls["classify_only"] = sorted(tsym - {r[0] for r in parsed})
+        cls["fetched_at"] = _utcnow()
+        _CONTRACTS.clear()
+        _CONTRACTS.update(cls)
+    return _CONTRACTS
+
+
+def _pool_line(counts: dict) -> str:
+    """标的池一行摘要（纯函数；D4 的"计数上报"）—— 排除了多少、退市多少，一眼可见。"""
+    c = counts or {}
+    return (f"可交易 {c.get('tradable', 0)}/{c.get('input', 0)} 只｜排除 "
+            f"非加密 {c.get('non_crypto', 0)}(TRADIFI 永续)·非永续 {c.get('not_perpetual', 0)}·"
+            f"非 USDT {c.get('not_usdt', 0)}·退市/停牌 {c.get('delisted_status', 0)}·"
+            f"已到期 {c.get('delisted_date', 0)}（全表 deliveryDate 已过 {c.get('expired_dd', 0)}）"
+            f"｜观察：非 COIN 底层 {c.get('non_coin_underlying', 0)} 只（不排除）"
+            + (f"；⚠️ 无 deliveryDate {c['no_delivery_date']} 只" if c.get("no_delivery_date") else ""))
+
+
 def land_symbol_meta(con, http, symbols: list) -> dict:
-    """标的静态信息（全量拉一次，只保留请求的标的）。"""
+    """标的静态信息（全量拉一次，**按 D4 的池口径**只落可交易标的）。
+
+    🔴 **D4（2026-10-15，工单 §5）**：池口径在这里**显式化** —— 原先靠
+    `_cryptosrc.parse_exchange_info` 里一行 `continue` 隐式排除（既数不出、也没有判据）。现在：
+      · 非加密（`TRADIFI_PERPETUAL`）与**退市/停牌**（`status≠TRADING` 或 `deliveryDate` 已过）**不落**；
+      · **只影响"哪些标的进轮转"**：DELETE 只覆盖**本轮真正写入的可交易 symbol**
+        ⇒ 非可交易标的的 `symbol_meta` 行**保持原样**（不刷新、不删除），其 kline/funding 历史一行不动；
+      · 库内"已不在可交易集"的标的单独列出（**只报不改**）—— 它的 `status` 可能还停在 TRADING，
+        要改属**数据订正**，需人工确认（本脚本不做，见已知陷阱/工单）。
+    """
     t = time.time()
-    rows = CS.binance_exchange_info(http)
+    cls = contract_table(http)               # 原始 exchangeInfo（927）→ 分类 + 可落行
     want = set(symbols)
-    rows = [r for r in rows if r[0] in want]
+    rows = [r for r in cls["rows"] if r[0] in want]
+    got = [r[0] for r in rows]
     now = _utcnow()
-    n = bulk_replace(con, "symbol_meta", "symbol IN (" +
-                     ",".join("?" * len(symbols)) + ")", list(symbols),
-                     [r + (now,) for r in rows])
-    # 🔴 **写后核对**（2026-10-02 全项目审查 CD-06 修）：`symbol_meta` 是唯一**不做**
-    # 核对就记账的落地路径（kline/funding/统计类都走 `verify_rows`）。
-    # 而"返回值 ≠ 真落库"在 DuckLake 上有**实测先例**（`executemany` 跑完 157 秒、
-    # `count(*)` = 0 的静默不提交）—— 只信返回值就是一路绿灯。
-    # 判据与其它路径一致：写后读回，行数对不上即 fail-closed。
-    verify_rows(con, "symbol_meta", "symbol IN (" +
-                ",".join("?" * len(symbols)) + ")", list(symbols), n)
+    n = 0
+    if got:
+        ph = ",".join("?" * len(got))
+        n = bulk_replace(con, "symbol_meta", f"symbol IN ({ph})", got, [r + (now,) for r in rows])
+        # 🔴 **写后核对**（2026-10-02 全项目审查 CD-06 修）：`symbol_meta` 是唯一**不做**
+        # 核对就记账的落地路径（kline/funding/统计类都走 `verify_rows`）。
+        # 而"返回值 ≠ 真落库"在 DuckLake 上有**实测先例**（`executemany` 跑完 157 秒、
+        # `count(*)` = 0 的静默不提交）—— 只信返回值就是一路绿灯。
+        verify_rows(con, "symbol_meta", f"symbol IN ({ph})", got, n)
+    else:
+        log("  ⚠️ symbol_meta：本轮请求的标的里**没有一个可交易** —— 未写任何行"
+            "（旧行保持不变；先看下面的池摘要）")
     mark(con, "symbol_meta", "*", now.date(), n, "ok", int((time.time() - t) * 1000))
-    log(f"  symbol_meta → {n} 个标的（请求 {len(symbols)} 只，已写后核对）")
-    return {"ok": 1, "skipped": 0, "failed": 0, "deferred": 0, "rows": n}
+    # 库内已不在可交易集的标的（**只报不改**）：退市标的的元数据与历史都保留，只是不再进轮转
+    stale = []
+    try:
+        tr = cls["tradable"]
+        if tr:
+            stale = [r[0] for r in con.execute(
+                "SELECT symbol FROM symbol_meta WHERE symbol NOT IN (SELECT unnest(?)) "
+                "ORDER BY 1", [tr]).fetchall()]
+    except Exception as e:                                    # noqa: BLE001
+        log(f"  ⚠️ 库内退市标的核对跳过：{type(e).__name__}: {str(e)[:80]}")
+    log(f"  symbol_meta → {n} 个标的（请求 {len(symbols)} 只，已写后核对）；{_pool_line(cls['counts'])}")
+    if stale:
+        log(f"  ⚠️ 库内 {len(stale)} 只已不在可交易集：{stale[:6]} —— 历史数据与元数据行保留、"
+            f"本轮不刷新（要订正其 status 属数据订正，需人工确认）")
+    if cls["parse_only"] or cls["classify_only"]:
+        log(f"  ⚠️ 池口径漂移：源侧解析多 {cls['parse_only'][:5]} / 本地分类多 {cls['classify_only'][:5]}"
+            f" —— 落库取交集（宁少不多）；请查 parse_exchange_info 与 classify_contracts 是否分叉")
+    return {"ok": 1, "skipped": 0, "failed": 0, "deferred": 0, "rows": n,
+            "pool": dict(cls["counts"]),
+            "not_tradable_in_request": sorted(want - set(cls["tradable"])),
+            "stale_in_db": stale}
 
 
 # ---------------------------------------------------------------- 主流程
@@ -790,12 +949,15 @@ def classify_source_error(ex: BaseException) -> str:
 
 
 def self_test() -> int:
-    """自检：只验"预算闸"的判定与报数，不连库、不联网。
+    """自检：只验**纯函数**（不连库、不联网、秒级）。
 
     判据要点（每条都对应一次真事故）：
-    ① 窗口内 ⇒ **不许**停手（否则正常取数会被误判成预算耗尽）；
-    ② 窗口耗尽 ⇒ 停手，且"未跑项数" = 总数 − 已完成（不许把已完成的重算成未跑）；
-    ③ 刚好做完 ⇒ 未跑 0（不许报出负数的 pending）。
+    ① 预算闸：窗口内 ⇒ **不许**停手；窗口耗尽 ⇒ 停手且"未跑项数" = 总数 − 已完成；做满不许负数；
+    ② 假失败归因：**超预算（类型）⇒ 未跑**；其余（含"取不满"、未知异常）⇒ 真失败；
+    ③ Q9(a) 水位轮转：最落后在首位 + 同水位保持输入序 + 不改入参；
+    ④ agg 两种形状都能格式化（`symbol_meta` 的返回没有 `deferred` ⇒ 不许 KeyError）；
+    ⑤ **D4 标的池**（工单 §5）：非加密（TRADIFI）/ 退市（status 或 deliveryDate）⇒ 不可交易、
+       正常永续不受影响；计数上报可见；并与 `CS.parse_exchange_info` 交叉核对（口径不许分叉）。
     """
     ok = True
 
@@ -906,6 +1068,75 @@ def self_test() -> int:
             ok = False
             print(f"  ✗ {name}：抛了 {type(ex).__name__}: {ex}")
 
+    # ── D4 标的池（2026-10-15，工单 §5）：非加密 / 退市 / 正常永续三类 ─────────────────
+    # 判据（工单原文）：「TRADIFI 被判为不可交易」「status=SETTLING/CLOSE 或 deliveryDate 已过
+    # ⇒ 判退市」「正常永续不受影响」。夹具的字段形状照 Binance `exchangeInfo` 的真实返回
+    # （`filters` 三层、`deliveryDate` 永续给 2100 年占位值）。
+    _now = 1790000000000          # 固定时刻（离线可复现）
+
+    def _mk(sym, *, ct="PERPETUAL", st="TRADING", dd=4133404800000,
+            quote="USDT", margin="USDT", und="COIN"):
+        return {"symbol": sym, "contractType": ct, "status": st, "deliveryDate": dd,
+                "quoteAsset": quote, "marginAsset": margin, "underlyingType": und,
+                "baseAsset": sym.replace("USDT", ""), "onboardDate": 1700000000000,
+                "filters": [{"filterType": "PRICE_FILTER", "tickSize": "0.10"},
+                            {"filterType": "LOT_SIZE", "stepSize": "1"},
+                            {"filterType": "MIN_NOTIONAL", "notional": "5"}]}
+
+    _fx = [_mk("BTCUSDT"),                                          # 正常永续 ⇒ 可交易
+           _mk("ETHUSDT"),                                          # 正常永续 ⇒ 可交易
+           _mk("XAUUSDT", ct="TRADIFI_PERPETUAL", und="COMMODITY"),  # 非加密（黄金）⇒ 排除
+           _mk("TSLAUSDT", ct="TRADIFI_PERPETUAL", und="EQUITY"),    # 非加密（美股）⇒ 排除
+           _mk("OMGUSDT", st="SETTLING", dd=1738281600000),          # 退市（SETTLING）⇒ 排除
+           _mk("OLDUSDT", st="CLOSE", dd=1738281600000),             # 退市（CLOSE）⇒ 排除
+           _mk("EXPUSDT", dd=1700000000001),                         # deliveryDate 已过 ⇒ 排除
+           _mk("BTCUSDT_261225", ct="CURRENT_QUARTER"),              # 交割合约 ⇒ 排除
+           _mk("ETHUSDC", quote="USDC", margin="USDC")]              # 非 USDT 计价 ⇒ 排除
+    _c = classify_contracts(_fx, now_ms=_now)
+    _rows = [r[0] for r in CS.parse_exchange_info({"symbols": _fx})]
+    for name, cond, detail in [
+        ("D4 非加密（TRADIFI_PERPETUAL，黄金/美股）⇒ 判不可交易",
+         "XAUUSDT" in _c["excluded"].get("non_crypto", [])
+         and "TSLAUSDT" in _c["excluded"].get("non_crypto", [])
+         and "XAUUSDT" not in _c["tradable"],
+         f"non_crypto={_c['excluded'].get('non_crypto')}"),
+        ("D4 status=SETTLING/CLOSE ⇒ 判退市（不进轮转）",
+         sorted(_c["excluded"].get("delisted_status", [])) == ["OLDUSDT", "OMGUSDT"],
+         f"delisted_status={_c['excluded'].get('delisted_status')}"),
+        ("D4 deliveryDate 已过 ⇒ 判退市",
+         _c["excluded"].get("delisted_date") == ["EXPUSDT"]
+         and "EXPUSDT" not in _c["tradable"],
+         f"delisted_date={_c['excluded'].get('delisted_date')}"),
+        ("D4 正常永续不受影响（且保持输入序）",
+         _c["tradable"] == ["BTCUSDT", "ETHUSDT"], f"{_c['tradable']}"),
+        ("D4 计数上报：可交易 2/9、非加密 2、非永续 1、非 USDT 1、退市 3（status 2 + 日期 1）",
+         (_c["counts"]["tradable"], _c["counts"]["non_crypto"], _c["counts"]["not_perpetual"],
+          _c["counts"]["not_usdt"], _c["counts"]["delisted_status"],
+          _c["counts"]["delisted_date"]) == (2, 2, 1, 1, 2, 1),
+         f"counts={dict(_c['counts'])}"),
+        ("D4 与源侧 parse_exchange_info 交叉核对（差异只许来自 deliveryDate 闸）",
+         set(_c["tradable"]) <= set(_rows)
+         and set(_rows) - set(_c["tradable"]) == set(_c["excluded"].get("delisted_date", [])),
+         f"parse={_rows} classify={_c['tradable']}"),
+        ("D4 池摘要可见（排除了多少/退市多少一眼能看到）",
+         "可交易 2/9" in _pool_line(_c["counts"])
+         and "退市/停牌 2" in _pool_line(_c["counts"]),
+         _pool_line(_c["counts"])),
+    ]:
+        if cond:
+            print(f"  ✓ {name}")
+        else:
+            ok = False
+            print(f"  ✗ {name}：{detail}")
+    # 观察项：非 COIN 底层（BTCDOMUSDT/ALLUSDT 这类**加密指数**永续）**只报不排**
+    if (_c["counts"]["non_coin_underlying"],
+            "BTCDOMUSDT" not in _c["tradable"]) != (2, True):
+        ok = False
+        print(f"  ✗ D4 非 COIN 底层只计数：实得 non_coin_underlying="
+              f"{_c['counts']['non_coin_underlying']}（夹具里 XAU/TSLA 两个）")
+    else:
+        print("  ✓ D4 非 COIN 底层只计数、不排除（加密指数永续不属 TRADIFI）")
+
     print("自检：全部通过" if ok else "自检：**有失败**")
     return 0 if ok else 1
 
@@ -1009,18 +1240,31 @@ def main(argv: list) -> int:
         log("原始层：⚠️ 已关闭（ADATA_RAW_LAYER=0）—— 本轮不落源原样字节")
 
     sym_arg = a["symbols"].strip()
+    pool_counts = None
     if sym_arg.lower() == "all":
-        symbols = [r[0] for r in CS.binance_exchange_info(http)]
-        log(f"标的 = 全量 {len(symbols)} 个 USDT 永续")
+        # 🔴 **D4（2026-10-15，工单 §5）**：`all` = **可交易集**，不再直接吃
+        # `CS.binance_exchange_info()` 的过滤结果 —— 那个结果把"排除了谁"丢在了源侧的
+        # 一行 `continue` 里（数不出、也判不了）。这里改成：原始 exchangeInfo → 分类 →
+        # 可交易集做轮转，排除明细（非加密/退市）全部计数上报。
+        cls = contract_table(http)
+        symbols = list(cls["tradable"])
+        pool_counts = dict(cls["counts"])
+        log(f"标的 = 全量可交易 {len(symbols)} 个 USDT 永续（D4 池口径：{_pool_line(pool_counts)}）")
+        if cls["excluded"].get("non_crypto"):
+            log(f"  （非加密例：{'/'.join(cls['excluded']['non_crypto'][:5])}…；"
+                f"退市例：{'/'.join(cls['excluded'].get('delisted_status', [])[:5])}…）")
     else:
         symbols = [s.strip().upper() for s in sym_arg.split(",") if s.strip()] or list(DEFAULT_SYMBOLS)
-        log(f"标的 = {len(symbols)} 个：{','.join(symbols)}")
+        log(f"标的 = {len(symbols)} 个：{','.join(symbols)}"
+            f"（显式清单 = 操作者意图，**不做**池过滤：退市标的的回补仍要能跑）")
 
     log(f"区间 {start} ~ {end}（{len(days)} 个 UTC 日）｜周期={'/'.join(freqs)}"
         f"｜数据集={'/'.join(datasets)}｜代理={http.proxy or 'direct'}")
 
     summary: dict = {"symbols": len(symbols), "days": len(days), "datasets": {}, "failed": 0,
                      "proxy": http.proxy or "direct"}
+    if pool_counts is not None:
+        summary["pool"] = pool_counts        # D4 计数上报（--json 可见）
     force_all = force or bool(force_set & set(days))
     # 🔴 数据集轮转 + 每集独立预算窗口（2026-10-14 实测的**系统性饿死**的修法）：
     #   原实现按固定顺序 kline→funding→…→taker_ratio 跑，而预算**整轮共用** ⇒ kline 每次

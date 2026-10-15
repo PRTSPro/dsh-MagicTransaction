@@ -13,7 +13,18 @@ r"""
 
     C1 表齐备与非空          7 张表都在、且核心表有行
     C2 K 线唯一键             (symbol, freq, ts) 无重复
-    C3 分钟连续性             完整 UTC 日恰 1440 根/标的（**当日不完整豁免**）
+    C3 周期连续性             **逐周期**的日完整性（1m/5m/15m/30m/1h/1d；当日与各标的自身首日豁免），
+                              缺口**分四档归因**（Q12(a)，2026-10-15）：
+                                · **整天缺失 / 根数不足** 各自拆成
+                                  「**从未尝试**」（账本无此行）与「**取了但缺**」（账本 ok）——
+                                  两者**都判 FAIL**（判据没放宽），但报出的修法不同：
+                                  未尝试 ⇒ 覆盖问题（加轮转/加预算，即日更的 Q9/Q2）；
+                                  取了但缺 ⇒ 丢条问题（查落地写库路径）
+                                · 账本 partial/fail ⇒ **已知未落全**，只记 WARN（日更会重取）
+                              另加 **「缺口在收敛」**（Q10(c)，2026-10-15）：把"整天缺失"个数与
+                              **上一轮基线**（`_state\质检\加密C3缺口基线.json`）比 ——
+                              **不降反升 ⇒ 判红**（必须比基线：正在补的时候绝对值本来就大）；
+                              首轮无基线 ⇒ 只写基线、**不判红**（`--no-baseline` 可整体关闭读写）
     C4 资金费结构             结构层判 FAIL：间隔众数 ∈ {1,2,4,8}h、时间戳整分整秒、间隔整小时；
                               种类>1（周期切换残留）/ 次数异常日 / >24h 空洞 ⇒ 只记 WARN
                               （2026-10-03 重定：旧判据「间隔种类 ≤2」实测是**假阳性**，
@@ -34,7 +45,8 @@ r"""
     python 加密质检.py --json          # 机器接口（envelope schema=1）
     python 加密质检.py --symbols BTCUSDT,ETHUSDT   # 限定标的（缺省：库内全部）
     python 加密质检.py --online --funding-xcheck 5 # 资金费对拍抽样只数（缺省 2）
-    python 加密质检.py --selftest      # 离线判据自证（C7 覆盖 / C4 资金费结构，不连库）
+    python 加密质检.py --no-baseline   # 不读不写"缺口收敛"基线（纯只读跑一次；收敛判据本次未验）
+    python 加密质检.py --selftest      # 离线判据自证（C3 缺口分档+收敛 / C7 覆盖 / C4 资金费结构，不连库）
 """
 from __future__ import annotations
 
@@ -44,7 +56,7 @@ import json
 import time
 import random
 from collections import Counter, defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import date as _date, datetime, timedelta, timezone
 
 for _k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
     os.environ.pop(_k, None)
@@ -56,7 +68,7 @@ from _cli import guard_argv                                              # noqa:
 from lakedb import lake_attach                                           # noqa: E402
 
 _KNOWN_FLAGS = ("--online", "--json", "--help", "--symbols", "--seed", "--selftest",
-                "--funding-xcheck")
+                "--funding-xcheck", "--no-baseline")
 CMD = "加密质检"
 
 #: 交易所只保留最近 30 天的那几张表（其"旧"不是缺陷）
@@ -69,6 +81,128 @@ LAG_LIMIT = {"kline": 3.0, "funding": 9.0, "open_interest": 3.0,
              # 而不是按数据粒度给 3h —— 后者会在两次日更之间**必然误报**，
              # 长期误报会训练人忽略告警。
              "kline:1h": 26.0, "kline:1d": 26.0, "kline:1m@now": 26.0}
+
+#: 「缺口在收敛」判据（Q10(c)）的**上一轮基线**存放处。
+#: 为什么必须落盘：判据是"跨轮比较"，而每一轮质检都是**独立进程**（门禁 / 人工 / 日更后各跑一次）
+#: ⇒ 基线放不进内存。落 `_state\质检\`（本仓既有的质检状态目录，与 `_state\判据\` 同族）。
+BASELINE_PATH = Path(r"E:\A-data\_state\质检\加密C3缺口基线.json")
+
+#: 缺口分档（Q12(a)）—— 三档的**修法完全不同**，所以必须分开报、分开判红：
+#:   · NEVER  「从未尝试」：账本里**没有**这个 (标的,周期,日) 的行 ⇒ 压根没去取 ⇒ **覆盖问题**
+#:            （修法：加轮转 / 加预算 —— 即日更的 Q9 水位轮转与 Q2 预算 350s）
+#:   · BROKEN 「取了但缺」：账本 `ok` 而库里没有（或根数不足）⇒ 取了却丢了 ⇒ **丢条问题**
+#:            （修法：查落地写库路径 —— `加密日更` 的 bulk_replace/verify_rows）
+#:   · PENDING「已知未落全」：账本 `partial`/`fail` ⇒ 日更本来就会重取（只记 WARN）
+NEVER, BROKEN, PENDING = "never", "broken", "pending"
+
+
+def _as_date(v):
+    """`date` / `datetime` / `'YYYY-MM-DD…'` → `date`（查账本用；账本键一律是 DATE）。"""
+    if isinstance(v, datetime):
+        return v.date()
+    if isinstance(v, _date):
+        return v
+    return datetime.strptime(str(v)[:10], "%Y-%m-%d").date()
+
+
+def gap_bucket(ledger_status) -> str:
+    """**纯函数**：账本状态 → 缺口档位（Q12(a) 的核心）。
+
+    ⚠️ 这是"拆成两个数"的**唯一**判据点：`None`（账本无此行）与 `'ok'`（取了）必须落到
+    **不同的**档 —— 旧口径把两者合成一个「整天缺失（账本无据/ok）」，于是
+    「从未尝试（覆盖问题）」与「取了但缺（丢条问题）」在报告里长得一样，
+    而**修法完全不同**（加轮转/加预算 vs 查落地丢条）⇒ 判红也指不到该修哪儿。
+    """
+    if ledger_status in ("partial", "fail"):
+        return PENDING
+    if ledger_status == "ok":
+        return BROKEN
+    return NEVER          # None（账本无据）以及任何未知状态 —— 未知按"没取过"处理，且可见
+
+
+def split_gaps(ledger: dict, items: list) -> dict:
+    """**纯函数**：把缺口项按账本分档 ⇒ `{"never": [...], "broken": [...], "pending": [...]}`。
+
+    `ledger` = `{(symbol, freq, date): status}`（`import_log` 的 kline 部分）；
+    `items`  = `[(symbol, freq, day, …), …]`（`day` 允许 date/datetime/str；**元组原样保留**在结果里，
+    调用方直接拿去做样例打印）。两个真缺口桶（never/broken）**不许互相算错** —— 自检有专门夹具。
+    """
+    out_b: dict = {NEVER: [], BROKEN: [], PENDING: []}
+    for it in items:
+        st = ledger.get((it[0], it[1], _as_date(it[2])))
+        out_b[gap_bucket(st)].append(it)
+    return out_b
+
+
+def c3_status(miss_b: dict, bad_b: dict, *, d1_trunc: int = 0) -> str:
+    """**纯函数**：C3 的判定（自检用 —— 保证"拆开后两个数都仍能让 C3 判红"）。
+
+    FAIL 条件与拆分**前完全同口径**：`never`/`broken` 任一只桶非空（整天缺失或根数不足）即 FAIL
+    —— 拆开变的只是**报数**，不是**松紧**。只有账本自认 partial/fail 的（pending）才降 WARN。
+    """
+    if (miss_b.get(NEVER) or miss_b.get(BROKEN)
+            or bad_b.get(NEVER) or bad_b.get(BROKEN) or d1_trunc):
+        return "FAIL"
+    if miss_b.get(PENDING) or bad_b.get(PENDING):
+        return "WARN"
+    return "PASS"
+
+
+def compare_baseline(cur: int, prev) -> tuple:
+    """**纯函数**：Q10(c)「缺口在收敛」⇒ `(state, text)`，state ∈ `skip|pass|warn|fail`。
+
+    判据（工单 §2 Q10(c)）：把"整天缺失"个数**与上一轮比**，**不降反升 ⇒ 判红**。
+    ⚠️ 两个刻意选择，写在这里免得后人当成 bug 改掉：
+      · `prev is None`（首轮无基线）⇒ **skip，绝不判红** —— 没有可比对象却说"缺口在扩大"就是编；
+      · `cur == prev` ⇒ **warn 而不是 fail** —— "不降反升"抓的是**扩大**；持平判红会让
+        "同一批缺口被反复质检"每次都红，而本仓对长期误报的定论是「训练人忽略告警」
+        （见 `COVER_WARN_FRAC` 的注释）。若要求连"持平"也判红，把这一支改成 fail 即可（一行）。
+    """
+    if prev is None:
+        return ("skip", "首轮无基线：本轮 整天缺失 %d 个（只写基线、不判红）" % cur)
+    if cur > prev:
+        return ("fail", "缺口**不降反升**：上一轮 %d → 本轮 %d（+%d）—— 补的速度赶不上新增"
+                        "（先查 Q9 轮转/预算，再查是否新交易日整批没跑）" % (prev, cur, cur - prev))
+    if cur < prev:
+        return ("pass", "缺口在收敛：上一轮 %d → 本轮 %d（−%d）" % (prev, cur, prev - cur))
+    return ("warn", "缺口持平：上一轮 %d → 本轮 %d（未收敛、也未扩大）" % (prev, cur))
+
+
+def load_baseline(path=None) -> tuple:
+    """读上一轮基线 ⇒ `(missing_total | None, note)`。
+
+    任何异常（文件不存在 / JSON 坏 / 字段缺 / 类型不对）⇒ `(None, 说明)`：
+    **宁可当"首轮无基线"（不判红），也不许把读失败伪装成"缺口在扩大"**；
+    同时把原因写进 note，不让它静默。
+    """
+    p = Path(path or BASELINE_PATH)
+    try:
+        if not p.exists():
+            return None, ""
+        rec = json.loads(p.read_text(encoding="utf-8"))
+        v = rec.get("missing_total")
+        if not isinstance(v, int):
+            return None, f"基线字段 missing_total 非整数（{v!r}）⇒ 按无基线处理"
+        return v, ""
+    except Exception as e:                                    # noqa: BLE001
+        return None, f"基线不可读（{type(e).__name__}: {e}）⇒ 按无基线处理"
+
+
+def save_baseline(rec: dict, path=None) -> str:
+    """**原子写**基线（`.tmp` → `os.replace`，本仓硬约束 3）⇒ 返回错误串（空 = 成功）。
+
+    写失败**不影响判定**（只在上层记一行说明）—— 质检的职责是判据，不是"必须写成功"。
+    """
+    p = Path(path or BASELINE_PATH)
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(p.name + ".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(rec, f, ensure_ascii=False, indent=2, default=str)
+        os.replace(tmp, p)
+        return ""
+    except Exception as e:                                    # noqa: BLE001
+        return f"{type(e).__name__}: {e}"
 
 
 def out(s: str) -> None:
@@ -167,7 +301,7 @@ def c2_unique(con, rep: Report) -> None:
 BARS_PER_DAY = {"1m": 1440, "5m": 288, "15m": 96, "30m": 48, "1h": 24, "1d": 1}
 
 
-def c3_minute_continuity(con, rep: Report, symbols: list) -> None:
+def c3_minute_continuity(con, rep: Report, symbols: list, *, use_baseline: bool = True) -> None:
     r"""**逐周期**的日完整性。
 
     🔴 **为什么从"只查 1m"扩成"逐周期"**（2026-10-04 实盘保真轮）：原判据只看 `freq='1m'`，
@@ -176,18 +310,27 @@ def c3_minute_continuity(con, rep: Report, symbols: list) -> None:
     （WLDUSDT 的 1d 量比同日 1m 汇总少 **683%**），而当时三处看门狗（C3 只查 1m / C7 只看水位）
     **全都看不见**。1h/1d 恰恰是横截面策略的主力粒度 ⇒ 这个盲区会直接进信号。
 
-    判据分三档（与账本对齐，避免"每天 00:00~07:00 UTC 必然假红"）：
+    判据分档（与账本对齐，避免"每天 00:00~07:00 UTC 必然假红"）：
       · `partial` / `fail` ⇒ WARN（账本自己说了没落全，日更会重取）
-      · `ok` 或**账本无此行** ⇒ FAIL（真缺口）
+      · `ok` ⇒ FAIL，档位 = **「取了但缺」**（丢条问题：查落地）
+      · **账本无此行（None）** ⇒ FAIL，档位 = **「从未尝试」**（覆盖问题：加轮转/加预算）
       · 当日（UTC 未走完）与各标的**首日**豁免
+
+    🔴 **Q12(a)（2026-10-15，工单 §2，老板已批）**：上面后两档**原来合成一个数**
+    （"整天缺失（账本无据/ok）"）⇒ 从报告里看不出该"加轮转"还是"查丢条"。现按
+    `split_gaps` 拆成两只桶分别报数，**两桶都仍判 FAIL**（拆分只改变报数，不改变松紧）。
+    实测依据：本仓 2026-10-14 那 127 个整天缺失，是用**临时探针**才定性成"从未尝试"的
+    （`工作区\期货链路修复_20261014\_probe_c3_source_vs_db.py`：源各 97 行、库 0 行）
+    —— 判据本身做不到，这就是要拆的理由。
+
+    🔴 **Q10(c)（同日）**：再把"整天缺失"个数与**上一轮基线**比，**不降反升 ⇒ 判红**
+    （只能比基线：正在补的时候绝对值本来就大）。基线 = `BASELINE_PATH` 的 JSON，
+    由本函数在末尾**原子写**回；首轮无基线只写不判（见 `compare_baseline`）。
     """
     today = datetime.now(timezone.utc).date()
     led = {(r[0], r[1], r[2]): r[3] for r in con.execute(
         "SELECT symbol, freq, trade_date, status FROM import_log "
         "WHERE dataset='kline'").fetchall()}
-
-    def pending(sym, freq, d) -> bool:
-        return led.get((sym, freq, d)) in ("partial", "fail")
 
     rows = con.execute(
         "SELECT symbol, freq, ts::DATE d, count(*) n FROM kline "
@@ -200,7 +343,9 @@ def c3_minute_continuity(con, rep: Report, symbols: list) -> None:
     for sym, f, d, n in rows:
         by_freq[f].append((sym, d, n))
 
-    bad_real, bad_pending, miss_real, miss_pending = [], [], [], []
+    # Q12(a)：**先收原始缺口项，最后统一按账本分档**（不再在循环里就地判 pending/real ——
+    # 那样把"账本无据"与"账本 ok"合并成一个 bad_real/miss_real，正是要拆掉的那个混口径）。
+    bad_items, miss_items = [], []
     for freq, rs in sorted(by_freq.items()):
         want = BARS_PER_DAY.get(freq)
         if want is None:
@@ -215,8 +360,7 @@ def c3_minute_continuity(con, rep: Report, symbols: list) -> None:
         for sym, d, n in rs:
             if n == want or d == today or d == first_day_of[sym]:
                 continue
-            item = (sym, freq, str(d), n)
-            (bad_pending if pending(sym, freq, d) else bad_real).append(item)
+            bad_items.append((sym, freq, str(d), n))
         # 整天缺失：标的自身跨度内、且 < 今日的每一天都必须存在
         miss = con.execute(
             f"""
@@ -237,7 +381,7 @@ def c3_minute_continuity(con, rep: Report, symbols: list) -> None:
             ORDER BY 1, 2
             """, [symbols, symbols]).fetchall()
         for s, d in miss:
-            (miss_pending if pending(s, freq, d) else miss_real).append((s, freq, str(d)))
+            miss_items.append((s, freq, str(d)))
 
     # 🔴 2026-10-05 review CRYPTO-DATA-03：1d 的 want == 1 ⇒ n == want 恒真，「根数不足」
     # 对 1d 永不触发（被截断成 4 小时的 1d 蜡烛同样是 1 根）。补一条**独立对照**：
@@ -260,29 +404,78 @@ def c3_minute_continuity(con, rep: Report, symbols: list) -> None:
     except Exception:  # noqa: BLE001
         d1_late = 0
 
-    if miss_real or bad_real or d1_trunc:
+    # ── Q12(a)：按账本把缺口分成「从未尝试 / 取了但缺 / 已知未落全」 ────────────────────
+    bb = split_gaps(led, bad_items)          # 根数不足
+    mb = split_gaps(led, miss_items)         # 整天缺失
+    miss_never, miss_broken, miss_pending = mb[NEVER], mb[BROKEN], mb[PENDING]
+    bad_never, bad_broken, bad_pending = bb[NEVER], bb[BROKEN], bb[PENDING]
+    status = c3_status(mb, bb, d1_trunc=len(d1_trunc))
+
+    # ── Q10(c)：「缺口在收敛」—— 整天缺失个数 vs **上一轮基线** ───────────────────────
+    # 比的是 `never + broken`（= 旧口径那个"整天缺失（账本无据/ok）"数，可跨版本对照），
+    # **不含 pending**：pending 是账本自认没落全的、日更会重取，把它算进来会让数天天跳。
+    n_missing = len(miss_never) + len(miss_broken)
+    rec = {
+        "schema": 1,
+        "written_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "missing_total": n_missing, "missing_never": len(miss_never),
+        "missing_broken": len(miss_broken), "missing_pending": len(miss_pending),
+        "short_total": len(bad_never) + len(bad_broken),
+        "by_freq": dict(sorted(Counter(it[1] for it in miss_never + miss_broken).items())),
+        "symbols_filtered": bool(symbols), "verdict": status,
+    }
+    if not use_baseline:
+        conv_state, conv_text = "skip", "本轮 --no-baseline：收敛判据本次未验（不读不写基线）"
+    elif symbols:
+        # 限定标的（--symbols）的跑法基数完全不同 —— 写下去会让下一轮**全量跑假红**。
+        conv_state, conv_text = ("skip",
+                                 "本轮限定了标的（--symbols）⇒ 缺口基数与全量轮不可比："
+                                 "收敛判据本次未验、**也不写基线**")
+    else:
+        prev, note = load_baseline()
+        conv_state, conv_text = compare_baseline(n_missing, prev)
+        if note:
+            conv_text = f"{note}；{conv_text}"
+        err = save_baseline(rec)
+        if err:
+            conv_text += f"（⚠️ 基线写失败：{err}）"
+    if conv_state == "fail":
+        status = "FAIL"          # 不降反升 ⇒ 判红（此刻通常已经是 FAIL，属兜底）
+
+    if status == "FAIL":
         det = []
-        if miss_real:
-            det.append(f"**整天缺失（账本无据/ok）** {len(miss_real)} 个（例：{miss_real[:3]}）")
-        if bad_real:
-            det.append(f"**根数不足（账本 ok/无据）** {len(bad_real)} 个（例：{bad_real[:3]}）")
+        if miss_never:
+            det.append(f"**整天缺失·从未尝试（账本无据）** {len(miss_never)} 个 ⇒ **覆盖问题**："
+                       f"加轮转/加预算（日更 Q9 水位轮转 + Q2 预算 350s）—— 例：{miss_never[:3]}")
+        if miss_broken:
+            det.append(f"**整天缺失·取了但缺（账本 ok）** {len(miss_broken)} 个 ⇒ **丢条问题**："
+                       f"查落地写库（加密日更 bulk_replace/verify_rows 写后核对）"
+                       f"—— 例：{miss_broken[:3]}")
+        if bad_never:
+            det.append(f"**根数不足·从未尝试（账本无据）** {len(bad_never)} 个 ⇒ 覆盖问题"
+                       f"（同上修法）—— 例：{bad_never[:3]}")
+        if bad_broken:
+            det.append(f"**根数不足·取了但缺（账本 ok）** {len(bad_broken)} 个 ⇒ 丢条问题"
+                       f"—— 例：{bad_broken[:3]}")
         if d1_trunc:
             det.append(f"**1d 量级截断** {len(d1_trunc)} 例（该日 1h 满 24 根而 1d 量 < 90% 1h 合计；例：{d1_trunc[:2]}）")
         if bad_pending or miss_pending:
             det.append(f"另有已知未落全 {len(bad_pending) + len(miss_pending)} 个"
                        f"（账本 partial/fail，重跑日更自愈；例：{(bad_pending or miss_pending)[:2]}）")
+        det.append(f"收敛：{conv_text}")
         rep.add("C3", "周期连续性", "FAIL", "；".join(det))
-    elif bad_pending or miss_pending:
+    elif status == "WARN":
         rep.add("C3", "周期连续性", "WARN",
                 f"已知未落全 {len(bad_pending) + len(miss_pending)} 个(标的,周期,日)"
-                f"（账本 partial/fail ⇒ 日更会重取；例：{(bad_pending or miss_pending)[:3]}）")
+                f"（账本 partial/fail ⇒ 日更会重取；例：{(bad_pending or miss_pending)[:3]}）；收敛：{conv_text}")
     else:
         detail = "，".join(f"{f} {len(rs)} 组/{BARS_PER_DAY[f]} 根"
                           for f, rs in sorted(by_freq.items()) if f in BARS_PER_DAY)
         rep.add("C3", "周期连续性", "PASS",
                 f"逐周期日完整性：{detail}；除首日与当日外均满根、无整天缺失"
                 + (f"；1d 起点晚于上线日>30 天：{d1_late} 只（源侧限制，非丢数，仅信息）"
-                   if d1_late else ""))
+                   if d1_late else "")
+                + f"；收敛：{conv_text}")
 
 
 # ---------------------------------------------------------------- C4 资金费结构
@@ -753,6 +946,19 @@ def selftest() -> int:
       ⑦ 间隔众数 12h ⇒ FAIL（非法周期仍抓得住）
       ⑧ 非整小时间隔 90min ⇒ FAIL（时钟/乱序仍抓得住）
       ⑨ `>24h` 空洞 ⇒ 记成观测项（不 FAIL）且事实可见
+
+    Q12(a) 六例（2026-10-15）：C3 把「从未尝试（账本无据）」与「取了但缺（账本 ok）」拆成两个数，
+    每个数**各自**必须都能让 C3 判红（拆分 ≠ 放宽），且**两者不许互相算错**：
+      ⑩ 「账本无据 + 库里无行」⇒ 计到 未尝试（不是 断了）
+      ⑪ 「账本 ok + 库里无行」⇒ 计到 断了（不是 未尝试）
+      ⑫ 账本 partial/fail ⇒ 已知未落全（不算进上面两只真缺口桶）
+      ⑬ 只有「未尝试」⇒ C3 仍判 FAIL      ⑭ 只有「断了」⇒ C3 仍判 FAIL
+      ⑮ 只有「已知未落全」⇒ WARN（不许升成 FAIL，也不许降成 PASS）
+
+    Q10(c) 五例（2026-10-15）：缺口收敛与**上一轮基线**比
+      ⑯ 100 → 120 ⇒ 红    ⑰ 100 → 80 ⇒ 绿    ⑱ 无基线 ⇒ 不判红（skip）
+      ⑲ 100 → 100 ⇒ warn（刻意：持平判红会让"同批缺口被反复质检"次次红）
+      ⑳ 基线往返（原子写→读回）+ 坏基线 ⇒ 视作无基线（**不许**把读失败判成"缺口在扩大"）
     """
     from datetime import date, datetime, timedelta
 
@@ -812,8 +1018,76 @@ def selftest() -> int:
          not f_hole["problems"] and len(f_hole["holes"]) == 1 and f_hole["mode_h"] == 8.0,
          f"holes={[(str(t.date()), f'{gm / 1440:.0f}天') for t, gm in f_hole['holes']]}"),
     ]
+
+    # ---- Q12(a)：C3 缺口分档（工单 §2）------------------------------------------------
+    # 夹具按工单原文造：「账本无据 + 库里无行」⇒ 未尝试；「账本 ok + 库里无行」⇒ 断了。
+    # 库里有没有行由"这条缺口项存不存在"体现（本函数只吃缺口项），账本由 `_led` 给。
+    _led = {("A", "1h", date(2026, 10, 5)): "ok",
+            ("B", "1h", date(2026, 10, 5)): "partial",
+            ("C", "1h", date(2026, 10, 5)): "fail"}
+    _items = [("A", "1h", "2026-10-05"),      # 账本 ok 而库里没行 ⇒ 取了但缺
+              ("N", "1h", "2026-10-05"),      # 账本无此行而库里没行 ⇒ 从未尝试
+              ("B", "1h", "2026-10-05"),      # partial ⇒ 已知未落全
+              ("C", "1h", "2026-10-05")]      # fail ⇒ 已知未落全
+    _sp = split_gaps(_led, _items)
+    _names = {k: [x[0] for x in v] for k, v in _sp.items()}
+    _none = {NEVER: [], BROKEN: [], PENDING: []}
+    cases += [
+        ("Q12(a) 账本无据 + 库里无行 ⇒ 计到「未尝试」，且**不许**算进「断了」",
+         _names[NEVER] == ["N"] and _names[BROKEN] == ["A"], f"{_names}"),
+        ("Q12(a) 账本 ok + 库里无行 ⇒ 计到「断了」，且**不许**算进「未尝试」",
+         _names[BROKEN] == ["A"] and "A" not in _names[NEVER], f"{_names}"),
+        ("Q12(a) 账本 partial/fail ⇒ 计到「已知未落全」（不许窜进两只真缺口桶）",
+         _names[PENDING] == ["B", "C"]
+         and not {"B", "C"} & set(_names[NEVER] + _names[BROKEN]), f"{_names}"),
+        ("Q12(a) 只有「未尝试」⇒ C3 仍判 FAIL（拆开不许把这一桶放走）",
+         c3_status({NEVER: [1], BROKEN: [], PENDING: []}, _none) == "FAIL",
+         c3_status({NEVER: [1], BROKEN: [], PENDING: []}, _none)),
+        ("Q12(a) 只有「断了」⇒ C3 仍判 FAIL（同上）",
+         c3_status(_none, {NEVER: [], BROKEN: [1], PENDING: []}) == "FAIL",
+         c3_status(_none, {NEVER: [], BROKEN: [1], PENDING: []})),
+        ("Q12(a) 只有「已知未落全」⇒ WARN（不许升成 FAIL、也不许降成 PASS）",
+         c3_status(_none, {NEVER: [], BROKEN: [], PENDING: [1]}) == "WARN",
+         c3_status(_none, {NEVER: [], BROKEN: [], PENDING: [1]})),
+    ]
+
+    # ---- Q10(c)：「缺口在收敛」判据（工单 §2）------------------------------------------
+    cases += [
+        ("Q10(c) 上一轮 100 → 本轮 120 ⇒ 判红（不降反升）",
+         compare_baseline(120, 100)[0] == "fail", compare_baseline(120, 100)[1]),
+        ("Q10(c) 上一轮 100 → 本轮 80 ⇒ 绿（在收敛）",
+         compare_baseline(80, 100)[0] == "pass", compare_baseline(80, 100)[1]),
+        ("Q10(c) 无基线 ⇒ 不判红（skip；首轮只写基线）",
+         compare_baseline(147, None)[0] == "skip", compare_baseline(147, None)[1]),
+        ("Q10(c) 持平 ⇒ warn 不 fail（持平判红会让同批缺口被反复质检时次次红）",
+         compare_baseline(100, 100)[0] == "warn", compare_baseline(100, 100)[1]),
+    ]
+    # 基线读写往返（原子写 `.tmp` → `os.replace`）+ 坏基线处置（**不许**判成"在扩大"）
+    import shutil
+    import tempfile
+    _td = tempfile.mkdtemp(prefix="crypto_qc_base_")
+    try:
+        _bp = os.path.join(_td, "b.json")
+        _e1 = save_baseline({"schema": 1, "missing_total": 7}, _bp)
+        _p1, _n1 = load_baseline(_bp)
+        with open(_bp, "w", encoding="utf-8") as _f:          # 故意写坏
+            _f.write("{ not json")
+        _p2, _n2 = load_baseline(_bp)
+        _p3, _n3 = load_baseline(os.path.join(_td, "不存在.json"))
+        cases += [
+            ("Q10(c) 基线往返：原子写 → 读回 = 7",
+             not _e1 and _p1 == 7, f"err={_e1!r} prev={_p1!r}"),
+            ("Q10(c) 坏基线 ⇒ 视作无基线（不判红）+ 原因可见",
+             _p2 is None and bool(_n2) and compare_baseline(147, _p2)[0] == "skip",
+             f"prev={_p2!r} note={_n2}"),
+            ("Q10(c) 基线文件不存在 ⇒ 无基线（不判红、无告警噪音）",
+             _p3 is None and _n3 == "", f"prev={_p3!r} note={_n3!r}"),
+        ]
+    finally:
+        shutil.rmtree(_td, ignore_errors=True)
+
     bad = 0
-    out("【离线判据自证（C7 覆盖 / C4 资金费结构）】")
+    out("【离线判据自证（C3 缺口分档+收敛 / C7 覆盖 / C4 资金费结构）】")
     for label, cond, detail in cases:
         out(f"  {'✓' if cond else '✗'} {label} —— {detail}")
         bad += 0 if cond else 1
@@ -837,6 +1111,7 @@ def main(argv: list) -> int:
         return selftest()             # 离线判据自证（CD-CR-04，不连库；见该函数 docstring）
     as_json = "--json" in argv
     online = "--online" in argv
+    use_baseline = "--no-baseline" not in argv      # Q10(c)：不读不写"缺口收敛"基线
     symbols: list = []
     seed = 20261002
     funding_n = 2                     # C8② 资金费对拍抽样只数（--funding-xcheck 覆盖）
@@ -868,7 +1143,7 @@ def main(argv: list) -> int:
         return 1
     c1_tables(con, rep)
     c2_unique(con, rep)
-    c3_minute_continuity(con, rep, symbols)
+    c3_minute_continuity(con, rep, symbols, use_baseline=use_baseline)
     c4_funding(con, rep)
     c5_internal(con, rep)
     c6_import_log(con, rep)
