@@ -40,6 +40,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -200,6 +201,42 @@ def writer_hit(cmd: str) -> str | None:
     return None
 
 
+def _step_tail(s) -> str:
+    """把一步的结果拼成可判文本（优先完整输出，其次 tail 3 行）——给 classify_pending 用。"""
+    if isinstance(s, dict):
+        if s.get("out"):
+            return str(s["out"])
+        t = s.get("tail")
+        if isinstance(t, (list, tuple)):
+            return "\n".join(str(x) for x in t)
+        return str(t or "")
+    return ""
+
+
+def classify_pending(tail, rc) -> bool:
+    """这一步是「**没跑完**」还是「**真失败**」？→ True = 没跑完（pending）。
+
+    🔴 为什么需要它（IMP-20261015-08，老板 2026-10-15 批）：加密域每小时那轮 `c1` 的 rc=1
+    有**两种完全不同的来因**，原先在台账里都记 `failed=['c1']` ⇒
+    ① **假失败**：预算窗口切在标的中途（脚本自己写"预算窗口耗尽 ⇒ 剩余 N 个标的未跑…这不是失败"）；
+    ② **真失败**：某标的真的取数失败。
+    两者混在一个 FAIL 里 ⇒ 复盘读数（"机械层 FAIL 数"）被 ① 灌水；而 ① 是**设计允许**的滚动推进。
+    ⇒ 判定规则（**从严**，宁可判 FAIL 也不许吞真失败）：
+      · rc 必须非 0（rc=0 一律不算 pending）；
+      · 尾部必须出现**脚本自己写的机器可读标记**（`预算窗口耗尽` / `code=budget_exhausted`）；
+      · 尾部**不许**出现 `failed=<非零>`（脚本自报有失败 ⇒ 一律算真失败）；
+      · `critical` 步一律不算 pending（关键步没跑完 = 整轮 FAIL，由调用方保证）。
+    ⚠️ 这是**语义拆分**不是放宽：`pending` 既不是 PASS 也不进 failed，单独记成
+    `verdict=PARTIAL` 并在台账里可见（不许当成功）。真失败仍 FAIL。
+    """
+    if rc in (0, None):
+        return False
+    t = str(tail or "")
+    if not any(m in t for m in ("预算窗口耗尽", "code=budget_exhausted")):
+        return False
+    return not re.search(r"failed=([1-9]\d*)", t)
+
+
 def summarize(results: list) -> tuple[str, list, list, list]:
     """→ (verdict, failed_any, hard, warn)。
 
@@ -215,22 +252,32 @@ def summarize(results: list) -> tuple[str, list, list, list]:
       · `rc != 0` 且 `critical is False` → 记 fail，**计入 failed_any**（下游照旧会跳过）
       · `rc != 0` 且 `critical is True`  → 记 fail，计入 failed_any 与 failed_critical
       · `rc is None`（`--skip` 人工跳过）  → 不计失败
-    `failed_any` 决定**整轮退出码**（0 = 全成功；1 = 有任一失败）；
+      · 🆕 **`rc != 0` 但脚本自陈"没跑完"**（见 `classify_pending`）→ 记 `pending`：**不进 failed_any**，
+        整轮 verdict 记 **`PARTIAL`**（**不是 PASS**，台账里可见；若同时还有真失败 ⇒ 仍 FAIL）。
+    `failed_any` 决定**整轮退出码**（0 = 全成功；1 = 有任一失败或没跑完）；
     `failed_critical` 仅用于报告"有没有关键步失败"。**缺省 rc=0 才算成功，这条不许放宽**。
     """
-    ok, fail = [], []
+    ok, fail, pending = [], [], []
     for s in results:
         rc, state = s.get("rc"), s.get("state") or ""
         if rc is None and state.startswith("skipped"):
             continue
         if rc == 0:
             ok.append(s["id"])
+        elif not bool(s.get("critical")) and (bool(s.get("pending"))
+                                             or classify_pending(_step_tail(s), rc)):
+            pending.append(s["id"])
         else:
             fail.append((s["id"], bool(s.get("critical"))))
     failed_any = [i for i, _ in fail]
     failed_critical = [i for i, c in fail if c]
-    verdict = "PASS" if not failed_any else "FAIL"
-    return verdict, failed_any, failed_critical
+    if failed_any:
+        verdict = "FAIL"
+    elif pending:
+        verdict = "PARTIAL"
+    else:
+        verdict = "PASS"
+    return verdict, failed_any, failed_critical, pending
 
 
 def _month_first_trading_day() -> bool:
@@ -1070,17 +1117,45 @@ def _selftest() -> int:
     #    ⇒ 23:00 的质检任务读台账看不见这次失败。这里把三种组合钉死。
     _r = lambda i, rc, crit: {"id": i, "rc": rc, "state": ("ok" if rc == 0 else "fail"),
                               "critical": bool(crit)}
-    v1, fa1, fc1 = summarize([_r("c1", 1, False),
-                              {"id": "c2", "rc": None, "state": "skipped(上游失败 c1)",
-                               "critical": False}])
-    chk("非关键步 rc=1 ⇒ verdict=FAIL 且计入 failed", v1 == "FAIL" and fa1 == ["c1"],
-        f"实得 verdict={v1} failed={fa1}（旧实现会给出 PASS/[]）")
+    v1, fa1, fc1, p1 = summarize([_r("c1", 1, False),
+                                  {"id": "c2", "rc": None, "state": "skipped(上游失败 c1)",
+                                   "critical": False}])
+    chk("非关键步 rc=1（**无未跑完标记**）⇒ verdict=FAIL 且计入 failed",
+        v1 == "FAIL" and fa1 == ["c1"] and p1 == [],
+        f"实得 verdict={v1} failed={fa1} pending={p1}（旧实现会给出 PASS/[]）")
     chk("非关键步失败不计入 failed_critical", fc1 == [], fc1)
-    v2, fa2, fc2 = summarize([_r("a", 0, True), _r("b", 124, True)])
+    v2, fa2, fc2, _ = summarize([_r("a", 0, True), _r("b", 124, True)])
     chk("关键步超时 rc=124 ⇒ FAIL 且在 failed_critical",
         v2 == "FAIL" and fa2 == ["b"] and fc2 == ["b"], (v2, fa2, fc2))
-    v3, fa3, _ = summarize([_r("a", 0, True), {"id": "z", "rc": None, "state": "skipped(人工)"}])
-    chk("人工 --skip 不算失败（全 0 才 PASS）", v3 == "PASS" and fa3 == [], (v3, fa3))
+    v3, fa3, _, p3 = summarize([_r("a", 0, True), {"id": "z", "rc": None, "state": "skipped(人工)"}])
+    chk("人工 --skip 不算失败（全 0 才 PASS）", v3 == "PASS" and fa3 == [] and p3 == [], (v3, fa3))
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # ⑦b 「没跑完」vs「真失败」（IMP-20261015-08，老板 2026-10-15 批）
+    #   加密域每小时的 c1 有两种来因：预算窗口耗尽（**设计允许**的滚动推进）与真取数失败。
+    #   原先都记 failed ⇒ 复盘读数被"假失败"灌水。拆分**从严**：真失败/关键步一律仍 FAIL。
+    # ══════════════════════════════════════════════════════════════════════════
+    _pend_txt = "[taker_ratio] ok=147 failed=0 deferred=0\n⏱ 预算窗口耗尽 ⇒ 剩余 378 个标的**未跑**"
+    chk("① 预算耗尽 + failed=0 ⇒ 判 pending（不进 failed）",
+        classify_pending(_pend_txt, 1) is True)
+    chk("② 预算耗尽 + failed=3 ⇒ **判真失败**（不许吞真失败）",
+        classify_pending(_pend_txt + "\n[taker] failed=3", 1) is False)
+    chk("③ 无标记的 rc=1 ⇒ 判真失败", classify_pending("✗ 取数失败：timeout", 1) is False)
+    chk("④ rc=0 永不算 pending", classify_pending(_pend_txt, 0) is False)
+    vp, fap, _, pp = summarize([{"id": "c1", "rc": 1, "critical": False, "pending": True,
+                                 "state": "fail"},
+                                {"id": "c2", "rc": None, "critical": False,
+                                 "state": "skipped(上游失败 c1)"}])
+    chk("⑤ 只有 pending ⇒ verdict=PARTIAL（**不是 PASS**）、failed 为空",
+        vp == "PARTIAL" and fap == [] and pp == ["c1"], (vp, fap, pp))
+    vm, fam, _, pm = summarize([{"id": "c1", "rc": 1, "critical": False, "pending": True},
+                                {"id": "c2", "rc": 1, "critical": False, "pending": False}])
+    chk("⑥ pending + 真失败 ⇒ 仍 FAIL（且两类都报出来）",
+        vm == "FAIL" and fam == ["c2"] and pm == ["c1"], (vm, fam, pm))
+    vc, fac, fcc, pc = summarize([{"id": "k1", "rc": 1, "critical": True, "pending": True}])
+    chk("⑦ **关键步**即便有未跑完标记也判 FAIL（不接受 pending 分类）",
+        vc == "FAIL" and fac == ["k1"] and fcc == ["k1"] and pc == [], (vc, fac, fcc, pc))
+
 
     # ══════════════════════════════════════════════════════════════════════════
     # ⑧ 写锁：优先级 / FIFO / 回收 / 让路（2026-10-15 重构的回归）
@@ -1367,12 +1442,14 @@ def main() -> int:
             # 🔴 2026-10-15：**放弃轮**（`SKIP(busy)` / `YIELD_FAILED(让路失败，稍后再试)`）
             #    没有可判的步骤，若照旧"从 steps 现算"会打印成 PASS（= 把"什么都没干"显示成绿）
             #    ⇒ 这类记录**直接显示台账里的 verdict**（它本身就是结论，不是可重判的步骤集）。
-            if str(d.get("verdict") or "") not in ("PASS", "FAIL"):
+            if str(d.get("verdict") or "") not in ("PASS", "FAIL", "PARTIAL"):
                 v, f_any = str(d.get("verdict") or "?"), []
                 bad = (d.get("give_up") or {}).get("reason") or d.get("why") or "无"
             else:
-                v, f_any, _ = summarize(d.get("steps") or [])
+                v, f_any, _, pend = summarize(d.get("steps") or [])
                 bad = ",".join(f_any) or "无"
+                if pend:
+                    bad = "未跑完：" + ",".join(pend) + ("（真失败：" + bad + "）" if f_any else "")
                 if f_any and v == "PASS":               # 旧台账：当时判成了 PASS
                     bad += "（旧台账记为 PASS，按现口径重判为 FAIL）"
             print("%-22s %-10s %6d %7.0fs  %s" % (
@@ -1531,8 +1608,11 @@ def main() -> int:
         # 🔴 rc≠0 一律记 fail（**不再按 critical 降级成 warn**）—— 见 summarize() 的根因注释。
         #    critical 只决定"下游是否被跳过"，不决定"这算不算失败"。
         state = "ok" if rc == 0 else "fail"
+        # 🆕 IMP-20261015-08：在这里就分类"没跑完"（此处有**完整输出** out；台账里只留 tail 3 行，
+        #    标记行不保证落在 tail 里）。critical 步一律不享受这个分类 ⇒ 关键步没跑完仍是 FAIL。
+        _pend = bool(rc) and not bool(crit) and classify_pending(out, rc)
         results.append({"id": sid, "name": name, "rc": rc, "state": state,
-                        "critical": bool(crit),
+                        "critical": bool(crit), "pending": _pend,
                         "elapsed_s": el, "tail": tail,
                         "argv": subprocess.list2cmdline(argv)})
         if LOG:
@@ -1547,7 +1627,7 @@ def main() -> int:
             failed.add(sid)
 
     elapsed = round(time.time() - t_all, 1)
-    verdict, failed_any, failed_crit = summarize(results)
+    verdict, failed_any, failed_crit, pending_any = summarize(results)
     if hb is not None:
         hb.stop()
     release_lock((lock_info or {}).get("token"))   # 写锁：本轮结束即放（残锁按回收判据自动清）
@@ -1556,6 +1636,7 @@ def main() -> int:
     doc = {"schema": 1, "started": started.isoformat(), "day": day, "phase": a.phase,
            "verdict": verdict, "elapsed_s": elapsed, "steps": results,
            "failed": failed_any, "failed_critical": failed_crit, "ok": sorted(done_ok),
+           "pending": pending_any,
            "lock": {k: v for k, v in (lock_info or {}).items() if k != "blocker"},
            "priority": a.priority, "yields": yields}
     if yield_abort is not None:
@@ -1582,6 +1663,10 @@ def main() -> int:
               f"（其中关键 {len(failed_crit)}） / 共 {len(results)} 步，耗时 {elapsed}s")
     if failed_any:
         print("失败步：" + ", ".join(failed_any))
+    if pending_any:
+        # ⚠️ 未跑完**不是成功**：rc 仍然非 0（1），只是 verdict 单列 PARTIAL、且不进 failed。
+        #    这条不许改成 rc=0 —— "只做三成却报成功"正是 2026-10-14 那轮刻意防掉的静默降级。
+        print("未跑完（下轮续，非失败）：" + ", ".join(pending_any))
     if yields:
         print("让路记录：" + "; ".join(f"{y['at_step']}→{y['to']}(prio={y['to_priority']}) "
                                        f"{y['seconds']}s {'OK' if y['ok'] else '失败'}" for y in yields))
@@ -1590,18 +1675,18 @@ def main() -> int:
     print("        %PY% scripts\\v2\\日志.py grep --days 1 \"日更机械.step\" --limit 30")
     print("=" * 88)
     if a.json:
-        print(json.dumps({"schema": 1, "ok": not failed_any and yield_abort is None,
+        print(json.dumps({"schema": 1, "ok": not failed_any and not pending_any and yield_abort is None,
                           "command": "日更机械", "data": doc}, ensure_ascii=False))
     if LOG:
         try:
             # 日志契约：正常收尾（否则每次留 run.abort WARN）。
-            # 退出码仍按老口径：有失败 ⇒ 1；让路失败 ⇒ 3（与"等不到空闲"同一码位：本轮不写库）。
-            LOG.done(3 if yield_abort is not None else (1 if failed_any else 0))
+            # 退出码：有失败 ⇒ 1；未跑完 ⇒ 也是 1（**不是 0**）；让路失败 ⇒ 3（"等不到空闲"同码位）。
+            LOG.done(3 if yield_abort is not None else (1 if (failed_any or pending_any) else 0))
         except Exception:                                           # noqa: BLE001
             pass
     if yield_abort is not None:
         return 3
-    return 1 if failed_any else 0
+    return 1 if (failed_any or pending_any) else 0
 
 
 if __name__ == "__main__":

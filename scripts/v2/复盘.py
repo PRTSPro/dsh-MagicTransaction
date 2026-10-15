@@ -684,7 +684,13 @@ def scan_git(root: Path, d: str) -> dict:
 
 
 def scan_machine(root: Path, d: str) -> list:
-    """Windows 机械层台账：`_state\\日更\\机械_*.json`（字段见 日更编排.md §4）。"""
+    """Windows 机械层台账：`_state\\日更\\机械_*.json`（字段见 日更编排.md §4）。
+
+    🆕 2026-10-15（IMP-20261015-08）：verdict 现在有**第三态** `PARTIAL` —— 表示
+    "本轮有步**没跑完**（如加密域预算窗口耗尽）但**没有真失败**"，由 `日更机械.summarize()`
+    按脚本自陈标记判定（真失败/关键步一律仍 FAIL）。这里把它**单列**出来：
+    `pending` 字段 + `partial` 计数，避免"未跑完"被当成"失败"灌水，也避免被当成"成功"。
+    """
     out = []
     base = root / "_state" / "日更"
     if not base.is_dir():
@@ -697,7 +703,9 @@ def scan_machine(root: Path, d: str) -> list:
         out.append({
             "file": f.name, "phase": doc.get("phase"), "verdict": doc.get("verdict"),
             "ok": doc.get("ok"), "elapsed_s": doc.get("elapsed_s"),
-            "failed": (doc.get("failed") or [])[:8], "n_steps": len(steps) if isinstance(steps, list) else None,
+            "failed": (doc.get("failed") or [])[:8],
+            "pending": (doc.get("pending") or [])[:8],
+            "n_steps": len(steps) if isinstance(steps, list) else None,
             "busy": "busy" in f.name,
         })
     out.sort(key=lambda x: (str(x.get("phase")), str(x.get("file"))))
