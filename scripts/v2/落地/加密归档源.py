@@ -1296,6 +1296,27 @@ def ledger_units_any(con, dataset: str, lo: _date, hi: _date) -> dict:
     return out
 
 
+def order_symbols_by_ledger(con, dataset: str, symbols: list, *, lo: _date, hi: _date) -> list:
+    """把符号按**账本新鲜度**升序排（最落后/从没取过的在最前）——照 `加密日更.py` 的 Q9(a) 口径。
+
+    🔴 **为什么需要**（不排的后果实测过）：`--limit 300` 缺省按 `symbol_meta` 的字母序取，
+    而 `--limit` 是**每轮预算不够时的截断** ⇒ 字母序每轮都从头开始，
+    **尾部那批符号永远轮不到**（与 `加密日更.py` 2026-10-14 实测的"固定一批永远轮不上"同形）。
+    排序键 = 该符号在**本数据集**已记账的最新单元（`max(日期)`），**没有账本记录的排最前**（= 从没取过）。
+
+    ⚠️ 与 `加密日更.py::sort_by_watermark` 同一设计：**账本即游标，不新增状态文件**。
+    """
+    led = ledger_units_any(con, dataset, lo, hi)
+    far = _date(1970, 1, 1)
+
+    def key_of(sym: str):
+        units = led.get(sym) or {}
+        last = max(units) if units else far
+        return (last, sym)          # 同水位按符号名稳定排序（**不许随机**，否则复现不了）
+
+    return sorted(symbols, key=key_of)
+
+
 def source_check(con, http, datasets: tuple, symbols: list, *, m_start: _date, m_end: _date,
                  f_start: _date, f_end: _date, today: _date, sample: int = 10,
                  compare_symbols: list | None = None) -> dict:
@@ -1707,6 +1728,22 @@ def self_test() -> int:
     chk("funding 逐日账本 ⇒ 归并成月单元（同月有 ok 即 ok；fail 不覆盖 ok）",
         ledger_units_any(_fc3, "funding", _lo, _hi)["BTCUSDT"], {_date(2026, 4, 1): "ok"})
 
+    # ── 候选排序（Q9 同形）：`--limit` 是截断 ⇒ 不排序会让尾部符号永远轮不到 ──────────────
+    _fc4 = _FakeCon({
+        "kline": [("AAAUSDT", _date(2026, 10, 13), "ok"),
+                  ("BBBUSDT", _date(2026, 10, 1), "ok"),
+                  ("CCCUSDT", _date(2026, 10, 8), "ok")],
+        "metrics_5m": []})
+    chk("候选按账本水位升序：最落后在最前、**从没取过的排最前**",
+        order_symbols_by_ledger(_fc4, "metrics",
+                               ["AAAUSDT", "BBBUSDT", "CCCUSDT", "DDDUSDT"],
+                               lo=_lo, hi=_hi),
+        ["DDDUSDT", "BBBUSDT", "CCCUSDT", "AAAUSDT"])
+    chk("水位全平时按**符号名**稳定排序（不许随机 ⇒ 复现不了）",
+        order_symbols_by_ledger(_FakeCon({"kline": [], "metrics_5m": []}), "metrics",
+                                ["BBB", "AAA", "CCC"], lo=_lo, hi=_hi),
+        ["AAA", "BBB", "CCC"])
+
     print(f"\n自检：{checks} 条判据" + ("全部通过" if ok else "**有失败**"))
     return 0 if ok else 1
 
@@ -1896,9 +1933,16 @@ def main(argv: list) -> int:
                 f"｜最近 3 日 = {plan[:3]}")
             agg = dict(agg, plan_days=len(plan))
         else:
+            # 🔴 候选顺序 = **账本新鲜度升序**（最落后/从没取过的先做）：`--limit` 是"预算不够时的
+            # 截断"，而字母序每轮都从同一头开始 ⇒ 尾部符号**永远轮不到**（Q9(a) 同形，实测过）。
+            # 排在**取数前**算一次（账本一轮内不变）；`done` 仍按 (符号, 日) 逐条跳过（幂等不变）。
+            symbols_m = order_symbols_by_ledger(con, "metrics", symbols, lo=m_start,
+                                                hi=min(m_end, today)) if con is not None else symbols
+            order_note = symbols_m[:3] if symbols_m else []
+            log(f"  metrics 按账本水位排序：最落后在前 = {order_note}")
             for d in days:
                 todo = []
-                for s in symbols:
+                for s in symbols_m:
                     ob = onboard.get(s)
                     if ob is not None and d < (ob.date() if isinstance(ob, datetime) else ob):
                         continue
@@ -1952,9 +1996,13 @@ def main(argv: list) -> int:
             log(f"[dry-run] funding：{len(plan)} 个月有待办（共 {len(months)} 月候选）｜{plan[:3]}")
             agg2["plan_months"] = len(plan)
         else:
+            # 同 metrics：候选顺序 = 账本水位升序（否则 `--limit` 永远截在同一批字母序靠前的符号）
+            symbols_f = order_symbols_by_ledger(con, "funding", symbols, lo=f_start,
+                                                hi=f_end) if con is not None else symbols
+            log(f"  funding 按账本水位排序：最落后在前 = {symbols_f[:3]}")
             for m in months:
                 todo = []
-                for s in symbols:
+                for s in symbols_f:
                     ob = onboard.get(s)
                     if ob is not None:
                         obd = ob.date() if isinstance(ob, datetime) else ob

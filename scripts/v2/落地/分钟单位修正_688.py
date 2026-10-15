@@ -15,7 +15,8 @@ r"""分钟事实层『科创板成交量×100』回修（2026-10-12）
 
 ## 幂等
 - 只在**行内条件**成立时改（688/689 且 trade_time ≥ 2026-09-21）；
-- 另记台账 _单位修正台账.json（文件 → {rows, at, sha8}），重复跑同一文件**跳过**；
+- 另记台账 `_state\单位修正\台账.json`（文件 → {rows, at, sha8}），重复跑同一文件**跳过**；
+  （2026-10-15 由 `parquet_v2\1min\` 迁来 —— 那里的形态规则只准放月目录，台账会让门禁 T1 判红）
 - --check 只报告不改（看每文件受影响行数）。
 
 跑法::
@@ -47,7 +48,20 @@ from datetime import datetime
 
 ROOT = r"E:\A-data"
 DIR_1MIN = os.path.join(ROOT, "parquet_v2", "1min")
-LEDGER = os.path.join(DIR_1MIN, "_单位修正台账.json")
+#: 修正台账（幂等 skip 的**唯一记录**：文件 → {rows, at, sha8}）。
+#: 🔴 位置在 2026-10-15 由 `parquet_v2\1min\` **移到 `_state\`** —— 起因是门禁 T1 的真实红：
+#:    `parquet_v2\1min\` 的**形态规则是"这个目录里只准有月目录 + 月目录里只准有日文件"**，
+#:    而台账（外加 `_单位修正台账_孤立补丁.json`）是**目录根下的两个文件** ⇒ T1 报
+#:    「目录形态异常 2 处」并 FAIL（长期红，会让整条门禁看起来不可信）。
+#:    ⚠️ 表态口径：**T1 的规则没改，也不该改** —— 台账本来就属于状态文件，
+#:    本仓的既定位置就是 `_state\`（`_state\日更\`、`_state\质检\`…）。
+LEGACY_LEDGER = os.path.join(DIR_1MIN, "_单位修正台账.json")   # 旧位置（只读兼容，见下一行）
+#: 兼容：旧位置的台账若还在（未迁移的机器/快照），**先读它**，避免"台账丢了 ⇒ 重跑一遍"。
+#: 本脚本是幂等的（`--apply` 按行内谓词判），但**"再除一次"在带 `--only-extra` 时是反向损坏**
+#: ⇒ 读旧位置这一步是**安全措施**，不是可选项。
+LEDGER = os.path.join(ROOT, "_state", "单位修正", "台账.json")
+if not os.path.exists(LEDGER) and os.path.exists(LEGACY_LEDGER):
+    LEDGER = LEGACY_LEDGER
 SINCE = "2026-09-21"                      # 膨胀起始交易日（实测）
 CODE_LIKE = ("688", "689")                # 科创板 + 科创板 CDR
 
@@ -151,6 +165,7 @@ def load_ledger() -> dict:
 
 
 def save_ledger(led: dict) -> None:
+    os.makedirs(os.path.dirname(LEDGER), exist_ok=True)   # 台账目录可能还没建（见 LEGACY_LEDGER 注释）
     tmp = LEDGER + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(led, f, ensure_ascii=False, indent=1)
