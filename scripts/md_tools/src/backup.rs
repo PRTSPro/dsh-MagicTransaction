@@ -339,11 +339,34 @@ fn list_snaps(dest: &Path) -> Vec<Snap> {
     v
 }
 
-/// 供硬链接去重使用的「上一份已完成快照」镜像根
-fn latest_complete_mirror(dest: &Path) -> Option<PathBuf> {
+/// 供硬链接去重使用的「上一份已完成快照」镜像根。
+///
+/// 🔴 **2026-10-16 实测事故：一份"空镜像"污染了 prev 链 ⇒ 连丢两份全量实拷（~490 GB）**
+///
+/// 时间线（`_snapshot.json` 实测）：
+/// ```text
+/// 21:03 → 链接 178,499 / 实拷 31,702 / 0.3G /  211s   ✓ 正常
+/// 23:54 → tier=raw, files=0                            ✗ 首版 raw 档 bug 的空档
+/// 00:17 → prev=23:54(空)  ⇒ 实拷 113,384 / 245.7G / 4508s   ✗
+/// 00:55 → prev=23:54(空，因 00:17 那时还没完成) ⇒ 245.7G / 3851s  ✗
+/// 02:55 → prev=00:55(有文件) ⇒ 链接 112,598 / 0.2G /  414s   ✓ 自愈
+/// ```
+/// ⇒ **机制本身没坏**（03:00 那份证明它仍能链接 112,598 个）；坏的是**选 prev 的判据**：
+/// 旧实现只要「最新 + 完整」，于是**0 文件的镜像**照样当选 ⇒ 它的目录索引全空
+/// ⇒ 逐文件都判"上一份没有这个文件" ⇒ **全量实拷**（而 `_COMPLETE` 标记为真 ⇒
+/// 从外部看是一份"成功的慢快照"，没有任何红灯）。
+///
+/// 修法两条，缺一不可：
+/// ① **镜像必须非空**（`files > 0`）—— 空镜像当 prev 不是"省不了"，而是**负收益**：
+///    它让本该链接的全部实拷，代价 = 一次全量。
+/// ② **档位必须与本次相同** —— 跨档位镜像的内容集**本就不同**
+///    （`raw` 档只有原始层大域；`light` 档没有它们），拿 raw 档当 light 的 prev
+///    在语义上就是错的：`light` 里那些"raw 档里没有"的文件会被判成"新增"⇒ 实拷。
+///    这条与 ① 独立：即使 raw 档非空，它也不该当 light 的 prev。
+fn latest_complete_mirror(dest: &Path, tier: &str) -> Option<PathBuf> {
     list_snaps(dest)
         .into_iter()
-        .find(|s| s.complete)
+        .find(|s| s.complete && s.files > 0 && s.tier == tier)
         .map(|s| s.dir.join(MIRROR))
 }
 
@@ -1112,7 +1135,7 @@ pub fn cmd_snapshot(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     // 看门狗在这里起（覆盖**扫描 + 拷贝**两段）—— BACKUP-HANG-20261014 的正面修法，见其 docstring
     spawn_watchdog(a.dest.clone());
     let dest_free_before = free_space(&a.dest.to_string_lossy()).unwrap_or(0);
-    let prev = latest_complete_mirror(&a.dest);
+    let prev = latest_complete_mirror(&a.dest, a.tier.as_str());
 
     // 1) 扫描 → 计划
     let mut plan = Plan {
@@ -1582,6 +1605,62 @@ fn fixture_complete(root: &Path, stamp: &str, age_days: i64) -> std::io::Result<
     fs::write(d.join(COMPLETE), b"")?;
     backdate(&d.join(MANIFEST), age_days)?;
     Ok(())
+}
+
+/// 夹具：造一份「完整档」并可指定 `tier` / `files`（供选 prev 的判据测试）。
+fn fixture_snap(root: &Path, stamp: &str, tier: &str, files: u64) -> std::io::Result<()> {
+    let d = root.join(stamp);
+    fs::create_dir_all(d.join(MIRROR))?;
+    if files > 0 {
+        fs::write(d.join(MIRROR).join("dummy.bin"), b"complete")?;
+    }
+    fs::write(
+        d.join(MANIFEST),
+        format!(
+            "{{\"tier\":\"{tier}\",\"files\":{files},\"bytes_total\":1024,\
+             \"bytes_copied\":0,\"files_copied\":0,\"files_linked\":1,\"seconds\":0.1}}"
+        ),
+    )?;
+    fs::write(d.join(COMPLETE), b"")?;
+    Ok(())
+}
+
+/// 🔴 **2026-10-16 事故的回归**（见 `latest_complete_mirror` 的 docstring）：
+/// 一份「0 文件的 raw 档」被选成 light 档的 prev ⇒ 索引全空 ⇒ **连丢两份全量实拷
+/// （245.7 GB × 2 / 4508s + 3851s，而正常是 414s）**。
+///
+/// 断言两条判据**各自独立**都生效：
+/// - ① 最新的是 `tier=raw, files=0`（事故复刻）⇒ **不选**（跨档位 + 空，两条都踩）
+/// - ② 次新的是 `tier=light, files=0` ⇒ **不选**（只有"空"这一条 ⇒ 单独钉住 files>0）
+/// - ③ 最旧的 `tier=light, files=7` ⇒ **才是** prev
+/// - ④ `raw` 档来选 ⇒ 无（表里没有非空 raw 档 ⇒ **不许拿 light 顶替**，跨档位判据单独钉住）
+///
+/// 自证能红：去掉 `s.files > 0` ⇒ ②当选（①也当选）⇒ 红；去掉 `s.tier == tier` ⇒ ④ 红；
+/// 两条都去掉 ⇒ ① 当选（回到事故现场）⇒ 红。
+#[test]
+fn prev_mirror_skips_empty_and_other_tier() {
+    let base = std::env::temp_dir().join(format!("adata_prevpick_{}", unix_secs()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    // ① 最新：空 + 跨档位（2026-10-15 23:54 那份的复刻）
+    fixture_snap(&base, "20260103_000000", "raw", 0).unwrap();
+    // ② 次新：同档位但空（单独钉住 files>0 这条）
+    fixture_snap(&base, "20260102_000000", "light", 0).unwrap();
+    // ③ 最旧：同档位且非空 ⇒ 唯一合格的 prev
+    fixture_snap(&base, "20260101_000000", "light", 7).unwrap();
+
+    let got = latest_complete_mirror(&base, "light");
+    assert!(got.is_some(), "应选出最旧的 light 非空档（①②都不合格）");
+    assert_eq!(
+        got.unwrap(),
+        base.join("20260101_000000").join(MIRROR),
+        "①（空+跨档位）与 ②（空）都必须被跳过 —— 否则就是 2026-10-16 全量实拷事故复发"
+    );
+    assert!(
+        latest_complete_mirror(&base, "raw").is_none(),
+        "raw 档不许拿 light 档当 prev（跨档位 ⇒ 语义错，该链接的会全实拷）"
+    );
+    let _ = fs::remove_dir_all(&base);
 }
 
 /// 把文件 mtime 回拨 `age_days` 天（夹具用）。⚠️ 只对**文件**有效：Windows 上目录 mtime
