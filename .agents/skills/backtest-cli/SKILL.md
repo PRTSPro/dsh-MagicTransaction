@@ -61,8 +61,9 @@ whenToUse: '当用户说「跑回测/回测一下/复现上次 run/重放对拍/
    官方口径变体显式登记:组合型策略常需 `capital` 放大(100 元级 ETF 在 1e5 下"一手"门槛系统性拒单)与
    `sell_fill=next_open`(轮动卖出与新买入同刻、卖出先执行 ⇒ 现金可复用;缺省 close 晚一天到账),写进 docstring + NOTES。
 7. **性能与资源纪律**(AGENTS.md 硬约束 8):回测单链路目标 **≤3 分钟级**;超限必须**先给
-   组件计时**(signals/物化/引擎单次/每轮 manage)再修最大头;DuckDB 上限 4GB 级、
-   禁亿级行无界 CAST 连接、后台任务盯内存。
+   组件计时**(signals/物化/引擎单次/每轮 manage)再修最大头;DuckDB 上限 4GB 级、禁亿级行
+   无界 CAST 连接、后台任务盯内存。**溢写三项资源 + 加密口径字段**见
+   `references\资源与加密口径.md`;自查一句话:**跑完大回测 `apps\.tmp` 新增文件数 = 0**。
 
 ## 1. 命令面
 
@@ -109,9 +110,8 @@ python -m strategy backtest --strategy strategy\examples\ashare\b2_lowvol.py ^
 :: 缺省即五件套;未显式指定的项在 --json 的 cli_defaulted 里回报;--no-report 不进产物区
 ```
 
-- **manage 策略的 ind 快照由管线自建**(2026-10-07,`sources.materialize_ind_lake`)——
-  不必再复刻 `prep_ind`;显式给 `--ind`(或 `pl["ind"]`)时尊重调用侧。库内/脚本走
-  `run_backtest_pipeline(pl)`,语义与 CLI 同源(pl 键全表 → references\契约速查.md)。
+- **manage 策略的 ind 快照由管线自建**(2026-10-07,`sources.materialize_ind_lake`)——不必再复刻 `prep_ind`;
+  显式给 `--ind`(或 `pl["ind"]`)时尊重调用侧。库内/脚本走 `run_backtest_pipeline(pl)`,语义与 CLI 同源。
 - 产物自带 **`window_perf`(窗口口径年化/夏普)+ `benchmarks`(同池等权/指数)+ `funnel`(信号漏斗)**
   (2026-10-07),report.md 同名三章。⚠️ **引擎 `perf.annualized/sharpe` 按整段 bars 算**,
   短窗口被区间前平坦段稀释(2 个月窗口实测 −0.54% vs 窗口口径 −11.09%)⇒ **短窗口以 `window_perf` 为准**;

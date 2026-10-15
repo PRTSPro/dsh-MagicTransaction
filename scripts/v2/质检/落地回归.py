@@ -1473,6 +1473,60 @@ def case_KB_SRC01_archive_guards() -> list:
                 mod.ensure_md_frontmatter("---\na: 1\n---\nx", "t", "ts").count("kb_index") == 0,
                 "已带 frontmatter 原样返回"))
 
+    # ---- D8（2026-10-15）：存档缺 frontmatter 必须被 `kb stats` **点名报出** ----
+    # 为什么单列：这类文件已经是「解析失败」（K2 判红），但旧输出只说"解析失败 N 张"，
+    # 看不出成因是「抓取脚本绕过了正式入口」—— 上一会话一次抓取把解析失败从 0 推到 55。
+    # 判据两头都验：① 有缺口时计数与文件名都要出现；② 补上后必须归零（不是恒真判据）。
+    import json as _json
+    import subprocess
+    with tempfile.TemporaryDirectory() as tdv:
+        vault = Path(tdv)
+        (vault / "10-方法论").mkdir(parents=True)
+        (vault / "95-网页存档").mkdir(parents=True)
+        # 一张正常卡（带 frontmatter + source.ref，免得撞"无来源"判据）
+        (vault / "10-方法论" / "METHOD-901 测试卡.md").write_text(
+            "---\nid: METHOD-901\ntitle: '测试卡'\nlevel: inform\n"
+            "source:\n  kind: internal\n  ref: 'landing-regression'\n---\n\n正文。\n",
+            encoding="utf-8")
+        bad = vault / "95-网页存档" / "no-fm.md"
+        bad.write_text("<!-- 抓取存档 -->\n\n裸正文\n", encoding="utf-8")
+        exe = ROOT / "scripts" / "md_tools" / "target" / "release" / "md_tools.exe"
+
+        def _kb_stats():
+            p = subprocess.run([str(exe), "kb", "stats", "--vault", str(vault), "--json"],
+                               capture_output=True, text=True, encoding="utf-8", errors="replace")
+            line = (p.stdout or "").strip().splitlines()
+            try:
+                return _json.loads(line[-1])["data"] if line else {}, p.returncode
+            except Exception as e:  # noqa: BLE001
+                return {"_parse_error": f"{type(e).__name__}: {e}"}, p.returncode
+
+        if not exe.exists():
+            res.append(("KB-SRC-01 D8 判据可跑（md_tools.exe 在）", False,
+                        f"缺 {exe} —— 先 build --release（不许静默 SKIP）"))
+        else:
+            d1, _rc1 = _kb_stats()
+            res.append(("KB-SRC-01 D8 有缺口时：解析失败数 = 1 且**点名到文件**",
+                        d1.get("n_parse_failed") == 1
+                        and d1.get("n_archive_missing_frontmatter") == 1
+                        and any("no-fm.md" in x for x in (d1.get("archive_missing_frontmatter") or [])),
+                        f"n_parse_failed={d1.get('n_parse_failed')} "
+                        f"n_archive_missing={d1.get('n_archive_missing_frontmatter')}"))
+            # 负例：补上 frontmatter 后必须**归零** —— 证明上面那条不是恒真
+            (vault / "95-网页存档" / "README.md").write_text(
+                mod.ensure_md_frontmatter("索引", "存档索引", "2026-10-15T00:00:00"),
+                encoding="utf-8")
+            bad.write_text(mod.ensure_md_frontmatter("<!-- 抓取存档 -->\n\n裸正文\n",
+                                                     "测试存档", "2026-10-15T00:00:00"),
+                           encoding="utf-8")
+            d2, _rc2 = _kb_stats()
+            res.append(("KB-SRC-01 D8 补 frontmatter 后：解析失败与缺口计数**双归零**（判据能变红）",
+                        d2.get("n_parse_failed") == 0
+                        and d2.get("n_archive_missing_frontmatter") == 0,
+                        f"n_parse_failed={d2.get('n_parse_failed')} "
+                        f"n_archive_missing={d2.get('n_archive_missing_frontmatter')} "
+                        f"err={d2.get('_parse_error', '')}"))
+
     with tempfile.TemporaryDirectory() as td:
         idx = Path(td) / "README.md"
         idx.write_text("| 本地文件 | 来源名 | 原始 URL | 状态 |\n|:--|:--|:--|:--|\n"

@@ -18,6 +18,7 @@ mod state;
 mod state_crypto;
 mod state_fut;
 
+use std::collections::BTreeMap;
 use std::process::ExitCode;
 
 use serde_json::json;
@@ -276,6 +277,15 @@ struct BacktestArgs {
     liq_fee_rate: Option<f64>,
     /// 加密：强平**没收全部残余保证金**（实盘逐仓语义：进强平即 Bankrupt Position）
     liq_forfeit_margin: bool,
+    /// 加密：**逐符号维持保证金档位 + 强平清算费**表（JSON；2026-10-15 缺陷单 D-MMR/D-LIQFEE）。
+    ///
+    /// 交易所档位是逐标的的（BTC 首档 0.4% / DOGE 1.0% / PEPE 2%），而简化表是一张全局表
+    /// —— 大仓位下差 2~7 倍，且方向取决于规模落在哪一段。给了本参数就按符号装**累进式**档位，
+    /// 并允许文件顺带给出逐符号强平费率（仅在未显式传 `--liq-fee-rate` 时生效）。
+    /// 生成器：`工作区\缺陷清算_20261015\_gen_mmr_tiers.py` → `报告\元数据\crypto\mmr_tiers.json`。
+    maint_tiers: String,
+    /// 加密：`--liq-fee-rate` 是否**显式**给过（显式 ⇒ 压过档位文件里的逐符号费率）
+    liq_fee_explicit: bool,
     /// 加密：关闭强平检查（对拍用 —— 无约束场景不该被强平打断）
     no_liquidation: bool,
     /// A 股：成本覆盖四件套（佣金率 / 最低佣金 / 印花税 / 滑点 bp）。None = 用
@@ -402,6 +412,8 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
         liq_fee_rate: None,
         liq_forfeit_margin: false,
         no_liquidation: false,
+        maint_tiers: String::new(),
+        liq_fee_explicit: false,
         // 显式标记一律从 false 起 —— 只有解析到该旗标才置位（见结构体上的说明）
         leverage_explicit: false,
         funding_rate_explicit: false,
@@ -708,8 +720,11 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
                     ));
                 }
                 a.liq_fee_rate = Some(r);
+                a.liq_fee_explicit = true;
             }
             "--liq-forfeit-margin" => a.liq_forfeit_margin = true,
+            // 逐符号维持保证金档位 + 强平清算费表（2026-10-15 D-MMR / D-LIQFEE）
+            "--maint-tiers" => a.maint_tiers = take(&mut i, "--maint-tiers")?,
             "--json" => a.json = true,
             other if other.starts_with('-') => {
                 return Err(format!("bad_args: 未知参数 {other}"));
@@ -1039,6 +1054,43 @@ fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
     }))
 }
 
+/// 资金费**结算间隔**口径告警（`null` = 无需告警）—— 2026-10-15 缺陷单 D-FUNDIDX 的产物字段。
+///
+/// 判据（**能红**）：
+/// - `fixed` 路径下若观测到的间隔中位数**不是 8h**（多数符号偏离）⇒ 告警
+///   （固定费率路径按 00/08/16 槽位结，对 4h/1h 符号会**少结** = 低估持仓成本）；
+/// - `real` 路径下若各符号间隔**不一致**（有的 4h 有的 8h）⇒ 提示"别拿单一 8h 口径比两次 run"。
+///
+/// 为什么必须报出来：真实费率路径本身就按表的**实际时刻**逐笔结（口径没错），
+/// 错的是**消费侧的比较** —— 把 4h 符号的 run 与 8h 符号的 run 放同一张表里比年化。
+fn funding_interval_warning(intervals: &BTreeMap<String, f64>, mode: &str) -> serde_json::Value {
+    if intervals.is_empty() {
+        return serde_json::Value::Null;
+    }
+    let n = intervals.len() as f64;
+    let n_off_8h = intervals
+        .values()
+        .filter(|v| (**v - 8.0).abs() > 0.5)
+        .count();
+    let uniq: std::collections::BTreeSet<i64> =
+        intervals.values().map(|v| (v * 100.0) as i64).collect();
+    let msg = if mode == "fixed" && n_off_8h as f64 > n / 2.0 {
+        format!(
+            "固定费率路径按 8h（3 次/天）结，但表里 {n_off_8h}/{n} 个符号的中位结算间隔不是 8h \
+             ⇒ 这些符号的持仓成本被低估（改用 --funding 真实费率表可消除）"
+        )
+    } else if mode == "real" && uniq.len() > 1 {
+        format!(
+            "本轮涉及 {} 种结算间隔（{:?}，单位 0.01h）—— 跨 run 比较年化前先对齐口径",
+            uniq.len(),
+            uniq
+        )
+    } else {
+        return serde_json::Value::Null;
+    };
+    json!(msg)
+}
+
 /// 加密回测：走 `engine_crypto`，产出**与 A 股同形**的 envelope
 /// （`config`/`perf`/`stats`/`trades`/`rejects`/`equity`），外加一个 `crypto` 块。
 ///
@@ -1070,6 +1122,12 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             .liq_fee_rate
             .unwrap_or(sim_core::crypto::LIQUIDATION_FEE_RATE),
         liq_forfeit_margin: a.liq_forfeit_margin,
+        maint_tiers: if a.maint_tiers.is_empty() {
+            None
+        } else {
+            Some(a.maint_tiers.clone())
+        },
+        liq_fee_explicit: a.liq_fee_explicit,
         funding_rate: a.funding_rate,
         funding: if a.funding.is_empty() {
             None
@@ -1163,6 +1221,27 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
         ("fixed", sim_core::crypto::annualize_funding(a.funding_rate))
     };
 
+    // 未建模清单（**随本轮输入动态生成**，见 `costs.unmodeled` 的注释）
+    let mut unmodeled_items: Vec<&str> = vec![
+        "liquidation_partial_reduce",
+        "margin_mode_cross_isolated",
+        "step_tick_min_notional",
+        "participation_cap",
+    ];
+    if s.tiers_used == 0 || !s.tiers_uncovered.is_empty() {
+        unmodeled_items.push("official_maintenance_tiers_per_symbol");
+    }
+    if cfg.liquidation_enabled
+        && cfg.liq_fee_rate <= 0.0
+        && (s.liq_fee_covered.is_empty() || s.liq_fee_unmodeled_n > 0)
+    {
+        // ⚠️ 2026-10-15 目标轮修正：本条目原来只看**全局费率**，于是"逐符号实测值已生效、
+        //    全局缺省仍为 0"时它照样钉在 `unmodeled` 里 —— 产物与实际口径相反（说没建模，
+        //    其实每个符号都按自己的实测费率计费了）。现在：全部符号都有实测值且无未覆盖项 ⇒
+        //    **移出**本条目（部分覆盖时保留，并在 `liq_fee_unmodeled_any_symbol` 里点名）。
+        unmodeled_items.push("liquidation_fee");
+    }
+
     Ok(json!({
         "config": {"market": "crypto", "capital": a.capital,
                    "size_fraction": a.size_fraction, "leverage": a.leverage,
@@ -1201,6 +1280,29 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             "funding_mode": funding_mode,
             "funding_rate_8h": if funding_mode == "fixed" { a.funding_rate } else { 0.0 },
             "funding_annualized": sim_core::fmt::round_n(funding_annualized, 6),
+            // 🔴 **资金费结算间隔口径**（2026-10-15 缺陷单 D-FUNDIDX）：
+            // 引擎的 real 路径按表里**实际结算时刻**逐笔结（天然对 1h/4h/8h 都对），
+            // 但产物原先只报 `funding_mode`，消费侧无从判断"固定 8h 假设对本轮准不准"。
+            // 现在逐符号报出**间隔中位数（小时）**与由此得来的每日结算次数。
+            // `intervals_h` = {symbol: 中位间隔}；`assumed_settlements_per_day` =
+            //   real 路径：该符号的 24/中位间隔（如实代表表内事实）；
+            //   fixed 路径：3.0（= 24/8，**这是假设不是事实**，见 `assumption_is`）。
+            "funding_interval_mode": if funding_mode == "real" {
+                "observed"
+            } else if funding_mode == "fixed" {
+                "assumed_8h"
+            } else {
+                "off"
+            },
+            "funding_intervals_h": s
+                .funding_intervals_h
+                .iter()
+                .map(|(k, v)| (k.clone(), json!(v)))
+                .collect::<serde_json::Map<String, serde_json::Value>>(),
+            "funding_assumed_settlements_per_day":
+                if funding_mode == "fixed" { json!(3.0) } else { json!(null) },
+            "funding_interval_warning": funding_interval_warning(&s.funding_intervals_h, funding_mode),
+
             // 🔴 由**账本末态**直接给（2026-10-02 审查 CE-07 修）：
             // 原先从 s.marks + trades 反推 —— 判据是"曾经有过非 close 流水"，
             // 那是**曾经开过仓**，不是**现在持有**。已平掉/被强平的标的会被算进去，
@@ -1225,13 +1327,47 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
                 // 强平清算费率（占名义额）与是否没收残余保证金（实盘逐仓语义）
                 "liq_fee_rate": cfg.liq_fee_rate,
                 "liq_forfeit_margin": cfg.liq_forfeit_margin,
+                // 🔴 强平费口径来源（2026-10-15 缺陷单 D-LIQFEE）：产物原先只给一个数
+                //    （缺省 0），消费侧看不出"这是实盘已建模，还是压根没建模"。
+                //    `explicit` / `maint_tiers_max` / `default_zero` 三种来源一目了然；
+                //    并且**逐符号给出是否已建模**（未建模 = 该符号的强平费仍按 0 乐观计）。
+                "liq_fee_source": if !cfg.liquidation_enabled {
+                    "liquidation_disabled"
+                } else if a.liq_fee_explicit {
+                    "explicit"
+                } else if cfg.maint_tiers.is_some() && cfg.liq_fee_rate > 0.0 {
+                    "maint_tiers_max"
+                } else {
+                    "default_zero"
+                },
+                "liq_fee_unmodeled": cfg.liquidation_enabled && cfg.liq_fee_rate <= 0.0,
+                "liq_fee_unmodeled_symbols_n": s.liq_fee_unmodeled_n,
+                // 🔎 2026-10-15 日线就绪度探针抓到的**自相矛盾**（已修）：只给档位文件、
+                //   没显式给 `--liq-fee-rate` 时，单看 `liq_fee_rate=0` 会把整轮读成"强平费
+                //   未建模"，而 `liq_fee_unmodeled_symbols_n` 可能同时是 **0**（每符号都有实测值）
+                //   —— 两个字段互相打脸。修法：把"费率值是几"与"哪些符号有实测值"拆开，
+                //   并让布尔只看**符号级**事实（本轮有符号未建模才是真缺口）。
+                "liq_fee_unmodeled_any_symbol": cfg.liquidation_enabled
+                    && cfg.liq_fee_rate <= 0.0
+                    && s.liq_fee_unmodeled_n > 0,
+                "liq_fee_symbols_covered": s.liq_fee_covered.clone(),
+                "liq_fee_symbols_covered_n": s.liq_fee_covered.len(),
+                // 🔴 逐符号维持保证金档位（D-MMR）：实际生效符号数 / 未覆盖的符号名单
+                //    （未覆盖的仍走简化表 —— 如实列出，不静默）
+                "maint_tiers": {
+                    "path": cfg.maint_tiers.clone().unwrap_or_default(),
+                    "symbols_used": s.tiers_used,
+                    "symbols_uncovered": s.tiers_uncovered.clone(),
+                    "mode": if s.tiers_used > 0 { "per_symbol_progressive" } else { "simplified_table" },
+                },
                 // ⚠️ 未建模项（消费侧必须知道，别当成"已建模"）：强平的**部分减仓**（Smart
-                // Liquidation）、全仓/逐仓区分与逐标的官方维持保证金档位、交易所 step/tick/
-                // min_notional 取整、按当根成交额的参与率上限。
-                "unmodeled": [
-                    "liquidation_partial_reduce", "official_maintenance_tiers_per_symbol",
-                    "margin_mode_cross_isolated", "step_tick_min_notional", "participation_cap"
-                ],
+                // Liquidation）、全仓/逐仓区分、交易所 step/tick/min_notional 取整、
+                // 按当根成交额的参与率上限。
+                // ⚠️ **本清单随本轮输入动态生成**（2026-10-15）：显式给了逐符号档位就**移出**
+                //    `official_maintenance_tiers_per_symbol`，给了非 0 强平费就移出
+                //    `liquidation_fee` —— 否则"未建模"四个字会与实际口径相反（旧版无论
+                //    传什么都在清单里钉着那一项，属"产物说谎"）。
+                "unmodeled": unmodeled_items,
             },
         },
         // 状态三件套回显（与 A 股同形；未开 --emit-state 时为 null）

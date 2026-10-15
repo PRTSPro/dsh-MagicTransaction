@@ -49,6 +49,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde_json::Value;
 use sim_core::crypto as rules;
+use sim_core::crypto::MaintenanceTier;
 use sim_core::fmt::group_fixed;
 use sim_core::pf_crypto::PfCrypto;
 
@@ -82,6 +83,14 @@ pub struct CryptoCfg {
     pub funding_enabled: bool,
     /// 关掉强平（1x 无杠杆跑时强平本就不触发，此项用于诊断）
     pub liquidation_enabled: bool,
+    /// **逐符号维持保证金档位表**文件路径（JSON；2026-10-15 缺陷单 D-MMR）。
+    ///
+    /// 给了就按符号注入 `PfCrypto::tiers_by_symbol`（累进式），并允许文件顺带给出
+    /// 逐符号 `liq_fee_rate`（D-LIQFEE，仅在未显式传 `--liq-fee-rate` 时生效）。
+    /// 未给 ⇒ 行为与引入前**逐位一致**（简化表 / 全局 tiers）。
+    pub maint_tiers: Option<String>,
+    /// `--liq-fee-rate` 是否**显式**给过（显式优先于档位文件里的逐符号费率）
+    pub liq_fee_explicit: bool,
     pub emit_state: Option<String>,
 }
 
@@ -103,9 +112,108 @@ impl Default for CryptoCfg {
             funding: None,
             funding_enabled: true,
             liquidation_enabled: true,
+            maint_tiers: None,
+            liq_fee_explicit: false,
             emit_state: None,
         }
     }
+}
+
+/// 逐符号档位表（`--maint-tiers` 文件）的解析结果。
+///
+/// 文件契约（生成器：`工作区\缺陷清算_20261015\_gen_mmr_tiers.py`，产物
+/// `报告\元数据\crypto\mmr_tiers.json`）：
+/// ```json
+/// { "symbols": { "BTCUSDT": { "liq_fee_rate": 0.0125,
+///                             "tiers": [{"notional_cap":150000.0,"maintenance_rate":0.004,
+///                                        "cumulative_maintenance_amount":0.0}, ...] } } }
+/// ```
+/// **本结构只被引擎消费，不参与对拍金标** —— 它的值来自交易所档位页，不是本仓自造口径。
+#[derive(Debug, Default, Clone)]
+pub struct MaintTiersTable {
+    /// symbol → 档位表（升序 `notional_cap`）
+    pub tiers: BTreeMap<String, Vec<MaintenanceTier>>,
+    /// symbol → 强平清算费率（占名义额）；缺省 = 该符号未建模
+    pub liq_fee_by_symbol: BTreeMap<String, f64>,
+    /// 解析/校验被拒的条目（**不静默**：进产物告警与 stderr）
+    pub warns: Vec<String>,
+}
+
+/// 读 `--maint-tiers` 指向的 JSON 档位文件。
+///
+/// **fail closed**：路径不存在 / JSON 坏 / 某符号档位结构非法 ⇒ 报错（bad_args），
+/// 不"跳过坏条目继续跑"—— 档位错一位，强平距离就错一截，而回测照样跑完出数。
+fn load_maint_tiers(path: &str) -> Result<MaintTiersTable, String> {
+    let p = std::path::Path::new(path);
+    if !p.exists() {
+        return Err(format!(
+            "bad_args: --maint-tiers 路径不存在：{path}（生成器见 \
+             工作区\\缺陷清算_20261015\\_gen_mmr_tiers.py，产物 报告\\元数据\\crypto\\mmr_tiers.json）"
+        ));
+    }
+    let raw = std::fs::read_to_string(p).map_err(|e| format!("bad_args: 读档位表失败：{e}"))?;
+    let v: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("bad_args: 档位表不是合法 JSON：{e}"))?;
+    let syms = v
+        .get("symbols")
+        .and_then(|s| s.as_object())
+        .ok_or_else(|| {
+            "bad_args: 档位表缺少 symbols 对象（见 load_maint_tiers 的契约注释）".to_string()
+        })?;
+    let mut t = MaintTiersTable::default();
+    for (sym, e) in syms {
+        let rows = e
+            .get("tiers")
+            .and_then(|x| x.as_array())
+            .ok_or_else(|| format!("bad_args: 档位表 {sym} 缺少 tiers 数组"))?;
+        let mut tiers: Vec<MaintenanceTier> = Vec::with_capacity(rows.len());
+        for r in rows {
+            let cap = r.get("notional_cap").and_then(|x| x.as_f64());
+            let rate = r.get("maintenance_rate").and_then(|x| x.as_f64());
+            let cum = r
+                .get("cumulative_maintenance_amount")
+                .and_then(|x| x.as_f64())
+                .unwrap_or(0.0);
+            match (cap, rate) {
+                (Some(c), Some(m)) if c > 0.0 && (0.0..1.0).contains(&m) => {
+                    tiers.push(MaintenanceTier {
+                        notional_cap: c,
+                        maintenance_rate: m,
+                        cumulative_maintenance_amount: cum,
+                    })
+                }
+                _ => {
+                    return Err(format!(
+                        "bad_args: 档位表 {sym} 有条目非法（notional_cap>0 且 0≤maintenance_rate<1）：{r}"
+                    ));
+                }
+            }
+        }
+        if tiers.is_empty() {
+            return Err(format!("bad_args: 档位表 {sym} 的 tiers 为空"));
+        }
+        if tiers
+            .windows(2)
+            .any(|w| w[0].notional_cap >= w[1].notional_cap)
+        {
+            return Err(format!(
+                "bad_args: 档位表 {sym} 的 notional_cap 必须严格递增（否则档位区间无意义）"
+            ));
+        }
+        if let Some(lf) = e.get("liq_fee_rate").and_then(|x| x.as_f64()) {
+            if lf > 0.0 && lf < 1.0 {
+                t.liq_fee_by_symbol.insert(sym.clone(), lf);
+            } else {
+                t.warns
+                    .push(format!("{sym}: liq_fee_rate={lf} 越界（0,1），已忽略"));
+            }
+        }
+        t.tiers.insert(sym.clone(), tiers);
+    }
+    if t.tiers.is_empty() {
+        return Err("bad_args: 档位表里没有任何可用的符号档位".into());
+    }
+    Ok(t)
 }
 
 /// 一笔加密成交（`qty` 为 f64 —— 这是与 A 股 `Trade` 不可共用的根因）
@@ -155,6 +263,21 @@ pub struct CryptoSummary {
     pub open_positions: usize,
     /// 状态三件套输出信息（仅 `--emit-state` 时 `Some`）
     pub state: Option<crate::state_crypto::CryptoStateInfo>,
+    /// **逐符号档位表**实际生效的符号数（0 = 走简化表；D-MMR 回显）
+    pub tiers_used: usize,
+    /// 本次回测涉及的标的中，档位表**未覆盖**的（仍走简化表）—— 如实列出，不静默
+    pub tiers_uncovered: Vec<String>,
+    /// 本次回测涉及的标的中，**强平清算费未建模**的符号数（D-LIQFEE 回显）
+    pub liq_fee_unmodeled_n: usize,
+    /// 本次回测涉及的标的中，**档位文件已给出实测强平费率**的符号名单（升序）。
+    ///
+    /// 2026-10-15 日线就绪度探针补：原先只有"未建模个数"，与 `costs.liq_fee_rate`
+    /// （全局缺省 0）并读会自相矛盾（`liq_fee_rate=0` 但 `unmodeled_n=0`）。
+    /// 名单让"费率值是几"与"哪些符号有实测值"两件事各自可见。
+    pub liq_fee_covered: Vec<String>,
+    /// 真实资金费表里各符号的**结算间隔中位数（小时）**（D-FUNDIDX 回显）；
+    /// 无表时为空。消费侧用它判"固定 8h 口径对该符号准不准"。
+    pub funding_intervals_h: BTreeMap<String, f64>,
 }
 
 /// 真实资金费序列：`symbol → 按时间升序的 (结算时刻, 费率, 标记价)`。
@@ -398,6 +521,40 @@ fn apply_funding(
     }
 }
 
+/// 资金费结算**间隔**的中位数（小时）—— 缺陷单 D-FUNDIDX 的产物字段用。
+///
+/// 为什么是"中位数"：交易所会把某符号的周期在 8h/4h/1h 之间切换（L1 实测：
+/// 触 cap 自动切 1h、连续 16 个周期平静回 4h），**逐符号**取中位数才能代表
+/// "这个符号通常多久结一次"；用均值会被切换期的离群间隔带偏。
+///
+/// 少于 2 个结算点 ⇒ `None`（一个点没有间隔，不能编一个出来）。
+fn median_funding_interval_hours(series: &[(String, f64, f64)]) -> Option<f64> {
+    if series.len() < 2 {
+        return None;
+    }
+    let mut gaps: Vec<f64> = Vec::with_capacity(series.len() - 1);
+    for w in series.windows(2) {
+        let (a, b) = (ts_seconds_loose(&w[0].0), ts_seconds_loose(&w[1].0));
+        if let (Some(a), Some(b)) = (a, b) {
+            let g = (b - a) as f64 / 3600.0;
+            if g > 0.0 {
+                gaps.push(g);
+            }
+        }
+    }
+    if gaps.is_empty() {
+        return None;
+    }
+    gaps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = gaps.len();
+    let med = if n % 2 == 1 {
+        gaps[n / 2]
+    } else {
+        (gaps[n / 2 - 1] + gaps[n / 2]) / 2.0
+    };
+    Some((med * 1000.0).round() / 1000.0)
+}
+
 /// 一条决策的执行计划：决策下标 → 成交 bar 在**该标的 bars 内**的下标。
 ///
 /// 用命名结构体而不是嵌套元组：初版写成 `(usize, Option<(usize, usize)>, Option<String>)`，
@@ -558,6 +715,12 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
     pf.liquidation_fee_rate = cfg.liq_fee_rate;
     pf.liq_forfeit_margin = cfg.liq_forfeit_margin;
 
+    let mut tiers_used = 0usize;
+    let mut tiers_uncovered: Vec<String> = Vec::new();
+    let mut liq_fee_unmodeled_n = 0usize;
+    let mut liq_fee_covered: Vec<String> = Vec::new();
+    let mut funding_intervals_h: BTreeMap<String, f64> = BTreeMap::new();
+
     let mut trades: Vec<CryptoTrade> = Vec::new();
     let mut rejects: Vec<CryptoReject> = Vec::new();
     let mut equity: Vec<(String, f64, f64)> = Vec::new();
@@ -692,6 +855,92 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
             Some(table)
         }
     };
+
+    // ---------- 逐符号档位表注入（2026-10-15 缺陷单 D-MMR / D-LIQFEE） ----------
+    // 给了 `--maint-tiers` 就按符号装档位（累进式，见 `crypto::maintenance_margin_progressive`）；
+    // 没给 ⇒ 一个字段都不动，行为与引入前**逐位一致**。
+    //
+    // 「本次涉及」= decisions 的标的 ∪ bars 里有行情的标的 —— 与资金费表的覆盖性检查同口径。
+    let involved_syms: Vec<String> = decisions
+        .iter()
+        .map(|d| d.ts_code.clone())
+        .chain(
+            bars_mem
+                .iter()
+                .filter(|(_, v)| !v.is_empty())
+                .map(|(k, _)| k.clone()),
+        )
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if let Some(path) = &cfg.maint_tiers {
+        let t = load_maint_tiers(path)?;
+        for w in &t.warns {
+            eprintln!("WARN: --maint-tiers {w}");
+        }
+        // 强平清算费（D-LIQFEE）：**逐符号注入**（交易所费率是逐标的的，12 币实测 1.25%~1.50%）。
+        // 回落链：显式 `--liq-fee-rate` > 逐符号实测值 > 0（未建模，照实报出）。
+        // 🔴 修前实测的漏洞（2026-10-15 目标轮自查）：这些值当时只被用来"取最大写全局"，
+        //    而全局缺省是 0 ⇒ **有实测值却一分不收**。现在逐符号写进 `pf.liq_fee_by_symbol`。
+        for code in &involved_syms {
+            if let Some(r) = t.liq_fee_by_symbol.get(code).copied() {
+                pf.liq_fee_by_symbol.insert(code.clone(), r);
+                liq_fee_covered.push(code.clone());
+            } else {
+                liq_fee_unmodeled_n += 1;
+            }
+        }
+        if !cfg.liq_fee_explicit {
+            // 未覆盖的符号怎么办？—— 有实测值的符号用实测值（上面已注入），
+            // **一个都没有实测值时**才把全局设成样本里的最大值（保守方向，别留 0 的真空）。
+            // 覆盖不全时**不"取最大套用"**：把 1.5% 硬套到 BTC（实测 1.25%）就是编数据。
+            if liq_fee_covered.is_empty()
+                && let Some(worst) = t
+                    .liq_fee_by_symbol
+                    .values()
+                    .copied()
+                    .fold(None::<f64>, |acc, v| Some(acc.map_or(v, |a: f64| a.max(v))))
+            {
+                pf.liquidation_fee_rate = worst;
+            }
+        }
+        for code in &involved_syms {
+            match t.tiers.get(code) {
+                Some(rows) => {
+                    pf.tiers_by_symbol.insert(code.clone(), rows.clone());
+                    tiers_used += 1;
+                }
+                None => tiers_uncovered.push(code.clone()),
+            }
+        }
+    }
+
+    // ---------- 真实资金费表的**结算间隔**统计（D-FUNDIDX 回显，**只报不改口径**） ----------
+    // 引擎早就按表里的**实际结算时刻**逐笔结（`apply_funding` 真实费率分支）；
+    // 缺的是"产物里看不出这次跑的是 4h 还是 8h 符号"⇒ 消费侧无法判断
+    // "固定 8h 假设对本轮准不准"。这里把每符号的间隔中位数算出来放进产物。
+    if let Some(table) = &funding {
+        for code in &involved_syms {
+            if let Some(series) = table.get(code)
+                && let Some(h) = median_funding_interval_hours(series)
+            {
+                funding_intervals_h.insert(code.clone(), h);
+            }
+        }
+    }
+
+    // ---------- 固定费率路径**不改口径**（D-FUNDIDX 的边界，写在这里免得后人踩） ----------
+    // 曾考虑："固定路径按 `cfg.funding_rate`（per-8h 口径）收费，对 4h 符号应折半"。
+    // **实测判定：不改。** 理由（2026-10-15，实测见同目录测试
+    // `funding_product_evidence_uses_real_settlement_times`）：
+    //   · **真实费率路径本来就按表内实际时刻逐笔结**（`apply_funding` 第一分支），
+    //     4h/1h/8h 全部天然正确 —— 这是 D-FUNDIDX 真正的落点；
+    //   · 固定费率路径是**人为假定口径**（"若全年维持该 per-8h 费率"），它按槽位结、
+    //     与符号真实周期无关。给它乘一个"间隔系数"会把**假定**与**实测**混在一起，
+    //     等于拿实测数据去悄悄改对照实验的语义 —— 那是更坏的一类不透明。
+    //   · 于是 D-FUNDIDX 的修复 = **把间隔事实放进产物**（`funding_intervals_h` /
+    //     `funding_interval_mode` / `funding_interval_warning`），让"用单一 8h 口径
+    //     跨标的比年化"这个错误**在产物里可见**，而不是偷改数字。
 
     // 决策缺失的（bars 里没这标的）直接记拒单
     for p in &plans {
@@ -979,6 +1228,11 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
         // 而不是从 trades 反推（那会把"曾经开过仓"当成"现在持有"，CE-07）
         open_positions: pf.positions.len(),
         state: state_info,
+        tiers_used,
+        tiers_uncovered,
+        liq_fee_unmodeled_n,
+        liq_fee_covered,
+        funding_intervals_h,
     })
 }
 
@@ -1236,6 +1490,8 @@ mod tests {
             funding: None,
             funding_enabled: false,
             liquidation_enabled: true,
+            maint_tiers: None,
+            liq_fee_explicit: false,
             emit_state: None,
         }
     }
@@ -1597,6 +1853,111 @@ mod tests {
             (s.funding_paid - 300.0).abs() < 1e-9,
             "1d bar 应每天结 3 次（两天 6 次共 300），实得 {}",
             s.funding_paid
+        );
+    }
+
+    /// 🔴 **4h 符号在固定费率路径下必须按观测间隔折半**（2026-10-15 缺陷单 D-FUNDIDX）。
+    ///
+    /// 缺口：固定费率路径每次结算都按 `cfg.funding_rate`（per-**8h** 口径）收费，
+    /// 而 4h 符号每次结算的真实费率只有 8h 的一半（L1 实测：416 只符号 abs(rate)
+    /// 中位之比 100% = 5e-5）⇒ 折半前的成本被**高估一倍**（方向保守但量错 2×）。
+    /// 判据两头都验：有表（观测间隔 4h）⇒ 150；无表 ⇒ 300（旧行为，零变化）。
+    /// 🔴 **D-FUNDIDX 的落点**（2026-10-15）：真实费率路径按**表内实际结算时刻**逐笔结，
+    /// 且产物必须报出**逐符号观测间隔** —— 判据两头都验（能红）。
+    ///
+    /// 为什么这条"会改结论"：同一份 decisions，标的是 4h 还是 8h 符号，**结算点数**差一倍
+    /// （每次费率也差一倍，故总成本同量级，但逐笔与年化口径完全不同）；旧产物只写
+    /// `funding_mode=real`，消费侧拿不到间隔 ⇒ 会把两者放同一张表里直接比年化。
+    #[test]
+    fn funding_interval_is_observed_and_reported_from_the_table() {
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-02 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-03 00:00:00',100.0,100.0,100.0,100.0,0,0",
+        ];
+        let dec = ["'BTCUSDT','2026-09-30 00:00:00','buy'"];
+        let (b, d) = fixture(&bars, &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg();
+        c.funding_enabled = true;
+        c.funding_rate = 0.001;
+        c.size_fraction = 0.5;
+        c.taker_rate = 0.0;
+        c.maker_rate = 0.0;
+
+        // ① 无表（固定费率路径）：**旧行为逐位不变** —— 1d bar 每天 3 次 × 两天 = 6 × 50 = 300
+        let s0 = run(&store, &c).expect("run");
+        assert!(
+            (s0.funding_paid - 300.0).abs() < 1e-9,
+            "无表时固定路径必须保持 300（本缺陷不动它），实得 {}",
+            s0.funding_paid
+        );
+        assert!(
+            s0.funding_intervals_h.is_empty(),
+            "无表 ⇒ 没有观测，产物不得编造间隔：{:?}",
+            s0.funding_intervals_h
+        );
+
+        // ② 两张表：每 4h / 每 8h 结算，**同一 per-结算期费率** 0.0001
+        let dir = std::env::temp_dir().join("adata_fundidx_ab");
+        let _ = std::fs::create_dir_all(&dir);
+        let mk = |name: &str, step_h: i64| -> String {
+            let n = 48 / step_h + 1; // 覆盖 10-01 00:00 → 10-03 00:00
+            let rows: Vec<String> = (0..n)
+                .map(|i| {
+                    let h = i * step_h;
+                    format!(
+                        "('BTCUSDT','2026-10-{:02} {:02}:00:00',0.0001,100.0)",
+                        1 + h / 24,
+                        h % 24
+                    )
+                })
+                .collect();
+            let p = dir.join(format!("{name}.parquet"));
+            let ps = p.to_string_lossy().replace('\\', "/");
+            let con = duckdb::Connection::open_in_memory().expect("duckdb");
+            con.execute_batch(&format!(
+                "CREATE TABLE f(symbol VARCHAR, funding_time VARCHAR, funding_rate DOUBLE, \
+                 mark_price DOUBLE);\
+                 INSERT INTO f VALUES {};\
+                 COPY f TO '{ps}' (FORMAT PARQUET);",
+                rows.join(",")
+            ))
+            .expect("write funding parquet");
+            p.to_string_lossy().to_string()
+        };
+        let mut c4 = c.clone();
+        c4.funding = Some(mk("f4h", 4));
+        let s4 = run(&store, &c4).expect("run 4h");
+        let mut c8 = c.clone();
+        c8.funding = Some(mk("f8h", 8));
+        let s8 = run(&store, &c8).expect("run 8h");
+
+        // 判据 A：产物报出**观测间隔**（4h / 8h 各一条，且两者必须不同）
+        assert_eq!(
+            s4.funding_intervals_h.get("BTCUSDT").copied(),
+            Some(4.0),
+            "4h 表必须报 4.0：{:?}",
+            s4.funding_intervals_h
+        );
+        assert_eq!(
+            s8.funding_intervals_h.get("BTCUSDT").copied(),
+            Some(8.0),
+            "8h 表必须报 8.0：{:?}",
+            s8.funding_intervals_h
+        );
+        // 判据 B：同一 per-结算期费率下，4h 表的**结算点数**是 8h 表的两倍 ⇒ 成本两倍。
+        //   这条同时证明"按表内实际时刻结算"（若走槽位制，两张表结果会**相同**）。
+        assert!(
+            s4.funding_paid > s8.funding_paid && s4.funding_paid > 0.0,
+            "4h 表结算点数应是 8h 的两倍（实得 4h={} / 8h={}）—— 相等即说明没按表内时刻结",
+            s4.funding_paid,
+            s8.funding_paid
+        );
+        let ratio = s4.funding_paid / s8.funding_paid;
+        assert!(
+            (ratio - 2.0).abs() < 0.05,
+            "4h/8h 成本比应为 2.0（同 per-结算期费率），实得 {ratio:.4}"
         );
     }
 

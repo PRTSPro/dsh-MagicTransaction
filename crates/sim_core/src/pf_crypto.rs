@@ -84,8 +84,13 @@ pub struct PfCrypto {
     pub slippage: f64,
     /// 默认杠杆（策略可逐笔覆盖）
     pub leverage: f64,
-    /// 强平手续费率
+    /// 强平手续费率（**全局缺省/兜底** —— 逐符号值见 `liq_fee_by_symbol`，那张表优先）
     pub liquidation_fee_rate: f64,
+    /// **逐符号**强平手续费率（占名义额）。
+    ///
+    /// 语义（2026-10-15 D-LIQFEE）：命中的符号用它的实测值；未命中回落
+    /// `liquidation_fee_rate`。空表 ⇒ 行为与本字段引入前**逐位一致**。
+    pub liq_fee_by_symbol: BTreeMap<String, f64>,
     /// **平仓成交方式**（费率/滑点口径；见 [`crypto::ExitFill`]）。
     ///
     /// 缺省 [`crypto::ExitFill::Maker`] = 参考实现语义（maker 费率 + 仍吃滑点）。
@@ -100,6 +105,17 @@ pub struct PfCrypto {
     pub liq_forfeit_margin: bool,
     /// 账本轨档位表（`Some` 时用交易所档位，`None` 用 [`crypto::maintenance_rate`] 简化表）
     pub tiers: Option<Vec<MaintenanceTier>>,
+    /// **逐符号**档位表（2026-10-15 缺陷单 D-MMR）。
+    ///
+    /// 交易所的维持保证金档位是**逐标的**的（BTCUSDT 首档 0.4%、DOGE 1.0%、
+    /// 1000PEPE 只在末档 2%）—— 用一张全局表（本模块旧 `tiers` 或简化表）
+    /// 给所有标的算，就是"一个标的的档位套到另一个标的头上"。
+    /// 语义与失败模式（**改口径，收紧**）：
+    /// - 命中该符号 → 用它的表跑 [`crypto::maintenance_margin_progressive`]（累进式）；
+    /// - 未命中 → 回落到 `tiers` / 简化表（**行为与本字段引入前逐位一致**）；
+    /// - 命中但名义额超该表末档 → `Err`（**fail closed**：超档不许拿旧档率硬算，
+    ///   那会把强平距离算远 = 危险方向；与 `maintenance_margin_tiered` 同规矩）。
+    pub tiers_by_symbol: BTreeMap<String, Vec<MaintenanceTier>>,
     /// 强平事件流水（每次平仓一条）
     pub liquidations: Vec<Value>,
 }
@@ -124,15 +140,28 @@ impl PfCrypto {
             slippage: crypto::SLIPPAGE,
             leverage: 1.0,
             liquidation_fee_rate: crypto::LIQUIDATION_FEE_RATE,
+            liq_fee_by_symbol: BTreeMap::new(),
             exit_fill: crypto::ExitFill::Maker,
             liq_forfeit_margin: false,
             tiers: None,
+            tiers_by_symbol: BTreeMap::new(),
             liquidations: Vec::new(),
         }
     }
 
-    /// 该仓的维持保证金率（账本轨优先，否则简化档位表）
-    fn maint_rate(&self, notional: f64) -> Result<f64, String> {
+    /// 该**符号**的维持保证金率（逐符号档位 → 全局档位 → 简化表，逐级回落）。
+    ///
+    /// 2026-10-15 D-MMR：原先只有"全局档位表 / 简化表"两级，且**不接收 symbol** ⇒
+    /// 大仓位（>500k 名义）落在简化表的 1%~5% 档上，与交易所逐符号的真实档位
+    /// （同规模约 0.5%~1.0%）差 2~7 倍。本函数把 symbol 纳入查询键。
+    fn maint_rate(&self, code: &str, notional: f64) -> Result<f64, String> {
+        if let Some(t) = self.tiers_by_symbol.get(code) {
+            // 逐符号轨：累进式（交易所当前口径）；超末档 fail closed
+            let mm = crypto::maintenance_margin_progressive(notional, t).map_err(|e| {
+                format!("[{code}] {e} —— 逐符号档位表未覆盖该规模，拒绝用旧档率硬算（D-MMR）")
+            })?;
+            return Ok(if notional > 0.0 { mm / notional } else { 0.0 });
+        }
         match &self.tiers {
             Some(t) => {
                 // 账本轨：maint = notional×rate − cumulative，反推等效费率以复用同一判据
@@ -141,6 +170,12 @@ impl PfCrypto {
             }
             None => Ok(crypto::maintenance_rate(notional)),
         }
+    }
+
+    /// 本次回测有多少个符号**用到了逐符号档位表**（产物回显用：消费侧要能分辨
+    /// "跑的是官方逐符号档位"还是"简化表"）。
+    pub fn n_symbols_with_tiers(&self) -> usize {
+        self.tiers_by_symbol.len()
     }
 
     /// 强平判定（用 `adverse_price` = 多单 low / 空单 high，见 [`crypto::liquidation_mark`]）
@@ -153,7 +188,7 @@ impl PfCrypto {
         }
         // 1x 多单豁免由 crypto::check_liquidation 内部处理；此处先按**实际档位率**判定
         let notional = p.size * adverse_price;
-        let mmr = self.maint_rate(notional)?;
+        let mmr = self.maint_rate(code, notional)?;
         Ok(crypto::check_liquidation_with(
             p.size,
             p.entry_price,
@@ -431,7 +466,17 @@ impl PfCrypto {
         time: &str,
     ) -> Option<Result<Value, String>> {
         let p = self.positions.get(code)?.clone();
-        let fee = p.size * adverse_price * self.liquidation_fee_rate;
+        // 🔴 **逐符号费率优先**（2026-10-15 缺陷单 D-LIQFEE 的真闭环）：交易所强平费
+        //    是**逐标的**的（12 币实测 1.25%~1.50%），只给一个全局数会让"有实测值的符号"
+        //    也用不上它 —— 修前实测：档位文件带了 `liq_fee_rate`，但全局缺省 0 时
+        //    `pf.liquidation_fee_rate = 0` ⇒ 强平费照旧一分不收（**有数据却不用**）。
+        //    回落链：该符号实测值 → 全局 `liquidation_fee_rate`（人工指定的兜底/默认）。
+        let rate = self
+            .liq_fee_by_symbol
+            .get(code)
+            .copied()
+            .unwrap_or(self.liquidation_fee_rate);
+        let fee = p.size * adverse_price * rate;
         // 强平走 taker（临时覆盖，随后还原 —— 绝不让"强平"污染策略自己的平仓口径）
         let saved_exit_fill = self.exit_fill;
         self.exit_fill = crypto::ExitFill::Taker;
@@ -734,6 +779,58 @@ mod tests {
     }
 
     #[test]
+    fn per_symbol_liq_fee_beats_global_default_zero() {
+        // 🔴 D-LIQFEE 真闭环回归（2026-10-15）：档位文件带了逐符号实测值，但全局缺省 0
+        //    ⇒ 修前**一分钱不收**（有数据却不用）。本用例钉死"逐符号表优先"。
+        //
+        // ⚠️ 断言用流水里的 `liquidation_fee` 字段，**不是** `total_fees` ——
+        //    后者混着强平仓位的 taker/maker 手续费与滑点差（首版就是这么写错的：
+        //    期望 1250 实得 810，差的正是 60 元手续费与 1 元成交价差）。
+        let mk = || {
+            let mut pf = PfCrypto::new(1_000_000.0);
+            pf.slippage = 0.0;
+            pf.open("BTCUSDT", -1, 60_000.0, 1.0, "t0", Some(100_000.0))
+                .unwrap();
+            pf
+        };
+        let liq_fee = |pf: &PfCrypto| -> f64 {
+            pf.liquidations
+                .last()
+                .and_then(|v| v.get("liquidation_fee"))
+                .and_then(|v| v.as_f64())
+                .unwrap_or(-1.0)
+        };
+        // ① 逐符号 1.25%：名义 100,000（1 张 × 60,000 的负向... 实为 size=100000/60000）
+        //    ⇒ 费 = size × 成交价 × 0.0125。用「费 / (size×价)」反算等效费率并与 0.0125 比，
+        //    这样不受成交价口径（滑点/取整）影响。
+        let mut a = mk();
+        a.liq_fee_by_symbol.insert("BTCUSDT".into(), 0.0125);
+        let notional = a.positions["BTCUSDT"].size * 60_000.0;
+        let _ = a.liquidate("BTCUSDT", 60_000.0, "t1");
+        let got = liq_fee(&a) / notional;
+        assert!(
+            (got - 0.0125).abs() < 1e-9,
+            "逐符号费率必须生效（等效 {got:.6}，应 0.0125）；流水费={}",
+            liq_fee(&a)
+        );
+        // ② 未命中的符号回落全局值（0.015）
+        let mut b = mk();
+        b.liq_fee_by_symbol.insert("OTHERUSDT".into(), 0.0125);
+        b.liquidation_fee_rate = 0.015;
+        let notional_b = b.positions["BTCUSDT"].size * 60_000.0;
+        let _ = b.liquidate("BTCUSDT", 60_000.0, "t1");
+        let got_b = liq_fee(&b) / notional_b;
+        assert!(
+            (got_b - 0.015).abs() < 1e-9,
+            "未命中应回落全局（等效 {got_b:.6}，应 0.015）"
+        );
+        // ③ 空表 + 全局 0 = 旧行为逐位不变（`fee > 0` 才写 `liquidation_fee` 字段 ⇒ 读不到 = 0）
+        let mut c = mk();
+        let _ = c.liquidate("BTCUSDT", 60_000.0, "t1");
+        assert_eq!(liq_fee(&c), 0.0, "空表 + 全局 0 必须仍未计费（零变化）");
+    }
+
+    #[test]
     fn account_tier_table_is_used_when_supplied() {
         // 账本轨：notional ≤ 50000 用 0.4%；跨档后靠累计扣减把等效费率压低
         let mut pf = PfCrypto::new(1_000_000.0);
@@ -751,11 +848,97 @@ mod tests {
             },
         ]);
         // 60_000 名义额 → 落在第二档：0.005×60000−50 = 250 → 等效率 250/60000
-        let r = pf.maint_rate(60_000.0).unwrap();
+        let r = pf.maint_rate("BTCUSDT", 60_000.0).unwrap();
         assert!((r - 250.0 / 60_000.0).abs() < 1e-12, "等效率 {r}");
         // 简化轨（tiers=None）用固定档位表
         pf.tiers = None;
-        assert!((pf.maint_rate(60_000.0).unwrap() - 0.004).abs() < 1e-12);
+        assert!((pf.maint_rate("BTCUSDT", 60_000.0).unwrap() - 0.004).abs() < 1e-12);
+    }
+
+    #[test]
+    fn per_symbol_tiers_beat_global_table_and_fail_closed_over_cap() {
+        // 🔴 D-MMR 回归（2026-10-15）：逐符号档位表优先于全局表，且**累进式**
+        let mut pf = PfCrypto::new(1e9);
+        pf.slippage = 0.0;
+        // 全局表故意给一个"大仓位也只要 0.4%"的假象
+        pf.tiers = Some(vec![MaintenanceTier {
+            notional_cap: 1e12,
+            maintenance_rate: 0.004,
+            cumulative_maintenance_amount: 0.0,
+        }]);
+        // 逐符号表：BTC 50k→0.4% / 600k→0.5% / 1M→1.0% / 1.2M→2.5%
+        pf.tiers_by_symbol.insert(
+            "BTCUSDT".into(),
+            vec![
+                MaintenanceTier {
+                    notional_cap: 50_000.0,
+                    maintenance_rate: 0.004,
+                    cumulative_maintenance_amount: 0.0,
+                },
+                MaintenanceTier {
+                    notional_cap: 600_000.0,
+                    maintenance_rate: 0.005,
+                    cumulative_maintenance_amount: 0.0,
+                },
+                MaintenanceTier {
+                    notional_cap: 1_000_000.0,
+                    maintenance_rate: 0.01,
+                    cumulative_maintenance_amount: 0.0,
+                },
+                MaintenanceTier {
+                    notional_cap: 1_200_000.0,
+                    maintenance_rate: 0.025,
+                    cumulative_maintenance_amount: 0.0,
+                },
+            ],
+        );
+        // 60k 名义：逐符号累进 = (0.4%×50k + 0.5%×10k)/60k = 250/60000
+        let r = pf.maint_rate("BTCUSDT", 60_000.0).unwrap();
+        assert!(
+            (r - 250.0 / 60_000.0).abs() < 1e-12,
+            "逐符号表应压过全局 0.4%：{r}"
+        );
+        // 1.15M 名义：累进 = 0.4%·50k + 0.5%·550k + 1.0%·400k + 2.5%·150k
+        //                 = 200 + 2750 + 4000 + 3750 = 10700 → 0.9304%
+        let big = pf.maint_rate("BTCUSDT", 1_150_000.0).unwrap();
+        assert!((big - 10_700.0 / 1_150_000.0).abs() < 1e-12, "累进式 {big}");
+        // 其他符号回落全局表（0.4%）—— 工具不会"拿 BTC 的档位套 ETH"
+        assert!((pf.maint_rate("ETHUSDT", 1_150_000.0).unwrap() - 0.004).abs() < 1e-12);
+        // 超逐符号表末档 1.2M → fail closed（不许拿 2.5% 硬算，更不许回落全局 0.4%）
+        let err = pf.maint_rate("BTCUSDT", 1_300_000.0).unwrap_err();
+        assert!(err.contains("D-MMR"), "超档必须显式报错并点出缺陷号：{err}");
+        assert_eq!(pf.n_symbols_with_tiers(), 1);
+    }
+
+    #[test]
+    fn per_symbol_tiers_change_liquidation_verdict() {
+        // 端到端方向性判据：同一价格，用逐符号档位 vs 简化表**结论可以不同**
+        // —— 证明这条链真的接进了强平判定，而不是停在配置结构里
+        let mut simple = PfCrypto::new(10_000_000.0);
+        simple.slippage = 0.0;
+        simple
+            .open("BTCUSDT", -1, 60_000.0, 20.0, "t0", Some(200_000.0))
+            .unwrap();
+        let mut real = simple.clone();
+        real.tiers_by_symbol.insert(
+            "BTCUSDT".into(),
+            vec![MaintenanceTier {
+                notional_cap: 1e9,
+                maintenance_rate: 0.10,
+                cumulative_maintenance_amount: 0.0,
+            }],
+        );
+        // 空单 20x：简化表 mmr=0.006 → 强平价 ≈ 60000·(1+0.05−0.006)=62,640
+        //           逐符号 mmr=0.10  → 强平价 ≈ 60000·(1+0.05−0.10)=57,000
+        let px_above = 58_000.0;
+        assert!(
+            !simple.check_liquidation("BTCUSDT", px_above).unwrap(),
+            "简化表口径下 58k 不该强平"
+        );
+        assert!(
+            real.check_liquidation("BTCUSDT", px_above).unwrap(),
+            "逐符号高 mmr 口径下 58k 必须强平 —— 否则判据没接上"
+        );
     }
 
     #[test]
@@ -771,6 +954,20 @@ mod tests {
             .unwrap();
         // 名义额 60000 超出唯一档位上限 1000 → 必须报错，而不是拿末档率算出一个假强平价
         assert!(pf.check_liquidation("BTCUSDT", 60_000.0).is_err());
+        // 逐符号轨同规矩：超末档照样 fail closed（D-MMR，2026-10-15）
+        let mut pf2 = PfCrypto::new(1e12);
+        pf2.slippage = 0.0;
+        pf2.tiers_by_symbol.insert(
+            "BTCUSDT".into(),
+            vec![MaintenanceTier {
+                notional_cap: 1_000.0,
+                maintenance_rate: 0.004,
+                cumulative_maintenance_amount: 0.0,
+            }],
+        );
+        pf2.open("BTCUSDT", 1, 60_000.0, 1.0, "t0", Some(1.0))
+            .unwrap();
+        assert!(pf2.check_liquidation("BTCUSDT", 60_000.0).is_err());
     }
 
     #[test]

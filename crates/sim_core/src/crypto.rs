@@ -142,7 +142,7 @@ pub const TIER_TABLE: [(f64, f64); 6] = [
 ];
 
 /// 交易所档位（账本轨用；含累计扣减额，语义见 `maintenance_margin_tiered`）
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MaintenanceTier {
     /// 该档名义额上限（含）
     pub notional_cap: f64,
@@ -277,6 +277,48 @@ pub fn maintenance_margin_tiered(
         if notional_usd <= t.notional_cap {
             return Ok(notional_usd * t.maintenance_rate - t.cumulative_maintenance_amount);
         }
+    }
+    Err(format!(
+        "名义额 {notional_usd} 超出末档上限 {}（交易所档位表需覆盖到该规模）",
+        tiers.last().map(|t| t.notional_cap).unwrap_or(0.0)
+    ))
+}
+
+/// **累进式**维持保证金：`Σ_k rate_k · (该档内的名义额)`。
+///
+/// 🔴 **为什么需要它（2026-10-15 缺陷单 D-MMR，上一会话 L1 线实测）**：
+/// [`maintenance_margin_tiered`] 是"整笔名义额按**单**档率乘"的**跳变式**（snapshot）口径，
+/// 而交易所当前口径（Binance 公告 `binance-ann-margin-tiers` 原文、OKX `position-tiers`
+/// 实测）都是**累进式**（progressive）：
+/// 每一档只对该档区间的名义额乘自己的率，再求和。
+/// 两者在小仓位下近乎一致，但在档位边界与大仓位上差异巨大 —— 实测
+/// Binance BTCUSDT 在 120 万 USDT 名义时：跳变式（旧 1M 档）= **1.00%**，
+/// 累进式 = 0.4%·150k + 0.5%·350k + 1.0%·700k ⇒ **0.792%**，
+/// 差 21% —— 而强平距离对 mmr 是**线性敏感**的，这就是 D-MMR 说的
+/// "大仓位强平距离被算错（危险方向）"。
+///
+/// 与 [`maintenance_margin_tiered`] 的关系：**并存，不替代**。
+/// 后者是跨语言金标（`crates\sim_core\tests\...jsonl` 的 `maintenance_margin_tiered`
+/// op）与参考实现语义的锚点，改它会同时改掉两侧对拍；新调用方（引擎逐符号档位）走本函数。
+///
+/// 超出末档 `notional_cap` → `Err`（**fail closed**，与跳变式同规矩）：
+/// 宁可报错，也不用一个"看着合理"的旧档率算出一个乐观的强平距离。
+pub fn maintenance_margin_progressive(
+    notional_usd: f64,
+    tiers: &[MaintenanceTier],
+) -> Result<f64, String> {
+    if notional_usd < 0.0 || !notional_usd.is_finite() {
+        return Err(format!("名义额非法：{notional_usd}"));
+    }
+    let mut prev_cap = 0.0f64;
+    let mut total = 0.0f64;
+    for t in tiers {
+        if notional_usd <= t.notional_cap {
+            total += t.maintenance_rate * (notional_usd - prev_cap);
+            return Ok(total);
+        }
+        total += t.maintenance_rate * (t.notional_cap - prev_cap);
+        prev_cap = t.notional_cap;
     }
     Err(format!(
         "名义额 {notional_usd} 超出末档上限 {}（交易所档位表需覆盖到该规模）",
@@ -637,6 +679,94 @@ mod tests {
             close_enough(maintenance_rate(1e12), 0.10, 1e-12),
             "末档 ∞ 收口不 panic"
         );
+    }
+
+    #[test]
+    fn maintenance_margin_progressive_matches_binance_announcement_anchor() {
+        // 锚点（Binance 公告 `binance-ann-margin-tiers` 原文，2026-10-15 L1 线取证）：
+        // BTCUSDT 档位 0-50k→0.4% / 50k-600k→0.5% / 600k-1M→1.0%。
+        let bt = [
+            MaintenanceTier {
+                notional_cap: 50_000.0,
+                maintenance_rate: 0.004,
+                cumulative_maintenance_amount: 0.0,
+            },
+            MaintenanceTier {
+                notional_cap: 600_000.0,
+                maintenance_rate: 0.005,
+                cumulative_maintenance_amount: 0.0,
+            },
+            MaintenanceTier {
+                notional_cap: 1_000_000.0,
+                maintenance_rate: 0.01,
+                cumulative_maintenance_amount: 0.0,
+            },
+        ];
+        // 首档内：与固定率逐位一致（digits=3 是公告给的有效位）
+        assert!(close_enough_prog(
+            maintenance_margin_progressive(50_000.0, &bt).unwrap(),
+            200.0,
+            1e-9
+        ));
+        // 跳档点的**连续性**：50k 与 50k+1 的差额必须 ≈ 新档率×1 美元（0.005），
+        // 而**跳变式**在同一处会突然多出 0.1%×50000 = 50 美元 —— 差 4 个数量级。
+        let a = maintenance_margin_progressive(50_000.0, &bt).unwrap();
+        let b = maintenance_margin_progressive(50_001.0, &bt).unwrap();
+        assert!(
+            (b - a - 0.005).abs() < 1e-9,
+            "累进式在档边界必须连续（增量 = 新档率×Δ）：{a} → {b}"
+        );
+        // 跨三档：0.4%·50k + 0.5%·550k + 1.0%·300k = 200 + 2750 + 3000 = 5950
+        assert!(close_enough_prog(
+            maintenance_margin_progressive(900_000.0, &bt).unwrap(),
+            5_950.0,
+            1e-6
+        ));
+        // 🔴 同规模下的两个旧口径（都在本模块里，能被调用方踩到）：
+        //    · 跳变式 `maintenance_margin_tiered`：整笔按**单**档率 1.0% ⇒ 9,000（比累进式高 51%）
+        // 🔴 同规模下的两个旧口径（都在本模块里，能被调用方踩到）：
+        //    · 跳变式 `maintenance_margin_tiered`：整笔按**单**档率 1.0% ⇒ 9,000（比累进式高 51%）
+        //    · 简化表 `maintenance_rate`：落 (500k,1M] 档 ⇒ 1.0% ⇒ 9,000（与累进式同号是
+        //      **巧合**：它在 5M 档给 2%、10M 档给 5%，与交易所逐符号档位毫无对应关系）
+        //    ⇒ 「旧口径偏高还是偏低」**取决于规模落在哪一段**，这正是 D-MMR 的实质：
+        //      不是"一律乐观"，而是"用一个不属于该标的的档位表"。故正解是**逐符号 + 累进**，
+        //      而不是把某个常数调大（调大只是把偏差换到另一段）。
+        assert!(close_enough_prog(
+            maintenance_margin_tiered(900_000.0, &bt).unwrap(),
+            9_000.0,
+            1e-6
+        ));
+        assert!(close_enough_prog(maintenance_rate(900_000.0), 0.01, 1e-12));
+        // 规模再大一点（1.5M）：简化表给 2% ⇒ 30,000，而 BTC 累进式（含 1M 档）约 0.79%
+        // ⇒ **0.4 倍 vs 2.5 倍**的差别就是这个缺陷的实害面。
+        assert!(close_enough_prog(
+            maintenance_rate(1_500_000.0),
+            0.02,
+            1e-12
+        ));
+        // 超末档：fail closed（与跳变式同规矩）
+        assert!(maintenance_margin_progressive(2_000_000.0, &bt).is_err());
+        assert!(maintenance_margin_tiered(2_000_000.0, &bt).is_err());
+        assert!(maintenance_margin_progressive(-1.0, &bt).is_err());
+    }
+
+    #[test]
+    fn maintenance_margin_progressive_reduces_to_fixed_rate_inside_first_tier() {
+        // 回归：单档表时，累进式 = 固定率×名义额（保证"小仓位与旧口径一致"）
+        let one = [MaintenanceTier {
+            notional_cap: 1e12,
+            maintenance_rate: 0.004,
+            cumulative_maintenance_amount: 0.0,
+        }];
+        for notional in [1.0, 1_000.0, 100_000.0, 9.9e11] {
+            let got = maintenance_margin_progressive(notional, &one).unwrap();
+            assert!(close_enough_prog(got, notional * 0.004, 1e-9));
+        }
+    }
+
+    /// 浮点近似比较（本文件既有 `close_enough` 只在部分测试模块可见，这里自带一份）
+    fn close_enough_prog(a: f64, b: f64, tol: f64) -> bool {
+        (a - b).abs() <= tol * (1.0 + b.abs())
     }
 
     #[test]

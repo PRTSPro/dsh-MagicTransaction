@@ -402,6 +402,35 @@ fn scan_cards(root: &Path) -> Scan {
     s
 }
 
+/// 网页存档目录（`95-网页存档/`）里**缺 frontmatter** 的 `.md` 文件数。
+///
+/// 🔴 为什么单独数它（2026-10-15 缺陷单 D8）：存档是由**抓取脚本**写进来的
+/// （`scripts\v2\落地\知识库源存档.py`，它自己会补 `kb_index: false` frontmatter），
+/// 而任何"临时抓一下"的脚本都不会 —— 于是存档目录成了**解析失败的高发地**
+/// （上一会话实测：一次抓取把解析失败数从 0 推到 55，破坏 K2「解析失败必须 = 0」铁律）。
+///
+/// 它已经是解析失败（上面的循环会数到），本函数的作用是**把成因点名**：
+/// 数错时`kb stats` 报的是"解析失败 N 张"，看不出该去修哪一类文件。
+pub fn archive_missing_frontmatter(root: &Path) -> Vec<PathBuf> {
+    let arch = root.join("95-网页存档");
+    if !arch.is_dir() {
+        return Vec::new();
+    }
+    let mut files: Vec<PathBuf> = Vec::new();
+    walk(&arch, &mut files);
+    files.sort();
+    files
+        .into_iter()
+        .filter(|f| {
+            // README.md 是**索引卡**，本就有 frontmatter；漏了也算缺口（一并报出）
+            match std::fs::read_to_string(f) {
+                Ok(t) => !t.trim_start_matches('\u{feff}').starts_with("---"),
+                Err(_) => true, // 读不出的也算缺口（宁可多报，不静默）
+            }
+        })
+        .collect()
+}
+
 /// 兼容旧调用点：解析失败数打到 stderr（**不静默**），返回全部可解析的卡。
 fn collect_cards(root: &Path) -> Result<Vec<Card>, String> {
     let s = scan_cards(root);
@@ -1827,6 +1856,17 @@ fn cmd_stats(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     for w in &scan.warnings {
         out(&format!("WARN: {w}"));
     }
+    // 🔴 存档目录缺 frontmatter 的**成因点名**（2026-10-15 缺陷单 D8）：这类文件已经是
+    //    解析失败（上面 warnings 里逐条列了），这里额外给"去哪修"的计数 —— 见
+    //    `archive_missing_frontmatter` 的注释（抓取脚本漏补 frontmatter 会一次推高几十张）。
+    let arch_missing = archive_missing_frontmatter(&root);
+    for f in &arch_missing {
+        out(&format!(
+            "WARN: 95-网页存档 缺 frontmatter（抓取脚本须用 \
+             知识库源存档.py::ensure_md_frontmatter 补）：{}",
+            f.display()
+        ));
+    }
     let cards = &scan.cards;
     let mut by_dir: BTreeMap<String, i64> = BTreeMap::new();
     let (mut n_decide, mut n_signed, mut n_inform, mut n_no_source, mut n_killed) =
@@ -1908,6 +1948,13 @@ fn cmd_stats(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "decide_signed": n_signed, "decide_unsigned": n_decide - n_signed,
             "no_source": n_no_source, "falsified": n_killed, "by_dir": by_dir,
             "n_indexed": n_indexed, "n_excluded": n_excluded, "n_parse_failed": n_failed,
+            // 存档目录缺 frontmatter 的**成因计数**（D8）：>0 ⇒ 抓取脚本没走正式入口。
+            // 这些文件同时已计入 n_parse_failed（两者不是两个问题，是"总数 + 点名"）。
+            "n_archive_missing_frontmatter": arch_missing.len(),
+            "archive_missing_frontmatter": arch_missing
+                .iter()
+                .map(|p| p.to_string_lossy().to_string())
+                .collect::<Vec<_>>(),
             "parse_warnings": scan.warnings,
             "ledger": ledger_json,
         });
