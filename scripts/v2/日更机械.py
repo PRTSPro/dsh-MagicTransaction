@@ -64,6 +64,74 @@ LOCK = STATE / ".mech.lock"          # 写锁（硬约束 4：同一时刻只能
 QUEUE = STATE / ".mech.queue"        # 等待票据目录（一个等待者一个 JSON；**等待者不持锁**）
 
 # ══════════════════════════════════════════════════════════════════════════════
+# 写锁**分域键**（A 案，2026-10-15 老板批：「A+B 都做，先 A 再 B」）
+#
+# 为什么拆：引擎真实的并发单元是 **每个 lake 一个 SQLite catalog**（WAL 单写者），而旧实现
+# **一把锁管全项目** ⇒ "只写 ducklake_crypto" 的回补会把 A 股主链、期货、研报全挡在外面。
+# 实测代价（2026-10-15）：prio=100 的加密存量回补把 09:00 那轮 crypto 挤成 YIELD_FAILED；
+# 子代理 D1 排队 3 次全让路 rc=3（真库写入没做成）。
+#
+# 设计（**保守优先**）：
+#   · `PHASE_LOCK`：phase → 域键；**没声明域的 phase / 未知 phase / 临时会话 ⇒ `global`**；
+#   · **同键仍严格互斥**（同一 catalog 的写方永不并发，硬约束 4 一字不改）；
+#   · `global` 是"万能键"：**会被任何域键挡住，也挡住任何域键** ⇒ 并行只发生在显式声明域的
+#     phase 之间，缺省行为与旧版**逐位相同**；
+#   · 跨键互斥靠 `lockfile_holders()`（扫别的键文件，活着的持有者 ⇒ 当外部写方让路/等待），
+#     所以不需要"一次取多把键"（也就没有取键顺序/死锁问题）。
+# ══════════════════════════════════════════════════════════════════════════════
+LOCK_KEYS = ("ashare", "crypto", "fut", "rep", "raw")
+PHASE_LOCK = {
+    "main": "ashare", "pools": "ashare",     # biz/fin/idx/ind/pools/ann 都在 A 股侧；同键 ⇒ 仍互斥
+    "crypto": "crypto", "futures": "fut", "research": "rep",
+    "rawbackfill": "raw",                    # 只写 parquet_v2\raw，不碰任何 catalog
+}
+
+
+def lock_path(key: str) -> Path:
+    """域键 → 锁文件路径；`global` 沿用旧路径（向后兼容：老进程/旧台账读得懂）。"""
+    return STATE / (".mech.lock" if key in ("", "global", None) else f".mech.lock.{key}")
+
+
+def queue_dir(key: str) -> Path:
+    return STATE / (".mech.queue" if key in ("", "global", None) else f".mech.queue.{key}")
+
+
+def set_lock_key(key: str) -> None:
+    """把模块级 `LOCK/QUEUE` 指到该域键 —— 内层全部抢锁/票据代码只认这两个全局，故**不用改内层**。"""
+    global LOCK, QUEUE
+    LOCK, QUEUE = lock_path(key or "global"), queue_dir(key or "global")
+
+
+def _key_of(phase: str, explicit: str | None = None) -> str:
+    """phase → 域键（`--lock-key` 可显式覆盖）；**认不出就用 `global`**（保守，绝不擅自放宽）。"""
+    if explicit:
+        return explicit
+    return PHASE_LOCK.get(phase or "", "global")
+
+
+def lockfile_holders(exclude_key: str) -> list:
+    """**别的键**里活着的持有者 ⇒ 拼进 `check_external`（这就是"跨键互斥"的闸门）。
+
+    冲突关系（**保守**，且是 A 案并行的关键）：
+      · 拿**域键**的人：只看 `global` 有没有人持 —— **别的域键与它无关**（这才叫并行）；
+      · 拿 `global` 的人（认不出域的临时会话）：**任何域键被持都算挡住**。
+    """
+    out: list = []
+    me = os.getpid()
+    watch = LOCK_KEYS if exclude_key in ("", "global", None) else ("global",)
+    for k in watch:
+        if k == exclude_key:
+            continue
+        try:
+            doc = json.loads(lock_path(k).read_text(encoding="utf-8"))
+        except Exception:                                            # noqa: BLE001
+            continue
+        pid = int(doc.get("pid") or 0)
+        if pid and pid != me and _pid_alive(pid):
+            out.append((pid, f"写锁[{k}]：{doc.get('name') or doc.get('phase') or '?'}"))
+    return out
+
+# ══════════════════════════════════════════════════════════════════════════════
 # 编排总表（2026-10-14 老板定："统一好、安排好"）
 #
 # 设计原则：**编排器 = 唯一入口**（命令与依赖链统一在一处，避免"5 个地方各写一套"）；
@@ -1036,9 +1104,11 @@ def _with_lock(a) -> int:
         print("✗ --with-lock 需要一条命令：`--with-lock [--priority N] -- <命令…>`", file=sys.stderr)
         return 2
     name = a.lock_name or "外部写方"
+    _lk = a.lock_key or "global"                # 临时会话**缺省 global**（挡住全部域 / 被全部域挡）
+    set_lock_key(_lk)
     res = acquire_queued(name=name, phase="with-lock", priority=a.priority,
                          max_wait=a.wait_writers, yield_max=a.yield_max, poll=a.poll,
-                         check_external=other_writer_running)
+                         check_external=lambda k=_lk: other_writer_running() + lockfile_holders(k))
     if not res["ok"]:
         p = write_giveup_record("with-lock", res)
         print(f"✗ {name} 没拿到写锁：{res['why']}（kind={res['kind']}，等待 {res['waited']}s）⇒ rc=3；台账：{p}")
@@ -1284,6 +1354,51 @@ def _selftest() -> int:
         chk("写锁排他（重复获取必须失败）", _g1 and _g2 is False,
             f"第一次={_g1}({_w1}) 第二次={_g2}（第二次成功 = 锁形同虚设）")
         chk("写锁可释放后重拿", _g3 is True, _w3)
+
+        # ══════════════════════════════════════════════════════════════════════
+        # ⑦e A 案：**分域键**（同键互斥 / 跨键并行 / global 双向互斥 / 缺省不变）
+        #   打回旧行为（PHASE_LOCK 全映射同一个键）⇒ A-ｂ 必红。
+        # ══════════════════════════════════════════════════════════════════════
+        chk("A-① phase→键映射：crypto→crypto · main/pools→ashare · 未知 phase→global（保守）",
+            (_key_of("crypto"), _key_of("main"), _key_of("pools"), _key_of("不存在")) ==
+            ("crypto", "ashare", "ashare", "global"),
+            (_key_of("crypto"), _key_of("main"), _key_of("pools"), _key_of("不存在")))
+        chk("A-② --lock-key 可显式覆盖（临时会话声明自己在写哪个域）",
+            _key_of("crypto", "rep") == "rep" and _key_of("main", "global") == "global")
+        set_lock_key("crypto")
+        _c1, _ = acquire_lock("crypto-写方")
+        set_lock_key("ashare")
+        _a1, _wa = acquire_lock("ashare-写方")
+        chk("A-③ **跨域并行**：crypto 与 ashare 可同时持有（旧版一把全局锁 ⇒ 必红）",
+            bool(_c1) and bool(_a1), f"crypto={_c1} ashare={_a1}({_wa})")
+        _c2, _wc = acquire_lock("crypto-第二个")
+        chk("A-④ **同域仍严格互斥**：第二个 crypto 拿不到（硬约束 4 一字不改）",
+            _c2 is False, f"第二次={_c2}（成功 = 同 catalog 会并发写）")
+        # ⚠️ 用**外来 pid**（父进程）造假持有者：`lockfile_holders` 会自排除本进程，
+        #    在本进程自检里用自己造的锁必然看不到（首版断言就是这么错的）。
+        _fp = os.getppid()
+        _atomic_write_json(lock_path("ashare"), {**_tk(_fp, 0, time.time(), "假-ashare写方"),
+                                                 "t": time.time(), "hb": time.time()})
+        _atomic_write_json(lock_path("global"), {**_tk(_fp, 0, time.time(), "假-global写方"),
+                                                "t": time.time(), "hb": time.time()})
+        _cv = " ".join(t for _, t in lockfile_holders("crypto"))
+        _gv = " ".join(t for _, t in lockfile_holders("global"))
+        chk("A-⑤ 跨键闸门：crypto 只被 global 挡（**不被 ashare 挡** = 这就是并行）· global 被域键挡",
+            ("global" in _cv) and ("ashare" not in _cv) and ("ashare" in _gv),
+            (_cv[:60], _gv[:60]))
+        for _k in ("ashare", "global"):
+            try:
+                lock_path(_k).unlink()
+            except Exception:                                        # noqa: BLE001
+                pass
+        for _k in ("crypto", "ashare"):
+            set_lock_key(_k)
+            release_lock()
+        set_lock_key("global")
+        release_lock()
+        set_lock_key("ashare")
+        release_lock()
+        set_lock_key("global")
         _nowr = time.time()
         _dpid = _reaped_dead_pid()
         _atomic_write_json(LOCK, {**_tk(_dpid, 100, _nowr, "刚崩掉的写方"), "t": _nowr, "hb": _nowr})
@@ -1336,6 +1451,13 @@ def _selftest() -> int:
             _res0["kind"] == "yield_timeout" and (time.time() - _t2) <= 2.0,
             (_res0["kind"], f"{time.time() - _t2:.1f}s"))
         # ④-e 端到端：真跑一次编排器，断言 rc=3 + 「让路失败」台账（不是 rc=0 假装做完）
+        # 🔴 A 案（2026-10-15）：`--phase crypto` 的子进程现在取 **crypto 域键** ⇒ 让路测试的持有者
+        #    必须也出现在该键文件里；否则子进程拿到的是**另一把锁**、④-e 会假绿（实测踩到）。
+        try:
+            _blk_doc = json.loads(LOCK.read_text(encoding="utf-8"))
+            _atomic_write_json(lock_path("crypto"), _blk_doc)
+        except Exception:                                            # noqa: BLE001
+            pass
         _r = subprocess.run([PY, __file__, "--phase", "crypto", "--only", "c2",
                              "--yield-max", "2", "--wait-writers", "10", "--ignore-memory"],
                             capture_output=True, text=True, encoding="utf-8", errors="replace",
@@ -1429,6 +1551,10 @@ def main() -> int:
                     help=f"**让路预算**：被更高优先级写方挡住时最多让多久（缺省 {DEFAULT_YIELD_S}s；"
                          "0 = 立即放弃）。用尽 ⇒ 记 `YIELD_FAILED(让路失败，稍后再试)` + rc=3"
                          "（**不是 rc=0，也不永久挂** —— 补拉任务不许因为复盘跑 4 小时饿死）")
+    ap.add_argument("--lock-key", choices=("global",) + LOCK_KEYS, default=None, metavar="K",
+                    help="写锁**域键**（A 案，2026-10-15）：缺省按 PHASE_LOCK 映射"
+                         "（main/pools→ashare、crypto→crypto、futures→fut、research→rep、rawbackfill→raw）；"
+                         "认不出的 phase 与临时会话（--with-lock）⇒ global（保守：挡全部域、也被全部域挡）")
     ap.add_argument("--lock-name", default=None, metavar="S",
                     help="写锁对外显示的名字（缺省 = phase 名）——`--with-lock` 用来说明是「谁」在持锁")
     ap.add_argument("--poll", type=float, default=POLL_S, metavar="S",
@@ -1555,11 +1681,13 @@ def main() -> int:
     hb: LockHeartbeat | None = None
     lock_info: dict = {"ok": True, "kind": "skipped(--no-writer-guard)"}
     if not a.no_writer_guard:
-        print(f"  写锁：name={a.lock_name or a.phase} priority={a.priority}"
+        _lk = _key_of(a.phase, a.lock_key)
+        set_lock_key(_lk)                       # A 案：锁只覆盖本 phase 要写的域
+        print(f"  写锁：key={_lk} name={a.lock_name or a.phase} priority={a.priority}"
               f"（等待预算 {a.wait_writers}s / 让路预算 {a.yield_max}s）", flush=True)
         res = acquire_queued(name=a.lock_name or a.phase, phase=a.phase, priority=a.priority,
                              max_wait=a.wait_writers, yield_max=a.yield_max, poll=a.poll,
-                             check_external=other_writer_running)
+                             check_external=lambda k=_lk: other_writer_running() + lockfile_holders(k))
         lock_info = {k: v for k, v in res.items() if k not in ("me",)}
         if not res["ok"]:
             # 让路失败 / 等不到空闲 ⇒ **记清楚"哪些步没跑"**（否则事后只能猜"这轮到底做了没做"）
