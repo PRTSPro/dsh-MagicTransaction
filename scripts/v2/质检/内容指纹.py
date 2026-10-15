@@ -309,22 +309,49 @@ def process(con, dom, days, keys, table, no_write, accept_grown=False,
     df = pd.DataFrame(rows, columns=["freq", "trade_date", "n_rows", "digest", "computed_at"])
     dirty = set(r["key"] for r in write_rows if r["state"] != "same")
     win = sorted({str(r["date"]) for r in write_rows})
+    # 🔴 2026-10-15 质检夜修：**写基线撞锁 ⇒ 重试 + 降级**（不再假红）。
+    #    实测：23:00 质检任务跑**写模式**时，加密机械 / 快照等写方正持锁 ⇒
+    #    `Failed to flush changes into DuckLake: database is locked` ⇒ rc=1 ⇒ **每天一条假红**
+    #    （判据本身没问题，失败的是"基线写回"这个**副作用**）。
+    #    口径：**写基线是副作用、不是判据** —— 比对照跑；撞锁重试 3 次（间隔 5s），
+    #    仍失败则显式报「基线未更新」并继续；**这些键必须排除出写后核对**（否则会被
+    #    误判成"写后不一致"）。下轮无锁时会自动补上（幂等）。
+    write_locked: list = []
     for key in keys:
         if key not in dirty:
             continue
         # ⚠️ DuckLake 无 UNIQUE ⇒ 唯一性必须应用层保证。只删「变更日」会在可见性边界留下
         # 重复行（2026-10-04 实测 29 行 / 25 唯一）⇒ 按**本次覆盖窗口**整段替换。
-        con.execute("BEGIN")
-        _dates = sorted({r["date"] for r in write_rows if r["key"] == key})
-        con.execute("DELETE FROM %s WHERE freq='%s' AND trade_date IN (%s)"
-                    % (table, key, ",".join("DATE '%s'" % x for x in _dates)))
-        con.register("df_fp", df[df["freq"] == key])
-        con.execute("INSERT INTO %s SELECT freq, trade_date, n_rows, digest, computed_at "
-                    "FROM df_fp" % table)
-        con.execute("COMMIT")
+        for _try in range(3):
+            try:
+                con.execute("BEGIN")
+                _dates = sorted({r["date"] for r in write_rows if r["key"] == key})
+                con.execute("DELETE FROM %s WHERE freq='%s' AND trade_date IN (%s)"
+                            % (table, key, ",".join("DATE '%s'" % x for x in _dates)))
+                con.register("df_fp", df[df["freq"] == key])
+                con.execute("INSERT INTO %s SELECT freq, trade_date, n_rows, digest, computed_at "
+                            "FROM df_fp" % table)
+                con.execute("COMMIT")
+                break
+            except Exception as e:                                   # noqa: BLE001
+                try:
+                    con.execute("ROLLBACK")
+                except Exception:                                    # noqa: BLE001
+                    pass
+                if "locked" in str(e).lower() and _try < 2:
+                    import time as _t
+                    _t.sleep(5)
+                    continue
+                write_locked.append(key)
+                break
+    if write_locked:
+        print("  ⚠️ 基线未更新（被写方锁住，重试 3 次仍失败）：%s\n"
+              "     —— **判据已照跑**，失败的是「基线写回」这个副作用；下轮无锁时会自动补上。"
+              % "、".join(sorted(set(write_locked))), flush=True)
 
     after = read_stored(con, table)
-    verify_bad = [(k, d) for (k, d, n, dg, ts) in rows if after.get((k, d)) != (dg, n)]
+    verify_bad = [(k, d) for (k, d, n, dg, ts) in rows
+                  if k not in write_locked and after.get((k, d)) != (dg, n)]
     # 注：rows 只含**本次真的写进去**的键（changed/grown/shrunk 不在内）⇒ 写后核对不会把保留的旧 digest 判成错
     dup = con.execute("SELECT count(*)-count(DISTINCT (freq, trade_date)) FROM %s"
                       % table).fetchone()[0]

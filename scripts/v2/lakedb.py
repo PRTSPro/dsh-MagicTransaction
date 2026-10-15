@@ -247,11 +247,18 @@ def notify_backup() -> bool:
     try:
         if not MD_TOOLS.exists():
             return False
+        # 🔴 2026-10-15 质检夜修：**挂钩必须节流**（原实现不带 `--min-interval` ⇒ 缺省 0 ⇒ 不节流）。
+        #    实测事故：21:07~22:59 连出 **6 份 `_COMPLETE=False`** 的快照，且 **3 个 backup 进程同时在跑**；
+        #    而单份快照本身要 1+ 小时（文件数 **207,866**，主因是 `parquet_v2\raw\` 原始层 68,781 份）
+        #    ⇒ 后一份还没跑完后一份又起 ⇒ **永远跑不完、备份实质停摆**（最近一份完整快照停在 21:06）。
+        #    缺省 **240 分钟**：给单份快照留足时间；`ADATA_BACKUP_MIN_INTERVAL` 可覆盖（分钟）。
+        #    ⚠️ 这与"计划任务 `backup hook install --every 120`"是两条独立节流，二者叠加。
+        _mi = os.environ.get("ADATA_BACKUP_MIN_INTERVAL", "240").strip() or "240"
         flags = 0
         if os.name == "nt":
             flags = 0x00000008 | 0x00000200 | 0x08000000  # DETACHED|NEW_GROUP|NO_WINDOW
         subprocess.Popen(
-            [str(MD_TOOLS), "backup", "auto"],
+            [str(MD_TOOLS), "backup", "auto", "--min-interval", _mi],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

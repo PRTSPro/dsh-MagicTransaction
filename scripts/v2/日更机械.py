@@ -11,7 +11,9 @@ r"""日更机械 —— **确定性步骤的编排器**（挂 Windows 计划任�
 因此它不会成为"第二套口径"——某步逻辑变了，改的还是那个脚本。
 
 依赖链与失败语义（这是编排器的全部价值）：
-  · `deps` 里的任一步失败 ⇒ 本步 **skipped**（不跑），但**独立分支继续**
+  · `deps` 里的任一步失败 ⇒ 本步 **skipped**（不跑），但**独立分支继续**；
+    写成 `~X` 的是**软依赖** —— 上游只要**执行过**就放行（rc 不论），用于"**部分失败**不该连累下游"
+    （判定正本 `unmet_deps()`；用例：`research` 的 `r2` 对 `r1`，见其注释）
     （例：A 股分钟链断了，加密/ETF/公告照样跑完 —— 它们与本链无依赖）；
   · `critical=True` 的步骤失败 ⇒ 整轮 rc=1 且**跳过所有下游**（依赖链 fail-closed）；
   · 每步独立超时（`timeout_s`），超时按失败计（不留僵尸进程）。
@@ -947,7 +949,11 @@ def build_steps(phase: str, day: str, today: str):
     if phase == "research":
         return [
             ("r1", "研报日更（含补漏）", P("落地", "研报日更.py") + ["--补漏"], [], True, 2400),
-            ("r2", "研报汇总", P("落地", "研报汇总.py") + ["--date", today], ["r1"], True, 900),
+            # `~r1` = **软依赖**（2026-10-15 质检夜修，IMP-20261014-07）：r1 只要**执行过**就放行
+            #   （rc 不论）。起因：r1 的"**部分失败**"（78 篇里 3 篇 PDF 抽取失败 ⇒ rc=1）被当成
+            #   **整步失败** ⇒ r2/r3 整段跳过 ⇒ **当天研报派生表与质检结果都缺**（10-13/14/15 连续复发，
+            #   每次都靠手工补跑 r2+r3）。整轮仍 FAIL（r1 的 critical 不变）⇒ 失败可见，只是不再连累下游。
+            ("r2", "研报汇总", P("落地", "研报汇总.py") + ["--date", today], ["~r1"], True, 900),
             ("r3", "研报质检", Q("研报质检.py"), ["r2"], False, 600),
         ]
     if phase == "rawbackfill":
@@ -994,6 +1000,22 @@ def build_steps(phase: str, day: str, today: str):
         ("9",   "⑨整仓快照", [MDT, "backup", "snapshot"], ["4", "5", "7", "8e"], False, 3600),
         ("9b",  "⑨b lake 维护", [MDT, "lake-maintain", "--key", "all"], ["9"], False, 1800),
     ]
+
+
+def unmet_deps(deps: list, failed: set) -> list:
+    """依赖判定：返回**未满足**的依赖列表（硬依赖里失败的那些）。
+
+    🔴 **硬/软两档**（2026-10-15 质检夜修，IMP-20261014-07）：
+      · `"X"`  = **硬依赖** —— 上游 X 失败 ⇒ 本步 `skipped`（对应**整步失败**：源全挂，下游跑了也没用）；
+      · `"~X"` = **软依赖** —— 上游 X 只要**执行过**就放行，rc 不论（对应**部分失败**：
+        主体成功、少数项失败 ⇒ 下游应继续，失败项另行登记）。
+
+    起因（实测，连续 3 天复发）：`research` 的 `r1` **部分失败**（78 篇里 3 篇 PDF 抽取失败）⇒ rc=1
+    ⇒ 被当成整步失败 ⇒ `r2`（派生）/`r3`（质检）整段跳过 ⇒ **当天研报派生表与质检结果都缺**
+    （门禁「研报域」R5 连续判红），每次都靠手工补跑。改软依赖后整轮**仍 FAIL**（`r1` 的 critical 不变）
+    ⇒ 失败可见，只是不再连累下游。
+    """
+    return [d for d in deps if not d.startswith("~") and d in failed]
 
 
 def run_step(st: tuple, env: dict):
@@ -1189,9 +1211,21 @@ def _selftest() -> int:
             empty.append(ph)
             continue
         ids = {s[0] for s in st}
-        bad += [(ph, s[0], d) for s in st for d in s[3] if d not in ids]
+        # ⚠️ 软依赖写成 `~X` ⇒ 校验前必须剥掉前缀，否则 `~r1` 会被误报成"指向不存在的步"
+        bad += [(ph, s[0], d) for s in st for d in s[3] if d.lstrip("~") not in ids]
     chk("5 个 phase 都能构建出步骤", not empty, empty)
     chk("各 phase 的 deps 全部指向存在的步", not bad, bad)
+
+    # ③b 软依赖语义（2026-10-15 加，IMP-20261014-07）—— 走纯函数，能红
+    chk("硬依赖失败 ⇒ 判为 unmet（下游跳过）", unmet_deps(["a", "b"], {"a"}) == ["a"],
+        unmet_deps(["a", "b"], {"a"}))
+    chk("软依赖 `~a` 上游失败 ⇒ 仍放行（部分失败不连累下游）", unmet_deps(["~a"], {"a"}) == [],
+        unmet_deps(["~a"], {"a"}))
+    chk("软依赖不掩盖硬依赖", unmet_deps(["~a", "b"], {"a", "b"}) == ["b"],
+        unmet_deps(["~a", "b"], {"a", "b"}))
+    _rdeps = {s[0]: s[3] for s in build_steps("research", "20260101", "2026-01-01")}
+    chk("research 的 r2 对 r1 是软依赖（否则 r1 部分失败会跳过派生）", "~r1" in _rdeps.get("r2", []),
+        _rdeps.get("r2"))
 
     # ④ 交易日解析（机械层所有 --date 的来源）
     d = latest_fact_day()
@@ -1787,7 +1821,7 @@ def main() -> int:
             results.append({"id": sid, "name": name, "rc": None, "state": "skipped(人工)",
                             "elapsed_s": 0.0, "tail": []})
             continue
-        unmet = [d for d in deps if d in failed]
+        unmet = unmet_deps(deps, failed)
         if unmet:
             results.append({"id": sid, "name": name, "rc": None,
                             "state": f"skipped(上游失败 {','.join(unmet)})", "elapsed_s": 0.0, "tail": []})
