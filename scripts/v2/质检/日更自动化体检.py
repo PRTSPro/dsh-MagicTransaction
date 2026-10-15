@@ -12,7 +12,12 @@ r"""日更自动化体检 —— 定时任务"还在不在 + 还跑不跑得动"
   ② `md_tools` 的六个被引用子命令可用（`--help` rc=0）；
   ③ `run_all.py` 支持提示里用到的 `--only` / `--no-archive`；
   ④ DSH 任务存储里**确实挂着**两个 cron（表达式 + 时区 + sessionId 非空）；
-  ⑤ 两个任务的 prompt 里引用的脚本路径**逐个存在**（防"任务在、命令已失效"）。
+  ⑤ 两个任务的 prompt 里引用的脚本路径**逐个存在**（防"任务在、命令已失效"）；
+  ⑤b-2 独立任务的**内容点名**（`TASK_REQUIRED`）；⑤b **关键参数覆盖**（`STEP_REQUIRED`）；
+  ⑥ 配方步骤被**载体**（任务提示 + 机械脚本源码）覆盖；
+  ⑦ **8 个 Windows 机械任务在挂且 phase 参数对**；
+  ⑧ **写锁优先级接口在**且**载体一致**（`日更机械.py --help` 可跑且列出 `--priority`/`--yield-max`/
+    `--with-lock`；机械任务的 `/TR` **不许**给自己写 `--priority >0`）—— 2026-10-15 加。
 
 跑法：%PY% E:\A-data\scripts\v2\质检\日更自动化体检.py [--json]
 退出码：0 全过 / 1 有不过（每项 FAIL 都给出修法）。
@@ -397,6 +402,39 @@ def main() -> int:
     info["win_task_bad"] = win_bad
     info["win_task_query_failed"] = win_qfail
 
+    # ⑧ **写锁优先级接口 + 载体一致**（2026-10-15 加 —— 只加判据，不动上面任何口径）
+    #
+    # 为什么需要：写锁改成"优先级 + FIFO 排队 + 让路"之后，**能不能声明优先级**本身就是一条
+    # 载体判据 ——
+    #   ① 接口必须在且**可发现**：`--help` 得能跑出来并列出 `--priority`/`--yield-max`/`--with-lock`，
+    #      否则任务与别的脚本没法知道该怎么声明优先级（写了也不生效 ⇒ 静默降级）。
+    #      ⚠️ 实测价值：首次加这条判据时 `--help` **就是坏的** —— `--ignore-memory` 的 help 里
+    #      `85% 红线` 的 `%` 没转义成 `%%`，argparse 做 `%` 格式化时抛
+    #      `ValueError: unsupported format character`（rc=1）。潜伏至今没人发现，**因为没有判据跑它**
+    #      （同「原始层自检从不执行」「因子域 --full 从不执行」那一族）。
+    #   ② 载体不许反向漂移：机械层必须**一律最低**（不写 = 缺省 0）。若哪个 Windows 任务的 /TR
+    #      被写成 `--priority >0`，机械层就会去抢高优先级写方（如 03:00 复盘会话）的道 —— 判红。
+    mech_py = ROOT / "scripts" / "v2" / "日更机械.py"
+    hp_rc, hp_txt = _run([str(PY), str(mech_py), "--help"])
+    lock_bad: list[str] = []
+    if hp_rc != 0:
+        lock_bad.append("`日更机械.py --help` rc=%d（接口不可发现 ⇒ 任务/脚本无从声明优先级）" % hp_rc)
+    for flag in ("--priority", "--yield-max", "--with-lock"):
+        if flag not in hp_txt:
+            lock_bad.append("`--help` 未列出 %s（写锁优先级参数被删/改名 ⇒ 传了也不生效）" % flag)
+    prio_decl: dict[str, int] = {}
+    for name, tr in win.items():
+        mm = re.search(r"--priority\s+(-?\d+)", tr or "")
+        if not mm:
+            continue                      # 不写 = 缺省 0 = 最低，正确（不动判定口径）
+        prio_decl[name] = int(mm.group(1))
+        if int(mm.group(1)) > 0:
+            lock_bad.append("%s：/TR 把机械层优先级写成 %s（>0）—— 机械层必须最低，"
+                            "否则它会抢高优先级写方（复盘会话等）的道" % (name, mm.group(1)))
+    if lock_bad:
+        fails.append("⑧ 写锁优先级接口/载体不一致：\n     " + "\n     ".join(lock_bad))
+    info["lock_priority"] = {"help_rc": hp_rc, "declared_in_tasks": prio_decl, "bad": lock_bad}
+
     if as_json:
         print(json.dumps({"ok": not fails, "schema": 1, "data": info, "failures": fails},
                          ensure_ascii=False, indent=1))
@@ -424,6 +462,13 @@ def main() -> int:
             _hit = any(b.startswith(_n + "：") for b in _wbad)
             _mark = "✗" if _hit else ("✓" if _tr else "✗")
             print("     %s %s｜%s" % (_mark, _n, (_tr or "未挂载（或查不到）")[:72]))
+        # ⑧ 写锁优先级接口（2026-10-15）——同 ⑦ 的理由：判据必须**可见**，别只活在源码里
+        _lp = info.get("lock_priority") or {}
+        print("  ⑧ 写锁优先级接口（--priority/--yield-max/--with-lock）：%s"
+              % ("在" if not (_lp.get("bad") or []) else "有 %d 处不合格" % len(_lp.get("bad") or [])))
+        print("     机械任务 /TR 显式声明的优先级：%s（不写 = 缺省 0 = 最低，正确）"
+              % (", ".join("%s=%d" % (k, v) for k, v in (_lp.get("declared_in_tasks") or {}).items())
+                 or "无"))
         print("判读：%s%s" % ("PASS" if not fails else "FAIL",
                             "" if not fails else "（%d 项，见下）" % len(fails)))
         for f in fails:

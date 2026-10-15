@@ -27,16 +27,26 @@ CLI：
   %PY% scripts\v2\日更机械.py --only 4,5,5g  # 只跑指定步（单步重跑用）
   %PY% scripts\v2\日更机械.py --skip 9,9b    # 跳过指定步（快照很慢时）
   %PY% scripts\v2\日更机械.py --status 5     # 看最近 5 次执行台账
-退出码：0 全成功 / 1 有失败或超时 / 2 bad_args
+写锁（2026-10-15 加：优先级 / FIFO 排队 / 让路，口径见下方「写锁」一节）：
+  %PY% scripts\v2\日更机械.py --plan                       # 可见锁策略（仲裁规则/缺省值/回收判据）
+  %PY% scripts\v2\日更机械.py --phase main --priority 0    # 声明写方优先级（整数，越大越优先；缺省 0）
+  %PY% scripts\v2\日更机械.py --phase rawbackfill --yield-max 600   # 让路上限（秒/轮）
+  %PY% scripts\v2\日更机械.py --with-lock --priority 100 -- <命令…>  # 高优先级写方（如 03:00 复盘会话）
+  %PY% scripts\v2\日更机械.py --lock-probe 名字 --priority 5 --hold 3 [--json]   # 写锁诊断/自检
+退出码：0 全成功 / 1 有失败或超时 / 2 bad_args / 3 等不到空闲或让路失败（本轮不写库）
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
+import threading
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -44,8 +54,12 @@ ROOT = Path(r"E:\A-data")
 PY = str(ROOT / ".venv" / "Scripts" / "python.exe")
 MDT = str(ROOT / "scripts" / "md_tools" / "target" / "release" / "md_tools.exe")
 STRAT = str(ROOT / "scripts" / "md_tools" / "target" / "release" / "strategy.exe")
-STATE = ROOT / "_state" / "日更"
+# 锁与票据的落点（**沿用既有约定位置** `_state\日更\`，只多一个 `.mech.queue\` 放等待票据）。
+# `ADATA_MECH_STATE` 只为**自检/演练**换目录用（产线不设，缺省就是 `_state\日更`）——
+# 自检要真起两个进程抢锁，绝不能去抢产线那把锁。
+STATE = Path(os.environ.get("ADATA_MECH_STATE") or (ROOT / "_state" / "日更"))
 LOCK = STATE / ".mech.lock"          # 写锁（硬约束 4：同一时刻只能有一个机械层在写库）
+QUEUE = STATE / ".mech.queue"        # 等待票据目录（一个等待者一个 JSON；**等待者不持锁**）
 
 # ══════════════════════════════════════════════════════════════════════════════
 # 编排总表（2026-10-14 老板定："统一好、安排好"）
@@ -186,22 +200,6 @@ def writer_hit(cmd: str) -> str | None:
     return None
 
 
-def wait_writers_free(max_wait_s: int, quiet: bool = False) -> tuple[bool, list[tuple[int, str]]]:
-    """等别的写方退出（轮询 20s）。→ (是否空闲, 最后看到的写方)。"""
-    t0 = time.time()
-    last: list[tuple[int, str]] = []
-    while True:
-        last = other_writer_running()
-        if not last:
-            return True, []
-        if time.time() - t0 >= max_wait_s:
-            return False, last
-        if not quiet:
-            print(f"  ⏳ 检测到别的日更写方在跑：{_fmt_busy(last)} —— 等待中"
-                  f"（{int(time.time() - t0)}s / 上限 {max_wait_s}s）", flush=True)
-        time.sleep(20)
-
-
 def summarize(results: list) -> tuple[str, list, list, list]:
     """→ (verdict, failed_any, hard, warn)。
 
@@ -265,43 +263,487 @@ def _pid_alive(pid: int) -> bool:
         return True
 
 
-def acquire_lock(phase: str) -> tuple[bool, str]:
-    """**文件锁**（硬约束 4 的 fail-closed 守卫）→ (是否拿到, 说明)。
+# ══════════════════════════════════════════════════════════════════════════════
+# 写锁：优先级 / FIFO 排队 / 让路（2026-10-15 重构，老板明确要求）
+#
+# 为什么重构（**实测证据**，不是设想）：
+#   · 旧实现 = **轮询式互斥、无优先级、无排队**：循环里只有"看有没有别人在跑、有就继续等"，
+#     没有队列、没有 tie-break ⇒ 两个编排同时跑就**互等**。2026-10-14 实测（工作区\
+#     期货链路修复_20261014\交接工单_20261014.md §6.2）：23:00 的 DSH 质检会话相隔 4 分钟
+#     并发拉起 `--phase research` 与 `--phase main`，两条日志里**各自把对方列成写方**
+#     （research: "写方：日更机械.py(pid=3032)"；main: "写方：日更机械.py(pid=6692)"），
+#     双双跑到 2400s 上限，各写一份 `_busy.json`（23:41:59 / 23:46:04）⇒ **两个 rc=3、什么都没干**；
+#     17:00 那轮整日日更 rc=1 也是同一族（日志里等 114 次、从未 finish）。
+#     当晚（23:50）的补丁只把"编排器自己的进程名"从写方表里摘掉（确实不再循环等待），
+#     **根因没解**：等还是"原地轮询"，没有排队、没有优先级、没有 tie-break。
+#   · 新需求（老板 2026-10-15）：**优先级** —— 凌晨 03:00 起的复盘会话用自己的写操作时，
+#     机械 phase 必须**让路**而不是和它抢；但让路**必须有上限**（补拉任务不能因为复盘跑 4 小时
+#     彻底饿死）——超限就明确"让路失败/稍后再试"并**如实留痕**，不许静默挂死、也不许 rc=0 假装做完。
+#
+# 设计（三条不变量）：
+#   ① **等待者不持锁**：等待只写自己的票据（`.mech.queue\q_*.json` 一个 JSON），不碰锁文件
+#      ⇒ 不存在"互相持有对方要的东西"⇒ **死锁在结构上不可能**（不是靠超时兜住的）；
+#   ② **锁是权威 + 原子获取**：`os.open(..., O_CREAT|O_EXCL)` 抢占（旧实现是 `write_text`，
+#      后写者覆盖先写者 —— 那不是互斥，只是"最后写的人赢"），持锁者每 60s 写心跳
+#      （长轮不会被误判成残锁：main 一轮墙钟可超 2h，旧实现 2h 后就允许别人合法抢锁）；
+#   ③ **可解释**：每次"为什么在等 / 为什么放弃"都打印 **阻塞方是谁 + 优先级多少 + 心跳多久没动 +
+#      按哪条判据回收 + 花的是哪本预算**（等待预算 `--wait-writers` vs 让路预算 `--yield-max`）。
+#
+# 仲裁规则（纯函数 `decide()` —— 自检直接钉死它，改坏必红）：
+#   · **有效持有者存在**：持有者优先级**严格高于**我 ⇒ `yield`（让路，花让路预算）；
+#     否则 ⇒ `wait`（排队等，花等待预算，语义与旧 `--wait-writers` 一致）。
+#     ⚠️ **持锁者从不被抢占** —— 抢的是**等待者之间的次序**，不是正在跑的写方
+#     （与硬约束 4「被锁时不杀他人进程」同一纪律；也让"让路"永远不会造成两个写方并发）。
+#   · **无有效持有者（或被回收）**：**队首**才能取锁；排序键 = (优先级↓, 入队时刻↑, pid↑)
+#     ⇒ 高优先级可**超车等待中的**低优先级等待者；同优先级 **FIFO（先到先得）**。
+#   · **回收判据**（两条决定性 + 一条只告警）：
+#     ① 持有者 pid **已不存在** ⇒ 立刻回收（进程都没了，无争议）；
+#     ② 持有者 pid 还在、但**心跳停了超过 `HOLDER_MAX_S`（7200s = 沿用旧 2h 上限）** ⇒ 回收
+#        （进程还在但不再推进 = 卡死；心跳由持锁线程刷新，正常长轮不会被回收）；
+#     ③ 心跳停了但**未到** `HOLDER_MAX_S` ⇒ **只告警、不回收**（可能是超长子进程或机器卡住，
+#        这时抢锁会造出两个写方 —— 宁可继续等，宁可让上层等到超时如实报）。
+#   · **饥饿有界**：让路预算 `--yield-max`（缺省 600s/轮，老板要求"建议 ≤10 分钟/轮"）用尽
+#     ⇒ 放弃本轮、记 `YIELD_FAILED(让路失败，稍后再试)` + rc=3（**不是 rc=0、也不是永久挂**）；
+#     等待预算 `--wait-writers`（缺省 2400s，沿用旧值）用尽 ⇒ 记 `SKIP(busy)` + rc=3（旧行为不变）。
+# ══════════════════════════════════════════════════════════════════════════════
 
-    为什么必须加（2026-10-14 实测事故）：进程表扫描在"由 schtasks 启动的会话"里会失败，
-    而原实现**失败即放行**（fail-open）⇒ 09:00 的 `--phase crypto` 与 08:29 的 main 实例
-    **并发写同一 lake**，报 `_duckdb.TransactionException: cannot rollback - no transaction is active`。
-    ⇒ 现在改成**文件锁为主 + 进程表为辅**：锁不依赖任何外部命令，能拿到就说明"只有我在跑"。
-    残锁处理：pid 不活、或超过 2 小时 ⇒ 视为残锁清掉（崩溃不会永久堵死）。
+HEARTBEAT_S = 60          # 持锁期间心跳间隔（秒）
+HOLDER_MAX_S = 7200       # 心跳停多久算"持锁者卡死"（沿用旧 2h 上限，但从"最后一次心跳"起算）
+TICKET_TTL = 1800         # 等待票据多久没心跳算僵尸（秒）
+POLL_S = 20               # 轮询间隔（沿用旧 20s）
+DEFAULT_WAIT_S = 2400     # 等待预算缺省（= 旧 --wait-writers 缺省）
+DEFAULT_YIELD_S = 600     # 让路预算缺省（老板："让路必须有上限，建议 ≤10 分钟/轮"）
+
+
+def _now() -> float:
+    return time.time()
+
+
+def _atomic_write_json(path: Path, obj: dict) -> None:
+    """原子落盘（tmp + os.replace）—— 读者永不看到半截 JSON（旧实现是就地 write_text）。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + f".tmp{os.getpid()}")
+    tmp.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def read_holder() -> dict | None:
+    """读锁文件 → dict（附 `_mtime`）；不存在 → None；坏 JSON → `{"_malformed": True, ...}`。"""
+    if not LOCK.exists():
+        return None
+    try:
+        st = LOCK.stat()
+    except OSError:
+        # stat 与读取之间被删/换手 ⇒ 当作"此刻无锁"，交给 try_claim 的 O_EXCL 定胜负
+        return None
+    try:
+        d = json.loads(LOCK.read_text(encoding="utf-8"))
+        if not isinstance(d, dict):
+            raise ValueError("not a dict")
+    except Exception:                                               # noqa: BLE001
+        return {"_malformed": True, "_mtime": st.st_mtime}
+    d["_mtime"] = st.st_mtime
+    return d
+
+
+def _pid_alive_default(pid: int) -> bool:
+    return _pid_alive(pid)
+
+
+def holder_reclaimable(h: dict | None, now: float | None = None, alive=None) -> tuple[bool, str]:
+    """锁**可回收**吗 → (可否, 原因)。**纯函数**（`alive`/`now` 可注入 ⇒ 自检不用真进程、不用真等）。
+
+    判据（与本节头部注释同一口径，改这里必须同步自检）：
+      · 无锁文件 ⇒ 可（"无持有者"）；
+      · 坏 JSON：刚写 300s 内的**不回收**（可能正被原子写入/被杀在半路），更久才回收；
+      · pid ≤ 0 或**已不存在** ⇒ 可（判据①）；
+      · pid 存活但**心跳停 > HOLDER_MAX_S** ⇒ 可（判据②）；
+      · 其余 ⇒ 不可（含"心跳刚停但未到上限"的**告警档**：只告警不抢，见 `holder_text()`）。
     """
+    now = _now() if now is None else now
+    alive = _pid_alive_default if alive is None else alive
+    if h is None:
+        return True, "无持有者"
+    if h.get("_malformed"):
+        age = now - float(h.get("_mtime") or 0)
+        if age > 300:
+            return True, f"锁文件损坏且已 {int(age)}s 未更新"
+        return False, f"锁文件损坏（{int(age)}s 前刚写，可能正在换手）"
+    pid = int(h.get("pid") or 0)
+    if pid <= 0:
+        return True, "锁文件无有效 pid"
+    if not alive(pid):
+        return True, f"持有者 pid={pid} 已不存在"
+    hb = float(h.get("hb") or h.get("t") or 0)
+    stalled = (now - hb) if hb else 1e9
+    if stalled > HOLDER_MAX_S:
+        return True, f"持有者 pid={pid} 心跳已停 {int(stalled)}s（>{HOLDER_MAX_S}s 上限）"
+    return False, f"持有者 pid={pid} 存活（心跳 {int(stalled)}s 前）"
+
+
+def holder_text(h: dict | None, now: float | None = None, alive=None) -> str:
+    """人读一行：谁持锁 · 优先级 · 持了多久 · 心跳多久前（含"心跳停但未到回收线"的告警）。"""
+    if h is None:
+        return "无持有者"
+    now = _now() if now is None else now
+    alive = _pid_alive_default if alive is None else alive
+    pid = int(h.get("pid") or 0)
+    hb = float(h.get("hb") or h.get("t") or 0)
+    held = now - float(h.get("t") or hb or now)
+    txt = (f"{h.get('name') or h.get('phase') or '?'}(pid={pid}, prio={int(h.get('priority') or 0)})"
+           f" 持锁 {int(held)}s · 心跳 {int(now - hb) if hb else '?'}s 前")
+    bad, why = holder_reclaimable(h, now, alive)
+    if bad:
+        return txt + f" ⇒ 可回收（{why}）"
+    stalled = (now - hb) if hb else 1e9
+    if stalled > HEARTBEAT_S * 3:
+        txt += f" ⚠️ 心跳已停 {int(stalled)}s（未到回收线 {HOLDER_MAX_S}s，按纪律不抢）"
+    return txt
+
+
+def _blocker_text(blocker, now: float | None = None, alive=None) -> str:
+    """阻塞方人读（持有者 / 队首等待者 / 非锁感知的外部写方）。"""
+    if not blocker:
+        return "无"
+    if blocker.get("kind") == "external":
+        return "外部写方（非锁感知）：" + (_fmt_busy(blocker.get("items") or []) or "?")
+    if "enqueued" in blocker:                       # 队首票据
+        return (f"队首 {blocker.get('name')}(pid={blocker.get('pid')}, "
+                f"prio={int(blocker.get('priority') or 0)}, "
+                f"早 {int((now or _now()) - float(blocker.get('enqueued') or 0))}s 入队)")
+    return holder_text(blocker, now, alive)
+
+
+def _blocker_json(blocker) -> dict | None:
+    """阻塞方落台账（**留痕**：谁把我挡住、它什么优先级）。"""
+    if not blocker:
+        return None
+    if blocker.get("kind") == "external":
+        return {"kind": "external", "items": [[p, n] for p, n in (blocker.get("items") or [])]}
+    return {k: blocker.get(k) for k in ("pid", "name", "phase", "priority", "enqueued", "t", "hb")
+            if k in blocker}
+
+
+def _ticket_live(t: dict, now: float, alive) -> bool:
+    """票据还算"活的等待者"吗：pid 在 + 心跳不超过 TICKET_TTL。"""
+    pid = int(t.get("pid") or 0)
+    if pid <= 0 or not alive(pid):
+        return False
+    return (now - float(t.get("hb") or t.get("enqueued") or 0)) <= TICKET_TTL
+
+
+def read_queue(now: float | None = None, alive=None, prune: bool = True) -> list[dict]:
+    """读等待票据 → 列表（附 `_path`）。顺手清**明确已死**的票据（pid 不存在 / 心跳过期）。
+
+    ⚠️ 只清死票据：清错一个活等待者会把它挤到队尾甚至让它永远等 —— FIFO 的公平性靠这条。
+    """
+    now = _now() if now is None else now
+    alive = _pid_alive_default if alive is None else alive
+    out: list[dict] = []
+    if not QUEUE.exists():
+        return out
+    for f in sorted(QUEUE.glob("q_*.json")):
+        d = None
+        try:
+            d = json.loads(f.read_text(encoding="utf-8"))
+        except Exception:                                           # noqa: BLE001
+            try:                                                    # 坏票据：按 mtime 给 300s 宽限
+                if now - f.stat().st_mtime > 300:
+                    f.unlink()
+            except OSError:
+                pass
+            continue
+        if not isinstance(d, dict):
+            continue
+        d["_path"] = str(f)
+        if not _ticket_live(d, now, alive):
+            if prune:
+                try:
+                    f.unlink()
+                except OSError:
+                    pass
+            continue
+        out.append(d)
+    return out
+
+
+def decide(me: dict, holder: dict | None, queue: list[dict],
+           now: float | None = None, alive=None) -> tuple[str, dict | None, str]:
+    """**仲裁（纯函数）** → (动作, 阻塞方, 原因)。动作 ∈ {take, wait, yield}。
+
+    · `take`  = 按规程该由我拿锁（无有效持有者，且我是队首）
+    · `yield` = 阻塞方**严格高于**我的优先级 ⇒ 让路（花**让路预算**）
+    · `wait`  = 阻塞方同/低于我 ⇒ 排队等（花**等待预算**）
+
+    为什么抽成纯函数（学 2026-10-14 的教训 `writer_hit()`）："谁该先走"必须能被**直接断言** ——
+    死锁那一族 bug 全是"看着判了、其实没判"，只能靠负例把它钉死。
+    """
+    now = _now() if now is None else now
+    alive = _pid_alive_default if alive is None else alive
+    my_prio = int(me.get("priority") or 0)
+    if holder is not None:
+        bad, _ = holder_reclaimable(holder, now, alive)
+        if not bad:
+            if (int(holder.get("pid") or 0) == int(me.get("pid") or 0)
+                    and (not holder.get("token") or holder.get("token") == me.get("token"))):
+                return "take", None, "已持锁（本进程重入）"          # 幂等：自己就是持有者
+            hp = int(holder.get("priority") or 0)
+            if hp > my_prio:
+                return "yield", holder, f"持有者优先级 {hp} > 本进程 {my_prio} ⇒ 让路"
+            return "wait", holder, f"持有者优先级 {hp} ≤ 本进程 {my_prio}（同/低优先级不抢占持有者）"
+        # 可回收 ⇒ 当"无持有者"处理（摘锁交给 try_claim，那里靠 O_EXCL 定胜负）
+    live = [t for t in queue if int(t.get("pid") or 0) != int(me.get("pid") or 0)
+            or t.get("token") == me.get("token")]
+    live = [t for t in live if _ticket_live(t, now, alive)]
+    if not live:
+        return "take", None, "无有效持有者、也没有别的等待者"
+    head = min(live, key=lambda t: (-int(t.get("priority") or 0),
+                                    float(t.get("enqueued") or 0), int(t.get("pid") or 0)))
+    if int(head.get("pid") or 0) == int(me.get("pid") or 0):
+        return "take", None, "队首（排序键 = 优先级↓ / 入队时刻↑）"
+    if int(head.get("priority") or 0) > my_prio:
+        return "yield", head, (f"队首优先级 {int(head.get('priority') or 0)} > 本进程 {my_prio}"
+                               f" ⇒ 超车等待中的低优先级（{head.get('name')}）")
+    return "wait", head, (f"队首 {head.get('name')}(prio={int(head.get('priority') or 0)}, "
+                          f"pid={head.get('pid')}) 先入队 ⇒ 同/低优先级按 FIFO 等")
+
+
+def _make_me(name: str, phase: str | None = None, priority: int = 0) -> dict:
+    """本进程的锁身份（ticket 与 holder 共用同一份字段；token 用来防"心跳刷新到别人的锁上"）。"""
+    t = _now()
+    return {"pid": os.getpid(), "name": name, "phase": phase or name,
+            "priority": int(priority), "token": uuid.uuid4().hex,
+            "enqueued": t, "hb": t}
+
+
+def try_claim(me: dict, alive=None, now: float | None = None) -> tuple[bool, str]:
+    """按规程**原子**抢锁 → (成功?, 说明)。调用方负责"该不该抢"（见 `decide()`）。
+
+    · 有效持有者 ⇒ 不抢（返回原因）；
+    · 可回收 ⇒ **复核内容未变再删**（防误删刚刚换手的新锁），随后仍靠 `O_EXCL` 定胜负
+      —— 两个进程同时摘残锁也不会双持（只有一个能建成新锁）。
+    """
+    now = _now() if now is None else now
+    alive = _pid_alive_default if alive is None else alive
+    h = read_holder()
+    if h is not None:
+        bad, why = holder_reclaimable(h, now, alive)
+        if not bad:
+            return False, why
+        h2 = read_holder()
+        if h2 is not None and (h2.get("pid"), h2.get("token")) == (h.get("pid"), h.get("token")):
+            try:
+                LOCK.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as e:                                    # noqa: BLE001
+                return False, f"残锁摘除失败：{e}"
     STATE.mkdir(parents=True, exist_ok=True)
-    if LOCK.exists():
-        pid, started = 0, 0.0
-        try:
-            d = json.loads(LOCK.read_text(encoding="utf-8"))
-            pid, started = int(d.get("pid", 0)), float(d.get("t", 0))
-        except Exception:                                           # noqa: BLE001
+    try:
+        fd = os.open(str(LOCK), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        return False, "被别人抢先（O_EXCL：同一瞬间只有一个能建成）"
+    except OSError as e:                                            # noqa: BLE001
+        return False, f"建锁失败：{e}"
+    doc = {**me, "t": now, "hb": now,
+           "t_iso": datetime.fromtimestamp(now).isoformat(timespec="seconds"),
+           "host": os.environ.get("COMPUTERNAME", "")}
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(doc, ensure_ascii=False))
+    except OSError as e:                                            # noqa: BLE001
+        try:                                                        # 写失败别留个空锁堵住别人
+            LOCK.unlink()
+        except OSError:
             pass
-        age = time.time() - started if started else 1e9
-        if pid and age < 7200 and _pid_alive(pid):
-            return False, f"锁被 pid={pid} 持有（已 {int(age / 60)} 分钟）"
-        try:
-            LOCK.unlink()                                           # 残锁 ⇒ 清掉
-        except Exception:                                           # noqa: BLE001
-            pass
-    LOCK.write_text(json.dumps({"pid": os.getpid(), "t": time.time(), "phase": phase},
-                               ensure_ascii=False), encoding="utf-8")
+        return False, f"写锁失败：{e}"
     return True, ""
 
 
-def release_lock() -> None:
-    """只在锁**是自己持有**时删（防止误删别人的锁）。"""
+def acquire_lock(phase: str, priority: int = 0, name: str | None = None) -> tuple[bool, str]:
+    """**单次**取锁尝试（老接口，语义不变：拿到/没拿到 + 原因）。
+
+    为什么保留：`--self-test` ⑥ 用它钉"排他性"（同进程重复获取必须失败）；
+    编排器主流程走 `acquire_queued()`（带优先级 + FIFO 排队的版本）。
+    为什么必须加锁（2026-10-14 实测事故）：进程表扫描在"由 schtasks 启动的会话"里会失败，
+    而原实现**失败即放行**（fail-open）⇒ 09:00 的 `--phase crypto` 与 08:29 的 main 实例
+    **并发写同一 lake**，报 `_duckdb.TransactionException: cannot rollback - no transaction is active`
+    ⇒ 锁不依赖任何外部命令，能拿到就说明"只有我在跑"（进程表只作辅助，抓非锁感知写方）。
+    """
+    return try_claim(_make_me(name or phase, phase, priority))
+
+
+def release_lock(token: str | None = None) -> bool:
+    """只在锁**确是自己**持有时删（pid + token 双核对；无 token 的老锁退化为只看 pid）。"""
+    h = read_holder()
+    if not h or h.get("_malformed"):
+        return False
+    if int(h.get("pid") or 0) != os.getpid():
+        return False
+    if token and h.get("token") and h.get("token") != token:
+        return False                                                # 已被换手 ⇒ 别删别人的锁
     try:
-        d = json.loads(LOCK.read_text(encoding="utf-8"))
-        if int(d.get("pid", 0)) == os.getpid():
-            LOCK.unlink()
-    except Exception:                                               # noqa: BLE001
-        pass
+        LOCK.unlink()
+        return True
+    except OSError:                                                 # noqa: BLE001
+        return False
+
+
+class LockHeartbeat:
+    """持锁期间每 `HEARTBEAT_S` 刷新心跳 → 长轮不会被误判成残锁（旧实现没有心跳）。
+
+    ⚠️ 为什么必须有心跳：`main` 一轮墙钟可超 2h（各步超时之和更大），而**旧实现**判残锁用
+    "从持锁起算 > 7200s" ⇒ 活着的长轮会被别人**合法抢走** → 两个写方。心跳把判据换成
+    "从**最后一次心跳**起算"，同样的 2h 上限就只在"进程还在但不推进"时才生效。
+    （同类缺陷在 Rust 侧也有：`backup.rs::AutoLock` 持锁不刷 mtime ⇒ 单次快照 68 分钟就被判陈旧、
+    实测三份快照同时在写 —— 见交接工单 §1.1。）
+    锁被换手/心跳掉了 ⇒ 置 `stolen` 并停（不覆盖别人的锁）。
+    """
+
+    def __init__(self, interval: float = HEARTBEAT_S, token: str | None = None, quiet: bool = False):
+        self.interval = float(interval)
+        self.token = token
+        self.quiet = quiet
+        self.stolen = False
+        self._stop = threading.Event()
+        self._th = threading.Thread(target=self._run, name="mech-lock-hb", daemon=True)
+
+    def start(self) -> "LockHeartbeat":
+        self._th.start()
+        return self
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def _run(self) -> None:
+        while not self._stop.wait(self.interval):
+            if not self.beat():
+                return
+
+    def beat(self) -> bool:
+        """刷一次心跳 → 是否仍由本进程持有（False = 已被换手/心跳停）。"""
+        h = read_holder()
+        if (not h or h.get("_malformed") or int(h.get("pid") or 0) != os.getpid()
+                or (self.token and h.get("token") and h.get("token") != self.token)):
+            self.stolen = True
+            if not self.quiet:
+                print("  ⚠️ 写锁已被换手（心跳停）—— 本进程若仍在写库请立即停手排查", flush=True)
+            return False
+        h = {k: v for k, v in h.items() if not k.startswith("_")}
+        h["hb"] = _now()
+        try:
+            _atomic_write_json(LOCK, h)
+        except OSError:
+            pass
+        return True
+
+
+def pending_higher_priority(priority: int, alive=None, now: float | None = None) -> dict | None:
+    """队首是否有**严格高于我**优先级的等待者 → 该等待者（用于"让路点"，只报名、不抢）。"""
+    now = _now() if now is None else now
+    q = read_queue(now, alive)
+    if not q:
+        return None
+    head = min(q, key=lambda t: (-int(t.get("priority") or 0),
+                                 float(t.get("enqueued") or 0), int(t.get("pid") or 0)))
+    if int(head.get("priority") or 0) > int(priority):
+        return head
+    return None
+
+
+def acquire_queued(name: str, phase: str | None = None, priority: int = 0,
+                   max_wait: int = DEFAULT_WAIT_S, yield_max: int = DEFAULT_YIELD_S,
+                   poll: float = POLL_S, quiet: bool = False, alive=None,
+                   check_external=None) -> dict:
+    """**带优先级 + FIFO 排队的取锁**（编排器主流程用）→ 结果 dict。
+
+    → `{"ok", "kind": acquired|yield_timeout|busy_timeout, "why", "waited", "yielded",
+        "token", "me", "blocker"}`
+
+    · 本函数**先登记票据再排队**（等待者不持锁 ⇒ 死锁不可能）；
+    · 预算两本账：被**更高优先级**挡住时计时进"让路预算"（`yield_max`），
+      同/低优先级挡住时进"等待预算"（`max_wait`，旧 `--wait-writers` 语义不变）；
+    · `check_external` 传 `other_writer_running` ⇒ 还要确认**非锁感知的**外部写方不在跑
+      （那类进程不认锁，只能靠进程表兜；旧实现同样这么干）；
+    · 无论成功失败都撤掉自己的票据（`finally`）。
+    """
+    alive = _pid_alive_default if alive is None else alive
+    me = _make_me(name, phase, priority)
+    STATE.mkdir(parents=True, exist_ok=True)
+    QUEUE.mkdir(parents=True, exist_ok=True)
+    ticket = QUEUE / f"q_{int(me['enqueued'] * 1000):016d}_{os.getpid()}.json"
+    _atomic_write_json(ticket, me)
+    t0, last, yielded, last_print = me["enqueued"], me["enqueued"], 0.0, -1e9
+    blocker, why, action = None, "", ""
+    try:
+        while True:
+            now = _now()
+            action, blocker, why = decide(me, read_holder(), read_queue(now, alive), now, alive)
+            if action == "take":
+                ext = list(check_external() or []) if check_external else []
+                if ext:                                             # 非锁感知写方 ⇒ 让门、不占锁
+                    action = "wait"
+                    blocker = {"kind": "external", "items": ext}
+                    why = f"外部写方（非锁感知，旧口径保留）：{_fmt_busy(ext)}"
+                else:
+                    ok, cw = try_claim(me, alive=alive, now=now)
+                    if ok:
+                        return {"ok": True, "kind": "acquired", "why": why,
+                                "waited": round(now - t0, 1), "yielded": round(yielded, 1),
+                                "token": me["token"], "me": me, "blocker": None}
+                    why = f"取锁未成：{cw}"
+            dt = max(0.0, now - last)
+            last = now
+            if action == "yield":
+                yielded += dt
+            if action == "yield" and yielded >= max(0.0, float(yield_max)):
+                return {"ok": False, "kind": "yield_timeout", "why": why,
+                        "waited": round(now - t0, 1), "yielded": round(yielded, 1),
+                        "token": me["token"], "me": me, "blocker": blocker}
+            if max_wait and (now - t0) >= max_wait:
+                return {"ok": False, "kind": "busy_timeout", "why": why,
+                        "waited": round(now - t0, 1), "yielded": round(yielded, 1),
+                        "token": me["token"], "me": me, "blocker": blocker}
+            if not quiet and (now - last_print) >= 60:
+                last_print = now
+                print(f"  ⏳ {'让路' if action == 'yield' else '排队'}：{why}"
+                      f"｜本进程 prio={me['priority']}｜让路 {int(yielded)}s/{int(yield_max)}s"
+                      f"｜已等 {int(now - t0)}s/{int(max_wait)}s"
+                      f"｜阻塞方：{_blocker_text(blocker, now, alive)}", flush=True)
+            me["hb"] = _now()
+            _atomic_write_json(ticket, me)                          # 票据心跳（僵尸票据靠它过期）
+            time.sleep(poll)
+    finally:
+        try:
+            ticket.unlink()
+        except OSError:
+            pass
+
+
+def write_giveup_record(phase: str, res: dict, day: str = "", steps: list | None = None,
+                        extra: dict | None = None) -> Path:
+    """放弃本轮（让路失败 / 等不到空闲）⇒ **如实留痕**（不是 rc=0 假装做完）。
+
+    文件名沿用旧风格（`机械_<phase>_<stamp>_busy.json`），让路失败另用 `_yield` 后缀 +
+    `YIELD_FAILED(让路失败，稍后再试)` —— 因为它的**处置不同**（等对方结束再跑，而不是"等空闲"）。
+    """
+    STATE.mkdir(parents=True, exist_ok=True)
+    kind = res.get("kind") or "busy_timeout"
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    p = STATE / f"机械_{phase}_{stamp}_{'yield' if kind == 'yield_timeout' else 'busy'}.json"
+    doc = {"schema": 2,
+           "verdict": ("YIELD_FAILED(让路失败，稍后再试)" if kind == "yield_timeout" else "SKIP(busy)"),
+           "started": datetime.now().isoformat(), "day": day, "phase": phase,
+           "steps": steps or [], "elapsed_s": res.get("waited") or 0, "failed": [],
+           "why": res.get("why"),
+           "give_up": {"kind": kind, "reason": res.get("why"),
+                       "waited_s": res.get("waited"), "yielded_s": res.get("yielded"),
+                       "priority": (res.get("me") or {}).get("priority"),
+                       "blocker": _blocker_json(res.get("blocker"))}}
+    if extra:
+        doc.update(extra)
+    _atomic_write_json(p, doc)
+    return p
 
 
 def _fmt_busy(busy) -> str:
@@ -457,11 +899,100 @@ def show_plan() -> int:
     print("机械式 phase（本编排器）：" + " / ".join(PHASES))
     print("  用法：%PY% scripts\\v2\\日更机械.py --phase <phase> [--dry-run] [--only id,id]")
     print("  质检类留在 DSH（判断/定性/报告），机械式一律走本编排器 + Windows 计划任务。")
+    # ── 写锁策略（2026-10-15）：必须**可见**（判据不能只活在源码里，同 ⑦ 那条教训）──
+    print("-" * 96)
+    print("写锁（优先级 / FIFO 排队 / 让路）：")
+    print(f"  载体：{LOCK}（持有者）· {QUEUE}\\q_*.json（等待票据；**等待者不持锁** ⇒ 死锁不可能）")
+    print("  仲裁：优先级↓ 再入队时刻↑（同优先级 FIFO）；**持锁者不被抢占**（不杀他人进程）")
+    print(f"  回收：持有者 pid 不存在 ⇒ 立刻回收 · 心跳停 > {HOLDER_MAX_S}s ⇒ 回收"
+          f" · 心跳停但未到线 ⇒ 只告警（抢 = 两个写方）")
+    print(f"  缺省：priority=0（机械层一律最低）· 等待预算 {DEFAULT_WAIT_S}s · 让路预算 {DEFAULT_YIELD_S}s"
+          f"（超限 ⇒ 「让路失败，稍后再试」rc=3）")
+    print("  高优先级写方（如 03:00 复盘会话）：`--priority 100` 或 "
+          "`--with-lock --priority 100 -- <命令…>`")
+    try:
+        h = read_holder()
+        print("  当前持有者：" + holder_text(h))
+    except Exception as e:                                          # noqa: BLE001
+        print(f"  当前持有者：读锁失败（{type(e).__name__}: {e}）")
+    q = []
+    try:
+        q = read_queue()
+    except Exception:                                               # noqa: BLE001
+        pass
+    if q:
+        print("  当前等待队列：" + "; ".join(
+            f"{t.get('name')}(pid={t.get('pid')}, prio={int(t.get('priority') or 0)})" for t in
+            sorted(q, key=lambda t: (-int(t.get("priority") or 0), float(t.get("enqueued") or 0)))))
     return 0
+
+
+def _lock_probe(a) -> int:
+    """写锁诊断 / 自检用：以指定身份与优先级排队取锁 → 拿到就持 `--hold` 秒再放。
+
+    ⚠️ 与编排器主流程的差别：**不查进程表**（`check_external=None`）—— 探针只测"锁仲裁"这一件事，
+    否则外部写方会让读数不可控。它**不跑任何日更步骤**，不改库。
+    """
+    res = acquire_queued(name=a.lock_probe, phase="probe", priority=a.priority,
+                         max_wait=a.wait_writers, yield_max=a.yield_max, poll=a.poll)
+    out = {"schema": 1, "ok": bool(res["ok"]), "kind": res["kind"], "why": res["why"],
+           "waited_s": res["waited"], "yielded_s": res["yielded"], "priority": a.priority,
+           "name": a.lock_probe, "pid": os.getpid(), "lock": str(LOCK)}
+    if res["ok"]:
+        hbp = LockHeartbeat(token=res.get("token")).start()
+        try:
+            time.sleep(max(0.0, a.hold))
+        finally:
+            hbp.stop()
+            release_lock(res.get("token"))
+    if a.json:
+        print(json.dumps(out, ensure_ascii=False))
+    else:
+        print(("✓ 拿到写锁" if out["ok"] else "✗ 没拿到写锁")
+              + f"｜{a.lock_probe}(prio={a.priority})｜kind={out['kind']}｜等待 {out['waited_s']}s"
+                f"｜让路 {out['yielded_s']}s｜{out['why']}")
+    return 0 if res["ok"] else 3
+
+
+def _with_lock(a) -> int:
+    """以本进程的优先级**持锁**跑一条命令：`--with-lock [--priority N] -- <命令…>`。
+
+    给**非本编排器的写方**用（复盘/质检会话的写操作）：它声明高优先级 ⇒ 机械 phase 会让路；
+    它自己在持锁期间独占（同一 catalog 不会有两个写方）。
+    """
+    cmd = [x for x in (a.cmd or []) if x != "--"]
+    if not cmd:
+        print("✗ --with-lock 需要一条命令：`--with-lock [--priority N] -- <命令…>`", file=sys.stderr)
+        return 2
+    name = a.lock_name or "外部写方"
+    res = acquire_queued(name=name, phase="with-lock", priority=a.priority,
+                         max_wait=a.wait_writers, yield_max=a.yield_max, poll=a.poll,
+                         check_external=other_writer_running)
+    if not res["ok"]:
+        p = write_giveup_record("with-lock", res)
+        print(f"✗ {name} 没拿到写锁：{res['why']}（kind={res['kind']}，等待 {res['waited']}s）⇒ rc=3；台账：{p}")
+        return 3
+    hbw = LockHeartbeat(token=res.get("token")).start()
+    print(f"✓ {name}(prio={a.priority}) 持锁运行：{subprocess.list2cmdline(cmd)}"
+          f"（等待 {res['waited']}s）", flush=True)
+    rc = 125
+    try:
+        try:
+            p = subprocess.run(cmd, cwd=str(ROOT))
+            rc = p.returncode
+        except Exception as e:                                      # noqa: BLE001
+            print(f"✗ 启动失败：{type(e).__name__}: {e}", file=sys.stderr)
+            rc = 125
+    finally:
+        hbw.stop()
+        release_lock(res.get("token"))
+    print(f"✓ 释放写锁（命令 rc={rc}）")
+    return rc
 
 
 def _selftest() -> int:
     """编排器自身的负例自检 —— 每条都**能红**（项目铁律：判据要能变红才算数）。"""
+    global STATE, LOCK, QUEUE      # ⑧ 组要把锁/票据换到临时目录（**绝不碰产线那把锁**），跑完还原
     ok = True
 
     def chk(name, cond, extra=""):
@@ -509,17 +1040,11 @@ def _selftest() -> int:
     need = {"1", "4", "5", "7", "8c", "9"}
     chk("main 关键步骤齐备（拉取/入库/派生/指标/公告/快照）", need <= ids_main, sorted(need - ids_main))
 
-    # ⑥ 写锁的排他性（硬约束 4 的核心判据）—— 能红：锁形同虚设时 got2 会是 True
-    got1, why1 = acquire_lock("selftest")
-    if not got1:
-        print(f"  [SKIP] 写锁排他性（锁当前被别人持有：{why1}）")
-    else:
-        got2, _ = acquire_lock("selftest")          # 同一进程再拿 ⇒ 必须被挡住
-        release_lock()
-        got3, why3 = acquire_lock("selftest")       # 释放后应能重拿
-        release_lock()
-        chk("写锁排他（重复获取必须失败）", got2 is False, "第二次获取竟然成功 = 锁形同虚设")
-        chk("写锁可释放后重拿", got3 is True, why3)
+    # ⑥ 写锁的排他性（硬约束 4 的核心判据）—— **2026-10-15 起挪进 ⑧ 组的临时 state 目录里做**。
+    # 🔴 为什么挪（实测）：原实现直接操作**产线**锁 `_state\日更\.mech.lock`，而机械层每小时都在跑
+    #    ⇒ 一旦撞上（如 08:00 的加密轮）就打 `[SKIP] 写锁排他性` ⇒ **两条判据静默消失、rc 仍 0**
+    #    （= 本仓最恨的那类"假绿"：不是判据坏了，而是它在该判的时候根本没判）。
+    #    挪到临时目录后：既不再碰产线锁，也**不再有 SKIP 路径**（判据变严，允许）。
 
     # ⑦ 写方分类（2026-10-14 死锁事故的**回归**）—— 能红：把 backup 放回 WRITERS 就必 FAIL
     mt = r"E:\A-data\scripts\md_tools\target\release\md_tools.exe"
@@ -557,6 +1082,210 @@ def _selftest() -> int:
     v3, fa3, _ = summarize([_r("a", 0, True), {"id": "z", "rc": None, "state": "skipped(人工)"}])
     chk("人工 --skip 不算失败（全 0 才 PASS）", v3 == "PASS" and fa3 == [], (v3, fa3))
 
+    # ══════════════════════════════════════════════════════════════════════════
+    # ⑧ 写锁：优先级 / FIFO / 回收 / 让路（2026-10-15 重构的回归）
+    #
+    # 为什么单开这一组：2026-10-14 的死锁（交接工单 §6.2）根因不是"没加锁"，而是
+    # **锁的次序错了**（轮询式互斥、无排队、无优先级 ⇒ 两个编排互等，只能靠超时收场）。
+    # 这类缺陷只能靠"谁该先走"的**直接断言**钉死；下面四组每条都配一个"打回旧行为就必红"的负例，
+    # 变异测试证据（打回旧行为 ⇒ rc=1）见 `工作区\写锁重构_20261015\`。
+    # ⚠️ 自检**绝不碰产线那把锁**：进程内用临时 state 目录，跨进程用 `ADATA_MECH_STATE` 环境变量。
+    # ══════════════════════════════════════════════════════════════════════════
+    _T0 = 1_000_000.0
+
+    def _tk(pid, prio, enq, name):
+        return {"pid": pid, "priority": prio, "enqueued": enq, "hb": enq,
+                "name": name, "phase": name, "token": f"t{pid}"}
+
+    _A, _B, _C = _tk(1001, 0, _T0 - 30, "A"), _tk(1002, 0, _T0 - 10, "B"), _tk(1003, 50, _T0 - 5, "C")
+    _dead = _tk(999999, 0, _T0 - 100, "已死的持有者")
+    _rev = _tk(1004, 100, _T0 - 60, "复盘会话")          # 高优先级持有者
+    _peer = _tk(1005, 0, _T0 - 60, "同优先级持有者")
+    _all_alive = lambda pid: True                             # noqa: E731
+    _not_dead = lambda pid: pid != 999999                     # noqa: E731
+
+    # ① 优先级超车 + 同优先级 FIFO
+    _a1, _b1, _w1 = decide(_C, None, [_A, _B, _C], _T0, _all_alive)
+    chk("①-a 高优先级可**超车等待中的**低优先级（C 最后到但 prio=50 ⇒ C 先 take）",
+        _a1 == "take" and _b1 is None, (_a1, _w1))
+    _a2, _b2, _w2 = decide(_A, None, [_A, _B, _C], _T0, _all_alive)
+    chk("①-b 低优先级撞上更高优先级的等待者 ⇒ **yield（让路）**，不是无限排队",
+        _a2 == "yield" and int((_b2 or {}).get("priority") or 0) == 50, (_a2, _w2))
+    _a3, _, _w3 = decide(_A, None, [_A, _B], _T0, _all_alive)
+    _a4, _b4, _w4 = decide(_B, None, [_A, _B], _T0, _all_alive)
+    chk("①-c 同优先级 **FIFO**：先入队的 A 该 take、后到的 B 该 wait（阻塞方 = A）",
+        _a3 == "take" and _a4 == "wait" and int((_b4 or {}).get("pid") or 0) == 1001,
+        (_a3, _a4, _w4))
+    _a5, _b5, _w5 = decide(_A, _rev, [_A], _T0, _all_alive)
+    chk("①-d 持有者优先级更高 ⇒ 让路；**持锁者不被抢占**（只排等待者次序）",
+        _a5 == "yield" and int((_b5 or {}).get("pid") or 0) == 1004, (_a5, _w5))
+    _a6, _b6, _w6 = decide(_A, _peer, [_A], _T0, _all_alive)
+    chk("①-e 同优先级的**持有者** ⇒ 排队等（不许抢正在跑的写方 ⇒ 不会两个写方并发）",
+        _a6 == "wait" and int((_b6 or {}).get("pid") or 0) == 1005, (_a6, _w6))
+
+    # ② 死锁不可能（两条等待者不互等；持有者死了也该有人能推进）
+    _p1 = decide(_A, None, [_A, _B], _T0, _all_alive)[0]
+    _p2 = decide(_B, None, [_A, _B], _T0, _all_alive)[0]
+    chk("②-a 两个等待者**不会互相等**：无持有者时恰好一个 take、一个 wait（旧轮询式是俩都等）",
+        sorted([_p1, _p2]) == ["take", "wait"], (_p1, _p2))
+    _p3, _pb3, _pw3 = decide(_A, _dead, [_A, _B], _T0, _not_dead)
+    chk("②-b 持有者已死 + 我是队首 ⇒ take（不许「一起等死」）",
+        _p3 == "take", (_p3, _pw3))
+    _p4, _pb4, _pw4 = decide(_B, _dead, [_A, _B], _T0, _not_dead)
+    chk("②-c 持有者已死但**队首是别人** ⇒ 我排队等（FIFO 不因回收而失效）",
+        _p4 == "wait" and int((_pb4 or {}).get("pid") or 0) == 1001, (_p4, _pw4))
+
+    # ③ 持锁者进程消失 ⇒ 锁被回收（用**真退出过的 pid**，不靠注入假定）
+    def _reaped_dead_pid() -> int:
+        """起一个立刻退出的子进程并回收 → 它的 pid（= 真·已不存在的 pid）。"""
+        for _ in range(3):
+            try:
+                p = subprocess.Popen([PY, "-c", "pass"], stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL)
+                p.wait()
+            except Exception:                                       # noqa: BLE001
+                continue
+            if not _pid_alive(p.pid):
+                return int(p.pid)
+        return 0
+
+    _tmp = Path(tempfile.mkdtemp(prefix="mech_lock_st_"))
+    _saved = (STATE, LOCK, QUEUE)
+    _env_st = {**os.environ, "ADATA_MECH_STATE": str(_tmp), "PYTHONIOENCODING": "utf-8"}
+
+    def _use_tmp_state():
+        global STATE, LOCK, QUEUE
+        STATE, LOCK, QUEUE = _tmp, _tmp / ".mech.lock", _tmp / ".mech.queue"
+
+    try:
+        _use_tmp_state()
+        # ⑥ 写锁排他（硬约束 4 的核心判据；2026-10-15 挪到这里，理由见 ⑥ 处的注释）
+        _g1, _w1 = acquire_lock("selftest")
+        _g2, _ = acquire_lock("selftest")           # 同一进程再拿 ⇒ 必须被挡住
+        release_lock()
+        _g3, _w3 = acquire_lock("selftest")         # 释放后应能重拿
+        release_lock()
+        chk("写锁排他（重复获取必须失败）", _g1 and _g2 is False,
+            f"第一次={_g1}({_w1}) 第二次={_g2}（第二次成功 = 锁形同虚设）")
+        chk("写锁可释放后重拿", _g3 is True, _w3)
+        _nowr = time.time()
+        _dpid = _reaped_dead_pid()
+        _atomic_write_json(LOCK, {**_tk(_dpid, 100, _nowr, "刚崩掉的写方"), "t": _nowr, "hb": _nowr})
+        _bad, _why = holder_reclaimable(read_holder())
+        chk("③-a 持有者 pid 已不存在 ⇒ 判**可回收**，且原因指名那个 pid",
+            _dpid > 0 and _bad and str(_dpid) in _why, (_dpid, _bad, _why))
+        _got, _gw = try_claim(_make_me("回收者", "selftest", 0))
+        chk("③-b 真死 pid 的残锁能被**抢到**（回收不是纸上判据）", _got, _gw)
+        release_lock()
+        _atomic_write_json(LOCK, {**_tk(os.getpid(), 0, _nowr, "活着的持有者"), "t": _nowr, "hb": _nowr})
+        _bad2, _why2 = holder_reclaimable(read_holder())
+        chk("③-c 持有者存活 + 心跳新鲜 ⇒ **不回收**（抢了就是两个写方）", not _bad2, _why2)
+        _got2, _gw2 = try_claim(_make_me("小偷", "selftest", 100))
+        chk("③-d 活持有者在前：**优先级再高也不许抢**（只排队）", _got2 is False, _gw2)
+        # 心跳停滞的两档：未到上限 ⇒ 只告警不回收；超过上限 ⇒ 回收
+        _hb_old = _nowr - HOLDER_MAX_S - 10
+        _atomic_write_json(LOCK, {**_tk(os.getpid(), 0, _hb_old, "卡死的持有者"),
+                                  "t": _hb_old, "hb": _hb_old})
+        _bad3, _why3 = holder_reclaimable(read_holder(), _nowr, _all_alive)
+        chk("③-e 存活但心跳停 > 上限 ⇒ 回收（判据②）", _bad3 and "心跳" in _why3, _why3)
+        _hb_ok = _nowr - HEARTBEAT_S
+        _atomic_write_json(LOCK, {**_tk(os.getpid(), 0, _nowr - 9999, "长轮写方"),
+                                  "t": _nowr - 9999, "hb": _hb_ok})
+        _bad4, _why4 = holder_reclaimable(read_holder(), _nowr, _all_alive)
+        chk("③-f 活着的**长轮**（持锁 9999s 但心跳新鲜）⇒ 不回收（旧实现会按 2h 抢走）",
+            not _bad4, _why4)
+        try:
+            LOCK.unlink()
+        except OSError:
+            pass
+
+        # ④ 让路超限 ⇒ 「让路失败/稍后再试」（**不是 rc=0，也不永久挂**）
+        _nowr2 = time.time()
+        _atomic_write_json(LOCK, {**_tk(os.getpid(), 100, _nowr2, "复盘会话"),
+                                  "t": _nowr2, "hb": _nowr2})
+        _t1 = time.time()
+        _res = acquire_queued(name="机械补拉", phase="selftest", priority=0,
+                              max_wait=6, yield_max=1, poll=0.3, quiet=True)
+        _el = time.time() - _t1
+        chk("④-a 被更高优先级挡住的等待者：让路预算用尽 ⇒ kind=yield_timeout（不是 busy_timeout）",
+            _res["kind"] == "yield_timeout", (_res["kind"], _res["why"]))
+        chk("④-b 让路超限**按预算收场**（1s 预算 ⇒ ≤4s 返回；旧实现会一路等到等待上限 6s）",
+            _el <= 4.0, f"实际 {_el:.1f}s（kind={_res['kind']}）")
+        chk("④-c 收场原因**可解释**（指名持有者优先级 100 > 本进程 0）",
+            "100" in str(_res["why"]), _res["why"])
+        _t2 = time.time()
+        _res0 = acquire_queued(name="机械补拉", phase="selftest", priority=0,
+                              max_wait=6, yield_max=0, poll=0.3, quiet=True)
+        chk("④-d `--yield-max 0` = 不让路：立即 yield_timeout（预算不是装饰）",
+            _res0["kind"] == "yield_timeout" and (time.time() - _t2) <= 2.0,
+            (_res0["kind"], f"{time.time() - _t2:.1f}s"))
+        # ④-e 端到端：真跑一次编排器，断言 rc=3 + 「让路失败」台账（不是 rc=0 假装做完）
+        _r = subprocess.run([PY, __file__, "--phase", "crypto", "--only", "c2",
+                             "--yield-max", "2", "--wait-writers", "10", "--ignore-memory"],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace",
+                            env=_env_st, cwd=str(ROOT), timeout=120)
+        _tail = ((_r.stdout or "") + (_r.stderr or ""))[-400:]
+        _yrec = sorted(_tmp.glob("机械_crypto_*_yield.json"))
+        _ydoc = json.loads(_yrec[0].read_text(encoding="utf-8")) if _yrec else {}
+        chk("④-e 让路超限的编排器**退出 rc=3**（既不是 rc=0，也没有永久挂）",
+            _r.returncode == 3, f"rc={_r.returncode}；尾部：{_tail}")
+        chk("④-f 让路超限**如实留痕**：台账 verdict=YIELD_FAILED(让路失败，稍后再试) + blocker + 未跑的步",
+            "让路失败" in str(_ydoc.get("verdict")) and bool(
+                (_ydoc.get("give_up") or {}).get("blocker"))
+            and _ydoc.get("skipped_pending") == ["c2"],
+            f"{_ydoc.get('verdict')!r} / give_up={_ydoc.get('give_up')} / pending={_ydoc.get('skipped_pending')}")
+        for _f in _tmp.glob("机械_crypto_*_yield.json"):
+            _f.unlink()
+
+        # ⑤ 真·两进程并发取锁（旧轮询式会互等到超时 —— 至少一个必须推进）
+        # ⚠️ 先把 ④ 组的"高优先级持有者"清掉：那是我自己 pid 的假持有者，留着会让探针一直让路。
+        try:
+            LOCK.unlink()
+        except OSError:
+            pass
+        for _f in (QUEUE.glob("q_*.json") if QUEUE.exists() else []):
+            _f.unlink()
+        _probe_args = ["--json", "--hold", "2", "--wait-writers", "25", "--yield-max", "20",
+                       "--poll", "1.5"]
+        _p1 = subprocess.Popen([PY, __file__, "--lock-probe", "P1"] + _probe_args,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                               encoding="utf-8", errors="replace", env=_env_st, cwd=str(ROOT))
+        time.sleep(0.4)
+        _p2 = subprocess.Popen([PY, __file__, "--lock-probe", "P2"] + _probe_args,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                               encoding="utf-8", errors="replace", env=_env_st, cwd=str(ROOT))
+        _t3 = time.time()
+        _o1, _e1 = _p1.communicate(timeout=90)
+        _o2, _e2 = _p2.communicate(timeout=90)
+        _wall = time.time() - _t3
+
+        def _last_json(txt):
+            for ln in reversed((txt or "").strip().splitlines()):
+                try:
+                    d = json.loads(ln)
+                    if isinstance(d, dict) and "ok" in d:
+                        return d
+                except Exception:                                   # noqa: BLE001
+                    continue
+            return {}
+
+        _j1, _j2 = _last_json(_o1), _last_json(_o2)
+        chk("⑤-a 真·两进程并发：**至少一个拿到锁**（旧轮询式会双双等到超时、什么都干不了）",
+            bool(_j1.get("ok")) or bool(_j2.get("ok")), (_j1, _j2))
+        chk("⑤-b 没拿到的那一方必须**明确放弃**（busy/yield_timeout），不许永久挂",
+            all((j.get("ok") or j.get("kind") in ("busy_timeout", "yield_timeout"))
+                for j in (_j1, _j2)), (_j1, _j2))
+        chk("⑤-c 按次序推进（FIFO 不互等）：两个都拿到，且各自 rc=0",
+            bool(_j1.get("ok")) and bool(_j2.get("ok")) and _p1.returncode == 0
+            and _p2.returncode == 0, (f"rc={_p1.returncode}/{_p2.returncode}", _j1, _j2, _e1, _e2))
+        chk("⑤-d 锁过期票据不会残留（等待者退出即撤票 ⇒ 下一个人不用等僵尸）",
+            not list(QUEUE.glob("q_*.json")) if QUEUE.exists() else True,
+            [f.name for f in QUEUE.glob("q_*.json")] if QUEUE.exists() else [])
+        print(f"  （⑤ 实测：两进程并发取锁墙钟 {_wall:.1f}s）")
+    finally:
+        STATE, LOCK, QUEUE = _saved
+        shutil.rmtree(_tmp, ignore_errors=True)
+
     print("  ==> 自检 " + ("PASS" if ok else "FAIL"))
     return 0 if ok else 1
 
@@ -571,16 +1300,41 @@ def main() -> int:
     ap.add_argument("--only", help="只跑这些步（逗号分隔 id）")
     ap.add_argument("--skip", help="跳过这些步（逗号分隔 id）")
     ap.add_argument("--status", type=int, metavar="N", help="打印最近 N 次执行台账后退出")
-    ap.add_argument("--wait-writers", type=int, default=2400, metavar="S",
-                    help="检测到别的日更写方时最多等多久（缺省 2400s；0 = 不等待直接退出）。"
+    ap.add_argument("--wait-writers", type=int, default=DEFAULT_WAIT_S, metavar="S",
+                    help="**等待预算**：被同/低优先级写方挡住时最多等多久（缺省 2400s；0 = 不等待直接退出）。"
                          "⚠️ 2026-10-14：原缺省 900s **短于单轮加密日更**（budget 1200s、墙钟实测可达 "
                          "33 分钟）⇒ 每小时的加密任务会以 rc=3 空转；改 2400s 覆盖单轮墙钟上限")
+    ap.add_argument("--priority", type=int, default=0, metavar="N",
+                    help="本写方的**优先级**（整数，越大越优先；缺省 0 = 机械层最低）。"
+                         "高优先级可**超车等待中**的低优先级；同优先级 FIFO。"
+                         "用法：03:00 起的复盘会话用它声明高优先级（如 100），机械 phase 会让路。")
+    ap.add_argument("--yield-max", type=int, default=DEFAULT_YIELD_S, metavar="S",
+                    help=f"**让路预算**：被更高优先级写方挡住时最多让多久（缺省 {DEFAULT_YIELD_S}s；"
+                         "0 = 立即放弃）。用尽 ⇒ 记 `YIELD_FAILED(让路失败，稍后再试)` + rc=3"
+                         "（**不是 rc=0，也不永久挂** —— 补拉任务不许因为复盘跑 4 小时饿死）")
+    ap.add_argument("--lock-name", default=None, metavar="S",
+                    help="写锁对外显示的名字（缺省 = phase 名）——`--with-lock` 用来说明是「谁」在持锁")
+    ap.add_argument("--poll", type=float, default=POLL_S, metavar="S",
+                    help=f"排队/让路时的轮询间隔（缺省 {POLL_S:.0f}s，沿用旧值）——"
+                         "调小只影响响应速度，不改任何判据")
+    ap.add_argument("--lock-probe", default=None, metavar="NAME",
+                    help="**写锁诊断/自检**：以 NAME 身份排队取锁，拿到后持 `--hold` 秒再放；"
+                         "rc=0 拿到 / 3 让路或等待超限（不跑任何日更步骤）")
+    ap.add_argument("--hold", type=float, default=0.0, metavar="S", help="配合 `--lock-probe`：拿到锁后持多久")
+    ap.add_argument("--with-lock", action="store_true",
+                    help="以本进程的优先级持锁跑一条命令：`--with-lock [--priority N] -- <命令…>`。"
+                         "给**非本编排器的写方**（复盘/质检会话）用 —— 它声明高优先级，机械 phase 让路")
+    ap.add_argument("cmd", nargs=argparse.REMAINDER,
+                    help="（配合 --with-lock）要跑的完整命令行，写在 `--` 之后")
     ap.add_argument("--no-writer-guard", action="store_true",
                     help="关掉并发守卫（**只在确认无并发风险时用**；默认必须开）")
     ap.add_argument("--force", action="store_true",
                     help="忽略月度守卫（`--phase pools` 在非月初交易日也跑）")
     ap.add_argument("--ignore-memory", action="store_true",
-                    help="忽略内存红线前置自检（**只在确认机器状态可控时用**；默认必须过 85% 红线）")
+                    # ⚠️ `%%`：argparse 会对 help 串做 `%` 格式化 ⇒ 写成 `85% 红线` 会让
+                    # `--help` 直接抛 `ValueError: unsupported format character`（2026-10-15 实测，
+                    # 这条潜伏至今 —— 因为从来没人跑过本脚本的 `--help`；现已纳入体检 ⑧ 判据）。
+                    help="忽略内存红线前置自检（**只在确认机器状态可控时用**；默认必须过 85%% 红线）")
     ap.add_argument("--json", action="store_true")
     try:
         a = ap.parse_args()
@@ -593,6 +1347,12 @@ def main() -> int:
     if a.plan:
         return show_plan()
 
+    if a.lock_probe:
+        return _lock_probe(a)
+
+    if a.with_lock:
+        return _with_lock(a)
+
     if a.status:
         files = sorted(STATE.glob("机械_*.json"), reverse=True)[:a.status]
         if not files:
@@ -604,10 +1364,17 @@ def main() -> int:
             # ⚠️ 失败步**从 steps 现算**，不信台账里的 `failed` 字段 ——
             #    2026-10-14 前写下的台账把"非关键 rc≠0"记成 warn 且 `failed` 为空，
             #    直接读字段会把那次失败显示成"无"（历史台账同样按新口径重判）。
-            v, f_any, f_crit = summarize(d.get("steps") or [])
-            bad = ",".join(f_any) or "无"
-            if f_any and v == "PASS":                   # 旧台账：当时判成了 PASS
-                bad += "（旧台账记为 PASS，按现口径重判为 FAIL）"
+            # 🔴 2026-10-15：**放弃轮**（`SKIP(busy)` / `YIELD_FAILED(让路失败，稍后再试)`）
+            #    没有可判的步骤，若照旧"从 steps 现算"会打印成 PASS（= 把"什么都没干"显示成绿）
+            #    ⇒ 这类记录**直接显示台账里的 verdict**（它本身就是结论，不是可重判的步骤集）。
+            if str(d.get("verdict") or "") not in ("PASS", "FAIL"):
+                v, f_any = str(d.get("verdict") or "?"), []
+                bad = (d.get("give_up") or {}).get("reason") or d.get("why") or "无"
+            else:
+                v, f_any, _ = summarize(d.get("steps") or [])
+                bad = ",".join(f_any) or "无"
+                if f_any and v == "PASS":               # 旧台账：当时判成了 PASS
+                    bad += "（旧台账记为 PASS，按现口径重判为 FAIL）"
             print("%-22s %-10s %6d %7.0fs  %s" % (
                 d["started"][:19], v, len(d.get("steps") or []), d.get("elapsed_s") or 0, bad))
         return 0
@@ -661,45 +1428,93 @@ def main() -> int:
         LOG = None
 
     # 并发守卫（硬约束 4）：机械层与别的实例/DSH 会话任务可能同时触发 ⇒ **让路不抢写**。
-    # 判据 = **文件锁可获取**（权威、fail-closed、不依赖外部命令）**且进程表无外部写方**（抓非锁感知脚本）。
+    # 判据 = **拿到文件锁**（权威、fail-closed、不依赖外部命令）**且进程表无外部写方**（抓非锁感知脚本）。
     # 🔴 **绝不用"进程表为空"当唯一出口**：进程表会包含**别的编排器实例** ⇒ 两个实例互等、永不结束
     #    （2026-10-14 实测：research/main 双双重试 88/76 次后各跑到 2400s 上限）。编排器之间由文件锁串行。
+    # 🔴 2026-10-15 重构：等待改成**优先级 + FIFO 排队**（`acquire_queued`）——
+    #    旧实现是"原地轮询 + 无排队/无优先级/无 tie-break"，两个编排互等只能靠超时收场（工单 §6.2）。
+    hb: LockHeartbeat | None = None
+    lock_info: dict = {"ok": True, "kind": "skipped(--no-writer-guard)"}
     if not a.no_writer_guard:
-        got, why, busy = False, "", []
-        t_wait = time.time()
-        while True:
-            busy = other_writer_running()
-            got, why = acquire_lock(a.phase)
-            if got and not busy:
-                break
-            if got:                                  # 有外部写方 ⇒ **让出锁**再等，别占着门
-                release_lock()
-                why = f"外部写方：{_fmt_busy(busy)}"
-            waited = time.time() - t_wait
-            if a.wait_writers <= 0 or waited >= a.wait_writers:
-                break
-            print(f"  ⏳ 等空闲：{why} —— 等待中（{int(waited)}s / 上限 {a.wait_writers}s）", flush=True)
-            time.sleep(20)
-        if not got:
-            busy = other_writer_running()
-            print(f"✗ 等不到空闲（{why}；进程表：{_fmt_busy(busy) or '空'}）⇒ **本轮不写库**，退出 rc=3。")
-            print("  处置：等对方跑完再手工跑 `%PY% scripts\\v2\\日更机械.py --phase <名>`。")
-            STATE.mkdir(parents=True, exist_ok=True)
-            (STATE / f"机械_{a.phase}_{datetime.now():%Y%m%d-%H%M%S}_busy.json").write_text(
-                json.dumps({"schema": 1, "verdict": "SKIP(busy)", "started": datetime.now().isoformat(),
-                            "day": day, "phase": a.phase, "steps": [], "elapsed_s": 0,
-                            "failed": [], "busy": busy, "why": why}, ensure_ascii=False, indent=1),
-                encoding="utf-8")
+        print(f"  写锁：name={a.lock_name or a.phase} priority={a.priority}"
+              f"（等待预算 {a.wait_writers}s / 让路预算 {a.yield_max}s）", flush=True)
+        res = acquire_queued(name=a.lock_name or a.phase, phase=a.phase, priority=a.priority,
+                             max_wait=a.wait_writers, yield_max=a.yield_max, poll=a.poll,
+                             check_external=other_writer_running)
+        lock_info = {k: v for k, v in res.items() if k not in ("me",)}
+        if not res["ok"]:
+            # 让路失败 / 等不到空闲 ⇒ **记清楚"哪些步没跑"**（否则事后只能猜"这轮到底做了没做"）
+            _pending = [s[0] for s in steps
+                        if s[0] not in skip and (not only or s[0] in only)]
+            p = write_giveup_record(a.phase, res, day=day,
+                                    extra={"skipped_pending": _pending})
+            if res["kind"] == "yield_timeout":
+                print(f"✗ **让路失败（稍后再试）**：{res['why']}")
+                print(f"  让路预算 {a.yield_max}s 已用尽（实际让路 {res['yielded']}s / 等待 {res['waited']}s）"
+                      f" ⇒**本轮不写库**，退出 rc=3。台账：{p}")
+                print(f"  未跑的步：{','.join(_pending) or '（本就没有可跑的步）'}")
+                print("  处置：① 等高优先级写方（如 03:00 复盘会话）结束再重跑本轮；"
+                      "② 确需现在跑 ⇒ 加 `--priority` 提权（⚠️ 只有真·高优先级写方才该提权）；"
+                      "③ 或把本 phase 的 Windows 时点挪出对方窗口。")
+            else:
+                print(f"✗ 等不到空闲（{res['why']}）⇒ **本轮不写库**，退出 rc=3。台账：{p}")
+                print("  处置：等对方跑完再手工跑 `%PY% scripts\\v2\\日更机械.py --phase <名>`。")
+            if LOG:
+                try:
+                    LOG.done(3)
+                except Exception:                                   # noqa: BLE001
+                    pass
             return 3
-        print("  ✓ 拿到写锁（本轮独占）")
+        print(f"  ✓ 拿到写锁（本轮独占；priority={a.priority}，等待 {res['waited']}s"
+              f"，让路 {res['yielded']}s）", flush=True)
+        hb = LockHeartbeat(token=res.get("token")).start()
 
     env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
     started = datetime.now()
     t_all = time.time()
     results, done_ok, failed = [], set(), set()
+    yields: list[dict] = []             # 让路留痕（让给谁/让了多久/成不成）
+    yield_abort: dict | None = None     # 让路失败的收尾信息（非 None ⇒ rc=3，不写库）
 
-    for st in steps:
+    for idx, st in enumerate(steps):
         sid, name, argv, deps, crit, tmo = st
+        # ── 让路点（每步之间，2026-10-15 加）──────────────────────────────────────
+        # 为什么在这里：持锁者**从不被抢占**（"被锁时不杀他人进程"是硬约束 4 的纪律），
+        # 但机械 phase 必须给**高优先级写方**（如 03:00 的复盘会话）让路 —— 能安全让路的
+        # 边界就是**步与步之间**：每步自成一次子进程，让出锁不会让"同一 catalog 两个写方"
+        # 同时存在（硬约束 4 的核心不变量仍成立）。
+        # 让路花的是**让路预算**（`--yield-max`，缺省 600s/轮）；预算用尽 ⇒ 剩余步记
+        # `skipped(让路失败，稍后再试)` + rc=3 + 台账（**不许 rc=0 假装做完**）。
+        if idx and hb is not None and not a.no_writer_guard:
+            nxt = pending_higher_priority(a.priority)
+            if nxt:
+                spent = sum(y["seconds"] for y in yields)
+                print(f"\n⇄ 让路点（第 {idx + 1}/{len(steps)} 步之前）：更高优先级等待者 "
+                      f"{nxt.get('name')}(pid={nxt.get('pid')}, prio={int(nxt.get('priority') or 0)})"
+                      f" ⇒ 让出写锁（本进程 prio={a.priority}，本轮已让 {int(spent)}s）", flush=True)
+                t_y = time.time()
+                hb.stop()
+                release_lock()
+                res2 = acquire_queued(name=a.lock_name or a.phase, phase=a.phase,
+                                      priority=a.priority, max_wait=a.wait_writers,
+                                      yield_max=max(0.0, a.yield_max - spent), poll=a.poll,
+                                      check_external=other_writer_running)
+                yields.append({"at_step": steps[idx - 1][0], "to": nxt.get("name"),
+                               "to_pid": nxt.get("pid"), "to_priority": int(nxt.get("priority") or 0),
+                               "seconds": round(time.time() - t_y, 1), "ok": bool(res2["ok"])})
+                if not res2["ok"]:
+                    yield_abort = res2
+                    for st2 in steps[idx:]:                 # 剩余步如实记账（人工跳过的保持原样）
+                        sid2, name2 = st2[0], st2[1]
+                        state2 = ("skipped(人工)" if (sid2 in skip or (only and sid2 not in only))
+                                  else "skipped(让路失败，稍后再试)")
+                        results.append({"id": sid2, "name": name2, "rc": None, "state": state2,
+                                        "elapsed_s": 0.0, "tail": []})
+                    print(f"  ✗ 让路失败（稍后再试）：{res2['why']} ⇒ 剩余 "
+                          f"{len(steps) - idx} 步不再跑（`skipped(让路失败，稍后再试)`）", flush=True)
+                    break
+                hb = LockHeartbeat(token=res2.get("token")).start()
+                print(f"  ✓ 让路完成（{yields[-1]['seconds']}s）—— 重新持锁继续本轮", flush=True)
         if sid in skip or (only and sid not in only):
             results.append({"id": sid, "name": name, "rc": None, "state": "skipped(人工)",
                             "elapsed_s": 0.0, "tail": []})
@@ -733,32 +1548,59 @@ def main() -> int:
 
     elapsed = round(time.time() - t_all, 1)
     verdict, failed_any, failed_crit = summarize(results)
-    release_lock()                      # 写锁：本轮结束即放（残锁 2 小时后自动清）
+    if hb is not None:
+        hb.stop()
+    release_lock((lock_info or {}).get("token"))   # 写锁：本轮结束即放（残锁按回收判据自动清）
     STATE.mkdir(parents=True, exist_ok=True)
     stamp = started.strftime("%Y%m%d-%H%M%S")
     doc = {"schema": 1, "started": started.isoformat(), "day": day, "phase": a.phase,
            "verdict": verdict, "elapsed_s": elapsed, "steps": results,
-           "failed": failed_any, "failed_critical": failed_crit, "ok": sorted(done_ok)}
+           "failed": failed_any, "failed_critical": failed_crit, "ok": sorted(done_ok),
+           "lock": {k: v for k, v in (lock_info or {}).items() if k != "blocker"},
+           "priority": a.priority, "yields": yields}
+    if yield_abort is not None:
+        # 🔴 让路失败 ⇒ **不许 rc=0 假装做完**：verdict 换成显式结论、台账单列，退出码 3。
+        doc["verdict"] = "YIELD_FAILED(让路失败，稍后再试)"
+        doc["yield_failed"] = {"why": yield_abort.get("why"), "kind": yield_abort.get("kind"),
+                               "waited_s": yield_abort.get("waited"),
+                               "yielded_s": yield_abort.get("yielded"),
+                               "blocker": _blocker_json(yield_abort.get("blocker"))}
+        doc["skipped_pending"] = [s["id"] for s in results if str(s.get("state") or "").startswith("skipped(让路")]
     (STATE / f"机械_{a.phase}_{stamp}.json").write_text(json.dumps(doc, ensure_ascii=False, indent=1),
                                                         encoding="utf-8")
 
     print("\n" + "=" * 88)
-    print(f"结论 {verdict}：成功 {len(done_ok)} / 失败 {len(failed_any)}"
-          f"（其中关键 {len(failed_crit)}） / 共 {len(results)} 步，耗时 {elapsed}s")
+    if yield_abort is not None:
+        print(f"结论 YIELD_FAILED(让路失败，稍后再试)：已跑 {len(done_ok)} 步成功 / "
+              f"{len(failed_any)} 步失败 / 未跑 {len(doc['skipped_pending'])} 步"
+              f"（{','.join(doc['skipped_pending'])}），耗时 {elapsed}s")
+        print(f"  原因：{yield_abort.get('why')}（让路预算 {a.yield_max}s 用尽，实际让路 "
+              f"{yield_abort.get('yielded')}s / 等待 {yield_abort.get('waited')}s）")
+        print("  处置：等高优先级写方结束再重跑本轮（`--only <未跑的步>` 可只补这几步）。")
+    else:
+        print(f"结论 {verdict}：成功 {len(done_ok)} / 失败 {len(failed_any)}"
+              f"（其中关键 {len(failed_crit)}） / 共 {len(results)} 步，耗时 {elapsed}s")
     if failed_any:
         print("失败步：" + ", ".join(failed_any))
+    if yields:
+        print("让路记录：" + "; ".join(f"{y['at_step']}→{y['to']}(prio={y['to_priority']}) "
+                                       f"{y['seconds']}s {'OK' if y['ok'] else '失败'}" for y in yields))
     print(f"台账：{STATE / ('机械_' + stamp + '.json')}")
     print("查日志：%PY% scripts\\v2\\日志.py list --command 日更机械 --limit 5")
     print("        %PY% scripts\\v2\\日志.py grep --days 1 \"日更机械.step\" --limit 30")
     print("=" * 88)
     if a.json:
-        print(json.dumps({"schema": 1, "ok": not failed_any, "command": "日更机械",
-                          "data": doc}, ensure_ascii=False))
+        print(json.dumps({"schema": 1, "ok": not failed_any and yield_abort is None,
+                          "command": "日更机械", "data": doc}, ensure_ascii=False))
     if LOG:
         try:
-            LOG.done(0 if not failed_any else 1)  # 日志契约：正常收尾（否则每次留 run.abort WARN）
+            # 日志契约：正常收尾（否则每次留 run.abort WARN）。
+            # 退出码仍按老口径：有失败 ⇒ 1；让路失败 ⇒ 3（与"等不到空闲"同一码位：本轮不写库）。
+            LOG.done(3 if yield_abort is not None else (1 if failed_any else 0))
         except Exception:                                           # noqa: BLE001
             pass
+    if yield_abort is not None:
+        return 3
     return 1 if failed_any else 0
 
 
