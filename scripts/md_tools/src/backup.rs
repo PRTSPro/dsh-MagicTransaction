@@ -72,12 +72,60 @@ const EXCLUDE_PREFIXES: &[&str] = &[
     "parquet_v2_test",         // 测试事实层
     "mirror",                  // 指标只读镜像（2026-09-29 已退役删除；条目保留以防再被建出）
     "apps/sim_train_rs/tests/fixtures/work", // Rust 端测试现场（journal/lock/seed 运行产物，可重建）
+    // 🔴 2026-10-15（老板批 b，原话「按照你推荐的来 a+b」）：`logs/**` 进此表 ⇒ **任何档都不进**。
+    //    起因：单份快照 **207,866 文件**跑不完（78 分钟才 8.8%），其中 `logs/` 占 **26,411**，
+    //    而它是**过程性资产**（统一日志 jsonl，价值低于"快照能跑完"）。实测 21:07~22:59
+    //    连出 6 份 `_COMPLETE=False` 的快照、3 个 backup 进程并发 ⇒ 备份实质停摆。
+    //    ⚠️ 代价（明示）：**日志不再有快照副本** —— 恢复时 `logs/` 为空（判据/查询不受影响，
+    //    它们只读在役目录）。若要找回历史日志，只能靠当时导出的文件。
+    "logs",
                                              // ⚠ 2026-09-29 修正：ducklake_ind / ducklake_bt 曾误列于此 —— 本列表是"任何档都不进"，
                                              //   导致 full 档名不副实（dry-run 与 light 同值）。现两个 lake 一律**随 light 档走**：
                                              //   bt 静态冻结（文件不再改写 → 首拷后全走硬链接，零增量）；
                                              //   ind 为日更产物（每次 build 新增 data 文件，日常增量百 MB 级）。
                                              //   七个在役 lake（biz/fin/idx/pools/ind/crypto/ann；bt 退役后由 crypto 补位）自此全部纳入 light 档。
 ];
+
+/// 🔴 **原始层大域单列 `raw` 档**（2026-10-15 老板批 a）。
+///
+/// 口径：`--profile raw` ⇒ **只进**本表下的路径；`light`/`full` ⇒ **跳过**本表下的路径。
+/// 起因：`parquet_v2/raw/` 共 **68,781 文件**（`ashare_minute` 52,155 + `crypto` 16,626），
+/// 每天还在新增 5 万+（A 股分钟按日一文件/标的）⇒ 进主档必然让它跑不完。
+/// ⚠️ **原始层不可再生**（腾讯 m1 只留 ~3.3 日 / 东财 5 日 / TDX 0 根）⇒ **不能丢弃**，
+/// 只能"低频但保留"：由独立计划任务**每周**跑一次 `backup snapshot --profile raw`。
+/// 小域（ann/rep/eastmoney/gpcw/pool/fut/news，合计 ~1,300 文件）**仍随主档**（体量小、天天变）。
+const RAW_TIER: &[&str] = &["parquet_v2/raw/ashare_minute", "parquet_v2/raw/crypto"];
+
+/// 路径与 `RAW_TIER` 的关系 —— 0 = 无关；1 = **祖先**（在通往它的路上）；2 = **在 RAW_TIER 内**。
+///
+/// 🔴 为什么必须区分「祖先」与「在内」（2026-10-15 实测 bug）：首版写的是
+/// `in_raw_tier(rel) != (tier == "raw")`，而 `in_raw_tier` 只认"等于或在其下" ⇒
+/// **祖先目录（如 `parquet_v2`）被判为"无关"** ⇒ raw 档在根就把整棵树剪光，
+/// 实测跑出 **0 文件 / 0 B**（快照"成功"了但什么都没拷 —— 最危险的那种假绿）。
+/// 修正：raw 档要**放进祖先**（否则走不到目标），只跳"无关"；主档反之要**跳过"在内"**、
+/// 但**放进祖先**（否则连兄弟目录 `raw/ann` 都到不了）。
+fn raw_tier_rel(rel: &str) -> u8 {
+    let mut best = 0u8;
+    for p in RAW_TIER {
+        if rel == *p || rel.starts_with(&format!("{p}/")) {
+            return 2; // 在 RAW_TIER 内
+        }
+        if p.starts_with(&format!("{rel}/")) {
+            best = 1; // 是某个 RAW_TIER 的祖先
+        }
+    }
+    best
+}
+
+/// 本档是否要**跳过**该路径（walk 的唯一判定入口）
+fn tier_skip(rel: &str, tier: &str) -> bool {
+    let rt = raw_tier_rel(rel);
+    if tier == "raw" {
+        rt == 0 // raw 档：只留"祖先 + 目标"，无关的一律跳
+    } else {
+        rt == 2 // 主档：跳"在 RAW_TIER 内"的，祖先照进（否则到不了兄弟目录）
+    }
+}
 
 /// light 档排除的大库（可重建；恢复配方见 .agents/docs/关键路径与数据规格.md 与备份清单）
 /// 2026-09-28 起 minute_v2.duckdb 已随 DuckLake 迁移退役删除；
@@ -539,6 +587,11 @@ fn walk(dir: &Path, rel: &str, tier: &str, prev: Option<&Path>, plan: &mut Plan)
         if is_excluded(&child_rel) {
             continue;
         }
+        // 🔴 档位过滤（2026-10-15 老板批 a）：原始层大域**单列 `raw` 档**。
+        //    判定见 `tier_skip()` —— 关键是**祖先目录必须放行**（首版把祖先也剪了 ⇒ 实测 0 文件）。
+        if tier_skip(&child_rel, tier) {
+            continue;
+        }
         let md = match e.metadata() {
             Ok(m) => m,
             Err(err) => {
@@ -597,6 +650,29 @@ const BUF: usize = 8 * 1024 * 1024;
 /// ⚠️ 链接分支必须自己建父目录：`copy_file` 里那句 `create_dir_all` 覆盖不到它。
 /// 2026-09-27 实锤漏建后果——`parquet_v2/1min` 每个月目录只放 1 个 `data.parquet`，
 /// 于是**每个目录的首文件全部回退实拷**，去重只生效 9/63 GB（连续两次快照各浪费 53 GB）。
+/// 瞬态错误：文件在**遍历之后、拷贝之前**消失（或短暂不可读）—— 并发写方造成的
+/// （`parquet_v2` 的 `.tmp` → `os.replace`、`lake-maintain` 清无引用文件、日志 prune）。
+///
+/// 🔴 **2026-10-16 修复（实测事故，这是"快照停摆"的直接根因）**：21:07 之后**所有**快照
+/// 都是 `_COMPLETE=False`，而报错是 `ERROR: 系统找不到指定的文件。 (os error 2)`
+/// （实测跑到 `18,289/112,887` 就停）。根因 = `copy_file` 里的 `File::open(src)?`
+/// **直接冒泡** ⇒ 只要有一个瞬态文件就崩掉整个快照。而 17:00 的 main 期间 `.tmp` 文件
+/// 大量出现/消失 ⇒ **⑨ 快照必崩** ⇒ 备份实质停摆。
+///
+/// 口径：瞬态文件**跳过不拷**（它本来就不该进快照 —— 是写入中间态），但**留痕**
+/// （`link_fallback_first_error` 会记下第一个），**不让整个快照陪葬**。
+///
+/// 实现：`copy_file` 的错误类型是 `Box<dyn Error>` ⇒ 用 downcast 取回 `io::Error` 再判 kind；
+/// 非 IO 错误一律视为**真错误**（必须冒泡）。
+fn is_transient(e: &(dyn std::error::Error + 'static)) -> bool {
+    e.downcast_ref::<std::io::Error>().is_some_and(|io| {
+        matches!(
+            io.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+        )
+    })
+}
+
 fn materialize(
     it: &Item,
     dst: &Path,
@@ -614,15 +690,19 @@ fn materialize(
                     if first_err.is_none() {
                         *first_err = Some(format!("{}: {e}", it.rel));
                     }
-                    copy_file(&it.src, dst, it.mtime)?;
-                    Ok((false, true))
+                    match copy_file(&it.src, dst, it.mtime) {
+                        Ok(()) => Ok((false, true)),
+                        Err(e2) if is_transient(e2.as_ref()) => Ok((false, true)), // 瞬态 ⇒ 跳过，别崩
+                        Err(e2) => Err(e2),
+                    }
                 }
             }
         }
-        None => {
-            copy_file(&it.src, dst, it.mtime)?;
-            Ok((false, false))
-        }
+        None => match copy_file(&it.src, dst, it.mtime) {
+            Ok(()) => Ok((false, false)),
+            Err(e) if is_transient(e.as_ref()) => Ok((false, true)), // 瞬态 ⇒ 跳过，别崩
+            Err(e) => Err(e),
+        },
     }
 }
 
@@ -678,6 +758,8 @@ fn retention_deletes(snaps: &[Snap], keep_full: usize, include_labeled: bool) ->
     let mut seen_week = std::collections::HashSet::new();
     let mut seen_month = std::collections::HashSet::new();
     let mut full_seen = 0usize;
+    // raw 档（原始层大域；2026-10-15 老板批 a）的份数游标 —— 只保最新 2 份，见下
+    let mut raw_seen = 0usize;
     let mut newest_done = false;
 
     for s in snaps {
@@ -699,6 +781,18 @@ fn retention_deletes(snaps: &[Snap], keep_full: usize, include_labeled: bool) ->
             newest_done = true;
         }
         if s.label.is_some() && !include_labeled {
+            keep.insert(s.stamp.clone());
+            continue;
+        }
+        if s.tier == "raw" {
+            // raw 档 = 原始层大域专用（每周跑一次；2026-10-15 老板批 a）⇒ **只保最新 2 份**。
+            // 为什么不走下面的桶逻辑：那是给"每天跑"的档设计的（<7 天全留）⇒ 每周跑会按周
+            // 积累（4 份/月），而原始层体量大、又是低频资产 ⇒ 2 份（约 2 周）足够。
+            // 硬编码不加入口：避免参数面膨胀（将来要调再开 `--keep-raw`）。
+            raw_seen += 1;
+            if raw_seen > 2 {
+                continue; // 超份数 → 不保护
+            }
             keep.insert(s.stamp.clone());
             continue;
         }
@@ -944,8 +1038,9 @@ fn parse_argv(rest: &[String], default_tier: &str) -> Result<Argv, Box<dyn std::
             }
             "--tier" => {
                 let t = take_val(rest, i + 1, "--tier")?;
-                if t != "light" && t != "full" {
-                    return Err(format!("bad_args: --tier 只接受 light|full（收到 {t}）").into());
+                // `raw` 档 = 原始层大域专用（2026-10-15 老板批 a；语义见 RAW_TIER 的注释）
+                if t != "light" && t != "full" && t != "raw" {
+                    return Err(format!("bad_args: --tier 只接受 light|full|raw（收到 {t}）").into());
                 }
                 a.tier = t;
                 i += 2;
@@ -3008,6 +3103,106 @@ mod tests {
 
     fn snap(stamp: &str, tier: &str, label: Option<&str>, complete: bool) -> Snap {
         snap_stamp(stamp, tier, label, complete)
+    }
+
+    /// 2026-10-15（老板批 a+b）：原始层大域单列 `raw` 档 + `logs` 任何档都不进。
+    ///
+    /// 判据能红（**已实测**）：首版把过滤写成 `in_raw_tier(rel) != (tier=="raw")`，
+    /// 而 `in_raw_tier` 不认祖先 ⇒ **raw 档在根就剪光整棵树**（真实跑出 0 文件/0 B）。
+    /// 下面的 `("parquet_v2", "raw", false)` 这一条正是那个 bug 的回归锚点。
+    #[test]
+    fn raw_tier_and_logs_exclusion() {
+        // 原始层**大域**（ashare_minute 52,155 + crypto 16,626 文件）⇒ 在 RAW_TIER 内
+        assert_eq!(raw_tier_rel("parquet_v2/raw/ashare_minute"), 2);
+        assert_eq!(raw_tier_rel("parquet_v2/raw/ashare_minute/2026-10/2026-10-15.parquet"), 2);
+        assert_eq!(raw_tier_rel("parquet_v2/raw/crypto/2026-10-15/BTCUSDT.klines.gz"), 2);
+        // 原始层**小域**（ann/rep/eastmoney/gpcw/pool/fut/news，合计 ~1,300 文件）⇒ 无关
+        assert_eq!(raw_tier_rel("parquet_v2/raw/ann/2026-10-15/x.gz"), 0);
+        assert_eq!(raw_tier_rel("parquet_v2/raw/fut"), 0);
+        assert_eq!(raw_tier_rel("parquet_v2/raw/eastmoney"), 0);
+        // **祖先**必须被认出来（否则走不到目标）
+        assert_eq!(raw_tier_rel("parquet_v2"), 1);
+        assert_eq!(raw_tier_rel("parquet_v2/raw"), 1);
+        assert_eq!(raw_tier_rel("ducklake"), 0);
+
+        // walk 的唯一判定入口 `tier_skip(rel, tier)` ⇒ true = 跳过
+        for (rel, tier, skip) in [
+            // raw 档：祖先放行（关键！）、目标放行、无关跳过
+            ("parquet_v2", "raw", false),
+            ("parquet_v2/raw", "raw", false),
+            ("parquet_v2/raw/crypto", "raw", false),
+            ("parquet_v2/raw/ann", "raw", true),
+            ("ducklake", "raw", true),
+            ("logs", "raw", true),
+            // 主档：跳"在 RAW_TIER 内"的，但祖先照进（否则到不了兄弟目录 raw/ann）
+            ("parquet_v2", "light", false),
+            ("parquet_v2/raw", "light", false),
+            ("parquet_v2/raw/crypto", "light", true),
+            ("parquet_v2/raw/ashare_minute", "full", true),
+            ("parquet_v2/raw/ann", "light", false),
+            ("ducklake", "light", false),
+        ] {
+            assert_eq!(
+                tier_skip(rel, tier),
+                skip,
+                "档位过滤不符：rel={rel} tier={tier}"
+            );
+        }
+
+        // `logs` 任何档都不进（老板批 b）
+        assert!(is_excluded("logs"));
+        assert!(is_excluded("logs/2026-10-15/20261015-230004-1-日更机械.jsonl"));
+        // 反向：别把 `logs_old` 这类前缀误伤（EXCLUDE_PREFIXES 是"等于或带 /"）
+        assert!(!is_excluded("logs_old"));
+    }
+
+    /// 瞬态 IO 错误必须被识别 —— 它是 2026-10-16「快照停摆」的直接根因
+    /// （`copy_file` 的 `File::open(src)?` 冒泡 ⇒ 一个 `.tmp` 消失就崩整个快照）。
+    ///
+    /// 判据能红：把 `is_transient` 改成恒 `true` ⇒ 后两条断言红（真错误被静默跳过）；
+    /// 改成恒 `false` ⇒ 前两条红（瞬态仍会崩快照）。
+    #[test]
+    fn transient_io_errors_are_recognized() {
+        use std::io::{Error, ErrorKind};
+        let e = Error::from(ErrorKind::NotFound);
+        assert!(is_transient(&e as &dyn std::error::Error));
+        let e = Error::from(ErrorKind::PermissionDenied);
+        assert!(is_transient(&e as &dyn std::error::Error));
+        // 真错误仍要冒泡（磁盘满/IO 错/写入失败 ⇒ 必须暴露，不许静默跳过）
+        for k in [ErrorKind::WriteZero, ErrorKind::Other, ErrorKind::UnexpectedEof] {
+            let e = Error::from(k);
+            assert!(!is_transient(&e as &dyn std::error::Error), "{k:?} 不该被判为瞬态");
+        }
+        // 非 IO 错误（如业务错）一律真错误
+        let e: Box<dyn std::error::Error> = "业务错".into();
+        assert!(!is_transient(e.as_ref()));
+    }
+
+    /// raw 档只保最新 2 份（桶逻辑是给每天跑的档设计的；每周跑会按周积累）。
+    ///
+    /// ⚠️ age 必须 ≥ 2：`retention_deletes` 的 **24h 保护期**（`age <= 1`）在 raw 判定
+    /// **之前** `continue` ⇒ 今天/昨天的快照根本不进 raw 计数（首版测试用 ago=0 因此假失败，
+    /// 实删 1 而非 2 —— 那是保护期在起作用，不是 raw 逻辑错）。
+    #[test]
+    fn raw_tier_keeps_two() {
+        let (y, m, d, ..) = now_parts();
+        let today = days_from_civil(y, m as i32, d as i32);
+        let mk = |ago: i64, hhmmss: &str, tier: &str| {
+            snap(&format!("{}_{hhmmss}", ymd(today - ago)), tier, None, true)
+        };
+        let snaps = vec![
+            mk(2, "130000", "light"), // 主档最新（age>1 ⇒ 不受保护期，走"最新一份完整"必留）
+            mk(2, "120000", "raw"),   // raw 第 1 新 → 留
+            mk(9, "120000", "raw"),   // raw 第 2 新 → 留
+            mk(16, "120000", "raw"),  // raw 第 3 新 → 删
+            mk(23, "120000", "raw"),  // raw 第 4 新 → 删
+        ];
+        let dels = retention_deletes(&snaps, 1, false);
+        let raw_dels = snaps
+            .iter()
+            .filter(|s| s.tier == "raw" && dels.contains(&s.stamp))
+            .count();
+        assert_eq!(raw_dels, 2, "raw 档应只删后 2 份（保最新 2 份），实删 {raw_dels}");
     }
 
     /// 2026-09-27 用户定：full 档不 scale → 默认只保 1 份；默认档位必须是 light

@@ -117,6 +117,11 @@ EXPECT_WIN_TASKS = {
     "A-data 原始层补拉": "--phase rawbackfill",
     "A-data 月度池刷新": "--phase pools",        # 每月 1 日（脚本内判"本月首个交易日"）
     "A-data backup auto": None,
+    # 🆕 2026-10-15（老板批 a）：原始层大域单列 `raw` 档 ⇒ **每周**跑一次。
+    #    为什么必须核：主档（light/full）**跳过** `parquet_v2/raw/{ashare_minute,crypto}`
+    #    ⇒ 若这个任务丢了，**原始层就完全没有备份**，而源侧窗口极短（腾讯 m1 ~3.3 日）
+    #    ⇒ 不可再生 ⇒ 这是"静默失去备份"的典型形态（质检只读在役数据，看不出来）。
+    "A-data backup raw": "--tier raw",
     "A-data review ingest": None,
 }
 #: 每个**独立任务**的提示词里必须点名的脚本（防治"任务在、内容被改空"）——
