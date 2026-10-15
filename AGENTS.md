@@ -184,7 +184,7 @@ np_growth2_mainboard·np_growth2v2_mainboard + **B2 专用池 b2_lowvol_800**
 配套**整仓快照备份** `G:\A-data_snapshots\`（`md_tools backup snapshot|list|prune|verify|restore|anchor|auto|hook`）：
 硬链接去重（内容未变零成本）+ 时间桶保留 + 空间守卫；**双档 light / full 内容等同**（在役 9 个 lake 全在
 light 档）；**挂日更序列第 ⑨ 步**；**自动备份 = 写方挂钩为主（18 个落地脚本 25 处 `notify_backup()`）
-+ 计划任务兜底**（「A-data backup auto」每 60 分钟）；⚠️ 元数据两个写方未挂钩。
++ 计划任务兜底**（「A-data backup auto」每 **120** 分钟 —— 2026-10-15 由 60 改，判据 `backup hook install --every 120`，实核 `schtasks /xml` = `<Interval>PT2H</Interval>`；配合写锁「让路」不再与机械写方抢 G 盘 IO）；⚠️ 元数据两个写方未挂钩。
 恢复演练已实演 PASS（62GB/14.7 分钟 + 914 parquet/18 表行数逐一一致）⇒ **在役 9 个 lake 全在快照内、
 恢复=纯回拷**；时间基线与流程见 `docs\质检\恢复演练_20260927.md`。
 > 📚 **本域完整演进史（历次审查逐条 / 策略结论数字 / 源侧踩坑细节）→ `.agents/docs/域演进与审查记录.md`**（2026-10-14 从本文件下沉）。
