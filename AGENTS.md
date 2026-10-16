@@ -511,10 +511,12 @@ B10 瞬态跳过；**28 例判据自检**）；
   / `overview` 市场总览；落地在 Python 侧 `加密日更.py`，本子命令不联网）
   **2026-10-15 缺陷清算（D-MMR/D-LIQFEE/D-FUNDIDX；口径正本 `.agents\docs\加密域数据源与完整性.md` §11）**：
   加密回测新增 `--maint-tiers <JSON>` —— **逐符号**维持保证金档位（**累进式**：每档只对该档区间乘自己的率，与旧的跳变式/简化全局表都不同）+ 可带逐符号强平费率；
-  来源 = OKX 公开 `position-tiers`（**Binance `leverageBracket` 需签名、公开读不到**），生成器 `工作区\缺陷清算_20261015\_gen_mmr_tiers.py` → `报告\元数据\crypto\mmr_tiers.json`，**管线自动传**（`pl["maint_tiers"]` 可覆盖 / 置 `""` 关闭）。
+  来源 = OKX 公开 `position-tiers`（**Binance `leverageBracket` 需签名、公开读不到**：实测 401 `-2014`，`www.binance.com/bapi` 五个候选路径全 404）**＋ Bybit 公开 `risk-limit`（免签名、与 Binance 命名一致，补 OKX 没有的那一半）**；
+  生成器**正本** `scripts\v2\落地\加密维持保证金档位.py`（旧的一次性脚本 `工作区\缺陷清算_20261015\_gen_mmr_tiers.py` 已退役）→ `报告\元数据\crypto\mmr_tiers.json`（**覆盖 9 → 460 个符号**，逐符号强平费取 Binance `/fapi/v1/exchangeInfo` 的 `liquidationFee`；未覆盖 50 个在 `_meta.uncovered` 点名），**管线自动传**（`pl["maint_tiers"]` 可覆盖 / 置 `""` 关闭）。判据 = 落地回归 **CRYPTO-05**（`--self-test` 37 例 + 变异 8/8 能红），口径正本 `.agents\docs\加密域数据源与完整性.md` §11.3。
   产物新增：`crypto.costs.maint_tiers{path,symbols_used,symbols_uncovered,mode}`（**部分覆盖必须点名**：未覆盖的仍走简化表且留在 `unmodeled` 里）· `costs.liq_fee_source`(`explicit`/`maint_tiers_max`/`default_zero`/`liquidation_disabled`) + `liq_fee_unmodeled{,_symbols_n}` · `funding_interval_mode`(`observed`/`assumed_8h`/`off`) + `funding_intervals_h`（逐符号中位间隔）+ `funding_interval_warning` —— **跨 run 比年化前先看这三个字段**。
+  🔴 **判断"强平费建模了没有"看 `liq_fee_unmodeled_symbols_n`（0 = 逐符号全覆盖），不是看 `liq_fee_source`** —— 后者描述的是**全局兜底率**，逐符号命中时根本不走它（2026-10-16 生产侧据此读错过一次）。
   ⚠️ **真实费率路径本来就按 `funding_time` 实际时刻逐笔结**（4h/8h/1h 全对）；"固定费率路径按 8h 槽位"是**假定口径**，两者互斥（旧注释只描述了一条，别照它改另一条 —— 本轮据此改过一次，实测后回滚）；
-  ⚠️ **符号级强平费精确计费未做**（现为全局单一费率取最大），缺口由产物字段暴露。
+  ⚠️ **符号级强平费精确计费已做**（逐符号 `liq_fee_by_symbol`，来源 = Binance `exchangeInfo.liquidationFee`，2026-10-16 task-15 起全覆盖；旧文案"现为全局单一费率取最大"已过期）。
   **D7 溢写**（同行清算）：策略执行连接（`apps\strategy\ctx.py`）现显式设 `threads=4 / memory_limit=4GB / temp_directory`（与 `sources.py` 六处同口径；解析优先级 **显式参数 > `ADATA_STRATEGY_TMP` > `_state\tmp\strategy`**，目录建不出即 `BadArgs` fail-closed）
   —— 修前一次回测在 `apps\.tmp` 堆 **47.5GB**；判据 = `apps\.tmp` 新增文件数 = 0（回归 `cd apps && %PY% strategy\tests\run_all.py --only spill`）。
   **D8 存档解析**（同行清算）：`95-网页存档` 的 `.md` 缺 frontmatter ⇒ 解析失败（kb 只打一行 stderr 就丢）。已补 3 个存量文件、**解析失败 0**；

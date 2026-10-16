@@ -2327,6 +2327,31 @@ def case_CRYPTO04_archive_source_check_selftest() -> list:
     ]
 
 
+def case_CRYPTO05_mmr_tiers_selftest() -> list:
+    """CRYPTO-05（2026-10-16）：加密「逐符号维持保证金档位」生成器的离线自检进回归网。
+
+    背景（task-15）：产物 `报告\\元数据\\crypto\\mmr_tiers.json` 是引擎 `--maint-tiers` 的输入，
+    覆盖 9 → 460 个符号（生产池 193 只里 171 只已建模）。它的每一条判据错了都是**静默错数**：
+      · 家族映射（`1000PEPEUSDT`→`PEPE-USDT`）错了 ⇒ 档位挂到别的币；
+      · 换算漏了 ctVal/价格 ⇒ 档界差几个数量级（上一版就埋了 1000 倍偏差的坑）；
+      · 末档没补到 1e12 ⇒ 大仓位撞引擎 fail-closed；
+      · 合并时"重算覆盖既有条目" ⇒ 悄悄改掉生产侧已经用过的档位。
+    本用例只跑 `--self-test`（**不联网、不连库、秒级**）；真取数与产物体检见
+    `--refresh` / `--verify`（要联网，不进 CI）。
+    """
+    import subprocess
+    mod = LANDING / "加密维持保证金档位.py"
+    r = subprocess.run([sys.executable, str(mod), "--self-test"],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    t = ((r.stdout or "") + (r.stderr or "")).strip()
+    return [
+        ("CRYPTO-05 加密维持保证金档位 --self-test 全过（37 例：家族映射/张→USDT 换算/小档界不压 0/"
+         "不猜/费率域/合并不收缩/引擎契约能红/Bybit mmDeduction ≡ 累进式对拍）",
+         r.returncode == 0 and "全部通过" in t,
+         (t.splitlines()[-1][:140] if t else "")),
+    ]
+
+
 CASES = {    "REP-01 研报域（类别·路径·NaN·反爬·派生列名·三脚本自检）": case_REP01_report_domain,
     "RT-SNAP-01 实时快照通道（单位/停牌/前缀/failover）": case_RT_SNAP01_snapshot_channel,
     "C-1 财务公告流四关键词共写": case_C1_ann_disclosure_multi_keyword,    "C-1b 写后读回核对判据自证": case_C1_merge_readback_guard,
@@ -2347,6 +2372,7 @@ CASES = {    "REP-01 研报域（类别·路径·NaN·反爬·派生列名·三�
     "B1-residual 加密账本「该日已闭合」守门": case_B1residual_closed_day,
     "CRYPTO-03 加密日更预算闸 fail-fast（自检）": case_CRYPTO03_budget_failfast_selftest,
     "CRYPTO-04 加密归档源（D1 落地 + D2 账本↔S3 对拍判据，自检）": case_CRYPTO04_archive_source_check_selftest,
+    "CRYPTO-05 加密维持保证金档位（家族映射/换算/合并不收缩/Bybit 对拍，自检）": case_CRYPTO05_mmr_tiers_selftest,
     "CD-CR-04 加密逐标的覆盖判据": case_CDCR04_symbol_coverage,
     "AP-01 交易日历水平线 fail-closed": case_AP01_calendar_horizon,
     "GATE-NEW-02 指纹报警不洗白基线": case_FP02_changed_not_washed,
