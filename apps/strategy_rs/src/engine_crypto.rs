@@ -278,6 +278,13 @@ pub struct CryptoSummary {
     /// 真实资金费表里各符号的**结算间隔中位数（小时）**（D-FUNDIDX 回显）；
     /// 无表时为空。消费侧用它判"固定 8h 口径对该符号准不准"。
     pub funding_intervals_h: BTreeMap<String, f64>,
+    /// **显式 `frac == 0` 被跳过（不开仓）的决策条数**（契约 v5 口径，2026-10-16）。
+    ///
+    /// 语义 = 策略显式声明"这一仓我不要"：不成交、**不进 `rejects`**（不是执行失败），
+    /// 但**必须计数** —— 否则"策略算错给出 0"会静默变成"没信号"。
+    /// 只对"会开/加新仓"的决策生效；平仓（`reduce_only`）与反手平旧腿照常执行；
+    /// 越界（<0 / >1）**仍走 fail-closed 进 `rejects`**（口径未放宽）。
+    pub frac_zero_n: usize,
 }
 
 /// 真实资金费序列：`symbol → 按时间升序的 (结算时刻, 费率, 标记价)`。
@@ -720,6 +727,15 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
     let mut liq_fee_unmodeled_n = 0usize;
     let mut liq_fee_covered: Vec<String> = Vec::new();
     let mut funding_intervals_h: BTreeMap<String, f64> = BTreeMap::new();
+    // 🔴 **显式 `frac == 0` 的"不开仓"计数**（2026-10-16，契约 v5 配套口径）：
+    //    0 是策略的**显式声明**（"这一仓我不要"）⇒ 不成交、不进 `rejects`（不是执行失败）；
+    //    但**必须计数**：否则"策略算错给出 0"会静默变成"没信号"（最怕的失效形态）。
+    //    口径边界（与 `execute()` 的同名分支一一对应）：
+    //      · `reduce_only` 的**平仓**决策不吃 frac ⇒ 照常执行（不跳过）；
+    //      · 反手（持反向仓）会走 `execute` 的平旧分支（也不用 frac）⇒ 照常执行；
+    //      · 只有"开/加新仓"的决策会被跳过；
+    //      · 越界（<0 / >1）仍走 `execute` 里的 fail-closed（进 `rejects`）—— **口径未放宽**。
+    let mut frac_zero_n = 0usize;
 
     let mut trades: Vec<CryptoTrade> = Vec::new();
     let mut rejects: Vec<CryptoReject> = Vec::new();
@@ -1097,6 +1113,20 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
                     });
                     continue;
                 }
+                // 🔴 显式 `frac == 0` ⇒ **不开仓 + 计数**（语义见 `frac_zero_n` 声明处）。
+                //    判定"会不会开/加新仓"用与 `execute()` 同源的 2 行规则：
+                //    持反向仓 ⇒ 走平旧分支（不吃 frac，照常执行）；否则开/加 ⇒ 跳过。
+                {
+                    let want_long = d.action == "buy";
+                    let reverse = pf
+                        .positions
+                        .get(&d.ts_code)
+                        .is_some_and(|p| (p.direction > 0) != want_long);
+                    if d.frac == Some(0.0) && !d.reduce_only && !reverse {
+                        frac_zero_n += 1;
+                        continue;
+                    }
+                }
                 match execute(&mut pf, d, dbar, cfg, &mut marks) {
                     Ok(tr) => {
                         trades.push(tr);
@@ -1233,6 +1263,7 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
         liq_fee_unmodeled_n,
         liq_fee_covered,
         funding_intervals_h,
+        frac_zero_n,
     })
 }
 
@@ -1574,6 +1605,34 @@ mod tests {
             bars.to_string_lossy().to_string(),
             dec.to_string_lossy().to_string(),
         )
+    }
+
+    /// 🔴 显式 `frac == 0` ⇒ **不开仓 + 计数**（契约 v5 配套口径，2026-10-16）。
+    ///
+    /// 口径：0 = 策略显式声明"这一仓我不要" ⇒ 不成交、**不进 `rejects`**（不是执行失败），
+    /// 但必须**可见**（`frac_zero_n`）—— 否则"策略算错给出 0"会静默变成"没信号"。
+    /// 同一条用例钉住**没被放宽**的那一半：越界（<0 / >1）仍 fail-closed 进 `rejects`。
+    #[test]
+    fn explicit_zero_frac_skips_open_and_counts_but_out_of_range_still_rejected() {
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,101.0,99.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',101.0,102.0,100.0,101.0,0,0",
+            "'BTCUSDT','2026-10-01 00:02:00',101.0,103.0,100.0,102.0,0,0",
+            "'BTCUSDT','2026-10-01 00:03:00',102.0,104.0,101.0,103.0,0,0",
+        ];
+        // ① frac=0 ⇒ 跳过（计数）；② frac=1.5 ⇒ 越界拒单；③ frac=0.5 ⇒ 正常开仓
+        let dec = [
+            "'BTCUSDT','2026-10-01 00:00:00','buy',0.0",
+            "'BTCUSDT','2026-10-01 00:01:00','buy',1.5",
+            "'BTCUSDT','2026-10-01 00:02:00','buy',0.5",
+        ];
+        let (b, d) = fixture_frac(&bars, &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let s = run(&store, &cfg()).expect("run");
+        assert_eq!(s.frac_zero_n, 1, "显式 frac=0 必须被计数（跳过且可见）");
+        assert_eq!(s.trades.len(), 1, "只有 frac=0.5 那条成交: {:?}", s.rejects);
+        assert_eq!(s.rejects.len(), 1, "越界仍必须拒单（口径未放宽）");
+        assert!(s.rejects[0].reason.contains("frac 非法"), "{:?}", s.rejects);
     }
 
     #[test]

@@ -1272,6 +1272,11 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             "decisions_real": s.decisions_total as u64,
             "trades": s.trades.len() as u64,
             "rejects": s.rejects.len() as u64,
+            // 🔴 **显式 `frac == 0` 被跳过的决策条数**（契约 v5 配套口径，2026-10-16）：
+            //    0 = 策略显式声明"这一仓我不要" ⇒ 不成交、**不计入 rejects**（不是执行失败），
+            //    但必须可见 —— 否则"策略算错给出 0"会静默变成"没信号"。
+            //    非 0 时 `trades + rejects + frac_zero_n` 才等于真决策数（口径见 docs）。
+            "frac_zero_n": s.frac_zero_n as u64,
             "closes": closes as u64, "wins": wins as u64, "losses": losses as u64,
             "win_rate": if closes > 0.0 { wins / closes } else { 0.0 },
             "total_fees": sim_core::fmt::round_n(s.fees_total, 4),
