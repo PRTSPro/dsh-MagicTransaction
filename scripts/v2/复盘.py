@@ -1344,6 +1344,37 @@ def write_evidence(root: Path, ev: dict) -> tuple:
 # 🔴 老板 2026-10-16 定：复盘**第一步是读一遍当天的对话**，然后由会话自己判断"派谁、审什么"。
 #    ⇒ 机械层要保证"对话读得到、读了有痕"：把当天会话清单落成 `报告\复盘\<D>\对话索引.md`，
 #    判据（复盘域）断言它存在且非空 —— 否则"读了没有"就无从判定（自动化会静默腐烂）。
+def _sid8(s) -> str:
+    """会话 id 的短标识：`session-<uuid>` 取 uuid 段前 8（首版直接 [:8] ⇒ 整列都是 `session-`，零信息量）。"""
+    raw = str((s or {}).get("id") or "")
+    if raw.startswith("session-"):
+        raw = raw[len("session-"):]
+    return (raw[:8] or "-")
+
+
+def _first_task_line(s) -> str:
+    """取「第一条真人/Lead 写的任务句」—— 跳过 `<system-reminder>` 注入块。
+
+    首版直接拿 first_user ⇒ 子代理那几行的首条消息全是 `You are teammate "..."`，
+    看不出"被派去干什么"（真正有价值的任务书在注入块之后）。
+    """
+    txt = str((s or {}).get("first_user") or "")
+    if "</system-reminder>" in txt:
+        txt = txt.split("</system-reminder>", 1)[1]
+    keep = []
+    for line in txt.splitlines():
+        t = line.strip()
+        if not t or t.startswith("<system-reminder") or t.startswith("</system-reminder"):
+            continue
+        if t.startswith("You are teammate") or t.startswith("You are an AI agent"):
+            continue
+        keep.append(t)
+    out = " ".join(" ".join(keep).split()).replace("|", "/")
+    if not out:
+        out = " ".join(str((s or {}).get("title") or "").split()).replace("|", "/")
+    return out[:70] or "(无真人任务句)"
+
+
 def write_dialog_index(root: Path, d: str, days_back: int = 3) -> Path | None:
     r"""当天会话清单 → `报告\复盘\<D>\对话索引.md`（取不到就返回 None，不阻断证据包）。
 
@@ -1392,11 +1423,11 @@ def write_dialog_index(root: Path, d: str, days_back: int = 3) -> Path | None:
                 t = _dt.fromtimestamp(_ms(s) / 1000.0).strftime("%H:%M")
             except Exception:                                        # noqa: BLE001
                 t = "-"
-            msg = str(s.get("first_user") or s.get("title") or "").replace("|", "/")
-            msg = " ".join(msg.split())[:70]
+            msg = _first_task_line(s)
             L.append("| %d | %s | `%s` | %s | %s | %s | %s | %s | %s |" % (
-                i, t, str(s.get("id"))[:8], s.get("preset") or "-", s.get("n_user"),
-                s.get("n_asst"), s.get("n_call"), str(s.get("parentSession") or "-")[:8], msg))
+                i, t, _sid8(s), s.get("preset") or "-", s.get("n_user"),
+                s.get("n_asst"), s.get("n_call"),
+                _sid8({"id": s.get("parentSession")}), msg))
         n_dev = sum(1 for s in rows if str(s.get("preset")) == "dev")
         L += ["", "**合计 %d 段**（dev %d / prod %d / 其他 %d）—— 开发与生产的**执行效果**要分开看。"
               % (len(rows), n_dev, sum(1 for s in rows if str(s.get("preset")) == "prod"),
@@ -1413,8 +1444,11 @@ def check_dialog_index(root: Path, activity_days: list) -> list:
     if not p.is_file():
         return ["缺 `对话索引.md`（复盘第一步「读当天对话」没有留痕）：%s ⇒ 跑 `复盘.py 日报 --date %s`"
                 % (p, activity_days[0])]
-    if len(p.read_text(encoding="utf-8", errors="replace").strip()) < 200:
+    body = p.read_text(encoding="utf-8", errors="replace").strip()
+    if len(body) < 200:
         return ["`对话索引.md` 内容过短（<200 字符）⇒ 疑似空壳：%s" % p]
+    if "`session-`" in body:
+        return ["`对话索引.md` 出现**无信息 sid**（`session-`）⇒ sid 取值写错（`session-<uuid>` 要取 uuid 段）：%s" % p]
     return []
 
 
