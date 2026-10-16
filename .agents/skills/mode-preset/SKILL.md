@@ -23,8 +23,10 @@ whenToUse: '当用户说「装预设/切模式/开发模式/生产模式/这个�
    （分裂就会漂移；漂移是这条链最典型的失效）。
 6. **persona 文本内联**：不写外链 —— `cordis:include` 只挂载入口列表、不检视文本文件，
    外链一失败就是**静默无人格**。改 persona 就改 YAML 里那段文本。
-7. **改完必跑判据**：`%PY% scripts\v2\质检\预设体检.py`（门禁「预设域」，含 **11 例**负例自证）——
-   它判「两个预设的行集与值只允许差在声明过的差异上」；`--self-test` 证明判据**能红**。
+7. **改完必跑判据**：`%PY% scripts\v2\质检\预设体检.py`（门禁「预设域」，含 **13 例**负例自证）——
+   它判「两个预设的行集与值只允许差在声明过的差异上」＋ **persona 的「Agent team 协作」段必须逐字成对**
+   （2026-10-16 加：散文段的漂移不会让工具矩阵变化，`check_diff`/`check_semantics` 一条都不红）；
+   `--self-test` 证明判据**能红**。
 8. **不动内置预设与用户选择**：`standard`/`ptc`/`minimal`/`cordis` 一行不改；
    `agent-preset-registry` 的 `default`/`selectedDefault` 也不动。
 
@@ -34,7 +36,7 @@ whenToUse: '当用户说「装预设/切模式/开发模式/生产模式/这个�
 |:--|:--|
 | **源码正本**（改动只改这里） | `E:\A-data\apps\dsh_modes_preset\`（`package.json` + `cordis.patch.yml` + `README.md`） |
 | 设计正本（为什么这么设计） | `.agents\docs\投资系统总纲.md` §6 |
-| 岗位手册 | `.agents\skills\dev-mode\SKILL.md` · `.agents\skills\prod-mode\SKILL.md` |
+| 岗位手册 | `.agents\skills\dev-mode\SKILL.md` · `.agents\skills\prod-mode\SKILL.md` · **协作协议 `.agents\skills\team-collab\SKILL.md`**（两个 persona 都点名它） |
 | 机械判据 | `scripts\v2\质检\预设体检.py`（门禁「预设域」） |
 | profile 侧装配 | `~\.dsh\profiles\web\node_modules\@local\dsh-modes-preset`（**junction**） |
 
@@ -93,6 +95,7 @@ plugin_manager remove_bundle   target=@local/dsh-modes-preset
 | 新会话选不到模式 | bundle 未装 / 行非 active | §3 ①③ 先核；看 `list_plugins` 有无 `broken` 诊断 |
 | 行是 schema 但会话没人格 | persona 渲染失败（插值变量未注册 / `prefix` 非字符串） | 预设体检会判 `{{…}}` 白名单（只允许 `cwd`/`model`）；渲染失败是**静默**的 |
 | 两个模式行为越差越远 | 声明被分裂/单边改动 | `预设体检` 会红（差异集 + 值级比对）；恢复"一处两模式" |
+| 只有一侧 persona 多了/少了「Agent team 协作」段，或两侧措辞不一致 | 散文段的单边改动 —— **工具矩阵完全不变**，差异/值级比对都不会红 | 跑 `预设体检.py`：**team 段成对判据**会点名（2026-10-16 加，含 2 条单边漂移负例）；两侧同改即可 |
 | `Packages: -2` / pnpm 骂 peer deps | 与本包无关：`dsh-find-plugin@0.4.0` 与 runtime 不兼容、本就 disabled，装 bundle 时被顺带清掉 | 无需处置 |
 | 目录一挪预设就挂 | junction 不是拷贝 | 按 §2 顺序 remove → 挪 → install |
 | 装了但"没变化" | 在**老会话**里验证 | 开新会话 |

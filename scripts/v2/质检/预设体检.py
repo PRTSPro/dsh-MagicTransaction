@@ -57,9 +57,18 @@ SHARED_EXPECTED_LEN = {"dev": 33, "prod": 33}
 PERSONA_MIN_EXEMPT: set[str] = set()
 
 PERSONA_KEYWORDS = {
-    "dev": ["开发模式", "硬边界", "改预设", "自我放宽", "工作区", "预设体检"],
-    "prod": ["生产模式", "信号=建议", "数据不新鲜", "只读系统", "开发模式"],
+    "dev": ["开发模式", "硬边界", "改预设", "自我放宽", "工作区", "预设体检",
+            "team-collab", "Agent team 协作"],
+    "prod": ["生产模式", "信号=建议", "数据不新鲜", "只读系统", "开发模式",
+             "team-collab", "Agent team 协作"],
 }
+# 2026-10-16（Agent team 协作能力）加：两个 persona 里各有一段同一份「协作协议短纪律」，
+# 除本判据外没有别的机械判据会盯它 —— 一段被删/被改而另一段照旧 = **单边漂移**（看不见）。
+TEAM_SECTION_RE = re.compile(r"^## ★ Agent team 协作.*?(?=^## |\Z)", re.M | re.S)
+# 该段落必须点名的关键事实（缺任一 ⇒ 队友侧会照着错的前提干活）：
+#   `blocked_by` 必须说明"只记录依赖、不驱动流程"（它不会唤醒 owner）；
+#   🔴 「不可嵌套」必须写明（实测 `TEAM_LEAD_REQUIRED` 守卫）——否则会设计出跑不起来的多级团队。
+TEAM_SECTION_NEEDS = ("blocked_by", "不可嵌套")
 # persona 模板里允许的插值变量白名单（在内置预设里实测出现过；其它变量**未验证**，
 # 一旦渲染失败是静默的 ⇒ 白名单之外一律判红）
 ALLOWED_VARS = {"cwd", "model"}
@@ -381,6 +390,41 @@ def check_semantics(blocks: dict, problems: list[str]) -> None:
         problems.append("生产模式的 `delegation/tool-workflow` 应为禁用（重编排只归开发模式）")
 
 
+def check_team_protocol(blocks: dict, problems: list[str]) -> tuple[int, int]:
+    """两个 persona 里的「Agent team 协作」段必须**逐字成对** + 点名两条硬事实。
+
+    > 2026-10-16 新增（老板拍板加"跨模式拉队友"能力同日）。
+    > 为什么必须机械判：这段是**散文** —— 只改一侧不会让工具矩阵漂移（行集/值全都不变），
+    > `check_diff` / `check_semantics` 一条都不会红，于是「开发模式能拉人、生产模式那段没了」
+    > 这种不对称会静默存在。口径写在 `PERSONA_KEYWORDS` 里只能判"关键词还在"，
+    > 判不了"两边不一样" ⇒ 这里补一条**成对比对**。
+    """
+    lens = (0, 0)
+    if not require_pair(blocks, []):
+        return lens
+    secs: dict[str, str] = {}
+    for pid in ("dev", "prod"):
+        m = TEAM_SECTION_RE.search(blocks[pid].persona)
+        if m is None:
+            problems.append(f"🔴 `{pid}` persona 缺「Agent team 协作」段"
+                            f"（2026-10-16 能力；照另一侧补齐，别单边删）")
+            continue
+        secs[pid] = m.group(0).strip()
+    if len(secs) == 2:
+        lens = (len(secs["dev"]), len(secs["prod"]))
+        if secs["dev"] != secs["prod"]:
+            problems.append(
+                f"🔴 两个 persona 的「Agent team 协作」段**不是逐字相同**"
+                f"（dev {lens[0]} 字符 / prod {lens[1]} 字符）—— 单边改动＝漂移；"
+                f"要么两侧同改，要么把差异登记成声明过的差异")
+        for pid, sec in secs.items():
+            for need in TEAM_SECTION_NEEDS:
+                if need not in sec:
+                    problems.append(f"🔴 `{pid}` 的协作段缺关键事实「{need}」"
+                                    f"（不可嵌套建团 / blocked_by 不驱动流程 是实测约束）")
+    return lens
+
+
 def check_personas(blocks: dict, problems: list[str]) -> tuple[int, int]:
     lens = (0, 0)
     if not require_pair(blocks, []):
@@ -414,6 +458,8 @@ def check_refs(problems: list[str]) -> dict:
     facts = {}
     for rel in (".agents/docs/投资系统总纲.md", ".agents/skills/dev-mode/SKILL.md",
                 ".agents/skills/prod-mode/SKILL.md", ".agents/skills/mode-preset/SKILL.md",
+                # 2026-10-16：协作协议正本（两个 persona 都点名它；缺了就是"照着不存在的技能干活"）
+                ".agents/skills/team-collab/SKILL.md",
                 ".dsh/skills/dev-mode/SKILL.md", ".dsh/skills/prod-mode/SKILL.md"):
         p = ROOT / rel
         if not p.exists():
@@ -458,6 +504,7 @@ def check_source(text: str, problems: list[str], label: str) -> None:
     check_diff(blocks, sub)
     check_semantics(blocks, sub)
     check_personas(blocks, sub)
+    check_team_protocol(blocks, sub)
     if label != "real":
         problems.extend(f"[{label}] {s}" for s in sub)
     else:
@@ -543,6 +590,24 @@ def self_test() -> int:
 
     results = []
     codes = {"good": 0}
+
+    # 2026-10-16 立（Agent team 协作段）：**单边漂移必须判红**。
+    # ⚠️ 两侧的段标题**文本完全相同**（只有 YAML 缩进不同）⇒ `str.replace(mark, new)` 会
+    #    **两侧一起改**（那样就不是"单边"了，负例失去意义）；且首版写死锚点字符串时缩进抄错，
+    #    被下面这条断言当场拦住（负例造假本身就是一类 bug —— 2026-10-12 踩过）。
+    #    ⇒ 这里只改**第一处**（文件顺序 = dev 在前）。
+    dev_mark = next((ln for ln in real.splitlines() if ln.strip().startswith("## ★ Agent team 协作")), "")
+    assert real.count(dev_mark) == 2, f"协作段标题应为两份（dev/prod 各一）：{real.count(dev_mark)}"
+    mixed = real.replace(dev_mark, dev_mark.replace("Agent team 协作", "团队协作"), 1)
+    dev_only_renamed = real[:real.index(dev_mark)] + mixed[real.index(dev_mark):]
+    assert dev_only_renamed.count("团队协作") == 1 and real.count(dev_mark) == 2, \
+        "单边改名用例的 mutation 未生效（两侧被一起改了 = 空操作）"
+    cases.append(("team-section-dev-renamed", dev_only_renamed))
+    prod_body = "mode` **一律显式**（省略＝继承我的模式）"
+    assert real.count(prod_body) >= 2, "prod 侧协作段锚点缺失 —— 单边漂移用例锚点失效"
+    cases.append(("team-section-prod-altered", real.replace(
+        prod_body, "mode` 可显式（省略即继承我的模式）", 1)))
+
     for label, text in cases:
         problems: list[str] = []
         check_source(text, problems, label)
@@ -559,7 +624,24 @@ def self_test() -> int:
     return 0 if ok else 1
 
 
+def _force_utf8() -> None:
+    """stdout/stderr 一律 UTF-8（**带 errors=replace 兜底**）。
+
+    > 2026-10-16 实测事故：本脚本的 FAIL 明细里有 🔴（`check_semantics` / 必填 Config 那几条）。
+    > 在 **GBK 控制台**（计划任务/PS 5.1 不带 `PYTHONIOENCODING`、stdout=cp936）下，
+    > `print(f"  - {p}")` 会抛 `UnicodeEncodeError: 'gbk' codec can't encode character '\\U0001f534'`
+    > —— 判据**在该红的时候崩溃**：rc 仍是 1，但明细只打了前 3 条就没了，读的人拿不到原因。
+    > 同一类坑在 `日更机械.py` 已踩过一次（`⏳` 撞 GBK）⇒ 入口统一 reconfigure。
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
 def main() -> int:
+    _force_utf8()
     as_json = "--json" in sys.argv
     if "--self-test" in sys.argv:
         return self_test()
@@ -593,6 +675,9 @@ def main() -> int:
     for pid, b in blocks.items():
         facts[f"preset:{pid}"] = {"name": b.name, "order": b.order, "rows": len(b.rows),
                                   "persona_chars": len(b.persona)}
+    _tp: list[str] = []
+    facts["team_section_chars"] = check_team_protocol(blocks, _tp)
+    problems.extend(_tp)
     facts.update(check_refs(problems))
 
     print("== 预设体检（dev 开发模式 / prod 生产模式）==")
@@ -600,6 +685,8 @@ def main() -> int:
         print(f"  {pid:5s} name={b.name} order={b.order} 子行={len(b.rows)} persona={len(b.persona)} 字符")
     print(f"  差异：dev 独有 = {sorted(set(blocks['dev'].rows) - set(blocks['prod'].rows))}；"
           f"prod 独有 = {sorted(set(blocks['prod'].rows) - set(blocks['dev'].rows))}")
+    print(f"  协作段：dev = {facts['team_section_chars'][0]} 字符 / "
+          f"prod = {facts['team_section_chars'][1]} 字符（要求逐字相同）")
     if facts.get("retired_hits"):
         print("  已退役预设名残留：" + "; ".join(facts["retired_hits"]))
     if problems:

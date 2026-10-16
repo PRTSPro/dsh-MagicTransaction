@@ -1,0 +1,326 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""缺陷单体检 —— `工作区\\缺陷单\\<YYYYMMDD>-NN\\` 缺陷单库的机械判据（门禁「缺陷单域」）。
+
+> 2026-10-16 立（老板拍板：缺陷单**单独开一个文件夹**；C = 缺陷单流水线）。
+> 协议正本 = 技能 `.agents\\skills\\team-collab\\SKILL.md` §4；载体 = `scripts\\v2\\缺陷单.py`。
+> 为什么需要判据：缺陷单是**输入台账**，它会**静默腐烂** ——
+>   · 目录名/证据文件不合规（列单工具静默跳过 ⇒ 单子"消失"）
+>   · 六段没写完（出单后没人催 ⇒ 清理时才发现）
+>   · **验收判据被悄悄改写**（= 把"清理"做成"放宽"，本仓最重要的红线）
+>   · **证据被覆盖**（实测记录不再是当时的记录）
+>
+> 判据（FAIL）：
+>   D1 库结构 —— README 在；每个目录名 `YYYYMMDD-NN`；每个目录有 `缺陷单.md`
+>   D2 frontmatter —— 必填 `id/title/status/severity/owner/opened/area/acceptance`；
+>      `status`/`severity` 枚举合法；`id` 形状 `DEF-YYYYMMDD-NN` 且与目录名一致
+>   D3 正文六段 —— 六段标题全在，且**没有"（待填）"占位**（= 没写完）
+>   D4 关单留痕 —— `status=closed` ⇒ `closed` 非空，且正文含 `**关闭（` 段落
+>   D5 证据不可改 —— 同目录 `证据_*` 逐文件 sha256 与基线一致（基线 `_state\\质检\\缺陷单指纹.json`）
+>   D6 验收判据指纹 —— frontmatter 的 `acceptance:` 行 sha256 与基线一致
+>      （**改它 = 改"什么算合格"，必须走老板**；确需改由人跑 `--accept <id>` 签字）
+> 判据（WARN，不判红）：`open` 超过 `--stale-days`（缺省 14）天仍未清。
+>
+> 用法：%PY% scripts\\v2\\质检\\缺陷单体检.py [--json] [--self-test] [--stale-days N] [--accept ID ...]
+> 退出码：0 PASS / 1 FAIL（--self-test 时 0 = 全部用例通过）/ 2 用法错误
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import shutil
+import sys
+import tempfile
+from datetime import date, datetime
+from pathlib import Path
+
+ROOT = Path(r"E:\A-data")
+DEFECT_ROOT = ROOT / "工作区" / "缺陷单"
+BASELINE = ROOT / "_state" / "质检" / "缺陷单指纹.json"
+DIR_RE = re.compile(r"^(\d{8})-(\d{2})$")
+ID_RE = re.compile(r"^DEF-(\d{8})-(\d{2})$")
+STATUSES = ("open", "fixing", "closed", "accepted")
+SEVERITIES = ("low", "medium", "high", "critical")
+REQUIRED_FRONT = ("id", "title", "status", "severity", "owner", "opened", "area", "acceptance")
+SECTIONS = ("现象", "复现命令", "期望 vs 实际", "影响", "建议动作", "验收判据")
+# 半成品标记：出单工具生成的占位符（出现即"没写完"）
+PLACEHOLDER = "（待填）"
+
+
+def _force_utf8() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
+def sha256_file(p: Path) -> str:
+    h = hashlib.sha256()
+    with open(p, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def sha256_text(s: str) -> str:
+    return hashlib.sha256(s.encode("utf-8")).hexdigest()
+
+
+def parse_front(text: str) -> dict:
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return {}
+    out: dict[str, str] = {}
+    for ln in lines[1:]:
+        if ln.strip() == "---":
+            break
+        m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*):\s*(.*)$", ln)
+        if m:
+            out[m.group(1)] = m.group(2).strip()
+    return out
+
+
+def acceptance_line(text: str) -> str:
+    """取 frontmatter 里的 `acceptance:` 行（指纹只钉这一行 —— 判据本质）。"""
+    for ln in text.splitlines()[1:]:
+        if ln.strip() == "---":
+            break
+        if ln.startswith("acceptance:"):
+            return ln.strip()
+    return ""
+
+
+def inspect(root: Path) -> tuple[list[dict], list[str]]:
+    """扫库 → (单据, FAIL 明细)。**目录名不合规的一律列出来**，绝不静默跳过。"""
+    tickets: list[dict] = []
+    fails: list[str] = []
+    if not (root / "README.md").is_file():
+        fails.append(f"D1 缺库说明：{root / 'README.md'}（结构与纪律的正本）")
+    if not root.is_dir():
+        fails.append(f"D1 缺陷单库不存在：{root}")
+        return tickets, fails
+    for d in sorted(p for p in root.iterdir() if p.is_dir()):
+        m = DIR_RE.match(d.name)
+        if not m:
+            fails.append(f"D1 目录名不合规（应为 YYYYMMDD-NN）：{d.name}")
+            continue
+        md = d / "缺陷单.md"
+        if not md.is_file():
+            fails.append(f"D1 缺 `缺陷单.md`：{d.name}")
+            continue
+        text = md.read_text(encoding="utf-8", errors="replace")
+        front = parse_front(text)
+        row = {"dir": d.name, "text": text, "front": front, "evidence": {}}
+        if not front:
+            fails.append(f"D2 {d.name}：缺 frontmatter（首行必须 `---`）")
+        for k in REQUIRED_FRONT:
+            if not front.get(k, ""):
+                fails.append(f"D2 {d.name}：frontmatter 缺 `{k}`（空值也算缺）")
+        if front.get("status") and front["status"] not in STATUSES:
+            fails.append(f"D2 {d.name}：status=`{front['status']}` 不在 {list(STATUSES)}")
+        if front.get("severity") and front["severity"] not in SEVERITIES:
+            fails.append(f"D2 {d.name}：severity=`{front['severity']}` 不在 {list(SEVERITIES)}")
+        im = ID_RE.match(front.get("id", ""))
+        if not im:
+            fails.append(f"D2 {d.name}：id=`{front.get('id', '')}` 形状不是 DEF-YYYYMMDD-NN")
+        elif im.groups() != m.groups():
+            fails.append(f"D2 {d.name}：id 与目录名不一致（id={front['id']}）")
+        # D3 六段 + 无占位
+        for s in SECTIONS:
+            if not re.search(rf"^#+\s*\d*\.?\s*{re.escape(s)}", text, re.M):
+                fails.append(f"D3 {d.name}：正文缺段「{s}」")
+        if PLACEHOLDER in text:
+            fails.append(f"D3 {d.name}：六段仍是占位符「{PLACEHOLDER}」= 没写完")
+        # D4 关单留痕
+        if front.get("status") == "closed":
+            if not front.get("closed"):
+                fails.append(f"D4 {d.name}：status=closed 但 `closed` 为空")
+            if "**关闭（" not in text:
+                fails.append(f"D4 {d.name}：status=closed 但正文没有「**关闭（…）**」留痕"
+                             f"（用 `缺陷单.py close` 关单）")
+        # D5 证据文件（只采集指纹，比对在 check_fingerprints）
+        ev = sorted(p for p in d.glob("证据_*") if p.is_file())
+        row["evidence"] = {p.name: sha256_file(p) for p in ev}
+        row["acceptance_sha"] = sha256_text(acceptance_line(text))
+        tickets.append(row)
+    return tickets, fails
+
+
+def load_baseline() -> dict:
+    if BASELINE.is_file():
+        try:
+            return json.loads(BASELINE.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+    return {}
+
+
+def check_fingerprints(tickets: list[dict], base: dict, accept: set[str]) -> tuple[list[str], dict]:
+    """D5/D6：证据不可改；验收判据行不可悄悄改（`--accept ID` 是显式签字通道）。"""
+    fails: list[str] = []
+    new_state: dict = {"evidence": {}, "acceptance": {}}
+    old_ev = base.get("evidence", {})
+    old_acc = base.get("acceptance", {})
+    for t in tickets:
+        tid = t["front"].get("id", t["dir"])
+        d = t["dir"]
+        new_state["evidence"][d] = t["evidence"]
+        new_state["acceptance"][d] = t["acceptance_sha"]
+        for name, sha in t["evidence"].items():
+            prev = old_ev.get(d, {}).get(name)
+            if prev is not None and prev != sha and tid not in accept:
+                fails.append(f"D5 {d}：证据文件被改动 —— `{name}`（sha256 {prev[:12]} → {sha[:12]}）"
+                             f"；证据只增不改，确需更换请另存新文件")
+        prev_acc = old_acc.get(d)
+        if prev_acc is not None and prev_acc != t["acceptance_sha"] and tid not in accept:
+            fails.append(f"D6 {d}：**验收判据被改动**（acceptance 行 sha256 {prev_acc[:12]} → "
+                         f"{t['acceptance_sha'][:12]}）—— 改「什么算合格」必须经老板；"
+                         f"确需改由人跑 `--accept {tid}` 签字")
+    return fails, new_state
+
+
+def check_stale(tickets: list[dict], stale_days: int, today: date) -> list[str]:
+    warns: list[str] = []
+    for t in tickets:
+        f = t["front"]
+        if f.get("status") not in ("open", "fixing"):
+            continue
+        try:
+            opened = datetime.strptime(f.get("opened", ""), "%Y-%m-%d").date()
+        except ValueError:
+            continue
+        age = (today - opened).days
+        if age > stale_days:
+            warns.append(f"W {t['dir']}：`{f.get('status')}` 已 {age} 天未清（> {stale_days}）—— "
+                         f"要么清、要么 `close`/`accepted` 说清楚")
+    return warns
+
+
+def self_test() -> int:
+    """夹具自检：正例必过、负例必红（含"验收判据被改"/"证据被改"这两条要紧的）。"""
+    tmp = Path(tempfile.mkdtemp(prefix="defect_check_"))
+    cases: list[tuple[str, bool, str]] = []
+    try:
+        good = tmp / "20261016-01"
+        good.mkdir()
+        (tmp / "README.md").write_text("库说明\n", encoding="utf-8")
+        body = ("---\nid: DEF-20261016-01\ntitle: 好单\nstatus: open\nseverity: high\n"
+                "owner: dev\nopened: 2026-10-16\nclosed: \narea: 质检\nacceptance: 判据 A\n---\n\n"
+                + "".join(f"## {i + 1}. {s}\n\n正文\n" for i, s in enumerate(SECTIONS)))
+        (good / "缺陷单.md").write_text(body, encoding="utf-8")
+        (good / "证据_x.txt").write_text("原始证据\n", encoding="utf-8")
+        tickets, fails = inspect(tmp)
+        cases.append(("正例：合规单不报错", not fails, str(fails[:2])))
+        base = {"evidence": {t["dir"]: t["evidence"] for t in tickets},
+                "acceptance": {t["dir"]: t["acceptance_sha"] for t in tickets}}
+        f2, _ = check_fingerprints(tickets, base, set())
+        cases.append(("正例：指纹一致不报错", not f2, str(f2[:2])))
+
+        # 负例：验收判据被改（红线）
+        (good / "缺陷单.md").write_text(body.replace("acceptance: 判据 A", "acceptance: 判据 A（放宽了）"),
+                                      encoding="utf-8")
+        t3, _ = inspect(tmp)
+        f3, _ = check_fingerprints(t3, base, set())
+        cases.append(("负例：验收判据被改必须判红", any("验收判据被改动" in x for x in f3), str(f3[:1])))
+        f3b, _ = check_fingerprints(t3, base, {"DEF-20261016-01"})
+        cases.append(("负例修正：--accept 签字后放行", not any("验收判据被改动" in x for x in f3b), str(f3b[:1])))
+
+        # 负例：证据被覆盖
+        (good / "证据_x.txt").write_text("被改过的证据\n", encoding="utf-8")
+        t4, _ = inspect(tmp)
+        f4, _ = check_fingerprints(t4, base, set())
+        cases.append(("负例：证据被改必须判红", any("证据文件被改动" in x for x in f4), str(f4[:1])))
+
+        # 负例：六段没写完（占位符）
+        (good / "缺陷单.md").write_text(body.replace("## 1. 现象\n\n正文", "## 1. 现象\n\n（待填）"),
+                                      encoding="utf-8")
+        t5, f5 = inspect(tmp)
+        cases.append(("负例：占位符未填必须判红", any("占位符" in x for x in f5), str(f5[:1])))
+
+        # 负例：目录名不合规 / 缺单据文件
+        (tmp / "乱名字").mkdir()
+        (tmp / "20261016-09").mkdir()
+        t6, f6 = inspect(tmp)
+        cases.append(("负例：目录名不合规必须报出", any("目录名不合规" in x for x in f6), str(f6[:2])))
+        cases.append(("负例：缺 缺陷单.md 必须报出", any("缺 `缺陷单.md`" in x for x in f6), str(f6[:2])))
+
+        # 负例：closed 但没有关闭留痕
+        (good / "缺陷单.md").write_text(body.replace("status: open", "status: closed")
+                                       .replace("closed: \n", "closed: 2026-10-16\n"), encoding="utf-8")
+        t7, f7 = inspect(tmp)
+        cases.append(("负例：closed 无「**关闭（」留痕必须判红",
+                      any("没有「**关闭" in x for x in f7), str(f7[:1])))
+
+        # 正例：过期 open 只 WARN（⚠️ 先把上一条用例改成的 closed 还原 —— 夹具顺序错会让这条假绿）
+        (good / "缺陷单.md").write_text(body, encoding="utf-8")
+        t8, _ = inspect(tmp)
+        w = check_stale(t8, stale_days=0, today=date(2026, 11, 1))
+        cases.append(("正例：过期只 WARN（不判红）", len(w) > 0, str(w[:1])))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("== 缺陷单体检 --self-test ==")
+    ok = True
+    for label, passed, detail in cases:
+        ok = ok and passed
+        print(f"  {'PASS' if passed else 'FAIL'}  {label}" + (f"   [{detail[:70]}]" if not passed else ""))
+    print(f"==> {'自检通过' if ok else '自检失败'}（{len(cases)} 例）")
+    return 0 if ok else 1
+
+
+def main() -> int:
+    _force_utf8()
+    args = sys.argv[1:]
+    if "--self-test" in args:
+        return self_test()
+    as_json = "--json" in args
+    accept: set[str] = set()
+    stale_days = 14
+    for i, a in enumerate(args):
+        if a == "--accept":
+            j = i + 1
+            while j < len(args) and not args[j].startswith("--"):
+                accept.add(args[j])
+                j += 1
+        if a == "--stale-days" and i + 1 < len(args):
+            try:
+                stale_days = int(args[i + 1])
+            except ValueError:
+                print("--stale-days 需要整数", file=sys.stderr)
+                return 2
+
+    tickets, fails = inspect(DEFECT_ROOT)
+    base = load_baseline()
+    f2, new_state = check_fingerprints(tickets, base, accept)
+    fails.extend(f2)
+    warns = check_stale(tickets, stale_days, date.today())
+    counts = {s: sum(1 for t in tickets if t["front"].get("status") == s) for s in STATUSES}
+    facts = {"n": len(tickets), "counts": counts,
+             "ids": [t["front"].get("id", "?") for t in tickets],
+             "stale_warns": len(warns)}
+    if as_json:
+        print(json.dumps({"schema": 1, "ok": not fails, "problems": fails, "warns": warns,
+                          "facts": facts}, ensure_ascii=False))
+        return 0 if not fails else 1
+    print("== 缺陷单体检（工作区\\缺陷单\\<YYYYMMDD>-NN\\）==")
+    print(f"  在库 {facts['n']} 张：open {counts['open']} / fixing {counts['fixing']} / "
+          f"closed {counts['closed']} / accepted {counts['accepted']}｜"
+          f"证据文件 {sum(len(t['evidence']) for t in tickets)} 个（指纹已核）")
+    for w in warns:
+        print(f"  {w}")
+    if fails:
+        print(f"\n==> FAIL（{len(fails)} 条）")
+        for p in fails:
+            print(f"  - {p}")
+        return 1
+    # 基线只在**没有 FAIL** 时落盘（否则会把坏状态固化成"合法"）
+    BASELINE.parent.mkdir(parents=True, exist_ok=True)
+    BASELINE.write_text(json.dumps(new_state, ensure_ascii=False, indent=1), encoding="utf-8")
+    print(f"\n==> PASS：D1~D6 全过（指纹基线 {BASELINE}）"
+          + (f"；{len(warns)} 条 WARN（过期未清）" if warns else ""))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

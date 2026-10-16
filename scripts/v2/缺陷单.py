@@ -1,0 +1,379 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""缺陷单.py —— 缺陷单库（`工作区\\缺陷单\\<YYYYMMDD>-NN\\`）的列单/出单/关单载体。
+
+> 老板 2026-10-16 口径：**缺陷单单独开一个文件夹**，一张单一目录。
+> 协议正本 = 技能 `.agents\\skills\\team-collab\\SKILL.md` §4；结构说明 = `工作区\\缺陷单\\README.md`。
+> 为什么要有它：缺陷单是**输入台账**（缺陷单=输入、清理=输出），没有载体就会出现
+> "单据散在对话里 / 状态靠人记 / 关闭后没人知道判据怎么变绿的" —— 三者都会静默腐烂。
+>
+> 子命令：
+>   new   --title T [--area A] [--severity S] [--owner O] [--acceptance A] [--evidence F ...]
+>   list  [--status open|fixing|closed|accepted|all] [--json]
+>   show  <id>
+>   close <id> --note T [--commit SHA]
+>   --self-test   纯函数自检（含负例：坏 frontmatter 必须被报出来，而不是静默当 0 条）
+> 退出码：0 成功 / 1 失败（--self-test 时 0 = 全部用例通过）/ 2 用法错误
+"""
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import sys
+import tempfile
+from datetime import date
+from pathlib import Path
+
+ROOT = Path(r"E:\A-data")
+DEFECT_ROOT = ROOT / "工作区" / "缺陷单"
+ID_RE = re.compile(r"^DEF-(\d{8})-(\d{2})$")
+DIR_RE = re.compile(r"^(\d{8})-(\d{2})$")
+STATUSES = ("open", "fixing", "closed", "accepted")
+SEVERITIES = ("low", "medium", "high", "critical")
+SECTIONS = ("现象", "复现命令", "期望 vs 实际", "影响", "建议动作", "验收判据")
+# 列表排序：状态优先级（在办的排前面）→ 严重度 → id
+STATUS_RANK = {"open": 0, "fixing": 1, "accepted": 2, "closed": 3}
+SEVERITY_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+FRONT_KEYS = ("id", "title", "status", "severity", "owner", "opened", "closed", "area", "acceptance")
+
+
+def _force_utf8() -> None:
+    """stdout/stderr 一律 UTF-8（带兜底）—— 计划任务/PS 5.1 下 stdout=cp936，emoji 会崩。"""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
+def parse_frontmatter(text: str) -> dict:
+    """取 `---` 开头那段的扁平 `key: value`（值里的 `:` 只切第一个）。
+
+    ⚠️ 不做 YAML 依赖（本脚本要在任何解释器下都能跑）；因此**形状写死**：
+    只认扁平标量，遇到嵌套就如实报 unknown 键而不是猜。
+    """
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return {}
+    out: dict[str, str] = {}
+    for ln in lines[1:]:
+        if ln.strip() == "---":
+            break
+        m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*):\s*(.*)$", ln)
+        if m:
+            out[m.group(1)] = m.group(2).strip()
+    return out
+
+
+def read_ticket(path: Path) -> dict:
+    """读一张单 → {dir, path, front, missing_sections, errors}。"""
+    text = path.read_text(encoding="utf-8", errors="replace")
+    front = parse_frontmatter(text)
+    errors: list[str] = []
+    if not front:
+        errors.append("缺 frontmatter（首行必须是 `---`）")
+    else:
+        for k in ("id", "title", "status"):
+            if not front.get(k):
+                errors.append(f"frontmatter 缺 `{k}`")
+        if front.get("status") and front["status"] not in STATUSES:
+            errors.append(f"status=`{front['status']}` 不在 {list(STATUSES)}")
+        if front.get("severity") and front["severity"] not in SEVERITIES:
+            errors.append(f"severity=`{front['severity']}` 不在 {list(SEVERITIES)}")
+        m = ID_RE.match(front.get("id", ""))
+        if not m:
+            errors.append(f"id=`{front.get('id', '')}` 形状不是 DEF-YYYYMMDD-NN")
+        else:
+            dm = DIR_RE.match(path.parent.name)
+            if not dm:
+                errors.append(f"目录名 `{path.parent.name}` 不是 YYYYMMDD-NN")
+            elif dm.groups() != m.groups():
+                errors.append(f"id 与目录名不一致（id={front['id']} / dir={path.parent.name}）")
+    missing = [s for s in SECTIONS if f"## {s}" not in text and f"## 6. {s}" not in text
+               and not re.search(rf"^#+\s*\d*\.?\s*{re.escape(s)}", text, re.M)]
+    return {"dir": path.parent.name, "path": str(path), "front": front,
+            "missing_sections": missing, "errors": errors}
+
+
+def scan(root: Path) -> tuple[list[dict], list[str]]:
+    """扫库 → (单据, 问题)。问题 = 目录/文件缺失这类结构错，**不许静默跳过**。"""
+    tickets: list[dict] = []
+    problems: list[str] = []
+    if not root.exists():
+        return tickets, [f"缺陷单库不存在：{root}（`new` 会自动建）"]
+    for d in sorted(root.iterdir()):
+        if not d.is_dir():
+            continue
+        if not DIR_RE.match(d.name):
+            problems.append(f"目录名不合规（应为 YYYYMMDD-NN）：{d.name}")
+            continue
+        md = d / "缺陷单.md"
+        if not md.is_file():
+            problems.append(f"缺 `缺陷单.md`：{d.name}")
+            continue
+        tickets.append(read_ticket(md))
+    return tickets, problems
+
+
+def sort_key(t: dict):
+    f = t["front"]
+    return (STATUS_RANK.get(f.get("status", ""), 9),
+            SEVERITY_RANK.get(f.get("severity", ""), 9),
+            f.get("id", ""))
+
+
+def next_dirname(root: Path, today: str) -> str:
+    used = {d.name for d in root.iterdir()} if root.exists() else set()
+    for n in range(1, 100):
+        cand = f"{today}-{n:02d}"
+        if cand not in used:
+            return cand
+    raise SystemExit("当日序号用尽（99）—— 换个日期或清理库")
+
+
+def cmd_new(args: list[str]) -> int:
+    opt = _parse_opts(args, {"--title": str, "--area": str, "--severity": str,
+                             "--owner": str, "--acceptance": str, "--evidence": list})
+    title = opt.get("--title")
+    if not title:
+        print("用法：缺陷单.py new --title T [--area A] [--severity low|medium|high|critical] "
+              "[--owner dev|prod|boss] [--acceptance T] [--evidence 文件 ...]", file=sys.stderr)
+        return 2
+    severity = opt.get("--severity", "medium")
+    if severity not in SEVERITIES:
+        print(f"severity 必须是 {list(SEVERITIES)}", file=sys.stderr)
+        return 2
+    today = date.today().strftime("%Y%m%d")
+    DEFECT_ROOT.mkdir(parents=True, exist_ok=True)
+    dirname = next_dirname(DEFECT_ROOT, today)
+    d = DEFECT_ROOT / dirname
+    d.mkdir()
+    tid = f"DEF-{dirname}"
+    front = (f"---\nid: {tid}\ntitle: {title}\nstatus: open\nseverity: {severity}\n"
+             f"owner: {opt.get('--owner', 'dev')}\nopened: {date.today().isoformat()}\n"
+             f"closed: \narea: {opt.get('--area', '')}\n"
+             f"acceptance: {opt.get('--acceptance', '（未写 —— 补一句话：修完怎么证明真的修好了）')}\n---\n")
+    body = "\n".join([
+        "", f"# {tid} · {title}", "",
+        "> 状态：`open`（出单 2026-xx-xx）｜六段缺段 = 没写完｜证据放本目录、**只增不改**",
+        "",
+    ] + [f"## {i + 1}. {s}\n\n（待填）\n" for i, s in enumerate(SECTIONS)])
+    (d / "缺陷单.md").write_text(front + body, encoding="utf-8")
+    copied: list[str] = []
+    for ev in opt.get("--evidence", []) or []:
+        p = Path(ev)
+        if not p.is_file():
+            print(f"⚠️ 证据文件不存在，跳过：{ev}", file=sys.stderr)
+            continue
+        shutil.copy2(p, d / ("证据_" + p.name))
+        copied.append("证据_" + p.name)
+    print(f"✓ 出单 {tid}")
+    print(f"  单据：{d / '缺陷单.md'}")
+    if copied:
+        print(f"  证据：{', '.join(copied)}")
+    print("  下一步：填六段正文（现象/复现/期望 vs 实际/影响/建议动作＋反方考量/验收判据）")
+    return 0
+
+
+def cmd_list(args: list[str], as_json: bool) -> int:
+    opt = _parse_opts(args, {"--status": str})
+    want = opt.get("--status", "all")
+    tickets, problems = scan(DEFECT_ROOT)
+    if want != "all":
+        if want not in STATUSES:
+            print(f"--status 必须是 all|{'|'.join(STATUSES)}", file=sys.stderr)
+            return 2
+        tickets = [t for t in tickets if t["front"].get("status") == want]
+    tickets.sort(key=sort_key)
+    rows = [{"id": t["front"].get("id", "?"), "status": t["front"].get("status", "?"),
+             "severity": t["front"].get("severity", "?"), "title": t["front"].get("title", ""),
+             "area": t["front"].get("area", ""), "missing_sections": t["missing_sections"],
+             "errors": t["errors"], "path": t["path"]} for t in tickets]
+    if as_json:
+        print(json.dumps({"schema": 1, "ok": not problems, "n": len(rows), "tickets": rows,
+                          "problems": problems}, ensure_ascii=False))
+        return 0 if not problems else 1
+    print(f"== 缺陷单库（{DEFECT_ROOT}）==")
+    if not rows:
+        print("  无单据" + ("" if not problems else "（但有结构问题，见下）"))
+    for r in rows:
+        flag = " ".join(filter(None, [
+            "" if not r["missing_sections"] else f"⚠️缺段{len(r['missing_sections'])}",
+            "" if not r["errors"] else f"🔴结构错{len(r['errors'])}"]))
+        print(f"  [{r['status']:8s}] {r['severity']:8s} {r['id']}  {r['title'][:44]:46s}{r['area']:12s}{flag}")
+    if problems:
+        print("  结构问题：")
+        for p in problems:
+            print(f"    - {p}")
+    print(f"  合计 {len(rows)} 张（open {sum(1 for r in rows if r['status'] == 'open')} / "
+          f"fixing {sum(1 for r in rows if r['status'] == 'fixing')} / "
+          f"closed {sum(1 for r in rows if r['status'] == 'closed')} / "
+          f"accepted {sum(1 for r in rows if r['status'] == 'accepted')}）")
+    return 0 if not problems else 1
+
+
+def cmd_show(args: list[str]) -> int:
+    if not args:
+        print("用法：缺陷单.py show <id>", file=sys.stderr)
+        return 2
+    tid = args[0]
+    m = ID_RE.match(tid)
+    if not m:
+        print(f"id 形状不对：{tid}（应 DEF-YYYYMMDD-NN）", file=sys.stderr)
+        return 2
+    d = DEFECT_ROOT / f"{m.group(1)}-{m.group(2)}"
+    md = d / "缺陷单.md"
+    if not md.is_file():
+        print(f"没有这张单：{tid}（查 {d}）", file=sys.stderr)
+        return 1
+    print(md.read_text(encoding="utf-8", errors="replace"))
+    return 0
+
+
+def cmd_close(args: list[str]) -> int:
+    opt = _parse_opts(args, {"--note": str, "--commit": str})
+    pos = [a for a in args if not a.startswith("--")]
+    if not pos or not opt.get("--note"):
+        print("用法：缺陷单.py close <id> --note '判据怎么变绿' [--commit SHA]", file=sys.stderr)
+        return 2
+    tid = pos[0]
+    m = ID_RE.match(tid)
+    if not m:
+        print(f"id 形状不对：{tid}", file=sys.stderr)
+        return 2
+    md = DEFECT_ROOT / f"{m.group(1)}-{m.group(2)}" / "缺陷单.md"
+    if not md.is_file():
+        print(f"没有这张单：{tid}", file=sys.stderr)
+        return 1
+    text = md.read_text(encoding="utf-8")
+    today = date.today().isoformat()
+
+    def _set(t: str, key: str, val: str) -> str:
+        return re.sub(rf"^{key}:.*$", f"{key}: {val}", t, count=1, flags=re.M)
+
+    text = _set(text, "status", "closed")
+    text = _set(text, "closed", today)
+    commit = f"（commit {opt['--commit']}）" if opt.get("--commit") else ""
+    text = text.rstrip() + (f"\n\n---\n\n**关闭（{today}{commit}）**：{opt['--note']}\n")
+    md.write_text(text, encoding="utf-8")
+    print(f"✓ 已关单 {tid} —— {opt['--note'][:60]}{commit}")
+    print("  （正文与同目录证据**未改动**；状态字段已置 closed）")
+    return 0
+
+
+def _parse_opts(args: list[str], spec: dict) -> dict:
+    """极简可选参解析：`--k v` / `--k`（list 型可重复）。未知参数 → 报错退出（fail fast）。"""
+    out: dict = {}
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a.startswith("--"):
+            if a not in spec:
+                print(f"未知参数：{a}", file=sys.stderr)
+                raise SystemExit(2)
+            if spec[a] is list:
+                vals = []
+                j = i + 1
+                while j < len(args) and not args[j].startswith("--"):
+                    vals.append(args[j])
+                    j += 1
+                out.setdefault(a, []).extend(vals)
+                i = j
+                continue
+            if i + 1 >= len(args):
+                print(f"参数缺值：{a}", file=sys.stderr)
+                raise SystemExit(2)
+            out[a] = args[i + 1]
+            i += 2
+            continue
+        i += 1
+    return out
+
+
+def self_test() -> int:
+    """纯函数自检：正例必过、负例必红（含"坏 frontmatter 必须被报出来"）。"""
+    tmp = Path(tempfile.mkdtemp(prefix="defect_selftest_", dir=str(ROOT / "_state" / "tmp")
+                                if (ROOT / "_state" / "tmp").exists() else None))
+    cases: list[tuple[str, bool, str]] = []
+    try:
+        good = tmp / "20261016-01"
+        good.mkdir()
+        (good / "缺陷单.md").write_text(
+            "---\nid: DEF-20261016-01\ntitle: 好单\nstatus: open\nseverity: high\n"
+            "owner: dev\nopened: 2026-10-16\nclosed: \narea: 质检\nacceptance: 判据\n---\n\n"
+            + "".join(f"## {i + 1}. {s}\n\n正文\n" for i, s in enumerate(SECTIONS)),
+            encoding="utf-8")
+        bad = tmp / "20261016-02"
+        bad.mkdir()
+        (bad / "缺陷单.md").write_text("没有 frontmatter 的坏单\n\n## 现象\n", encoding="utf-8")
+        messy = tmp / "乱名字"
+        messy.mkdir()
+        (messy / "缺陷单.md").write_text("---\nid: DEF-x\ntitle: t\nstatus: open\n---\n",
+                                         encoding="utf-8")
+
+        tickets, problems = scan(tmp)
+        t0 = read_ticket(good / "缺陷单.md")
+        cases.append(("正例：id/title 解析", t0["front"]["id"] == "DEF-20261016-01"
+                      and t0["front"]["title"] == "好单", f"{t0['front']}"))
+        cases.append(("正例：六段齐全 ⇒ 不报缺段", t0["missing_sections"] == [],
+                      str(t0["missing_sections"])))
+        cases.append(("负例：坏 frontmatter 必须报错", any("frontmatter" in e
+                      for t in tickets for e in t["errors"]), str([t["errors"] for t in tickets])))
+        cases.append(("负例：目录名不合规必须报出（不是静默跳过）",
+                      any("不合规" in p for p in problems), str(problems)))
+        cases.append(("负例：缺段必须报出来",
+                      any(t["missing_sections"] for t in tickets
+                          if t["dir"] == "20261016-02"),
+                      str([t["missing_sections"] for t in tickets])))
+        # 排序：open/high 必须排在 closed/low 之前
+        f = {"status": "open", "severity": "high", "id": "DEF-20261016-01"}
+        g = {"status": "closed", "severity": "low", "id": "DEF-20261016-09"}
+        cases.append(("排序：open·high 在 closed·low 之前", sort_key({"front": f}) < sort_key({"front": g}),
+                      f"{sort_key({'front': f})} < {sort_key({'front': g})}"))
+        # next_dirname 不复用
+        n1 = next_dirname(tmp, "20261016")
+        cases.append(("new 序号不复用", n1 == "20261016-03", n1))
+        # parse_frontmatter 值里带冒号只切第一个
+        cases.append(("值含冒号只切第一个",
+                      parse_frontmatter("---\ntitle: a: b\n---\n").get("title") == "a: b", ""))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("== 缺陷单.py --self-test ==")
+    ok = True
+    for label, passed, detail in cases:
+        mark = "PASS" if passed else "FAIL"
+        ok = ok and passed
+        print(f"  {mark}  {label}" + (f"   [{detail[:80]}]" if not passed and detail else ""))
+    print(f"==> {'自检通过' if ok else '自检失败'}（{len(cases)} 例）")
+    return 0 if ok else 1
+
+
+def main() -> int:
+    _force_utf8()
+    args = sys.argv[1:]
+    if "--self-test" in args:
+        return self_test()
+    as_json = "--json" in args
+    args = [a for a in args if a != "--json"]
+    if not args or args[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0
+    cmd, rest = args[0], args[1:]
+    try:
+        if cmd == "new":
+            return cmd_new(rest)
+        if cmd == "list":
+            return cmd_list(rest, as_json)
+        if cmd == "show":
+            return cmd_show(rest)
+        if cmd == "close":
+            return cmd_close(rest)
+    except SystemExit as e:
+        return int(e.code or 0)
+    print(f"未知子命令：{cmd}（new|list|show|close|--self-test）", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

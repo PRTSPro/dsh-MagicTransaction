@@ -1004,7 +1004,12 @@ def build_steps(phase: str, day: str, today: str):
         ("8c",  "⑧公告日更", P("落地", "公告日更.py"), [], False, 2400),
         ("8d",  "⑧公告事件派生", P("落地", "公告事件派生.py"), ["8c"], False, 900),
         ("8e",  "⑧e财务时点事件", P("落地", "财务时点事件落地.py"), ["8b"], False, 900),
-        ("9",   "⑨整仓快照", [MDT, "backup", "snapshot"], ["4", "5", "7", "8e"], False, 3600),
+        # 🔴 2026-10-16（备份体系审查）：**`--no-prune`** —— 删除是慢活（实测删一份 3 万文件的快照
+        #    在 G: 上要 40 分钟级），留在日更里会把这个 3600s 预算的步骤拖爆。
+        #    **实证**：10-15 17:00 ⑨ 就是因 prune 拖长而 rc=3 ⇒ **⑨b 被 skipped（上游失败 9）**
+        #    ⇒ crypto 的 superseded / `-delete.parquet` 文件从那时起一路堆（`crypto.snapshots` 涨到 10 万+）。
+        #    现行口径：日更只打快照，删除交给「A-data backup prune」（每天 04:10，不占快照锁）。
+        ("9",   "⑨整仓快照", [MDT, "backup", "snapshot", "--no-prune"], ["4", "5", "7", "8e"], False, 3600),
         ("9b",  "⑨b lake 维护", [MDT, "lake-maintain", "--key", "all"], ["9"], False, 1800),
     ]
 
@@ -1778,7 +1783,12 @@ def main() -> int:
               f"，让路 {res['yielded']}s）", flush=True)
         hb = LockHeartbeat(token=res.get("token")).start()
 
-    env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+    # 🔴 给子进程标记「父进程已持写锁」（2026-10-16，缺陷：自锁入口不能自我死锁）：
+    # 有些入口（如 `加密日更.py` 的 **funding 深拉闭环**）**自己会取锁**（写 lake 的安全边界
+    # 不能靠调用方记性）。但它同时是机械层的一步 ⇒ 机械已持锁时它必须**跳过自锁**，
+    # 否则同一进程链自己跟自己抢锁。标记形态：`<key>`，空串 = 没持锁。
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8",
+           "ADATA_MECH_LOCK_HELD": (str(_lk) if lock_info.get("kind") == "acquired" else "")}
     started = datetime.now()
     t_all = time.time()
     results, done_ok, failed = [], set(), set()

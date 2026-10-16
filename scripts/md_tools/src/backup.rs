@@ -53,7 +53,7 @@ use serde_json::{Value, json};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SRC_ROOT: &str = "E:/A-data";
 const DEFAULT_DEST: &str = "G:/A-data_snapshots";
@@ -63,6 +63,25 @@ const COMPLETE: &str = "_COMPLETE";
 const INCOMPLETE: &str = "_INCOMPLETE";
 /// Q5(c)：孤儿不完整档的年龄阈值（天）—— 超此天数仍只有 `_INCOMPLETE`、没有清单 ⇒ 判死。
 const STALE_INCOMPLETE_DAYS: i64 = 30;
+/// `.aborted-<epoch>`（看门狗中止标记）的保留天数 —— 超期由 `prune` 回收。
+/// 为什么要回收：它**没有别的回收者**（不是快照目录，`stale_incomplete_orphans` 只认目录），
+/// 不加这条就是"每次中止留一个文件、永远累积"。判据只关心最近的若干条（见 `质检\备份体检.py`）。
+const STALE_ABORTED_DAYS: i64 = 30;
+/// 删除中的快照目录后缀（`<stamp>.deleting`）：`delete_snapshot` 先改名再递归删，
+/// 使"半删除"状态永远不是一份"看起来完整的快照"（见 `delete_snapshot` 的注释）。
+const DELETING_SUFFIX: &str = ".deleting";
+/// `.deleting` 残留的回收阈值（天）：删除是长活，但**它每删一批都会刷新目录 mtime**
+/// ⇒ 真的超过 1 天没动静 = 被打断了，可以续删。用 30 天会白等一个月（且那些目录会一直占盘）。
+const DELETING_STALE_DAYS: i64 = 1;
+/// 1~7 天窗口内**每天**保留的份数（2026-10-16 老板拍板：24h 全留 + 1~7 天每天 ≤4 份）。
+/// 起因：触发频率曾是 ~12 份/天，而旧策略"7 天内全留" ⇒ 光最近 7 天就 ≥84 份，
+/// 每份都要在 G:（3TB 机械盘）上给全树建硬链接 ⇒ 文件数与耗时互相推高（详见 备份体系.md §3.3）。
+const RETENTION_PER_DAY_SHORT: usize = 4;
+/// light 档、非 label、完整快照的**总量硬上限**（2026-10-16 老板拍板）。
+/// 只在桶选择**之后**生效（最旧优先砍）；`raw`/`full`/label 各有自己的规则，不占这个额度。
+/// ⚠️ 只砍**完整**档：不完整档可能是并发在写的（24h 保护期那条规则的存在理由，
+/// 见 `retention_deletes` 里 age ≤ 1 的分支），砍它会让写方中途炸掉。
+const RETENTION_MAX_LIGHT: usize = 80;
 
 /// 排除目录（相对库根前缀匹配）：可重建 / 工具态 / 临时
 const EXCLUDE_PREFIXES: &[&str] = &[
@@ -332,6 +351,15 @@ fn list_snaps(dest: &Path) -> Vec<Snap> {
         .into_iter()
         .flatten()
         .flatten()
+        // 🔴 2026-10-16：**`<stamp>.deleting` 不是快照** —— 它是"删到一半"的中间态
+        //    （`delete_snapshot` 先改名再递归删）。`stamp_parts` 对尾部多出来的 `.deleting`
+        //    是宽容的（它只解析前 15 个字符）⇒ 不加这条过滤，半删除目录会被 `list`/`verify`/
+        //    保留策略**当成一份快照**（单测 `interrupted_delete_leaves_reapable_deleting_dir`
+        //    钉住：这条过滤去掉就红）。同理，任何名字不是"恰好 `YYYYMMDD_HHMMSS`"的目录都不认。
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().to_string();
+            n.len() == 15 && !n.ends_with(DELETING_SUFFIX)
+        })
         .filter(|e| e.path().is_dir())
         .filter_map(|e| read_snap(&e.path()))
         .collect();
@@ -538,6 +566,16 @@ fn spawn_watchdog(dest: PathBuf) {
                 // 看门狗若也用 3，就会被读成"被数据库锁挡住"——**这正是本仓最忌讳的
                 // "两种不同性质的东西共用一个信号"**。改用 1（failed），并用
                 // `dest\.aborted-<epoch>` 标记 + 上面那行红字承担"是看门狗判的停"这个信息。
+                // `process::exit` **跳过 Drop** ⇒ `AutoLock` 的清理不会跑。
+                // 不清则 `.auto.lock` 残留 **30 分钟**（`AutoLock::acquire` 的陈旧阈值），
+                // 期间每一个 `backup auto` 都判 `locked` 秒退 ⇒ 备份出现 30 分钟真空期。
+                // 只删"内容 PID == 自己"的那份（别的进程持锁时绝不能碰）。
+                let lock = dest_for_msg.join(".auto.lock");
+                if let Ok(s) = fs::read_to_string(&lock)
+                    && s.trim() == std::process::id().to_string()
+                {
+                    let _ = fs::remove_file(&lock);
+                }
                 adata_log::finish(1);
                 std::process::exit(1);
             }
@@ -696,34 +734,49 @@ fn is_transient(e: &(dyn std::error::Error + 'static)) -> bool {
     })
 }
 
+/// 一次 `materialize` 的结果（🔴 2026-10-16：**必须把"跳过"与"实拷"分开**）。
+///
+/// 起因（实测）：瞬态文件跳过是**对**的（别为 `.tmp` 陪葬整个快照），但它被当成"实拷"记账后
+/// 会造出**自相矛盾的清单** —— 实测 `20261016_082709`：清单写 `files=122,099`、
+/// 树里实际 **120,063**（差 2,036 个在扫描后被删的瞬态文件，被计成"已拷"并按计划大小记了字节）
+/// ⇒ 这一份**永远过不了 `verify`**（"文件数不符/字节数不符"），而它看起来只是一次"成功"的快照。
+/// 口径：`files` 只记**真落盘**的份数（copied + linked），跳过数**单列**进清单
+/// （`files_skipped_transient`），判据侧照样看得见（`质检\备份体检.py` B10）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mat {
+    Linked,
+    Copied,
+    Skipped,
+}
+
 fn materialize(
     it: &Item,
     dst: &Path,
     first_err: &mut Option<String>,
-) -> Result<(bool, bool), Box<dyn std::error::Error>> {
+) -> Result<(Mat, bool), Box<dyn std::error::Error>> {
     match &it.link_from {
         Some(p) => {
             if let Some(par) = dst.parent() {
                 fs::create_dir_all(par)?;
             }
             match fs::hard_link(p, dst) {
-                Ok(()) => Ok((true, false)),
+                Ok(()) => Ok((Mat::Linked, false)),
                 Err(e) => {
                     // 跨卷/不支持 → 退回实拷（不静默丢失），但必须留痕：回退率异常即去重失效
                     if first_err.is_none() {
                         *first_err = Some(format!("{}: {e}", it.rel));
                     }
                     match copy_file(&it.src, dst, it.mtime) {
-                        Ok(()) => Ok((false, true)),
-                        Err(e2) if is_transient(e2.as_ref()) => Ok((false, true)), // 瞬态 ⇒ 跳过，别崩
+                        Ok(()) => Ok((Mat::Copied, true)),
+                        Err(e2) if is_transient(e2.as_ref()) => Ok((Mat::Skipped, true)),
                         Err(e2) => Err(e2),
                     }
                 }
             }
         }
         None => match copy_file(&it.src, dst, it.mtime) {
-            Ok(()) => Ok((false, false)),
-            Err(e) if is_transient(e.as_ref()) => Ok((false, true)), // 瞬态 ⇒ 跳过，别崩
+            Ok(()) => Ok((Mat::Copied, false)),
+            Err(e) if is_transient(e.as_ref()) => Ok((Mat::Skipped, false)),
             Err(e) => Err(e),
         },
     }
@@ -772,11 +825,27 @@ fn copy_file(src: &Path, dst: &Path, mtime: SystemTime) -> Result<(), Box<dyn st
 }
 
 // ---------------------------------------------------------------- 保留策略
-/// 时间桶稀疏化 + full 档限份数 + label 保护 + 24h 保护期 → 返回应删除的 stamp 列表
+/// 时间桶稀疏化 + full 档限份数 + label 保护 + 24h 保护期 + **总量硬上限** → 返回应删除的 stamp 列表
+///
+/// 现行策略（**2026-10-16 老板拍板**，起因：212 份快照 / 1410 万文件压在 G: 机械盘上，
+/// 每份快照的成本 ∝ 全树文件数 ⇒ 份数必须有界）：
+///
+/// | 年龄 | 规则 |
+/// |:--|:--|
+/// | ≤ 1 天（24h 保护期，含未完成） | **全留**（并发写入中的快照不得被抽走） |
+/// | 1~7 天 | **每天最多 `RETENTION_PER_DAY_SHORT` 份**（同日取最新） |
+/// | 7~30 天 | 每天 1 份 |
+/// | 30~180 天 | 每周 1 份 |
+/// | > 180 天 | 每月 1 份 |
+/// | 总数 | light 档非 label 完整档 **≤ `RETENTION_MAX_LIGHT` 份**（超出按最旧优先砍，桶选择之后） |
+///
+/// `raw` 档只保最新 2 份；`full` 档按 `keep_full` 限份；label 档永不自动删。
 fn retention_deletes(snaps: &[Snap], keep_full: usize, include_labeled: bool) -> Vec<String> {
     let (ty, tmo, td, ..) = now_parts();
     let today = days_from_civil(ty, tmo as i32, td as i32);
     let mut keep: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // 1~7 天窗口：按「天」计数，每天最多 RETENTION_PER_DAY_SHORT 份（snaps 新→旧 ⇒ 先到先得 = 取最新）
+    let mut short_day: std::collections::HashMap<i64, usize> = std::collections::HashMap::new();
     let mut seen_day = std::collections::HashSet::new();
     let mut seen_week = std::collections::HashSet::new();
     let mut seen_month = std::collections::HashSet::new();
@@ -833,7 +902,10 @@ fn retention_deletes(snaps: &[Snap], keep_full: usize, include_labeled: bool) ->
         };
         let age = today - days;
         let protected = if age < 7 {
-            true
+            // 2026-10-16 起：1~7 天不再"全留"，而是每天 ≤ RETENTION_PER_DAY_SHORT 份
+            let c = short_day.entry(days).or_insert(0);
+            *c += 1;
+            *c <= RETENTION_PER_DAY_SHORT
         } else if age < 30 {
             seen_day.insert(dkey)
         } else if age < 180 {
@@ -845,6 +917,20 @@ fn retention_deletes(snaps: &[Snap], keep_full: usize, include_labeled: bool) ->
             keep.insert(s.stamp.clone());
         }
     }
+
+    // 总量硬上限（桶选择之后）：只算 light 档、非 label、**完整**的"已入选"档，最旧优先砍。
+    // ⚠️ 顺序敏感：`snaps` 是新→旧，`split_off(N)` 留下前 N（最新 N 份）、返回更旧的尾巴。
+    let mut survivors: Vec<String> = snaps
+        .iter()
+        .filter(|s| s.complete && s.tier == "light" && s.label.is_none() && keep.contains(&s.stamp))
+        .map(|s| s.stamp.clone())
+        .collect();
+    if survivors.len() > RETENTION_MAX_LIGHT {
+        for stamp in survivors.split_off(RETENTION_MAX_LIGHT) {
+            keep.remove(&stamp);
+        }
+    }
+
     snaps
         .iter()
         .filter(|s| !keep.contains(&s.stamp))
@@ -852,13 +938,141 @@ fn retention_deletes(snaps: &[Snap], keep_full: usize, include_labeled: bool) ->
         .collect()
 }
 
+/// 递归删除一份快照（**逐条目报进展**）—— 返回删除的条目总数。
+///
+/// 🔴 **为什么不能用 `fs::remove_dir_all`**（2026-10-16 事故，实测）：
+/// 它是一次性阻塞调用，删一份 3 万文件的快照在 G:（3TB 机械盘）上要 **900 s 以上**，
+/// 而这期间 `BACKUP_PROGRESS` 一动不动 ⇒ 看门狗（`ADATA_BACKUP_STALL_SECS=900`）判"停住"
+/// ⇒ `exit(1)`。后果三连：① 快照**本体早已落盘完成**（清单/`_COMPLETE` 齐全、`verify` rc=0），
+/// 计划任务却天天报 rc=1；② `.auto.lock` 因 `process::exit` 跳过 `Drop` 而残留 30 分钟；
+/// ③ **prune 六天没成功过一次**（10-09 的三份该收成一份，卡着没删）。
+/// 本实现每删一个条目 `progress_bump(1)` ⇒ "慢但在动"与"真卡住"重新可分。
+///
+/// 🔴 **先改名成 `<stamp>.deleting` 再删**（同日第二处修复）：删除是**多小时级**的长活
+/// （实测 3 万文件 ≈ 40 分钟），中途被中断（看门狗/关机/手工杀）会留下
+/// **有 `_snapshot.json` + `_COMPLETE` 但内容删了一半**的目录 —— 它**看起来是完整快照**
+/// （`list` 会列它、`verify` 会核它并报"文件数不符"），而**任何回收判据都够不着**
+/// （`stale_incomplete_orphans` 只认带 `_INCOMPLETE` 的目录）。实测 `20261009_083909` 就是这样，
+/// 只能手工 `rmdir` 清掉。改名是一次瞬时元数据操作 ⇒ 半删除状态天然"不是快照"（名字解析不出 stamp），
+/// 崩溃残留由 `stale_deleting_dirs` 兜。
 fn delete_snapshot(dir: &Path) -> Result<u64, Box<dyn std::error::Error>> {
     let mut n = 0u64;
-    if dir.exists() {
-        n = fs::read_dir(dir).map(|r| r.count() as u64).unwrap_or(0);
-        fs::remove_dir_all(dir)?;
-    }
+    let target = if dir.exists() {
+        let name = dir
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if name.ends_with(DELETING_SUFFIX) {
+            dir.to_path_buf()
+        } else {
+            let tagged = dir.with_file_name(format!("{name}{DELETING_SUFFIX}"));
+            match fs::rename(dir, &tagged) {
+                Ok(()) => {
+                    // 落一个"从这一刻起在删"的标记：① 刷新目录 mtime（判据据此区分"正在删"与"被打断"，
+                    // 否则刚改名的目录会带着**几天前的旧 mtime** 被误判成崩溃残留）；
+                    // ② 人读时一眼看出这是删除中间态。删除过程会把它一起删掉（无害）。
+                    let _ = fs::write(tagged.join(".deleting-since"), unix_secs().to_string());
+                    tagged
+                }
+                // 改名失败（被占用等）⇒ 退回原路径删（不假装成功，行为与旧版一致）
+                Err(_) => dir.to_path_buf(),
+            }
+        }
+    } else {
+        dir.to_path_buf()
+    };
+    delete_tree(&target, &mut n)?;
     Ok(n)
+}
+
+/// 崩溃残留的 `.deleting` 目录扫描（超阈值仍未删完 ⇒ 重新排进 prune 待删清单）。
+fn stale_deleting_dirs(dest: &Path, now: SystemTime, max_age_days: i64) -> Vec<(String, i64)> {
+    let mut out_v: Vec<(String, i64)> = Vec::new();
+    let Ok(rd) = fs::read_dir(dest) else {
+        return out_v;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let name = e.file_name().to_string_lossy().to_string();
+        if !name.ends_with(DELETING_SUFFIX) {
+            continue;
+        }
+        // 年龄取目录 mtime：删除过程每删一批就刷新它 ⇒ **正在删的不会被误判**
+        let Ok(mt) = e.metadata().and_then(|m| m.modified()) else {
+            continue;
+        };
+        let age_days = match now.duration_since(mt) {
+            Ok(d) => (d.as_secs() / 86_400) as i64,
+            Err(_) => 0,
+        };
+        if age_days > max_age_days {
+            out_v.push((name, age_days));
+        }
+    }
+    out_v.sort_by(|a, b| b.0.cmp(&a.0));
+    out_v
+}
+
+/// `delete_snapshot` 的递归体：**后序**删除（先内容、后目录），每删一项记一次进展 + 心跳。
+fn delete_tree(dir: &Path, n: &mut u64) -> Result<(), Box<dyn std::error::Error>> {
+    let rd = match fs::read_dir(dir) {
+        Ok(r) => r,
+        // 并发 prune / 已被删 ⇒ 当成删干净（幂等，不报错）
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    for ent in rd {
+        let ent = match ent {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let p = ent.path();
+        let is_dir = ent.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        if is_dir {
+            delete_tree(&p, n)?;
+        } else {
+            remove_file_force(&p)?;
+        }
+        *n += 1;
+        progress_bump(1);
+        if n.is_multiple_of(5000) {
+            out(&format!("[backup] 删除中：已删 {} 项", thousands(*n)));
+        }
+    }
+    match fs::remove_dir(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
+/// 删单个文件：遇只读属性先清（Windows）。
+/// 为什么需要：`fs::copy` 在 Windows 上会连**属性**一起拷（CopyFileEx 语义）⇒ 源侧只读文件
+/// 在快照里也是只读 ⇒ 裸 `fs::remove_file` 报 `Access is denied`。
+/// 旧的 `fs::remove_dir_all` 内部会处理这件事，我们换成自研递归后必须自己补上，
+/// 否则 prune 会从"慢"变成"直接失败"。
+fn remove_file_force(p: &Path) -> std::io::Result<()> {
+    match fs::remove_file(p) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            if let Ok(md) = fs::metadata(p) {
+                let mut perm = md.permissions();
+                if perm.readonly() {
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    perm.set_readonly(false);
+                    let _ = fs::set_permissions(p, perm);
+                    return fs::remove_file(p);
+                }
+            }
+            Err(e)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 // ---------------------------------------------------------------- Q5(c)：孤儿不完整档回收
@@ -931,7 +1145,7 @@ fn stale_incomplete_orphans(dest: &Path, now: SystemTime, max_age_days: i64) -> 
     }
 }
 
-/// prune 的计划：**保留策略**待删 + **孤儿不完整档**待删（只算不删）。
+/// prune 的计划：**保留策略**待删 + **孤儿不完整档**待删 + **过期中止标记**待删（只算不删）。
 struct PrunePlan {
     /// 计划时点的快照份数（`list_snaps` 可见的那些；孤儿档不在其中）
     n_snaps: usize,
@@ -940,6 +1154,48 @@ struct PrunePlan {
     orphans: Vec<Orphan>,
     /// 命中外形（有 `_INCOMPLETE`、无清单）的**全部**份数 —— 用于"没报 ≠ 没有"
     orphans_scanned: usize,
+    /// 过期的 `.aborted-<epoch>` 中止标记：`(文件名, 年龄天)`
+    stale_aborted: Vec<(String, i64)>,
+    /// 崩溃残留的 `<stamp>.deleting` 目录：`(目录名, 年龄天)`
+    stale_deleting: Vec<(String, i64)>,
+}
+
+/// `.aborted-<epoch>`（看门狗中止标记）的扫描 —— 只挑**老**标记回收。
+///
+/// 与 `stale_incomplete_orphans` 的分工：那个认**目录**（快照残骸），这个认**文件**（中止标记）。
+/// 边界：① 名字必须恰好是 `.aborted-` + 纯数字（别的东西一概不碰）；
+/// ② 年龄取文件自身 mtime，取不到就跳过（保守，宁可不删）。
+/// 为什么要回收：中止标记**没有别的回收者** ⇒ 看门狗每判停一次就留一个、永久累积。
+fn stale_aborted_markers(dest: &Path, now: SystemTime, max_age_days: i64) -> Vec<(String, i64)> {
+    let mut marks: Vec<(String, i64)> = Vec::new();
+    let Ok(rd) = fs::read_dir(dest) else {
+        return marks;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        if !p.is_file() {
+            continue;
+        }
+        let name = e.file_name().to_string_lossy().to_string();
+        let Some(rest) = name.strip_prefix(".aborted-") else {
+            continue;
+        };
+        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(mt) = e.metadata().and_then(|m| m.modified()) else {
+            continue;
+        };
+        let age_days = match now.duration_since(mt) {
+            Ok(d) => (d.as_secs() / 86_400) as i64,
+            Err(_) => 0, // 时钟回拨 ⇒ 当新，不删
+        };
+        if age_days > max_age_days {
+            marks.push((name, age_days));
+        }
+    }
+    marks.sort_by(|a, b| b.0.cmp(&a.0)); // 新 → 旧
+    marks
 }
 
 fn prune_plan(
@@ -962,31 +1218,58 @@ fn prune_plan(
         retention,
         orphans: scan.candidates,
         orphans_scanned: scan.scanned,
+        stale_aborted: stale_aborted_markers(dest, SystemTime::now(), STALE_ABORTED_DAYS),
+        stale_deleting: stale_deleting_dirs(dest, SystemTime::now(), DELETING_STALE_DAYS),
     })
 }
 
+/// 一次 `prune` 执行的结果（2026-10-16 加**时间闸**后不再是单个 u64：要能回答
+/// "这一窗口删了几份 / 还剩几份 / 是预算停的还是删完了"）。
+struct PruneRun {
+    /// 逻辑释放字节（保留策略 + 孤儿档）
+    freed: u64,
+    /// 真删掉的份（dry-run 下 = 将删的份）
+    deleted: Vec<String>,
+    /// 因预算用尽**没轮到**的份（按待删顺序，新的在后）
+    remaining: Vec<String>,
+    /// 是否因预算停下（false = 全部处理完）
+    stopped: bool,
+    elapsed_secs: f64,
+}
+
 /// prune 的执行体（**`cmd_prune` 与 `--self-test` 共用** ⇒ 自检验的是真路径，不是复刻）。
-/// `dry=true` 只打印"将删"，一个字都不删；返回逻辑释放字节数（保留策略 + 孤儿档）。
+/// `dry=true` 只打印"将删"，一个字都不删。
+///
+/// **顺序**（2026-10-16 定）：先清"小的卫生项"（孤儿档 / 陈旧中止标记 / `.deleting` 残留），
+/// 再按保留策略删大份 —— 这样即使窗口很短，卫生项也一定做得完。
+/// **时间闸**：每开始一份之前查 `budget`；用尽就不再起新的一份（已开始的删完为止）。
 fn prune_execute(
     dest: &Path,
     plan: &PrunePlan,
     dry: bool,
+    budget: Option<Duration>,
     sink: &mut dyn FnMut(String),
-) -> Result<u64, Box<dyn std::error::Error>> {
+) -> Result<PruneRun, Box<dyn std::error::Error>> {
+    let started = Instant::now();
     let mut freed = 0u64;
-    for (stamp, tier, bytes) in &plan.retention {
-        freed += bytes;
+    let mut deleted: Vec<String> = Vec::new();
+    let mut remaining: Vec<String> = Vec::new();
+    let mut stopped = false;
+
+    for (name, age) in &plan.stale_deleting {
         if dry {
             sink(format!(
-                "[prune] (dry-run) 将删 {stamp} ({tier}, 逻辑 {})",
-                human_bytes(*bytes)
+                "[prune] (dry-run) 将续删崩溃残留的删除目录 {name}（已 {age} 天）"
             ));
         } else {
-            delete_snapshot(&dest.join(stamp))?;
-            sink(format!(
-                "[prune] 已删 {stamp} ({tier}, 逻辑 {})",
-                human_bytes(*bytes)
-            ));
+            match delete_snapshot(&dest.join(name)) {
+                Ok(n) => sink(format!(
+                    "[prune] 已续删 {name}（残留 {} 项，已 {age} 天）",
+                    thousands(n)
+                )),
+                Err(e) if e.to_string().contains("NotFound") => {}
+                Err(e) => return Err(e),
+            }
         }
     }
     for o in &plan.orphans {
@@ -1003,7 +1286,61 @@ fn prune_execute(
             ));
         }
     }
-    Ok(freed)
+    for (name, age) in &plan.stale_aborted {
+        if dry {
+            sink(format!(
+                "[prune] (dry-run) 将删中止标记 {name}（已 {age} 天）"
+            ));
+        } else {
+            match fs::remove_file(dest.join(name)) {
+                Ok(()) => sink(format!("[prune] 已删中止标记 {name}（已 {age} 天）")),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+    for (i, (stamp, tier, bytes)) in plan.retention.iter().enumerate() {
+        if !dry
+            && let Some(b) = budget
+            && started.elapsed() >= b
+        {
+            stopped = true;
+            remaining = plan.retention[i..]
+                .iter()
+                .map(|(s, _, _)| s.clone())
+                .collect();
+            sink(format!(
+                "[prune] ⏱ 删除窗口用尽（预算 {} 分钟，已跑 {:.1} 分钟）⇒ 这次删到这里，剩下 {} 份留给下一个窗口（顺序不乱：新的在后）",
+                b.as_secs() / 60,
+                started.elapsed().as_secs_f64() / 60.0,
+                remaining.len()
+            ));
+            break;
+        }
+        freed += *bytes;
+        if dry {
+            sink(format!(
+                "[prune] (dry-run) 将删 {stamp} ({tier}, 逻辑 {})",
+                human_bytes(*bytes)
+            ));
+        } else {
+            delete_snapshot(&dest.join(stamp))?;
+            deleted.push(stamp.clone());
+            sink(format!(
+                "[prune] 已删 {stamp} ({tier}, 逻辑 {}) —— 本窗口第 {} 份，已跑 {:.1} 分钟",
+                human_bytes(*bytes),
+                deleted.len(),
+                started.elapsed().as_secs_f64() / 60.0
+            ));
+        }
+    }
+    Ok(PruneRun {
+        freed,
+        deleted,
+        remaining,
+        stopped,
+        elapsed_secs: started.elapsed().as_secs_f64(),
+    })
 }
 
 /// Q5(c)：`prune` 是否**只列不删** —— 缺省 dry-run，`--yes` 才真删（`--dry-run` 仍兼容）。
@@ -1029,6 +1366,12 @@ struct Argv {
     yes: bool,
     /// Q5(c)：跑 `prune` 的 4 例夹具自检（1 正 3 负），不碰真 dest
     self_test: bool,
+    /// **删除窗口**（2026-10-16 老板定："删除放到周末夜间的一次性任务里"）：本次最多删多久。
+    /// `None` = 不限（旧行为）。粒度是**一"份"快照**：预算用完就不再起新的一份，
+    /// 已开始的那份删完为止 ⇒ 实际最多超一份的时长（实测一份 ~20~33 分钟）。
+    /// 为什么需要它：删除在 G:（机械盘，随机 IOPS ~95）上是慢活，一份 ≈ 110k 个条目；
+    /// 没有时间闸的删除会**跨过早上**、和 03:30 补拉 / 05:30 raw 快照抢盘。
+    max_seconds: Option<u64>,
 }
 
 /// 统一参数解析：位置参数进 pos；带值开关在缺值时 bad_args（不静默取默认）
@@ -1051,6 +1394,7 @@ fn parse_argv(rest: &[String], default_tier: &str) -> Result<Argv, Box<dyn std::
         json: false,
         yes: false,
         self_test: false,
+        max_seconds: None,
     };
     let mut i = 0;
     while i < rest.len() {
@@ -1110,6 +1454,16 @@ fn parse_argv(rest: &[String], default_tier: &str) -> Result<Argv, Box<dyn std::
             "--self-test" => {
                 a.self_test = true;
                 i += 1;
+            }
+            "--max-seconds" => {
+                let v: u64 = take_val(rest, i + 1, "--max-seconds")?.parse()?;
+                if v == 0 {
+                    return Err(
+                        "bad_args: --max-seconds 必须 > 0（不限时请直接不给这个参数）".into(),
+                    );
+                }
+                a.max_seconds = Some(v);
+                i += 2;
             }
             other if other.starts_with("--") => {
                 return Err(format!("bad_args: 未知参数 {other}").into());
@@ -1261,11 +1615,37 @@ pub fn cmd_snapshot(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut fallback_first_err: Option<String> = None;
     let mut drift = 0u64;
     let mut bytes_total_actual = 0u64;
+    // 🔴 2026-10-16：扫描后消失/不可读的**瞬态文件**（跳过不拷）—— 单列记账，别混进"已拷"
+    let mut skipped_transient = 0u64;
+    let mut skipped_bytes = 0u64;
+    let mut first_skipped: Option<String> = None;
+    // 易失侧车（-shm/-wal/-journal）：照拷（`-wal` 里可能有已提交未 checkpoint 的事务），
+    // 但**单独记数**供 verify 对账（见 `volatile_sidecars`）。
+    let mut volatile_files = 0u64;
+    let mut volatile_bytes = 0u64;
     let mut last_tick = Instant::now();
-    for it in &plan.items {
+    // 🔴 **拷贝顺序：`catalog.db*` 先拷**（2026-10-16，B4 判红的根因）。
+    //    快照不是原子快照：catalog 与 data 是在不同时刻分别拷进去的。若 catalog **后**于 data 拷，
+    //    它就会引用"扫描时还不存在、因此没进计划"的新数据文件 ⇒ **快照内的 lake 引用缺失**
+    //    （实测：crypto 每小时都在写，10:04 那份快照被 verify 判红）。
+    //    反过来把 catalog 先拷：catalog 停留在 T0，而它引用的文件在 T0 就已存在（都在计划里）
+    //    ⇒ **结构上不可能出现"引用缺失"**；代价只是快照里的 lake 少了 T0 之后新写的那部分数据
+    //    （可接受：快照本来就是某一时刻的状态，且下一份会收录）。
+    //    `sort_by_key` 是**稳定排序** ⇒ 非 catalog 项保持原顺序（进度/心跳文案不变）。
+    let mut order: Vec<&Item> = plan.items.iter().collect();
+    order.sort_by_key(|it| u8::from(!is_catalog_sidecar_rel(&it.rel)));
+    for it in order {
         progress_bump(1); // 拷贝阶段也算进展（看门狗据此区分"在拷"与"停住"）
         let dst = mirror.join(it.rel.replace('/', std::path::MAIN_SEPARATOR_STR));
-        let (used_link, fell_back) = materialize(it, &dst, &mut fallback_first_err)?;
+        let (how, fell_back) = materialize(it, &dst, &mut fallback_first_err)?;
+        if how == Mat::Skipped {
+            skipped_transient += 1;
+            skipped_bytes += it.size;
+            if first_skipped.is_none() {
+                first_skipped = Some(it.rel.clone());
+            }
+            continue; // 没落盘 ⇒ 不进 files/bytes（清单必须与树一致，否则 verify 永远红）
+        }
         // ⚠️ 统计一律以**落盘后的实际大小**为准，不用扫描时刻的 it.size：
         // full 档要跑 30 分钟，源文件在这期间被改（size 变化）会让清单与实际树对不上，
         // 而 verify 的自洽检查（树 vs 清单）就会报假警——2026-09-27 实测踩到（文档编辑期并发）。
@@ -1273,7 +1653,7 @@ pub fn cmd_snapshot(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         if actual != it.size {
             drift += 1;
         }
-        if used_link {
+        if how == Mat::Linked {
             linked += 1;
             linked_bytes += actual;
         } else {
@@ -1285,6 +1665,14 @@ pub fn cmd_snapshot(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
         bytes_total_actual += actual;
         bytes_done += actual;
+        if is_volatile_sidecar_name(
+            &dst.file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default(),
+        ) {
+            volatile_files += 1;
+            volatile_bytes += actual;
+        }
         if last_tick.elapsed() >= std::time::Duration::from_secs(5) {
             out(&format!(
                 "[backup] {}/{} ({}) 实拷 {} 链接 {}",
@@ -1299,6 +1687,91 @@ pub fn cmd_snapshot(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // 4) 清单 + 完成标记
+    // 4a) **收尾自愈：补齐「catalog 引用但快照里没有」的文件**（2026-10-16，判据 B4 的根因）
+    //
+    // 快照**不是原子快照**：catalog 与 data 是不同时刻分别拷进去的，而湖在快照期间仍在写
+    // ⇒ 一份"看起来成功"的快照可能**引用缺失**（实测 `20261016_101145`：crypto 缺 2 个文件，
+    // `verify` 判红 = 该快照的 lake 不能完整查询 —— 而它只是"快照撞上了写入"）。
+    // 口径：**只在源侧确实存在同名文件时补拷**（那是一份完整提交过的 parquet）；
+    // 补不上 ⇒ 什么都不做，留给 `verify` 判红（真缺文件不许被这层悄悄抹平）。
+    // 位置：必须在 `walk` 之后（此时才有 catalog 的 rel 列表）、在写清单之前（清单按实际落盘记账）。
+    let mut healed_files = 0u64;
+    let mut healed_bytes = 0u64;
+    let mut heal_notes: Vec<String> = Vec::new();
+    {
+        let cats: Vec<String> = plan
+            .items
+            .iter()
+            .map(|i| i.rel.clone())
+            .filter(|r| {
+                r.rsplit(['/', '\\'])
+                    .next()
+                    .is_some_and(|n| n == "catalog.db")
+            })
+            .collect();
+        for rel in &cats {
+            let dst_cat = mirror.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            if !dst_cat.exists() {
+                continue;
+            }
+            // 🔴 打开 catalog 会**在快照里**建出 SQLite 的 `-shm` ⇒ 核完把本次新建的清掉
+            //    （同 verify 的口径；否则自愈这一步本身就是"往快照里留运行时垃圾"的写方）。
+            let pre_side = volatile_sidecars(&dst_cat);
+            let opened = verify_lake_catalog(&dst_cat);
+            let _ = remove_new_volatile_sidecars(&dst_cat, &pre_side);
+            let Ok((_nref, missing, _b)) = opened else {
+                continue;
+            };
+            let names: Vec<String> = missing
+                .iter()
+                .filter_map(|m| m.strip_suffix(" 缺失").map(|s| s.to_string()))
+                .collect();
+            if names.is_empty() {
+                continue;
+            }
+            let lake_rel = rel
+                .rsplit_once('/')
+                .map(|(d, _)| d.to_string())
+                .unwrap_or_default();
+            let src_lake = src.join(lake_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            let mut index: std::collections::HashMap<String, PathBuf> =
+                std::collections::HashMap::new();
+            index_lake_files(&src_lake.join("data"), &mut index);
+            for name in names {
+                let Some(sp) = index.get(&name) else {
+                    continue; // 源侧也没有 ⇒ 不掩盖，交给 verify
+                };
+                let rel_to_lake = sp.strip_prefix(&src_lake).unwrap_or(sp).to_path_buf();
+                let dst = dst_cat
+                    .parent()
+                    .unwrap_or(mirror.as_path())
+                    .join(&rel_to_lake);
+                if let Some(par) = dst.parent() {
+                    let _ = fs::create_dir_all(par);
+                }
+                if fs::copy(sp, &dst).is_ok() {
+                    healed_files += 1;
+                    healed_bytes += fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
+                    if heal_notes.len() < 3 {
+                        heal_notes.push(name);
+                    }
+                }
+            }
+        }
+    }
+    if healed_files > 0 {
+        out(&format!(
+            "[backup] 收尾自愈：补拷 {} 个「catalog 引用但快照缺」的文件（{}）—— \
+             快照非原子，湖在快照期间仍在写；首例 {}",
+            thousands(healed_files),
+            human_bytes(healed_bytes),
+            heal_notes.first().cloned().unwrap_or_default()
+        ));
+    }
+    let copied = copied + healed_files;
+    let copied_bytes = copied_bytes + healed_bytes;
+    let bytes_total_actual = bytes_total_actual + healed_bytes;
+
     let git_head = std::process::Command::new("git")
         .args(["-C", SRC_ROOT, "rev-parse", "HEAD"])
         .output()
@@ -1335,6 +1808,18 @@ pub fn cmd_snapshot(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             human_bytes(need)
         ));
     }
+    if skipped_transient > 0 {
+        out(&format!(
+            "[warn] {} 个文件在扫描后被删/不可读（瞬态）⇒ **跳过未拷**（{}）；\
+             清单按实际落盘记账：files={} / planned_files={}，首例 {}。\
+             判据见 质检\\备份体检.py B10（快照期间源在变 = 快照是混合态）",
+            thousands(skipped_transient),
+            human_bytes(skipped_bytes),
+            thousands(copied + linked),
+            thousands(plan.items.len() as u64),
+            first_skipped.clone().unwrap_or_default()
+        ));
+    }
     let data_anchor_value = data_anchor().unwrap_or(json!(null));
     let manifest = json!({
         "schema": 1,
@@ -1347,10 +1832,25 @@ pub fn cmd_snapshot(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "seconds": (secs * 10.0).round() / 10.0,
         "source": SRC_ROOT,
         "dest": a.dest.to_string_lossy(),
-        "files": plan.items.len(),
+        // 🔴 `files`/`bytes_total` = **实际落盘**（copied + linked）—— `verify` 拿它对树，
+        //    必须逐位对得上；扫描计划数单列 `planned_files`/`planned_bytes_total`，
+        //    跳过的瞬态文件单列 `files_skipped_transient`（2026-10-16 修，见 `Mat` 的 docstring）。
+        "files": copied + linked,
+        "planned_files": plan.items.len(),
         "dirs": plan.dirs,
         "bytes_total": bytes_total_actual,
         "planned_bytes_total": plan.bytes_total(),
+        "files_skipped_transient": skipped_transient,
+        "bytes_skipped_transient": skipped_bytes,
+        "first_skipped_transient": first_skipped,
+        // 易失侧车（-shm/-wal/-journal）单独记数：`verify` 要用它把"SQLite 每次打开都会动的那些"
+        // 从对账里剔出去（否则每份快照第一次 verify 就自判"文件数不符"，见 `volatile_sidecars`）。
+        "files_volatile": volatile_files,
+        "bytes_volatile": volatile_bytes,
+        // 收尾自愈（快照非原子 ⇒ catalog 可能引用"拷 catalog 之后才写出来"的文件；见 cmd_snapshot 4a）
+        "healed_missing_refs": healed_files,
+        "healed_missing_refs_bytes": healed_bytes,
+        "healed_missing_refs_sample": heal_notes,
         "drift_files": drift,
         "files_copied": copied,
         "bytes_copied": copied_bytes,
@@ -1376,9 +1876,11 @@ pub fn cmd_snapshot(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     fs::write(root.join(COMPLETE), b"")?;
 
     out(&format!(
-        "[backup] 完成 {stamp}: {} 文件 / {}（实拷 {} / 硬链接省下 {}），耗时 {:.1}s，盘余 {}",
+        "[backup] 完成 {stamp}: {} 文件（计划 {}，跳过瞬态 {}） / {}（实拷 {} / 硬链接省下 {}），耗时 {:.1}s，盘余 {}",
+        thousands(copied + linked),
         thousands(plan.items.len() as u64),
-        human_bytes(plan.bytes_total()),
+        thousands(skipped_transient),
+        human_bytes(bytes_total_actual),
         human_bytes(copied_bytes),
         human_bytes(linked_bytes),
         secs,
@@ -1514,10 +2016,19 @@ pub fn cmd_prune(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
     let plan = prune_plan(&dest, a.keep_full, include_labeled)?;
     let free_before = free_space(&dest.to_string_lossy()).unwrap_or(0);
-    let freed_logical = prune_execute(&dest, &plan, dry, &mut |s| out(&s))?;
+    let budget = a.max_seconds.map(Duration::from_secs);
+    let run = prune_execute(&dest, &plan, dry, budget, &mut |s| out(&s))?;
+    let freed_logical = run.freed;
     let free_after = free_space(&dest.to_string_lossy()).unwrap_or(0);
     let kept = plan.n_snaps - plan.retention.len();
-    let dels: Vec<String> = plan.retention.iter().map(|(s, _, _)| s.clone()).collect();
+    // dry-run 下 `run.deleted` 恒空（没删东西）⇒ 待删清单取计划本身；
+    // 真跑才用"本窗口实际删掉的"。⚠️ 两者都叫 deleted 但语义不同，JSON 里分字段写清楚。
+    let dels: Vec<String> = if dry {
+        plan.retention.iter().map(|(s, _, _)| s.clone()).collect()
+    } else {
+        run.deleted.clone()
+    };
+    let deleted_n = dels.len();
     // 孤儿档一律报读数（哪怕待删 0 份）——「没报 ≠ 没有」：不打印会让人以为没扫
     out(&format!(
         "[prune] 孤儿不完整档扫描（有 {INCOMPLETE}、无 {MANIFEST}）：{} 份，其中标记 > {} 天 ⇒ 待删 {} 份{}",
@@ -1537,19 +2048,58 @@ pub fn cmd_prune(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             )
         }
     ));
+    // 中止标记一律报读数（哪怕待删 0 份）—— 同"没报 ≠ 没有"的理由
+    out(&format!(
+        "[prune] 看门狗中止标记（.aborted-<epoch>）：本次待回收 {} 个（阈值 > {} 天）{}",
+        plan.stale_aborted.len(),
+        STALE_ABORTED_DAYS,
+        if plan.stale_aborted.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " —— {}",
+                plan.stale_aborted
+                    .iter()
+                    .map(|(n, a)| format!("{n}({a}天)"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
+    ));
     if dry {
         out("[prune] 缺省 dry-run ⇒ 只列不删；确认无误后加 --yes 真删");
     }
+    // 崩溃残留的删除目录（`.deleting`）也要报读数：不报就会被当成"没有"
+    if !plan.stale_deleting.is_empty() {
+        out(&format!(
+            "[prune] 崩溃残留的删除目录 {} 个：{}",
+            plan.stale_deleting.len(),
+            plan.stale_deleting
+                .iter()
+                .map(|(n, a)| format!("{n}({a}天)"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
     out(&format!(
-        "[prune] {} 份 → 保留 {} / 删除 {}；逻辑释放 {}，盘余 {} → {}（实际释放 {}）",
+        "[prune] {} 份 → 保留 {} / 待删 {} / {} {}；逻辑释放 {}，盘余 {} → {}（实际释放 {}）",
         kept + plan.retention.len(),
         kept,
         plan.retention.len(),
+        if dry { "将删" } else { "本窗口实删" },
+        deleted_n,
         human_bytes(freed_logical),
         human_bytes(free_before),
         human_bytes(free_after),
         human_bytes(free_after.saturating_sub(free_before))
     ));
+    if run.stopped {
+        out(&format!(
+            "[prune] ⏱ 预算停：本窗口删 {} 份、剩 {} 份（下一窗口续；顺序=newest-last，不会饿死旧的）",
+            run.deleted.len(),
+            run.remaining.len()
+        ));
+    }
     if as_json {
         println!(
             "{}",
@@ -1558,10 +2108,22 @@ pub fn cmd_prune(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 &json!({
                     "dry_run": dry,
                     "deleted": dels,
+                    "deleted_n": deleted_n,
+                    "actually_deleted_n": run.deleted.len(),
+                    "remaining": run.remaining,
+                    "remaining_n": run.remaining.len(),
+                    "stopped_reason": if run.stopped { "budget" } else { "done" },
+                    "max_seconds": a.max_seconds,
+                    "elapsed_secs": (run.elapsed_secs * 10.0).round() / 10.0,
                     "stale_incomplete": plan.orphans.iter().map(|o| o.stamp.clone()).collect::<Vec<_>>(),
                     "stale_incomplete_scanned": plan.orphans_scanned,
                     "stale_incomplete_days": plan.orphans.iter().map(|o| o.age_days).collect::<Vec<_>>(),
                     "stale_incomplete_threshold_days": STALE_INCOMPLETE_DAYS,
+                    "stale_aborted": plan.stale_aborted.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
+                    "stale_aborted_days": plan.stale_aborted.iter().map(|(_, a)| *a).collect::<Vec<_>>(),
+                    "stale_aborted_threshold_days": STALE_ABORTED_DAYS,
+                    "stale_deleting": plan.stale_deleting.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
+                    "stale_deleting_days": plan.stale_deleting.iter().map(|(_, a)| *a).collect::<Vec<_>>(),
                     "kept": kept,
                     "bytes_logical_freed": freed_logical,
                     "free_before": free_before, "free_after": free_after,
@@ -1608,6 +2170,8 @@ fn fixture_complete(root: &Path, stamp: &str, age_days: i64) -> std::io::Result<
 }
 
 /// 夹具：造一份「完整档」并可指定 `tier` / `files`（供选 prev 的判据测试）。
+/// `#[cfg(test)]`：调用方是 `#[test]` 函数（非 test 构建里它算死代码，而 clippy 是 `-D warnings`）。
+#[cfg(test)]
 fn fixture_snap(root: &Path, stamp: &str, tier: &str, files: u64) -> std::io::Result<()> {
     let d = root.join(stamp);
     fs::create_dir_all(d.join(MIRROR))?;
@@ -1737,14 +2301,14 @@ fn prune_self_test() -> Result<(), Box<dyn std::error::Error>> {
     );
     // dry-run：一个字都不删（这是"缺省必须只列不删"的落地判据）
     let plan0 = prune_plan(&base, 1, false)?;
-    prune_execute(&base, &plan0, true, &mut |_s| {})?;
+    let _ = prune_execute(&base, &plan0, true, None, &mut |_s| {})?;
     check(
         plan0.orphans.iter().any(|o| o.stamp == stale) && base.join(&stale).exists(),
         format!("④ dry-run 必须列出 {stale} 且**不删**它"),
     );
     // 真删路径（= `prune --yes`）
     let plan1 = prune_plan(&base, 1, false)?;
-    prune_execute(&base, &plan1, false, &mut |_s| {})?;
+    let _ = prune_execute(&base, &plan1, false, None, &mut |_s| {})?;
     check(
         !base.join(&stale).exists(),
         "④ --yes 路径必须真删孤儿档".to_string(),
@@ -1803,6 +2367,10 @@ pub fn cmd_verify(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     // 1) 树核对
     let mut files = 0u64;
     let mut bytes = 0u64;
+    // 易失侧车（-shm/-wal/-journal）单列：SQLite 每次打开都会**改/删/重建**它们
+    // ⇒ 拿"含易失文件的总数"去对清单，等于让判据随 SQLite 的心情变化（见 volatile_sidecars）。
+    let mut vol_files = 0u64;
+    let mut vol_bytes = 0u64;
     let mut stack = vec![mirror.clone()];
     let mut dbs: Vec<PathBuf> = Vec::new();
     let mut lakes: Vec<PathBuf> = Vec::new();
@@ -1821,6 +2389,10 @@ pub fn cmd_verify(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     .unwrap_or_default()
                     .to_string_lossy()
                     .to_string();
+                if is_volatile_sidecar_name(&n) {
+                    vol_files += 1;
+                    vol_bytes += md.len();
+                }
                 if n.ends_with(".duckdb") {
                     dbs.push(p);
                 } else if n == "catalog.db" {
@@ -1837,19 +2409,45 @@ pub fn cmd_verify(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         .get("bytes_total")
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
+    // 清单里的易失计数（2026-10-16 起写入）。**老清单没有这个字段 ⇒ 退回原口径**（含易失总数对账），
+    // 免得"修新快照"的同时把老快照从"过"改成"不过"（那才是假红）。
+    let exp_vol_files = manifest.get("files_volatile").and_then(|v| v.as_u64());
+    let exp_vol_bytes = manifest.get("bytes_volatile").and_then(|v| v.as_u64());
     let mut issues: Vec<String> = Vec::new();
     if !complete {
         issues.push("缺少 _COMPLETE 标记（快照不完整）".into());
     }
-    if files != exp_files {
-        issues.push(format!("文件数不符：清单 {exp_files} vs 实际 {files}"));
-    }
-    if bytes != exp_bytes {
-        issues.push(format!(
-            "字节数不符：清单 {} vs 实际 {}",
-            human_bytes(exp_bytes),
-            human_bytes(bytes)
-        ));
+    match (exp_vol_files, exp_vol_bytes) {
+        (Some(ef), Some(eb)) => {
+            let stable_files = files - vol_files;
+            let stable_bytes = bytes - vol_bytes;
+            let want_files = exp_files.saturating_sub(ef);
+            let want_bytes = exp_bytes.saturating_sub(eb);
+            if stable_files != want_files {
+                issues.push(format!(
+                    "文件数不符（已排除易失侧车）：清单 {want_files}（含易失 {ef}）vs 实际 {stable_files}（含易失 {vol_files}）"
+                ));
+            }
+            if stable_bytes != want_bytes {
+                issues.push(format!(
+                    "字节数不符（已排除易失侧车）：清单 {} vs 实际 {}",
+                    human_bytes(want_bytes),
+                    human_bytes(stable_bytes)
+                ));
+            }
+        }
+        _ => {
+            if files != exp_files {
+                issues.push(format!("文件数不符：清单 {exp_files} vs 实际 {files}"));
+            }
+            if bytes != exp_bytes {
+                issues.push(format!(
+                    "字节数不符：清单 {} vs 实际 {}",
+                    human_bytes(exp_bytes),
+                    human_bytes(bytes)
+                ));
+            }
+        }
     }
 
     // 2) duckdb 可读性（只读打开 + 表计数）
@@ -1878,6 +2476,7 @@ pub fn cmd_verify(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     // 改为核验「catalog 引用的每个 data/delete 文件在快照内存在且大小一致」——
     // 这能抓住"恢复时缺文件"这类致命损坏。
     let mut lake_report: Vec<Value> = Vec::new();
+    let mut sidecars_cleaned = 0u64;
     lakes.sort();
     for cat in &lakes {
         let rel = cat
@@ -1885,9 +2484,14 @@ pub fn cmd_verify(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             .unwrap_or(cat)
             .to_string_lossy()
             .replace('\\', "/");
+        // 🔴 打开前记下已有的 SQLite 易失侧车（-shm/-wal/-journal），核完删掉**新出现的那些** ——
+        //    见 `volatile_sidecars` 的注释：只读打开 WAL 库也会在其旁边建 `-shm`，
+        //    于是 verify 一边核"树 vs 清单"一边把树改了 ⇒ 第一份快照跑完第一次 verify 就自判"文件数不符"。
+        let pre = volatile_sidecars(cat);
         match verify_lake_catalog(cat) {
             Ok((nref, missing, bytes)) => {
                 let ok = missing.is_empty();
+                sidecars_cleaned += remove_new_volatile_sidecars(cat, &pre);
                 if !ok {
                     issues.push(format!(
                         "DuckLake catalog {rel} 引用缺失 {} 个文件（示例：{}）",
@@ -1906,10 +2510,18 @@ pub fn cmd_verify(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 }));
             }
             Err(e) => {
+                sidecars_cleaned += remove_new_volatile_sidecars(cat, &pre);
                 lake_report.push(json!({"catalog": rel, "ok": false, "error": e.to_string()}));
                 issues.push(format!("DuckLake catalog {rel} 打开失败: {e}"));
             }
         }
+    }
+    if sidecars_cleaned > 0 {
+        out(&format!(
+            "[verify] 清掉 {} 个 SQLite 易失侧车（-shm/-wal，本次核验自己创建的）—— \
+             verify 不改变被核对象的状态",
+            sidecars_cleaned
+        ));
     }
 
     // 3) parquet 抽样可读（按月/按目录分散取 12 个）
@@ -2075,6 +2687,7 @@ pub fn cmd_verify(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     "expected_files": exp_files, "expected_bytes": exp_bytes,
                     "duckdb": db_report, "parquet_sample": pq_report,
                     "lakes": lake_report, "deep": deep_report, "issues": issues,
+                    "sidecars_cleaned": sidecars_cleaned,
                 })
             )
         );
@@ -2786,6 +3399,15 @@ pub fn cmd_auto(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     passthru.push(tier);
     passthru.push("--dest".into());
     passthru.push(dest.to_string_lossy().to_string());
+    // 🔴 **2026-10-16：`auto` 一律 `--no-prune`**（自动快照不再顺手删旧档）。
+    //    实测：删一份 3 万文件的快照在 G: 上要 **40 分钟级**（实测 ~12 条/秒；而"新建 500 个文件
+    //    再删掉"是 1,400~2,100 条/秒 —— 老快照的删除受 MFT 碎片/冷元数据支配），
+    //    而 `.auto.lock` 在整段 prune 期间一直被持有 ⇒ **快照会被一段几小时的删除堵住**（RPO 被拖长）。
+    //    口径：快照 = 快而勤（写方 hook / 计划任务），**删除 = 独立的慢活**
+    //    （计划任务「A-data backup prune」每天 `backup prune --yes`，不占快照锁）。
+    //    ⚠️ **空间守卫不受影响**：盘余不够时仍在第 2 步按保留策略清（那是安全闸，不经 `--no-prune`）。
+    //    判据 = `质检\备份体检.py` B7（该删的有没有删掉）+ B1（prune 任务 Last Result）。
+    passthru.push("--no-prune".into());
     if let Some(l) = &label {
         passthru.push("--label".into());
         passthru.push(l.clone());
@@ -2837,6 +3459,13 @@ impl Drop for AutoLock {
 ///
 /// 幂等性由**数据层锚点**保证：日更十步各自触发一次也没关系 —— 第一次真打快照，
 /// 后面的发现锚点已一致就秒退；并发由 `AutoLock` 兜住。
+///
+/// 🔴 **2026-10-16 修复：必须与 Python 侧同口径节流**。原实现是裸 `backup auto`
+/// （`--min-interval` 缺省 0 ⇒ **不节流**）—— 2026-10-15 的节流修复只打到了
+/// `lakedb.notify_backup()` 上，**Rust 侧这条路径整个漏掉了**（实测 2026-10-16 08:26:54
+/// 一次 `cwd=apps\strategy_rs` 的裸 `backup auto` 直接起了一份快照）。
+/// 口径（老板 2026-10-16 拍板）= **480 分钟**，与 `ADATA_BACKUP_MIN_INTERVAL` 同源同缺省；
+/// 判据 = `质检\备份体检.py` B6。
 pub fn spawn_auto_backup() {
     // 与 lakedb.notify_backup() / pool.rs::notify_backup() 同一开关：跑大批量重建时
     // 可整体禁用自动触发（`ADATA_NO_AUTO_BACKUP=1`），免得每步都去判一次锚点。
@@ -2849,8 +3478,13 @@ pub fn spawn_auto_backup() {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
+    let mi = std::env::var("ADATA_BACKUP_MIN_INTERVAL")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "480".to_string());
     let _ = std::process::Command::new(exe)
-        .args(["backup", "auto"])
+        .args(["backup", "auto", "--min-interval", &mi])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -3078,6 +3712,78 @@ fn verify_lake_catalog(
         }
     }
     Ok((refs.len(), missing, bytes))
+}
+
+/// 判断一个文件名是不是 SQLite 的易失侧车（`-shm` / `-wal` / `-journal`）。
+/// 与 `volatile_sidecars` 配对：那里按路径找，这里按名字判（verify 遍历树时用）。
+fn is_volatile_sidecar_name(name: &str) -> bool {
+    name.ends_with("-shm") || name.ends_with("-wal") || name.ends_with("-journal")
+}
+
+/// 把 `root` 下的所有文件按**文件名 → 路径**建索引（只用于"补齐快照缺的 lake 引用文件"）。
+/// 为什么按文件名：DuckLake catalog 的 `path` 列只存文件名（见 `verify_lake_catalog`）。
+fn index_lake_files(root: &Path, out: &mut std::collections::HashMap<String, PathBuf>) {
+    let Ok(rd) = fs::read_dir(root) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            index_lake_files(&p, out);
+        } else if let Some(n) = p.file_name() {
+            out.entry(n.to_string_lossy().to_string()).or_insert(p);
+        }
+    }
+}
+
+/// 是不是 DuckLake 的 SQLite catalog（含其易失侧车）—— 快照拷贝时**排在最前**（见 `cmd_snapshot`）。
+fn is_catalog_sidecar_rel(rel: &str) -> bool {
+    rel.rsplit(['/', '\\'])
+        .next()
+        .is_some_and(|n| n.starts_with("catalog.db"))
+}
+
+/// SQLite 的**易失侧车**（shared-memory / write-ahead log / rollback journal）：
+/// 打开一个 WAL 模式的库时，SQLite **会在库旁边建出 `-shm`**（哪怕只读打开）。
+///
+/// 🔴 **这是 `verify` 的自指副作用**（2026-10-16 实测定性；2026-09-30 已登记为"可选修法"）：
+/// 对一份快照跑一次 `verify`，就在 **6 个 catalog 旁各多出一个 `catalog.db-shm`**（09:09:30）——
+/// 于是「树 vs 清单」的文件数/字节数**必然对不上**，快照被自判"不自洽"，
+/// 而它其实只是**被核验者改过了**。⇒ 口径：核完把**本次新出现的**侧车删掉（见
+/// `remove_new_volatile_sidecars`），即 **`verify` 不改变被核对象的状态**。
+///
+/// ⚠️ **不许把它们排除出备份**：`-wal` 里可能有已提交但未 checkpoint 的事务（那是数据），
+/// 所以快照照旧实拷侧车，只保证"核验不改状态"。
+fn volatile_sidecars(db: &Path) -> Vec<PathBuf> {
+    let mut v = Vec::new();
+    let Some(name) = db.file_name().map(|s| s.to_string_lossy().to_string()) else {
+        return v;
+    };
+    let Some(dir) = db.parent() else {
+        return v;
+    };
+    for suf in ["-shm", "-wal", "-journal"] {
+        let p = dir.join(format!("{name}{suf}"));
+        if p.exists() {
+            v.push(p);
+        }
+    }
+    v
+}
+
+/// 删掉 `volatile_sidecars(db)` 里**不在 `pre` 中**的那些（= 本次核验自己建出来的），返回清掉的个数。
+/// `pre` 里已有的**一个都不动**：它们是被快照收录的内容（清单按它们计过数）。
+fn remove_new_volatile_sidecars(db: &Path, pre: &[PathBuf]) -> u64 {
+    let mut n = 0u64;
+    for p in volatile_sidecars(db) {
+        if pre.contains(&p) {
+            continue;
+        }
+        if fs::remove_file(&p).is_ok() {
+            n += 1;
+        }
+    }
+    n
 }
 
 fn verify_db(p: &Path) -> Result<(usize, String), Box<dyn std::error::Error>> {
@@ -3513,8 +4219,8 @@ mod tests {
         };
         let snaps = vec![
             mk(0, "120000", "light", None),           // 最新 → 必留
-            mk(1, "120000", "light", None),           // <7 天 → 全留
-            mk(3, "120000", "light", None),           // <7 天 → 全留
+            mk(1, "120000", "light", None),           // 24h 保护期 → 必留
+            mk(3, "120000", "light", None),           // 1~7 天每天 ≤4 份 → 本例 1 份 ⇒ 留
             mk(10, "120000", "light", None),          // 每天留 1
             mk(10, "110000", "light", None),          // 同日更旧 → 应删（桶已被占）
             mk(a_new, "120000", "light", None),       // 每 7 天留 1
@@ -3548,6 +4254,261 @@ mod tests {
         assert!(!dels.contains(&snaps[0].stamp));
         assert!(!dels.contains(&snaps[2].stamp));
         assert!(dels.contains(&snaps[3].stamp), "第 4 份 full 应删");
+    }
+
+    /// **2026-10-16 老板拍板**：1~7 天窗口不再"全留"，而是**每天最多 `RETENTION_PER_DAY_SHORT` 份**。
+    /// 起因：触发频率曾达 ~12 份/天，而"7 天内全留" ⇒ 光最近 7 天就 ≥84 份，
+    /// 每份都要在 G:（3TB 机械盘）上给全树建硬链接 ⇒ 文件数与耗时互相推高。
+    #[test]
+    fn retention_thins_within_seven_days_per_day() {
+        let snaps: Vec<Snap> = ["060000", "050000", "040000", "030000", "020000", "010000"]
+            .iter()
+            .map(|hh| snap_ago(3, hh, "light", None, true))
+            .collect();
+        let dels = retention_deletes(&snaps, 4, false);
+        assert_eq!(
+            dels.len(),
+            snaps.len() - RETENTION_PER_DAY_SHORT,
+            "同日 6 份应只留 {RETENTION_PER_DAY_SHORT} 份: {dels:?}"
+        );
+        for s in snaps.iter().take(RETENTION_PER_DAY_SHORT) {
+            assert!(!dels.contains(&s.stamp), "同日较新的 {} 不该删", s.stamp);
+        }
+        for s in snaps.iter().skip(RETENTION_PER_DAY_SHORT) {
+            assert!(dels.contains(&s.stamp), "同日更旧的 {} 该删", s.stamp);
+        }
+    }
+
+    /// **2026-10-16 老板拍板**：light 档非 label 完整档总量硬上限（`RETENTION_MAX_LIGHT`）。
+    ///
+    /// 构造 90 份全部落在 24h 保护期内（一天 45 份，正是 2026-10-13 的真实形态）
+    /// ⇒ 桶逻辑全留，必须由**硬上限**砍到 80 份、且砍**最旧**的 10 份。
+    /// 同时钉住：**未完成档不占额度、也不得被砍**（它可能正被并发写入）。
+    #[test]
+    fn retention_hard_cap_trims_oldest_light_complete() {
+        let mut snaps: Vec<Snap> = Vec::new();
+        for day in [0i64, 1] {
+            for i in 0..45 {
+                let hhmmss = format!("{:02}0000", 44 - i); // 新 → 旧
+                snaps.push(snap_ago(day, &hhmmss, "light", None, true));
+            }
+        }
+        let total = snaps.len();
+        assert!(total > RETENTION_MAX_LIGHT, "构造前提：份数要超上限");
+        // 最新一份是**未完成**的（并发在写）⇒ 必须原样保留
+        snaps.insert(0, snap_ago(0, "235959", "light", None, false));
+        let dels = retention_deletes(&snaps, 4, false);
+        assert_eq!(
+            dels.len(),
+            total - RETENTION_MAX_LIGHT,
+            "应砍到 {RETENTION_MAX_LIGHT} 份: {} 份待删",
+            dels.len()
+        );
+        assert!(
+            !dels.contains(&snaps[0].stamp),
+            "未完成档不得被砍（可能正在写）"
+        );
+        for s in snaps.iter().take(RETENTION_MAX_LIGHT + 1) {
+            assert!(!dels.contains(&s.stamp), "较新的 {} 不该删", s.stamp);
+        }
+        for s in snaps.iter().skip(RETENTION_MAX_LIGHT + 1) {
+            assert!(dels.contains(&s.stamp), "最旧的 {} 该删", s.stamp);
+        }
+    }
+
+    /// 硬上限**只**给 light 档非 label 完整档计数：`raw`/`full`/label 各有各的规则，
+    /// 既不占额度、也不被它砍（否则"上限 80"会变成"把每周唯一那份 raw 挤掉"）。
+    #[test]
+    fn retention_cap_excludes_raw_full_and_labeled() {
+        let mut snaps: Vec<Snap> = Vec::new();
+        // [0..80] 顶满 80 份 light（全部落在 24h 保护期 ⇒ 桶逻辑全留，正好压在上限上）
+        for day in [0i64, 1] {
+            for i in 0..40 {
+                let hhmmss = format!("{:02}0000", 39 - i);
+                snaps.push(snap_ago(day, &hhmmss, "light", None, true));
+            }
+        }
+        // [80..85] raw 5 份（只保 2）· [85..90] full 5 份（keep_full=2 ⇒ 保 2）· [90..93] label 3 份
+        for i in 2..7 {
+            snaps.push(snap_ago(i, "120000", "raw", None, true));
+        }
+        for i in 2..7 {
+            snaps.push(snap_ago(i, "130000", "full", None, true));
+        }
+        for i in 2..5 {
+            snaps.push(snap_ago(i, "140000", "light", Some("里程碑"), true));
+        }
+
+        let dels = retention_deletes(&snaps, 2, false);
+        for s in snaps.iter().skip(90) {
+            assert!(!dels.contains(&s.stamp), "label 档不得被砍: {}", s.stamp);
+        }
+        assert!(!dels.contains(&snaps[80].stamp), "raw 最新一份必须留");
+        assert!(!dels.contains(&snaps[81].stamp), "raw 第 2 份必须留");
+        assert!(
+            dels.contains(&snaps[82].stamp),
+            "raw 第 3 份应删（raw 自有规则）"
+        );
+        assert!(!dels.contains(&snaps[85].stamp), "full 最新一份必须留");
+        assert!(
+            dels.contains(&snaps[87].stamp),
+            "full 第 3 份应删（full 自有规则）"
+        );
+        // 80 份 light 恰好压在上限 ⇒ 不许因 raw/full 的存在而被误砍
+        assert!(
+            snaps.iter().take(80).all(|s| !dels.contains(&s.stamp)),
+            "满 80 份 light 时不应被砍（raw/full 不占额度）: {dels:?}"
+        );
+    }
+
+    /// **2026-10-16 事故回归**：`delete_snapshot` 必须**逐条目报进展**。
+    /// 旧实现是 `fs::remove_dir_all` 一次性调用 —— 删一份 3 万文件的快照在 G: 上要 900 s+，
+    /// 期间 `BACKUP_PROGRESS` 一动不动 ⇒ 看门狗判"停住"杀进程 ⇒ 计划任务天天 rc=1、
+    /// **prune 六天没成功过一次**。这里钉三件事：① 删干净；② 只读文件也删得掉
+    /// （`fs::copy` 会把 Windows READONLY 属性一起带进快照）；③ 进展计数 = 条目数。
+    #[test]
+    fn delete_snapshot_reports_progress_per_entry() {
+        use std::sync::atomic::Ordering;
+        let base = std::env::temp_dir().join(format!("adata_delsnap_{}", unix_secs()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("repo/a/b")).unwrap();
+        fs::write(base.join("repo/x.txt"), b"1").unwrap();
+        fs::write(base.join("repo/a/y.txt"), b"2").unwrap();
+        fs::write(base.join("repo/a/b/z.txt"), b"3").unwrap();
+        fs::write(base.join(MANIFEST), b"{}").unwrap();
+        let ro = base.join("repo/ro.txt");
+        fs::write(&ro, b"4").unwrap();
+        let mut perm = fs::metadata(&ro).unwrap().permissions();
+        perm.set_readonly(true);
+        fs::set_permissions(&ro, perm).unwrap();
+
+        let before = BACKUP_PROGRESS.load(Ordering::Relaxed);
+        let n = delete_snapshot(&base).unwrap();
+        let after = BACKUP_PROGRESS.load(Ordering::Relaxed);
+        assert!(!base.exists(), "目录应被删干净");
+        assert_eq!(
+            n, 9,
+            "条目数 = repo + 3 层文件 + a + b + 只读文件 + 清单 + 1 个删除中标记（.deleting-since）"
+        );
+        // ⚠️ `BACKUP_PROGRESS` 是**进程级静态**，而 `cargo test` 的用例是并行线程跑的
+        // ⇒ 别断言 `==`（邻居用例也会 bump），要断言的是"我们这 n 个条目至少各记了一次"。
+        assert!(
+            after - before >= n,
+            "进展计数必须逐条目 bump（看门狗据此区分『慢但在动』与『真卡住』）：实得 {} < {}",
+            after - before,
+            n
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// **2026-10-16 老板定：删除移进"周末夜间一次性窗口"** ⇒ prune 必须能被时间闸截停：
+    /// 截停时**不开始新的一份**（已开始的删完）、剩下的**如实报出来**（不许假装删完）。
+    /// 判据能红：把 `if started.elapsed() >= b` 改成恒 false（等于没闸）⇒ `stopped` 断言红。
+    #[test]
+    fn prune_budget_stops_before_next_snapshot_and_reports_remaining() {
+        let base = std::env::temp_dir().join(format!("adata_budget_{}", unix_secs()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        // 同一个"月桶"里两份（更老的那份必然进待删清单）
+        fixture_complete(&base, "20260301_010000", 229).unwrap();
+        fixture_complete(&base, "20260301_020000", 229).unwrap();
+        let plan = prune_plan(&base, 1, false).unwrap();
+        assert!(
+            !plan.retention.is_empty(),
+            "夹具前提：必须有待删份，否则测不到闸"
+        );
+        // 预算 0 秒 ⇒ 一份都不该开始
+        let run = prune_execute(
+            &base,
+            &plan,
+            false,
+            Some(Duration::from_secs(0)),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(run.stopped, "预算 0 必须报 stopped");
+        assert!(
+            run.deleted.is_empty(),
+            "预算 0 不得删任何一份: {:?}",
+            run.deleted
+        );
+        assert_eq!(
+            run.remaining.len(),
+            plan.retention.len(),
+            "剩下的必须如实报出"
+        );
+        for (s, _, _) in &plan.retention {
+            assert!(base.join(s).exists(), "预算 0 时 {s} 不该被动");
+        }
+        // 不给预算 ⇒ 全删（旧行为不变）
+        let plan2 = prune_plan(&base, 1, false).unwrap();
+        let run2 = prune_execute(&base, &plan2, false, None, &mut |_| {}).unwrap();
+        assert!(!run2.stopped && run2.remaining.is_empty());
+        assert_eq!(run2.deleted.len(), plan2.retention.len());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// 中止标记的回收判据：只认 `.aborted-<纯数字>`，且超阈值才删（陈旧标记会无限累积 —— 没有别的回收者）。
+    #[test]
+    fn stale_aborted_markers_only_reaps_old_and_numeric() {
+        let base = std::env::temp_dir().join(format!("adata_aborted_{}", unix_secs()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let mk = |name: &str, age_days: i64| {
+            let p = base.join(name);
+            fs::write(&p, b"x").unwrap();
+            backdate(&p, age_days).unwrap();
+        };
+        mk(".aborted-1792088084", 40); // 老 ⇒ 待删
+        mk(".aborted-1792105832", 1); // 新 ⇒ 留（判据要能看见它，不该被悄悄删）
+        mk(".aborted-notanumber", 40); // 名字不合规 ⇒ 不碰
+        mk(".auto.lock", 40); // 别的文件 ⇒ 不碰
+        let got = stale_aborted_markers(&base, SystemTime::now(), STALE_ABORTED_DAYS);
+        assert_eq!(got.len(), 1, "只该命中 1 个老标记: {got:?}");
+        assert_eq!(got[0].0, ".aborted-1792088084");
+        assert!(got[0].1 >= 40, "年龄读数应 ≥ 40 天，实得 {}", got[0].1);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// **2026-10-16 事故回归**：删除一份快照必须**先改名成 `<stamp>.deleting`**。
+    /// 旧实现直接递归删 ⇒ 中途被中断就留下"有清单 + `_COMPLETE`、内容删一半"的目录：
+    /// 它**看起来是完整快照**（`list` 会列、`verify` 会核），而**没有任何回收判据够得着**
+    /// （孤儿规则只认带 `_INCOMPLETE` 的目录）—— 实测 `20261009_083909` 只能手工 rmdir 清掉。
+    #[test]
+    fn interrupted_delete_leaves_reapable_deleting_dir() {
+        let base = std::env::temp_dir().join(format!("adata_deleting_{}", unix_secs()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        // 模拟"删到一半被打断"：目录已改名、内容还剩一半、清单还在
+        let half = base.join(format!("20260101_120000{DELETING_SUFFIX}"));
+        fixture_complete(&base, "20260101_120000", 40).unwrap();
+        fs::rename(base.join("20260101_120000"), &half).unwrap();
+        fs::create_dir_all(half.join("repo/x")).unwrap();
+        fs::write(half.join("repo/x/a.bin"), b"half-deleted").unwrap();
+
+        // ① 它不是快照：`list_snaps` 不认识它（名字解析不出 stamp）⇒ list/verify 都不会把
+        //    "删了一半"当成"一份完整快照"
+        let snaps = list_snaps(&base);
+        let names: Vec<String> = snaps.iter().map(|s| s.stamp.clone()).collect();
+        assert!(
+            snaps.iter().all(|s| !s.stamp.contains("deleting")),
+            "删除中的目录不得被当成快照列出: {names:?}"
+        );
+        // ② 年龄闸：拿真阈值（30 天）**捞不到刚产生的残留**（正在删的目录就是"刚产生"）
+        let fresh = stale_deleting_dirs(&base, SystemTime::now(), STALE_ABORTED_DAYS);
+        assert!(
+            fresh.is_empty(),
+            "正在删除的目录（mtime 很新）不得被判成崩溃残留: {fresh:?}"
+        );
+        // ③ 阈值放宽后能被捞回来续删（证明"名字判定"这一半生效）
+        let got = stale_deleting_dirs(&base, SystemTime::now(), -1);
+        assert_eq!(got.len(), 1, "应捞到 1 个残留: {got:?}");
+        assert!(got[0].0.ends_with(DELETING_SUFFIX));
+        // ③ 续删走的就是 delete_snapshot（幂等：目标已带后缀则直接删内容）
+        let n = delete_snapshot(&half).unwrap();
+        assert!(n >= 2, "应删掉内容条目，实得 {n}");
+        assert!(!half.exists(), "续删后目录应消失");
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -3636,8 +4597,8 @@ mod materialize_tests {
             let rel = format!("parquet_v2/1min/2015-05/{name}");
             let it = item(&rel, src_dir.join(name), Some(deep.join(name)), size);
             let dst = mirror.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
-            let (used_link, fell_back) = materialize(&it, &dst, &mut err).unwrap();
-            assert!(used_link, "{name} 应当硬链接（父目录须自动建出）");
+            let (how, fell_back) = materialize(&it, &dst, &mut err).unwrap();
+            assert_eq!(how, Mat::Linked, "{name} 应当硬链接（父目录须自动建出）");
             assert!(!fell_back, "{name} 不应回退实拷: {err:?}");
             assert!(dst.exists(), "{name} 目标应存在");
         }
@@ -3688,10 +4649,91 @@ mod materialize_tests {
             2,
         );
         let mut err: Option<String> = None;
-        let (used_link, fell_back) = materialize(&it, &mirror.join("a.bin"), &mut err).unwrap();
-        assert!(!used_link && fell_back, "链接源缺失应回退实拷");
+        let (how, fell_back) = materialize(&it, &mirror.join("a.bin"), &mut err).unwrap();
+        assert!(
+            how == Mat::Copied && fell_back,
+            "链接源缺失应回退实拷（实得 {how:?}）"
+        );
         assert!(err.is_some(), "回退必须记录原因");
         assert_eq!(fs::read(mirror.join("a.bin")).unwrap(), b"XY");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// **2026-10-16 事故回归**：扫描后消失的瞬态文件 ⇒ `Mat::Skipped`（**不是 `Copied`**）。
+    ///
+    /// 旧的三态缺失（返回二态 `(used_link, fell_back)`）把"跳过"记成"实拷" ⇒
+    /// 实测快照 `20261016_082709`：清单 `files=122,099` 而树里只有 **120,063**
+    /// （2,036 个文件在扫描后被删，被计成已拷、还按计划大小记了字节）⇒
+    /// 这一份**永远过不了 `verify`**（"文件数不符/字节数不符"），却看起来只是一次"成功"的快照。
+    /// 拷贝顺序：`catalog.db*` 必须先于数据文件。
+    /// 判据能红：把 `sort_by_key` 的 `u8::from(!...)` 去掉（顺序还原）⇒ 本测试红。
+    #[test]
+    fn catalog_files_are_copied_first() {
+        assert!(is_catalog_sidecar_rel("ducklake_crypto/catalog.db"));
+        assert!(is_catalog_sidecar_rel("ducklake/data/main/catalog.db-wal"));
+        assert!(is_catalog_sidecar_rel("catalog.db-shm"));
+        assert!(!is_catalog_sidecar_rel(
+            "ducklake_crypto/data/main/kline/x.parquet"
+        ));
+        // 稳定排序：catalog 提到前面，其余保持原相对顺序
+        let rels = [
+            "ducklake/a/data/x.parquet",
+            "ducklake/a/catalog.db",
+            "ducklake/a/data/y.parquet",
+            "ducklake/b/catalog.db-wal",
+        ];
+        let mut order: Vec<&str> = rels.to_vec();
+        order.sort_by_key(|r| u8::from(!is_catalog_sidecar_rel(r)));
+        assert_eq!(
+            order,
+            vec![
+                "ducklake/a/catalog.db",
+                "ducklake/b/catalog.db-wal",
+                "ducklake/a/data/x.parquet",
+                "ducklake/a/data/y.parquet",
+            ]
+        );
+    }
+
+    /// **2026-10-16 事故回归**：`verify` 必须**不改变被核对象的状态**。
+    /// 只读打开 WAL 库会让 SQLite 在库旁建 `-shm`（实测：对快照跑一次 verify ⇒ 6 个 catalog 各多一个
+    /// `catalog.db-shm`）⇒ 「树 vs 清单」必然对不上、快照被自判"不自洽"。
+    /// 判据：核验**自己新建的**侧车要删掉；**快照本来就有的**侧车一个都不许动（清单按它们计过数）。
+    #[test]
+    fn verify_removes_only_self_created_sidecars() {
+        let base = tmpdir("sidecar");
+        let db = base.join("catalog.db");
+        fs::write(&db, b"x").unwrap();
+        let pre_existing = base.join("catalog.db-wal");
+        fs::write(&pre_existing, b"committed-but-not-checkpointed").unwrap();
+
+        let pre = volatile_sidecars(&db);
+        assert_eq!(pre, vec![pre_existing.clone()], "只该认出已存在的那些");
+        // 模拟"这次核验自己建出来的" -shm
+        let created = base.join("catalog.db-shm");
+        fs::write(&created, b"shared-memory").unwrap();
+
+        let n = remove_new_volatile_sidecars(&db, &pre);
+        assert_eq!(n, 1, "只该清掉当次新建的 1 个");
+        assert!(!created.exists(), "新建的 -shm 必须被清掉（不留副作用）");
+        assert!(
+            pre_existing.exists(),
+            "**快照本来就有的** -wal 不许删（里面可能有已提交未 checkpoint 的事务/清单已按它计过数）"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn transient_skip_is_distinct_from_copy() {
+        let base = tmpdir("transient");
+        let mirror = base.join("mirror");
+        fs::create_dir_all(&mirror).unwrap();
+        let it = item("gone.bin", base.join("不存在的源文件.bin"), None, 123);
+        let mut err: Option<String> = None;
+        let (how, fell_back) = materialize(&it, &mirror.join("gone.bin"), &mut err).unwrap();
+        assert_eq!(how, Mat::Skipped, "源文件缺失 ⇒ 跳过，不得记成实拷");
+        assert!(!fell_back, "跳过不是回退（回退是『链不上但源在』）");
+        assert!(!mirror.join("gone.bin").exists(), "跳过 ⇒ 目标不该存在");
         let _ = fs::remove_dir_all(&base);
     }
 

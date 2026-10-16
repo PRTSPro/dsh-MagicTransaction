@@ -251,9 +251,15 @@ def notify_backup() -> bool:
         #    实测事故：21:07~22:59 连出 **6 份 `_COMPLETE=False`** 的快照，且 **3 个 backup 进程同时在跑**；
         #    而单份快照本身要 1+ 小时（文件数 **207,866**，主因是 `parquet_v2\raw\` 原始层 68,781 份）
         #    ⇒ 后一份还没跑完后一份又起 ⇒ **永远跑不完、备份实质停摆**（最近一份完整快照停在 21:06）。
-        #    缺省 **240 分钟**：给单份快照留足时间；`ADATA_BACKUP_MIN_INTERVAL` 可覆盖（分钟）。
         #    ⚠️ 这与"计划任务 `backup hook install --every 120`"是两条独立节流，二者叠加。
-        _mi = os.environ.get("ADATA_BACKUP_MIN_INTERVAL", "240").strip() or "240"
+        # 🔴 2026-10-16 备份审查（老板拍板）：缺省 **240 → 480 分钟**。
+        #    理由：每份快照的成本 ∝ **全树文件数**（最新一份 122,099 文件，G: 是 3TB 机械盘、
+        #    实测 ~673 µs/文件）⇒ 频率就是成本本身；口径定为 **≤3 份/天**（最坏丢 8 小时数据）。
+        #    ⚠️ **三处必须同口径**：本处（Python 写方 hook）· `backup.rs::spawn_auto_backup`
+        #    （Rust 侧写方 hook，曾漏掉 ⇒ 绕过节流）· 计划任务 `backup hook install --min-interval`。
+        #    判据 = `质检\备份体检.py` 的 B6（近 24h 新增份数）。
+        # `ADATA_BACKUP_MIN_INTERVAL` 可覆盖（分钟）。
+        _mi = os.environ.get("ADATA_BACKUP_MIN_INTERVAL", "480").strip() or "480"
         flags = 0
         if os.name == "nt":
             flags = 0x00000008 | 0x00000200 | 0x08000000  # DETACHED|NEW_GROUP|NO_WINDOW

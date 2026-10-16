@@ -90,6 +90,8 @@ $ST backtest --market crypto ... --no-funding             # ③ 关闭（只测�
 
 ⚠️ 表列契约**不可改名**（`symbol, funding_time, funding_rate, mark_price`）；缺表标的 **拒单**、表未覆盖区间（头/尾缺 >24h）**拒跑**（否则静默按 0 计，实测年化稀释 3.53×）；`crypto.funding_mode` = `real`/`fixed`/`off` —— **年化含义随口径变**（详见 `references\…` §7）。
 
+🆕 **策略层要资金费**（2026-10-16）：`CONFIG["crypto_columns"]`（派生列）/`CONFIG["funding"]="live"`（用库内费率表）/`universe=["crypto:ALL"]`（全池）—— 口径/判据/覆盖率守门与坑 → `.agents\docs\加密域数据源与完整性.md` §12/§13；⚠️ **手搓 decisions 走 raw engine 已废**（`--size-fraction` 按剩余现金递减 ⇒ 与引擎状态分叉，实测 90%+ 拒单）；⚠️ `--maint-tiers` **只覆盖 9 个符号**（池 528），未覆盖的回落简化表并在产物 `costs.maint_tiers.symbols_uncovered` 点名（§11.3）。
+
 **决策语义 = 目标方向协议**（复用既有 decisions 契约，不新增列）：`buy` = 目标「持多」（无仓→开多 / 持多→加多 / 持空→平空）；`sell` = 目标「持空」（无仓→开空 / 持空→加空 / 持多→平多）。⚠️ **与 A 股的 `sell`（减多头）语义不同**，拿到加密决策文件时别看错。
 
 🔴 **`reduce_only` 决策契约（2026-10-03 review C-2）**：manage 的 `ctx.close()`（含 `target()` 平旧步）发出的决策带 `reduce_only=true`，引擎对这类决策**只允许平掉反向持仓**，空仓/已持同向**一律拒单**（进 rejects，可见）—— 两遍管线 manage 读**冻结参考态**、与终跑实时态可能分叉，而加密是目标方向协议 ⇒ 无此位时陈旧的平仓单会变成**反向开仓**（实测真实 run 125 笔成交全是 buy）。详见 `references\表结构与引擎口径.md` §8。

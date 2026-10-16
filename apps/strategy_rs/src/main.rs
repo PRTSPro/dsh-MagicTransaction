@@ -86,6 +86,14 @@ strategy —— A-data 策略层（阶段 3：撮合引擎）
   --taker-rate R  taker 费率覆盖（缺省 0.0005）—— 传 0 做无成本对拍
   --maker-rate R  maker 费率覆盖（缺省 0.0002）
   --slippage R    滑点覆盖（缺省 0.0005）
+  --liq-fee-rate R 强平清算费率覆盖（占名义额，缺省 0）—— 显式给 ⇒ **压过**
+                  `--maint-tiers` 文件里的逐符号费率，并在产物里记 `liq_fee_source=explicit`
+  --maint-tiers F **逐符号**维持保证金档位 JSON（**累进式**：每档只对该档区间乘自己的率；
+                  2026-10-15 D-MMR）。生成器 工作区/缺陷清算_20261015/_gen_mmr_tiers.py，
+                  产物 报告/元数据/crypto/mmr_tiers.json。**该表覆盖不全**：未覆盖的符号
+                  回落简化全局表，并在产物 `unmodeled` /
+                  `costs.maint_tiers.symbols_uncovered` 里**点名**（不静默）；缺省不传 ⇒
+                  管线自动带该文件（payload 键 maint_tiers 可覆盖，置空串关闭）。
   --no-liquidation 关闭强平检查（对拍用：无约束场景不该被强平打断）
   --emit-state    加密**同样支持**（2026-10-02 第 8 轮起）：走单开的 `state_crypto`，
                   列契约与 A 股**不同**（`size` 是 DOUBLE 且有 `direction`；A 股是

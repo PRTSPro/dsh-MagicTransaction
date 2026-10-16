@@ -28,12 +28,10 @@ whenToUse: '当用户说「备份/快照/灾备/恢复/恢复演练/自动备份
 3. **档位现状(2026-09-29 修正;2026-10-05 起 7 个)**:**在役 9 个 lake(biz/fin/idx/pools/ind/crypto/ann)全部随 light 档**,
    `full` 目前**与 light 等同**。`ducklake_bt` 已于 2026-09-29 **退役删除**(注册项暂留、目录不存在 →
    **新快照不再含 bt**;历史快照内仍有其数据)。配置两套语义极易混:
-   **`EXCLUDE_PREFIXES` = 任何档都不进**(`.venv`/`_tmp`/`scripts/md_tools/target`/`parquet_v2_test`/
-   `mirror`/Rust 测试现场);**`BIG_DBS` = 只豁免 light 档**(full 会纳入,**当前为空**)。
-   (踩过的坑:`ducklake_ind`/`ducklake_bt` 曾被误列 EXCLUDE → full 名不副实;`bt` 退役后该项已无对象。)
+   **`EXCLUDE_PREFIXES` = 任何档都不进**(`.venv`/`_tmp`/`md_tools/target`/`parquet_v2_test`/`mirror`/`logs`/Rust 测试现场);
+   **`BIG_DBS` = 只豁免 light 档**(full 会纳入,**当前为空**)。(坑:`ducklake_ind`/`bt` 曾被误列 EXCLUDE ⇒ full 名不副实。)
 4. **DuckLake 对快照极友好**:lake 的 `data\*.parquet` 是 append-only、写后不改 → 内容未变即
-   **硬链接复用**。实测:把 ind+bt 纳入 light 的**首份**实拷 32.60 GB / 308s,**紧接着的下一份
-   只实拷 5.2 MB / 5.5s**。旧文档"两大 lake 每份实拷 42 GB、不 scale"**是错的**,别再引用。
+   **硬链接复用**(实测:首份实拷 32.60 GB/308s,紧接着的下一份只实拷 5.2 MB/5.5s)。
    反之 `catalog.db*`/`*.duckdb`/`*.wal`/`*.local`/`_state` 下 json·log·txt·csv/`.git` 里 <1 MiB
    小文件都是**就地改写** → 永不硬链接(共享 inode 会让旧快照跟着变),一律实拷。
 5. **恢复铁律:lake catalog 硬绑定原始绝对路径**。回拷到原路径 `E:\A-data\ducklake*\` 才
@@ -51,8 +49,20 @@ whenToUse: '当用户说「备份/快照/灾备/恢复/恢复演练/自动备份
    **`hook`(计划任务)与写方挂钩都只是"触发",判定全在 `auto`;两者都不替代 ⑨ 步。**
    (写方挂钩 = `build-biz`/`build-ind`/`strategy pool` 写命令收尾 + `scripts\v2\落地\` 16 个脚本 23 处
    `notify_backup()`;`ADATA_NO_AUTO_BACKUP=1` 可临时禁用;细节见 `references\锚点与自动备份.md`。)
+   **🔴 2026-10-16 起节奏 = 480 分钟(≤3 份/天)**,三处**同源同口径**(Python `lakedb.notify_backup` 缺省 480 ·
+   Rust `spawn_auto_backup` 曾漏节流已补 · 计划任务 `--min-interval 480`)—— 因为每份快照成本 ∝
+   **全树文件数**(实测 12 万文件 × 553~673 µs),频率就是成本。判据 = 备份体检 B6(抓绕过节流的路径)。
+   **删除(prune)与快照解耦**:`auto`/⑨ 步一律 `--no-prune`(删一份 **110,487 条目**的快照要 **18~33 分钟**,
+   `.auto.lock` 在 prune 期间一直被持有 ⇒ 会把快照堵住)⇒ 删除改成
+   **🔴 周末夜间的一次性窗口**(老板 2026-10-16 令)——**载体/时点/参数/判据/产能账全在
+   `references\命令手册.md` 的「删除窗口」节**,本文件只留这条路由。
 8. **空间守卫**:落盘前算实拷字节,`G 余量 < 需实拷 + 水位(默认 150 GB)` → 先按桶删最老,
    仍不够则 **rejected(rc=1)**,**不会写出半成品**。别在快照目录里手改文件(快照间共享 inode)。
+   ⚠️ 这条守卫在持 `.auto.lock` 时也会删 ⇒ **别让它成为第一道删除**(那会退化成 §0.7 的事故链)。
+9. **判据 = 门禁「备份域」`%PY% scripts\v2\质检\备份体检.py`**(B1~B11;`--self-test` **32 例**)。
+   🔴 **「任务在挂」≠「任务成功」**:`schtasks` 的 `Status: Ready` + `Scheduled Task State: Enabled`
+   与 `Last Result: 1` 可以同时成立(2026-10-16 实测该任务天天 rc=1 而无人知);
+   `Last Result` 里 **267008/267011 不是失败**(READY / 还没跑过),见 WinError.h 常量表。
 
 ## 1. 命令面(逐参数 / envelope 字段 / 失败处置 → `references\命令手册.md`)
 
@@ -60,26 +70,23 @@ whenToUse: '当用户说「备份/快照/灾备/恢复/恢复演练/自动备份
 |:--|:--|:--|
 | `snapshot` | 打一份整仓快照 | `--tier light\|full`(默认 light) `--label S`(永不自动删) `--dry-run` `--no-prune` `--reserve-gb N`(150) |
 | `list` | 份数/逻辑/实占/盘余 | **真实占用看"实占"列**(= size ÷ st_nlink 分摊);资源管理器"大小"列会偏大 |
-| `prune` | 按保留策略清理 | **缺省 dry-run**、`--yes` 才真删（2026-10-15 起变严）· `--dry-run` `--include-labeled`(会释放 label 保护) · `--self-test` · 新规则：`_INCOMPLETE` 且无 `_snapshot.json` 且 mtime>**30 天** ⇒ 待删（今天 0 候选，~2026-11 起生效） |
-| `verify <stamp>` | 可恢复性核验 | 树 vs 清单 + duckdb 只读打开 + **逐 lake catalog 引用完整性(文件名+大小;在役 7 个 + 历史快照里的 `bt`)** + parquet 抽样 12 个;`--deep` 加行数对拍;不过 rc=1 |
+| `prune` | 按保留策略清理(**慢活**:55 项/秒,一份 ≈ 20~33 分钟) | **缺省 dry-run**、`--yes` 才真删（2026-10-15 起变严）· `--include-labeled`(会释放 label 保护) · `--self-test` · **`--max-seconds N` 时间闸**(每开一份前查预算,用尽就停、剩余如实回报 `remaining`/`stopped_reason`) · **先改名 `<stamp>.deleting` 再逐条目删**(删一半被打断的目录不再伪装成"完整快照",且可续删;`--json` 有 `stale_deleting`) · 顺带回收 >30 天的 `.aborted-*` 与 `_INCOMPLETE` 孤儿档 —— **别手工长跑**:走删除窗口(见 §2) |
+| `verify <stamp>` | 可恢复性核验(最新一份 4 秒) | 树 vs 清单 + duckdb 只读打开 + **逐 lake catalog 引用完整性** + parquet 抽样 12 个;`--deep` 加行数对拍;不过 rc=1。**易失侧车 `-shm/-wal` 单列对账**(2026-10-16:verify 自己会往快照里写 `-shm` ⇒ 清单数永远对不上;现核完即清掉自己建的、老清单退回原口径) |
 | `restore <stamp>` | 回拷恢复(**唯一推荐恢复路径**,2026-09-30 新增) | `--to DIR`(缺省原路径 `E:/A-data`)`--yes`(覆盖在役仓库必给,否则 bad_args)`--verify`(逐文件核对)`--rewrite-catalog`(异路径改写副本 catalog)`--dry-run`;**只增不删**(与 robocopy `/MIR` 相反) |
 | `anchor` | 打印数据层锚点 | `--json`;排障/编排用 |
-| `auto` | **锚点变了才打**(写方挂钩/计划任务/⑨ 步三条触发链都调它) | `--min-interval MIN` `--tier` `--label` `--dest` `--dry-run` `--json`;幂等、可反复跑;自带 `.auto.lock` 进程间互斥(抢不到 → `reason":"locked"`) |
-| `hook` | 注册**兜底**用的 Windows 计划任务(主触发是写方挂钩,不是它) | `install\|status\|uninstall [--every MIN=60] [--min-interval MIN=30]` |
-| (`lake-maintain`) | ⑨b 收尾步 | 属 data-cli:`--key … --keep-snapshots N --dry-run` |
+| `auto` | **锚点变了才打**(写方挂钩/计划任务三条触发链都调它) | `--min-interval MIN` `--tier` `--label` `--dest` `--dry-run` `--json`;幂等、可反复跑;自带 `.auto.lock` 进程间互斥(抢不到 → `reason":"locked"`);**2026-10-16 起自带 `--no-prune`** |
+| `hook` | 注册**兜底**用的 Windows 计划任务(主触发是写方挂钩,不是它) | `install\|status\|uninstall [--every MIN=120] [--min-interval MIN=480]` |
+| (`lake-maintain`) | ⑨b 收尾步 + **小文件治理** | 属 data-cli:`--key … --keep-snapshots N --dry-run`;**🆕 `--compact [--target-file-size 64MB] [--delete-threshold 0.05] [--compact-rounds 8]`** = rewrite_data_files(消 `-delete.parquet`)+ merge 收敛循环 + cleanup;⚠️ `--target-file-size` **必须带单位**(传裸字节数引擎拒) |
 
-## 2. 现状基线(2026-09-29 实测;以 `backup list` 实时为准)
+## 2. 现状基线(以 `backup list` / `备份体检.py` 实时为准)
 
-- 快照区 `G:\A-data_snapshots\`:**19 份 light / 逻辑合计 2.65 TB / 实占 204.91 GB / 盘余 2.40 TB**
-  （2026-09-29 `strategy pool` 写路径挂钩实测**后**的总账;份数随写入继续涨 →
-  **份数与最新 stamp 以 `backup list` 实时为准**）；
-  最新 `20260929_180228`(4,840 文件 / 178.55 GB 逻辑 / 实拷 5.13 MB / 5s / verify ✓ / `_COMPLETE` 齐全)。
-- **单位陷阱**:`human_bytes` 是二进制(÷1024)却标 `KB/MB/GB` → 178.55 GB = 191.7e9 字节。
-- **触发现状(2026-09-29 改)**:**主 = 数据写方收尾挂钩**(写完即 spawn `backup auto`),已实测两条链:
-  ① `build-ind` **强制重算**真写库后 20 秒内自动多出一份快照(`20260929_173739`,历史事件);
-  ② **`strategy pool` create/add/drop 三步各自动一份**(16 → 17 → 18 → 19 份,各 5.1~5.4 MB / 5~6s,
-  最新 `20260929_180228`)。**兜底 = hook 计划任务「A-data backup auto」**(每 120 分钟、最小间隔 30 分钟,
-  实测无需管理员权限);**正式 = 日更 ⑨ 步**。三者共用 `auto` 一条判定链,不产生两份逻辑。
+- 快照区 `G:\A-data_snapshots\`:2026-10-16 实测 **212 份 / 实占 463.9 GiB / 盘余 2.0 TB**;
+  light 单份 **≈12 万文件 / 246 GB 逻辑 / 常规实拷 200~400 MB / 80~230 s**(G: 是 3TB 机械盘)。
+  **份数/实占/最新 stamp 一律以 `backup list --json` 实时为准**(这份会随写入一直变)。
+- **单位陷阱**:`human_bytes` 是二进制(÷1024)却标 `KB/MB/GB` → 178.55 GB = 191.7e9 字节。**触发现状**:主 = 写方挂钩(写完即 spawn `backup auto`,已实测 `build-ind`/`strategy pool` 两条链);
+  兜底 = 计划任务「A-data backup auto」(每 120 分钟探、**最小间隔 480 分钟**);正式 = 日更 ⑨ 步;
+  **删除 = 周末夜间的一次性窗口**(见 §0.7;**没有常驻任务**)。
+- **窗口怎么用**:`%PY% scripts\v2\备份删除窗口.py --status|--install|--run|--uninstall`(`--status` 给三读数 + 产能判读)。
 
 ## 3. 高频配方
 
@@ -88,26 +95,26 @@ set MD=E:\A-data\scripts\md_tools\target\release\md_tools.exe
 
 %MD% backup snapshot --dry-run             :: 先看计划与成本(不落盘)
 %MD% backup snapshot --label 里程碑         :: 正式打一份(label 永不自动删)
-%MD% backup verify 20260929_180228         :: 打完必验(日常不加 --deep)
+%MD% backup verify 20261016_093029         :: 打完必验(日常不加 --deep)
 %MD% backup list                           :: 份数/实占/盘余
-%MD% backup auto --min-interval 30         :: 幂等:数据层没变就秒级跳过
-%MD% backup hook status                    :: 计划任务在不在、上次跑成没成
+%MD% backup auto --min-interval 480         :: 幂等:数据层没变就秒级跳过;没满 480 分钟也跳过
+%MD% backup hook status                    :: 计划任务在不在、**Last Result 是多少**(0=成功)
+%PY% scripts\v2\质检\备份体检.py             :: 门禁「备份域」:B1~B11(含真跑 verify,4 秒 + 删除窗口判读)
+%PY% scripts\v2\备份删除窗口.py --status      :: 删除窗口:待删/残留/下次排期 + 产能判读
 ```
 
 ## 4. 任务路由(做什么 → 读哪份)
 
 | 任务 | 读 |
 |:--|:--|
-| 某子命令精确参数、`--json` 字段、清单字段、失败文案处置 | `references\命令手册.md` |
-| 锚点是什么 / `auto` 判定逻辑 / **写方挂钩(谁在什么位置触发、怎么验证、怎么禁用)** / hook 注册与运维 / **怎么验证它在工作** | `references\锚点与自动备份.md` |
+| 某子命令精确参数、`--json` 字段、清单字段、失败文案处置、**删除窗口细节** | `references\命令手册.md` |
+| 锚点是什么 / `auto` 判定逻辑 / **写方挂钩** / hook 注册与运维 / **怎么验证它在工作** | `references\锚点与自动备份.md` |
 | 恢复步骤、恢复演练、light 覆盖边界、最坏恢复时间 | `references\恢复与演练.md` |
-| 日更十步(⑨ 步前后是什么、日更怎么跑)、`lake-maintain`、lake 查询语义 | 技能 **data-cli** |
+| 日更十步、`lake-maintain`(**含 `--compact` 小文件治理**)、lake 查询语义 | 技能 **data-cli** |
 | 回测数据源 / 股票池 / 策略文件 | backtest-cli / pool-cli / strategy-dev |
 
 ## 5. 新增或修改本域功能时
 
-照 `.agents\docs\CLI接口规范.md`:envelope schema=1 **走 stdout**(`emit::ok`/`emit::fail`,或直接
-`println!`;**别用 `out()` 发 JSON**——它是人读通道 = stderr,2026-09-29 修过这个坑)、
-退出码 0/1/2/3、参数只加不改、未知参数 fail fast;
-改完四环必过(`build.py check/test/clippy/fmt/build`,全程 `--release`)。
-新增子命令后同步三处:`main.rs` 分发、本技能 §1 表、`references\命令手册.md`。
+照 `.agents\docs\CLI接口规范.md`:envelope schema=1 **走 stdout**(`emit::ok`/`emit::fail`,或直接 `println!`;
+**别用 `out()` 发 JSON`——它是人读通道 = stderr,2026-09-29 修过这个坑)、退出码 0/1/2/3、参数只加不改、未知参数 fail fast;
+改完四环必过(`build.py check/test/clippy/fmt/build`,全程 `--release`);新增子命令后同步三处:`main.rs` 分发、本技能 §1 表、`references\命令手册.md`。

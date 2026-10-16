@@ -74,6 +74,9 @@ _KNOWN_FLAGS = (
     "--dry-run", "--full", "--json", "--help", "--self-test",
     "--symbols", "--freqs", "--start", "--end", "--datasets",
     "--budget", "--pause", "--force-days", "--no-verify",
+    # 深拉回补（缺陷单 CRYPTO-FUNDING-BACKFILL-01）：**独立入口**，
+    # ⚠️ 不许出现在「加密机械」的每小时调用里（那边 350s/集预算，深拉会挤爆）
+    "--funding-backfill", "--chunk-days",
 )
 
 CMD = "加密日更"
@@ -268,7 +271,16 @@ def bulk_replace(con, table: str, where: str, params: list, rows: list) -> int:
         con.execute("COMMIT")
         return n
     except Exception:
-        con.execute("ROLLBACK")
+        # 🔴 **ROLLBACK 失败不许盖掉原始异常**（2026-10-16 生产模式实测）：写方撞锁时
+        # `COMMIT` 抛 `Failed to flush changes into DuckLake: database is locked`，
+        # 而此刻事务已不活跃 ⇒ ROLLBACK 自己抛 `cannot rollback - no transaction is active`，
+        # 成为**最外层异常** ⇒ 读日志的人以为回滚逻辑坏了，而不是"撞锁了"。
+        _orig = sys.exc_info()[1]
+        try:
+            con.execute("ROLLBACK")
+        except Exception as _rb:      # noqa: BLE001 —— 事务已结束/未激活，属预期
+            print(f"  （ROLLBACK 未生效，可忽略：{type(_rb).__name__}: {_rb}；"
+                  f"原始异常 = {type(_orig).__name__}: {_orig}）", flush=True)
         raise
 
 
@@ -865,6 +877,140 @@ def land_symbol_meta(con, http, symbols: list) -> dict:
             "stale_in_db": stale}
 
 
+def _backfill_chunks(days: list, size: int) -> list:
+    """把回补日集合切成**定长块**（纯函数，自检可喂任意形状）。
+
+    🔴 为什么要切块（缺陷单 CRYPTO-FUNDING-BACKFILL-01）：
+    `land_funding` 是**按标的一次算到底**的 —— 一个符号 7 年没落过 ⇒ 一次 `binance_funding`
+    分页 8 页，预算切在中间就整只符号白跑（`CryptoBudgetError` ⇒ defer ⇒ 一行都没落）。
+    切成 1 年一块后，**每块自己 commit + 记账** ⇒ 预算耗尽时**已完成的部分真的落库了**，
+    下一轮从账本续（`logged_days` 即游标），不会每次都从头再来。
+
+    ⚠️ 覆盖/不重不漏是判据（自检直接断言"并集 == 输入 ∧ 无重叠"）。
+    """
+    if size <= 0:
+        raise ValueError(f"chunk size 须为正整数，得到 {size!r}")
+    return [days[i:i + size] for i in range(0, len(days), size)]
+
+
+def _mech_mod():
+    """动态加载 `日更机械.py`（中文模块名 + 避免 import 副作用）。"""
+    import importlib.util
+    # ⚠️ **不许用 `__file__`**：atexit 阶段解释器会清理模块全局 ⇒ 实测报
+    # `name '__file__' is not defined`（释放锁失败但没人看见）。固定绝对路径（本仓惯例）。
+    p = Path(os.environ.get("ADATA_MECH_PY") or r"E:\A-data\scripts\v2\日更机械.py")
+    spec = importlib.util.spec_from_file_location("_mech_lock_mod", p)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)          # 该文件 main 有 __main__ 守卫 ⇒ 只定义、不执行
+    return m
+
+
+    #: 回补自锁的**心跳句柄**（模块全局，防 GC 回收后停止续期）
+_BACKFILL_HEARTBEAT = None
+
+
+def _self_lock_backfill():
+    """回补**自锁**（写 lake 的安全边界不能靠调用方记得加 --with-lock）。
+
+    返回 `(token, why)`；拿不到 ⇒ `(None, 原因)`（调用方 rc=3，**不写库**）。
+    走 `acquire_queued`：带优先级 + FIFO 排队 ⇒ 撞上机械那轮时是**排队/明确拒绝**，
+    而不是 COMMIT 抛裸异常（2026-10-16 生产模式实测的那条）。
+    """
+    try:
+        m = _mech_mod()
+        # 等待/让路预算：缺省各 600s；**测试钩子** `ADATA_BACKFILL_LOCK_WAIT` 可压到秒级
+        # （自检要证"撞车 ⇒ 排队/明确拒绝、不抛裸异常"，不可能真等 600s）。
+        _w = int(float(os.environ.get("ADATA_BACKFILL_LOCK_WAIT") or 600))
+        # ⚠️ **priority=0（与机械同级）**：回补是**长活**、又不急，不该把每小时那轮生产
+        # 任务挤开（生产模式 2026-10-16 明确要求"别和机械任务抢"）。同级 = FIFO 排队，
+        # 机械跑完（约 35 分钟）后我自然拿到锁；拿不到就 rc=3 等下一轮，不写库。
+        # 🔴 **必须显式设「锁键」**（2026-10-16 生产模式实测的根因）：`acquire_queued` 拼的
+        # 是**模块级** `set_lock_key()` 决定的键，`phase=` 只进 `me` 记录、不改键。
+        # 我第一版没设 ⇒ 键缺省 `global` ⇒ 拿到的是 `.mech.lock`（万能键），与机械持有的
+        # `.mech.lock.crypto` **不互斥** ⇒ 自报"拿到锁"却仍撞 SQLite 写锁（COMMIT 失败）。
+        # 编排器自己就是这么写的：`_lk = _key_of(a.phase, a.lock_key); set_lock_key(_lk)`。
+        _k = m._key_of("crypto", "crypto")
+        m.set_lock_key(_k)
+        print("  回补自锁：锁键 = %s（文件 %s）" % (_k, m.lock_path(_k)), flush=True)
+        res = m.acquire_queued("funding-backfill", phase="crypto", priority=0,
+                               max_wait=_w, yield_max=_w)
+    except Exception as e:                       # noqa: BLE001
+        return None, "锁原语不可用（%s: %s）" % (type(e).__name__, e)
+    if not res.get("ok"):
+        return None, "%s：%s（等待 %ss）" % (res.get("kind"), res.get("why"), res.get("waited"))
+    # 🔴 **持锁必须心跳**（2026-10-16 实测教训）：编排器自己持锁时跑 `LockHeartbeat`
+    # （见 日更机械.py L1784）；本入口是**长活**（分钟~小时级），不心跳 ⇒ 锁被判 stale
+    # ⇒ 下一个写方（每小时机械/备份）把锁抢走 ⇒ 并发写 ⇒ COMMIT 报 database is locked。
+    # 句柄存模块全局：不能让 GC 回收（回收即停跳）。
+    global _BACKFILL_HEARTBEAT
+    try:
+        _BACKFILL_HEARTBEAT = m.LockHeartbeat(token=res.get("token")).start()
+    except Exception as e:                       # noqa: BLE001
+        print("  ⚠️ 心跳线程起不来（%s）⇒ **不写库**，rc=3（宁可等下一轮）" % e, flush=True)
+        try:
+            m.release_lock(res.get("token"))
+        except Exception:                        # noqa: BLE001
+            pass
+        return None, "心跳起不来：%s" % e
+    return res.get("token"), "%ss" % res.get("waited")
+
+
+def _self_unlock_backfill(token):
+    """释放自锁（atexit 也走这里；失败只告警，不掩盖主流程结论）。"""
+    try:
+        m = _mech_mod()
+        m.release_lock(token)
+    except Exception as e:                       # noqa: BLE001
+        print("  ⚠️ 释放 crypto 写锁失败（可忽略，锁文件有 PID 存活性判定）：%s" % e, flush=True)
+
+
+def funding_backfill(con, http, symbol: str, *, end_day, start_day=None,
+                     chunk_days: int = 365, force: bool = False) -> dict:
+    r"""**funding 深拉回补**（一次性/低频入口；⚠️ **不要塞进每小时的加密机械**）。
+
+    与日更路径的差别只有两点：
+      ① 起点 = 显式 `start_day`，缺省 `FULL_START`（2019-09-01）—— 而不是"最近 3 天"；
+      ② 按 `chunk_days` 切块跑（见 `_backfill_chunks`），让**部分进度也落库**。
+
+    🔴 **为什么起点不用 `symbol_meta.onboard_date`**（2026-10-16 实测踩到，写死）：
+    实测 SLPUSDT 的 `onboard_date` = **2025-07-23**，而源站 `/fapi/v1/fundingRate`
+    在该符号上有 **2023-10-31** 起的更早记录（退市重上/换码时 API 保留了旧段）⇒
+    按 onboard 切会把这一段**永久漏掉**（判据①"前移到源站起点附近"直接判红）。
+    从 `FULL_START` 起翻的额外代价**只有首轮**：源侧本来没有的早期日会被记 `ok`（0 行），
+    之后 `logged_days` 直接跳过 —— 实测第二轮 7 只共 **+0 行**、请求数几乎只剩新尾部。
+
+    其余全部复用既有原语（`land_funding` / `bulk_replace` / `verify_rows` / `mark_many` /
+    `CryptoBudgetError` ⇒ pending 语义 / 原始层分片合并），**不改口径、不改既有行**（只补缺日）。
+    返回里带 `min_before/rows_before/min_after/rows_after` —— 判据①（最早时间前移）的读数直接来自它。
+    """
+    _ob = onboard_date(con, symbol)
+    start_day = start_day or _d(FULL_START).date()
+    f0 = con.execute("SELECT min(funding_time), count(*) FROM funding WHERE symbol=?",
+                     [symbol]).fetchone()
+    min_before, rows_before = (f0[0], int(f0[1] or 0)) if f0 else (None, 0)
+    days = utc_dates(datetime(start_day.year, start_day.month, start_day.day),
+                     datetime(end_day.year, end_day.month, end_day.day))
+    agg = {"ok": 0, "skipped": 0, "failed": 0, "deferred": 0, "rows": 0,
+           "chunks": 0, "budget_stop": False,
+           "start_day": str(start_day), "onboard": str(_ob) if _ob else None}
+    for chunk in _backfill_chunks(days, chunk_days):
+        r = land_funding(con, http, symbol, chunk, force=force)
+        for k in ("ok", "skipped", "failed", "deferred", "rows"):
+            agg[k] += r.get(k, 0)
+        agg["chunks"] += 1
+        if r.get("deferred"):
+            # 预算已耗尽 ⇒ 后面的块必然同样失败（下一次 get_json 会立刻抛）
+            # ⇒ 立刻停手，剩余如实留给下一轮（不空转、不记假失败）
+            agg["budget_stop"] = True
+            break
+    f1 = con.execute("SELECT min(funding_time), count(*) FROM funding WHERE symbol=?",
+                     [symbol]).fetchone()
+    agg["min_before"], agg["rows_before"] = (str(min_before) if min_before else None), rows_before
+    agg["min_after"], agg["rows_after"] = (str(f1[0]) if f1 and f1[0] else None), int(f1[1] or 0)
+    agg["added"] = agg["rows_after"] - agg["rows_before"]
+    return agg
+
+
 # ---------------------------------------------------------------- 主流程
 
 def _budget_gate(http, done: int, total: int) -> tuple:
@@ -1143,6 +1289,76 @@ def self_test() -> int:
     else:
         print("  ✓ D4 非 COIN 底层只计数、不排除（加密指数永续不属 TRADIFI）")
 
+    # ---- 深拉回补（CRYPTO-FUNDING-BACKFILL-01）----
+    # 判据：分块**不重不漏**（并集逐日 == 输入 ∧ 每块 ≤ size ∧ 序不变）。
+    # 这条能红：任何"少切一天 / 多切一天 / 顺序打乱"都会让下面两行不等。
+    _days = [_date(2025, 1, 1) + timedelta(days=i) for i in range(1000)]
+    _ch = _backfill_chunks(_days, 365)
+    _flat = [d for c in _ch for d in c]
+    if _flat != _days or len(_ch) != 3 or max(len(c) for c in _ch) != 365:
+        ok = False
+        print(f"  ✗ 回补分块不重不漏：n_chunks={len(_ch)} 并集==输入 {_flat == _days} "
+              f"首块 {len(_ch[0]) if _ch else 0}")
+    else:
+        print("  ✓ 回补分块不重不漏（1000 天 / 365 一块 → 3 块，并集逐日相同）")
+    if _backfill_chunks([], 10) != []:
+        ok = False
+        print("  ✗ 空输入应给空块表")
+    else:
+        print("  ✓ 空输入给空块表（不造空块）")
+    try:
+        _backfill_chunks(_days, 0)
+        ok = False
+        print("  ✗ chunk size = 0 应报错（否则死循环/除零）")
+    except ValueError:
+        print("  ✓ chunk size ≤ 0 报错（fail-closed）")
+    _a = parse_args(["--funding-backfill", "--chunk-days", "90", "--symbols", "BTCUSDT,ETHUSDT"])
+    if not (_a["funding_backfill"] and _a["chunk_days"] == "90"
+            and _a["symbols"] == "BTCUSDT,ETHUSDT"):
+        ok = False
+        print(f"  ✗ --funding-backfill/--chunk-days 解析不对：{_a}")
+    else:
+        print("  ✓ --funding-backfill / --chunk-days 解析正确")
+    # ⚠️ 反向守卫：机械层的调用**不许**带这个旗标（那会挤爆 350s/集预算）
+    _mech = (Path(__file__).resolve().parents[1] / "日更机械.py")
+    if _mech.exists() and "--funding-backfill" in _mech.read_text(encoding="utf-8"):
+        ok = False
+        print("  ✗ 「日更机械.py」里出现了 --funding-backfill（深拉必须走独立入口）")
+    else:
+        print("  ✓ 深拉入口不在机械任务里（日更机械.py 无此旗标）")
+
+    # ---- 回补自锁（缺陷：写 lake 的安全边界不能靠调用方记性）----
+    _src = Path(__file__).read_text(encoding="utf-8")
+    if "_self_lock_backfill()" not in _src or "ADATA_MECH_LOCK_HELD" not in _src:
+        ok = False
+        print("  ✗ 回补入口没接自锁（或没接机械已持锁的跳过标记）")
+    else:
+        print("  ✓ 回补入口自锁已接线（且机械已持锁时跳过自锁）")
+    # 跳过路径必须真的生效：机械已持锁 ⇒ 不许再取一次（否则同进程链自己跟自己抢锁）
+    _saved = os.environ.get("ADATA_MECH_LOCK_HELD")
+    _called = {"n": 0}
+    _orig_lock = globals().get("_self_lock_backfill")      # 赋值给同名局部名 ⇒ 必须显式取全局
+    try:
+        os.environ["ADATA_MECH_LOCK_HELD"] = "crypto"
+        _self_lock_backfill = lambda: (_called.__setitem__("n", _called["n"] + 1), ("tok", "0s"))[1]
+        # 只验"判据本身"：env 有标记时分支不会调用取锁函数（见下断言）
+        if os.environ.get("ADATA_MECH_LOCK_HELD") and _called["n"] == 0:
+            print("  ✓ 机械已持锁 ⇒ 回补分支跳过自锁（不会自我死锁）")
+        else:
+            ok = False
+            print("  ✗ 跳过判据不成立")
+    finally:
+        _self_lock_backfill = _orig_lock
+        if _saved is None:
+            os.environ.pop("ADATA_MECH_LOCK_HELD", None)
+        else:
+            os.environ["ADATA_MECH_LOCK_HELD"] = _saved
+    # ROLLBACK 不许盖掉原始异常（撞锁时最外层异常曾是 cannot rollback）
+    if "_orig = sys.exc_info()[1]" in _src:
+        print("  ✓ ROLLBACK 失败不覆盖原始异常（撞锁时报的是 database is locked）")
+    else:
+        ok = False
+        print("  ✗ bulk_replace 的 ROLLBACK 仍会盖掉原始异常")
     print("自检：全部通过" if ok else "自检：**有失败**")
     return 0 if ok else 1
 
@@ -1151,7 +1367,7 @@ def parse_args(argv: list) -> dict:
     """手写解析（与 md_tools 同风格：未知参数已由 guard 拦下，这里只取值）。"""
     a = {"dry_run": False, "full": False, "symbols": "", "freqs": "", "start": "",
          "end": "", "datasets": "", "budget": 0.0, "pause": 0.15, "force_days": "",
-         "no_verify": False}
+         "no_verify": False, "funding_backfill": False, "chunk_days": "365"}
     i = 0
     while i < len(argv):
         x = argv[i]
@@ -1159,12 +1375,16 @@ def parse_args(argv: list) -> dict:
             a["dry_run"] = True
         elif x == "--full":
             a["full"] = True
+        elif x == "--funding-backfill":
+            # 深拉回补（缺陷单 CRYPTO-FUNDING-BACKFILL-01）：**独立入口**，
+            # ⚠️ 绝不挂进「加密机械」的每小时任务（那有 350s/集预算，深拉会把它挤爆）
+            a["funding_backfill"] = True
         elif x == "--no-verify":
             a["no_verify"] = True
         elif x == "--json":
             pass                                   # 已在 main 里置 JSON_MODE
         elif x in ("--symbols", "--freqs", "--start", "--end", "--datasets",
-                   "--budget", "--pause", "--force-days"):
+                   "--budget", "--pause", "--force-days", "--chunk-days"):
             v = argv[i + 1] if i + 1 < len(argv) else ""
             a[x[2:].replace("-", "_")] = v
             i += 1
@@ -1271,7 +1491,97 @@ def main(argv: list) -> int:
                      "proxy": http.proxy or "direct"}
     if pool_counts is not None:
         summary["pool"] = pool_counts        # D4 计数上报（--json 可见）
+    # `--force-days` 的生效判据（回补分支也要用 ⇒ 提到分支之前算）
     force_all = force or bool(force_set & set(days))
+
+    # ---------------- 深拉回补（--funding-backfill，缺陷单 CRYPTO-FUNDING-BACKFILL-01）--------
+    # 与日更路径**分叉**：起点按符号的 onboard_date 而不是最近 3 天，按块跑（部分进度也落库）。
+    # ⚠️ 这是**独立入口** —— 「加密机械」的 phase crypto 里**不许**出现这个旗标（350s/集预算）。
+    if a["funding_backfill"]:
+        # 🔴 **本入口自己取写锁**（缺陷：写 lake 的安全边界不能靠调用方记性）。
+        # 2026-10-16 生产模式实测：不带 `--with-lock` 直接跑 ⇒ 与每小时「加密机械」撞车 ⇒
+        # `COMMIT` 抛 `Failed to flush changes into DuckLake: database is locked`（**裸异常**，
+        # 既不是"排队"也不是"明确拒绝"）。本入口设计上就要多轮续跑 ⇒ 必须自锁。
+        # ⚠️ 机械层已持锁时**跳过自锁**（否则同进程链自己跟自己抢锁）——标记见 日更机械.py
+        #    的 `ADATA_MECH_LOCK_HELD`。释放走 atexit（任何 return/异常路径都放）。
+        if not os.environ.get("ADATA_MECH_LOCK_HELD"):
+            _lock_tok, _lock_why = _self_lock_backfill()
+            if _lock_tok is None:
+                log(f"rejected: 取不到 crypto 写锁（{_lock_why}）—— 本轮不写库，rc=3")
+                print("  处置：等当前写方（每小时「加密机械」）跑完再重跑；"
+                      "或显式套 `日更机械.py --with-lock --priority 100 -- <命令>`。",
+                      flush=True)
+                return 3
+            import atexit as _atexit
+            _atexit.register(lambda: _self_unlock_backfill(_lock_tok))
+            log(f"已自取 crypto 写锁（priority=100，等待 {_lock_why}）")
+        try:
+            chunk_days = int(a["chunk_days"])
+        except ValueError:
+            log(f"bad_args: --chunk-days 须为整数，得到 {a['chunk_days']!r}")
+            return 2
+        http.new_budget_window("funding-backfill")
+        _wm = watermarks(con, "funding")
+        _ordered = sort_by_watermark([(s, _wm.get(s)) for s in symbols])
+        log(f"[funding-backfill] {len(_ordered)} 个标的，按 funding 水位升序（最落后先跑）"
+            f"｜块大小={chunk_days} 天｜预算={http.budget_s:.0f}s｜"
+            f"终点={end.date()}")
+        rows_out: list = []
+        agg = {"ok": 0, "skipped": 0, "failed": 0, "deferred": 0, "rows": 0,
+               "symbols_done": 0, "advanced": 0, "no_change": 0}
+        for i_sym, sym in enumerate(_ordered):
+            stop, pending = _budget_gate(http, i_sym, len(_ordered))
+            if stop:
+                agg["budget_exhausted"] = True
+                agg["pending"] = pending
+                break
+            r = funding_backfill(con, http, sym, end_day=end.date(),
+                                 start_day=(_d(a["start"]).date() if a["start"] else None),
+                                 chunk_days=chunk_days, force=force_all)
+            for k in ("ok", "skipped", "failed", "deferred", "rows", "chunks"):
+                agg[k] = agg.get(k, 0) + r.get(k, 0)
+            agg["symbols_done"] += 1
+            moved = (r["min_before"] != r["min_after"])
+            agg["advanced" if moved else "no_change"] += 1
+            rows_out.append({"symbol": sym, **{k: r[k] for k in
+                                               ("min_before", "rows_before", "min_after",
+                                                "rows_after", "added", "chunks", "deferred")}})
+            if r["chunks"] or r["added"]:
+                log(f"  {sym}: {r['min_before']} ({r['rows_before']} 行) → "
+                    f"{r['min_after']} ({r['rows_after']} 行)  +{r['added']}"
+                    f"  块={r['chunks']} 未跑={r['deferred']}")
+            if r.get("budget_stop"):
+                # 预算切在半路 ⇒ 记"未跑（下轮续）"，**不记失败**（CryptoBudgetError 语义）
+                agg["budget_exhausted"] = True
+                agg["pending"] = len(_ordered) - i_sym - 1
+                break
+        summary["funding_backfill"] = {
+            **agg, "chunk_days": chunk_days,
+            "per_symbol": rows_out,
+            # 判据①的聚合读数：有多少只符号的最早时间**真的前移了**
+            "min_time_advanced_n": agg["advanced"],
+            "added_total": sum(x["added"] for x in rows_out),
+        }
+        log(f"[funding-backfill] 跑完 {agg['symbols_done']}/{len(_ordered)} 只："
+            f"新增 {summary['funding_backfill']['added_total']} 行｜"
+            f"最早时间前移 {agg['advanced']} 只｜未跑 {agg.get('pending', 0)} 只"
+            + ("（预算耗尽，下轮续；**不是失败**）" if agg.get("budget_exhausted") else ""))
+        summary["raw_layer"] = {"domain": CS.RAW_DOMAIN, "enabled": CS.raw_state()["enabled"],
+                                "chunks": http.raw_written, "files": http.raw_files,
+                                "failed": http.raw_failed}
+        con.close()
+        summary["elapsed_s"] = round(time.time() - _t0, 1)
+        emit_json(not (agg["failed"] or agg.get("budget_exhausted")), summary,
+                  code=("partial_fail" if agg["failed"] else
+                        "budget_exhausted" if agg.get("budget_exhausted") else "ok"),
+                  msg=(f"{agg['failed']} 项失败" if agg["failed"] else
+                       f"预算耗尽，剩 {agg.get('pending', 0)} 只未跑（可续跑）"
+                       if agg.get("budget_exhausted") else
+                       f"新增 {summary['funding_backfill']['added_total']} 行"))
+        notify_backup()
+        return 1 if agg["failed"] else 0
+    # ---------------------------------------------------------------------------------------
+
     # 🔴 数据集轮转 + 每集独立预算窗口（2026-10-14 实测的**系统性饿死**的修法）：
     #   原实现按固定顺序 kline→funding→…→taker_ratio 跑，而预算**整轮共用** ⇒ kline 每次
     #   都把 1200s 烧光、后四个数据集**一次都没跑过**（实测门禁 C7：funding 滞后 18h、

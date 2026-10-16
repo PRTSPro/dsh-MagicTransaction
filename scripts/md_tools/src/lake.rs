@@ -47,6 +47,11 @@ pub fn cmd_lake_maintain(args: &[String]) -> Result<(), Box<dyn std::error::Erro
     let mut keep: i64 = 30;
     let mut dry = false;
     let mut as_json = false;
+    // 小文件治理（见 `--compact` 的注释）
+    let mut compact = false;
+    let mut target_file_size: Option<String> = None;
+    let mut delete_threshold: f64 = 0.05;
+    let mut rounds: i64 = 8;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -65,6 +70,58 @@ pub fn cmd_lake_maintain(args: &[String]) -> Result<(), Box<dyn std::error::Erro
             }
             "--dry-run" => dry = true,
             "--json" => as_json = true,
+            // 🆕 2026-10-16（小文件治理，老板令"继续执行"）：把一次性 compaction 固化成常驻能力。
+            // 背景实测：`ducklake_crypto\data` 曾 **48,429 个 parquet 只占 1.58 GB**（中位 2.8 KB），
+            // 全树文件数 3 天里 60,149 → 118,262 ⇒ 每份快照要给 12 万文件建硬链接、删除要逐条目删。
+            // 三个动作（缺一不可，顺序有讲究）：
+            //   ① `rewrite_data_files(delete_threshold)` —— 消 `-delete.parquet`（落地脚本"先删区间再插"的产物）
+            //   ② `merge_adjacent_files` 收敛循环 —— 小文件并大（**单次调用受 max_compacted_files 限制**，
+            //      必须循环到"产出 0"；返回行数就是收敛判据）
+            //   ③ `cleanup_old_files` —— 前两步只"登记"待删，cleanup 才真删
+            "--compact" => compact = true,
+            "--target-file-size" => {
+                i += 1;
+                // ⚠️ **必须带单位**：DuckLake 的 `target_file_size` 是**带单位的字符串**
+                // （实测传裸字节数报 `Unknown unit for memory: '' (expected: KB, MB, GB, …)`）。
+                // 这里只做"形状"校验（数字 + 已知单位）—— 防的是拼错，不是防 SQL 注入的更宽攻击面
+                // （值仍会进 SQL 字面量，所以只放行 真相=数字+单位 这一类）。
+                let v = take_val(args, i, "--target-file-size")?;
+                let (num, unit) =
+                    if v.len() > 3 && matches!(&v[v.len() - 3..], "KiB" | "MiB" | "GiB" | "TiB") {
+                        (&v[..v.len() - 3], &v[v.len() - 3..])
+                    } else if v.len() > 2 {
+                        (&v[..v.len() - 2], &v[v.len() - 2..])
+                    } else {
+                        ("", "")
+                    };
+                if num.is_empty() || !num.chars().all(|c| c.is_ascii_digit()) {
+                    return Err(
+                        "bad_args: --target-file-size 须带单位（例 64MB / 256MiB）—— DuckLake 的 \
+                         target_file_size 就是带单位的字符串，裸字节数会被引擎拒"
+                            .into(),
+                    );
+                }
+                let _ = unit;
+                target_file_size = Some(v);
+            }
+            "--delete-threshold" => {
+                i += 1;
+                delete_threshold = take_val(args, i, "--delete-threshold")?
+                    .parse()
+                    .map_err(|_| "bad_args: --delete-threshold 须为 0~1 的小数".to_string())?;
+                if !(0.0..=1.0).contains(&delete_threshold) {
+                    return Err("bad_args: --delete-threshold 须在 0~1".into());
+                }
+            }
+            "--compact-rounds" => {
+                i += 1;
+                rounds = take_val(args, i, "--compact-rounds")?
+                    .parse()
+                    .map_err(|_| "bad_args: --compact-rounds 须为正整数".to_string())?;
+                if rounds < 1 {
+                    return Err("bad_args: --compact-rounds 须 ≥1".into());
+                }
+            }
             other => return Err(format!("bad_args: lake-maintain 未知参数 {other}").into()),
         }
         i += 1;
@@ -87,6 +144,68 @@ pub fn cmd_lake_maintain(args: &[String]) -> Result<(), Box<dyn std::error::Erro
         let conn = Connection::open_in_memory()?;
         crate::harden(&conn)?;
         crate::lake_attach(&conn, spec.key, "lk", false)?;
+        // ── 小文件治理（`--compact`）：**在过期快照之前做** —— 先把物理布局收拾干净，
+        //    再让 expire 把"被 rewrite/merge 换掉"的旧文件连同旧快照一起回收。
+        let mut comp = json!(null);
+        if compact {
+            if dry {
+                out(&format!(
+                    "[dry-run] {} 跳过 compaction（dry-run 不动物理布局）",
+                    spec.key
+                ));
+            } else {
+                if let Some(t) = &target_file_size {
+                    conn.execute(
+                        &format!("CALL ducklake_set_option('lk', 'target_file_size', '{t}')"),
+                        [],
+                    )?;
+                }
+                // ① 消 `-delete.parquet`。
+                // 🔴 **必须把结果集抽干**（2026-10-16 实测两次失败）：DuckLake 的表函数结果不能在
+                // 事务结束后再被扫描，`conn.execute("CALL …")` 之后如果结果没读完，
+                // **下一条语句**就会报 `Not implemented Error: Scanning a DuckLake table after
+                // the transaction has ended`（我就在这上面踩了两回：先是 `SELECT count(*) FROM
+                // ducklake_rewrite_data_files(…)`、后是 `execute` 不抽干）。口径：统一用
+                // `prepare + query_map 迭代完`，把行数当读数 —— 与既有 `cleanup_old_files` 的写法一致。
+                let rewritten = drain_count(
+                    &conn,
+                    &format!(
+                        "CALL ducklake_rewrite_data_files('lk', delete_threshold => {delete_threshold})"
+                    ),
+                )?;
+                // ② 小文件并大：**单次调用受 `max_compacted_files` 限制** ⇒ 循环到"产出 0"为止
+                let mut merged: i64 = 0;
+                let mut used = 0i64;
+                for _ in 0..rounds {
+                    let n = drain_count(
+                        &conn,
+                        "CALL ducklake_merge_adjacent_files('lk', max_compacted_files => 500)",
+                    )?;
+                    used += 1;
+                    merged += n;
+                    if n == 0 {
+                        break;
+                    }
+                }
+                // ③ 真删（前两步只"登记"进 scheduled_for_deletion）
+                let cleaned = drain_count(
+                    &conn,
+                    "CALL ducklake_cleanup_old_files('lk', cleanup_all => true)",
+                )? as usize;
+                out(&format!(
+                    "[ok] {:<5} compaction：消 delete 产出 {}｜merge 产出 {}（{} 轮）｜cleanup 删 {} 个文件",
+                    spec.key, rewritten, merged, used, cleaned
+                ));
+                comp = json!({
+                    "rewrite_outputs": rewritten,
+                    "merge_outputs": merged,
+                    "merge_rounds": used,
+                    "cleanup_deleted": cleaned,
+                    "target_file_size": target_file_size,
+                    "delete_threshold": delete_threshold,
+                });
+            }
+        }
         let snaps: i64 = conn
             .query_row("SELECT count(*) FROM ducklake_snapshots('lk')", [], |r| {
                 r.get(0)
@@ -175,6 +294,7 @@ pub fn cmd_lake_maintain(args: &[String]) -> Result<(), Box<dyn std::error::Erro
             "pending_error": pend_err,
             "deleted_files": deleted.len(),
             "deleted_sample": deleted.iter().take(3).collect::<Vec<_>>(),
+            "compact": comp,
         }));
     }
     if as_json {
@@ -186,6 +306,7 @@ pub fn cmd_lake_maintain(args: &[String]) -> Result<(), Box<dyn std::error::Erro
                     "keep_snapshots": keep, "dry_run": dry,
                     "lakes": rows, "total_deleted_files": tot_files,
                     "pending_unavailable": &pending_errs,
+                    "compact": compact,
                 })
             )
         );
@@ -202,6 +323,23 @@ pub fn cmd_lake_maintain(args: &[String]) -> Result<(), Box<dyn std::error::Erro
         std::process::exit(1);
     }
     Ok(())
+}
+
+/// **把一条 `CALL` 的结果集抽干**并把行数当读数（DuckLake 维护函数的约定：一行 = 一个产出文件）。
+///
+/// 🔴 为什么必须抽干（2026-10-16 两次实测）：`ducklake_*` 维护函数的返回值**不能在事务结束后再被扫描**
+/// —— 用 `conn.execute("CALL …")` 而不读完结果，**下一条语句**就会报
+/// `Not implemented Error: Scanning a DuckLake table after the transaction has ended`。
+/// 判据：把这里的迭代去掉（只 `execute`）⇒ `--compact` 必报该错（本轮踩过两次：一次是
+/// `SELECT count(*) FROM ducklake_rewrite_data_files(…)`、一次是 `execute` 不抽干）。
+fn drain_count(conn: &Connection, sql: &str) -> Result<i64, Box<dyn std::error::Error>> {
+    let mut st = conn.prepare(sql)?;
+    let mut rows = st.query([])?;
+    let mut n = 0i64;
+    while rows.next()?.is_some() {
+        n += 1;
+    }
+    Ok(n)
 }
 
 #[cfg(test)]
