@@ -24,7 +24,9 @@ _BY_SYM = {"BTCUSDT": 0.04, "ETHUSDT": 0.09}
 def signals(ctx):
     p = CONFIG["params"]
     mode = str(p.get("frac_mode") or "const")
-    val = float(p.get("frac_val") or 0.05)
+    # 🔴 `p.get("frac_val") or 0.05` 会在 **frac_val=0 时静默变成 0.05**（0.0 是假值）——
+    #    本仓踩过同款（`funding_rate=0.0` 被 `or` 吞掉）。必须用 `is None` 判。
+    val = float(p["frac_val"]) if p.get("frac_val") is not None else 0.05
     if mode == "none":
         expr = None
     elif mode == "bysym":

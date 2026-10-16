@@ -528,6 +528,27 @@ def main() -> int:
            rc5 == 0 and 'frac' in cols5 and open5 == 0
            and st5[0] > 100 and st5[1] > 50 and st5[2] is not None and 0 < st5[2] <= st5[3] <= 1.0,
            f'rc={rc5} cols={cols5} frac={st5} 非开仓行带 frac={open5}')
+        # F6：**显式 frac=0 ⇒ 不开仓 + 计数**（2026-10-16 老板口径，加密引擎侧实现）
+        #   判据两条：① 不开仓（trades=0、权益=初始现金）；② **必须计数**（`stats.frac_zero_n`=2）
+        #   —— 后半条才是要害：否则"策略算错给出 0"会静默变成"没信号"。
+        rc6, m6, c6, s6 = _frac_run('frac_zero', {'frac_mode': 'const', 'frac_val': 0.0})
+        st6 = m6.get('stats') or {}
+        ok('F6 🔴 显式 frac=0 ⇒ 不开仓且**计数可见**（trades=0 / frac_zero_n=2 / equity=初始）',
+           rc6 == 0 and 'frac' in c6 and st6.get('trades') == 0
+           and st6.get('frac_zero_n') == 2 and st6.get('equity_final') == 100000.0,
+           f'rc={rc6} stats={ {k: st6.get(k) for k in ("trades", "frac_zero_n", "rejects", "equity_final")} }')
+        # F6b：被跳过的那两条开仓，其**配对平仓腿**（reduce_only、空仓）仍照常拒 —— 说明"跳过的只是开仓"
+        ok('F6b 配对的 reduce_only 平仓腿仍照常拒（rejects=2，不是 0 —— 跳过的只是开仓）',
+           rc6 == 0 and st6.get('rejects') == 2,
+           f'rejects={st6.get("rejects")}')
+        # F7：**越界（>1）仍 fail-closed 进 rejects**（口径未放宽 —— 与 F6 配对才说明"改的是 0，不是校验"）
+        #   4 = 2 条 frac 非法（开仓腿）+ 2 条 reduce_only 空仓（配对平仓腿）
+        rc7, m7, c7, s7 = _frac_run('frac_bad', {'frac_mode': 'const', 'frac_val': 1.5})
+        st7 = m7.get('stats') or {}
+        ok('F7 越界 frac=1.5 仍逐条拒（rejects=4=2 非法+2 配对腿 / frac_zero_n=0 / trades=0）—— 口径未放宽',
+           rc7 == 0 and st7.get('rejects') == 4 and st7.get('frac_zero_n') == 0
+           and st7.get('trades') == 0,
+           f'rc={rc7} stats={ {k: st7.get(k) for k in ("trades", "rejects", "frac_zero_n")} }')
 
     print(f'\n结果：PASS={PASS} FAIL={FAIL}')
     return 1 if FAIL else 0
