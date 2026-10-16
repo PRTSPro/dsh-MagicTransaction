@@ -227,6 +227,17 @@ def run_to_parquet(
     qty_expr = "qty" if "qty" in cols else "NULL::BIGINT"
     # 可选 prio 列（契约 v3，2026-09-29）：信号 SQL 输出 prio 即直通（深度选股排序键）
     prio_expr = "prio" if "prio" in cols else "NULL::DOUBLE"
+    # 🔴 可选 frac 列（契约 v5，2026-10-16 缺陷单 DEF-20261016-05）：
+    #    信号 SQL 输出 `frac` 即直通 —— **逐笔仓位 = 保证金占可用现金比例**（引擎口径；
+    #    名义 = frac × 可用现金 × leverage）。修前单遍路径只透 qty/prio ⇒ 策略算出的
+    #    逐笔仓位被**静默丢弃**、退回全局 `size_fraction`（每笔相同）：
+    #    实测同一策略同区间 固定仓位 −6.1% vs 波动率定仓 +20.1% —— 不是精度差异，是口径不同。
+    #    ⚠️ **缺列时不加该列**（不是"恒填 NULL"）：与 `reduce_only` 契约 v4 同款 ——
+    #    既有 run 的 decisions 文件**逐字节不变**（sha256 可核），引擎 `input.rs`
+    #    对缺列自动 `NULL::DOUBLE AS frac`，两条路径行为一致。
+    has_frac = "frac" in cols
+    frac_col = "frac" if has_frac else "NULL::DOUBLE"   # nn CTE 里的取值（列名恒有）
+    frac_sel = ", frac" if has_frac else ""             # 是否把该列**输出**到 decisions
     # 🔴 allow_short（2026-10-03，加密域专属）：`_edges_to_actions` 的 SQL 同构版。
     #    值域 {-1,0,1} = 目标方向；**反手发两条同刻决策**（step=0 平旧 + reduce_only、
     #    step=1 开新）—— 与 `manage` 的 `ctx.target()` 同构，理由同：引擎「每条决策
@@ -252,12 +263,12 @@ def run_to_parquet(
             FROM ({sig.sql}) s
           ), nn AS (
             SELECT ts_code, time, signal, {qty_expr} AS qty, {prio_expr} AS prio,
-                   coalesce(prev, 0) AS prev
+                   {frac_col} AS frac, coalesce(prev, 0) AS prev
             FROM n
           )
           SELECT * FROM (
             -- ① 反手第一步：平旧（reduce_only ⇒ 引擎只允许平反向持仓，同向/空仓拒单）
-            SELECT ts_code, time, signal, qty, prio,
+            SELECT ts_code, time, signal, qty, prio{frac_sel},
                    CASE WHEN prev = 1 THEN 'sell' ELSE 'buy' END AS action,
                    'sig:close' AS note, 0 AS step, TRUE AS reduce_only
             FROM nn WHERE (prev = 1 AND signal = -1) OR (prev = -1 AND signal = 1)
@@ -268,7 +279,7 @@ def run_to_parquet(
             --    ① 只负责平旧那条。2026-10-05 全项目 review CRITICAL-1：原先此处写成
             --    WHERE NOT (反转) ⇒ 反手只平不开（实测 24/24 个反手点缺开仓腿，
             --    该 run 开仓类 679 vs 平仓类 703）。回归见 tests/test_crypto.py 5b 段。
-            SELECT ts_code, time, signal, qty, prio,
+            SELECT ts_code, time, signal, qty, prio{frac_sel},
                    -- 🔴 **必须判边沿**（不能只看 signal 的值）：信号是"目标方向"，
                    -- 保持窗内同值会连续出现 N 根，若每根都出 buy ⇒ **连环加仓**
                    -- （实测 17 根 = 17 次 increase，且引擎对未知 action 宽松，
@@ -303,7 +314,7 @@ def run_to_parquet(
                       ELSE 'hold' END AS action,
                  '' AS note,
                  {qty_expr} AS qty,
-                 {prio_expr} AS prio
+                 {prio_expr} AS prio{frac_sel}
           FROM (
             SELECT *, lag(signal, 1) OVER (PARTITION BY ts_code ORDER BY time) AS prev
             FROM ({sig.sql}) s

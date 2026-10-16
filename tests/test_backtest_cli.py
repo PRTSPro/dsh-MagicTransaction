@@ -31,6 +31,10 @@ from strategy.sources import materialize_ind_lake  # noqa: E402
 HERE = os.path.dirname(os.path.abspath(__file__))
 SINGLE = os.path.join(HERE, "fixtures", "t_cli_single.py")
 MANAGED = os.path.join(HERE, "fixtures", "t_cli_managed.py")
+#: 逐笔仓位夹具（DEF-20261016-05：单遍路径 frac 透传）
+FRAC = os.path.join(HERE, "fixtures", "t_cli_frac.py")
+#: 真策略（缺陷现场：按波动率定仓、frac 由策略自己算）
+SHORT_VOL = os.path.join(HERE, "..", "examples", "crypto", "crypto_short_vol15m.py")
 
 PASS = FAIL = 0
 
@@ -381,6 +385,149 @@ def main() -> int:
                            '--report-root', os.path.join(root5, 'rep_g2'), '--json'])
         ok('真策略 + 空报告区仍可跑（不炸）', rc in (0, 1) and 'gates' in (_env(out).get('data') or {}),
            rc)
+
+    # ---------------------------------------------------------------- [crypto-env]
+    # 🔴 2026-10-16（生产模式验收 P1-2 修 + 开发模式补**能红的回归**）：
+    # CLI 的 `--json` envelope 必须带 `crypto` 口径块。
+    # 根因不是管线丢了它（`metrics.json` 里一直有），而是 **CLI 没透传**（`res["crypto"]`
+    # 没进 envelope 的 data）⇒ 走 CLI 的人拿不到 `funding_mode` / `funding_paid` /
+    # `funding_interval_mode` / `liq_fee_source` / `maint_tiers` 这几个**口径守门字段**，
+    # 只能去翻磁盘上的 metrics.json —— 而 AGENTS.md 明确要求"跨 run 比年化前先看这三个字段"。
+    # 判据三层：① 字段齐；② **与磁盘 metrics.json 的 crypto 段逐位一致**（证明是透传，
+    # 不是重算/编造）；③ 覆盖计数落在本 run 的符号上（口径字段不许是空壳）。
+    # 反向对照：A 股 run 的 envelope 里 `crypto` 必须是 **None**（它不是恒填的占位物）。
+    # 能红：把 cli.py 里 `"crypto": res.get("crypto"),` 一行摘掉 ⇒ 本段全 FAIL
+    # （变异证明留痕：工作区\MMR扩覆盖_20261016\_mut_test_run.py）。
+    print('[crypto-env] CLI envelope 必须透传加密口径块（2026-10-16 P1-2 回归）')
+    # ⚠️ 五个字段**不在同一层**：三个在 `crypto.*` 顶层，两个在 `crypto.costs.*`
+    #（本轮首写把五个都当顶层键 ⇒ 假红；档位/费率是引擎 costs 块的子字段）
+    _CK_TOP = ('funding_mode', 'funding_paid', 'funding_interval_mode')
+    _CK_COSTS = ('liq_fee_source', 'maint_tiers')
+    with tempfile.TemporaryDirectory() as _tc:
+        rc, out = run_cli(['backtest', '--strategy',
+                           os.path.join(HERE, '..', 'examples', 'crypto', 'crypto_momentum.py'),
+                           '--bars', 'crypto:1h', '--start', '20260901', '--end', '20261010',
+                           '--out-dir', os.path.join(_tc, 'work'),
+                           '--report-root', os.path.join(_tc, 'rep'), '--json'])
+        _d = _env(out).get('data') or {}
+        _c = _d.get('crypto')
+        _costs = (_c or {}).get('costs') or {}
+        ok('加密 run 走 CLI rc=0（真跑一次，不是打桩）', rc == 0, out.strip()[-200:])
+        ok('envelope.data.crypto 存在且非空', isinstance(_c, dict) and bool(_c), str(_c)[:120])
+        _miss = [k for k in _CK_TOP if k not in (_c or {})]
+        _miss += [f"costs.{k}" for k in _CK_COSTS if k not in _costs]
+        ok('五个口径字段全在 envelope 里（3 个顶层 + 2 个 costs 子字段）', not _miss, f'缺 {_miss}')
+        _mt = _costs.get('maint_tiers') or {}
+        ok('costs.maint_tiers.mode = per_symbol_progressive（逐符号档位链路真接上）',
+           _mt.get('mode') == 'per_symbol_progressive', _mt)
+        ok('costs.maint_tiers.symbols_used ≥ 1（本 run 的符号有真实档位，不是空壳）',
+           isinstance(_mt.get('symbols_used'), int) and _mt.get('symbols_used', 0) >= 1, _mt)
+        ok('costs.liq_fee_source 非空（强平费来源可判读）',
+           bool(_costs.get('liq_fee_source')), _costs.get('liq_fee_source'))
+        _mp = os.path.join(_d.get('run_dir') or '', 'metrics.json')
+        if os.path.exists(_mp):
+            with open(_mp, encoding='utf-8') as _f:
+                _mj = json.load(_f)
+            ok('envelope.crypto **逐位等于** metrics.json 的 crypto 段（透传而非重算）',
+               _mj.get('crypto') == _c,
+               f'env={str(_c)[:70]}… disk={str(_mj.get("crypto"))[:70]}…')
+        else:
+            ok('run_dir 下的 metrics.json 存在（产物可定位）', False, _mp)
+        # 反向对照：非加密 run 不许凭空长出一个 crypto 段
+        rc2, out2 = run_cli(['backtest', '--strategy', SINGLE, '--start', '20260901',
+                             '--end', '20260930', '--out-dir', os.path.join(_tc, 'w_a'),
+                             '--report-root', os.path.join(_tc, 'rep2'), '--json'])
+        ok('反向对照：A 股 run 的 envelope.crypto 为 None（不是恒填占位）',
+           rc2 == 0 and (_env(out2).get('data') or {}).get('crypto') is None,
+           f'rc={rc2} crypto={(_env(out2).get("data") or {}).get("crypto")}')
+
+    # ---------------------------------------------------------------- [frac 透传]
+    # 🔴 缺陷单 DEF-20261016-05（2026-10-16，老板直接指示最高优先）：
+    # 策略 `signals()` 输出的**逐笔仓位列 `frac` 在单遍路径被丢弃** ⇒ 标准入口
+    # `python -m strategy backtest` 只能表达"每笔仓位相同"，而引擎侧本来就支持
+    # `frac`（= **保证金占可用现金比例**；名义 = frac × 现金 × leverage）——
+    # 修法 = `runner.run_to_parquet` 与 qty/prio 同构地透传，**缺列时不加列**
+    # （既有 run 的 decisions 逐字节不变）。
+    # 五条判据（每条都对应一类真实失效）：
+    #   F1 逐笔值真的到了产物（修前：列都不存在）
+    #   F2 **主判据**：frac=c ≡ `--size-fraction c`（引擎口径：两条都是 `cash × c`）逐位一致
+    #      ⇒ 顺手证明"语义没错位"（若把 frac 当名义比例实现，F2 必红）
+    #   F3 逐笔**不同**真的生效（bysym 0.04/0.09 vs const 0.05 结果必须不同）
+    #   F4 缺列不误伤（none 模式 decisions **没有** frac 列 ⇒ 既有 run 逐字节不变）
+    #   F5 真策略现场（crypto_short_vol15m 按波动率定仓：frac 值域 ⊂ (0,1]、去重值多）
+    print('[frac] 单遍路径透传逐笔仓位（DEF-20261016-05）')
+    import duckdb as _dq
+    with tempfile.TemporaryDirectory() as _tf:
+        def _frac_run(tag, params):
+            rc, out = run_cli(['backtest', '--strategy', FRAC, '--start', '20260901',
+                               '--end', '20261010', '--params', json.dumps(params),
+                               '--out-dir', os.path.join(_tf, tag, 'w'),
+                               '--report-root', os.path.join(_tf, tag, 'rep'), '--json'])
+            d = _env(out).get('data') or {}
+            rd = d.get('run_dir') or ''
+            m = (json.load(open(os.path.join(rd, 'metrics.json'), encoding='utf-8'))
+                 if rd and os.path.exists(os.path.join(rd, 'metrics.json')) else {})
+            dec = os.path.join(rd, 'decisions_final.parquet')
+            cols, st = [], (0, 0, None, None)
+            if os.path.exists(dec):
+                pq = dec.replace('\\', '/')
+                c = _dq.connect()
+                cols = [r[0] for r in c.execute(
+                    f"DESCRIBE SELECT * FROM read_parquet('{pq}')").fetchall()]
+                if 'frac' in cols:
+                    st = c.execute(
+                        f"SELECT count(frac), count(DISTINCT frac), min(frac), max(frac) "
+                        f"FROM read_parquet('{pq}')").fetchone()
+                c.close()
+            return rc, m, cols, st
+        # F1 + F2：常数 frac vs size_fraction（逐位）
+        rc1, m1, c1, s1 = _frac_run('frac_const', {'frac_mode': 'const', 'frac_val': 0.05})
+        rc2, m2, c2, s2 = _frac_run('frac_none_sf', {'frac_mode': 'none', 'size_fraction': 0.05})
+        ok('F1 单遍路径 decisions 含 frac 列且值 = 0.05（只挂开仓行）',
+           rc1 == 0 and 'frac' in c1 and s1[0] == 2 and s1[1] == 1 and s1[2] == s1[3] == 0.05,
+           f'rc={rc1} cols={c1} frac={s1}')
+        _keys = [('perf', 'total_return'), ('perf', 'sharpe'), ('perf', 'max_drawdown'),
+                 ('stats', 'trades'), ('stats', 'rejects'), ('stats', 'equity_final'),
+                 ('stats', 'cash_final'), ('stats', 'total_fees')]
+        _diff = [(k, (m1.get(a) or {}).get(k), (m2.get(a) or {}).get(k)) for a, k in _keys
+                 if (m1.get(a) or {}).get(k) != (m2.get(a) or {}).get(k)]
+        ok('F2 🔴 frac=0.05 与 size_fraction=0.05 逐位一致（frac 的语义没被实现成"名义比例"）',
+           rc1 == 0 and rc2 == 0 and not _diff, f'差异={_diff}')
+        ok('F4 缺列不误伤：none 模式 decisions **没有** frac 列（既有 run 逐字节不变的前提）',
+           rc2 == 0 and 'frac' not in c2, f'cols={c2}')
+        # F3：逐笔不同真的生效
+        rc3, m3, c3, s3 = _frac_run('frac_bysym', {'frac_mode': 'bysym'})
+        ok('F3 逐笔不同真的生效：bysym(0.04/0.09) 的产物 frac 去重 2 值、绩效与 const 不同',
+           rc3 == 0 and s3[1] == 2 and s3[2] == 0.04 and s3[3] == 0.09
+           and (m3.get('perf') or {}).get('total_return') != (m1.get('perf') or {}).get('total_return'),
+           f'frac={s3}｜bysym={ (m3.get("perf") or {}).get("total_return") }｜'
+           f'const={(m1.get("perf") or {}).get("total_return")}')
+        # F5：真策略（缺陷现场）
+        rc5, out5 = run_cli(['backtest', '--strategy', SHORT_VOL, '--bars', 'crypto:15m',
+                             '--start', '20260401', '--end', '20260630',
+                             '--out-dir', os.path.join(_tf, 'vol_w'),
+                             '--report-root', os.path.join(_tf, 'vol_rep'), '--json'])
+        d5 = _env(out5).get('data') or {}
+        rd5 = d5.get('run_dir') or ''
+        dec5 = os.path.join(rd5, 'decisions_final.parquet')
+        cols5, st5, open5 = [], (0, 0, None, None), 0
+        if rc5 == 0 and os.path.exists(dec5):
+            pq5 = dec5.replace('\\', '/')
+            c = _dq.connect()
+            cols5 = [r[0] for r in c.execute(
+                f"DESCRIBE SELECT * FROM read_parquet('{pq5}')").fetchall()]
+            if 'frac' in cols5:
+                st5 = c.execute(
+                    f"SELECT count(frac), count(DISTINCT frac), min(frac), max(frac) "
+                    f"FROM read_parquet('{pq5}')").fetchone()
+                open5 = c.execute(
+                    f"SELECT count(*) FROM read_parquet('{pq5}') "
+                    f"WHERE frac IS NOT NULL AND note <> 'sig:open'").fetchone()[0]
+            c.close()
+        ok('F5 真策略 crypto_short_vol15m：frac 列在、只挂开仓行、⊂(0,1]、逐笔值多（>50 种）',
+           rc5 == 0 and 'frac' in cols5 and open5 == 0
+           and st5[0] > 100 and st5[1] > 50 and st5[2] is not None and 0 < st5[2] <= st5[3] <= 1.0,
+           f'rc={rc5} cols={cols5} frac={st5} 非开仓行带 frac={open5}')
 
     print(f'\n结果：PASS={PASS} FAIL={FAIL}')
     return 1 if FAIL else 0

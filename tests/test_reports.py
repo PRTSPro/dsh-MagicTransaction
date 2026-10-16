@@ -489,8 +489,47 @@ def main() -> int:
         val, _basis = _ew(bp, "20250101", "20250105")
         ok("🔴 每日等权基准取**末值**（先冲高再腰斩 ⇒ 不得报峰值）",
            val is not None and abs(val - (-0.70)) < 1e-9, f"得到 {val}")
-        ok("对照：峰值口径会给出 +2.0（说明这条判据真的能区分两种口径）",
-           abs((3.0 - 1.0) - 2.0) < 1e-9, "")
+        # 对照**实证**（2026-10-16 开发模式补强）：峰值口径在这份数据上确实是 +2.0 ——
+        # 用同一条 SQL 现算，而不是断言一句算术（旧写法 `abs((3.0-1.0)-2.0)<1e-9` 恒真、**没有牙**）
+        c = _dq.connect()
+        raw = c.execute(f"WITH x AS (SELECT ts_code, time, close, "
+                        f"lag(close) OVER (PARTITION BY ts_code ORDER BY time) AS p "
+                        f"FROM read_parquet('{bp.replace(chr(92), '/')}')) "
+                        f"SELECT time, avg(close / nullif(p, 0) - 1.0) AS r FROM x "
+                        f"WHERE p IS NOT NULL GROUP BY 1 ORDER BY 1").fetchall()
+        cum, peak = 1.0, 1.0
+        for _t, r_ in raw:
+            if r_ is None:
+                continue
+            cum *= (1.0 + r_)
+            peak = max(peak, cum)
+        c.close()
+        ok("对照：峰值口径 +2.0 ≠ 末值口径 −0.70（两种口径在这份数据上真的不同）",
+           abs((peak - 1.0) - 2.0) < 1e-9 and abs((cum - 1.0) - (-0.70)) < 1e-9,
+           f"peak={peak - 1.0} final={cum - 1.0}")
+        ok("🔴 返回值**不等于**峰值口径（真有牙：把 SQL 打回 max(cum)-1 即 FAIL）",
+           val is not None and abs(val - (peak - 1.0)) > 1e-6, f"得到 {val}")
+
+        # ---- P0-1b：窗口过滤必须**按日期**比、且**含区间最后一天**（两条独立断言）----
+        # 旧写法 `CAST(time AS VARCHAR) <= '2025-01-05'` 比的是整串 "2025-01-05 00:00:00"，
+        # 最后一天整根被滤掉 ⇒ 5 天窗口只算 4 天（−70% 被算成 −40%）。
+        v4, _b = _ew(bp, "20250101", "20250104")
+        ok("🔴 窗口末端**含最后一天**：5 天窗口 ≠ 4 天窗口（打回整串 `<=` 即 FAIL）",
+           v4 is not None and val is not None and abs(v4 - (-0.40)) < 1e-9
+           and abs(val - v4) > 1e-6, f"5天={val} 4天={v4}")
+        ok("🔴 窗口起始按日期比：start=20250103 起算 ⇒ 排除第 2 天的 +200%（−90%）",
+           abs((_ew(bp, "20250103", "20250105")[0] or 0) - (-0.90)) < 1e-9,
+           f"{_ew(bp, '20250103', '20250105')[0]}")
+
+        # ---- 同批另一个函数：`_benchmark_curve`（buy&hold，P0-1b 的另一处）----
+        from strategy.reports import _benchmark_curve, _curve_final
+        curve, _basis2 = _benchmark_curve(bp, "20250101", "20250105")
+        ok("🔴 buy&hold 曲线**含最后一天**（曲线末日 = 窗口末值，打回整串 `<=` 即 FAIL）",
+           bool(curve) and str(curve[-1][0])[:10] == "2025-01-05",
+           f"curve[-1]={curve[-1] if curve else '无'}")
+        ok("🔴 buy&hold 末值 = 一手持有 −70%（与每日等权同窗同末值）",
+           _curve_final(curve) is not None and abs(_curve_final(curve) - (-0.70)) < 1e-9,
+           f"{_curve_final(curve)}")
 
     print(f"\n结果：PASS={PASS} FAIL={FAIL}")
     return 1 if FAIL else 0
