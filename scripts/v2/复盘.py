@@ -1340,6 +1340,84 @@ def write_evidence(root: Path, ev: dict) -> tuple:
 
 
 # ---------------------------------------------------------------- ⑦ 子命令
+# ---------------------------------------------------------------- 对话索引（2026-10-16）
+# 🔴 老板 2026-10-16 定：复盘**第一步是读一遍当天的对话**，然后由会话自己判断"派谁、审什么"。
+#    ⇒ 机械层要保证"对话读得到、读了有痕"：把当天会话清单落成 `报告\复盘\<D>\对话索引.md`，
+#    判据（复盘域）断言它存在且非空 —— 否则"读了没有"就无从判定（自动化会静默腐烂）。
+def write_dialog_index(root: Path, d: str, days_back: int = 3) -> Path | None:
+    r"""当天会话清单 → `报告\复盘\<D>\对话索引.md`（取不到就返回 None，不阻断证据包）。
+
+    ⚠️ `回看.py sessions --json` 的 `createdAt` 是 **epoch 毫秒**（实测 1792131855882），
+    不是 ISO 串 —— 首版按 `str(...)[:10]` 过滤 ⇒ **恒空**，索引写成"当天没有会话归档"的假象
+    （判据同时把它标红 ⇒ 假绿没发生，但功能是错的）。本版按本地时间换算。
+    """
+    try:
+        from datetime import datetime as _dt
+        r = subprocess.run([sys.executable, str(root / "scripts" / "v2" / "回看.py"),
+                            "sessions", "--days", str(days_back), "--json"],
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=300, cwd=str(root))
+        doc = json.loads((r.stdout or "").strip().splitlines()[-1])
+        raw = ((doc.get("data") or {}).get("sessions") or [])
+    except Exception:                                                # noqa: BLE001
+        return None
+
+    def _ms(s):
+        try:
+            return int(s.get("createdAt"))
+        except Exception:                                            # noqa: BLE001
+            return 0
+
+    def _day(s):
+        try:
+            return _dt.fromtimestamp(_ms(s) / 1000.0).strftime("%Y-%m-%d")
+        except Exception:                                            # noqa: BLE001
+            return ""
+
+    rows = [s for s in raw if _day(s) == d]
+    out = root / "报告" / "复盘" / d / "对话索引.md"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    L = ["# 对话索引 · %s（复盘第一步：先读这里，再自己判断派谁 / 审什么）" % d, "",
+         "> 来源 = `回看.py sessions --days %d --json`（按本地日期过滤 createdAt）。" % days_back,
+         "> 读法：按本表挑重点（模式 / 用户轮 / 底层调用 / 首条用户消息），"
+         "再 `%PY% scripts\\v2\\回看.py show <sid> --head N` 或直接读 `dsh_sessions\\对话\\<sid>.md`；"
+         "**>200 KB 要分段读**（别把整段对话灌进上下文）。", ""]
+    if not rows:
+        L += ["**当天没有会话归档**（机器没开 / 会话未落档）⇒ 复盘只能依据证据包与机械层台账。", ""]
+    else:
+        L += ["| # | 时间 | sid | 模式 | 用户轮 | 助手轮 | 底层调用 | 父会话 | 首条用户消息 |",
+              "|--|--|--|--|--|--|--|--|--|"]
+        for i, s in enumerate(sorted(rows, key=_ms), 1):
+            try:
+                t = _dt.fromtimestamp(_ms(s) / 1000.0).strftime("%H:%M")
+            except Exception:                                        # noqa: BLE001
+                t = "-"
+            msg = str(s.get("first_user") or s.get("title") or "").replace("|", "/")
+            msg = " ".join(msg.split())[:70]
+            L.append("| %d | %s | `%s` | %s | %s | %s | %s | %s | %s |" % (
+                i, t, str(s.get("id"))[:8], s.get("preset") or "-", s.get("n_user"),
+                s.get("n_asst"), s.get("n_call"), str(s.get("parentSession") or "-")[:8], msg))
+        n_dev = sum(1 for s in rows if str(s.get("preset")) == "dev")
+        L += ["", "**合计 %d 段**（dev %d / prod %d / 其他 %d）—— 开发与生产的**执行效果**要分开看。"
+              % (len(rows), n_dev, sum(1 for s in rows if str(s.get("preset")) == "prod"),
+                 len(rows) - n_dev - sum(1 for s in rows if str(s.get("preset")) == "prod")), ""]
+    out.write_text("\n".join(L) + "\n", encoding="utf-8")
+    return out
+
+
+def check_dialog_index(root: Path, activity_days: list) -> list:
+    """最新有活动日必须有**非空**对话索引 ⇒ 否则 FAIL（判据本身可判红：删/清空该文件即可）。"""
+    if not activity_days:
+        return []
+    p = root / "报告" / "复盘" / activity_days[0] / "对话索引.md"
+    if not p.is_file():
+        return ["缺 `对话索引.md`（复盘第一步「读当天对话」没有留痕）：%s ⇒ 跑 `复盘.py 日报 --date %s`"
+                % (p, activity_days[0])]
+    if len(p.read_text(encoding="utf-8", errors="replace").strip()) < 200:
+        return ["`对话索引.md` 内容过短（<200 字符）⇒ 疑似空壳：%s" % p]
+    return []
+
+
 def cmd_日报(root: Path, a) -> int:
     d = getattr(a, "date", "") or (_today() - timedelta(days=1)).isoformat()
     if not DAY_RE.match(d):
@@ -1360,6 +1438,7 @@ def cmd_日报(root: Path, a) -> int:
         return 1
     if not getattr(a, "no_write", False):
         jp, mp = write_evidence(root, ev)
+        ip = write_dialog_index(root, d)
         # ⚠️ 只有**真落盘**时才推进"已报过"水位：干跑不许推进（同 回看.py 的教训：
         #    `--dry-run` 忘了传 ⇒ 13,323 条操作被永久跳过）
         _seen_save(root, seen_doc)
@@ -1607,6 +1686,7 @@ def cmd_体检(root: Path, a, with_self_test: bool = True) -> int:
         if jd.is_file() and "机制迭代" not in jd.read_text(encoding="utf-8", errors="replace"):
             warns.append("最新判断篇（%s）缺「机制迭代」节 —— 没改机制也要写「无 + 为什么」" % jd.name)
     items, bad = ledger_load(root)
+    fails += check_dialog_index(root, fr["activity_days"])
     if bad:
         fails.append("改进台账结构问题：%s" % "；".join(bad[:5]))
     co = check_closeout(items)
@@ -1639,6 +1719,9 @@ def cmd_体检(root: Path, a, with_self_test: bool = True) -> int:
             print("      台账坏行 ⇒ 用 `复盘.py 台账 list` 看是哪一行（坏行必须手工修，脚本不猜）；")
             print("      已批未实施跨天 ⇒ **当天做完**（做完 `台账 close --id … --note 证据`）；")
             print("      确实卡在外部（要老板决策/要外部条件）⇒ `台账 block --id … --why '理由 + 触发条件'`。")
+        print("  ⑤ 对话索引（复盘第一步：先读当天对话）：%s" % (
+            "在" if not fr["activity_days"] or not check_dialog_index(root, fr["activity_days"])
+            else "✗ 缺失/过短（见上）"))
         # ⚠️ 「判读」必须是**最后一行**：门禁的「判读」列取输出尾部 12 行（2026-10-15 实测被修法文字顶掉过）
         print("判读：%s（收尾判据：已批未实施跨天 %d 条 / 跨天未闭环 %d 条）"
               % ("PASS" if not fails else "FAIL", len(co["reds"]), len(co["warns"])))
@@ -1808,6 +1891,12 @@ def self_test() -> tuple:
 
     try:
         D, D1 = _fixture(tmp)
+        # 🔴 2026-10-16：本脚本新加了「对话索引」判据 ⇒ 夹具必须也造它（否则 ⑨/⑭b 两条自检自己红）。
+        for _d in (D, D1):
+            _dp = tmp / "报告" / "复盘" / _d / "对话索引.md"
+            _dp.parent.mkdir(parents=True, exist_ok=True)
+            _dp.write_text("# 对话索引 · %s\n\n%s" % (_d, '（夹具占位：对话索引 ' * 20) + "）\n",
+                           encoding="utf-8")
         root = tmp
         ev = build_evidence(root, D, tmp / "vault")
         # ① 运行账本：rc≠0 与未收尾都被抓到
