@@ -331,7 +331,50 @@ def classify_pending(tail, rc) -> bool:
     return not re.search(r"failed=([1-9]\d*)", t)
 
 
-def summarize(results: list) -> tuple[str, list, list, list]:
+def classify_busy(tail, rc) -> bool:
+    """这一步是「**撞上别的写方**」还是「**真失败**」？→ True = 撞锁（没轮到）。
+
+    🔴 为什么需要它（**IMP-20261016-34，2026-10-16 23:00 质检实测**）：
+    同一天里 `c1 加密日更` 与 `9b lake 维护` 双双 rc=1，尾部都是
+    `Failed to flush changes into DuckLake: database is locked` /
+    `Failed to delete snapshots in DuckLake: database is locked`。
+    真因**不是脚本坏了**：22:59 起有个**长跑写方**（`工作区\\加密funding回补_20261016\\_backfill_loop.py`
+    + `加密归档源.py --datasets funding`，4 个进程）在写 `ducklake_crypto`，而它
+    **没有走 `--with-lock`** ⇒ **应用层锁（`.mech.lock`）看不见它**
+    ⇒ 机械层"合法地"拿到应用层锁，却撞上 **DuckLake 的 SQLite WAL 单写者**。
+
+    ⇒ 这是**两套锁的缝隙**：应用层锁与数据库层单写者**只在"所有写方都自愿遵守前者"时才一致**。
+    绕过它的写方会让机械层撞墙，而台账把这记成 `failed` ⇒ **读数被灌水**（与 `classify_pending`
+    要解决的"假失败"是同一族问题）。
+
+    判定规则（**从严，宁可判 FAIL 也不许吞真失败**）：
+      · rc 必须非 0（rc=0 一律不算 busy）；
+      · 尾部必须出现 **DuckLake/SQLite 的单写者特征串**（见下）；
+      · 尾部**不许**出现 `failed=<非零>`（脚本自报有失败 ⇒ 一律算真失败）；
+      · `critical` 步一律不算 busy（关键步撞锁 = 整轮 FAIL，由调用方保证）。
+
+    ⚠️ **这是语义拆分不是放宽**：`busy` 既不是 PASS 也不进 failed，整轮 verdict 记
+    **`SKIP(busy)`**（与"让路 SKIP(busy)"同族，台账里可见），**rc 仍非 0**。
+    ⚠️ **它治的是症状，不是病**：真正的修法是**长跑写方必须 `--with-lock`**
+    （纪律见 `.agents\\docs\\日更编排.md` §3.1）—— 本函数只是让"撞锁"在台账里**不与"真失败"混淆**。
+    """
+    if rc in (0, None):
+        return False
+    t = str(tail or "")
+    if not any(
+        m in t
+        for m in (
+            "database is locked",
+            "Failed to flush changes into DuckLake",
+            "Failed to commit DuckLake transaction",
+            "Failed to delete snapshots in DuckLake",
+        )
+    ):
+        return False
+    return not re.search(r"failed=([1-9]\d*)", t)
+
+
+def summarize(results: list) -> tuple[str, list, list, list, list]:
     """→ (verdict, failed_any, hard, warn)。
 
     🔴 **为什么抽成纯函数**（2026-10-14 实测事故）：原实现
@@ -351,7 +394,7 @@ def summarize(results: list) -> tuple[str, list, list, list]:
     `failed_any` 决定**整轮退出码**（0 = 全成功；1 = 有任一失败或没跑完）；
     `failed_critical` 仅用于报告"有没有关键步失败"。**缺省 rc=0 才算成功，这条不许放宽**。
     """
-    ok, fail, pending = [], [], []
+    ok, fail, pending, busy = [], [], [], []
     for s in results:
         rc, state = s.get("rc"), s.get("state") or ""
         if rc is None and state.startswith("skipped"):
@@ -361,17 +404,22 @@ def summarize(results: list) -> tuple[str, list, list, list]:
         elif not bool(s.get("critical")) and (bool(s.get("pending"))
                                              or classify_pending(_step_tail(s), rc)):
             pending.append(s["id"])
+        elif not bool(s.get("critical")) and classify_busy(_step_tail(s), rc):
+            busy.append(s["id"])
         else:
             fail.append((s["id"], bool(s.get("critical"))))
     failed_any = [i for i, _ in fail]
     failed_critical = [i for i, c in fail if c]
     if failed_any:
         verdict = "FAIL"
+    elif busy:
+        # 撞锁（没轮到）比"没跑完"更彻底 ⇒ 优先报它；两者都**不是 PASS**、都**不进 failed**。
+        verdict = "SKIP(busy)"
     elif pending:
         verdict = "PARTIAL"
     else:
         verdict = "PASS"
-    return verdict, failed_any, failed_critical, pending
+    return verdict, failed_any, failed_critical, pending, busy
 
 
 def _month_first_trading_day() -> bool:
@@ -1278,17 +1326,18 @@ def _selftest() -> int:
     #    ⇒ 23:00 的质检任务读台账看不见这次失败。这里把三种组合钉死。
     _r = lambda i, rc, crit: {"id": i, "rc": rc, "state": ("ok" if rc == 0 else "fail"),
                               "critical": bool(crit)}
-    v1, fa1, fc1, p1 = summarize([_r("c1", 1, False),
-                                  {"id": "c2", "rc": None, "state": "skipped(上游失败 c1)",
-                                   "critical": False}])
+    v1, fa1, fc1, p1, _b1 = summarize([_r("c1", 1, False),
+                                       {"id": "c2", "rc": None, "state": "skipped(上游失败 c1)",
+                                        "critical": False}])
     chk("非关键步 rc=1（**无未跑完标记**）⇒ verdict=FAIL 且计入 failed",
         v1 == "FAIL" and fa1 == ["c1"] and p1 == [],
         f"实得 verdict={v1} failed={fa1} pending={p1}（旧实现会给出 PASS/[]）")
     chk("非关键步失败不计入 failed_critical", fc1 == [], fc1)
-    v2, fa2, fc2, _ = summarize([_r("a", 0, True), _r("b", 124, True)])
+    v2, fa2, fc2, _, _b2 = summarize([_r("a", 0, True), _r("b", 124, True)])
     chk("关键步超时 rc=124 ⇒ FAIL 且在 failed_critical",
         v2 == "FAIL" and fa2 == ["b"] and fc2 == ["b"], (v2, fa2, fc2))
-    v3, fa3, _, p3 = summarize([_r("a", 0, True), {"id": "z", "rc": None, "state": "skipped(人工)"}])
+    v3, fa3, _, p3, _b3 = summarize([_r("a", 0, True),
+                                     {"id": "z", "rc": None, "state": "skipped(人工)"}])
     chk("人工 --skip 不算失败（全 0 才 PASS）", v3 == "PASS" and fa3 == [] and p3 == [], (v3, fa3))
 
     # ══════════════════════════════════════════════════════════════════════════
@@ -1303,19 +1352,56 @@ def _selftest() -> int:
         classify_pending(_pend_txt + "\n[taker] failed=3", 1) is False)
     chk("③ 无标记的 rc=1 ⇒ 判真失败", classify_pending("✗ 取数失败：timeout", 1) is False)
     chk("④ rc=0 永不算 pending", classify_pending(_pend_txt, 0) is False)
-    vp, fap, _, pp = summarize([{"id": "c1", "rc": 1, "critical": False, "pending": True,
-                                 "state": "fail"},
-                                {"id": "c2", "rc": None, "critical": False,
-                                 "state": "skipped(上游失败 c1)"}])
+    vp, fap, _, pp, _bp = summarize([{"id": "c1", "rc": 1, "critical": False, "pending": True,
+                                      "state": "fail"},
+                                     {"id": "c2", "rc": None, "critical": False,
+                                      "state": "skipped(上游失败 c1)"}])
     chk("⑤ 只有 pending ⇒ verdict=PARTIAL（**不是 PASS**）、failed 为空",
         vp == "PARTIAL" and fap == [] and pp == ["c1"], (vp, fap, pp))
-    vm, fam, _, pm = summarize([{"id": "c1", "rc": 1, "critical": False, "pending": True},
-                                {"id": "c2", "rc": 1, "critical": False, "pending": False}])
+    vm, fam, _, pm, _bm = summarize([{"id": "c1", "rc": 1, "critical": False, "pending": True},
+                                     {"id": "c2", "rc": 1, "critical": False, "pending": False}])
     chk("⑥ pending + 真失败 ⇒ 仍 FAIL（且两类都报出来）",
         vm == "FAIL" and fam == ["c2"] and pm == ["c1"], (vm, fam, pm))
-    vc, fac, fcc, pc = summarize([{"id": "k1", "rc": 1, "critical": True, "pending": True}])
+    vc, fac, fcc, pc, _bc = summarize([{"id": "k1", "rc": 1, "critical": True, "pending": True}])
     chk("⑦ **关键步**即便有未跑完标记也判 FAIL（不接受 pending 分类）",
         vc == "FAIL" and fac == ["k1"] and fcc == ["k1"] and pc == [], (vc, fac, fcc, pc))
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # ⑦d 「撞上别的写方」vs「真失败」（**IMP-20261016-34**，2026-10-16 23:00 质检实测）
+    #   实测：c1 加密日更 与 9b lake 维护 双双 rc=1，尾部都是 DuckLake
+    #   `database is locked` —— 真因是 22:59 起的长跑 funding 回补**没走 --with-lock**，
+    #   机械层"合法地"拿到应用层锁却撞上数据库层单写者。
+    #   与 ⑦b 同族：**假失败灌水** ⇒ 拆分从严，真失败/关键步一律仍 FAIL。
+    # ══════════════════════════════════════════════════════════════════════════
+    _lock_txt = ("~~~~~~~~~~~^^^^^^^^^^\n"
+                 "_duckdb.TransactionException: TransactionContext Error: Failed to commit: "
+                 "Failed to commit DuckLake transaction.\n"
+                 "Failed to flush changes into DuckLake: database is locked")
+    chk("① 撞锁特征 + 无自报失败 ⇒ 判 busy（不进 failed）",
+        classify_busy(_lock_txt, 1) is True)
+    chk("② 撞锁特征 + 脚本自报 failed=2 ⇒ **判真失败**（不许吞真失败）",
+        classify_busy(_lock_txt + "\n[taker] failed=2", 1) is False)
+    chk("③ 无撞锁特征的一般 rc=1 ⇒ 判真失败",
+        classify_busy("✗ 取数失败：timeout", 1) is False)
+    chk("④ rc=0 永不算 busy", classify_busy(_lock_txt, 0) is False)
+    chk("⑤ lake-maintain 的删快照撞锁串也认（9b 实测原文）",
+        classify_busy("ERROR: Invalid Error: Failed to delete snapshots in DuckLake: "
+                      "database is locked", 1) is True)
+    _busy_step = {"id": "c1", "rc": 1, "critical": False, "state": "fail",
+                  "tail": _lock_txt}
+    vb, fab, _, pb, bb = summarize([_busy_step,
+                                    {"id": "c2", "rc": None, "critical": False,
+                                     "state": "skipped(上游失败 c1)"}])
+    chk("⑥ 只有 busy ⇒ verdict=SKIP(busy)（**不是 PASS**）、failed 为空、busy 单列",
+        vb == "SKIP(busy)" and fab == [] and pb == [] and bb == ["c1"], (vb, fab, pb, bb))
+    vmb, famb, _, pmb, bmb = summarize([_busy_step,
+                                        {"id": "c2", "rc": 1, "critical": False, "pending": False}])
+    chk("⑦ busy + 真失败 ⇒ 仍 FAIL（且两类都报出来）",
+        vmb == "FAIL" and famb == ["c2"] and bmb == ["c1"], (vmb, famb, bmb))
+    vcb, facb, fccb, pcb, bcb = summarize([{"id": "k1", "rc": 1, "critical": True,
+                                            "tail": _lock_txt}])
+    chk("⑧ **关键步**即便撞锁也判 FAIL（不接受 busy 分类）",
+        vcb == "FAIL" and facb == ["k1"] and fccb == ["k1"] and bcb == [], (vcb, facb, bcb))
 
     # ══════════════════════════════════════════════════════════════════════════
     # ⑦c 输出编码：GBK 管道下不许把「排队等锁」变成「崩溃」（2026-10-15 实测事故的回归）
@@ -1681,7 +1767,7 @@ def main() -> int:
                 v, f_any = str(d.get("verdict") or "?"), []
                 bad = (d.get("give_up") or {}).get("reason") or d.get("why") or "无"
             else:
-                v, f_any, _, pend = summarize(d.get("steps") or [])
+                v, f_any, _, pend, _bsy = summarize(d.get("steps") or [])
                 bad = ",".join(f_any) or "无"
                 if pend:
                     bad = "未跑完：" + ",".join(pend) + ("（真失败：" + bad + "）" if f_any else "")
@@ -1869,7 +1955,7 @@ def main() -> int:
             failed.add(sid)
 
     elapsed = round(time.time() - t_all, 1)
-    verdict, failed_any, failed_crit, pending_any = summarize(results)
+    verdict, failed_any, failed_crit, pending_any, busy_any = summarize(results)
     if hb is not None:
         hb.stop()
     release_lock((lock_info or {}).get("token"))   # 写锁：本轮结束即放（残锁按回收判据自动清）
@@ -1878,7 +1964,7 @@ def main() -> int:
     doc = {"schema": 1, "started": started.isoformat(), "day": day, "phase": a.phase,
            "verdict": verdict, "elapsed_s": elapsed, "steps": results,
            "failed": failed_any, "failed_critical": failed_crit, "ok": sorted(done_ok),
-           "pending": pending_any,
+           "pending": pending_any, "busy": busy_any,
            "lock": {k: v for k, v in (lock_info or {}).items() if k != "blocker"},
            "priority": a.priority, "yields": yields}
     if yield_abort is not None:
@@ -1909,6 +1995,11 @@ def main() -> int:
         # ⚠️ 未跑完**不是成功**：rc 仍然非 0（1），只是 verdict 单列 PARTIAL、且不进 failed。
         #    这条不许改成 rc=0 —— "只做三成却报成功"正是 2026-10-14 那轮刻意防掉的静默降级。
         print("未跑完（下轮续，非失败）：" + ", ".join(pending_any))
+    if busy_any:
+        # ⚠️ 撞锁**不是成功、也不是"脚本坏了"**：verdict=SKIP(busy)、不进 failed、rc 仍非 0。
+        #    病根在"有写方没走 --with-lock"（见 classify_busy 的 docstring 与 日更编排.md §3.1）。
+        print("撞上别的写方（database is locked，非失败）：" + ", ".join(busy_any)
+              + " —— 病根是「有写方没走 --with-lock」，见 日更编排.md §3.1")
     if yields:
         print("让路记录：" + "; ".join(f"{y['at_step']}→{y['to']}(prio={y['to_priority']}) "
                                        f"{y['seconds']}s {'OK' if y['ok'] else '失败'}" for y in yields))
@@ -1917,18 +2008,21 @@ def main() -> int:
     print("        %PY% scripts\\v2\\日志.py grep --days 1 \"日更机械.step\" --limit 30")
     print("=" * 88)
     if a.json:
-        print(json.dumps({"schema": 1, "ok": not failed_any and not pending_any and yield_abort is None,
+        print(json.dumps({"schema": 1, "ok": not failed_any and not pending_any and not busy_any
+                          and yield_abort is None,
                           "command": "日更机械", "data": doc}, ensure_ascii=False))
     if LOG:
         try:
             # 日志契约：正常收尾（否则每次留 run.abort WARN）。
-            # 退出码：有失败 ⇒ 1；未跑完 ⇒ 也是 1（**不是 0**）；让路失败 ⇒ 3（"等不到空闲"同码位）。
-            LOG.done(3 if yield_abort is not None else (1 if (failed_any or pending_any) else 0))
+            # 退出码：有失败 ⇒ 1；未跑完 ⇒ 也是 1（**不是 0**）；撞锁 ⇒ 也是 1（**不是 0**）；
+            # 让路失败 ⇒ 3（"等不到空闲"同码位）。
+            LOG.done(3 if yield_abort is not None
+                     else (1 if (failed_any or pending_any or busy_any) else 0))
         except Exception:                                           # noqa: BLE001
             pass
     if yield_abort is not None:
         return 3
-    return 1 if (failed_any or pending_any) else 0
+    return 1 if (failed_any or pending_any or busy_any) else 0
 
 
 if __name__ == "__main__":
