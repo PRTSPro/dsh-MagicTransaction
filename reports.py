@@ -107,7 +107,10 @@ def _benchmark_curve(bars_path: str, start: str, end: str) -> tuple[list[tuple[s
                   SELECT ts_code, time, close,
                          first(close) OVER (PARTITION BY ts_code ORDER BY time) AS first_close
                   FROM read_parquet('{bp}')
-                  WHERE CAST(time AS VARCHAR) >= '{start}' AND CAST(time AS VARCHAR) <= '{end}'
+                  -- ⚠️ substr(...,1,10)：`time` 是 "YYYY-MM-DD 00:00:00"、end 归一是
+                  -- "YYYY-MM-DD" ⇒ 整串 `<=` 会滤掉**最后一天整根**（P0-1b，2026-10-16）
+                  WHERE substr(CAST(time AS VARCHAR), 1, 10) >= '{start}'
+                    AND substr(CAST(time AS VARCHAR), 1, 10) <= '{end}'
                     {flt}
                 ) GROUP BY 1 ORDER BY 1""").fetchall()
     finally:
@@ -152,13 +155,25 @@ def _benchmark_daily_ew(bars_path: str, start: str, end: str) -> tuple[float | N
                 ), w AS (   -- 必须先按窗口过滤**再**累计：bars 文件含预热段（bars_start 早于 start），
                             -- 若把日期过滤放在累计之后，算出的是"从 bars 文件起点起"的累计
                             -- （实测同一 run：+237.8% vs 正确的 +81.9%）
+                            -- ⚠️ 用 substr(...,1,10) 比日期（**不是整串比较**）：`time` 是
+                            -- "YYYY-MM-DD 00:00:00" 而 end 归一后是 "YYYY-MM-DD"
+                            -- ⇒ 整串 `<=` 会把**区间最后一天整根滤掉**（实测合成用例
+                            -- −70% 被算成 −40%）。2026-10-16 P0-1b。
                     SELECT time, r FROM d
-                    WHERE CAST(time AS VARCHAR) >= '{start}' AND CAST(time AS VARCHAR) <= '{end}'
+                    WHERE substr(CAST(time AS VARCHAR), 1, 10) >= '{start}'
+                      AND substr(CAST(time AS VARCHAR), 1, 10) <= '{end}'
                 ), c AS (
                     SELECT time, exp(sum(ln(greatest(1.0 + r, 0.000001)))
                                      OVER (ORDER BY time)) AS cum FROM w
                 )
-                SELECT max(cum) - 1.0 FROM c""").fetchone()
+                -- 🔴 **区间收益 = 曲线末值**（2026-10-16 生产模式验收 P0-1 修）：
+                --   原先写 `max(cum) - 1.0`（**区间峰值**），与并列的 buy&hold/指数基准
+                --   （`_curve_final` = 末值）**口径不一致**，且峰值常常落在区间开头几天
+                --   ⇒ 该字段退化成"区间前几天的表现"，**与区间长度无关、跨 run 完全不可比**。
+                --   实测（同一 bars/窗口）：峰值 +10.8766% vs 末值 **−69.9303%**，
+                --   差 **80.81pct**，峰值日 = 区间第 3 天（2025-01-06）——足以把策略定性翻案。
+                --   要峰值语义请另开字段（如 `pool_equal_weight_daily_peak`），别挤占"区间收益"。
+                SELECT cum - 1.0 FROM c ORDER BY time DESC LIMIT 1""").fetchone()
     finally:
         con.close()
     basis = ("当日成分日度等权再平衡（逐日成分 in_universe）" if daily
@@ -328,11 +343,83 @@ def _window_perf(eq, annual_days, engine_obs=None) -> dict:
     return out
 
 
+_REJECT_CLASS_EXEC = "execution"
+_REJECT_CLASS_NA = "not_applicable"
+
+#: 拒单归类规则表 —— **正本**（缺省 = `execution`，即"真执行失败"）。
+#: 每项 = (类别, 完整 shape 关键词元组)。命中任一关键词 ⇒ 该类；
+#: `not_applicable` = **决策不适用**：决策要平的那个仓**不存在**，引擎拒绝是对的，
+#: 但它**不是执行失败**（没有资金/规则/撮合被拒），故不得计入执行拒单率 / 决策质量。
+#: 关键词一律**从 Rust 引擎源码抄全**（不是推断）：A 股 `engine.rs` / 加密 `engine_crypto.rs`
+#: / 期货 `engine_fut.rs`。⚠️ 分类必须用**完整 reason**（`reason[:48]` 只是展示截断，
+#: 拿截断串匹配会漏判）。
+_REJECT_CLASS_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    # ⚠️ 顺序有意义，且**只放 `当前空仓` 这一条**：
+    #    · **不放裸 `reduce_only`**（2026-10-14 Lead 复核时收紧）：`reduce_only` 只是决策的
+    #      **意图标记**，它不是"不适用"的证据 —— 唯一的证据是"要平的那个仓**不存在**"（`当前空仓`）。
+    #      放裸关键词会让**任何将来新增的** reduce_only 拒因被静默算成 not_applicable
+    #      ⇒ 执行拒单率**虚低**（比虚高更危险，且本仓已有"新分支漏判"的先例）。
+    #      实测当前全仓 reduce_only 拒因只有 4 条串（engine_fut 空仓/同向、engine_crypto 空仓/已持同向），
+    #      其中 2 条含 `当前空仓`、2 条含 `已持同向`/`当前同向持仓` ⇒ 去掉裸关键词**零损失**。
+    #    · reduce_only 的另两种情形（已持同向 / 反向仓）是**真执行失败**（决策与持仓冲突）
+    #      —— 见 `_REJECT_NA_NEVER` 的反例守卫。
+    (_REJECT_CLASS_NA, (
+        "当前空仓",              # —— 唯一判据："要平的那个仓不存在"
+    )),
+    (_REJECT_CLASS_EXEC, ()),    # 兜底：其余一切（含所有未被识别的新拒因）都是执行失败
+)
+
+#: `not_applicable` 的**反例守卫**：reason 命中左列任一词 ⇒ **强制**判 execution。
+#: 语义（2026-10-14 缺陷单 F-6 第 2 条）：**"当前空仓"是必要条件，不是充分条件的近似** ——
+#: reduce_only 的另外两种情形都是「决策与持仓冲突」，即**真执行失败**，不得被
+#: 通用 `reduce_only` 关键词吞进 not_applicable：
+#:   · 期货「reduce_only 决策只允许平反向仓（**当前同向持仓**）⇒ 拒单」（`engine_fut.rs:918`
+#:     的 `cur_dir != 0` 分支 = 同向或反向持仓）
+#:   · 加密「reduce_only：**当前已持同向仓位** —— 该决策的本意是平仓，拒单（不反向加仓）」
+#:     （`engine_crypto.rs:1069`）
+#: 方向词一并收进表（测试 fixture 会写「当前持多 / 当前持空」这种更具体的形态；
+#: 漏一个 = 那条拒单被静默算成"不适用" ⇒ 执行拒单率虚低，而这是**更危险**的方向）。
+_REJECT_NA_NEVER: tuple[str, ...] = (
+    "当前同向持仓",
+    "当前持多",
+    "当前持空",
+    "已持同向仓位",
+    "已持同向仓",
+)
+
+
+def classify_reject(reason: object) -> str:
+    r"""把一条拒单 reason 归到 `execution` / `not_applicable`（规则见 `_REJECT_CLASS_RULES`）。
+
+    **规则表驱动、缺省 fail-closed 到 `execution`** —— 新出现的 reason 一律先算执行失败，
+    而不是被默默放过（拒单率宁可虚高也不许虚低）。
+    """
+    s = str(reason or "")
+    if any(k in s for k in _REJECT_NA_NEVER):
+        return _REJECT_CLASS_EXEC
+    for cls, keys in _REJECT_CLASS_RULES:
+        if any(k in s for k in keys):
+            return cls
+    return _REJECT_CLASS_EXEC
+
+
+def _reject_na_hint() -> str:
+    """报告里给一成人话解释（只在真有 not_applicable 时打印）。"""
+    return ("`not_applicable` = **无反向仓可平**（决策要平的那个仓不存在，属**决策不适用**），"
+            "**不是执行失败** —— 引擎拒得对，但它既没有资金/规则被拒，也没有撮合失败。")
+
+
 def _funnel(result) -> dict:
     r"""信号漏斗：物化码 → 信号边沿 → manage 决策 → 成交 / 拒单 → 期末持仓（2026-10-07）。
 
     动机：回答「为什么只有 N 笔成交」时，此前每次都要现写脚本去数（2026-10-07 两月窗口实测：
     中证800池 15 条边沿 → 低波动池逐日成分只剩 3 条 → 3 笔成交，读报告的人看不到这条链路）。
+
+    🔴 2026-10-14（缺陷单 F-6）：**拒单分成两类** —— 此前 155 条拒单里 77 条是
+    `reduce_only 决策只允许平反向仓（当前空仓）⇒ 拒单`，即"没持仓时的反向信号"，
+    被和"资金不足 / 超仓位 / 涨跌停"混在同一个 `rejects` 里 ⇒ **拒单率虚高近一倍**
+    （实测 `fut_trend_ma` 1 万元档：155 里 77 条不适用、78 条真执行失败）。
+    归类规则见 `_REJECT_CLASS_RULES`（**集中一张表**，不散落 if）。
     """
     stats = result.get("stats") or {}
     mg = result.get("manage") or {}
@@ -349,9 +436,19 @@ def _funnel(result) -> dict:
         q = float(t.get("qty") or t.get("size") or 0)
         net[c] = net.get(c, 0.0) + (q if t.get("side") == "buy" else -q)
     rej: dict = {}
+    cls: dict = {}
+    # ⚠️ `by_reason` 的键用**完整 reason**（不是 48 字截断键）：消费方靠它才能按
+    # 「完整 reason」判类 —— 截断会切掉靠后的判别词（见 `_REJECT_CLASS_RULES`）。
+    by_cls: dict = {}
     for r in (result.get("rejects") or []):
-        k = str(r.get("reason") or r.get("code") or "unknown")[:48]
+        raw = str(r.get("reason") or r.get("code") or "unknown")
+        k = raw[:48]                      # 展示键：**截断**（既有行为，不改）
         rej[k] = rej.get(k, 0) + 1
+        c = classify_reject(raw)          # 归类：**必须用完整 reason**（见上）
+        cls[c] = cls.get(c, 0) + 1
+        by_cls.setdefault(c, {})
+        by_cls[c][raw] = by_cls[c].get(raw, 0) + 1
+    rej_top = dict(sorted(rej.items(), key=lambda kv: -kv[1])[:6])
     return {
         "codes_materialized": src.get("codes"),
         "entries_rows": sig.get("rows"),   # 信号表在窗口内的行数（含未触发的候选行，口径随策略 SQL）
@@ -362,7 +459,20 @@ def _funnel(result) -> dict:
         "trades": stats.get("trades"),
         "rejects": stats.get("rejects"),
         "rejects_manage": mg.get("manage_rejects"),
-        "rejects_by_reason": dict(sorted(rej.items(), key=lambda kv: -kv[1])[:6]),
+        "rejects_by_reason": rej_top,
+        # ---- 2026-10-14 新增（缺陷单 F-6）：两类拒单读数 ----
+        # 既有键（rejects / rejects_by_reason）**语义与结构逐字不变**，下列均为追加。
+        "rejects_execution": cls.get(_REJECT_CLASS_EXEC, 0),
+        "rejects_not_applicable": cls.get(_REJECT_CLASS_NA, 0),
+        "rejects_classified": {
+            "execution": {"n": cls.get(_REJECT_CLASS_EXEC, 0),
+                          "by_reason": dict(sorted(by_cls.get(_REJECT_CLASS_EXEC, {}).items(),
+                                                   key=lambda kv: -kv[1]))},
+            "not_applicable": {"n": cls.get(_REJECT_CLASS_NA, 0),
+                               "by_reason": dict(sorted(by_cls.get(_REJECT_CLASS_NA, {}).items(),
+                                                        key=lambda kv: -kv[1])),
+                               "note": "无反向仓可平 ⇒ 决策不适用（不是执行失败）"},
+        },
         # ⚠️ 计数用 **|净额| > eps**：加密是双向的，空头净额为**负**
         # （修复前的 `v > 1e-9` 只数多头腿 —— 实测 crypto_funding_carry_1h 某 run
         # 真实 9 条腿 = 5 多 4 空，按 `>1e-9` 只报 5）。
@@ -632,9 +742,40 @@ def write_run_artifacts(
                   f"（其中 manage 侧 {_fl.get('rejects_manage')}）→ 期末持仓 {_fl.get('open_positions_end')} 只",
                   ""]
         _rr = _fl.get("rejects_by_reason") or {}
+        _rex = _fl.get("rejects_execution")
+        _rna = _fl.get("rejects_not_applicable")
+        _rn = _fl.get("rejects")
+        # ---- 拒单分类（2026-10-14 缺陷单 F-6）----
+        # 修复前只有一个 `rejects` 总数 ⇒ 把「无反向仓可平」的**决策不适用**和
+        # 「资金不足 / 超仓位 / 涨跌停」的**真执行失败**混成一个数，看起来像"执行质量差"。
+        # 实测 fut_trend_ma（1 万元，2024-01-02~2026-10-12）：总拒单 155 里 **77 条不适用**。
+        if _rex is not None or _rna is not None:
+            _rate = (f"{_rex / (_rex + _rna) * 100:.1f}%" if (_rex or 0) + (_rna or 0) else "—")
+            lines += [f"- 拒单分类：**执行拒单率（不含不适用）{_rate}** —— 执行失败 {_rex} /"
+                      f" 决策不适用 {_rna}（原始拒单数 {_rn}，供对照）", ""]
+            if _rna:      # 只在真有 not_applicable 时解释（A 股多数 run 为 0，别加噪音）
+                lines += [f"- ℹ️ {_reject_na_hint()}", ""]
         if _rr:
-            lines += ["| 拒单原因 | 笔数 |", "|:--|--:|"] + \
-                [f"| {_k} | {_v} |" for _k, _v in _rr.items()] + [""]
+            # 类别标记取**完整 reason**（键是 48 字截断，直接用键判类会漏「当前同向持仓」
+            # 这类靠后的判别词；见 `_REJECT_CLASS_RULES`）。键 → 各完整 reason 的类别计数，
+            # 取占比最大的那个（键截断后多条完整 reason 塌进同一键时也稳）。
+            _by_key: dict = {}
+            for _cl, _grp in (("execution", (_fl.get("rejects_classified") or {})
+                               .get("execution", {}).get("by_reason") or {}),
+                              ("not_applicable", (_fl.get("rejects_classified") or {})
+                               .get("not_applicable", {}).get("by_reason") or {})):
+                for _full, _cnt in _grp.items():
+                    _d = _by_key.setdefault(str(_full)[:48], {})
+                    _d[_cl] = _d.get(_cl, 0) + _cnt
+
+            def _cls_label(_k: str) -> str:
+                _d = _by_key.get(_k)
+                if not _d:
+                    return classify_reject(_k)       # 键对不上（旧产物/异常）⇒ 退回规则表
+                return max(_d.items(), key=lambda kv: kv[1])[0]
+
+            lines += ["| 拒单原因（截断 48 字） | 笔数 | 类别 |", "|:--|--:|:--|"] + \
+                [f"| {_k} | {_v} | {_cls_label(_k)} |" for _k, _v in _rr.items()] + [""]
     # ---- 资金费摘要（**仅加密**：2026-10-03 review `crypto-funding-hidden-in-report`）----
     # 原先 `report.md` **全文无 funding** —— 实测某 run `funding_paid=17,976` 是交易费
     # `1,109` 的 **16 倍**，而 real/fixed/off 三种口径（`crypto.funding_mode`）在报告里
@@ -667,6 +808,73 @@ def write_run_artifacts(
                   f"| 资金费 / 手续费 | {_ratio} |", "",
                   "> ⚠️ 三种口径（`crypto.funding_mode` = real / fixed / off）的**年化含义不同**，"
                   "不可跨口径比较；上表口径取自引擎自报值。", ""]
+        # 🆕 **强平口径必须显眼**（2026-10-16 生产模式验收 + 老板批）：实测同一 run
+        # `liq_fee_source=default_zero`（强平费按 0 计）与 `maint_tiers.symbols_used=8`
+        # （184 只池里只 8 只有真实档位）**藏在 metrics.json 深处** ⇒ 读 report.md 的人
+        # 会默认「强平价/强平费是真算过的」。这是「不静默降级」在**人读视图**上的落点。
+        # ⚠️ 纯展示层，不动任何字段 schema；A 股/期货报告逐字不变（有回归钉死）。
+        _ct = (_cr.get("costs") or {})
+        _mt = (_ct.get("maint_tiers") or {})
+        _mt_used = _mt.get("symbols_used")
+        _mt_unc = _mt.get("symbols_uncovered") or []
+        _liq_src = str(_ct.get("liq_fee_source") or "")
+        if _mt_used is not None or _liq_src:
+            _den = int(_mt_used or 0) + len(_mt_unc)
+            _cov = f"{int(_mt_used or 0)}/{_den} 只" if _den else "—"
+            _src_txt = {
+                "explicit": "显式 --liq-fee-rate（覆盖逐符号值）",
+                "maint_tiers_max": "取档位表里的逐符号强平费率",
+                "default_zero": "🔴 **按 0 计（未建模）**",
+                "liquidation_disabled": "强平检查已关（对拍用）",
+            }.get(_liq_src, _liq_src or "未知（引擎未给 liq_fee_source）")
+            lines += [f"- **强平口径**：MMR 档位覆盖 **{_cov}** · 强平费来源 = `{_liq_src or chr(63)}`"
+                      f" —— {_src_txt}"]
+            _warn = []
+            if _liq_src == "default_zero":
+                _warn.append("强平费**一分未计**")
+            if _mt_unc:
+                _warn.append(f"{len(_mt_unc)} 只**无**真实 MMR 档位（回落简化全局表）")
+            if _warn:
+                lines += ["  - ⚠️ **" + "；".join(_warn) + "** —— 强平价/强平费与真实值有系统偏差，"
+                          "别当「已建模」用（口径见 `.agents/docs/加密域数据源与完整性.md` §11.3）。"]
+            lines += [""]
+    # ---- 期货成本与未建模清单（**仅期货**：2026-10-14 缺陷单 F-3「unmodeled 到不了报告」）----
+    # 原先 `metrics.json` 有 `crypto` 块却**没有** `fut` 块（pipeline 两条路径都没透传引擎的
+    # `fut`），`report.md` 也没有对应章节 ⇒ 读报告的人**看不到**换月价差记了多少、也看不到
+    # 「哪些东西我们没建模」（涨跌停/强平盘中穿仓/滑点近似）。
+    # 引擎侧一直在报（`main.rs` 的 `"fut"` 块：`costs` 回显 + `unmodeled` 清单），只是被丢了。
+    # ⚠️ **只在 market=="fut" 时出现** —— A 股/加密报告 schema 逐字不变（有回归钉死）。
+    if str(market) == "fut":
+        _fu = result.get("fut") or {}
+        _c = _fu.get("costs") or {}
+        _rct = _c.get("roll_cost_total")
+        _rev = _c.get("roll_events")
+        _rch = _c.get("roll_charged")
+        _unm = _fu.get("unmodeled") or []
+        _roll_txt = (
+            "**开**（已记换月价差）" if _c.get("roll_cost") else
+            "**关**（`--roll-cost off`：连续码拼接点的假收益**未**扣除）"
+        )
+        # 🔴 "建了但本次没有换月事件" 与 "没建模" 必须分得开 —— 否则会把"没触发"读成"没实现"
+        if _c.get("roll_cost") and not _rev:
+            _roll_txt += "　⚠️ 本次 **0 次换月事件**（不是没建模，是本窗口没触发）"
+        lines += ["## 期货成本与未建模清单", "",
+                  "| 项 | 值 |", "|:--|:--|",
+                  f"| 换月价差口径 | {_roll_txt} |",
+                  f"| 换月价差已记 | {f'{float(_rct):,.2f}' if isinstance(_rct, (int, float)) else '—'} |",
+                  f"| 换月事件 / 实际扣费笔数 | {_rev if _rev is not None else '—'} / "
+                  f"{_rch if _rch is not None else '—'} |",
+                  f"| 平仓优先 | {_c.get('close_pref') or '—'}（today=平今优先） |",
+                  f"| 滑点 | {_c.get('slippage_ticks')} tick（近似） |",
+                  f"| 强平建模 | {'开' if _c.get('liquidation_enabled') else '**关**'} |",
+                  f"| 费率依据 | {_c.get('fee_basis') or '—'} |", ""]
+        if _unm:
+            lines += ["> ⚠️ **本期货回测未建模的部分**（引擎自报，逐条）：", ""]
+            lines += [f"> - {u}" for u in _unm]
+            lines += ["", "> 读绩效数字前请先读这张清单：**清单里的项都不是「已精确建模」**。", ""]
+        else:
+            lines += ["> ⚠️ 引擎未给出未建模清单（`fut.unmodeled` 为空）—— 这**不等于**"
+                      "「全部已建模」，须回读引擎版本与 `--market fut` 的产物契约。", ""]
     if mg:
         lines += ["## manage（两遍管线）", "",
                   f"- 事件 {mg.get('events')}　决策 {mg.get('decisions')}　block {mg.get('blocks')}　scale {mg.get('scales')}",

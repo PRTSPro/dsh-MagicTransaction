@@ -56,6 +56,8 @@ open buy（开多）→ close sell（平多）→ open buy（开多）→ close 
 
 CONFIG = {
     "name": "crypto_momentum",
+    # 数据源声明（2026-10-16，P1-3 同族）：CLI 现在会读它 ⇒ **不带 --bars 也能跑**
+    "bars": "crypto:1h",
     "freq": "60min",                              # 与 bars="crypto:1h" 必须一致（pipeline 会校验）
     "universe": ["crypto:BTCUSDT,ETHUSDT,SOLUSDT"],   # 加密标的声明（与 A 股池语法不混用）
     "period": ["20241002", "20261002"],

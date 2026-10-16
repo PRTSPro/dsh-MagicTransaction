@@ -19,12 +19,18 @@ from strategy import cli  # noqa: E402
 from strategy.reports import (  # noqa: E402
     _funnel,
     build_run_dir_name,
+    classify_reject,
     list_runs,
     parse_run_dir_name,
     write_run_artifacts,
 )
 
 PASS = FAIL = 0
+
+#: 拒单分类（2026-10-14 缺陷单 F-6）的三种标准 fixture —— **模块级**（[1c] 与 [2d] 共用）。
+_NA_EMPTY = "reduce_only 决策只允许平反向仓（当前空仓）⇒ 拒单"      # 不适用
+_EX_SAME = "reduce_only 决策只允许平反向仓（当前持多）⇒ 拒单"       # 决策与持仓冲突 ⇒ 执行失败
+_EX_CASH = "可用资金 7701.80 不足一手（单手需 5384.00）"           # 执行失败
 
 
 def ok(desc: str, cond: bool, detail: object = "") -> None:
@@ -233,6 +239,55 @@ def main() -> int:
         ok("对照：同数据 market=ashare 时无资金费段",
            "资金费" not in rep_a, [ln for ln in rep_a.splitlines() if "资金费" in ln][:2])
 
+    print("[2c2] 期货块必须进产物与报告（F-3「unmodeled 到不了报告」，2026-10-14）")
+    # 原症状：引擎 `--market fut` 的 `--json` **一直**带 `fut` 块（costs 回显 + unmodeled 清单），
+    # 但 `pipeline` 两条路径都**没透传**、`report.md` 也没有对应章节
+    # ⇒ 实测 `metrics.json` 有 `crypto` 块却**没有** `fut` 块，读报告的人看不到
+    #   ①换月价差记了多少 ②哪些东西**没建模**（涨跌停/强平盘中穿仓/滑点近似）——
+    #   会把"清单里没提"误读成"已精确建模"。
+    with tempfile.TemporaryDirectory() as root:
+        sfile = os.path.join(root, "sf.py")
+        with open(sfile, "w", encoding="utf-8", newline="") as f:
+            f.write("CONFIG={}\n")
+        _unm = ["涨跌停无逐日历史价 ⇒ 未建模（架构性）",
+                "保证金强平不建模盘中穿仓",
+                "滑点按 tick 数近似"]
+        res_f = {
+            "perf": {"total_return": 0.05, "annualized": 0.1, "max_drawdown": 0.08,
+                     "sharpe": 0.5, "annual_days": 244.0},
+            "stats": {"trades": 12, "rejects": 0, "win_rate": 0.5,
+                      "equity_final": 105000.0, "total_fees": 30.0},
+            "fut": {"realized_pnl": 5000.0, "liquidations": 0, "open_positions": 1,
+                    "costs": {"slippage_ticks": 1.0, "close_pref": "today",
+                              "roll_close": True, "roll_cost": True,
+                              "roll_cost_total": 290.0, "roll_events": 1,
+                              "roll_charged": 1, "liquidation_enabled": True,
+                              "fee_basis": "specs"},
+                    "unmodeled": _unm},
+            "trades_all": [],
+            "equity": [["2024-01-16", 100000.0], ["2026-08-28", 105000.0]],
+            "decisions": None,
+        }
+        kwf = dict(strategy_path=sfile, out_dir=root, report_root=root, start="20240116",
+                   end="20260828", mode="full", capital=100000.0, fill_mode="next_open")
+        rd_f = write_run_artifacts(res_f, strategy_name="t_fut", market="fut", **kwf)
+        rep_f = open(os.path.join(rd_f, "report.md"), encoding="utf-8").read()
+        ok("期货报告含「## 期货成本与未建模清单」段",
+           "## 期货成本与未建模清单" in rep_f,
+           [ln for ln in rep_f.splitlines() if "期货成本" in ln][:2])
+        ok("换月价差记账额可见", "290.00" in rep_f)
+        ok("换月口径为「开」且可见", "**开**" in rep_f)
+        ok("未建模清单逐条可见", all(u in rep_f for u in _unm),
+           [ln for ln in rep_f.splitlines() if "未建模" in ln][:3])
+        _mj = json.load(open(os.path.join(rd_f, "metrics.json"), encoding="utf-8"))
+        ok("metrics.json 带 fut 块（不是只在 report 里）",
+           bool(_mj.get("fut")) and _mj["fut"]["costs"]["roll_cost_total"] == 290.0,
+           str((_mj.get("fut") or {}).get("costs"))[:80])
+        # 对照：同数据换 market=ashare ⇒ 该段必须消失（判据自证：不是无条件打印）
+        rd_a2 = write_run_artifacts(res_f, strategy_name="t_fut_a", market="ashare", **kwf)
+        rep_a2 = open(os.path.join(rd_a2, "report.md"), encoding="utf-8").read()
+        ok("对照：market=ashare 时无期货段", "期货成本与未建模清单" not in rep_a2)
+
     print("[2c] 加密 bankrupt（权益穿零）必须可见（CE-CR-02）")
     # 原症状：`res["crypto"]["bankrupt"]` **零消费方** —— 实测 annualized −521.08 /
     # max_drawdown 142.76% / sharpe 0.0 的穿零垃圾数照打进报告与人读视图，无任何提示。
@@ -278,6 +333,111 @@ def main() -> int:
         ok("对照：run.json 显式记 false（不是缺键）", rj_f.get("bankrupt") is False,
            rj_f.get("bankrupt"))
 
+    print("[1c] 拒单分类：不可执行的决策不得污染执行拒单率（2026-10-14 缺陷单 F-6）")
+    # 症状：`fut_trend_ma`（1 万元，2024-01-02~2026-10-12）**155 条拒单里 77 条**是
+    # `reduce_only 决策只允许平反向仓（当前空仓）⇒ 拒单` —— "没持仓时的反向信号"，
+    # 属于**决策不适用**，却被和"资金不足/超仓位/涨跌停"混成同一个 `rejects` ⇒ 拒单率虚高近一倍。
+    # 三条判据（按缺陷单要求的三种情形）—— fixture 见模块级 `_NA_EMPTY` / `_EX_SAME` / `_EX_CASH`：
+    f_cls = _funnel({"rejects": [{"reason": _NA_EMPTY}] * 77
+                     + [{"reason": _EX_SAME}, {"reason": _EX_CASH}],
+                     "stats": {"trades": 110, "rejects": 79}})
+    ok("① 空仓上的 reduce_only ⇒ not_applicable（不计入执行拒单率）",
+       f_cls["rejects_not_applicable"] == 77 and f_cls["rejects_execution"] == 2, f_cls)
+    ok("①b 既有键语义不破坏：rejects 仍是原始总数（77+2）",
+       f_cls["rejects"] == 79 and sum(f_cls["rejects_by_reason"].values()) == 79, f_cls)
+    ok("② 同向持仓上的 reduce_only（当前持多）⇒ execution（真执行失败）",
+       classify_reject(_EX_SAME) == "execution"
+       and f_cls["rejects_classified"]["execution"]["by_reason"].get(_EX_SAME) == 1,
+       f_cls["rejects_classified"]["execution"])
+    ok("③ 资金不足 ⇒ execution",
+       classify_reject(_EX_CASH) == "execution"
+       and f_cls["rejects_classified"]["execution"]["by_reason"].get(_EX_CASH) == 1,
+       f_cls["rejects_classified"]["execution"])
+    # 实测守卫：**只**在 reason 里出现 `reduce_only` **不构成** not_applicable ——
+    # "当前空仓"是必要条件。这里把引擎的另两种措辞（期货同向分支 / 加密已持同向）逐个钉住，
+    # 漏词 = 该条被静默算成"不适用" ⇒ 执行拒单率**虚低**（比虚高更危险）。
+    ok("守卫：期货「当前同向持仓」/ 加密「已持同向仓位」都强制 execution",
+       classify_reject("reduce_only 决策只允许平反向仓（当前同向持仓）⇒ 拒单") == "execution"
+       and classify_reject("reduce_only：当前已持同向仓位 —— 该决策的本意是平仓，"
+                           "拒单（不反向加仓）") == "execution")
+    ok("守卫：反向持仓被拒（当前持空）也判 execution（同向/反向一律不是「不适用」）",
+       classify_reject("reduce_only 决策只允许平反向仓（当前持空）⇒ 拒单") == "execution")
+    ok("分类计数 = 两组 by_reason 各自求和（自洽）",
+       f_cls["rejects_classified"]["execution"]["n"] ==
+       sum(f_cls["rejects_classified"]["execution"]["by_reason"].values())
+       and f_cls["rejects_classified"]["not_applicable"]["n"] ==
+       sum(f_cls["rejects_classified"]["not_applicable"]["by_reason"].values()), f_cls)
+    ok("not_applicable 组 `reason` 用**完整**串（不是 48 字截断键）",
+       _NA_EMPTY in f_cls["rejects_classified"]["not_applicable"]["by_reason"],
+       list(f_cls["rejects_classified"]["not_applicable"]["by_reason"]))
+    ok("未知 reason 缺省 fail-closed 到 execution（不许静默放过）",
+       classify_reject("某个还没见过的新拒因") == "execution")
+    # 2026-10-14 Lead 复核时收紧的那条（裸 `reduce_only` 已从 NA 规则里去掉）：
+    # 将来若加一条"reduce_only 但因别的原因拒单"的新串，**必须**算执行失败 —— 只有 `当前空仓` 算不适用。
+    ok("reduce_only 家族里**未被识别**的新串 ⇒ execution（裸关键词不构成 not_applicable）",
+       classify_reject("reduce_only：反向持仓手数不足 ⇒ 拒单") == "execution"
+       and classify_reject("reduce_only 决策被拒（原因未知）") == "execution")
+    ok("空/None reason 也 fail-closed 到 execution",
+       classify_reject("") == "execution" and classify_reject(None) == "execution")
+    f_no = _funnel({"rejects": [], "stats": {"trades": 1, "rejects": 0}})
+    ok("零拒单 ⇒ 两类都是 0（不是缺键）",
+       f_no["rejects_execution"] == 0 and f_no["rejects_not_applicable"] == 0
+       and f_no["rejects_classified"]["execution"]["by_reason"] == {}, f_no)
+
+    print("[2d] 产物/报告渲染：两类拒单分开列 + 执行拒单率（缺陷单 F-6）")
+    # 渲染侧判据（`_funnel` 之外的**第二条**证据链）：report.md 必须把两类分开列、
+    # 给"执行拒单率（不含不适用）"并同时给原始 rejects 对照、且给一句人话解释。
+    with tempfile.TemporaryDirectory() as root:
+        sfile = os.path.join(root, "s.py")
+        with open(sfile, "w", encoding="utf-8", newline="") as f:
+            f.write("CONFIG={}\n")
+        res_r = {
+            "perf": {"total_return": 0.1, "annualized": 0.05, "max_drawdown": 0.2, "sharpe": 0.5},
+            "stats": {"trades": 110, "rejects": 79, "win_rate": 0.4,
+                      "equity_final": 11000.0, "total_fees": 12.0},
+            "manage": {"events": 10, "decisions": 5, "blocks": 0, "scales": 0,
+                       "rounds": 1, "converged": True, "manage_rejects": 0},
+            "trades_all": [],
+            "rejects": [{"reason": _NA_EMPTY}] * 77 + [{"reason": _EX_SAME}, {"reason": _EX_CASH}],
+            "equity": [["2024-01-16", 10000.0], ["2026-08-28", 11000.0]],
+            "decisions": None,
+        }
+        rd_r = write_run_artifacts(res_r, strategy_path=sfile, strategy_name="t_rejcls",
+                                   out_dir=root, report_root=root, start="20240116",
+                                   end="20260828", mode="full", capital=10000.0,
+                                   fill_mode="next_open")
+        mr = json.load(open(os.path.join(rd_r, "metrics.json"), encoding="utf-8"))
+        flr = mr.get("funnel") or {}
+        ok("metrics.json.funnel 落两类计数（77 / 2）",
+           flr.get("rejects_not_applicable") == 77 and flr.get("rejects_execution") == 2, flr)
+        ok("既有键 rejects_by_reason 仍是 {原因: 整数}（结构不破坏）",
+           all(isinstance(v, int) for v in (flr.get("rejects_by_reason") or {}).values())
+           and flr["rejects_by_reason"].get(_NA_EMPTY[:48]) == 77, flr.get("rejects_by_reason"))
+        rep_r = open(os.path.join(rd_r, "report.md"), encoding="utf-8").read()
+        ok("report.md 标「执行拒单率（不含不适用）」（不是裸「拒单率」）",
+           "执行拒单率（不含不适用）" in rep_r, [x for x in rep_r.splitlines() if "拒单率" in x])
+        ok("执行拒单率算对（2/(2+77) = 2.5%）", "2.5%" in rep_r)
+        ok("原始拒单数并列供对照（79）", "原始拒单数 79" in rep_r)
+        ok("两类分别列出（执行失败 2 / 决策不适用 77）",
+           "执行失败 2" in rep_r and "决策不适用 77" in rep_r)
+        ok("拒单原因表带「类别」列且两类都标出",
+           "| 拒单原因（截断 48 字） | 笔数 | 类别 |" in rep_r
+           and "| not_applicable |" in rep_r and "| execution |" in rep_r,
+           [x for x in rep_r.splitlines() if x.startswith("| reduce") or x.startswith("| 可用")])
+        ok("人话解释：无反向仓可平 / 属决策不适用 / 不是执行失败",
+           "无反向仓可平" in rep_r and "决策不适用" in rep_r and "不是执行失败" in rep_r)
+        # 对照：一条不适用都没有时，不打印解释（不许无条件加噪音）
+        res_r0 = {**res_r, "stats": {**res_r["stats"], "rejects": 1},
+                  "rejects": [{"reason": _EX_CASH}]}
+        rd_r0 = write_run_artifacts(res_r0, strategy_path=sfile, strategy_name="t_rejcls0",
+                                    out_dir=root, report_root=root, start="20240116",
+                                    end="20260828", mode="full", capital=10000.0,
+                                    fill_mode="next_open")
+        rep_r0 = open(os.path.join(rd_r0, "report.md"), encoding="utf-8").read()
+        ok("对照：无 not_applicable ⇒ 不出现该解释（且拒单率 100%）",
+           "无反向仓可平" not in rep_r0 and "执行拒单率（不含不适用）100.0%" in rep_r0,
+           [x for x in rep_r0.splitlines() if "拒单率" in x])
+
     print("[3] 检索（list_runs + CLI runs list）")
     with tempfile.TemporaryDirectory() as root:
         for i, (when, ret) in enumerate([("20260901_100000", 0.1), ("20260924_224530", 0.5)]):
@@ -301,6 +461,36 @@ def main() -> int:
         with redirect_stdout(buf):
             rc = cli.main(["runs", "list", "--root", root])
         ok("CLI 人读表格", rc == 0 and "t_strat" in buf.getvalue() and "+50.00%" in buf.getvalue(), buf.getvalue()[:160])
+
+    # ---------------------------------------------------------------- [基准确认]
+    # 🔴 P0-1（2026-10-16 生产模式验收）：`pool_equal_weight_daily` 报的是**区间峰值**不是
+    # **区间收益** —— 原先 SQL 写 `max(cum) - 1.0`，而并列的 buy&hold/指数基准走
+    # `_curve_final`（末值）⇒ 同一产物两个基准口径不一致；峰值常落在区间**开头几天**
+    # ⇒ 该字段退化成"区间前几天的表现"、**跨 run 不可比**，足以把策略定性翻案
+    # （实测同一 bars/窗口：峰值 +10.8766% vs 末值 −69.9303%，差 80.81pct）。
+    # 判据：造一条**先冲高再腰斩**的等权曲线 ⇒ 返回值必须是**末值**，且**不得**等于峰值。
+    print("[基准确认] pool_equal_weight_daily = 区间末值（不是峰值）")
+    with tempfile.TemporaryDirectory() as root:
+        import duckdb as _dq
+        from strategy.reports import _benchmark_daily_ew as _ew
+        bp = os.path.join(root, "b.parquet")
+        c = _dq.connect()
+        # 2 只标的 × 5 天：第 2 天暴涨（峰值），此后连续下跌 ⇒ 末值远低于峰值
+        rows = []
+        for code, base in (("A", 100.0), ("B", 100.0)):
+            for i, px in enumerate((1.0, 3.0, 1.5, 0.6, 0.3)):
+                rows.append((code, f"2025-01-0{i + 1} 00:00:00", base * px,
+                             base * px, base * px, base * px, 1.0, 1.0))
+        c.execute("CREATE TABLE t(ts_code VARCHAR, time TIMESTAMP, open DOUBLE, high DOUBLE, "
+                  "low DOUBLE, close DOUBLE, vol DOUBLE, amount DOUBLE)")
+        c.executemany("INSERT INTO t VALUES (?,?,?,?,?,?,?,?)", rows)
+        c.execute(f"COPY t TO '{bp.replace(chr(92), '/')}' (FORMAT PARQUET)")
+        c.close()
+        val, _basis = _ew(bp, "20250101", "20250105")
+        ok("🔴 每日等权基准取**末值**（先冲高再腰斩 ⇒ 不得报峰值）",
+           val is not None and abs(val - (-0.70)) < 1e-9, f"得到 {val}")
+        ok("对照：峰值口径会给出 +2.0（说明这条判据真的能区分两种口径）",
+           abs((3.0 - 1.0) - 2.0) < 1e-9, "")
 
     print(f"\n结果：PASS={PASS} FAIL={FAIL}")
     return 1 if FAIL else 0

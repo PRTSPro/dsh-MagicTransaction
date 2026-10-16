@@ -349,5 +349,211 @@ ok("bars 带 `is_main` 列（换月判据的正本）", "is_main" in _cols9, str
 ok("bars 仍带 `in_universe` 列（可交易集合＝主力∪次主力，语义未变）",
    "in_universe" in _cols9, str(_cols9))
 
+# ---------------------------------------------------------------------------
+# == 10. 换月价差 `roll_gap`（2026-10-14 缺陷单 F-3 ②）==
+# ---------------------------------------------------------------------------
+# 为什么单列一节：这是**唯一**一处把"主力连续码拼接点的假收益"改回真值的记账，
+# 而它出错的方式**全是静默的** —— 记 0 / 记两次（1m 下一个换月日几十根 bar）/
+# 符号记反 / 缺列时行为变了。四条都要有钉子，且金额必须**可手算**。
+print("== 10. 换月价差 roll_gap（合成 fixture + 真 exe）==")
+import shutil as _sh3                                            # noqa: E402
+_ROLL = TMP / "roll"
+_sh3.rmtree(_ROLL, ignore_errors=True)
+_ROLL.mkdir(parents=True, exist_ok=True)
+
+
+def _mkpq(path: Path, cols: str, rows: list) -> str:
+    c = duckdb.connect()
+    c.execute(f"COPY (SELECT * FROM (VALUES {','.join(f'({r})' for r in rows)}) "
+              f"AS v({cols})) TO '{path.as_posix()}' (FORMAT PARQUET)")
+    c.close()
+    return str(path)
+
+
+def _run_fut(bars: str, dec: str, specs: str, extra: list | None = None):
+    cmd = [str(EXE), "backtest", "--market", "fut", "--bars", bars, "--decisions", dec,
+           "--specs", specs, "--capital", "10000", "--slippage-ticks", "0", "--json"] \
+        + list(extra or [])
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                       errors="replace")
+    o = json.loads(r.stdout) if r.stdout.strip().startswith("{") else {}
+    return r, (o.get("data", o) or {})
+
+
+# 合成场景（乘数 10 / tick 1 / 保证金 10% / 开平各 1 元/手 / 滑点 0 / 本金 10000）：
+#   · D1 09:00 决策 → 09:01 开盘 3000 成交 ⇒ 手续费 1，现金 9999
+#   · D2 首根 bar 带 roll_gap = +29 ⇒ 记账 = 29 × 1 手 × 乘数 10 = **290**
+#     （D2 收盘 3029：序列里那 +29 是**假收益**，真滚动持仓赚不到）
+#   ⇒ 关：权益 = 9999 + 290 = 10289（假收益留在账上）；开：9999 − 290 + 290 = **9999**
+_BCOLS = "ts_code, time, trading_day, open, high, low, close, vol, roll_gap"
+_DEC = ["'T1.X','2026-10-13 09:00:00','buy',1,NULL,false,0"]
+_SPECS = ["'T1.X',10.0,1.0,0.10,1.0,1.0,NULL,'by_lot'"]
+_SPECS_P = _mkpq(_ROLL / "specs.parquet",
+                 "symbol, multiplier, price_tick, margin_rate, fee_open, fee_close, "
+                 "fee_close_today, fee_mode", _SPECS)
+_DEC_P = _mkpq(_ROLL / "decisions.parquet",
+               "ts_code, time, action, qty, frac, reduce_only, step", _DEC)
+_ROWS_D1 = [
+    "'T1.X','2026-10-13 09:00:00','20261013',3000.0,3000.0,3000.0,3000.0,1.0,0.0",
+    "'T1.X','2026-10-13 09:01:00','20261013',3000.0,3000.0,3000.0,3000.0,1.0,0.0",
+]
+_ROWS_D2 = [
+    "'T1.X','2026-10-14 09:00:00','20261014',3029.0,3029.0,3029.0,3029.0,1.0,{g}",
+    "'T1.X','2026-10-14 09:01:00','20261014',3029.0,3029.0,3029.0,3029.0,1.0,{g}",
+]
+_B_GAP = _mkpq(_ROLL / "bars_gap.parquet", _BCOLS,
+               _ROWS_D1 + [r.format(g="29.0") for r in _ROWS_D2])
+_B_ZERO = _mkpq(_ROLL / "bars_zero.parquet", _BCOLS,
+                _ROWS_D1 + [r.format(g="0.0") for r in _ROWS_D2])
+# 没有 roll_gap 列的 bars（= 加这一列之前的形态，含 in_universe）
+_B_NOCOL = _mkpq(_ROLL / "bars_nocol.parquet",
+                 "ts_code, time, trading_day, open, high, low, close, vol, in_universe",
+                 [r.rsplit(",", 1)[0] + ",true"
+                  for r in _ROWS_D1 + [x.format(g="29.0") for x in _ROWS_D2]])
+
+
+def _eq(o: dict) -> float:
+    return float(o["equity"][-1][1])          # 权益行 = (交易日, 权益, 现金, 保证金, 浮盈)
+
+
+_r_on, _o_on = _run_fut(_B_GAP, _DEC_P, _SPECS_P)
+_r_off, _o_off = _run_fut(_B_GAP, _DEC_P, _SPECS_P, ["--roll-cost", "off"])
+ok("缺省 = roll cost **on**（回显 `fut.costs.roll_cost` True）",
+   _o_on.get("fut", {}).get("costs", {}).get("roll_cost") is True,
+   str(_o_on.get("fut", {}).get("costs")))
+ok("`--roll-cost off` 被接受并回显 False",
+   _o_off.get("fut", {}).get("costs", {}).get("roll_cost") is False,
+   str(_o_off.get("fut", {}).get("costs")))
+ok("开启时期末权益 = 9999（= 1 万 − 手续费 1，假收益被抵消）",
+   abs(_eq(_o_on) - 9999.0) < 1e-6, f"{_eq(_o_on)}")
+ok("关闭时期末权益 = 10289（= 9999 + 假收益 290）",
+   abs(_eq(_o_off) - 10289.0) < 1e-6, f"{_eq(_o_off)}")
+ok("**开/关差异恰 = gap 29 × 手 1 × 乘数 10 = 290**",
+   abs((_eq(_o_off) - _eq(_o_on)) - 290.0) < 1e-6,
+   f"off={_eq(_o_off)} on={_eq(_o_on)} 差={_eq(_o_off) - _eq(_o_on)}")
+ok("记账额回显 `roll_cost_total` = 290 且事件数 = 1",
+   abs(float(_o_on["fut"]["costs"]["roll_cost_total"]) - 290.0) < 1e-6
+   and int(_o_on["fut"]["costs"]["roll_events"]) == 1,
+   str(_o_on["fut"]["costs"]))
+# 空仓方向相反（合成：sell 1 手）
+_DEC_S = _mkpq(_ROLL / "dec_sell.parquet",
+               "ts_code, time, action, qty, frac, reduce_only, step",
+               ["'T1.X','2026-10-13 09:00:00','sell',1,NULL,false,0"])
+_s_on = _run_fut(_B_GAP, _DEC_S, _SPECS_P)[1]
+_s_off = _run_fut(_B_GAP, _DEC_S, _SPECS_P, ["--roll-cost", "off"])[1]
+ok("空仓符号相反：开启后权益比关闭**多** 290",
+   abs((_eq(_s_on) - _eq(_s_off)) - 290.0) < 1e-6,
+   f"on={_eq(_s_on)} off={_eq(_s_off)}")
+ok("空仓记账额 = −290（negative ⇒ 反向展期把少给的收益加回来）",
+   abs(float(_s_on["fut"]["costs"]["roll_cost_total"]) + 290.0) < 1e-6,
+   str(_s_on["fut"]["costs"]))
+# 反向对照：roll_gap = 0 ⇒ 开与关**逐位相同**
+_z_on = _run_fut(_B_ZERO, _DEC_P, _SPECS_P)[1]
+_z_off = _run_fut(_B_ZERO, _DEC_P, _SPECS_P, ["--roll-cost", "off"])[1]
+_key = lambda o: json.dumps([o["perf"], o["stats"], o["trades"], o["equity"],
+                             o["fut"]["costs"]["roll_cost_total"]], sort_keys=True)
+ok("roll_gap = 0 ⇒ 开与关**逐位相同**（含绩效/成交/权益）", _key(_z_on) == _key(_z_off),
+   "逐位不同 ⇒ 改动破坏了缺省等价")
+# 连列都没有 ⇒ 同样逐位相同（= 加这一列之前的形态）
+_n_on = _run_fut(_B_NOCOL, _DEC_P, _SPECS_P)[1]
+_n_off = _run_fut(_B_NOCOL, _DEC_P, _SPECS_P, ["--roll-cost", "off"])[1]
+ok("bars **无 roll_gap 列** ⇒ 开与关逐位相同（旧 bars 行为不变）",
+   _key(_n_on) == _key(_n_off), "逐位不同 ⇒ 违反口径铁律")
+# 旗标本身 fail-closed（不做静默降级）
+_rbad = subprocess.run([str(EXE), "backtest", "--market", "fut", "--bars", _B_GAP,
+                        "--decisions", _DEC_P, "--specs", _SPECS_P,
+                        "--roll-cost", "yes", "--json"],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+ok("`--roll-cost yes` 拒跑（只认 on|off，不静默按缺省）",
+   _rbad.returncode != 0 and "on|off" in (_rbad.stdout + _rbad.stderr),
+   f"rc={_rbad.returncode} {(_rbad.stdout + _rbad.stderr)[:160]}")
+_rx = subprocess.run([str(EXE), "backtest", "--market", "crypto", "--bars", _B_GAP,
+                      "--decisions", _DEC_P, "--roll-cost", "off", "--json"],
+                     capture_output=True, text=True, encoding="utf-8", errors="replace")
+ok("异域 `--market crypto --roll-cost off` 拒跑（不许静默忽略）",
+   _rx.returncode != 0 and "--roll-cost" in (_rx.stdout + _rx.stderr),
+   f"rc={_rx.returncode} {(_rx.stdout + _rx.stderr)[:160]}")
+
+# ---------------------------------------------------------------------------
+# == 11. 装配层：真库 `roll_gap`（C0.DCE 的真实拼接点）==
+# ---------------------------------------------------------------------------
+# 真数据事实（2026-10-14 实测，只读 ducklake_fut）：
+#   · `fut_main` 在 10-13/10-14 两行**都是** C2701（OI 于 10-12 收盘反超）⇒ 逐日 diff 看不到换月；
+#   · 而连续码 C0.CZCE **10-14 才真拼接**：10-13 日末 2195 == C2611、10-14 日末 2216 == C2701。
+#   ⇒ 判据用**独立路径复算** gap = close(C2701,10-13) − close(C2611,10-13) = 2224 − 2195 = +29，
+#     与装配产物比对（把装配 SQL 里的 roll_gap 去掉 ⇒ 这两条必红 = 有牙口）。
+print("== 11. 装配层 roll_gap（真库 C0.DCE 拼接点）==")
+_ASM = TMP / "roll_asm"
+_sh3.rmtree(_ASM, ignore_errors=True)
+_c0, _c0meta = materialize_bars_fut(
+    _strat(["fut:C0.DCE"], ("20240101", "20261014")), _ASM, freq="1d")
+_c = duckdb.connect()
+_c0cols = [r[0] for r in _c.execute(
+    f"DESCRIBE SELECT * FROM read_parquet('{Path(_c0).as_posix()}')").fetchall()]
+ok("bars 带 `roll_gap` 列", "roll_gap" in _c0cols, str(_c0cols))
+_rg = _c.execute(f"""SELECT trading_day, roll_gap, close FROM read_parquet(
+    '{Path(_c0).as_posix()}') WHERE roll_gap <> 0 ORDER BY trading_day""").fetchall()
+ok("C0.DCE 有且仅有 1 个换月 bar（20261014）",
+   len(_rg) == 1 and _rg[0][0] == "20261014", str(_rg))
+# 独立复算：**不复用装配 SQL**（目录直接读 `fut_kline`），所以装配里那一列被删掉时
+# 这里照样算出 29 ⇒ 下面的断言必红（= 判据有牙口的构造前提）。
+from strategy import dblink as _dblk                              # noqa: E402
+_cf = duckdb.connect()
+_dblk.attach_fut(_cf)
+_exp = _cf.execute("""
+    SELECT (SELECT close FROM fut.fut_kline WHERE symbol='C2701.DCE' AND freq='1d'
+              AND trading_day=DATE '2026-10-13')
+         - (SELECT close FROM fut.fut_kline WHERE symbol='C2611.DCE' AND freq='1d'
+              AND trading_day=DATE '2026-10-13')""").fetchone()[0]
+_cf.close()
+ok(f"roll_gap = 新码(2224) − 旧码(2195) = {_exp}（独立复算，非自证）",
+   bool(_rg) and abs(_rg[0][1] - _exp) < 1e-9, f"{_rg} vs 复算 {_exp}")
+ok("真实合约恒 0（C 无拼接 = 0 行）—— 与连续码判据同源",
+   _c.execute(f"""SELECT count(*) FROM read_parquet('{Path(_c0).as_posix()}')
+                  WHERE roll_gap IS NULL""").fetchone()[0] == 0)
+ok("meta['roll'] 回显口径与覆盖度（model=拼接点实测）",
+   _c0meta["roll"]["model"] == "splice_verified" and _c0meta["roll"]["bars"] == len(_rg),
+   str(_c0meta.get("roll")))
+# 反例对照（**口径的证据**）：PB0.SHFE 的 fut_main 换月日 = 10-14，但连续码当天**没拼接**
+# （逐根仍等 PB2611）⇒ 实测口径下**不该**产生换月 bar。若改回"按 fut_main diff 收"，
+# 这里会冒出一个假成本（本仓 2026-10-14 实测：PB2611=16280 / PB2612=16165 / 序列=16280）。
+_pb, _pbmeta = materialize_bars_fut(
+    _strat(["fut:PB0.SHFE"], ("20261001", "20261014")), _ASM, freq="5m",
+    spec_override={"PB": {"price_tick": 5.0, "fee_mode": "by_lot",
+                          "fee_open": 3.0, "fee_close": 3.0, "fee_close_today": 0.0}})
+_pbrg = duckdb.connect().execute(f"""SELECT count(*) FROM read_parquet(
+    '{Path(_pb).as_posix()}') WHERE roll_gap <> 0""").fetchone()[0]
+ok("PB0.SHFE（fut_main 换月但序列未拼接）**无**换月 bar ⇒ 不产生假成本",
+   _pbrg == 0, f"{_pbrg} 个（口径若退化成 fut_main diff 就会 ≥1）")
+
+# ---------------------------------------------------------------------------
+# == 12. `unmodeled` 按市场分派（F-3 ①）==
+# ---------------------------------------------------------------------------
+# 缺陷原文：A 股/ETF 的清单里写着"精确涨跌幅限制（10/20/20/30% 板块规则 + 新股前 5 日
+# 不设限）"，而它曾被原样挂在**期货/ETF** 面板上 ⇒ 错误信息进研究报告。
+# 这里双向钉住：A 股清单**逐字仍含**它自己的条目、且**不含**期货条目；
+# 期货清单**不含**任何 A 股制度条目、且**写清涨跌停为什么**未建模。
+print("== 12. unmodeled 按市场分派 ==")
+_alpha = Path(r"E:\A-data\scripts\md_tools\src\alpha_panel.rs").read_text(encoding="utf-8")
+_ablk = _alpha.split("pub const UNMODELED: &[&str] = &[", 1)[1].split("];", 1)[0]
+ok("A 股/ETF 清单仍含其专属条目（10/20/20/30% + 新股，逐字未变）",
+   "10/20/20/30%" in _ablk and "新股" in _ablk)
+ok("A 股/ETF 清单**不含**期货条目（换月/展期/整手保证金/主力连续）",
+   not any(k in _ablk for k in ("换月", "展期", "roll", "整手", "主力连续")),
+   _ablk[:200])
+_u = "\n".join(_o_on["fut"]["unmodeled"])
+ok("期货清单**不含** A 股制度条目（新股 / 10-20-30 板块规则 / ST / 行业中性）",
+   not any(k in _u for k in ("新股", "10/20/20/30", "ST 状态", "行业中性")), _u[:200])
+ok("期货清单写清涨跌停**为什么**未建模（逐日涨跌停价 + 只有当日快照）",
+   "涨跌停" in _u and "当日快照" in _u, _u[:200])
+ok("期货清单回显换月价差生效状态", "换月价差" in _u, _u[:200])
+_u_off = "\n".join(_o_off["fut"]["unmodeled"])
+ok("关闭换月价差时清单改为「未建模」并点名旗标",
+   "换月价差" in _u_off and "未建模" in _u_off and "--roll-cost off" in _u_off,
+   _u_off[:200])
+_u_no = "\n".join(_n_on["fut"]["unmodeled"])
+ok("bars 无 roll_gap 列时清单点名是列的问题（不是沉默）",
+   "roll_gap" in _u_no and "未建模" in _u_no, _u_no[:200])
+
 print(f"\n结果：PASS={PASS} FAIL={FAIL}")
 sys.exit(1 if FAIL else 0)

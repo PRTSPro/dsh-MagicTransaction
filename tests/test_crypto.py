@@ -16,6 +16,15 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+# 🔴 stdout/stderr 强制 UTF-8（2026-10-16）：本套件的判据描述里有 🔴 等非 GBK 字符，
+# 而**单独**跑（不经 run_all.py 的 PYTHONIOENCODING=utf-8）时 Windows 管道默认 GBK
+# ⇒ `UnicodeEncodeError` 直接崩在打印上（测试真绿却 rc=1）。与 run_all.py 同款处理。
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+    except Exception:  # noqa: BLE001
+        pass
+
 sys.path.insert(0, r"E:\A-data\apps")
 
 from strategy.errors import BadArgs  # noqa: E402
@@ -124,6 +133,265 @@ def _flip_two_legs() -> None:
        [r[1] for r in rows] == ['sig:open', 'sig:close', 'sig:open'], [r[1] for r in rows])
 
 
+def _derived_cols() -> None:
+    r"""加密源派生列（`funding_3d`/`funding_last`/`funding_n`/`age_bars`/`qv_pct`）。
+
+    **这条判据要能变红**（缺陷单 CRYPTO-SRC-FUNDING-01 §5），四条牙：
+      ① **前视（数据层）**：扰动**未来**的 funding 行 → 早于扰动点的列值必须**逐位不变**；
+         并带**负对照**（扰动点之后必须**有变**，否则说明扰动根本没生效 —— 那种"恒绿"的
+         测试等于没测）；
+      ② **对拍**：与一份**独立写法**的手写 SQL 比（日聚合 + range join 为参考；
+         实现是 asof + 窗口 row_number）——`funding_n`/`funding_last`/`age_bars` **逐位相等**，
+         `funding_3d` 相差 ≤1e-15（**浮点求和顺序不同 ⇒ 严格逐位不可得**：实测两式差
+         ≤1.8e-18，见对拍记录；选品只取决于**序**，不取决于 ulp）；
+      ③ **前视（信号层）**：拿**真策略**（`crypto_funding_short`）跑两遍决策序列，
+         早于扰动点的决策必须逐位不变；
+      ④ **关开关**：不开 `crypto_columns` 时列契约与旧版完全一致，且产物 **sha256 与冻结
+         基线相等**（既有 run 逐位不变）。
+    """
+    import duckdb
+    import pandas as pd
+
+    from strategy.sources import (CRYPTO_OPT_COLS, _crypto_cols_sql,  # noqa: PLC0415
+                                  crypto_opt_cols, materialize_bars_crypto)
+
+    # ---- 5c.1 声明解析（不连库；fail-closed 不许静默忽略拼错）----
+    ok("解析：None/空 = 不开", crypto_opt_cols(None) == [] and crypto_opt_cols("") == [])
+    ok("解析：字符串/列表/去重/大小写",
+       crypto_opt_cols(" Funding_3D , qv_pct ") == ["funding_3d", "qv_pct"]
+       and crypto_opt_cols(["funding_5d", "age_bars", "funding_5d"]) == ["funding_5d", "age_bars"],
+       crypto_opt_cols(["funding_5d", "age_bars", "funding_5d"]))
+    expect_bad("未知列名 → 报错（不静默忽略）",
+               lambda: crypto_opt_cols(["funding_3d", "funding_typo"]), "未知的加密派生列")
+    expect_bad("funding_0d → 报错", lambda: crypto_opt_cols("funding_0d"), "1~")
+    expect_bad("funding_999d → 报错", lambda: crypto_opt_cols("funding_99d"), "1~")
+    expect_bad("funding_n 缺窗口声明 → 报错（不给隐式默认）",
+               lambda: crypto_opt_cols(["funding_n"]), "同时声明")
+    ok("固定列名清单不为空（防「改了名字测试还绿」）", len(CRYPTO_OPT_COLS) == 4, CRYPTO_OPT_COLS)
+
+    # ---- 5c.2 开列装配（真库）----
+    SYMS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "ADAUSDT", "DOGEUSDT",
+            "LINKUSDT", "BNBUSDT", "LTCUSDT", "AVAXUSDT", "SUIUSDT", "1000PEPEUSDT"]
+    COLS = ["funding_3d", "funding_last", "funding_n", "age_bars", "qv_pct"]
+    P0, P1 = "20250101", "20261015"
+    T0, T1 = "2025-01-01 00:00:00", "2026-10-15 23:59:59"
+    OUT = TMP / "dcols"
+    st = _Strat(period=[P0, P1], universe=["crypto:" + ",".join(SYMS)], crypto_columns=COLS)
+    bars, meta = materialize_bars_crypto(st, OUT, freq="1d")
+    df = pd.read_parquet(bars)
+    ok("派生列全部到位 + meta 记账", meta.get("extra_cols") == COLS and all(
+        c in df.columns for c in COLS), (meta.get("extra_cols"), list(df.columns)[-6:]))
+    ok("原 15 列契约未被破坏（派生列是**追加**，不是替换）",
+       list(df.columns)[:15] == ["ts_code", "time", "d8", "open", "high", "low", "close",
+                                 "raw_open", "raw_high", "raw_low", "raw_close", "close_raw",
+                                 "adj_factor", "vol", "amount"], list(df.columns)[:16])
+
+    con = duckdb.connect(":memory:")
+    try:
+        from strategy import dblink
+        dblink.attach_crypto(con)
+        sym_lit = ",".join("'" + s + "'" for s in SYMS)
+
+        # ---- 5c.3 对拍（独立写法：日聚合 + 全量 range join）----
+        ref = con.execute(f"""
+        WITH k AS (SELECT symbol, ts, ts + INTERVAL '1 day' AS cut,
+                          ts + INTERVAL '1 day' - INTERVAL '3 days' AS cut_lo
+                   FROM crypto.kline WHERE freq='1d' AND symbol IN ({sym_lit})
+                     AND ts BETWEEN TIMESTAMP '{T0}' AND TIMESTAMP '{T1}'),
+        f AS (SELECT symbol, funding_time, funding_rate FROM crypto.funding
+              WHERE symbol IN ({sym_lit})),
+        fr AS (SELECT symbol, CAST(funding_time AS DATE) d, sum(funding_rate) r_day,
+                      count(*) n_day, arg_max(funding_rate, funding_time) rate_last
+               FROM crypto.funding WHERE symbol IN ({sym_lit}) GROUP BY 1,2),
+        win AS (   -- 窗口内逐笔（range join），只求和窗口里的那几笔
+          SELECT k.symbol, k.ts, sum(f.funding_rate) s, count(*) n
+          FROM k JOIN f ON f.symbol=k.symbol
+            AND f.funding_time >= k.cut_lo AND f.funding_time < k.cut
+          GROUP BY 1,2),
+        fl AS (    -- funding_last：先取"窗口内最后一笔的时刻"，再按时刻回查费率
+          SELECT k.symbol, k.ts, max(f.funding_time) t_last
+          FROM k JOIN f ON f.symbol=k.symbol AND f.funding_time < k.cut
+          GROUP BY 1,2),
+        fmin AS (SELECT symbol, min(funding_time) t_first FROM crypto.funding
+                 WHERE symbol IN ({sym_lit}) GROUP BY 1),
+        base AS (SELECT symbol, count(*) n_before FROM crypto.kline
+                 WHERE freq='1d' AND symbol IN ({sym_lit}) AND ts < TIMESTAMP '{T0}'
+                 GROUP BY 1),
+        q AS (SELECT symbol, ts, avg(quote_volume) OVER (
+                       PARTITION BY symbol ORDER BY ts
+                       ROWS BETWEEN 19 PRECEDING AND CURRENT ROW) AS qv20
+              FROM crypto.kline WHERE freq='1d' AND symbol IN ({sym_lit})
+                AND ts >= TIMESTAMP '{T0}' - INTERVAL '19 days' AND ts <= TIMESTAMP '{T1}'),
+        qr AS (SELECT a.symbol, a.ts, a.qv20,
+                      (SELECT count(*) FROM q b WHERE b.ts=a.ts AND b.qv20 IS NOT NULL
+                         AND b.qv20 <= a.qv20) AS rk,
+                      (SELECT count(*) FROM q b WHERE b.ts=a.ts AND b.qv20 IS NOT NULL) AS nk
+               FROM q a)
+        SELECT k.symbol AS ts_code, k.ts AS time,
+               CASE WHEN k.cut_lo < fmin.t_first OR fmin.t_first IS NULL THEN NULL
+                    ELSE coalesce(win.s, 0.0) END AS funding_3d_ref,
+               CASE WHEN k.cut_lo < fmin.t_first OR fmin.t_first IS NULL THEN NULL
+                    ELSE coalesce(win.n, 0) END AS funding_n_ref,
+               f2.funding_rate AS funding_last_ref,
+               coalesce(base.n_before, 0) + row_number() OVER (
+                   PARTITION BY k.symbol ORDER BY k.ts) AS age_ref,
+               CASE WHEN qr.qv20 IS NULL THEN NULL ELSE qr.rk::DOUBLE / qr.nk END AS qv_pct_ref
+        FROM k
+        LEFT JOIN win  ON win.symbol=k.symbol AND win.ts=k.ts
+        LEFT JOIN fl   ON fl.symbol=k.symbol  AND fl.ts=k.ts
+        LEFT JOIN f f2 ON f2.symbol=fl.symbol AND f2.funding_time=fl.t_last
+        LEFT JOIN fmin ON fmin.symbol=k.symbol
+        LEFT JOIN base ON base.symbol=k.symbol
+        LEFT JOIN qr   ON qr.symbol=k.symbol  AND qr.ts=k.ts
+        ORDER BY 1, 2""").df()
+        m = df.merge(ref, on=["ts_code", "time"], how="outer", indicator=True)
+        ok("对拍键集双向 0 缺", set(m["_merge"]) == {"both"},
+           m["_merge"].value_counts().to_dict())
+        for a, b, tag in (("funding_n", "funding_n_ref", "计数"),
+                          ("funding_last", "funding_last_ref", "拷贝值"),
+                          ("age_bars", "age_ref", "计数"),
+                          ("qv_pct", "qv_pct_ref", "分位")):
+            na = m[a].astype("float64") - m[b].astype("float64")
+            nulldiff = int((m[a].isna() != m[b].isna()).sum())
+            ok(f"对拍：{tag} {a} **逐位相等**（NULL 位置也一致）",
+               nulldiff == 0 and int((na.abs() > 0).sum()) == 0,
+               f"NULL 不一致 {nulldiff} / 非零差 {int((na.abs() > 0).sum())}")
+        d3 = (m["funding_3d"].astype("float64") - m["funding_3d_ref"].astype("float64")).abs()
+        ok("对拍：funding_3d ≤1e-15（浮点求和顺序不同，严格逐位不可得；实测见对拍记录）",
+           int((m["funding_3d"].isna() != m["funding_3d_ref"].isna()).sum()) == 0
+           and float(d3.max()) <= 1e-15, f"最大差 {float(d3.max()):.3e}")
+        n_notnull = int(m["funding_3d"].notna().sum())
+        ok("funding_3d 有覆盖（全 NULL = 口径/数据坏了；覆盖率守门见 5c.5b）",
+           n_notnull > 0, f"{n_notnull}/{len(m)}")
+        # 8h 周期的完整 3 日窗口 = 9 笔（这条抓"窗口边界错一天"）
+        med_n = float(m["funding_n"].dropna().median())
+        ok("funding_n 中位数 = 9（8h × 3 日）", med_n == 9.0, med_n)
+
+        # ---- 5c.4 前视判据（数据层）+ 负对照 ----
+        CUT = "2026-06-01 00:00:00"
+        PERTURB = 1.234   # 大而不可能自然出现的扰动
+        fp = TMP / "dcols_fund.parquet"
+        fpp = TMP / "dcols_fund_pert.parquet"
+        con.execute(f"""COPY (SELECT symbol, funding_time, funding_rate, mark_price
+            FROM crypto.funding WHERE symbol IN ({sym_lit}) ORDER BY symbol, funding_time)
+            TO '{fp.as_posix()}' (FORMAT PARQUET)""")
+        con.execute(f"""
+            COPY (SELECT symbol, funding_time,
+                         CASE WHEN funding_time >= TIMESTAMP '{CUT}' AND
+                                   (row_number() OVER (PARTITION BY symbol ORDER BY funding_time)) % 2 = 0
+                              THEN funding_rate + {PERTURB} ELSE funding_rate END AS funding_rate,
+                         mark_price
+                  FROM read_parquet('{fp.as_posix()}') ORDER BY symbol, funding_time)
+            TO '{fpp.as_posix()}' (FORMAT PARQUET)""")
+        out_a = OUT / "bars_pert_a.parquet"
+        out_b = OUT / "bars_pert_b.parquet"
+        kw = dict(freq="1d", sym_lit=sym_lit, t0=T0, t1=T1,
+                  tail_guard="", cols=COLS)
+        con.execute(_crypto_cols_sql(out=str(out_a).replace("\\", "/"),
+                                     funding_src="crypto.funding", **kw))
+        con.execute(_crypto_cols_sql(out=str(out_b).replace("\\", "/"),
+                                     funding_src=f"read_parquet('{fpp.as_posix()}')", **kw))
+        da = pd.read_parquet(out_a)
+        db_ = pd.read_parquet(out_b)
+        pa = da[da["time"] < pd.Timestamp(CUT)].reset_index(drop=True)
+        pb = db_[db_["time"] < pd.Timestamp(CUT)].reset_index(drop=True)
+        ok("🔴 前视（数据层）：扰动未来 funding → 扰动点之前的**键集/NULL 位置**不变",
+           pa[["ts_code", "time"]].equals(pb[["ts_code", "time"]])
+           and all(pa[c].isna().equals(pb[c].isna()) for c in COLS), "键或 NULL 位置变了")
+        # 非求和列（计数/拷贝/分位）必须**逐位相等**；求和的 funding_3d 允许 ulp 级抖动：
+        # 两跑的 funding 表**不同**（下游多了被扰动的行）⇒ 聚合输入顺序不同 ⇒ 浮点求和
+        # 非结合。实测 6192 行里 5 行差 ≤2.2e-19（相对 5e-16），而 funding_n 逐位相等
+        # ⇒ 窗口内的**结算集合完全相同**，差的只是加法顺序。真前视会带来 ≥1e-2 的差（扰动
+        # 量 1.234），本判据照样能红。
+        exact = [c for c in COLS if c != "funding_3d"]
+        ok("🔴 前视（数据层）：计数/拷贝/分位列**逐位不变**",
+           all(pa[c].equals(pb[c]) for c in exact), "非求和列出现差异 = 前视")
+        dsum = (pa["funding_3d"].astype("float64") - pb["funding_3d"].astype("float64")).abs()
+        ok("🔴 前视（数据层）：求和的 funding_3d 差 ≤1e-15（ulp 抖动量级，实测 ≤2.2e-19）",
+           float(dsum.max()) <= 1e-15, f"最大差 {float(dsum.max()):.3e}")
+        qa = da[da["time"] >= pd.Timestamp(CUT)].reset_index(drop=True)
+        qb = db_[db_["time"] >= pd.Timestamp(CUT)].reset_index(drop=True)
+        n_changed = int((qa["funding_3d"].fillna(-1e30) != qb["funding_3d"].fillna(-1e30)).sum())
+        ok("负对照：扰动点**之后**必须有变（否则扰动没生效，上面的绿是假的）",
+           n_changed > 0, n_changed)
+
+        # ---- 5c.5 前视判据（信号层：跑真策略的决策序列）----
+        from strategy import run_to_parquet  # noqa: PLC0415
+        from strategy.loader import load as _load  # noqa: PLC0415
+        strat_real = _load(r"E:\A-data\apps\strategy\examples\crypto\crypto_funding_short.py")
+        dec_a = TMP / "dec_pert_a.parquet"
+        dec_b = TMP / "dec_pert_b.parquet"
+        run_to_parquet(strat_real, str(out_a), str(dec_a), allow_short=True)
+        run_to_parquet(strat_real, str(out_b), str(dec_b), allow_short=True)
+        ra = pd.read_parquet(dec_a)
+        rb = pd.read_parquet(dec_b)
+        ra = ra[ra["time"] < pd.Timestamp(CUT)].sort_values(
+            ["time", "action", "ts_code"]).reset_index(drop=True)
+        rb = rb[rb["time"] < pd.Timestamp(CUT)].sort_values(
+            ["time", "action", "ts_code"]).reset_index(drop=True)
+        ok("🔴 前视（信号层）：扰动未来 funding → 策略**决策序列逐位不变**",
+           ra.equals(rb), f"{len(ra)} vs {len(rb)} 行")
+        qa2 = pd.read_parquet(dec_a)
+        qb2 = pd.read_parquet(dec_b)
+        qa2 = qa2[qa2["time"] >= pd.Timestamp(CUT)]
+        qb2 = qb2[qb2["time"] >= pd.Timestamp(CUT)]
+        ok("负对照（信号层）：扰动点之后的决策**有变化**",
+           not qa2.sort_values(["time", "action", "ts_code"]).reset_index(drop=True).equals(
+               qb2.sort_values(["time", "action", "ts_code"]).reset_index(drop=True)),
+           f"{len(qa2)} vs {len(qb2)} 行")
+
+        # ---- 5c.5b 覆盖率守门（**合成**资金费源：不依赖真库当时的数据形状）----
+        # 造一只"资金费 2026-06-01 才开始"的符号：窗口没被覆盖的那些 bar 必须 NULL，
+        # 覆盖之后必须有值 —— 两侧都断言，免得判据退化成"恒 NULL 也绿"。
+        syn = pd.DataFrame({
+            "symbol": ["BTCUSDT"] * 3,
+            "funding_time": pd.to_datetime(["2026-06-01 00:00:00", "2026-06-01 08:00:00",
+                                            "2026-06-01 16:00:00"]),
+            "funding_rate": [0.001, 0.001, 0.001],
+            "mark_price": [1.0, 1.0, 1.0],
+        })
+        synp = TMP / "dcols_syn_fund.parquet"
+        syn.to_parquet(synp, index=False)
+        out_s = OUT / "bars_syn.parquet"
+        con.execute(_crypto_cols_sql(
+            freq="1d", sym_lit="'BTCUSDT'", t0="2026-05-20 00:00:00", t1="2026-06-10 23:59:59",
+            tail_guard="", out=str(out_s).replace("\\", "/"),
+            cols=["funding_3d", "funding_n"],
+            funding_src=f"read_parquet('{synp.as_posix()}')"))
+        ds = pd.read_parquet(out_s).sort_values("time").reset_index(drop=True)
+        d3 = ds.set_index(ds["time"].dt.strftime("%Y-%m-%d"))["funding_3d"]
+        ok("覆盖率守门：资金来源起点前 = NULL（窗口没覆盖就不充数）",
+           d3.loc[:"2026-06-02"].isna().all(), d3.head(15).to_dict())
+        ok("覆盖率守门：覆盖之后 = 3 笔之和（0.003），funding_n = 3",
+           d3.loc["2026-06-03":].notna().all()
+           and abs(float(d3.loc["2026-06-03"]) - 0.003) < 1e-15
+           and int(ds.set_index(ds["time"].dt.strftime("%Y-%m-%d"))["funding_n"]
+                   .loc["2026-06-03"]) == 3,
+           (d3.loc["2026-06-03":].head(3).to_dict(),
+            ds.set_index(ds["time"].dt.strftime("%Y-%m-%d"))["funding_n"].loc["2026-06-03"]))
+    finally:
+        con.close()
+
+    # ---- 5c.6 关开关：列契约 + 冻结 sha256（既有 run 逐位不变）----
+    off = TMP / "dcols_off"
+    b1, m1 = materialize_bars_crypto(
+        _Strat(period=["20250101", "20251001"], universe=["crypto:BTCUSDT,ETHUSDT"]),
+        off, freq="1d")
+    b2, m2 = materialize_bars_crypto(
+        _Strat(period=["20250101", "20251001"], universe=["crypto:BTCUSDT,ETHUSDT"],
+               crypto_columns=[]), off, freq="1d")
+    import pyarrow.parquet as pq
+    ok("关开关：列 = 原 15 列（无派生列）",
+       pq.read_schema(b1).names == ["ts_code", "time", "d8", "open", "high", "low", "close",
+                                    "raw_open", "raw_high", "raw_low", "raw_close", "close_raw",
+                                    "adj_factor", "vol", "amount"], pq.read_schema(b1).names)
+    ok("关开关：meta 无 extra_cols（不新增键）", "extra_cols" not in m1, sorted(m1))
+    # 冻结基线（2026-10-16 实测值）：**改到旧分支的 SQL/列序/行序 ⇒ 这条必红**
+    ok("🔴 关开关：产物 sha256 == 冻结基线（既有 run 逐位不变）",
+       m1["sha256"] == "93ce4aaee481861497cc6030a51691351f838c378fcdf05d32ce10dff46f4fa5"
+       and m2["sha256"] == m1["sha256"], (m1["sha256"], m2["sha256"]))
+
+
 def main() -> int:
     print("== 1. 源判定 is_crypto_spec ==")
     for s in ("crypto", "crypto:1h", "CRYPTO:1D", " crypto "):
@@ -178,6 +446,9 @@ def main() -> int:
 
     print("== 5b. 反手必须发两条腿（SQL 路径；2026-10-05 review CRITICAL-1）==")
     _flip_two_legs()
+
+    print("== 5c. 加密派生列（缺陷单 CRYPTO-SRC-FUNDING-01）==")
+    _derived_cols()
 
     print("== 6. 真装配（ducklake_crypto）==")
     bars, meta = materialize_bars_crypto(
@@ -295,6 +566,44 @@ def main() -> int:
     ok("🔴 显式 funding_rate=0.0 真传给引擎（不被当假值吞掉）", _fr == ["0.0"], f"extra={_ex}")
     ok("对照：不传 funding_rate 时不注入该旗标（缺省交给引擎）",
        "--funding-rate" not in (seen[0] if seen else []), seen[:1])
+
+    # 🔴 P1-3b 回归（2026-10-16 生产模式验收）：**不带 `--bars`** 时，
+    # 「生效数据源」现在由策略 `CONFIG["bars"]` 提供（cli.py 读它）⇒ 判域的
+    # `_foreign_bars` 必须**跟着看生效值**，否则会注入 A 股专属 `--sell-fill close`
+    # ⇒ 加密引擎 fail-closed 拒跑（实测 rc=2）。这里用 spy 钉住「不注入 sell_fill」。
+    print("== 7b. 不带 --bars：CONFIG 声明的数据源必须生效且不注入 --sell-fill ==")
+    seen_nb: list = []
+
+    def _spy_nb(exe, b, d, fm, dm, extra=None):
+        seen_nb.append({"bars": b, "sell_fill": fm, "extra": list(extra or [])})
+        raise BadArgs("__STOP__")
+
+    _pl._run_exe = _spy_nb
+    _nb_err = ""
+    try:
+        # 注意：**走 CLI 且不传 --bars**（模拟"别人接手直接跑策略文件"）——
+        # 这条路径才覆盖 cli.py 的 `_foreign_bars` 判域（纯 pipeline API 绕过它）。
+        import io as _io
+        from contextlib import redirect_stdout as _rso
+        from strategy import cli as _cli
+        with _rso(_io.StringIO()):
+            _rc_nb = _cli.main(["backtest", "--strategy",
+                                r"E:\A-data\apps\strategy\examples\crypto\crypto_momentum.py",
+                                "--start", "20260101", "--end", "20261002",
+                                "--out-dir", str(TMP / "nobars"),
+                                "--report-root", str(TMP / "nobars" / "报告"), "--json"])
+    except BadArgs as _e:
+        _nb_err = str(_e)
+    finally:
+        _pl._run_exe = real_run
+    ok("🔴 不带 --bars 也能跑到引擎（不再撞 A 股 lake 的 fin_sql / --sell-fill 拒跑）",
+       bool(seen_nb), f"err={_nb_err[:160]}")
+    ok("🔴 生效数据源 = 策略 CONFIG[\"bars\"]（装配出 crypto 的 bars 文件，不是 A 股 lake 快照）",
+       bool(seen_nb) and "bars.crypto.1h.parquet" in str(seen_nb[0]["bars"]).replace("\\", "/"),
+       seen_nb[:1])
+    ok("🔴 不注入 A 股专属 --sell-fill（判域用的是**生效 bars**，不是命令行；注入即 rc=2）",
+       bool(seen_nb) and "--sell-fill" not in [str(x) for x in seen_nb[0]["extra"]]
+       and "--market" in [str(x) for x in seen_nb[0]["extra"]], seen_nb[:1])
 
     print("== 8. 两域混跑守卫 ==")
     import tempfile

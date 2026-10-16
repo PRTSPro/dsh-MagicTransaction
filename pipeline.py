@@ -21,6 +21,10 @@ from typing import Any
 from .errors import BadArgs, Rejected
 from .sources import INTRADAY_KLINE_RETIRED_MSG, KLINE_RETIRED_MSG
 
+#: 仓库根（`apps\strategy\pipeline.py` → `E:\A-data`）—— 只用于定位**产物型资产**
+#: （如 `报告\元数据\crypto\mmr_tiers.json`：逐符号维持保证金档位，D-MMR 的输入）。
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
 STRATEGY_EXE = os.environ.get(
     "STRATEGY_EXE",
     r"E:\A-data\scripts\md_tools\target\release\strategy.exe",
@@ -161,6 +165,16 @@ def _count_manage_rejects(data: dict[str, Any], mgr_decisions, t_ty: str,
     keys = _mgr_time_keys(mgr_decisions, t_ty, is_ts, day_offset_s)
     return sum(1 for r in data.get("rejects", [])
                if (r["decision_time"], _rej_code(r), r["side"]) in keys)
+
+
+def _is_all_syms(x: Any) -> bool:
+    """标的声明是不是「全池」标记（`all` / `ALL` / `*`，str 或单元素列表）—— 与
+    `sources.materialize_bars_crypto` 的 `all_mode` 判定**同一口径**（两处别各写一套）。"""
+    if x is None:
+        return False
+    xs = [x] if isinstance(x, str) else list(x) if isinstance(x, (list, tuple)) else []
+    xs = [str(s).strip().upper() for s in xs if str(s).strip()]
+    return len(xs) == 1 and xs[0] in ("ALL", "*")
 
 
 def _universe_mode(pl: dict, strat) -> str:
@@ -437,8 +451,14 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     from .sources import (crypto_freq, fut_freq, is_crypto_spec, is_etf_spec,
                         is_fut_spec, is_intraday_lake_spec, is_kline_spec, is_lake_spec,
                         lake_ind_sql, materialize_bars_crypto, materialize_bars_etf,
-                        materialize_bars_fut, materialize_bars_lake, materialize_intraday)
-    bars_in = pl["bars"]
+                        materialize_bars_fut, materialize_bars_lake, materialize_funding_crypto,
+                        materialize_intraday)
+    # 🔴 数据源缺省：`pl["bars"]` > **策略 CONFIG["bars"]** > "lake"（2026-10-16，P1-3）。
+    # 此前 API 路径 hard-require `pl["bars"]`（KeyError），而 CLI 又只认命令行 `--bars`
+    # ⇒ 「策略在 CONFIG 里声明数据源」这条**根本没有落点**：交付的策略文件
+    # 不带 `--bars` 跑不起来（CLI 报 A 股 lake 的 fin_sql / API 直接 KeyError）。
+    # 单一来源：缺省在这里解析（CLI 也读同一处逻辑，见 cli.py 的 _eff_bars_for_domain）。
+    bars_in = pl.get("bars") or strat.config.get("bars") or "lake"
     bars_src_meta = None
     ind_sql = None
     market = "ashare"                     # 市场域：ashare（缺省）| crypto
@@ -502,6 +522,20 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
                 crypto_extra += [_flag, str(pl[_k])]
         if pl.get("liq_forfeit_margin"):
             crypto_extra.append("--liq-forfeit-margin")
+        # 🔴 **逐符号维持保证金档位 + 强平清算费**（2026-10-15 缺陷单 D-MMR / D-LIQFEE）：
+        # 档位是**逐标的**的（BTC 首档 0.4% / DOGE 1.0% / PEPE 2%），简化表是一张全局表
+        # ⇒ 大仓位下差 2~7 倍，而强平距离对 mmr 线性敏感。产物 `报告\元数据\crypto\mmr_tiers.json`
+        # 由 `工作区\缺陷清算_20261015\_gen_mmr_tiers.py` 从交易所档位页生成（逐符号 + 累进式）。
+        # 优先级：`pl["maint_tiers"]`（显式，含显式关闭 `""`）> 产物文件存在即自动启用 > 不用。
+        # ⚠️ 自动启用会**改加密回测的强平判定**（收紧方向、产物里 `costs.maint_tiers` 可见）
+        #    —— 这是 D-MMR 的修复本体，不是静默漂移。
+        if "maint_tiers" in pl:
+            if pl.get("maint_tiers"):
+                crypto_extra += ["--maint-tiers", str(pl["maint_tiers"])]
+        else:
+            _mt = Path(REPO_ROOT) / "报告" / "元数据" / "crypto" / "mmr_tiers.json"
+            if _mt.exists():
+                crypto_extra += ["--maint-tiers", str(_mt)]
         # 守卫①：**两域不混跑**。universe 里同时出现 crypto: 与 pool:/裸代码 = 配置矛盾
         # （一个回测只能属于一个市场），fail-closed 而不是"忽略另一边的项"。
         from .universe import crypto_symbols_of
@@ -523,7 +557,10 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
             strat, out_dir, period=(start, end), freq=_cf, codes=pl.get("codes"),
             # 默认排除"未走完的 UTC 当日"（2026-10-02 交付评估 D2）：
             # 库里的当日 bar 是日更时刻的残缺快照，进回测会让末根 close 失真且不可复现。
-            allow_partial_day=bool(pl.get("allow_partial_day")))
+            allow_partial_day=bool(pl.get("allow_partial_day")),
+            # 派生列（2026-10-16，缺陷单 CRYPTO-SRC-FUNDING-01）：pl 显式 > CONFIG。
+            # 缺省 None = 不开 ⇒ 走原 SQL 分支（既有 run 逐位不变）。
+            cols=pl.get("crypto_columns"))
         crypto_extra += ["--market", "crypto"]
         # 杠杆：**调用侧 pl 优先，其次 CONFIG.params**（2026-10-02 全项目审查 SP-06 修）。
         #
@@ -538,6 +575,27 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
             crypto_extra += ["--leverage", str(float(_lev))]
         # 资金费三选一（真实费率表 > 固定费率 > 关闭）；优先级与引擎侧一致
         _fund = pl.get("funding") or strat.config.get("funding")
+        # 🆕 `CONFIG["funding"] = "live"`（2026-10-16，CRYPTO-SRC-FUNDING-01 附带）：
+        # **库内**真实费率表 → 本轮 inputs 的 parquet，交给引擎逐笔结算。
+        # 此前这条通路只能靠手工导出的工作区文件（写死在策略里），换机/清理即断；
+        # 现在策略只需说"用库里的真实费率"。口径：列契约 symbol/funding_time/funding_rate/
+        # mark_price（引擎 load_funding 的硬契约），非法行丢弃并计数（meta.dropped_bad_rows）。
+        if isinstance(_fund, str) and _fund.strip().lower() in ("live", "library"):
+            _fcodes = pl.get("codes") or strat.config.get("crypto_symbols")
+            if _is_all_syms(_fcodes):
+                _fcodes = (bars_src_meta or {}).get("symbols_resolved")
+            else:
+                _fcodes = _fcodes or crypto_symbols_of(strat.config.get("universe"))
+                if _is_all_syms(_fcodes):
+                    _fcodes = (bars_src_meta or {}).get("symbols_resolved")
+            if not _fcodes:
+                raise BadArgs(
+                    'CONFIG["funding"]="live" 但**解析不出标的集**：'
+                    "既没有 pl['codes']/CONFIG.crypto_symbols，也没能从头解析（crypto:ALL）"
+                    "—— 资金费表按标的导出，标的为空就无从导出")
+            _fp, _fmeta = materialize_funding_crypto(out_dir, list(_fcodes), freq=_cf)
+            keep["funding_src"] = _fmeta
+            _fund = _fp
         # 🔴 显式 `funding_rate=0.0` 必须生效（2026-10-03 review
         # `crypto-funding-rate-zero-dropped`）：原先写 `pl.get("funding_rate") or
         # strat.config.get("funding_rate")` —— `0.0` 是**假值**，被吞掉后回退 CONFIG
@@ -596,6 +654,18 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
             crypto_extra += ["--close-pref", str(_cp)]
         if pl.get("no_roll") or strat.config.get("no_roll"):
             crypto_extra.append("--no-roll")
+        # 换月价差（展期价差）记账开关（F-3，2026-10-14）：缺省由引擎取 **on**，
+        # 这里只在策略显式声明时透传 —— **通路必须端到端**（否则"功能只能直调 exe 用" = 没交付）。
+        # 声明方式与 `no_roll`/`close_pref` 同规矩：`CONFIG.roll_cost = "off"`，或
+        # `--params '{"roll_cost":"off"}'`（该键需在策略 CONFIG 里先声明）。
+        _rc = pl.get("roll_cost")
+        if _rc is None:
+            _rc = strat.config.get("roll_cost")
+        if _rc is not None and str(_rc).strip() != "":
+            _rcs = str(_rc).strip().lower()
+            if _rcs not in ("on", "off"):
+                raise BadArgs(f'roll_cost 须为 "on"|"off"，得到 {_rc!r}')
+            crypto_extra += ["--roll-cost", _rcs]
         # `--defer-max`（推迟成交上限，配合涨跌停/停牌）是 **A 股专属** —— 期货引擎对
         # 异域旗标 fail-closed。置 `None` 即不进命令行（`_run_exe` 按 `--market` 取值判），
         # 同时让产物 `effective_params.defer_max` 如实记 None（不谎报 3）。
@@ -733,7 +803,12 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         # 而不是反向开仓 —— 与两遍路径（2026-10-03 C-2 修复）口径一致。
         # A 股传 False ⇒ SQL 与输出 schema **逐位不变**。
         info = run_to_parquet(strat, bars, dec, ind=pl.get("ind"), ind_sql=ind_sql,
-                              allow_short=(market in ("crypto", "fut")))
+                              allow_short=(market in ("crypto", "fut")),
+                              # 🔴 D7（2026-10-15）：策略执行连接的溢写目录必须显式给 ——
+                              # 不给则走 DuckDB 默认**相对路径** `.tmp`（按 cwd 解析）⇒ 落进
+                              # `E:\A-data\apps\.tmp`，实测堆过 19 文件 / 47.54GB（D7_溢写证据.md）。
+                              # 口径与 `sources.py` 的 `<dest>/tmp` 一致：产物目录内的 tmp/。
+                              tmp_dir=Path(out_dir) / "tmp")
         if start or end:
             # 单遍路径决策裁剪（2026-09-25 补齐，对齐两遍 _clip 语义）：信号 SQL 仍可
             # 全量算（含预热状态演化），窗外决策不进引擎；冷启动语义由策略信号自己声明
@@ -794,6 +869,12 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
             # 含 funding_mode/funding_paid/liquidations —— **资金费口径必须看得见**：
             # real 与 fixed 的年化含义不同，藏起来就会把两种口径的结果当同一个数比较。
             "crypto": d.get("crypto"),
+            # 期货专属摘要（引擎 `--json` 的 `fut`；A 股/加密路径下引擎不返回该键 → None）。
+            # 🔴 **不透传 = 报告里看不到期货的成本与未建模清单**（2026-10-14 实测：`metrics.json`
+            # 有 `crypto` 块却**没有** `fut` 块 ⇒ `roll_cost_total` / `unmodeled`（含本轮的换月
+            # 价差、涨跌停建不了模、滑点近似）**到不了产物**，看报告的人会以为期货成本已全建模）。
+            # 与 `crypto` 同权：**口径必须看得见**，藏起来就会把"记了"与"没记"当同一个数比较。
+            "fut": d.get("fut"),
             # 🔴 **拒单明细必须透传**（2026-10-02 交付评估）：原先只留 `stats.rejects` 计数，
             # 实测 manage run 有 **103 笔**"资金不足：可用 −41.81"被拒单却**看不到原因**
             # （要绕过 pipeline 手搓 `strategy.exe backtest` 才能拿到明细）。
@@ -823,7 +904,9 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     # 反手发两条同刻决策（step=0 平旧 + reduce_only / step=1 开新）。A 股传 False ⇒
     # SQL 与输出 schema 逐位不变。
     info = run_to_parquet(strat, bars, entries, ind=pl.get("ind"), ind_sql=ind_sql,
-                          allow_short=(market in ("crypto", "fut")))
+                          allow_short=(market in ("crypto", "fut")),
+                          # D7（2026-10-15）：同单遍路径 —— 溢写落 `<out_dir>/tmp`，不落 apps\.tmp
+                          tmp_dir=Path(out_dir) / "tmp")
     entries_df = _clip(pd.read_parquet(entries))
     if is_intraday_lake_spec(intraday_in):   # 分钟快照：种子=buy 边沿 (码,日) 对（出场/重试/defer 由 41 日窗覆盖）
         bars_intraday, _m = materialize_intraday(
@@ -1011,6 +1094,9 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         # `annual_days` 等口径标记，而报告与 `run.json` 都从这里取数
         # ⇒ 加密报告只能按 A 股口径猜（曾无条件写「年化（244 日）」+ 挂沪深300基准）。
         "crypto": d.get("crypto"),
+        # 期货块同权透传（见单遍路径处的长注释）：两遍路径**也必须**带，否则 manage 型期货 run
+        # 的产物里看不到成本与未建模清单 —— 与当年 `crypto` 在两遍路径漏传是同一个坑。
+        "fut": d.get("fut"),
         # 拒单明细（与单遍路径同口径）：两遍路径原先也没有 → manage run 的拒单
         # 只剩一个计数（实测 103 笔"资金不足"看不到原因，见单遍处的注释）。
         "rejects": d.get("rejects", []),

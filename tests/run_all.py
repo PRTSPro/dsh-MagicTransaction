@@ -76,6 +76,11 @@ SUITES = [
      "成本压力测试（run 元数据/场景表/编排/判读/产物/CLI 契约）"),
     ("sweep", "test_sweep.py",
      "参数寻优（spec 校验/网格/平坦区符号回归/类别与布尔/编排/OOS 只验证/CLI 契约）"),
+    # 2026-10-15：D7 DuckDB 溢写堆积（上一会话实测一次回测在 apps\.tmp 堆 47.5GB）。
+    # 判据：策略执行连接必须显式设 temp_directory/memory_limit/threads（与 sources.py 六处同口径）、
+    # 溢写必须落在**指定目录**（真的触发一次溢写再看）、仓库内 apps\.tmp 新增 = 0。
+    ("spill", "test_d7_spill.py",
+     "D7 溢写（策略连接资源三项 + 溢写落点 + apps\\.tmp 零新增 + fail-closed 负例）"),
 ]
 
 

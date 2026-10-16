@@ -32,6 +32,7 @@ def run(
     ind: "pd.DataFrame | str | os.PathLike | None" = None,
     *,
     allow_short: bool = False,
+    tmp_dir: "str | os.PathLike | None" = None,
 ) -> pd.DataFrame:
     """执行策略信号，返回决策序列（含 hold 行，便于调试与落盘）。
 
@@ -41,9 +42,13 @@ def run(
     `allow_short`（2026-10-03 新增）：**加密域专属**。True 时信号值域扩为
     `{-1, 0, 1}` 并启用**目标方向协议**（`1`=目标持多 / `0`=目标空仓 /
     `-1`=目标持空）；False（缺省，A 股）行为**逐位不变**。
+
+    `tmp_dir`（2026-10-15 修 D7，**仅关键字**）：透传给 `StrategyContext` 的 DuckDB
+    溢写目录；缺省走 ctx 的解析链（环境变量 `ADATA_STRATEGY_TMP` → `_state\\tmp\\strategy`）。
     """
     ctx = StrategyContext(
-        bars, ind, freq=str(strategy.config["freq"]), requires=strategy.requires
+        bars, ind, freq=str(strategy.config["freq"]), requires=strategy.requires,
+        tmp_dir=tmp_dir,
     )
 
     # 执行信号（受限命名空间里加载的纯函数 + 向量化数据）
@@ -179,12 +184,17 @@ def run_to_parquet(
     ind_sql: str | None = None,
     *,
     allow_short: bool = False,
+    tmp_dir: "str | os.PathLike | None" = None,
 ) -> dict:
     """全量链路（方案 §4：决策序列 = parquet）：信号 SQL + 边沿动作 + 输出，一条 DuckDB 语句完成。
 
     **零 pandas 中转** —— 全市场 30min 实测：pandas 链路 62s（信号 .df() 41.5s +
     base 17.6s），本链路预期回到原生窗口量级（~22s，count-only 参照 21.7s）。
     ind_sql（2026-09-28 直连改造）：衍生视图 SQL 原文，与 ind 互斥（直连模式）。
+
+    `tmp_dir`（2026-10-15 修 D7，**仅关键字**）：透传给 `StrategyContext` 的 DuckDB
+    溢写目录。**调用侧应显式给**（pipeline 给的是 `<回测 out_dir>/tmp`，与
+    `sources.py` 的 `<dest>/tmp` 同口径）——缺省链见 `ctx._resolve_tmp_dir`。
 
     要求：strategy.signals 必须返回 ctx.sql_signal(...) 声明的 SQL（输出
     ts_code/time/signal 三列）。返回 {path, rows, seconds}。
@@ -193,7 +203,7 @@ def run_to_parquet(
     out_path = os.fspath(out)
     ctx = StrategyContext(
         bars_path, ind, freq=str(strategy.config["freq"]),
-        requires=strategy.requires, ind_sql=ind_sql,
+        requires=strategy.requires, ind_sql=ind_sql, tmp_dir=tmp_dir,
     )
     try:
         sig = strategy.signals(ctx)

@@ -26,6 +26,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -300,11 +301,311 @@ def crypto_freq(spec: Any) -> str:
     return f
 
 
+# ---------------------------------------------------------------------------
+# 加密源**派生列**（2026-10-16，缺陷单 CRYPTO-SRC-FUNDING-01）
+# ---------------------------------------------------------------------------
+# ## 为什么要有这一段
+# 原先加密源只把 `kline` 的 OHLCV 摆成 bars，**没有资金费列** ⇒ 资金费类策略
+# （`crypto_funding_short` 等）只能"**手工搓 decisions + 外部 parquet 喂引擎**"。
+# 而引擎的 `--size-fraction` 是**按剩余现金逐笔递减**的（实测同日第 1 笔保证金 19,000 /
+# 第 2 笔 15,388 / 第 3 笔 12,462）⇒ 手工 decisions 与引擎状态**必然分叉**：
+# 实测 **1,134~1,944 条拒单（90%+）**，读数不可用。本段把资金费做成**源里的列**，
+# 让这类策略回到标准管线（`signals(ctx)` 读列 → 引擎按状态机执行）。
+#
+# ## 口径（防前视是硬要求，与 ctx 的现有机制同源）
+# - 结算行 = `ducklake_crypto.funding(symbol, funding_time, funding_rate)`（日频级）；
+# - 每根 bar 的**信息上界** `cut = bar 时刻 + 一个 bar 跨度`（`1d` ⇒ `ts + 1 天`）——
+#   与全仓约定同源：标 D 的 bar 含"**到 D 收盘为止**"的信息，信号在**下一根开盘**成交
+#   （`fill_mode=next_open`）⇒ bar 收盘之前的结算行都可以用，收盘之后的不能用；
+# - `funding_<N>d` = `[cut − N 天, cut)` 区间内**结算行之和**（**半开区间**：正好落在
+#   `cut` 上的那一笔不计入 —— 它属于下一根 bar ⇒ 既不重复也不遗漏）；
+#   `N=3` + 日线时**等价于「最近 3 个完整 UTC 日（D−2/D−1/D）的资金费之和」**；
+# - `funding_last` = 最后一笔 `funding_time < cut` 的费率；
+# - `funding_n`    = 区间内的结算**笔数**（8h 周期 ⇒ 完整 3 日 = 9 笔）——
+#   **覆盖率可见**：窗口里只有 3 笔就说明数据只覆盖了 1 天，不靠猜；
+# - **覆盖率守门（fail-closed）**：窗口起点之前**一笔结算都没有** ⇒ 三列一律 `NULL`
+#   （= 这段窗口没被数据覆盖），**绝不用"部分窗口"充数**（部分和会系统性偏小，
+#   而读数看上去完全正常 —— 那正是"静默错"的形状）；
+# - **只做向后看**（asof，`funding_time < cut`），**禁止任何正向 shift**。
+#
+# ## 另外两列（与资金费同批，都只用 ≤ 当前 bar 的信息）
+# - `age_bars` = 该标的**库内**上市以来 bar 数（`ts ≤ 当前 bar` 的计数，含本 bar）；
+# - `qv_pct`   = 20 根滚动均成交额在**同一 bar 时刻的横截面名次 / 当日有效标的数**
+#   （`1.0` = 当日成交额最大；过滤 `qv_pct >= 0.5` ≈ 取当日流动性前一半）。
+#
+# ## 性能
+# 资金费两列走**两次 ASOF JOIN**（`hi` = 最后一笔 < cut、`lo` = 最后一笔 < cut−N 天），
+# 差值即窗口和；`age_bars`/`qv_pct` 各一条窗口函数（qv 需要 19 根预热 ⇒ 扫描区间前伸）。
+#
+# ## 判据（能变红的回归在 `tests/test_crypto.py` 的 ⑥ 段）
+# ① 改**未来某日**的 funding 行 → 信号序列逐位不变（前视判据）；
+# ② 与手写 SQL 对拍（见该段注释：计数/副本值逐位、求和 ≤1e-15 绝对）；
+# ③ **不开开关时既有加密 run 逐位不变**（走下面的原 SQL 分支，字节级不变）。
+# ---------------------------------------------------------------------------
+
+#: 加密源**固定名派生列**（`funding_<N>d` 由正则另行匹配）
+CRYPTO_OPT_COLS = ("funding_last", "funding_n", "age_bars", "qv_pct")
+#: 各周期一个 bar 的跨度（分钟）—— `cut = ts + 跨度` 的唯一正本
+CRYPTO_SPAN_MINUTES = {"1d": 1440, "1h": 60, "30m": 30, "15m": 15, "5m": 5, "1m": 1}
+#: `funding_<N>d` 的 N 上限（防呆：别把 1e6 天塞进 SQL）
+CRYPTO_FUND_MAX_DAYS = 60
+#: `qv_pct` 的滚动窗口（根）—— 20 根均成交额
+CRYPTO_QV_WINDOW = 20
+_CRYPTO_FUND_RE = re.compile(r"^funding_([0-9]{1,2})d$")
+
+
+def crypto_opt_cols(spec: Any) -> list[str]:
+    """规范化加密派生列声明 → 列名列表（保序去重）；非法 → bad_args（fail-closed）。
+
+    接受：`None`/空（= 不开，既有行为）/ list / tuple / 逗号或空白分隔的字符串。
+    **未知列名一律报错**（不静默忽略）—— 拼错列名的后果是"策略读不到列"，
+    而 `REQUIRES.fields` 校验要到 ctx 才知道，报错点离人很远。
+    """
+    if spec is None:
+        return []
+    if isinstance(spec, str):
+        raw = [x for x in re.split(r"[,\s]+", spec.strip()) if x]
+    elif isinstance(spec, (list, tuple)):
+        raw = [str(x).strip() for x in spec if str(x).strip()]
+    else:
+        raise BadArgs("crypto_columns 须为字符串或列表，得到 "
+                      f"{type(spec).__name__}（可用：{'/'.join(CRYPTO_OPT_COLS)}/funding_<N>d）")
+    out: list[str] = []
+    for c in raw:
+        cl = c.lower()
+        m = _CRYPTO_FUND_RE.match(cl)
+        if m:
+            n = int(m.group(1))
+            if not (1 <= n <= CRYPTO_FUND_MAX_DAYS):
+                raise BadArgs(f"crypto_columns 的 funding_<N>d 天数须在 1~{CRYPTO_FUND_MAX_DAYS}，"
+                              f"得到 {c!r}")
+            cl = f"funding_{n}d"
+        elif cl not in CRYPTO_OPT_COLS:
+            raise BadArgs(f"未知的加密派生列 {c!r}：可用 "
+                          f"{'/'.join(CRYPTO_OPT_COLS)}/funding_<N>d"
+                          f"（N ≤ {CRYPTO_FUND_MAX_DAYS}）")
+        if cl not in out:
+            out.append(cl)
+    if "funding_n" in out and not any(_CRYPTO_FUND_RE.match(c) for c in out):
+        # 不给隐式默认：`funding_n` 数的是**窗口内**的结算笔数，窗口必须显式说了算
+        raise BadArgs("crypto_columns 里 funding_n 需与 funding_<N>d 同时声明"
+                      "（它数的是同一个窗口内的结算笔数，例：[\"funding_3d\",\"funding_n\"]）")
+    return out
+
+
+def _crypto_cols_sql(*, freq: str, sym_lit: str, t0: str, t1: str, tail_guard: str,
+                     out: str, cols: list[str],
+                     funding_src: str = "crypto.funding") -> str:
+    """构造**带派生列**的加密装配 SQL（`cols` 非空时用；空时走原 SQL，字节级不变）。
+
+    见上方段注释的口径。SQL 只含 Python 侧算好的字面量（`cols` 已过 `crypto_opt_cols`
+    校验、`freq` 已过 `crypto_freq` 校验），无调用侧自由文本。
+
+    `funding_src`（**测试钩子**，缺省 `crypto.funding`）：资金费表来源。前视判据要用
+    "**同一段 SQL、只换一份被扰动过的资金费表**"来证明"未来数据不影响过去" ——
+    扰动真实库是**改事实**（禁止），故判据里把它换成 `read_parquet('<扰动副本>')`。
+    """
+    span = CRYPTO_SPAN_MINUTES[freq]
+    f_nd = next((int(_CRYPTO_FUND_RE.match(c).group(1)) for c in cols
+                 if _CRYPTO_FUND_RE.match(c)), 0)
+    need_fund = bool(f_nd) or "funding_last" in cols or "funding_n" in cols
+    need_qv = "qv_pct" in cols
+    need_age = "age_bars" in cols
+    # qv 预热：窗口要 20 根，故扫描区间在 t0 之前多要 19 根（按月 min 数换算，别按"天"）
+    warm_min = (CRYPTO_QV_WINDOW - 1) * span
+
+    # ① k：原始列 +（资金费用的）cut / cut_lo；qv 预热把扫描区间前伸 19 根 bar
+    k_expr = ["symbol", "ts", "open", "high", "low", "close", "volume", "quote_volume"]
+    if need_fund:
+        k_expr.append(f"ts + INTERVAL '{span} minutes' AS cut")
+        if f_nd:
+            k_expr.append(f"ts + INTERVAL '{span} minutes' - INTERVAL '{f_nd} days' AS cut_lo")
+    lower = f"TIMESTAMP {_q(t0)}" + (f" - INTERVAL '{warm_min} minutes'" if need_qv else "")
+    ctes = [f"""k AS (
+          SELECT {', '.join(k_expr)}
+          FROM crypto.kline
+          WHERE freq = {_q(freq)} AND symbol IN ({sym_lit})
+            AND ts >= {lower}
+            AND ts <= TIMESTAMP {_q(t1)}{tail_guard}
+        )"""]
+
+    # ② qv20 必须在**前伸区间**上算（前 19 根的窗口），故在 k 之后、截断之前
+    src = "k"
+    if need_qv:
+        ctes.append(f"""k2 AS (
+          SELECT *, avg(quote_volume) OVER (
+                   PARTITION BY symbol ORDER BY ts
+                   ROWS BETWEEN {CRYPTO_QV_WINDOW - 1} PRECEDING AND CURRENT ROW) AS qv20
+          FROM k
+        )""")
+        src = "k2"
+
+    # ③ o：**输出区间**（把预热带截掉）—— age_bars/qv_pct 的计数与横截面都只在这上面算
+    ctes.append(f"""o AS (SELECT * FROM {src} WHERE ts >= TIMESTAMP {_q(t0)})""")
+
+    o_expr = ["*", "row_number() OVER (PARTITION BY symbol ORDER BY ts) AS rn"]
+    if need_qv:
+        # 名次（1 = 最小）+ 当日**有效**标的数（count 忽略 NULL）⇒ qv_pct = 名次/有效数
+        o_expr += ["rank() OVER (PARTITION BY ts ORDER BY qv20 NULLS LAST) AS qv_rk",
+                   "count(qv20) OVER (PARTITION BY ts) AS qv_nk"]
+    ctes.append(f"o2 AS (SELECT {', '.join(o_expr)} FROM o)")
+
+    if need_fund:
+        # ④ fs：结算序列（**不做下界**：asof 需要"窗口之前那一笔"，截断会造出假 NULL；
+        #    上界 t1+span 足够 —— 再晚的结算一定 ≥ 任何 bar 的 cut）
+        ctes.append(f"""fs AS (
+          SELECT symbol, funding_time, funding_rate
+          FROM {funding_src}
+          WHERE symbol IN ({sym_lit})
+            AND funding_time < TIMESTAMP {_q(t1)} + INTERVAL '{span} minutes'
+        )""")
+    if f_nd:
+        # ⑤ fa：**窗口内**逐笔求和（range join + group by）——
+        #    只加窗口里的那几笔（N=3、8h 周期 ⇒ 9 笔），精度不被"全历史累计"拖累
+        #    （累计差写法在长历史上会输在 ulp：cum ~1e0 的 ulp 已是 2e-16）；
+        #    fan-out ≈ N × 每日结算笔数/根 bar（N=3 ⇒ 9），实测全库 1d（47.9 万根）3.1s。
+        ctes.append(f"""fa AS (
+          SELECT o2.symbol, o2.ts,
+                 count(f.funding_time) AS f_n, sum(f.funding_rate) AS f_sum
+          FROM o2 LEFT JOIN fs f
+            ON f.symbol = o2.symbol
+           AND f.funding_time >= o2.cut_lo AND f.funding_time < o2.cut
+          GROUP BY 1, 2
+        )""")
+        # ⑥ fm：该符号**全历史**第一笔结算 —— 覆盖率守门的唯一正本
+        ctes.append(f"""fm AS (
+          SELECT symbol, min(funding_time) AS t_first
+          FROM {funding_src} WHERE symbol IN ({sym_lit}) GROUP BY 1
+        )""")
+
+    if need_age:
+        # ⑦ ab：输出区间**之前**的 bar 数（age_bars = 它 + 区间内序号）——
+        #    不复用 row_number 全历史窗口（1h/1m 下那是千万行的排序）
+        ctes.append(f"""ab AS (
+          SELECT symbol, count(*) AS n_before
+          FROM crypto.kline
+          WHERE freq = {_q(freq)} AND symbol IN ({sym_lit}) AND ts < TIMESTAMP {_q(t0)}
+          GROUP BY 1
+        )""")
+
+    # ⑧ 最终列：原契约逐列照旧（双视图恒等），再追加请求的派生列
+    sel = ["o2.symbol AS ts_code", "o2.ts AS time", "strftime(o2.ts, '%Y%m%d') AS d8",
+           "o2.open", "o2.high", "o2.low", "o2.close",
+           "o2.open  AS raw_open", "o2.high AS raw_high",
+           "o2.low   AS raw_low",  "o2.close AS raw_close",
+           "o2.close AS close_raw",          # 别名：与 A 股双视图同名列对齐
+           "1.0 AS adj_factor",              # 加密无复权 → 恒等（见上方段注释）
+           "o2.volume AS vol", "o2.quote_volume AS amount"]
+    joins = []
+    if need_fund:
+        if "funding_last" in cols:
+            # 最近一笔费率（**不是"窗口内最后一笔"**：数据断供时窗口可能为空，
+            # 但"最近一次结算"仍有意义）+ 它是**拷贝值**（不是求和）⇒ 与手写 SQL 逐位相等
+            sel.append("hi.funding_rate AS funding_last")
+        joins.append("ASOF LEFT JOIN fs hi ON o2.symbol = hi.symbol AND o2.cut > hi.funding_time")
+    if f_nd:
+        # 覆盖率守门：窗口起点早于该符号全历史第一笔结算 ⇒ NULL（部分窗口不充数）
+        guard = "fm.t_first IS NULL OR o2.cut_lo < fm.t_first"
+        sel.append(f"CASE WHEN {guard} THEN NULL "
+                   f"ELSE coalesce(fa.f_sum, 0.0) END AS funding_{f_nd}d")
+        joins.append("LEFT JOIN fa ON fa.symbol = o2.symbol AND fa.ts = o2.ts")
+        joins.append("LEFT JOIN fm ON fm.symbol = o2.symbol")
+        if "funding_n" in cols:
+            sel.append(f"CASE WHEN {guard} THEN NULL "
+                       f"ELSE coalesce(fa.f_n, 0) END AS funding_n")
+    if need_age:
+        sel.append("coalesce(ab.n_before, 0) + o2.rn AS age_bars")
+        joins.append("LEFT JOIN ab ON ab.symbol = o2.symbol")
+    if need_qv:
+        sel.append("CASE WHEN o2.qv20 IS NULL THEN NULL "
+                   "ELSE o2.qv_rk::DOUBLE / o2.qv_nk END AS qv_pct")
+
+    return (f"""COPY (
+        WITH {', '.join(ctes)}
+        SELECT {', '.join(sel)}
+        FROM o2
+        {' '.join(joins)}
+        ORDER BY o2.symbol, o2.ts
+      ) TO {_q(out)} (FORMAT PARQUET)""")
+
+
+
+# ---------------------------------------------------------------------------
+# 加密「真实资金费表」导出（2026-10-16，缺陷单 CRYPTO-SRC-FUNDING-01 附带）
+# ---------------------------------------------------------------------------
+# 引擎的 `--funding <path>` 要**一个 parquet 文件**（列契约 `symbol, funding_time,
+# funding_rate, mark_price`，不可改名）。此前这条通路只能靠**手工导出的工作区文件**
+# （`工作区\...\funding_13.parquet` 之类）—— 换机/换池/清理工作区就断，且在策略文件里
+# 写死一条工作区路径本身就是"把过程文件当资产"。
+# 本函数把**库内**资金费按同一契约导出到本轮 run 的 inputs 目录（`CONFIG["funding"]="live"`），
+# 于是策略只需要说"用库里的真实费率"，不再依赖任何外部文件。
+#
+# ⚠️ 与**信号列**（`funding_Nd`）是两件事，别混：列=策略看得见的特征（as-of 防前视）；
+#    表=引擎逐笔结算用的现金流（按 `funding_time` 实际时刻结，半开区间 (last_t, t]）。
+# ---------------------------------------------------------------------------
+
+FUNDING_EXPORT_COLS = ("symbol", "funding_time", "funding_rate", "mark_price")
+
+
+def materialize_funding_crypto(out_dir: Path, codes: list, *,
+                               freq: str = CRYPTO_DEFAULT_FREQ) -> tuple[str, dict]:
+    r"""把 `ducklake_crypto.funding` 按引擎契约导出到 `<out_dir>/inputs/funding.parquet`。
+
+    - 只导 `codes` 里的标的（引擎的覆盖性检查按 decisions 的标的做，多导没用还慢）；
+    - **丢掉非法行**（`funding_rate`/`mark_price` 非有限、`mark_price <= 0`）——
+      引擎对这类值 `rejected` 拒跑，而它们是**源侧脏数据**（不是本策略的问题）：
+      丢掉的行数记进 meta 的 `dropped_bad_rows`，**不静默**；
+    - 空表即 bad_args（fail-closed：宁可不跑，也别让引擎静默按 0 费率计成本）。
+    """
+    from . import dblink
+
+    if not codes:
+        raise BadArgs("加密资金费表导出要求给标的（`codes`）—— 空标的集无处可导")
+    dest = Path(out_dir) / "inputs"
+    dest.mkdir(parents=True, exist_ok=True)
+    out = str(dest / "funding.parquet")
+    sym_lit = ",".join(_q(str(c).strip().upper()) for c in codes)
+    con = duckdb.connect(":memory:")
+    con.execute("SET threads=4; SET memory_limit='4GB'")
+    con.execute(f"SET temp_directory='{dest / 'tmp'}'")
+    try:
+        dblink.attach_crypto(con)
+        con.execute(f"""
+        COPY (
+          SELECT symbol, funding_time, funding_rate::DOUBLE AS funding_rate,
+                 mark_price::DOUBLE AS mark_price
+          FROM crypto.funding
+          WHERE symbol IN ({sym_lit})
+            AND funding_rate IS NOT NULL AND isfinite(funding_rate)
+            AND mark_price IS NOT NULL AND isfinite(mark_price) AND mark_price > 0
+          ORDER BY symbol, funding_time
+        ) TO {_q(out)} (FORMAT PARQUET)
+        """)
+        n, nc, mn, mx = con.execute(
+            f"SELECT count(*), count(DISTINCT symbol), min(funding_time)::VARCHAR, "
+            f"max(funding_time)::VARCHAR FROM read_parquet({_q(out)})").fetchone()
+        tot = con.execute(
+            f"SELECT count(*) FROM crypto.funding WHERE symbol IN ({sym_lit})").fetchone()[0]
+    finally:
+        con.close()
+    if not n:
+        raise BadArgs(
+            f"加密资金费表导出为空：{len(codes)} 只标的在 ducklake_crypto.funding 里一行都没有。"
+            f"检查标的拼写；或先跑 `加密日更.py --datasets funding`（`md_tools crypto status`）。")
+    meta = {"source": "crypto.funding", "rows": int(n), "codes": int(nc),
+            "time_min": mn, "time_max": mx, "freq_of_bars": freq,
+            "dropped_bad_rows": int(tot) - int(n), "path": out, "sha256": _sha256(out)}
+    (dest / "funding.source.json").write_text(
+        json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
+    return out, meta
+
+
 def materialize_bars_crypto(strat, out_dir: Path, *,
                             period: tuple[str | None, str | None] | None = None,
                             freq: str = CRYPTO_DEFAULT_FREQ,
                             codes: list | None = None,
-                            allow_partial_day: bool = False) -> tuple[str, dict]:
+                            allow_partial_day: bool = False,
+                            cols: Any = None) -> tuple[str, dict]:
     r"""`bars="crypto[:<freq>]"`：从 `ducklake_crypto.kline` 装配 bars 宽表。
 
     **标的必须显式声明**（fail-closed）—— 取 `codes` 参数（pipeline 的 `pl["codes"]`）
@@ -313,6 +614,13 @@ def materialize_bars_crypto(strat, out_dir: Path, *,
     🔴 为什么不默认"全库 528 只"：加密全库 1h × 2 年是 **708 万行**，默认拉全量既慢又不
     是任何人想要的东西；更要紧的是**"猜标的市场"正是本项目记录过的事故模式**
     （参考实现曾把全 A 股篮子路由到 CryptoEngine）—— 市场规则一律**显式指定**，不推断。
+
+    **派生列**（2026-10-16，缺陷单 CRYPTO-SRC-FUNDING-01）：
+    `cols` = 要追加的列名（`funding_<N>d`/`funding_last`/`funding_n`/`age_bars`/`qv_pct`，
+    口径见本文件上方「加密源派生列」段）。解析优先级
+    **`cols` 参数（pipeline 的 `pl["crypto_columns"]`）> `CONFIG["crypto_columns"]`
+    > `CONFIG["params"]["crypto_columns"]`**（后两者让策略自己声明，`--params` 可覆盖）。
+    **缺省空 = 不开**：走与旧版**字节级相同**的 SQL 分支 ⇒ 既有 run 逐位不变。
     """
     from . import dblink
     from .universe import crypto_symbols_of
@@ -320,11 +628,25 @@ def materialize_bars_crypto(strat, out_dir: Path, *,
     # 标的来源优先级：调用侧 codes > CONFIG.crypto_symbols > CONFIG.universe 里的 crypto: 项
     spec_codes = codes or strat.config.get("crypto_symbols") or crypto_symbols_of(
         strat.config.get("universe"))
-    syms = [str(c).strip().upper() for c in spec_codes if str(c).strip()]
+    # `"all"` / `crypto:ALL` = **全池**（库内该周期**有数据**的全部标的，装配时现场解析）
+    # —— 横截面策略（如 crypto_funding_short）要的是"全池 + 分层过滤"，不是硬编码符号串。
+    # 它与"按数据源猜市场"是两件事：市场由 `bars="crypto"` 显式钉死，这里只决定**取哪些符号**。
+    # ⚠️ 只在**显式写** `all`/`ALL` 时触发（符号列表里恰好有个叫 ALL 的合约？库内没有）；
+    #    解析出的符号集会进产物 meta（`codes` / `universe_mode`），不是黑箱。
+    if isinstance(spec_codes, str):
+        spec_codes = [spec_codes]
+    syms = [str(c).strip().upper() for c in (spec_codes or []) if str(c).strip()]
+    all_mode = len(syms) == 1 and syms[0] in ("ALL", "*")
     if not syms:
         raise BadArgs('加密 bars 源要求显式声明标的：在策略 CONFIG 写 '
-                      'universe=["crypto:BTCUSDT,ETHUSDT"]（推荐），'
+                      'universe=["crypto:BTCUSDT,ETHUSDT"]（推荐）、'
+                      'universe=["crypto:ALL"]（全池，横截面策略用），'
                       '或 crypto_symbols=[...]，或在调用侧传 codes=[...]')
+    # 派生列：显式参数 > CONFIG 顶层 > CONFIG.params（strategy-dev 约定：可调项进 params）
+    want_cols = crypto_opt_cols(
+        cols if cols is not None else (
+            strat.config.get("crypto_columns")
+            or (getattr(strat, "params", None) or {}).get("crypto_columns")))
     p = list(strat.config.get("period") or [])
     p0 = str(period[0]) if period and period[0] else (str(p[0]) if p else "20190901")
     p1 = str(period[1]) if period and period[1] else (str(p[1]) if len(p) > 1 else "20991231")
@@ -333,7 +655,6 @@ def materialize_bars_crypto(strat, out_dir: Path, *,
             raise BadArgs(f"period.{nm} 须为 8 位日期，得到 {v!r}")
     t0 = f"{p0[:4]}-{p0[4:6]}-{p0[6:]} 00:00:00"
     t1 = f"{p1[:4]}-{p1[4:6]}-{p1[6:]} 23:59:59"
-    sym_lit = ",".join(_q(c) for c in syms)
 
     # 🔴 **默认排除"未走完的当日"**（2026-10-02 交付评估 D2）：库里的当日 bar 是
     # 日更时刻的**残缺快照**（实测 1h 只 8/24 根、1m 396/1440、1d 中位仅 23.3% 日量），
@@ -358,8 +679,26 @@ def materialize_bars_crypto(strat, out_dir: Path, *,
     con.execute(f"SET temp_directory='{tmp}'")
     try:
         dblink.attach_crypto(con)
-        # ORDER BY 勿省：行序确定 → parquet sha 可复现（与 A 股装配同规矩）
-        con.execute(f"""
+        if all_mode:
+            # 全池 = 该周期在**本区间内**有 bar 的标的（口径可见：只认有行情的符号）。
+            # 少了这一段，横截面策略只能把 500+ 个符号硬编码进策略文件。
+            syms = [r[0] for r in con.execute(
+                f"SELECT DISTINCT symbol FROM crypto.kline "
+                f"WHERE freq = {_q(freq)} "
+                f"  AND ts BETWEEN TIMESTAMP {_q(t0)} AND TIMESTAMP {_q(t1)} {tail_guard} "
+                f"ORDER BY 1").fetchall()]
+            if not syms:
+                raise BadArgs(
+                    f'crypto:ALL 全池为空：freq={freq} × [{t0} ~ {t1}] 没有任何 K 线 —— '
+                    f'检查该周期是否已落库（`md_tools crypto status`）与区间是否落在覆盖内')
+        sym_lit = ",".join(_q(c) for c in syms)
+        if want_cols:
+            # 带派生列：走 `_crypto_cols_sql`（同一 COPY 目标；列 = 原契约 + 追加列）
+            sql = _crypto_cols_sql(freq=freq, sym_lit=sym_lit, t0=t0, t1=t1,
+                                   tail_guard=tail_guard, out=out, cols=want_cols)
+        else:
+            # 原分支：**一个字符都不改**（判据③：不开开关时既有 run 逐位不变）
+            sql = f"""
         COPY (
           SELECT symbol AS ts_code, ts AS time, strftime(ts, '%Y%m%d') AS d8,
                  open, high, low, close,
@@ -374,7 +713,9 @@ def materialize_bars_crypto(strat, out_dir: Path, *,
             {tail_guard}
           ORDER BY symbol, ts
         ) TO {_q(out)} (FORMAT PARQUET)
-        """)
+        """
+        # ORDER BY 勿省：行序确定 → parquet sha 可复现（与 A 股装配同规矩）
+        con.execute(sql)
         n, nc, mn, mx = con.execute(
             f"SELECT count(*), count(DISTINCT ts_code), min(time)::VARCHAR, max(time)::VARCHAR "
             f"FROM read_parquet({_q(out)})").fetchone()
@@ -382,6 +723,8 @@ def materialize_bars_crypto(strat, out_dir: Path, *,
         # 原先只判「总行数 > 0」⇒ 声明 3 只但库里只有 1 只有数据时**静默放行**，
         # 回测少跑标的、绩效照出，而 `codes` 只报实际数、没人比对声明数。
         # 加密标的拼错（`BTCCUSDT`）或落在 1m 的 20 只之外时正是这个形状 —— 静默少标的。
+        # ⚠️ 全池模式（`crypto:ALL`）下这条**不适用**：符号集就是从同一张表按同一区间
+        #    查出来的（恒相等），跑它只会自我确认。
         got = {r[0] for r in con.execute(
             f"SELECT DISTINCT ts_code FROM read_parquet({_q(out)})").fetchall()}
     finally:
@@ -392,7 +735,7 @@ def materialize_bars_crypto(strat, out_dir: Path, *,
             f"加密装配为空：{len(syms)} 只 × freq={freq} × [{t0} ~ {t1}] 没有任何 K 线。"
             f"检查 ① 该周期是否已落库（`md_tools crypto status`）；"
             f"② 1m 目前只落了 20 只主流；③ 区间是否落在数据覆盖内。")
-    missing = [s for s in syms if s not in got]
+    missing = [s for s in syms if s not in got] if not all_mode else []
     if missing:
         raise BadArgs(
             f"加密装配缺标的：声明 {len(syms)} 只，实得 {len(got)} 只；"
@@ -415,6 +758,14 @@ def materialize_bars_crypto(strat, out_dir: Path, *,
         "partial_tail_cut": None if allow_partial_day else _today0,
         "sha256": _sha256(out),
     }
+    if want_cols:
+        # 派生列**只在真开了才写进 meta**（不开关时 meta 与旧版逐字节相同）
+        meta["extra_cols"] = list(want_cols)
+    if all_mode:
+        # 全池模式的解析结果必须落进产物（否则事后无法回答"这一轮到底跑了哪些符号"）
+        # ⚠️ 只在全池时写：显式列表的 run 其 meta 与旧版**逐字节相同**（判据③）
+        meta["universe_mode"] = "all"
+        meta["symbols_resolved"] = list(syms)
     return out, meta
 
 
@@ -483,6 +834,95 @@ def spec_gaps(con, specs_src: str) -> list:
     return con.execute(_SPEC_GAP_SQL.format(src=specs_src)).fetchall()
 
 
+# ---------------------------------------------------------------------------
+# 期货「换月价差」（展期价差 / roll gap）—— 2026-10-14（缺陷单 F-3）
+# ---------------------------------------------------------------------------
+# ## 为什么需要这一列
+# `<品种>0.<交易所>`（`MA0.CZCE`）是新浪的**未后复权主力连续**码：它把不同合约的行情
+# **拼接**成一条长序列（不可直接交割，只作研究/信号序列）。拼接那一天，序列的"收益"里
+# 混进了**两个合约之间的价差**——真实滚动持仓并不赚这笔钱，而回测会把它当成策略收益。
+#
+# ## 推导（多少被当成了收益）
+# 记拼接发生在序列第 t 日（t−1 日序列取旧主力 A 的价、t 日起取新主力 B 的价）：
+#   · 序列收益(t)   = P_B(t)/P_A(t−1) − 1
+#   · 真滚动收益(t) = P_B(t)/P_B(t−1) − 1   （在 t−1 收盘把 A 换成 B 的滚动持仓）
+#   两者之差 = (P_B(t−1) − P_A(t−1)) / P_A(t−1)
+# ⇒ 序列凭空多出 `gap := P_B(t−1) − P_A(t−1)`（每单位）。持仓 `lots` 手、
+#   乘数 `mult` ⇒ 假收益 = `gap × lots × mult × sign(dir)`：
+#   **多仓在 gap > 0（正向展期 / 远月升水）时被高估 ⇒ 扣掉它；空仓符号相反。**
+#   记账在引擎侧（`apps\strategy_rs\src\engine_fut.rs` 的 roll_gap 段），口径必须与这里同源。
+#
+# ## 拼接点怎么定：**实测口径**，不是照抄 fut_main 的换月日（🔴 两条实测反例）
+# 实测（2026-10-14，只读 `ducklake_fut`）：`fut_main.main_symbol` 的 OI 换月日 **≠**
+# 连续码的真实拼接点，两个方向都有反例：
+#   · **C0.DCE**：OI 于 10-12 收盘反超 ⇒ `fut_main` 10-13/10-14 两行**都是** `C2701.DCE`
+#     （库内看不到 diff），而连续码 **10-14 才真拼接**（10-13 日末 2195 == `C2611.DCE`；
+#     10-14 日末 2216 == `C2701.DCE`，OI/volume 也都对上）⇒ 按逐日 diff 收会**漏计**
+#     （真价差 = 2224 − 2195 = **+29**，C 乘数 10 ⇒ 每手 **290 元**）。
+#   · **PB0.SHFE**：`fut_main` 于 10-14 把主力切成 `PB2612.SHFE`（`switched=True`），
+#     但连续码当天**仍逐根等于 `PB2611.SHFE`**（ts=10-13 21:05~21:50 全等）
+#     ⇒ 按 diff 收会在**不含价差的 bar 上凭空扣钱**（假成本）。
+#   ⇒ 本列**以"序列自己跟了哪一码"为准**（拼接点实测），`fut_main` 只用来给
+#     **候选集**（当日主力 / 次主力）—— **不依赖 `switched`**（该列历史上是坏的，
+#     FUT-20261014-01 已修但仍不作判据）、不依赖 `prev_symbol` 的写法。
+#
+# ## 判据（逐条可复算）
+#   ① 连续码当**日末价**（同 freq 最后一根 bar 的收盘）与候选码当日日末价**精确相等**
+#      （< 1e-9）⇒ 认定序列当天跟的是那一码；并列时优先主力
+#      （并列 ⇒ 两码同价 ⇒ 该处 gap 必为 0，不产生金额误差）。
+#   ② 与**上一交易日**（同品种在 `fut_main` 里的上一天）的跟踪目标不同 ⇒ 该日为换月 bar。
+#   ③ `roll_gap` = 新码在 t−1 的日末价 − 旧码在 t−1 的日末价（**都在前一交易日取样**：
+#      拼接的瞬间发生在 t−1 收盘之后、t 首根 bar 之前）。
+#   ④ 识别不到（`fut_main` 无覆盖 / 序列跟的是第三码 / 缺日末价）⇒ `roll_gap = 0`
+#      （**保守：不收费**）并进 `meta["roll"]` 计数 —— 不静默（`gap_na` / `idt_days`）。
+#   ⑤ 真实合约（非连续码）恒 0（它就是它自己，没有拼接）。
+#
+# ⚠️ **残余缺口（如实登记，不许当已建模）**：本口径只在"**库里同时有**该主力/次主力合约的
+# 同 freq 行情"时才能识别拼接点 —— 本仓合约级历史较短（多数品种只有近一年、且只落了少数
+# 合约），故 2026 之前的历史换月基本识别不到（`meta["roll"]["idt_days"]` 会很低）。
+# 这类日子仍是"知情近似"，消费方**必须**把它写进 `unmodeled`。
+
+
+def _fut_roll_ctes(freq: str, d1: str) -> str:
+    """连续码换月识别的 CTE 片段（口径正本见上方长注释；COPY 与计数两处共用同一段）。"""
+    f, e = _q(freq), _q(d1)
+    return f"""
+      _fm AS (SELECT trading_day, upper(variety) AS variety, main_symbol, second_symbol,
+                     lag(trading_day) OVER (PARTITION BY upper(variety) ORDER BY trading_day)
+                       AS prev_day
+              FROM fut.fut_main
+              WHERE trading_day <= DATE {e} AND main_symbol IS NOT NULL),
+      _dcl AS (SELECT symbol, trading_day, arg_max(close, ts) AS day_close
+               FROM fut.fut_kline WHERE freq = {f} AND trading_day <= DATE {e}
+               GROUP BY 1, 2),
+      _cand AS (SELECT symbol, trading_day, day_close FROM _dcl
+                WHERE symbol IN (SELECT main_symbol FROM _fm
+                                 UNION SELECT second_symbol FROM _fm)),
+      _idt AS (SELECT s.symbol AS cont_symbol, m.trading_day, m.prev_day,
+                      (SELECT c.symbol FROM _cand c
+                        WHERE c.symbol IN (m.main_symbol, m.second_symbol)
+                          AND c.trading_day = m.trading_day
+                          AND abs(c.day_close - s.day_close) < 1e-9
+                        ORDER BY CASE WHEN c.symbol = m.main_symbol THEN 0 ELSE 1 END
+                        LIMIT 1) AS tracked
+               FROM _dcl s
+               JOIN _fm m ON m.variety = upper(regexp_extract(s.symbol, '^([A-Za-z]+)', 1))
+                         AND m.trading_day = s.trading_day
+               WHERE regexp_matches(s.symbol, {_q(_FUT_CONT_RE)})),
+      _sw AS (SELECT i.cont_symbol, i.trading_day, i.tracked AS new_sym,
+                     p.tracked AS old_sym, p.trading_day AS prev_day
+              FROM _idt i JOIN _idt p
+                ON p.cont_symbol = i.cont_symbol AND p.trading_day = i.prev_day
+              WHERE i.tracked IS NOT NULL AND p.tracked IS NOT NULL
+                AND i.tracked <> p.tracked),
+      _rg AS (SELECT w.cont_symbol, w.trading_day, w.new_sym, w.old_sym, w.prev_day,
+                      (SELECT day_close FROM _cand
+                        WHERE symbol = w.new_sym AND trading_day = w.prev_day)
+                    - (SELECT day_close FROM _cand
+                        WHERE symbol = w.old_sym AND trading_day = w.prev_day) AS gap
+              FROM _sw w)"""
+
+
 def materialize_bars_fut(strat, out_dir: Path, *,
                          period: tuple[str | None, str | None] | None = None,
                          freq: str = FUT_DEFAULT_FREQ,
@@ -512,6 +952,11 @@ def materialize_bars_fut(strat, out_dir: Path, *,
 
     ⚠️ 区间按 **`trading_day`**（不是 `ts` 的自然日）过滤 —— 夜盘归属由落地层算好，
     按自然日切会**错一天 = 前视一天**。
+
+    🔴 **新列 `roll_gap`（2026-10-14 缺陷单 F-3）**：连续码的**换月展期价差**（拼接点那一根
+    bar 上 = 新码(t−1) − 旧码(t−1) 的日末价差，其余恒 0；真实合约恒 0）。口径与推导见
+    `_fut_roll_ctes` 上方长注释；本次生效程度回显在 `meta["roll"]`。引擎按
+    `roll_gap × lots × multiplier × sign(持仓)` 记账（缺列 / 全 0 ⇒ 引擎行为逐位不变）。
     """
     from . import dblink
     from .universe import fut_symbols_of
@@ -560,9 +1005,13 @@ def materialize_bars_fut(strat, out_dir: Path, *,
     con.execute(f"SET temp_directory='{tmp}'")
     try:
         dblink.attach_fut(con)
+        # 换月价差 CTE（口径正本见 `_fut_roll_ctes` 上方长注释）：COPY 与计数两处共用同一段，
+        # 防"判据与实现两处漂移"。
+        _roll_cte = _fut_roll_ctes(freq, d1)
         # ORDER BY 勿省：行序确定 → parquet sha 可复现（与其它源同规矩）
         con.execute(f"""
         COPY (
+          WITH {_roll_cte}
           SELECT k.symbol AS ts_code, CAST(k.ts AS VARCHAR) AS time,
                  -- 🔴 `trading_day` **必须归一成 YYYYMMDD**（`strftime`），不能直接
                  -- `CAST(... AS VARCHAR)`：DuckDB 会把 DATE 渲染成带横杠的 ISO
@@ -576,6 +1025,11 @@ def materialize_bars_fut(strat, out_dir: Path, *,
                  k.close AS close_raw,        -- 别名：与 A 股双视图同名列对齐
                  1.0 AS adj_factor,           -- 期货无复权 → 恒等（显式写成 1.0，不是缺列）
                  k.volume AS vol, k.amount, k.open_interest, k.settle,
+                 -- 🔴 **换月价差**（2026-10-14 缺陷单 F-3）：只在这一天非 0（= 连续码的
+                 -- 拼接点），值 = 新码(t−1) − 旧码(t−1) 的日末价差。真实合约恒 0。
+                 -- 引擎按 `gap × lots × multiplier × sign(持仓)` 记账；缺列/全 0 时
+                 -- 引擎行为与加这一列之前**逐位相同**（见 `engine_fut.rs`）。
+                 COALESCE(rg.gap, 0.0) AS roll_gap,
                  CASE
                    WHEN regexp_matches(k.symbol, {_q(_FUT_CONT_RE)}) THEN TRUE
                    ELSE EXISTS (SELECT 1 FROM fut.fut_main m
@@ -596,6 +1050,8 @@ def materialize_bars_fut(strat, out_dir: Path, *,
                                   AND m.main_symbol = k.symbol)
                  END AS is_main
           FROM fut.fut_kline k
+          LEFT JOIN _rg rg
+            ON rg.cont_symbol = k.symbol AND rg.trading_day = k.trading_day
           WHERE k.freq = {_q(freq)} AND k.symbol IN ({sym_lit})
             AND k.trading_day BETWEEN DATE {_q(d0)} AND DATE {_q(d1)}
           ORDER BY k.symbol, k.ts
@@ -621,6 +1077,31 @@ def materialize_bars_fut(strat, out_dir: Path, *,
         got = {r[0] for r in con.execute(
             f"SELECT DISTINCT ts_code FROM read_parquet({_q(out_w)})").fetchall()}
         ns = con.execute(f"SELECT count(*) FROM read_parquet({_q(specs_w)})").fetchone()[0]
+        # 换月价差（`roll_gap`）计数，与上面的 COPY 共用同一段 CTE（防两处漂移）。
+        # ⚠️ 计数必须**落到本次产物范围内**（标的集 × 窗口）—— 否则会把别的品种/别的日子的
+        # 换月算进来（`_sw`/`_rg` 是在整个 `fut_main` 覆盖上算的），读报告的人会以为"本次
+        # 装配里有 N 个换月 bar"。
+        # `switch_days` = 窗口内识别到的拼接点；`gap_na` = 识别到了但缺日末价（按 0 计，保守）；
+        # `idt_days` = 序列"跟踪目标可判定"的天数（= 本口径的覆盖度，越低越说明合约级历史不足）。
+        _scope = (f"cont_symbol IN ({sym_lit}) "
+                  f"AND trading_day BETWEEN DATE {_q(d0)} AND DATE {_q(d1)}")
+        roll_sw, roll_na, roll_idt = con.execute(f"""
+            WITH {_roll_cte}
+            SELECT (SELECT count(*) FROM _sw WHERE {_scope}),
+                   (SELECT count(*) FROM _rg WHERE gap IS NULL AND {_scope}),
+                   (SELECT count(*) FROM _idt WHERE tracked IS NOT NULL AND {_scope})""").fetchone()
+        roll_bars, = con.execute(f"""WITH {_roll_cte}
+            SELECT count(*) FROM _rg
+            WHERE gap IS NOT NULL AND gap <> 0 AND cont_symbol IN ({sym_lit})
+              AND trading_day BETWEEN DATE {_q(d0)} AND DATE {_q(d1)}""").fetchone()
+        # 纵深防御：产物里**必须真的有**这一列（SQL 被改坏时给可读报错，而不是让下游
+        # 引擎报"未建模"或让计数查询抛 duckdb 的 Binder Error —— 报错指向错方向比没报错更坏）
+        _ocols = [r[0] for r in con.execute(
+            f"DESCRIBE SELECT * FROM read_parquet({_q(out_w)})").fetchall()]
+        if "roll_gap" not in _ocols:
+            raise RuntimeError(
+                "内部一致性：期货装配产物缺 `roll_gap` 列（2026-10-14 缺陷单 F-3 换月价差）"
+                " —— 装配 SQL 被改坏了，请恢复 `COALESCE(rg.gap, 0.0) AS roll_gap`")
         # 🔴 **规格完整度前置校验**（2026-10-13 实测暴露）：引擎对缺参数 fail-closed，
         # 但它的报错只点一个合约名（`CS0.DCE 的 fee_mode="" 无法识别`），用户分不清是
         # "数据没抓到"还是"填错了"。这里**提前**把缺项逐项列出来。
@@ -710,7 +1191,10 @@ def materialize_bars_fut(strat, out_dir: Path, *,
                 f"`in_universe` 会全为 false ⇒ 引擎按「掉出主力」处理 ⇒ **开仓次日就换月平仓**，"
                 f"回测看起来在跑、其实一天都没持有，而结构性判据全绿（静默全错）。\n"
                 f"三条出路：① **研究用连续码**（`MA0.CZCE` —— 恒 `in_universe=True`，无需换月；"
-                f"代价是换月点不产生跳空成本，属知情近似）；② 等 `fut_main` 逐日累积够窗口"
+                f"换月点的**展期价差已按 `roll_gap` 建模**（2026-10-14 缺陷单 F-3，拼接点实测口径，"
+                f"见 `_fut_roll_ctes` 注释）——**但只在库里同时有该主力/次主力同 freq 行情时才识别得到**，"
+                f"识别不到的日子仍是知情近似 ⇒ 消费方必须看 `meta['roll']` 并写进 unmodeled）；"
+                f"② 等 `fut_main` 逐日累积够窗口"
                 f"（落地脚本每次写当天，历史只会往前走）；③ 自己按真实合约造一份 `in_universe` 列"
                 f"并用 `--bars` 直调引擎（此时引擎的换月逻辑才是被验对象）。")
         if bad_spec:
@@ -755,6 +1239,19 @@ def materialize_bars_fut(strat, out_dir: Path, *,
         # 🔴 **假设值的如实留痕**（非空即表示本次装配含手工假设 ⇒ 调用方必须打出来标注）
         "assumed_specs": assumed,
         "spec_gaps_before_assume": [[s, m.strip()] for s, m in (gaps0 or [])],
+        # 🔴 **换月价差口径回显**（缺陷单 F-3，2026-10-14）：本次产物里 `roll_gap` 生效到什么
+        # 程度。`bars` = 产物内 roll_gap ≠ 0 的 bar 数（= 换月 bar）；`switch_days` = 识别到的
+        # 拼接点数；`gap_na` = 识别到但缺日末价、**按 0 保守处理**的点数；
+        # `idt_days` = 序列跟踪目标可判定的天数（口径覆盖度 —— 本仓合约级历史短，这个数小
+        # 就意味着"多数历史换月识别不到"，消费方**必须**把它写进 unmodeled，别当已建模）。
+        "roll": {
+            "model": "splice_verified",
+            "freq": freq,
+            "bars": int(roll_bars),
+            "switch_days": int(roll_sw or 0),
+            "gap_na": int(roll_na or 0),
+            "idt_days": int(roll_idt or 0),
+        },
     }
     return out, meta
 

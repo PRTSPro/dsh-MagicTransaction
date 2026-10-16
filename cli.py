@@ -252,9 +252,18 @@ def _print_human(cmd: str, data: dict[str, Any]) -> None:
             _lbl = "同池等权" if _k == "pool_equal_weight" else _k.replace("index_", "指数 ")
             print(f"  基准 {_lbl}：{( _b.get('return') or 0) * 100:+.2f}%")
         if f:
+            _rex, _rna, _rn = (f.get("rejects_execution"), f.get("rejects_not_applicable"),
+                               f.get("rejects"))
+            _tot = (_rex or 0) + (_rna or 0) if (_rex is not None or _rna is not None) else None
+            # 🔴 2026-10-14 缺陷单 F-6：拒单**分两类** —— 「无反向仓可平」是决策不适用，
+            # 不是执行失败；执行拒单率 = 执行失败 /(执行失败 + 不适用)，原始拒单数并列供对照。
+            _rate = f"{_rex / _tot * 100:.1f}%" if _tot else "—"
+            _cls_txt = (f"（执行失败 {_rex} / 决策不适用 {_rna} = 执行拒单率 {_rate}，不含不适用）"
+                        if _tot is not None else "")
             print(f"  漏斗：物化码 {f.get('codes_materialized')} → 信号边沿 "
                   f"{f.get('buy_edges') if f.get('buy_edges') is not None else f.get('entries_rows')} → "
-                  f"成交 {f.get('trades')} / 拒单 {f.get('rejects')} → 期末持仓 {f.get('open_positions_end')} 只")
+                  f"成交 {f.get('trades')} / 拒单 {f.get('rejects')}{_cls_txt} → "
+                  f"期末持仓 {f.get('open_positions_end')} 只")
         if data.get("cli_defaulted"):
             print(f"  ★ 未显式指定的口径项（由 CLI 五件套缺省填入）：{', '.join(data['cli_defaulted'])}")
         if data.get("report_error"):
@@ -761,12 +770,27 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
         raise BadArgs(f"--universe-mode 须为 union|daily，得到 {um!r}")
 
     # ---- 五件套：缺省显式注入（不让引擎缺省静默接管），并记录哪些是 CLI 补的 ----
+    # 🔴 **「生效 bars」必须在判域之前定下来**（2026-10-16 P1-3b 回归修）：
+    # 缺省数据源现在会读策略 `CONFIG["bars"]`（见下方 pl 组装），而 `_foreign_bars`
+    # 原先**只看命令行 `--bars`** ⇒ 不传 `--bars` 时判 False ⇒ 注入 A 股专属
+    # `--sell-fill close` ⇒ 加密/期货引擎 fail-closed 拒跑（实测 rc=2）。
+    # 与 AGENTS.md 记的「产线改口径、判据只改一半」是同一个坑。
+    _eff_bars_for_domain = (strs["--bars"] or "").strip()
+    if not _eff_bars_for_domain:
+        try:      # 与下方 pl 组装**同源**（都从 CONFIG["bars"] 取）；探测失败回落 lake
+            from .loader import load as _load_probe0
+            _eff_bars_for_domain = str(
+                (_load_probe0(strategy).config or {}).get("bars") or "lake")
+        except Exception:  # noqa: BLE001
+            _eff_bars_for_domain = "lake"
     fill_mode = strs["--fill-mode"] or "next_open"
     # 🔴 加密/期货域不吃 `--sell-fill`（引擎 fail-closed：A 股专属旗标）—— 2026-10-07 修加密：
     # 此前 CLI **恒**补缺省 "close" ⇒ `--bars crypto:5m` 的回测一条都跑不起来
     # （实测 `bad_args: --sell-fill 是 A 股专属旗标，不能用于 --market crypto`）。
     # 2026-10-13 期货域同理（`--bars fut:1d` 撞同一堵墙）⇒ 判据扩成"非 A 股一律不注入"。
-    _foreign_bars = (strs["--bars"] or "").strip().lower().startswith(("crypto", "fut"))
+    # 判**生效值**（命令行为空时 = 策略 CONFIG 声明的数据源），不是只看命令行 ——
+    # 回归：不带 --bars 跑 CONFIG 声明了 bars 的加密策略必须 rc=0（否则注入 --sell-fill）
+    _foreign_bars = _eff_bars_for_domain.strip().lower().startswith(("crypto", "fut"))
     sell_fill = strs["--sell-fill"] or ("" if _foreign_bars else "close")
     defer_max = int(nums.get("--defer-max", 3.0))
     capital = float(nums.get("--capital", 100000.0))
@@ -784,8 +808,15 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
                                      ("converge", "--converge")) if f not in given
                      and not (n == "sell_fill" and _foreign_bars)]
 
+    # 🔴 **数据源缺省要读策略自己的 CONFIG["bars"]**（2026-10-16 生产模式验收 P1-3 修）：
+    # 原先恒 `strs["--bars"] or "lake"` ⇒ 策略在 CONFIG 里声明的数据源（如
+    # `"bars": "crypto:1d"`）**被 CLI 静默忽略**：加密策略拿到 A 股 lake 路径 ⇒ rc=2
+    # 「bars="lake" 要求策略 CONFIG 声明 fin_sql」——交付的策略文件**自己跑不起来**，
+    # 接手的人第一步就撞（只有显式 `--bars` 才对）。`--bars` 仍优先。
+    # ⚠️ 值已在上面**为判域提前解析**成 `_eff_bars_for_domain`（单一来源，别再造第二个探测）。
+    _bars_default = _eff_bars_for_domain or "lake"
     pl: dict[str, Any] = {
-        "strategy": strategy, "bars": strs["--bars"] or "lake",
+        "strategy": strategy, "bars": strs["--bars"] or _bars_default,
         "fill_mode": fill_mode, "sell_fill": sell_fill, "defer_max": defer_max,
         "capital": capital, "converge": converge, "mode": mode,
     }
@@ -875,6 +906,14 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
         "out_dir": out_dir, "run_dir": run_dir, "seconds": round(elapsed, 2),
         "perf": res.get("perf"), "window_perf": wp, "stats": res.get("stats"),
         "manage": res.get("manage"), "benchmarks": bench, "funnel": funnel,
+        # 🔴 **加密口径块必须进机器接口**（2026-10-16 生产模式验收 P1-2 修）：
+        # pipeline 早就在结果里带 `crypto`（单遍 L866 / 两遍 L1091），`metrics.json` 里也有，
+        # 但 CLI 的 `--json` envelope **没透传** ⇒ 走 CLI 的人拿不到
+        # `funding_mode` / `funding_paid` / `liq_fee_source` / `maint_tiers` /
+        # `funding_interval_mode` 这些**口径守门字段**，只能去翻磁盘上的 metrics.json
+        # —— 而文档与 AGENTS.md 明确要求"跨 run 比年化前先看这三个字段"。
+        # ⇒ 与"不静默降级"同源：口径字段在**任何**消费路径上都拿得到。
+        "crypto": res.get("crypto"),
         "sizing_ref": sr_meta or res.get("sizing_ref"),
         "effective_params": res.get("effective_params"),
         "cli_defaulted": cli_defaulted,
