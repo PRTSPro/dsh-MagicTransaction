@@ -43,6 +43,14 @@ for _s in (sys.stdout, sys.stderr):
 PY = r"E:\A-data\.venv\Scripts\python.exe"
 ROOT = Path(r"E:\A-data")
 
+# 🔴 备忘录（2026-10-16 收尾，门禁 R4）：**域名里不写套件数**。
+# 这里曾写死「策略层测试（17 套件）」而 run_all.py::SUITES 早已 19 ⇒ 门禁输出与事实不符
+# （与 AGENTS.md 那句「12 套件」同一类漂移）。套件数以 apps\strategy\tests\run_all.py 的
+# SUITES 为准（run_all.py 自己的汇总行会报套件名与例数）。
+# ⚠️ 为什么不改成「读 SUITES 长度再拼标签」：**门禁可信度.py 静态解析本表**
+#   （`name = _last_str(el.elts[0]) or "?"`，只认字符串字面量）⇒ 换成变量/表达式它解析出 ?，
+#   元判据 G1 立刻判红（2026-10-16 实测）。域名保持**字面量**是跨脚本契约，不是风格问题。
+
 # (域名, 命令 argv 额外部分, cwd, 说明, 是否属"快档")
 GATES = [
     # 2026-10-14 新增：**第 37 域「内存红线」**（老板定的顶层约束：任何操作不得让系统内存 >85%）。
@@ -150,7 +158,7 @@ GATES = [
     ("因子组合层", [str(ROOT / "scripts" / "v2" / "质检" / "因子组合层.py")],
      str(ROOT / "scripts" / "v2" / "质检"),
      "组合层旗标/10 列齐备/尾部剔除生效/中性化自证/越界 fail-closed（正反例，~30s）", True),
-    ("策略层测试（17 套件）", [str(ROOT / "apps" / "strategy" / "tests" / "run_all.py")],
+    ("策略层测试", [str(ROOT / "apps" / "strategy" / "tests" / "run_all.py")],
      str(ROOT / "apps" / "strategy" / "tests"),
      "core/manage/universe/loop/reports/crypto/crypto_xcheck/crypto_manage/ashare_xcheck/backtest", True),
     ("Rust 四环 test", [str(ROOT / "scripts" / "md_tools" / "build.py"), "test", "--release"],
