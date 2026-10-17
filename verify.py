@@ -41,6 +41,16 @@ from typing import Any
 
 from .errors import BadArgs
 
+import sys
+# --- 2026-10-17 三层架构迁移：事实层(D:\A-data\fact)/原始层(D:\A-data\raw) 单一来源 ---
+# ⚠️ 这个头**自足**（不依赖本文件已导入什么）：早期版本用裸 `sys`/`Path`，
+#    碰上 `import sys as _sys_enc` 或只有 `pathlib.Path` 的文件就没绑定 ⇒ NameError，
+#    而它只在**真跑/被 import 时**才炸（实测 t5_业务层 拖垮 run_all ⇒ T1~T10 全不可用）。
+import sys as _sys_p
+import pathlib as _pl_p
+_sys_p.path.insert(0, str(_pl_p.Path(__file__).resolve().parents[2] / "scripts" / "v2"))
+from 路径 import RAW_ROOT, FACT_ROOT  # noqa: E402
+
 DEFAULT_ANNUAL_DAYS = 244.0           # A 股；加密由 metrics.perf.annual_days 自报 365
 _TP_LINES = (0.05, 0.08, 0.10, 0.15)  # 止盈线候选（CHESHI 参考表用的四档）
 
@@ -768,7 +778,13 @@ def _xdxr_qty_events(codes: list[str], start: str, end: str, root: str | None = 
 
     if not codes:
         return [], None
-    root = root or str(Path(__file__).resolve().parents[2] / "parquet_v2" / "xdxr")
+    # 🔴 2026-10-17 三层架构迁移漏改点（由策略层 `verify` 套件当场抓住）：
+    #    原写 `Path(__file__).resolve().parents[2] / "parquet_v2" / "xdxr"` —— 那是**旧事实层路径**
+    #    （`E:\A-data\parquet_v2\xdxr`），迁移后事实层在 `D:\A-data\fact` ⇒ 这里读不到任何文件
+    #    ⇒ 本函数返回空 + 一句 error ⇒ `verify` 的「除权送转归一化」判据判红（PASS=51 FAIL=1）。
+    #    改成单一来源 `FACT_ROOT`（本文件顶部已 import）。
+    #    ⚠️ 这条判据的价值正在于此：**迁移漏改的路径会被它抓住**，而不是静默按 1.0 处理。
+    root = root or str(FACT_ROOT / "xdxr")
     y0, y1 = int(start[:4]), int(end[:4])
     files = [str(Path(root) / f"{y}.parquet") for y in range(y0, y1 + 1)]
     files = [f for f in files if Path(f).exists()]
