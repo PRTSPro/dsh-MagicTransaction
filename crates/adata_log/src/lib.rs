@@ -1221,15 +1221,14 @@ fn sanitize(s: &str) -> String {
         .collect()
 }
 
-/// 分段写（Rust 侧）：🔴 **2026-10-17 实测未收敛 ⇒ 缺省关，需 `ADATA_LOG_SEGMENT=1` 显式开**。
+/// 分段写（Rust 侧）：**缺省开**；`ADATA_LOG_SEGMENT=0` 回退「一 run 一文件」（与 Python 同一个开关）。
 ///
-/// 为什么不能缺省开：段是**多进程共享**的，而 Windows 上「追加打开 + 单次 write」**不原子**
-/// （Python 侧 8×500 压测实测丢 24% 记录 + 369 条粘连坏行）。Python 侧已用 `msvcrt` 字节区间锁解决
-/// （混合压测 6016/6016 记录、0 坏行）；**Rust 侧的 `LockFileEx` 实现未收敛** —— 单元测试
-/// `segment_rolls_to_next_seq`（同进程连写 700 条）实测退化成 **~0.25 记录/秒**
-/// （每条约 4 秒 = 锁重试预算 2 s × 2），即「自锁」未解开，疑似 `UnlockFileEx` 未生效。
-/// ⇒ **缺省关**：宁可继续写旧形态（安全），也不让 84% 的日志量走一条未验证的写路径。
-/// 打开时打一行 stderr 警告（**不静默**）：这条路径目前只适合单进程场景。
+/// 演进（两版，别照中间的草稿读）：
+///   · 第一版是「**多进程共享一个段** + 写方拿 `LockFileEx` 串行化」—— 已**废弃**：Windows 上共享文件
+///     「追加打开 + 单次 write」本身不原子（8×500 压测丢 24% 记录 + 369 条粘连坏行），而锁那条路实测自锁
+///     （同进程连写 700 条退化到 ~0.25 记录/秒）⇒ 那条路上曾把缺省**关**过一阵（历史，已不成立）。
+///   · 现行（2026-10-17 老板定案 ②）：**每进程一个段**（段名带 `~<写者标识>`，见 `writer_seg_key`）⇒
+///     **单写者、零锁**；合并/封口由 Python 侧 `日志.py seal` 做（按 run_id 整块搬，原子改名）。
 fn segment_enabled() -> bool {
     env_flag(ENV_SEGMENT, true)
 }
@@ -1963,15 +1962,11 @@ mod tests {
     /// 分段形态（2026-10-17）：超阈值 ⇒ **滚到下一个 seq 的 .tmp**（不是 .1 后备），且段名合契约；
     /// `path()` 报的是**当前**段（消费方要看"现在在写哪个文件"）。
     ///
-    /// 🔴 **2026-10-17 起 `#[ignore]`：Rust 侧的跨进程锁未收敛** —— 本条同进程连写 700 条实测
-    /// 退化成 **~0.25 记录/秒**（每条约 4 秒 = 锁重试预算 2s×2，疑似 `UnlockFileEx` 未生效 ⇒ 自锁）；
-    /// 同期 Python 侧同族压测（4 Python + 4 md_tools 混合、各 1500 行）**6016/6016 记录、0 坏行** ✔。
-    /// 复现：`cargo test --release -p adata_log --lib -- tests::segment_rolls_to_next_seq --exact --ignored`，
-    /// 用 `Get-ChildItem $env:TEMP\adata_log_test_* -Recurse | Measure-Object Length -Sum` 看它每秒只涨几百字节。
-    /// ⇒ 修好之前 **Rust 写侧缺省关段**（`segment_enabled` 缺省 false）；这条测试留着做"修好即摘 ignore"的判据。
+    /// 本条曾在「共享段 + 区间锁」那一版被 `#[ignore]` 过（锁自锁 ⇒ ~0.25 记录/秒）；
+    /// 改成**每进程一个段（单写者、零锁）**后已**摘掉 ignore**并转正（2026-10-17 老板定案 ②）。
     #[test]
     fn segment_rolls_to_next_seq() {
-        // 分段写缺省开（2026-10-17 老板定案 ②：每进程一个段 ⇒ 单写者、无锁）；本条只压阈值。
+        // 分段写缺省开（每进程一个段 ⇒ 单写者、无锁）；本条只压阈值、验滚动与命名。
         let case = EnvCase::new("segroll", &[("ADATA_LOG_MAX_MB", "1")]);
         let log = case.logger("md_tools");
         let chunk = "y".repeat(4096);

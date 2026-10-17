@@ -737,17 +737,20 @@ def l9_level(day_max_files: int, limit: int, orphan_n: int) -> str:
 
 
 def l10_level(sealed_n: int, missing_n: int, changed: list) -> str:
-    """L10 档位（纯函数）：已封口段被**改写** ⇒ FAIL；有封口段**没有指纹** ⇒ WARN（可 backfill）。
+    """L10 档位（纯函数）：已封口段被**改写** ⇒ FAIL；有封口段**没有指纹** ⇒ **FAIL**（2026-10-17 收严）。
 
     不可变性是硬链接的**唯一**前提（`备份体系.md` §4）：段一封口就一个字节都不许改，
-    否则旧快照的硬链接会跟着变（= 备份被污染，而且没人会发现）。
-    `missing_n` 只判 WARN：指纹台账是**派生数据**，缺条目可以 backfill 补，
-    但「有指纹且对不上」是**已经发生了改写** ⇒ FAIL。
+    否则旧快照的硬链接会跟着变（= 备份被污染，而且没人发现）。
+
+    🔴 **为什么「缺指纹」也从 WARN 收严成 FAIL**（独立验收复验单 ① 的抹红通道）：
+    判据的作用是**防篡改的机械证明**，而指纹是这条证明的**唯一凭据** —— 它一旦可以被「删掉/移走」
+    就退回「无凭据」状态；旧口径下 `mv _seal/<day>.json` 一个动作就能把「已改写的段」洗成 rc=0 的 WARN。
+    ⇒ **凭据缺失即判红**（`seal --backfill` 只补**缺失**条目，见 `cmd_seal`：已存在且 sha 不同 ⇒ 拒绝）。
     """
     if changed:
         return "FAIL"
     if sealed_n and missing_n:
-        return "WARN"
+        return "FAIL"
     return "PASS"
 
 
@@ -810,10 +813,13 @@ def l9_segments(root: Path, days: int = 3, st: dict = None) -> list:
                 key=lambda p: p.name, reverse=True)[: max(1, days)] if root.is_dir() else []
     per_day = {p.name: l9_scope_day(p) for p in dd}
     in_scope = [k for k, v in per_day.items() if v["segs"]]
-    ln = [("L9 分段与文件数：窗口 %d 天｜迁移后新增最多 %s，上限 %d｜段 %d 个（在写 .tmp %d）"
+    # 人读行**分开报两个数**（独立验收 ③）：已封口 / 在写 —— 一眼分清「并发多」还是「文件数失控」
+    _tmp_n = st.get("tmp_files", 0)
+    ln = [("L9 分段与文件数：窗口 %d 天｜迁移后新增最多 %s，上限 %d"
+           "｜**已封口段 %d 个 / 在写段 %d 个**（在写 ≈ 并发写方数，由 sweep 收）"
            "｜未迁移遗留 %d 个文件（历史目录不改，不参与判分）")
           % (days, max([per_day[k]["fresh"] for k in in_scope], default=0), limit,
-             st.get("seg_files", 0), st.get("tmp_files", 0),
+             max(0, st.get("seg_files", 0) - _tmp_n), _tmp_n,
              sum(v["legacy"] for v in per_day.values()))]
     enabled = LOGMOD.segment_enabled()
     v = "PASS"
@@ -889,12 +895,14 @@ def l10_immutability(root: Path, days: int = 3, st: dict = None) -> list:
                 changed.append("%s（%s 读不出，无法证明未改）" % (d.name, f.name))
     lv = l10_level(sealed, missing, changed)
     ln = ["L10 封口不可变性：窗口内已封口段 %d 个，有指纹 %d 个" % (sealed, sealed - missing)]
+    if missing:
+        ln.append("L10 ✗ **有 %d 个已封口段没有指纹**（凭据缺失 ⇒ 无法证明未被改写；`日志.py seal --backfill` 只补缺失条目）" % missing)
     if changed:
         ln.append("L10 ✗ 已封口段被改写（硬链接会污染旧快照）——**只增不改**，补记要写新段：%s"
                   % "、".join(changed[:5]))
     elif missing:
-        ln.append("L10 ! 有 %d 个已封口段没指纹（派生台账缺条目）⇒ 跑 `日志.py seal --backfill` 补录"
-                  % missing)
+        ln.append("L10 ✗ 凭据缺失已判红（不是提示）：跑 `日志.py seal --backfill` 只补**缺失**条目；"
+                  "若某条目已存在且 sha 不同 ⇒ 那是**段被改写过**，backfill **拒绝覆盖**（要 --force）")
     else:
         ln.append("L10 ✓ 已封口段与封口指纹逐一致（sha256/size）")
     if touched:
@@ -1297,10 +1305,16 @@ def self_test() -> int:
         # L9/L10（2026-10-17 分段不可变日志）：**判据 1（文件数）与判据 5（不可变性）必须能红**
         check("负例 L9 档位：单日文件数超上限必须 FAIL", l9_level(21, 20, 0) == "FAIL", l9_level(21, 20, 0))
         check("正例 L9 档位：在界内应 PASS", l9_level(20, 20, 0) == "PASS")
+        check("负例 L9 档位：恰好超一个也 FAIL（上限 20 不许抬）", l9_level(21, 20, 0) == "FAIL")
         check("负例 L9 档位：有孤儿 .tmp 必须 WARN（不静默）", l9_level(3, 20, 1) == "WARN")
         check("负例 L10 档位：已封口段被改写必须 FAIL",
               l10_level(3, 0, ["seg-misc-0001.jsonl（改了）"]) == "FAIL")
-        check("负例 L10 档位：有封口段没指纹 ⇒ WARN（可 backfill）", l10_level(3, 2, []) == "WARN")
+        # 🔴 2026-10-17 收严（独立验收 ①）：**缺指纹 = 凭据缺失 ⇒ FAIL**（旧口径 WARN 是抹红通道：
+        #    `mv _seal\<day>.json` 就能把「已改写的段」洗成 rc=0）
+        check("负例 L10 档位：有封口段**没指纹** ⇒ 必须 FAIL（凭据缺失，不是 WARN）",
+              l10_level(3, 2, []) == "FAIL", l10_level(3, 2, []))
+        # 变异（独立验收 ①）：整份指纹台账被移走 ⇒ 所有封口段都缺凭据 ⇒ 必须红
+        check("负例（变异）L10：指纹**全缺**（`_seal` 被移走）⇒ 必须 FAIL", l10_level(5, 5, []) == "FAIL")
         check("正例 L10 档位：无改写无缺指纹应 PASS", l10_level(3, 0, []) == "PASS")
         # ② 扫描器：造一个**全段**的合成日（≤20 个文件）⇒ L9 PASS；再把写侧开关关掉 ⇒ FAIL（变异）
         segroot = tmp / "segs"
@@ -1326,6 +1340,21 @@ def self_test() -> int:
               verdict(run_checks(segroot, days=1, adopted=[], with_runtime=False), "L9") == "PASS")
         check("正例 L10 扫描器：指纹与内容一致应 PASS",
               verdict(run_checks(segroot, days=1, adopted=[], with_runtime=False), "L10") == "PASS")
+        # 变异（独立验收 ①）：把整份指纹台账移走 ⇒ L10 必须**判红**（旧口径只 WARN ⇒ rc=0 = 抹红通道）
+        _mf_backup = _mf.read_bytes()
+        _mf.unlink()
+        _r_nomf = run_checks(segroot, days=1, adopted=[], with_runtime=False)
+        check("负例（变异）L10：移走 `_seal/<day>.json` ⇒ 必须 FAIL 且点名缺指纹的段",
+              verdict(_r_nomf, "L10") == "FAIL"
+              and any("没有指纹" in n for r in _r_nomf if r["id"] == "L10" for n in r["notes"]),
+              str([r["notes"][:2] for r in _r_nomf if r["id"] == "L10"])[:150])
+        _mf.write_bytes(_mf_backup)
+        check("正例 L10：指纹放回后恢复 PASS（红不是恒红）",
+              verdict(run_checks(segroot, days=1, adopted=[], with_runtime=False), "L10") == "PASS")
+        _l9_note = " ".join(n for r in run_checks(segroot, days=1, adopted=[], with_runtime=False)
+                             if r["id"] == "L9" for n in r["notes"])
+        check("L9 人读行必须**分开报**「已封口段 / 在写段」两个数（独立验收 ③）",
+              ("已封口段" in _l9_note) and ("在写段" in _l9_note), _l9_note[:120])
         # 判据 5 的红：**封口后往段里追加一行**（模拟「把封口改成继续追加」）⇒ L10 必须 FAIL
         with open(_seal_rows[0], "a", encoding="utf-8") as fh:
             fh.write(json.dumps({"schema": 1, "ts": "%sT12:09:00.000+08:00" % day9.name,

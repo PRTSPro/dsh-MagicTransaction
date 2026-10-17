@@ -299,6 +299,10 @@ MAX_LINE_BYTES = 64 * 1024        # 单条记录上限（守卫：超大记录�
 KEEP_SEALED = 6                   # 同一(天,键)最多留几个已封口段；超了就把它们压成一个（否则一天几百个）
 ENV_SWEEP_S = "ADATA_LOG_SWEEP_S"   # 机会式封口合并的最小间隔秒（0 = 关掉自动合并）
 DEFAULT_SWEEP_S = 30.0
+ENV_SWEEP_N = "ADATA_LOG_SWEEP_N"      # 在写段 ≥ 这个数 ⇒ 不等节流，立刻合并（L9 上限 20 的机制侧保险）
+DEFAULT_SWEEP_N = 8
+ENV_SWEEP_MIN_AGE = "ADATA_LOG_SWEEP_MIN_AGE"   # 「段数触发」那一轮的**最小年龄**（比默认封口年龄短；见 maybe_sweep）
+DEFAULT_SWEEP_MIN_AGE = 20.0
 
 
 def _rand_tag(n: int = 4) -> str:
@@ -413,6 +417,26 @@ def _sweep_state_path(root=None) -> Path:
     return _log_dir(root) / ".ops_sweep.json"
 
 
+def _sweep_at() -> int:
+    """按**段数**触发的阈值：当天在写段 ≥ 这个数 ⇒ 即使还在节流窗口内也合并一次。
+
+    为什么要有它（独立验收 ③）：L9 的上限是 **20**（不许抬），而在写段数 ≈ 并发进程数；
+    一波并发（QC 循环 / 多写方批处理）就可能逼近上限。**改机制而不是放宽判据** ⇒ 段数一多就更早合并。
+    """
+    try:
+        return max(1, int(os.environ.get(ENV_SWEEP_N, "") or DEFAULT_SWEEP_N))
+    except Exception:                                            # noqa: BLE001
+        return DEFAULT_SWEEP_N
+
+
+def _sweep_min_age() -> float:
+    """段数触发那一轮的**最小年龄**（秒）：`ADATA_LOG_SWEEP_MIN_AGE`，缺省 20。"""
+    try:
+        return max(0.0, float(os.environ.get(ENV_SWEEP_MIN_AGE, "") or DEFAULT_SWEEP_MIN_AGE))
+    except Exception:                                            # noqa: BLE001
+        return DEFAULT_SWEEP_MIN_AGE
+
+
 def maybe_sweep(root=None) -> None:
     """机会式封口合并（**任何写方都可能顺手做一次**）：节流 + 尽力而为，绝不抛、绝不阻塞业务。
 
@@ -435,7 +459,15 @@ def maybe_sweep(root=None) -> None:
             last = float(json.loads(st.read_text(encoding="utf-8")).get("ts") or 0)
         except Exception:                                        # noqa: BLE001
             last = 0.0
-        if now - last < iv:
+        # 节流窗口内也可能**段数已经攒多**（一波并发进程）⇒ 按段数再放行一次（L9 上限 20 的机制侧保险）
+        by_count = False
+        try:
+            n_tmp = len(list_segments(_log_dir(root) / time.strftime("%Y-%m-%d"), tmp_only=True))
+        except Exception:                                        # noqa: BLE001
+            n_tmp = 0
+        if n_tmp >= _sweep_at():
+            by_count = True
+        elif now - last < iv:
             return
         try:                                                     # 抢「本轮由我做」的名额（原子替换，输了也无所谓）
             st.parent.mkdir(parents=True, exist_ok=True)
@@ -446,7 +478,11 @@ def maybe_sweep(root=None) -> None:
             pass
         _IN_SWEEP = True
         try:
-            sweep(root=root, days=1, max_age=None, own_key=writer_seg_key("misc"))
+            # 段数触发那一轮用**更短的最小年龄**（缺省 20s）：段多 = 并发多，等不起默认的 150s。
+            # 安全性：真在写的文件可能被 claim 走，但 ①半截末行 ⇒ 整文件跳过 ②写方下次写**身份自检**失败 ⇒ 自动换新段，
+            # 一条记录都不会丢（只是那个 run 的记录会落在两个段里 —— 下次合并按 run_id 整块搬，仍然完整）。
+            _ma = _sweep_min_age() if by_count else None
+            sweep(root=root, days=1, max_age=_ma, own_key=writer_seg_key("misc"))
         finally:
             _IN_SWEEP = False
     except Exception:                                            # noqa: BLE001 -- fail-open
@@ -763,11 +799,20 @@ def _sha256_file(p, chunk: int = 1 << 20) -> str:
     return h.hexdigest()
 
 
-def _seal_write_manifest(d, names, drop=None) -> None:
-    """把刚封口的段记进指纹台账（读-合并-写，原子替换）；`drop` = 被合并取代的老段（摘掉其指纹）。"""
+def _seal_write_manifest(d, names, drop=None, only_missing: bool = False, force: bool = False) -> dict:
+    """把刚封口的段记进指纹台账（读-合并-写，原子替换）；`drop` = 被合并取代的老段（摘掉其指纹）。
+
+    🔴 **`only_missing=True`（`seal --backfill` 用它，2026-10-17 独立验收 ① 后的收严）**：
+    只补**台账里没有**的条目；**条目已存在且 sha256 与磁盘不一致 ⇒ 拒绝覆盖并点名**（`refused`）。
+    为什么必须这样：指纹是「段未被改写」的**唯一凭据**；旧口径下 `--backfill` 无条件覆盖 ⇒
+    一条 `追加一行 → backfill` 的命令序列就能把「已改写的段」洗成绿的（实测 sha 302dbfa5→234b122c 后仍 rc=0）。
+    要覆盖只能显式 `force=True`（CLI 侧 `--force`），且**打显式警告**（不许静默）。
+    返回 `{"written": [...], "refused": [{"name", "was", "now"}], "filled": [...]}`。
+    """
     d = Path(d)
+    out = {"written": [], "refused": [], "filled": []}
     if not names and not drop:
-        return
+        return out
     mf = _seal_manifest_path(d.name)
     cur = {"day": d.name, "sealed": {}}
     try:
@@ -781,10 +826,21 @@ def _seal_write_manifest(d, names, drop=None) -> None:
         p = d / n
         try:
             st = p.stat()
-            sealed[n] = {"size": st.st_size, "mtime": round(st.st_mtime, 3),
-                         "sha256": _sha256_file(p)}
+            now_sha = _sha256_file(p)
         except Exception as e:                                   # noqa: BLE001
             sealed[n] = {"error": str(e)[:120]}
+            out["written"].append(n)
+            continue
+        old = sealed.get(n) or {}
+        if only_missing and not force and old.get("sha256") and old.get("sha256") != now_sha:
+            out["refused"].append({"name": n, "was": old.get("sha256", "")[:12],
+                                   "now": now_sha[:12]})
+            continue                                             # **拒绝覆盖**：内容变了 ⇒ 保留旧指纹（判据会红）
+        filled = not old.get("sha256")
+        sealed[n] = {"size": st.st_size, "mtime": round(st.st_mtime, 3), "sha256": now_sha}
+        out["written"].append(n)
+        if filled:
+            out["filled"].append(n)
     cur["sealed"] = sealed
     cur["updated"] = _iso(time.time())
     try:
@@ -794,6 +850,7 @@ def _seal_write_manifest(d, names, drop=None) -> None:
         os.replace(str(tmp), str(mf))
     except Exception:                                            # noqa: BLE001 -- fail-open
         pass
+    return out
 
 
 def sweep(root=None, max_age: float = None, days: int = 2, dry: bool = False, own_key=None) -> dict:
@@ -1847,6 +1904,7 @@ KNOWN = {
     # 分段封口（2026-10-17）：--day 指定某天；--max-age 秒（0 = 不设门槛，见旧即封）；--days 只扫最近 N 天；
     # --backfill 只补指纹不封口（历史封口段没有指纹时用）；--dry-run 只报计划。
     "seal": {"--day": True, "--max-age": True, "--days": True, "--backfill": False,
+             "--force": False,   # 只对 --backfill 生效：覆盖已存在且不一致的指纹（危险，见 cmd_seal）
              "--dry-run": False, "--json": False},
 }
 
@@ -2130,18 +2188,30 @@ def cmd_seal(argv) -> int:
     day = opts.get("--day")
     days = int(opts.get("--days", 2) or 2)
     dry = bool(opts.get("--dry-run"))
-    if opts.get("--backfill"):                                  # 只补指纹（不封口）
-        res = {"backfill": [], "errors": []}
+    if opts.get("--backfill"):                                  # 补指纹（不封口）：**只补缺失**
+        force = bool(opts.get("--force"))
+        res = {"backfill": [], "refused": [], "errors": [], "force": force}
         for dname, dpath in _day_dirs(days, day):
             names = [p.name for _s, p, is_tmp in list_segments(dpath) if not is_tmp]
+            filled, refused = [], []
             if names and not dry:
-                _seal_write_manifest(dpath, names)
-            res["backfill"].append({"day": dname, "n": len(names)})
+                w = _seal_write_manifest(dpath, names, only_missing=True, force=force)
+                filled, refused = w["filled"], w["refused"]
+            res["backfill"].append({"day": dname, "n": len(names), "filled": len(filled),
+                                     "refused": len(refused)})
+            for rf in refused:
+                res["refused"].append({"day": dname, **rf})
         if not opts.get("--json"):
-            print("封口指纹补录：" + "、".join("%s %d 个" % (b["day"], b["n"]) for b in res["backfill"]))
+            print("封口指纹补录（只补缺失）：" + "、".join(
+                "%s 有 %d 个，补 %d 个" % (b["day"], b["n"], b["filled"]) for b in res["backfill"]))
+            if force:
+                print("  ⚠️ --force：已存在的条目被**覆盖**（内容变过的段会因此变绿 —— 只在确认是误报时用）")
+            for rf in res["refused"][:8]:
+                print("  ✗ %s/%s 已存在指纹且**内容不一致**（%s → %s）⇒ **拒绝覆盖**：段被封口后被改写过"
+                      % (rf["day"], rf["name"], rf["was"], rf["now"]))
         if opts.get("--json"):
             _emit_env("logs seal", True, res)
-        return 0
+        return 0 if not res["refused"] else 1                          # 拒绝 ⇒ 非 0（fail-closed）
     out = []
     for dname, dpath in _day_dirs(days, day):
         out.append(seal_day(dpath, max_age=max_age, dry=dry))
@@ -2623,6 +2693,58 @@ def _self_test(verbose: bool = True) -> int:
             check("㉗ 压缩后记录一条不少（8 条都在）",
                   sum(1 for p in _day.glob("seg-*.jsonl") for _ in p.read_text(encoding="utf-8").splitlines()) == KEEP_SEALED + 2)
             shutil.rmtree(_dc, ignore_errors=True)
+            os.environ.pop("ADATA_LOG_DIR", None)
+            # ㉘ `--backfill` **只补缺失**（独立验收 ① 的抹红通道）：已存在且 sha 不同 ⇒ **拒绝覆盖**
+            _reset_for_test()
+            _db = Path(tempfile.mkdtemp(prefix="adata_log_backfill_"))
+            _dayb = _db / datetime.now().strftime("%Y-%m-%d")
+            _dayb.mkdir(parents=True, exist_ok=True)
+            os.environ["ADATA_LOG_DIR"] = str(_db)
+            _segb = _dayb / "seg-misc-0001.jsonl"
+            _segb.write_text(json.dumps({"schema": SCHEMA, "ts": _iso(time.time()), "level": "INFO",
+                                         "logger": "夹具", "event": "msg", "msg": "封口夹具",
+                                         "run_id": "20261017-120000-1-夹具", "pid": 1, "seq": 1},
+                                        ensure_ascii=False) + "\n", encoding="utf-8")
+            _sha_before = _sha256_file(_segb)
+            _w0 = _seal_write_manifest(_dayb, [_segb.name], only_missing=True)
+            check("㉘ backfill 对**缺失**条目：正常补录", _w0["filled"] == [_segb.name], str(_w0)[:90])
+            with open(str(_segb), "a", encoding="utf-8") as _fh:      # 篡改：封口后追加一行
+                _fh.write(json.dumps({"schema": SCHEMA, "ts": _iso(time.time()), "level": "INFO",
+                                      "logger": "篡改", "event": "msg", "msg": "事后补记",
+                                      "run_id": "20261017-120000-9-篡改", "pid": 2, "seq": 1},
+                                     ensure_ascii=False) + "\n")
+            _w1 = _seal_write_manifest(_dayb, [_segb.name], only_missing=True)
+            _sha_after = json.loads(_seal_manifest_path(_dayb.name).read_text(encoding="utf-8"))["sealed"][_segb.name]["sha256"]
+            check("㉘ backfill 对**已存在且不一致**的条目：必须拒绝覆盖并点名（抹红通道）",
+                  bool(_w1["refused"]) and not _w1["written"] and _sha_after == _sha_before,
+                  "refused=%s written=%s sha 未变=%s" % (len(_w1["refused"]), len(_w1["written"]), _sha_after == _sha_before))
+            _w2 = _seal_write_manifest(_dayb, [_segb.name], only_missing=True, force=True)
+            check("㉘ `force=True` 才允许覆盖（且调用侧要打显式警告）",
+                  bool(_w2["written"]) and not _w2["refused"], str(_w2)[:90])
+            shutil.rmtree(_db, ignore_errors=True)
+            os.environ.pop("ADATA_LOG_DIR", None)
+            # ㉙ 按**段数**触发的 sweep（独立验收 ③：L9 上限 20 不许抬 ⇒ 改机制）
+            _sa = Path(tempfile.mkdtemp(prefix="adata_log_sweepat_"))
+            _days_a = _sa / datetime.now().strftime("%Y-%m-%d")
+            _days_a.mkdir(parents=True, exist_ok=True)
+            os.environ["ADATA_LOG_DIR"] = str(_sa)
+            for _i in range(_sweep_at()):                                     # 造够阈值的在写段（都不是本进程的）
+                (_days_a / ("seg-misc~p99%02d-0001.jsonl.tmp" % _i)).write_text(
+                    json.dumps({"schema": SCHEMA, "ts": _iso(time.time()), "level": "INFO",
+                                "logger": "夹具", "event": "msg", "msg": "段数触发夹具",
+                                "run_id": "20261017-1300%02d-1-夹具" % _i, "pid": 1, "seq": 1},
+                               ensure_ascii=False) + "\n", encoding="utf-8")
+            _sweep_state_path().write_text(json.dumps({"ts": time.time()}), encoding="utf-8")   # 刚扫过 ⇒ 只有段数能放行
+            os.environ["ADATA_LOG_SWEEP_MIN_AGE"] = "0"         # 夹具是刚写的 ⇒ 允许 0 秒最小年龄（真实缺省 20s）
+            check("㉙ 段数 ≥ 阈值时未被节流挡住（段数触发合并）",
+                  _sweep_at() <= len(list_segments(_days_a, tmp_only=True)),
+                  "阈值 %d，在写段 %d" % (_sweep_at(), len(list_segments(_days_a, tmp_only=True))))
+            maybe_sweep()
+            check("㉙ maybe_sweep 在段数触发下真的合并了（在写段归零、只出封口段）",
+                  not list_segments(_days_a, tmp_only=True) and bool(list(_days_a.glob("seg-*.jsonl"))),
+                  "剩 in-flight %d" % len(list_segments(_days_a, tmp_only=True)))
+            shutil.rmtree(_sa, ignore_errors=True)
+            os.environ.pop("ADATA_LOG_SWEEP_MIN_AGE", None)
             os.environ.pop("ADATA_LOG_DIR", None)
             check("㉒ 合并后输入段已删（不留孤儿）",
                   not p_live.exists() and not r_seal["undeleted"], str(r_seal["undeleted"])[:80])
