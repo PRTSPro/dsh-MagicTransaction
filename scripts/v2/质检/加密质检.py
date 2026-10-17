@@ -681,6 +681,76 @@ COVER_TOL_H = 6.0
 #: 由 C3 与 C7① 的 26h 滞后判 FAIL。
 COVER_WARN_FRAC = 0.5
 
+#: **逐标的水位落后**容差（天）—— 2026-10-17 新增（缺陷单 DEF-20261017-03）。
+#: 取值理由：kline 日更快节奏是"每天一步"，容差 3 天 ⇒ 连续 3 天没轮到才算落后
+#: （`加密日更` 每小时一轮、单轮只能跑 ~200/525 只 ⇒ **正常也要 3 小时才轮到一轮**，
+#:  取 1~2 天会把"预算排队"误报成缺口）。funding 是 8h 结算但同样按日记账。
+SYMBOL_STALE_DAYS = 3
+
+
+def symbol_staleness(rows, *, limit_days: int = SYMBOL_STALE_DAYS):
+    """把 (symbol, 各周期落后天数) 分两桶 —— 纯函数，便于 `--selftest` 离线自证。
+
+    rows = [(symbol, [behind_days, ...])]（该标的**所有** freq 相对全局水位的落后天数）
+
+    返回 (individual, all_stale)：
+      · `individual` = **个别周期落后**（该标的至少有一个周期贴近全局水位）
+        ⇒ 同一个标的有周期是新的、有周期是旧的 ⇒ **一定是我们漏取**，不是交易所停更 ⇒ FAIL；
+      · `all_stale` = **所有周期一起落后** ⇒ 已停更/下架 **或** 裸窗口缺陷。
+        离线分不清这两者（实测那 3 只已 SETTLING 但 `symbol_meta` 仍写 TRADING），
+        故记 WARN + **点名**，并提示用 `--online` 核实 —— 与 C4「离线分不清就上网核实」同族。
+        ⚠️ 不许把 `all_stale` 静默算成 PASS：**"已下架"会变成掩盖缺口的后门**
+        （本轮那 3 只看门狗全绿的教训）。
+    """
+    individual, all_stale = [], []
+    for sym, behind in rows:
+        if not behind:
+            continue
+        worst = max(behind)
+        if worst <= limit_days:
+            continue
+        (all_stale if min(behind) > limit_days else individual).append((sym, worst))
+    return individual, all_stale
+
+
+def c7_symbol_staleness(con, rep: Report, *, limit_days: int = SYMBOL_STALE_DAYS) -> None:
+    """**逐标的**水位落后 —— 2026-10-17 新增（DEF-20261017-03 的配套判据）。
+
+    🔴 为什么必须有：`c7_freshness` 看的是**全局** `max(ts)` / `max(funding_time)` ——
+    525/528 只新鲜就报"滞后 0.7h"，而**落后 13 天的标的完全不可见**。
+    实测（2026-10-17）：`1000000BOBUSDT` / `PUMPBTCUSDT` / `PROMPTUSDT` 的 kline
+    停在 **10-04**（交易所侧到 10-17 ⇒ **真缺口 13 天**）、其中一只 funding 还缺 4.5 天，
+    而 C7 / `crypto status` / 门禁**三处全绿**（判据只看全局水位）。
+    ⇒ **没有判据盯着 = 静默腐烂**：缺口只在"有人恰好要跑长窗口回测"时才暴露。
+    """
+    gt = q1(con, "SELECT max(ts) FROM kline")[0]
+    if gt is None:
+        rep.add("C7", "逐标的水位落后", "SKIP", "kline 无数据")
+        return
+    # 逐 (symbol, freq) 的水位 → Python 侧按 symbol 归集（一个标的一行 = 它的各周期落后天数）
+    rows = con.execute(
+        "WITH per AS (SELECT symbol, freq, max(ts) AS last_ts FROM kline GROUP BY 1, 2) "
+        "SELECT symbol, date_diff('day', last_ts, CAST(? AS TIMESTAMP)) AS behind FROM per",
+        [gt]).fetchall()
+    by_sym: dict = {}
+    for sym, behind in rows:
+        by_sym.setdefault(sym, []).append(float(behind or 0))
+    individual, all_stale = symbol_staleness(list(by_sym.items()), limit_days=limit_days)
+    if individual:
+        rep.add("C7", "逐标的水位落后", "FAIL",
+                f"{len(individual)} 只标的**个别周期**落在全局水位 {gt} 之后 > {limit_days} 天"
+                f"（= 我们漏取，不是交易所停更）：{individual[:6]}"
+                f" —— 修法：`加密日更.py --symbols <点名> --datasets kline`"
+                f"（待补日已按逐标的水位回溯，见 DEF-20261017-03）")
+    elif all_stale:
+        rep.add("C7", "逐标的水位落后", "WARN",
+                f"{len(all_stale)} 只标的**所有周期**一起落后 > {limit_days} 天：{all_stale[:6]}"
+                f" —— 多为已下架/停更（离线分不清，`--online` 可核实）；"
+                f"若是窗口缺陷造成的漏取，用 `--symbols <点名>` 补")
+    else:
+        rep.add("C7", "逐标的水位落后", "PASS",
+                f"无标的落后超 {limit_days} 天（全局水位 {gt}）")
+
 
 def _as_dt(v):
     """逐标的最后 ts → datetime（DuckDB 返回 datetime；字符串/日期形态也认）。"""
@@ -1086,8 +1156,32 @@ def selftest() -> int:
     finally:
         shutil.rmtree(_td, ignore_errors=True)
 
+    # ---- C7⑤：**逐标的**水位落后（2026-10-17，DEF-20261017-03 的配套判据）---------------
+    # 真实形状（10-17 实测，修前）：3 只标的 kline 停在 10-04 / 全局水位 10-17 ⇒ behind=13，
+    # 而三处看门狗全绿（判据只看全局水位）。下面第 1 例就是那个形状的回归。
+    _ind, _all = symbol_staleness([
+        ("1000000BOBUSDT", [13.0]),          # 所有周期一起落后 ⇒ all_stale
+        ("PUMPBTCUSDT", [13.0]),
+        ("PROMPTUSDT", [13.0]),
+        ("FRESHUSDT", [0.0, 1.0]),           # 新鲜 ⇒ 两桶都不进
+        ("MIXEDUSDT", [0.5, 9.0]),           # 有周期新、有周期旧 ⇒ **一定是我们漏取** ⇒ individual
+    ])
+    cases += [
+        ("C7⑤ 全周期一起落后 3 只 ⇒ 进 all_stale 且**点名报出**（不许静默）",
+         len(_all) == 3 and {s for s, _ in _all} == {"1000000BOBUSDT", "PUMPBTCUSDT", "PROMPTUSDT"},
+         f"all_stale={_all}"),
+        ("C7⑤ 个别周期落后 ⇒ 进 individual（判 FAIL：同一标的有新有旧 = 我们漏取）",
+         len(_ind) == 1 and _ind[0][0] == "MIXEDUSDT", f"individual={_ind}"),
+        ("C7⑤ 新鲜标的（≤容差）⇒ 两桶都不进（不误报）",
+         all(s not in {x[0] for x in _ind + _all} for s in ("FRESHUSDT",)), "FRESHUSDT"),
+        ("C7⑤ 空输入 ⇒ 两桶都空（不炸）",
+         symbol_staleness([]) == ([], []), "vacuous"),
+        ("C7⑤ 容差可调：把 limit 放到 20 天 ⇒ 同批全不报（证明确实按阈值判）",
+         symbol_staleness([("X", [13.0])], limit_days=20) == ([], []), "limit=20"),
+    ]
+
     bad = 0
-    out("【离线判据自证（C3 缺口分档+收敛 / C7 覆盖 / C4 资金费结构）】")
+    out("【离线判据自证（C3 缺口分档+收敛 / C7 覆盖+逐标的水位 / C4 资金费结构）】")
     for label, cond, detail in cases:
         out(f"  {'✓' if cond else '✗'} {label} —— {detail}")
         bad += 0 if cond else 1
@@ -1149,6 +1243,7 @@ def main(argv: list) -> int:
     c6_import_log(con, rep)
     c7_coverage(con, rep)          # CD-CR-04：逐 freq 的标的覆盖（事实必须可见）
     c7_freshness(con, rep)
+    c7_symbol_staleness(con, rep)  # DEF-20261017-03：**逐标的**水位（全局水位看不见落后标的）
     if online:
         c8_online(con, rep, symbols, seed, funding_n)
     else:

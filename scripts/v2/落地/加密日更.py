@@ -114,6 +114,16 @@ _MIN_DAY = _date(1970, 1, 1)
 #: 交易所对以下三个数据集**只保留最近 30 天**（硬限制，回补更早拿不到）
 RECENT_ONLY_DAYS = 30
 
+#: 🔴 2026-10-17：日更普通模式下，**逐标的**允许回溯多少天去补它自己的缺口。
+#: 为什么需要它（实测缺陷）：普通模式的"待补日"原来是**全局窗口** `end-2天 ~ end`，
+#: 而 `land_funding` 只用这个窗口过滤 todo ⇒ **任何落后 >2 天的标的，缺口永远补不上**
+#: （每轮都只看最近 2 天，那一段永远在窗口外）。要补只能人工 `--start`/`--full`。
+#: 本次实测：528 只里 525 只落后 <=2 天，另 3 只**已下架**（deliveryDate 已过）⇒ 当前无缺口；
+#: 但机制上"预算耗尽连续多轮轮不上 / 某轮失败"都会把标的推出窗口 ⇒ 结构性隐患。
+#: 取 30 天：与 `RECENT_ONLY_DAYS` 同量级，单只单轮最多多取 30 天结算（≈90 行），
+#: 配合 `contiguous_runs` 仍是**一个**事务；落后更多的标的逐轮推进（每轮前进 30 天）。
+FUNDING_LOOKBACK_DAYS = 30
+
 ALL_DATASETS = ("kline", "funding", "open_interest", "long_short", "taker_ratio", "symbol_meta")
 
 #: 全历史回补起点：Binance U 本位合约 2019-09 上线
@@ -576,6 +586,57 @@ def land_kline(con, http, symbol: str, freq: str, days: list, *, force: bool) ->
                 failed += len(run)
     return {"ok": ok, "skipped": len(days) - len(todo), "failed": failed,
             "deferred": deferred, "rows": row_total}
+
+
+def per_symbol_todo_days(days: list, wm, *, lookback_days: int = FUNDING_LOOKBACK_DAYS) -> list:
+    """把**全局**窗口 `days` 扩成"**该标的自己**要补的日"，补掉"落后就永久缺口"。
+
+    🔴 为什么要有它（2026-10-17 实测缺陷，缺陷单 DEF-20261017-03）：
+    普通日更模式传给 `land_funding` / `land_kline` 的 `days` 是**全局**最近 2 天
+    （`end - 2 ~ end`），而它们内部 `todo = [d for d in days if d not in done]` ——
+    **只在窗口内筛**。⇒ 只要某只标的水位落到"全局窗口之外"（预算耗尽连续多轮轮不上、
+    或某些轮取数失败），它缺失的那一段就**永远回不到窗口里**，自动链路永远补不上，
+    只能人工 `--start` / `--full`。
+
+    **实测证据（10-17，三只标的同时中招；不是"已下架"，交易所侧数据还在）**：
+    `1000000BOBUSDT` / `PUMPBTCUSDT` / `PROMPTUSDT` 的 `kline` 1d 停在 **2026-10-04**，
+    而交易所 `klines` 从 10-01 起有 **17 根**（到 10-17）⇒ **kline 缺 12 天**；
+    其中 `1000000BOBUSDT` 的 `funding` 还缺 09-30 20:00 ~ 10-05 08:00。
+    而 C7 全局水位 / `crypto status` / 门禁**三处全绿** —— 判据只看**全局**水位，
+    落后 12 天的标的完全不可见（配套判据见 `加密质检.py::c7_symbol_staleness`）。
+
+    口径：
+      · 下界 = `min(全局窗口起点, 终点 − lookback_days)`，再抬到不早于**该标的水位**
+        —— 水位之前确实已 done，重取只白烧预算；
+      · 水位极旧（如从未取过/落后几年）时**逐轮推进** lookback 天，不是一次全补；
+      · `wm is None`（从未取到）同上；
+      · 上界沿用 `days[-1]`（**绝不越过全局窗口的终点**，防取到未来/防前视）；
+      · 返回**连续日期列表**（与 `days` 同构），交给 `contiguous_runs` 切块 ⇒ 仍是一个事务。
+    """
+    if not days:
+        return days
+    hi = days[-1]
+    # 两个下界取**更早**的那个：① 全局窗口起点（用户显式 `--start` 要求从更早开始时服从它）；
+    # ② 回溯下界（`hi - lookback`）。⚠️ 别写成 `if lo < days[0]: lo = days[0]` —— 那等于
+    # 把下界抬回全局窗口、**抵消回溯**（本法第一版就这么写错，自检 4 例当场判红）。
+    lo = min(days[0], hi - timedelta(days=max(0, int(lookback_days))))
+    if wm is not None:
+        w = wm.date() if hasattr(wm, "date") else wm
+        if w > lo:                       # 水位比下界还新 ⇒ 从水位起（水位之前确实已 done）
+            lo = w
+    if lo > hi:                          # 水位超过终点（不该发生）⇒ 退化为原窗口，别造空集
+        return list(days)
+    out: list = []
+    d = lo
+    while d <= hi:
+        out.append(d)
+        d += timedelta(days=1)
+    return out
+
+
+#: 旧名保留（2026-10-17：先按 funding 修、随即推广到 kline ⇒ 改通用名）。
+#: 不删旧名，防"改了名没改调用"那类静默失败 —— 门禁「未定义名检查」域正抓这类。
+funding_todo_days = per_symbol_todo_days
 
 
 def land_funding(con, http, symbol: str, days: list, *, force: bool) -> dict:
@@ -1353,6 +1414,36 @@ def self_test() -> int:
             os.environ.pop("ADATA_MECH_LOCK_HELD", None)
         else:
             os.environ["ADATA_MECH_LOCK_HELD"] = _saved
+    # ── DEF-20261017-03：funding 的待补日必须按**该标的水位**回溯 ──────────────────
+    #    为什么必须验：普通模式的"待补日"原来是**全局窗口**（`end-2天 ~ end`），
+    #    而 `land_funding` 只用这个窗口过滤 todo ⇒ **落后 >2 天的标的缺口永远补不上**。
+    #    下面第 1 例就是那条缺陷的回归（还原"只用全局窗口"⇒ 必须红）。
+    _end = _date(2026, 10, 17)
+    _win = [_end - timedelta(days=2), _end - timedelta(days=1), _end]
+    _lag = _date(2026, 10, 5)
+    for name, got, want in [
+        ("o funding 待补日：落后 12 天的标的必须回到它自己的水位（不是只看最近 2 天）",
+         per_symbol_todo_days(_win, _lag),
+         [_lag + timedelta(days=i) for i in range(13)]),
+        ("o funding 待补日：**不许**越过全局终点（防取到未来）",
+         max(per_symbol_todo_days(_win, _lag)), _end),
+        ("o funding 待补日：fresh 标的（水位=昨天）⇒ 下界=水位，不重复取已 done 的日子",
+         per_symbol_todo_days(_win, _end - timedelta(days=1))[0], _end - timedelta(days=1)),
+        ("o funding 待补日：水位极旧（2020）⇒ 只回溯 LOOKBACK 天，逐轮推进而非一次全补",
+         per_symbol_todo_days(_win, _date(2020, 1, 1))[0],
+         _end - timedelta(days=FUNDING_LOOKBACK_DAYS)),
+        ("o funding 待补日：从未取到（None）⇒ 同样只回溯 LOOKBACK 天",
+         per_symbol_todo_days(_win, None)[0], _end - timedelta(days=FUNDING_LOOKBACK_DAYS)),
+        ("o funding 待补日：全局窗口比回溯下界更早 ⇒ 服从全局（不缩窄窗口）",
+         per_symbol_todo_days([_end - timedelta(days=90), _end], None)[0],
+         _end - timedelta(days=90)),
+        ("o funding 待补日：空窗口不炸", per_symbol_todo_days([], _lag), []),
+    ]:
+        if got != want:
+            ok = False
+            print(f"  ✗ {name}：实得 {got}（期望 {want}）")
+        else:
+            print(f"  ✓ {name}")
     # ROLLBACK 不许盖掉原始异常（撞锁时最外层异常曾是 cannot rollback）
     if "_orig = sys.exc_info()[1]" in _src:
         print("  ✓ ROLLBACK 失败不覆盖原始异常（撞锁时报的是 database is locked）")
@@ -1636,11 +1727,19 @@ def main(argv: list) -> int:
                     break
                 if ds == "kline":
                     for f in freqs:
-                        r = land_kline(con, http, sym, f, days, force=force_all)
+                        # 🔴 2026-10-17（DEF-20261017-03）：**每个周期各自**按该标的的水位回溯
+                        #    —— 实测三只标的 1d/1h 同时停在 10-04 而交易所还在更新 17 天，
+                        #    全局窗口（最近 2 天）永远补不到（口径见 `per_symbol_todo_days`）。
+                        r = land_kline(con, http, sym, f,
+                                       per_symbol_todo_days(days, _by_f.get(f, {}).get(sym)),
+                                       force=force_all)
                         for k in ("ok", "skipped", "failed", "deferred", "rows"):
                             agg[k] += r.get(k, 0)
                 elif ds == "funding":
-                    r = land_funding(con, http, sym, days, force=force_all)
+                    # 同上（资金费独立水位；它不受 30 天限制，可全历史）
+                    r = land_funding(con, http, sym,
+                                     per_symbol_todo_days(days, _wm.get(sym)),
+                                     force=force_all)
                     for k in ("ok", "skipped", "failed", "deferred", "rows"):
                         agg[k] += r.get(k, 0)
         agg["elapsed_s"] = round(time.time() - t_ds, 1)

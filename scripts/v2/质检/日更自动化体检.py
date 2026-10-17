@@ -16,10 +16,12 @@ r"""日更自动化体检 —— 定时任务"还在不在 + 还跑不跑得动"
   ⑤b-2 独立任务的**内容点名**（`TASK_REQUIRED`）；⑤b **关键参数覆盖**（`STEP_REQUIRED`）；
   ⑥ 配方步骤被**载体**（任务提示 + 机械脚本源码）覆盖；
   ⑦ **8 个 Windows 机械任务在挂且 phase 参数对**；
+  ⑦b **常驻任务是「重启也不怕」形态**：`<LogonType>` 非 `InteractiveToken`（= 不管用户是否登录都运行）
+     且 `<StartWhenAvailable>true</StartWhenAvailable>`（错过时点会补跑）—— 2026-10-17 加（老板令）；
   ⑧ **写锁优先级接口在**且**载体一致**（`日更机械.py --help` 可跑且列出 `--priority`/`--yield-max`/
     `--with-lock`；机械任务的 `/TR` **不许**给自己写 `--priority >0`）—— 2026-10-15 加。
 
-跑法：%PY% E:\A-data\scripts\v2\质检\日更自动化体检.py [--json]
+跑法：%PY% E:\A-data\scripts\v2\质检\日更自动化体检.py [--json] [--self-test]
 退出码：0 全过 / 1 有不过（每项 FAIL 都给出修法）。
 """
 from __future__ import annotations
@@ -27,6 +29,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import time          # 2026-10-15：`_win_tasks()` 的重试用 `time.sleep` —— fb487ce 加了重试却没 import，
@@ -220,7 +223,80 @@ def _spec_of(t: dict) -> str:
     return ""
 
 
+def judge_restartproof(logon_type: str, start_when_available: str) -> tuple[bool, str]:
+    """常驻任务的**形态判据**：重启（或没人登录）时还跑不跑？→ (是否合格, 原因)。
+
+    🔴 为什么需要它（2026-10-17，老板当日令"加一道重启也不怕的兜底"）：9 条常驻任务原先
+    **一律** `InteractiveToken`（XML 实核），即"只在交互式登录会话里运行"；本机实测
+    `AutoAdminLogon` **未配置** ⇒ 一旦重启且没人登录，**整条机械层静默停摆**，
+    而所有数据层判据都只读已有数据（可能全绿）⇒ 必须由载体判据单独兜。
+
+    判据（**fail-closed**：读不到就不许当通过）：
+      · `<LogonType>` 缺失/为空  ⇒ 不合格（XML 没解析出来，不许静默算过）；
+      · `InteractiveToken`       ⇒ 不合格（只在登录会话里跑）；
+      · `S4U` / `Password`       ⇒ 合格（"不管用户是否登录都运行"）；
+      · 同时要求 `<StartWhenAvailable>true</StartWhenAvailable>`（关机/睡眠错过时点会补跑）。
+
+    ⚠️ 只管**形态**，不管业务：补跑之后每一步做对没做对，由各步自己的判据管。
+    """
+    lt = (logon_type or "").strip()
+    sw = (start_when_available or "").strip().lower()
+    if not lt:
+        return False, "读不到 `<LogonType>`（XML 解析失败）—— 不许当通过（fail-closed）"
+    if lt.lower() == "interactivetoken":
+        return False, "`LogonType=InteractiveToken`＝**只在用户登录时运行** ⇒ 重启后没人登录就全线静默停摆"
+    if sw != "true":
+        return False, f"`StartWhenAvailable={sw or '(缺)'}` ⇒ 关机/睡眠错过时点**不会补跑**"
+    return True, f"LogonType={lt} · StartWhenAvailable=true"
+
+
+def _task_xml_flags(name: str) -> tuple[str, str]:
+    """从 `schtasks /query /tn <名> /xml` 里取 (LogonType, StartWhenAvailable)。
+
+    ⚠️ 读 **XML** 而不是 `/fo LIST /v` 的人读列 —— 后者中英混排（"Logon Mode: Interactive/Background"），
+    解析脆弱；XML 是权威且字段名固定。
+    """
+    rc, txt = _run(["schtasks", "/query", "/tn", name, "/xml"])
+    if rc != 0:
+        return "", ""
+
+    def _g(tag: str) -> str:
+        m = re.search(rf"<{tag}>([^<]*)</{tag}>", txt)
+        return (m.group(1) if m else "").strip()
+
+    return _g("LogonType"), _g("StartWhenAvailable")
+
+
+def self_test() -> int:
+    """`judge_restartproof` 的负例自检（纯函数，不碰 schtasks、不联网）。
+
+    每条都对应一类真实失效形态；**负例是"改回旧行为必判红"的化身**。
+    """
+    ok, n = True, 0
+
+    def ck(name: str, cond: bool) -> None:
+        nonlocal ok, n
+        n += 1
+        ok = ok and bool(cond)
+        print(f"  {'✓' if cond else '✗'} {name}")
+
+    ck("① S4U + StartWhenAvailable=true ⇒ 合格（当前形态）",
+       judge_restartproof("S4U", "true")[0] is True)
+    ck("② Password + true ⇒ 也合格（另一种'不管是否登录'写法）",
+       judge_restartproof("Password", "true")[0] is True)
+    ck("③ **InteractiveToken** ⇒ 判红（旧的失效形态：重启后没人登录全停）",
+       judge_restartproof("InteractiveToken", "true")[0] is False)
+    ck("④ S4U 但 StartWhenAvailable=false ⇒ 判红（错过不补跑）",
+       judge_restartproof("S4U", "false")[0] is False)
+    ck("⑤ XML 读不到（空串）⇒ 判红（fail-closed，不许静默算过）",
+       judge_restartproof("", "")[0] is False)
+    print(f"\n判据自检 {'全部通过' if ok else '有失败'}（{n} 例）")
+    return 0 if ok else 1
+
+
 def main() -> int:
+    if "--self-test" in sys.argv:
+        return self_test()
     as_json = "--json" in sys.argv
     fails: list[str] = []
     info: dict = {}
@@ -413,6 +489,25 @@ def main() -> int:
     info["win_task_bad"] = win_bad
     info["win_task_query_failed"] = win_qfail
 
+    # ⑦b **重启后仍能跑**（2026-10-17 加，老板当日令"加一道重启也不怕的兜底"）
+    #
+    # 为什么单列一条：⑦ 只核"任务在挂 + phase 参数对"，而**这 9 条任务原先全是 InteractiveToken**
+    # （"只在用户登录时运行"）—— 本机实测 `AutoAdminLogon` **未配置** ⇒ **重启后没人登录，
+    # 机械层（日更/备份/回填）全线静默停摆**，而数据层判据只读已有数据、可能全绿。
+    # 判据 = `judge_restartproof()`（纯函数，`--self-test` 5 例钉死，**fail-closed**）。
+    rp_bad: list[str] = []
+    rp_read: dict[str, str] = {}
+    for name in EXPECT_WIN_TASKS:
+        lt, sw = _task_xml_flags(name)
+        ok_rp, why = judge_restartproof(lt, sw)
+        rp_read[name] = f"{lt or '(读不到)'}/{sw or '(读不到)'}"
+        if not ok_rp:
+            rp_bad.append(f"{name}：{why}")
+    if rp_bad:
+        fails.append("⑦b 常驻任务不是「重启也不怕」形态（重启后没人登录 ⇒ 机械层静默停摆）：\n     "
+                     + "\n     ".join(rp_bad))
+    info["restartproof"] = {"read": rp_read, "bad": rp_bad}
+
     # ⑧ **写锁优先级接口 + 载体一致**（2026-10-15 加 —— 只加判据，不动上面任何口径）
     #
     # 为什么需要：写锁改成"优先级 + FIFO 排队 + 让路"之后，**能不能声明优先级**本身就是一条
@@ -473,6 +568,15 @@ def main() -> int:
             _hit = any(b.startswith(_n + "：") for b in _wbad)
             _mark = "✗" if _hit else ("✓" if _tr else "✗")
             print("     %s %s｜%s" % (_mark, _n, (_tr or "未挂载（或查不到）")[:72]))
+        # ⑦b 重启也不怕（2026-10-17）—— 同 ⑦ 的理由：判据必须**可见**，别只活在源码里
+        _rp = info.get("restartproof") or {}
+        _rpbad = set(_rp.get("bad") or [])
+        print("  ⑦b 常驻任务「重启也不怕」形态（非 InteractiveToken + StartWhenAvailable）：%s"
+              % ("全过" if not _rpbad else "有 %d 个不合格" % len(_rpbad)))
+        for _n in sorted(_rp.get("read") or {}):
+            _hit = any(b.startswith(_n + "：") for b in _rpbad)
+            print("     %s %s｜LogonType/StartWhenAvailable = %s"
+                  % ("✗" if _hit else "✓", _n, (_rp["read"] or {}).get(_n)))
         # ⑧ 写锁优先级接口（2026-10-15）——同 ⑦ 的理由：判据必须**可见**，别只活在源码里
         _lp = info.get("lock_priority") or {}
         print("  ⑧ 写锁优先级接口（--priority/--yield-max/--with-lock）：%s"

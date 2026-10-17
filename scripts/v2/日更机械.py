@@ -426,11 +426,17 @@ def summarize(results: list) -> tuple[str, list, list, list, list]:
             continue
         if rc == 0:
             ok.append(s["id"])
+        elif not bool(s.get("critical")) and classify_busy(_step_tail(s), rc):
+            # 🔴 **撞锁优先于"没跑完"**（2026-10-17 修：实现与下面 verdict 段的注释相反，属真缺陷）：
+            #    实测 15:00 那轮 c1 —— 它一边打了 `⏱ …剩余未跑`（预算耗尽，pending 标记），
+            #    一边在提交时撞上 DuckLake 单写者（`database is locked`，busy 特征）。
+            #    旧顺序先查 pending ⇒ 整个撞锁事件被记成 `PARTIAL`（看起来像"正常滚动推进"），
+            #    **真因（有人并发写库）被盖住**。撞锁是更彻底的"没轮到"，必须优先报。
+            #    两者都**不是 PASS**、都**不进 failed**、rc 都仍非 0 ⇒ 这不是放宽，是归因更准。
+            busy.append(s["id"])
         elif not bool(s.get("critical")) and (bool(s.get("pending"))
                                              or classify_pending(_step_tail(s), rc)):
             pending.append(s["id"])
-        elif not bool(s.get("critical")) and classify_busy(_step_tail(s), rc):
-            busy.append(s["id"])
         else:
             fail.append((s["id"], bool(s.get("critical"))))
     failed_any = [i for i, _ in fail]
@@ -1447,6 +1453,16 @@ def _selftest() -> int:
                                             "tail": _lock_txt}])
     chk("⑧ **关键步**即便撞锁也判 FAIL（不接受 busy 分类）",
         vcb == "FAIL" and facb == ["k1"] and fccb == ["k1"] and bcb == [], (vcb, facb, bcb))
+    # ── ⑨ 2026-10-17（15:00 实测事故）：同一步同时有"撞锁"与"没跑完"两种特征时，**撞锁优先** ──
+    #   c1 一边打 `⏱ …剩余未跑`（预算耗尽），一边在提交时撞 DuckLake 单写者（database is locked）；
+    #   旧顺序先查 pending ⇒ 撞锁被记成 PARTIAL（看着像正常滚动推进），真因被盖住。
+    _both = ("[kline] ok=221 failed=0 deferred=4 rows=45197 ⏱ 预算窗口耗尽 ⇒ 剩余 506 个标的**未跑**\n"
+             "Failed to flush changes into DuckLake: database is locked")
+    _b = summarize([{"id": "c1", "rc": 1, "critical": False, "pending": False,
+                     "state": "fail", "tail": _both.splitlines()}])
+    chk("⑨ 同一步既'没跑完'又'撞锁' ⇒ 记 **busy**（撞锁更彻底，优先报）",
+        classify_busy(_both, 1) is True and classify_pending(_both, 1) is True
+        and _b == ("SKIP(busy)", [], [], [], ["c1"]), (classify_busy(_both, 1), _b))
 
     # ══════════════════════════════════════════════════════════════════════════
     # ⑦c 输出编码：GBK 管道下不许把「排队等锁」变成「崩溃」（2026-10-15 实测事故的回归）
