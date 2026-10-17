@@ -28,7 +28,7 @@ A-data :: 装配「异步更新」的两族常驻计划任务（2026-10-17 老�
 本文件 100% 保留脚本原文中的中文（UTF-8 with BOM），任务名逐字写死 —— 因为新建任务必须给名字，
 而"按 ASCII 前缀枚举再猜名字"在这里行不通（要建的任务还不存在）。
 #>
-param([switch]$DryRun, [switch]$Enable, [switch]$Revert)
+param([switch]$DryRun, [switch]$Enable, [switch]$EnableAll, [switch]$Revert)
 
 $ErrorActionPreference = 'Stop'
 
@@ -44,6 +44,8 @@ $ORCH = 'E:\A-data\scripts\v2\日更机械.py'
 $USER = '17151'
 $INGEST_TASK = 'A-data 日更机械'      # 沿用旧名（它本来就是"盘后主链"），只把 phase 改成 ingest
 $DERIVE_TASK = 'A-data 业务层派生'    # 新增：夜间派生族
+# `-EnableAll` 用的匹配前缀：本项目所有计划任务都叫 `A-data <什么>` ⇒ 按前缀批量启用，不写死名单
+$TASK_PREFIX = 'A-data '
 
 function Show($m) { Write-Host $m }
 
@@ -74,6 +76,34 @@ function Ensure-Task {
         Enable-ScheduledTask -TaskName $Name | Out-Null
         Show ("[ok] ENABLE  {0}" -f $Name)
     }
+}
+
+# ---- 批量恢复：把全部机械任务重新启用（2026-10-17 迁移收尾的工具）----
+# 为什么需要：迁移时按令把 9 个常驻机械任务 `Disable` 了（暂停一切数据更新）；
+# 恢复生产时**逐个手工 Enable 很容易漏**（漏一个 = 那条链静默停摆，而质检只读旧数据、可能全绿）。
+# 本开关按**任务名前缀**批量启用 ⇒ 不写死名单（新增任务自动覆盖）。
+# ⚠️ 它**不改任何参数**（只 Enable），且**幂等**；`-Revert` 不做这件事（回滚只撤本脚本装的两条）。
+# 用法：powershell -ExecutionPolicy Bypass -File E:\A-data\scripts\v2\安装编排任务.ps1 -EnableAll [-DryRun]
+if ($EnableAll) {
+    $all = Get-ScheduledTask | Where-Object { $_.TaskName -like "$TASK_PREFIX*" }
+    if (-not $all) { Show "没找到以『$TASK_PREFIX』开头的任务"; exit 2 }
+    $n = 0
+    foreach ($t in $all) {
+        $st = $t.State
+        if ($DryRun) {
+            Show ("[dry-run] ENABLE  {0}（当前 {1}）" -f $t.TaskName, $st)
+            continue
+        }
+        try {
+            Enable-ScheduledTask -TaskName $t.TaskName | Out-Null
+            Show ("[ok] ENABLE  {0}（原 {1}）" -f $t.TaskName, $st)
+            $n++
+        } catch {
+            Show ("[!!] 启用失败 {0}：{1}" -f $t.TaskName, $_.Exception.Message)
+        }
+    }
+    Show ("EnableAll done：{0} 条（共匹配 {1} 条）" -f $n, $all.Count)
+    exit 0
 }
 
 # ---- 回滚 ----

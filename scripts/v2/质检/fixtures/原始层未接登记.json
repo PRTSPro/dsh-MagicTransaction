@@ -1,0 +1,90 @@
+{
+  "_说明": "原始层接入的存量登记（判据 = scripts/v2/质检/原始层接入.py）：取源的落地脚本若未落原始层，就是「数据进了业务层、D 盘两层里没有来源」的断裂点。",
+  "_纪律": "① 本表只减不增 —— 新脚本一律不许登记进来（新违规判红）；② 每条必须有 why + prio + fix_by；③ 补接完成 ⇒ 立刻摘除该条（摘除是验收动作，写进报告）；④ kind=不适用 的同样不许新增。",
+  "_生成": "2026-10-18（三层架构迁移收尾轮；实测取源类 25 个，未落原始层 14 个）",
+  "_背景": "原始层 2026-10-13 才上线（AGENTS 3b「任何数据第一步只能落原始层」），此前的老脚本多数没接 —— 这是历史遗留，不是新犯的错；但其中两条是事实层的源头（P0），意味着「事实层能从原始层重建」这句话对它们不成立。",
+  "指数日线腾讯.py": {
+    "kind": "缺口",
+    "prio": "P0",
+    "why": "fact/index_day 的唯一源头（腾讯 fqkline）；它不落原始层 ⇒ index_day 自身不可从原始层重建（J3 验过它能重建 ducklake_idx，但那是从 index_day 出发的第二步，第一步是断的）",
+    "fix_by": "接原始层（腾讯响应落 raw/index_tx），并把 index_day 重建跑通对拍"
+  },
+  "复权因子xdxr.py": {
+    "kind": "缺口",
+    "prio": "P0",
+    "why": "fact/xdxr 与 fact/adj_factor 的源头（tdxpy + tushare）；复权因子是全链路的价格基准，断了就没有可复现的复权口径",
+    "fix_by": "接原始层（tdxpy 二进制流 + tushare 响应），再用它重建 xdxr 与 adj_factor 对拍"
+  },
+  "公告PDF归档.py": {
+    "kind": "缺口",
+    "prio": "P1",
+    "why": "PDF 是源字节，按 3b 就该进原始层（现在只落了 markdown，原始 PDF 无留档）",
+    "fix_by": "下载即落 raw/ann_pdf；已归档的 1181 份视源侧可回补情况处理"
+  },
+  "加密维持保证金档位.py": {
+    "kind": "缺口",
+    "prio": "P1",
+    "why": "取 OKX position-tiers / Bybit risk-limit 公开 API（AGENTS 记它是该口径的正本）；产物进 报告/元数据/crypto/mmr_tiers.json 但不进原始层",
+    "fix_by": "响应落 raw/crypto_meta；它是慢变元数据，日更频率即可"
+  },
+  "中证成分区间重建.py": {
+    "kind": "缺口",
+    "prio": "P1",
+    "why": "取 csindex 调样公告与成分表（pool:csi300_pit 族的口径源头）",
+    "fix_by": "接原始层 raw/index_cons"
+  },
+  "指数成分月度落地.py": {
+    "kind": "缺口",
+    "prio": "P1",
+    "why": "同上族（同一 URL 端点 t.xiaodefa.top）",
+    "fix_by": "接原始层"
+  },
+  "交易日历刷新.py": {
+    "kind": "缺口",
+    "prio": "P1",
+    "why": "交易日历是全链路的驱动输入（已知陷阱：日历到期 ⇒ 四个脚本静默空转）；它取源却不留档 ⇒ 日历本身不可复现",
+    "fix_by": "接原始层 raw/calendar"
+  },
+  "分钟备用通道.py": {
+    "kind": "缺口",
+    "prio": "P1",
+    "why": "分钟数据的备源（腾讯 mkline/push2）；主源 分钟腾讯日更.py 已接原始层，备用通道没接 ⇒ 走备用通道的那部分数据无源",
+    "fix_by": "与主源同款接法（复用 _原始层助手）"
+  },
+  "日切片落地.py": {
+    "kind": "缺口",
+    "prio": "P1",
+    "why": "取 t.xiaodefa.top（自建 API）；落 fact 与业务层",
+    "fix_by": "接原始层 raw/ashare_daily"
+  },
+  "复权因子落地.py": {
+    "kind": "缺口",
+    "prio": "P1",
+    "why": "取 t.xiaodefa.top；与 复权因子xdxr.py 同族（一个取事件、一个落因子）",
+    "fix_by": "与 xdxr 一起接（同一条链）"
+  },
+  "财务数据落地.py": {
+    "kind": "缺口",
+    "prio": "P1",
+    "why": "财务九表的源头（t.xiaodefa.top / tushare 代理）；⚠️ tushare token 已失效（40101）⇒ 要先确认它现在还在不在产线跑，不跑则降级为 P2",
+    "fix_by": "确认现状 → 若在跑则接原始层 raw/gpcw 或 raw/fin_api"
+  },
+  "财务公告流.py": {
+    "kind": "缺口",
+    "prio": "P1",
+    "why": "与财务数据落地同源",
+    "fix_by": "同上"
+  },
+  "实时快照.py": {
+    "kind": "不适用",
+    "prio": "-",
+    "why": "它是盘中实时一拍（apps/live 的 run --realtime 用），数据不落库、不持久化 ⇒ 不构成「进入了业务层却没有来源」的断裂",
+    "fix_by": "无需修；若将来落盘则必须接原始层"
+  },
+  "知识库源存档.py": {
+    "kind": "不适用",
+    "prio": "-",
+    "why": "知识库在 E 盘独立 git 仓（E:\\投资知识库\\），不属于数据层三层（它的版本化走 git，不走原始层）",
+    "fix_by": "无需修"
+  }
+}
