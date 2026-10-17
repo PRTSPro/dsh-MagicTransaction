@@ -307,6 +307,27 @@ def _step_tail(s) -> str:
     return ""
 
 
+#: 「脚本自陈没跑完」的机器可读标记 —— **判 pending 的唯一入口**（别在别处再写一份）。
+#: 🔴 2026-10-17 扩充（Stage 0，老板当日批）：`c3` / `b1` 与 `c1` 是**同一个语义类**，
+#:    此前只认 c1 的两种写法 ⇒ 实测 4 天里 `c3` 的 `--limit` 用尽被记成"真失败" **47 次**、
+#:    `b1` 的每晚预算用尽被记成"真失败" **3/3 晚**（假失败把 FAIL 读数灌了水）。
+PENDING_MARKERS = (
+    "预算窗口耗尽",       # 加密日更 c1：预算切在标的中途
+    "budget_exhausted",   # 机器码（加密归档源 / 期货日更）——⚠️ 只写裸词，同时匹配
+    "limit_reached",      #   人读形态 `code=xxx` 与 JSON 形态 `"code":"xxx"`（2026-10-17 实测踩过：
+    "剩余未跑",           #   只写 `code=limit_reached` ⇒ 真实输出是 `"code":"limit_reached"` ⇒ 判据漏认）
+    "未跑完",             # 加密日更 c1 收尾行「完成（**未跑完**）：…」
+    "没跑完",             # 原始层补拉 b1 收尾行「判读：没跑完（…下一晚继续）」
+)
+
+#: 「脚本自报有失败」——命中即**一律判真失败**（真失败优先于"没跑完"，这是不许放宽的那一条）。
+PENDING_BLOCKERS = (
+    r"failed=([1-9]\d*)",   # 加密族逐数据集统计（人读）
+    r"partial_fail",        # 机器码：有失败项（人读 `code=` / JSON `"code":"` 两种形态都收）
+    r"失败\s*[1-9]",        # 中文汇总行「…｜失败 3｜未跑 2…」
+)
+
+
 def classify_pending(tail, rc) -> bool:
     """这一步是「**没跑完**」还是「**真失败**」？→ True = 没跑完（pending）。
 
@@ -317,18 +338,22 @@ def classify_pending(tail, rc) -> bool:
     两者混在一个 FAIL 里 ⇒ 复盘读数（"机械层 FAIL 数"）被 ① 灌水；而 ① 是**设计允许**的滚动推进。
     ⇒ 判定规则（**从严**，宁可判 FAIL 也不许吞真失败）：
       · rc 必须非 0（rc=0 一律不算 pending）；
-      · 尾部必须出现**脚本自己写的机器可读标记**（`预算窗口耗尽` / `code=budget_exhausted`）；
-      · 尾部**不许**出现 `failed=<非零>`（脚本自报有失败 ⇒ 一律算真失败）；
+      · 尾部必须出现**脚本自己写的机器可读标记**（见 `PENDING_MARKERS`，唯一入口）；
+      · 尾部**不许**出现脚本自报的失败（见 `PENDING_BLOCKERS`：`failed=<非零>` / `code=partial_fail` /
+        中文「失败 N」）—— 真失败优先；
       · `critical` 步一律不算 pending（关键步没跑完 = 整轮 FAIL，由调用方保证）。
     ⚠️ 这是**语义拆分**不是放宽：`pending` 既不是 PASS 也不进 failed，单独记成
     `verdict=PARTIAL` 并在台账里可见（不许当成功）。真失败仍 FAIL。
+
+    🆕 2026-10-17（Stage 0）：标记表从"写死在函数里"提到模块级常量并补齐 c3/b1 两类；
+    判据自检见 `--self-test` ⑦b 组的 ①~⑪（**含 2 条"改回旧行为必判红"的负例**）。
     """
     if rc in (0, None):
         return False
     t = str(tail or "")
-    if not any(m in t for m in ("预算窗口耗尽", "code=budget_exhausted")):
+    if not any(m in t for m in PENDING_MARKERS):
         return False
-    return not re.search(r"failed=([1-9]\d*)", t)
+    return not any(re.search(p, t) for p in PENDING_BLOCKERS)
 
 
 def classify_busy(tail, rc) -> bool:
@@ -1365,6 +1390,26 @@ def _selftest() -> int:
     vc, fac, fcc, pc, _bc = summarize([{"id": "k1", "rc": 1, "critical": True, "pending": True}])
     chk("⑦ **关键步**即便有未跑完标记也判 FAIL（不接受 pending 分类）",
         vc == "FAIL" and fac == ["k1"] and fcc == ["k1"] and pc == [], (vc, fac, fcc, pc))
+
+    # ── ⑦c 2026-10-17（Stage 0，老板当日批）：补齐 c3 / b1 的"没跑完"写法 ──────────────
+    #   实测来因：c3 的 `--limit 300 已用尽`（4 天 47 次）与 b1 的 `rc=-9 预算/超时用尽`
+    #   （3/3 晚）都被记成"真失败"⇒ FAIL 读数被假失败灌水。两者与 c1 是**同一语义类**。
+    _c3_txt = ("[04:29:27]   ⏱ --limit 300 已用尽 ⇒ 剩余未跑\n"
+               "[04:29:28] 完成：文件 0｜入库行 0｜失败 0｜未跑 2｜2.7s")
+    chk("⑧ c3「--limit 用尽 ⇒ 剩余未跑」⇒ 判 pending（不进 failed）",
+        classify_pending(_c3_txt, 1) is True)
+    chk("⑨ c3 的机器码 code=limit_reached ⇒ 判 pending",
+        classify_pending('{"ok":false,"error":{"code":"limit_reached"}}', 1) is True)
+    _b1_txt = ("   ⏱ ann：rc=-9 预算/超时用尽（下一晚继续）\n"
+               "判读：没跑完（3 个域预算/超时用尽，下一晚继续）—— 不是失败，别按失败排查")
+    chk("⑩ b1「判读：没跑完」⇒ 判 pending",
+        classify_pending(_b1_txt, 1) is True)
+    chk("⑪ 同一输出里出现 code=partial_fail ⇒ **判真失败**（真失败优先，不许吞）",
+        classify_pending(_c3_txt + '\n{"error":{"code":"partial_fail"}}', 1) is False)
+    chk("⑫ 中文汇总行「失败 3｜未跑 2」+ 没跑完标记 ⇒ **判真失败**",
+        classify_pending("完成：失败 3｜未跑 2\n判读：没跑完（1 个域预算用尽）", 1) is False)
+    chk("⑬ 无任何标记的 rc=2（参数错）⇒ 判真失败",
+        classify_pending("bad_args: 未知域 ['zzz']", 2) is False)
 
     # ══════════════════════════════════════════════════════════════════════════
     # ⑦d 「撞上别的写方」vs「真失败」（**IMP-20261016-34**，2026-10-16 23:00 质检实测）

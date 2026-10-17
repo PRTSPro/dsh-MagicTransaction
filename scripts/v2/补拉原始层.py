@@ -26,8 +26,12 @@ r"""原始层补拉 —— 凌晨无人值守任务的正本（"lake 有、原�
     %PY% scripts\v2\补拉原始层.py --dry-run       # 只报缺口，不拉
     %PY% scripts\v2\补拉原始层.py --lookback 3    # 覆盖回看天数（调试用）
     %PY% scripts\v2\补拉原始层.py --json
+    %PY% scripts\v2\补拉原始层.py --self-test      # 判据自检（纯函数，不联网）
 
-退出码：0 全部成功 / 1 有域失败或超时 / 2 用法错
+退出码：0 全部成功 / 1 有域真失败**或**"没跑完"（预算/超时用尽，下一晚继续）/ 2 用法错
+🆕 2026-10-17（Stage 0）：`rc=-9` = "这一域这晚没跑完"（本脚本的约定），与真失败**分开**
+   在收尾行报出（`判读：没跑完（…下一晚继续）`），编排层据此记 `pending/PARTIAL`；
+   两类都仍返回 rc=1 —— **"没跑完"不是成功**。
 """
 from __future__ import annotations
 
@@ -48,12 +52,50 @@ import 原始层规则 as RULES      # noqa: E402
 
 SUBCMDS = sorted(RULES.BACKFILL)
 
+#: 🔴 UTF-8 兜底（2026-10-17 补，与 `日更机械.py::_force_utf8` 同款）：凌晨 03:30 的计划任务
+#: **不带** `PYTHONIOENCODING`，stdout 是 cp936 ⇒ 打印 `✓/✗/⏱` 会 `UnicodeEncodeError`
+#: 把"报告"变成"崩溃"（2026-10-15 实测过同族事故：排队提示撞 GBK）。
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")   # type: ignore[union-attr]
+    except Exception:                                        # noqa: BLE001
+        pass
+
 
 #: 各域补拉命令的**可接受退出码**（2026-10-13 实测校正）：
 #: 这些脚本的 `rc=1` 语义是"**有失败项，已记 fail，重跑自动重做**"（正常状态，不是编排错误），
 #: 例如加密域在预算内跑不完全部标的。把 1 当失败会让凌晨任务每晚都假红。
 #: 真正该判红的：超时(-9)、参数错(2)、内部错(3)、异常退出。
 ACCEPT_RC = {d: {0, 1} for d in ("crypto", "ann", "rep", "eastmoney", "gpcw", "pool")}
+
+#: `run_domain` 里"这一域这晚**没跑完**"的专用退出码 —— **本脚本自己的约定**，只有两处赋值：
+#: ① 域总预算用尽（还没起下一条命令）；② 某条命令超过自己的上限（`TimeoutExpired`）。
+#: 它**不是**"进程被杀"、也**不是**"源坏了"⇒ 语义 = 「下一晚继续」（本文件设计要点 2）。
+#: 🔴 2026-10-17（Stage 0，老板批）：此前它只被当成"一种非 0 的 rc"⇒ 每晚都写
+#: `✗ xxx：rc=-9` 并整轮 rc=1，编排层按“真失败”记 FAIL（实测 3/3 晚假失败）。
+RC_NOT_FINISHED = -9
+
+
+def split_bad(results: list[dict]) -> tuple[list[dict], list[dict]]:
+    """把"未成功"的域分成 **(没跑完, 真失败)** —— 纯函数，`--self-test` 就测它。
+
+    判据（**从严**：宁可判真失败，也不许把真失败说成"没跑完"）：
+      · 有 `error` 字段（执行异常）⇒ **真失败**；
+      · `rc == RC_NOT_FINISHED`（-9 = 预算/超时用尽，下一晚继续）⇒ **没跑完**；
+      · 其余 ⇒ **真失败**。
+
+    ⚠️ 拆分 ≠ 放宽：调用方对两类都仍返回 **rc=1**，只有收尾的判读行不同；
+    编排层据此把"没跑完"记 `pending`/`PARTIAL`（**不是 PASS**），真失败照旧 FAIL。
+    """
+    bad = [r for r in results if r.get("verdict") == "bad_rc" or r.get("error")]
+    pending: list[dict] = []
+    real: list[dict] = []
+    for r in bad:
+        if not r.get("error") and r.get("rc") == RC_NOT_FINISHED:
+            pending.append(r)
+        else:
+            real.append(r)
+    return pending, real
 
 
 def _log(msg: str) -> None:
@@ -246,7 +288,52 @@ def run_domain(domain: str, *, lookback: int | None, dry_run: bool,
     return rec
 
 
+def self_test() -> int:
+    """`split_bad` 的判据自检（**不联网、不连库、不起进程**）。
+
+    每条都对应一类真实来因；**负例是"改回旧行为必判红"的化身**（旧行为 = 把所有非 0 rc
+    一律当真失败 ⇒ 每晚 3 个域假失败，实测 3/3 晚）。
+    """
+    ok = True
+    n = 0
+
+    def ck(name: str, cond: bool) -> None:
+        nonlocal ok, n
+        n += 1
+        ok = ok and bool(cond)
+        print(f"  {'✓' if cond else '✗'} {name}")
+
+    def mk(dom: str, rc, **kw) -> dict:
+        return {"domain": dom, "rc": rc, **kw}
+
+    p, r = split_bad([mk("ann", RC_NOT_FINISHED, verdict="bad_rc"),
+                      mk("pool", 0, verdict="ok")])
+    ck("① 只有 -9（预算/超时用尽）⇒ 算「没跑完」、**不算真失败**",
+       [x["domain"] for x in p] == ["ann"] and r == [])
+    p, r = split_bad([mk("ann", RC_NOT_FINISHED, verdict="bad_rc"),
+                      mk("crypto", 3, verdict="bad_rc")])
+    ck("② -9 与真 rc 混在一起 ⇒ 「真失败」优先，两类都仍被报出",
+       [x["domain"] for x in p] == ["ann"] and [x["domain"] for x in r] == ["crypto"])
+    p, r = split_bad([mk("crypto", RC_NOT_FINISHED, verdict="bad_rc",
+                         error="FileNotFoundError: x")])
+    ck("③ 带 error 的 -9（执行异常）⇒ 判真失败（不许被 -9 吞掉）",
+       p == [] and [x["domain"] for x in r] == ["crypto"])
+    p, r = split_bad([mk("rep", 0, verdict="ok"), mk("eastmoney", 1, verdict="ok")])
+    ck("④ rc=0 与可接受 rc=1 ⇒ 根本不进 bad（verdict 不是 bad_rc）", p == [] and r == [])
+    p, r = split_bad([mk("gpcw", 2, verdict="bad_rc")])
+    ck("⑤ rc=2（参数错）⇒ 真失败", p == [] and [x["domain"] for x in r] == ["gpcw"])
+    # ⚠️ 标记语必须落在**输出尾部**编排层才认得出 —— 这条钉死收尾行的措辞（改名字就红）
+    src = Path(__file__).read_text(encoding="utf-8")
+    ck("⑥ 收尾行含机器可读标记「判读：没跑完」（编排层 `PENDING_MARKERS` 认它）",
+       "判读：没跑完" in src and "RC_NOT_FINISHED = -9" in src)
+
+    print(f"\n判据自检 {'全部通过' if ok else '有失败'}（{n} 例）")
+    return 0 if ok else 1
+
+
 def main(argv: list[str]) -> int:
+    if "--self-test" in argv:
+        return self_test()
     dry = "--dry-run" in argv
     as_json = "--json" in argv
     lookback = None
@@ -284,13 +371,25 @@ def main(argv: list[str]) -> int:
 
     bad_rc = [r for r in results if r.get("verdict") == "bad_rc" or r.get("error")]
     ok_n = len(results) - len(bad_rc)
+    pending_domains, real_bad = split_bad(results)
 
     if as_json:
+        code = ("backfill_failed" if real_bad
+                else ("budget_exhausted" if pending_domains else ""))
+        err = None
+        if bad_rc:
+            if real_bad:
+                msg = (f"{len(real_bad)} 个域真失败"
+                       + (f"，另有 {len(pending_domains)} 个域没跑完（下一晚继续）"
+                          if pending_domains else ""))
+            else:
+                msg = f"{len(pending_domains)} 个域没跑完（预算/超时用尽，下一晚继续；非失败）"
+            err = {"code": code, "message": msg}
         print(json.dumps({"schema": 1, "ok": not bad_rc,
-                          "data": {"results": results, "dry_run": dry},
-                          "error": {"code": "backfill_failed",
-                                    "message": f"{len(bad_rc)} 个域未成功"}
-                          if bad_rc else None}, ensure_ascii=False, default=str))
+                          "data": {"results": results, "dry_run": dry,
+                                   "pending_domains": [r["domain"] for r in pending_domains],
+                                   "failed_domains": [r["domain"] for r in real_bad]},
+                          "error": err}, ensure_ascii=False, default=str))
         return 1 if bad_rc else 0
 
     print()
@@ -312,12 +411,23 @@ def main(argv: list[str]) -> int:
               f"{str(r.get('rc', '-')):>5}  {verdict}")
     print(f"合计新增原始层文件：{tot_new}")
     print()
-    if bad_rc:
-        print(f"判读：FAIL（{len(bad_rc)} 个域未成功）")
-        for r in bad_rc:
+    if real_bad:
+        for r in pending_domains:              # 两类都要报，但不混在一个桶里
+            print(f"   ⏱ {r['domain']}：rc={r.get('rc')} 预算/超时用尽（下一晚继续）")
+        print(f"判读：FAIL（{len(real_bad)} 个域真失败"
+              + (f"，另有 {len(pending_domains)} 个域没跑完" if pending_domains else "") + "）")
+        for r in real_bad:
             print(f"   ✗ {r['domain']}：rc={r.get('rc')} "
                   f"{r.get('error') or r.get('still_missing_sample')}")
         return 1
+    if pending_domains:
+        for r in pending_domains:
+            print(f"   ⏱ {r['domain']}：rc={r.get('rc')} 预算/超时用尽（下一晚继续）")
+        # 🔴 收尾行**必须放在最后**：编排层只取输出尾部做判读（`日更机械._step_tail` /
+        #    `classify_pending` 的标记表），标记语落在尾部才认得出「没跑完」。
+        print(f"判读：没跑完（{len(pending_domains)} 个域预算/超时用尽，下一晚继续）"
+              f"—— 不是失败，别按失败排查")
+        return 1      # ⚠️ 仍是 1：「没跑完」**不是成功**（编排层记 PARTIAL、rc 仍非 0）
     print(f"判读：PASS（{ok_n} 个域跑完；rc=1 表示该域「有失败项已记 fail、重跑自愈」，"
           f"不算编排失败）")
     return 0

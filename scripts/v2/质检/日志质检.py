@@ -42,6 +42,11 @@ from _common import emit_verdict, out                                  # noqa: E
 sys.path.insert(0, str(V2))
 import 日志 as LOGMOD                                                  # noqa: E402
 
+SEGMOD = LOGMOD                                                       # 段命名/封口口径与工具**同源**
+SEG_MANIFEST_DIR = "_seal"
+L9_MAX_FILES_PER_DAY = 20        # 判据 1（老板口径）：单日文件数 ≤20；ADATA_LOG_L9_MAX_FILES 可调
+ENV_L9_MAX_FILES = "ADATA_LOG_L9_MAX_FILES"
+
 PY = str(ROOT / ".venv" / "Scripts" / "python.exe")
 MD_TOOLS = ROOT / "scripts" / "md_tools" / "target" / "release" / "md_tools.exe"
 ADATA_LOG_RS = ROOT / "crates" / "adata_log" / "src"
@@ -77,8 +82,20 @@ def _bootstrap_ok(rel: str) -> bool:
 
 # ---------------------------------------------------------------- 扫描
 def scan(root: Path, days: int) -> dict:
+    """扫日志根：**按 run_id 聚合**读（2026-10-17 分段改造），L1/L2 的语义不变、写法更严。
+
+    三处随分段而变的写法（都是**更严**，见设计确认稿 O7）：
+      ① 文件名规则：段名 `seg-<key>-<NNNN>.jsonl[.tmp]` 与旧的 `<run_id>.jsonl[.N]` 都合规；
+         **旧规则「run_id == 文件名」只对旧布局成立**；段布局改判「run_id 的日期前缀 == 所在日目录」
+         （抓「写错天」，旧规则抓不到）且「同一 run_id 不跨日目录」；
+      ② 末行截断：**只有 `.tmp`（在写）与旧的单 run 活文件的末行可以写一半**；
+         **已封口 `.jsonl` 一行坏行都不许有**（旧口径下「最新文件末行」是唯一的容忍点）；
+      ③ seq 判据从「每文件」改成「每 run」（段里有很多 run）——语义本来就是 per-run（契约 §2.2）。
+    """
     st = {"root": str(root), "exists": root.is_dir(), "files": 0, "records": 0, "bytes": 0,
-          "l1": [], "l2": [], "days": {}, "oldest": "", "newest": "", "raw_hits": []}
+          "l1": [], "l2": [], "days": {}, "oldest": "", "newest": "", "raw_hits": [],
+          "seg_files": 0, "old_files": 0, "tmp_files": 0, "sealed_files": 0,
+          "bad_sealed": [], "orphan_tmp": [], "n_runs": 0, "run_days": {}}
     if not root.is_dir():
         return st
     day_dirs = [p for p in root.iterdir() if p.is_dir() and DAY_RE.fullmatch(p.name)]
@@ -86,6 +103,8 @@ def scan(root: Path, days: int) -> dict:
     picked = day_dirs[: max(1, days)]
     if day_dirs:
         st["oldest"], st["newest"] = day_dirs[-1].name, day_dirs[0].name
+    import time as _t
+    now = _t.time()
     for d in picked:
         sizes = 0
         for f in sorted(d.iterdir()):
@@ -95,13 +114,32 @@ def scan(root: Path, days: int) -> dict:
             st["bytes"] += f.stat().st_size
             if f.name == "README.md":
                 continue
-            m = RUN_RE.match(f.name)
-            if not m:
-                st["l1"].append("L1 文件名不合契约：%s（应为 <YYYYMMDD-HHMMSS>-<pid>-<slug>.jsonl[.N]）" % f)
+            is_seg = bool(SEGMOD.SEG_NAME_RE.match(f.name))
+            is_tmp = f.name.endswith(SEGMOD.SEG_TMP_SUFFIX)
+            if not is_seg and not RUN_RE.match(f.name):
+                st["l1"].append("L1 文件名不合契约：%s（应为 <run_id>.jsonl[.N] 或 seg-<key>-<NNNN>.jsonl[.tmp]）" % f)
                 continue
             st["files"] += 1
-            run_id = f.name.split(".jsonl")[0]
+            if is_seg:
+                st["seg_files"] += 1
+                if is_tmp:
+                    st["tmp_files"] += 1
+                    try:
+                        age = now - f.stat().st_mtime
+                        if age > SEGMOD.ORPHAN_AGE:
+                            st["orphan_tmp"].append("%s（%.1f 小时没人写也没封口）" % (f.name, age / 3600.0))
+                    except Exception:                            # noqa: BLE001
+                        pass
+                else:
+                    st["sealed_files"] += 1
+            else:
+                st["old_files"] += 1
+            tolerate_tail = bool(is_tmp or (not is_seg and f.name.endswith(".jsonl")
+                                            and not re.search(r"\.jsonl\.\d+$", f.name)))
+            per_run = {}                       # run_id -> 该 run 在本文件里的聚合（seqs/bad/trunc/n/pid）
             seqs, bad, trunc, n = [], 0, False, 0
+            bad_sealed_here = 0
+            cur = None
             with open(f, "r", encoding="utf-8", errors="replace") as fh:
                 pend = None
                 lines = []
@@ -115,10 +153,12 @@ def scan(root: Path, days: int) -> dict:
                     try:
                         r = json.loads(s)
                     except Exception:                            # noqa: BLE001
-                        if is_last:
-                            trunc = True
+                        if is_last and tolerate_tail:
+                            trunc = True                          # 在写文件的末行写一半：容忍
                         else:
-                            bad += 1
+                            bad += 1                              # 已封口段/中间坏行 ⇒ L2 要红
+                            if is_seg and not is_tmp:
+                                bad_sealed_here += 1
                         continue
                     n += 1
                     st["records"] += 1
@@ -134,13 +174,22 @@ def scan(root: Path, days: int) -> dict:
                         st["l1"].append("L1 level 非法 %r：%s" % (r.get("level"), f.name))
                     if not TS_RE.match(str(r.get("ts", ""))):
                         st["l1"].append("L1 ts 不合契约 %r：%s" % (r.get("ts"), f.name))
-                    if str(r.get("run_id")) != run_id:
-                        st["l1"].append("L1 run_id(%s) 与文件名(%s) 不一致" % (r.get("run_id"), run_id))
+                    rid = str(r.get("run_id") or "")
+                    # ① 旧布局：run_id 必须等于文件名；② 段布局：run_id 的日期前缀必须 == 目录日（更严）
+                    if is_seg:
+                        if rid[:8] != d.name.replace("-", ""):
+                            st["l1"].append("L1 run_id(%s) 的日期前缀与目录日(%s) 不一致：%s" % (rid, d.name, f.name))
+                    elif rid != f.name.split(".jsonl")[0]:
+                        st["l1"].append("L1 run_id(%s) 与文件名(%s) 不一致" % (rid, f.name))
                     if not isinstance(r.get("seq"), int):
                         st["l1"].append("L1 seq 非整数：%s" % f.name)
                     if not isinstance(r.get("pid"), int):
                         st["l1"].append("L1 pid 非整数：%s" % f.name)
                     seqs.append(r.get("seq"))
+                    pr = per_run.setdefault(rid, {"seqs": [], "bad": 0, "trunc": False, "n": 0})
+                    pr["seqs"].append(r.get("seq"))
+                    pr["n"] += 1
+                    st["run_days"].setdefault(rid, set()).add(d.name)      # 同一 run 不许跨日目录
                     lvl = str(r.get("level"))
                     st.setdefault("by_level", {})
                     st["by_level"][lvl] = st["by_level"].get(lvl, 0) + 1
@@ -149,11 +198,26 @@ def scan(root: Path, days: int) -> dict:
                         st["finished"] = st.get("finished", 0) + 1
                         st.setdefault("rcs", {})
                         st["rcs"][str(r.get("rc"))] = st["rcs"].get(str(r.get("rc")), 0) + 1
+            # 坏行归账：旧布局（一 run 一文件）可归到那个 run 头上；段布局只记文件级（L2 判文件）
             if bad:
-                st["l2"].append("L2 中间坏行 %d 条：%s" % (bad, f.name))
-            if seqs and sorted(x for x in seqs if isinstance(x, int)) != list(range(1, len(seqs) + 1)):
-                st["l2"].append("L2 seq 不是 1..N 的排列（重复/跳号）：%s（n=%d, uniq=%d）"
-                                % (f.name, len(seqs), len(set(seqs))))
+                st["l2"].append("L2 坏行 %d 条：%s（%s）" % (bad, f.name,
+                                                              "已封口段 ⇒ 一行都不许坏" if bad_sealed_here else "在写/旧布局"))
+            if trunc and not tolerate_tail:
+                st["l2"].append("L2 已封口文件出现截断末行：%s（封口段必须完整）" % f.name)
+            if bad_sealed_here:
+                st["bad_sealed"].append("%s（%d 条坏行）" % (f.name, bad_sealed_here))
+            if not is_seg and (bad or trunc):
+                rid_one = f.name.split(".jsonl")[0]
+                if rid_one in per_run:
+                    per_run[rid_one]["bad"] += bad
+                    per_run[rid_one]["trunc"] = per_run[rid_one]["trunc"] or trunc
+            # L2：seq 必须是 1..N 的排列 —— **按 run 判**（段里有很多 run）
+            for rid, pr in per_run.items():
+                xs = [x for x in pr["seqs"] if isinstance(x, int)]
+                if xs and sorted(xs) != list(range(1, len(xs) + 1)):
+                    st["l2"].append("L2 seq 不是 1..N 的排列（重复/跳号）：run=%s in %s（n=%d, uniq=%d）"
+                                    % (rid, f.name, len(xs), len(set(xs))))
+                st["n_runs"] = st.get("n_runs", 0) + 1
         st["days"][d.name] = sizes
     st["l1"] = st["l1"][:20]
     st["l2"] = st["l2"][:20]
@@ -234,6 +298,14 @@ def l6_compare(py_schema, rs_schema, py_keys, rs_keys) -> "tuple[str, list]":
                     % (py_schema, len(REQUIRED), len(OPTIONAL))]
 
 
+def _probe_log_files(d: Path) -> list:
+    """探针取文件：**段（.jsonl / .jsonl.tmp）与旧布局都要认** —— `*.jsonl` glob 匹配不到 `.jsonl.tmp`，
+    分段后会得到空列表（症状 = L6 假红「Python 记录缺必填字段」全空，2026-10-17 分段改造时实测）。"""
+    out = [p for p in d.rglob("*.jsonl") if p.is_file()]
+    out += [p for p in d.rglob("*.jsonl.tmp") if p.is_file()]
+    return sorted(out)
+
+
 def rust_runtime_keys(tmp: Path) -> "tuple[list, str]":
     """实跑 md_tools.exe（无参，rc=2）写进临时日志目录，取一条记录的字段集合。"""
     if not MD_TOOLS.is_file():
@@ -245,7 +317,7 @@ def rust_runtime_keys(tmp: Path) -> "tuple[list, str]":
         subprocess.run([str(MD_TOOLS)], capture_output=True, env=env, timeout=60)
     except Exception as e:                                           # noqa: BLE001
         return [], "跑 md_tools.exe 失败：%s" % e
-    files = sorted(d.rglob("*.jsonl"))
+    files = _probe_log_files(d)
     if not files:
         return [], "md_tools.exe 未写出日志（未接入 adata_log 或未重建）"
     for line in files[-1].read_text(encoding="utf-8", errors="replace").splitlines():
@@ -269,7 +341,7 @@ def python_keys(tmp: Path) -> "tuple[list, str]":
         subprocess.run([PY, "-c", code], capture_output=True, env=env, timeout=120)
     except Exception as e:                                           # noqa: BLE001
         return [], "跑 Python 探针失败：%s" % e
-    files = sorted(d.rglob("*.jsonl"))
+    files = _probe_log_files(d)
     if not files:
         return [], "Python 探针未写出日志"
     for line in files[-1].read_text(encoding="utf-8", errors="replace").splitlines():
@@ -648,6 +720,189 @@ def l8_range(root: Path, days: int = 3, max_files=None, judge_days=None) -> dict
             "command_days": int(days), "cap_error": ""}
 
 
+# ---------------------------------------------------------------- L9/L10（2026-10-17 分段不可变日志）
+def l9_level(day_max_files: int, limit: int, orphan_n: int) -> str:
+    """L9 档位（纯函数）：单日文件数超限 ⇒ FAIL；有孤儿 `.tmp` ⇒ WARN（可收尾，但要可见）。
+
+    为什么判「文件数」：老板 2026-10-17 的口径「小文件既不便于读取也不便于备份，要优雅解决」——
+    单日 3.9k~15.6k 个小文件既拖慢 `stats`（0.75ms/文件）又让快照为 logs 建 2.6 万个硬链接。
+    分段后单日应 ≤20（chain 段 + misc 段 × 8MB 阈值）；超限说明**写侧又退化成一 run 一文件**
+    （`ADATA_LOG_SEGMENT=0` 或回落实现）—— 这正是判据要咬的。
+    """
+    if limit and day_max_files > limit:
+        return "FAIL"
+    if orphan_n > 0:
+        return "WARN"
+    return "PASS"
+
+
+def l10_level(sealed_n: int, missing_n: int, changed: list) -> str:
+    """L10 档位（纯函数）：已封口段被**改写** ⇒ FAIL；有封口段**没有指纹** ⇒ WARN（可 backfill）。
+
+    不可变性是硬链接的**唯一**前提（`备份体系.md` §4）：段一封口就一个字节都不许改，
+    否则旧快照的硬链接会跟着变（= 备份被污染，而且没人会发现）。
+    `missing_n` 只判 WARN：指纹台账是**派生数据**，缺条目可以 backfill 补，
+    但「有指纹且对不上」是**已经发生了改写** ⇒ FAIL。
+    """
+    if changed:
+        return "FAIL"
+    if sealed_n and missing_n:
+        return "WARN"
+    return "PASS"
+
+
+def _seal_manifest(day: str, root: Path) -> dict:
+    try:
+        p = Path(root) / SEG_MANIFEST_DIR / (day + ".json")
+        return json.loads(p.read_text(encoding="utf-8")).get("sealed") or {}
+    except Exception:                                            # noqa: BLE001
+        return {}
+
+
+def l9_scope_day(d: Path) -> dict:
+    """一天的**迁移后新增文件数**：以该日**第一个段文件**的 mtime 为界，之前的算「迁移前遗留」。
+
+    为什么要这样切：历史日目录是审计账本（**不许改**），迁移当天上午还写过几千个旧文件，
+    拿「当天总文件数 ≤20」去判它们就是假红（假红会训练人忽略告警）。而「迁移后新增」
+    是可机械计算、且**不放过退化**的口径：写侧一旦退回一 run 一文件，迁移后新增就会爆。
+    """
+    out = {"day": d.name, "total": 0, "legacy": 0, "fresh": 0, "segs": 0, "t0": None}
+    try:
+        files = [x for x in d.iterdir() if x.is_file() and x.name != "README.md"]
+    except Exception:                                            # noqa: BLE001
+        return out
+    out["total"] = len(files)
+    segs = [x for x in files if SEGMOD.SEG_NAME_RE.match(x.name)]
+    out["segs"] = len(segs)
+    if segs:
+        try:
+            out["t0"] = min(x.stat().st_mtime for x in segs)
+        except Exception:                                        # noqa: BLE001
+            out["t0"] = None
+    if out["t0"] is None:
+        out["legacy"] = len(files)                               # 没有段 ⇒ 整天的文件都算迁移前
+        return out
+    for x in files:
+        try:
+            if x.stat().st_mtime < out["t0"]:
+                out["legacy"] += 1
+        except Exception:                                        # noqa: BLE001
+            pass
+    out["fresh"] = out["total"] - out["legacy"]
+    return out
+
+
+def l9_segments(root: Path, days: int = 3, st: dict = None) -> list:
+    """L9 分段与文件数：**判「新格式生效的那一天」迁移后新增的文件数** + 孤儿 `.tmp` 点名。
+
+    档位（纯函数见 `l9_level`）：
+      · `ADATA_LOG_SEGMENT=0`（逃生门被显式打开）⇒ **FAIL**；
+      · 窗口内**没有任何段文件**、而最新日有日志 ⇒ **FAIL**（新写侧没生效 —— 这正是变异自证要红的那条）；
+      · 有段的日子：迁移后新增 > 上限 ⇒ **FAIL**；
+      · 孤儿 `.tmp`（>6h 没人写也没封口）⇒ WARN（可 `日志.py seal` 收尾，但要可见）。
+    """
+    try:
+        limit = int(os.environ.get(ENV_L9_MAX_FILES) or L9_MAX_FILES_PER_DAY)
+    except Exception:                                            # noqa: BLE001
+        limit = L9_MAX_FILES_PER_DAY
+    st = st or scan(root, days)
+    dd = sorted([p for p in root.iterdir() if p.is_dir() and DAY_RE.fullmatch(p.name)],
+                key=lambda p: p.name, reverse=True)[: max(1, days)] if root.is_dir() else []
+    per_day = {p.name: l9_scope_day(p) for p in dd}
+    in_scope = [k for k, v in per_day.items() if v["segs"]]
+    ln = [("L9 分段与文件数：窗口 %d 天｜迁移后新增最多 %s，上限 %d｜段 %d 个（在写 .tmp %d）"
+           "｜未迁移遗留 %d 个文件（历史目录不改，不参与判分）")
+          % (days, max([per_day[k]["fresh"] for k in in_scope], default=0), limit,
+             st.get("seg_files", 0), st.get("tmp_files", 0),
+             sum(v["legacy"] for v in per_day.values()))]
+    enabled = LOGMOD.segment_enabled()
+    v = "PASS"
+    if not enabled:
+        v = "FAIL"
+        ln.append("L9 ✗ 写侧被显式关掉（%s=0）⇒ 又回到一 run 一文件（逃生门开着必须可见）" % LOGMOD.ENV_SEGMENT)
+    elif not in_scope and per_day and max(v2["total"] for v2 in per_day.values()) > 0:
+        v = "FAIL"
+        ln.append("L9 ✗ 窗口内**没有任何段文件**、却有日志 ⇒ 新写侧没生效（写侧改动被回退 / 二进制未重建）")
+    else:
+        bad = [k for k in in_scope if per_day[k]["fresh"] > limit]
+        if bad:
+            v = "FAIL"
+            ln.append("L9 ✗ 迁移后新增超上限（%s）⇒ 写侧在退化：%s"
+                      % (limit, "，".join("%s=%d" % (k, per_day[k]["fresh"]) for k in bad[:5])))
+        else:
+            ln.append("L9 ✓ 迁移后新增在界内（%s）"
+                      % "，".join("%s=%d 个（遗留 %d）" % (k, per_day[k]["fresh"], per_day[k]["legacy"])
+                                   for k in sorted(in_scope)[:7] or sorted(per_day)[:7]))
+    # 合并中转站的残留也要点名（合并 claim 过来但又没并成 = 卡在那里；>6h 才算孤儿）
+    try:
+        stage_root = root / LOGMOD.MERGE_DIRNAME
+        if stage_root.is_dir():
+            now9 = time.time()
+            for sp in sorted(stage_root.rglob("*")):
+                if sp.is_file() and (now9 - sp.stat().st_mtime) > LOGMOD.ORPHAN_AGE:
+                    st.setdefault("orphan_tmp", []).append(
+                        "%s/%s（%.1f 小时停在合并中转站）" % (sp.parent.name, sp.name,
+                                                              (now9 - sp.stat().st_mtime) / 3600.0))
+    except Exception:                                            # noqa: BLE001
+        pass
+    if st.get("orphan_tmp"):
+        v = "WARN" if v == "PASS" else v
+        ln.append("L9 ! 孤儿 .tmp %d 个（没人写也没封口 ⇒ 跑 `日志.py seal` 收尾；**不许静默丢**）：%s"
+                  % (len(st["orphan_tmp"]), "、".join(st["orphan_tmp"][:4])))
+    return [{"id": "L9", "verdict": v, "notes": ln}]
+
+
+def l10_immutability(root: Path, days: int = 3, st: dict = None) -> list:
+    """L10 封口不可变性：已封口 `.jsonl` 与封口时指纹（sha256/size）必须一致。
+
+    判法（为什么这样判）：指纹台账 `logs\\_seal\\<day>.json` 由封口动作**当次**写入；
+    之后每次判：size/mtime 与台账一致 ⇒ 直接过（**零成本**，绝大多数文件走这条）；
+    不一致 ⇒ **重算 sha256**：内容一样 ⇒ 只是被 touch（WARN 级提示，不算改写）；内容不同 ⇒ **FAIL**。
+    """
+    st = st or scan(root, days)
+    sealed, missing, changed, touched = 0, 0, [], []
+    for d in sorted([p for p in root.iterdir() if p.is_dir() and DAY_RE.fullmatch(p.name)],
+                    key=lambda p: p.name, reverse=True)[: max(1, days)] if root.is_dir() else []:
+        man = _seal_manifest(d.name, root)
+        for f in sorted(d.iterdir()):
+            if not f.is_file() or not SEGMOD.SEG_NAME_RE.match(f.name):
+                continue
+            if f.name.endswith(SEGMOD.SEG_TMP_SUFFIX):
+                continue                                             # 在写段不进不可变性判据
+            sealed += 1
+            ent = man.get(f.name)
+            if not ent or "sha256" not in ent:
+                missing += 1
+                continue
+            try:
+                sx = f.stat()
+            except Exception:                                    # noqa: BLE001
+                continue
+            if ent.get("size") == sx.st_size and abs(float(ent.get("mtime") or 0) - sx.st_mtime) < 1.5:
+                continue                                         # 快路径：没动过
+            try:
+                if LOGMOD._sha256_file(f) == ent.get("sha256"):
+                    touched.append(f.name)
+                else:
+                    changed.append("%s（%s 封口后内容变了）" % (d.name, f.name))
+            except Exception:                                    # noqa: BLE001
+                changed.append("%s（%s 读不出，无法证明未改）" % (d.name, f.name))
+    lv = l10_level(sealed, missing, changed)
+    ln = ["L10 封口不可变性：窗口内已封口段 %d 个，有指纹 %d 个" % (sealed, sealed - missing)]
+    if changed:
+        ln.append("L10 ✗ 已封口段被改写（硬链接会污染旧快照）——**只增不改**，补记要写新段：%s"
+                  % "、".join(changed[:5]))
+    elif missing:
+        ln.append("L10 ! 有 %d 个已封口段没指纹（派生台账缺条目）⇒ 跑 `日志.py seal --backfill` 补录"
+                  % missing)
+    else:
+        ln.append("L10 ✓ 已封口段与封口指纹逐一致（sha256/size）")
+    if touched:
+        ln.append("L10 提示：%d 个段 mtime 变了但内容一致（被 touch，非改写）：%s"
+                  % (len(touched), "、".join(touched[:4])))
+    return [{"id": "L10", "verdict": lv, "notes": ln}]
+
+
 def run_checks(root: Path, days: int = 3, keep_days: int = 30, adopted=None, tmp=None,
                with_runtime: bool = True, unf_tol_min: int = L7_TOL_MIN) -> list:
     adopted = ADOPTED if adopted is None else adopted
@@ -658,11 +913,15 @@ def run_checks(root: Path, days: int = 3, keep_days: int = 30, adopted=None, tmp
     else:
         v = "FAIL" if st["l1"] else "PASS"
         res.append({"id": "L1", "verdict": v,
-                    "notes": st["l1"][:6] or ["L1 %d 个 run 文件 / %d 条记录：目录·文件名·必填字段·类型·ts·level 全合规"
-                                              % (st["files"], st["records"])]})
+                    "notes": st["l1"][:6] or ["L1 %d 个 run 文件 / %d 条记录 / %d 个 run：目录·文件名·必填字段·类型·ts·level 全合规"
+                                              % (st["files"], st["records"], st.get("n_runs", 0))]})
+    # 同一 run 不许跨日目录（分段后新增的更严判据；旧布局天然满足）
+    cross = [rid for rid, ds in (st.get("run_days") or {}).items() if len(ds) > 1]
+    if cross:
+        st["l1"].append("L1 同一 run_id 出现在多个日目录：%s" % ", ".join(sorted(cross)[:5]))
     v = "FAIL" if st["l2"] else "PASS"
     res.append({"id": "L2", "verdict": v,
-                "notes": st["l2"][:6] or ["L2 seq 均为 1..N 排列、无中间坏行（末行截断=在跑的 run，允许）"]})
+                "notes": st["l2"][:6] or ["L2 每个 run 的 seq 均为 1..N 排列；已封口段零坏行（只有 `.tmp`/旧布局活文件的末行可为截断）"]})
     # L3 覆盖：静态 FAIL / 动态 WARN
     static_bad = [r for r in adopted if not _bootstrap_ok(r)]
     # ⚠️ 必须是 set：写成 [] 时 dyn.add(...) 会抛 AttributeError，且被外层 except 静默吞掉
@@ -678,7 +937,9 @@ def run_checks(root: Path, days: int = 3, keep_days: int = 30, adopted=None, tmp
     if root.is_dir():
         for d in sorted([p for p in root.iterdir() if p.is_dir() and DAY_RE.fullmatch(p.name)],
                         key=lambda p: p.name, reverse=True)[: max(1, days)]:
-            for f in d.glob("*.jsonl"):
+            # ⚠️ 必须含在写段（`*.jsonl.tmp`）：`*.jsonl` glob 匹配不到它 ⇒ 白天还没封口时
+            # L3b 会假 WARN「近 N 天没有任何 run.finish」（2026-10-17 分段改造实测）
+            for f in _probe_log_files(d):
                 try:
                     with open(f, "r", encoding="utf-8", errors="replace") as fh:
                         for line in fh:
@@ -773,6 +1034,8 @@ def run_checks(root: Path, days: int = 3, keep_days: int = 30, adopted=None, tmp
     # L8 仪器量程（2026-10-17 新增）：读数会不会被 `日志.py` 的上限截断
     l8 = l8_range(root, days)
     res.append({"id": "L8", "verdict": l8["verdict"], "notes": l8["notes"]})
+    res.extend(l9_segments(root, days, st))                       # L9 分段与文件数（2026-10-17）
+    res.extend(l10_immutability(root, days, st))                  # L10 封口不可变性（2026-10-17）
     res.extend(ops_freshness(root))                                  # O1 台账新鲜度 / O2 被动触发
     return res
 
@@ -1031,6 +1294,72 @@ def self_test() -> int:
               r8b["verdict"] == "FAIL" and any("仪器当前拒跑" in n for n in r8b["notes"]),
               str(r8b["notes"][:2]))
         os.environ.pop(LOGMOD.ENV_MAX_FILES, None)
+        # L9/L10（2026-10-17 分段不可变日志）：**判据 1（文件数）与判据 5（不可变性）必须能红**
+        check("负例 L9 档位：单日文件数超上限必须 FAIL", l9_level(21, 20, 0) == "FAIL", l9_level(21, 20, 0))
+        check("正例 L9 档位：在界内应 PASS", l9_level(20, 20, 0) == "PASS")
+        check("负例 L9 档位：有孤儿 .tmp 必须 WARN（不静默）", l9_level(3, 20, 1) == "WARN")
+        check("负例 L10 档位：已封口段被改写必须 FAIL",
+              l10_level(3, 0, ["seg-misc-0001.jsonl（改了）"]) == "FAIL")
+        check("负例 L10 档位：有封口段没指纹 ⇒ WARN（可 backfill）", l10_level(3, 2, []) == "WARN")
+        check("正例 L10 档位：无改写无缺指纹应 PASS", l10_level(3, 0, []) == "PASS")
+        # ② 扫描器：造一个**全段**的合成日（≤20 个文件）⇒ L9 PASS；再把写侧开关关掉 ⇒ FAIL（变异）
+        segroot = tmp / "segs"
+        day9 = segroot / (datetime.now()).date().isoformat()
+        day9.mkdir(parents=True, exist_ok=True)
+        _seal_rows = []
+        for i in range(3):
+            run_id = "%s-12%02d00-77%d-段夹具%d" % (day9.name.replace("-", ""), i, i, i)
+            seg = day9 / ("seg-misc-%04d.jsonl" % (i + 1))
+            recs = [{"schema": 1, "ts": "%sT12:00:00.000+08:00" % day9.name, "level": "INFO",
+                     "logger": "段夹具%d" % i, "event": ev, "msg": "x", "run_id": run_id,
+                     "pid": 770 + i, "seq": k + 1}
+                    for k, ev in enumerate(("run.start", "msg", "run.finish"))]
+            seg.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in recs) + "\n", encoding="utf-8")
+            _seal_rows.append(seg)
+        _mf = segroot / "_seal" / (day9.name + ".json")
+        _mf.parent.mkdir(parents=True, exist_ok=True)
+        _mf.write_text(json.dumps({"day": day9.name, "sealed": {
+            p.name: {"size": p.stat().st_size, "mtime": p.stat().st_mtime,
+                     "sha256": LOGMOD._sha256_file(p)} for p in _seal_rows}}, ensure_ascii=False),
+            encoding="utf-8")
+        check("正例 L9 扫描器：全段的一天（3 个文件）应 PASS",
+              verdict(run_checks(segroot, days=1, adopted=[], with_runtime=False), "L9") == "PASS")
+        check("正例 L10 扫描器：指纹与内容一致应 PASS",
+              verdict(run_checks(segroot, days=1, adopted=[], with_runtime=False), "L10") == "PASS")
+        # 判据 5 的红：**封口后往段里追加一行**（模拟「把封口改成继续追加」）⇒ L10 必须 FAIL
+        with open(_seal_rows[0], "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"schema": 1, "ts": "%sT12:09:00.000+08:00" % day9.name,
+                                 "level": "INFO", "logger": "篡改", "event": "msg", "msg": "事后补记",
+                                 "run_id": "%s-120000-000-篡改" % day9.name.replace("-", ""),
+                                 "pid": 1, "seq": 1}, ensure_ascii=False) + "\n")
+        _l10_red = run_checks(segroot, days=1, adopted=[], with_runtime=False)
+        check("负例（变异）L10：已封口段被事后追加一行 ⇒ 必须 FAIL（判据 5 的红）",
+              verdict(_l10_red, "L10") == "FAIL",
+              str([r["notes"][:1] for r in _l10_red if r["id"] == "L10"]))
+        check("负例（变异）L10 的红必须点名到文件",
+              any("seg-misc-0001.jsonl" in n for r in _l10_red if r["id"] == "L10" for n in r["notes"]))
+        _seal_rows[0].write_text(_seal_rows[0].read_text(encoding="utf-8").replace(
+            json.dumps({"schema": 1, "ts": "%sT12:09:00.000+08:00" % day9.name, "level": "INFO",
+                        "logger": "篡改", "event": "msg", "msg": "事后补记",
+                        "run_id": "%s-120000-000-篡改" % day9.name.replace("-", ""),
+                        "pid": 1, "seq": 1}, ensure_ascii=False) + "\n", ""), encoding="utf-8")
+        check("正例 L10 还原后应恢复 PASS（红不是恒红）",
+              verdict(run_checks(segroot, days=1, adopted=[], with_runtime=False), "L10") == "PASS")
+        # 判据 1/9 的红（变异）：把写侧开关关掉 ⇒ L9 必须 FAIL（写侧退回一 run 一文件）
+        os.environ[LOGMOD.ENV_SEGMENT] = "0"
+        try:
+            check("负例（变异）L9：ADATA_LOG_SEGMENT=0（退回一 run 一文件）必须 FAIL",
+                  verdict(run_checks(segroot, days=1, adopted=[], with_runtime=False), "L9") == "FAIL")
+        finally:
+            os.environ.pop(LOGMOD.ENV_SEGMENT, None)
+        # 负例：一天里塞 25 个旧布局文件（没有任何段）⇒ 「新写侧没生效」必须 FAIL
+        stale = tmp / "stale"
+        dayS = stale / (datetime.now()).date().isoformat()
+        dayS.mkdir(parents=True, exist_ok=True)
+        for i in range(25):
+            (dayS / ("20261017-1300%02d-9%02d-旧夹具%d.jsonl" % (i % 60, i, i))).write_text("{}\n", encoding="utf-8")
+        check("负例 L9：有日志但一个段都没有 ⇒ 必须 FAIL（新写侧没生效）",
+              verdict(run_checks(stale, days=1, adopted=[], with_runtime=False), "L9") == "FAIL")
         check("负例 L8 仪器拒跑（显式值越界）同样 FAIL",
               l8_range(b8, days=1, max_files=LOGMOD.MAX_FILES_CEILING + 1)["verdict"] == "FAIL")
         check("正例 L8 仪器可用：非法 env 还原后照常判 PASS",
@@ -1080,14 +1409,19 @@ def self_test() -> int:
                         key=lambda p: p.name, reverse=True)[:1] if real_root.is_dir() else []
         if newest:
             d = newest[0]
-            n_before = len([n for n in os.listdir(d) if ".jsonl" in n and (d / n).is_file()])
+            _all = lambda: [n for n in os.listdir(d)          # noqa: E731
+                            if (".jsonl" in n) and (d / n).is_file()]
+            n_before = len(_all())
             txt = _cli8(["list", "--day", d.name, "--limit", "3"])
-            n_after = len([n for n in os.listdir(d) if ".jsonl" in n and (d / n).is_file()])
-            m = re.search(r"总数 (\d+)", txt)
-            got = int(m.group(1)) if m else -1
-            check("现网 L8: %s 的总数 = 目录真值（不许是读取上限/硬编码）" % d.name,
-                  n_before <= got <= n_after and n_before > 0,
-                  "工具报 %d，目录真值 %d~%d" % (got, n_before, n_after))
+            n_after = len(_all())
+            # 2026-10-17 分段后：**文件数**才是「只列目录」的真值（一个段里有很多 run，run 数必须读出来）
+            # ⇒ 表头必须报文件数，且与目录真值一致（缺陷单 DEF-20261017-01 的口径换到文件维度）
+            mf = re.search(r"本窗口 (\d+) 个文件", txt)
+            gotf = int(mf.group(1)) if mf else -1
+            gotr = int((re.search(r"总数 (\d+)", txt) or [None, -1])[1]) if re.search(r"总数 (\d+)", txt) else -1
+            check("现网 L8: %s 的文件总数 = 目录真值（不许是读取上限/硬编码）" % d.name,
+                  n_before <= gotf <= n_after and n_before > 0,
+                  "工具报文件 %d（run %d），目录真值 %d~%d" % (gotf, gotr, n_before, n_after))
 
         # 真库：只验 L6 源级（Rust 至少要有 SCHEMA 常量或明确 WARN）
         real = Path(LOGMOD.DEFAULT_DIR)

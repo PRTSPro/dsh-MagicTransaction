@@ -74,19 +74,37 @@ fn run_child(mode: &str, dir: &Path) -> (i32, String) {
     )
 }
 
-/// 找子进程写下的那份 jsonl（§2.1 布局：<root>\<YYYY-MM-DD>\<run_id>.jsonl）。
+/// 找子进程写下的那份 jsonl。
+///
+/// §2.1 布局在 2026-10-17 分段后有两种形态：
+///   · 段形态（缺省）：`<root>\<YYYY-MM-DD>\seg-<key>-NNNN.jsonl[.tmp]` —— 一个文件里**很多 run**；
+///   · 旧形态（ADATA_LOG_SEGMENT=0）：`<root>\<YYYY-MM-DD>\<run_id>.jsonl`。
+/// 所以按**内容里的 run_id** 找（文件名不再是 run_id），两种形态都能找到。
 fn find_run_file(root: &Path) -> PathBuf {
     let mut found: Vec<PathBuf> = Vec::new();
     for e in std::fs::read_dir(root).expect("日志根不存在") {
         let day = e.unwrap().path();
-        if day.is_dir() {
-            let f = day.join(format!("{RUN_ID}.jsonl"));
-            if f.is_file() {
-                found.push(f);
+        if !day.is_dir() {
+            continue;
+        }
+        for f in std::fs::read_dir(&day).into_iter().flatten().flatten() {
+            let p = f.path();
+            if !p.is_file() {
+                continue;
+            }
+            let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+            if !(name.ends_with(".jsonl") || name.ends_with(".jsonl.tmp")) {
+                continue;
+            }
+            if std::fs::read_to_string(&p)
+                .map(|t| t.contains(RUN_ID))
+                .unwrap_or(false)
+            {
+                found.push(p);
             }
         }
     }
-    assert_eq!(found.len(), 1, "应当恰好一份 {RUN_ID}.jsonl：{found:?}");
+    assert_eq!(found.len(), 1, "应当恰好一份含 {RUN_ID} 的日志：{found:?}");
     found.pop().unwrap()
 }
 

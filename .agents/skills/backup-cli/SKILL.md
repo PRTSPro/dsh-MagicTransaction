@@ -28,7 +28,7 @@ whenToUse: '当用户说「备份/快照/灾备/恢复/恢复演练/自动备份
 3. **档位现状(2026-09-29 修正;2026-10-05 起 7 个)**:**在役 9 个 lake(biz/fin/idx/pools/ind/crypto/ann)全部随 light 档**,
    `full` 目前**与 light 等同**。`ducklake_bt` 已于 2026-09-29 **退役删除**(注册项暂留、目录不存在 →
    **新快照不再含 bt**;历史快照内仍有其数据)。配置两套语义极易混:
-   **`EXCLUDE_PREFIXES` = 任何档都不进**(`.venv`/`_tmp`/`md_tools/target`/`parquet_v2_test`/`mirror`/`logs`/Rust 测试现场);
+   **`EXCLUDE_PREFIXES` = 任何档都不进**(`.venv`/`_tmp`/`md_tools/target`/`parquet_v2_test`/`mirror`/Rust 测试现场); 🆕 **`logs` 2026-10-17 重新进档**（分段不可变后）：**只纳已封口段** `logs/<日>/seg-<key>-NNNN.jsonl`（不改 ⇒ 可硬链接）+ `_seal/*.json` + `.ops_*`；**在写 `.tmp` 与迁移前旧 `<run_id>.jsonl` 一律跳过**（旧文件就地改写、4.5 万+ 个 = 10-15 停摆成因，原口径本就不进档）；计数 `skipped_inflight`；安全性靠**不可变性**（门禁 L10）。
    **`BIG_DBS` = 只豁免 light 档**(full 会纳入,**当前为空**)。(坑:`ducklake_ind`/`bt` 曾被误列 EXCLUDE ⇒ full 名不副实。)
 4. **DuckLake 对快照极友好**:lake 的 `data\*.parquet` 是 append-only、写后不改 → 内容未变即
    **硬链接复用**(实测:首份实拷 32.60 GB/308s,紧接着的下一份只实拷 5.2 MB/5.5s)。

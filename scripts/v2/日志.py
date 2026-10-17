@@ -44,6 +44,8 @@ from __future__ import annotations
 
 import atexit
 import contextlib
+import hashlib
+import random
 import io
 import itertools
 import json
@@ -268,6 +270,553 @@ def _slug(name: str) -> str:
     s = re.sub(r"[^0-9A-Za-z_\u4e00-\u9fff.\-]+", "_", s).strip("_")
     return s or "run"
 
+
+# ---------------------------------------------------------------- 分段不可变日志（2026-10-17）
+# 设计正本：工作区\日志体系优化_20261017\设计_分段不可变日志_20261017.md
+# 开发侧复核（对抗式）：工作区\日志分段重构_20261017\设计确认_20261017.md（O1~O9）
+#
+# 形态：
+#   logs\<YYYY-MM-DD>\seg-<key>-<NNNN>.jsonl.tmp   ← 在写（读侧**照读**；备份跳过）
+#   logs\<YYYY-MM-DD>\seg-<key>-<NNNN>.jsonl       ← 已封口（fsync+rename，此后一字节不改 ⇒ 可硬链接）
+#   logs\_seal\<YYYY-MM-DD>.json                   ← 封口指纹（sha256/size/mtime；判据 L10 用）
+#
+# 为什么：单日 3.9k~15.6k 个小文件（中位 600 B）⇒ `stats --days 7` 33.9s、每份快照要为 logs 建
+# 2.6 万个硬链接 ⇒ 2026-10-15 起干脆**不进档**（恢复时 logs 为空）。分段后单日 ≤20 个文件。
+SEG_PREFIX = "seg-"
+SEG_TMP_SUFFIX = ".jsonl.tmp"
+SEG_SEQ_WIDTH = 4
+DEFAULT_SEG_MB = 8.0            # ADATA_LOG_SEG_MB
+DEFAULT_SEAL_AGE = 300.0        # ADATA_LOG_SEAL_AGE：mtime 比它新 ⇒ 认为还有人在写，不封口
+ORPHAN_AGE = 6 * 3600.0         # 孤儿 .tmp（判据 L9 点名）：可能崩溃留下的
+ENV_SEGMENT = "ADATA_LOG_SEGMENT"     # 0 = 回退「一 run 一文件」（逃生门 + 变异自证）
+ENV_SEG_MB = "ADATA_LOG_SEG_MB"
+ENV_SEAL_AGE = "ADATA_LOG_SEAL_AGE"
+SEAL_DIRNAME = "_seal"
+MERGE_DIRNAME = "_merge"          # 合并中转站（claim 过来的小段在这下面，**不参与**日目录扫描）
+SEG_NAME_RE = re.compile(r"^seg-(?P<key>.+)-(?P<seq>\d{%d})\.jsonl(\.tmp)?$" % SEG_SEQ_WIDTH)
+SEG_WRITER_SEP = "~"              # 在写段名里「目标键 ~ 写者标识」的分隔符（合并时剥掉后半截）
+MAX_LINE_BYTES = 64 * 1024        # 单条记录上限（守卫：超大记录换成合法 JSON 的说明记录）
+KEEP_SEALED = 6                   # 同一(天,键)最多留几个已封口段；超了就把它们压成一个（否则一天几百个）
+ENV_SWEEP_S = "ADATA_LOG_SWEEP_S"   # 机会式封口合并的最小间隔秒（0 = 关掉自动合并）
+DEFAULT_SWEEP_S = 30.0
+
+
+def _rand_tag(n: int = 4) -> str:
+    """本进程随机短标签（防 pid 复用撞名；只用 [0-9a-f]）。"""
+    return "".join(random.choice("0123456789abcdef") for _ in range(n))
+
+
+# 🔴 **每进程一个写者标识**（2026-10-17 老板定案）：段从「多进程共享」改成「**单写者**」——
+# 于是**不需要任何锁**（Windows 上「追加打开 + 单次 write」对共享文件并不原子：8 路并发实测
+# 丢 24% 记录 + 369 条粘连坏行；详见 `.agents\docs\已知陷阱.md`）。合并由 `seal`/机会式 sweep 做。
+WRITER_TAG = "p%d%s" % (os.getpid(), _rand_tag())
+
+
+def writer_seg_key(key: str) -> str:
+    """在写段的键 = `<目标键>~<写者标识>`（同一目标键的不同进程**各写各的**，谁都不共享文件）。"""
+    return "%s%s%s" % (key, SEG_WRITER_SEP, WRITER_TAG)
+
+
+def target_key(key: str) -> str:
+    """在写段的键 ⇒ 目标（封口后）键：剥掉 `~<写者>`。"""
+    return str(key).split(SEG_WRITER_SEP, 1)[0]
+
+
+# 2026-10-17 定案 ②（每进程一个段 ⇒ 单写者）：这里原有的 `_lock_fd`/`_unlock_fd`（msvcrt 字节区间锁）
+# **已删除** —— 锁是在跟平台语义对抗（实测自锁：同进程连写 700 条退化到 ~0.25 记录/秒）；
+# 详见 `.agents\docs\已知陷阱.md`「Windows 上追加写不原子」条。
+def _shrink_line(line: bytes) -> bytes:
+    """超大记录 ⇒ 换成一条**合法 JSON** 的说明记录（显式标注，绝不静默丢、也绝不写半截）。
+
+    为什么必须有：跨进程共享段的「按行原子」依赖「一次 write ≤64KB」；超了就可能被拆开、撞进别的记录的中间。
+    实测现网行长 p99 = 1.3KB / max = 2.4KB ⇒ 这条只是守卫。
+    """
+    try:
+        rec = json.loads(line.decode("utf-8", "replace"))
+        rec["data"] = {"_truncated_line_bytes": len(line), "_data_dropped": True}
+        return (json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8")
+    except Exception:                                            # noqa: BLE001
+        return (json.dumps({"schema": SCHEMA, "ts": _iso(time.time()), "level": "WARN",
+                            "logger": "日志", "event": "msg",
+                            "msg": "单条记录超过 %d 字节，已丢弃（见 _truncated_line_bytes）" % MAX_LINE_BYTES,
+                            "run_id": "truncated", "pid": os.getpid(), "seq": 0,
+                            "data": {"_truncated_line_bytes": len(line)}}, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def segment_enabled() -> bool:
+    """分段写：缺省开；`ADATA_LOG_SEGMENT=0` 回退旧形态（逃生门，也是变异自证的开关）。"""
+    return _env_bool(ENV_SEGMENT, True)
+
+
+def _seg_mb() -> float:
+    """段大小阈值（MB）：`ADATA_LOG_SEG_MB`，缺省 `DEFAULT_SEG_MB`；非法回落默认（家族约定）。"""
+    try:
+        v = float(os.environ.get(ENV_SEG_MB, "") or DEFAULT_SEG_MB)
+        return v if v > 0 else DEFAULT_SEG_MB
+    except Exception:                                            # noqa: BLE001
+        return DEFAULT_SEG_MB
+
+
+def seg_key(command: str, chain_id=None) -> str:
+    """段键：有 chain 用 `chain-<slug>`，否则 `misc`（单桶）。
+
+    🔴 为什么不按命令分桶（对抗式复核 O1）：实测单日 distinct 命令 **56~58** 个 ⇒ 那样单日 56+
+    文件，直接违反判据 1（≤20）；而 `chain_id` 在现网**覆盖率 0**（10-14~10-17 四天 0 条记录带它）
+    ⇒ 照设计原文「按 chain 分段」**一个文件都不会减少**。单桶 + 记录内 `logger` 字段 = 零映射表、
+    两语言不会漂移、可读性不靠文件名。
+    """
+    ch = chain_id or os.environ.get("ADATA_CHAIN_ID")
+    return ("chain-" + _slug(ch)) if ch else "misc"
+
+
+def list_segments(d, key=None, tmp_only=False):
+    """列出某天的段：[(seq, Path, is_tmp)]，**按序号升序**（含 .tmp；可选只看某键）。"""
+    out = []
+    try:
+        for n in os.listdir(str(d)):
+            m = SEG_NAME_RE.match(n)
+            if not m or (key is not None and m.group("key") != key):
+                continue
+            is_tmp = bool(m.group(3))
+            if tmp_only and not is_tmp:
+                continue
+            out.append((int(m.group("seq")), Path(d) / n, is_tmp))
+    except Exception:                                            # noqa: BLE001
+        return []
+    out.sort(key=lambda t: t[0])
+    return out
+
+
+def pick_segment(d, key: str, max_bytes: int):
+    """挑本**进程自己**要写的段（单写者 ⇒ 不需要锁、不需要重试）。
+
+    只复用「键 == 本进程写者键」的未封口 `.tmp`；满了、或它已被 sweep 合并走（改名/删除）⇒ 下一个 seq。
+    别的进程的段**一律不碰**（这正是「结构上不可能再撞并发写」的原因）。
+    """
+    Path(d).mkdir(parents=True, exist_ok=True)
+    mine = list_segments(d, key)                                 # 键含写者标识 ⇒ 天然只列自己的
+    live = [s for s in mine if s[2]]
+    if live:
+        seq, p, _ = live[-1]
+        try:
+            if p.stat().st_size < max_bytes:
+                return p
+        except Exception:                                        # noqa: BLE001
+            pass
+        nxt = seq + 1
+    else:
+        nxt = (mine[-1][0] + 1) if mine else 1
+    return Path(d) / ("%s%s-%0*d%s" % (SEG_PREFIX, key, SEG_SEQ_WIDTH, nxt, SEG_TMP_SUFFIX))
+
+
+def _sweep_state_path(root=None) -> Path:
+    return _log_dir(root) / ".ops_sweep.json"
+
+
+def maybe_sweep(root=None) -> None:
+    """机会式封口合并（**任何写方都可能顺手做一次**）：节流 + 尽力而为，绝不抛、绝不阻塞业务。
+
+    为什么需要它：段改成每进程一个之后，白天的在写段数 = 一段时间里跑过的进程数；不合并就会累积。
+    并发的安全性来自「**claim = 重命名**」这一个原子动作（谁先 rename 走谁负责，另一个直接跳过），
+    因此这里**没有锁、没有等待、没有重试**。"""
+    global _IN_SWEEP
+    try:
+        if _IN_SWEEP or not segment_enabled():
+            return
+        try:
+            iv = float(os.environ.get(ENV_SWEEP_S, "") or DEFAULT_SWEEP_S)
+        except Exception:                                        # noqa: BLE001
+            iv = DEFAULT_SWEEP_S
+        if iv <= 0:
+            return
+        st = _sweep_state_path(root)
+        now = time.time()
+        try:
+            last = float(json.loads(st.read_text(encoding="utf-8")).get("ts") or 0)
+        except Exception:                                        # noqa: BLE001
+            last = 0.0
+        if now - last < iv:
+            return
+        try:                                                     # 抢「本轮由我做」的名额（原子替换，输了也无所谓）
+            st.parent.mkdir(parents=True, exist_ok=True)
+            tmp = st.with_name(st.name + ".tmp")
+            tmp.write_text(json.dumps({"ts": now, "by": WRITER_TAG}), encoding="utf-8")
+            os.replace(str(tmp), str(st))
+        except Exception:                                        # noqa: BLE001
+            pass
+        _IN_SWEEP = True
+        try:
+            sweep(root=root, days=1, max_age=None, own_key=writer_seg_key("misc"))
+        finally:
+            _IN_SWEEP = False
+    except Exception:                                            # noqa: BLE001 -- fail-open
+        pass
+
+
+_IN_SWEEP = False
+
+
+class _SegmentHandler(logging.Handler):
+    """分段追加写：**本进程独有**的一个只追加段（`seg-<目标键>~p<pid><rand>-NNNN.jsonl.tmp`）。
+
+    与旧 `RotatingFileHandler(mode=w)` 的三点不同（都是故意的）：
+      · **单写者**（名字带 WRITER_TAG）—— 不再有「多进程往同一文件追加」这件事 ⇒ 不需要锁，
+        也不会撞上 Windows「追加打开 + 单次 write 不原子」那个坑（8 路并发实测丢 24% 记录）；
+      · **写前身份自检** —— 段被 sweep 合并走（改名/删除）时，本进程的句柄可能**跟着改名**（Rust 侧
+        share-delete 会成功）；不查就会往已封口段里追加 ⇒ 硬链接污染旧快照（复核稿 O3）。
+        自检 = 比对 `os.stat(路径)` 与 `os.fstat(句柄)` 是不是同一个文件，不是就换新段；
+      · **不轮转 `.1/.2` 备份** —— 满阈值滚到下一个 seq（合并/封口由 `seal_day` 负责）。
+    """
+
+    def __init__(self, day_dir, key: str, max_bytes: int, encoding: str = "utf-8"):
+        super().__init__()
+        self.day_dir = Path(day_dir)
+        self.key = key
+        self.max_bytes = max(1, int(max_bytes))
+        self.encoding = encoding
+        self.path = None
+        self.fh = None
+        self._open()
+
+    def _open(self) -> None:
+        old, self.fh = self.fh, None
+        try:
+            p = pick_segment(self.day_dir, self.key, self.max_bytes)
+            # 裸 fd + O_APPEND：一次 `os.write` 写整行（单写者，不存在并发穿插）。
+            fd = os.open(str(p), os.O_APPEND | os.O_CREAT | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o644)
+            self.path, self.fh = p, fd
+        except Exception:                                        # noqa: BLE001 -- fail-open
+            return
+        if old is not None:
+            try:
+                old.close()
+            except Exception:                                    # noqa: BLE001
+                pass
+
+    def _identity_ok(self) -> bool:
+        """句柄所指的文件与路径所指的文件**是不是同一个**（防写进已封口段）。"""
+        if self.fh is None or self.path is None:
+            return False
+        try:
+            a, b = os.stat(str(self.path)), os.fstat(self.fh)
+            return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+        except Exception:                                        # noqa: BLE001
+            return False
+
+    def emit(self, record) -> None:                              # noqa: D102
+        try:
+            if not self._identity_ok():
+                self._open()                                     # 被封口/被移走 ⇒ 换段，绝不追加
+                if self.fh is None or not self._identity_ok():
+                    return
+            if os.fstat(self.fh).st_size >= self.max_bytes:
+                self._open()                                     # 满阈值 ⇒ 换下一个 seq
+                if self.fh is None:
+                    return
+            line = (self.format(record) + "\n").encode(self.encoding, "replace")
+            if len(line) > MAX_LINE_BYTES:                       # 超大记录：显式标注（不许静默丢/截）
+                line = _shrink_line(line)
+            # 段是**本进程独有**的（名字含 WRITER_TAG）⇒ 单写者，**不需要锁**：
+            # 直接把整行一次写下去即可（同进程内 logging 自身有 handler 锁，记录不会互相穿插）。
+            os.write(self.fh, line)
+        except Exception:                                        # noqa: BLE001 -- fail-open
+            pass
+
+    def close(self) -> None:
+        try:
+            if self.fh is not None:
+                os.close(self.fh)
+        except Exception:                                        # noqa: BLE001
+            pass
+        self.fh = None
+        super().close()
+
+
+def _stage_dir(d) -> Path:
+    r"""合并中转站：`logs\_merge\<day>\`（**不在**日目录里 ⇒ 不参与读侧/L9 的日扫描）。"""
+    d = Path(d)
+    return d.parent / MERGE_DIRNAME / d.name
+
+
+def _claim(d, max_age, dry: bool = False, own_key=None):
+    r"""把「够老」的在写段 claim 进 `_merge\<day>\`：**一个原子 rename 决定归属**。
+
+    并发安全靠这一个动作，而不是锁：谁先 rename 走谁负责；另一个直接跳过（`os.replace` 要么成功、
+    要么抛 WinError 32 ⇒ 归入 `fresh`，**不重试、不等待**）。本进程正在写的那个段不碰。
+    """
+    d = Path(d)
+    stage, now = _stage_dir(d), time.time()
+    claimed, fresh, errors = [], [], []
+    own_prefix = "%s%s" % (SEG_PREFIX, own_key) if own_key else None
+    for _seq, p, _is_tmp in list_segments(d, tmp_only=True):
+        if own_prefix and p.name.startswith(own_prefix):
+            continue                                             # 本进程的在写段
+        try:
+            if max_age is not None and (now - p.stat().st_mtime) < max_age:
+                fresh.append(p.name)                             # 够新 ⇒ 可能还在写
+                continue
+        except Exception as e:                                   # noqa: BLE001
+            errors.append({"file": p.name, "err": str(e)[:120]})
+            continue
+        if dry:
+            claimed.append(p.name)
+            continue
+        try:
+            stage.mkdir(parents=True, exist_ok=True)
+            os.replace(str(p), str(stage / p.name))
+            claimed.append(p.name)
+        except Exception:                                        # noqa: BLE001 -- 占用/被别人抢走
+            fresh.append(p.name)
+    return claimed, fresh, errors
+
+
+def _read_run_lines(p, out):
+    """读一个段：返回 [(run_id, seq, 原始行 bytes)]；末行半截/中间坏行 ⇒ None（**整文件跳过**）。"""
+    try:
+        raw = Path(p).read_bytes()
+    except Exception as e:                                       # noqa: BLE001
+        out["errors"].append({"file": Path(p).name, "err": str(e)[:120]})
+        return None
+    lines = raw.split(b"\n")
+    rows = []
+    for i, ln in enumerate(lines):
+        if not ln.strip():
+            continue
+        try:
+            rec = json.loads(ln.decode("utf-8", "replace"))
+        except Exception:                                        # noqa: BLE001
+            # 末行（或「末行 + 末尾空行」）半截 = 写方还在写 ⇒ 整文件留着，下轮再合；中间坏行同样跳过（不改写）
+            out["bad_tail"].append("%s:%d" % (Path(p).name, i + 1))
+            return None
+        rows.append((str(rec.get("run_id") or "-"), int(rec.get("seq") or 0), ln))
+    return rows
+
+
+def _next_seq(d, key: str) -> int:
+    segs = list_segments(d, key)                                 # 该键下已存在的最大序号 + 1
+    return (max(s[0] for s in segs) + 1) if segs else 1
+
+
+def _write_sealed(d, key: str, blocks, order, seq0: int, max_bytes: int, out) -> list:
+    """把「按 run 分好组的原始行」写成若干封口段：**一个 run 的记录整块落在同一个段里**。"""
+    d = Path(d)
+    names, buf, buf_bytes, buf_runs, seq = [], [], 0, 0, seq0
+    def flush():
+        nonlocal buf, buf_bytes, buf_runs, seq
+        if not buf:
+            return
+        stem = "%s%s-%0*d" % (SEG_PREFIX, key, SEG_SEQ_WIDTH, seq)
+        stage = _stage_dir(d)                                    # .part 落在中转站（日目录里不出现半成品 ⇒ L1 不假红）
+        stage.mkdir(parents=True, exist_ok=True)
+        part = stage / (stem + ".jsonl.part")                     # 先落 .part，fsync 后原子改名 ⇒ 只出完整段
+        with open(str(part), "wb") as fh:
+            fh.write(b"\n".join(buf) + b"\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        final = d / (stem + ".jsonl")
+        os.replace(str(part), str(final))                        # 封口 = 这个名字一出现就再不改
+        names.append(final.name)
+        out["records"] += len(buf)
+        seq += 1
+        buf, buf_bytes, buf_runs = [], 0, 0
+    for rid in order:
+        block = blocks[rid]
+        need = sum(len(x[1]) + 1 for x in block)
+        if buf and (buf_bytes + need > max_bytes):               # 满 ⇒ 换段（**在 run 边界上切**）
+            flush()
+        for _seq, ln in block:
+            buf.append(ln)
+        buf_bytes += need
+        buf_runs += 1
+    flush()
+    return names
+
+
+def _merge_inputs(d, key: str, files, max_bytes: int, out, dry: bool = False) -> list:
+    """把一批（同目标键的）小段合并成一个/多个封口段：读 → 按 run 重组 → 写新段 → 删输入。"""
+    blocks, order = {}, []
+    usable = []
+    for p in files:
+        rows = _read_run_lines(p, out)
+        if rows is None:
+            continue                                             # 半截/坏行 ⇒ 整文件跳过（不删）
+        usable.append(p)
+        for rid, seq, ln in rows:
+            if rid not in blocks:
+                blocks[rid] = []
+                order.append(rid)
+            blocks[rid].append((seq, ln))
+    for rid in blocks:
+        blocks[rid].sort(key=lambda t: t[0])                     # 同一 run 内按 seq 归位
+    if not usable:
+        return []
+    if dry:
+        out["dry"] = out.get("dry", 0) + len(usable)
+        return []
+    names = _write_sealed(d, key, blocks, order, _next_seq(d, key), max_bytes, out)
+    # 输入段：合并成功后**删掉**（删不掉不是静默：报进 undeleted，并尽力挪到 _stage/_undel/）
+    for p in usable:
+        try:
+            p.unlink()
+        except Exception:                                        # noqa: BLE001
+            try:
+                und = _stage_dir(d) / "_undel"
+                und.mkdir(parents=True, exist_ok=True)
+                os.replace(str(p), str(und / p.name))
+            except Exception:                                    # noqa: BLE001
+                pass
+            out["undeleted"].append(p.name)
+    out["merged_inputs"] += len(usable)
+    return names
+
+
+def _compact(d, out, keep: int = KEEP_SEALED, max_bytes: int = None, dry: bool = False) -> list:
+    """同一(天,键)的已封口段多于 `keep` ⇒ 压成一个新段（新文件 + 删旧 + 指纹同步）。
+
+    ⚠️ **不是原地改写**：老段一个字节都不动，只是被「新段 + 删除」取代（老快照硬链接的内容不受影响）。
+    """
+    d = Path(d)
+    mb = max_bytes or int(_seg_mb() * 1024 * 1024)
+    keys = set()
+    for _seq, p, is_tmp in list_segments(d):
+        if is_tmp:
+            continue
+        m = SEG_NAME_RE.match(p.name)
+        if m:
+            keys.add(target_key(m.group("key")))
+    dropped, made = [], []
+    for key in sorted(keys):
+        sealed = [p for _s, p, is_tmp in list_segments(d, key) if not is_tmp]
+        if len(sealed) <= keep:
+            continue
+        if dry:
+            out["compact_dry"] = out.get("compact_dry", 0) + len(sealed)
+            continue
+        before = list(out["sealed"])
+        names = _merge_inputs(d, key, sealed, mb, out)
+        dropped += [p.name for p in sealed]
+        made += names
+        out["sealed"] = before + names
+    out["compacted"] = len(dropped)
+    out["compacted_dropped"] = dropped
+    return made
+
+
+def _names(d) -> list:
+    try:
+        return os.listdir(str(d))
+    except Exception:                                            # noqa: BLE001
+        return []
+
+
+def seal_day(d, max_age: float = None, dry: bool = False, own_key=None) -> dict:
+    """封口 = **合并**（2026-10-17 老板定案 ②）：claim 够老的小段 → 按 run 边界合并 → 原子落新段 → 删输入。
+
+    为什么改成合并：段不再共享（每进程一个）⇒ 单写者无锁；但一天会攒下很多小段，要**收成少数几个**；
+    而且「一个 run 的记录不许跨段被切开」—— 合并时按 `run_id` 整块搬，超阈值只在 run 边界上切段。
+    幂等：输入段合并后即删；重复跑没有输入 ⇒ 什么都不改（不产生新段、不动 mtime）。
+    写新段一律 `.part → fsync → os.replace`，**绝不原地改写已封口段** ⇒ L10（不可变性）依旧成立。
+    """
+    d = Path(d)
+    age_limit = (DEFAULT_SEAL_AGE / 2.0) if max_age is None else float(max_age)
+    mb = int(_seg_mb() * 1024 * 1024)
+    out = {"day": d.name, "sealed": [], "merged_inputs": 0, "records": 0,
+           "skipped_open": [], "bad_tail": [], "undeleted": [], "errors": [], "compacted": 0}
+    claimed, fresh, errors = _claim(d, age_limit, dry=dry, own_key=own_key)
+    out["skipped_open"] = fresh
+    out["errors"] = errors
+    if not claimed:
+        if not dry:
+            _compact(d, out, dry=dry)
+            if out.get("compacted_dropped"):                     # 压缩也要同步指纹（否则留悬挂条目）
+                _seal_write_manifest(d, out["sealed"], drop=out["compacted_dropped"])
+        return out
+    groups = {}
+    stage = _stage_dir(d)
+    for name in claimed:
+        m = SEG_NAME_RE.match(name)
+        if not m:
+            continue
+        groups.setdefault(target_key(m.group("key")), []).append(stage / name)
+    for key in sorted(groups):
+        out["sealed"] += _merge_inputs(d, key, sorted(groups[key]), mb, out, dry=dry)
+    if not dry:
+        _seal_write_manifest(d, out["sealed"], drop=out.get("compacted_dropped") or [])
+        _compact(d, out, dry=dry)
+        if out.get("compacted_dropped"):
+            _seal_write_manifest(d, out["sealed"], drop=out["compacted_dropped"])
+    return out
+
+
+def _seal_manifest_path(day: str) -> Path:
+    return _log_dir() / SEAL_DIRNAME / (day + ".json")
+
+
+def _sha256_file(p, chunk: int = 1 << 20) -> str:
+    h = hashlib.sha256()
+    with open(str(p), "rb") as f:
+        while True:
+            b = f.read(chunk)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+
+
+def _seal_write_manifest(d, names, drop=None) -> None:
+    """把刚封口的段记进指纹台账（读-合并-写，原子替换）；`drop` = 被合并取代的老段（摘掉其指纹）。"""
+    d = Path(d)
+    if not names and not drop:
+        return
+    mf = _seal_manifest_path(d.name)
+    cur = {"day": d.name, "sealed": {}}
+    try:
+        cur.update(json.loads(mf.read_text(encoding="utf-8")))
+    except Exception:                                            # noqa: BLE001
+        pass
+    sealed = cur.get("sealed") or {}
+    for n in (drop or []):
+        sealed.pop(n, None)                                      # 老段已被合并取代 ⇒ 指纹同步摘掉
+    for n in names:
+        p = d / n
+        try:
+            st = p.stat()
+            sealed[n] = {"size": st.st_size, "mtime": round(st.st_mtime, 3),
+                         "sha256": _sha256_file(p)}
+        except Exception as e:                                   # noqa: BLE001
+            sealed[n] = {"error": str(e)[:120]}
+    cur["sealed"] = sealed
+    cur["updated"] = _iso(time.time())
+    try:
+        mf.parent.mkdir(parents=True, exist_ok=True)
+        tmp = mf.with_name(mf.name + ".tmp")
+        tmp.write_text(json.dumps(cur, ensure_ascii=False, indent=1, sort_keys=True), encoding="utf-8")
+        os.replace(str(tmp), str(mf))
+    except Exception:                                            # noqa: BLE001 -- fail-open
+        pass
+
+
+def sweep(root=None, max_age: float = None, days: int = 2, dry: bool = False, own_key=None) -> dict:
+    """机会式封口合并（任何进程/CLI 可调）：只碰最近 `days` 天的在写段。**无锁、无重试。**"""
+    root = _log_dir(root)
+    tot = {"days": [], "sealed": 0, "merged_inputs": 0, "records": 0, "skipped_open": 0,
+           "bad_tail": 0, "undeleted": 0, "compacted": 0, "errors": 0}
+    for dname, dpath in _day_dirs(days, None, root):
+        r = seal_day(dpath, max_age=max_age, dry=dry, own_key=own_key)
+        tot["days"].append({"day": dname, "sealed": len(r["sealed"]),
+                            "merged_inputs": r["merged_inputs"], "records": r["records"],
+                            "skipped_open": len(r["skipped_open"]),
+                            "bad_tail": len(r["bad_tail"]), "undeleted": len(r["undeleted"]),
+                            "compacted": r["compacted"], "errors": len(r["errors"])})
+        for k in ("sealed",):
+            tot[k] += len(r[k])
+        for k in ("merged_inputs", "records", "compacted"):
+            tot[k] += r[k]
+        tot["skipped_open"] += len(r["skipped_open"])
+        tot["bad_tail"] += len(r["bad_tail"])
+        tot["undeleted"] += len(r["undeleted"])
+        tot["errors"] += len(r["errors"])
+    return tot
 
 def _iso(ts: float) -> str:
     return datetime.fromtimestamp(ts, CST).isoformat(timespec="milliseconds")
@@ -529,6 +1078,11 @@ class Log:
 
     @property
     def path(self) -> str:
+        # 分段模式：句柄会随阈值/封口滚到下一个段 ⇒ 必须报**当前段**（`_run.path` 是建 run 时那一个）。
+        h = self._run.handler
+        p = getattr(h, "path", None)
+        if p is not None:
+            return str(p)
         return str(self._run.path) if self._run.path else ""
 
     @property
@@ -571,12 +1125,22 @@ def _make_run(command: str, directory: Path, file_on: bool, max_mb: float):
         try:
             d = directory / day
             d.mkdir(parents=True, exist_ok=True)
-            path = d / (run_id + ".jsonl")
-            from logging.handlers import RotatingFileHandler
-            # mode="w"：同名 run（复跑/显式 ADATA_RUN_ID）**截断新建**，不追加 ——
-            # 追加会让 L2 判据看到「1..N 之后又接 1..M」；Rust 侧同为截断创建（契约 §2.1）。
-            handler = RotatingFileHandler(str(path), mode="w", maxBytes=int(max_mb * 1024 * 1024),
-                                          backupCount=2, encoding="utf-8", delay=True)
+            if segment_enabled():
+                # 分段（2026-10-17 老板定案 ②）：**每进程一个段**（键带 WRITER_TAG）⇒ 单写者、无锁。
+                # 目标键 = chain-<id> 或 misc（见 seg_key 的 O1 说明）；满阈值在 emit 里滚到下一个 seq。
+                # 阈值取**两者较小**：`ADATA_LOG_SEG_MB`（段专用旋钮，缺省 8MB）与调用侧 `max_mb`
+                # （`ADATA_LOG_MAX_MB`，旧语义=「单个文件不许涨过它」）—— 旧旋钮继续有效，不出现两个口径打架。
+                handler = _SegmentHandler(d, writer_seg_key(seg_key(command)),
+                                          int(min(_seg_mb(), max_mb) * 1024 * 1024))
+                path = handler.path
+                maybe_sweep(directory)                            # 机会式合并（节流 + 尽力而为，不阻塞）
+            else:
+                path = d / (run_id + ".jsonl")
+                from logging.handlers import RotatingFileHandler
+                # mode="w"：同名 run（复跑/显式 ADATA_RUN_ID）**截断新建**，不追加 ——
+                # 追加会让 L2 判据看到「1..N 之后又接 1..M」；Rust 侧同为截断创建（契约 §2.1）。
+                handler = RotatingFileHandler(str(path), mode="w", maxBytes=int(max_mb * 1024 * 1024),
+                                              backupCount=2, encoding="utf-8", delay=True)
         except Exception:                                        # noqa: BLE001 -- fail-open
             handler, path = None, None
     return _Run(run_id, directory, path), handler
@@ -796,8 +1360,143 @@ class RunInfo:
                 "truncated": self.truncated}
 
 
+
+def _log_file_names(d: Path):
+    """一个日目录里**要读的日志文件**：段（.jsonl / .jsonl.tmp）+ 旧「一 run 一文件」（含 .1/.2 后备）。"""
+    try:
+        return sorted([n for n in os.listdir(str(d)) if ".jsonl" in n and (d / n).is_file()])
+    except Exception:                                            # noqa: BLE001
+        return []
+
+
+def _is_sealed(name: str) -> bool:
+    return name.endswith(".jsonl") and not name.endswith(SEG_TMP_SUFFIX)
+
+
+def _feed_rec(out: dict, d: Path, fp: Path, line: str, is_last: bool, tolerate_tail: bool,
+              max_lines: int, diag: dict, nbytes: int, fsp: str = None) -> None:
+    """一行记录 → 归到它的 `run_id`（**聚合**读法的核心；旧的「一 run 一文件」也走这里）。"""
+    line = line.rstrip("\n")
+    if not line.strip():
+        return None
+    try:
+        rec = json.loads(line)
+    except Exception:                                            # noqa: BLE001
+        if is_last and tolerate_tail:
+            diag["truncated_tail"] += 1        # 在写段（.tmp）的末行：可能写一半 ⇒ 容忍
+        else:
+            diag["bad_lines"] += 1             # 已封口段/中间坏行 ⇒ L2 要红
+        return None
+    rid = str(rec.get("run_id") or "")
+    if not rid:
+        diag["no_run_id"] += 1
+        return None
+    info = out.get(rid)
+    if info is None:
+        if len(out) >= max_lines:
+            diag["runs_capped"] += 1
+            return
+        info = RunInfo(rid, d.name, fp)
+        out[rid] = info
+    if info.n >= max_lines:
+        return rid
+    info.n += 1
+    info.bytes += nbytes
+    # ⚠️ 每 record 一次 `str(fp)` + list 成员检查会让读侧慢一截（实测 0.33s/80k 行中最贵的一处）：
+    # 每文件算一次路径串，并只跟**末元素**比（记录是顺序扫的，同一文件连续）
+    fsp = fsp or str(fp)
+    if not info.files or info.files[-1] != fsp:
+        info.files.append(fsp)
+    lvl = str(rec.get("level") or "?")
+    info.counts[lvl] = info.counts.get(lvl, 0) + 1
+    ts = str(rec.get("ts") or "")
+    if ts and not info.start:
+        info.start = ts
+    if ts:
+        info.end = ts
+    if rec.get("logger"):
+        info.command = str(rec["logger"])
+    if rec.get("event") == "run.finish":
+        info.finished = True
+        info.rc = rec.get("rc")
+    return rid
+
+
+def _scan_dir(d: Path, names, max_lines: int = 400000):
+    """扫一个日目录，**按 run_id 聚合**返回 `(runs, diag)`。
+
+    为什么改成聚合（2026-10-17 分段）：新形态下**一个段文件里有几千个 run**（`seg-<key>-NNNN.jsonl`），
+    旧的「文件名 == run_id」假设不再成立；同时**必须继续读旧布局**（历史 6 天、以及从快照恢复的旧仓）。
+    两种布局共用这条路径 ⇒ 对拍（判据 2）比的是同一份记录、两种落盘形态。
+    """
+    out, diag = {}, {"bad_lines": 0, "truncated_tail": 0, "no_run_id": 0, "runs_capped": 0, "files": 0}
+    for n in names:
+        fp = d / n
+        diag["files"] += 1
+        # 末行可截断的只有「在写的东西」：① 段模式的 `.tmp`；② 旧布局的单 run 活文件（无 `.N` 后缀）。
+        # **已封口段（.jsonl）与旧的 .1/.2 后备一律不许有坏行** —— L2 判据核心（比旧口径更严）。
+        tolerate_tail = bool(n.endswith(SEG_TMP_SUFFIX) or (
+            not SEG_NAME_RE.match(n) and n.endswith(".jsonl") and not re.search(r"\.jsonl\.\d+$", n)))
+        is_seg = bool(SEG_NAME_RE.match(n))
+        bad_here, last_rid, tail_cut = 0, None, False
+        fsp = str(fp)
+        try:
+            with open(fsp, "r", encoding="utf-8", errors="replace") as f:
+                pend = None
+                for line in f:
+                    if pend is not None:
+                        rid = _feed_rec(out, d, fp, pend, False, tolerate_tail, max_lines, diag, len(pend), fsp)
+                        last_rid = rid or last_rid
+                        if rid is None and pend.strip():
+                            bad_here += 1
+                    pend = line
+                if pend is not None:
+                    rid = _feed_rec(out, d, fp, pend, True, tolerate_tail, max_lines, diag, len(pend), fsp)
+                    last_rid = rid or last_rid
+                    if rid is None and pend.strip() and not tolerate_tail:
+                        bad_here += 1
+                    elif rid is None and pend.strip() and tolerate_tail:
+                        tail_cut = True
+        except Exception:                                        # noqa: BLE001
+            continue
+        # **旧布局（一 run 一文件）**：坏行/末行截断能明确归到那个 run 头上 ⇒ 归（保住旧口径的
+        # per-run bad_lines/truncated）。**段布局**归不了（一个文件是多个 run 共享的）⇒ 只记在 diag，
+        # 由判据 L2/L9 按文件级口径判（已封口段一行坏行都不许有）。
+        if not is_seg and last_rid and (bad_here or tail_cut):
+            tgt = out.get(last_rid)
+            if tgt is not None:
+                tgt.bad_lines += bad_here
+                if tail_cut:
+                    tgt.truncated = True
+    return out, diag
+
+
+def _scan_run(d: Path, run_id: str, names, max_lines: int = 400000) -> RunInfo:
+    """单 run 读法（**自检与历史调用点用**）：只从目录里挑这个 run 的记录聚合。"""
+    fs = [n for n in names if (run_id + ".jsonl") in n or SEG_NAME_RE.match(n)]
+    runs, _diag = _scan_dir(d, fs or list(names), max_lines)
+    if run_id in runs:
+        return runs[run_id]
+    # 夹具兼容：旧口径下「文件里的记录」就是那个 run 的（记录内的 run_id 可能与文件名不同）
+    # ⇒ 精确匹配不到就把这份文件里读到的所有记录并成一个 RunInfo（与旧 `_scan_run` 同语义）。
+    info = RunInfo(run_id, d.name, d)
+    for other in runs.values():
+        info.n += other.n
+        info.bytes += other.bytes
+        for k, v in other.counts.items():
+            info.counts[k] = info.counts.get(k, 0) + v
+        info.files = list(dict.fromkeys(info.files + other.files))
+        info.start = info.start or other.start
+        info.end = other.end or info.end
+        info.bad_lines += other.bad_lines
+        info.truncated = info.truncated or other.truncated
+        if other.finished:
+            info.finished, info.rc = True, other.rc
+    return info
+
+
 def _run_files(d: Path, run_id: str, all_names):
-    """一个 run 的读写次序：后备文件（.N，越旧越先）-> 当前文件。"""
+    """一个 run 的读写次序（旧布局）：后备文件（.N，越旧越先）-> 当前文件。"""
     names = [n for n in all_names if n.startswith(run_id + ".jsonl")]
 
     def key(n: str):
@@ -805,32 +1504,6 @@ def _run_files(d: Path, run_id: str, all_names):
         return int(m.group(1)) if m else 0
 
     return [d / n for n in sorted(names, key=key, reverse=True)]
-
-
-def _scan_run(d: Path, run_id: str, names, max_lines: int = 400000) -> RunInfo:
-    info = RunInfo(run_id, d.name, d)
-    info.files = _run_files(d, run_id, names)
-    for i, fp in enumerate(info.files):
-        try:
-            info.bytes += fp.stat().st_size
-        except Exception:                                        # noqa: BLE001
-            pass
-        last_is_current = (i == len(info.files) - 1)
-        try:
-            # 流式读 + 一行前瞻：这样才能判断"解析不了的那行是不是文件最后一行"
-            # （在跑的 run 末行可能写一半 -> 容忍为 truncated；中间坏行 -> bad_lines，L2 判据要红）
-            with open(fp, "r", encoding="utf-8", errors="replace") as f:
-                pend = None
-                for line in f:
-                    if pend is not None:
-                        _feed(info, pend, False, max_lines)
-                    pend = line
-                if pend is not None:
-                    _feed(info, pend, bool(last_is_current), max_lines)
-            continue
-        except Exception:                                        # noqa: BLE001
-            continue
-    return info
 
 
 def _feed(info: RunInfo, line: str, is_last: bool, max_lines: int) -> None:
@@ -895,7 +1568,7 @@ class RunList(list):
     """
 
     __slots__ = ("days", "day", "max_files", "scan_runs", "n_runs_total", "n_files_total",
-                 "n_scanned", "n_files_scanned", "n_matched", "per_day", "stop_reason")
+                 "n_scanned", "n_files_scanned", "n_matched", "per_day", "stop_reason", "diag")
 
     def __init__(self, days=7, day=None, max_files=0, scan_runs=None):
         super().__init__()
@@ -910,6 +1583,9 @@ class RunList(list):
         self.n_matched = 0             # 通过 --command 过滤后留下的（= len(self)）
         self.per_day = []              # [{day,n_runs,n_files,scanned,files_scanned,complete}]
         self.stop_reason = "complete"
+        # 扫描诊断（分段时代）：坏行 / 在写段末行截断 / 缺 run_id / 段数超 max_lines。
+        # **只报不判** —— 判据在 日志质检.py 的 L2/L9（这里若把坏行吃掉，判据就瞎了）。
+        self.diag = {}
 
     # ---- 读数（消费方直接印这些；回归会查每个消费方都印了）
     @property
@@ -926,14 +1602,23 @@ class RunList(list):
 
         ⚠️ 顺序是有意的：旧缺陷正是"表头只有读取量" ⇒ 读者把读取量当总数。**总数必须打头**。
         """
+        # ⚠️ 分段（2026-10-17）之后：**run 数必须读出来才知道**（一个段里含几千个 run），
+        # 而**文件数**是「只列目录」就能得到的真值 ⇒ 两者都印；run 段措辞保持 DEF-01/-02 原样
+        # （判据认 `总数 M` / `已读 K/M` / `截断：是|否` 这三个串），文件读数作为尾注追加。
         head = "总数 %d    已读 %d/%d" % (self.n_runs_total, self.n_scanned, self.n_runs_total)
+        files_txt = "（本窗口 %d 个文件，已读 %d）" % (self.n_files_total, self.n_files_scanned)
         if self.stop_reason == "cap":
             return (head + "    截断：是（读取上限 %d 个文件已触顶 ⇒ 读数偏少；"
-                    "提高用 --max-files 或 %s，单天读全用 --day <D>）" % (self.max_files, ENV_MAX_FILES))
+                    "提高用 --max-files 或 %s，单天读全用 --day <D>）%s"
+                    % (self.max_files, ENV_MAX_FILES, files_txt))
         if self.stop_reason == "budget":
             return (head + "（按需读 %d 个：顺序=新→旧，只取显示所需）    截断：否"
-                    "（全窗口读数用 stats，读全某天用 --day <D>）" % self.n_scanned)
-        return head + "    截断：否（读取上限 %d 个文件）" % self.max_files
+                    "（全窗口读数用 stats，读全某天用 --day <D>）%s" % (self.n_scanned, files_txt))
+        return head + "    截断：否（读取上限 %d 个文件）%s" % (self.max_files, files_txt)
+
+    def status_short(self) -> str:
+        """`总数 M / 已读 K/M` 的**短式**（缺陷单 DEF-20261017-01/-02 的判据认这个串）。"""
+        return "总数 %d    已读 %d/%d" % (self.n_runs_total, self.n_scanned, self.n_runs_total)
 
     def incomplete_days(self) -> list:
         """没读全的天：[{day, n_runs, scanned}]（天然只会出现在新→旧的后段）。"""
@@ -975,50 +1660,53 @@ def iter_runs(days: int = DEFAULT_DAYS, day=None, command=None, root=None, max_f
     cap = resolve_max_files(max_files)
     out = RunList(days=days, day=day, max_files=cap, scan_runs=scan_runs)
     stopped = False
+    budget = max(1, int(scan_runs)) if scan_runs is not None else None
     for dname, dpath in _day_dirs(days, day, root):
-        try:
-            names = [n for n in os.listdir(dpath) if ".jsonl" in n and os.path.isfile(dpath / n)]
-        except Exception:                                        # noqa: BLE001
-            continue
-        groups = {}
-        for n in names:
-            groups.setdefault(n.split(".jsonl")[0], []).append(n)
-        ids = sorted(groups, reverse=True)                       # 确定性：新 → 旧
-        out.n_runs_total += len(ids)
-        out.n_files_total += len(names)
-        entry = {"day": dname, "n_runs": len(ids), "n_files": len(names), "scanned": 0,
+        names = _log_file_names(dpath)
+        # 旧布局（一 run 一文件）能从**文件名**直接数出 run 组数（便宜、与读没读无关 —— 缺陷单
+        # DEF-20261017-01 要的正是「总数是列目录真值」）；段文件里有多少 run **必须读**才知道。
+        old_names = [n for n in names if not SEG_NAME_RE.match(n)]
+        n_old_runs = len(set(n.split(".jsonl")[0] for n in old_names))
+        entry = {"day": dname, "n_runs": n_old_runs, "n_files": len(names), "scanned": 0,
                  "files_scanned": 0, "complete": False}
         out.per_day.append(entry)
+        out.n_files_total += len(names)
         if stopped:
-            continue                                             # 已停：只数不读（总数仍准）
-        for rid in ids:
-            ns = groups[rid]
-            if out.n_files_scanned and out.n_files_scanned + len(ns) > cap:
-                stopped = True
-                break
-            info = _scan_run(dpath, rid, names)
+            out.n_runs_total += n_old_runs                          # 已停：旧布局的总数仍是真值
+            continue
+        todo = names
+        if cap and out.n_files_scanned + len(names) > cap:
+            todo = names[: max(0, cap - out.n_files_scanned)]     # 撞上限：只读能读的那几个文件
+            stopped = True
+        runs, diag = _scan_dir(dpath, todo)
+        for k, v in diag.items():
+            out.diag[k] = out.diag.get(k, 0) + (v if isinstance(v, int) else 0)
+        out.n_files_scanned += len(todo)
+        entry["files_scanned"] = len(todo)
+        entry["complete"] = (len(todo) == len(names))
+        mis = sorted(runs.values(), key=lambda r: r.run_id, reverse=True)   # 新 → 旧
+        entry["n_runs"] = n_old_runs + sum(1 for r in mis if SEG_NAME_RE.match(Path(r.files[0]).name) if r.files)
+        before_len = len(out)
+        for info in mis:
             out.n_scanned += 1
-            out.n_files_scanned += len(ns)
-            entry["scanned"] += 1
-            entry["files_scanned"] += len(ns)
             if command and command not in (info.command, info.run_id):
-                if out.n_files_scanned >= cap:
-                    stopped = True
-                    break
                 continue
             out.append(info)
-            if cap <= out.n_files_scanned:
-                stopped = True
-                break
-            if scan_runs is not None and len(out) >= max(1, int(scan_runs)):
-                out.scan_runs = max(1, int(scan_runs))
-                out.stop_reason = "budget"
-                out.n_matched = len(out)
-                for e in out.per_day:
-                    e["complete"] = (e["scanned"] == e["n_runs"])
-                out.sort(key=lambda r: (r.day, r.run_id), reverse=True)
-                return out
-        entry["complete"] = (entry["scanned"] == entry["n_runs"])
+        out.n_runs_total += entry["n_runs"]
+        entry["scanned"] = len(mis)
+        # ⚠️ **cap 优先于 budget**：两者同时成立时读数是「文件没读全」的下界 ⇒ 必须报 cap（真截断），
+        # 报 budget 会把「少读」说成「只取所需」（DEF-20261017-01 的原始症状就是这个方向）。
+        if budget is not None and len(out) > budget and not stopped:
+            del out[budget:]                                     # 只取所需前 K 条（顺序=新→旧 ⇒ 与全量逐位一致）
+            out.n_scanned = len(out)
+            entry["scanned"] = max(0, len(out) - before_len)
+            out.scan_runs = budget
+            out.stop_reason = "budget"
+            out.n_matched = len(out)
+            for e in out.per_day:
+                e["complete"] = (e["scanned"] == e["n_runs"])
+            out.sort(key=lambda r: (r.day, r.run_id), reverse=True)
+            return out
     out.n_matched = len(out)
     # 判"截断"的唯一口径 = **有没有哪个天没读全**（而不是"有没有撞到上限"）：
     # 单日文件数恰好 == 上限时，全部读到了 —— 那种情况判截断就是假红，而假红会训练人忽略告警。
@@ -1156,6 +1844,10 @@ KNOWN = {
              "--max-files": True, "--json": False},
     "prune": {"--keep-days": True, "--total-gb": True, "--yes": False, "--dry-run": False, "--json": False},
     "path": {"--json": False},
+    # 分段封口（2026-10-17）：--day 指定某天；--max-age 秒（0 = 不设门槛，见旧即封）；--days 只扫最近 N 天；
+    # --backfill 只补指纹不封口（历史封口段没有指纹时用）；--dry-run 只报计划。
+    "seal": {"--day": True, "--max-age": True, "--days": True, "--backfill": False,
+             "--dry-run": False, "--json": False},
 }
 
 
@@ -1427,11 +2119,65 @@ def cmd_prune(argv) -> int:
     return 0
 
 
+def cmd_seal(argv) -> int:
+    """`logs seal` —— 把够老的 `.tmp` 段封口（fsync + rename）并写指纹；语义与判据见 L9/L10。"""
+    opts, pos = _parse("seal", argv)
+    try:
+        max_age = float(opts.get("--max-age")) if opts.get("--max-age") is not None else DEFAULT_SEAL_AGE
+    except Exception:                                            # noqa: BLE001
+        print("bad_args: --max-age 必须是秒数", file=sys.stderr)
+        raise SystemExit(2)
+    day = opts.get("--day")
+    days = int(opts.get("--days", 2) or 2)
+    dry = bool(opts.get("--dry-run"))
+    if opts.get("--backfill"):                                  # 只补指纹（不封口）
+        res = {"backfill": [], "errors": []}
+        for dname, dpath in _day_dirs(days, day):
+            names = [p.name for _s, p, is_tmp in list_segments(dpath) if not is_tmp]
+            if names and not dry:
+                _seal_write_manifest(dpath, names)
+            res["backfill"].append({"day": dname, "n": len(names)})
+        if not opts.get("--json"):
+            print("封口指纹补录：" + "、".join("%s %d 个" % (b["day"], b["n"]) for b in res["backfill"]))
+        if opts.get("--json"):
+            _emit_env("logs seal", True, res)
+        return 0
+    out = []
+    for dname, dpath in _day_dirs(days, day):
+        out.append(seal_day(dpath, max_age=max_age, dry=dry))
+    if not opts.get("--json"):
+        print("日志封口（= 合并）" + ("（dry-run）" if dry else "") + "：max-age " + str(max_age) + "s")
+        for r in out:
+            print("  %s  合并小段 %d ⇒ 封口 %d 个（记录 %d）；未动 %d 个，半截跳过 %d 个，"
+                  "删不掉 %d 个，压缩 %d 个，错误 %d 个"
+                  % (r["day"], r["merged_inputs"], len(r["sealed"]), r["records"],
+                     len(r["skipped_open"]), len(r["bad_tail"]), len(r["undeleted"]),
+                     r["compacted"], len(r["errors"])))
+            for n in (r["undeleted"] + r["bad_tail"])[:5]:
+                print("    ! " + n + "（点名，绝不静默丢）")
+            for n in r["sealed"][:8]:
+                print("    + " + n)
+            for e in r["errors"][:8]:
+                print("    ! " + e["file"] + " —— " + e["err"])
+    if opts.get("--json"):
+        _emit_env("logs seal", True, {"max_age": max_age, "days": out,
+                                       "sealed_n": sum(len(x["sealed"]) for x in out),
+                                       "merged_inputs_n": sum(x["merged_inputs"] for x in out),
+                                       "records_n": sum(x["records"] for x in out),
+                                       "skipped_open_n": sum(len(x["skipped_open"]) for x in out),
+                                       "bad_tail_n": sum(len(x["bad_tail"]) for x in out),
+                                       "undeleted_n": sum(len(x["undeleted"]) for x in out),
+                                       "errors_n": sum(len(x["errors"]) for x in out)})
+    n_err = sum(len(x["errors"]) for x in out)
+    n_left = sum(len(x["skipped_open"]) + len(x["undeleted"]) for x in out)
+    return 0 if (n_err == 0 and n_left == 0) else 1
+
+
 def cmd_path(argv) -> int:
     opts, pos = _parse("path", argv)
     root = _log_dir()
     today = root / time.strftime("%Y-%m-%d")
-    files = sorted(today.glob("*.jsonl")) if today.is_dir() else []
+    files = [p for p in sorted(today.glob("*.jsonl*")) if p.is_file()] if today.is_dir() else []
     data = {"dir": str(root), "today": str(today), "exists": root.is_dir(), "files": len(files),
             "bytes": sum(f.stat().st_size for f in files if f.exists())}
     if not opts.get("--json"):
@@ -1455,11 +2201,12 @@ def _cli_main(argv) -> int:
         return _self_test()
     sub = argv[0]
     if sub not in KNOWN:
-        print("bad_args: 未知子命令 " + sub + "（list|tail|stats|grep|prune|path|--self-test）", file=sys.stderr)
+        print("bad_args: 未知子命令 " + sub + "（list|tail|stats|grep|prune|seal|path|--self-test）", file=sys.stderr)
         return 2
     try:
         return {"list": cmd_list, "tail": cmd_tail, "stats": cmd_stats,
-                "grep": cmd_grep, "prune": cmd_prune, "path": cmd_path}[sub](argv[1:])
+                "grep": cmd_grep, "prune": cmd_prune, "seal": cmd_seal,
+                "path": cmd_path}[sub](argv[1:])
     except SystemExit as e:
         return int(e.code or 0)
     except Exception as e:                                       # noqa: BLE001
@@ -1475,6 +2222,26 @@ def _self_test(verbose: bool = True) -> int:
     import tempfile
     n_pass = n_fail = 0
     results = []
+
+    def recs_of(lg):
+        """**只取本 run 的记录** —— 分段之后一个文件里有多个 run（夹具必须按 run_id 过滤，
+        否则读到的上一轮 run 的记录会混进来 —— 2026-10-17 分段改造时 10 条自检因此假红）。"""
+        out = []
+        try:
+            for line in Path(lg.path).read_text(encoding="utf-8").strip().splitlines():
+                try:
+                    r = json.loads(line)
+                except Exception:                                # noqa: BLE001
+                    continue
+                if r.get("run_id") == lg.run_id:
+                    out.append(r)
+        except Exception:                                        # noqa: BLE001
+            pass
+        return out
+
+    def scan_one(lg) -> RunInfo:
+        """按**真 run_id** 扫本 run（文件名带 run_id 的旧假设在分段下不成立）。"""
+        return _scan_run(Path(lg.path).parent, lg.run_id, [Path(lg.path).name])
 
     def check(name: str, cond: bool, note: str = "") -> None:
         nonlocal n_pass, n_fail
@@ -1547,12 +2314,13 @@ def _self_test(verbose: bool = True) -> int:
         lg.info("不该出现的信息")
         lg.warn("该出现")
         lg.done(0)
-        txt = Path(lg.path).read_text(encoding="utf-8")
-        check("③ 级别过滤：WARN 下 INFO 不落盘（负例）", "不该出现" not in txt and "该出现" in txt)
+        _r3 = recs_of(lg)
+        check("③ 级别过滤：WARN 下 INFO 不落盘（负例）",
+              all("不该出现" not in str(r.get("msg")) for r in _r3) and any("该出现" in str(r.get("msg")) for r in _r3))
         os.environ.pop("ADATA_LOG_LEVEL", None)
 
-        # ④ seq 单调无洞
-        seqs = [json.loads(l)["seq"] for l in txt.strip().splitlines()]
+        # ④ seq 单调无洞（**按 run 分组**：分段后同文件里还有别的 run 的记录）
+        seqs = [r["seq"] for r in _r3]
         check("④ seq 从 1 起单调无洞", seqs == list(range(1, len(seqs) + 1)), str(seqs))
 
         # ⑤ 脱敏：键名/Bearer/字面量打码；sha256 不被打码（负例）
@@ -1563,8 +2331,7 @@ def _self_test(verbose: bool = True) -> int:
         lg.info("带 Bearer abcdef123456 的消息", token="T-1234567890", password="p@ss", sha256=sha,
                 note="supersecretvalue 出现在这")
         lg.done(0)
-        body = json.dumps([json.loads(l) for l in Path(lg.path).read_text(encoding="utf-8").strip().splitlines()],
-                          ensure_ascii=False)
+        body = json.dumps(recs_of(lg), ensure_ascii=False)
         check("⑤ 键名脱敏（token/password）", "T-1234567890" not in body and "p@ss" not in body)
         check("⑤ Bearer 脱敏", "abcdef123456" not in body)
         check("⑤ ADATA_LOG_SECRETS 字面量脱敏", "supersecretvalue" not in body)
@@ -1589,22 +2356,33 @@ def _self_test(verbose: bool = True) -> int:
         except ValueError:
             raised = True
         lg.done(1)
-        recs = [json.loads(l) for l in Path(lg.path).read_text(encoding="utf-8").strip().splitlines()]
-        st = [r for r in recs if r.get("event") == "step.finish"]
+        st = [r for r in recs_of(lg) if r.get("event") == "step.finish"]
         check("⑥ step.finish 带 dur_ms/ok", len(st) == 2 and st[0].get("ok") is True and "dur_ms" in st[0],
               str([(s.get("event"), s.get("ok")) for s in st]))
         check("⑥ 负例：抛异常时 ok=False 且 err.tb 在",
               len(st) == 2 and st[1].get("ok") is False and bool((st[1].get("err") or {}).get("tb")))
         check("⑥ step 不吞异常（照旧外抛）", raised)
 
-        # ⑦ 轮转（max_mb 极小 -> 出现 .1 后备）
+        # ⑦ 轮转：max_mb 极小 ⇒ **段模式换 seq（新 .tmp）**、旧模式出 .1 后备 —— 两种形态都测（负例：两种都不许"不轮转"）
         _reset_for_test()
         lg = setup("自检轮转", console=False, max_mb=0.0005)
         for i in range(80):
             lg.info("填充行 " + "x" * 60 + " #" + str(i))
         lg.done(0)
-        check("⑦ 单文件超限轮转出 .1 后备", Path(lg.path + ".1").is_file(),
+        _before = set(p.name for p in day_dir().iterdir())
+        _nseg = len([n for n in _before if SEG_NAME_RE.match(n)])
+        check("⑦ 段模式：单段超阈值 ⇒ 滚到下一个 seq（不是无限涨一个文件）", _nseg >= 2,
+              str(sorted(_before)[-4:]))
+        os.environ[ENV_SEGMENT] = "0"
+        _reset_for_test()
+        lg2 = setup("自检轮转旧", console=False, max_mb=0.0005)
+        for i in range(80):
+            lg2.info("填充行 " + "x" * 60 + " #" + str(i))
+        lg2.done(0)
+        check("⑦ 旧模式（ADATA_LOG_SEGMENT=0）：单文件超限轮转出 .1 后备", Path(lg2.path + ".1").is_file(),
               str(sorted(p.name for p in day_dir().iterdir())[-3:]))
+        os.environ.pop(ENV_SEGMENT, None)
+        _reset_for_test()
 
         # ⑧ prune：dry-run 不真删（负例）；--yes 才删旧天、今日仍在
         old_dir = tmp / "2020-01-01"
@@ -1644,7 +2422,7 @@ def _self_test(verbose: bool = True) -> int:
         [t.start() for t in ths]
         [t.join() for t in ths]
         lg.done(0)
-        recs = [json.loads(l) for l in Path(lg.path).read_text(encoding="utf-8").strip().splitlines()]
+        recs = recs_of(lg)
         seqs = [r["seq"] for r in recs]
         # ⚠️ 断言口径 = **冻结契约**（doc §2.2：「seq 本 run 内 1..N 无洞无重」+「并发下**文件顺序**
         #    可能与 seq 顺序交错 —— seq 是记录标识，不是文件偏移」）⇒ 比的是**排列**，不是"文件里递增"。
@@ -1676,9 +2454,7 @@ def _self_test(verbose: bool = True) -> int:
         except SystemExit as e:
             code14 = e.code
         check("⑭ 补丁后的 sys.exit 仍原样抛 SystemExit（码不变）", code14 == 6, str(code14))
-        check("⑭ 且退出码已落 run.finish", _scan_run(Path(lg.path).parent,
-                                                     Path(lg.path).name.split(".jsonl")[0],
-                                                     [Path(lg.path).name]).rc == 6)
+        check("⑭ 且退出码已落 run.finish", scan_one(lg).rc == 6)
 
         # ⑬ 收尾包装 Log.run 必须可调用（防被 self.run 属性遮蔽 —— 2026-10-12 实测踩过）
         _reset_for_test()
@@ -1686,7 +2462,7 @@ def _self_test(verbose: bool = True) -> int:
         _rc = lg.run(lambda: 7)
         check("⑬ Log.run(fn) 返回 fn 的 rc 且落 run.finish", _rc == 7 and callable(getattr(Log, "run", None)),
               "rc=" + str(_rc))
-        _rr = _scan_run(Path(lg.path).parent, Path(lg.path).name.split(".jsonl")[0], [Path(lg.path).name])
+        _rr = scan_one(lg)
         check("⑬ run() 后 run.finish 已落（rc=7）", _rr.finished and _rr.rc == 7, "finished=%s rc=%s" % (_rr.finished, _rr.rc))
 
         # ⑫ 未调 done ⇒ finished=False（stats 单列"未收尾"）
@@ -1694,8 +2470,7 @@ def _self_test(verbose: bool = True) -> int:
         lg = setup("自检未收尾", console=False)
         lg.info("还没结束")
         lg._flush()
-        p3 = Path(lg.path)
-        ri3 = _scan_run(p3.parent, p3.name.split(".jsonl")[0], [p3.name])
+        ri3 = scan_one(lg)
         check("⑫ 未调 done ⇒ finished=False（stats 单列未收尾）", ri3.finished is False)
 
         # ⑮ force_utf8：GBK 流里的 `⇒`/`⏳` 不许再让脚本崩（2026-10-15 两次实测事故的正面修法）
@@ -1762,6 +2537,122 @@ def _self_test(verbose: bool = True) -> int:
                   d16j.get("truncated") is True and d16j.get("n_runs_total") == 7
                   and d16j.get("n_scanned") == 3 and d16j.get("max_files") == 3,
                   str({k: d16j.get(k) for k in ("truncated", "n_runs_total", "n_scanned", "max_files")}))
+
+            # ㉕ 混合目录（旧「一 run 一文件」+ 新段）读数对拍：**同一批记录、两种落盘形态，逐项相等**
+            mixed = cli_root / "2026-10-14"
+            mixed.mkdir(parents=True, exist_ok=True)
+            seg_file = mixed / "seg-misc-0001.jsonl"
+            with open(str(seg_file), "w", encoding="utf-8") as fh:
+                for i in range(7):                       # **同一批记录**（连 run_id/logger 都一样）
+                    ridm = "20261015-10%02d00-%d-夹具%d" % (i, 5000 + i, i)
+                    for ev, rc in (("run.start", None), ("run.finish", (1 if i == 0 else 0))):
+                        rec = {"schema": 1, "ts": "2026-10-15T10%02d:00:00.000+08:00" % i, "level": "INFO",
+                               "logger": "夹具%d" % i, "event": ev, "msg": "x", "run_id": ridm,
+                               "pid": 5000 + i, "seq": 1 if rc is None else 2}
+                        if rc is not None:
+                            rec["rc"] = rc
+                        fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            m_old = list(iter_runs(days=1, day="2026-10-15"))
+            m_new = list(iter_runs(days=1, day="2026-10-14"))
+            key_of = lambda r: (r.run_id.split("-", 2)[-1], r.rc, r.finished, r.n)
+            check("㉕ 混合目录：同一批记录在「旧一 run 一文件」与「新段」两种形态下读数逐项相等",
+                  len(m_old) == 7 and len(m_new) == 7
+                  and sorted(key_of(r) for r in m_old) == sorted(key_of(r) for r in m_new),
+                  "old=%s" % (sorted(key_of(r) for r in m_old),))
+
+            # ⑲~㉔ 分段机制：段键 / 文件数 / 写方身份自检（封口后不许再追加）/ 封口指纹 / 孤儿 .tmp 可见
+            segroot = Path(tempfile.mkdtemp(prefix="adata_log_seg_"))
+            os.environ["ADATA_LOG_DIR"] = str(segroot)
+            os.environ.pop("ADATA_CHAIN_ID", None)
+            check("⑲ 段键：无 chain ⇒ misc；有 chain ⇒ chain-<slug>",
+                  seg_key("md_tools") == "misc" and seg_key("x", "c-1") == "chain-c-1"
+                  and seg_key("") == "misc", seg_key("x", "c-1"))
+            # ㉔ 文件数：一天 12 个 run × 小阈值 ⇒ 段数有界（判据 1 的单元版：不许一 run 一文件）
+            for i in range(12):
+                _reset_for_test()
+                lgi = setup("段夹具%d" % i, console=False, max_mb=0.004)
+                lgi.info("填充 " + "y" * 300)
+                lgi.done(0)
+            _day = segroot / time.strftime("%Y-%m-%d")
+            _files = [p.name for p in _day.iterdir()]
+            check("㉔ 文件数有界：12 个 run 落进 ≤20 个段（不是一 run 一文件）",
+                  len(_files) <= 20 and all(SEG_NAME_RE.match(n) for n in _files),
+                  "%d 个：%s" % (len(_files), sorted(_files)[:4]))
+            # ㉖ Windows 实测：**句柄还开着 ⇒ rename 被 OS 挡住**（WinError 32）—— 封口的第一道防线
+            _reset_for_test()
+            lg = setup("自检封口在写", console=False, max_mb=64)
+            lg.info("在写的段")
+            lg._flush()
+            p_live = Path(lg.path)
+            r_busy = seal_day(p_live.parent, max_age=0)
+            check("㉖ 段还开着（在写）⇒ 封口被 OS 挡住并显式报出，绝不留半封状态",
+                  (p_live.name in r_busy["skipped_open"])
+                  and not p_live.with_name(p_live.name[:-len(".tmp")]).exists(),
+                  str(r_busy["errors"][-1:])[:110])
+            lg.done(0)
+            lg._run.handler.close()                                  # 写方退场（等价进程退出）
+            r_seal = seal_day(p_live.parent, max_age=0)
+            # 合并后封口段名 = `seg-<目标键>-NNNN.jsonl`（**不再**是在写段名去掉 .tmp —— 名字由合并产生）
+            sealed_p = p_live.parent / r_seal["sealed"][0] if r_seal["sealed"] else p_live
+            check("㉒ 写方退场后可封口（合并）：小段 ⇒ seg-<键>-NNNN.jsonl，并落 sha256/size 指纹",
+                  bool(r_seal["sealed"]) and sealed_p.is_file()
+                  and (json.loads(_seal_manifest_path(sealed_p.parent.name).read_text(encoding="utf-8"))
+                       .get("sealed") or {}).get(sealed_p.name, {}).get("sha256") == _sha256_file(sealed_p),
+                  str(r_seal["sealed"])[:80])
+            # ㉗ 压缩：同一键的封口段多于 KEEP_SEALED ⇒ 压成一个（旧段删掉 + 指纹同步摘掉）
+            _reset_for_test()
+            _dc = Path(tempfile.mkdtemp(prefix="adata_log_compact_"))
+            _day = _dc / datetime.now().strftime("%Y-%m-%d")
+            _day.mkdir(parents=True, exist_ok=True)
+            os.environ["ADATA_LOG_DIR"] = str(_dc)
+            for i in range(1, KEEP_SEALED + 3):                   # 造 8 个封口段（>6）
+                (_day / ("seg-misc-%04d.jsonl" % i)).write_text(
+                    json.dumps({"schema": SCHEMA, "ts": _iso(time.time()), "level": "INFO",
+                                "logger": "夹具", "event": "msg", "msg": "压缩夹具 %d" % i,
+                                "run_id": "20261017-1200%02d-1-夹具" % i, "pid": 1, "seq": 1},
+                    ensure_ascii=False) + "\n", encoding="utf-8")
+                _seal_write_manifest(_day, ["seg-misc-%04d.jsonl" % i])
+            _rc = seal_day(_day, max_age=0)
+            _left = sorted(p.name for p in _day.glob("seg-*.jsonl"))
+            _mf = json.loads(_seal_manifest_path(_day.name).read_text(encoding="utf-8"))["sealed"]
+            check("㉗ 压缩：封口段 %d 个 ⇒ 压到 ≤%d 个（旧段删除）" % (KEEP_SEALED + 2, KEEP_SEALED),
+                  len(_left) <= KEEP_SEALED and _rc["compacted"] >= KEEP_SEALED,
+                  "剩 %s，压缩 %d" % (_left, _rc["compacted"]))
+            check("㉗ 压缩后指纹台账只剩现存的段（不留悬挂指纹）",
+                  set(_mf) == set(_left), "指纹 %s vs 现存 %s" % (sorted(_mf)[:4], _left[:4]))
+            check("㉗ 压缩后记录一条不少（8 条都在）",
+                  sum(1 for p in _day.glob("seg-*.jsonl") for _ in p.read_text(encoding="utf-8").splitlines()) == KEEP_SEALED + 2)
+            shutil.rmtree(_dc, ignore_errors=True)
+            os.environ.pop("ADATA_LOG_DIR", None)
+            check("㉒ 合并后输入段已删（不留孤儿）",
+                  not p_live.exists() and not r_seal["undeleted"], str(r_seal["undeleted"])[:80])
+            check("㉒ 已封口段里是在写时写下的全部记录（一条不少）",
+                  "在写的段" in sealed_p.read_text(encoding="utf-8"))
+            # ㉑ 写方身份自检（复核稿 O3）：路径所指与句柄所指**不是同一个文件** ⇒ 必须换段，
+            #    绝不往那个路径追加（Rust 侧 share-delete 下 rename 会成功，这条是它们的唯一防线）
+            _h = _SegmentHandler(p_live.parent, "misc", 8 << 20)
+            _ok_fresh = _h._identity_ok()
+            _h.path = p_live.parent / "seg-misc-9998.jsonl.tmp"      # 路径被换到别处（模拟句柄跟丢）
+            _ok_stale = _h._identity_ok()
+            _rec = logging.LogRecord("t", logging.INFO, __file__, 1, "msg", None, None)
+            _rec._adata = {"level": "INFO", "logger": "t", "event": "msg", "data": None,
+                           "dur_ms": None, "rc": None, "ok": None, "err": None, "chain_id": None,
+                           "quiet": True, "seq": 1}
+            _h.setFormatter(_JsonFormatter(None))
+            _h.emit(_rec)
+            check("㉑ 写方身份自检：路径≠句柄 ⇒ 换段（绝不往那个路径追加）",
+                  _ok_fresh and not _ok_stale and "seg-misc-9998" not in str(_h.path),
+                  "fresh=%s stale=%s path=%s" % (_ok_fresh, _ok_stale, getattr(_h.path, "name", None)))
+            _h.close()
+            # ㉓ 孤儿 .tmp（无人封口）必须**被报出来**（不许静默丢）
+            r_orphan = seal_day(p_live.parent, max_age=999999)
+            check("㉓ 孤儿 .tmp 显式报出（skipped_open 点名；不静默丢）",
+                  bool(r_orphan["skipped_open"]) and all(
+                      (p_live.parent / n).is_file() for n in r_orphan["skipped_open"]),
+                  "skipped=%s" % (r_orphan["skipped_open"][:3],))
+            # 复原到 **cli_root**：后面的 ⑰/⑱ 用的就是 ⑯ 那套 7 文件夹具（外层 finally 再还 keep_root）
+            os.environ["ADATA_LOG_DIR"] = str(cli_root)
+            _reset_for_test()
             t17 = _cli(["stats", "--day", "2026-10-15"])
             check("⑰ stats --day 能取指定历史日（该日行 + 总数 + 失败计数）",
                   "2026-10-15" in t17 and "总数 7" in t17 and "失败" in t17, (t17.splitlines() or [""])[0])

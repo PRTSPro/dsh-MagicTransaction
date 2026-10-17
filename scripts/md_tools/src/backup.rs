@@ -91,13 +91,16 @@ const EXCLUDE_PREFIXES: &[&str] = &[
     "parquet_v2_test",         // 测试事实层
     "mirror",                  // 指标只读镜像（2026-09-29 已退役删除；条目保留以防再被建出）
     "apps/sim_train_rs/tests/fixtures/work", // Rust 端测试现场（journal/lock/seed 运行产物，可重建）
-    // 🔴 2026-10-15（老板批 b，原话「按照你推荐的来 a+b」）：`logs/**` 进此表 ⇒ **任何档都不进**。
-    //    起因：单份快照 **207,866 文件**跑不完（78 分钟才 8.8%），其中 `logs/` 占 **26,411**，
-    //    而它是**过程性资产**（统一日志 jsonl，价值低于"快照能跑完"）。实测 21:07~22:59
-    //    连出 6 份 `_COMPLETE=False` 的快照、3 个 backup 进程并发 ⇒ 备份实质停摆。
-    //    ⚠️ 代价（明示）：**日志不再有快照副本** —— 恢复时 `logs/` 为空（判据/查询不受影响，
-    //    它们只读在役目录）。若要找回历史日志，只能靠当时导出的文件。
-    "logs",
+    // 🔴 2026-10-17（分段不可变日志落地，老板令「小文件太多，要优雅解决」）：`logs/**` **重新进档**。
+    //    历史：2026-10-15 老板批 b 把 `logs/**` 放进本表（任何档都不进）—— 当时单份快照
+    //    **207,866 文件**跑不完（78 分钟才 8.8%），其中 `logs/` 占 **26,411** 个「一次进程运行一个」的小文件；
+    //    代价写死为「恢复时 logs 为空」。
+    //    现口径：写侧改**分段不可变**（`seg-<key>-<NNNN>.jsonl` 一经封口就不再改 ⇒ 天然可硬链接），
+    //    单日文件数 3.9k~15.6k → ≤20 ⇒ 每份快照为 logs 新增的硬链接 <100，代价可忽略。
+    //    安全性来自**不可变性**（判据 = 门禁 L10：已封口段被改写即判红），不是靠「反正是日志」。
+    //    ⚠️ 边界（见 always_copy 与 skip_in_backup）：只有**已封口段**可硬链接；在写 `.tmp` **跳过**
+    //    （半截段不进快照）；`_seal/**`、`.ops_*` 等就地改写文件实拷。在写段不在快照里 ⇒
+    //    恢复后当天的日志可能缺最后一截（已写进文档）。
     // ⚠ 2026-09-29 修正：ducklake_ind / ducklake_bt 曾误列于此 —— 本列表是"任何档都不进"，
     //   导致 full 档名不副实（dry-run 与 light 同值）。现两个 lake 一律**随 light 档走**：
     //   bt 静态冻结（文件不再改写 → 首拷后全走硬链接，零增量）；
@@ -405,6 +408,51 @@ fn is_excluded(rel: &str) -> bool {
         .any(|p| rel == *p || rel.starts_with(&format!("{p}/")))
 }
 
+/// 已封口段：`logs/<day>/seg-<key>-<NNNN>.jsonl`（**不含** `.tmp`；与 `scripts/v2/日志.py` 的
+/// `SEG_NAME_RE` 同口径）。这是 logs 下**唯一**可硬链接的形态 —— 判据是「封口后不再改」，
+/// 不是「它是个 .jsonl」。
+fn is_sealed_segment(rel: &str) -> bool {
+    if !rel.starts_with("logs/") {
+        return false;
+    }
+    let name = rel.rsplit(['/', '\\']).next().unwrap_or("");
+    let Some(rest) = name.strip_prefix("seg-") else {
+        return false;
+    };
+    let Some(body) = rest.strip_suffix(".jsonl") else {
+        return false;
+    };
+    let Some(i) = body.rfind('-') else {
+        return false;
+    };
+    let seq = &body[i + 1..];
+    seq.len() == 4 && seq.chars().all(|c| c.is_ascii_digit())
+}
+
+/// 快照**跳过**的文件（不进快照、连字节都不拷）：日志的**在写段** `*.jsonl.tmp`。
+///
+/// 为什么跳过而不是实拷：`.tmp` 正在被写入 ⇒ 快照里会出现**半截段**（读者/判据没法用）；
+/// 它迟早被封口成 `.jsonl`、由下一份快照正常纳入 ⇒ 代价只是「当天最后一截日志不在快照里」，
+/// 比拷半截干净。**跳过必须被计数**（`skipped_inflight`），不许静默。
+///
+/// 口径（2026-10-17 定）：logs 下**只**纳入 ① 已封口段（可硬链接）② `_seal/*.json` 指纹 ③ `.ops_*` 状态 ④ README；
+/// 其余（旧的 `<run_id>.jsonl` 与 `.N` 后备、在写 `.tmp`）**一律跳过**。
+///
+/// 🔴 为什么连旧布局也跳过（而不是"既然进档了就都进"）：迁移前的 `logs/` 有 **4.5 万+ 个小文件**，
+/// 把它们塞进快照正是 2026-10-15 那次「78 分钟才 8.8%、备份停摆」的成因；而它们在 2026-10-15~10-17 的
+/// 口径下**本来就不进档**（老板批 b）⇒ 跳过**不比之前差**，历史仍可在在役目录里原样读。
+/// 代价明示：恢复后 logs 里是**封口段 + 指纹**，没有迁移前的旧文件（要那些只能靠旧快照/在役目录）。
+fn skip_in_backup(rel: &str) -> bool {
+    if !rel.starts_with("logs/") {
+        return false;
+    }
+    let name = rel.rsplit(['/', '\\']).next().unwrap_or("");
+    if name == "README.md" || rel.starts_with("logs/_seal/") || name.starts_with(".ops_") {
+        return false; // 指纹台账 / 台账状态 / 资产说明：小文件，实拷
+    }
+    !is_sealed_segment(rel)
+}
+
 fn ext_of(rel: &str) -> &str {
     rel.rsplit_once('.').map(|(_, e)| e).unwrap_or("")
 }
@@ -427,11 +475,13 @@ fn always_copy(rel: &str, size: u64) -> bool {
     if rel.starts_with("_state/") && matches!(e, "json" | "log" | "txt" | "csv") {
         return true;
     }
-    // logs/**（2026-10-12 统一日志系统）：单次运行的 .jsonl 边跑边追加（进程存活期持续 append），
-    // 与 _state/** 同理 —— (size, mtime) 对它是"未变"的弱证据，一律实拷。
-    // 代价受保留策略约束（30 天 / 总量 2 GB，见 .agents\docs\日志系统.md §3）。
+    // logs/**（2026-10-17 分段不可变日志定稿）：**只有已封口段**（`seg-<key>-<NNNN>.jsonl`）可硬链接 ——
+    // 它由 `.tmp` + fsync + rename 产生（新 inode），封口后一个字节都不改（门禁 L10 的机械保证）。
+    // 其余一律实拷：`.jsonl.tmp`（在写，且被 skip_in_backup 直接跳过）、旧的 `<run_id>.jsonl`
+    // （进程存活期持续 append + 轮转 .1/.2 = 就地改写）、`_seal/*.json`（封口指纹，读改写）、
+    // `logs/.ops_*.json`（回看台账状态，读改写）。
     if rel.starts_with("logs/") {
-        return true;
+        return !is_sealed_segment(rel);
     }
     // dsh_sessions/**（2026-10-12 回看模块的会话归档资产）：对话/轨迹是**就地重写**型
     // （open(w) 截断重写同一 inode；索引/状态每次采集都重写）—— 硬链接会让旧快照跟着变，
@@ -458,6 +508,9 @@ struct Plan {
     items: Vec<Item>,
     dirs: u64,
     skipped_big: Vec<Value>,
+    /// 日志在写段（`logs/**/*.jsonl.tmp`）：跳过但**必须计数上报**（2026-10-17）
+    skipped_inflight: Vec<Value>,
+    skipped_inflight_n: u64,
     unreadable: Vec<String>,
     symlinks: Vec<String>,
 }
@@ -670,6 +723,20 @@ fn walk(dir: &Path, rel: &str, tier: &str, prev: Option<&Path>, plan: &mut Plan)
             continue;
         }
         let size = md.len();
+        // 在写段（logs/**/*.jsonl.tmp）**跳过**：半截段不进快照；跳过计数进 skipped_inflight（可见）
+        if skip_in_backup(&child_rel) {
+            // ⚠️ 计数**必须**给（跳过不许静默），但清单**只留前 50 条**：迁移前的旧日志有 4.5 万+ 个文件，
+            // 全塞进清单会让 manifest 涨到几 MB（清单是快照的一部分，读它的工具都会变慢）。
+            plan.skipped_inflight_n += 1;
+            if plan.skipped_inflight.len() < 50 {
+                plan.skipped_inflight.push(json!({
+                    "path": child_rel,
+                    "bytes": size,
+                    "note": "日志非已封口段（在写 .tmp / 迁移前旧布局）⇒ 跳过；封口段由下一份快照纳入",
+                }));
+            }
+            continue;
+        }
         // light 档跳过三大可重建库，只记指纹（恢复时据此重建）
         if tier == "light" && BIG_DBS.contains(&child_rel.as_str()) {
             plan.skipped_big.push(json!({
@@ -1496,6 +1563,8 @@ pub fn cmd_snapshot(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         items: Vec::new(),
         dirs: 0,
         skipped_big: Vec::new(),
+        skipped_inflight: Vec::new(),
+        skipped_inflight_n: 0,
         unreadable: Vec::new(),
         symlinks: Vec::new(),
     };
@@ -1588,7 +1657,8 @@ pub fn cmd_snapshot(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     &json!({
                         "dry_run": true, "tier": a.tier, "files": plan.items.len(),
                         "bytes_total": plan.bytes_total(), "bytes_copy": need,
-                        "skipped_big": plan.skipped_big, "would_prune": pruned,
+                        "skipped_big": plan.skipped_big, "skipped_inflight": plan.skipped_inflight,
+        "skipped_inflight_n": plan.skipped_inflight_n, "would_prune": pruned,
                     })
                 )
             );
@@ -1864,6 +1934,8 @@ pub fn cmd_snapshot(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "git_head": git_head,
         "excluded_dirs": EXCLUDE_PREFIXES,
         "skipped_big_dbs": plan.skipped_big,
+        "skipped_inflight": plan.skipped_inflight,
+        "skipped_inflight_n": plan.skipped_inflight_n,
         "unreadable": plan.unreadable,
         "symlinks_skipped": plan.symlinks,
         "restore": "把 <快照>/repo/* 回拷到 E:/A-data 即为该时刻整仓（七个 lake 全在 light 档内，无需重建）；skipped_big_dbs 现为空",
@@ -3926,7 +3998,11 @@ mod tests {
             ("parquet_v2/raw/crypto", "raw", false),
             ("parquet_v2/raw/ann", "raw", true),
             ("ducklake", "raw", true),
+            // ⚠️ raw 档是「**只进** RAW_TIER 及其祖先」⇒ logs 在 raw 档里**本来就被跳过**
+            //（与 EXCLUDE 无关；2026-10-17 logs 重新进档只影响 light/full）
             ("logs", "raw", true),
+            ("logs", "light", false),
+            ("logs", "full", false),
             // 主档：跳"在 RAW_TIER 内"的，但祖先照进（否则到不了兄弟目录 raw/ann）
             ("parquet_v2", "light", false),
             ("parquet_v2/raw", "light", false),
@@ -3942,11 +4018,31 @@ mod tests {
             );
         }
 
-        // `logs` 任何档都不进（老板批 b）
-        assert!(is_excluded("logs"));
-        assert!(is_excluded(
+        // 🔴 2026-10-17：logs **重新进档**（分段不可变之后）—— 断言反过来：不再被排除
+        assert!(!is_excluded("logs"));
+        assert!(!is_excluded(
             "logs/2026-10-15/20261015-230004-1-日更机械.jsonl"
         ));
+        // 但**只有已封口段**可硬链接；在写段跳过；旧布局/指纹/台账状态一律实拷（就地改写）
+        assert!(is_sealed_segment("logs/2026-10-17/seg-misc-0001.jsonl"));
+        assert!(is_sealed_segment("logs/2026-10-17/seg-chain-日更机械-0012.jsonl"));
+        assert!(!is_sealed_segment("logs/2026-10-17/seg-misc-0001.jsonl.tmp"));
+        assert!(!is_sealed_segment("logs/2026-10-17/20261017-101010-1-x.jsonl"));
+        assert!(!is_sealed_segment("logs/_seal/2026-10-17.json"));
+        assert!(!is_sealed_segment("ducklake/seg-misc-0001.jsonl"));
+        assert!(!always_copy("logs/2026-10-17/seg-misc-0001.jsonl", 12345));
+        assert!(always_copy("logs/2026-10-17/seg-misc-0001.jsonl.tmp", 10));
+        assert!(always_copy("logs/2026-10-17/20261017-101010-1-x.jsonl", 10));
+        assert!(always_copy("logs/_seal/2026-10-17.json", 900));
+        assert!(always_copy("logs/.ops_state.json", 900));
+        assert!(skip_in_backup("logs/2026-10-17/seg-misc-0001.jsonl.tmp"));
+        assert!(!skip_in_backup("logs/2026-10-17/seg-misc-0001.jsonl"));
+        assert!(!skip_in_backup("logs/.ops_seen.json"));
+        // 迁移前的旧布局**不进快照**（4.5 万个小文件 = 2026-10-15 备份停摆的成因；原口径本就不进档）
+        assert!(skip_in_backup("logs/2026-10-16/20261016-101010-1-x.jsonl"));
+        assert!(skip_in_backup("logs/2026-10-16/20261016-101010-1-x.jsonl.1"));
+        assert!(!skip_in_backup("logs/README.md"));
+        assert!(!skip_in_backup("logs/_seal/2026-10-17.json"));
         // 反向：别把 `logs_old` 这类前缀误伤（EXCLUDE_PREFIXES 是"等于或带 /"）
         assert!(!is_excluded("logs_old"));
     }
@@ -4092,6 +4188,8 @@ mod tests {
             items: Vec::new(),
             dirs: 0,
             skipped_big: Vec::new(),
+        skipped_inflight: Vec::new(),
+        skipped_inflight_n: 0,
             unreadable: Vec::new(),
             symlinks: Vec::new(),
         };
@@ -4119,6 +4217,8 @@ mod tests {
             items: Vec::new(),
             dirs: 0,
             skipped_big: Vec::new(),
+        skipped_inflight: Vec::new(),
+        skipped_inflight_n: 0,
             unreadable: Vec::new(),
             symlinks: Vec::new(),
         };
