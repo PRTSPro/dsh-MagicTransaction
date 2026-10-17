@@ -21,21 +21,23 @@ whenToUse: "当用户说「查日志/看日志/今天日更跑到哪一步/为�
 
 | 命令 | 用途 | data 关键字段 |
 |:--|:--|:--|
-| `日志.py list --days N [--day D] [--command C]` | 运行清单（rc/耗时/级别计数/体积） | n, runs[{run_id,command,rc,finished,ms,levels,bytes}] |
-| `日志.py tail latest|-n N [--level L]` | 某次运行的尾部事件（**排障主入口**） | run_id, n, events[] |
-| `日志.py stats --days N` | 按天/命令/级别汇总 + **失败(rc≠0) / 未收尾** 清单 | by_day, by_command, by_level, failed[], unfinished[] |
+| `日志.py list --days N [--day D] [--command C] [--limit L] [--max-files N]` | 运行清单（rc/耗时/级别计数/体积） | **n_scanned, n_runs_total, truncated, stop_reason, per_day[]**, runs[{run_id,command,rc,finished,ms,levels,bytes}] |
+| `日志.py tail latest\|<run_id> [-n N] [--level L]` | 某次运行的尾部事件（**排障主入口**） | run_id, n, events[] |
+| `日志.py stats --days N [--day D] [--max-files N]` | 按天/命令/级别汇总 + **失败(rc≠0) / 未收尾** 清单（`--day` 可查**指定历史日**） | by_day[{day,runs,n_error,failed[],unfinished[],complete}], by_command, by_level + 同上读数 |
 | `日志.py grep PATTERN --days N` | 正则检索消息/事件/结构化字段 | pattern, n, hits[] |
 | `日志.py prune --keep-days 30 [--yes]` | 保留剪枝（**默认 dry-run**） | deleted[], kept, bytes_before/after |
 | `日志.py path` | 打印落盘根/今日目录（脚本里取路径用） | dir, today, files, bytes |
-| `操作台账.py list|stats [--days N] [--errors] [--source dsh\|human\|wrapped]` | **操作台账**：人对本项目的操作 + 结果（脚本之外的也记） | n, ops[{op_ts,tool,ok,dur_ms,args,result}], by_tool |
-| `操作台账.py run -- <命令>` | 临时包一层：rc/耗时/输出尾/**产物变更**全记 | rc, dur_ms, artifacts |
-| `操作台账.py hook install\|status` | 被动采集的 Windows 计划任务（每 30 分钟 ingest） | registered, next_run |
+| `回看.py list\|stats [--days N] [--errors] [--source dsh\|human\|wrapped]` | **操作台账**：人对本项目的操作 + 结果（脚本之外的也记） | n, ops[{op_ts,tool,ok,dur_ms,args,result}], by_tool, **scan** |
+| `回看.py run -- <命令>` / `hook install\|status` | 临时包一层（rc/耗时/输出尾/**产物变更**全记） / 被动采集计划任务（每 30 分钟 ingest） | rc, dur_ms, artifacts / registered, next_run |
 
 - 全部子命令 `--json` 走 envelope（追加在 stdout 末行）；退出码 0/1/2/3；
   `--keep-days 0` 显式 `bad_args`（防静默清空历史）；
 - **排障顺序**：`stats`（有没有失败/未收尾）→ `tail <run_id>`（尾部 30 条）→ `grep 关键词`。
-- 🔴 **会话有「模式」了**（dev 开发 / prod 生产；来源 = `agent-preset/selected` 事件，**不是** `session.agentPreset`）：
-  `回看.py sessions --preset prod|dev` 按模式过滤；**未记录的老会话显示 `?`，不许猜** —— 见 `references\回看模块.md` §2.1。
+- 🔴 **读数三件套**（2026-10-17 起，缺陷单 DEF-20261017-01）：表头一律 `总数 M / 已读 K/M / 截断：是|否`；
+  **别把 `已读` 当总数**，看到 `截断：是` ⇒ 那次统计**只是下界** ⇒ `--day <D>` 读全或 `--max-files N` 提高上限。
+  口径/stop_reason 三态/环境开关 → **`references\读数与量程.md`**。
+- 🔴 **会话有「模式」了**（来源 = `agent-preset/selected` 事件，**不是** `session.agentPreset`）：
+  `回看.py sessions --preset prod|dev`；**未记录的老会话显示 `?`，不许猜** —— 见 `references\回看模块.md` §2.1。
 
 ## 3. 判读口径（别误读）
 
@@ -46,9 +48,11 @@ whenToUse: "当用户说「查日志/看日志/今天日更跑到哪一步/为�
 | `rc≠0` | 业务失败/用法错误/内部错误（CLI 规范 §2） | 按 rc 语义处置，别只看日志 |
 | `WARN` 记录 | 不阻断（如"未调 done"、"人读行达上限"） | 逐条看，不整片忽略 |
 | `E`（ERROR/CRITICAL 计数） | 有 error 事件（含未捕获异常栈） | `grep --level ERROR` 或 `tail` |
+| 表头 `截断：是` | 读窗口撞上 `--max-files` 上限 ⇒ **那次的失败/未收尾/级别计数只是下界** | `--day <D>` 单天读全 / `--max-files` 提高上限；别拿它下结论 |
+| 表头 `截断：否（…按需读…）` | `list` 只解析了显示所需的 `--limit` 行（顺序=新→旧，行集与全量一致） | 正常；要全窗口读数用 `stats` |
 
-> ⚠️ **"未收尾"是重要信号不是噪声**：修这类误报要修**根因**（漏接 done / 惰性建立日志），
-> 不许把判据放宽 —— 长期误报会训练人忽略告警。
+> ⚠️ **"未收尾"是重要信号不是噪声**：修这类误报要修**根因**（漏接 done / 惰性建立日志），不许把判据放宽 —— 长期误报会训练人忽略告警。
+> ⚠️ **"读数"同理**：不许把 `已读`/上限/预筛结果当分母（DEF-20261017-01 就是这么漏掉 41.5% 的）—— 读侧优化可以，但**必须把分母一起报出来**。
 
 ## 4. 接入配方（新脚本照抄）
 
@@ -58,7 +62,6 @@ import sys; sys.path.insert(0, r"E:\A-data\scripts\v2")
 from 日志 import setup as _日志setup
 _LOG = _日志setup("公告日更")        # 模块级！见下方陷阱①
 log = _LOG.info                    # 旧 log("...") 调用点原样可用（__call__ 也行）
-...
 with _LOG.step("③ 复权入库"):        # step.start / step.finish(+dur_ms/ok)，失败自动记 err.tb
     ...
 raise SystemExit(_LOG.run(main))   # rc 落账（覆盖正常返回 / 内部 sys.exit / 未捕获异常）
@@ -76,7 +79,8 @@ raise SystemExit(_LOG.run(main))   # rc 落账（覆盖正常返回 / 内部 sys
 1. **`sys.exit(main())` 先解析 `sys.exit`、再调用 `main()`** ⇒ 惰性建立日志的模块解析到的是
    **内建 exit**，补丁装了却永不触发（症状：那些脚本永远"未收尾"）。⇒ **必须模块级建立**。
 2. **`RotatingFileHandler.shouldRollover()` 会二次调用 `format()`** ⇒ `seq` 不能在 formatter 里分配
-   （实测跳号 `1,3,5,…`），内核已在 `_emit` 里分配（改内核时别挪回去）。
+   （实测跳号 `1,3,5,…`），内核已在 `_emit` 里分配（别挪回去）。⇒ 推论：**并发下文件顺序 ≠ seq 顺序**
+   （契约只保证 `seq` 是 1..N 的排列）—— 判据一律 `sorted(seqs) == 1..N`（2026-10-17 实测：按"文件内递增"断言会 2~4/8 轮假红）。
 
 ## 5. 保留、快照与判据
 
@@ -84,8 +88,8 @@ raise SystemExit(_LOG.run(main))   # rc 落账（覆盖正常返回 / 内部 sys
   今日目录与 **30 分钟内改过**的文件永不删；日更/夜间复核可顺手 `日志.py prune --yes`。
 - **日志进 G 盘快照**（用户 2026-10-12 定）：`backup.rs::always_copy` 已把 `logs/**` 钉成**实拷**
   —— 追加写文件若与旧快照共享 inode，快照会随后续写入一起长（= 快照被改写）。
-- 门禁「日志域质检」L1~L7（布局字段/完整性 seq/接入覆盖/脱敏/保留/跨语言同构/**未收尾**）：每条都有
-  必然失败的负例（`日志质检.py --self-test`）；红了的修法就在判据输出里（哪条、哪个文件、哪一行）。
+- 门禁「日志域质检」L1~L8（布局字段/完整性 seq/接入覆盖/脱敏/保留/跨语言同构/**未收尾**/**仪器量程**）：每条都有必然失败的负例
+  （`日志质检.py --self-test`，**41 例**）；红了的修法就在判据输出里。**L8** = 当日 run 文件数 > `日志.py` 默认上限 ⇒ 红（那天读数会被截断）；窗口累计超 ⇒ WARN。
 
 ## 6. 环境开关（Python / Rust 同名同义）
 
@@ -96,25 +100,21 @@ raise SystemExit(_LOG.run(main))   # rc 落账（覆盖正常返回 / 内部 sys
 | `ADATA_LOG_DIR` | E:\A-data\logs | 落盘根（**测试务必换成临时目录**） |
 | `ADATA_LOG_CONSOLE` | 1 | 0 = 静默 console（仍落盘） |
 | `ADATA_LOG_SECRETS` | — | 逗号分隔字面量，出现即打码（≥8 字符才登记） |
+| `ADATA_LOG_MAX_FILES` | 50000 | **读窗口上限**（`日志.py` 扫描；只影响读侧，不影响落盘）。非法值回落默认；`--max-files` 优先。 |
 | `ADATA_RUN_ID` / `ADATA_CHAIN_ID` | — | 显式 run_id（复跑对拍）/ 跨进程链路号 |
 
 ## 7. 回看模块 `回看.py`（会话归档 + 操作台账 + 四维度复盘，2026-10-12）
 
-> 用户要求：① 日志系统要**被动运行**（操作与结果都留账）；② 与 DSH 会话挖掘（原 `dsh-session-miner`）
-> 合并成一个模块；③ **只收 E:\A-data 一个工作区**；④ 会话数据是**资产** ⇒ 落仓库根 `dsh_sessions\`。
+> 用户要求：① 日志系统要**被动运行**（操作与结果都留账）；② 与 DSH 会话挖掘（原 `dsh-session-miner`）合并成一个模块；③ **只收 E:\A-data 一个工作区**；④ 会话数据是**资产** ⇒ 落仓库根 `dsh_sessions\`。
 
 | 子命令 | 用途 |
 |:--|:--|
 | `ingest` / `索引` | 采集（会话归档 + 操作台账 + PS 历史 + 重建索引） / 只重建 `索引.md/.json` |
-| `list\|stats` / `sessions\|show <sid>` | 操作流水（含失败+结果尾，`--errors` 只看失败） / 会话清单与单段会话 |
+| `list\|stats` / `sessions\|show <sid>` | 操作流水（含失败+结果尾，`--errors` 只看失败；表头带 `日志账本 总数X（已读Y/X）`） / 会话清单与单段会话 |
 | `分析` / `run -- <cmd>` / `hook install\|status` | 四维度复盘 / 兜底包装（rc+产物变更） / 被动触发（计划任务 30 分钟） |
 
 - **资产** = 仓库根 `dsh_sessions\`（对话/轨迹/状态/索引/分析报告）；**入 G 盘快照、不入 git**（除 README）；
-  🔴 **只收 E:\A-data 这一个工作区**（源目录按工作区编码 + 逐会话 `cwd` 纵深防御，非本工作区的段跳过并
-  计数 `sessions_foreign`）。台账来源：DSH 轨迹 `tool/ptc-dispatch`（自带结果文本+isError+耗时）·
-  PSReadLine 手工命令 · 已接入脚本的 `run.*`。**细节 → `references\回看模块.md`**。
-- **每日复盘不在本技能范围内**（2026-10-14 起独立成技能）：`复盘.py` 分开发/生产两模式复盘一天的工作 +
-  找自己的错 + 模块/技能/预设/harness 四面体检 + 改进台账闭环 ⇒ 见技能 **`daily-review`** 与
-  `.agents\docs\复盘日报.md`。本技能只管"回看模块"（会话归档 + 操作台账 + 四维度复盘）。
-数据层日更与 status → `data-cli`；备份/快照/恢复 → `backup-cli`；
-改本技能后跑 `python scripts\v2\质检\技能体检.py` 再 `--sync`（frontmatter 一律单引号/无反斜杠）。
+  🔴 **只收 E:\A-data 这一个工作区**（源目录按工作区编码 + 逐会话 `cwd` 纵深防御，非本工作区的段跳过并计数 `sessions_foreign`）。
+  台账来源：DSH 轨迹 `tool/ptc-dispatch`（自带结果文本+isError+耗时）· PSReadLine 手工命令 · 已接入脚本的 `run.*`。**细节 → `references\回看模块.md`**。
+- **每日复盘不在本技能范围内**（2026-10-14 起独立成技能 `daily-review`）。数据层日更与 status → `data-cli`；备份/快照/恢复 → `backup-cli`；
+  改本技能后跑 `python scripts\v2\质检\技能体检.py` 再 `--sync`（frontmatter 一律单引号/无反斜杠）。

@@ -536,13 +536,27 @@ def cmd_分析(a) -> int:
 
 # ---------------------------------------------------------------- 查询
 def _collect_ops(days: int):
+    """→ (ops, scan)。`scan` = `日志.iter_runs` 的 **RunList**（带 已读/总数/截断）。
+
+    ⚠️ 必须把 scan 交出去并打印（缺陷单 DEF-20261017-01 的同类）：台账是"人对本项目做过什么"的账本，
+    静默截断 = **有人做过的事看不见**。旧版这里直接吞掉上限，看起来像"那几天没操作"。
+    """
     ops = []
-    for r in LOG.iter_runs(days=days):
+    scan = LOG.iter_runs(days=days)
+    for r in scan:
         for e in LOG.read_events(r):
             if str(e.get("event", "")).startswith(OPS_PREFIX):
                 e["_run_id"] = r.run_id
                 ops.append(e)
-    return ops
+    return ops, scan
+
+
+def _scan_note(scan) -> list:
+    """截断告警（人读 + --json 都带）—— 不截断时返回空。"""
+    if scan is None or not getattr(scan, "truncated", False):
+        return []
+    return ["⚠ 台账窗口被上限截断：%s —— 更早的操作**没读到**（不是没发生）；"
+            "提高 ADATA_LOG_MAX_FILES 或分天跑" % scan.coverage()]
 
 
 def _seed_seen(days: int = 7) -> set:
@@ -550,9 +564,14 @@ def _seed_seen(days: int = 7) -> set:
 
     2026-10-12 实测踩过：seen 是空集时 --full 回补会把同一批操作再写一次（查询侧去重只救了人读视图，
     文件体积照样翻倍）。故 SEEN 缺失/为空时先播种。
+    2026-10-17（DEF-20261017-01）：播种窗口本身被上限截断时**必须吭声** —— 静默截断会让旧操作
+    漏进 seen，等价于把上面那条 bug 重新放回来（只是更隐蔽）。
     """
     seen = set()
-    for r in LOG.iter_runs(days=days):
+    scan = LOG.iter_runs(days=days)
+    for note in _scan_note(scan):
+        print(note, file=sys.stderr)
+    for r in scan:
         for e in LOG.read_events(r):
             if e.get("event") != "op.call":
                 continue
@@ -583,7 +602,8 @@ def _op_time(e) -> str:
 
 
 def cmd_list(a) -> int:
-    ops = _dedup([e for e in _collect_ops(a.days)
+    _ops, scan = _collect_ops(a.days)
+    ops = _dedup([e for e in _ops
                   if e.get("event") in ("op.call", "op.human", "op.run")])
     cutoff = (datetime.now(LOG.CST) - timedelta(days=a.days)).isoformat()
     ops = [e for e in ops if _op_time(e) >= cutoff]
@@ -597,7 +617,10 @@ def cmd_list(a) -> int:
     total = len(ops)
     ops = ops[: a.limit]
     if not a.json:
-        print("操作台账：窗口 %d 天    命中 %d 条（显示前 %d）" % (a.days, total, len(ops)))
+        print("操作台账：窗口 %d 天    命中 %d 条（显示前 %d）    日志账本 %s"
+              % (a.days, total, len(ops), scan.coverage()))
+        for note in _scan_note(scan):
+            print("  " + note)
         rows = []
         for e in ops:
             d = e.get("data") or {}
@@ -609,12 +632,13 @@ def cmd_list(a) -> int:
                           ("耗时ms", True), ("操作/摘要", False)], rows))
     if a.json:
         _env("ops list", True, {"days": a.days, "n": total, "shown": len(ops),
+                                "scan": scan.as_dict(), "scan_warnings": _scan_note(scan),
                                 "ops": [{k: v for k, v in e.items() if k != "_run_id"} for e in ops]})
     return 0
 
 
 def cmd_stats(a) -> int:
-    ops = _collect_ops(a.days)
+    ops, scan = _collect_ops(a.days)
     calls = _dedup([e for e in ops if e.get("event") in ("op.call", "op.human", "op.run")])
     cutoff = (datetime.now(LOG.CST) - timedelta(days=a.days)).isoformat()
     calls = [e for e in calls if _op_time(e) >= cutoff]
@@ -644,8 +668,10 @@ def cmd_stats(a) -> int:
         except Exception:                                             # noqa: BLE001
             pass
     if not a.json:
-        print("操作台账：窗口 %d 天    操作 %d 条    最新一条 %s（%s 小时前）"
-              % (a.days, len(calls), newest or "-", lag_h if lag_h is not None else "-"))
+        print("操作台账：窗口 %d 天    操作 %d 条    最新一条 %s（%s 小时前）    日志账本 %s"
+              % (a.days, len(calls), newest or "-", lag_h if lag_h is not None else "-", scan.coverage()))
+        for note in _scan_note(scan):
+            print("  " + note)
         if by_src:
             print("  来源：" + "  ".join("%s=%d" % kv for kv in sorted(by_src.items(), key=lambda x: -x[1])))
         if by_day:
@@ -666,6 +692,7 @@ def cmd_stats(a) -> int:
         _env("ops stats", True, {"days": a.days, "n_ops": len(calls), "by_source": by_src,
                                  "by_day": by_day, "by_tool": sorted(by_tool.values(), key=lambda x: -x["n"]),
                                  "fails": fails[:50], "newest_op": newest, "lag_hours": lag_h,
+                                 "scan": scan.as_dict(), "scan_warnings": _scan_note(scan),
                                  "last_ingest": (str(ingests[-1].get("msg")) if ingests else None)})
     return 0
 

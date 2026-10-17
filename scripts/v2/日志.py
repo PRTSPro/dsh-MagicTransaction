@@ -29,12 +29,21 @@ rc 几、多久、为什么失败"只能靠人回忆。本模块把这件事一�
 查询：python scripts\v2\日志.py list|tail|stats|grep|prune|path [--json]
 （人读表按显示宽度对齐；--json 走 CLI 接口规范 schema=1 envelope，追加在 stdout 末行）
 
-自检：python scripts\v2\日志.py --self-test（12 项，含"必然失败"的负例；
-真实 logs\ 目录不动——全程用临时目录 + 环境变量还原）
+★ 扫描上限与"已读/总数"（缺陷单 DEF-20261017-01）：读窗口有上限（防内存，缺省 50000 个文件，
+  可用 `--max-files` 或 ADATA_LOG_MAX_FILES 调），但**总数不与读取解耦** —— 人读表头一律打印
+  `总数 M    已读 K/M    截断：是/否`（`--json` 里是 n_scanned/n_runs_total/truncated/max_files）。
+  旧版到顶即静默停下、表头把上限 4000 印成总数（2026-10-15 真值 6838，漏 41.5%）—— 不许回退。
+
+常用开关：`--days N`（缺省 7）= **最近 N 天**；`--day D`（list/stats）= **指定某一天**（含历史日）；
+  `--max-files N`（list/tail/stats/grep）= 本次最多解析几个 run 文件（0/负数/超 20 万 ⇒ bad_args）。
+
+自检：python scripts\v2\日志.py --self-test（含"必然失败"的负例；真实 logs\ 目录不动
+      ——全程用临时目录 + 环境变量还原）
 """
 from __future__ import annotations
 
 import atexit
+import contextlib
 import io
 import itertools
 import json
@@ -60,6 +69,20 @@ DEFAULT_MAX_MB = 50.0
 DEFAULT_KEEP_DAYS = 30
 DEFAULT_TOTAL_GB = 2.0
 INFLIGHT_GUARD_S = 1800                          # prune 护栏：30 分钟内改过的文件（在跑的 run）不删
+
+# ---------------------------------------------------------------- 扫描上限（缺陷单 DEF-20261017-01）
+#: 单次读取最多解析多少个 run 文件。**这是防内存/防长任务的帽子，不许删**（AGENTS 红线：内存 ≤85%）；
+#: 但**必须显式报数**：总数从目录列名便宜地算（0.08s / 6 天），实际读了几个、有没有到顶，
+#: 一律随读数一起给出（`RunList`）—— 旧版到顶即 `return`、表头把上限当总数（10-15 真值 6838，漏 41.5%）。
+#: 4000 → 50000 的依据（本机实测 2026-10-17）：解析一个 run 文件 ≈ 2.7ms、tracemalloc 峰值 ≈ 10.8MB/6838 文件
+#: （logs\2026-10-15 全量 18.4s 冷 / 3.8s 热）；**现网整个 7 天窗口 = 44436 个文件 / 113.6MB**
+#: ⇒ 50000 覆盖"现有全部数据一次性读全"（≈30s 热 / ~70MB），同时仍是**硬帽子**
+#: （体积再涨 10 倍就会撞上并**显式报截断**，而不会静默漏）。单日读全由 `--day` 保证（现网最大单日 15559）。
+DEFAULT_MAX_FILES = 50000
+#: 上限的**上界**：`--max-files` 超过它一律 bad_args —— 不给"事实上的无界扫描"留口子（fail-closed）。
+MAX_FILES_CEILING = 200000
+#: 上限的环境开关（与 ADATA_LOG* 同族，非法值回落默认、不报错）
+ENV_MAX_FILES = "ADATA_LOG_MAX_FILES"
 
 # ---------------------------------------------------------------- 脱敏（契约 §2.5）
 # 只按键名 + 显式字面量判，不做"长十六进制一律打码"的启发式 ——
@@ -178,6 +201,33 @@ def _env_float(name: str, default: float) -> float:
         return v if v > 0 else default
     except Exception:                                            # noqa: BLE001
         return default
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        v = int(str(os.environ.get(name, "") or default).strip())
+        return v if v > 0 else default
+    except Exception:                                            # noqa: BLE001
+        return default
+
+
+def resolve_max_files(value=None) -> int:
+    """生效的扫描上限：显式值 > `ADATA_LOG_MAX_FILES` > `DEFAULT_MAX_FILES`。
+
+    非法一律**抛 ValueError**（CLI 转 bad_args rc=2）—— 含 0/负数：**"0 = 不限"这种口子不开**，
+    否则"提高上限"会退化成"没有上限"（正是这条缺陷单要防的静默形态）。
+    """
+    if value is None or value == "":
+        return _env_int(ENV_MAX_FILES, DEFAULT_MAX_FILES)
+    try:
+        n = int(str(value).strip())
+    except Exception:                                            # noqa: BLE001
+        raise ValueError("必须是正整数，收到 %r" % (value,))
+    if n < 1:
+        raise ValueError("必须 ≥1（0/负数不是「不限」—— 无界扫描不允许），收到 %r" % (value,))
+    if n > MAX_FILES_CEILING:
+        raise ValueError("超过上界 %d（防无界扫描；要读更早的日子请分天用 --day）" % MAX_FILES_CEILING)
+    return n
 
 
 def _norm_level(value) -> str:
@@ -808,9 +858,103 @@ def _day_dirs(days: int = 7, day=None, root=None):
     return out[: max(1, days)]
 
 
-def iter_runs(days: int = 7, day=None, command=None, root=None, max_files: int = 4000):
-    out = []
-    n_files = 0
+class RunList(list):
+    """`iter_runs()` 的返回：**既是 list（向后兼容）**，又把「读到多少 / 总共多少 / 有没有被截断」说清楚。
+
+    为什么要它（缺陷单 DEF-20261017-01）：旧 `iter_runs(max_files=4000)` 到顶即 `return`，
+    既不报总数也不标注截断 ⇒ `list` 表头把**读取上限 4000** 印成**总数**
+    （2026-10-15 逐文件真值 6838 run / 929 失败，工具只报 4000 / 405，**方向永远是少报**）。
+    修法两条：① **总数不与读取解耦** —— 只列目录名先生成真总数（便宜，0.08s/6 天）；
+    ② 读数（已读 / 截断 / 停在哪）随返回值一起交出去，消费方必须打出来。
+
+    `stop_reason` 三态（**不许把三种停法混成一个词**）：
+      · `complete` —— 窗口读完（已读 == 总数）
+      · `budget`   —— **按需读**：调用方只要求 K 行（如 `list --limit`），扫描顺序=新→旧 ⇒
+                      行集与全量扫描逐位一致；**不是截断**（读数不是"少于真相"，是"只取了要的那几行"）
+      · `cap`      —— **真截断**：撞上 `max_files` 上限 ⇒ 之后的读数（失败数/未收尾数）**只是下界**
+    """
+
+    __slots__ = ("days", "day", "max_files", "scan_runs", "n_runs_total", "n_files_total",
+                 "n_scanned", "n_files_scanned", "n_matched", "per_day", "stop_reason")
+
+    def __init__(self, days=7, day=None, max_files=0, scan_runs=None):
+        super().__init__()
+        self.days = days
+        self.day = day
+        self.max_files = int(max_files)
+        self.scan_runs = scan_runs
+        self.n_runs_total = 0          # 窗口内 run 组总数（列目录真值，与读没读无关）
+        self.n_files_total = 0         # 窗口内 run 文件总数（含轮转备份 .1/.2）
+        self.n_scanned = 0             # 实际解析的 run 组数（**已读**）
+        self.n_files_scanned = 0
+        self.n_matched = 0             # 通过 --command 过滤后留下的（= len(self)）
+        self.per_day = []              # [{day,n_runs,n_files,scanned,files_scanned,complete}]
+        self.stop_reason = "complete"
+
+    # ---- 读数（消费方直接印这些；回归会查每个消费方都印了）
+    @property
+    def truncated(self) -> bool:
+        """撞上限而停（**真截断**）—— 与"按需读"区分开。"""
+        return self.stop_reason == "cap"
+
+    def coverage(self) -> str:
+        """`总数 M（已读 K）` —— **总数在前**：缺陷单第 6 段要的正是"别再让读取量冒充总数"。"""
+        return "总数 %d（已读 %d/%d）" % (self.n_runs_total, self.n_scanned, self.n_runs_total)
+
+    def status(self) -> str:
+        """一行说清：**总数先行**（目录真值，与读没读无关）+ 已读 / 截断 / 为什么 / 怎么拿到更多。
+
+        ⚠️ 顺序是有意的：旧缺陷正是"表头只有读取量" ⇒ 读者把读取量当总数。**总数必须打头**。
+        """
+        head = "总数 %d    已读 %d/%d" % (self.n_runs_total, self.n_scanned, self.n_runs_total)
+        if self.stop_reason == "cap":
+            return (head + "    截断：是（读取上限 %d 个文件已触顶 ⇒ 读数偏少；"
+                    "提高用 --max-files 或 %s，单天读全用 --day <D>）" % (self.max_files, ENV_MAX_FILES))
+        if self.stop_reason == "budget":
+            return (head + "（按需读 %d 个：顺序=新→旧，只取显示所需）    截断：否"
+                    "（全窗口读数用 stats，读全某天用 --day <D>）" % self.n_scanned)
+        return head + "    截断：否（读取上限 %d 个文件）" % self.max_files
+
+    def incomplete_days(self) -> list:
+        """没读全的天：[{day, n_runs, scanned}]（天然只会出现在新→旧的后段）。"""
+        return [{"day": d["day"], "n_runs": d["n_runs"], "scanned": d["scanned"]}
+                for d in self.per_day if not d["complete"]]
+
+    def warn_lines(self) -> list:
+        """截断时必须打出来的告警（消费方负责印；空列表 = 无话可说）。"""
+        if self.stop_reason != "cap":
+            return []
+        inc = self.incomplete_days()
+        days_txt = "、".join("%s(%d 个未读)" % (d["day"], d["n_runs"] - d["scanned"]) for d in inc[:6])
+        out = ["⚠ 截断窗口：完整读到 %d 天，未读全：%s"
+               % (len(self.per_day) - len(inc), days_txt or "（无）")]
+        out.append("⚠ 失败/未收尾/级别计数在截断窗口下**只是下界**（只会少报、不会多报）——"
+                   "要准数：--day <D> 单天读全，或 --max-files 提高上限")
+        return out
+
+    def as_dict(self) -> dict:
+        return {"days": self.days, "day": self.day, "max_files": self.max_files,
+                "n_runs_total": self.n_runs_total, "n_files_total": self.n_files_total,
+                "n_scanned": self.n_scanned, "n_files_scanned": self.n_files_scanned,
+                "n_matched": self.n_matched, "truncated": self.truncated,
+                "stop_reason": self.stop_reason, "per_day": self.per_day,
+                "days_incomplete": self.incomplete_days()}
+
+
+def iter_runs(days: int = 7, day=None, command=None, root=None, max_files=None,
+              scan_runs=None) -> RunList:
+    """按天窗口列 run（**新 → 旧**），带显式读数（见 `RunList`）。
+
+    `max_files`：本次**最多解析几个 run 文件**（防内存，缺省 `DEFAULT_MAX_FILES` / 环境开关）。
+    `scan_runs`：**按需读**预算 —— 只解析前 K 个 run 就收工（`list --limit` 用；扫描顺序=新→旧，
+                 故前 K 行与"全量扫描后取前 K 行"**逐位一致**，回归里有对拍）。
+    顺序：天倒序（`_day_dirs` 已是新→旧）→ 天内 run_id 倒序（run_id 前缀是时间戳 ⇒ 等价新→旧）。
+    ⚠️ 旧实现的顺序是 `os.listdir` 的**磁盘顺序**，撞上限时截到的是**随机一段**（`tail latest` 会返回中段）
+    —— 顺序确定性本身就是这条缺陷的一部分修法。
+    """
+    cap = resolve_max_files(max_files)
+    out = RunList(days=days, day=day, max_files=cap, scan_runs=scan_runs)
+    stopped = False
     for dname, dpath in _day_dirs(days, day, root):
         try:
             names = [n for n in os.listdir(dpath) if ".jsonl" in n and os.path.isfile(dpath / n)]
@@ -819,14 +963,46 @@ def iter_runs(days: int = 7, day=None, command=None, root=None, max_files: int =
         groups = {}
         for n in names:
             groups.setdefault(n.split(".jsonl")[0], []).append(n)
-        for run_id, ns in groups.items():
-            n_files += len(ns)
-            if n_files > max_files:
-                return out
-            info = _scan_run(dpath, run_id, names)
+        ids = sorted(groups, reverse=True)                       # 确定性：新 → 旧
+        out.n_runs_total += len(ids)
+        out.n_files_total += len(names)
+        entry = {"day": dname, "n_runs": len(ids), "n_files": len(names), "scanned": 0,
+                 "files_scanned": 0, "complete": False}
+        out.per_day.append(entry)
+        if stopped:
+            continue                                             # 已停：只数不读（总数仍准）
+        for rid in ids:
+            ns = groups[rid]
+            if out.n_files_scanned and out.n_files_scanned + len(ns) > cap:
+                stopped = True
+                break
+            info = _scan_run(dpath, rid, names)
+            out.n_scanned += 1
+            out.n_files_scanned += len(ns)
+            entry["scanned"] += 1
+            entry["files_scanned"] += len(ns)
             if command and command not in (info.command, info.run_id):
+                if out.n_files_scanned >= cap:
+                    stopped = True
+                    break
                 continue
             out.append(info)
+            if cap <= out.n_files_scanned:
+                stopped = True
+                break
+            if scan_runs is not None and len(out) >= max(1, int(scan_runs)):
+                out.scan_runs = max(1, int(scan_runs))
+                out.stop_reason = "budget"
+                out.n_matched = len(out)
+                for e in out.per_day:
+                    e["complete"] = (e["scanned"] == e["n_runs"])
+                out.sort(key=lambda r: (r.day, r.run_id), reverse=True)
+                return out
+        entry["complete"] = (entry["scanned"] == entry["n_runs"])
+    out.n_matched = len(out)
+    # 判"截断"的唯一口径 = **有没有哪个天没读全**（而不是"有没有撞到上限"）：
+    # 单日文件数恰好 == 上限时，全部读到了 —— 那种情况判截断就是假红，而假红会训练人忽略告警。
+    out.stop_reason = "complete" if all(e["complete"] for e in out.per_day) else "cap"
     out.sort(key=lambda r: (r.day, r.run_id), reverse=True)
     return out
 
@@ -952,13 +1128,24 @@ def _fmt_bytes(n: int) -> str:
 USAGE = __doc__
 
 KNOWN = {
-    "list": {"--days": True, "--day": True, "--command": True, "--limit": True, "--json": False},
-    "tail": {"-n": True, "--level": True, "--json": False},
-    "stats": {"--days": True, "--json": False},
-    "grep": {"--days": True, "--level": True, "--limit": True, "--run": True, "--json": False},
+    "list": {"--days": True, "--day": True, "--command": True, "--limit": True,
+             "--max-files": True, "--json": False},
+    "tail": {"-n": True, "--level": True, "--max-files": True, "--json": False},
+    "stats": {"--days": True, "--day": True, "--max-files": True, "--json": False},
+    "grep": {"--days": True, "--level": True, "--limit": True, "--run": True,
+             "--max-files": True, "--json": False},
     "prune": {"--keep-days": True, "--total-gb": True, "--yes": False, "--dry-run": False, "--json": False},
     "path": {"--json": False},
 }
+
+
+def _max_files_opt(sub: str, opts) -> int:
+    """`--max-files` → 生效上限；非法值 fail-closed（bad_args rc=2），不静默回落。"""
+    try:
+        return resolve_max_files(opts.get("--max-files"))
+    except ValueError as e:
+        print("bad_args: logs " + sub + " --max-files " + str(e), file=sys.stderr)
+        raise SystemExit(2)
 
 
 def _emit_env(command: str, ok: bool, data: dict, code: str = "", msg: str = "") -> None:
@@ -1011,10 +1198,21 @@ def _run_rows(runs, limit: int):
 def cmd_list(argv) -> int:
     opts, pos = _parse("list", argv)
     days = int(opts.get("--days", 7))
-    runs = iter_runs(days=days, day=opts.get("--day"), command=opts.get("--command"))
     limit = int(opts.get("--limit", 40))
+    cap = _max_files_opt("list", opts)
+    cmd = opts.get("--command")
+    # 按需读：不带 --command 时只解析显示所需的 K 行（顺序=新→旧 ⇒ 行集与全量扫描逐位一致）。
+    # 带 --command 时不能这么省（过滤后可能凑不满 limit 行）⇒ 按上限扫全窗口。
+    runs = iter_runs(days=days, day=opts.get("--day"), command=cmd, max_files=cap,
+                     scan_runs=None if cmd else max(1, limit))
     if not opts.get("--json"):
-        print("日志根：" + str(_log_dir()) + "    天数：" + str(days) + "    运行数：" + str(len(runs)))
+        win = ("--day " + opts["--day"]) if opts.get("--day") else (str(days) + " 天")
+        line = "日志根：" + str(_log_dir()) + "    窗口：" + win + "    运行数：" + runs.status()
+        if cmd:
+            line += "    匹配命令「" + str(cmd) + "」：" + str(len(runs)) + " 个"
+        print(line)
+        for w in runs.warn_lines():
+            print("  " + w)
         if runs:
             print(_table([("日期", False), ("命令", False), ("起", False), ("耗时ms", True), ("rc", True),
                           ("完成", False), ("E", True), ("W", True), ("条", True), ("体积", True)],
@@ -1022,18 +1220,25 @@ def cmd_list(argv) -> int:
         else:
             print("（该窗口内没有日志 —— 脚本还没接入或 ADATA_LOG=0）")
     if opts.get("--json"):
+        # truncated_by_limit：**窗口里匹配的 run 总数** − 显示条数（按需读下也要说真话 ⇒ 用真总数）
+        matched_total = runs.n_matched if cmd else runs.n_runs_total
         _emit_env("logs list", True, {"n": len(runs), "days": days, "root": str(_log_dir()),
                                       "runs": [r.as_dict() for r in runs[:limit]],
-                                      "truncated_by_limit": max(0, len(runs) - limit)})
+                                      **runs.as_dict(),
+                                      "truncated_by_limit": max(0, matched_total - limit)})
     return 0
 
 
 def cmd_tail(argv) -> int:
     opts, pos = _parse("tail", argv)
     want = pos[0] if pos else "latest"
-    runs = iter_runs(days=14)
+    cap = _max_files_opt("tail", opts)
+    # `latest` 只要最新那一个 run（扫描顺序=新→旧 ⇒ 读 1 个就够，不必扫 14 天 ≈ 11s）；
+    # 指名 run_id 则要能在窗口里找到 ⇒ 按上限扫（截断时下面的 not-found 文案要说清"可能是没读到"）。
+    latest = (want == "latest")
+    runs = iter_runs(days=14, max_files=cap, scan_runs=1 if latest else None)
     run = None
-    if want == "latest":
+    if latest:
         run = runs[0] if runs else None
     else:
         for r in runs:
@@ -1041,7 +1246,9 @@ def cmd_tail(argv) -> int:
                 run = r
                 break
     if run is None:
-        print("rejected: 找不到运行 " + want + "（日志根 " + str(_log_dir()) + "）", file=sys.stderr)
+        why = "窗口被上限截断（已读 %d/总数 %d）⇒ 也可能只是**没读到**：加 --max-files 或 --day" % (
+            runs.n_scanned, runs.n_runs_total) if runs.truncated else "窗口内确实没有"
+        print("rejected: 找不到运行 " + want + "（日志根 " + str(_log_dir()) + "；" + why + "）", file=sys.stderr)
         if opts.get("--json"):
             _emit_env("logs tail", False, {}, "rejected", "找不到运行 " + want)
         return 1
@@ -1050,25 +1257,29 @@ def cmd_tail(argv) -> int:
     if not opts.get("--json"):
         print("run_id：" + run.run_id + "    " + run.command + "    " + run.day +
               "    事件 " + str(run.n) + " 条    rc=" + str(run.rc if run.rc is not None else "-") +
-              "    文件 " + str(run.path))
+              "    文件 " + str(run.path) +
+              ("    （窗口 " + runs.coverage() + "）" if runs.truncated else ""))
         print(_table([("seq", True), ("时刻", False), ("级别", False), ("事件", False), ("消息", False)],
                      [[e.get("seq", "-"), str(e.get("ts", ""))[11:23], e.get("level", ""),
                        e.get("event", ""), str(e.get("msg", ""))[:100]] for e in evs]))
     if opts.get("--json"):
-        _emit_env("logs tail", True, {"run_id": run.run_id, "n": len(evs), "events": evs})
+        _emit_env("logs tail", True, {"run_id": run.run_id, "n": len(evs), "events": evs,
+                                      **runs.as_dict()})
     return 0
 
 
 def cmd_stats(argv) -> int:
     opts, pos = _parse("stats", argv)
     days = int(opts.get("--days", 7))
-    runs = iter_runs(days=days)
+    cap = _max_files_opt("stats", opts)
+    # stats 是**聚合**读数 ⇒ 不能按需读，一律按上限扫全窗口（截断时必须显式报警，见下）
+    runs = iter_runs(days=days, day=opts.get("--day"), max_files=cap)
     by_day, by_cmd, by_lvl = {}, {}, {}
     failed, unfinished = [], []
     total_bytes = 0
     for r in runs:
         d = by_day.setdefault(r.day, {"day": r.day, "runs": 0, "error": 0, "warn": 0, "ms": 0,
-                                      "failed": [], "unfinished": []})
+                                      "failed": [], "unfinished": [], "complete": True})
         d["runs"] += 1
         d["error"] += r.counts.get("ERROR", 0) + r.counts.get("CRITICAL", 0)
         d["warn"] += r.counts.get("WARN", 0)
@@ -1090,17 +1301,23 @@ def cmd_stats(argv) -> int:
             unfinished.append({"run_id": r.run_id, "command": r.command, "day": r.day,
                                "n": r.n, "end": r.end})
             d["unfinished"].append(r.run_id)
+    # 没读全的天标出来（否则"某天 0 失败"会被读成"那天没问题"）
+    for d in by_day.values():
+        d["complete"] = all(p["complete"] for p in runs.per_day if p["day"] == d["day"])
     days_sorted = sorted(by_day.values(), key=lambda x: x["day"], reverse=True)
     if not opts.get("--json"):
-        print("日志根：" + str(_log_dir()) + "    窗口：" + str(days) + " 天    运行 " + str(len(runs)) +
-              " 次    总量 " + _fmt_bytes(total_bytes))
+        win = ("--day " + opts["--day"]) if opts.get("--day") else (str(days) + " 天")
+        print("日志根：" + str(_log_dir()) + "    窗口：" + win + "    运行数：" + runs.status() +
+              "    总量 " + _fmt_bytes(total_bytes))
+        for w in runs.warn_lines():
+            print("  " + w)
         if days_sorted:
             print(_table([("日期", False), ("运行", True), ("E", True), ("W", True), ("耗时ms", True),
-                          ("失败", True), ("未收尾", True)],
+                          ("失败", True), ("未收尾", True), ("读全", False)],
                          [[d["day"], d["runs"], d["error"], d["warn"], d["ms"], len(d["failed"]),
-                           len(d["unfinished"])] for d in days_sorted]))
+                           len(d["unfinished"]), "Y" if d["complete"] else "N"] for d in days_sorted]))
         if by_cmd:
-            print("\n按命令（近 " + str(days) + " 天，按运行数）：")
+            print("\n按命令（窗口 " + win + "，按运行数）：")
             print(_table([("命令", False), ("运行", True), ("E", True), ("耗时ms", True), ("最后一条", False)],
                          [[c["command"], c["runs"], c["error"], c["ms"], c["last"][:23]]
                           for c in sorted(by_cmd.values(), key=lambda x: -x["runs"])[:20]]))
@@ -1119,7 +1336,8 @@ def cmd_stats(argv) -> int:
         _emit_env("logs stats", True, {"days": days, "n_runs": len(runs), "bytes": total_bytes,
                                        "by_day": days_sorted,
                                        "by_command": sorted(by_cmd.values(), key=lambda x: -x["runs"]),
-                                       "by_level": by_lvl, "failed": failed, "unfinished": unfinished})
+                                       "by_level": by_lvl, "failed": failed, "unfinished": unfinished,
+                                       **runs.as_dict()})
     return 0
 
 
@@ -1136,10 +1354,12 @@ def cmd_grep(argv) -> int:
         raise SystemExit(2)
     days = int(opts.get("--days", 7))
     limit = int(opts.get("--limit", 50))
-    runs = iter_runs(days=days)
+    cap = _max_files_opt("grep", opts)
+    runs = iter_runs(days=days, max_files=cap)
     if opts.get("--run"):
         sel = [r for r in runs if opts["--run"] in r.run_id]
-        runs = sel or runs
+        if sel:
+            runs[:] = sel                                        # 原地过滤：保住 RunList 的读数属性
     hits = []
     for r in runs:
         for e in read_events(r, level=opts.get("--level"), pattern=pat):
@@ -1150,13 +1370,17 @@ def cmd_grep(argv) -> int:
         if len(hits) >= limit:
             break
     if not opts.get("--json"):
-        print("正则：" + pat + "    窗口：" + str(days) + " 天    命中：" + str(len(hits)) + "（上限 " + str(limit) + "）")
+        print("正则：" + pat + "    窗口：" + str(days) + " 天    命中：" + str(len(hits)) +
+              "（上限 " + str(limit) + "）    " + runs.coverage())
+        for w in runs.warn_lines():
+            print("  " + w)
         if hits:
             print(_table([("日期", False), ("时刻", False), ("命令", False), ("级别", False), ("消息", False)],
                          [[h["day"], h["ts"][11:23], h["run_id"].split("-", 2)[-1], h["level"], h["msg"][:110]]
                           for h in hits]))
     if opts.get("--json"):
-        _emit_env("logs grep", True, {"pattern": pat, "days": days, "n": len(hits), "hits": hits})
+        _emit_env("logs grep", True, {"pattern": pat, "days": days, "n": len(hits), "hits": hits,
+                                      **runs.as_dict()})
     return 0
 
 
@@ -1397,8 +1621,13 @@ def _self_test(verbose: bool = True) -> int:
         lg.done(0)
         recs = [json.loads(l) for l in Path(lg.path).read_text(encoding="utf-8").strip().splitlines()]
         seqs = [r["seq"] for r in recs]
-        check("⑩ 并发 8x50：400 条全落 + seq 唯一连续",
-              len(recs) == 402 and seqs == list(range(1, 403)), "n=" + str(len(recs)))
+        # ⚠️ 断言口径 = **冻结契约**（doc §2.2：「seq 本 run 内 1..N 无洞无重」+「并发下**文件顺序**
+        #    可能与 seq 顺序交错 —— seq 是记录标识，不是文件偏移」）⇒ 比的是**排列**，不是"文件里递增"。
+        #    这里原写 `seqs == list(range(1,403))`（= 还要求文件顺序递增），与契约不符且**实测 4/8 轮假红**
+        #    （2026-10-17：seq 在 handler 锁之前分配，谁先拿到锁谁先落盘；探针 `_probe_seq.py` 逐轮复现，
+        #    判据侧 L2 用的就是 `sorted(...)`）。假红会训练人忽略告警 ⇒ 按契约口径断言。
+        check("⑩ 并发 8x50：400 条全落 + seq 唯一且无洞（1..N 的排列；文件顺序可与 seq 交错，见 doc §2.2）",
+              len(recs) == 402 and sorted(seqs) == list(range(1, 403)), "n=" + str(len(recs)))
 
         # ⑪ 读取器容错：末行截断=在跑的 run；非末行坏行才是 bad_lines（负例）
         trunc = tmp / "2026-01-01"
@@ -1466,6 +1695,81 @@ def _self_test(verbose: bool = True) -> int:
             _after = type(e).__name__
         check("⑮ force_utf8：GBK 流打印 `⇒` 修前崩、修后不崩（且编码已切成 utf-8）",
               _raised and _after == "utf-8", "修前崩=%s｜修后 encoding=%s" % (_raised, _after))
+
+        # ⑯~⑱ 扫描上限必须**显式报数**（缺陷单 DEF-20261017-01 的回归）。
+        #    旧形态：`iter_runs(max_files=4000)` 到顶即 return ⇒ `list --day` 表头把**上限**印成**总数**。
+        #    夹具：一天 7 个 run（其中 1 个 rc=1）—— 断言"真总数"必须来自目录列名，不许来自读取上限。
+        _reset_for_test()
+        keep_root = os.environ.get("ADATA_LOG_DIR")
+        cli_root = Path(tempfile.mkdtemp(prefix="adata_log_cli_"))
+        os.environ["ADATA_LOG_DIR"] = str(cli_root)
+        try:
+            d16 = cli_root / "2026-10-15"
+            d16.mkdir(parents=True, exist_ok=True)
+            for i in range(7):
+                rid = "20261015-10%02d00-%d-夹具%d" % (i, 5000 + i, i)
+                recs = [{"schema": 1, "ts": "2026-10-15T10%02d:00:00.000+08:00" % i, "level": "INFO",
+                         "logger": "夹具%d" % i, "event": "run.start", "msg": "开始",
+                         "run_id": rid, "pid": 5000 + i, "seq": 1},
+                        {"schema": 1, "ts": "2026-10-15T10%02d:01:00.000+08:00" % i, "level": "INFO",
+                         "logger": "夹具%d" % i, "event": "run.finish", "msg": "结束",
+                         "rc": (1 if i == 0 else 0), "run_id": rid, "pid": 5000 + i, "seq": 2}]
+                (d16 / (rid + ".jsonl")).write_text(
+                    "\n".join(json.dumps(r, ensure_ascii=False) for r in recs) + "\n", encoding="utf-8")
+
+            def _cli(argv):
+                b = io.StringIO()
+                with contextlib.redirect_stdout(b):
+                    {"list": cmd_list, "stats": cmd_stats}[argv[0]](argv[1:])
+                return b.getvalue()
+
+            t16 = _cli(["list", "--day", "2026-10-15", "--limit", "3", "--max-files", "3"])
+            check("⑯ 截断时：真总数 + 已读 K/M + 「截断：是」（不许把上限当总数）",
+                  "总数 7" in t16 and "已读 3/7" in t16 and "截断：是" in t16,
+                  (t16.splitlines() or [""])[0])
+            t16b = _cli(["list", "--day", "2026-10-15", "--limit", "3"])
+            check("⑯ 未截断时：读数=真总数且写「截断：否」（按需读不算截断）",
+                  "已读 3/7" in t16b and "截断：否" in t16b, (t16b.splitlines() or [""])[0])
+            j16 = json.loads([l for l in _cli(["list", "--day", "2026-10-15", "--limit", "3",
+                                               "--max-files", "3", "--json"]).splitlines() if l.strip()][-1])
+            d16j = j16.get("data", {})
+            check("⑯ --json 里也带读数（机器接口不许只剩人读表格说真话）",
+                  d16j.get("truncated") is True and d16j.get("n_runs_total") == 7
+                  and d16j.get("n_scanned") == 3 and d16j.get("max_files") == 3,
+                  str({k: d16j.get(k) for k in ("truncated", "n_runs_total", "n_scanned", "max_files")}))
+            t17 = _cli(["stats", "--day", "2026-10-15"])
+            check("⑰ stats --day 能取指定历史日（该日行 + 总数 + 失败计数）",
+                  "2026-10-15" in t17 and "总数 7" in t17 and "失败" in t17, (t17.splitlines() or [""])[0])
+            j17 = json.loads([l for l in _cli(["stats", "--day", "2026-10-15", "--json"]).splitlines() if l.strip()][-1])
+            check("⑰ stats --json 带 day 与读数", j17.get("data", {}).get("day") == "2026-10-15"
+                  and j17.get("data", {}).get("n_runs_total") == 7, str(j17.get("data", {}).get("day")))
+
+            def _first3(argv):
+                txt = _cli(argv)
+                return [l for l in txt.splitlines() if l.strip()][2:5]
+
+            check("⑱ 对拍：按需读（--limit 3）与全量扫描（--max-files 100）行**逐位一致**",
+                  _first3(["list", "--day", "2026-10-15", "--limit", "3"]) ==
+                  _first3(["list", "--day", "2026-10-15", "--limit", "3", "--max-files", "100"]),
+                  str(_first3(["list", "--day", "2026-10-15", "--limit", "3"])))
+            bad_cap = 0
+            for v in ("0", "-1", "abc", str(MAX_FILES_CEILING + 1)):
+                try:
+                    resolve_max_files(v)
+                except ValueError:
+                    bad_cap += 1
+            check("⑱ 上限 fail-closed：0/负数/非数/超上界一律拒（不静默当成「不限」）", bad_cap == 4,
+                  "拒了 %d/4" % bad_cap)
+            os.environ[ENV_MAX_FILES] = "5"
+            check("⑱ 上限可配：ADATA_LOG_MAX_FILES=5 生效（--max-files 优先）",
+                  resolve_max_files() == 5 and resolve_max_files("9") == 9)
+            os.environ.pop(ENV_MAX_FILES, None)
+        finally:
+            if keep_root is None:
+                os.environ.pop("ADATA_LOG_DIR", None)
+            else:
+                os.environ["ADATA_LOG_DIR"] = keep_root
+            shutil.rmtree(cli_root, ignore_errors=True)
     finally:
         _reset_for_test()
         for k, v in env_backup.items():

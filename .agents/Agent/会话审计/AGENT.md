@@ -44,8 +44,9 @@ $env:PYTHONUTF8=1; & $PY "E:\A-data\.agents\Agent\会话审计\lib\证据包.py"
 # ② 项目证据（可选，按需；命令与判读口径见 references\证据源.md）
 & $PY E:\A-data\scripts\v2\复盘.py 台账 list --open
 & $PY E:\A-data\scripts\v2\缺陷单.py list
-& $PY E:\A-data\scripts\v2\日志.py stats --days 1   # ⚠️ stats 只有"最近 N 天"口径，**取不到指定历史日**；
-#    历史窗口改用 `日志.py list --day <D>`，但它有 **4000 条硬上限**（10-15 真值 6838，漏 41.5%）且表头把上限写成总数
+& $PY E:\A-data\scripts\v2\日志.py stats --days 1   # 2026-10-17 起 stats 支持 --day <D>（指定历史日）；
+#    `list --day <D>` 表头一律给 `总数 M / 已读 K/M / 截断：是|否`（DEF-20261017-01 已修：旧版是 4000 条静默上限）
+#    ⚠️ 看到「截断：是」⇒ 那次失败/未收尾计数**只是下界**：改用 --day <D> 或 --max-files N 读全
 & $PY E:\A-data\scripts\v2\复盘.py 体检
 
 # ③ 会话原文（挑重点段读，别整段灌）

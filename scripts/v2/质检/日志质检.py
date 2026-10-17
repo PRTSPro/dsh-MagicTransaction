@@ -525,6 +525,62 @@ def l7_level(n_unf: int, n_run: int, worst_ratio: float) -> str:
     return "PASS"
 
 
+def l8_level(day_max: int, window_sum: int, cap: int) -> str:
+    """L8 档位（纯函数，便于自证）—— **仪器量程**：日志.py 的默认读数会不会被上限截断。
+
+    口径（2026-10-17 立，缺陷单 DEF-20261017-01）：
+      · `day_max > cap` ⇒ **FAIL**：窗口内**某一天**的 run 文件数超过默认上限 ⇒ 那天（及之后的天）
+        的 `stats/grep/回看` 读数会被截断（**方向永远是少报**，10-15 真值 6838/929 失败 vs 工具只报 4000/405 就是这条）；
+      · `window_sum > cap` ⇒ **WARN**：窗口累计超上限 ⇒ 窗口聚合读数会被截断，
+        但单天仍读得全（`--day <D>`）；
+      · 都不超 ⇒ PASS，并把余量报出来。
+
+    ⚠️ 用 `>`（不是 `>=`）：单日文件数**恰好**等于上限时，`iter_runs` 全部读到了（已读==总数）
+    ⇒ 判红是**假红**；而假红会训练人忽略告警（本仓反复踩过）。判据要咬的是"真截断"。
+    """
+    if cap and day_max > cap:
+        return "FAIL"
+    if cap and window_sum > cap:
+        return "WARN"
+    return "PASS"
+
+
+def l8_range(root: Path, days: int = 3, max_files=None) -> dict:
+    """仪器量程判据：逐日数 run 文件（只列目录、不解析 —— 与 `日志.py` 的"总数"同源同法）。"""
+    cap = LOGMOD.resolve_max_files(max_files)
+    per_day = []
+    if root.is_dir():
+        dd = sorted([p for p in root.iterdir() if p.is_dir() and DAY_RE.fullmatch(p.name)],
+                    key=lambda p: p.name, reverse=True)[: max(1, days)]
+        for d in dd:
+            try:
+                names = [n for n in os.listdir(d) if ".jsonl" in n and os.path.isfile(d / n)]
+            except Exception:                                        # noqa: BLE001
+                continue
+            groups = {n.split(".jsonl")[0] for n in names}
+            per_day.append({"day": d.name, "n_runs": len(groups), "n_files": len(names)})
+    day_max = max([p["n_files"] for p in per_day], default=0)
+    window_sum = sum(p["n_files"] for p in per_day)
+    v = l8_level(day_max, window_sum, cap)
+    head = "L8 仪器量程：窗口 %d 天累计 %d 个 run 文件 / 最大单日 %d（%s）  vs 日志.py 读取上限 %d" % (
+        len(per_day), window_sum, day_max,
+        next((p["day"] for p in per_day if p["n_files"] == day_max), "-"), cap)
+    if v == "PASS":
+        notes = [head, "L8 余量 %d 个文件 ⇒ 默认上限够用（单日与窗口都不会截断）" % (cap - window_sum)]
+    elif v == "FAIL":
+        notes = [head, "L8 ✗ 窗口内最大单日（%s）超过上限 ⇒ 那天的 stats/grep/回看 读数**被截断**（只会少报）："
+                       "提高上限（--max-files / %s）或改按 --day 分天读" % (
+                           next((p["day"] for p in per_day if p["n_files"] == day_max), "-"),
+                           LOGMOD.ENV_MAX_FILES)]
+    else:
+        notes = [head, "L8 ! 窗口累计超上限 ⇒ 窗口聚合读数会被截断（单天用 --day <D> 仍读得全）："
+                       "提高上限（--max-files / %s）" % LOGMOD.ENV_MAX_FILES]
+    if per_day:
+        notes.append("L8 逐日：" + "、".join("%s %d 个" % (p["day"], p["n_files"]) for p in per_day))
+    return {"verdict": v, "notes": notes, "per_day": per_day, "max_files": cap,
+            "day_max": day_max, "window_sum": window_sum}
+
+
 def run_checks(root: Path, days: int = 3, keep_days: int = 30, adopted=None, tmp=None,
                with_runtime: bool = True, unf_tol_min: int = L7_TOL_MIN) -> list:
     adopted = ADOPTED if adopted is None else adopted
@@ -647,6 +703,9 @@ def run_checks(root: Path, days: int = 3, keep_days: int = 30, adopted=None, tmp
                   "（Rust 侧见 `main.rs` 的说明）；③ 跑得比 `tol_min`(%d 分钟) 还短的在跑进程不会被计"
                   % unf_tol_min)
     res.append({"id": "L7", "verdict": lv, "notes": ln})
+    # L8 仪器量程（2026-10-17 新增）：读数会不会被 `日志.py` 的上限截断
+    l8 = l8_range(root, days)
+    res.append({"id": "L8", "verdict": l8["verdict"], "notes": l8["notes"]})
     res.extend(ops_freshness(root))                                  # O1 台账新鲜度 / O2 被动触发
     return res
 
@@ -843,6 +902,79 @@ def self_test() -> int:
         check("O2 计划任务判据不该崩（在挂 PASS / 没挂 WARN）",
               verdict(run_checks(o1root, adopted=[], with_runtime=False), "O2") in ("PASS", "WARN"))
         os.environ.pop("ADATA_DSH_SESSIONS", None)
+
+        # L8 仪器量程（2026-10-17 新增，缺陷单 DEF-20261017-01）：判据 + CLI 端到端**都要能红**
+        # ① 档位纯函数（含"恰好等于上限 ⇒ 不许假红"的边界）
+        check("负例 L8 单日超上限必须 FAIL", l8_level(5, 5, 3) == "FAIL", l8_level(5, 5, 3))
+        check("负例 L8 窗口累计超上限必须 WARN", l8_level(2, 9, 3) == "WARN", l8_level(2, 9, 3))
+        check("正例 L8 余量够应 PASS", l8_level(9, 9, 20) == "PASS", l8_level(9, 9, 20))
+        check("正例 L8 单日恰好等于上限**不判红**（读全了，判红=假红）", l8_level(3, 3, 3) == "PASS")
+        # ② 扫描器：一天 5 个文件、上限 3 ⇒ FAIL；上限 100 ⇒ PASS
+        b8 = tmp / "range"
+        day8 = (datetime.now()).date().isoformat()
+        d8 = b8 / day8
+        d8.mkdir(parents=True, exist_ok=True)
+        for i in range(5):
+            rid = "20261017-12000%d-88%d-夹具%d" % (i, i, i)
+            (d8 / (rid + ".jsonl")).write_text(
+                json.dumps({"schema": 1, "ts": "2026-10-17T12:00:0%d.000+08:00" % i, "level": "INFO",
+                            "logger": "夹具%d" % i, "event": "run.start", "msg": "开始",
+                            "run_id": rid, "pid": 880 + i, "seq": 1}, ensure_ascii=False) + "\n",
+                encoding="utf-8")
+        check("负例 L8 扫描器（单日 5 个 / 上限 3）必须 FAIL",
+              l8_range(b8, days=1, max_files=3)["verdict"] == "FAIL", str(l8_range(b8, days=1, max_files=3)))
+        check("正例 L8 扫描器（上限 100）应 PASS", l8_range(b8, days=1, max_files=100)["verdict"] == "PASS")
+
+        # ③ 端到端：`日志.py list --day` 的表头**必须**给出真总数与截断状态（这是 DEF-20261017-01 的正身）
+        #    变异自证：把"显式计数"改回硬编码 4000（或改回 `str(len(runs))`）⇒ 下面两条必红。
+        import contextlib
+        import io as _io8
+        keep_ls = os.environ.get("ADATA_LOG_DIR")
+        os.environ["ADATA_LOG_DIR"] = str(b8)
+
+        def _cli8(argv):
+            b = _io8.StringIO()
+            with contextlib.redirect_stdout(b):
+                LOGMOD.cmd_list(argv) if argv[0] == "list" else LOGMOD.cmd_stats(argv)
+            return b.getvalue()
+
+        # `--limit` > 上限 ⇒ 先撞上限（截断路径）；`--limit` < 上限 ⇒ 按需读（下一格）
+        t8 = _cli8(["list", "--day", day8, "--limit", "9", "--max-files", "3"])
+        check("负例（变异哨兵）L8: `list --day` 表头必须同时有 真总数5 / 已读3/5 / 截断：是",
+              ("总数 5" in t8) and ("已读 3/5" in t8) and ("截断：是" in t8),
+              (t8.splitlines() or [""])[0])
+        j8 = json.loads([l for l in _cli8(["list", "--day", day8, "--limit", "9",
+                                           "--max-files", "3", "--json"]).splitlines() if l.strip()][-1])
+        check("负例（变异哨兵）L8: --json 也必须带读数（truncated/n_runs_total/max_files）",
+              j8["data"].get("truncated") is True and j8["data"].get("n_runs_total") == 5
+              and j8["data"].get("max_files") == 3,
+              str({k: j8["data"].get(k) for k in ("truncated", "n_runs_total", "n_scanned", "max_files")}))
+        t8b = _cli8(["stats", "--day", day8])
+        check("负例（变异哨兵）L8: `stats --day` 必须给出该日行与真总数（旧版只有最近 N 天）",
+              (day8 in t8b) and ("已读 5/5" in t8b), (t8b.splitlines() or [""])[0])
+        t8c = _cli8(["list", "--day", day8, "--limit", "2"])
+        check("正例 L8: 未撞上限时读数 = 真总数（按需读不算截断）",
+              ("已读 2/5" in t8c) and ("截断：否" in t8c), (t8c.splitlines() or [""])[0])
+        if keep_ls is None:
+            os.environ.pop("ADATA_LOG_DIR", None)
+        else:
+            os.environ["ADATA_LOG_DIR"] = keep_ls
+
+        # ④ 现网一致性（不写死 6838）：`list --day` 报的总数必须等于**目录真值**
+        #    （本进程与其它会话会边跑边写新日志 ⇒ 取调用前后的文件数区间，落在区间内才算对）
+        real_root = Path(LOGMOD.DEFAULT_DIR)
+        newest = sorted([p for p in real_root.iterdir() if p.is_dir() and DAY_RE.fullmatch(p.name)],
+                        key=lambda p: p.name, reverse=True)[:1] if real_root.is_dir() else []
+        if newest:
+            d = newest[0]
+            n_before = len([n for n in os.listdir(d) if ".jsonl" in n and (d / n).is_file()])
+            txt = _cli8(["list", "--day", d.name, "--limit", "3"])
+            n_after = len([n for n in os.listdir(d) if ".jsonl" in n and (d / n).is_file()])
+            m = re.search(r"总数 (\d+)", txt)
+            got = int(m.group(1)) if m else -1
+            check("现网 L8: %s 的总数 = 目录真值（不许是读取上限/硬编码）" % d.name,
+                  n_before <= got <= n_after and n_before > 0,
+                  "工具报 %d，目录真值 %d~%d" % (got, n_before, n_after))
 
         # 真库：只验 L6 源级（Rust 至少要有 SCHEMA 常量或明确 WARN）
         real = Path(LOGMOD.DEFAULT_DIR)
