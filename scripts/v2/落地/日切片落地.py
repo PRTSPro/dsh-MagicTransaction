@@ -41,7 +41,9 @@ from 交易日历 import load_calendar_or_exit               # noqa: E402
 
 URL = "https://t.xiaodefa.top/"
 ROOT = Path(r"E:\A-data")
-OUT_DIR = ROOT / "parquet_v2" / "1min"
+sys.path.insert(0, str(ROOT / "scripts" / "v2"))
+from 路径 import RAW_ROOT, FACT_ROOT  # noqa: E402  (2026-10-17 三层架构迁移)
+OUT_DIR = FACT_ROOT / "1min"
 META_DIR = ROOT / "元数据"
 JOBS = 8
 COLS = ["ts_code", "trade_time", "open", "high", "low", "close", "vol", "amount"]

@@ -375,17 +375,38 @@ def scan_session(fp, sid):
 
 
 def cause_of(c):
+    """粗因分桶。**2026-10-17 下钻修订**（错误面审计实测，两条桶名在骗人——下钻≠放宽，FAIL 计数不变）：
+
+    ① `edit/write` 旧版只认 `fs_stale_version`（**死分支**：真实文案是
+       "file changed since it was read — re-read the file, then retry"）⇒ 12 例一律被贴
+       「上下文失效」，把"版本守卫 / old_string 没命中 / 未先读"三件**完全不同的事**混成一个桶
+       —— 这正是"任务书前提写错"的来源。
+    ② `run_code` 旧版把「语法错」「内层工具被拒」「自撞 deadline」全塞进「程序抛错/其它」
+       ⇒ 抓不到真正的头号失败链（今天最大一类 = 内层工具被拒）。
+
+    新增桶（判据侧只看总数，不受影响）：`edit/write:版本失效(守卫)` / `edit/write:匹配失败(old_string)`
+    / `edit/write:未先读` / `run_code:语法错(内层语言)` / `run_code:内层工具被拒(color)` / `run_code:自撞预算`。
+    自证：`证据包.py --self-test`（4 组夹具正反例 + 变异）。
+    """
     tail = (c.get("tail") or "")
     tl = tail.lower()
     t = c["tool"]
     if t == "read":
-        if "fs_stale_version" in tl:
+        if "fs_stale_version" in tl or "file changed since it was read" in tl:
             return "read:版本失效"
         if "binary" in tl:
             return "read:二进制或编码"
+        if "unknown tool" in tl or "callable directly" in tl:
+            return "read:该组合不可直调"
         return "read:目标或参数"
     if t in ("edit", "write"):
-        return "edit/write:版本失效" if "fs_stale_version" in tl else "edit/write:上下文失效"
+        if "fs_stale_version" in tl or "file changed since it was read" in tl or "re-read" in tl:
+            return "edit/write:版本失效(守卫)"
+        if "old_string" in tl or "not found in file" in tl or "no match" in tl or "multiple" in tl:
+            return "edit/write:匹配失败(old_string)"
+        if "unknown tool" in tl or "callable directly" in tl:
+            return "edit/write:该组合不可直调"
+        return "edit/write:上下文失效"
     if t in ("pwsh", "bash", "shell"):
         if re.search(RE_ABORT, tl):
             return "shell:超时或被杀"
@@ -398,6 +419,17 @@ def cause_of(c):
             return "run_code:超时或被杀"
         if re.search(RE_NET, tl):
             return "run_code:网络或代理"
+        if "unknown tool" in tl or "callable directly" in tl:
+            return "run_code:该工具不可直调"
+        if ("unknown tool" in tl) or ("already registered" in tl) or ("not found in file" in tl):
+            return "run_code:该工具不可直调"
+        if "job_output" in tl and ("deadline" in tl or "timeout" in tl):
+            return "run_code:自撞预算(等待≥deadline)"
+        if re.search(RE_ABORT, tl) and ("deadline" in tl or "timeout" in tl):
+            return "run_code:自撞预算(等待≥deadline)"
+        if re.search(r"expected [',\"`]|expected unicode escape|expression expected|unexpected token|"
+                     r"got 'ident'|invalid or unexpected token|unterminated", tl):
+            return "run_code:语法错(内层语言)"
         if "error" in tl or "exception" in tl or "reject" in tl:
             return "run_code:程序抛错"
         return "run_code:其它"
@@ -408,6 +440,55 @@ def cause_of(c):
     if t in POLL_TOOLS:
         return "jobs:无效等待"
     return "其它"
+
+
+_CAUSE_FIXTURES = [
+    # (tool, tail, 期望桶) —— 正反例成对：每个新桶都有一条必中 + 一条**不许**误中
+    ("edit", "Error: cannot edit \"x.py\": file changed since it was read — re-read the file, then retry",
+     "edit/write:版本失效(守卫)"),
+    ("edit", "Error: old_string not found in file", "edit/write:匹配失败(old_string)"),
+    ("edit", "Error: unknown tool \"edit\": only `run_code` is callable directly",
+     "edit/write:该组合不可直调"),
+    ("edit", "Error: cannot edit \"x.py\": file changed since it was read",
+     "edit/write:版本失效(守卫)"),   # 短文案（无 re-read）也必须认版本守卫
+    ("run_code", "Error: code run failed (exception): Expected ',', got 'ident'", "run_code:语法错(内层语言)"),
+    ("run_code", "Error: code run failed (exception): Expected unicode escape", "run_code:语法错(内层语言)"),
+    ("run_code", "Error: code run failed (exception): Expression expected", "run_code:语法错(内层语言)"),
+    ("run_code", "Error: code run failed (exception): TypeError: foo is not a function",
+     "run_code:程序抛错"),
+    ("run_code", "Error: code run failed (timeout): execution deadline reached (120000ms) Captured output: ok: true",
+     "run_code:超时或被杀"),
+    ("run_code", "Error: unknown tool \"read\": only `run_code` is callable directly — call `read` from inside",
+     "run_code:该工具不可直调"),
+    ("read", "Error: unknown tool \"read\": only `run_code` is callable directly", "read:该组合不可直调"),
+    ("pwsh", "bash: syntax error near unexpected token `('", "shell:其它"),   # 反例：shell 的语法错不许算进 run_code
+    ("web_fetch", "Error: web fetch failed: TypeError: fetch failed", "web:网络或代理或SSRF"),
+    # 张力夹具：真实文案同时含 file changed… 与 old_string ⇒ **按优先级**必须落"版本失效(守卫)"。
+    # 旧版（只认 fs_stale_version）会把它落进「上下文失效」—— 这就是"桶名骗人"的现场。
+    ("edit", "Error: cannot edit \"x.py\": file changed since it was read; "
+             "check your old_string and re-read the file", "edit/write:版本失效(守卫)"),
+]
+
+
+def self_test() -> int:
+    """夹具自证（**能变红**）：每个粗因桶一条必中 + 反例不误中 ⇒ 改回旧键（fs_stale_version）即失败。
+
+    用法：`python .agents\\Agent\\会话审计\\lib\\证据包.py --self-test`
+    """
+    bad = []
+    for tool, tail, want in _CAUSE_FIXTURES:
+        got = cause_of({"tool": tool, "tail": tail})
+        if got != want:
+            bad.append("%s | %r ⇒ 期望 %s，实得 %s" % (tool, tail[:60], want, got))
+    # 负例：旧死分支必须**不再**吞掉真实文案（把它改回旧写法 ⇒ 本条必红）
+    if cause_of({"tool": "edit", "tail": "Error: cannot edit \"x\": file changed since it was read — "
+                                        "re-read the file, then retry"}) == "edit/write:上下文失效":
+        bad.append("负例：真实版本守卫文案仍被贴成「上下文失效」（分桶修正没生效）")
+    n = len(_CAUSE_FIXTURES) + 1
+    print("证据包自检：%s（%d 例，失败 %d）" % ("PASS" if not bad else "FAIL", n, len(bad)))
+    for x in bad:
+        print("  ✗ " + x)
+    return 0 if not bad else 1
 
 
 def derive(sessions, day):
@@ -543,7 +624,11 @@ def main(argv=None):
     ap.add_argument("--full", action="store_true", help="[2026-10-17 起已默认] 扫全部会话；保留仅为兼容")
     ap.add_argument("--keep-cache", action="store_true", help="保留解压缓存（默认跑完即删，防 %TEMP% 泄漏）")
     ap.add_argument("--all-ws", action="store_true", help="扫全部工作区的会话（跨项目）")
+    ap.add_argument("--self-test", action="store_true",
+                    help="只跑粗因分桶夹具自证（不扫会话；能变红才算判据）")
     a = ap.parse_args(argv)
+    if a.self_test:
+        return self_test()
     ws = Path(a.workspace or "E:/A-data")
     stem = (a.day or "all").replace("-", "")
     out_dir = Path(a.out) if a.out else (ws / "工作区" / ("会话审计_" + stem) / (a.day or "all"))

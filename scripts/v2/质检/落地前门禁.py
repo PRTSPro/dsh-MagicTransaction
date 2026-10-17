@@ -47,6 +47,15 @@ import json
 import sys
 from typing import Any
 
+# --- 2026-10-17 三层架构迁移：事实层(D:\A-data\fact)/原始层(D:\A-data\raw) 单一来源 ---
+# ⚠️ 这个头**自足**（不依赖本文件已导入什么）：早期版本用裸 `sys`/`Path`，
+#    碰上 `import sys as _sys_enc` 或只有 `pathlib.Path` 的文件就没绑定 ⇒ NameError，
+#    而它只在**真跑/被 import 时**才炸（实测 t5_业务层 拖垮 run_all ⇒ T1~T10 全不可用）。
+import sys as _sys_p
+import pathlib as _pl_p
+_sys_p.path.insert(0, str(_pl_p.Path(__file__).resolve().parents[3] / "scripts" / "v2"))
+from 路径 import RAW_ROOT, FACT_ROOT  # noqa: E402
+
 sys.path.insert(0, r"E:\A-data\scripts\v2")
 
 SCHEMA = 1
@@ -306,8 +315,8 @@ def fake_jumps(con=None, *, min_factor_step: float = 0.05) -> list[dict]:
         con = duckdb.connect()
         con.execute("SET memory_limit='4GB'")
         lake_attach(con, "biz", ro=True, use=True)
-    con.execute("""CREATE OR REPLACE TEMP VIEW ev AS
-                   SELECT ts_code, ex_date FROM read_parquet('E:/A-data/parquet_v2/xdxr/*.parquet')""")
+    con.execute(f"""CREATE OR REPLACE TEMP VIEW ev AS
+                   SELECT ts_code, ex_date FROM read_parquet('{FACT_ROOT.as_posix()}/xdxr/*.parquet')""")
     con.execute("""CREATE OR REPLACE TEMP TABLE px AS
         SELECT d.ts_code, strftime(d.trade_date,'%Y%m%d') AS d8, d.close AS adj,
                f.adj_factor AS fac, d.close / NULLIF(f.adj_factor, 0) AS raw

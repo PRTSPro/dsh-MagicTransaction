@@ -26,9 +26,15 @@ import time
 
 import duckdb
 
+# --- 2026-10-17 三层架构迁移：事实层(D:\A-data\fact)/原始层(D:\A-data\raw) 单一来源 ---
+# ⚠️ 必须在下面 RAW/FAC **之前**（原先插在下方 = NameError，只有真跑才炸）
+import sys as _sys_path
+_sys_path.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[3] / "scripts" / "v2"))
+from 路径 import RAW_ROOT, FACT_ROOT                 # noqa: E402
+
 # 业务层(2026-09-28 DuckLake 切换):catalog=SQLite + 数据=parquet,ATTACH 见 main
-RAW = "E:/A-data/parquet_v2/1min/**/*.parquet"
-FAC = "E:/A-data/parquet_v2/adj_factor/*.parquet"
+RAW = FACT_ROOT.as_posix() + "/1min/**/*.parquet"
+FAC = FACT_ROOT.as_posix() + "/adj_factor/*.parquet"
 
 
 _LAST_NOTES: list[str] = []   # run_all 归档 notes 载体（见 _run_all_entry）
@@ -39,6 +45,7 @@ _LAST_NOTES: list[str] = []   # run_all 归档 notes 载体（见 _run_all_entry
 import os as _os_log, sys as _sys_log
 _sys_log.path.insert(0, _os_log.path.dirname(_os_log.path.dirname(_os_log.path.abspath(__file__))))
 from 日志 import setup as _日志setup
+
 _LOG = _日志setup("缺口归因")
 _LOG.tee()          # 人读输出字节不变；逐行落盘（上限 20000 行）
 

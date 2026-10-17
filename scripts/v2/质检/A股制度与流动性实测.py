@@ -48,8 +48,10 @@ import time                                                  # noqa: E402
 from pathlib import Path                                     # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[3]                   # scripts\v2\质检\ → 仓库根
-MIN1 = ROOT / "parquet_v2" / "1min"
-ADJ = ROOT / "parquet_v2" / "adj_factor"
+sys.path.insert(0, str(ROOT / "scripts" / "v2"))
+from 路径 import RAW_ROOT, FACT_ROOT  # noqa: E402  (2026-10-17 三层架构迁移)
+MIN1 = FACT_ROOT / "1min"
+ADJ = FACT_ROOT / "adj_factor"
 LISTED = ROOT / "元数据" / "全量标的_含退市.csv"
 CAL = ROOT / "元数据" / "交易日历.csv"
 STATE = ROOT / "_state" / "质检"

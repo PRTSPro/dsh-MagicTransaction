@@ -13,6 +13,7 @@ mod engine;
 mod engine_crypto;
 mod engine_fut;
 mod input;
+mod paths;
 mod pool;
 mod state;
 mod state_crypto;
@@ -142,7 +143,7 @@ strategy —— A-data 策略层（阶段 3：撮合引擎）
   --slippage-bp R      滑点覆盖（bp，缺省 1.0 = 万分之一）—— 成本压力测试用
                        ⚠️ 与加密的 --slippage（小数）是**两条独立路径**，异域传会 bad_args
                        ⚠️ 四个都不传 ⇒ 走缺省值且**逐位不变**（成本敏感性靠它们做真引擎重放）
-  --xdxr          除权除息事件表（目录或单个 .parquet；默认 E:\\A-data\\parquet_v2\\xdxr）：
+  --xdxr          除权除息事件表（目录或单个 .parquet；默认 D:\\A-data\\fact\\xdxr）：
                   除权日开盘前调整持仓（分红入现金 / 配股（现金不足放弃）/ 送转翻股数摊薄成本），
                   当日涨跌停基准用除权参考价 —— 不开则除权日持仓会凭空跳空
   --no-xdxr       关闭除权除息会计层（等价于事件表不存在：旧行为逐位一致）

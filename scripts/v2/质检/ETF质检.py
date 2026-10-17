@@ -38,9 +38,11 @@ from pathlib import Path
 import duckdb
 
 ROOT = Path(r"E:\A-data")
-ETF_DAY = ROOT / "parquet_v2" / "etf" / "etf_day"
-CA = ROOT / "parquet_v2" / "etf" / "etf_ca.parquet"
-META = ROOT / "parquet_v2" / "etf" / "etf_ca.meta.json"
+sys.path.insert(0, str(ROOT / "scripts" / "v2"))
+from 路径 import RAW_ROOT, FACT_ROOT  # noqa: E402  (2026-10-17 三层架构迁移)
+ETF_DAY = FACT_ROOT / "etf" / "etf_day"
+CA = FACT_ROOT / "etf" / "etf_ca.parquet"
+META = FACT_ROOT / "etf" / "etf_ca.meta.json"
 GLOB = str(ETF_DAY / "*.parquet").replace("\\", "/")
 COLS = ["ts_code", "ex_date", "category", "div_per_share", "send_per_share", "pei_per_share", "pei_price"]
 REBUILD = r"%PY% scripts\v2\落地\ETF公司行为.py --json"

@@ -18,7 +18,7 @@
 //!
 //! **除权除息会计层（2026-09-29，③-3）**：撮合改走原始价后，除权日真实价按除权参考价跳变
 //!（10 送 10：20 → 10），股数/现金不调整就会**凭空跳空腰斩**。引擎消费
-//! `parquet_v2\xdxr`（`crate::ca`）在每个交易日推进前调整持仓：分红入现金、配股（现金不足放弃）、
+//! `fact\xdxr`（D 盘事实层；`crate::ca`）在每个交易日推进前调整持仓：分红入现金、配股（现金不足放弃）、
 //! 送转翻股数并摊薄成本；同日涨跌停基准改用**除权参考价**（否则正常除权日被判成跌停）。
 //! 事件表缺失/该股无事件 → 空表，行为与改造前**逐位一致**（`Cfg::xdxr` 默认 None）。
 use std::collections::HashMap;
@@ -58,7 +58,7 @@ pub struct Cfg {
     pub max_positions: usize,
     /// 状态三件套输出目录（Some 即输出：trades/positions/equity parquet）
     pub emit_state: Option<String>,
-    /// 除权除息事件表（`parquet_v2\xdxr` 目录或单个 .parquet；None = 不启用会计层，
+    /// 除权除息事件表（`fact\xdxr` 目录或单个 .parquet；None = 不启用会计层，
     /// 行为与改造前逐位一致）。路径不存在 → 静默降级为"无事件"。
     pub xdxr: Option<String>,
     /// A 股成本覆盖（键 = commission_rate / min_commission / stamp_tax / slippage_bp）。
@@ -1815,7 +1815,7 @@ mod tests {
 
     /// 带除权除息事件表的 fixture → (bars, decisions, xdxr 目录, 临时目录)。
     ///
-    /// 事件表列与落盘正本 `parquet_v2\xdxr\<年>.parquet` 一致（多带 category 列 → 顺带验证
+    /// 事件表列与落盘正本 `fact\xdxr\<年>.parquet` 一致（多带 category 列 → 顺带验证
     /// 额外列放行）；`ex_date` 写 `YYYYMMDD` 字符串（表的原始口径，装载层负责归一化成 ISO）；
     /// 决策表带 qty 列（显式股数，便于逐股断言）。
     fn fixture_ca(

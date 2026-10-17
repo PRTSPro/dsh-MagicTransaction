@@ -71,7 +71,7 @@ whenToUse: '当用户说「跑回测/回测一下/复现上次 run/重放对拍/
 |:--|:--|
 | **`python -m strategy backtest --strategy F [--pool P] [--start D --end D] [--params JSON] [--json]`**(apps 下执行) | **首选入口(2026-10-07)**：全管线一条命令出九件套;缺省五件套、ind 快照自建 |
 | `run_backtest_pipeline(pl)`(python,**apps 下**执行) | 同上全管线的库内 API(pl 键更全,脚本/研究用) |
-| `strategy.exe backtest` | 单次撮合(重放对拍/参数实验;decisions 由管线产出);`--xdxr <目录\|parquet>`(默认 `E:\A-data\parquet_v2\xdxr`)/ `--no-xdxr` 关闭会计层 |
+| `strategy.exe backtest` | 单次撮合(重放对拍/参数实验;decisions 由管线产出);`--xdxr <目录\|parquet>`(默认 `D:\A-data\fact\xdxr`)/ `--no-xdxr` 关闭会计层 |
 | `python -m strategy runs list [策略名]`（apps 下执行） | 产物区检索（Rust 二进制无此子命令） |
 | `python -m strategy study events\|trades` | 研究统计(事件研究 / 成交配对) |
 | **`python -m strategy verify metrics\|significance\|regret\|turnover\|all --run <run目录>`** / **`python -m strategy sweep --spec <spec.json>`** / **`python -m strategy stress --run <run目录>`**(apps 下执行) | **后处理验证集 + 参数寻优(2026-10-11/12,移植自 CHESHI bt/ 与 optimize/,口径本地化)**:verify=扩展指标(Sortino/Calmar/Sterling/盈亏比/连胜连亏)/显著性(符号翻转 p + Bootstrap CI + DW 门)/后悔交易(FIFO + MFE/MAE + 止盈线指引)/换手·持仓·集中度·容量;只读产物+只读 lake 不重跑。sweep=网格→逐参数平坦区/稳定性→推荐**已测值中距平坦区中点最近者**→OOS 只验证(推荐组 vs train 峰顶组对照),产物落 `_sweep/<批次>/`。两者均 `--self-test` 自检 |

@@ -47,11 +47,13 @@ for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]:
 
 from pathlib import Path
 ROOT = Path(r"E:\A-data")
+sys.path.insert(0, str(ROOT / "scripts" / "v2"))
+from 路径 import RAW_ROOT, FACT_ROOT  # noqa: E402  (2026-10-17 三层架构迁移)
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))     # scripts\v2
 from lakedb import LAKES, lake_attach, notify_backup                              # noqa: E402
 from 交易日历 import load_calendar_or_exit               # noqa: E402
 
-OUT_DIR = ROOT / "parquet_v2" / "index_day"
+OUT_DIR = FACT_ROOT / "index_day"
 META_DIR = ROOT / "元数据"
 # 2026-09-29 DuckLake 化：权威库 = ducklake_idx\（catalog.db + data/ parquet）；
 # 旧 index.duckdb 保留作回滚（ADATA_DB_MODE=legacy 可切回），不删除。

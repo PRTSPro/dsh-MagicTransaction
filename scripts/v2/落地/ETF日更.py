@@ -48,8 +48,17 @@ import requests
 sys.path.insert(0, r"E:\A-data\scripts\v2")
 from lakedb import notify_backup                                            # noqa: E402
 
+# --- 2026-10-17 三层架构迁移：事实层(D:\A-data\fact)/原始层(D:\A-data\raw) 单一来源 ---
+# ⚠️ 这个头**自足**（不依赖本文件已导入什么）：早期版本用裸 `sys`/`Path`，
+#    碰上 `import sys as _sys_enc` 或只有 `pathlib.Path` 的文件就没绑定 ⇒ NameError，
+#    而它只在**真跑/被 import 时**才炸（实测 t5_业务层 拖垮 run_all ⇒ T1~T10 全不可用）。
+import sys as _sys_p
+import pathlib as _pl_p
+_sys_p.path.insert(0, str(_pl_p.Path(__file__).resolve().parents[3] / "scripts" / "v2"))
+from 路径 import RAW_ROOT, FACT_ROOT  # noqa: E402
+
 GW = "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/fqkline/get"
-BASE = pathlib.Path(r"E:\A-data\parquet_v2\etf")
+BASE = FACT_ROOT / "etf"
 DAY = BASE / "etf_day"
 BASIC = BASE / "etf_basic.parquet"
 TMP = BASE / "_tmp"

@@ -59,6 +59,8 @@ from lakedb import notify_backup                         # noqa: E402
 
 URL = "https://t.xiaodefa.top/"
 ROOT = Path(r"E:\A-data")
+sys.path.insert(0, str(ROOT / "scripts" / "v2"))
+from 路径 import RAW_ROOT, FACT_ROOT  # noqa: E402  (2026-10-17 三层架构迁移)
 STATE_DIR = ROOT / "_state" / "财务"
 
 
@@ -426,7 +428,7 @@ def count_parquet_rows(out_dir):
 
 def merge_and_save(api, frames):
     """合并去重后按 end_date 年写文件(与已有文件合并,幂等);返回落盘总行数"""
-    out_dir = ROOT / "parquet_v2" / api
+    out_dir = FACT_ROOT / api
     out_dir.mkdir(parents=True, exist_ok=True)
     if not frames:
         return count_parquet_rows(out_dir)
@@ -455,7 +457,7 @@ def run_table(api, codes, patch=False, force=False, window=None):
     incr = window is not None
     if incr:
         todo = list(codes)
-        rows_before = count_parquet_rows(ROOT / "parquet_v2" / api)
+        rows_before = count_parquet_rows(FACT_ROOT / api)
         log(f"[{api}] 增量 {len(todo)} 只,公告日窗口 {window[0]}~{window[1]}")
     else:
         prog = Progress(api)
@@ -512,7 +514,7 @@ def run_table(api, codes, patch=False, force=False, window=None):
 def compute_active(codes, ws, we):
     """增量活跃标的集(全部由本地数据推导,0 请求):
     A 披露计划命中 / B 去年同期实际披露命中 / C 全量后无财务数据的新标的"""
-    dd_files = sorted((ROOT / "parquet_v2" / "disclosure_date").glob("????.parquet"))
+    dd_files = sorted((FACT_ROOT / "disclosure_date").glob("????.parquet"))
     A, B = set(), set()
     if dd_files:
         dd = pd.concat(
@@ -526,7 +528,7 @@ def compute_active(codes, ws, we):
         ly = (av.str[:4].astype(int) + 1).astype(str) + av.str[4:]
         B = set(dv.loc[(ly >= ws) & (ly <= we)])
     have = set()
-    inc_dir = ROOT / "parquet_v2" / "income"
+    inc_dir = FACT_ROOT / "income"
     for f in inc_dir.glob("????.parquet"):
         have.update(pd.read_parquet(f, columns=["ts_code"])["ts_code"].unique())
     ppath = STATE_DIR / "income_progress.json"
@@ -652,7 +654,7 @@ def run_incremental(codes, apis, dry_run=False, ws=None, we=None):
 
     result, total_fails = {}, 0
     for api in apis:
-        rows_before = count_parquet_rows(ROOT / "parquet_v2" / api)
+        rows_before = count_parquet_rows(FACT_ROOT / api)
         if api in VIP_MAP:
             frames, fails = [], 0
             for period in periods:
@@ -706,7 +708,7 @@ def register_views():
     """把 parquet 注册为业务层 lake 视图(幂等;2026-09-28 起原 minute_v2.duckdb 已退役)"""
     import duckdb
     for api in FIELDS:
-        files = sorted((ROOT / "parquet_v2" / api).glob("????.parquet"))
+        files = sorted((FACT_ROOT / api).glob("????.parquet"))
         if not files:
             log(f"[视图] {api}: 无 parquet,跳过")
             continue

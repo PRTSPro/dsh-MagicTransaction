@@ -14,6 +14,10 @@ ducklake_*/
 *.gz
 parquet_v2/
 parquet_v2_test/
+# 🔴 2026-10-17 三层架构迁移：E 盘旧事实层副本（52 GB，**回滚保险**，验收后删）
+# 它没被 ignore 过 ⇒ `git add -A` 会把它整包纳入（实测：git status 里是 `?? _old_parquet_v2_20261017/`）。
+# 加这一行 = 防误提交 52 GB 二进制；删副本后这行可留（不会碍事）。
+_old_parquet_v2_*/
 报告/
 
 # ---- 大体积产物目录 ----

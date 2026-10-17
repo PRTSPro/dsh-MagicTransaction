@@ -53,7 +53,13 @@ from _common import emit_verdict                                   # noqa: E402
 from lakedb import LAKES, Lake                                     # noqa: E402
 
 ROOT = Path(r"E:\A-data")
-ROOT_N = ROOT.as_posix().lower().rstrip("/") + "/"
+# 🔴 **2026-10-17 三层架构**：判据的"本仓"必须按**三层根**判，不能按单一盘符 ——
+#    视图引用的数据现在分布在不同盘（业务层在 E 盘仓根、原始层 D:\A-data\raw、
+#    事实层 D:\A-data\fact），而"在不在本仓"问的是**"这路径是不是我们自己管的数据"**，
+#    不是"在哪块盘"。按单盘符判 ⇒ 迁移后每一条合法视图都会被判"本仓外"（假红），
+#    那会训练人忽略这条判据（比漏报更伤）。
+from 路径 import RAW_ROOT, FACT_ROOT                                          # noqa: E402
+_IN_REPO_ROOTS = [ROOT, RAW_ROOT, FACT_ROOT]
 _KNOWN_FLAGS = ("--json", "--self-test")
 
 # 视图 SQL 里的绝对路径（含 list_value('F:/...') 里的多个字面量）
@@ -69,7 +75,8 @@ def _abs_paths(sql: str) -> list:
 
 
 def _outside(path: str) -> bool:
-    return not (path.lower().rstrip("/") + "/").startswith(ROOT_N)
+    p = path.lower().rstrip("/") + "/"
+    return not any(p.startswith(r.as_posix().lower().rstrip("/") + "/") for r in _IN_REPO_ROOTS)
 
 
 def _missing(path: str) -> bool:
@@ -97,11 +104,12 @@ def self_test() -> list:
     为什么要有 ②：① 只证明 check_paths 会红，证明不了"真库扫描这条链"会红 ——
     而本域的存在理由正是"扫描必须能红"（2026-10-09 的事故形态就是全绿）。
     """
-    good = ROOT.as_posix() + "/parquet_v2/adj_factor/*.parquet"
+    good = FACT_ROOT.as_posix() + "/adj_factor/*.parquet"     # 事实层现在在 D 盘（2026-10-17）
     cases = [
-        (["F:/A-data/parquet_v2/adj_factor/*.parquet"], True, "外仓路径(F:)"),
-        ([ROOT.as_posix() + "/parquet_v2/_no_such_dir_/x.parquet"], True, "仓内但不存在"),
-        ([good], False, "仓内正常 glob"),
+        (["F:/A-data/parquet_v2/adj_factor/*.parquet"], True, "外仓路径(F:，任一层的盘符之外)"),
+        ([FACT_ROOT.as_posix() + "/_no_such_dir_/x.parquet"], True, "本仓内但不存在"),
+        ([good], False, "本仓正常 glob（事实层）"),
+        ([ROOT.as_posix() + "/AGENTS.md"], False, "本仓正常文件（仓根，E 盘）"),
     ]
     errs = []
     for paths, want_bad, name in cases:

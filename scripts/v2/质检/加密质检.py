@@ -13,7 +13,7 @@ r"""
 
     C1 表齐备与非空          7 张表都在、且核心表有行
     C2 K 线唯一键             (symbol, freq, ts) 无重复
-    C3 周期连续性             **逐周期**的日完整性（1m/5m/15m/30m/1h/1d；当日与各标的自身首日豁免），
+    C3 周期连续性             **逐周期**的日完整性（1m/5m/15m/30m/1h/**4h/8h**/1d；当日与各标的自身首日豁免），
                               缺口**分四档归因**（Q12(a)，2026-10-15）：
                                 · **整天缺失 / 根数不足** 各自拆成
                                   「**从未尝试**」（账本无此行）与「**取了但缺**」（账本 ok）——
@@ -38,6 +38,13 @@ r"""
                               ② **资金费集合对拍**（2026-10-03 新增）：抽 2 只标的的随机
                                 30 天窗口，源站 vs 库内按时刻**集合逐位比** —— 离线判据
                                 分不清"交易所切换周期"与"我们丢条"，只有这条能发现缺条
+    C9 周期契约（产线↔判据）  `落地\加密日更.py::DEFAULT_FREQS` 与本文 `BARS_PER_DAY` 的
+                              **键集必须全等**（2026-10-17 新增，**防脱钩**）：任一侧多一档
+                              或少一档 ⇒ FAIL 并点名。两个方向都有前科 ——
+                              产线有而判据无 = C3 对该档**全盲**（本轮 4h/8h 的病因）；
+                              判据有而产线无 = 该档**没人维护**（2026-10-15 的 30m，只有 29 只）。
+                              **不连库**（源码 AST 解析；不 import —— 落地脚本模块级会开日志
+                              运行段 ⇒ 会撞日志域 L7），故库挂不上时它也照样给结论。
 
 用法：
     python 加密质检.py                 # 离线全检（秒级）
@@ -50,6 +57,7 @@ r"""
 """
 from __future__ import annotations
 
+import ast
 import os
 import sys
 import json
@@ -80,7 +88,19 @@ LAG_LIMIT = {"kline": 3.0, "funding": 9.0, "open_interest": 3.0,
              # （加密在日更里是每日一步 ⇒ 26h，与 `crypto status` 的缺省 cadence 同值），
              # 而不是按数据粒度给 3h —— 后者会在两次日更之间**必然误报**，
              # 长期误报会训练人忽略告警。
-             "kline:1h": 26.0, "kline:1d": 26.0, "kline:1m@now": 26.0}
+             "kline:1h": 26.0, "kline:1d": 26.0, "kline:1m@now": 26.0,
+             # 🔴 4h/8h（2026-10-17 与"加进缺省集"同轮）：**必须给专属阈值** —— 缺省 3.0h
+             # 对这两档**结构性不可满足**：库里最新一根是**进行中的桶**（4h 桶 UTC
+             # 0/4/8/12/16/20；8h 桶 0/8/16），而它的 `ts` 是**桶起点** ⇒ 相对 1m 水位的
+             # 滞后天然落在 (0, 桶长) 里，与数据新不新鲜无关。
+             # 实测（2026-10-17 11:11 UTC，两档都新鲜到 08:00 = 物理上最新）：
+             #   kline:4h = 3.18h、kline:8h = 3.18h ⇒ 双双越过 3.0h ⇒ **假红**；
+             #   按桶算：4h 每桶最后 1h、8h 每桶最后 5h 必然如此（每天 25% / 62% 的时间）
+             #   ⇒ 长期误报会训练人忽略告警 —— 正是上面 1h/1d 那条注释要避免的事。
+             # 取值 = **2 × 桶长**（8.0 / 16.0）：下界必须 > 桶长（否则结构性误报），
+             # ×2 留"整轮失败/跳过一次刷新"的余量；"停更半天"照样抓得住
+             # （比 1h/1d 的 26h 严得多 —— 那个 26h 是"日更每日一步"时代的遗留值）。
+             "kline:4h": 8.0, "kline:8h": 16.0}
 
 #: 「缺口在收敛」判据（Q10(c)）的**上一轮基线**存放处。
 #: 为什么必须落盘：判据是"跨轮比较"，而每一轮质检都是**独立进程**（门禁 / 人工 / 日更后各跑一次）
@@ -298,7 +318,16 @@ def c2_unique(con, rep: Report) -> None:
 # ---------------------------------------------------------------- C3 周期连续性
 
 #: 各周期**一个完整 UTC 日**应有的根数（7×24，无休市）—— C3 的期望值表。
-BARS_PER_DAY = {"1m": 1440, "5m": 288, "15m": 96, "30m": 48, "1h": 24, "1d": 1}
+#:
+#: 🔴 **键集必须与 `落地\加密日更.py::DEFAULT_FREQS` 全等**（2026-10-17 起由 **C9** 机械判定）：
+#:   · 产线在维护、这里没有 ⇒ 本函数的 `want is None ⇒ continue` 会让**这一档整档不判**
+#:     （4h 就是带着这个盲区进来的：库里 224 万行、2023-09-01 起，而 C3 从没看过它一眼）；
+#:   · 这里有、产线不维护 ⇒ 判据在看一个没人管的档（2026-10-15 的 30m：只有 29 只、
+#:     停在 10-14 20:00，三处看门狗全绿）。
+#: 4h/8h 取值 = 24h ÷ 桶长（4 / 8）⇒ 6 / 3；桶对齐实测 = UTC 0/4/8/12/16/20 与 0/8/16
+#: （10-17 只读探针，见 `工作区\日更加中频周期_20261017\_证据\探针_4h8h_改前.txt` §2）。
+BARS_PER_DAY = {"1m": 1440, "5m": 288, "15m": 96, "30m": 48, "1h": 24,
+                "4h": 6, "8h": 3, "1d": 1}
 
 
 def c3_minute_continuity(con, rep: Report, symbols: list, *, use_baseline: bool = True) -> None:
@@ -646,7 +675,8 @@ def c6_import_log(con, rep: Report) -> None:
     tail = f"ok={ok} fail={fail} partial={part}"
     if fail:
         # 🔴 2026-10-05 review CRYPTO-DATA-01：原文案称「重跑日更会自愈补做失败项」，
-        # 而 todo 只在 --start/--end 窗口内（缺省 [今天-2,今天] × 10 只缺省标的 × 3 缺省周期）
+        # 而 todo 只在 --start/--end 窗口内（缺省 [今天-2,今天] × 10 只缺省标的 × 8 缺省周期；
+        # 8 = 2026-10-17 起 DEFAULT_FREQS 的档数，此前 6，更早 3）
         # ⇒ 实测 906,684 条 fail 里只有 351 条落在窗口内、且与缺省标的交集为 0 ⇒ 缺省日更可
         # 重取 0 条；另 735,706 条（81%）在 symbol_meta.onboard_date 之前 ⇒ 结构性不可愈。
         try:
@@ -657,7 +687,7 @@ def c6_import_log(con, rep: Report) -> None:
             pre = 0
         rep.add("C6", "import_log 无积压", "WARN",
                 f"{tail} —— fail 中 **{pre} 条在上市日之前（结构性不可愈）**；缺省日更只覆盖"
-                f"[今天-2,今天]×10 只×3 周期 ⇒ 窗口外的 fail 不会被自动重取，要重取须显式"
+                f"[今天-2,今天]×10 只×8 周期 ⇒ 窗口外的 fail 不会被自动重取，要重取须显式"
                 f" --start/--end / --force-days / --full；partial = 未走完的当日，下次自动 tail-refresh")
     else:
         rep.add("C6", "import_log 无积压", "PASS",
@@ -994,6 +1024,102 @@ def _c8_funding(con, rep: Report, CS, http, symbols: list, seed: int, n_pick: in
                     f"{sym} {s.date()}~{e.date()} {len(ss)} 条按时刻集合逐位一致")
 
 
+# ---------------------------------------------------------------- C9 周期契约（产线 ↔ 判据）
+
+#: 产线（落地脚本）的缺省周期集所在文件 —— C9 从**源码**里读它的 `DEFAULT_FREQS`。
+#: ⚠️ 只解析文本，**不 import**（理由见 `parse_module_literal`）。
+DAILY_LANDING = Path(__file__).resolve().parent.parent / "落地" / "加密日更.py"
+
+
+def parse_module_literal(src: str, name: str):
+    """**纯函数**：从源码里取模块级字面量赋值 `name = ("…", …)` ⇒ `tuple[str]`；取不到 ⇒ `None`。
+
+    🔴 为什么读**源码**而**不** `import`（2026-10-17 实测的副作用，别改回去）：
+    `落地\加密日更.py` 在模块级就 `_日志setup("加密日更").tee()` —— 开一个 logs 运行段。
+    判据侧 import 它 = **每轮质检凭空多出一个"加密日更"运行段**，而它永远不会
+    `run.finish` ⇒ 直接撞**日志域 L7「未收尾」**（判红），还会污染运行台账。
+    AST 解析零副作用，且**同样 fail-closed**：改名 / 换成非字面量 ⇒ `None` ⇒ C9 判红
+    （静默返回空集 = 判据假绿，正是要防的）。
+    """
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return None
+    for node in tree.body:
+        targets = []
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, ast.AnnAssign):        # `NAME: tuple = (…)` 也认
+            targets = [node.target]
+        if not any(isinstance(t, ast.Name) and t.id == name for t in targets):
+            continue
+        v = node.value
+        if not isinstance(v, (ast.Tuple, ast.List)):
+            return None
+        if not all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in v.elts):
+            return None                              # 含非常量元素 ⇒ 认不出 ⇒ fail-closed
+        return tuple(e.value for e in v.elts)
+    return None
+
+
+def freq_contract(daily_freqs, judge_freqs) -> dict:
+    """**纯函数**：产线缺省周期集 ↔ 判据周期集 的契约判定（C9 的核心；不连库）。
+
+    口径 = **键集全等**（**不**取"判据集 ⊆ 缺省集" —— 那个口径放走下面第二个方向）：
+      · 只在 `DEFAULT_FREQS` ⇒ **产线在维护、判据全盲**：C3 的逐日根数对这一档恒 `continue`
+        （2026-10-17 的 4h/8h：库里 224 万行 4h、2023-09-01 起，C3 从没看过它一眼）；
+      · 只在 `BARS_PER_DAY` ⇒ **判据在看产线不管的档**：2026-10-15 的 30m（判据 6 档、
+        缺省集 5 档 ⇒ 30m 只有 29 只、停在 10-14 20:00，而三处看门狗全绿）。
+    两个方向都判 FAIL；任一集合为空也判 FAIL（fail-closed：把"解析失败"当通过 = 假判据）。
+    """
+    d, j = set(daily_freqs or ()), set(judge_freqs or ())
+    if not d or not j:
+        return {"status": "FAIL",
+                "detail": f"周期集读空（产线 {sorted(d)} / 判据 {sorted(j)}）"
+                          f"—— fail-closed：读不到就判红，不许当通过"}
+    only_daily = sorted(d - j)
+    only_judge = sorted(j - d)
+    if only_daily or only_judge:
+        parts = []
+        if only_daily:
+            parts.append(f"产线维护但**判据全盲**：{only_daily}（`DEFAULT_FREQS` 有、"
+                         f"`BARS_PER_DAY` 没有 ⇒ C3 逐日根数对这一档不判）")
+        if only_judge:
+            parts.append(f"判据在看但**产线不管**：{only_judge}（`BARS_PER_DAY` 有、"
+                         f"`DEFAULT_FREQS` 没有 ⇒ 该档没人维护）")
+        return {"status": "FAIL", "detail": "；".join(parts)}
+    _order = "/".join(daily_freqs)
+    return {"status": "PASS",
+            "detail": f"键集全等（{len(d)} 档：{_order}）—— 产线维护的每一档都有判据"}
+
+
+def c9_freq_contract(rep: Report) -> None:
+    """C9：把「产线加档、判据没加」变成机械可检（**不连库**，先于连接跑）。
+
+    🔴 为什么必须有它（2026-10-17）：`DEFAULT_FREQS` 加 4h/8h 时，判据侧 `BARS_PER_DAY`
+    若不同步，C3 对这两档**全盲**；而三处看门狗里只有 C7（逐 freq 水位）是动态取库的 ⇒
+    只靠"记得同步"就是 2026-10-15 那次脱钩（30m）的重演。
+    ⚠️ 判据侧另有一处**孪生**要人工记得同步：`LAG_LIMIT` 的逐 freq 滞后阈值
+    （缺省 3.0h 对粗粒度档结构性不成立，见那里的注释）—— 它按"档"取阈值、不成集合，
+    故不做机械判据；已在 `BARS_PER_DAY` 与 `DEFAULT_FREQS` 两处注释里点名。
+    """
+    try:
+        src = DAILY_LANDING.read_text(encoding="utf-8")
+    except OSError as e:                                        # noqa: BLE001
+        rep.add("C9", "周期契约（产线↔判据）", "FAIL",
+                f"读不到产线脚本 {DAILY_LANDING}：{e}（路径/权限变了 ⇒ fail-closed 判红）")
+        return
+    daily = parse_module_literal(src, "DEFAULT_FREQS")
+    if daily is None:
+        rep.add("C9", "周期契约（产线↔判据）", "FAIL",
+                f"{DAILY_LANDING.name} 里取不到模块级字面量 DEFAULT_FREQS"
+                f"（改名 / 改成非字面量 / 语法错误？）—— fail-closed：取不到就判红，不许静默跳过")
+        return
+    got = freq_contract(daily, tuple(BARS_PER_DAY))
+    rep.add("C9", "周期契约（产线↔判据）", got["status"],
+            got["detail"] + f"｜源码 = {DAILY_LANDING.name}")
+
+
 # ---------------------------------------------------------------- 离线自证
 
 def selftest() -> int:
@@ -1029,6 +1155,14 @@ def selftest() -> int:
       ⑯ 100 → 120 ⇒ 红    ⑰ 100 → 80 ⇒ 绿    ⑱ 无基线 ⇒ 不判红（skip）
       ⑲ 100 → 100 ⇒ warn（刻意：持平判红会让"同批缺口被反复质检"次次红）
       ⑳ 基线往返（原子写→读回）+ 坏基线 ⇒ 视作无基线（**不许**把读失败判成"缺口在扩大"）
+
+    C9 六例（2026-10-17，本轮 4h/8h 的**本体产物**：防"产线加档、判据没加"）：
+      ㉑ 键集全等 ⇒ PASS（含 4h/8h）
+      ㉒ 产线有 4h/8h 而判据没有 ⇒ FAIL 且**点名**这两档（C3 对该档全盲 = 本轮病因）
+      ㉓ 判据有 30m 而产线没有 ⇒ FAIL（2026-10-15 那次的形态：判据在看没人管的档）
+      ㉔ 任一侧读空 ⇒ FAIL（fail-closed）
+      ㉕ 源码解析 fail-closed：常量改名 / 非字面量 ⇒ None（不是静默跳过）
+      ㉖ **真文件**（落地/加密日更.py）与本文 BARS_PER_DAY **键集全等** —— 4h/8h 同步的机械留痕
     """
     from datetime import date, datetime, timedelta
 
@@ -1180,8 +1314,34 @@ def selftest() -> int:
          symbol_staleness([("X", [13.0])], limit_days=20) == ([], []), "limit=20"),
     ]
 
+    # ---- C9：产线缺省周期集 ↔ 判据周期集（防脱钩；2026-10-17 4h/8h 轮的**本体产物**）-------
+    # 判据：**键集全等** ⇒ 绿；两个方向**各自**必须能红；解析不出来也必须红（fail-closed）。
+    _c_same = freq_contract(("1m", "1h", "4h", "8h", "1d"), ("1m", "1h", "4h", "8h", "1d"))
+    _c_daily_more = freq_contract(("1m", "1h", "4h", "8h", "1d"), ("1m", "1h", "1d"))
+    _c_judge_more = freq_contract(("1m", "1h", "1d"), ("1m", "30m", "1h", "1d"))
+    _c_vac = (freq_contract((), ("1m",))["status"], freq_contract(("1m",), ())["status"])
+    _c_real = parse_module_literal(DAILY_LANDING.read_text(encoding="utf-8"), "DEFAULT_FREQS")
+    cases += [
+        ("C9 键集全等 ⇒ PASS（含 4h/8h）", _c_same["status"] == "PASS", _c_same["detail"]),
+        ("C9 产线有 4h/8h 而判据没有 ⇒ FAIL 且**点名**这两档（本轮要防的方向：C3 全盲）",
+         _c_daily_more["status"] == "FAIL" and "4h" in _c_daily_more["detail"]
+         and "8h" in _c_daily_more["detail"], _c_daily_more["detail"]),
+        ("C9 判据有 30m 而产线没有 ⇒ FAIL（2026-10-15 那次的形态：判据在看没人管的档）",
+         _c_judge_more["status"] == "FAIL" and "30m" in _c_judge_more["detail"],
+         _c_judge_more["detail"]),
+        ("C9 任一侧读空 ⇒ FAIL（fail-closed：读不到不许当通过）",
+         _c_vac == ("FAIL", "FAIL"), str(_c_vac)),
+        ("C9 源码解析 fail-closed：常量改名 / 非字面量 ⇒ None（不是静默跳过）",
+         parse_module_literal('DEFAULT_FREQS_X = ("1m",)', "DEFAULT_FREQS") is None
+         and parse_module_literal("DEFAULT_FREQS = list(_X)", "DEFAULT_FREQS") is None,
+         "renamed/non-literal"),
+        ("C9★ 真文件（落地/加密日更.py）+ 本文 BARS_PER_DAY：**键集全等**（本轮 4h/8h 同步的机械留痕）",
+         _c_real is not None and freq_contract(_c_real, tuple(BARS_PER_DAY))["status"] == "PASS",
+         f"daily={_c_real} judge={tuple(BARS_PER_DAY)}"),
+    ]
+
     bad = 0
-    out("【离线判据自证（C3 缺口分档+收敛 / C7 覆盖+逐标的水位 / C4 资金费结构）】")
+    out("【离线判据自证（C3 缺口分档+收敛 / C7 覆盖+逐标的水位 / C4 资金费结构 / C9 周期契约）】")
     for label, cond, detail in cases:
         out(f"  {'✓' if cond else '✗'} {label} —— {detail}")
         bad += 0 if cond else 1
@@ -1229,6 +1389,9 @@ def main(argv: list) -> int:
     t0 = time.time()
     rep = Report()
     out("加密域质检（ducklake_crypto，UTC 口径）")
+    # 🔴 C9 **先于连接**跑（2026-10-17）：它判的是**代码契约**（产线缺省周期集 ↔ 本文判据集），
+    # 与库/网络全无关 ⇒ 库挂不上时也必须给结论（否则"库坏了"会把契约盲区一起藏掉）。
+    c9_freq_contract(rep)
     try:
         con = connect()
     except Exception as e:                                    # noqa: BLE001

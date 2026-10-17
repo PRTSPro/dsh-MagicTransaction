@@ -40,6 +40,7 @@ for _s in (sys.stdout, sys.stderr):
 
 ROOT = Path(r"E:\A-data")
 sys.path.insert(0, str(ROOT / "scripts" / "v2"))
+from 路径 import RAW_ROOT, FACT_ROOT  # noqa: E402  (2026-10-17 三层架构迁移)
 sys.path.insert(0, str(ROOT / "scripts" / "v2" / "质检"))
 
 from lakedb import lake_attach                                    # noqa: E402
@@ -365,7 +366,7 @@ def f7_params(con) -> tuple[str, str, list[str]]:
 
 
 def f8_raw(con) -> tuple[str, str, list[str]]:
-    raw = ROOT / "parquet_v2" / "raw" / "fut"
+    raw = RAW_ROOT / "fut"
     if not raw.exists():
         return "WARN", "原始层目录不存在（跑一次期货日更即可）", []
     days = sorted(p.name for p in raw.iterdir() if p.is_dir() and p.name != "_index")
@@ -577,6 +578,30 @@ def self_test() -> int:
         con.close()
     # ⚠️ 例数**动态取**：写死数字在加用例后会变成假陈述（本轮加 3 例即踩）。
     out(f"自检结论 {'PASS（%d 例负例/正例全部符合预期）' % len(checks) if ok_all else 'FAIL'}")
+
+    # ---- 日历边界自检（纯函数，不连库）--------------------------------------
+    # 起因 = 2026-10-17 J3 重建验收：`Calendar.trading_day` 对 `hour<6` 取"上一开市日"，
+    # 而**日历首日**没有上一开市日 ⇒ 直接 `return None` ⇒ 该日 00:00–06:00 的 bar 被静默丢弃
+    # （实测 B0/C0/FU0/L0/M0/TA0 的 1d 2009-01-05 共 6 行 = 在役库有、重建没有）。
+    # **一正一反**：修好首日归当日 ✅；同时**非开市日仍必须 None**（证明不是"一律放行"）。
+    import datetime as _dt                                                  # noqa: PLC0415
+    from 期货规则 import Calendar as _Cal                                    # noqa: PLC0415
+    _cal = _Cal(["20090105", "20090106", "20090109", "20090112"])            # 0109=周五 0112=周一
+    _edge = [
+        (_dt.datetime(2009, 1, 5, 0, 0), "20090105", "首日 00:00 ⇒ 归当日（修复目标）"),
+        (_dt.datetime(2009, 1, 5, 3, 30), "20090105", "首日 03:30 ⇒ 归当日"),
+        (_dt.datetime(2009, 1, 6, 2, 0), "20090106", "次日凌晨 ⇒ 归上一开市日所开夜盘"),
+        (_dt.datetime(2009, 1, 10, 2, 0), "20090112", "周六尾巴 ⇒ 归下周一（原口径不变）"),
+        (_dt.datetime(2009, 1, 5, 15, 0), "20090105", "首日日盘 ⇒ 当日"),
+        (_dt.datetime(2009, 1, 4, 2, 0), None, "首日之前 & 非开市 ⇒ **仍 None**（没放宽）"),
+    ]
+    for ts, want, why in _edge:
+        got = _cal.trading_day(ts)
+        ok = got == want
+        ok_all = ok_all and ok
+        out(f"  {'✓' if ok else '✗'} 日历边界 {ts}：{got!r}" +
+            ("" if ok else f"  ← 期望 {want!r}") + f"｜{why}")
+    out(f"自检结论 {'PASS（%d 例负例/正例 + %d 例日历边界全部符合预期）' % (len(checks), len(_edge)) if ok_all else 'FAIL'}")
     return 0 if ok_all else 1
 
 

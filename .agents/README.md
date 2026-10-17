@@ -21,6 +21,15 @@
 | alpha-cli | [skills/alpha-cli/SKILL.md](skills/alpha-cli/SKILL.md) | 因子(alpha)研究系统（`md_tools alpha` + alpha_ops/panel/bench）：加因子/算因子/对拍/IC·IR·分层·严格门/扩库；行情与日更走 data-cli，策略与回测走 strategy-dev/backtest-cli |
 | live-cli | [skills/live-cli/SKILL.md](skills/live-cli/SKILL.md) | 实盘信号台（`apps\live`，独立本地仓）：出操作单/回填成交/持仓台账/盘中快照/尾盘预演/T+1 复盘/doctor 自检；信号=建议、不自动下单 |
 | ann-cli | [skills/ann-cli/SKILL.md](skills/ann-cli/SKILL.md) | 公告域（`ducklake_ann`）：全量公告检索/markdown 正文（ann_md）/日更 ⑧c·⑧d/fin 投影契约/翻页与日期陷阱 |
+| rep-cli | [skills/rep-cli/SKILL.md](skills/rep-cli/SKILL.md) | 研报域（`ducklake_rep`，2026-10-12 新增）：全市场研报拉取/PDF→markdown 存档/派生汇总/日更 ⑧e·⑧f/R1~R8 质检 |
+| fut-cli | [skills/fut-cli/SKILL.md](skills/fut-cli/SKILL.md) | 期货域（`ducklake_fut`，2026-10-13 新增）：1min 多周期落地与查询、**夜盘归下一交易日**、1 万元档品种筛选、期货回测（`--market fut`） |
+| log-cli | [skills/log-cli/SKILL.md](skills/log-cli/SKILL.md) | 统一日志系统 + 回看模块（`logs\` 分段/封口、`日志.py` list·tail·stats·grep·prune、`回看.py` 会话归档+操作台账）；门禁「日志域质检」L1~L10 |
+| daily-review | [skills/daily-review/SKILL.md](skills/daily-review/SKILL.md) | 每日复盘（DSH 03:00）：证据包 → 判断篇九节 → 改进台账闭环；**零遗留是判据**（approved 跨天判红）；判断分叉先 grill；门禁「复盘域」 |
+| deep-review | [skills/deep-review/SKILL.md](skills/deep-review/SKILL.md) | （见上表同名行）※ 本行占位勿删 |
+| mode-preset | [skills/mode-preset/SKILL.md](skills/mode-preset/SKILL.md) | 双模式预设装配（bundle→install_bundle→Loader 行→新会话验证）：一处两模式、漂移判据 `预设体检.py`、改动四步协议 |
+| dev-mode | [skills/dev-mode/SKILL.md](skills/dev-mode/SKILL.md) | 开发模式岗位：对**系统本体**负责（脚本/链路/池/因子/回测/文档/门禁 + 两个预设本身）；落盘判据与"这活儿归谁"边界 |
+| prod-mode | [skills/prod-mode/SKILL.md](skills/prod-mode/SKILL.md) | 生产模式岗位：投资全能员工·生产（研发策略/回测/投顾/操作单/复盘/知识沉淀）；**只读系统、只写产出**；缺陷三段处置 |
+| team-collab | [skills/team-collab/SKILL.md](skills/team-collab/SKILL.md) | Agent team 跨模式协作：`spawn_teammate` 的 mode 语义与 fail-closed、**不可嵌套建团**、写权不重叠、缺陷单六段格式、拉 prod 做只读验收 |
 
 ## 常驻文档（`.agents/docs\`，AGENTS.md 索引按需读）
 

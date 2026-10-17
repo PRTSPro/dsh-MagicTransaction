@@ -36,8 +36,10 @@ from lakedb import notify_backup                         # noqa: E402
 from 交易日历 import load_calendar_or_exit               # noqa: E402
 
 ROOT = Path(r"E:\A-data")
-AF_DIR = ROOT / "parquet_v2" / "adj_factor"
-FACT_DIR = ROOT / "parquet_v2" / "1min"        # v2 事实层（v1 退役后的前收来源）
+sys.path.insert(0, str(ROOT / "scripts" / "v2"))
+from 路径 import RAW_ROOT, FACT_ROOT  # noqa: E402  (2026-10-17 三层架构迁移)
+AF_DIR = FACT_ROOT / "adj_factor"
+FACT_DIR = FACT_ROOT / "1min"        # v2 事实层（v1 退役后的前收来源）
 META_DIR = ROOT / "元数据"
 SERVERS = [("119.97.185.59", 7709), ("124.70.133.119", 7709), ("123.60.73.44", 7709)]
 
@@ -387,7 +389,7 @@ def mode_extend(重算自: str | None = None):
 
 # ---------------------------------------------------------------- 事件明细落地
 
-XDXR_DIR = ROOT / "parquet_v2" / "xdxr"
+XDXR_DIR = FACT_ROOT / "xdxr"
 
 
 def mode_dump_events(args):

@@ -56,11 +56,12 @@ import pandas as pd
 
 ROOT = Path(r"E:\A-data")
 sys.path.insert(0, str(ROOT / "scripts" / "v2"))
+from 路径 import RAW_ROOT, FACT_ROOT  # noqa: E402  (2026-10-17 三层架构迁移)
 
 import 原始层 as RAW                                              # noqa: E402
 
 RAW_DOMAIN = "news"
-FACT_DIR = ROOT / "parquet_v2" / "news"
+FACT_DIR = FACT_ROOT / "news"
 COLS = ["ts", "source", "sid", "title", "content", "url", "symbols", "fetched_at"]
 CST = dt.timezone(dt.timedelta(hours=8))
 

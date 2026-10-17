@@ -80,7 +80,9 @@ except Exception as _e_raw:                                # noqa: BLE001
     _RAW_IMPORT_ERR = str(_e_raw)
 
 ROOT = Path(r"E:\A-data")
-OUT_DIR = ROOT / "parquet_v2" / "1min"
+sys.path.insert(0, str(ROOT / "scripts" / "v2"))
+from 路径 import RAW_ROOT, FACT_ROOT  # noqa: E402  (2026-10-17 三层架构迁移)
+OUT_DIR = FACT_ROOT / "1min"
 META_DIR = ROOT / "元数据"
 GW = "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/kline/mkline"
 JOBS = 4

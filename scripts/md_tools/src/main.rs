@@ -1,3 +1,8 @@
+// 宏展开递归上限：`json!({...})` 的**每个字段**都会让展开再嵌一层，宽对象（如 backup 的
+// manifest，2026-10-17 加 `data_sources` 后 ~50 字段）会撞 128 默认上限 ⇒
+// `error: recursion limit reached while expanding $crate::json_internal!`。
+// Rust 官方建议的修法（纯编译期、零运行时影响）；由开发模式 Lead 2026-10-17 授权加在此处。
+#![recursion_limit = "256"]
 #![allow(linker_messages)] // MSVC link.exe stdout noise
 mod alpha;
 mod alpha_bench;
@@ -14,6 +19,7 @@ mod emit;
 mod ind;
 mod kb;
 mod lake;
+mod paths;
 mod rep;
 mod status;
 
@@ -652,8 +658,8 @@ pub(crate) fn ducklake_attach(
 }
 
 fn cmd_build_biz(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let mut raw = String::from("E:/A-data/parquet_v2/1min"); // 事实层目录(按月/按日)
-    let mut fac = String::from("E:/A-data/parquet_v2/adj_factor/*.parquet");
+    let mut raw = format!("{}/1min", paths::FACT_ROOT); // 事实层目录(按月/按日)
+    let mut fac = format!("{}/adj_factor/*.parquet", paths::FACT_ROOT);
     let mut full = false;
     let mut date = String::new();
     let mut auto = false;
@@ -963,7 +969,7 @@ fn collect_day_files(dir: &Path, ym: &str) -> Vec<String> {
 /// M2 月归档:日切片 → 月文件(先写月文件、校验行数/量/区间、再删日文件)
 /// 参数:--ym YYYY-MM(必填,拒绝当月) --raw DIR --dry-run
 fn cmd_archive_month(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let mut raw = String::from("E:/A-data/parquet_v2/1min");
+    let mut raw = format!("{}/1min", paths::FACT_ROOT);
     let mut ym = String::new();
     let mut dry = false;
     let mut as_json = false;

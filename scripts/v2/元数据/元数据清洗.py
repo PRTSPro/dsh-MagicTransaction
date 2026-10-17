@@ -27,9 +27,21 @@ from pathlib import Path
 import duckdb
 import pandas as pd
 
+# --- 2026-10-17 三层架构迁移：事实层(D:\A-data\fact)/原始层(D:\A-data\raw) 单一来源 ---
+# ⚠️ 必须放在**首个使用点之前**（V2_RAW 在下面就用到 FACT_ROOT；晚一行就是 NameError）
+import sys
+# --- 2026-10-17 三层架构迁移：事实层(D:\A-data\fact)/原始层(D:\A-data\raw) 单一来源 ---
+# ⚠️ 这个头**自足**（不依赖本文件已导入什么）：早期版本用裸 `sys`/`Path`，
+#    碰上 `import sys as _sys_enc` 或只有 `pathlib.Path` 的文件就没绑定 ⇒ NameError，
+#    而它只在**真跑/被 import 时**才炸（实测 t5_业务层 拖垮 run_all ⇒ T1~T10 全不可用）。
+import sys as _sys_p
+import pathlib as _pl_p
+_sys_p.path.insert(0, str(_pl_p.Path(__file__).resolve().parents[3] / "scripts" / "v2"))
+from 路径 import RAW_ROOT, FACT_ROOT  # noqa: E402
+
 META_DIR = Path(r"E:\A-data\元数据")
 META = META_DIR / "全量标的_含退市.csv"
-V2_RAW = "E:/A-data/parquet_v2/1min/**/*.parquet"
+V2_RAW = FACT_ROOT.as_posix() + "/1min/**/*.parquet"
 # 2026-09-28 DuckLake 切换:业务层 = ducklake(catalog+data),连接见下方 ATTACH 段
 t0 = time.time()
 
@@ -39,6 +51,7 @@ t0 = time.time()
 import os as _os_log, sys as _sys_log
 _sys_log.path.insert(0, _os_log.path.dirname(_os_log.path.dirname(_os_log.path.abspath(__file__))))
 from 日志 import setup as _日志setup
+
 _LOG = _日志setup("元数据清洗")
 
 
@@ -103,7 +116,7 @@ u["rows"] = u["rows"].fillna(0).astype("int64")
 u["has_data"] = u["rows"] > 0
 # 因子覆盖:直接从因子 parquet 取全集
 fac_codes = set()
-for f in Path(r"E:\A-data\parquet_v2\adj_factor").glob("*.parquet"):
+for f in (FACT_ROOT / "adj_factor").glob("*.parquet"):
     fac_codes.update(pd.read_parquet(f, columns=["ts_code"])["ts_code"].unique().tolist())
 u["has_factor"] = u["ts_code"].isin(fac_codes)
 u["is_delisted"] = u["delist_date"] != ""
@@ -134,14 +147,14 @@ log(f"  无数据 {len(u[~u['has_data']])} 只;无因子(有数据) "
 
 # ---------- 5) 缺因子清单 ----------
 log("统计缺因子明细(约 1 分钟)…")
-gap = con.execute("""
+gap = con.execute(f"""
     WITH fac AS (SELECT DISTINCT ts_code,
                         CAST(strptime(trade_date,'%Y%m%d') AS DATE) AS d
-                   FROM read_parquet('E:/A-data/parquet_v2/adj_factor/*.parquet'))
+                   FROM read_parquet('{FACT_ROOT.as_posix()}/adj_factor/*.parquet'))
     SELECT m.ts_code, COUNT(*) AS gap_rows,
            MIN(CAST(m.trade_time AS DATE)) AS gap_first,
            MAX(CAST(m.trade_time AS DATE)) AS gap_last
-      FROM read_parquet('E:/A-data/parquet_v2/1min/**/*.parquet') m
+      FROM read_parquet('{FACT_ROOT.as_posix()}/1min/**/*.parquet') m
       LEFT JOIN fac f ON m.ts_code = f.ts_code AND CAST(m.trade_time AS DATE) = f.d
      WHERE m.open IS NOT NULL AND m.close IS NOT NULL AND f.d IS NULL
      GROUP BY 1 ORDER BY gap_rows DESC""").fetchdf()

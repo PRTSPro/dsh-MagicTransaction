@@ -35,11 +35,12 @@ import duckdb
 import sys as _sys_lake
 _sys_lake.path.insert(0, r"E:\A-data\scripts\v2")
 from lakedb import lake_attach                       # noqa: E402
+from 路径 import RAW_ROOT, FACT_ROOT                 # noqa: E402  必须在下面 RAW_ALL/V2/FAC_DIR 之前
 
 LAKE_DESC = "ducklake(catalog+data, 2026-09-28 起)"
-RAW_ALL = "E:/A-data/parquet_v2/1min/**/*.parquet"
-V2 = Path(r"E:\A-data\parquet_v2\1min")
-FAC_DIR = Path(r"E:\A-data\parquet_v2\adj_factor")
+RAW_ALL = FACT_ROOT.as_posix() + "/1min/**/*.parquet"
+V2 = FACT_ROOT / "1min"
+FAC_DIR = FACT_ROOT / "adj_factor"
 CODE = "000014.SZ"          # 长历史标的(103 万根)
 OUT = Path(r"E:\A-data\_state\质检")
 
@@ -49,6 +50,7 @@ OUT = Path(r"E:\A-data\_state\质检")
 import os as _os_log, sys as _sys_log
 _sys_log.path.insert(0, _os_log.path.dirname(_os_log.path.dirname(_os_log.path.abspath(__file__))))
 from 日志 import setup as _日志setup
+
 _LOG = _日志setup("性能验收")
 _LOG.tee()          # 人读输出字节不变；逐行落盘（上限 20000 行）
 
@@ -148,7 +150,7 @@ def diff_check():
     nofac = c.execute(f"""
         WITH fac AS (SELECT DISTINCT ts_code,
                             CAST(strptime(trade_date,'%Y%m%d') AS DATE) AS d
-                       FROM read_parquet('E:/A-data/parquet_v2/adj_factor/*.parquet'))
+                       FROM read_parquet(FACT_ROOT.as_posix() + '/adj_factor/*.parquet'))
         SELECT COUNT(*) FROM read_parquet('{RAW_ALL}') m
           LEFT JOIN fac f ON m.ts_code=f.ts_code AND CAST(m.trade_time AS DATE)=f.d
          WHERE m.open IS NOT NULL AND m.close IS NOT NULL AND f.d IS NULL""").fetchone()[0]

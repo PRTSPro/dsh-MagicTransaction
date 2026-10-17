@@ -98,7 +98,14 @@ class Calendar:
                     prev = x
                 else:
                     break
-            return self.next_open(prev) if prev else None
+            if prev is None:
+                # 🔴 **日历首日**（没有"上一个开市日"可归）—— 2026-10-17 J3 重建验收实测：
+                # 直接 `return None` 会让该日 00:00–06:00 的 bar **静默消失**
+                # （B0/C0/FU0/L0/M0/TA0 的 1d `2009-01-05` 共 6 行 = 在役库有、重建没有）。
+                # 语义上没有"前一场夜盘"（它不在本日历覆盖范围内）⇒ 归**当日**才是那根 bar 的
+                # 真实归属（该日开市 ⇒ 归它；不开市 ⇒ 仍 None，不放宽）。
+                return d if self.is_open(d) else None
+            return self.next_open(prev)
         return d if self.is_open(d) else None
 
     def window(self, end: str, n: int) -> list[str]:

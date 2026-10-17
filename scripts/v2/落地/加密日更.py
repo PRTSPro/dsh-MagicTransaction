@@ -102,9 +102,21 @@ DEFAULT_SYMBOLS = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT",
 #: 与 C3/C7 判据**都按 6 档判**（含 30m），而缺省集只有 5 档 ⇒ 实测 `kline` 里 `30m`
 #: **只有 29 只、最新停在 2026-10-14 20:00**（其余档都在当天更新）⇒ **产线与判据脱钩**
 #: （同 FUT-JUDGE-02 的同类问题）。补进缺省集后，存量由 Q9(a) 水位排序滚动补齐。
+#: 🔴 **4h / 8h 进缺省集（2026-10-17 老板令：「那就再加上 4h 和 8h 的日更」）**：
+#: 装配侧（`apps\strategy` 的 `CRYPTO_FREQS`/`CRYPTO_SPAN_MINUTES`/`loader.VALID_FREQS`/
+#: `pipeline.CRYPTO_WANT_FREQ`）上一轮已放行 `bars="crypto:4h|8h"`，但缺省集不带它们
+#: ⇒ 日更**永不刷新**这两档，只能人工 `--start` 回补（4h 库里那 224 万行、2023-09-01 起
+#: 的 525 只就是这么攒的；8h 的全历史回补生产侧 2026-10-17 才在跑）。
+#: 加档后由 Q9(a) 水位排序滚动推进（落后最多的标的最先跑）。
+#: ⚠️ **加档必须同步判据**：`加密质检.py::BARS_PER_DAY`（C3 逐日根数）与
+#: `LAG_LIMIT`（C7① 逐 freq 滞后）都要有这两档 —— 否则就是 2026-10-15 那次
+#: 「产线加档、判据没加」的重演（30m 那次的镜像）。这条**已做成机械判据**：
+#: `加密质检.py` 的 **C9 周期契约** —— 本常量与 `BARS_PER_DAY` 的键集必须**全等**，
+#: 改一边不改另一边 ⇒ 门禁判红。**别只改这里。**
 #: 注：`--budget` 是**按数据集**算的（kline/funding/open_interest/long_short/taker_ratio/…），
-#: 与 freq 档数无关 ⇒ **加档不必改预算**（只是 kline 这一集的工作量 +20%）。
-DEFAULT_FREQS = ("1m", "5m", "15m", "30m", "1h", "1d")
+#: 与 freq 档数无关 ⇒ **加档不必改预算**（只是 kline 这一集的每标的请求数按档数上升：
+#: 6 → 8 档；预算不变 ⇒ 单轮覆盖的标的数下降，靠 Q9 水位轮转摊平）。
+DEFAULT_FREQS = ("1m", "5m", "15m", "30m", "1h", "4h", "8h", "1d")
 
 #: 合约统计类数据集的统计周期（交易所只给这几档）
 STATS_PERIOD = "1h"
@@ -1450,6 +1462,24 @@ def self_test() -> int:
     else:
         ok = False
         print("  ✗ bulk_replace 的 ROLLBACK 仍会盖掉原始异常")
+    # ── 缺省周期集（2026-10-17 加 4h/8h）：每一档都必须是**源侧认识**的周期 ──────────────
+    # 判据：DEFAULT_FREQS ⊆ `_cryptosrc.BINANCE_INTERVALS`（写错一个字符，直到日更跑起来才炸）。
+    # ⚠️ 判据侧的**孪生契约**（`加密质检.py::BARS_PER_DAY` 的键集必须与本常量**全等**）由
+    #    **那一侧的 C9 判据**负责判红，这里**不重复实现** —— 一处两源 = 迟早漂移；
+    #    且本文件模块级就 `_日志setup("加密日更").tee()`，判据侧 import 它会凭空多出一个
+    #    "加密日更"运行段（无 run.finish ⇒ 撞日志域 L7「未收尾」）⇒ 两侧都不许互相 import。
+    _bad_f = [f for f in DEFAULT_FREQS if f not in CS.BINANCE_INTERVALS]
+    if _bad_f:
+        ok = False
+        print(f"  ✗ DEFAULT_FREQS 里有源侧不认识的周期 {_bad_f}"
+              f"（可用 {'/'.join(CS.BINANCE_INTERVALS)}）")
+    else:
+        print(f"  ✓ DEFAULT_FREQS 全部可用（{len(DEFAULT_FREQS)} 档：{'/'.join(DEFAULT_FREQS)}）")
+    if len(set(DEFAULT_FREQS)) != len(DEFAULT_FREQS):
+        ok = False
+        print(f"  ✗ DEFAULT_FREQS 有重复项（同一档跑两遍=白烧预算）：{DEFAULT_FREQS}")
+    else:
+        print("  ✓ DEFAULT_FREQS 无重复项")
     print("自检：全部通过" if ok else "自检：**有失败**")
     return 0 if ok else 1
 

@@ -110,7 +110,8 @@ impl UniverseMode {
 
 /// 面板数据源（2026-10-10 新增）：A 股业务层（缺省）或 ETF 事实层。
 ///
-/// **为什么需要**：ETF 不在 `biz.day_adj`（那是 A 股个股域），而在独立事实层 `parquet_v2/etf/etf_day`
+/// **为什么需要**：ETF 不在 `biz.day_adj`（那是 A 股个股域），而在独立事实层 ETF 日线表
+/// （`D:\A-data\fact\etf\etf_day` —— 2026-10-17 前在 `parquet_v2\etf`，路径见 `crate::paths`）
 /// （CHESHI 迁移 + 腾讯日更，见 `.agents/docs/ETF域迁移与池子系统.md`）。面板口径**完全相同**：
 /// 不带前缀的价类列 = 后复权（ETF 事实层的 `*_adj`）、`adj_factor` 同列、`vol` = 股、`amount` = 元
 /// （`vwap = amount / vol`）⇒ 下游 223 条因子与 bench 判据**零改动**。注意这是「数据源」不是「域」：
@@ -130,8 +131,14 @@ pub enum DataSource {
     Fut,
 }
 
-/// ETF 日线事实层 glob（与 apps/strategy/sources.py::_ETF_DAY 同口径）
-pub const ETF_DAY_GLOB: &str = "E:/A-data/parquet_v2/etf/etf_day/*.parquet";
+/// ETF 日线事实层 glob（与 apps/strategy/sources.py::_ETF_DAY 同口径）。
+///
+/// **为何是函数不是常量**：根目录的单一来源是 `crate::paths::FACT_ROOT`，而 Rust 里 `const`
+/// 之间不能拼字符串（`concat!` 只吃字面量、不吃常量标识符）⇒ 写成常量就得把盘符再抄一遍
+/// —— 那正是本次迁移要消灭的东西。调用点本来就在 `format!` 里，函数零额外成本。
+pub fn etf_day_glob() -> String {
+    format!("{}/etf/etf_day/*.parquet", crate::paths::FACT_ROOT)
+}
 
 impl DataSource {
     pub fn parse(s: &str) -> Result<Self, String> {
@@ -154,7 +161,7 @@ impl DataSource {
     fn dates_sql(&self) -> String {
         match self {
             DataSource::Ashare => "SELECT DISTINCT CAST(trade_date AS VARCHAR) FROM biz.day_adj WHERE trade_date BETWEEN CAST(? AS DATE) AND CAST(? AS DATE) ORDER BY 1".to_string(),
-            DataSource::Etf => format!("SELECT DISTINCT CAST(trade_date AS VARCHAR) FROM read_parquet('{}') WHERE trade_date BETWEEN CAST(? AS DATE) AND CAST(? AS DATE) ORDER BY 1", ETF_DAY_GLOB),
+            DataSource::Etf => format!("SELECT DISTINCT CAST(trade_date AS VARCHAR) FROM read_parquet('{}') WHERE trade_date BETWEEN CAST(? AS DATE) AND CAST(? AS DATE) ORDER BY 1", etf_day_glob()),
             DataSource::Fut => "SELECT DISTINCT CAST(trading_day AS VARCHAR) FROM fut.fut_kline WHERE freq = '1d' AND trading_day BETWEEN CAST(? AS DATE) AND CAST(? AS DATE) ORDER BY 1".to_string(),
         }
     }
@@ -165,7 +172,7 @@ impl DataSource {
             }
             DataSource::Etf => format!(
                 "SELECT CAST(max(trade_date) AS VARCHAR) FROM read_parquet('{}')",
-                ETF_DAY_GLOB
+                etf_day_glob()
             ),
             DataSource::Fut => {
                 "SELECT CAST(max(trading_day) AS VARCHAR) FROM fut.fut_kline WHERE freq = '1d'"
@@ -176,7 +183,7 @@ impl DataSource {
     fn calendar_sql(&self) -> String {
         match self {
             DataSource::Ashare => "SELECT DISTINCT CAST(trade_date AS VARCHAR) FROM biz.day_adj WHERE trade_date <= CAST(? AS DATE) ORDER BY 1".to_string(),
-            DataSource::Etf => format!("SELECT DISTINCT CAST(trade_date AS VARCHAR) FROM read_parquet('{}') WHERE trade_date <= CAST(? AS DATE) ORDER BY 1", ETF_DAY_GLOB),
+            DataSource::Etf => format!("SELECT DISTINCT CAST(trade_date AS VARCHAR) FROM read_parquet('{}') WHERE trade_date <= CAST(? AS DATE) ORDER BY 1", etf_day_glob()),
             DataSource::Fut => "SELECT DISTINCT CAST(trading_day AS VARCHAR) FROM fut.fut_kline WHERE freq = '1d' AND trading_day <= CAST(? AS DATE) ORDER BY 1".to_string(),
         }
     }
@@ -185,14 +192,14 @@ impl DataSource {
     fn listing_sql(&self) -> String {
         match self {
             DataSource::Ashare => "SELECT ts_code, CAST(CAST(strptime(CAST(list_date AS VARCHAR), '%Y%m%d') AS DATE) AS VARCHAR) FROM biz.stock_universe".to_string(),
-            DataSource::Etf => format!("SELECT ts_code, CAST(min(trade_date) AS VARCHAR) FROM read_parquet('{}') GROUP BY 1", ETF_DAY_GLOB),
+            DataSource::Etf => format!("SELECT ts_code, CAST(min(trade_date) AS VARCHAR) FROM read_parquet('{}') GROUP BY 1", etf_day_glob()),
             DataSource::Fut => "SELECT symbol AS ts_code, CAST(min(trading_day) AS VARCHAR) FROM fut.fut_kline WHERE freq = '1d' GROUP BY 1".to_string(),
         }
     }
     fn bars_sql(&self) -> String {
         match self {
             DataSource::Ashare => "SELECT d.ts_code, CAST(d.trade_date AS VARCHAR), d.open, d.high, d.low, d.close, d.vol, d.amount, f.adj_factor FROM biz.day_adj d JOIN _alpha_codes c ON c.ts_code = d.ts_code LEFT JOIN biz.raw_adj_factor f ON f.ts_code = d.ts_code AND f.trade_date = strftime(d.trade_date, '%Y%m%d') WHERE d.trade_date BETWEEN CAST(? AS DATE) AND CAST(? AS DATE)".to_string(),
-            DataSource::Etf => format!("SELECT d.ts_code, CAST(d.trade_date AS VARCHAR), d.open_adj, d.high_adj, d.low_adj, d.close_adj, d.vol, d.amount, d.adj_factor FROM read_parquet('{}') d JOIN _alpha_codes c ON c.ts_code = d.ts_code WHERE d.trade_date BETWEEN CAST(? AS DATE) AND CAST(? AS DATE)", ETF_DAY_GLOB),
+            DataSource::Etf => format!("SELECT d.ts_code, CAST(d.trade_date AS VARCHAR), d.open_adj, d.high_adj, d.low_adj, d.close_adj, d.vol, d.amount, d.adj_factor FROM read_parquet('{}') d JOIN _alpha_codes c ON c.ts_code = d.ts_code WHERE d.trade_date BETWEEN CAST(? AS DATE) AND CAST(? AS DATE)", etf_day_glob()),
             // 期货：**恒等双视图**（无复权 ⇒ adj_factor 恒 1.0，与加密域同款先例）
             // ⚠️ 列名是 **`volume`** 不是 `vol`（实测 Binder Error 抓出来的：fut_kline 的列是
             //    volume/amount/open/high/low/close —— 与 biz.day_adj 的 `vol` 不同名）
@@ -202,7 +209,7 @@ impl DataSource {
 }
 #[derive(Debug, Clone)]
 pub struct PanelRequest {
-    /// 数据源（ashare = biz 业务层；etf = parquet_v2/etf 事实层）
+    /// 数据源（ashare = biz 业务层；etf = 事实层 ETF 日线）
     pub source: DataSource,
     pub pool: Option<String>,
     pub codes: Option<Vec<String>>,

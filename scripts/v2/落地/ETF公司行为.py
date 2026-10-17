@@ -34,12 +34,14 @@ from pathlib import Path
 import duckdb
 
 ROOT = Path(r"E:\A-data")
-ETF_DAY = ROOT / "parquet_v2" / "etf" / "etf_day"
-OUT = ROOT / "parquet_v2" / "etf" / "etf_ca.parquet"
+sys.path.insert(0, str(ROOT / "scripts" / "v2"))
+from 路径 import RAW_ROOT, FACT_ROOT  # noqa: E402  (2026-10-17 三层架构迁移)
+ETF_DAY = FACT_ROOT / "etf" / "etf_day"
+OUT = FACT_ROOT / "etf" / "etf_ca.parquet"
 #: 侧车元数据（2026-10-11）：记录**输入水位**（事实层最新交易日）与构建时刻 ——
 #: 事件表本身是稀疏的（折算/分红不是天天有），所以"新鲜度"**不能**用 max(ex_date) 判，
 #: 只能拿"构建时看到的输入水位"与"当前事实层水位"比。门禁「ETF 域质检」按此判红。
-META = ROOT / "parquet_v2" / "etf" / "etf_ca.meta.json"
+META = FACT_ROOT / "etf" / "etf_ca.meta.json"
 TOL = 1e-3          # |k-1| 低于此值不算事件
 SPLIT_UP = 1.15     # k >= 此值 ⇒ 份额折算（拆细）
 SPLIT_DOWN = 0.87   # k <= 此值 ⇒ 反向折算（合并）

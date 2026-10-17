@@ -55,11 +55,19 @@ import gzip
 import hashlib
 import json
 import os
+import sys
 import time
 from pathlib import Path
 
+# --- 2026-10-17 三层架构迁移：原始层在 **D 盘**（单一来源 = scripts\v2\路径.py）---
+# ⚠️ 这里曾写成 `RAW_ROOT = ROOT / "parquet_v2" / "raw"`（E 盘），批量替换把它变成
+#    `RAW_ROOT = RAW_ROOT` 的**自赋值**（无害但没意义）；且本文件当时**没有 `import sys`**
+#    却用了 `sys.path.insert` ⇒ import 即 `NameError`（实测：门禁 NW-01「快讯日更 --self-test」
+#    与「数据量级合理性（真跑档）」都是被它拖崩的）。两处一起修。
+sys.path.insert(0, str(Path(__file__).resolve().parent))          # scripts\v2（自足，不依赖 ROOT 变量）
+from 路径 import RAW_ROOT, FACT_ROOT                              # noqa: E402
+
 ROOT = Path(r"E:\A-data")
-RAW_ROOT = ROOT / "parquet_v2" / "raw"
 
 #: 允许的域（**故意写死**：新域必须显式登记，防"随手建个目录"绕过约定）
 DOMAINS = (

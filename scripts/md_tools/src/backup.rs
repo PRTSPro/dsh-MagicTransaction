@@ -29,10 +29,14 @@
 //! 写后不改 → 同样可安全硬链接（2026-09-28 审定）。
 //!
 //! 双档（大库可重建 → 不必每日全拷）：
-//!   light（默认，可日跑）权威源 + 不可重建资产（含 ducklake\ 整目录——catalog 损坏即业务层表结构/文件清单全丢）
-//!        + 全部代码/文档/元数据；排除两大可重建库；首份 ≈145 GB（lake 82 GB 走硬链接，此后增量 ≈2 GB/份）
-//!   full  light + indicators.duckdb + backtest_kline.duckdb
-//!         （minute_v2.duckdb 已随 2026-09-28 DuckLake 迁移退役删除）
+//!   🔴 **2026-10-17 老板令（三层架构）**：**D 盘两层（`data/raw` + `data/fact`）→ G 盘快照**；
+//!      **E 盘资产 → git（本地 + GitHub 远端）**；**业务层（9 个 `ducklake*`）不参与备份**
+//!      （理由：**它能从原始层+事实层重建** —— 判据载体 `scripts\v2\质检\业务层重建.py`）。
+//!   light（默认）**D 盘两层** + 仓库树（代码/文档/元数据；9 个 `ducklake*` 已在
+//!        `EXCLUDE_PREFIXES` 里 ⇒ 任何档都不进）；`.git` 负责 E 盘资产的版本化。
+//!   full  当前与 light 等同（两个旧单体 `.duckdb` 已于 2026-09-29 删除；`BIG_DBS` 现为空）。
+//!   ⚠️ 本段注释曾在 2026-10-17 之前写「含 ducklake\ 整目录」—— **已过期**：业务层自本轮起
+//!      不进任何档（`EXCLUDE_PREFIXES` 是权威，注释跟着它对）。
 //!
 //! 保留（时间桶稀疏化，自动适应频率，无需用户管 class）：
 //!   age < 7 天 → 全留；7~30 天 → 每天留最新 1 份；30~180 天 → 每 7 天留最新 1 份；≥180 天 → 每月留最新 1 份
@@ -57,6 +61,25 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SRC_ROOT: &str = "E:/A-data";
 const DEFAULT_DEST: &str = "G:/A-data_snapshots";
+/// 🔴 **三层架构（2026-10-17）**：快照的**数据源**表 —— `快照内前缀 → 源路径`。
+///
+/// 为什么必须**显式列出**，而不是靠 E 侧 `parquet_v2` junction 跟随：
+///   · 迁移过渡期用过 junction（`E:\A-data\parquet_v2\*` → `D:\A-data\{raw,fact}`），
+///     靠"跟随 junction"确实能让 D 盘数据进快照 —— 那是 **B 计划**，且它有个致命缺口：
+///     **`restore` 会把数据原样写回 `E:\A-data\parquet_v2`（真目录）**，D 盘反而是空的
+///     —— 快照丢了"这些其实是 D 盘数据"这个信息，恢复出来就不是三层架构了。
+///   · 终态要**删 junction**（判据 `scripts\v2\路径.py::check()` 会把 E 侧遗留 junction 判红）。
+///     删掉后 junction 那条路直接断 ⇒ 备份会"成功"、清单也"完整"，
+///     而 **D 盘 52 GB（原始层+事实层）一个字节都没进去** —— 最危险的那种假绿。
+/// 命名空间：`repo/` = 仓库（E 盘）；`data/raw`、`data/fact` = D 盘两层。
+const DATA_SOURCES: &[(&str, &str)] = &[
+    ("data/raw", "D:/A-data/raw"), // 原始层（源原样字节）—— 窗口外不可再生（腾讯 m1 ~3.3 日）
+    ("data/fact", "D:/A-data/fact"), // 事实层（清洗后的 parquet）—— 历史大部分不可从源重拉
+];
+/// D 盘数据的恢复目标父目录（`restore --to-data`）：`data/raw/X` → `<to_data>/raw/X`。
+const DEFAULT_DATA_DEST: &str = "D:/A-data";
+/// `data/` 命名空间的前缀（restore 据此把文件分派到 D 盘而不是 `--to`）
+const DATA_PREFIX: &str = "data/";
 const MIRROR: &str = "repo";
 const MANIFEST: &str = "_snapshot.json";
 const COMPLETE: &str = "_COMPLETE";
@@ -106,6 +129,29 @@ const EXCLUDE_PREFIXES: &[&str] = &[
     //   bt 静态冻结（文件不再改写 → 首拷后全走硬链接，零增量）；
     //   ind 为日更产物（每次 build 新增 data 文件，日常增量百 MB 级）。
     //   七个在役 lake（biz/fin/idx/pools/ind/crypto/ann；bt 退役后由 crypto 补位）自此全部纳入 light 档。
+    // 🔴 **2026-10-17 老板令：业务层数据不参与备份** ⇒ **9 个 lake 全部改回本表（任何档都不进）**。
+    //    ⚠️ 这条**不是**把 2026-09-29 的修正又改回去 —— 理由完全不同，别把两者混为一谈：
+    //      · 2026-09-29 那次是"**误列**"（当时口径 = 所有 lake 随 light 档走），修正才对；
+    //      · 2026-10-17 这次是**老板改了口径**：三层架构落地后，业务层 96.9 GB **必须能从
+    //        原始层(D:\A-data\raw)+事实层(D:\A-data\fact)重建** ⇒ **它是产物，不是资产**。
+    //    ⇒ **判据在 J3**（工作区\三层架构迁移_20261017\方案_三层架构迁移.md §4）：
+    //      抽域从零重建、与现有 lake 对拍行数/水位。**J3 没验过之前，这条排除就是"拿可重建性换空间"**。
+    //    ⇒ 备份口径变成：**D 盘(raw+fact) + 正文存档(ann_md/rep_md) → G 盘**；
+    //      **E 盘资产**（代码/文档/技能/池定义）→ git + GitHub；**业务层不进快照**。
+    "ducklake",        // biz（A 股业务层，82.66 GB）—— 从 fact 重建
+    "ducklake_fin",    // 财务 PIT（1.92 GB）—— 从 fact + ann 重建
+    "ducklake_idx",    // 指数（可从 fact/index_day 重建）
+    "ducklake_pools", // 池成员区间 —— **池定义(SQL/CSV)在 git 里**，物化结果可重建（老板 2026-10-17 批）
+    "ducklake_ind",   // 指标（从 biz 重建）
+    "ducklake_crypto", // 加密（从 raw/crypto + fact 重建）
+    "ducklake_ann",   // 公告（从 raw/ann + ann_md 重建）
+    "ducklake_rep",   // 研报（从 raw/rep + rep_md 重建）
+    "ducklake_fut",   // 期货（从 raw/fut 重建）
+    "ducklake_bt",    // 已退役（目录不存在；条目保留防再被建出）
+    // 🔴 2026-10-17 迁移过渡期的旧数据副本（三层架构迁移：E→D 复制完成后 E 侧改名保留，
+    //    验收后才删）。**必须排除**：它是 52 GB 的**重复数据**，进快照等于把备份量翻倍。
+    //    验收通过后删除该目录，此条可一并摘掉。
+    "_old_parquet_v2_", // 前缀匹配 ⇒ 覆盖 _old_parquet_v2_20261017 等
 ];
 
 /// 🔴 **原始层大域单列 `raw` 档**（2026-10-15 老板批 a）。
@@ -116,7 +162,10 @@ const EXCLUDE_PREFIXES: &[&str] = &[
 /// ⚠️ **原始层不可再生**（腾讯 m1 只留 ~3.3 日 / 东财 5 日 / TDX 0 根）⇒ **不能丢弃**，
 /// 只能"低频但保留"：由独立计划任务**每周**跑一次 `backup snapshot --profile raw`。
 /// 小域（ann/rep/eastmoney/gpcw/pool/fut/news，合计 ~1,300 文件）**仍随主档**（体量小、天天变）。
-const RAW_TIER: &[&str] = &["parquet_v2/raw/ashare_minute", "parquet_v2/raw/crypto"];
+/// 路径口径 **2026-10-17 随三层架构迁移改到 `data/raw/*`**（原来是 `parquet_v2/raw/*`）：
+/// 原始层现在在 D 盘、快照内前缀是 `data/raw`，旧口径在终态会**一条都匹配不到**
+/// ⇒ `--profile raw` 会退化成"整档跳过一切"（实测过的假绿形态：0 文件 / 0 B 而 rc=0）。
+const RAW_TIER: &[&str] = &["data/raw/ashare_minute", "data/raw/crypto"];
 
 /// 路径与 `RAW_TIER` 的关系 —— 0 = 无关；1 = **祖先**（在通往它的路上）；2 = **在 RAW_TIER 内**。
 ///
@@ -151,7 +200,11 @@ fn tier_skip(rel: &str, tier: &str) -> bool {
 
 /// light 档排除的大库（可重建；恢复配方见 .agents/docs/关键路径与数据规格.md 与备份清单）
 /// 2026-09-28 起 minute_v2.duckdb 已随 DuckLake 迁移退役删除；
-/// 业务层 lake（ducklake\ 82 GB）**不排除**——catalog.db 不可重建，随 light 档走
+/// 🔴 **2026-10-17 老板令（三层架构）**：业务层 **9 个 `ducklake*` 已进 `EXCLUDE_PREFIXES`**
+/// （**任何档都不进**）—— 口径 = 「**业务层能从原始层+事实层重建，所以不参与备份**」，
+/// 可重建性的判据载体 = `scripts\v2\质检\业务层重建.py`（门禁第 45 域，逐值 EXCEPT 对拍）。
+/// ⚠️ 本行此前写「业务层 **不排除** —— catalog.db 不可重建」——**已作废**（那是旧口径：
+/// 当时没有"可重建"的机械判据，所以按"不可重建资产"处理；现在有了判据，就按 D 盘两层 + git 走）。
 ///
 /// 2026-09-29 五库 DuckLake 化后：indicators/index/financial/pools 的数据已进各自 lake
 /// （fin/idx/pools/ind/crypto **全部随 light 档** —— ind 曾误列 EXCLUDE_PREFIXES，2026-09-29 已修正）；这两个单体 .duckdb 只剩
@@ -713,7 +766,21 @@ fn walk(dir: &Path, rel: &str, tier: &str, prev: Option<&Path>, plan: &mut Plan)
                 continue;
             }
         };
-        if md.file_type().is_symlink() {
+        // 🔴 2026-10-17 三层架构迁移：**Windows junction 必须跟随，不能跳过**（实测高危）。
+        //    起因：E:\A-data\parquet_v2\{raw,1min,etf,...} 已改成指向
+        //    D:\A-data\{raw,fact\} 的 **junction**，而 `is_symlink()` 对 junction 返回 **true**
+        //    ⇒ 旧代码把 **16 个子目录全部跳过** ⇒ dry-run 实测输出只有
+        //    `[warn] 符号链接已跳过（未跟随）: parquet_v2/raw` 等 16 行，
+        //    而 **D 盘那 52 GB（原始层 + 事实层）一个字节都不进快照** ✗✗
+        //    —— 这是**最危险的那种假绿**：快照会"成功"、清单也"完整"，
+        //    但备份的核心数据全不在里面（且 warn 只出现在尾部，容易滑过）。
+        //    判据：**目录链接**（junction / 目录 symlink）⇒ **跟随**（`metadata()` 本就跟随 ⇒ `is_dir()` 为真）；
+        //         **文件链接** ⇒ 仍跳过（可能是工具态/重复数据的指针）。
+        //    ⚠️ 跨卷（D→G）**不能硬链接** ⇒ D 盘数据每份快照按 (size, mtime) 增量**实拷**：
+        //       首次 ~52 GB，之后只拷新增/变更（原始层天天新增小文件，但旧文件不变 ⇒ 增量可控）。
+        //    ⚠️ 已知边界：**不防 junction 自环**（本项目不建循环 junction；若将来建了，
+        //       这里会无限递归 —— 真需要时加"已访问 canonical 集合"）。
+        if md.file_type().is_symlink() && !md.is_dir() {
             plan.symlinks.push(child_rel);
             continue;
         }
@@ -1569,6 +1636,19 @@ pub fn cmd_snapshot(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         symlinks: Vec::new(),
     };
     walk(src, "", &a.tier, prev.as_deref(), &mut plan);
+    // 🔴 三层架构（2026-10-17）：D 盘两层**显式成源**（不靠 junction）——
+    //    快照里落在 `data/raw`、`data/fact` 命名空间下，`restore` 据此写回 D 盘。
+    //    ⚠️ 缺失即**硬报错**（不是"少备一点"）：D 盘是备份的核心对象，
+    //    静默跳过就等于"备份成功但主要数据不在里面"（本项目最忌讳的假绿）。
+    let mut data_src_missing: Vec<String> = Vec::new();
+    for (ns, path) in DATA_SOURCES {
+        let p = Path::new(path);
+        if !p.is_dir() {
+            data_src_missing.push(format!("{ns} <- {path}"));
+            continue;
+        }
+        walk(p, ns, &a.tier, prev.as_deref(), &mut plan);
+    }
     let need = plan.bytes_copy();
     let reserve = a.reserve_gb * 1024 * 1024 * 1024;
 
@@ -1581,6 +1661,15 @@ pub fn cmd_snapshot(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         human_bytes(need),
         human_bytes(plan.bytes_total() - need),
     ));
+    if !data_src_missing.is_empty() {
+        // fail-closed：D 盘两层是这份备份的**主要对象**，缺了就不是"少备一点"而是"没备"。
+        return Err(format!(
+            "rejected: 数据源不可用（{}）—— 拒绝打快照；\
+             宁可没有快照，也不要一份\"看起来成功\"、里面没有主要数据的备份",
+            data_src_missing.join(" | ")
+        )
+        .into());
+    }
     if !plan.skipped_big.is_empty() {
         let b: u64 = plan
             .skipped_big
@@ -1655,11 +1744,11 @@ pub fn cmd_snapshot(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 emit::ok(
                     "backup",
                     &json!({
-                        "dry_run": true, "tier": a.tier, "files": plan.items.len(),
-                        "bytes_total": plan.bytes_total(), "bytes_copy": need,
-                        "skipped_big": plan.skipped_big, "skipped_inflight": plan.skipped_inflight,
-        "skipped_inflight_n": plan.skipped_inflight_n, "would_prune": pruned,
-                    })
+                                    "dry_run": true, "tier": a.tier, "files": plan.items.len(),
+                                    "bytes_total": plan.bytes_total(), "bytes_copy": need,
+                                    "skipped_big": plan.skipped_big, "skipped_inflight": plan.skipped_inflight,
+                    "skipped_inflight_n": plan.skipped_inflight_n, "would_prune": pruned,
+                                })
                 )
             );
         }
@@ -1901,6 +1990,10 @@ pub fn cmd_snapshot(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "finished_at": local_iso(),
         "seconds": (secs * 10.0).round() / 10.0,
         "source": SRC_ROOT,
+        // 🔴 三层架构（2026-10-17）：D 盘两层的**实际来源**（快照内前缀 → 源路径）。
+        //    记进清单的作用：`verify`/`restore`/体检能回答"这份快照到底备了哪两层"，
+        //    而不是靠猜（快照生成本身也会因源缺失而 fail-closed，见 cmd_snapshot）。
+        "data_sources": DATA_SOURCES.iter().map(|(ns, p)| json!({"ns": ns, "src": p})).collect::<Vec<_>>(),
         "dest": a.dest.to_string_lossy(),
         // 🔴 `files`/`bytes_total` = **实际落盘**（copied + linked）—— `verify` 拿它对树，
         //    必须逐位对得上；扫描计划数单列 `planned_files`/`planned_bytes_total`，
@@ -2631,13 +2724,22 @@ pub fn cmd_verify(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     // 4) --deep：事实层总行数 + 各库表行数与源对拍
     let mut deep_report: Vec<Value> = Vec::new();
     if deep {
-        match (
-            count_parquet(&mirror.join("parquet_v2/1min")),
-            count_parquet(&PathBuf::from(format!("{SRC_ROOT}/parquet_v2/1min"))),
-        ) {
+        // 🔴 2026-10-17 三层架构：源侧 1min 现在在 **D 盘**（`data/fact/1min`）。
+        //    原先拼 `SRC_ROOT/parquet_v2/1min` —— 终态删 junction 后那是个**不存在的路径**
+        //    ⇒ `count_parquet` 报错 ⇒ 表面"对拍失败"，真因却是"路径口径没跟着迁移走"。
+        //    快照侧两布局都认：新布局 `data/fact/1min`，迁移前的老快照 `parquet_v2/1min`。
+        let snap_1min = if mirror.join("data/fact/1min").exists() {
+            mirror.join("data/fact/1min")
+        } else {
+            mirror.join("parquet_v2/1min")
+        };
+        let src_1min = Path::new("D:/A-data/fact").join("1min");
+        match (count_parquet(&snap_1min), count_parquet(&src_1min)) {
             (Ok(a), Ok(b)) => {
                 let ok = a == b;
-                deep_report.push(json!({"what": "parquet_v2/1min 总行数", "snapshot": a, "source": b, "match": ok}));
+                deep_report.push(
+                    json!({"what": "事实层 1min 总行数", "snapshot": a, "source": b, "match": ok}),
+                );
                 if !ok {
                     issues.push(format!("事实层总行数不符：快照 {a} vs 源 {b}"));
                 }
@@ -2788,6 +2890,8 @@ struct RestoreArgs {
     stamp: String,
     dest: PathBuf,
     to: PathBuf,
+    /// `data/**`（D 盘两层）的恢复目标父目录（缺省 `D:/A-data`）
+    to_data: PathBuf,
     yes: bool,
     verify: bool,
     rewrite: bool,
@@ -2800,6 +2904,7 @@ fn parse_restore(rest: &[String]) -> Result<RestoreArgs, Box<dyn std::error::Err
         stamp: String::new(),
         dest: PathBuf::from(DEFAULT_DEST),
         to: PathBuf::from(SRC_ROOT),
+        to_data: PathBuf::from(DEFAULT_DATA_DEST),
         yes: false,
         verify: false,
         rewrite: false,
@@ -2815,6 +2920,12 @@ fn parse_restore(rest: &[String]) -> Result<RestoreArgs, Box<dyn std::error::Err
             }
             "--to" => {
                 a.to = PathBuf::from(take_val(rest, i + 1, "--to")?);
+                i += 2;
+            }
+            // 三层架构（2026-10-17）：`data/**`（D 盘原始层+事实层）的恢复目标父目录。
+            // 缺省 D:/A-data；`--to-data` 与 `--to` 正交（一个管仓库、一个管数据盘）。
+            "--to-data" => {
+                a.to_data = PathBuf::from(take_val(rest, i + 1, "--to-data")?);
                 i += 2;
             }
             "--yes" => {
@@ -2929,6 +3040,18 @@ fn rewrite_catalog_data_path(
     }
 }
 
+/// `rel`（快照内相对路径）→ **恢复目标绝对路径**。
+///
+/// 三层架构（2026-10-17）：快照里 `data/**` 是 **D 盘**的两层（原始层/事实层），
+/// 其余（`repo/**` 及旧快照的裸路径）属于仓库。恢复必须**分派回各自的盘** ——
+/// 全写到 `--to` 会把 D 盘数据铺回 E 盘，恢复出来就不是三层架构了。
+fn restore_dest(to: &Path, to_data: &Path, rel: &str) -> PathBuf {
+    if let Some(rest) = rel.strip_prefix(DATA_PREFIX) {
+        return to_data.join(rest);
+    }
+    to.join(rel)
+}
+
 pub fn cmd_restore(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let a = parse_restore(rest)?;
     let as_json = a.json;
@@ -2977,7 +3100,7 @@ pub fn cmd_restore(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut to_copy: Vec<&(String, u64, SystemTime)> = Vec::new();
     let mut identical = 0u64;
     for f in &files {
-        match fs::metadata(to.join(&f.0)) {
+        match fs::metadata(restore_dest(&to, &a.to_data, &f.0)) {
             Ok(md) if md.len() == f.1 => identical += 1,
             _ => to_copy.push(f),
         }
@@ -3050,7 +3173,11 @@ pub fn cmd_restore(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut copied = 0u64;
     let mut copied_bytes = 0u64;
     for f in &to_copy {
-        copy_file(&mirror.join(&f.0), &to.join(&f.0), f.2)?;
+        copy_file(
+            &mirror.join(&f.0),
+            &restore_dest(&to, &a.to_data, &f.0),
+            f.2,
+        )?;
         copied += 1;
         copied_bytes += f.1;
         if copied.is_multiple_of(5000) {
@@ -3100,7 +3227,7 @@ pub fn cmd_restore(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         let mut mismatched: Vec<String> = Vec::new();
         let mut present = 0u64;
         for (rel, size, _) in &files {
-            match fs::metadata(to.join(rel)) {
+            match fs::metadata(restore_dest(&to, &a.to_data, rel)) {
                 Ok(md) if md.len() == *size => present += 1,
                 Ok(md) => mismatched.push(format!("{rel}（清单 {size} vs 实际 {}）", md.len())),
                 Err(_) => missing.push(rel.clone()),
@@ -3248,13 +3375,27 @@ fn data_anchor() -> Result<serde_json::Value, Box<dyn std::error::Error>> {
         let (n, mx) = lake_snapshot_stat(&cat).unwrap_or((-1, -1));
         lakes.insert((*key).to_string(), json!({ "snapshots": n, "max_id": mx }));
     }
-    // 事实层（一）：**整个 `parquet_v2`** 都要进锚点。
+    // 事实层（一）：**整个事实层 + 原始层**（现在都在 **D 盘**，见 `DATA_SOURCES`）都要进锚点。
     // 只盯 `1min\<最新月>` 会漏掉 adj_factor / 财务九表 / 补写的历史月份
     // （2026-09-29 由写方插桩 agent 反查发现：那三类写入锚点不变 → 钩子空转不备份）。
     // 递归统计数百个文件 = 毫秒级，成本可忽略。
-    let (pv2_files, pv2_bytes, pv2_mtime) = dir_stat(&root.join("parquet_v2"));
+    // 🔴 **2026-10-17 三层架构**：这里原写 `root.join("parquet_v2")`（经 E 侧 junction 读 D 盘）。
+    //    终态删 junction 后它会量到"空"⇒ **锚点恒定 ⇒ `backup auto` 永远认为"数据没变"
+    //    ⇒ 自动备份静默空转**（比报错更难发现 —— 它不报错）。故改为直接量 D 盘两层。
+    let (mut pv2_files, mut pv2_bytes, mut pv2_mtime) = (0usize, 0u64, 0u64);
+    let mut data_dirs = serde_json::Map::new();
+    for (ns, path) in DATA_SOURCES {
+        let (f, b, m) = dir_stat(Path::new(path));
+        pv2_files += f;
+        pv2_bytes += b;
+        pv2_mtime = pv2_mtime.max(m);
+        data_dirs.insert(
+            (*ns).to_string(),
+            json!({"files": f, "bytes": b, "mtime": m}),
+        );
+    }
     // 事实层（二）：1min 最新月另记一份，供人读与排障（月目录名形如 2026-09）
-    let fact_root = root.join("parquet_v2").join("1min");
+    let fact_root = Path::new("D:/A-data/fact").join("1min");
     let mut latest: Option<(String, PathBuf)> = None;
     if let Ok(rd) = fs::read_dir(&fact_root) {
         for e in rd.flatten() {
@@ -3281,7 +3422,10 @@ fn data_anchor() -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     let (mf, mb, mm) = dir_stat(&root.join("元数据"));
     Ok(json!({
         "lakes": lakes,
+        // `parquet_v2` 是**历史字段名**（旧快照的口径 = E 侧 parquet_v2 一棵树）；
+        // 2026-10-17 起它的值 = D 盘原始层 + 事实层两层的合计，细目见 `data`。
         "parquet_v2": { "files": pv2_files, "bytes": pv2_bytes, "mtime": pv2_mtime },
+        "data": data_dirs,
         "fact_1min": { "month": month, "files": ff, "bytes": fb, "mtime": fm },
         "meta": { "files": mf, "bytes": mb, "mtime": mm },
     }))
@@ -3968,35 +4112,50 @@ mod tests {
     ///
     /// 判据能红（**已实测**）：首版把过滤写成 `in_raw_tier(rel) != (tier=="raw")`，
     /// 而 `in_raw_tier` 不认祖先 ⇒ **raw 档在根就剪光整棵树**（真实跑出 0 文件/0 B）。
-    /// 下面的 `("parquet_v2", "raw", false)` 这一条正是那个 bug 的回归锚点。
+    /// 下面的 `("data", "raw", false)` 这一条正是那个 bug 的回归锚点。
+    ///
+    /// 🔴 **2026-10-17 三层架构**：路径口径从 `parquet_v2/raw/*` 改到 `data/raw/*`
+    /// （原始层迁 D 盘、快照内前缀变成 `data/raw`）。断言**同步改**，并**保留旧口径的负例**
+    /// ——"旧路径现在被判成无关"本身就是"口径真的换了"的证据（口径改了而断言不改 =
+    /// 判据与实际脱钩，那正是本条测试存在的意义）。
     #[test]
     fn raw_tier_and_logs_exclusion() {
         // 原始层**大域**（ashare_minute 52,155 + crypto 16,626 文件）⇒ 在 RAW_TIER 内
-        assert_eq!(raw_tier_rel("parquet_v2/raw/ashare_minute"), 2);
+        assert_eq!(raw_tier_rel("data/raw/ashare_minute"), 2);
         assert_eq!(
-            raw_tier_rel("parquet_v2/raw/ashare_minute/2026-10/2026-10-15.parquet"),
+            raw_tier_rel("data/raw/ashare_minute/2026-10/2026-10-15.parquet"),
             2
         );
         assert_eq!(
-            raw_tier_rel("parquet_v2/raw/crypto/2026-10-15/BTCUSDT.klines.gz"),
+            raw_tier_rel("data/raw/crypto/2026-10-15/BTCUSDT.klines.gz"),
             2
         );
         // 原始层**小域**（ann/rep/eastmoney/gpcw/pool/fut/news，合计 ~1,300 文件）⇒ 无关
-        assert_eq!(raw_tier_rel("parquet_v2/raw/ann/2026-10-15/x.gz"), 0);
-        assert_eq!(raw_tier_rel("parquet_v2/raw/fut"), 0);
-        assert_eq!(raw_tier_rel("parquet_v2/raw/eastmoney"), 0);
+        assert_eq!(raw_tier_rel("data/raw/ann/2026-10-15/x.gz"), 0);
+        assert_eq!(raw_tier_rel("data/raw/fut"), 0);
+        assert_eq!(raw_tier_rel("data/raw/eastmoney"), 0);
         // **祖先**必须被认出来（否则走不到目标）
-        assert_eq!(raw_tier_rel("parquet_v2"), 1);
-        assert_eq!(raw_tier_rel("parquet_v2/raw"), 1);
+        assert_eq!(raw_tier_rel("data"), 1);
+        assert_eq!(raw_tier_rel("data/raw"), 1);
         assert_eq!(raw_tier_rel("ducklake"), 0);
+        // 🔴 事实层（`data/fact`）**不是** raw 档对象：它与 RAW_TIER 完全无关 ⇒ 主档照进
+        assert_eq!(raw_tier_rel("data/fact"), 0);
+        assert_eq!(raw_tier_rel("data/fact/1min/2026-10/2026-10-15.parquet"), 0);
+        // 旧口径的负例（2026-10-17 迁移前）：现在必须是"无关"，否则说明口径没真换
+        assert_eq!(raw_tier_rel("parquet_v2/raw/ashare_minute"), 0);
+        assert_eq!(
+            raw_tier_rel("parquet_v2/raw/crypto/2026-10-15/BTCUSDT.klines.gz"),
+            0
+        );
 
         // walk 的唯一判定入口 `tier_skip(rel, tier)` ⇒ true = 跳过
         for (rel, tier, skip) in [
             // raw 档：祖先放行（关键！）、目标放行、无关跳过
-            ("parquet_v2", "raw", false),
-            ("parquet_v2/raw", "raw", false),
-            ("parquet_v2/raw/crypto", "raw", false),
-            ("parquet_v2/raw/ann", "raw", true),
+            ("data", "raw", false),
+            ("data/raw", "raw", false),
+            ("data/raw/crypto", "raw", false),
+            ("data/raw/ann", "raw", true),
+            ("data/fact", "raw", true), // raw 档只要原始层大域
             ("ducklake", "raw", true),
             // ⚠️ raw 档是「**只进** RAW_TIER 及其祖先」⇒ logs 在 raw 档里**本来就被跳过**
             //（与 EXCLUDE 无关；2026-10-17 logs 重新进档只影响 light/full）
@@ -4004,11 +4163,15 @@ mod tests {
             ("logs", "light", false),
             ("logs", "full", false),
             // 主档：跳"在 RAW_TIER 内"的，但祖先照进（否则到不了兄弟目录 raw/ann）
-            ("parquet_v2", "light", false),
-            ("parquet_v2/raw", "light", false),
-            ("parquet_v2/raw/crypto", "light", true),
-            ("parquet_v2/raw/ashare_minute", "full", true),
-            ("parquet_v2/raw/ann", "light", false),
+            ("data", "light", false),
+            ("data/raw", "light", false),
+            ("data/raw/crypto", "light", true),
+            ("data/raw/ashare_minute", "full", true),
+            ("data/raw/ann", "light", false),
+            // 🔴 事实层在主档**必须进**（它是备份的核心对象之一；跳了就是"备份成功但没备数据"）
+            ("data/fact", "light", false),
+            ("data/fact/1min", "light", false),
+            ("data/fact/adj_factor", "full", false),
             ("ducklake", "light", false),
         ] {
             assert_eq!(
@@ -4025,9 +4188,15 @@ mod tests {
         ));
         // 但**只有已封口段**可硬链接；在写段跳过；旧布局/指纹/台账状态一律实拷（就地改写）
         assert!(is_sealed_segment("logs/2026-10-17/seg-misc-0001.jsonl"));
-        assert!(is_sealed_segment("logs/2026-10-17/seg-chain-日更机械-0012.jsonl"));
-        assert!(!is_sealed_segment("logs/2026-10-17/seg-misc-0001.jsonl.tmp"));
-        assert!(!is_sealed_segment("logs/2026-10-17/20261017-101010-1-x.jsonl"));
+        assert!(is_sealed_segment(
+            "logs/2026-10-17/seg-chain-日更机械-0012.jsonl"
+        ));
+        assert!(!is_sealed_segment(
+            "logs/2026-10-17/seg-misc-0001.jsonl.tmp"
+        ));
+        assert!(!is_sealed_segment(
+            "logs/2026-10-17/20261017-101010-1-x.jsonl"
+        ));
         assert!(!is_sealed_segment("logs/_seal/2026-10-17.json"));
         assert!(!is_sealed_segment("ducklake/seg-misc-0001.jsonl"));
         assert!(!always_copy("logs/2026-10-17/seg-misc-0001.jsonl", 12345));
@@ -4040,7 +4209,9 @@ mod tests {
         assert!(!skip_in_backup("logs/.ops_seen.json"));
         // 迁移前的旧布局**不进快照**（4.5 万个小文件 = 2026-10-15 备份停摆的成因；原口径本就不进档）
         assert!(skip_in_backup("logs/2026-10-16/20261016-101010-1-x.jsonl"));
-        assert!(skip_in_backup("logs/2026-10-16/20261016-101010-1-x.jsonl.1"));
+        assert!(skip_in_backup(
+            "logs/2026-10-16/20261016-101010-1-x.jsonl.1"
+        ));
         assert!(!skip_in_backup("logs/README.md"));
         assert!(!skip_in_backup("logs/_seal/2026-10-17.json"));
         // 反向：别把 `logs_old` 这类前缀误伤（EXCLUDE_PREFIXES 是"等于或带 /"）
@@ -4188,8 +4359,8 @@ mod tests {
             items: Vec::new(),
             dirs: 0,
             skipped_big: Vec::new(),
-        skipped_inflight: Vec::new(),
-        skipped_inflight_n: 0,
+            skipped_inflight: Vec::new(),
+            skipped_inflight_n: 0,
             unreadable: Vec::new(),
             symlinks: Vec::new(),
         };
@@ -4217,8 +4388,8 @@ mod tests {
             items: Vec::new(),
             dirs: 0,
             skipped_big: Vec::new(),
-        skipped_inflight: Vec::new(),
-        skipped_inflight_n: 0,
+            skipped_inflight: Vec::new(),
+            skipped_inflight_n: 0,
             unreadable: Vec::new(),
             symlinks: Vec::new(),
         };

@@ -84,6 +84,12 @@ QUEUE = STATE / ".mech.queue"        # 等待票据目录（一个等待者一�
 LOCK_KEYS = ("ashare", "crypto", "fut", "rep", "raw")
 PHASE_LOCK = {
     "main": "ashare", "pools": "ashare",     # biz/fin/idx/ind/pools/ann 都在 A 股侧；同键 ⇒ 仍互斥
+    # 🔴 2026-10-17 异步两族（老板令）：**同键 `ashare`** ⇒ ingest 与 derive 之间、以及它们与
+    #    `main`/`pools` 之间**仍然互斥**。为什么必须互斥（不是顺手写的）：
+    #      · `8c 公告日更`（在 ingest 族）写 `ducklake_ann`，而 `8d 公告事件派生`（derive 族）读它；
+    #      · `1 分钟拉取`（ingest）写事实层 1min，而 `4 build-biz`（derive）读它 ⇒
+    #        两族并发 = 跨族读写竞态（读到的可能是半程状态）。**分时点跑 ≠ 可以并发跑**。
+    "ingest": "ashare", "derive": "ashare",
     "crypto": "crypto", "futures": "fut", "research": "rep",
     "rawbackfill": "raw",                    # 只写 parquet_v2\raw，不碰任何 catalog
 }
@@ -154,9 +160,18 @@ def lockfile_holders(exclude_key: str) -> list:
 # 判据：`scripts\v2\质检\日更自动化体检.py`（核任务在挂 + 载体覆盖配方步骤 + 关键参数）；
 #       `%PY% scripts\v2\日更机械.py --plan` 打印本表实况（读 schtasks + schedule.json）。
 # ══════════════════════════════════════════════════════════════════════════════
-PHASES = ("main", "crypto", "futures", "research", "rawbackfill", "pools")
+PHASES = ("main", "ingest", "derive", "crypto", "futures", "research", "rawbackfill", "pools")
+
+#: 🔴 **异步两族的分步清单**（2026-10-17 老板令「异步更新」）。
+#: `ingest` = 从源拉数据（落**原始层 + 事实层**）—— 盘后第一时间跑，保**新鲜度**；
+#: `derive` = **业务层**（DuckLake）的重计算 —— 夜间跑，不跟白天的活抢资源。
+#: ⚠️ 两族**合起来必须等于 `main` 的全部 id**（判据在自检里：漏一个 = 某步永远不跑，
+#: 而"某步没跑"在台账上表现为"那一步从没出现过"，不会自己报错 —— 必须由判据兜住）。
+_INGEST_IDS = ("0", "1", "2", "3", "6", "6c", "8a", "8c")
+_DERIVE_IDS = ("0", "4", "5", "5g", "7", "7b", "7g", "8b", "8d", "8e", "9", "9b")
 
 sys.path.insert(0, str(ROOT / "scripts" / "v2"))
+from 路径 import RAW_ROOT, FACT_ROOT  # noqa: E402  (2026-10-17 三层架构迁移)
 
 
 def latest_fact_day() -> str:
@@ -165,7 +180,7 @@ def latest_fact_day() -> str:
     ⚠️ 为什么不用自然日：非交易日跑日更会拿到空切片 ⇒ `build-biz` 报 rejected，
     把"今天放假"误报成失败。事实层最新日才是"这一轮要处理到哪天"的真话。
     """
-    base = ROOT / "parquet_v2" / "1min"
+    base = FACT_ROOT / "1min"
     days = []
     for d in sorted(base.iterdir()):
         if not d.is_dir():
@@ -981,7 +996,7 @@ def build_steps(phase: str, day: str, today: str):
     if phase == "crypto":
         # 加密**独立成 phase**（2026-10-14 老板要求"频率快一点，比如一个小时一次"）：
         #   · 24h 连续交易（UTC 日，与 A 股交易日正交）+ 自有源/自有 lake/自有日历 ⇒ 与 A 股链零依赖；
-        #   · 528 只 × 5 周期 × 6 数据集**单轮跑不完是设计允许的**（--budget 到点优雅退出、
+        #   · 528 只 × **8 周期**（2026-10-17 起 4h/8h 进缺省集）× 6 数据集**单轮跑不完是设计允许的**（--budget 到点优雅退出、
         #     import_log 记 fail、下一轮按 symbol×freq 续跑）⇒ 高频跑正好让它滚动推进；
         #   · 持仓量/多空比/主动买卖量**交易所只保留最近 30 天** ⇒ 跑得越勤越不漏。
         # budget 取 **350s 每数据集**（2026-10-14 改为"每集独立窗口 + 数据集轮转"；
@@ -1055,8 +1070,17 @@ def build_steps(phase: str, day: str, today: str):
               "etf_industry_lc", "etf_liquid"], ["p1"], True, 1800),
             ("p3", "池库体检（复核）", Q("池库体检.py"), ["p2"], False, 300),
         ]
-    # main（缺省）：日更十步 ⓪~⑨b
-    return [
+    # main（缺省）：日更十步 ⓪~⑨b —— 完整一链。
+    # 🔴 **2026-10-17 老板令「异步更新」**：这一链自本轮起**可拆成两族**跑（见下方分发）——
+    #    · `ingest`（拉取族，盘后 17:05）= ⓪①②③⑥⑥c⑧a⑧c：从源拉数据 → **原始层 + 事实层**
+    #      （原始层要**高新鲜度** ⇒ 盘后第一时间落）；
+    #    · `derive`（派生族，夜间 01:30）= ④⑤⑦⑧b⑧d⑧e⑨⑨b：**业务层**（DuckLake）的重计算，
+    #      放到夜里没有别的工作时跑，不跟白天的研究/回测抢内存与 IO。
+    #    两族**各自独立成 Windows 任务**（互不阻塞，各有各的写锁域）：
+    #      拉取失败 ⇒ 当晚派生仍会跑（`build-biz --auto` 会按"事实层有 − import_log 缺"自愈补做）；
+    #      派生失败 ⇒ 次日 ingest 照拉（原始层不因下游失败而丢数据）。
+    #    · `main` 保留 = **两族都跑**（手工补链、排障、演练用）。
+    steps = [
         # 🔴 2026-10-14 质检夜修：`critical` 从 True 降为 **False**。
         #    起因（实测事故）：当天第 0 步因 schtasks 查询**偶发失败**而假红（报"backup auto /
         #    review ingest 未挂载"，而几分钟后同一判据 PASS）⇒ 依赖链 fail-closed ⇒
@@ -1091,6 +1115,14 @@ def build_steps(phase: str, day: str, today: str):
         ("9",   "⑨整仓快照", [MDT, "backup", "snapshot", "--no-prune"], ["4", "5", "7", "8e"], False, 3600),
         ("9b",  "⑨b lake 维护", [MDT, "lake-maintain", "--key", "all"], ["9"], False, 1800),
     ]
+    if phase == "main":
+        return steps
+    # 异步两族（2026-10-17 老板令）：按 id 取子集。**不新增步骤定义、只做投影** ——
+    # 两族的依赖（如 derive 的 ④ 依赖 ingest 的 ③）在本 phase 内找不到上游 id，
+    # 于是 `unmet_deps` 判它"没失败" ⇒ 依赖满足。这是**有意**的：跨族依赖靠"晚间顺序 +
+    # 各步自己的幂等/自愈"保证，不靠编排器跨进程记账（跨进程记账要引入共享状态，脆）。
+    want = _INGEST_IDS if phase == "ingest" else _DERIVE_IDS
+    return [s for s in steps if s[0] in want]
 
 
 def unmet_deps(deps: list, failed: set) -> list:
@@ -1295,6 +1327,12 @@ def _selftest() -> int:
         f"自己/父 pid 出现在写方列表里：自己={os.getpid()} 父={os.getppid()} 列表={sorted(pids)}")
 
     # ③ 依赖图完整：**每个 phase** 的 deps 都必须指向存在的步（写错 ⇒ 该步永不触发）
+    #    ⚠️ 2026-10-17 口径更新（异步两族）：`ingest`/`derive` 是 `main` 的**投影**，
+    #    derive 的 `4` 依赖 ingest 的 `3` 是**有意**的跨族依赖（靠晚间顺序 + 各步幂等/自愈保证，
+    #    不靠编排器跨进程记账 —— 跨进程记账要引入共享状态，脆）。
+    #    ⇒ 判据的"存在"改为**在 main 全集里存在**（漏一个仍然判红）。
+    #    ⚠️ 这不是放宽：下面 ③c 补了更严的一条（两族并集必须恰好等于 main，漏一步即红）。
+    _all_ids = {s[0] for s in build_steps("main", "20260101", "2026-01-01")}
     bad, empty = [], []
     for ph in PHASES:
         st = build_steps(ph, "20260101", "2026-01-01")
@@ -1303,9 +1341,26 @@ def _selftest() -> int:
             continue
         ids = {s[0] for s in st}
         # ⚠️ 软依赖写成 `~X` ⇒ 校验前必须剥掉前缀，否则 `~r1` 会被误报成"指向不存在的步"
-        bad += [(ph, s[0], d) for s in st for d in s[3] if d.lstrip("~") not in ids]
-    chk("5 个 phase 都能构建出步骤", not empty, empty)
-    chk("各 phase 的 deps 全部指向存在的步", not bad, bad)
+        # 🔴 存在域 = **本 phase 的 id ∪ main 全集**：前者管 crypto/futures/research/… 这些
+        #    自有 id 的独立 phase；后者管 ingest/derive 这类 main 的**投影**（它们会引用
+        #    对族的 id，如 derive 的 `4` 依赖 ingest 的 `3` —— 有意为之，见 ③ 的注释）。
+        bad += [(ph, s[0], d) for s in st for d in s[3] if d.lstrip("~") not in (ids | _all_ids)]
+    chk(f"{len(PHASES)} 个 phase 都能构建出步骤", not empty, empty)
+    chk("各 phase 的 deps 全部指向存在的步（含跨族：在 main 全集里即可）", not bad, bad)
+
+    # ③c 异步两族的**全覆盖**（2026-10-17 加）：`ingest ∪ derive` 必须**恰好等于** `main`。
+    #    🔴 为什么必须有这条：拆族后漏掉一个 id ⇒ **那一步永远不会跑**，而"某步从没跑过"在
+    #    台账上表现为"它压根没出现过"，不会自己报错（门禁也要靠"该有的步"才知道缺）——
+    #    这正是本项目反复吃过的"静默漏步骤"型缺陷。判据：漏一个或重复归属一个都判红。
+    _ing = {s[0] for s in build_steps("ingest", "20260101", "2026-01-01")}
+    _der = {s[0] for s in build_steps("derive", "20260101", "2026-01-01")}
+    _miss = sorted(_all_ids - (_ing | _der))
+    chk("ingest ∪ derive 覆盖 main 全部步骤（漏一个 ⇒ 那一步永远不跑）", not _miss, _miss)
+    _dup = sorted((_ing & _der) - {"0"})   # "0 前置检查"两族都要（幂等只读），是唯一允许的重复
+    chk("ingest/derive 不重复归属步骤（除前置检查 0）", not _dup, _dup)
+    chk("两族各非空且不为全集（否则等于没拆）",
+        bool(_ing) and bool(_der) and (_ing | _der) == _all_ids,
+        f"ingest={len(_ing)} derive={len(_der)} main={len(_all_ids)}")
 
     # ③b 软依赖语义（2026-10-15 加，IMP-20261014-07）—— 走纯函数，能红
     chk("硬依赖失败 ⇒ 判为 unmet（下游跳过）", unmet_deps(["a", "b"], {"a"}) == ["a"],

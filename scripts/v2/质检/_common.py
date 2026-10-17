@@ -4,6 +4,15 @@ import re
 import sys
 from pathlib import Path
 
+# --- 2026-10-17 三层架构迁移：事实层(D:\A-data\fact)/原始层(D:\A-data\raw) 单一来源 ---
+# ⚠️ 这个头**自足**（不依赖本文件已导入什么）：早期版本用裸 `sys`/`Path`，
+#    碰上 `import sys as _sys_enc` 或只有 `pathlib.Path` 的文件就没绑定 ⇒ NameError，
+#    而它只在**真跑/被 import 时**才炸（实测 t5_业务层 拖垮 run_all ⇒ T1~T10 全不可用）。
+import sys as _sys_p
+import pathlib as _pl_p
+_sys_p.path.insert(0, str(_pl_p.Path(__file__).resolve().parents[3] / "scripts" / "v2"))
+from 路径 import RAW_ROOT, FACT_ROOT  # noqa: E402
+
 # stdout/stderr 强制 UTF-8（2026-10-12，与 _cli.py / 门禁.py 同款）：质检脚本大量打印 ✓/✗/⚠，
 # 而 Windows 管道/重定向下默认是 locale(cp936) ⇒ UnicodeEncodeError 崩在判据之前
 # （实测：日志质检.py 裸 GBK 控制台跑不出来，加 PYTHONIOENCODING 才行）。
@@ -13,8 +22,8 @@ for _stream_enc in (sys.stdout, sys.stderr):
     except Exception:                                                 # noqa: BLE001
         pass
 
-V2 = Path(r"E:\A-data\parquet_v2")                 # v2 事实层根
-V2_GLOB = "E:/A-data/parquet_v2/1min/**/*.parquet"
+V2 = FACT_ROOT                                     # v2 事实层根（2026-10-17 迁 D:\A-data\fact）
+V2_GLOB = FACT_ROOT.as_posix() + "/1min/**/*.parquet"
 
 # v1 冻结层已于 2026-09-22 退役（数据删除，备份 E:\A-data_backup\v1_退役_20260922）。
 # 行数/末日以常量固化——v1 已冻结，数字不再变化，对账不必再扫 62 GB 源。

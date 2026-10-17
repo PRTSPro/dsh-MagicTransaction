@@ -92,7 +92,11 @@ fn find_run_file(root: &Path) -> PathBuf {
             if !p.is_file() {
                 continue;
             }
-            let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+            let name = p
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string();
             if !(name.ends_with(".jsonl") || name.ends_with(".jsonl.tmp")) {
                 continue;
             }

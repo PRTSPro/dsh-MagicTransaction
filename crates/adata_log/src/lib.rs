@@ -267,7 +267,7 @@ impl Logger {
         let file_enabled = env_flag("ADATA_LOG", true);
         let dir = PathBuf::from(&root).join(&day);
         // 分段（缺省）：段键 = chain-<slug> 或 misc；段阈值取 min(ADATA_LOG_SEG_MB, ADATA_LOG_MAX_MB)
-        let key = writer_seg_key();                              // **写者键**（含 ~writer_tag）⇒ 每进程一个段
+        let key = writer_seg_key(); // **写者键**（含 ~writer_tag）⇒ 每进程一个段
         let max_bytes = env_u64("ADATA_LOG_MAX_MB")
             .filter(|m| *m > 0)
             .unwrap_or(DEFAULT_MAX_MB)
@@ -339,7 +339,7 @@ impl Logger {
         data.insert("cwd".into(), json!(cwd));
         data.insert("level".into(), json!(self.min_level.as_str()));
         if let Some(name) = self.file_path.file_name() {
-            data.insert("file".into(), json!(name.to_string_lossy()));   // 建 run 时所在段（会滚）
+            data.insert("file".into(), json!(name.to_string_lossy())); // 建 run 时所在段（会滚）
         }
         let ex = Extra {
             data: Some(Value::Object(data)),
@@ -692,9 +692,7 @@ impl Logger {
         let _ = std::fs::rename(&p1, &p2);
         let _ = std::fs::rename(&self.file_path, &p1);
         g.file = open_sink(&g.path);
-        g.bytes = std::fs::metadata(&g.path)
-            .map(|m| m.len())
-            .unwrap_or(0);
+        g.bytes = std::fs::metadata(&g.path).map(|m| m.len()).unwrap_or(0);
     }
 }
 
@@ -1235,7 +1233,9 @@ fn segment_enabled() -> bool {
 
 /// 段阈值 MB：`ADATA_LOG_SEG_MB`（缺省 8）；非法/0 回落缺省。
 fn seg_mb() -> u64 {
-    env_u64(ENV_SEG_MB).filter(|m| *m > 0).unwrap_or(DEFAULT_SEG_MB)
+    env_u64(ENV_SEG_MB)
+        .filter(|m| *m > 0)
+        .unwrap_or(DEFAULT_SEG_MB)
 }
 
 /// 段键：有 chain 用 `chain-<slug>`，否则 `misc`（与 Python `seg_key` 同口径，**零映射表**）。
@@ -1260,7 +1260,7 @@ fn writer_tag() -> &'static str {
             .unwrap_or(0);
         let mut s = String::new();
         for _ in 0..4 {
-            s.push(char::from_digit((r % 16) as u32, 16).unwrap_or('0'));
+            s.push(char::from_digit(r % 16, 16).unwrap_or('0'));
             r = r / 7 + 13;
         }
         format!("p{}{}", std::process::id(), s)
@@ -1274,7 +1274,14 @@ fn writer_seg_key() -> String {
 
 /// 在写段名：`seg-<key>~<写者标识>-<NNNN>.jsonl.tmp`（`~` 之后是写者，合并时剥掉）。
 fn seg_tmp_name(key: &str, seq: u32) -> String {
-    format!("{}{}-{:0width$}{}", SEG_PREFIX, key, seq, SEG_TMP_SUFFIX, width = SEG_WIDTH)
+    format!(
+        "{}{}-{:0width$}{}",
+        SEG_PREFIX,
+        key,
+        seq,
+        SEG_TMP_SUFFIX,
+        width = SEG_WIDTH
+    )
 }
 
 /// 在写段的键 ⇒ 目标（封口后）键：剥掉 `~<写者标识>`（与 Python `target_key` 同口径；合并侧在 Python）。
@@ -1337,11 +1344,7 @@ fn open_segment(path: &Path) -> Option<File> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).ok()?;
     }
-    OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .ok()
+    OpenOptions::new().create(true).append(true).open(path).ok()
 }
 
 /// 句柄所指文件与路径所指文件**是不是同一个**（防写进已封口段）。
@@ -1425,7 +1428,7 @@ mod tests {
         "ADATA_LOG_SECRETS",
         "ADATA_RUN_ID",
         "ADATA_CHAIN_ID",
-        "ADATA_LOG_SEGMENT",       // 2026-10-17：段形态开关 —— 测试间会互相污染（并行跑）
+        "ADATA_LOG_SEGMENT", // 2026-10-17：段形态开关 —— 测试间会互相污染（并行跑）
         "ADATA_LOG_SEG_MB",
     ];
 
@@ -1546,7 +1549,8 @@ mod tests {
         //   旧形态 `<run_id>.jsonl` ⇒ 主干必须等于 run_id；段形态 `seg-<key>-NNNN.jsonl[.tmp]` ⇒ 合段名契约
         let fname = p.file_name().unwrap().to_string_lossy().to_string();
         assert!(
-            parse_seg(&fname).is_some() || fname == format!("{}.jsonl", last["run_id"].as_str().unwrap()),
+            parse_seg(&fname).is_some()
+                || fname == format!("{}.jsonl", last["run_id"].as_str().unwrap()),
             "文件名既不是段名也不是 run 文件名: {fname}"
         );
     }
@@ -1731,10 +1735,7 @@ mod tests {
             parse_seg(&name).is_some() || name.ends_with(".jsonl"),
             "文件名既不是段名也不是 run 文件名: {name}"
         );
-        let stem = parse(&lines(&p)[0])["run_id"]
-            .as_str()
-            .unwrap()
-            .to_string();
+        let stem = parse(&lines(&p)[0])["run_id"].as_str().unwrap().to_string();
         let parts: Vec<&str> = stem.splitn(4, '-').collect();
         assert_eq!(parts.len(), 4, "run_id 形状不对: {stem}");
         assert_eq!(parts[0].len(), 8);
@@ -1938,7 +1939,10 @@ mod tests {
     #[test]
     fn rotation_creates_numbered_backups() {
         // 旧形态（ADATA_LOG_SEGMENT=0）才有 .1/.2 后备；分段形态滚到下一个 seq（见下一条用例）
-        let case = EnvCase::new("rotate", &[("ADATA_LOG_MAX_MB", "1"), ("ADATA_LOG_SEGMENT", "0")]);
+        let case = EnvCase::new(
+            "rotate",
+            &[("ADATA_LOG_MAX_MB", "1"), ("ADATA_LOG_SEGMENT", "0")],
+        );
         let log = case.logger("md_tools");
         let chunk = "x".repeat(4096);
         for _ in 0..700 {
@@ -1978,7 +1982,10 @@ mod tests {
         let name = now.file_name().unwrap().to_string_lossy().to_string();
         let (key, seq, is_tmp) = parse_seg(&name).expect("段名必须合契约");
         assert_eq!(target_key_of(&key), "misc", "无 ADATA_CHAIN_ID ⇒ misc");
-        assert!(key.contains('~'), "在写段名必须带写者标识（每进程一个段）: {key}");
+        assert!(
+            key.contains('~'),
+            "在写段名必须带写者标识（每进程一个段）: {key}"
+        );
         assert!(is_tmp, "在写形态必须是 .tmp");
         assert!(seq >= 2, "超 1MB 阈值必须滚过至少一次: {name}");
         // 段落在 **<root>/<yyyy-mm-dd>/** 下（不是 root 本身）⇒ 递归数

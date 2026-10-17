@@ -4,8 +4,8 @@
 //!（10 送 10：20 元 → 10 元），股数/现金若不调整，回测里持仓会**凭空跳空腰斩**
 //!（市值腰斩但股数不变）。会计层在**除权日开盘前**把「股数 / 成本 / 现金」调到除权后口径。
 //!
-//! **事件表**：`E:\A-data\parquet_v2\xdxr\<年>.parquet`（37 分片，1990~2026，实测
-//! 66,867 行 / 5,456 只）。列 `ts_code, ex_date(YYYYMMDD 字符串), category,
+//! **事件表**：`D:\A-data\fact\xdxr\<年>.parquet`（37 分片，1990~2026，实测
+//! 66,867 行 / 5,456 只；2026-10-17 前在 E 盘 `parquet_v2\xdxr`）。列 `ts_code, ex_date(YYYYMMDD 字符串), category,
 //! div_per_share, send_per_share, pei_per_share, pei_price`；三个比例为**每股**口径（源为每 10 股，已 ÷10）。
 //! 实测：真实事件（分红/送转/配股）全部落在 category=1；category=2/3 是增发/上市类
 //! **无数值事件**（div=send=pei=0，7,090 行）→ 按"有数值"过滤即等价于按 category 过滤。
@@ -25,7 +25,10 @@ use duckdb::Connection;
 use sim_core::portfolio::CaOutcome;
 
 /// 事件表默认位置（CLI 默认值；`--xdxr <路径>` 覆盖、`--no-xdxr` 关闭）
-pub const DEFAULT_DIR: &str = r"E:\A-data\parquet_v2\xdxr";
+///
+/// 盘符与根目录的唯一来源 = `crate::paths`（本 crate 无共享库可放常量 ⇒ 该模块由测试
+/// 与 md_tools 正本对拍防漂移）。**改盘只改那里。**
+pub const DEFAULT_DIR: &str = crate::paths::FACT_XDXR_DIR;
 
 /// 除权除息事件（表一行；无事件语义的行已在装载时剔除）
 #[derive(Debug, Clone, PartialEq)]

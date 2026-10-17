@@ -28,6 +28,7 @@ r"""复盘日报 —— 把「今天一天的工作」按 **日 × 模式（开�
 
 ```powershell
 %PY% scripts\v2\复盘.py 日报 [--date YYYY-MM-DD]     # 缺省 = 昨天（凌晨跑 ⇒ 刚结束的那一天）
+%PY% scripts\v2\复盘.py 会话收尾 [--date YYYY-MM-DD]  # 机械层「读→抽」：待办/错误面/技能面/收尾清单
 %PY% scripts\v2\复盘.py 台账 add --mode dev --title "..." --action "..." --accept "..." [--evidence ...] [--ref ...] [--severity high|mid|low]
 %PY% scripts\v2\复盘.py 台账 list [--open] [--limit N]
 %PY% scripts\v2\复盘.py 台账 close --id IMP-20261014-01 --note "证据"
@@ -1011,6 +1012,18 @@ def build_evidence(root: Path, d: str, vault: Path, external: bool = True,
             todos.append({"session": _sid[:8], "content": _it.get("content"),
                           "status": _it.get("status"), "fingerprint": _fp,
                           "first_seen": _first or d, "new": _first is None})
+    # ⚠️ 2026-10-17：轨迹通道的 `todos` **不可信**（args 被 `arg_summary` 截断到 220 字 ⇒ json 必失败，
+    #    实测截断率 12/12 ⇒ 待办恒 0）。优先用 `会话收尾` 落盘的结果（原始流、未截断）；
+    #    没有它就用轨迹回退，并在证据里**标出来源**（不许把"没读到"当"没有"）。
+    _wp = root / "报告" / "复盘" / d / "会话收尾.json"
+    _wd = _read_json(_wp) or {}
+    _st_todos = _wd.get("stream_todos") or []
+    todos_src = "会话收尾.json（原始会话流，未截断）" if _st_todos else "轨迹归档（⚠️ args 截断 220 字 ⇒ 可能少报）"
+    if _st_todos:
+        todos = [{"session": x.get("session"), "content": x.get("content"),
+                  "status": x.get("status"), "fingerprint": _fingerprint("todo", x.get("session"), x.get("content")),
+                  "first_seen": x.get("first_seen") or d, "new": bool(x.get("new"))}
+                 for x in _st_todos]
     todos = todos[:40]
     mod = scan_modules(root, d, lg["runs"], external=external)
     har = scan_harness(root, external=external)
@@ -1034,6 +1047,7 @@ def build_evidence(root: Path, d: str, vault: Path, external: bool = True,
                      for lab, b in se["buckets"].items()},
         "modes_tools": {lab: dict(b["tools"]) for lab, b in se["buckets"].items()},
         "unknown_session_ops": se["unknown_ops_sids"][:20],
+        "todos_src": todos_src,
         "machine": scan_machine(root, d),
         "dev": {"git": scan_git(root, d), "system_files": dev_sys, "report_files": dev_reports,
                 "workspace": scan_workspace(root, d)},
@@ -1250,13 +1264,21 @@ def render_evidence_md(ev: dict) -> str:
         L.append("> ⚠️ " + n)
     L += ["", "## 七、白天没做完的事（遗留项）", ""]
     td = ev.get("todos") or []
+    _src = ev.get("todos_src") or "?"
+    L.append("> 来源：**%s**" % _src)
     if td:
         L.append("**未完成 todo %d 条**（取每段会话**最后一次** todo_write 的状态；`new=false` = 之前已报过）" % len(td))
+        L.append("> 截断：显示 %d / 共 %d（`todos[:40]`）" % (min(len(td), 20), len(td)))
         L.append(_table([("会话", False), ("状态", False), ("新", False), ("内容", False)],
                         [[x["session"], x["status"], "🆕" if x.get("new") else "", (x["content"] or "")[:70]]
                          for x in td[:20]]))
+    elif "原始会话流" in _src:
+        L.append("**未完成 todo**：当天没有未完成的 `todo_write` 条目（来源=原始会话流，未截断）")
     else:
-        L.append("**未完成 todo**：无 ✓（或当天没建过 todo）")
+        # 🔴 不许印"无 ✓"：轨迹通道 args 被截断到 220 字 ⇒ 读不到 ≠ 没有（2026-10-17 实测截断率 12/12）
+        L.append("**未完成 todo：读不到**（⚠️ 不是「没有」）—— 轨迹通道的 `todo_write` 参数被截断到 "
+                 "220 字，json 解析必失败。修法：先跑 `%PY% scripts\\v2\\复盘.py 会话收尾 --date <D>`"
+                 "（它走**原始会话流**，未截断），再重跑本证据包。")
     L += ["", "## 八、模块级健康（系统各块）", ""]
     mod = ev.get("modules") or {}
     st = mod.get("status")
@@ -1405,11 +1427,36 @@ def write_dialog_index(root: Path, d: str, days_back: int = 3) -> Path | None:
         except Exception:                                            # noqa: BLE001
             return ""
 
-    rows = [s for s in raw if _day(s) == d]
+    # ⚠️ **口径 = 区间重叠，不是"创建日 == D"**（2026-10-17 修）。
+    #    起因（红队评审实测）：`61605b17` 创建于 10-16 21:21、10-17 02:45~15:40 一直在干活，
+    #    但按 createdAt 过滤 ⇒ **它在 10-17 的索引里出现 0 次** ⇒ 复盘"读当天会话"看不见它，
+    #    而它恰恰是跨零点长会话（夜里的活最没有别的痕迹）。与 `scan_sessions` 同口径：
+    #    `tmin < 次日 00:00 and tmax >= 当日 00:00`。`tmin/tmax` 缺省 0 时按"未知"保守纳入。
+    lo, hi = _day_bounds(d)
+    lo_ms, hi_ms = lo.timestamp() * 1000, hi.timestamp() * 1000
+
+    def _span_ms(s):
+        try:
+            return int(s.get("tmin") or 0), int(s.get("tmax") or 0)
+        except Exception:                                            # noqa: BLE001
+            return 0, 0
+
+    def _hit(s):
+        a, b = _span_ms(s)
+        if not a and not b:
+            return _day(s) == d                     # 两段都缺 ⇒ 退回创建日
+        if not b:
+            b = a
+        if not a:
+            a = b
+        return a < hi_ms and b >= lo_ms
+
+    rows = [s for s in raw if _hit(s)]
     out = root / "报告" / "复盘" / d / "对话索引.md"
     out.parent.mkdir(parents=True, exist_ok=True)
     L = ["# 对话索引 · %s（复盘第一步：先读这里，再自己判断派谁 / 审什么）" % d, "",
-         "> 来源 = `回看.py sessions --days %d --json`（按本地日期过滤 createdAt）。" % days_back,
+         "> 来源 = `回看.py sessions --days %d --json`；**筛选口径 = 会话区间与 %s 有重叠**"
+         "（不是「创建日 == 当天」）—— 跨零点长会话因此不会被漏掉。" % (days_back, d),
          "> 读法：按本表挑重点（模式 / 用户轮 / 底层调用 / 首条用户消息），"
          "再 `%PY% scripts\\v2\\回看.py show <sid> --head N` 或直接读 `dsh_sessions\\对话\\<sid>.md`；"
          "**>200 KB 要分段读**（别把整段对话灌进上下文）。", ""]
@@ -1700,6 +1747,58 @@ def check_freshness(root: Path, days: int = 3) -> dict:
     return {"activity_days": act, "fails": fails, "warns": warns}
 
 
+def check_wrap(root: Path, activity_days: list) -> list:
+    r"""有活动日必须有**非空壳**的 `会话收尾.md` ⇒ 否则 FAIL（红队评审 2026-10-17 抓的「无判据」洞）。
+
+    为什么需要：这条自动化的中心产物就是会话收尾清单，而**在此之前没有任何判据要求它存在**
+    ⇒ 链路静默空转、门禁照样全绿。判据只查**结构**（五节标题 + 分母表 + 生成时间行），
+    **不查内容质量** —— 质量是判断面（人读），硬判红会逼人写空话（同「机制迭代」只 WARN 的思路）。
+    能判红：删掉该文件 / 只留标题的 20 字节空壳 ⇒ 必红。
+    """
+    if not activity_days:
+        return []
+    p = root / REPORT_SUB / activity_days[0] / "会话收尾.md"
+    if not p.is_file():
+        return ["缺 `会话收尾.md`（会话收尾自动化没跑或没落盘）：%s ⇒ 跑 `复盘.py 会话收尾 --date %s`"
+                % (p, activity_days[0])]
+    body = p.read_text(encoding="utf-8", errors="replace")
+    if len(body.strip()) < 400:
+        return ["`会话收尾.md` 过短（<400 字符）⇒ 疑似空壳：%s" % p]
+    need = ("〇 读数与规模", "① 待办", "② 脚本/命令/调用里的错误", "③ 技能触发面", "④ 缺陷单 open")
+    miss = [x for x in need if x not in body]
+    if miss:
+        return ["`会话收尾.md` 缺节：%s（五节结构是判据）⇒ %s" % ("、".join(miss), p)]
+    if "生成" not in body:
+        return ["`会话收尾.md` 缺「生成 <时间>」行 ⇒ 无法判新鲜度：%s" % p]
+    return []
+
+
+def check_ledger_evidence(items: list, root: Path | None = None) -> list:
+    r"""**台账「当天即撤销」判据**（红队评审 2026-10-17 抓的 elenco 洞：`drop` 无证据即清零）。
+
+    口径：`kind=approved` 的项**当天**被 `drop` ⇒ FAIL（等于"工单当天作废"，正是老板
+    「不想听到未实施的工单」要防的事）；被 `close` 但**证据太短（<20 字）** ⇒ FAIL。
+    ⚠️ 判据**不改台账**（脚本不猜）；只是"这样做必须留够证据"，否则 `台账` 就成了橡皮图章。
+    """
+    out = []
+    for x in items:
+        if (x.get("kind") or "track") != "approved":
+            continue
+        st = x.get("status")
+        if st not in ("done", "dropped"):
+            continue
+        note = (x.get("note") or x.get("why") or "").strip()
+        if len(note) < 20:
+            out.append("%s（approved）以 `%s` 结案但留痕只有 %d 字 ⇒ 必须写清「怎么做的 / 证据路径」"
+                       % (x.get("id"), st, len(note)))
+        if st == "dropped" and (x.get("date") or "") and (x.get("date") or "") == (x.get("closed") or "")[:10]:
+            out.append("%s（approved）**登记当天就 drop** ⇒ 等于工单当天作废：要么做掉、要么写清"
+                       "为什么不必做（老板口径：不想听到未实施的工单）" % x.get("id"))
+        if st == "dropped" and not ((x.get("closed") or "").strip()):
+            out.append("%s（approved）drop 无 `closed` 留痕 ⇒ 无法判「哪天撤销的」" % x.get("id"))
+    return out
+
+
 def check_closeout(items: list, today=None) -> dict:
     """**收尾判据**（老板 2026-10-15 定：“不想再听到有什么未做的工单/未实施的工单”）。
 
@@ -1763,6 +1862,8 @@ def cmd_体检(root: Path, a, with_self_test: bool = True) -> int:
     items, bad = ledger_load(root)
     fails += check_dialog_index(root, fr["activity_days"])
     fails += check_reading(root, fr["activity_days"])
+    fails += check_wrap(root, fr["activity_days"])
+    fails += check_ledger_evidence(items)
     warns += read_reading_warn(root, fr["activity_days"])
     if bad:
         fails.append("改进台账结构问题：%s" % "；".join(bad[:5]))
@@ -1974,6 +2075,13 @@ def self_test() -> tuple:
             _dp.parent.mkdir(parents=True, exist_ok=True)
             _dp.write_text("# 对话索引 · %s\n\n%s" % (_d, '（夹具占位：对话索引 ' * 20) + "）\n",
                            encoding="utf-8")
+            # 🔴 2026-10-17：本轮新加「会话收尾」判据 ⇒ 夹具同样要造它（否则 ⑨/⑭b 两条自检自己红）。
+            #    五节标题 + 生成行是判据的**结构**要求，此处按判据口径造一份最小的合规件。
+            (tmp / "报告" / "复盘" / _d / "会话收尾.md").write_text(
+                "# 会话收尾清单 · %s\n\n## 〇 读数与规模\n%s\n\n## ① 待办（未完成任务）\n_（夹具）_\n\n"
+                "## ② 脚本/命令/调用里的错误（按粗因）\n_（夹具）_\n\n## ③ 技能触发面（当天被调）\n_（夹具）_\n\n"
+                "## ④ 缺陷单 open\n_（夹具）_\n\n生成 2026-01-01T00:00:00+08:00\n"
+                % (_d, "| 量 | 值 |\n|:--|:--|\n" + "填充" * 120), encoding="utf-8")
         root = tmp
         ev = build_evidence(root, D, tmp / "vault")
         # ① 运行账本：rc≠0 与未收尾都被抓到
@@ -2153,9 +2261,723 @@ def self_test() -> tuple:
         chk("⑭ 水位推进：第二次同 seen 构建时 new 必须为 False（同一句不重复报）",
             all(not x["new"] for x in (build_evidence(root, D, tmp / "vault", external=False,
                                                      seen=_seen).get("mistakes") or {}).get("corrections") or []))
+        # ⑮ **会话收尾判据 + 台账证据判据**（2026-10-17 红队评审抓的两个"无判据/橡皮图章"洞）
+        #    红队原话：这条链的中心产物 `会话收尾.md` **没有任何判据要求它存在**；`drop` 可无证据清零。
+        #    本段证明两条判据**都能红**（判据自身没被"装饰化"）。
+        _wp = tmp / "报告" / "复盘" / D / "会话收尾.md"
+        _wgood = ("# 会话收尾清单 · %s\n\n## 〇 读数与规模（先看分母）\n%s\n\n"
+                  "## ① 待办（未完成任务）\n_（夹具）_\n\n"
+                  "## ② 脚本/命令/调用里的错误（按粗因）\n_（夹具）_\n\n"
+                  "## ③ 技能触发面（当天被调）\n_（夹具）_\n\n"
+                  "## ④ 缺陷单 open\n_（夹具）_\n\n生成 2026-01-01T00:00:00+08:00\n"
+                  % (D, "| 量 | 值 |\n|:--|:--|\n| 测试 | 1 |\n" + "填充" * 120))
+        _wp.write_text(_wgood, encoding="utf-8")
+        chk("⑮ 会话收尾判据：完好 ⇒ 不报", not check_wrap(tmp, [D]), str(check_wrap(tmp, [D])[:1]))
+        _wp.write_text("# 会话收尾清单\n\n太短的空壳。\n", encoding="utf-8")
+        chk("⑮ 会话收尾判据：空壳（<400 字符）⇒ 必红", bool(check_wrap(tmp, [D])))
+        _wp.write_text(_wgood.replace("## ③ 技能触发面（当天被调）", "## 三、技能"), encoding="utf-8")
+        chk("⑮ 会话收尾判据：缺节 ⇒ 必红", any("缺节" in x for x in check_wrap(tmp, [D])),
+            str(check_wrap(tmp, [D])[:1]))
+        _wp.unlink()
+        chk("⑮ 会话收尾判据：文件不在 ⇒ 必红", any("缺 `会话收尾.md`" in x for x in check_wrap(tmp, [D])))
+        _wp.write_text(_wgood, encoding="utf-8")                       # 复原（后面的检查还要用）
+        _li = [{"id": "IMP-X-1", "kind": "approved", "status": "done", "note": "做了",
+                "date": D, "closed": D + "T10:00:00+08:00"},
+               {"id": "IMP-X-2", "kind": "approved", "status": "done", "note": "证据：工作区\\x\\y.md，回归 3 例全过",
+                "date": D, "closed": D + "T10:00:00+08:00"}]
+        _le = check_ledger_evidence(_li)
+        chk("⑮ 台账证据判据：留痕 <20 字 ⇒ 必红", any("IMP-X-1" in x for x in _le), str(_le[:1]))
+        chk("⑮ 台账证据判据：留痕充分 ⇒ 不报", not any("IMP-X-2" in x for x in _le), str(_le[:2]))
+        _li2 = [{"id": "IMP-X-3", "kind": "approved", "status": "dropped",
+                 "note": "这条不必做，因为重复登记了别处已经覆盖的同一件事",
+                 "date": D, "closed": D + "T09:00:00+08:00"}]
+        chk("⑮ 台账证据判据：当天登记当天 drop ⇒ 必红",
+            any("当天就 drop" in x for x in check_ledger_evidence(_li2)),
+            str(check_ledger_evidence(_li2)[:1]))
+        chk("⑮ 台账证据判据：track 项不受此判据管（只管 approved）",
+            not check_ledger_evidence([{"id": "IMP-X-4", "kind": "track", "status": "done",
+                                        "note": "x", "date": D}]))
+
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return (0 if not fails else 1), fails, n
+
+
+# ================================================================ 会话收尾（机械层「读 → 抽」）
+#: 老板 2026-10-17 的自动化要求：① 读当天所有会话记录 ② 抽未完成任务（结合子代理回复与缺陷单）
+#: ③ 收集脚本/命令/工具调用里的缺陷与错误 ④ 收集技能触发与漂移 ⑤ 主会话验收总结。
+#: 本子命令做 ①②③④ 的**机械部分**：把四处事实拼成一张**可派单的清单** —— 不判读、不修东西。
+#: 判读与处置在夜间会话（判断层）与队友（写权隔离）手里，见
+#: `工作区\会话收尾自动化_20261017\设计稿_会话收尾自动化.md`。
+#:
+#: 🔴 纪律（与证据包同款）：
+#:   · **只报事实**，每条带来源（文件/命令/sid）；判断一律留给下游；
+#:   · **空读数必须报总量**（"0 条"前先给分母）—— 2026-10-16 一天内 4 次「少报失败」的教训；
+#:   · **截断必须显式**（显示数 / 总数 都印出来），不许静默截。
+#:   · 失败面/会话面**以会话审计证据包为源**（它有工具三态与 isError 真相）；台账 op 只是兜底。
+
+WRAP_CAP = 30                       # 单节明细上限（截断会显式印出）
+
+
+def _wrap_trace_counts(root: Path, d: str) -> dict:
+    """轨迹侧的**工具计数**（含顶层与程序内）—— 供口径对账与「todo_write 用没用」取证。
+
+    为什么单列：轨迹记录的是**每一次工具分派**（顶层 `run_code` 与它程序内调的
+    `pwsh`/`read`/`grep` 各记一条），而会话审计证据包的 `n_calls_window` 是**顶层**口径
+    （2026-10-17 实测同一段会话：轨迹 1523 = 审计顶层 657 + 程序内 866）。
+    ⚠️ 两个数**都对**，差在口径 ⇒ 必须标清，否则下一个人会以为有一方在少报。
+    """
+    lo, hi = _day_bounds(d)
+    lo_ms, hi_ms = lo.timestamp() * 1000, hi.timestamp() * 1000
+    cnt: Counter = Counter()
+    tr = root / "dsh_sessions" / "轨迹"
+    if not tr.is_dir():
+        return {"n": 0, "by_tool": {}, "n_todo_write": 0}
+    for f in tr.glob("*.jsonl"):
+        try:
+            fh = f.open("r", encoding="utf-8", errors="replace")
+        except Exception:                                               # noqa: BLE001
+            continue
+        with fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except Exception:                                       # noqa: BLE001
+                    continue
+                t = rec.get("time") or 0
+                if isinstance(t, str):
+                    try:
+                        t = int(t)
+                    except Exception:                                   # noqa: BLE001
+                        t = 0
+                if lo_ms <= t < hi_ms:
+                    cnt[rec.get("name") or "?"] += 1
+    return {"n": sum(cnt.values()), "by_tool": dict(cnt.most_common(20)),
+            "n_todo_write": cnt.get("todo_write", 0)}
+
+
+def _wrap_py(root: Path) -> str:
+    """本仓 python 解释器（子进程只用它，避免系统 python 缺依赖）。"""
+    p = root / ".venv" / "Scripts" / "python.exe"
+    return str(p if p.is_file() else sys.executable)
+
+
+def _wrap_audit_pack(root: Path, d: str, timeout: int = 900) -> dict:
+    """**自愈**：调会话审计的原生生成器产出/刷新 `_evidence.json`（红队评审 2026-10-17 抓的缺口）。
+
+    为什么必须自愈：错误面（老板诉求③的主数据）**只**来自这份证据包，而全项目此前**没有任何生产者**
+    —— 谁跑谁手动跑，03:00 一跑就是"台账兜底"，而开发会话台账恒 0 条 ⇒ 每晚静默退化。
+    ⚠️ 不在这里重写解码器（那会造出**第二套口径**，正是 `P-口径复核` 在查的病）：
+    直接复用 `.agents\\Agent\\会话审计\\lib\\证据包.py`，口径单源。
+    """
+    bp = root / ".agents" / "Agent" / "会话审计" / "lib" / "证据包.py"
+    if not bp.is_file():
+        return {"ok": False, "why": "采集器不在：%s" % bp}
+    try:
+        p = subprocess.run([_wrap_py(root), str(bp), "--workspace", str(root), "--day", d],
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=timeout, cwd=str(root))
+        tail = [x for x in (p.stdout or "").strip().splitlines() if x.strip()]
+        return {"ok": p.returncode == 0, "rc": p.returncode, "line": (tail[-2] if len(tail) >= 2 else "")[:200]}
+    except Exception as e:                                              # noqa: BLE001
+        return {"ok": False, "why": str(e)[:200]}
+
+
+def _wrap_dialogue_meta(root: Path, d: str) -> dict:
+    """会话归档元数据：来源（main/subagent/teammate）、父会话、时间。
+
+    为什么读它：`状态.json` 只给 origin（main/subagent），**不给来源枚举**；归档 `对话\\<sid>.md`
+    头部有「来源：subagent」与「父会话：」⇒ 判"这段是不是队友/子代理"要用它。
+    ⚠️ 归档有滞后（`回看.py ingest` 每 30 分钟），**没归档 ≠ 没活动**。
+    """
+    out: dict = {}
+    dr = root / "dsh_sessions" / "对话"
+    if not dr.is_dir():
+        return out
+    re_hdr = re.compile(r"^- 时间：(.+?) ｜ 来源：(\S+)")
+    re_par = re.compile(r"^- 父会话：(\S+)")
+    re_cnt = re.compile(r"^- 用户轮：(\d+) ｜ 助手轮：(\d+) ｜ 顶层调用：(\d+) ｜ 底层调用：(\d+)")
+    for f in dr.glob("*.md"):
+        try:
+            with io.open(f, encoding="utf-8", errors="replace") as fh:
+                head = [ln for _, ln in zip(range(8), fh)]
+        except Exception:                                               # noqa: BLE001
+            continue
+        t = src = par = None
+        cnt = None
+        for ln in head:
+            m = re_hdr.match(ln)
+            if m:
+                t, src = m.group(1), m.group(2)
+            m = re_par.match(ln)
+            if m:
+                par = m.group(1)
+            m = re_cnt.match(ln)
+            if m:
+                cnt = m.groups()
+        out[_sid_key(f.stem)] = {"archived_time": t or "", "day": (t or "")[:10],
+                                 "source": src or "?", "parent": par or "", "counts": cnt}
+    return out
+
+
+_HEADS = ("结论", "交付", "我没验证", "诚实边界", "改进建议", "建议动作", "未验证",
+          "回传", "边界", "遗留", "未完成", "待办", "todo", "to-do")
+
+
+def _wrap_notes(root: Path, d: str, sids: list, per_file: int = 3, cap: int = 12) -> tuple:
+    """从**非主会话**（队友/子代理）归档尾部抽"它说了什么 / 它说没验证什么"。
+
+    口径：只取尾部 60 行内的 `##`/`###` 小节及其首句；命中 `_HEADS` 的优先。
+    **是候选不是结论**（判读在判断层）。返回 `(items, n_sessions_matched, n_truncated)`。
+    """
+    items, matched, trunc = [], 0, 0
+    dr = root / "dsh_sessions" / "对话"
+    for sid in sids:
+        f = dr / ("%s.md" % sid)
+        if not f.is_file():
+            f = dr / ("session-%s.md" % sid)
+        if not f.is_file():
+            continue
+        try:
+            lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
+        except Exception:                                               # noqa: BLE001
+            continue
+        cur, blocks = None, []
+        for ln in lines[-60:]:
+            s = ln.strip()
+            if s.startswith("## ") or s.startswith("### "):
+                if cur:
+                    blocks.append(cur)
+                cur = [s.lstrip("# ").strip(), ""]
+                continue
+            if cur is not None and not cur[1] and s and not s.startswith("|"):
+                cur[1] = " ".join(s.split())[:150]
+        if cur:
+            blocks.append(cur)
+        take = [b for b in blocks if any(h in b[0] for h in _HEADS)][:per_file]
+        if take:
+            matched += 1
+        for b in take:
+            if len(items) >= cap:
+                trunc += 1
+                continue
+            items.append({"session": sid[:8], "head": b[0][:60], "first": b[1]})
+    return items, matched, trunc
+
+
+#: zstd 帧魔数（会话文件是**多帧**；整文件解只出首帧 ⇒ 必须逐帧解）
+_ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+
+
+def _wrap_node() -> str:
+    """node 可执行（逐帧 zstd 解压只有 node 24 的 zlib.zstdDecompressSync 可用；.venv 无 zstandard）。"""
+    for c in ("node", "node.exe"):
+        w = shutil.which(c)
+        if w:
+            return w
+    return ""
+
+
+def _wrap_stream_scan(root: Path, d: str, cap_todo: int = 40, cap_msg: int = 24) -> dict:
+    """从**原始会话流**（`~/.dsh/sessions/--E-A-data--/<sid>/session.v4.jsonl.zstd`）抽：
+
+      · `todos`   每段会话**最后一次** `todo_write` 的未完成项（**全文**，不受 220 字截断之害）
+      · `msgs`    队友/子代理**回传给 Lead 的消息**（`agent/inbox/spliced`，带发件人+时刻）
+
+    口径与陷阱（同 `会话审计\\lib\\证据包.py`，**不另造解码器**）：
+      · 多帧 zstd ⇒ 逐帧解；`arguments` 可能是"已序列化过一次的字符串" ⇒ 双重 json.loads；
+      · 只认窗口内的记录；读数里**报总量**（`n_sessions_with_todo` / `n_msg_total`），免得又少报。
+    返回 `{todos:[…], msgs:[…], n_msg_total, n_sessions, n_sessions_with_todo, note}`。
+    """
+    out = {"todos": [], "msgs": [], "n_msg_total": 0, "n_sessions": 0,
+           "n_sessions_with_todo": 0, "note": ""}
+    node = _wrap_node()
+    if not node:
+        out["note"] = "node 不在 PATH ⇒ 原始流读不了（待办与队友回传**本轮读不到**，不是没有）"
+        return out
+    sess_root = Path(os.environ.get("USERPROFILE") or str(Path.home())) / ".dsh" / "sessions" / "--E-A-data--"
+    if not sess_root.is_dir():
+        out["note"] = "会话目录不在：%s" % sess_root
+        return out
+    helper = (Path(__file__).resolve().parent / "_wrap_stream.js")
+    if not helper.is_file():
+        out["note"] = "解帧脚本不在：%s" % helper
+        return out
+    lo, hi = _day_bounds(d)
+    lo_ms, hi_ms = lo.timestamp() * 1000, hi.timestamp() * 1000
+    dirs = [x for x in sess_root.iterdir() if x.is_dir()]
+    out["n_sessions"] = len(dirs)
+    todo_by_sid: dict = {}
+    msgs: list = []
+    try:
+        p = subprocess.run([node, str(helper), str(sess_root), str(int(lo_ms)), str(int(hi_ms))],
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=900)
+        lines = [x for x in (p.stdout or "").splitlines() if x.strip()]
+    except Exception as e:                                              # noqa: BLE001
+        out["note"] = "解帧失败：%s" % str(e)[:160]
+        return out
+    for ln in lines:
+        try:
+            rec = json.loads(ln)
+        except Exception:                                               # noqa: BLE001
+            continue
+        sid = _sid_key(rec.get("sid") or "")
+        kind = rec.get("kind")
+        if kind == "todo":
+            todo_by_sid[sid] = rec.get("todos") or []                   # 只留最后一次（覆盖写）
+        elif kind == "msg":
+            _w = rec.get("when")
+            try:                                                        # 原始流给的是 epoch 毫秒
+                _when = datetime.fromtimestamp(int(_w) / 1000.0, CST).strftime("%Y-%m-%dT%H:%M")
+            except Exception:                                           # noqa: BLE001
+                _when = str(_w or "")[:16]
+            msgs.append({"session": sid[:8], "from": (rec.get("from") or "?")[:40],
+                         "transport": rec.get("transport") or "", "when": _when,
+                         "head": (rec.get("head") or "")[:120],
+                         "text": (rec.get("text") or "")[:400]})
+    out["n_msg_total"] = len(msgs)
+    if p.returncode != 0 and not lines:
+        out["note"] = "解帧进程 rc=%s（读不到 ≠ 没有）" % p.returncode
+    for sid, items in todo_by_sid.items():
+        pend = [x for x in items if str((x or {}).get("status") or "") not in
+                ("completed", "done", "cancelled")]
+        if pend:
+            out["n_sessions_with_todo"] += 1
+        for it in pend[:cap_todo]:
+            out["todos"].append({"session": sid[:8],
+                                 "content": str(it.get("content") or "")[:160],
+                                 "status": str(it.get("status") or ""),
+                                 "first_seen": d, "new": False})
+        if len(out["todos"]) >= cap_todo:
+            break
+    out["todos"] = out["todos"][:cap_todo]
+    out["msgs"] = msgs[:cap_msg]
+    return out
+
+
+
+#: 失败关键词 → 改进指向（**查表给线索，不是结论**；判读在判断层/队友）
+_WRAP_SHARP = (
+    ("file changed since it was read", "edit/write 版本守卫命中 ⇒ 文件被并发改过或读写字间隔太久；改法：先 re-read 再 edit，或同文件写权收敛到一人"),
+    ("cannot edit", "同上：版本守卫"),
+    ("isError", "工具失败"),
+    ("only `run_code` is callable directly", "该组合只有 run_code 可直调 ⇒ 提示词要点名可直调工具，别让执行者试探"),
+    ("Expected ',', got 'ident'", "run_code 内层语言的语法契约没写清（JavaScript 而非 Python？）⇒ 提示词点名语言与最小样例"),
+    ("Expected unicode escape", "同上：转义/语言契约"),
+    ("Expression expected", "同上：转义/语言契约"),
+    ("deadline reached", "该走后台的长命令被同步跑（>90s 要后台）⇒ 与既有纪律同源"),
+    ("timeout", "超时：先剖分计时再修最大头（硬约束 8）"),
+    ("fetch failed", "网络/代理：加密域与境外站要显式走 127.0.0.1:7897（既有结论）"),
+    ("SSRF", "网络/代理或 SSRF 白名单"),
+    ("queries must contain at most 4", "调用参数越界：一次最多 4 条查询"),
+    ("unknown tool", "工具名不在该会话组合里 ⇒ 提示词点名可用工具"),
+    ("程序抛错", "内层程序报错 ⇒ 看是否该走脚本/后台/加 fail-open"),
+    ("上下文失效", "版本守卫/上下文失效：并发写或读写字间隔太久"),
+    ("超时或被杀", "超时：剖分计时后修最大头；该走后台就走后台"),
+    ("网络或代理或SSRF", "网络/代理/白名单"),
+    ("其它", "未归类：需人工看 tail 定性（别默认它无害）"),
+)
+
+
+def _wrap_sharp(kind: str, tail: str = "") -> str:
+    for src in (kind or "", tail or ""):
+        low = src.lower()
+        for k, v in _WRAP_SHARP:
+            if k.lower() in low:
+                return v
+    return ""
+
+
+def _wrap_render_md(w: dict) -> str:
+    L = []
+    L.append("# 会话收尾清单 · %s" % w["date"])
+    L.append("")
+    L.append("> 机械层「读 → 抽」：**只报事实、不判读**；判读与处置在夜间会话与队友手里。")
+    L.append("> 生成 %s ｜ 载体 `scripts\\v2\\复盘.py 会话收尾` ｜ 规模档由判据机械给出" % w["generated"])
+    L.append("")
+    r = w["readings"]
+    L.append("## 〇 读数与规模（先看分母，再看分项）")
+    L.append("")
+    L.append("| 量 | 值 |")
+    L.append("|:--|:--|")
+    L.append("| 轨迹调用（`复盘.py` 解码器，**顶层+程序内**） | %s |" % r["n_calls"])
+    L.append("| 会话审计：窗口调用 / 成功 / 失败 / 未知 | %s |" % r["tristate_txt"])
+    L.append("| └ **顶层 vs 程序内**（口径差，别当矛盾） | 顶层 %s ／ 程序内 %s |"
+             % (r["n_calls_top"], r["n_calls_inner"]))
+    L.append("| `todo_write` 调用次数（**待办节的源**） | 轨迹 %s ｜ 原始流段数 %s |"
+             % (r["n_todo_write"], (w.get("stream") or {}).get("n_sessions_with_todo")))
+    L.append("| 队友/子代理回传（原始流 / md 归档命中） | %s / %s |"
+             % ((w.get("stream") or {}).get("n_msg_total"), r["n_notes_matched"]))
+    L.append("| 有活动的会话段（轨迹口径 / 审计口径） | %s / %s |" % (r["n_sessions_active"], r["n_sessions_audit"]))
+    L.append("| └ 其中队友/子代理段 | %s |" % r["n_sessions_sub"])
+    L.append("| 队友/子代理 **归档命中**（能读到它说了什么） | %s |" % r["n_notes_matched"])
+    L.append("| 运行账本：rc≠0 / 未收尾 / 日志文件 | %s / %s / %s |" % (r["n_failed"], r["n_unfinished"], r["n_log_files"]))
+    if r.get("failed_top"):
+        L.append("| └ rc≠0 按命令（top5，**含判据负例自测的预期非零**） | %s |" % r["failed_top"])
+    L.append("| 同参数 ≥3 次重试组 | %s |" % r["n_retry_groups"])
+    L.append("| 技能：在册 / 当天被调 | %s / %s |" % (r["n_skills"], r["n_skills_used"]))
+    L.append("| 缺陷单 open / 台账 open / 其中 approved | %s / %s / %s |" % (r["n_defect_open"], r["n_ledger_open"], r["n_ledger_approved"]))
+    L.append("| git 工作树未提交 | %s 项 |" % r["n_git_dirty"])
+    L.append("| **规模档** | **%s** |" % w["tier"])
+    L.append("")
+    if not w.get("audit_evidence"):
+        L.append("⚠️ **会话审计证据包缺失**（`%s`）⇒ 三态/失败按粗因/失败样本**读不到**，本节按台账兜底。"
+                 % w["audit_evidence_expected"])
+        L.append("   补：`%PY% .agents\\Agent\\会话审计\\lib\\证据包.py --workspace E:/A-data --day %s`（≈16s）。**这不是绿灯。**" % w["date"])
+        sh = w.get("audit_selfheal")
+        if sh:
+            L.append("   本轮自愈尝试：%s" % ("成功" if sh.get("ok") else "**失败** — %s"
+                                              % (sh.get("why") or sh.get("rc"))))
+        L.append("")
+    if r["n_sessions_sub"] and not r["n_notes_matched"]:
+        L.append("⚠️ 今天有队友/子代理段，但**归档里一条回传都读不到**（`回看.py ingest` 未必已跑）"
+                 "⇒「结合子代理回复」这条**本轮没做到**，不许当做到了。")
+        L.append("")
+
+    def _tbl(title, rows, cols, cap, trunc):
+        L.append("## %s" % title)
+        L.append("")
+        if not rows:
+            L.append("_0 条_（分母见 〇 节；**0 条 ≠ 没人干活**）")
+            L.append("")
+            return
+        L.append("| " + " | ".join(cols) + " |")
+        L.append("|" + "|".join([":--"] * len(cols)) + "|")
+        for x in rows:
+            L.append("| " + " | ".join(str(c).replace("|", "/") for c in x) + " |")
+        if trunc:
+            L.append("")
+            L.append("_截断：显示 %d / 共 %d（`WRAP_CAP=%d`）_" % (len(rows), len(rows) + trunc, cap))
+        L.append("")
+
+    _tbl("① 待办（未完成任务）",
+         [[x["session"], x["content"], x["status"], (x.get("first_seen") or "") + ("（新）" if x.get("new") else "")]
+          for x in (w["todos"] + w["stream_todos"])],
+         ["会话", "内容", "状态", "首次报出"], WRAP_CAP, w["todos_trunc"] + max(0, len(w["stream_todos"]) - WRAP_CAP))
+    _st = w.get("stream") or {}
+    if _st.get("note"):
+        L.append("⚠️ **原始会话流读不到**：%s ⇒ 待办与回传要点本轮**读不全**（不是没有）。" % _st["note"])
+        L.append("")
+    _tbl("①b 队友/子代理回传（**原始流通道**：`agent/inbox/spliced`，带发件人与时刻）",
+         [[x["when"][11:16] if len(x.get("when") or "") > 11 else (x.get("when") or ""), x["session"],
+           x.get("from"), x.get("transport"), (x.get("text") or x.get("head") or "")[:150]]
+          for x in w["stream_msgs"]],
+         ["时刻", "会话", "发件人", "通道", "正文（截 150 字）"], 24, 0)
+    _tbl("①c 回传要点（**旧通道**：md 归档尾部启发式，保留作对照 —— 命中率低，别只信它）",
+         [[x["session"], x["head"], x["first"]] for x in w["notes"]],
+         ["会话", "小节", "首句（截 150 字）"], 12, w["notes_trunc"])
+    _tbl("② 脚本/命令/调用里的错误（按粗因）",
+         [[x["kind"], x["n"], x["improve"]] for x in w["err_classes"]],
+         ["粗因", "次数", "改进指向（线索，不是结论）"], WRAP_CAP, w["err_trunc"])
+    _tbl("②b 最典型失败（尾部 90 字）",
+         [[(x.get("t") or "")[11:16], (x.get("sid") or "")[:8], x.get("tool") or "", (x.get("tail") or "")[:90]]
+          for x in w["err_samples"]], ["时刻", "会话", "工具", "尾部"], WRAP_CAP, w["err_sample_trunc"])
+    _tbl("②c 同参数重复 ≥3 次的调用（返工/该固化）",
+         [[x[0], x[2], (x[1] or "")[:110]] for x in w["retry"]], ["工具", "次数", "参数签名"], WRAP_CAP, 0)
+    _tbl("③ 技能触发面（当天被调）", [[x[0], x[1]] for x in w["skills_used"]],
+         ["技能", "调用次数"], WRAP_CAP, w["skills_trunc"])
+    _tbl("④ 缺陷单 open", [[x["id"], x["sev"], x["title"], x["area"]] for x in w["defects_open"]],
+         ["id", "严重度", "标题", "域"], WRAP_CAP, w["defect_trunc"])
+    _tbl("⑤ 改进台账 open（approved 置顶 = 今天必须清的工单）",
+         [[x["id"], x.get("kind") or "-", x["status"], x.get("severity") or "-", (x.get("title") or "")[:80]]
+          for x in w["ledger_open"]], ["id", "kind", "状态", "严重度", "标题"], WRAP_CAP, w["ledger_trunc"])
+    _tbl("⑥ 未提交的工作树", [[x] for x in w["git_dirty"]], ["git status --short"], WRAP_CAP, 0)
+
+    auto = w.get("automation") or {}
+    L.append("## ⑦ 自动化自身（体检）")
+    L.append("")
+    if auto.get("error"):
+        L.append("⚠️ 体检跑不起来：%s" % auto["error"])
+    else:
+        L.append("- `日更自动化体检.py` **rc=%s**" % auto.get("rc"))
+        for f in (auto.get("fails") or [])[:6]:
+            L.append("- %s" % f)
+        if auto.get("rc") == 0:
+            L.append("- 判读：PASS（在册任务与脚本面齐）")
+    L.append("")
+    L.append("## ⑧ 诚实边界（本轮**没**做到的）")
+    L.append("")
+    for g in w["gaps"]:
+        L.append("- %s" % g)
+    L.append("")
+    return "\n".join(L)
+
+
+def build_wrap(root: Path, d: str, external: bool = True, with_audit: bool = True) -> dict:
+    """拼「会话收尾清单」（机械层）。只读；不写任何库、不碰生产台账。"""
+    if not DAY_RE.match(d):
+        raise ValueError("bad date %r" % d)
+    lg = scan_logs(root, d)
+    tr = scan_traces(root, d)
+    tc = _wrap_trace_counts(root, d)
+    se = scan_sessions(root, d, {o.get("session") for o in lg["ops"] if o.get("session")})
+    dmeta = _wrap_dialogue_meta(root, d)
+    evidence = _read_json(root / "报告" / "复盘" / d / "证据.json") or {}
+
+    # —— 会话审计证据包（三态 / 失败面 / 会话面）
+    ae = root / "工作区" / ("会话审计_%s" % d.replace("-", "")) / d / "_evidence.json"
+    audit = _read_json(ae) if ae.is_file() else None
+    audit_selfheal = None
+    if audit is None and with_audit:
+        # 缺失 ⇒ 自愈（只在**缺**时跑，避免每次收尾多花 ~16s；失败不许静默，见 gaps）
+        audit_selfheal = _wrap_audit_pack(root, d)
+        audit = _read_json(ae) if ae.is_file() else None
+    tf, rt, modes = {}, {}, {}
+    if audit:
+        dv = audit.get("derived") or {}
+        tf = dv.get("tool_fail") or {}
+        rt = dv.get("retry") or {}
+        modes = dv.get("modes") or {}
+
+    # —— 会话分桶：主 / 子（含队友）
+    by_sid: dict = {}
+    for m in se.get("active") or []:
+        sid = _sid_key(m.get("id"))
+        by_sid[sid] = {"id": sid, "origin": m.get("origin") or "main",
+                       "parent": _sid_key(m.get("parentSession")) or "",
+                       "preset": m.get("preset") or "", "n_user": m.get("n_user") or 0,
+                       "title": (m.get("title") or "")[:60], "n_calls": 0,
+                       "n_fail": None, "src": "", "source_txt": "状态.json"}
+    if audit:
+        for s in audit.get("sessions") or []:
+            sid = _sid_key(s.get("sid"))
+            if not s.get("n_calls_window"):
+                continue
+            b = by_sid.setdefault(sid, {"id": sid, "origin": "?", "parent": "", "preset": "",
+                                        "n_user": 0, "title": "", "n_calls": 0, "n_fail": None,
+                                        "src": "", "source_txt": ""})
+            b["n_calls"] = s.get("n_calls_window") or b["n_calls"]
+            b["n_fail"] = s.get("n_fail")
+            b["preset"] = b["preset"] or (s.get("preset") or "")
+            b["title"] = b["title"] or (s.get("title") or "")[:60]
+            b["audit"] = True
+    for sid, v in tr["sessions"].items():
+        b = by_sid.setdefault(sid, {"id": sid, "origin": "?", "parent": "", "preset": "",
+                                    "n_user": 0, "title": "", "n_calls": 0, "n_fail": None,
+                                    "src": "", "source_txt": ""})
+        b["n_calls"] = b["n_calls"] or v["n"]
+        b["trace_tools"] = v["tools"]
+    for sid, v in dmeta.items():
+        if sid in by_sid and v["day"] == d:
+            by_sid[sid]["src"] = v["source"]
+            by_sid[sid]["parent"] = by_sid[sid].get("parent") or (v["parent"] or "")
+            by_sid[sid]["source_txt"] = (by_sid[sid].get("source_txt") or "") + "+归档"
+    subs = [s for s in by_sid.values()
+            if (s.get("origin") not in (None, "", "main")) or s.get("src") == "subagent"]
+
+    n_user_rounds = 0
+    for o in lg["ops"]:
+        pass
+    notes, n_matched, notes_trunc = _wrap_notes(root, d, [s["id"] for s in subs])
+    # —— **原始会话流**（唯一能拿到未截断 `todo_write` 参数与 `agent/inbox/spliced` 回传的通道）
+    #    为什么必须下沉：轨迹 args 被 `arg_summary` 截断到 220 字 ⇒ json 必失败 ⇒ 待办**假 0**
+    #    （实测截断率 12/12；真值 10-16=24 / 10-17=7 条）；md 尾启发式只命中 6/39 段。
+    stream = _wrap_stream_scan(root, d)
+    stream_todos = stream.get("todos") or []
+    stream_msgs = stream.get("msgs") or []
+
+    # —— 待办（复用 日报 的 todos 与"新报"口径）
+    seen = _seen_load(root)
+    seen.setdefault("seen", {})
+    todos, todo_trunc = [], 0
+    for sid, items in (tr.get("todos") or {}).items():
+        for it in items:
+            if str(it.get("status") or "") in ("completed", "done", "cancelled"):
+                continue
+            fp = _fingerprint("todo", sid, it.get("content"))
+            first = (seen.get("seen") or {}).get(fp)
+            if first is None:
+                seen["seen"][fp] = d
+            if len(todos) >= WRAP_CAP:
+                todo_trunc += 1
+                continue
+            todos.append({"session": sid[:8], "content": it.get("content"),
+                          "status": it.get("status"), "first_seen": first or d,
+                          "new": first is None})
+
+    # —— 错误面
+    err_classes, err_samples, err_trunc, err_sample_trunc = [], [], 0, 0
+    tristate = {}
+    if audit and tf:
+        tristate = {"n_total": tf.get("n_total"), "n_ok": tf.get("n_ok"),
+                    "n_fail": tf.get("n_fail"), "n_unknown": tf.get("n_unknown"),
+                    "coverage_pct": tf.get("coverage_pct")}
+        by_cause = tf.get("by_cause") or {}
+        for k, v in sorted(by_cause.items(), key=lambda kv: -(kv[1] or 0)):
+            if len(err_classes) >= WRAP_CAP:
+                err_trunc += 1
+                continue
+            err_classes.append({"kind": str(k), "n": v, "improve": _wrap_sharp(str(k))})
+        for x in (tf.get("top") or []):
+            if len(err_samples) >= WRAP_CAP:
+                err_sample_trunc += 1
+                continue
+            err_samples.append(x)
+    else:
+        for o in lg["ops"]:
+            if o.get("ok"):
+                continue
+            if len(err_classes) >= WRAP_CAP:
+                err_trunc += 1
+                continue
+            err_classes.append({"kind": "台账 op 失败（%s）" % (o.get("tool") or "?"), "n": 1,
+                                "improve": _wrap_sharp("", o.get("summary") or "")})
+
+    # —— 技能面
+    sk_dir = root / ".agents" / "skills"
+    skills_all = sorted(x.name for x in sk_dir.iterdir() if (x / "SKILL.md").is_file()) if sk_dir.is_dir() else []
+    used = sorted((tr.get("skills") or {}).items(), key=lambda kv: -kv[1])
+
+    # —— 缺陷单 / 台账 / git / 自动化体检
+    defects_open = []
+    ddir = root / "工作区" / "缺陷单"
+    if ddir.is_dir():
+        for f in sorted(ddir.glob("*/缺陷单.md")):
+            head = f.read_text(encoding="utf-8", errors="replace")[:1500]
+            st = re.search(r"^status:\s*(\S+)", head, re.M)
+            sv = re.search(r"^severity:\s*(\S+)", head, re.M)
+            ti = re.search(r"^title:\s*(.+)$", head, re.M)
+            ar = re.search(r"^area:\s*(.+)$", head, re.M)
+            if st and st.group(1) == "open":
+                defects_open.append({"id": f.parent.name, "sev": (sv.group(1) if sv else "-"),
+                                     "title": (ti.group(1) if ti else "").strip()[:70],
+                                     "area": (ar.group(1) if ar else "").strip()[:30]})
+    ledger_items, _bad = ledger_load(root)
+    ledger_open = [x for x in ledger_items if x.get("status") == "open"]
+    ledger_open.sort(key=lambda x: (0 if x.get("kind") == "approved" else 1, x.get("date") or ""))
+    git_dirty = ((evidence.get("dev") or {}).get("git") or {}).get("dirty") or []
+    auto = {}
+    if external:
+        hp = root / "scripts" / "v2" / "质检" / "日更自动化体检.py"
+        try:
+            p = subprocess.run([_wrap_py(root), str(hp)], capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=600)
+            tail = (p.stdout or "").strip().splitlines()
+            auto = {"rc": p.returncode,
+                    "fails": [x.strip() for x in tail if x.strip().startswith("✗")][:8]}
+        except Exception as e:                                          # noqa: BLE001
+            auto = {"error": str(e)[:200]}
+    else:
+        auto = {"error": "未跑（--no-external）：**这不是绿灯**"}
+
+    r = {
+        "n_calls": tr["n_calls"], "n_sessions_active": len(by_sid),
+        "n_calls_top": tristate.get("n_total"), "n_calls_inner": None,
+        "n_todo_write": tc.get("n_todo_write"),
+        "n_sessions_audit": (audit or {}).get("n_sessions_active"),
+        "n_sessions_sub": len(subs), "n_notes_matched": n_matched,
+        "n_failed": lg["n_failed"], "n_unfinished": lg["n_unfinished"], "n_log_files": lg["n_files"],
+        "failed_top": " ｜ ".join("%s×%s" % (x[0], x[2]) for x in (lg.get("failed_by") or [])[:5]),
+        "tristate_txt": (("总 %s / 成功 %s / 失败 %s / 未知 %s（覆盖 %s%%）"
+                          % (tristate.get("n_total"), tristate.get("n_ok"), tristate.get("n_fail"),
+                             tristate.get("n_unknown"), tristate.get("coverage_pct")))
+                         if tristate else "**证据包缺失**（见下缺口）"),
+        "n_tool_fail": tristate.get("n_fail"),
+        "n_retry_groups": (rt.get("n_groups") if rt else None) if audit else len(tr.get("retry") or []),
+        "n_skills": len(skills_all), "n_skills_used": len(used),
+        "n_defect_open": len(defects_open), "n_ledger_open": len(ledger_open),
+        "n_ledger_approved": sum(1 for x in ledger_open if x.get("kind") == "approved"),
+        "n_git_dirty": len(git_dirty),
+    }
+    # 口径差：轨迹总数 − 审计顶层数 = 程序内分派次数（<0 说明两源时点差 ⇒ 显示 —
+    # 但**不许静默**：把它写进 gaps，让下游知道两个数不是同一口径）
+    try:
+        if r["n_calls_top"] is not None:
+            r["n_calls_inner"] = int(r["n_calls"]) - int(r["n_calls_top"])
+            if r["n_calls_inner"] < 0:
+                r["n_calls_inner"] = None
+    except Exception:                                                   # noqa: BLE001
+        r["n_calls_inner"] = None
+    w = {
+        "schema": 1, "date": d, "generated": _now_iso(),
+        "audit_evidence": bool(audit), "audit_evidence_expected": _rel(root, ae),
+        "audit_selfheal": audit_selfheal,
+        "readings": r, "tristate": tristate, "modes": modes,
+        "sessions": sorted(by_sid.values(), key=lambda s: -(s.get("n_calls") or 0)),
+        "n_user_rounds": n_user_rounds,
+        "todos": todos, "todos_trunc": todo_trunc,
+        "stream": {"ok": not stream.get("note"), "note": stream.get("note") or "",
+                   "n_msg_total": stream.get("n_msg_total"), "n_sessions": stream.get("n_sessions"),
+                   "n_sessions_with_todo": stream.get("n_sessions_with_todo"),
+                   "n_trace_todo_writes": tc.get("n_todo_write")},
+        "stream_todos": stream_todos, "stream_msgs": stream_msgs,
+        "notes": notes, "notes_trunc": notes_trunc,
+        "err_classes": err_classes, "err_trunc": err_trunc,
+        "err_samples": err_samples, "err_sample_trunc": err_sample_trunc,
+        "retry": tr.get("retry") or [],
+        "skills_all": skills_all, "skills_used": used, "skills_trunc": 0,
+        "skills_unused": [s for s in skills_all if s not in dict(used)],
+        "defects_open": defects_open, "defect_trunc": 0,
+        "ledger_open": ledger_open, "ledger_trunc": 0,
+        "git_dirty": git_dirty, "automation": auto,
+        "corrections": scan_dialogue(root, d, set(tr["sessions"].keys()), seen),
+        "gaps": [
+            "**两套解码器口径不同，不是矛盾**：轨迹 `轨迹\\` 记**每一次工具分派**（含 run_code 程序内调的 "
+            "pwsh/read/grep），会话审计 `_evidence.json` 的 `n_calls_window` 只算**顶层** ⇒ "
+            "两个总数必须标口径读（本清单 〇 节两者并列）",
+            "**待办/回传以原始会话流为准**（`agent/inbox/spliced` + 未截断的 `todo_write` 参数）："
+            "轨迹 JSONL 的 args 截断到 220 字 ⇒ 待办**假 0**；md 归档尾部启发式只命中约 15% 的段",
+            "**读数窗口 = 生成时刻，不是整天**：本清单是快照（〇 节有生成时间）；生成之后的失败/回传"
+            "不在里面 ⇒ 要整天口径请**当天收盘后**再跑一次（03:00 跑即覆盖前一整天）",
+            "失败明细 `②b` 是**样本**（`top` 上限 40 条），`②` 的全量按粗因计数才是分母",
+            "粗因按结果**尾部**切（约 300 字）⇒ 有相当比例从堆栈中段起，真因可能被截；"
+            "要精读请看 `_evidence.json` 的 `top[].tail` 全文",
+            "会话归档 `对话\\` 有滞后（`回看.py ingest` 每 30 分钟）⇒ 仍在写的会话可能读不全",
+            "生产侧 `apps\\live\\data\\live.duckdb` **不在本链**（属生产模式自证范围）",
+            "「调了技能但内容不合用」无从自动判定 ⇒ 需人工看对话",
+            "本清单**只报事实**：待办与回传都是**候选**，是否算事、谁去做由判断层定",
+        ],
+    }
+    if (r["n_sessions_active"] <= 6 and (r["n_calls"] or 0) < 200
+            and r["n_defect_open"] == 0 and r["n_ledger_approved"] == 0):
+        w["tier"] = "轻量"
+    elif ((r["n_calls"] or 0) >= 1500 or (r["n_tool_fail"] or 0) >= 50
+          or r["n_defect_open"] >= 3 or r["n_ledger_approved"] >= 1):
+        w["tier"] = "大型"
+    else:
+        w["tier"] = "常规"
+    return w
+
+
+def cmd_会话收尾(root: Path, a) -> int:
+    d = getattr(a, "date", "") or (_today() - timedelta(days=1)).isoformat()
+    if not DAY_RE.match(d):
+        print("bad_args: --date 必须是 YYYY-MM-DD（实得 %r）" % d, file=sys.stderr)
+        return 2
+    try:
+        w = build_wrap(root, d, external=not getattr(a, "no_external", False),
+                       with_audit=not getattr(a, "no_audit", False))
+    except Exception as e:                                              # noqa: BLE001
+        print("internal: %s" % e, file=sys.stderr)
+        return 3
+    od = root / "报告" / "复盘" / d
+    if not getattr(a, "no_write", False):
+        od.mkdir(parents=True, exist_ok=True)
+        (od / "会话收尾.json").write_text(json.dumps(w, ensure_ascii=False, indent=1), encoding="utf-8")
+        (od / "会话收尾.md").write_text(_wrap_render_md(w), encoding="utf-8")
+    if getattr(a, "json", False):
+        _env("复盘 会话收尾", True, {"date": d, "tier": w["tier"], "readings": w["readings"],
+                                     "out": _rel(root, od / "会话收尾.md")})
+    else:
+        r = w["readings"]
+        print("会话收尾 · %s ｜ 规模 %s" % (d, w["tier"]))
+        print("  调用 %s ｜ 会话段 %s（子/队友 %s，回传命中 %s）｜ 失败 %s ｜ 重试组 %s"
+              % (r["n_calls"], r["n_sessions_active"], r["n_sessions_sub"], r["n_notes_matched"],
+                 r["n_tool_fail"], r["n_retry_groups"]))
+        print("  待办 %s（轨迹 %s + 原始流 %s）｜ 回传 原始流 %s 条 ｜ 技能 %s/%s ｜ 缺陷 open %s ｜ 台账 open %s（approved %s）｜ git 脏 %s"
+              % (len(w["todos"]) + len(w["stream_todos"]), len(w["todos"]), len(w["stream_todos"]),
+                 (w.get("stream") or {}).get("n_msg_total"),
+                 r["n_skills_used"], r["n_skills"], r["n_defect_open"],
+                 r["n_ledger_open"], r["n_ledger_approved"], r["n_git_dirty"]))
+        print("  自动化体检 rc=%s %s" % (w["automation"].get("rc"),
+                                       ((w["automation"].get("fails") or [""])[0])))
+        print("  清单：报告\\复盘\\%s\\会话收尾.md" % d)
+    return 0
+
 
 
 # ---------------------------------------------------------------- main
@@ -2217,6 +3039,14 @@ def main() -> int:
     p.add_argument("--days", type=int, default=3)
     p.add_argument("--json", action="store_true")
 
+    p = sub.add_parser("会话收尾", help="机械层「读当天所有会话 → 抽待办/错误面/技能面/收尾清单」")
+    p.add_argument("--date", default="")
+    p.add_argument("--no-write", action="store_true")
+    p.add_argument("--no-external", action="store_true", help="不跑自动化体检（会在清单里登记缺口）")
+    p.add_argument("--no-audit", action="store_true",
+                   help="缺会话审计证据包时不自愈（默认自愈：调 .agents\\Agent\\会话审计\\lib\\证据包.py）")
+    p.add_argument("--json", action="store_true")
+
     a = ap.parse_args()
     if a.self_test:
         # 自检不写生产账本（临时夹具）；夹具输出**一律静音**（只留最后的判读行）
@@ -2239,6 +3069,8 @@ def main() -> int:
             rc = 2
         else:
             rc = cmd_台账(root, a)
+    elif a.sub == "会话收尾":
+        rc = cmd_会话收尾(root, a)
     elif a.sub == "体检":
         rc = cmd_体检(root, a)
     else:
