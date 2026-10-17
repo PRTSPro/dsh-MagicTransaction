@@ -47,7 +47,13 @@ import tempfile
 from datetime import datetime
 
 ROOT = r"E:\A-data"
-DIR_1MIN = os.path.join(ROOT, "parquet_v2", "1min")
+# 🔴 2026-10-17 三层架构迁移：事实层已迁 `D:\A-data\fact`（原 `E:\A-data\parquet_v2`）。
+#    本行是迁移漏改点之一（全仓 39 文件 / 78 处同类硬编码）⇒ 改用单一来源 `路径.FACT_ROOT`。
+#    漏改的后果不是报错而是**读到空目录**（`list(glob)` 返回 []）⇒ 脚本会"成功地什么都没做"。
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from 路径 import FACT_ROOT  # noqa: E402
+
+DIR_1MIN = str(FACT_ROOT / "1min")
 #: 修正台账（幂等 skip 的**唯一记录**：文件 → {rows, at, sha8}）。
 #: 🔴 位置在 2026-10-15 由 `parquet_v2\1min\` **移到 `_state\`** —— 起因是门禁 T1 的真实红：
 #:    `parquet_v2\1min\` 的**形态规则是"这个目录里只准有月目录 + 月目录里只准有日文件"**，
