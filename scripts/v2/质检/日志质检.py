@@ -525,14 +525,22 @@ def l7_level(n_unf: int, n_run: int, worst_ratio: float) -> str:
     return "PASS"
 
 
-def l8_level(day_max: int, window_sum: int, cap: int) -> str:
-    """L8 档位（纯函数，便于自证）—— **仪器量程**：日志.py 的默认读数会不会被上限截断。
+#: **默认窗口余量提前告警线**（%）：默认窗口余量 < 此值 ⇒ WARN（**提示，不是判据主体**；
+#: 见 DEF-20261017-02 建议动作 3）。可用 `ADATA_LOG_L8_MARGIN_PCT` 调；设 0 = 关掉这条提示。
+L8_MARGIN_WARN_PCT = 20.0
+ENV_MARGIN_PCT = "ADATA_LOG_L8_MARGIN_PCT"
 
-    口径（2026-10-17 立，缺陷单 DEF-20261017-01）：
+
+def l8_level(day_max: int, window_sum: int, cap: int) -> str:
+    """L8 档位（纯函数，便于自证）—— **仪器量程**：日志.py 的**默认读数**会不会被上限截断。
+
+    口径（2026-10-17 立，缺陷单 DEF-20261017-01；**同日按 DEF-20261017-02 收严**）：
       · `day_max > cap` ⇒ **FAIL**：窗口内**某一天**的 run 文件数超过默认上限 ⇒ 那天（及之后的天）
         的 `stats/grep/回看` 读数会被截断（**方向永远是少报**，10-15 真值 6838/929 失败 vs 工具只报 4000/405 就是这条）；
-      · `window_sum > cap` ⇒ **WARN**：窗口累计超上限 ⇒ 窗口聚合读数会被截断，
-        但单天仍读得全（`--day <D>`）；
+      · `window_sum > cap` ⇒ **FAIL**（2026-10-17 **由 WARN 收严**）：**默认窗口**累计超上限
+        ⇒ `stats --days 7`（工具默认读数）就是被截断的，正是本单要防的"默认读数少报"；
+        ⚠️ 收严前的 WARN 口径建于"门禁那条命令的 3 天窗口"上 —— 那是**看错窗口**（N1），
+        3 天不超并不能说默认 7 天不超（实测同一时刻：3 日余量 1,936，7 日余量仅 5,194 / 上限 50,000）。
       · 都不超 ⇒ PASS，并把余量报出来。
 
     ⚠️ 用 `>`（不是 `>=`）：单日文件数**恰好**等于上限时，`iter_runs` 全部读到了（已读==总数）
@@ -541,17 +549,46 @@ def l8_level(day_max: int, window_sum: int, cap: int) -> str:
     if cap and day_max > cap:
         return "FAIL"
     if cap and window_sum > cap:
-        return "WARN"
+        return "FAIL"
     return "PASS"
 
 
-def l8_range(root: Path, days: int = 3, max_files=None) -> dict:
-    """仪器量程判据：逐日数 run 文件（只列目录、不解析 —— 与 `日志.py` 的"总数"同源同法）。"""
-    cap = LOGMOD.resolve_max_files(max_files)
+def l8_margin_level(window_sum: int, cap: int, pct: float = None) -> str:
+    """余量提前告警（纯函数）：默认窗口余量 < `pct`% ⇒ WARN，否则 PASS。
+
+    **为什么单列**：它是**提示**（"快溢出了，趁早处理"），不是"读数已经错了"——
+    所以只 WARN、且只在 `l8_level` 已 PASS 时参与档位（**不许拿它盖过 FAIL，也不许拿它放宽 FAIL**）。
+    """
+    if pct is None:
+        try:
+            pct = float(os.environ.get(ENV_MARGIN_PCT, "") or L8_MARGIN_WARN_PCT)
+        except Exception:                                            # noqa: BLE001
+            pct = L8_MARGIN_WARN_PCT
+    if not cap or pct <= 0:
+        return "PASS"
+    return "WARN" if (cap - window_sum) < cap * pct / 100.0 else "PASS"
+
+
+def l8_range(root: Path, days: int = 3, max_files=None, judge_days=None) -> dict:
+    """仪器量程判据：逐日数 run 文件（只列目录、不解析 —— 与 `日志.py` 的"总数"同源同法）。
+
+    **判据窗口 = 工具的默认窗口**（`LOGMOD.DEFAULT_DAYS`，现为 7 天），`days`（本次命令窗口）
+    只作为**对照**报出来 —— 这是 N1 的修法：判据断言的对象是"**默认**读数会不会少报"，
+    就必须拿默认窗口去算，而不是拿门禁那条命令恰好传的 `--days 3`。
+    两个数都印在输出里（"本次窗口 / 默认窗口"），谁也别想含糊。
+    """
+    # ① 仪器能不能跑（N2）：cap 非法（0/负数/超上界，含环境变量通道）⇒ 仪器拒跑 ⇒ FAIL
+    cap_err = ""
+    try:
+        cap = LOGMOD.resolve_max_files(max_files)
+    except ValueError as e:
+        cap = 0
+        cap_err = str(e)
+    win = int(judge_days if judge_days else getattr(LOGMOD, "DEFAULT_DAYS", 7))
     per_day = []
     if root.is_dir():
         dd = sorted([p for p in root.iterdir() if p.is_dir() and DAY_RE.fullmatch(p.name)],
-                    key=lambda p: p.name, reverse=True)[: max(1, days)]
+                    key=lambda p: p.name, reverse=True)[: max(1, win)]
         for d in dd:
             try:
                 names = [n for n in os.listdir(d) if ".jsonl" in n and os.path.isfile(d / n)]
@@ -561,24 +598,54 @@ def l8_range(root: Path, days: int = 3, max_files=None) -> dict:
             per_day.append({"day": d.name, "n_runs": len(groups), "n_files": len(names)})
     day_max = max([p["n_files"] for p in per_day], default=0)
     window_sum = sum(p["n_files"] for p in per_day)
+    head = ("L8 仪器量程：**判据窗口 = 工具默认 %d 天**（本次命令窗口 %d 天；实际存在 %d 个日目录）｜"
+            "累计 %d 个 run 文件 / 最大单日 %d（%s）  vs 日志.py 读取上限 %s" % (
+                win, days, len(per_day), window_sum, day_max,
+                next((p["day"] for p in per_day if p["n_files"] == day_max), "-"),
+                ("拒跑（cap 非法）" if cap_err else str(cap))))
+    if cap_err:
+        # 仪器死了 —— 这一条必须红：判据算的是"读数可不可信"，仪器根本不跑时"绿"是**假绿**（N2）
+        return {"verdict": "FAIL", "per_day": per_day, "max_files": cap, "day_max": day_max,
+                "window_sum": window_sum, "judge_days": win, "cap_error": cap_err,
+                "notes": [head,
+                          "L8 ✗ **仪器当前拒跑**（读取上限非法）⇒ 本条判据无法成立、且 `日志.py` 的 "
+                          "stats/grep/回看 全部拒跑：%s" % cap_err,
+                          "L8 修法：把 %s 设回 [1, %d] 区间（或删掉该环境变量用默认 %d）；"
+                          "也可对单条命令传 `--max-files N`" % (
+                              LOGMOD.ENV_MAX_FILES, LOGMOD.MAX_FILES_CEILING, LOGMOD.DEFAULT_MAX_FILES)]}
     v = l8_level(day_max, window_sum, cap)
-    head = "L8 仪器量程：窗口 %d 天累计 %d 个 run 文件 / 最大单日 %d（%s）  vs 日志.py 读取上限 %d" % (
-        len(per_day), window_sum, day_max,
-        next((p["day"] for p in per_day if p["n_files"] == day_max), "-"), cap)
-    if v == "PASS":
-        notes = [head, "L8 余量 %d 个文件 ⇒ 默认上限够用（单日与窗口都不会截断）" % (cap - window_sum)]
-    elif v == "FAIL":
-        notes = [head, "L8 ✗ 窗口内最大单日（%s）超过上限 ⇒ 那天的 stats/grep/回看 读数**被截断**（只会少报）："
-                       "提高上限（--max-files / %s）或改按 --day 分天读" % (
-                           next((p["day"] for p in per_day if p["n_files"] == day_max), "-"),
-                           LOGMOD.ENV_MAX_FILES)]
+    margin = cap - window_sum
+    margin_pct = (margin / cap * 100.0) if cap else 100.0
+    notes = [head]
+    if v == "FAIL":
+        if day_max > cap:
+            notes.append("L8 ✗ 判据窗口内最大单日（%s，%d 个）超过上限 ⇒ 那天的 stats/grep/回看 读数**被截断**："
+                         "提高上限（--max-files / %s）或改按 --day 分天读" % (
+                             next((p["day"] for p in per_day if p["n_files"] == day_max), "-"),
+                             day_max, LOGMOD.ENV_MAX_FILES))
+        else:
+            notes.append("L8 ✗ 判据窗口（工具默认 %d 天）累计 %d 个 run 文件超过上限 %d"
+                         " ⇒ **工具默认读数（stats --days %d）已被截断**（只会少报）："
+                         "提高上限（--max-files / %s）或缩短保留期（日志.py prune）" % (
+                             win, window_sum, cap, win, LOGMOD.ENV_MAX_FILES))
     else:
-        notes = [head, "L8 ! 窗口累计超上限 ⇒ 窗口聚合读数会被截断（单天用 --day <D> 仍读得全）："
-                       "提高上限（--max-files / %s）" % LOGMOD.ENV_MAX_FILES]
+        notes.append("L8 余量 %d 个文件（%.1f%%）⇒ 判据窗口（工具默认 %d 天）不会被截断"
+                     % (margin, margin_pct, win))
+        mv = l8_margin_level(window_sum, cap)
+        if mv == "WARN" and win == int(getattr(LOGMOD, "DEFAULT_DAYS", 7)):
+            v = "WARN"
+            notes.append("L8 ! **默认窗口余量 %.1f%% < %.0f%%（提前告警，非失败）** —— 该窗口再增长 %.1f%% 就溢出，"
+                         "那时默认读数开始少报：趁早提高上限（--max-files / %s）或缩短保留期；"
+                         "阈值入口 `%s`（设 0 关掉这条提示）" % (
+                             margin_pct, L8_MARGIN_WARN_PCT,
+                             ((cap - window_sum) / window_sum * 100.0) if window_sum else 0.0,
+                             LOGMOD.ENV_MAX_FILES, ENV_MARGIN_PCT))
     if per_day:
         notes.append("L8 逐日：" + "、".join("%s %d 个" % (p["day"], p["n_files"]) for p in per_day))
     return {"verdict": v, "notes": notes, "per_day": per_day, "max_files": cap,
-            "day_max": day_max, "window_sum": window_sum}
+            "day_max": day_max, "window_sum": window_sum, "judge_days": win,
+            "margin": margin, "margin_pct": margin_pct,
+            "command_days": int(days), "cap_error": ""}
 
 
 def run_checks(root: Path, days: int = 3, keep_days: int = 30, adopted=None, tmp=None,
@@ -773,6 +840,11 @@ def _fixture(root: Path, *, good: bool = True, day: str = "", drop: str = "", du
 def self_test() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="adata_logqc_st_"))
     n_pass = n_fail = 0
+    # 🔴 自检必须**对环境免疫**（DEF-20261017-02 实测）：cap 环境变量越界时，自检里那些走 CLI 的
+    #    端到端断言会撞 `bad_args`（`_max_files_opt` 抛 SystemExit）⇒ 自检**崩掉**而不是报红。
+    #    而"越界 ⇒ 判红"的正确落点是 **L8 判据**（下面显式设/还原），不是让自检跟着环境抖。
+    _amb_cap = os.environ.get(LOGMOD.ENV_MAX_FILES)
+    os.environ.pop(LOGMOD.ENV_MAX_FILES, None)
 
     def check(name: str, cond: bool, note: str = "") -> None:
         nonlocal n_pass, n_fail
@@ -906,9 +978,15 @@ def self_test() -> int:
         # L8 仪器量程（2026-10-17 新增，缺陷单 DEF-20261017-01）：判据 + CLI 端到端**都要能红**
         # ① 档位纯函数（含"恰好等于上限 ⇒ 不许假红"的边界）
         check("负例 L8 单日超上限必须 FAIL", l8_level(5, 5, 3) == "FAIL", l8_level(5, 5, 3))
-        check("负例 L8 窗口累计超上限必须 WARN", l8_level(2, 9, 3) == "WARN", l8_level(2, 9, 3))
+        # 2026-10-17 **收严**（DEF-20261017-02 N1）：判据窗口 = 工具默认窗口 ⇒ 窗口累计超上限
+        # 就是"默认读数被截断"，从 WARN 改成 FAIL（原口径建在门禁那条 3 天命令上 = 看错窗口）
+        check("负例 L8 窗口累计超上限必须 FAIL（2026-10-17 由 WARN 收严）", l8_level(2, 9, 3) == "FAIL", l8_level(2, 9, 3))
         check("正例 L8 余量够应 PASS", l8_level(9, 9, 20) == "PASS", l8_level(9, 9, 20))
         check("正例 L8 单日恰好等于上限**不判红**（读全了，判红=假红）", l8_level(3, 3, 3) == "PASS")
+        # 余量提前告警（提示级）：默认窗口余量 <20% ⇒ WARN；≥20% ⇒ PASS；阈值可关
+        check("负例 L8 余量告警：余量 <20% 必须 WARN", l8_margin_level(85, 100) == "WARN", l8_margin_level(85, 100))
+        check("正例 L8 余量告警：余量 ≥20% 应 PASS", l8_margin_level(70, 100) == "PASS")
+        check("正例 L8 余量告警可关（pct=0 ⇒ PASS）", l8_margin_level(99, 100, 0) == "PASS")
         # ② 扫描器：一天 5 个文件、上限 3 ⇒ FAIL；上限 100 ⇒ PASS
         b8 = tmp / "range"
         day8 = (datetime.now()).date().isoformat()
@@ -924,6 +1002,41 @@ def self_test() -> int:
         check("负例 L8 扫描器（单日 5 个 / 上限 3）必须 FAIL",
               l8_range(b8, days=1, max_files=3)["verdict"] == "FAIL", str(l8_range(b8, days=1, max_files=3)))
         check("正例 L8 扫描器（上限 100）应 PASS", l8_range(b8, days=1, max_files=100)["verdict"] == "PASS")
+
+        # ②b **窗口口径哨兵**（DEF-20261017-02 N1 的回归）：造"3 日不超、7 日超"的现场 ——
+        #     判据必须按**工具默认窗口**算 ⇒ FAIL；把它改回按"本次命令窗口"（= 变异）⇒ PASS。
+        #     ⚠️ 这条抓的就是"判据看错窗口"，不是别的：两档的差异只有窗口天数。
+        w8 = tmp / "win"
+        base = datetime.now().date()
+        for back, n_files in ((0, 1), (1, 1), (2, 1), (3, 10), (4, 10), (5, 10), (6, 10)):
+            dw = w8 / (base - timedelta(days=back)).isoformat()
+            dw.mkdir(parents=True, exist_ok=True)
+            for i in range(n_files):
+                (dw / ("20261017-1200%02d-9%03d-窗口夹具%d.jsonl" % (i, back * 100 + i, i))).write_text(
+                    "{}\n", encoding="utf-8")
+        r8 = l8_range(w8, days=3, max_files=5)                 # 3 日 3 个 / 7 日 43 个，cap 5
+        check("负例（窗口口径哨兵）L8: 『3 日不超、7 日超』必须 FAIL",
+              r8["verdict"] == "FAIL" and r8["window_sum"] == 43 and r8["judge_days"] == LOGMOD.DEFAULT_DAYS,
+              str({k: r8.get(k) for k in ("verdict", "window_sum", "judge_days", "max_files")}))
+        check("负例（窗口口径哨兵）L8: 变异（判据窗口改回本次命令窗口 3 天）⇒ 变绿",
+              l8_range(w8, days=3, max_files=5, judge_days=3)["verdict"] == "PASS",
+              str(l8_range(w8, days=3, max_files=5, judge_days=3)["verdict"]))
+
+        # ②c **仪器拒跑哨兵**（DEF-20261017-02 N2）：cap 越界（显式通道与环境变量通道）
+        #     ⇒ 必须 FAIL 且明示"仪器当前拒跑"，**不许 PASS**（"仪器死了门禁还是绿的"是假绿）
+        keep_cap_env = os.environ.get(LOGMOD.ENV_MAX_FILES)
+        os.environ[LOGMOD.ENV_MAX_FILES] = str(LOGMOD.MAX_FILES_CEILING + 1)
+        r8b = l8_range(b8, days=1)
+        check("负例 L8 仪器拒跑（环境变量越界）必须 FAIL 且明示『仪器当前拒跑』",
+              r8b["verdict"] == "FAIL" and any("仪器当前拒跑" in n for n in r8b["notes"]),
+              str(r8b["notes"][:2]))
+        os.environ.pop(LOGMOD.ENV_MAX_FILES, None)
+        check("负例 L8 仪器拒跑（显式值越界）同样 FAIL",
+              l8_range(b8, days=1, max_files=LOGMOD.MAX_FILES_CEILING + 1)["verdict"] == "FAIL")
+        check("正例 L8 仪器可用：非法 env 还原后照常判 PASS",
+              l8_range(b8, days=1, max_files=100)["verdict"] == "PASS")
+        if keep_cap_env is not None:
+            os.environ[LOGMOD.ENV_MAX_FILES] = keep_cap_env
 
         # ③ 端到端：`日志.py list --day` 的表头**必须**给出真总数与截断状态（这是 DEF-20261017-01 的正身）
         #    变异自证：把"显式计数"改回硬编码 4000（或改回 `str(len(runs))`）⇒ 下面两条必红。
@@ -983,6 +1096,10 @@ def self_test() -> int:
             check("现网 L6 源级：Python SCHEMA=%s 且 Rust 侧可识别或明确 WARN"
                   % LOGMOD.SCHEMA, rs is None or rs == LOGMOD.SCHEMA, "Rust=%s (%s)" % (rs, where))
     finally:
+        if _amb_cap is None:
+            os.environ.pop(LOGMOD.ENV_MAX_FILES, None)
+        else:
+            os.environ[LOGMOD.ENV_MAX_FILES] = _amb_cap
         shutil.rmtree(tmp, ignore_errors=True)
     out("")
     out("判据自证：%d PASS / %d FAIL（正例必过、负例必红才算数）" % (n_pass, n_fail))

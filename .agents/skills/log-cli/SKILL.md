@@ -30,12 +30,11 @@ whenToUse: "当用户说「查日志/看日志/今天日更跑到哪一步/为�
 | `回看.py list\|stats [--days N] [--errors] [--source dsh\|human\|wrapped]` | **操作台账**：人对本项目的操作 + 结果（脚本之外的也记） | n, ops[{op_ts,tool,ok,dur_ms,args,result}], by_tool, **scan** |
 | `回看.py run -- <命令>` / `hook install\|status` | 临时包一层（rc/耗时/输出尾/**产物变更**全记） / 被动采集计划任务（每 30 分钟 ingest） | rc, dur_ms, artifacts / registered, next_run |
 
-- 全部子命令 `--json` 走 envelope（追加在 stdout 末行）；退出码 0/1/2/3；
-  `--keep-days 0` 显式 `bad_args`（防静默清空历史）；
+- 全部子命令 `--json` 走 envelope（追加在 stdout 末行）；退出码 0/1/2/3；`--keep-days 0` 显式 `bad_args`（防静默清空历史）；
 - **排障顺序**：`stats`（有没有失败/未收尾）→ `tail <run_id>`（尾部 30 条）→ `grep 关键词`。
-- 🔴 **读数三件套**（2026-10-17 起，缺陷单 DEF-20261017-01）：表头一律 `总数 M / 已读 K/M / 截断：是|否`；
+- 🔴 **读数三件套**（2026-10-17 起，DEF-20261017-01/-02）：表头一律 `总数 M / 已读 K/M / 截断：是|否`；
   **别把 `已读` 当总数**，看到 `截断：是` ⇒ 那次统计**只是下界** ⇒ `--day <D>` 读全或 `--max-files N` 提高上限。
-  口径/stop_reason 三态/环境开关 → **`references\读数与量程.md`**。
+  口径/stop_reason 三态/环境开关/L8 量程 → **`references\读数与量程.md`**。
 - 🔴 **会话有「模式」了**（来源 = `agent-preset/selected` 事件，**不是** `session.agentPreset`）：
   `回看.py sessions --preset prod|dev`；**未记录的老会话显示 `?`，不许猜** —— 见 `references\回看模块.md` §2.1。
 
@@ -89,7 +88,7 @@ raise SystemExit(_LOG.run(main))   # rc 落账（覆盖正常返回 / 内部 sys
 - **日志进 G 盘快照**（用户 2026-10-12 定）：`backup.rs::always_copy` 已把 `logs/**` 钉成**实拷**
   —— 追加写文件若与旧快照共享 inode，快照会随后续写入一起长（= 快照被改写）。
 - 门禁「日志域质检」L1~L8（布局字段/完整性 seq/接入覆盖/脱敏/保留/跨语言同构/**未收尾**/**仪器量程**）：每条都有必然失败的负例
-  （`日志质检.py --self-test`，**41 例**）；红了的修法就在判据输出里。**L8** = 当日 run 文件数 > `日志.py` 默认上限 ⇒ 红（那天读数会被截断）；窗口累计超 ⇒ WARN。
+  （`日志质检.py --self-test`，**49 例**）；红了的修法就在判据输出里。**L8 量程**：判据窗口 = **工具默认窗口**（`DEFAULT_DAYS`=7 天，与门禁命令的 `--days 3` **解耦**）—— 该窗口累计或最大单日 > 上限 ⇒ **红**；cap 越界（含 env）⇒ **红「仪器当前拒跑」**；余量 <20% ⇒ WARN 提前告警。
 
 ## 6. 环境开关（Python / Rust 同名同义）
 
@@ -100,7 +99,8 @@ raise SystemExit(_LOG.run(main))   # rc 落账（覆盖正常返回 / 内部 sys
 | `ADATA_LOG_DIR` | E:\A-data\logs | 落盘根（**测试务必换成临时目录**） |
 | `ADATA_LOG_CONSOLE` | 1 | 0 = 静默 console（仍落盘） |
 | `ADATA_LOG_SECRETS` | — | 逗号分隔字面量，出现即打码（≥8 字符才登记） |
-| `ADATA_LOG_MAX_FILES` | 50000 | **读窗口上限**（`日志.py` 扫描；只影响读侧，不影响落盘）。非法值回落默认；`--max-files` 优先。 |
+| `ADATA_LOG_MAX_FILES` | 50000 | **读窗口上限**（只影响读侧）。`--max-files` 优先；**越界（0/负/>200000）⇒ 拒跑**（env 也拒；只有"解析不了"才回落默认）。 |
+| `ADATA_LOG_L8_MARGIN_PCT` | 20 | L8 的**默认窗口余量提前告警线**（%）；设 0 关掉这条提示（提示，不是判据主体）。 |
 | `ADATA_RUN_ID` / `ADATA_CHAIN_ID` | — | 显式 run_id（复跑对拍）/ 跨进程链路号 |
 
 ## 7. 回看模块 `回看.py`（会话归档 + 操作台账 + 四维度复盘，2026-10-12）

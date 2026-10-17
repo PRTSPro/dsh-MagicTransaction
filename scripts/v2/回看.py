@@ -535,6 +535,22 @@ def cmd_分析(a) -> int:
 
 
 # ---------------------------------------------------------------- 查询
+def _guard_cap(fn, a) -> int:
+    """读取上限非法（DEF-20261017-02 N2）⇒ **仪器拒跑**：给一句人话 + rc=2，不留裸栈。
+
+    为什么在这里兜：`iter_runs` 现在对越界的 cap（含环境变量通道）**fail-closed 抛 ValueError**
+    —— 那是"仪器死了"的正确语义，但直接漏到 CLI 就是一段 traceback（rc=1），
+    而 `回看.py` 的 ingest/list/stats 既有手工调用也有计划任务在跑 ⇒ 报错要**可读且可判**。
+    ⚠️ 不许把它降级成"回落默认继续跑"：那就把"仪器拒跑"变成了静默降级。
+    """
+    try:
+        LOG.resolve_max_files()
+    except ValueError as e:
+        print("bad_args: 读取上限非法 ⇒ 仪器拒跑：%s" % e, file=sys.stderr)
+        return 2
+    return fn(a)
+
+
 def _collect_ops(days: int):
     """→ (ops, scan)。`scan` = `日志.iter_runs` 的 **RunList**（带 已读/总数/截断）。
 
@@ -1015,6 +1031,28 @@ def self_test() -> int:
                   "first=%s second=%s" % ([o["sub"] for o in first], [o["sub"] for o in second]))
         else:
             check("⑭ 增量（跳过：隔离解释器缺失）", True, "skip")
+
+        # ⑮ 读取上限非法 ⇒ **仪器拒跑**：CLI 必须给"可读的一句 + rc=2"，不许裸栈
+        #    （DEF-20261017-02 N2；这是每 30 分钟跑一次的计划任务，报错必须可读且可判）
+        keep_cap = os.environ.get(LOG.ENV_MAX_FILES)
+        os.environ[LOG.ENV_MAX_FILES] = str(LOG.MAX_FILES_CEILING + 1)
+        err_buf, old_err = io.StringIO(), sys.stderr
+        try:
+            sys.stderr = err_buf
+            try:
+                rc_cap = _guard_cap(cmd_list, _L())
+            finally:
+                sys.stderr = old_err
+            check("⑮ 负例：读取上限越界 ⇒ 仪器拒跑 rc=2 + 人话（不许裸栈）",
+                  rc_cap == 2 and "仪器拒跑" in err_buf.getvalue(),
+                  "rc=%s msg=%s" % (rc_cap, err_buf.getvalue()[:80]))
+        except Exception as e:                                   # noqa: BLE001
+            check("⑮ 负例：读取上限越界 ⇒ 仪器拒跑 rc=2 + 人话（不许裸栈）", False, repr(e))
+        finally:
+            if keep_cap is None:
+                os.environ.pop(LOG.ENV_MAX_FILES, None)
+            else:
+                os.environ[LOG.ENV_MAX_FILES] = keep_cap
     finally:
         LOG._reset_for_test()
         PS_HISTORY, STATE_PS = keep_ps
@@ -1104,6 +1142,15 @@ def main() -> int:
     _DRY_RUN = bool(getattr(a, "dry_run", False))
     log = LOG.setup("回看", console=False)
     if a.sub == "ingest":
+        # 读取上限非法 ⇒ 仪器拒跑：明确报错 + rc=2（这是每 30 分钟跑一次的计划任务），
+        # 但**不许静默**（它就是"仪器死了"）；见 _guard_cap 的说明
+        try:
+            LOG.resolve_max_files()
+        except ValueError as e:
+            print("bad_args: 读取上限非法 ⇒ 仪器拒跑：%s" % e, file=sys.stderr)
+            log.error("读取上限非法 ⇒ 仪器拒跑", data={"env": LOG.ENV_MAX_FILES, "err": str(e)[:200]})
+            log.done(2)
+            return 2
         out = {}
         if a.source in ("dsh", "all"):
             out["dsh"] = ingest_dsh(log, since=a.since, full=a.full, max_ops=a.max_ops, dry_run=a.dry_run)
@@ -1123,9 +1170,9 @@ def main() -> int:
         if a.json:
             _env("ops ingest", ok, out, code="rejected", msg="部分来源失败")
     elif a.sub == "list":
-        rc = cmd_list(a)
+        rc = _guard_cap(cmd_list, a)
     elif a.sub == "stats":
-        rc = cmd_stats(a)
+        rc = _guard_cap(cmd_stats, a)
     elif a.sub == "hook":
         rc = cmd_hook(a)
     elif a.sub == "sessions":

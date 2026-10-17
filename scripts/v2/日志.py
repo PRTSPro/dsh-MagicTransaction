@@ -81,8 +81,14 @@ INFLIGHT_GUARD_S = 1800                          # prune 护栏：30 分钟内�
 DEFAULT_MAX_FILES = 50000
 #: 上限的**上界**：`--max-files` 超过它一律 bad_args —— 不给"事实上的无界扫描"留口子（fail-closed）。
 MAX_FILES_CEILING = 200000
-#: 上限的环境开关（与 ADATA_LOG* 同族，非法值回落默认、不报错）
+#: 上限的环境开关（与 ADATA_LOG* 同族；**能解析但越界 ⇒ 抛**，解析不了才回落默认）
 ENV_MAX_FILES = "ADATA_LOG_MAX_FILES"
+
+#: **工具默认窗口（天）** —— 单一来源（2026-10-17 缺陷单 DEF-20261017-02 的 N1）：
+#: 判据侧（`日志质检.py::l8_range`）要断言"**默认**读数会不会被上限截断"，就必须拿这个数，
+#: 而不是拿"门禁那条命令恰好传的 `--days 3`"。此前两处各写一个字面量 7 / 3 ⇒ 判据按 3 天算，
+#: 却宣称"默认上限够用"（实测 3 日累计 18,064 / 余量 1,936 的同一时刻，**7 日累计 44,806 / 余量仅 5,194**）。
+DEFAULT_DAYS = 7
 
 # ---------------------------------------------------------------- 脱敏（契约 §2.5）
 # 只按键名 + 显式字面量判，不做"长十六进制一律打码"的启发式 ——
@@ -216,17 +222,31 @@ def resolve_max_files(value=None) -> int:
 
     非法一律**抛 ValueError**（CLI 转 bad_args rc=2）—— 含 0/负数：**"0 = 不限"这种口子不开**，
     否则"提高上限"会退化成"没有上限"（正是这条缺陷单要防的静默形态）。
+
+    ⚠️ **两条通道必须同一套域检查**（2026-10-17 缺陷单 DEF-20261017-02 的 N2）：原先把环境变量
+    交给 `_env_int` 回落，越界值（如 `200001`）**在这里被放行**、却在下游 `iter_runs` 再调用
+    `resolve_max_files(200001)` 时炸 ⇒ `日志.py` 抛裸 `ValueError`（rc=3 + 栈），
+    而门禁那一侧完全看不见（"仪器死了、门禁还是绿的"）。现口径：
+      · **显式参数（`--max-files`）恒 fail-closed**：非数/0/负数/越界 **一律抛**（不许静默换成默认值）；
+      · **环境变量**：**能解析**但越界（0/负数/> `MAX_FILES_CEILING`）⇒ **抛**（操作者的意图不许被静默忽略）；
+        **解析不了**（空/abc）⇒ 回落默认（沿用 `ADATA_LOG*` 家族"非法值回落"的约定，与上面那条不冲突：一个是打字错，一个是明确的越界指令）。
     """
-    if value is None or value == "":
-        return _env_int(ENV_MAX_FILES, DEFAULT_MAX_FILES)
+    explicit = (value is not None and value != "")
+    raw = value if explicit else os.environ.get(ENV_MAX_FILES, "")
+    src = "参数" if explicit else ("环境变量 " + ENV_MAX_FILES)
+    if str(raw).strip() == "":
+        return DEFAULT_MAX_FILES
     try:
-        n = int(str(value).strip())
+        n = int(str(raw).strip())
     except Exception:                                            # noqa: BLE001
-        raise ValueError("必须是正整数，收到 %r" % (value,))
+        if explicit:
+            raise ValueError("必须是正整数，收到 %r（参数）" % (value,))   # 显式通道恒 fail-closed
+        return DEFAULT_MAX_FILES                                # 环境变量解析不了 ⇒ 回落默认（家族约定）
     if n < 1:
-        raise ValueError("必须 ≥1（0/负数不是「不限」—— 无界扫描不允许），收到 %r" % (value,))
+        raise ValueError("必须 ≥1（0/负数不是「不限」—— 无界扫描不允许），收到 %r（%s）" % (raw, src))
     if n > MAX_FILES_CEILING:
-        raise ValueError("超过上界 %d（防无界扫描；要读更早的日子请分天用 --day）" % MAX_FILES_CEILING)
+        raise ValueError("超过上界 %d（防无界扫描；要读更早的日子请分天用 --day），收到 %r（%s）"
+                         % (MAX_FILES_CEILING, raw, src))
     return n
 
 
@@ -843,7 +863,7 @@ def _feed(info: RunInfo, line: str, is_last: bool, max_lines: int) -> None:
         info.rc = rec.get("rc")
 
 
-def _day_dirs(days: int = 7, day=None, root=None):
+def _day_dirs(days: int = DEFAULT_DAYS, day=None, root=None):
     root = _log_dir(root)
     if day:
         p = root / day
@@ -941,7 +961,7 @@ class RunList(list):
                 "days_incomplete": self.incomplete_days()}
 
 
-def iter_runs(days: int = 7, day=None, command=None, root=None, max_files=None,
+def iter_runs(days: int = DEFAULT_DAYS, day=None, command=None, root=None, max_files=None,
               scan_runs=None) -> RunList:
     """按天窗口列 run（**新 → 旧**），带显式读数（见 `RunList`）。
 
@@ -1197,7 +1217,7 @@ def _run_rows(runs, limit: int):
 
 def cmd_list(argv) -> int:
     opts, pos = _parse("list", argv)
-    days = int(opts.get("--days", 7))
+    days = int(opts.get("--days", DEFAULT_DAYS))
     limit = int(opts.get("--limit", 40))
     cap = _max_files_opt("list", opts)
     cmd = opts.get("--command")
@@ -1270,7 +1290,7 @@ def cmd_tail(argv) -> int:
 
 def cmd_stats(argv) -> int:
     opts, pos = _parse("stats", argv)
-    days = int(opts.get("--days", 7))
+    days = int(opts.get("--days", DEFAULT_DAYS))
     cap = _max_files_opt("stats", opts)
     # stats 是**聚合**读数 ⇒ 不能按需读，一律按上限扫全窗口（截断时必须显式报警，见下）
     runs = iter_runs(days=days, day=opts.get("--day"), max_files=cap)
@@ -1352,7 +1372,7 @@ def cmd_grep(argv) -> int:
     except re.error as e:
         print("bad_args: 正则非法：" + str(e), file=sys.stderr)
         raise SystemExit(2)
-    days = int(opts.get("--days", 7))
+    days = int(opts.get("--days", DEFAULT_DAYS))
     limit = int(opts.get("--limit", 50))
     cap = _max_files_opt("grep", opts)
     runs = iter_runs(days=days, max_files=cap)
@@ -1468,7 +1488,12 @@ def _self_test(verbose: bool = True) -> int:
 
     env_backup = {k: os.environ.get(k) for k in
                   ("ADATA_LOG", "ADATA_LOG_DIR", "ADATA_LOG_LEVEL", "ADATA_LOG_CONSOLE", "ADATA_LOG_MAX_MB",
-                   "ADATA_LOG_SECRETS", "ADATA_CHAIN_ID", "ADATA_RUN_ID", "ADATA_LOG_TOTAL_GB")}
+                   "ADATA_LOG_SECRETS", "ADATA_CHAIN_ID", "ADATA_RUN_ID", "ADATA_LOG_TOTAL_GB",
+                   ENV_MAX_FILES)}
+    # 自检必须**对环境免疫**（DEF-20261017-02 实测）：cap 环境变量越界时，下面那些走 CLI 的断言
+    # 会撞 `bad_args`（`_max_files_opt` 抛 SystemExit）⇒ 自检**崩掉**而不是报红。
+    # 越界的正确落点是"仪器拒跑"（CLI bad_args / L8 判红），不是让自检跟着环境抖；⑱ 会显式设/还原。
+    os.environ.pop(ENV_MAX_FILES, None)
     tmp = Path(tempfile.mkdtemp(prefix="adata_log_selftest_"))
     day_dir = lambda: tmp / time.strftime("%Y-%m-%d")            # noqa: E731
     try:
