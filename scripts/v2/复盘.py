@@ -1452,6 +1452,47 @@ def check_dialog_index(root: Path, activity_days: list) -> list:
     return []
 
 
+READ_HEAD = ("会话阅读", "会话阅读与引用", "读了哪些会话")
+
+
+def check_reading(root: Path, activity_days: list) -> list:
+    r"""判断篇必须有「会话阅读」节 + 引用真 sid（2026-10-17 老板令：**不读原文 = 这轮没做完**）。
+
+    🔴 起因：2026-10-17 03:00 复盘会话**只读了对话索引、没读任何原文** —— 索引只有「首条用户消息
+    70 字 + 轮数」，而用户纠正与我们犯的错都**藏在对话中段**。老板原话：「你不读有个屁用啊」
+    「自动化任务提示词，这个才是保证你以后不会犯错的」。
+    ⇒ 判据是**事实面**（数得出 sid）：缺节或零 sid 判红；引用 <3 段给 WARN。
+    """
+    if not activity_days:
+        return []
+    p = root / "报告" / "复盘" / activity_days[0] / "复盘.md"
+    if not p.is_file():
+        return []
+    body = p.read_text(encoding="utf-8", errors="replace")
+    if not any(h in body for h in READ_HEAD):
+        return ["判断篇缺「**会话阅读**」节（读原文的留痕）⇒ 本轮等于没读会话：%s" % p]
+    seg = body.split("会话阅读", 1)[1][:8000]
+    if not set(re.findall(r"\b[0-9a-f]{8}\b", seg)):
+        return ["「会话阅读」节没引用任何 sid（8 位十六进制会话 id）⇒ 证明不了读了哪几段：%s" % p]
+    return []
+
+
+def read_reading_warn(root: Path, activity_days: list) -> list:
+    """引用 <3 段 ⇒ WARN（大型日至少读 3 段：用户轮最多的 2 段 + 含用户纠正的段）。"""
+    if not activity_days:
+        return []
+    p = root / "报告" / "复盘" / activity_days[0] / "复盘.md"
+    if not p.is_file():
+        return []
+    body = p.read_text(encoding="utf-8", errors="replace")
+    if "会话阅读" not in body:
+        return []
+    n = len(set(re.findall(r"\b[0-9a-f]{8}\b", body.split("会话阅读", 1)[1][:8000])))
+    if n < 3:
+        return ["「会话阅读」只引用了 %d 段会话（大型日建议 ≥3）" % n]
+    return []
+
+
 def cmd_日报(root: Path, a) -> int:
     d = getattr(a, "date", "") or (_today() - timedelta(days=1)).isoformat()
     if not DAY_RE.match(d):
@@ -1721,6 +1762,8 @@ def cmd_体检(root: Path, a, with_self_test: bool = True) -> int:
             warns.append("最新判断篇（%s）缺「机制迭代」节 —— 没改机制也要写「无 + 为什么」" % jd.name)
     items, bad = ledger_load(root)
     fails += check_dialog_index(root, fr["activity_days"])
+    fails += check_reading(root, fr["activity_days"])
+    warns += read_reading_warn(root, fr["activity_days"])
     if bad:
         fails.append("改进台账结构问题：%s" % "；".join(bad[:5]))
     co = check_closeout(items)
@@ -2005,7 +2048,10 @@ def self_test() -> tuple:
         a = argparse.Namespace(days=3, json=True)
         rc_fail = cmd_体检(root, a, with_self_test=False)
         chk("⑨ 有活动日缺判断篇 ⇒ 体检 rc=1", rc_fail == 1)
-        (root / REPORT_SUB / D / "复盘.md").write_text("# 判断篇\n", encoding="utf-8")
+        # 🔴 2026-10-17：新判据要求判断篇含「会话阅读」节 + 真 sid ⇒ 夹具同步造。
+        (root / REPORT_SUB / D / "复盘.md").write_text(
+            "# 判断篇\n\n## 会话阅读\n\n- `deadbeef` 夹具：读了第 1~20 行（占位）\n",
+            encoding="utf-8")
         chk("⑨ 判断篇补齐 ⇒ 体检 rc=0", cmd_体检(root, a, with_self_test=False) == 0)
         # ⑩ 台账坏行 ⇒ 体检必须红（否则"静默降级"会从这里爬进来）
         with ledger_path(root).open("a", encoding="utf-8") as fh:
