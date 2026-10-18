@@ -48,6 +48,39 @@ CSI_POOLS = ("csi300_pit", "csi500_pit", "csi800_pit", "csi1000_pit",
              "csi_a500_pit", "csi800_mainboard", "b2_lowvol_800")
 
 
+def rule_sql_paths_check(pools_rows) -> tuple[list[str], list[str]]:
+    """池的 `rule_sql` 里引用的**绝对路径**必须存在。返回 `(errors, warnings)`。
+
+    🔴 为什么加（2026-10-18 实测）：三层架构迁移（10-17 把 `parquet_v2` 从 E 盘迁到 `D:\\A-data\\fact\\`）
+    之后，**lake 视图**有判据管（门禁「lake 视图路径」域，12 个视图已修），
+    但**池的 `rule_sql` 没有** —— 实测 5 个 ETF 池仍指向 `E:/A-data/parquet_v2/etf/...`（**已不存在**）：
+      · 10-01 那次月度刷新还能成功（那时旧路径还在）；
+      · 10-17 迁移后它们就成了**僵尸池**，而 `池库体检` 当时**全绿**；
+      · 下次 `月度池刷新`（11-01）会 5 个池**全部 refresh 失败**。
+    本判据把这类"迁移后绝对路径没改写"从「等它下次跑才炸」变成「当场红」。
+    ⚠️ 只抓**函数参数**里的路径（`read_parquet('…')` / `read_csv_auto('…')`），
+    不抓注释里的文字 —— 那样会把 `-- 数据 = parquet_v2/etf` 这类说明误报成缺陷。
+    """
+    pat = re.compile(r"(?:read_parquet|read_csv_auto|read_json_auto|read_csv)\(\s*'([^']+)'",
+                     re.I)
+    errors: list[str] = []
+    for name, _kind, _src, sql in pools_rows:
+        if not sql:
+            continue
+        for p in sorted(set(pat.findall(sql))):
+            if "://" in p or not re.match(r"^[A-Za-z]:", p):     # 非本地绝对路径（URL/相对）不判
+                continue
+            # 通配（`dir/*.parquet`）⇒ 判父目录；具体文件 ⇒ 判文件
+            target = Path(p.split("*")[0])
+            target = target.parent if "*" in p else target
+            if not target.exists():
+                errors.append(
+                    f"池 {name} 的 rule_sql 引用了**不存在的路径**：{p}"
+                    f" ⇒ refresh 必失败（多半是迁移后没改写绝对路径；"
+                    f"判据「lake 视图路径」只管视图、管不到池规则）")
+    return errors, []
+
+
 def csi_rebuild_inputs_check(raw_pool: Path | None = None) -> tuple[list[str], list[str]]:
     """csi 池的重建输入必须在**原始层**里有副本（在不在 + 够不够）。返回 `(errors, warnings)`。
 
@@ -248,6 +281,11 @@ def audit(db: str | None = None, max_age_days: int = DEFAULT_MAX_AGE_DAYS,
         _ce, _cw = csi_rebuild_inputs_check()
         errors.extend(_ce)
         warnings.extend(_cw)
+        # 池 rule_sql 里的**绝对路径**必须存在（2026-10-18：迁移后 5 个 ETF 池成僵尸池，体检当时全绿）
+        _rule_rows = con.execute("SELECT name, kind, source, rule_sql FROM pools").fetchall()
+        _re, _rw = rule_sql_paths_check([(n, k, s, q) for n, k, s, q in _rule_rows])
+        errors.extend(_re)
+        warnings.extend(_rw)
         for name, kind, pit, asof, desc, src, updated_at in pools:
             n_seg, n_code, d0, d1 = con.execute(
                 "SELECT count(*), count(DISTINCT ts_code), min(valid_from), "
@@ -469,7 +507,7 @@ def self_test() -> int:
         days, level = pool_refresh_age(ua, today, max_age)
         if level != want:
             bad.append(f"refresh_age({ua!r}, {max_age}) level = {level}，期望 {want}（days={days}）")
-    print("池库体检自检：%d 例" % (len(cases) + len(age_cases) + 5))
+    print("池库体检自检：%d 例" % (len(cases) + len(age_cases) + 9))
 
     # ── 静态池源判据（2026-10-18 加）：干净必过 / 改一个字节必红 / 新增池未收编必红 ────
     import hashlib as _hl
@@ -490,6 +528,19 @@ def self_test() -> int:
         e2, _ = static_source_check([("p1", "static", "x")], _tmp)
         if not e2:
             bad.append("静态池源：把 CSV 改了一个字节，判据**没红**")
+        # ── 池 rule_sql 的绝对路径判据（2026-10-18）：迁移后 5 个 ETF 池指旧路径而体检全绿 ──────
+        _okp = "SELECT 1 FROM read_parquet('D:/A-data/fact/etf/etf_day/*.parquet')"
+        _badp = "SELECT 1 FROM read_parquet('E:/A-data/parquet_v2/etf/etf_day/*.parquet')"
+        _notep = ("-- 数据 = parquet_v2/etf（旧说明，不该误报）\n"
+                  "SELECT 1 FROM read_parquet('D:/A-data/fact/etf/etf_basic.parquet')")
+        if rule_sql_paths_check([("ok", "rule", "", _okp)])[0]:
+            bad.append("rule_sql 路径判据：**真实存在的路径**被判红（假阳）")
+        if not rule_sql_paths_check([("bad", "rule", "", _badp)])[0]:
+            bad.append("rule_sql 路径判据：**不存在的路径**没判红（漏报 = 僵尸池挡不住）")
+        if rule_sql_paths_check([("note", "rule", "", _notep)])[0]:
+            bad.append("rule_sql 路径判据：**注释里的 parquet_v2 文字**被误报（假阳）")
+        if rule_sql_paths_check([("u", "rule", "", "SELECT 1 FROM read_csv_auto('https://x/y.csv')")])[0]:
+            bad.append("rule_sql 路径判据：**URL** 被当成本地路径误报")
         e3, _ = static_source_check([("p1", "static", "x"), ("p2", "static", "y")], _tmp)
         if not any("p2" in x for x in e3):
             bad.append("静态池源：新增静态池未收编源文件，判据没红")
