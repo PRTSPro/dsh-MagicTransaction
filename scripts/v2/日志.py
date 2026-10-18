@@ -683,7 +683,15 @@ def _merge_inputs(d, key: str, files, max_bytes: int, out, dry: bool = False) ->
                 order.append(rid)
             blocks[rid].append((seq, ln))
     for rid in blocks:
-        blocks[rid].sort(key=lambda t: t[0])                     # 同一 run 内按 seq 归位
+        # 🔴 2026-10-18 修：**去重 + 按 seq 归位**。
+        #    实测事故：`日志.py seal` 跑完后 `logs\2026-10-18\seg-misc-0330.jsonl` 里
+        #    **每条记录都出现两次**（seq 1,1,2,2,3,3…，28107~28230 行），
+        #    导致门禁「日志域」L2 判红（seq 不是 1..N 的排列）。
+        #    原写法只 `sort(key=seq)` 不去重 ⇒ 只要同一文件被喂进来两次（或读取返回重复），
+        #    就会把重复**固化进封口段**（封口后不可改 ⇒ 永久污染）。
+        #    ⚠️ 根因（为什么同一条被读两次）**未查实** —— 去重是防御性修复，治标不治本；
+        #    但"封口段不许有重复"是硬要求，宁可这里多一层。
+        blocks[rid] = sorted(set(blocks[rid]), key=lambda t: (t[0], t[1]))
     if not usable:
         return []
     if dry:
