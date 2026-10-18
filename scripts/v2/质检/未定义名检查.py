@@ -61,12 +61,47 @@ def check_source(src: str, name: str = "<src>", allow: set | None = None):
     allow = allow or set()
     tree = ast.parse(src)
     # 跳过无法静态判定的文件（避免假报）
+    #
+    # 🔴 2026-10-18 收窄（**变严**，实测漏报事故驱动）：
+    #   原实现对**整棵树** `ast.walk` 找 `("exec","eval","globals","locals","vars")` 的调用，
+    #   只要命中一处就**整个文件免检**。而 `落地\加密日更.py` 在**自检段**里写了一句
+    #   `globals().get("_self_lock_backfill")`（第 1505 行）⇒ 这个 1900 行的产线文件
+    #   **长期完全不在判据覆盖内**。后果实锤：我删掉了 `land_funding` 的函数定义（只留调用点），
+    #   判据跑出 **PASS**，而这个文件 17:00 的产线轮直接
+    #   `NameError: name 'land_funding' is not defined` —— **判据对最该抓的形态失明**。
+    #   收窄口径：只有**真的可能引入名字**的形态才算动态注入 ——
+    #     · `exec` / `eval`：任意位置（会执行任意代码，含 `exec("x=1")`）；
+    #     · `globals` / `locals` / `vars`：**仅当**① 作为下标赋值的目标（`globals()['x']=…`）
+    #       或 ② 出现在**模块顶层**（导入期执行、可能给模块命名空间添名字）。
+    #       普通**读**（`globals().get(...)` / `vars(x)`）不注入名字，不该让全文件免检。
+    def _in_function(nodes):
+        """哪些节点位于函数/类/lambda 内部（用于判"是否模块顶层"）。"""
+        inner = set()
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+                for sub in ast.walk(node):
+                    inner.add(id(sub))
+        return inner
+
+    _inner = None
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and any(a.name == "*" for a in node.names):
             return None, "跳过：含 import *"
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and \
-                node.func.id in ("exec", "eval", "globals", "locals", "vars"):
-            return None, "跳过：含 exec/eval/globals 等动态注入"
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)):
+            continue
+        fn = node.func.id
+        if fn in ("exec", "eval"):
+            return None, f"跳过：含 {fn}(...)（可执行任意代码）"
+        if fn in ("globals", "locals", "vars"):
+            if _inner is None:
+                _inner = _in_function(tree)
+            # ① 作为下标赋值目标：globals()['x'] = …
+            _is_store = any(
+                isinstance(par, ast.Subscript) and par.value is node and isinstance(par.ctx, ast.Store)
+                for par in ast.walk(tree))
+            # ② 模块顶层（不在任何函数/类里）
+            if _is_store or id(node) not in _inner:
+                return None, f"跳过：模块层/赋值位出现 {fn}()（可能注入名字）"
     st = symtable.symtable(src, name, "exec")
     bound = _module_bound_names(st)
     hits = []

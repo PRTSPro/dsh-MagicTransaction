@@ -704,8 +704,7 @@ def kline_gap_days(con, freq: str, lo, hi) -> dict:
         out.setdefault(sym, []).append(d)
     return out
 
-
-
+def land_funding(con, http, symbol: str, days: list, *, force: bool) -> dict:
     """资金费：按连续缺口区间落库（每天 3 次结算：00/08/16 UTC）。
 
     资金费**不受 30 天限制**，可全历史回补（回测的资金费成本靠它）。
