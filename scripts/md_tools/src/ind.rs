@@ -373,7 +373,7 @@ pub(crate) fn check_ind_out(out_db: &str) -> Result<(), String> {
     //    而 `run_build_ind` 现在**真的**按 `--out` 分流 ATTACH（见该函数里 `out_norm` 那段），
     //    写哪儿就报哪儿。真正的护栏是"日志里写的目录 == 真正写的目录"，不是"只许写注册目录"。
     if norm.is_empty() {
-        return Err(format!("bad_args: --out 不能为空"));
+        return Err("bad_args: --out 不能为空".to_string());
     }
     Ok(())
 }
@@ -508,7 +508,9 @@ pub fn cmd_build_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
             &format!("ATTACH 'ducklake:sqlite:{cat}' AS ind (DATA_PATH '{dat}')"),
             [],
         )?;
-        out(&format!("[out] 异路径重建：物化到 {out_base}（不碰生产 {IND_LAKE_DIR}）"));
+        out(&format!(
+            "[out] 异路径重建：物化到 {out_base}（不碰生产 {IND_LAKE_DIR}）"
+        ));
     }
     conn.execute("USE ind", [])?;
     crate::ducklake_attach(&conn, "bizread", true)?;
