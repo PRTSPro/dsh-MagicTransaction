@@ -77,12 +77,18 @@ POOL_TABLES_AUDIT = {"pool_log": "变更审计日志（at/内容取决于历史�
 #: 已知**不由 `strategy pool` 重建**的对象 —— **必须显式点名**，
 #: 否则 D1（对象集合相等）会退化成"只比自己重建出来的那几张"= 假绿。
 POOL_TABLES_FOREIGN = {
-    "index_cons_history": "中证成分区间重建.py（csindex 调样公告链）",
+    "index_cons_history": "中证成分区间重建.py（csindex 调样公告链）—— **本脚本会先重建它**（见 rebuild_pools）",
     "index_weight_monthly": "指数成分月度落地.py",
     "np_growth2_intervals": "预增池规则（np_growth2）",
     "np_growth2v2_intervals": "预增池规则（np_growth2v2）",
     "v_pool_now": "视图：由 pool_members 派生，随基表自动一致",
 }
+#: 规则池 SQL 里出现这些引用时**不算 blocker** —— 因为本脚本会在重建池之前把它们先建出来。
+#: `index_cons_history` 由 `中证成分区间重建.py --db <tmp>` 产出（**离线可重复**：
+#: 读 `元数据/中证调样公告/详情` + `附件`，不联网）⇒ 7 个 csi 池因此从"不可重建"变"可重建"。
+REBUILDABLE_REFS = {"index_cons_history"}
+#: 本脚本要解释器来跑产线脚本（中证成分区间重建）
+PY = ROOT / ".venv" / "Scripts" / "python.exe"
 
 
 def carrier_indexes() -> list:
@@ -258,7 +264,8 @@ def _pool_rebuild_blockers(sql: str | None) -> list[str]:
     if not sql:
         return ["无 rule_sql"]
     refs = {r for r in re.findall(r"(?:FROM|JOIN)\s+([A-Za-z_][\w.]*)", sql, re.I)}
-    return sorted(r for r in refs if not r.startswith("biz.") and r != "pool_members")
+    return sorted(r for r in refs
+                  if not r.startswith("biz.") and r != "pool_members" and r not in REBUILDABLE_REFS)
 
 
 def _pool_cli(args: list[str], db: Path) -> tuple[int, str]:
@@ -309,6 +316,19 @@ def rebuild_pools(out: Path, res: dict, mutate=None, sample: int = 0) -> None:
     res["steps"].append(f"临时 lake 就绪 {out}")
 
     fails: list[str] = []
+    # ① 先重建 `index_cons_history`（7 个 csi 池的规则 SQL 依赖）
+    #    为什么放在池之前：池的 refresh 是"执行规则 SQL"，SQL 里 FROM index_cons_history 必须先有表。
+    #    语义上也更对 —— 它是**从源重建**（csindex 调样公告链，离线读 元数据/中证调样公告），
+    #    不是从在役业务层拷（拷就变成"用结果造结果"，J3 会失去意义）。
+    t_ic = time.perf_counter()
+    r_ic = subprocess.run([str(PY), str(ROOT / "scripts" / "v2" / "落地" / "中证成分区间重建.py"),
+                           "--db", str(out)],
+                          capture_output=True, text=True, encoding="utf-8", errors="replace")
+    ic_out = ((r_ic.stdout or "") + (r_ic.stderr or "")).strip()
+    res["steps"].append(f"index_cons_history 重建 rc={r_ic.returncode} "
+                        f"{time.perf_counter() - t_ic:.1f}s（离线：读 元数据/中证调样公告）")
+    if r_ic.returncode != 0:
+        res["steps"].append(f"⚠️ index_cons_history 重建失败，csi 池将退化为不可重建：{ic_out[-300:]}")
     rebuilt: list[str] = []          # **真重建成功**的池名（对拍只在这个集合内做）
     n_static = 0
     for name, kind, _src, asof, _sql in rows:

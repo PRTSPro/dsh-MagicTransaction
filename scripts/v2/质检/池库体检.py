@@ -37,6 +37,59 @@ import duckdb
 
 sys.path.insert(0, r"E:\A-data\scripts\v2")
 from lakedb import lake_attach          # noqa: E402
+from 路径 import RAW_ROOT                # noqa: E402
+
+#: 「中证调样公告链」——`index_cons_history`（7 个 csi 池的规则 SQL 依赖）的重建输入。
+#: 🔴 2026-10-18 老板拍板加判据：该目录被 **`.gitignore:114` 整目录忽略**、不在原始层、
+#: 也不在备份口径（备份 = `D:\A-data` 两层 → G:；E 盘资产靠 git）⇒ 丢掉 = 7 个 csi 池
+#: （含 A 股主力 `csi800_pit`）**永久不可重建**，而当时**三处判据全绿**。
+CSINDEX_META = Path(r"E:\A-data\元数据\中证调样公告")
+CSI_POOLS = ("csi300_pit", "csi500_pit", "csi800_pit", "csi1000_pit",
+             "csi_a500_pit", "csi800_mainboard", "b2_lowvol_800")
+
+
+def csi_rebuild_inputs_check(raw_pool: Path | None = None) -> tuple[list[str], list[str]]:
+    """csi 池的重建输入必须在**原始层**里有副本（在不在 + 够不够）。返回 `(errors, warnings)`。
+
+    判据形态（为什么不比 sha256）：
+      · **内容**由门禁「原始层质检」RW-2 逐字节判（它扫全 `RAW.DOMAINS`）；
+      · 这里只判**覆盖**：本地有多少份，原始层就得有至少多少份 —— 抓"新下载的公告没落盘"这类。
+    `raw_pool` 可注入（自检用临时目录）。
+    """
+    src_root = RAW_ROOT / "pool" if raw_pool is None else raw_pool
+    errors: list[str] = []
+    warnings: list[str] = []
+    have_ann = have_att = have_anchor = 0
+    if src_root.is_dir():
+        for f in src_root.rglob("*.gz"):
+            n = f.name
+            if n.startswith("ann_"):
+                have_ann += 1
+            elif n.startswith("att_"):
+                have_att += 1
+            elif n.endswith("cons.xls.gz"):
+                have_anchor += 1
+    local = {
+        "详情": len(list((CSINDEX_META / "详情").glob("*.json"))) if (CSINDEX_META / "详情").is_dir() else 0,
+        "附件": len([p for p in (CSINDEX_META / "附件").iterdir() if p.is_file()])
+                if (CSINDEX_META / "附件").is_dir() else 0,
+        "锚点": len(list((CSINDEX_META / "锚点").glob("*.xls"))) if (CSINDEX_META / "锚点").is_dir() else 0,
+    }
+    have = {"详情": have_ann, "附件": have_att, "锚点": have_anchor}
+    for k in ("详情", "附件", "锚点"):
+        if local[k] > have[k]:
+            errors.append(
+                f"中证调样公告·{k}：本地 {local[k]} 份，**原始层只有 {have[k]} 份** ⇒ "
+                f"有 {local[k] - have[k]} 份没落盘（csi 池重建输入不全）；"
+                f"跑 `%PY% scripts\\v2\\落地\\补落调样公告.py` 补落（幂等）")
+        elif local[k] == 0 and have[k] > 0:
+            warnings.append(
+                f"中证调样公告·{k}：本地目录已空，但原始层有 {have[k]} 份 —— "
+                f"**原始层已是唯一副本**（这是 .gitignore:114 那类风险的真实体现，别再删原始层）")
+    if local["详情"] == 0 and local["附件"] == 0 and have_ann == 0 and have_att == 0:
+        errors.append("中证调样公告：本地与原始层**都没有**调样公告 ⇒ 7 个 csi 池不可重建")
+    return errors, warnings
+
 
 EXPECT_INDEX_SIZE = {"000300": 300, "000905": 500, "000906": 800, "000852": 1000,
                      "000510": 500}          # 000510 于 2026-10-01 补（此前缺失 → A500 恒判 ok）
@@ -191,6 +244,10 @@ def audit(db: str | None = None, max_age_days: int = DEFAULT_MAX_AGE_DAYS,
         _se, _sw = static_source_check([(n, k, s) for n, k, _p, _a, _d, s, _u in pools])
         errors.extend(_se)
         warnings.extend(_sw)
+        # csi 池的**重建输入**（中证调样公告链）必须在原始层有副本（2026-10-18 老板拍板）
+        _ce, _cw = csi_rebuild_inputs_check()
+        errors.extend(_ce)
+        warnings.extend(_cw)
         for name, kind, pit, asof, desc, src, updated_at in pools:
             n_seg, n_code, d0, d1 = con.execute(
                 "SELECT count(*), count(DISTINCT ts_code), min(valid_from), "
@@ -412,7 +469,7 @@ def self_test() -> int:
         days, level = pool_refresh_age(ua, today, max_age)
         if level != want:
             bad.append(f"refresh_age({ua!r}, {max_age}) level = {level}，期望 {want}（days={days}）")
-    print("池库体检自检：%d 例" % (len(cases) + len(age_cases) + 3))
+    print("池库体检自检：%d 例" % (len(cases) + len(age_cases) + 5))
 
     # ── 静态池源判据（2026-10-18 加）：干净必过 / 改一个字节必红 / 新增池未收编必红 ────
     import hashlib as _hl
@@ -436,6 +493,31 @@ def self_test() -> int:
         e3, _ = static_source_check([("p1", "static", "x"), ("p2", "static", "y")], _tmp)
         if not any("p2" in x for x in e3):
             bad.append("静态池源：新增静态池未收编源文件，判据没红")
+
+        # ── csi 重建输入判据（2026-10-18）：本地有 3 份、原始层只有 1 份 ⇒ 必须红 ──────
+        _raw = _tmp / "rawpool"
+        (_raw / "d1").mkdir(parents=True, exist_ok=True)
+        (_raw / "d1" / "ann_1.json.gz").write_bytes(b"x")
+        _loc = _tmp / "csi_meta"
+        (_loc / "详情").mkdir(parents=True)
+        for i in (1, 2, 3):
+            (_loc / "详情" / f"{i}.json").write_text("{}", encoding="utf-8")
+        # 用全局常量指向临时目录会污染，故直接测纯逻辑：本地 3 / 原始层 1
+        import 池库体检 as _me2
+        _saved = _me2.CSINDEX_META
+        try:
+            _me2.CSINDEX_META = _loc
+            ec, _wc = _me2.csi_rebuild_inputs_check(_raw)
+            if not any("原始层只有" in x for x in ec):
+                bad.append("csi 重建输入：本地 3 份而原始层 1 份，判据**没红**")
+            # 补齐后必须转绿
+            for i in (2, 3):
+                (_raw / "d1" / f"ann_{i}.json.gz").write_bytes(b"x")
+            ec2, _ = _me2.csi_rebuild_inputs_check(_raw)
+            if any("原始层只有" in x for x in ec2):
+                bad.append(f"csi 重建输入：补齐后仍报缺 {ec2}")
+        finally:
+            _me2.CSINDEX_META = _saved
     finally:
         _sh.rmtree(_tmp, ignore_errors=True)
 
