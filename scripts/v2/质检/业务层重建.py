@@ -39,8 +39,10 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import re
 import shutil
 import sqlite3
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -62,6 +64,21 @@ CMD = "业务层重建"
 CARRIER_IDX = ROOT / "scripts" / "v2" / "落地" / "指数日线腾讯.py"
 FACT_IDX = FACT_ROOT / "index_day"
 SPILL = ROOT / "_state" / "tmp"
+
+# ── pools 域（2026-10-18 加）───────────────────────────────────────────────────
+STRATEGY_EXE = ROOT / "scripts" / "md_tools" / "target" / "release" / "strategy.exe"
+POOL_SRC_DIR = ROOT / "元数据" / "静态池源"
+#: `strategy pool` CLI **能重建**的表。
+POOL_TABLES_OWNED = ("pools", "pool_members", "pool_log")
+#: 已知**不由 `strategy pool` 重建**的对象 —— **必须显式点名**，
+#: 否则 D1（对象集合相等）会退化成"只比自己重建出来的那几张"= 假绿。
+POOL_TABLES_FOREIGN = {
+    "index_cons_history": "中证成分区间重建.py（csindex 调样公告链）",
+    "index_weight_monthly": "指数成分月度落地.py",
+    "np_growth2_intervals": "预增池规则（np_growth2）",
+    "np_growth2v2_intervals": "预增池规则（np_growth2v2）",
+    "v_pool_now": "视图：由 pool_members 派生，随基表自动一致",
+}
 
 
 def carrier_indexes() -> list:
@@ -224,7 +241,213 @@ def rebuild_idx(out: Path, res: dict, mutate=None) -> None:
     con.close()
 
 
-DOMAINS = {"idx": rebuild_idx}
+def _pool_rebuild_blockers(sql: str | None) -> list[str]:
+    """规则池 SQL 引用的**不在重建范围**的对象 ⇒ blocker（空 = 可重建）。
+
+    2026-10-18 实测（45 池逐个查 `rule_sql` 的 FROM/JOIN）：
+      · `all_listed` / `mainboard` 只引 `biz.*` + 本库 `pool_members` ⇒ **可重建**；
+      · 7 个 csi*/b2 引 `index_cons_history` —— 由 `中证成分区间重建.py` 从 csindex 调样公告产出；
+      · 5 个 etf_* 引 `read_parquet` / `read_csv_auto` —— **读仓外文件**；
+      · 2 个 np_growth2* 引 `np_growth2*_intervals` —— 由预增池规则产出。
+    ⇒ 14/16 规则池**不能**只靠 `strategy pool` 重建。这条必须显式统计，不许静默少算。
+    """
+    if not sql:
+        return ["无 rule_sql"]
+    refs = {r for r in re.findall(r"(?:FROM|JOIN)\s+([A-Za-z_][\w.]*)", sql, re.I)}
+    return sorted(r for r in refs if not r.startswith("biz.") and r != "pool_members")
+
+
+def _pool_cli(args: list[str], db: Path) -> tuple[int, str]:
+    """调 `strategy pool <args> --db <db>`，返回 (rc, 合并输出)。"""
+    r = subprocess.run([str(STRATEGY_EXE), "pool", *args, "--db", str(db)],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    return r.returncode, ((r.stdout or "") + (r.stderr or "")).strip()
+
+
+def rebuild_pools(out: Path, res: dict, mutate=None, sample: int = 0) -> None:
+    """pools 域：**在库规则 SQL + 仓内静态池源** → 临时 lake（2026-10-18 加）。
+
+    为什么它能做（本轮实测）：`strategy pool` 支持全局 `--db <池库目录>` ⇒ 能重建到**临时**目录；
+    而 `fin` / `etf` 的载体写死 `ducklake_fin`、`ind` 的 `--out` 只认注册目录 ⇒ 它们得先加 `--out` 才谈得上"能重建"。
+
+    原则：**不在这里重写任何池逻辑** —— 静态池走 `import`、规则池走 `create`+`refresh`，
+    全部由载体自己算（与 idx 域"照抄载体"同一条纪律）。
+
+    ⚠️ **只覆盖 3 张表**（`POOL_TABLES_OWNED`）：池定义、成员区间、变更日志；
+    其余 5 个对象由**别的链路**产出（`POOL_TABLES_FOREIGN`）⇒ D1 改成"这 3 张必须在"，
+    并把未覆盖的**逐条打印**出来（不静默少算，否则 D1 就是假绿）。
+    ⚠️ `pools` 表只比**业务列**（name/kind/pit/asof_date）：`description`/`source`/`rule_sql`/
+    `created_at`/`updated_at` 是**不可重建的元数据**（同 idx 的 `imported_at` 先例）。
+    ⚠️ 规则池之间有依赖（如 `mainboard` 读 `all_listed` 的 pool_members）⇒ **多轮 refresh**。
+
+    `sample`：只重建前 N 个池（自检用；走**同一条**代码路径）。
+    """
+    if not STRATEGY_EXE.is_file():
+        raise RuntimeError(f"缺载体 {STRATEGY_EXE}（先 build.py build --release）")
+    manifest = json.loads((POOL_SRC_DIR / "清单.json").read_text(encoding="utf-8")).get("pools", {})
+
+    con0 = duckdb.connect()
+    pa = lake_attach(con0, "pools", ro=True, use=False)   # ⚠️ 别名是 'pool'（单数），不是 key 名
+    rows = con0.execute(
+        f"SELECT name, kind, source, asof_date, rule_sql FROM {pa}.pools ORDER BY kind DESC, name"
+    ).fetchall()
+    con0.close()
+    if sample:
+        rows = rows[:sample]
+    res["steps"].append(f"在役池清单 {len(rows)} 个（sample={sample or '全量'}）")
+
+    if out.exists():
+        shutil.rmtree(out)
+    out.mkdir(parents=True, exist_ok=True)
+    rc, o = _pool_cli(["init"], out)
+    if rc != 0:
+        raise RuntimeError(f"strategy pool init 失败 rc={rc}: {o[:300]}")
+    res["steps"].append(f"临时 lake 就绪 {out}")
+
+    fails: list[str] = []
+    rebuilt: list[str] = []          # **真重建成功**的池名（对拍只在这个集合内做）
+    n_static = 0
+    for name, kind, _src, asof, _sql in rows:
+        if kind != "static":
+            continue
+        ent = manifest.get(name)
+        if not ent:
+            fails.append(f"{name}: 仓内源清单无此池")
+            continue
+        f = POOL_SRC_DIR / ent["file"]
+        if not f.is_file():
+            fails.append(f"{name}: 源文件缺失")
+            continue
+        a = (str(asof) if asof else ent.get("asof_date") or "").replace("-", "")
+        rc, o = _pool_cli(["import", name, str(f), *(["--asof", a] if a else [])], out)
+        if rc == 0:
+            n_static += 1
+            rebuilt.append(name)
+        else:
+            fails.append(f"{name}: import rc={rc} {o[:100]}")
+    res["steps"].append(f"静态池 import 成功 {n_static} 个")
+
+    # 规则池先分流：**只重建不被外来源卡住的**（其余显式点名，不进"失败"）
+    pending, blocked = [], []
+    for n, k, _s, _a, sql in rows:
+        if k != "rule":
+            continue
+        bl = _pool_rebuild_blockers(sql)
+        if bl:
+            blocked.append({"pool": n, "needs": bl})
+        else:
+            pending.append((n, sql))
+    res["steps"].append(f"规则池分流：可重建 {len(pending)} 个 / **被外来源卡住 {len(blocked)} 个**")
+    res["not_rebuildable"] = blocked
+    n_rule = 0
+    for rnd in range(1, 5):
+        if not pending:
+            break
+        progressed = False
+        for name, sql in list(pending):
+            tf = out / f"_rule_{name}.sql"
+            tf.write_text(sql, encoding="utf-8")
+            _pool_cli(["create", name, "--sql-file", str(tf)], out)   # 已存在会报错，忽略；幂等靠 refresh
+            rc, o = _pool_cli(["refresh", name], out)
+            if rc == 0:
+                pending.remove((name, sql))
+                n_rule += 1
+                rebuilt.append(name)
+                progressed = True
+            elif rnd == 4:
+                fails.append(f"{name}: 4 轮 refresh 均失败，末次 rc={rc} {o[:160]}")
+        res["steps"].append(f"规则池第 {rnd} 轮后剩 {len(pending)} 个未成")
+        if not progressed:
+            break
+    for name, _sql in pending:
+        fails.append(f"{name}: 4 轮后仍未 refresh 成功（看上面的末次 rc）")
+    res["steps"].append(f"规则池 refresh 成功 {n_rule} 个")
+    if fails:
+        res["steps"].append(f"⚠️ 失败 {len(fails)} 项（前 5）：{fails[:5]}")
+
+    # ── 对拍：在役（只读） vs 重建 ────────────────────────────────────────────
+    cat = (out / "catalog.db").as_posix()
+    dat = (out / "data").as_posix()
+    if mutate is not None:                                   # 自检专用：先改坏再看判据红不红
+        cm = duckdb.connect()
+        cm.execute("LOAD ducklake"); cm.execute("LOAD sqlite")
+        cm.execute(f"ATTACH 'ducklake:sqlite:{cat}' AS rb (DATA_PATH '{dat}')")
+        mutate(cm)
+        cm.close()
+
+    con = duckdb.connect()
+    con.execute("SET threads=4")
+    con.execute("SET memory_limit='4GB'")
+    if SPILL.is_dir():
+        con.execute(f"SET temp_directory='{SPILL.as_posix()}'")
+    con.execute("LOAD ducklake")
+    con.execute("LOAD sqlite")
+    con.execute(f"ATTACH 'ducklake:sqlite:{cat}' AS rb (DATA_PATH '{dat}', READ_ONLY)")
+    pa = lake_attach(con, "pools", ro=True, use=False)   # 别名 'pool'
+
+    tr = set(_tables(con, "rb"))
+    missing = [t for t in POOL_TABLES_OWNED if t not in tr]
+    res["tables_lake"] = sorted(_tables(con, pa))
+    res["tables_rebuild"] = sorted(tr)
+    res["D1_tables_equal"] = not missing
+    res["d1_scope"] = {"owned": list(POOL_TABLES_OWNED), "missing_in_rebuild": missing,
+                       "not_covered": dict(POOL_TABLES_FOREIGN)}
+    res["steps"].append(f"D1：可比表 {len(POOL_TABLES_OWNED)} 张 / 缺 {len(missing)}；"
+                        f"未覆盖 {len(POOL_TABLES_FOREIGN)} 个（别的链路产出，已点名）")
+
+    inl = ", ".join("'" + n.replace("'", "''") + "'" for n in rebuilt) or "''"
+    scope = {"pools": f" WHERE name IN ({inl})",
+             "pool_members": f" WHERE pool IN ({inl})",
+             "pool_log": f" WHERE pool IN ({inl})"}
+    res["rebuilt_pools_n"] = len(rebuilt)
+    res["steps"].append(f"对拍范围：{len(rebuilt)} 个池（{len(rows)} 个里可重建的那些）；"
+                        f"未覆盖 {len(rows) - len(rebuilt)} 个已在上面的分流/失败里点名")
+
+    detail, bad = {}, []
+    for t in POOL_TABLES_OWNED:
+        if t not in tr:
+            continue
+        w = scope[t]
+        rl = con.execute(f'SELECT COUNT(*) FROM {pa}."{t}"{w}').fetchone()[0]
+        rr = con.execute(f'SELECT COUNT(*) FROM rb."{t}"{w}').fetchone()[0]
+        d = {"rows_lake": rl, "rows_rebuild": rr, "rows_equal": rl == rr}
+        if t == "pools":
+            d["value_diff_lake_only"] = _excnt_sql(
+                con, f"SELECT name, kind, pit, asof_date FROM {pa}.pools{w}",
+                f"SELECT name, kind, pit, asof_date FROM rb.pools{w}")
+            d["value_diff_rebuild_only"] = _excnt_sql(
+                con, f"SELECT name, kind, pit, asof_date FROM rb.pools{w}",
+                f"SELECT name, kind, pit, asof_date FROM {pa}.pools{w}")
+            d["excluded_cols"] = ["description", "source", "rule_sql", "created_at", "updated_at"]
+        else:
+            d["value_diff_lake_only"] = _excnt_sql(con, f'SELECT * FROM {pa}."{t}"{w}', f'SELECT * FROM rb."{t}"{w}')
+            d["value_diff_rebuild_only"] = _excnt_sql(con, f'SELECT * FROM rb."{t}"{w}', f'SELECT * FROM {pa}."{t}"{w}')
+        if t == "pool_members":
+            wl = con.execute(f"SELECT MIN(valid_from)::VARCHAR, MAX(valid_from)::VARCHAR,"
+                             f" COUNT(DISTINCT pool) FROM {pa}.pool_members{w}").fetchone()
+            wr = con.execute(f"SELECT MIN(valid_from)::VARCHAR, MAX(valid_from)::VARCHAR,"
+                             f" COUNT(DISTINCT pool) FROM rb.pool_members{w}").fetchone()
+            d["watermark_lake"] = [str(x) for x in wl]
+            d["watermark_rebuild"] = [str(x) for x in wr]
+            d["watermark_equal"] = (wl == wr)
+            tot, uniq = con.execute(f"SELECT COUNT(*), COUNT(DISTINCT (pool, ts_code, valid_from))"
+                                    f" FROM rb.pool_members{w}").fetchone()
+            d["pk_unique"] = (tot == uniq)
+        detail[t] = d
+        if not d["rows_equal"] or d["value_diff_lake_only"] or d["value_diff_rebuild_only"]:
+            bad.append(t)
+    res["detail"] = detail
+    res["D2_rows_equal"] = all(v.get("rows_equal", True) for v in detail.values())
+    res["D3_watermark_equal"] = all(v.get("watermark_equal", True) for v in detail.values())
+    res["D4_pk_unique"] = all(v.get("pk_unique", True) for v in detail.values())
+    res["D5_no_value_diff"] = all(
+        (v.get("value_diff_lake_only", 0) == 0 and v.get("value_diff_rebuild_only", 0) == 0)
+        for v in detail.values())
+    res["bad_tables"] = bad
+    con.close()
+
+
+DOMAINS = {"idx": rebuild_idx, "pools": rebuild_pools}
 
 
 def main(argv: list[str]) -> int:
