@@ -118,6 +118,11 @@ DEFAULT_SYMBOLS = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT",
 #: 6 → 8 档；预算不变 ⇒ 单轮覆盖的标的数下降，靠 Q9 水位轮转摊平）。
 DEFAULT_FREQS = ("1m", "5m", "15m", "30m", "1h", "4h", "8h", "1d")
 
+#: `--freqs auto` 的轮转表（2026-10-18，修 IMP-20261018-03）。
+#: 每轮专注 **2 档** ⇒ 4 轮覆盖 8 档。排序原则：**更新慢/最该保新鲜的在前**
+#: （1d/1h 是策略与研究的主力；1m 数据量最大放最后，避免它挤掉别的档）。
+FREQ_ROTATION = (("1d", "1h"), ("5m", "30m"), ("15m", "4h"), ("8h", "1m"))
+
 #: 合约统计类数据集的统计周期（交易所只给这几档）
 STATS_PERIOD = "1h"
 #: 排序用的"下界日期"（水位为 None 的标的视为"从未取到"⇒ 排最前；这里只用于排序键，不参与业务）
@@ -1530,7 +1535,17 @@ def main(argv: list) -> int:
         # 日更缺省：最近 3 天（覆盖结算跨日 + 上次失败的重做窗口）
         start = end - timedelta(days=2)
 
-    freqs = tuple(f.strip() for f in a["freqs"].split(",") if f.strip()) or DEFAULT_FREQS
+    # 🔴 `--freqs auto`：**按小时轮转 2 档**（2026-10-18 加，修 IMP-20261018-03）。
+    #    为什么需要：kline 一个"数据集"含 8 档 ⇒ 528 只 × 8 = 4,224 个单元，而机械层每轮只给
+    #    kline 350s（≈120 单元）⇒ 8 档**平均摊薄**后每档只能跑 ~15 只 ⇒ 实测 528 只里
+    #    83.9% 的 1h K 线停在 1~3 天前（2026-10-18 按 import_log 逐小时×dataset 实测）。
+    #    改成轮转后：每轮专注 2 档 ⇒ 1d 档 528 只可在 2 轮内覆盖（而不是 35 小时一圈）。
+    #    ⚠️ 显式给 `--freqs 1m,1d` 时行为**完全不变**（补拉等调用方不受影响）。
+    if a["freqs"].strip().lower() == "auto":
+        freqs = FREQ_ROTATION[datetime.now().hour % len(FREQ_ROTATION)]
+        log(f"--freqs auto：本小时专注 {'/'.join(freqs)}（{len(FREQ_ROTATION)} 轮覆盖全部 8 档）")
+    else:
+        freqs = tuple(f.strip() for f in a["freqs"].split(",") if f.strip()) or DEFAULT_FREQS
     for f in freqs:
         if f not in CS.BINANCE_INTERVALS:
             hint = ""
