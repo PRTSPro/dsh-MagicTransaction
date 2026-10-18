@@ -40,7 +40,16 @@ import ast
 import builtins
 import json
 import sys
+import warnings
 from pathlib import Path
+
+# 🔴 2026-10-18（首跑实测）：本域在门禁「判读」列里**只有一条 SyntaxWarning** ——
+#   `<unknown>:92: SyntaxWarning: invalid escape sequence '\A'`。成因：被判文件里有
+#   「docstring 写 `\_` / `` \` `` / `\A`」这类**转义告警**（`原始层质检.py:514`、`因子统计.py:346`
+#   —— 由 ast.parse 触发；`apps\strategy\gates.py:92` 由 import 触发）。
+#   它在 stdout 出现且**早于判读行**，于是 `门禁.py` 的 scan_verdict 取到的是它而不是结论 ——
+#   正是本项目最忌讳的"**判读被无关行挤掉**"。判据自身的输出必须只有自己的判读。
+warnings.simplefilter("ignore", SyntaxWarning)
 
 for _s in (sys.stdout, sys.stderr):
     try:
