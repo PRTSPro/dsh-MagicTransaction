@@ -251,7 +251,7 @@ def rebuild_idx(out: Path, res: dict, mutate=None) -> None:
     con.close()
 
 
-def _pool_rebuild_blockers(sql: str | None) -> list[str]:
+def _pool_rebuild_blockers(sql: str | None, allow_ic: bool = False) -> list[str]:
     """规则池 SQL 引用的**不在重建范围**的对象 ⇒ blocker（空 = 可重建）。
 
     2026-10-18 实测（45 池逐个查 `rule_sql` 的 FROM/JOIN）：
@@ -264,8 +264,9 @@ def _pool_rebuild_blockers(sql: str | None) -> list[str]:
     if not sql:
         return ["无 rule_sql"]
     refs = {r for r in re.findall(r"(?:FROM|JOIN)\s+([A-Za-z_][\w.]*)", sql, re.I)}
+    ok_refs = REBUILDABLE_REFS if allow_ic else set()
     return sorted(r for r in refs
-                  if not r.startswith("biz.") and r != "pool_members" and r not in REBUILDABLE_REFS)
+                  if not r.startswith("biz.") and r != "pool_members" and r not in ok_refs)
 
 
 def _pool_cli(args: list[str], db: Path) -> tuple[int, str]:
@@ -275,7 +276,8 @@ def _pool_cli(args: list[str], db: Path) -> tuple[int, str]:
     return r.returncode, ((r.stdout or "") + (r.stderr or "")).strip()
 
 
-def rebuild_pools(out: Path, res: dict, mutate=None, sample: int = 0) -> None:
+def rebuild_pools(out: Path, res: dict, mutate=None, sample: int = 0,
+                   with_ic: bool = False) -> None:
     """pools 域：**在库规则 SQL + 仓内静态池源** → 临时 lake（2026-10-18 加）。
 
     为什么它能做（本轮实测）：`strategy pool` 支持全局 `--db <池库目录>` ⇒ 能重建到**临时**目录；
@@ -320,15 +322,20 @@ def rebuild_pools(out: Path, res: dict, mutate=None, sample: int = 0) -> None:
     #    为什么放在池之前：池的 refresh 是"执行规则 SQL"，SQL 里 FROM index_cons_history 必须先有表。
     #    语义上也更对 —— 它是**从源重建**（csindex 调样公告链，离线读 元数据/中证调样公告），
     #    不是从在役业务层拷（拷就变成"用结果造结果"，J3 会失去意义）。
-    t_ic = time.perf_counter()
-    r_ic = subprocess.run([str(PY), str(ROOT / "scripts" / "v2" / "落地" / "中证成分区间重建.py"),
-                           "--db", str(out)],
-                          capture_output=True, text=True, encoding="utf-8", errors="replace")
-    ic_out = ((r_ic.stdout or "") + (r_ic.stderr or "")).strip()
-    res["steps"].append(f"index_cons_history 重建 rc={r_ic.returncode} "
-                        f"{time.perf_counter() - t_ic:.1f}s（离线：读 元数据/中证调样公告）")
-    if r_ic.returncode != 0:
-        res["steps"].append(f"⚠️ index_cons_history 重建失败，csi 池将退化为不可重建：{ic_out[-300:]}")
+    if with_ic:
+        t_ic = time.perf_counter()
+        r_ic = subprocess.run([str(PY), str(ROOT / "scripts" / "v2" / "落地" / "中证成分区间重建.py"),
+                               "--db", str(out)],
+                              capture_output=True, text=True, encoding="utf-8", errors="replace")
+        ic_out = ((r_ic.stdout or "") + (r_ic.stderr or "")).strip()
+        res["steps"].append(f"index_cons_history 重建 rc={r_ic.returncode} "
+                            f"{time.perf_counter() - t_ic:.1f}s（离线：读 元数据/中证调样公告）")
+        if r_ic.returncode != 0:
+            res["steps"].append(f"⚠️ index_cons_history 重建失败，csi 池将退化为不可重建："
+                                f"{ic_out[-300:]}")
+    else:
+        res["steps"].append("⚠️ 未启用 --with-ic：**不重建 index_cons_history** ⇒ 7 个 csi 池按"
+                            "『依赖外来源』分流（默认路径 = 已验证的 31 池；--with-ic 是实验性路径）")
     rebuilt: list[str] = []          # **真重建成功**的池名（对拍只在这个集合内做）
     n_static = 0
     for name, kind, _src, asof, _sql in rows:
@@ -356,7 +363,7 @@ def rebuild_pools(out: Path, res: dict, mutate=None, sample: int = 0) -> None:
     for n, k, _s, _a, sql in rows:
         if k != "rule":
             continue
-        bl = _pool_rebuild_blockers(sql)
+        bl = _pool_rebuild_blockers(sql, allow_ic=with_ic)
         if bl:
             blocked.append({"pool": n, "needs": bl})
         else:
@@ -484,6 +491,9 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--domain", default="idx")
     ap.add_argument("--out", default="")
     ap.add_argument("--keep", action="store_true", help="保留临时 lake（缺省跑完即删）")
+    ap.add_argument("--with-ic", action="store_true",
+                    help="[实验性] pools 域先重建 index_cons_history 再 refresh 7 个 csi 池"
+                         "（整链 >20 分钟、**未跑完验证**；缺省关闭 = 已验证的 31 池路径）")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--self-test", action="store_true")
     a = ap.parse_args(argv)
@@ -502,7 +512,10 @@ def main(argv: list[str]) -> int:
     t0 = time.time()
     res = {"domain": a.domain, "out": str(out), "watch_old_before": _watch_old(), "steps": []}
     try:
-        DOMAINS[a.domain](out, res)
+        if a.domain == "pools":
+            DOMAINS[a.domain](out, res, with_ic=getattr(a, "with_ic", False))
+        else:
+            DOMAINS[a.domain](out, res)
     except Exception as e:                                       # noqa: BLE001
         res["error"] = f"{type(e).__name__}: {e}"
         res["verdict"] = "ERROR"
