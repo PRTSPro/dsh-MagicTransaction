@@ -114,7 +114,7 @@ $MD lake-maintain --key crypto                        # 过期快照 + 无引用
 $MD backup anchor                                     # 数据层锚点（含 crypto=快照数/最新）
 ```
 
-- `加密质检.py` 已挂 `质检\门禁.py`（域数见 `AGENTS.md`）；`--json` → `{verdict, notes, checks, failed}`，**FAIL → rc=1**。备份：`ducklake_crypto` 随 light 档自动纳入
+- `加密质检.py` 已挂 `质检\门禁.py`（域数见 `.agents\docs\门禁域清单与演进.md`，或看门禁输出的「覆盖：N 个域」；**2026-10-18 起 AGENTS.md 不再写域数**）；`--json` → `{verdict, notes, checks, failed}`，**FAIL → rc=1**。备份：`ducklake_crypto` 随 light 档自动纳入
 - 🔴 **C3 拆两桶（2026-10-15）**：**从未尝试**（账本无据 ⇒ 覆盖问题：加轮转/加预算）vs **取了但缺**（账本 ok 却缺 ⇒ 丢条问题：查落地写库）—— 两桶任一非空**仍判 FAIL**（口径未放宽）；另加「**缺口收敛**」：整天缺失数**不降反升 ⇒ 判红**，首轮无基线不判红（基线 `_state\质检\加密C3缺口基线.json`，`--no-baseline` 跳过）；**C9 周期契约（2026-10-17）**：`加密日更.DEFAULT_FREQS` 与 `BARS_PER_DAY` **键集必须全等**（现 8 档，逐日根数 4h=6 / 8h=3）—— 任一侧多/少一档即判红（="产线加档、判据没加"的机械可检版）
 - 🔴 **标的池过滤（2026-10-15，D4）**：`symbol_meta` 只落「可交易 ∩ 请求」—— 非加密(`TRADIFI_*`) / 非永续 / 非 USDT / 退市停牌（`status=SETTLING|CLOSE` 或 `deliveryDate` 已过）不进轮转，**历史数据一行不删**；`--symbols all` 会打印分类计数（实测 可交易 525/927）；口径 §8 → `.agents\docs\加密域数据源与完整性.md`
 - 🔴 **C4 只判结构、缺条靠 C8**（2026-10-03 重定）：FAIL 仅限「间隔众数 ∉ {1,2,4,8}h / 非整小时 / 非整分秒」；周期切换残留、次数异常日、`>24h` 空洞只记 WARN（源站全史对拍证明是交易所行为）；真缺条用 `--online --funding-xcheck N` 的**资金费集合对拍**（详见 `references\表结构与引擎口径.md` §10.6）

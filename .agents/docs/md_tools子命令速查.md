@@ -19,7 +19,7 @@
 ## 1. Rust 引擎速查（2026-10-18 从 AGENTS.md 下沉，逐字保留）
 
 ### md_tools 全部子命令（build-biz / build-ind / alpha / crypto / backup / kb / lake-maintain …）+ 四环 + workspace + 冷编清单
-> 原 `AGENTS.md` L536-L696（逐字；行尾与标题包裹为本轮所加）
+> 原 `AGENTS.md` L536-L696（逐字；行尾与标题包裹为本轮所加；**行号指 2026-10-18 瘦身前的 836 行版本**）
 
 ### Rust 引擎速查（四环详情：.agents/docs/Rust工作流与分层.md）
 
