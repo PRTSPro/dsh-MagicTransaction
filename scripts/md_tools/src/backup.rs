@@ -4500,7 +4500,9 @@ mod tests {
     fn workspace_excluded_but_defect_sheets_kept() {
         // 过程文件：排除
         assert!(is_excluded("工作区"));
-        assert!(is_excluded("工作区/三层架构迁移_20261017/_探路径_20261017.py"));
+        assert!(is_excluded(
+            "工作区/三层架构迁移_20261017/_探路径_20261017.py"
+        ));
         assert!(is_excluded("工作区/日更自动化_20261009/报告.md"));
         // 缺陷单：**例外保留**（含其证据文件）
         assert!(!is_excluded("工作区/缺陷单"));
@@ -4511,7 +4513,7 @@ mod tests {
         assert!(!is_excluded("报告/复盘/2026-10-17/复盘.md"));
         assert!(!is_excluded("logs/2026-10-18/seg-misc-0043.jsonl"));
         // 相似名不得误伤例外；也不得把"同名前缀"误判成排除（边界 = 等于或带 /）
-        assert!(!is_excluded("工作区_old/x"));   // 同名前缀：**不进**排除（is_excluded 是边界匹配）
+        assert!(!is_excluded("工作区_old/x")); // 同名前缀：**不进**排除（is_excluded 是边界匹配）
         assert!(is_excluded("工作区/缺陷单X/x")); // 例外是精确前缀 `工作区/缺陷单`，`缺陷单X` 不享例外
     }
 
