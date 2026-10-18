@@ -14,7 +14,7 @@ r"""财务时点事件落地 —— 把口径正本 fin_point_views.sql 物化�
 
 SQL 编排脚本（同 派生频率落地.py 家族；口径变更一律改正本 SQL，勿在此处改算式）。
 """
-_KNOWN_FLAGS = ("--dry-run", "--json")   # CLI 参数白名单（2026-09-30 审计 P0-2）
+_KNOWN_FLAGS = ("--dry-run", "--json", "--out")   # CLI 参数白名单（2026-09-30 审计 P0-2；--out 2026-10-18 加）
 
 import sys
 import time
@@ -57,7 +57,21 @@ def main() -> None:
     con.execute(f"SET memory_limit='{MEM_LIMIT}'; SET threads={THREADS}")
     con.execute("LOAD ducklake")
     con.execute("LOAD sqlite")
-    lake_attach(con, "fin", alias="fin2", ro=False)      # DuckLake 写挂载：MVCC，无写时独占
+    # 🔴 `--out <dir>`（2026-10-18 加）：把产物物化到**别处**的 DuckLake 目录，供 **J3
+    #   「业务层可从原始层+事实层重建」** 的逐值对拍用（不覆盖生产库）。
+    #   不传 ⇒ 与改前逐字节相同（照旧写 `ducklake_fin`）。
+    #   ⚠️ 它只重建 **fin 的两张事件表**；输入仍读在役 `biz` 的财务九表 ——
+    #   即"fin 的可重建性"以 `biz` 的财务表可重建为前提（后者是 J3 的 biz 域，35 亿行只能抽样日）。
+    _argv = list(_sys_cli.argv)
+    _out = _argv[_argv.index("--out") + 1] if "--out" in _argv and _argv.index("--out") + 1 < len(_argv) else None
+    if _out:
+        from pathlib import Path as _Path
+        _o = _Path(_out)
+        lake_attach(con, "fin", alias="fin2", ro=False, create=True,
+                    catalog_override=_o / "catalog.db", data_override=_o / "data")
+        print(f"[--out] 物化到临时 lake：{_o}（不碰生产 ducklake_fin）", flush=True)
+    else:
+        lake_attach(con, "fin", alias="fin2", ro=False)  # DuckLake 写挂载：MVCC，无写时独占
     con.execute(
         f"ATTACH 'ducklake:sqlite:{LAKE_CATALOG}' AS biz "
         f"(DATA_PATH '{LAKE_DATA}', READ_ONLY)")
@@ -124,6 +138,6 @@ if __name__ == "__main__":
     import os as _os_cli, sys as _sys_cli
     _sys_cli.path.insert(0, _os_cli.path.dirname(_os_cli.path.dirname(_os_cli.path.abspath(__file__))))
     from _cli import guard_argv as _guard_argv
-    _guard_argv(_KNOWN_FLAGS, __doc__, value_flags=(), command='财务时点事件落地',
+    _guard_argv(_KNOWN_FLAGS, __doc__, value_flags=("--out",), command='财务时点事件落地',
                 allow_positional=False)
     _LOG.run(main)

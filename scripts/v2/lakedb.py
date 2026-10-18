@@ -147,15 +147,25 @@ def _attached(con, alias: str) -> bool:
 
 def lake_attach(con, key: str, alias: str | None = None, ro: bool = True,
                 use: bool | None = None, mode: str | None = None,
-                create: bool = False) -> str:
+                create: bool = False, *,
+                catalog_override=None, data_override=None) -> str:
     """把 key 对应的库挂到 con，返回实际别名（幂等：已挂则跳过）。
 
     ro=True 只读挂载；写方用 ro=False（并默认 USE 之，让无前缀 DDL 落该库）。
     mode 显式指定 'lake'|'legacy' 覆盖环境变量（对拍脚本用 legacy 挂旧库）。
     create=True 才允许首次初始化 catalog（回填脚本用）；默认拒绝未迁移库，
     避免消费脚本误建空目录、留下"看似已迁移"的假象。
+
+    🔴 **`catalog_override` / `data_override`（2026-10-18 新增）**：把挂载点指到**别处**的
+    DuckLake 目录 —— 专供 **J3「业务层可从原始层+事实层重建」** 用：重建脚本需要把产物写进
+    **临时目录**再与在役库逐值对拍，而不是覆盖生产库。
+    **两者都可省略 ⇒ 行为与改前逐字节相同**（默认仍走 `LAKES[key]` 的路径），所以零回归。
+    典型用法：`lake_attach(con, "fin", ro=False, create=True,
+                            catalog_override=tmp/"catalog.db", data_override=tmp/"data")`。
     """
     lake = LAKES[key]
+    cat_path = Path(catalog_override) if catalog_override is not None else lake.catalog
+    dat_path = Path(data_override) if data_override is not None else lake.data
     m = db_mode(mode)
     alias = alias or lake.alias
     if use is None:
@@ -177,18 +187,18 @@ def lake_attach(con, key: str, alias: str | None = None, ro: bool = True,
         if ro:
             sql += " (READ_ONLY)"
     else:
-        if not lake.catalog.exists() and not create:
+        if not cat_path.exists() and not create:
             raise RuntimeError(
-                f"{key}: DuckLake catalog 不存在（{lake.catalog}）——该库尚未迁移；"
+                f"{key}: DuckLake catalog 不存在（{cat_path}）——该库尚未迁移；"
                 f"回填/初始化请显式传 create=True，或设 ADATA_DB_MODE=legacy 走旧库")
         if create and not ro:
             # 首次建库先落一个 WAL 模式的空 sqlite，DuckLake 会在其上初始化 schema
-            mode = ensure_catalog_wal(lake.catalog)
+            mode = ensure_catalog_wal(cat_path)
             if mode != "wal":
                 raise RuntimeError(f"{key}: catalog 未能切换到 WAL（当前 {mode}）")
-        lake.catalog.parent.mkdir(parents=True, exist_ok=True)
-        cat = str(lake.catalog).replace("\\", "/")
-        dat = str(lake.data).replace("\\", "/")
+        cat_path.parent.mkdir(parents=True, exist_ok=True)
+        cat = str(cat_path).replace("\\", "/")
+        dat = str(dat_path).replace("\\", "/")
         sql = (f"ATTACH 'ducklake:sqlite:{cat}' AS {alias} "
                f"(DATA_PATH '{dat}'{', READ_ONLY' if ro else ''})")
     con.execute(sql)
