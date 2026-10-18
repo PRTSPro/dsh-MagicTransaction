@@ -271,6 +271,323 @@ def _day_lit(col_type: str, day: str) -> str:
     return f"'{str(day).replace('-', '')}'"
 
 
+def lake_pairs_of_day(con, key: str, table: str, date_col: str, day: str,
+                      cols: list[str]) -> list[tuple]:
+    """某一天里 lake 的**多列组合**去重取值（如 `(symbol, freq)`）—— 逐档细判用（E-04）。
+
+    为什么不能只用 `lake_idents_of_day`：`crypto.kline` 的原始层 ident 现在带**周期**
+    （`{symbol}.klines.{freq}`）⇒ 判据必须拿 lake 里真实存在的 (标的 × 周期) 组合去对账。
+    只用 `symbol` 会让"8 档里只剩 1 档"的形态**结构上查不出来**（P0 判据失明的老病根）。
+    """
+    if not cols:
+        return []
+    alias = lake_attach(con, key, ro=True, use=False)
+    coltypes = {r[0]: str(r[1]).upper() for r in con.execute(
+        "select column_name, data_type from information_schema.columns "
+        f"where table_catalog='{alias}' and table_schema='main' and table_name='{table}'"
+    ).fetchall()}
+    if any(c not in coltypes for c in cols):
+        return []
+    pick = date_col if date_col in coltypes else (
+        "trade_date" if "trade_date" in coltypes else (
+            "ts" if "ts" in coltypes else ("funding_time" if "funding_time" in coltypes else "")))
+    if not pick:
+        return []
+    expr = _day_expr(coltypes[pick], pick)
+    lit = _day_lit(coltypes[pick], day)
+    sel = ", ".join(f'"{c}"' for c in cols)
+    rows = con.execute(
+        f"select distinct {sel} from {alias}.\"{table}\" "
+        f"where {expr} = {lit} and \"{cols[0]}\" is not null"
+    ).fetchall()
+    return sorted(tuple("" if v is None else str(v) for v in r) for r in rows)
+
+
+# ---------------------------------------------------------------- 覆盖区间（(d) 方案）
+
+#: 从**字节**解析覆盖区间的 prober 注册表（由规则 `cover_probe` 点名）。
+#: 为什么要 prober 而不是只信 `.meta.cover`：元数据是可以"撒谎"的（E-05 实测：
+#: `fundingRate.gz.meta` 写 `symbol=BTCUSDT`、载荷却是 `FILUSDT`）⇒ **字节 > 元数据**。
+#: 这里只做"从载荷读日期"，不写任何东西。
+_COVER_PROBE: dict = {}
+
+
+def probe_binance_json(payload: bytes) -> set | None:
+    """Binance 原样 JSON（klines / fundingRate / futures-data）→ 覆盖的 UTC 日集合。
+
+    形状：klines = `[[openTime, o, h, …], …]`；funding = `[{"fundingTime": ms, …}, …]`；
+    stats = `[{"timestamp": ms, …}, …]`；多分页合并后 = `[<页1>, <页2>, …]`。
+    递归走一遍，只认**带时间语义的毫秒数**（`>1e12` 的整数 / 首元素是 ms 的数组）。
+    """
+    try:
+        js = json.loads(payload.decode("utf-8", "replace"))
+    except Exception:                                            # noqa: BLE001
+        return None
+    from datetime import datetime as _dt, timezone as _tz
+    days: set = set()
+    _TIME_KEYS = ("openTime", "fundingTime", "timestamp", "time", "ts")
+
+    def _ms_to_day(v) -> str:
+        try:
+            n = int(v)
+        except Exception:                                        # noqa: BLE001
+            return ""
+        if n < 10 ** 12 or n > 10 ** 14:      # 不在这量级 ⇒ 不是毫秒时间戳（**不猜**）
+            return ""
+        return _dt.fromtimestamp(n / 1000.0, tz=_tz.utc).strftime("%Y-%m-%d")
+
+    def _walk(node):
+        if isinstance(node, dict):
+            for k in _TIME_KEYS:
+                if k in node:
+                    d = _ms_to_day(node[k])
+                    if d:
+                        days.add(d)
+            for v in node.values():
+                if isinstance(v, (dict, list)):
+                    _walk(v)
+        elif isinstance(node, list):
+            for x in node:
+                if isinstance(x, (dict, list)):
+                    _walk(x)
+                else:
+                    d = _ms_to_day(x)          # klines 行：首元素就是 openTime
+                    if d:
+                        days.add(d)
+                        break                      # 一行只取首元素，别把 o/h/l/v 也当时间
+    _walk(js)
+    return days or None
+
+
+def probe_fut_jsonp(payload: bytes) -> set | None:
+    """新浪 jsonp 合并容器 → 覆盖的**日历日**集合（bar 的 `d` 字段）。
+
+    形状：`[/*…*/var _t=([{"d":"2026-10-14 09:13:00",…}, …]);, …]`（6 个周期合并成一份）。
+    ⚠️ 这里是**日历日**，不是"夜盘归下一交易日"后的 `trading_day` —— 夜盘 21:00 之后的 bar
+    日历日 = 前一自然日、交易日 = 当日 ⇒ 判据比对时两者都要认（见 `covers_day` 的 fut 分支）。
+    """
+    import re as _re
+    try:
+        txt = payload.decode("utf-8", "replace")
+    except Exception:                                            # noqa: BLE001
+        return None
+    days: set = set()
+    for m in _re.finditer(r"var\s+_t=\((\[.*?\])\);", txt, _re.S):
+        try:
+            arr = json.loads(m.group(1))
+        except Exception:                                        # noqa: BLE001
+            continue
+        for bar in arr if isinstance(arr, list) else []:
+            if isinstance(bar, dict) and bar.get("d"):
+                days.add(str(bar["d"])[:10])
+    return days or None
+
+
+def probe_tencent_day(payload: bytes) -> set | None:
+    """腾讯 fqkline day 响应 → 覆盖的交易日集合（`data.<code>.day = [[日, …], …]`）。
+
+    形状：`{"code":0,"data":{"sh510300":{"day":[["2026-10-16","3.9",…], …],"qt":{…}}}}`；
+    qfq 响应里的键是 `qfqday`（两种都认）。
+    """
+    try:
+        js = json.loads(payload.decode("utf-8", "replace"))
+    except Exception:                                            # noqa: BLE001
+        return None
+    days: set = set()
+    node = js.get("data") if isinstance(js, dict) else None
+    if isinstance(node, dict):
+        for _code, blk in node.items():
+            if not isinstance(blk, dict):
+                continue
+            for key in ("day", "qfqday", "hfqday"):
+                for bar in (blk.get(key) or []):
+                    if isinstance(bar, list) and bar and isinstance(bar[0], str) \
+                            and len(bar[0]) >= 10:
+                        days.add(str(bar[0])[:10])
+    elif isinstance(js, list):                    # 退化形态：直接是 [[日,…],…]
+        for bar in js:
+            if isinstance(bar, list) and bar and isinstance(bar[0], str) \
+                    and len(bar[0]) >= 10:
+                days.add(str(bar[0])[:10])
+    return days or None
+
+
+_COVER_PROBE = {"binance_json": probe_binance_json,
+                "fut_jsonp": probe_fut_jsonp,
+                "tencent_day": probe_tencent_day}
+
+#: 覆盖取证一次跑最多解析多少份文件 —— **限量而非静默截断**：截断只影响"能证多少"，
+#: 不影响"要求什么"（没证到的仍按缺报红），并且会在读数里显式报 `cover_probe_truncated`。
+#: 定 20000 的依据（2026-10-18 实测）：crypto 侧最坏情况要证 (日×标的×周期) ≈ 2.2 万条，
+#: 覆盖它们的是 ~4.2 千份**不同**文件（按路径缓存 ⇒ 同一份只解一次）；实测
+#: 525 份 funding（0.5KB 级）≈ 3.4s、kline 各档 15KB~950KB，全量解析 ≈ 40~80s，
+#: 相对本域基线（~200s）可接受。**调高只影响速度，不影响任何判据口径**。
+COVER_PROBE_BUDGET = 20000
+
+_DIR_CACHE: dict = {}          # (domain, day) -> 该日目录下的正式文件名集合（去 .gz）
+_COVER_CACHE: dict = {}        # 文件绝对路径 -> (取证方式, 覆盖)；None = 解析不出
+_PROBE_STAT: dict = {"parses": 0, "budget_hit": 0}
+
+
+def dir_names(domain: str, day: str) -> set:
+    """某日目录里的**正式**文件名（不带 `.gz`）—— 有界列举 + 进程内缓存。
+
+    ⚠️ 缓存是**进程内**的：本判据自己从不写盘，所以一次运行内它总是最新；
+    但**同一进程里"写盘后再判"**（如 `--self-test`）必须 `_DIR_CACHE.clear()`，
+    否则会读到空目录（自检 ⑨ 实测踩到：清了才 3→2→0）。
+    """
+    key = (domain, day)
+    if key in _DIR_CACHE:
+        return _DIR_CACHE[key]
+    d = RAW.RAW_ROOT / domain / day
+    out: set = set()
+    if d.exists():
+        try:
+            for f in d.iterdir():
+                n = f.name
+                if n.endswith(".gz") and not n.endswith(".gz.patched"):
+                    out.add(n[:-3])
+        except OSError:
+            pass
+    _DIR_CACHE[key] = out
+    return out
+
+
+def _cover_of_file(domain: str, day: str, name: str, probe: str,
+                   allow_meta: bool = True):
+    """一份文件的覆盖取证 → `("bytes"|"meta", cover)`；取不到 → `None`。
+
+    顺序：① `cover_probe` 从**字节**解析（最硬）→ ② 退到 `.meta.cover`/参数推算（软）。
+    两者都有且**不相容**时计 `_PROBE_STAT["meta_conflict"]`（不许静默采信元数据）。
+
+    🔴 `allow_meta=False`（规则 `cover_meta_fallback`）= **只认字节**。为什么需要它：
+    有些源的"请求窗口"**不等于**"响应实际覆盖的窗口" —— 腾讯 fqkline 带 `count` 封顶
+    （`param=sh510300,day,2026-01-01,2026-10-18,800,bfq` 实际只回最近 800 根）⇒ 拿
+    `params` 推出来的区间会**大于**真实覆盖区间 ⇒ 那是一条**假绿**路径。
+    fut 同理（params 里压根没有日期，推不出，显式关掉更清楚）。
+    """
+    path = RAW.RAW_ROOT / domain / day / (name + ".gz")
+    # ⚠️ 缓存键必须**带上 `allow_meta`**：同一份文件在不同严格档下答案不同
+    #    （自检 ⑩b 实测：两条规则口径不同会互相当成缓存命中 ⇒ 假绿漏进来）。
+    ck = (str(path), bool(allow_meta))
+    if ck in _COVER_CACHE:
+        return _COVER_CACHE[ck]
+    got = None
+    fn = _COVER_PROBE.get(probe or "")
+    if fn is not None and _PROBE_STAT["parses"] < COVER_PROBE_BUDGET:
+        _PROBE_STAT["parses"] += 1
+        try:
+            payload = RAW._payload_of(path)
+        except Exception:                                        # noqa: BLE001
+            payload = None
+        if payload is not None:
+            try:
+                days = fn(payload)
+            except Exception:                                    # noqa: BLE001
+                days = None
+            if days:
+                got = ("bytes", {"days": sorted(days)})
+    elif fn is not None:
+        _PROBE_STAT["budget_hit"] += 1
+    meta = RAW.cover_of(domain, day, name)
+    if got and meta:
+        days = set(got[1].get("days") or [])
+        if days and meta.get("start") and meta.get("end"):
+            need = {d for d in days if meta["start"] <= d <= meta["end"]}
+            if not need:                       # 字节说覆盖、元数据说不覆盖 ⇒ 必须可见
+                _PROBE_STAT["meta_conflict"] = _PROBE_STAT.get("meta_conflict", 0) + 1
+    if not got and meta and allow_meta:
+        got = ("meta", {"start": meta.get("start", ""), "end": meta.get("end", ""),
+                        "days": meta.get("days")})
+    _COVER_CACHE[ck] = got
+    return got
+
+
+def covers_day(cover: dict, day: str, *, fut_like: bool = False) -> bool:
+    """`day` 是否被这份覆盖罩住。
+
+    ⚠️ `fut_like`（期货）：字节里是**日历日**，而判据问的是 `trading_day`；
+    夜盘（21:00~次日 02:30）归**下一交易日** ⇒ 日历日 `day-1` 的夜盘 bar 属于交易日 `day`。
+    因此期货接受 `{day-1, day}` 两个日历日中的任一个（**这是源侧口径，不是放宽**：
+    没有它，凡是"只有夜盘那半天"的合约都会被判成"字节不在"）。
+    """
+    days = cover.get("days")
+    if days:
+        want = {day}
+        if fut_like:
+            from datetime import date as _d, timedelta as _t
+            y, m, dd = (int(x) for x in day.split("-"))
+            want.add((_d(y, m, dd) - _t(days=1)).isoformat())
+        return any(d in want for d in days)
+    st, en = str(cover.get("start") or ""), str(cover.get("end") or "")
+    return bool(st) and st <= day <= (en or st)
+
+
+def cover_hit(domain: str, day: str, ident: str, rule: dict) -> dict | None:
+    """在**邻日目录**里找一份覆盖 `day` 的响应 → `{"dir","ident","evidence","cover"}`；找不到 None。
+
+    搜索窗口由规则给（`cover_back_days` / `cover_fwd_days`）；命中即返回（最近优先）。
+    ⚠️ **必须有取证**：prober 解析不出、`.meta` 也没有覆盖信息 ⇒ 不算命中（否则就是"没查"）。
+    """
+    if not rule.get("cover_semantics"):
+        return None
+    back = int(rule.get("cover_back_days") or 0)
+    fwd = int(rule.get("cover_fwd_days") or 0)
+    probe = str(rule.get("cover_probe") or "")
+    fut_like = domain == "fut"
+    days = raw_days_cached(domain)
+    # 搜索窗口 = [day−back, day+fwd]（`days` 有序 ⇒ 二分定位，别逐条比 2,500 个目录名 ——
+    # 实测：crypto 2.5 万条待判 × 2,500 个日目录 = 5400 万次比较，是这条判据的主要成本）。
+    import bisect as _bisect
+    lo_d = _shift(day, -back) if back else ""
+    hi_d = _shift(day, fwd) if fwd else ""
+    i0 = _bisect.bisect_left(days, lo_d) if lo_d else 0
+    i1 = _bisect.bisect_right(days, hi_d) if hi_d else len(days)
+    window = [d for d in days[i0:i1] if d != day]
+    cand: list[str] = []
+    if "*" in ident:
+        pref = ident.split("*")[0]
+        for d in window:
+            if _has_prefix(domain, d, pref):
+                cand.append(d)
+    else:
+        name = ident
+        for d in window:
+            if name in dir_names(domain, d):
+                cand.append(d)
+    # 近的目录优先（取证成本低、语义上更可能）
+    cand.sort(key=lambda d: abs((_ord(d) - _ord(day))))
+    for d in cand:
+        names = [ident] if "*" not in ident else sorted(
+            n for n in dir_names(domain, d) if n.startswith(ident.split("*")[0]))
+        for n in names:
+            got = _cover_of_file(domain, d, n, probe,
+                                 allow_meta=bool(rule.get("cover_meta_fallback", True)))
+            if not got:
+                continue
+            kind, cover = got
+            if covers_day(cover, day, fut_like=fut_like):
+                return {"dir": d, "ident": n, "evidence": kind,
+                        "cover": (f"{cover.get('start')}~{cover.get('end')}"
+                                  if not cover.get("days") else
+                                  f"{min(cover['days'])}~{max(cover['days'])}")}
+    return None
+
+
+def _has_prefix(domain: str, day: str, pref: str) -> bool:
+    return any(n.startswith(pref) for n in dir_names(domain, day))
+
+
+def _ord(day: str) -> int:
+    return int(day.replace("-", ""))
+
+
+def _shift(day: str, delta: int) -> str:
+    from datetime import date as _d, timedelta as _t
+    y, m, dd = (int(x) for x in day.split("-"))
+    return (_d(y, m, dd) + _t(days=delta)).isoformat()
+
+
 # ---------------------------------------------------------------- 判据
 
 def raw_days_of(domain: str) -> list[str]:
@@ -278,6 +595,21 @@ def raw_days_of(domain: str) -> list[str]:
     if not d.exists():
         return []
     return sorted(p.name for p in d.iterdir() if p.is_dir() and p.name != "_index")
+
+
+_RAWDAYS_CACHE: dict = {}
+
+
+def raw_days_cached(domain: str) -> list[str]:
+    """`raw_days_of` 的进程内缓存版（**覆盖取证**专用）。
+
+    为什么要缓存：`cover_hit` 每处理一个待判条目都要遍历"该域有哪些日目录"，
+    而 crypto 有 2,500+ 个日目录 ⇒ 逐条 `iterdir` 会变成 2.5 万次 × 2,500 项（实测口径见
+    `_wp_F.md` §④）。与 `dir_names` 同样的约定：**同进程内写盘后要清缓存**。
+    """
+    if domain not in _RAWDAYS_CACHE:
+        _RAWDAYS_CACHE[domain] = raw_days_of(domain)
+    return _RAWDAYS_CACHE[domain]
 
 
 def check_rw1(con, ledger: dict) -> dict:
@@ -338,7 +670,10 @@ def check_rw1(con, ledger: dict) -> dict:
         # ⚠️ 账本接受的日子仍被排除：账本记的是**日级**豁免（没有 ident 粒度），
         #    不放宽也不越权解释它。
         detail_missing: list[dict] = []
+        covered_elsewhere: list[dict] = []
+        ev_counts: dict = {}          # 取证方式 → 条数（**全量计数**，不受"例最多 50 条"限制）
         id_col = r.get("id_col", "symbol")
+        id_cols = list(r.get("id_cols") or ([id_col] if id_col else []))
         detail_days: list[str] = []
         n_ids_checked = 0
         truncated = False
@@ -346,15 +681,33 @@ def check_rw1(con, ledger: dict) -> dict:
             detail_days = [d for d in want_days if d in have and d not in accepted]
             truncated = len(detail_days) > DETAIL_DAY_LIMIT
             for d in detail_days[:DETAIL_DAY_LIMIT]:
-                try:
-                    ids = lake_idents_of_day(con, key, r["table"],
-                                             r.get("date_col", ""), d, id_col)
-                except Exception:  # noqa: BLE001
-                    ids = []
-                n_ids_checked += len(ids)
-                for i in ids:
-                    ident = r["ident_lag"].format(**{id_col: i, "ann_date": d,
-                                                     "pub_date": d, "date": d})
+                if len(id_cols) > 1:
+                    try:
+                        rows = lake_pairs_of_day(con, key, r["table"],
+                                                 r.get("date_col", ""), d, id_cols)
+                    except Exception:  # noqa: BLE001
+                        rows = []
+                    idents = []
+                    for tup in rows:
+                        kv = dict(zip(id_cols, tup))
+                        kv.setdefault("ann_date", d)
+                        kv.setdefault("pub_date", d)
+                        kv.setdefault("date", d)
+                        try:
+                            idents.append(r["ident_lag"].format(**kv))
+                        except (KeyError, IndexError):
+                            continue
+                else:
+                    try:
+                        ids = lake_idents_of_day(con, key, r["table"],
+                                                 r.get("date_col", ""), d, id_col)
+                    except Exception:  # noqa: BLE001
+                        ids = []
+                    idents = [r["ident_lag"].format(**{id_col: i, "ann_date": d,
+                                                       "pub_date": d, "date": d})
+                              for i in ids]
+                n_ids_checked += len(idents)
+                for ident in idents:
                     if "*" in ident:
                         pref = ident.split("*")[0]
                         dd = RAW.RAW_ROOT / domain / d
@@ -362,8 +715,23 @@ def check_rw1(con, ledger: dict) -> dict:
                                   for f in dd.iterdir()) if dd.exists() else False
                     else:
                         hit = RAW.has(domain, d, ident)
-                    if not hit:
-                        detail_missing.append({"date": d, "ident": ident})
+                    if hit:
+                        continue
+                    # 覆盖语义（老板拍板 (d)）：当日目录没有 ⇒ 找"覆盖这一天"的邻日响应，
+                    # 且**必须从字节/meta 取证**（`cover_hit` 无证不算命中）。
+                    ch = cover_hit(domain, d, ident, r) if r.get("cover_semantics") else None
+                    if ch:
+                        ev_counts[ch["evidence"]] = ev_counts.get(ch["evidence"], 0) + 1
+                        if len(covered_elsewhere) < 50:
+                            covered_elsewhere.append({
+                                "date": d, "ident": ident, "bytes_in": ch["dir"],
+                                "file": ch["ident"], "cover": ch["cover"],
+                                "evidence": ch["evidence"]})
+                        else:
+                            covered_elsewhere.append({"date": d, "ident": ident,
+                                                      "bytes_in": ch["dir"]})
+                        continue
+                    detail_missing.append({"date": d, "ident": ident})
 
         per_rule[name] = {
             "domain": domain, "table": r["table"], "since": since,
@@ -373,6 +741,14 @@ def check_rw1(con, ledger: dict) -> dict:
             "missing_detail": detail_missing[:50],
             "missing_detail_total": len(detail_missing),
             "detail_days": len(detail_days), "detail_days_truncated": truncated,
+            # 覆盖语义（(d)）：当日目录没有、但**有据证明**被邻日响应覆盖的条数。
+            # 它与 `missing_detail_total` **分开报**：一个是"真缺"，一个是"字节在别处"。
+            "covered_elsewhere": len(covered_elsewhere),
+            "covered_elsewhere_examples": covered_elsewhere[:50],
+            # 取证方式的全量计数（`bytes` = 真解析过载荷；`meta` = 只有元数据）——
+            # ⚠️ 不能从 examples 里数：examples 上限 50 条，会把 2497 条报成 50 条（实测踩到）。
+            "covered_evidence": dict(ev_counts),
+            "cover_semantics": bool(r.get("cover_semantics")),
             # 细判**实际查了多少个标识**（可观测性）：查 0 个而模板又带占位符 ⇒ 细判是空转的
             # （B-01 那一类"判据结构上跑不到"的早期信号 —— 数字摆在读数里，别靠人记得去查）。
             "detail_idents_checked": n_ids_checked,
@@ -527,7 +903,8 @@ def etf_check(con) -> dict:
     回看上限 `ETF_JUDGE_DAYS`，**截断会显式报出**（不静默少判）。
     """
     out: dict = {"since": "", "judged_days": 0, "codes_checked": 0, "missing_total": 0,
-                 "missing": [], "truncated": False, "skipped": ""}
+                 "missing": [], "truncated": False, "skipped": "",
+                 "covered_elsewhere": 0, "covered_examples": []}
     rule = next((r for r in RULES.RULES if r["name"] == "etf.day"), None)
     since = str((rule or {}).get("lake_since") or "")
     if rule and since == "@INIT":
@@ -565,13 +942,22 @@ def etf_check(con) -> dict:
         out["codes_checked"] += len(codes)
         if not codes:
             continue
-        dd = RAW.RAW_ROOT / "etf" / d
-        have = {f.name for f in dd.iterdir()} if dd.exists() else set()
         for c in sorted(codes):
-            if not any(n.startswith(f"{c}.day.") and n.endswith(".gz") for n in have):
-                out["missing_total"] += 1
-                if len(out["missing"]) < 50:
-                    out["missing"].append({"date": d, "ident": f"{c}.day.*"})
+            if _has_prefix("etf", d, f"{c}.day."):
+                continue
+            # 覆盖语义（(d)）：当日目录没有 ⇒ 找"覆盖这一天"的那次窗口响应（字节取证）。
+            ch = cover_hit("etf", d, f"{c}.day.*", rule or {})
+            if ch:
+                out["covered_elsewhere"] += 1
+                if len(out["covered_examples"]) < 20:
+                    out["covered_examples"].append(
+                        {"date": d, "ts_code": c, "bytes_in": ch["dir"],
+                         "file": ch["ident"], "cover": ch["cover"],
+                         "evidence": ch["evidence"]})
+                continue
+            out["missing_total"] += 1
+            if len(out["missing"]) < 50:
+                out["missing"].append({"date": d, "ident": f"{c}.day.*"})
     return out
 
 
@@ -764,8 +1150,16 @@ def _self_test() -> int:
             def fake_idents(con, key, table, date_col, day, id_col):
                 return fake_ids.get(day, [])
 
+            def fake_pairs(con, key, table, date_col, day, cols):
+                # 多列细判（`id_cols`，如 crypto.kline 的 symbol+freq）也要被这条负例覆盖 ——
+                # 只 fake 单列版会让"逐档对账"那段**结构上跑不到**（正是 B-01 那类失明）。
+                return [tuple([x] + ["9900"] * (len(cols) - 1))
+                        for x in fake_ids.get(day, [])]
+
             real_ids = _me.lake_idents_of_day
+            real_pairs = _me.lake_pairs_of_day
             _me.lake_idents_of_day = fake_idents
+            _me.lake_pairs_of_day = fake_pairs
             try:
                 r3 = _me.check_rw1(_FakeCon(), ledger)
                 n_detail = sum(v.get("missing_detail_total", 0) for v in r3.values())
@@ -782,10 +1176,12 @@ def _self_test() -> int:
                     tpl = _r.get("ident_lag") or ""
                     if _r.get("period_keyed") or not _r.get("key") or "{" not in tpl:
                         continue
-                    ic = _r.get("id_col") or "symbol"
+                    cols = list(_r.get("id_cols") or [_r.get("id_col") or "symbol"])
                     for _i in ("AAA", "BBB"):
-                        ident = tpl.format(**{ic: _i, "ann_date": d1, "pub_date": d1,
-                                              "date": d1}).replace("*", "9900")
+                        kv = {c: "9900" for c in cols}      # 非日派生列（如 freq）给个占位值
+                        kv[cols[0]] = _i
+                        kv.update({"ann_date": d1, "pub_date": d1, "date": d1})
+                        ident = tpl.format(**kv).replace("*", "9900")
                         RAW.write(_r["domain"], d1, ident, b'[["selftest"]]')
                 r4 = _me.check_rw1(_FakeCon(), ledger)
                 n_detail4 = sum(v.get("missing_detail_total", 0) for v in r4.values())
@@ -794,6 +1190,7 @@ def _self_test() -> int:
                 ok &= (n_detail4 == 0)
             finally:
                 _me.lake_idents_of_day = real_ids
+                _me.lake_pairs_of_day = real_pairs
 
             # ⑦ 日期归一化**按列类型**（B-01 的第二层盲区）：TIMESTAMP 列必须先去时间部分。
             #    负例化身：把 `_day_expr` 改回"按列名猜"（trade_time 不在名单里）⇒ 本项 FAIL。
@@ -842,9 +1239,13 @@ def _self_test() -> int:
             try:
                 e0 = _me.etf_check(_c2)
                 RAW.write("etf", "2026-10-19", "AAA.SH.day.bfq._._260", b'[["x"]]')
+                _me._DIR_CACHE.clear()
+                _me._RAWDAYS_CACHE.clear()
                 e1 = _me.etf_check(_c2)
                 RAW.write("etf", "2026-10-19", "BBB.SH.day.bfq._._260", b'[["x"]]')
                 RAW.write("etf", "2026-10-20", "AAA.SH.day.bfq._._260", b'[["x"]]')
+                _me._DIR_CACHE.clear()
+                _me._RAWDAYS_CACHE.clear()
                 e2 = _me.etf_check(_c2)
             finally:
                 _c2.close()
@@ -857,6 +1258,79 @@ def _self_test() -> int:
                   + (f"｜{e0['error'][:60]}" if e0.get("error") else "") + "：",
                   "OK" if good9 else "FAIL")
             ok &= bool(good9)
+
+            # ⑩ **覆盖语义**（(d)，2026-10-18 老板批）：当日目录没有文件、但邻日目录有一份
+            #    **字节能证明覆盖这一天**的响应 ⇒ 不算缺（计 `covered_elsewhere`）；
+            #    而**字节不能证明**（邻日文件里没有那天的 bar）⇒ 仍然判红。
+            #    负例化身：① 把 `cover_hit` 改成"目录里有同名文件就算覆盖"（不看字节）
+            #              ⇒ 第二半 FAIL；② 把 `cover_semantics` 摘掉 / prober 恒空
+            #              ⇒ 第一半 FAIL。
+            _fut_rule = {"name": "SELFTEST.fut", "domain": "fut", "key": "", "table": "",
+                         "ident_lag": "{symbol}", "cover_semantics": True,
+                         "cover_probe": "fut_jsonp", "cover_fwd_days": 30}
+            _dX = _me._shift(d1, +2)                # 响应落在**更晚**的目录（= 期货的归档语义）
+            RAW.write("fut", _dX, "SELF0.DCE",
+                      ('/*x*/var _t=([{"d":"%s 09:00:00","c":"1"}]);' % d1).encode("utf-8"))
+            RAW.write("fut", _dX, "SELF1.DCE",
+                      ('/*x*/var _t=([{"d":"%s 09:00:00","c":"1"}]);'
+                       % _me._shift(d1, -3)).encode("utf-8"))
+            _me._DIR_CACHE.clear()
+            _me._RAWDAYS_CACHE.clear()
+            _me._COVER_CACHE.clear()
+            hit_ok = _me.cover_hit("fut", d1, "SELF0.DCE", _fut_rule)
+            hit_no = _me.cover_hit("fut", d1, "SELF1.DCE", _fut_rule)
+            good10 = bool(hit_ok) and hit_ok.get("evidence") == "bytes" \
+                and hit_ok.get("dir") == _dX and not hit_no
+            print(f"  ⑩ 覆盖语义：邻日字节覆盖当日 ⇒ 认得（{bool(hit_ok)}，取证 "
+                  f"{(hit_ok or {}).get('evidence')}，在 {_dX}）／邻日字节**不**覆盖 ⇒ 不认"
+                  f"（{bool(hit_no)}）：",
+                  "OK" if good10 else "FAIL（前者=把「字节在别处」判成缺；后者=没取证就算齐）")
+            ok &= bool(good10)
+
+            # ⑩b **只认字节**（`cover_meta_fallback=False`）必须真的挡住"请求窗口 ≠ 实际覆盖"
+            #     那条假绿路径：造一份**字节解析不出**（html 错误页）但 `.meta.params` 里
+            #     明明写着窗口的文件 ⇒ 允许兜底时认（取证 meta）、禁止兜底时必须**不认**。
+            #     负例化身：把 `allow_meta` 写死 True ⇒ 后半 FAIL；写死 False ⇒ 前半 FAIL。
+            RAW.write("fut", _dX, "SELF2.DCE", b"<html>502 bad gateway</html>",
+                      params={"start": "2026-01-01", "end": _dX})
+            _me._DIR_CACHE.clear()
+            _me._RAWDAYS_CACHE.clear()
+            _me._COVER_CACHE.clear()
+            r_meta = dict(_fut_rule, cover_meta_fallback=True)
+            r_bytes = dict(_fut_rule, cover_meta_fallback=False)
+            h_meta = _me.cover_hit("fut", d1, "SELF2.DCE", r_meta)
+            h_bytes = _me.cover_hit("fut", d1, "SELF2.DCE", r_bytes)
+            good10b = bool(h_meta) and h_meta.get("evidence") == "meta" and not h_bytes
+            print(f"  ⑩b 只认字节：允许兜底时取证 {((h_meta or {}).get('evidence'))}"
+                  f"／禁止兜底时 {bool(h_bytes)}（必须 False）：",
+                  "OK" if good10b else "FAIL（假绿路径没被挡住）")
+            ok &= bool(good10b)
+
+            # ⑪ prober 三形态各认一种源的原样字节（认不出必须返回 None，**不猜**）
+            _b = (b'[[1791849600000,"1","1","1","1","1"],[1792108799000,"2","2","2","2","2"]]')
+            _f = ('var _t=([{"d":"2026-10-16","c":"1"},{"d":"2026-10-16 21:30:00","c":"2"}]);'
+                  ).encode("utf-8")
+            _t = (b'{"code":0,"data":{"sh510300":{"day":[["2026-10-16","3.9","3.9","3.9",'
+                  b'"3.9","100"]],"qt":{}}}}')
+            pb, pf, pt = (_me.probe_binance_json(_b), _me.probe_fut_jsonp(_f),
+                          _me.probe_tencent_day(_t))
+            good11 = (pb == {"2026-10-13", "2026-10-15"} and pf == {"2026-10-16"}
+                      and pt == {"2026-10-16"}
+                      and _me.probe_binance_json(b"not json") is None
+                      and _me.probe_fut_jsonp(b"<html>") is None
+                      and _me.probe_tencent_day(b"{}") is None)
+            print(f"  ⑪ 三个 prober（binance={sorted(pb or [])} / fut={sorted(pf or [])} / "
+                  f"tencent={sorted(pt or [])}；认不出=None）：", "OK" if good11 else "FAIL")
+            ok &= bool(good11)
+
+            # ⑫ 期货的**夜盘口径**：日历日 D-1 的夜盘 bar 属于交易日 D
+            #    （`covers_day(fut_like=True)`）—— 没有它，只有夜盘那半天的合约会被误判成缺。
+            cov_night = {"days": [_me._shift(d1, -1)]}
+            good12 = (_me.covers_day(cov_night, d1, fut_like=True)
+                      and not _me.covers_day(cov_night, d1, fut_like=False))
+            print(f"  ⑫ 期货夜盘归下一交易日（日历日 {_me._shift(d1, -1)} 罩得住交易日 {d1}）：",
+                  "OK" if good12 else "FAIL")
+            ok &= bool(good12)
         finally:
             _me.lake_days = real
     finally:
@@ -970,6 +1444,17 @@ def main(argv: list[str]) -> int:
         elif v.get("detail_days_truncated"):
             warns.append(f"RW-1 {name}：细判候选日超过 {DETAIL_DAY_LIMIT} 天已截断"
                          f"（detail_days={v.get('detail_days')}）—— 读数只覆盖最近这批")
+        # 覆盖语义（(d)）：**被邻日响应有据覆盖**的条数列为提示（不是 FAIL、也不是无声通过）——
+        # 老板 2026-10-18 批准："0 的依据必须是「字节就在邻日目录、覆盖区间对得上」"，
+        # 所以这条提示必须把**取证方式**（bytes=真解析过字节 / meta=只有元数据）报出来。
+        if v.get("covered_elsewhere"):
+            ev = v.get("covered_evidence") or {}
+            warn_ev = ("bytes" if set(ev) == {"bytes"} else
+                       "meta" if set(ev) == {"meta"} else str(ev))
+            warns.append(
+                f"RW-1 {name}：{v['covered_elsewhere']} 个 (交易日 × 标识) 的字节**在邻日目录**、"
+                f"覆盖区间对得上（取证 {warn_ev}）—— 不算缺；例："
+                f"{[(x.get('date'), x.get('ident'), x.get('bytes_in')) for x in (v.get('covered_elsewhere_examples') or [])[:2]]}")
     for dom, v in rw2.items():
         if v.get("bad"):
             fails.append(f"RW-2 {dom}：{len(v['bad'])} 份字节不符（例：{v['bad'][:2]}）")
@@ -1016,12 +1501,28 @@ def main(argv: list[str]) -> int:
 
     n_bad = sum(len(v.get("bad", [])) for v in rw2.values())
     n_checked = sum(v.get("checked", 0) for v in rw2.values())
+    n_covered = sum(int(v.get("covered_elsewhere") or 0) for v in rw1.values())
+    cover_stat = {"probes": _PROBE_STAT.get("parses", 0),
+                  "budget_hit": _PROBE_STAT.get("budget_hit", 0),
+                  "budget": COVER_PROBE_BUDGET,
+                  "meta_conflict": _PROBE_STAT.get("meta_conflict", 0),
+                  "covered_total": n_covered}
+    if cover_stat["budget_hit"]:
+        warns.append(
+            f"覆盖取证：达到解析上限 {COVER_PROBE_BUDGET} 份"
+            f"（还有 {cover_stat['budget_hit']} 次未取证）—— 那只是「没证到」，"
+            f"这些条目仍按缺报红，不放宽任何要求（要看完就提高上限重跑）")
+    if cover_stat["meta_conflict"]:
+        warns.append(f"覆盖取证：{cover_stat['meta_conflict']} 份的**字节与 .meta 说法冲突**"
+                     f"（字节能证明覆盖、元数据说不能）—— 以字节为准，但这是个信号："
+                     f"该域的 `.meta.cover` 不可信（E-05 那一类）")
 
     if as_json:
         print(json.dumps({"schema": 1, "ok": not fails,
                           "data": {"rw1": rw1, "rw2": rw2, "rw3": rw3,
                                    "rw1c_etf": etf, "ledger": str(LEDGER),
-                                   "ledger_stale": stale, "warns": warns},
+                                   "ledger_stale": stale, "cover_probe": cover_stat,
+                                   "warns": warns},
                           "error": {"code": "raw_gap", "message": "; ".join(fails)}
                           if fails else None}, ensure_ascii=False, default=str))
         return 0 if not fails else 1
@@ -1045,6 +1546,8 @@ def main(argv: list[str]) -> int:
               + (f" / 细判缺 {n_det:>5} 个（{v.get('detail_days', 0)} 天 / "
                  f"查 {v.get('detail_idents_checked', 0):,} 个标识）"
                  if v.get("detail_days") else "")
+              + (f" / **邻日有据覆盖 {v['covered_elsewhere']:,} 个**"
+                 if v.get("covered_elsewhere") else "")
               + (f"（已接受存量 {v['accepted_excluded']} 天）"
                  if v["accepted_excluded"] else ""))
         if n_det:

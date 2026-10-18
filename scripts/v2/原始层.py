@@ -31,6 +31,26 @@ lake 里的一切都是"源数据的字段映射结果"（列改名 / 列位映�
 为什么"覆盖"是对的：源可能对同日数据做**更正/补齐**（公告 partial 重跑自愈就是实例），
 原始层要留的是"**当前已知的源原样**"，不是"第一次看到的"。历史版本由快照承担。
 
+`.meta` 结构（**必须描述这一份载荷**，见下「不许撒谎」）
+=========================================================
+    {domain, date, ident, payload_sha256, payload_bytes, gz_bytes,
+     url, params, params_last, chunks[], chunks_n, cover{}, note, src_mtime, landed_at}
+
+- `chunks[]`：**逐分片**登记（`{index, url, params, sha256, bytes}`）——载荷 = 这些分片的
+  拼接（单分片时逐字节等于源响应；多分片时 `[<片1>,<片2>,…]`，见 `质检\原始层质检.py`）。
+  **不传 `chunks` 时自动补一条"整份载荷"的单分片记录** ⇒ `chunks` 永远存在且永远为真。
+- `params` = **首个分片**的请求参数（读作"这份文件是从哪次请求开始的"）；`params_last` = 末片。
+- `cover` = 这份载荷**覆盖哪些数据日**（`{start, end, days}`）；由调用方给（`cover=`）
+  或从 `params` 的 `startTime/endTime` 推（`cover_from_params`）。窗口制源（fut/index/etf/
+  crypto）的一个响应覆盖多日 ⇒ 判据靠它认「每个数据日都有**覆盖它**的响应」。
+
+🔴 **不许撒谎（E-05，2026-10-18 实测事故）**：`.meta.params` 曾经取的是"**本键首个请求**"的
+    参数（调用方自己记的），而载荷是"**同键最后一次写入**"的内容 ⇒ 实测
+    `raw\crypto\2026-10-18\fundingRate.gz.meta` 写 `symbol=BTCUSDT` 而载荷里是 `FILUSDT`
+    （更早一次是 `ARUSDT`）——**文件名对不上内容、且没有任何判据看得见**。
+    根因是"元数据由调用方按**进程级首次**记忆"，而现在改为**每次 `write` 收本次分片的参数**：
+    元数据描述的对象与载荷**逐次对齐**。任何"靠 `.meta` 记区间/记周期"的方案都以此为前置。
+
 **人工补丁（`.patched`）规矩**：源不可重拉、而库内值确有错时，允许写
 `<标识>.gz.patched`（同样是"想要的源字节"），**但必须**在 `patch()` 里写明
 `--reason` 与来源 —— 不许静默伪造原始层。读取侧用 `iter_stored()` 只看 `.gz`，
@@ -38,12 +58,16 @@ lake 里的一切都是"源数据的字段映射结果"（列改名 / 列位映�
 
 契约
 =====
-    write(domain, date, ident, payload, *, url="", params=None, note="") -> dict
+    write(domain, date, ident, payload, *, url="", params=None, note="",
+          mtime=None, chunks=None, cover=None) -> dict
     has(domain, date, ident) -> bool
     list_entries(domain, since=None, until=None) -> list[dict]     # 读索引
     verify(domain, *, limit=None) -> dict                          # 逐字节校验 sha256
     missing(domain, dates, idents=None) -> list[dict]              # 覆盖判据（补拉任务用）
     patch(domain, date, ident, payload, *, reason, source) -> dict
+    read_meta(domain, date, ident) -> dict                         # 该份文件的 .meta（诚实的那份）
+    cover_of(domain, date, ident) -> dict                          # 该份覆盖哪些数据日
+    cover_from_params(params) -> dict | None                       # 从请求参数推覆盖区间
 
 统一日志
 =========
@@ -115,12 +139,85 @@ def _sha256(b: bytes) -> str:
     return hashlib.sha256(b).hexdigest()
 
 
+def _join_chunks_selftest(parts: list[bytes]) -> bytes:
+    """自检用的"多分片拼接"（与 `_cryptosrc._join_chunks` 同形；本模块不 import 它）。"""
+    return b"[" + b",".join(parts) + b"]"
+
+
 def _day(value: str) -> str:
     """`2026-10-13` / `20261013` → 统一的 `2026-10-13`（目录/索引名用）。"""
     d = str(value).strip().replace("-", "")
     if len(d) != 8 or not d.isdigit():
         raise ValueError(f"日期格式应为 YYYY-MM-DD 或 YYYYMMDD，收到 {value!r}")
     return f"{d[:4]}-{d[4:6]}-{d[6:8]}"
+
+
+def _day_of_ms(ms) -> str:
+    """UTC 毫秒 → `YYYY-MM-DD`（**UTC 日**口径，与加密域全模块一致）。"""
+    import datetime as _dt
+    return _dt.datetime.fromtimestamp(int(ms) / 1000.0,
+                                      tz=_dt.timezone.utc).strftime("%Y-%m-%d")
+
+
+def _day_of_any(v) -> str:
+    """把"日期/时刻的各种形态"归一成 `YYYY-MM-DD`：ms 整数 / ISO 串 / `YYYYMMDD`。"""
+    if v is None:
+        return ""
+    s = str(v).strip()
+    if not s:
+        return ""
+    if s.isdigit() and len(s) >= 12:            # 毫秒时间戳
+        try:
+            return _day_of_ms(int(s))
+        except Exception:                       # noqa: BLE001
+            return ""
+    s = s.replace("/", "-")
+    if len(s) >= 10 and s[4] == "-" and s[7] == "-":
+        return s[:10]
+    d = s.replace("-", "")[:8]
+    return _day(d) if len(d) == 8 and d.isdigit() else ""
+
+
+def cover_from_params(params: dict | None) -> dict | None:
+    """从**请求参数**推这份响应的**数据日覆盖区间** → `{start, end, days}`（推不出返回 None）。
+
+    为什么放在这里（而不是各落地方各写一份）：覆盖区间是**原始层的元数据**，
+    而各域的参数名不同（Binance `startTime/endTime` 毫秒；腾讯 `param=<code>,day,<start>,<end>,<count>`
+    这类被落地方拼成字典）。这里只认**通用键**：`startTime/endTime/start/end/begin/until`
+    ＋ `*_ms` 形态；认不出就返回 None（**不猜**——猜出来的区间会让覆盖判据失去意义）。
+
+    ⚠️ 语义是"**这份载荷里可能出现的数据日范围**"（按请求区间上界估计），不是"逐条数过"。
+       判据侧对**字节可解析**的域优先用真实解析结果（见 `质检\原始层质检.py` 的 prober），
+       这里的结果只作兜底/交叉核对。
+    """
+    if not params:
+        return None
+    p = {str(k): v for k, v in params.items()}
+    lo = ""
+    hi = ""
+    for k in ("startTime", "start_time", "start", "begin", "from"):
+        if p.get(k) not in (None, ""):
+            lo = _day_of_any(p[k])
+            if lo:
+                break
+    for k in ("endTime", "end_time", "end", "until", "to"):
+        if p.get(k) not in (None, ""):
+            hi = _day_of_any(p[k])
+            if hi:
+                break
+    if not lo and not hi:
+        # 腾讯 fqkline 把窗口塞进 `param="sh510300,day,2026-01-01,2026-10-18,800,bfq"`
+        par = str(p.get("param") or "")
+        if par.count(",") >= 4:
+            parts = par.split(",")
+            lo = _day_of_any(parts[2]) or lo
+            hi = _day_of_any(parts[3]) or hi
+    if not lo and not hi:
+        return None
+    if lo and hi and hi < lo:
+        lo, hi = hi, lo
+    return {"start": lo or hi, "end": hi or lo}
+
 
 
 def _norm_ident(ident: str) -> str:
@@ -166,14 +263,94 @@ def _index_append(domain: str, date: str, rec: dict) -> None:
 
 # ---------------------------------------------------------------- 写
 
+def _chunks_sha_note() -> str:
+    return ("chunks 的 sha256/bytes 之和与载荷不符 ⇒ 元数据与载荷**不是同一批字节**"
+            "（调用方把别次请求的参数塞进来了，正是 E-05 那类「撒谎」）")
+
+
+def _chunk_docs(chunks: list[dict] | None, url: str, params: dict | None,
+                payload: bytes, cover=None) -> tuple[list[dict], dict | None]:
+    """把调用方给的逐分片元数据规范化；不给则补"整份载荷"的单分片记录。
+
+    返回 `(chunks, cover)`。`cover` 优先取调用方显式给的，否则按**首片参数**推
+    （`cover_from_params`）—— 推不出就是 `None`（判据侧会退到"读字节"）。
+    """
+    out: list[dict] = []
+    for i, c in enumerate(chunks or []):
+        c = dict(c or {})
+        p = dict(c.get("params") or {})
+        item = {"index": int(c.get("index", i)), "url": str(c.get("url", "") or ""),
+                "params": p}
+        if c.get("sha256"):
+            item["sha256"] = str(c["sha256"])
+        if c.get("bytes") is not None:
+            item["bytes"] = int(c["bytes"])
+        out.append(item)
+    if not out:
+        out = [{"index": 0, "url": str(url or ""), "params": dict(params or {}),
+                "sha256": _sha256(payload), "bytes": len(payload)}]
+    # 一致性守卫：分片登记的总字节必须等于载荷字节（防"元数据描述的是别的一批字节"）。
+    # ⚠️ 多分片时载荷是 `_join_chunks` 拼出来的容器（`[` + `]` + (n−1) 个 `,`），
+    #    框架字节要**算进去**，否则每份多分片的文件都会误报（首跑实测：1m 五页差 6 B）。
+    tot = sum(int(c["bytes"]) for c in out if c.get("bytes") is not None)
+    if any(c.get("bytes") is not None for c in out):
+        frame = 0 if len(out) <= 1 else len(out) + 1
+        if tot + frame != len(payload):
+            _note(f"⚠️ 原始层 {_chunks_sha_note()}：登记 {tot} B（+框架 {frame} B）"
+                  f"≠ 载荷 {len(payload)} B")
+    return out, _norm_cover(cover)
+
+
+def _norm_cover(cover) -> dict | None:
+    """规范化覆盖区间 → `{start, end, days|None, src}`。"""
+    if cover is None:
+        return None
+    if isinstance(cover, dict) and ("start" in cover or "end" in cover
+                                    or "days" in cover):
+        days = cover.get("days")
+        st = str(cover.get("start") or "")
+        en = str(cover.get("end") or "")
+        src = str(cover.get("src") or "caller")
+    elif isinstance(cover, (list, tuple, set)):
+        days = sorted({_day(d) for d in cover if d})
+        st, en, src = (days[0], days[-1], "caller") if days else ("", "", "caller")
+    else:
+        return None
+    if not st and not en and not days:
+        return None
+    doc: dict = {"start": st or (days[0] if days else ""),
+                 "end": en or (days[-1] if days else ""), "src": src}
+    if days:
+        doc["days"] = list(days)
+    return doc
+
+
+def _auto_cover(meta_chunks: list[dict]) -> dict | None:
+    """兜底覆盖：按**首片参数**推（推不出 → None）。语义见 `cover_from_params`。"""
+    for c in meta_chunks:
+        got = cover_from_params(c.get("params"))
+        if got:
+            got["src"] = "params"
+            return got
+    return None
+
+
 def write(domain: str, date: str, ident: str, payload: bytes, *,
           url: str = "", params: dict | None = None, note: str = "",
-          mtime: float | None = None) -> dict:
+          mtime: float | None = None,
+          chunks: list[dict] | None = None,
+          cover: dict | list | tuple | None = None) -> dict:
     """把**源原样字节**落进原始层。返回 {path, bytes, sha256, new, changed}。
 
     - `ident`：自然键（业务指定），最终文件名 = `<ident>.gz`（若未以 .gz 结尾）
     - 同 (域, 日, 标识) 重复写 ⇒ 覆盖（原子）；**内容未变则不追加索引行**
     - `payload` 严格等于源返回的字节（gzip 只是容器，`gunzip(f) == payload`）
+    - `chunks`：本次载荷的**逐分片**元数据（`{url, params, sha256, bytes}` 的列表，顺序 = 拼接顺序）。
+      **不传则自动补一条"整份载荷"的单分片** ⇒ `.meta.chunks` 恒存在且恒描述本载荷。
+      🔴 传它才是"元数据不撒谎"的关键：调用方**每次落盘**都要把**本次**分片的参数交进来，
+      不能拿"进程里第一次请求的参数"充数（E-05 事故，见模块头）。
+    - `cover`：本载荷**覆盖的数据日**：`{"start":…, "end":…, "days":[…]}` / `[日,…]` /
+      `(start, end)` / `{"start":…,"end":…}`；不给时按 `params` 用 `cover_from_params` 推。
     """
     ident = _norm_ident(ident)
     name = ident + ".gz"
@@ -181,6 +358,9 @@ def write(domain: str, date: str, ident: str, payload: bytes, *,
     payload = bytes(payload)
     sha = _sha256(payload)
     size = len(payload)
+    meta_chunks, cover_doc = _chunk_docs(chunks, url, params, payload, cover)
+    if cover_doc is None:
+        cover_doc = _auto_cover(meta_chunks)
 
     if not _enabled():
         _note(f"[raw:{domain}] 落盘开关关闭（{ENV_SWITCH}=0），跳过 {name}")
@@ -215,7 +395,11 @@ def write(domain: str, date: str, ident: str, payload: bytes, *,
     _atomic_write(path.with_name(path.name + ".meta"), json.dumps({
         "domain": domain, "date": str(date), "ident": ident,
         "payload_sha256": sha, "payload_bytes": size, "gz_bytes": len(blob),
-        "url": url, "params": params or {}, "note": note,
+        "url": url, "params": meta_chunks[0].get("params", {}),
+        "params_last": meta_chunks[-1].get("params", {}),
+        "chunks": meta_chunks, "chunks_n": len(meta_chunks),
+        "cover": cover_doc,
+        "note": note,
         "src_mtime": mt, "landed_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }, ensure_ascii=False, indent=1).encode("utf-8"))
 
@@ -268,6 +452,27 @@ def _read_meta(path: Path) -> dict:
         return json.loads(m.read_text(encoding="utf-8"))
     except Exception:  # noqa: BLE001
         return {}
+
+
+def read_meta(domain: str, date: str, ident: str) -> dict:
+    """读该份文件的 `.meta`（**描述这一份载荷**的那份，见模块头「不许撒谎」）。"""
+    p = _dir(domain, date) / (_norm_ident(ident) + ".gz")
+    return _read_meta(p)
+
+
+def cover_of(domain: str, date: str, ident: str) -> dict | None:
+    """该份文件**覆盖哪些数据日** → `{start, end, days?, src}`；读不出返回 None。
+
+    顺序：`.meta.cover`（写入时登记/推算的）→ 逐分片参数现推（老文件没有 cover 字段时的兜底）。
+    ⚠️ 这是"按元数据说话"的答案；判据对**字节可解析**的域还会独立从载荷解析一遍
+    （见 `质检\原始层质检.py` 的 prober），**字节 > 元数据**。
+    """
+    m = read_meta(domain, date, ident)
+    got = m.get("cover")
+    if isinstance(got, dict) and (got.get("start") or got.get("end") or got.get("days")):
+        return got
+    out = _auto_cover(list(m.get("chunks") or []) or [{"params": m.get("params") or {}}])
+    return out
 
 
 def _payload_of(path: Path) -> bytes:
@@ -513,6 +718,60 @@ def _self_test() -> int:
             print(f"  ⑩ 索引只在内容变化时追加（{n_idx} 行，期望 2）：",
                   "OK" if n_idx == 2 else "FAIL")
             ok &= n_idx == 2
+
+            # ⑪ 🔴 E-05：`.meta` 必须描述**这一次**写入的请求（不是"本键首个请求"）。
+            #    负例化身：让 write 记住"本进程第一次的 params"（= 事故当时的实现）⇒ 本项 FAIL。
+            #    实测事故：`fundingRate.gz.meta` 写 symbol=BTCUSDT、载荷里是 FILUSDT。
+            write("crypto", "2026-10-13", "LIE.funding", b'[{"symbol":"AAA"}]',
+                  params={"symbol": "AAA", "startTime": 1791849600000})
+            write("crypto", "2026-10-13", "LIE.funding", b'[{"symbol":"BBB"}]',
+                  params={"symbol": "BBB", "startTime": 1791849600000})
+            m_lie = read_meta("crypto", "2026-10-13", "LIE.funding")
+            honest = (m_lie.get("params", {}).get("symbol") == "BBB"
+                      and m_lie.get("params_last", {}).get("symbol") == "BBB")
+            print(f"  ⑪ .meta 描述的是**本次**写入（params.symbol="
+                  f"{m_lie.get('params', {}).get('symbol')!r}，载荷是 BBB）：",
+                  "OK" if honest else "FAIL（元数据描述的是别次请求 = E-05 撒谎）")
+            ok &= bool(honest)
+
+            # ⑫ 逐分片登记 + 覆盖区间：`.meta.chunks` 必须与载荷**同批**（含 join 框架字节）
+            _p12 = _join_chunks_selftest([b"[1]", b"[2]"])      # = b"[[1],[2]]"（9 B）
+            write("crypto", "2026-10-13", "CHUNK.klines.1m", _p12,
+                  chunks=[{"url": "u", "params": {"interval": "1m"},
+                           "sha256": _sha256(b"[1]"), "bytes": 3},
+                          {"url": "u", "params": {"interval": "1m"},
+                           "sha256": _sha256(b"[2]"), "bytes": 3}],
+                  cover=("2026-10-13", "2026-10-15"))
+            m_ck = read_meta("crypto", "2026-10-13", "CHUNK.klines.1m")
+            good12 = (m_ck.get("chunks_n") == 2 and len(m_ck.get("chunks") or []) == 2
+                      and sum(c.get("bytes", 0) for c in m_ck["chunks"]) + 3 == len(_p12)
+                      and (m_ck.get("cover") or {}).get("end") == "2026-10-15")
+            print(f"  ⑫ chunks 逐分片登记 + cover 入 meta（{m_ck.get('chunks_n')} 片 / "
+                  f"cover={(m_ck.get('cover') or {})}）：", "OK" if good12 else "FAIL")
+            ok &= bool(good12)
+
+            # ⑬ 分片字节与载荷**不符**时必须**可见告警**（防"元数据描述的是别批字节"静默通过）。
+            #    负例化身：删掉 `_chunk_docs` 里的一致性守卫 ⇒ 捕获不到告警 ⇒ 本项 FAIL。
+            import contextlib as _ctx
+            import io as _io
+            _buf = _io.StringIO()
+            with _ctx.redirect_stdout(_buf):
+                _ck, _ = _chunk_docs([{"params": {"a": 1}, "bytes": 1}], "", {}, b"12345")
+            warned = "不是同一批字节" in _buf.getvalue()
+            print("  ⑬ 分片字节与载荷不符 ⇒ 告警可见：", "OK" if warned else "FAIL")
+            ok &= bool(warned)
+
+            # ⑭ `cover_from_params` 认得猎 Binance/腾讯两种形态；认不出必须返回 None（**不猜**）
+            c_bin = cover_from_params({"startTime": 1791849600000,
+                                       "endTime": 1792108799000})
+            c_tx = cover_from_params({"param": "sh510300,day,2026-01-01,2026-10-18,800,bfq"})
+            c_no = cover_from_params({"freqs": "1m,5m"})
+            good13 = (c_bin and c_bin["start"] == "2026-10-13" and c_bin["end"] == "2026-10-15"
+                      and c_tx and c_tx["end"] == "2026-10-18" and c_no is None)
+            print(f"  ⑭ cover_from_params（binance={c_bin} / tencent_end="
+                  f"{(c_tx or {}).get('end')} / 认不出={c_no}）：",
+                  "OK" if good13 else "FAIL")
+            ok &= bool(good13)
         finally:
             RAW_ROOT = saved
     print("自检：" + ("PASS" if ok else "FAIL"))
@@ -554,4 +813,11 @@ def main(argv: list[str]) -> int:
 
 if __name__ == "__main__":
     import sys
+    # 🔴 GBK 控制台/计划任务下打印 ⑪ / ⑫ / ⇒ 会 UnicodeEncodeError 崩在**输出**上，
+    #    看起来像"脚本坏了"（已知陷阱 #14，2026-10-18 本文件的自检又踩一次）。
+    for _s in (sys.stdout, sys.stderr):
+        try:
+            _s.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:                                          # noqa: BLE001
+            pass
     sys.exit(main(sys.argv[1:]))

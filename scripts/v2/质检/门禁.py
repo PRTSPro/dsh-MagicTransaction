@@ -178,6 +178,22 @@ GATES = [
     ("未定义名检查", [str(ROOT / "scripts" / "v2" / "质检" / "未定义名检查.py"),
                   "--path", r"scripts\v2", "--path", r"apps\strategy"],
      str(ROOT), "symtable + 模块级绑定集对照（跳过 import */exec；宿主注入 np/pd 按契约放行）", True),
+    # 2026-10-18 新增：**第 50 域「模块级引用顺序」** —— 上一域的**顺序盲区**。
+    # 起因（当天实发事故）：`apps\live\config.py` 的三层迁移插入块把
+    #   `sys.path.insert(0, str(ROOT / "scripts" / "v2"))` 放在 `ROOT = Path(...)` **之前**
+    #   ⇒ 模块级 `NameError` ⇒ **实盘信号台整体不可导入**（`python -m live --help` 直接崩，
+    #   run/signals/report/doctor/freeze/reconcile 与 live 侧 34 个用例全跑不了），
+    #   而**门禁 48 域全绿**。两个原因叠加：① 顺序盲区（上一域只判"名字定义过没有"，
+    #   本形态 ROOT **确实**定义过，只是定义在后）；② 覆盖盲区（上一域的 `--path` 只到
+    #   `scripts\v2` + `apps\strategy`，`apps\live` 不在扫描面）。
+    # 本域同时补两件事：顺序感知（只判**无条件模块级**语句，分支/函数体/推导式一律不看 ⇒
+    # 零假红，实测全仓 247 文件 0 违规）+ 覆盖扩到 `apps\live`、`apps\sim_train`。
+    # 同族第一次：`复权因子xdxr.py` 的 `new_days` 潜伏 4 天首次执行即崩链（第 19 域的由来）。
+    ("模块级引用顺序（含自检）", [str(ROOT / "scripts" / "v2" / "质检" / "模块级引用顺序检查.py"),
+                      "--path", r"scripts\v2", "--path", r"apps\live",
+                      "--path", r"apps\strategy", "--path", r"apps\sim_train",
+                      "--with-self-test"],
+     str(ROOT), "声明/使用**顺序**：模块级执行语句引用了本模块后面才绑定的名字 ⇒ import 期即 NameError（9 例自证：事故形态必红，分支/函数体/推导式不误报）", True),
     # 2026-10-10 新增（第 21 域）：**因子组合层** —— 组合层能力全是可静默回退的（旗标消失/列丢失/
     # 尾部剔除不生效/中性化没真正交），其它域一个都不会红；本域含正反例（K1~K5）。
     ("因子组合层", [str(ROOT / "scripts" / "v2" / "质检" / "因子组合层.py")],

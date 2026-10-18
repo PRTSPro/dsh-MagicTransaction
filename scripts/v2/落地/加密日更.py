@@ -368,6 +368,30 @@ def contiguous_runs(days: list) -> list:
     return runs
 
 
+#: **逐日请求/逐日落盘**的切分上限（2026-10-18 老板拍板方案 (d)）。
+#: 段长 ≤ 这个天数 ⇒ 拆成**每天一次请求**，于是原始层的"数据日 == 目录日"，
+#: `原始层规则.py` 的 `crypto.kline` / `crypto.funding` 判据按当日目录就能对上（缺口自然归零）。
+#:
+#: 🔴 **为什么不是无条件逐日**（成本实测，别改成"永远逐日"）：
+#: 一个区间请求的**字节数不变**，但请求数会变成段长的倍数 —— 高频档尤其贵
+#: （1d：一次请求可罩 1500 天；30 天段逐日 = 30 倍请求）。按 `原始层规则.BACKFILL["crypto"]`
+#: 的 ② 条（`--freqs 1d,1h` + funding，预算 1300s）算：稳态每晚 525 只 × 3 ≈ 1575 次请求；
+#: 若"深回补段"（水落后 30 天）也逐日，同一晚变成 525×30×3 ≈ 47250 次请求 ⇒ **预算差 30 倍**，
+#: 后端标的会永远补不完（本域 2026-10-17 就出过"落后 12 天补不回来"的事故，DEF-20261017-03）。
+#: ⇒ 口径：**短段（日更主路径，实测通常 1~3 天）逐日**；**长段（深回补）一次宽请求**，
+#: 它的字节落在段起点目录、`.meta.cover` 记下覆盖区间，判据按"覆盖"认领（两条路都不丢字节）。
+#: ⚠️ 长段是**可数可见**的：`land_*` 的返回里 `chunked_wide` 就是"没能逐日落盘"的段数，
+#: 未知情的人看得见，不会误以为"所有数据都逐日落盘了"。
+RAW_PER_DAY_MAX_DAYS = 5
+
+
+def raw_day_runs(run: list, *, max_days: int = RAW_PER_DAY_MAX_DAYS) -> list:
+    """把一段连续日切成**请求单元**：短段逐日、长段整段（见 `RAW_PER_DAY_MAX_DAYS`）。"""
+    if len(run) <= max(1, int(max_days)):
+        return [[d] for d in run]
+    return [list(run)]
+
+
 def clip_rows(rows: list, s: datetime, e: datetime) -> list:
     """把取回的行裁剪到 **[s, e)**。
 
@@ -555,59 +579,70 @@ def onboard_date(con, symbol: str):
 
 
 def land_kline(con, http, symbol: str, freq: str, days: list, *, force: bool) -> dict:
-    """K 线：按**连续缺口区间**取数、一次删一次插（幂等；见 `contiguous_runs`）。"""
+    """K 线：按**连续缺口区间**取数、一次删一次插（幂等；见 `contiguous_runs`）。
+
+    2026-10-18（老板拍板 (d)）：区间再按 `raw_day_runs` 切成**逐日请求**
+    （短段）—— 原始层的"数据日 == 目录日"，判据不必再靠覆盖推断。
+    """
     done = logged_days(con, "kline", symbol, freq=freq)
     todo = [d for d in days if force or d not in done]
     ok = failed = deferred = row_total = 0
+    wide = 0
     for run in contiguous_runs(todo):
-        t = time.time()
-        s = datetime(run[0].year, run[0].month, run[0].day)
-        s_end = datetime(run[-1].year, run[-1].month, run[-1].day) + timedelta(days=1)
-        try:
-            rows = clip_rows(
-                CS.binance_klines(http, symbol, freq, s, s_end - timedelta(seconds=1),
-                                  market="um", limit=1500), s, s_end)
-            n = bulk_replace(con, "kline",
-                             "symbol=? AND freq=? AND ts>=? AND ts<?",
-                             [symbol, freq, s, s_end],
-                             [(symbol, freq) + r + ("binance",) for r in rows])
-            verify_rows(con, "kline", "symbol=? AND freq=? AND ts>=? AND ts<?",
-                        [symbol, freq, s, s_end], n)
-            ms = int((time.time() - t) * 1000)
-            # 批量记账（**不要**逐日 mark —— 2589 天会变成 5178 次事务，实测 3.2 分钟/标的）
-            # `rows` 传**逐日计数**（不是整段行数）：见 `mark_many` 的 CD-04 说明
-            # 🔴 2026-10-05 review CRYPTO-DATA-02：取回 0 行原样记 ok ⇒ logged_days 只认 ok
-            # ⇒ 瞬时空页/短页会被**永久冻结**（永不重取），而 C3 只能兜序列内整天缺口。
-            # 现口径：**上线日之后**的 0 行记 fail（下次重取 + C6 可见）；整段早于上线日
-            # （源侧本就没有）才记 ok。
-            status = "ok"
-            if not rows:
-                _ob = onboard_date(con, symbol)
-                if _ob is None or run[-1] >= _ob:
-                    status = "fail"
-                log(f"  kline {symbol} {freq} {run[0]}~{run[-1]} → 0 行（源无数据；"
-                    f"onboard={_ob} ⇒ 记账 {status}）")
-            mark_many(con, "kline", symbol, run, _per_day_counts(rows), status, ms, freq=freq)
-            row_total += n
-            if status == "ok":
-                ok += len(run)
-            else:
-                failed += len(run)
-        except CS.CryptoSourceError as ex:
-            ms = int((time.time() - t) * 1000)
-            if classify_source_error(ex) == "defer":
-                # 预算窗口切在这一段中间 ⇒ **本轮没真正尝试**，不记 fail（下一轮续跑）。
-                # 不写 mark 行是刻意的：import_log 只有 ok/fail 两种语义，塞第三种状态会污染
-                # `加密质检` C6（它按 fail 计数）与所有按"非 ok"计数的消费方。
-                log(f"  ⏱ kline {symbol} {freq} {run[0]}~{run[-1]} 超预算未跑（下轮续）")
-                deferred += len(run)
-            else:
-                # 失败日：逐日记 0（整段失败，没有"哪天多少行"可言）
-                mark_many(con, "kline", symbol, run, 0, "fail", ms, freq=freq)
-                log(f"  ✗ kline {symbol} {freq} {run[0]}~{run[-1]} 失败：{str(ex)[:140]}")
-                failed += len(run)
+        for unit in raw_day_runs(run):
+            if len(unit) > 1:
+                wide += 1
+            t = time.time()
+            s = datetime(unit[0].year, unit[0].month, unit[0].day)
+            s_end = datetime(unit[-1].year, unit[-1].month, unit[-1].day) + timedelta(days=1)
+            try:
+                rows = clip_rows(
+                    # `raw_key` **必须带周期**（E-04）：不带的话 8 档写同一个文件、只剩最后一档，
+                    # 且键要与规则 `crypto.kline` 的 ident_lag（`{symbol}.klines.{freq}`）逐字一致。
+                    CS.binance_klines(http, symbol, freq, s, s_end - timedelta(seconds=1),
+                                      market="um", limit=1500,
+                                      raw_key=f"{symbol}.klines.{freq}"), s, s_end)
+                n = bulk_replace(con, "kline",
+                                 "symbol=? AND freq=? AND ts>=? AND ts<?",
+                                 [symbol, freq, s, s_end],
+                                 [(symbol, freq) + r + ("binance",) for r in rows])
+                verify_rows(con, "kline", "symbol=? AND freq=? AND ts>=? AND ts<?",
+                            [symbol, freq, s, s_end], n)
+                ms = int((time.time() - t) * 1000)
+                # 批量记账（**不要**逐日 mark —— 2589 天会变成 5178 次事务，实测 3.2 分钟/标的）
+                # `rows` 传**逐日计数**（不是整段行数）：见 `mark_many` 的 CD-04 说明
+                # 🔴 2026-10-05 review CRYPTO-DATA-02：取回 0 行原样记 ok ⇒ logged_days 只认 ok
+                # ⇒ 瞬时空页/短页会被**永久冻结**（永不重取），而 C3 只能兜序列内整天缺口。
+                # 现口径：**上线日之后**的 0 行记 fail（下次重取 + C6 可见）；整段早于上线日
+                # （源侧本就没有）才记 ok。
+                status = "ok"
+                if not rows:
+                    _ob = onboard_date(con, symbol)
+                    if _ob is None or unit[-1] >= _ob:
+                        status = "fail"
+                    log(f"  kline {symbol} {freq} {unit[0]}~{unit[-1]} → 0 行（源无数据；"
+                        f"onboard={_ob} ⇒ 记账 {status}）")
+                mark_many(con, "kline", symbol, unit, _per_day_counts(rows), status, ms, freq=freq)
+                row_total += n
+                if status == "ok":
+                    ok += len(unit)
+                else:
+                    failed += len(unit)
+            except CS.CryptoSourceError as ex:
+                ms = int((time.time() - t) * 1000)
+                if classify_source_error(ex) == "defer":
+                    # 预算窗口切在这一段中间 ⇒ **本轮没真正尝试**，不记 fail（下一轮续跑）。
+                    # 不写 mark 行是刻意的：import_log 只有 ok/fail 两种语义，塞第三种状态会污染
+                    # `加密质检` C6（它按 fail 计数）与所有按"非 ok"计数的消费方。
+                    log(f"  ⏱ kline {symbol} {freq} {unit[0]}~{unit[-1]} 超预算未跑（下轮续）")
+                    deferred += len(unit)
+                else:
+                    # 失败日：逐日记 0（整段失败，没有"哪天多少行"可言）
+                    mark_many(con, "kline", symbol, unit, 0, "fail", ms, freq=freq)
+                    log(f"  ✗ kline {symbol} {freq} {unit[0]}~{unit[-1]} 失败：{str(ex)[:140]}")
+                    failed += len(unit)
     return {"ok": ok, "skipped": len(days) - len(todo), "failed": failed,
-            "deferred": deferred, "rows": row_total}
+            "deferred": deferred, "rows": row_total, "wide_chunks": wide}
 
 
 def per_symbol_todo_days(days: list, wm, *, lookback_days: int = FUNDING_LOOKBACK_DAYS,
@@ -709,42 +744,86 @@ def kline_gap_days(con, freq: str, lo, hi) -> dict:
         out.setdefault(sym, []).append(d)
     return out
 
+def funding_short_days(con, lo, hi) -> dict:
+    """算每个标的在 `[lo, hi]` 内**结算点数不足**的哪几天。返回 `{symbol: [date,…]}`。
+
+    🔴 为什么需要（2026-10-18，E-07）：`kline` 有 `kline_gap_days` 抓"中间洞"，**funding 没有**。
+    而 funding 有一种 kline 没有的形态：**日级有数据、点级缺条**。
+    实测 2026-10-16：4h 结算的 **310 只标的当天只有 5 个结算点**（00/04/08/12/16，**缺 20:00**）
+    —— 而"该标的×该日有 data"为真 ⇒ C3/C4/C7 **全绿**（日级判据结构上看不见）。
+    成因：`per_symbol_todo_days` 只按**日**补，当日一旦"有数据"水位就推进 ⇒ 缺的那一点永不回取。
+
+    口径（与 `质检\加密质检.py::c4b_funding_points` **同一口径**，两处必须一致）：
+    期望点数 = 该标的**近 14 天「日点数」的众数**。
+    不用「中位结算间隔推算」—— 交易所会改结算频率（实测 `COTIUSDT` 120 天中位 1h / 近期 4h、
+    `ONEUSDT` 14 天窗内仍有 1h 残留）⇒ 用间隔推期望会把它们误判成"每天该有 24 点"的假阳。
+    众数对频率切换鲁棒（稳定 4h ⇒ 众数 6），而"某天少一个点"仍抓得到（5 ≠ 6）。
+    ⚠️ 只算 `[lo, hi)`，**不含今天**（当日未走完）。
+    """
+    try:
+        rows = con.execute("""
+          WITH daily AS (
+            SELECT symbol, CAST(funding_time AS DATE) AS d, count(*) AS n
+            FROM funding WHERE CAST(funding_time AS DATE) >= ?
+            GROUP BY 1, 2),
+          exp AS (SELECT symbol, mode(n) AS want FROM daily GROUP BY 1)
+          SELECT d.symbol, d.d
+          FROM daily d JOIN exp e USING (symbol)
+          WHERE d.n < e.want AND d.d >= ? AND d.d <= ?
+        """, [lo - timedelta(days=14), lo, hi]).fetchall()
+    except Exception as e:                                   # noqa: BLE001
+        print(f"  ⚠️ 算 funding 点级缺口失败：{type(e).__name__}: {e} —— 本轮退回只看水位",
+              flush=True)
+        return {}
+    out: dict = {}
+    for sym, d in rows:
+        out.setdefault(sym, []).append(d)
+    return out
+
+
 def land_funding(con, http, symbol: str, days: list, *, force: bool) -> dict:
     """资金费：按连续缺口区间落库（每天 3 次结算：00/08/16 UTC）。
 
     资金费**不受 30 天限制**，可全历史回补（回测的资金费成本靠它）。
+    2026-10-18（老板拍板 (d)）：区间再按 `raw_day_runs` 切成**逐日请求**（短段），
+    原始层的"数据日 == 目录日"（`raw_key` 与规则 ident `{symbol}.funding` 逐字一致）。
     """
     done = logged_days(con, "funding", symbol)
     todo = [d for d in days if force or d not in done]
     ok = failed = deferred = row_total = 0
+    wide = 0
     for run in contiguous_runs(todo):
-        t = time.time()
-        s = datetime(run[0].year, run[0].month, run[0].day)
-        s_end = datetime(run[-1].year, run[-1].month, run[-1].day) + timedelta(days=1)
-        try:
-            rows = clip_rows(
-                CS.binance_funding(http, symbol, s, s_end - timedelta(seconds=1)), s, s_end)
-            n = bulk_replace(con, "funding", "symbol=? AND funding_time>=? AND funding_time<?",
-                             [symbol, s, s_end],
-                             [(symbol,) + r + ("binance",) for r in rows])
-            verify_rows(con, "funding", "symbol=? AND funding_time>=? AND funding_time<?",
-                        [symbol, s, s_end], n)
-            ms = int((time.time() - t) * 1000)
-            # 逐日真实行数（CD-04；原先记的是整段行数）
-            mark_many(con, "funding", symbol, run, _per_day_counts(rows), "ok", ms)
-            row_total += n
-            ok += len(run)
-        except CS.CryptoSourceError as ex:
-            ms = int((time.time() - t) * 1000)
-            if classify_source_error(ex) == "defer":
-                log(f"  ⏱ funding {symbol} {run[0]}~{run[-1]} 超预算未跑（下轮续）")
-                deferred += len(run)
-            else:
-                mark_many(con, "funding", symbol, run, 0, "fail", ms)
-                log(f"  ✗ funding {symbol} {run[0]}~{run[-1]} 失败：{str(ex)[:140]}")
-                failed += len(run)
+        for unit in raw_day_runs(run):
+            if len(unit) > 1:
+                wide += 1
+            t = time.time()
+            s = datetime(unit[0].year, unit[0].month, unit[0].day)
+            s_end = datetime(unit[-1].year, unit[-1].month, unit[-1].day) + timedelta(days=1)
+            try:
+                rows = clip_rows(
+                    CS.binance_funding(http, symbol, s, s_end - timedelta(seconds=1),
+                                       raw_key=f"{symbol}.funding"), s, s_end)
+                n = bulk_replace(con, "funding", "symbol=? AND funding_time>=? AND funding_time<?",
+                                 [symbol, s, s_end],
+                                 [(symbol,) + r + ("binance",) for r in rows])
+                verify_rows(con, "funding", "symbol=? AND funding_time>=? AND funding_time<?",
+                            [symbol, s, s_end], n)
+                ms = int((time.time() - t) * 1000)
+                # 逐日真实行数（CD-04；原先记的是整段行数）
+                mark_many(con, "funding", symbol, unit, _per_day_counts(rows), "ok", ms)
+                row_total += n
+                ok += len(unit)
+            except CS.CryptoSourceError as ex:
+                ms = int((time.time() - t) * 1000)
+                if classify_source_error(ex) == "defer":
+                    log(f"  ⏱ funding {symbol} {unit[0]}~{unit[-1]} 超预算未跑（下轮续）")
+                    deferred += len(unit)
+                else:
+                    mark_many(con, "funding", symbol, unit, 0, "fail", ms)
+                    log(f"  ✗ funding {symbol} {unit[0]}~{unit[-1]} 失败：{str(ex)[:140]}")
+                    failed += len(unit)
     return {"ok": ok, "skipped": len(days) - len(todo), "failed": failed,
-            "deferred": deferred, "rows": row_total}
+            "deferred": deferred, "rows": row_total, "wide_chunks": wide}
 
 
 def land_recent_stats(con, http, symbol: str, days: list, *, datasets: tuple) -> dict:
@@ -1437,6 +1516,40 @@ def self_test() -> int:
         print("  ✗ 空输入应给空块表")
     else:
         print("  ✓ 空输入给空块表（不造空块）")
+
+    # ---- 逐日请求/逐日落盘（2026-10-18 老板拍板 (d)）----
+    # 判据：**短段逐日**（原始层"数据日 == 目录日"，判据按当日目录就能对上）；
+    #       **长段整段**（深回补：逐日会把请求数放大到段长倍，见 RAW_PER_DAY_MAX_DAYS 注释）。
+    # 能变红的点：把 `raw_day_runs` 改成恒 `[run]`（= 修前的行为）⇒ 前两条立刻 FAIL。
+    _short = [_date(2026, 10, 14) + timedelta(days=i) for i in range(3)]
+    _u = raw_day_runs(_short)
+    if _u != [[d] for d in _short]:
+        ok = False
+        print(f"  ✗ 3 天段必须逐日切成 3 个单元，实得 {[[str(x) for x in u] for u in _u]}")
+    else:
+        print("  ✓ 短段（3 天）逐日切成 3 个请求单元（逐日落盘）")
+    _long = [_date(2026, 9, 1) + timedelta(days=i) for i in range(30)]
+    _u2 = raw_day_runs(_long)
+    if _u2 != [_long]:
+        ok = False
+        print(f"  ✗ 30 天段应保持**一次**宽请求（否则请求数 ×30），实得 {len(_u2)} 个单元")
+    else:
+        print(f"  ✓ 长段（30 天）保持 1 个宽请求单元（请求数不变；"
+              f"字节落段起点 + .meta.cover 记区间，判据按覆盖认领）")
+    # 边界：恰好 = 上限天数 ⇒ 逐日；超过 1 天 ⇒ 整段（口径必须写在注释里、可复现）
+    _bd = [_date(2026, 10, 1) + timedelta(days=i)
+           for i in range(int(RAW_PER_DAY_MAX_DAYS))]
+    if len(raw_day_runs(_bd)) != int(RAW_PER_DAY_MAX_DAYS) \
+            or len(raw_day_runs(_bd + [_bd[-1] + timedelta(days=1)])) != 1:
+        ok = False
+        print(f"  ✗ 边界口径不对：上限 {RAW_PER_DAY_MAX_DAYS} 天应逐日、超过应整段")
+    else:
+        print(f"  ✓ 边界口径：≤{RAW_PER_DAY_MAX_DAYS} 天逐日、超过整段")
+    if raw_day_runs([]) != []:
+        ok = False
+        print("  ✗ 空输入应给空单元表")
+    else:
+        print("  ✓ 空输入给空单元表")
     try:
         _backfill_chunks(_days, 0)
         ok = False
@@ -1845,7 +1958,24 @@ def main(argv: list) -> int:
                     _key[s] = min(_c, default=None)
             else:
                 _wm = watermarks(con, ds)
-                _key = {s: _wm.get(s) for s in symbols}
+                # 🔴 2026-10-18（E-07）：funding 的**点级**中间洞 —— 结算频率因币而异，
+                #    不能像 kline 那样"每天必有"，但同一标的「某天少了一个结算点」是能判的。
+                #    实测 10-16 有 310 只 4h 标的只有 5 个点（缺 20:00），而**日级判据全绿**。
+                _fshort: dict = {}
+                if ds == "funding":
+                    _fs_lo = days[-1] - timedelta(days=int(FUNDING_LOOKBACK_DAYS))
+                    _fshort = funding_short_days(con, _fs_lo, days[-1])
+                    _n_fs = sum(len(v) for v in _fshort.values())
+                    if _n_fs:
+                        log(f"[funding] 点级中间洞：{_n_fs} 个（标的×日，窗口 {_fs_lo}~{days[-1]}）")
+                _key = {}
+                for s in symbols:
+                    _c = []
+                    if _wm.get(s):
+                        _c.append(_wm[s])
+                    if _fshort.get(s):
+                        _c.append(min(_fshort[s]))
+                    _key[s] = min(_c, default=None)
             _ordered = sort_by_watermark([(s, _key.get(s)) for s in symbols])
             log(f"[{ds}] 按水位排序（Q9）：最落后在首位 = {_ordered[0]}")
             for i_sym, sym in enumerate(_ordered):
@@ -1866,9 +1996,12 @@ def main(argv: list) -> int:
                         for k in ("ok", "skipped", "failed", "deferred", "rows"):
                             agg[k] += r.get(k, 0)
                 elif ds == "funding":
-                    # 同上（资金费独立水位；它不受 30 天限制，可全历史）
+                    # 同上（资金费独立水位；它不受 30 天限制，可全历史）。
+                    # 🔴 2026-10-18（E-07）：`gaps=` 传**点级**中间洞 —— 不然"某天少一个结算点"
+                    #    的标的日级已"有数据"、水位已推进 ⇒ 永远不会被回取（实测 310 点）。
                     r = land_funding(con, http, sym,
-                                     per_symbol_todo_days(days, _wm.get(sym)),
+                                     per_symbol_todo_days(days, _wm.get(sym),
+                                                          gaps=_fshort.get(sym)),
                                      force=force_all)
                     for k in ("ok", "skipped", "failed", "deferred", "rows"):
                         agg[k] += r.get(k, 0)

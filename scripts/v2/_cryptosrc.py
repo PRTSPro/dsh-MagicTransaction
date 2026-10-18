@@ -180,6 +180,15 @@ def now_utc() -> datetime:
 _RAW_BUF: dict[tuple[str, int], bytes] = {}
 _RAW_SEQ: dict[str, int] = {}
 
+#: 🔴 **逐分片元数据**：`(key, 分片序号) -> {url, params, sha256, bytes}`（与 `_RAW_BUF` 同键）。
+#: 为什么**按分片**记而不是"按键记第一个"（E-05，2026-10-18 实测事故）：原先记的是"本进程里
+#: 该键**第一次**请求的参数"，而文件里装的是"该键**最后一次**写入的字节" ⇒ 元数据与载荷
+#: 对不上：实测 `raw\crypto\2026-10-18\fundingRate.gz.meta` 写 `symbol=BTCUSDT`，载荷却是
+#: `FILUSDT`（更早一次 `ARUSDT`）。**任何靠 `.meta` 记覆盖区间/记周期的方案都会建在这上面**
+#: ⇒ 必须让"元数据描述的对象"与"这一份载荷"严格同一批。这里把它做成**模块级**（与
+#: `_RAW_BUF` 同生命周期）而不是实例属性：多个 `HttpClient` 交错时也不会串味。
+_RAW_CMETA: dict[tuple[str, int], dict] = {}
+
 #: 未设 `raw_key` 而回落到 URL 末段的**次数**（键 → 次数）。
 #: 🔴 这个计数存在的理由（包 E，2026-10-18 实测事故）：回落键是**端点级**的
 #: （`fundingRate` / `klines` …），而一次日更要跑 525 只标的 × 8 个周期 ⇒ 同一端点下
@@ -272,7 +281,8 @@ class HttpClient:
         self.raw_written = 0                  # 暂存的**分片数**（= HTTP 响应份数）
         self.raw_files = 0                     # 实际**落盘文件数**（多分片合并后）
         self.raw_failed = 0
-        self._raw_first_meta: dict[str, dict] = {}   # 键 → 首个请求的 url/params
+        # ⚠️ 逐分片元数据在**模块级** `_RAW_CMETA`（与 `_RAW_BUF` 同键同生命周期）——
+        #    原先这里是 `self._raw_first_meta`（实例属性 + 只记首个请求）⇒ E-05 撒谎的根因。
         s = requests.Session()
         s.trust_env = False                             # 不读环境变量/注册表代理
         s.headers.update({"User-Agent": "A-data-crypto/1.0"})
@@ -376,10 +386,13 @@ class HttpClient:
                                    separators=(",", ":")).encode("utf-8")
             if key not in _RAW_SEQ:
                 _RAW_SEQ[key] = 0
-                if key not in self._raw_first_meta:
-                    self._raw_first_meta[key] = {"url": url, "params": dict(params or {})}
-            _RAW_BUF[(key, _RAW_SEQ[key])] = payload
-            _RAW_SEQ[key] += 1
+            seq = _RAW_SEQ[key]
+            # 逐分片登记本次请求的 url/params（**不是**"本键首个请求"）——E-05 的修法：
+            # 元数据与载荷靠**同一个 (key, seq)** 绑定，落盘时按 seq 顺序一并交给 `原始层.write`。
+            _RAW_CMETA[(key, seq)] = {"index": seq, "url": url, "params": dict(params or {}),
+                                      "sha256": _sha256_bytes(payload), "bytes": len(payload)}
+            _RAW_BUF[(key, seq)] = payload
+            _RAW_SEQ[key] = seq + 1
             self.raw_written += 1
         except Exception as e:  # noqa: BLE001
             self.raw_failed += 1
@@ -390,25 +403,32 @@ class HttpClient:
         """把本实例**本次作用域**攒下的分片合并落盘（同键多分片 → JSON 数组）。
 
         返回 {落盘份数, 分片数}。失败计入 `raw_failed`，不抛（不阻断取数）。
+
+        🔴 E-05：随载荷一起交出**这次**各分片的 url/params（`chunks=`）与**覆盖区间**
+        （`cover=`，由各分片请求区间取并集推）—— `.meta` 从此描述的就是这一份载荷本身。
         """
         if not self.raw_domain or not self.raw_failed and not _RAW_BUF:
             return {"files": 0, "chunks": 0}
         keys = {k for (k, _s) in _RAW_BUF}
         files = chunks = 0
         for key in sorted(keys):
-            parts = [_RAW_BUF.pop((key, i)) for i in sorted(
-                s for (k, s) in _RAW_BUF if k == key)]
+            seqs = sorted(s for (k, s) in _RAW_BUF if k == key)
+            parts = [_RAW_BUF.pop((key, i)) for i in seqs]
+            metas = [_RAW_CMETA.pop((key, i), None) for i in seqs]
+            metas = [m for m in metas if m]
             if not parts:
                 continue
             chunks += len(parts)
             payload = parts[0] if len(parts) == 1 else _join_chunks(parts)
-            meta = self._raw_first_meta.get(key, {})
+            first = metas[0] if metas else {}
             try:
                 import 原始层 as _R
                 # ⚠️ 归到**数据日期**（请求区间起点），不是运行日 —— 否则多天补拉会互相覆盖
-                day = self.raw_date or _raw_day_of(meta.get("params"))
+                day = self.raw_date or _raw_day_of(first.get("params"))
                 res = _R.write(self.raw_domain, day, key, payload,
-                               url=meta.get("url", ""), params=meta.get("params"),
+                               url=first.get("url", ""), params=first.get("params"),
+                               chunks=metas or None,
+                               cover=_cover_of_chunks(metas),
                                note=("http-bytes" if len(parts) == 1
                                      else f"http-bytes x{len(parts)}chunks"))
                 if not res.get("error") and not res.get("skipped"):
@@ -430,6 +450,37 @@ def _join_chunks(parts: list[bytes]) -> bytes:
     形状：`[<页1 原文>,<页2 原文>,…]` —— 单分片时不拼（保持与源逐字节一致）。
     """
     return b"[" + b",".join(parts) + b"]"
+
+
+def _sha256_bytes(b: bytes) -> str:
+    import hashlib as _h
+    return _h.sha256(bytes(b)).hexdigest()
+
+
+def _cover_of_chunks(metas: list[dict]) -> dict | None:
+    """各分片请求区间的**并集** → 这份载荷覆盖的数据日 `{start, end, src:"chunks"}`。
+
+    为什么要并集：一份文件可能由多页拼成（Binance 1m × 多日 = 多页），每页各带一个请求区间；
+    覆盖判据要回答的是"**这份文件里有没有 D 那天的字节**" ⇒ 取并集才是它的语义。
+    认不出（无时间参数）⇒ 返回 None，`原始层.write` 会退到"按首片参数推"，推不出就不写 cover。
+    """
+    import 原始层 as _R
+    los, his, days = [], [], set()
+    for m in metas or []:
+        got = _R.cover_from_params(m.get("params"))
+        if not got:
+            continue
+        if got.get("start"):
+            los.append(got["start"])
+        if got.get("end"):
+            his.append(got["end"])
+    if not los and not his:
+        return None
+    out = {"start": min(los) if los else min(his), "end": max(his) if his else max(los),
+           "src": "chunks"}
+    if days:
+        out["days"] = sorted(days)
+    return out
 
 
 @contextmanager
@@ -608,7 +659,7 @@ def parse_exchange_info(raw: dict) -> list[tuple]:
 def _page_binance_klines(http: HttpClient, base: str, path: str, symbol: str,
                          interval: str, start_ms: int, end_ms: int, *,
                          limit: int = 1000, label: str = "",
-                         raw_key: str = "klines") -> list[tuple]:
+                         raw_key: str = "") -> list[tuple]:
     """Binance K 线分页（前向游标：用上一页最后一根的 openTime + 周期 推进）。
 
     「取不满即 fail fast」：翻到 MAX_PAGES 而末根仍早于 `end_ms - 周期` → 抛错。
@@ -654,8 +705,18 @@ def binance_klines(http: HttpClient, symbol: str, interval: str,
 
     合约单页上限 1500，现货 1000 —— 这里统一按调用方给的 limit 走（缺省给现货的安全值）。
 
-    `raw_key`：原始层分组键（缺省 `klines`）——**同一标的的多个分页会写进同一份原始文件**，
-    从而可逐字节还原整个响应序列（不要传每页不同的键，否则会碎片化）。
+    `raw_key`：原始层分组键（缺省 `{symbol}.klines.{interval}`）——**必须带周期**，
+    同一标的的多个分页会写进同一份原始文件，从而可逐字节还原整个响应序列
+    （不要传每页不同的键，否则会碎片化）。
+
+    🔴 **这里曾是一个真·数据丢失 bug**（E-04，2026-10-18 修）：缺省键曾是 `{symbol}.klines`
+    —— **不含周期**。而日更对同一标的要跑 8 档（1m/5m/15m/30m/1h/4h/8h/1d），
+    `for f in freqs: land_kline(...)` ⇒ **8 份响应依次写同一个文件**，后一档把前一档顶掉：
+    每 (标的×日) 只剩**最后一次写入那一档**的字节，**7/8 字节丢失**，而文件数看起来完全正常
+    （每标的一份）。实测 2026-10-14 的 178 份 `*.klines` 全是 `interval=1m`、
+    10-16 的 525 份是 `{15m:67, 1m:382, 1d:76}` —— 只有读 `.meta` 才看得出剩下的是哪一档。
+    ⇒ 键必须**逐字对齐** `scripts\\v2\\原始层规则.py` 里 `crypto.kline` 的 `ident_lag`
+    （= `{symbol}.klines.{freq}`）：判据是拿 lake 的 (UTC 日 × 标的 × 周期) 去这个 ident 上找文件。
     """
     if interval not in BINANCE_INTERVALS:
         raise CryptoSourceError(
@@ -671,7 +732,7 @@ def binance_klines(http: HttpClient, symbol: str, interval: str,
         raise CryptoSourceError("start/end 不可为空")
     return _page_binance_klines(http, base, path, symbol, interval, s_ms, e_ms,
                                 limit=limit, label=f"{market}:{symbol}",
-                                raw_key=raw_key or f"{symbol}.klines")
+                                raw_key=raw_key or f"{symbol}.klines.{interval}")
 
 
 def okx_candles(http: HttpClient, inst_id: str, bar: str,
@@ -960,8 +1021,12 @@ class _FakeSession:
         return _FakeResp(body)
 
 
-def _rule_idents(symbol: str) -> set[str]:
-    """把 `原始层规则.RULES` 里 crypto 域的 ident 模板渲染成本次自检的标的形态。"""
+def _rule_idents(symbol: str, freq: str = "1m") -> set[str]:
+    """把 `原始层规则.RULES` 里 crypto 域的 ident 模板渲染成本次自检的形态。
+
+    `{symbol}` 与 `{freq}` 两个占位符都要能渲染（`crypto.kline` 的 ident 是
+    `{symbol}.klines.{freq}` —— E-04 修完后**逐档**对账，不是每标的一份）。
+    """
     out: set[str] = set()
     try:
         import 原始层规则 as _RR
@@ -975,7 +1040,7 @@ def _rule_idents(symbol: str) -> set[str]:
         if "{" not in lag:
             continue
         try:
-            out.add(lag.format(symbol=symbol))
+            out.add(lag.format(symbol=symbol, freq=freq))
         except (KeyError, IndexError):
             continue
     return out
@@ -1044,28 +1109,72 @@ def _self_test() -> int:
 
             # ---- ④ 文件名与 `原始层规则.py` 的 ident 口径一致（别只改一边）
             ids = _rule_idents(A)
-            aligned = {f"{A}.funding", f"{A}.klines"} <= ids if ids else True
-            print(f"  ④ 规则表 ident 含 {{symbol}}.funding / .klines（{sorted(ids)}）：",
+            aligned = {f"{A}.funding", f"{A}.klines.1m"} <= ids if ids else True
+            print(f"  ④ 规则表 ident 含 {{symbol}}.funding / .klines.{{freq}}（{sorted(ids)}）：",
                   "OK" if aligned else "FAIL —— 代码与规则表口径已漂移")
             ok &= bool(aligned)
 
-            # ---- ⑤ kline：文件名同样按规则；并**暴露**"多周期同键互相覆盖"这一未修缺陷
+            # ---- ⑤ kline：**逐档各落一份**（E-04）。修前（键不含周期）这里是 FAIL：
+            #         1m/15m 两份响应共用一个键 ⇒ 只剩最后写入那一档，另一档字节**静默丢失**。
+            #         负例化身：把 `binance_klines` 的缺省键改回 `{symbol}.klines` ⇒ 本项 FAIL。
             bars = [[1791849600000, "1", "1", "1", "1", "1", 1791849659999, "1", 1,
                      "1", "1", "0"]]
+            bars15 = [[1791849600000, "2", "2", "2", "2", "2", 1791849659999, "2", 2,
+                       "2", "2", "0"]]
             http2 = HttpClient(pause=0.0, budget_s=60.0, proxy="", raw_domain=RAW_DOMAIN)
             http2._s = _FakeSession({f"{A}|1m": json.dumps(bars).encode(),
-                                     f"{A}|15m": json.dumps(bars).encode()})
+                                     f"{A}|15m": json.dumps(bars15).encode()})
             for iv in ("1m", "15m"):
                 binance_klines(http2, A, iv, "2026-10-13", "2026-10-13 23:59:59")
-            kf2 = _files_in(_R.RAW_ROOT / RAW_DOMAIN / "2026-10-13")
-            one = f"{A}.klines" in kf2
-            print(f"  ⑤ kline 文件名 = {{symbol}}.klines（与规则一致）：", "OK" if one else "FAIL")
-            ok &= one
-            meta = json.loads((_R.RAW_ROOT / RAW_DOMAIN / "2026-10-13"
-                               / f"{A}.klines.gz.meta").read_text(encoding="utf-8"))
-            print(f"     ⚠️ 已知未修缺陷 E-04：1m/15m 两份响应共用一个键 ⇒ 文件里只剩 "
-                  f"interval={meta.get('params', {}).get('interval')!r} 那一份"
-                  f"（另一份字节已丢；修法需改规则 ident，见 _wp_E.md ②）")
+            got2 = _files_in(_R.RAW_ROOT / RAW_DOMAIN / "2026-10-13")
+            want2 = {f"{A}.klines.1m", f"{A}.klines.15m"}
+            hit2 = want2 <= got2
+            print(f"  ⑤ kline **逐档各落一份**（{sorted(x for x in got2 if 'klines' in x)}）：",
+                  "OK" if hit2 else f"FAIL —— 缺 {sorted(want2 - got2)}（多档同键互相覆盖）")
+            ok &= hit2
+            if hit2:                                     # 内容必须是**各自那档**的字节
+                own = {}
+                for iv, pay in (("1m", bars), ("15m", bars15)):
+                    body = _R.read(RAW_DOMAIN, "2026-10-13", f"{A}.klines.{iv}") or b""
+                    try:
+                        own[iv] = json.loads(body)[0][5] == pay[0][5]
+                    except Exception:                    # noqa: BLE001
+                        own[iv] = False
+                good5 = all(own.values())
+                print(f"     · 每档文件内含**自己那档**的字节（{own}）：",
+                      "OK" if good5 else "FAIL")
+                ok &= good5
+            m5 = _R.read_meta(RAW_DOMAIN, "2026-10-13", f"{A}.klines.1m")
+            good5b = (m5.get("params") or {}).get("interval") == "1m"
+            print(f"     · 1m 文件的 .meta 说的是 1m（params.interval="
+                  f"{(m5.get('params') or {}).get('interval')!r}）：",
+                  "OK" if good5b else "FAIL")
+            ok &= bool(good5b)
+
+            # ---- ⑥ 🔴 E-05 回归：`.meta` 必须描述**这一份载荷**，不是"本键首个请求"。
+            #         手法：**故意让两只标的共用同一个键**（事故当时的形态），
+            #         第二次写入后文件里是 BBB 的字节 ⇒ .meta 也必须说 BBB。
+            #         负例化身：把 `_raw_land` 的元数据改回"每键只记第一次" ⇒ 本项 FAIL
+            #         （实测事故：`fundingRate.gz.meta` 写 BTCUSDT、载荷是 FILUSDT）。
+            http3 = HttpClient(pause=0.0, budget_s=60.0, proxy="", raw_domain=RAW_DOMAIN)
+            _f6 = lambda s: json.dumps([{"symbol": s, "fundingTime": 1792281600000,
+                                         "fundingRate": "0.0001", "markPrice": "100"}]).encode()
+            http3._s = _FakeSession({"CCCUSDT": _f6("CCCUSDT"), "DDDUSDT": _f6("DDDUSDT")})
+            for s in ("CCCUSDT", "DDDUSDT"):
+                binance_funding(http3, s, "2026-10-13", "2026-10-13 23:59:59",
+                                raw_key="SHARED.funding")
+            m6 = _R.read_meta(RAW_DOMAIN, "2026-10-13", "SHARED.funding")
+            body6 = _R.read(RAW_DOMAIN, "2026-10-13", "SHARED.funding") or b""
+            said = (m6.get("params") or {}).get("symbol")
+            real = (json.loads(body6)[0].get("symbol") if body6 else None)
+            good6 = bool(said) and said == real
+            print(f"  ⑥ .meta 与载荷同批（meta 说 {said!r} / 载荷里是 {real!r}）：",
+                  "OK" if good6 else "FAIL —— 元数据描述的是别次请求（E-05 撒谎）")
+            ok &= good6
+            good6b = (m6.get("chunks_n") == 1 and bool(m6.get("chunks")))
+            print(f"     · 逐分片登记齐全（chunks_n={m6.get('chunks_n')}）：",
+                  "OK" if good6b else "FAIL")
+            ok &= bool(good6b)
         finally:
             _R.RAW_ROOT = saved
             RAW_ENABLED = saved_enabled
