@@ -1,0 +1,238 @@
+{
+  "_说明": "29 个静态池的唯一源 CSV 的仓内副本（2026-10-18 收编）。原位置 D:\\CHESHI\\data\\stock_pools\\pools 不在原始层/不在备份口径内 ⇒ 有丢失即不可重建的风险。asof_date 从在役 ducklake_pools.pools 读（CSV 本身不带时点）。",
+  "_恢复方法": "strategy pool import <池名> <file> --asof <asof_date> --db <目标 ducklake 目录>",
+  "pools": {
+    "csi1000_real": {
+      "file": "csi1000_real.csv",
+      "asof_date": "2026-07-14",
+      "bytes": 8008,
+      "lines": 1001,
+      "sha256": "84d5335e3fcd4b2e22db200de6770df67be37a149961c6968cf15c9214061681",
+      "orig_source": "D:\\CHESHI\\data\\stock_pools\\pools\\csi1000_real.csv"
+    },
+    "csi300_manual": {
+      "file": "csi300_manual.csv",
+      "asof_date": "2026-07-14",
+      "bytes": 2406,
+      "lines": 301,
+      "sha256": "c3cf9c628d5d16ea1556aa8b3c6bb105599e216cd6805f7101210128f0bc2a5c",
+      "orig_source": "D:\\CHESHI\\data\\stock_pools\\pools\\csi300_manual.csv"
+    },
+    "csi300_real": {
+      "file": "csi300_real.csv",
+      "asof_date": "2026-07-14",
+      "bytes": 2408,
+      "lines": 301,
+      "sha256": "84679caceb0e53d326d6a2a870ff092cc406191d83b286321907df8a37570612",
+      "orig_source": "D:\\CHESHI\\data\\stock_pools\\pools\\csi300_real.csv"
+    },
+    "csi500_real": {
+      "file": "csi500_real.csv",
+      "asof_date": "2026-07-14",
+      "bytes": 4008,
+      "lines": 501,
+      "sha256": "e1315e72d5b10e7dd06900abbb7240cbe3bf001d9626d356a84aa5491f865c58",
+      "orig_source": "D:\\CHESHI\\data\\stock_pools\\pools\\csi500_real.csv"
+    },
+    "csi800_real": {
+      "file": "csi800_real.csv",
+      "asof_date": "2026-07-14",
+      "bytes": 5886,
+      "lines": 801,
+      "sha256": "fd9d7597ef0d4e84bbe05bae501106b5bb071146e243b63827fe06f3e51df23a",
+      "orig_source": "D:\\CHESHI\\data\\stock_pools\\pools\\csi800_real.csv"
+    },
+    "etf_rotation_21": {
+      "file": "etf_rotation_21.csv",
+      "asof_date": "2026-09-24",
+      "bytes": 367,
+      "lines": 22,
+      "sha256": "d0b54b72138873d52b821f599213066564f7423a3ada907e16ca7af3230f1482",
+      "orig_source": "D:\\CHESHI\\data\\stock_pools\\pools\\etf_rotation_21.csv"
+    },
+    "fyp_6g": {
+      "file": "fyp_6g.csv",
+      "asof_date": "2026-09-24",
+      "bytes": 3472,
+      "lines": 434,
+      "sha256": "6241481c670d8f0e93fac2def227a0d5b754c371465a42bfb935dca8f407c29f",
+      "orig_source": "D:\\CHESHI\\data\\stock_pools\\pools\\fyp_6g.csv"
+    },
+    "fyp_aerospace": {
+      "file": "fyp_aerospace.csv",
+      "asof_date": "2026-09-24",
+      "bytes": 3896,
+      "lines": 487,
+      "sha256": "4069cd69fc54c341da1b3af404920a6fb85dee98a7e19f5640511f7a71e911c9",
+      "orig_source": "D:\\CHESHI\\data\\stock_pools\\pools\\fyp_aerospace.csv"
+    },
+    "fyp_ai": {
+      "file": "fyp_ai.csv",
+      "asof_date": "2026-09-24",
+      "bytes": 7472,
+      "lines": 934,
+      "sha256": "0af4d10799b34addec3f7381c109cb5f423c3f30f23c4d442a8e429b9d1e3f32",
+      "orig_source": "D:\\CHESHI\\data\\stock_pools\\pools\\fyp_ai.csv"
+    },
+    "fyp_biomedicine": {
+      "file": "fyp_biomedicine.csv",
+      "asof_date": "2026-09-24",
+      "bytes": 4592,
+      "lines": 574,
+      "sha256": "7aba7534ad0181dbd89884ed2a5c551410d78ffec54dfe3291b0db9859509f65",
+      "orig_source": "D:\\CHESHI\\data\\stock_pools\\pools\\fyp_biomedicine.csv"
+    },
+    "fyp_data_economy": {
+      "file": "fyp_data_economy.csv",
+      "asof_date": "2026-09-24",
+      "bytes": 3296,
+      "lines": 412,
+      "sha256": "b93f1456dfe94315a2e737df8b61d83d2e4388f4fa077778021e87e242cd7042",
+      "orig_source": "D:\\CHESHI\\data\\stock_pools\\pools\\fyp_data_economy.csv"
+    },
+    "fyp_digital_twin": {
+      "file": "fyp_digital_twin.csv",
+      "asof_date": "2026-09-24",
+      "bytes": 3448,
+      "lines": 431,
+      "sha256": "4b52198fd62528eb0cf372911f866b9c7598b8fd3e55bab6b8546cd7dd3180ae",
+      "orig_source": "D:\\CHESHI\\data\\stock_pools\\pools\\fyp_digital_twin.csv"
+    },
+    "fyp_high_end_equip": {
+      "file": "fyp_high_end_equip.csv",
+      "asof_date": "2026-09-24",
+      "bytes": 1200,
+      "lines": 150,
+      "sha256": "85f1086227c5a0c070396f9c3716a1fafe06ff781d34dfb2b38952d66ebfc081",
+      "orig_source": "D:\\CHESHI\\data\\stock_pools\\pools\\fyp_high_end_equip.csv"
+    },
+    "fyp_hydrogen": {
+      "file": "fyp_hydrogen.csv",
+      "asof_date": "2026-09-24",
+      "bytes": 2640,
+      "lines": 330,
+      "sha256": "a6e716cfb70b5142bd1eecfb53f6381e16c7fe2526aa6ee1ea384d7bc35ba22b",
+      "orig_source": "D:\\CHESHI\\data\\stock_pools\\pools\\fyp_hydrogen.csv"
+    },
+    "fyp_low_altitude": {
+      "file": "fyp_low_altitude.csv",
+      "asof_date": "2026-09-24",
+      "bytes": 3664,
+      "lines": 458,
+      "sha256": "9b35d3f5a00097db20c0b23cdab8568286888269c7aa2f29bca595b583b35473",
+      "orig_source": "D:\\CHESHI\\data\\stock_pools\\pools\\fyp_low_altitude.csv"
+    },
+    "fyp_new_energy": {
+      "file": "fyp_new_energy.csv",
+      "asof_date": "2026-09-24",
+      "bytes": 13464,
+      "lines": 1683,
+      "sha256": "78a776e78f1358d50602918ceeba3dc6241f4239151ef3faaacbfd3d766a7a66",
+      "orig_source": "D:\\CHESHI\\data\\stock_pools\\pools\\fyp_new_energy.csv"
+    },
+    "fyp_new_material": {
+      "file": "fyp_new_material.csv",
+      "asof_date": "2026-09-24",
+      "bytes": 3664,
+      "lines": 458,
+      "sha256": "c1669d72b821369ca4dcd505e8a1dfb18d57769810d446ffb0f0831f3ce962c3",
+      "orig_source": "D:\\CHESHI\\data\\stock_pools\\pools\\fyp_new_material.csv"
+    },
+    "fyp_quantum": {
+      "file": "fyp_quantum.csv",
+      "asof_date": "2026-09-24",
+      "bytes": 512,
+      "lines": 64,
+      "sha256": "04fb284b6bb7831db74cf076528f412157fd571eebd886aa2fbd7c948b7cafaa",
+      "orig_source": "D:\\CHESHI\\data\\stock_pools\\pools\\fyp_quantum.csv"
+    },
+    "fyp_robot": {
+      "file": "fyp_robot.csv",
+      "asof_date": "2026-09-24",
+      "bytes": 6520,
+      "lines": 815,
+      "sha256": "ccb83cc076dcc8e27968e0b387186619471a7d847d15669735e460a5c191b478",
+      "orig_source": "D:\\CHESHI\\data\\stock_pools\\pools\\fyp_robot.csv"
+    },
+    "fyp_semiconductor": {
+      "file": "fyp_semiconductor.csv",
+      "asof_date": "2026-09-24",
+      "bytes": 5888,
+      "lines": 736,
+      "sha256": "7796b51090844a25657a3447a5bd09e2874d5f6a3cc54da07f1b29e954788139",
+      "orig_source": "D:\\CHESHI\\data\\stock_pools\\pools\\fyp_semiconductor.csv"
+    },
+    "fyp_smart_ev": {
+      "file": "fyp_smart_ev.csv",
+      "asof_date": "2026-09-24",
+      "bytes": 6744,
+      "lines": 843,
+      "sha256": "a77247859202f244c82d118f7adc912b2104c3e2bc02594773a15047c1f3212b",
+      "orig_source": "D:\\CHESHI\\data\\stock_pools\\pools\\fyp_smart_ev.csv"
+    },
+    "fyp_solid_battery": {
+      "file": "fyp_solid_battery.csv",
+      "asof_date": "2026-09-24",
+      "bytes": 6640,
+      "lines": 830,
+      "sha256": "5fac57f6036e40d129487e7b0e1513339d9f1aa8c305e113b84be67d96a965bb",
+      "orig_source": "D:\\CHESHI\\data\\stock_pools\\pools\\fyp_solid_battery.csv"
+    },
+    "liquid_top1000": {
+      "file": "liquid_top1000.csv",
+      "asof_date": "2026-07-13",
+      "bytes": 8107,
+      "lines": 1005,
+      "sha256": "f4cee0f3707237070ae61df9330ef1d4b66b1d134ebb71599e92cafa23290e2b",
+      "orig_source": "D:\\CHESHI\\data\\stock_pools\\pools\\liquid_top1000.csv"
+    },
+    "liquid_top2000": {
+      "file": "liquid_top2000.csv",
+      "asof_date": "2026-07-13",
+      "bytes": 16107,
+      "lines": 2005,
+      "sha256": "ff7eb329d5a20e2ce641bb3f224a38f48aedc3e62ef49ebff74081bd1ebe47f7",
+      "orig_source": "D:\\CHESHI\\data\\stock_pools\\pools\\liquid_top2000.csv"
+    },
+    "liquid_top500": {
+      "file": "liquid_top500.csv",
+      "asof_date": "2026-07-13",
+      "bytes": 4131,
+      "lines": 505,
+      "sha256": "d36649bf5ad08de1f1ba8284c9061b7d60c7d11d6202487318d2425975eadabb",
+      "orig_source": "D:\\CHESHI\\data\\stock_pools\\pools\\liquid_top500.csv"
+    },
+    "live_800": {
+      "file": "live_800.csv",
+      "asof_date": "2026-09-04",
+      "bytes": 135454,
+      "lines": 808,
+      "sha256": "afe3cc834e3382b8c1e8c6fd6b076fa1bc734e713aa87a99b4fdcac6e3690ac6",
+      "orig_source": "D:\\CHESHI\\data\\stock_pools\\pools\\live_800.csv"
+    },
+    "market_all": {
+      "file": "market_all.csv",
+      "asof_date": "2026-07-13",
+      "bytes": 28268,
+      "lines": 3523,
+      "sha256": "973156ea48d976e93ec89a327de4a4cfa5b5107e489e105d8e5e3749ddecb76b",
+      "orig_source": "D:\\CHESHI\\data\\stock_pools\\pools\\market_all.csv"
+    },
+    "research_250": {
+      "file": "research_250.csv",
+      "asof_date": "2026-09-24",
+      "bytes": 54624,
+      "lines": 251,
+      "sha256": "986ebb2aa7383e3a7abe9729bd090ee46a11098feb845114fc78b42a6f4ab5b0",
+      "orig_source": "D:\\CHESHI\\data\\stock_pools\\pools\\research_250.csv"
+    },
+    "research_800": {
+      "file": "research_800.csv",
+      "asof_date": "2026-09-04",
+      "bytes": 6520,
+      "lines": 805,
+      "sha256": "35bf2db4d6344c6f223ede53886c5baee3d5059c0c02527f5255838d77454d4a",
+      "orig_source": "D:\\CHESHI\\data\\stock_pools\\pools\\research_800.csv"
+    }
+  }
+}
