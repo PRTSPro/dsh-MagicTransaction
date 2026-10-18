@@ -543,6 +543,9 @@ def main():
     ap.add_argument("--no-write", action="store_true")
     ap.add_argument("--indices", default=",".join(DEFAULT_INDICES),
                     help="逗号分隔的指数代码（缺省全部；如 --indices 000852）")
+    ap.add_argument("--db", default="",
+                    help="池库目录（缺省 = 在役 ducklake_pools）。给重建验证用（J3："
+                         "`业务层重建.py --domain pools` 会把它输出到临时 lake 再对拍）")
     args = ap.parse_args()
     want = tuple(x.strip() for x in args.indices.split(",") if x.strip())
     print(f"待重建指数: {want}")
@@ -654,7 +657,17 @@ def main():
     con = duckdb.connect()
     con.execute("SET threads=4")
     con.execute("SET memory_limit='4GB'")
-    lake_attach(con, "pools", ro=False)
+    if args.db:                       # 重建验证：写到调用方指定的（临时）lake
+        _p = Path(args.db)
+        (_p / "data").mkdir(parents=True, exist_ok=True)
+        con.execute("LOAD ducklake")
+        con.execute("LOAD sqlite")
+        con.execute(f"ATTACH 'ducklake:sqlite:{(_p / 'catalog.db').as_posix()}' AS p "
+                    f"(DATA_PATH '{(_p / 'data').as_posix()}')")
+        con.execute("USE p")
+        print(f"（--db：写入 {_p}）")
+    else:
+        lake_attach(con, "pools", ro=False)
     try:
         con.execute("""CREATE TABLE IF NOT EXISTS index_cons_history (
             index_code VARCHAR NOT NULL, ts_code VARCHAR NOT NULL,
