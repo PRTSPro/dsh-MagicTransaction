@@ -20,8 +20,15 @@ r"""
    ann_import_log 无行）即 `rejected` rc=1 —— 否则 DELETE 窗口会把历史抹掉。
    确需强行派生传 `--允许缺日`（留痕，慎用）。
 
+🕒 默认窗口（**2026-10-19 修：锚数据不锚钟**）：`--止` 缺省 = **min(今天, 公告域最后有覆盖的天)**。
+   原先缺省是**墙钟今天** ⇒ derive 族 01:30 跑时窗口含**当天**（当天的 ⑧c 公告日更在 17:00 的
+   ingest 族才跑）⇒ 覆盖门 rejected rc=1 ⇒ **整个 derive phase 判 FAIL**（2026-10-19 01:30
+   首次真跑的实测：`_state\日更\机械_derive_20261019-013003.json` 的 `8d` rc=1）。
+   公告域**完全没覆盖**时退回墙钟（让门照旧大声报错 = 不放宽）；显式 `--止` 永远优先。
+   自检：`python 公告事件派生.py --self-test`（6 例纯函数 + 1 条**墙钟守卫反例**）。
+
 用法:
-    python 公告事件派生.py                          # 日更：上次成功日-1 ~ 今天
+    python 公告事件派生.py                          # 日更：上次成功日-1 ~ min(今天, 公告域最后覆盖日)
     python 公告事件派生.py --起 20260715 --止 20261003   # 指定窗口
     python 公告事件派生.py --起 20260715 --止 20260731 --验证   # 顺带与 tsh_* 冻结基线对账
     python 公告事件派生.py --json
@@ -36,7 +43,7 @@ for _stream in (sys.stdout, sys.stderr):
         pass
 
 _KNOWN_FLAGS = ("--起", "--止", "--json", "--验证")
-_KNOWN_SWITCHES = ("--允许缺日",)
+_KNOWN_SWITCHES = ("--允许缺日", "--self-test")
 
 import json                                                      # noqa: E402
 import os                                                        # noqa: E402
@@ -259,6 +266,76 @@ def save_state(st: dict) -> None:
     os.replace(tmp, STATE)
 
 
+def _shift(day: str, n: int) -> str:
+    return (datetime.strptime(day, "%Y%m%d") + timedelta(days=n)).strftime("%Y%m%d")
+
+
+def default_window(last_success, last_covered, today,
+                   ws_explicit=None, we_explicit=None) -> tuple:
+    """默认窗口（纯函数，可自检）：返回 `(ws, we, anchor)`。
+
+    🔴 2026-10-19 修的真事故：`--止` 缺省曾是**墙钟今天** ⇒ derive 族在 01:30 跑时窗口末尾
+    含**当天**，而当天的 ⑧c 公告日更要到 17:00（ingest 族）才跑 ⇒ `coverage_gap` 见到一天
+    无覆盖 ⇒ `rejected rc=1` ⇒ **整个 derive phase 判 FAIL**（首次真跑实测，见模块 docstring）。
+    口径：**终点锚数据不锚钟** —— `min(今天, 公告域最后有覆盖的天)`；
+    `last_covered is None`（公告域一点覆盖都没有）⇒ 退回墙钟，**让覆盖门照旧大声报错**（不放宽）；
+    显式 `--止` 永远优先（覆盖门照旧把关）。
+    """
+    ws = ws_explicit or _shift(last_success or BASELINE_DATE, -1)
+    if we_explicit:
+        return ws, we_explicit, "explicit"
+    if last_covered is None:
+        return ws, today, "clock(no-coverage)"
+    return ws, min(today, last_covered), "data"
+
+
+def last_covered_day(con_ann):
+    """公告域**最后一条有覆盖**的日期（`YYYYMMDD` 字符串；无覆盖返回 None）。
+
+    覆盖定义与 `coverage_gap` **同源**：`ann_master` 有行，或账本 `status='ok'` 且
+    `src_total=0`（合法空天：周末/假期源确实什么也没发）。
+    """
+    row = con_ann.execute(
+        """SELECT max(d) FROM (
+               SELECT max(ann_date) AS d FROM ann.ann_master
+               UNION ALL
+               SELECT max(ann_date) AS d FROM ann.ann_import_log
+               WHERE status = 'ok' AND COALESCE(src_total, 0) = 0
+           )""").fetchone()
+    return row[0] if row and row[0] else None
+
+
+def self_test() -> int:
+    """纯函数自检（不连库）。🔴 末条是**墙钟守卫**：把默认终点改回今天 ⇒ 必红。"""
+    cases = [
+        ("20261016", "20261018", "20261019", None, None,
+         ("20261015", "20261018", "data"), "锚数据：窗口不含还没 ingest 的今天"),
+        ("20261016", "20261018", "20261019", None, "20261019",
+         ("20261015", "20261019", "explicit"), "显式 --止 优先（覆盖门照旧把关）"),
+        ("20261016", None, "20261019", None, None,
+         ("20261015", "20261019", "clock(no-coverage)"), "公告域无覆盖 ⇒ 退回墙钟让门报错"),
+        ("20261016", "20261101", "20261019", None, None,
+         ("20261015", "20261019", "data"), "覆盖日超前今天 ⇒ 取 min"),
+        ("20260910", "20260910", "20261019", "20260901", None,
+         ("20260901", "20260910", "data"), "显式 --起 + 锚数据"),
+        (None, "20261018", "20261019", None, None,
+         ("20251231", "20261018", "data"), "无状态 ⇒ 基线日 20260101 的前一天"),
+    ]
+    ok = 0
+    for ls, lc, today, wse, wee, exp, why in cases:
+        got = default_window(ls, lc, today, wse, wee)
+        if tuple(got) == exp:
+            ok += 1
+        else:
+            log(f"  ✗ {why}：期望 {exp} 实得 {tuple(got)}")
+    bad = default_window("20261016", "20261018", "20261019")
+    guard = bad[1] != "20261019"
+    log(f"自检 {ok}/{len(cases)} 例" +
+        ("，墙钟守卫 ✓（默认终点锚数据）" if guard
+         else "，墙钟守卫 ✗（默认终点又回到墙钟今天了）"))
+    return 0 if (ok == len(cases) and guard) else 1
+
+
 def main() -> int:
     import duckdb
     argv = sys.argv
@@ -273,23 +350,28 @@ def main() -> int:
     def val(flag, default=None):
         return argv[argv.index(flag) + 1] if flag in argv else default
 
-    ws = val("--起")
-    if ws is None:
-        st = load_state()
-        last = st.get("last_success", BASELINE_DATE)
-        ws = (datetime.strptime(last, "%Y%m%d") - timedelta(days=1)).strftime("%Y%m%d")
-    we = val("--止") or time.strftime("%Y%m%d")
+    ws_exp, we_exp = val("--起"), val("--止")
+    st = load_state()
     verify = "--验证" in argv
     allow_gap = "--允许缺日" in argv
-    if ws > we:
-        log(f"bad_args: --起 {ws} 晚于 --止 {we}")
-        emit(False, code="bad_args", msg="起晚于止")
-        return 2
+    if "--self-test" in argv:
+        return self_test()
 
     con_ann = duckdb.connect()
     con_ann.execute("SET threads=4")
     con_ann.execute("SET memory_limit='4GB'")
     lake_attach(con_ann, "ann", ro=True, use=False)
+
+    # 🕒 默认终点**锚数据不锚钟**（显式 --止 时不查库，省一次扫描）
+    last_cov = last_covered_day(con_ann) if we_exp is None else None
+    ws, we, anchor = default_window(st.get("last_success"), last_cov,
+                                    time.strftime("%Y%m%d"), ws_exp, we_exp)
+    log(f"窗口口径：{anchor}｜公告域最后覆盖日 {last_cov or '（无覆盖）'}")
+    if ws > we:
+        log(f"bad_args: --起 {ws} 晚于 --止 {we}")
+        emit(False, code="bad_args", msg="起晚于止")
+        con_ann.close()
+        return 2
 
     gaps = coverage_gap(con_ann, ws, we)
     if gaps and not allow_gap:

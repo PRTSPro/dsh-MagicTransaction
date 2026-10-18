@@ -1398,6 +1398,45 @@ def selftest() -> int:
          f"daily={_c_real} judge={tuple(BARS_PER_DAY)}"),
     ]
 
+    # ---- C4b：资金费**点级**完整性（2026-10-19，IMP-20261018-11 的验收判据）---------------
+    # 真实形状（实测 2026-10-16）：310 只 4h 标的当天只有 **5/6** 个结算点，而日级判据
+    # （C1/C3/C4/C7）全绿 —— 这一类只能在**点级**抓。用**内存库**造同形（不连生产 lake）：
+    # 14 天满点 + 目标日少一点 ⇒ 必须 FAIL 且点名；全满 ⇒ PASS；空表 ⇒ SKIP（fail-open 到 SKIP）。
+    def _mk_funding(days: dict):
+        """{距今天数(-n): 当日点数} → (内存 con, Report)。"""
+        import duckdb as _dk
+        _c = _dk.connect()
+        _c.execute("CREATE TABLE funding (symbol VARCHAR, funding_time TIMESTAMP)")
+        _today = datetime.now(timezone.utc).date()
+        _rows = []
+        for _off, _cnt in days.items():
+            _d = _today + timedelta(days=_off)
+            _step = 24 // _cnt if _cnt else 24
+            for _k in range(_cnt):
+                _rows.append(("AAUSDT", datetime.combine(_d, datetime.min.time())
+                              + timedelta(hours=_step * _k)))
+        if _rows:
+            _c.executemany("INSERT INTO funding VALUES (?,?)", _rows)
+        _r = Report()
+        c4b_funding_points(_c, _r, days=10)
+        _c.close()
+        return _r.checks[0]
+
+    _full = {-i: 6 for i in range(1, 16)}           # 14+ 天全满（众数 6）
+    _hole = dict(_full); _hole[-2] = 5              # 某天少一个结算点（10-16 的真实形状）
+    _c4b_hole = _mk_funding(_hole)
+    _c4b_ok = _mk_funding(_full)
+    _c4b_skip = _mk_funding({})
+    cases += [
+        ("C4b 日级全有、点级缺 1 个（5/6，10-16 的真实形状）⇒ FAIL 且点名标的×日",
+         _c4b_hole["status"] == "FAIL" and "AAUSDT" in _c4b_hole["detail"],
+         f"{_c4b_hole['status']}｜{_c4b_hole['detail'][:110]}"),
+        ("C4b 每天点数都等于众数 ⇒ PASS（不误报）",
+         _c4b_ok["status"] == "PASS", _c4b_ok["detail"][:110]),
+        ("C4b funding 为空 ⇒ SKIP（不许当通过）",
+         _c4b_skip["status"] == "SKIP", _c4b_skip["detail"]),
+    ]
+
     bad = 0
     out("【离线判据自证（C3 缺口分档+收敛 / C7 覆盖+逐标的水位 / C4 资金费结构 / C9 周期契约）】")
     for label, cond, detail in cases:
