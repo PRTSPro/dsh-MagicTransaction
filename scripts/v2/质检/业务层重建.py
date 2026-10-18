@@ -70,6 +70,10 @@ STRATEGY_EXE = ROOT / "scripts" / "md_tools" / "target" / "release" / "strategy.
 POOL_SRC_DIR = ROOT / "元数据" / "静态池源"
 #: `strategy pool` CLI **能重建**的表。
 POOL_TABLES_OWNED = ("pools", "pool_members", "pool_log")
+#: 虽属"能重建的表"，但**内容本质不可重建** ⇒ 不参与逐值/行数对拍（同 idx 的 `import_log` 先例）：
+#: `pool_log` 记录的是"什么时候做了什么操作"（审计），重建出来的 at/内容必然与在役不同；
+#: 拿它逐值对拍只会得到一个永远红的判据 —— 那不是"发现了缺陷"，是**判据本身写错了**。
+POOL_TABLES_AUDIT = {"pool_log": "变更审计日志（at/内容取决于历史操作顺序，不可重建）"}
 #: 已知**不由 `strategy pool` 重建**的对象 —— **必须显式点名**，
 #: 否则 D1（对象集合相等）会退化成"只比自己重建出来的那几张"= 假绿。
 POOL_TABLES_FOREIGN = {
@@ -253,7 +257,7 @@ def _pool_rebuild_blockers(sql: str | None) -> list[str]:
     """
     if not sql:
         return ["无 rule_sql"]
-    refs = {r for r in re.findall(r"(?:FROM|JOIN)\s+([A-Za-z_][\w.]*)", sql, re.I)}
+    refs = {r for r in re.findall(r"(?:FROM|JOIN)\s+([A-Za-z_][\w.]*)", sql, re.I)}
     return sorted(r for r in refs if not r.startswith("biz.") and r != "pool_members")
 
 
@@ -407,6 +411,11 @@ def rebuild_pools(out: Path, res: dict, mutate=None, sample: int = 0) -> None:
     for t in POOL_TABLES_OWNED:
         if t not in tr:
             continue
+        if t in POOL_TABLES_AUDIT:
+            detail[t] = {"excluded": POOL_TABLES_AUDIT[t],
+                         "rows_lake": con.execute(f'SELECT COUNT(*) FROM {pa}."{t}"').fetchone()[0],
+                         "rows_rebuild": con.execute(f'SELECT COUNT(*) FROM rb."{t}"').fetchone()[0]}
+            continue
         w = scope[t]
         rl = con.execute(f'SELECT COUNT(*) FROM {pa}."{t}"{w}').fetchone()[0]
         rr = con.execute(f'SELECT COUNT(*) FROM rb."{t}"{w}').fetchone()[0]
@@ -505,6 +514,10 @@ def main(argv: list[str]) -> int:
         print(f"  D1 对象集合相等      {'✓' if res['D1_tables_equal'] else '✗'}  "
               f"{len(res['tables_lake'])} 个：{res['tables_lake']}")
         for t, d in res.get("detail", {}).items():
+            if "excluded" in d:      # 审计日志等**内容本质不可重建**的表（见 POOL_TABLES_AUDIT）
+                print(f"  D2/D5 {t:16s} 不参与对拍（{d['excluded']}；"
+                      f"行 在役 {d['rows_lake']:,} / 重建 {d['rows_rebuild']:,}）")
+                continue
             print(f"  D2/D5 {t:16s} 行 {d['rows_lake']:,} vs {d['rows_rebuild']:,}"
                   f"  逐值差 {d['value_diff_lake_only']}/{d['value_diff_rebuild_only']}"
                   f"  {'✓' if d['rows_equal'] and not (d['value_diff_lake_only'] or d['value_diff_rebuild_only']) else '✗'}")
