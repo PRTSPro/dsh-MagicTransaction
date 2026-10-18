@@ -1340,6 +1340,16 @@ def _selftest() -> int:
         os.getpid() not in pids and os.getppid() not in pids,
         f"自己/父 pid 出现在写方列表里：自己={os.getpid()} 父={os.getppid()} 列表={sorted(pids)}")
 
+    # ②b **`rawbackfill` 必须持 global 键**（2026-10-18 实测撞锁的回归）
+    #    为什么这是判据而不是注释：该 phase 的补拉命令**复用各域日更脚本**（加密日更→crypto、
+    #    公告日更→ann、研报日更→rep、东财落地→biz），**每个都写 DuckLake**；一旦有人把它改回
+    #    `raw`（听起来很合理："补拉只写原始层嘛"），它就与 crypto/ann/rep 的机械任务**可并发**，
+    #    下一次同时跑就会撞 SQLite WAL 单写者 —— 实测症状是 c1 `cannot rollback`、
+    #    c3 `database is locked`，而**两边的台账都只写"失败"，不会指向锁键这个根因**。
+    chk("rawbackfill 持 global 键（它复用的补拉命令会写 crypto/ann/rep/biz 四个 catalog）",
+        PHASE_LOCK.get("rawbackfill") == "global",
+        f"PHASE_LOCK['rawbackfill'] = {PHASE_LOCK.get('rawbackfill')!r}（应为 'global'）")
+
     # ③ 依赖图完整：**每个 phase** 的 deps 都必须指向存在的步（写错 ⇒ 该步永不触发）
     #    ⚠️ 2026-10-17 口径更新（异步两族）：`ingest`/`derive` 是 `main` 的**投影**，
     #    derive 的 `4` 依赖 ingest 的 `3` 是**有意**的跨族依赖（靠晚间顺序 + 各步幂等/自愈保证，
