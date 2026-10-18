@@ -1793,7 +1793,7 @@ def case_EM01_eastmoney_lander() -> list:
     # 账本三向对账（只读；表不存在时视为未落地，不算红）
     try:
         import duckdb
-        sys.path.insert(0, str(Path(r"E:A-datascripts2")))
+        sys.path.insert(0, str(Path(r"E:\A-data\scripts\v2")))
         from lakedb import lake_attach
         con = duckdb.connect()
         lake_attach(con, "biz", ro=True, use=True)

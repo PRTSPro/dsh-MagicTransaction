@@ -38,7 +38,9 @@ RE_INLINE = "python([0-9.]*)?(" + BS + ".exe)?" + BS + "s+-c|<<'?PY"
 # 全部落进「未知」（10-16 全天 3980 次调用里 3372 次如此）—— 正是本项目反复发生的"仪器少报"。
 RE_ISERR = "['" + Q + "]isError['" + Q + "]" + BS + "s*:" + BS + "s*(True|False|true|false)"
 RE_CALLID = "'callId'" + BS + "s*:" + BS + "s*'([^']+)'"
-RE_ABORT = "aborted|deadline|timeout"
+# 🔴 2026-10-19：补 "timed out"/"killed" —— ops_bash 的超时文案是 `command timed out after …`
+# （不含 "timeout" 连写）⇒ 旧正则把这 6 条全落进「其它」（队友实测）。
+RE_ABORT = "aborted|deadline|timeout|timed out|killed"
 RE_NET = "enoent|getaddrinfo|econn|proxy|tls|ssl|remotedisconnected|reset"
 RE_TOPDIR = "^([A-Za-z]:[" + BS + BS + "/][^" + BS + BS + "/]+[" + BS + BS + "/][^" + BS + BS + "/]+)"
 
@@ -407,7 +409,9 @@ def cause_of(c):
         if "unknown tool" in tl or "callable directly" in tl:
             return "edit/write:该组合不可直调"
         return "edit/write:上下文失效"
-    if t in ("pwsh", "bash", "shell"):
+    # 🔴 2026-10-19：补 ops_bash —— 本机 shell 工具的正名是 ops_bash，
+    # 元组漏了它 ⇒ 6 条 ops_bash 失败全被归到「其它」（队友实测）。
+    if t in ("pwsh", "bash", "shell", "ops_bash"):
         if re.search(RE_ABORT, tl):
             return "shell:超时或被杀"
         if re.search(RE_NET, tl):
@@ -462,6 +466,9 @@ _CAUSE_FIXTURES = [
      "run_code:该工具不可直调"),
     ("read", "Error: unknown tool \"read\": only `run_code` is callable directly", "read:该组合不可直调"),
     ("pwsh", "bash: syntax error near unexpected token `('", "shell:其它"),   # 反例：shell 的语法错不许算进 run_code
+    # 🔴 2026-10-19：ops_bash 是本机 shell 工具的正名 —— 旧元组漏了它，6 条 ops_bash 失败全落「其它」。
+    ("ops_bash", "Error: command timed out after 600000ms", "shell:超时或被杀"),
+    ("ops_bash", "Error: unknown tool \"bash\"", "shell:其它"),
     ("web_fetch", "Error: web fetch failed: TypeError: fetch failed", "web:网络或代理或SSRF"),
     # 张力夹具：真实文案同时含 file changed… 与 old_string ⇒ **按优先级**必须落"版本失效(守卫)"。
     # 旧版（只认 fs_stale_version）会把它落进「上下文失效」—— 这就是"桶名骗人"的现场。
@@ -470,11 +477,21 @@ _CAUSE_FIXTURES = [
 ]
 
 
+def _force_utf8():
+    """GBK 控制台下打印 ✗ / ⇒ 会 UnicodeEncodeError 把「报告失败」变成「崩溃」——入口先兜住。"""
+    for _s in (sys.stdout, sys.stderr):
+        try:
+            _s.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:                                        # noqa: BLE001
+            pass
+
+
 def self_test() -> int:
     """夹具自证（**能变红**）：每个粗因桶一条必中 + 反例不误中 ⇒ 改回旧键（fs_stale_version）即失败。
 
     用法：`python .agents\\Agent\\会话审计\\lib\\证据包.py --self-test`
     """
+    _force_utf8()
     bad = []
     for tool, tail, want in _CAUSE_FIXTURES:
         got = cause_of({"tool": tool, "tail": tail})

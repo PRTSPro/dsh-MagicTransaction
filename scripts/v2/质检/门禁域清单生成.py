@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import re
 import io
 import sys
 from pathlib import Path
@@ -125,9 +126,13 @@ def main() -> int:
     tail = tail_of(OUT)
     new = head + ("\n" + tail if tail else "")
 
+    def _undated(t: str) -> str:
+        """把「（YYYY-MM-DD 生成…」这段日期抹平 —— 否则 `--check` 只在生成当天通过（永远判红）。"""
+        return re.sub(r"（\d{4}-\d{2}-\d{2} 生成", "（<日期> 生成", t)
+
     if a.check:
         cur = OUT.read_text(encoding="utf-8") if OUT.is_file() else ""
-        if cur != new:
+        if _undated(cur) != _undated(new):
             print("✗ 门禁域清单与 GATES 不一致 ⇒ 跑 `%PY% scripts\\v2\\质检\\门禁域清单生成.py` 重新生成")
             return 1
         print(f"✓ 门禁域清单与 GATES 一致（{len(rows)} 域）")

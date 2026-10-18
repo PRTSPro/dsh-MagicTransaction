@@ -424,7 +424,7 @@ def _sig(tool: str, args_raw: str) -> str:
         return str(args.get("file_path") or " ".join(str(args_raw).split()))[:140]
     if tool in ("grep", "glob", "find"):
         return ("%s @ %s" % (args.get("pattern") or "", args.get("path") or args.get("glob") or ""))[:140]
-    if tool in ("pwsh", "run_code", "bash", "shell"):
+    if tool in ("pwsh", "run_code", "bash", "shell", "ops_bash"):
         txt = " ".join(str(args.get("command") or args.get("code") or args_raw).split())
         txt = _BOILER_RE.sub("", txt)
         txt = _PYCALL_RE.sub("python ", txt)
