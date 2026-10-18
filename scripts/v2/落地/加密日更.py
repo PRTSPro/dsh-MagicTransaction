@@ -605,7 +605,8 @@ def land_kline(con, http, symbol: str, freq: str, days: list, *, force: bool) ->
             "deferred": deferred, "rows": row_total}
 
 
-def per_symbol_todo_days(days: list, wm, *, lookback_days: int = FUNDING_LOOKBACK_DAYS) -> list:
+def per_symbol_todo_days(days: list, wm, *, lookback_days: int = FUNDING_LOOKBACK_DAYS,
+                         gaps=None) -> list:
     """把**全局**窗口 `days` 扩成"**该标的自己**要补的日"，补掉"落后就永久缺口"。
 
     🔴 为什么要有它（2026-10-17 实测缺陷，缺陷单 DEF-20261017-03）：
@@ -648,6 +649,20 @@ def per_symbol_todo_days(days: list, wm, *, lookback_days: int = FUNDING_LOOKBAC
     while d <= hi:
         out.append(d)
         d += timedelta(days=1)
+    # 🔴 2026-10-18 修「**中间洞**补不到」（同日实测，老板拍板选 B：改机制而非专项补）：
+    #    上面那句 `lo = wm` 假设"水位之前都连续" —— 但实测 C3 的 269 个缺口是
+    #    **水位在最新（10-18）而中间缺 8 天（10-05~10-12）**：水位 10-18 ⇒ `lo=10-18`
+    #    ⇒ `out=[10-18]` ⇒ **中间那段永远不会被补**（15:00 轮实测：1m 只补了 10-16/17/18）。
+    #    `gaps` = 调用方用一条 SQL 算出的"该标的确实缺哪几天"（见 `kline_gap_days`）。
+    #    只收 `[hi-lookback, hi]` 内的：太老的洞交给专项 `--start`（每轮重试不可得的日期是白烧预算），
+    #    也绝不越过 `hi`（防取到未来/前视）。
+    if gaps:
+        floor_d = hi - timedelta(days=max(0, int(lookback_days)))
+        extra = [d for d in gaps
+                 if isinstance(d, _date) and not isinstance(d, datetime)
+                 and floor_d <= d <= hi]
+        if extra:
+            out = sorted(set(out) | set(extra))
     return out
 
 
@@ -656,7 +671,41 @@ def per_symbol_todo_days(days: list, wm, *, lookback_days: int = FUNDING_LOOKBAC
 funding_todo_days = per_symbol_todo_days
 
 
-def land_funding(con, http, symbol: str, days: list, *, force: bool) -> dict:
+def kline_gap_days(con, freq: str, lo, hi) -> dict:
+    """算每个标的在 `[lo, hi]` 内**确实缺哪几天**（中间洞 + 尾部落后）。返回 `{symbol: [date,…]}`。
+
+    🔴 为什么需要（2026-10-18，老板拍板改机制）：`per_symbol_todo_days` 原先只看**水位**，
+    假设"水位之前都连续" ⇒ 对"水位已最新、但中间缺几天"的形态**结构上补不到**
+    （实测：C3 的 269 个缺口全是这种；15:00 轮 1m 跑了 47 只，补的全是最近 3 天、8 天洞一天没动）。
+    本函数用**一条 SQL**（期望日 × 有数据的 symbol LEFT JOIN 实际 ⇒ 差集）把"洞"显式算出来，
+    交给 `per_symbol_todo_days(gaps=…)` 并进待补日。
+    成本：528 只 × lookback 天 —— 一次查询、秒级（远小于每轮几十次 HTTP）。
+    ⚠️ 只算 `kline`：`funding` / 统计族没有"每天必有"的语义（结算频率因币而异 / 源侧只留 30 天）。
+    """
+    try:
+        rows = con.execute(f"""
+          WITH syms AS (SELECT DISTINCT symbol FROM kline WHERE freq = ?),
+               expect AS (SELECT CAST(d AS DATE) AS d FROM
+                          (SELECT UNNEST(generate_series(CAST(? AS DATE), CAST(? AS DATE),
+                                                         INTERVAL 1 DAY)) AS d)),
+               have AS (SELECT symbol, CAST(ts AS DATE) AS d FROM kline
+                        WHERE freq = ? AND CAST(ts AS DATE) BETWEEN ? AND ? GROUP BY 1, 2)
+          SELECT s.symbol, e.d
+          FROM syms s CROSS JOIN expect e
+          LEFT JOIN have h ON h.symbol = s.symbol AND h.d = e.d
+          WHERE h.d IS NULL
+        """, [freq, lo, hi, freq, lo, hi]).fetchall()
+    except Exception as e:                                   # noqa: BLE001
+        print(f"  ⚠️ 算 kline 缺口失败（{freq}）：{type(e).__name__}: {e} —— 本轮退回只看水位",
+              flush=True)
+        return {}
+    out: dict = {}
+    for sym, d in rows:
+        out.setdefault(sym, []).append(d)
+    return out
+
+
+
     """资金费：按连续缺口区间落库（每天 3 次结算：00/08/16 UTC）。
 
     资金费**不受 30 天限制**，可全历史回补（回测的资金费成本靠它）。
@@ -1455,6 +1504,18 @@ def self_test() -> int:
          per_symbol_todo_days([_end - timedelta(days=90), _end], None)[0],
          _end - timedelta(days=90)),
         ("o funding 待补日：空窗口不炸", per_symbol_todo_days([], _lag), []),
+        # 🔴 2026-10-18「**中间洞**」四例（老板拍板改机制；起因 = C3 的 269 个缺口全是这种形态：
+        #    水位在最新而中间缺 8 天，上面那句 `lo = wm` 会把它们整段跳过）
+        ("o 中间洞：水位=终点 + gaps=[10-05,10-06] ⇒ 洞被并进待补日",
+         per_symbol_todo_days(_win, _end, gaps=[_lag, _lag + timedelta(days=1)]),
+         [_lag, _lag + timedelta(days=1), _end]),
+        ("o 中间洞：**未来日**必须剔除（防取到未来）",
+         per_symbol_todo_days(_win, _end, gaps=[_end + timedelta(days=7)]), [_end]),
+        ("o 中间洞：**超 lookback** 的老洞剔除（那要走专项 --start，不该每轮重试）",
+         per_symbol_todo_days(_win, _end, gaps=[_end - timedelta(days=FUNDING_LOOKBACK_DAYS + 30)]),
+         [_end]),
+        ("o 中间洞：gaps 为空/None ⇒ 行为与改前逐位一致",
+         per_symbol_todo_days(_win, _end, gaps=[]), [_end]),
     ]:
         if got != want:
             ok = False
@@ -1757,6 +1818,13 @@ def main(argv: list) -> int:
             # funding 取其自身水位。统计族在上一支路。
             if ds == "kline":
                 _by_f = {f: watermarks(con, "kline", freq=f) for f in freqs}
+                # 🔴 2026-10-18：**中间洞**（水位已最新但中间缺天）—— 老板拍板改机制。
+                #    `per_symbol_todo_days` 只看水位 ⇒ 对这种形态结构上补不到（实测 C3 269 全是它）。
+                #    这里一次性算出"每只标的缺哪几天"（一条 SQL，秒级），传给它并进待补日。
+                _gap_lo = days[-1] - timedelta(days=int(FUNDING_LOOKBACK_DAYS))
+                _gap_map = {f: kline_gap_days(con, f, _gap_lo, days[-1]) for f in freqs}
+                _n_gap = sum(len(v) for m in _gap_map.values() for v in m.values())
+                log(f"[kline] 中间洞扫描：{_n_gap} 个（标的×日，窗口 {_gap_lo}~{days[-1]}）")
                 _key = {s: min([_by_f[f][s] for f in freqs if s in _by_f[f]], default=None)
                         for s in symbols}
             else:
@@ -1776,7 +1844,8 @@ def main(argv: list) -> int:
                         #    —— 实测三只标的 1d/1h 同时停在 10-04 而交易所还在更新 17 天，
                         #    全局窗口（最近 2 天）永远补不到（口径见 `per_symbol_todo_days`）。
                         r = land_kline(con, http, sym, f,
-                                       per_symbol_todo_days(days, _by_f.get(f, {}).get(sym)),
+                                       per_symbol_todo_days(days, _by_f.get(f, {}).get(sym),
+                                                            gaps=_gap_map.get(f, {}).get(sym)),
                                        force=force_all)
                         for k in ("ok", "skipped", "failed", "deferred", "rows"):
                             agg[k] += r.get(k, 0)
