@@ -40,7 +40,7 @@ for _stream in (_sys_enc.stdout, _sys_enc.stderr):
     except Exception:
         pass
 _KNOWN_FLAGS = ('--json', '--回填', '--期', '--重建视图', '--no-raw',
-                '--self-test', '--force-unavailable')   # CLI 参数白名单（2026-09-30 审计 P0-2）
+                '--self-test', '--force-unavailable', '--out')   # --out 2026-10-18（J3 异路径重建）   # CLI 参数白名单（2026-09-30 审计 P0-2）
 
 import os, sys, time, json, hashlib, zipfile
 from datetime import date, datetime
@@ -415,7 +415,25 @@ def main() -> int:
     con = duckdb.connect()
     con.execute("SET threads=4")
     con.execute("SET memory_limit='4GB'")
-    lake_attach(con, "fin", alias="fin2", ro=False)      # 写方：自动 USE fin2
+    # 🔴 `--out <dir>`（2026-10-18 加）：把财务九表（`tsh_*`）物化到**别处**的 DuckLake 目录，
+    #   供 J3「业务层可从原始层+事实层重建」的逐值对拍用（不覆盖生产库）。
+    #   这是 `fin` 域重建的**第一步** —— 第二步 `财务时点事件落地.py --out` 从这些 `tsh_*` 派生事件表。
+    #   不传 ⇒ 与改前逐字节相同（照旧写 `ducklake_fin`）。
+    _out = None
+    if "--out" in sys.argv:
+        try:
+            _out = sys.argv[sys.argv.index("--out") + 1]
+        except IndexError:
+            print("bad_args: --out 需要一个目录参数", file=sys.stderr)
+            return 2
+    if _out:
+        from pathlib import Path as _Path
+        _o = _Path(_out)
+        lake_attach(con, "fin", alias="fin2", ro=False, create=True,
+                    catalog_override=_o / "catalog.db", data_override=_o / "data")
+        log(f"[--out] 物化到临时 lake：{_o}（不碰生产 ducklake_fin）")
+    else:
+        lake_attach(con, "fin", alias="fin2", ro=False)  # 写方：自动 USE fin2
 
     def emit(ok, data=None, code="", msg=""):
         if "--json" not in sys.argv:
@@ -508,6 +526,6 @@ if __name__ == "__main__":
     import os as _os_cli, sys as _sys_cli
     _sys_cli.path.insert(0, _os_cli.path.dirname(_os_cli.path.dirname(_os_cli.path.abspath(__file__))))
     from _cli import guard_argv as _guard_argv
-    _guard_argv(_KNOWN_FLAGS, __doc__, value_flags=('--期',), command='财务免费源日更',
+    _guard_argv(_KNOWN_FLAGS, __doc__, value_flags=('--期', '--out'), command='财务免费源日更',
                 allow_positional=False)
     sys.exit(_LOG.run(main))
