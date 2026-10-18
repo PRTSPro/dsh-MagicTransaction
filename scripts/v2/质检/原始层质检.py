@@ -46,6 +46,11 @@ from lakedb import lake_attach  # noqa: E402
 
 LEDGER = ROOT / "_state" / "原始层" / "已接受缺口.json"
 SAMPLE_N = 20                   # RW-2 抽样份数
+#: `--only <规则名>` 的窄化开关（`main()` 解析后设置；None = 不窄化，行为与旧版逐位相同）。
+#: 加它的理由：本域全量 200s+，而"只想核一个新域"（P0-1 的 `idx.day`、P0-2 的 `xdxr`）也得跑全量
+#: —— 独立验收那轮甚至跑到 26 分钟零输出（实测吃 1084s CPU，是**慢不是死**）。窄化只是**读数窗口**，
+#: **不改任何判据口径**。
+_ONLY_RULE: str | None = None
 FRESH_TOL_DAYS = 3              # RW-3 容差（自然日）
 
 
@@ -179,6 +184,12 @@ def check_rw1(con, ledger: dict) -> dict:
         name = r["name"]
         domain = r["domain"]
         key = r["key"]
+        # 🔴 `--only <规则名>` 窄化（2026-10-18 加）：本域全量要 200s+（12 条规则 × lake 查询 +
+        #    D 盘目录遍历），并发时更久（独立验收那轮实测 26 分钟零输出、吃 1084s CPU = 慢不是死）
+        #    ⇒ 只想核一个新域（如 `idx.day` / `xdxr`）也得跑全量。加窄化后单规则几秒。
+        #    ⚠️ 这只是**读数窗口**窄化，不改任何判据口径；不带 `--only` 时行为逐位不变。
+        if _ONLY_RULE and name != _ONLY_RULE:
+            continue
         if r.get("period_keyed"):
             dom_files = list(RAW.iter_stored(domain))
             per_rule[name] = {
@@ -495,11 +506,21 @@ def _force_utf8() -> None:
 
 
 def main(argv: list[str]) -> int:
+    global _ONLY_RULE
     _force_utf8()          # 🔴 必须最先：见函数 docstring 的事故注
     if "--self-test" in argv:
         return _self_test()
     as_json = "--json" in argv
     init = "--init-ledger" in argv
+    if "--only" in argv:
+        i = argv.index("--only")
+        _ONLY_RULE = (argv[i + 1] if i + 1 < len(argv) else None) or None
+        if _ONLY_RULE:
+            names = {r["name"] for r in RULES.RULES}
+            if _ONLY_RULE not in names:
+                print(f"✗ 未知规则 {_ONLY_RULE!r}；可用：{sorted(names)}")
+                return 2
+            print(f"（窄化：只跑规则 {_ONLY_RULE}；RW-2/RW-3/gpcw 跳过）")
 
     ledger = load_ledger()
     con = duckdb.connect()
@@ -510,14 +531,15 @@ def main(argv: list[str]) -> int:
         rw1_error = f"{type(e).__name__}: {e}"
         print(f"⚠️ RW-1 执行异常：{rw1_error}")
         rw1 = {}
-    rw2 = check_rw2()
+    # `--only <规则名>` 时只跑该规则的 RW-1；其余三项跳过（窄化 = 读数窗口，不改口径）
+    rw2 = check_rw2() if not _ONLY_RULE else {}
     try:
-        rw3 = check_rw3(con)
+        rw3 = check_rw3(con) if not _ONLY_RULE else {}
     except Exception as e:  # noqa: BLE001
         print(f"⚠️ RW-3 执行异常：{type(e).__name__}: {e}")
         rw3 = {}
     try:
-        gpcw = gpcw_check(con)
+        gpcw = gpcw_check(con) if not _ONLY_RULE else {}
     except Exception as e:  # noqa: BLE001
         print(f"⚠️ gpcw 期判据执行异常：{type(e).__name__}: {e}")
         gpcw = {"error": f"{type(e).__name__}: {e}"}
@@ -600,7 +622,9 @@ def main(argv: list[str]) -> int:
               f" / 缺 {v['missing_days']:>4} 天"
               + (f"（已接受存量 {v['accepted_excluded']} 天）"
                  if v["accepted_excluded"] else ""))
-    if not gpcw.get("error"):
+    if _ONLY_RULE:
+        pass                    # 窄化模式：gpcw 段没跑，不打印（旧写法会 KeyError）
+    elif not gpcw.get("error"):
         flag = "✓" if not gpcw.get("missing") else "✗"
         print(f"  {'gpcw（按期）':<18} {flag} lake {gpcw['periods_in_lake']} 期 / "
               f"原始层 {gpcw['periods_have_raw']} 期 / 缺 {len(gpcw.get('missing', []))} 期")
