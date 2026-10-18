@@ -16,7 +16,7 @@ cls AS (   -- 资产类别（2026-10-11 风控轮）：板块上限用；名称�
   SELECT b.ts_code,
          coalesce(arg_min(k.类别, k.prio),
                   CASE WHEN arg_min(i.行业, i.prio) IS NOT NULL THEN '行业' ELSE '其他' END) AS asset_class
-  FROM read_parquet('E:/A-data/parquet_v2/etf/etf_basic.parquet') b
+  FROM read_parquet('D:/A-data/fact/etf/etf_basic.parquet') b
   LEFT JOIN (SELECT 关键词, 类别, CAST(优先级 AS INTEGER) AS prio
              FROM read_csv('E:/A-data/元数据/etf_pools/资产类别关键词.csv', header=true)
              UNION ALL
