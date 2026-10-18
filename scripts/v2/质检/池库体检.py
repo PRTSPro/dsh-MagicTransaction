@@ -31,6 +31,7 @@ import json
 import re
 import sys
 from datetime import date, timedelta
+from pathlib import Path
 
 import duckdb
 
@@ -48,6 +49,56 @@ DEFAULT_MAX_AGE_DAYS = 30
 #: 到期后消费侧会 `rejected`（alpha panel/bench 的覆盖守卫），提前一个月提醒才来得及刷。
 DEFAULT_COVERAGE_WARN_DAYS = 30
 OPEN_ENDED = date(9999, 12, 31)
+
+#: 静态池源的**仓内副本**目录 + 清单（2026-10-18 收编）。
+#: 为什么要有这条判据：29 个静态池的 `pools.source` 原本全部指向
+#: `D:\CHESHI\data\stock_pools\pools\*.csv` —— **既不在原始层、也不在备份口径内**
+#: （备份 = `D:\A-data` 两层 → G: 快照；E 盘资产靠 git）⇒ 该目录丢 = 29 池永久不可重建，
+#: 而三处判据（池库体检只看库内、原始层质检只看 raw/、备份体检只看快照）**全绿**。
+#: 现口径：源 CSV 进 `元数据/静态池源/`（git 跟踪）+ `清单.json`（含 asof_date 与 sha256）。
+STATIC_SRC_DIR = Path(r"E:\A-data\元数据\静态池源")
+
+
+def static_source_check(pools_rows, src_dir: Path | None = None) -> tuple[list[str], list[str]]:
+    """静态池源必须在仓内副本里、且 sha256 与清单一致。返回 `(errors, warnings)`。
+
+    `pools_rows` = `[(name, kind, source), ...]`；`src_dir` 可注入（自检用临时目录）。
+    ⚠️ **不比对 `pools.source` 里的原始路径** —— 那是**历史事实**（当时从哪导的），不该改写；
+       判据只关心"现在还能不能拿到那份字节"。
+    ⚠️ 新增静态池 = 必须同时收编源 CSV，否则这里判红（这是防"下一个池又指向仓外路径"的口子）。
+    """
+    import hashlib as _hl
+    d = src_dir or STATIC_SRC_DIR
+    man_p = d / "清单.json"
+    errors: list[str] = []
+    warnings: list[str] = []
+    static = [n for n, k, _s in pools_rows if k == "static"]
+    if not static:
+        return errors, warnings
+    if not man_p.is_file():
+        errors.append(f"静态池源清单缺失：{man_p}（{len(static)} 个静态池将不可重建）")
+        return errors, warnings
+    try:
+        man = json.loads(man_p.read_text(encoding="utf-8")).get("pools", {})
+    except Exception as e:  # noqa: BLE001
+        errors.append(f"静态池源清单解析失败：{type(e).__name__}: {e}")
+        return errors, warnings
+    for n in static:
+        ent = man.get(n)
+        if not ent:
+            errors.append(f"{n}: 静态池在仓内源清单里没有条目（新增静态池必须同时收编源 CSV）")
+            continue
+        f = d / ent["file"]
+        if not f.is_file():
+            errors.append(f"{n}: 静态池源文件缺失 {f}")
+            continue
+        h = _hl.sha256(f.read_bytes()).hexdigest()
+        if h != ent["sha256"]:
+            errors.append(f"{n}: 静态池源被改动（sha256 不符：清单 {ent['sha256'][:12]} / 实际 {h[:12]}）")
+    for n in man:
+        if n not in static:
+            warnings.append(f"静态池源清单有 {n}，但库里已无同名静态池（陈旧条目，可清理）")
+    return errors, warnings
 
 
 def pool_coverage_freshness(end: date | None, today: date,
@@ -135,6 +186,11 @@ def audit(db: str | None = None, max_age_days: int = DEFAULT_MAX_AGE_DAYS,
             "ORDER BY kind DESC, name").fetchall()
         out_pools, errors, warnings = [], [], []
         _today = date.today()
+        # 静态池源在不在 / 有没有被改（2026-10-18 加）—— 见 static_source_check 的 docstring：
+        # 29 个静态池的唯一源原本在 D:\CHESHI（不在原始层、不在备份）⇒ 丢即不可重建，而判据全绿。
+        _se, _sw = static_source_check([(n, k, s) for n, k, _p, _a, _d, s, _u in pools])
+        errors.extend(_se)
+        warnings.extend(_sw)
         for name, kind, pit, asof, desc, src, updated_at in pools:
             n_seg, n_code, d0, d1 = con.execute(
                 "SELECT count(*), count(DISTINCT ts_code), min(valid_from), "
@@ -356,7 +412,33 @@ def self_test() -> int:
         days, level = pool_refresh_age(ua, today, max_age)
         if level != want:
             bad.append(f"refresh_age({ua!r}, {max_age}) level = {level}，期望 {want}（days={days}）")
-    print("池库体检自检：%d 例" % (len(cases) + len(age_cases)))
+    print("池库体检自检：%d 例" % (len(cases) + len(age_cases) + 3))
+
+    # ── 静态池源判据（2026-10-18 加）：干净必过 / 改一个字节必红 / 新增池未收编必红 ────
+    import hashlib as _hl
+    import json as _json
+    import shutil as _sh
+    import tempfile
+    _tmp = Path(tempfile.mkdtemp(prefix="poolsrc_"))
+    try:
+        _body = b"symbol\n600000\n600001\n"
+        (_tmp / "a.csv").write_bytes(_body)
+        _h = _hl.sha256(_body).hexdigest()
+        (_tmp / "清单.json").write_text(
+            _json.dumps({"pools": {"p1": {"file": "a.csv", "sha256": _h}}}), encoding="utf-8")
+        e1, _w1 = static_source_check([("p1", "static", "x")], _tmp)
+        if e1:
+            bad.append(f"静态池源：干净副本竟报错 {e1}")
+        (_tmp / "a.csv").write_bytes(b"symbol\n600000\n600002\n")      # 改一个字节
+        e2, _ = static_source_check([("p1", "static", "x")], _tmp)
+        if not e2:
+            bad.append("静态池源：把 CSV 改了一个字节，判据**没红**")
+        e3, _ = static_source_check([("p1", "static", "x"), ("p2", "static", "y")], _tmp)
+        if not any("p2" in x for x in e3):
+            bad.append("静态池源：新增静态池未收编源文件，判据没红")
+    finally:
+        _sh.rmtree(_tmp, ignore_errors=True)
+
     if bad:
         for b in bad:
             print("  ✗ " + b)
