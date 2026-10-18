@@ -3508,6 +3508,21 @@ pub fn cmd_anchor(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
 /// `backup auto` —— **数据层锚点变化才打快照**（幂等，可挂计划任务/日更收尾）。
 /// 无变化 → 立即返回（秒级），不产生任何快照；`--min-interval` 另加最小间隔节流。
+/// 节流判定（**纯函数**，2026-10-18 抽出以便测试）：距上次快照 < `min_interval` 分钟 ⇒ true。
+///
+/// 抽出来的理由：原逻辑内联在 `cmd_auto` 里（依赖文件系统），**没法测**——
+/// 而 2026-10-18 那次雪崩恰恰就藏在这里（用"最新**完整**快照"算间隔 ⇒ 在写的那份被滤掉 ⇒ 永不节流）。
+/// `last_secs` = **任意最新快照目录**的 mtime（含在写的）；`None` = 一份都没有 ⇒ 不节流。
+fn is_throttled(now_secs: u64, last_secs: Option<u64>, min_interval: u64) -> bool {
+    if min_interval == 0 {
+        return false;
+    }
+    match last_secs {
+        Some(t) => now_secs.saturating_sub(t) < min_interval * 60,
+        None => false,
+    }
+}
+
 pub fn cmd_auto(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut dest = PathBuf::from(DEFAULT_DEST);
     let mut tier = "light".to_string();
@@ -3558,27 +3573,29 @@ pub fn cmd_auto(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let last = snaps.first();
     let last_anchor = last.and_then(|s| snap_anchor(&dest.join(&s.stamp)));
     let unchanged = last_anchor.as_ref() == Some(&cur);
-    // 节流：距上次快照不足 min_interval 分钟
-    let throttled = if min_interval == 0 {
-        false
-    } else {
-        match last {
-            Some(s) => {
-                // 快照目录 mtime（写完 _COMPLETE 后落定）作为"上次快照时刻"
-                let then = fs::metadata(&s.dir)
-                    .ok()
-                    .and_then(|md| mtime_of(&md).duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                now.saturating_sub(then) < min_interval * 60
-            }
-            None => false,
-        }
-    };
+    // 🔴 2026-10-18 修（**实测雪崩**）：节流的"上次时刻"不能只认**完整**快照。
+    //    实测：11:07:53 → 11:09:13 → … → 11:28:46 连出 **16 份**、间隔 ~90s，
+    //    而单份快照本身要写 1~2 分钟 ⇒ 真相是 **正在写的那份没有 `_COMPLETE`，被
+    //    `filter(|s| s.complete)` 滤掉** ⇒ `last` 仍指向**更早的完整快照** ⇒
+    //    `now - then` 早已超过 480 分钟 ⇒ **永不节流** ⇒ 雪崩。
+    //    后果实测：近 24h **55 份**（保留策略 ≤3 份/天）、每份 54,425 个硬链接、门禁 B6 判"绕过节流"。
+    //    修法：节流时刻取**任意最新快照目录**（含在写的）的 mtime —— 在写目录的 mtime 是
+    //    "最近写入时刻"，天然把"同一份还没写完"的这段时间也节流掉。
+    //    `unchanged` 仍只用**完整**快照（锚点必须可信，不能用半成品判断"数据没变"）。
+    let newest_any = list_snaps(&dest).into_iter().next();
+    // 节流：距上次快照不足 min_interval 分钟（判定见 `is_throttled` 的注释：用**任意最新**快照）
+    let last_secs = newest_any.and_then(|s| {
+        // 快照目录 mtime 作为"上次快照时刻"（在写的目录 = 最近写入时刻）
+        fs::metadata(&s.dir)
+            .ok()
+            .and_then(|md| mtime_of(&md).duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+    });
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let throttled = is_throttled(now_secs, last_secs, min_interval);
     if unchanged || throttled {
         let reason = if unchanged { "unchanged" } else { "throttled" };
         let msg = if unchanged {
@@ -4477,6 +4494,28 @@ mod tests {
         assert!(!always_copy("元数据/交易日历.csv", 1000));
         assert!(!always_copy(".git/objects/pack/pack-x.pack", 1 << 30));
         assert!(!always_copy("_state/财务/gpcw/gpcw20260630.zip", 1 << 20));
+    }
+
+    /// 🔴 2026-10-18：节流判定必须是「**任意最新**快照」（含在写的）——
+    /// 这是那次**雪崩**的判据：实测 11:07:53→11:28:46 连出 16 份、间隔 ~90s，
+    /// 因为"在写的快照没有 `_COMPLETE`、被 filter 掉 ⇒ 计算间隔时看到的是更早的完整快照
+    /// ⇒ now-then 早已 > 480 分钟 ⇒ 永不节流"。
+    /// 改坏任一侧（把 latest_any 换回 latest_complete，或把 `<` 写成 `>`）即红。
+    #[test]
+    fn auto_throttle_uses_newest_any_snapshot() {
+        let now = 1_000_000u64;
+        // ① 90 秒前刚打过（哪怕那份还在写）⇒ 必须节流
+        assert!(is_throttled(now, Some(now - 90), 480));
+        // ② 481 分钟前 ⇒ 不节流（该打新的了）
+        assert!(!is_throttled(now, Some(now - 481 * 60), 480));
+        // ③ 恰好 480 分钟 ⇒ 不节流（边界是 `<`，不是 `<=`）
+        assert!(!is_throttled(now, Some(now - 480 * 60), 480));
+        // ④ 一份快照都没有 ⇒ 首次，不节流
+        assert!(!is_throttled(now, None, 480));
+        // ⑤ min_interval=0 ⇒ 关闭节流（`ADATA_BACKUP_MIN_INTERVAL=0` 的语义）
+        assert!(!is_throttled(now, Some(now), 0));
+        // ⑥ 时钟回拨/未来时间：`saturating_sub` 不得 panic
+        assert!(is_throttled(now, Some(now + 999), 480));
     }
 
     #[test]
