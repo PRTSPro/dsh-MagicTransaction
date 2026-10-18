@@ -284,11 +284,17 @@ class Cache:
     自动重取 —— 交易所改档位是低频事件，30 天足够新；③ `--offline` 只用缓存（不联网）。
     """
 
-    def __init__(self, root: Path, max_age_days: float, refresh: bool, offline: bool):
+    def __init__(self, root: Path, max_age_days: float, refresh: bool, offline: bool,
+                 http=None):
         self.root = Path(root)
         self.max_age = float(max_age_days)
         self.refresh = refresh
         self.offline = offline
+        # 原始层（2026-10-18 接，`原始层接入` 清单最后一条）：`_cryptosrc.HttpClient` 早在
+        # 2026-10-13 就把"源原样字节落盘"挂在**请求层**了（`raw_domain`/`raw_key`），
+        # 本脚本只是没传 `raw_domain` ⇒ 一直没落。这里把 http 传进来，`get()` 里用
+        # `CS._raw_scope(http, name)` 以**缓存项名**（okx-instruments-SWAP 等）作分组键。
+        self.http = http
         self.hits = 0
         self.fetched = 0
 
@@ -315,7 +321,11 @@ class Cache:
                 age = None
         if self.offline:
             raise CacheMiss(f"--offline 但缓存缺失/过期/损坏：{self._path(name)}")
-        data = fetch()
+        if self.http is not None:                          # 原始层：以缓存项名作分组键
+            with CS._raw_scope(self.http, name):
+                data = fetch()
+        else:
+            data = fetch()
         self.fetched += 1
         self.root.mkdir(parents=True, exist_ok=True)
         tmp = self._path(name).with_suffix(".json.tmp")
@@ -330,7 +340,10 @@ class CacheMiss(RuntimeError):
 
 
 def http_client(budget_s: float) -> "CS.HttpClient":
-    return CS.HttpClient(budget_s=budget_s, retry=2, backoff=(1.0, 3.0, 6.0), pause=0.0)
+    # `raw_domain="crypto"` ⇒ 请求层自动把**源原样字节**落原始层（2026-10-18 补上；
+    # 此前只有这一个加密脚本没传，其余如 加密日更 都传了）。
+    return CS.HttpClient(budget_s=budget_s, retry=2, backoff=(1.0, 3.0, 6.0), pause=0.0,
+                         raw_domain="crypto")
 
 
 def okx_json(http, url: str, params: dict, label: str) -> dict:
@@ -707,8 +720,8 @@ def main(argv: list) -> int:
         print("❌ 标的集为空 —— 拒绝写出空文件")
         return 1
 
-    cache = Cache(Path(a.cache_dir), a.max_age_days, a.refresh, a.offline)
     http = http_client(a.budget)
+    cache = Cache(Path(a.cache_dir), a.max_age_days, a.refresh, a.offline, http=http)
     t0 = time.time()
     try:
         res = fetch_all(cache, syms, http, a.families or None,
