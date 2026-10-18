@@ -38,6 +38,11 @@ from 交易日历 import load_calendar_or_exit               # noqa: E402
 ROOT = Path(r"E:\A-data")
 sys.path.insert(0, str(ROOT / "scripts" / "v2"))
 from 路径 import RAW_ROOT, FACT_ROOT  # noqa: E402  (2026-10-17 三层架构迁移)
+try:                                                     # 原始层（P0-2，2026-10-18）
+    from 原始层 import write as _RAW_WRITE, DOMAINS as _RAW_DOMAINS
+    _RAW_OK = "xdxr" in _RAW_DOMAINS
+except Exception:                                        # noqa: BLE001
+    _RAW_WRITE, _RAW_OK = None, False
 AF_DIR = FACT_ROOT / "adj_factor"
 FACT_DIR = FACT_ROOT / "1min"        # v2 事实层（v1 退役后的前收来源）
 META_DIR = ROOT / "元数据"
@@ -57,6 +62,90 @@ def log(msg):
     _LOG.info(msg, quiet=True)   # 只落盘：人读那行仍由上面的 print 出
 
 
+# ── 原始层 sink（P0-2，2026-10-18）───────────────────────────────────────────
+#: **当前正在取数的 ts_code** —— 给 tdxpy 的 parseResponse 补丁关联"这份 body 是哪只票的"。
+#: 为什么需要：parseResponse 只拿到响应体，不知道调用方（本文件三个模式各自循环取数）。
+_EV_CUR = {"v": None}
+
+
+def _raw_land_xdxr(ts_code: str, body: bytes) -> None:
+    """把通达信 `get_xdxr_info` 的**源响应体**落进原始层（域 `xdxr`）。
+
+    🔴 为什么必须（2026-10-18，P0-2）：`fact/xdxr` + `fact/adj_factor` 是**全链路的价格基准**
+       （回测的信号/撮合双视图、会计层都吃它），此前它不落原始层 ⇒ 事实层自身不可重建
+       （J3 验收缺口，见 `工作区\三层架构迁移_20261017\实施报告_20261017.md` §5.17）。
+    口径 = **请求日制**：一次 `get_xdxr_info` 返回该标的**全历史**事件，源侧不提供"历史某天的快照"
+       ⇒ 目录日 = 取数当天，ident = `<ts_code>`（同一天重复取即覆盖，幂等）。
+    fail-open：写失败只告警、不拖垮取数；字节完整性由门禁「原始层质检」RW-2 逐字节 sha256 兜。
+    """
+    if not _RAW_OK or not body:
+        return
+    try:
+        _RAW_WRITE("xdxr", datetime.now().strftime("%Y-%m-%d"), ts_code, body,
+                   url="tdx:get_xdxr_info",
+                   note="通达信 get_xdxr_info 源响应体（请求日制；解压后、反序列化前）")
+    except Exception as e:                               # noqa: BLE001
+        log(f"  ⚠️ 原始层写失败 {ts_code}：{type(e).__name__}: {e}（已继续解析）")
+
+
+def _install_raw_sink() -> bool:
+    """给 tdxpy 打一层**薄补丁**：在它反序列化之前把源响应体交给原始层。
+
+    🔴 为什么拿得到"源原样字节"（读源码实证，不是猜）：`.venv\\Lib\\site-packages\\tdxpy\\parser\\base.py`
+       的 `BaseParser._call_api()` 里，`body_buf` = 收完 header+body（必要时 `zlib.decompress`）后的
+       **源响应体**，紧接着 `return self.parseResponse(body_buf)`。在 `parseResponse` 之前取走即可
+       —— **不需要改 tdxpy 本体**。
+    🔴 **补丁必须打在 `GetXdXrInfo` 上，不能打 `BaseParser`**（2026-10-18 实测踩到）：
+       `tdxpy/parser/std/get_xdxr_info.py:42` **自己定义了 `parseResponse`**（覆盖基类）
+       ⇒ 补基类 = **永不执行**，而安装函数照样返回 True、日志照样说"已安装"
+       ⇒ 表现是"一切看起来正常，但真跑 `--限 3` 时事实层写成功、原始层 0 文件"。
+       这是"接线看着对、实际没跑"的典型，故把原因写死在这。
+    ⚠️ 用"当前 code"关联而不是从 body 反推：parseResponse 只拿到字节、不知道调用方；
+       本文件三个模式都在自己循环里取数，所以在调用前后 set/clear `_EV_CUR`。
+    幂等：重复安装不会叠加（`_adata_hooked` 标记）。
+    """
+    try:
+        from tdxpy.parser.std.get_xdxr_info import GetXdXrInfo
+    except Exception as e:                               # noqa: BLE001
+        log(f"  ⚠️ 原始层 sink 不可用（tdxpy 结构变了？）：{type(e).__name__}: {e}")
+        return False
+    if getattr(GetXdXrInfo, "_adata_hooked", False):
+        return True
+    _orig = GetXdXrInfo.parseResponse
+
+    def _patched(self, body_buf):
+        code = _EV_CUR["v"]
+        # ⚠️ 必须先复制：原实现会**原地**推进 bytearray 的指针，解析完再取就是空/半截。
+        snapshot = bytes(body_buf) if code is not None else None
+        evs = _orig(self, body_buf)
+        # 🔴 **只落"有事件"的响应**（2026-10-18 定的量控口径，不是遗漏）：
+        #    日更 ③ 步走 `mode_extend` = **全市场 5000+ 只逐个取**（`日更机械.py` 的 step "3"），
+        #    若每份响应都落 ⇒ 5000 文件/天 × 250 天 = **125 万文件/年**
+        #    —— 正是 2026-10-17 老板刚为日志修掉的"小文件爆炸"，而且会把快照文件数再推高一档。
+        #    而**无事件的响应信息量为零**（源对同一票返回空列表）；"有事件"才是有效内容。
+        #    代价（已认）：某天某票"确实没有事件"这件事没有成为显式记录 —— 空集是默认假设。
+        if code is not None and evs:
+            try:
+                _raw_land_xdxr(code, snapshot)
+            except Exception as e:                       # noqa: BLE001
+                log(f"  ⚠️ 原始层 sink 异常（不影响解析）：{type(e).__name__}: {e}")
+        return evs
+
+    GetXdXrInfo.parseResponse = _patched
+    GetXdXrInfo._adata_hooked = True
+    log("原始层 sink 已安装（域 xdxr，请求日制；补丁点 = GetXdXrInfo.parseResponse；只落有事件的）")
+    return True
+
+
+def _take_xdxr(api, ts_code: str):
+    """在 `_EV_CUR` 作用域内取一只票的 xdxr（**三个模式共用的唯一取数出口**）。"""
+    try:
+        _EV_CUR["v"] = ts_code
+        return api.get_xdxr_info(market_of(ts_code), ts_code.split(".")[0]) or []
+    finally:
+        _EV_CUR["v"] = None
+
+
 def xdxr_api():
     from tdxpy.hq import TdxHq_API
     api = TdxHq_API()
@@ -64,6 +153,7 @@ def xdxr_api():
         try:
             with socket.create_connection((ip, port), timeout=2):
                 if api.connect(ip, port):
+                    _install_raw_sink()      # 原始层 sink（P0-2）：解析前截源响应体
                     return api
         except Exception:
             continue
@@ -205,7 +295,7 @@ def mode_calibrate(args):
         if not jumps:
             continue
         try:
-            evs = api.get_xdxr_info(market_of(c), c.split(".")[0]) or []
+            evs = _take_xdxr(api, c)
         except Exception:
             continue
         ev_by_date = {}
@@ -283,7 +373,7 @@ def mode_extend(重算自: str | None = None):
     t0 = time.time()
     for k, c in enumerate(codes, 1):
         try:
-            evs = api.get_xdxr_info(market_of(c), c.split(".")[0]) or []
+            evs = _take_xdxr(api, c)
         except Exception:
             evs = []
         for ev in evs:
@@ -416,7 +506,7 @@ def mode_dump_events(args):
     try:
         for k, c in enumerate(codes, 1):
             try:
-                evs = api.get_xdxr_info(market_of(c), c.split(".")[0]) or []
+                evs = _take_xdxr(api, c)
             except Exception:
                 evs = []
             for ev in evs:
