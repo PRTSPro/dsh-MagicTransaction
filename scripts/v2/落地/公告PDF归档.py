@@ -98,10 +98,34 @@ def fetch_batch(con, limit, only_failed=False):
         LIMIT ?""", [limit]).fetchall()
 
 
+def _raw_land_pdf(ann_id: str, ann_date: str, url: str, content: bytes) -> None:
+    """把公告 PDF 的**原样字节**落进原始层（域 `ann`）。
+
+    🔴 为什么（2026-10-18，`原始层接入` 清单第 7 条）：此前只落 `ann_md\\` 的 **markdown**
+    （那是**解析产物**，不是源字节）⇒ 抽正文引擎升级/换引擎/解析出错时**无法重放**，
+    而 `ann_md` 的 markdown 一旦生成就不再回源。按 AGENTS 3b「任何数据第一步只能落原始层」，
+    PDF 本身才是源。
+    fail-open：写失败只告警、不拖垮归档（缺口由门禁「原始层质检」RW-2 逐字节兜）。
+    """
+    try:
+        from 原始层 import write as _rw
+        _rw("ann", ann_date, f"pdf_{ann_id}", content,
+            url=BASE + url, note=f"巨潮公告 PDF 原样字节（ann_id={ann_id}）")
+    except Exception as e:                                   # noqa: BLE001
+        log(f"  ⚠️ 原始层写失败 {ann_id}: {type(e).__name__}: {e}（已继续）")
+
+
 def archive_one(rec):
     ann_id, ts_code, ann_date, kind, title, url = rec
     out = PDF_DIR / ann_date / f"{ann_id}.PDF"
     if out.exists() and out.stat().st_size > 0:
+        # 🔴 存量补落（2026-10-18）：本脚本比原始层早 5 个月上线 ⇒ 已归档的 103 个 PDF
+        #    走的就是这个分支、**永远不会落原始层**。这里补一把（幂等：原始层已有就覆盖，
+        #    字节完全相同 ⇒ 不产生新内容）。代价 = 每个文件读一次（~100KB），103 个约 10 秒。
+        try:
+            _raw_land_pdf(ann_id, ann_date, url, out.read_bytes())
+        except Exception:                                    # noqa: BLE001
+            pass
         return ("exists", out, out.stat().st_size)
     throttle()
     try:
@@ -114,6 +138,7 @@ def archive_one(rec):
         tmp = Path(str(out) + ".tmp")
         tmp.write_bytes(content)
         os.replace(tmp, out)
+        _raw_land_pdf(ann_id, ann_date, url, content)      # 原始层（2026-10-18 接）
         return ("ok", out, len(content))
     except Exception as e:
         log(f"  下载失败 {ann_id}: {str(e)[:80]}")
