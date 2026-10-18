@@ -349,6 +349,25 @@ def infer_ts(bare, mapping):
     return f"{bare}.{suf}"
 
 
+def _raw_land_cons(index_code: str, content: bytes, day: str | None = None) -> None:
+    """把 csindex 官方锚点 `cons.xls` 的**原样字节**落进原始层（域 `pool`）。
+
+    🔴 为什么必须（2026-10-18，`原始层接入` 第 1 优先级）：`index_cons_history` 是 pools 里
+       **7 个 csi 池**的规则 SQL 依赖（csi300/500/800/1000/a500_pit + csi800_mainboard + b2_lowvol_800），
+       而它的上游就是这个锚点文件 + 调样公告。锚点此前只存 `元数据/中证调样公告/锚点/`
+       （**git 跟踪，但不在原始层**）⇒ 严格按 AGENTS 3b，「业务层可从原始层+事实层重建」
+       对 csi 池**不成立**：换机器/从快照恢复时 `元数据/` 靠 git 回来，**原始层仍是空的**。
+    fail-open：写失败只告警、不拖垮重建（缺口由门禁「原始层质检」RW-2 字节校验兜）。
+    """
+    try:
+        from 原始层 import write as _rw
+        _rw("pool", day or date.today().strftime("%Y-%m-%d"), f"{index_code}cons.xls", content,
+            url="csindex:autofile/cons.xls",
+            note="csindex 官方锚点（当前样本名单，免费 xls）")
+    except Exception as e:                                   # noqa: BLE001
+        print(f"  ⚠️ 原始层写失败 {index_code}cons.xls：{type(e).__name__}: {e}（已继续）")
+
+
 def load_anchor_official(index_code):
     """官方锚点:csindex autofile cons.xls(当前样本名单,免费)。
     缓存于 元数据/中证调样公告/锚点/<code>cons.xls,不存在则下载。返回 (codes, anchor_date)。"""
@@ -365,6 +384,7 @@ def load_anchor_official(index_code):
         r = s.get(u, timeout=60)
         r.raise_for_status()
         p.write_bytes(r.content)
+        _raw_land_cons(index_code, r.content)        # 原始层（2026-10-18 接）
         print(f"  下载官方锚点 {index_code}cons.xls: {len(r.content)}B")
     xl = pd.ExcelFile(p)
     df = xl.parse(xl.sheet_names[0], header=0)

@@ -15,12 +15,6 @@
     "why": "取 OKX position-tiers / Bybit risk-limit 公开 API（AGENTS 记它是该口径的正本）；产物进 报告/元数据/crypto/mmr_tiers.json 但不进原始层",
     "fix_by": "响应落 raw/crypto_meta；它是慢变元数据，日更频率即可"
   },
-  "中证成分区间重建.py": {
-    "kind": "缺口",
-    "prio": "P1",
-    "why": "取 csindex 调样公告与成分表（pool:csi300_pit 族的口径源头）",
-    "fix_by": "接原始层 raw/index_cons"
-  },
   "指数成分月度落地.py": {
     "kind": "缺口",
     "prio": "P1",
@@ -75,5 +69,5 @@
     "why": "知识库在 E 盘独立 git 仓（E:\\投资知识库\\），不属于数据层三层（它的版本化走 git，不走原始层）",
     "fix_by": "无需修"
   },
-  "_摘除记录": "2026-10-18 摘除「指数日线腾讯.py」：已接原始层（_raw_land → 域 index）+ 判据侧规则 idx.day（原始层质检）；2026-10-18 再摘「复权因子xdxr.py」：接原始层（域 xdxr，补丁点 GetXdXrInfo.parseResponse；只落有事件的响应）"
+  "_摘除记录": "2026-10-18 摘除「指数日线腾讯.py」：已接原始层（_raw_land → 域 index）+ 判据侧规则 idx.day（原始层质检）；2026-10-18 再摘「复权因子xdxr.py」：接原始层（域 xdxr，补丁点 GetXdXrInfo.parseResponse；只落有事件的响应）；2026-10-18 再摘「中证成分区间重建.py」：csindex 锚点 cons.xls 落原始层（域 pool），存量 5 个补落且逐字节核对一致"
 }
