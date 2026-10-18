@@ -52,6 +52,11 @@ from 路径 import RAW_ROOT, FACT_ROOT  # noqa: E402  (2026-10-17 三层架构�
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))     # scripts\v2
 from lakedb import LAKES, lake_attach, notify_backup                              # noqa: E402
 from 交易日历 import load_calendar_or_exit               # noqa: E402
+try:                                                     # 原始层（P0-1，2026-10-18）
+    from 原始层 import write as _RAW_WRITE, DOMAINS as _RAW_DOMAINS
+    _RAW_OK = "index" in _RAW_DOMAINS            # 域没登记 ⇒ 不落（防"以为落了、其实抛错被吞"）
+except Exception:                                        # noqa: BLE001
+    _RAW_WRITE, _RAW_OK = None, False
 
 OUT_DIR = FACT_ROOT / "index_day"
 META_DIR = ROOT / "元数据"
@@ -108,6 +113,9 @@ INDEXES = [
     ("sh000919", "000919.SH", "300价值"),
 ]
 COLS = ["ts_code", "trade_date", "open", "high", "low", "close", "vol", "amount"]
+
+#: 腾讯 key → ts_code（原始层 ident 用 ts_code 命名 ⇒ 判据 `ident_lag` 能逐只对账）
+_TS_BY_KEY = {tx: ts for tx, ts, _ in INDEXES}
 
 #: `--验证` 取库内最近 250 根用的 SQL（**必须带 `idx.` 前缀**）。
 #: ⚠️ 只读挂载（`lake_attach(..., ro=True)`）**不 USE 该库** —— lakedb 只对写方默认 USE，
@@ -169,6 +177,37 @@ def renew():
     _session = None
 
 
+def _raw_land(key, start, end, count, content):
+    """把腾讯日线响应的**源原样字节**落进原始层（域 `index`）。
+
+    🔴 为什么必须（2026-10-18，P0-1）：`fact/index_day` 是 `ducklake_idx` 的**唯一上游**，
+       它此前不落原始层 ⇒ **事实层自身不可重建**（J3 验收缺口，见
+       `工作区\三层架构迁移_20261017\实施报告_20261017.md` §5.17）。
+    口径 = **窗口制源**（与 `fut` 同语义）：一个响应覆盖多日，逐覆盖日复制会把同一份
+       字节写几百份 ⇒ 目录日取「响应里**最新**的交易日」（与规则 `idx.day` 的
+       `trade_date` 对齐），ident = `<ts_code>.day.<start>_<end>_<count>`。
+    fail-open：写失败只告警、不拖垮取数（原始层不许成为生产链路单点）；
+       缺口由门禁「原始层质检」（规则 `idx.day`）与 03:30 补拉任务发现。
+    """
+    if not _RAW_OK or not content:
+        return
+    ts = _TS_BY_KEY.get(key, key)
+    day = datetime.now().strftime("%Y-%m-%d")
+    try:
+        node = (json.loads(content).get("data", {}) or {}).get(key, {}) or {}
+        bars = node.get("day") or []
+        if bars:
+            day = max(str(b[0]) for b in bars)      # 源就是 "YYYY-MM-DD"
+    except Exception:                                # noqa: BLE001  非 JSON 响应：仍落，日期退请求日
+        pass
+    try:
+        _RAW_WRITE("index", day, f"{ts}.day.{start}_{end}_{count}", content,
+                   url=GW, params={"param": f"{key},day,{start},{end},{count},bfq"},
+                   note="腾讯 fqkline day 窗口响应（目录日=响应最新交易日）")
+    except Exception as e:                           # noqa: BLE001
+        log(f"  ⚠️ 原始层写失败 {ts}@{day}：{type(e).__name__}: {e}（已继续取数）")
+
+
 def fetch_day(key, start, end, count=2000):
     """腾讯日线窗口:[start,end] 内最近 min(count,窗口根数) 根,升序返回。
     空返回与异常均重试并换新连接(网关节点粘性);返回 [] / None(最终失败)"""
@@ -179,6 +218,7 @@ def fetch_day(key, start, end, count=2000):
             throttle()
             r = session().get(GW, params={
                 "param": f"{key},day,{start},{end},{count},bfq"}, timeout=20)
+            _raw_land(key, start, end, count, r.content)      # 原始层（P0-1）
             node = r.json().get("data", {}).get(key, {})
             bars = node.get("day") or []
             if bars:

@@ -268,8 +268,10 @@ Rust `backup.rs::spawn_auto_backup` 曾漏掉节流、已补 · 计划任务 `--
 ② **保留**：24h 全留 + 1~7 天每天 ≤4 份 + 7~30 天每天 1 + 30~180 天每周 1 + >180 天每月 1
 + **light 档非 label 完整档硬上限 80 份**（桶选择之后生效、最旧优先砍；只砍完整档）；
 ③ **删除与快照解耦**：`auto`/⑨ 步一律 `--no-prune`（实测删一份 3 万文件的快照要 40 分钟级，
-而 `.auto.lock` 在 prune 期间一直被持有 ⇒ 会把快照堵住）⇒ 新增计划任务
-**「A-data backup prune」（每天 04:10，`prune --yes`）**；`delete_snapshot` 改成
+而 `.auto.lock` 在 prune 期间一直被持有 ⇒ 会把快照堵住）⇒ **删除改为周末夜间一次性窗口**
+（2026-10-16 老板令：**删除从常驻改成"周末夜间一次性"** —— 载体 `scripts\v2\备份删除窗口.py`，
+周六/周日 00:30 起跑、预算 4.5h、10 分钟切片、跑完自删任务本体；
+⚠️ **"任务在不在"不是恒定事实** ⇒ 判据在备份体检 **B11**，不在「日更自动化体检」）；`delete_snapshot` 改成
 **逐条目报进展 + 先改名 `<stamp>.deleting` 再删**（删一半被打断的目录不再伪装成"完整快照"，
 且能被 `stale_deleting_dirs` 续删）；
 ④ **判据** = 门禁**第 41 域「备份域」** `scripts\v2\质检\备份体检.py`（B1 计划任务 Last Result
@@ -571,7 +573,7 @@ B10 瞬态跳过；**28 例判据自检**）；
  **2026-10-14 期货可用性修复批次**（缺陷单 F-1/F-2/F-4/F-5/F-7，口径与实测见 docs §20）：
  `bench/compare` 新增 `--theme`（与 `--alphas` 并集，与 `list --theme` 共用同一筛选函数）；
  `list` 新增 `--family` 与派生字段 **`family`（构造族）**——⚠️ 它是**构造族不是有效性方向**，
- 实测 `theme=momentum` 97 条里 **48 条构造族是 reversal**；240 条既有 `theme` **未重标**（需老板拍板）。
+ 实测 `theme=momentum` 97 条里 **48 条构造族是 reversal**；240 条既有 `theme` **已于 2026-10-15 重标**（48 条 momentum→reversal；读数以 `alpha list --theme momentum --json` 为准，勿抄本条数字）。
  `ic_count==0` 从 `dead` 里分出来单列 **`unavailable`**；`n_names/groups<2` 时 report **顶部**警告
  （`group_power_warning`）；`perf/<id>.csv` 追加 `ls_ret/ls_nav/top_nav_net/bottom_nav_net/ls_nav_net` + **`ls_nav_net_both`（14 列）** = 长腿净 − 空腿**义务**净（两腿成本都算；`cost=0` 时与 `ls_nav_net` 逐位相等）
  （**F-2 合成口径 = 两腿各自扣成本后做差**，不是两腿成本之和 —— 净口径未必更差，见 docs §20）；

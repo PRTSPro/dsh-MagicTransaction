@@ -51,11 +51,11 @@
       "history": "2026-10-11 记为「停在 6、共 26 处」；2026-10-14 实测仍不一致：`在役 7 个 lake` 42 处/13 文件、`在役 7 库` 8 处、`在役 8 个 lake` 5 处、`在役九个` 1 处、`八个在役 lake` 1 处 —— 其中 7/8 均为旧值"
     },
     "门禁域数": {
-      "value": 37,
+      "value": 46,
       "unit": "个",
       "authority": "%PY% -c \"import re,pathlib;print(len(re.findall(r'^\\\\s{4}\\\\(\\\\s*[\\\"\\']([^\\\"\\']+)[\\\"\\']\\\\s*,\\\\s*\\\\[', pathlib.Path(r'E:/A-data/scripts/v2/质检/门禁.py').read_text(encoding='utf-8'), re.M)))\"（或直接看门禁输出末行「覆盖：N 个域」）",
       "authority_note": "门禁自身不硬编码域数（门禁.py:400 用 len(rows)）—— 文档凡写死域数即过期风险点，宜改为『以输出为准』",
-      "measured": "2026-10-14",
+      "measured": "2026-10-18",
       "claims": [
         {
           "file": "AGENTS.md",
@@ -104,11 +104,11 @@
       "history": "2026-10-11 实测 44；2026-10-14 实测 45（新增池）"
     },
     "技能数": {
-      "value": 20,
+      "value": 22,
       "unit": "个",
       "authority": "Get-ChildItem E:\\A-data\\.agents\\skills -Directory  # 每个目录一个技能（SKILL.md 存在于全部）",
       "authority_note": ".agents\\README.md 技能表与 AGENTS.md 技能清单段必须同值；技能体检.py 校验 name=目录名",
-      "measured": "2026-10-14",
+      "measured": "2026-10-18",
       "claims": [],
       "coverage_note": "技能清单以『名字枚举』形式书写，没有可靠的数字锚 → 本事实**不做数字扫描**，靠 .agents\\README.md 与 AGENTS.md 两处清单逐名对照（属人工判据）"
     },

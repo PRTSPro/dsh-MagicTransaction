@@ -379,6 +379,27 @@ def _self_test_domains() -> list[str]:
     return doms
 
 
+def _self_test_fixture_days() -> tuple[str, str]:
+    """自检夹具的两个「缺口日」—— 必须**同时落在每条规则的承诺起点之后**。
+
+    🔴 2026-10-18 修（回归由自检自己抓到）：原先硬编码 `2026-10-11/12`。新增的
+    `idx.day` 规则把 `lake_since` 定在接入日之后（`2026-10-19`，因为源侧不提供
+    "历史某天的窗口快照"，接入前的日子物理不可再生）⇒ 夹具日 < since ⇒ 该规则
+    缺口**恒 0** ⇒ "每条规则恰降 1" 判它 FAIL。
+    ⇒ 夹具日改成**从规则表推导**（取所有非 `@INIT` 的 `lake_since` 的最大值，再往后两天）。
+    `@INIT` 规则的起点 = 账本 `init_date`，而自检把 `init_date` 设成夹具首日 ⇒ 天然满足。
+    """
+    from datetime import date as _date, timedelta as _timedelta
+    starts: list[str] = []
+    for r in RULES.RULES:
+        s = r.get("lake_since")
+        if isinstance(s, str) and s and s != "@INIT":
+            starts.append(s)
+    base = _date.fromisoformat(max(starts)) if starts else _date(2026, 10, 11)
+    d0 = base + _timedelta(days=1)
+    return d0.isoformat(), (d0 + _timedelta(days=1)).isoformat()
+
+
 def _self_test() -> int:
     """负例自证：构造一个"lake 有、原始层没有"的日子 ⇒ RW-1 必红。"""
     ok = True
@@ -393,13 +414,20 @@ def _self_test() -> int:
         # 造一个假规则 + 假 lake_days：绕过 lake，只验"缺口检测"这段逻辑
         import 原始层质检 as _me
 
+        # 🔴 2026-10-18 修：夹具日**不能硬编码**。新增规则 `idx.day` 的
+        #    `lake_since=2026-10-19`（接入日之后才承诺覆盖）会让它的缺口恒 0 ⇒
+        #    原先硬编码的 10-11/10-12 落在 since 之前 ⇒ "每条规则恰降 1" 假 FAIL。
+        #    判据的**承诺起点是规则的一部分**，夹具必须跟上；否则每加一条"未来起点"
+        #    的规则都要改自检，而那正是"判据静默腐烂"的入口。
+        d0, d1 = _self_test_fixture_days()
+
         def fake_lake_days(con, key, table, date_col):
-            return ["2026-10-11", "2026-10-12"]
+            return [d0, d1]
 
         real = _me.lake_days
         _me.lake_days = fake_lake_days
         try:
-            ledger = {"init_date": "2026-10-11", "rules": {}}
+            ledger = {"init_date": d0, "rules": {}}
             r0 = _me.check_rw1(_FakeCon(), ledger)
             n_missing = sum(v.get("missing_days", 0) for v in r0.values())
             print(f"  ① 无原始层文件时 detected 缺口 {n_missing} 个：",
@@ -410,7 +438,7 @@ def _self_test() -> int:
             # 🔴 **逐域补**（2026-10-13 修）：域集合从规则表推导，漏一个域下面立刻红。
             doms = _self_test_domains()
             for _dom in doms:
-                RAW.write(_dom, "2026-10-12", f"selftest.{_dom}", b'[["selftest"]]')
+                RAW.write(_dom, d1, f"selftest.{_dom}", b'[["selftest"]]')
             r1 = _me.check_rw1(_FakeCon(), ledger)
             detail = {k: v.get("missing_days") for k, v in r1.items()}
             print(f"  ② 补一天后各规则仍缺的天数：{detail}")
@@ -430,8 +458,8 @@ def _self_test() -> int:
             ok &= not worse
 
             # 把剩下的登记进账本 ⇒ 应变成"不判红"
-            r2 = _me.check_rw1(_FakeCon(), {"init_date": "2026-10-11", "rules": {
-                k: {"accepted": ["2026-10-11"], "n": 1} for k in r1}})
+            r2 = _me.check_rw1(_FakeCon(), {"init_date": d0, "rules": {
+                k: {"accepted": [d0], "n": 1} for k in r1}})
             zero = all(v.get("missing_days", 1) == 0 for v in r2.values() if "error" not in v)
             print("  ③ 账本登记后不再判红：", "OK" if zero else "FAIL")
             ok &= zero

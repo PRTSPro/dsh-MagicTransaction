@@ -91,8 +91,22 @@ PHASE_LOCK = {
     #        两族并发 = 跨族读写竞态（读到的可能是半程状态）。**分时点跑 ≠ 可以并发跑**。
     "ingest": "ashare", "derive": "ashare",
     "crypto": "crypto", "futures": "fut", "research": "rep",
-    "rawbackfill": "raw",                    # 只写 parquet_v2\raw，不碰任何 catalog
+    "rawbackfill": "global",                 # 见下方 🔴 注释（原写 "raw" 是错的）
 }
+
+# 🔴 2026-10-18 修（**实测撞锁**，不是理论风险）：`rawbackfill` 原持 `raw` 键，注释写的是
+#    「只写 parquet_v2\raw，不碰任何 catalog」—— 那句话是**错的**。`补拉原始层.py` 的
+#    `BACKFILL` 里，crypto/ann/rep/eastmoney 四个域的补拉命令**复用各域日更脚本**
+#    （`加密日更.py` → ducklake_crypto、`公告日更.py` → ducklake_ann、
+#     `研报日更.py` → ducklake_rep、`东财落地.py` → biz），**每一个都写 DuckLake**。
+#    ⇒ 持 `raw` 键时它与 crypto/ann/rep 机械任务**可并发**（键不同 ⇒ 不互斥），
+#      而它们写同一个 SQLite WAL catalog（单写者）⇒ 必撞。
+#    实测证据（2026-10-18 08:28，恢复机械层后第一轮）：补拉与「加密机械」同时跑，
+#      c1 rc=1 `TransactionContext Error: cannot rollback - no transaction is active`、
+#      c3 rc=1 `Failed to commit DuckLake transaction: database is locked`。
+#    修法 = 改持 **global**（万能键，`lockfile_holders()` 双向可见）⇒ 与**所有**域互斥。
+#    ⚠️ 这是**变严**（互斥面变大），不是放宽；代价 = 03:30 补拉会挡住 03:00/04:00 的
+#      crypto 轮（它们本就写同一个库，挡是对的 —— 让路语义见 日更编排.md §3.1）。
 
 
 def lock_path(key: str) -> Path:

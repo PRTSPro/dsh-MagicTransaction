@@ -152,6 +152,10 @@ const EXCLUDE_PREFIXES: &[&str] = &[
     //    验收后才删）。**必须排除**：它是 52 GB 的**重复数据**，进快照等于把备份量翻倍。
     //    验收通过后删除该目录，此条可一并摘掉。
     "_old_parquet_v2_", // 前缀匹配 ⇒ 覆盖 _old_parquet_v2_20261017 等
+    // 🔴 2026-10-18 老板拍板：**过程文件不进快照**（97 GB，按约定本就可整体清理）。
+    //    ⚠️ 例外见 `EXCLUDE_EXCEPTIONS`：`工作区/缺陷单` 照进（判据凭据）。
+    //    ⚠️ 与 `报告\`、`logs\` 的区别：那两类承担事实/审计，`工作区\` 只承担"当时的草稿"。
+    "工作区",
 ];
 
 /// 🔴 **原始层大域单列 `raw` 档**（2026-10-15 老板批 a）。
@@ -455,7 +459,21 @@ fn latest_complete_mirror(dest: &Path, tier: &str) -> Option<PathBuf> {
 }
 
 // ---------------------------------------------------------------- 排除 / 实拷判定
+/// 🔴 **2026-10-18 老板拍板**：`工作区\`（97 GB 过程文件）排除出快照 ——
+/// 它按 `.agents\docs\文件与工作区约定.md` 本来就是「过程文件，可整体清理」，
+/// 不是资产；把它们逐份硬链接进 G 盘既拖慢快照又不增加任何可恢复价值。
+/// ⚠️ **但** `工作区\缺陷单\` 必须保留：它是**判据凭据**（六段正文 + 证据 sha256 指纹，
+/// 门禁「缺陷单域」D5/D6 靠它证明"结论没被改过"）—— 丢了就再也无法验证历史结论。
+/// 例外表语义 = 前缀命中 EXCLUDE 但这些子路径**照进快照**（见 `is_excluded`）。
+const EXCLUDE_EXCEPTIONS: &[&str] = &["工作区/缺陷单"];
+
 fn is_excluded(rel: &str) -> bool {
+    if EXCLUDE_EXCEPTIONS
+        .iter()
+        .any(|p| rel == *p || rel.starts_with(&format!("{p}/")))
+    {
+        return false; // 例外：即使祖先被排除，这条也要进
+    }
     EXCLUDE_PREFIXES
         .iter()
         .any(|p| rel == *p || rel.starts_with(&format!("{p}/")))
@@ -4471,6 +4489,30 @@ mod tests {
         assert!(!is_excluded(".venv2/x"));
         assert!(!is_excluded("scripts/md_tools/src/main.rs"));
         assert!(!is_excluded("_tmpX/y"));
+    }
+
+    /// 🔴 2026-10-18 老板拍板：`工作区/` 过程文件不进快照，**但缺陷单例外必须进**。
+    /// 这条测试是那次口径变更的**判据**（改坏任一侧即红）：
+    ///  · 排除工作区 ⇒ 97 GB 过程文件不再拖快照；
+    ///  · 保留 `工作区/缺陷单` ⇒ 判据凭据（六段正文 + 证据 sha256）不丢 —— 丢了门禁 D5/D6
+    ///    就再也无法证明"历史结论没被改过"。
+    #[test]
+    fn workspace_excluded_but_defect_sheets_kept() {
+        // 过程文件：排除
+        assert!(is_excluded("工作区"));
+        assert!(is_excluded("工作区/三层架构迁移_20261017/_探路径_20261017.py"));
+        assert!(is_excluded("工作区/日更自动化_20261009/报告.md"));
+        // 缺陷单：**例外保留**（含其证据文件）
+        assert!(!is_excluded("工作区/缺陷单"));
+        assert!(!is_excluded("工作区/缺陷单/README.md"));
+        assert!(!is_excluded("工作区/缺陷单/20261017-01/缺陷单.md"));
+        assert!(!is_excluded("工作区/缺陷单/20261017-01/证据_池排名分母.md"));
+        // 报告/日志本来就进档（不属于本次口径变更，作为反向控制）
+        assert!(!is_excluded("报告/复盘/2026-10-17/复盘.md"));
+        assert!(!is_excluded("logs/2026-10-18/seg-misc-0043.jsonl"));
+        // 相似名不得误伤例外；也不得把"同名前缀"误判成排除（边界 = 等于或带 /）
+        assert!(!is_excluded("工作区_old/x"));   // 同名前缀：**不进**排除（is_excluded 是边界匹配）
+        assert!(is_excluded("工作区/缺陷单X/x")); // 例外是精确前缀 `工作区/缺陷单`，`缺陷单X` 不享例外
     }
 
     #[test]
