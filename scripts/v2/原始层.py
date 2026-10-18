@@ -339,7 +339,8 @@ def write(domain: str, date: str, ident: str, payload: bytes, *,
           url: str = "", params: dict | None = None, note: str = "",
           mtime: float | None = None,
           chunks: list[dict] | None = None,
-          cover: dict | list | tuple | None = None) -> dict:
+          cover: dict | list | tuple | None = None,
+          partial: bool = False) -> dict:
     """把**源原样字节**落进原始层。返回 {path, bytes, sha256, new, changed}。
 
     - `ident`：自然键（业务指定），最终文件名 = `<ident>.gz`（若未以 .gz 结尾）
@@ -351,6 +352,12 @@ def write(domain: str, date: str, ident: str, payload: bytes, *,
       不能拿"进程里第一次请求的参数"充数（E-05 事故，见模块头）。
     - `cover`：本载荷**覆盖的数据日**：`{"start":…, "end":…, "days":[…]}` / `[日,…]` /
       `(start, end)` / `{"start":…,"end":…}`；不给时按 `params` 用 `cover_from_params` 推。
+    - `partial`：本次取数**中途失败**（分页只跑了一半就抛了）⇒ 标 `partial=True`。
+      🔴 为什么必须有（2026-10-18 实测，包 F 回补时抓到）：`_raw_scope` 在异常退出时**仍会
+      把已成功的那几页落盘**，而 `.meta.cover` 是按**请求参数**推的（= 整个请求窗口）⇒
+      一份只有 4 天的文件会声称自己覆盖 6 天。实测 4 个 (标的×周期) 因此被"续跑判据"跳过、
+      缺口留在那里 —— **覆盖判据从字节读**才把它照出来。标上 `partial` 之后：
+      `.meta.cover.partial=True`，判据的"元数据兜底"路径**拒绝**它，续跑也只认字节。
     """
     ident = _norm_ident(ident)
     name = ident + ".gz"
@@ -361,6 +368,10 @@ def write(domain: str, date: str, ident: str, payload: bytes, *,
     meta_chunks, cover_doc = _chunk_docs(chunks, url, params, payload, cover)
     if cover_doc is None:
         cover_doc = _auto_cover(meta_chunks)
+    if partial and cover_doc is not None:
+        cover_doc["partial"] = True
+    if partial and not note.endswith("partial"):
+        note = (note + " partial").strip()
 
     if not _enabled():
         _note(f"[raw:{domain}] 落盘开关关闭（{ENV_SWITCH}=0），跳过 {name}")
@@ -398,7 +409,7 @@ def write(domain: str, date: str, ident: str, payload: bytes, *,
         "url": url, "params": meta_chunks[0].get("params", {}),
         "params_last": meta_chunks[-1].get("params", {}),
         "chunks": meta_chunks, "chunks_n": len(meta_chunks),
-        "cover": cover_doc,
+        "cover": cover_doc, "partial": bool(partial),
         "note": note,
         "src_mtime": mt, "landed_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }, ensure_ascii=False, indent=1).encode("utf-8"))
@@ -772,6 +783,21 @@ def _self_test() -> int:
                   f"{(c_tx or {}).get('end')} / 认不出={c_no}）：",
                   "OK" if good13 else "FAIL")
             ok &= bool(good13)
+
+            # ⑮ **半截文件必须留痕**（`partial`）：取数中途失败仍会落盘已成功的页，
+            #    若不打标，`.meta.cover`（按请求窗口推）会**声称覆盖整个窗口** ⇒
+            #    续跑与判据都被骗过（2026-10-18 包 F 回补实测踩到 4 个 (标的×周期)）。
+            #    负例化身：`write` 把 `partial=` 丢掉/恒 False ⇒ 本项 FAIL。
+            write("crypto", "2026-10-13", "PART.funding", b'[{"symbol":"X"}]',
+                  params={"startTime": 1791849600000, "endTime": 1792108799000},
+                  partial=True)
+            m_pt = read_meta("crypto", "2026-10-13", "PART.funding")
+            good15 = bool(m_pt.get("partial")) and bool((m_pt.get("cover") or {}).get("partial")) \
+                and "partial" in str(m_pt.get("note", ""))
+            print(f"  ⑮ 半截文件标 partial（meta.partial={m_pt.get('partial')} / "
+                  f"cover.partial={(m_pt.get('cover') or {}).get('partial')} / "
+                  f"note={m_pt.get('note')!r}）：", "OK" if good15 else "FAIL")
+            ok &= bool(good15)
         finally:
             RAW_ROOT = saved
     print("自检：" + ("PASS" if ok else "FAIL"))

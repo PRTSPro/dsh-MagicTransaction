@@ -459,6 +459,8 @@ def _cover_of_file(domain: str, day: str, name: str, probe: str,
 
     顺序：① `cover_probe` 从**字节**解析（最硬）→ ② 退到 `.meta.cover`/参数推算（软）。
     两者都有且**不相容**时计 `_PROBE_STAT["meta_conflict"]`（不许静默采信元数据）。
+    ⚠️ `cover.partial=True`（这份文件是**半截**的，取数中途失败）⇒ 兜底路径**一律拒绝**
+    —— 半截文件的"请求窗口"不是它真正覆盖的范围（实测 4 个 (标的×周期) 因此被漏掉）。
 
     🔴 `allow_meta=False`（规则 `cover_meta_fallback`）= **只认字节**。为什么需要它：
     有些源的"请求窗口"**不等于**"响应实际覆盖的窗口" —— 腾讯 fqkline 带 `count` 封顶
@@ -496,7 +498,9 @@ def _cover_of_file(domain: str, day: str, name: str, probe: str,
             need = {d for d in days if meta["start"] <= d <= meta["end"]}
             if not need:                       # 字节说覆盖、元数据说不覆盖 ⇒ 必须可见
                 _PROBE_STAT["meta_conflict"] = _PROBE_STAT.get("meta_conflict", 0) + 1
-    if not got and meta and allow_meta:
+    # ⚠️ `meta` 在这里是 `RAW.cover_of()` 的返回 = **cover 字典本身**（不是整份 `.meta`）
+    #    ⇒ `partial` 标记在它的顶层（自检 ⑩c 抓到过：写成 `meta["cover"]["partial"]` 就永远读不到）。
+    if not got and meta and allow_meta and not meta.get("partial"):
         got = ("meta", {"start": meta.get("start", ""), "end": meta.get("end", ""),
                         "days": meta.get("days")})
     _COVER_CACHE[ck] = got
@@ -504,7 +508,7 @@ def _cover_of_file(domain: str, day: str, name: str, probe: str,
 
 
 def covers_day(cover: dict, day: str, *, fut_like: bool = False) -> bool:
-    """`day` 是否被这份覆盖罩住。
+    r"""`day` 是否被这份覆盖罩住。
 
     ⚠️ `fut_like`（期货）：字节里是**日历日**，而判据问的是 `trading_day`；
     夜盘（21:00~次日 02:30）归**下一交易日** ⇒ 日历日 `day-1` 的夜盘 bar 属于交易日 `day`。
@@ -515,6 +519,9 @@ def covers_day(cover: dict, day: str, *, fut_like: bool = False) -> bool:
     实测那 12 条"邻日覆盖"**全部**是「覆盖文件的字节里有**日历日 D 当天**的 bar」这一档
     （A 档 12 / B 档 0 / 无覆盖 0）⇒ 宽松条款**当时一条都没用上**，没有掩盖任何东西。
     留这条注释是为了下次有人怀疑它时**直接跑那个脚本**，而不是重新推演一遍。
+    ⚠️ 本 docstring 是 **raw 字符串**（前缀 r）：里面有 Windows 路径的单反斜杠 —— 非 raw 会触发
+    `SyntaxWarning: invalid escape sequence`，而门禁把域输出的**最后一行**当「结论」列
+    ⇒ 那句警告会**顶掉**真正的结论行（2026-10-18 实测踩到）。
     """
     days = cover.get("days")
     if days:
@@ -1311,6 +1318,20 @@ def _self_test() -> int:
                   "OK" if good10b else "FAIL（假绿路径没被挡住）")
             ok &= bool(good10b)
 
+            # ⑩c **半截文件（`partial`）连"允许兜底"也不认**：取数中途失败的文件其"请求窗口"
+            #     不是它真正覆盖的范围（实测 4 个 (标的×周期) 因此被漏掉）。
+            #     负例化身：`_cover_of_file` 里不检查 `cover.partial` ⇒ 本项 FAIL。
+            RAW.write("fut", _dX, "SELF3.DCE", b"<html>502</html>",
+                      params={"start": "2026-01-01", "end": _dX}, partial=True)
+            _me._DIR_CACHE.clear()
+            _me._RAWDAYS_CACHE.clear()
+            _me._COVER_CACHE.clear()
+            h_part = _me.cover_hit("fut", d1, "SELF3.DCE",
+                                   dict(_fut_rule, cover_meta_fallback=True))
+            print(f"  ⑩c 半截文件（partial）不作覆盖依据：{bool(h_part)}（必须 False）：",
+                  "OK" if not h_part else "FAIL")
+            ok &= not h_part
+
             # ⑪ prober 三形态各认一种源的原样字节（认不出必须返回 None，**不猜**）
             _b = (b'[[1791849600000,"1","1","1","1","1"],[1792108799000,"2","2","2","2","2"]]')
             _f = ('var _t=([{"d":"2026-10-16","c":"1"},{"d":"2026-10-16 21:30:00","c":"2"}]);'
@@ -1507,11 +1528,16 @@ def main(argv: list[str]) -> int:
     n_bad = sum(len(v.get("bad", [])) for v in rw2.values())
     n_checked = sum(v.get("checked", 0) for v in rw2.values())
     n_covered = sum(int(v.get("covered_elsewhere") or 0) for v in rw1.values())
+    ev_total: dict = {}
+    for v in rw1.values():
+        for k, n in (v.get("covered_evidence") or {}).items():
+            ev_total[k] = ev_total.get(k, 0) + int(n)
     cover_stat = {"probes": _PROBE_STAT.get("parses", 0),
                   "budget_hit": _PROBE_STAT.get("budget_hit", 0),
                   "budget": COVER_PROBE_BUDGET,
                   "meta_conflict": _PROBE_STAT.get("meta_conflict", 0),
-                  "covered_total": n_covered}
+                  "covered_total": n_covered,
+                  "evidence_total": dict(ev_total)}
     if cover_stat["budget_hit"]:
         warns.append(
             f"覆盖取证：达到解析上限 {COVER_PROBE_BUDGET} 份"
@@ -1598,6 +1624,15 @@ def main(argv: list[str]) -> int:
           + (f"（init {ledger.get('init_date')}；{stale.get('total', 0)} 条"
              + (f"，陈旧 {stale['repaired_n']} 条" if stale.get("repaired_n") else "")
              + "）" if ledger else "（不存在）"))
+    # 覆盖语义（(d)）的总读数：**摆在这一行**，让"某个域报 0"这件事自解释
+    # （否则只看 `missing_detail_total=0` 的人无法区分"文件都在当日目录"与"字节在邻日"）。
+    if n_covered or cover_stat["probes"]:
+        print(f"  邻日覆盖（有据）：合计 {n_covered:,} 个｜取证方式 "
+              f"{cover_stat['evidence_total'] or '-'}｜解析载荷 {cover_stat['probes']:,} 份"
+              + (f"（**达上限未证 {cover_stat['budget_hit']} 次**）"
+                 if cover_stat["budget_hit"] else "")
+              + (f"｜字节与 .meta 冲突 {cover_stat['meta_conflict']} 处"
+                 if cover_stat["meta_conflict"] else ""))
     print()
     if warns:
         print(f"⚠️ {len(warns)} 条提示：")

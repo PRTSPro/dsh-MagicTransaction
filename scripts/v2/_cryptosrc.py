@@ -281,6 +281,8 @@ class HttpClient:
         self.raw_written = 0                  # 暂存的**分片数**（= HTTP 响应份数）
         self.raw_files = 0                     # 实际**落盘文件数**（多分片合并后）
         self.raw_failed = 0
+        # 本次作用域是否**半截**（异常退出）——由 `_raw_scope` 置位，落盘时标 `partial`
+        self._raw_partial = False
         # ⚠️ 逐分片元数据在**模块级** `_RAW_CMETA`（与 `_RAW_BUF` 同键同生命周期）——
         #    原先这里是 `self._raw_first_meta`（实例属性 + 只记首个请求）⇒ E-05 撒谎的根因。
         s = requests.Session()
@@ -421,6 +423,7 @@ class HttpClient:
             chunks += len(parts)
             payload = parts[0] if len(parts) == 1 else _join_chunks(parts)
             first = metas[0] if metas else {}
+            partial = bool(self._raw_partial)
             try:
                 import 原始层 as _R
                 # ⚠️ 归到**数据日期**（请求区间起点），不是运行日 —— 否则多天补拉会互相覆盖
@@ -428,7 +431,10 @@ class HttpClient:
                 res = _R.write(self.raw_domain, day, key, payload,
                                url=first.get("url", ""), params=first.get("params"),
                                chunks=metas or None,
-                               cover=_cover_of_chunks(metas),
+                               # 覆盖区间**先看字节**（`_cover_of_payload`）：分页中途失败时
+                               # "按参数推"会声称覆盖整个请求窗口（实测踩到，见该函数注释）
+                               cover=_cover_of_chunks(metas, payload),
+                               partial=partial,
                                note=("http-bytes" if len(parts) == 1
                                      else f"http-bytes x{len(parts)}chunks"))
                 if not res.get("error") and not res.get("skipped"):
@@ -457,30 +463,55 @@ def _sha256_bytes(b: bytes) -> str:
     return _h.sha256(bytes(b)).hexdigest()
 
 
-def _cover_of_chunks(metas: list[dict]) -> dict | None:
-    """各分片请求区间的**并集** → 这份载荷覆盖的数据日 `{start, end, src:"chunks"}`。
+def _cover_of_payload(payload: bytes) -> dict | None:
+    r"""从**载荷字节**推这份响应覆盖的数据日区间 → `{"start","end","src":"payload"}`。
 
-    为什么要并集：一份文件可能由多页拼成（Binance 1m × 多日 = 多页），每页各带一个请求区间；
-    覆盖判据要回答的是"**这份文件里有没有 D 那天的字节**" ⇒ 取并集才是它的语义。
-    认不出（无时间参数）⇒ 返回 None，`原始层.write` 会退到"按首片参数推"，推不出就不写 cover。
+    🔴 为什么不直接用请求参数（2026-10-18 实测，包 F 回补时抓到）：分页**中途失败**时
+    `_raw_scope` 仍会把已成功的那几页落盘，而"按参数推"的覆盖区间是**整个请求窗口**
+    ⇒ 实测一份只有 10-13~10-16 的 1m 文件声称自己覆盖到 10-17 ⇒ 续跑判据被它骗过、
+    缺口留在原地（覆盖判据**从字节读**才把它照出来）。这里改成从字节里扫时间戳：
+    Binance 的 klines/funding/data 三类载荷都带毫秒时间戳（`openTime`/`fundingTime`/
+    `timestamp`，或数组首元素），且都落在**同一个窄区间**（2020-09 之后、2030 之前）。
+    ⚠️ 只取 min/max 两个端点（不做逐条日期集合）—— 精确的"哪几天"由判据侧的结构化 prober
+    （`质检\原始层质检.probe_binance_json`）负责；这里只保证「元数据不夸大」。
+    扫不到（形态不认识）⇒ 返回 None，调用方退回请求参数并标 `src="chunks"`。
     """
+    import re as _re
+    # 13 位毫秒：1.6e12(2020-09)~1.9e12(2030) 这一段才是"时间戳"，别的量级不认（**不猜**）
+    ms = [int(m) for m in _re.findall(rb"\b1[6-9][0-9]{11}\b", payload)]
+    if not ms:
+        return None
+    return {"start": _ms_to_day(min(ms)), "end": _ms_to_day(max(ms)), "src": "payload"}
+
+
+def _ms_to_day(ms: int) -> str:
+    return datetime.fromtimestamp(int(ms) / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
+
+
+def _cover_of_chunks(metas: list[dict], payload: bytes = b"") -> dict | None:
+    """覆盖区间：**先看字节**（`_cover_of_payload`），扫不到才用各分片请求区间的并集。
+
+    为什么要并集（兜底路径）：一份文件可能由多页拼成（Binance 1m × 多日 = 多页），
+    每页各带一个请求区间；覆盖判据要回答的是"**这份文件里有没有 D 那天的字节**"。
+    认不出（无时间参数、也不认形态）⇒ 返回 None，`原始层.write` 会退到"按首片参数推"。
+    """
+    got = _cover_of_payload(payload) if payload else None
+    if got:
+        return got
     import 原始层 as _R
-    los, his, days = [], [], set()
+    los, his = [], []
     for m in metas or []:
-        got = _R.cover_from_params(m.get("params"))
-        if not got:
+        g = _R.cover_from_params(m.get("params"))
+        if not g:
             continue
-        if got.get("start"):
-            los.append(got["start"])
-        if got.get("end"):
-            his.append(got["end"])
+        if g.get("start"):
+            los.append(g["start"])
+        if g.get("end"):
+            his.append(g["end"])
     if not los and not his:
         return None
-    out = {"start": min(los) if los else min(his), "end": max(his) if his else max(los),
-           "src": "chunks"}
-    if days:
-        out["days"] = sorted(days)
-    return out
+    return {"start": min(los) if los else min(his), "end": max(his) if his else max(los),
+            "src": "chunks"}
 
 
 @contextmanager
@@ -490,11 +521,19 @@ def _raw_scope(http: HttpClient, key: str):
     为什么用作用域：
       - `HttpClient` 实例跨标的/跨数据集共享，裸赋值会互相覆盖（写错文件 = 原始层错位）；
       - 分页（一个作用域内多次请求）必须在**退出时**才落盘，否则后页覆盖前页（实测踩到）。
+
+    🔴 **异常退出时标 `partial`**（2026-10-18 实测抓到）：分页跑到一半抛异常（429/预算耗尽）时，
+    已成功的那几页**仍会落盘**（这是对的：它们是真实的源字节），但必须让"这份文件是半截的"
+    **可见**——否则 `.meta` 会声称覆盖整个请求窗口，续跑与判据都会被骗过。
     """
     prev = getattr(http, "raw_key", "")
+    prev_partial = getattr(http, "_raw_partial", False)
     try:
         http.raw_key = key or prev
         yield http
+    except BaseException:
+        http._raw_partial = True        # 正在传播的异常 ⇒ 本次作用域是半截的
+        raise
     finally:
         http.raw_key = prev
         try:
@@ -503,6 +542,7 @@ def _raw_scope(http: HttpClient, key: str):
         except Exception as e:  # noqa: BLE001
             http.raw_failed += 1
             print(f"  ⚠️ 原始层合并落盘失败（{type(e).__name__}: {e}）", flush=True)
+        http._raw_partial = prev_partial
 
 
 
@@ -1175,6 +1215,40 @@ def _self_test() -> int:
             print(f"     · 逐分片登记齐全（chunks_n={m6.get('chunks_n')}）：",
                   "OK" if good6b else "FAIL")
             ok &= bool(good6b)
+
+            # ---- ⑦ **半截文件必须标 `partial`**（2026-10-18 包 F 回补实测抓到的真缺陷）：
+            #         分页跑到一半抛异常（429/预算耗尽）时，已成功的那几页**仍会落盘** ——
+            #         若不打标，`.meta.cover` 会声称覆盖**整个请求窗口**，续跑判据被它骗过
+            #         （实测 4 个 (标的×周期) 因此留在缺口里，判据从字节读才照出来）。
+            #         负例化身：`_raw_scope` 去掉 `except BaseException: _raw_partial=True`
+            #         ⇒ 本项 FAIL。
+            class _FailSecond:
+                def __init__(self, body):
+                    self.n, self.body = 0, body
+
+                def get(self, url, params=None, timeout=None):
+                    self.n += 1
+                    if self.n >= 2:
+                        raise RuntimeError("模拟分页中途失败（429/预算耗尽）")
+                    return _FakeResp(self.body)
+
+            F7 = "FFFUSDT"
+            h7 = HttpClient(pause=0.0, budget_s=60.0, proxy="", raw_domain=RAW_DOMAIN)
+            h7._s = _FailSecond(json.dumps(bars).encode())
+            raised = False
+            try:
+                # limit=1 ⇒ 首页"看起来没满"不成立，会继续翻页 ⇒ 第二页必抛
+                binance_klines(h7, F7, "1m", "2026-10-13", "2026-10-15 23:59:59", limit=1)
+            except Exception:                                # noqa: BLE001
+                raised = True
+            m7 = _R.read_meta(RAW_DOMAIN, "2026-10-13", f"{F7}.klines.1m")
+            cov7 = m7.get("cover") or {}
+            good7 = raised and bool(m7.get("partial")) and bool(cov7.get("partial"))
+            print(f"  ⑦ 分页中途失败 ⇒ 半截文件标 partial（抛出={raised} / "
+                  f"meta.partial={m7.get('partial')} / "
+                  f"cover={ {k: cov7.get(k) for k in ('start', 'end', 'partial', 'src')} }）：",
+                  "OK" if good7 else "FAIL")
+            ok &= bool(good7)
         finally:
             _R.RAW_ROOT = saved
             RAW_ENABLED = saved_enabled
