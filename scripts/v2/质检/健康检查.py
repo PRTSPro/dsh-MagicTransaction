@@ -42,7 +42,10 @@ def fmt_gb(n):
 
 
 #: 交易日历（SSE；日更脚本同源）—— 数据新鲜度按**交易日**判，不按日历天（2026-10-04 修）
-CALENDAR = Path(r"E:\A-data\元数据\交易日历.csv")
+#: 🔴 2026-10-18（L-01）：路径改走**正本常量**（原为硬编码 `E:\A-data\...`）——
+#: 硬编码的后果不是"报错"而是「换盘后读不到日历 ⇒ 水位判据静默退化」；
+#: 同族已修三处（lake 视图 / 池 rule_sql / 策略 fin_sql），这是第四次。
+from 交易日历 import DEFAULT_PATH as CALENDAR  # noqa: E402
 
 
 def _trading_day_lag(last: "date"):

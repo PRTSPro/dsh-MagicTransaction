@@ -29,7 +29,12 @@ TODAY = datetime.now().strftime("%Y%m%d")
 
 def _last_trade_day():
     import pandas as pd
-    cal = pd.read_csv(r"E:\A-data\元数据\交易日历.csv", dtype={"cal_date": str})
+    # 🔴 2026-10-18（L-01）：改走**正本常量**（原为硬编码盘符；换盘后读不到日历会静默退化）
+    _v2 = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    if _v2 not in sys.path:
+        sys.path.insert(0, _v2)
+    from 交易日历 import DEFAULT_PATH as _CAL
+    cal = pd.read_csv(_CAL, dtype={"cal_date": str})
     days = sorted(cal[cal["is_open"] == 1]["cal_date"].astype(str))
     return [d for d in days if d < TODAY][-1]
 

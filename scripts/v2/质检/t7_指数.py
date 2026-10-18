@@ -35,7 +35,11 @@ from 路径 import RAW_ROOT, FACT_ROOT  # noqa: E402
 # 迁移前的 index.duckdb 保留作回滚（ADATA_DB_MODE=legacy）
 IDX_LAKE = LAKES["idx"].catalog
 IDX_DIR = FACT_ROOT / "index_day"
-CAL = Path(r"E:\A-data\元数据\交易日历.csv")
+# 🔴 2026-10-18（L-01）：日历路径改走**正本常量**，不再硬编码盘符 ——
+# 硬编码的后果不是"报错"而是「换盘后读不到日历 ⇒ 判据静默退化」（历史上有过
+# 「日历文件停住 ⇒ 三处判据同源自指全绿」的事故）。同族已修三处：
+# lake 视图 / 池 rule_sql / 策略 fin_sql —— 这是第四次。
+from 交易日历 import DEFAULT_PATH as CAL  # noqa: E402
 TOL = 0.01
 RECENT_N = 500                      # 近期严格门(约 2 个年度):零缺口零违例
 SINA_CHECK = [("sh000001", "000001.SH"), ("sh000300", "000300.SH"),

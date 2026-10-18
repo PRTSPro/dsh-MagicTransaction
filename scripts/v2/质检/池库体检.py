@@ -262,6 +262,48 @@ def _attach(con, db: str | None) -> str:
     return str(p)
 
 
+def index_weight_scale_check(con, alias: str = "pool") -> tuple[list[str], list[str]]:
+    """`index_weight_monthly` 的**月度量级**检查 —— 抓「半截月」。返回 `(errors, warnings)`。
+
+    🔴 为什么加（2026-10-18 数据层审查 A-03，实测）：
+    `指数成分月度落地.py:100-110` 的缺口判据只问「**这个月在不在**」——
+    ⇒ 一个月**只有一半行**时它认为"在"、`_chunk_fill_gap` 永不补 ⇒ **半截月永久驻留**。
+    实测 `20160129` = **386 行 / sum(weight)=42.9**，而同表其余月份是 **798~800 行 / sum=100.0**
+    （全表只有这 1 个月的权重和偏离 100 超过 5）。
+    它影响的是**冻结 oracle**（校准中证800 重建会得假不符），生产池不依赖它。
+
+    ⚠️ `20160129` **物理不可回补**：该域数据源 = tushare（代理 `t.xiaodefa.top`），
+    2026-10-18 实测返回 `token已过期` ⇒ 源侧已死；故按仓规**显式登记**进 `KNOWN`
+    （不是静默放过），源恢复后要摘除。
+    """
+    KNOWN = {("000906.SH", "20160129"):
+             "源侧已死（tushare 代理 token 过期，2026-10-18 实测），物理不可回补"}
+    errors: list[str] = []
+    warnings: list[str] = []
+    try:
+        rows = con.execute(f"""
+          WITH m AS (SELECT index_code, CAST(trade_date AS VARCHAR) ym,
+                            count(*) n, sum(weight) w
+                     FROM {alias}.index_weight_monthly GROUP BY 1, 2),
+               med AS (SELECT index_code, median(n) med_n FROM m GROUP BY 1)
+          SELECT m.index_code, m.ym, m.n, round(m.w, 1), med.med_n, med.med_n * 0.6
+            FROM m JOIN med USING (index_code)
+           WHERE m.n < med.med_n * 0.6 OR abs(m.w - 100) > 5
+           ORDER BY m.index_code, m.ym
+        """).fetchall()
+    except Exception as e:                                   # noqa: BLE001
+        warnings.append(f"index_weight_monthly 量级检查跳过（{type(e).__name__}: {e}）")
+        return errors, warnings
+    for idx, ym, n, w, med_n, thr in rows:
+        msg = (f"index_weight_monthly 半截月：{idx} {ym} = {n} 行 / sum(weight)={w}"
+               f"（该指数月度中位 {med_n:.0f} 行、阈值 {thr:.0f}、正常权重和 ≈100）")
+        if (idx, ym) in KNOWN:
+            warnings.append(f"{msg} —— **已知**：{KNOWN[(idx, ym)]}")
+        else:
+            errors.append(f"{msg} ⇒ 缺口判据只看「月份在不在」⇒ 会永久驻留，需专项补")
+    return errors, warnings
+
+
 def audit(db: str | None = None, max_age_days: int = DEFAULT_MAX_AGE_DAYS,
           coverage_warn_days: int = DEFAULT_COVERAGE_WARN_DAYS) -> dict:
     con = duckdb.connect()
@@ -286,6 +328,10 @@ def audit(db: str | None = None, max_age_days: int = DEFAULT_MAX_AGE_DAYS,
         _re, _rw = rule_sql_paths_check([(n, k, s, q) for n, k, s, q in _rule_rows])
         errors.extend(_re)
         warnings.extend(_rw)
+        # index_weight_monthly 的**月度量级**（2026-10-18 A-03：半截月会永久驻留）
+        _ie, _iw = index_weight_scale_check(con)
+        errors.extend(_ie)
+        warnings.extend(_iw)
         for name, kind, pit, asof, desc, src, updated_at in pools:
             n_seg, n_code, d0, d1 = con.execute(
                 "SELECT count(*), count(DISTINCT ts_code), min(valid_from), "
