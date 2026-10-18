@@ -1825,8 +1825,19 @@ def main(argv: list) -> int:
                 _gap_map = {f: kline_gap_days(con, f, _gap_lo, days[-1]) for f in freqs}
                 _n_gap = sum(len(v) for m in _gap_map.values() for v in m.values())
                 log(f"[kline] 中间洞扫描：{_n_gap} 个（标的×日，窗口 {_gap_lo}~{days[-1]}）")
-                _key = {s: min([_by_f[f][s] for f in freqs if s in _by_f[f]], default=None)
-                        for s in symbols}
+                # 🔴 2026-10-18：排序键要把**中间洞的最旧日**算进去。
+                #    否则「水位新、但中间缺 8 天」的标的（C3 里 269 个全是这种）排序靠后，
+                #    永远轮不到（实测：某轮跑了 15 只，全是水位更旧的，C3 点名的 1000PEPEUSDT
+                #    水位 10-17、缺 7 天，却排在第 20 位之后）。
+                #    口径 = 该标的「**最旧的未完成日**」（水位与洞取更早者）—— 这才是真实落后程度。
+                _key = {}
+                for s in symbols:
+                    _c = [_by_f[f][s] for f in freqs if s in _by_f[f]]
+                    for f in freqs:
+                        _g = _gap_map.get(f, {}).get(s)
+                        if _g:
+                            _c.append(min(_g))
+                    _key[s] = min(_c, default=None)
             else:
                 _wm = watermarks(con, ds)
                 _key = {s: _wm.get(s) for s in symbols}
