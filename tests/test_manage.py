@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""manage 契约测试（契约 §3-§6.2）：ctx 原语 / merge 规则 / 事件驱动 / 两遍管线端到端。
+r"""manage 契约测试（契约 §3-§6.2）：ctx 原语 / merge 规则 / 事件驱动 / 两遍管线端到端。
 
 跑法：%PY% E:\A-data\apps\strategy\tests\test_manage.py
 需要 strategy.exe（build.py build --release）；缺失时端到端用例 SKIP。
@@ -236,6 +236,25 @@ def main() -> int:
     ok("frac 直通（entries 侧为空）",
        float(m.loc[m["action"] == "sell", "frac"].iloc[0]) == 0.5
        and m.loc[m["action"] == "buy", "frac"].isna().all())
+    # 🔴 DEF-20261016-07（2026-10-16）：**entries 侧的 frac 也必须直通** ——
+    #    `signals()` 算出的逐笔仓位由 `runner.run_to_parquet` 写进 entries（那是 DEF-20261016-05
+    #    修的第一层），而 `merge` 原先**无条件 `df["frac"] = pd.NA`** ⇒ 只要策略带 `manage`
+    #    （**哪怕一条决策都不发**，如 crypto_trend_daily）就走两遍路径、逐笔仓位被静默抹平、
+    #    引擎退回全局 `size_fraction`。实测同策略同区间：+30.0%（丢）→ +74.7%（透传）。
+    entries_f = entries.copy()
+    entries_f["frac"] = [0.125, None, 0.25, None]      # 只挂在 buy 行（与 runner 产物同形）
+    mf = merge(entries_f, mg)                           # mg = 带一条 sell 决策（frac=0.5）
+    ok("🔴 entries 的 frac 直通 merge（0.125/0.25 逐位，不被 NA 抹掉）",
+       list(mf.loc[mf["action"] == "buy", "frac"]) == [0.125, 0.25],
+       mf[["ts_code", "action", "frac"]].to_dict("records"))
+    ok("entries 的 frac 与 manage 的 frac 在同一列上共存（各归各行）",
+       len(mf) == 3
+       and float(mf.loc[mf["action"] == "buy", "frac"].iloc[0]) == 0.125
+       and float(mf.loc[mf["action"] == "sell", "frac"].iloc[0]) == 0.5,
+       mf[["ts_code", "action", "frac"]].to_dict("records"))
+    # 反向对照：**没有 frac 列**时保持原样（既有 run 的 decisions 逐字节不变的前提）
+    ok("无 frac 列的 entries 仍不填值（恒为空）",
+       m.loc[m["action"] == "buy", "frac"].isna().all())
 
     mg2 = ManageResult(decisions=pd.DataFrame(columns=["ts_code", "time", "action", "qty", "note"]),
                        blocks=[{"from": "2024-01-03", "to": "2024-01-03 23:59:59", "codes": ["600001.SH"]}])

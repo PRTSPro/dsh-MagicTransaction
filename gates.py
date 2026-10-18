@@ -15,7 +15,7 @@ r"""六道闸 checklist 体检（2026-10-11，P3.2；方法正本 .agents\docs\�
 
 用法：
     python -m strategy gates --strategy <策略文件> [--report-root 报告/回测] [--json] [--self-test]
-"""
+r"""
 from __future__ import annotations
 
 import json
@@ -42,7 +42,7 @@ def parse_gate_table(text: str) -> dict[str, dict]:
             continue
         # ⚠️ 表内单元格里可能有**转义竖线** `\|`（实测 etf_asset_trend 的闸 2 行：
         #    `h* = argmax\|t\|(h)`）——按裸 `|` split 会把一行切碎、实测列变成垃圾 ⇒ 只切未转义的。
-        cells = [c.strip().replace("\|", "|")
+        cells = [c.strip().replace(r"\|", "|")
                  for c in re.split(r"(?<!\\)\|", ln.strip().strip("|"))]
         if len(cells) < 3:
             continue
