@@ -4,7 +4,8 @@
 > **设计正本**：`.agents\docs\投资系统总纲.md` §6（双模式设计 + 能力矩阵）。
 > **驱动技能**：`.agents\skills\dev-mode\SKILL.md` / `.agents\skills\prod-mode\SKILL.md` /
 > `.agents\skills\mode-preset\SKILL.md`（装配与自检）。
-> **机械判据**：`%PY% scripts\v2\质检\预设体检.py`（门禁「预设域」，含 **11 例**负例自证）。
+> **机械判据**：`%PY% scripts\v2\质检\预设体检.py`（门禁「预设域」，含 **14 例**负例/反向控制自证
+> + **真渲染 2 例**）。
 
 ## 分工（一句话）
 
@@ -23,6 +24,7 @@
 | `tool-plugin-manager` | ✅ 开 | ⛔ 禁 | **装/卸 bundle ＝改预设的能力闸门**（生产不许有） |
 | `delegation/workflow-ptc` + `delegation/tool-workflow` | ✅ 开 | ⛔ 禁 | 多路并行编排（deep-review 的并发 lane） |
 | `tool-presentation`（`mode: ptc`） | ✗ | ✅ | 长 CLI 输出压缩（生产读大量 JSON/表格） |
+| **Agent team 协作**（`spawn_teammate.mode` + 任务板） | ✅ | ✅ | **不在本 bundle 的声明里** —— 由 profile 级 experimental bundle `@deepseek-ai/dsh-experimental-agent-team-profile` 提供（行 id `delegation/tool-subagent-control` 与预设内同名 ⇒ 对两个预设一视同仁）；本 bundle 只在两个 persona 里各放一段**同一份**协作纪律 |
 | 其余 27 行 | 完全相同 | 完全相同 | pwsh / fs / jobs / skill / goal / plan-mode / compaction / delegation / ask-user / todo / web / present |
 
 两个预设**行集完全相同（各 33 行）**，差异只体现在「行是否存在」与「共有行的 `disabled`」上 ——
@@ -48,6 +50,18 @@ plugin_manager set_bundle      target=@local/dsh-modes-preset  enabled=true
 3. `plugin_manager list_bundles` → `@local/dsh-modes-preset`：`installed: true`
 4. **开新会话分别选两个预设**，确认人格真生效（唯一真判据 —— 已开会话保留启动时的组合）
 
+> 🆕 **第 5 条（2026-10-16 起，改完 persona 用）**：`spawn_teammate(mode:'dev')` 拉一个**临时队友**，
+   让它自报"自己的系统提示词里有没有本次改的那段" —— 队友拿到的就是**新 revision**，
+   比"开新会话看人格"更快，且能在同一轮里闭环（实测：新协作段逐字命中）。
+   用完**别忘声明"已开会话不换口径"这条不变**。
+
+## Agent team 协作（2026-10-16 老板拍板）
+
+两个 persona 里各有一整段**同一份**「Agent team 协作」短纪律（`## ★ Agent team 协作`）：
+拉队友必须显式 `mode`、**只有 Lead 能建团**（`TEAM_LEAD_REQUIRED`，队友不能再拉人）、
+写权不重叠、缺陷单落 `工作区\缺陷单_<YYYYMMDD>\<id>.md`（六段格式）、任务板 `blocked_by` 不驱动流程。
+**协议正本 = 技能 `team-collab`**；两段必须**逐字相同**（`预设体检.py` 判，单边漂移即红）。
+
 ## 已知坑（2026-10-12 踩过，全文见 `.agents\docs\已知陷阱.md`）
 
 - **Loader 行 `fiberPhase: active` ≠ 预设健康**：`@deepseek-ai/dsh-agent-preset` 的 `activate()`
@@ -58,6 +72,12 @@ plugin_manager set_bundle      target=@local/dsh-modes-preset  enabled=true
 - **`customSkillDirs` 不能按 bundle 相对解析**：`@deepseek-ai/dsh-agent-preset` 在
   `~\.dsh\profiles\node_modules` 下**不存在**（只有 junction 到全局安装）⇒ 必须锚定 `%APPDATA%`
   全局安装 **且** 带 `catch` 兜底（求值失败退化成"没有额外技能目录"，绝不拖垮挂载；代价是**静默少技能**）。
+- 🔴 **persona 里不许写 `{{…}}` 插值**（2026-10-18 事故）：DSH 07:54 升级后**只注册
+  `provider`/`model`**（`cwd` 不再注册），而 `persona.suffix` 里当时写着 `{{cwd}}` ⇒
+  渲染器**严格抛错** ⇒ **dev/prod 两条预设都起不了会话**：
+  `unknown prompt variable "{{cwd}}" in section "deployment:persona-suffix"; registered variables: provider, model`。
+  工作目录写**字面量**（运行时上下文本来就带 `Current working directory`）。判据 = `预设体检.py` 的
+  **真渲染**（把文本喂给本机 DSH 自己的渲染器）+ 白名单**从已装 DSH 探出**（不许硬编码）。
 - 临时二分探针 `preset-probe` 已完成使命并**删除**；要再用见
   `工作区\投资系统定义_20261012\探针预设_已删除_模板.yml` + `.agents\skills\mode-preset\SKILL.md` §5。
 
