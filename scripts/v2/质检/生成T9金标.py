@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""T9 金标（golden fixture）重生成器 —— E 盘 lake 版（2026-10-13 深度审查资产化）。
+r"""T9 金标（golden fixture）重生成器 —— E 盘 lake 版（2026-10-13 深度审查资产化）。
 
 用途：**口径有意变更时**重跑本脚本并提交 `fixtures/golden_ind_day.parquet`。
 纪律（照 T9 文档原话）：**不许静默重生成** —— 必须先在报告/文档里解释"口径为何变、

@@ -28,7 +28,7 @@ scripts\md_tools\src\alpha.rs 上有用户**未提交**的 +899 行在飞，直�
 
     %PY% scripts\v2\质检\因子统计.py --self-test
     %PY% scripts\v2\质检\因子统计.py --panel --start 20240101 --end 20261009 --limit 300
-"""
+r"""
 from __future__ import annotations
 
 import argparse

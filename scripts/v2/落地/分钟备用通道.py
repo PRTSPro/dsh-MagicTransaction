@@ -84,7 +84,8 @@ def _raw_land(ts_code, content, days, src):
                            "https://push2his.eastmoney.com/api/qt/stock/kline/get",
                        note=f"分钟备用通道响应（src={src}；主源 = 分钟腾讯日更）")
         except Exception as e:                             # noqa: BLE001
-            log(f"  ⚠️ 原始层写失败 {ts_code}@{d}/{src}：{type(e).__name__}: {e}（已继续取数）")
+            print(f"  ⚠️ 原始层写失败 {ts_code}@{d}/{src}：{type(e).__name__}: {e}"
+                  f"（已继续取数）", flush=True)
 
 
 def _tencent_m1(ts_code, dates):
