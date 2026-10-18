@@ -367,11 +367,15 @@ pub(crate) fn check_ind_out(out_db: &str) -> Result<(), String> {
              不再是单体 .duckdb 文件：{out_db}"
         ));
     }
-    Err(format!(
-        "bad_args: --out 只接受注册目录 {IND_LAKE_DIR}（实际 {out_db}）。\
-         该旗标原先只解析不生效 —— 指向空目录也 rc=0、实际仍写生产库（2026-10-03 review MDT-01），\
-         现改为显式拒绝；确需写到别处请先改注册表（main.rs::LAKES）或经 lakedb 建湖。"
-    ))
+    // 🔴 2026-10-18：**允许写到非注册目录**（J3「业务层可从原始层+事实层重建」需要把产物
+    //    物化到临时目录再与在役库逐值对拍）。原先一律拒绝，导致 `ind` 域根本没法做重建对拍。
+    //    ⚠️ 这里**没有放宽 MDT-01 那条防呆** —— 防的是"只解析不生效、日志照打假目录"，
+    //    而 `run_build_ind` 现在**真的**按 `--out` 分流 ATTACH（见该函数里 `out_norm` 那段），
+    //    写哪儿就报哪儿。真正的护栏是"日志里写的目录 == 真正写的目录"，不是"只许写注册目录"。
+    if norm.is_empty() {
+        return Err(format!("bad_args: --out 不能为空"));
+    }
+    Ok(())
 }
 
 pub fn cmd_build_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
@@ -484,9 +488,28 @@ pub fn cmd_build_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     conn.execute("SET threads=6", [])?;
     conn.execute("SET memory_limit='10GB'", [])?; // 存量管线实测调优值(AGENTS.md 硬约束 8)
     conn.execute("SET temp_directory='E:/A-data/_tmp'", [])?;
-    // 写指标库（DuckLake）：`--out` 已在解析期校验为注册目录（check_ind_out），
-    // 故此处走注册表 = 「日志里写的目录」与「真正写的目录」一致（2026-10-03 review MDT-01）。
-    crate::lake_attach(&conn, "ind", "ind", false)?;
+    // 写指标库（DuckLake）：**「日志里写的目录」必须 == 「真正写的目录」**（2026-10-03 review MDT-01
+    // 防的就是"只解析不生效"）。注册目录走注册表；非注册目录（2026-10-18 起允许，供 J3 重建对拍）
+    // **手工 ATTACH 到 --out 指的目录**，写哪儿就报哪儿。
+    let out_norm = out_db.replace('\\', "/");
+    let out_base = out_norm.trim_end_matches('/').to_string();
+    if out_base == IND_LAKE_DIR {
+        crate::lake_attach(&conn, "ind", "ind", false)?;
+    } else {
+        let cat = format!("{out_base}/catalog.db");
+        let dat = format!("{out_base}/data");
+        std::fs::create_dir_all(&dat).ok();
+        conn.execute("LOAD ducklake", [])?;
+        conn.execute("LOAD sqlite", [])?;
+        // ⚠️ 这里不强制 WAL：本分支只服务**一次性重建对拍**（lake 用完即弃、没有并发读者），
+        // 而仓里没有 rusqlite 依赖（`build.py` 的依赖面是故意收着的）。
+        // 生产 lake 的 WAL 由 `lakedb.ensure_catalog_wal` / `lake_attach(create=True)` 保证。
+        conn.execute(
+            &format!("ATTACH 'ducklake:sqlite:{cat}' AS ind (DATA_PATH '{dat}')"),
+            [],
+        )?;
+        out(&format!("[out] 异路径重建：物化到 {out_base}（不碰生产 {IND_LAKE_DIR}）"));
+    }
     conn.execute("USE ind", [])?;
     crate::ducklake_attach(&conn, "bizread", true)?;
 
@@ -999,21 +1022,26 @@ mod tests {
 
     /// MDT-01（2026-10-03 review）：`--out` 曾是"只解析不生效"的假旗标 ——
     /// 指向空目录/临时目录也 rc=0，实际仍对生产 `ducklake_ind` 做区间 DELETE+INSERT，
-    /// 而日志照打 `out=<那个假目录>`。修后：非注册目录**显式拒绝**。
+    /// 而日志照打 `out=<那个假目录>`。当时的修法是"非注册目录显式拒绝"。
+    /// 🔴 2026-10-18 改：**允许非注册目录**（J3 重建对拍要物化到临时目录），
+    /// 但防呆**没放宽** —— 真正的护栏是"日志里写的目录 == 真正写的目录"，
+    /// 而 `run_build_ind` 现在会**真的**按 `--out` 分流 ATTACH（不是只解析）。
+    /// 单体 `.duckdb` 文件仍拒（形态已变）。
     #[test]
-    fn ind_out_flag_only_accepts_registered_dir() {
+    fn ind_out_accepts_any_lake_dir_but_rejects_duckdb_file() {
         assert!(check_ind_out("E:/A-data/ducklake_ind").is_ok());
         assert!(
             check_ind_out("E:\\A-data\\ducklake_ind\\").is_ok(),
             "反斜杠/尾斜杠归一"
         );
         assert!(check_ind_out("E:/A-data/ducklake_ind/").is_ok());
-
-        let e = check_ind_out("C:/tmp/empty_lake").unwrap_err();
-        assert!(e.contains("只接受注册目录"), "{e}");
-        let e2 = check_ind_out("E:/A-data/ducklake_ind_typo").unwrap_err();
-        assert!(e2.contains("只接受注册目录"), "近似目录名也必须拒绝: {e2}");
-        let e3 = check_ind_out("E:/A-data/indicators.duckdb").unwrap_err();
-        assert!(e3.contains("不再是单体 .duckdb"), "{e3}");
+        // 非注册目录：**现在允许**（J3 重建对拍用）
+        assert!(check_ind_out("C:/tmp/empty_lake").is_ok());
+        assert!(check_ind_out("E:/A-data/ducklake_ind_rebuild").is_ok());
+        // 单体 .duckdb 仍拒
+        let e = check_ind_out("E:/A-data/indicators.duckdb").unwrap_err();
+        assert!(e.contains("不再是单体 .duckdb"), "{e}");
+        // 空串拒
+        assert!(check_ind_out("").is_err());
     }
 }
