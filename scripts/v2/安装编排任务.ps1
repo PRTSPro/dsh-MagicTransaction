@@ -18,17 +18,20 @@ A-data :: 装配「异步更新」的两族常驻计划任务（2026-10-17 老�
     powershell -ExecutionPolicy Bypass -File E:\A-data\scripts\v2\安装编排任务.ps1 -DryRun
     powershell -ExecutionPolicy Bypass -File E:\A-data\scripts\v2\安装编排任务.ps1
     powershell -ExecutionPolicy Bypass -File E:\A-data\scripts\v2\安装编排任务.ps1 -Enable
+    powershell -ExecutionPolicy Bypass -File E:\A-data\scripts\v2\安装编排任务.ps1 -PoolsProbe
     powershell -ExecutionPolicy Bypass -File E:\A-data\scripts\v2\安装编排任务.ps1 -Revert
 
 参数：
-    -DryRun   只打印计划，不落任何修改
-    -Enable   装配后把这两条任务**启用**（缺省只装配、不动启用态 —— 迁移期间全库暂停中）
-    -Revert   回滚：把日更机械改回 `--phase main` 并删除「A-data 业务层派生」
+    -DryRun     只打印计划，不落任何修改
+    -Enable     装配后把这两条任务**启用**（缺省只装配、**保持原启用态** —— 迁移期间全库暂停中）
+    -PoolsProbe 只改「A-data 月度池刷新」的**触发器**：每月日历日 1 日 → **每日 09:00 探测**
+                （2026-10-18 包 B / D-02 修：1 日非交易日会让整月静默跳过 —— 见下方该段注释）
+    -Revert     回滚：把日更机械改回 `--phase main` 并删除「A-data 业务层派生」
 
 本文件 100% 保留脚本原文中的中文（UTF-8 with BOM），任务名逐字写死 —— 因为新建任务必须给名字，
 而"按 ASCII 前缀枚举再猜名字"在这里行不通（要建的任务还不存在）。
 #>
-param([switch]$DryRun, [switch]$Enable, [switch]$EnableAll, [switch]$Revert)
+param([switch]$DryRun, [switch]$Enable, [switch]$EnableAll, [switch]$Revert, [switch]$PoolsProbe)
 
 $ErrorActionPreference = 'Stop'
 
@@ -44,6 +47,7 @@ $ORCH = 'E:\A-data\scripts\v2\日更机械.py'
 $USER = '17151'
 $INGEST_TASK = 'A-data 日更机械'      # 沿用旧名（它本来就是"盘后主链"），只把 phase 改成 ingest
 $DERIVE_TASK = 'A-data 业务层派生'    # 新增：夜间派生族
+$POOLS_TASK  = 'A-data 月度池刷新'    # 月度池刷新（-PoolsProbe 只改它的触发器）
 # `-EnableAll` 用的匹配前缀：本项目所有计划任务都叫 `A-data <什么>` ⇒ 按前缀批量启用，不写死名单
 $TASK_PREFIX = 'A-data '
 
@@ -59,6 +63,16 @@ $settings  = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances
 function Ensure-Task {
     param([string]$Name, [string]$Arg, $Trigger, [switch]$Want)
     $exists = $null -ne (Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue)
+    # 🔴 2026-10-18（包 B）：**别擅自改启用态**。本脚本头部口径是"缺省只装配、不动启用态"，
+    #    但 `Set-ScheduledTask -Settings $settings` 里的 settings 对象带 `Enabled=True`
+    #    （`(New-ScheduledTaskSettingsSet).Enabled` 实测 True）⇒ UPDATE 分支有**静默把已禁用任务
+    #    重新启用**的风险。这里显式记录并回写原状态（若本来没被动过，这步是 no-op）。
+    #    ⚠️ 未在提权环境实测（本脚本需要管理员）—— 验证方法见 `-PoolsProbe` 段尾注释。
+    $wasDisabled = $false
+    if ($exists) {
+        $st0 = (Get-ScheduledTask -TaskName $Name).State
+        $wasDisabled = ("$st0" -eq 'Disabled')
+    }
     $action = New-ScheduledTaskAction -Execute $PY -Argument $Arg
     if ($DryRun) {
         Show ("[dry-run] {0} {1}  ->  {2} {3}" -f $(if ($exists) { 'UPDATE' } else { 'CREATE' }), $Name, $PY, $Arg)
@@ -68,6 +82,10 @@ function Ensure-Task {
         # 只改动作与触发器，主体/设置一并对齐（幂等：重复跑结果相同）
         Set-ScheduledTask -TaskName $Name -Action $action -Trigger $Trigger -Principal $principal -Settings $settings | Out-Null
         Show ("[ok] UPDATE  {0}" -f $Name)
+        if ($wasDisabled) {
+            Disable-ScheduledTask -TaskName $Name | Out-Null
+            Show ("[ok] 保持禁用态  {0}（原 State=Disabled ⇒ 不擅自启用）" -f $Name)
+        }
     } else {
         Register-ScheduledTask -TaskName $Name -Action $action -Trigger $Trigger -Principal $principal -Settings $settings | Out-Null
         Show ("[ok] CREATE  {0}" -f $Name)
@@ -76,6 +94,46 @@ function Ensure-Task {
         Enable-ScheduledTask -TaskName $Name | Out-Null
         Show ("[ok] ENABLE  {0}" -f $Name)
     }
+}
+
+# ---- 月度池刷新：触发器修复（2026-10-18，包 B / D-02）----
+# 🔴 病根（实测，不是设想）：这条任务的触发器是"每月**日历日 1 日**"
+#    （`/SC MONTHLY /D 1`；XML 实核 `<ScheduleByMonth><DaysOfMonth><Day>1</Day>`），
+#    而脚本守卫要求"今天**正好**是本月首个交易日" ⇒ **1 日非交易日就整月跳过**：
+#      · 2026-11-01 = **周日**（11-02 才是首个交易日）⇒ 11 月整月不刷新，
+#        5 个真时点月度池（含在役策略 `etf_asset_trend` 的 universe `etf_asset`）覆盖末端停在 10-31；
+#      · 2026-10-01 同理（10 月首个交易日 = **10-08**，日历实读）。
+# 修法（两半，缺一不可）：
+#   ① 脚本侧（已随本轮改）：守卫 = 「本月首个交易日**当天或之后** 且 本月尚未成功刷新 ⇒ 放行」，
+#      其余日子**留痕跳过**（`_state\日更\pools_guard_skips.json` + 统一日志）；
+#   ② 触发器侧（本开关）：改成**每日 09:00 探测**，由守卫 + 成功台账收敛到"每月恰好一次成功刷新"。
+# 为什么不是"月初 day 1~7 每天一次"（设计稿的举例）：
+#   ① 本机 `New-ScheduledTaskTrigger` **没有** `-Monthly` / `-DaysOfMonth` 参数
+#      （实测参数集只有 Once / Daily / Weekly / Startup / Logon；`-Monthly` 直接参数错）；
+#   ② 即便有，2026-10 首个交易日 = **10-08**，落在 1~7 **窗口之外** ⇒ 照样漏月。
+#   ⇒ 每日探测 + 守卫收敛 = 盖住任意假期长度（国庆/春节都盖得住），且不会天天刷池（守卫②闭锁）。
+# 幂等：只动这一条任务的触发器（动作/主体/设置一并对齐），重复跑结果相同；不动别的任务。
+# 验证（跑完怎么确认修好了，**不需要等到 11-01**）：
+#   · 管理员跑一次本开关 ⇒ 看它打印的"启用态 before -> after"与任务表 State=Ready；
+#   · `schtasks /query /tn "A-data 月度池刷新" /fo LIST /v` ⇒ `Next Run Time` 应为**次日** 09:00（不是 11/1）；
+#   · `%PY% E:\A-data\scripts\v2\日更机械.py --plan` ⇒ 看「月度池守卫」段：今天放行/跳过 + 原因；
+#   · `%PY% E:\A-data\scripts\v2\质检\日更自动化体检.py` ⇒ ⑦ 应列出该任务 启用态=Enabled。
+if ($PoolsProbe) {
+    $t0 = Get-ScheduledTask -TaskName $POOLS_TASK -ErrorAction SilentlyContinue
+    $state0 = if ($t0) { "$($t0.State)" } else { '(任务不存在 —— 将新建)' }
+    $cur = if ($t0) { (schtasks /query /tn $POOLS_TASK /fo LIST /v | Select-String 'Next Run Time:') -join '' } else { '' }
+    Show ("月度池刷新触发器 -> **每日 09:00 探测**（守卫收敛到「首个交易日当天或之后 + 本月未成功刷新」）")
+    Show ("  当前：State=$state0${cur}")
+    $trigPools = New-ScheduledTaskTrigger -Daily -At '09:00'
+    # `-Want`：这条任务的**存在意义就是触发**（守卫自己会决定跑不跑）⇒ 确保启用态为"已启用"。
+    Ensure-Task -Name $POOLS_TASK -Arg "$ORCH --phase pools" -Trigger $trigPools -Want:$true
+    if (-not $DryRun) {
+        $t1 = Get-ScheduledTask -TaskName $POOLS_TASK -ErrorAction SilentlyContinue
+        $nx = (schtasks /query /tn $POOLS_TASK /fo LIST /v | Select-String 'Next Run Time:') -join ''
+        Show ("  装配后：State=$('' + $t1.State)${nx}")
+        Show "  判据：$PY $ORCH --plan   （看「月度池守卫」段）"
+    }
+    exit 0
 }
 
 # ---- 批量恢复：把全部机械任务重新启用（2026-10-17 迁移收尾的工具）----
@@ -130,7 +188,7 @@ $trigDerive = New-ScheduledTaskTrigger -Daily -At '01:30'
 Ensure-Task -Name $DERIVE_TASK -Arg "$ORCH --phase derive" -Trigger $trigDerive -Want:$Enable
 
 Show ""
-Show "已装配（未启用则不改变启用态）。核对："
+Show "已装配（未启用则**保持原启用态**）。核对："
 Get-ScheduledTask -TaskName $INGEST_TASK, $DERIVE_TASK -ErrorAction SilentlyContinue |
     Select-Object TaskName, State | Format-Table -AutoSize | Out-String -Width 200 | Write-Host
-Show "判据：$PY scripts\v2\质检\日更自动化体检.py   （⑦ 核任务在挂 + phase 参数对）"
+Show "判据：$PY scripts\v2\质检\日更自动化体检.py   （⑦ 核任务在挂 + phase 参数对 + **启用态**）"

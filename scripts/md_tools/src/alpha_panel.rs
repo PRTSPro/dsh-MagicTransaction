@@ -49,6 +49,14 @@ pub const UNMODELED: &[&str] = &[
     "T+1 卖出约束（**评估口径下自动满足**：T+1 开盘入场、T+1+H 开盘出场，H≥1 ⇒ 最早 T+2 卖出；\
      未建模的是 T+0 日内卖出，而本系统不产生 T+0 出场）",
     "流通市值（本仓只有总股本 total_share）",
+    // 🔴 C-01（2026-10-18 数据层审查 · 修复包 D）：这一条**不是"未建模"**，而是**必须与结论
+    // 一起读的行集口径**。放进这张表是因为它是唯一会进每一份 alpha 报告的通道
+    // （`alpha.rs` 的报告生成直接回显 `UNMODELED`）—— 口径差不能只活在代码注释里。
+    "**行集口径（与库内指标不同源）**：日频面板**保留** `vol=0` 停牌占位 bar\
+     （`o=h=l=c=前收`、`amount=0`；窗口内被当成一个平盘观测），而库内指标 `build-ind`\
+     **已剔除**它们（`ind.rs` 的 `vol > 0`）⇒ 同名均线/波动率在「库里」与「面板」上是两条线。\
+     两侧语义**天然不等价**（面板=日期轴，剔行会把其后 n-1 天变 NaN），裁决见\
+     `工作区\\数据系统深度审查_20261013\\待拍板事项_20261014.md` 事项 B（改口径 ⇒ 历史因子读数会变）",
 ];
 
 /// `unmodeled` 的**唯一分派点**（按数据源）。
@@ -198,6 +206,28 @@ impl DataSource {
     }
     fn bars_sql(&self) -> String {
         match self {
+            // 🔴 C-01（2026-10-18 数据层审查 · 修复包 D）：**本行集不过滤 `vol = 0` 停牌占位 bar**。
+            //
+            // 这不是"没人管的疏忽"，而是被 `scripts\v2\质检\因子对拍.py`（门禁「因子域」）
+            // **钉死**的共享口径：面板的 (ts_code, date) 键集必须与策略层
+            // `sources.materialize_bars_lake` 的 bars 键集**双向 0 差**（因子对拍.py:146-151/189）。
+            // ⇒ 单方面给本行加 `vol > 0` 会让该门禁**立刻变红**（实测对拍 FAST 面板窗
+            //    2024-01-02~2024-03-29 全市场有 **220** 个 vol=0 键；FULL 窗 2022-01-01~
+            //    2026-09-30 有 **7,948** 个）。
+            //
+            // ⚠️ 与库内指标 `ind.rs:334-338`（日频 `AND vol > 0`）**确为异口径**，但两侧
+            // **语义天然不等价**、不能靠"照抄一句 WHERE"对齐：面板是**日期轴**（剔行 ⇒ 该格
+            // 变 NaN ⇒ `alpha_ops.rs:590` 的「窗口含任一 NaN ⇒ NaN」把其后 n-1 天**全部毒化**，
+            // 实测 n=20 时 7,948 个占位行会毒化 21,889 格 = 受影响标的 bars 的 4.06%），
+            // 而 `build-ind` 是**按 code 序列**剔行（窗口跨真实 bar，不留洞）。
+            //
+            // 裁决权在老板（`.agents\docs\已知陷阱.md` 的 ③ 条「仍待处置」+
+            // `工作区\数据系统深度审查_20261013\待拍板事项_20261014.md` 事项 B 的 (a)/(b)/(c)
+            // 三口径；实测口径差的影响面：窗口撞上停牌日的格占 2.63%，其中 std20 的相对差
+            // p50 5.2% / p95 49% / max 97%，68% 的格是"现状偏低"）。
+            // ⇒ **裁决前保持现状**，只把这条口径显式化，不许静默：
+            //    ① `UNMODELED` 回显（进每一份 alpha 报告）② `meta.zero_vol_rows` 计数
+            //    ③ 单测 `ashare_panel_bars_do_not_filter_zero_volume_pinned_by_parity_gate` 钉住。
             DataSource::Ashare => "SELECT d.ts_code, CAST(d.trade_date AS VARCHAR), d.open, d.high, d.low, d.close, d.vol, d.amount, f.adj_factor FROM biz.day_adj d JOIN _alpha_codes c ON c.ts_code = d.ts_code LEFT JOIN biz.raw_adj_factor f ON f.ts_code = d.ts_code AND f.trade_date = strftime(d.trade_date, '%Y%m%d') WHERE d.trade_date BETWEEN CAST(? AS DATE) AND CAST(? AS DATE)".to_string(),
             DataSource::Etf => format!("SELECT d.ts_code, CAST(d.trade_date AS VARCHAR), d.open_adj, d.high_adj, d.low_adj, d.close_adj, d.vol, d.amount, d.adj_factor FROM read_parquet('{}') d JOIN _alpha_codes c ON c.ts_code = d.ts_code WHERE d.trade_date BETWEEN CAST(? AS DATE) AND CAST(? AS DATE)", etf_day_glob()),
             // 期货：**恒等双视图**（无复权 ⇒ adj_factor 恒 1.0，与加密域同款先例）
@@ -899,6 +929,9 @@ pub fn assemble(conn: &Connection, req: &PanelRequest) -> Result<Panels, String>
         / (n_dates * n_codes).max(1) as f64;
     let in_uni = universe.data.iter().filter(|v| !v.is_nan()).count() as f64
         / (n_dates * n_codes).max(1) as f64;
+    // C-01：把"面板不过滤 vol=0 停牌占位 bar"这条口径差变成**可读的读数**（见 count_zero_vol）。
+    let zero_vol_rows = count_zero_vol(&g_vol);
+    let zero_vol_ratio = zero_vol_rows as f64 / (n_dates * n_codes).max(1) as f64;
     let meta = json!({
         "pool": pool_name,
         "pool_pit": pool_pit,
@@ -917,6 +950,10 @@ pub fn assemble(conn: &Connection, req: &PanelRequest) -> Result<Panels, String>
         "rows_read": rows_read,
         "nan_ratio_close": nan_close,
         "in_universe_ratio": in_uni,
+        // C-01（2026-10-18）：`vol<=0` 的行数（A 股/ETF = 停牌占位 bar；期货同理但语义不同）。
+        // 面板**不过滤**它们（见 bars_sql 注释），而 `build-ind` 剔除 ⇒ 两套口径的差这一行可见。
+        "zero_vol_rows": zero_vol_rows,
+        "zero_vol_ratio": zero_vol_ratio,
         "min_listed_days": req.min_listed_days,
         "codes_without_list_date": codes_without_list_date,
         "universe_coverage_days": cov_days,
@@ -971,6 +1008,23 @@ pub fn tradable_mask(panels: &Panels) -> Result<Grid, String> {
         };
     }
     Ok(g)
+}
+
+/// C-01（2026-10-18 数据层审查 · 修复包 D）：数出面板输入里 `vol <= 0` 的格数。
+///
+/// **为什么要有这个计数**：面板**不过滤** `vol=0` 停牌占位 bar（口径见 `bars_sql` 的
+/// A 股分支注释），而库内指标 `build-ind` 剔除它们 —— 这条口径差此前**完全不可见**
+/// （没有任何判据/读数指向它）。把它放进 `meta`，任何一次 `alpha panel` / `alpha bench`
+/// 都会带着这个数出报告，研究者不必读源码就知道本次窗口里混了多少占位行。
+///
+/// 语义：`NaN`（该格根本没有 bar = 真缺失）**不计**；`0` 与负值都计（负值属脏值，
+/// 由 t5 的不可能值护栏另判，这里只保证"非正成交量"都被看见）。
+pub fn count_zero_vol(g_vol: &Grid) -> i64 {
+    g_vol
+        .data
+        .iter()
+        .filter(|v| !v.is_nan() && **v <= 0.0)
+        .count() as i64
 }
 
 /// 读**基准指数**的开盘价并按面板日期对齐（缺该交易日 ⇒ NaN）；返回 `(价格, 缺失天数)`。
@@ -1247,5 +1301,64 @@ mod tests {
         assert_eq!(trading_days_between(&cal, "2024-03-01", "2024-02-22"), 0);
         // 落后 6 个交易日 ⇒ 超默认容差 5
         assert_eq!(trading_days_between(&cal, "2024-01-31", "2024-02-22"), 7);
+    }
+
+    /// 🔴 C-01（2026-10-18 数据层审查 · 修复包 D）：**面板日频行集口径钉**。
+    ///
+    /// 本仓有两条并存的日频口径（`.agents\docs\已知陷阱.md` 的 ③ 条）：
+    /// - 库内指标：`ind.rs:334-338` 日频 `AND vol > 0`（剔 `vol=0` 停牌占位 bar）；
+    /// - 面板 / 策略装配：**不过滤**（本用例钉住的那一侧）。
+    ///
+    /// 后者**不是自由选择**：`scripts\v2\质检\因子对拍.py`（门禁「因子域」）要求
+    /// 「面板 (ts_code, date) 键集 ≡ 策略层 bars 键集」双向 0 差，单方面加过滤 ⇒ 门禁立刻变红
+    /// （实测对拍 FAST 窗 2024-01-02~2024-03-29 有 220 个 vol=0 键）。
+    ///
+    /// **本用例的作用 = 让"改口径"必须是一次有意识的动作**：先读到这里，再连带处理
+    /// ① `sources.py` 装配层 ② 因子对拍 ③ OPSET 递增（历史因子报告失效）④ 老板裁决
+    /// （`待拍板事项_20261014.md` 事项 B 的 (a)/(b)/(c)）。反过来说：**老板裁定改过滤时，
+    /// 本用例与被钉住的 `unmodeled` 条目必须一起改**（改口径要留痕，不许静默）。
+    ///
+    /// 负例自证：给 A 股分支加上 ` AND d.vol > 0` ⇒ 本用例红。
+    #[test]
+    fn ashare_panel_bars_do_not_filter_zero_volume_pinned_by_parity_gate() {
+        let sql = DataSource::Ashare.bars_sql();
+        assert!(sql.contains("biz.day_adj"), "{sql}");
+        for bad in ["vol > 0", "vol>0", "vol >= 1", "vol > 0.0"] {
+            assert!(
+                !sql.contains(bad),
+                "A 股面板行集不得静默加 `{bad}`（C-01 口径钉，先读注释与待拍板事项 B）：{sql}"
+            );
+        }
+        // 口径差必须**在报告里可见**：`unmodeled` 是本子系统唯一会进每份 alpha 报告的通道
+        assert!(
+            unmodeled_for(DataSource::Ashare)
+                .iter()
+                .any(|s| s.contains("vol=0")),
+            "A 股 unmodeled 必须显式登记行集口径差（否则口径差再次静默）：{:?}",
+            unmodeled_for(DataSource::Ashare)
+        );
+        // 对照：ETF 面板同源不过滤；期货也没有这条过滤（三源一致，防"只改一处"）
+        for src in [DataSource::Etf, DataSource::Fut] {
+            let s = src.bars_sql();
+            assert!(!s.contains("vol > 0"), "{src:?} 行集口径应与 A 股一致：{s}");
+        }
+    }
+
+    /// C-01：`vol<=0` 计数（口径差的可见读数）。缺失（NaN）不算，0 与脏负值都算。
+    #[test]
+    fn zero_volume_cells_are_counted_but_missing_are_not() {
+        let (nd, nc) = (3usize, 2usize);
+        let mut g = Grid::new(nd, nc); // 缺省全 NaN = 缺失
+        g.set(0, 0, 0.0); // 停牌占位（vol=0）⇒ 计
+        g.set(0, 1, 100.0); // 正常 ⇒ 不计
+        g.set(1, 1, -1.0); // 脏值（vol<0，由 t5 护栏另判）⇒ 也计
+        assert_eq!(count_zero_vol(&g), 2);
+        assert_eq!(
+            count_zero_vol(&Grid::new(nd, nc)),
+            0,
+            "全缺失 ⇒ 0（不许把缺失算成占位）"
+        );
+        // 反例：把判据写成 `v == 0.0` 就会漏掉脏负值 ⇒ 本断言钉住"非正"语义
+        assert_ne!(count_zero_vol(&g), 1);
     }
 }

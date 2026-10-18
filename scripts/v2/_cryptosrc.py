@@ -60,6 +60,7 @@ r"""加密货币**免费公共数据源**客户端（2026-10-02 新增，加密�
 """
 from __future__ import annotations
 
+import json
 import os
 import time
 from contextlib import contextmanager
@@ -154,7 +155,10 @@ def set_raw(enabled: bool | None = None) -> dict:
 
 def raw_state() -> dict:
     return {"domain": RAW_DOMAIN, "enabled": bool(RAW_ENABLED) and _raw_on(),
-            "env": os.environ.get("ADATA_RAW_LAYER", "1")}
+            "env": os.environ.get("ADATA_RAW_LAYER", "1"),
+            # 缺 raw_key 而回落到 URL 末段的次数（按回落出的键计）——**非零就是丢数风险**：
+            # 同端点下多标的/多周期共用一个文件名 ⇒ 后写覆盖前写（见 `binance_funding` docstring）
+            "key_fallback": dict(_RAW_KEY_FALLBACK)}
 
 
 def _raw_on() -> bool:
@@ -175,6 +179,14 @@ def now_utc() -> datetime:
 #: 丢的是**第一页**，而且文件看起来完全正常。⇒ 缓冲到作用域退出时**合并成一个 JSON 数组**。
 _RAW_BUF: dict[tuple[str, int], bytes] = {}
 _RAW_SEQ: dict[str, int] = {}
+
+#: 未设 `raw_key` 而回落到 URL 末段的**次数**（键 → 次数）。
+#: 🔴 这个计数存在的理由（包 E，2026-10-18 实测事故）：回落键是**端点级**的
+#: （`fundingRate` / `klines` …），而一次日更要跑 525 只标的 × 8 个周期 ⇒ 同一端点下
+#: **所有标的/周期共用一个文件名**，后写的把先写的整份顶掉，且文件看起来完全正常。
+#: 实测 `binance_funding` 缺键 ⇒ `raw/crypto/<日>/fundingRate.gz` 每天只剩最后一只标的
+#: （2026-10-18：2 行 / ARUSDT，而该日 lake 有 525 只）。⇒ **非零即可疑**，由自检与报告消费。
+_RAW_KEY_FALLBACK: dict[str, int] = {}
 
 
 # ---------------------------------------------------------------- 时间工具
@@ -344,7 +356,17 @@ class HttpClient:
         try:
             key = self.raw_key
             if not key:
+                # 🔴 缺键 ⇒ 回落到**端点级**文件名（URL 末段）。对"每标的/每周期一次请求"的
+                #    取数函数，这等于让 525 只标的写同一个文件 —— 实测丢了整份数据（见
+                #    `binance_funding` docstring）。这里**不抛错**（面板类单次请求
+                #    premiumIndex / ticker24h 本就没有键，抛错会拖垮取数），但必须**可数可见**：
+                #    计数进 `raw_state()["key_fallback"]`，并由自检断言"取数函数不得依赖回落"。
                 key = url.rsplit("/", 1)[-1] or "resp"
+                _RAW_KEY_FALLBACK[key] = _RAW_KEY_FALLBACK.get(key, 0) + 1
+                if sum(_RAW_KEY_FALLBACK.values()) <= 3:
+                    print(f"  ⚠️ 原始层未设 raw_key ⇒ 回落到 URL 末段 {key!r}："
+                          f"同一端点的多标的/多周期会互相覆盖（请在取数函数里传 raw_key）",
+                          flush=True)
             # 优先用响应**原始字节**（真·源原样）；只有拿不到响应体时才退化重序列化。
             try:
                 payload = r.content
@@ -703,12 +725,26 @@ def okx_candles(http: HttpClient, inst_id: str, bar: str,
 def binance_funding(http: HttpClient, symbol: str,
                     start: datetime | str, end: datetime | str, *,
                     limit: int = 1000, raw_key: str = "") -> list[tuple]:
-    """Binance 资金费历史（`startTime`/`endTime` 为闭区间，前向游标）。"""
+    """Binance 资金费历史（`startTime`/`endTime` 为闭区间，前向游标）。
+
+    `raw_key`：原始层分组键（缺省 `{symbol}.funding`）——**必须逐标的**，
+    且必须与 `scripts\v2\原始层规则.py` 里 `crypto.funding` 的 `ident_lag`
+    （= `{symbol}.funding`）**逐字对齐**：判据是拿 lake 的 (UTC 日 × 标的) 去这
+    个 ident 上找文件，两边口径不一致就必然一边报缺、一边白存。
+
+    🔴 **这里曾是一个真·数据丢失 bug**（包 E 修，2026-10-18）：`raw_key` 缺省是 `""`
+    ⇒ `_raw_land` 回落到 **URL 末段**（`fundingRate`）⇒ **所有 525 只标的写同一个文件、
+    后写的把先写的整份顶掉**，每天只剩最后一只。实测修复前
+    `raw/crypto/2026-10-18/fundingRate.gz` 只有 **2 行 / 仅 ARUSDT**，而该日 lake 有
+    **525 只**（1575 个结算行）⇒ 原始层在**静默丢 99.8% 的资金费字节**。
+    判据侧 `crypto.funding` 因此报 **3150 处细判缺**（525 × 6 天，全部为同一原因）。
+    同族实例见 `_raw_land` 的 `raw_key_fallback` 计数（缺键即回落到 URL 末段 = 必覆盖）。
+    """
     s_ms, e_ms = dt_to_ms(start), dt_to_ms(end)
     rows: list[tuple] = []
     cur = s_ms
     pages = 0
-    with _raw_scope(http, raw_key):
+    with _raw_scope(http, raw_key or f"{symbol}.funding"):
         while cur < e_ms:
             pages += 1
             if pages > MAX_PAGES:
@@ -882,3 +918,177 @@ def binance_ticker24h(http: HttpClient, symbol: str) -> dict:
     """24h 行情快照（`overview` 面板用；单次请求，不落库）。"""
     return http.get_json(f"{BINANCE_FAPI}/fapi/v1/ticker/24hr", {"symbol": symbol},
                          label=f"{symbol} ticker24h")
+
+
+# ---------------------------------------------------------------- 自检
+#
+# 判据口径（包 E，2026-10-18）：**取数函数产出的原始层文件名，必须与
+# `scripts\v2\原始层规则.py` 里该规则的 `ident_lag` 逐字一致** —— 判据是拿 lake 的
+# (数据日 × 标的) 去那个 ident 上找文件，两边不一致就必有一边白干（一边报缺、一边白存）。
+# 这不是"风格问题"：`binance_funding` 缺键的那次事故里，判据报的 3150 处缺**全部**是这个原因。
+
+class _FakeResp:
+    """伪造的 `requests.Response`（只提供 `get_json` 用到的三样东西）。"""
+
+    def __init__(self, payload: bytes):
+        self.content = payload
+        self.status_code = 200
+        self.text = payload.decode("utf-8", "replace")
+
+    def json(self):
+        return json.loads(self.text)
+
+
+class _FakeSession:
+    """按 `symbol`（可选 `symbol|interval`）喂固定字节的假 Session —— 不联网。
+
+    `HttpClient.get_json` 的**真实链路照跑**（含 `_raw_land` 暂存与 `_raw_scope` 合并落盘），
+    所以它验的是"落盘行为"，不是"被 mock 掉的空壳"。
+    """
+
+    def __init__(self, payloads: dict[str, bytes]):
+        self.payloads = payloads
+        self.calls: list[tuple] = []
+
+    def get(self, url, params=None, timeout=None):     # noqa: D401 - 与 requests 同签名
+        p = dict(params or {})
+        self.calls.append((url, p))
+        sym = p.get("symbol") or p.get("instId") or ""
+        iv = p.get("interval") or p.get("bar") or ""
+        body = (self.payloads.get(f"{sym}|{iv}") or self.payloads.get(sym)
+                or self.payloads.get(url.rsplit("/", 1)[-1]) or b"[]")
+        return _FakeResp(body)
+
+
+def _rule_idents(symbol: str) -> set[str]:
+    """把 `原始层规则.RULES` 里 crypto 域的 ident 模板渲染成本次自检的标的形态。"""
+    out: set[str] = set()
+    try:
+        import 原始层规则 as _RR
+    except Exception as e:                                   # noqa: BLE001
+        print(f"  ⚠️ 无法 import 原始层规则（{type(e).__name__}: {e}）—— 跳过口径对齐检查")
+        return out
+    for r in getattr(_RR, "RULES", []):
+        if r.get("domain") != RAW_DOMAIN:
+            continue
+        lag = str(r.get("ident_lag") or "")
+        if "{" not in lag:
+            continue
+        try:
+            out.add(lag.format(symbol=symbol))
+        except (KeyError, IndexError):
+            continue
+    return out
+
+
+def _files_in(day_dir) -> set[str]:
+    from pathlib import Path as _P
+    d = _P(day_dir)
+    if not d.exists():
+        return set()
+    return {f.name[:-3] for f in d.iterdir() if f.name.endswith(".gz")}
+
+
+def _self_test() -> int:
+    """原始层口径自检：**逐标的落一份** + **文件名与规则 ident 一致**（不联网）。
+
+    能变红的点（修前必红）：把 `binance_funding` 的 `raw_key` 缺省改回 `""`
+    ⇒ 两只标的只剩一个 `fundingRate` 文件 ⇒ ①③ 判红。
+    """
+    import tempfile
+    from pathlib import Path as _P
+    import 原始层 as _R
+
+    global RAW_ENABLED
+    ok = True
+    saved = _R.RAW_ROOT
+    saved_enabled = RAW_ENABLED
+    with tempfile.TemporaryDirectory() as td:
+        _R.RAW_ROOT = _P(td) / "raw"
+        try:
+            # ---- ① funding：两只标的必须落成两份、各含自己的字节（旧行为=一份被覆盖）
+            A, B = "AAAUSDT", "BBBUSDT"
+            pay = {
+                A: json.dumps([{"symbol": A, "fundingTime": 1792281600000,
+                                "fundingRate": "0.0001", "markPrice": "100"}]).encode(),
+                B: json.dumps([{"symbol": B, "fundingTime": 1792281600000,
+                                "fundingRate": "-0.0002", "markPrice": "200"}]).encode(),
+            }
+            http = HttpClient(pause=0.0, budget_s=60.0, proxy="", raw_domain=RAW_DOMAIN)
+            http._s = _FakeSession(pay)
+            for s in (A, B):
+                binance_funding(http, s, "2026-10-13", "2026-10-18 23:59:59")
+            day = "2026-10-13"                     # 目录日 = **请求区间起点**（见 _raw_day_of）
+            got = _files_in(_R.RAW_ROOT / RAW_DOMAIN / day)
+            want = {f"{A}.funding", f"{B}.funding"}
+            hit = want <= got
+            print("  ① funding 逐标的各落一份（旧行为：一份 fundingRate 被后者覆盖）：",
+                  "OK" if hit else f"FAIL 得到 {sorted(got)}")
+            ok &= hit
+            for s in (A, B):
+                body = _R.read(RAW_DOMAIN, day, f"{s}.funding") or b""
+                try:
+                    js = json.loads(body)
+                except Exception:                            # noqa: BLE001
+                    js = []
+                good = bool(js) and js[0].get("symbol") == s
+                print(f"     · {s}.funding 内含自己的字节：", "OK" if good else f"FAIL {body[:80]}")
+                ok &= bool(good)
+            bad = "fundingRate" in got
+            print("  ② 不得再有 URL 末段回落文件 `fundingRate`：", "FAIL 仍在" if bad else "OK")
+            ok &= not bad
+            kf = raw_state()["key_fallback"]
+            print(f"  ③ 本自检未触发 raw_key 回落（key_fallback={kf}）：",
+                  "OK" if not kf else "FAIL")
+            ok &= not kf
+
+            # ---- ④ 文件名与 `原始层规则.py` 的 ident 口径一致（别只改一边）
+            ids = _rule_idents(A)
+            aligned = {f"{A}.funding", f"{A}.klines"} <= ids if ids else True
+            print(f"  ④ 规则表 ident 含 {{symbol}}.funding / .klines（{sorted(ids)}）：",
+                  "OK" if aligned else "FAIL —— 代码与规则表口径已漂移")
+            ok &= bool(aligned)
+
+            # ---- ⑤ kline：文件名同样按规则；并**暴露**"多周期同键互相覆盖"这一未修缺陷
+            bars = [[1791849600000, "1", "1", "1", "1", "1", 1791849659999, "1", 1,
+                     "1", "1", "0"]]
+            http2 = HttpClient(pause=0.0, budget_s=60.0, proxy="", raw_domain=RAW_DOMAIN)
+            http2._s = _FakeSession({f"{A}|1m": json.dumps(bars).encode(),
+                                     f"{A}|15m": json.dumps(bars).encode()})
+            for iv in ("1m", "15m"):
+                binance_klines(http2, A, iv, "2026-10-13", "2026-10-13 23:59:59")
+            kf2 = _files_in(_R.RAW_ROOT / RAW_DOMAIN / "2026-10-13")
+            one = f"{A}.klines" in kf2
+            print(f"  ⑤ kline 文件名 = {{symbol}}.klines（与规则一致）：", "OK" if one else "FAIL")
+            ok &= one
+            meta = json.loads((_R.RAW_ROOT / RAW_DOMAIN / "2026-10-13"
+                               / f"{A}.klines.gz.meta").read_text(encoding="utf-8"))
+            print(f"     ⚠️ 已知未修缺陷 E-04：1m/15m 两份响应共用一个键 ⇒ 文件里只剩 "
+                  f"interval={meta.get('params', {}).get('interval')!r} 那一份"
+                  f"（另一份字节已丢；修法需改规则 ident，见 _wp_E.md ②）")
+        finally:
+            _R.RAW_ROOT = saved
+            RAW_ENABLED = saved_enabled
+    print("自检：" + ("PASS" if ok else "**有失败**"))
+    return 0 if ok else 1
+
+
+def main(argv: list[str]) -> int:
+    if "--self-test" in argv:
+        return _self_test()
+    print(__doc__)
+    print("用法：_cryptosrc.py --self-test    # 原始层口径自检（不联网）")
+    return 2
+
+
+if __name__ == "__main__":
+    import sys as _sys
+    for _s in (_sys.stdout, _sys.stderr):
+        try:
+            _s.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:                                  # noqa: BLE001
+            pass
+    # 本模块由 scripts\v2 目录 import（`原始层` / `原始层规则` 都在那儿）
+    _sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))
+    _sys.exit(main(_sys.argv[1:]))
+

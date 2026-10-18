@@ -420,6 +420,34 @@ fn import_one_day(
     )?;
     // 质量事件台账(2026-09-27 优化 P1):被过滤的不可能值/占位行按 码×日×问题 记账,
     // force 重导幂等(先删当日旧事件);--full 引导路径不经过此处,历史事件由回填负责。
+    //
+    // 🔴 C-04（2026-10-18 数据层审查 · 修复包 D）：**重导必须保留人工处置列**。
+    // 原先 DELETE + 原样重插只给 5 列 ⇒ `status`/`reviewed_at`/`review_note` 走 DEFAULT，
+    // 当天所有人的处置结论（accepted/fixed + 备注）被**静默重置为 open** —— 与 747-755 行
+    // 自己声明的「写入方（build-biz / t10）**只增不改**：新事件一律 status='open'」相矛盾；
+    // 触发路径是常规修复动作 `build-biz --date X --force`（.agents\docs\高频任务配方.md）。
+    // 修法：删之前把当日**已处置**（status <> 'open'）的行快照进 temp 表，重插时按
+    // (ts_code, issue, action) 左连接带回来；新出现的 issue 仍落 status='open'
+    // （不许把旧结论套到新事件上）。行集语义**不变**（当日行仍由事实层派生）⇒ 不影响
+    // 性能验收/缺口归因那两处「台账条数 = 事实层 − 业务层差额」的对账。
+    // 自证：工作区\数据层修复_20261018\_D_probe_c04_parity.py（修前 status 全回 open ⇒
+    // 判红；修后 accepted/fixed + 备注原样保留 + 新 issue 落 open ⇒ 转绿）。
+    conn.execute(
+        &format!(
+            "CREATE OR REPLACE TEMP TABLE _qe_keep AS \
+             SELECT ts_code, issue, action, \
+                    arg_max(COALESCE(status,'open'), \
+                            COALESCE(reviewed_at, TIMESTAMP '1970-01-01')) AS status, \
+                    max(reviewed_at) AS reviewed_at, \
+                    arg_max(review_note, \
+                            COALESCE(reviewed_at, TIMESTAMP '1970-01-01')) AS review_note \
+               FROM quality_events \
+              WHERE layer='minute_1_adj' AND trade_date=DATE '{y}-{m}-{dd}' \
+                AND COALESCE(status,'open') <> 'open' \
+              GROUP BY 1, 2, 3"
+        ),
+        [],
+    )?;
     conn.execute(
         &format!(
             "DELETE FROM quality_events WHERE layer='minute_1_adj' AND trade_date=DATE '{y}-{m}-{dd}'"
@@ -428,16 +456,21 @@ fn import_one_day(
     )?;
     conn.execute(
         &format!(
-            "INSERT INTO quality_events (layer, ts_code, trade_date, issue, action) \
-             SELECT 'minute_1_adj', ts_code, CAST(trade_time AS DATE), \
-                    CASE WHEN vol < 0 THEN 'negative_vol' \
-                         WHEN open IS NULL OR close IS NULL THEN 'null_price' \
-                         ELSE 'invalid_price' END, \
-                    'dropped_at_build_biz' \
-             FROM read_parquet('{slice}') \
-             WHERE open IS NULL OR close IS NULL \
-                OR open <= 0 OR high <= 0 OR low <= 0 OR close <= 0 OR vol < 0 \
-             GROUP BY 1, 2, 3, 4, 5"
+            "INSERT INTO quality_events (layer, ts_code, trade_date, issue, action, \
+                                         status, reviewed_at, review_note) \
+             SELECT 'minute_1_adj', n.ts_code, CAST(n.trade_time AS DATE), n.issue, n.action, \
+                    COALESCE(k.status, 'open'), k.reviewed_at, k.review_note \
+               FROM (SELECT ts_code, trade_time, \
+                            CASE WHEN vol < 0 THEN 'negative_vol' \
+                                 WHEN open IS NULL OR close IS NULL THEN 'null_price' \
+                                 ELSE 'invalid_price' END AS issue, \
+                            'dropped_at_build_biz' AS action \
+                       FROM read_parquet('{slice}') \
+                      WHERE open IS NULL OR close IS NULL \
+                         OR open <= 0 OR high <= 0 OR low <= 0 OR close <= 0 OR vol < 0 \
+                      GROUP BY 1, 2, 3, 4) n \
+               LEFT JOIN _qe_keep k ON k.ts_code = n.ts_code AND k.issue = n.issue \
+                                  AND k.action = n.action"
         ),
         [],
     )?;

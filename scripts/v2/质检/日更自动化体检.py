@@ -15,9 +15,11 @@ r"""日更自动化体检 —— 定时任务"还在不在 + 还跑不跑得动"
   ⑤ 两个任务的 prompt 里引用的脚本路径**逐个存在**（防"任务在、命令已失效"）；
   ⑤b-2 独立任务的**内容点名**（`TASK_REQUIRED`）；⑤b **关键参数覆盖**（`STEP_REQUIRED`）；
   ⑥ 配方步骤被**载体**（任务提示 + 机械脚本源码）覆盖；
-  ⑦ **8 个 Windows 机械任务在挂且 phase 参数对**；
+  ⑦ **Windows 机械任务在挂 + phase 参数对 + 启用态**（`Scheduled Task State` / `Status` 任一为
+     `Disabled` ⇒ **判红**；读不到该字段 ⇒ 也判红，fail-closed）—— 启用态这一半 2026-10-18 加（包 B/D-01）；
   ⑦b **常驻任务是「重启也不怕」形态**：`<LogonType>` 非 `InteractiveToken`（= 不管用户是否登录都运行）
      且 `<StartWhenAvailable>true</StartWhenAvailable>`（错过时点会补跑）—— 2026-10-17 加（老板令）；
+     2026-10-18 追加 **XML `<Enabled>` 交叉核对**（独立于 ⑦ 的第二条读数：`false` ⇒ 判红）；
   ⑧ **写锁优先级接口在**且**载体一致**（`日更机械.py --help` 可跑且列出 `--priority`/`--yield-max`/
     `--with-lock`；机械任务的 `/TR` **不许**给自己写 `--priority >0`）—— 2026-10-15 加。
 
@@ -125,7 +127,11 @@ EXPECT_WIN_TASKS = {
     "A-data 期货机械": "--phase futures",
     "A-data 研报机械": "--phase research",
     "A-data 原始层补拉": "--phase rawbackfill",
-    "A-data 月度池刷新": "--phase pools",        # 每月 1 日（脚本内判"本月首个交易日"）
+    "A-data 月度池刷新": "--phase pools",        # 2026-10-18 起触发器 = **每日 09:00 探测**
+    #   （旧 = 每月**日历日 1 日** ⇒ 1 日非交易日就整月跳过：2026-11-01 是周日、
+    #    2026-10-01 亦非交易日且 10 月首个交易日是 **10-08**）。守卫 `日更机械.pools_guard`
+    #    收敛到「本月首个交易日当天或之后 + 本月尚未成功刷新」；触发器改动在
+    #    `scripts\v2\安装编排任务.ps1 -PoolsProbe`（需提权执行）。
     "A-data backup auto": None,
     # 🆕 2026-10-15（老板批 a）：原始层大域单列 `raw` 档 ⇒ **每周**跑一次。
     #    为什么必须核：主档（light/full）**跳过** `parquet_v2/raw/{ashare_minute,crypto}`
@@ -161,11 +167,17 @@ TASK_REQUIRED: dict[str, list[str]] = {
 _MISSING_HINTS = ("找不到", "cannot find", "不存在", "does not exist", "指定的文件")
 
 
-def _win_tasks() -> tuple[dict[str, str], list[str]]:
-    """→ ({任务名: Task To Run 命令行}, [**查询失败**的任务名])。
+def _win_tasks() -> tuple[dict[str, str], list[str], dict[str, str]]:
+    """→ ({任务名: Task To Run 命令行}, [**查询失败**的任务名], {任务名: 启用态原文})。
 
     ⚠️ 默认 `/fo CSV` 只有 3 列（TaskName/Next Run Time/Status），**拿不到 `/TR`**
     ⇒ 必须用 LIST/verbose 解析 `Task To Run:`（判据要核的是"参数有没有被改掉"）。
+
+    🔴 **2026-10-18（包 B / D-01）：同一次查询里一并取启用态**
+    —— `schtasks /query /tn <名> /fo LIST /v` 的人读表里就有
+    `Scheduled Task State:`（实测值 `Enabled` / `Disabled`）与 `Status:`
+    （实测：**被禁用的任务照样打印 `Task To Run:`**，所以只看 `/TR` 判不出"被禁"）。
+    本函数**不额外多跑一次 schtasks**（10 个任务 × 重试 3 次已经够贵）。
 
     🔴 **2026-10-14 实测事故（本函数是起因）**：原实现把"`schtasks` 返回非 0 / 输出里没有
     `TaskName`"**一律当成"任务未挂载"**。而 `schtasks` 在**并发/瞬时**情况下会偶发失败
@@ -176,6 +188,7 @@ def _win_tasks() -> tuple[dict[str, str], list[str]]:
     由判据**显式报出但不判红**（既不掩盖，也不误伤）。
     """
     out: dict[str, str] = {}
+    states: dict[str, str] = {}
     qfail: list[str] = []
     for name in EXPECT_WIN_TASKS:
         tr, missing = "", False
@@ -190,9 +203,14 @@ def _win_tasks() -> tuple[dict[str, str], list[str]]:
             txt = (r.stdout or "") + (r.stderr or "")
             if "Task To Run:" in txt:
                 for ln in txt.splitlines():
-                    if ln.strip().startswith("Task To Run:"):
+                    s = ln.strip()
+                    if s.startswith("Task To Run:"):
                         tr = ln.split(":", 1)[1].strip()
-                        break
+                    elif s.startswith("Scheduled Task State:"):
+                        states[name] = ln.split(":", 1)[1].strip()
+                    elif s.startswith("Status:") and name not in states:
+                        # `Status:` 是人读表里的另一处同义读数（Disabled 时两处都是 Disabled）
+                        states[name] = ln.split(":", 1)[1].strip()
                 break
             if any(h in txt for h in _MISSING_HINTS):
                 missing = True
@@ -200,8 +218,10 @@ def _win_tasks() -> tuple[dict[str, str], list[str]]:
             time.sleep(1)                       # 既非成功也非"不存在" ⇒ 查询失败，重试
         if not tr and not missing:
             qfail.append(name)                  # 重试后仍查不到 ⇒ 报"查询失败"（不判红）
+        if missing:
+            states.setdefault(name, "")
         out[name] = tr
-    return out, qfail
+    return out, qfail, states
 
 
 def _run(cmd: list[str]) -> tuple[int, str]:
@@ -262,27 +282,83 @@ def judge_restartproof(logon_type: str, start_when_available: str) -> tuple[bool
     return True, f"LogonType={lt} · StartWhenAvailable=true"
 
 
-def _task_xml_flags(name: str) -> tuple[str, str]:
-    """从 `schtasks /query /tn <名> /xml` 里取 (LogonType, StartWhenAvailable)。
+def judge_task_enabled(state: str) -> tuple[bool, str]:
+    """任务**启用态**判据 → (是否合格, 原因)。纯函数（`--self-test` 钉死负例）。
+
+    🔴 为什么需要（**包 B / D-01，2026-10-18；本会话开局事故的检测盲区**）：
+    2026-10-18 开局实测 —— **9 条常驻机械任务全被 `Disable`**（迁移期按令暂停数据更新），
+    链路静默停摆，而本体检 ⑦ **全程全绿**：它只解析 `Task To Run:`，而
+    **被禁用的任务照样打印 `Task To Run:`**（实测 `WpsWakeWnsLogonTask`：
+    `Status: Disabled` + `Scheduled Task State: Disabled` + `Task To Run: "…ksolaunch.exe"…`）
+    ⇒ "任务被禁"这类失效对判据**完全不可见**，直到人工发现。
+
+    判据（**fail-closed**：读不到就不许当通过）：
+      · `Scheduled Task State=Enabled` ⇒ 合格（缺省读数，实测值）；
+      · 兜底读数 `Status=Ready|Running` ⇒ 也合格（**只在权威字段缺席时才会取到** —— 它同样
+        排除了"被禁用"；而真被禁用时这两处读数都是 `Disabled`，照样能抓到）；
+      · `Disabled` ⇒ **不合格（判红）**：这条链静默停摆，而质检只读旧数据、可能全绿；
+      · 空 / 其它认不出的值 ⇒ **不合格**（解析退化不许静默算过）。
+
+    ⚠️ 只管**启用态**，不管"跑起来结果对不对"（那是各步自己的判据 + 备份域 B1 的职责）。
+    """
+    st = (state or "").strip()
+    low = st.lower()
+    if low == "enabled":
+        return True, "Scheduled Task State=Enabled"
+    if low in ("ready", "running"):
+        return True, f"Status={st}（权威字段缺席时的兜底读数；未禁用）"
+    if low == "disabled":
+        return False, ("**任务被禁用**（`Disabled`）—— 该链静默停摆：数据不更新，而质检只读旧数据、"
+                       "可能全绿。修法：`Enable-ScheduledTask -TaskName '<名>'`"
+                       "（或提权跑 `安装编排任务.ps1 -EnableAll`）")
+    if not st:
+        return False, "读不到启用态（`Scheduled Task State` / `Status` 都没有）—— 不许当通过（fail-closed）"
+    return False, f"认不出启用态 `{st}`（既非 Enabled/Disabled 也非 Ready/Running）—— fail-closed"
+
+
+def judge_xml_enabled(raw: str) -> tuple[bool, str]:
+    """`schtasks /query /tn <名> /xml` 的 `<Enabled>` **交叉核对** → (是否合格, 原因)。
+
+    为什么要有第二条读数（2026-10-18）：⑦ 的启用态来自人读表 `Scheduled Task State`；
+    本条来自 **XML**（`_task_xml_flags` 已经为 ⑦b 取了 XML，故**不额外多跑进程**）。
+    两处独立取值 ⇒ 任一路径解析退化时另一条仍能兜住。
+
+    口径（**只加严、不误伤**）：实测 —— **被禁用的任务** XML 里有 `<Enabled>false</Enabled>`；
+    **启用中的任务**该元素**整条缺席**（本机 10 条任务全缺席）。
+    ⇒ 只有**明确读到 false/0** 才判红；缺席 = 启用（不是"读不到就算过"，而是该元素的语义如此：
+    缺省即 true；这条也由 `--self-test` 的负例钉死）。
+    """
+    v = (raw or "").strip().lower()
+    if v in ("false", "0"):
+        return False, "XML `<Enabled>false</Enabled>` —— **任务被禁用**（第二条独立读数也判红）"
+    if v in ("", "true", "1"):
+        return True, ("XML `<Enabled>` 缺席 = 启用（实测口径）" if not v else f"XML `<Enabled>{v}`")
+    return True, f"XML `<Enabled>{v}`（认不出的值，交由 ⑦ 的权威读数判定）"
+
+
+def _task_xml_flags(name: str) -> tuple[str, str, str]:
+    """从 `schtasks /query /tn <名> /xml` 里取 (LogonType, StartWhenAvailable, Enabled)。
 
     ⚠️ 读 **XML** 而不是 `/fo LIST /v` 的人读列 —— 后者中英混排（"Logon Mode: Interactive/Background"），
     解析脆弱；XML 是权威且字段名固定。
+    ⚠️ `Enabled` 是 2026-10-18（D-01）追加的第三条读数：见 `judge_xml_enabled` 的口径说明。
     """
     rc, txt = _run(["schtasks", "/query", "/tn", name, "/xml"])
     if rc != 0:
-        return "", ""
+        return "", "", ""
 
     def _g(tag: str) -> str:
         m = re.search(rf"<{tag}>([^<]*)</{tag}>", txt)
         return (m.group(1) if m else "").strip()
 
-    return _g("LogonType"), _g("StartWhenAvailable")
+    return _g("LogonType"), _g("StartWhenAvailable"), _g("Enabled")
 
 
 def self_test() -> int:
-    """`judge_restartproof` 的负例自检（纯函数，不碰 schtasks、不联网）。
+    """`judge_restartproof` / `judge_task_enabled` / `judge_xml_enabled` 的负例自检（纯函数，不碰 schtasks、不联网）。
 
     每条都对应一类真实失效形态；**负例是"改回旧行为必判红"的化身**。
+    2026-10-18（D-01）：追加 ⑥~⑫ —— 启用态那一组的负例（旧判据不读启用态 ⇒ 这些断言必红）。
     """
     ok, n = True, 0
 
@@ -302,6 +378,23 @@ def self_test() -> int:
        judge_restartproof("S4U", "false")[0] is False)
     ck("⑤ XML 读不到（空串）⇒ 判红（fail-closed，不许静默算过）",
        judge_restartproof("", "")[0] is False)
+
+    # ── ② 启用态（D-01，2026-10-18 加）：**"被禁用的任务照样打印 Task To Run:"** 是本次事故的盲区 ──
+    #   负例是"改回旧行为（不读启用态）必判红"的化身：旧判据对 Disabled 只会给出"✓ 在挂"。
+    ck("⑥ `Scheduled Task State=Enabled` ⇒ 合格（本机 10 条任务实测值）",
+       judge_task_enabled("Enabled")[0] is True)
+    ck("⑦ **`Disabled` ⇒ 判红**（本次开局事故形态：9 条任务被禁而⑦全绿）",
+       judge_task_enabled("Disabled")[0] is False)
+    ck("⑧ 读不到启用态（空串）⇒ 判红（fail-closed，不许静默算过）",
+       judge_task_enabled("")[0] is False)
+    ck("⑨ 认不出的值（如 `Unknown`）⇒ 判红（解析退化不许静默算过）",
+       judge_task_enabled("Unknown")[0] is False)
+    ck("⑩ 权威字段缺席时的兜底读数 `Status=Ready/Running` ⇒ 合格（但真禁用时读数是 Disabled，照样红）",
+       judge_task_enabled("Ready")[0] is True and judge_task_enabled("Running")[0] is True)
+    ck("⑪ XML `<Enabled>false</Enabled>`（第二条独立读数）⇒ 判红",
+       judge_xml_enabled("false")[0] is False)
+    ck("⑫ XML `<Enabled>` **缺席** = 启用（本机启用中的任务实测缺席）⇒ 合格",
+       judge_xml_enabled("")[0] is True and judge_xml_enabled("true")[0] is True)
     print(f"\n判据自检 {'全部通过' if ok else '有失败'}（{n} 例）")
     return 0 if ok else 1
 
@@ -474,13 +567,17 @@ def main() -> int:
     info["step_param_missing"] = param_missing
 
     # ⑦ **Windows 计划任务**（机械式更新的载体，2026-10-14 老板定"机械式下沉 Windows"）
-    #    判据：任务必须**在挂**且 `/TR` 里带着期望的 phase 参数 —— 防两类失效：
-    #    ① 任务被删/被禁（机械层静默停摆 ⇒ 数据不更新，而质检只读旧数据、可能全绿）；
-    #    ② 任务在、参数被改掉（跑错 phase ⇒ 有的域永远不更新）。
+    #    判据：任务必须**在挂**、`/TR` 里带着期望的 phase 参数、且**处于启用态** —— 防三类失效：
+    #    ① 任务被删（机械层静默停摆 ⇒ 数据不更新，而质检只读旧数据、可能全绿）；
+    #    ② 任务在、参数被改掉（跑错 phase ⇒ 有的域永远不更新）；
+    #    ③ 🆕 **任务在挂、参数也对，但被 `Disable` 了**（2026-10-18 D-01 加）—— 实测
+    #       **被禁用的任务照样打印 `Task To Run:`**（同一次查询的 `Scheduled Task State: Disabled`），
+    #       所以旧口径（只看 `/TR`）对这种形态**完全失明**：2026-10-18 开局 9 条任务全被禁、
+    #       链路静默停摆，而 ⑦ 当时的读数是"全过"。
     #    ⚠️ "查询失败"与"任务不存在"**必须分开**（2026-10-14 事故）：前者只报不判红，
     #       后者才判红 —— 否则 schtasks 偶发失败会造成假红，进而（编排器把第 0 步当关键步时）
     #       让整条主链当天停摆。
-    win, win_qfail = _win_tasks()
+    win, win_qfail, win_states = _win_tasks()
     win_bad = []
     for name, must in EXPECT_WIN_TASKS.items():
         tr = win.get(name, "")
@@ -488,8 +585,13 @@ def main() -> int:
             if name in win_qfail:
                 continue                     # 查询失败 ⇒ 已在 info 里显式报出，不判红
             win_bad.append(f"{name}：未挂载")
-        elif must and must not in tr:
+            continue
+        if must and must not in tr:
             win_bad.append(f"{name}：Task To Run 缺 `{must}`（实得 `{tr[:70]}`）")
+        # 🆕 启用态（fail-closed：`judge_task_enabled` 读不到/认不出也判红）
+        _en_ok, _en_why = judge_task_enabled(win_states.get(name, ""))
+        if not _en_ok:
+            win_bad.append(f"{name}：{_en_why}")
     if win_bad:
         fails.append("⑦ Windows 机械任务不齐（机械式更新会静默停摆，而质检看不出来）：\n     "
                      + "\n     ".join(win_bad))
@@ -498,27 +600,37 @@ def main() -> int:
         print("  ⚠️ ⑦ 有 %d 个任务**查询失败**（schtasks 未给出确定答复，本次不计入判红）：%s"
               % (len(win_qfail), "、".join(win_qfail)))
     info["win_tasks"] = {k: (v[:80] if v else None) for k, v in win.items()}
+    info["win_task_states"] = win_states
     info["win_task_bad"] = win_bad
     info["win_task_query_failed"] = win_qfail
 
-    # ⑦b **重启后仍能跑**（2026-10-17 加，老板当日令"加一道重启也不怕的兜底"）
+    # ⑦b **重启后仍能跑**（2026-10-17 加，老板当日令"加一道重启也不怕的兜底"）+ **XML 启用态交叉核对**
     #
     # 为什么单列一条：⑦ 只核"任务在挂 + phase 参数对"，而**这 9 条任务原先全是 InteractiveToken**
     # （"只在用户登录时运行"）—— 本机实测 `AutoAdminLogon` **未配置** ⇒ **重启后没人登录，
     # 机械层（日更/备份/回填）全线静默停摆**，而数据层判据只读已有数据、可能全绿。
     # 判据 = `judge_restartproof()`（纯函数，`--self-test` 5 例钉死，**fail-closed**）。
+    # 🆕 2026-10-18（D-01）：同一次 XML 读取**顺带取 `<Enabled>`** 做启用态的**第二条独立读数**
+    #   （判据 `judge_xml_enabled`）—— 与 ⑦ 的人读表读数互不依赖，任一路径退化另一条仍能兜住。
     rp_bad: list[str] = []
+    en_bad: list[str] = []
     rp_read: dict[str, str] = {}
     for name in EXPECT_WIN_TASKS:
-        lt, sw = _task_xml_flags(name)
+        lt, sw, en = _task_xml_flags(name)
         ok_rp, why = judge_restartproof(lt, sw)
         rp_read[name] = f"{lt or '(读不到)'}/{sw or '(读不到)'}"
         if not ok_rp:
             rp_bad.append(f"{name}：{why}")
+        ok_en, why_en = judge_xml_enabled(en)
+        if not ok_en:
+            en_bad.append(f"{name}：{why_en}")
     if rp_bad:
         fails.append("⑦b 常驻任务不是「重启也不怕」形态（重启后没人登录 ⇒ 机械层静默停摆）：\n     "
                      + "\n     ".join(rp_bad))
-    info["restartproof"] = {"read": rp_read, "bad": rp_bad}
+    if en_bad:
+        fails.append("⑦b-2 任务启用态交叉核对不通过（XML `<Enabled>false</Enabled>` ⇒ 链路静默停摆）：\n     "
+                     + "\n     ".join(en_bad))
+    info["restartproof"] = {"read": rp_read, "bad": rp_bad, "xml_enabled_bad": en_bad}
 
     # ⑧ **写锁优先级接口 + 载体一致**（2026-10-15 加 —— 只加判据，不动上面任何口径）
     #
@@ -572,14 +684,16 @@ def main() -> int:
         #    而它的失效形态恰恰是"任务没了/phase 被改错"⇒ 数据不更新而质检全绿。
         #    ⚠️ 不许改成"没红就不打印"：跳过码/参数都必须可见。
         _wt = info.get("win_tasks") or {}
+        _wst = info.get("win_task_states") or {}
         _wbad = set(info.get("win_task_bad") or [])
-        print("  ⑦ Windows 机械任务 %d 个（在挂 + phase 参数对）：%s"
+        print("  ⑦ Windows 机械任务 %d 个（在挂 + phase 参数对 + **启用态**）：%s"
               % (len(_wt), "全过" if not _wbad else "有 %d 个不合格" % len(_wbad)))
         for _n in sorted(_wt):
             _tr = _wt.get(_n)
             _hit = any(b.startswith(_n + "：") for b in _wbad)
             _mark = "✗" if _hit else ("✓" if _tr else "✗")
-            print("     %s %s｜%s" % (_mark, _n, (_tr or "未挂载（或查不到）")[:72]))
+            print("     %s %s｜启用态=%s｜%s"
+                  % (_mark, _n, _wst.get(_n) or "(查不到)", (_tr or "未挂载（或查不到）")[:64]))
         # ⑦b 重启也不怕（2026-10-17）—— 同 ⑦ 的理由：判据必须**可见**，别只活在源码里
         _rp = info.get("restartproof") or {}
         _rpbad = set(_rp.get("bad") or [])
@@ -589,6 +703,12 @@ def main() -> int:
             _hit = any(b.startswith(_n + "：") for b in _rpbad)
             print("     %s %s｜LogonType/StartWhenAvailable = %s"
                   % ("✗" if _hit else "✓", _n, (_rp["read"] or {}).get(_n)))
+        # ⑦b-2 启用态交叉核对（2026-10-18，D-01）—— 必须同样可见（否则"判据只在源码里"再犯一次）
+        _enbad = set(_rp.get("xml_enabled_bad") or [])
+        print("  ⑦b-2 启用态交叉核对（XML <Enabled>）：%s"
+              % ("全过（元素缺席 = 启用）" if not _enbad else "有 %d 个不合格" % len(_enbad)))
+        for _b in sorted(_enbad):
+            print("     ✗ " + _b)
         # ⑧ 写锁优先级接口（2026-10-15）——同 ⑦ 的理由：判据必须**可见**，别只活在源码里
         _lp = info.get("lock_priority") or {}
         print("  ⑧ 写锁优先级接口（--priority/--yield-max/--with-lock）：%s"

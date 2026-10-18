@@ -167,7 +167,10 @@ def lockfile_holders(exclude_key: str) -> list:
 #   17:40 工作日     Win    A-data 期货机械        futures      期货日更 → 期货质检 → 原始层质检
 #   22:40 每日       Win    A-data 研报机械        research     研报日更(--补漏) → 汇总 → 质检
 #   03:30 每日       Win    A-data 原始层补拉      rawbackfill  补拉原始层 → 原始层质检
-#   月度首个交易日    DSH    A-data 月度池刷新      pools        池库体检 → 刷 5 个真时点月度池 → 复核
+#   月度首个交易日    Win    A-data 月度池刷新      pools        池库体检 → 刷 5 个真时点月度池 → 复核
+#                                                              （2026-10-18 起：触发器见 `安装编排任务.ps1`
+#                                                               `-PoolsProbe`，守卫 `pools_guard` 收敛到
+#                                                               「本月首个交易日当天或之后 + 本月未成功刷新」）
 #   18:30 工作日     DSH    A-data 每日质检        —            读机械台账 → T1~T10/健康/门禁全量 → 主动筛查
 #   22:30 每日       DSH    A-data 夜间质检复核    —            复核机械层遗漏 + 长期红处置 + 报告
 #
@@ -354,6 +357,15 @@ PENDING_BLOCKERS = (
     r"failed=([1-9]\d*)",   # 加密族逐数据集统计（人读）
     r"partial_fail",        # 机器码：有失败项（人读 `code=` / JSON `"code":"` 两种形态都收）
     r"失败\s*[1-9]",        # 中文汇总行「…｜失败 3｜未跑 2…」
+    # 🔴 2026-10-18 加（**包 B / D-04**）：`补拉原始层.py` 的**混合收尾行**
+    #    「判读：FAIL（1 个域真失败，另有 1 个域没跑完）」——
+    #    前三条**一条都不匹配**（人读路径不打印 `failed=`、不打印 `partial_fail`；`失败` 后面跟的是
+    #    「，」「）」而不是数字），而裸词 `没跑完`（PENDING_MARKERS）**正好命中它自己** ⇒
+    #    真失败被记成 `pending`、`failed` 为空、verdict 记 `PARTIAL`（读起来像"正常滚动推进"）。
+    #    实测（in-vitro 真函数）：`classify_pending('…1 个域真失败，另有 1 个域没跑完…', 1)` → True（错）。
+    #    裸词 `真失败` 的**唯一生产端来源**就是这条收尾行（全仓 grep：其余出现都在注释/docstring/
+    #    `--self-test` 的断言文案里）⇒ 判据方向仍是"宁可判 FAIL 也不许吞真失败"（本包要修的就是吞）。
+    r"真失败",
 )
 
 
@@ -482,21 +494,136 @@ def summarize(results: list) -> tuple[str, list, list, list, list]:
     return verdict, failed_any, failed_critical, pending, busy
 
 
-def _month_first_trading_day() -> bool:
-    """今天是否**本月第一个交易日** —— `--phase pools` 的月度守卫。
+# ══════════════════════════════════════════════════════════════════════════════
+# `--phase pools` 月度守卫（**2026-10-18 重写：包 B / D-02**）
+#
+# 🔴 旧口径的必然故障（实测复算，不是设想）：旧守卫 = "今天是否**本月第一个交易日**"，
+#   而 Windows 任务的触发器是 `/SC MONTHLY /D 1`（每月**日历日 1 日**，XML 实核
+#   `<ScheduleByMonth><DaysOfMonth><Day>1</Day>`）⇒ **1 日非交易日就整月跳过**，
+#   要等下个月的 1 日：`2026-11-01` 是**周日**（11-02 才是首个交易日）⇒ 11 月整月不刷新，
+#   5 个真时点月度池（含在役策略 `etf_asset_trend` 的 universe `etf_asset`）覆盖末端停在 10-31。
+#   2026-10 同样命中（首个交易日 10-08，日历实读）——**旧触发器窗口 1~7 也盖不住它**。
+#
+# 新口径（**判据只增不减**，四条逐条判，任一不过就跳过）：
+#   ① 日历读不到 ⇒ **放行**（沿用旧口径"不阻断"：池刷新幂等，空跑无害）；
+#   ② 本月**已成功刷新**（台账 `pools_refresh.json` 记着本月）⇒ 跳过（**幂等闭锁**，新增）；
+#   ③ 今天**早于**本月首个交易日 ⇒ 跳过（新增：说清"在等它到来"，而不是笼统地跳过）；
+#   ④ 今天**不是交易日** ⇒ 跳过（新增：不在周末/节假日刷池）；
+#   ⑤ 以上都过 ⇒ 放行（= "首个交易日**当天或之后**且本月尚未成功刷新"）。
+#   ⇒ 触发器可以放宽到"每天探测"而**不会**变成天天刷池：真正决定跑不跑的是本守卫 + 台账。
+#   ⚠️ 跳过**必须留痕**（旧实现零台账零日志 —— 10 月已经这样静默跳过一次）：
+#      `_state\日更\pools_guard_skips.json`（滚动最近 N 条）+ 统一日志一行。
+# ══════════════════════════════════════════════════════════════════════════════
+POOLS_REFRESH_STEP = "p2"          # `build_steps("pools")` 里真正刷池的那一步（记账以它为准）
+POOLS_SKIP_KEEP = 40               # 跳过留痕滚动保留条数（约一个月，够复盘）
 
-    为什么需要：月度池刷新只在"月初首个交易日"有意义（5 个真时点月度池延长覆盖），
-    而 Windows 的 `/SC MONTHLY /D 1` 只能表达"每月 1 日"（1 日可能放假）。
-    拿不到日历时**不阻断**（池刷新幂等，空跑无害）—— 宁可跑一次也不因查询失败停摆。
+
+def _pools_ledger_path() -> Path:
+    """成功台账（**不带 `机械_` 前缀**：`--status` 只 glob `机械_*.json`，别把它当成一轮执行）。"""
+    return STATE / "pools_refresh.json"
+
+
+def _pools_skips_path() -> Path:
+    return STATE / "pools_guard_skips.json"
+
+
+def read_pools_refresh() -> dict:
+    """读成功台账；**读不到/坏 JSON ⇒ 空 dict**（等价"本月尚未成功刷新" ⇒ 放行 —— 与①②的口径
+    一致：宁可多跑一次幂等刷新，也不因台账坏了把整月封死）。"""
+    try:
+        d = json.loads(_pools_ledger_path().read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except Exception:                                               # noqa: BLE001
+        return {}
+
+
+def write_pools_refresh(day: str, verdict: str, extra: dict | None = None) -> Path:
+    """记下"本月池刷新已成功"（守卫②靠它闭锁）。只在**真跑成功**时调用（见 main 的收口）。"""
+    today = datetime.now().strftime("%Y%m%d")
+    doc = {"schema": 1, "phase": "pools", "month": today[:6], "day": day,
+           "at": datetime.now().isoformat(), "verdict": verdict,
+           "step": POOLS_REFRESH_STEP}
+    if extra:
+        doc.update(extra)
+    p = _pools_ledger_path()
+    _atomic_write_json(p, doc)
+    return p
+
+
+def record_pools_skip(today: str, why: str, extra: dict | None = None) -> Path:
+    """守卫不放行 ⇒ **留痕**（旧实现零痕迹）。
+
+    🔴 **同一（月, 原因类）只留一条**（就地更新 `n` + `at`，并保留 `first_at`/`first_today`）：
+    触发侧改成"**每日** 09:00 探测"后，"本月已成功刷新 ⇒ 幂等不放行"一个月会命中 ~29 次；
+    若每次都追加，滚动 40 条会被这 29 条同质条目挤满 ⇒ **月初那几条真有诊断价值的**
+    （"早于本月首个交易日"）几周内被顶出去，复盘时反倒查不到。
+    去重键 = `extra["kind"]` + `extra["month"]`（由 `pools_guard` 给出，**不是从文案猜的**）。
     """
+    p = _pools_skips_path()
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        items = list(doc.get("items") or []) if isinstance(doc, dict) else []
+    except Exception:                                               # noqa: BLE001
+        items = []
+    rec = {"at": datetime.now().isoformat(), "today": today, "why": why, **(extra or {})}
+    _key = (rec.get("kind"), rec.get("month"))
+    if rec.get("kind") and items and (items[-1].get("kind"), items[-1].get("month")) == _key:
+        items[-1] = {**items[-1], **rec,
+                     "n": int(items[-1].get("n") or 1) + 1,
+                     "first_at": items[-1].get("first_at") or items[-1].get("at"),
+                     "first_today": items[-1].get("first_today") or items[-1].get("today")}
+    else:
+        rec["n"] = 1
+        items.append(rec)
+    out = {"schema": 1, "phase": "pools", "n": len(items[-POOLS_SKIP_KEEP:]),
+           "last": items[-1]["at"], "items": items[-POOLS_SKIP_KEEP:]}
+    _atomic_write_json(p, out)
+    return p
+
+
+def pools_guard(today: str, first: str | None, is_open_today: bool,
+                refreshed_month: str) -> tuple[bool, str, str]:
+    """`--phase pools` 月度守卫（**纯函数**，`--self-test` 用注入日期钉死 → 见 ⑦f 组）。
+
+    `today` / `first` = `YYYYMMDD`；`first` = 本月首个交易日（None = 日历读不到）；
+    `refreshed_month` = 台账里记的成功月份（`YYYYMM` 或 ""）。
+    → **(是否放行, 原因, 原因类)** —— 原因类只用于留痕去重
+    （`no_calendar` / `refreshed` / `before_first` / `not_open` / `go`），**不许从文案猜**。
+    """
+    if not first:
+        return True, "读不到交易日历 ⇒ 放行（池刷新幂等；沿用旧口径：拿不到日历不阻断）", "no_calendar"
+    month = today[:6]
+    if refreshed_month == month:
+        return False, (f"本月（{month[:4]}-{month[4:]}）**已成功刷新**过（台账 pools_refresh.json）"
+                       f"⇒ 幂等跳过"), "refreshed"
+    if today < first:
+        return (False, f"今天 {today} 早于本月首个交易日 {first} ⇒ 跳过（等它到来，本守卫会放行）",
+                "before_first")
+    if not is_open_today:
+        return (False, f"今天 {today} 不是交易日（本月首个交易日 {first}）⇒ 跳过（不在非交易日刷池）",
+                "not_open")
+    return True, f"是交易日、已过本月首个交易日 {first}、且本月尚未成功刷新 ⇒ 放行", "go"
+
+
+def pools_guard_live(today: str | None = None) -> tuple[bool, str, dict]:
+    """读日历 + 台账 → `pools_guard`。→ (放行?, 原因, 上下文{kind/month/first/is_open/refreshed_month})。
+
+    ⚠️ 日历读不到 ⇒ `first=None` ⇒ 由纯函数判**放行**（不阻断）—— 与旧实现同一取舍。
+    """
+    t = today or datetime.now().strftime("%Y%m%d")
+    first, is_open = None, False
     try:
         import 交易日历 as CAL
         days = CAL.open_days(CAL.read_calendar())
+        same = sorted(d for d in days if d[:6] == t[:6])
+        first = same[0] if same else None
+        is_open = t in set(days)
     except Exception:                                               # noqa: BLE001
-        return True
-    today = datetime.now().strftime("%Y%m%d")
-    same = sorted(d for d in days if d[:6] == today[:6])
-    return bool(same) and same[0] == today
+        first = None
+    refreshed = str((read_pools_refresh() or {}).get("month") or "")
+    ok, why, kind = pools_guard(t, first, is_open, refreshed)
+    return ok, why, {"today": t, "first": first, "is_open": is_open,
+                     "refreshed_month": refreshed, "kind": kind, "month": t[:6]}
 
 
 def _pid_alive(pid: int) -> bool:
@@ -1222,9 +1349,32 @@ def show_plan() -> int:
     print("  质检类留在 DSH（判断/定性/报告），机械式一律走本编排器 + Windows 计划任务。")
     # ── 写锁策略（2026-10-15）：必须**可见**（判据不能只活在源码里，同 ⑦ 那条教训）──
     print("-" * 96)
+    # ── 月度池守卫（2026-10-18，包 B / D-02）：**必须可见** —— 旧实现"跳过"零台账零日志，
+    #    2026-10 已经这样静默跳过一次（1 日非交易日），没人能从任何读数看出来。
+    print("-" * 96)
+    print("`--phase pools` 月度守卫（2026-10-18 改：首个交易日**当天或之后** 且 本月尚未成功刷新）：")
+    try:
+        _ok_p, _why_p, _ctx_p = pools_guard_live()
+        print(f"  今天：{'放行' if _ok_p else '跳过'} —— {_why_p}")
+        print(f"  本月首个交易日 {_ctx_p.get('first') or '(读不到)'} · 今天是否交易日 "
+              f"{_ctx_p.get('is_open')} · 成功台账里的月份 {_ctx_p.get('refreshed_month') or '(无)'}")
+    except Exception as e:                                          # noqa: BLE001
+        print(f"  读守卫失败：{type(e).__name__}: {e}")
+    _led_p = read_pools_refresh()
+    if _led_p:
+        print(f"  上次成功刷新：{_led_p.get('at')}（月 {_led_p.get('month')} · 事实日 "
+              f"{_led_p.get('day')} · {_led_p.get('verdict')}）")
+    try:
+        _items_p = (json.loads(_pools_skips_path().read_text(encoding="utf-8")).get("items") or [])
+        if _items_p:
+            print(f"  最近跳过 {len(_items_p)} 次（留痕 {_pools_skips_path().name}）："
+                  + "; ".join(str(i.get("today")) for i in _items_p[-3:]))
+    except Exception:                                               # noqa: BLE001
+        pass
+    print("-" * 96)
     print("写锁（**分域键** / 优先级 / FIFO 排队 / 让路）：")
-    print("  域键（A 案 2026-10-15）：main·pools→ashare · crypto→crypto · futures→fut · "
-          "research→rep · rawbackfill→raw；认不出/临时会话→global（保守）")
+    print("  域键（A 案 2026-10-15）：main·ingest·derive·pools→ashare · crypto→crypto · futures→fut · "
+          "research→rep · rawbackfill→**global**（2026-10-18 修：补拉复用各域日更脚本 ⇒ 写多个 catalog）")
     print("  ⇒ **同域仍严格互斥**（同一 catalog 永不并发）；**跨域可并行**")
     print(f"  载体：{LOCK}（持有者）· {QUEUE}\\q_*.json（等待票据；**等待者不持锁** ⇒ 死锁不可能）")
     print("  仲裁：优先级↓ 再入队时刻↑（同优先级 FIFO）；**持锁者不被抢占**（不杀他人进程）")
@@ -1501,6 +1651,28 @@ def _selftest() -> int:
     chk("⑬ 无任何标记的 rc=2（参数错）⇒ 判真失败",
         classify_pending("bad_args: 未知域 ['zzz']", 2) is False)
 
+    # ── ⑦c-2 2026-10-18（包 B / D-04）：**混合收尾行**（真失败＋没跑完）必须判真失败 ─────────
+    #   生产端原文（补拉原始层.py:415-421 的 FAIL 分支，real_bad 非空才走）：
+    #     `   ⏱ ann：rc=-9 预算/超时用尽（下一晚继续）`
+    #     `判读：FAIL（1 个域真失败，另有 1 个域没跑完）`
+    #     `   ✗ crypto：rc=1 None`
+    #   修前实测：裸词 `没跑完` 命中它自己的 FAIL 行、三条 blocker 全不匹配 ⇒ 判 pending
+    #   ⇒ 真失败从 failed 里消失（b1 是 critical=False，享受这个分类）。
+    _mix_txt = ("   ⏱ ann：rc=-9 预算/超时用尽（下一晚继续）\n"
+                "判读：FAIL（1 个域真失败，另有 1 个域没跑完）\n"
+                "   ✗ crypto：rc=1 None")
+    chk("⑭ **混合收尾行**（真失败＋没跑完）⇒ 判真失败（D-04：旧口径吞掉真失败）",
+        classify_pending(_mix_txt, 1) is False,
+        f"实得 {classify_pending(_mix_txt, 1)}（True = 真失败被记成 pending）")
+    _vmix, _famix, _fcmix, _pmix, _bmix = summarize(
+        [{"id": "b1", "rc": 1, "critical": False, "state": "fail",
+          "tail": _mix_txt.splitlines()}])
+    chk("⑮ 混合收尾行在 summarize 里 ⇒ verdict=FAIL 且 b1 进 failed（不许落进 pending）",
+        _vmix == "FAIL" and _famix == ["b1"] and _pmix == [] and _bmix == [],
+        (_vmix, _famix, _pmix, _bmix))
+    chk("⑯ 纯「没跑完」（无 真失败 字样）仍然判 pending —— 别把修复做成过度判红",
+        classify_pending(_b1_txt, 1) is True and classify_pending(_mix_txt, 1) is False)
+
     # ══════════════════════════════════════════════════════════════════════════
     # ⑦d 「撞上别的写方」vs「真失败」（**IMP-20261016-34**，2026-10-16 23:00 质检实测）
     #   实测：c1 加密日更 与 9b lake 维护 双双 rc=1，尾部都是 DuckLake
@@ -1697,6 +1869,76 @@ def _selftest() -> int:
         set_lock_key("ashare")
         release_lock()
         set_lock_key("global")
+
+        # ══════════════════════════════════════════════════════════════════════
+        # ⑦d-2 2026-10-18（**包 B / D-03**）：让路点**重取锁**必须带跨键闸门
+        #   缺陷：让路前传 `other_writer_running() + lockfile_holders(_lk)`，
+        #        让路后只传 `other_writer_running` ⇒ `global`↔域键的互斥在让路后失效
+        #        （场景：derive 让路给 03:00 复盘会话，重取锁时 03:30 的 rawbackfill
+        #         —— 它持 `global` —— 看不见 ⇒ 两个写方同进一个 catalog，破硬约束 4）。
+        #   两条断言：① **机制**（弱回调会拿到锁 / 强回调拿不到 —— 打回旧行为必红）；
+        #            ② **调用点**（源码级：让路点那次 `acquire_queued(...)` 里必须有 lockfile_holders）。
+        # ══════════════════════════════════════════════════════════════════════
+        _fp2 = os.getppid()                     # 外来 pid（父进程）⇒ lockfile_holders 不会自排除
+        _now4 = time.time()
+        set_lock_key("global")
+        _atomic_write_json(LOCK, {**_tk(_fp2, 0, _now4, "假-global写方(如 03:30 rawbackfill)"),
+                                  "t": _now4, "hb": _now4})
+        set_lock_key("ashare")
+        # ⚠️ 把**进程表**这一维钉成"没有非锁感知写方"：本组要测的**只有一个变量** ——
+        #    `lockfile_holders` 的贡献。不钉的话，产线上真有人跑落地脚本（实测：同机并发跑
+        #    `复权因子xdxr.py` 时）弱回调也会被挡住 ⇒ **假红**（首版就是这么翻车的，实测 rc=1）。
+        _saved_owr = globals()["other_writer_running"]
+        globals()["other_writer_running"] = lambda: []
+        try:
+            _weak = acquire_queued(name="弱回调(旧行为)", phase="derive", priority=0,
+                                   max_wait=1, yield_max=0, poll=0.2, quiet=True,
+                                   check_external=other_writer_running)
+            if _weak.get("ok"):                 # 弱回调拿到了（这就是缺陷）⇒ 先放掉再测强回调
+                release_lock(_weak.get("token"))
+            _strong = acquire_queued(name="强回调(修后)", phase="derive", priority=0,
+                                     max_wait=1, yield_max=0, poll=0.2, quiet=True,
+                                     check_external=lambda k="ashare": other_writer_running()
+                                     + lockfile_holders(k))
+        finally:
+            globals()["other_writer_running"] = _saved_owr
+        chk("⑦d-2a 跨键闸门机制：**弱回调**（只看进程表）会拿到锁、**强回调**（+lockfile_holders）"
+            "拿不到 ⇒ 旧行为＝让路后两个写方能并发",
+            bool(_weak.get("ok")) and not _strong.get("ok"),
+            (f"弱={_weak.get('ok')}({_weak.get('kind')}) 强={_strong.get('ok')}({_strong.get('kind')}) "
+             f"/ 强回调原因={_strong.get('why')}"))
+        try:
+            LOCK.unlink()                       # 清掉假 global 持有者
+        except OSError:
+            pass
+        set_lock_key("ashare")
+        release_lock()
+        set_lock_key("global")
+        release_lock()
+        # ── ②调用点（源码级）：把 `main()` 里**每一次** `acquire_queued(...)` 的原文本抠出来断言 ──
+        #   ⚠️ 用 `inspect.getsource(main)` 而不是全文件搜：全文件搜会命中**本自检自己**的字符串
+        #     字面量（首版就是这么错的：`_src.index("⇄ 让路点")` 命中了自检里那行字面量 ⇒ 假红）。
+        import inspect as _inspect
+        _main_src = _inspect.getsource(main)
+        _calls, _pos = [], 0
+        while True:
+            _j = _main_src.find("acquire_queued(", _pos)
+            if _j < 0:
+                break
+            _k, _depth = _j + len("acquire_queued("), 1
+            while _depth and _k < len(_main_src):
+                if _main_src[_k] == "(":
+                    _depth += 1
+                elif _main_src[_k] == ")":
+                    _depth -= 1
+                _k += 1
+            _calls.append(_main_src[_j:_k])
+            _pos = _k
+        chk("⑦d-2b main() 里**每一次**取锁都带 `check_external=…+lockfile_holders(…)`"
+            "（打回旧行为：让路点那次只传 other_writer_running ⇒ 本断言必红）",
+            len(_calls) == 2 and all("lockfile_holders(" in c for c in _calls),
+            f"{len(_calls)} 处调用：" + " ｜ ".join(c.replace("\n", " ")[-80:] for c in _calls))
+
         _nowr = time.time()
         _dpid = _reaped_dead_pid()
         _atomic_write_json(LOCK, {**_tk(_dpid, 100, _nowr, "刚崩掉的写方"), "t": _nowr, "hb": _nowr})
@@ -1818,6 +2060,58 @@ def _selftest() -> int:
             not list(QUEUE.glob("q_*.json")) if QUEUE.exists() else True,
             [f.name for f in QUEUE.glob("q_*.json")] if QUEUE.exists() else [])
         print(f"  （⑤ 实测：两进程并发取锁墙钟 {_wall:.1f}s）")
+
+        # ══════════════════════════════════════════════════════════════════════
+        # ⑦f 2026-10-18（**包 B / D-02**）：月度池守卫 —— **注入日期**把"11-01 会怎样"钉死
+        #   真实日历（`交易日历.csv` 实读）：2026-10 首个交易日 = **10-08**、11 月 = **11-02**（11-01 是周日）、
+        #   12 月 = 12-01。旧口径 = "今天必须**正好**是本月首个交易日"，而 Windows 触发器是
+        #   "每月日历日 1 日" ⇒ 1 日非交易日就**整月跳过**（11-01 ⇒ 下次要等 12-01）。
+        #   ③ 是"打回旧行为必判红"的那条断言：旧口径在 11-09 会判**跳过**（整月没人兜底）。
+        # ══════════════════════════════════════════════════════════════════════
+        _g = pools_guard
+        _o1, _w1, _k1 = _g("20261101", "20261102", False, "")
+        chk("⑦f-① 2026-11-01（周日，早于本月首个交易日 11-02）⇒ **不放行**（拦下），原因**指名**首个交易日",
+            _o1 is False and "20261102" in _w1 and _k1 == "before_first", (_o1, _w1, _k1))
+        chk("⑦f-② 2026-11-02（本月首个交易日当天）⇒ 放行",
+            _g("20261102", "20261102", True, "")[0] is True)
+        _o3, _w3, _ = _g("20261109", "20261102", True, "")
+        chk("⑦f-③ **关键负例**：2026-11-09（已过首个交易日、本月尚未刷新）⇒ 放行 —— "
+            "旧口径（today 必须 == first）在这里**不放行**，即「整月没人兜底」",
+            _o3 is True, (_o3, _w3))
+        _o4, _w4, _ = _g("20261008", "20261008", True, "")
+        chk("⑦f-④ 2026-10：首个交易日是 **10-08**（日历实读）⇒ 修后 10-08 放行；"
+            "「只在 day 1~7 探测」这类窗口**盖不住**它（10-01~10-07 全非交易日）",
+            _o4 is True and _w4.count("20261008") >= 1, (_o4, _w4))
+        chk("⑦f-⑤ 非交易日（周六、已过首个交易日）⇒ **不放行**（不在周末/节假日刷池）",
+            _g("20261107", "20261102", False, "")[0] is False)
+        chk("⑦f-⑥ 幂等闭锁：本月已成功刷新 ⇒ **不放行**（同月不重复刷）",
+            _g("20261103", "20261102", True, "202611")[0] is False)
+        chk("⑦f-⑦ 跨月不误闭锁：台账记的是上月 ⇒ 本月照常放行",
+            _g("20261201", "20261201", True, "202611")[0] is True)
+        chk("⑦f-⑧ 日历读不到（first=None）⇒ 放行（沿用旧口径：拿不到日历不阻断，池刷新幂等）",
+            _g("20261101", None, False, "")[0] is True)
+        _p1 = write_pools_refresh(day="20261008", verdict="PASS")       # 台账往返（写 → 读 → 闭锁）
+        _led = read_pools_refresh()
+        _cur = datetime.now().strftime("%Y%m")
+        chk("⑦f-⑨ 成功台账往返：写入后 read 得到本月 ⇒ 守卫②闭锁（不重复刷）",
+            _p1.exists() and _led.get("month") == _cur
+            and _g(_cur + "09", _cur + "02", True, _led.get("month"))[0] is False,
+            (_led, _g(_cur + "09", _cur + "02", True, _led.get("month"))))
+        _sp = record_pools_skip("20261101", "自检：早于本月首个交易日",
+                                {"first": "20261102", "kind": "before_first", "month": "202611"})
+        _sd = json.loads(_sp.read_text(encoding="utf-8"))
+        chk("⑦f-⑩ **拦下时留痕**真的落盘（旧实现零台账零日志）：文件在 + items 末条记着那天的原因与首个交易日",
+            _sp.exists() and _sd["items"][-1]["today"] == "20261101"
+            and _sd["items"][-1].get("first") == "20261102", (_sp.name, _sd["items"][-1]))
+        # 去重（2026-10-18 加）：每日探测后"同月同原因"一个月会命中 ~29 次 —— 只留一条 + 计数，
+        # 否则滚动的 40 条被同质条目挤满、月初那几条有用的被顶出去（打回去重 ⇒ 本断言必红）。
+        _n0 = len(_sd["items"])
+        record_pools_skip("20261101", "自检：早于本月首个交易日（第二次）",
+                          {"first": "20261102", "kind": "before_first", "month": "202611"})
+        _sd2 = json.loads(_sp.read_text(encoding="utf-8"))
+        chk("⑦f-⑪ 留痕**同月同原因去重**（就地 n+1、保留 first_at），条数不增",
+            len(_sd2["items"]) == _n0 and _sd2["items"][-1]["n"] == 2
+            and _sd2["items"][-1].get("first_today") == "20261101", _sd2["items"][-1])
     finally:
         STATE, LOCK, QUEUE = _saved
         shutil.rmtree(_tmp, ignore_errors=True)
@@ -1851,7 +2145,8 @@ def main() -> int:
                          "（**不是 rc=0，也不永久挂** —— 补拉任务不许因为复盘跑 4 小时饿死）")
     ap.add_argument("--lock-key", choices=("global",) + LOCK_KEYS, default=None, metavar="K",
                     help="写锁**域键**（A 案，2026-10-15）：缺省按 PHASE_LOCK 映射"
-                         "（main/pools→ashare、crypto→crypto、futures→fut、research→rep、rawbackfill→raw）；"
+                         "（main/ingest/derive/pools→ashare、crypto→crypto、futures→fut、research→rep、"
+                         "rawbackfill→global）；"
                          "认不出的 phase 与临时会话（--with-lock）⇒ global（保守：挡全部域、也被全部域挡）")
     ap.add_argument("--lock-name", default=None, metavar="S",
                     help="写锁对外显示的名字（缺省 = phase 名）——`--with-lock` 用来说明是「谁」在持锁")
@@ -1925,12 +2220,29 @@ def main() -> int:
     day = latest_fact_day()
     today = datetime.now().strftime("%Y-%m-%d")
 
-    # 月度守卫：`--phase pools` 只在"本月首个交易日"跑（Windows 的 /SC MONTHLY /D 1 表达不了
-    # "1 日可能放假"这件事）。
-    if a.phase == "pools" and not a.force and not _month_first_trading_day():
-        print(f"今天（{datetime.now():%Y-%m-%d}）不是本月首个交易日 ⇒ `--phase pools` 跳过。")
-        print("  月度池刷新只在月初首个交易日有意义；确需强制：加 --force。")
-        return 0
+    # 月度守卫（**2026-10-18 重写，包 B / D-02**）：`--phase pools` 只在"本月首个交易日**当天或之后**、
+    # 且**本月尚未成功刷新**"时跑（判据 = `pools_guard` 纯函数 + 台账 `pools_refresh.json`）。
+    # 🔴 旧口径是"今天必须**正好**是本月第一个交易日"，而触发器是"每月日历日 1 日" ⇒
+    #    1 日非交易日就整月跳过（2026-10-01 / 2026-11-01 都命中），且**零台账零日志**。
+    # ⇒ 现在：跳过一律留痕（`pools_guard_skips.json` + 统一日志一行），触发侧可放宽到"每日探测"。
+    if a.phase == "pools" and not a.force:
+        _pok, _pwhy, _pctx = pools_guard_live()
+        if not _pok:
+            _sp = record_pools_skip(_pctx["today"], _pwhy, _pctx)
+            print(f"⏭ 今天（{datetime.now():%Y-%m-%d}）`--phase pools` 跳过：{_pwhy}")
+            print("  月度池刷新只在「本月首个交易日当天或之后、且本月尚未成功刷新」时跑"
+                  "（池刷新幂等，跳过无害）；确需强制：加 --force。")
+            print(f"  留痕：{_sp}")
+            try:                                    # 统一日志（旧实现这里什么都没留）
+                from 日志 import setup as _setup_skip
+                _LS = _setup_skip("日更机械")
+                _LS.tee()
+                _LS.event("日更机械.pools_guard", f"跳过：{_pwhy}", **_pctx)
+                _LS.done(0)
+            except Exception:                       # noqa: BLE001
+                pass
+            return 0
+        print(f"  月度守卫：{_pwhy}", flush=True)
 
     steps = build_steps(a.phase, day, today)
     only = set((a.only or "").split(",")) - {""}
@@ -2045,10 +2357,24 @@ def main() -> int:
                 t_y = time.time()
                 hb.stop()
                 release_lock()
+                # 🔴 2026-10-18 修（**包 B / D-03**）：让路后**重取锁也必须带跨键闸门**。
+                #    让路前（上面 `acquire_queued`）传的是
+                #    `other_writer_running() + lockfile_holders(_lk)`，这里原先只传
+                #    `other_writer_running` ⇒ **跨键互斥在让路之后失效**：
+                #      · `lockfile_holders()` 是"`global` ↔ 域键"双向互斥的**唯一实现**（见 :134-154）；
+                #      · `other_writer_running()` 只抓**非锁感知**的外部写方（WRITERS 表），
+                #        抓不到"另一个持 `global` 键的编排器"（典型：03:30 的 `rawbackfill` ——
+                #        它 2026-10-18 起改持 `global`，就为了让各域日更看见它）；
+                #      · 于是"让路点恰逢 global 持有者"时，本进程会用弱回调**重新拿到本域锁**
+                #        ⇒ 两个写方同时进同一个 SQLite WAL catalog（破硬约束 4），
+                #        症状是 `database is locked`，还被 `classify_busy` 记成 `SKIP(busy)`（非失败）
+                #        ⇒ 台账上看不出"锁键没互斥"这个真因。
+                #    自检钉死两处：`--self-test` ⑦d-2 的机制负例（弱回调会拿到锁）+ 调用点源码断言。
                 res2 = acquire_queued(name=a.lock_name or a.phase, phase=a.phase,
                                       priority=a.priority, max_wait=a.wait_writers,
                                       yield_max=max(0.0, a.yield_max - spent), poll=a.poll,
-                                      check_external=other_writer_running)
+                                      check_external=lambda k=_lk: other_writer_running()
+                                      + lockfile_holders(k))
                 yields.append({"at_step": steps[idx - 1][0], "to": nxt.get("name"),
                                "to_pid": nxt.get("pid"), "to_priority": int(nxt.get("priority") or 0),
                                "seconds": round(time.time() - t_y, 1), "ok": bool(res2["ok"])})
@@ -2122,6 +2448,19 @@ def main() -> int:
         doc["skipped_pending"] = [s["id"] for s in results if str(s.get("state") or "").startswith("skipped(让路")]
     (STATE / f"机械_{a.phase}_{stamp}.json").write_text(json.dumps(doc, ensure_ascii=False, indent=1),
                                                         encoding="utf-8")
+
+    # 🆕 2026-10-18（包 B / D-02）：**月度池刷新成功 ⇒ 记台账**（守卫②靠它闭锁，避免同月重复刷）。
+    #    只在"真跑成功"时记：verdict=PASS（无 failed/pending/busy + 没让路失败）**且**刷池那一步
+    #    (`p2`) 真跑成功 —— 否则不记账 ⇒ 下一天（触发器若已改每日探测）自动重试，直到成功。
+    if (a.phase == "pools" and yield_abort is None and verdict == "PASS"
+            and POOLS_REFRESH_STEP in done_ok):
+        try:
+            _lp = write_pools_refresh(day=day, verdict=verdict,
+                                      extra={"steps_ok": sorted(done_ok), "elapsed_s": elapsed})
+            doc["pools_refresh_ledger"] = str(_lp)
+            print(f"  ✓ 本月池刷新已记账（同月不会再自动跑；下月首个交易日自动放行）：{_lp}")
+        except Exception as e:                                      # noqa: BLE001
+            print(f"  ⚠️ 池刷新台账写入失败（{type(e).__name__}: {e}）⇒ 下一天会再跑一次（幂等，无害）")
 
     print("\n" + "=" * 88)
     if yield_abort is not None:

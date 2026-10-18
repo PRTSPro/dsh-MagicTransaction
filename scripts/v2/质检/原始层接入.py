@@ -62,7 +62,48 @@ NET_IMPORT = re.compile(
     r"_cryptosrc|_futsrc|_annsrc|_repsrc|_emsrc)\b", re.M)
 NET_USE = re.compile(r"requests\.(?:get|post|Session)|Session\(\)|urlopen\(|https?://|"
                      r"\.fapi/|push2|fqkline|mkline|/api/")
-RAW_USE = re.compile(r"原始层|原始层规则|write_raw|raw_write")
+#: 🔴 2026-10-18 收严（数据层审查包 C 实测）：原口径是**裸词** `原始层|原始层规则|write_raw|raw_write`，
+#: 它会被**注释里的"原始层"字样**命中 ⇒ `ETF日更.py` 在**只于注释提过该词**的情况下被判
+#: `has_raw=True`（实测 HEAD 版 `is_source=True has_raw=True`）⇒ **本域抓不到「取源却不落原始层」**
+#: —— 这正是 A-02（ETF 整链不落原始层）能长期存活的原因之一。
+#: 收严后只认**代码形态**；再叠一层 `_code_only()` 剥注释与 docstring。
+#: 🔴 2026-10-18 二次修正（收严后误报 3 个实测）：原始层有**三种落盘机制**，正则必须都认 ——
+#:   ① 直连 `import 原始层` + `原始层.write(...)`
+#:   ② 共享助手 `from _原始层助手 import raw_scope, set_raw`（东财落地 / 期货日更）
+#:   ③ 请求层 `HttpClient(raw_domain="crypto")` + `_raw_scope(...)`（加密维持保证金档位 / 加密日更）
+#: 只认 ① 会把 ②③ 误判成"取源却不落"（实测 东财落地 / 加密维持保证金档位 / 期货日更 三个假红）。
+RAW_USE = re.compile(
+    r"(?m)^\s*(?:import\s+(?:原始层|_原始层助手)\b|from\s+(?:原始层|原始层规则|_原始层助手)\s+import\b)"
+    r"|原始层\s*\.\s*(?:write|patch)\s*\("
+    r"|原始层规则\s*\.\s*\w+"
+    r"|\b(?:write_raw|raw_write|raw_scope|_raw_scope|set_raw)\s*\("
+    r"|raw_domain\s*="
+)
+
+
+def _code_only(src: str) -> str:
+    """剥掉行注释与三引号块，避免「注释里提了原始层」被当成真用了（2026-10-18 收严配套）。"""
+    out, in_doc, q = [], False, ""
+    for line in src.split("\n"):
+        s = line
+        if in_doc:
+            if q in s:
+                s = s.split(q, 1)[1]
+                in_doc = False
+            else:
+                out.append("")
+                continue
+        for _q in ('"""', "'''"):
+            if s.count(_q) == 1:
+                head, _, _tail = s.partition(_q)
+                out.append(head)
+                in_doc, q = True, _q
+                s = ""
+                break
+        if not s:
+            continue
+        out.append(s.split("#", 1)[0])
+    return "\n".join(out)
 
 
 def _read(p: Path) -> str:
@@ -93,7 +134,7 @@ def scan(land: Path) -> list:
         hits = len(NET_USE.findall(src))
         is_source = bool(NET_IMPORT.search(src)) or hits >= 3
         rows.append({"name": p.name, "is_source": is_source,
-                     "has_raw": bool(RAW_USE.search(src)), "hits": hits,
+                     "has_raw": bool(RAW_USE.search(_code_only(src))), "hits": hits,
                      "evidence": _evid(src) if is_source else []})
     return rows
 
@@ -129,7 +170,7 @@ def self_test() -> int:
     for label, src, want_bad in cases:
         hits = len(NET_USE.findall(src))
         is_source = bool(NET_IMPORT.search(src)) or hits >= 3
-        has_raw = bool(RAW_USE.search(src))
+        has_raw = bool(RAW_USE.search(_code_only(src)))
         got_bad = is_source and not has_raw
         ok = (got_bad == want_bad)
         ok_all = ok_all and ok

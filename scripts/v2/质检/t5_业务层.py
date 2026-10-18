@@ -5,6 +5,8 @@
 (2026-09-22:抽验日改为"事实层 ∩ 业务层"共同覆盖的最新日——事实层领先时不再崩;
  业务层落后事实层单列为 FAIL 提示,属未跑日更而非数据错误)
 (2026-09-28:DuckLake 切换——业务层 = ducklake catalog+data,原 minute_v2 退役)
+(2026-10-18:C-02 修复包 D——新增「派生 4 频 记账 vs 实存」+「全窗口陈旧日(1min 重导后
+ 派生未重算)」两条判据,见 derived_ledger_report();自检 --self-test 可自证能红)
 """
 # ── stdout/stderr 编码兜底（2026-09-30 CLI 审计 P0-1）─────────────────────────
 # Windows 下 stdout 为管道/文件时 Python 按 locale(cp936) 编码，打印 ✓/✗/⚠ 会
@@ -15,7 +17,7 @@ for _stream in (_sys_enc.stdout, _sys_enc.stderr):
         _stream.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
-_KNOWN_FLAGS = ("--json",)   # CLI 参数白名单（2026-09-30 审计 P0-2）
+_KNOWN_FLAGS = ("--json", "--self-test")   # CLI 参数白名单（2026-09-30 审计 P0-2）
 
 import os
 from pathlib import Path
@@ -59,6 +61,167 @@ def fact_last_day():
     """事实层最新日切片日期(YYYY-MM-DD);无日切片时返回 None"""
     days = sorted(p.stem for p in V2_1MIN.glob("*/*.parquet") if p.stem.count("-") == 2)
     return days[-1] if days else None
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 🔴 C-02（2026-10-18 数据层审查 · 修复包 D）：派生层的「记账 vs 实存」+「陈旧日」对账
+#
+# 为什么需要：`build-biz --date X --force` 重导历史日后，派生 4 频对 X 的旧值**永远留库**
+# —— 重导只删写 `minute_1_adj` 与 `freq='1min'` 的记账（main.rs:369-386），派生 4 频的
+# 数据与记账一个字不动 ⇒ 每晚第 ⑤ 步照常打印「无缺失 ✓」。而旧判据覆盖不到：
+#   ① 上面第 3 段的往返核对只比 `d = min(dmax, one_max)` **一天**；
+#   ② 第 1 段的 import_log 对账**只对 freq='1min'** 做。
+# ⇒ 历史日的内容漂移既不在往返面、也不在对账面（旧版 T5/健康检查/status 全绿）。
+#
+# 本函数两条判据（都只查 import_log 小表 + **按日预过滤**的派生表，秒级）：
+#   A. 逐频 记账 vs 实存：最近 n_dates 个 1min 入库日，`import_log.rows` 必须等于当日实存行数；
+#      「表里有行、记账没有」也算不一致。
+#   B. 全窗口陈旧：`1min.imported_at > 本频.imported_at` 的候选日做**内容级**复核
+#      （SUM(vol)/MAX(high)/MIN(low) 对分桶不变 ⇒ 同一批 1min 行的充分指纹），
+#      真不一致 ⇒ 判红。⚠️ 只凭时间戳会**误判**（实测 2026-09-18 就是"冗余重导"：
+#      1min 记账比派生新 2 天，而四个频的内容逐值一致）⇒ 必须内容级复核，否则判据会假红。
+#      自愈入口 = `scripts\v2\落地\派生频率落地.py`（那边做同样的复核后删旧重算）。
+# ⚠️ 与 `派生频率落地.py::stale_candidates/day_identity` 是**同一口径的两侧**：
+#    那边是自愈、这边是判据；改一侧必须同步改另一侧。
+# ══════════════════════════════════════════════════════════════════════════════
+def day_identity(con, prefix, tab, is_day, d):
+    """单日内容级恒等式 → `(True|False|None, 明细, 派生侧是否有行)`；None = 1min 该日无行，无法核对。"""
+    lo, hi = f"DATE '{d}'", f"DATE '{d}' + INTERVAL 1 DAY"
+    exp = con.execute(
+        f"SELECT SUM(vol), MAX(high), MIN(low) FROM {prefix}minute_1_adj "
+        f"WHERE trade_time >= {lo} AND trade_time < {hi}").fetchone()
+    cond = f"trade_date = {lo}" if is_day else f"trade_time >= {lo} AND trade_time < {hi}"
+    got = con.execute(
+        f"SELECT SUM(vol), MAX(high), MIN(low) FROM {prefix}{tab} WHERE {cond}").fetchone()
+    detail = f"1min vol={exp[0]} vs {tab} vol={got[0]}（high {exp[1]}/{got[1]}，low {exp[2]}/{got[2]}）"
+    if exp[0] is None:
+        return None, detail, got[0] is not None
+    return (got[0] is not None and int(got[0]) == int(exp[0])
+            and got[1] == exp[1] and got[2] == exp[2]), detail, got[0] is not None
+
+
+def derived_ledger_report(con, prefix="biz.", n_dates=N_DATES):
+    """C-02 判据本体（`prefix` 可注入 ⇒ 自检在内存库上跑同一段 SQL）。返回 (notes, fails)。"""
+    notes, fails = [], []
+    days = [r[0] for r in con.execute(
+        f"SELECT trade_date FROM {prefix}import_log WHERE freq='1min' "
+        f"ORDER BY trade_date DESC LIMIT {n_dates}").fetchall()]
+
+    # ── A. 逐频 记账 vs 实存（最近 n_dates 个 1min 入库日）
+    for freq, tab in DERIVED:
+        for d in sorted(days):
+            cond = (f"trade_date = DATE '{d}'" if freq == "1day"
+                    else f"trade_time >= DATE '{d}' AND trade_time < DATE '{d}' + INTERVAL 1 DAY")
+            n_act = con.execute(f"SELECT COUNT(*) FROM {prefix}{tab} WHERE {cond}").fetchone()[0]
+            r = con.execute(
+                f"SELECT rows FROM {prefix}import_log WHERE freq=? AND trade_date=?",
+                [freq, d]).fetchone()
+            n_log = r[0] if r else None
+            if n_log is None or int(n_act) != int(n_log):
+                fails.append(f"{tab} {d} 记账 vs 实存不一致（记账 {n_log} / 实存 {n_act:,}）")
+        notes.append(f"  派生 {tab:<14}记账对账（最近 {len(days)} 日）: "
+                     + ("一致 ✓" if not any(tab in f for f in fails) else "见 FAIL"))
+
+    # ── B. 全窗口陈旧候选（1min 记账比本频新）→ 内容级复核
+    for freq, tab in DERIVED:
+        cand = [r[0] for r in con.execute(
+            f"SELECT o.trade_date FROM (SELECT trade_date, MAX(imported_at) t FROM "
+            f"{prefix}import_log WHERE freq='1min' GROUP BY 1) o JOIN (SELECT trade_date, "
+            f"MAX(imported_at) t FROM {prefix}import_log WHERE freq=? GROUP BY 1) h "
+            f"ON h.trade_date = o.trade_date WHERE o.t > h.t ORDER BY 1", [freq]).fetchall()]
+        stale, unver = [], []
+        for d in cand:
+            ok, detail, has_derived = day_identity(con, prefix, tab, freq == "1day", d)
+            if ok is False:
+                stale.append((d, detail))
+            elif ok is None and has_derived:
+                # 1min 该日一行都没有、派生却留着行 ⇒ 派生数据无法由 1min 复现（"只删不建"的后遗症）
+                unver.append((d, detail))
+        if stale:
+            for d, detail in stale:
+                fails.append(f"{tab} {d} **陈旧**：1min 重导后本频未重算（{detail}）")
+        if unver:
+            for d, detail in unver:
+                fails.append(f"{tab} {d} 1min 无行而派生有行（无法由 1min 复现，需人工确认）：{detail}")
+        notes.append(f"  派生 {tab:<14}陈旧候选（全窗口 {len(cand)} 日）: "
+                     f"{'内容级复核一致 ✓（冗余重导，不必重算）' if cand and not stale and not unver else ('无' if not cand else '见 FAIL')}")
+    return notes, fails
+
+
+def self_test():
+    """`--self-test`：内存 DuckDB 造 5 频合成数据，验证 C-02 判据**能红能绿**（不连生产库）。"""
+    import duckdb as _dd
+
+    tables = (("minute_1_adj", "trade_time"), ("minute_5_adj", "trade_time"),
+              ("minute_15_adj", "trade_time"), ("minute_30_adj", "trade_time"),
+              ("day_adj", "trade_date"))
+    fails = []
+
+    def chk(name, cond, extra=""):
+        print(("  [ok]   " if cond else "  [FAIL] ") + name + (f" | {extra}" if extra else ""))
+        if not cond:
+            fails.append(name)
+
+    def build():
+        c = _dd.connect()
+        c.execute("CREATE TABLE import_log (freq VARCHAR, trade_date DATE, rows BIGINT,"
+                  " imported_at TIMESTAMP, dropped BIGINT)")
+        for tab, key in tables:
+            c.execute(f"CREATE TABLE {tab} (ts_code VARCHAR, {key} {'TIMESTAMP' if key == 'trade_time' else 'DATE'},"
+                      " vol BIGINT, high DOUBLE, low DOUBLE)")
+        # 两天数据：D1 正常；D2 是 D1 + 一天
+        for i, (day, vol1, vol5) in enumerate(
+                ((("2026-10-15"), 300, 300), (("2026-10-16"), 200, 200))):
+            c.execute(f"INSERT INTO {tables[0][0]} VALUES"
+                      f" ('a.SH', TIMESTAMP '{day} 09:35:00', {vol1}, 8, 7)")
+            for tab in ("minute_5_adj", "minute_15_adj", "minute_30_adj"):
+                c.execute(f"INSERT INTO {tab} VALUES ('a.SH', TIMESTAMP '{day} 09:35:00',"
+                          f" {vol5}, 8, 7)")
+            c.execute(f"INSERT INTO day_adj VALUES ('a.SH', DATE '{day}', {vol5}, 8, 7)")
+            c.execute(f"INSERT INTO import_log VALUES ('1min', DATE '{day}', 1,"
+                      f" TIMESTAMP '{day} 17:30:00', 0)")
+            for f in ("5min", "15min", "30min", "1day"):
+                c.execute(f"INSERT INTO import_log VALUES ('{f}', DATE '{day}', 1,"
+                          f" TIMESTAMP '{day} 17:31:00', 0)")
+        return c
+
+    # ① 干净 ⇒ 绿
+    c = build()
+    notes, f1 = derived_ledger_report(c, prefix="")
+    chk("C02-A/B 干净数据 ⇒ 0 FAIL", not f1, f"{f1}")
+    # ② 记账与实存不符 ⇒ 红
+    c.execute("UPDATE import_log SET rows = 99 WHERE freq='5min' AND trade_date=DATE '2026-10-16'")
+    _, f2 = derived_ledger_report(c, prefix="")
+    chk("C02-A 记账错（99 vs 实存 1）⇒ 判红", any("记账 vs 实存" in x for x in f2), f"{f2[:1]}")
+    c.close()
+    # ③ 1min 重导 + 派生留旧值 ⇒ 红（C-02 的正身）
+    c = build()
+    c.execute("UPDATE import_log SET imported_at = TIMESTAMP '2026-10-16 18:00:00'"
+              " WHERE freq='1min' AND trade_date=DATE '2026-10-16'")
+    c.execute("UPDATE minute_5_adj SET vol = 999 WHERE trade_time = TIMESTAMP '2026-10-16 09:35:00'")
+    _, f3 = derived_ledger_report(c, prefix="")
+    chk("C02-B 1min 重导而 5min 留旧值 ⇒ 判红（旧版 T5 全绿的那一面）",
+        any("陈旧" in x and "minute_5_adj" in x for x in f3), f"{f3[:1]}")
+    c.close()
+    # ④ 1min 重导但内容一致（冗余重导）⇒ 不许假红
+    c = build()
+    c.execute("UPDATE import_log SET imported_at = TIMESTAMP '2026-10-16 18:00:00'"
+              " WHERE freq='1min' AND trade_date=DATE '2026-10-16'")
+    _, f4 = derived_ledger_report(c, prefix="")
+    chk("C02-B 冗余重导（内容逐值一致）⇒ 不许假红（实测 2026-09-18 就是这种）",
+        not f4, f"{f4}")
+    c.close()
+    # ⑤ 1min 该日被删而派生留行（"只删不建"的后遗症）⇒ 判红，且**不自动删**
+    c = build()
+    c.execute("DELETE FROM minute_1_adj WHERE trade_time >= TIMESTAMP '2026-10-16 00:00:00'")
+    c.execute("UPDATE import_log SET imported_at = TIMESTAMP '2026-10-16 18:00:00'"
+              " WHERE freq='1min' AND trade_date=DATE '2026-10-16'")
+    _, f5 = derived_ledger_report(c, prefix="")
+    chk("C02-B 1min 该日无行而派生留行 ⇒ 判红（交人工确认，不自动删）",
+        any("1min 无行而派生有行" in x for x in f5), f"{f5[:1]}")
+    c.close()
+    print(f"  ==> T5 自检 {'PASS' if not fails else f'FAIL（{len(fails)} 项）: ' + '；'.join(fails)}")
+    return 0 if not fails else 1
 
 
 def main():
@@ -179,6 +342,14 @@ def main():
         lag = "落后!" if dmax < one_max else "同步"
         out(f"  派生 {tab:<14}{got_n:,} 行 @{d} vs 1min 重算: "
             f"{'不一致!' if bad else '一致 ✓'}({lag})")
+
+    # --- 3c C-02(2026-10-18 修复包 D):派生 4 频 记账 vs 实存 + 全窗口陈旧日 ---
+    # 旧版只比「最新一天」+ 只对 freq='1min' 做记账对账 ⇒ `build-biz --date X --force`
+    # 重导历史日后 5/15/30min+日K 静默留旧值，T5/健康检查/status 全绿（详见函数 docstring）。
+    _notes, _fails = derived_ledger_report(con)
+    for _n in _notes:
+        out(_n)
+    fails.extend(_fails)
 
     # --- 3b 60min 视图(30min 两桶合成,不物化不记账) ---
     if "minute_60_adj" in views:
@@ -319,6 +490,8 @@ if __name__ == "__main__":
     from _cli import guard_argv as _guard_argv
     _guard_argv(_KNOWN_FLAGS, __doc__, value_flags=(), command='T5 业务层',
                 allow_positional=False)
+    if "--self-test" in _sys_cli.argv:      # C-02 自检：内存库，不连生产
+        _sys_cli.exit(self_test())
     verdict, notes = main()
     if "--json" in _sys_cli.argv:
         from _common import emit_verdict

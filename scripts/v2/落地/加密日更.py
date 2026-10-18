@@ -68,6 +68,11 @@ from pathlib import Path  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))          # scripts\v2
 from lakedb import lake_attach, notify_backup                            # noqa: E402
 import _cryptosrc as CS                                                  # noqa: E402
+import 原始层 as RAWLAYER                                                # noqa: E402
+#: 原始层根本 **单一来源** = `原始层.RAW_ROOT`（= `路径.RAW_ROOT` = `D:\A-data\raw`）。
+#: 🔴 B-04（2026-10-18）：原先 `--json`/日志里写死了 `parquet_v2/raw/...`，而三层架构迁移后
+#:    **该路径不存在**（E 盘 parquet_v2 已删）⇒ 读这个机器接口的自动化会拿着一个假路径去
+#:    找原始层（迁移类故障的典型误判姿势）。这里改成从正本模块取，不再手写盘符。
 
 # CLI 参数白名单（2026-09-30 审计 P0-2：未知旗标 fail fast，不静默忽略）
 _KNOWN_FLAGS = (
@@ -916,7 +921,7 @@ def classify_contracts(raw_symbols: list, *, now_ms: int | None = None) -> dict:
 def contract_table(http, *, refresh: bool = False) -> dict:
     """取一次 exchangeInfo（**原始全量**）→ 分类结果 + 可落的行；进程内缓存。
 
-    · 原始层仍走源侧同款键 `exchange_info`（`CS._raw_scope`）⇒ `parquet_v2\\raw\\crypto\\<日>\\`
+    · 原始层仍走源侧同款键 `exchange_info`（`CS._raw_scope`）⇒ `<原始层根>\\crypto\\<日>\\`
       里仍是"源原样字节"，与旧路径一致；
     · 字段提取**复用** `CS.parse_exchange_info`（不重复实现 tick/step/min_notional 的解析），
       只把它解析出来的行**按分类结果筛一遍** —— 于是"池口径"只落在本文件这一处，可自检、可计数。
@@ -1649,15 +1654,16 @@ def main(argv: list) -> int:
         emit_json(True, plan)
         return 0
 
-    # 原始层（2026-10-13 老板指示）：**源原样字节**先落 `parquet_v2\raw\crypto\<UTC 日>\`
+    # 原始层（2026-10-13 老板指示）：**源原样字节**先落 `<原始层根>\crypto\<UTC 日>\`
     # 再进 lake。挂在 HttpClient 上 ⇒ 本脚本所有端点自动覆盖，业务侧零改动。
+    # 🔴 原始层根 = `原始层.RAW_ROOT`（**单一来源**，别在这里写死盘符 —— B-04 修的就是这个）。
     # 关掉的方式（应急）：`set ADATA_RAW_LAYER=0`。
     http = CS.HttpClient(budget_s=float(a["budget"]) or 900.0, pause=float(a["pause"]),
                          raw_domain="crypto")
     con = connect_db(read_only=False, create=True)
     ensure_schema(con)
     if CS.raw_state()["enabled"]:
-        log(f"原始层：开启（{CS.RAW_DOMAIN} → parquet_v2/raw/{CS.RAW_DOMAIN}/<UTC 日>/）")
+        log(f"原始层：开启（{CS.RAW_DOMAIN} → {RAWLAYER.RAW_ROOT / CS.RAW_DOMAIN}/<UTC 日>/）")
     else:
         log("原始层：⚠️ 已关闭（ADATA_RAW_LAYER=0）—— 本轮不落源原样字节")
 
@@ -1889,7 +1895,7 @@ def main(argv: list) -> int:
         "domain": CS.RAW_DOMAIN, "enabled": CS.raw_state()["enabled"],
         "chunks": http.raw_written, "files": http.raw_files,
         "failed": http.raw_failed,
-        "root": "parquet_v2/raw/" + CS.RAW_DOMAIN,
+        "root": str(RAWLAYER.RAW_ROOT / CS.RAW_DOMAIN),
     }
     if http.raw_failed:
         log(f"⚠️ 原始层写失败 {http.raw_failed} 次（取数未受影响；缺口待门禁/补拉发现）")

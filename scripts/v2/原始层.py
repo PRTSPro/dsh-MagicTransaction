@@ -16,10 +16,15 @@ lake 里的一切都是"源数据的字段映射结果"（列改名 / 列位映�
 
 存储布局
 =========
-    E:\A-data\parquet_v2\raw\
+    D:\A-data\raw\                          # ← 唯一来源 = scripts\v2\路径.py::RAW_ROOT
     ├── <域>\<YYYY-MM-DD>\<标识>.gz        载荷 = 源原样字节（gzip 无损容器）
     ├── <域>\_index\<YYYY-MM-DD>.jsonl      每写一份追加一行元数据（审计用，可选）
     └── <域>\<YYYY-MM-DD>\*.patched         人工补丁（见下）
+
+⚠️ 这段布局**曾经写的是 `E:\A-data\parquet_v2\raw\`**（B-04 修，2026-10-18）：三层架构
+   迁移后原始层在 **D 盘**，而 docstring 是"进 DuckLake 前先落哪儿"的第一入口 ⇒ 照旧写
+   会把人/AI 引到 E 盘一个**已删除**的目录（迁移类故障的典型误判姿势）。目录名以
+   `RAW_ROOT` 的运行值为准（`原始层.py --stats` 第一行就打印它），**别在这里写死盘符**。
 
 **幂等**：文件名由业务指定（自然键，如 `<symbol>.<dataset>.gz` / `page0001.gz`）。
 同日同标识**重复写入即覆盖**（原子 `.tmp` → `os.replace`），索引只在内容变化时追加一行。
@@ -65,9 +70,12 @@ from pathlib import Path
 #    却用了 `sys.path.insert` ⇒ import 即 `NameError`（实测：门禁 NW-01「快讯日更 --self-test」
 #    与「数据量级合理性（真跑档）」都是被它拖崩的）。两处一起修。
 sys.path.insert(0, str(Path(__file__).resolve().parent))          # scripts\v2（自足，不依赖 ROOT 变量）
-from 路径 import RAW_ROOT, FACT_ROOT                              # noqa: E402
+from 路径 import ROOT, RAW_ROOT, FACT_ROOT                        # noqa: E402
 
-ROOT = Path(r"E:\A-data")
+#: ⚠️ 这里**曾经是 `ROOT = Path(r"E:\\A-data")`**（B-04 修，2026-10-18）：既是"写死盘符"的
+#:    反面样本（仓规：路径单一来源 = `scripts\v2\路径.py`），又是**零引用死常量**
+#:    （grep 全仓除定义行外无引用）。现在取自 `路径.ROOT` 的真常量 —— 语义不变
+#:    （仓根），但不再有第二份真相，也不会在迁移后指向一个不存在的目录。
 
 #: 允许的域（**故意写死**：新域必须显式登记，防"随手建个目录"绕过约定）
 DOMAINS = (
@@ -83,6 +91,8 @@ DOMAINS = (
     "fut",            # 期货（国内 5 家交易所，1 分钟级；夜盘归下一交易日）—— 2026-10-13 加
     "index",          # 指数日线（腾讯 fqkline day）—— 2026-10-18 加（P0：idx 的唯一上游）
     "xdxr",           # 除权除息事件（通达信 get_xdxr_info 源响应体）—— 2026-10-18 加（P0：价格基准）
+    "etf",            # ETF 日线（腾讯 fqkline day bfq+qfq）—— 2026-10-18 加
+                      #（A-02：ETF 事实层此前**整链不落原始层** ⇒ 复权事件判错不可重放）
 )
 
 #: 开关：`ADATA_RAW_LAYER=0` 关闭落盘（只记日志），用于"临时排查不写盘"的场景。

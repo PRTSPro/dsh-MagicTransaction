@@ -27,6 +27,22 @@
   · 收尾自检：窗口内不得再有 |复权日收益| > 25% 的断裂点（有则打印计数，供 ⑥c 判据用）。
   · ⚠️ 事件检测只覆盖本次拉取窗口内的比例；窗口之前的历史漏记需 `--since` 回看修复。
 
+原始层（A-02，2026-10-18 接入）：
+  · 每次腾讯响应（bfq 与 qfq 各一次）的**源原样字节**落 `RAW_ROOT\\etf\\<响应最新交易日>\\`，
+    ident = `<ts_code>.day.<fq>.<请求窗口>`。**目录日 = 响应里最新的交易日**（窗口制源，
+    与 `idx.day`/`fut.kline` 同口径）——逐覆盖日复制会把同一份字节写几百份。
+  · 为什么必须：份额折算/分红是**按 qfq 与 bfq 的比例阶跃**判出来的（见上），口径判错
+    没有源字节就**无法确定性重放**（三层架构铁律 3b；本仓同型事故 588200 一天 −61.9%）。
+  · fail-open：写失败只告警、不拖垮取数；缺口由门禁「原始层质检」的 `etf_check`
+    （逐交易日对照 `fact/etf/etf_day`）与 03:30 补拉任务发现。
+
+空返回（A-02，2026-10-18 修）：
+  · 腾讯网关会**偶发返回 200 但没有 K 线**（节点粘性）。原先 `if not bars: continue`
+    把它当"没有数据"⇒ **不计失败、不告警、rc 恒 0**，该标的那天静默不更新。
+    现在空返回**重试**，仍空则抛 `EmptyResponse`；且按"该标的是否还有近期行情"分成
+    **真异常**（⇒ 计数 + 告警 + rc≠0）与 **长期无数据的死码**（单列 `no_data`，不算失败，
+    免得每天一批固定假红把告警训练成噪声 —— 见 `classify_empty`）。
+
 落盘：原子 .tmp → os.replace；写后 notify_backup()。
 """
 import argparse
@@ -57,6 +73,75 @@ import pathlib as _pl_p
 _sys_p.path.insert(0, str(_pl_p.Path(__file__).resolve().parents[3] / "scripts" / "v2"))
 from 路径 import RAW_ROOT, FACT_ROOT  # noqa: E402
 
+# ── 原始层接线（A-02，2026-10-18）────────────────────────────────────────────
+# 见文件头「原始层」段。**自足** import（本文件被 import 时不炸，`--self-test` 也不联网）。
+try:
+    import 原始层 as _RAW                                             # noqa: E402
+    _RAW_OK = True
+    _RAW_ERR = ""
+except Exception as _e:                                               # noqa: BLE001
+    _RAW = None
+    _RAW_OK = False
+    _RAW_ERR = f"{type(_e).__name__}: {_e}"
+
+#: `--dry-run` ⇒ **一切写盘都不做**（原始层落盘也是写盘 —— 诊断动作不该改生产）。
+DRY = [False]
+
+
+class EmptyResponse(RuntimeError):
+    """源返回 200 但**没有任何 K 线**（A-02）。
+
+    🔴 必须是有类型的异常，**不能**与"确实没有数据"合并成 `[]`：合并后调用方
+    `if not bars: continue` 既不计数也不告警 ⇒ 该标的那天不更新、rc=0、链路全绿。
+    本仓同型事故与修法先例：`分钟腾讯日更.py` 的空返回当失败（2026-10-02 A1）。
+    """
+
+
+def raw_ident(ts_code, fq, start, end, count) -> str:
+    """原始层标识（**纯函数**，`--self-test` 覆盖）：`<ts_code>.day.<fq>.<请求窗口>`。
+
+    窗口为什么进 ident：`--since` 触发的「更早区间」补拉与近端窗口拉的是**同一只票的两段
+    不同字节**，只按 `<ts_code>.day.<fq>` 命名会互相覆盖（写侧后写赢）⇒ 静默丢一段。
+    与规则 `etf.day` 的 `ident_lag="{ts_code}.day.*"` 是前缀关系，判据侧不受影响。
+    """
+    return f"{ts_code}.day.{fq}.{start or '_'}_{end or '_'}_{count}"
+
+
+def raw_day(bars, request_day: str) -> str:
+    """原始层目录日 = 响应里**最新**的交易日（窗口制源；空响应退化为请求日）。纯函数。"""
+    ds = [str(b[0]) for b in (bars or []) if b and b[0]]
+    return max(ds) if ds else request_day
+
+
+def classify_empty(codes, head: dict, cutoff: str) -> tuple[list[str], list[str]]:
+    """把"空返回"的标的分成 **(真异常, 长期没数据的死码)** —— 纯函数，`--self-test` 覆盖。
+
+    为什么必须分（A-02）：空返回原先**静默跳过**，既不计失败也不告警。分成两类之后：
+      · 事实层里还有近期行情的码却拉不到 ⇒ **真异常**（源/网关问题）⇒ 计数 + 告警 + rc≠0；
+      · 最后一条行情早于 `cutoff` 的码（退市/长期停牌）⇒ 单列 `no_data`，**不计失败** ——
+        否则每天一批固定假红，会把判据训练成被忽略（总纲 §7 明列此教训）。
+    `head` = {ts_code: "YYYY-MM-DD"}（事实层里该码最后有行情的一天）；无历史 ⇒ 按真异常。
+    """
+    real, dead = [], []
+    for c in sorted(codes):
+        last = str(head.get(c) or "")[:10]
+        (dead if (last and last < cutoff) else real).append(c)
+    return real, dead
+
+
+def _raw_land(ts_code, fq, start, end, count, content, bars) -> None:
+    """把腾讯响应的**源原样字节**落进原始层（域 `etf`）。fail-open（见文件头）。"""
+    if not _RAW_OK or content is None or DRY[0]:
+        return
+    day = raw_day(bars, time.strftime("%Y-%m-%d"))
+    try:
+        _RAW.write("etf", day, raw_ident(ts_code, fq, start, end, count), content,
+                   url=GW,
+                   params={"param": f"{tp_key(ts_code)},day,{start},{end},{count},{fq}"},
+                   note="腾讯 fqkline day 窗口响应（目录日=响应最新交易日）")
+    except Exception as e:                                            # noqa: BLE001
+        print(f"  ⚠️ 原始层写失败 {ts_code}@{day}：{type(e).__name__}: {e}（已继续取数）")
+
 GW = "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/fqkline/get"
 BASE = FACT_ROOT / "etf"
 DAY = BASE / "etf_day"
@@ -65,6 +150,10 @@ TMP = BASE / "_tmp"
 EV_WIN = 3          # 事件检测 step-fit 半径（交易日）
 EV_TH = 0.005       # 事件阈值：比例阶跃 > 0.5%
 EV_BARS = 200       # qfq 拉取根数（覆盖 ~9 个月）
+#: 空返回分类用：事实层最后行情早于 (今天 − N 自然日) 的码算"长期无数据"（退市/停牌），
+#: 单列 `no_data` 不计失败。取 30 天与 `--days` 的缺省回看窗口同量级（源侧停牌超过一个
+#: 月还拉不到，就不是"今天刚好没有行情"了）。
+NO_DATA_DAYS = 30
 
 _lock = threading.Lock()
 _last = [0.0]
@@ -94,19 +183,41 @@ def tp_key(ts_code):
     return ("sh" if base[0] in "569" else "sz") + base
 
 
-def fetch(ts_code, start, end, fq="bfq", count=800, retries=3):
-    """腾讯 fqkline；fq ∈ {bfq, qfq}。返回 [[日, 开, 收, 高, 低, 量手], …]"""
+def fetch(ts_code, start, end, fq="bfq", count=800, retries=3, empty_ok=False):
+    """腾讯 fqkline；fq ∈ {bfq, qfq}。返回 [[日, 开, 收, 高, 低, 量手], …]
+
+    `empty_ok`：**空响应是否算"确实没有数据"**（A-02）。
+      · False（缺省，近端窗口拉取）：空响应重试后仍空 ⇒ 抛 `EmptyResponse`（计数+告警+rc≠0）。
+        依据：`fetch_bfq_recent/fetch_qfq_recent` 拉的是"**最近 N 根**"，一只在 `etf_basic`
+        里的票只要有历史就一定非空（退市票也照样能取到它最后那批 K 线）⇒ 空 = 源侧异常。
+      · True（`--since` 更早的**区间**补拉）：该区间可能确实没有数据 ⇒ 返回 `[]`（不算失败）。
+    """
     key = tp_key(ts_code)
     last_err = ""
+    was_empty = False
     for i in range(retries):
         try:
             throttle()
             r = sess().get(GW, params={"param": f"{key},day,{start},{end},{count},{fq}"}, timeout=20)
             node = (r.json().get("data") or {}).get(key) or {}
-            return node.get("day") or node.get(f"{fq}day") or []
+            bars = node.get("day") or node.get(f"{fq}day") or []
+            if not bars:
+                # 🔴 A-02：空返回**必须与"确实没有"分开** —— 重试（节点粘性）后仍空则入异常通道。
+                was_empty = True
+                last_err = f"空返回（HTTP {r.status_code}，无 {fq} K 线）"
+                time.sleep(0.5 * (i + 1))
+                continue
+            was_empty = False
+            _raw_land(ts_code, fq, start, end, count, r.content, bars)   # 原始层（A-02）
+            return bars
         except Exception as e:                                              # noqa: BLE001
+            was_empty = False
             last_err = f"{type(e).__name__}: {e}"
             time.sleep(0.5 * (i + 1))
+    if empty_ok:
+        return []
+    if was_empty:
+        raise EmptyResponse(last_err or "空返回")
     raise RuntimeError(last_err or "取数失败")
 
 
@@ -211,7 +322,11 @@ def main() -> int:
     ap.add_argument("--no-factor", action="store_true", help="跳过 qfq 事件检测（只更价量）")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--self-test", action="store_true", help="判据自检（不联网、不写盘）")
     a = ap.parse_args()
+    if a.self_test:
+        return _self_test()
+    DRY[0] = bool(a.dry_run)          # 🔴 原始层落盘也算写盘 ⇒ dry-run 必须一并关掉
     PAUSE[0] = a.pause
     t0 = time.time()
 
@@ -237,7 +352,7 @@ def main() -> int:
           f"{'关' if a.no_factor else '开'}")
 
     # ── 拉取（bfq 近端 260 根 + qfq 近端 200 根） ─────────────────────────
-    pulled, qfq_map, fails = {}, {}, []
+    pulled, qfq_map, fails, empties = {}, {}, [], []
     with ThreadPoolExecutor(a.workers) as ex:
         futs = {}
         for c in codes:
@@ -248,19 +363,29 @@ def main() -> int:
             code, kind = futs[f]
             try:
                 bars = f.result()
+            except EmptyResponse as e:                 # 源返回 200 但没 K 线（A-02）⇒ 计异常
+                empties.append((code, kind, str(e)[:80]))
+                continue
             except Exception as e:                                          # noqa: BLE001
                 fails.append((code, kind, str(e)[:80]))
                 continue
-            if not bars:
+            if not bars:                               # empty_ok 的区间拉取：确实没有数据
                 continue
             (pulled if kind == "bfq" else qfq_map)[code] = bars
     n_fail_codes = len({c for c, _, _ in fails})
+    n_empty_codes = len({c for c, _, _ in empties})
+    # 🔴 空返回**必须分类**（A-02）：有近期行情却拉不到 = 真异常（计失败 ⇒ rc≠0）；
+    # 长期无数据的死码单列，免得每天一批固定假红（见 classify_empty 的 docstring）。
+    empty_cutoff = time.strftime("%Y-%m-%d", time.localtime(time.time() - NO_DATA_DAYS * 86400))
+    empty_real, empty_dead = classify_empty({c for c, _, _ in empties},
+                                            {k: v[0] for k, v in head.items()}, empty_cutoff)
     # 回看起点比近端窗口更早 ⇒ 补一次区间拉取（罕见：--since 超过 ~1 年）
     older = [c for c, b in pulled.items() if b and b[0][0] > start]
     if older:
         print(f"  ...{len(older)} 只回看起点早于近端窗口，补区间拉取")
         with ThreadPoolExecutor(a.workers) as ex:
-            futs = {ex.submit(fetch, c, start, pulled[c][0][0], "bfq"): c for c in older}
+            futs = {ex.submit(fetch, c, start, pulled[c][0][0], "bfq", 800, 3, True): c
+                    for c in older}
             for f in as_completed(futs):
                 c = futs[f]
                 try:
@@ -269,10 +394,19 @@ def main() -> int:
                     fails.append((c, "bfq-range", str(e)[:80]))
                     n_fail_codes = len({x for x, _, _ in fails})
     if not pulled:
-        print("无新增行（全部失败或源为空）", file=sys.stderr)
+        print(f"无新增行（全部失败或源为空）：失败 {n_fail_codes} 只 / 空返回 {n_empty_codes} 只",
+              file=sys.stderr)
         return 1
     if not a.no_factor:
-        print(f"  ...拉取完成：bfq {len(pulled)} 只 / qfq {len(qfq_map)} 只 / 失败 {n_fail_codes} 只")
+        print(f"  ...拉取完成：bfq {len(pulled)} 只 / qfq {len(qfq_map)} 只 / 失败 {n_fail_codes} 只"
+              f" / 空返回 {n_empty_codes} 只（真异常 {len(empty_real)} / 长期无数据 "
+              f"{len(empty_dead)}）")
+    if empty_real:
+        print(f"  ⚠️ 空返回**真异常** {len(empty_real)} 只（源侧给了 200 但没 K 线，已重试）："
+              f"{empty_real[:10]} —— 该标的当日不更新，按失败计入 rc")
+    if empty_dead:
+        print(f"  注：空返回里 {len(empty_dead)} 只最后行情早于 {empty_cutoff}（退市/长期停牌），"
+              f"单列不算失败：{empty_dead[:10]}")
 
     events = {}
     for code, bars in pulled.items():
@@ -435,13 +569,21 @@ def main() -> int:
              AND trade_date >= DATE '{start}'""").fetchone()[0]
     ledger = day_ledger(con, glob, start, time.strftime("%Y-%m-%d"))
     print(f"完成：新增 {added:,} 行 / 覆盖 {replaced:,} 行 / 因子修正 {fixes:,} 行（{n_need} 起事件）| "
-          f"事实层最新日 {latest} | 失败标的 {n_fail_codes} | 窗口内断裂点 {broken} | "
+          f"事实层最新日 {latest} | 失败标的 {n_fail_codes} | 空返回 {n_empty_codes}"
+          f"（真异常 {len(empty_real)} / 长期无数据 {len(empty_dead)}） | 窗口内断裂点 {broken} | "
           f"用时 {time.time() - t0:.0f}s")
     if fails:
         print("失败样例：", fails[:5])
+    if empties:
+        print("空返回样例：", empties[:5])
     if events:
         keys = sorted(events)
         print(f"检出事件标的 {len(keys)} 只：{keys[:8]}{' …' if len(keys) > 8 else ''}")
+    # 🔴 A-02：**异常要让 rc 说话**（原先 `return 0` 恒成功 ⇒ 取数失败与空返回全链静默）。
+    #    口径与同仓先例一致（`分钟腾讯日更.py`：fails 非空 ⇒ rc=1）；⑥c 步是 critical=False
+    #    ⇒ 失败只记整轮 FAIL、不阻塞下游（可见性与"不误伤链"两者兼顾）。
+    #    `empty_dead`（退市/长期停牌）**不算失败**：每天一批固定假红会把告警训成噪声。
+    bad = bool(n_fail_codes or empty_real)
     if a.json:
         print(json.dumps({
             "step": "etf", "window": {"start": start, "end": end},
@@ -449,10 +591,105 @@ def main() -> int:
             "events": n_events, "events_in_window": n_events_win,
             "events_applied": n_need, "rows_fixed": fixes,
             "failed_symbols": n_fail_codes, "fails": fails[:20], "latest": str(latest),
+            "empty_symbols": n_empty_codes, "empty_anomaly": empty_real[:20],
+            "empty_no_data": empty_dead[:20], "empties": empties[:20],
+            "raw_layer": {"domain": "etf", "root": str(RAW_ROOT / "etf"), "ok": _RAW_OK,
+                          "enabled": bool(_RAW_OK and not DRY[0]), "err": _RAW_ERR},
             "broken_points": broken, "ledger": ledger, "seconds": round(time.time() - t0, 1),
             "factor_mode": "off" if a.no_factor else "qfq_event",
+            "ok": not bad,
         }, ensure_ascii=False))
-    return 0
+    return 1 if bad else 0
+
+
+def _self_test() -> int:
+    """判据自检（**不联网、不写业务盘**）：空返回必须成为失败、原始层必须落在响应最新交易日。
+
+    负例化身（改回旧行为立刻红）：
+      · `fetch` 空返回改回 `return []` ⇒ ① FAIL（那正是 A-02 的静默姿势）；
+      · 原始层目录日改回"运行日/请求日" ⇒ ② FAIL（窗口制源必须按响应最新交易日归档）；
+      · 空返回分类不分"死码" ⇒ ③ FAIL（每天一批固定假红会把告警训成噪声）。
+    """
+    import gzip as _gz
+    import shutil
+    import tempfile
+    ok = True
+
+    def ck(name: str, cond: bool) -> None:
+        nonlocal ok
+        ok = ok and bool(cond)
+        print(f"  {'✓' if cond else '✗'} {name}")
+
+    empty_body = b'{"data":{"sh510880":{"day":[]}}}'
+
+    class _Resp:
+        status_code = 200
+        content = empty_body
+
+        def json(self):
+            return {"data": {"sh510880": {"day": []}}}
+
+    class _SessEmpty:
+        def get(self, *a, **k):
+            return _Resp()
+
+    real_sess = globals().get("sess")
+    real_pause = PAUSE[0]
+    globals()["sess"] = lambda: _SessEmpty()
+    PAUSE[0] = 0.0
+    try:
+        try:
+            fetch("510880.SH", "", "", "bfq", 260, retries=2)
+            ck("① 空返回必须抛 EmptyResponse（旧行为 return [] = 静默跳过）", False)
+        except EmptyResponse:
+            ck("① 空返回抛 EmptyResponse（不再静默跳过）", True)
+        except Exception as e:                                        # noqa: BLE001
+            ck(f"① 空返回抛的应是 EmptyResponse，实得 {type(e).__name__}: {e}", False)
+        # `empty_ok=True`（更早区间的补拉）仍应返回 []（"确实没有"是合法答案）
+        got = fetch("510880.SH", "2026-06-01", "2026-07-01", "bfq", 260, retries=1, empty_ok=True)
+        ck("①b `empty_ok=True`（区间补拉）空返回返回 []（不算失败）", got == [])
+
+        # ② 有数据 ⇒ 返回 bars 且**源原样字节**落在「响应最新交易日」
+        bars_body = b'{"data":{"sh510880":{"day":[["2026-10-16",1,1,1,1,1.0]]}}}'
+
+        class _Resp2:
+            status_code = 200
+            content = bars_body
+
+            def json(self):
+                return {"data": {"sh510880": {"day": [["2026-10-16", 1, 1, 1, 1, 1.0]]}}}
+
+        globals()["sess"] = lambda: type("S", (), {"get": lambda *a, **k: _Resp2()})()
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="etfraw_"))
+        saved_root = _RAW.RAW_ROOT if _RAW_OK else None
+        try:
+            if _RAW_OK:
+                _RAW.RAW_ROOT = tmp
+            _ = _RAW.write if _RAW_OK else None            # 触发模块属性存在性（早失败）
+            bars = fetch("510880.SH", "", "", "bfq", 260, retries=1)
+            day = raw_day(bars, "1999-01-01")
+            f = tmp / "etf" / day / (raw_ident("510880.SH", "bfq", "", "", 260) + ".gz")
+            good = (bars and day == "2026-10-16" and f.exists()
+                    and _gz.decompress(f.read_bytes()) == bars_body)
+            ck(f"② 原始层落在响应最新交易日 {day} 且逐字节等于源响应（{f.name}）", good)
+            # ident 稳定性：同一次调用必须落到同一个键（幂等覆盖，不是每天新增一份）
+            f2 = tmp / "etf" / day / (raw_ident("510880.SH", "bfq", "", "", 260) + ".gz")
+            ck("②b ident 稳定（重复运行同键覆盖，不新增文件）", f2 == f and f2.exists())
+        finally:
+            if _RAW_OK and saved_root is not None:
+                _RAW.RAW_ROOT = saved_root
+            shutil.rmtree(tmp, ignore_errors=True)
+    finally:
+        globals()["sess"] = real_sess
+        PAUSE[0] = real_pause
+
+    # ③ 空返回分类：有近期行情 ⇒ 真异常；长期无数据 ⇒ 单列；无历史 ⇒ 真异常
+    real, dead = classify_empty(["AAA", "BBB", "CCC"],
+                                {"AAA": "2026-10-16", "BBB": "2020-01-01"}, "2026-09-18")
+    ck(f"③ 空返回分类 real={real} / no_data={dead}",
+       real == ["AAA", "CCC"] and dead == ["BBB"])
+    print("自检：" + ("PASS" if ok else "FAIL"))
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

@@ -12,6 +12,32 @@ T3b · 落地_复权因子xdxr(免费源自算)
 用法:
     python 复权因子xdxr.py --校准              # 公式验证:基线历史跳变 vs 公式预测(抽样)
     python 复权因子xdxr.py                     # 延续:基线末日之后的新交易日因子(幂等)
+    python 复权因子xdxr.py --落地事件          # 事件明细表专项重取(回补/审计用)
+    python 复权因子xdxr.py --self-test         # 离线自检(取数失败语义/事件口径/并集写入)
+
+## 🔴 2026-10-18 包 A：为什么「取数失败」必须与「确实无事件」分开
+
+实测（A-01，critical）：`fact/xdxr` 缺 10-14/15/16 共 **66 起**除权除息事件
+（跳变 6/14/46，事件 14/7/0），而**源侧 66/66 全部有**（探针逐只直连复核，0 异常）
+—— 不是源没有，是我们没写进去。三点机制，缺一不可：
+
+1. **原实现的合并**：`except Exception: evs = []` 把「取数失败」与「源侧确实无事件」
+   合并成同一个值（空列表）⇒ 失败**无计数、无点名、无台账**，rc 照样 0；
+2. **旧+新 concat 掩盖**：`drop_duplicates` 的并集语义让"少写的那天"看不出来
+   （那天本来就没有行，并集不会产生空洞）；
+3. **两半互相矛盾**：`adj_factor` 走另一条路（当时取数成功 ⇒ 因子照常跳变）
+   ⇒ **同一脚本的两半对同一天给出不同答案**，而唯一对比两者的判据
+   （`质检\落地前门禁.py::fake_jumps`）只查 >5% 阶跃，对这 66 起 **命中 0/66**（实测）。
+
+还有一条**同族但方向相反**的缺口（本次一并查清）：`--落地事件` **不在日更管线里**
+（`日更机械.py` ③ 步只跑默认的因子延续模式）⇒ 事件表只在人手工跑时才前进，
+而源侧 ex_date 是**公告驱动、渐进登记**的（2026-10-18 抽样实测：下一交易日已登记 6 起、
+再往后 3/1/2 起）⇒ 一次手工重取只覆盖"当时已公告"的那部分，之后不会自动补齐。
+故本版把**事件明细表并入 `mode_extend` 的日常路径**：因子与事件在同一次取数里成对更新
+（不再需要单独的日更步骤，两半也不会再各说各话）。
+
+判据侧（同批交付）：`落地前门禁.py --xdxr-reconcile` 改成**因子跳变 × 事件表逐日对账**，
+阈值 5% → **0.05%**（噪声底实测：0.05% 与 1e-5 同为 72 起 ⇒ 再降不再增），窗口内零容忍、rc 可红。
 """
 # ── stdout/stderr 编码兜底（2026-09-30 CLI 审计 P0-1）─────────────────────────
 # Windows 下 stdout 为管道/文件时 Python 按 locale(cp936) 编码，打印 ✓/✗/⚠ 会
@@ -23,7 +49,7 @@ for _stream in (_sys_enc.stdout, _sys_enc.stderr):
     except Exception:
         pass
 
-import os, sys, time, argparse, socket
+import os, sys, time, argparse, socket, json
 from datetime import datetime
 from pathlib import Path
 import pandas as pd
@@ -47,6 +73,17 @@ AF_DIR = FACT_ROOT / "adj_factor"
 FACT_DIR = FACT_ROOT / "1min"        # v2 事实层（v1 退役后的前收来源）
 META_DIR = ROOT / "元数据"
 SERVERS = [("119.97.185.59", 7709), ("124.70.133.119", 7709), ("123.60.73.44", 7709)]
+
+# ── 取数台账（2026-10-18 包 A）───────────────────────────────────────────────
+#: 逐轮取数的**落地证据**：取了多少只 / 成功 / 空 / 失败点名 / 事件表覆盖到哪天 / rc。
+#: 为什么必须有：A-01 事后最尴尬的一点是「**上一轮 `--落地事件` 是什么时候跑的、
+#: 覆盖到哪天**」零留痕 —— 只能靠 `fact/xdxr/*.parquet` 的 mtime 猜，而 mtime 会被
+#: 任何一次重写（哪怕只重取 3 只）刷新，于是把 09:09 的一次 `--限 3` 验证误读成"刚全量跑过"。
+#: 台账把"这轮到底做了什么"变成可查事实（判据 `--xdxr-reconcile` 也会读它）。
+STATE_DIR = ROOT / "_state" / "xdxr"
+LEDGER_PATH = STATE_DIR / "取数台账.json"
+LEDGER_KEEP_RUNS = 30       # 只留最近 N 轮（台账不许无界膨胀）
+LEDGER_KEEP_NAMES = 200     # 每轮失败点名上限（只截断点名长度，不截断计数）
 
 
 # ── 统一日志（2026-10-12 接入）：人读输出照旧走下面那个 print，同一条同时落盘 logs\
@@ -137,13 +174,67 @@ def _install_raw_sink() -> bool:
     return True
 
 
-def _take_xdxr(api, ts_code: str):
-    """在 `_EV_CUR` 作用域内取一只票的 xdxr（**三个模式共用的唯一取数出口**）。"""
-    try:
-        _EV_CUR["v"] = ts_code
-        return api.get_xdxr_info(market_of(ts_code), ts_code.split(".")[0]) or []
-    finally:
-        _EV_CUR["v"] = None
+class XdxrFetchError(RuntimeError):
+    """**单只标的**取数失败 —— 与「源侧确实没有事件」严格分开的一等公民。
+
+    为什么必须类型化（2026-10-18 包 A；照 `scripts\\v2\\_cryptosrc.py::CryptoBudgetError`
+    的先例）：原实现 `except Exception: evs = []` 让"失败"与"无事件"落到同一个值上，
+    于是失败**无计数、无点名、无台账、rc 照样 0**（实测 66 起事件就是这么丢的）。
+    类型化之后，调用侧不可能再"顺手把异常当空集"——要吞也得先写 `except XdxrFetchError`，
+    那一步必须显式写计数与点名。
+    """
+
+    def __init__(self, ts_code: str, attempts: int, cause: BaseException | None):
+        self.ts_code, self.attempts, self.cause = ts_code, attempts, cause
+        super().__init__(f"{ts_code}: 取数 {attempts} 次均失败"
+                         f"（{type(cause).__name__}: {str(cause)[:120]}）")
+
+
+class XdxrSourceDownError(RuntimeError):
+    """**连续多只**标的取数全部失败 ⇒ 判定源/连接已死，整轮中止（fail-closed）。
+
+    为什么要有熔断：单只失败可以点名重取，但"源挂了"时继续跑完 5563 只
+    = 5563 × 3 次无效调用（几分钟到十几分钟），而且**结果是一张常量携带的错因子表**
+    （每一只都不会跳变）—— 那正是 A-01 的形态。宁可整轮不写、下轮重跑（幂等）。
+    """
+
+
+#: 取数重试与熔断参数（单只 3 次 + 退避；连续这么多只全失败 ⇒ 判定源已死）
+FETCH_ATTEMPTS = 3
+FETCH_BACKOFF = (0.3, 1.0)
+MAX_CONSECUTIVE_FAIL = 25
+
+
+def _take_xdxr(api, ts_code: str, *, attempts: int = FETCH_ATTEMPTS):
+    """在 `_EV_CUR` 作用域内取一只票的 xdxr（**三个模式共用的唯一取数出口**）。
+
+    失败**重试 `attempts` 次**（瞬断自愈），全部失败才抛 `XdxrFetchError`；
+    连续 `MAX_CONSECUTIVE_FAIL` 只全失败 ⇒ 抛 `XdxrSourceDownError`（调用侧不得吞）。
+    返回：事件 list（**可能为空 = 源侧确实没有事件**，与失败是两个不同结果）。
+    """
+    last: BaseException | None = None
+    for i in range(attempts):
+        try:
+            _EV_CUR["v"] = ts_code
+            evs = api.get_xdxr_info(market_of(ts_code), ts_code.split(".")[0]) or []
+            _FETCH["consecutive_fail"] = 0        # 成功即清零（熔断只看**连续**失败）
+            return evs
+        except Exception as e:                           # noqa: BLE001 —— 一律转类型化错误
+            last = e
+            if i + 1 < attempts:
+                time.sleep(FETCH_BACKOFF[min(i, len(FETCH_BACKOFF) - 1)])
+        finally:
+            _EV_CUR["v"] = None
+    _FETCH["consecutive_fail"] += 1
+    if _FETCH["consecutive_fail"] >= MAX_CONSECUTIVE_FAIL:
+        raise XdxrSourceDownError(
+            f"连续 {_FETCH['consecutive_fail']} 只标的取数全部失败（末只 {ts_code}："
+            f"{type(last).__name__}: {str(last)[:120]}）⇒ 判定通达信源不可用，整轮中止")
+    raise XdxrFetchError(ts_code, attempts, last)
+
+
+#: 取数轮次状态（每个进程一次；`_fetch_all` 维护，`--self-test` 也会复位它）
+_FETCH: dict[str, int] = {"consecutive_fail": 0}
 
 
 def xdxr_api():
@@ -158,6 +249,113 @@ def xdxr_api():
         except Exception:
             continue
     raise RuntimeError("无可用通达信服务器")
+
+
+# ── 事件口径（**唯一一处**：三个模式共用，别再各写一份）─────────────────────
+#: 事件表列（`fact/xdxr/<年>.parquet` 的列契约；消费侧 = 回测会计层，改列名即破契约）
+EV_COLUMNS = ["ts_code", "ex_date", "category",
+              "div_per_share", "send_per_share", "pei_per_share", "pei_price"]
+
+
+def _ev_row(ts_code: str, ev) -> tuple | None:
+    """一条源事件 → 事件表行（非除权类 / 无日期 ⇒ None）。
+
+    口径：**只留 category ∈ {1,2,3}**（除权除息 / 送配股上市 / 非流通股上市；
+    实测 `category=9`「转配股上市」等不算除权，丢了才对）；四个数值源为**每 10 股**，此处 ÷10
+    成**每股**（`pei_price` 是配股价，不是比率，不除）。
+    """
+    ed = event_date(ev)
+    cat = ev.get("category")
+    if not ed or cat not in (1, 2, 3):
+        return None
+    return (ts_code, ed, int(cat),
+            float(ev.get("fenhong") or 0) / 10.0,
+            float(ev.get("songzhuangu") or 0) / 10.0,
+            float(ev.get("peigu") or 0) / 10.0,
+            float(ev.get("peigujia") or 0))
+
+
+def _ledger_write(st: dict, *, rc: int, out: Path | None = None,
+                  extra: dict | None = None) -> None:
+    """把一轮取数写进台账（**fail-open**：台账写不了只告警，不拖垮取数本身）。
+
+    台账是"这轮做了什么"的唯一留痕，也是「上次 `--落地事件` 什么时候跑过」这类问题的答案。
+    只留最近 `LEDGER_KEEP_RUNS` 轮；失败点名截断到 `LEDGER_KEEP_NAMES` 条（计数不截断）。
+    """
+    p = out or LEDGER_PATH
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            old = json.loads(p.read_text(encoding="utf-8"))
+            runs = list(old.get("runs") or [])
+        except Exception:                                # noqa: BLE001 —— 台账坏掉不阻断
+            runs = []
+        rec = dict(st)
+        rec["ts"] = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+        rec["rc"] = int(rc)
+        if extra:
+            rec.update(extra)
+        runs.append(rec)
+        doc = {"schema": 1, "updated_at": rec["ts"], "keep_runs": LEDGER_KEEP_RUNS,
+               "runs": runs[-LEDGER_KEEP_RUNS:]}
+        tmp = str(p) + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(doc, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, p)
+    except Exception as e:                               # noqa: BLE001
+        log(f"  ⚠️ 取数台账写失败（不影响取数）：{type(e).__name__}: {e}")
+
+
+def _fetch_all(api, codes: list[str], *, mode: str, on_events, log_every: int = 500):
+    """**唯一取数循环**（三个模式共用）：取数失败一律**计数 + 点名 + 二次重取**。
+
+    与旧实现的差别（这是 A-01 的根因所在）：旧代码在每个模式里各写一遍
+    `try: evs = _take_xdxr(...) except Exception: evs = []`，失败被折叠成空集。
+    本函数**没有**"把异常变成空集"的分支 —— 失败进 `fails`，空列表进 `empty` 计数，
+    两者在台账里是两个不同的数。
+
+    两遍：第一遍全量；对第一遍失败的**点名重取一遍**（残余失败才落台账 + 让调用侧 rc=1）。
+    返回 `(stats, fails)`；`source_down` 非空表示源已死（调用侧必须**不写**任何产物）。
+    """
+    t0 = time.time()
+    fails: dict[str, str] = {}          # ts_code → 错误（dict 天然去重且保序）
+    st = {"mode": mode, "codes": len(codes), "ok": 0, "empty": 0, "failed": 0,
+          "source_down": "", "dur_s": 0.0, "retried": 0}
+
+    def _one(c: str) -> None:
+        evs = _take_xdxr(api, c)
+        st["empty" if not evs else "ok"] += 1
+        on_events(c, evs)
+
+    def _pass(batch: list[str], label: str) -> bool:
+        """跑一遍；返回 False 表示触发熔断（源已死）要中止。"""
+        for k, c in enumerate(batch, 1):
+            try:
+                _one(c)
+            except XdxrSourceDownError as e:
+                st["source_down"] = str(e)
+                return False
+            except XdxrFetchError as e:
+                fails[c] = str(e)
+            if log_every and k % log_every == 0:
+                log(f"  xdxr{label} {k}/{len(batch)}  已用 {time.time()-t0:.0f}s"
+                    + (f"  取数失败 {len(fails)}" if fails else ""))
+        return True
+
+    alive = _pass(codes, "")
+    if alive and fails:
+        retry = list(fails)
+        st["retried"] = len(retry)
+        log(f"  ⚠️ 取数失败 {len(retry)} 只（已重试 {FETCH_ATTEMPTS} 次/只），点名二次重取："
+            f"{retry[:8]}{' …' if len(retry) > 8 else ''}")
+        fails.clear()
+        alive = _pass(retry, "(重取)")
+    st["failed"] = len(fails)
+    st["failed_codes"] = list(fails)[:LEDGER_KEEP_NAMES]
+    st["failed_detail"] = [{"ts_code": c, "error": e} for c, e in
+                           list(fails.items())[:LEDGER_KEEP_NAMES]]
+    st["dur_s"] = round(time.time() - t0, 1)
+    return st, fails
 
 
 def suffix(code: str) -> str:
@@ -282,6 +480,12 @@ def mode_calibrate(args):
     sample = random.sample(codes, min(args.样本数, len(codes)))
     bl = baseline_factors(sample)
     api = xdxr_api()
+    evs_of: dict[str, list] = {}
+    # 取数失败**点名计数**（不再 `except: continue` 静默跳过 —— 跳过的样本会
+    # 系统性地缩小分母，让"命中率"看起来比实际好）
+    st, fails = _fetch_all(api, sample, mode="calibrate",
+                           on_events=lambda c, e: evs_of.__setitem__(c, e), log_every=0)
+    api.disconnect()
     n_imp = n_ok = 0
     bad_samples = []
     for c in sample:
@@ -294,10 +498,7 @@ def mode_calibrate(args):
                  if f[i - 1] > 0 and abs(f[i] / f[i - 1] - 1) > 1e-4]
         if not jumps:
             continue
-        try:
-            evs = _take_xdxr(api, c)
-        except Exception:
-            continue
+        evs = evs_of.get(c) or []
         ev_by_date = {}
         for ev in evs:
             ed = event_date(ev)
@@ -319,17 +520,36 @@ def mode_calibrate(args):
                 n_ok += 1
             elif len(bad_samples) < 5:
                 bad_samples.append((c, ex_date, implied, pred))
-    api.disconnect()
     rate = n_ok / n_imp if n_imp else 0
     log(f"校准:可比跳变 {n_imp} 个,公式命中 {n_ok}({rate:.1%},阈值 1e-3)")
     for x in bad_samples:
         log(f"  样差 {x[0]} {x[1]}: 基线隐含 {x[2]:.6f} vs 公式预测 {x[3]:.6f}")
+    _ledger_write(st, rc=0 if not fails else 1,
+                  extra={"note": "校准模式（只抽样，不写 parquet）"})
+    if fails:
+        log(f"rejected: 抽样里 {len(fails)} 只取数失败（分母被缩小，命中率不可比）——"
+            f"前 5: {list(fails)[:5]}")
+        return 1
     if rate < 0.95:
         log(f"！命中率 {rate:.1%} <95%,超出已知分红源差范围(约3.4%),公式或字段口径需人工排查,禁止用于延续模式")
-        sys.exit(1)
+        return 1
     if rate < 0.99:
         log(f"命中率 {rate:.1%} 处于已知分红源差范围(基线 96.6%,2026-09-29 用户接受为运行基线),校准通过(带源差标注)")
     log("校准通过 ✓")
+    return 0
+
+
+def _verdict_for_run(*, failed: int, missing_pc: int) -> tuple[bool, int]:
+    """本轮收尾裁决（**纯函数**，可自检）：`(是否允许写因子表, rc)`。
+
+    · **取数有残余失败 ⇒ 不写因子表**（失败标的的后复权价会常量携带 = **写错的数**，
+      而事件表是纯并集、只会少不会错 ⇒ 事件表照写，让缺口自愈、下轮重跑）；
+    · `missing_pc`（有事件但拿不到前收）走 2026-10-05 ASHARE-PIPE-02 的既有口径：
+      **写 + rc=1**（把"重跑修不回"变成"可 --重算自 修"），不重复 fail-closed。
+    """
+    if failed:
+        return False, 1
+    return True, (1 if missing_pc else 0)
 
 
 def mode_extend(重算自: str | None = None):
@@ -368,22 +588,32 @@ def mode_extend(重算自: str | None = None):
     # 由 `scripts\v2\质检\未定义名检查.py` 静态拦（见该脚本说明）。
 
     # xdxr 事件(全标的,每标的一次调用)
+    # 🔴 2026-10-18 包 A：原来这里是 `try: evs = _take_xdxr(api, c) except Exception: evs = []`
+    #    —— 那一行是 A-01 的根因（失败被折叠成"无事件"）。现在走 `_fetch_all`：
+    #    失败计数+点名+二次重取，残余失败落台账并让本轮 rc=1（且**不写因子表**，见收尾）。
     api = xdxr_api()
     ev_new = {}                        # ts_code → {ex_date: ratio 还需前收,先存事件}
-    t0 = time.time()
-    for k, c in enumerate(codes, 1):
-        try:
-            evs = _take_xdxr(api, c)
-        except Exception:
-            evs = []
+    ev_rows = []                       # **事件明细表**的行（与因子同一次取数里成对产出）
+
+    def _on_events(c, evs):
         for ev in evs:
-            ed = event_date(ev)
-            if ed and (prev_ref is None or ed > prev_ref) and ed <= work_days[-1] and ev.get("category") in (1, 2, 3):
+            r = _ev_row(c, ev)
+            if r is not None:
+                ev_rows.append(r)
+            ed = r[1] if r is not None else None
+            # 因子侧只关心"基线之后、本轮末日之前"的事件（其余进明细表全量并集）
+            if ed and (prev_ref is None or ed > prev_ref) and ed <= work_days[-1] \
+                    and ev.get("category") in (1, 2, 3):
                 ev_new.setdefault(c, {})[ed] = ev
-        if k % 1000 == 0:
-            log(f"  xdxr {k}/{len(codes)}  已用 {time.time()-t0:.0f}s")
+
+    st, fails = _fetch_all(api, codes, mode="extend", on_events=_on_events)
     api.disconnect()
-    log(f"基线后有除权事件的标的 {len(ev_new)} 只")
+    if st["source_down"]:
+        log(f"rejected: {st['source_down']}")
+        _ledger_write(st, rc=1, extra={"phase": "source_down"})
+        return 1
+    log(f"基线后有除权事件的标的 {len(ev_new)} 只；取数 ok={st['ok']} 空={st['empty']} "
+        f"失败={st['failed']}（重取 {st['retried']}）")
 
     # 受影响标的的前收:腾讯日线
     prev_close = {}
@@ -456,6 +686,22 @@ def mode_extend(重算自: str | None = None):
                         n_jump += 1
             frames.append((c, d, factor))
     df = pd.DataFrame(frames, columns=["ts_code", "trade_date", "adj_factor"])
+    # ── 收尾（2026-10-18 包 A）：**取数有残余失败 ⇒ 不写因子表**（fail-closed）──────
+    # 为什么不是"照写 + rc=1"：取数失败的标的会**常量携带**（该跳变的那天不跳），
+    # 那是**写错的数**，会一路污染后复权价与回测会计层；而事件表是**纯并集**（只会少、不会错），
+    # 所以两者的处置不同：事件表照写（让缺口自愈），因子表**整轮不写**、rc=1、下轮重跑（幂等）。
+    # 台账点名在下面统一落（失败标的 + 事件表覆盖），"少写的那天"从此有据可查。
+    events_info = _write_events(ev_rows) if ev_rows else {"rows": 0, "years": 0, "max_date": None}
+    _write_factor, _rc = _verdict_for_run(failed=len(fails), missing_pc=len(missing_pc))
+    if not _write_factor:
+        log(f"rejected: 取数失败 {len(fails)} 只（已二次重取）⇒ **本轮不写因子表**，"
+            f"下轮重跑；点名前 8: {list(fails)[:8]}")
+        log(f"  事件明细表已照写（纯并集，不会写错）：{events_info['rows']:,} 条 / "
+            f"覆盖至 {events_info['max_date']}")
+        notify_backup()                  # 事件表也是写盘，快照钩子照挂
+        _ledger_write(st, rc=1, extra={"phase": "fetch_failed_no_factor_write",
+                                       "events_written": events_info})
+        return 1
     ym = work_days[-1][:4]
     out = AF_DIR / f"{ym}.parquet"
     tmp = str(out) + ".tmp"
@@ -468,18 +714,61 @@ def mode_extend(重算自: str | None = None):
     df.sort_values(["ts_code", "trade_date"]).to_parquet(tmp, index=False)
     os.replace(tmp, out)
     log(f"落地 {len(work_days)} 日 × {len(codes)} 只(除权跳变 {n_jump} 次)→ {out.name}")
+    log(f"  事件明细表同批并集 {events_info['rows']:,} 条 / 覆盖至 {events_info['max_date']}"
+        f"（{events_info['years']} 个年份分片）")
     # 数据写方钩子：让 backup auto 判断要不要打快照（锚点变了才打）
     notify_backup()
+    _ledger_write(st, rc=1 if missing_pc else 0,
+                  extra={"phase": "extend", "work_days": [work_days[0], work_days[-1]],
+                         "jumps": n_jump, "missing_pc": len(missing_pc),
+                         "events_written": events_info})
     if missing_pc:
         log(f"rejected: {len(missing_pc)} 个除权事件拿不到前一交易日收盘价（factor 会常量携带、"
             f"后复权价假跳变）——前 5: {missing_pc[:5]}；修完用 --重算自 <最早受影响交易日> 重算")
-        return 1
-    return 0
+    return _rc
 
 
 # ---------------------------------------------------------------- 事件明细落地
 
 XDXR_DIR = FACT_ROOT / "xdxr"
+
+
+def _write_events(rows, *, out_dir: Path | None = None) -> dict:
+    """把事件明细行**并集**写入 `fact\\xdxr\\<年>.parquet`（原子落盘，按年分片，幂等）。
+
+    🔴 并集语义 = 这个写入**只会多、不会错** —— 少写的那天不会产生空洞，所以
+    「写不全」必须靠**计数与判据**暴露（A-01 的教训），不能靠写入本身。
+    🔴 `keep="last"`（2026-10-18 包 A 修）：原来两处 `drop_duplicates` 都用缺省 `keep="first"`
+    + old 在前 ⇒ **重取修不回**（已写下的行永远赢）—— 这与因子侧 ASHARE-PIPE-02 修过的
+    是同一个 bug（那边改 keep=last）。日更现在每天重取事件表，值被源侧修订时必须能覆盖。
+    `out_dir` 可覆盖（自检用临时目录，不碰生产事实层）。
+    """
+    if not rows:
+        return {"rows": 0, "years": 0, "max_date": None, "per_year": {}}
+    d = out_dir or XDXR_DIR
+    df = pd.DataFrame(rows, columns=EV_COLUMNS)
+    df = df.drop_duplicates(subset=["ts_code", "ex_date", "category"], keep="last")
+    d.mkdir(parents=True, exist_ok=True)
+    per_year, n_year = {}, 0
+    for ym, g in df.groupby(df["ex_date"].str[:4]):
+        out = d / f"{ym}.parquet"
+        tmp = str(out) + ".tmp"
+        old = pd.read_parquet(out) if out.exists() else None
+        if old is not None:
+            g = pd.concat([old, g], ignore_index=True).drop_duplicates(
+                subset=["ts_code", "ex_date", "category"], keep="last")
+        g = g.sort_values(["ex_date", "ts_code"])
+        g.to_parquet(tmp, index=False)
+        os.replace(tmp, out)
+        per_year[str(ym)] = int(len(g))
+        n_year += 1
+        log(f"  {out.name}: {len(g):,} 条")
+    return {"rows": int(len(df)), "years": n_year, "max_date": str(df["ex_date"].max()),
+            "codes": int(df["ts_code"].nunique()),
+            "div": int((df["div_per_share"] > 0).sum()),
+            "send": int((df["send_per_share"] > 0).sum()),
+            "pei": int((df["pei_per_share"] > 0).sum()),
+            "per_year": per_year, "out_dir": str(d)}
 
 
 def mode_dump_events(args):
@@ -495,68 +784,204 @@ def mode_dump_events(args):
 
     口径：`div_per_share / send_per_share / pei_per_share` 均为**每股**（源为每 10 股，已 ÷10）；
     `ex_date` 为除权日 YYYYMMDD；`category` 保留源分类（1/2/3）。
-    落盘：`parquet_v2/xdxr/<年>.parquet`（按除权日年份分片，与 adj_factor 同风格，原子落盘）。
+    落盘：`fact/xdxr/<年>.parquet`（按除权日年份分片，与 adj_factor 同风格，原子落盘）。
+    ⚠️ 2026-10-18 包 A：本模式**不再是事件表唯一的维护入口** —— `mode_extend`（日更 ③ 步跑的
+    那个）现在也把同一次取数里拿到的事件明细并集落地。本模式保留给**专项回补/审计**用
+    （例如判据红了要一次性补齐历史，或换源/换口径后全量重刷）。两者共用 `_write_events`。
     """
     codes = universe_all()
     if args.限:
         codes = codes[: args.限]
     api = xdxr_api()
-    rows = []
-    t0 = time.time()
+    rows: list = []
+    st: dict = {}
+    fails: dict = {}
     try:
-        for k, c in enumerate(codes, 1):
-            try:
-                evs = _take_xdxr(api, c)
-            except Exception:
-                evs = []
-            for ev in evs:
-                ed = event_date(ev)
-                cat = ev.get("category")
-                if not ed or cat not in (1, 2, 3):
-                    continue
-                rows.append((
-                    c, ed, int(cat),
-                    float(ev.get("fenhong") or 0) / 10.0,       # 每股现金分红
-                    float(ev.get("songzhuangu") or 0) / 10.0,   # 每股送转
-                    float(ev.get("peigu") or 0) / 10.0,         # 每股配股
-                    float(ev.get("peigujia") or 0),             # 配股价
-                ))
-            if k % 500 == 0:
-                log(f"  xdxr {k}/{len(codes)}  事件 {len(rows)} 条  已用 {time.time()-t0:.0f}s")
+        st, fails = _fetch_all(api, codes, mode="dump_events",
+                               on_events=lambda c, evs: rows.extend(
+                                   r for r in (_ev_row(c, e) for e in evs) if r is not None))
     finally:
         api.disconnect()
-
+    st["limited"] = bool(args.限)         # `--限` 是测试跑，不算"全量轮"（判据读台账时要区分）
+    if st.get("source_down"):
+        log(f"rejected: {st['source_down']}")
+        _ledger_write(st, rc=1, extra={"phase": "source_down"})
+        return 1
     if not rows:
-        log("！未取到任何除权除息事件（检查通达信协议/网络）")
-        return
-    df = pd.DataFrame(rows, columns=[
-        "ts_code", "ex_date", "category",
-        "div_per_share", "send_per_share", "pei_per_share", "pei_price"])
-    df = df.drop_duplicates(subset=["ts_code", "ex_date", "category"])
-    XDXR_DIR.mkdir(parents=True, exist_ok=True)
-    n_year = 0
-    for ym, g in df.groupby(df["ex_date"].str[:4]):
-        out = XDXR_DIR / f"{ym}.parquet"
-        tmp = str(out) + ".tmp"
-        old = pd.read_parquet(out) if out.exists() else None
-        if old is not None:
-            g = pd.concat([old, g], ignore_index=True).drop_duplicates(
-                subset=["ts_code", "ex_date", "category"])
-        g.sort_values(["ex_date", "ts_code"]).to_parquet(tmp, index=False)
-        os.replace(tmp, out)
-        n_year += 1
-        log(f"  {out.name}: {len(g):,} 条")
-    n_div = int((df["div_per_share"] > 0).sum())
-    n_send = int((df["send_per_share"] > 0).sum())
-    n_pei = int((df["pei_per_share"] > 0).sum())
-    log(f"落地事件 {len(df):,} 条 / {df['ts_code'].nunique()} 只 / {n_year} 个年份分片 → {XDXR_DIR}")
-    log(f"  含现金分红 {n_div:,} 条 / 送转 {n_send:,} 条 / 配股 {n_pei:,} 条")
+        # 原实现这里是 `return`（rc=0）—— "取到 0 条事件"与"跑成功"是两件事，必须分开
+        log("！未取到任何除权除息事件（检查通达信协议/网络）—— 12 万条级的表不该为空")
+        _ledger_write(st, rc=1, extra={"phase": "empty_result"})
+        return 1
+    info = _write_events(rows)
+    log(f"落地事件 {info['rows']:,} 条 / {info['codes']} 只 / {info['years']} 个年份分片 "
+        f"→ {info['out_dir']}（覆盖至 {info['max_date']}）")
+    log(f"  含现金分红 {info['div']:,} 条 / 送转 {info['send']:,} 条 / 配股 {info['pei']:,} 条")
     # 数据写方钩子：让 backup auto 判断要不要打快照（锚点变了才打）
     notify_backup()
+    _ledger_write(st, rc=1 if fails else 0,
+                  extra={"phase": "dump_events", "events_written": info})
+    if fails:
+        log(f"rejected: 取数失败 {len(fails)} 只（已二次重取）——事件表是**纯并集**，"
+            f"写进去的不会错、只可能少，缺口靠这行点名 + `--xdxr-reconcile` 兜；"
+            f"前 8: {list(fails)[:8]}")
+        return 1
+    return 0
+
+
+def _self_test() -> int:
+    """离线自检（**不连网、不连库、不碰生产目录**）：把 A-01 的失败模式钉成负例。
+
+    为什么这些判据需要自检而不是"靠真跑"：A-01 的失败模式是**什么都不发生**
+    （取数失败被折叠成空集 ⇒ 没有异常、没有日志、rc=0、数据看起来正常），
+    真跑永远看不出它坏在哪；只有带**已知答案的合成夹具**（假 api 先失败后成功）
+    才能把"失败必须与无事件分开"钉住。
+    """
+    import shutil, tempfile
+    global FETCH_BACKOFF                     # 自检里把退避置零（不睡），语义不动
+    ok = True
+
+    def chk(name: str, cond: bool, extra: object = "") -> None:
+        nonlocal ok
+        print(("  [OK] " if cond else "  [FAIL] ") + name + ("" if cond else "  " + str(extra)))
+        ok = ok and cond
+
+    class FakeApi:
+        """假通达信：`plan[code]` = 一个"每次调用弹出"的行为序列。"""
+
+        def __init__(self, plan: dict):
+            self.plan, self.calls = plan, {}
+
+        def get_xdxr_info(self, market: int, code6: str):
+            self.calls[code6] = self.calls.get(code6, 0) + 1
+            seq = [v for k, v in self.plan.items() if k.split(".")[0] == code6][0]
+            act = seq[min(self.calls[code6] - 1, len(seq) - 1)]
+            if isinstance(act, BaseException):
+                raise act
+            return act
+
+    EV = {"year": 2026, "month": 10, "day": 16, "category": 1, "fenhong": 3.0,
+          "songzhuangu": 0, "peigu": 0, "peigujia": 0}
+
+    print("复权因子xdxr 自检：")
+    # ① 「取数失败」必须抛类型化错误，不许退化成空集 ─────────────────────────────
+    _b0, _FETCH["consecutive_fail"] = FETCH_BACKOFF, 0
+    FETCH_BACKOFF = (0.0, 0.0)                     # 自检不睡（只影响退避，不改语义）
+    try:
+        api = FakeApi({"600000.SH": [ConnectionError("boom")]})
+        try:
+            r = _take_xdxr(api, "600000.SH")
+            chk("① 取数异常 ⇒ 抛 XdxrFetchError（不再折叠成空集）", False, f"返回了 {r!r}")
+        except XdxrFetchError as e:
+            chk("① 取数异常 ⇒ 抛 XdxrFetchError（不再折叠成空集）",
+                e.ts_code == "600000.SH" and e.attempts == FETCH_ATTEMPTS
+                and isinstance(e.cause, ConnectionError), str(e))
+        chk("①b 重试次数 = FETCH_ATTEMPTS", api.calls["600000"] == FETCH_ATTEMPTS,
+            api.calls.get("600000"))
+
+        # ② 「源侧确实没有事件」= 空列表 ⇒ **不是**失败（两者必须是两个结果）
+        api = FakeApi({"600001.SH": [[]], "600002.SH": [None]})
+        chk("② 空返回 = 无事件（不是失败）",
+            _take_xdxr(api, "600001.SH") == [] and _take_xdxr(api, "600002.SH") == [])
+        chk("②b 空返回不增加连续失败计数", _FETCH["consecutive_fail"] == 0)
+
+        # ③ `_fetch_all`：失败/空/成功三分，且失败**点名**
+        api = FakeApi({"600000.SH": [ConnectionError("x")], "600001.SH": [[]],
+                       "600002.SH": [[EV]]})
+        got = {}
+        st, fails = _fetch_all(api, ["600000.SH", "600001.SH", "600002.SH"],
+                               mode="t", on_events=lambda c, e: got.__setitem__(c, e),
+                               log_every=0)
+        chk("③ 三分计数 ok=1 空=1 失败=1",
+            (st["ok"], st["empty"], st["failed"]) == (1, 1, 1), st)
+        chk("③b 失败点名到 ts_code", list(fails) == ["600000.SH"], list(fails))
+        chk("③c 失败标的**没有**被当成空事件写进去", "600000.SH" not in got, list(got))
+
+        # ④ 二次重取自愈（瞬断不落台账、不判红）
+        api = FakeApi({"600000.SH": [ConnectionError("x"), ConnectionError("x"), ConnectionError("x"),
+                                     [EV]]})
+        st, fails = _fetch_all(api, ["600000.SH"], mode="t", on_events=lambda c, e: None,
+                               log_every=0)
+        chk("④ 第一遍失败、二次重取成功 ⇒ failed=0（自愈）",
+            st["failed"] == 0 and st["retried"] == 1 and st["ok"] == 1, st)
+
+        # ⑤ 连续失败达阈值 ⇒ 熔断（fail-closed，不许跑完 5563 只）
+        n = MAX_CONSECUTIVE_FAIL + 3
+        api = FakeApi({f"{600000+i}.SH": [ConnectionError("down")] for i in range(n)})
+        st, fails = _fetch_all(api, [f"{600000+i}.SH" for i in range(n)], mode="t",
+                               on_events=lambda c, e: None, log_every=0)
+        chk("⑤ 连续失败 ≥ 阈值 ⇒ source_down 置位（整轮中止，不写任何产物）",
+            bool(st["source_down"]) and st["failed"] < n, st["source_down"][:60])
+
+        # ⑥ 事件口径 `_ev_row`（一处口径，三分支）
+        chk("⑥ cat=1 保留且 ÷10（分红 3.0 → 0.3）",
+            _ev_row("600002.SH", EV) == ("600002.SH", "20261016", 1, 0.3, 0.0, 0.0, 0.0))
+        chk("⑥b cat=9（转配股上市）不算除权 ⇒ 丢弃", _ev_row("x", {**EV, "category": 9}) is None)
+        chk("⑥c 无年月日 ⇒ 丢弃", _ev_row("x", {**EV, "month": None}) is None)
+        chk("⑥d 配股价不 ÷10、缺字段按 0",
+            _ev_row("x", {"year": 2026, "month": 1, "day": 5, "category": 2,
+                          "peigujia": 8.5}) == ("x", "20260105", 2, 0.0, 0.0, 0.0, 8.5))
+        chk("⑥e 日/月补零", event_date({"year": 2026, "month": 1, "day": 5}) == "20260105")
+
+        # ⑦ 公式对拍（手算：前收 10、每股分红 1 ⇒ 参考价 9 ⇒ 比 10/9）
+        chk("⑦ event_ratio 对拍手算值",
+            abs(event_ratio({"category": 1, "fenhong": 10.0}, 10.0) - 10.0 / 9.0) < 1e-12)
+        chk("⑦b 非除权类 ⇒ None", event_ratio({"category": 9}, 10.0) is None)
+
+        # ⑧ 事件表写入：并集 + **keep=last**（重取必须能改正已写下的行）+ 幂等
+        # ⚠️ **每一处调用都必须带 out_dir**（临时目录）：自检绝不许碰生产事实层 ——
+        #    2026-10-18 首版漏传一次，把 2 行假夹具写进了 `fact/xdxr/2025|2026.parquet`
+        #    （已按七列精确匹配删净、总行数复原 66,867）。教训照 已知陷阱 记：**夹具必须
+        #    强制指向临时目录**，不能靠"记得传参"。
+        tmp = Path(tempfile.mkdtemp(prefix="xdxr_selftest_"))
+        try:
+            r1 = _write_events([("600002.SH", "20261016", 1, 0.3, 0.0, 0.0, 0.0),
+                                ("600002.SH", "20251016", 1, 0.2, 0.0, 0.0, 0.0)], out_dir=tmp)
+            r2 = _write_events([("600002.SH", "20261016", 1, 0.5, 0.0, 0.0, 0.0)],
+                               out_dir=tmp)
+            chk("⑧ 并集写入：行的键不重复、年份分片正确",
+                r1["years"] == 2 and r1["max_date"] == "20261016", r1)
+            chk("⑧b keep=last：重取后该行值被**改正**为 0.5（不是 keep=first 的 0.3）",
+                r2["rows"] == 1 and abs(
+                    float(pd.read_parquet(tmp / "2026.parquet")["div_per_share"].iloc[0]) - 0.5) < 1e-12,
+                r2)
+            r3 = _write_events([("600002.SH", "20261016", 1, 0.5, 0.0, 0.0, 0.0)], out_dir=tmp)
+            chk("⑧c 幂等（同一批重写不增行）", r3["rows"] == 1, r3)
+            chk("⑧d 空列表不写盘", _write_events([], out_dir=tmp)["rows"] == 0)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+        # ⑩ 收尾裁决（安全关键分支，纯函数）：取数失败 ⇒ **不写因子表**
+        chk("⑩ 无失败无 missing ⇒ (写, rc=0)", _verdict_for_run(failed=0, missing_pc=0) == (True, 0))
+        chk("⑩b 有残余取数失败 ⇒ (**不写**因子表, rc=1)",
+            _verdict_for_run(failed=3, missing_pc=0) == (False, 1))
+        chk("⑩c 无失败但前收缺失 ⇒ (写, rc=1)（既有 ASHARE-PIPE-02 口径）",
+            _verdict_for_run(failed=0, missing_pc=2) == (True, 1))
+
+        # ⑨ 台账：写入 + 轮次上限（不许无界膨胀）
+        tmpd = Path(tempfile.mkdtemp(prefix="xdxr_ledger_"))
+        try:
+            lg = tmpd / "取数台账.json"
+            for i in range(LEDGER_KEEP_RUNS + 5):
+                _ledger_write({"mode": "t", "codes": 1, "ok": 0, "empty": 0, "failed": 0,
+                               "retried": 0, "dur_s": 0.0, "source_down": "",
+                               "failed_codes": [], "failed_detail": []}, rc=0, out=lg)
+            doc = json.loads(lg.read_text(encoding="utf-8"))
+            chk(f"⑨ 台账只留最近 {LEDGER_KEEP_RUNS} 轮", len(doc["runs"]) == LEDGER_KEEP_RUNS,
+                len(doc["runs"]))
+            chk("⑨b 台账记录 rc 与时间戳", doc["runs"][-1]["rc"] == 0 and "ts" in doc["runs"][-1])
+        finally:
+            shutil.rmtree(tmpd, ignore_errors=True)
+    finally:
+        FETCH_BACKOFF, _FETCH["consecutive_fail"] = _b0, 0
+
+    print("复权因子xdxr 自检：" + ("全部通过" if ok else "有 FAIL"))
+    return 0 if ok else 1
 
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--self-test", action="store_true",
+                    help="离线自检（取数失败语义/事件口径/并集写入；不连网、不连库、不碰生产目录）")
     ap.add_argument("--校准", action="store_true")
     ap.add_argument("--落地事件", action="store_true",
                     help="把 xdxr 除权除息明细落成事件表（parquet_v2/xdxr/），供会计层消费")
@@ -566,13 +991,14 @@ def main():
     ap.add_argument("--样本数", type=int, default=120)
     ap.add_argument("--每标的", type=int, default=6)
     args = ap.parse_args()
+    if args.self_test:
+        return _self_test()
     if args.校准:
-        mode_calibrate(args)
-    elif args.落地事件:
-        mode_dump_events(args)
-    else:
-        sys.exit(mode_extend(args.重算自))
+        return mode_calibrate(args)
+    if args.落地事件:
+        return mode_dump_events(args)
+    return mode_extend(args.重算自)
 
 
 if __name__ == "__main__":
-    _LOG.run(main)
+    _LOG.run(lambda: sys.exit(main()))

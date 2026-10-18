@@ -39,6 +39,59 @@ CHESHI 的做法是「staging 检查不过就不 publish」；本仓的 T1~T10 �
     %PY% scripts\v2\质检\落地前门禁.py --self-test                      # 判据自检（含正反例）
     %PY% scripts\v2\质检\落地前门禁.py --parquet F --spec spec.json [--json]
     %PY% scripts\v2\质检\落地前门禁.py --factor-scan [--json]            # 全库因子链一致性扫描
+    %PY% scripts\v2\质检\落地前门禁.py --xdxr-reconcile [--days 10] [--json]   # ★ 因子 × 事件逐日对账
+
+## ★ `--xdxr-reconcile`：因子跳变 × 事件表 逐日对账（2026-10-18 包 A 新增）
+
+**为什么必须新开这条**（A-01，critical）：`fact/xdxr` 缺 2026-10-14/15/16 共 **66 起**除权除息
+事件（跳变 6/14/46 vs 事件 14/7/0），而源侧 66/66 全有。原有两条判据都看不见：
+
+| 判据 | 为何失明 |
+|:--|:--|
+| `--factor-scan`（`fake_jumps`） | 要求**原始价侧也"不像除权"**（真的除权日原始价会跌）⇒ 对 A-01 **命中 0/66**（实测，不是 2/56） |
+| T10 跳变哨兵 | 阈值 30.5%（后复权日线）⇒ 只有 +45% 那种量级可见，且方向相反 |
+
+本判据口径 = **逐日对账**：某交易日 `|adj_factor_t / adj_factor_{t-1} - 1| > min_step`
+（缺省 **0.05%**）⇒ 事件表里**必须有**该 (ts_code, ex_date) 行；窗口内**零容忍**、rc 可红。
+
+- **阈值为什么是 0.05%**：实测噪声底**平坦** —— 2026 全年"跳变但无事件"在 0.05% / 0.02% / 0.01% /
+  0.005% / 0.001% 五档下**同为 100 起**（**回补前**读数）；**回补后**同口径降到 **34 起**，
+  五档**仍然同值** ⇒ 平坦性不变、"再降不再增"的结论不变。原 5% 档：回补前 23 起 / 回补后 21 起
+  ⇒ 阈值越高漏得越多，而 A-01 那 66 起在 5% 档下 **0/66 全盲**（实测交集为空）。
+  真实案例最小的是 **0.05%**（002131.SZ 每股分红 0.005 元）。
+  ⚠️ 这两个数（100 / 34）是**同一口径在不同时点**的读数，改判据前请重测，别互相替代。
+- **窗口**：缺省**最近 10 个交易日**，`--all-history` 扫全史。窗口是**显式打印**的
+  （元审查病根 ③「判据只覆盖已声明范围」）—— 窗口外是**未覆盖**，不是"已检查且干净"。
+  10 日窗口的取舍：它覆盖"日更链每天要维护的那一段"，而 12 天以前的历史残留属**另一类**
+  （源侧根本没有该事件：实测 2026-09-23 的 6 起与 07-02 的 15 起，源侧 `xdxr` 无 cat∈{1,2,3}
+  对应行）⇒ 那是因子侧的**假跳变**，归 `--factor-scan` 与 T10，不混进本条（混进来会让判据
+  长期恒红 ⇒ 训练人忽略它）。
+- **反向也纳入**（事件在、因子不跳 = 除权没被处理）：逐条点名分类；**北交所单列一桶**
+  （事实层 BJ 分钟自 2026-09-21 断更 ⇒ 前收不可得、因子常量携带，属**已登记限制**，
+  见 `复权因子xdxr.py` 的 F-XD-02 注释与 已知陷阱），桶内条数**照报**、不静默；
+  非 BJ 的反向项一律判红。
+- **台账**：另读 `_state\xdxr\取数台账.json` 的**最近一次全量取数**——若该轮 rc≠0 或有点名失败，
+  判红。为什么必须有这条：**取数失败对数据级对账是不可见的**（失败 ⇒ 因子不跳、事件也没有 ⇒
+  两个方向都看不到），只有"取数轮次的失败计数"能暴露它。
+
+实测读数（2026-10-18，回补前后）::
+
+    回补前（窗口=最近 10 个交易日）: 窗口内有除权跳变但无事件 66 起 → **FAIL rc=1**
+      2026-10-14: 跳变 20 / 事件 14 / 缺 6
+      2026-10-15: 跳变 21 / 事件  7 / 缺 14
+      2026-10-16: 跳变 46 / 事件  0 / 缺 46
+    回补后: 0 起 → PASS rc=0（同一窗口）
+
+⚠️ **窗口外的历史残留（同一个 `--all-history` 一并数出来，别当它不存在）**：回补只清掉了
+"源侧有、我们没写"的那一类；`--all-history` 下仍有 **2,592 起**「因子跳了、事件表里没有」，
+集中在 2009~2026 的若干天（最大簇 `20230601` 177 起 / `20220530` 37 起 / `20260702` 15 起 /
+`20260923` 6 起，其余多为 1~8 起）。**抽样复核的结论是：这些 (票, 日) 在通达信 xdxr 里
+根本没有 cat∈{1,2,3} 的事件**（逐只直连验过 300176.SZ@20260907、002713.SZ@20260923 等）
+⇒ 属**因子侧的另一类缺陷**（外部因子源记了事件而 xdxr 没有 / 重整转增不除权），
+归 `--factor-scan` 与 T10 那条线，不在本条的口径内 —— 本条缺省窗口取"日更链每天维护的那一段"，
+就是为了不把这两类混成一个长期恒红的数字（恒红 = 训练人忽略判据，见总纲 §7）。
+⚠️ **窗口是显式打印的**：`window=[lo, hi]` 出现在每条输出里，"窗口外"永远是**未覆盖**，
+不是"已检查且干净"—— 要全量口径就给 `--all-history`。
 """
 from __future__ import annotations
 
@@ -64,6 +117,20 @@ BOARD_LIMIT = {"MAIN": 0.10, "CYB": 0.20, "KCB": 0.20, "BJ": 0.30}
 LIMIT_TOL = 0.005          # 容差：交易所四舍五入 + 浮点边界
 DEFAULT_NULL_RATIO = 0.02
 MIN_ROW_GUARD = 10         # 低于这个行数一律判 fail（防"空批次也算过"）
+
+# ── `--xdxr-reconcile` 口径常量（2026-10-18 包 A；正本依据见模块头 §★）──────────
+RECONCILE_MIN_STEP = 0.0005      # 0.05%：实测噪声底平坦（1e-5 同为同一批），再降不再增
+RECONCILE_DAYS = 10              # 缺省窗口 = 最近 N 个交易日（显式打印，窗口外=未覆盖）
+RECONCILE_SCAN_MARGIN = 45       # 窗口前多扫的日历天：窗口首日的"前一交易日"因子 + rn 基线
+#: 反向判据的"纹丝不动"判等（**不是阈值，是判等**）：实测窗口内比值是**双峰**的
+#: —— `=1.0`（9 起）或 `<5%`（155 起），中间 (0, 5e-4) **一条都没有** ⇒ 用 1e-9 表达
+#: "因子与前一交易日逐位相同"。**且必须叠加"事件带实质调整"**：实测 002490.SZ(09-28) 与
+#: 000536.SZ(09-30) 的事件三个字段全为 0（源侧的占位/其他类事件）⇒ 本就不该跳，
+#: 只看比值会把它们误判成"除权未处理"（首版即假阳 2 起，证据见留痕 _wp_A.md）。
+RECONCILE_REVERSE_EPS = 1e-9
+#: 取数台账正本 = `scripts\v2\落地\复权因子xdxr.py::LEDGER_PATH`（**改一处必须改两处**；
+#: 自检里有一条断言钉住两者相等，漂移即 FAIL）。读它是因为"取数失败对数据级对账不可见"。
+XDXR_LEDGER_FALLBACK = _pl_p.Path(r"E:\A-data") / "_state" / "xdxr" / "取数台账.json"
 
 SPEC_DEFAULTS: dict[str, dict] = {
     "daily_kline": {
@@ -354,6 +421,167 @@ def fake_jumps(con=None, *, min_factor_step: float = 0.05) -> list[dict]:
 
 
 # ══════════════════════════════════════════════════════════════════
+# ★ 因子跳变 × 事件表 逐日对账（2026-10-18 包 A）
+# ══════════════════════════════════════════════════════════════════
+
+def _xdxr_ledger_path():
+    """取数台账路径（**懒** import 正本，避免 import 期副作用；取不到则用字面量）。"""
+    try:
+        import sys as _s, pathlib as _p
+        _s.path.insert(0, str(_p.Path(__file__).resolve().parents[1] / "落地"))
+        from 复权因子xdxr import LEDGER_PATH as _LP
+        return _LP
+    except Exception:                                    # noqa: BLE001
+        return XDXR_LEDGER_FALLBACK
+
+
+def _read_last_full_run(path=None) -> dict:
+    """读台账里**最近一次全量取数**（`limited=False`）的记录；读不到 ⇒ checked=False。
+
+    ⚠️ 只认全量轮：`--限 N` 是有人在做抽样验证，不能拿它当"事件表最新状态"的证据
+    （2026-10-18 实测踩过：09:09 的一次 `--限 3` 重写了一整年的 parquet，
+    把 mtime 刷成"刚跑过"，让人误判事件表是新的 —— 所以台账必须记 `limited` 并在这里排除）。
+    """
+    p = path or _xdxr_ledger_path()
+    try:
+        doc = json.loads(open(p, encoding="utf-8").read())
+    except Exception as e:                               # noqa: BLE001
+        return {"checked": False, "why": f"{type(e).__name__}: {str(e)[:120]}", "path": str(p)}
+    full = [r for r in (doc.get("runs") or []) if not r.get("limited")]
+    if not full:
+        return {"checked": False, "why": "台账里没有全量取数记录", "path": str(p)}
+    r = full[-1]
+    return {"checked": True, "path": str(p), "ts": r.get("ts"), "mode": r.get("mode"),
+            "rc": int(r.get("rc", 0)), "failed": int(r.get("failed", 0)),
+            "codes": r.get("codes"), "failed_codes": r.get("failed_codes") or [],
+            "events_written": r.get("events_written")}
+
+
+def judge_reconcile(day_rows: list, reverse: list, ledger: dict, *,
+                    min_step: float, window: list, scope: str) -> dict:
+    """**纯函数**判读（不连库、不读盘）：窗口内零容忍，逐条点名。
+
+    入参都是普通 dict/list ⇒ 自检可以喂合成行（含 2026-10-16 那种 46:0 的负例）而不碰库。
+    """
+    unexp = [r for d in day_rows for r in d["jumps_no_event"]]
+    rev_other = [r for r in reverse if not r.get("bj")]
+    rev_bj = [r for r in reverse if r.get("bj")]
+    failures = []
+    if unexp:
+        failures.append("jumps_without_event")
+    if rev_other:
+        failures.append("events_without_jump")
+    if ledger.get("checked") and (ledger.get("failed") or ledger.get("rc")):
+        failures.append("last_full_run_fetch_failed")
+    return {
+        "ok": not failures, "failures": failures, "scope": scope, "window": list(window),
+        "min_step": min_step,
+        "days_checked": len(day_rows),
+        "day_rows": day_rows,
+        "jumps_total": sum(d["jumps"] for d in day_rows),
+        "events_total": sum(d["events"] for d in day_rows),
+        "unexplained_total": len(unexp), "unexplained": unexp,
+        "reverse_total": len(reverse), "reverse_bj": rev_bj, "reverse_other": rev_other,
+        "ledger": ledger,
+        "bj_note": ("北交所反向项 %d 起：事实层 BJ 分钟自 2026-09-21 断更 ⇒ 前收不可得、"
+                    "因子常量携带（已登记限制，见 `复权因子xdxr.py` F-XD-02 与 已知陷阱）。"
+                    "⚠️ 若某天 BJ 分钟恢复而本桶仍非空 ⇒ 故障换了形态，应改判红。" % len(rev_bj))
+        if rev_bj else "",
+    }
+
+
+def xdxr_reconcile(*, days: int = RECONCILE_DAYS, min_step: float = RECONCILE_MIN_STEP,
+                   all_history: bool = False, con=None) -> dict:
+    """因子跳变 × 事件表 **逐日对账**（A-01 的检测器；口径见模块头 §★）。"""
+    import duckdb
+    own = con is None
+    if own:
+        from lakedb import lake_attach
+        con = duckdb.connect()
+        con.execute("SET memory_limit='4GB'")
+        lake_attach(con, "biz", ro=True, use=True)
+    con.execute(f"""CREATE OR REPLACE TEMP VIEW ev AS
+        SELECT ts_code, ex_date, div_per_share, send_per_share, pei_per_share
+          FROM read_parquet('{FACT_ROOT.as_posix()}/xdxr/*.parquet')""")
+
+    # 窗口 = raw_adj_factor 里最近 N 个**有因子数据的交易日**（数据驱动，不依赖日历）
+    hi = con.execute("SELECT max(trade_date) FROM raw_adj_factor").fetchone()[0]
+    if all_history:
+        lo = con.execute("SELECT min(trade_date) FROM raw_adj_factor").fetchone()[0]
+        win_days = con.execute(
+            "SELECT DISTINCT trade_date FROM raw_adj_factor ORDER BY 1").fetchall()
+    else:
+        win_days = con.execute(
+            "SELECT DISTINCT trade_date FROM raw_adj_factor ORDER BY 1 DESC LIMIT ?",
+            [int(days)]).fetchall()
+        lo = win_days[-1][0]
+    window = [str(lo), str(hi)]
+    win_set = {str(r[0]) for r in win_days}
+    # 往前多扫一段：① 窗口首日要拿到"前一交易日"因子；② rn>5 的基线
+    from datetime import date as _date, timedelta as _td
+    back = (_date(int(str(lo)[:4]), int(str(lo)[4:6]), int(str(lo)[6:8]))
+            - _td(days=RECONCILE_SCAN_MARGIN)).strftime("%Y%m%d")
+    scan_lo = con.execute(
+        "SELECT min(trade_date) FROM raw_adj_factor WHERE trade_date <= ?",
+        [back]).fetchone()[0] or lo
+
+    cand = con.execute("""
+      WITH f AS (
+        SELECT ts_code, trade_date, adj_factor,
+               LAG(adj_factor) OVER w AS pf, LAG(trade_date) OVER w AS pd,
+               ROW_NUMBER() OVER w AS rn
+          FROM raw_adj_factor WHERE trade_date >= ?
+        WINDOW w AS (PARTITION BY ts_code ORDER BY trade_date))
+      SELECT f.trade_date, f.ts_code, f.adj_factor / f.pf AS ratio,
+             (ev.ts_code IS NOT NULL) AS has_ev
+        FROM f LEFT JOIN ev ON ev.ts_code = f.ts_code AND ev.ex_date = f.trade_date
+       WHERE f.pf > 0 AND f.pd IS NOT NULL AND f.rn > 5
+         AND abs(f.adj_factor / f.pf - 1) > ?
+       ORDER BY f.trade_date, f.ts_code""", [str(scan_lo), float(min_step)]).fetchall()
+
+    ev_cnt = dict(con.execute(
+        "SELECT ex_date, count(*) FROM ev WHERE ex_date >= ? AND ex_date <= ? GROUP BY 1",
+        [window[0], window[1]]).fetchall())
+    rev = con.execute("""
+      WITH f AS (
+        SELECT ts_code, trade_date, adj_factor, LAG(adj_factor) OVER w AS pf
+          FROM raw_adj_factor WHERE trade_date >= ?
+        WINDOW w AS (PARTITION BY ts_code ORDER BY trade_date))
+      SELECT e.ts_code, e.ex_date, f.adj_factor / f.pf AS ratio,
+             (e.div_per_share > 0 OR e.send_per_share > 0 OR e.pei_per_share > 0) AS material
+        FROM (SELECT * FROM ev WHERE ex_date >= ? AND ex_date <= ?) e
+        JOIN f ON f.ts_code = e.ts_code AND f.trade_date = e.ex_date
+       WHERE f.pf > 0
+         AND abs(f.adj_factor / f.pf - 1) < ?
+       ORDER BY e.ex_date, e.ts_code""",
+        [str(scan_lo), window[0], window[1], RECONCILE_REVERSE_EPS]).fetchall()
+    if own:
+        con.close()
+
+    per_day: dict[str, dict] = {d: {"date": d, "jumps": 0, "events": int(ev_cnt.get(d, 0)),
+                                    "jumps_no_event": []} for d in sorted(win_set)}
+    for d, code, ratio, has_ev in cand:
+        d = str(d)
+        if d not in per_day:
+            continue                                     # 扫描余量里的日子不算窗口
+        per_day[d]["jumps"] += 1
+        if not has_ev:
+            per_day[d]["jumps_no_event"].append(
+                {"ts_code": code, "date": d, "factor_ratio": round(float(ratio), 6)})
+    day_rows = [per_day[d] for d in sorted(per_day)]
+    reverse, zero_ev = [], []
+    for c, d, r, material in rev:
+        item = {"ts_code": c, "date": str(d), "factor_ratio": round(float(r), 6),
+                "bj": str(c).endswith(".BJ")}
+        (reverse if material else zero_ev).append(item)
+    out = judge_reconcile(day_rows, reverse, _read_last_full_run(),
+                          min_step=min_step, window=window,
+                          scope="all" if all_history else f"recent:{days}")
+    out["zero_adjust_events"] = zero_ev                   # 全零事件（本就不该跳）—— 只报不判
+    return out
+
+
+# ══════════════════════════════════════════════════════════════════
 # CLI
 # ══════════════════════════════════════════════════════════════════
 
@@ -480,6 +708,69 @@ def _self_test() -> int:
         [board_of(c) for c in ("600000.SH", "000001.SZ", "300750.SZ", "688111.SH", "920001.BJ")]
         == ["MAIN", "MAIN", "CYB", "KCB", "BJ"])
 
+    # ── ★ `--xdxr-reconcile` 判读（纯函数；含 A-01 的真实负例）───────────────────
+    # 🔴 为什么必须自检：A-01 的失败模式是「**什么都没发生**」（取数失败被折叠成空集 ⇒
+    #    无异常、无日志、rc=0、数据看起来正常），只有带已知答案的合成行能钉住它。
+    def day(d: str, jumps: int, events: int, missing: int = 0) -> dict:
+        return {"date": d, "jumps": jumps, "events": events,
+                "jumps_no_event": [{"ts_code": f"6000{i:02d}.SH", "date": d,
+                                    "factor_ratio": 1.0114} for i in range(missing)]}
+
+    _L0 = {"checked": True, "ts": "2026-10-18T21:00:00", "mode": "extend", "rc": 0,
+           "failed": 0, "codes": 5563}
+    good_days = [day("20261012", 16, 16), day("20261013", 17, 17)]
+    d = judge_reconcile(good_days, [], _L0, min_step=0.0005,
+                        window=["20261012", "20261013"], scope="recent:10")
+    chk("★1 逐日跳变==事件 + 台账干净 ⇒ PASS（正例）", d["ok"], d["failures"])
+
+    # 负例 = A-01 的真实读数（10-14/15/16 = 6/14/46 起）
+    bad_days = good_days + [day("20261014", 20, 14, 6), day("20261015", 21, 7, 14),
+                            day("20261016", 46, 0, 46)]
+    d = judge_reconcile(bad_days, [], _L0, min_step=0.0005,
+                        window=["20261012", "20261016"], scope="recent:10")
+    chk("★2 A-01 真实负例（10-16 = 46 跳变 / 0 事件）⇒ FAIL 且点名 66 起",
+        (not d["ok"]) and "jumps_without_event" in d["failures"]
+        and d["unexplained_total"] == 66, f"{d['failures']} n={d['unexplained_total']}")
+    chk("★2b 逐日起被点名（不是只给一个总数）",
+        [r["date"] for r in d["unexplained"]].count("20261016") == 46)
+
+    d = judge_reconcile(good_days, [{"ts_code": "600001.SH", "date": "20261012",
+                                     "factor_ratio": 1.0, "bj": False}], _L0,
+                        min_step=0.0005, window=["20261012", "20261013"], scope="recent:10")
+    chk("★3 反向（有事件却不跳变、非北交所）⇒ FAIL",
+        (not d["ok"]) and "events_without_jump" in d["failures"], d["failures"])
+
+    d = judge_reconcile(good_days, [{"ts_code": "920112.BJ", "date": "20261013",
+                                     "factor_ratio": 1.0, "bj": True}], _L0,
+                        min_step=0.0005, window=["20261012", "20261013"], scope="recent:10")
+    chk("★4 反向的北交所项 ⇒ 单列一桶、**不**计入 failures，但条数与理由照报",
+        d["ok"] and len(d["reverse_bj"]) == 1 and "北交所反向项 1 起" in d["bj_note"],
+        d["bj_note"][:60])
+
+    d = judge_reconcile(good_days, [], {**_L0, "rc": 1, "failed": 3,
+                                        "failed_codes": ["600000.SH"]},
+                        min_step=0.0005, window=["20261012", "20261013"], scope="recent:10")
+    chk("★5 台账最近一次全量取数有失败 ⇒ FAIL（取数失败对数据级对账不可见）",
+        (not d["ok"]) and "last_full_run_fetch_failed" in d["failures"], d["failures"])
+
+    d = judge_reconcile(good_days, [], {"checked": False, "why": "无台账"},
+                        min_step=0.0005, window=["20261012", "20261013"], scope="recent:10")
+    chk("★5b 台账读不到 ⇒ 不因此判红（但 stopped=未核，会打印出来）",
+        d["ok"] and d["ledger"]["checked"] is False, d["failures"])
+
+    # 台账路径正本漂移守卫（两处各写一份 = 元审查病根 ⑦，用断言钉住）
+    try:
+        import sys as _s2, pathlib as _p2
+        _s2.path.insert(0, str(_p2.Path(__file__).resolve().parents[1] / "落地"))
+        from 复权因子xdxr import LEDGER_PATH as _LP
+        chk("★6 台账路径与正本（复权因子xdxr.LEDGER_PATH）一致",
+            _p2.Path(XDXR_LEDGER_FALLBACK) == _p2.Path(_LP),
+            f"{XDXR_LEDGER_FALLBACK} vs {_LP}")
+    except Exception as e:                                   # noqa: BLE001
+        chk("★6 台账路径与正本一致", False, f"import 正本失败：{type(e).__name__}: {e}")
+    chk("★7 阈值口径：0.05%（覆盖最小真实案例；原 5% 档对 66 起全盲、全年只看得见 23/100）",
+        abs(RECONCILE_MIN_STEP - 0.0005) < 1e-12)
+
     print("落地前门禁 自检：" + ("全部通过" if ok else "有 FAIL"))
     return 0 if ok else 1
 
@@ -493,6 +784,38 @@ _LOG = _日志setup("落地前门禁")
 _LOG.tee()          # 人读输出字节不变；逐行落盘（上限 20000 行）
 
 
+def _print_reconcile(d: dict) -> None:
+    print(f"xdxr 因子 × 事件 逐日对账：{'PASS' if d['ok'] else 'FAIL'}  "
+          f"（窗口 {d['window'][0]} ~ {d['window'][1]}，scope={d['scope']}，"
+          f"阈值 {d['min_step']:.4%}，{d['days_checked']} 个交易日）")
+    print(f"  跳变合计 {d['jumps_total']} / 事件合计 {d['events_total']} / "
+          f"**跳变无事件 {d['unexplained_total']}** / 反向 {d['reverse_total']}"
+          f"（其中北交所 {len(d['reverse_bj'])}）")
+    for row in d.get("day_rows") or []:
+        if row["jumps"] or row["events"]:
+            print(f"    {row['date']}  跳变 {row['jumps']:>4}  事件 {row['events']:>4}  "
+                  f"缺 {len(row['jumps_no_event']):>3}")
+    for x in d["unexplained"][:40]:
+        print(f"    ✗ {x['date']} {x['ts_code']:<11} 因子×{x['factor_ratio']}（事件表无此日事件）")
+    if len(d["unexplained"]) > 40:
+        print(f"    … 另有 {len(d['unexplained'])-40} 起（--json 取全量）")
+    for x in d["reverse_other"][:20]:
+        print(f"    ✗ 反向 {x['date']} {x['ts_code']:<11} 因子×{x['factor_ratio']}"
+              f"（有事件却不跳变 ⇒ 除权未被处理）")
+    if d["bj_note"]:
+        print("    · " + d["bj_note"])
+    if d.get("zero_adjust_events"):
+        print(f"    · 全零事件（分红/送转/配股三项皆 0 ⇒ 本就不该跳变，只报不判）"
+              f" {len(d['zero_adjust_events'])} 起："
+              f"{[x['ts_code'] + '@' + x['date'] for x in d['zero_adjust_events'][:6]]}")
+    lg = d["ledger"]
+    print(f"  取数台账：{'已核' if lg.get('checked') else '未核'}"
+          + (f"（{lg.get('ts')} {lg.get('mode')} rc={lg.get('rc')} 失败={lg.get('failed')}）"
+             if lg.get("checked") else f"（{lg.get('why')}）"))
+    if d["failures"]:
+        print(f"  判红项：{d['failures']}")
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(add_help=True, description="落地前门禁（批次写入前的通用判据）")
     ap.add_argument("--self-test", action="store_true", help="判据自检（含正反例，不连库）")
@@ -504,12 +827,39 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--prev-close", help="上一交易日收盘价 json 文件 {code: close}（原始价）")
     ap.add_argument("--events", help="除权除息事件 json 文件 [[code, YYYYMMDD], ...]（原始价模式豁免）")
     ap.add_argument("--factor-scan", action="store_true", help="全库因子链一致性扫描（需 lake）")
+    ap.add_argument("--xdxr-reconcile", action="store_true",
+                    help="★ 因子跳变 × 事件表逐日对账（需 lake；窗口内零容忍，rc 可红）")
+    ap.add_argument("--days", type=int, default=RECONCILE_DAYS,
+                    help=f"对账窗口 = 最近 N 个交易日（缺省 {RECONCILE_DAYS}）")
+    ap.add_argument("--min-step", type=float, default=RECONCILE_MIN_STEP,
+                    help=f"因子跳变阈值（缺省 {RECONCILE_MIN_STEP:.4%}）")
+    ap.add_argument("--all-history", action="store_true", help="对账扫全史（慢；默认只扫窗口）")
     ap.add_argument("--json", action="store_true", help="机器接口（envelope schema=1）")
     args = ap.parse_args(argv)
     cmd = "gate"
 
+    # `--self-test` 与真判据可**同时**给（`门禁.py` 一行就能把两者挂进同一域）：
+    # 自检不过先返 1；两条都跑完取"有红即红"。
+    rc_self = None
     if args.self_test:
-        return _self_test()
+        rc_self = _self_test()
+    if args.xdxr_reconcile:
+        try:
+            d = xdxr_reconcile(days=args.days, min_step=args.min_step,
+                               all_history=args.all_history)
+        except Exception as e:                                        # noqa: BLE001
+            print(json.dumps({"schema": SCHEMA, "ok": False, "command": "xdxr-reconcile",
+                              "error": {"code": "error", "message": str(e)[:400]}},
+                             ensure_ascii=False) if args.json else f"error: {e}")
+            return 3
+        if args.json:
+            print(json.dumps({"schema": SCHEMA, "ok": d["ok"], "command": "xdxr-reconcile",
+                              "data": d}, ensure_ascii=False))
+        else:
+            _print_reconcile(d)
+        return 0 if (d["ok"] and rc_self in (None, 0)) else 1
+    if rc_self is not None:
+        return rc_self
 
     if args.factor_scan:
         try:
