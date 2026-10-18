@@ -257,7 +257,14 @@ def judge_declared_vs_registered():
     mr = re.search(r"RULES\s*[:=]\s*\{(.*)\n\}", rules_src, re.S)
     body = mr.group(1) if mr else rules_src
     registered = set()
+    # ① 旧形态：键名直接是 `"crypto.kline": {...}`（BACKFILL/LIMITS 也是这种，行首即键）
     for k in re.findall(r'^\s*["\']([a-z_]+)[\.\"]', body, re.M):
+        registered.add(k)
+    # ② 现形态：`{"name": "xdxr.events", ...}` —— 域前缀在**值的中间**，①抓不到。
+    #    🔴 2026-10-18 修：只留①会让"新增域已登记"被误判成"未登记"
+    #    （实测：`xdxr` 明明在 RULES 里，G3 仍报 FAIL）。取**并集**而不是替换，
+    #    是因为 `gpcw` 有独立判据（`gpcw_check`）但不在 RULES 里，只按②会误报它。
+    for k in re.findall(r'"name"\s*:\s*["\']([a-z_]+)\.', body):
         registered.add(k)
     # 显式排除项（规则表里注明"不落/派生"的域）
     exempt = {"industry"} | set(RAW_DOMAIN_EXEMPT)   # industry：派生自 em_valuation ⇒ 不落（规则表已注明）

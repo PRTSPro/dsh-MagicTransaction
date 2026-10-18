@@ -198,6 +198,26 @@ RULES: list[dict] = [
         "period_keyed": True,            # ⚠️ 标记"非日频"：check_rw1 只做存在性与新鲜度
         "spec": "规则池的 rule_sql 快照（权威来源 = ducklake_pools.pools.rule_sql）",
     },
+    # ── 除权除息事件（2026-10-18 登记，P0-2）：**请求日制**，非日频 ────────────────
+    #
+    # 为什么要登记（门禁「可信度」G3 抓出来的）：`原始层.py::DOMAINS` 里加了 `xdxr` 域，
+    #   但规则表没登记 ⇒ G3 判红「声明在役但规则表未登记 ⇒ 判据结构上永远判不到它」。
+    #   这正是那条判据该干的事：**加域不加规则 = 该域永远没人管**。
+    # ⚠️ 为什么是 `period_keyed` 而不是日频：一次 `get_xdxr_info` 返回该标的**全历史**事件，
+    #   源侧不提供"历史某天的快照" ⇒ 目录日 = 取数当天，与 `fact/xdxr` 的事件日**不对应**
+    #   ⇒ 逐日比会一片假红。这里只判**存在性 + 新鲜度**。
+    # ⚠️ `key=""`：`fact/xdxr` 是**事实层 parquet、不在 lake 里** ⇒ 无从查 lake 日集合。
+    {
+        "name": "xdxr.events",
+        "domain": "xdxr",
+        "key": "",
+        "table": "",
+        "date_col": "",
+        "lake_since": "@INIT",
+        "ident_lag": "*",               # ts_code 不定 ⇒ 通配（存在性判据只需前缀）
+        "period_keyed": True,
+        "spec": "除权除息事件的源响应体（请求日制；fact/xdxr + fact/adj_factor 的重建输入）",
+    },
 ]
 
 #: 非日频域（目录键不是"每天一个"）：判据只做**存在性 + 新鲜度**，不做逐日覆盖。
