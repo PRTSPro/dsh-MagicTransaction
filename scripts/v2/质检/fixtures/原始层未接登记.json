@@ -57,5 +57,7 @@
     "why": "知识库在 E 盘独立 git 仓（E:\\投资知识库\\），不属于数据层三层（它的版本化走 git，不走原始层）",
     "fix_by": "无需修"
   },
-  "_摘除记录": "2026-10-18 摘除「指数日线腾讯.py」：已接原始层（_raw_land → 域 index）+ 判据侧规则 idx.day（原始层质检）；2026-10-18 再摘「复权因子xdxr.py」：接原始层（域 xdxr，补丁点 GetXdXrInfo.parseResponse；只落有事件的响应）；2026-10-18 再摘「中证成分区间重建.py」：csindex 锚点 cons.xls 落原始层（域 pool），存量 5 个补落且逐字节核对一致；2026-10-18 再摘「公告PDF归档.py」：PDF 原样字节落原始层（域 ann，ident pdf_<ann_id>），实测 201 个已落；2026-10-18 再摘「分钟备用通道.py」：腾讯/东财备源响应落原始层（域 ashare_minute，ident <code>_bak_<src>），实测 600519.SH 落 4 天"
+  "_摘除记录": "2026-10-18 摘除「指数日线腾讯.py」：已接原始层（_raw_land → 域 index）+ 判据侧规则 idx.day（原始层质检）；2026-10-18 再摘「复权因子xdxr.py」：接原始层（域 xdxr，补丁点 GetXdXrInfo.parseResponse；只落有事件的响应）；2026-10-18 再摘「中证成分区间重建.py」：csindex 锚点 cons.xls 落原始层（域 pool），存量 5 个补落且逐字节核对一致；2026-10-18 再摘「公告PDF归档.py」：PDF 原样字节落原始层（域 ann，ident pdf_<ann_id>），实测 201 个已落；2026-10-18 再摘「分钟备用通道.py」：腾讯/东财备源响应落原始层（域 ashare_minute，ident <code>_bak_<src>），实测 600519.SH 落 4 天",
+  "_tushare_blocked": "2026-10-18 实测：以下 6 条的取数以 tushare 为唯一通道，而 api.tushare.pro 返回 code=40101、自建代理 t.xiaodefa.top 返回 code=2002（token 已过期）⇒ **它们现在一行数据也取不到**，此时给它们接原始层等于「给死代码加保护」。应当**跟随 token 恢复/换免费源一起做**，不要单独把「已接原始层」当成完成态：交易日历刷新.py / 复权因子落地.py / 指数成分月度落地.py / 日切片落地.py / 财务公告流.py / 财务数据落地.py",
+  "_pending_value": "剩 1 条值得单独做但成本较高：加密维持保证金档位.py（mmr_tiers.json 的口径正本）——它的原样字节要改共享 HTTP 层 _cryptosrc.HttpClient（936 行脚本 + 三源取数都经它），所以留作独立批次，不要和普通脚本一起做。"
 }
