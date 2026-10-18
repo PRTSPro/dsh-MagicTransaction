@@ -32,6 +32,23 @@ _sys_log.path.insert(0, _os_log.path.dirname(_os_log.path.dirname(_os_log.path.a
 from 日志 import setup as _日志setup
 _LOG = _日志setup("分钟备用通道")
 
+# ── 原始层（2026-10-18 接入，`原始层接入` 清单第 6 条）─────────────────────────
+# 主源 `分钟腾讯日更.py` 已接原始层，但**走备用通道的那部分数据此前一行留档都没有**。
+# ⚠️ 必须放在上面那行 `sys.path.insert(scripts\v2)` **之后** —— 我第一版放在 `_em_last` 后面，
+#    那时 sys.path 还没插、`import 原始层` 直接失败 ⇒ `_RAW_OK=False` ⇒ 而 `_raw_land` 是 fail-open
+#    的「静默 return」⇒ **改了代码却一个文件都没落、也不报错**（本轮实测踩到，靠"落盘数为 0"才发现）。
+#    所以这里额外：import 失败时**在加载期就打一行警告**，让"没接上"可见，而不是等对拍。
+try:
+    import 原始层 as _RAW                                   # noqa: E402
+    from 原始层 import DOMAINS as _RAW_DOMAINS              # noqa: E402
+    # 域没登记 ⇒ 不落（照抄 `指数日线腾讯`/`复权因子xdxr` 的同款防护：防"以为落了、其实抛错被吞"）
+    _RAW_OK = "ashare_minute" in _RAW_DOMAINS
+except Exception as _e_raw:                                 # noqa: BLE001
+    _RAW = None
+    _RAW_OK = False
+    print(f"[WARN] 原始层未接上：{type(_e_raw).__name__}: {_e_raw}"
+          f"（备用通道数据将不留档，但取数继续）", flush=True)
+
 
 def _sess():
     if not hasattr(_tls, "s"):
@@ -48,12 +65,36 @@ def _em_throttle():
         time.sleep(wait)
 
 
+def _raw_land(ts_code, content, days, src):
+    """把备源响应的**原样字节**落进原始层（域 `ashare_minute`），ident 带 `_bak_<src>` 前缀。
+
+    🔴 为什么必须（2026-10-18，`原始层接入` 清单第 6 条）：主源 `分钟腾讯日更.py` 已接原始层，
+    但**走备用通道的那部分数据一行留档都没有** ⇒ 备源解析口径一旦出错，那部分数据无法重放，
+    而主源的留档**盖不住**它（那是另一条 URL/另一种 JSON 结构）。
+    ident 加 `_bak_<src>` 前缀是为了**不覆盖主源同名文件**（主源 ident = 裸 `ts_code`）。
+    fail-open：写失败只告警、不阻断取数（缺口由门禁「原始层质检」与凌晨补拉兜）。
+    """
+    if not _RAW_OK or content is None or not days:
+        return
+    for d in sorted(days):
+        try:
+            _RAW.write("ashare_minute", f"{d[:4]}-{d[4:6]}-{d[6:8]}", f"{ts_code}_bak_{src}", content,
+                       url="https://proxy.finance.qq.com/ifzqgtimg/appstock/app/kline/mkline"
+                           if src == "tx" else
+                           "https://push2his.eastmoney.com/api/qt/stock/kline/get",
+                       note=f"分钟备用通道响应（src={src}；主源 = 分钟腾讯日更）")
+        except Exception as e:                             # noqa: BLE001
+            log(f"  ⚠️ 原始层写失败 {ts_code}@{d}/{src}：{type(e).__name__}: {e}（已继续取数）")
+
+
 def _tencent_m1(ts_code, dates):
     base = ts_code.split(".")[0]
     pfx = "sh" if base.startswith(("6", "9")) else "sz"
     r = _sess().get("https://proxy.finance.qq.com/ifzqgtimg/appstock/app/kline/mkline",
                     params={"param": f"{pfx}{base},m1,,800"}, timeout=20)
+    _body = r.content                                       # 原始层：先留源字节再解析
     bars = r.json().get("data", {}).get(f"{pfx}{base}", {}).get("m1") or []
+    _raw_land(ts_code, _body, {b[0][:8] for b in bars}, "tx")
     want = set(dates)
     return [(b[0][:8], b[0][8:], float(b[1]), float(b[3]), float(b[4]),
              float(b[2]), float(b[5])) for b in bars if b[0][:8] in want]
@@ -80,6 +121,7 @@ def _east_m1(ts_code, dates):
         if d8 in want:
             out.append((d8, hm, float(p[1]), float(p[3]), float(p[4]),
                         float(p[2]), float(p[5])))
+    _raw_land(ts_code, r.content, {t[0] for t in out}, "em")   # 原始层：只落**该日真有线**的
     return out
 
 
