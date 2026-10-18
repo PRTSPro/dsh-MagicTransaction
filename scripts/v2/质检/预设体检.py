@@ -15,6 +15,8 @@
 >   C 语义 —— 生产模式必须**没有**装插件能力（disabled）；开发模式必须**有**；
 >              dev 必须挂 tool-cordis + 预设作者技能目录；prod 必须有 tool-presentation
 >   D persona —— 两个前缀互不相同且各含本模式关键词；含硬边界关键词；无未注册 {{…}} 插值
+>              （白名单**从已装 DSH 探出**，不硬编码 —— 2026-10-18 事故）+ **真渲染**
+>              （把 prefix/suffix/各 section 文本喂给**本机 DSH 自己的渲染器**跑一遍）
 >   E 引用 —— 技能/文档/总纲章节存在；全仓 docs/skills 不残留已退役的预设 bundle 名
 >   F 必填 Config —— 插件自己 schema 的必填项非空（`plan-mode.section`）——
 >              2026-10-12 截图实锤：三个预设都省了 `section` ⇒ **三条预设全部激活失败**、
@@ -28,8 +30,12 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(r"E:\A-data")
@@ -69,9 +75,58 @@ TEAM_SECTION_RE = re.compile(r"^## ★ Agent team 协作.*?(?=^## |\Z)", re.M | 
 #   `blocked_by` 必须说明"只记录依赖、不驱动流程"（它不会唤醒 owner）；
 #   🔴 「不可嵌套」必须写明（实测 `TEAM_LEAD_REQUIRED` 守卫）——否则会设计出跑不起来的多级团队。
 TEAM_SECTION_NEEDS = ("blocked_by", "不可嵌套")
-# persona 模板里允许的插值变量白名单（在内置预设里实测出现过；其它变量**未验证**，
-# 一旦渲染失败是静默的 ⇒ 白名单之外一律判红）
-ALLOWED_VARS = {"cwd", "model"}
+# ── persona 模板里的插值变量：**从已装 DSH 探出注册集**（2026-10-18 改；别改回硬编码）──
+# 🔴 2026-10-18 事故（本判据当时**假绿**）：DSH 当天 07:54 升级后 `cwd` 不再被注册，而本文件
+#    当时硬编码 `ALLOWED_VARS = {"cwd","model"}` ⇒ persona.suffix 里的 `{{cwd}}` 让 dev/prod
+#    **两条预设全部起不了会话**（老板实测报错原文）：
+#      unknown prompt variable "{{cwd}}" in section "deployment:persona-suffix";
+#      registered variables: provider, model
+#    而 `预设体检.py` 照旧 PASS rc=0、门禁「预设域」全绿 —— **判据与产线脱节的典型**。
+#    ⇒ 白名单是"当前装的 harness 注册了哪些变量"的**函数**，不许硬编码：注册点来自
+#    `dsh-agent-loop` 的 `ctx.systemPrompt.variable("名", …)`。探不到（未装/结构变了）
+#    ⇒ 退回最小真集 = **fail-closed**（宁可误红，不可漏红）。
+DSH_GLOBAL = (Path(os.environ.get("APPDATA", "")) / "npm" / "node_modules"
+              / "@deepseek-ai" / "dsh")
+VARIABLE_REG_RE = re.compile(r"""systemPrompt\s*\.\s*variable\(\s*["']([A-Za-z0-9_]+)["']""")
+MIN_KNOWN_VARS = {"provider", "model"}       # 框架自身注册的（dsh-agent-loop/lib/index.js）
+_SCAN_MAX_BYTES = 256 * 1024 * 1024          # 扫描预算（本机实测 1033 文件 / 59 MB / 0.4s）
+_SCAN_MAX_FILE = 4 * 1024 * 1024
+_registered_cache: tuple[set[str], str] | None = None
+
+
+def registered_vars() -> tuple[set[str], str]:
+    """(本机已装 DSH 注册的提示词变量集, 来源说明)。缓存；探不到 ⇒ 最小真集（fail-closed）。
+
+    ⚠️ 探到时**原样采用、不与最小真集求并** —— 求并会把"未来某个版本把 `model` 删掉"
+    这种**移除**方向的变化盖住（那正是硬编码白名单的失效方向）。
+    """
+    global _registered_cache
+    if _registered_cache is not None:
+        return _registered_cache
+    base = DSH_GLOBAL / "node_modules" / "@deepseek-ai"
+    found: set[str] = set()
+    files = 0
+    budget = _SCAN_MAX_BYTES
+    try:
+        for js in sorted(base.glob("*/lib/**/*.js")):
+            try:
+                if budget <= 0 or js.stat().st_size > _SCAN_MAX_FILE:
+                    continue
+                raw = js.read_bytes()
+            except OSError:
+                continue
+            budget -= len(raw)
+            files += 1
+            found |= set(VARIABLE_REG_RE.findall(raw.decode("utf-8", "replace")))
+    except Exception as exc:                     # 目录不存在 / 权限 / 结构变化
+        _registered_cache = (set(MIN_KNOWN_VARS),
+                             f"扫描异常（{exc.__class__.__name__}）⇒ 退回最小真集")
+        return _registered_cache
+    if not found:
+        _registered_cache = (set(MIN_KNOWN_VARS), "未探到注册点 ⇒ 退回最小真集")
+    else:
+        _registered_cache = (set(found), f"扫 {files} 文件探得 {sorted(found)}")
+    return _registered_cache
 
 # 已退役的预设包/行 id：残留在文档里会让后来者照着不存在的资产干活（实测踩过："技能不存在"）
 RETIRED = ["dsh-invest-preset", "preset-invest", "invest-preset"]
@@ -97,7 +152,7 @@ class Block:
         self.order = order
         self.rows = rows          # id -> 值文本（不含 `- id:` 前的缩进）
         self.persona = persona
-        self.suffix = suffix      # persona 后缀模板（含 {{cwd}}）
+        self.suffix = suffix      # persona 后缀模板（**默认应为无插值的字面量**，见 §0.9 铁律）
         # 块标量正文（`section: |` 这类）—— **必须单独存**：行值收集会在块标量处停下
         # （否则 persona 正文会被吃进上一行的值），于是"行里有 section 正文"这件事
         # 在 rows 里是**看不见的**。2026-10-12 踩过两次：plan-mode 必填 section 的判据
@@ -179,7 +234,7 @@ def extract_block(text: str, preset_id: str) -> Block | None:
                 persona_lines.append(ln.strip())
                 i += 1
                 continue
-        # suffix 也是模板（`{{cwd}}`），单独收一行留待插值检查
+        # suffix 也是**模板**（会被 `deployment:persona-suffix` 渲染）⇒ 单独收一行留待插值检查
         ms = re.match(r"^\s+suffix: (.+?)\s*$", ln)
         if ms:
             suffix_tpl = ms.group(1).strip()
@@ -443,14 +498,16 @@ def check_personas(blocks: dict, problems: list[str]) -> tuple[int, int]:
         for kw in PERSONA_KEYWORDS.get(pid, []):
             if kw not in b.persona:
                 problems.append(f"`{pid}` persona 缺关键词「{kw}」")
-        # ⚠️ 插值检查必须覆盖 **prefix 与 suffix 两处** —— suffix 里的 `{{cwd}}` 就是模板；
-        #    只查 prefix 会漏掉"suffix 里写了个未注册变量"这种静默失败（本轮自检揪出过）
+        # ⚠️ 插值检查必须覆盖 **prefix 与 suffix 两处** —— 2026-10-18 事故正出在 suffix：
+        #    只查 prefix 会漏掉"suffix 里写了个未注册变量"，而它的后果是**整条预设起不了会话**。
+        allowed, _src = registered_vars()
         for field, txt in (("prefix", b.persona), ("suffix", b.suffix)):
             bad = set(re.findall(r"\{\{\s*([A-Za-z0-9_]+)\s*\}\}", txt))
-            unknown = bad - ALLOWED_VARS
+            unknown = bad - allowed
             if unknown:
                 problems.append(f"`{pid}` persona.{field} 含未注册插值变量 {sorted(unknown)}"
-                                f"（白名单 {sorted(ALLOWED_VARS)}；渲染失败是**静默**的）")
+                                f"（本机已装 DSH 注册的只有 {sorted(allowed)}；"
+                                f"渲染失败 ⇒ **会话起不来**，不是静默降级）")
     return lens
 
 
@@ -511,6 +568,86 @@ def check_source(text: str, problems: list[str], label: str) -> None:
         problems.extend(sub)
 
 
+# ── 真渲染判据：把本 bundle 贡献的提示词文本喂给**已装 DSH 自己的渲染器**跑一遍 ──
+# 为什么必须有它（2026-10-18 事故的机制性教训）：白名单/正则只能证明"名字在我以为的集合里"，
+# 只有真渲染能证明"**这套 harness 会接受这段文本**"。白名单看不见的还有两类：
+#   ① 畸形引用（`{{a b}}` / `{{x}`）—— 渲染器同样抛错；
+#   ② **已注册但本次装配取值为 undefined** 的变量（provider/model 取自 `context.agent?.options`，
+#      非 agent 装配下可能是 undefined ⇒ 抛 "has no value for this assembly"）。
+# 而渲染抛错 = 会话起不来，**Loader 行照样 active**（activate() 把异常吞进 record.broken）
+# ⇒ 只能靠真跑抓；这类"声明全绿、真跑就死"正是本仓反复踩的坑。
+RENDER_PROBE_JS = r"""
+const { pathToFileURL } = await import("node:url");
+const fs = await import("node:fs");
+const [modPath, payloadPath] = process.argv.slice(2);
+const { renderPrompt } = await import(pathToFileURL(modPath).href);
+const payload = JSON.parse(fs.readFileSync(payloadPath, "utf8"));
+const variables = {};
+for (const name of payload.variables) variables[name] = "probe";
+const out = [];
+for (const item of payload.items) {
+  try {
+    const text = renderPrompt({ sections: [{ name: item.name, text: item.text }], variables });
+    out.push({ name: item.name, ok: true, chars: text.length });
+  } catch (error) {
+    out.push({ name: item.name, ok: false, error: String((error && error.message) || error) });
+  }
+}
+process.stdout.write(JSON.stringify(out));
+"""
+
+
+def render_probe(items: list[tuple[str, str]]) -> tuple[list[str], str]:
+    """真渲染 items=[(名字, 文本)] → (problems, 说明)。
+
+    node 或渲染器不在 ⇒ 返回 SKIP（**不判红**：别的机器/裁剪部署不该因此假红），
+    但说明会进 facts —— 静默跳过不许伪装成"验过了"。
+    """
+    node = shutil.which("node")
+    mod = (DSH_GLOBAL / "node_modules" / "@deepseek-ai" / "dsh-system-prompt"
+           / "lib" / "index.js")
+    if not node:
+        return [], "SKIP：PATH 里没有 node"
+    if not mod.is_file():
+        return [], f"SKIP：渲染器不在（{mod}）"
+    variables, _src = registered_vars()
+    tmp = Path(tempfile.mkdtemp(prefix="preset-render-"))
+    try:
+        (tmp / "probe.mjs").write_text(RENDER_PROBE_JS, encoding="utf-8")
+        (tmp / "payload.json").write_text(json.dumps(
+            {"variables": sorted(variables),
+             "items": [{"name": n, "text": t} for n, t in items]},
+            ensure_ascii=False), encoding="utf-8")
+        proc = subprocess.run([node, str(tmp / "probe.mjs"), str(mod), str(tmp / "payload.json")],
+                              capture_output=True, timeout=120)
+        if proc.returncode != 0:
+            err = proc.stderr.decode("utf-8", "replace").strip()[:300]
+            return [f"真渲染探针自身失败（rc={proc.returncode}）：{err}"], "探针失败"
+        results = json.loads(proc.stdout.decode("utf-8", "replace"))
+    except Exception as exc:
+        return [f"真渲染探针无法执行（{exc.__class__.__name__}: {exc}）"], "探针异常"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    problems = [f"🔴 `{r['name']}` 的提示词文本**过不了本机 DSH 的渲染器**（会话起不来）："
+                f"{r['error']}" for r in results if not r.get("ok")]
+    return problems, f"真渲染 {len(results)} 段（变量 {sorted(variables)}）"
+
+
+def probe_items(blocks: dict) -> list[tuple[str, str]]:
+    """本 bundle 贡献的**全部**提示词文本（prefix / suffix / 各 `section: |` 块标量）。"""
+    items: list[tuple[str, str]] = []
+    for pid, b in sorted(blocks.items()):
+        if b.persona:
+            items.append((f"preset-{pid}:persona-prefix", b.persona))
+        if b.suffix:
+            items.append((f"preset-{pid}:persona-suffix", b.suffix))
+        for rid, scalars in sorted(b.blocks.items()):
+            for key, txt in sorted(scalars.items()):
+                if txt:
+                    items.append((f"preset-{pid}:{rid}.{key}", txt))
+    return items
+
+
 # 预设 id → 显示名。**未登记的 id 一律判红**（临时诊断预设也要登记）—— 2026-10-13 口径。
 PID_NAMES = {"dev": "开发模式", "prod": "生产模式"}
 
@@ -541,7 +678,19 @@ def self_test() -> int:
         "            config:\n              allowParallelInProgress: false", 1)))
     cases.append(("persona-shrunk", re.sub(r"(^\s+)prefix: \|\n(?:.*\n)*?\1suffix:",
                                            r"\1prefix: short\n\1suffix:", real, count=1, flags=re.M)))
-    cases.append(("persona-interp", real.replace("{{cwd}}", "{{unknown_var}}")))
+    # 2026-10-18 事故回归：suffix 里塞回 `{{cwd}}`（老板实测报错原文）必须判红。
+    # ⚠️ 修复后文件里**已无** `{{cwd}}` ⇒ 必须靠**插入**造负例，并断言 mutation 真生效
+    #    （"负例造假本身就是一类 bug" —— 2026-10-12 教训；旧写法 `replace("{{cwd}}", …)`
+    #     在修复后会退化成**空操作**，自检就假绿了）。
+    old_suffix = ("suffix: 你的工作目录以运行时上下文的 Current working directory 为准"
+                  "（本仓 = E:\\A-data）。")
+    assert real.count(old_suffix) == 2, f"persona-interp 锚点失效（找到 {real.count(old_suffix)} 处）"
+    cases.append(("persona-interp",
+                  real.replace(old_suffix, "suffix: 你的工作目录是 {{cwd}}。", 1)))
+    # 反向控制（expect-green）：`{{model}}` 是**本机真注册**的变量 ⇒ 白名单不该误红。
+    # 没有这条，把白名单写空（什么变量都判红）也能"自检全过"。
+    cases.append(("ok:persona-uses-model",
+                  real.replace(old_suffix, "suffix: 你的工作目录是 {{model}}。", 1)))
     # 2026-10-12 实测教训的负例：把 customSkillDirs 的兜底/锚点拿掉，必须被判红
     cases.append(("skilldirs-no-fallback", real.replace("} catch { return []; } })()", "} })()")))
     cases.append(("skilldirs-bundle-relative", real.replace(
@@ -608,19 +757,35 @@ def self_test() -> int:
     cases.append(("team-section-prod-altered", real.replace(
         prod_body, "mode` 可显式（省略即继承我的模式）", 1)))
 
+    def expect_red(label: str) -> bool:
+        """`good` 与 `ok:` 前缀是**反向控制**（期望不红），其余负例一律期望红。"""
+        return label != "good" and not label.startswith("ok:")
+
     for label, text in cases:
         problems: list[str] = []
         check_source(text, problems, label)
         red = len(problems) > 0
         results.append((label, red, problems[:2]))
-    ok = all((not red) if label == "good" else red for label, red, _ in results)
+    ok = all(red == expect_red(label) for label, red, _ in results)
+    # 真渲染判据也自证两向：事故原文必须抛错 / 修复后文本必须渲染得出来。
+    # （它不挂在 check_source 里 —— 每次自检只该跑一次 node；故在此单独自证。）
+    blocks, _ = load(real)
+    rp_bad, note_bad = render_probe([("事故原文 suffix", "你的工作目录是 {{cwd}}。")])
+    rp_good, note_good = render_probe(probe_items(blocks))
     print("== 预设体检 --self-test（负例必须判红）==")
     for label, red, sample in results:
-        expect = "不红" if label == "good" else "红"
-        mark = "PASS" if (red == (label != "good")) else "FAIL"
+        expect = "红" if expect_red(label) else "不红"
+        mark = "PASS" if (red == expect_red(label)) else "FAIL"
         print(f"  {mark}  {label:26s} 期望{expect} 实际{'红' if red else '不红'}"
               + (f"  例：{sample[0][:80]}" if sample else ""))
-    print(f"==> {'自检通过' if ok else '自检失败'}（{len(cases)} 例）")
+    print(f"  {'PASS' if rp_bad else 'FAIL'}  {'真渲染:事故原文':26s} 期望红 实际"
+          f"{'红' if rp_bad else '不红'}  {note_bad}"
+          + (f"  例：{rp_bad[0][:90]}" if rp_bad else ""))
+    print(f"  {'PASS' if not rp_good else 'FAIL'}  {'真渲染:修复后文本':26s} 期望不红 实际"
+          f"{'红' if rp_good else '不红'}  {note_good}"
+          + (f"  例：{rp_good[0][:90]}" if rp_good else ""))
+    ok = ok and bool(rp_bad) and not rp_good
+    print(f"==> {'自检通过' if ok else '自检失败'}（{len(cases)} 例 + 真渲染 2 例）")
     return 0 if ok else 1
 
 
@@ -679,6 +844,13 @@ def main() -> int:
     facts["team_section_chars"] = check_team_protocol(blocks, _tp)
     problems.extend(_tp)
     facts.update(check_refs(problems))
+    # 真渲染 —— 本判据的**唯一真 oracle**：白名单只证明"名字在集合里"，它证明"这套 harness
+    # 收得下这段文本"（2026-10-18 事故：白名单假绿，真渲染当场抛错）
+    rp, rp_note = render_probe(probe_items(blocks))
+    problems.extend(rp)
+    facts["render_probe"] = rp_note
+    _rv, _rv_src = registered_vars()
+    facts["registered_vars"] = {"set": sorted(_rv), "source": _rv_src}
 
     print("== 预设体检（dev 开发模式 / prod 生产模式）==")
     for pid, b in sorted(blocks.items()):
@@ -687,6 +859,8 @@ def main() -> int:
           f"prod 独有 = {sorted(set(blocks['prod'].rows) - set(blocks['dev'].rows))}")
     print(f"  协作段：dev = {facts['team_section_chars'][0]} 字符 / "
           f"prod = {facts['team_section_chars'][1]} 字符（要求逐字相同）")
+    print(f"  插值变量：{sorted(_rv)}（{_rv_src}）")
+    print(f"  真渲染：{rp_note}")
     if facts.get("retired_hits"):
         print("  已退役预设名残留：" + "; ".join(facts["retired_hits"]))
     if problems:
@@ -697,7 +871,8 @@ def main() -> int:
             print(json.dumps({"schema": 1, "ok": False, "problems": problems,
                               "facts": facts}, ensure_ascii=False))
         return 1
-    print(f"\n==> PASS：结构/差异/语义/persona/引用/必填Config {len(CONSTANT_KEYS) + 13} 条判据全过")
+    print(f"\n==> PASS：结构/差异/语义/persona/引用/必填Config {len(CONSTANT_KEYS) + 13} 条判据"
+          f" + 真渲染（{facts['render_probe']}）全过")
     if as_json:
         print(json.dumps({"schema": 1, "ok": True, "problems": [], "facts": facts},
                          ensure_ascii=False))

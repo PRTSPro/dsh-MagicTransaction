@@ -23,12 +23,17 @@ whenToUse: '当用户说「装预设/切模式/开发模式/生产模式/这个�
    （分裂就会漂移；漂移是这条链最典型的失效）。
 6. **persona 文本内联**：不写外链 —— `cordis:include` 只挂载入口列表、不检视文本文件，
    外链一失败就是**静默无人格**。改 persona 就改 YAML 里那段文本。
-7. **改完必跑判据**：`%PY% scripts\v2\质检\预设体检.py`（门禁「预设域」，含 **13 例**负例自证）——
+7. **改完必跑判据**：`%PY% scripts\v2\质检\预设体检.py`（门禁「预设域」，含 **14 例**负例/反向控制自证
+   + **真渲染 2 例**：把 persona 文本喂给**本机 DSH 自己的渲染器**跑一遍）——
    它判「两个预设的行集与值只允许差在声明过的差异上」＋ **persona 的「Agent team 协作」段必须逐字成对**
    （2026-10-16 加：散文段的漂移不会让工具矩阵变化，`check_diff`/`check_semantics` 一条都不红）；
    `--self-test` 证明判据**能红**。
 8. **不动内置预设与用户选择**：`standard`/`ptc`/`minimal`/`cordis` 一行不改；
    `agent-preset-registry` 的 `default`/`selectedDefault` 也不动。
+9. 🔴 **persona 里不写 `{{…}}` 插值**（2026-10-18 事故立的铁律）：本机 DSH 只注册
+   `provider`/`model` 两个提示词变量，**升级会改这个集合**（`cwd` 就是这么没的），
+   而渲染抛错 = **整条预设起不了会话**（不是静默降级）。要写工作目录就写**字面量**
+   （运行时上下文本来就带 `Current working directory`）。判据 = 第 7 条的真渲染。
 
 ## 1. 资产位置（改一处要核三处）
 
@@ -93,7 +98,8 @@ plugin_manager remove_bundle   target=@local/dsh-modes-preset
 | 现象 | 成因 | 处置 |
 |:--|:--|:--|
 | 新会话选不到模式 | bundle 未装 / 行非 active | §3 ①③ 先核；看 `list_plugins` 有无 `broken` 诊断 |
-| 行是 schema 但会话没人格 | persona 渲染失败（插值变量未注册 / `prefix` 非字符串） | 预设体检会判 `{{…}}` 白名单（只允许 `cwd`/`model`）；渲染失败是**静默**的 |
+| 行是 schema 但会话没人格 | persona 渲染失败（插值变量未注册 / `prefix` 非字符串） | 预设体检的**真渲染**判据会点名（把文本喂给本机 DSH 自己的渲染器）；白名单**从已装 DSH 探出**（2026-10-18 前是硬编码 ⇒ 假绿） |
+| 🔴 **升级 DSH 后** dev/prod **会话起不来**：`unknown prompt variable "{{cwd}}" in section "deployment:persona-suffix"; registered variables: provider, model` | persona 用了**升级后不再注册**的插值变量（2026-10-18 实锤：DSH 07:54 升级后只剩 `provider`/`model`，`cwd` 没了） | persona 里**不写插值**（铁律 §0.9）→ 改成字面量 → `set_bundle` 热重载 → **开新会话**；判据 = 预设体检「真渲染」（真跑会**逐字复现**这句报错） |
 | 两个模式行为越差越远 | 声明被分裂/单边改动 | `预设体检` 会红（差异集 + 值级比对）；恢复"一处两模式" |
 | 只有一侧 persona 多了/少了「Agent team 协作」段，或两侧措辞不一致 | 散文段的单边改动 —— **工具矩阵完全不变**，差异/值级比对都不会红 | 跑 `预设体检.py`：**team 段成对判据**会点名（2026-10-16 加，含 2 条单边漂移负例）；两侧同改即可 |
 | `Packages: -2` / pnpm 骂 peer deps | 与本包无关：`dsh-find-plugin@0.4.0` 与 runtime 不兼容、本就 disabled，装 bundle 时被顺带清掉 | 无需处置 |
