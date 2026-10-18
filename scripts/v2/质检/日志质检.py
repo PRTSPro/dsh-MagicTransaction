@@ -189,6 +189,15 @@ def scan(root: Path, days: int) -> dict:
                     pr = per_run.setdefault(rid, {"seqs": [], "bad": 0, "trunc": False, "n": 0})
                     pr["seqs"].append(r.get("seq"))
                     pr["n"] += 1
+                    # 🔴 2026-10-19 修：L2 的 seq 校验必须**按 (日,run) 跨段聚合** ——
+                    # 段会在 run 中途滚（实测 20261018-233231-31336-md_tools：seq1 在 seg-misc-0619、
+                    # seq2 在 seg-misc-0622）⇒ 逐文件判会把"合法的跨段 run"误判成跳号（假红）。
+                    # 聚合后重复/跳号照样能红（双写 1|1,2 必红），所以**不是放宽**。
+                    _acc = st.setdefault("seq_by_run", {}).setdefault(
+                        "%s|%s" % (d.name, rid), {"seqs": [], "files": []})
+                    _acc["seqs"].append(r.get("seq"))
+                    if f.name not in _acc["files"]:
+                        _acc["files"].append(f.name)
                     st["run_days"].setdefault(rid, set()).add(d.name)      # 同一 run 不许跨日目录
                     lvl = str(r.get("level"))
                     st.setdefault("by_level", {})
@@ -211,14 +220,16 @@ def scan(root: Path, days: int) -> dict:
                 if rid_one in per_run:
                     per_run[rid_one]["bad"] += bad
                     per_run[rid_one]["trunc"] = per_run[rid_one]["trunc"] or trunc
-            # L2：seq 必须是 1..N 的排列 —— **按 run 判**（段里有很多 run）
-            for rid, pr in per_run.items():
-                xs = [x for x in pr["seqs"] if isinstance(x, int)]
-                if xs and sorted(xs) != list(range(1, len(xs) + 1)):
-                    st["l2"].append("L2 seq 不是 1..N 的排列（重复/跳号）：run=%s in %s（n=%d, uniq=%d）"
-                                    % (rid, f.name, len(xs), len(set(xs))))
-                st["n_runs"] = st.get("n_runs", 0) + 1
+            # L2 的 seq 判据**挪到日循环之后按 (日,run) 跨段判**（2026-10-19 修，见 seq_by_run）
+            st["n_runs"] = st.get("n_runs", 0) + len(per_run)
         st["days"][d.name] = sizes
+    # L2：seq 必须是 1..N 的排列 —— **按 (日,run_id) 跨段聚合**后判（段会在 run 中途滚）
+    for _k, _acc in sorted(st.get("seq_by_run", {}).items()):
+        _xs = [x for x in _acc["seqs"] if isinstance(x, int)]
+        if _xs and sorted(_xs) != list(range(1, len(_xs) + 1)):
+            st["l2"].append("L2 seq 不是 1..N 的排列（重复/跳号）：run=%s in %s（n=%d, uniq=%d%s）"
+                            % (_k.split("|", 1)[1], "+".join(_acc["files"]), len(_xs), len(set(_xs)),
+                               "，跨 %d 段已聚合" % len(_acc["files"]) if len(_acc["files"]) > 1 else ""))
     st["l1"] = st["l1"][:20]
     st["l2"] = st["l2"][:20]
     return st
@@ -1351,6 +1362,32 @@ def self_test() -> int:
         _mf.write_bytes(_mf_backup)
         check("正例 L10：指纹放回后恢复 PASS（红不是恒红）",
               verdict(run_checks(segroot, days=1, adopted=[], with_runtime=False), "L10") == "PASS")
+        # 🔴 2026-10-19 修（本轮的真假红）：**run 跨两个段**是合法形态（段在 run 中途滚）
+        #     ⇒ L2 必须按 (日,run) 聚合判；逐文件判会报"跳号"。实测现场：
+        #     20261018-233231-31336-md_tools 的 seq1 在 seg-misc-0619、seq2 在 seg-misc-0622。
+        splitroot = tmp / "split"
+        dayS = splitroot / day9.name
+        dayS.mkdir(parents=True, exist_ok=True)
+        _srid = "%s-120000-123-split" % day9.name.replace("-", "")
+
+        def _mkrec(seq, ev):
+            return {"schema": 1, "ts": "%sT12:00:0%d.000+08:00" % (day9.name, seq), "level": "INFO",
+                    "logger": "跨段夹具", "event": ev, "msg": "x", "run_id": _srid, "pid": 900, "seq": seq}
+
+        (dayS / "seg-misc-0001.jsonl").write_text(
+            json.dumps(_mkrec(1, "run.start"), ensure_ascii=False) + "\n", encoding="utf-8")
+        (dayS / "seg-misc-0002.jsonl").write_text(
+            json.dumps(_mkrec(2, "run.finish"), ensure_ascii=False) + "\n", encoding="utf-8")
+        _r_split = run_checks(splitroot, days=1, adopted=[], with_runtime=False)
+        check("正例（本轮修复）L2：**run 跨两个段**（seq 1 | 2）必须 PASS —— 段会在 run 中途滚",
+              verdict(_r_split, "L2") == "PASS",
+              str([r["notes"][:2] for r in _r_split if r["id"] == "L2"])[:200])
+        # 反向：跨段聚合后**真的重复**（第二段又写了 seq 1）⇒ 必须红（不许把双写洗绿）
+        (dayS / "seg-misc-0002.jsonl").write_text(
+            "\n".join(json.dumps(_mkrec(s, "x" if s == 1 else "run.finish"), ensure_ascii=False)
+                      for s in (1, 2)) + "\n", encoding="utf-8")
+        check("负例 L2：跨段聚合后仍有重复 seq（1 | 1,2）必须 FAIL（聚合=口径修正，不是放宽）",
+              verdict(run_checks(splitroot, days=1, adopted=[], with_runtime=False), "L2") == "FAIL")
         _l9_note = " ".join(n for r in run_checks(segroot, days=1, adopted=[], with_runtime=False)
                              if r["id"] == "L9" for n in r["notes"])
         check("L9 人读行必须**分开报**「已封口段 / 在写段」两个数（独立验收 ③）",
