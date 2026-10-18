@@ -797,6 +797,24 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
     converge = int(nums.get("--converge", 4.0))
     if capital <= 0:
         raise BadArgs(f"--capital 须为正，得到 {capital}")
+    # 🔴 2026-10-18 修「静默 0 成交」：策略若在 CONFIG["params"] 里声明了 `capital_ref`
+    #    （名义本金 —— qty 协议没有账户态，股数只能按它折算），而用户**没显式给 --capital**、
+    #    且缺省值与之不匹配 ⇒ **必须显式警告**。
+    #    实测（etf_asset_trend）：`capital_ref=1000000` 而缺省 `--capital=100000` ⇒
+    #    每笔买入都超资金 ⇒ 成交 0 / 拒单 412，而 CLI 只报「回测完成」+0.00%，**完全看不出原因**。
+    #    策略源码里那句注释「须与回测 --capital 一致」没有任何机械守卫。
+    _cap_ref = None
+    try:      # 与上面 `_eff_bars_for_domain` **同源**（同一 loader.load）
+        from .loader import load as _load_cap_ref
+        _cap_ref = ((_load_cap_ref(strategy).config or {}).get("params") or {}).get("capital_ref")
+    except Exception:                                        # noqa: BLE001
+        _cap_ref = None
+    if (_cap_ref and "--capital" not in given
+            and abs(float(_cap_ref) - capital) > 1e-6):
+        print(f"⚠️ 该策略声明了 params.capital_ref={_cap_ref:,.0f}，但 --capital 用的是缺省 "
+              f"{capital:,.0f} ⇒ **大概率全拒单（成交 0）**。要复现该策略的历史读数请显式传 "
+              f"--capital {_cap_ref:,.0f}（qty 协议没有账户态，股数按名义本金折算）。",
+              file=sys.stderr, flush=True)
     if defer_max < 0 or converge < 1:
         raise BadArgs(f"--defer-max 须 ≥0、--converge 须 ≥1（得到 {defer_max} / {converge}）")
     # 权益反馈轮（2026-10-11）：策略声明 CONFIG["sizing_ref"] 时才生效；1 = 关闭（单轮近似口径）。
