@@ -635,6 +635,64 @@ def c4_funding(con, rep: Report) -> None:
                 f"{n} 条 / {len(series)} 只；{dist_s}；整分整秒、间隔自洽、无切换残留")
 
 
+# ---------------------------------------------------------------- C4b 资金费**点级**完整性
+
+def c4b_funding_points(con, rep: Report, *, days: int = 10) -> None:
+    """资金费**点级**完整性 —— 抓「日级全有、点级缺条」（2026-10-18 E-07）。
+
+    🔴 为什么必须单列（实测）：任何**按日**的判据都看不见这一类。
+    实测 2026-10-16：4h 结算的 **310 只标的当天只有 5 个结算点**（00/04/08/12/16），
+    **缺 20:00** —— 而"该标的×该日有 data"为真 ⇒ C3/C4/C7 全绿。
+    成因：`per_symbol_todo_days` 只按**日**补，当日一旦"有数据"水位就推进 ⇒ 缺的那一点永远不补。
+
+    判据：逐标的先求**它自己的结算间隔**（相邻 `funding_time` 的中位间隔小时数，取整到
+    {1,2,4,8}），再按「期望每天 `24/间隔` 点」比对当日实际点数；不足即计一处。
+    **今天（UTC）不计**（当日未走完，属正常）。
+    """
+    n = q1(con, "SELECT count(*) FROM funding")[0]
+    if n == 0:
+        rep.add("C4b", "资金费点级完整性", "SKIP", "funding 为空")
+        return
+    today = datetime.now(timezone.utc).date()
+    lo = today - timedelta(days=int(days))
+    # 期望点数 = **该标的近 14 天「日点数」的众数**。
+    # 🔴 为什么不用"中位结算间隔推算"（踩过两次）：交易所会改结算频率，实测
+    # `COTIUSDT` 近 120 天中位 1h 但近期实际 4h、`ONEUSDT` 14 天窗内仍有 1h 残留
+    # ⇒ 用间隔推期望会把它们误判成"每天该有 24 点"的假阳（3 只/天）。
+    # **众数**对频率切换鲁棒：一个稳定 4h 的标的，日点数众数就是 6；
+    # 而"某天少了一个点"（10-16 的 310 只 4h 标的缺 20:00）仍会被抓出来（5 ≠ 6）。
+    exp_n: dict = {}
+    for sym, m in con.execute("""
+        WITH daily AS (
+          SELECT symbol, CAST(funding_time AS DATE) d, count(*) AS n
+          FROM funding WHERE CAST(funding_time AS DATE) >= ?
+          GROUP BY 1, 2)
+        SELECT symbol, mode(n) FROM daily GROUP BY 1
+    """, [lo - timedelta(days=14)]).fetchall():
+        if m:
+            exp_n[sym] = int(m)
+    short = []
+    for sym, d, cnt in con.execute("""
+        SELECT symbol, CAST(funding_time AS DATE) d, count(*)
+        FROM funding WHERE CAST(funding_time AS DATE) >= ? AND CAST(funding_time AS DATE) < ?
+        GROUP BY 1, 2
+    """, [lo, today]).fetchall():
+        want = exp_n.get(sym)
+        if want and cnt < want:
+            short.append((sym, str(d), cnt, want))
+    if not short:
+        rep.add("C4b", "资金费点级完整性",
+                "PASS", f"近 {days} 天无「点数不足」（按逐标的结算间隔推算期望点数）")
+        return
+    by_day = Counter(d for _, d, _, _ in short)
+    ex = ", ".join(f"{s}@{d}({c}/{w})" for s, d, c, w in short[:4])
+    rep.add("C4b", "资金费点级完整性", "FAIL",
+            f"**{len(short)} 个 (标的×日) 结算点数不足**（日级判据看不见这类）；"
+            f"按日：{dict(sorted(by_day.items()))}；例：[{ex}] ⇒ "
+            f"`per_symbol_todo_days` 只按日补 ⇒ 缺的那几点永远不会回取；"
+            f"修法 = 抄 kline 的中间洞扫描（`kline_gap_days`）做点级 `funding_short_days`")
+
+
 # ---------------------------------------------------------------- C5 统计类内部一致
 
 def c5_internal(con, rep: Report) -> None:
@@ -1402,6 +1460,7 @@ def main(argv: list) -> int:
     c2_unique(con, rep)
     c3_minute_continuity(con, rep, symbols, use_baseline=use_baseline)
     c4_funding(con, rep)
+    c4b_funding_points(con, rep)   # 2026-10-18 E-07：日级判据看不见「点级缺条」
     c5_internal(con, rep)
     c6_import_log(con, rep)
     c7_coverage(con, rep)          # CD-CR-04：逐 freq 的标的覆盖（事实必须可见）
