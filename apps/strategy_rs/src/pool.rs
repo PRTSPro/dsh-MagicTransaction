@@ -43,7 +43,8 @@ strategy pool —— 股票池独立区块（ducklake_pools；2026-09-29 由 poo
                                                        导入静态池（6位码自动补后缀；# asof 注释自动取）
   strategy pool create <名> (--sql S | --sql-file F) [--desc D]
                                                        登记规则池（单条 SELECT，首列 ts_code）
-  strategy pool refresh <名>                            执行规则 SQL 重新物化（引用 biz. 时自动 ATTACH 业务库只读）
+  strategy pool refresh <名> [<名>...]                  执行规则 SQL 重新物化（引用 biz. 时自动 ATTACH 业务库只读；
+                                                       可一次给多个池 —— 月度池刷新的调用方式）
   strategy pool add <名> <代码...> [--from YYYYMMDD]    加票（缺省全区间起点）
   strategy pool rm  <名> <代码...> [--from YYYYMMDD] [--all]
                                                        除票（缺省今日起移除、保留历史；--all 整只抹除）
@@ -1544,8 +1545,46 @@ fn run(db: &str, sub: &str, args: &[String]) -> Result<Value, String> {
             )
         }
         "refresh" => {
-            let name = one(pos_exact(&[]), "refresh")?;
-            do_refresh(db, &name)
+            // 🔴 2026-10-19：**允许多名**（此前只吃 1 个）。
+            //    起因（实测）：`scripts\v2\日更机械.py` 的月度池刷新那一步传 **5 个**池名
+            //    （`b2_lowvol_800 etf_asset etf_industry etf_industry_lc etf_liquid`），
+            //    `元数据一致性.py:159-160` 传 3 个 —— 都被 `one()` 判成
+            //    `bad_args: refresh 多余参数`（rc=2）。而这一步是**唯一**刷真时点月度池的入口
+            //    ⇒ 池到期后静默归零（`池库体检` 只报"12 天后到期"，不报"没人刷"）。
+            //    口径**不变**：仍逐个执行规则 SQL 重新物化、仍 fail-closed ——
+            //    只是把"多名"这种调用方式接上（单个失败即整体 rc=1，并逐个点名，不静默）。
+            let names = pos_exact(&[]);
+            if names.is_empty() {
+                return Err(bad("refresh 缺少池名"));
+            }
+            if names.len() == 1 {
+                // 🔴 单名必须**逐位保持改前路径**（错误类 / 文案 / rc 全不变 —— 有单测钉着：
+                //    `pool::tests::rule_pool_create_refresh` 断言 bad_args 会原样透出）。
+                return do_refresh(db, &names[0]);
+            }
+            let mut out = Vec::new();
+            let mut errs = Vec::new();
+            let mut any_bad = false;
+            for n in &names {
+                match do_refresh(db, n) {
+                    Ok(v) => out.push(v),
+                    Err(e) => {
+                        // **错误类要透传**：`bad_args`（调用方式错，rc=2）不许被包成 `rejected`（rc=1）
+                        any_bad |= e.starts_with("bad_args");
+                        errs.push(format!("{n}: {e}"));
+                    }
+                }
+            }
+            if !errs.is_empty() {
+                let msg = format!(
+                    "refresh 有 {} / {} 个池失败：{}",
+                    errs.len(),
+                    names.len(),
+                    errs.join("；")
+                );
+                return Err(if any_bad { bad(msg) } else { rej(msg) });
+            }
+            Ok(json!(out))
         }
         "add" => {
             let p = pos_exact(&[]);
@@ -2395,6 +2434,59 @@ mod tests {
         )
         .unwrap_err();
         assert!(e5.starts_with("rejected:"), "{e5}");
+    }
+
+    #[test]
+    fn rule_pool_refresh_multi() {
+        // 🔴 2026-10-19 新增（缺陷：**月度池刷新从来没跑起来过**）：`日更机械.py` 的 pools phase
+        //    传 **5 个**池名、`元数据一致性.py` 传 3 个，而 CLI 原先只吃 1 个 ⇒
+        //    `bad_args: refresh 多余参数`（rc=2）⇒ 那一步永远失败 ⇒ **池静默到期**。
+        //    本用例钉三件事：① 多名能跑；② 逐个返回（数组，长度 = 名字数）；
+        //    ③ 部分失败 ⇒ 整体 rejected **且点名**；④ 单名的错误类**不被包装改变**（见下面 e_single）。
+        let d = tdir();
+        let db = db_in(&d);
+        run(&db, "init", &[]).unwrap();
+        let csv = d.join("base.csv");
+        std::fs::write(&csv, "symbol\n600000\n000001\n").unwrap();
+        run(&db, "import", &args(&["base", csv.to_str().unwrap()])).unwrap();
+        for n in ["r1", "r2"] {
+            run(
+                &db,
+                "create",
+                &args(&[
+                    n,
+                    "--sql",
+                    "SELECT ts_code FROM pool_members WHERE pool = 'base'",
+                ]),
+            )
+            .unwrap();
+        }
+        let f = run(&db, "refresh", &args(&["r1", "r2"])).unwrap();
+        assert!(f.is_array(), "多名应返回数组：{f}");
+        assert_eq!(f.as_array().unwrap().len(), 2, "{f}");
+        assert_eq!(f[0]["n"], json!(2), "{f}");
+        assert_eq!(f[1]["n"], json!(2), "{f}");
+
+        // 部分失败：点名到具体池，整体 rc=1（rejected）
+        let e = run(&db, "refresh", &args(&["r1", "nosuch"])).unwrap_err();
+        assert!(e.starts_with("rejected:") && e.contains("nosuch"), "{e}");
+        // 单名：错误类逐位不变（`bad_args` 不许被包成 `rejected` —— 它代表"调用方式错"，rc=2）
+        run(
+            &db,
+            "create",
+            &args(&["bad", "--sql", "SELECT ts_code, foo FROM pool_members"]),
+        )
+        .unwrap();
+        let e_single = run(&db, "refresh", &args(&["bad"])).unwrap_err();
+        assert!(e_single.starts_with("bad_args:"), "{e_single}");
+        let e_multi = run(&db, "refresh", &args(&["bad", "nosuch"])).unwrap_err();
+        assert!(
+            e_multi.starts_with("bad_args:"),
+            "含 bad_args 的整体失败应保持 rc=2：{e_multi}"
+        );
+        // 缺名仍是 bad_args
+        let e0 = run(&db, "refresh", &[]).unwrap_err();
+        assert!(e0.starts_with("bad_args:"), "{e0}");
     }
 
     #[test]
