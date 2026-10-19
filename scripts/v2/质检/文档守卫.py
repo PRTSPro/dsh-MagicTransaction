@@ -70,6 +70,38 @@ def eol_family(data: bytes) -> str:
     return "无"
 
 
+def eol_kind(data: bytes) -> str:
+    """行尾族**种类**（不带计数）—— 2026-10-19 起判据看它，不看 `eol_family()` 的字符串。
+
+    🔴 修复缘由（老板 2026-10-19 批）：原判据直接比 `eol_family()`，而它对**混合行尾**文件带计数 ⇒
+    该文件只要有**任何**内容编辑（正常改 20 行也会让 crlf/lf 计数各挪一点）就硬红"整篇重写风险"
+    （实测 `域演进与审查记录.md` 真实 diff 仅 +71/−18 却被判红）。**永远无法变绿的硬判据
+    会训练人忽略它** —— 与"判据必须能变红"同等重要。
+    现行口径：**种类**变才算红（CRLF↔LF↔混合↔无），混合文件另看**占比漂移**（`eol_ratio`）。
+    自证（2026-10-19）：把 `研报系统.md` 整体转 CRLF ⇒ 判红「种类变了 LF → CRLF」；还原即绿。
+    """
+    crlf = data.count(b"\r\n")
+    lf = data.count(b"\n") - crlf
+    if crlf and not lf:
+        return "CRLF"
+    if lf and not crlf:
+        return "LF"
+    if crlf and lf:
+        return "混合"
+    return "无"
+
+
+def eol_ratio(data: bytes) -> float:
+    """CRLF 行占全部行的比例（只在两侧都是"混合"时才拿来比）。"""
+    tot = data.count(b"\n")
+    return (data.count(b"\r\n") / tot) if tot else 0.0
+
+
+#: 混合行尾文件的占比容忍带（百分点）：正常内容编辑不会让 CRLF 占比挪这么多；
+#: 整篇被统一成单一族、或被临时脚本整体重写，会一步跨过去。实测本轮 905 行文档编辑只挪了 0.9pp。
+EOL_RATIO_TOL_PP = 30.0
+
+
 def changed_files() -> list[str]:
     """工作区相对 HEAD 的改动文件（含未入库的暂存）。中文名用 -z 防转义。"""
     out = b""
@@ -106,9 +138,15 @@ def guard(fix: bool, strict_trailing: bool) -> int:
                 cur = p.read_bytes()
             else:
                 problems.append(f"{rel}: BOM {head.startswith(BOM)} → {cur.startswith(BOM)}（edit/write 会静默吞 BOM）")
-        # 行尾族
-        if eol_family(head) != eol_family(cur):
-            problems.append(f"{rel}: 行尾族 {eol_family(head)} → {eol_family(cur)}（整篇重写风险）")
+        # 行尾族（2026-10-19：比**种类**；混合文件另看占比漂移 —— 见 eol_kind 的说明）
+        hk, ck = eol_kind(head), eol_kind(cur)
+        if hk != ck:
+            problems.append(f"{rel}: 行尾族种类变了 {eol_family(head)} → {eol_family(cur)}（整篇重写风险）")
+        elif hk == "混合":
+            hr, cr = eol_ratio(head) * 100, eol_ratio(cur) * 100
+            if abs(hr - cr) > EOL_RATIO_TOL_PP:
+                problems.append(f"{rel}: 混合行尾占比 {hr:.1f}% → {cr:.1f}%"
+                                f"（漂移 >{EOL_RATIO_TOL_PP:.0f}pp，疑整篇重写）")
         # 真尾随空格（LF 文件里 \r 不算）
         trail = sum(1 for ln in cur.split(b"\n")
                     if (b := ln[:-1] if ln.endswith(b"\r") else ln) != b.rstrip(b" \t") and b.strip())
