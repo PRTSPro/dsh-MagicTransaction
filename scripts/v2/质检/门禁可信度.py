@@ -130,17 +130,55 @@ def _date_of(p: Path):
         return None
 
 
+def _gate_run_files(days: int, logs_root: Path | None = None) -> list[Path]:
+    """找出近 N 天**门禁运行**的日志文件（**布局无关**）。
+
+    🔴 2026-10-18 修：原实现是 `LOGS.glob("*/*门禁*.jsonl")`，靠**文件名里有「门禁」**来认。
+    而 2026-10-18 起日志改成**分段**布局（`logs\\<日>\\seg-misc-NNNN.jsonl`，
+    见 `.agents\\docs\\日志系统.md`）⇒ 门禁的运行记录**文件名里没有「门禁」二字**
+    ⇒ 本判据一天都读不到（实证：10-18 三次门禁运行 0 条命中，事实源停在 10-17）。
+    后果不是"少几个数字"，而是 **G1 覆盖度事实上失明**：新加的门禁域永远走
+    「新域宽限，非缺陷」分支，**再也不会有人发现某个域从没跑过**（这正是本判据存在的理由）。
+
+    改法（**布局无关**，不写死任何一种命名）：
+      ① 保留原通配（老布局 / 人读日志）；
+      ② 额外纳入所有 `*.jsonl`，但用内容过滤 —— **必须真的含 `gate.domain` 事件**才算门禁运行
+         （否则会把别的命令的分段日志当成门禁运行，那是另一种假绿）。
+    """
+    cut = date.today() - timedelta(days=days)
+    out: list[Path] = []
+    seen = set()
+    _root = logs_root or LOGS
+    for pat in ("*/*门禁*.jsonl", "*/*.jsonl"):
+        for f in _root.glob(pat):
+            if f in seen:
+                continue
+            d = _date_of(f)
+            if d is None or d < cut:
+                continue
+            try:
+                if "gate.domain" not in f.read_text(encoding="utf-8", errors="replace"):
+                    continue
+            except OSError:
+                continue
+            seen.add(f)
+            out.append(f)
+    return sorted(out)
+
+
 def load_gate_history(days: int):
-    """扫 logs\\<日期>\\*门禁*.jsonl → 每次运行的 argv 与逐域 rc。"""
+    """扫近 N 天的门禁运行日志（布局无关，见 `_gate_run_files`）→ 每次运行的 argv 与逐域 rc。"""
     cut = date.today() - timedelta(days=days)
     runs = []
-    for f in LOGS.glob("*/*门禁*.jsonl"):
+    for f in _gate_run_files(days):
         d = _date_of(f)
         if d is None or d < cut:
             continue
         argv, doms, ts = None, [], None
         try:
-            m = re.match(r"(\d{8})-(\d{6})-", f.name)          # 20261014-021141-33032-门禁.jsonl
+            # 时间戳：老布局 `20261014-021141-33032-门禁.jsonl`；分段布局 `seg-misc~pXXXX-0001.jsonl`
+            # **拿不到文件名时间戳不算错**（下面仍会用 gate.domain 事件里的 ts），只是排序退化。
+            m = re.match(r"(\d{8})-(\d{6})-", f.name)
             if m:
                 ts = datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S")
             for ln in f.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -353,6 +391,31 @@ def _selftest():
         [{"name": "Y域", "entry": "y", "argv": ["y.py", "--self-test"], "why": "",
           "fast": True, "self_only": True}])
     chk("G2 只跑自检 ⇒ WARN", bool(warns), warns[0][:50] if warns else "")
+    # G1 事实源：日志**布局无关**（2026-10-18 回归）
+    #   事故形态：读法靠"文件名里有『门禁』"。10-18 起日志改成分段布局
+    #   （`seg-misc-NNNN.jsonl`）⇒ **一天都读不到**（实证 0 条命中），于是 G1 事实源冻结在旧日期，
+    #   新域永久走「新域宽限」⇒ **覆盖度事实上失明**（本判据存在的唯一理由被架空）。
+    #   这条用例保证：换布局也读得到，且**别的命令的分段日志不会被冒充成门禁运行**。
+    import tempfile as _tf
+    with _tf.TemporaryDirectory() as _td:
+        _root = Path(_td)
+        _d = (date.today() - timedelta(days=1)).isoformat()
+        (_root / _d).mkdir(parents=True)
+        # ① 老布局（文件名带"门禁"）
+        (_root / _d / "20261014-021141-33032-门禁.jsonl").write_text(
+            '{"event":"gate.domain","msg":"X域 rc=0","rc":0}\n', encoding="utf-8")
+        # ② 新布局（分段，**文件名里没有门禁**）—— 事故当天就是这种
+        (_root / _d / "seg-misc~p12345678-0001.jsonl").write_text(
+            '{"event":"gate.domain","msg":"Y域 rc=0","rc":0}\n', encoding="utf-8")
+        # ③ 干扰项：别的命令的分段日志（**不含 gate.domain**）⇒ 不许被当成门禁运行
+        (_root / _d / "seg-misc~p99999999-0001.jsonl").write_text(
+            '{"event":"run.start","data":{"argv":["别的命令.py"]}}\n', encoding="utf-8")
+        _got = {f.name for f in _gate_run_files(30, logs_root=_root)}
+        chk("G1 事实源：分段布局也读得到（2026-10-18 回归）",
+            "seg-misc~p12345678-0001.jsonl" in _got, str(sorted(_got)))
+        chk("G1 事实源：老布局仍读得到", "20261014-021141-33032-门禁.jsonl" in _got, str(sorted(_got)))
+        chk("G1 事实源：不含 gate.domain 的分段日志不被冒充",
+            "seg-misc~p99999999-0001.jsonl" not in _got, str(sorted(_got)))
     rows, fails, warns = judge_selfonly(
         [{"name": "Y域", "entry": "y", "argv": ["y.py", "--self-test"], "why": "",
           "fast": True, "self_only": True},
