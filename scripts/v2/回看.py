@@ -189,6 +189,11 @@ def ingest_dsh(log, *, since: str = "", full: bool = False, max_ops: int = 20000
            "sessions_archived": summary.get("sessions_archived"),
            "sessions_foreign": summary.get("sessions_foreign"),       # 🔴 非本工作区、被挡掉的段数
            "foreign_cwd_sample": summary.get("foreign_cwd_sample"),
+           # 格式漂移读数（2026-10-19 加护栏）：`source_format_counts` = 源目录里各格式版本的文件数。
+           # 出现比 4 更高的版本时解码器直接 rc=2（本函数上面就返回 ok:False），这里只是在健康时留痕。
+           "session_format_version": summary.get("session_format_version"),
+           "source_format_counts": summary.get("source_format_counts"),
+           "format_drift_count": summary.get("format_drift_count"),
            "sessions_new": len(sess_meta), "archive": None if dry_run else str(ARCHIVE),
            "since": since or "(水位增量)", "dry_run": dry_run, "elapsed_s": round(time.time() - t0, 1),
            "capped": max(0, n - max_ops)}
@@ -938,6 +943,27 @@ def self_test() -> int:
             check(r"⑩ 负例：非本工作区会话被挡掉（cwd=D:\other）", summ.get("sessions_foreign") == 1, str(summ)[:220])
             check(r"⑩ 正例：本工作区会话照收（cwd=E:\A-data）",
                   summ.get("sessions_archived") == 1 and summ.get("ops") == 1, str(summ)[:220])
+
+            # ⑩b 格式漂移护栏（负例）：源里出现**比 v4 更高的格式**时，解码器必须 rc=2 明确报错，
+            #     而不是"glob 匹配不到 ⇒ 归档空写、水位照推、门禁照绿"。
+            #     2026-10-19 加（DEF-20261019-03 连带项）：DSH 升级改会话格式是**发生过两次**的事
+            #     （v0→v3→v4），这条改动把"静默漏"变成"当场红"。
+            fix2 = tmp / "drift_sessions"
+            d5 = fix2 / "--E-A-data--" / "future"
+            d5.mkdir(parents=True, exist_ok=True)
+            (d5 / "session.v5.jsonl.zstd").write_bytes(b"not-a-real-frame")
+            pp2 = subprocess.run([str(_iso_py()), str(DECODER), "--root", str(fix2), "--workspace", r"E:\A-data",
+                                  "--state", str(tmp / "ops_drift.json"), "--dry-run"], capture_output=True)
+            ls2 = [json.loads(l) for l in pp2.stdout.decode("utf-8", "replace").splitlines() if l.strip()]
+            summ2 = ([x for x in ls2 if x.get("_summary")] or [{}])[-1]
+            check("⑩b 负例：v5 格式漂移被判红（rc=2 + 明确报错，不静默漏）",
+                  pp2.returncode == 2 and "格式漂移" in str(summ2.get("error", "")), str(summ2)[:240])
+            check("⑩b 正例：健康源给出格式读数（format_drift_count=0 且计数里有 v4）",
+                  isinstance(summ.get("source_format_counts"), dict)
+                  and summ.get("format_drift_count") == 0
+                  and summ.get("session_format_version") == 4
+                  and summ.get("source_format_counts", {}).get("4", 0) >= 1,
+                  str(summ.get("source_format_counts"))[:160])
         else:
             check("⑩ 工作区过滤（跳过：隔离解释器缺失）", True, "skip")
 
