@@ -551,6 +551,25 @@ def main() -> int:
         print(f"bad_args: --only {a.only!r} 未匹配任何域")
         return 2
 
+    # ---------------------------------------------------------------- 并发写方前置提示（2026-10-18 新增）
+    # **为什么加**：本门禁一次跑几分钟到十几分钟，而机械层（Windows 计划任务：日更 17:00 /
+    # 加密每小时 / 研报 22:40 / 补拉 03:30）随时可能在这段窗口里写库写盘。今晚实测踩过：
+    # 门禁 `--fast` 跑在「研报 22:40 那一轮」的窗口内 ⇒ `研报域质检` 报 R3/R5 红（两次复跑数字还在变），
+    # `日志域质检` 报 L9 孤儿 `.tmp` 红（sweep 收完就绿）—— 都是**时序假象**，
+    # 但它们在报告里与真红长得一模一样。**判据要在正确的时机跑，否则量的是噪声。**
+    # 这条只做"提示 + 记录"，不判 rc（它不改变任何域的判据；写方是谁、该不该等，仍由人/Agent 判）。
+    _busy = []
+    try:
+        sys.path.insert(0, str(ROOT / "scripts" / "v2"))
+        import 日更机械 as _mech            # noqa: PLC0415 —— 只读它的锁接口，不启动任何东西
+        for _h in _mech.lockfile_holders(exclude_key=""):
+            _busy.append(str(_h))
+    except Exception as _e:                 # noqa: BLE001 —— 前置提示失败绝不影响门禁本体
+        _busy.append(f"（锁状态读不到：{type(_e).__name__}）")
+    if _busy:
+        print("⚠️ 并发写方提示：机械层有活着的写者 —— 某些域的红可能是**时序假象**，"
+              "请先复跑该域再下结论（写方：%s）" % "；".join(_busy[:5]))
+
     rows, warned, failed = [], [], []
     for name, argv, cwd, why in picked:
         t0 = time.time()
