@@ -17,11 +17,12 @@ r"""期货域质检（ducklake_fut，Asia/Shanghai + 夜盘归下一交易日）
                         fee_mode 值域；**未核交易所参数的品种数如实报**（WARN，不当 FAIL）
     F8 原始层覆盖       fut 域原始层最新日 vs lake 水位（落后超容差 = WARN；覆盖判据在
                         「原始层质检」域里按 `原始层规则.RULES` 统一判，此处不重复造）
+    F9 口径对拍         金标必须与 Python oracle 的**内存重算逐例一致**（`期货口径对拍.py --check`）
 
 用法：
     python 期货质检.py            # 离线判据（秒级）
     python 期货质检.py --json
-    python 期货质检.py --self-test   # **负例自证**：内存库注入 8 类坏数据，判据必须逐条报红
+    python 期货质检.py --self-test   # **负例自证**：内存库注入 **13 例**坏数据（+ 6 例日历边界），判据必须逐条报红
 退出码：0 通过（含仅 WARN）/ 1 有 FAIL / 2 bad_args
 """
 from __future__ import annotations

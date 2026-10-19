@@ -128,6 +128,13 @@ def _main() -> int:
     import json
     import sys
 
+    # 🔴 GBK 控制台护栏（2026-10-19 修，已知陷阱 14 的同型复发）：人读分支要打印 ✓/✗，
+    # 而 Windows 计划任务与管道重定向下 stdout 是 cp936（不带 PYTHONIOENCODING）⇒
+    # 直接 UnicodeEncodeError 崩在打印行上，表现为「三层架构唯一自检入口 rc=1 且无结论」。
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
     r = check()
     if "--json" in sys.argv:
         print(json.dumps({"schema": 1, "cmd": "路径.check", "ok": r["ok"], "data": r}, ensure_ascii=False))

@@ -45,7 +45,13 @@ MIRROR = ROOT / ".dsh" / "skills"           # Harness 侧镜像（DSH 与 .agent
 KEY_RE = re.compile(r"^(name|description|whenToUse):\s*(.*)$")
 # 引用完整性：捕获"references 前的一整段路径"，再判是本地引用还是跨技能全路径
 REF_RE = re.compile(r"([\w\\/.:\u4e00-\u9fff\- ]*references[\\/][\w\u4e00-\u9fff\-. ]+\.md)")
-MAX_DESC = 600
+# description 预算 = **DSH 技能目录（catalog）的硬上限 500 字符**
+#（`@deepseek-ai/dsh-tool-skill` 的 DEFAULT_CATALOG_DESCRIPTION_MAX_LENGTH = 500，
+#  超出部分被截成「前 497 字 + ...」，而模型只看到 catalog ⇒ 500~600 曾是无反馈静默区；
+#  2026-10-19 收窄：当时 daily-review 572 / log-cli 526 / fut-cli 517 三例已被截断）。
+MAX_DESC = 500
+# whenToUse **不进 catalog**（同一渲染路径只取 description）⇒ 触发词必须写进 description；
+# 本阈值只防"写得失控"，不代表可发现性。
 MAX_WHEN = 600
 MAX_LINES = 120
 
@@ -96,6 +102,13 @@ def audit_skill(p: Path):
         if not m:
             continue
         k, raw = m.group(1), m.group(2).trim() if hasattr(m.group(2), "trim") else m.group(2).strip()
+        # 2026-10-19 新增：**双引号标量一律告警**（本仓约定 frontmatter 标量用单引号）。
+        # 起因：data-cli/free-source-data 的 whenToUse 用双引号，当时内容里没有 Windows 路径 ⇒
+        # _lint_scalar 的既有规则（只看转义/内层引号）**结构性地看不见**它；
+        # 一旦有人往里面加 `E:\...` 就变成 2026-09-30 那三例「加载器静默跳过、技能不存在」。
+        if raw.startswith('"') and raw.endswith('"'):
+            warns.append(f"第 {i} 行 {k}: 用了双引号标量（本仓约定单引号；双引号内含 Windows 反斜杠"
+                         "或未转义内层引号会让 YAML 解析失败、加载器静默跳过）")
         keys[k] = i
         vals[k] = raw
         errs.extend(_lint_scalar(k, raw, i))
