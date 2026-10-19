@@ -8,7 +8,13 @@
 > 正本 → `.agents/docs/CLI接口规范.md`。
 > **各域用法** → 技能：`data-cli`（数据层）/ `alpha-cli`（因子）/ `backup-cli`（备份）/
 > `investment-desk`（知识库 `kb`）/ `crypto-cli`（加密）/ `pool-cli`（股票池）/ `log-cli`（日志）。
-> **四环怎么跑** → `.agents/docs/Rust工作流与分层.md`。
+> **四环怎么跑**（**2026-10-20 起本节即正本**：原 `.agents\docs\Rust工作流与分层.md` 已并入本文并退役）：
+> ① 编辑环 `build.py check`（自动注入 `--release`，实测 0.5~0.8 秒）· ② 验证环 `build.py test --release`
+> （2026-10-19 实测全 target **484 例 / 16 个 target** —— **以命令输出为准，别抄数字**）·
+> ③ lint 门 `build.py clippy --release`（~1.2 秒）+ 格式门 `build.py fmt -- --check`（常开）·
+> ④ 交付环 `build.py build --release`（增量 6.6 秒 / no-op 0.6 秒）。
+> **dev profile 全面禁用**（碰 dev = 10~30 分钟 + 7.4 GB，`build.py` 硬性拦截 --profile dev / cargo clean /
+> CARGO_TARGET_DIR 改写）；`target/release` **永不清理**（实测 7.0 GB）；bash 里 cargo 不在 PATH ⇒ 一律走 `build.py`。
 >
 > ⚠️ **数字会过期**：「实测 421 例 / 清单 225 条」这类读数是**当时的实测值**，不是判据；
 > 要当前值就跑命令本身（`build.py test --release` 的汇总行、`alpha list --json`）。
@@ -21,7 +27,7 @@
 ### md_tools 全部子命令（build-biz / build-ind / alpha / crypto / backup / kb / lake-maintain …）+ 四环 + workspace + 冷编清单
 > 原 `AGENTS.md` L536-L696（逐字；行尾与标题包裹为本轮所加；**行号指 2026-10-18 瘦身前的 836 行版本**）
 
-### Rust 引擎速查（四环详情：.agents/docs/Rust工作流与分层.md）
+### Rust 引擎速查（四环详情见本文开头「四环怎么跑」，2026-10-20 起为本仓正本）
 
 - 判据：长期重复运行的计算/写入 → Rust（scripts/md_tools），单二进制制品模式，日更运维永不触发编译
 - 子命令（2026-09-25 起全量 CLI 化，接口契约见 .agents/docs/CLI接口规范.md）：

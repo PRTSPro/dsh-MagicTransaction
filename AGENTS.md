@@ -54,7 +54,7 @@
 | 场景 | 详情文档 |
 |:--|:--|
 | 产品愿景 / TUI 三形态 / 运维形态 / 推进顺序 | `.agents/docs/产品方向与推进.md` |
-| Rust 四环工作流 / workspace / 冷编清单 | `.agents/docs/Rust工作流与分层.md` |
+| Rust 四环工作流 / workspace / 冷编清单 | `.agents/docs/md_tools子命令速查.md`（2026-10-20 起并入） |
 | **md_tools 每个子命令（用法 + 踩坑台账）** | `.agents/docs/md_tools子命令速查.md` |
 | 关键路径 / 数据规格速查 | `.agents/docs/关键路径与数据规格.md` |
 | v2 管线配方（日更十步 / 质检 / 财务） | `.agents/docs/高频任务配方.md` |
@@ -304,7 +304,7 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4313 交易日，202
 - 🔴 **每条子命令的参数、语义与踩坑台账 → `.agents/docs/md_tools子命令速查.md`**（改动前必查，别凭印象传参）。
 - 四环（全部经 `build.py` 包装）：编辑环 `check`（0.5~0.8 秒）→ 验证环 `test --release`（**2026-10-19 实测全 target 484 例**）
   → lint 门 `clippy --release` + 格式门 `fmt -- --check` → 交付环 `build --release`（增量 6.6 秒）。
-  细节 → `.agents/docs/Rust工作流与分层.md`。
+  细节（四环实测/防呆） → `.agents/docs/md_tools子命令速查.md` 开头「四环怎么跑」。
 - **dev profile 全面禁用**：碰 dev = DuckDB C++ 冷编 10~30 分钟 + 7.4 GB —— `build.py` 硬性拦截
   （强制 `--release`、拒绝 `--profile dev`、拒绝 `cargo clean`、锁死 `CARGO_TARGET_DIR`）。
 - Cargo workspace（库根 `Cargo.toml`，**5 个成员**）：`scripts/md_tools` + `apps/sim_train_rs` + `crates/sim_core` +
