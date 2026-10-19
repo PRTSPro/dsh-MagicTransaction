@@ -34,6 +34,11 @@
           "file": "README.md",
           "pattern": "在役[^。\\n]{0,14}(个)?\\s*lake|[0-9一二三四五六七八九十]+\\s*个\\s*在役",
           "mode": "exact"
+        },
+        {
+          "file": ".agents/docs/高频任务配方.md",
+          "pattern": "在役[^。\\n]{0,14}(个)?\\s*lake|[0-9一二三四五六七八九十]+\\s*个\\s*在役",
+          "mode": "exact"
         }
       ],
       "known_legit": [
@@ -72,6 +77,10 @@
         {
           "file": ".agents/skills/data-cli/SKILL.md",
           "pattern": "门禁\\.py --fast\\`?（\\*\\*(\\d+)\\s*个域"
+        },
+        {
+          "file": ".agents/docs/日更编排.md",
+          "pattern": "门禁全量（(\\d+)\\s*域"
         }
       ],
       "history": "10-11 报告记『14/15/18/19/20/21 六种说法』；10-13 实测 34；2026-10-14 10:38 实测 36（--fast）；2026-10-19 实测 61 —— 台账自己停在 46，反把总纲的 50 报成漂移（判据先过期的实例）"
@@ -83,6 +92,10 @@
       "authority_note": "2026-10-14 实测 47 行输出 ⇒ 45 池；文档多处仍写 44（2026-10-11 值）",
       "measured": "2026-10-14",
       "claims": [
+        {
+          "file": ".agents/docs/ETF域迁移与池子系统.md",
+          "pattern": "实测 (\\d+) 池\\*\\*"
+        },
         {
           "file": ".agents/docs/关键路径与数据规格.md",
           "pattern": "在役\\s*\\d+\\s*池",
