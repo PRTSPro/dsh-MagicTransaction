@@ -40,8 +40,10 @@
   · 腾讯网关会**偶发返回 200 但没有 K 线**（节点粘性）。原先 `if not bars: continue`
     把它当"没有数据"⇒ **不计失败、不告警、rc 恒 0**，该标的那天静默不更新。
     现在空返回**重试**，仍空则抛 `EmptyResponse`；且按"该标的是否还有近期行情"分成
-    **真异常**（⇒ 计数 + 告警 + rc≠0）与 **长期无数据的死码**（单列 `no_data`，不算失败，
-    免得每天一批固定假红把告警训练成噪声 —— 见 `classify_empty`）。
+    **真异常**（⇒ 计数 + 告警 + rc≠0）、**长期无数据的死码**（单列 `no_data`）、
+    以及 **🆕 从无历史**（名录有、事实层一行都没有 ⇒ 单列 `never`，也不算失败）——
+    三桶都不许静默，见 `classify_empty`（2026-10-19 加第三桶：实测 180 只从无历史，
+    而原口径把它们**每晚算成 107 个真异常** ⇒ ⑥c 步固定 rc=1、真异常被淹）。
 
 落盘：原子 .tmp → os.replace；写后 notify_backup()。
 """
@@ -113,20 +115,32 @@ def raw_day(bars, request_day: str) -> str:
     return max(ds) if ds else request_day
 
 
-def classify_empty(codes, head: dict, cutoff: str) -> tuple[list[str], list[str]]:
-    """把"空返回"的标的分成 **(真异常, 长期没数据的死码)** —— 纯函数，`--self-test` 覆盖。
+def classify_empty(codes, head: dict, cutoff: str) -> tuple[list[str], list[str], list[str]]:
+    """把"空返回"的标的分成 **(真异常, 长期没数据的死码, 从无历史)** —— 纯函数，`--self-test` 覆盖。
 
-    为什么必须分（A-02）：空返回原先**静默跳过**，既不计失败也不告警。分成两类之后：
+    为什么必须分（A-02）：空返回原先**静默跳过**，既不计失败也不告警。分成之后：
       · 事实层里还有近期行情的码却拉不到 ⇒ **真异常**（源/网关问题）⇒ 计数 + 告警 + rc≠0；
       · 最后一条行情早于 `cutoff` 的码（退市/长期停牌）⇒ 单列 `no_data`，**不计失败** ——
-        否则每天一批固定假红，会把判据训练成被忽略（总纲 §7 明列此教训）。
-    `head` = {ts_code: "YYYY-MM-DD"}（事实层里该码最后有行情的一天）；无历史 ⇒ 按真异常。
+        否则每天一批固定假红，会把判据训练成被忽略（总纲 §7 明列此教训）；
+      · 🆕 **从无历史**（事实层里一行都没有）⇒ 单列 `never`，**也不计失败**（2026-10-19 修）：
+        实测 `etf_basic` 名录 2695 只里有 **180 只**在事实层一行都没有（抽查 `150087.SZ` =
+        `(None, 0)`），而原口径"无历史 ⇒ 按真异常"把这批**每天都算成 107 个真异常** ⇒
+        ⑥c 步每晚固定 rc=1（1177s / 1200s 上限，余量只剩 23s），**把真异常淹在噪声里**。
+    🔴 **fail-closed 那一条不许删**：`head` 整体读不到（空 dict）时"无历史"不再可信 ——
+    那可能是事实层读取失败，让全部码落进 `never` 就等于**告警全灭**。故 `head` 为空 ⇒ 一律按真异常
+    （这正是原实现把"无历史"归 real 的理由，不能因为多了个桶就丢掉）。
     """
-    real, dead = [], []
+    real, dead, never = [], [], []
+    head_ok = bool(head)
     for c in sorted(codes):
         last = str(head.get(c) or "")[:10]
-        (dead if (last and last < cutoff) else real).append(c)
-    return real, dead
+        if not last:
+            (never if head_ok else real).append(c)
+        elif last < cutoff:
+            dead.append(c)
+        else:
+            real.append(c)
+    return real, dead, never
 
 
 def _raw_land(ts_code, fq, start, end, count, content, bars) -> None:
@@ -377,8 +391,9 @@ def main() -> int:
     # 🔴 空返回**必须分类**（A-02）：有近期行情却拉不到 = 真异常（计失败 ⇒ rc≠0）；
     # 长期无数据的死码单列，免得每天一批固定假红（见 classify_empty 的 docstring）。
     empty_cutoff = time.strftime("%Y-%m-%d", time.localtime(time.time() - NO_DATA_DAYS * 86400))
-    empty_real, empty_dead = classify_empty({c for c, _, _ in empties},
-                                            {k: v[0] for k, v in head.items()}, empty_cutoff)
+    empty_real, empty_dead, empty_never = classify_empty({c for c, _, _ in empties},
+                                                          {k: v[0] for k, v in head.items()},
+                                                          empty_cutoff)
     # 回看起点比近端窗口更早 ⇒ 补一次区间拉取（罕见：--since 超过 ~1 年）
     older = [c for c, b in pulled.items() if b and b[0][0] > start]
     if older:
@@ -400,13 +415,16 @@ def main() -> int:
     if not a.no_factor:
         print(f"  ...拉取完成：bfq {len(pulled)} 只 / qfq {len(qfq_map)} 只 / 失败 {n_fail_codes} 只"
               f" / 空返回 {n_empty_codes} 只（真异常 {len(empty_real)} / 长期无数据 "
-              f"{len(empty_dead)}）")
+              f"{len(empty_dead)} / 从无历史 {len(empty_never)}）")
     if empty_real:
         print(f"  ⚠️ 空返回**真异常** {len(empty_real)} 只（源侧给了 200 但没 K 线，已重试）："
               f"{empty_real[:10]} —— 该标的当日不更新，按失败计入 rc")
     if empty_dead:
         print(f"  注：空返回里 {len(empty_dead)} 只最后行情早于 {empty_cutoff}（退市/长期停牌），"
               f"单列不算失败：{empty_dead[:10]}")
+    if empty_never:
+        print(f"  注：空返回里 {len(empty_never)} 只在事实层**从无历史**（名录有、行情一行都没有），"
+              f"单列不算失败：{empty_never[:10]}")
 
     events = {}
     for code, bars in pulled.items():
@@ -570,7 +588,8 @@ def main() -> int:
     ledger = day_ledger(con, glob, start, time.strftime("%Y-%m-%d"))
     print(f"完成：新增 {added:,} 行 / 覆盖 {replaced:,} 行 / 因子修正 {fixes:,} 行（{n_need} 起事件）| "
           f"事实层最新日 {latest} | 失败标的 {n_fail_codes} | 空返回 {n_empty_codes}"
-          f"（真异常 {len(empty_real)} / 长期无数据 {len(empty_dead)}） | 窗口内断裂点 {broken} | "
+          f"（真异常 {len(empty_real)} / 长期无数据 {len(empty_dead)} / 从无历史 "
+          f"{len(empty_never)}） | 窗口内断裂点 {broken} | "
           f"用时 {time.time() - t0:.0f}s")
     if fails:
         print("失败样例：", fails[:5])
@@ -592,7 +611,7 @@ def main() -> int:
             "events_applied": n_need, "rows_fixed": fixes,
             "failed_symbols": n_fail_codes, "fails": fails[:20], "latest": str(latest),
             "empty_symbols": n_empty_codes, "empty_anomaly": empty_real[:20],
-            "empty_no_data": empty_dead[:20], "empties": empties[:20],
+            "empty_no_data": empty_dead[:20], "empty_never": empty_never[:20], "empties": empties[:20],
             "raw_layer": {"domain": "etf", "root": str(RAW_ROOT / "etf"), "ok": _RAW_OK,
                           "enabled": bool(_RAW_OK and not DRY[0]), "err": _RAW_ERR},
             "broken_points": broken, "ledger": ledger, "seconds": round(time.time() - t0, 1),
@@ -683,11 +702,15 @@ def _self_test() -> int:
         globals()["sess"] = real_sess
         PAUSE[0] = real_pause
 
-    # ③ 空返回分类：有近期行情 ⇒ 真异常；长期无数据 ⇒ 单列；无历史 ⇒ 真异常
-    real, dead = classify_empty(["AAA", "BBB", "CCC"],
-                                {"AAA": "2026-10-16", "BBB": "2020-01-01"}, "2026-09-18")
-    ck(f"③ 空返回分类 real={real} / no_data={dead}",
-       real == ["AAA", "CCC"] and dead == ["BBB"])
+    # ③ 空返回分类：有近期行情 ⇒ 真异常；长期无数据 ⇒ 单列；**从无历史 ⇒ 单列**；
+    #    但 `head` 整体读不到 ⇒ 一律真异常（fail-closed：那可能是事实层读取失败）
+    real, dead, never = classify_empty(["AAA", "BBB", "CCC"],
+                                       {"AAA": "2026-10-16", "BBB": "2020-01-01"}, "2026-09-18")
+    ck(f"③ 空返回分类 real={real} / no_data={dead} / never={never}",
+       real == ["AAA"] and dead == ["BBB"] and never == ["CCC"])
+    real2, dead2, never2 = classify_empty(["AAA", "BBB"], {}, "2026-09-18")
+    ck(f"③b head 读不到 ⇒ **不许**落进 never（fail-closed）real={real2} / never={never2}",
+       sorted(real2) == ["AAA", "BBB"] and never2 == [])
     print("自检：" + ("PASS" if ok else "FAIL"))
     return 0 if ok else 1
 
