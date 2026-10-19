@@ -37,6 +37,23 @@ import sys
 BT = chr(96)                                   # 反引号（归档 md 的格式要与既有文件逐字一致）
 CST = datetime.timezone(datetime.timedelta(hours=8))
 
+# 🔴 会话文件格式版本（2026-10-19 加护栏，缺陷单 DEF-20261019-03 连带项）：本解码器只认 v4。
+# DSH 升级会把格式号 +1（v0 → v3 → v4 都实际发生过）⇒ 下面的 glob 会**静默匹配不到任何文件**：
+# 归档照常写、水位照常推进、门禁照绿，而"内容是空的"只有人眼能发现。
+# 判据 = main() 里的格式漂移护栏：源里有会话文件、但全是更高版本 ⇒ **rc=2 明确报错**，不静默。
+SESSION_FORMAT_VERSION = 4
+
+
+def _session_format_version(path: str) -> int:
+    """认会话文件名里的格式号：`session.jsonl.zstd`→0，`session.v4.jsonl.zstd`→4，不认识→-1。"""
+    name = os.path.basename(path)
+    if name == "session.jsonl.zstd":
+        return 0
+    if name.startswith("session.v") and name.endswith(".jsonl.zstd"):
+        mid = name[len("session.v"):-len(".jsonl.zstd")]
+        return int(mid) if mid.isdigit() else -1
+    return -1
+
 # 🔴 **stdout 一律 UTF-8**（2026-10-13 接续轮修的真 bug）：本脚本往 stdout 吐 NDJSON，
 #    内含 `✓` 这类非 GBK 字符；而 Windows 下以子进程（`回看.py ingest`）拉起时 stdout 默认是
 #    **cp936(GBK)** ⇒ `print(...)` 直接 `UnicodeEncodeError: 'gbk' codec can't encode character
@@ -348,8 +365,28 @@ def main() -> int:
                              ensure_ascii=False), flush=True)
             return 1
     files = sorted(glob.glob(os.path.join(base, "*", "session.v4.jsonl.zstd")), key=os.path.getmtime)
+    # 🔴 格式漂移护栏（2026-10-19）：见文件头 SESSION_FORMAT_VERSION 的说明。
+    # 分类统计源目录里的会话文件；**出现比 v4 更高的格式号就判红** ——
+    # 因为"/archive 照写、水位照推"的静默漏，只能靠这条判据发现。
+    _all_logs = glob.glob(os.path.join(base, "*", "session*.jsonl.zstd"))
+    _fmt_counts: dict = collections.Counter()
+    _drift: list = []
+    for _p in _all_logs:
+        _v = _session_format_version(_p)
+        _fmt_counts[_v] += 1
+        if _v > SESSION_FORMAT_VERSION:
+            _drift.append({"file": os.path.relpath(_p, base), "version": _v})
     if a.limit_sessions:
         files = files[-a.limit_sessions:]
+    if _drift:
+        print(json.dumps({"_summary": True, "error": "会话格式漂移：源目录里有 v%d 以上版本的会话文件" % SESSION_FORMAT_VERSION,
+                          "source": base, "format_counts": {str(k): v for k, v in sorted(_fmt_counts.items())},
+                          "drifted": _drift[:10], "drifted_total": len(_drift),
+                          "matched_v%d" % SESSION_FORMAT_VERSION: len(files),
+                          "hint": "DSH 升级改了会话格式 ⇒ 先更新 scripts\\v2\\_dsh解码.py 再跑，"
+                                  "别让归档静默变空（水位会照常推进，事后拿不回）"},
+                         ensure_ascii=False), flush=True)
+        return 2
 
     arc_state_path = os.path.join(a.archive, "状态.json")
     arc = {"last_run": None, "sessions": {}}
@@ -444,6 +481,9 @@ def main() -> int:
         wrote.append(("state", atomic_json(
             a.state, {"dsh": ops_state, "updated": datetime.datetime.now(CST).isoformat(timespec="seconds")})))
     print(json.dumps({"_summary": True, "workspace": a.workspace, "source": base,
+                      "session_format_version": SESSION_FORMAT_VERSION,
+                      "source_format_counts": {str(k): v for k, v in sorted(_fmt_counts.items())},
+                      "format_drift_count": 0,
                       "sessions_total": len(files), "sessions_skipped": n_skip, "sessions_archived": n_arch,
                       "sessions_foreign": n_foreign, "foreign_cwd_sample": foreign[:5],
                       "ops": n_ops, "per_session": per_session, "dry_run": a.dry_run,
