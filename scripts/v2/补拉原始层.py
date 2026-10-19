@@ -52,6 +52,13 @@ import 原始层规则 as RULES      # noqa: E402
 
 SUBCMDS = sorted(RULES.BACKFILL)
 
+#: 🔴 2026-10-19：**"缺 N 天"这个词对不同域含义不同** —— 这几个域的原始层 ident **不带日期**、
+#: 不按日目录组织，所以"缺 N 天"= 那 N 天**没拉**（上线前 / 未接日更 / 源侧发布延迟），
+#: **不等于"拉了又丢、补拉能追回"**。它们的真实缺口要看**逐数据集**的覆盖判据
+#: （`原始层质检.py --only eastmoney.<ds>`）：实测四族全是"缺 0 天"。
+#: 加这个集只影响**输出措辞**（给那一行加提示），不改任何判据与行为。
+_NO_DAILY_PUSH = {"eastmoney"}
+
 #: 🔴 UTF-8 兜底（2026-10-17 补，与 `日更机械.py::_force_utf8` 同款）：凌晨 03:30 的计划任务
 #: **不带** `PYTHONIOENCODING`，stdout 是 cp936 ⇒ 打印 `✓/✗/⏱` 会 `UnicodeEncodeError`
 #: 把"报告"变成"崩溃"（2026-10-15 实测过同族事故：排队提示撞 GBK）。
@@ -187,9 +194,18 @@ def run_domain(domain: str, *, lookback: int | None, dry_run: bool,
                  "note": cfg.get("note", ""),
                  "never_backfill": RULES.NEVER_BACKFILL.get(domain, "")}
     if domain in DAY_KEYED:
+        # 🔴 2026-10-19 修（**实测踩到**）：这句话原先只报"缺 N 天"，而**不同域的"缺"含义不同**，
+        #    读的人（包括我）会把它当成"拉了但丢了，补拉能追回" —— 对 eastmoney 就不是：
+        #      · eastmoney 的 ident **不带日期**（`valuation` / `margin` / …），原始层不按日目录组织，
+        #        `coverage_gap` 数的是"最近 N 天里有**几天落过文件**"；
+        #      · 所以"缺 22 天"= 那 22 天**没拉**（上线前 + 未接日更 + 源侧发布延迟），
+        #        不是"拉过又丢"；**逐数据集看是"缺 0 天"**（`原始层质检 --only eastmoney.<ds>` 全 ✓）。
+        #    ⇒ 把口径写进那一行，避免"域级覆盖率"被当成"可补的缺口"。
+        _hint = "（'缺'= 该日无原始层文件；**不等于可补**：未接日更/上线前/源侧发布延迟都算在内）" \
+            if domain in _NO_DAILY_PUSH else ""
         _log(f"--- {domain}：回看 {n} 天 / 原始层覆盖 {n_have} 天 / 缺 {len(miss)} 天"
              + (f"（{miss[0]}~{miss[-1]}）" if miss else "")
-             + f"｜现 {n_files0} 份文件")
+             + f"｜现 {n_files0} 份文件" + _hint)
     else:
         # 非按日域：只报文件数（日期维度对它不适用，别给误导读数）
         _log(f"--- {domain}：按批/期组织，日期维度不适用｜现 {n_files0} 份文件 / "
