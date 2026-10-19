@@ -68,6 +68,7 @@
 | 工作区目录 / 命名 / 存放边界细则 | `.agents/docs/文件与工作区约定.md` |
 | sim_train 迁移进度 / 契约映射（Python→Rust） | `.agents/docs/sim_train迁Rust契约映射.md` |
 | 回测产物规范（策略层，参照 CHESHI 规则） | `.agents/docs/回测产物规范.md` |
+| **策略层契约 + 风控**（OrderIntent/Fill/AccountSnapshot 三凭证 · 限额与急停 · P0/P2 状态） | `.agents/docs/策略层契约.md` + `scripts\v2\策略契约\`（`契约校验.py --self-test` 28 例） |
 | **对拍验收**（改动配可证伪的对拍 / 四种形式判据 / 留痕与例外登记） | `.agents/docs/对拍规范.md` |
 | 备份 / 灾备 / 快照 / 恢复演练 / 保留与删除窗口 | `.agents/docs/备份体系.md` |
 | **每日复盘**（自我审查 + 收尾 + 机制迭代 · 九节判断篇 + 改进台账） | `.agents/docs/复盘日报.md` + `.agents/docs/日更编排.md` |
@@ -355,6 +356,12 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4313 交易日，202
   （含 .rs/.py/.md/.json）一律用 `edit`/`write` 工具或 Python 二进制模式**，**不要**用
   `Get-Content|Set-Content` / `Out-File` / `Add-Content` 往返。
   **收尾自检**：改动过的文本文件里 grep 乱码特征字 `锛|鈥|鍙|鏄|浠`，命中即还原重做。
+- **★ 长任务分前后台（老板 2026-10-19 定，所有会话都要照做）**：**预计 >5min 的一律后台跑**，
+  5min 以内前台直接跑。后台 = `pwsh run_in_background`（拿 job id，`job_output` 收）/ `workflow run_in_background` /
+  `subagent`·`spawn_teammate`（异步，完成会通知）；⚠️ `ops_bash` **无后台能力**，长活别用它硬扛。
+  **≥5min 的典型活**：冷编 / `build.py build` 全量 / `test --release` 全 target（~484 例）/ 亿级行扫描 /
+  `门禁.py` 不带 `--fast` / 日更全序列 / 深度审查；**估不准就按后台走**。后台作业必须
+  **记 job id + 交付前全部 `job_output` 收完**（**禁止 sleep 轮询**、禁止"起了就不管"），前台只留给秒级~分钟级命令。
 - 完整建设过程存档：`D:\CHESHI\工作区\分钟库建设\`（历史，只读）；
   v1 退役备份 `E:\A-data_backup\v1_退役_20260922\`
 
