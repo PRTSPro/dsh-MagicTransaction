@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-r"""筹码分布（CYQ）—— 移动成本分布 + 集中度/获利盘/穿透率，落 `parquet_v2\cyq`。
+r"""筹码分布（CYQ）—— 移动成本分布 + 集中度/获利盘/穿透率，落 `D:/A-data/fact/cyq`。
 
 ## 来源与移植说明（2026-10-12）
 
@@ -253,7 +253,7 @@ def load_rows(con, code: str, start: str, end: str) -> tuple[list[dict], dict]:
 
 
 def land_code(code: str, metrics: list[dict], root: str) -> str:
-    """落 `parquet_v2\\cyq\\<code>.parquet`（**原子写**：.tmp → os.replace）。
+    """落 `D:/A-data/fact/cyq\\<code>.parquet`（**原子写**：.tmp → os.replace）。
 
     为什么按标的分文件：逐标的幂等（重算某只只覆盖它自己的文件，不需要读改写整份大表），
     消费者用 `read_parquet('.../cyq/*.parquet')` 一次读全。

@@ -46,7 +46,7 @@ KNOWN_STATES = ("open", "accepted", "known")
 #: 判据：老板 2026-10-13 的规则 3b 管的是"**进 DuckLake 的数据**必须先落原始层"；
 #: 下列域不进任何 lake ⇒ 不在该规则适用范围内（它们若仍落了原始层，属**额外保护**，不构成缺口）。
 RAW_DOMAIN_EXEMPT = {
-    "news": "快讯（财联社/东财/新浪 7×24）只落 parquet_v2\\news 事实层、不进任何 lake "
+    "news": "快讯（财联社/东财/新浪 7×24）只落 D:/A-data/fact/news 事实层、不进任何 lake "
             "⇒ 不在 3b 规则适用范围内；快讯日更.py 仍会落原始层（额外保护），但不纳入 RW-1 逐日判据",
 }
 

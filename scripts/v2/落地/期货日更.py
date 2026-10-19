@@ -255,7 +255,7 @@ def discover(con, s, *, now: datetime) -> dict:
         # 原先只建了 `raw_scope(...)` 上下文、**没绑定 sink、也没传给 `em_list`**
         # ⇒ 缓冲永远空 ⇒ 原始层**一份都不落**（"接线在、实际不落"的典型）。
         # 对照同文件的 K 线路径：`FS.sina_daily(..., sink=sink.feed)` 才是对的写法。
-        # 判据：跑 `--refresh-contracts` 后 `parquet_v2\raw\fut\<日>\contracts_<market>.gz`
+        # 判据：跑 `--refresh-contracts` 后 `D:/A-data/raw/fut\<日>\contracts_<market>.gz`
         # 必须出现，且 `_index\<日>.idx.jsonl` 里能查到 ident（RW-2 逐字节 sha256 会核）。
         with raw_scope(None, domain="fut", day=now.strftime("%Y%m%d"),
                        ident=f"contracts_{market}",

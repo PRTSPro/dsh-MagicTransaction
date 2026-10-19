@@ -7,7 +7,7 @@ r"""研报日更（东财研报中心 → ducklake_rep + rep_md\ 正文存档）
    `E:\A-data\rep_md\<YYYY>\<YYYY-MM-DD>\<rep_id>.md` + 当日 `_index.md`（**持久层、AI 可读**）；
 3. **账本**：`rep_import_log` 记源声明量 vs 实存、md 成功/无文本层/失败、请求数、耗时（幂等重跑）；
 4. **索引**：`rep_md_index` 记每篇 md 的路径/字符数/页数/引擎/状态/指纹；
-5. **原始层**（2026-10-13 接入）：`parquet_v2\raw\rep\<pub_date>\rep_<pub_date>_q<Q>.gz` ——
+5. **原始层**（2026-10-13 接入）：`D:/A-data/raw/rep\<pub_date>\rep_<pub_date>_q<Q>.gz` ——
    把东财 `reportapi` 每次响应的**源原样字节**留一份（按 qType 分文件，同 qType 的多页合并成
    一个 JSON 数组）。与 `rep_master.raw_json`（记录级，49 键）**并存**，职责不同，见下方注释。
 
@@ -117,7 +117,7 @@ def throttle(sec: float) -> None:
 #    用什么 ident、用什么 note 形态）。差异表见该模块 docstring；
 #    逐字节对拍夹具（旧实现 vs 现实现）见 `工作区\架构审查_20261018\原始层对拍\对拍原始层.py`。
 #
-# 存储：`parquet_v2\raw\rep\<YYYY-MM-DD>\rep_<YYYY-MM-DD>_q<Q>.gz`
+# 存储：`D:/A-data/raw/rep\<YYYY-MM-DD>\rep_<YYYY-MM-DD>_q<Q>.gz`
 #   · **按 qType 分文件**（0 个股 / 1 行业 / 2 策略·宏观·晨会）：三者是**独立的翻页作用域**
 #     （各自的 hits/TotalPage），合一份会让"某类翻页失败"污染另两类的完整性判读；
 #   · 一天内**同一 qType 的全部页合并成一个 JSON 数组** `[页1,页2,…]`——分页不合并会互相覆盖、

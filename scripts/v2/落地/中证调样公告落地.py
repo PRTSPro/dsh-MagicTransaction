@@ -33,7 +33,7 @@
 2. **规则 SQL 快照**(`--no-rules` 可关) —— 这是**真缺口**:
    池的"真时点成分"由 `ducklake_pools.pools.rule_sql` 决定,**SQL 一改,历史成分就变**
    (2026-10-09 csi300_pit 就改过一次),而 SQL 本身原先**没有任何版本留痕**。
-   落点 `parquet_v2/raw/pool/<该池 updated_at 的自然日>/rules_<池名>.gz`,
+   落点 `D:/A-data/raw/pool/<该池 updated_at 的自然日>/rules_<池名>.gz`,
    每行内容恒等于 `pools.rule_sql` 的 UTF-8 字节。
    ⚠️ **幂等键含 `updated_at` 的自然日** ⇒ SQL 改了会**新增一份**而不是覆盖旧的那份
    (`原始层.write` 对同一天同标识是覆盖语义,见其模块注释);SQL 被改回原样时

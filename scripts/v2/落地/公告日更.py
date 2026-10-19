@@ -20,7 +20,7 @@ r"""
     E:\A-data\ann_md\<YYYY>\<YYYY-MM-DD>\_index.md     当日索引(AI 读一天的入口)
 
 原始层(2026-10-13 接入;**每个 HTTP 响应都留一份源原样字节**,见 scripts\v2\原始层.py):
-    E:\A-data\parquet_v2\raw\ann\<YYYY-MM-DD>\ann_<YYYY-MM-DD>.gz
+    D:/A-data/raw/ann\<YYYY-MM-DD>\ann_<YYYY-MM-DD>.gz
     → 一天一份;当日**全部页合并成一个 JSON 数组** `[页1,页2,…]`(分页不合并会互相覆盖、静默丢页)
     → 落盘失败**不阻断取数**(告警 + 计数),缺口由门禁 RW-1 与凌晨补拉任务兜住
     → PDF 正文不进原始层(ann_md\ 已是正文持久层;raw 只存 JSON 响应)
@@ -283,7 +283,7 @@ def log(msg: str) -> None:
 #    `raw_failed`，链路照跑；缺口由门禁判据（质检\原始层质检.py 的 RW-1/RW-3）与凌晨
 #    补拉任务（scripts\v2\补拉原始层.py）兜住。
 #
-# 文件 = `parquet_v2\raw\ann\<YYYY-MM-DD>\ann_<YYYY-MM-DD>.gz`，**一天一份**：
+# 文件 = `D:/A-data/raw/ann\<YYYY-MM-DD>\ann_<YYYY-MM-DD>.gz`，**一天一份**：
 #   · 一天内的全部页（含按 plate 分流的三段扫描）合并成**一个 JSON 数组** `[页1,页2,…]`
 #     —— 分页不合并会**互相覆盖、静默丢第一页**（2026-10-13 实测，与加密域同因）；
 #   · 名字取**源分组日 `ann_date`**（不是 `pub_date`）—— 与 `ann_master` 的入库日同口径，

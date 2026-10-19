@@ -134,7 +134,7 @@ EXPECT_WIN_TASKS = {
     #    `scripts\v2\安装编排任务.ps1 -PoolsProbe`（需提权执行）。
     "A-data backup auto": None,
     # 🆕 2026-10-15（老板批 a）：原始层大域单列 `raw` 档 ⇒ **每周**跑一次。
-    #    为什么必须核：主档（light/full）**跳过** `parquet_v2/raw/{ashare_minute,crypto}`
+    #    为什么必须核：主档（light/full）**跳过** `D:/A-data/raw/{ashare_minute,crypto}`
     #    ⇒ 若这个任务丢了，**原始层就完全没有备份**，而源侧窗口极短（腾讯 m1 ~3.3 日）
     #    ⇒ 不可再生 ⇒ 这是"静默失去备份"的典型形态（质检只读在役数据，看不出来）。
     "A-data backup raw": "--tier raw",

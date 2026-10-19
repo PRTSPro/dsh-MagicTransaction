@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""ETF 日更（拉取职责，Python 允许）—— 腾讯 fqkline（bfq 价量 + qfq 复权）→ E:/A-data/parquet_v2/etf
+"""ETF 日更（拉取职责，Python 允许）—— 腾讯 fqkline（bfq 价量 + qfq 复权）→ D:/A-data/fact/etf
 
 用法：
   python ETF日更.py --days 30                # 每只票回看 30 个自然日（默认）

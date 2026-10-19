@@ -3,7 +3,7 @@
 T3b · 落地_复权因子xdxr(免费源自算)
 ====================================
 代理到期后的复权因子链路:通达信 xdxr 除权除息事件(实测协议完好,bars 失效不影响)
-→ 标准公式自算日因子 → parquet_v2/adj_factor/<年>.parquet 追加。
+→ 标准公式自算日因子 → D:/A-data/fact/adj_factor/<年>.parquet 追加。
 
 公式:除权参考价 = (前收 − 每股分红 + 配股价×配股率) / (1 + 送转率 + 配股率)
      当日因子 = 前日因子 × 前收 / 除权参考价(仅在除权日跳变,其余日不变)
@@ -984,7 +984,7 @@ def main():
                     help="离线自检（取数失败语义/事件口径/并集写入；不连网、不连库、不碰生产目录）")
     ap.add_argument("--校准", action="store_true")
     ap.add_argument("--落地事件", action="store_true",
-                    help="把 xdxr 除权除息明细落成事件表（parquet_v2/xdxr/），供会计层消费")
+                    help="把 xdxr 除权除息明细落成事件表（D:/A-data/fact/xdxr/），供会计层消费")
     ap.add_argument("--重算自",
                     help="从该交易日(YYYYMMDD,含)重算因子 —— 修「前收缺失导致的常量携带」；缺省只算基线之后的新日")
     ap.add_argument("--限", type=int, default=0, help="只处理前 N 只（测试用，0=全部）")

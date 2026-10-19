@@ -2,7 +2,7 @@
 """
 T3 · 落地_复权因子
 ===================
-全库复权因子拉取(tushare adj_factor)→ parquet_v2/adj_factor/<YYYY>.parquet
+全库复权因子拉取(tushare adj_factor)→ D:/A-data/fact/adj_factor/<YYYY>.parquet
 (年文件,合并去重 + 原子写;全局限速 + 分钟级限频退避)
 
 用法:

@@ -1350,7 +1350,7 @@ def case_FP07_grown_not_a_rewrite() -> list:
 def case_ETF_CA_events() -> list:
     """ETF-CA-01：ETF 公司行为事件表 —— 份额折算/分红必须从复权因子阶跃派生且价值连续。
 
-    背景（2026-10-11）：ETF 双视图下撮合走**原始价**，而 A 股事件表 parquet_v2/xdxr **不含 ETF**
+    背景（2026-10-11）：ETF 双视图下撮合走**原始价**，而 A 股事件表 D:/A-data/fact/xdxr **不含 ETF**
     ⇒ 份额折算/分红当日持仓市值凭空跳空（实测 588200.SH 2026-07-21 原始价 3.539→1.349 = −61.9%，
     而当日真实收益 +14.3%；513100.SH 2022-01-14 k=5.0）—— 一个 8 只 ETF 的组合 10.7 年
     **少算约 130pct 累计收益**。本用例把「事实层复权因子阶跃 → 事件表」的关系钉住：
@@ -1390,7 +1390,7 @@ def case_ETF_CA_events() -> list:
             ok3, det3 = int(n) == len(df) and int(nc) == df.ts_code.nunique(), f"落盘 rows={n} codes={nc}"
         finally:
             con.close()
-    res.append(("ETF-CA-01 产物已落盘且行数一致（parquet_v2/etf/etf_ca.parquet）", ok3, det3))
+    res.append(("ETF-CA-01 产物已落盘且行数一致（D:/A-data/fact/etf/etf_ca.parquet）", ok3, det3))
     return res
 
 #: 🔴 TE-01（2026-10-11 全项目深度review，high）：回归网**覆盖清单** ——

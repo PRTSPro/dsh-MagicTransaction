@@ -18,7 +18,7 @@
 
 原始层(2026-10-13 老板指示:进 lake 的数据必须先落源原样字节)
 ================================================================
-- 落点 `parquet_v2/raw/gpcw/<报告期>/gpcw<报告期>.gz`(如 `raw/gpcw/2026-06-30/gpcw20260630.gz`),
+- 落点 `D:/A-data/raw/gpcw/<报告期>/gpcw<报告期>.gz`(如 `raw/gpcw/2026-06-30/gpcw20260630.gz`),
   载荷 = **下载到的 zip 原样字节**(gzip 只是容器,无损)。
   ⚠️ **gpcw 的"日期"是报告期**(`20260630`),不是运行日 ⇒ 目录用**期**(`原始层._day()` 会把它
   规范化成 `2026-06-30`),标识用 `gpcw<期>` —— 这样 `原始层.read("gpcw","20260630","gpcw20260630")`
@@ -58,7 +58,7 @@ from _原始层助手 import set_raw, raw_state                              # n
 # 旧 financial.duckdb 保留作回滚（ADATA_DB_MODE=legacy 可一键切回）
 FIN_DIR = LAKES["fin"].catalog.parent
 FDB = LAKES["fin"].legacy
-# ⚠️ 老下载目录 = **过渡期缓存**（2026-10-13 起真相在原始层 `parquet_v2\raw\gpcw\`）：
+# ⚠️ 老下载目录 = **过渡期缓存**（2026-10-13 起真相在原始层 `D:/A-data/raw/gpcw\`）：
 #    原始层没有、这里有时，当作"已下载"复用并**顺手补录进原始层**（见 `_ensure_state_zip`）。
 #    双写观察期内两边并存；何时可删见 工作区\原始层_20261013\报告_原始层接入_20261013.md。
 DOWNDIR = r"E:\A-data\_state\财务\gpcw"

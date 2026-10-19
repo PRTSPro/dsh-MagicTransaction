@@ -21,8 +21,8 @@ r"""快讯日更.py —— **消息面（快讯/新闻）拉取**：源原样字
 ## 存储（按老板 2026-10-13 的规则：**进库前先落原始层**）
 
 ```
-parquet_v2\raw\news\<UTC+8 日>\<源>.gz      ← 源响应的原样字节（gzip 只是容器）
-parquet_v2\news\<YYYY-MM-DD>.parquet        ← 事实层（清洗后；一天一份，幂等合并去重）
+D:/A-data/raw/news\<UTC+8 日>\<源>.gz      ← 源响应的原样字节（gzip 只是容器）
+D:/A-data/fact/news\<YYYY-MM-DD>.parquet        ← 事实层（清洗后；一天一份，幂等合并去重）
 ```
 
 事实层列契约（**稳定，别改**）：

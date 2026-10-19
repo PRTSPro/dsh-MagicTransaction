@@ -2,7 +2,7 @@
 r"""ETF 公司行为（分红 / 份额折算）事件表落地 —— 2026-10-11
 
 **为什么需要**：ETF 事实层是「原始价 + 复权因子」双视图，信号走后复权（连续）、撮合走原始价。
-但 ETF **没有** A 股那套除权除息事件表（parquet_v2/xdxr 是 A 股域）⇒ 撮合引擎按原始价
+但 ETF **没有** A 股那套除权除息事件表（D:/A-data/fact/xdxr 是 A 股域）⇒ 撮合引擎按原始价
 mark 持仓时，**份额折算/分红当日持仓市值凭空跳空**（实测 588200.SH 2026-07-21 原始价
 3.539 → 1.349，一天 −61.9%，而当日真实收益 +14.3%；513100.SH 2022-01-14 k=5.0）。
 实测影响：一个 8 只 ETF 的组合在 10.7 年里因此**少算约 130pct 累计收益**。
@@ -17,7 +17,7 @@ mark 持仓时，**份额折算/分红当日持仓市值凭空跳空**（实测 
       （推导：价值连续 ⇒ (1+send)·raw_ratio + div/prev_close = adj_ratio = k·raw_ratio；
         send=0 时 div = prev_close·raw_ratio·(k-1) = close_raw[t]·(k-1)/k）
 
-**输出**：parquet_v2/etf/etf_ca.parquet，列契约与 parquet_v2/xdxr 同构（引擎 ca.rs 直读）：
+**输出**：D:/A-data/fact/etf/etf_ca.parquet，列契约与 D:/A-data/fact/xdxr 同构（引擎 ca.rs 直读）：
   ts_code, ex_date(YYYYMMDD 字符串), category, div_per_share, send_per_share, pei_per_share, pei_price
 
 **自检**：逐事件复算价值连续性误差 |(1+send)·raw_ratio + div/prev_close − adj_ratio|，

@@ -2,7 +2,7 @@
 r"""
 T4i · 落地_指数日线腾讯(免费源)
 ================================
-指数库日线链路:腾讯 fqkline(免费 HTTP)→ parquet_v2\index_day\<年>.parquet
+指数库日线链路:腾讯 fqkline(免费 HTTP)→ D:/A-data/fact/index_day\<年>.parquet
 + ducklake_idx(catalog + parquet;2026-09-29 由 index.duckdb 迁入的 DuckLake 库:
 idx_day / index_universe / import_log)。独立库,不触碰业务层。
 

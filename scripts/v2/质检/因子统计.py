@@ -343,7 +343,7 @@ def wfo_stability(ic_by_day: dict, *, train: int = 60, val: int = 20, step: int 
                   min_obs: int = 5) -> dict:
     """滚动 walk-forward 稳定性（逐日 IC 再窗内平均，**拒绝 pooled flatten**）。
 
-    原版（\`compute_wfo_ic\`）：train=60 / val=20 / step=20，逐窗算验证窗 IC，
+    原版（`compute_wfo_ic`）：train=60 / val=20 / step=20，逐窗算验证窗 IC，
     \`stability_score\` = **验证窗 IC > 0 的比例**。
 
     🔴 **原版的这个口径是错的（本仓修正并保留兼容列）**：IC 恒为负的因子（本仓真数据里
