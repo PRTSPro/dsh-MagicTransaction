@@ -115,10 +115,19 @@
 (**2026-10-01 复测**:集合已增至 **36 个** —— 审计后新增 `质检\技能体检.py`/`质检\池库体检.py`/`质检\新池脚手架.py`;
 **2026-10-02 复测:37 个** —— 再新增 `质检\门禁.py`(全项目统一门禁入口,argparse,`--help` rc=0、未知旗标 rc=2,合规);例外见下表):
 
-| 要求 | 现状(2026-10-01 复测) |
+> 🔴 **2026-10-19 复核：上面这条「全量达标」结论已失效**（历史记录保留，见下表标注）——
+> 同口径重数（`scripts\v2\` + `落地\` + `质检\` + `元数据\` 下非 `_`、不含 `lakedb.py`），脚本集现为 **129 个**：
+> **66 个 argparse**（`-h` 自动可用）· **43 个无 argparse 但有 `--help` 字面/守卫** · **20 个两者皆无**
+> —— 后者 = `交易日历.py 公告规则.py 原始层.py 原始层规则.py 期货规则.py 研报规则.py 补落调样公告.py 补拉原始层.py 东财质检.py 原始层质检.py 因子算子金标生成.py 暖机声明同步.py 期货史实单日对拍.py 期货平今平昨对拍.py 期货强平对拍.py 期货换月对拍.py 知识库检索验收.py 缺陷单体检.py 预设体检.py 路径.py`。
+> ⚠️ **实测反例（正是本节开头警告的形态，今天仍成立）**：`%PY% scripts\v2\质检\原始层质检.py --help` → **rc=124（60s 超时未退出 = 它把主流程跑起来了，没打用法）**；
+> `质检\因子组合层.py --help` 输出「OK K2 最小 bench 可跑 rc=0」、`质检\知识库检索验收.py --help` 输出「金题集：24 题」—— 同样是"跑主流程"而非帮助。
+> ⇒ **新增脚本"照此办理"目前没有判据兜底**。待做（**属"变严"，不需请示**）：把「`--help` rc=0 且不跑主流程 / 未知旗标 rc=2」做成门禁域（扫 `scripts\v2\**` 新脚本，**单跑 + 超时**，超时即判红）。
+> 逐个脚本的实测结论以本节为**历史基线**，**别当成现状**；引用前请重跑一次带 `timeout` 的 `--help`。
+
+| 要求 | 历史达标记录（2026-10-01 / 10-02 复测；⚠️ **现状见上方 2026-10-19 复核**） |
 |:--|:--|
-| `-h/--help` 可发现(rc=0) | **37/37 Python 脚本**（2026-10-02 复测）;原 2 例例外（`质检\池库体检.py`/`质检\新池脚手架.py` 能打用法但 rc=2 —— `except SystemExit: return 2` 把 argparse 的 `--help` 退出 0 一起吞了）**已修**（按 `e.code` 区分 --help 与真用法错误）;md_tools 支持子命令级(`build-biz --help`);`strategy pool <子命令> --help`;`sim_train --help` 与 `<命令> --help` |
-| 未知参数 fail fast(rc=2) | **37/37 Python 脚本**(审计 33 个 + 后续新增 4 个实测 `--bogus-flag`→rc=2);md_tools / sim_train / strategy backtest 原生达标;`strategy pool` 子命令已补旗标白名单(此前**静默忽略**) |
+| `-h/--help` 可发现(rc=0) | 【历史】**37/37 Python 脚本**（2026-10-02 复测）;原 2 例例外（`质检\池库体检.py`/`质检\新池脚手架.py` 能打用法但 rc=2 —— `except SystemExit: return 2` 把 argparse 的 `--help` 退出 0 一起吞了）**已修**（按 `e.code` 区分 --help 与真用法错误）;md_tools 支持子命令级(`build-biz --help`);`strategy pool <子命令> --help`;`sim_train --help` 与 `<命令> --help` |
+| 未知参数 fail fast(rc=2) | 【历史】**37/37 Python 脚本**(审计 33 个 + 后续新增 4 个实测 `--bogus-flag`→rc=2);md_tools / sim_train / strategy backtest 原生达标;`strategy pool` 子命令已补旗标白名单(此前**静默忽略**) |
 | 取值旗标缺值 → `bad_args` | `_cli.guard` 统一拦截(此前 `sys.argv.index(x)+1` 会 IndexError → 内部错误 3) |
 | envelope `message` 不带分类前缀 | md_tools 已对齐(此前 `build-ind/query-ind` 的 message 带 `bad_args: `) |
 
@@ -128,4 +137,6 @@
 - **编码兜底(必查)**:Windows 下 stdout 为管道/文件时 Python 按 locale(cp936) 编码,打印 `✓/✗/⚠`
   会 `UnicodeEncodeError` → **rc=1 且 envelope 丢失**(日更 ②⑤⑩ 曾全线中招)。`_cli.py` 导入即
   `reconfigure(encoding="utf-8", errors="replace")`;未接守卫的脚本在文件头自行兜底(照 `质检\run_all.py`)。
-  Agent 驱动兜底:`$env:PYTHONIOENCODING='utf-8'`。
+  ⚠️ **2026-10-19 复核**：上面那句"未接守卫的脚本自行兜底"目前是**未兑现的承诺** —— 见 §6 顶部复核中那 **20 个既无 argparse 也无 `--help` 字面/守卫**的脚本（它们是否自行兜底**未逐个实核**，只做了一步静态筛查）。
+  待做：把「导入即 `reconfigure`」也纳入同一条门禁判据（与 §6 的 `--help`/未知旗标判据同一批）。
+  Agent 驱动兜底:`$env:PYTHONIOENCODING='utf-8'`（这条**任何时候都建议加**，与脚本自身是否兜底无关）。

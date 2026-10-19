@@ -7,11 +7,11 @@
 
 | 技能 | 入口 | 用途 |
 |:--|:--|:--|
-| data-cli | [skills/data-cli/SKILL.md](skills/data-cli/SKILL.md) | 数据层：日更十步、11 顶层子命令（build-biz/build-ind/query-ind/archive-month/mirror(退役)/status/crypto/kb/lake-maintain/alpha/backup）、status 判读、查询与质检、整仓快照备份 |
+| data-cli | [skills/data-cli/SKILL.md](skills/data-cli/SKILL.md) | 数据层：日更十步、12 顶层子命令（build-biz/build-ind/query-ind/archive-month/status/crypto/rep/kb/lake-maintain/alpha/backup + mirror(退役)）、status 判读、查询与质检、整仓快照备份 |
 | strategy-dev | [skills/strategy-dev/SKILL.md](skills/strategy-dev/SKILL.md) | 策略文件本身：CONFIG/REQUIRES 契约、信号形态、manage、loop 研发循环、参数规范（params_override） |
 | backtest-cli | [skills/backtest-cli/SKILL.md](skills/backtest-cli/SKILL.md) | 回测规范：`bars="lake"` **双视图**数据源（后复权信号＋原始价撮合）、**除权除息会计层**（xdxr）、复现五件套、重放对拍、9 件套产物、研究统计（study）；kline 冻结库与快照均已退役 |
 | pool-cli | [skills/pool-cli/SKILL.md](skills/pool-cli/SKILL.md) | 股票池（`ducklake_pools`，2026-09-29 由 pools.duckdb 迁入）：12 子命令、区间制语义、pit 真伪判定、csi800/预增池刷新 |
-| crypto-cli | [skills/crypto-cli/SKILL.md](skills/crypto-cli/SKILL.md) | 加密域（`ducklake_crypto`，2026-10-02 新增，**在役第 6 个 lake**）：UTC 口径与三条硬边界、日更 ⑥b、资金费三选一、回测目标方向协议（含 `reduce_only`）、加密质检与运维 |
+| crypto-cli | [skills/crypto-cli/SKILL.md](skills/crypto-cli/SKILL.md) | 加密域（`ducklake_crypto`，2026-10-02 新增，`lakedb.LAKES` 第 6 条 · **在役 9 个 lake** 之一）：UTC 口径与三条硬边界、日更 ⑥b、资金费三选一、回测目标方向协议（含 `reduce_only`）、加密质检与运维 |
 | free-source-data | [skills/free-source-data/SKILL.md](skills/free-source-data/SKILL.md) | A 股免费数据源工程：通达信/腾讯/巨潮/csindex 接入配方、按值锚定、验证门、幂等日更、单位陷阱表 |
 | mtw | [skills/mtw/SKILL.md](skills/mtw/SKILL.md) | `/mtw`：打开交易模拟器 Web 控制台 + 挂实时监听（仓库副本 `apps/sim_train/mtw.skill.md`，改完两边同步） |
 | doc-sync | [skills/doc-sync/SKILL.md](skills/doc-sync/SKILL.md) | 文档同步：事实基线探针 → 过期十六类清单处置（改/补/标史/登记待修）→ 终检核验与提交 |
@@ -33,10 +33,12 @@
 
 ## 常驻文档（`.agents/docs\`，AGENTS.md 索引按需读）
 
-`产品方向与推进` / `Rust工作流与分层` / `关键路径与数据规格` / `高频任务配方` / `CLI接口规范` /
-`已知陷阱` / `文件与工作区约定` / `sim_train迁Rust契约映射` / `回测产物规范` /
-`对拍规范` / `备份体系` / `技能体系` / `加密域审查与迁移记录` / `ETF域迁移与池子系统` /
-`因子系统` / `契约冻结清单` / `实盘系统设计`（共 17 篇，2026-10-11 实测，与 `AGENTS.md` 索引一致）。
+`产品方向与推进` / `Rust工作流与分层` / `md_tools子命令速查` / `关键路径与数据规格` / `高频任务配方` /
+`日更编排` / `CLI接口规范` / `契约冻结清单` / `已知陷阱` / `门禁域清单与演进` / `域演进与审查记录` /
+`文件与工作区约定` / `sim_train迁Rust契约映射` / `回测产物规范` / `对拍规范` / `备份体系` / `复盘日报` /
+`日志系统` / `技能体系` / `因子系统` / `加密域数据源与完整性` / `加密域审查与迁移记录` /
+`ETF域迁移与池子系统` / `期货域` / `研报系统` / `实盘系统设计` / `投资系统总纲`
+（共 **27 篇**，2026-10-19 实测 `ls .agents/docs/*.md`；与 `AGENTS.md` 索引一致）。
 
 ## 约定
 

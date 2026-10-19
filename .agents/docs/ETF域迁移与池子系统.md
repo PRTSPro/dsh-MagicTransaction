@@ -8,9 +8,9 @@
 
 | 产物 | 内容 |
 |:--|:--|
-| `parquet_v2\etf\etf_day\<YYYY>.parquet`（12 个年文件） | **2,666,631 行 / 2,515 只 / 2015-01-05 ~ 2026-10-09（最新交易日）/ 2,857 个交易日**（2026 年文件 343,436 行） |
-| `parquet_v2\etf\etf_basic.parquet` | 2,695 只名录（ts_code/name/fund_type/management/issue_date/track_index） |
-| `parquet_v2\etf\etf_holdings.parquet` | 390,130 行季度持仓（2023Q1~2025Q4） |
+| `D:\A-data\fact\etf\etf_day\<YYYY>.parquet`（12 个年文件） | **2,666,631 行 / 2,515 只 / 2015-01-05 ~ 2026-10-09（最新交易日）/ 2,857 个交易日**（2026 年文件 343,436 行；**2026-10-10 实测**，行数随日更增长，口径不变） |
+| `D:\A-data\fact\etf\etf_basic.parquet` | 2,695 只名录（ts_code/name/fund_type/management/issue_date/track_index） |
+| `D:\A-data\fact\etf\etf_holdings.parquet` | 390,130 行季度持仓（2023Q1~2025Q4） |
 
 列契约（16 列）：`ts_code, trade_date, open/high/low/close_raw, adj_factor, open/high/low/close_adj, vol, amount, pct_chg, trade_status, amount_unit`
 
@@ -43,8 +43,9 @@
 - 实测与复现：工作区/ETF轮动迁移_20261010/数据完整性_20261010.md。
 ### 已知缺陷（消费方必须知道）
 
-1. ~~**尚未挂进「日更十步」与 DSH 定时任务**~~ —— **已挂（2026-10-10）**：`data-cli\references\日更十步.md` 第 67 行 = ⑥c 步；
-   两条 DSH 定时任务（工作日 `30 17 * * 1-5` 主任务 + 每日 `0 22 * * *` 复核补跑）提示词均含 ⑥c 与 `ETF日更.py`（2026-10-11 实测 `~/.dsh/storages/schedule.json`）。
+1. ~~**尚未挂进「日更十步」与 DSH 定时任务**~~ —— **已挂**：`data-cli\references\日更十步.md` = ⑥c 步；
+   机械层载体（2026-10-14 起老板令"机械式全下沉 Windows"）＝ **Windows 计划任务「A-data 日更机械」＝ `日更机械.py --phase ingest`（17:00）**，
+   ⑥c 在 ingest 族里（`日更机械.py::_INGEST_IDS` 含 `"6c"`，由它调用 `ETF日更.py`）；原两条 DSH 任务（工作日 `30 17 * * 1-5` 主任务 + 每日 `0 22 * * *` 复核补跑）**已删除**（2026-10-19 实测 DSH 仅剩 23:00 质检 / 03:00 复盘）。
    仍未做的是 ③ **落地回归离线用例**（`ETF日更.py` 在 `scripts\v2\质检\落地回归.py::KNOWN_UNCOVERED` 的已登记名单里，见 §5）。
 2. `trade_status` **恒为 1** ⇒ 停牌/无成交**无法识别**（只能靠缺行推断）。腾讯日线对**停牌日不返回行**，故"缺行"即停牌/无行情，判据要按缺行处理而不是按 0 成交。
 3. **存活偏差**：库内 2,515 只 vs 名录 2,695 只（退市/清盘缺）；迁移期数据源已含有退市者则不受影响，无法保证。
@@ -81,7 +82,7 @@
 
 正本与逐条证据：`工作区\ETF数据库完善_20261011\修复记录_20261011.md`（含复现命令与残留观察项 506002.SH）。
 
-## 3. 池子系统（2026-10-11 实测 44 池；下表为 2026-10-10 首批三个规则池快照）
+## 3. 池子系统（**2026-10-19 实测 45 池**；下表为 2026-10-10 首批三个规则池快照）
 
 | 池 | 区间条数 | as-of 2026-10-10 成员 | 覆盖 | 口径 |
 |:--|--:|--:|:--|:--|
@@ -89,7 +90,7 @@
 | `etf_liquid` | 21,106 | 588 | 2017-02-01 → **2026-10-31** | 股票型 + 近 120 日**滚动**中位额 ≥1000 万 + 上市 ≥2 年 |
 | `etf_industry` | 4,135 | 60 | 2017-02-01 → **2026-10-31** | 继承 liquid → 名称关键词归类 → **同指数去重** → **每类流动性前 N**（N=2） |
 
-（2026-10-11 实测 44 池）
+（2026-10-11 实测 44 池 → **2026-10-19 实测 45 池**）
 
 - **真时点语义**：每月**末**用「只用当时及以前数据」的 120 日滚动中位额做快照 → **次月 1 日生效、当月末止** ⇒ 成员集随日期真变化（实测 liquid 311@2024-06 → 588@now；industry 54 → 60），`pit=true`，可配 `universe_mode="daily"`。
 - **规则 SQL 的坑**（都实测踩过）：
@@ -105,7 +106,7 @@
 
 ## 4. ⚠️ CHESHI 侧口径提醒
 
-`.agents\skills\etf-rotation\SKILL.md` 头版 `+158.19%` / Sharpe 0.64 **已被策略文件自己勘误作废**（未复权价 + 当日收盘成交 + 零费用）；
+`.agents\skills\etf-rotation\`（**该技能已退役**，2026-10-19 实测目录不存在；ETF 轮动知识现落 `strategy-dev` / `backtest-cli` / `pool-cli` 的 references）头版 `+158.19%` / Sharpe 0.64 **已被策略文件自己勘误作废**（未复权价 + 当日收盘成交 + 零费用）；
 现行口径（V9 引擎：次日开盘 + 滑点千 1 + 佣金万 2.5、adj_nav 复权、2022-09-16~2026-09-17）= **带 MA30 闸门 +9.41%（年化 +2.36% / MDD −23.4% / Sharpe 0.23）**，无闸门 **−36.63%**。迁移验收以策略文件口径为准。
 
 ## 5. 未完成
@@ -113,10 +114,10 @@
 | # | 事项 | 说明 |
 |:--|:--|:--|
 | 1 | ~~**策略移植**~~ | ✅ 2026-10-10 完成，见下节 §5「策略移植」 |
-| 2 | **ETF 日更的落地回归离线用例** | 脚本已入链（十步 ⑥c + 两条 DSH 任务）且已带因子维护；但 `ETF日更.py` 仍在 `落地回归.py::KNOWN_UNCOVERED` 已登记名单（无用例）。清单口径见 `落地回归.py` 的 TE-01 覆盖守门 |
+| 2 | **ETF 日更的落地回归离线用例** | 脚本已入链（`日更机械.py --phase ingest` 的 ⑥c 步；2026-10-14 起机械层载体 = Windows 计划任务）且已带因子维护；但 `ETF日更.py` 仍在 `落地回归.py::KNOWN_UNCOVERED` 已登记名单（无用例）。清单口径见 `落地回归.py` 的 TE-01 覆盖守门 |
 | 3 | **实盘接入** | 周频调仓 + MA5 日止损适配 `manage()` ⇒ `apps\live` 的 `etf_rot` 账本 |
 | 4 | ~~**复权因子日更**~~ | ✅ 2026-10-11 完成（见 §2.1）；残留：阈值 0.5% 以下的分红、窗口外历史不自愈 |
-| 5 | **ETF 域基础设施**（2026-10-11 review ETF-01~05 遗留） | 无独立质检脚本、不在 `md_tools status`、门禁 21 域无 ETF 域；池规模表三方漂移已随本文修订统一 |
+| 5 | **ETF 域基础设施**（2026-10-11 review ETF-01~05 遗留） | ✅ 独立质检脚本 `scripts\v2\质检\ETF质检.py` 已建、门禁「**ETF 域质检**」已挂（2026-10-11 新增，第 22 域）；**仍未做**：不在 `md_tools status`（节序止于 rep 第 10 / fut 第 11）；池规模表三方漂移已随本文修订统一 |
 
 ## 5. 策略移植（2026-10-10 完成）
 
@@ -124,7 +125,7 @@ CHESHI `etf_rotation_final.py` → 本仓契约，**池不硬编码**：
 
 | 产物 | 说明 |
 |:--|:--|
-| `apps\strategy\sources.py::materialize_bars_etf` | 新数据源 `bars="etf"`：从 `parquet_v2\etf` 装配**双视图**（列契约与 `lake2` 逐列相同，含 `in_universe` 逐日成分） |
+| `apps\strategy\sources.py::materialize_bars_etf` | 新数据源 `bars="etf"`：从 `D:\A-data\fact\etf` 装配**双视图**（列契约与 `lake2` 逐列相同，含 `in_universe` 逐日成分） |
 | `apps\strategy\fin_sql\etf_ind.sql` | ind 视图：ma5/ma20/ma30/mom20 + **沪深300 MA30 闸门列**（`gate_ok`） |
 | `apps\strategy\examples\ashare\etf_rotation.py` | 策略本体：`universe=["pool:etf_industry"]` + `universe_mode="daily"`；周频轮动做成**状态信号**（0→1 买 / 1→0 卖），manage 只做 MA5 日止损 |
 | `apps\strategy\tests\test_etf_source.py` | 新套件 `etf_source`（10 例：源判定/列契约/口径自洽/ind 列齐/gate_ok），已挂 `run_all.py` |
@@ -207,7 +208,9 @@ CHESHI `etf_rotation_final.py` → 本仓契约，**池不硬编码**：
 ⇒ 🔴 **池等权（+25%）是极难超越的基准**：本轮所有主动选品组合全部跑输它；最好的主动组合仍是「原骨架 + 老因子」+25.81%。
 正本：工作区/ETF轮动迁移_20261010/骨架与因子匹配实验_20261010.md。正本同上（§9）。
 ⚠️ **2026-10-11：该骨架策略文件 `etf_momentum.py` 已删除**（被证伪后不再保留代码，结论与证据在正本留档）
-⇒ 现行 ETF 策略只剩 `etf_rotation.py`（CHESHI 保真基准/对照组）+ `etf_multifactor.py`（生产）。
+⇒ **多因子选品族**当时只剩 `etf_rotation.py`（CHESHI 保真基准/对照组）+ `etf_multifactor.py`（生产）；
+**同日之后又新增**（见 §11）：`etf_asset_trend.py`（跨资产趋势轮动）与 `etf_asset_trend_mw.py`、`etf_risk_parity.py`
+⇒ **现行 ETF 策略共 5 个**（2026-10-19 实测 `apps\strategy\examples\ashare\`）。
 
 ## 组合构建层与策略层联动（2026-10-10）
 
@@ -310,11 +313,11 @@ CHESHI `etf_rotation_final.py` → 本仓契约，**池不硬编码**：
 
 ### 12.2 ETF 缺除权除息会计层（份额折算/分红当日凭空跳空）
 
-ETF 双视图下撮合走原始价，而 `parquet_v2\xdxr` 是 A 股域、**不含 ETF**。
+ETF 双视图下撮合走原始价，而 `D:\A-data\fact\xdxr` 是 A 股域、**不含 ETF**。
 实测 588200.SH 2026-07-21 原始价一天 −61.9%（真实 +14.3%）、513100.SH 2022-01-14 k=5.0；
 **8 只 ETF 的组合 10.7 年少算约 130pct**（+53.1% → +158.1%）。
 
-- 新产物 **`parquet_v2\etf\etf_ca.parquet`**（5,629 条 / 2,174 只；份额折算 668 + 分红 4,961），
+- 新产物 **`D:\A-data\fact\etf\etf_ca.parquet`**（5,629 条 / 2,174 只；份额折算 668 + 分红 4,961；2026-10-19 实测 **5,629 条**逐值一致），
   生产脚本 **`scripts\v2\落地\ETF公司行为.py`**（从复权因子阶跃派生；列契约与 `xdxr` 同构）；
 - `apps/strategy/pipeline.py`：`bars="etf"` run **缺省挂该事件表**（`--xdxr`），
   `pl["no_xdxr"]` 关、`pl["xdxr"]` 覆盖；A 股路径逐位不变（策略层 12 套件全过）；

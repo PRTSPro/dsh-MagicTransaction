@@ -36,14 +36,14 @@
   而各日早已导入过。看因子断供请用 `biz.factor_gap`（`sum(gap_rows)`）或 T8 缺口归因）/
   `build-ind`（指标；**2026-09-29 起输出为 lake**：默认 `E:/A-data/ducklake_ind`，`--out` 传的是
   **lake 目录**，传 `.duckdb` 报 bad_args）/ `query-ind`（现算）/ `archive-month`（月归档）/
-  `lake-maintain`（**日更收尾步**：`[--key biz|fin|idx|pools|ind|bt|all] [--keep-snapshots N]
-  [--dry-run] [--json]`，过期旧快照 + 清理无引用数据文件；实测 ind 快照 12→8、清理 3 文件、行数不变）【**2026-10-05 复测**：ind 已是 22→22、且「待删 8」长期不变（E/F 两侧一致）—— 该示例只是历史值，别当现状】/
+  `lake-maintain`（**日更收尾步**：`[--key biz|fin|idx|pools|ind|crypto|ann|rep|fut|bt|all] [--keep-snapshots N]
+  [--dry-run] [--json]`，过期旧快照 + 清理无引用数据文件；实测 ind 快照 12→8、清理 3 文件、行数不变）【**2026-10-05 复测**：ind 已是 22→22、且「待删 8」长期不变（E/F 两侧一致）—— 该示例只是历史值，别当现状】【**2026-10-19 复测**：旧用法串只列 `biz|fin|idx|pools|ind|bt|all`，**实测 `--key crypto` / `ann` / `rep` / `fut` 均 rc=0**（`--key all` 遍历在役 9 + `bt` 输出 `[skip] bt 未迁移`）⇒ **四个新 lake 的键可用但未登记在用法串里**（同一句在 `md_tools` 源码用法文本，待同改）】/
   `status`（全链路新鲜度只读聚合，基准=事实层最新日，busy 不计失败）/
   `alpha`（**因子(alpha)研究系统，2026-10-08 新增**，`scripts\md_tools\src\alpha*.rs`）：
   `list/show/check`（注册表 + 静态门，清单 **5 zoo 225 条**（2026-10-08 扩库：23→223；2026-10-10 新增本仓自研 zoo adata 2 条 = adata_etf_accel / adata_etf_trendq，来自 ETF 多因子实验），每条带**参考实现金标**，
   转录/金标/暖机同步三脚本在 `scripts\v2\质检\因子扩库转录.py`·`因子扩库金标.py`·`暖机声明同步.py`）；
   `--smoke` 在合成面板 20×300 上真跑三条硬门）/
-  `panel`（面板装配导出，对拍用；**2026-10-10 起 `--source ashare|etf`** —— ETF 源读 `parquet_v2/etf`，A 股路径逐位不变）/ `compute`（单因子算值，long CSV，**输出已遮 universe**）/
+  `panel`（面板装配导出，对拍用；**2026-10-10 起 `--source ashare|etf`** —— ETF 源读 `D:\A-data\fact\etf`（2026-10-17 起；旧名 `parquet_v2/etf`），A 股路径逐位不变）/ `compute`（单因子算值，long CSV，**输出已遮 universe**）/
   `bench`（rank IC/IR + 分层 + 随机对照 + 严格门 + 因子指纹 + run 产物 `报告\因子\<run_id>\`）/
   `compare`（多因子同判据对比，排序键 = 主期限）/ **`runs list|prune`**（**run 台账与保留，2026-10-08 批5 R-14**：
   `报告\因子\_台账.jsonl` 记每个 run 的 `run_id/created/n_factors/domain_fingerprint/out_dir`；
@@ -91,7 +91,7 @@
   门禁「因子域」域 = `scripts\v2\质检\因子对拍.py --fast`（「因子域交付档」域 = `--status` 查 `--full` 台账新鲜度，
   把「全区间对拍」从可选变成交付要求；台账 `报告\因子\_对拍\<mode>\最新结果.json`）；
   详见 `.agents\docs\因子系统.md` 与技能 `alpha-cli`）/
-  `crypto`（**加密域只读面板**：`status` 水位/规模（注册项第 7 条 `ducklake_crypto`）/ `query --symbol S [--freq]` 导出 K 线
+  `crypto`（**加密域只读面板**：`status` 水位/规模（`ducklake_crypto`；**注册表第 6 条** —— `lakedb.LAKES` / `main.rs::LAKES` 实测同序 `biz,fin,idx,pools,ind,crypto,…`，2026-10-19 复核；源码用法串写「第 7 个库」为旧序号，待同改）/ `query --symbol S [--freq]` 导出 K 线
   / `overview` 市场总览；落地在 Python 侧 `加密日更.py`，本子命令不联网）
   **2026-10-15 缺陷清算（D-MMR/D-LIQFEE/D-FUNDIDX；口径正本 `.agents\docs\加密域数据源与完整性.md` §11）**：
   加密回测新增 `--maint-tiers <JSON>` —— **逐符号**维持保证金档位（**累进式**：每档只对该档区间乘自己的率，与旧的跳变式/简化全局表都不同）+ 可带逐符号强平费率；

@@ -60,6 +60,7 @@
 | v2 管线配方（日更十步 / 质检 / 财务） | `.agents/docs/高频任务配方.md` |
 | **日更编排 / 补数据怎么跑**（机械编排器 = **唯一入口**；实况 `%PY% scripts\v2\日更机械.py --plan`，分族 `--phase ingest|derive`） | `.agents/docs/日更编排.md` + 技能 `data-cli` `references\日更十步.md` |
 | CLI 接口规范（envelope schema=1 / 退出码 0-3 / status 口径） | `.agents/docs/CLI接口规范.md` |
+| **契约冻结清单**（envelope / 挂载层 / 语义契约，**只许加不许改**；判据门禁「契约兼容性」域） | `.agents/docs/契约冻结清单.md` |
 | **已知陷阱全集**（动手前命中场景先查） | `.agents/docs/已知陷阱.md` |
 | **★ 全项目门禁 / 交付前自检**（一条命令跑全部域；**任一域硬失败即整体 rc=1**；看「判读」列的 WARN/SKIP） | `%PY% scripts\v2\质检\门禁.py [--fast] [--json]`；域清单 → `.agents/docs/门禁域清单与演进.md` |
 | **门禁域清单**（每域叫什么 / 跑哪条判据 / 抓哪类缺陷 / 逐域演进） | `.agents/docs/门禁域清单与演进.md` |
@@ -110,9 +111,9 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4313 交易日，202
 
 - **业务层 biz**：事实层 parquet（D 盘 `fact\1min\`）→ 复权入库（`build-biz`）→ 5/15/30min 物化 + 日K + 视图。
 - **指数 `ducklake_idx`**：**19 只 = 9 宽基 + 10 中证行业**，腾讯免费源日更；`md_tools status` 的 `index_db` 行。
-- **加密 `ducklake_crypto`**（**独立成域，不与 A 股混合**）：8 张表 = `kline` / `funding` / `open_interest` /
-  `long_short` / `taker_ratio` / `symbol_meta` / `import_log` / `fingerprint_log`；落地 = `scripts\v2\落地\加密日更.py`
-  （**日更 ⑥b 步**）；查询 = `md_tools crypto status|query|overview`；质检 = `scripts\v2\质检\加密质检.py`（C1~C8）；
+- **加密 `ducklake_crypto`**（**独立成域，不与 A 股混合**）：9 张表 = `kline` / `funding` / `open_interest` /
+  `long_short` / `taker_ratio` / `symbol_meta` / `import_log` / `fingerprint_log` / `metrics_5m`（归档源 5m 统计族）；落地 = `scripts\v2\落地\加密日更.py`
+  （**日更 ⑥b 步**）；查询 = `md_tools crypto status|query|overview`；质检 = `scripts\v2\质检\加密质检.py`（C1~C9）；
   `md_tools status` 的 `crypto` 行（**只报不判** —— 加密与 A 股故障域不串线）。
   > 演进（预算/水位/C3 两桶/逐标的水位缺口/增量窗口，2026-10-14~17）→ `.agents/docs/加密域数据源与完整性.md` §8 §15。
 - **公告 `ducklake_ann`**：3 张表 = `ann_master`（唯一键 `ann_id`）/ `ann_import_log`（逐日账本 + 完整性门）/
@@ -145,12 +146,13 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4313 交易日，202
 > **每条子命令的用法与踩坑 → `.agents/docs/md_tools子命令速查.md`**。
 
 **配套整仓快照备份** `G:\A-data_snapshots\`（`md_tools backup snapshot|list|prune|verify|restore|anchor|auto|hook`）：
-硬链接去重 + 时间桶保留 + 空间守卫；**双档 light / full 内容等同**（在役 9 个 lake 全在 light 档）；
+硬链接去重 + 时间桶保留 + 空间守卫；🔴 **业务层 9 个 `ducklake*` 不进任何档**（2026-10-17 老板令，
+`backup.rs::EXCLUDE_PREFIXES`；旧口径"9 个 lake 全在 light 档 / 双档内容等同"**已作废**）—— **恢复 = 回拷 + 重建业务层**；
 挂日更序列第 ⑨ 步（`--no-prune`）；自动备份 = 写方挂钩 `notify_backup()` 为主 + 计划任务兜底（每 120 分钟）；
 **节奏 480 分钟（≤3 份/天）· `auto`/⑨ 步一律 `--no-prune` · 删除改成周末夜间一次性窗口**
 （载体 `scripts\v2\备份删除窗口.py`，判据在备份体检 **B11** 而非「日更自动化体检」）。
-判据 = 门禁「备份域」`scripts\v2\质检\备份体检.py`（B1~B11）。口径正本 → `.agents/docs/备份体系.md`。
-⚠️ 恢复演练 PASS 过（62GB/14.7 分钟 + 914 parquet/18 表行数一致），但**尚未按"在役 9 lake"形态重跑**（见 备份体系 §9.1）。
+判据 = 门禁「备份域」`scripts\v2\质检\备份体检.py`（**B1~B8 + B10 + B11，无 B9**；32 例自检）。口径正本 → `.agents/docs/备份体系.md`。
+⚠️ 恢复演练 PASS 过（62GB/14.7 分钟 + 914 parquet/18 表行数一致），但**尚未按"在役 9 lake"形态重跑**（现行形态 = 业务层 EXCLUDE + 恢复走「回拷 + 重建」；见 备份体系 §9.1）。
 
 > **v1 冻结层已于 2026-09-22 退役删除**（`parquet\1min`、`minute.duckdb`、`scripts\{拉取,聚合,校验,监控}`）。
 > **现行系统只有 v2 一层**；下文路径与配方均为 v2，任何 v1 路径引用均已失效。
@@ -217,9 +219,9 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4313 交易日，202
    经过清洗之后，再存入 DuckLake**。
    - **原始层** `D:\A-data\raw\<域>\<日或期>\<自然键>.gz`（gzip 只是容器，**`gunzip` 后严格等于源字节**）；
      **任何数据第一步只能落这里**。模块正本 `scripts\v2\原始层.py`（`write/read/verify/missing/patch/stats`），
-     覆盖规则与补拉入口 `scripts\v2\原始层规则.py`；**在役域 12 个**（2026-10-18 实测 `原始层.DOMAINS`）：
+     覆盖规则与补拉入口 `scripts\v2\原始层规则.py`；**在役域 13 个**（2026-10-19 实测 `原始层.DOMAINS`）：
      `crypto` · `ashare_minute` · `ann` · `rep` · `eastmoney` · `gpcw` · `pool` · `industry`（派生不落）·
-     `fut` · `index` · `xdxr`（**请求日制**）· `news`（只落事实层 ⇒ 规则表**显式豁免**）。
+     `fut` · `index` · `xdxr`（**请求日制**）· `news`（只落事实层 ⇒ 规则表**显式豁免**）· `etf`。
    - **事实层** `D:\A-data\fact\`（`1min`/`etf`/`xdxr`/`news`/财务九表…）：从原始层**初步清洗**的 parquet。
    - **业务层** `E:\A-data\ducklake*\`：从事实层进一步清洗/计算，**计算直接取自此处**。
    - 🔴 **路径单一来源 = `scripts\v2\路径.py`**（Python）/ `scripts\md_tools\src\paths.rs` + `apps\strategy_rs\src\paths.rs`（Rust）：
@@ -299,13 +301,13 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4313 交易日，202
   `strategy pool`（股票池）· `strategy backtest`（回测门面）。全部支持 `--json`（envelope `schema=1` 走 stdout）
   + 退出码 `0/1/2/3`（bad_args→2 / rejected·db_locked→1）；未知参数 fail fast；子命令级 `--help` 可用。
 - 🔴 **每条子命令的参数、语义与踩坑台账 → `.agents/docs/md_tools子命令速查.md`**（改动前必查，别凭印象传参）。
-- 四环（全部经 `build.py` 包装）：编辑环 `check`（0.5~0.8 秒）→ 验证环 `test --release`（**2026-10-13 实测全 target 421 例**）
+- 四环（全部经 `build.py` 包装）：编辑环 `check`（0.5~0.8 秒）→ 验证环 `test --release`（**2026-10-19 实测全 target 484 例**）
   → lint 门 `clippy --release` + 格式门 `fmt -- --check` → 交付环 `build --release`（增量 6.6 秒）。
   细节 → `.agents/docs/Rust工作流与分层.md`。
 - **dev profile 全面禁用**：碰 dev = DuckDB C++ 冷编 10~30 分钟 + 7.4 GB —— `build.py` 硬性拦截
   （强制 `--release`、拒绝 `--profile dev`、拒绝 `cargo clean`、锁死 `CARGO_TARGET_DIR`）。
-- Cargo workspace（库根 `Cargo.toml`）：`scripts/md_tools` + `apps/sim_train_rs` + `crates/sim_core` +
-  `apps/strategy_rs` **四个成员**。`sim_core` = **策略层口径层**（停牌·涨跌停 / 组合会计·费用·T+1 批次账本 / 回撤 / 格式化），
+- Cargo workspace（库根 `Cargo.toml`，**5 个成员**）：`scripts/md_tools` + `apps/sim_train_rs` + `crates/sim_core` +
+  `apps/strategy_rs` + `crates/adata_log`（Rust 日志，与 Python `日志.py` 同构）。`sim_core` = **策略层口径层**（停牌·涨跌停 / 组合会计·费用·T+1 批次账本 / 回撤 / 格式化），
   供两侧共用，**防口径分裂**。
 - sim_train_rs 已接管 `serve` / `watch` / `tui`（`/mtw` 控制台 2026-09-23 起走 Rust 二进制）。
 - 冷编触发清单（动前先告知用户）：新增/升级依赖、改 features、升级 rustc、删 `target/release` —— 均 30 分钟级。
@@ -344,8 +346,10 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4313 交易日，202
 - 代理环境变量 `HTTP_PROXY/HTTPS_PROXY` 本机不可用 → 脚本已内置清空；requests 还会读注册表代理，
   故 https 请求必须 `Session().trust_env = False`（见 SKILL.md 铁律 1）
 - 全部脚本使用 `E:\A-data` 内的**绝对路径**，可在任意工作目录运行
-- ⚠️ **本机没有 PowerShell 7**：工具与自动化跑的是 Windows PowerShell 5.1，`pwsh -File` 会报
-  「不是可识别的命令」；PS 5.1 读**无 BOM** 的 UTF-8 脚本会按 GBK 解析 → 含中文的 .ps1 必须存成 **UTF-8 with BOM**。
+- ⚠️ **PowerShell（2026-10-19 复测）**：`pwsh`（**7.6.7**）本机**可用**（bash 与 DSH `pwsh` 工具都跑得通）；
+  **11 条 A-data 计划任务全部直接调 `python.exe`/`md_tools.exe`，一条都不经 PowerShell**。
+  历史/将来：若用 `powershell.exe`（5.1）跑含中文的 `.ps1`，它读**无 BOM** 的 UTF-8 会按 GBK 解析
+  ⇒ 那种脚本仍须存成 **UTF-8 with BOM**（旧文案「本机没有 PowerShell 7」已作废）。
   🔴 **这条不只对 .ps1 成立**：`(Get-Content f) -replace ... | Set-Content f` 这种往返会**把任何无 BOM 的
   UTF-8 文件里的中文整片变成乱码**（实测 `crates\sim_core\src\lib.rs`）。**改仓库里的任何文本文件
   （含 .rs/.py/.md/.json）一律用 `edit`/`write` 工具或 Python 二进制模式**，**不要**用
@@ -359,8 +363,9 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4313 交易日，202
 > 下面每条都"踩过、且不读就会再踩"。**只要一句话结论，细节去全集。**
 
 1. **cargo 碰 dev profile = DuckDB C++ 冷编黑洞**（10~30 分钟 + 7.4 GB/份）→ 一切构建走 `build.py`（已硬性防呆）。
-2. **交易日历到期 ⇒ 四个日更脚本静默空转**（超过文件末日 `missing=[]` ⇒ 打印"无缺失交易日 ✓" rc=0，三处判据同源自指 ⇒ 全绿）。
-   守卫 `scripts\v2\交易日历.py`（断言**领先今天 ≥45 天**，四个脚本过期即 rejected rc=1）+ `落地\交易日历刷新.py`。
+2. **交易日历到期 ⇒ 日更脚本静默空转**（**守卫现覆盖 5 个**：`分钟腾讯日更`/`复权因子xdxr`/`指数日线腾讯`/`日切片落地` 走 `load_calendar_or_exit`、
+   `期货日更` 走 `load_calendar()` 同一断言 —— 以 `grep -l load_calendar scripts\v2\落地` 实测为准）（超过文件末日 `missing=[]` ⇒ 打印"无缺失交易日 ✓" rc=0，三处判据同源自指 ⇒ 全绿）。
+   守卫 `scripts\v2\交易日历.py`（断言**领先今天 ≥45 天**；上述 5 个脚本日历过期即 rejected rc=1）+ `落地\交易日历刷新.py`。
 3. **管道 `| tail` 会吞退出码**（`build.py fmt -- --check | tail` 恒 rc=0）→ 每环单独跑看退出码，或用 `PIPESTATUS`。
 4. **DuckLake 硬限制**：① catalog.db 必须 **WAL 模式**（新迁库默认 delete ⇒ 建库后必查 `PRAGMA journal_mode`）；
    ② **不支持 PRIMARY KEY / UNIQUE / CHECK / SEQUENCE**，约束一律上移应用层（`NOT EXISTS` 守卫、序号 `MAX+1`）；
