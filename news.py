@@ -38,7 +38,7 @@ import pandas as pd
 
 from . import config
 
-FACT_DIR = config.ROOT / "parquet_v2" / "news"
+FACT_DIR = config.FACT_ROOT / "news"
 
 
 def _files(days: int) -> list[str]:

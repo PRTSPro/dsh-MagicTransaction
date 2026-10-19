@@ -13,6 +13,19 @@ import os
 import sys
 from pathlib import Path
 
+#: 库根（**必须定义在下面那次 `sys.path.insert` 之前**；不能下移 —— 移动它会再次打断导入链）
+ROOT = Path(r"E:\A-data")
+
+# --- 2026-10-17 三层架构迁移：事实层(D:\A-data\fact)/原始层(D:\A-data\raw) 单一来源 ---
+# ⚠️ 2026-10-18 事故（本行修复）：这段曾被插在 `ROOT` 定义**之前** ⇒ 模块级 `NameError`
+#   ⇒ `python -m live --help` 直接崩、**实盘信号台整体不可导入**（run/signals/report/doctor
+#   /freeze/reconcile 与 live 侧 34 个用例全跑不了）；而门禁 48 域**全绿** ——
+#   因为「未定义名检查」只扫 `scripts\v2` + `apps\strategy`（`门禁.py:178-179`），
+#   `apps\live` 不在覆盖目录里。判据缺口见 `门禁.py` 同域参数的注释与
+#   `.agents\docs\已知陷阱.md`（NW-01 同族第二次）。
+sys.path.insert(0, str(ROOT / "scripts" / "v2"))
+from 路径 import RAW_ROOT, FACT_ROOT  # noqa: E402
+
 APP_DIR = Path(__file__).resolve().parent
 DATA_DIR = Path(os.environ.get("LIVE_DATA", str(APP_DIR / "data")))
 DB_PATH = DATA_DIR / "live.duckdb"
@@ -21,7 +34,6 @@ REPORT_DIR = DATA_DIR / "reports"              # Markdown 报告（按策略/日
 WORK_DIR = DATA_DIR / "work"                   # 物化产物（bars/ind/state，可整体清理）
 STATE_DIR = DATA_DIR / "state"                 # 合成给 run_manage 的 state 三件套
 
-ROOT = Path(r"E:\A-data")
 PY = str(ROOT / ".venv" / "Scripts" / "python.exe")
 V2 = ROOT / "scripts" / "v2"                    # lakedb 等共享层
 APPS = ROOT / "apps"                            # strategy 包所在（import 语义）

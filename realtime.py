@@ -246,7 +246,7 @@ def xdxr_today(codes: list, target: str) -> list:
     """当天有除权除息事件的码（**当日因子未知 ⇒ 注入口径失真**，必须显式排除/提示）。"""
     if not codes:
         return []
-    xdir = config.ROOT / "parquet_v2" / "xdxr"
+    xdir = config.FACT_ROOT / "xdxr"
     files = sorted(xdir.glob("*.parquet"))
     if not files:
         return []

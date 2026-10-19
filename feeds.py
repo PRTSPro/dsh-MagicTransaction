@@ -73,9 +73,12 @@ def etf_latest_day() -> str:
     import duckdb as _dd
     con = _dd.connect(":memory:")
     try:
+        # 2026-10-17 三层迁移：原先是字符串里的 `'E:/A-data/parquet_v2/...'` 字面量，
+        # 批量替换后成了**两个字符串隐式拼接**（SQL 里出现 FACT_ROOT.as_posix() = SQL 语法错），
+        # 这里改成真 f-string（对象是 config.FACT_ROOT，单一来源在 scripts\v2\路径.py）。
         d = con.execute(
-            "SELECT max(trade_date) FROM read_parquet("
-            "'E:/A-data/parquet_v2/etf/etf_day/*.parquet')").fetchone()[0]
+            f"SELECT max(trade_date) FROM read_parquet("
+            f"'{config.FACT_ROOT.as_posix()}/etf/etf_day/*.parquet')").fetchone()[0]
         return d.strftime("%Y%m%d")
     finally:
         con.close()

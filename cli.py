@@ -1152,7 +1152,7 @@ def cmd_doctor(opts: dict, as_json: bool) -> int:
     # 除权事件表（recon 结论：引擎侧 ca.rs **无守门、缺失静默降级** ⇒ 实盘必须自己判）
     try:
         import duckdb as _dd
-        xdir = config.ROOT / "parquet_v2" / "xdxr"
+        xdir = config.FACT_ROOT / "xdxr"
         files = sorted(xdir.glob("*.parquet"))
         add("除权事件表 parquet_v2/xdxr", bool(files),
             f"{len(files)} 个年文件：{[f.name for f in files[-3:]]}")

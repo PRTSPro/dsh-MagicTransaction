@@ -842,7 +842,7 @@ def t_doctor_judges():
     biz = feeds.latest_trade_day()
     ind = feeds.ind_latest_day()
     assert ind >= biz, (ind, biz)
-    files = sorted((config.ROOT / "parquet_v2" / "xdxr").glob("*.parquet"))
+    files = sorted((config.FACT_ROOT / "xdxr").glob("*.parquet"))
     assert files, "xdxr 事件表缺失"
     mx = duckdb.connect().execute(
         f"SELECT max(ex_date) FROM read_parquet('{files[-1].as_posix()}')").fetchone()[0]
