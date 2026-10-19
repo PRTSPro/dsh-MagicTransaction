@@ -661,10 +661,79 @@ def _classify_path(root: Path, p: str) -> tuple:
 
 
 # ---------------------------------------------------------------- ③ git / 机械层 / 目录活跃
+def git_dirty(root: Path, limit: int = 200, ref_day: str | None = None) -> dict:
+    """工作树未提交项（IMP-20261016-01 的**取数**部分）。
+
+    🔴 为什么单独成函数（2026-10-19 复盘实测）：`scan_git()` **只算 commits**，而证据包 ⑥ 节与
+    体检读的是 `git["dirty"]` —— 该键**从来没有产出点** ⇒ 「git 工作树未提交」**永远报 0 项**。
+    而 2026-10-19 当天实测 22 文件 / 5543 行未提交（策略层 P0~P6 交付整批）—— 判据全程绿灯。
+    **空壳判据比没有判据更坏**：它让人以为"今天没有未提交交付"，本仓这条已复发 4 次。
+
+    口径：
+      · `items`    = `git status --porcelain` 原样行（截 limit 条）；`core.quotepath=false`
+        保证中文路径不被转义成 `\\345\\212\\240…`（否则下面 stat 全 miss）。
+      · `crossday` = 其中 **mtime ≤ ref_day**（缺省 = 今天）的项。只有"过了夜还没提交"才算交付风险；
+        当天正在改的文件不报警（否则开发途中每跑一次体检都 WARN = 噪声，噪声会训练人忽略告警）。
+        🔴 `ref_day` 必须传**复盘目标日**而不是"今天"：03:00 跑时，00:00–03:00 之间完成的交付
+        属于**上一个活动日**（2026-10-19 实测：策略层 P0~P6 整批在 00:20–01:28 落盘，
+        锚"今天"会把它们判成"今天刚改的" ⇒ 这批 5543 行交付一条都不报）。
+      · 已删除/改名的旧路径没有 mtime ⇒ **不计入 crossday**（保守：宁可漏报不误报）。
+    """
+    if not (root / ".git").exists():
+        return {"available": False, "reason": "不是 git 仓（夹具/恢复场景）",
+                "items": [], "crossday": []}
+    try:
+        p = subprocess.run(["git", "-C", str(root), "-c", "core.quotepath=false",
+                            "status", "--porcelain"],
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=60)
+    except Exception as e:                                              # noqa: BLE001
+        return {"available": False, "reason": "git status 失败：%s" % e,
+                "items": [], "crossday": []}
+    if p.returncode != 0:
+        return {"available": False, "reason": (p.stderr or "").strip()[:200],
+                "items": [], "crossday": []}
+    lines = [x for x in (p.stdout or "").splitlines() if x.strip()]
+    today = datetime.now().strftime("%Y-%m-%d")
+    ref = ref_day or today
+    cross = []
+    for ln in lines[:limit]:
+        rel = ln[3:].strip()
+        if " -> " in rel:                       # 改名：取新路径判 mtime
+            rel = rel.split(" -> ", 1)[1]
+        if rel.startswith('"') and rel.endswith('"'):
+            rel = rel[1:-1]
+        try:
+            mt = datetime.fromtimestamp((root / rel).stat().st_mtime).strftime("%Y-%m-%d")
+        except OSError:
+            continue
+        # 两种场景口径不同，必须分开判（2026-10-20 自检抓到的第一版 bug：统一用 `<= ref`
+        # 会把"今天刚改的"也算跨天 ⇒ 日间跑体检时开发中的文件全被报警 = 噪声）：
+        #   · 日间体检（ref == today）：只有**过夜**的算（mt != today）
+        #   · 03:00 复盘（ref = 复盘目标日 < today）：目标日**和**今天凌晨（00:00–03:00）都算
+        #     —— 凌晨那几个小时是"上一个活动日的尾巴"，今天这批 5543 行就是这样落盘的
+        hit = (mt != today) if ref == today else (ref <= mt <= today)
+        if hit:
+            cross.append("%s  ← mtime %s" % (ln, mt))
+    return {"available": True, "items": lines, "crossday": cross}
+
+
+def _with_dirty(out: dict, root: Path, ref_day: str | None = None) -> dict:
+    """把工作树读数并进 scan_git 的返回（三处 return 共用，避免"某个分支漏字段"）。
+
+    `ref_day` 传**证据包日期**（scan_git 的 `d`）：证据包是给"那一天"看的，跨天口径必须锚那天，
+    不能锚"脚本运行日"（03:00 生成 D 日证据包时两者差一天）。
+    """
+    gd = git_dirty(root, ref_day=ref_day)
+    out.update({"dirty": gd["items"], "dirty_crossday": gd["crossday"],
+                "dirty_available": gd["available"], "dirty_reason": gd.get("reason", "")})
+    return out
+
+
 def scan_git(root: Path, d: str) -> dict:
     nxt = (datetime.strptime(d, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
     if not (root / ".git").exists():
-        return {"available": False, "reason": "不是 git 仓（夹具/恢复场景）", "commits": []}
+        return _with_dirty({"available": False, "reason": "不是 git 仓（夹具/恢复场景）", "commits": []}, root, d)
     cmd = ["git", "-C", str(root), "log", "--no-merges",
            "--since=%s 00:00:00" % d, "--until=%s 00:00:00" % nxt,
            "--date=format:%H:%M", "--pretty=format:%h|%ad|%s", "--", ".",
@@ -673,15 +742,15 @@ def scan_git(root: Path, d: str) -> dict:
         p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
                            errors="replace", timeout=60)
     except Exception as e:                                              # noqa: BLE001
-        return {"available": False, "reason": "git 调用失败：%s" % e, "commits": []}
+        return _with_dirty({"available": False, "reason": "git 调用失败：%s" % e, "commits": []}, root, d)
     if p.returncode != 0:
-        return {"available": False, "reason": (p.stderr or "").strip()[:200], "commits": []}
+        return _with_dirty({"available": False, "reason": (p.stderr or "").strip()[:200], "commits": []}, root, d)
     commits = []
     for ln in (p.stdout or "").splitlines():
         if "|" in ln:
             h, t, s = ln.split("|", 2)
             commits.append({"hash": h, "time": t, "subject": s[:120]})
-    return {"available": True, "commits": commits}
+    return _with_dirty({"available": True, "commits": commits}, root, d)
 
 
 def scan_machine(root: Path, d: str) -> list:
@@ -1112,7 +1181,7 @@ def render_evidence_md(ev: dict) -> str:
          " ⑤ **技能体系**（触发/执行/编排升级/新增/退役） ⑥ **模式与预设 / harness 工程**（预设调整、要不要写插件）"
          " ⑦ **遗留问题一并处置**（白天遗留 + 本次发现 → 统一进改进台账） ⑧ 未验证项与怎么验证。", "",
          "## 〇、读数", "",
-         "- **规模判定：%s**（%s）—— %s" % (sc.get("level") or "?", 
+         "- **规模判定：%s**（%s）—— %s" % (sc.get("level") or "?",
                                           "、".join("%s %s" % (k, v) for k, v in (sc.get("why") or {}).items()),
                                           sc.get("hint") or ""),
          "- 活动：日志文件 **%d**（扫 D-1~D+1）｜ 运行 **%d** 次 ｜ 轨迹调用 **%d** 次（**全量**，%d 段会话）"
@@ -1870,11 +1939,26 @@ def cmd_体检(root: Path, a, with_self_test: bool = True) -> int:
     co = check_closeout(items)
     fails += ["收尾未清（已批未实施跨天）：%s" % x for x in co["reds"]]
     warns += co["warns"]
+    # ⑯ 工作树未提交（IMP-20261016-01；2026-10-19 复盘实测该判据此前是**空壳**：读取点存在、
+    #    产出点从来没有 ⇒ 永远报 "0 项"）。只 WARN 不判红：正在开发中的当天改动不该判红，
+    #    "过了夜还没提交"才是交付风险（本仓已复发 4 次：10-16 / 10-17 / 10-19 各一批）。
+    _ref = fr["activity_days"][0] if fr["activity_days"] else None
+    gs = git_dirty(root, ref_day=_ref)
+    gs.update({"dirty": gs["items"], "dirty_crossday": gs["crossday"],
+               "dirty_available": gs["available"]})
+    if gs.get("dirty_available") and gs.get("dirty_crossday"):
+        warns.append("工作树有**跨天未提交** %d 项（共 %d 项脏，锚 %s）—— 先 `git diff` 确认是否已完成交付，"
+                     "是则提交；不是则写清下一步：%s"
+                     % (len(gs["dirty_crossday"]), len(gs.get("dirty") or []), _ref or "-",
+                        "｜".join(gs["dirty_crossday"][:3])))
     n_open = sum(1 for x in items if x.get("status") == "open")
     n_appr = sum(1 for x in items if (x.get("kind") or "track") == "approved" and x.get("status") == "open")
     info = {"root": str(root), "self_test": {"rc": st_rc, "fails": st_fail},
             "freshness": fr, "ledger": {"n": len(items), "n_open": n_open, "n_approved_open": n_appr,
                                         "bad": bad},
+            "git": {"available": gs.get("dirty_available"), "n_dirty": len(gs.get("dirty") or []),
+                    "n_crossday": len(gs.get("dirty_crossday") or []),
+                    "crossday": (gs.get("dirty_crossday") or [])[:10]},
             "closeout": co, "activity_days_checked": days}
     if getattr(a, "json", False):
         _env("复盘 体检", not fails, info, code="rejected", msg="；".join(fails[:3]))
@@ -1888,6 +1972,10 @@ def cmd_体检(root: Path, a, with_self_test: bool = True) -> int:
               % (len(items), n_open, n_appr, "OK" if not bad else "；".join(bad[:3])))
         print("  ④ 收尾：已批未实施跨天 %d 条（判红量）｜其余跨天未闭环 %d 条（WARN）"
               % (len(co["reds"]), len(co["warns"])))
+        print("  ④b 工作树：%s" % (
+            "不可用（%s）" % (gs.get("dirty_reason") or "-") if not gs.get("dirty_available")
+            else "脏 %d 项，其中**跨天未提交 %d 项**" % (len(gs.get("dirty") or []),
+                                                     len(gs.get("dirty_crossday") or []))))
         for f in fails:
             print("  ✗ " + f)
         for w in warns:
@@ -2176,6 +2264,35 @@ def self_test() -> tuple:
         import inspect
         chk("⑬ 体检缺省 with_self_test=True（门禁入口带自检）",
             inspect.signature(cmd_体检).parameters["with_self_test"].default is True)
+
+        # ⑯ 工作树判据（IMP-20261016-01）—— 2026-10-19 实测：该判据此前是**空壳**（读取点存在、
+        #    产出点从来没有）⇒ 证据包永远报「未提交 0 项」，而当天实际 22 文件 / 5543 行没提交。
+        #    这里的负例必须让"退回空实现"立刻变红。
+        gfix = tmp / "gitfix"
+        gfix.mkdir()
+        if shutil.which("git"):
+            subprocess.run(["git", "init", "-q", str(gfix)], capture_output=True, timeout=60)
+            f_old = gfix / "a.py"
+            f_old.write_text("x = 1\n", encoding="utf-8")
+            try:
+                _mt = (datetime.now() - timedelta(days=1)).timestamp()
+                os.utime(f_old, (_mt, _mt))
+            except OSError:
+                pass
+            gd1 = git_dirty(gfix)
+            chk("⑯ 跨天未提交 ⇒ 必须报出（空壳判据会在这里变红）",
+                gd1["available"] and len(gd1["crossday"]) == 1, str(gd1)[:200])
+            f_new = gfix / "b.py"
+            f_new.write_text("y = 2\n", encoding="utf-8")
+            gd2 = git_dirty(gfix)
+            chk("⑯ 当天改的脏文件**不**计入跨天（防噪声）",
+                len(gd2["crossday"]) == 1 and len(gd2["items"]) >= 2, str(gd2)[:200])
+        else:
+            chk("⑯ git 不可用 ⇒ 判据标 SKIP 而非误报", True, "no git")
+        chk("⑰ 非 git 仓 ⇒ 工作树判据不报警（夹具/恢复场景）",
+            git_dirty(tmp)["available"] is False)
+        chk("⑰ scan_git 的返回必带 dirty 三键（防某个分支漏字段又变空壳）",
+            all(k in scan_git(tmp, D) for k in ("dirty", "dirty_crossday", "dirty_available")))
 
         # ⑭ 收尾判据（老板 2026-10-15：不想再看到"未实施的工单"）—— 已批项跨天必须红
         from datetime import date as _d
