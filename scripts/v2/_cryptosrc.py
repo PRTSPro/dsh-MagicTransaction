@@ -62,12 +62,23 @@ from __future__ import annotations
 
 import json
 import os
+import sys as _sys
 import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from pathlib import Path as _Path
 from typing import Any, Iterable
 
 import requests
+
+#: ── 原始层落盘骨架：**唯一实现**在 `落地\_原始层助手.py`（2026-10-18 四份实现收敛）──────
+#: 本模块只保留"绑在 `HttpClient` 上"的那层接线：按 `raw_key` 分组、**请求层自动落字节**、
+#: 作用域退出时落盘。合并成 JSON 数组 / 「只增不减」拒写 / 逐分片元数据 / 覆盖区间
+#: 全在助手模块里（差异表见其 docstring；逐字节对拍夹具见
+#: `工作区\架构审查_20261018\原始层对拍\对拍原始层.py`）。
+_sys.path.insert(0, str(_Path(__file__).resolve().parent / "落地"))
+from _原始层助手 import (Shard, join_chunks, merge_and_write,  # noqa: E402
+                         payload_of, sha256_hex)
 
 # ---------------------------------------------------------------- 常量
 
@@ -158,7 +169,15 @@ def raw_state() -> dict:
             "env": os.environ.get("ADATA_RAW_LAYER", "1"),
             # 缺 raw_key 而回落到 URL 末段的次数（按回落出的键计）——**非零就是丢数风险**：
             # 同端点下多标的/多周期共用一个文件名 ⇒ 后写覆盖前写（见 `binance_funding` docstring）
-            "key_fallback": dict(_RAW_KEY_FALLBACK)}
+            "key_fallback": dict(_RAW_KEY_FALLBACK),
+            # 「只增不减」**拒写**次数（2026-10-18 补的保护）：非零 ⇒ 有重跑拿到的分片比
+            # 已落盘的少、被 fail-closed 挡下（保留完整的那份），日志里有逐条告警
+            "kept": _RAW_KEPT["n"]}
+
+
+def _raw_log(msg: str) -> None:
+    """原始层告警的日志汇（**缩进在这里**；见 `_原始层助手._print_log` 的说明）。"""
+    print("  " + msg, flush=True)
 
 
 def _raw_on() -> bool:
@@ -196,6 +215,10 @@ _RAW_CMETA: dict[tuple[str, int], dict] = {}
 #: 实测 `binance_funding` 缺键 ⇒ `raw/crypto/<日>/fundingRate.gz` 每天只剩最后一只标的
 #: （2026-10-18：2 行 / ARUSDT，而该日 lake 有 525 只）。⇒ **非零即可疑**，由自检与报告消费。
 _RAW_KEY_FALLBACK: dict[str, int] = {}
+
+#: 「只增不减」**拒写**计数（进程内）：非零 ⇒ 有重跑拿到的分片比已落盘的少，被 fail-closed
+#: 挡下（保留已落盘那份）。逐条细节在 `_原始层助手.kept_records()` 与那条告警日志里。
+_RAW_KEPT: dict[str, int] = {"n": 0}
 
 
 # ---------------------------------------------------------------- 时间工具
@@ -380,34 +403,40 @@ class HttpClient:
                           f"同一端点的多标的/多周期会互相覆盖（请在取数函数里传 raw_key）",
                           flush=True)
             # 优先用响应**原始字节**（真·源原样）；只有拿不到响应体时才退化重序列化。
-            try:
-                payload = r.content
-            except Exception:  # noqa: BLE001
-                import json as _j
-                payload = _j.dumps(r.json(), ensure_ascii=False,
-                                   separators=(",", ":")).encode("utf-8")
+            payload, _reserialized = payload_of(r)
             if key not in _RAW_SEQ:
                 _RAW_SEQ[key] = 0
             seq = _RAW_SEQ[key]
             # 逐分片登记本次请求的 url/params（**不是**"本键首个请求"）——E-05 的修法：
             # 元数据与载荷靠**同一个 (key, seq)** 绑定，落盘时按 seq 顺序一并交给 `原始层.write`。
             _RAW_CMETA[(key, seq)] = {"index": seq, "url": url, "params": dict(params or {}),
-                                      "sha256": _sha256_bytes(payload), "bytes": len(payload)}
+                                      "sha256": sha256_hex(payload), "bytes": len(payload)}
             _RAW_BUF[(key, seq)] = payload
             _RAW_SEQ[key] = seq + 1
             self.raw_written += 1
         except Exception as e:  # noqa: BLE001
             self.raw_failed += 1
             if self.raw_failed <= 3:
-                print(f"  ⚠️ 原始层暂存失败（{type(e).__name__}: {e}）", flush=True)
+                _raw_log(f"⚠️ 原始层暂存失败（{type(e).__name__}: {e}）")
 
     def _raw_flush(self) -> dict:
-        """把本实例**本次作用域**攒下的分片合并落盘（同键多分片 → JSON 数组）。
+        r"""把本实例**本次作用域**攒下的分片合并落盘（同键多分片 → JSON 数组）。
 
         返回 {落盘份数, 分片数}。失败计入 `raw_failed`，不抛（不阻断取数）。
 
-        🔴 E-05：随载荷一起交出**这次**各分片的 url/params（`chunks=`）与**覆盖区间**
-        （`cover=`，由各分片请求区间取并集推）—— `.meta` 从此描述的就是这一份载荷本身。
+        🔴 2026-10-18 **收敛**：合并 / **「只增不减」拒写** / 逐分片元数据 / 覆盖区间都在
+        `_原始层助手`（本模块只留"按 `raw_key` 分组 + 归到数据日期"这层接线）。语义不变：
+        · E-05（`.meta` 描述的就是这一份载荷）—— 每片带自己的 url/params，逐片交给 `write`；
+        · **`partial`**（分页中途失败 ⇒ 半截文件留痕）—— 由 `_raw_scope` 置位后透传；
+        · **覆盖区间从字节读**（`cover_style="payload-bytes"`）—— 不夸大请求窗口。
+
+        🆕 **「只增不减」**（本轮补上，A 原先没有）：本次分片数 < 已落盘份数 ⇒ **拒写 + 告警**
+        （对照数取自 `.meta.note` 的 `xNchunks`，见 `_原始层助手.existing_chunks`）。理由：
+        一次不完整的重跑（限流丢页 / 中途失败）会把完整的那份原始层**静默抹掉**，而
+        `.meta`/索引看起来一切正常 —— 这是审计里"只有 C/D 有、A/B 没有"的那条安全差。
+        实测影响面（只读扫 `D:\A-data\raw` 全部索引 198,825 行）：历史上 crypto 域出现过
+        **2,475 处"同键分片数下降"**（其中 1,987 处是同一轮里多标的共用回落键造成的互相覆盖，
+        即包 E 那类事故；其余是补拉窗口变窄）。补上之后这些重跑会被拒写并留痕，而不是覆盖。
         """
         if not self.raw_domain or not self.raw_failed and not _RAW_BUF:
             return {"files": 0, "chunks": 0}
@@ -421,29 +450,30 @@ class HttpClient:
             if not parts:
                 continue
             chunks += len(parts)
-            payload = parts[0] if len(parts) == 1 else _join_chunks(parts)
             first = metas[0] if metas else {}
-            partial = bool(self._raw_partial)
+            # 分片原地序 = seq 序；元数据缺失只可能是"缓冲与元数据不同步"（同一 try 里成对赋值，
+            # 正常不可达）⇒ 缺的那片给空 url/params，仍逐片登记（宁可元数据稀薄，也不撒谎）。
+            metas = metas + [None] * (len(parts) - len(metas))
+            shards = [Shard(tag="resp", payload=p, url=(m or {}).get("url", ""),
+                            params=dict((m or {}).get("params") or {}))
+                      for p, m in zip(parts, metas)]
             try:
-                import 原始层 as _R
                 # ⚠️ 归到**数据日期**（请求区间起点），不是运行日 —— 否则多天补拉会互相覆盖
                 day = self.raw_date or _raw_day_of(first.get("params"))
-                res = _R.write(self.raw_domain, day, key, payload,
-                               url=first.get("url", ""), params=first.get("params"),
-                               chunks=metas or None,
-                               # 覆盖区间**先看字节**（`_cover_of_payload`）：分页中途失败时
-                               # "按参数推"会声称覆盖整个请求窗口（实测踩到，见该函数注释）
-                               cover=_cover_of_chunks(metas, payload),
-                               partial=partial,
-                               note=("http-bytes" if len(parts) == 1
-                                     else f"http-bytes x{len(parts)}chunks"))
-                if not res.get("error") and not res.get("skipped"):
+                st = merge_and_write(domain=self.raw_domain, day=day, ident=key, shards=shards,
+                                     cover_style="payload-bytes", partial=self._raw_partial,
+                                     guard=True, log=_raw_log,
+                                     refuse_hint="（缺页由 补拉原始层.py / 加密归档源 重取）")
+                if st.get("kept"):
+                    _RAW_KEPT["n"] += 1
+                if st.get("files"):
                     files += 1
+                if st.get("failed"):
+                    self.raw_failed += int(st["failed"])
             except Exception as e:  # noqa: BLE001
                 self.raw_failed += 1
                 if self.raw_failed <= 3:
-                    print(f"  ⚠️ 原始层写失败（{type(e).__name__}: {e}）—— 已继续取数",
-                          flush=True)
+                    _raw_log(f"⚠️ 原始层合并落盘失败（{type(e).__name__}: {e}）")
         for k in list(_RAW_SEQ):
             if k in keys:
                 _RAW_SEQ.pop(k, None)
@@ -451,67 +481,13 @@ class HttpClient:
 
 
 def _join_chunks(parts: list[bytes]) -> bytes:
-    """把同键的多个分片拼成**一个 JSON 数组**（保留每片的原始字节，逐片可还原）。
+    """同键多分片拼成**一个 JSON 数组**（保留每片原始字节，逐片可还原）。
 
+    ⚠️ 2026-10-18 收敛：实现上移到 `_原始层助手.join_chunks`（**唯一实现**）。这里保留旧名，
+    因为 `scripts\\v2\\原始层.py` 的自检注释引用了 `_cryptosrc._join_chunks`。
     形状：`[<页1 原文>,<页2 原文>,…]` —— 单分片时不拼（保持与源逐字节一致）。
     """
-    return b"[" + b",".join(parts) + b"]"
-
-
-def _sha256_bytes(b: bytes) -> str:
-    import hashlib as _h
-    return _h.sha256(bytes(b)).hexdigest()
-
-
-def _cover_of_payload(payload: bytes) -> dict | None:
-    r"""从**载荷字节**推这份响应覆盖的数据日区间 → `{"start","end","src":"payload"}`。
-
-    🔴 为什么不直接用请求参数（2026-10-18 实测，包 F 回补时抓到）：分页**中途失败**时
-    `_raw_scope` 仍会把已成功的那几页落盘，而"按参数推"的覆盖区间是**整个请求窗口**
-    ⇒ 实测一份只有 10-13~10-16 的 1m 文件声称自己覆盖到 10-17 ⇒ 续跑判据被它骗过、
-    缺口留在原地（覆盖判据**从字节读**才把它照出来）。这里改成从字节里扫时间戳：
-    Binance 的 klines/funding/data 三类载荷都带毫秒时间戳（`openTime`/`fundingTime`/
-    `timestamp`，或数组首元素），且都落在**同一个窄区间**（2020-09 之后、2030 之前）。
-    ⚠️ 只取 min/max 两个端点（不做逐条日期集合）—— 精确的"哪几天"由判据侧的结构化 prober
-    （`质检\原始层质检.probe_binance_json`）负责；这里只保证「元数据不夸大」。
-    扫不到（形态不认识）⇒ 返回 None，调用方退回请求参数并标 `src="chunks"`。
-    """
-    import re as _re
-    # 13 位毫秒：1.6e12(2020-09)~1.9e12(2030) 这一段才是"时间戳"，别的量级不认（**不猜**）
-    ms = [int(m) for m in _re.findall(rb"\b1[6-9][0-9]{11}\b", payload)]
-    if not ms:
-        return None
-    return {"start": _ms_to_day(min(ms)), "end": _ms_to_day(max(ms)), "src": "payload"}
-
-
-def _ms_to_day(ms: int) -> str:
-    return datetime.fromtimestamp(int(ms) / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
-
-
-def _cover_of_chunks(metas: list[dict], payload: bytes = b"") -> dict | None:
-    """覆盖区间：**先看字节**（`_cover_of_payload`），扫不到才用各分片请求区间的并集。
-
-    为什么要并集（兜底路径）：一份文件可能由多页拼成（Binance 1m × 多日 = 多页），
-    每页各带一个请求区间；覆盖判据要回答的是"**这份文件里有没有 D 那天的字节**"。
-    认不出（无时间参数、也不认形态）⇒ 返回 None，`原始层.write` 会退到"按首片参数推"。
-    """
-    got = _cover_of_payload(payload) if payload else None
-    if got:
-        return got
-    import 原始层 as _R
-    los, his = [], []
-    for m in metas or []:
-        g = _R.cover_from_params(m.get("params"))
-        if not g:
-            continue
-        if g.get("start"):
-            los.append(g["start"])
-        if g.get("end"):
-            his.append(g["end"])
-    if not los and not his:
-        return None
-    return {"start": min(los) if los else min(his), "end": max(his) if his else max(los),
-            "src": "chunks"}
+    return join_chunks(parts)
 
 
 @contextmanager
@@ -541,10 +517,8 @@ def _raw_scope(http: HttpClient, key: str):
             http.raw_files += st.get("files", 0)
         except Exception as e:  # noqa: BLE001
             http.raw_failed += 1
-            print(f"  ⚠️ 原始层合并落盘失败（{type(e).__name__}: {e}）", flush=True)
+            _raw_log(f"⚠️ 原始层合并落盘失败（{type(e).__name__}: {e}）")
         http._raw_partial = prev_partial
-
-
 
 
 def _raw_day_of(params: dict | None) -> str:
@@ -1249,6 +1223,58 @@ def _self_test() -> int:
                   f"cover={ {k: cov7.get(k) for k in ('start', 'end', 'partial', 'src')} }）：",
                   "OK" if good7 else "FAIL")
             ok &= bool(good7)
+
+            # ---- ⑧ 🔴 **「只增不减」拒写**（2026-10-18 补的保护：审计实测"只有公告/研报有"那条）：
+            #         先落 3 片，再用一份**只有 2 片**的跑同一 (日,标识)（= 限流丢页 / 中途失败的
+            #         真实形态）⇒ **必须拒写**：载荷仍是 3 片那份、`raw_state()["kept"]` 记数、
+            #         告警行可见。fail-closed 的理由：**新载荷变短属于"源抖动"还是"真修正"
+            #         无法判定** ⇒ 拒绝 + 留痕，绝不静默采用短的那份（放行一次不完整重跑，
+            #         就会把完整的那份静默抹掉，而 `.meta`/索引看起来一切正常）。
+            #         负例化身：`_raw_flush` 传 `guard=False`（或 `existing_chunks` 恒 0）⇒ FAIL。
+            import contextlib as _ctx8
+            import io as _io8
+            G8, day8 = "GGGUSDT.klines.1m", "2026-10-13"
+
+            def _feed_shards(n: int, http) -> None:
+                with _raw_scope(http, G8):
+                    for i in range(n):
+                        http._raw_land(
+                            "https://api.binance.com/api/v3/klines",
+                            {"symbol": "GGGUSDT", "interval": "1m",
+                             "startTime": 1791849600000 + i * 86400000,
+                             "endTime": 1791849600000 + (i + 1) * 86400000 - 1},
+                            _FakeResp(json.dumps(bars).encode()))
+
+            h8a = HttpClient(pause=0.0, budget_s=60.0, proxy="", raw_domain=RAW_DOMAIN)
+            _feed_shards(3, h8a)
+            three = _R.read(RAW_DOMAIN, day8, G8) or b""
+            m8a = _R.read_meta(RAW_DOMAIN, day8, G8)
+            h8b = HttpClient(pause=0.0, budget_s=60.0, proxy="", raw_domain=RAW_DOMAIN)
+            _out8 = _io8.StringIO()
+            with _ctx8.redirect_stdout(_out8):
+                _feed_shards(2, h8b)                         # 更短的一次重跑
+            still = _R.read(RAW_DOMAIN, day8, G8) or b""
+            kept8 = raw_state()["kept"]
+            good8 = (m8a.get("chunks_n") == 3 and sha256_hex(still) == sha256_hex(three)
+                     and h8b.raw_files == 0 and kept8 >= 1
+                     and "拒绝覆盖" in _out8.getvalue())
+            print(f"  ⑧ 更短的重跑被**拒写**（已落盘 {m8a.get('chunks_n')} 片仍在 / "
+                  f"载荷未变={sha256_hex(still) == sha256_hex(three)} / 本次落盘={h8b.raw_files} 份 / "
+                  f"kept={kept8} / 告警可见={'拒绝覆盖' in _out8.getvalue()}）：",
+                  "OK" if good8 else "FAIL")
+            ok &= bool(good8)
+
+            # ---- ⑨ 同片数的重跑**不许**被误拒（拒写只针对"变少"；相等 = 幂等重写，必须放行）
+            #         负例化身：把 `n_old > n` 写成 `n_old >= n` ⇒ 本项 FAIL（正常重跑被挡住）。
+            h8c = HttpClient(pause=0.0, budget_s=60.0, proxy="", raw_domain=RAW_DOMAIN)
+            _feed_shards(3, h8c)
+            m8c = _R.read_meta(RAW_DOMAIN, day8, G8)
+            good9 = (h8c.raw_files == 1 and m8c.get("chunks_n") == 3
+                     and raw_state()["kept"] == kept8)
+            print(f"  ⑨ 同片数重跑**不被误拒**（本次落盘={h8c.raw_files} 份 / "
+                  f"chunks_n={m8c.get('chunks_n')} / kept 未变={raw_state()['kept'] == kept8}）：",
+                  "OK" if good9 else "FAIL")
+            ok &= bool(good9)
         finally:
             _R.RAW_ROOT = saved
             RAW_ENABLED = saved_enabled
