@@ -342,10 +342,34 @@ def t_market_snapshot():
             assert k in m["stale_layers"], f"{k}={v} 落后于 {day_iso} 却没报"
 
 
+def _drop_books(*names: str) -> None:
+    """从**测试台账**里删掉若干账户（只用于测试隔离；不碰真实台账 —— 本模块开头已把
+    `LIVE_DATA` 指到临时目录）。
+
+    为什么要这个：`t_daily_guard` 走的是 `cmd_daily --force` ⇒ `_run_all` 会遍历
+    **台账里的全部账户**。而 `t_account_provenance`（`t9`）故意注册了一个**不存在的**
+    策略文件路径（`E:\\x\\b2_lowvol.py`，为的是验证"账户记住了怎么建的"）⇒ 前者会撞上它、
+    报 `BadArgs: 读取策略失败`。这是**用例互相污染**（结果取决于执行顺序），
+    2026-10-18 实测暴露（此前 live 整体不可导入，这套件根本跑不起来，所以没被看见）。
+    """
+    con = store.connect()
+    try:
+        for n in names:
+            con.execute("DELETE FROM accounts WHERE strategy = ?", [n])
+    finally:
+        con.close()
+
+
 @case
 def t_daily_guard():
-    """daily 的"日更未完成"守门：库里最新 < 今天（工作日）⇒ **rc=1 停手**（自动化不许静默用旧数据）。"""
+    """daily 的"日更未完成"守门：库里最新 < 今天（工作日）⇒ **rc=1 停手**（自动化不许静默用旧数据）。
+
+    2026-10-18 修（用例隔离）：本用例会触发 `_run_all`（遍历全部账户），因此**必须让台账干净** ——
+    先把其它用例留下的"故意坏掉的账户"清掉，跑完再复原，否则结果取决于执行顺序。
+    """
     from live import cli as live_cli, feeds as _feeds
+    _stale_books = ("t9", "t_fz")            # 别的用例故意造过的"不可加载"账户
+    _drop_books(*_stale_books)
     real = _feeds.latest_trade_day
     _feeds.latest_trade_day = lambda: "20200101"          # 明显早于今天（工作日）
     try:
@@ -356,6 +380,7 @@ def t_daily_guard():
         assert rc2 == 0, f"--force 应越过守门：rc={rc2}"
     finally:
         _feeds.latest_trade_day = real
+        del live_cli._run_all                  # 撤销桩，免得上游用例被它影响
 
 
 @case
