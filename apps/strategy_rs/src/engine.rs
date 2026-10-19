@@ -66,6 +66,151 @@ pub struct Cfg {
     /// Some 时只覆盖给到的键、其余仍走 defaults（由 pf_of 的 and_then 兜底）。
     /// 用途：成本压力测试（真引擎重放）与无成本对拍（2026-10-12）。
     pub fees: Option<serde_json::Value>,
+    /// 风控配置（P2，2026-10-19）。**None = 不启用 ⇒ 行为与改造前逐位一致**。
+    /// 只做「停」与「拒」，不做「自动平仓」—— 老板 2026-10-19 拍板：急停只停开仓 + 告警。
+    pub risk: Option<RiskCfg>,
+    /// 账户续跑源（P3 地基，2026-10-19）：`account.json` 路径（`Pf::snapshot_full` 的全精度
+    /// dump）。**None = 从零开始（旧行为逐位不变）**。
+    ///
+    /// 语义：把该账户当作本次运行的**起点**（cash / 批次持仓 / 累计费用 / 已实现盈亏），
+    /// 历史成交**不带入**（本次只报本次产生的成交）。
+    /// 用途：把长区间切成数段、段间用真实账户推进 ⇒ 策略在每段都能看到**真账户**
+    ///（而不是 `pipeline` 现行"幻想试跑态 + 冻结参考态"那套开环近似）。
+    pub resume_from: Option<String>,
+    /// 运行结束时把**全精度**账户写到这里（`account.json`），供下一段 `resume_from`。
+    pub emit_account: Option<String>,
+    /// **行情截断**（P6 模拟盘，2026-10-19）：只处理 `bar.date <= as_of` 的 bar
+    /// （等价于"把 bars 快照截断到今天"，但不用复制文件）。**None = 不截断（旧行为逐位不变）**。
+    ///
+    /// 为什么需要它：逐日推进时若给引擎**全量** bars，T 日那一次运行里 T 日决策可以直接
+    /// 匹配到 T+2 的 bar 成交（顺延），而账户只推进到 T ⇒ 时序错乱
+    ///（实测 3 个月窗口：46 vs 35 笔、费用差 18 倍）。
+    pub as_of: Option<String>,
+    /// **挂单读入**（P6）：上一段未成交的决策（JSON 数组），与本次决策合并处理。
+    /// 与 `as_of` 配合才有意义：截断后"决策后无可用 bar"的单子会输出到 `pending_out`，
+    /// 次日读回来继续找成交 bar —— 这就是模拟盘需要的**挂单跨日**。
+    pub pending_in: Option<String>,
+    /// **挂单写出**（P6）：本次仍未成交（`决策后无可用 bar（区间末端）`）的决策写到这里。
+    /// 每项带 `attempts`（已挂次数）：`> defer_max` 的**不再写出**（记 rejects，防无限挂单）。
+    pub pending_out: Option<String>,
+}
+
+/// 风控配置（P2）。所有阈值都是**比例**（0,1]，由调用方显式给；缺省 None = 该条不启用。
+///
+/// 设计取舍（2026-10-19，见 `工作区\策略层架构调整_20261019\策略层架构评估_20261019.md`）：
+/// - **落在引擎内**：只有引擎在顺序撮合时有真实 cash/持仓/成交价，
+///   Python 管线拿到的账户是幻想试态 ⇒ 在那里做急停等于用假账本风控。
+/// - **只停开仓**：触发后 buy 一律拒单、sell 照常；不自动平仓（会与"零止损零止盈"类
+///   策略的出场契约冲突，且 A 股 T+1 当日也卖不掉）。
+/// - **估值口径 = mark-to-last-fill**（最后一次成交价），不是当日收盘 —— 因为主循环只走过
+///   决策点，拿不到"每日收盘"；用成交 bar 的 close 会引入**前视**（NextOpen 模式下成交 bar
+///   的 close 在次日收盘）。产物里显式回显 `risk.equity_basis`，不藏这个近似。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RiskCfg {
+    /// 单票名义暴露 / 权益 上限
+    pub max_symbol_exposure_pct: Option<f64>,
+    /// 组合总名义暴露 / 权益 上限
+    pub max_total_exposure_pct: Option<f64>,
+    /// 组合回撤急停：权益自峰值回撤超过该比例 ⇒ 停止开仓（只停买，不停卖）
+    pub max_drawdown_stop_pct: Option<f64>,
+    /// 单日开仓笔数上限（防抖 / 防信号爆炸）
+    pub max_entries_per_day: Option<usize>,
+}
+
+impl RiskCfg {
+    /// 从 JSON 对象解析；未知键 / 越界值一律 **fail-closed 报错**（bad_args 语义）。
+    pub fn from_json(v: &serde_json::Value) -> Result<Self, String> {
+        let obj = v
+            .as_object()
+            .ok_or_else(|| "bad_args: --risk-config 须是 JSON 对象".to_string())?;
+        let mut cfg = RiskCfg::default();
+        let mut unknown: Vec<&str> = Vec::new();
+        let pct = |k: &str, val: &serde_json::Value| -> Result<f64, String> {
+            let f = val
+                .as_f64()
+                .ok_or_else(|| format!("bad_args: risk.{k} 须为数字"))?;
+            if !(f.is_finite() && f > 0.0 && f <= 1.0) {
+                return Err(format!("bad_args: risk.{k} 须在 (0,1]，实际 {f}"));
+            }
+            Ok(f)
+        };
+        for (k, val) in obj {
+            match k.as_str() {
+                "max_symbol_exposure_pct" => cfg.max_symbol_exposure_pct = Some(pct(k, val)?),
+                "max_total_exposure_pct" => cfg.max_total_exposure_pct = Some(pct(k, val)?),
+                "max_drawdown_stop_pct" => cfg.max_drawdown_stop_pct = Some(pct(k, val)?),
+                "max_entries_per_day" => {
+                    let n = val.as_u64().ok_or_else(|| {
+                        "bad_args: risk.max_entries_per_day 须为非负整数".to_string()
+                    })?;
+                    cfg.max_entries_per_day = Some(n as usize);
+                }
+                other => unknown.push(other),
+            }
+        }
+        if !unknown.is_empty() {
+            // 拼错键 ⇒ 静默失效是本项目反复踩过的坑，这里必须报错
+            return Err(format!(
+                "bad_args: --risk-config 出现未知键 {unknown:?}（可用：max_symbol_exposure_pct / \
+                 max_total_exposure_pct / max_drawdown_stop_pct / max_entries_per_day）"
+            ));
+        }
+        Ok(cfg)
+    }
+
+    /// 是否一条规则都没开（开了也是无操作 ⇒ 走旧路径）
+    pub fn is_empty(&self) -> bool {
+        self.max_symbol_exposure_pct.is_none()
+            && self.max_total_exposure_pct.is_none()
+            && self.max_drawdown_stop_pct.is_none()
+            && self.max_entries_per_day.is_none()
+    }
+}
+
+/// 解析 `--risk-config` 的 JSON 文本（**空串 ⇒ None = 不启用**，旧行为逐位不变）。
+///
+/// 给了空对象 `{}` 会报错而不是静默不启用 —— "传了配置但没生效"是本项目反复踩的坑
+/// （拼错键、空对象、默认值覆盖），这里一律 fail-closed。
+pub fn parse_risk_cfg(s: &str) -> Result<Option<RiskCfg>, String> {
+    let t = s.trim();
+    if t.is_empty() {
+        return Ok(None);
+    }
+    let v: serde_json::Value = serde_json::from_str(t)
+        .map_err(|e| format!("bad_args: --risk-config 不是合法 JSON: {e}"))?;
+    let cfg = RiskCfg::from_json(&v)?;
+    if cfg.is_empty() {
+        return Err(
+            "bad_args: --risk-config 是空对象（一条规则都没开）—— 要么不传该参数，要么给规则"
+                .to_string(),
+        );
+    }
+    Ok(Some(cfg))
+}
+
+/// 一次风控动作（可观测账：产物里能看见"这条被拦了、哪条规则拦的"）
+#[derive(Debug, Clone)]
+pub struct RiskEvent {
+    pub time: String,
+    pub date: String,
+    pub ts_code: String,
+    /// 规则名：halt / symbol_exposure / total_exposure / entries_per_day
+    pub rule: &'static str,
+    /// halt 触发时刻 / 每次拦单时刻
+    pub detail: String,
+}
+
+/// 风控可观测账（未启用时全零；`enabled=false` 表示走的是旧路径）
+#[derive(Debug, Default, Clone)]
+pub struct RiskReport {
+    pub enabled: bool,
+    /// 权益口径：mark-to-last-fill（见 `RiskCfg` 注释）
+    pub equity_basis: &'static str,
+    pub rejects: usize,
+    pub halted_at: Option<String>,
+    pub events: Vec<RiskEvent>,
+    pub equity_peak: f64,
+    pub equity_last: f64,
 }
 
 impl Default for Cfg {
@@ -81,6 +226,12 @@ impl Default for Cfg {
             emit_state: None,
             xdxr: None,
             fees: None,
+            risk: None,
+            resume_from: None,
+            emit_account: None,
+            as_of: None,
+            pending_in: None,
+            pending_out: None,
         }
     }
 }
@@ -127,6 +278,10 @@ pub struct Summary {
     pub equity_days_extended: usize,
     /// 状态三件套输出信息（emit_state 时）
     pub state: Option<crate::state::StateInfo>,
+    /// 风控可观测账（P2；未启用时 `enabled=false`、全零 —— 旧行为逐位不变）
+    pub risk: RiskReport,
+    /// 续跑账户快照路径（P3；`cfg.emit_account` 给了才有）—— 全精度，见 `Pf::snapshot_full`
+    pub account_path: Option<String>,
 }
 
 struct Planned {
@@ -147,12 +302,91 @@ pub fn run(
     intraday: Option<&HashMap<String, Vec<Bar>>>,
     cfg: &Cfg,
 ) -> Result<Summary, String> {
-    let decisions = store.decisions()?;
-    if decisions.is_empty() {
+    let mut decisions = store.decisions()?;
+    // ---------- P6：挂单读入（`--pending-in`）----------
+    // 上一段未成交的决策在这里接回来，与本段决策一起按 (time, ts_code, action DESC) 排序处理。
+    // `attempts` 每次 +1；超过 `defer_max` 的不再续挂（记 rejects，防无限挂单）。
+    if let Some(pin) = &cfg.pending_in {
+        // 首日没有挂单文件 ⇒ 视为空（不是错误）；**文件存在但解析失败才报错**。
+        let txt = if std::path::Path::new(pin).exists() {
+            std::fs::read_to_string(pin)
+                .map_err(|e| format!("bad_args: 读挂单文件失败 {pin}: {e}"))?
+        } else {
+            String::new()
+        };
+        if !txt.trim().is_empty() {
+            let arr: Vec<serde_json::Value> = serde_json::from_str(&txt)
+                .map_err(|e| format!("bad_args: 挂单文件不是 JSON 数组 {pin}: {e}"))?;
+            for v in arr {
+                let attempts = v
+                    .get("attempts")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                // 🔴 上限 = `defer_max + 1`，不是 `defer_max`：一次跑的候选窗是
+                //    **defer_max+1 个交易日**，逐日推进时每天只试 1 根 bar ⇒ 要挂满同样多天
+                //    才等价。设成 defer_max 会少挂一天、静默丢单
+                //    （2026-10-19 实测：35 笔基准只跑出 22 笔）。
+                if attempts > u64::from(cfg.defer_max) + 1 {
+                    continue; // 挂太久了：丢弃（不静默续挂）
+                }
+                let f = |k: &str| v.get(k).and_then(serde_json::Value::as_f64);
+                let s = |k: &str| {
+                    v.get(k)
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .to_string()
+                };
+                decisions.push(Decision {
+                    ts_code: s("ts_code"),
+                    time: s("time"),
+                    action: s("action"),
+                    qty: f("qty").map(|x| x as i64),
+                    frac: f("frac"),
+                    weight: f("weight"),
+                    prio: f("prio"),
+                    reduce_only: v
+                        .get("reduce_only")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false),
+                    // 成交回报要继续用**原始**决策时间（见 Decision::orig_time）
+                    orig_time: v
+                        .get("orig_time")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string)
+                        .or_else(|| Some(s("time"))),
+                });
+            }
+            decisions.sort_by(|a, b| {
+                a.time
+                    .cmp(&b.time)
+                    .then_with(|| a.ts_code.cmp(&b.ts_code))
+                    .then_with(|| b.action.cmp(&a.action))
+            });
+        }
+    }
+    if decisions.is_empty() && cfg.as_of.is_none() {
         return Err("rejected: 决策序列里没有 buy/sell 事件".into());
     }
+    // P6 逐日推进（给了 `--as-of`）：某天**既没有新决策、也没有挂单**是合法的"空推进"——
+    // 仍要输出权益与账户快照，否则调用方没法把日历连续推进下去。
     // 一次载入决策涉及标的的 bar（内存二分找候选；上限 = 内存安全阀）
-    let bars_mem = store.load_bars_inmem(15_000_000)?;
+    // 挂单标的也要载入 bar（`decisions` 视图只含决策文件，不含 pending_in 读进来的）
+    let extra_codes: Vec<String> = {
+        let mut v: Vec<String> = decisions.iter().map(|d| d.ts_code.clone()).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
+    let mut bars_mem = store.load_bars_default(&extra_codes)?;
+    // ---------- P6：日线行情截断（`--as-of`）----------
+    // 只保留 `bar.date <= as_of`：逐日推进时不给引擎"未来的 bar"，否则 T 日决策会直接
+    // 匹配到 T+2 的成交 bar（顺延），而账户只推进到 T ⇒ 时序错乱。
+    if let Some(as_of) = &cfg.as_of {
+        for v in bars_mem.values_mut() {
+            let n = v.partition_point(|b| b.date.as_str() <= as_of.as_str());
+            v.truncate(n);
+        }
+    }
     let empty: Vec<Bar> = Vec::new();
 
     // ---------- 除权除息事件表（缺失 → 空表 = 无事件，旧行为逐位一致） ----------
@@ -168,8 +402,10 @@ pub fn run(
     };
     // 已生效的应用流水（权益曲线与状态重放同源消费，避免各自重判配股参与）
     let mut ca_applied: Vec<AppliedCa> = Vec::new();
-    // 全局推进游标：事件按 (ex_date, ts_code) 升序，成交按 (time, ...) 升序 → 单指针即可
-    let mut ca_idx = 0usize;
+    // 🔴 除权游标的**初值在重建账户之后**才定（见下方 `ca_idx`）：
+    //    续跑时必须从 `as_of` 之后开始 —— 2026-10-19 实测事故：不跳会把持有期之前的
+    //    历史送转/分红全部重放到续跑持仓上，100 股被 105 次送转放大成 8727 股、
+    //    期末现金从 10 万虚增到 129 万，而引擎照常 rc=0 出报表。
 
     // ---------- A 计划：找成交 bar（含顺延） ----------
     let mut plans: Vec<Planned> = Vec::with_capacity(decisions.len());
@@ -275,6 +511,54 @@ pub fn run(
         });
     }
 
+    // ---------- P6：挂单写出（`--pending-out`）----------
+    // 只有"决策后无可用 bar（区间末端）"才续挂 —— 它正是 `--as-of` 截断造成的
+    // 「今天还没到成交日」；顺延超限/T+1/资金不足属于**拒绝**，不该跨日重试。
+    if let Some(pout) = &cfg.pending_out {
+        let mut out: Vec<serde_json::Value> = Vec::new();
+        for p in &plans {
+            if p.fill.is_some() {
+                continue;
+            }
+            let Some(g) = &p.giveup else { continue };
+            if !g.contains("无可用 bar") {
+                continue;
+            }
+            let prev = std::fs::read_to_string(pout)
+                .ok()
+                .and_then(|t| serde_json::from_str::<Vec<serde_json::Value>>(&t).ok())
+                .unwrap_or_default();
+            let attempts = prev
+                .iter()
+                .find(|v| {
+                    v.get("ts_code").and_then(serde_json::Value::as_str) == Some(&p.d.ts_code)
+                        && v.get("time").and_then(serde_json::Value::as_str) == Some(&p.d.time)
+                        && v.get("action").and_then(serde_json::Value::as_str) == Some(&p.d.action)
+                })
+                .and_then(|v| v.get("attempts"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            // 🔴 `time` 必须推进到**本次已试到的最后一天**（= as_of），不能保留原始决策时间：
+            //    否则下次运行又从头试一遍已试过的 bar ⇒ `defer` 的跨日计数重复累计，
+            //    决策被提前判"顺延超限"或被重复撮合（2026-10-19 实测：42 vs 35 笔、现金差 36 万）。
+            let next_time = cfg.as_of.clone().unwrap_or_else(|| p.d.time.clone());
+            out.push(serde_json::json!({
+                "ts_code": p.d.ts_code, "time": next_time,
+                // 🔴 保留**最初**的决策时间：挂单会被推进多轮，`p.d.time` 早已不是原始值
+                "orig_time": p.d.orig_time.clone().unwrap_or_else(|| p.d.time.clone()),
+                "action": p.d.action,
+                "qty": p.d.qty, "frac": p.d.frac, "weight": p.d.weight,
+                "prio": p.d.prio, "reduce_only": p.d.reduce_only,
+                "attempts": attempts + 1,
+            }));
+        }
+        std::fs::write(
+            pout,
+            serde_json::to_string_pretty(&out).unwrap_or_else(|_| "[]".into()),
+        )
+        .map_err(|e| format!("error: 挂单写出失败 {pout}: {e}"))?;
+    }
+
     // ---------- B 按成交时点排序（无成交 bar 的放弃单排最后；同刻卖先于买 = 契约 v2） ----------
     let side_rank = |p: &Planned| -> u8 { if p.d.action == "sell" { 0 } else { 1 } };
     plans.sort_by(|a, b| {
@@ -305,19 +589,39 @@ pub fn run(
     // 成本费率：cfg.fees 给了就用它（只覆盖给到的键），否则 None ⇒ pf_of 回落 defaults。
     // **不传 ⇒ 逐位不变**（2026-10-12 加开关时的硬约束）。
     let fees = cfg.fees.as_ref();
-    let mut pf: Pf = sim_core::portfolio::pf_of(&json!({}), cfg.capital, fees)?;
+    let (mut pf, resume_as_of): (Pf, Option<String>) = match cfg.resume_from.as_deref() {
+        None => (
+            sim_core::portfolio::pf_of(&json!({}), cfg.capital, fees)?,
+            None,
+        ),
+        Some(path) => resume_pf(path, cfg.capital, fees)?,
+    };
+    // 除权游标：事件按 (ex_date, ts_code) 升序、成交按 (time, ...) 升序 ⇒ 单指针推进。
+    // **续跑时从 `as_of` 之后开始**（理由见上方事故注释）。
+    let mut ca_idx = match resume_as_of.as_deref() {
+        None => 0usize,
+        Some(as_of) => table
+            .ordered()
+            .partition_point(|e| e.ex_date.as_str() <= as_of),
+    };
+    // 段初持仓（P3）：captured 在**任何成交之前**，供 state 三件套输出时植入起点。
+    let initial_lots = pf.lots_dump();
     let mut trades: Vec<Trade> = Vec::new();
     let mut rejects: Vec<Reject> = Vec::new();
     // 每笔成功成交后的**全精度**现金快照（权益曲线用它，不用 trades 的 round 值累计）
     let mut cash_log: Vec<(String, f64)> = Vec::new();
     // 撮合期净持仓（槽位判定用；与 Pf 账本独立，sim_core 零改动）
     let mut held: HashMap<String, i64> = HashMap::new();
+    // `weight` 协议（P4）与风控共用的"最后成交价"——权益估算的 mark（无前视：只含已成交价）
+    let mut last_px: HashMap<String, f64> = HashMap::new();
+    // ---------- 风控状态（P2；cfg.risk=None ⇒ disabled，所有检查短路 ⇒ 旧行为逐位不变） ----------
+    let mut risk = RiskRt::new(cfg.risk.clone());
 
     for p in &plans {
         // fill 是权威：有成交 bar 就执行；giveup 仅在无 fill 时作为拒单原因
         let Some(bar) = &p.fill else {
             rejects.push(Reject {
-                decision_time: p.d.time.clone(),
+                decision_time: p.d.orig_time.clone().unwrap_or_else(|| p.d.time.clone()),
                 ts_code: p.d.ts_code.clone(),
                 side: p.d.action.clone(),
                 reason: p.giveup.clone().unwrap_or_else(|| "无成交".into()),
@@ -328,6 +632,8 @@ pub fn run(
         // 由于计划已按成交时点全局升序，"当日首笔之前" 与 "开盘前" 等价（两笔之间无任何成交，
         // 现金池状态与开盘时相同）；配股的资金判定因此也发生在当日任何成交之前。
         // 事件日之后无成交时，游标停在此处，由收尾兜底推进到区间末（见下）。
+        // 风控日切：结算上一日权益 → 更新峰值 → 判组合急停（未启用时内部立即 return，零副作用）
+        risk.on_date(&bar.date, &pf, &held);
         drain_ca(
             &table,
             &mut ca_idx,
@@ -359,7 +665,7 @@ pub fn run(
                 && held_count(&held) >= cfg.max_positions
             {
                 rejects.push(Reject {
-                    decision_time: p.d.time.clone(),
+                    decision_time: p.d.orig_time.clone().unwrap_or_else(|| p.d.time.clone()),
                     ts_code: p.d.ts_code.clone(),
                     side: "buy".into(),
                     reason: format!("仓位已满（max-positions={}）", cfg.max_positions),
@@ -371,17 +677,25 @@ pub fn run(
                 Some(n) => {
                     if n <= 0 {
                         rejects.push(Reject {
-                            decision_time: p.d.time.clone(),
+                            decision_time: p
+                                .d
+                                .orig_time
+                                .clone()
+                                .unwrap_or_else(|| p.d.time.clone()),
                             ts_code: p.d.ts_code.clone(),
                             side: "buy".into(),
                             reason: format!("qty 非法（须为正整数，实际 {n}）"),
                         });
                         continue;
                     }
-                    let q = (n / pf.lot as i64) * pf.lot as i64;
+                    let q = (n / pf.lot) * pf.lot;
                     if q <= 0 {
                         rejects.push(Reject {
-                            decision_time: p.d.time.clone(),
+                            decision_time: p
+                                .d
+                                .orig_time
+                                .clone()
+                                .unwrap_or_else(|| p.d.time.clone()),
                             ts_code: p.d.ts_code.clone(),
                             side: "buy".into(),
                             reason: format!("qty 非法（{n} 不足一手 {}）", pf.lot),
@@ -391,48 +705,126 @@ pub fn run(
                     q
                 }
                 None => {
-                    // frac（契约 v2 修订）= 现金比例（策略化 size）；缺省 = cfg.size_fraction
-                    let budget = match p.d.frac {
-                        Some(f) => {
-                            if !(0.0 < f && f <= 1.0) {
-                                rejects.push(Reject {
-                                    decision_time: p.d.time.clone(),
-                                    ts_code: p.d.ts_code.clone(),
-                                    side: "buy".into(),
-                                    reason: format!("frac 非法（须在 (0,1]，实际 {f}）"),
-                                });
-                                continue;
-                            }
-                            pf.cash * f
+                    // ---------- 契约 v6（P4，2026-10-19）：**目标权重**协议 ----------
+                    // 语义：本次买入让该标的市值达到 `权益 × weight`。与 `frac` 的差别：
+                    // 分母是**权益**（不是现金）、且是**目标值**（不是增量）⇒ K 只等权组合
+                    // 可直接写 `weight=1/K`，不会再出现"逐笔顺序扣减 ⇒ 权重几何递减"。
+                    if let Some(w) = p.d.weight {
+                        if !(0.0..=1.0).contains(&w) {
+                            rejects.push(Reject {
+                                decision_time: p
+                                    .d
+                                    .orig_time
+                                    .clone()
+                                    .unwrap_or_else(|| p.d.time.clone()),
+                                ts_code: p.d.ts_code.clone(),
+                                side: "buy".into(),
+                                reason: format!("weight 非法（须在 [0,1]，实际 {w}）"),
+                            });
+                            continue;
                         }
-                        None => pf.cash * cfg.size_fraction,
-                    };
-                    let q = ((budget / price / pf.lot as f64).floor() as i64) * pf.lot as i64;
-                    if q <= 0 {
-                        rejects.push(Reject {
-                            decision_time: p.d.time.clone(),
-                            ts_code: p.d.ts_code.clone(),
-                            side: "buy".into(),
-                            reason: format!(
-                                "资金不足：可用 {:.2} × {:.2} 不足一手（价格 {:.4}）",
-                                pf.cash,
-                                p.d.frac.unwrap_or(cfg.size_fraction),
-                                price
-                            ),
-                        });
-                        continue;
+                        let eq = equity_est(&pf, &held, &last_px, price);
+                        let cur = held.get(code).copied().unwrap_or(0).max(0) as f64 * price;
+                        let target = eq * w;
+                        let delta = target - cur;
+                        if delta <= 0.0 {
+                            // 已达/超过目标权重 ⇒ 这条买入不成立（**不静默按 0.95 兜底**）
+                            rejects.push(Reject {
+                                decision_time: p
+                                    .d
+                                    .orig_time
+                                    .clone()
+                                    .unwrap_or_else(|| p.d.time.clone()),
+                                ts_code: p.d.ts_code.clone(),
+                                side: "buy".into(),
+                                reason: format!(
+                                    "目标权重已满足（target {:.2} ≤ 现有市值 {:.2}，weight {w}）",
+                                    target, cur
+                                ),
+                            });
+                            continue;
+                        }
+                        let q = ((delta / price / pf.lot as f64).floor() as i64) * pf.lot;
+                        if q <= 0 {
+                            rejects.push(Reject {
+                                decision_time: p
+                                    .d
+                                    .orig_time
+                                    .clone()
+                                    .unwrap_or_else(|| p.d.time.clone()),
+                                ts_code: p.d.ts_code.clone(),
+                                side: "buy".into(),
+                                reason: format!(
+                                    "目标金额不足一手（需补 {:.2} 元 ÷ 价 {:.4} < {} 股）",
+                                    delta, price, pf.lot
+                                ),
+                            });
+                            continue;
+                        }
+                        q
+                    } else {
+                        // frac（契约 v2 修订）= 现金比例（策略化 size）；缺省 = cfg.size_fraction
+                        let budget = match p.d.frac {
+                            Some(f) => {
+                                if !(0.0 < f && f <= 1.0) {
+                                    rejects.push(Reject {
+                                        decision_time: p
+                                            .d
+                                            .orig_time
+                                            .clone()
+                                            .unwrap_or_else(|| p.d.time.clone()),
+                                        ts_code: p.d.ts_code.clone(),
+                                        side: "buy".into(),
+                                        reason: format!("frac 非法（须在 (0,1]，实际 {f}）"),
+                                    });
+                                    continue;
+                                }
+                                pf.cash * f
+                            }
+                            None => pf.cash * cfg.size_fraction,
+                        };
+                        let q = ((budget / price / pf.lot as f64).floor() as i64) * pf.lot;
+                        if q <= 0 {
+                            rejects.push(Reject {
+                                decision_time: p
+                                    .d
+                                    .orig_time
+                                    .clone()
+                                    .unwrap_or_else(|| p.d.time.clone()),
+                                ts_code: p.d.ts_code.clone(),
+                                side: "buy".into(),
+                                reason: format!(
+                                    "资金不足：可用 {:.2} × {:.2} 不足一手（价格 {:.4}）",
+                                    pf.cash,
+                                    p.d.frac.unwrap_or(cfg.size_fraction),
+                                    price
+                                ),
+                            });
+                            continue;
+                        }
+                        q
                     }
-                    q
                 }
             };
+            if let Some(reason) = risk.check_buy(&p.d, bar, price, qty, &pf, &held) {
+                rejects.push(Reject {
+                    decision_time: p.d.orig_time.clone().unwrap_or_else(|| p.d.time.clone()),
+                    ts_code: p.d.ts_code.clone(),
+                    side: "buy".into(),
+                    reason,
+                });
+                continue;
+            }
             match pf.buy(code, price, qty, &bar.time, "") {
                 Ok(tr) => {
+                    risk.on_fill(code, price);
+                    last_px.insert(code.to_string(), price); // weight 协议的权益 mark
                     *held.entry(p.d.ts_code.clone()).or_insert(0) += qty;
                     trades.push(trade_from(&p.d, bar, p.defers, &tr));
                     cash_log.push((bar.date.clone(), pf.cash)); // 全精度现金
                 }
                 Err(e) => rejects.push(Reject {
-                    decision_time: p.d.time.clone(),
+                    decision_time: p.d.orig_time.clone().unwrap_or_else(|| p.d.time.clone()),
                     ts_code: p.d.ts_code.clone(),
                     side: "buy".into(),
                     reason: e,
@@ -442,7 +834,7 @@ pub fn run(
             let avail = pf.sellable(code, Some(&bar.date));
             if avail <= 0 {
                 rejects.push(Reject {
-                    decision_time: p.d.time.clone(),
+                    decision_time: p.d.orig_time.clone().unwrap_or_else(|| p.d.time.clone()),
                     ts_code: p.d.ts_code.clone(),
                     side: "sell".into(),
                     reason: format!("T+1 可卖不足：该标的当日无更早批次（决策 {}）", p.d.time),
@@ -457,18 +849,25 @@ pub fn run(
                     Some(f) => {
                         if !(0.0 < f && f <= 1.0) {
                             rejects.push(Reject {
-                                decision_time: p.d.time.clone(),
+                                decision_time: p
+                                    .d
+                                    .orig_time
+                                    .clone()
+                                    .unwrap_or_else(|| p.d.time.clone()),
                                 ts_code: p.d.ts_code.clone(),
                                 side: "sell".into(),
                                 reason: format!("frac 非法（须在 (0,1]，实际 {f}）"),
                             });
                             continue;
                         }
-                        let q =
-                            (((avail as f64) * f / pf.lot as f64).floor() as i64) * pf.lot as i64;
+                        let q = (((avail as f64) * f / pf.lot as f64).floor() as i64) * pf.lot;
                         if q <= 0 {
                             rejects.push(Reject {
-                                decision_time: p.d.time.clone(),
+                                decision_time: p
+                                    .d
+                                    .orig_time
+                                    .clone()
+                                    .unwrap_or_else(|| p.d.time.clone()),
                                 ts_code: p.d.ts_code.clone(),
                                 side: "sell".into(),
                                 reason: format!(
@@ -484,17 +883,25 @@ pub fn run(
                 Some(n) => {
                     if n <= 0 {
                         rejects.push(Reject {
-                            decision_time: p.d.time.clone(),
+                            decision_time: p
+                                .d
+                                .orig_time
+                                .clone()
+                                .unwrap_or_else(|| p.d.time.clone()),
                             ts_code: p.d.ts_code.clone(),
                             side: "sell".into(),
                             reason: format!("qty 非法（须为正整数，实际 {n}）"),
                         });
                         continue;
                     }
-                    let q = ((n / pf.lot as i64) * pf.lot as i64).min(avail);
+                    let q = ((n / pf.lot) * pf.lot).min(avail);
                     if q <= 0 {
                         rejects.push(Reject {
-                            decision_time: p.d.time.clone(),
+                            decision_time: p
+                                .d
+                                .orig_time
+                                .clone()
+                                .unwrap_or_else(|| p.d.time.clone()),
                             ts_code: p.d.ts_code.clone(),
                             side: "sell".into(),
                             reason: format!("qty 非法（{n} 不足一手 {}）", pf.lot),
@@ -506,12 +913,14 @@ pub fn run(
             };
             match pf.sell(code, price, qty, &bar.time, "") {
                 Ok(tr) => {
+                    risk.on_fill(code, price); // 卖出价同样是"已知价"，用于日切估值
+                    last_px.insert(code.to_string(), price);
                     *held.entry(p.d.ts_code.clone()).or_insert(0) -= qty;
                     trades.push(trade_from(&p.d, bar, p.defers, &tr));
                     cash_log.push((bar.date.clone(), pf.cash)); // 全精度现金
                 }
                 Err(e) => rejects.push(Reject {
-                    decision_time: p.d.time.clone(),
+                    decision_time: p.d.orig_time.clone().unwrap_or_else(|| p.d.time.clone()),
                     ts_code: p.d.ts_code.clone(),
                     side: "sell".into(),
                     reason: e,
@@ -576,7 +985,31 @@ pub fn run(
     let cash_final = pf.cash;
     let pf_fees = pf.total_fees;
 
+    // ---------- 账户续跑快照（P3 地基，2026-10-19） ----------
+    // 未给 `emit_account` 则不写任何文件（旧行为不受影响）。写的是**全精度** dump，
+    // 供下一段 `--resume-from` 使用；给人看的 state 三件套仍是 round 过的另一套。
+    // `as_of` = 本段最后一次记账的日期（成交或除权）—— 下一段据此跳过此前的除权事件。
+    // 🔴 必须回退到 `cfg.as_of`：**无成交的那一天也要有一个时点**，否则快照的 `as_of` 为空
+    //    ⇒ 下一段 resume 时不跳过历史除权事件 ⇒ 持仓被重放放大、卖出后现金暴涨
+    //    （2026-10-19 实测：逐日推进 31 天，期末现金变成 **11.4 亿**）。
+    let account_as_of = cash_log
+        .last()
+        .map(|(d, _)| d.clone())
+        .or_else(|| trades.last().map(|t| t.date.clone()))
+        .or_else(|| cfg.as_of.clone())
+        .unwrap_or_default();
+    let account_path = match &cfg.emit_account {
+        None => None,
+        Some(p) => {
+            std::fs::write(p, pf.snapshot_full(&account_as_of).to_string())
+                .map_err(|e| format!("error: 账户快照写入失败 {p}: {e}"))?;
+            Some(p.clone())
+        }
+    };
+
     // ---------- 状态三件套（试跑输出，manage 契约 §2） ----------
+    // `initial` = **段初持仓**：续跑段必须在 positions 起点就带上上一段的仓位，
+    // 否则 `manage` 在第二段看不到那些票（2026-10-19 实测事故）。非续跑时为空 ⇒ 行为不变。
     let state = match &cfg.emit_state {
         Some(dir) => Some(crate::state::emit(
             &bars_mem,
@@ -584,6 +1017,7 @@ pub fn run(
             &equity,
             &ca_applied,
             dir,
+            &initial_lots,
         )?),
         None => None,
     };
@@ -598,7 +1032,56 @@ pub fn run(
         equity_carry_days,
         equity_days_extended,
         state,
+        risk: risk.report(),
+        account_path,
     })
+}
+
+/// 从 `account.json`（`Pf::snapshot_full` 的全精度 dump）重建账户 —— 续跑（P3 地基）。
+///
+/// **fail-closed**：文件读不到 / JSON 非法 / `schema != 1` / dump 里带历史成交 —— 一律报错。
+/// 绝不静默退回"从零开始"：那会把"分段回测"悄悄变成"每段重置资金"，而结果看起来照常出。
+fn resume_pf(
+    path: &str,
+    capital: f64,
+    fees: Option<&serde_json::Value>,
+) -> Result<(Pf, Option<String>), String> {
+    let txt = std::fs::read_to_string(path)
+        .map_err(|e| format!("bad_args: resume-from 读取失败 {path}: {e}"))?;
+    let v: serde_json::Value = serde_json::from_str(&txt)
+        .map_err(|e| format!("bad_args: resume-from 不是合法 JSON {path}: {e}"))?;
+    let schema = v
+        .get("schema")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
+    if schema != 1 {
+        return Err(format!(
+            "bad_args: resume-from 的 schema 须为 1，实际 {schema}（{path}）—— \
+             续跑源必须是 `Pf::snapshot_full` 的产物（含 {{schema/portfolio 两键}}），\
+             不能拿给人看的 `state/trades|positions|equity.parquet` 顶替（那套已 round，有舍入差）"
+        ));
+    }
+    let trades_n = v
+        .pointer("/portfolio/trades")
+        .and_then(serde_json::Value::as_array)
+        .map(|a| a.len())
+        .unwrap_or(0);
+    if trades_n > 0 {
+        return Err(format!(
+            "bad_args: resume-from 的账户快照带 {trades_n} 条历史成交 —— 续跑源应是 \
+             `snapshot_full` 的产物（trades 恒空）；带旧成交会让本段报表重复计入历史。"
+        ));
+    }
+    let mut pf = sim_core::portfolio::pf_of(&v, capital, fees)?;
+    pf.trades.clear(); // 双保险（上面已拒非空 trades）
+    // `as_of` = 该账户状态的时点。续跑侧据此**跳过 ex_date <= as_of 的除权事件** ——
+    // 不跳会把持有期之前的历史送转/分红全部重放（2026-10-19 实测：100 股 → 8727 股）。
+    // 缺 `as_of` 不算错（向后兼容），但会退化成"重放全部历史事件"，所以这里显式告警式注释。
+    let as_of = v
+        .get("as_of")
+        .and_then(serde_json::Value::as_str)
+        .map(|s| s.to_string());
+    Ok((pf, as_of))
 }
 
 /// 推进除权除息游标：把 `ex_date <= upto` 的事件按 (ex_date, ts_code) 顺序应用到组合。
@@ -628,9 +1111,273 @@ fn drain_ca(
     }
 }
 
+/// 权益估算（`weight` 协议用）：现金 + 持仓 × **最后成交价**；无成交价的标的回退 `fallback`。
+///
+/// 口径说明：只用**已发生的成交价**做 mark ⇒ **无前视**；与风控 `RiskRt::equity` 同口径。
+fn equity_est(
+    pf: &Pf,
+    held: &HashMap<String, i64>,
+    last: &HashMap<String, f64>,
+    fallback: f64,
+) -> f64 {
+    let mut eq = pf.cash;
+    for (c, q) in held {
+        if *q > 0 {
+            let px = last
+                .get(c)
+                .copied()
+                .filter(|x| x.is_finite() && *x > 0.0)
+                .unwrap_or(fallback);
+            eq += *q as f64 * px;
+        }
+    }
+    eq
+}
+
 /// 撮合期持仓标的数（净 qty > 0 的标的；槽位机制用 —— 不用 Pf 内部账本，保持 sim_core 零改动）
 fn held_count(held: &HashMap<String, i64>) -> usize {
     held.values().filter(|q| **q > 0).count()
+}
+
+// ---------------------------------------------------------------------------
+// 风控运行时（P2，2026-10-19）
+//
+// 为什么在引擎内而不是 Python 管线：只有引擎在顺序撮合时持有**真实** cash/持仓/成交价；
+// Python 管线手里的账户是"幻想试跑"产物（1e9 资金 + 1e-4 仓位），在那上面做急停等于用假账本风控。
+//
+// 三条不变量（改动时别破坏）：
+//   ① `cfg = None` ⇒ 每个方法**立即 return**，不产生任何副作用（events/rejects 全空）——
+//      这是"默认关 ⇒ 旧 run 逐位不变"的实现保证；
+//   ② 只拦 `buy`，`sell` 一律放行（急停不停减仓；A 股 T+1 当日也卖不掉）；
+//   ③ 估值只用**已知价**（最后一次成交价 / 成本价兜底），绝不拿成交 bar 的 close
+//      —— NextOpen 模式下那根 bar 的 close 属于次日，用它会前视。
+// ---------------------------------------------------------------------------
+struct RiskRt {
+    cfg: Option<RiskCfg>,
+    cur_date: String,
+    entries_today: usize,
+    equity_peak: f64,
+    equity_last: f64,
+    halted_at: Option<String>,
+    /// code -> 最后一次成交价（mark-to-last-fill）
+    last_px: HashMap<String, f64>,
+    rejects: usize,
+    events: Vec<RiskEvent>,
+}
+
+impl RiskRt {
+    fn new(cfg: Option<RiskCfg>) -> Self {
+        RiskRt {
+            cfg: cfg.filter(|c| !c.is_empty()), // 空配置 = 没开任何规则 ⇒ 走旧路径
+            cur_date: String::new(),
+            entries_today: 0,
+            equity_peak: 0.0,
+            equity_last: 0.0,
+            halted_at: None,
+            last_px: HashMap::new(),
+            rejects: 0,
+            events: Vec::new(),
+        }
+    }
+
+    /// 权益估值：现金 + 持仓 × 最后成交价（无则回退成本价）
+    fn equity(&self, pf: &Pf, held: &HashMap<String, i64>) -> f64 {
+        let mut eq = pf.cash;
+        for (code, q) in held {
+            if *q > 0 {
+                let px = self
+                    .last_px
+                    .get(code)
+                    .copied()
+                    .filter(|p| *p > 0.0)
+                    .unwrap_or_else(|| pf.avg_cost(code));
+                eq += *q as f64 * px;
+            }
+        }
+        eq
+    }
+
+    /// 日切换：结算上一日权益 → 更新峰值 → 判组合急停 → 重置当日计数。
+    /// **无前视**：此刻的所有 mark 都来自已发生的成交。
+    fn on_date(&mut self, date: &str, pf: &Pf, held: &HashMap<String, i64>) {
+        let Some(stop) = self.cfg.as_ref().and_then(|c| c.max_drawdown_stop_pct) else {
+            // 没开急停也要维护峰值（报告里有用），但不算回撤
+            self.update_peak(date, pf, held);
+            return;
+        };
+        let eq = self.equity(pf, held);
+        self.equity_last = eq;
+        if self.cur_date.is_empty() || self.equity_peak <= 0.0 {
+            self.equity_peak = eq.max(0.0);
+        } else if eq > self.equity_peak {
+            self.equity_peak = eq;
+        }
+        if self.halted_at.is_none() && self.equity_peak > 0.0 {
+            let dd = eq / self.equity_peak - 1.0;
+            if dd <= -stop {
+                self.halted_at = Some(date.to_string());
+                self.events.push(RiskEvent {
+                    time: date.to_string(),
+                    date: date.to_string(),
+                    ts_code: String::new(),
+                    rule: "halt",
+                    detail: format!(
+                        "组合回撤 {:.2}% 触发急停（阈值 {:.2}%；峰值 {:.2}；当前 {:.2}）",
+                        dd * 100.0,
+                        stop * 100.0,
+                        self.equity_peak,
+                        eq
+                    ),
+                });
+            }
+        }
+        self.cur_date = date.to_string();
+        self.entries_today = 0;
+    }
+
+    fn update_peak(&mut self, date: &str, pf: &Pf, held: &HashMap<String, i64>) {
+        if self.cur_date == date {
+            return;
+        }
+        let eq = self.equity(pf, held);
+        self.equity_last = eq;
+        if self.cur_date.is_empty() || eq > self.equity_peak {
+            self.equity_peak = eq;
+        }
+        self.cur_date = date.to_string();
+        self.entries_today = 0;
+    }
+
+    fn on_fill(&mut self, code: &str, price: f64) {
+        if self.cfg.is_none() || !price.is_finite() || price <= 0.0 {
+            return;
+        }
+        self.last_px.insert(code.to_string(), price);
+    }
+
+    /// 买入前风控检查：`Some(reason)` = 拒单（写进 rejects，可见）。
+    fn check_buy(
+        &mut self,
+        d: &Decision,
+        bar: &Bar,
+        price: f64,
+        add_qty: i64,
+        pf: &Pf,
+        held: &HashMap<String, i64>,
+    ) -> Option<String> {
+        // 先把配置值复制出来（Copy 类型）—— 否则 `&self.cfg` 的借用会与后面的 `&mut self` 冲突
+        let c = self.cfg.as_ref()?;
+        let (max_sym, max_tot, max_day) = (
+            c.max_symbol_exposure_pct,
+            c.max_total_exposure_pct,
+            c.max_entries_per_day,
+        );
+        let deny = |rt: &mut RiskRt, rule: &'static str, reason: String| -> Option<String> {
+            rt.rejects += 1;
+            rt.events.push(RiskEvent {
+                time: bar.time.clone(),
+                date: bar.date.clone(),
+                ts_code: d.ts_code.clone(),
+                rule,
+                detail: reason.clone(),
+            });
+            Some(reason)
+        };
+
+        // ① 组合急停（最高优先级：一旦触发，所有开仓都停）
+        if let Some(at) = self.halted_at.clone() {
+            return deny(self, "halt", format!("组合急停已触发（{at}），停止开仓"));
+        }
+        // ② 单日开仓笔数
+        let day_limit_hit = max_day.is_some_and(|n| self.entries_today >= n);
+        if day_limit_hit {
+            return deny(
+                self,
+                "entries_per_day",
+                format!("单日开仓笔数已达上限 {}", max_day.unwrap_or(0)),
+            );
+        }
+        if !(price.is_finite() && price > 0.0) || add_qty <= 0 {
+            return None; // 价格/数量非法交给下游原有校验（不在这里重复判）
+        }
+        let eq = self.equity(pf, held);
+        if !(eq.is_finite() && eq > 0.0) {
+            // 权益算不出来 ⇒ fail-closed：不许开仓（判不了就不能放行）
+            return deny(
+                self,
+                "total_exposure",
+                format!("权益不可用（{eq}），拒绝开仓"),
+            );
+        }
+        // ③ 单票名义暴露
+        if let Some(pct) = max_sym {
+            let cur = held.get(&d.ts_code).copied().unwrap_or(0).max(0);
+            let after = (cur + add_qty) as f64 * price;
+            let ratio = after / eq;
+            if ratio > pct + 1e-12 {
+                return deny(
+                    self,
+                    "symbol_exposure",
+                    format!(
+                        "单票暴露 {:.2}% 超上限 {:.2}%（现有 {} 股 + 本次 {} 股 @ {:.4}，权益 {:.2}）",
+                        ratio * 100.0,
+                        pct * 100.0,
+                        cur,
+                        add_qty,
+                        price,
+                        eq
+                    ),
+                );
+            }
+        }
+        // ④ 组合总暴露
+        if let Some(pct) = max_tot {
+            let mut expo = 0.0;
+            for (code, q) in held {
+                if *q > 0 {
+                    let px = self
+                        .last_px
+                        .get(code)
+                        .copied()
+                        .filter(|p| *p > 0.0)
+                        .unwrap_or_else(|| pf.avg_cost(code));
+                    expo += *q as f64 * px;
+                }
+            }
+            let after = expo + add_qty as f64 * price;
+            let ratio = after / eq;
+            if ratio > pct + 1e-12 {
+                return deny(
+                    self,
+                    "total_exposure",
+                    format!(
+                        "组合暴露 {:.2}% 超上限 {:.2}%（现有 {:.2} + 本次 {:.2}，权益 {:.2}）",
+                        ratio * 100.0,
+                        pct * 100.0,
+                        expo,
+                        add_qty as f64 * price,
+                        eq
+                    ),
+                );
+            }
+        }
+        // 通过 ⇒ 计一次当日开仓
+        self.entries_today += 1;
+        None
+    }
+
+    fn report(self) -> RiskReport {
+        let enabled = self.cfg.is_some();
+        RiskReport {
+            enabled,
+            equity_basis: "mark_to_last_fill",
+            rejects: self.rejects,
+            halted_at: self.halted_at,
+            events: self.events,
+            equity_peak: self.equity_peak,
+            equity_last: self.equity_last,
+        }
+    }
 }
 
 fn trade_from(d: &Decision, bar: &Bar, defers: u32, tr: &serde_json::Value) -> Trade {
@@ -642,7 +1389,8 @@ fn trade_from(d: &Decision, bar: &Bar, defers: u32, tr: &serde_json::Value) -> T
         .unwrap_or(&d.action)
         .to_string();
     Trade {
-        decision_time: d.time.clone(),
+        // 挂单跨日时 `d.time` 已被推进到 `as_of`；成交回报仍用**原始**决策时间
+        decision_time: d.orig_time.clone().unwrap_or_else(|| d.time.clone()),
         ts_code: d.ts_code.clone(),
         time: bar.time.clone(),
         date: bar.date.clone(),
@@ -797,7 +1545,426 @@ mod tests {
         // 旧行为基线：**不覆盖费率**（走 sim_core::portfolio::defaults）——
         // 加成本开关时的硬约束「不传 = 逐位不变」正是靠这个 None 表达
         fees: None,
+        // 旧行为基线：**不启用风控**（P2 硬约束「不传 --risk-config ⇒ 逐位不变」靠这个 None 表达）
+        risk: None,
+        // 旧行为基线：**不从账户续跑、不写账户快照**（P3 地基，同上：不传即逐位不变）
+        resume_from: None,
+        emit_account: None,
+        // 旧行为基线：**不截断行情、无挂单**（P6，同上：不传即逐位不变）
+        as_of: None,
+        pending_in: None,
+        pending_out: None,
     };
+
+    // ------------------------------------------------------------------
+    // P2 风控（2026-10-19）：四条规则 + 默认关 + 配置 fail-closed
+    // ------------------------------------------------------------------
+
+    /// 默认关：未传配置时 `risk.enabled=false`、账全零、交易结果不变。
+    #[test]
+    fn risk_disabled_keeps_run_identical() {
+        let bars = [
+            "'000001.SZ','2024-01-02',10.0,10.6,9.9,10.5,1000.0,10000.0",
+            "'000001.SZ','2024-01-03',10.0,10.6,9.9,10.5,1000.0,10000.0",
+        ];
+        let dec = ["'000001.SZ','2024-01-02','buy',1000"];
+        let (b, d, dir) = fixture_qty(&bars, &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let s = run(&store, None, &F).expect("run");
+        assert_eq!(s.trades.len(), 1, "{:?}", s.rejects);
+        assert!(!s.risk.enabled, "未传配置时 risk.enabled 必须为 false");
+        assert_eq!(s.risk.rejects, 0);
+        assert!(s.risk.events.is_empty());
+        assert!(s.risk.halted_at.is_none());
+        assert_eq!(s.risk.equity_basis, "mark_to_last_fill");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 单日开仓笔数上限：同日第二笔开仓被拒（进 rejects，可见，不静默）。
+    #[test]
+    fn risk_max_entries_per_day_blocks_second() {
+        let bars = [
+            "'000001.SZ','2024-01-02',10.0,10.6,9.9,10.5,1000.0,10000.0",
+            "'000001.SZ','2024-01-03',10.0,10.6,9.9,10.5,1000.0,10000.0",
+            "'000002.SZ','2024-01-02',10.0,10.6,9.9,10.5,1000.0,10000.0",
+            "'000002.SZ','2024-01-03',10.0,10.6,9.9,10.5,1000.0,10000.0",
+        ];
+        let dec = [
+            "'000001.SZ','2024-01-02','buy',1000",
+            "'000002.SZ','2024-01-02','buy',1000",
+        ];
+        let (b, d, dir) = fixture_qty(&bars, &dec);
+        let cfg = Cfg {
+            risk: Some(RiskCfg {
+                max_entries_per_day: Some(1),
+                ..Default::default()
+            }),
+            ..F
+        };
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let s = run(&store, None, &cfg).expect("run");
+        assert_eq!(s.trades.len(), 1, "只许一笔开仓：{:?}", s.rejects);
+        assert_eq!(s.rejects.len(), 1);
+        assert!(
+            s.rejects[0].reason.contains("单日开仓笔数已达上限"),
+            "{}",
+            s.rejects[0].reason
+        );
+        assert_eq!(s.risk.rejects, 1);
+        assert_eq!(s.risk.events.len(), 1);
+        assert_eq!(s.risk.events[0].rule, "entries_per_day");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 单票暴露上限：一次买入顶过阈值 ⇒ 拒；上限放到 100% ⇒ 同一笔放行（**正反例同测**）。
+    #[test]
+    fn risk_symbol_exposure_blocks_and_allows() {
+        let bars = [
+            "'000001.SZ','2024-01-02',10.0,10.6,9.9,10.0,1000.0,10000.0",
+            "'000001.SZ','2024-01-03',10.0,10.6,9.9,10.0,1000.0,10000.0",
+        ];
+        // 95,000 股 @10 = 95 万 ≈ 期初权益 100 万的 95%
+        let dec = ["'000001.SZ','2024-01-02','buy',95000"];
+        let (b, d, dir) = fixture_qty(&bars, &dec);
+
+        let tight = Cfg {
+            risk: Some(RiskCfg {
+                max_symbol_exposure_pct: Some(0.5),
+                ..Default::default()
+            }),
+            ..F
+        };
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let s = run(&store, None, &tight).expect("run");
+        assert_eq!(s.trades.len(), 0);
+        assert_eq!(s.rejects.len(), 1);
+        assert!(
+            s.rejects[0].reason.contains("单票暴露"),
+            "{}",
+            s.rejects[0].reason
+        );
+
+        let loose = Cfg {
+            risk: Some(RiskCfg {
+                max_symbol_exposure_pct: Some(1.0),
+                ..Default::default()
+            }),
+            ..F
+        };
+        let store2 = Store::open_ex(&b, &d, None).expect("open");
+        let s2 = run(&store2, None, &loose).expect("run");
+        assert_eq!(s2.trades.len(), 1, "上限 100% 时应放行：{:?}", s2.rejects);
+        assert_eq!(s2.risk.rejects, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 组合回撤急停：腰斩卖出后权益跌破阈值 ⇒ 后续开仓被拒（**只停买，不停卖**）。
+    #[test]
+    fn risk_halt_stops_entries_after_drawdown() {
+        let bars = [
+            "'000001.SZ','2024-01-02',10.0,10.6,9.9,10.0,1000.0,10000.0",
+            "'000001.SZ','2024-01-03',10.0,10.6,9.9,10.0,1000.0,10000.0",
+            "'000001.SZ','2024-01-04',5.0,5.2,4.9,5.0,1000.0,10000.0",
+            "'000001.SZ','2024-01-05',5.0,5.2,4.9,5.0,1000.0,10000.0",
+            "'000002.SZ','2024-01-06',10.0,10.6,9.9,10.0,1000.0,10000.0",
+            "'000002.SZ','2024-01-07',10.0,10.6,9.9,10.0,1000.0,10000.0",
+        ];
+        let dec = [
+            "'000001.SZ','2024-01-02','buy',50000", // 01-03 成交 @10 → 50 万
+            "'000001.SZ','2024-01-04','sell',50000", // 01-05 成交 @5 → 现金 75 万（权益 −25%）
+            "'000002.SZ','2024-01-06','buy',1000",  // 01-07 成交前应被急停拦下
+        ];
+        let (b, d, dir) = fixture_qty(&bars, &dec);
+        let cfg = Cfg {
+            risk: Some(RiskCfg {
+                max_drawdown_stop_pct: Some(0.05),
+                ..Default::default()
+            }),
+            ..F
+        };
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let s = run(&store, None, &cfg).expect("run");
+        assert_eq!(s.trades.len(), 2, "买+卖应都成交：{:?}", s.rejects);
+        assert_eq!(s.rejects.len(), 1, "{:?}", s.rejects);
+        assert!(
+            s.rejects[0].reason.contains("组合急停"),
+            "{}",
+            s.rejects[0].reason
+        );
+        assert_eq!(s.risk.halted_at.as_deref(), Some("2024-01-07"));
+        assert_eq!(s.risk.events.len(), 2, "一条 halt + 一条被拦的开仓");
+        assert_eq!(s.risk.events[0].rule, "halt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 配置解析 fail-closed：空对象 / 拼错键 / 越界 / 非 JSON 一律报错（不静默失效）。
+    #[test]
+    fn risk_config_parse_fails_closed() {
+        assert!(parse_risk_cfg("").expect("空串").is_none(), "空串 = 不启用");
+        assert!(parse_risk_cfg("   ").expect("空白").is_none());
+        assert!(
+            parse_risk_cfg("{}").is_err(),
+            "空对象必须报错：传了配置却没生效属静默失效"
+        );
+        assert!(
+            parse_risk_cfg(r#"{"max_drawdown_stop_pct":0.1}"#)
+                .expect("正常配置")
+                .is_some()
+        );
+        assert!(
+            parse_risk_cfg(r#"{"max_drawdown_stop_pct":1.5}"#).is_err(),
+            "越界"
+        );
+        assert!(
+            parse_risk_cfg(r#"{"max_drawdown_stop_pct":0}"#).is_err(),
+            "0 非有效阈值"
+        );
+        assert!(
+            parse_risk_cfg(r#"{"max_drawdon_stop_pct":0.1}"#).is_err(),
+            "拼错键必须报错"
+        );
+        assert!(parse_risk_cfg("not json").is_err());
+        assert!(RiskCfg::default().is_empty(), "空配置判定");
+        assert!(
+            !RiskCfg {
+                max_entries_per_day: Some(3),
+                ..Default::default()
+            }
+            .is_empty()
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // P3 地基：账户续跑（2026-10-19）
+    // ------------------------------------------------------------------
+
+    /// **黄金判据**：分两段跑（第二段 `--resume-from` 第一段的账户）必须与**一次跑完**
+    /// 在成交笔数 / 期末现金 / 累计费用 / 卖出盈亏上**逐位一致**。
+    ///
+    /// 这是"分段闭环"能不能成立的地基：`pipeline` 打算把长区间切成数段、段间用真实账户推进，
+    /// 让策略在每段都看到真账户。续跑本身若有精度损失，后面所有编排都是错的。
+    #[test]
+    fn resume_from_account_matches_single_run() {
+        let bars = [
+            "'600000.SH','2024-01-02',10.0,10.6,9.9,10.0,1000.0,10000.0",
+            "'600000.SH','2024-01-03',10.0,10.6,9.9,10.2,1000.0,10000.0",
+            "'600000.SH','2024-01-04',10.2,10.8,10.0,10.5,1000.0,10000.0",
+            "'600000.SH','2024-01-05',10.5,11.0,10.3,10.8,1000.0,10000.0",
+        ];
+        // 一次跑完：买（01-03 成交）+ 卖（01-05 成交）
+        let (b_all, d_all, dir_all) = fixture_qty(
+            &bars,
+            &[
+                "'600000.SH','2024-01-02','buy',1000",
+                "'600000.SH','2024-01-04','sell',1000",
+            ],
+        );
+        let s_all = run(
+            &Store::open_ex(&b_all, &d_all, None).expect("open"),
+            None,
+            &F,
+        )
+        .expect("run all");
+        assert_eq!(s_all.trades.len(), 2, "{:?}", s_all.rejects);
+
+        // 第一段：只买，跑完把账户 dump 出来
+        let (b1, d1, dir1) = fixture_qty(&bars, &["'600000.SH','2024-01-02','buy',1000"]);
+        let acc = format!("{dir1}/account.json");
+        let cfg_a = Cfg {
+            emit_account: Some(acc.clone()),
+            ..F
+        };
+        let s_a = run(&Store::open_ex(&b1, &d1, None).expect("open"), None, &cfg_a).expect("run A");
+        assert_eq!(s_a.trades.len(), 1);
+        assert_eq!(s_a.account_path.as_deref(), Some(acc.as_str()));
+
+        // 第二段：从第一段账户续跑，只卖
+        let (b2, d2, _dir2) = fixture_qty(&bars, &["'600000.SH','2024-01-04','sell',1000"]);
+        let cfg_b = Cfg {
+            resume_from: Some(acc.clone()),
+            ..F
+        };
+        let s_b = run(&Store::open_ex(&b2, &d2, None).expect("open"), None, &cfg_b).expect("run B");
+        assert_eq!(s_b.trades.len(), 1, "{:?}", s_b.rejects);
+
+        // 逐位一致：现金 / 费用 / 卖出成交价与盈亏
+        assert_eq!(
+            s_b.cash_final.to_bits(),
+            s_all.cash_final.to_bits(),
+            "期末现金必须逐位一致（分段不得引入精度或口径差）"
+        );
+        assert_eq!(
+            s_b.pf_fees.to_bits(),
+            s_all.pf_fees.to_bits(),
+            "累计费用一致"
+        );
+        assert_eq!(
+            s_b.trades[0].price.to_bits(),
+            s_all.trades[1].price.to_bits(),
+            "卖出成交价一致"
+        );
+        assert_eq!(
+            s_b.trades[0].pnl.map(f64::to_bits),
+            s_all.trades[1].pnl.map(f64::to_bits),
+            "卖出盈亏一致（成本基数跨段保住了）"
+        );
+        let _ = std::fs::remove_dir_all(&dir_all);
+        let _ = std::fs::remove_dir_all(&dir1);
+    }
+
+    /// 续跑源 fail-closed：文件缺失 / schema 不符 / 带历史成交 —— 一律报错，
+    /// **绝不静默退回"从零开始"**（那会让分段回测悄悄变成每段重置资金）。
+    #[test]
+    fn resume_from_bad_source_is_rejected() {
+        let bars = ["'600000.SH','2024-01-02',10.0,10.6,9.9,10.0,1000.0,10000.0"];
+        let (b, d, dir) = fixture_qty(&bars, &["'600000.SH','2024-01-02','buy',1000"]);
+        // ① 文件不存在
+        let cfg = Cfg {
+            resume_from: Some(format!("{dir}/nope.json")),
+            ..F
+        };
+        let e = run(&Store::open_ex(&b, &d, None).expect("open"), None, &cfg).unwrap_err();
+        assert!(e.contains("resume-from 读取失败"), "{e}");
+        // ② schema 不对（拿别的 JSON 顶替）
+        let bad = format!("{dir}/bad.json");
+        std::fs::write(&bad, r#"{"portfolio":{"cash":1.0}}"#).unwrap();
+        let cfg = Cfg {
+            resume_from: Some(bad),
+            ..F
+        };
+        let e = run(&Store::open_ex(&b, &d, None).expect("open"), None, &cfg).unwrap_err();
+        assert!(e.contains("schema 须为 1"), "{e}");
+        // ③ 带历史成交（不是 snapshot_full 的产物）
+        let with_trades = format!("{dir}/wt.json");
+        std::fs::write(
+            &with_trades,
+            r#"{"schema":1,"portfolio":{"cash":1.0,"positions":{},"trades":[{"a":1}]}}"#,
+        )
+        .unwrap();
+        let cfg = Cfg {
+            resume_from: Some(with_trades),
+            ..F
+        };
+        let e = run(&Store::open_ex(&b, &d, None).expect("open"), None, &cfg).unwrap_err();
+        assert!(e.contains("历史成交"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 续跑源的 `state` 三件套必须**在起点就带着段初持仓**（2026-10-19 事故回归）：
+    /// 否则 `manage` 在第二段看不到上一段买的票 —— 它会当成"空仓"重新规划，
+    /// 而出场决策又按"没有这些票"发，最终表现为孤儿仓位。
+    #[test]
+    fn resume_state_includes_initial_positions() {
+        let bars = [
+            "'600000.SH','2024-01-02',10.0,10.6,9.9,10.0,1000.0,10000.0",
+            "'600000.SH','2024-01-03',10.0,10.6,9.9,10.2,1000.0,10000.0",
+            "'600000.SH','2024-01-04',10.2,10.8,10.0,10.5,1000.0,10000.0",
+        ];
+        // 段1：买入 1000 股，dump 账户 + state
+        let (b1, d1, dir1) = fixture_qty(&bars, &["'600000.SH','2024-01-02','buy',1000"]);
+        let acc = format!("{dir1}/account.json");
+        let st1 = format!("{dir1}/state1");
+        let cfg_a = Cfg {
+            emit_account: Some(acc.clone()),
+            emit_state: Some(st1),
+            ..F
+        };
+        let s_a = run(&Store::open_ex(&b1, &d1, None).expect("open"), None, &cfg_a).expect("run A");
+        assert_eq!(s_a.trades.len(), 1);
+
+        // 段2：从段1账户续跑（本段**无成交**），state 里必须仍有 1000 股
+        let (b2, d2, dir2) = fixture_qty(&bars, &["'600000.SH','2024-01-03','buy',1000"]);
+        // 用一个"只在未来成交"的决策让本段产生 0 笔成交：决策时点晚于最后一根 bar
+        let st2 = format!("{dir2}/state2");
+        let cfg_b = Cfg {
+            resume_from: Some(acc),
+            emit_state: Some(st2.clone()),
+            ..F
+        };
+        let (b3, d3, dir3) = fixture_qty(&bars, &["'600000.SH','2024-12-31','buy',1000"]);
+        let s_b = run(&Store::open_ex(&b3, &d3, None).expect("open"), None, &cfg_b).expect("run B");
+        assert_eq!(s_b.trades.len(), 0, "本段不应有成交：{:?}", s_b.rejects);
+
+        let con = duckdb::Connection::open_in_memory().unwrap();
+        let pos_path = format!("{st2}/positions.parquet");
+        let n: i64 = con
+            .query_row(
+                &format!(
+                    "SELECT count(*) FROM read_parquet('{}') WHERE ts_code = '600000.SH' AND qty = 1000",
+                    pos_path.replace('\'', "''")
+                ),
+                [],
+                |r| r.get(0),
+            )
+            .expect("读 positions 失败");
+        assert!(
+            n > 0,
+            "续跑段的 positions 必须包含段初持仓（否则 manage 看不到上一段买的票）"
+        );
+        let _ = std::fs::remove_dir_all(&dir1);
+        let _ = std::fs::remove_dir_all(&dir2);
+        let _ = std::fs::remove_dir_all(&dir3);
+        let _ = (b2, d2);
+    }
+
+    /// 端到端场景的回归：**缺省 sizing 买入 + 缺省全卖**跨续跑边界时必须等价。    ///
+    /// 这条是 `_P3_续跑端到端.py` 在真实数据上撞到异常后补的（2026-10-19）：
+    /// 决策不带 `qty/frac` 时买入走 `size_fraction`、卖出走"全部可卖"，
+    /// 而"全部可卖"依赖 `pf` 的批次日期 —— 续跑后批次日期是否还在，必须被钉住。
+    #[test]
+    fn resume_with_default_sizing_and_default_sell() {
+        let bars = [
+            "'600000.SH','2024-01-02',10.0,10.6,9.9,10.0,1000.0,10000.0",
+            "'600000.SH','2024-01-03',10.0,10.6,9.9,10.2,1000.0,10000.0",
+            "'600000.SH','2024-01-04',10.2,10.8,10.0,10.5,1000.0,10000.0",
+            "'600000.SH','2024-01-05',10.5,11.0,10.3,10.8,1000.0,10000.0",
+        ];
+        // 一次跑：缺省买入（无 qty 列）+ 缺省全卖
+        let (b_all, d_all, dir_all) = fixture(
+            &bars,
+            &[
+                "'600000.SH','2024-01-02','buy'",
+                "'600000.SH','2024-01-04','sell'",
+            ],
+        );
+        let s_all = run(
+            &Store::open_ex(&b_all, &d_all, None).expect("open"),
+            None,
+            &F,
+        )
+        .expect("run all");
+        assert_eq!(s_all.trades.len(), 2, "{:?}", s_all.rejects);
+
+        // 段1：只买，dump 账户
+        let (b1, d1, dir1) = fixture(&bars, &["'600000.SH','2024-01-02','buy'"]);
+        let acc = format!("{dir1}/account.json");
+        let cfg_a = Cfg {
+            emit_account: Some(acc.clone()),
+            ..F
+        };
+        let s_a = run(&Store::open_ex(&b1, &d1, None).expect("open"), None, &cfg_a).expect("run A");
+        assert_eq!(s_a.trades.len(), 1);
+
+        // 段2：从账户续跑，只卖（无 qty/frac ⇒ 应卖**恰好等于**段1 的持仓）
+        let (b2, d2, _dir2) = fixture(&bars, &["'600000.SH','2024-01-04','sell'"]);
+        let cfg_b = Cfg {
+            resume_from: Some(acc.clone()),
+            ..F
+        };
+        let s_b = run(&Store::open_ex(&b2, &d2, None).expect("open"), None, &cfg_b).expect("run B");
+        assert_eq!(s_b.trades.len(), 1, "{:?}", s_b.rejects);
+        assert_eq!(
+            s_b.trades[0].qty, s_a.trades[0].qty,
+            "缺省全卖必须卖出**恰好**段1 买入的股数（多卖 = 成本基数被凭空放大）"
+        );
+        assert_eq!(
+            s_b.cash_final.to_bits(),
+            s_all.cash_final.to_bits(),
+            "期末现金逐位一致"
+        );
+        let _ = std::fs::remove_dir_all(&dir_all);
+        let _ = std::fs::remove_dir_all(&dir1);
+    }
 
     /// 验收①：正常回合一轮，逐笔独立公式对拍（费用/滑点/整手/T+1/权益）
     #[test]
@@ -1522,7 +2689,7 @@ mod tests {
         let store = Store::open_ex(&b, &d, Some(&i)).expect("open");
         let s = run(
             &store,
-            Some(&store.load_intraday_inmem(1_000_000).unwrap()),
+            Some(&store.load_intraday_inmem(1_000_000, &[]).unwrap()),
             &F,
         )
         .expect("run");
@@ -1574,7 +2741,7 @@ mod tests {
         let store = Store::open_ex(&b, &d, Some(&i)).expect("open");
         let s = run(
             &store,
-            Some(&store.load_intraday_inmem(1_000_000).unwrap()),
+            Some(&store.load_intraday_inmem(1_000_000, &[]).unwrap()),
             &F,
         )
         .expect("run");
@@ -1623,7 +2790,7 @@ mod tests {
         let store = Store::open_ex(&b, &d, Some(&i)).expect("open");
         let s = run(
             &store,
-            Some(&store.load_intraday_inmem(1_000_000).unwrap()),
+            Some(&store.load_intraday_inmem(1_000_000, &[]).unwrap()),
             &F,
         )
         .expect("run");
@@ -2332,5 +3499,152 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 决策带 **`weight` 列**（契约 v6 / P4）的夹具。
+    fn fixture_w(bars_rows: &[&str], dec_rows: &[&str]) -> (String, String, String) {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("strategy_rs_w{}_{}", std::process::id(), n));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rows = |rs: &[&str]| -> String {
+            rs.iter()
+                .map(|r| format!("({r})"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let bars = dir.join("b.parquet").to_string_lossy().to_string();
+        let dec = dir.join("d.parquet").to_string_lossy().to_string();
+        let con = duckdb::Connection::open(":memory:").unwrap();
+        con.execute(
+            &format!(
+                "COPY (SELECT * FROM (VALUES {}) AS v(ts_code, time, open, high, low, close, vol, amount)) TO '{}' (FORMAT PARQUET)",
+                rows(bars_rows),
+                bars.replace("'", "''")
+            ),
+            [],
+        )
+        .unwrap();
+        con.execute(
+            &format!(
+                "COPY (SELECT * FROM (VALUES {}) AS v2(ts_code, time, action, weight)) TO '{}' (FORMAT PARQUET)",
+                rows(dec_rows),
+                dec.replace("'", "''")
+            ),
+            [],
+        )
+        .unwrap();
+        (bars, dec, dir.to_string_lossy().to_string())
+    }
+
+    /// **P4 判据**：`weight` 协议给出**等权组合**（不再几何递减），且非法权重被拒。
+    ///
+    /// 对照（`strategy-dev` 铁律 9 既有实测）：用 `size_fraction=0.95` 逐笔顺序扣减时，
+    /// 8 只组合 top1 权重 0.80（约等于单资产）、结果对 `prio` 从 -12% 摆到 +107%。
+    /// 这里 5 只各 `weight=0.2` ⇒ 每只成交金额都应约等于权益的 20%。
+    #[test]
+    fn weight_protocol_gives_equal_weights_and_rejects_bad() {
+        let codes = [
+            "000001.SZ",
+            "000002.SZ",
+            "000003.SZ",
+            "000004.SZ",
+            "000005.SZ",
+        ];
+        let mut bars: Vec<String> = Vec::new();
+        for c in codes {
+            bars.push(format!(
+                "'{c}','2024-01-02',10.0,10.6,9.9,10.0,1000.0,10000.0"
+            ));
+            bars.push(format!(
+                "'{c}','2024-01-03',10.0,10.6,9.9,10.0,1000.0,10000.0"
+            ));
+        }
+        let br: Vec<&str> = bars.iter().map(String::as_str).collect();
+        let dec = [
+            "'000001.SZ','2024-01-02','buy',0.2",
+            "'000002.SZ','2024-01-02','buy',0.2",
+            "'000003.SZ','2024-01-02','buy',0.2",
+            "'000004.SZ','2024-01-02','buy',0.2",
+            "'000005.SZ','2024-01-02','buy',0.2",
+        ];
+        let (b, dpath, dir) = fixture_w(&br, &dec);
+        let s = run(&Store::open_ex(&b, &dpath, None).expect("open"), None, &F).expect("run");
+        assert_eq!(s.trades.len(), 5, "{:?}", s.rejects);
+        let eq = F.capital;
+        for t in &s.trades {
+            let w = t.gross / eq;
+            assert!(
+                (w - 0.2).abs() < 0.02,
+                "{} 权重 {w:.4} 偏离 0.2（几何递减回来了？）",
+                t.ts_code
+            );
+        }
+        let total: f64 = s.trades.iter().map(|t| t.gross).sum();
+        assert!(total > eq * 0.95, "总投入 {total:.0} 应接近权益 {eq:.0}");
+
+        // 负例：weight 越界 ⇒ 拒单（不静默按 0.95 兜底）
+        let dec_bad = ["'000001.SZ','2024-01-02','buy',1.5"];
+        let (b2, d2, dir2) = fixture_w(&br, &dec_bad);
+        let s2 = run(&Store::open_ex(&b2, &d2, None).expect("open"), None, &F).expect("run");
+        assert_eq!(s2.trades.len(), 0);
+        assert_eq!(s2.rejects.len(), 1);
+        assert!(
+            s2.rejects[0].reason.contains("weight 非法"),
+            "{}",
+            s2.rejects[0].reason
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    /// **P6 判据**：`--as-of` 截断 + 挂单跨日。
+    ///
+    /// 场景：决策在 `2024-01-02`，`--as-of` 也到 `01-02` ⇒ **当日没有可成交的 bar**
+    /// （`next_open` 要 T+1）⇒ 必须写进挂单；次日 `--as-of 01-03` 读回挂单 ⇒ 成交 1 笔。
+    /// 这条不成立，"逐日推进"就必然丢单（2026-10-19 实测：35 笔基准只跑出 22 笔）。
+    #[test]
+    fn as_of_truncates_bars_and_pending_carries_over() {
+        let bars = [
+            "'600000.SH','2024-01-02',10.0,10.6,9.9,10.0,1000.0,10000.0",
+            "'600000.SH','2024-01-03',10.0,10.6,9.9,10.2,1000.0,10000.0",
+            "'600000.SH','2024-01-04',10.2,10.8,10.0,10.5,1000.0,10000.0",
+        ];
+        let (b, dpath, dir) = fixture_qty(&bars, &["'600000.SH','2024-01-02','buy',1000"]);
+        let pend = format!("{dir}/pending.json");
+
+        // ① as_of = 决策当天 ⇒ 无候选 bar ⇒ 0 成交 + 写出挂单
+        let cfg1 = Cfg {
+            as_of: Some("2024-01-02".into()),
+            pending_in: Some(pend.clone()),
+            pending_out: Some(pend.clone()),
+            ..F
+        };
+        let s1 = run(
+            &Store::open_ex(&b, &dpath, None).expect("open"),
+            None,
+            &cfg1,
+        )
+        .expect("run1");
+        assert_eq!(s1.trades.len(), 0, "as_of 截断到决策当天，不该有成交");
+        let txt = std::fs::read_to_string(&pend).expect("挂单文件应被写出");
+        assert!(txt.contains("600000.SH"), "挂单里应有该决策：{txt}");
+
+        // ② as_of = 次日 ⇒ 读回挂单 ⇒ 成交 1 笔
+        //    ⚠️ 次日用的决策文件里**不能有那条旧决策**（逐日推进时每天是当天切片）——
+        //    否则旧决策 + 挂单是同一笔，会被撮合两次（本条测试的第一次实现就栽在这）。
+        let (b2, d2, dir2) = fixture_qty(&bars, &["'600000.SH','2024-01-03','hold',0"]);
+        let cfg2 = Cfg {
+            as_of: Some("2024-01-03".into()),
+            pending_in: Some(pend.clone()),
+            pending_out: Some(pend),
+            ..F
+        };
+        let s2 = run(&Store::open_ex(&b2, &d2, None).expect("open"), None, &cfg2).expect("run2");
+        assert_eq!(s2.trades.len(), 1, "{:?}", s2.rejects);
+        assert_eq!(s2.trades[0].ts_code, "600000.SH");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 }

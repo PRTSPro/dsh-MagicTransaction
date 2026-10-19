@@ -1,0 +1,410 @@
+# -*- coding: utf-8 -*-
+r"""策略层契约校验器（P0 · 2026-10-19）。
+
+职责：校验三份跨层凭证 —— `OrderIntent` / `Fill` / `AccountSnapshot`。
+契约声明是**数据**（`schemas.json`），本文件是**逻辑**；两者必须同源，
+所以 `--self-test` 每条负例都同时证明"schema 声明了"与"校验器抓得住"。
+
+为什么 P0 先做校验器而不是先改引擎：
+  P1（decisions → OrderIntent 等价映射）要拿**全量在役 run 逐位对拍**当锚点；
+  没有校验器，就无法证明"映射前后是同一批订单"，逐位对拍也就没有判据。
+
+设计约束（来自 `.agents/docs/投资系统总纲.md` §1 与评估报告 §4.5）：
+  · **fail-closed**：任何"判不了"的字段一律报错，不按默认值糊过去；
+  · **不合并三域**：`domain` 决定字段语义（A股 frac=现金比例 / 加密=保证金比例 /
+    期货=可用资金比例），校验器只查"该域必须成立的不变量"，不替引擎解释语义；
+  · **零副作用**：只读文件、不连任何库、不写盘。
+
+退出码：0 通过 / 1 校验失败 / 2 用法错 / 3 内部错。
+用法：
+    python 契约校验.py --self-test
+    python 契约校验.py --kind order_intent --json-file 某文件.json
+    python 契约校验.py --kind fill --json-lines 某文件.jsonl
+    python 契约校验.py --kind account_snapshot --json-file x.json --json
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sys
+from pathlib import Path
+from typing import Any
+
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+    except Exception:  # noqa: BLE001 —— 非 tty / 已重定向时无此属性，忽略
+        pass
+
+HERE = Path(__file__).resolve().parent
+SCHEMAS_PATH = HERE / "schemas.json"
+
+KINDS = ("order_intent", "fill", "account_snapshot")
+DOMAINS = ("ashare", "etf", "crypto", "fut")
+DIRECTIONAL_DOMAINS = ("crypto", "fut")   # 目标方向协议域
+EDGE_DOMAINS = ("ashare", "etf")          # 买卖边沿域
+
+
+# ---------------------------------------------------------------- schema 装载
+def load_schemas(path: str | Path | None = None) -> dict[str, Any]:
+    p = Path(path) if path else SCHEMAS_PATH
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except FileNotFoundError as e:
+        raise SystemExit(f"bad_args: 找不到契约声明 {p}") from e
+    except json.JSONDecodeError as e:
+        raise SystemExit(f"bad_args: 契约声明不是合法 JSON {p}: {e}") from e
+    missing = [k for k in KINDS if k not in raw]
+    if missing:
+        raise SystemExit(f"bad_args: 契约声明缺少 {missing}（正本 {p}）")
+    return raw
+
+
+# ------------------------------------------------------- 迷你 JSON Schema 子集
+def _type_ok(v: Any, t: str) -> bool:
+    """JSON Schema 基础类型判定（严格：bool 不算 integer，NaN/Inf 不算 number）。"""
+    if t == "null":
+        return v is None
+    if t == "boolean":
+        return isinstance(v, bool)
+    if t == "integer":
+        return isinstance(v, int) and not isinstance(v, bool)
+    if t == "number":
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return False
+        return math.isfinite(float(v))
+    if t == "string":
+        return isinstance(v, str)
+    if t == "array":
+        return isinstance(v, list)
+    if t == "object":
+        return isinstance(v, dict)
+    raise ValueError(f"schema 里的未知类型 {t!r}")
+
+
+def _match_type(v: Any, spec: Any) -> bool:
+    types = spec if isinstance(spec, list) else [spec]
+    return any(_type_ok(v, t) for t in types)
+
+
+def _walk(node: Any, schema: dict[str, Any], path: str, errs: list[str]) -> None:
+    """递归校验一个节点（只实现本仓用到的子集：type/const/enum/required/
+    additionalProperties/minLength/minimum/items/properties）。"""
+    if "type" in schema and not _match_type(node, schema["type"]):
+        errs.append(f"{path}: 类型应为 {schema['type']}，实际 {type(node).__name__}={node!r}")
+        return  # 类型错就不再往下查（避免连锁噪声）
+    if "const" in schema and node != schema["const"]:
+        errs.append(f"{path}: 必须等于 {schema['const']!r}，实际 {node!r}")
+    if "enum" in schema and node not in schema["enum"]:
+        errs.append(f"{path}: 取值必须是 {schema['enum']} 之一，实际 {node!r}")
+    if isinstance(node, str) and "minLength" in schema and len(node) < schema["minLength"]:
+        errs.append(f"{path}: 长度不得小于 {schema['minLength']}，实际 {len(node)}")
+    if isinstance(node, (int, float)) and not isinstance(node, bool) and "minimum" in schema:
+        if node < schema["minimum"]:
+            errs.append(f"{path}: 不得小于 {schema['minimum']}，实际 {node}")
+    if isinstance(node, dict):
+        for key in schema.get("required", []):
+            if key not in node:
+                errs.append(f"{path}: 缺少必填字段 {key!r}")
+        props = schema.get("properties", {})
+        if schema.get("additionalProperties") is False:
+            for key in node:
+                if key not in props:
+                    errs.append(f"{path}: 出现未声明字段 {key!r}（additionalProperties=false）")
+        for key, sub in props.items():
+            if key in node:
+                _walk(node[key], sub, f"{path}.{key}", errs)
+    if isinstance(node, list) and "items" in schema:
+        for i, item in enumerate(node):
+            _walk(item, schema["items"], f"{path}[{i}]", errs)
+
+
+# ------------------------------------------------------------- 业务不变量
+def _nonempty(*vals: Any) -> int:
+    return sum(1 for v in vals if v is not None)
+
+
+def _rules_order_intent(o: dict[str, Any], errs: list[str]) -> None:
+    dom, intent = o.get("domain"), o.get("intent")
+    # ① 数量表达：qty / notional / frac **可以**三者全空 ——
+    #    🔴 2026-10-19 由 P1 全量对拍证伪并修正：原规则要求"至少给一个"，但真实决策里
+    #    A 股卖出普遍不给数量（= 卖出全部可卖，`engine.rs` 的既有语义），
+    #    A 股买入不给数量 = 按 `cfg.size_fraction`（`engine.rs:408`），
+    #    加密/期货不给 = 用域缺省。三者全空 = **引擎缺省 sizing**，是合法订单，不是错误。
+    #    （这条当初是我凭直觉定的，2245 个在役 run 的 P1 对拍把它证伪了。）
+    qty, frac = o.get("qty"), o.get("frac")
+    if qty is not None and not (isinstance(qty, (int, float)) and qty >= 0):
+        # `qty=0` 在真实决策里存在（`macd_csi1000` 等 3 个在役 run 实测）：它是"空订单"，
+        # 引擎会按 `qty 非法（须为正整数）` 记进 rejects（`engine.rs:371-380`），
+        # 但**决策文件里有它是合法事实** ⇒ 契约允许 0，只拒负数。
+        errs.append(f"order_intent.qty: 必须 >= 0，实际 {qty!r}")
+    if frac is not None:
+        # frac=0 是**合法且有意义**的：加密域契约 v5（2026-10-16）里 `frac=0` = **显式不开仓**
+        #（不成交、不进 rejects，但计进 `stats.frac_zero_n`）。值域因此是 [0,1] 而不是 (0,1]。
+        # ⚠️ A 股引擎会对 frac=0 报"frac 非法"拒单 —— 那是**引擎侧**的域规则，不是契约规则，
+        #    契约只查值域合法性（域差异由 `domain` 字段决定，不在这里替引擎判）。
+        if not (isinstance(frac, (int, float)) and 0.0 <= float(frac) <= 1.0):
+            errs.append(f"order_intent.frac: 必须落在 [0,1]，实际 {frac!r}")
+    # ①b 目标权重（契约 v6 / P4）：给了就必须落在 [0,1]
+    #     （引擎按「权益×weight − 已有市值」补买；0 = 目标空仓，不买）
+    w = o.get("weight")
+    if w is not None and not (isinstance(w, (int, float)) and 0.0 <= float(w) <= 1.0):
+        errs.append(f"order_intent.weight: 必须落在 [0,1]，实际 {w!r}")
+    # ② 域语义：A股/ETF 是买卖边沿，加密/期货是目标方向（见 input.rs / engine_crypto.rs:19-31）
+    if dom in EDGE_DOMAINS and intent != "edge":
+        errs.append(f"order_intent.intent: domain={dom} 只支持 intent='edge'，实际 {intent!r}")
+    if dom in DIRECTIONAL_DOMAINS and intent != "target":
+        errs.append(f"order_intent.intent: domain={dom} 只支持 intent='target'，实际 {intent!r}")
+    # ③ reduce_only 是出场/风控语义，不能出现在入场
+    if o.get("reduce_only") is True and o.get("phase") == "entry":
+        errs.append("order_intent: reduce_only=true 与 phase='entry' 矛盾（只减仓不可能是入场）")
+    # ④ 期货域没有 prio（engine_fut.rs 的 FutDecision 无该字段）
+    if dom == "fut" and o.get("prio") is not None:
+        errs.append("order_intent.prio: 期货域无排序字段（FutDecision 不含 prio），必须为 null")
+
+
+def _rules_fill(f: dict[str, Any], errs: list[str]) -> None:
+    st = f.get("status")
+    if st == "filled":
+        for k in ("qty", "price"):
+            v = f.get(k)
+            if not (isinstance(v, (int, float)) and v > 0):
+                errs.append(f"fill.{k}: status='filled' 时必须 > 0，实际 {v!r}")
+        if not f.get("fill_ts"):
+            errs.append("fill.fill_ts: status='filled' 时必须给成交时刻")
+    elif st == "rejected":
+        if not f.get("reject_reason"):
+            errs.append("fill.reject_reason: status='rejected' 时必须给拒单原因（否则无法复盘）")
+    elif st == "deferred":
+        d = f.get("defers")
+        if not (isinstance(d, int) and d >= 1):
+            errs.append(f"fill.defers: status='deferred' 时必须 >=1，实际 {d!r}")
+
+
+def _rules_account_snapshot(s: dict[str, Any], errs: list[str]) -> None:
+    dom = s.get("domain")
+    pos = s.get("positions")
+    if not isinstance(pos, list):
+        return  # 类型错已在 schema 层报过
+    seen: set[str] = set()
+    for i, p in enumerate(pos):
+        if not isinstance(p, dict):
+            continue
+        code = p.get("ts_code")
+        if code in seen:
+            errs.append(f"account_snapshot.positions[{i}]: 标的 {code!r} 重复（快照必须唯一）")
+        seen.add(code)
+        q = p.get("qty")
+        if dom in EDGE_DOMAINS:
+            if isinstance(q, (int, float)) and q < 0:
+                errs.append(f"account_snapshot.positions[{i}].qty: {dom} 无空头，禁止负数 {q}")
+            if p.get("direction") is not None:
+                errs.append(f"account_snapshot.positions[{i}].direction: {dom} 无方向字段，必须为 null")
+        if dom in DIRECTIONAL_DOMAINS:
+            if p.get("direction") not in ("long", "short"):
+                errs.append(
+                    f"account_snapshot.positions[{i}].direction: {dom} 必填 long/short，实际 {p.get('direction')!r}")
+    if dom in DIRECTIONAL_DOMAINS and s.get("margin_used") is None:
+        errs.append(f"account_snapshot.margin_used: {dom} 必须给保证金占用（否则风控无法算可用资金）")
+
+
+RULE_FUNCS = {
+    "order_intent": _rules_order_intent,
+    "fill": _rules_fill,
+    "account_snapshot": _rules_account_snapshot,
+}
+
+
+# ------------------------------------------------------------------ 对外接口
+def validate(kind: str, obj: Any, schemas: dict[str, Any] | None = None) -> list[str]:
+    """校验一条对象，返回错误列表（空 = 通过）。"""
+    if kind not in KINDS:
+        raise ValueError(f"未知契约类型 {kind!r}（可选 {KINDS}）")
+    schemas = schemas or load_schemas()
+    errs: list[str] = []
+    if not isinstance(obj, dict):
+        return [f"{kind}: 顶层必须是 object，实际 {type(obj).__name__}"]
+    _walk(obj, schemas[kind], kind, errs)
+    if not errs:                      # schema 层就错时不再跑业务规则（减少噪声）
+        RULE_FUNCS[kind](obj, errs)
+    return errs
+
+
+def validate_many(kind: str, objs: list[Any]) -> tuple[int, list[str]]:
+    """批量校验：返回 (通过条数, 错误列表)。"""
+    schemas = load_schemas()
+    ok, errs = 0, []
+    for i, o in enumerate(objs):
+        e = validate(kind, o, schemas)
+        if e:
+            errs.extend(f"[#{i}] {x}" for x in e)
+        else:
+            ok += 1
+    return ok, errs
+
+
+# ------------------------------------------------------------------- 自检
+def _oi(**kw: Any) -> dict[str, Any]:
+    base = {
+        "schema": 1, "strategy_id": "t_strat", "domain": "ashare",
+        "decision_ts": "2026-01-05", "ts_code": "600000.SH", "side": "buy",
+        "intent": "edge", "qty": 1000,
+    }
+    base.update(kw)
+    return base
+
+
+def _fill(**kw: Any) -> dict[str, Any]:
+    base = {
+        "schema": 1, "order_id": "t:2026-01-05:600000.SH:buy:0",
+        "decision_ts": "2026-01-05", "ts_code": "600000.SH", "side": "buy",
+        "status": "filled", "fill_ts": "2026-01-06 09:30:00",
+        "qty": 1000, "price": 10.0, "gross": 10000.0, "fee": 5.0,
+    }
+    base.update(kw)
+    return base
+
+
+def _acc(**kw: Any) -> dict[str, Any]:
+    base = {
+        "schema": 1, "as_of": "2026-01-05 15:00:00", "domain": "ashare",
+        "source": "engine", "cash": 100000.0, "equity": 200000.0,
+        "positions": [{"ts_code": "600000.SH", "qty": 1000, "sellable": 0,
+                       "avg_cost": 10.0, "mark": 10.5, "direction": None}],
+    }
+    base.update(kw)
+    return base
+
+
+SELF_TEST_CASES: list[tuple[str, str, dict[str, Any], bool]] = [
+    # (kind, 用例名, 对象, 期望通过?)
+    ("order_intent", "正例·A股边沿买入", _oi(), True),
+    ("order_intent", "正例·加密目标方向", _oi(domain="crypto", intent="target", qty=0.5,
+                                          reduce_only=True, phase="exit"), True),
+    ("order_intent", "正例·期货无 prio", _oi(domain="fut", intent="target", qty=2, step=1), True),
+    ("order_intent", "负例·schema 版本错", _oi(schema=2), False),
+    ("order_intent", "负例·side 非法", _oi(side="hold"), False),
+    ("order_intent", "负例·缺必填 ts_code", {k: v for k, v in _oi().items() if k != "ts_code"}, False),
+    ("order_intent", "负例·qty 非法（字符串）", _oi(qty="一千"), False),
+    ("order_intent", "负例·qty 为负", _oi(qty=-100), False),
+    ("order_intent", "正例·qty=0 空订单", _oi(qty=0), True),
+    # ⚠️ 原「负例·qty=0」已删除（2026-10-19 P1 全量对拍证伪）：qty=0 是真实存在的空订单，
+    #    引擎会记 reject，但它在决策文件里合法 ⇒ 契约允许 0，只拒负数（见 `_rules_order_intent`）。
+    ("order_intent", "正例·frac=0 显式不开仓", _oi(domain="crypto", intent="target", qty=None, frac=0.0), True),
+    ("order_intent", "负例·frac 超界", _oi(qty=None, frac=1.5), False),
+    ("order_intent", "正例·weight 目标权重", _oi(qty=None, weight=0.2), True),
+    ("order_intent", "负例·weight 越界", _oi(qty=None, weight=1.5), False),
+    ("order_intent", "负例·A股用 target", _oi(intent="target"), False),
+    ("order_intent", "负例·加密用 edge", _oi(domain="crypto", intent="edge", qty=1), False),
+    ("order_intent", "负例·reduce_only 入场", _oi(reduce_only=True, phase="entry"), False),
+    ("order_intent", "负例·期货带 prio", _oi(domain="fut", intent="target", qty=1, prio=1.0), False),
+    ("order_intent", "负例·未声明字段", _oi(unknown_field=1), False),
+    ("fill", "正例·成交", _fill(), True),
+    ("fill", "正例·拒单", _fill(status="rejected", qty=None, price=None,
+                               fill_ts=None, reject_reason="T+1 可卖不足"), True),
+    ("fill", "负例·成交但 qty=0", _fill(qty=0), False),
+    ("fill", "负例·成交缺时刻", _fill(fill_ts=None), False),
+    ("fill", "负例·拒单无原因", _fill(status="rejected", qty=None, price=None,
+                                  fill_ts=None), False),
+    ("fill", "负例·顺延但 defers=0", _fill(status="deferred", defers=0), False),
+    ("account_snapshot", "正例·A股快照", _acc(), True),
+    ("account_snapshot", "正例·加密快照", _acc(
+        domain="crypto", margin_used=5000.0,
+        positions=[{"ts_code": "BTCUSDT", "qty": 0.1, "direction": "long", "margin": 500.0}]), True),
+    ("account_snapshot", "负例·标的重复", _acc(
+        positions=[{"ts_code": "600000.SH", "qty": 100}, {"ts_code": "600000.SH", "qty": 200}]), False),
+    ("account_snapshot", "负例·A股负持仓", _acc(
+        positions=[{"ts_code": "600000.SH", "qty": -100}]), False),
+    ("account_snapshot", "负例·A股带方向", _acc(
+        positions=[{"ts_code": "600000.SH", "qty": 100, "direction": "long"}]), False),
+    ("account_snapshot", "负例·加密缺方向", _acc(
+        domain="crypto", margin_used=1.0,
+        positions=[{"ts_code": "BTCUSDT", "qty": 0.1}]), False),
+    ("account_snapshot", "负例·加密缺保证金", _acc(
+        domain="crypto", positions=[{"ts_code": "BTCUSDT", "qty": 0.1, "direction": "long"}]), False),
+    ("account_snapshot", "负例·equity 为 NaN", _acc(equity=float("nan")), False),
+]
+
+
+def self_test(verbose: bool = False) -> int:
+    """跑全部正负例；任何一条与期望不符即返回 1（证明判据**能红**）。"""
+    schemas = load_schemas()
+    bad = 0
+    for kind, name, obj, expect_ok in SELF_TEST_CASES:
+        errs = validate(kind, obj, schemas)
+        got_ok = not errs
+        if got_ok != expect_ok:
+            bad += 1
+            print(f"  ✗ {kind} · {name}: 期望{'通过' if expect_ok else '失败'}，"
+                  f"实际{'通过' if got_ok else '失败'}（{errs[:2]}）")
+        elif verbose:
+            print(f"  ✓ {kind} · {name}（{'通过' if got_ok else f'{len(errs)} 条错误'}）")
+    total = len(SELF_TEST_CASES)
+    neg = sum(1 for *_, ok in SELF_TEST_CASES if not ok)
+    if bad:
+        print(f"自检失败：{bad}/{total} 条与期望不符（负例 {neg} 条，正例 {total - neg} 条）")
+        return 1
+    print(f"自检通过：{total} 条（负例 {neg} 条全部被抓住，正例 {total - neg} 条零误报）")
+    return 0
+
+
+# --------------------------------------------------------------------- CLI
+def _read_json(path: str) -> Any:
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def _read_jsonl(path: str) -> list[Any]:
+    out = []
+    for ln, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            out.append(json.loads(line))
+        except json.JSONDecodeError as e:
+            raise SystemExit(f"bad_args: {path}:{ln} 不是合法 JSON: {e}") from e
+    return out
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="策略层契约校验（P0）")
+    ap.add_argument("--kind", choices=KINDS, help="要校验的契约类型")
+    ap.add_argument("--json-file", help="单个 JSON 对象文件")
+    ap.add_argument("--json-lines", help="JSONL：每行一个对象")
+    ap.add_argument("--self-test", action="store_true", help="跑正负例自检（判据能红）")
+    ap.add_argument("--verbose", action="store_true", help="自检逐条打印")
+    ap.add_argument("--json", action="store_true", help="机器可读输出（末行 schema=1）")
+    a = ap.parse_args(argv)
+
+    if a.self_test:
+        return self_test(verbose=a.verbose)
+
+    if not a.kind or not (a.json_file or a.json_lines):
+        ap.error("需要 --kind 与 --json-file/--json-lines（或 --self-test）")
+
+    if a.json_file:
+        objs = [_read_json(a.json_file)]
+    else:
+        objs = _read_jsonl(a.json_lines)
+
+    try:
+        ok, errs = validate_many(a.kind, objs)
+    except ValueError as e:
+        print(f"bad_args: {e}", file=sys.stderr)
+        return 2
+    if a.json:
+        print(json.dumps({"schema": 1, "ok": not errs, "kind": a.kind,
+                          "checked": len(objs), "passed": ok, "errors": errs},
+                         ensure_ascii=False))
+    if errs:
+        for e in errs[:50]:
+            print(f"  ✗ {e}", file=sys.stderr)
+        print(f"契约校验失败：{len(errs)} 条错误（{ok}/{len(objs)} 通过）", file=sys.stderr)
+        return 1
+    if not a.json:
+        print(f"契约校验通过：{ok}/{len(objs)} 条（{a.kind}）")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

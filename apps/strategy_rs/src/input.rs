@@ -71,6 +71,18 @@ pub struct Decision {
     pub qty: Option<i64>,
     /// 比例（契约 v2 修订：部分卖出/缩仓相对**真实持仓**；0<frac<=1）；与 qty 二选一（qty 优先）
     pub frac: Option<f64>,
+    /// **原始决策时间**（P6，2026-10-19）：挂单跨日时 `time` 会被推进到 `as_of`
+    /// （否则次日又从头试已试过的 bar），但**成交回报的 `decision_time` 必须仍是原始时间**
+    /// —— 否则对拍/审计里"同一笔决策"认不出来（实测：31 笔"丢失" + 18 笔"多出"其实是同一批）。
+    /// 非挂单决策为 `None`（= 用 `time`）。
+    pub orig_time: Option<String>,
+    /// **目标权重**（契约 v6，P4 2026-10-19）：`weight` 列 = 该标的**目标市值 / 当前权益**。
+    /// 引擎按 `权益×weight − 已有市值` 算本次买入金额 —— 与 `frac`（现金比例）的关键差别是
+    /// **分母是权益且是目标值**，因此 K 只等权组合可以用 `weight=1/K` 直接表达，
+    /// 不会出现「逐笔顺序扣减 ⇒ 权重几何递减」（实测 8 只组合 top1 权重 0.80、
+    /// 结果对 prio 从 −12% 摆到 +107%，见 `strategy-dev` 铁律 9）。
+    /// 缺失/NULL ⇒ None（旧决策文件与既有路径**逐位不变**）。
+    pub weight: Option<f64>,
     /// 排序优先级（契约 v3，2026-09-29）：可选列；同成交时点+同决策时点的 buy 按 prio
     /// 升序先执行（None=最后，其后仍按 ts_code）——深度选股协议；缺列/NULL=现行为
     pub prio: Option<f64>,
@@ -102,12 +114,20 @@ pub struct Store {
     /// decisions 快照列存在性（旧决策文件无 qty/frac 列 → 全空，逐字节兼容）
     dec_has_qty: bool,
     dec_has_frac: bool,
+    /// 契约 v6（P4，2026-10-19）：决策带 `weight` 列（目标权重，占权益比例）
+    dec_has_weight: bool,
     dec_has_prio: bool,
     /// 契约 v4：决策带 `reduce_only` 列（仅加密 manage 平仓单会写 true）
     dec_has_reduce_only: bool,
     /// 分钟成交快照是否挂载（--bars-intraday；挂载时成交 bar 查找走它）
     has_intraday: bool,
 }
+
+/// 日线 bars 载入的**内存阀**（行数上限）：三引擎共用唯一来源（P5，2026-10-19）。
+///
+/// 取值依据：A 股全市场 × 十年日线 ≈ 千万行级；15M 给足余量又能在爆量时 fail-closed
+/// （超限报 `rejected`，不静默降级 —— 静默截断会让回测"成功但全错"）。
+pub const BAR_ROWS_LIMIT: u64 = 15_000_000;
 
 impl Store {
     /// 打开快照（parquet）并建内存视图。双快照模式（分钟撮合）时 bars = 日线快照
@@ -148,6 +168,7 @@ impl Store {
         };
         let mut dec_has_qty = false;
         let mut dec_has_frac = false;
+        let mut dec_has_weight = false;
         let mut dec_has_prio = false;
         let mut dec_has_reduce_only = false;
         let mut bars_has_raw = false;
@@ -186,6 +207,7 @@ impl Store {
             } else {
                 dec_has_qty = n.split(',').any(|x| x == "qty");
                 dec_has_frac = n.split(',').any(|x| x == "frac");
+                dec_has_weight = n.split(',').any(|x| x == "weight");
                 dec_has_prio = n.split(',').any(|x| x == "prio");
                 dec_has_reduce_only = n.split(',').any(|x| x == "reduce_only");
             }
@@ -251,9 +273,9 @@ impl Store {
                 .map_err(|e| format!("bad_args: 读决策标的失败: {e}"))?;
             it.filter_map(|r| r.ok()).collect()
         };
-        if codes.is_empty() {
-            return Err("rejected: 决策序列里没有 buy/sell 事件（先跑策略运行器）".into());
-        }
+        // 🔴 决策为空**不在这里报错**（P6，2026-10-19）：逐日推进时"某天没有新决策、
+        //    只有昨天挂的单"是常态；空序列由 `engine::run` 在**合并挂单之后**兜底检查
+        //    （那里看得见 `pending_in`，这里看不见）。
 
         let mut day_close: HashMap<String, Vec<(String, f64)>> = HashMap::new();
         {
@@ -307,6 +329,7 @@ impl Store {
             intra_has_raw,
             dec_has_qty,
             dec_has_frac,
+            dec_has_weight,
             dec_has_prio,
             dec_has_reduce_only,
             has_intraday,
@@ -335,6 +358,12 @@ impl Store {
         } else {
             "NULL::DOUBLE AS prio"
         };
+        // 契约 v6（P4，2026-10-19）：目标权重列；缺列 ⇒ 恒 NULL（旧决策文件逐位不变）
+        let weight_expr = if self.dec_has_weight {
+            "weight"
+        } else {
+            "NULL::DOUBLE AS weight"
+        };
         // 契约 v4（2026-10-03 review C-2）：缺列即恒 FALSE（旧决策文件与 A 股逐位不变）
         let ro_expr = if self.dec_has_reduce_only {
             "COALESCE(reduce_only, FALSE) AS reduce_only"
@@ -345,7 +374,7 @@ impl Store {
             .con
             .prepare(&format!(
                 "SELECT ts_code, CAST(time AS VARCHAR), action, {qty_expr}, {frac_expr}, \
-                 {prio_expr}, {ro_expr} FROM decisions \
+                 {weight_expr}, {prio_expr}, {ro_expr} FROM decisions \
                  WHERE action IN ('buy','sell') ORDER BY time, ts_code, action DESC"
             ))
             .map_err(|e| format!("bad_args: 读决策失败: {e}"))?;
@@ -357,8 +386,10 @@ impl Store {
                     action: r.get(2)?,
                     qty: r.get(3)?,
                     frac: r.get(4)?,
-                    prio: r.get(5)?,
-                    reduce_only: r.get(6)?,
+                    weight: r.get(5)?,
+                    prio: r.get(6)?,
+                    reduce_only: r.get(7)?,
+                    orig_time: None,
                 })
             })
             .map_err(|e| format!("bad_args: 读决策失败: {e}"))?;
@@ -369,8 +400,23 @@ impl Store {
     /// join + QUALIFY 的中间结果在 1min 上会爆炸到 GB 级 —— 实测 9.5 GB）。
     /// 内存查找（partition_point 二分）反而快且可预测。
     /// 超过 `limit_rows` 明确拒绝：分钟频配合 `load_intraday_inmem`（窗口化小快照）。
-    pub fn load_bars_inmem(&self, limit_rows: u64) -> Result<HashMap<String, Vec<Bar>>, String> {
-        self.load_view_inmem("bars", limit_rows)
+    pub fn load_bars_inmem(
+        &self,
+        limit_rows: u64,
+        extra_codes: &[String],
+    ) -> Result<HashMap<String, Vec<Bar>>, String> {
+        self.load_view_inmem("bars", limit_rows, extra_codes)
+    }
+
+    /// **日线 bars 的默认载入**（P5，2026-10-19）：阀值只有这一个来源。
+    ///
+    /// 之前三个引擎各自写 `load_bars_inmem(15_000_000, &[])` —— 同一个内存阀散落三处，
+    /// 改一处忘两处就是"某域悄悄换了阀值"。现在统一走这里（挂单标的由调用方另传）。
+    pub fn load_bars_default(
+        &self,
+        extra_codes: &[String],
+    ) -> Result<HashMap<String, Vec<Bar>>, String> {
+        self.load_bars_inmem(BAR_ROWS_LIMIT, extra_codes)
     }
 
     /// 分钟成交快照装载（--bars-intraday 双快照模式）：快照本身已按决策日期窗
@@ -378,23 +424,45 @@ impl Store {
     pub fn load_intraday_inmem(
         &self,
         limit_rows: u64,
+        extra_codes: &[String],
     ) -> Result<HashMap<String, Vec<Bar>>, String> {
         if !self.has_intraday {
             return Err("bad_args: 未挂载 intraday 快照（--bars-intraday）".into());
         }
-        self.load_view_inmem("intraday", limit_rows)
+        self.load_view_inmem("intraday", limit_rows, extra_codes)
     }
 
     fn load_view_inmem(
         &self,
         view: &str,
         limit_rows: u64,
+        extra_codes: &[String],
     ) -> Result<HashMap<String, Vec<Bar>>, String> {
-        let n: i64 = self.con.query_row(
-            &format!("SELECT count(*) FROM {view} WHERE ts_code IN (SELECT DISTINCT ts_code FROM decisions)"),
-            [],
-            |r| r.get(0),
-        ).map_err(|e| format!("bad_args: 统计 bar 行数失败: {e}"))?;
+        // extra_codes = 挂单涉及的标的（P6 逐日推进，2026-10-19）：决策文件只有
+        // "今天的新决策"，昨天挂的单不在里面；不并进来 ⇒ 挂单标的没有 bar 可撮合
+        // ⇒ 逐日推进 0 成交（实测踩过）。
+        let extra_sel = if extra_codes.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " OR ts_code IN ({})",
+                extra_codes
+                    .iter()
+                    .map(|c| format!("'{}'", c.replace('\'', "''")))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        };
+        let where_codes =
+            format!("(ts_code IN (SELECT DISTINCT ts_code FROM decisions){extra_sel})");
+        let n: i64 = self
+            .con
+            .query_row(
+                &format!("SELECT count(*) FROM {view} WHERE {where_codes}"),
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("bad_args: 统计 bar 行数失败: {e}"))?;
         if (n as u64) > limit_rows {
             return Err(format!(
                 "rejected: 决策涉及 {n} 行 bar 超过内存上限 {limit_rows}（请缩小区间/池，或对分钟频改用窗口化快照）"
@@ -411,7 +479,7 @@ impl Store {
             .con
             .prepare(&format!(
                 "SELECT ts_code, CAST(time AS VARCHAR), open, high, low, close, {raw_cols}, vol \
-                     FROM {view} WHERE ts_code IN (SELECT DISTINCT ts_code FROM decisions) \
+                     FROM {view} WHERE {where_codes} \
                      ORDER BY ts_code, time"
             ))
             .map_err(|e| format!("bad_args: 载入 bar 失败: {e}"))?;
@@ -560,7 +628,7 @@ mod tests {
             &["'000001.SZ','2024-01-02','buy'"],
         );
         let store = Store::open_ex(&bars, &dec, None).expect("open（额外列 adj_factor 须放行）");
-        let m = store.load_bars_inmem(1000).unwrap();
+        let m = store.load_bars_inmem(1000, &[]).unwrap();
         let b = &m["000001.SZ"][0];
         // 信号视图字段保持后复权值（引擎不拿它做绝对量）
         assert_eq!(b.open, 80.0);
@@ -633,7 +701,7 @@ mod tests {
             &["'000001.SZ','2024-01-02','buy'"],
         );
         let store = Store::open_ex(&bars, &dec, None).expect("四列齐备应放行");
-        let m = store.load_bars_inmem(1000).unwrap();
+        let m = store.load_bars_inmem(1000, &[]).unwrap();
         let b = &m["000001.SZ"][0];
         assert_eq!(b.exec_open(), 10.0, "exec 取原始价");
         assert_eq!(b.exec_close(), 10.5, "exec 取原始价");

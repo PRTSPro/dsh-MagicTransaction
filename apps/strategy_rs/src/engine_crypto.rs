@@ -592,7 +592,7 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
     if decisions.is_empty() {
         return Err("rejected: 决策序列里没有 buy/sell 事件".into());
     }
-    let bars_mem = store.load_bars_inmem(15_000_000)?;
+    let bars_mem = store.load_bars_default(&[])?;
 
     // 状态三件套的**规模守卫**：加密逐 bar 输出在细粒度/长区间下会爆量
     // （1m × 20 标的 × 2 年 ≈ 2600 万行）。超限**显式报错**，不静默截断

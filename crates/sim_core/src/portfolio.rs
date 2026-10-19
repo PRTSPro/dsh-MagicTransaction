@@ -332,6 +332,59 @@ impl Pf {
         })
     }
 
+    /// 批次明细的**平铺视图**（`(code, 批次日, 股数, 单位成本)`，按 code 再按日期排序）。
+    ///
+    /// 用途：P3 续跑时把**段初持仓**交给 `state::emit`，让续跑段输出的 state 三件套
+    /// 在起点就带着已有仓位（否则 `manage` 在第二段看不到上一段买的票 —— 2026-10-19 事故）。
+    /// 之所以要专门的 dump 而不是复用 `snapshot_full`：后者是 JSON，这里要保留 f64 精度且零解析开销。
+    pub fn lots_dump(&self) -> Vec<(String, String, f64, f64)> {
+        let mut out: Vec<(String, String, f64, f64)> = Vec::new();
+        for (code, lots) in &self.positions {
+            for (d, q, c) in lots {
+                if *q > 0.0 {
+                    out.push((code.clone(), d.clone(), *q, *c));
+                }
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        out
+    }
+
+    /// **全精度**账户快照（不做任何 round）—— 供 `--resume-from` 续跑（P3，2026-10-19）。
+    ///
+    /// 🔴 为什么不能拿 `snapshot()` 当续跑源：它按展示口径 round（cash 2 位 / cost 6 位 /
+    /// qty 整数化），重建出来的账户与原始**有舍入差** ⇒ "分两段跑"与"一次跑完"不可能
+    /// 逐位一致，而逐位一致正是续跑功能的验收判据。所以续跑源必须走本函数。
+    ///
+    /// 输出结构 = `{"schema": 1, "portfolio": {cash/total_fees/realized_pnl/positions/trades}}`，
+    /// **与 `pf_of` 的输入同构** ⇒ 续跑侧直接 `pf_of(&dump, capital, fees)` 即可，无需另写解析。
+    /// `trades` 恒为空数组 —— 续跑段只报本段成交（历史成交不该在新段报表里重复出现）。
+    /// `as_of` = 该账户状态对应的**时点**（一般是本段最后一个交易日）。
+    /// 🔴 必须写进快照：续跑侧要据此**跳过 `ex_date <= as_of` 的除权除息事件** ——
+    /// 否则第二段会把账户持有期之前的历史送转/分红全部重放一遍（2026-10-19 实测：100 股
+    /// 被 105 次历史送转放大成 8727 股、期末现金虚增到 129 万）。
+    pub fn snapshot_full(&self, as_of: &str) -> Value {
+        let mut positions = serde_json::Map::new();
+        for (code, lots) in &self.positions {
+            let ls: Vec<Value> = lots
+                .iter()
+                .map(|(d, q, c)| json!([d, q, c])) // 全精度：date / qty / unit_cost
+                .collect();
+            positions.insert(code.clone(), json!({"lots": ls}));
+        }
+        json!({
+            "schema": 1,
+            "as_of": as_of,
+            "portfolio": {
+                "cash": self.cash,
+                "total_fees": self.total_fees,
+                "realized_pnl": self.realized_pnl,
+                "positions": serde_json::Value::Object(positions),
+                "trades": [],
+            }
+        })
+    }
+
     /// 对齐 Portfolio.buy：滑点抬价、佣金取 max(比例, 最低)、批次入仓
     pub fn buy(
         &mut self,
@@ -514,6 +567,45 @@ mod tests {
         assert!(
             (q.as_f64().unwrap() - 1345.6).abs() < 1e-6,
             "小数股被改动：{q}"
+        );
+    }
+
+    /// `snapshot_full` → `pf_of` 往返必须**全精度一致**（P3 续跑的地基，2026-10-19）。
+    /// 同时用反例证明展示口径的 `snapshot()` **做不到**（否则本函数就是多余的）。
+    #[test]
+    fn snapshot_full_roundtrips_losslessly() {
+        let mut pf = pf_with_one_lot("600000.SH", 10.0, 1000);
+        pf.cash = 99_999.994_321; // 2 位 round 会丢的尾巴
+        pf.total_fees = 1.005_678_9;
+        pf.realized_pnl = -12.345_678_9;
+        pf.buy("600000.SH", 11.0, 1000, "2024-01-03", "").unwrap(); // 两个批次 → 覆盖多批次
+
+        let dump = pf.snapshot_full("2024-01-05");
+        let back = pf_of(&dump, 1_000_000.0, None).unwrap();
+        assert_eq!(back.cash.to_bits(), pf.cash.to_bits(), "cash 必须逐位一致");
+        assert_eq!(back.total_fees.to_bits(), pf.total_fees.to_bits());
+        assert_eq!(back.realized_pnl.to_bits(), pf.realized_pnl.to_bits());
+        assert_eq!(back.qty("600000.SH"), pf.qty("600000.SH"));
+        assert_eq!(
+            back.avg_cost("600000.SH").to_bits(),
+            pf.avg_cost("600000.SH").to_bits(),
+            "成本必须逐位一致"
+        );
+        assert!(
+            back.trades.is_empty(),
+            "续跑快照不带历史成交（新段只报新成交）"
+        );
+        assert_eq!(
+            dump["schema"].as_i64(),
+            Some(1),
+            "续跑快照必须自描述 schema"
+        );
+
+        // 反例：展示口径的快照过一遍 pf_of 就会有舍入差 —— 所以续跑不能用它
+        let rounded = pf_of(&json!({"portfolio": pf.snapshot()}), 1_000_000.0, None).unwrap();
+        assert!(
+            rounded.cash.to_bits() != pf.cash.to_bits(),
+            "snapshot() 按展示口径 round，应当有舍入差（本断言失败说明测试数据选得不好）"
         );
     }
 }

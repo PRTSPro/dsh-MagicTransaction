@@ -235,6 +235,31 @@ struct BacktestArgs {
     top: usize,
     json: bool,
     max_positions: usize,
+    /// 风控配置 JSON（P2，2026-10-19）。空串 = 不启用 ⇒ 旧 run 逐位不变。
+    /// 键：max_symbol_exposure_pct / max_total_exposure_pct /
+    ///     max_drawdown_stop_pct / max_entries_per_day（未知键 fail-closed 报错）
+    risk: String,
+    /// `--risk-config` 是否**显式给过**（异域见到即拒 —— 与其它域专属旗标同规矩）。
+    /// 语义层面的理由：加密/期货的风控规则还没实现（`.agents\docs\策略层契约.md` P2 范围 = A股先落地），
+    /// 若静默接受就是"参数被吃掉且结论变了却无信号"——本仓反复踩过的那类错。
+    risk_explicit: bool,
+    /// 账户续跑源（P3 地基，2026-10-19）：`account.json`（`Pf::snapshot_full` 全精度 dump）。
+    /// 空串 = 从零开始（旧 run 逐位不变）。
+    resume_from: String,
+    /// 跑完把全精度账户写到这里，供下一段 `--resume-from`。空串 = 不写。
+    emit_account: String,
+    /// P6 模拟盘（2026-10-19）：只处理 `bar.date <= as_of` 的行情。空串 = 不截断（旧行为逐位不变）。
+    as_of: String,
+    /// P6：读入上一段的未成交挂单（JSON 数组）。空串 = 无挂单。
+    pending_in: String,
+    /// P6：把本次仍未成交（"决策后无可用 bar（区间末端）"）的决策写出。空串 = 不写。
+    pending_out: String,
+    /// 三个 P6 旗标是否显式给过（异域见到即拒，与 `--risk-config` 同规矩）
+    p6_explicit: bool,
+    /// 两个续跑旗标是否**显式给过**（异域见到即拒 —— 与 `--risk-config` 同规矩：
+    /// 加密/期货引擎是各自独立的账本（`PfCrypto`/`PfFut`），A 股 `Pf` 的快照喂过去没有意义，
+    /// 静默忽略就是"参数被吃掉且结论变了却无信号"）。
+    resume_explicit: bool,
     trial: bool,
     emit_state: String,
     /// 除权除息事件表（目录或单文件；空串 = 关闭会计层）
@@ -399,6 +424,15 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
         top: 20,
         json: false,
         max_positions: 0,
+        risk: String::new(),
+        risk_explicit: false,
+        resume_from: String::new(),
+        emit_account: String::new(),
+        as_of: String::new(),
+        pending_in: String::new(),
+        pending_out: String::new(),
+        p6_explicit: false,
+        resume_explicit: false,
         trial: false,
         emit_state: String::new(),
         // 默认吃标准事件表；表不存在时引擎静默降级为"无事件"（旧回测行为不变）
@@ -584,6 +618,30 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
                     .parse()
                     .map_err(|_| format!("bad_args: --max-positions 非整数: {v}"))?;
             }
+            "--risk-config" => {
+                a.risk_explicit = true;
+                a.risk = take(&mut i, "--risk-config")?;
+            }
+            "--resume-from" => {
+                a.resume_explicit = true;
+                a.resume_from = take(&mut i, "--resume-from")?;
+            }
+            "--emit-account" => {
+                a.resume_explicit = true;
+                a.emit_account = take(&mut i, "--emit-account")?;
+            }
+            "--as-of" => {
+                a.p6_explicit = true;
+                a.as_of = take(&mut i, "--as-of")?;
+            }
+            "--pending-in" => {
+                a.p6_explicit = true;
+                a.pending_in = take(&mut i, "--pending-in")?;
+            }
+            "--pending-out" => {
+                a.p6_explicit = true;
+                a.pending_out = take(&mut i, "--pending-out")?;
+            }
             "--trial" => a.trial = true,
             "--emit-state" => a.emit_state = take(&mut i, "--emit-state")?,
             "--xdxr" => {
@@ -761,6 +819,18 @@ fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
     // 市场域分派：加密走独立引擎（`engine_crypto`），A 股走原路径。
     // **两条路径零共享代码**（除数据结构与 Store 读取）—— 见 `Market` 的注释。
     if a.market == Market::Crypto {
+        // 风控（P2，2026-10-19）：只做了 A 股/ETF ⇒ 加密见到即拒。
+        // **单独判定**（不并入下面的通用 bad 列表）：那段文案会把新旗标说成"A 股/期货专属"，
+        // 误导调用侧去改 --market 而不是去掉旗标。文案错了等于没拒。
+        if a.risk_explicit {
+            return Err("bad_args: --risk-config 目前只支持 A 股/ETF（P2 范围）；加密/期货的风控规则尚未实现，拒绝静默忽略 —— 要么去掉该旗标，要么改回 --market ashare。".to_string());
+        }
+        if a.p6_explicit {
+            return Err("bad_args: --as-of/--pending-in/--pending-out 目前只支持 A 股/ETF（P6 模拟盘地基：逐日推进 + 挂单跨日）；加密/期货引擎是独立实现（engine_crypto/engine_fut），未接入挂单机制 —— 拒绝静默忽略。".to_string());
+        }
+        if a.resume_explicit {
+            return Err("bad_args: --resume-from/--emit-account 目前只支持 A 股/ETF（P3 地基：A 股 `Pf` 账户快照）；加密/期货的账本是独立实现（`PfCrypto`/`PfFut`），快照格式不通用 —— 拒绝静默忽略。".to_string());
+        }
         // 🔴 **加密专属旗标不得出现在 A 股 run 里，反之亦然**（2026-10-02 全项目审查
         //    `rust-strategy-02` 修的真 bug）：解析层对所有旗标一视同仁，而两个引擎各读各的
         //    ⇒ **静默忽略**，用户以为参数生效了：
@@ -802,6 +872,13 @@ fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
         return run_backtest_crypto(a);
     }
     if a.market == Market::Fut {
+        // 风控（P2，2026-10-19）：只做了 A 股/ETF ⇒ 期货见到即拒（单独判定，理由同加密分支）
+        if a.risk_explicit {
+            return Err("bad_args: --risk-config 目前只支持 A 股/ETF（P2 范围）；加密/期货的风控规则尚未实现，拒绝静默忽略 —— 要么去掉该旗标，要么改回 --market ashare。".to_string());
+        }
+        if a.resume_explicit {
+            return Err("bad_args: --resume-from/--emit-account 目前只支持 A 股/ETF（P3 地基：A 股 `Pf` 账户快照）；加密/期货的账本是独立实现（`PfCrypto`/`PfFut`），快照格式不通用 —— 拒绝静默忽略。".to_string());
+        }
         // 期货专属旗标与另两域的**互斥守卫**（照加密域 rust-strategy-02 的教训：
         // 参数被静默吃掉是最坏的一类错 —— 结论变了却没有任何信号）
         let bad: Vec<&str> = [
@@ -880,7 +957,7 @@ fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
     let store = Store::open_ex(&a.bars, &a.decisions, intraday_path)?;
     let intraday = match intraday_path {
         None => None,
-        Some(_) => Some(store.load_intraday_inmem(15_000_000)?),
+        Some(_) => Some(store.load_intraday_inmem(15_000_000, &[])?),
     };
     let cfg = Cfg {
         capital: a.capital,
@@ -927,6 +1004,47 @@ fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
                 Some(serde_json::Value::Object(m))
             }
         },
+        // 风控（P2，2026-10-19）：空串 ⇒ None ⇒ 引擎内所有风控检查短路（旧 run 逐位不变）
+        risk: engine::parse_risk_cfg(&a.risk)?,
+        // 账户续跑（P3 地基，2026-10-19）：空串 ⇒ None ⇒ 从零开始（旧 run 逐位不变）
+        resume_from: if a.resume_from.is_empty() {
+            None
+        } else {
+            Some(a.resume_from.clone())
+        },
+        emit_account: if a.emit_account.is_empty() {
+            None
+        } else {
+            Some(a.emit_account.clone())
+        },
+        // 行情截断 / 挂单跨日（P6 模拟盘，2026-10-19）：空串 ⇒ None ⇒ 旧行为逐位不变
+        as_of: if a.as_of.is_empty() {
+            None
+        } else {
+            Some(a.as_of.clone())
+        },
+        pending_in: if a.pending_in.is_empty() {
+            None
+        } else {
+            Some(a.pending_in.clone())
+        },
+        pending_out: if a.pending_out.is_empty() {
+            None
+        } else {
+            Some(a.pending_out.clone())
+        },
+    };
+    // ---------- P6：分钟快照截断（`--as-of`）----------
+    let intraday = match (intraday, cfg.as_of.as_deref()) {
+        (None, _) => None,
+        (Some(m), None) => Some(m),
+        (Some(mut m), Some(as_of)) => {
+            for v in m.values_mut() {
+                let n = v.partition_point(|b| b.date.as_str() <= as_of);
+                v.truncate(n);
+            }
+            Some(m)
+        }
     };
     let s = engine::run(&store, intraday.as_ref(), &cfg)?;
 
@@ -977,10 +1095,27 @@ fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
         .map(|(d, _, v)| json!([d, sim_core::fmt::round_n(*v, 4)]))
         .collect();
 
+    // 风控可观测账（P2，2026-10-19）：未启用时 enabled=false + 全零 ⇒ 与旧产物只差一个字段
+    let risk_json = json!({        "enabled": s.risk.enabled,
+        "equity_basis": s.risk.equity_basis,
+        "rejects": s.risk.rejects as u64,
+        "halted_at": s.risk.halted_at,
+        "equity_peak": sim_core::fmt::round_n(s.risk.equity_peak, 4),
+        "equity_last": sim_core::fmt::round_n(s.risk.equity_last, 4),
+        "events": s.risk.events.iter().map(|e| json!({
+            "time": e.time, "date": e.date, "ts_code": e.ts_code,
+            "rule": e.rule, "detail": e.detail,
+        })).collect::<Vec<_>>(),
+    });
     let state_json = s.state.as_ref().map(|st| {
         json!({"dir": st.dir, "trades": st.trades, "positions": st.positions,
                "equity_days": st.equity_days})
     });
+    // 续跑账户快照（P3 地基）：未给 `--emit-account` 时为 null —— 旧产物只差这一个字段
+    let account_json = match &s.account_path {
+        Some(p) => json!(p),
+        None => serde_json::Value::Null,
+    };
     let final_eq = eq_vals.last().copied().unwrap_or(a.capital);
     // 除权除息会计层可观测账（验收看 corporate_actions_applied / pei_skipped）
     let ca = &s.ca;
@@ -1056,6 +1191,8 @@ fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             "equity_days_extended": s.equity_days_extended as u64,
         },
         "corporate_actions": ca_json,
+        "risk": risk_json,
+        "account": account_json,
         "state": state_json,
         "trades": trades_json,
         "rejects": rejects_json,

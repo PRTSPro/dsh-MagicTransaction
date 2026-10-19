@@ -1,0 +1,375 @@
+{
+  "_meta": {
+    "schema": 1,
+    "name": "A-data 策略层契约（P0）",
+    "date": "2026-10-19",
+    "purpose": "定义策略层三个跨层凭证：OrderIntent（策略→撮合）、Fill（撮合→账户）、AccountSnapshot（账户→策略/风控）。这三份契约是「接口显名化」的地基，不改变任何现有行为。",
+    "non_goals": [
+      "不合并三域口径（sim_core/src/lib.rs:7-14 明写并列且互斥）",
+      "不引入订单簿级撮合",
+      "不接券商接口"
+    ],
+    "mapping": {
+      "order_intent": "现有 decisions_final.parquet 的超集（ts_code/time/action/qty/frac/prio/reduce_only/step 全可映射）；weight（契约 v6，2026-10-19）为 P4 目标权重协议",
+      "fill": "现有引擎 trades.parquet + rejects 的合并视图",
+      "account_snapshot": "现有 state 三件套（trades/positions/equity）的读数视图 + live.duckdb 台账视图"
+    }
+  },
+  "order_intent": {
+    "type": "object",
+    "required": [
+      "schema",
+      "strategy_id",
+      "domain",
+      "decision_ts",
+      "ts_code",
+      "side",
+      "intent"
+    ],
+    "additionalProperties": false,
+    "properties": {
+      "schema": {
+        "type": "integer",
+        "const": 1
+      },
+      "strategy_id": {
+        "type": "string",
+        "minLength": 1,
+        "desc": "CONFIG.name"
+      },
+      "domain": {
+        "type": "string",
+        "enum": [
+          "ashare",
+          "etf",
+          "crypto",
+          "fut"
+        ]
+      },
+      "decision_ts": {
+        "type": "string",
+        "minLength": 10,
+        "desc": "决策时刻；A股/日线可为日期，期货必须含时钟（require_full_time）"
+      },
+      "ts_code": {
+        "type": "string",
+        "minLength": 1,
+        "desc": "A股 ts_code / 加密 symbol / 期货合约码"
+      },
+      "side": {
+        "type": "string",
+        "enum": [
+          "buy",
+          "sell"
+        ]
+      },
+      "intent": {
+        "type": "string",
+        "enum": [
+          "edge",
+          "target"
+        ],
+        "desc": "edge = 买卖边沿（只做多，sell=减多头，A股/ETF 语义）；target = 目标方向（buy=持多/sell=持空，加密/期货语义，见 engine_crypto.rs:19-31）"
+      },
+      "phase": {
+        "type": "string",
+        "enum": [
+          "entry",
+          "exit",
+          "risk"
+        ],
+        "desc": "来源：信号入场 / manage 出场 / 风控动作"
+      },
+      "qty": {
+        "type": [
+          "number",
+          "null"
+        ],
+        "desc": "显式数量（A股=股，须整手；期货=手；加密=数量）"
+      },
+      "notional": {
+        "type": [
+          "number",
+          "null"
+        ],
+        "desc": "名义金额；P0 只登记，P4 起由策略使用"
+      },
+      "frac": {
+        "type": [
+          "number",
+          "null"
+        ],
+        "desc": "比例：A股/ETF = 可用现金比例；加密 = 保证金比例；期货 = 可用资金比例（三域语义不同，由 domain 决定）"
+      },
+      "weight": {
+        "type": [
+          "number",
+          "null"
+        ],
+        "desc": "**目标权重**（契约 v6 / P4）：该标的市值 / 当前权益；引擎按「权益×weight − 已有市值」补买。与 frac 的差别：分母是权益、且是目标值 ⇒ K 只等权写 1/K 即可"
+      },
+      "prio": {
+        "type": [
+          "number",
+          "null"
+        ],
+        "desc": "同成交时点的排序优先级（升序先执行）；期货域无此字段"
+      },
+      "reduce_only": {
+        "type": "boolean",
+        "desc": "仅减仓（A股引擎不读；加密/期货必读，见 input.rs:96-118）"
+      },
+      "step": {
+        "type": [
+          "integer",
+          "null"
+        ],
+        "desc": "期货反手顺序（0=平旧,1=开新）；两遍路径当前可能丢失该列，见评估报告 §7"
+      },
+      "tag": {
+        "type": "string",
+        "desc": "自由标签（如 sig:open / mgr:stop）"
+      },
+      "seq": {
+        "type": "integer",
+        "minimum": 0,
+        "desc": "同刻同标的稳定序号，用于 Fill 回指"
+      }
+    }
+  },
+  "fill": {
+    "type": "object",
+    "required": [
+      "schema",
+      "order_id",
+      "decision_ts",
+      "ts_code",
+      "side",
+      "status"
+    ],
+    "additionalProperties": false,
+    "properties": {
+      "schema": {
+        "type": "integer",
+        "const": 1
+      },
+      "order_id": {
+        "type": "string",
+        "minLength": 1,
+        "desc": "稳定派生：{strategy_id}:{decision_ts}:{ts_code}:{side}:{seq}"
+      },
+      "decision_ts": {
+        "type": "string",
+        "minLength": 10
+      },
+      "fill_ts": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "desc": "成交时刻；rejected 时可为 null"
+      },
+      "ts_code": {
+        "type": "string",
+        "minLength": 1
+      },
+      "side": {
+        "type": "string",
+        "enum": [
+          "buy",
+          "sell"
+        ]
+      },
+      "status": {
+        "type": "string",
+        "enum": [
+          "filled",
+          "rejected",
+          "deferred"
+        ],
+        "desc": "deferred = 顺延中（停牌/涨跌停），最终必落 filled 或 rejected"
+      },
+      "qty": {
+        "type": [
+          "number",
+          "null"
+        ]
+      },
+      "price": {
+        "type": [
+          "number",
+          "null"
+        ],
+        "desc": "含滑点的成交价"
+      },
+      "gross": {
+        "type": [
+          "number",
+          "null"
+        ]
+      },
+      "fee": {
+        "type": [
+          "number",
+          "null"
+        ]
+      },
+      "pnl": {
+        "type": [
+          "number",
+          "null"
+        ],
+        "desc": "卖出才有"
+      },
+      "defers": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "reject_reason": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "desc": "status=rejected 时必填"
+      }
+    }
+  },
+  "account_snapshot": {
+    "type": "object",
+    "required": [
+      "schema",
+      "as_of",
+      "domain",
+      "cash",
+      "equity",
+      "positions"
+    ],
+    "additionalProperties": false,
+    "properties": {
+      "schema": {
+        "type": "integer",
+        "const": 1
+      },
+      "as_of": {
+        "type": "string",
+        "minLength": 10,
+        "desc": "快照时刻（回测=bar 时刻；实盘=台账截止日+时刻）"
+      },
+      "domain": {
+        "type": "string",
+        "enum": [
+          "ashare",
+          "etf",
+          "crypto",
+          "fut"
+        ]
+      },
+      "source": {
+        "type": "string",
+        "enum": [
+          "engine",
+          "ledger"
+        ],
+        "desc": "engine=模拟会计；ledger=实盘台账（只读）"
+      },
+      "cash": {
+        "type": "number"
+      },
+      "equity": {
+        "type": "number"
+      },
+      "exposure": {
+        "type": [
+          "number",
+          "null"
+        ],
+        "desc": "总暴露（名义）；期货=保证金占用可另给 margin_used"
+      },
+      "realized_pnl": {
+        "type": [
+          "number",
+          "null"
+        ]
+      },
+      "fees": {
+        "type": [
+          "number",
+          "null"
+        ]
+      },
+      "margin_used": {
+        "type": [
+          "number",
+          "null"
+        ],
+        "desc": "加密/期货"
+      },
+      "positions": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "required": [
+            "ts_code",
+            "qty"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "ts_code": {
+              "type": "string",
+              "minLength": 1
+            },
+            "qty": {
+              "type": "number",
+              "desc": "股/张/手；A股无方向恒非负"
+            },
+            "sellable": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "desc": "T+1 可卖量（A股）"
+            },
+            "avg_cost": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "mark": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "desc": "标记价（A股列名 close，加密/期货 mark_price）"
+            },
+            "direction": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "enum": [
+                "long",
+                "short",
+                null
+              ],
+              "desc": "加密/期货"
+            },
+            "margin": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "desc": "加密/期货"
+            },
+            "unrealized": {
+              "type": [
+                "number",
+                "null"
+              ]
+            }
+          }
+        }
+      }
+    }
+  }
+}

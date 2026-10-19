@@ -39,6 +39,7 @@ pub fn emit(
     day_state: &[(String, f64, f64)],
     applied: &[AppliedCa],
     dir: &str,
+    initial: &[(String, String, f64, f64)],
 ) -> Result<StateInfo, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("error: 创建状态目录失败 {dir}: {e}"))?;
     let con = Connection::open_in_memory().map_err(|e| format!("error: 状态库失败: {e}"))?;
@@ -75,7 +76,7 @@ pub fn emit(
     }
 
     // ---------- positions（逐 bar 重放） ----------
-    let pos_rows = build_positions(bars_mem, trades, applied);
+    let pos_rows = build_positions(bars_mem, trades, applied, initial);
     con.execute(
         "CREATE TABLE p_out(ts_code VARCHAR, time VARCHAR, date VARCHAR, qty BIGINT, \
          entry_price DOUBLE, entry_date VARCHAR, close DOUBLE)",
@@ -148,11 +149,20 @@ fn build_positions(
     bars_mem: &HashMap<String, Vec<Bar>>,
     trades: &[Trade],
     applied: &[AppliedCa],
+    initial: &[(String, String, f64, f64)],
 ) -> Vec<PosRow> {
     // 成交按 code 分桶（trades 已按成交时点全局有序，桶内保持时序）
     let mut by_code: HashMap<&str, Vec<&Trade>> = HashMap::new();
     for t in trades {
         by_code.entry(t.ts_code.as_str()).or_default().push(t);
+    }
+    // 🔴 段初持仓（P3 续跑）：本段没有任何成交的标的也必须出现在 positions 里，
+    //    否则 `manage` 在第二段看不到上一段买的票（2026-10-19 实测事故）。
+    //    这里先把它们的 code 补进桶（空成交表），下面按 initial 植入批次。
+    let mut init_by_code: HashMap<&str, Vec<&(String, String, f64, f64)>> = HashMap::new();
+    for lot in initial {
+        init_by_code.entry(lot.0.as_str()).or_default().push(lot);
+        by_code.entry(lot.0.as_str()).or_default();
     }
     // 除权除息按 code 分桶（applied 已按 (ex_date, ts_code) 升序 → 桶内按除权日升序）
     let mut ca_by_code: HashMap<&str, Vec<&AppliedCa>> = HashMap::new();
@@ -168,6 +178,13 @@ fn build_positions(
         // FIFO 批次：(成交日, 剩余量, 成交价)；股数 f64（送转后可为小数股，见 ca.rs）
         let mut batches: VecDeque<(String, f64, f64)> = VecDeque::new();
         let mut qty: f64 = 0.0;
+        // 段初持仓（P3 续跑）：本段起点就带着的批次，先于本段任何成交植入
+        if let Some(lots) = init_by_code.get(*code) {
+            for lot in lots.iter() {
+                batches.push_back((lot.1.clone(), lot.2, lot.3));
+                qty += lot.2;
+            }
+        }
         let mut fi = 0usize;
         let mut ai = 0usize;
         for bar in bars {
