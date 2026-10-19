@@ -745,7 +745,7 @@ def kline_gap_days(con, freq: str, lo, hi) -> dict:
     return out
 
 def funding_short_days(con, lo, hi) -> dict:
-    """算每个标的在 `[lo, hi]` 内**结算点数不足**的哪几天。返回 `{symbol: [date,…]}`。
+    """算每个标的在 `[lo, hi]` 内**结算点数不足**的哪几天 ⇒ `{symbol: {date: (实际点数, 期望点数)}}`。
 
     🔴 为什么需要（2026-10-18，E-07）：`kline` 有 `kline_gap_days` 抓"中间洞"，**funding 没有**。
     而 funding 有一种 kline 没有的形态：**日级有数据、点级缺条**。
@@ -758,7 +758,13 @@ def funding_short_days(con, lo, hi) -> dict:
     不用「中位结算间隔推算」—— 交易所会改结算频率（实测 `COTIUSDT` 120 天中位 1h / 近期 4h、
     `ONEUSDT` 14 天窗内仍有 1h 残留）⇒ 用间隔推期望会把它们误判成"每天该有 24 点"的假阳。
     众数对频率切换鲁棒（稳定 4h ⇒ 众数 6），而"某天少一个点"仍抓得到（5 ≠ 6）。
-    ⚠️ 只算 `[lo, hi)`，**不含今天**（当日未走完）。
+    ⚠️ 只算 **[lo, hi]（含 `hi`）** —— **"今天算不算"由调用方的 `hi` 决定**，本函数**不做**
+    这个剔除（日更调用方必须自己把今天剔出重取集：当日未走完、点数天然不全，与 C4b 同口径）。
+
+    **值为什么要带点数**（2026-10-19，修 E-07 的补漏侧需要）：调用方要把这些日子**强制重取**
+    （`land_funding(retry_days=…)`），而重取是"**先删该日、再整日重插**"的幂等覆盖写 ⇒
+    必须能判"**新数据不比旧数据差**"才不会把好数据写坏（护栏见 `land_funding` 的 `no_gain`）。
+    点数就在这条 SQL 里，顺手带回，**不为它另开一条查询**（另开 = 两处口径又要漂）。
     """
     try:
         rows = con.execute("""
@@ -767,7 +773,7 @@ def funding_short_days(con, lo, hi) -> dict:
             FROM funding WHERE CAST(funding_time AS DATE) >= ?
             GROUP BY 1, 2),
           exp AS (SELECT symbol, mode(n) AS want FROM daily GROUP BY 1)
-          SELECT d.symbol, d.d
+          SELECT d.symbol, d.d, d.n, e.want
           FROM daily d JOIN exp e USING (symbol)
           WHERE d.n < e.want AND d.d >= ? AND d.d <= ?
         """, [lo - timedelta(days=14), lo, hi]).fetchall()
@@ -776,21 +782,75 @@ def funding_short_days(con, lo, hi) -> dict:
               flush=True)
         return {}
     out: dict = {}
-    for sym, d in rows:
-        out.setdefault(sym, []).append(d)
+    for sym, d, n, want in rows:
+        out.setdefault(sym, {})[d] = (int(n), int(want))
     return out
 
 
-def land_funding(con, http, symbol: str, days: list, *, force: bool) -> dict:
+def funding_pending_days(days: list, done: set, *, force: bool = False, retry_days=None) -> list:
+    """**纯函数**：资金费"本轮真要取"的日子 = `days` 去掉账本已完成、再并进 `retry_days`。
+
+    `days` = 调用方已按标的算好的待补窗口（见 `per_symbol_todo_days`）；
+    `done` = 账本 `status='ok'` 且已闭合的日子（见 `logged_days`）；
+    `retry_days` = **强制重取**的日子（映射或集合都行，只用到 `in`）——
+    E-07 的点级缺口就靠它：那天账本记了 ok，但库里点数是缺的。
+
+    🔴 为什么单独抽成纯函数：这条判据的**两个方向**都必须能变红，而它原来是 `land_funding`
+    里的一行内联表达式（没有名字 ⇒ 只能靠跑真库才能证伪）：
+      ① 正例：`done` 里有、`retry_days` 里也有 ⇒ **必须**进 todo（否则补漏永远补不动）；
+      ② 负例：`done` 里有、`retry_days` 里没有 ⇒ **必须**不进（否则每轮重取全部历史 = 白烧预算）。
+    自检里 ①② 各有用例（见 `self_test` 的「E-07」段）。
+
+    ⚠️ **名字别再叫 `funding_todo_days`**：本文件 ~711 行有一条**旧名别名**
+    （`funding_todo_days = per_symbol_todo_days`，注释写明"不删旧名，防改了名没改调用"）——
+    2026-10-19 第一版就用了这个名字，**把那条保护静默顶掉**（注释当场变成假话，旧签名调用改抛
+    `TypeError`）；对抗式复核抓到（报告在 `工作区/加密点级缺口_20261019/队友产出/`）。
+    ⇒ 教训：**新增符号前先全仓 grep 同名**，别以为"起个新名字"是零成本。
+    """
+    _rt = retry_days or ()
+    return [d for d in days if force or d not in done or d in _rt]
+
+
+def land_funding(con, http, symbol: str, days: list, *, force: bool,
+                 retry_days: dict | None = None) -> dict:
     """资金费：按连续缺口区间落库（每天 3 次结算：00/08/16 UTC）。
 
     资金费**不受 30 天限制**，可全历史回补（回测的资金费成本靠它）。
     2026-10-18（老板拍板 (d)）：区间再按 `raw_day_runs` 切成**逐日请求**（短段），
     原始层的"数据日 == 目录日"（`raw_key` 与规则 ident `{symbol}.funding` 逐字一致）。
+
+    🔴 `retry_days`（2026-10-19 新增，修 **E-07 点级缺口永不回取**）：
+    `{date: 库里当前点数}` —— 这些日子**账本说是 ok 也要重取**（判据见 `funding_pending_days`）。
+    为什么必须有这条：`done` 来自 `logged_days()`，而它认的是「**该日已闭合** + `status='ok'`」
+    （`created_at >= trade_date + 1 天`）—— 一天只要在该日收线**之后**取过一次，就被判完成；
+    若那一次源侧本身**少给了一两个结算点**（限流/源侧尚未发布），缺口就**永远**留在库里：
+    日级判据（C3/C4/C7）全绿，只有点级判据（`加密质检.py::c4b_funding_points`）看得见。
+    ⇒ 判据红却没有任何通道能把它修绿 = "永远判红"，这是最该防的那种判据。
+    重取走**幂等覆盖写**（`bulk_replace` 先删该日、再整日重插）⇒ 不需要任何新取数逻辑，
+    也不需要人工 `--start`。名单由 `funding_short_days()` 产出 —— 它与判据侧
+    `加密质检.py::c4b_funding_points` **是两条独立实现**（判据不许 import 本文件，见该文件 C9 段），
+    靠**参数对齐**不靠"同源"：**窗口必须一致**（2026-10-19 起 C4b 的 `days` 也取
+    `FUNDING_LOOKBACK_DAYS=30`，此前是 10 —— 错位会让老缺口"修好没人验、修不好没人报"，
+    对抗式复核抓到的第 1 条）；`exp` 取样窗两边都是 `lo-14`；**今天**两边都不算
+    （C4b 用 `d < today` 排除；本函数的 `hi` 由调用方给，日更调用方负责把今天剔出 `_retry`）。
+
+    🔴 **"不缩水"护栏**（`no_gain`）：`retry_days` 的日子本来是**好数据**（库里有点数），
+    而覆盖写是"先删后插" ⇒ 源侧这次若反而给得更少（还漏着），照写就是把好数据写坏。
+    故：新取到的行数 `<=` 库里当前行数 ⇒ **不写**、计 `no_gain`、日志点名（判据仍红，如实暴露）。
+    ⚠️ 三条限定（都是实测/复核逼出来的，别改回去）：
+      ① **`force` 时关掉** —— `--force-days` / `--full` 是操作者显式要求"重做这些日子"，
+         含"行数不变、只修错值"的正经典用法，护栏会把它静默否掉（那才是更坏的行为）；
+      ② 基线对**单日单元**用 `retry_days` 带来的数（免费），对**宽单元**（连续 > 5 天会被
+         `raw_day_runs` 合成一个请求单元）**现查一次**该区间当前行数 —— 否则宽单元整段绕过护栏
+         （对抗式复核用内存库证伪成功：retry 日 5 行被写成 1 行、`no_gain=0`）；
+      ③ 只对**命中 `retry_days`** 的单元生效；其余日子仍走原来的"账本未完成 ⇒ 正常写"路径，
+         不给 `retry_days` 时行为与改前逐位一致（回归见 `self_test` 的 E-07 段）。
     """
     done = logged_days(con, "funding", symbol)
-    todo = [d for d in days if force or d not in done]
+    _rt = retry_days or {}
+    todo = funding_pending_days(days, done, force=force, retry_days=_rt)
     ok = failed = deferred = row_total = 0
+    no_gain = 0
     wide = 0
     for run in contiguous_runs(todo):
         for unit in raw_day_runs(run):
@@ -803,6 +863,27 @@ def land_funding(con, http, symbol: str, days: list, *, force: bool) -> dict:
                 rows = clip_rows(
                     CS.binance_funding(http, symbol, s, s_end - timedelta(seconds=1),
                                        raw_key=f"{symbol}.funding"), s, s_end)
+                # 不缩水护栏：只对**强制重取**的日子生效，且 `--force-days`/`--full` 时**关掉**
+                # （那是操作者显式要求"重做这些日子"，包括"点数不变、只修错值"——护栏会把它否掉）。
+                #  🔴 宽单元必须**现查**基线（2026-10-19 对抗式复核证伪成功的那条）：
+                #     `raw_day_runs` 对 **连续 > RAW_PER_DAY_MAX_DAYS 天**的段合成**一个**请求单元，
+                #     而 `_rt` 的数只是**单日**的 ⇒ 首版写 `len(unit)==1` 才取值，宽单元**整段绕过护栏**
+                #     （内存库实证：retry 日 5 行被写成 1 行、`no_gain=0`、无点名日志）。
+                #     故宽单元且**含**重取日时，现查一次该区间当前行数（精确、每轮只在命中时查）。
+                _prev = None
+                if _rt and not force:
+                    if len(unit) == 1:
+                        _prev = _rt.get(unit[0])
+                    elif any(d in _rt for d in unit):
+                        _prev = con.execute(
+                            "SELECT count(*) FROM funding WHERE symbol=? AND funding_time>=? "
+                            "AND funding_time<?", [symbol, s, s_end]).fetchone()[0]
+                if _prev is not None and len(rows) <= int(_prev):
+                    no_gain += len(unit)
+                    log(f"  ⏱ funding {symbol} {unit[0]}"
+                        f"{'' if len(unit) == 1 else '~' + str(unit[-1])}：源侧只给 {len(rows)} 行"
+                        f"（库里 {_prev} 行）⇒ **不写**（保留原数据；点级判据仍会红）")
+                    continue
                 n = bulk_replace(con, "funding", "symbol=? AND funding_time>=? AND funding_time<?",
                                  [symbol, s, s_end],
                                  [(symbol,) + r + ("binance",) for r in rows])
@@ -823,7 +904,8 @@ def land_funding(con, http, symbol: str, days: list, *, force: bool) -> dict:
                     log(f"  ✗ funding {symbol} {unit[0]}~{unit[-1]} 失败：{str(ex)[:140]}")
                     failed += len(unit)
     return {"ok": ok, "skipped": len(days) - len(todo), "failed": failed,
-            "deferred": deferred, "rows": row_total, "wide_chunks": wide}
+            "deferred": deferred, "rows": row_total, "wide_chunks": wide,
+            "no_gain": no_gain}
 
 
 def land_recent_stats(con, http, symbol: str, days: list, *, datasets: tuple) -> dict:
@@ -1311,7 +1393,7 @@ def classify_source_error(ex: BaseException) -> str:
 
 
 def self_test() -> int:
-    """自检：只验**纯函数**（不连库、不联网、秒级）。
+    """自检：只验**纯函数 + 内存 DuckDB**（不连 lake、不联网、秒级）。
 
     判据要点（每条都对应一次真事故）：
     ① 预算闸：窗口内 ⇒ **不许**停手；窗口耗尽 ⇒ 停手且"未跑项数" = 总数 − 已完成；做满不许负数；
@@ -1633,12 +1715,74 @@ def self_test() -> int:
          [_end]),
         ("o 中间洞：gaps 为空/None ⇒ 行为与改前逐位一致",
          per_symbol_todo_days(_win, _end, gaps=[]), [_end]),
+        # 🔴 2026-10-19 **E-07 补漏侧**（`funding_pending_days` / `retry_days`）——
+        #    上面那些例子只覆盖"账本说**没**完成"的日子；而点级缺口最阴的一种形态是
+        #    "**账本说完成了、库里点数却缺**"（`logged_days` 认「该日已闭合 + 写过 ok」，
+        #    那一天若源侧当时本身就少给了点，缺口就永远留在库里）。下面 ①② 一正一负，
+        #    缺哪条都会静默坏掉一边：
+        #      ① 少了正例 ⇒ 判据（C4b）红着、却**没有任何通道**能把它修绿 = "永远判红"；
+        #      ② 少了负例 ⇒ 每轮把账本已完成的历史全取一遍（白烧预算，且看不出是 bug）。
+        ("o E-07①：账本说 done + retry_days 点名 ⇒ **必须**重取（否则点级缺口永不回取）",
+         funding_pending_days(_win, set(_win), force=False, retry_days={_end: 5}), [_end]),
+        ("o E-07②：账本说 done 且没被点名 ⇒ **必须不取**（否则每轮重取全部历史）",
+         funding_pending_days(_win, set(_win), force=False), []),
+        ("o E-07③：`force=True` 仍是总闸（retry_days 缺省不影响它）",
+         funding_pending_days(_win, {_end}, force=True), _win),
+        ("o E-07④：retry_days 只作用于 `days` **之内**的日子（不许凭空把窗口外的日子拉进来）",
+         funding_pending_days(_win, set(_win), force=False, retry_days={_lag}), []),
+        # ⑤ 反向自证：把上面 ① 的 `retry_days` 去掉（= 修 E-07 之前的代码），必须**判红** ——
+        #    "能变红的回归"要求用例真的会红，而不是永远为真。
+        ("o E-07⑦（负例自证）：不带 retry_days ⇒ 点级缺的那天**不进** todo（= 改前行为，必红）",
+         funding_pending_days(_win, set(_win), force=False) == [_end], False),
     ]:
         if got != want:
             ok = False
             print(f"  ✗ {name}：实得 {got}（期望 {want}）")
         else:
             print(f"  ✓ {name}")
+
+    # ── E-07 端到端（**内存库**，不连 lake）：点级缺口 SQL → 强制重取 名单 的完整链路 ──────
+    #    为什么必须有这一段：`funding_short_days` 的"期望点数"用的是 **mode()（众数）** ——
+    #    那是口径本体，纯函数测不到。而它一旦写错（比如改成 avg / 中位间隔推算），
+    #    **C4b 判据与补漏侧会同时漂移**（两处同源 ⇒ 一起错 ⇒ 全绿），正是本仓最防的那类失效。
+    #    下面用内存库钉死两条：①「一天少一个点」必须被抓到（5 ≠ 6）；
+    #    ② **换过结算频率的标的（8h ⇒ 3 点/天）不许被误判**（mode 鲁棒；用间隔推会误报 24 点/天）。
+    try:
+        import duckdb as _dd
+        _mc = _dd.connect()
+        _mc.execute("CREATE TABLE funding(symbol VARCHAR, funding_time TIMESTAMP,"
+                    " funding_rate DOUBLE)")
+        _r = []
+        for _i in range(4):                       # AAAUSDT：每天 6 点（4h），10-16 那天缺 20:00
+            for _h in (0, 4, 8, 12, 16, 20):
+                if _i == 1 and _h == 20:
+                    continue
+                _r.append(("AAAUSDT", datetime(2026, 10, 15 + _i, _h), 0.0))
+        for _i in range(4):                       # BBBUSDT：每天 3 点（8h）稳定 ⇒ **不许**报缺
+            for _h in (0, 8, 16):
+                _r.append(("BBBUSDT", datetime(2026, 10, 15 + _i, _h), 0.0))
+        _mc.executemany("INSERT INTO funding VALUES (?, ?, ?)", _r)
+        _got = funding_short_days(_mc, _date(2026, 10, 15), _date(2026, 10, 18))
+        _want = {"AAAUSDT": {_date(2026, 10, 16): (5, 6)}}
+        if _got == _want:
+            print("  ✓ E-07⑤：点级缺口 SQL 只报「少点的那天」（AAAUSDT 10-16 = 5/6）"
+                  "，8h 标的（BBBUSDT 3 点/天）不误报")
+        else:
+            ok = False
+            print(f"  ✗ E-07⑤：funding_short_days 实得 {_got}（期望 {_want}）")
+        # ③ 链路：SQL 报出来的那天，即使账本说 done，也必须进本轮 todo
+        _rt = {d: c for d, (c, _w2) in _got.get("AAAUSDT", {}).items()}
+        _todo = funding_pending_days([_date(2026, 10, 16)], {_date(2026, 10, 16)},
+                                  force=False, retry_days=_rt)
+        if _todo == [_date(2026, 10, 16)] and _rt == {_date(2026, 10, 16): 5}:
+            print("  ✓ E-07⑥：SQL → 待补日 全链路（账本 done 也进 todo，且带库里点数 5）")
+        else:
+            ok = False
+            print(f"  ✗ E-07⑥：全链路实得 todo={_todo} retry={_rt}")
+        _mc.close()
+    except Exception as _e:                       # noqa: BLE001
+        ok = False
+        print(f"  ✗ E-07⑤⑥（内存库段）异常：{type(_e).__name__}: {_e}")
     # ROLLBACK 不许盖掉原始异常（撞锁时最外层异常曾是 cannot rollback）
     if "_orig = sys.exc_info()[1]" in _src:
         print("  ✓ ROLLBACK 失败不覆盖原始异常（撞锁时报的是 database is locked）")
@@ -1962,12 +2106,19 @@ def main(argv: list) -> int:
                 #    不能像 kline 那样"每天必有"，但同一标的「某天少了一个结算点」是能判的。
                 #    实测 10-16 有 310 只 4h 标的只有 5 个点（缺 20:00），而**日级判据全绿**。
                 _fshort: dict = {}
+                _fs_today = _utcnow().date()
                 if ds == "funding":
                     _fs_lo = days[-1] - timedelta(days=int(FUNDING_LOOKBACK_DAYS))
                     _fshort = funding_short_days(con, _fs_lo, days[-1])
                     _n_fs = sum(len(v) for v in _fshort.values())
+                    # ⚠️ 读数要报准（对抗式复核抓过：首版把"今天"也算进"将强制重取"，
+                    #    真库实测 521 里 341 是今天 ⇒ 真实重取只有 180，读数**假了三倍**）
+                    _n_today = sum(1 for m in _fshort.values() for d in m if d >= _fs_today)
+                    _n_retry = _n_fs - _n_today
                     if _n_fs:
-                        log(f"[funding] 点级中间洞：{_n_fs} 个（标的×日，窗口 {_fs_lo}~{days[-1]}）")
+                        log(f"[funding] 点级缺口：{_n_fs} 个（标的×日，窗口 {_fs_lo}~{days[-1]}）｜"
+                            f"今天 {_n_today} 个不计（当日未走完）⇒ **强制重取 {_n_retry} 个**"
+                            f"（含账本已记 ok 的，见 land_funding.retry_days）")
                 _key = {}
                 for s in symbols:
                     _c = []
@@ -1999,16 +2150,28 @@ def main(argv: list) -> int:
                     # 同上（资金费独立水位；它不受 30 天限制，可全历史）。
                     # 🔴 2026-10-18（E-07）：`gaps=` 传**点级**中间洞 —— 不然"某天少一个结算点"
                     #    的标的日级已"有数据"、水位已推进 ⇒ 永远不会被回取（实测 310 点）。
+                    _fs_map = _fshort.get(sym) or {}
+                    # 🔴 2026-10-19（E-07 补漏侧）：`gaps` 只解决了"**账本说没完成**"的日子；
+                    #    而 `logged_days` 认「该日已闭合且写过 ok」⇒ **账本说完成的那些**
+                    #    即使点数是缺的也不会再进 todo。故把它们交 `retry_days` **强制重取**。
+                    #    ⚠️ 今天（UTC）**不进**重取集：当日未走完，点数天然不全（与 C4b 同口径）。
+                    _retry = {d: c for d, (c, _w) in _fs_map.items() if d < _fs_today}
                     r = land_funding(con, http, sym,
                                      per_symbol_todo_days(days, _wm.get(sym),
-                                                          gaps=_fshort.get(sym)),
-                                     force=force_all)
+                                                          gaps=list(_fs_map)),
+                                     force=force_all, retry_days=_retry)
                     for k in ("ok", "skipped", "failed", "deferred", "rows"):
                         agg[k] += r.get(k, 0)
+                    agg["no_gain"] = agg.get("no_gain", 0) + r.get("no_gain", 0)
         agg["elapsed_s"] = round(time.time() - t_ds, 1)
         summary["datasets"][ds] = agg
         summary["failed"] += agg.get("failed", 0)
         summary["deferred_total"] = summary.get("deferred_total", 0) + agg.get("deferred", 0)
+        if agg.get("no_gain"):
+            # 不许静默：强制重取之后**源侧反而给得更少**的日子（护栏拦住了没写）——
+            # 这是"判据会继续红、且不是我们的 bug"的唯一诚实说法（见 land_funding docstring）。
+            log(f"[{ds}] ⚠️ {agg['no_gain']} 个 (标的×日) 强制重取后源侧**仍不比库里多** ⇒ 未写"
+                f"（保留原数据；加密质检 C4b 会继续点名它们）")
         if agg.get("budget_exhausted"):
             # 如实报"没跑完"，与"失败"分开 —— 否则看日志的人分不清"源坏了"与"时间不够"
             log(f"[{ds}] {_fmt_ds_line(agg)} "

@@ -637,7 +637,57 @@ def c4_funding(con, rep: Report) -> None:
 
 # ---------------------------------------------------------------- C4b 资金费**点级**完整性
 
-def c4b_funding_points(con, rep: Report, *, days: int = 10) -> None:
+#: C4b 的判据窗口（天）。🔴 **必须与 `落地\加密日更.py::FUNDING_LOOKBACK_DAYS` 相等**：
+#: 补漏侧按 30 天扫点级缺口，判据侧若只看 10 天 ⇒ **滑出 10 天的缺口"修好没人验、修不好没人报"**
+#: （2026-10-19 对抗式复核抓到的第 1 条；实读那一刻 180 个重取日里 4 个"账本 ok 且已闭合"的
+#: 目标**全都已滑出旧 10 天窗**）。两处不许 import（见本文件 C9 段的 L7 理由）⇒
+#: 用**源码解析**做机械契约（`parse_module_int`）+ 一条能变红的行为用例（见 `self_test`）。
+C4B_WINDOW_DAYS = 30
+
+
+def funding_boundary_days(con, lo, hi) -> set:
+    """`{(symbol, date)}` = 窗口内**标的自身的首/末日**（C4b 的豁免名单；只认**结构事实**）。
+
+    🔴 为什么要有它（2026-10-19，E-07 收口）：C4b 的期望点数是**统计量**（近 14 天日点数的众数），
+    而**首/末日**天生不满足统计量，且**永远修不好**：
+      · `CTUSDT` 的 `2026-10-01` 只有 4 点（08:00~20:00）—— 它当天 `07:45 UTC` 才上市
+        （`symbol_meta.onboard_date`），结算计划从 08:00 才开始；
+      · `1000000BOBUSDT` / `PROMPTUSDT` / `PUMPBTCUSDT` 的 `2026-10-05` 只有 3 点（00~08:00）——
+        它们当天 `09:00 UTC` **交割**（直连 `exchangeInfo` 实读 `deliveryDate`，`status=SETTLING`）；
+        **直连源侧复拉同一天，返回的就是那 3 点**（⇒ 库里那 3 点就是全部，不是我们少取）。
+    不豁免 ⇒ 判据每晚红、**任何补漏都修不动** —— 这是判据自身的假阳，
+    与 C3 既有的「各标的自身首日豁免」同族（口径一致，别只改一处）。
+
+    判据（两条都要求**结构成立**，不是阈值）：
+      · 首日：`CAST(onboard_date AS DATE)` **== 该标的第一个有数据的日**（两者都要对上）；
+      · 末日：该日 == 该标的**最后一个有数据的日**。
+    两条都只取窗口 `[lo, hi]` 内的日子；`symbol_meta` / `funding` 读不到 ⇒ 返回空集
+    （**fail-closed：读不到就不豁免**，宁可多报也不静默放行）。
+
+    ⚠️ **残留（登记，不掩盖）**：若某标的的**取数停更**（不是退市），它的"最后一天"也会被这条
+    豁免盖住 —— 那种缺陷该由"逐标的资金费水位"类判据抓，而 C7 目前**只覆盖 kline**。
+    ⇒ 待办：给 funding 加逐标的水位判据（见 `工作区/运维自愈_20261019/运维三目标_计划与台账.md`）。
+    """
+    try:
+        rows = con.execute("""
+            WITH firsts AS (
+              SELECT f.symbol, CAST(f.d0 AS DATE) d
+              FROM (SELECT symbol, min(CAST(funding_time AS DATE)) d0 FROM funding GROUP BY 1) f
+              JOIN symbol_meta m ON m.symbol = f.symbol
+              WHERE m.onboard_date IS NOT NULL
+                AND CAST(m.onboard_date AS DATE) = CAST(f.d0 AS DATE)),
+            lasts AS (
+              SELECT symbol, CAST(max(funding_time) AS DATE) d FROM funding GROUP BY 1)
+            SELECT symbol, d FROM firsts WHERE d >= ? AND d <= ?
+            UNION
+            SELECT symbol, d FROM lasts WHERE d >= ? AND d <= ?
+        """, [lo, hi, lo, hi]).fetchall()
+    except Exception:                                    # noqa: BLE001
+        return set()                                     # fail-closed：读不到就不豁免
+    return {(s, d) for s, d in rows}
+
+
+def c4b_funding_points(con, rep: Report, *, days: int = C4B_WINDOW_DAYS) -> None:
     """资金费**点级**完整性 —— 抓「日级全有、点级缺条」（2026-10-18 E-07）。
 
     🔴 为什么必须单列（实测）：任何**按日**的判据都看不见这一类。
@@ -645,8 +695,9 @@ def c4b_funding_points(con, rep: Report, *, days: int = 10) -> None:
     **缺 20:00** —— 而"该标的×该日有 data"为真 ⇒ C3/C4/C7 全绿。
     成因：`per_symbol_todo_days` 只按**日**补，当日一旦"有数据"水位就推进 ⇒ 缺的那一点永远不补。
 
-    判据：逐标的先求**它自己的结算间隔**（相邻 `funding_time` 的中位间隔小时数，取整到
-    {1,2,4,8}），再按「期望每天 `24/间隔` 点」比对当日实际点数；不足即计一处。
+    判据：期望点数 = 该标的**近 14 天「日点数」的众数**（**不是**"中位结算间隔推算"——
+    那是本函数第一版的口径，已被下面的实测反例推翻，别再照着旧描述改回去）；
+    实际点数 = 该 (标的×日) 的 `count(*)`；`count < 众数` 即计一处。
     **今天（UTC）不计**（当日未走完，属正常）。
     """
     n = q1(con, "SELECT count(*) FROM funding")[0]
@@ -680,17 +731,33 @@ def c4b_funding_points(con, rep: Report, *, days: int = 10) -> None:
         want = exp_n.get(sym)
         if want and cnt < want:
             short.append((sym, str(d), cnt, want))
+    # 🔴 2026-10-19：**首/末日豁免**（只认结构事实；协议见 `funding_boundary_days`）。
+    #    为什么必须有它：`10-05 只有 3 点` 这种**不是"我们少取"**而是"交易所当天交割"
+    #    （直连源侧实测：`1000000BOBUSDT` 的 `deliveryDate = 2026-10-05 09:00 UTC`、
+    #     `binance_funding` 对该日只返回 00/04/08 三点 —— 库里那 3 点就是全部）。
+    #    不豁免 ⇒ 判据**每晚红、且永远修不好**（= 判据自身的假阳，与 C3"各标的自身首日豁免"同族）。
+    #    ⚠️ 豁免**不覆盖**普通日/中间洞（`10-16 的 310 只缺 20:00` 有前有后 ⇒ 照旧判红，有负例自证）。
+    _hope = funding_boundary_days(con, lo, today)
+    _exempt = [t for t in short if (t[0], _date.fromisoformat(t[1])) in _hope]
+    short = [t for t in short if (t[0], _date.fromisoformat(t[1])) not in _hope]
+    _ex_txt = (f"；已豁免**首/末日** {len(_exempt)} 个（源侧当天才上市/当天交割，"
+               f"库里就是全部：{', '.join(f'{s}@{d}' for s, d, _, _ in _exempt[:3])}）"
+               if _exempt else "")
     if not short:
-        rep.add("C4b", "资金费点级完整性",
-                "PASS", f"近 {days} 天无「点数不足」（按逐标的结算间隔推算期望点数）")
+        rep.add("C4b", "资金费点级完整性", "PASS",
+                f"近 {days} 天无「点数不足」（期望点数 = 该标的近 14 天日点数的**众数**）"
+                + _ex_txt)
         return
     by_day = Counter(d for _, d, _, _ in short)
     ex = ", ".join(f"{s}@{d}({c}/{w})" for s, d, c, w in short[:4])
     rep.add("C4b", "资金费点级完整性", "FAIL",
             f"**{len(short)} 个 (标的×日) 结算点数不足**（日级判据看不见这类）；"
             f"按日：{dict(sorted(by_day.items()))}；例：[{ex}] ⇒ "
-            f"`per_symbol_todo_days` 只按日补 ⇒ 缺的那几点永远不会回取；"
-            f"修法 = 抄 kline 的中间洞扫描（`kline_gap_days`）做点级 `funding_short_days`")
+            f"自动修复通道 = `落地\\加密日更.py` 的点级扫描 `funding_short_days()` → "
+            f"`land_funding(retry_days=…)` **强制重取**（含账本已记 ok 的日子）——"
+            f"前提是**判据窗 ≥ 补漏窗**（见 `C4B_WINDOW_DAYS` 的注释：错位就会"
+            f"「修好没人验、修不好没人报」）；若这些日子**长红不退**，先看加密机械的 funding "
+            f"预算是否每轮都被别处吃光（`[funding]` 行的 ok/pending 读数）" + _ex_txt)
 
 
 # ---------------------------------------------------------------- C5 统计类内部一致
@@ -1120,6 +1187,34 @@ def parse_module_literal(src: str, name: str):
     return None
 
 
+def parse_module_int(src: str, name: str):
+    """**纯函数**：从源码里取模块级**整数字面量**赋值 `name = 30` ⇒ `int`；取不到 ⇒ `None`。
+
+    与 `parse_module_literal` 同族（同样解析源码而**不 import**，理由见那一节的 L7 段），
+    只是认的是 int —— 用途是把"判据窗 == 产线回溯窗"这种**数字契约**做成机械判据。
+    fail-closed：改名 / 换成表达式 ⇒ `None` ⇒ 调用方判红（静默当成"对齐"就是假判据）。
+    """
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return None
+    for node in tree.body:
+        targets = []
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, ast.AnnAssign):
+            targets = [node.target]
+        if not any(isinstance(t, ast.Name) and t.id == name for t in targets):
+            continue
+        v = node.value
+        if isinstance(v, ast.Constant) and isinstance(v.value, bool):
+            return None                              # bool 是 int 的子类，显式挡掉
+        if isinstance(v, ast.Constant) and isinstance(v.value, int):
+            return int(v.value)
+        return None
+    return None
+
+
 def freq_contract(daily_freqs, judge_freqs) -> dict:
     """**纯函数**：产线缺省周期集 ↔ 判据周期集 的契约判定（C9 的核心；不连库）。
 
@@ -1402,14 +1497,22 @@ def selftest() -> int:
     # 真实形状（实测 2026-10-16）：310 只 4h 标的当天只有 **5/6** 个结算点，而日级判据
     # （C1/C3/C4/C7）全绿 —— 这一类只能在**点级**抓。用**内存库**造同形（不连生产 lake）：
     # 14 天满点 + 目标日少一点 ⇒ 必须 FAIL 且点名；全满 ⇒ PASS；空表 ⇒ SKIP（fail-open 到 SKIP）。
-    def _mk_funding(days: dict):
-        """{距今天数(-n): 当日点数} → (内存 con, Report)。"""
+    def _mk_funding(days_: dict, win=None, meta=None):
+        """{距今天数(-n): 当日点数} → Report.checks[0]；`win=None` ⇒ 用判据的**缺省**窗口。
+
+        `meta=[(symbol, 距今天数 n)]` ⇒ 造 `symbol_meta` 的 `onboard_date`（首日豁免用例要用）。
+        """
         import duckdb as _dk
         _c = _dk.connect()
         _c.execute("CREATE TABLE funding (symbol VARCHAR, funding_time TIMESTAMP)")
+        _c.execute("CREATE TABLE symbol_meta (symbol VARCHAR, onboard_date TIMESTAMP)")
         _today = datetime.now(timezone.utc).date()
+        for _s, _off in (meta or []):
+            _c.execute("INSERT INTO symbol_meta VALUES (?,?)",
+                       [_s, datetime.combine(_today + timedelta(days=_off),
+                                             datetime.min.time()) + timedelta(hours=7, minutes=45)])
         _rows = []
-        for _off, _cnt in days.items():
+        for _off, _cnt in days_.items():
             _d = _today + timedelta(days=_off)
             _step = 24 // _cnt if _cnt else 24
             for _k in range(_cnt):
@@ -1418,7 +1521,10 @@ def selftest() -> int:
         if _rows:
             _c.executemany("INSERT INTO funding VALUES (?,?)", _rows)
         _r = Report()
-        c4b_funding_points(_c, _r, days=10)
+        if win is None:
+            c4b_funding_points(_c, _r)
+        else:
+            c4b_funding_points(_c, _r, days=win)
         _c.close()
         return _r.checks[0]
 
@@ -1427,6 +1533,20 @@ def selftest() -> int:
     _c4b_hole = _mk_funding(_hole)
     _c4b_ok = _mk_funding(_full)
     _c4b_skip = _mk_funding({})
+    # 🔴 2026-10-19 新增：**窗口对齐**（对抗式复核的第 1 条——老缺口滑出判据窗 ⇒ 没人验也没人报）
+    #    真库形状：`1000000BOBUSDT` 10-05 3/6、账本 `ok`，而 C4b 旧窗 10 天 ⇒ 永远看不到它。
+    _old = dict(_full); _old[-20] = 5               # 20 天前少一个点（已滑出旧 10 天窗）
+    _c4b_old = _mk_funding(_old)                    # 缺省窗（30 天）⇒ 必须 FAIL
+    _c4b_old_w10 = _mk_funding(_old, win=10)        # 旧窗 10 天 ⇒ **必然漏报**（负例自证）
+    # 🔴 2026-10-19 新增：**首/末日豁免**（真库形状：交割日当天 3 点、上市日当天 4 点）
+    _tail = dict(_full); _tail[-1] = 3              # 序列**最后一天**少点（= 交割日）
+    _c4b_tail = _mk_funding(_tail)
+    _first = {-i: 6 for i in range(1, 6)}; _first[-5] = 3   # 上市当天只 3 点，且那天就是首日
+    _c4b_first = _mk_funding(_first, meta=[("AAUSDT", -5)])
+    _nf = dict(_first); _nf[-6] = 6                 # 再往前一天也有数据 ⇒ -5 **不是**首日 ⇒ 不许豁免
+    _c4b_not_first = _mk_funding(_nf, meta=[("AAUSDT", -5)])
+    _fb_land = parse_module_int(
+        DAILY_LANDING.read_text(encoding="utf-8", errors="replace"), "FUNDING_LOOKBACK_DAYS")
     cases += [
         ("C4b 日级全有、点级缺 1 个（5/6，10-16 的真实形状）⇒ FAIL 且点名标的×日",
          _c4b_hole["status"] == "FAIL" and "AAUSDT" in _c4b_hole["detail"],
@@ -1435,6 +1555,21 @@ def selftest() -> int:
          _c4b_ok["status"] == "PASS", _c4b_ok["detail"][:110]),
         ("C4b funding 为空 ⇒ SKIP（不许当通过）",
          _c4b_skip["status"] == "SKIP", _c4b_skip["detail"]),
+        ("C4b★ 窗口契约：判据窗 == 产线 `FUNDING_LOOKBACK_DAYS`（错位 ⇒ 老缺口"
+         "「修好没人验、修不好没人报」）",
+         _fb_land is not None and C4B_WINDOW_DAYS == _fb_land,
+         f"判据窗={C4B_WINDOW_DAYS} 产线回溯窗={_fb_land}（解析失败=None ⇒ 判红）"),
+        ("C4b★ 20 天前的点级缺口仍点名（缺省窗），而**旧 10 天窗必然漏报**（负例自证）",
+         _c4b_old["status"] == "FAIL" and _c4b_old_w10["status"] == "PASS",
+         f"缺省窗={_c4b_old['status']}｜旧 10 天窗={_c4b_old_w10['status']}"),
+        ("C4b★ 序列**末日**少点（交割日：源侧就这么多）⇒ 豁免且**可见**（PASS 里点名）",
+         _c4b_tail["status"] == "PASS" and "已豁免" in _c4b_tail["detail"],
+         f"{_c4b_tail['status']}｜{_c4b_tail['detail'][:130]}"),
+        ("C4b★ 上市当天少点且那天**就是首日** ⇒ 豁免",
+         _c4b_first["status"] == "PASS", f"{_c4b_first['status']}｜{_c4b_first['detail'][:130]}"),
+        ("C4b★ 负例：`onboard_date` 那天**不是**首日（前面还有数据）⇒ **不许**豁免、必须 FAIL",
+         _c4b_not_first["status"] == "FAIL",
+         f"{_c4b_not_first['status']}｜{_c4b_not_first['detail'][:130]}"),
     ]
 
     bad = 0
