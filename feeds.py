@@ -125,36 +125,34 @@ def bars_spec_of(path: str) -> str:
     return m.group(1) if m else ""
 
 
-def gate(target: str, strat=None, spec: str | None = None) -> dict:
-    """数据守门：目标日必须 <= 数据源水位；返回判据明细（供 doctor/报告引用）。
+def _wl_etf(t: str, dom, spec: str) -> dict:
+    """ETF 事实层水位（`bars="etf"`）—— biz/ind 与本域无关，用它们会假绿/假红。"""
+    etf = etf_latest_day()
+    ok = t <= etf
+    return {"target": t, "source": "etf", "etf_latest": etf, "ok": ok,
+            "notes": [] if ok else [
+                f"ETF 事实层最新交易日 {etf} < 目标日 {t}（ETF 日更 ⑥c 未完成？"
+                rf"先跑 scripts\v2\落地\ETF日更.py）"]}
 
-    ⚠️ 这是**唯一**能防"用旧数据出信号"的闸门：日更 17:30 才落当天数据，
-    盘后运行前若水位没到 T，必须报错停手（`ok=False`），绝不"就近取前一天"。
 
-    `strat` 给了且是 ETF 源（`bars="etf"`）⇒ 判 **ETF 事实层**水位（biz/ind 与本域无关，
-    用它们会假绿/假红）；否则按既有 A 股口径判 biz+ind。
+def _wl_fut(t: str, dom, spec: str) -> dict:
+    """期货库水位（`bars="fut:…"`）—— 独立库 + **夜盘归下一交易日** ⇒ 只判 ducklake_fut。
+
+    ⚠️ **按策略实际周期判**（`fut:1d` ⇒ 只看日线水位）：各周期水位不同，
+    读全周期会把"当日日线还没成 bar"误判成 PASS（见 `fut_latest_day` 注释）。
+    周期解析用**表声明的 `freq_of`**（与回测同一条：`sources.fut_freq`）。
     """
-    t = _norm(target)
-    _spec = str(spec or (getattr(strat, "config", {}) or {}).get("bars") or "")
-    if _spec.strip().lower().startswith("etf"):
-        etf = etf_latest_day()
-        ok = t <= etf
-        return {"target": t, "source": "etf", "etf_latest": etf, "ok": ok,
-                "notes": [] if ok else [
-                    f"ETF 事实层最新交易日 {etf} < 目标日 {t}（ETF 日更 ⑥c 未完成？"
-                    rf"先跑 scripts\v2\落地\ETF日更.py）"]}
-    if _spec.strip().lower().startswith("fut"):
-        # 期货域（2026-10-13 接入）：独立库 + 夜盘归下一交易日 ⇒ 只判 ducklake_fut 水位。
-        # ⚠️ **按策略实际周期判**（`fut:1d` ⇒ 只看日线水位）：各周期水位不同，
-        # 读全周期会把"当日日线还没成 bar"误判成 PASS（见 `fut_latest_day` 注释）。
-        from strategy.sources import fut_freq as _ff
-        _fq = _ff(_spec)
-        fut = fut_latest_day(_fq)
-        ok = t <= fut
-        return {"target": t, "source": "fut", "fut_latest": fut, "fut_freq": _fq, "ok": ok,
-                "notes": [] if ok else [
-                    f"期货库（{_fq}）最新交易日 {fut} < 目标日 {t}（期货日更未完成？"
-                    f"先跑 scripts\\v2\\落地\\期货日更.py；口径是 trading_day，夜盘归下一交易日）"]}
+    _fq = dom.freq_of(spec)
+    fut = fut_latest_day(_fq)
+    ok = t <= fut
+    return {"target": t, "source": "fut", "fut_latest": fut, "fut_freq": _fq, "ok": ok,
+            "notes": [] if ok else [
+                f"期货库（{_fq}）最新交易日 {fut} < 目标日 {t}（期货日更未完成？"
+                f"先跑 scripts\\v2\\落地\\期货日更.py；口径是 trading_day，夜盘归下一交易日）"]}
+
+
+def _wl_biz_ind(t: str, dom, spec: str) -> dict:
+    """业务层 + 指标库水位（A 股口径；也是"未声明 bars / 显式快照路径"的既有回落）。"""
     biz = latest_trade_day()
     ind = ind_latest_day()
     notes = []
@@ -166,6 +164,42 @@ def gate(target: str, strat=None, spec: str | None = None) -> dict:
         ok = False
         notes.append(f"指标库最新日 {ind} < 目标日 {t}（build-ind 未完成：策略 REQUIRES 的 kdj_j/atr_14 会缺）")
     return {"target": t, "biz_latest": biz, "ind_latest": ind, "ok": ok, "notes": notes}
+
+
+#: **水位判据表**（域键 → 判据函数）—— 2026-10-18 task-3 阶段 3。
+#: 为什么要有它：此前 `gate` 用 `_spec.startswith("etf")` / `startswith("fut")` 现判，
+#: 那是**第二份判域实现**（与 `strategy.sources.DOMAINS` 手工同步）。现在域由**同一张表**判定，
+#: 这里只声明"每个域的水位怎么取"。
+_WATERLINE = {"ashare": _wl_biz_ind, "etf": _wl_etf, "fut": _wl_fut}
+
+
+def gate(target: str, strat=None, spec: str | None = None) -> dict:
+    """数据守门：目标日必须 <= 数据源水位；返回判据明细（供 doctor/报告引用）。
+
+    ⚠️ 这是**唯一**能防"用旧数据出信号"的闸门：日更 17:30 才落当天数据，
+    盘后运行前若水位没到 T，必须报错停手（`ok=False`），绝不"就近取前一天"。
+
+    🔴 水位按**域**判（表：`_WATERLINE` + `strategy.sources.resolve_domain`）：
+    ETF 判 ETF 事实层、期货判 ducklake_fut（按策略周期）、A 股判 biz+ind。
+    策略没声明 `bars` / 显式 parquet 快照路径 ⇒ 按既有 A 股口径（biz+ind）。
+
+    🔴 **没有水位判据的域一律 fail-closed**（2026-10-18，阶段 3）：宁可报"本域没有水位闸门"，
+    也绝不回落到 A 股口径 —— 那正是本模块存在的理由要防的**假绿**（数据没到却判 PASS）。
+    此前这种情形会静默按 A 股 biz/ind 判（加密策略在实盘侧即此路径）。
+    """
+    t = _norm(target)
+    _spec = str(spec or (getattr(strat, "config", {}) or {}).get("bars") or "")
+    from strategy.sources import resolve_domain
+    _dom = resolve_domain(_spec)
+    if _dom is None:
+        return _wl_biz_ind(t, None, _spec)          # 未声明/显式快照：既有 A 股口径
+    _fn = _WATERLINE.get(_dom.key)
+    if _fn is None:
+        return {"target": t, "source": _dom.key, "ok": False, "notes": [
+            f"域 {_dom.key!r}（bars={_spec!r}）在实盘侧**没有水位判据** ⇒ 判据 fail-closed。"
+            f"请为该域接一条水位闸门（`apps\\live\\feeds.py::_WATERLINE`）后再跑："
+            f"用别的域的水位判会**假绿**（数据没到却判 PASS）——这是本闸门要防的那类错。"]}
+    return _fn(t, _dom, _spec)
 
 
 def _norm(date: str) -> str:
@@ -182,27 +216,45 @@ def materialize(strat, end: str, work_dir=None) -> dict:
     import time
     if str(config.APPS) not in sys.path:
         sys.path.insert(0, str(config.APPS))
-    from strategy.sources import (fut_freq, is_etf_spec, is_fut_spec, lake_ind_sql,
-                                  materialize_bars_etf, materialize_bars_fut,
-                                  materialize_bars_lake, materialize_ind_lake)
+    from strategy.sources import (DEFAULT_DOMAIN, lake_ind_sql, materialize_bars_etf,
+                                  materialize_bars_fut, materialize_bars_lake,
+                                  materialize_ind_lake, resolve_domain)
 
     end = _norm(end)
     out = (work_dir or (config.WORK_DIR / strat.name / end))
     out.mkdir(parents=True, exist_ok=True)
     um = str(strat.config.get("universe_mode") or "union")
-    spec = str(strat.config.get("bars") or "lake")
+    spec = str(strat.config.get("bars") or DEFAULT_DOMAIN.spec_default)
     t0 = time.perf_counter()
-    # 🔴 源分流（2026-10-11 P4.1）：此前**写死 lake** ⇒ ETF 策略（bars="etf"）会拿业务层的
-    #    A 股宽表当行情（池解析到 ETF 代码但价格来自 lake ⇒ 空表或错价）。
-    if is_etf_spec(spec):
-        bars, meta = materialize_bars_etf(strat, out, period=(None, end), universe_mode=um)
-    elif is_fut_spec(spec):
+    # 🔴 源分流（2026-10-11 P4.1：此前**写死 lake** ⇒ ETF 策略（bars="etf"）会拿业务层的
+    #    A 股宽表当行情（池解析到 ETF 代码但价格来自 lake ⇒ 空表或错价））。
+    # 🔴 2026-10-18（task-3 阶段 3）：**改查同一张域表** —— 此前这里抄了一份三路 if/elif
+    #    （`is_etf_spec` / `is_fut_spec` / else lake），与 `strategy/pipeline.py` 的数据源分派是
+    #    同一份知识的**第二实现**，靠人记着同步（架构审查 §2.3 #6）。现在域 = `resolve_domain(spec)`，
+    #    这里只声明"每个域的装配怎么调"。
+    _dom = resolve_domain(spec)
+    # 未判出域（策略没声明 bars / 显式 parquet 快照路径）⇒ 既有行为按**缺省域**（A 股 lake）装配
+    _dkey = _dom.key if _dom is not None else DEFAULT_DOMAIN.key
+    _ASSEMBLE = {
+        "ashare": lambda: materialize_bars_lake(strat, out, period=(None, end),
+                                                universe_mode=um),
+        "etf": lambda: materialize_bars_etf(strat, out, period=(None, end),
+                                            universe_mode=um),
         # 期货域（2026-10-13 接入）：独立域（`ducklake_fut`，夜盘归下一交易日）。
         # ⚠️ **不接受 `universe_mode`**（期货用 `fut:<码>` 语法 + `in_universe` 列自管成分），
         # 且**多产出 specs 表**（保证金/手续费）—— 出信号不用它，但持仓/保证金展示要用。
-        bars, meta = materialize_bars_fut(strat, out, period=(None, end), freq=fut_freq(spec))
-    else:
-        bars, meta = materialize_bars_lake(strat, out, period=(None, end), universe_mode=um)
+        "fut": lambda: materialize_bars_fut(strat, out, period=(None, end),
+                                            freq=_dom.freq_of(spec)),
+    }
+    _asm = _ASSEMBLE.get(_dkey)
+    if _asm is None:
+        # 🔴 该域在实盘侧没接线 ⇒ **fail-closed**（不许静默按 A 股 lake 装配：那会拿到
+        #    "能出信号但全是错的"行情，比报错危险得多）
+        raise RuntimeError(
+            f"域 {_dkey!r}（bars={spec!r}）在**实盘侧没有装配接线** ⇒ fail-closed。"
+            f"新增域必须先在 `apps\\live\\feeds.py::materialize` 接一段装配"
+            f"（manifest/水位/ind 口径一并接），否则实盘拿不到该域行情。")
+    bars, meta = _asm()
     # 🔴 fail-closed（2026-10-11）：物化出 0 码/0 行必须**立刻报错**，不能返回空表让下游
     #    "出 0 个信号" —— 那与"今天没事做"在报告里长得一模一样（实测：策略 CONFIG 缺 bars 键
     #    ⇒ 退回 lake 源 ⇒ 0 码 0 行，而 live run 仍 ok=true）。
@@ -213,11 +265,13 @@ def materialize(strat, end: str, work_dir=None) -> dict:
             f"物化出空行情（源={spec}，码={_codes}，行={_rows}）：检查策略 CONFIG 的 bars/universe"
             f" 与数据源水位（ETF 源要 CONFIG['bars']='etf'；期货源要 'fut:1d' 且 `fut_variety` 里"
             f"该品种参数齐备 —— 缺费率/tick 时装配器会 fail-closed）")
-    if is_fut_spec(spec):
-        # 🔴 **期货必须跳过 ind 物化整段**（2026-10-13）：`lake_ind_sql()` 要求策略声明
+    if _dom is not None and not _dom.ind_snapshot:
+        # 🔴 **期货/加密必须跳过 ind 物化整段**（2026-10-13）：`lake_ind_sql()` 要求策略声明
         # `fin_sql`，而**期货策略没有 `fin_sql`**（它不需要衍生视图）⇒ 照走会在这一步抛
         # "要求策略 CONFIG 声明 fin_sql"，报错方向与真实原因（域不匹配）**完全无关**。
         # 期货信号只读 `bars`（`ctx.sql_signal` 直接查 bars）⇒ ind 传 None 即可。
+        # ⚠️ 2026-10-18（阶段 3）：判据从 `is_fut_spec(spec)` 改为读**表字段 `ind_snapshot`**
+        #（与 `strategy/pipeline.py` 同一字段、同一语义）。
         ind_sql, ind = None, None
     else:
         ind_sql = lake_ind_sql(strat)
