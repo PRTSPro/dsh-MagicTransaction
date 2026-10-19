@@ -190,6 +190,21 @@ def write_day(d, df):
 
 
 def main():
+    # 🔴 **退役守卫（2026-10-19，缺陷单 DEF-20261019-04 收尾批）**
+    #    本脚本是 **tushare 死通道**：官方接口 code=40101、自建代理 code=2002（token 已过期）
+    #    ⇒ 一行数据也取不到；且它**不在任何执行链**（`日更机械.py` 步骤表零命中、
+    #    `日更编排.md` 零命中 —— 它只在 WRITERS 并发写方表里挂过名，属"幽灵写方"）。
+    #    留着它能跑的唯一实际后果 = 被误当成"补 1min 历史"的入口（真通道是 `分钟腾讯日更.py`，
+    #    已落原始层 `ashare_minute`）。⇒ 默认拒绝执行（rc=2），与 `财务公告流.py` 的退役守卫同型；
+    #    token 恢复后确要按旧口径回溯，加 `--force-legacy`。
+    #    ⚠️ 同批已把它从 `日更机械.py::WRITERS` **摘除** —— 退役通道不该持有"阻塞日更"的权力。
+    #    ⚠️ `-h/--help` 放行（CLI 契约：--help 必须 rc=0）—— 本脚本没有 `_cli.guard_argv`，
+    #       守卫必须自己让路，否则顺手 `--help` 会拿到 rc=2、被误读成"参数写错了"。
+    if "--force-legacy" not in sys.argv and not any(x in sys.argv for x in ("-h", "--help")):
+        log("bad_args: 本脚本已退役（2026-10-19）—— tushare 凭据双死（40101 / token 已过期）"
+            "且不在任何执行链。1min 事实层请用 落地\\分钟腾讯日更.py（已落原始层 ashare_minute）；"
+            "确要按旧口径跑，加 --force-legacy")
+        return 2
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--回溯天数", dest="back_days", type=int, default=0)

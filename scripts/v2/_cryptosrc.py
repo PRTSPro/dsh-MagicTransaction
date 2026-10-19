@@ -501,6 +501,11 @@ def _raw_scope(http: HttpClient, key: str):
     🔴 **异常退出时标 `partial`**（2026-10-18 实测抓到）：分页跑到一半抛异常（429/预算耗尽）时，
     已成功的那几页**仍会落盘**（这是对的：它们是真实的源字节），但必须让"这份文件是半截的"
     **可见**——否则 `.meta` 会声称覆盖整个请求窗口，续跑与判据都会被骗过。
+
+    🔴 2026-10-19（DEF-20261019-04）：退出时落盘改成**按需调用**（`getattr`）——
+    `--from-raw` 的回放客户端（`RawReplayClient`）**只读不写**，它没有也不需要 `_raw_flush`。
+    这样"原始层落盘骨架"仍然只有**一份**实现（门禁「跨域写登记」D3 棘轮：同一职责只许一份），
+    不必为了让作用域能用在回放上而抄第二份。
     """
     prev = getattr(http, "raw_key", "")
     prev_partial = getattr(http, "_raw_partial", False)
@@ -512,12 +517,14 @@ def _raw_scope(http: HttpClient, key: str):
         raise
     finally:
         http.raw_key = prev
-        try:
-            st = http._raw_flush()
-            http.raw_files += st.get("files", 0)
-        except Exception as e:  # noqa: BLE001
-            http.raw_failed += 1
-            _raw_log(f"⚠️ 原始层合并落盘失败（{type(e).__name__}: {e}）")
+        _flush = getattr(http, "_raw_flush", None)     # 只读客户端没有它 ⇒ 什么都不落
+        if _flush is not None:
+            try:
+                st = _flush()
+                http.raw_files += st.get("files", 0)
+            except Exception as e:  # noqa: BLE001
+                http.raw_failed += 1
+                _raw_log(f"⚠️ 原始层合并落盘失败（{type(e).__name__}: {e}）")
         http._raw_partial = prev_partial
 
 
@@ -993,6 +1000,421 @@ def binance_ticker24h(http: HttpClient, symbol: str) -> dict:
     """24h 行情快照（`overview` 面板用；单次请求，不落库）。"""
     return http.get_json(f"{BINANCE_FAPI}/fapi/v1/ticker/24hr", {"symbol": symbol},
                          label=f"{symbol} ticker24h")
+
+
+# ---------------------------------------------------------------- 原始层回放（两阶段落地用）
+#
+# 🔴 2026-10-19（缺陷单 DEF-20261019-04）：把「拉取」与「入库」拆成两个阶段后，入库阶段要
+# **从原始层读回源字节**再走同一条清洗/分页路径 —— 而不是另写一套"从 raw 解析"的旁路。
+#
+# 为什么必须是"同一个客户端签名"而不是第二套解析（这是本模块这一节存在的**唯一理由**）：
+#   · 分页 / 越界裁剪 / 去重 / 覆盖性断言全部留在原处（`_page_binance_klines` /
+#     `_page_binance_stats` / `binance_funding`），回放只替换"HTTP 响应从哪来"这一层；
+#   · ⇒「边拉边写」与「原始层回放入库」解出的行**逐值相同**是**结构性**保证，
+#     不是靠两套实现对拍到一致（两套实现 = 迟早两套口径，比原问题更坏）；
+#   · 页的选择只用原始层里**记下来的请求参数**（`.meta.chunks[i].params`）+ 数据本身的
+#     时间戳方向，**不猜端点语义** ⇒ 端点改分页策略也不会让回放静默错页。
+
+class RawMissingError(CryptoSourceError):
+    """原始层里**没有**这次请求要的字节 —— 回放式落地必须 fail-closed。
+
+    ⚠️ 刻意**不继承** `CryptoBudgetError`：`加密日更.classify_source_error` 只把
+    `CryptoBudgetError` 归成 "defer"（本轮没跑、下轮续），其余一律 "fail"。
+    缺原始层是**真失败**（要先补 `--raw-only`），不许伪装成"下轮自己会好"。
+    """
+
+
+#: 回放时允许的「本次请求窗口」与「原始层里那份请求窗口」的偏差上限（1 天）。
+#: 为什么需要容差：`land_recent_stats` 的窗口两端都由 `_utcnow()` 现算，`--raw-only` 与
+#: `--from-raw` 落在同一 UTC 日但**秒不同** ⇒ endTime 必然有毫秒级差异。
+#: 为什么 1 天够（且不能再放宽）：真正的错配是「逐日请求单元」vs「宽段单元」
+#: （阈 = `加密日更.RAW_PER_DAY_MAX_DAYS` = 5 天，见 `raw_day_runs`），那种偏差 ≥ 5 天，
+#: 1 天容差抓得住；放到 5 天以上就会把那种错配一起吞掉（= 回放出半截数据还报成功）。
+REPLAY_WINDOW_TOL_MS = 86_400_000
+
+#: 回放找文件时向**更早的日目录**回溯多少天（宽段落在段起点目录，见 `raw_day_runs`）。
+#: 超出这个范围的宽段不会被找到 ⇒ 报"缺原始层"（宁可报缺，不许错配）。
+REPLAY_LOOKBACK_DAYS = 400
+
+
+def _count_items(obj) -> int:
+    """一份响应里有几条记录（非数组 ⇒ 1；空 ⇒ 0）。"""
+    if isinstance(obj, list):
+        return len(obj)
+    return 1 if obj else 0
+
+
+def _item_ts(x):
+    """一条记录的时间戳（毫秒）；认不出 ⇒ None。
+
+    交易所三类载荷都在这里：K 线/OKX = 数组（首元素是毫秒），资金费 = `fundingTime`，
+    持仓量/多空比/主动买卖 = `timestamp`。认不出就返回 None（**不猜**）。
+    """
+    if isinstance(x, (list, tuple)):
+        v = x[0] if x else None
+        return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+    if isinstance(x, dict):
+        for k in ("openTime", "fundingTime", "timestamp", "ts"):
+            v = x.get(k)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                return int(v)
+    return None
+
+
+def _ts_ends(obj):
+    """(首条时间戳, 末条时间戳)；空/认不出 ⇒ (None, None)。方向就由这两个数决定。"""
+    if not isinstance(obj, list) or not obj:
+        return None, None
+    return _item_ts(obj[0]), _item_ts(obj[-1])
+
+
+class _Page:
+    """原始层里的**一个分片** = 一次 HTTP 响应的原样字节（解析后）。"""
+
+    __slots__ = ("params", "obj", "n", "ts_first", "ts_last")
+
+    def __init__(self, params, obj):
+        self.params = dict(params or {})
+        self.obj = obj
+        self.n = _count_items(obj)
+        self.ts_first, self.ts_last = _ts_ends(obj)
+
+    def __repr__(self) -> str:                                  # pragma: no cover
+        return (f"<Page n={self.n} params={self.params} "
+                f"ts={self.ts_first}~{self.ts_last}>")
+
+
+class _RawStore:
+    """原始层读接口（默认 = 真实文件；自检可注入内存实现，**不碰 D 盘**）。"""
+
+    def __init__(self, domain: str):
+        self.domain = str(domain)
+
+    def days(self) -> list:
+        """该域**全部日目录名**（升序）。一次 scandir，供回放定位用。"""
+        import 原始层 as R
+        root = R.RAW_ROOT / self.domain
+        if not root.exists():
+            return []
+        return sorted(p.name for p in root.iterdir() if p.is_dir() and p.name != "_index")
+
+    def has(self, day: str, ident: str) -> bool:
+        import 原始层 as R
+        return R.has(self.domain, day, ident)
+
+    def read(self, day: str, ident: str):
+        import 原始层 as R
+        return R.read(self.domain, day, ident)
+
+    def meta(self, day: str, ident: str) -> dict:
+        import 原始层 as R
+        return R.read_meta(self.domain, day, ident)
+
+
+class RawReplayClient:
+    """**从原始层回放**的取数客户端：与 `HttpClient` 同签名、同返回，**不打网络**。
+
+    用法（落地层零改动）：把 `http = CS.HttpClient(...)` 换成
+    `http = CS.RawReplayClient(domain="crypto")`，其余代码一行不动。
+
+    口径与 fail-closed 边界（缺一条都可能"静默少数据"，那比不落地更坏）：
+      ① 该 (域, 标识) 在原始层里**一份都没有** ⇒ `RawMissingError`；
+      ② `.meta.partial`（上一次分页半途失败）⇒ `RawMissingError`（那几页字节本来就不全）；
+      ③ 本次请求窗口与原始层里那份的**请求窗口**差 > `REPLAY_WINDOW_TOL_MS` ⇒
+         `RawMissingError` —— 典型成因：`--raw-only` 与 `--from-raw` 用了**不同的窗口切分**
+         （逐日单元 vs 宽段单元），此时回放只能给出半截数据，必须报缺而不是照写；
+      ④ 分片走完但调用方还要下一页（= 本次窗口还没到头）⇒ `RawMissingError`（那份是截断的）。
+
+    ⚠️ **不落原始层、不写库、不联网**：`raw_written/raw_files/raw_failed` 恒 0，
+    只为兼容 `加密日更.py` 里读这几个字段的 summary 代码而保留。
+    """
+
+    def __init__(self, *, domain: str = "crypto", store=None, log=None,
+                 lookback_days: int = REPLAY_LOOKBACK_DAYS, budget_s: float = 0.0):
+        self.domain = str(domain)
+        #: 每数据集墙钟预算（秒）；`<=0` ⇒ 无预算（`left()` 恒 `inf`，自检/基准用旧行为）。
+        self.budget_s = float(budget_s or 0.0)
+        self._deadline: float | None = None
+        self.raw_key = ""                      # 由 `_raw_scope` 按当前标的/数据集设置
+        self.calls = 0                         # 供调用方统计"回放了几次请求"
+        self.served = 0                        # 真正吐出的分片数
+        self.raw_written = 0
+        self.raw_files = 0
+        self.raw_failed = 0
+        self.proxy = "raw"                     # summary 里显示"代理 = raw"（一眼看出没联网）
+        self.missing: list[dict] = []           # 显式点名（ident / 请求窗口 / 原因）
+        self._store = store if store is not None else _RawStore(self.domain)
+        self._log = log
+        self._lookback = max(0, int(lookback_days))
+        self._days: list | None = None          # 全部日目录名（惰性缓存）
+        self._pages: dict = {}                  # (day, ident) → [_Page] | None（不存在）
+        self._files: dict = {}                  # ident → (已扫到的请求起点日, [_Page])
+        # `_raw_scope`（取数函数内部的作用域）会读写这个字段 ⇒ 必须存在：
+        # 它退出时执行 `http._raw_partial = prev`，少了就抛 AttributeError。
+        # ⚠️ 回放**不写**原始层 ⇒ **不定义** `_raw_flush`（`_raw_scope` 已改成按需 `getattr`）——
+        #    门禁「跨域写登记」D3 棘轮：同一职责（raw_scope 落盘骨架）只许一份实现。
+        self._raw_partial = False
+
+    # -- 与 HttpClient 同形的小接口（落地层的预算闸/日志会用到）------------------------
+    def left(self) -> float:
+        """本窗口还剩多少秒；**没设预算时返回 `inf`**（`_budget_gate` 永不停手）。
+
+        🔴 **2026-10-19 加（两阶段的实测教训，别改回 `inf`）**：`--from-raw` 刚接进
+        「加密机械」时（`日更机械.py` c1b）用的是恒 `inf` ⇒ 主循环**没有停手点** ——
+        实测 528 只 × 2 档 × 3 天的回放**跑到 480s 步超时被杀（rc=124）**。
+        真正的成本不在回放（实测 **314 请求/s**，3ms/单元），而在**每单元的 DuckLake 提交**
+        （实测 ~2.4s/单元：INSERT + `verify_rows` 写后读回；543 单元实测探针见
+        `工作区\加密两阶段_20261019\_logs\`）。⇒ 没有墙钟预算时，c1b 每小时必然被掐死，
+        而"被掐死"在台账上只留一条 rc=124、**看不到它做完了多少**。
+        语义与网络侧**完全一致**（`HttpClient.new_budget_window`）：窗口耗尽 ⇒
+        该项记「**未跑·下轮续**」（`CryptoBudgetError` ⇒ `defer` ⇒ `pending`），不是失败。
+        """
+        if self._deadline is None:
+            return float("inf")
+        return max(0.0, self._deadline - time.monotonic())
+
+    def new_budget_window(self, label: str = "") -> float:
+        """重置墙钟预算窗口（与 `HttpClient` 同语义：**每数据集一个窗口**，谁也别想独占）。"""
+        if not self.budget_s or self.budget_s <= 0:
+            self._deadline = None
+            return float("inf")
+        self._deadline = time.monotonic() + float(self.budget_s)
+        return float(self.budget_s)
+
+    def stats(self) -> dict:
+        """回放读数（进 `--json` 的 summary，人读日志也用它）。"""
+        return {"domain": self.domain, "calls": self.calls, "served": self.served,
+                "idents": len(self._files), "missing": len(self.missing),
+                "missing_detail": self.missing[:20]}
+
+    # -- 定位 ------------------------------------------------------------------------
+    def _all_days(self) -> list:
+        if self._days is None:
+            self._days = list(self._store.days())
+        return self._days
+
+    def _candidate_days(self, params: dict) -> list:
+        """候选日目录（**升序**）：请求起点日及其之前 `lookback_days` 天内的目录。
+
+        🔴 为什么不能只看"请求起点日"（`_raw_day_of`）：宽段（`raw_day_runs` 对 > 5 天的段
+        只发**一次**请求）把字节落在**段起点**目录，而 `.meta.cover` 覆盖到段尾 ——
+        从段中间那天去要数据，文件在更早的目录里。§3 的 fail-closed 兜住"找不到"，
+        这里只负责"尽量找到"。
+        """
+        days = self._all_days()
+        if not days:
+            return []
+        want = _raw_day_of(params)
+        if not want:                       # 请求里没有时间参数（exchangeInfo 快照）
+            return list(days)
+        try:
+            import datetime as _dt
+            lo = (_dt.date.fromisoformat(want)
+                  - _dt.timedelta(days=self._lookback)).isoformat()
+        except ValueError:
+            return list(days)
+        return [d for d in days if lo <= d <= want] or list(days)
+
+    def _pages_of(self, day: str, ident: str) -> list:
+        """读一份原始层文件 → 分片列表（`[]` = 文件不在/读不回）。结果缓存。"""
+        key = (day, ident)
+        if key in self._pages:
+            return self._pages[key] or []
+        out: list = []
+        try:
+            meta = self._store.meta(day, ident) or {}
+            payload = self._store.read(day, ident)
+        except Exception as e:                                  # noqa: BLE001
+            self._note(f"⚠️ 原始层读失败（{day}/{ident}）：{type(e).__name__}: {e}")
+            meta, payload = {}, None
+        if payload:
+            chunks = list(meta.get("chunks") or [])
+            nch = int(meta.get("chunks_n") or len(chunks) or 1)
+            parts: list = []
+            if nch > 1:
+                try:
+                    doc = json.loads(payload.decode("utf-8"))
+                    parts = list(doc) if isinstance(doc, list) else [doc]
+                except Exception:                               # noqa: BLE001
+                    parts = []
+                if len(parts) != nch:
+                    self._note(f"⚠️ 原始层 {day}/{ident} 分片数不符（meta={nch}，载荷={len(parts)}）"
+                               f" —— 按载荷为准")
+            else:
+                try:
+                    parts = [json.loads(payload.decode("utf-8"))]
+                except Exception:                               # noqa: BLE001
+                    parts = []
+            for i, obj in enumerate(parts):
+                prm = (chunks[i].get("params") if i < len(chunks) and isinstance(chunks[i], dict)
+                       else None) or meta.get("params") or {}
+                out.append(_Page(prm, obj))
+            if meta.get("partial"):
+                # 标了 partial ⇒ 这份字节**本来就不全**（上次分页半途失败）。
+                # 不在这里抛：让 get_json 在真正要它的时候 fail-closed 并带上原因
+                # （否则"整轮一次都没用到它"也会报错，噪声大且误导）。
+                for pg in out:
+                    pg.params.setdefault("_partial", True)
+        self._pages[key] = out or None
+        return out
+
+    def _files_of(self, ident: str, params: dict) -> list:
+        """该 ident 在候选日目录里的**全部**分片（按日目录升序、页序原样）。
+
+        缓存按 ident 记"已扫到哪个请求起点日"：候选集是**随请求起点日单调增长**的
+        （`_candidate_days` = 起点日往前 `lookback_days` 天），所以起点日不变/变早时
+        直接用缓存（早 ⇒ 子集，够用），变晚时才需要把新冒出来的日目录补扫一遍。
+        ⚠️ 不这样做就会出这类错：同一 (标的×周期) 先跑 10-15、再跑 10-01 ⇒ 缓存里
+        没有 10-01 那份文件 ⇒ 变成"缺原始层"的假失败。
+        """
+        want = _raw_day_of(params)
+        hit = self._files.get(ident)
+        if hit is not None and (not want or (hit[0] and want <= hit[0])):
+            return hit[1]
+        got: list = []
+        for day in self._candidate_days(params):
+            if not self._store.has(day, ident):
+                continue
+            got.extend(self._pages_of(day, ident))
+        self._files[ident] = (want, got)
+        return got
+
+    # -- 选页 ------------------------------------------------------------------------
+    @staticmethod
+    def _is_asc(pages: list) -> bool:
+        """方向上取页规则：看**数据本身**的时间戳（页内升序 = 前向游标端点）。
+
+        不按 URL 猜：`/fapi/v1/klines`、`/fundingRate` 是前向，`/futures/data/*` 是倒序，
+        但那是"当前实现"，端点换分页策略时这里不该跟着错 —— 数据方向才是语义。
+        """
+        for pg in pages:
+            if pg.ts_first is not None and pg.ts_last is not None:
+                return pg.ts_last >= pg.ts_first
+        return True                       # 认不出（单条/无时间戳）⇒ 按前向处理
+
+    @staticmethod
+    def _win_of(params: dict):
+        """请求窗口 (start_ms, end_ms)；缺任一端 ⇒ None。"""
+        s, e = params.get("startTime"), params.get("endTime")
+        try:
+            return (int(s), int(e)) if s is not None and e is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    def _match(self, pages: list, params: dict):
+        """挑出"这次请求该拿到的那个分片" → `(page, 说明)`；挑不出 ⇒ `(None, 原因)`。
+
+        顺序：① 参数逐键相同（正常路径：两阶段用同一窗口 ⇒ 这一步命中）；
+             ② 按方向找"包含本次游标"的页（窗口端点不同但更宽的那份仍可用）；
+             ③ 都没有 ⇒ None（由调用方 fail-closed，原因要能直接看懂）。
+        """
+        # ① 精确命中（`_partial` 是内部标记，不参与比较）
+        want = {k: v for k, v in params.items() if k != "_partial"}
+        for pg in pages:
+            if {k: v for k, v in pg.params.items() if k != "_partial"} == want:
+                return pg, "exact"
+        # ② 方向 + 游标
+        asc = self._is_asc(pages)
+        ckey = "startTime" if asc else "endTime"
+        cval = params.get(ckey)
+        try:
+            cval = int(cval) if cval is not None else None
+        except (TypeError, ValueError):
+            cval = None
+        if cval is None:
+            # 无时间参数（exchangeInfo 快照）：只有一份"最新即最全"，直接给第一页
+            return (pages[0], "snapshot") if pages else (None, "无可回放的分片")
+        best = None
+        for pg in pages:
+            try:
+                pv = int(pg.params.get(ckey))
+            except (TypeError, ValueError):
+                continue
+            if asc:
+                if pv <= cval and (best is None or pv > int(best.params.get(ckey))):
+                    best = pg
+            else:
+                if pv >= cval and (best is None or pv < int(best.params.get(ckey))):
+                    best = pg
+        if best is not None:
+            return best, ("asc-cursor" if asc else "desc-cursor")
+        return None, f"窗口端点对不上（原始层里没有 {ckey} 与本次相容的请求）"
+
+    def _assert_window(self, page: _Page, params: dict) -> None:
+        """§3 的窗口一致性判据：原始层那份的**请求窗口**必须容得下本次请求。
+
+        为什么必须有（不然会静默出半截数据）：`land_kline` 的循环在**短页**处就 break ——
+        若原始层是"逐日单元"、本次要"宽段"，第一页（1 天 288 行 < limit）就会让循环停手，
+        9 天数据**一行不落却报成功**。这条判据把它变成显式失败。
+        """
+        pwin = self._win_of(page.params)
+        if pwin is None:
+            return
+        win = self._win_of(params)
+        if win is None:
+            return
+        tol = REPLAY_WINDOW_TOL_MS
+        if pwin[0] > win[0] + tol or pwin[1] < win[1] - tol:
+            raise RawMissingError(
+                f"原始层那份的请求窗口 {ms_to_dt(pwin[0])}~{ms_to_dt(pwin[1])} "
+                f"覆盖不了本次请求 {ms_to_dt(win[0])}~{ms_to_dt(win[1])}"
+                f"（容差 {tol // 3_600_000}h）⇒ 拒绝回放（会写出半截数据）")
+
+    # -- 取数 ------------------------------------------------------------------------
+    def get_json(self, url: str, params: dict | None = None, *, label: str = "") -> Any:
+        """回放一次请求 → 解析后的 JSON（与 `HttpClient.get_json` 同返回形状）。"""
+        self.calls += 1
+        params = dict(params or {})
+        ident = self.raw_key or (url.rsplit("/", 1)[-1] or "resp")
+        pages = self._files_of(ident, params)
+        if not pages:
+            self._miss(ident, params, "原始层里没有该标识的任何字节")
+            raise RawMissingError(
+                f"缺原始层：{self.domain}/{_raw_day_of(params)} 附近没有 {ident!r} 的分片"
+                f"（{label or url}）—— 先跑 `--raw-only` 落这一天的字节再入库")
+        pg, why = self._match(pages, params)
+        if pg is None:
+            self._miss(ident, params, why)
+            raise RawMissingError(
+                f"缺原始层：{ident!r} 的 {len(pages)} 个分片里没有能回答本次请求的那页（{why}）"
+                f"；本次请求参数={params}")
+        if pg.params.get("_partial"):
+            self._miss(ident, params, "原始层这份标了 partial（上次分页半途失败）")
+            raise RawMissingError(
+                f"缺原始层：{ident!r} 那份文件标了 partial（上次分页半途失败，字节不全）"
+                f" —— 先重跑 `--raw-only` 补齐再入库")
+        self._assert_window(pg, params)
+        # ④ 分片已走完但调用方还要下一页（= 本次窗口还没到头）⇒ 截断，fail-closed
+        win = self._win_of(params)
+        if win is not None:
+            asc = self._is_asc(pages)
+            cur = win[0] if asc else win[1]
+            if asc and pg.ts_last is not None and pg.ts_last < cur:
+                self._miss(ident, params, "分片已用完，本次窗口还没取到")
+                raise RawMissingError(
+                    f"缺原始层：{ident!r} 的分片已用完（最后一页止于 {ms_to_dt(pg.ts_last)}），"
+                    f"而本次请求还要 {ms_to_dt(cur)} 起的数据 ⇒ 原始层那份是截断的")
+            if (not asc) and pg.ts_first is not None and pg.ts_first > cur:
+                self._miss(ident, params, "分片已用完，本次窗口还没取到")
+                raise RawMissingError(
+                    f"缺原始层：{ident!r} 的分片已用完（最早只到 {ms_to_dt(pg.ts_first)}），"
+                    f"而本次请求还要 {ms_to_dt(cur)} 之前的数据 ⇒ 原始层那份是截断的")
+        self.served += 1
+        return pg.obj
+
+    def _miss(self, ident: str, params: dict, why: str) -> None:
+        rec = {"ident": ident, "why": why,
+               "startTime": params.get("startTime"), "endTime": params.get("endTime")}
+        if len(self.missing) < 200:
+            self.missing.append(rec)
+        self.raw_failed += 1
+        self._note(f"✗ 缺原始层：{ident} {why}（窗口={rec['startTime']}~{rec['endTime']}）")
+
+    def _note(self, msg: str) -> None:
+        if self._log:
+            self._log(msg)
+        else:
+            print(msg, flush=True)
 
 
 # ---------------------------------------------------------------- 自检

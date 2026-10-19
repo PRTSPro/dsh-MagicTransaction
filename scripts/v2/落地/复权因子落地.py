@@ -197,6 +197,17 @@ def main_by_date(dates):
 
 
 def main(limit=0, patch=False, by_date="", as_json=False):
+    # 🔴 **退役守卫（2026-10-19，缺陷单 DEF-20261019-04 收尾批）**
+    #    ① 它是 **tushare 死通道**（官方 40101 / 自建代理 token 已过期）⇒ 一行也取不到；
+    #    ② 它**不在任何执行链**（日更③ = `复权因子xdxr.py`，走通达信免费源）；
+    #    ③ 更要紧的：它与在役的 `复权因子xdxr.py` **写同一个目录** `D:\A-data\fact\adj_factor`
+    #       ⇒ 一旦哪天 token 复活、有人顺手跑它，就是**两套口径混源进同一年 parquet**，
+    #       而现有 xdxr 判据只看"事件"、看不见"因子混源"。
+    #    ⇒ 默认拒绝执行（rc=2）；确要按旧口径跑加 `--force-legacy`。
+    if "--force-legacy" not in sys.argv:
+        log("bad_args: 本脚本已退役（2026-10-19）—— tushare 死通道 + 与 复权因子xdxr.py 写同一目录"
+            "（会混源）。复权因子请用 落地\\复权因子xdxr.py；确要按旧口径跑，加 --force-legacy")
+        return 2
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     if by_date:
         ok_days, empty_days = main_by_date(by_date.split(","))

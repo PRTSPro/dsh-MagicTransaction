@@ -29,6 +29,19 @@ r"""
     python 加密日更.py --symbols all --force-days "2026-10-01,2026-10-02"   # 补拉被冻结的 10-02(B1 残留)
     python 加密日更.py --json                    # 机器接口：末尾输出 envelope schema=1
 
+ ★ 两阶段落地（缺陷单 DEF-20261019-04）：把「取数+落原始层（无锁）」与「入库（有写锁）」拆开
+    python 加密日更.py --raw-only --symbols "ADAUSDT,DOTUSDT" --freqs "5m,1h" \
+           --start 2026-10-01 --end 2026-10-10   # 阶段①：只取数+落原始层，**不碰 duckdb**
+    python 加密日更.py --from-raw  --symbols "ADAUSDT,DOTUSDT" --freqs "5m,1h" \
+           --start 2026-10-01 --end 2026-10-10   # 阶段②：从原始层回放→入库（单写者，自取写锁）
+    ⇒ ① 可以**多路并行**（`--symbols` 切片，8 路实测 ≥5000 行/s，原始层无锁）；
+      ② 一次只许一个（并发第二个排队或 rc=3）；**缺原始层 ⇒ fail-closed 点名，不许写 0**。
+    ⚠️ 两阶段的 `--start/--end/--freqs/--datasets` 必须**一致**：原始层是按"请求窗口"归档的，
+      窗口切分不同（逐日单元 vs 宽段单元）会让回放得出半截数据 —— 那种情况本脚本会
+      报"缺原始层"而不是照写（判据见 `_cryptosrc.REPLAY_WINDOW_TOL_MS`）。
+    ⚠️ 不要套 `日更机械.py --with-lock`（那条路不设 `ADATA_MECH_LOCK_HELD` ⇒ 自我死锁）；
+      `--from-raw` 自己会取锁，直接跑即可。
+
 ⚠️ **逗号列表一律加引号**（PowerShell 陷阱，2026-10-02 实测踩过）：
     PowerShell 把 `1d`/`1l`/`1kb` 这类 token 当**数值字面量后缀**解析，
     不加引号时 `--freqs 1m,1d` 被吞成 `1m,1`；`--freqs "1m,1d"` 才正确。
@@ -82,6 +95,9 @@ _KNOWN_FLAGS = (
     # 深拉回补（缺陷单 CRYPTO-FUNDING-BACKFILL-01）：**独立入口**，
     # ⚠️ 不许出现在「加密机械」的每小时调用里（那边 350s/集预算，深拉会挤爆）
     "--funding-backfill", "--chunk-days",
+    # 两阶段落地（缺陷单 DEF-20261019-04）：把「取数+落原始层（无锁）」与
+    # 「从原始层回放→入库（单写者，有锁）」拆成两个入口。默认（不带这两个旗标）行为不变。
+    "--raw-only", "--from-raw",
 )
 
 CMD = "加密日更"
@@ -563,6 +579,81 @@ def mark_many(con, dataset: str, symbol: str, days: list, rows, status: str,
 
 # ---------------------------------------------------------------- 各数据集落地
 
+# ---------- 取数原语（三处请求形状的**唯一**来源；两阶段落地与边拉边写共用）-------------
+#
+# 🔴 为什么单独抽出来（2026-10-19，缺陷单 DEF-20261019-04）：
+# `--raw-only`（只取数+落原始层）与 `--from-raw`（原始层回放→入库）**必须发出与
+# `land_*` 逐字相同的请求**，否则：
+#   · 请求参数不同 ⇒ 原始层里那份字节回答不了入库阶段的请求（回放侧 fail-closed，白跑）；
+#   · 请求切分不同 ⇒ "逐日单元 vs 宽段单元"错配 ⇒ 回放出半截数据还报成功（最坏的那种）。
+# 把三个请求点收敛成三个函数后，两条路**共用同一处请求形状** —— 靠结构保证不漂移，
+# 而不是靠两处代码互相对拍（那样迟早漂）。
+
+def _fetch_kline(http, symbol: str, freq: str, s: datetime, s_end: datetime) -> list:
+    """**一个请求单元**的 K 线：取数 + 裁剪到 `[s, s_end)`。
+
+    `raw_key` **必须带周期**（E-04：不带的话 8 档写同一个文件、只剩最后一档），
+    且要与 `原始层规则.py` 里 `crypto.kline` 的 `ident_lag`（`{symbol}.klines.{freq}`）逐字一致。
+    """
+    return clip_rows(
+        CS.binance_klines(http, symbol, freq, s, s_end - timedelta(seconds=1),
+                          market="um", limit=1500,
+                          raw_key=f"{symbol}.klines.{freq}"), s, s_end)
+
+
+def _fetch_funding(http, symbol: str, s: datetime, s_end: datetime) -> list:
+    """**一个请求单元**的资金费：取数 + 裁剪到 `[s, s_end)`（key = `{symbol}.funding`）。"""
+    return clip_rows(
+        CS.binance_funding(http, symbol, s, s_end - timedelta(seconds=1),
+                           raw_key=f"{symbol}.funding"), s, s_end)
+
+
+def _fetch_stats(http, dataset: str, kind: str, symbol: str,
+                 s: datetime, e: datetime) -> list:
+    """**一次请求**的统计族（持仓量/多空比/主动买卖）：取数 + 裁剪到 `[s, e)`。
+
+    这三个端点都是"**一次请求覆盖整个窗口**"的形态（倒序分页在 `_page_binance_stats` 内），
+    故窗口由调用方给（见 `_stats_window`，与判据侧同一口径）。
+    """
+    if dataset == "open_interest":
+        rows = CS.binance_open_interest(http, symbol, STATS_PERIOD, s,
+                                        e - timedelta(seconds=1))
+    elif dataset == "long_short":
+        rows = CS.binance_long_short(http, kind, symbol, STATS_PERIOD, s,
+                                     e - timedelta(seconds=1))
+    else:
+        rows = CS.binance_taker(http, symbol, STATS_PERIOD, s, e - timedelta(seconds=1))
+    return clip_rows(rows, s, e)
+
+
+def _stats_window(days: list):
+    """统计族的**实际请求窗口** `(s, e, in_win)`；全在 30 天墙外 ⇒ `None`。
+
+    🔴 交易所只保留最近 30 天 ⇒ 窗外日子不取（不是我们的 bug）。
+    🔴 抽成函数的理由与 `_fetch_*` 同：`--raw-only` 与 `land_recent_stats` 必须算出
+    **同一个窗口**，否则两阶段的原始层对不上（差一天就 fail-closed），
+    而窗口两端都含 `_utcnow()` ⇒ 不允许两处各写一遍。
+    """
+    floor = (_utcnow() - timedelta(days=RECENT_ONLY_DAYS - 1)).date()
+    in_win = [d for d in days if d >= floor]
+    if not in_win:
+        return None
+    s = datetime(in_win[0].year, in_win[0].month, in_win[0].day)
+    e = datetime(in_win[-1].year, in_win[-1].month, in_win[-1].day) + timedelta(days=1)
+    return s, e, in_win
+
+
+def _units_for_days(days: list) -> list:
+    """待补日 → **请求单元**列表（短段逐日 / 长段整段；见 `RAW_PER_DAY_MAX_DAYS`）。
+
+    `--raw-only` 与 `land_kline`/`land_funding` 共用它：请求切分只有一份实现。
+    """
+    out: list = []
+    for run in contiguous_runs(days):
+        out.extend(raw_day_runs(run))
+    return out
+
+
 _ONBOARD_CACHE: dict = {}
 
 
@@ -588,59 +679,53 @@ def land_kline(con, http, symbol: str, freq: str, days: list, *, force: bool) ->
     todo = [d for d in days if force or d not in done]
     ok = failed = deferred = row_total = 0
     wide = 0
-    for run in contiguous_runs(todo):
-        for unit in raw_day_runs(run):
-            if len(unit) > 1:
-                wide += 1
-            t = time.time()
-            s = datetime(unit[0].year, unit[0].month, unit[0].day)
-            s_end = datetime(unit[-1].year, unit[-1].month, unit[-1].day) + timedelta(days=1)
-            try:
-                rows = clip_rows(
-                    # `raw_key` **必须带周期**（E-04）：不带的话 8 档写同一个文件、只剩最后一档，
-                    # 且键要与规则 `crypto.kline` 的 ident_lag（`{symbol}.klines.{freq}`）逐字一致。
-                    CS.binance_klines(http, symbol, freq, s, s_end - timedelta(seconds=1),
-                                      market="um", limit=1500,
-                                      raw_key=f"{symbol}.klines.{freq}"), s, s_end)
-                n = bulk_replace(con, "kline",
-                                 "symbol=? AND freq=? AND ts>=? AND ts<?",
-                                 [symbol, freq, s, s_end],
-                                 [(symbol, freq) + r + ("binance",) for r in rows])
-                verify_rows(con, "kline", "symbol=? AND freq=? AND ts>=? AND ts<?",
-                            [symbol, freq, s, s_end], n)
-                ms = int((time.time() - t) * 1000)
-                # 批量记账（**不要**逐日 mark —— 2589 天会变成 5178 次事务，实测 3.2 分钟/标的）
-                # `rows` 传**逐日计数**（不是整段行数）：见 `mark_many` 的 CD-04 说明
-                # 🔴 2026-10-05 review CRYPTO-DATA-02：取回 0 行原样记 ok ⇒ logged_days 只认 ok
-                # ⇒ 瞬时空页/短页会被**永久冻结**（永不重取），而 C3 只能兜序列内整天缺口。
-                # 现口径：**上线日之后**的 0 行记 fail（下次重取 + C6 可见）；整段早于上线日
-                # （源侧本就没有）才记 ok。
-                status = "ok"
-                if not rows:
-                    _ob = onboard_date(con, symbol)
-                    if _ob is None or unit[-1] >= _ob:
-                        status = "fail"
-                    log(f"  kline {symbol} {freq} {unit[0]}~{unit[-1]} → 0 行（源无数据；"
-                        f"onboard={_ob} ⇒ 记账 {status}）")
-                mark_many(con, "kline", symbol, unit, _per_day_counts(rows), status, ms, freq=freq)
-                row_total += n
-                if status == "ok":
-                    ok += len(unit)
-                else:
-                    failed += len(unit)
-            except CS.CryptoSourceError as ex:
-                ms = int((time.time() - t) * 1000)
-                if classify_source_error(ex) == "defer":
-                    # 预算窗口切在这一段中间 ⇒ **本轮没真正尝试**，不记 fail（下一轮续跑）。
-                    # 不写 mark 行是刻意的：import_log 只有 ok/fail 两种语义，塞第三种状态会污染
-                    # `加密质检` C6（它按 fail 计数）与所有按"非 ok"计数的消费方。
-                    log(f"  ⏱ kline {symbol} {freq} {unit[0]}~{unit[-1]} 超预算未跑（下轮续）")
-                    deferred += len(unit)
-                else:
-                    # 失败日：逐日记 0（整段失败，没有"哪天多少行"可言）
-                    mark_many(con, "kline", symbol, unit, 0, "fail", ms, freq=freq)
-                    log(f"  ✗ kline {symbol} {freq} {unit[0]}~{unit[-1]} 失败：{str(ex)[:140]}")
-                    failed += len(unit)
+    for unit in _units_for_days(todo):
+        if len(unit) > 1:
+            wide += 1
+        t = time.time()
+        s = datetime(unit[0].year, unit[0].month, unit[0].day)
+        s_end = datetime(unit[-1].year, unit[-1].month, unit[-1].day) + timedelta(days=1)
+        try:
+            rows = _fetch_kline(http, symbol, freq, s, s_end)
+            n = bulk_replace(con, "kline",
+                             "symbol=? AND freq=? AND ts>=? AND ts<?",
+                             [symbol, freq, s, s_end],
+                             [(symbol, freq) + r + ("binance",) for r in rows])
+            verify_rows(con, "kline", "symbol=? AND freq=? AND ts>=? AND ts<?",
+                        [symbol, freq, s, s_end], n)
+            ms = int((time.time() - t) * 1000)
+            # 批量记账（**不要**逐日 mark —— 2589 天会变成 5178 次事务，实测 3.2 分钟/标的）
+            # `rows` 传**逐日计数**（不是整段行数）：见 `mark_many` 的 CD-04 说明
+            # 🔴 2026-10-05 review CRYPTO-DATA-02：取回 0 行原样记 ok ⇒ logged_days 只认 ok
+            # ⇒ 瞬时空页/短页会被**永久冻结**（永不重取），而 C3 只能兜序列内整天缺口。
+            # 现口径：**上线日之后**的 0 行记 fail（下次重取 + C6 可见）；整段早于上线日
+            # （源侧本就没有）才记 ok。
+            status = "ok"
+            if not rows:
+                _ob = onboard_date(con, symbol)
+                if _ob is None or unit[-1] >= _ob:
+                    status = "fail"
+                log(f"  kline {symbol} {freq} {unit[0]}~{unit[-1]} → 0 行（源无数据；"
+                    f"onboard={_ob} ⇒ 记账 {status}）")
+            mark_many(con, "kline", symbol, unit, _per_day_counts(rows), status, ms, freq=freq)
+            row_total += n
+            if status == "ok":
+                ok += len(unit)
+            else:
+                failed += len(unit)
+        except CS.CryptoSourceError as ex:
+            ms = int((time.time() - t) * 1000)
+            if classify_source_error(ex) == "defer":
+                # 预算窗口切在这一段中间 ⇒ **本轮没真正尝试**，不记 fail（下一轮续跑）。
+                # 不写 mark 行是刻意的：import_log 只有 ok/fail 两种语义，塞第三种状态会污染
+                # `加密质检` C6（它按 fail 计数）与所有按"非 ok"计数的消费方。
+                log(f"  ⏱ kline {symbol} {freq} {unit[0]}~{unit[-1]} 超预算未跑（下轮续）")
+                deferred += len(unit)
+            else:
+                # 失败日：逐日记 0（整段失败，没有"哪天多少行"可言）
+                mark_many(con, "kline", symbol, unit, 0, "fail", ms, freq=freq)
+                log(f"  ✗ kline {symbol} {freq} {unit[0]}~{unit[-1]} 失败：{str(ex)[:140]}")
+                failed += len(unit)
     return {"ok": ok, "skipped": len(days) - len(todo), "failed": failed,
             "deferred": deferred, "rows": row_total, "wide_chunks": wide}
 
@@ -852,57 +937,54 @@ def land_funding(con, http, symbol: str, days: list, *, force: bool,
     ok = failed = deferred = row_total = 0
     no_gain = 0
     wide = 0
-    for run in contiguous_runs(todo):
-        for unit in raw_day_runs(run):
-            if len(unit) > 1:
-                wide += 1
-            t = time.time()
-            s = datetime(unit[0].year, unit[0].month, unit[0].day)
-            s_end = datetime(unit[-1].year, unit[-1].month, unit[-1].day) + timedelta(days=1)
-            try:
-                rows = clip_rows(
-                    CS.binance_funding(http, symbol, s, s_end - timedelta(seconds=1),
-                                       raw_key=f"{symbol}.funding"), s, s_end)
-                # 不缩水护栏：只对**强制重取**的日子生效，且 `--force-days`/`--full` 时**关掉**
-                # （那是操作者显式要求"重做这些日子"，包括"点数不变、只修错值"——护栏会把它否掉）。
-                #  🔴 宽单元必须**现查**基线（2026-10-19 对抗式复核证伪成功的那条）：
-                #     `raw_day_runs` 对 **连续 > RAW_PER_DAY_MAX_DAYS 天**的段合成**一个**请求单元，
-                #     而 `_rt` 的数只是**单日**的 ⇒ 首版写 `len(unit)==1` 才取值，宽单元**整段绕过护栏**
-                #     （内存库实证：retry 日 5 行被写成 1 行、`no_gain=0`、无点名日志）。
-                #     故宽单元且**含**重取日时，现查一次该区间当前行数（精确、每轮只在命中时查）。
-                _prev = None
-                if _rt and not force:
-                    if len(unit) == 1:
-                        _prev = _rt.get(unit[0])
-                    elif any(d in _rt for d in unit):
-                        _prev = con.execute(
-                            "SELECT count(*) FROM funding WHERE symbol=? AND funding_time>=? "
-                            "AND funding_time<?", [symbol, s, s_end]).fetchone()[0]
-                if _prev is not None and len(rows) <= int(_prev):
-                    no_gain += len(unit)
-                    log(f"  ⏱ funding {symbol} {unit[0]}"
-                        f"{'' if len(unit) == 1 else '~' + str(unit[-1])}：源侧只给 {len(rows)} 行"
-                        f"（库里 {_prev} 行）⇒ **不写**（保留原数据；点级判据仍会红）")
-                    continue
-                n = bulk_replace(con, "funding", "symbol=? AND funding_time>=? AND funding_time<?",
-                                 [symbol, s, s_end],
-                                 [(symbol,) + r + ("binance",) for r in rows])
-                verify_rows(con, "funding", "symbol=? AND funding_time>=? AND funding_time<?",
-                            [symbol, s, s_end], n)
-                ms = int((time.time() - t) * 1000)
-                # 逐日真实行数（CD-04；原先记的是整段行数）
-                mark_many(con, "funding", symbol, unit, _per_day_counts(rows), "ok", ms)
-                row_total += n
-                ok += len(unit)
-            except CS.CryptoSourceError as ex:
-                ms = int((time.time() - t) * 1000)
-                if classify_source_error(ex) == "defer":
-                    log(f"  ⏱ funding {symbol} {unit[0]}~{unit[-1]} 超预算未跑（下轮续）")
-                    deferred += len(unit)
-                else:
-                    mark_many(con, "funding", symbol, unit, 0, "fail", ms)
-                    log(f"  ✗ funding {symbol} {unit[0]}~{unit[-1]} 失败：{str(ex)[:140]}")
-                    failed += len(unit)
+    for unit in _units_for_days(todo):
+        if len(unit) > 1:
+            wide += 1
+        t = time.time()
+        s = datetime(unit[0].year, unit[0].month, unit[0].day)
+        s_end = datetime(unit[-1].year, unit[-1].month, unit[-1].day) + timedelta(days=1)
+        try:
+            rows = _fetch_funding(http, symbol, s, s_end)
+            # 不缩水护栏：只对**强制重取**的日子生效，且 `--force-days`/`--full` 时**关掉**
+            # （那是操作者显式要求"重做这些日子"，包括"点数不变、只修错值"——护栏会把它否掉）。
+            #  🔴 宽单元必须**现查**基线（2026-10-19 对抗式复核证伪成功的那条）：
+            #     `raw_day_runs` 对 **连续 > RAW_PER_DAY_MAX_DAYS 天**的段合成**一个**请求单元，
+            #     而 `_rt` 的数只是**单日**的 ⇒ 首版写 `len(unit)==1` 才取值，宽单元**整段绕过护栏**
+            #     （内存库实证：retry 日 5 行被写成 1 行、`no_gain=0`、无点名日志）。
+            #     故宽单元且**含**重取日时，现查一次该区间当前行数（精确、每轮只在命中时查）。
+            _prev = None
+            if _rt and not force:
+                if len(unit) == 1:
+                    _prev = _rt.get(unit[0])
+                elif any(d in _rt for d in unit):
+                    _prev = con.execute(
+                        "SELECT count(*) FROM funding WHERE symbol=? AND funding_time>=? "
+                        "AND funding_time<?", [symbol, s, s_end]).fetchone()[0]
+            if _prev is not None and len(rows) <= int(_prev):
+                no_gain += len(unit)
+                log(f"  ⏱ funding {symbol} {unit[0]}"
+                    f"{'' if len(unit) == 1 else '~' + str(unit[-1])}：源侧只给 {len(rows)} 行"
+                    f"（库里 {_prev} 行）⇒ **不写**（保留原数据；点级判据仍会红）")
+                continue
+            n = bulk_replace(con, "funding", "symbol=? AND funding_time>=? AND funding_time<?",
+                             [symbol, s, s_end],
+                             [(symbol,) + r + ("binance",) for r in rows])
+            verify_rows(con, "funding", "symbol=? AND funding_time>=? AND funding_time<?",
+                        [symbol, s, s_end], n)
+            ms = int((time.time() - t) * 1000)
+            # 逐日真实行数（CD-04；原先记的是整段行数）
+            mark_many(con, "funding", symbol, unit, _per_day_counts(rows), "ok", ms)
+            row_total += n
+            ok += len(unit)
+        except CS.CryptoSourceError as ex:
+            ms = int((time.time() - t) * 1000)
+            if classify_source_error(ex) == "defer":
+                log(f"  ⏱ funding {symbol} {unit[0]}~{unit[-1]} 超预算未跑（下轮续）")
+                deferred += len(unit)
+            else:
+                mark_many(con, "funding", symbol, unit, 0, "fail", ms)
+                log(f"  ✗ funding {symbol} {unit[0]}~{unit[-1]} 失败：{str(ex)[:140]}")
+                failed += len(unit)
     return {"ok": ok, "skipped": len(days) - len(todo), "failed": failed,
             "deferred": deferred, "rows": row_total, "wide_chunks": wide,
             "no_gain": no_gain}
@@ -927,14 +1009,13 @@ def land_recent_stats(con, http, symbol: str, days: list, *, datasets: tuple) ->
     # ⇒ `--full`（脚本与技能都写「首次建库用」）下三个统计数据集**全部 fail、rc=1**，
     #   而默认 3 天日更路径恰好安全 —— 这个坑只在建库/宽区间回补时炸，
     #   正是最容易被误判成「源挂了」的场景。
-    floor = (_utcnow() - timedelta(days=RECENT_ONLY_DAYS - 1)).date()
-    in_win = [d for d in days if d >= floor]
-    out_win = len(days) - len(in_win)
-    res = {"ok": 0, "failed": 0, "deferred": 0, "out_of_window": out_win, "rows": 0}
-    if not in_win:
+    _win = _stats_window(days)           # 窗口口径的**唯一来源**（见 `_stats_window`）
+    in_win = _win[2] if _win else []
+    res = {"ok": 0, "failed": 0, "deferred": 0,
+           "out_of_window": len(days) - len(in_win), "rows": 0}
+    if _win is None:
         return res
-    s = datetime(in_win[0].year, in_win[0].month, in_win[0].day)
-    e = datetime(in_win[-1].year, in_win[-1].month, in_win[-1].day) + timedelta(days=1)
+    s, e, in_win = _win
 
     jobs = []
     if "open_interest" in datasets:
@@ -953,18 +1034,14 @@ def land_recent_stats(con, http, symbol: str, days: list, *, datasets: tuple) ->
     for dataset, kind in jobs:
         t = time.time()
         try:
+            rows = _fetch_stats(http, dataset, kind, symbol, s, e)
             if dataset == "open_interest":
-                rows = clip_rows(
-                    CS.binance_open_interest(http, symbol, STATS_PERIOD, s, e - timedelta(seconds=1)), s, e)
                 n = bulk_replace(con, "open_interest", "symbol=? AND period=? AND ts>=? AND ts<?",
                                  [symbol, STATS_PERIOD, s, e],
                                  [(symbol, STATS_PERIOD) + r + ("binance",) for r in rows])
                 verify_rows(con, "open_interest", "symbol=? AND period=? AND ts>=? AND ts<?",
                             [symbol, STATS_PERIOD, s, e], n)
             elif dataset == "long_short":
-                rows = clip_rows(
-                    CS.binance_long_short(http, kind, symbol, STATS_PERIOD,
-                                          s, e - timedelta(seconds=1)), s, e)
                 n = bulk_replace(con, "long_short",
                                  "symbol=? AND kind=? AND period=? AND ts>=? AND ts<?",
                                  [symbol, kind, STATS_PERIOD, s, e],
@@ -972,8 +1049,6 @@ def land_recent_stats(con, http, symbol: str, days: list, *, datasets: tuple) ->
                 verify_rows(con, "long_short", "symbol=? AND kind=? AND period=? AND ts>=? AND ts<?",
                             [symbol, kind, STATS_PERIOD, s, e], n)
             else:
-                rows = clip_rows(
-                    CS.binance_taker(http, symbol, STATS_PERIOD, s, e - timedelta(seconds=1)), s, e)
                 n = bulk_replace(con, "taker_ratio", "symbol=? AND period=? AND ts>=? AND ts<?",
                                  [symbol, STATS_PERIOD, s, e],
                                  [(symbol, STATS_PERIOD) + r + ("binance",) for r in rows])
@@ -1715,6 +1790,23 @@ def self_test() -> int:
          [_end]),
         ("o 中间洞：gaps 为空/None ⇒ 行为与改前逐位一致",
          per_symbol_todo_days(_win, _end, gaps=[]), [_end]),
+        # 🔴 2026-10-19 **两阶段接线的窗口纪律**（`--from-raw` 的待补日不许越过请求窗口）——
+        #    为什么它是判据而不是注释：回放的字节只能来自 `--raw-only`，而 `--raw-only` 的取数
+        #    范围**就是** `--start/--end`。越窗要字节 = **必然** `raw_missing`：实测 22:47 那轮
+        #    c1b 追 30 天中间洞 6238 个，前 76 处全是"原始层里没有该标识的任何字节"
+        #    （既烧预算，又把窗口内该做的事挤掉）。这条断言钉死"回放侧必须 lookback=0 + 无 gaps"，
+        #    谁把它改回带 lookback/gaps ⇒ 当场判红。
+        ("o 两阶段：回放模式的待补日 = 请求窗口（lookback_days=0，落后标的也不回溯）",
+         per_symbol_todo_days(_win, _lag, lookback_days=0), list(_win)),
+        ("o 两阶段：回放模式下**不许**把窗口外的洞并进来（gaps 只收窗口内的）",
+         per_symbol_todo_days(_win, None, lookback_days=0), list(_win)),
+        # ⚠️ 断言串**必须拼接**（`"a" + "b"`）：直接写整串的话，本断言自己那行源码里也有这串
+        #    ⇒ `_src.count()` 会数到 2 ⇒ 判据**永远红**（自指陷阱，第一版就这么红过）。
+        # ⚠️ `want` 必须是 `True`（本表按 `got != want` 判）——第一版把提示文案放这儿 ⇒ 恒红。
+        ("o 两阶段：`--from-raw` 的 kline/funding 待补日都走 lookback_days=0 分支（源码断言）",
+         (_src.count("lookback_days=0) if " + "from_raw else") == 1
+          and _src.count("lookback_days=(0 if " + "from_raw") == 1),
+         True),
         # 🔴 2026-10-19 **E-07 补漏侧**（`funding_pending_days` / `retry_days`）——
         #    上面那些例子只覆盖"账本说**没**完成"的日子；而点级缺口最阴的一种形态是
         #    "**账本说完成了、库里点数却缺**"（`logged_days` 认「该日已闭合 + 写过 ok」，
@@ -1807,15 +1899,484 @@ def self_test() -> int:
         print(f"  ✗ DEFAULT_FREQS 有重复项（同一档跑两遍=白烧预算）：{DEFAULT_FREQS}")
     else:
         print("  ✓ DEFAULT_FREQS 无重复项")
+    # ════════════ 两阶段落地（缺陷单 DEF-20261019-04）：--raw-only / --from-raw ════════════
+    # 🔴 这一段守的是**两个模式的本质**，不是"有没有写这个旗标"：
+    #   ① `--raw-only` 必须**完全不碰 duckdb**（它的全部价值就是"无锁、可多路并行"）；
+    #   ② 两个阶段必须**共用同一处请求形状**（否则原始层与入库请求对不上 ⇒ 回放 fail-closed 白跑，
+    #      或者更坏：切分不同 ⇒ 回放出半截数据还报成功）；
+    #   ③ 回放解出的行必须与"边拉边写"**逐值相同**（两套口径比原问题更坏）；
+    #   ④ 缺原始层 / 截断 / 半截（partial）/ 窗口错配 ⇒ **必须** RawMissingError（不许静默少数据）。
+    # ④ 的四条里，⑤(窗口错配) 是"逐日单元 vs 宽段单元"那条最阴的坑：库里的落地循环在**短页**
+    #    处 break ⇒ 拿 1 天的文件当 10 天用会"一行不落地成功"。
+    for _nm, _got, _want in [
+        ("o 两阶段：--raw-only 被 parse_args 认到",
+         (parse_args(["--raw-only"])["raw_only"], parse_args(["--raw-only"])["from_raw"]),
+         (True, False)),
+        ("o 两阶段：--from-raw 被 parse_args 认到",
+         (parse_args(["--from-raw"])["from_raw"], parse_args(["--from-raw"])["raw_only"]),
+         (True, False)),
+        ("o 两阶段：不带旗标 ⇒ 两个都是 False（缺省路径逐位不变）",
+         (parse_args([])["raw_only"], parse_args([])["from_raw"]), (False, False)),
+    ]:
+        if _got != _want:
+            ok = False
+            print(f"  ✗ {_nm}：实得 {_got}（期望 {_want}）")
+        else:
+            print(f"  ✓ {_nm}")
+
+    try:
+        import inspect as _inspect
+        import json as _json
+        _raw_only_src = _inspect.getsource(run_raw_only)
+        _dirty = [w for w in ("connect_db(", "ensure_schema(", "bulk_replace(", "logged_days(",
+                              "mark_many(", "verify_rows(", "con.execute(")
+                  if w in _raw_only_src]
+        if _dirty:
+            ok = False
+            print(f"  ✗ --raw-only 里出现了数据库调用 {_dirty}（它必须完全不碰 duckdb）")
+        else:
+            print("  ✓ --raw-only 全程不碰 duckdb（无 connect_db/bulk_replace/logged_days/…）")
+        # 请求形状唯一性：三个 `_fetch_*` 必须被"边拉边写"与 `--raw-only` **都**用到
+        _shared = {n: _src.count(n + "(") for n in ("_fetch_kline", "_fetch_funding", "_fetch_stats")}
+        _raw_uses = [n for n in _shared if n + "(" in _raw_only_src]
+        _bad_shared = [n for n, c in _shared.items() if c < 2] + [n for n in _shared if n not in _raw_uses]
+        if _bad_shared:
+            ok = False
+            print(f"  ✗ 请求形状没共用：{_bad_shared}（两阶段与边拉边写必须走同一处请求）")
+        else:
+            print(f"  ✓ 三个取数原语被「边拉边写 + --raw-only」共用（{_shared}）")
+        # `--from-raw` 必须自锁（写 lake 的安全边界不靠调用方记性），且互斥两条要接线
+        if "from_raw" not in _src or "_self_lock_backfill()" not in _src:
+            ok = False
+            print("  ✗ --from-raw 没接自锁")
+        elif "--raw-only 与 --from-raw 互斥" not in _src:
+            ok = False
+            print("  ✗ 两模式互斥判据没接线")
+        else:
+            print("  ✓ --from-raw 自锁 + 两模式互斥判据已接线")
+    except Exception as _e:                        # noqa: BLE001
+        ok = False
+        print(f"  ✗ 两阶段接线断言异常：{type(_e).__name__}: {_e}")
+
+    # ── 回放口径（内存原始层，**不碰 D 盘/不联网**）：逐值相同 + 四条 fail-closed ──────────
+    class _RecHttp:
+        """记录型假客户端：按序吐预设页，并记下每次请求参数（= 原始层里会存的东西）。"""
+
+        def __init__(self, pages):
+            self.pages, self.i, self.seen = list(pages), 0, []
+            self.raw_key = ""
+            self.raw_written = self.raw_files = self.raw_failed = 0
+            self._raw_partial = False
+
+        def get_json(self, url, params=None, *, label=""):
+            pg = self.pages[self.i]
+            self.i += 1
+            self.seen.append((dict(params or {}), pg))
+            return pg
+
+        def left(self):
+            return 1e9
+
+        def new_budget_window(self, label=""):
+            return 1e9
+
+        # ⚠️ 刻意**不定义** `_raw_flush`：假客户端不落原始层，`CS._raw_scope` 按需 `getattr`
+        #    ⇒ 本文件不必出现那个名字（门禁「跨域写登记」D3 棘轮：同一职责只许一份实现）。
+
+    class _MemStore:
+        """内存原始层（同 `_cryptosrc._RawStore` 的接口：days/has/read/meta）。"""
+
+        def __init__(self, files):
+            self.files = files
+
+        def days(self):
+            return sorted({d for d, _i in self.files})
+
+        def has(self, day, ident):
+            return (day, ident) in self.files
+
+        def read(self, day, ident):
+            return self.files[(day, ident)][1]
+
+        def meta(self, day, ident):
+            return self.files[(day, ident)][0]
+
+    def _mem(seen, ident, day, *, nth=None, partial=False):
+        """把记录下来的 (请求参数, 响应) 拼成内存原始层的一份文件（与 `_原始层助手` 同形）。"""
+        seen = list(seen)[:nth] if nth else list(seen)
+        pages = [pg for _p, pg in seen]
+        meta = {"chunks": [{"index": i, "params": dict(p)} for i, (p, _pg) in enumerate(seen)],
+                "chunks_n": len(pages), "params": dict(seen[0][0]), "partial": bool(partial),
+                "cover": {"start": day, "end": day, "src": "payload"}}
+        blob = _json.dumps(pages[0] if len(pages) == 1 else pages).encode("utf-8")
+        return {(day, ident): (meta, blob)}
+
+    def _kl(ms, o=1.0):
+        """一根假 K 线（Binance 12 列同构）。"""
+        return [ms, str(o), str(o + 1), str(o - 1), str(o + 0.5), "10.0",
+                ms + 300000 - 1, "100.0", 7, "4.0", "40.0", "0"]
+
+    _SPAN = 300000
+    _d0 = datetime(2026, 10, 1)
+    _d1 = _d0 + timedelta(days=1)
+    _b0 = CS.dt_to_ms(_d0)
+    try:
+        # ① 单页：边拉边写 vs 回放 ⇒ 逐值相同
+        _h = _RecHttp([[_kl(_b0 + i * _SPAN, 1.0 + i) for i in range(3)]])
+        _live = CS.binance_klines(_h, "XUSDT", "5m", _d0, _d1, limit=1500)
+        _rep = CS.binance_klines(
+            CS.RawReplayClient(store=_MemStore(
+                _mem(_h.seen, "XUSDT.klines.5m", "2026-10-01"))), "XUSDT", "5m", _d0, _d1,
+            limit=1500)
+        if _rep == _live and _live:
+            print(f"  ✓ 回放①：单页 live={len(_live)} 行 = replay（逐值相同）")
+        else:
+            ok = False
+            print(f"  ✗ 回放①：live={_live} replay={_rep}（必须逐值相同）")
+        # ② 多页（前向游标）：必须逐页重放
+        _h = _RecHttp([[_kl(_b0 + i * _SPAN, 1.0 + i) for i in range(4)],
+                       [_kl(_b0 + (4 + i) * _SPAN, 100.0 + i) for i in range(3)]])
+        _live = CS.binance_klines(_h, "XUSDT", "5m", _d0, _d1, limit=4)
+        _rep = CS.binance_klines(
+            CS.RawReplayClient(store=_MemStore(
+                _mem(_h.seen, "XUSDT.klines.5m", "2026-10-01"))), "XUSDT", "5m", _d0, _d1,
+            limit=4)
+        if _rep == _live and len(_live) == 7:
+            print(f"  ✓ 回放②：多页 live={len(_live)} 行 = replay（分页逐页重放）")
+        else:
+            ok = False
+            print(f"  ✗ 回放②：live={len(_live)} replay={len(_rep)}（期望 7 行且逐值相同）")
+        # ③ 截断（原始层只有第 1 页，请求要 2 页）
+        _h2 = _RecHttp([[_kl(_b0 + i * _SPAN, 1.0 + i) for i in range(4)],
+                        [_kl(_b0 + (4 + i) * _SPAN, 100.0 + i) for i in range(3)]])
+        CS.binance_klines(_h2, "XUSDT", "5m", _d0, _d1, limit=4)
+        _cut = CS.RawReplayClient(store=_MemStore(
+            _mem(_h2.seen, "XUSDT.klines.5m", "2026-10-01", nth=1)))
+        try:
+            CS.binance_klines(_cut, "XUSDT", "5m", _d0, _d1, limit=4)
+            ok = False
+            print("  ✗ 回放③：截断的原始层竟没报错（会静默少数据）")
+        except CS.RawMissingError:
+            print("  ✓ 回放③：原始层截断 ⇒ RawMissingError（fail-closed）")
+        # ④ 缺 ident
+        try:
+            CS.binance_klines(CS.RawReplayClient(store=_MemStore({})), "XUSDT", "5m", _d0, _d1)
+            ok = False
+            print("  ✗ 回放④：缺 ident 竟没报错")
+        except CS.RawMissingError:
+            print("  ✓ 回放④：原始层没有该标识 ⇒ RawMissingError")
+        # ⑤ 窗口错配（原始层是逐日单元、本次要宽段）—— 最阴的那条：不报错就会"落地成功但少 9 天"
+        _files = {}
+        _ha = _RecHttp([[_kl(CS.dt_to_ms(_d0) + i * _SPAN) for i in range(3)]])
+        CS.binance_klines(_ha, "XUSDT", "5m", _d0, _d0 + timedelta(days=1))
+        _files.update(_mem(_ha.seen, "XUSDT.klines.5m", "2026-10-01"))
+        _hb = _RecHttp([[_kl(CS.dt_to_ms(_d0 + timedelta(days=4)) + i * _SPAN) for i in range(3)]])
+        CS.binance_klines(_hb, "XUSDT", "5m", _d0 + timedelta(days=4),
+                          _d0 + timedelta(days=5))
+        _files.update(_mem(_hb.seen, "XUSDT.klines.5m", "2026-10-05"))
+        try:
+            CS.binance_klines(CS.RawReplayClient(store=_MemStore(_files)), "XUSDT", "5m",
+                              _d0, _d0 + timedelta(days=6), limit=1500)
+            ok = False
+            print("  ✗ 回放⑤：窗口错配竟没报错（逐日单元被当宽段用 ⇒ 会静默少 9 天）")
+        except CS.RawMissingError:
+            print("  ✓ 回放⑤：请求窗口比原始层那份更宽 ⇒ RawMissingError（两阶段窗口必须一致）")
+        # ⑥ partial 标记
+        _h6 = _RecHttp([[_kl(_b0 + i * _SPAN) for i in range(3)]])
+        CS.binance_klines(_h6, "XUSDT", "5m", _d0, _d1, limit=1500)
+        try:
+            CS.binance_klines(
+                CS.RawReplayClient(store=_MemStore(
+                    _mem(_h6.seen, "XUSDT.klines.5m", "2026-10-01", partial=True))),
+                "XUSDT", "5m", _d0, _d1, limit=1500)
+            ok = False
+            print("  ✗ 回放⑥：partial 的原始层竟没报错")
+        except CS.RawMissingError:
+            print("  ✓ 回放⑥：原始层标了 partial ⇒ RawMissingError")
+        # ⑦ 倒序端点（统计族，3 页）：方向必须由**数据**判，不能猜 URL
+        _te = CS.dt_to_ms(datetime(2026, 9, 22))
+        _ts = datetime(2026, 9, 21, 19, 0)
+        _H = 3600000
+
+        def _oi(ms):
+            return {"symbol": "XUSDT", "sumOpenInterest": "1.0",
+                    "sumOpenInterestValue": "2.0", "timestamp": ms}
+        _hp = _RecHttp([[_oi(_te - i * _H) for i in (0, 1)],
+                        [_oi(_te - i * _H) for i in (2, 3)],
+                        [_oi(_te - i * _H) for i in (4, 5)]])
+        _live = CS.binance_open_interest(_hp, "XUSDT", "1h", _ts, datetime(2026, 9, 22), limit=2)
+        _rep = CS.binance_open_interest(
+            CS.RawReplayClient(store=_MemStore(
+                _mem(_hp.seen, "XUSDT.open_interest", "2026-09-21"))),
+            "XUSDT", "1h", _ts, datetime(2026, 9, 22), limit=2)
+        if _rep == _live and len(_live) == 6:
+            print(f"  ✓ 回放⑦：倒序端点（{len(_hp.seen)} 页）live={len(_live)} 行 = replay")
+        else:
+            ok = False
+            print(f"  ✗ 回放⑦：live={len(_live)} replay={len(_rep)}（期望 6 行且逐值相同）")
+    except Exception as _e:                        # noqa: BLE001
+        ok = False
+        print(f"  ✗ 回放口径段异常：{type(_e).__name__}: {_e}")
+
+    # ── `_stats_window`：两阶段与入库存路径共用的窗口口径（30 天墙）──────────────────
+    _today = _utcnow().date()
+    _w = _stats_window([_today - timedelta(days=1), _today])
+    _w_none = _stats_window([_today - timedelta(days=400)])
+    if _w and _w[2] == [_today - timedelta(days=1), _today] and _w_none is None:
+        print("  ✓ _stats_window：墙内两天都在窗口内；全墙外 ⇒ None（不取、也不算失败）")
+    else:
+        ok = False
+        print(f"  ✗ _stats_window 口径不对：{_w} / {_w_none}")
+    # `--raw-only` 的"已有"判据必须读**原始层自己的 .meta**（不许接第二套账本）
+    if "RAWLAYER.read_meta(" in _inspect.getsource(_raw_cover_days):
+        print("  ✓ --raw-only 的跳过判据读原始层 .meta（单一事实来源，不另建索引）")
+    else:
+        ok = False
+        print("  ✗ --raw-only 的跳过判据没读原始层 .meta")
     print("自检：全部通过" if ok else "自检：**有失败**")
     return 0 if ok else 1
+
+
+def resolve_symbols(http, sym_arg: str) -> tuple:
+    """`--symbols` → `(symbols, pool_counts)`；`all` = D4 可交易集（计数可上报）。
+
+    🔴 为什么抽成函数：`--raw-only` 必须在**开 duckdb 之前**就确定标的（两阶段的第一阶段
+    不许碰库），而缺省路径的标的解析位置在开库之后 —— 两处必须**同一份**逻辑，
+    否则池口径会分叉（D4 那套"排除 221 个 TRADIFI"的计数就白做了）。
+    """
+    sym_arg = (sym_arg or "").strip()
+    if sym_arg.lower() == "all":
+        # 🔴 **D4（2026-10-15，工单 §5）**：`all` = **可交易集**，不再直接吃
+        # `CS.binance_exchange_info()` 的过滤结果 —— 那个结果把"排除了谁"丢在了源侧的
+        # 一行 `continue` 里（数不出、也判不了）。这里改成：原始 exchangeInfo → 分类 →
+        # 可交易集做轮转，排除明细（非加密/退市）全部计数上报。
+        cls = contract_table(http)
+        symbols = list(cls["tradable"])
+        pool_counts = dict(cls["counts"])
+        log(f"标的 = 全量可交易 {len(symbols)} 个 USDT 永续（D4 池口径：{_pool_line(pool_counts)}）")
+        if cls["excluded"].get("non_crypto"):
+            log(f"  （非加密例：{'/'.join(cls['excluded']['non_crypto'][:5])}…；"
+                f"退市例：{'/'.join(cls['excluded'].get('delisted_status', [])[:5])}…）")
+        return symbols, pool_counts
+    symbols = [s.strip().upper() for s in sym_arg.split(",") if s.strip()] or list(DEFAULT_SYMBOLS)
+    log(f"标的 = {len(symbols)} 个：{','.join(symbols)}"
+        f"（显式清单 = 操作者意图，**不做**池过滤：退市标的的回补仍要能跑）")
+    return symbols, None
+
+
+# ---------------------------------------------------------------- 两阶段落地（--raw-only）
+#
+# 缺陷单 DEF-20261019-04 §1 的实测结论：**原始层完全无锁**（纯 gzip + `os.replace`，
+# 8 路并发 8138 行/s、写失败 0），写锁来自 DuckLake `catalog.db`（SQLite WAL 单写者）。
+# 旧实现把「取数 → 落原始层 → 清洗 → 写 lake」串在同一进程 ⇒ 并行只能并发在**有锁**那一段
+# （实测 2 路并行反而慢 37%：404 vs 645 行/s，并在 COMMIT 处抛 `database is locked`）。
+# 拆成两阶段后：本函数（无锁，可 N 路并行）+ `--from-raw`（单写者，自己取锁）。
+
+#: `--raw-only` 下每个数据集的墙钟预算（与缺省路径同值：`--budget` 可覆盖）。
+#: ⚠️ 与"进程级总预算"无关：8 路并行时每路各有自己的窗口 ⇒ 单路跑到 900s 就停手换数据集，
+#: 由调用方按 `--start/--end` 续跑（与 `--budget` 的语义一致，不另造一套口径）。
+RAW_ONLY_BUDGET_S = 900.0
+
+#: `--from-raw` 下每个数据集的墙钟预算（`--budget` 可覆盖）。
+#: 与 `RAW_ONLY_BUDGET_S` 分开取值：回放**没有网络**，但每个单元的 DuckLake 提交 ~2.4s
+#: ⇒ 240s/集 ≈ 100 单元/集（实测），6 集 ≈ 24 分钟上限，与编排器里 c1b 的步超时 1500s 配套。
+FROM_RAW_BUDGET_S = 240.0
+
+
+def _raw_cover_days(ident: str, days: list, *, domain: str = "crypto") -> set:
+    """原始层里该 `ident` **已覆盖**哪些日 —— **仅**依据原始层自己的 `.meta`。
+
+    🔴 为什么用原始层当"已有"的判据（缺陷单 §5 给了两个选项，这里选**选项①**）：
+      · `.meta.cover` 是写入时**从载荷字节算出**的覆盖区间（`cover_style="payload-bytes"`，
+        见 `_原始层助手.cover_of_payload`）—— 它本来就回答了"这份字节覆盖哪几天"；
+      · 选项②（另建 `_state\\crypto_raw_index.json`）是**第二套账本** ⇒ 必然与原始层漂移
+        （`import_log` 与原始层不同步就是那类事故的复现），而且门禁「原始层质检」与凌晨
+        补拉任务用的**本来就是原始层判据**，跳过逻辑与判据同源才不会一边报缺一边不补；
+      · 代价：宽段（> `RAW_PER_DAY_MAX_DAYS` 天、只发一次请求）的字节落在**段起点**目录，
+        从段中间某天来问时 `has()` 查不到 ⇒ **重取**（多花请求）。方向刻意是"多取"——
+        多取只是浪费带宽，少取会静默丢数据。
+
+    `partial` 标记的文件**不算覆盖**（上次分页半途失败 ⇒ 字节不全，`--from-raw` 会拒它）。
+    """
+    out: set = set()
+    for d in days:
+        day = d.strftime("%Y-%m-%d")
+        try:
+            if not RAWLAYER.has(domain, day, ident):
+                continue
+            meta = RAWLAYER.read_meta(domain, day, ident) or {}
+        except Exception:                                        # noqa: BLE001
+            continue                    # 读不出 ⇒ 不算覆盖（宁可重取）
+        if meta.get("partial"):
+            continue
+        cov = meta.get("cover") or {}
+        got = cov.get("days")
+        if got:
+            for x in got:
+                try:
+                    out.add(_d(x).date())
+                except (TypeError, ValueError):
+                    pass
+            continue
+        st, en = cov.get("start"), cov.get("end")
+        if st and en:
+            try:
+                lo, hi = _d(st).date(), _d(en).date()
+            except (TypeError, ValueError):
+                lo = hi = None
+            if lo and hi:
+                out.update(x for x in days if lo <= x <= hi)
+                continue
+        out.add(d)                      # 没有 cover 字段（老文件）⇒ 只知道"这天有文件"
+    return out
+
+
+def run_raw_only(a: dict, freqs: tuple, datasets: tuple, days: list, *, force: bool) -> int:
+    """`--raw-only` 主流程：**只取数 + 落原始层**（不碰 duckdb、不写 import_log）。
+
+    「已有哪些」由 `_raw_cover_days` 判（读原始层 `.meta`）；`--force-days`/`--full` ⇒ 全部重取。
+    输出（人读 + `--json`）带 **行数/秒**，因为"能不能多路并行"是这道工单的验收项之一。
+    """
+    t0 = time.time()
+    if not days:
+        log("bad_args: --raw-only 的日集合为空")
+        return 2
+    http = CS.HttpClient(budget_s=float(a["budget"]) or RAW_ONLY_BUDGET_S,
+                         pause=float(a["pause"]), raw_domain="crypto")
+    symbols, pool_counts = resolve_symbols(http, a["symbols"])
+    log(f"[raw-only] 标的 {len(symbols)}｜窗口 {days[0]} ~ {days[-1]}（{len(days)} 日）"
+        f"｜周期={'/'.join(freqs)}｜数据集={'/'.join(datasets)}"
+        f"｜代理={http.proxy or 'direct'}｜原始层={RAWLAYER.RAW_ROOT / CS.RAW_DOMAIN}")
+    log("[raw-only] 本模式**不建 duckdb 连接、不写 import_log** ⇒ 多路并行无锁可撞；"
+        "入库走 --from-raw（单写者）")
+    summary: dict = {"mode": "raw-only", "symbols": len(symbols), "days": len(days),
+                     "freqs": list(freqs), "datasets": {}, "rows": 0, "failed": 0,
+                     "skipped_days": 0, "force": bool(force),
+                     "proxy": http.proxy or "direct"}
+    if pool_counts is not None:
+        summary["pool"] = pool_counts
+
+    def _acc(ds: str) -> dict:
+        return summary["datasets"].setdefault(
+            ds, {"units": 0, "skipped": 0, "failed": 0, "deferred": 0, "rows": 0,
+                 "elapsed_s": 0.0})
+
+    for ds in datasets:
+        acc = _acc(ds)
+        t_ds = time.time()
+        http.new_budget_window(ds)      # 每集独立窗口（与缺省路径同语义）
+        if ds == "symbol_meta":
+            # 一次全量快照（1 个请求，`raw_key=exchange_info` 由 `contract_table` 设）。
+            try:
+                contract_table(http, refresh=True)
+                acc["units"] = 1
+                log("  symbol_meta → exchangeInfo 快照已落原始层（1 个请求）")
+            except CS.CryptoSourceError as ex:
+                acc["failed"] += 1
+                log(f"  ✗ symbol_meta 失败：{str(ex)[:140]}")
+            acc["elapsed_s"] = round(time.time() - t_ds, 1)
+            summary["failed"] += acc["failed"]
+            continue
+        if ds in ("open_interest", "long_short", "taker_ratio"):
+            _win = _stats_window(days)
+            if _win is None:
+                log(f"[{ds}] 全在交易所 30 天墙外 ⇒ 无需取数（不是失败）")
+                acc["elapsed_s"] = round(time.time() - t_ds, 1)
+                continue
+            s, e, in_win = _win
+            kinds = ([""] if ds != "long_short" else
+                     ["global_account", "top_account", "top_position"])
+            for sym in symbols:
+                for kind in kinds:
+                    ident = (f"{sym}.{ds}" if ds != "long_short"
+                             else f"{sym}.long_short.{kind}")
+                    if not force and _raw_cover_days(ident, in_win):
+                        acc["skipped"] += len(in_win)
+                        summary["skipped_days"] += len(in_win)
+                        continue
+                    try:
+                        rows = _fetch_stats(http, ds, kind, sym, s, e)
+                        acc["units"] += 1
+                        acc["rows"] += len(rows)
+                        summary["rows"] += len(rows)
+                    except CS.CryptoSourceError as ex:
+                        if classify_source_error(ex) == "defer":
+                            acc["deferred"] += 1
+                            log(f"  ⏱ {ds}{'/' + kind if kind else ''} {sym} 超预算未跑（下轮续）")
+                        else:
+                            acc["failed"] += 1
+                            log(f"  ✗ {ds}{'/' + kind if kind else ''} {sym} 失败：{str(ex)[:140]}")
+            acc["elapsed_s"] = round(time.time() - t_ds, 1)
+            summary["failed"] += acc["failed"]
+            continue
+        # ---- kline / funding：逐标的 ×（周期）× 请求单元（与 `land_*` 的切分**同一份实现**）
+        f_list = freqs if ds == "kline" else ("",)
+        for sym in symbols:
+            for f in f_list:
+                ident = f"{sym}.klines.{f}" if ds == "kline" else f"{sym}.funding"
+                covered = set() if force else _raw_cover_days(ident, days)
+                todo = [d for d in days if d not in covered]
+                acc["skipped"] += len(days) - len(todo)
+                summary["skipped_days"] += len(days) - len(todo)
+                for unit in _units_for_days(todo):
+                    s = datetime(unit[0].year, unit[0].month, unit[0].day)
+                    s_end = (datetime(unit[-1].year, unit[-1].month, unit[-1].day)
+                             + timedelta(days=1))
+                    try:
+                        rows = (_fetch_kline(http, sym, f, s, s_end) if ds == "kline"
+                                else _fetch_funding(http, sym, s, s_end))
+                        acc["units"] += 1
+                        acc["rows"] += len(rows)
+                        summary["rows"] += len(rows)
+                    except CS.CryptoSourceError as ex:
+                        if classify_source_error(ex) == "defer":
+                            acc["deferred"] += 1
+                            log(f"  ⏱ {ds} {sym}{'/' + f if f else ''} "
+                                f"{unit[0]}~{unit[-1]} 超预算未跑（下轮续）")
+                        else:
+                            acc["failed"] += 1
+                            log(f"  ✗ {ds} {sym}{'/' + f if f else ''} "
+                                f"{unit[0]}~{unit[-1]} 失败：{str(ex)[:140]}")
+        acc["elapsed_s"] = round(time.time() - t_ds, 1)
+        summary["failed"] += acc["failed"]
+
+    summary["elapsed_s"] = round(time.time() - t0, 1)
+    summary["rows_per_s"] = (round(summary["rows"] / summary["elapsed_s"], 1)
+                             if summary["elapsed_s"] > 0 else 0.0)
+    # ⚠️ 刻意**不调** `notify_backup()`：8 路并行回补时每路各触发一次整仓快照钩子 =
+    #    自己把自己的 IO 打满。原始层的备份由 `_state` 的计划任务兜底（120 分钟一次）。
+    summary["raw_layer"] = {
+        "domain": CS.RAW_DOMAIN, "enabled": CS.raw_state()["enabled"],
+        "chunks": http.raw_written, "files": http.raw_files,
+        "failed": http.raw_failed,
+        "root": str(RAWLAYER.RAW_ROOT / CS.RAW_DOMAIN),
+    }
+    if http.raw_failed:
+        log(f"⚠️ 原始层写失败 {http.raw_failed} 次（缺口待门禁/补拉发现）")
+    log(f"[raw-only] 完成：{summary['rows']} 行 / {summary['elapsed_s']}s "
+        f"= **{summary['rows_per_s']} 行/s**｜请求 {http.calls} 次"
+        f"｜原始层 {http.raw_files} 份文件/{http.raw_written} 个分片"
+        f"｜跳过已有 {summary['skipped_days']} (标的×日)"
+        f"｜失败 {summary['failed']}｜未跑(预算) {sum(v.get('deferred', 0) for v in summary['datasets'].values())}")
+    _pending = sum(v.get("deferred", 0) for v in summary["datasets"].values())
+    bad_ok = (not summary["failed"]) and not http.raw_failed and not _pending
+    emit_json(bad_ok, summary,
+              code=("ok" if bad_ok else
+                    "partial_fail" if summary["failed"] or http.raw_failed else
+                    "budget_exhausted"),
+              msg=(f"{summary['failed']} 项失败" if summary["failed"]
+                   else f"原始层写失败 {http.raw_failed} 次" if http.raw_failed
+                   else f"预算耗尽，{_pending} 项未跑（可续跑）" if _pending else "ok"))
+    return 0 if bad_ok else 1
+
 
 
 def parse_args(argv: list) -> dict:
     """手写解析（与 md_tools 同风格：未知参数已由 guard 拦下，这里只取值）。"""
     a = {"dry_run": False, "full": False, "symbols": "", "freqs": "", "start": "",
          "end": "", "datasets": "", "budget": 0.0, "pause": 0.15, "force_days": "",
-         "no_verify": False, "funding_backfill": False, "chunk_days": "365"}
+         "no_verify": False, "funding_backfill": False, "chunk_days": "365",
+         "raw_only": False, "from_raw": False}
     i = 0
     while i < len(argv):
         x = argv[i]
@@ -1827,6 +2388,12 @@ def parse_args(argv: list) -> dict:
             # 深拉回补（缺陷单 CRYPTO-FUNDING-BACKFILL-01）：**独立入口**，
             # ⚠️ 绝不挂进「加密机械」的每小时任务（那有 350s/集预算，深拉会把它挤爆）
             a["funding_backfill"] = True
+        elif x == "--raw-only":
+            # 两阶段之一（缺陷单 DEF-20261019-04）：只取数 + 落原始层，**不碰 duckdb**。
+            a["raw_only"] = True
+        elif x == "--from-raw":
+            # 两阶段之二：从原始层回放 → 入库（单写者，自己取 lock；缺原始层 fail-closed）。
+            a["from_raw"] = True
         elif x == "--no-verify":
             a["no_verify"] = True
         elif x == "--json":
@@ -1847,6 +2414,13 @@ def main(argv: list) -> int:
     VERIFY = not a["no_verify"]
     if "--self-test" in argv:
         return self_test()
+    # 两个新模式互斥 / 与深拉入口互斥（各自都会自锁或各写一路，混着用必然有人白跑）
+    if a["raw_only"] and a["from_raw"]:
+        log("bad_args: --raw-only 与 --from-raw 互斥（前者只落原始层、不碰库；后者从原始层回放入库）")
+        return 2
+    if a["from_raw"] and a["funding_backfill"]:
+        log("bad_args: --from-raw 与 --funding-backfill 互斥（两个入口都会自取写锁 ⇒ 自我死锁）")
+        return 2
 
     end = _d(a["end"]) if a["end"] else _utcnow()
     if a["full"]:
@@ -1911,37 +2485,86 @@ def main(argv: list) -> int:
         emit_json(True, plan)
         return 0
 
+    # ================= 两阶段落地的第一阶段：--raw-only（**完全不碰 duckdb**）=============
+    # 位置刻意在这里：**开库之前**。两阶段的全部意义就是"取数+落原始层"这一段能多路并行，
+    # 而写锁来自 DuckLake catalog.db（SQLite WAL 单写者）—— 只要本分支不建连接，
+    # N 路并行就没有可撞的锁（实测 8 路并发 8138 行/s、原始层写失败 0）。
+    if a["raw_only"]:
+        try:
+            return run_raw_only(a, freqs, datasets, days,
+                                force=force or bool(force_set & set(days)))
+        except CS.CryptoSourceError as ex:
+            log(f"rejected(raw-only): {str(ex)[:200]}")
+            emit_json(False, {"mode": "raw-only"}, code="source_error",
+                      msg=f"取数失败：{str(ex)[:160]}")
+            return 1
+
     # 原始层（2026-10-13 老板指示）：**源原样字节**先落 `<原始层根>\crypto\<UTC 日>\`
     # 再进 lake。挂在 HttpClient 上 ⇒ 本脚本所有端点自动覆盖，业务侧零改动。
     # 🔴 原始层根 = `原始层.RAW_ROOT`（**单一来源**，别在这里写死盘符 —— B-04 修的就是这个）。
     # 关掉的方式（应急）：`set ADATA_RAW_LAYER=0`。
-    http = CS.HttpClient(budget_s=float(a["budget"]) or 900.0, pause=float(a["pause"]),
-                         raw_domain="crypto")
+    #
+    # 🔴 两阶段落地的第二阶段 `--from-raw`：**同一个落地代码路径**，只把"HTTP 响应从哪来"
+    # 换成原始层回放（`CS.RawReplayClient`）—— 这样"边拉边写"与"回放入库"解出的行
+    # 逐值相同是**结构性**保证（详见 `_cryptosrc.RawReplayClient` 的模块注释）。
+    from_raw = bool(a["from_raw"])
+    if from_raw:
+        # 写 lake 的安全边界不能靠调用方记性 ⇒ 自锁（复用回补那条路）。
+        # ⚠️ `--from-raw` 是**单写者**入口：并发第二个必须排队或明确拒绝（rc=3），
+        #    绝不允许它去 COMMIT 处抛裸 `database is locked`。
+        # ⚠️ 机械层已持锁时跳过自锁（同 `--funding-backfill`；标记见 日更机械.py）。
+        # ⚠️ **不要**把本入口套进 `日更机械.py --with-lock`：那条路不会设 `ADATA_MECH_LOCK_HELD`
+        #    ⇒ 父子同抢一把锁 ⇒ 自我死锁到超时。本入口自己取锁，直接跑即可。
+        if not os.environ.get("ADATA_MECH_LOCK_HELD"):
+            _fr_tok, _fr_why = _self_lock_backfill()
+            if _fr_tok is None:
+                log(f"rejected: 取不到 crypto 写锁（{_fr_why}）—— 本轮不写库，rc=3")
+                print("  处置：等当前写方（每小时「加密机械」/另一个 --from-raw）跑完再重跑；"
+                      "--from-raw 是单写者入口，不与任何人并发写同一个 catalog。", flush=True)
+                return 3
+            import atexit as _atexit
+            _atexit.register(lambda: _self_unlock_backfill(_fr_tok))
+            log(f"已自取 crypto 写锁（--from-raw 单写者，等待 {_fr_why}）")
+        else:
+            # 🔴 这条日志**不是装饰**（2026-10-19 两阶段接线）：机械层 `--phase crypto` 已持
+            #    crypto 域键 ⇒ 本进程**跳过自锁**（否则父子同抢一把锁 = 自我死锁到超时）。
+            #    没有这行就没法从产线日志判断"它到底自锁了没有" —— 而这正是两阶段最关键的
+            #    那条边界（c1b 必须活在 c1 之后的同一个持锁窗口里）。
+            log(f"写锁：机械层已持 {os.environ.get('ADATA_MECH_LOCK_HELD')!r} 域键"
+                f"（ADATA_MECH_LOCK_HELD）⇒ **跳过自锁**（父子不抢同一把锁；本进程仍受父的锁保护）")
+    http = (CS.RawReplayClient(domain="crypto", log=log,
+                               # 🔴 **回放也必须给墙钟预算**（2026-10-19 实测教训）：
+                               #    回放本身 3ms/单元（314 请求/s），但**每单元一个 DuckLake 提交**
+                               #    ≈2.4s ⇒ 无预算时 528 只 × 2 档 × 3 天根本跑不完，只会被
+                               #    编排器的步超时掐死（实测 rc=124、找不到"做完了多少"）。
+                               #    给了预算 ⇒ 窗口耗尽走既有的 `_budget_gate`：
+                               #    记「**未跑·下轮续**」（`defer`）而不是几百条假失败。
+                               budget_s=float(a["budget"]) or FROM_RAW_BUDGET_S)
+            if from_raw
+            else CS.HttpClient(budget_s=float(a["budget"]) or 900.0, pause=float(a["pause"]),
+                               raw_domain="crypto"))
     con = connect_db(read_only=False, create=True)
     ensure_schema(con)
-    if CS.raw_state()["enabled"]:
+    if from_raw:
+        log(f"原始层：**回放模式**（--from-raw：从 {RAWLAYER.RAW_ROOT / CS.RAW_DOMAIN} 读字节；"
+            f"不联网、不落原始层）")
+    elif CS.raw_state()["enabled"]:
         log(f"原始层：开启（{CS.RAW_DOMAIN} → {RAWLAYER.RAW_ROOT / CS.RAW_DOMAIN}/<UTC 日>/）")
     else:
         log("原始层：⚠️ 已关闭（ADATA_RAW_LAYER=0）—— 本轮不落源原样字节")
 
-    sym_arg = a["symbols"].strip()
-    pool_counts = None
-    if sym_arg.lower() == "all":
-        # 🔴 **D4（2026-10-15，工单 §5）**：`all` = **可交易集**，不再直接吃
-        # `CS.binance_exchange_info()` 的过滤结果 —— 那个结果把"排除了谁"丢在了源侧的
-        # 一行 `continue` 里（数不出、也判不了）。这里改成：原始 exchangeInfo → 分类 →
-        # 可交易集做轮转，排除明细（非加密/退市）全部计数上报。
-        cls = contract_table(http)
-        symbols = list(cls["tradable"])
-        pool_counts = dict(cls["counts"])
-        log(f"标的 = 全量可交易 {len(symbols)} 个 USDT 永续（D4 池口径：{_pool_line(pool_counts)}）")
-        if cls["excluded"].get("non_crypto"):
-            log(f"  （非加密例：{'/'.join(cls['excluded']['non_crypto'][:5])}…；"
-                f"退市例：{'/'.join(cls['excluded'].get('delisted_status', [])[:5])}…）")
-    else:
-        symbols = [s.strip().upper() for s in sym_arg.split(",") if s.strip()] or list(DEFAULT_SYMBOLS)
-        log(f"标的 = {len(symbols)} 个：{','.join(symbols)}"
-            f"（显式清单 = 操作者意图，**不做**池过滤：退市标的的回补仍要能跑）")
+    try:
+        symbols, pool_counts = resolve_symbols(http, a["symbols"])
+    except CS.CryptoSourceError as ex:
+        # ⚠️ 只有 --from-raw 走这条：缺原始层/快照不可回放 = 这次**一项都做不了**，
+        #    干净地 rc=1 报缺（缺省路径保持原行为：源码错误继续向上抛，逐位不变）。
+        if not from_raw:
+            raise
+        log(f"rejected: 标的解析要的原始层字节不可回放 —— {str(ex)[:200]}")
+        emit_json(False, {"mode": "from-raw"}, code="raw_missing",
+                  msg=f"缺原始层（先跑 --raw-only）：{str(ex)[:160]}")
+        con.close()
+        return 1
 
     log(f"区间 {start} ~ {end}（{len(days)} 个 UTC 日）｜周期={'/'.join(freqs)}"
         f"｜数据集={'/'.join(datasets)}｜代理={http.proxy or 'direct'}")
@@ -2057,7 +2680,15 @@ def main(argv: list) -> int:
         http.new_budget_window(ds)      # 每集独立墙钟窗口（整轮仍受编排器超时约束）
         t_ds = time.time()
         if ds == "symbol_meta":
-            agg = land_symbol_meta(con, http, symbols)
+            try:
+                agg = land_symbol_meta(con, http, symbols)
+            except CS.CryptoSourceError as ex:
+                # 仅 `--from-raw` 走这条：快照不可回放 ⇒ 记失败并继续（其它数据集还有活干），
+                # 由 rc=1 显式暴露。缺省路径**保持原行为**（源码错误继续向上抛，逐位不变）。
+                if not from_raw:
+                    raise
+                log(f"  ✗ symbol_meta 失败：{str(ex)[:160]}")
+                agg = {"ok": 0, "skipped": 0, "failed": 1, "deferred": 0, "rows": 0}
         elif ds in ("open_interest", "long_short", "taker_ratio"):
             # 统计类是"一次请求覆盖整个区间"的形态 → 按**标的**循环，
             # 且只跑本轮点名的这一个数据集（见 land_recent_stats docstring）
@@ -2140,10 +2771,21 @@ def main(argv: list) -> int:
                         # 🔴 2026-10-17（DEF-20261017-03）：**每个周期各自**按该标的的水位回溯
                         #    —— 实测三只标的 1d/1h 同时停在 10-04 而交易所还在更新 17 天，
                         #    全局窗口（最近 2 天）永远补不到（口径见 `per_symbol_todo_days`）。
-                        r = land_kline(con, http, sym, f,
-                                       per_symbol_todo_days(days, _by_f.get(f, {}).get(sym),
-                                                            gaps=_gap_map.get(f, {}).get(sym)),
-                                       force=force_all)
+                        # 🔴 **2026-10-19 两阶段接线**：`--from-raw` 时**不许越过请求窗口**
+                        #    （`lookback_days=0`、不传 `gaps`）。理由：回放的字节只能来自
+                        #    `--raw-only` 那一侧，而 `--raw-only` 的取数范围**就是** `--start/--end`
+                        #    这个窗口（它的"已有"判据是原始层自己的 `.meta.cover`，没有库可比）。
+                        #    ⇒ 越窗要字节 = **必然** `raw_missing`：实测 2026-10-19 22:47 那轮
+                        #    c1b 追 30 天中间洞 6238 个，前 76 处全是"原始层里没有该标识的任何字节"，
+                        #    既烧预算（每单元一次提交 ≈2.4s）又把窗口内该做的事挤掉。
+                        #    ⚠️ **不是丢能力**：洞的补法 = 把窗口一起放开（两步同窗口）——
+                        #    `--raw-only --start <lo> --end <hi>` 落层 → `--from-raw` 同窗口入库；
+                        #    下面那行日志把命令原文打出来，且 C3（加密质检）仍在报这些洞，不会被藏。
+                        _todo = (per_symbol_todo_days(days, _by_f.get(f, {}).get(sym),
+                                                      lookback_days=0) if from_raw else
+                                 per_symbol_todo_days(days, _by_f.get(f, {}).get(sym),
+                                                      gaps=_gap_map.get(f, {}).get(sym)))
+                        r = land_kline(con, http, sym, f, _todo, force=force_all)
                         for k in ("ok", "skipped", "failed", "deferred", "rows"):
                             agg[k] += r.get(k, 0)
                 elif ds == "funding":
@@ -2155,9 +2797,17 @@ def main(argv: list) -> int:
                     #    而 `logged_days` 认「该日已闭合且写过 ok」⇒ **账本说完成的那些**
                     #    即使点数是缺的也不会再进 todo。故把它们交 `retry_days` **强制重取**。
                     #    ⚠️ 今天（UTC）**不进**重取集：当日未走完，点数天然不全（与 C4b 同口径）。
+                    # 🔴 `--from-raw` 同样**不许越过请求窗口**（同 kline 那条，2026-10-19 接线）：
+                    #    点级洞与强制重取都裁到 `[days[0], days[-1]]` 内 —— 窗外那些天的字节
+                    #    `--raw-only` 根本没取，回放只会 `raw_missing`（不是源故障）。
                     _retry = {d: c for d, (c, _w) in _fs_map.items() if d < _fs_today}
+                    if from_raw:
+                        _fs_map = {d: v for d, v in _fs_map.items() if d >= days[0]}
+                        _retry = {d: c for d, c in _retry.items() if d >= days[0]}
                     r = land_funding(con, http, sym,
                                      per_symbol_todo_days(days, _wm.get(sym),
+                                                          lookback_days=(0 if from_raw
+                                                                         else FUNDING_LOOKBACK_DAYS),
                                                           gaps=list(_fs_map)),
                                      force=force_all, retry_days=_retry)
                     for k in ("ok", "skipped", "failed", "deferred", "rows"):
@@ -2195,8 +2845,27 @@ def main(argv: list) -> int:
     }
     if http.raw_failed:
         log(f"⚠️ 原始层写失败 {http.raw_failed} 次（取数未受影响；缺口待门禁/补拉发现）")
+    elif from_raw:
+        _st = http.stats()
+        log(f"原始层回放：{_st['served']} 个分片 / 请求 {_st['calls']} 次（不联网、不落原始层）")
     else:
         log(f"原始层：{http.raw_files} 份文件 / {http.raw_written} 个分片（源原样字节）")
+
+    # `--from-raw` 的**缺原始层点名**：必须显式、可数、可处置（不许"跑完了但少了几段"）
+    if from_raw:
+        summary["from_raw"] = http.stats()
+        if http.missing:
+            log(f"✗ 缺原始层 {len(http.missing)} 处（已按 fail 记 import_log；"
+                f"补 `--raw-only` 落这些天的字节后重跑即可）：")
+            for _m in http.missing[:10]:
+                log(f"    - {_m['ident']}：{_m['why']}"
+                    f"（窗口 {_m['startTime']}~{_m['endTime']}）")
+            if len(http.missing) > 10:
+                log(f"    …… 另 {len(http.missing) - 10} 处见 --json 的 from_raw.missing_detail")
+            emit_json(False, summary, code="raw_missing",
+                      msg=f"缺原始层 {len(http.missing)} 处（先跑 --raw-only；不是源侧故障）")
+            notify_backup()
+            return 1
 
     if summary["failed"]:
         log(f"完成（有失败）：{summary['failed']} 项失败，见上方 ✗ 行；重跑本命令会自动重做失败项")

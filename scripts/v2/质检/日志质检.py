@@ -733,17 +733,46 @@ def l8_range(root: Path, days: int = 3, max_files=None, judge_days=None) -> dict
 
 # ---------------------------------------------------------------- L9/L10（2026-10-17 分段不可变日志）
 def l9_level(day_max_files: int, limit: int, orphan_n: int) -> str:
-    """L9 档位（纯函数）：单日文件数超限 ⇒ FAIL；有孤儿 `.tmp` ⇒ WARN（可收尾，但要可见）。
+    """L9 档位（纯函数，**旧口径，2026-10-17**）：单日文件数超限 ⇒ FAIL；有孤儿 `.tmp` ⇒ WARN。
 
-    为什么判「文件数」：老板 2026-10-17 的口径「小文件既不便于读取也不便于备份，要优雅解决」——
-    单日 3.9k~15.6k 个小文件既拖慢 `stats`（0.75ms/文件）又让快照为 logs 建 2.6 万个硬链接。
-    分段后单日应 ≤20（chain 段 + misc 段 × 8MB 阈值）；超限说明**写侧又退化成一 run 一文件**
-    （`ADATA_LOG_SEGMENT=0` 或回落实现）—— 这正是判据要咬的。
+    ⚠️ 2026-10-19 起**主判据换成比例**（见 `l9_level_ratio`）；本函数保留作"小日子"的绝对地板与
+    自检里的历史回归点（老板 2026-10-17 的口径没被废：单日 3.9k~15.6k 个小文件仍然要红）。
     """
     if limit and day_max_files > limit:
         return "FAIL"
     if orphan_n > 0:
         return "WARN"
+    return "PASS"
+
+
+#: L9 比例口径（2026-10-19 老板拍板改；缺陷单 DEF-20261018-01）：
+#: 「单日段数 ≤20」与「跑一次全量门禁 = 47~61 个子进程各写一段」**结构性冲突** ⇒ 跑两次门禁必红。
+#: 新口径判的是**写侧有没有退化**（一 run 一文件），而不是"今天并发多不多"：
+#:   · 已封口段 / run 数 ≤ 0.2（= 每 5 次运行最多 1 个段）；且
+#:   · 当日新增文件总数 ≤ run 数 × 1.2（部分退化 = 一半段一半单文件，靠这条抓）；
+#:   · 段数 ≤ 20 的小日子不判比例（分母太小，噪声大 —— 绝对地板仍由 `l9_level` 管）。
+L9_SEG_PER_RUN = 0.2
+L9_NONSEG_PER_RUN = 0.1
+
+
+def l9_level_ratio(sealed: int, nonseg: int, runs: int, floor: int = L9_MAX_FILES_PER_DAY) -> str:
+    """L9 档位（纯函数，**2026-10-19 比例口径**）：判"写侧是否退化"，不判"今天忙不忙"。
+
+    · 段/文件都不过 `floor`（缺省 20）⇒ 不看比例（小日子的分母太小，噪声大）；
+    · 已封口段 > max(floor, runs×0.2) ⇒ FAIL（**封口太碎**：段比 run 还密）；
+    · **非段文件**（旧布局 `<run_id>.jsonl`，即"一 run 一文件"的形态）> max(5, runs×0.1) ⇒ FAIL；
+    · 否则 PASS。
+
+    为什么"非段文件"才是退化信号：新写侧一个 run 只往段里追加，**不产生**独立 run 文件；
+    一旦退回旧布局，文件数就会追平 run 数（比值 1.0），而 `non_seg/runs` 从 0 直接跳到 ~1。
+    负例化身：把 `非段文件` 数改成 `runs` ⇒ 第一条判红（自检里有这条用例）。
+    """
+    if runs <= 0:                       # 没有 run（空目录）：只有文件即为异常
+        return "PASS" if (sealed + nonseg) <= floor else "FAIL"
+    allowed_seg = max(floor, int(runs * L9_SEG_PER_RUN) + 1)
+    allowed_nonseg = max(5, int(runs * L9_NONSEG_PER_RUN) + 1)
+    if sealed > allowed_seg or nonseg > allowed_nonseg:
+        return "FAIL"
     return "PASS"
 
 
@@ -780,7 +809,8 @@ def l9_scope_day(d: Path) -> dict:
     拿「当天总文件数 ≤20」去判它们就是假红（假红会训练人忽略告警）。而「迁移后新增」
     是可机械计算、且**不放过退化**的口径：写侧一旦退回一 run 一文件，迁移后新增就会爆。
     """
-    out = {"day": d.name, "total": 0, "legacy": 0, "fresh": 0, "segs": 0, "t0": None}
+    out = {"day": d.name, "total": 0, "legacy": 0, "fresh": 0, "segs": 0, "t0": None,
+           "sealed": 0, "tmp": 0, "nonseg": 0}
     try:
         files = [x for x in d.iterdir() if x.is_file() and x.name != "README.md"]
     except Exception:                                            # noqa: BLE001
@@ -803,17 +833,38 @@ def l9_scope_day(d: Path) -> dict:
         except Exception:                                        # noqa: BLE001
             pass
     out["fresh"] = out["total"] - out["legacy"]
+    # 比例口径（2026-10-19）要分开三类：**已封口段**（稳定、进判据）/ **在写 .tmp**（≈ 并发写方数、不进判据）/
+    #   **非段文件**（旧布局 `<run_id>.jsonl` ⇒ "一 run 一文件"退化的直接证据）。
+    for x in files:
+        try:
+            if x.stat().st_mtime < out["t0"]:
+                continue
+        except Exception:                                        # noqa: BLE001
+            continue
+        if x.name.endswith(SEGMOD.SEG_TMP_SUFFIX):
+            out["tmp"] += 1
+        elif SEGMOD.SEG_NAME_RE.match(x.name):
+            out["sealed"] += 1
+        else:
+            out["nonseg"] += 1
     return out
 
 
 def l9_segments(root: Path, days: int = 3, st: dict = None) -> list:
-    """L9 分段与文件数：**判「新格式生效的那一天」迁移后新增的文件数** + 孤儿 `.tmp` 点名。
+    """L9 分段与文件数：**判「写侧有没有退化成一 run 一文件」**（2026-10-19 改比例口径）。
 
-    档位（纯函数见 `l9_level`）：
+    档位（纯函数见 `l9_level_ratio`；旧绝对地板 `l9_level` 仍管小日子）：
       · `ADATA_LOG_SEGMENT=0`（逃生门被显式打开）⇒ **FAIL**；
-      · 窗口内**没有任何段文件**、而最新日有日志 ⇒ **FAIL**（新写侧没生效 —— 这正是变异自证要红的那条）；
-      · 有段的日子：迁移后新增 > 上限 ⇒ **FAIL**；
+      · 窗口内**没有任何段文件**、而最新日有日志 ⇒ **FAIL**（新写侧没生效 —— 变异自证要红的那条）；
+      · 每天：`已封口段 > max(20, run数×0.2)` 或 `当日新增文件 > max(20, run数×1.2)` ⇒ **FAIL**；
       · 孤儿 `.tmp`（>6h 没人写也没封口）⇒ WARN（可 `日志.py seal` 收尾，但要可见）。
+
+    🔴 为什么要改（缺陷单 DEF-20261018-01，老板 2026-10-19 拍板 A）：
+      「单日 ≤20」是拍在**段**上的绝对阈值，而跑一次全量门禁就有 47~61 个子进程各写一段
+      （2026-10-19 实测 63），⇒ 跑两次门禁那天**必红**；红的理由与"写侧退化"无关，纯噪声。
+      新口径把**在写段**排除（它 ≈ 并发写方数，由 sweep 收），只判**已封口段**，并除以**当日 run 数**：
+      真正要抓的"一 run 一文件"会让 `文件数/run数 → 1.0`（新口径下 1.2 倍即红），
+      而"今天跑了很多子进程"只抬高分母 ⇒ 不误红。
     """
     try:
         limit = int(os.environ.get(ENV_L9_MAX_FILES) or L9_MAX_FILES_PER_DAY)
@@ -824,14 +875,24 @@ def l9_segments(root: Path, days: int = 3, st: dict = None) -> list:
                 key=lambda p: p.name, reverse=True)[: max(1, days)] if root.is_dir() else []
     per_day = {p.name: l9_scope_day(p) for p in dd}
     in_scope = [k for k, v in per_day.items() if v["segs"]]
-    # 人读行**分开报两个数**（独立验收 ③）：已封口 / 在写 —— 一眼分清「并发多」还是「文件数失控」
+    # 当日 run 数：`scan` 已按 run_id 聚合过（`run_days`：run_id → 所在日集合）⇒ 直接数分母。
+    runs_of: dict = {}
+    for _rid, _ds in (st.get("run_days") or {}).items():
+        for _d in _ds:
+            runs_of[_d] = runs_of.get(_d, 0) + 1
+    # 人读行**分开报三个数**：已封口 / 在写 / run 数 —— 一眼分清「并发多」还是「文件数失控」
     _tmp_n = st.get("tmp_files", 0)
-    ln = [("L9 分段与文件数：窗口 %d 天｜迁移后新增最多 %s，上限 %d"
-           "｜**已封口段 %d 个 / 在写段 %d 个**（在写 ≈ 并发写方数，由 sweep 收）"
-           "｜未迁移遗留 %d 个文件（历史目录不改，不参与判分）")
-          % (days, max([per_day[k]["fresh"] for k in in_scope], default=0), limit,
-             max(0, st.get("seg_files", 0) - _tmp_n), _tmp_n,
-             sum(v["legacy"] for v in per_day.values()))]
+    _worst = max(in_scope, key=lambda k: per_day[k]["sealed"], default="")
+    _ratio_txt = ("｜最多一天：%s 已封口 %d 段 / %d run = %.2f 段/run"
+                  % (_worst, per_day[_worst]["sealed"], runs_of.get(_worst, 0),
+                     per_day[_worst]["sealed"] / max(1, runs_of.get(_worst, 0)))) if _worst else ""
+    ln = [("L9 分段与文件数：窗口 %d 天｜**已封口段 / run ≤ %.1f 即合格**"
+           "（旧绝对地板 %d 段只对小日子生效）"
+           "｜已封口段合计 %d 个 / 在写段 %d 个（在写 ≈ 并发写方数，由 sweep 收）"
+           "｜未迁移遗留 %d 个文件（历史目录不改，不参与判分）%s")
+          % (days, L9_SEG_PER_RUN, limit,
+             sum(v["sealed"] for v in per_day.values()), _tmp_n,
+             sum(v["legacy"] for v in per_day.values()), _ratio_txt)]
     enabled = LOGMOD.segment_enabled()
     v = "PASS"
     if not enabled:
@@ -841,15 +902,21 @@ def l9_segments(root: Path, days: int = 3, st: dict = None) -> list:
         v = "FAIL"
         ln.append("L9 ✗ 窗口内**没有任何段文件**、却有日志 ⇒ 新写侧没生效（写侧改动被回退 / 二进制未重建）")
     else:
-        bad = [k for k in in_scope if per_day[k]["fresh"] > limit]
+        bad = []
+        for k in in_scope:
+            lv = l9_level_ratio(per_day[k]["sealed"], per_day[k]["nonseg"], runs_of.get(k, 0), limit)
+            if lv == "FAIL":
+                bad.append((k, per_day[k]["sealed"], per_day[k]["nonseg"], runs_of.get(k, 0)))
         if bad:
             v = "FAIL"
-            ln.append("L9 ✗ 迁移后新增超上限（%s）⇒ 写侧在退化：%s"
-                      % (limit, "，".join("%s=%d" % (k, per_day[k]["fresh"]) for k in bad[:5])))
+            ln.append("L9 ✗ 写侧在退化（已封口段/run > %.1f 或 非段文件/run > %.1f）：%s"
+                      % (L9_SEG_PER_RUN, L9_NONSEG_PER_RUN,
+                         "，".join("%s=封口%d/非段%d/run%d" % b for b in bad[:5])))
         else:
-            ln.append("L9 ✓ 迁移后新增在界内（%s）"
-                      % "，".join("%s=%d 个（遗留 %d）" % (k, per_day[k]["fresh"], per_day[k]["legacy"])
-                                   for k in sorted(in_scope)[:7] or sorted(per_day)[:7]))
+            ln.append("L9 ✓ 比例在界内（%s）"
+                      % "，".join("%s=封口%d/非段%d/run%d"
+                                  % (k, per_day[k]["sealed"], per_day[k]["nonseg"], runs_of.get(k, 0))
+                                  for k in sorted(in_scope)[:7] or sorted(per_day)[:7]))
     # 合并中转站的残留也要点名（合并 claim 过来但又没并成 = 卡在那里；>6h 才算孤儿）
     try:
         stage_root = root / LOGMOD.MERGE_DIRNAME
@@ -1349,6 +1416,20 @@ def self_test() -> int:
             encoding="utf-8")
         check("正例 L9 扫描器：全段的一天（3 个文件）应 PASS",
               verdict(run_checks(segroot, days=1, adopted=[], with_runtime=False), "L9") == "PASS")
+        # 🔴 2026-10-19（老板拍板 A；DEF-20261018-01）：**比例口径**必须能红也能绿。
+        #    负例化身：① 把 `non_seg` 换成 `runs`（= 一 run 一文件）⇒ 必须 FAIL；
+        #              ② 把已封口段设计成 runs×0.3（比 run 还密）⇒ 必须 FAIL；
+        #              ③ 小日子（段 ≤20）不许因比例被判红。
+        check("负例 L9 比例：一 run 一文件（非段文件=runs）必须 FAIL",
+              l9_level_ratio(0, 1000, 1000) == "FAIL", l9_level_ratio(0, 1000, 1000))
+        check("负例 L9 比例：封口比 run 还密（段=runs×0.3）必须 FAIL",
+              l9_level_ratio(300, 0, 1000) == "FAIL", l9_level_ratio(300, 0, 1000))
+        check("正例 L9 比例：忙的一天（段 13 / 非段 0 / run 150）应 PASS（旧口径 20/天 会误红）",
+              l9_level_ratio(13, 0, 150) == "PASS", l9_level_ratio(13, 0, 150))
+        check("正例 L9 比例：小日子（段 3 / 非段 0 / run 1）应 PASS（地板管小分母）",
+              l9_level_ratio(3, 0, 1) == "PASS", l9_level_ratio(3, 0, 1))
+        check("负例 L9 比例：半退化（非段文件 = runs×0.2）也必须 FAIL",
+              l9_level_ratio(10, 200, 1000) == "FAIL", l9_level_ratio(10, 200, 1000))
         check("正例 L10 扫描器：指纹与内容一致应 PASS",
               verdict(run_checks(segroot, days=1, adopted=[], with_runtime=False), "L10") == "PASS")
         # 变异（独立验收 ①）：把整份指纹台账移走 ⇒ L10 必须**判红**（旧口径只 WARN ⇒ rc=0 = 抹红通道）

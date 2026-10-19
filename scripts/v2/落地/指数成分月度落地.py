@@ -229,6 +229,20 @@ _LOG = _日志setup("指数成分月度落地")
 
 
 def main():
+    # 🔴 **退役守卫（2026-10-19，缺陷单 DEF-20261019-04 收尾批）**
+    #    ① 它是 **tushare 死通道**（官方 40101 / 自建代理 token 已过期）⇒ 一行也取不到；
+    #    ② 它**不在任何执行链**（`日更机械.py` 步骤表零命中；月度成分由
+    #       `中证成分区间重建.py` / `中证调样公告落地.py` 走免费源维护）；
+    #    ③ 缺口在**判据层面是隐形的**：它直接写 `ducklake_pools.index_weight_monthly`（149,998 行）
+    #       却**零源字节**，而 `原始层规则.RULES` 里根本没有 `pools.*` 规则 ⇒ 门禁/原始层质检
+    #       结构上看不见它（与 2026-10-14「声明了域、规则表全空 ⇒ 一路 PASS」同型假绿）。
+    #    ⇒ 默认拒绝执行（rc=2）；确要按旧口径跑加 `--force-legacy`。
+    #    ⚠️ `-h/--help` 放行（CLI 契约：--help 必须 rc=0）。
+    if "--force-legacy" not in sys.argv and not any(x in sys.argv for x in ("-h", "--help")):
+        print("bad_args: 本脚本已退役（2026-10-19）—— tushare 死通道 + 直接写 pools lake 却零原始层。"
+              "指数成分请用 落地\\中证成分区间重建.py / 落地\\中证调样公告落地.py；"
+              "确要按旧口径跑，加 --force-legacy", flush=True)
+        return 2
     ap = argparse.ArgumentParser()
     ap.add_argument("--index", nargs="+", default=["000906.SH"], help="指数代码(缺省中证800)")
     ap.add_argument("--full", action="store_true", help="全量重拉(替换该指数全部月份)")
@@ -266,4 +280,6 @@ def main():
 
 
 if __name__ == "__main__":
-    _LOG.run(main)
+    # 🔴 `sys.exit(...)` 不能省（2026-10-19 实测）：原写法 `_LOG.run(main)` **丢掉 main 的返回值**
+    #    ⇒ 退出码恒 0（含退役守卫的 rc=2 与真失败的 rc=1），调用方看不见结论。
+    sys.exit(_LOG.run(main))

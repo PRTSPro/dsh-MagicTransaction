@@ -556,6 +556,22 @@ def cover_hit(domain: str, day: str, ident: str, rule: dict) -> dict | None:
     i0 = _bisect.bisect_left(days, lo_d) if lo_d else 0
     i1 = _bisect.bisect_right(days, hi_d) if hi_d else len(days)
     window = [d for d in days[i0:i1] if d != day]
+    # 🔴 2026-10-19 加：**期日目录**（窗口制落地）。回补把"整年窗口"的响应落在
+    #   `<YYYY>-01-01\`（整月窗口 ⇒ `<YYYY-MM>-01\`），而 ±back/fwd 的邻窗够不到 ⇒
+    #   同一批字节被判成"缺"。实测 crypto.kline 36 条（1000000BOBUSDT / PROMPTUSDT /
+    #   PUMPBTCUSDT 的 4h·8h × 6 天）：文件就在 `raw\crypto\2026-01-01\` 里。
+    #   **取证要求不变**（必须解析出覆盖 `day` 的 bar 才算命中）⇒ 这不是放宽，
+    #   是「字节在别处」这条口径补齐了"别处"的定义（邻日 ⊕ 期日）。
+    #   代价：每域多 2 次二分；只在"当日目录没有"的条目上多试 ≤2 个候选（实测 36 条量级）。
+    _y, _m, _dd = day.split("-")
+    period: list[str] = []
+    for _extra in (f"{_y}-01-01", f"{_y}-{_m}-01"):
+        if _extra == day or _extra in window:
+            continue
+        _j = _bisect.bisect_left(days, _extra)
+        if _j < len(days) and days[_j] == _extra:
+            period.append(_extra)
+    window.extend(period)
     cand: list[str] = []
     if "*" in ident:
         pref = ident.split("*")[0]
@@ -580,6 +596,9 @@ def cover_hit(domain: str, day: str, ident: str, rule: dict) -> dict | None:
             kind, cover = got
             if covers_day(cover, day, fut_like=fut_like):
                 return {"dir": d, "ident": n, "evidence": kind,
+                        # `scope`：命中的目录是**邻日**还是**期日**（整年/整月落地目录）——
+                        # 只用于把两种"字节在别处"分开计数，判据与取证完全一样。
+                        "scope": "period" if d in period else "neighbor",
                         "cover": (f"{cover.get('start')}~{cover.get('end')}"
                                   if not cover.get("days") else
                                   f"{min(cover['days'])}~{max(cover['days'])}")}
@@ -684,6 +703,7 @@ def check_rw1(con, ledger: dict) -> dict:
         detail_missing: list[dict] = []
         covered_elsewhere: list[dict] = []
         ev_counts: dict = {}          # 取证方式 → 条数（**全量计数**，不受"例最多 50 条"限制）
+        n_covered_period = 0          # 其中命中目录是**期日**（整年/整月落地目录）的条数
         id_col = r.get("id_col", "symbol")
         id_cols = list(r.get("id_cols") or ([id_col] if id_col else []))
         detail_days: list[str] = []
@@ -729,16 +749,18 @@ def check_rw1(con, ledger: dict) -> dict:
                         hit = RAW.has(domain, d, ident)
                     if hit:
                         continue
-                    # 覆盖语义（老板拍板 (d)）：当日目录没有 ⇒ 找"覆盖这一天"的邻日响应，
+                    # 覆盖语义（老板拍板 (d)）：当日目录没有 ⇒ 找"覆盖这一天"的邻日/**期日**响应，
                     # 且**必须从字节/meta 取证**（`cover_hit` 无证不算命中）。
                     ch = cover_hit(domain, d, ident, r) if r.get("cover_semantics") else None
                     if ch:
                         ev_counts[ch["evidence"]] = ev_counts.get(ch["evidence"], 0) + 1
+                        if ch.get("scope") == "period":
+                            n_covered_period += 1
                         if len(covered_elsewhere) < 50:
                             covered_elsewhere.append({
                                 "date": d, "ident": ident, "bytes_in": ch["dir"],
                                 "file": ch["ident"], "cover": ch["cover"],
-                                "evidence": ch["evidence"]})
+                                "evidence": ch["evidence"], "scope": ch.get("scope")})
                         else:
                             covered_elsewhere.append({"date": d, "ident": ident,
                                                       "bytes_in": ch["dir"]})
@@ -756,6 +778,7 @@ def check_rw1(con, ledger: dict) -> dict:
             # 覆盖语义（(d)）：当日目录没有、但**有据证明**被邻日响应覆盖的条数。
             # 它与 `missing_detail_total` **分开报**：一个是"真缺"，一个是"字节在别处"。
             "covered_elsewhere": len(covered_elsewhere),
+            "covered_period": n_covered_period,
             "covered_elsewhere_examples": covered_elsewhere[:50],
             # 取证方式的全量计数（`bytes` = 真解析过载荷；`meta` = 只有元数据）——
             # ⚠️ 不能从 examples 里数：examples 上限 50 条，会把 2497 条报成 50 条（实测踩到）。
@@ -1332,6 +1355,36 @@ def _self_test() -> int:
                   "OK" if not h_part else "FAIL")
             ok &= not h_part
 
+            # ⑩d **期日目录**（2026-10-19 加，窗口制落地）：整年/整月窗口的响应落在
+            #     `<YYYY>-01-01` / `<YYYY-MM>-01` 目录里 —— 邻窗（±1 天）够不到，旧口径把
+            #     这批**真实存在且覆盖当日**的字节判成"缺"（实测 crypto.kline 36 条）。
+            #     负例化身：把 `cover_hit` 里那段 `period` 候选去掉 ⇒ 本项 FAIL（半死在
+            #     "字节不覆盖 ⇒ 不认"那一半 ⇒ 说明不是"只要目录在就算"）。
+            _y_ = d1[:4]
+            _period_d = f"{_y_}-01-01"
+            # ⚠️ 必须用**窄邻窗**的规则（back/fwd 各 1 天）来测：`_fut_rule` 的 back=0
+            #    ⇒ 它的搜索窗口本来就从最早期目录开始（`i0=0`），期日目录正好落在窗口里
+            #    ⇒ 测不出新路径（实测第一版自检就是这么假绿的：命中了但 scope=neighbor）。
+            _period_rule = dict(_fut_rule, cover_back_days=1, cover_fwd_days=1)
+            RAW.write("fut", _period_d, "SELF4.DCE",
+                      ('/*x*/var _t=([{"d":"%s 09:00:00","c":"1"}]);' % d1).encode("utf-8"))
+            RAW.write("fut", _period_d, "SELF5.DCE",
+                      ('/*x*/var _t=([{"d":"%s 09:00:00","c":"1"}]);'
+                       % _me._shift(d1, -400)).encode("utf-8"))
+            _me._DIR_CACHE.clear()
+            _me._RAWDAYS_CACHE.clear()
+            _me._COVER_CACHE.clear()
+            h_per = _me.cover_hit("fut", d1, "SELF4.DCE", _period_rule)
+            h_per_no = _me.cover_hit("fut", d1, "SELF5.DCE", _period_rule)
+            good10d = (bool(h_per) and h_per.get("scope") == "period"
+                       and h_per.get("dir") == _period_d and h_per.get("evidence") == "bytes"
+                       and not h_per_no)
+            print(f"  ⑩d 期日目录覆盖（{_period_d}\\ 的字节罩住当日 ⇒ 认得 "
+                  f"{bool(h_per)}，scope={(h_per or {}).get('scope')}／期日字节**不**覆盖 ⇒ 不认 "
+                  f"{bool(h_per_no)}）：",
+                  "OK" if good10d else "FAIL（前半=窗口制落地被判成缺；后半=没取证就算齐）")
+            ok &= bool(good10d)
+
             # ⑪ prober 三形态各认一种源的原样字节（认不出必须返回 None，**不猜**）
             _b = (b'[[1791849600000,"1","1","1","1","1"],[1792108799000,"2","2","2","2","2"]]')
             _f = ('var _t=([{"d":"2026-10-16","c":"1"},{"d":"2026-10-16 21:30:00","c":"2"}]);'
@@ -1470,16 +1523,20 @@ def main(argv: list[str]) -> int:
         elif v.get("detail_days_truncated"):
             warns.append(f"RW-1 {name}：细判候选日超过 {DETAIL_DAY_LIMIT} 天已截断"
                          f"（detail_days={v.get('detail_days')}）—— 读数只覆盖最近这批")
-        # 覆盖语义（(d)）：**被邻日响应有据覆盖**的条数列为提示（不是 FAIL、也不是无声通过）——
+        # 覆盖语义（(d)）：**被邻日/期日响应有据覆盖**的条数列为提示（不是 FAIL、也不是无声通过）——
         # 老板 2026-10-18 批准："0 的依据必须是「字节就在邻日目录、覆盖区间对得上」"，
         # 所以这条提示必须把**取证方式**（bytes=真解析过字节 / meta=只有元数据）报出来。
+        # 2026-10-19 扩：候选目录补上**期日目录**（`<YYYY>-01-01` / `<YYYY-MM>-01`，窗口制落地），
+        #   并把命中位置分开计数（`covered_period`）—— 取证要求没变，变的是"别处"的范围。
         if v.get("covered_elsewhere"):
             ev = v.get("covered_evidence") or {}
             warn_ev = ("bytes" if set(ev) == {"bytes"} else
                        "meta" if set(ev) == {"meta"} else str(ev))
             warns.append(
-                f"RW-1 {name}：{v['covered_elsewhere']} 个 (交易日 × 标识) 的字节**在邻日目录**、"
-                f"覆盖区间对得上（取证 {warn_ev}）—— 不算缺；例："
+                f"RW-1 {name}：{v['covered_elsewhere']} 个 (交易日 × 标识) 的字节**在邻日/期日目录**、"
+                f"覆盖区间对得上（取证 {warn_ev}"
+                + (f"；其中 **{v['covered_period']} 个落在期日目录**" if v.get("covered_period") else "")
+                + "）—— 不算缺；例："
                 f"{[(x.get('date'), x.get('ident'), x.get('bytes_in')) for x in (v.get('covered_elsewhere_examples') or [])[:2]]}")
     for dom, v in rw2.items():
         if v.get("bad"):
@@ -1528,6 +1585,7 @@ def main(argv: list[str]) -> int:
     n_bad = sum(len(v.get("bad", [])) for v in rw2.values())
     n_checked = sum(v.get("checked", 0) for v in rw2.values())
     n_covered = sum(int(v.get("covered_elsewhere") or 0) for v in rw1.values())
+    n_covered_period = sum(int(v.get("covered_period") or 0) for v in rw1.values())
     ev_total: dict = {}
     for v in rw1.values():
         for k, n in (v.get("covered_evidence") or {}).items():
@@ -1627,7 +1685,9 @@ def main(argv: list[str]) -> int:
     # 覆盖语义（(d)）的总读数：**摆在这一行**，让"某个域报 0"这件事自解释
     # （否则只看 `missing_detail_total=0` 的人无法区分"文件都在当日目录"与"字节在邻日"）。
     if n_covered or cover_stat["probes"]:
-        print(f"  邻日覆盖（有据）：合计 {n_covered:,} 个｜取证方式 "
+        print(f"  邻日/期日覆盖（有据）：合计 {n_covered:,} 个"
+              + (f"（其中 **期日目录 {n_covered_period} 个**）" if n_covered_period else "")
+              + f"｜取证方式 "
               f"{cover_stat['evidence_total'] or '-'}｜解析载荷 {cover_stat['probes']:,} 份"
               + (f"（**达上限未证 {cover_stat['budget_hit']} 次**）"
                  if cover_stat["budget_hit"] else "")

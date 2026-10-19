@@ -56,8 +56,10 @@ $ST  = E:\A-data\scripts\md_tools\target\release\strategy.exe
 %PY% ...\加密日更.py --symbols "BTCUSDT,ETHUSDT" --freqs "1m,1h,1d" --datasets "kline,funding"
 %PY% ...\加密日更.py --start 2026-09-01 --end 2026-10-02
 %PY% ...\加密日更.py --full                           # 全历史回补（K线/资金费可；统计类受 30 天限制）
+%PY% ...\加密日更.py --raw-only …  /  --from-raw …    # 大规模回补走两阶段（①无锁并行取数+落层 ②单写者回放入库）
 ```
 
+- 🔴 **大规模回补走两阶段**（2026-10-19，DEF-20261019-04）：写锁来自 DuckLake `catalog.db`、原始层**无锁** ⇒ `--raw-only` 可 8 路并行（实测 **9,403 行/s**、写失败 0），`--from-raw` 单写者回放入库；两条命令的 **`--start/--end/--freqs/--datasets` 必须一致**（错配 fail-closed 报"缺原始层"）。细节 → `references\质检与运维.md`「两阶段落地」+ `.agents\docs\加密域数据源与完整性.md` §18
 - 缺省标的 10 只主流 USDT 永续（`--symbols all` = 528 只）；**缺省周期 8 档 `1m,5m,15m,30m,1h,4h,8h,1d`**
   （**4h/8h 2026-10-17 才进缺省集**；1h 是回测默认粒度、2026-10-02 进 —— 同一课：不进缺省集就静默停更）；
   幂等靠 `import_log`：`ok` 跳过、`fail` 重做、**当日（UTC）永远重做**（tail-refresh）→ 失败重跑；收尾自动 `notify_backup()`

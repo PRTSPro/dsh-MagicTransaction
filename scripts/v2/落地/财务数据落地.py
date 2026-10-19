@@ -737,6 +737,17 @@ def arg(name, cast=str):
 
 
 def main():
+    # 🔴 **退役守卫（2026-10-19，缺陷单 DEF-20261019-04 收尾批）**
+    #    ① 它是 **tushare 死通道**（官方 40101 / 自建代理 token 已过期）⇒ 一行也取不到；
+    #    ② 它**不在任何执行链**：财务九表现在由 `财务免费源日更.py`（通达信 gpcw，已落原始层
+    #       `gpcw` 域）→ `财务时点事件落地.py` 供给；`财务指标工厂.py` 再从 lake 派生。
+    #    ③ 它还会 `register_views()` 直接建 biz 视图（绕开派生链）—— 跑一次就改口径。
+    #    ⇒ 默认拒绝执行（rc=2）；确要按旧口径跑加 `--force-legacy`。
+    if "--force-legacy" not in sys.argv:
+        log("bad_args: 本脚本已退役（2026-10-19）—— tushare 死通道且不在任何执行链。"
+            "财务九表请用 落地\\财务免费源日更.py（已落原始层 gpcw）+ 落地\\财务时点事件落地.py；"
+            "确要按旧口径跑，加 --force-legacy")
+        return 2
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     if "--注册视图" in sys.argv:
         register_views()
@@ -776,4 +787,7 @@ if __name__ == "__main__":
     from _cli import guard_argv as _guard_argv
     _guard_argv(_KNOWN_FLAGS, __doc__, value_flags=('--limit', '--表', '--起', '--止'), command='财务数据落地',
                 allow_positional=False)
-    _LOG.run(main)
+    # 🔴 `sys.exit(...)` 不能省（2026-10-19 实测）：原写法 `_LOG.run(main)` **丢掉 main 的返回值**
+    #    ⇒ 无论 main 返回 2（bad_args）还是 1（失败），进程退出码恒 0 —— "退役守卫判 rc=2"这类
+    #    结论**在 shell/编排器眼里根本看不见**（同类盲区：`落地回归.py` 只跑 `--self-test`）。
+    sys.exit(_LOG.run(main))
