@@ -29,7 +29,7 @@ whenToUse: '当用户说「跑回测/回测一下/复现上次 run/重放对拍/
    (当日是否在池,区间取自池库、物化于 sources.py)——下游一行过滤即得逐日成员约束,
    并集仍决定物化代码集;口径与区间 sha 进 `inputs/*.source.json` 与 run.json 的 `pool` 块。
    **`bars="kline"` / `bars_intraday="kline:…"` 已退役 fail fast**(bad_args,文案指向 `bars="lake"`;
-   冻结库 `ducklake_bt` 2026-09-29 删除);快照机制 2026-09-28 退役。全链路 ~203s、内存 4GB 封顶。
+   冻结库 `ducklake_bt` 2026-09-29 删除);快照机制 2026-09-28 退役。全链路 **9~16s**(2026-10-07 实测;旧基线 ~203s 是 2,385 码池存量环境数)、内存 4GB 封顶。
 3. **信号/撮合价格分离(双视图价格纪律)**:引擎 `Bar::exec_open/exec_close` 在 `raw_*` **四列齐备**时
    取原始价,否则回退 `open/close`(= 旧行为,逐位不变);撮合价、**涨跌停两侧判定**、持仓市值、
    positions.mark 全走原始价。**混价拒绝**:`bars` 与 `bars_intraday` 一侧有 raw 一侧没有 → bad_args
@@ -38,7 +38,7 @@ whenToUse: '当用户说「跑回测/回测一下/复现上次 run/重放对拍/
    (2026-09-25 B2 实锤 +52% vs +126%);前复权(÷装配区间末因子)则锚点非 PIT、改区间就改价。
    三口径实测对照与验收断言见 references\数据源.md §6。
 4. **除权除息会计层默认开启**(`apps\strategy_rs\src\ca.rs` + `crates\sim_core\portfolio.rs::Pf::apply_xdxr`):
-   消费 `parquet_v2\xdxr\<年>.parquet`,除权日**开盘前**按除权前股数分红入现金 → 配股(现金不足整笔放弃)
+   消费 `D:\A-data\fact\xdxr\<年>.parquet`(事实层;路径单一来源 `scripts\v2\路径.py`),除权日**开盘前**按除权前股数分红入现金 → 配股(现金不足整笔放弃)
    → 送转;股数与交易所公式同分母 `s2 = s0 × (1 + 送转率 + 配股率)`,成本价按总成本不变摊薄;
    **除权日涨跌停基准改用除权参考价**(10 送 10 当天否则误判跌停)。
    事件表缺失 / 该股无事件 → **静默降级**(行为与改造前逐位一致);`--no-xdxr` 显式关闭。
@@ -52,7 +52,7 @@ whenToUse: '当用户说「跑回测/回测一下/复现上次 run/重放对拍/
    (实锤:涨幅恰 4.00% 门槛处 2.2e-16 差翻转 1 条边沿,经济影响为零也要写清)。
    口径改造轮的**两条低成本断言**:① 前后复权比值常数性(同票 `hfq/raw` 去重后只 1 种值);
    ② 成交价必须落在当日**原始价** `[raw_low, raw_high]` 内。
-   **ETF 域(2026-10-11)**:`bars="etf"` 缺省挂 ETF 事件表 `parquet_v2\etf\etf_ca.parquet`(份额折算/分红,
+   **ETF 域(2026-10-11)**:`bars="etf"` 缺省挂 ETF 事件表 `D:\A-data\fact\etf\etf_ca.parquet`(份额折算/分红,
    `scripts\v2\落地\ETF公司行为.py` 派生、日更后自动重建;`pl["no_xdxr"]` 可关)—— 不挂时实测 8 只组合 10.7 年**少算约 130pct**。
    **基准口径两条别用错(2026-10-11 实测)**:① `benchmarks.pool_equal_weight`/`benchmark_curve.csv` = **窗口内首次成为成员时收盘锚定、等权 buy&hold**
    ⇒ **锚点随窗口变** ⇒ **全窗 run 的曲线不能截段当子窗基准**(实测同一段:全窗截段 +4.2% vs 子窗 run +41.9%),子窗必须跑子窗 run;
@@ -69,13 +69,13 @@ whenToUse: '当用户说「跑回测/回测一下/复现上次 run/重放对拍/
 
 | 入口 | 用途 |
 |:--|:--|
-| **`python -m strategy backtest --strategy F [--pool P] [--start D --end D] [--params JSON] [--json]`**(apps 下执行) | **首选入口(2026-10-07)**：全管线一条命令出九件套;缺省五件套、ind 快照自建 |
-| `run_backtest_pipeline(pl)`(python,**apps 下**执行) | 同上全管线的库内 API(pl 键更全,脚本/研究用) |
+| **`python -m strategy backtest --strategy F [--pool P] [--start D --end D] [--params JSON] [--json]`**(apps 下执行) | **首选入口(2026-10-07)**：全管线一条命令出九件套;缺省五件套、ind 快照自建。库内/脚本走 `run_backtest_pipeline(pl)`(pl 键更全) |
 | `strategy.exe backtest` | 单次撮合(重放对拍/参数实验;decisions 由管线产出);`--xdxr <目录\|parquet>`(默认 `D:\A-data\fact\xdxr`)/ `--no-xdxr` 关闭会计层 |
 | `python -m strategy runs list [策略名]`（apps 下执行） | 产物区检索（Rust 二进制无此子命令） |
 | `python -m strategy study events\|trades` | 研究统计(事件研究 / 成交配对) |
 | **`python -m strategy verify metrics\|significance\|regret\|turnover\|all --run <run目录>`** / **`python -m strategy sweep --spec <spec.json>`** / **`python -m strategy stress --run <run目录>`**(apps 下执行) | **后处理验证集 + 参数寻优(2026-10-11/12,移植自 CHESHI bt/ 与 optimize/,口径本地化)**:verify=扩展指标(Sortino/Calmar/Sterling/盈亏比/连胜连亏)/显著性(符号翻转 p + Bootstrap CI + DW 门)/后悔交易(FIFO + MFE/MAE + 止盈线指引)/换手·持仓·集中度·容量;只读产物+只读 lake 不重跑。sweep=网格→逐参数平坦区/稳定性→推荐**已测值中距平坦区中点最近者**→OOS 只验证(推荐组 vs train 峰顶组对照),产物落 `_sweep/<批次>/`。两者均 `--self-test` 自检 |
-| `python -m strategy returns --bars F --weights F [--price-col close] [--initial 1.0] [--out nav.csv]`（apps 下执行） | **收益率路径 oracle CLI**（2026-09-30 审计 P2-7 补：此前只能 import）:权重 × 后复权收益率 → 净值;因子研究快路径 + 撮合引擎独立验收基准。⚠ 无撮合,不能替代引擎验收 |
+| `python -m strategy returns --bars F --weights F [--price-col close] [--initial 1.0] [--annual-days N] [--out nav.csv]`（apps 下执行） | **收益率路径 oracle CLI**（2026-09-30 审计 P2-7 补：此前只能 import）:权重 × 后复权收益率 → 净值;因子研究快路径 + 撮合引擎独立验收基准。⚠ 无撮合,不能替代引擎验收。🔴 **`--annual-days` 必须与市场匹配**（A 股 244 缺省 / **加密 365**）——加密不传会让夏普差 √(365/244)≈**22%** |
+| **`python -m strategy diagnose --run <run目录> [--bars F] [--top 10] [--json]`**（apps 下执行） | **结果不符合预期的四步归因**（2026-10-11 起）:持仓结构/逐日残差/权益极值/权重结构;只读产物**不重跑**;`--self-test` 自检 |
 
 - 退出码同契约:BadArgs→2 / 业务拒绝→1 / 兜底→3;`--json` envelope schema=1。`returns` 的库实现 = `apps\strategy\returns_oracle.py`（`nav_from_weights()`/`metrics()`）；`snapshot` **已退役**（2026-09-28，存档）。
 
@@ -94,9 +94,9 @@ whenToUse: '当用户说「跑回测/回测一下/复现上次 run/重放对拍/
 | 产物 9 件套 / 基准口径（含**第二基准**日度再平衡）/ run 检索 | references\回测与产物.md §5 |
 | 事件研究 / 成交配对(study) / **结果异常四步归因**（`strategy diagnose`） | references\回测与产物.md §6~§7 |
 | **后处理验证集 + 参数寻优 + 成本压力**（`strategy verify`/`sweep`/`stress`：口径、本地化差异表、平坦区符号回归、成本开关与真引擎重放、移植判据清单） | references\回测与产物.md §8~§11 |
+| **溢写与资源三项 / 加密口径三条**（维持保证金档位 · 强平费 · 资金费结算间隔；`D:\A-data\fact` 迁移后新增） | references\资源与加密口径.md |
 | **契约速查**(pl 键全表/引擎参数/run.json 指纹字段/decisions 契约/size_fraction·prio/常见 bad_args) | references\契约速查.md |
-| 策略文件怎么建/改/迭代(loop/防前视/契约) | 技能 **strategy-dev** |
-| 股票池(选池/区间语义/pit) | 技能 **pool-cli** |
+| 策略文件怎么建/改/迭代(loop/防前视/契约) / 股票池(选池/区间语义/pit) | 技能 **strategy-dev** · **pool-cli** |
 
 ## 3. 高频模板(**一条命令**;全参数与失败处置见 references\)
 

@@ -24,7 +24,7 @@ whenToUse: '当用户说「查查知识库/有没有这条知识/我的仓位纪
 5. **来源四分类必须分开写**（DEC-10）：`[本机实测: 表/SQL]`、`[知识: 卡片 id]`、`[外部: 本地存档 + 抓取时间]`、`[推断]`。
    **联网得到的结论一律 `[外部: …]`**，但**卡片正文不得出现裸 `http(s)://` 链接**（2026-10-10 新规）：
    先把网页/文档抓到 `E:\投资知识库\95-网页存档\`，卡片里只写 `[外部: 标题](95-网页存档/<file>)（抓取 2026-10-10）`；
-   原始 URL 只记在 `95-网页存档/README.md` 索引。抓取不可达（付费墙/403）的不存档，只写「来源名 + 不可达」文字、不放链接。
+   原始 URL 只记在 `95-网页存档/README.md` 索引。**抓取不可达（付费墙/403）⇒ 不写卡，只进 `0-索引\待验证.md`**（铁律 13 / `references\入库规范.md` R11.4；旧写法「写来源名 + 不可达」2026-10-12 起作废）。
    外部结论**不得与本机实测混在一句里**。
 6. **解析必须回显**（DEC-11）：入口是自然语言，`kb advise` 的 `parsed{code,dir,reason,price,stop,hold_days}`
    要**原样回显并请用户纠正**；理解错了当场改，不许默默按自己的理解走。
@@ -84,9 +84,9 @@ $KB  = E:\投资知识库                                            # vault；-
 | search | `md_tools kb search TEXT [--level decide|inform] [--tag T] [--limit N] [--vault DIR] [--json]` | **`--limit` 缺省 8**；TEXT 可多段（空格拼接）；无 `--json` 时人读表 |
 | find | `md_tools kb find PATTERN [--glob] [--fm] [--path-only] [--case] [--level L] [--tag T] [--context N] [--limit N] [--vault DIR] [--json]` | **grep 优先通道**：逐行**字面**匹配；**空格分词 = AND**；缺省只搜正文（`--fm` 含 frontmatter、`--path-only` 只认路径即标题/日期/机构）；输出**绝对路径 + 绝对行号 + 行窗**（`--context` 缺省 2），可直接喂 `read` 的 offset。⚠️ `--glob` 是**布尔开关**（不带值）；`--json` 给 `files[]{rel,path,path_hit,lines[]}`，未命中 **rc=1**（2026-10-08 审查 KB-3 补齐） |
 | decide | `md_tools kb decide --date D --code C [--seq N] (--did|--not) [--why T] [--force] [--vault DIR] [--json]` | **回填决定**。只对已存在的建议台账回填（否则 rc=1 拒，不造孤儿记录）；已存在决定**默认拒绝覆盖**（`--force` 才改）；未填原因写成「（未说明）」而不是留空 |
-| advise | `md_tools kb advise --code C --dir long|short|watch [--reason R] [--price P] [--stop S] [--hold-days N] [--asof YYYYMMDD] [--with-baserate] [--vault DIR] [--json]` | `--code`/`--dir` **必填**（其余可空）；骨架 `parsed/verdict/as_of/market/baserate/rules/evidence/informs/disconfirm/provenance`，**缺字段=bug** |
-| log | `md_tools kb log [--days N] [--json]` | 台账清单（只读文件、**不连库**）；task-1 交付 |
-| review | `md_tools kb review [--days N] [--json]` | D+1/D+5/D+20 复查（只读 biz）；到期判定 = 卡里基准日 + 交易日历，**不读系统时钟**（可复现） |
+| advise | `md_tools kb advise --code C --dir long|short|watch [--reason R] [--price P] [--stop S] [--hold-days N] [--asof YYYYMMDD] [--with-baserate] [--batch FILE.json] [--vault DIR] [--json]` | `--code`/`--dir` **必填**（其余可空）；骨架 `parsed/verdict/as_of/market/baserate/rules/evidence/informs/disconfirm/provenance`，**缺字段=bug**。`--batch FILE.json` = 批量裁决（**契约 A：任一被拒则 rc=1**） |
+| log / review | `md_tools kb log [--days N] [--json]`（台账清单，只读文件**不连库**）· `md_tools kb review [--days N] [--json]`（D+1/D+5/D+20 复查，只读 biz；到期 = 卡内基准日 + 交易日历，**不读系统时钟**，可复现） |
+| self-check | `md_tools kb self-check [--json]` | **9 项诚实性保证**跑真库真数据；**SKIP ≠ 通过**（缺样本未被真数据检验）；任一 FAIL ⇒ rc=1 |
 
 - 退出码与全仓同源：`0` 成功 ｜ `1` **reject（触及底线，禁止放行）** ｜ `2` bad_args ｜ `3` 内部错误。
 - `advise` 命中底线集即 `verdict=reject` 且 **rc=1**（如 `BASE-01` 止损在现价反向侧、`BASE-02` 数据不新鲜）——

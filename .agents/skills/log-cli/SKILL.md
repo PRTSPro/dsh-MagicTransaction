@@ -1,7 +1,7 @@
 ---
 name: log-cli
-description: A-data 统一日志系统驱动手册(E:\A-data)：JSONL 契约/字段/目录布局、人读与落盘双 sink、接入配方(Python setup/tee/_common 桥接、Rust adata_log)、查询 CLI(日志.py list/tail/stats/grep/prune)、门禁「日志域质检」L1~L7 判读与排障；另含回看模块(回看.py：会话归档+操作台账+四维度复盘)与每日复盘(复盘.py：分开发/生产两模式证据包 + 改进台账闭环 + 门禁「复盘域」)。本技能应在用户要求"查日志/看日志/这次日更跑到哪了/为什么失败/有没有报错/rc 几/多久/日志怎么接/给脚本加日志/日志格式是什么/日志太大/清理日志/保留多久/prune/未收尾是什么/崩溃了吗/日志质检不过/日志域红/run_id 怎么串/chain_id"时使用,或提到 logs 目录、日志.py、adata_log、run.start、run.finish、run.abort、ADATA_LOG、JSONL 记录、每日复盘/改进台账/复盘域时使用。数据层日更本身走 data-cli;备份与快照走 backup-cli;文档同步走 doc-sync。
-whenToUse: "当用户说「查日志/看日志/今天日更跑到哪一步/为什么失败/rc 几/耗时多少/日志怎么接/日志太大/清日志/日志质检红/未收尾」,或 Agent 要排查无人值守日更与质检的历史运行、给新脚本接统一日志、读 logs 目录下的 JSONL 记录时。"
+description: A-data 统一日志系统驱动手册(E:\A-data)：JSONL 契约/字段/目录布局、人读与落盘双 sink、接入配方(Python setup/tee/_common 桥接、Rust adata_log)、查询 CLI(日志.py list/tail/stats/grep/prune)、门禁「日志域质检」L1~L7 判读与排障；另含回看模块(回看.py：会话归档+操作台账+四维度复盘)与每日复盘(复盘.py：分开发/生产两模式证据包 + 改进台账闭环 + 门禁「复盘域」)。本技能应在用户要求"查日志/看日志/这次日更跑到哪了/为什么失败/有没有报错/rc 几/多久/日志怎么接/给脚本加日志/日志格式是什么/日志太大/清理日志/保留多久/prune/未收尾是什么/崩溃了吗/日志质检不过/日志域红/run_id 怎么串/chain_id"时使用,或提到 logs 目录、日志.py、adata_log、run.start、run.finish、run.abort、ADATA_LOG、JSONL 记录、每日复盘/改进台账/复盘域时使用。
+whenToUse: '当用户说「查日志/看日志/今天日更跑到哪一步/为什么失败/rc 几/耗时多少/日志怎么接/日志太大/清日志/日志质检红/未收尾」,或 Agent 要排查无人值守日更与质检的历史运行、给新脚本接统一日志、读 logs 目录下的 JSONL 记录时。'
 ---
 
 # A-data 统一日志系统（log-cli）

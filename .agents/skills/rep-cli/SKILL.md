@@ -1,6 +1,6 @@
 ---
 name: 'rep-cli'
-description: 'A-data 研报域(E:\A-data，ducklake_rep)驱动手册：当天全市场研报的拉取、PDF→Markdown 存档、结构化汇总与质检。'
+description: 'A-data 研报域(E:\A-data，ducklake_rep)驱动手册：当天全市场研报的拉取、PDF→Markdown 存档、结构化汇总与质检。本技能应在用户要求"拉今天的研报/更新研报库/研报日更"、"查研报/查某天的研报/某只票的研报/某机构研报/行业研报"、"研报正文/markdown 存档在哪"、"研报汇总/今天有什么研报/评级变动/目标价/EPS 预测调整/主题热度"、"研报库状态/研报质检不过"，或提到 ducklake_rep、rep_master、rep_md、rep_sum、研报日更.py、研报汇总.py、研报质检.py、md_tools rep、东财 reportapi、infoCode 时使用。行情/日更主链走 data-cli；公告走 ann-cli。'
 whenToUse: '用户要求"拉今天的研报/更新研报库/研报日更"、"查研报/查某天的研报/某只票的研报/某机构研报/行业研报"、"研报正文/markdown 存档在哪"、"研报汇总/今天有什么研报/评级变动/目标价/EPS 预测调整/主题热度"、"研报库状态/研报质检不过"，或提到 ducklake_rep、rep_master、rep_md、rep_sum、研报日更.py、研报汇总.py、研报质检.py、md_tools rep、东财 reportapi、infoCode 时使用。行情/日更主链走 data-cli；公告走 ann-cli；知识库(投研台)走 investment-desk。'
 ---
 
@@ -8,6 +8,8 @@ whenToUse: '用户要求"拉今天的研报/更新研报库/研报日更"、"查
 
 **一句话**：东财研报中心按日**全市场**枚举 → 元数据进 `ducklake_rep`，正文 PDF 抽成 markdown 存
 `rep_md\`，再算 5 张派生表 + 出 `rep_sum\<日期>.md`（读一天研报的入口）。独立成域，与 A 股行情/公告/财务解耦。
+
+> **口径正本** → `.agents\docs\研报系统.md`（东财枚举口径 / PDF→markdown / 5 派生表 / R1~R8 判据）。
 
 ## 铁律（先看这 7 条）
 
@@ -30,7 +32,7 @@ whenToUse: '用户要求"拉今天的研报/更新研报库/研报日更"、"查
 | `研报汇总.py --verify --date D` / `--status` | 派生 vs 重算逐值对拍 / 派生覆盖 | — |
 | `%PY% scripts\v2\质检\研报质检.py [--json] [--online --limit 3]` | R1~R8（离线秒级） | `verdict/checks/failed/notes` |
 | `md_tools rep status|query|summary|find` | Rust 面：状态 / 查 / 读汇总 / 关键词 | `md_tools rep --help` |
-| `md_tools status` 第 10 节 `rep` | 只报不判（研报按发布日推进，周末/假期本就 0 篇） | — |
+| `md_tools status` 的 `rep` 节 | 只报不判（研报按发布日推进，周末/假期本就 0 篇） | — |
 
 ## 数据与文件布局
 
@@ -52,7 +54,7 @@ whenToUse: '用户要求"拉今天的研报/更新研报库/研报日更"、"查
 - **读一天**：先看 `rep_sum\<日期>.md`（概览/机构榜/行业热度/评级变动/EPS 调整/主题），需要原文再进 `rep_md\<年>\<日期>\_index.md` 点单篇。
 - **单票/单机构**：`md_tools rep query --code 600176` / `--org 中银证券` / `--rating-dir 上调 --json`。
 - **关键词**：`md_tools rep find --keyword 机器人`（标题/名称/机构/代码）。
-- **日常自动化**：DSH 定时任务「研报域日更 22:40」（独立于 17:30 主任务）跑同一三连；改了步骤/路径要同步该任务提示词。
+- **日常自动化**：Windows 计划任务「A-data 研报机械」= `日更机械.py --phase research`，**22:40**（独立于 17:00 主链）；改步骤/路径要同步 `日更机械.py` 的 STEPS 与 `日更自动化体检.py` 的 `EXPECT_WIN_TASKS`。
 
 ## 判读表（红了怎么办）
 

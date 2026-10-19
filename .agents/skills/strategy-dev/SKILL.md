@@ -33,7 +33,7 @@ whenToUse: '当用户说「写个策略/改策略/迭代策略/新策略上机/�
 6. **策略内禁止逐事件全表操作**:单标的序列用 `ctx.code_bars(code)`(零拷贝切片)、单点取值用
    `ctx.field(...)`(段内二分);旧式"每事件 filter/copy 全表"是单轮数百秒级性能事故源。
    资源与性能纪律见 AGENTS.md 硬约束 8。
-7. **消费查询直连 lake,不再有镜像层**（**在役 9 库**全 lake:biz/fin/idx/pools/ind/crypto/ann;crypto 2026-10-02、ann 2026-10-05 加入;
+7. **消费查询直连 lake,不再有镜像层**（**在役 9 库**全 lake:biz/fin/idx/pools/ind/crypto/ann/rep/fut;crypto 2026-10-02、ann 2026-10-05 加入;
    `bt` 注册项暂留、目录已删）:读行情/指标一律走
    `scripts\v2\lakedb.py` 的 `lake_attach`（biz/ind/… ）或 `apps\strategy\dblink.py`，
    **`mirror\minute_v2.duckdb` 与 `mirror\indicators.duckdb` 都已退役**（原日更 ⑨b `md_tools mirror --verify`
@@ -45,7 +45,7 @@ whenToUse: '当用户说「写个策略/改策略/迭代策略/新策略上机/�
    （业务层现场装配**双视图**:`open/high/low/close`=后复权做信号与指标、`raw_open/raw_high/raw_low/raw_close`
    （+别名 `close_raw`）=原始价做撮合/涨跌停/手数/资金，无 f_end 缩放；预热起点写 `CONFIG["bars_start"]`,
    衍生列走 `CONFIG["fin_sql"]` 视图 SQL,挂载与事件表新鲜度由 `apps\strategy\dblink.py` 守门）;
-   `"lake2"` 为等价历史别名;**除权除息会计层默认开启**（消费 `parquet_v2\xdxr\`,`--no-xdxr` 关闭）;
+   `"lake2"` 为等价历史别名;**除权除息会计层默认开启**（消费 `D:\A-data\fact\xdxr\`,`--no-xdxr` 关闭）;
    分钟级用 `bars_intraday="lake[:5min|:15min|:30min]"`（缺省 5min,2009-01-05 起）。
    **`bars="kline"` / 冻结库 `ducklake_bt` 已退役**（2026-09-29,fail fast）;快照机制退役,
    旧 pe_gap 快照链路仅存档。事件表过期会在消费时报错并给出重建命令,**禁止绕过水位检查**。
@@ -96,9 +96,9 @@ python -m strategy loop journal --work <dir> [--since-seq N] [--json]
 | 新策略从零到回测(七步工作流) | references\策略开发循环.md §2 |
 | 写策略信号(单条件/滞回状态机/事件驱动形态库) | references\策略开发循环.md §3 |
 | 策略文件契约(CONFIG/REQUIRES)与 ctx API 速查 | references\策略开发循环.md §4 |
-| **契约速查**(CONFIG 全键/signals·decide·manage 契约/ctx 原语表/pl 键/口径正本索引) | references\契约速查.md |
+| **契约速查**(CONFIG 全键/signals·decide·manage 契约/ctx 原语表/口径正本索引) | references\契约速查.md |
 | 审阅门语义/回测步口径/卡住处置 | references\策略开发循环.md §1 |
-| 策略性能与刀锋纪律 / **六道闸上线体检**（`python -m strategy gates --strategy F`，缺闸/空实测/机械判据都红） | references\策略开发循环.md §5 |
+| 策略性能与刀锋纪律 / **六道闸上线体检**（`python -m strategy gates --strategy F`，缺闸/空实测/机械判据都红） | 性能 → references\策略开发循环.md §5；**闸 0~6 判据与台账格式 → `apps\strategy\gates.py` 头部 + `.agents\docs\因子系统.md` §18** |
 | 回测怎么跑/复现/产物解读/数据源 | 技能 **backtest-cli** |
 | 股票池(pool:/csv: 与区间语义) | 技能 **pool-cli** |
 | 行情/指标/财务数据本身 | 技能 **data-cli** |
@@ -108,7 +108,7 @@ python -m strategy loop journal --work <dir> [--since-seq N] [--json]
 - 退出码映射 `BadArgs→2 / StrategyError→1 / 兜底→3`,envelope 照抄 `apps\strategy\cli.py`
   的 `_ok()/_err()` 不改 schema;**口径变更(费用/舍入/撮合规则)必须走 `crates\sim_core`**
   (sim_train_rs 与 strategy_rs 共用,防口径分裂),两侧 golden 互验后才能动引擎;改完四环必过。
-- 任何策略层代码改动后:跑 `apps\strategy\tests\run_all.py`(总入口,**12 套件**（例数以 run_all 实跑汇总为准;
+- 任何策略层代码改动后:跑 `apps\strategy\tests\run_all.py`(总入口,**22 套件**（例数以 run_all 实跑汇总为准;
   2026-10-10 起含 etf_source / etf_factor_parity）;
   退出码 0/1 可直接作门禁)。
   ⚠ 2026-10-01 起才有总入口 —— 此前只跑 `run_tests.py`(26 例),另四个文件长期无人跑,

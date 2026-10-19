@@ -1,6 +1,7 @@
 ---
 name: 'fut-cli'
-description: 'A-data 期货域(E:\A-data，ducklake_fut)驱动手册：国内 5+1 家交易所的 1 分钟/多周期 K 线落地与查询，夜盘归下一交易日的口径，1 万元档品种筛选，以及**期货回测**（装配器 → `strategy backtest --market fut` → 五件套）。本技能应在用户要求"跑期货日更/拉期货数据/期货数据更新了吗"、"查期货行情/查甲醇/查螺纹/查某合约"、"1 万元能做什么品种/期货保证金多少/这个品种做得起吗"、"期货主力合约是哪个/换月"、"跑期货回测/期货策略/甲醇螺纹回测/期货撮合/保证金够不够/强平"、"期货数据质检/fut 库"，或提到 期货日更.py、期货规则.py、期货质检.py、_futsrc.py、ducklake_fut、fut_kline、MA0.CZCE、trading_day、engine_fut、--market fut、--specs、fut_trend_ma、size_fraction 时使用。A 股数据与日更走 data-cli；加密走 crypto-cli；策略文件怎么写的规范走 strategy-dev/backtest-cli。'
+description: 'A-data 期货域(E:\A-data，ducklake_fut)驱动手册：国内 5+1 家交易所的 1 分钟/多周期 K 线落地与查询，夜盘归下一交易日的口径，1 万元档品种筛选，以及**期货回测**（装配器 → `strategy backtest --market fut` → 五件套）。本技能应在用户要求"跑期货日更/拉期货数据/期货数据更新了吗"、"查期货行情/查甲醇/查螺纹/查某合约"、"1 万元能做什么品种/期货保证金多少/这个品种做得起吗"、"期货主力合约是哪个/换月"、"跑期货回测/期货策略/甲醇螺纹回测/期货撮合/保证金够不够/强平"、"期货数据质检/fut 库"，或提到 期货日更.py、期货规则.py、期货质检.py、_futsrc.py、ducklake_fut、fut_kline、MA0.CZCE、trading_day、engine_fut、--market fut、--specs、fut_trend_ma、size_fraction 时使用。A 股走 data-cli；加密走 crypto-cli；策略文件规范走 strategy-dev。'
+whenToUse: '用户说「跑期货日更/期货数据更新了吗/查期货行情/查甲醇/查螺纹/1 万元能做什么品种/期货保证金多少/主力合约是哪个/换月/跑期货回测/期货质检」时用 —— 触发词**以 description 为准**（Harness 只向模型展示 description；本键供跨 Agent 检索用）。'
 ---
 
 # fut-cli —— 期货域驱动手册
@@ -35,7 +36,7 @@ description: 'A-data 期货域(E:\A-data，ducklake_fut)驱动手册：国内 5+
 | 指定品种/合约/周期 | `--varieties "MA,RB"` / `--contracts "MA2701.CZCE"` / `--freqs "1m,5m,1d"` |
 | 机器接口 | 任一命令加 `--json`（末尾 envelope `schema=1`；退出码 0/1/2） |
 | 质检（离线秒级） | `%PY% scripts\v2\质检\期货质检.py [--json]`；判据自证 `--self-test`（7 例负例） |
-| 全链路状态 | `md_tools status` 第 **11** 节 `fut`（**只报不判**：夜盘/假期本就与 A 股节奏不同） |
+| 全链路状态 | `md_tools status` 的 `fut` 节（**只报不判**：夜盘/假期本就与 A 股节奏不同） |
 
 ⚠️ **逗号列表在 PowerShell 下必须加引号**（`--freqs "1m,5m,1d"`），否则 `1m,5m` 里的字母被当数值后缀吞掉。
 
@@ -64,7 +65,7 @@ con.execute("select * from fut.fut_kline where symbol='MA2701.CZCE' and freq='1m
 | 策略 universe 语法 | `fut:<规范码>` | `fut:MA2701.CZCE` |
 | bar 时间标签 | **该分钟的结束时刻** | 首根 `09:01`、末根 `15:00` |
 
-## 4. 判据读法（`期货质检.py` F1~F8）
+## 4. 判据读法（`期货质检.py` F1~F9）
 
 | 判据 | 看什么 | 红了怎么办 |
 |:--|:--|:--|
@@ -75,7 +76,8 @@ con.execute("select * from fut.fut_kline where symbol='MA2701.CZCE' and freq='1m
 | F5 账本一致 | 账本 `rows` 与库内行数**逐日**相等 | 写库被中断：重跑该区间 |
 | F6 主力自洽 | 主力属于同品种且持仓量最大 | 合约清单快照旧了：`--refresh-contracts` |
 | F7 参数口径 | in_scope ⇒ 保证金合格；**公司保证金 ≥ 交易所保证金** | 费率口径可疑或参数页解析错 |
-| F8 原始层 | `parquet_v2\raw\fut\` 有当日文件 | 看落地日志的 `[raw:fut]` 落盘行 |
+| F8 原始层 | `D:\A-data\raw\fut\` 有当日文件（原始层在 D 盘，**不是** `parquet_v2\raw`） | 看落地日志的 `[raw:fut]` 落盘行 |
+| F9 口径对拍 | 金标必须与 Python oracle 的**内存重算逐例一致**（防"金标被手改/过期"） | 跑 `%PY% scripts\v2\质检\期货口径对拍.py --check` |
 
 `结论 PASS（FAIL 0 / WARN 0）` + `--self-test` 全过才算过；**`--self-test` 是"判据能红"的证明**。
 
@@ -104,8 +106,7 @@ cd E:\A-data\apps
    只看 `decisions` 而忘了 `holds` 会以为"决策凭空消失"。
 3. **`equity` 是交易日级、按当日收盘计价**，行是 5 列 `(trading_day, 权益, 现金, 占用保证金, 浮盈)`
    —— 与 A 股/加密的列宽不同（产物层已按"取前两列"兼容）。
-
-> **四道守卫（fail-closed，报错带出路）· 对拍脚本 · 因子层口径** ⇒ **`references\期货回测守卫与口径.md`**
+   **四道守卫（fail-closed，报错带出路）· 对拍脚本 · 因子层口径** ⇒ `references\期货回测守卫与口径.md`。
 
 ## 6. 排障（先看这几条）
 

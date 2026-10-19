@@ -33,13 +33,14 @@ whenToUse: '当用户说「加因子/写 alpha/因子清单/算因子/因子对�
 
 | 命令 | 用途 | 关键参数 | 退出码 |
 |:--|:--|:--|:--|
-| `alpha list [--zoo Z] [--theme T] [--universe U] [--limit N] [--json]` | 因子清单 | 5 个 zoo:alpha101/gtja191/qlib158/academic/**adata(本仓自研)** | 0 |
+| `alpha list [--zoo Z] [--theme T] [--universe U] [--limit N] [--json]` | 因子清单（⚠️ **缺省 `--limit 50` 会静默截断**：`--json` 的 `n_shown`/`n_total` 自报，问规模给大 `--limit`；2026-10-19 实测 `n_total=240`） | 5 个 zoo:alpha101/gtja191/qlib158/academic/**adata(本仓自研)** | 0 |
 | `alpha show <id> [--brief] [--json]` | 单因子详情(公式/依赖列/暖机/来源) | | 0/2 |
 | `alpha check [--smoke] [--zoo Z] [--alpha ID] [--json]` | **静态门**(禁未来函数/列齐备/暖机/ID/唯一性);`--smoke` 真跑合成面板(20×300)三条硬门 | 不过 ⇒ rc=1 | 0/1/2 |
 | `alpha panel --out F.csv\|.parquet [--pool P\|--codes F] [--universe-mode daily\|static] [--source ashare\|etf]` | 面板装配导出(对拍/排查) | `--start/--end/--min-listed-days/--limit-days/--limit-codes/--sample-seed` | 0/1/2/3 |
 | `alpha compute --alpha ID --out F.csv\|.parquet [...]` | 单因子算值(long `ts_code,date,value`;**已按契约遮 universe**) | 同上 | 0/1/2/3 |
 | `alpha bench [--zoo Z\|--alphas a,b] [...] [--strict] [--oos-split D] [--horizons 1,5,20] [--horizon 5] [--groups 5]` | 批量评估:rank IC/IR + 分层 + 随机对照 + 严格门 + 指纹 + run 产物 | `--sort ir\|ic_mean\|t`、`--top N`、`--out-dir D`(默认 `报告/因子`) | 0/1/2/3 |
 | `alpha compare <id1> <id2> [...] [--sort KEY]` | 多因子同判据对比(排序键 = **主期限**口径) | 同 bench | 0/1/2/3 |
+| `alpha corr --run <run目录> [--json]` | **IC 序列相关矩阵**(A4/2026-10-10):读 run 的 `ic_series/*.csv` ⇒ 逐因子 IC 相关矩阵(判同族冗余) | `--run` 必填 | 0/2/3 |
 | `alpha runs list\|prune [--keep N] [--yes] [--dir D] [--json]` | **run 台账与保留**(产物只增不减):`list` 以磁盘目录为准并合并 `_台账.jsonl`(旧 run 标「无台账」);`prune` 缺省 **dry-run**,`--yes` 才删,`--keep 0` = **bad_args rc=2（拒绝；须 N≥1）** | `--keep N` | 0/2/3 |
 | `alpha picks --alpha ID [--run R] [--side top\|bottom] [--n N] [--date D] [--diff] [--json]` | **照单执行清单**(P0-3):读 run 的 `holdings/<id>.csv`,默认最新一期;`--diff` 给与前一期的**同口径**新增/移出(`--n` 同时截两侧) | `--n`(默认 20)、`--diff` | 0/2/3 |
 | `alpha note add\|list\|show\|check\|rm` | **因子研究记录(2026-10-12)**:把"什么数据范围 / 做了什么测试 / 得出什么结论"记在**因子自己身上**。三段必填 `--window/--test/--finding`;`--verdict usable\|watch\|rejected\|pending` 闭集;正本 = `<zoo>/notes/<id>.jsonl`(**只增不改**,随注册表入库)+ 同目录 `.md` 人读视图;`show` 里 `alpha show` 也带出来;`rm --rid` 纠错(缺省 dry-run)。口径 docs §19 | `--tag/--evidence/--metrics JSON/--run/--by` | 0/1/2 |
@@ -83,7 +84,7 @@ whenToUse: '当用户说「加因子/写 alpha/因子清单/算因子/因子对�
 
 ## 4.5 ETF 数据源（2026-10-10）
 
-- `--source ashare`（缺省）与 `--source etf`（`parquet_v2/etf/etf_day`，价列 `*_adj`）—— 五个取数点全按源分派，A 股路径逐位不变；
+- `--source ashare`（缺省）与 `--source etf`（`D:\A-data\fact\etf\etf_day`，价列 `*_adj`）—— 五个取数点全按源分派，A 股路径逐位不变；
 - ⚠️ `--pool` 传**裸池名**（`etf_industry`），不是 `pool:etf_industry`；
 - 口径零改动（ETF 同为后复权价列 + raw_* + vwap=amount/vol）；产物 `panel_meta.json` 有 `source`；
 - 对拍口径：`alpha panel --source etf` vs `apps/strategy/sources.py::materialize_bars_etf`（逐列 ≤1e-9）。
@@ -100,7 +101,7 @@ whenToUse: '当用户说「加因子/写 alpha/因子清单/算因子/因子对�
 5. **源码改动一律走 edit/write 工具**:用 shell 重定向回写会把 UTF-8 中文写成 `?`(不可逆,实测踩过)。
 6. `clippy`/`test` **不产出 release exe** —— 改完文案要 `build.py build --release` 才是你看的那份输出。
 
-## 6. 扩库（从参考仓批量加因子，23 → 93 起）
+## 6. 扩库（从参考仓批量加因子；**现役 240 条**，2026-10-19 `alpha list --limit 1000` 实测：qlib158 95 / gtja191 85 / alpha101 36 / adata 17 / academic 7）
 
 参考仓 `D:\Vibe trading\Vibe-Trading` 的 zoo 是**全量**（alpha101 102/gtja191 192/qlib158 155/academic 13），
 且自带可用 venv ⇒ **用它的解释器跑它的实现**产金标（跨实现跨进程）。三步：

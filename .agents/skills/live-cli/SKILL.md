@@ -1,7 +1,7 @@
 ---
 name: live-cli
 description: A-data 实盘信号台(apps\live)驱动手册。本技能应在用户要求"出今天的操作单/盘后信号/实盘信号"、"我今天该买什么/该卖什么"、"记一笔成交/我买了/我卖了/持仓多少/现金多少"、"盘中看一下/实时快照/尾盘预演/不用等日更先出信号"、"复盘一下/信号准不准/T+1 表现/灯色"、"实盘自检/doctor/守门不过"、"实盘系统怎么用/实盘对接/人工下单"时使用,或提到 python -m live、live.duckdb、操作单.md、操作单.json、snapshot/watch/run --realtime、planned_exits、盘中快照、预演信号、台账回填时使用。数据日更与行情本身走 data-cli;策略文件(信号/manage 怎么写)走 strategy-dev;回测与复现走 backtest-cli;股票池走 pool-cli。
-whenToUse: '当用户说「实盘/操作单/今天买什么/该不该卖/持仓/记成交/回填/盘中/实时/快照/尾盘/预演/复盘/信号准不准/doctor/守门/人工下单」等,或 Agent 要驱动 apps\live 的 python -m live 十八个子命令、读操作单.md、回填台账、跑盘中快照与预演、排查"守门不过/rc=1"时。'
+whenToUse: '当用户说「实盘/操作单/今天买什么/该不该卖/持仓/记成交/回填/盘中/实时/快照/尾盘/预演/复盘/信号准不准/有没有信号/doctor/守门/人工下单」等,或 Agent 要驱动 apps\live 的 python -m live 21 个子命令、读操作单.md、回填台账、跑盘中快照与预演、排查"守门不过/rc=1"时。'
 ---
 
 # A-data 实盘信号台手册(live-cli)
@@ -104,17 +104,17 @@ signals: [--strategy F] [--days N] [--all]   # **信号清单 + 时效判定**�
 
 - **日更/行情/指标本身** → `data-cli`(本应用只读 lake,不写库、不跑日更);
 
-### 数据源分流（ETF 策略用）
+**数据源分流（ETF 策略用）**
 
-物化/水位守门按策略 `CONFIG["bars"]` 分流：`bars="etf"` → ETF 事实层 `parquet_v2\etf\etf_day`
+物化/水位守门按策略 `CONFIG["bars"]` 分流：`bars="etf"` → ETF 事实层 `D:\A-data\fact\etf\etf_day`
 （判 **ETF 层**水位）；其余按 A 股 biz+ind。⚠️ 缺 `bars` 键会退回 lake 源（拿 A 股宽表当 ETF 行情：
 实测 **0 码 0 行而 live 仍 `ok=true`**）；空物化已 fail-closed。三条实测坑 → `references\实时通道与排障.md` §6。
 - **策略文件(信号条件/manage 怎么写)** → `strategy-dev`;回测与复现 → `backtest-cli`;池 → `pool-cli`;
 - **免费源协议(腾讯批量快照 / 东财 m1)** → `free-source-data`(本应用只调用 `scripts\v2\落地\实时快照.py`,
   不重写协议;分钟通道 `分钟备用通道.py` 仍服务日更/分钟级用途);
 - **事实数据路由** → `investment-desk`（知识库检索/`kb advise` 证据面）；live-cli 只管**账本与操作单**；
-- 测试总入口 `apps\live\tests\run_all.py [--full]`（**30 例** = 快档 20 + `--full` 10，2026-10-13 实测全绿）：
+- 测试总入口 `apps\live\tests\run_all.py [--full]`（**34 例** = 快档 **24** + `--full` 10，2026-10-19 静态核对）：
   oracle 对拍 / 出场计划 / 未来成交隔离 / 边沿回填 / doctor / **池当日成分** / 注入对拍×3（含 **ETF 跨策略**）/
   现算指标对拍 / **help 可达** / **账户别名 fail-closed** / **输出加固** / **目标持有提示** /
-  **信号时效** / **账本 vs 注册表**;
+  **信号时效** / **账本 vs 注册表** / **期货 4 例**（symbol 分派 / trading_day 归属 / 快照通道 / 快照额外列）;
   落地层另有 `落地回归` 的 **RT-SNAP-01**（快照通道 12 条判据）;改代码后**必须**跑它,判据资产改动要留痕。

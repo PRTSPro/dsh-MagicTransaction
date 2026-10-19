@@ -90,21 +90,17 @@ $ST backtest --market crypto ... --no-funding             # ③ 关闭（只测�
 
 ⚠️ 表列契约**不可改名**（`symbol, funding_time, funding_rate, mark_price`）；缺表标的 **拒单**、表未覆盖区间（头/尾缺 >24h）**拒跑**（否则静默按 0 计，实测年化稀释 3.53×）；`crypto.funding_mode` = `real`/`fixed`/`off` —— **年化含义随口径变**（详见 `references\…` §7）。
 
-🆕 **策略层要资金费**（2026-10-16）：`CONFIG["crypto_columns"]`（派生列）/`CONFIG["funding"]="live"`（用库内费率表）/`universe=["crypto:ALL"]`（全池）—— 口径/判据/覆盖率守门与坑 → `.agents\docs\加密域数据源与完整性.md` §12/§13；⚠️ **手搓 decisions 走 raw engine 已废**（`--size-fraction` 按剩余现金递减 ⇒ 与引擎状态分叉，实测 90%+ 拒单）；⚠️ `--maint-tiers` **只覆盖 9 个符号**（池 528），未覆盖的回落简化表并在产物 `costs.maint_tiers.symbols_uncovered` 点名（§11.3）。
+🆕 **策略层要资金费**（2026-10-16）：`CONFIG["crypto_columns"]`（派生列）/`CONFIG["funding"]="live"`（用库内费率表）/`universe=["crypto:ALL"]`（全池）—— 口径/判据/覆盖率守门与坑 → `.agents\docs\加密域数据源与完整性.md` §12/§13；⚠️ **手搓 decisions 走 raw engine 已废**（`--size-fraction` 按剩余现金递减 ⇒ 与引擎状态分叉，实测 90%+ 拒单）；⚠️ `--maint-tiers` 覆盖 **460 个符号**（`报告\元数据\crypto\mmr_tiers.json` 实测：`n_symbols=460` / `n_with_liq_fee=460`；**`9` 是 `n_carried_over` 那个字段、不是覆盖率**），未覆盖的回落简化表并在产物 `costs.maint_tiers.symbols_uncovered` 点名（§11.3）。
 
 **决策语义 = 目标方向协议**（复用既有 decisions 契约，不新增列）：`buy` = 目标「持多」（无仓→开多 / 持多→加多 / 持空→平空）；`sell` = 目标「持空」（无仓→开空 / 持空→加空 / 持多→平多）。⚠️ **与 A 股的 `sell`（减多头）语义不同**，拿到加密决策文件时别看错。
 
 🔴 **`reduce_only` 决策契约（2026-10-03 review C-2）**：manage 的 `ctx.close()`（含 `target()` 平旧步）发出的决策带 `reduce_only=true`，引擎对这类决策**只允许平掉反向持仓**，空仓/已持同向**一律拒单**（进 rejects，可见）—— 两遍管线 manage 读**冻结参考态**、与终跑实时态可能分叉，而加密是目标方向协议 ⇒ 无此位时陈旧的平仓单会变成**反向开仓**（实测真实 run 125 笔成交全是 buy）。详见 `references\表结构与引擎口径.md` §8。
 
-- bars 列契约与 A 股一致（`ts_code,time,open,high,low,close,vol,amount`）；加密无复权，不需要 `raw_*`
-- **装配默认排除"未走完的 UTC 当日"**（`pl["allow_partial_day"]=True` 可关）
-- 🔴 **成本假设决定结论（实盘保真轮 2026-10-04）**：缺省=参考实现口径（开 taker、**平 maker**、两侧各吃 5bp 滑点）。实盘要显式选 `pl["exit_fill"]`（`maker`/`maker_no_slip`/`taker`）、`pl["liq_fee_rate"]`、`pl["liq_forfeit_margin"]`（强平一律 taker）；实测敏感度（5m 1337 笔）平仓改 taker ⇒ **−3.02pp**、滑点关掉 ⇒ **+10.98pp**；产物 `crypto.costs` 回显口径与**未建模项**（详见 `references\…` §15）
-- 尺寸：`frac` = 可用现金比例（**作保证金**，仓位 = 保证金×杠杆/成交价）；`qty` = 直接数量（整数）。
-  ⚠️ `frac=1.0` 因还要留手续费**仍会被拒**（用 0.99）；杠杆 `[1,125]` 越界 fail-closed
-- **manage 的日结决策戳当日末刻（23:59:59）** —— 加密 7×24 无收盘时刻，照抄 A 股的 15:00 会让 1h 网格上的
-  决策在 D 16:00 成交（依据的 `equity[D]` 到 D 24:00 才可知）⇒ **前视 ≤8h**
-- 年化 **365**；`--emit-state` **已支持**（单开 `state_crypto`：`size` DOUBLE + `direction`，
-  与 A 股 `qty BIGINT`/恒多头不同；持仓行 > 200 万即 bad_args）
+- bars 列契约与 A 股一致（`ts_code,time,open,high,low,close,vol,amount`）、加密无复权**不需 `raw_*`**；**装配默认排除"未走完的 UTC 当日"**（`pl["allow_partial_day"]=True` 可关）
+- 🔴 **成本假设决定结论（2026-10-04 实盘保真轮）**：缺省=参考实现口径（开 taker、**平 maker**、两侧各 5bp 滑点）；实盘要显式选 `pl["exit_fill"]`/`pl["liq_fee_rate"]`/`pl["liq_forfeit_margin"]`（强平一律 taker）；实测敏感度（5m 1337 笔）平仓改 taker ⇒ **−3.02pp**、滑点关掉 ⇒ **+10.98pp**；产物 `crypto.costs` 回显口径与**未建模项**（细节 → `references\表结构与引擎口径.md` §15）
+- 尺寸：`frac` = 可用现金比例（**作保证金**，仓位 = 保证金×杠杆/成交价）；`qty` = 直接数量（整数）；⚠️ `frac=1.0` 因还要留手续费**仍会被拒**（用 0.99）、杠杆 `[1,125]` 越界 fail-closed
+- **manage 日结决策戳当日末刻 23:59:59**（照抄 A 股 15:00 会在 D 16:00 成交、而依据的 `equity[D]` 到 D 24:00 才可知 ⇒ **前视 ≤8h**；细节 → `references\表结构与引擎口径.md` §10.3）
+- 年化 **365**；`--emit-state` 已支持（单开 `state_crypto`：`size` DOUBLE + `direction`，与 A 股 `qty BIGINT`/恒多头不同；持仓行 > 200 万即 bad_args）
 
 ## 5. 质检与运维
 

@@ -9,8 +9,8 @@ whenToUse: '当用户说「最近有什么公告/某天发了什么公告/某只
 > 事实源唯一化：**全量公告只写 `ducklake_ann.ann_master`**（`公告日更.py`）；
 > `ducklake_fin.ann_forecast/ann_express/ann_disclosure` 是它的**规则投影**（`公告事件派生.py`），
 > 供旧下游（财务质检/公告PDF归档）继续按原列契约消费。
-> 设计正本与实施记录 → `工作区\公告库建设_20261005\设计方案_公告库_20261005.md`
-> （含迁移差异台账、翻页 bug 复盘、验收矩阵）。
+> **口径正本** → `.agents\docs\公告域.md`（表结构 / 投影契约 / A1~A7 / 翻页与日期口径）；
+> 实施记录（存档，非正本）→ `工作区\公告库建设_20261005\设计方案_公告库_20261005.md`（迁移差异台账 / 翻页 bug 复盘 / 验收矩阵）。
 > 源协议细节 → `free-source-data` 技能 `references\巨潮公告流.md`；日更位置 → `data-cli` 的 `references\日更十步.md` ⑧ 步。
 
 ## 0. 铁律（违反必翻车）
@@ -51,7 +51,7 @@ $MD  = E:\A-data\scripts\md_tools\target\release\md_tools.exe
 | 同上 `--间隔 S` | 页间节流（值域 **[0.5, 60]**，回填建议 1.5~3.5） | 超范围即 `bad_args` rc=2 |
 | `%PY% scripts\v2\落地\公告事件派生.py [--起 --止] [--验证]` | ann_master → fin 三表投影 | `events{ann_forecast,ann_express,ann_disclosure}`；**未覆盖窗口 rc=1 拒绝**（`--允许缺日` 才强行） |
 | `%PY% scripts\v2\质检\公告质检.py` | A1~A7 域质检（离线秒级） | `verdict,checks[],failed,warned` |
-| `$MD status` | 全链路面板；**第 9 节 `ann` 只报不判** | `sections[]` 里 name=ann |
+| `$MD status` | 全链路面板；**`ann` 节只报不判**（节序号见 `--json` 的 `sections[]` 顺序，人读视图不编号） | `sections[]` 里 name=ann |
 
 ## 2. 数据与文件布局
 
