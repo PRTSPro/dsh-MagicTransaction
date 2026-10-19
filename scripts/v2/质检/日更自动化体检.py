@@ -41,6 +41,10 @@ ROOT = pathlib.Path(r"E:\A-data")
 PY = ROOT / ".venv" / "Scripts" / "python.exe"
 EXE = ROOT / "scripts" / "md_tools" / "target" / "release" / "md_tools.exe"
 SCHED = pathlib.Path(os.environ.get("USERPROFILE", "")) / ".dsh" / "storages" / "schedule.json"
+# 🔴 任务看板存储（2026-10-19 老板令：自动化任务注册成**看板定时卡**，不再用 DSH 自身 schedule）
+#    载体 = `~/.dsh/task-board/ledger-v2.json`；定时卡在 `tasks[].schedule{cron,enabled,nextRunAt}`。
+#    与 `SCHED` **两个来源都核**（原因见 ④ 段注释：只核一边会假红/假绿）。
+BOARD = pathlib.Path(os.environ.get("USERPROFILE", "")) / ".dsh" / "task-board" / "ledger-v2.json"
 
 # 十步配方（.agents\skills\data-cli\references\日更十步.md）里出现的路径
 STEP_SCRIPTS = [
@@ -99,7 +103,11 @@ EXPECT_TASKS = [
     #    见 EXPECT_WIN_TASKS）；DSH 只留两道 —— 23:00 质检 + **03:00 复盘**（下面那条）。
     #    23:00 这个时点是为了覆盖当天全部机械层（main 17:00 / futures 17:40 / crypto 每小时 /
     #    research 22:40）。判据只锚**稳定前缀**，不锚易变的副标题。
-    ("A-data 每日质检", "0 23 * * *"),
+    ("A-data 每日数据库质检与运维", "0 23 * * *"),
+    # ⚠️ 2026-10-19 改名（老板令：**挪到任务看板 + 提示词要写进 Agent 的判断**）：
+    #    旧名 `A-data 每日质检 23:00（机械层覆盖 → T1~T10/健康/门禁全量 → 主动筛查）`
+    #    → 新名 `A-data 每日数据库质检与运维（23:00）`（看板卡，`mode=dev` + `goalRun`）。
+    #    判据仍只锚**稳定前缀** `A-data 每日数据库质检与运维`，不锚易变的副标题/时点后缀。
     # ✅ 2026-10-14 当晚新增（老板直接要求）：**每日复盘** —— 复盘"刚结束的那一天"的
     #    全部工作，**分开发 / 生产两种模式**找不足并登记改进项（自我迭代闭环）。
     #    时点：**老板 2026-10-14 23:2x 指定改到 03:00**（原 01:00）。取舍：仍要等 23:00 质检
@@ -431,16 +439,59 @@ def main() -> int:
         if flag not in txt:
             fails.append("③ run_all.py 不支持 %s" % flag)
 
-    # ④ DSH 任务存储
+    # ④ 自动化任务在挂 —— **两个来源合并核**（2026-10-19 老板令）
+    #
+    # 🔴 为什么改成两个来源：老板 2026-10-19 定「**不要把这个自动化任务注册成 DSH 本身的
+    #    自动化任务，把它注册成任务看板里的定时任务**」⇒ 每日质检(23:00)与每日复盘(03:00)
+    #    已迁到 `~/.dsh/task-board/ledger-v2.json`（`tasks[].schedule`），DSH 自带的
+    #    `schedule.json` 已清空（连同一条过期的 S4U 验证残留）。
+    #    ⚠️ **只核旧来源 = 判据与实际脱节**：任务明明在看板里跑着，体检却报"未挂载"（假红）；
+    #    反过来更危险 —— 只核旧来源而旧来源**恰好还有残留**时，看板卡被删了也不报（假绿）。
+    #    ⇒ 两个来源**都读、合并成一个列表**，再按 EXPECT_TASKS 逐个匹配；**两处都空 ⇒ 判红**。
     tasks: list[dict] = []
-    if not SCHED.exists():
-        fails.append("④ DSH 任务存储不存在：%s（在该工作区重新挂载定时任务）" % SCHED)
-    else:
+    _src_notes: list[str] = []
+    # (a) 旧机制：DSH schedule store
+    if SCHED.exists():
         try:
             doc = json.loads(SCHED.read_text(encoding="utf-8"))
-            tasks = [v.get("record", {}) for v in (doc.get("tables", {}).get("tasks", {}) or {}).values()]
+            _old = [v.get("record", {}) for v in (doc.get("tables", {}).get("tasks", {}) or {}).values()]
+            for t in _old:
+                t["_source"] = "dsh-schedule"
+            tasks += _old
+            _src_notes.append("DSH schedule %d 个" % len(_old))
         except Exception as e:  # noqa: BLE001
             fails.append("④ DSH 任务存储解析失败：%s" % e)
+    else:
+        _src_notes.append("DSH schedule 不存在")
+    # (b) 新机制：**任务看板**（`~/.dsh/task-board/ledger-v2.json`）—— 只取 `schedule.enabled` 的卡
+    if BOARD.exists():
+        try:
+            bdoc = json.loads(BOARD.read_text(encoding="utf-8"))
+            _cards = []
+            for t in (bdoc.get("tasks") or []):
+                sch = t.get("schedule") or {}
+                if not sch.get("enabled"):
+                    continue
+                _cards.append({
+                    "title": t.get("title"),
+                    "expression": sch.get("cron"),
+                    "timeZone": sch.get("timeZone") or "Asia/Shanghai",
+                    "scheduledAt": sch.get("nextRunAt"),
+                    "prompt": t.get("prompt", ""),
+                    "_source": "task-board",
+                })
+            tasks += _cards
+            _src_notes.append("任务看板 %d 张定时卡" % len(_cards))
+        except Exception as e:  # noqa: BLE001
+            fails.append("④ 任务看板解析失败：%s" % e)
+    else:
+        _src_notes.append("任务看板不存在")
+    if not tasks:
+        # fail-closed：两处都没有 ⇒ 自动化其实没挂（2026-10-04 实测过 `tasks` 为空而无人知）
+        fails.append("④ 自动化任务**两处都为空**（%s）—— 在该工作区重新挂载"
+                     "（看板：`task_board_create` + `schedule`；旧法：`schedule_create`）"
+                     % "；".join(_src_notes))
+    else:
         for name, expr in EXPECT_TASKS:
             # `expr=None` ⇒ 只核"任务在挂"（月度 `kind=at` 的一次性任务没有 cron 表达式）
             if expr is None:
@@ -448,8 +499,8 @@ def main() -> int:
             else:
                 hit = [t for t in tasks if _spec_of(t) == expr]
             if not hit:
-                fails.append("④ 未挂载「%s」%s —— 用 schedule_create 重建"
-                             % (name, "" if expr is None else "（期望 `%s`）" % expr))
+                fails.append("④ 未挂载「%s」%s —— 看板用 `task_board_create --schedule`，"
+                             "旧法用 `schedule_create` 重建" % (name, "" if expr is None else "（期望 `%s`）" % expr))
             elif expr is not None and not any(
                     t.get("title", "").startswith(name) for t in hit):
                 fails.append("④ 「%s」标题不符（实得 %s）" % (name, hit[0].get("title")))
@@ -464,6 +515,7 @@ def main() -> int:
             if _spec_of(t) and not t.get("timeZone"):
                 fails.append("④ 周期任务「%s」缺 timeZone（cron 按本地时区解释，缺了会错点）"
                              % t.get("title"))
+    info["task_sources"] = _src_notes
     info["n_dsh_tasks"] = len(tasks)
     info["dsh_tasks"] = [{"title": t.get("title"), "expr": t.get("expression"),
                           "tz": t.get("timeZone"), "next": t.get("scheduledAt")} for t in tasks]
