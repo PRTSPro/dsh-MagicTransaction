@@ -453,11 +453,49 @@ class PdfGone(RuntimeError):
     """源侧不存在该 PDF（404/410）：记 gone，不重试。"""
 
 
+class SourceAltFormat(RuntimeError):
+    """源侧给的**不是 PDF 但是正文**（文本页 / DOCX）：正文拿得到，走 md 渲染。
+
+    2026-10-19 新增。为什么单开一类而不是并入 `PdfGone`：语义不同 ——
+    `gone` = 源侧**没有**这篇（正文永久不可得）；本类 = 正文**有**、只是形态不同
+    （必须渲染入库，否则正文永久缺）。两者都不该被当成 `fail` 每轮重试
+    （实测：这一类让整条研报链连续 8 轮 FAIL，2026-10-14~10-18）。
+    """
+
+    def __init__(self, content: bytes, kind: str) -> None:
+        super().__init__("源侧%s（%d bytes）" % (kind, len(content)))
+        self.content = content
+        self.kind = kind
+
+
+class TextPage(SourceAltFormat):
+    """源侧文本页（`【内容摘要】…` 形态）。"""
+
+    def __init__(self, content: bytes) -> None:
+        super().__init__(content, "文本页")
+
+
+class DocxPage(SourceAltFormat):
+    """源侧 DOCX（`PK\\x03\\x04` 形态）。"""
+
+    def __init__(self, content: bytes) -> None:
+        super().__init__(content, "docx")
+
+
 def fetch_pdf(rep_id: str, keep_path: Path = None) -> bytes:
-    """取 PDF（含 EdgeOne 挑战处理）。返回原始字节。"""
+    """取 PDF（含 EdgeOne 挑战处理）。返回原始字节。
+
+    🔴 2026-10-19：**非 PDF 响应分两类**，不能一律当失败 ——
+      · `PdfGone`（404/410）：源侧没有这篇 ⇒ 记 gone、不重试（既有）；
+      · `TextPage`（源侧返回**同一篇研报的文本页**）：正文拿得到，只是不是 PDF
+        ⇒ 由调用方渲染成 md（新增分支）。旧代码把这一类记 `fail` 并**每轮重试**
+        ⇒ 一篇正文永久缺 + 整条研报链连续 8 轮 FAIL（实测 2026-10-14~10-18）。
+    """
     global _cookies
     url = R.pdf_url(rep_id)
     last = None
+    text_page = None
+    text_kind = ""
     for attempt in range(RETRY + 1):
         try:
             throttle(TH["pdf"])
@@ -487,8 +525,24 @@ def fetch_pdf(rep_id: str, keep_path: Path = None) -> bytes:
             if got:
                 _cookies = got
                 continue                       # 带 cookie 重试（不 sleep，直接再取）
+        if R.looks_like_text_page(body):
+            # 源侧文本页：**只要拿到就记住**，但代码放最后（万一后续某轮真给 PDF，优先用 PDF）
+            text_page, text_kind = body, "text"
+            break
+        if R.looks_like_docx(body):
+            # 源侧 DOCX（2026-10-19 实测又一形态：150,503 B，起手 PK\x03\x04）——
+            # 真能抽到正文才认；抽不出 ⇒ 继续按失败处理（不静默产出空正文）。
+            try:
+                R.docx_to_text(body)
+                text_page, text_kind = body, "docx"
+                break
+            except Exception as e:                                # noqa: BLE001
+                last = RuntimeError("docx 解析失败：%s: %s" % (type(e).__name__, e))
+                continue
         last = RuntimeError("非 PDF 响应（%d bytes，非挑战页）" % len(body))
         time.sleep(BACKOFF[min(attempt, len(BACKOFF) - 1)])
+    if text_page is not None:
+        raise (DocxPage(text_page) if text_kind == "docx" else TextPage(text_page))
     raise RuntimeError("PDF 取数失败：%s" % last)
 
 
@@ -532,6 +586,46 @@ def do_markdown(con, days: list, scope: str, force: bool, limit: int, keep_pdf: 
             except PdfGone as e:
                 _md_index(con, day, rid, None, None, None, "", "gone", str(e))
                 stat["gone"] += 1
+                continue
+            except TextPage as e:
+                # 源侧不返 PDF，返**同一篇研报的文本页**（2026-10-19 新增分支）：
+                # 这不是失败 —— 正文拿得到，只是形态不同。旧代码把它记 `fail` 并每轮重试
+                # ⇒ 一篇正文永久缺 + 整条研报链连续 8 轮 FAIL（见 `研报规则.looks_like_text_page`）。
+                try:
+                    body = R.normalize_text(R.text_page_to_md(e.content))
+                    empty = len(body) < 50
+                    if empty:
+                        body = ""
+                    path, nbytes, sha = R.write_md(day, r, body, "text-page", empty=empty)
+                    _md_index(con, day, rid, path, nbytes, 1, "text-page",
+                              "empty" if empty else "ok", "源侧未给 PDF，用源侧文本页（原样渲染）",
+                              sha=sha)
+                    stat["empty" if empty else "ok"] += 1
+                    stat["text_page"] = stat.get("text_page", 0) + 1
+                except Exception as e2:                            # noqa: BLE001
+                    _md_index(con, day, rid, None, None, None, "", "fail",
+                              ("文本页渲染失败：%s: %s" % (type(e2).__name__, e2))[:300])
+                    stat["fail"] += 1
+                    stat["fail_ids"].append(rid)
+                continue
+            except DocxPage as e:
+                # 源侧 DOCX（2026-10-19 实测又一形态）：同样"正文拿得到、只是不是 PDF"。
+                try:
+                    body = R.normalize_text(R.docx_to_text(e.content))
+                    empty = len(body) < 50
+                    if empty:
+                        body = ""
+                    path, nbytes, sha = R.write_md(day, r, body, "docx", empty=empty)
+                    _md_index(con, day, rid, path, nbytes, 1, "docx",
+                              "empty" if empty else "ok", "源侧未给 PDF，用源侧 docx（标准库抽正文）",
+                              sha=sha)
+                    stat["empty" if empty else "ok"] += 1
+                    stat["docx_page"] = stat.get("docx_page", 0) + 1
+                except Exception as e2:                            # noqa: BLE001
+                    _md_index(con, day, rid, None, None, None, "", "fail",
+                              ("docx 渲染失败：%s: %s" % (type(e2).__name__, e2))[:300])
+                    stat["fail"] += 1
+                    stat["fail_ids"].append(rid)
                 continue
             except Exception as e:                                # noqa: BLE001
                 _md_index(con, day, rid, None, None, None, "", "fail", str(e)[:300])

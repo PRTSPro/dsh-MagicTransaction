@@ -610,6 +610,91 @@ def is_challenge(content: bytes) -> bool:
     return content[:5] != b"%PDF-" and b"<script>" in content[:600]
 
 
+# ---------------------------------------------------------------- 源侧「文本页」回退（2026-10-19）
+#: 源侧对**部分**研报不返回 PDF，而是返回**同一篇研报的文本页**（实测三例：9,387B / 5,703B / 7,747B，
+#: `Content-Type` 仍谎报 `application/pdf`，正文以 `【研究机构】…【内容摘要】…` 起手）。
+#: 为什么必须处理：这类响应落在"非 PDF 且非挑战页"分支 ⇒ 旧代码记 `fail` 并**每轮重试**
+#: ⇒ ① 一篇正文永久缺；② `研报日更` 每轮 rc=1；③ 整条研报链（r1→r2→r3）连续 8 轮 FAIL
+#: （2026-10-14~10-18 实测）。**"永久坏件当成可重试"** 是 `.agents\docs\已知陷阱.md` 里
+#: 同类形态的第三次（前两次：源静默改历史、判据跳过规则过粗）。
+def looks_like_text_page(content: bytes) -> bool:
+    """响应是否「源侧文本页」（用**结构化标记**认，不用长度/启发式）。
+
+    🔴 判据在 2026-10-19 被实测**放宽过一次**（放宽的依据是证据，不是猜测）：
+    第一版要求**同时**出现 `【研究机构】` 与 `【内容摘要】`，而源侧真实存在
+    **没有 `【研究机构】`** 的文本页（实测 `AP202609221829754598`：9553 B，起手就是
+    `【发布时间】`，含 `【内容摘要】`）。
+    ⇒ 改为：**`【内容摘要】` 必须出现**（它是正文的标志），且**其余任一** `【字段】` 标记在场。
+    仍然保守：不靠长度、不靠 Content-Type（源侧对这几类都写 `application/pdf`）。
+    """
+    if content[:5] == b"%PDF-":
+        return False
+    head = content[:4000].decode("utf-8", errors="replace")
+    if "【内容摘要】" not in head:
+        return False
+    return any(k in head for k in ("【研究机构】", "【发布时间】", "【标题】", "【行业类别】", "【分析师】"))
+
+
+def looks_like_docx(content: bytes) -> bool:
+    """响应是否 **DOCX**（zip 容器）。
+
+    实测（2026-10-19）：源侧对个别研报返回 docx（`AP202609211829720217`：150,503 B，
+    起手 `PK\\x03\\x04`，`Content-Type` 同样谎报 `application/pdf`）。
+    只看签名是不够的 —— 必须**能真解析出正文**（`docx_to_text` 返回足够长的文本）才认，
+    否则一个普通 zip 也会被当成研报。
+    """
+    return content[:4] == b"PK\x03\x04"
+
+
+def docx_to_text(content: bytes) -> str:
+    """从 DOCX 里抽纯文本（`word/document.xml` → 段落）。**只用标准库**（zipfile + re）。
+
+    为什么不用 python-docx：本仓依赖面刻意收窄（`pyarrow`/`duckdb` 已是重依赖），
+    而 docx 的正文就在 `word/document.xml` 的 `<w:t>` 里，用标准库 20 行就够，
+    且**不引入新依赖**（引入新依赖会触发 Rust/venv 层面的连锁，收益不值）。
+    抽不出内容 ⇒ 抛 `ValueError`，由调用方记 `fail`（**不静默产出空正文**）。
+    """
+    import io
+    import zipfile
+    with zipfile.ZipFile(io.BytesIO(content)) as z:
+        name = next((n for n in z.namelist() if n.endswith("word/document.xml")), None)
+        if name is None:
+            raise ValueError("docx 里没有 word/document.xml（不是 Word 文档？）")
+        xml = z.read(name).decode("utf-8", errors="replace")
+    # 段落边界：</w:p> → 换行；<w:tab/> → 制表；<w:br/> → 换行。
+    # ⚠️ 顺序很重要：先按**结构**加换行，再统一去标签 —— 反过来（只 `re.findall(<w:t>)` 再 join）
+    #    会把所有段落**粘成一整句**（首版就这么写的，实测把 69,913 字压成一行）。
+    xml = re.sub(r"<w:tab\s*/>", "\t", xml)
+    xml = re.sub(r"<w:br\s*/>", "\n", xml)
+    xml = re.sub(r"</w:p>", "\n", xml)
+    text = re.sub(r"<[^>]+>", "", xml)
+    for a, b in (("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">"), ("&quot;", '"'), ("&apos;", "'")):
+        text = text.replace(a, b)
+    text = re.sub(r"[ \t\u3000]+", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    if len(text) < 50:
+        raise ValueError("docx 正文太短（%d 字）—— 不是可用的研报正文" % len(text))
+    return text
+
+
+def text_page_to_md(content: bytes) -> str:
+    """把「源侧文本页」转成可入库的 markdown（**保留全文**，只把 `【字段】` 行分开）。
+
+    实现要点：**不重排、不提炼、不删原文** —— 源侧那份文本本身就是正文；任何"抽取式改写"
+    都会让 md 与源不再逐字对应（本仓铁律：原始层 = 源原样字节，md 是对它的可读渲染）。
+    """
+    raw = content.decode("utf-8", errors="replace")
+    raw = re.sub(r"<\s*script.*?</\s*script\s*>", " ", raw, flags=re.S | re.I)
+    raw = re.sub(r"<[^>]+>", " ", raw)                    # 去标签（源侧包了一层 HTML）
+    for a, b in (("&nbsp;", " "), ("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">")):
+        raw = raw.replace(a, b)
+    text = re.sub(r"[ \t\u3000]+", " ", raw)
+    # 把 `【X】` 标记前的空白收成换行（源侧常把多个字段挤在一行）
+    text = re.sub(r"\s*(【[^】]{2,8}】)", r"\n\1", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
 def self_test() -> list:
     """离线自检（不联网）：类别/代码/评级/主题/markdown/cookie 解析。返回失败清单。"""
     bad = []

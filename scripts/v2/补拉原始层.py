@@ -428,6 +428,32 @@ def main(argv: list[str]) -> int:
         print(f"判读：没跑完（{len(pending_domains)} 个域预算/超时用尽，下一晚继续）"
               f"—— 不是失败，别按失败排查")
         return 1      # ⚠️ 仍是 1：「没跑完」**不是成功**（编排层记 PARTIAL、rc 仍非 0）
+    # ---------------------------------------------------------------- 收尾：补完原料 ⇒ 重算派生
+    # 🔴 2026-10-19 新增（**当天实测踩到**）：补拉会把**新正文/新数据**带进来，而派生表
+    #    （`rep_daily_stats` / `rep_stock_daily` / `rep_org_daily` / `rep_eps_revision` / `rep_theme_daily`）
+    #    是**上一次汇总时**算出来的 ⇒ 补完不重算，`研报质检` 的 **R5「派生 vs 重算」会一直红**。
+    #    实测：补回 3 篇正文 + 清掉 1 条孤儿索引后，R1/R2 立刻转绿，**R5 仍红**，直到
+    #    手跑一次 `研报汇总.py` 才绿。**"补数据"与"重算派生"必须成对**，否则每晚补拉都会
+    #    制造一个新的假红（并按 `.agents\docs\已知陷阱.md` 的教训训练人忽略告警）。
+    #    只对**本次真跑过的域**重算（`--dry-run` / 没跑到的域不碰），且失败只告警不改 rc
+    #    （重算是**派生**，原料已在盘上，下一晚还能再来一次）。
+    _RECOMPUTE = {"rep": ([PY, str(ROOT / "scripts" / "v2" / "落地" / "研报汇总.py")],
+                          "研报汇总（R5 派生 vs 重算）")}
+    touched = [r["domain"] for r in results if not r.get("dry") and r.get("rc") in (0, 1)]
+    for _dom in touched:
+        _job = _RECOMPUTE.get(_dom)
+        if not _job:
+            continue
+        _argv, _why = _job
+        try:
+            _p = subprocess.run(_argv, cwd=str(ROOT), capture_output=True, text=True,
+                                encoding="utf-8", errors="replace", timeout=600)
+            _ok = _p.returncode == 0
+            print(f"   派生重算（{_why}）：{'OK' if _ok else 'FAIL rc=%d' % _p.returncode}")
+            if not _ok:
+                print(f"      ⚠️ 派生表可能仍过期 ⇒ 质量检定会报 R5；重算失败不改 rc（原料已在盘上）")
+        except Exception as _e:                                  # noqa: BLE001
+            print(f"   派生重算（{_why}）：异常 {type(_e).__name__}: {_e}（不改 rc）")
     print(f"判读：PASS（{ok_n} 个域跑完；rc=1 表示该域「有失败项已记 fail、重跑自愈」，"
           f"不算编排失败）")
     return 0
