@@ -59,6 +59,7 @@ _EDIT_HINT = "本块机械生成：新增脚本请重跑生成器或手工加一
 _PY: list[dict] = [
     dict(domain="contract", verb="决策转订单", kind="py", entry="scripts/v2/策略契约/决策转订单.py", stability="工作台", writes=False, machine=True, dry=False, doc="P1 · 决策 → OrderIntent 等价映射 + 全量逐位对拍（2026-10-19）。"),
     dict(domain="contract", verb="契约校验", kind="py", entry="scripts/v2/策略契约/契约校验.py", stability="工作台", writes=False, machine=True, dry=False, doc="策略层契约校验器（P0 · 2026-10-19）。"),
+    dict(domain="contract", verb="契约门禁", kind="py", entry="scripts/v2/策略契约/契约门禁.py", stability="工作台", writes=False, machine=True, dry=False, doc="契约门禁 —— 门禁「策略契约」域载体：契约 42 条正负例自检 + 真实 decisions_final 的等价映射抽样（2026-10-21 审查 D1）。"),
     dict(domain="data", verb="内存守卫", kind="py", entry="scripts/v2/内存守卫.py", stability="稳定", writes=False, machine=True, dry=False, doc="内存守卫 —— 全系统顶层约束：**任何操作不得让系统内存占用超过 85%**（老板 2026-10-14 定）。"),
     dict(domain="data", verb="原始层", kind="py", entry="scripts/v2/原始层.py", stability="稳定", writes=False, machine=True, dry=False, doc="原始层（Source Raw Layer）—— **源返回的原样字节** 的落盘正本。"),
     dict(domain="data", verb="回看", kind="py", entry="scripts/v2/回看.py", stability="稳定", writes=False, machine=True, dry=True, doc="回看与自我优化 —— 一个模块管两件资产：① **DSH 会话归档** ② **操作台账（含结果）**"),

@@ -42,6 +42,28 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]                      # E:\A-data
 PY = sys.executable
 REPORT_ROOT = ROOT / "报告" / "回测"
+#: 认得的旗标（未知旗标 fail-fast —— CLI 契约 F6；`--help` 走静态帮助路径 F2）
+KNOWN_FLAGS = ("--full", "--json", "--help")
+
+_USAGE = """契约门禁 —— 策略契约的门禁载体（门禁「策略契约」域）
+
+用法：
+  python scripts\\v2\\策略契约\\契约门禁.py            门禁档：契约自检 + 产物抽样（前 6 文件，~2s）
+  python scripts\\v2\\策略契约\\契约门禁.py --full     全量档：扫遍 报告\\回测 的 decisions_final（~42s）
+  python scripts\\v2\\策略契约\\契约门禁.py --json     机器接口（envelope schema=1）
+"""
+
+
+def _guard(argv: list[str]) -> int | None:
+    """静态旗标守卫：`--help` 打印用法 rc=0；未知旗标 rc=2（与 CLI 规范 §6 F2/F6 同口径）。"""
+    if "--help" in argv or "-h" in argv:
+        print(_USAGE)
+        return 0
+    bad = [a for a in argv if a.startswith("-") and a not in KNOWN_FLAGS]
+    if bad:
+        print(f"bad_args: 未知旗标 {bad}（--help 看用法）", file=sys.stderr)
+        return 2
+    return None
 
 
 def _run(argv: list[str], timeout: int = 900) -> tuple[int, str]:
@@ -51,6 +73,9 @@ def _run(argv: list[str], timeout: int = 900) -> tuple[int, str]:
 
 
 def main(argv: list[str]) -> int:
+    _g = _guard(argv)
+    if _g is not None:
+        return _g
     full = "--full" in argv
     as_json = "--json" in argv
     limit = 6 if not full else 0

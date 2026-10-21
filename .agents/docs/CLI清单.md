@@ -163,6 +163,7 @@
 | meta | 工作台 | `scripts/v2/元数据/同步元数据表.py` | `%PY% scripts\v2\元数据\同步元数据表.py` | guard | — | — | ✓ | ✓ | 把元数据映射表写入业务层 lake(2026-09-28 起;原 minute_v2.duckd |
 | contract | 工作台 | `scripts/v2/策略契约/决策转订单.py` | `%PY% scripts\v2\策略契约\决策转订单.py` | argparse | — | — | ✓ | ✓ | P1 · 决策 → OrderIntent 等价映射 + 全量逐位对拍（2026-10-19）。 |
 | contract | 工作台 | `scripts/v2/策略契约/契约校验.py` | `%PY% scripts\v2\策略契约\契约校验.py` | argparse | — | — | ✓ | ✓ | 策略层契约校验器（P0 · 2026-10-19）。 |
+| contract | 工作台 | `scripts/v2/策略契约/契约门禁.py` | `%PY% scripts\v2\策略契约\契约门禁.py` | guard | — | — | ✓ | ✓ | 策略契约的**门禁载体**（2026-10-21 审查 D1 修复）。 |
 
 ## 3. 库豁免（6 个，非 CLI 面）
 
