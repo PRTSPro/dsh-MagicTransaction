@@ -237,7 +237,31 @@ pub fn load(path: Option<&str>) -> Result<Vec<XdxrEvent>, String> {
             })
         })
         .map_err(|e| format!("error: 读事件表失败: {e}"))?;
-    let mut out: Vec<XdxrEvent> = rows.flatten().collect();
+    // 🔴 A6（2026-10-21 审查）：修前 `rows.flatten()` **静默丢弃**解析失败的行
+    //    （NULL/类型异常都退化成 `Err`，而 flatten 把 Err 直接扔掉，无计数无告警）——
+    //    与文件头"事件缺失会让权益跳空"的承诺矛盾：读者以为会计层完整，实际少了几条。
+    //    修法：逐行读、**计数**并把丢弃行数打到 stderr（不 fail-closed：单条脏行不该让
+    //    整个回测跑不起来，但"少了几条"必须可见）。行数还会进 `CaReport`（见 dropped）。
+    let mut out: Vec<XdxrEvent> = Vec::new();
+    let mut dropped = 0usize;
+    let mut first_err: Option<String> = None;
+    for row in rows {
+        match row {
+            Ok(e) => out.push(e),
+            Err(e) => {
+                dropped += 1;
+                if first_err.is_none() {
+                    first_err = Some(e.to_string());
+                }
+            }
+        }
+    }
+    if dropped > 0 {
+        eprintln!(
+            "[strategy] 警告：除权事件表有 {dropped} 行**解析失败已丢弃**（例：{}）——              持有期的送转/分红可能不完整，请查事件表 NULL/类型",
+            first_err.as_deref().unwrap_or("-")
+        );
+    }
     // 归一化后可能退化为无数值事件（配股价缺失且无分红送转）→ 再剔一次
     out.retain(|e| e.div_per_share > 0.0 || e.send_per_share > 0.0 || e.pei_per_share > 0.0);
     Ok(out)

@@ -183,6 +183,21 @@ fn snap_positions(
     out
 }
 
+/// A7（2026-10-21 审查）：统计"权益里有多少 (标的×日) 用的是**往日**标记价"。
+///
+/// 契约：`mark_day[sym] != day` 且该标的**当前有持仓** ⇒ 该标的这一天的市值是沿用的。
+fn count_carried(
+    pf: &sim_core::pf_fut::PfFut,
+    mark_day: &HashMap<String, String>,
+    day: &str,
+) -> usize {
+    pf.positions
+        .keys()
+        .filter(|sym| pf.positions[*sym].total_lots() != 0)
+        .filter(|sym| mark_day.get(*sym).map(|d| d.as_str()) != Some(day))
+        .count()
+}
+
 #[derive(Debug)]
 pub struct FutSummary {
     pub trades: Vec<FutTrade>,
@@ -201,6 +216,11 @@ pub struct FutSummary {
     pub fees_total: f64,
     pub realized_pnl: f64,
     pub liquidations: usize,
+    /// **权益按陈旧收盘 mark 的 (标的×交易日) 次数**（A7，2026-10-21 审查）。
+    /// A 股侧同名计数器 `equity_carry_days` 早有（`equity.rs` 的 mark-to-last）；期货此前**没有**
+    /// ⇒ 某合约当日无 bar（停牌/缺数据/已到期）时标记价沿用往日收盘，曲线被"冻结"却**看不见**，
+    /// 读报告的人会把冻结段当成"波动很小"。0 = 全程新鲜（旧 run 无此键，属加法字段）。
+    pub equity_carry_days: usize,
     pub open_positions: usize,
     /// 收盘时仍持仓的合约（报告用）
     pub open_symbols: Vec<String>,
@@ -623,6 +643,9 @@ pub fn run(store: &FutStore, cfg: &FutCfg) -> Result<FutSummary, String> {
     //: 上一根已处理 bar 的时刻 —— 日切时它正是**上一交易日的末根 bar**（事件按时间排序）
     let mut prev_time = String::new();
     let mut dptr: HashMap<String, usize> = HashMap::new();
+    // A7：`(symbol, 该标的最近一根 bar 的交易日)` —— 判"当日无 bar、标记价沿用了往日"
+    let mut mark_day: HashMap<String, String> = HashMap::new();
+    let mut equity_carry_days = 0usize;
 
     for (sym, bi) in events {
         let bar = &store.bars[&sym][bi];
@@ -631,11 +654,19 @@ pub fn run(store: &FutStore, cfg: &FutCfg) -> Result<FutSummary, String> {
             .get(&sym)
             .ok_or_else(|| format!("error: {sym} 缺规格（应在 open 阶段拦下）"))?;
 
+        // A7：记录"该标的最近一次 mark 用的是哪一天的 bar"
+        mark_day.insert(sym.clone(), bar.trading_day.clone());
         // ① 日切：**先按当日最后一根 bar 的 marks 落上一天权益**（不是次日首根 —— 加密域前视 bug）
         if bar.trading_day != cur_day {
             if !cur_day.is_empty() {
+                equity_carry_days += count_carried(&pf, &mark_day, &cur_day);
                 let eq = pf.equity(&marks);
-                let mg = pf.margin_required(&marks).unwrap_or(0.0);
+                // A5（2026-10-21 审查）：**不许 `unwrap_or(0.0)`** —— 口径层返回 Err
+                //（规格缺失/价格非法）时会被静默当"保证金占用 0"，于是资金检查放行、
+                //报告里的保证金也是 0（假松 + 假数字）。改为 fail-closed 传上去。
+                let mg = pf.margin_required(&marks).map_err(|e| {
+                    format!("error: 日切保证金计算失败（持仓规格/标记价异常）: {e}")
+                })?;
                 equity.push((cur_day.clone(), pf.cash, eq, mg, eq - pf.cash));
                 // 同一次日切落**持仓快照**（与权益同源同价 ⇒ 两者必然自洽）；
                 // `prev_time` = 上一交易日的末根 bar（本 bar 已属新交易日）
@@ -858,10 +889,37 @@ pub fn run(store: &FutStore, cfg: &FutCfg) -> Result<FutSummary, String> {
             }
         }
     }
+    // 🔴 A4（2026-10-21 审查）：**收尾扫残留决策** —— 修前这些决策既不成交也不进 rejects
+    //    （"静默丢单"：交易数比策略想发的少几笔，排查会一路怀疑到策略逻辑上）。
+    //    两类分开报：① 该合约本窗**没有任何 bar**（数据/区间问题）② 决策晚于末根 bar（区间末端）。
+    for (sym, ds) in store.decisions.iter() {
+        let seen = dptr.get(sym).copied().unwrap_or(0);
+        let has_bar = store.bars.contains_key(sym);
+        for d in ds.iter().skip(seen) {
+            rejects.push(FutReject {
+                decision_time: d.time.clone(),
+                symbol: sym.clone(),
+                side: d.action.clone(),
+                reason: if has_bar {
+                    format!(
+                        "决策时刻 {t} 晚于该合约本窗末根 bar ⇒ 未成交（区间末端/数据缺口；step={s}）",
+                        t = d.time,
+                        s = d.step
+                    )
+                } else {
+                    "该合约本窗没有任何 bar（未上市/已到期/数据缺口）⇒ 未成交".to_string()
+                },
+            });
+        }
+    }
+
     // 收尾：最后一天的权益 + 持仓快照
     if !cur_day.is_empty() {
+        equity_carry_days += count_carried(&pf, &mark_day, &cur_day);
         let eq = pf.equity(&marks);
-        let mg = pf.margin_required(&marks).unwrap_or(0.0);
+        let mg = pf
+            .margin_required(&marks)
+            .map_err(|e| format!("error: 收尾保证金计算失败（持仓规格/标记价异常）: {e}"))?;
         equity.push((cur_day.clone(), pf.cash, eq, mg, eq - pf.cash));
         let mut snaps = snap_positions(&pf, &cur_day, &prev_time, &marks);
         positions.append(&mut snaps);
@@ -968,6 +1026,7 @@ pub fn run(store: &FutStore, cfg: &FutCfg) -> Result<FutSummary, String> {
         fees_total: pf.fees_paid,
         realized_pnl: pf.realized,
         liquidations,
+        equity_carry_days,
         open_positions: pf.positions.len(),
         open_symbols,
         roll_cost_total,
@@ -1081,7 +1140,10 @@ fn exec_decision(
 
     // ③ 开仓/加仓腿
     let eq = pf.equity(marks);
-    let required_now = pf.margin_required(marks).unwrap_or(0.0);
+    // A5：同上 —— 保证金算不出来时**不许**当 0 放行开仓
+    let required_now = pf
+        .margin_required(marks)
+        .map_err(|e| format!("error: 开仓前保证金计算失败: {e}"))?;
     let available = (eq - required_now).max(0.0);
     let one = fut::margin_required(px, 1, &spec) + fut::open_fee(px, 1, &spec);
     if one <= 0.0 {
@@ -1263,6 +1325,47 @@ mod tests {
     /// · 第 2 日 09:00 决策 sell（持多 ⇒ 平仓）→ 次根开盘 3100 成交
     ///   ⇒ 盈亏 (3100-3000)×10×1 = **1000**、平昨费 1、现金 = 9999 + 1000 - 1 = **10998**
     /// · 权益（第 2 日收盘 3100、无仓）= 10998
+    /// **A4（2026-10-21 审查）**：晚于末根 bar 的决策必须进 `rejects`，不许静默丢单。
+    ///
+    /// 修前：主循环只消费"有对应 bar 且 exec_here"的决策，循环结束**不再扫残留** ⇒
+    /// 区间末端那几笔既不成交也不留痕（"交易数比策略想发的少几笔"，排查会一路怀疑到策略逻辑）。
+    /// 另外钉住"该合约本窗没有任何 bar"那一路的文案（数据/区间问题，处置完全不同）。
+    #[test]
+    fn residual_decisions_are_rejected_not_dropped() {
+        let dir = tmpdir("fut_residual");
+        let bars = [
+            "'T1.X','2026-10-13 09:00:00','20261013',3000.0,3010.0,2990.0,3000.0,10.0,true",
+            "'T1.X','2026-10-13 09:01:00','20261013',3000.0,3010.0,2990.0,3005.0,10.0,true",
+        ];
+        let dec = [
+            // ① 晚于末根 bar（区间末端）：NextOpen 模式下没有下一根可成交
+            "'T1.X','2026-10-13 09:01:00','buy',1,NULL,false,0",
+            // ② 该合约本窗没有任何 bar
+            "'T2.X','2026-10-13 09:00:00','buy',1,NULL,false,0",
+        ];
+        // T2.X **有规格但本窗没有任何 bar**（数据/区间问题那一路）
+        let mut specs = spec_row();
+        specs.push("'T2.X',10.0,1.0,0.10,1.0,1.0,NULL,'by_lot'");
+        let (b, d, s) = fixture(&dir, &bars, &dec, &specs);
+        let store = FutStore::open(&b, &d, &s).expect("open");
+        let mut cfg = FutCfg::default();
+        cfg.capital = 10_000.0;
+        cfg.slippage_ticks = 0.0;
+        let sum = run(&store, &cfg).expect("run");
+
+        assert_eq!(sum.trades.len(), 0, "本窗不该有成交：{:?}", sum.trades);
+        let reasons: Vec<String> = sum.rejects.iter().map(|r| r.reason.clone()).collect();
+        assert!(
+            reasons.iter().any(|r| r.contains("晚于该合约本窗末根 bar")),
+            "① 区间末端残留决策必须记 rejects：{reasons:?}"
+        );
+        assert!(
+            reasons.iter().any(|r| r.contains("本窗没有任何 bar")),
+            "② 无 bar 合约的决策必须记 rejects（文案要分得开）：{reasons:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn single_day_hand_computed_matches_engine() {
         let dir = tmpdir("hand");

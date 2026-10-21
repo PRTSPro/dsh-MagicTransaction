@@ -1735,6 +1735,9 @@ fn run_backtest_fut(a: &BacktestArgs) -> Result<serde_json::Value, String> {
         "fut": {
             "realized_pnl": sim_core::fmt::round_n(s.realized_pnl, 4),
             "liquidations": s.liquidations as u64,
+            // A7（2026-10-21 审查）：权益里有几个 (标的×日) 用的是**往日**标记价
+            // （A 股同名计数器 `equity_carry_days` 早有；期货此前没有 ⇒ 冻结曲线不可见）
+            "equity_carry_days": s.equity_carry_days as u64,
             "open_positions": s.open_positions as u64,
             "open_symbols": s.open_symbols,
             "margin_final": sim_core::fmt::round_n(margin_final, 2),
