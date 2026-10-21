@@ -749,6 +749,15 @@ def _to_td_scalar(s: str, is_ts: bool, *, day_offset_s: float = ASHARE_DAY_OFFSE
     return ts.normalize() if hasattr(ts, "normalize") else ts
 
 
+#: **公开别名**（2026-10-18，task-3 阶段 2）：`pipeline` 一直 import 本模块的**私有**函数
+#: `_to_td_scalar`（`pipeline._mgr_row_keys`）—— 架构审查把它列为"会被漏掉的 4 个地雷"之一：
+#: 私有名跨模块调用 ⇒ 任何重构（合并三分域 / 改名 / 搬去域插件）都会**静默崩在运行时**，
+#: 而门禁与静态检查都不管（`契约冻结清单.md` 只钉了 `runner.py` 的 `allow_short`）。
+#: 这里给公开别名并让管线引用它：**行为逐位不变**（同一函数对象），只是把"事实上的公开面"
+#: 变成"显式声明的公开面"。`_to_td_scalar` 保留（本模块内与既有测试仍在用）。
+to_td_scalar = _to_td_scalar
+
+
 def bars_time_type(bars_path: str | os.PathLike) -> str:
     """bars 快照 time 列的 DuckDB 类型（DATE / TIMESTAMP / TIMESTAMP_NS…）——引擎要求两侧一致。"""
     import duckdb
@@ -802,6 +811,11 @@ def write_decisions(df: pd.DataFrame, bars_path: str | os.PathLike,
         if "reduce_only" in d.columns:
             d["reduce_only"] = d["reduce_only"].fillna(False).astype(bool)
             sel += ", reduce_only"
+        # weight 条件落盘（契约 v6 / P4，2026-10-19）：策略给出**目标权重**时才带该列
+        # ⇒ 没有 weight 的决策文件 schema 与改动前**逐位一致**（引擎按列存在性启用协议）。
+        if "weight" in d.columns:
+            d["weight"] = pd.to_numeric(d["weight"], errors="coerce").astype("Float64")
+            sel += ", weight"
         con.execute(
             f"COPY (SELECT {sel} FROM dec ORDER BY time, action, ts_code) "
             f"TO '{p}' (FORMAT PARQUET)")
@@ -865,7 +879,34 @@ def merge(entries: pd.DataFrame, mgr: ManageResult,
     if "qty" not in df.columns:
         df["qty"] = pd.NA
     df["qty"] = df["qty"].astype("Int64")
-    df["frac"] = pd.NA
+    # 🔴 **entries 侧的逐笔仓位 `frac` 必须直通**（契约 v5 的**第二层**，缺陷单 DEF-20261016-07）：
+    #     `signals()` 算出的逐笔仓位由 `runner.run_to_parquet` 写进 entries（那是 DEF-20261016-05
+    #     修的第一层），而这里原先**无条件 `df["frac"] = pd.NA`** ⇒ 只要策略带 `manage`
+    #     （**哪怕它一条决策都不发** —— 如 `crypto_trend_daily` 的 `manage()` 直接 return None）
+    #     就走两遍路径、于是策略的仓位设计在**合并环节被静默抹平**，引擎退回全局
+    #     `size_fraction`（每笔相同）：`engine_crypto.rs` 走 `(None, None) => cash × size_fraction`。
+    #     实测（同策略、同区间 2023-11-01~2026-10-15、同成本与真实资金费、同 bars）：
+    #       固定 size_fraction=0.05 → **+30.00%**（夏普 0.433 / MDD −29.2%）
+    #       逐笔 frac（vol target）  → **+74.68%**（夏普 0.759 / MDD −27.5%）
+    #       两跑**决策集逐位相同**（9,662 条 / 成交 6,944 笔 / 拒单 2,721 —— 只有仓位口径不同）
+    #     ⇒ 不是精度差异，是**口径完全不同**；受害面 = vol target / 风险平价 / 仓位型市场闸门 /
+    #       回撤闸门（一切"逐笔仓位"语言）。
+    #     ⚠️ **缺列时保持原样（不加列、不填值）**：与 runner 的 frac / 契约 v4 的 `reduce_only`
+    #     同款约定 —— 既有 run 的 decisions 文件**逐字节不变**（sha256 可核）。
+    #     ⚠️ 用可空 `Float64`（与下面 manage 侧 `mg["frac"].astype("Float64")` 同源）：
+    #     entries 从 parquet 读进来是 `float64 + NaN`，两侧不统一的话"空值"落盘口径会分叉。
+    #     ⚠️ **非数值列 fail-closed**（不是静默 coerce 成 NULL）：把 VARCHAR/布尔占位悄悄变成
+    #     "没有仓位"就是本单的同款病（列在、值没了），宁可报错。
+    if "frac" in df.columns:
+        try:
+            df["frac"] = df["frac"].astype("Float64")
+        except (TypeError, ValueError) as e:
+            raise BadArgs(
+                f"entries 的 frac 列不是数值（{type(e).__name__}: {e}）—— 契约 v5："
+                f"frac = 保证金占可用现金比例（DOUBLE，值域 (0,1]），"
+                f"请让 signals() 的 SQL 输出数值列（如 CAST(... AS DOUBLE)）") from e
+    else:
+        df["frac"] = pd.NA
 
     # blocks / scales（按时间窗与代码集合作用在 entry 行）
     t_str = df["time"].astype(str)
@@ -895,6 +936,12 @@ def merge(entries: pd.DataFrame, mgr: ManageResult,
     _cols = ["ts_code", "time", "action", "qty", "frac", "note"]
     if "prio" in df.columns:
         _cols.append("prio")
+    # 🔴 契约 v6（P4）`weight`（目标权重）与 prio 同族：它是**策略在信号 SQL 里声明**的口径，
+    #    修前 `_cols` 不含 weight ⇒ 两遍路径**静默丢列** ⇒ 引擎退回 `size_fraction`
+    #    （2026-10-21 实测：同一策略单遍 qty=25000、两遍掉到 95000 = 5.5 亿 vs 1 亿口径混用）。
+    #    条件透传：entries 侧不带该列时输出 schema 与改动前逐位一致（A 股既有 run 不受影响）。
+    if "weight" in df.columns:
+        _cols.append("weight")
     # reduce_only（契约 v4，2026-10-03 review C-2）：**只有加密 manage 产**（`ctx.close()`
     # 发的平仓单带 true）。条件透传，理由与 prio 同：A 股两侧都不带该列 ⇒ 输出 schema
     # 与改动前逐位一致；而加密侧两侧都带 ⇒ 引擎 input.rs 按列存在性启用「仅减仓」守门，
@@ -937,6 +984,9 @@ def merge(entries: pd.DataFrame, mgr: ManageResult,
         mg["frac"] = mg["frac"].astype("Float64")
         if "prio" in df.columns:
             mg["prio"] = pd.NA
+        # weight 同 prio：manage 侧不产目标权重列 ⇒ 置 NA（引擎按"该行没给 weight"处理）
+        if "weight" in df.columns:
+            mg["weight"] = pd.NA
         if _has_ro:
             mg["reduce_only"] = mg["reduce_only"].fillna(False).astype(bool)
         # manage 侧未声明 step 的（A 股全部、加密非 target 的）也置 NA

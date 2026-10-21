@@ -35,8 +35,13 @@ import json
 import os
 import re
 import shutil
+import sys
 from datetime import datetime
 from pathlib import Path
+
+# 域注册表（2026-10-18 task-3 阶段 2）：报告的"按市场分块 / 年化天数兜底"改读表声明，
+# 不再在产物层写 `str(market) == "crypto"` 这类字面量（口径单一来源 = sources.DOMAINS）。
+from .sources import DEFAULT_DOMAIN, market_spec
 
 __all__ = ["DEFAULT_ROOT", "build_run_dir_name", "parse_run_dir_name", "write_run_artifacts",
            "list_runs", "ensure_root_readme"]
@@ -47,6 +52,18 @@ INDEX_DB = r"E:\A-data\ducklake_idx"     # 指数日线库（2026-09-29 DuckLake
 DEFAULT_INDEX = "000300.SH"              # 缺省指数基准：沪深300（库内无中证800/000906）
 _RUN_RE = re.compile(r"^(\d{8}_\d{6})_(\d{8})-(\d{8})_(full|rolling|signal)$")
 _LEGACY_RE = re.compile(r"^(\d{8}_\d{6})_(full|rolling|signal)$")
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    """原子落盘（`.tmp` + `os.replace`）—— 2026-10-21 审查 **B8**。
+
+    修前是一路 `Path.write_text(...)` 直写：中途抛错/磁盘满/进程被杀会留下**半截
+    JSON / CSV**。产物是复现凭据，读到半截文件的人得到的是"这轮跑过"的错觉
+    （JSON 至少会报错，CSV 会静默少行 —— 后者才是真坑）。
+    """
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8", newline="")
+    os.replace(tmp, path)
 
 
 def build_run_dir_name(when: datetime, start: str, end: str, mode: str) -> str:
@@ -515,7 +532,11 @@ def write_run_artifacts(
     # `market` 判据在此**提前**定义：run.json 的 `bankrupt`（2026-10-03 review CE-CR-02）
     # 与报告的加密专属段共用它；只在报告段定义会让 run_meta 取不到（而 NameError 会被
     # `_emit_report` 的 except 吞成 report_error ⇒ **静默丢产物**，本仓库踩过同款）。
-    _is_crypto = str(market) == "crypto"
+    # ⚠️ 2026-10-18（task-3 阶段 2）：判据从 `str(market) == "crypto"` 改为**查注册表**
+    # （`sources.market_spec`）—— "哪个 market 有加密块/年化几天"是**域表的知识**，
+    # 不该在产物层再写一遍字面量。未注册的 market ⇒ 回落缺省域（`DEFAULT_DOMAIN`）。
+    _md = market_spec(market) or DEFAULT_DOMAIN
+    _is_crypto = _md.key == "crypto"
     exe = os.environ.get("STRATEGY_EXE", r"E:\A-data\scripts\md_tools\target\release\strategy.exe")
     # 2026-09-24 review：快照常带预热余量（区间早于 start）→ 曲线按目录声称的区间裁剪
     # 2026-10-12：裁剪规则提为 reports.window_equity（sweep/stress 共用，避免两套窗口口径）
@@ -527,8 +548,10 @@ def write_run_artifacts(
     stats = result.get("stats") or {}
     mg = result.get("manage") or {}
     pct = lambda v: f"{v * 100:+.2f}%" if isinstance(v, (int, float)) else "—"  # noqa: E731
-    # 年化日数：**引擎自报优先**（唯一权威），取不到按市场推 —— A 股 244 / 加密 365
-    _annual_days = perf.get("annual_days") or (365 if _is_crypto else 244)
+    # 年化日数：**引擎自报优先**（唯一权威），取不到按域表推（`DomainSpec.annual_days`：
+    # A 股/ETF/期货 244 / 加密 365）。2026-10-18：字面量 `(365 if _is_crypto else 244)`
+    # 改为读注册表字段 —— 同一口径只留一处（判据 D3 钉住它与引擎实测值同源）。
+    _annual_days = perf.get("annual_days") or _md.annual_days
     if isinstance(_annual_days, float) and _annual_days.is_integer():
         _annual_days = int(_annual_days)
     window_perf = _window_perf(eq, _annual_days, perf.get("obs"))   # 窗口口径（新增）
@@ -565,16 +588,18 @@ def write_run_artifacts(
     # 新块 window_perf / funnel / benchmarks 要在同一份机器接口里一次写全。
 
     # ---- trades / equity / 基准 ----
-    (run_dir / "trades.json").write_text(
-        json.dumps(result.get("trades_all", []), ensure_ascii=False, indent=1),
-        encoding="utf-8", newline="")
-    with open(run_dir / "equity_curve.csv", "w", encoding="utf-8", newline="") as f:
-        f.write("date,equity\n")
-        for d, v in eq:
-            f.write(f"{d},{v}\n")
+    _write_text_atomic(run_dir / "trades.json",
+                       json.dumps(result.get("trades_all", []), ensure_ascii=False, indent=1))
+    _write_text_atomic(run_dir / "equity_curve.csv",
+                       "date,equity\n" + "".join(f"{d},{v}\n" for d, v in eq))
     bc: list = []
     ic: list = []
     bc_basis = ""
+    # 🔴 2026-10-21 审查 **B7**：基准失败**逐项**捕获且必须留痕。
+    #    修前：整段一个 `try`，任一基准抛错就 `bc, ic, bc_basis = [], [], ""` ——
+    #    ① **把已经算成功的同池等权一起清空**（连坐）；② 没有任何 `benchmark_error` 字段
+    #    （对照 `pool_error` 早有先例）⇒ 报告里"没有基准"与"基准算炸了"长得一模一样。
+    bench_errors: list[str] = []
     # 🔴 **加密 run 不挂沪深300基准**（2026-10-02 全项目审查 SP-08/XD-04 修）：
     # 原先无条件 `_index_curve(index_db, "000300.SH", …)` ⇒ 加密回测的报告里出现
     # 「指数 000300.SH」曲线与 `index_000300.SH` 列 —— **A 股基准挂在 7×24 的加密策略上**，
@@ -584,24 +609,38 @@ def write_run_artifacts(
     if bars_path and os.path.exists(bars_path):
         try:
             bc, bc_basis = _benchmark_curve(bars_path, run_start, run_end)
-            ic = [] if _is_crypto else _index_curve(index_db, index_code or "",
-                                                    run_start, run_end)
-            with open(run_dir / "benchmark_curve.csv", "w", encoding="utf-8", newline="") as f:
+        except Exception as e:                       # noqa: BLE001 —— 单项失败不连坐
+            bench_errors.append(f"pool_equal_weight: {type(e).__name__}: {e}")
+            print(f"[warn] 同池等权基准计算失败（不阻断产物）：{type(e).__name__}: {e}",
+                  file=sys.stderr)
+        if not _is_crypto:
+            try:
+                ic = _index_curve(index_db, index_code or "", run_start, run_end)
+            except Exception as e:                   # noqa: BLE001
+                bench_errors.append(f"index_{index_code}: {type(e).__name__}: {e}")
+                print(f"[warn] 指数基准计算失败（不阻断产物）：{type(e).__name__}: {e}",
+                      file=sys.stderr)
+        if bc or ic:
+            try:
+                lines = []
                 # 表头真行必须有:此前表头只在 # 注释行里,read_csv(comment='#') 会把
                 # 首个数据行当表头,静默错位一行(2026-09-26 审查 P0-7)
                 if ic:
-                    f.write("# 两列基准：equal_weight=同池等权 buy&hold（首日归一，后复权含分红）；\n"
-                            f"# index_{index_code}=指数收盘归一（价格指数，不含分红）\n")
-                    f.write(f"date,equal_weight,index_{index_code}\n")
+                    lines.append(
+                        "# 两列基准：equal_weight=同池等权 buy&hold（首日归一，后复权含分红）；\n"
+                        f"# index_{index_code}=指数收盘归一（价格指数，不含分红）\n")
+                    lines.append(f"date,equal_weight,index_{index_code}\n")
                     m = dict(ic)
                     for d, v in bc:
-                        f.write(f"{d},{v},{m.get(d, '')}\n")
+                        lines.append(f"{d},{v},{m.get(d, '')}\n")
                 else:
-                    f.write("# 口径：同池等权 buy&hold（池内标的等权、区间首日归一），非指数\ndate,return\n")
+                    lines.append("# 口径：同池等权 buy&hold（池内标的等权、区间首日归一），非指数\n"
+                                 "date,return\n")
                     for d, v in bc:
-                        f.write(f"{d},{v}\n")
-        except Exception:  # noqa: BLE001 —— 基准失败不阻断产物
-            bc, ic, bc_basis = [], [], ""
+                        lines.append(f"{d},{v}\n")
+                _write_text_atomic(run_dir / "benchmark_curve.csv", "".join(lines))
+            except OSError as e:
+                bench_errors.append(f"benchmark_curve.csv: {type(e).__name__}: {e}")
 
     # ---- 基准数值摘要（2026-10-07 产物增强）：曲线末值 = 区间累计收益 ----
     benchmarks: dict = {}
@@ -615,20 +654,25 @@ def write_run_artifacts(
         if _ew is not None:
             benchmarks["pool_equal_weight_daily"] = {
                 "return": _ew, "basis": _ew_basis, "start": run_start, "end": run_end}
-    except Exception:  # noqa: BLE001 —— 第二基准失败不阻断产物
-        pass
+    except Exception as e:  # noqa: BLE001 —— 第二基准失败不阻断产物
+        # B7：失败也要留痕（修前是 `pass` —— 报告里"没有日度等权"与"它算炸了"无法区分）
+        bench_errors.append(f"pool_equal_weight_daily: {type(e).__name__}: {e}")
+        print(f"[warn] 日度等权基准计算失败（不阻断产物）：{type(e).__name__}: {e}",
+              file=sys.stderr)
     if ic:
         benchmarks[f"index_{index_code}"] = {
             "return": _curve_final(ic), "basis": "指数收盘（价格指数，不含分红）",
             "start": ic[0][0], "end": ic[-1][0]}
+    # B7 留痕：`None` = 全部成功；字符串 = 谁失败了（与 `pool_error` 同族口径）
+    run_meta["benchmark_error"] = "；".join(bench_errors) if bench_errors else None
 
     # ---- 机器接口（**放最后写**：window_perf / funnel / benchmarks 要一次写全）----
     metrics = {**slim, "run": run_meta, "window_perf": window_perf,
                "funnel": funnel, "benchmarks": benchmarks}
-    (run_dir / "metrics.json").write_text(json.dumps(metrics, ensure_ascii=False, indent=1),
-                                          encoding="utf-8", newline="")
-    (run_dir / "run.json").write_text(json.dumps(run_meta, ensure_ascii=False, indent=1),
-                                      encoding="utf-8", newline="")
+    _write_text_atomic(run_dir / "metrics.json",
+                       json.dumps(metrics, ensure_ascii=False, indent=1))
+    _write_text_atomic(run_dir / "run.json",
+                       json.dumps(run_meta, ensure_ascii=False, indent=1))
     try:
         _render_chart(eq, bc, run_dir / "performance.png", strategy_name,
                       run_start, run_end, ic=ic, index_code=index_code)
@@ -844,7 +888,8 @@ def write_run_artifacts(
     # 「哪些东西我们没建模」（涨跌停/强平盘中穿仓/滑点近似）。
     # 引擎侧一直在报（`main.rs` 的 `"fut"` 块：`costs` 回显 + `unmodeled` 清单），只是被丢了。
     # ⚠️ **只在 market=="fut" 时出现** —— A 股/加密报告 schema 逐字不变（有回归钉死）。
-    if str(market) == "fut":
+    # 2026-10-18：判据从字面量改为**域表键**（`_md.key`，同一处声明）。
+    if _md.key == "fut":
         _fu = result.get("fut") or {}
         _c = _fu.get("costs") or {}
         _rct = _c.get("roll_cost_total")

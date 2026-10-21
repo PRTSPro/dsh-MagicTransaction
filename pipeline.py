@@ -278,16 +278,21 @@ def _eff_params(engine_json: dict, fill_mode: str, defer_max: str, sell_fill,
     # 2026-10-18（task-3 阶段 2）：判据从 `== "crypto"` 改为**查注册表**
     # （`market_spec(引擎回显的 market)`）；未注册的 market ⇒ None ⇒ 按"支持"记（旧行为）。
     _md = market_spec(_cfg.get("market"))
+    _no_defer = _md is not None and not _md.supports_defer_max
+    # 🔴 2026-10-21 审查 B2（另一半）：`defaults_applied` 同样不许谎报 —— 对"根本不适用
+    # 该旗标"的域，缺省清单里出现 `defer_max` 会让人以为"跑了引擎缺省"，可引擎连旗标都没收到。
+    _defaults = [x for x in (defaults_applied or [])
+                 if not (_no_defer and x == "defer_max")]
     return {
         "fill_mode": fill_mode,
         "sell_fill": sell_fill,
-        "defer_max": None if (_md is not None and not _md.supports_defer_max) else defer_max,
+        "defer_max": None if _no_defer else defer_max,
         "capital": _capital_effective(engine_json),
         # A 股成本四件套的**实际生效值**（引擎回显，含 overridden 清单）—— 加密域无此键 ⇒ None。
         # 成本假设必须进产物：看不见"按什么费率算的"就无法复现（2026-10-12）。
         "fees": _cfg.get("fees"),
         "converge_rounds": rounds,
-        "defaults_applied": list(defaults_applied),
+        "defaults_applied": _defaults,
     }
 
 
@@ -346,7 +351,12 @@ def _emit_report(res: dict, *, strat, strategy_path: str, bars: str, out_dir, pl
             market=_market,
             fill_mode=(res.get("effective_params") or {}).get("fill_mode") or fill_mode,
             sell_fill=(res.get("effective_params") or {}).get("sell_fill"),
-            defer_max=str((res.get("effective_params") or {}).get("defer_max") or 3),
+            # 🔴 2026-10-21 审查 B2：**不许 `or 3`**。`_eff_params` 对 crypto/fut 已把
+            # defer_max 记成 None（"引擎不吃该旗标"），这里再 `or 3` 就把假生效值写回 run.json：
+            # 同一 run 的 `run.json.defer_max="3"` 与 `metrics.effective_params.defer_max=null`
+            # **自相矛盾**（3 份真实 crypto/fut run 复现），而 run.json 是复现凭据 ⇒
+            # 后人无法分辨"真用了 3"与"根本不适用"。缺省要落 **null**，别落一个假数字。
+            defer_max=(res.get("effective_params") or {}).get("defer_max"),
             index_code=pl.get("index_code", "000300.SH"),
             capital=(res.get("effective_params") or {}).get("capital"),
             defaults_applied=(res.get("effective_params") or {}).get("defaults_applied"),
@@ -552,6 +562,12 @@ def _run_account_loop(
             "eq_last_day": str(_eq_rows[-1][0]) if _eq_rows else None,
             "eq_last": float(_eq_rows[-1][1]) if _eq_rows else None,
         })
+        # 🔴 2026-10-21 审查 **B5**：`manage_rejects` 修前是**常量 0**（只初始化、从不累加）⇒
+        #    汇总里"入场信号被 manage 拒掉多少"永远显示 0（真实 46/61 那种量级的可执行性问题
+        #    在汇总层被抹平）。按 (决策时刻, 代码, 方向) 与 manage 本段决策集匹配统计。
+        if mgr_dec is not None and not mgr_dec.empty:
+            mgr_rejects_n += _count_manage_rejects(
+                d, mgr_dec, t_ty, reject_key=getattr(_rd, "reject_key", None))
         state_dir, account = st_k, acc_k
 
     # ---------- 拼接（X1 修复后：**按段拼接**，段界对齐续跑点；成交按段序） ----------
@@ -607,8 +623,24 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     from .runner import run_to_parquet
 
     strategy_path = str(pl["strategy"])
-    out_dir = Path(pl.get("out_dir") or Path(strategy_path).parent)
+    # 🔴 2026-10-21 审查 **B8**：不给 `out_dir` 时**不许**落到策略源码目录。
+    #    修前 `Path(pl.get("out_dir") or Path(strategy_path).parent)` —— API 调用方漏传
+    #    就把 decisions/state/tmp/entries 一大堆中间产物写进 `examples/ashare/`，
+    #    混在策略文件里（既脏仓库又会被下一次"策略目录扫描"当成产物）。
+    #    修后：落到**仓内受控暂存区**（`_state/tmp/<策略名>_<pid>_<ts>`），成功与否都能一眼分离。
+    if pl.get("out_dir"):
+        out_dir = Path(str(pl["out_dir"]))
+        out_dir_explicit = True
+    else:
+        import time as _time
+        _repo = Path(__file__).resolve().parents[2]          # E:\A-data（apps\strategy\pipeline.py）
+        out_dir = (_repo / "_state" / "tmp"
+                   / f"{Path(strategy_path).stem}_{os.getpid()}_{int(_time.time())}")
+        out_dir_explicit = False
     out_dir.mkdir(parents=True, exist_ok=True)
+    if not out_dir_explicit:
+        print(f"[warn] 未给 out_dir ⇒ 中间产物落 {out_dir}"
+              f"（2026-10-21 审查 B8：不再写进策略源码目录）", file=sys.stderr)
 
     strat = load(strategy_path)
     if pl.get("params_override"):
@@ -1417,6 +1449,23 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
             cur_state = nxt_state
 
     mr = rounds[-1]["manage_rejects"]
+    # 🔴 2026-10-21 审查 **B6**：跑满上限仍未收敛时**必须出声**。
+    #    修前：`converged=False` 只体现在产物字段里（`reports.py` 的人读视图会印 ✅/❌），
+    #    但 **stderr 一句没有、rc 仍 0** ⇒ 脚本/CI 驱动时完全看不见"决策集与账户不一致"。
+    #    这里补两件事：① stderr 告警；② 把**未收敛的原因**二分开（打满上限 / 稳定但拒单未清零）
+    #    —— 两者处置完全不同，混成一句"未收敛"等于没说。
+    #    ⚠️ rc 不动（既有绿 run 不得因为这条变红：那是口径变更，须老板拍板）。
+    if not converged:
+        _last = rounds[-1] if rounds else {}
+        _why = ("达上限仍未稳定（相邻两轮决策集不同）"
+                if not _last.get("stable")
+                else f"决策集已稳定但 manage 拒单未清零（{_last.get('manage_rejects')} 条）")
+        print(f"[warn] manage 两遍管線**未收敛**：跑了 {len(rounds)}/{converge} 轮，原因={_why}"
+              f" —— 决策集与账户状态可能不一致，结论请按 `manage.converged=false` 判读",
+              file=sys.stderr)
+        res_converge_note = _why
+    else:
+        res_converge_note = None
     res = {
         **keep,
         "bars_intraday": bars_intraday,       # 物化后的实际路径（来源 spec 在 keep 里已被覆盖）
@@ -1450,6 +1499,8 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
             "rounds": len(rounds),
             "rounds_detail": rounds,
             "converged": converged,
+            # B6：未收敛的**原因**（打满上限 / 稳定但拒单未清零）；收敛时为 None
+            "converge_note": res_converge_note,
             "manage_rejects": mr,
             "state_dir": cur_state,
             "seconds": round(mgr.seconds, 3),

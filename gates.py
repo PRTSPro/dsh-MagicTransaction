@@ -57,7 +57,7 @@ def parse_gate_table(text: str) -> dict[str, dict]:
 
 
 def _runs(report_dir: Path) -> list[dict]:
-    """报告区里的 run（含 metrics.json 的目录），解析窗口与绩效。"""
+    """报告区里的 run（含 metrics.json 的目录），解析窗口、绩效与**实际池**。"""
     rows: list[dict] = []
     if not report_dir.is_dir():
         return rows
@@ -69,8 +69,29 @@ def _runs(report_dir: Path) -> list[dict]:
             md = json.loads(m.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        rows.append({"dir": str(d), "name": d.name, "metrics": md})
+        rows.append({"dir": str(d), "name": d.name, "metrics": md,
+                     "pool": _run_pool(d)})
     return rows
+
+
+def _run_pool(d: Path) -> str | None:
+    """该 run **实际**用的池（`run.json.pool.members[0].source`，形如 `pool:csi800_real`）。
+
+    ⚠️ 取不到就返回 None（老 run 没有 pool 块 / 文件坏了）——**不许**拿"目录名"或
+    "CONFIG 现在的池"顶替：那正是闸 6 会挑错 run 的成因（2026-10-21 审查 E1）。
+    """
+    rj = d / "run.json"
+    if not rj.exists():
+        return None
+    try:
+        j = json.loads(rj.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    mem = ((j.get("pool") or {}).get("members") or [])
+    if not mem:
+        return None
+    src = str(mem[0].get("source") or "").strip()
+    return src or None
 
 
 def _windows(rows: list[dict]) -> set[str]:
@@ -168,33 +189,60 @@ def gates(strategy_file: str, report_root: str | None = None,
         except ValueError:
             return -1
     if rows:
-        # 同级（同窗口宽度）取**最新**（目录名以时间戳开头）—— 否则会误取到修复前的旧 run
-        # （实测踩到：取到 CA 修复前的 +36.27% run，而官方口径已是 +158.13%）。
-        main = (max(rows, key=lambda r: (_span(r), r["name"]))
-                if any(_span(r) >= 0 for r in rows) else rows[-1])
-        _same = [r["name"] for r in rows if _span(r) == _span(main) and r is not main]
-        md = main["metrics"]
-        bm = (md.get("benchmarks") or {})
-        ew = (bm.get("pool_equal_weight") or {}).get("return")
-        ret = ((md.get("perf") or {}).get("total_return"))
-        trades = (md.get("stats") or {}).get("trades")
-        if _same:
-            res["6"]["action"] = (f"报告区另有 {len(_same)} 个同窗 run（{_same[-2:]}）—— 取最新 "
-                                  f"{main['name']}；旧的可能已被修复取代，建议归档/标注。")
-        res["6"].update({"run": main["name"], "total_return": ret,
-                         "pool_equal_weight": ew, "trades": trades})
-        bad = []
-        if ew is None:
-            bad.append("产物无同池等权基准（benchmarks.pool_equal_weight）")
-        elif ret is not None and ret <= ew:
-            bad.append(f"未跑赢同池等权（{ret:.2%} vs {ew:.2%}）")
-        if isinstance(trades, int) and trades < 100:
-            bad.append(f"成交 {trades} 笔 <100（笔数不足，容量/统计意义存疑）")
-        if bad:
-            if res["6"]["status"] != "missing":
-                res["6"]["status"] = "fail"
-            res["6"]["action"] = "；".join(bad) + (
-                " " + res["6"]["action"] if res["6"]["action"] else "")
+        # 🔴 2026-10-21 审查 **E1**（high）：**先按本策略口径池过滤**，再在池内挑"窗口最宽 + 最新"。
+        #    修前只看窗口宽度 ⇒ 报告区一旦混池（实测 10/32 个策略目录、最多 8 种池），
+        #    挑到的 run 属于哪个池是**偶然**：b2_lowvol 被挑中 `pool:csi800_real`（静态前视池）
+        #    的那个 run，判「未跑赢（119.50% vs 144.97%）」；而同窗**官方池** b2_lowvol_800 的
+        #    run 是 72.44% vs 9.08%（大幅跑赢）。**同一机制也可能假绿**（旧池恰好跑赢时）。
+        cand, pool_note = rows, ""
+        if pools:
+            want = {f"pool:{p}" for p in pools}
+            same = [r for r in rows if r.get("pool") in want]
+            unknown = [r for r in rows if not r.get("pool")]
+            if same:
+                cand = same
+                pool_note = f"同池 run {len(same)}/{len(rows)}（{sorted(want)}）"
+            elif unknown:
+                cand = unknown
+                pool_note = (f"⚠ 报告区没有与 CONFIG.universe 同池的 run（要求 {sorted(want)}），"
+                             f"{len(unknown)} 个老 run 无池信息 ⇒ 按未知池评估，建议重跑官方池全窗")
+            else:
+                cand = []
+                if res["6"]["status"] != "missing":
+                    res["6"]["status"] = "fail"
+                res["6"]["action"] = (
+                    f"报告区 {len(rows)} 个 run **没有一个**用的是 CONFIG.universe 的池 "
+                    f"{sorted(want)}（现有：{sorted({str(r.get('pool')) for r in rows})}）"
+                    f" ⇒ 闸 6「跑赢同池等权」无从判定；先跑一次官方池全窗回测")
+        if cand:
+            # 同级（同窗口宽度）取**最新**（目录名以时间戳开头）—— 否则会误取到修复前的旧 run
+            # （实测踩到：取到 CA 修复前的 +36.27% run，而官方口径已是 +158.13%）。
+            main = (max(cand, key=lambda r: (_span(r), r["name"]))
+                    if any(_span(r) >= 0 for r in cand) else cand[-1])
+            _same = [r["name"] for r in cand if _span(r) == _span(main) and r is not main]
+            md = main["metrics"]
+            bm = (md.get("benchmarks") or {})
+            ew = (bm.get("pool_equal_weight") or {}).get("return")
+            ret = ((md.get("perf") or {}).get("total_return"))
+            trades = (md.get("stats") or {}).get("trades")
+            if _same:
+                res["6"]["action"] = (f"报告区另有 {len(_same)} 个同窗 run（{_same[-2:]}）—— 取最新 "
+                                      f"{main['name']}；旧的可能已被修复取代，建议归档/标注。")
+            res["6"].update({"run": main["name"], "total_return": ret,
+                             "pool_equal_weight": ew, "trades": trades,
+                             "pool": main.get("pool"), "pool_filter": pool_note})
+            bad = []
+            if ew is None:
+                bad.append("产物无同池等权基准（benchmarks.pool_equal_weight）")
+            elif ret is not None and ret <= ew:
+                bad.append(f"未跑赢同池等权（{ret:.2%} vs {ew:.2%}）")
+            if isinstance(trades, int) and trades < 100:
+                bad.append(f"成交 {trades} 笔 <100（笔数不足，容量/统计意义存疑）")
+            if bad:
+                if res["6"]["status"] != "missing":
+                    res["6"]["status"] = "fail"
+                res["6"]["action"] = "；".join(bad) + (
+                    " " + res["6"]["action"] if res["6"]["action"] else "")
 
     ok = sum(1 for v in res.values() if v["status"] == "ok")
     return {"strategy": name, "file": str(strategy_file), "notes": str(notes),
@@ -249,6 +297,50 @@ def _self_test() -> int:
                        'def signals(ctx):\n    raise NotImplementedError\n', encoding="utf-8")
         r3 = gates(str(sd2), report_root=str(root / "报告"), pool_ledger=str(led))
         ok3 = r3["gates"]["0"]["status"] == "fail" and "notes_exists" in r3
-        print("自检：%s（齐全=%s 缺闸=%s 无池=%s）" % (
-            "通过" if (ok1 and ok2 and ok3) else "不通过", ok1, ok2, ok3))
-        return 0 if (ok1 and ok2 and ok3) else 1
+        # 🔴 2026-10-21 审查 E1：报告区**混池**时闸 6 必须按 `CONFIG.universe` 的池挑 run。
+        #    样例照抄真实形态（b2_lowvol）：宽窗 + 最新的是**别的池**（csi800_real，前视池）
+        #    且"未跑赢"（1.195 vs 1.4497）；窄窗那个才是**官方池 t_pool** 且跑赢（0.7244 vs 0.0908）。
+        #    修前按"窗口最宽 + 最新"挑 ⇒ 判 fail（假红）；修后必须判 ok 且指出用的是 t_pool。
+        rep2 = root / "报告" / "t_gate3"
+        rep2.mkdir(parents=True)
+        (rep2 / "NOTES.md").write_text(
+            "## 三、六道闸证据链\n\n| 闸 | 判据 | 实测 |\n|:--|:--|:--|\n" + full,
+            encoding="utf-8")
+
+        def _mk(d, ret, ew, pool, trades=200):
+            d.mkdir()
+            (d / "metrics.json").write_text(json.dumps(
+                {"perf": {"total_return": ret}, "stats": {"trades": trades},
+                 "benchmarks": {"pool_equal_weight": {"return": ew}}}), encoding="utf-8")
+            (d / "run.json").write_text(json.dumps(
+                {"pool": {"members": [{"source": pool}]}}), encoding="utf-8")
+
+        _mk(rep2 / "20261011_120000_20250101-20261231_full", 1.195, 1.4497, "pool:csi800_real")
+        _mk(rep2 / "20261011_130000_20250101-20260630_full", 0.7244, 0.0908, "pool:t_pool")
+        sd3 = root / "s3.py"
+        sd3.write_text(
+            'CONFIG = {"name": "t_gate3", "universe": ["pool:t_pool"], "freq": "day",'
+            ' "period": ["20250101", "20261231"]}\n'
+            'def signals(ctx):\n    raise NotImplementedError\n', encoding="utf-8")
+        g6 = gates(str(sd3), report_root=str(root / "报告"), pool_ledger=str(led))["gates"]["6"]
+        ok4 = (g6["status"] == "ok" and "t_pool" in str(g6.get("pool"))
+               and "csi800_real" not in str(g6.get("pool"))
+               and "同池 run 1/2" in str(g6.get("pool_filter")))
+        # 反向：报告区**没有**同池 run ⇒ 闸 6 必须 fail 并指名（不许静默按别的池判）
+        rep3 = root / "报告" / "t_gate4"
+        rep3.mkdir(parents=True)
+        (rep3 / "NOTES.md").write_text(
+            "## 三、六道闸证据链\n\n| 闸 | 判据 | 实测 |\n|:--|:--|:--|\n" + full,
+            encoding="utf-8")
+        _mk(rep3 / "20261011_120000_20250101-20261231_full", 0.9, 0.1, "pool:t_other")
+        sd4 = root / "s4.py"
+        sd4.write_text(
+            'CONFIG = {"name": "t_gate4", "universe": ["pool:t_pool"], "freq": "day",'
+            ' "period": ["20250101", "20261231"]}\n'
+            'def signals(ctx):\n    raise NotImplementedError\n', encoding="utf-8")
+        g6b = gates(str(sd4), report_root=str(root / "报告"), pool_ledger=str(led))["gates"]["6"]
+        ok5 = g6b["status"] == "fail" and "没有一个" in str(g6b.get("action"))
+        print("自检：%s（齐全=%s 缺闸=%s 无池=%s 混池选对=%s 无同池必红=%s）" % (
+            "通过" if (ok1 and ok2 and ok3 and ok4 and ok5) else "不通过",
+            ok1, ok2, ok3, ok4, ok5))
+        return 0 if (ok1 and ok2 and ok3 and ok4 and ok5) else 1

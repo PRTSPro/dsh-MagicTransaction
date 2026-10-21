@@ -218,7 +218,9 @@ def main() -> int:
            f"{last_res}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    print(f"\n{PASS} passed, {FAIL} failed")
+    # 标准汇总行：`run_all.py` 的汇总列**只认"结果/合计"行**（审查 D3）——
+    # 没有这一行，套件在门禁汇总里会显示「（无汇总行）」而看不出 PASS/FAIL/SKIP。
+    print(f"\n结果：PASS={PASS} FAIL={FAIL} SKIP=0")
     return 0 if FAIL == 0 else 1
 
 

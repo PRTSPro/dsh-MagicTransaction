@@ -238,6 +238,15 @@ def run_to_parquet(
     has_frac = "frac" in cols
     frac_col = "frac" if has_frac else "NULL::DOUBLE"   # nn CTE 里的取值（列名恒有）
     frac_sel = ", frac" if has_frac else ""             # 是否把该列**输出**到 decisions
+    # 🔴 可选 weight 列（契约 v6 / P4，2026-10-19）：信号 SQL 输出 `weight` 即直通 ——
+    #    **目标权重**（该标的市值 / 当前权益；K 只等权写 1/K）。引擎按
+    #    「权益×weight − 已有市值」补买 ⇒ 消除 `size_fraction` 逐笔顺序扣减造成的
+    #    几何递减（实测 8 只组合 top1 权重 0.80）。
+    #    ⚠️ 缺列时不加该列（不是恒填 NULL）：与 frac/reduce_only 同款 ——
+    #    既有 run 的 decisions 文件**逐字节不变**（sha256 可核）。
+    has_weight = "weight" in cols
+    weight_col = "weight" if has_weight else "NULL::DOUBLE"  # nn CTE 里的取值
+    weight_sel = ", weight" if has_weight else ""            # 是否输出到 decisions
     # 🔴 allow_short（2026-10-03，加密域专属）：`_edges_to_actions` 的 SQL 同构版。
     #    值域 {-1,0,1} = 目标方向；**反手发两条同刻决策**（step=0 平旧 + reduce_only、
     #    step=1 开新）—— 与 `manage` 的 `ctx.target()` 同构，理由同：引擎「每条决策
@@ -263,12 +272,12 @@ def run_to_parquet(
             FROM ({sig.sql}) s
           ), nn AS (
             SELECT ts_code, time, signal, {qty_expr} AS qty, {prio_expr} AS prio,
-                   {frac_col} AS frac, coalesce(prev, 0) AS prev
+                   {frac_col} AS frac, {weight_col} AS weight, coalesce(prev, 0) AS prev
             FROM n
           )
           SELECT * FROM (
             -- ① 反手第一步：平旧（reduce_only ⇒ 引擎只允许平反向持仓，同向/空仓拒单）
-            SELECT ts_code, time, signal, qty, prio{frac_sel},
+            SELECT ts_code, time, signal, qty, prio{frac_sel}{weight_sel},
                    CASE WHEN prev = 1 THEN 'sell' ELSE 'buy' END AS action,
                    'sig:close' AS note, 0 AS step, TRUE AS reduce_only
             FROM nn WHERE (prev = 1 AND signal = -1) OR (prev = -1 AND signal = 1)
@@ -279,7 +288,7 @@ def run_to_parquet(
             --    ① 只负责平旧那条。2026-10-05 全项目 review CRITICAL-1：原先此处写成
             --    WHERE NOT (反转) ⇒ 反手只平不开（实测 24/24 个反手点缺开仓腿，
             --    该 run 开仓类 679 vs 平仓类 703）。回归见 tests/test_crypto.py 5b 段。
-            SELECT ts_code, time, signal, qty, prio{frac_sel},
+            SELECT ts_code, time, signal, qty, prio{frac_sel}{weight_sel},
                    -- 🔴 **必须判边沿**（不能只看 signal 的值）：信号是"目标方向"，
                    -- 保持窗内同值会连续出现 N 根，若每根都出 buy ⇒ **连环加仓**
                    -- （实测 17 根 = 17 次 increase，且引擎对未知 action 宽松，
@@ -306,6 +315,21 @@ def run_to_parquet(
         ) TO '{out_path.replace(chr(39), chr(39) * 2)}' (FORMAT PARQUET)
         """
     else:
+        # 🔴 2026-10-21 审查 **B3**：**A 股/ETF 也要值域守门**（与加密分支同一口径）。
+        #    修前这里没有守门：`-1` / `2` / `NULL` 落进 CASE 的 ELSE ⇒ **静默变 hold**，
+        #    卖出边沿被吞、仓位永不平，而 rc=0 无提示（只有"全越界"时引擎来一句
+        #    "没有任何 buy/sell 事件"，文案还误导成"策略没信号"）。
+        #    值域 = {0,1}（A 股是**买卖边沿**，不是目标方向；-1 属加密域语义）。
+        try:
+            bad = con.execute(
+                f"SELECT count(*) FROM ({sig.sql}) s "
+                f"WHERE signal IS NULL OR signal NOT IN (0, 1)").fetchone()[0]
+        except duckdb.Error as e:
+            raise BadArgs(f"信号 SQL 值域检查失败：{e}") from e
+        if int(bad):
+            raise BadArgs(
+                f"A股/ETF 信号值域须为 {{0,1}}（1=入场边沿 / 0=离场边沿），有 {bad} 行越界"
+                f" —— 越界值此前会被 CASE 的 ELSE **静默当 hold**（卖出被吞、仓位永不平，rc=0）")
         full = f"""
         COPY (
           SELECT ts_code, time, signal,
@@ -314,7 +338,7 @@ def run_to_parquet(
                       ELSE 'hold' END AS action,
                  '' AS note,
                  {qty_expr} AS qty,
-                 {prio_expr} AS prio{frac_sel}
+                 {prio_expr} AS prio{frac_sel}{weight_sel}
           FROM (
             SELECT *, lag(signal, 1) OVER (PARTITION BY ts_code ORDER BY time) AS prev
             FROM ({sig.sql}) s
