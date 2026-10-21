@@ -606,6 +606,8 @@ pub fn run(
     };
     // 段初持仓（P3）：captured 在**任何成交之前**，供 state 三件套输出时植入起点。
     let initial_lots = pf.lots_dump();
+    // 段初现金（P3）：权益曲线的现金起点必须是它（不是 `cfg.capital`）—— X1 修复，见 `daily_equity`。
+    let seg_cash0 = pf.cash;
     let mut trades: Vec<Trade> = Vec::new();
     let mut rejects: Vec<Reject> = Vec::new();
     // 每笔成功成交后的**全精度**现金快照（权益曲线用它，不用 trades 的 round 值累计）
@@ -959,6 +961,14 @@ pub fn run(
             );
         }
     }
+    // 🔴 P6：`--as-of` 必须同时截断**权益横轴**（2026-10-21 审查 X1 修复）。
+    //    修前只截断了撮合用的 in-memory bars，而 `trading_days()` 读的是全量 bars ⇒
+    //    模拟盘的 `state/equity.parquet` **含未来日期**（实测 `_cli_paper` 只推进到
+    //    2026-06-05，权益表却排到 2026-08-31 = 快照末日）；管理侧的"当日权益"因此
+    //    既可能取到未来行、又恒为初始资金。非 `--as-of` 运行（常规回测）逐位不变。
+    if let Some(as_of) = &cfg.as_of {
+        days.retain(|d| d.as_str() <= as_of.as_str());
+    }
     // 收尾：最后一笔成交之后仍可能有除权日（持仓过节）→ 补推进到**权益横轴末交易日**为止，
     // 否则期末现金/权益会漏掉末尾除权日的分红；`ex_date > 区间末` 的未来事件按规格剔除。
     if let Some(last_day) = days.last() {
@@ -972,15 +982,27 @@ pub fn run(
             &mut cash_log,
         );
     }
+    // 🔴 续跑段的权益横轴只覆盖**本段**（`> resume_as_of`）：修前每段都把整个 bars 窗口重放
+    //    一遍 ⇒ 段 k 的曲线含段 k 之前的全部日期（但现金/持仓只是段 k 的）⇒ 合并时后段整段
+    //    覆盖前段（2026-10-21 审查 X1）。非续跑（`resume_as_of=None`）时逐位不变。
+    let days_seg: Vec<String> = match &resume_as_of {
+        Some(a) => days
+            .iter()
+            .filter(|d| d.as_str() > a.as_str())
+            .cloned()
+            .collect(),
+        None => days.clone(),
+    };
     let mut equity_carry_days = 0usize;
     let equity = daily_equity(
         store,
-        &days,
+        &days_seg,
         &cash_log,
         &trades,
         &ca_applied,
-        cfg,
         &mut equity_carry_days,
+        seg_cash0,
+        &initial_lots,
     );
     let cash_final = pf.cash;
     let pf_fees = pf.total_fees;
@@ -988,13 +1010,19 @@ pub fn run(
     // ---------- 账户续跑快照（P3 地基，2026-10-19） ----------
     // 未给 `emit_account` 则不写任何文件（旧行为不受影响）。写的是**全精度** dump，
     // 供下一段 `--resume-from` 使用；给人看的 state 三件套仍是 round 过的另一套。
-    // `as_of` = 本段最后一次记账的日期（成交或除权）—— 下一段据此跳过此前的除权事件。
+    // `as_of` = **本段最后一个已记账交易日**（= 权益横轴末行）—— 下一段据此跳过此前的
+    // 除权事件、并把权益横轴起点接在它后面（不重不漏）。
+    // 🔴 2026-10-21（X1）：修前取 `cash_log.last()`（= 最后一笔**成交**日）。两个后果：
+    //    ① 段内末笔成交之后到段末之间若发生除权，下一段会**重放**它（重复计入权益）；
+    //    ② 下一段权益横轴的起点落在成交日之后 ⇒ 与上一段**重叠**（X1 修复后会被管线
+    //       的"重复权益日 fail-closed"抓住）。改取横轴末行后两条同时消失。
     // 🔴 必须回退到 `cfg.as_of`：**无成交的那一天也要有一个时点**，否则快照的 `as_of` 为空
     //    ⇒ 下一段 resume 时不跳过历史除权事件 ⇒ 持仓被重放放大、卖出后现金暴涨
     //    （2026-10-19 实测：逐日推进 31 天，期末现金变成 **11.4 亿**）。
-    let account_as_of = cash_log
+    let account_as_of = days_seg
         .last()
-        .map(|(d, _)| d.clone())
+        .cloned()
+        .or_else(|| cash_log.last().map(|(d, _)| d.clone()))
         .or_else(|| trades.last().map(|t| t.date.clone()))
         .or_else(|| cfg.as_of.clone())
         .unwrap_or_default();
@@ -1419,16 +1447,28 @@ fn daily_equity(
     cash_log: &[(String, f64)],
     trades: &[Trade],
     applied: &[AppliedCa],
-    cfg: &Cfg,
     carry_days: &mut usize,
+    cash0: f64,
+    lots0: &[(String, String, f64, f64)],
 ) -> Vec<(String, f64, f64)> {
     if days.is_empty() {
         return Vec::new();
     }
-    let mut cash = cfg.capital;
+    // 🔴 现金起点 = **段初账户现金**（`cash0`），不是 `cfg.capital`（2026-10-21 审查 X1 修复）。
+    //    修前写死 `cfg.capital` ⇒ 续跑段（P3 段间编排 / 模拟盘）的曲线每段都从初始资金起算、
+    //    段初持仓也不计市值。现存产物实测：三段各 790 行、全从 1,000,000 起步，
+    //    按 pipeline 口径合并后总收益 −70.17%（真实口径应≈一次跑），且**没有任何告警**。
+    let mut cash = cash0;
     // 股数用 f64：送转后不再必然整数（比例带 float32 噪声时会出现小数股）。
     // 无事件时值恒为整数的精确表示，与原 i64 路径逐位一致（整数和 < 2^53 无舍入）。
     let mut net: HashMap<&str, f64> = HashMap::new();
+    // 段初持仓（续跑时非空）：先入账，后面的成交在它上面加减 —— 与 `Pf` 批次账本同源
+    //（`lots_dump()` 逐批次 dump，这里按标的求和成净持仓，与 trades 的净额口径一致）。
+    for (code, _lot_date, qty, _cost) in lots0 {
+        if *qty != 0.0 {
+            *net.entry(code.as_str()).or_insert(0.0) += *qty;
+        }
+    }
     let (mut ci, mut ti, mut ai) = (0usize, 0usize, 0usize);
     let mut out = Vec::with_capacity(days.len());
     for day in days {
@@ -1809,6 +1849,77 @@ mod tests {
             "卖出盈亏一致（成本基数跨段保住了）"
         );
         let _ = std::fs::remove_dir_all(&dir_all);
+        let _ = std::fs::remove_dir_all(&dir1);
+    }
+
+    /// 2026-10-21 审查 **X1（P0）**：续跑段的**权益曲线**必须从**段初账户**起算，
+    /// 且权益横轴只覆盖本段 —— 两条都要能变红。
+    ///
+    /// 修前形态（现存产物实测 `工作区\策略层架构调整_20261019\_p3_loop_seg`）：
+    /// 每段 790 行、全从 1,000,000 起步、段初持仓完全不计市值 ⇒ 合并曲线 = 最后一段，
+    /// 复算总收益 −70.17% / MDD −80.94%，而 **rc=0、无任何告警**。
+    #[test]
+    fn resume_segment_equity_starts_from_segment_account() {
+        let bars = [
+            "'600000.SH','2024-01-02',10.0,10.6,9.9,10.0,1000.0,10000.0",
+            "'600000.SH','2024-01-03',10.0,10.6,9.9,10.2,1000.0,10000.0",
+            "'600000.SH','2024-01-04',10.2,10.8,10.0,10.5,1000.0,10000.0",
+            "'600000.SH','2024-01-05',10.5,11.0,10.3,10.8,1000.0,10000.0",
+        ];
+        // 段0：01-02 决策买 1000 股（01-03 开盘成交），截断到 01-03，账户 dump 出来
+        let (b0, d0, dir0) = fixture_qty(&bars, &["'600000.SH','2024-01-02','buy',1000"]);
+        let acc = format!("{dir0}/acc_seg0.json");
+        let cfg0 = Cfg {
+            as_of: Some("2024-01-03".into()),
+            emit_account: Some(acc.clone()),
+            ..F
+        };
+        let s0 = run(&Store::open_ex(&b0, &d0, None).expect("open"), None, &cfg0).expect("seg0");
+        assert_eq!(s0.trades.len(), 1, "{:?}", s0.rejects);
+        // 判据⓪（P6 未来日期泄漏）：`--as-of` 必须同时截断权益横轴
+        assert_eq!(
+            s0.equity.last().expect("段0 有权益").0,
+            "2024-01-03",
+            "权益横轴末行必须 = --as-of（修前会排到 bars 末日 01-05）"
+        );
+
+        // 段1：只给一条**落在段1窗口内**的卖决策（01-04 决策 → 01-05 开盘成交），
+        //      从段0账户续跑 ⇒ 第一行（01-04）应 = 段初现金 + 段初持仓×当日收盘
+        let (b1, d1, dir1) = fixture_qty(&bars, &["'600000.SH','2024-01-04','sell',1000"]);
+        let cfg1 = Cfg {
+            resume_from: Some(acc.clone()),
+            as_of: Some("2024-01-05".into()),
+            ..F
+        };
+        let s1 = run(&Store::open_ex(&b1, &d1, None).expect("open"), None, &cfg1).expect("seg1");
+
+        // 判据①（横轴只覆盖本段）：修前从 2024-01-02 起（整窗重放）
+        assert_eq!(
+            s1.equity.first().expect("段1 有权益").0,
+            "2024-01-04",
+            "续跑段权益横轴必须只覆盖本段（> resume_as_of）"
+        );
+        // 判据②（段初持仓计市值）：cash0 + 1000 股 × 01-04 收盘 10.5
+        let want = s0.cash_final + 1000.0 * 10.5;
+        let got = s1.equity.first().unwrap().2;
+        assert!(
+            (got - want).abs() < 0.01,
+            "段初权益 = 段初现金({}) + 段初持仓 1000×10.5 = {want}，实际 {got}",
+            s0.cash_final
+        );
+        // 判据③（关键负例）：修前这里恒等于 cfg.capital（段初持仓完全不计）
+        assert!(
+            (got - F.capital).abs() > 1.0,
+            "段初权益不得等于初始资金（修前形态）：got={got} capital={}",
+            F.capital
+        );
+        // 判据④：段1 收盘仍是"段初现金 + 卖出现金"（无隐藏重复计入）
+        assert_eq!(s1.trades.len(), 1, "{:?}", s1.rejects);
+        assert!(
+            (s1.equity.last().unwrap().2 - s1.cash_final).abs() < 0.01,
+            "卖光后末行权益应 = 现金"
+        );
+        let _ = std::fs::remove_dir_all(&dir0);
         let _ = std::fs::remove_dir_all(&dir1);
     }
 
