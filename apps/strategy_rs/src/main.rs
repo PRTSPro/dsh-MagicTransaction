@@ -815,6 +815,38 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
     Ok(a)
 }
 
+/// 从挂单文件（JSON 数组）peek 出标的名 —— 只读 `ts_code` 字段，不做完整解析
+/// （完整解析与 fail-closed 在 `engine::run`；这里失败只当"没有额外标的"）。
+///
+/// 为什么要 peek：`Store` 建 `codes`/`day_close` 时要一次把标的全给全（2026-10-21 审查 A3），
+/// 而 Store 在 `engine::run` **之前**就打开了。
+fn peek_pending_codes(path: &str) -> Vec<String> {
+    let Ok(txt) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&txt) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|v| v.get("ts_code").and_then(|x| x.as_str()))
+        .map(|s| s.to_string())
+        .collect()
+}
+
+/// 从账户快照（`Pf::snapshot_full` 的 dump）peek 出持仓标的名 —— 同上，只读不用全解析。
+fn peek_account_codes(path: &str) -> Vec<String> {
+    let Ok(txt) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) else {
+        return Vec::new();
+    };
+    v.pointer("/portfolio/positions")
+        .and_then(|p| p.as_object())
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
 fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
     // 市场域分派：加密走独立引擎（`engine_crypto`），A 股走原路径。
     // **两条路径零共享代码**（除数据结构与 Store 读取）—— 见 `Market` 的注释。
@@ -954,7 +986,23 @@ fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
     } else {
         Some(a.bars_intraday.as_str())
     };
-    let store = Store::open_ex(&a.bars, &a.decisions, intraday_path)?;
+    // 🔴 2026-10-21 审查 A3：**挂单标的**与**段初持仓标的**不在决策文件里，而
+    //    `codes`/`day_close` 原先只按决策文件重建 ⇒ 权益漏市值、涨跌停判定跳过、
+    //    除权事件被 `filter_codes` 丢掉。开库前先 peek 出标的名交给 `open_ex_codes`。
+    //    peek 失败**不在这里报错**（真正的解析在 engine::run 里 fail-closed）。
+    let extra_codes = {
+        let mut v: Vec<String> = Vec::new();
+        if !a.pending_in.is_empty() {
+            v.extend(peek_pending_codes(&a.pending_in));
+        }
+        if !a.resume_from.is_empty() {
+            v.extend(peek_account_codes(&a.resume_from));
+        }
+        v.sort();
+        v.dedup();
+        v
+    };
+    let store = Store::open_ex_codes(&a.bars, &a.decisions, intraday_path, &extra_codes)?;
     let intraday = match intraday_path {
         None => None,
         Some(_) => Some(store.load_intraday_inmem(15_000_000, &[])?),

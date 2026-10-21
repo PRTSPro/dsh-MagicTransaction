@@ -138,6 +138,28 @@ impl Store {
         decisions_path: &str,
         intraday_path: Option<&str>,
     ) -> Result<Store, String> {
+        Self::open_ex_codes(bars_path, decisions_path, intraday_path, &[])
+    }
+
+    /// `open_ex` + **额外标的**（2026-10-21 审查 **A3** 修复）。
+    ///
+    /// 为什么要它：`codes` / `day_close` 原先只按
+    /// `SELECT DISTINCT ts_code FROM decisions` 建，而
+    /// ① `--pending-in` 读进来的**挂单标的**、② **段初持仓**（`--resume-from` 的账户快照）
+    /// 都不在决策文件里 ⇒ 这些标的没有 `day_close` ⇒ 四连带后果：
+    ///   · 权益漏该标的市值（不只是"报告难看"，会改变回撤/绩效结论）；
+    ///   · 涨跌停判定被跳过（`prev_close=None`）；
+    ///   · `filter_codes(store.codes())` 把它的**除权事件**丢掉（持有期送转/分红不入账）；
+    ///   · `state/positions.parquet` 缺行。
+    /// 调用方（`main.rs`）在开库**之前**从挂单文件 / 账户快照里 peek 出标的名；
+    /// 完整解析与 fail-closed 仍由 `engine::run` 做（peek 失败只按"没有额外标的"降级，
+    /// 因为下一步真解析会自己报错）。
+    pub fn open_ex_codes(
+        bars_path: &str,
+        decisions_path: &str,
+        intraday_path: Option<&str>,
+        extra_codes: &[String],
+    ) -> Result<Store, String> {
         let con =
             Connection::open(":memory:").map_err(|e| format!("bad_args: 打开内存库失败: {e}"))?;
         con.execute(
@@ -264,7 +286,7 @@ impl Store {
         }
 
         // 决策涉及的标的 + 每日收盘（用于 prev_close）
-        let codes: Vec<String> = {
+        let mut codes: Vec<String> = {
             let mut st = con
                 .prepare("SELECT DISTINCT ts_code FROM decisions ORDER BY ts_code")
                 .map_err(|e| format!("bad_args: 读决策标的失败: {e}"))?;
@@ -273,6 +295,14 @@ impl Store {
                 .map_err(|e| format!("bad_args: 读决策标的失败: {e}"))?;
             it.filter_map(|r| r.ok()).collect()
         };
+        // A3：并上**挂单标的 / 段初持仓标的**（它们不在决策文件里，见 `open_ex_codes` 的注释）
+        for c in extra_codes {
+            if !c.is_empty() && !codes.iter().any(|x| x == c) {
+                codes.push(c.clone());
+            }
+        }
+        codes.sort_unstable();
+        codes.dedup();
         // 🔴 决策为空**不在这里报错**（P6，2026-10-19）：逐日推进时"某天没有新决策、
         //    只有昨天挂的单"是常态；空序列由 `engine::run` 在**合并挂单之后**兜底检查
         //    （那里看得见 `pending_in`，这里看不见）。
@@ -287,10 +317,20 @@ impl Store {
             } else {
                 "close"
             };
+            let in_list: String = if codes.is_empty() {
+                // 空集：`IN ('')` 恒不匹配（不用 `IN ()` —— 那是语法错）
+                "''".to_string()
+            } else {
+                codes
+                    .iter()
+                    .map(|c| format!("'{}'", c.replace('\'', "''")))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
             let mut st = con
                 .prepare(&format!(
                     "SELECT ts_code, CAST(time AS VARCHAR) t, {close_expr} FROM bars \
-                     WHERE ts_code IN (SELECT DISTINCT ts_code FROM decisions) \
+                     WHERE ts_code IN ({in_list}) \
                      ORDER BY ts_code, t"
                 ))
                 .map_err(|e| format!("bad_args: 聚合日收盘失败: {e}"))?;

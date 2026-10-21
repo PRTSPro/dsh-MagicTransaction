@@ -1001,8 +1001,10 @@ pub fn run(
         &trades,
         &ca_applied,
         &mut equity_carry_days,
-        seg_cash0,
-        &initial_lots,
+        &OpeningAccount {
+            cash: seg_cash0,
+            lots: &initial_lots,
+        },
     );
     let cash_final = pf.cash;
     let pf_fees = pf.total_fees;
@@ -1259,8 +1261,17 @@ impl RiskRt {
                 });
             }
         }
-        self.cur_date = date.to_string();
-        self.entries_today = 0;
+        // 🔴 **同日短路**（2026-10-21 审查 **A2** 修复）。本函数在 `run()` 的
+        //    **每笔成交 plan 循环**里被调用（`risk.on_date(&bar.date, …)`）⇒
+        //    无条件清零会让 `entries_today` 在当天每笔成交后反复归零 ⇒
+        //    `max_entries_per_day` 永远看到 0（**静默失效**）。单规则测试全绿，因为
+        //    没有"急停 + 每日上限"的组合用例；而契约 §2.2 的示例配置正是这个组合。
+        //    权益/峰值/急停判定仍按每笔成交更新（口径不变严也不放松），只有**日切记账**短路 ——
+        //    与下一函数 `update_peak`（无急停时的同类逻辑）保持一致。
+        if self.cur_date != date {
+            self.cur_date = date.to_string();
+            self.entries_today = 0;
+        }
     }
 
     fn update_peak(&mut self, date: &str, pf: &Pf, held: &HashMap<String, i64>) {
@@ -1433,6 +1444,17 @@ fn trade_from(d: &Decision, bar: &Bar, defers: u32, tr: &serde_json::Value) -> T
     }
 }
 
+/// **段初账户**（P3 续跑 / P6 模拟盘的权益起点）：现金 + 段初批次持仓。
+///
+/// 为什么要有它：修前 `daily_equity` 的现金起点写死 `cfg.capital`、持仓只从本段
+/// trades 累积 ⇒ 续跑段的曲线每段从初始资金起算、段初持仓不计市值（2026-10-21 审查 X1）。
+pub struct OpeningAccount<'a> {
+    /// 段初现金（= 续跑账户的 `pf.cash`；无续跑时 = `cfg.capital`）
+    pub cash: f64,
+    /// 段初批次持仓（`Pf::lots_dump()`：`(code, lot_date, qty, cost)`）
+    pub lots: &'a [(String, String, f64, f64)],
+}
+
 /// 日级权益曲线（manage 契约 §2 的权益输入：日级 (date, 现金, 权益) 三元组）。
 ///
 /// **现金用全精度快照（cash_log）**，不能用 trades 的 gross/fee 累计 —— 那些是
@@ -1448,8 +1470,7 @@ fn daily_equity(
     trades: &[Trade],
     applied: &[AppliedCa],
     carry_days: &mut usize,
-    cash0: f64,
-    lots0: &[(String, String, f64, f64)],
+    open: &OpeningAccount<'_>,
 ) -> Vec<(String, f64, f64)> {
     if days.is_empty() {
         return Vec::new();
@@ -1458,13 +1479,13 @@ fn daily_equity(
     //    修前写死 `cfg.capital` ⇒ 续跑段（P3 段间编排 / 模拟盘）的曲线每段都从初始资金起算、
     //    段初持仓也不计市值。现存产物实测：三段各 790 行、全从 1,000,000 起步，
     //    按 pipeline 口径合并后总收益 −70.17%（真实口径应≈一次跑），且**没有任何告警**。
-    let mut cash = cash0;
+    let mut cash = open.cash;
     // 股数用 f64：送转后不再必然整数（比例带 float32 噪声时会出现小数股）。
     // 无事件时值恒为整数的精确表示，与原 i64 路径逐位一致（整数和 < 2^53 无舍入）。
     let mut net: HashMap<&str, f64> = HashMap::new();
     // 段初持仓（续跑时非空）：先入账，后面的成交在它上面加减 —— 与 `Pf` 批次账本同源
     //（`lots_dump()` 逐批次 dump，这里按标的求和成净持仓，与 trades 的净额口径一致）。
-    for (code, _lot_date, qty, _cost) in lots0 {
+    for (code, _lot_date, qty, _cost) in open.lots {
         if *qty != 0.0 {
             *net.entry(code.as_str()).or_insert(0.0) += *qty;
         }
@@ -1921,6 +1942,144 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir0);
         let _ = std::fs::remove_dir_all(&dir1);
+    }
+
+    /// 2026-10-21 审查 **A2**：`max_entries_per_day` 不得被**同日多笔成交**清零。
+    ///
+    /// 修前：`on_date()` 尾部无条件 `entries_today = 0`，而它在**每笔成交 plan** 的循环里
+    /// 被调用 ⇒ 同日第 2 笔成交时计数已归零 ⇒ 上限永远看到 0（静默失效，rc=0、无告警）。
+    /// ⚠️ 必须**同时**给 `max_drawdown_stop_pct`（否则 `on_date` 走 `update_peak` 那条
+    /// 早就有短路的分支，测不出这个 bug）—— 契约 §2.2 的示例配置正是这个组合。
+    #[test]
+    fn max_entries_per_day_survives_same_day_fills() {
+        let bars = [
+            "'600000.SH','2024-01-02',10.0,10.1,9.9,10.0,1000.0,10000.0",
+            "'600000.SH','2024-01-03',10.0,10.1,9.9,10.0,1000.0,10000.0",
+            "'600001.SH','2024-01-02',10.0,10.1,9.9,10.0,1000.0,10000.0",
+            "'600001.SH','2024-01-03',10.0,10.1,9.9,10.0,1000.0,10000.0",
+            "'600002.SH','2024-01-02',10.0,10.1,9.9,10.0,1000.0,10000.0",
+            "'600002.SH','2024-01-03',10.0,10.1,9.9,10.0,1000.0,10000.0",
+        ];
+        // 同日三笔买入（都按 next_open 在 01-03 成交）
+        let dec = [
+            "'600000.SH','2024-01-02','buy',100",
+            "'600001.SH','2024-01-02','buy',100",
+            "'600002.SH','2024-01-02','buy',100",
+        ];
+        let (b, d, dir) = fixture_qty(&bars, &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let cfg = Cfg {
+            // 急停阈值给足（不触发），但**必须给** —— 否则走 update_peak 分支测不到 A2
+            risk: Some(RiskCfg {
+                max_drawdown_stop_pct: Some(0.9),
+                max_entries_per_day: Some(2),
+                ..Default::default()
+            }),
+            ..F
+        };
+        let s = run(&store, None, &cfg).expect("run");
+        assert_eq!(
+            s.trades.len(),
+            2,
+            "单日上限 2 ⇒ 只许 2 笔成交（修前 3 笔全成交）：{:?}",
+            s.trades.iter().map(|t| &t.ts_code).collect::<Vec<_>>()
+        );
+        let hit: Vec<&str> = s
+            .rejects
+            .iter()
+            .filter(|r| r.reason.contains("单日开仓笔数已达上限"))
+            .map(|r| r.ts_code.as_str())
+            .collect();
+        assert_eq!(
+            hit.len(),
+            1,
+            "第 3 笔必须落 rejects 且原因指名每日上限：{:?}",
+            s.rejects
+        );
+        assert!(s.risk.enabled, "风控可观测账应记录 enabled=true");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2026-10-21 审查 **A3**：**不在决策文件里的标的**（挂单 / 段初持仓）必须有 day_close。
+    ///
+    /// 修前 `codes`/`day_close` 只按决策文件建 ⇒ 这些标的
+    /// ① 权益漏市值 ② 涨跌停判定跳过（prev_close=None）③ 除权事件被 filter_codes 丢掉。
+    /// 本用例把 ① 做成能变红的判据（②③ 需要 xdxr + 涨跌停样本，见交付报告的"未验证"）。
+    #[test]
+    fn pending_and_resumed_codes_get_day_close() {
+        // ---------- ① 挂单标的（--pending-in）不在决策文件里 ----------
+        let bars = [
+            "'600000.SH','2024-01-02',10.0,10.1,9.9,10.0,1000.0,10000.0",
+            "'600000.SH','2024-01-03',10.0,10.1,9.9,10.0,1000.0,10000.0",
+            "'600000.SH','2024-01-04',10.0,10.1,9.9,10.0,1000.0,10000.0",
+            "'600009.SH','2024-01-02',50.0,50.1,49.9,50.0,1000.0,50000.0",
+            "'600009.SH','2024-01-03',50.0,50.1,49.9,50.0,1000.0,50000.0",
+            "'600009.SH','2024-01-04',50.0,50.1,49.9,50.0,1000.0,50000.0",
+        ];
+        let (b, d, dir) = fixture_qty(&bars, &["'600000.SH','2024-01-02','buy',100"]);
+        let pend = format!("{dir}/pending.json");
+        std::fs::write(
+            &pend,
+            r#"[{"ts_code":"600009.SH","time":"2024-01-02","action":"buy","qty":1000.0,"attempts":0}]"#,
+        )
+        .unwrap();
+        let codes = vec!["600009.SH".to_string()]; // = main.rs peek 出来的结果
+        let store = Store::open_ex_codes(&b, &d, None, &codes).expect("open");
+        let cfg = Cfg {
+            pending_in: Some(pend),
+            ..F
+        };
+        let s = run(&store, None, &cfg).expect("run");
+        assert_eq!(s.trades.len(), 2, "两笔都应成交：{:?}", s.rejects);
+        let eq = |day: &str| {
+            s.equity
+                .iter()
+                .find(|(x, _, _)| x == day)
+                .unwrap_or_else(|| panic!("权益缺 {day}"))
+                .2
+        };
+        // 权益 − 现金 = 持仓市值。两标的价格全程不变、都不除权 ⇒ 市值恒为
+        // 100×10 + 1000×50 = 51,000；修前 600009.SH 没有 day_close ⇒ 只有 1,000。
+        let mv = eq("2024-01-04") - s.cash_final;
+        assert!(
+            mv > 45_000.0,
+            "挂单标的持仓必须计市值（修前漏 ⇒ 只有 1,000）：市值={mv}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // ---------- ② 段初持仓标的（--resume-from）不在本段决策文件里 ----------
+        let (b1, d1, dir1) = fixture_qty(&bars, &["'600009.SH','2024-01-02','buy',1000"]);
+        let acc = format!("{dir1}/acc.json");
+        // 段0 只跑到 01-03（`--as-of`）⇒ 账户快照的 as_of = 01-03 ⇒ 下一段横轴 = [01-04]
+        let cfg1 = Cfg {
+            as_of: Some("2024-01-03".into()),
+            emit_account: Some(acc.clone()),
+            ..F
+        };
+        let s1 = run(&Store::open_ex(&b1, &d1, None).expect("open"), None, &cfg1).expect("seg0");
+        assert_eq!(s1.trades.len(), 1);
+
+        // 本段决策只提 600000.SH（01-03 决策 → 01-04 开盘成交）；
+        // 持仓的 600009.SH **完全不在决策文件里** —— 这正是 A3 的形态
+        let (b2, d2, dir2) = fixture_qty(&bars, &["'600000.SH','2024-01-03','buy',100"]);
+        let store2 =
+            Store::open_ex_codes(&b2, &d2, None, &["600009.SH".to_string()]).expect("open2");
+        let cfg2 = Cfg {
+            resume_from: Some(acc),
+            as_of: Some("2024-01-04".into()),
+            ..F
+        };
+        let s2 = run(&store2, None, &cfg2).expect("seg1");
+        let last = s2.equity.last().expect("段1 有权益");
+
+        // 段初持仓 1000×50 必须出现在权益里（修前 day_close 缺该码 ⇒ 漏 5 万）
+        let mv2 = last.2 - s2.cash_final;
+        assert!(
+            mv2 > 45_000.0,
+            "段初持仓标的必须计市值（修前只有新仓的 1,000）：市值={mv2}"
+        );
+        let _ = std::fs::remove_dir_all(&dir1);
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 
     /// 续跑源 fail-closed：文件缺失 / schema 不符 / 带历史成交 —— 一律报错，

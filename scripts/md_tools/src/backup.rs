@@ -3525,7 +3525,8 @@ fn effective_min_interval(arg: u64, floor: u64) -> u64 {
     arg.max(floor)
 }
 
-fn is_throttled(now_secs: u64, last_secs: Option<u64>, min_interval: u64) -> bool {    if min_interval == 0 {
+fn is_throttled(now_secs: u64, last_secs: Option<u64>, min_interval: u64) -> bool {
+    if min_interval == 0 {
         return false;
     }
     match last_secs {
@@ -5118,14 +5119,31 @@ mod materialize_tests {
     #[test]
     fn backup_min_interval_floor_is_daily() {
         assert_eq!(backup_daily_floor(), 1440, "老板令：一天一份");
-        assert_eq!(effective_min_interval(480, 1440), 1440, "任务传 480 ⇒ 抬到 1440");
-        assert_eq!(effective_min_interval(0, 1440), 1440, "缺省 0（不节流）也必须抬到 1440");
-        assert_eq!(effective_min_interval(2880, 1440), 2880, "更保守的要求照做（不许被压低）");
-        assert_eq!(effective_min_interval(480, 0), 480, "下限设 0 ⇒ 关闭下限（运维逃生门）");
+        assert_eq!(
+            effective_min_interval(480, 1440),
+            1440,
+            "任务传 480 ⇒ 抬到 1440"
+        );
+        assert_eq!(
+            effective_min_interval(0, 1440),
+            1440,
+            "缺省 0（不节流）也必须抬到 1440"
+        );
+        assert_eq!(
+            effective_min_interval(2880, 1440),
+            2880,
+            "更保守的要求照做（不许被压低）"
+        );
+        assert_eq!(
+            effective_min_interval(480, 0),
+            480,
+            "下限设 0 ⇒ 关闭下限（运维逃生门）"
+        );
     }
 
     #[test]
-    fn transient_skip_is_distinct_from_copy() {        let base = tmpdir("transient");
+    fn transient_skip_is_distinct_from_copy() {
+        let base = tmpdir("transient");
         let mirror = base.join("mirror");
         fs::create_dir_all(&mirror).unwrap();
         let it = item("gone.bin", base.join("不存在的源文件.bin"), None, 123);
