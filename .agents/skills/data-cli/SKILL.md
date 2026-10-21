@@ -88,7 +88,7 @@ whenToUse: '当用户说「跑日更/今天数据更了吗/补数据/回补/缺�
 | ok | 不落后基准 | 继续 |
 | stale | 该层落后上游(基准=事实层最新日) | 跑对应日更步(biz_1min→build-biz;indicators→build-ind;index_db→指数日线腾讯;channel→通道巡检) |
 | busy | 库被占用(写入中?) | **不算失败**,等写入步结束再查(lake 化后已少见) |
-| missing | 库/文件/状态文件不存在 | 查库路径(**在役 9 个 lake 目录**，见 `.agents\docs\关键路径与数据规格.md`)与上游是否跑过;v2_health/channel missing → 补跑健康检查/通道巡检 |
+| missing | 库/文件/状态文件不存在 | 查库路径(**在役 9 个 lake 目录**，见 `.agents\docs\投资系统总纲.md` **§附：关键路径与数据规格**)与上游是否跑过;v2_health/channel missing → 补跑健康检查/通道巡检 |
 | finance stale | fin_import_log 有 fail 期文件 | 重跑 财务免费源日更.py(hash 幂等)或排查网络 |
 
 **11 节**（顺序 = `--json` 的 `sections[]`，2026-10-19 实测）:`fact_1min` / `biz_1min` / `indicators` / `index_db` / `finance` / `crypto` / `ann` / `rep` / `fut` / `channel` / `v2_health`
