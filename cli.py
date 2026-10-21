@@ -19,6 +19,7 @@ r"""cli.py —— 实盘信号台命令面（唯一入口：`python -m live <命
 from __future__ import annotations
 
 import datetime as _dt
+import hashlib
 import json
 import os
 import sys
@@ -32,7 +33,8 @@ COMMANDS = ("init", "strategies", "buy", "sell", "cash", "positions", "run", "da
 _VALUE_FLAGS = ("--strategy", "--file", "--capital", "--name", "--code", "--date", "--price",
                 "--qty", "--fee", "--note", "--amount", "--kind", "--window", "--limit",
                 "--pool", "--account", "--days", "--scope", "--snapshot", "--preview", "--side", "--reason")
-_BOOL_FLAGS = ("--json", "--force", "--no-report", "--all", "--backfill", "--realtime", "--frozen", "--run", "--yes", "--list")
+_BOOL_FLAGS = ("--json", "--force", "--no-report", "--all", "--backfill", "--realtime", "--frozen",
+               "--run", "--yes", "--list", "--unpin")
 
 #: 子命令用法（`python -m live <命令> -h`）—— 与 `md_tools` 同口径：**退出 0**、纯文本。
 #: 每条 = (一句话说明, 常用式)。⚠️ 这里出现的旗标必须 ∈ `_VALUE_FLAGS ∪ _BOOL_FLAGS`
@@ -48,10 +50,11 @@ _USAGE = {
     "cash": ("出入金", "--strategy F --date D --amount X [--kind deposit|withdraw] [--note T] [--account B]"),
     "positions": ("当前持仓与现金（由成交聚合）", "--strategy F [--account B]"),
     "run": ("盘后闭环：守门 → 信号 → 退出建议 → 台账 → 报告",
-            "--strategy F [--account B] [--date D] [--pool pool:名] [--realtime [--snapshot F] "
+            "--strategy F [--account B] [--date D] [--pool pool:名] [--force] [--realtime [--snapshot F] "
             "[--scope held|pool|all] [--limit N]] [--frozen] [--no-report]  ｜  --all"),
     "daily": ("日更后自动化入口：日更没完成就停手（--force 强跑）", "[--date D] [--force]"),
-    "freeze": ("策略钉版（把当前策略文件冻结进账本，run --frozen 跑副本）", "--strategy F"),
+    "freeze": ("策略钉版（把当前策略文件冻结进账本，run --frozen 跑副本）；--unpin 解除副本污染",
+               "--strategy F [--account B]  ｜  --unpin --account B"),
     "sheet": ("跨账本合并成一张动作清单（日更后 / 盘中预演）", "[--date D] [--run] [--realtime]"),
     "reconcile": ("预演 vs 正式对拍：动作集合不一致 ⇒ rc=1", "--strategy F [--date D] [--account B] [--preview F]"),
     "undo": ("撤销一笔成交（缺省 dry-run；--yes 才真删，留痕在 corrections）",
@@ -170,11 +173,118 @@ def _book(opts: dict, strategy_name: str) -> str:
     return str(opts.get("--account") or strategy_name)
 
 
-def _register(name: str, path: str) -> None:
+def _same_path(a: str | None, b: str | None) -> bool:
+    """两个路径是否指向同一文件（归一后比较；空值一律 False）。"""
+    if not a or not b:
+        return False
+    try:
+        return Path(a).resolve() == Path(b).resolve()
+    except OSError:
+        return False
+
+
+def _file_sha(path: str | None) -> str | None:
+    """文件指纹 —— **与 `strategy.loader.load` 同口径**（文本模式读取后对 UTF-8 字节求 sha256）。
+
+    ⚠️ 不要用 `open(p,'rb')` 直接哈希：loader 走文本模式 ⇒ CRLF 会被归一成 LF，字节哈希与
+    `strat.sha256` / manifest.sha256 会**系统性对不上**（假红）。
+    """
+    if not path:
+        return None
+    try:
+        with open(path, encoding="utf-8") as f:
+            return hashlib.sha256(f.read().encode("utf-8")).hexdigest()
+    except OSError:
+        return None
+
+
+def manifest_of_path(path: str | None) -> dict | None:
+    """若 `path` 是某账本的**钉版副本**（`data/frozen/<账本>/manifest.json` 的 copy），返回该 manifest。
+
+    🔴 C2（2026-10-21 实盘审查）：**副本路径不是策略身份** —— 只要加载的是副本，就必须能追回
+    manifest（源文件 + 钉版 sha），否则"这次跑的是哪份代码"不可解释。现网正是这个形态：
+    `registry.json` 里 `b2_lowvol` / `b2_csi800` 都指向 `data\frozen\b2_lowvol\a63315c5_*.py`
+    （10-01 版），而源文件 10-11 已修过成分过滤。
+    """
+    if not path:
+        return None
+    base = config.DATA_DIR / "frozen"
+    if not base.exists():
+        return None
+    try:
+        p = Path(path).resolve()
+    except OSError:
+        return None
+    # ① **目录身份**：`data/frozen/<账本>/` 下的任何文件都属于该账本的钉版执行体。
+    #    为什么不能只比 manifest.copy：重新钉版后旧副本仍在原目录，只按 copy 精确匹配会漏掉它，
+    #    漏掉 = 把旧副本当普通策略文件 ⇒ 又写回台账/registry（C2 的污染链换个形态复发）。
+    man_p = p.parent / "manifest.json"
+    try:
+        if man_p.parent.parent == base.resolve() and man_p.exists():
+            return json.loads(man_p.read_text(encoding="utf-8"))
+    except OSError:
+        pass
+    # ② 兜底：manifest.copy 精确匹配（副本被挪到别处的情形）
+    for f in sorted(base.glob("*/manifest.json")):
+        try:
+            man = json.loads(f.read_text(encoding="utf-8"))
+        except Exception:                                  # noqa: BLE001 —— 坏 manifest 不阻断
+            continue
+        if _same_path(man.get("copy"), path):
+            return man
+    return None
+
+
+def _provenance(path: str, man: dict | None) -> str | None:
+    """台账该写的「策略源」（C2）：**副本路径一律不写**（返回 None ⇒ store 不动该列）。
+
+    为什么不回写成 `manifest.source`：`accounts.strategy_file` 是**老板的台账事实**，自动改它
+    = 替老板改台账（红线）。副本身份由报告 + `pinned_sha`/`source_sha` 说清即可；
+    要让台账记源，正常路径是 `live init` / 不带 `--frozen` 跑一次（那时执行体就是源）。
+    """
+    return None if man is not None else path
+
+
+def _resolve_book_path(p: str | None) -> str | None:
+    """台账/注册表里的 `strategy_file` → **绝对路径**（C3）。
+
+    现网 `accounts.fut_trend_ma.strategy_file = 'strategy\\examples\\fut\\fut_trend_ma.py'`
+    （相对路径）⇒ `run --all` 的成败**取决于 cwd**（从库根跑当场找不到文件、整轮中断）。
+    解析顺序：绝对路径原样 → `config.ROOT`（库根，AGENTS 口径）→ `config.APPS`
+    （历史跑法多在 `apps` 下 `python -m live`）→ 相对 cwd（旧行为兜底）。
+    """
+    if not p:
+        return None
+    q = Path(str(p))
+    if q.is_absolute():
+        return str(q)
+    for base in (config.ROOT, config.APPS):
+        cand = base / q
+        if cand.exists():
+            return str(cand)
+    if q.exists():                                  # 相对当前 cwd（最后才试，保旧行为）
+        return str(q.resolve())
+    return str(config.ROOT / q)                      # 都不在：给稳定的绝对路径，让报错可读
+
+
+def _register(name: str, path: str) -> bool:
+    """注册名 → 策略文件（**副本路径不写**）。返回是否真的写了。
+
+    🔴 C2（2026-10-21 实盘审查）：修前无条件回写 —— `run --frozen` 会把**冻结副本**写成注册项，
+    之后**不带** `--frozen` 的裸名 run 也解析到副本（现网已这样污染：跑的是 10-01 版，
+    早于 10-11 的成分过滤修复，而报告印"未钉版"）。现口径：副本路径**永不进注册表**。
+    """
+    man = manifest_of_path(path)
+    if man is not None:
+        print(f"[warn] 加载的是**钉版副本**（{path}；源 {man.get('source')}）—— "
+              f"按 C2 口径**不写注册表**（副本不是策略身份）", file=sys.stderr)
+        return False
     reg = config.load_registry()
     if reg.get(name) != path:
         reg[name] = path
         config.save_registry(reg)
+        return True
+    return False
 
 
 # ---------------------------------------------------------------- 单飞互斥（重活）
@@ -323,36 +433,151 @@ def cmd_positions(opts: dict, as_json: bool) -> int:
     return 0
 
 
+def allocate_shares(cands: list[dict], cash: float, pct: float, *,
+                    max_positions: int = 0, held: int = 0, lot: int = 100) -> list[dict]:
+    """按**剩余现金**顺序分配建议股数（C7）—— 修前每个候选各按 pct × 同一份现金算。
+
+    修前三个后果（2026-10-21 审查实测）：
+      ① `pct_per_position=0.30` × 4 个候选 ⇒ 建议合计 **120% 现金**（总额零约束）；
+      ② 现金为负时给出**负股数**（`int(-3000/1000)*100 = -300`），报告照印；
+      ③ `max_positions` 只透传，对分配完全不生效。
+    现口径：共享一个"剩余现金池"按候选顺序滚动扣减；`max_positions` 含已在手的 `held` 只；
+    现金 ≤0 / 余量不足一手 / 仓位数用尽 ⇒ **0 股 + `suggest_note` 写明原因**（不静默）。
+
+    入参 `cands` 每项至少含 `ts_code` / `raw_close`；返回同序新列表（附
+    `suggest_shares` / `suggest_weight` / `suggest_note`）。
+    """
+    out: list[dict] = []
+    remaining = float(cash)
+    cap = int(max_positions or 0)
+    slots = (cap - int(held)) if cap > 0 else None
+    for c in cands:
+        px = float(c.get("raw_close") or 0.0)
+        row = dict(c)
+        shares, note = 0, None
+        if px <= 0:
+            note = "无有效收盘价（停牌/源缺）⇒ 0 股"
+        elif remaining < 0:
+            note = (f"现金为负（{remaining:,.2f}）⇒ 0 股：先回填卖出/出入金让现金非负"
+                    f"（修前这里会给出负股数）")
+        elif remaining == 0:
+            note = "现金为 0 ⇒ 0 股"
+        elif slots is not None and slots <= 0:
+            note = f"仓位数已满（max_positions={cap}，已持有 {int(held)} 只）⇒ 0 股"
+        else:
+            budget = remaining * float(pct)
+            shares = int(budget / (px * lot)) * lot if budget > 0 else 0
+            if shares <= 0:
+                note = f"剩余现金 {remaining:,.0f} × {pct:.0%} 不足一手（{px:.3f} × {lot}）⇒ 0 股"
+            else:
+                nominal = int((float(cash) * float(pct)) / (px * lot)) * lot if cash > 0 else 0
+                remaining -= shares * px
+                if slots is not None:
+                    slots -= 1
+                if shares < nominal:
+                    note = (f"受总额约束：现金池已按候选顺序扣减，本条按剩余 {remaining:,.0f} 分到 "
+                            f"{shares} 股（名义 {nominal} 股会让合计超过总现金）")
+        row["suggest_shares"] = int(shares)
+        row["suggest_weight"] = (shares * px / float(cash)) if cash else None
+        row["suggest_note"] = note
+        out.append(row)
+    return out
+
+
+def _stale_guard(lag: int, opts: dict) -> dict:
+    """「日更完成没」守卫（**run 与 daily 共用**，C1 下沉；判据锚在**交易日历**）。
+
+    修前只有 `daily` 有这道守卫，`live run` 没有：而 `run` 的缺省目标日取的是**库内水位**
+    ⇒ `feeds.gate()` 里"目标日 > 业务层最新"那一维恒为假 ⇒ 工作日直接拿旧数据出单、rc=0。
+    现口径：`lag` = **库内水位落后日历应到日的交易日数**（`feeds.waterline_lag`）：
+      · `lag == 0` ⇒ 日更到位，放行；
+      · `lag > 0` 且没给 `--date` ⇒ **stale**（除非 `--force`：显式接受旧数据出单）；
+      · 给了 `--date` ⇒ 历史回看，不判。
+    注：周末/节假日**天然** `lag == 0`（日历应到日就是最后一个已收盘交易日）⇒ 不再需要
+    "周末豁免"这种近似判据，节假日也不会再误红。
+    """
+    stale = int(lag or 0) > 0 and (not opts.get("--date"))
+    return {"waterline_lag_days": int(lag or 0), "stale": bool(stale),
+            "forced": bool(opts.get("--force"))}
+
+
+def _channel_note(res: dict | None, pool_codes, q_path) -> str:
+    """快照通道说明（C6：`--snapshot` 复用分支里 `res` 不存在 —— 修前 `res` 未绑定 ⇒ NameError ⇒ rc=3）。"""
+    if not res:
+        return (f"快照通道：**复用 --snapshot 文件**（本次未取数，日期已校验）+ "
+                f"当日成分 {len(pool_codes)} 只；口径沿用该快照的 as_of/partial（见上）")
+    return (f"快照通道：{res.get('channel')}（批量 {q_path.BATCH}/请求 × {res.get('requests')} 次；"
+            f"当日成分 {len(pool_codes)} 只 / 取数 {len(res['bars'])} 只）")
+
+
 def _run_book(opts: dict, name: str, path: str, as_json: bool, emit: bool = True):
     """单账本盘后闭环（run 与 run --all 共用）。返回 (rc, payload)。"""
     t0 = time.perf_counter()
     book = _book(opts, name)
     frozen_sha = None
+    man = None
     if opts.get("--frozen"):        # 策略钉版：跑副本而不是工作区文件（可复现"这单是哪份代码出的"）
         man = frozen_manifest(book)
         if not man:
             return _fail("run", "no_data",
                          f"账本 {book} 没有钉版（先 live freeze --strategy ...）", as_json, 1), None
         path, frozen_sha = man["copy"], man["sha256"]
-    _register(name, path)
+        strategy_source = "frozen"
+    else:
+        # 🔴 C2：副本路径也可能来自**被污染的 registry**（现网形态）—— 认出来并按副本口径处理
+        man = manifest_of_path(path)
+        strategy_source = "pinned" if man else "file"
+    if man is None:
+        _register(name, path)       # 副本路径不写注册表（见 _register 的 C2 注释）
     acct = store.ensure_account(book)
     rt = bool(opts.get("--realtime"))
-    target = str(opts.get("--date") or (feeds.today() if rt else feeds.latest_trade_day())).replace("-", "")
     today = _dt.date.today().strftime("%Y%m%d")
+    # ① 交易日历（fail-closed）：应到日 / 水位落后 / 相隔交易日 —— 三联与守卫的唯一来源（C1/C4）
+    try:
+        due = feeds.calendar_due_day()
+        water = feeds.latest_trade_day()
+        wl_lag = feeds.calendar_days_between(water, due)
+    except feeds.CalendarGuardError as e:
+        if not rt:
+            return _fail("run", "rejected",
+                         f"交易日历不可用 ⇒ **拒绝猜目标日/时效**（按口径不退回数据水位）：{e}",
+                         as_json, 1), None
+        due, water, wl_lag = None, feeds.latest_trade_day(), None
+    # ② 目标日：--date 优先；实时 = 今天；否则 = **日历应到日**（数据没到就退到实际水位，由守卫判红）
+    if opts.get("--date"):
+        target = str(opts["--date"]).replace("-", "")
+    elif rt:
+        target = feeds.today()
+    else:
+        target = due if (wl_lag or 0) == 0 else water
+    to_today = None if due is None else feeds.calendar_days_between(target, due)
+    guard = _stale_guard(wl_lag if wl_lag is not None else 0, opts)
 
     if rt:
-        prev = feeds.latest_trade_day()
+        prev = water if water else feeds.latest_trade_day()
         if target <= prev:
             return _fail("run", "bad_args",
                          f"--realtime 的目标日 {target} 必须晚于库内最新交易日 {prev}", as_json, 2), None
         gate = {"target": target, "biz_latest": prev, "ind_latest": prev, "ok": True,
                 "notes": [f"实时预演：库内最新 {prev}，当天数据来自实时快照（口径见报告）"]}
     else:
+        # 🔴 C1（2026-10-21）：这道守卫原先只在 `daily` 里；`run` 没有 ⇒ 工作日拿旧数据出单 rc=0
+        if guard["stale"] and not guard["forced"]:
+            return _fail("run", "no_data",
+                         f"库内水位 {water} < 应到日（日历）{due}：落后 {wl_lag} 个交易日 —— "
+                         f"**日更尚未完成**（工作日 17:30 跑）⇒ 停手，不用旧数据出单。"
+                         f"要抢先用实时预演：run --realtime；显式回看历史日：--date <YYYYMMDD>；"
+                         f"确认接受旧数据：--force（会用 {water} 出单，报告会写明相隔交易日）",
+                         as_json, 1), None
         # 水位判据按**策略的 bars 源**选（ETF 源判 ETF 事实层）；用轻量读 CONFIG（不执行策略），
         # 不打乱"先判水位、再读策略"的既有失败优先级（见 feeds.bars_spec_of 注释）。
         gate = feeds.gate(target, spec=feeds.bars_spec_of(path))
         if not gate["ok"]:
             return _fail("run", "no_data", "；".join(gate["notes"]), as_json, 1), None
+        if guard["stale"] and guard["forced"]:
+            gate = {**gate, "notes": list(gate.get("notes") or []) + [
+                f"--force：**接受旧数据出单**（目标日 {target} = 库内水位；应到日 {due}，"
+                f"落后 {wl_lag} 个交易日）"]}
 
     lock = None
     try:
@@ -362,21 +587,45 @@ def _run_book(opts: dict, name: str, path: str, as_json: bool, emit: bool = True
         if frozen_sha and strat.sha256 != frozen_sha:
             return _fail("run", "error", f"钉版副本 sha 与 manifest 不符（副本被改？）："
                          f"{strat.sha256[:12]}… != {frozen_sha[:12]}…", as_json, 3), None
+        if man is not None and not frozen_sha and man.get("sha256") \
+                and strat.sha256 != man.get("sha256"):
+            # C2：经 registry 落到副本时也要校验 —— 副本被改过 / 已被重新钉版取代，
+            # 都不是"可复现的那份代码"，必须 fail-closed 并给出修法。
+            _why = ("该副本**已被重新钉版取代**（manifest 现指向 "
+                    f"{man.get('copy')}）⇒ 裸名仍解析到旧副本"
+                    if not _same_path(man.get("copy"), path)
+                    else "副本内容与 manifest 记录的 sha 不符（副本被改？）")
+            return _fail("run", "error",
+                         f"{_why}：{path}（执行体 sha {strat.sha256[:12]}… / manifest "
+                         f"{str(man.get('sha256'))[:12]}…）；修法："
+                         f"`live freeze --unpin --account {book}` 回源，或 "
+                         f"`live freeze --strategy {man.get('source')}` 重新钉版",
+                         as_json, 3), None
         if opts.get("--pool"):
             strat.config["universe"] = [s.strip() for s in opts["--pool"].split(",") if s.strip()]
 
         # 记住"这个账本是怎么建的"（策略文件 + 生效池 + 参数）—— run --all 靠它复现
-        prov = path
-        if frozen_sha:      # 钉版跑：来源仍记源文件（副本只是执行体，别把账本来源写成副本路径）
-            prov = (frozen_manifest(book) or {}).get("source") or path
+        # 🔴 C2：副本路径**不写** `accounts.strategy_file`（`_provenance` 返回 None ⇒ store 不动该列）
+        prov = _provenance(path, man)
         store.ensure_account(book, strategy_file=prov, universe=strat.config.get("universe"),
                              params=strat.params)
+        # 汇报口径：本次实际加载的文件 vs 台账记录的源（两个维护 sha）
+        _acct_now = store.get_account(book) or {}
+        recorded = _resolve_book_path(_acct_now.get("strategy_file")) \
+            or (_acct_now.get("strategy_file") or None)
+        pinned = man is not None
+        source_file = (man.get("source") if man else recorded) or None
+        source_sha = _file_sha(source_file) if source_file else None
+        pinned_sha = (man or {}).get("sha256")
+        pinned_stale = bool(pinned and source_sha and pinned_sha and source_sha != pinned_sha)
+        path_mismatch = bool((not pinned) and recorded and not _same_path(recorded, path))
 
         # ---- ① 信号（只出信号，不出撮合）----
         if rt:
             from . import quotes as _q, realtime as _rt
             mat = feeds.materialize(strat, feeds.latest_trade_day())
             snap_path = opts.get("--snapshot") or None
+            res = None      # 🔴 C6：`--snapshot` 分支不取数 ⇒ 修前这里 `res` 未绑定（下面必用）⇒ NameError ⇒ rc=3
             if not snap_path:
                 codes = _resolve_codes(strat, book, str(opts.get("--scope") or "pool"),
                                        target, int(opts.get("--limit", 0)))
@@ -393,7 +642,7 @@ def _run_book(opts: dict, name: str, path: str, as_json: bool, emit: bool = True
                 store.log_snapshot(book, target, "pool", len(res["bars"]),
                                    len(res["missing"]), snap_path, res["sources"],
                                    partial=res.get("partial"), as_of=res.get("as_of"))
-            snap = _q.load_snapshot(target, snap_path)
+            snap = _q.load_snapshot(target, snap_path)      # C6：复用路径也要校验快照日期
             xd = _rt.xdxr_today(list(snap["ts_code"]), target)
             if xd:
                 snap = snap.loc[~snap["ts_code"].isin(xd)]
@@ -404,9 +653,7 @@ def _run_book(opts: dict, name: str, path: str, as_json: bool, emit: bool = True
                                  config.WORK_DIR / book / target, target,
                                  pool_codes=pool_codes, partial=_part, as_of=_asof,
                                  strat=strat, ind_sql=mat["ind_sql"])
-            inj["notes"].append(
-                f"快照通道：{res.get('channel')}（批量 {_q.BATCH}/请求 × {res.get('requests')} 次；"
-                f"当日成分 {len(pool_codes)} 只 / 取数 {len(res['bars'])} 只）")
+            inj["notes"].append(_channel_note(res, pool_codes, _q))
             mat = {**mat, "bars": inj["bars"], "ind": inj["ind"], "realtime": inj,
                    "snapshot": snap_path, "xdxr_excluded": xd}
         else:
@@ -442,7 +689,7 @@ def _run_book(opts: dict, name: str, path: str, as_json: bool, emit: bool = True
         p = strat.params or {}
         cash = store.cash_series(book)
         last_cash = list(cash.values())[-1] if cash else acct["initial_capital"]
-        cand_rows = []
+        base_rows = []
         for c in codes:
             row = day.loc[day["ts_code"] == c]
             if not len(row):
@@ -459,16 +706,18 @@ def _run_book(opts: dict, name: str, path: str, as_json: bool, emit: bool = True
 
             chg = _ival("pct_chg")
             atr = _ival("atr_14")
-            budget = float(last_cash) * float(p.get("pct_per_position", 0.30))
-            shares = int(budget / (px * 100)) * 100 if px > 0 else 0
-            cand_rows.append({
+            base_rows.append({
                 "ts_code": c, "raw_close": px, "chg_pct": chg,
                 "amount_yi": float(row.iloc[0]["amount"]) / 1e8 if pd.notna(row.iloc[0]["amount"]) else None,
-                "atr_14": atr, "suggest_shares": shares,
-                "suggest_weight": (shares * px / float(last_cash)) if last_cash else None,
+                "atr_14": atr,
                 "stop_ref": px * (1.0 + float(p.get("stop_loss", -0.10))),
                 "in_universe": bool(row.iloc[0]["in_universe"]),
             })
+        # 🔴 C7（2026-10-21）：建议股数按**剩余现金池**顺序分配（受 max_positions 与现金下限 0 约束）
+        cand_rows = allocate_shares(base_rows, float(last_cash),
+                                    float(p.get("pct_per_position", 0.30)),
+                                    max_positions=int(p.get("max_positions") or 0),
+                                    held=len(store.positions(book)))
 
         # ---- ③ 退出/风控建议（策略原生 manage，跑实盘台账）----
         advice_error = None
@@ -517,8 +766,13 @@ def _run_book(opts: dict, name: str, path: str, as_json: bool, emit: bool = True
         store.log_signals(book, target, sig_rows)
         payload = {
             "strategy": name, "book": book, "strategy_file": path, "strategy_sha": strat.sha256,
-            "strategy_source": "frozen" if frozen_sha else "file", "frozen_sha": frozen_sha,
+            "strategy_source": strategy_source, "frozen_sha": frozen_sha,
+            # C2：两个维护 sha + 钉版判定（报告按"实际加载 ≠ 台账记录的源"显示"钉版中"）
+            "pinned": pinned, "pinned_sha": pinned_sha, "pinned_stale": pinned_stale,
+            "source_file": source_file, "source_sha": source_sha, "path_mismatch": path_mismatch,
             "date": target, "today": today, "date_is_today": target == today,
+            "target_to_today_days": to_today, "waterline_lag_days": wl_lag,
+            "stale_guard": guard,
             "account": acct, "generated_at": _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "seconds": round(time.perf_counter() - t0, 2),
             "mode": "realtime" if rt else "close",
@@ -551,9 +805,16 @@ def _run_book(opts: dict, name: str, path: str, as_json: bool, emit: bool = True
                      if (gate.get("source") or "") == "fut"
                      else f"biz={gate.get('biz_latest')} ind={gate.get('ind_latest')}"))
         human = (f"=== {book} @ {target}（{payload['seconds']}s）===\n"
+                 f"生成于 {payload['generated_at']} / 目标日 {target} / "
+                 f"相隔交易日 {('—' if to_today is None else to_today)}（日历口径；"
+                 f"水位落后应到日 {('—' if wl_lag is None else wl_lag)}）\n"
                  f"数据水位：{_wl}"
                  + ("" if payload["date_is_today"] else f"  ⚠ 目标日 ≠ 今天({today})") + "\n"
-                 f"候选 {len(cand_rows)} 只；退出建议 {len(sug['sells'])} 条；"
+                 + (f"🔴 策略来源：本次执行体是**钉版副本**（sha {strat.sha256[:12]}…）；"
+                    f"台账源 {str(source_file)[:60]}（sha {(source_sha or '—')[:12]}…）"
+                    + ("—— **源已变，副本落后**（实盘跑的是旧口径）\n" if pinned_stale else "\n")
+                    if pinned else "")
+                 + f"候选 {len(cand_rows)} 只；退出建议 {len(sug['sells'])} 条；"
                  f"暂停开仓 {'是' if sug['blocks'] else '否'}；持仓 {len(pos)} 只；"
                  f"回撤 {dd_txt}\n"
                  + (f"📌 策略目标持有 {len(target_hold)} 只，其中 {len(unheld_targets)} 只台账未持有"
@@ -570,7 +831,13 @@ def _run_book(opts: dict, name: str, path: str, as_json: bool, emit: bool = True
 
 
 def _run_all(opts: dict, as_json: bool):
-    """逐账本跑盘后闭环（run --all 与 daily 共用）。返回 (rc, rows)。"""
+    """逐账本跑盘后闭环（run --all 与 daily 共用）。返回 (rc, rows)。
+
+    🔴 C3（2026-10-21 实盘审查）：修前 try 只包住"解析路径"，真正干活的 `_run_book` 在外面
+    ⇒ 任一账本抛错就**整轮中断**，后面的账本连一行 fail 都没有、直接从汇总里消失。
+    现口径：**每个账本独立 try/except** —— 失败记一条 `runs` 事件（verdict=fail）+ 汇总里显式列
+    "失败的账本 + 原因"，其余账本照跑；rc 仍置 1（有失败要能看出来）。
+    """
     rows = store.list_accounts()
     if not rows:
         return 1, [{"book": "—", "ok": False,
@@ -579,15 +846,28 @@ def _run_all(opts: dict, as_json: bool):
     out, rc_all = [], 0
     for a in rows:
         book = a["strategy"]
-        try:
-            path = a.get("strategy_file") or reg.get(book) or config.resolve_strategy(book)
-        except FileNotFoundError as e:
-            out.append({"book": book, "ok": False, "error": str(e)}); rc_all = 1; continue
         sub = dict(opts); sub.pop("--all", None); sub.pop("--daily", None)
-        sub["--strategy"] = path; sub["--account"] = book
-        if a.get("universe"):        # 池/标的也复现（同一策略文件可用不同池跑不同账本）
-            sub["--pool"] = ",".join(str(u) for u in a["universe"])
-        code, payload = _run_book(sub, book, path, as_json, emit=False)
+        try:
+            # 相对路径按 (库根, apps) 解析成绝对路径（C3：修前成败取决于 cwd）
+            path = _resolve_book_path(a.get("strategy_file")) \
+                or reg.get(book) or config.resolve_strategy(book)
+            sub["--strategy"] = path; sub["--account"] = book
+            if a.get("universe"):    # 池/标的也复现（同一策略文件可用不同池跑不同账本）
+                sub["--pool"] = ",".join(str(u) for u in a["universe"])
+            code, payload = _run_book(sub, book, path, as_json, emit=False)
+        except Exception as e:                             # noqa: BLE001 —— 单账本失败不得中断整轮
+            import traceback
+            traceback.print_exc()
+            msg = f"{type(e).__name__}: {e}"
+            out.append({"book": book, "ok": False, "error": msg})
+            rc_all = 1
+            try:                                            # 失败也要留痕（runs 台账，append 不覆盖）
+                store.log_run(book, str(opts.get("--date") or _dt.date.today().strftime("%Y%m%d")),
+                              "fail", {k: v for k, v in sub.items()}, {"error": msg[:500]},
+                              0.0, replace=False)
+            except Exception:                               # noqa: BLE001 —— 留痕失败不掩盖原始错误
+                pass
+            continue
         ok = code == 0
         rc_all = rc_all or (0 if ok else 1)
         d = payload or {}
@@ -597,16 +877,24 @@ def _run_all(opts: dict, as_json: bool):
                     "positions": len(d.get("positions") or []),
                     "overdue": len([x for x in (d.get("planned_exits") or []) if x.get("overdue")]),
                     "strategy_source": d.get("strategy_source"),
+                    "pinned": d.get("pinned"), "pinned_stale": d.get("pinned_stale"),
+                    "error": None,
                     "report": ((d.get("report") or {}).get("markdown"))})
     return rc_all, out
 
 
 def _all_human(out: list) -> str:
-    return report_mod.table(["账本", "结论", "日期", "候选", "退出建议", "持仓", "过期计划", "报告"],
-                            [[r["book"], "✓" if r["ok"] else "✗", r.get("date") or "—",
-                              r.get("candidates", "—"), r.get("exit_suggests", "—"),
-                              r.get("positions", "—"), r.get("overdue", "—"),
-                              r.get("report") or (r.get("error") or "—")] for r in out])
+    t = report_mod.table(["账本", "结论", "日期", "候选", "退出建议", "持仓", "过期计划", "报告"],
+                         [[r["book"], "✓" if r["ok"] else "✗", r.get("date") or "—",
+                           r.get("candidates", "—"), r.get("exit_suggests", "—"),
+                           r.get("positions", "—"), r.get("overdue", "—"),
+                           r.get("report") or (r.get("error") or "—")] for r in out])
+    bad = [r for r in out if not r.get("ok")]
+    if bad:      # C3：失败的账本必须**显式列出 + 给原因**，不许只体现在 rc 上
+        t += "\n\n🔴 **失败的账本（该账本没出单，其余账本已照跑）**："
+        for r in bad:
+            t += f"\n  · {r['book']}：{r.get('error') or 'rc≠0（见该账本报告/`live logs`）'}"
+    return t
 
 
 def cmd_run(opts: dict, as_json: bool) -> int:
@@ -629,19 +917,31 @@ def cmd_daily(opts: dict, as_json: bool) -> int:
     """
     today = _dt.date.today()
     t8 = today.strftime("%Y%m%d")
-    target = str(opts.get("--date") or feeds.latest_trade_day()).replace("-", "")
-    weekend = today.weekday() >= 5
-    stale = (target != t8) and (not weekend) and (not opts.get("--date"))
-    if stale and not opts.get("--force"):
+    # 🔴 C1（2026-10-21）：目标日与守卫都锚在**交易日历**（`_stale_guard` 与 run 共用）
+    try:
+        due = feeds.calendar_due_day()
+        water = feeds.latest_trade_day()
+        wl_lag = feeds.calendar_days_between(water, due)
+    except feeds.CalendarGuardError as e:
+        return _fail("daily", "rejected",
+                     f"交易日历不可用 ⇒ 拒绝猜目标日/时效（按口径不退回数据水位）：{e}", as_json, 1)
+    target = str(opts.get("--date") or (due if wl_lag == 0 else water)).replace("-", "")
+    guard = _stale_guard(wl_lag, opts)
+    stale = guard["stale"]
+    to_today = feeds.calendar_days_between(target, due)
+    if stale and not guard["forced"]:
         return _fail("daily", "no_data",
-                     f"库内最新交易日 {target} < 今天 {t8}：**日更尚未完成**（工作日 17:30 跑）"
-                     f"⇒ 停手，不用旧数据出单。要抢先用实时预演：run --realtime；"
-                     f"确认接受旧数据：daily --force", as_json, 1)
+                     f"库内水位 {water} < 应到日（日历）{due}：落后 {wl_lag} 个交易日 —— "
+                     f"**日更尚未完成**（工作日 17:30 跑）⇒ 停手，不用旧数据出单。"
+                     f"要抢先用实时预演：run --realtime；确认接受旧数据：daily --force", as_json, 1)
     rc_all, out = _run_all(dict(opts, **{"--all": True}), as_json)
-    data = {"date": target, "today": t8, "stale_guard": "pass" if not stale else "forced",
+    data = {"date": target, "today": t8, "due": due, "waterline": water,
+            "stale_guard": "pass" if not stale else "forced",
+            "target_to_today_days": to_today, "waterline_lag_days": wl_lag,
             "books": out, "verdict": "PASS" if rc_all == 0 else "FAIL"}
-    human = (f"=== live daily @ {target}（{len(out)} 个账本）===\n" + _all_human(out)
-             + ("\n⚠ 库内最新 < 今天，本次为 --force 强跑（旧数据）" if stale else ""))
+    human = (f"=== live daily @ {target}（生成于 {t8}，应到日 {due}，相隔 {to_today} 个交易日；"
+             f"{len(out)} 个账本）===\n" + _all_human(out)
+             + ("\n⚠ 库内水位 < 应到日，本次为 --force 强跑（旧数据）" if stale else ""))
     _emit("daily", data, as_json, human)
     return rc_all
 
@@ -743,10 +1043,83 @@ def frozen_manifest(book: str):
     return json.loads(p.read_text(encoding="utf-8")) if p.exists() else None
 
 
+def _unpin(opts: dict, as_json: bool) -> int:
+    """解除「registry / 台账指向钉版副本」的污染（C2 的**修法入口**）。
+
+    背景（2026-10-21 实盘审查）：`run --frozen` 曾把冻结副本写回 registry ⇒ 之后**不带**
+    `--frozen` 的裸名 run 也解析到副本（现网 `b2_lowvol` / `b2_csi800` 都指向 10-01 的副本，
+    早于 10-11 的成分过滤修复），而报告印"未钉版"。
+
+    ⚠️ 本命令**只修 registry**（应用状态）；`accounts.strategy_file` 属**生产台账**，
+    只打印可复制的 SQL，**不替你改**（台账是老板的事实）。
+    """
+    spec = opts.get("--account") or opts.get("--strategy")
+    if not spec:
+        raise BadArgs("freeze --unpin 需要 --account <账本>（或 --strategy <名字>）")
+    book = str(opts.get("--account") or spec)
+    man = frozen_manifest(book)
+    copy = (man or {}).get("copy")
+    reg = config.load_registry()
+    removed = {}
+    for n, p in list(reg.items()):
+        m = manifest_of_path(p)
+        if m is None:
+            continue
+        hit = _same_path(p, copy) if copy else (n == book or str(m.get("book")) == book)
+        if hit:
+            removed[n] = reg.pop(n)
+    if removed:
+        config.save_registry(reg)
+    # 台账侧：只给 SQL（不执行）—— 覆盖**所有**指向该副本的账本（现网 b2_lowvol + b2_csi800 两条）
+    fixes = []
+    for a in store.list_accounts():
+        b = str(a["strategy"])
+        raw = a.get("strategy_file") or None
+        if not raw:
+            continue
+        m = manifest_of_path(_resolve_book_path(raw))
+        if m is None:
+            continue
+        if copy and not _same_path(m.get("copy"), copy) and b != book:
+            continue
+        src = m.get("source")
+        if not src:
+            continue
+        sql = (f"UPDATE accounts SET strategy_file='{src}' WHERE strategy='{b}';")
+        cmd = (f'{config.PY} -c "import duckdb;con=duckdb.connect(r\'{config.DB_PATH}\');'
+               f'con.execute(\\"{sql}\\");con.close()"')
+        fixes.append({"book": b, "current": raw, "sql": sql, "command": cmd})
+    sql = fixes[0]["sql"] if fixes else None
+    fix = fixes[0]["command"] if fixes else None
+    data = {"book": book, "unpinned": sorted(removed), "removed_paths": removed,
+            "registry_ok": not removed, "manifest_kept": copy, "accounts_sql": sql,
+            "accounts_fix_command": fix, "accounts_fixes": fixes,
+            "note": "registry 已改回源口径；**台账(accounts.strategy_file)未动** —— 若它也指向副本，"
+                    "用 accounts_fixes 里的命令由人执行（台账是生产事实，程序不代改）。"
+                    "副本文件/manifest 保留作审计，不删。"}
+    human = "\n".join([
+        f"=== live freeze --unpin @ {book} ===",
+        ("已从注册表移除指向副本的条目：" + "、".join(f"{k}（{v}）" for k, v in removed.items()))
+        if removed else "注册表里没有指向该副本的条目（无需修改）",
+        f"钉版副本保留：{copy or '（无 manifest）'}（审计用，未删）",
+        (f"🔴 台账 accounts.strategy_file 仍指向副本（{len(fixes)} 个账本）⇒ 需**由人执行**"
+         f"（本命令不动台账）：\n" + "\n".join(f"  · {f['book']}：{f['command']}" for f in fixes))
+        if fixes else "台账 accounts.strategy_file 未指向副本（无需修）",
+        "之后裸名 run 会用源文件；要继续用副本就显式加 `--frozen`。",
+    ])
+    _emit("freeze", data, as_json, human)
+    return 0
+
+
 def cmd_freeze(opts: dict, as_json: bool) -> int:
-    """钉版：把当前策略文件复制进 data/frozen/<账本>/ 并记 manifest ⇒ run --frozen 复现同一份代码。"""
+    """钉版：把当前策略文件复制进 data/frozen/<账本>/ 并记 manifest ⇒ run --frozen 复现同一份代码。
+
+    `--unpin` 是它的逆操作（只修 registry，台账只给 SQL —— C2）。
+    """
     import shutil
     from pathlib import Path as _P
+    if opts.get("--unpin"):
+        return _unpin(opts, as_json)
     name, path = _resolve_strategy_opt(opts, "freeze")
     book = _book(opts, name)
     from strategy.loader import load
@@ -909,7 +1282,8 @@ def cmd_sheet(opts: dict, as_json: bool) -> int:
                            [[r["book"], r["date"], r["mode"], report_mod._num(r["cash"]),
                              report_mod._num(r["equity"]), report_mod._upct(r["dd"]),
                              r["candidates"], r["positions"],
-                             "钉版" if r.get("strategy_source") == "frozen" else "文件"] for r in per_book]), ""]
+                             "钉版" if str(r.get("strategy_source")).startswith(("frozen", "pinned"))
+                             else "文件"] for r in per_book]), ""]
     md = chr(10).join(L)
     out = config.REPORT_DIR / "_组合" / date
     out.mkdir(parents=True, exist_ok=True)
@@ -967,7 +1341,7 @@ def _backfill_signals(book: str, strat, days: int) -> dict:
     scan = sig_mod.run_signal_scan(strat, mat["bars"], mat["ind_sql"],
                                    config.WORK_DIR / book / end)
     tdays = feeds.trading_days(mat["bars"], end=feeds._iso(end))[-int(days):]
-    total, hit_days = 0, []
+    total, hit_days, skipped = 0, [], 0
     for iso in tdays:
         d8 = iso.replace("-", "")
         cand = sig_mod.entry_candidates(scan["decisions"], d8)
@@ -981,10 +1355,17 @@ def _backfill_signals(book: str, strat, days: int) -> dict:
                          "payload": {"ts_code": r.ts_code, "source": "backfill",
                                      "raw_close": (float(hit.iloc[0]["raw_close"])
                                                    if len(hit) else None)}})
-        store.log_signals(book, d8, rows)
-        total += len(rows); hit_days.append(d8)
-    return {"days": len(tdays), "logged": total, "signal_days": hit_days,
-            "bars": mat["bars"], "end": end}
+        # 🔴 C8（2026-10-21 实盘审查）：回填**只补缺失的 (ts_code, kind)**，绝不 DELETE ——
+        #   修前走 `log_signals` 的"先删当日全部信号"路径 ⇒ 同日的真实 `exit_suggest` 消失、
+        #   `buy_candidate` 的完整 payload（chg_pct/suggest_shares/stop_ref…）被降级成
+        #   `{source:"backfill", raw_close}`，且 signals 表无审计副本 ⇒ 无留痕。
+        n = store.log_signals(book, d8, rows, only_missing=True)
+        skipped += len(rows) - n
+        total += n
+        if n:
+            hit_days.append(d8)
+    return {"days": len(tdays), "logged": total, "skipped_existing": skipped,
+            "signal_days": hit_days, "bars": mat["bars"], "end": end}
 
 
 def cmd_eval(opts: dict, as_json: bool) -> int:
@@ -1049,13 +1430,17 @@ def cmd_signals(opts: dict, as_json: bool) -> int:
     🔴 为什么单开（2026-10-13 老板实测事故）：此前系统**没有"信号时效"口径**、也没有"取全部
     信号"的入口 ⇒ Agent 只能自己翻报告拼表，把**历史信号**（09-08 的 000723「建议 7700 股」、
     10-08 的 600026「建议 1300 股」）与**今日清点并列**，老板差点照旧信号下单。
-    事实：**候选只在信号日之后的下一个交易日开盘有效**，其后过期 —— 该判定必须由系统给出
-    （`feeds.trade_days_after`），不能靠 Agent 自觉。
+    事实：**候选只在信号日之后的下一个交易日开盘有效**，其后过期 —— 该判定必须由系统给出，
+    不能靠 Agent 自觉。
 
-    口径（写死）：
-      · `有效`   = 信号日 == 库内最新交易日（对应"下一个交易日开盘执行"）
+    口径（写死；**2026-10-21 C4 起锚在交易日历，不锚在数据水位**）：
+      · `应到日` = 交易日历上「已收盘」的最近交易日（`feeds.calendar_due_day`）
+      · `有效`   = 信号日 == 应到日（对应"下一个交易日开盘执行"）
       · `已执行` = 台账里有该标的、该方向、信号日之后的**成交**（事实，不是建议）
-      · `已过期` = 其余；显示 **已过期 N 个交易日**，并标 ⛔ **不可作为下单依据**
+      · `已过期` = 其余；显示 **已过期 N 个交易日**（N = 日历上信号日之后走过的交易日数），
+                   并标 ⛔ **不可作为下单依据**
+      · **水位落后应到日 > 0** ⇒ 单独一条 🔴 判红提示（日更没跑完），且日历不可用时 **fail-closed**
+        （rc=1：不许静默退回水位口径 —— 那会让 31 个交易日前的老候选报"有效"）
     缺省**只列有效信号**（历史只给计数）；历史明细只在 `--all` 下出现，且**不给裸的"建议 N 股"**。
     """
     book = None
@@ -1064,6 +1449,16 @@ def cmd_signals(opts: dict, as_json: bool) -> int:
         book = _book(opts, nm)
     latest = feeds.latest_trade_day()
     today = feeds.today()
+    # 🔴 C4（2026-10-21 实盘审查）：时效必须锚在**交易日历（墙钟）**，不许锚在库内水位。
+    #   修前 `stale` 的上界是 `latest`（= biz 水位）⇒ 水位停住时日更不跑，`stale` 恒 0 ⇒
+    #   实测 20260828 的候选在 31 个交易日后的 20261021 仍报"有效"（还带当时建议股数）。
+    #   日历不可用 ⇒ **fail-closed rc=1**（绝不静默退回水位口径）。
+    try:
+        due = feeds.calendar_due_day()
+        wl_lag = feeds.calendar_days_between(latest, due)
+    except feeds.CalendarGuardError as e:
+        return _fail("signals", "rejected",
+                     f"交易日历不可用 ⇒ **判不了信号时效**（按口径不退回数据水位）：{e}", as_json, 1)
     raw = store.all_signals(book, int(opts.get("--days", 90)))
     fills_cache: dict = {}
     items: list = []
@@ -1074,7 +1469,7 @@ def cmd_signals(opts: dict, as_json: bool) -> int:
         want = "buy" if s["kind"] == "buy_candidate" else "sell"
         executed = any(f["ts_code"] == s["ts_code"] and f["side"] == want and f["date"] >= s["date"]
                        for f in fills_cache[st])
-        stale = int(feeds.trade_days_after(s["date"], latest))
+        stale = int(feeds.calendar_days_between(s["date"], due))
         status = ("已执行" if executed
                   else ("有效（待下一交易日开盘执行）" if stale == 0
                         else f"⛔ 已过期 {stale} 个交易日"))
@@ -1087,8 +1482,12 @@ def cmd_signals(opts: dict, as_json: bool) -> int:
     show_all = bool(opts.get("--all"))
     show_stale = stale_items if show_all else []
 
-    head = (f"=== 信号清单 · 目标日 = 库内最新交易日 {latest}（今天 {today}）===")
+    head = (f"=== 信号清单 · 应到日（日历）= {due} · 库内水位 = {latest}（今天 {today}）===")
     lines = [head]
+    if wl_lag > 0:
+        lines.append(f"🔴 **数据水位落后应到日 {due} 共 {wl_lag} 个交易日**（库内水位 {latest}）——"
+                     f"日更没跑完：下面的『有效信号』是按**日历**判的（水位日期本身已过期），"
+                     f"先补日更再 `python -m live run --all`。")
     if today > latest:
         lines.append(f"⚠ 今天（{today}）的正式信号要等 17:30 日更后 `python -m live run --all`；"
                      f"盘中要先用 `python -m live run --strategy X --realtime`（预演口径）。")
@@ -1109,10 +1508,13 @@ def cmd_signals(opts: dict, as_json: bool) -> int:
             ["账本", "信号日", "标的", "类型", "当时建议（**已失效**）", "状态"],
             [[x["strategy"], x["date"], x["ts_code"], x["kind_cn"], x["brief"], x["status"]]
              for x in show_stale]))
-    data = {"target_latest": latest, "today": today, "days": int(opts.get("--days", 90)),
+    data = {"target_latest": latest, "today": today, "due": due,
+            "waterline_lag_days": wl_lag, "waterline_ok": wl_lag == 0,
+            "days": int(opts.get("--days", 90)),
             "n_total": len(items), "n_valid": len(valid), "n_stale": len(stale_items),
             "valid": valid, "stale": show_stale,
-            "note": "候选只在信号日次一交易日开盘有效；历史信号（status 含『已过期』）不可作为下单依据"}
+            "note": "时效按**交易日历**判（信号日 → 应到日之间走过的交易日数）：0 = 待下一交易日开盘执行，"
+                    ">0 = 已过期、不可作为下单依据；与库内数据水位无关（水位落后会被单独判红）"}
     _emit("signals", data, as_json, "\n".join(lines))
     return 0
 
@@ -1133,8 +1535,63 @@ def cmd_logs(opts: dict, as_json: bool) -> int:
     return 0
 
 
+def _ledger_checks(add) -> None:
+    """台账/注册表的**策略来源**自检（C2③ + C3 相对路径）—— **只报告，不自动改台账**。
+
+    为什么必须有（2026-10-21 实盘审查 C2）：现网 `registry.json` 的 `b2_lowvol` / `b2_csi800`
+    都指向**冻结副本**（10-01 版），`accounts` 里两行同理 ⇒ 裸名 run 长期跑旧口径，
+    而报告印"未钉版"。这类污染**没有任何判据会红**；本函数把它变成 doctor 的红项。
+    判据（写死）：
+      · 注册表指向副本 ⇒ **红**（裸名 run 会跑副本），给 `freeze --unpin` 修法；
+      · 台账文件不存在 ⇒ **红**；相对路径 ⇒ ⚠（已按库根解析，但记录本身不规范）；
+      · 台账指向副本：源 sha ≠ 钉版 sha ⇒ **红**（实盘跑的是旧口径）；同源 ⇒ ⚠（提示可回源）。
+    """
+    for name, p in sorted(config.load_registry().items()):
+        man = manifest_of_path(p)
+        if man is None:
+            continue
+        add(f"注册表 {name}", False,
+            f"指向**钉版副本** `{p}`（源 {(man or {}).get('source')}）⇒ 裸名 run 会跑副本，"
+            f"报告却印『未钉版』。修法：`python -m live freeze --unpin --account "
+            f"{(man or {}).get('book') or name}`", level="fail")
+    for a in store.list_accounts():
+        book = str(a["strategy"])
+        raw = a.get("strategy_file")
+        if not raw:
+            add(f"台账来源 {book}", False,
+                "accounts.strategy_file 为空（run --all 无法复现来源；`live init` 或不带 --frozen "
+                "跑一次 `live run` 即会记录）", level="warn")
+            continue
+        rel = not Path(str(raw)).is_absolute()
+        p = _resolve_book_path(str(raw))
+        if not p or not Path(p).exists():
+            add(f"台账来源 {book}", False,
+                f"文件不存在：{raw}" + ("（**相对路径**）" if rel else "")
+                + " ⇒ 该账本 run --all 必失败。修法：先确认策略文件实际位置，"
+                  "再用 `live freeze --unpin`/手工 SQL 把 accounts.strategy_file 改对",
+                level="fail")
+            continue
+        man = manifest_of_path(p)
+        if man is not None:
+            src = man.get("source")
+            src_sha = _file_sha(src) if src else None
+            stale = bool(src_sha and man.get("sha256") and src_sha != man.get("sha256"))
+            add(f"台账来源 {book}", not stale,
+                f"指向**钉版副本** `{p}`（钉版 sha {str(man.get('sha256'))[:12]}… / 源 `{src}` "
+                f"sha {(src_sha or '—')[:12]}…）"
+                + ("；🔴 **源文件已变 ⇒ 实盘跑的是旧口径**。修法：跟进源就 "
+                   f"`live freeze --strategy {src}` 重钉；回源就 "
+                   f"`live freeze --unpin --account {book}`（台账列仍指向副本时按它打印的 SQL 由人改）"
+                   if stale else "；与源同源，但副本会被长期沿用（源后续改动不会自动进来）"),
+                level="fail" if stale else "warn")
+            continue
+        add(f"台账来源 {book}", not rel,
+            f"`{p}`" + (f"（记录是**相对路径** `{raw}`，已按库根解析；建议改成绝对路径）" if rel else ""),
+            level="warn" if rel else "fail")
+
+
 def cmd_doctor(opts: dict, as_json: bool) -> int:
-    """自检：水位 / 除权事件表 / 策略可加载 / 台账一致 —— 上线前必跑。"""
+    """自检：水位（含日历应到日）/ 除权事件表 / 策略可加载 / 台账来源（钉版污染·相对路径）。"""
     checks: list[dict] = []
 
     def add(name: str, ok: bool, detail: str, level: str = "fail"):
@@ -1143,7 +1600,17 @@ def cmd_doctor(opts: dict, as_json: bool) -> int:
     try:
         biz = feeds.latest_trade_day()
         ind = feeds.ind_latest_day()
-        add("水位 biz.day_adj", True, f"最新交易日 {biz}")
+        # 🔴 C4：水位判据要跟**日更应到什么日**比，而不是"有个水位就算 ✓"（修前恒 ok=True）
+        try:
+            due = feeds.calendar_due_day()
+            lag = feeds.calendar_days_between(biz, due)
+        except feeds.CalendarGuardError as e:
+            due, lag = None, None
+            add("交易日历", False, f"{e}（日历过期 ⇒ 时效/应到日都判不了）")
+        if lag is not None:
+            add("水位 biz.day_adj", lag == 0,
+                f"最新交易日 {biz} / 应到日（日历）{due}"
+                + ("" if lag == 0 else f"；🔴 **落后 {lag} 个交易日**（日更没跑完：先跑日更十步）"))
         add("水位 ind_day", ind >= biz, f"ind={ind} / biz={biz}"
             + ("" if ind >= biz else "（指标未跟上：build-ind 未跑）"))
     except Exception as e:                            # noqa: BLE001
@@ -1205,6 +1672,12 @@ def cmd_doctor(opts: dict, as_json: bool) -> int:
             add("账户存在", acct is not None, json.dumps(acct, ensure_ascii=False) if acct else "未初始化（先 live init）")
         except Exception as e:                        # noqa: BLE001
             add("策略/台账", False, f"{type(e).__name__}: {e}")
+
+    # 🔴 C2③ + C3：台账/注册表的**策略来源**（钉版污染 / 相对路径）—— 只报告，不自动改台账
+    try:
+        _ledger_checks(add)
+    except Exception as e:                            # noqa: BLE001
+        add("台账来源自检", False, f"{type(e).__name__}: {e}")
 
     bad = [c for c in checks if not c["ok"] and c["level"] == "fail"]
     human = report_mod.table(["检查", "结论", "明细"],

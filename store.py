@@ -65,6 +65,13 @@ def _now() -> str:
     return _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
+def _ts_key(date: str, created_at: str | None) -> str:
+    """台账内的时间序键（DATE + created_at → 可比较字符串）—— as-of 重放用（C5）。"""
+    d = str(date)[:10]
+    t = str(created_at or "")[11:19] or "00:00:00"
+    return f"{d} {t}"
+
+
 def connect(write: bool = True) -> duckdb.DuckDBPyConnection:
     """打开台账库（自建目录；读写都走这里 —— 避免同进程混开不同配置）。"""
     config.ensure_dirs()
@@ -157,12 +164,33 @@ def add_fill(strategy: str, ts_code: str, side: str, date: str, price: float, qt
                              f"{strategy} {ts_code} {side} {d} {price} x{qty}；确认要记两次请加 --force")
         if side == "sell":
             # 超卖必须**当场拒**（测试 t_store_roundtrip 抓到的真 bug：原先只在 positions()
-            # 聚合时才炸 —— 等于"先写进事实表、事后才发现台账不可解释"）
-            net = con.execute(
-                "SELECT coalesce(sum(CASE WHEN side='buy' THEN qty ELSE -qty END),0) "
-                "FROM fills WHERE strategy=? AND ts_code=?", [strategy, ts_code]).fetchone()[0]
-            if int(qty) > int(net):
-                raise ValueError(f"卖出超过持仓：{ts_code} 现有 {int(net)} 股，本次卖出 {int(qty)} 股")
+            # 聚合时才炸 —— 等于"先写进事实表、事后才发现台账不可解释"）。
+            # 🔴 C5（2026-10-21 实盘审查）：校验必须是 **as-of（按日期序重放）**，不是全历史净额。
+            #   修前只比 `sum(buy) - sum(sell)`（SQL 里没有日期条件）⇒ 只要最终净额非负就放行：
+            #   实测"先录 10-10 买入、再补 10-01 卖出"被接受，而 `positions()` 重放到 10-01
+            #   当场抛错 ⇒ **整个账本不可读**（不只是"校验不严"）。
+            #   现口径：把本次卖出按 (date, created_at) 插进序列后逐笔重放，**任一时点 <0 即拒**
+            #   （fail-closed，且给出可修的下一步）。
+            rows = con.execute(
+                "SELECT side, CAST(date AS VARCHAR), CAST(created_at AS VARCHAR), qty FROM fills "
+                "WHERE strategy=? AND ts_code=? ORDER BY date, created_at",
+                [strategy, ts_code]).fetchall()
+            # 本次卖出排在同日已有成交之后（created_at 只会更晚）
+            events = [(_ts_key(r[1], r[2]), r[0], int(r[3])) for r in rows]
+            events.append((_ts_key(d, "9999-12-31 23:59:59"), "sell", int(qty)))
+            events.sort(key=lambda e: e[0])
+            net = 0
+            for _k, _side, _qty in events:
+                net += _qty if _side == "buy" else -_qty
+                if net < 0:
+                    _when = _k[:10]
+                    raise ValueError(
+                        f"卖出超过持仓（as-of 校验）：{ts_code} 在 {_when} 之后为 {net} 股 —— "
+                        f"本次 {d} 卖出 {int(qty)} 股，但该日之前的买入只有 {int(qty) + net} 股。"
+                        f"按日期序重放后任一时点为负即拒（全历史净额非负也不算数）。"
+                        f"改法：① 把卖出日期改到买入之后；② 先补录买入；"
+                        f"③ 若是误录，用 `python -m live undo --strategy {strategy} --code {ts_code} "
+                        f"--date {_when} --list` 核对后撤销")
         con.execute("INSERT INTO fills VALUES (?,?,?,CAST(? AS DATE),?,?,?,?,?)",
                     [strategy, ts_code, side, d, float(price), int(qty), float(fee), note, _now()])
         return {"strategy": strategy, "ts_code": ts_code, "side": side, "date": d,
@@ -247,25 +275,50 @@ def add_cash_move(strategy: str, date: str, amount: float, kind: str = "deposit"
 
 # ---------------------------------------------------------------- 信号 / 运行 / 评估台账
 
-def log_signals(strategy: str, date: str, rows: list[dict]) -> int:
-    """写信号台账（同日同策略同码同 kind **先删后写** —— 重跑幂等）。"""
+def log_signals(strategy: str, date: str, rows: list[dict], only_missing: bool = False) -> int:
+    """写信号台账（同日同策略同码同 kind **先删后写** —— 重跑幂等）。返回**实际写入**行数。
+
+    🔴 C8（2026-10-21 实盘审查）：`eval --backfill` 原先也走这条"先 DELETE 当日全部信号"
+    的路径 ⇒ 回填把同日的**真实** `exit_suggest` 与 `buy_candidate` 的完整 payload
+    （chg_pct/suggest_shares/stop_ref…）整片替换成 backfill 版（payload 只剩
+    `{source:"backfill", raw_close}`），且 `signals` 表没有审计副本 ⇒ **无留痕**。
+    现分两种模式：
+      · `only_missing=False`（缺省，正式 `run` 用）：先删后写（重跑幂等，真实信号以本次为准）；
+      · `only_missing=True`（**回填专用**）：**不删任何已有行**，只补 (ts_code, kind) 缺失的；
+        已有真实 payload / exit_suggest 一律原样保留（宁缺不降级）。
+    """
     d = date.replace("-", "")
     d = f"{d[:4]}-{d[4:6]}-{d[6:8]}"
     with _LOCK, connect() as con:
-        con.execute("DELETE FROM signals WHERE strategy=? AND date=CAST(? AS DATE)", [strategy, d])
+        if not only_missing:
+            con.execute("DELETE FROM signals WHERE strategy=? AND date=CAST(? AS DATE)", [strategy, d])
+        have = set()
+        if only_missing:
+            have = {(r[0], r[1]) for r in con.execute(
+                "SELECT ts_code, kind FROM signals WHERE strategy=? AND date=CAST(? AS DATE)",
+                [strategy, d]).fetchall()}
+        n = 0
         for r in rows:
+            if only_missing and (r["ts_code"], r["kind"]) in have:
+                continue
             con.execute("INSERT INTO signals VALUES (?,CAST(? AS DATE),?,?,?,?)",
                         [strategy, d, r["ts_code"], r["kind"],
                          json.dumps(r.get("payload") or {}, ensure_ascii=False), _now()])
-    return len(rows)
+            n += 1
+    return n
 
 
 def log_run(strategy: str, date: str, verdict: str, args: dict, summary: dict,
-            seconds: float) -> None:
+            seconds: float, replace: bool = True) -> None:
+    """记一条运行事件（同日同账本缺省**覆盖**：重跑幂等）。
+
+    `replace=False` ⇒ **追加**（C3：单账本失败的事件不许把当天已成功的记录顶掉）。
+    """
     d = date.replace("-", "")
     d = f"{d[:4]}-{d[4:6]}-{d[6:8]}"
     with _LOCK, connect() as con:
-        con.execute("DELETE FROM runs WHERE strategy=? AND date=CAST(? AS DATE)", [strategy, d])
+        if replace:
+            con.execute("DELETE FROM runs WHERE strategy=? AND date=CAST(? AS DATE)", [strategy, d])
         con.execute("INSERT INTO runs VALUES (?,CAST(? AS DATE),?,?,?,?,?)",
                     [strategy, d, verdict, json.dumps(args, ensure_ascii=False),
                      json.dumps(summary, ensure_ascii=False), float(seconds), _now()])

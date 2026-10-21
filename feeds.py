@@ -48,6 +48,11 @@ def trade_days_after(d8: str, upto: str | None = None) -> int:
     买入候选只在**信号日之后的下一个交易日开盘**有效 —— 只要其后已经走完 ≥1 个交易日，
     这条候选就**不能再拿来下单**。修前系统没有这个口径，Agent 只能自己拼表 ⇒
     把 09-08/10-08 的历史信号与今日清点并列（还带着"建议 7700 股"），老板差点照旧信号下单。
+
+    ⚠️ **2026-10-21（C4）起：本函数不再是时效判据** —— 它的上界是**数据水位**，水位停住
+    （日更没跑）时它恒 0 ⇒ 实测 31 个交易日前的候选仍判"有效"。时效一律走
+    `calendar_days_between()`（墙钟 + 交易日历，过期即 fail-closed）。本函数保留给
+    "两个**已入库**交易日之间隔了几个交易日"这类**纯水位**问题，别再拿它判时效。
     """
     con = _con()
     try:
@@ -61,6 +66,79 @@ def trade_days_after(d8: str, upto: str | None = None) -> int:
             [d, hi]).fetchone()[0])
     finally:
         con.close()
+
+
+# ---------------------------------------------------------------- 交易日历（墙钟口径）
+# 🔴 C4（2026-10-21 实盘审查）：信号时效与"应到日"判定**必须锚在交易日历**，不许锚在
+#   数据水位 —— `trade_days_after` 的上界是 `biz.day_adj` 水位，水位停住（日更没跑）时它恒 0
+#   ⇒ 实测：水位冻结在 20260828、今天 20261021，31 个交易日前的老候选仍报
+#   `actionable=True`（带当时的建议股数）。日历过期（领先不足 45 天）⇒ **fail-closed 抛错**，
+#   **绝不静默退回水位**（退回 = 假绿，正是本模块要防的那类错）。
+#   唯一正本 = `scripts\v2\交易日历.py`（`load_calendar` 自带 45 天水平线守卫）。
+
+class CalendarGuardError(RuntimeError):
+    """交易日历不可用（缺失/缺列/无开市日/水平线不足）—— fail-closed，**不许退回水位口径**。"""
+
+
+def _calendar_mod():
+    """日历模块（唯一正本，不在本应用里重写一遍"哪几天开市"）。"""
+    import sys
+    v2 = str(config.V2)
+    if v2 not in sys.path:
+        sys.path.insert(0, v2)
+    import 交易日历 as _c
+    return _c
+
+
+def calendar():
+    """载入交易日历（**含 45 天水平线守卫**）—— 过期即抛 `CalendarGuardError`。"""
+    mod = _calendar_mod()
+    try:
+        return mod.load_calendar()
+    except mod.CalendarTooOld as e:            # 缺失/缺列/无开市日/领先天数不足
+        raise CalendarGuardError(str(e)) from e
+
+
+def calendar_open_days() -> list[str]:
+    """日历上的全部开市日（升序，YYYYMMDD）。"""
+    mod = _calendar_mod()
+    return mod.open_days(calendar())
+
+
+def calendar_days_between(d_from: str, d_to: str) -> int:
+    """**严格**晚于 `d_from`、且不晚于 `d_to` 的日历交易日个数（墙钟口径，与库内水位无关）。
+
+    C4 的唯一时效口径：信号过期判定 = 信号日之后**日历上**已经走完几个交易日。
+    """
+    a, b = _norm(d_from), _norm(d_to)
+    if b <= a:
+        return 0
+    return sum(1 for d in calendar_open_days() if a < d <= b)
+
+
+def calendar_due_day(now=None) -> str:
+    """日历上「**应已收盘**」的最近交易日（15:30 前不含当日）—— `run`/`daily` 的缺省目标日。
+
+    为什么不用库内水位当缺省目标日（C1）：水位是**结果**，拿它当目标会让守门那一维
+    恒真（水位停住 ⇒ 永远"目标日 = 水位"⇒ 永远 PASS）。改成"日历说该是哪天"后，
+    水位落后就是**可判红**的事实，而不是被目标日吞掉。
+    """
+    import datetime as _d
+    mod = _calendar_mod()
+    cal = calendar()                      # 先载入（过期即抛 CalendarGuardError，**不去碰**别的属性）
+    now = now or _d.datetime.now()
+    days = mod.trade_days_upto(cal, now=now)
+    if not days:
+        raise CalendarGuardError("交易日历里没有早于今天的开市日（日历异常，先跑交易日历刷新）")
+    return days[-1]
+
+
+def waterline_lag(waterline: str, now=None) -> int:
+    """库内水位落后「应到日」的交易日数（0 = 日更已完成；>0 = 日更没跑够）。
+
+    盘中不会误判：`calendar_due_day` 在 15:30 前不含当日（当日数据本来就还没成 bar）。
+    """
+    return calendar_days_between(waterline, calendar_due_day(now))
 
 
 def etf_latest_day() -> str:

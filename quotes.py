@@ -117,10 +117,46 @@ def save_snapshot(res: dict) -> str:
 
 
 def load_snapshot(date: str, path: str | None = None) -> "pd.DataFrame":
-    """读快照：给路径读路径；否则读该日**最新**一份。"""
+    """读快照：给路径读路径；否则读该日**最新**一份。
+
+    🔴 C6（2026-10-21 实盘审查）：给路径时原先**连快照自带日期都不校验** —— 传昨天的快照、
+    目标日写今天也照单全收（`fetch_day_bars` 里那道"只有当天"的 fail-closed 只在**取数**分支，
+    复用路径绕过了它）⇒ 静默用陈旧快照出单。现在按 `quote_ts`（腾讯/新浪给的逐笔时间戳，
+    形如 `20261021150000`）与所在日期目录双重判日期，**判不出来也拒**（fail-closed）。
+    """
     if path:
-        return pd.read_parquet(path)
+        df = pd.read_parquet(path)
+        want = str(date).replace("-", "")
+        got = snapshot_date_of(df, path)
+        if got is None:
+            raise ValueError(
+                f"快照无法校验日期（无 quote_ts、目录名也不是日期）：{path} ⇒ **拒绝复用**。"
+                f"重新取一份：python -m live snapshot --strategy <策略>；"
+                f"或历史日走正式口径 python -m live run --date {want} --strategy <策略>")
+        if got != want:
+            raise ValueError(
+                f"快照日期不符：文件是 {got} 的，本次目标日 {want}（请求 {path}）"
+                f"⇒ **拒绝用陈旧快照出单**（快照只有当天有效）。"
+                f"要今天的数据请重取：python -m live snapshot；"
+                f"要复现 {got} 的正式信号请走 python -m live run --date {got}")
+        return df
     files = sorted(snapshot_dir(date).glob("*.parquet"))
     if not files:
         raise FileNotFoundError(f"该日无快照：{snapshot_dir(date)}（先 python -m live snapshot）")
-    return pd.read_parquet(files[-1])
+    return load_snapshot(date, str(files[-1]))
+
+
+def snapshot_date_of(df: "pd.DataFrame", path: str | None = None) -> str | None:
+    """快照的日期（YYYYMMDD）：优先 `quote_ts` 前 8 位，其次所在 `intraday/<YYYY-MM-DD>/` 目录。"""
+    import re
+    if df is not None and len(df) and "quote_ts" in df.columns:
+        ts = str(df["quote_ts"].iloc[0]).strip()
+        if len(ts) >= 8 and ts[:8].isdigit():
+            return ts[:8]
+    if path:
+        name = os.path.basename(os.path.dirname(str(path)))
+        m = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", name)
+        if m:
+            return "".join(m.groups())
+    return None
+

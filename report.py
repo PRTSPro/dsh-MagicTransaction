@@ -53,6 +53,14 @@ def _num(x, nd: int = 2) -> str:
     return "—" if x is None else f"{float(x):,.{nd}f}"
 
 
+def _lag_txt(x) -> str:
+    """交易日间隔的显示（None = 未检测；0 = 当日口径；>0 带 ⚠）。"""
+    if x is None:
+        return "—（未检测）"
+    n = int(x)
+    return "0（目标日 = 应到日）" if n == 0 else f"**{n} 个交易日 ⚠**"
+
+
 def build(payload: dict) -> str:
     """payload 由 cli.run 组装（键固定，便于对拍）。"""
     d = payload
@@ -86,6 +94,12 @@ def build(payload: dict) -> str:
                  ["指标库最新日", g.get("ind_latest")],
                  ["守门结论", "PASS" if g["ok"] else "**FAIL**"]]
     rows0 += [[f"提示 {i+1}", n] for i, n in enumerate(g.get("notes") or [])]
+    # 🔴 C1（2026-10-21 实盘审查）：**三联**必须写进正文 —— 生成于 / 目标日 / 相隔交易日。
+    #   修前正文只有"生成时间"，读不出"这张单是拿几天前的数据算的"（水位停住那天尤其危险：
+    #   `run` 缺省目标日 = 库内水位 ⇒ 守门那一维恒真，报告却看不出目标日已经落后）。
+    rows0 += [["生成于（墙钟）", d.get("generated_at") or "—"],
+              ["相隔交易日（目标日 → 今天）", _lag_txt(d.get("target_to_today_days"))],
+              ["库内水位落后应到日", _lag_txt(d.get("waterline_lag_days"))]]
     # 实时预演的口径必须**写进正文**（人读报告不该只有机器字段）
     for i, n in enumerate((d.get("realtime") or {}).get("notes") or []):
         rows0.append([f"实时口径 {i+1}", n])
@@ -108,8 +122,19 @@ def build(payload: dict) -> str:
                          _pct(c.get("suggest_weight")), _num(c.get("stop_ref"), 3)])
         L.append(table(["代码", "T 日收盘(原始价)", "当日涨幅", "成交额", "建议股数", "建议仓位", "止损参考"], rows))
         L.append("")
-        L.append("> 建议股数 = 策略参数 `pct_per_position` × 当前现金 ÷ 收盘价，向下取整手（100 股）；"
+        L.append("> 建议股数 = 策略参数 `pct_per_position` × **剩余现金** ÷ 收盘价，按候选顺序**累加扣减**、"
+                 "向下取整手（100 股），并受 `max_positions`（含已持仓）与**现金下限 0** 约束；"
+                 "现金为负/余量不足一手/仓位已满 ⇒ **0 股并注明原因**（修前每个候选各按 pct × 同一份现金算，"
+                 "4 个候选 30% 合计 120%，负现金还会给出负股数）。"
                  "止损参考 = 入场价 × (1 + 策略 `stop_loss`)。**实际成交价/股数由你决定，回填台账后以台账为准。**")
+        _notes = [(c["ts_code"], c.get("suggest_note")) for c in d["candidates"]
+                  if c.get("suggest_note")]
+        if _notes:
+            L.append("")
+            L.append("> ⚠ **受约束的候选**（建议股数为 0 或打折，原因如下）：")
+            for _c, _n in _notes:
+                L.append(f">   · `{_c}`：{_n}")
+
     # 目标持有 vs 台账（2026-10-13 加）：把"0 候选"背后的盲区显式写出来
     _unheld = d.get("unheld_targets") or []
     if _unheld:
@@ -175,9 +200,30 @@ def build(payload: dict) -> str:
     # ---- 口径与来源 ----
     L.append("## 4. 口径与数据来源")
     L.append("")
-    src = "**钉版副本**" if d.get("strategy_source") == "frozen" else "工作区文件（**未钉版**）"
-    L.append(f"- 策略：`{d['strategy_file']}`（sha256 `{d['strategy_sha'][:16]}…`；来源={src}）；"
-             f"池：{d['universe']}；bars_start={d['bars_start']}")
+    # 🔴 C2（2026-10-21 实盘审查）：口径必须按「**本次实际加载的文件 vs 台账记录的源**」判，
+    #   并显示**两个维护 sha**（执行体 + 源）—— 修前只要来源字段不是 frozen 就印"工作区文件（未钉版）"，
+    #   而实际跑的可能是 registry 被污染后解析到的**冻结副本**（10-01 版，早于 10-11 的成分过滤修复），
+    #   报告却印"未钉版"⇒ 人以为跑的是最新代码。
+    src = {"frozen": "**钉版副本**（显式 `--frozen`）",
+           "pinned": "**钉版副本**（路径解析到的副本，非显式 `--frozen`）",
+           "file": "工作区文件（**未钉版**）"}.get(str(d.get("strategy_source") or "file"),
+                                                "工作区文件（**未钉版**）")
+    L.append(f"- 策略执行体：`{d['strategy_file']}`（sha256 `{str(d['strategy_sha'])[:16]}…`；来源={src}）")
+    if d.get("pinned"):
+        _ssha = str(d.get("source_sha") or "")
+        L.append(f"- 台账记录的源文件：`{d.get('source_file') or '（台账未记录源）'}`"
+                 f"（sha256 `{_ssha[:16] + '…' if _ssha else '—'}`）；"
+                 f"钉版 sha256 `{str(d.get('pinned_sha') or '')[:16]}…`")
+        L.append("> 🔴 **钉版中**：本次实际加载的文件 ≠ 台账记录的源文件 —— 实盘跑的是**冻结副本**。"
+                 + ("**源文件已变（副本落后）**：要跟进源就 `python -m live freeze --strategy <源文件>` 重新钉版；"
+                    "要回源就跑 `python -m live freeze --unpin --account <账本>` 后不带 `--frozen` 再跑。"
+                    if d.get("pinned_stale") else
+                    "源与副本当前同源（sha 一致）；副本仍在用，注意源后续改动不会自动进副本。"))
+    elif d.get("path_mismatch"):
+        L.append(f"- ⚠ 台账记录的源：`{d.get('source_file')}`（与本次执行体不同）；"
+                 f"源 sha256 `{str(d.get('source_sha') or '')[:16] + '…' if d.get('source_sha') else '—'}`")
+    L.append(f"- 池：{d['universe']}；bars_start={d['bars_start']}")
+
     # 源标签按**实际源**写（2026-10-11 P4.1；**2026-10-13 加期货域**）：写错 = 口径漂移
     _src = str((d.get("materialize") or {}).get("source") or "lake")
     if _src.startswith("etf"):

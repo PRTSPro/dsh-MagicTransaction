@@ -29,6 +29,15 @@ HERE = Path(__file__).resolve().parent
 APP = HERE.parent                 # apps\live（包目录）
 sys.path.insert(0, str(APP.parent))   # 让 import live 成立（包目录的父目录入路径）
 
+# 🔴 与 `scripts\v2\质检\门禁.py` 同款兜底（2026-10-21）：本文件打印 `✓`/`✗`，而 Windows
+# 管道/重定向下 Python 默认 stdout 是 **GBK** ⇒ `UnicodeEncodeError`、rc=1 —— 用例全绿却报红
+# （门禁域已钉 PYTHONIOENCODING=utf-8，但**人手动跑**时没有，会误判成"测试挂了"）。
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError, OSError):
+        pass
+
 _TMP = tempfile.mkdtemp(prefix="live_test_")
 os.environ["LIVE_DATA"] = _TMP          # 隔离：测试台账写临时目录，绝不碰真实台账
 
@@ -342,6 +351,17 @@ def t_market_snapshot():
             assert k in m["stale_layers"], f"{k}={v} 落后于 {day_iso} 却没报"
 
 
+def _cli_run(argv):
+    """跑一次 CLI，收集 stdout（**只用于测试**；不要拿它做跨用例的全局状态）。"""
+    import contextlib
+    import io
+    from live import cli
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = cli.main(argv)
+    return rc, buf.getvalue()
+
+
 def _drop_books(*names: str) -> None:
     """从**测试台账**里删掉若干账户（只用于测试隔离；不碰真实台账 —— 本模块开头已把
     `LIVE_DATA` 指到临时目录）。
@@ -362,7 +382,10 @@ def _drop_books(*names: str) -> None:
 
 @case
 def t_daily_guard():
-    """daily 的"日更未完成"守门：库里最新 < 今天（工作日）⇒ **rc=1 停手**（自动化不许静默用旧数据）。
+    """daily 的"日更未完成"守门：水位 < 日历应到日 ⇒ **rc=1 停手**（自动化不许静默用旧数据）。
+
+    （2026-10-21 C1 起判据锚在交易日历：`lag = 水位落后应到日的交易日数 > 0` ⇒ stale；
+    同一判据已下沉 `_stale_guard` 给 `run` 共用，见 `t_run_stale_guard`。）
 
     2026-10-18 修（用例隔离）：本用例会触发 `_run_all`（遍历全部账户），因此**必须让台账干净** ——
     先把其它用例留下的"故意坏掉的账户"清掉，跑完再复原，否则结果取决于执行顺序。
@@ -371,6 +394,7 @@ def t_daily_guard():
     _stale_books = ("t9", "t_fz")            # 别的用例故意造过的"不可加载"账户
     _drop_books(*_stale_books)
     real = _feeds.latest_trade_day
+    real_all = live_cli._run_all            # ⚠️ 必须存原函数再还原：`del` 会把模块属性删掉（其它用例还要用）
     _feeds.latest_trade_day = lambda: "20200101"          # 明显早于今天（工作日）
     try:
         rc = live_cli.cmd_daily({"--json": True}, True)
@@ -380,7 +404,7 @@ def t_daily_guard():
         assert rc2 == 0, f"--force 应越过守门：rc={rc2}"
     finally:
         _feeds.latest_trade_day = real
-        del live_cli._run_all                  # 撤销桩，免得上游用例被它影响
+        live_cli._run_all = real_all
 
 
 @case
@@ -782,10 +806,14 @@ def t_signals_freshness():
     store.log_signals("sf", "2026-08-17", [{"ts_code": "603766.SH", "kind": "buy_candidate",
                                             "payload": {}}])
     store.add_fill("sf", "000723.SZ", "buy", "2026-09-09", 3.85, 100)     # 这条已执行
-    real_latest, real_after = feeds.latest_trade_day, feeds.trade_days_after
+    real_latest, real_between = feeds.latest_trade_day, feeds.calendar_days_between
+    real_due = feeds.calendar_due_day
     feeds.latest_trade_day = lambda: "20261012"
-    feeds.trade_days_after = lambda d8, upto=None: (
-        0 if str(d8).replace("-", "") == "20261012" else 18)
+    # 🔴 C4（2026-10-21）：时效口径已从「数据水位」换成「交易日历」—— 桩也随之换，
+    #   否则本用例验的是旧函数（假绿）。语义与原来等价：应到日 = 20261012，其余信号一律过期 18 日。
+    feeds.calendar_due_day = lambda now=None: "20261012"
+    feeds.calendar_days_between = lambda d8_from, d8_to: (
+        0 if str(d8_from).replace("-", "") == "20261012" else 18)
     try:
         def _run(argv):
             buf = io.StringIO()
@@ -810,7 +838,8 @@ def t_signals_freshness():
         assert stale["000723.SZ"]["status"].startswith("已执行"), stale
         assert data["valid"][0]["actionable"] is True
     finally:
-        feeds.latest_trade_day, feeds.trade_days_after = real_latest, real_after
+        feeds.latest_trade_day, feeds.calendar_days_between = real_latest, real_between
+        feeds.calendar_due_day = real_due
 
 
 @case
@@ -1185,6 +1214,454 @@ def t_fut_snapshot_saves_with_extra_columns():
     assert "trading_day" not in df2.columns and "oi" not in df2.columns, list(df2.columns)
 
 
+@case
+def t_allocate_shares():
+    """**C7**：建议股数必须受「剩余现金 / 仓位数 / 现金下限 0」总约束。
+
+    修前（2026-10-21 审查实测）：每个候选各按 `pct × 同一份现金` 算 ⇒
+    ① 4 个候选 × 30% = **120% 现金**；② 现金 -1 万 ⇒ 建议 **-300 股**（报告照印）；
+    ③ `max_positions` 只透传、对分配零作用。修后：现金池顺序滚动扣减 + 仓位数上限。
+    """
+    from live import cli as live_cli
+    cands = [{"ts_code": f"00000{i}.SZ", "raw_close": 10.0} for i in range(1, 5)]
+    got = live_cli.allocate_shares(cands, 100000.0, 0.30)
+    total = sum(r["suggest_shares"] * r["raw_close"] for r in got)
+    assert total <= 100000.0, f"建议合计 {total:,.0f} > 现金 100000（修前是 4×30%=120%）"
+    assert [r["suggest_shares"] for r in got] == [3000, 2100, 1400, 1000], got   # 顺序扣减
+    assert got[0]["suggest_note"] is None and "受总额约束" in got[1]["suggest_note"], got[:2]
+    neg = live_cli.allocate_shares(cands[:1], -10000.0, 0.30)
+    assert neg[0]["suggest_shares"] == 0 and "现金为负" in neg[0]["suggest_note"], neg
+    lim = live_cli.allocate_shares(cands, 100000.0, 0.30, max_positions=2, held=0)
+    assert [r["suggest_shares"] > 0 for r in lim] == [True, True, False, False], lim
+    assert "仓位数已满" in lim[2]["suggest_note"], lim
+    poor = live_cli.allocate_shares([{"ts_code": "600000.SH", "raw_close": 5000.0}], 1000.0, 0.30)
+    assert poor[0]["suggest_shares"] == 0 and "不足一手" in poor[0]["suggest_note"], poor
+    # 报告必须把"打折/0 股"的原因写出来（不许静默）
+    md = report_mod.build({
+        "strategy": "x", "book": "x", "date": "20261021", "today": "20261021",
+        "date_is_today": True, "target_to_today_days": 0, "waterline_lag_days": 0,
+        "account": {"name": "x", "initial_capital": 100000.0}, "generated_at": "t",
+        "seconds": 0.1, "mode": "close",
+        "gate": {"target": "20261021", "ok": True, "biz_latest": "20261021", "ind_latest": "20261021"},
+        "materialize": {"rows": 1, "codes": 1, "seconds": 0.1, "source": "lake"},
+        "realtime": None, "snapshot": None, "xdxr_excluded": [],
+        "candidates": got, "candidates_error": None,
+        "scan": {"rows": 4, "signal_on": 4, "buy_edges": 4},
+        "target_hold": [], "unheld_targets": [],
+        "positions": [], "positions_after_target": 0,
+        "suggestions": {"sells": [], "blocks": [], "scales": [], "events": 0},
+        "planned_exits": [], "advice_error": None, "state": {"days": 0, "fills": 0},
+        "risk": {"dd": None, "peak": None, "window": 250}, "params": {},
+        "universe": [], "bars_start": "20230101", "fin_sql": "x.sql",
+        "strategy_file": "/x.py", "strategy_sha": "0" * 64, "strategy_source": "file",
+    })
+    assert "受约束的候选" in md and "受总额约束" in md, md[-800:]
+
+
+@case
+def t_store_oversell_asof():
+    """**C5**：超卖校验必须按**日期序（as-of）**重放 —— 修前只比全历史净额。
+
+    修前实测：先录 10-10 买入 1000 股、再补录 **10-01** 卖出 1000 股 ⇒ 被接受（净额非负），
+    而 `positions()` 重放到 10-01 当场抛错 ⇒ **整个账本不可读**。
+    """
+    store.ensure_account("t_c5", 100000.0)
+    store.add_fill("t_c5", "000001.SZ", "buy", "2026-10-10", 10.0, 1000)
+    try:
+        store.add_fill("t_c5", "000001.SZ", "sell", "2026-10-01", 11.0, 1000)
+    except ValueError as e:
+        assert "as-of" in str(e) and "2026-10-01" in str(e), e
+        assert "undo" in str(e), f"拒收必须给出可修的下一步：{e}"
+    else:
+        raise AssertionError("卖出日早于买入日仍被接受（修前：全历史净额非负即放行）")
+    assert len(store.fills("t_c5")) == 1, "拒收后台账必须原封不动"
+    assert store.positions("t_c5") and store.positions("t_c5")[0]["qty"] == 1000
+    # 合法的同日卖出不许误伤
+    store.add_fill("t_c5", "000001.SZ", "sell", "2026-10-10", 11.0, 1000)
+    assert store.positions("t_c5") == [], store.positions("t_c5")
+
+
+@case
+def t_backfill_no_overwrite():
+    """**C8**：`eval --backfill` **只补缺失的 (策略,标的)**，绝不删/降级同日真实信号。
+
+    修前：`log_signals` 先 `DELETE` 当日**全部** kind 再插 ⇒ 同日的真实 `exit_suggest` 消失、
+    `buy_candidate` 的完整 payload（chg_pct/suggest_shares/stop_ref）被降级成
+    `{"source":"backfill","raw_close":…}`，且 signals 表没有审计副本 ⇒ 无留痕。
+    """
+    import types
+    import pandas as pd
+    from live import cli as live_cli
+    store.ensure_account("t_c8", 100000.0)
+    store.log_signals("t_c8", "20261009", [
+        {"ts_code": "000001.SZ", "kind": "buy_candidate",
+         "payload": {"ts_code": "000001.SZ", "raw_close": 10.0, "chg_pct": 0.05,
+                     "suggest_shares": 3000, "stop_ref": 9.0}},
+        {"ts_code": "000002.SZ", "kind": "exit_suggest",
+         "payload": {"ts_code": "000002.SZ", "reason": "止损"}},
+    ])
+    cands = pd.DataFrame({"ts_code": ["000001.SZ", "000003.SZ"]})
+    saved = (feeds.materialize, sig_mod.run_signal_scan, sig_mod.entry_candidates,
+             feeds.trading_days, feeds.day_frame, feeds.latest_trade_day)
+    feeds.materialize = lambda *a, **k: {"bars": "x", "ind": None, "ind_sql": None}
+    sig_mod.run_signal_scan = lambda *a, **k: {"decisions": "x"}
+    sig_mod.entry_candidates = lambda dec, d8: cands if d8 == "20261009" else cands.iloc[0:0]
+    feeds.latest_trade_day = lambda: "20261009"
+    feeds.trading_days = lambda *a, **k: ["2026-10-09"]
+    feeds.day_frame = lambda *a, **k: pd.DataFrame({"ts_code": ["000001.SZ", "000003.SZ"],
+                                                   "raw_close": [10.0, 20.0]})
+    try:
+        info = live_cli._backfill_signals("t_c8", types.SimpleNamespace(name="x"), 30)
+    finally:
+        (feeds.materialize, sig_mod.run_signal_scan, sig_mod.entry_candidates,
+         feeds.trading_days, feeds.day_frame, feeds.latest_trade_day) = saved
+    got = {(s["ts_code"], s["kind"]): s for s in store.signals_on("t_c8", "20261009")}
+    assert got[("000002.SZ", "exit_suggest")]["payload"]["reason"] == "止损", \
+        f"回填把同日真实 exit_suggest 删掉了（修前行为）：{got}"
+    assert got[("000001.SZ", "buy_candidate")]["payload"].get("source") != "backfill", \
+        f"回填把真实候选 payload 降级了（修前行为）：{got[('000001.SZ', 'buy_candidate')]}"
+    assert got[("000001.SZ", "buy_candidate")]["payload"]["suggest_shares"] == 3000, got
+    assert ("000003.SZ", "buy_candidate") in got, "缺失的候选没被补上"
+    assert info["logged"] == 1 and info["skipped_existing"] == 1, info
+
+
+@case
+def t_calendar_anchored_freshness():
+    """**C4**：时效锚在**交易日历（墙钟）**，不锚在库内水位。
+
+    修前实测：水位冻结在 20260828、今天 20261021 ⇒ `stale_days=0 / actionable=True`
+    （真实日历已走完 31 个交易日）⇒ 老候选仍报"有效（待下一交易日开盘执行）"，带当时建议股数。
+    """
+    src = str(config.STRATEGY_EXAMPLES / "b2_lowvol.py")
+    store.ensure_account("t_c4", 100000.0)
+    store.log_signals("t_c4", "20260828", [{"ts_code": "600000.SH", "kind": "buy_candidate",
+                                            "payload": {"suggest_shares": 100}}])
+    real = feeds.latest_trade_day
+    feeds.latest_trade_day = lambda: "20260828"          # 日更停住的形状（水位冻结）
+    try:
+        rc, out = _cli_run(["signals", "--strategy", src, "--account", "t_c4", "--json", "--all"])
+        assert rc == 0, rc
+        data = json.loads(out.strip().splitlines()[-1])["data"]
+        assert data["n_valid"] == 0, f"水位冻结时旧信号仍被判『有效』：{data['valid']}"
+        assert data["stale"][0]["stale_days"] >= 20, data["stale"]
+        assert data["waterline_lag_days"] >= 20, data
+        assert data["waterline_ok"] is False, data
+        rc2, out2 = _cli_run(["signals", "--strategy", src, "--account", "t_c4"])
+        assert "🔴" in out2 and "落后应到日" in out2, out2
+    finally:
+        feeds.latest_trade_day = real
+    # 反向：水位=应到日 ⇒ 不报落后、不误判过期（不许把正常情形判红）
+    assert feeds.waterline_lag(feeds.calendar_due_day()) == 0
+
+
+@case
+def t_calendar_failclosed():
+    """**C4**：日历过期必须 **fail-closed**（rc=1），**不许静默退回数据水位口径**。"""
+    from live import cli as live_cli, feeds as _feeds
+
+    class _FakeMod:
+        class CalendarTooOld(RuntimeError):
+            pass
+
+        @staticmethod
+        def load_calendar(*a, **k):
+            raise _FakeMod.CalendarTooOld("交易日历水平线不足：最后开市日 20261231，领先今天仅 1 天")
+
+    real_mod, real_latest = _feeds._calendar_mod, _feeds.latest_trade_day
+    _feeds._calendar_mod = lambda: _FakeMod
+    _feeds.latest_trade_day = lambda: "20261020"
+    try:
+        try:
+            _feeds.calendar_due_day()
+        except _feeds.CalendarGuardError as e:
+            assert "交易日历" in str(e), e
+        else:
+            raise AssertionError("日历过期未 fail-closed")
+        rc, out = _cli_run(["signals", "--json"])
+        assert rc == 1, f"日历不可用时 signals 必须 rc=1，得到 {rc}（静默退回水位 = 假绿）"
+        assert "rejected" in out and "交易日历" in out, out
+    finally:
+        _feeds._calendar_mod, _feeds.latest_trade_day = real_mod, real_latest
+
+
+@case
+def t_run_stale_guard():
+    """**C1**：`live run` 必须有 `daily` 那道"日更未完成"守卫（修前 run 没有 ⇒ 工作日 rc=0 出旧单）。
+
+    复现形状：水位冻结在 20200101、日历应到日远在其后（今天）⇒ 修前 `run` 直接跑（rc=0），
+    修后必须 rc=1 且**不进物化**；`--force` / `--date` 才放行（显式表达"我接受旧数据/历史回看"）。
+    """
+    from live import cli as live_cli
+    src = str(config.STRATEGY_EXAMPLES / "b2_lowvol.py")
+    store.ensure_account("t_c1", 100000.0, strategy_file=src)
+    real_latest, real_gate, real_mat = feeds.latest_trade_day, feeds.gate, feeds.materialize
+    reached = {"n": 0}
+
+    def _boom(*a, **k):
+        reached["n"] += 1
+        raise RuntimeError("materialize reached（说明守卫放行了）")
+
+    feeds.latest_trade_day = lambda: "20200101"
+    feeds.gate = lambda target, strat=None, spec=None: {"target": target, "ok": True,
+                                                        "biz_latest": "20200101",
+                                                        "ind_latest": "20200101", "notes": []}
+    feeds.materialize = _boom
+    try:
+        rc, out = _cli_run(["run", "--strategy", src, "--account", "t_c1", "--json"])
+        assert rc == 1, f"run 没有 stale 守卫（修前 rt=rc0）：rc={rc} / 物化被调用 {reached['n']} 次"
+        assert reached["n"] == 0, "守卫必须在物化之前拦下（不许先算一遍再拒）"
+        assert "日更尚未完成" in out, out
+        rc2, _o2 = _cli_run(["run", "--strategy", src, "--account", "t_c1", "--json", "--force"])
+        assert rc2 == 3 and reached["n"] == 1, f"--force 应越过守卫（撞到物化桩）rc={rc2}"
+        reached["n"] = 0
+        rc3, _o3 = _cli_run(["run", "--strategy", src, "--account", "t_c1", "--json",
+                             "--date", "20200101"])
+        assert rc3 == 3 and reached["n"] == 1, f"--date 显式回看不该被守卫拦 rc={rc3}"
+    finally:
+        feeds.latest_trade_day, feeds.gate, feeds.materialize = real_latest, real_gate, real_mat
+    # C1 的第二半：报告必须印**三联**（生成于 / 目标日 / 相隔交易日）
+    md = report_mod.build({
+        "strategy": "x", "book": "x", "date": "20261016", "today": "20261021",
+        "date_is_today": False, "target_to_today_days": 3, "waterline_lag_days": 3,
+        "account": {"name": "x", "initial_capital": 100000.0}, "generated_at": "2026-10-21 18:00:00",
+        "seconds": 0.1, "mode": "close",
+        "gate": {"target": "20261016", "ok": True, "biz_latest": "20261016", "ind_latest": "20261016"},
+        "materialize": {"rows": 1, "codes": 1, "seconds": 0.1, "source": "lake"},
+        "realtime": None, "snapshot": None, "xdxr_excluded": [], "candidates": [],
+        "candidates_error": None, "scan": {"rows": 1, "signal_on": 0, "buy_edges": 0},
+        "target_hold": [], "unheld_targets": [], "positions": [], "positions_after_target": 0,
+        "suggestions": {"sells": [], "blocks": [], "scales": [], "events": 0},
+        "planned_exits": [], "advice_error": None, "state": {"days": 0, "fills": 0},
+        "risk": {"dd": None, "peak": None, "window": 250}, "params": {},
+        "universe": [], "bars_start": "20230101", "fin_sql": "x.sql",
+        "strategy_file": "/x.py", "strategy_sha": "0" * 64, "strategy_source": "file",
+    })
+    assert "生成于（墙钟）" in md and "相隔交易日（目标日 → 今天）" in md, md[:1200]
+    assert "3 个交易日" in md, "相隔交易日没写进正文（三联缺一）"
+
+
+@case
+def t_frozen_no_pollution():
+    """**C2**：`--frozen` / 副本路径**不得**回写 registry 与 `accounts.strategy_file`。
+
+    修前实测（现网）：`run --frozen` 把冻结副本写进 registry ⇒ 之后**不带** `--frozen` 的裸名 run
+    也解析到副本（跑的是 10-01 版，早于 10-11 的成分过滤修复），报告却印"未钉版"。
+    """
+    from live import cli as live_cli
+    src = str(config.STRATEGY_EXAMPLES / "b2_lowvol.py")
+    real_due = feeds.calendar_due_day()
+    assert live_cli.cmd_freeze({"--strategy": src, "--account": "t_c2", "--json": True}, True) == 0
+    man = live_cli.frozen_manifest("t_c2")
+    copy = man["copy"]
+    store.ensure_account("t_c2", 100000.0, strategy_file=src)
+    reg0 = dict(config.load_registry())
+    real_gate, real_mat, real_latest = feeds.gate, feeds.materialize, feeds.latest_trade_day
+
+    def _boom(*a, **k):
+        raise RuntimeError("materialize reached")
+
+    feeds.latest_trade_day = lambda: real_due          # 水位=应到日 ⇒ 不被 stale 守卫拦（本用例只看 C2）
+    feeds.gate = lambda target, strat=None, spec=None: {"target": target, "ok": True, "notes": []}
+    feeds.materialize = _boom
+    try:
+        rc, _out = _cli_run(["run", "--strategy", src, "--account", "t_c2", "--json", "--frozen"])
+        assert rc == 3, rc                            # 撞到物化桩 ⇒ 加载/台账/报告口径都走过了
+        assert config.load_registry().get("b2_lowvol") == reg0.get("b2_lowvol"), \
+            f"--frozen 把 registry 写成了副本（修前行为）：{config.load_registry()}"
+        assert store.get_account("t_c2")["strategy_file"] == src, \
+            "--frozen 把 accounts.strategy_file 写成了副本（现网污染链）"
+        # ② registry 已被污染（现网形态）：裸名 run 解析到副本 —— 仍不得回写台账
+        bad = dict(config.load_registry()); bad["b2_lowvol"] = copy
+        config.save_registry(bad)
+        assert config.resolve_strategy("b2_lowvol") == copy, "没复现出『registry 指向副本』的形态"
+        rc2, _o2 = _cli_run(["run", "--strategy", "b2_lowvol", "--account", "t_c2", "--json"])
+        assert rc2 == 3, rc2
+        assert store.get_account("t_c2")["strategy_file"] == src, \
+            f"裸名 → 副本 时把台账写成了副本（修前）：{store.get_account('t_c2')['strategy_file']}"
+    finally:
+        feeds.gate, feeds.materialize, feeds.latest_trade_day = real_gate, real_mat, real_latest
+        config.save_registry(reg0)
+
+
+@case
+def t_freeze_unpin():
+    """**C2 修法**：`freeze --unpin` 只修 registry（副本条目移除），台账只给 SQL、**不动**。"""
+    from live import cli as live_cli
+    src = str(config.STRATEGY_EXAMPLES / "b2_lowvol.py")
+    assert live_cli.cmd_freeze({"--strategy": src, "--account": "t_unp", "--json": True}, True) == 0
+    man = live_cli.frozen_manifest("t_unp")
+    copy = man["copy"]
+    reg0 = dict(config.load_registry())
+    bad = dict(reg0); bad["b2_lowvol"] = copy; bad["b2_csi800"] = copy
+    config.save_registry(bad)
+    store.ensure_account("t_unp", 100000.0, strategy_file=copy)     # 台账也指向副本（现网形态）
+    try:
+        rc, out = _cli_run(["freeze", "--unpin", "--account", "t_unp", "--json"])
+        assert rc == 0, rc
+        after = config.load_registry()
+        assert "b2_lowvol" not in after and "b2_csi800" not in after, f"副本条目没被移除：{after}"
+        assert after.get("alias_x") == reg0.get("alias_x"), "unpin 误删了别的注册项"
+        data = json.loads(out.strip().splitlines()[-1])["data"]
+        assert data["accounts_sql"] and "UPDATE accounts" in data["accounts_sql"], data
+        assert {f["book"] for f in data["accounts_fixes"]} == {"t_unp"}, data["accounts_fixes"]
+        assert str(copy) in data["manifest_kept"], data
+        assert store.get_account("t_unp")["strategy_file"] == copy, \
+            "unpin 改了台账（红线：台账是生产事实，只许人执行 SQL）"
+    finally:
+        config.save_registry(reg0)
+
+
+@case
+def t_run_all_isolation():
+    """**C3**：`run --all` 任一账本抛错**不得中断整轮**；相对路径必须解析成绝对路径。"""
+    from live import cli as live_cli
+    src = str(config.STRATEGY_EXAMPLES / "b2_lowvol.py")
+    for b in ("t_iso_a", "t_iso_b", "t_iso_c"):
+        store.ensure_account(b, 100000.0, strategy_file=src)
+    real = live_cli._run_book
+
+    def fake(opts, name, path, as_json, emit=True):
+        if name == "t_iso_b":
+            raise RuntimeError("ledger t_iso_b exploded")
+        return 0, {"date": "20261020", "candidates": [], "suggestions": {"sells": []},
+                   "positions": [], "planned_exits": [], "strategy_source": "file", "report": {}}
+
+    live_cli._run_book = fake
+    try:
+        rc, out = live_cli._run_all({"--all": True, "--date": "20261020"}, True)
+    finally:
+        live_cli._run_book = real
+    d = {r["book"]: r for r in out}
+    assert rc == 1, rc
+    assert d["t_iso_b"]["ok"] is False and "exploded" in d["t_iso_b"]["error"], d["t_iso_b"]
+    assert d["t_iso_a"]["ok"] and d["t_iso_c"]["ok"], \
+        f"修前：t_iso_b 抛错后整轮中断 ⇒ 后面的账本直接消失：{sorted(d)}"
+    human = live_cli._all_human(out)
+    assert "失败的账本" in human and "t_iso_b" in human, human[-500:]
+    # 相对路径（现网 `fut_trend_ma` 的形态）必须按 (库根, apps) 解析成可用的绝对路径
+    got = live_cli._resolve_book_path("strategy\\examples\\fut\\fut_trend_ma.py")
+    assert Path(got).is_absolute() and Path(got).exists(), got
+
+
+@case
+def t_snapshot_reuse_no_nameerror():
+    """**C6**：`run --realtime --snapshot F`（修前 `res` 未绑定 ⇒ NameError ⇒ rc=3）+ 快照日期校验。"""
+    import pandas as pd
+    from live import cli as live_cli, quotes as q, realtime as rt
+    src = str(config.STRATEGY_EXAMPLES / "b2_lowvol.py")
+    store.ensure_account("t_c6", 100000.0, strategy_file=src)
+    d8 = feeds.today()
+    snap_path = Path(_TMP) / "snap_c6.parquet"
+    pd.DataFrame([{"ts_code": "600000.SH", "raw_open": 1.0, "raw_high": 1.1, "raw_low": 0.9,
+                   "raw_close": 1.0, "last_close": 0.99, "vol": 100.0, "amount": 1000.0,
+                   "quote_ts": f"{d8}150000", "source": "tencent", "partial": False,
+                   "as_of": "1500"}]).to_parquet(snap_path, index=False)
+    # ① 跨日快照必须 fail-closed（修前 `load_snapshot` 给路径就直读，连自带日期都不看）
+    try:
+        q.load_snapshot("20260101", str(snap_path))
+    except ValueError as e:
+        assert "快照日期不符" in str(e), e
+    else:
+        raise AssertionError("跨日快照被接受了（C6 修前行为）")
+    # ② 复用 --snapshot 不得崩：把重活全桩掉，只验这条链路（修前这里必 NameError）
+    empty = pd.DataFrame({"ts_code": []})
+    saved = dict(gate=feeds.gate, mat=feeds.materialize, latest=feeds.latest_trade_day,
+                 frame=feeds.day_frame, scan=sig_mod.run_signal_scan,
+                 entry=sig_mod.entry_candidates, summ=sig_mod.scan_summary,
+                 slice=sig_mod.day_slice, codes=live_cli._resolve_codes,
+                 inject=rt.inject_day, xdxr=rt.xdxr_today)
+    feeds.latest_trade_day = lambda: "20200101"
+    feeds.gate = lambda target, strat=None, spec=None: {"target": target, "ok": True, "notes": []}
+    feeds.materialize = lambda *a, **k: {"bars": "x", "ind": "x", "ind_sql": None}
+    feeds.day_frame = lambda *a, **k: empty
+    sig_mod.run_signal_scan = lambda *a, **k: {"decisions": "x"}
+    sig_mod.entry_candidates = lambda dec, target: empty
+    sig_mod.scan_summary = lambda dec, target: {"rows": 0, "signal_on": 0, "buy_edges": 0}
+    sig_mod.day_slice = lambda dec, target: empty
+    live_cli._resolve_codes = lambda strat, book, scope, date, limit=0: ["600000.SH"]
+    rt.inject_day = lambda *a, **k: {"bars": "y", "ind": "y", "notes": []}
+    rt.xdxr_today = lambda codes, target: []
+    try:
+        rc, out = _cli_run(["run", "--strategy", src, "--account", "t_c6", "--json", "--realtime",
+                            "--snapshot", str(snap_path), "--no-report"])
+    finally:
+        feeds.gate, feeds.materialize, feeds.latest_trade_day = (
+            saved["gate"], saved["mat"], saved["latest"])
+        feeds.day_frame = saved["frame"]
+        sig_mod.run_signal_scan, sig_mod.entry_candidates = saved["scan"], saved["entry"]
+        sig_mod.scan_summary, sig_mod.day_slice = saved["summ"], saved["slice"]
+        live_cli._resolve_codes, rt.inject_day, rt.xdxr_today = (
+            saved["codes"], saved["inject"], saved["xdxr"])
+    assert rc == 0, f"复用 --snapshot 仍崩（修前 NameError ⇒ rc=3）：rc={rc}\n{out[-800:]}"
+    data = json.loads(out.strip().splitlines()[-1])["data"]
+    notes = " ".join((data.get("realtime") or {}).get("notes") or [])
+    assert "复用 --snapshot" in notes, notes
+    assert data["snapshot"] == str(snap_path), data["snapshot"]
+
+
+@case
+def t_doctor_ledger_source():
+    """**C2③ + C3 + C4**：doctor 来源自检必须能判红（注册表指副本 / 台账副本落后 / 相对路径 / 水位落后）。"""
+    import shutil as _sh
+    from live import cli as live_cli
+    src = str(config.STRATEGY_EXAMPLES / "b2_lowvol.py")
+    tmp_src = Path(_TMP) / "strat_c2dr.py"
+    _sh.copy2(src, tmp_src)
+    assert live_cli.cmd_freeze({"--strategy": str(tmp_src), "--account": "t_dr",
+                                "--json": True}, True) == 0
+    man = live_cli.frozen_manifest("t_dr")
+    copy = man["copy"]
+    # 源文件事后被改 ⇒ 副本落后（现网形态：副本 10-01 / 源 10-11 已修成分过滤）
+    tmp_src.write_text(tmp_src.read_text(encoding="utf-8") + "\n# changed after freeze\n",
+                       encoding="utf-8")
+    reg0 = dict(config.load_registry())
+    bad = dict(reg0); bad["b2_lowvol"] = copy
+    config.save_registry(bad)
+    store.ensure_account("t_dr", 100000.0, strategy_file=copy)
+    store.ensure_account("t_dr_rel", 100000.0,
+                         strategy_file="strategy\\examples\\fut\\fut_trend_ma.py")
+    checks: list = []
+    try:
+        live_cli._ledger_checks(
+            lambda name, ok, detail, level="fail": checks.append(
+                {"check": name, "ok": ok, "detail": detail, "level": level}))
+    finally:
+        config.save_registry(reg0)
+    by = {c["check"]: c for c in checks}
+    assert by["注册表 b2_lowvol"]["ok"] is False and "副本" in by["注册表 b2_lowvol"]["detail"]
+    assert "freeze --unpin" in by["注册表 b2_lowvol"]["detail"], by["注册表 b2_lowvol"]
+    assert by["台账来源 t_dr"]["ok"] is False and "旧口径" in by["台账来源 t_dr"]["detail"], \
+        by.get("台账来源 t_dr")
+    assert by["台账来源 t_dr_rel"]["level"] == "warn" \
+        and "相对路径" in by["台账来源 t_dr_rel"]["detail"], by.get("台账来源 t_dr_rel")
+    # C4：水位落后是**可判红**的量（修前 doctor 恒 ok=True）
+    assert feeds.waterline_lag("20200101") > 0
+    assert feeds.waterline_lag(feeds.calendar_due_day()) == 0
+
+
+@case
+def t_frozen_dir_identity():
+    """**C2 边界**：重新钉版后，`data/frozen/<账本>/` 里的**旧副本**仍必须被认作钉版执行体。
+
+    为什么单钉：只按 `manifest.copy` 精确匹配时，旧副本会"变成普通策略文件" ⇒
+    裸名 run 把它写回 registry/台账（同一个污染链换个形态复发）。现按**目录身份**判定。
+    """
+    from live import cli as live_cli
+    src = str(config.STRATEGY_EXAMPLES / "b2_lowvol.py")
+    tmp_src = Path(_TMP) / "strat_dirid.py"
+    shutil.copy2(src, tmp_src)
+    assert live_cli.cmd_freeze({"--strategy": str(tmp_src), "--account": "t_dirid",
+                                "--json": True}, True) == 0
+    copy_a = live_cli.frozen_manifest("t_dirid")["copy"]
+    tmp_src.write_text(tmp_src.read_text(encoding="utf-8") + "\n# v2\n", encoding="utf-8")
+    assert live_cli.cmd_freeze({"--strategy": str(tmp_src), "--account": "t_dirid",
+                                "--json": True}, True) == 0
+    man = live_cli.frozen_manifest("t_dirid")
+    assert man["copy"] != copy_a, "第二次钉版应产出新副本"
+    assert live_cli.manifest_of_path(copy_a) is not None, \
+        "旧副本没被认出来 ⇒ 它会被当成普通策略文件写回 registry/台账（C2 复发）"
+
+
 def main(argv: list[str]) -> int:
     full = "--full" in argv
     print(f"apps/live 测试（{'full' if full else '快档'}；隔离目录 {_TMP}）")
@@ -1196,7 +1673,12 @@ def main(argv: list[str]) -> int:
             t_signals_freshness, t_strategies_books_vs_registry,
             # 2026-10-13 接续轮：期货实时快照通道（离线夹具，不联网）
             t_fut_symbol_detect_and_dispatch, t_fut_trading_day_attribution,
-            t_fut_snapshot_channel, t_fut_snapshot_saves_with_extra_columns]
+            t_fut_snapshot_channel, t_fut_snapshot_saves_with_extra_columns,
+            # 2026-10-21 实盘审查（C1~C8）：守卫/时效/钉版污染/总约束/回填/as-of/快照/隔离
+            t_allocate_shares, t_store_oversell_asof, t_backfill_no_overwrite,
+            t_calendar_anchored_freshness, t_calendar_failclosed, t_run_stale_guard,
+            t_frozen_no_pollution, t_freeze_unpin, t_run_all_isolation,
+            t_snapshot_reuse_no_nameerror, t_doctor_ledger_source, t_frozen_dir_identity]
     full_cases = [t_parity_oracle, t_advice_overdue, t_late_fills_excluded,
                   t_backfill_eval, t_doctor_judges, t_pool_scope_daily, t_inject_parity,
                   t_inject_parity_computed, t_indicators_vs_lake, t_inject_parity_etf]
