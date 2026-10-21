@@ -1796,7 +1796,14 @@ def check_freshness(root: Path, days: int = 3) -> dict:
 
     为什么这样定口径（防假红，同 `日志质检` O1 的思路）：机器没开/没人用 ⇒ 没有 logs 目录 ⇒
     **不报**（否则长期误报会训练人忽略告警）；但只要有活动，夜间复盘就必须真的发生过。
-    更早的日子缺判断篇只 WARN（补历史不该堵住今天）。
+
+    🔴 **2026-10-22 收严（现场：2026-10-20 整日无复盘产物）**：旧口径只对 `i == 0`（最新有活动日）
+    判红、更早只 WARN ⇒ 实测掉档：10-20 有活动但 `报告\\复盘\\2026-10-20\\` **整个目录不存在**，
+    而 10-21 03:00 那次补的是 10-19（上一档）⇒ 10-20 掉进两档之间的缝里，**只 WARN、永久静默**。
+    更早的实例：03:00 任务 2026-10-21 那次执行在看板上记 `failed / aborted`（跑了 4h20m 才断），
+    产物却是齐的 ⇒ "执行记录红"与"产物缺失"是两件事，判据只能锚**产物**。
+    ⇒ 口径改为：**近 2 个有活动日**缺判断篇一律判红（下一轮还接得住上一轮的掉档）；
+    第 3 天及更早只 WARN（补历史不该堵住今天）。
     """
     today = _today()
     act, fails, warns = [], [], []
@@ -1812,7 +1819,9 @@ def check_freshness(root: Path, days: int = 3) -> dict:
         if not miss:
             continue
         txt = "%s 缺 %s" % (d, "、".join(miss))
-        (fails if i == 0 else warns).append(txt)
+        # 🔴 i < 2（2026-10-22 收严，见 docstring）：近 2 个有活动日都判红。
+        #    旧口径 `i == 0` ⇒ 2026-10-20 整日缺产物却只 WARN，跨两档后永久静默。
+        (fails if i < 2 else warns).append(txt)
     return {"activity_days": act, "fails": fails, "warns": warns}
 
 
@@ -2171,6 +2180,31 @@ def self_test() -> tuple:
                 "## ④ 缺陷单 open\n_（夹具）_\n\n生成 2026-01-01T00:00:00+08:00\n"
                 % (_d, "| 量 | 值 |\n|:--|:--|\n" + "填充" * 120), encoding="utf-8")
         root = tmp
+        # ── ⑯ 判断篇新鲜度（2026-10-22 收严）：**近 2 个有活动日**缺判断篇一律判红 ──────────
+        #   现场：2026-10-20 有活动但 `报告\复盘\2026-10-20\` 整个目录不存在，旧口径只对
+        #   最新有活动日（10-21）判红 ⇒ 中间日掉档只 WARN ⇒ 静默腐烂。
+        #   夹具：造出"两天都有活动、两天都没判断篇" ⇒ 新口径必须两条都红（旧口径只有 1 条）。
+        D2 = (_today() - timedelta(days=2)).isoformat()
+        _mklog(root / "logs" / D2 / ("%s-100000-9-演示脚本.jsonl" % D2.replace("-", "")), [
+            {"schema": 1, "ts": D2 + "T10:00:00.000+08:00", "level": "INFO", "logger": "演示脚本",
+             "event": "run.start", "msg": "开始", "run_id": "r-d2", "seq": 1},
+            {"schema": 1, "ts": D2 + "T10:00:01.000+08:00", "level": "INFO", "logger": "演示脚本",
+             "event": "run.finish", "msg": "结束 rc=0", "run_id": "r-d2", "seq": 2, "rc": 0},
+        ])
+        _fr0 = check_freshness(root, 3)
+        chk("⑯ 近 2 个有活动日都缺判断篇 ⇒ 两条都判红（旧口径只红最新那天）",
+            len(_fr0["fails"]) >= 2, str(_fr0))
+        for _n in ("复盘.md", "证据.md", "证据.json"):       # 只补最新那天
+            _p = root / "报告" / "复盘" / D / _n
+            _p.parent.mkdir(parents=True, exist_ok=True)
+            _p.write_text("夹具\n", encoding="utf-8")
+        _fr1 = check_freshness(root, 3)
+        chk("⑯b 只补最新那天、中间日仍缺 ⇒ **仍判红**（这就是 2026-10-20 掉档的现场）",
+            len(_fr1["fails"]) == 1 and _fr1["fails"][0].startswith(D2), str(_fr1))
+        for _n in ("复盘.md", "证据.md", "证据.json"):       # 补上中间日 ⇒ 后续 ⑨/⑭b 的"全绿"前提
+            _p = root / "报告" / "复盘" / D2 / _n
+            _p.parent.mkdir(parents=True, exist_ok=True)
+            _p.write_text("夹具\n", encoding="utf-8")
         ev = build_evidence(root, D, tmp / "vault")
         # ① 运行账本：rc≠0 与未收尾都被抓到
         chk("① rc≠0 必须进 failed", any(r.get("command") == "坏脚本" for r in ev["runs"]["failed"]),

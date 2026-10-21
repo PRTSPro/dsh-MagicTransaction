@@ -1297,7 +1297,8 @@ def judge(root: Path, jobs: int = 8, timeout: float = 45.0, static_only: bool = 
     # ⚠️ **已知未解决**：2026-10-20 实测 W11 数(16) 与 `dry_run矩阵.md`(待补 9) 仍不一致 ——
     #    两边同一规则却不同数，说明 `declared` 的抽取在某些写法下漏了 `--dry-run`
     #    （候选：局部守卫白名单 / argparse 子解析器 / 变量传参）。**没查清前不要宣称"单一真相已修"**；
-    #    已登记进 `.agents/docs/CLI升级进度_20261020.md` 的欠账。
+    #    已登记进 `工作区\CLI升级_20261021\CLI升级进度_20261020.md` 的欠账
+    #    （该台账 2026-10-22 从 `.agents/docs/` 移出：带日期的过程产物属工作区，见 AGENTS「文件与工作区」）。
     # ⚠️ 必须限定在**Python 入口**（`by_rel`）里：注册表的 `writes` 还含 md_tools 的 7 个子命令
     #    （entry 一律写 "md_tools"），它们不在 `by_rel` 里 ⇒ 上一版把这 7 个当成"缺 dry-run"，
     #    数从 9 变 16（与 dry_run矩阵 对不上）。7 个 md 侧命令的 dry-run 属 Rust 侧，另行判。
