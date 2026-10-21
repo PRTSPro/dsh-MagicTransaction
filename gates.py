@@ -110,7 +110,7 @@ _DEFAULT_LEDGER = _REPO / ".agents" / "skills" / "pool-cli" / "references" / "�
 
 def gates(strategy_file: str, report_root: str | None = None,
           pool_ledger: str | None = None) -> dict:
-    """⚠️ 缺省路径**一律绝对**：策略层 CLI 约定在 `E:\A-data\apps` 下运行，
+    r"""⚠️ 缺省路径**一律绝对**：策略层 CLI 约定在 `E:\A-data\apps` 下运行，
     相对路径 `报告\回测` 会解析成 `apps\报告\回测`（实测踩到：台账判成"不存在"）。"""
     if report_root is None:
         from .reports import DEFAULT_ROOT
