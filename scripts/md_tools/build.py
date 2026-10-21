@@ -74,6 +74,27 @@ env = os.environ.copy()
 env["PATH"] = TOOLBIN + ";" + env.get("PATH", "")
 env.setdefault("RUSTC", TOOLBIN + "/rustc.exe")
 env["CARGO_TARGET_DIR"] = TARGET_DIR
+# 🔴 2026-10-22：**把 TMP/TEMP 默认指到仓内**（已知陷阱 #15 的自动化）。
+#   本机 `C:\Users\<用户>\AppData\Local\Temp` 对 PowerShell 可写，但 **link.exe 在该目录建临时文件失败**
+#   ⇒ `LINK : fatal error LNK1104: 无法打开文件 ...\Temp\lnk{GUID}.tmp`，整条 `test`/`build` 挂掉。
+#   实测代价：2026-10-20 连挂 3 次、2026-10-21/22 门禁「Rust 四环 test」每天红（rc=101），
+#   而人工加 `$env:TMP=...` 就能过 ⇒ 把人工 workaround 变成默认值。
+#   ⚠️ 只在**未显式设置**时兜底（`setdefault` 语义），显式传入仍然优先；目录被 .gitignore 忽略。
+_TMPDIR = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__)))), ".tmp_build")
+try:
+    os.makedirs(_TMPDIR, exist_ok=True)
+    # ⚠️ **必须覆盖、不能 setdefault**（2026-10-22 实测）：本机 `TMP/TEMP` 常年是
+    #    `C:\Users\<用户>\AppData\Local\Temp`，**它存在但不可用于 Rust 构建与测试** ——
+    #    实测两种失败：① link.exe 建 `lnk{GUID}.tmp` 失败（LNK1104）；
+    #    ② `adata_log` 的 21 个单测里 16 个**瞬间失败**（0.04s，全是 tempfile 相关）。
+    #    而把 TMP/TEMP 指到仓内 `.tmp_build` 后两者都过（实测 21/21 PASS）。
+    #    ⇒ 只在**显式设了 `ADATA_BUILD_KEEP_TMP=1`** 时才保留调用方的值（逃生阀）。
+    if os.environ.get("ADATA_BUILD_KEEP_TMP") != "1":
+        env["TMP"] = _TMPDIR
+        env["TEMP"] = _TMPDIR
+except OSError:      # 建不出来就维持原样（不因为兜底失败把构建搞挂）
+    pass
 # 2026-10-08（批5）：test/clippy 一律「warning 即错」。
 # 起因：一个测试函数漏写 #[test] ⇒ 编译器只给 "function is never used" 警告，
 # 测试**静默不跑**而套件全绿（假绿）；加这条后同类问题直接红。

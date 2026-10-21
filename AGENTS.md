@@ -411,8 +411,10 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4313 交易日，202
 14. **GBK 控制台下打印 `⇒` / `⏳` / emoji 会 `UnicodeEncodeError` 崩溃**：Windows 计划任务与管道重定向下
     Python stdout 是 **cp936**（不带 `PYTHONIOENCODING`）⇒ 一句话没打出来、进程先炸，且常被误读成"业务失败"。
     脚本入口一律 `sys.stdout.reconfigure(encoding="utf-8", errors="replace")`（或只打 ASCII）。**2026-10-18 又踩一次**。
-15. **Rust 构建报 `LNK1104: 无法打开文件 ...lnk{GUID}.tmp` ⇒ 把 TMP/TEMP 指到仓内**
-    （2026-10-20 连挂 3 次）：`C:\Users\<用户>\AppData\Local\Temp` 对 PowerShell **可写**（能建测试文件），
-    但 `link.exe` 在该目录建临时文件失败。解法 = `$env:TMP='E:\A-data\.tmp_build'; $env:TEMP=$env:TMP`
-    再跑 `build.py`（实测一次通过 49.8s）。**排查顺序**：① 有没有 `md_tools.exe` 正在跑（计划任务触发的
-    `backup auto` 会持有产物句柄 ⇒ 链接器覆盖不了）；② C: 盘空间；③ 以上都不是 ⇒ 换临时目录。
+15. **Rust 构建报 `LNK1104: 无法打开文件 ...lnk{GUID}.tmp` ⇒ 已由 `build.py` 自动兜底**（2026-10-22）：
+    `build.py` 现在**强制**把子进程 `TMP/TEMP` 指到仓内 `.tmp_build`（`ADATA_BUILD_KEEP_TMP=1` 可关）。
+    起因（实测）：本机 `TMP=/tmp`（git-bash）与 `C:\Users\<用户>\AppData\Local\Temp` 都**存在但不可用于 Rust**——
+    ① `link.exe` 建 `lnk{GUID}.tmp` 失败（LNK1104，2026-10-20 连挂 3 次）；
+    ② `adata_log` 21 个单测里 **16 个瞬间失败**（tempfile 相关）⇒ 门禁「Rust 四环 test」连续两天 rc=101。
+    指到 `.tmp_build` 后 **21/21 PASS + 门禁该域转绿**（实测 51.5s）。
+    仍需人工换临时目录的场景：`md_tools.exe` 正被计划任务持有（备份/日更）⇒ 链接器覆盖不了产物。
