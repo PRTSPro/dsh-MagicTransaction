@@ -504,6 +504,24 @@ def classify_busy(tail, rc) -> bool:
     return not re.search(r"failed=([1-9]\d*)", t)
 
 
+def _step_is_pending(s, rc) -> bool:
+    """这一步算不算「没跑完」—— **预计算的 `pending` 优先，但任何可得的 blocker 一律否决**。
+
+    🔴 2026-10-22（**prod 队友只读验收实测 ⑥④**）：`run_step` 是用**完整输出**算出 `pending` 的
+    （本文件 `:2792`），可 `summarize` 又拿**台账里只留的 tail 3 行**再分类一次、并用 `or` 合并
+    ⇒ 两侧不一致时，「预计算 False（= 真失败）」会被「tail 里恰好还有 `未跑(预算)` 字样」翻成
+    PARTIAL —— 只要 blocker 那行掉出 3 行窗口就会发生。方向是**把真失败洗白**，必须堵。
+    新口径：`pending` 键在场 ⇒ **以它为准**；但任何可得文本里带 `PENDING_BLOCKERS` ⇒ 一律 False。
+    ⚠️ 只会让更多情况判 FAIL（变严），不会把失败洗成 pending。
+    """
+    tail = _step_tail(s)
+    if any(re.search(p, tail) for p in PENDING_BLOCKERS):
+        return False
+    if "pending" in s:
+        return bool(s.get("pending"))
+    return classify_pending(tail, rc)
+
+
 def summarize(results: list) -> tuple[str, list, list, list, list]:
     """→ (verdict, failed_any, hard, warn)。
 
@@ -539,8 +557,7 @@ def summarize(results: list) -> tuple[str, list, list, list, list]:
             #    **真因（有人并发写库）被盖住**。撞锁是更彻底的"没轮到"，必须优先报。
             #    两者都**不是 PASS**、都**不进 failed**、rc 都仍非 0 ⇒ 这不是放宽，是归因更准。
             busy.append(s["id"])
-        elif not bool(s.get("critical")) and (bool(s.get("pending"))
-                                             or classify_pending(_step_tail(s), rc)):
+        elif not bool(s.get("critical")) and _step_is_pending(s, rc):
             pending.append(s["id"])
         else:
             fail.append((s["id"], bool(s.get("critical"))))
@@ -2052,6 +2069,18 @@ def _selftest() -> int:
     chk("⑳ 「3 项失败」**后置数量**形态 ⇒ 判真失败（`加密日更.py:3214` 的真实收尾行）",
         classify_pending(_c1_budget + "\n3 项失败（kline/funding/long_short）", 1) is False,
         f"实得 {classify_pending(_c1_budget + '3 项失败', 1)}")
+    # ── ⑦c-5 2026-10-22（prod 验收 ⑥④）：**tail 3 行二次分类会把真失败洗成 PARTIAL** ──────────
+    _v21, _f21, _, _p21, _ = summarize(
+        [{"id": "c1", "rc": 1, "critical": False, "pending": False,     # 完整输出算出的真结论
+          "tail": ["[raw-only] 完成：rows=1｜失败 0｜未跑(预算) 645"]}])  # 台账只剩这 3 行
+    chk("㉑ 预计算 pending=False（真失败）+ tail 里只剩「未跑(预算)」⇒ **仍判 FAIL**（不许洗成 PARTIAL）",
+        _v21 == "FAIL" and _f21 == ["c1"] and _p21 == [], (_v21, _f21, _p21))
+    _v22, _f22, _, _p22, _ = summarize(
+        [{"id": "c1", "rc": 1, "critical": False, "pending": True,
+          "tail": ["[raw-only] 完成：rows=1｜失败 0｜未跑(预算) 645",
+                   "⚠️ 原始层写失败 1412 次（缺口待门禁/补拉发现）"]}])
+    chk("㉒ 预计算 pending=True 但 tail 带 blocker ⇒ **仍判 FAIL**（blocker 一票否决）",
+        _v22 == "FAIL" and _f22 == ["c1"] and _p22 == [], (_v22, _f22, _p22))
 
     # ══════════════════════════════════════════════════════════════════════════
     # ⑦d 「撞上别的写方」vs「真失败」（**IMP-20261016-34**，2026-10-16 23:00 质检实测）
