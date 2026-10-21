@@ -19,7 +19,18 @@ from pathlib import Path
 from typing import Any
 
 from .errors import BadArgs, Rejected
-from .sources import INTRADAY_KLINE_RETIRED_MSG, KLINE_RETIRED_MSG
+from .sources import (INTRADAY_KLINE_RETIRED_MSG, KLINE_RETIRED_MSG,  # noqa: F401
+                      DEFAULT_DOMAIN, DEFAULT_DOMAIN_KEY, DOMAINS, domain_manage,
+                      market_spec, resolve_domain)
+
+# --- 2026-10-17 三层架构迁移：事实层(D:\A-data\fact)/原始层(D:\A-data\raw) 单一来源 ---
+# ⚠️ 这个头**自足**（不依赖本文件已导入什么）：早期版本用裸 `sys`/`Path`，
+#    碰上 `import sys as _sys_enc` 或只有 `pathlib.Path` 的文件就没绑定 ⇒ NameError，
+#    而它只在**真跑/被 import 时**才炸（实测 t5_业务层 拖垮 run_all ⇒ T1~T10 全不可用）。
+import sys as _sys_p
+import pathlib as _pl_p
+_sys_p.path.insert(0, str(_pl_p.Path(__file__).resolve().parents[2] / "scripts" / "v2"))
+from 路径 import RAW_ROOT, FACT_ROOT  # noqa: E402
 
 #: 仓库根（`apps\strategy\pipeline.py` → `E:\A-data`）—— 只用于定位**产物型资产**
 #: （如 `报告\元数据\crypto\mmr_tiers.json`：逐符号维持保证金档位，D-MMR 的输入）。
@@ -34,7 +45,38 @@ STRATEGY_EXE = os.environ.get(
 # ETF 公司行为事件表（2026-10-11 新增）：ETF 事实层是「原始价 + 复权因子」双视图，撮合走原始价，
 # 而 A 股除权除息事件表 parquet_v2\xdxr **不含 ETF** ⇒ 份额折算/分红当日持仓市值凭空跳空。
 # 事件表由 scripts\v2\落地\ETF公司行为.py 从复权因子阶跃派生（列契约与 xdxr 同构）。
-ETF_CA_EVENTS = Path(r"E:\A-data\parquet_v2\etf\etf_ca.parquet")
+ETF_CA_EVENTS = FACT_ROOT / "etf" / "etf_ca.parquet"
+
+#: 加密 bars 周期 → `CONFIG.freq`（守卫②的比对基准）。
+#: **必须与 `sources.CRYPTO_SPAN_MINUTES` / `loader.VALID_FREQS` 逐键同步** ——
+#: 派生规则见 `sources.crypto_config_freq`（`day` ⇔ 1440 分钟，其余 `<跨度>min`），
+#: 判据 = `tests\test_crypto_freq_whitelist.py`（任一处漏改即红）。提到模块级是为了让
+#: **声明层判据**能在不连库的情况下单测（缺陷单 DEF-20261017-04 判据①）。
+CRYPTO_WANT_FREQ = {
+    "1m": "1min", "5m": "5min", "15m": "15min", "30m": "30min",
+    "1h": "60min", "2h": "120min", "4h": "240min", "6h": "360min",
+    "8h": "480min", "12h": "720min", "1d": "day",
+}
+
+
+def check_crypto_freq_guard(bars_freq: str, config_freq: Any) -> str:
+    """守卫②：`CONFIG.freq` 与 `bars="crypto:<freq>"` 的粒度必须一致（纯函数，便于单测）。
+
+    不一致时 ctx 会按错的粒度推断时间类型，症状是"能跑但时间对不上"，比直接报错难查得多。
+    返回值 = 该 bars 周期**应有**的 `CONFIG.freq` 名。
+
+    ⚠️ 映射表里查不到 ⇒ `BadArgs`（**不是 KeyError**）：`bars_freq` 在上游已过
+    `crypto_freq()` 白名单，查不到只可能是 `CRYPTO_WANT_FREQ` 与 `CRYPTO_SPAN_MINUTES`
+    漂移 —— 那是**声明层缺陷**，要给可执行的报错而不是栈回溯。
+    """
+    want = CRYPTO_WANT_FREQ.get(str(bars_freq))
+    if want is None:
+        raise BadArgs(f"加密 bars 周期 {bars_freq!r} 没有 CONFIG.freq 映射"
+                      f"（pipeline.CRYPTO_WANT_FREQ 与 sources.CRYPTO_SPAN_MINUTES 漂移）")
+    if str(config_freq) != want:
+        raise BadArgs(f'CONFIG.freq 与 bars 粒度不一致：bars="crypto:{bars_freq}" 要求 '
+                      f'freq="{want}"，得到 {config_freq!r}')
+    return want
 
 
 def _run_exe(exe: str, bars: str, decisions: str, fill_mode: str, defer_max: str,
@@ -43,14 +85,19 @@ def _run_exe(exe: str, bars: str, decisions: str, fill_mode: str, defer_max: str
     extra = list(extra or [])
     cmd = [exe, "backtest", "--bars", bars, "--decisions", decisions,
            "--fill-mode", fill_mode]
-    # 🔴 `--defer-max` **只在 A 股侧注入**（2026-10-02 全项目审查 rust-strategy-02）：
+    # 🔴 `--defer-max` **只在支持的域注入**（2026-10-02 全项目审查 rust-strategy-02）：
     # 它是 A 股专属（"推迟成交上限"，配合涨跌停/停牌），加密 7×24 无此概念，期货无涨跌停停牌
     # 撮合推迟概念。引擎侧对异域旗标 **fail-closed**（bad_args）。
     # ⚠️ 2026-10-13：判据原先是 `"crypto" not in extra`（**对列表做子串匹配**）—— 期货域
     # 加进来后它命中"非 crypto"分支 ⇒ 注入空值 `--defer-max ""` ⇒ 引擎报"非整数"而回测
-    # 一条都跑不起来。改成**读 `--market` 的实际取值**（新增域自动正确，不再逐个加名字）。
-    _mkt = extra[extra.index("--market") + 1] if "--market" in extra else "ashare"
-    if _mkt not in ("crypto", "fut"):
+    # 一条都跑不起来。改成读 `--market` 的实际取值。
+    # ⚠️ 2026-10-18（task-3 阶段 2）：**取值域改由注册表声明** —— `--market` 值 → `DOMAINS`
+    # 的 `supports_defer_max`（域表里 crypto/fut = False）。新增域**不必再改这里**；
+    # 未注册的 market（表里没有）按"支持"处理 = 旧行为（旧代码也只排除 crypto/fut 两个字面量）。
+    _mkt = (extra[extra.index("--market") + 1] if "--market" in extra
+            else DOMAINS[DEFAULT_DOMAIN_KEY].market)
+    _md = market_spec(_mkt)
+    if _md is None or _md.supports_defer_max:
         cmd += ["--defer-max", defer_max]
     cmd += extra + ["--json"]
     r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
@@ -99,31 +146,55 @@ def _mgr_time_keys(mgr_decisions, t_ty: str, is_ts: bool | None = None,
 def _mgr_row_keys(mgr_decisions, t_ty: str, is_ts: bool | None = None,
                   day_offset_s: float | None = None) -> list:
     """manage 决策的**逐行** (time, code, action) 键 —— 口径与 _mgr_time_keys 完全同源，
-    只是**保留行序**（剪枝要按下标过滤，集合不够用；2026-10-05 review）。"""
-    from .managed import ASHARE_DAY_OFFSET_S, _to_td_scalar
+    只是**保留行序**（剪枝要按下标过滤，集合不够用；2026-10-05 review）。
+
+    ⚠️ 2026-10-18（task-3 阶段 2）：`_to_td_scalar` → **公开别名** `to_td_scalar`
+    （见 `managed.py` 同名注释）：跨模块调私有名是审查列的 4 个地雷之一，同一函数对象、行为不变。
+    """
+    from .managed import ASHARE_DAY_OFFSET_S, to_td_scalar
     if is_ts is None:
         is_ts = "DATE" != t_ty.upper()
     off = ASHARE_DAY_OFFSET_S if day_offset_s is None else day_offset_s
-    t = mgr_decisions["time"].map(lambda s: _to_td_scalar(str(s), is_ts, day_offset_s=off))
+    t = mgr_decisions["time"].map(lambda s: to_td_scalar(str(s), is_ts, day_offset_s=off))
     return list(zip(_tstr(t, t_ty), mgr_decisions["ts_code"], mgr_decisions["action"]))
 
 
-def _rej_code(r: dict[str, Any]) -> Any:
-    """拒单行里的标的键 —— **两域列名不同**：A 股引擎用 `ts_code`，加密引擎用 `symbol`
-    （`engine_crypto` 的 rejects JSON）。取不到返回 None（该行自然不匹配任何键）。
+#: 拒单行的标的键**候选**（按注册表声明顺序推导，不写字面量）：
+#: A 股/ETF 引擎写 `ts_code`，加密/期货引擎写 `symbol`。`_rej_code` 在未显式给域键时用它兜底。
+_REJECT_CODE_KEYS: tuple[str, ...] = tuple(
+    dict.fromkeys(d.reject_code_key for d in DOMAINS.values()))
+
+
+def _rej_code(r: dict[str, Any], key: str | None = None) -> Any:
+    """拒单行里的标的键 —— **列名逐域不同**（正本 = `DomainSpec.reject_code_key`：
+    A 股/ETF 引擎写 `ts_code`，加密/期货引擎写 `symbol`）。
+
+    `key` 给了就按该域声明的列名取（2026-10-18 task-3 阶段 2 起管线显式传域键）；
+    没给则按注册表候选顺序取第一个存在的键（**与改动前的 `r.get("ts_code", r.get("symbol"))`
+    逐位同语义**：`reject_code_key` 的候选顺序就是 DOMAINS 的行序）。
+    取不到返回 None（该行自然不匹配任何键）。
     """
-    return r.get("ts_code", r.get("symbol"))
+    if key is not None:
+        return r.get(key)
+    for _cand in _REJECT_CODE_KEYS:
+        if _cand in r:
+            return r[_cand]
+    return None
 
 
 def _rejected_manage_keys(data: dict[str, Any], mgr_decisions, t_ty: str,
                           is_ts: bool | None = None,
-                          day_offset_s: float | None = None) -> set:
-    """本轮被拒的 manage 决策键集合（(time, code, side)）——剪枝用。"""
+                          day_offset_s: float | None = None,
+                          reject_key: str | None = None) -> set:
+    """本轮被拒的 manage 决策键集合（(time, code, side)）——剪枝用。
+
+    `reject_key` = 本域声明的拒单列名（`DomainSpec.reject_code_key`）；None 时按候选兜底。
+    """
     if mgr_decisions is None or len(mgr_decisions) == 0:
         return set()
     keys = _mgr_time_keys(mgr_decisions, t_ty, is_ts, day_offset_s)
-    return {(r["decision_time"], _rej_code(r), r["side"]) for r in data.get("rejects", [])
-            if (r["decision_time"], _rej_code(r), r["side"]) in keys}
+    return {(r["decision_time"], _rej_code(r, reject_key), r["side"]) for r in data.get("rejects", [])
+            if (r["decision_time"], _rej_code(r, reject_key), r["side"]) in keys}
 
 
 def _n_sig_rows(df) -> int:
@@ -158,13 +229,17 @@ def _prune_mgr_decisions(mgr, keys: set, t_ty: str, is_ts: bool | None = None,
 
 def _count_manage_rejects(data: dict[str, Any], mgr_decisions, t_ty: str,
                           is_ts: bool | None = None,
-                          day_offset_s: float | None = None) -> int:
-    """终跑拒单中归属 manage 决策的数量（按 (time, code, side) 匹配，契约 §4 上报口径）。"""
+                          day_offset_s: float | None = None,
+                          reject_key: str | None = None) -> int:
+    """终跑拒单中归属 manage 决策的数量（按 (time, code, side) 匹配，契约 §4 上报口径）。
+
+    `reject_key` 同 `_rejected_manage_keys`：本域声明的拒单列名。
+    """
     if mgr_decisions is None or len(mgr_decisions) == 0:
         return 0
     keys = _mgr_time_keys(mgr_decisions, t_ty, is_ts, day_offset_s)
     return sum(1 for r in data.get("rejects", [])
-               if (r["decision_time"], _rej_code(r), r["side"]) in keys)
+               if (r["decision_time"], _rej_code(r, reject_key), r["side"]) in keys)
 
 
 def _is_all_syms(x: Any) -> bool:
@@ -195,15 +270,18 @@ def _eff_params(engine_json: dict, fill_mode: str, defer_max: str, sell_fill,
                 defaults_applied: list, rounds) -> dict:
     """生效口径（引擎自报优先）+ 缺省清单 —— 落进 run.json（MINE-01 / PY-02）。
 
-    ⚠️ `defer_max` 对**加密域记 None**：该参数是 A 股专属（推迟成交上限，配合涨跌停/停牌），
-    `_run_exe` 明确不对加密注入（引擎侧对异域旗标 fail-closed）—— 记成 3 会是"假生效值"。
+    ⚠️ `defer_max` 对**不吃该旗标的域记 None**（表声明的 `supports_defer_max`：加密/期货）：
+    该参数是 A 股专属（推迟成交上限，配合涨跌停/停牌），`_run_exe` 明确不对这些域注入
+    （引擎侧对异域旗标 fail-closed）—— 记成 3 会是"假生效值"。
     """
     _cfg = (engine_json or {}).get("config") or {}
-    _is_crypto = str(_cfg.get("market") or "") == "crypto"
+    # 2026-10-18（task-3 阶段 2）：判据从 `== "crypto"` 改为**查注册表**
+    # （`market_spec(引擎回显的 market)`）；未注册的 market ⇒ None ⇒ 按"支持"记（旧行为）。
+    _md = market_spec(_cfg.get("market"))
     return {
         "fill_mode": fill_mode,
         "sell_fill": sell_fill,
-        "defer_max": None if _is_crypto else defer_max,
+        "defer_max": None if (_md is not None and not _md.supports_defer_max) else defer_max,
         "capital": _capital_effective(engine_json),
         # A 股成本四件套的**实际生效值**（引擎回显，含 overridden 清单）—— 加密域无此键 ⇒ None。
         # 成本假设必须进产物：看不见"按什么费率算的"就无法复现（2026-10-12）。
@@ -257,7 +335,9 @@ def _emit_report(res: dict, *, strat, strategy_path: str, bars: str, out_dir, pl
         # 而不是当参数传 —— `_emit_report` 的签名里没有它，写 `market=market` 会抛
         # NameError 并被下面的 `except Exception` **静默吞成 report_error**
         # （2026-10-02 本会话实测踩到：报告没落盘、测试里"未找到 report.md"）。
-        _market = str((res.get("bars_source") or {}).get("market") or "ashare")
+        # ⚠️ 2026-10-18：缺省值取**注册表的缺省域 market**（元数据缺失时不再写字面量）。
+        _market = str((res.get("bars_source") or {}).get("market")
+                      or DOMAINS[DEFAULT_DOMAIN_KEY].market)
         run_dir = _reports.write_run_artifacts(
             res, strategy_path=strategy_path, strategy_name=strat.name, out_dir=str(out_dir),
             report_root=pl.get("report_root"), bars_path=bars,
@@ -334,6 +414,188 @@ def _decisions_digest(final) -> str:
     sub = d[["_t", "action", "ts_code", "qty"]]
     lines = ["|".join(str(v) for v in row) for row in sub.itertuples(index=False, name=None)]
     return hashlib.sha1("\n".join(sorted(lines)).encode("utf-8")).hexdigest()
+
+
+def _run_account_loop(
+    *, strat, bars: str, entries_buy: str, out_dir: Path, extra: list[str],
+    fill_mode: str, defer_max: str, exe: str, t_ty: str | None,
+    capital: float, manage_fn, ind_path: str | None, segments: int,
+    max_pos: int,
+) -> dict[str, Any]:
+    r"""**P3 段间编排**（2026-10-19）：把长区间切成 N 段，段间用**真实账户**推进。
+
+    与既有两遍路径的区别（这也是做它的理由）：
+      · 两遍路径：manage 的参考态 = **幻想试跑态**（capital=1e9 / size_fraction=1e-4）+ 冻结
+        + converge 迭代 ⇒ 目标仓位原语的差额按幻想持仓算（实测只用 24% 资金）；
+      · 本函数：第 k 段跑完，引擎把**全精度账户**（`--emit-account`）与**含段初持仓的
+        state 三件套**（`--emit-state`）交给第 k+1 段 ⇒ 每段的 manage 看到的是**真账户**。
+        **不做全局迭代**（实测 `prev` 模式在目标仓位类策略上不收敛，见策略层契约 §3.2）。
+
+    段边界语义（写死）：
+      · 切段按**开仓决策的 time** 去重后均分（`pl["account_loop_segments"]`，缺省 4）；
+      · 每段只喂落在 `[lo, hi)` 内的开仓决策 + 该段 manage 出的出场决策；
+      · 跨段挂单（决策在段末、成交在段首）**不被接续** —— 这是分段的已知代价，
+        所以段数越多越偏离一次跑；它是"真账户反馈"换来的。
+
+    仅 A 股/ETF（续跑快照是 `Pf` 格式；加密/期货账本独立，引擎侧 fail-closed）。
+    """
+    import pandas as pd
+
+    from .managed import ManageResult, bars_time_type, merge, write_decisions
+
+    eb = pd.read_parquet(entries_buy)
+    times = sorted(eb["time"].astype(str).unique().tolist())
+    n = max(1, min(int(segments), len(times)))
+    cuts = [times[i * len(times) // n] for i in range(n)] + ["9999-12-31 23:59:59"]
+    if t_ty is None:
+        t_ty = bars_time_type(bars)
+
+    state_dir: Path | None = None
+    account: Path | None = None
+    trades_all: list[dict] = []
+    equity_map: dict[str, float] = {}
+    seg_log: list[dict] = []
+    mgr_rejects_n = 0
+    for k in range(n):
+        lo, hi = cuts[k], cuts[k + 1]
+        mask = (eb["time"].astype(str) >= lo) & (eb["time"].astype(str) < hi)
+        buy_k = eb.loc[mask]
+        buy_p = out_dir / f"seg{k:02d}_buy.parquet"
+        write_decisions(buy_k, bars, str(buy_p), t_ty=t_ty)
+        # 🔴 2026-10-21 审查 X1（P0）：每段都必须告诉引擎**本段窗口上界**。
+        #    不给 `--as-of` 时引擎把整个 bars 窗口的交易日都算进权益横轴 ⇒ 段 k 的曲线
+        #    覆盖 2023-07~2026-09 全区间（而现金/持仓只是段 k 的），合并后后段整段覆盖前段。
+        #    实测现存产物：三段各 790 行、全从 1,000,000 起步，复算总收益 −70.17%。
+        _hi_day = str(hi)[:10]
+        _seg_asof = ["--as-of", _hi_day]
+        # 🔴 第一段必须先"只买跑一遍"拿到 state，否则 manage 没得跑 ⇒ 段内完全没有出场逻辑
+        #    （2026-10-19 实测：段0 manage 决策 0 条，最终权益只有一次跑的 24%）。
+        #    与既有两遍路径的区别只在**资金口径**：这里用**真实 capital** 跑只买（不是 1e9 幻想态），
+        #    所以 manage 看到的持仓规模与真实一致。
+        if state_dir is None:
+            trial_state = out_dir / "seg00_trial_state"
+            _run_exe(exe, bars, str(buy_p), fill_mode, defer_max,
+                     list(extra) + _seg_asof + ["--emit-state", str(trial_state)])
+            state_dir = trial_state
+        mgr_dec = None
+        if state_dir is not None:
+            mgr = manage_fn(strat, str(state_dir), bars_path=bars,
+                            anchors_dir=str(state_dir), capital=capital,
+                            ind_path=ind_path)
+            if not mgr.decisions.empty:
+                m = (mgr.decisions["time"].astype(str) >= lo) & \
+                    (mgr.decisions["time"].astype(str) < hi)
+                mgr_dec = mgr.decisions.loc[m].reset_index(drop=True)
+        if mgr_dec is not None and not mgr_dec.empty:
+            dec_df = merge(buy_k, ManageResult(decisions=mgr_dec, blocks=[], scales=[],
+                                               events=0, seconds=0.0))
+        else:
+            dec_df = buy_k
+        dec_p = out_dir / f"seg{k:02d}_decisions.parquet"
+        write_decisions(dec_df, bars, str(dec_p), t_ty=t_ty)
+
+        acc_k = out_dir / f"seg{k:02d}_account.json"
+        st_k = out_dir / f"seg{k:02d}_state"
+        seg_extra = list(extra) + _seg_asof + ["--emit-account", str(acc_k), "--emit-state", str(st_k)]
+        if account is not None:
+            seg_extra += ["--resume-from", str(account)]
+        _prev_state = state_dir          # manage 用的上一段 state（段0 时是试跑态）
+        d = _run_exe(exe, bars, str(dec_p), fill_mode, defer_max, seg_extra)
+        trades_all.extend(d.get("trades") or [])
+        # 🔴 X1：**按段拼接**（修前是 `equity_map[日期] = 值` 的无条件覆盖 ⇒ 后段吃掉前段）。
+        #    重复日期 = 段边界没切干净 ⇒ fail-closed（宁可报错，不许再产出一条伪曲线）。
+        for row in d.get("equity") or []:
+            _dt = str(row[0])
+            if _dt in equity_map:
+                raise BadArgs(
+                    f"account_loop: 段 {k} 与前序段重复产出权益日 {_dt} —— 段边界不清，"
+                    f"合并曲线会重复计账（请检查 cuts / --as-of 上界）")
+            equity_map[_dt] = float(row[1])
+        # 🔴 X1：让 manage 看到**累计**权益曲线（不是只有本段那几十行）。
+        #    `state/equity.parquet` 由引擎按段产出（段界 = 续跑点）；回撤类风控若只有段内
+        #    窗口，`.max()` 的分母就被缩到一段里。合并后与"一次跑"同形。
+        _new_eq = st_k / "equity.parquet"
+        _prev_eq = (_prev_state / "equity.parquet") if _prev_state is not None else None
+        if _new_eq.exists() and _prev_eq is not None and _prev_eq.exists() \
+                and _prev_eq.parent != _new_eq.parent:
+            try:
+                _a = pd.read_parquet(_prev_eq)
+                _b = pd.read_parquet(_new_eq)
+                _c = pd.concat([_a, _b], ignore_index=True) \
+                    .drop_duplicates(subset=["date"], keep="last") \
+                    .sort_values("date").reset_index(drop=True)
+                _c.to_parquet(_new_eq, index=False)
+            except Exception as _e:  # noqa: BLE001
+                raise BadArgs(
+                    f"account_loop: 累计权益合并失败（state/equity.parquet 契约须含 date 列）：{_e}")
+        import collections as _coll
+
+        _eq_rows = d.get("equity") or []
+        seg_log.append({
+            "segment": k, "lo": lo, "hi": hi,
+            "decisions": int(len(dec_df)),
+            "manage_decisions": 0 if mgr_dec is None else int(len(mgr_dec)),
+            "trades": len(d.get("trades") or []),
+            "rejects": len(d.get("rejects") or []),
+            # 拒单原因 top3：真账户口径会把"策略想卖但 T+1 卖不掉"这类**可执行性问题**
+            # 直接暴露出来（2026-10-19 实测 b2_lowvol 段 0：46/61 决策是「T+1 可卖不足」）。
+            # 这是本模式的**产出**而不是噪声，必须可见。
+            "reject_top": _coll.Counter(
+                str(r.get("reason", ""))[:40] for r in (d.get("rejects") or [])
+            ).most_common(3),
+            "cash_final": (d.get("stats") or {}).get("cash_final"),
+            "resumed": account is not None,
+            # 🔴 X1 可观测：本段权益**首末读数**（段间连续性就靠这两列判；
+            #    修前每段首行恒 = capital ⇒ 一眼能看出"伪曲线"）。
+            "eq_first_day": str(_eq_rows[0][0]) if _eq_rows else None,
+            "eq_first": float(_eq_rows[0][1]) if _eq_rows else None,
+            "eq_last_day": str(_eq_rows[-1][0]) if _eq_rows else None,
+            "eq_last": float(_eq_rows[-1][1]) if _eq_rows else None,
+        })
+        state_dir, account = st_k, acc_k
+
+    # ---------- 拼接（X1 修复后：**按段拼接**，段界对齐续跑点；成交按段序） ----------
+    # 段间连续性自检（能红）：后段首行权益 vs 前段末行权益，相对跳变 > 20% ⇒ fail-closed。
+    # 正常形态下两者应≈相等（同一天/相邻交易日的 mark），跳变只可能来自"段界口径破了"。
+    for _i in range(1, len(seg_log)):
+        _pf, _pl = seg_log[_i - 1].get("eq_last"), seg_log[_i].get("eq_first")
+        if _pf and _pl and _pf > 0:
+            _jump = abs(_pl / _pf - 1.0)
+            if _jump > 0.20:
+                raise BadArgs(
+                    f"account_loop: 段 {_i - 1}→{_i} 权益断崖 {_jump:.2%}"
+                    f"（{_pf:.2f} → {_pl:.2f}；段界 {seg_log[_i]['lo']}）—— "
+                    f"段边界口径不一致，合并曲线不可信")
+    eq_sorted = sorted(equity_map.items())
+    nav_rows: list[tuple[str, float, float]] = []
+    prev = None
+    for dt, v in eq_sorted:
+        ret = 0.0 if prev is None or prev == 0 else v / prev - 1.0
+        nav_rows.append((dt, ret, v))
+        prev = v
+    from .returns_oracle import metrics as _metrics
+    perf = _metrics(nav_rows, annual_days=244.0)
+    cash_final = seg_log[-1]["cash_final"] if seg_log else None
+    return {
+        "start": eq_sorted[0][0] if eq_sorted else None,
+        "end": eq_sorted[-1][0] if eq_sorted else None,
+        "perf": perf,
+        "stats": {
+            "trades": len(trades_all),
+            "sells": sum(1 for t in trades_all if t.get("side") == "sell"),
+            "rejects": sum(int(x.get("rejects") or 0) for x in seg_log),
+            "cash_final": cash_final,
+            "equity_final": eq_sorted[-1][1] if eq_sorted else None,
+        },
+        "trades_all": trades_all,
+        "equity": [[dt, v] for dt, v in eq_sorted],
+        "account_loop": {
+            "segments": n,
+            "log": seg_log,
+            "resume": "engine-account (Pf.snapshot_full)",
+            "manage_rejects": mgr_rejects_n,
+        },
+    }
 
 
 def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
@@ -448,26 +710,48 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     # bars_intraday="lake[:5min|:15min|:30min]" → 推迟到决策产生后物化（白名单依赖决策日），
     #   数据源 = biz.minute_*_adj（双视图）；"kline…" → bad_args（退役提示）；
     #   其它字符串仍按**显式 parquet 快照路径**透传（既有行为，供测试/手工快照用）。
-    from .sources import (crypto_freq, fut_freq, is_crypto_spec, is_etf_spec,
-                        is_fut_spec, is_intraday_lake_spec, is_kline_spec, is_lake_spec,
+    from .sources import (crypto_freq, fut_freq, is_intraday_lake_spec,   # noqa: F401
                         lake_ind_sql, materialize_bars_crypto, materialize_bars_etf,
                         materialize_bars_fut, materialize_bars_lake, materialize_funding_crypto,
                         materialize_intraday)
-    # 🔴 数据源缺省：`pl["bars"]` > **策略 CONFIG["bars"]** > "lake"（2026-10-16，P1-3）。
+    # 🔴 数据源缺省：`pl["bars"]` > **策略 CONFIG["bars"]** > 表声明的域缺省 spec（A 股 "lake"）。
     # 此前 API 路径 hard-require `pl["bars"]`（KeyError），而 CLI 又只认命令行 `--bars`
     # ⇒ 「策略在 CONFIG 里声明数据源」这条**根本没有落点**：交付的策略文件
     # 不带 `--bars` 跑不起来（CLI 报 A 股 lake 的 fin_sql / API 直接 KeyError）。
     # 单一来源：缺省在这里解析（CLI 也读同一处逻辑，见 cli.py 的 _eff_bars_for_domain）。
-    bars_in = pl.get("bars") or strat.config.get("bars") or "lake"
+    # ⚠️ 2026-10-18（task-3 阶段 2）：末尾的字面量 "lake" → `DEFAULT_DOMAIN.spec_default`
+    #（缺省域与其缺省源名都是**表里的声明**）。
+    bars_in = (pl.get("bars") or strat.config.get("bars")
+               or DEFAULT_DOMAIN.spec_default)
+
+    # ---- 域解析（**域知识的唯一入口**，2026-10-18 task-3 阶段 2）----
+    # 旧写法是本函数里 5 路 `is_*_spec` 字面链（crypto→fut→etf→lake→kline）+ 9 处
+    # `market ==` 比较 + 3 处 `market = "<域>"` 赋值（机器计数 30 处分派点，见
+    # `tests\check_dispatch_single_source.py`）。现在：
+    #   · 判域 = `resolve_domain(bars_in)` 一次查表（表 = `sources.DOMAINS`）；
+    #   · 域专属口径（market / 日结偏移 / 成交缺省 / 抵单列名 / 成本模型 / ind 快照 /
+    #     公司行为表 / 试跑开仓口径 / manage 入口 …）= 读表字段；
+    #   · 退役域（kline）= 表里带 `retired_msg` 的行 ⇒ 判定与处置分离（本处 fail fast）。
+    _dom = resolve_domain(bars_in)
+    if _dom is not None and _dom.retired_msg:
+        raise BadArgs(_dom.retired_msg)    # 入口在 sources.materialize_bars 内同样兜底
+    # 「生效域声明」：**显式 parquet 快照路径**（`_dom is None`）按**缺省域**口径 ——
+    # 与旧代码逐位一致（旧代码的 `market` 初值就是 ashare、`_day_off_s` 初值就是 15:00）。
+    _rd = _dom if _dom is not None else DEFAULT_DOMAIN
     bars_src_meta = None
     ind_sql = None
-    market = "ashare"                     # 市场域：ashare（缺省）| crypto
-    # 日结决策的偏移秒数（2026-10-02 交付评估 B5）：A 股 15:00（收盘确认）/
+    market = _rd.market                   # 市场域：由表声明（ashare | crypto | fut）
+    # 日结决策的偏移秒数（2026-10-02 交付评估 B5）：A 股/ETF 15:00（收盘确认）/
     # 加密 23:59:59（当日末刻）—— 加密 7×24 没有收盘时刻，照抄 15:00 会让
     # 1h 网格上的日结决策在 **D 16:00** 成交，而依据的 `equity[D]` 是当日末根
     # 收盘（D 24:00 才可知）⇒ **前视 ≤8h**。必须与 `merge`/拒单键三处同源。
-    from .managed import ASHARE_DAY_OFFSET_S, CRYPTO_DAY_OFFSET_S
-    _day_off_s: float = ASHARE_DAY_OFFSET_S
+    # ⚠️ 2026-10-18：取值从 `managed` 常量改读**表字段**（`DomainSpec.day_offset_s`，
+    # 由判据 D3 与 managed 常量同源钉住）。
+    _day_off_s: float = _rd.day_offset_s
+    # 成交口径缺省（**表声明**）：加密/期货 = `next_open`（7×24 无收盘竞价 / 无集合竞价）。
+    # 调用侧显式给 `fill_mode` 时**不覆盖**（尊重显式意图）—— 既有语义逐字不变。
+    if "fill_mode" not in pl and _rd.default_fill_mode:
+        fill_mode = _rd.default_fill_mode
     crypto_extra: list[str] = []          # 引擎侧的非 A 股参数（--market/资金费/杠杆/期货规格）
     # 状态三件套（`--emit-state`，manage 契约）：**三域通用**的引擎旗标 —— 放在这里
     # （数据源分派**之前**）保证 A 股/加密/期货三条路都带上，不会出现"某一域静默忽略"
@@ -483,30 +767,26 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
                   "stamp_tax": "--stamp-tax", "slippage_bp": "--slippage-bp"}
     _fees = pl.get("fees")
     if _fees:
-        if is_crypto_spec(bars_in) or is_fut_spec(bars_in):
-            raise BadArgs('pl["fees"] 是 **A 股**成本覆盖；加密域用 pl["taker_rate"]/["maker_rate"]/'
-                          '["slippage"] + pl["exit_fill"]，期货域用**规格表**'
-                          '（`--specs`：乘数/tick/保证金率/三档手续费）—— 三套成本模型刻意独立，不通用')
+        # 成本模型族由表声明（`costs_model` / `costs_hint`）：非 A 股族一律拒（报错文案 = 表字段）
+        if _rd.costs_model != DEFAULT_DOMAIN.costs_model:
+            raise BadArgs(_rd.costs_hint)
         if not isinstance(_fees, dict):
             raise BadArgs('pl["fees"] 须为对象：{commission_rate, min_commission, stamp_tax, slippage_bp}')
         _bad = sorted(set(map(str, _fees)) - set(_FEE_FLAGS))
         if _bad:
             raise BadArgs(f'pl["fees"] 含未知键 {_bad}；可用：{sorted(_FEE_FLAGS)}')
-    if is_crypto_spec(bars_in):
+    # ⚠️ 2026-10-18（task-3 阶段 2）：**这一段比较的是注册表键（域键），不是 spec 判定** ——
+    # "这个 bars 源属于哪个域"已经全部收敛到 `sources.resolve_domain(bars_in)`（见上）；
+    # 这里只回答"哪一段域专属接线代码该跑"。新增域若忘了接线 ⇒ 末尾 `else` **fail-closed**
+    # （旧行为是静默按 A 股跑，那会拿错数据却不报错）。彻底"加一行表就完事"需要把下面四段
+    # 接线也搬进注册表（hook 协议）—— 那是后续阶段，本轮不做（见任务分阶段说明）。
+    if _dom is None:
+        # 显式 parquet 快照路径：不做任何域装配（旧链的 `else`，既有行为）
+        bars = str(bars_in)
+    elif _rd.key == "crypto":
         # 加密域（2026-10-02）：独立成域，**不走** A 股任何环节（池/fin_sql/xdxr/指标）。
         # 时间 UTC naive、无复权（恒等双视图）、7×24 无停牌涨跌停 —— 见 sources 段注释。
-        market = "crypto"
-        _day_off_s = CRYPTO_DAY_OFFSET_S
-        # 成交口径缺省取**引擎自身的缺省**（`CryptoCfg::fill_mode = NextOpen`），
-        # 而不是上面那行给 A 股定的 `close`：
-        #   ① 加密 7×24 没有收盘竞价，「次根开盘」比「当根收盘」更贴近真实成交；
-        #   ② 示例策略 `crypto_momentum.py` 的注释本就写明「成交错位由引擎承担
-        #      （fill_mode=next_open）」—— 管线按 close 传与策略自己的文档相矛盾；
-        #   ③ 2026-10-02 审查实测：同策略 2 年，close 与 next_open 的结论会**翻转**
-        #      （前者曾因引擎 bug 取当根开盘而虚高到 +2749%），故必须显式定清楚。
-        # 调用侧显式给 `fill_mode` 时**不覆盖**（尊重显式意图）。
-        if "fill_mode" not in pl:
-            fill_mode = "next_open"
+        # 成交口径缺省（`next_open`）已在上方按**表声明**统一处理（`default_fill_mode`）。
         _cf = crypto_freq(bars_in)
         # 🔴 **成本/成交口径透传（2026-10-04 实盘保真轮）**：此前策略层**从不传**
         # `--taker-rate/--maker-rate/--slippage`（只有 xcheck 测试手搓 exe 时传），
@@ -548,11 +828,8 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
                           '加密回测的 universe 只能有 crypto: 项（A 股池/代码在加密域无意义）')
         # 守卫②：CONFIG.freq 与 bars 粒度必须一致 —— 不一致时 ctx 会按错的粒度推断时间类型，
         # 症状是"能跑但时间对不上"，比直接报错难查得多。
-        _want = {"1d": "day", "1h": "60min", "1m": "1min",
-                 "5m": "5min", "15m": "15min", "30m": "30min"}[_cf]
-        if str(strat.config.get("freq")) != _want:
-            raise BadArgs(f'CONFIG.freq 与 bars 粒度不一致：bars="crypto:{_cf}" 要求 '
-                          f'freq="{_want}"，得到 {strat.config.get("freq")!r}')
+        # 比对基准 = 模块级 `CRYPTO_WANT_FREQ`（原先写死在函数里，声明层判据够不着）。
+        check_crypto_freq_guard(_cf, strat.config.get("freq"))
         bars, bars_src_meta = materialize_bars_crypto(
             strat, out_dir, period=(start, end), freq=_cf, codes=pl.get("codes"),
             # 默认排除"未走完的 UTC 当日"（2026-10-02 交付评估 D2）：
@@ -561,7 +838,7 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
             # 派生列（2026-10-16，缺陷单 CRYPTO-SRC-FUNDING-01）：pl 显式 > CONFIG。
             # 缺省 None = 不开 ⇒ 走原 SQL 分支（既有 run 逐位不变）。
             cols=pl.get("crypto_columns"))
-        crypto_extra += ["--market", "crypto"]
+        crypto_extra += ["--market", _rd.market]     # 表声明的市场名（引擎 `--market` 契约）
         # 杠杆：**调用侧 pl 优先，其次 CONFIG.params**（2026-10-02 全项目审查 SP-06 修）。
         #
         # 原先只读 `pl["leverage"]` ⇒ 把杠杆写在 `CONFIG.params["leverage"]` 的策略
@@ -614,15 +891,13 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
             crypto_extra += ["--no-funding"]
         if pl.get("no_liquidation") or strat.config.get("no_liquidation"):
             crypto_extra += ["--no-liquidation"]
-    elif is_fut_spec(bars_in):
+    elif _rd.key == "fut":
         # 期货域（2026-10-13）：与加密同构，但**多一张规格表**（乘数/tick/保证金率/三档手续费）
         # —— 期货没有这些参数就算不出任何结论，引擎对缺规格 fail-closed（不按 0 糊）。
         # 三条与加密同源的硬边界：① 时间 Asia/Shanghai 且**夜盘归下一交易日**（装配层已算好
         # `trading_day`，引擎按它聚合；按 `ts` 自然日切 = 错一天 = 前视一天）；② 无复权
         # （恒等双视图）；③ 目标方向协议（`buy`=目标持多 / `sell`=目标持空，反手要两条决策）。
-        market = "fut"
-        if "fill_mode" not in pl:
-            fill_mode = "next_open"      # 期货无收盘集合竞价，"次根开盘"更贴近真实成交
+        # `market` / `fill_mode` 缺省均来自表声明（`market` / `default_fill_mode`），此处不再赋值。
         _ff = fut_freq(bars_in)
         # 守卫①：**三域不混跑**（一个回测只能属于一个市场）
         from .universe import fut_symbols_of
@@ -645,7 +920,7 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         if not _specs:
             raise BadArgs("期货装配没产出规格表（specs）—— 引擎 `--specs` 必填，"
                           "缺它就没有保证金/手续费可言；检查 ducklake_fut.fut_variety")
-        crypto_extra += ["--market", "fut", "--specs", _specs]
+        crypto_extra += ["--market", _rd.market, "--specs", _specs]   # 市场名 = 表声明
         # 期货专属可覆盖项（缺省走引擎缺省：滑点 1 跳 / 平仓优先平昨 / 换月平仓开）
         if pl.get("slippage_ticks") is not None:
             crypto_extra += ["--slippage-ticks", str(float(pl["slippage_ticks"]))]
@@ -670,25 +945,25 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         # 异域旗标 fail-closed。置 `None` 即不进命令行（`_run_exe` 按 `--market` 取值判），
         # 同时让产物 `effective_params.defer_max` 如实记 None（不谎报 3）。
         defer_max = None
-    elif is_etf_spec(bars_in):
+    elif _rd.key == "etf":
         # ETF 事实层（parquet_v2/etf，2026-10-10 新增）：双视图列契约与 lake2 逐列相同，
         # 数据源换成本仓 ETF 域（CHESHI 库迁移 + 腾讯日更）。ind 快照走同一条
         # materialize_ind_lake（fin_sql 里用 bars + 需要时 join idx.idx_day）。
         bars, bars_src_meta = materialize_bars_etf(
             strat, out_dir, period=(start, end), universe_mode=universe_mode)
-        if not pl.get("ind") and strat.manage is not None and market == "ashare":
+        if not pl.get("ind") and strat.manage is not None and _rd.ind_snapshot:
             from .sources import materialize_ind_lake
             _ind_auto = materialize_ind_lake(strat, bars, out_dir)
             pl["ind"] = _ind_auto
             keep["ind"] = _ind_auto
         elif not pl.get("ind"):
             ind_sql = lake_ind_sql(strat)
-    elif is_lake_spec(bars_in):
+    elif _rd.key == "ashare":
         # 双视图（2026-09-29 定稿）：后复权做信号 + 原始价做撮合；引擎按 raw_* 列走真实价。
         # "lake2" 保留为等价别名（历史写法），语义与 "lake" 完全相同。
         bars, bars_src_meta = materialize_bars_lake(
             strat, out_dir, period=(start, end), universe_mode=universe_mode)
-        if not pl.get("ind") and strat.manage is not None and market == "ashare":
+        if not pl.get("ind") and strat.manage is not None and _rd.ind_snapshot:
             # 🔴 **manage 的 ind 快照内建**（2026-10-07）：`managed.py::_ensure_bars` 只认
             # 独立连接里 read_parquet 的 ind parquet，而下面 `ind_sql` 建的只是**视图**
             # （活在 ctx 自己的连接里，跨连接不可见）⇒ 直连 + manage 的调用侧此前都得
@@ -707,10 +982,13 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         #   · 单遍路径 / 非 manage → ind_sql 视图（既有行为，逐位不变）；
         #   · 两遍（manage）路径 → 上面内建的 ind 快照（pl["ind"] 非空 → 这里不再读视图）；
         #   · 调用侧显式传 pl["ind"] → 尊重调用侧（研究/对拍可自带快照）。
-    elif is_kline_spec(bars_in):
-        raise BadArgs(KLINE_RETIRED_MSG)       # fail fast（入口在 sources.materialize_bars 内同样兜底）
     else:
-        bars = str(bars_in)
+        # 新增域**必须在管线里接线**：不许静默按 A 股口径跑（拿错数据却不报错 = 最坏的一类）。
+        # 退役域（kline）更早被 `_dom.retired_msg` 拦下，走不到这里。
+        raise BadArgs(
+            f"域 {_rd.key!r}（bars={bars_in!r}）在回测管线里**没有装配接线**："
+            "新增资产域必须在本函数里加一段接线（守卫 + 物化 + 引擎旗标），"
+            "或先按显式 parquet 快照路径传 `bars=<文件路径>`。禁止静默按缺省域跑。")
     # 分钟快照来源：pl 显式优先，其次策略 CONFIG["bars_intraday"]（2026-10-11 新增，
     # 让"日线信号 + 分钟出场"的策略自足可跑，不必每个调用侧都补 pl 键）。
     intraday_in = pl.get("bars_intraday") or strat.config.get("bars_intraday")
@@ -722,20 +1000,19 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     # ⚠️ 需要分钟级退出精度的策略**不必**再退到 union + 自建成分过滤。
     if intraday_in is None:
         bars_intraday = None
-    elif is_kline_spec(intraday_in):
-        raise BadArgs(INTRADAY_KLINE_RETIRED_MSG)
+    elif (_i_dom := resolve_domain(intraday_in)) is not None and _i_dom.retired_msg:
+        # 退役源的**分钟**入口文案与日线不同（表里两套文案，`retired_intraday_msg`）
+        raise BadArgs(_i_dom.retired_intraday_msg or _i_dom.retired_msg)
     elif is_intraday_lake_spec(intraday_in):
         bars_intraday = None                   # 业务层分钟：推迟到决策产生后物化（白名单依赖决策日）
     else:
         bars_intraday = str(intraday_in)       # 显式 parquet 快照路径（既有行为）
-    if market == "crypto":
-        # 加密域与 A 股专属机制**互斥**（fail-closed，不静默忽略）：
-        if bars_intraday is not None:
-            raise BadArgs('加密回测不支持 bars_intraday（A 股分钟物化路径）：'
-                          '加密粒度直接写在 bars 里，如 bars="crypto:1h"')
-        if universe_mode == "daily":
-            raise BadArgs('加密回测不支持 universe_mode="daily"（A 股池逐日成分）：'
-                          '标的用 CONFIG.crypto_symbols 显式声明')
+    # 域与 A 股专属机制的**互斥**守卫（fail-closed，不静默忽略）—— 文案 = 表字段
+    # （2026-10-18：判据从 `market == "crypto"` 改为读 `forbids_*_msg`，空串 = 本域允许）。
+    if bars_intraday is not None and _rd.forbids_intraday_msg:
+        raise BadArgs(_rd.forbids_intraday_msg)
+    if universe_mode == "daily" and _rd.forbids_universe_daily_msg:
+        raise BadArgs(_rd.forbids_universe_daily_msg)
 
     def _clip(df):
         if not start and not end:
@@ -752,15 +1029,17 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     # 仓位口径（policy 在策略 CONFIG）：params.size_fraction / params.pct_per_position → 引擎
     _sf = (strat.params or {}).get("size_fraction") or (strat.params or {}).get("pct_per_position")
     size_extra = ["--size-fraction", str(float(_sf))] if _sf else []
-    # ETF 域公司行为（2026-10-11）：ETF run 缺省挂 ETF 专用除权除息事件表 ——
+    # 公司行为事件表缺省（2026-10-11 ETF 域）：ETF run 缺省挂 ETF 专用除权除息事件表 ——
     # 实测未挂时 8 只 ETF 组合 10.7 年**少算约 130pct 累计收益**（588200.SH 2026-07-21
-    # 原始价一天 −61.9% 而真实 +14.3%；513100.SH 2022-01-14 k=5.0）。A 股路径逐位不变。
+    # 原始价一天 −61.9% 而真实 +14.3%；513100.SH 2022-01-14 k=5.0）。A 股路径逐位不变
+    # （A 股 = 引擎自己缺省目录 fact\xdxr ⇒ 表里 `ca_events=None`）。
     # pl["no_xdxr"] 关闭；pl["xdxr"] 显式给路径时尊重调用侧（与引擎旗标同名同义）。
-    if is_etf_spec(bars_in):
+    # ⚠️ 2026-10-18：判据从 `is_etf_spec(bars_in)` 改为读**表字段 `ca_events`**。
+    if _rd.ca_events is not None:
         if pl.get("no_xdxr"):
             size_extra += ["--no-xdxr"]
         else:
-            _ca = pl.get("xdxr") or ETF_CA_EVENTS
+            _ca = pl.get("xdxr") or _rd.ca_events
             if Path(_ca).exists():
                 size_extra += ["--xdxr", str(_ca)]
                 keep["xdxr"] = str(_ca)
@@ -771,10 +1050,11 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     # 分侧成交时点（对齐 CHESHI：买 T+1 开盘 / 卖触发日收盘）：文档五件套写
     # `sell_fill=close`，而**引擎缺省是"跟随 fill_mode"**（engine.rs:
     # `cfg.sell_fill.unwrap_or(cfg.fill_mode)`）—— 2026-10-03 review MINE-01 把缺省对齐文档。
-    # ⚠️ 只对 A 股设缺省（加密引擎不吃该参数）。
+    # ⚠️ 只对**声明了该缺省的域**设（表字段 `default_sell_fill`；加密/期货 = None，
+    # 因为引擎不吃该旗标、注入即 fail-closed）。
     _sell_fill = pl.get("sell_fill")
-    if _sell_fill is None and market == "ashare":
-        _sell_fill = "close"
+    if _sell_fill is None and _rd.default_sell_fill:
+        _sell_fill = _rd.default_sell_fill
         _defaults_applied.append("sell_fill")
     if _sell_fill:
         size_extra += ["--sell-fill", str(_sell_fill)]
@@ -789,6 +1069,13 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     _mp = int(pl.get("max_positions") or (strat.params or {}).get("max_positions") or 0)
     if _mp:                                  # 单/两遍路径都必须带上（2026-09-25 修复：单遍漏传
         size_extra += ["--max-positions", str(_mp)]   #   致仓位上限静默失效，重放同决策集结果不一致）
+    # 风控（P2，2026-10-19）：pl["risk"] = 风控配置 dict（键见 engine::RiskCfg：
+    # max_symbol_exposure_pct / max_total_exposure_pct / max_drawdown_stop_pct / max_entries_per_day）。
+    # **不给就不传旗标** ⇒ 引擎内全部风控检查短路 ⇒ 旧 run 逐位不变。
+    # ⚠️ 只做了 A 股/ETF：加密/期货传了会被引擎 fail-closed 拒跑（不静默忽略）。
+    if pl.get("risk"):
+        size_extra += ["--risk-config", json.dumps(pl["risk"], ensure_ascii=False, sort_keys=True)]
+        keep["risk"] = pl["risk"]
 
     # ---------- 单遍路径（无 manage：零回归） ----------
     if strat.manage is None:
@@ -803,7 +1090,7 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         # 而不是反向开仓 —— 与两遍路径（2026-10-03 C-2 修复）口径一致。
         # A 股传 False ⇒ SQL 与输出 schema **逐位不变**。
         info = run_to_parquet(strat, bars, dec, ind=pl.get("ind"), ind_sql=ind_sql,
-                              allow_short=(market in ("crypto", "fut")),
+                              allow_short=_rd.allow_short,
                               # 🔴 D7（2026-10-15）：策略执行连接的溢写目录必须显式给 ——
                               # 不给则走 DuckDB 默认**相对路径** `.tmp`（按 cwd 解析）⇒ 落进
                               # `E:\A-data\apps\.tmp`，实测堆过 19 文件 / 47.54GB（D7_溢写证据.md）。
@@ -896,15 +1183,17 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     # （`symbol`/`size f64`/`direction`/无复权），A 股 ctx 会把小数仓位按整手截断、
     # 把空头当多头算止损方向 —— 静默错判。**决策文件契约两域相同**（引擎 `input.rs`：
     # `ts_code,time,action`+`qty`/`frac`），故 `merge`/`write_decisions` 原样复用。
-    from .managed import bars_time_type, entries_have_clock, merge, run_manage, write_decisions
-    from .managed_crypto import run_manage_crypto
+    # ⚠️ 2026-10-18（task-3 阶段 2）：`run_manage` / `run_manage_crypto` 不再在这里 import ——
+    # manage 入口由**注册表**按域解析（`sources.domain_manage(_rd)`，`manage_ref` 字符串延迟
+    # import，导入时机与原先一致：仍在两遍路径进入后才 import）。
+    from .managed import bars_time_type, entries_have_clock, merge, write_decisions
 
     entries = str(out_dir / "entries.parquet")
-    # allow_short：**加密域专属**（2026-10-03）—— 信号值域扩为 {-1,0,1}（目标方向），
-    # 反手发两条同刻决策（step=0 平旧 + reduce_only / step=1 开新）。A 股传 False ⇒
-    # SQL 与输出 schema 逐位不变。
+    # allow_short：**目标方向协议的域专属**（2026-10-03）—— 信号值域扩为 {-1,0,1}（目标方向），
+    # 反手发两条同刻决策（step=0 平旧 + reduce_only / step=1 开新）。A 股/ETF 传 False ⇒
+    # SQL 与输出 schema 逐位不变。取值 = 表字段 `DomainSpec.allow_short`（2026-10-18）。
     info = run_to_parquet(strat, bars, entries, ind=pl.get("ind"), ind_sql=ind_sql,
-                          allow_short=(market in ("crypto", "fut")),
+                          allow_short=_rd.allow_short,
                           # D7（2026-10-15）：同单遍路径 —— 溢写落 `<out_dir>/tmp`，不落 apps\.tmp
                           tmp_dir=Path(out_dir) / "tmp")
     entries_df = _clip(pd.read_parquet(entries))
@@ -922,11 +1211,14 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         entries_df["time"] = (pd.to_datetime(entries_df["time"])
                               + pd.Timedelta(hours=15))
     # 试跑只喂**开仓类**决策（manage 接管出场：平仓类不进试跑，否则试跑持仓被信号平掉）。
-    # - A 股（单向）：开仓类 == `action=='buy'` —— **既有行为逐位不变**
+    # - A 股/ETF/期货（单向或既有口径）：开仓类 == `action=='buy'` —— **既有行为逐位不变**
     # - 加密（双向，2026-10-03）：开仓类由 runner 标 `note='sig:open'`。⚠️ 只按
     #   `action=='buy'` 会**漏掉全部空头**（开空是 sell）⇒ 锚点态没有空头持仓
     #   ⇒ 空头出场决策缺失 = 孤儿空头仓位（与 §11.1 同类失效）。
-    if market == "crypto":
+    # ⚠️ 2026-10-18：判据从 `market == "crypto"` 改为读**表字段 `trial_entry_by_note`**。
+    #   期货**刻意保持 False**（走 buy 分支）—— 期货虽同为目标方向协议，但这是既有行为，
+    #   改成 True 属语义变更（试跑锚点集会变 ⇒ 决策集变），须单独走对拍（表里已写明）。
+    if _rd.trial_entry_by_note:
         buys = entries_df.loc[entries_df["note"].astype(str) == "sig:open"]
         _no_entry_msg = ("信号未产生任何开仓边沿（note='sig:open' 行）—— 检查 signals 的"
                          "目标方向取值（1=持多 / -1=持空）与预热门槛")
@@ -950,6 +1242,24 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     converge = max(1, int(pl.get("converge", 4)))
     extra = size_extra + (["--bars-intraday", bars_intraday] if bars_intraday else []) \
         + (["--max-positions", str(max_pos)] if max_pos else [])
+
+    # ---------- P3 段间编排（account_loop，2026-10-19） ----------
+    # opt-in：**不给 `account_loop` ⇒ 走下面既有的两遍路径，行为逐位不变**。
+    # 只支持 A 股/ETF：续跑快照是 `Pf` 格式，加密/期货的账本是独立实现（引擎侧已 fail-closed）。
+    if pl.get("account_loop"):
+        if _rd.key not in ("ashare", "etf"):
+            raise BadArgs(
+                f"account_loop 目前只支持 A 股/ETF（当前域 {_rd.key}）：续跑快照是 Pf 格式，"
+                f"加密/期货的账本（PfCrypto/PfFut）是独立实现，快照不通用")
+        _res = _run_account_loop(
+            strat=strat, bars=bars, entries_buy=entries_buy, out_dir=out_dir,
+            extra=extra, fill_mode=fill_mode, defer_max=defer_max, exe=exe,
+            t_ty=t_ty, capital=float(pl.get("capital") or 1_000_000.0),
+            manage_fn=domain_manage(_rd), ind_path=pl.get("ind"),
+            segments=int(pl.get("account_loop_segments", 4)), max_pos=max_pos,
+        )
+        _res["signals"] = signals_info
+        return _res
 
     # 试跑（pass 1）= **幻想撮合**（契约 §4 修订）：巨大资金 + 极小仓位 + 不限槽位 →
     # 每笔入场决策都得到"若成交"事实（价格/日期与终跑同规则），且权益近乎平坦（风控自然惰性，
@@ -981,11 +1291,44 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     #     · `"trial"`（**缺省，既有行为逐位不变**）：恒用首轮产物（风控惰性、决策集按构造确定）；
     #     · `"prev"`：此后用**上一轮产物**（参考态随轮次推进、迭代趋向不动点）。
     _st_mode = str(pl.get("manage_state_mode") or "trial")
+    # manage 入口：**由表声明**（`DomainSpec.manage_ref`，字符串延迟解析 → 保留既有导入时机）。
+    # 2026-10-18（task-3 阶段 2）：原先三处 `if market == "crypto" / elif market == "fut" /
+    # else` 内联字面链 ⇒ 现在只分**两族**（锚点式 = 表里声明了 `anchor_pl_keys`；直连式 = A 股/ETF），
+    # 且加密/期货两段**同构的锚点逻辑合并**（它们本来就只有"参数键名"与"完整时刻校验"两处差异，
+    # 均已进表）。行为由四域逐位对拍钉住（见任务书硬判据）。
+    _manage_fn = domain_manage(_rd)
+    _anchor_keys = _rd.anchor_pl_keys
+    # ---------- P3 可观测告警（2026-10-19）：参考态是不是"真实账户" ----------
+    # `target_weight/target_value/target_qty` 的**差额**对着**参考态持仓**算；缺省 `trial`
+    # 模式给的是**幻想试跑态**（capital=1e9 / size_fraction=1e-4）⇒ 差额按幻想持仓算，
+    # 实测后果：目标权重变体只用了 24% 资金（见上方 `_st_mode` 注释与 manage 契约 v5）。
+    # 这里**不改行为**，只把"该策略用了 target_* 但参考态不是 prev"写成产物字段——
+    # 静默失效是本项目反复踩的坑，至少要让它可见。
+    if _anchor_keys:
+        _ref_is_real = any(str(pl.get(_k)) == "prev" for _k in _anchor_keys)
+        _ref_mode = next((str(pl.get(_k)) for _k in _anchor_keys if pl.get(_k)), "trial")
+    else:
+        _ref_is_real = (_rd.manage_state_mode_applies and _st_mode == "prev")
+        _ref_mode = _st_mode
+    _ref_warn = None
+    try:
+        _src_txt = Path(strategy_path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        _src_txt = ""
+    if any(_k in _src_txt for _k in ("target_weight", "target_value", "target_qty")) \
+            and not _ref_is_real:
+        _ref_warn = (
+            f"策略使用 target_weight/target_value/target_qty，但 manage 参考态是「{_ref_mode}」"
+            "（= 幻想试跑态 capital=1e9 / size_fraction=1e-4）⇒ 目标差额按**幻想持仓**算，"
+            "可能静默错（实测：目标权重变体只用 24% 资金）。"
+            "核对口径请改用 `manage_state_mode=prev`（A股/ETF）或 `crypto_anchor=prev`（加密）/"
+            "`fut_anchor=prev`（期货）后重跑，再与本次读数对照。"
+        )
     for i in range(converge):
-        state_in = (cur_state if (market != "crypto" and _st_mode == "prev")
+        state_in = (cur_state if (_rd.manage_state_mode_applies and _st_mode == "prev")
                     else (ref_state if ref_state is not None else cur_state))
-        if market == "crypto":
-            # 加密：单开的状态读取与 ctx（锚点规划/分钟推演是 A 股专用，不适用）            #
+        if _anchor_keys:
+            # ---- 锚点式（加密 / 期货）：单开的状态读取与 ctx ----
             # 🔴 **持仓锚点恒用首轮幻想态 `state_dir`，权益用当前轮 `state_in`**
             # （2026-10-03 修的结构性缺陷，与 A 股 `run_manage(..., anchors_dir=state_dir)`
             # 同构）：原先两者都用随轮次变化的 `state_in` ⇒ 第 2 轮起 manage 看到的持仓
@@ -996,41 +1339,37 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
             # 首轮试跑**只喂买入**⇒ 幻想态仓位**永不主动平仓**，实测 5m 下 BTC 持有 **28 天**、
             # ETH 3 天，而真实态只持有 **1 小时** ⇒ manage 的出场判断退化成"接手即平掉"
             # （改止损阈值 0.45%→2% 后决策**逐位相同**，因为接手时大多已亏 >2%）。
-            # ⇒ 新增开关 `pl["crypto_anchor"]`：
+            # ⇒ 开关在**表**里声明（加密 `crypto_anchor`；期货两个键都认，顺序即优先级）：
             #   - `"trial"`（**缺省，既有行为**）：恒用首轮幻想态 —— 决策集按构造确定、
             #     必然收敛；A 股与既有 run 行为逐位不变。
             #   - `"prev"`：第 1 轮用幻想态，此后用**上一轮真实态** ⇒ 迭代趋向不动点
             #     （参考态 ≈ 终态），出场判断基于真实持仓；孤儿仓位的出场单由
             #     **`reduce_only` 拒单**守门（不会误开仓），收敛性由 `stable` 判定可观测。
-            _anchor_mode = str(pl.get("crypto_anchor") or "trial")
+            _anchor_mode = "trial"
+            for _ak in _anchor_keys:
+                if pl.get(_ak):
+                    _anchor_mode = str(pl[_ak])
+                    break
             _anchor = str(state_dir) if (i == 0 or _anchor_mode != "prev") else cur_state
-            mgr = run_manage_crypto(strat, _anchor, bars_path=bars,
-                                    equity_state_dir=state_in)
-        elif market == "fut":
-            # 期货：单开的状态读取与 ctx（整手/方向/平今平昨/换月，见 managed_fut 模块头对照表）
-            #
-            # 🔴 **锚点恒用首轮幻想态**（与加密 `equity_state_dir` 同构）：
-            # `state_dir` 是"只喂买入"的首轮产物 ⇒ 保证"每一笔信号开仓都有出场计划"；
-            # 权益用当前轮 `state_in` ⇒ 滚动回撤类风控基于真实权益才可能触发。
-            from .managed_fut import run_manage_fut
-            _anchor_mode = str(pl.get("fut_anchor") or pl.get("crypto_anchor") or "trial")
-            _anchor = str(state_dir) if (i == 0 or _anchor_mode != "prev") else cur_state
-            mgr = run_manage_fut(strat, _anchor, bars_path=bars, equity_state_dir=state_in)
-            # 🔴 **决策时刻必须是完整时刻**（`YYYY-MM-DD HH:MM:SS`）：期货的收市时刻随品种与
-            # 日/夜盘变化（15:00 / 23:00 / 次日 02:30…）⇒ **没有固定 offset** 能把"交易日"
-            # 变成可执行时刻，`merge` 的 `day_offset_s` 那套在期货上必错。`ctx` 一律给完整
-            # 时刻；这里对纯日期决策 **fail-closed**，绝不让它被静默挪到某个错误的时刻。
-            _bad_t = [t for t in mgr.decisions["time"].astype(str) if " " not in t]
-            if _bad_t:
-                raise BadArgs(
-                    f"期货 manage 的决策时刻必须是完整时刻（含时钟），实测有 {len(_bad_t)} 条是"
-                    f"纯日期/异常值，例：{_bad_t[:3]}。期货收市时刻随品种与日/夜盘变化 ⇒ "
-                    f"没有固定 offset 可用；请用 ctx 的方法（它自动带**该交易日末根 bar 时刻**）")
+            mgr = _manage_fn(strat, _anchor, bars_path=bars, equity_state_dir=state_in)
+            if _rd.require_full_time:
+                # 🔴 **决策时刻必须是完整时刻**（`YYYY-MM-DD HH:MM:SS`）：期货的收市时刻随品种与
+                # 日/夜盘变化（15:00 / 23:00 / 次日 02:30…）⇒ **没有固定 offset** 能把"交易日"
+                # 变成可执行时刻，`merge` 的 `day_offset_s` 那套在期货上必错。`ctx` 一律给完整
+                # 时刻；这里对纯日期决策 **fail-closed**，绝不让它被静默挪到某个错误的时刻。
+                # 判据来自表字段（`DomainSpec.require_full_time`）。
+                _bad_t = [t for t in mgr.decisions["time"].astype(str) if " " not in t]
+                if _bad_t:
+                    raise BadArgs(
+                        f"{_rd.key} manage 的决策时刻必须是完整时刻（含时钟），实测有 {len(_bad_t)} 条是"
+                        f"纯日期/异常值，例：{_bad_t[:3]}。期货收市时刻随品种与日/夜盘变化 ⇒ "
+                        f"没有固定 offset 可用；请用 ctx 的方法（它自动带**该交易日末根 bar 时刻**）")
         else:
+            # ---- 直连式（A 股 / ETF）：manage 直接看**真实账户状态** ----
             # 真实本金（2026-10-11）：manage 的 target_weight 需要**真实权益分母**；
             # 缺省 = 引擎缺省 capital 1e6（与 `_eff_params` 的口径一致）。
             _capital = float(pl["capital"]) if pl.get("capital") is not None else 1_000_000.0
-            mgr = run_manage(strat, state_in, bars_path=bars, anchors_dir=str(state_dir),
+            mgr = _manage_fn(strat, state_in, bars_path=bars, anchors_dir=str(state_dir),
                              capital=_capital,
                              bars_intraday_path=bars_intraday,
                              intraday_cache=mgr_intraday_cache,
@@ -1045,7 +1384,8 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         write_decisions(final, bars, final_path, t_ty=t_ty)
         d = _run_exe(exe, bars, final_path, fill_mode, defer_max, run_extra + crypto_extra)
         # 剪枝：被拒的 manage 决策（未成交锚点/已被风控先行卖出）是空操作 → 删除后重跑
-        keys = _rejected_manage_keys(d, mgr.decisions, t_ty, _is_ts, _day_off_s)
+        keys = _rejected_manage_keys(d, mgr.decisions, t_ty, _is_ts, _day_off_s,
+                                     _rd.reject_code_key)
         if keys:
             # 🔴 2026-10-05：**从 manage 侧剪**（原实现从合并后的 final 按键删行 ⇒ 同刻同标的
             # 同 action 的信号腿被一起删；实测该轮 39 个 sig:open / 102 个 sig:close 从未执行）
@@ -1058,7 +1398,8 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
             d = _run_exe(exe, bars, final_path, fill_mode, defer_max, run_extra + crypto_extra)
         sig = _decisions_digest(final)
         stable = sig == prev_sig
-        mr = _count_manage_rejects(d, mgr.decisions, t_ty, _is_ts, _day_off_s)
+        mr = _count_manage_rejects(d, mgr.decisions, t_ty, _is_ts, _day_off_s,
+                                   _rd.reject_code_key)
         rounds.append({"round": i + 1, "manage_rejects": mr, "pruned": len(keys),
                        "stable": bool(stable)})
         prev_sig = sig
@@ -1112,6 +1453,9 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
             "manage_rejects": mr,
             "state_dir": cur_state,
             "seconds": round(mgr.seconds, 3),
+            # P3（2026-10-19）：参考态是不是真实账户 + 目标仓位原语的静默风险告警
+            "reference_state": "real" if _ref_is_real else _ref_mode,
+            "reference_warning": _ref_warn,
         },
         "trades_all": d["trades"],
         "equity": d["equity"],
