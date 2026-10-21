@@ -142,3 +142,7 @@ _venvtest2.tmp
 .tmp_build/
 j1_empty_*/
 j2_empty_*/
+# 仓根游离 tmp 目录（2026-10-22 加）：本机 TEMP 对部分子进程不可写 ⇒ tempfile 回退 cwd，
+# 自检/短命进程会在仓根留下 tmpXXXXXXXX（进程退出即自删；只有被 kill 时才残留）。
+# 见 DEF-20261021-01。加这条只是别让它们被误提交，**不是**认可它们落在仓根。
+/tmp*/
