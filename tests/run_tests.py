@@ -19,12 +19,24 @@ import time
 import numpy as np
 import pandas as pd
 
+# 🔴 stdout/stderr 强制 UTF-8（2026-10-21，与各兄弟套件同款）：本文件打印 ⚠/⇒ 等非 GBK
+# 字符，**单独跑**（不经 run_all 的 PYTHONIOENCODING=utf-8）时 GBK 管道会崩在打印上。
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+    except Exception:  # noqa: BLE001
+        pass
+
 sys.path.insert(0, r"E:\A-data\apps")
 
 from strategy import BadArgs, apply_params_override, load, loads, run, run_to_parquet  # noqa: E402
 
 PASS = 0
 FAIL = 0
+SKIP = 0        # 2026-10-21（D3）：`--full` 的全市场性能判据在默认快档**不执行** ——
+                # 原先只打一行小写 `skip`（连 "SKIP" 都 grep 不到），`run_all` 的汇总
+                # 列看不见、门禁也不传 --full ⇒ 这条判据可以永久不跑而全绿。现计入 SKIP
+                # 并进汇总行（`run_all` 据此打 `SKIP=n` 告警，不再静默）。
 
 
 def ok(desc: str, cond: bool, detail: str = "") -> None:
@@ -269,7 +281,10 @@ def test_perf_single() -> None:
 def test_perf_full_market() -> None:
     print("[6] 性能（验收③：全市场 30min ≈ 22s 量级 —— run_to_parquet 零中转，--full 才跑）")
     if "--full" not in sys.argv:
-        print("  skip（加 --full 运行；预期内快照 30~40s + 信号 20~30s）")
+        global SKIP
+        SKIP += 1
+        print("  SKIP（加 --full 运行；预期内快照 30~40s + 信号 20~30s）")
+        print("        ⚠ 门禁「策略层测试」不传 --full ⇒ 本判据在门禁里**不执行**（只能手工 --full 跑）")
         return
     import shutil
     import tempfile
@@ -373,7 +388,7 @@ def main() -> int:
     test_perf_single()
     test_perf_full_market()
     test_params_override()
-    print(f"\n合计：{PASS} 通过 / {FAIL} 失败")
+    print(f"\n结果：PASS={PASS} FAIL={FAIL} SKIP={SKIP}（{PASS} 通过 / {FAIL} 失败）")
     return 0 if FAIL == 0 else 1
 
 

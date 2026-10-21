@@ -1,0 +1,234 @@
+# -*- coding: utf-8 -*-
+r"""**域分派单一来源**判据（task-3，2026-10-18）—— 「域知识只许出现在 `sources.DOMAINS` 表里」。
+
+为什么要有它：`apps\strategy\pipeline.py` 是上帝分派器（65 个 `pl` 键 / 6 处 `is_*_spec` 直调 /
+9 处 `market ==` 字面链），而 `apps\live\feeds.py:197-205` **又复制了一份三路分派** ——
+两份靠人记着同步，没有任何判据。**新增一个域漏改一处 ⇒ 静默走错域**（不报错、只是数字全错）。
+
+本判据 = **AST 扫描**（不是文本 grep：注释/docstring 里的名字不算，误报率低到可以判红）：
+
+  ① `is_<域>_spec(...)` **直调 == 0** —— 域判定只许经 `sources.resolve_domain(spec)` 查表。
+     看管哪些函数名**由注册表自己声明**（`DOMAINS[*].detect.__name__`）：加一个域 ⇒ 它的判定
+     函数自动进入看管范围，判据不必改。
+  ② **`market`-族变量与域字面量的比较 == 0**（`==` / `!=` / `in` / `not in`）
+     —— 一律改为读表的声明字段（`dom.allow_short` / `dom.default_sell_fill` / `dom.ind_snapshot` …）。
+  ③ **`market`-族变量被赋域字面量 == 0**（`market = "crypto"`）—— 改为 `market = dom.market`。
+  ④ **spec 变量上的域字面量前缀判定 == 0**（`_spec.strip().lower().startswith("etf")`）
+     —— 第二份判域实现（`live.feeds.gate` 就这么干的），改为 `resolve_domain(spec)`。
+
+**不在判据范围内**（显式声明，免得被读成豁免）：
+  · `is_intraday_lake_spec` / `is_lake_dual_spec`：判的是**源粒度/别名**而非**资产域**
+    （`lake:5min` 与 `lake` 同属 A 股域；`lake2` 是 `lake` 的等价别名）。只报计数不判红 ——
+    把"分钟快照"塞进域表是错的抽象。
+  · **payload 标签分派**（`live\report.py` 的 `g["source"] == "etf"` / `_src.startswith("fut")`）：
+    判的是**渲染哪几行**（数据面已经返回的标签），不是"这个 spec 属于哪个域"。
+    仍列为**信息项**并计入"加一个域要动几处"的账（渲染文案按域分块是它的天然形态），
+    但不由本判据判红 —— 判红它要求把 markdown 文案搬进 `sources.DOMAINS`（注册表不该存文案）。
+  · `market` 缺省值写法（`.get("market") or "ashare"`）：是**默认值**不是分支（信息项）。
+  · 引擎旗标字面量（`["--market", "fut"]`）：是**对外 CLI 契约**，不是分派（不匹配本判据任何规则）。
+
+跑法：`%PY% E:\A-data\apps\strategy\tests\check_dispatch_single_source.py`
+退出码 0 = 单一来源达成（阶段 2/3 完成）；1 = 仍有直调/字面分派（阶段 1 的当前态 = 22 处）。
+"""
+from __future__ import annotations
+
+import ast
+import re
+import sys
+from pathlib import Path
+
+REPO = Path(r"E:\A-data")
+sys.path.insert(0, str(REPO / "apps"))
+for _x in (sys.stdout, sys.stderr):
+    _x.reconfigure(encoding="utf-8", errors="replace")
+
+from strategy import sources as S  # noqa: E402
+
+TARGETS = [
+    REPO / "apps" / "strategy" / "pipeline.py",
+    REPO / "apps" / "strategy" / "reports.py",
+    REPO / "apps" / "live" / "feeds.py",
+    REPO / "apps" / "live" / "report.py",
+]
+
+#: **写权外**的其它分派文件 —— 只报计数、**不判红**（不藏盲区，也不越权）。
+#: 为什么单列：`apps/strategy/cli.py` 里有一处
+#: `_eff_bars_for_domain.strip().lower().startswith(("crypto", "fut"))` =
+#: **第五处 spec 前缀判域**（task-3 的写权不含 cli.py）⇒ 如实列出，作为"同一张表"的后续收敛对象。
+INFO_TARGETS = [
+    REPO / "apps" / "strategy" / "cli.py",
+    REPO / "apps" / "strategy" / "loop.py",
+    REPO / "apps" / "live" / "cli.py",
+]
+
+#: 域字面量 = 注册表里出现的 market 值 + 域键（同一处声明，不写死）
+LITERALS = tuple(sorted({d.market for d in S.DOMAINS.values()} | set(S.DOMAINS)))
+MKT_VAR = re.compile(r"^(?:_?market|_?mkt)$")
+#: "spec 族变量"的判定：根变量名**含 `spec` 或 `bars`**（大小写不敏感）。
+#: 为什么用"含"而不是精确名：实测 `apps/strategy/cli.py` 用的是 `_eff_bars_for_domain`
+#: 这种复合名 —— 精确名会把它漏掉（判据的假阴性）。而 `live/report.py` 的 `_src`（payload 标签）
+#: 不含这两个词，仍会正确地落到"信息项"桶里。
+SPEC_VAR = re.compile(r"(?i)(spec|bars)")
+
+
+def _detect_names() -> set[str]:
+    return {d.detect.__name__ for d in S.DOMAINS.values()}
+
+
+def _is_literal(node: ast.AST) -> bool:
+    return isinstance(node, ast.Constant) and node.value in LITERALS
+
+
+def _has_literal(node: ast.AST) -> bool:
+    """元组/列表/集合里含域字面量（`market in ("crypto","fut")`）。"""
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        return any(_is_literal(e) for e in node.elts)
+    return _is_literal(node)
+
+
+def _expr_src(src: str, node: ast.AST) -> str:
+    try:
+        return ast.get_source_segment(src, node) or type(node).__name__
+    except Exception:                                   # noqa: BLE001
+        return type(node).__name__
+
+
+def _is_mkt_var(node: ast.AST) -> bool:
+    """表达式里**出现** market-族变量即算（含 `str(market)` / `market.lower()` / `_cfg["market"]`）。
+
+    ⚠️ 必须"出现即算"而不是"根名是 market"：实测 `_is_crypto = str(_cfg.get("market") or "") == "crypto"`
+    这种**包了一层**的写法不少（`pipeline._eff_params` / `reports.write_run_artifacts`），
+    只认根名会**漏掉它们**（第一版就是这么漏的 —— 判据的假阴性比假阳性危险得多）。
+    """
+    if isinstance(node, ast.Constant):
+        return False
+    return any(isinstance(n, ast.Name) and MKT_VAR.match(n.id) for n in ast.walk(node))
+
+
+def _is_spec_expr(node: ast.AST) -> bool:
+    """表达式里**出现** spec 族变量（含 `str(spec).strip().lower()` 这种包几层的写法）。
+
+    ⚠️ 与 `_is_mkt_var` 同款理由：只认"最外层接收者"会漏掉包一层的写法
+    （第一版用 `_spec_root` 取根名，`str(spec).strip()` 的根名是 `str` ⇒ 漏判）。
+    """
+    if isinstance(node, ast.Constant):
+        return False
+    return any(isinstance(n, ast.Name) and SPEC_VAR.search(n.id) for n in ast.walk(node))
+
+
+def scan_one(p: Path) -> dict[str, list[str]]:
+    out = {"①detect_calls": [], "②market_cmp": [], "③market_assign": [],
+           "④spec_prefix": [], "info_payload": [], "info_default": [], "info_granularity": []}
+    if not p.exists():
+        out["①detect_calls"].append(f"{p}: **文件不存在**（判据空转？）")
+        return out
+    src = p.read_text(encoding="utf-8", errors="replace")
+    tree = ast.parse(src, filename=str(p))
+    names = _detect_names()
+    for node in ast.walk(tree):
+        ln = getattr(node, "lineno", 0)
+        # ① detect 直调
+        if isinstance(node, ast.Call):
+            f = node.func
+            fn = f.id if isinstance(f, ast.Name) else (f.attr if isinstance(f, ast.Attribute) else "")
+            if fn in names:
+                out["①detect_calls"].append(f"{p.name}:{ln}  {_expr_src(src, node)[:88]}")
+            if fn in ("startswith", "endswith") and node.args and _has_literal(node.args[0]):
+                # ⚠️ `_has_literal`（不是 `_is_literal`）：元组写法 `startswith(("crypto","fut"))`
+                # 同样是一处 spec 前缀判域 —— 实测 `apps/strategy/cli.py` 就是这种写法，
+                # 用 `_is_literal` 会**漏掉它**（判据的假阴性比假阳性危险）。
+                rec = f"{p.name}:{ln}  {_expr_src(src, node)[:88]}"
+                if _is_spec_expr(f.value):
+                    out["④spec_prefix"].append(rec)
+                else:
+                    out["info_payload"].append(rec)
+
+            if fn in ("is_intraday_lake_spec", "is_lake_dual_spec"):
+                out["info_granularity"].append(f"{p.name}:{ln}  {_expr_src(src, node)[:80]}")
+        # ② market 族比较
+        if isinstance(node, ast.Compare):
+            whole = [node.left] + list(node.comparators)
+            if any(_is_mkt_var(x) for x in whole) and any(_has_literal(x) for x in whole):
+                out["②market_cmp"].append(f"{p.name}:{ln}  {_expr_src(src, node)[:88]}")
+        # ③ market 族赋值
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            val = node.value
+            if val is not None and _is_literal(val) and any(_is_mkt_var(t) for t in targets):
+                out["③market_assign"].append(f"{p.name}:{ln}  {_expr_src(src, node)[:88]}")
+        # 信息项：market 缺省值
+        if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
+            seg = _expr_src(src, node)
+            if re.search(r"""\.get\(\s*['"]market['"]""", seg) and _has_literal(node.values[-1]):
+                out["info_default"].append(f"{p.name}:{ln}  {seg[:88]}")
+    return out
+
+
+def main() -> int:
+    print("=" * 78)
+    print("域分派单一来源判据 —— 域知识只许出现在 sources.DOMAINS（AST 扫描，非文本 grep）")
+    print("=" * 78)
+    print(f"看管的判域函数（注册表声明）：{sorted(_detect_names())}")
+    print(f"域字面量（注册表推导）：{LITERALS}")
+    print(f"扫描文件：{[str(p.relative_to(REPO)) for p in TARGETS]}")
+
+    acc: dict[str, list[str]] = {}
+    for p in TARGETS:
+        for k, v in scan_one(p).items():
+            acc.setdefault(k, []).extend(v)
+
+    heads = {
+        "①detect_calls": "① `is_*_spec(...)` 直调（改为 resolve_domain 查表）",
+        "②market_cmp": "② market 族变量 vs 域字面量比较（改为读表字段）",
+        "③market_assign": "③ market 族变量被赋域字面量（改为 dom.market）",
+        "④spec_prefix": "④ spec 变量上的域字面量前缀判定（第二份判域实现 ⇒ 查表）",
+    }
+    red = 0
+    for k, title in heads.items():
+        v = acc.get(k, [])
+        red += len(v)
+        print(f"\n{title}：{len(v)} 处" + ("" if not v else "   ← 待收敛"))
+        for h in v:
+            print("   -", h)
+
+    print("\n--- 信息项（**不判红**，但计入「加一个域要动几处」的账）---")
+    for k, title in (("info_payload", "payload 标签分派（live.report 的渲染行选择）"),
+                     ("info_default", "market 缺省值写法（默认值，非分支）"),
+                     ("info_granularity", "源粒度/别名判定（非资产域）")):
+        v = acc.get(k, [])
+        print(f"\n（信息项）{title}：{len(v)} 处")
+        for h in v:
+            print("   ·", h)
+
+    print("\n（信息项）**写权外**文件的同类分派（本判据不判红；列出来是为了不藏盲区）：")
+    outside = 0
+    for p in INFO_TARGETS:
+        r = scan_one(p)
+        hits = [(k, h) for k, v in r.items() if v and not k.startswith("info")
+                for h in v]
+        outside += len(hits)
+        print(f"   · {p.name}: {len(hits)} 处" + ("" if not hits else ""))
+        for k, h in hits:
+            print(f"       {k} {h}")
+    if outside == 0:
+        print("   · （无）")
+
+    print("\n" + "=" * 78)
+    if red:
+        print(f"✗ 单一来源**未达成**：{red} 处待收敛"
+              f"（①{len(acc.get('①detect_calls', []))} + ②{len(acc.get('②market_cmp', []))}"
+              f" + ③{len(acc.get('③market_assign', []))} + ④{len(acc.get('④spec_prefix', []))}）"
+              "；阶段 2 = pipeline/reports，阶段 3 = live")
+        print("=" * 78)
+        print(f"结果：PASS=0 FAIL=1（待收敛 {red} 处）")
+        return 1
+    print("✓ 单一来源达成：四个分派文件里 0 处直接判域、0 处市场字面分派、0 处 spec 前缀判域"
+          + (f"；写权外仍有 {outside} 处（见上，交后续轮次）" if outside else ""))
+    print("=" * 78)
+    # 汇总行（`tests\run_all.py` 的表尾按"结果/合计"取，缺它表格里只剩"（无汇总行）"）
+    print(f"结果：PASS=1 FAIL=0（写权外未判红 {outside} 处，见上）")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

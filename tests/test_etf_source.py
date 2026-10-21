@@ -15,8 +15,16 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+# 🔴 stdout/stderr 强制 UTF-8（2026-10-21，与各兄弟套件同款）：本文件用 ✓/✗ 打印判据，
+# **单独跑**时 GBK 管道会 `UnicodeEncodeError` 崩在打印上（真绿变 rc=1）。
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+    except Exception:  # noqa: BLE001
+        pass
 sys.path.insert(0, "E:/A-data/apps")
 
 import duckdb                                                              # noqa: E402
@@ -24,9 +32,18 @@ import duckdb                                                              # noq
 from strategy import sources as S                                          # noqa: E402
 from strategy.loader import load                                  # noqa: E402
 
+# --- 2026-10-17 三层架构迁移：事实层(D:\A-data\fact)/原始层(D:\A-data\raw) 单一来源 ---
+# ⚠️ 这个头**自足**（不依赖本文件已导入什么）：早期版本用裸 `sys`/`Path`，
+#    碰上 `import sys as _sys_enc` 或只有 `pathlib.Path` 的文件就没绑定 ⇒ NameError，
+#    而它只在**真跑/被 import 时**才炸（实测 t5_业务层 拖垮 run_all ⇒ T1~T10 全不可用）。
+import sys as _sys_p
+import pathlib as _pl_p
+_sys_p.path.insert(0, str(_pl_p.Path(__file__).resolve().parents[3] / "scripts" / "v2"))
+from 路径 import RAW_ROOT, FACT_ROOT  # noqa: E402
+
 PASS = FAIL = 0
 STRAT = os.path.join(os.path.dirname(HERE), "examples", "ashare", "etf_rotation.py")
-ETF_GLOB = r"E:\A-data\parquet_v2\etf\etf_day\*.parquet"
+ETF_GLOB = FACT_ROOT.as_posix() + "/etf/etf_day/*.parquet"
 
 
 def check(name: str, ok: bool, detail: str = "") -> None:
@@ -46,8 +63,12 @@ def main() -> int:
           not any(S.is_etf_spec(x) for x in ("lake", "crypto:1d", "x.parquet")))
 
     strat = load(STRAT)
-    out_dir = os.path.join(HERE, "_tmp_etf_src")
-    os.makedirs(out_dir, exist_ok=True)
+    # D8（2026-10-21）：原为**固定名** `tests\_tmp_etf_src`（`os.makedirs(..., exist_ok=True)`）：
+    # ① 不在 `run_all.py` 的清理前缀里 ⇒ 永不清理（实测该目录建于 10-10、留了 11 天）；
+    # ② 固定名 ⇒ 门禁跑 run_all 与手工单跑会写同一目录、互相覆盖（无锁无隔离）。
+    # 现改用 `_adata_` 前缀的唯一名：跑完由 `run_all.py` 按前缀增量清理（单跑也只是留一个临时目录，
+    # 下次 run_all 一并收掉）。
+    out_dir = tempfile.mkdtemp(prefix="_adata_etf_src_", dir=HERE)
 
     print("== E2 双视图装配 ==")
     bars, meta = S.materialize_bars_etf(strat, out_dir, period=("20260801", "20260917"),
@@ -112,7 +133,10 @@ def main() -> int:
         SELECT count(*) FROM x WHERE p = 1 AND signal = 0""").fetchone()[0]
     check("存在 1→0 卖出边沿（僵尸持仓的反判据）", edges > 0, f"卖出边沿 {edges:,} 条")
 
-    print(f"\nPASS={PASS} FAIL={FAIL}")
+    # 汇总行格式统一为 `结果：PASS=… FAIL=… SKIP=…`（2026-10-21 D3）：原为裸 `PASS=… FAIL=…`
+    # ⇒ `run_all.py` 的汇总列只认含「结果/合计」的行，本套件永远显示「（无汇总行）」，
+    # 全绿的套件在总表里看起来像"没跑"。
+    print(f"\n结果：PASS={PASS} FAIL={FAIL} SKIP=0")
     con.close()
     return 1 if FAIL else 0
 

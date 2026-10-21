@@ -29,6 +29,14 @@ import sys
 import tempfile
 from pathlib import Path
 
+# 🔴 stdout/stderr 强制 UTF-8（2026-10-21，与各兄弟套件同款）：判据描述里有 ⇒/✓ 等非 GBK
+# 字符，**单独跑**（不经 run_all 的 PYTHONIOENCODING=utf-8）时 GBK 管道会崩在打印上。
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+    except Exception:  # noqa: BLE001
+        pass
+
 sys.path.insert(0, r"E:\A-data\apps")
 
 import duckdb  # noqa: E402
@@ -79,11 +87,11 @@ def ok(desc: str, cond: bool, detail: object = "") -> None:
 def _depfail(msg: str) -> int:
     if os.environ.get("ADATA_XCHECK_SKIP") == "1":
         print(f"SKIP（ADATA_XCHECK_SKIP=1 显式降级）：{msg}")
-        print("结果：PASS=0 FAIL=0")
+        print("结果：PASS=0 FAIL=0 SKIP=1")
         return 0
     print(f"FAIL：{msg}")
     print("  这是**判据未执行**，不是通过 —— 修依赖，或显式置 ADATA_XCHECK_SKIP=1")
-    print("结果：PASS=0 FAIL=1")
+    print("结果：PASS=0 FAIL=1 SKIP=0")
     return 1
 
 
@@ -229,7 +237,7 @@ def main() -> int:
        # 不锁死整串（锁死整串会让"新增一域"这类正确的文案更新变成假红）
        and "专属" in msg and "A 股" in msg, f"rc={r.returncode} {msg[:130]}")
 
-    print(f"\n结果：PASS={PASS} FAIL={FAIL}")
+    print(f"\n结果：PASS={PASS} FAIL={FAIL} SKIP=0")
     return 1 if FAIL else 0
 
 

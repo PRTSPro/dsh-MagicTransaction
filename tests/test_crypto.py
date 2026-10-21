@@ -2,7 +2,8 @@
 r"""加密域策略层测试（2026-10-02）：源判定 / universe 语法 / 装配口径 / 市场路由 / 守卫。
 
 跑法：%PY% E:\A-data\apps\strategy\tests\test_crypto.py
-依赖 ducklake_crypto 的用例在库缺席时打印 SKIP（语法/守卫用例不依赖库）。
+依赖 ducklake_crypto 的用例在库缺席时**判 FAIL（rc=1）**，不静默 SKIP
+（2026-10-21 D2，同 test_crypto_xcheck 口径；确无该环境须显式 `ADATA_XCHECK_SKIP=1` 才降级）。
 
 🔴 本套件里最要紧的两条（都是"静默错"的典型）：
   1. **市场路由**：加密 bars 必须走 `--market crypto`。参考实现曾把全 A 股篮子路由到
@@ -13,6 +14,7 @@ r"""加密域策略层测试（2026-10-02）：源判定 / universe 语法 / 装
 """
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -61,6 +63,24 @@ def expect_bad(desc: str, fn, needle: str) -> None:
         ok(desc, False, f"抛了 {type(e).__name__} 而非 BadArgs：{e}")
         return
     ok(desc, False, "没有抛错")
+
+
+def _depfail(msg: str) -> int:
+    """依赖缺失 = 判据**未执行**（2026-10-21 D2：同 test_ashare_xcheck / test_crypto_xcheck 口径）。
+
+    修复前：§6 前的 `SKIP` 分支只打印一行 + `return 1 if FAIL else 0` ⇒ 语法段全绿时
+    **rc=0**，而反手双腿 / 派生列 / 真装配 / 市场路由四组用例**整段消失**，`run_all` 与
+    门禁都显示"通过"。现口径：默认 **rc=1**；确无该环境的机器须显式置
+    `ADATA_XCHECK_SKIP=1` 才降级为 SKIP(rc=0)。
+    """
+    if os.environ.get("ADATA_XCHECK_SKIP") == "1":
+        print(f"SKIP（ADATA_XCHECK_SKIP=1 显式降级）：{msg}")
+        print(f"\n结果：PASS={PASS} FAIL={FAIL} SKIP=1")
+        return 0
+    print(f"FAIL：{msg}")
+    print("  这是**判据未执行**，不是通过 —— 修依赖，或显式置 ADATA_XCHECK_SKIP=1")
+    print(f"\n结果：PASS={PASS} FAIL={FAIL + 1} SKIP=0")
+    return 1
 
 
 class _Strat:
@@ -318,7 +338,12 @@ def _derived_cols() -> None:
         # ---- 5c.5 前视判据（信号层：跑真策略的决策序列）----
         from strategy import run_to_parquet  # noqa: PLC0415
         from strategy.loader import load as _load  # noqa: PLC0415
-        strat_real = _load(r"E:\A-data\apps\strategy\examples\crypto\crypto_funding_short.py")
+        # ⚠️ 2026-10-20：它因 funding 表覆盖不足跑不进统一窗口，已归档到 `_retired/`
+        # （老板令「把跑不通的删掉」）。**本用例仍用它**：前视判据要的策略必须对
+        # "扰动未来 bar"敏感 —— 试过 `crypto_b2_reversal`，负对照失效（扰动后决策无变化，
+        # 1644 vs 1644），说明它不适合当这条判据的样本。归档路径 + 短窗口 = 与原行为一致。
+        strat_real = _load(
+            r"E:\A-data\apps\strategy\examples\crypto\_retired\crypto_funding_short.py")
         dec_a = TMP / "dec_pert_a.parquet"
         dec_b = TMP / "dec_pert_b.parquet"
         run_to_parquet(strat_real, str(out_a), str(dec_a), allow_short=True)
@@ -440,9 +465,12 @@ def main() -> int:
                "8 位日期")
 
     if not CRYPTO_CATALOG.exists():
-        print("\n== 6/7 SKIP：ducklake_crypto 不存在 ==")
-        print(f"\n结果：PASS={PASS} FAIL={FAIL}")
-        return 1 if FAIL else 0
+        # 2026-10-21（D2）：原为 `== 6/7 SKIP：ducklake_crypto 不存在 ==` + `return 0`
+        # ⇒ §5b 反手双腿 / §5c 派生列 / §6 真装配 / §7 全部静默消失，而 rc=0 让
+        # run_all 与门禁都显示"通过"。缺依赖就是**判据未执行** ⇒ 硬失败。
+        return _depfail(
+            f"缺 {CRYPTO_CATALOG} —— §5b 反手双腿 / §5c 派生列 / §6 真装配 / §7 整段无法执行；"
+            f"建库先跑加密日更（`md_tools crypto …` / `scripts\\v2\\落地\\加密日更.py`）")
 
     print("== 5b. 反手必须发两条腿（SQL 路径；2026-10-05 review CRITICAL-1）==")
     _flip_two_legs()
@@ -692,7 +720,7 @@ def main() -> int:
     ok("开仓腿 reduce_only=False", any(r[0] == "buy" and r[1] is False for r in _rows),
        f"rows={_rows}")
 
-    print(f"\n结果：PASS={PASS} FAIL={FAIL}")
+    print(f"\n结果：PASS={PASS} FAIL={FAIL} SKIP=0")
     return 1 if FAIL else 0
 
 

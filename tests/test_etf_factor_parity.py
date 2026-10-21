@@ -22,13 +22,29 @@ import sys
 import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+# 🔴 stdout/stderr 强制 UTF-8（2026-10-21，与各兄弟套件同款）：判据描述里有 ⇒/✓/⚠ 等非 GBK
+# 字符，**单独跑**时 GBK 管道会 `UnicodeEncodeError` 崩在打印上（真绿变 rc=1）。
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+    except Exception:  # noqa: BLE001
+        pass
 sys.path.insert(0, "E:/A-data/apps")
 
 import duckdb  # noqa: E402
 
+# --- 2026-10-17 三层架构迁移：事实层(D:\A-data\fact)/原始层(D:\A-data\raw) 单一来源 ---
+# ⚠️ 这个头**自足**（不依赖本文件已导入什么）：早期版本用裸 `sys`/`Path`，
+#    碰上 `import sys as _sys_enc` 或只有 `pathlib.Path` 的文件就没绑定 ⇒ NameError，
+#    而它只在**真跑/被 import 时**才炸（实测 t5_业务层 拖垮 run_all ⇒ T1~T10 全不可用）。
+import sys as _sys_p
+import pathlib as _pl_p
+_sys_p.path.insert(0, str(_pl_p.Path(__file__).resolve().parents[3] / "scripts" / "v2"))
+from 路径 import RAW_ROOT, FACT_ROOT  # noqa: E402
+
 PASS = FAIL = 0
 EXE = os.environ.get("MD_TOOLS_EXE", r"E:\A-data\scripts\md_tools\target\release\md_tools.exe")
-ETF_GLOB = r"E:\A-data\parquet_v2\etf\etf_day\*.parquet"
+ETF_GLOB = FACT_ROOT.as_posix() + "/etf/etf_day/*.parquet"
 POOL = "etf_industry"
 START, END = "2023-01-03", "2024-12-31"
 
@@ -203,7 +219,7 @@ def score_weight_coverage() -> tuple[list[str], list[str]]:
 def main() -> int:
     if not os.path.exists(EXE):
         check("md_tools 制品存在", False, EXE)
-        print(f"PASS={PASS} FAIL={FAIL}")
+        print(f"\n结果：PASS={PASS} FAIL={FAIL} SKIP=0")
         return 1
     try:
         con = duckdb.connect()
@@ -211,7 +227,7 @@ def main() -> int:
         s_side = strategy_side(con)
     except Exception as e:  # noqa: BLE001
         check("策略层口径可算（ETF 事实层可读）", False, str(e)[:160])
-        print(f"PASS={PASS} FAIL={FAIL}")
+        print(f"\n结果：PASS={PASS} FAIL={FAIL} SKIP=0")
         return 1
     check("策略层口径可算（ETF 事实层可读）", len(s_side) > 1000, f"{len(s_side)} 行")
     with tempfile.TemporaryDirectory() as tmp:
@@ -246,7 +262,7 @@ def main() -> int:
           ("未进打分: " + ",".join(miss_w)) if miss_w else "全覆盖")
     if extra_w:
         check("P5b 打分项都有声明", False, "未声明: " + ",".join(extra_w))
-    print(f"PASS={PASS} FAIL={FAIL}")
+    print(f"\n结果：PASS={PASS} FAIL={FAIL} SKIP=0")
     return 0 if FAIL == 0 else 1
 
 

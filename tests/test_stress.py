@@ -16,6 +16,14 @@ import tempfile
 from contextlib import redirect_stdout
 from pathlib import Path
 
+# 🔴 stdout/stderr 强制 UTF-8（2026-10-21，与各兄弟套件同款）：判据描述里有 ⇒/✓ 等非 GBK
+# 字符，**单独跑**时 GBK 管道会 `UnicodeEncodeError` 崩在打印上（真绿变 rc=1）。
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+    except Exception:  # noqa: BLE001
+        pass
+
 sys.path.insert(0, r"E:\A-data\apps")
 
 from strategy import cli, stress as S  # noqa: E402
@@ -198,7 +206,7 @@ def main() -> int:
         rc5, _ = _cli(["stress", "--self-test"])
         ok("--self-test ⇒ rc=0", rc5 == 0, rc5)
 
-    print("\n结果：PASS=" + str(PASS) + " FAIL=" + str(FAIL))
+    print("\n结果：PASS=" + str(PASS) + " FAIL=" + str(FAIL) + " SKIP=0")
     return 1 if FAIL else 0
 
 

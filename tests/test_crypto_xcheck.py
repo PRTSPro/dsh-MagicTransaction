@@ -36,6 +36,14 @@ import sys
 import tempfile
 from pathlib import Path
 
+# 🔴 stdout/stderr 强制 UTF-8（2026-10-21，与各兄弟套件同款）：判据描述里有 ⇒/✓ 等非 GBK
+# 字符，**单独跑**时 GBK 管道会 `UnicodeEncodeError` 崩在打印上（真绿变 rc=1）。
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+    except Exception:  # noqa: BLE001
+        pass
+
 sys.path.insert(0, r"E:\A-data\apps")
 
 import duckdb  # noqa: E402
@@ -43,7 +51,10 @@ import duckdb  # noqa: E402
 from strategy import returns_oracle  # noqa: E402
 
 EXE = r"E:\A-data\scripts\md_tools\target\release\strategy.exe"
-OUT = Path(r"E:\A-data\apps\strategy\tests\_xcheck_out")
+# D8（2026-10-21）：原为**固定名** `tests\_xcheck_out` ⇒ ① 不在 `run_all.py` 的清理前缀里
+# （实测这个目录同样留了 11 天、每次跑还在往里写）；② 固定名 ⇒ 门禁与手工并行时互相覆盖。
+# 现改用 `_adata_` 前缀唯一名：run_all 跑完按前缀清掉（单跑留一个临时目录，下次一并收）。
+OUT = Path(tempfile.mkdtemp(prefix="_adata_crypto_xcheck_", dir=os.path.dirname(os.path.abspath(__file__))))
 SYM = "BTCUSDT"
 START, END = "20250101", "20250601"      # 半年，够长且跑得快
 
@@ -69,11 +80,11 @@ def _depfail(msg: str) -> int:
     """
     if os.environ.get("ADATA_XCHECK_SKIP") == "1":
         print(f"SKIP（ADATA_XCHECK_SKIP=1 显式降级）：{msg}")
-        print("结果：PASS=0 FAIL=0")
+        print("结果：PASS=0 FAIL=0 SKIP=1")
         return 0
     print(f"FAIL：{msg}")
     print("  这是**判据未执行**，不是通过 —— 修依赖，或显式置 ADATA_XCHECK_SKIP=1")
-    print("结果：PASS=0 FAIL=1")
+    print("结果：PASS=0 FAIL=1 SKIP=0")
     return 1
 
 
@@ -360,7 +371,7 @@ def main() -> int:
                    f"验了 {len(devs)} 笔，最大相对偏差 "
                    f"{max(devs) if devs else float('nan'):.3e}")
 
-    print(f"\n结果：PASS={PASS} FAIL={FAIL}")
+    print(f"\n结果：PASS={PASS} FAIL={FAIL} SKIP=0")
     return 1 if FAIL else 0
 
 

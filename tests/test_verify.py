@@ -15,6 +15,15 @@ import tempfile
 from contextlib import redirect_stdout
 from pathlib import Path
 
+# 🔴 stdout/stderr 强制 UTF-8（2026-10-21，与各兄弟套件同款）：本文件的判据描述里有
+# `−`（U+2212）等非 GBK 字符，**单独跑**（不经 run_all 的 PYTHONIOENCODING=utf-8）时
+# Windows 管道/重定向默认 GBK ⇒ `UnicodeEncodeError` 直接崩在打印上（真绿变 rc=1）。
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+    except Exception:  # noqa: BLE001
+        pass
+
 sys.path.insert(0, r"E:\A-data\apps")
 
 from strategy import cli, verify as V  # noqa: E402
@@ -296,35 +305,46 @@ def main() -> int:
         ok("run 目录不存在 ⇒ rc=2 + bad_args",
            rc11 == 2 and json.loads(out11)["error"]["code"] == "bad_args", out11[:160])
 
-    print("[7] 真实 run 交叉核对（有产物才跑；与引擎 perf 对账）")
-    try:
-        import glob
-        runs = [r for r in glob.glob(r"E:\A-data\报告\回测\*\*\\")
-                if os.path.exists(os.path.join(r, "metrics.json"))]
-        cand = None
-        for r in sorted(runs, reverse=True):
-            mj = json.load(open(os.path.join(r, "metrics.json"), encoding="utf-8"))
-            if (mj.get("stats") or {}).get("trades"):
-                cand = (r, mj)
-                break
-        if cand:
-            r, mj = cand
-            m = V.ext_metrics(r)
-            perf = mj.get("perf") or {}
-            ok("真实 run：重算总收益 == 引擎 perf.total_return（1e-9）",
-               abs(m["return"]["total_return"] - float(perf.get("total_return", 0))) < 1e-9,
-               f"{m['return']['total_return']} vs {perf.get('total_return')}")
-            ok("真实 run：重算最大回撤 == 引擎 perf.max_drawdown（1e-9）",
-               abs(m["return"]["max_drawdown"] - float(perf.get("max_drawdown", 0))) < 1e-9,
-               f"{m['return']['max_drawdown']} vs {perf.get('max_drawdown')}")
-            ok("真实 run：年化日数取引擎自报", m["annual_days"] == float(perf.get("annual_days", 244)),
-               m["annual_days"])
-        else:
-            print("  [SKIP] 产物区无带成交的 run（新机器/清空产物后正常）")
-    except Exception as e:  # noqa: BLE001
-        print(f"  [SKIP] 真实 run 核对跳过：{type(e).__name__}: {e}")
+    print("[7] 真实 run 交叉核对（产物区必须有带成交的 run —— 缺则 FAIL，D2 口径）")
+    # 2026-10-21（D2）：原实现是 `if cand: … else: print("[SKIP] 产物区无带成交的 run")`
+    # + 外层 `except Exception: print("[SKIP] 真实 run 核对跳过：…")`
+    # ⇒ 两种完全不同的情形（① 真的没有产物；② **本判据自身的代码缺陷**）都被降级成
+    # SKIP 且 rc 不变 ⇒ 「重算指标 == 引擎 perf」这条**唯一与引擎对账**的判据可以永久不执行。
+    # 现口径：没有候选 run ⇒ 硬失败；读产物时的 IO/JSON 错误**逐 run 报**（不吞整段），
+    # 代码缺陷一律往上抛（rc≠0），不许再被 SKIP 吃掉。
+    import glob
+    runs = [r for r in glob.glob(r"E:\A-data\报告\回测\*\*\\")
+            if os.path.exists(os.path.join(r, "metrics.json"))]
+    cand = None
+    for r in sorted(runs, reverse=True):
+        try:
+            with open(os.path.join(r, "metrics.json"), encoding="utf-8") as f:
+                mj = json.load(f)
+        except (OSError, ValueError) as e:            # 坏产物 ≠ 判据缺陷：逐 run 报后继续找
+            print(f"      ⚠ 跳过读不出来的 run：{r}（{type(e).__name__}: {e}）")
+            continue
+        if (mj.get("stats") or {}).get("trades"):
+            cand = (r, mj)
+            break
+    if not cand:
+        ok("产物区有带成交的 run（真实 run 与引擎 perf 对账的前提）", False,
+           f"在 {len(runs)} 个 metrics.json 里没找到带成交的 run —— "
+           f"先跑一次 `python -m strategy backtest …`（或从备份恢复 报告\\回测\\）；"
+           f"这是**判据未执行**，不是通过")
+    else:
+        r, mj = cand
+        m = V.ext_metrics(r)
+        perf = mj.get("perf") or {}
+        ok("真实 run：重算总收益 == 引擎 perf.total_return（1e-9）",
+           abs(m["return"]["total_return"] - float(perf.get("total_return", 0))) < 1e-9,
+           f"{m['return']['total_return']} vs {perf.get('total_return')}")
+        ok("真实 run：重算最大回撤 == 引擎 perf.max_drawdown（1e-9）",
+           abs(m["return"]["max_drawdown"] - float(perf.get("max_drawdown", 0))) < 1e-9,
+           f"{m['return']['max_drawdown']} vs {perf.get('max_drawdown')}")
+        ok("真实 run：年化日数取引擎自报", m["annual_days"] == float(perf.get("annual_days", 244)),
+           m["annual_days"])
 
-    print("\n结果：PASS=" + str(PASS) + " FAIL=" + str(FAIL))
+    print("\n结果：PASS=" + str(PASS) + " FAIL=" + str(FAIL) + " SKIP=0")
     return 1 if FAIL else 0
 
 

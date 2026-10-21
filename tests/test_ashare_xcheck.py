@@ -36,6 +36,14 @@ import sys
 import tempfile
 from pathlib import Path
 
+# 🔴 stdout/stderr 强制 UTF-8（2026-10-21，与各兄弟套件同款）：判据描述里有 ⇒/✓ 等非 GBK
+# 字符，**单独跑**时 GBK 管道会 `UnicodeEncodeError` 崩在打印上（真绿变 rc=1）。
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+    except Exception:  # noqa: BLE001
+        pass
+
 sys.path.insert(0, r"E:\A-data\apps")
 
 import duckdb  # noqa: E402
@@ -92,11 +100,11 @@ def _depfail(msg: str) -> int:
     """
     if os.environ.get("ADATA_XCHECK_SKIP") == "1":
         print(f"SKIP（ADATA_XCHECK_SKIP=1 显式降级）：{msg}")
-        print("结果：PASS=0 FAIL=0")
+        print("结果：PASS=0 FAIL=0 SKIP=1")
         return 0
     print(f"FAIL：{msg}")
     print("  这是**判据未执行**，不是通过 —— 修依赖，或显式置 ADATA_XCHECK_SKIP=1")
-    print("结果：PASS=0 FAIL=1")
+    print("结果：PASS=0 FAIL=1 SKIP=0")
     return 1
 
 
@@ -136,7 +144,7 @@ def main() -> int:
     ok("只有一次买入（场景前提）",
        len(tr) == 1 and tr[0]["side"] == "buy", tr[:2])
     if len(tr) != 1:
-        print("结果：PASS=%d FAIL=%d" % (PASS, FAIL))
+        print("结果：PASS=%d FAIL=%d SKIP=0" % (PASS, FAIL))
         return 1
 
     print("== 2. 从引擎 trades 反推每日持仓 → 权重表 ==")
@@ -227,7 +235,7 @@ def main() -> int:
     ok("🔴 前视权重被判出（最大误差远大于容差）", n2 > 10 and worst2 > 1e-6,
        f"n={n2} worst={worst2:.3e}")
 
-    print(f"\n结果：PASS={PASS} FAIL={FAIL}")
+    print(f"\n结果：PASS={PASS} FAIL={FAIL} SKIP=0")
     return 1 if FAIL else 0
 
 

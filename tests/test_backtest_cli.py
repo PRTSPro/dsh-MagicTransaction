@@ -23,6 +23,15 @@ import sys
 import tempfile
 from contextlib import redirect_stdout
 
+# 🔴 stdout/stderr 强制 UTF-8（2026-10-21，与各兄弟套件同款）：本文件打印 ⇒/⚠ 等非 GBK
+# 字符，**单独跑**（不经 run_all 的 PYTHONIOENCODING=utf-8）时 GBK 管道会
+# `UnicodeEncodeError` 崩在打印上（真绿变 rc=1）。
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+    except Exception:  # noqa: BLE001
+        pass
+
 sys.path.insert(0, "E:/A-data/apps")
 
 from strategy import cli  # noqa: E402
@@ -33,10 +42,17 @@ SINGLE = os.path.join(HERE, "fixtures", "t_cli_single.py")
 MANAGED = os.path.join(HERE, "fixtures", "t_cli_managed.py")
 #: 逐笔仓位夹具（DEF-20261016-05：单遍路径 frac 透传）
 FRAC = os.path.join(HERE, "fixtures", "t_cli_frac.py")
+#: 逐笔仓位 × **两遍路径（有 manage）** 夹具（DEF-20261016-07：merge 环节的 frac 直通）
+FRAC_MANAGED = os.path.join(HERE, "fixtures", "t_cli_frac_managed.py")
 #: 真策略（缺陷现场：按波动率定仓、frac 由策略自己算）
-SHORT_VOL = os.path.join(HERE, "..", "examples", "crypto", "crypto_short_vol15m.py")
+#: ⚠️ 2026-10-20：它因「funding 表覆盖不足」跑不进统一窗口，已归档到 `_retired/`
+#: （老板 2026-10-20 令「把跑不通的删掉」）。**F5 仍用它**——该用例是**短窗口**、
+#: funding 覆盖够，且它是 `frac` 列契约的唯一现场样本。见 `_retired/README.md`。
+SHORT_VOL = os.path.join(HERE, "..", "examples", "crypto", "_retired", "crypto_short_vol15m.py")
 
 PASS = FAIL = 0
+SKIP = 0        # 2026-10-21（D3）：依赖前一步的断言不可执行时**计数**（原为裸 `print('[SKIP] …')`
+                # ⇒ 汇总行看不见"有判据没跑"，与 test_d7_spill.py 同一口径）
 
 
 def ok(desc: str, cond: bool, detail: object = '') -> None:
@@ -47,6 +63,13 @@ def ok(desc: str, cond: bool, detail: object = '') -> None:
     else:
         FAIL += 1
         print(f'  [FAIL] {desc}  {detail}')
+
+
+def skip(what: str) -> None:
+    """显式 SKIP：**打印原因**并计数（不计 PASS/FAIL，绝不把判据放宽成永真）。"""
+    global SKIP
+    SKIP += 1
+    print(f'  ⚠ SKIP {what}')
 
 
 def run_cli(args: list):
@@ -129,7 +152,7 @@ def main() -> int:
                            '--report-root', root, '--json'])
         ok('端到端 rc=0（CLI → 管线 → 引擎 → 九件套）', rc == 0, out.strip()[-400:])
         if rc != 0:
-            print('  [SKIP] 端到端未跑通 —— 跳过后续断言（避免 None==None 的假绿）')
+            skip('端到端未跑通 —— 跳过后续断言（避免 None==None 的假绿）')
         else:
             d = _env(out).get('data') or {}
             ok('JSON 回报 run_dir / perf / window_perf / funnel / benchmarks',
@@ -192,7 +215,7 @@ def main() -> int:
                            '--end', '20260930', '--out-dir', out1, '--json'])
         ok('manage 策略不给 --ind 也能跑（ind 由管线自建）', rc == 0, out.strip()[-400:])
         if rc != 0:
-            print('  [SKIP] [3]/[4] 依赖端到端，已跳过')
+            skip('[3]/[4] 依赖端到端，已跳过')
         else:
             ind_auto = os.path.join(out1, 'inputs', 'ind.day.parquet')
             ok('自建 ind 快照落盘', os.path.exists(ind_auto), ind_auto)
@@ -293,7 +316,7 @@ def main() -> int:
             ok('人读视图含四步标题', rc3 == 0 and '①' in out3 and '②' in out3 and '④' in out3,
                out3.strip()[:120])
         else:
-            print('  [SKIP] [7] 依赖端到端回测')
+            skip('[7] 依赖端到端回测')
 
     with tempfile.TemporaryDirectory() as root4:
         print('[8] manage 买入契约（目标权重再平衡：ctx.target_weight/target_value/target_qty）')
@@ -550,7 +573,120 @@ def main() -> int:
            and st7.get('trades') == 0,
            f'rc={rc7} stats={ {k: st7.get(k) for k in ("trades", "rejects", "frac_zero_n")} }')
 
-    print(f'\n结果：PASS={PASS} FAIL={FAIL}')
+    # ---------------------------------------------------------- [frac-merge 两遍路径]
+    # 🔴 缺陷单 DEF-20261016-07（2026-10-16，生产模式出单 / 开发模式修）：
+    #    `runner.run_to_parquet` 已透传 `frac` 到 **entries**（= DEF-20261016-05 修的那层），
+    #    但 `managed.merge()`（entries + manage 决策 → `decisions_final`）**无条件
+    #    `df["frac"] = pd.NA`** ⇒ 只要策略带 `manage` 就走两遍路径、逐笔仓位在合并时被
+    #    **静默抹平**，引擎退回全局 `size_fraction`（每笔相同）。
+    #    ⚠️ 与本段的 [frac] 段（单遍路径）**互补**：那条路上 runner 直接落盘、不经过 merge。
+    #    五条判据（每条对应一类真实失效）：
+    #      G1 逐笔值真的到了两遍路径的产物（修前：**列在、值全 NULL** —— 比缺列更隐蔽）
+    #      G2 **主判据**：与 entries 的 frac **IEEE-754 位级**一致（不是"抽样看几个"）
+    #      G3 **语义没错位**：frac=c ≡ `--size-fraction c` 逐位（两遍路径同样成立）
+    #      G4 缺列不误伤：none 模式 frac 列**全空**且绩效 = size_fraction 口径（与 G3 不同）
+    #      G5 逐笔**不同**真的生效（bysym 0.04/0.09 vs const 0.05 结果必须不同）
+    print('[frac-merge] 两遍路径（有 manage）透传逐笔仓位（DEF-20261016-07）')
+    import duckdb as _dq2
+
+    def _bit_diff(dec_pq, ent_pq) -> tuple:
+        """entries(去掉 hold 行) 与 decisions_final 按 (码,时刻,action,note) 对齐后比 float64 位。
+
+        ⚠️ 单边缺 frac 列（`frac_mode="none"`：runner 的"缺列不加列"）⇒ 返回 None（不适用，
+        该形态由 G4 判）—— 别在这里把"缺列"与"值不等"混成一件事。
+        """
+        import numpy as np
+        c = _dq2.connect()
+
+        def _cols(p):
+            return [r[0] for r in c.execute(
+                f"DESCRIBE SELECT * FROM read_parquet('{p}')").fetchall()]
+
+        ep, dp = ent_pq.replace('\\', '/'), dec_pq.replace('\\', '/')
+        if 'frac' not in _cols(ep) or 'frac' not in _cols(dp):
+            c.close()
+            return None
+        sql = ("SELECT ts_code, CAST(time AS VARCHAR) AS t, action, note, frac "
+               "FROM read_parquet('{}') {} ORDER BY ts_code, t, action, note")
+        a = c.execute(sql.format(ep, "WHERE action <> 'hold'")).fetchdf()
+        b = c.execute(sql.format(dp, "")).fetchdf()
+        c.close()
+        if len(a) != len(b):
+            return (-1, len(a), len(b))
+        ka = (a['ts_code'] + '|' + a['t'] + '|' + a['action'] + '|' + a['note'].astype(str)).tolist()
+        kb = (b['ts_code'] + '|' + b['t'] + '|' + b['action'] + '|' + b['note'].astype(str)).tolist()
+        if ka != kb:
+            return (-2, len(a), len(b))
+        fa = a['frac'].to_numpy(dtype='float64', na_value=np.nan)
+        fb = b['frac'].to_numpy(dtype='float64', na_value=np.nan)
+        both_nan = np.isnan(fa) & np.isnan(fb)
+        bad = int(((fa.view(np.uint64) != fb.view(np.uint64)) & ~both_nan).sum())
+        return (bad, len(fa), len(fb))
+
+    with tempfile.TemporaryDirectory() as _tf2:
+        def _fm_run(tag, params):
+            rc, out = run_cli(['backtest', '--strategy', FRAC_MANAGED, '--start', '20260901',
+                               '--end', '20261010', '--params', json.dumps(params),
+                               '--out-dir', os.path.join(_tf2, tag, 'w'),
+                               '--report-root', os.path.join(_tf2, tag, 'rep'), '--json'])
+            d = _env(out).get('data') or {}
+            rd = d.get('run_dir') or ''
+            m = (json.load(open(os.path.join(rd, 'metrics.json'), encoding='utf-8'))
+                 if rd and os.path.exists(os.path.join(rd, 'metrics.json')) else {})
+            dec = os.path.join(rd, 'decisions_final.parquet')
+            ent = os.path.join(d.get('out_dir') or '', 'entries.parquet')
+            cols, st = [], (0, 0, None, None)
+            if os.path.exists(dec):
+                pq = dec.replace('\\', '/')
+                c = _dq2.connect()
+                cols = [r[0] for r in c.execute(
+                    f"DESCRIBE SELECT * FROM read_parquet('{pq}')").fetchall()]
+                if 'frac' in cols:
+                    st = c.execute(
+                        f"SELECT count(frac), count(DISTINCT frac), min(frac), max(frac) "
+                        f"FROM read_parquet('{pq}')").fetchone()
+                c.close()
+            bits = _bit_diff(dec, ent) if (os.path.exists(dec) and os.path.exists(ent)) else None
+            import hashlib as _hl
+            dec_sha = (_hl.sha256(open(dec, 'rb').read()).hexdigest()
+                       if os.path.exists(dec) else None)
+            return rc, m, cols, st, bits, dec_sha
+
+        # G1 + G2：常数 frac 的两遍路径产物
+        rc1, m1, c1, s1, b1, d1 = _fm_run('fm_const', {'frac_mode': 'const', 'frac_val': 0.05})
+        ok('G1 🔴 两遍路径（有 manage）decisions_final 含 frac 列且**非全 NULL**'
+           '（修前：列在、值全 NULL）',
+           rc1 == 0 and 'frac' in c1 and s1[0] == 2 and s1[1] == 1 and s1[2] == s1[3] == 0.05,
+           f'rc={rc1} cols={c1} frac={s1}')
+        ok('G2 🔴 与 entries 的 frac **逐位一致**（IEEE-754 位级，0 行不等）',
+           b1 is not None and b1[0] == 0, f'bits={b1}')
+        # G3：语义等价（frac=c ≡ --size-fraction c）—— 两遍路径同样成立
+        rc2, m2, c2, s2, b2, d2 = _fm_run('fm_none_sf',
+                                           {'frac_mode': 'none', 'size_fraction': 0.05})
+        _keys2 = [('perf', 'total_return'), ('perf', 'sharpe'), ('perf', 'max_drawdown'),
+                  ('stats', 'trades'), ('stats', 'rejects'), ('stats', 'equity_final'),
+                  ('stats', 'cash_final'), ('stats', 'total_fees')]
+        _diff2 = [(k, (m1.get(a) or {}).get(k), (m2.get(a) or {}).get(k)) for a, k in _keys2
+                  if (m1.get(a) or {}).get(k) != (m2.get(a) or {}).get(k)]
+        ok('G3 🔴 两遍路径 frac=0.05 与 size_fraction=0.05 **逐位一致**（语义没被实现成"名义比例"）',
+           rc1 == 0 and rc2 == 0 and not _diff2, f'差异={_diff2}')
+        # G4：缺列不误伤（两遍路径的 merge 恒输出该列 ⇒ 断言"**值全空**、不凭空填值"）
+        #   ⚠️ 与 G3 配对才说明问题：G3 证明"值来了就生效"，G4 证明"没值就不编"
+        #   （若把修复做成"给所有策略恒填一列"—— 缺陷单 §5 明令禁止的形态 —— G4 会红：
+        #    那种实现下 none 模式的 frac 不会是 0 个值。）
+        ok('G4 缺列不误伤：none 模式 frac 列**全空**（0 个值）且文件与 const 版不同'
+           '（不是"恒填 NULL 的占位列"、也不是"大家一样"）',
+           rc2 == 0 and 'frac' in c2 and s2[0] == 0 and s2[1] == 0 and d2 != d1,
+           f'cols={c2} frac={s2} sha_none={str(d2)[:16]} sha_const={str(d1)[:16]}')
+        # G5：逐笔不同真的生效
+        rc3, m3, c3, s3, b3, d3 = _fm_run('fm_bysym', {'frac_mode': 'bysym'})
+        ok('G5 逐笔不同真的生效：bysym(0.04/0.09) 的产物 frac 去重 2 值、绩效与 const 不同',
+           rc3 == 0 and s3[1] == 2 and s3[2] == 0.04 and s3[3] == 0.09
+           and (m3.get('perf') or {}).get('total_return') != (m1.get('perf') or {}).get('total_return'),
+           f'frac={s3}｜bysym={(m3.get("perf") or {}).get("total_return")}｜'
+           f'const={(m1.get("perf") or {}).get("total_return")}｜bits={b3}')
+
+    print(f'\n结果：PASS={PASS} FAIL={FAIL} SKIP={SKIP}')
     return 1 if FAIL else 0
 
 

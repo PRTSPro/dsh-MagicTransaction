@@ -12,6 +12,14 @@ import tempfile
 from datetime import datetime, timedelta
 from pathlib import Path
 
+# 🔴 stdout/stderr 强制 UTF-8（2026-10-21，与各兄弟套件同款）：单独跑时 Windows 管道
+# 默认 GBK ⇒ 汇总行里的中文按 GBK 写出、被 UTF-8 读取方（run_all / CI 日志）看成乱码。
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+    except Exception:  # noqa: BLE001
+        pass
+
 sys.path.insert(0, r"E:\A-data\apps")
 
 from strategy.cli import STRATEGY_EXE  # noqa: E402
@@ -123,10 +131,15 @@ def main() -> int:
                "backtest" in out_b and "total_return" in out_b["backtest"]["perf"],
                json.dumps(out_b.get("backtest"))[:120])
         else:
-            # ⚠️ **跳过不能记成 PASS**（2026-10-02 审查 TE-06）：
-            # 原先 `ok(..., True)` 让"没跑"在套件汇总里显示为"通过"，
-            # 读者分不出这条到底验过没有。改成显式 SKIP 行（不计入 PASS/FAIL）。
-            print("  [SKIP] backtest 管线（strategy.exe 缺失）")
+            # 2026-10-02 审查 TE-06：原先 `ok(..., True)` 让"没跑"在套件汇总里显示为"通过"，
+            # 读者分不出这条到底验过没有 ⇒ 改成显式 SKIP 行（不计入 PASS/FAIL）。
+            # 2026-10-21（D2）：SKIP 也不够 —— rc 仍是 0，整套件照样报"通过"。
+            # 缺 `strategy.exe` = **判据未执行** ⇒ 硬失败（同 test_manage.py:281 口径），
+            # 后面仍继续走状态机（只让这一条记 FAIL，不制造级联）。
+            ok("strategy.exe 存在（backtest 自动管线步的前提）", False,
+               f"缺失 {STRATEGY_EXE} —— 先跑 "
+               f"`python scripts\\md_tools\\build.py build --release`；"
+               f"缺它时 backtest 步的窄指标判据整段无法执行（D2 口径：缺依赖判 FAIL）")
             l2.step("backtest", {"skipped": True})
 
         l2.step("feedback", {"vs_baseline": "对照买入持有"})
@@ -176,7 +189,7 @@ def main() -> int:
 
             shutil.rmtree(w2, ignore_errors=True)
 
-        print(f"\n[loop] 合计：{PASS} 通过 / {FAIL} 失败")
+        print(f"\n结果：PASS={PASS} FAIL={FAIL} SKIP=0")
         return 0 if FAIL == 0 else 1
     finally:
         import shutil

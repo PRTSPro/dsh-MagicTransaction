@@ -13,6 +13,14 @@ import tempfile
 from contextlib import redirect_stdout
 from datetime import datetime
 
+# 🔴 stdout/stderr 强制 UTF-8（2026-10-21，与各兄弟套件同款）：本文件的判据描述里有 ⇒/⚠
+# 等非 GBK 字符，**单独跑**时 GBK 管道会 `UnicodeEncodeError` 崩在打印上（真绿变 rc=1）。
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+    except Exception:  # noqa: BLE001
+        pass
+
 sys.path.insert(0, r"E:\A-data\apps")
 
 from strategy import cli  # noqa: E402
@@ -25,7 +33,7 @@ from strategy.reports import (  # noqa: E402
     write_run_artifacts,
 )
 
-PASS = FAIL = 0
+PASS = FAIL = SKIP = 0     # SKIP（2026-10-21 D3）：环境缺件导致的"判据未执行"要计数上总表
 
 #: 拒单分类（2026-10-14 缺陷单 F-6）的三种标准 fixture —— **模块级**（[1c] 与 [2d] 共用）。
 _NA_EMPTY = "reduce_only 决策只允许平反向仓（当前空仓）⇒ 拒单"      # 不适用
@@ -131,7 +139,9 @@ def main() -> int:
             ok("performance.png 生成（9 件套）", os.path.exists(png) and os.path.getsize(png) > 1000,
                os.path.getsize(png) if os.path.exists(png) else "缺文件")
         else:
-            print("  skip performance.png（venv 无 matplotlib）")
+            global SKIP
+            SKIP += 1
+            print("  ⚠ SKIP performance.png（venv 无 matplotlib —— 判据未执行，不是通过）")
         ok("run.json 含 defer_max（复现指纹）",
            "defer_max" in json.load(open(os.path.join(rd, "run.json"), encoding="utf-8")))
         # MINE-01（2026-10-03 review）：漏传的键必须留痕，否则"哪些键走了缺省"不可见
@@ -531,7 +541,7 @@ def main() -> int:
            _curve_final(curve) is not None and abs(_curve_final(curve) - (-0.70)) < 1e-9,
            f"{_curve_final(curve)}")
 
-    print(f"\n结果：PASS={PASS} FAIL={FAIL}")
+    print(f"\n结果：PASS={PASS} FAIL={FAIL} SKIP={SKIP}")
     return 1 if FAIL else 0
 
 

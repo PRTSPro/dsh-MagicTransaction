@@ -8,13 +8,33 @@ r"""策略层测试总入口（2026-10-01 新增，全项目 review 发现）。
 
 **用法**：`python tests\run_all.py [--only manage,universe] [--full]`
 退出码：0 全过 / 1 有失败（可直接作门禁）。
+
+## 2026-10-21 审查 D3/D8（本文件的判据改造）
+
+- **D3①：SKIP 不再隐身**。修复前汇总列只抓含「结果/合计」的那一行、且**只看 rc**：
+  `[SKIP] …` 天然不含这两个词 ⇒ 整条判据"没执行"与"通过"在总表里长得一样
+  （`test_etf_source.py` 更彻底 —— 连汇总行都没有，总表显示「（无汇总行）」）。
+  现约定：**每个套件必须打一行** `结果：PASS=… FAIL=… SKIP=…`；本文件解析三个数、
+  总表出 `PASS/FAIL/SKIP/判读` 四列，`SKIP>0` 一律 WARN（**rc 不变** —— 是否让 SKIP
+  改 rc 属口径变更，须老板表态）；**缺汇总行判红**（那是"这行数字没人能核"）。
+- **D8：固定名测试产物被纳入清理**。修复前清理只删"本次运行新增 + 前缀属于四族"的
+  目录 ⇒ `_tmp_etf_src` / `_xcheck_out` 这类**固定名**产物双重逃逸（前缀不匹配、
+  且第二次跑时已在 `_before` 里）⇒ 实测留了 11 天；而固定名还会让"门禁跑 + 手工跑"
+  互相覆盖。现口径两条腿：
+  ① 套件改用 `tempfile.mkdtemp(prefix="_adata_…")`（唯一名，天然进清理白名单）；
+  ② 本文件**跑前**清掉已退役的固定名遗留（`_RETIRED_FIXED_DIRS`），跑后清本次新增。
+  🔴 只清 `apps\strategy\tests\` 下、且名前缀/名字在表里的目录 —— 别把别处的
+  `_state\tmp` 之类当垃圾（`路径.py::tempdir()` 的落点由调用方自己 rmtree）。
 """
 from __future__ import annotations
 
 import os
+import re
+import shutil
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 # 🔴 **stdout/stderr 强制 UTF-8**（2026-10-02 交付评估）：本文件汇总行打印 `✓`/`✗`，
 # 而 Windows 管道/重定向下 Python 默认 stdout 是 **GBK** ⇒ `UnicodeEncodeError`
@@ -26,7 +46,18 @@ for _s in (sys.stdout, sys.stderr):
         pass
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+#: 套件往 tests/ 里漏的临时目录前缀（2026-10-20 实测四族；见 main() 里的清理段）
+_TMP_PREFIXES = ("_adata_", "mg_scale_", "strat_snap_", "tmp")
+#: 已退役的**固定名**测试产物（D8，2026-10-21）：套件已改用 `_adata_*` 唯一名，
+#: 这两个名字不会再被写 ⇒ 跑前无条件清掉（它们是测试自己的垃圾，不是用户数据）。
+_RETIRED_FIXED_DIRS = ("_tmp_etf_src", "_xcheck_out")
 PY = sys.executable
+
+#: 套件汇总行契约（D3）：`结果：PASS=n FAIL=n SKIP=n`。
+#: 另兼容历史格式 `合计：n 通过 / n 失败`（无 SKIP 段 ⇒ 记 0）。
+_RE_SUMMARY = re.compile(r"结果：PASS=(\d+)\s*FAIL=(\d+)(?:\s*SKIP=(\d+))?")
+_RE_SUMMARY_OLD = re.compile(r"合计：(\d+)\s*通过\s*/\s*(\d+)\s*失败")
 
 # (键, 文件名, 说明)
 SUITES = [
@@ -36,6 +67,11 @@ SUITES = [
     ("loop", "test_loop.py", "研发循环状态机"),
     ("reports", "test_reports.py", "回测产物 9 件套/复现"),
     ("crypto", "test_crypto.py", "加密域：源判定/universe/装配口径/市场路由/两域守卫"),
+    # 2026-10-16 缺陷单 DEF-20261016-06：crypto: 清单的字符集 [A-Z0-9]{2,20} 比库内真实符号集窄
+    # （symbol_meta 528 行里 5 个非 ASCII 符号）⇒ 一个符号就让整串（253 只）失配。本套件钉住
+    # 「逐符号点名」：含负对照（旧文案必须判红）+ 真变异证明（关掉修复 ⇒ 17 例 FAIL）。
+    ("crypto_symbol_state", "test_universe_crypto_symbols.py",
+     "crypto: 清单逐符号点名（DEF-20261016-06）"),
     # 2026-10-13 期货域接线轮：把当轮手工验过的三件事转成**永久钉子** ——
     # 市场路由（年化 244 而非加密的 365）、`trading_day` 必须 8 位 YYYYMMDD、
     # 真实合约的 `in_universe` 覆盖守卫（`fut_main` 只有单日快照 ⇒ 覆盖不到就静默全错）。
@@ -52,6 +88,11 @@ SUITES = [
     # 2026-10-07：把「跑一次回测」从"写脚本"变成"一条 CLI 命令"的那一轮 —— 门面/端到端/自建 ind 快照。
     ("backtest", "test_backtest_cli.py",
      "回测 CLI（参数校验/退出码/envelope/人读）+ 端到端九件套 + manage 自建 ind 快照逐位一致"),
+    # 2026-10-21（lead 交付）：P3 段间编排（account_loop）+ 模拟盘（paper）的**权益曲线**回归
+    # —— 审查 X1 的钉子：权益必须从**段初账户**起算（修前每段都从 capital 重放 ⇒ 合并曲线
+    # = 最后一段）、横轴不得含未来日期、跨日累计而非每天重建。夹具自建、不连库（秒级）。
+    ("account_loop", "test_account_loop.py",
+     "P3 段间编排 + 模拟盘：权益曲线从段初账户起算 / 横轴无未来日期 / 累计口径（审查 X1）"),
     # 2026-10-10：ETF 域接入策略层（bars="etf" + etf_ind.sql + etf_rotation 策略）——
     # 源判定 / 双视图列契约 / raw x adj_factor 自洽 / ind 快照列齐（含沪深300 MA30 闸门列）。
     ("etf_source", "test_etf_source.py",
@@ -80,8 +121,60 @@ SUITES = [
     # 判据：策略执行连接必须显式设 temp_directory/memory_limit/threads（与 sources.py 六处同口径）、
     # 溢写必须落在**指定目录**（真的触发一次溢写再看）、仓库内 apps\.tmp 新增 = 0。
     ("spill", "test_d7_spill.py",
-     "D7 溢写（策略连接资源三项 + 溢写落点 + apps\\.tmp 零新增 + fail-closed 负例）"),
+     "D7 溢写（策略连接资源三项 + 溢写落点 + apps\\\\.tmp 零新增 + fail-closed 负例）"),
+    # 2026-10-17 缺陷单 DEF-20261017-04：加密频率的**声明层**一致性 —— `crypto:4h`（Binance
+    # 原生周期）此前四处白名单一处都不含，生产侧 4h 频率切换被挡在装配之前。本套件把四处
+    # 声明（sources.CRYPTO_FREQS / CRYPTO_SPAN_MINUTES / loader.VALID_FREQS /
+    # pipeline.CRYPTO_WANT_FREQ）与源侧常量 `_cryptosrc.BINANCE_INTERVALS/INTERVAL_MS`
+    # 绑成一条链：删任意一处的 4h 项 ⇒ 立刻红（四例变异自证见工作区留痕）。不连库。
+    ("crypto_freqs", "test_crypto_freq_whitelist.py",
+     "加密频率声明层一致性（四处白名单互一致 + 源侧常量链 + 4h 正例/负例 + 六条既有周期冻结）"),
+    # 2026-10-18 task-3「域分派收成一张表」阶段 1：`sources.DOMAINS` 注册表的一致性判据。
+    # 判据不是"表写对了没"，是 **查表结果 ≡ 既有 if/elif 分派链**（本文件把那条链逐行复刻成
+    # 参照实现 `_legacy_domain`，两者在 30 例真值表上必须给同一个域）+ 声明层同源
+    # （market/allow_short/annual_days/day_offset_s 对齐既有正本、reject_code_key 文本钉 Rust
+    # emits、manage_ref 真 import 真取函数）+ 四个域的**真实示例策略**生效 bars 落到期望域。
+    # **本套件只加表不改分派**：它绿 = 阶段 1 的"查表 == 分支"成立（阶段 2/3 才能动 pipeline/live）。
+    # 不连库、不跑回测（秒级）。
+    ("domains", "test_domains_registry.py",
+     "资产域注册表一致性（查表≡既有分派链 30 例 + 声明层同源 + 四域真实策略生效 bars）"),
+    # 2026-10-18 task-3 阶段 2/3 的**收敛判据**：四个分派文件（pipeline/reports/live.feeds/
+    # live.report）里 `is_*_spec` 直调 / `market == "<域>"` 字面比较与赋值 / spec 前缀判域
+    # **全部计数为 0**（域知识只许出现在 `sources.DOMAINS`）。AST 扫描（非文本 grep：注释/docstring
+    # 里的名字不算）。阶段 1 时它是 30 处待收敛（红），阶段 2 收敛到 5 处，阶段 3 归零 ⇒ 本套件
+    # 绿 = 单一来源达成。写权外的同类分派（`apps/strategy/cli.py:793` 的 `startswith(("crypto","fut"))`）
+    # **只报不判红**（本轮写权不含 cli.py），列在输出里以免藏盲区。
+    ("dispatch", "check_dispatch_single_source.py",
+     "域分派单一来源（四文件 0 直调/0 市场字面/0 spec 前缀；AST 扫描）"),
+    # ================= 2026-10-21 深度审查「策略层测试有效性」两条新增（test-efficacy）========
+    # 结构与行为两层分开两个文件：`test_engine_behaviors.py` 直喂引擎（撮合/会计层），
+    # `test_layers.py` 走管线（跨层透传面 + 收敛）。
+    # 盲区②③④：T+1 可卖不足（真账户 46/61 条拒单的唯一原因，此前只有 docstring）、
+    # `defer_max` 顺延超限（此前只有参数回显断言）、除权除息**引擎会计层**（此前只有
+    # test_verify.py:206-238 的后处理 verify 层，xcheck 明写"区间内无除权时等价"）。
+    # 夹具全是 4~8 根合成日线，不连库、秒级；含**反向变异**（关掉 --xdxr ⇒ 权益腰斩）自证能变红。
+    ("engine_behaviors", "test_engine_behaviors.py",
+     "引擎行为断言：T+1 拒单 / defer_max 顺延超限 / 除权除息会计层（qty×2·成本÷2·权益连续）"),
+    # 盲区①⑤：跨层透传面（`weight` 目标权重 / `risk` 风控配置 / `step` 多腿）—— 前科 MINE-01
+    # 「缺省参数没透传差 +31.86pp」，同一 bug 类在 weight 上零覆盖；以及两遍 manage
+    # 「打满 converge 上限仍未收敛」这条路径（此前 converged 断言**全部为 True**，0 处 False，
+    # 且 test_manage.py:320 的注释与 :329 的断言相反）。
+    ("layers", "test_layers.py",
+     "跨层透传面（weight/risk/step ⇒ 产物列 ≡ 引擎实收列）+ 两遍 manage 达上限未收敛"),
 ]
+
+
+def _summary_of(out: str) -> tuple[int, int, int] | None:
+    """从套件输出里取最后一个汇总行 → (PASS, FAIL, SKIP)；取不到返回 None（D3）。"""
+    tail = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    for ln in reversed(tail):
+        m = _RE_SUMMARY.search(ln)
+        if m:
+            return int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)
+        m = _RE_SUMMARY_OLD.search(ln)
+        if m:
+            return int(m.group(1)), int(m.group(2)), 0
+    return None
 
 
 def main() -> int:
@@ -97,7 +190,41 @@ def main() -> int:
         print(f"--only 未匹配任何套件；可选：{', '.join(s[0] for s in SUITES)}")
         return 2
 
+    def _tmpdirs():
+        try:
+            _here = Path(HERE)      # HERE 是 str（os.path.dirname 的结果），要包一层 Path
+            return {p for p in _here.iterdir() if p.is_dir() and p.name.startswith(_TMP_PREFIXES)}
+        except OSError:
+            return set()
+
+    # 🔴 2026-10-20（门禁体系评估轮实测）：**套件会往 tests/ 里漏临时目录，只增不减**。
+    # 实测：`_adata_axcheck_*` / `_adata_costs_*` / `mg_scale_*` / `tmp*` 四族，
+    # 每跑一遍门禁（= 本文件一次）就新增 ~13 个，跑前 19 个 → 跑后 32 个（合计 4.1MB）。
+    # 根因：那些套件用 `tempfile.mkdtemp(dir=HERE)` 建夹具后**不删**（改用 `TemporaryDirectory`
+    # 要逐个改 13 处套件代码，风险大）。这里在**父进程**做"跑前后快照对比"：
+    # **只删本次运行新增的、且前缀属于测试专用的目录** ⇒ 不碰任何既有/用户数据。
+    _before = _tmpdirs()
+
+    # D8 跑前清理（2026-10-21）：**已退役的固定名**产物 —— 它们永远不会出现在
+    # `_tmpdirs() - _before` 里（前缀不匹配 + 第二次跑时已存在）⇒ 修复前实测留了 11 天。
+    # 只清本表点名的两个名字（且只在 tests\ 下），别的一概不动：`_state\tmp`、
+    # `工作区\*` 之类属于别的套件/岗位自己 rmtree 的范围。
+    _retired = []
+    for _name in _RETIRED_FIXED_DIRS:
+        _p = Path(HERE) / _name
+        if _p.is_dir():
+            try:
+                _sz = sum(f.stat().st_size for f in _p.rglob("*") if f.is_file())
+            except OSError:
+                _sz = 0
+            shutil.rmtree(_p, ignore_errors=True)
+            _retired.append((_name, _sz))
+    if _retired:
+        print("（D8 跑前清理：已删退役的固定名测试产物 "
+              + "，".join(f"{n} / {s / 1e6:.1f}MB" for n, s in _retired) + "）")
+
     rows, failed = [], []
+    t_all = time.time()
     for key, fn, desc in picked:
         path = os.path.join(HERE, fn)
         t0 = time.time()
@@ -107,26 +234,77 @@ def main() -> int:
                            env={**os.environ, "PYTHONIOENCODING": "utf-8"})
         el = time.time() - t0
         out = (r.stdout or "") + (r.stderr or "")
-        tail = [ln.strip() for ln in out.splitlines()
-                if ("结果" in ln or "合计" in ln) and ln.strip()][-1:] or ["（无汇总行）"]
-        rows.append((key, r.returncode, el, tail[0]))
+        sm = _summary_of(out)
+        rows.append({"key": key, "fn": fn, "rc": r.returncode, "el": el,
+                     "sum": sm, "out": out})
         if r.returncode != 0:
-            failed.append((key, fn, out))
+            failed.append((key, fn, out, f"rc={r.returncode}"))
+        elif sm is None:
+            # D3：rc=0 但**没有汇总行** ⇒ 这套件到底跑了几条判据没人能核（修复前
+            # `test_etf_source.py` 就是这样，总表只能显示「（无汇总行）」）。
+            failed.append((key, fn, out,
+                           "rc=0 但没有汇总行（每套件必须打一行 "
+                           "`结果：PASS=… FAIL=… SKIP=…`）"))
+        elif sm[1] != 0:
+            failed.append((key, fn, out, f"汇总行 FAIL={sm[1]} 但 rc=0（自相矛盾）"))
 
-    print("=" * 78)
-    print(f"{'套件':<10} {'退出码':<6} {'耗时':<8} 汇总")
-    print("-" * 78)
-    for key, rc, el, tail in rows:
-        flag = "✓" if rc == 0 else "✗"
-        print(f"{key:<10} {flag} {rc:<4} {el:>6.1f}s  {tail}")
-    print("=" * 78)
+    # 清掉测试临时目录（D8，2026-10-21 扩口径）：
+    # ① `_adata_*` = **唯一名**家族（mkdtemp）⇒ 只可能是测试产物、永不复用 ⇒ **全删**（含
+    #    上一次"单跑套件"留下的孤儿 —— 修复前它们只能等下一次 run_all，实测会留一整天）；
+    # ② 其余三族（`mg_scale_` / `strat_snap_` / `tmp`）仍**只删本次新增**：名字可能与人手工
+    #    调试目录重名，宁可保守（"不碰既有数据"的口径不变）。
+    _leaked = sorted(p for p in _tmpdirs()
+                     if p not in _before or p.name.startswith("_adata_"))
+    _freed = 0
+    for _p in _leaked:
+        try:
+            _sz = sum(f.stat().st_size for f in _p.rglob("*") if f.is_file())
+        except OSError:
+            _sz = 0
+        shutil.rmtree(_p, ignore_errors=True)
+        _freed += _sz
+    if _leaked:
+        print(f"（已清理测试临时目录 {len(_leaked)} 个 / {_freed / 1e6:.1f}MB"
+              f"：{', '.join(p.name for p in _leaked[:4])}{' …' if len(_leaked) > 4 else ''}）")
+
+    # ---------------- 总表（D3：SKIP 上桌） ----------------
+    print("=" * 96)
+    print(f"{'套件':<20} {'退出码':<6} {'耗时':<8} {'PASS':>5} {'FAIL':>5} {'SKIP':>5}  判读")
+    print("-" * 96)
+    n_skip_suite, skip_total = 0, 0
+    for row in rows:
+        sm = row["sum"]
+        p, f, s = sm if sm else (0, 0, 0)
+        if sm is None:
+            verdict = "✗ 无汇总行"
+        elif row["rc"] != 0 or f:
+            verdict = "✗ 失败"
+        elif s:
+            verdict = f"⚠ SKIP {s}（判据未执行）"
+        else:
+            verdict = "✓"
+        if s:
+            n_skip_suite += 1
+            skip_total += s
+        print(f"{row['key']:<20} {'✓' if row['rc'] == 0 else '✗'} {row['rc']:<4} "
+              f"{row['el']:>6.1f}s {p:>5} {f:>5} {s:>5}  {verdict}")
+    print("-" * 96)
+    print(f"合计 {len(rows)} 套件 / {time.time() - t_all:.1f}s"
+          + (f"　⚠ {n_skip_suite} 套件共 {skip_total} 处 SKIP（= 判据未执行，不等于通过）"
+             if skip_total else ""))
+    print("=" * 96)
 
     if failed:
         print(f"\n失败套件 {len(failed)} 个 —— 下面是各自的输出尾部：")
-        for key, fn, out in failed:
-            print(f"\n--- {key} ({fn}) ---")
+        for key, fn, out, why in failed:
+            print(f"\n--- {key} ({fn}) —— {why} ---")
             print("\n".join(out.splitlines()[-25:]))
         return 1
+    if skip_total:
+        # 口径（不变）：SKIP 只告警，不改 rc —— 是否让 SKIP 判红属口径变更，须老板表态。
+        print(f"全部套件通过 ✓（但有 {skip_total} 处 SKIP：见上表「判读」列；"
+              f"门禁不传 --full 时 core 套件的全市场性能判据即在此列）")
+        return 0
     print("全部套件通过 ✓")
     return 0
 

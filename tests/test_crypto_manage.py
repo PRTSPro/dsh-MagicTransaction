@@ -16,6 +16,15 @@ from pathlib import Path
 
 import pandas as pd
 
+# 🔴 stdout/stderr 强制 UTF-8（2026-10-21，与各兄弟套件同款）：判据描述里有 🔴 / ⇒ 等
+# 非 GBK 字符，**单独跑**（不经 run_all 的 PYTHONIOENCODING=utf-8）时 GBK 管道会
+# `UnicodeEncodeError` 崩在打印上（真绿变 rc=1）。
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+    except Exception:  # noqa: BLE001
+        pass
+
 sys.path.insert(0, r"E:\A-data\apps")
 
 from strategy.errors import BadArgs  # noqa: E402
@@ -410,12 +419,18 @@ with tempfile.TemporaryDirectory() as td:
 
 # ---------------------------------------------------------------- ⑥ 端到端
 print("\n== ⑥ 端到端：真跑一次加密两遍管线 ==")
+# 2026-10-21（D2）：原为两处 `print("  [SKIP] …")`（缺库 / 缺示例策略），既不计 FAIL 也不改
+# rc ⇒ 本套件最关键的一段（端到端两遍管线 + 报告口径断言）静默消失，汇总仍是"通过"。
+# 缺依赖 = 判据未执行 ⇒ 硬失败，并把"缺什么、怎么补"写进失败信息（同 *_xcheck 口径）。
 if not CRYPTO_CATALOG.exists():
-    print("  [SKIP] ducklake_crypto 不存在")
+    ok("ducklake_crypto 存在（⑥ 端到端两遍管线的前提）", False,
+       f"缺失 {CRYPTO_CATALOG} —— 先跑加密日更（`md_tools crypto …` / "
+       f"`scripts\\v2\\落地\\加密日更.py`）；这是**判据未执行**，不是通过")
 else:
     ex = Path(r"E:\A-data\apps\strategy\examples\crypto\crypto_manage_demo.py")
     if not ex.exists():
-        print("  [SKIP] 示例策略不存在")
+        ok("加密 manage 示例策略存在（⑥ 端到端的前提）", False,
+           f"缺失 {ex} —— 从备份/版本库恢复该示例；这是**判据未执行**，不是通过")
     else:
         from strategy.pipeline import run_backtest_pipeline  # noqa: E402
 
@@ -467,5 +482,5 @@ else:
             print(f"     manage={mg}")
             print(f"     stats={res.get('stats')}")
 
-print(f"\n合计：{PASS} 通过 / {FAIL} 失败")
+print(f"\n结果：PASS={PASS} FAIL={FAIL} SKIP=0")
 sys.exit(1 if FAIL else 0)

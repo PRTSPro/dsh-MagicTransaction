@@ -14,6 +14,15 @@ sys.path.insert(0, r"E:\A-data\apps")
 
 import pandas as pd  # noqa: E402
 
+# 🔴 stdout/stderr 强制 UTF-8（2026-10-21，与各兄弟套件同款）：判据描述里有 ⇒/🔴 等
+# 非 GBK 字符，**单独跑**（不经 run_all 的 PYTHONIOENCODING=utf-8）时 GBK 管道会
+# `UnicodeEncodeError` 崩在打印上（实测独立跑 rc=1，而套件其实全绿 —— 假红）。
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+    except Exception:  # noqa: BLE001
+        pass
+
 from strategy.errors import BadArgs  # noqa: E402
 from strategy.loader import loads  # noqa: E402
 from strategy.managed import ManageCtx, ManageResult, TrialState, merge, run_manage  # noqa: E402
@@ -317,7 +326,12 @@ def main() -> int:
             ok("最终决策含 manage 卖出 2 条",
                pd.read_parquet(res["decisions"])["action"].tolist().count("sell") == 2)
 
-            # 收敛：manage 对未持有标的发卖单 → 每轮必拒 → rounds=2, converged=False
+            # 收敛：幽灵卖单（未持有标的）首轮被剪（空操作）→ 重跑拒单清零 → 次轮稳定收敛
+            # 🔴 2026-10-21 修正注释：原写「每轮必拒 → rounds=2, converged=False」**与下面
+            # `:329` 的断言相反**（旧语义残留：剪枝修好前确实每轮必拒）。现状是**收敛**：
+            # pruned==1 / manage_rejects==0 / converged is True。
+            # "打满 converge 上限仍未收敛"那条路径**不在本套件**，见 tests\test_layers.py
+            # [6]（不收敛夹具 + converge=2 ⇒ rounds==2 且 converged is False）。
             bpath = os.path.join(d, "bad.py")
             with open(bpath, "w", encoding="utf-8", newline="") as f:
                 f.write(CONVERGE_SRC)
@@ -374,7 +388,6 @@ def main() -> int:
     ok("bars 无 adj_factor 列（旧快照/单尺度）→ 不新增列，逐位向后兼容",
        "close_hfq" not in _c2.positions().columns)
 
-    print(f"\n结果：PASS={PASS} FAIL={FAIL}")
     print("\n[10] 剪枝只动 manage 侧（CRYPTO-ENGINE-03 复核，2026-10-05）：")
     from strategy.pipeline import _mgr_row_keys, _n_sig_rows, _prune_mgr_decisions
 
@@ -398,6 +411,9 @@ def main() -> int:
        len(_f1) == 1 and _n_sig_rows(_f1) == 1 and str(_f1["note"].iloc[0]) == "sig:open",
        _f1.to_dict("records"))
 
+    # 汇总行必须在**最后**（2026-10-21 D3）：原先打在第 9 段之后、第 10 段之前 ⇒
+    # 总表拿到的是**中途**计数（第 10 段 3 条判据永远不计入）；且格式缺 SKIP 段。
+    print(f"\n结果：PASS={PASS} FAIL={FAIL} SKIP=0")
     return 1 if FAIL else 0
 
 

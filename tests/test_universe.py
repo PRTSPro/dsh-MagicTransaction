@@ -14,6 +14,14 @@ from datetime import date
 
 import duckdb
 
+# 🔴 stdout/stderr 强制 UTF-8（2026-10-21，与各兄弟套件同款）：判据描述里有非 GBK 字符，
+# **单独跑**时 GBK 管道会 `UnicodeEncodeError` 崩在打印上（真绿变 rc=1）。
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+    except Exception:  # noqa: BLE001
+        pass
+
 sys.path.insert(0, r"E:\A-data\apps")
 
 from strategy.errors import BadArgs  # noqa: E402
@@ -89,7 +97,12 @@ def main() -> int:
     print("[3] resolve 真池（ducklake_pools）")
     has_db = os.path.exists(pools_db_path())
     if not has_db:
-        print(f"  [SKIP] 池库不存在（{pools_db_path()}；先 strategy pool init + 种子/迁移）")
+        # 2026-10-21（D2）：原为 `[SKIP] 池库不存在…`（不计 FAIL、rc=0）⇒ 三组用例
+        # （真池解析/时点语义 · 挂载串冒烟 · daily 逐日成分）静默消失，套件仍显示通过。
+        # 缺依赖 = 判据未执行 ⇒ 硬失败；只在这里记一次 FAIL（下面两组不再重复计数）。
+        ok("池库存在（[3] 真池解析 / [6b] 挂载串 / [7] daily 逐日成分 三组的前提）", False,
+           f"缺失 {pools_db_path()} —— 先 `python -m strategy pool init` + 种子/迁移；"
+           f"这是**判据未执行**，不是通过")
     else:
         ok("lake 形态判据 = ducklake_pools\\catalog.db",
            pools_db_path() == POOLS_CATALOG, pools_db_path())
@@ -173,7 +186,7 @@ def main() -> int:
 
     print("[6b] pool_attach_sql 契约冒烟（挂载串 + JOIN 片段在另一连接真跑）")
     if not has_db:
-        print(f"  [SKIP] 池库不存在：{pools_db_path()}")
+        print("  （池库缺失已在 [3] 判 FAIL；本组不重复计数 —— D2 口径：缺依赖不许静默跳过）")
     else:
         con = duckdb.connect()
         try:
@@ -193,7 +206,7 @@ def main() -> int:
        rc2["intervals"] == [("600519.SH", date(2020, 1, 1), date(2021, 1, 1))], rc2["intervals"])
     ok("universe_mode 标记落盘", rc2.get("universe_mode") == "daily")
     if not has_db:
-        print(f"  [SKIP] 池库不存在：{pools_db_path()}")
+        print("  （池库缺失已在 [3] 判 FAIL；本组不重复计数 —— D2 口径：缺依赖不许静默跳过）")
     else:
         ru = resolve(["pool:csi1000_pit"], "20240101", "20260928")
         rd = resolve(["pool:csi1000_pit"], "20240101", "20260928", daily=True)
@@ -207,7 +220,7 @@ def main() -> int:
         live = {c for c, a, b in iv if a <= d0 and (b is None or d0 <= b)}
         ok(f"逐日展开正确（2024-01-02 在池 {len(live)} 只 = 1000）", len(live) == 1000, len(live))
 
-    print(f"\n结果：PASS={PASS} FAIL={FAIL}")
+    print(f"\n结果：PASS={PASS} FAIL={FAIL} SKIP=0")
     return 1 if FAIL else 0
 
 

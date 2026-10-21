@@ -2,7 +2,8 @@
 r"""期货域策略层测试（2026-10-13）：源判定 / universe 语法 / 域目录 / 装配口径 / 守卫 / 引擎路由。
 
 跑法：%PY% E:\A-data\apps\strategy\tests\test_fut.py
-依赖 ducklake_fut / 引擎 exe 的用例在缺依赖时打印 SKIP（语法与守卫用例不依赖它们）。
+依赖 ducklake_fut / 引擎 exe 的用例在缺依赖时**判 FAIL（rc=1）**，不静默 SKIP
+（2026-10-21 D2，同 test_ashare_xcheck 口径；确无该环境须显式 `ADATA_XCHECK_SKIP=1` 才降级）。
 
 🔴 本套件里最要紧的三条（都是"静默错"的典型，全部由 2026-10-13 的实测事故转成钉子）：
   1. **市场路由**：期货 bars 必须走 `--market fut` 且 **`perf.annual_days=244`**（不是加密的 365）
@@ -15,6 +16,7 @@ r"""期货域策略层测试（2026-10-13）：源判定 / universe 语法 / 域
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -68,6 +70,24 @@ def expect_bad(desc: str, fn, needle: str) -> None:
         ok(desc, False, "没有报错（应当 fail-closed）")
 
 
+def _depfail(msg: str) -> int:
+    """依赖缺失 = 判据**未执行**（2026-10-21 D2：同 test_ashare_xcheck/test_crypto_xcheck 口径）。
+
+    修复前：打印 `SKIP` + `结果：PASS=… FAIL=0` + **rc=0** ⇒ `run_all.py` 记成"通过"、
+    门禁「策略层测试」也绿，而 §4~§6（**装配口径 / 三道守卫 / 引擎路由** —— 本套件里
+    最要紧的三条）根本没跑。现口径：默认 **rc=1**（缺依赖就是失败）；确实没有该环境的
+    机器须**显式**置 `ADATA_XCHECK_SKIP=1` 才降级为 SKIP(rc=0) —— 把"没验"变成一次有意选择。
+    """
+    if os.environ.get("ADATA_XCHECK_SKIP") == "1":
+        print(f"SKIP（ADATA_XCHECK_SKIP=1 显式降级）：{msg}")
+        print(f"\n结果：PASS={PASS} FAIL={FAIL} SKIP=1")
+        return 0
+    print(f"FAIL：{msg}")
+    print("  这是**判据未执行**，不是通过 —— 修依赖，或显式置 ADATA_XCHECK_SKIP=1")
+    print(f"\n结果：PASS={PASS} FAIL={FAIL + 1} SKIP=0")
+    return 1
+
+
 def _strat(universe, period=("20260914", "20260918")):
     return SimpleNamespace(config={"universe": list(universe), "period": list(period)})
 
@@ -99,9 +119,13 @@ ok("pipeline 有 fut 混跑守卫", "混了两个市场：期货项" in _pipe)
 ok("pipeline 有 fut 的 freq 一致性守卫", 'bars="fut:{_ff}" 要求' in _pipe)
 
 if not (FUT_CATALOG.exists() and EXE.exists()):
-    print(f"== 4~6. SKIP（缺 {FUT_CATALOG if not FUT_CATALOG.exists() else EXE}）==")
-    print(f"\n结果：PASS={PASS} FAIL={FAIL}")
-    sys.exit(1 if FAIL else 0)
+    # 2026-10-21（D2）：原为 `== 4~6. SKIP（缺 …）==` + `sys.exit(1 if FAIL else 0)`
+    # ⇒ 语法段全绿时 rc=0，而"装配口径 / 三道守卫 / 引擎路由"三条**整段消失**仍显示通过。
+    _miss = FUT_CATALOG if not FUT_CATALOG.exists() else EXE
+    sys.exit(_depfail(
+        f"缺 {_miss} —— §4~6（装配口径 / 真实合约覆盖守卫 / 引擎路由）整段无法执行；"
+        f"期货库缺失先跑期货日更（`md_tools 期货…`/`scripts\\v2\\落地\\期货日更.py`），"
+        f"exe 缺失先 `python scripts\\md_tools\\build.py build --release`"))
 
 print("== 4. 装配口径（真库）==")
 TMP.mkdir(parents=True, exist_ok=True)
@@ -555,5 +579,5 @@ _u_no = "\n".join(_n_on["fut"]["unmodeled"])
 ok("bars 无 roll_gap 列时清单点名是列的问题（不是沉默）",
    "roll_gap" in _u_no and "未建模" in _u_no, _u_no[:200])
 
-print(f"\n结果：PASS={PASS} FAIL={FAIL}")
+print(f"\n结果：PASS={PASS} FAIL={FAIL} SKIP=0")
 sys.exit(1 if FAIL else 0)
