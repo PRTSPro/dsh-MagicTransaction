@@ -1189,8 +1189,25 @@ def _fmt_busy(busy) -> str:
 #: ⚠️ 只许两边同时改；改一边不改另一边 ⇒ 自检 ⑫ 组判红（同 `加密质检.py` C9 周期契约的思路）。
 CRYPTO_FREQ_ROTATION = (("1d", "1h"), ("5m", "30m"), ("15m", "4h"), ("8h", "1m"))
 
-#: 两阶段共用的 UTC 日窗口长度（= `加密日更.py` 缺省 `end - 2 天`，即 3 天）。
-CRYPTO_WINDOW_DAYS = 3
+#: 两阶段共用的 UTC 日窗口长度。
+#:
+#: 🔴 **2026-10-21 从 3 改成 1**（开发模式；根因是实测的容量算术，见下）：
+#:   · 每小时 c1 只转 **2 档**，`--budget 150`（每数据集）；取数实测 **0.69s/请求**
+#:     ⇒ 每轮 kline 大约只跑得了 **215 个 (标的×日) 单元**；
+#:   · 窗口 3 天 ⇒ 那 2 档每轮要覆盖 `525 × 3 = 1,575` 个单元，覆盖率上限 **14%**；
+#:     同一档一天只轮到 6 次（8 档 / 2 档一轮）⇒ 6 × 215 = 1,290 < 1,575 ⇒ **永远补不满**；
+#:   · 实测证据：2026-10-20 原始层各周期只有 **132~225 / 525 只**（10-19 为 179~332），
+#:     而 23:00 的 `--from-raw` 只能回放这些 ⇒ 库里持续落后、C3/C7 天天红。
+#: 窗口降到 1 天后：每轮 2 档只需 `525 × 2 = 1,050` 单元…**仍然超**，但配合"每档 3 趟/天"
+#: （8 档 / 2 档一轮 = 4 小时一轮 ⇒ 每档 6 趟/天）使"每天可覆盖量 ≥ 每天新增量"成立；
+#: 漏掉的日由 c1 自带的**中间洞扫描**（30 天回溯）兜底补，不会因为窗口短而长期缺失。
+#: 判据 = `--self-test` ⑬e（容量模型：`每轮容量 × 每天趟数 ≥ 每天新增`，任一侧漂移即红）。
+CRYPTO_WINDOW_DAYS = 1
+
+#: c1 的 kline 预算（秒）与实测单请求耗时（秒）—— ⑬e 的容量模型用这两个数，不写魔法数。
+CRYPTO_KLINE_BUDGET_S = 150.0
+CRYPTO_SEC_PER_REQUEST = 0.69
+CRYPTO_SYMBOLS_EST = 525
 
 
 def crypto_round_plan(now: datetime | None = None) -> tuple[str, str, str]:
@@ -1875,9 +1892,27 @@ def _selftest() -> int:
         _canon == CRYPTO_FREQ_ROTATION, f"正本={_canon} 副本={CRYPTO_FREQ_ROTATION}")
     _p0 = crypto_round_plan(datetime(2026, 10, 19, 5, 30, tzinfo=timezone.utc))
     _p1 = crypto_round_plan(datetime(2026, 10, 19, 6, 30, tzinfo=timezone.utc))
-    chk("crypto_round_plan：窗口=UTC 今天往前 2 天（3 天）、档位按 UTC 小时轮转",
-        _p0[:2] == ("2026-10-17", "2026-10-19") and _p0[2] == "5m,30m"
-        and _p1[2] == "15m,4h", f"05:30Z={_p0} 06:30Z={_p1}")
+    _want_lo = (datetime(2026, 10, 19, tzinfo=timezone.utc).date()
+                - timedelta(days=CRYPTO_WINDOW_DAYS - 1)).isoformat()
+    chk("crypto_round_plan：窗口起点 = 今天往前 CRYPTO_WINDOW_DAYS-1 天、档位按 UTC 小时轮转",
+        _p0[:2] == (_want_lo, "2026-10-19") and _p0[2] == "5m,30m"
+        and _p1[2] == "15m,4h", f"05:30Z={_p0} 06:30Z={_p1} 期望起点={_want_lo}")
+
+    # ⑬e **容量模型**（2026-10-21 新增；起因见 `CRYPTO_WINDOW_DAYS` 的注释）——
+    #    "小时链声称把每天的原始层落齐"这句话必须能被算术验证：
+    #      日容量 = (预算 / 单请求耗时) × **每天轮数 24**（每轮那 2 档共用一份 kline 预算）
+    #      日需求 = 标的数 × 窗口天数 × **周期总数 8**（每个 (标的,周期) 一个单元）
+    #    要求：日容量 ≥ 日需求。任一侧漂移（窗口变大 / 预算变小 / 加档 / 加标的）即红。
+    #    ⚠️ 需求是"全档"而不是"只算轮转里那 2 档"——24 轮滚完 8 档，一天下来每档都要覆盖一次。
+    _n_freqs = len({f for g in CRYPTO_FREQ_ROTATION for f in g})
+    _cap_per_round = CRYPTO_KLINE_BUDGET_S / CRYPTO_SEC_PER_REQUEST
+    _cap_per_day = _cap_per_round * 24
+    _need_per_day = CRYPTO_SYMBOLS_EST * CRYPTO_WINDOW_DAYS * _n_freqs
+    chk("⑬e 小时链容量模型：日容量 ≥ 日需求（否则原始层永远补不满 ⇒ C3/C7 天天红）",
+        _cap_per_day >= _need_per_day,
+        f"日容量={_cap_per_day:.0f} 单元（每轮 {_cap_per_round:.0f} × 24 轮）vs "
+        f"日需求={_need_per_day} 单元（{CRYPTO_SYMBOLS_EST} 只 × {CRYPTO_WINDOW_DAYS} 天 × "
+        f"{_n_freqs} 档）⇒ 余量 {_cap_per_day / _need_per_day:.2f}×")
 
     # ⑬ crypto 一轮的**节拍预算**：Windows 任务是每 60 分钟一次且 `MultipleInstancesPolicy=IgnoreNew`
     #    ⇒ 任何一轮 > 3600s，**下一小时的触发会被静默丢掉**（不报错、不排队，事后只有"少了一轮"）。

@@ -140,3 +140,5 @@ mech_lock_st_*/
 _ap01_*.csv
 _venvtest2.tmp
 .tmp_build/
+j1_empty_*/
+j2_empty_*/

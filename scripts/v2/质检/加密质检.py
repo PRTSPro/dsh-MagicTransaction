@@ -169,7 +169,7 @@ LAG_LIMIT = {"kline": 3.0, "funding": 9.0, "open_interest": 3.0,
 # ⚠️ 只放宽**阈值**，判据结构与"逐 freq 都要看"的覆盖不变 —— 真停更照样抓得住。
 LAG_LIMIT_FOLLOW_DAILY = 26.0
 for _k in ("kline", "funding", "open_interest", "long_short", "taker_ratio",
-           "kline:15m", "kline:30m"):
+           "kline:15m", "kline:30m", "kline:4h", "kline:8h"):
     LAG_LIMIT[_k] = LAG_LIMIT_FOLLOW_DAILY
 del _k
 
@@ -1824,6 +1824,34 @@ def selftest() -> int:
     # ── 2026-10-21（老板批准的三个口径）各配一条能变红的回归 ─────────────────────────
     import json as _json
     import tempfile as _tf
+
+    def _ledger_rejects() -> bool:
+        """三条坏账本各自必须抛 ValueError；一条好账本必须读得出且豁免生效。"""
+        ok = {"schema": 1, "entries": [
+            {"symbol": "TLMUSDT", "freqs": ["1h"], "lo": "2023-03-01", "hi": "2023-03-29",
+             "reason": "源侧 0 根", "evidence": {"rest_rows": 0}}]}
+        bads = [{"entries": [{"symbol": "T", "freqs": ["1h"], "lo": "2023-03-01",
+                              "hi": "2023-03-02", "evidence": {"x": 1}}]},          # 缺 reason
+                {"entries": [{"symbol": "T", "freqs": ["1h"], "lo": "2023-03-01",
+                              "hi": "2023-03-02", "reason": "r"}]},                 # 缺 evidence
+                {"entries": [{"symbol": "T", "lo": "2023-03-01", "hi": "2023-03-02",
+                              "reason": "r", "evidence": {"x": 1}}]}]               # 缺 freqs
+        with _tf.TemporaryDirectory() as d:
+            p = Path(d) / "ok.json"
+            p.write_text(_json.dumps(ok, ensure_ascii=False), encoding="utf-8")
+            got = load_source_gaps(p)
+            if not got or not gap_exempt(got, "TLMUSDT", "1h", "2023-03-10"):
+                return False
+            for i, b in enumerate(bads):
+                pb = Path(d) / f"bad{i}.json"
+                pb.write_text(_json.dumps(b, ensure_ascii=False), encoding="utf-8")
+                try:
+                    load_source_gaps(pb)
+                except ValueError:
+                    continue
+                return False
+        return True
+
     _sg_entries = [{"symbol": "TLMUSDT", "freqs": ["1h", "8h"], "lo": "2023-03-01",
                     "hi": "2023-03-29", "reason": "源侧 0 根", "evidence": {"rest_rows": 0}}]
     cases += [
@@ -1837,9 +1865,8 @@ def selftest() -> int:
          "命中/周期不符/区间外/标的不符 四态"),
         # ② 账本防滥用：缺 reason 或 evidence 必须抛（不许当静音开关）
         ("C3★ 源侧缺段账本：缺 `reason`/`evidence`/`freqs` 一律**抛错**（判据随即判红）",
-         (lambda: [_raises() for _ in range(1)] and True)()
-         if False else _ledger_rejects(_json, _tf, load_source_gaps, gap_exempt),
-         "缺字段三条各抛一次"),
+         _ledger_rejects(),
+         "缺字段三条各抛一次 + 好账本读得出"),
         # ③ 阈值按"1 天节奏"对齐：任一键 < 26h 就说明又漂回"按粒度给阈值"
         ("C7★ 滞后阈值全部 ≥ 26h（= 数据入库改 23:00 一次性后的节奏；漂回 3h/9h 即红）",
          all(v >= 26.0 for v in LAG_LIMIT.values()),
