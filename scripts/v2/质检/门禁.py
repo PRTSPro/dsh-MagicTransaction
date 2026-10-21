@@ -197,7 +197,9 @@ GATES = [
     # （③ 崩 → ④ build-biz 丢行 100% 被拒 → T5 红）。这类错 `compile()` 查不出（语法合法），
     # T1~T10 也看不到（跑不到那一行），只有真跑到才炸 ⇒ 必须静态拦。
     ("未定义名检查", [str(ROOT / "scripts" / "v2" / "质检" / "未定义名检查.py"),
-                  "--path", r"scripts\v2", "--path", r"apps\strategy"],
+                  # 2026-10-21（审查 D7 顺手）：补 `apps\live` —— 此前它只被「模块级引用顺序」覆盖，
+                  # 未定义名（`NameError` 潜伏型）在实盘侧是盲区。
+                  "--path", r"scripts\v2", "--path", r"apps\strategy", "--path", r"apps\live"],
      str(ROOT), "symtable + 模块级绑定集对照（跳过 import */exec；宿主注入 np/pd 按契约放行）", True),
     # 2026-10-18 新增：**第 50 域「模块级引用顺序」** —— 上一域的**顺序盲区**。
     # 起因（当天实发事故）：`apps\live\config.py` 的三层迁移插入块把
@@ -223,6 +225,20 @@ GATES = [
     ("策略层测试", [str(ROOT / "apps" / "strategy" / "tests" / "run_all.py")],
      str(ROOT / "apps" / "strategy" / "tests"),
      "core/manage/universe/loop/reports/crypto/crypto_xcheck/crypto_manage/ashare_xcheck/backtest", True),
+    # 2026-10-21 新增（审查 D1）：**契约的语义判据原先没有任何门禁触发** ——
+    # 本文件全文 grep `契约校验|策略契约|schemas.json|OrderIntent` = 0 命中；两个脚本是孤岛，
+    # 「CLI 契约」F5 只跑 `--help`（能抓 import/argparse 崩、抓不到语义），`决策转订单.py`
+    # **无任何消费方** ⇒ 规则空转（D5：9 条荒谬负例里 8 条通过）与自证式期望值（D6）没人发现。
+    # 本域 = 契约 42 条正负例 + 对真实 decisions_final 的等价映射抽样（每策略最新 1 个、前 6 文件，~2s）。
+    ("策略契约", [str(ROOT / "scripts" / "v2" / "策略契约" / "契约门禁.py")],
+     str(ROOT / "scripts" / "v2" / "策略契约"),
+     "契约 42 条正负例（值域 D5 / sizing 全空 D6 / 域语义 / 快照恒等式）+ decisions→OrderIntent 抽样（0 文件按失败）", True),
+    # 2026-10-21 新增（审查 D7）：实盘 34 例**没有任何门禁触发器**（门禁对 apps\live 只有静态域），
+    # 默认快档跳过的 10 例里还包含**唯一**的 oracle 对拍。本域跑快档（36 例 / 约 7s，
+    # `LIVE_DATA` 指向临时目录 ⇒ 不碰生产台账）；`--full`（46 例 / 96s）留给夜间/发布前档。
+    ("实盘测试（快档）", [str(ROOT / "apps" / "live" / "tests" / "run_all.py")],
+     str(ROOT / "apps" / "live" / "tests"),
+     "实盘 36 例离线用例（钉版不污染/日历口径时效/逐账本隔离/快照复用/现金约束/回填留痕/as-of 超卖），LIVE_DATA=临时目录", True),
     ("Rust 四环 test", [str(ROOT / "scripts" / "md_tools" / "build.py"), "test", "--release"],
      str(ROOT), "md_tools/sim_train_rs/sim_core/strategy_rs 全量单测", True),
     ("Rust lint 门 clippy", [str(ROOT / "scripts" / "md_tools" / "build.py"), "clippy", "--release"],

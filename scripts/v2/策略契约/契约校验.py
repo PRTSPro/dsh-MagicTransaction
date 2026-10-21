@@ -151,6 +151,19 @@ def _rules_order_intent(o: dict[str, Any], errs: list[str]) -> None:
     w = o.get("weight")
     if w is not None and not (isinstance(w, (int, float)) and 0.0 <= float(w) <= 1.0):
         errs.append(f"order_intent.weight: 必须落在 [0,1]，实际 {w!r}")
+    # ①c **值域守门**（2026-10-21 审查 D5 修复）。修前 schemas.json 对这些字段只有
+    #     `type: number`、没有任何界 ⇒ 实测 9 条荒谬负例里 8 条全部通过
+    #     （`qty=1.5` / `notional=-999999` / `equity=-100` / `cash=1e18+equity=0` …）
+    #     ⇒ 校验器成了摆设（"能红"的判据退化成恒绿）。
+    #     口径：只判**语义上不可能**的值，不替引擎判域规则（域差异仍在下面 ②/④ 与引擎）。
+    if dom in EDGE_DOMAINS and qty is not None:
+        # A股/ETF 的 qty = 整手股数；引擎按 i64 读取（`input.rs`），小数会被**静默截断**
+        if not float(qty).is_integer():
+            errs.append(f"order_intent.qty: {dom} 必须是整数股（引擎按 i64 读取会静默截断），实际 {qty!r}")
+    nt = o.get("notional")
+    if nt is not None and not (isinstance(nt, (int, float)) and float(nt) > 0):
+        # notional = 目标金额；方向由 side 表达，**负数是不可能的**（修前该字段从不被读）
+        errs.append(f"order_intent.notional: 给了就必须 > 0（方向由 side 表达），实际 {nt!r}")
     # ② 域语义：A股/ETF 是买卖边沿，加密/期货是目标方向（见 input.rs / engine_crypto.rs:19-31）
     if dom in EDGE_DOMAINS and intent != "edge":
         errs.append(f"order_intent.intent: domain={dom} 只支持 intent='edge'，实际 {intent!r}")
@@ -173,6 +186,13 @@ def _rules_fill(f: dict[str, Any], errs: list[str]) -> None:
                 errs.append(f"fill.{k}: status='filled' 时必须 > 0，实际 {v!r}")
         if not f.get("fill_ts"):
             errs.append("fill.fill_ts: status='filled' 时必须给成交时刻")
+        # 值域守门（2026-10-21 审查 D5）：成交金额恒 > 0（方向由 side 表达），费用恒 ≥ 0
+        g = f.get("gross")
+        if g is not None and not (isinstance(g, (int, float)) and float(g) > 0):
+            errs.append(f"fill.gross: status='filled' 时必须 > 0（方向由 side 表达），实际 {g!r}")
+        fe = f.get("fee")
+        if fe is not None and not (isinstance(fe, (int, float)) and float(fe) >= 0):
+            errs.append(f"fill.fee: 必须 >= 0（费用是成本，不是收入），实际 {fe!r}")
     elif st == "rejected":
         if not f.get("reject_reason"):
             errs.append("fill.reject_reason: status='rejected' 时必须给拒单原因（否则无法复盘）")
@@ -187,6 +207,21 @@ def _rules_account_snapshot(s: dict[str, Any], errs: list[str]) -> None:
     pos = s.get("positions")
     if not isinstance(pos, list):
         return  # 类型错已在 schema 层报过
+    # 值域守门（2026-10-21 审查 D5）：A股/ETF 无透支、无负权益；持仓股数为整数
+    # （修前这些字段只有 `type: number`，实测 `equity=-100` / `qty=1.5` 全部通过）
+    cash, eq = s.get("cash"), s.get("equity")
+    if dom in EDGE_DOMAINS:
+        if isinstance(cash, (int, float)) and float(cash) < 0:
+            errs.append(f"account_snapshot.cash: {dom} 无透支，禁止负数 {cash}")
+        if isinstance(eq, (int, float)) and float(eq) < 0:
+            errs.append(f"account_snapshot.equity: {dom} 无负权益，禁止负数 {eq}")
+        # 空仓恒等式：没有持仓时权益必须等于现金（修前 `cash=1e18 + equity=0` 能过）
+        if not pos and isinstance(cash, (int, float)) and isinstance(eq, (int, float)):
+            tol = max(1.0, abs(float(cash))) * 1e-9
+            if abs(float(eq) - float(cash)) > tol:
+                errs.append(
+                    f"account_snapshot: positions 为空时 equity 必须等于 cash"
+                    f"（实际 equity={eq!r} cash={cash!r}）")
     seen: set[str] = set()
     for i, p in enumerate(pos):
         if not isinstance(p, dict):
@@ -199,6 +234,9 @@ def _rules_account_snapshot(s: dict[str, Any], errs: list[str]) -> None:
         if dom in EDGE_DOMAINS:
             if isinstance(q, (int, float)) and q < 0:
                 errs.append(f"account_snapshot.positions[{i}].qty: {dom} 无空头，禁止负数 {q}")
+            if isinstance(q, (int, float)) and not float(q).is_integer():
+                errs.append(
+                    f"account_snapshot.positions[{i}].qty: {dom} 必须是整数股，实际 {q!r}")
             if p.get("direction") is not None:
                 errs.append(f"account_snapshot.positions[{i}].direction: {dom} 无方向字段，必须为 null")
         if dom in DIRECTIONAL_DOMAINS:
@@ -294,6 +332,18 @@ SELF_TEST_CASES: list[tuple[str, str, dict[str, Any], bool]] = [
     ("order_intent", "正例·frac=0 显式不开仓", _oi(domain="crypto", intent="target", qty=None, frac=0.0), True),
     ("order_intent", "负例·frac 超界", _oi(qty=None, frac=1.5), False),
     ("order_intent", "正例·weight 目标权重", _oi(qty=None, weight=0.2), True),
+    # 🔴 D6（2026-10-21）：**sizing 四字段全空**必须有正例 —— 这是 P1 全量对拍证伪
+    #    "sizing 至少给一个"时唯一缺的那条钉子。修前 32 条里 0 条覆盖"四字段全空"，
+    #    于是把规则写成「qty/notional/frac/weight 至少给一个」装回去，自检**照样全绿**
+    #    （自证式期望值）。注释保留原委：A股卖出普遍不给数量（= 全部可卖）、
+    #    A股买入不给数量 = 用 cfg.size_fraction ⇒ 四字段全空是**引擎缺省 sizing**，合法。
+    ("order_intent", "正例·sizing 四字段全空（qty/notional/frac/weight 都没给）",
+     _oi(qty=None), True),
+    # 🔴 D5（2026-10-21）：值域负例 —— 下面每一条在修前**都能通过**（校验器空转）
+    ("order_intent", "负例·qty 小数（引擎按 i64 静默截断）",
+     _oi(qty=1.5), False),
+    ("order_intent", "负例·notional 为负（方向由 side 表达）",
+     _oi(qty=None, notional=-999999), False),
     ("order_intent", "负例·weight 越界", _oi(qty=None, weight=1.5), False),
     ("order_intent", "负例·A股用 target", _oi(intent="target"), False),
     ("order_intent", "负例·加密用 edge", _oi(domain="crypto", intent="edge", qty=1), False),
@@ -304,6 +354,9 @@ SELF_TEST_CASES: list[tuple[str, str, dict[str, Any], bool]] = [
     ("fill", "正例·拒单", _fill(status="rejected", qty=None, price=None,
                                fill_ts=None, reject_reason="T+1 可卖不足"), True),
     ("fill", "负例·成交但 qty=0", _fill(qty=0), False),
+    # D5 值域负例（修前全过）
+    ("fill", "负例·成交金额为负（方向由 side 表达）", _fill(gross=-1e9), False),
+    ("fill", "负例·费用为负（费用是成本不是收入）", _fill(fee=-5.0), False),
     ("fill", "负例·成交缺时刻", _fill(fill_ts=None), False),
     ("fill", "负例·拒单无原因", _fill(status="rejected", qty=None, price=None,
                                   fill_ts=None), False),
@@ -324,6 +377,16 @@ SELF_TEST_CASES: list[tuple[str, str, dict[str, Any], bool]] = [
     ("account_snapshot", "负例·加密缺保证金", _acc(
         domain="crypto", positions=[{"ts_code": "BTCUSDT", "qty": 0.1, "direction": "long"}]), False),
     ("account_snapshot", "负例·equity 为 NaN", _acc(equity=float("nan")), False),
+    # D5 值域负例（修前全过：schemas 只有 type:number，没有任何界）
+    ("account_snapshot", "负例·equity 为负", _acc(equity=-100.0), False),
+    ("account_snapshot", "负例·cash 为负（A股无透支）", _acc(cash=-1.0), False),
+    ("account_snapshot", "负例·空仓时 equity≠cash（cash=1e18/equity=0）",
+     _acc(cash=1e18, equity=0.0, positions=[]), False),
+    ("account_snapshot", "负例·持仓 qty 非整数", _acc(
+        positions=[{"ts_code": "600000.SH", "qty": 1.5}]), False),
+    # 正例对照：空仓且 equity==cash 必须**通过**（别把空仓快照一刀切判死）
+    ("account_snapshot", "正例·空仓且 equity==cash", _acc(cash=1000.0, equity=1000.0,
+                                                      positions=[]), True),
 ]
 
 
