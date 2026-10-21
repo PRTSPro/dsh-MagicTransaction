@@ -27,6 +27,12 @@ strategy —— A-data 策略层 CLI（阶段 5：研发循环）
    否则报 "No module named strategy"（2026-09-30 CLI 审计 P2-4 登记）。
 
 用法：
+  模拟盘（★ 第三档：逐日推进 + 账户跨日连续；与回测同一套会计/同一个引擎）
+  python -m strategy paper --strategy <策略文件> --start YYYYMMDD --end YYYYMMDD
+                             --dir <账户目录> [--capital 100000] [--reset] [--json]
+      账户目录即模拟盘状态：cursor.json / account.json / pending.json / state/ / days/<日期>/
+      续跑：不给 --reset 就从上一次 cursor.json 的 last_day 之后接着推进（无新交易日则跳过）
+
   回测（★ 一条命令跑完整管线：数据源 → 信号 → manage 两遍收敛 → 引擎撮合 → 九件套产物）
   python -m strategy backtest --strategy <策略文件>
                               [--pool pool:<池名>[,<池名2>|ts_code ...]]   # 缺省用策略 CONFIG.universe
@@ -238,11 +244,17 @@ def _print_human(cmd: str, data: dict[str, Any]) -> None:
               f"年化({_ad}日) {(p.get('annualized') or 0) * 100:+.2f}%  "
               f"回撤 {(p.get('max_drawdown') or 0) * 100:.2f}%  夏普 {p.get('sharpe')}")
         _sh = w.get("sharpe")
-        print(f"  窗口口径：总收益 {(w.get('total_return') or 0) * 100:+.2f}%  "
-              f"年化(几何,{_ad}日) {(w.get('annualized_geom') or 0) * 100:+.2f}%  "
-              f"夏普 {'—' if _sh is None else _sh}  "
-              f"回撤 {'—' if w.get('max_drawdown') is None else format(-w['max_drawdown'] * 100, '.2f') + '%'}"
-              f"  （{w.get('days')} 个交易日）")
+        # 🔴 `--no-report` 时不落 metrics.json ⇒ 窗口口径（含基准/漏斗）**根本没算**。
+        #    原先这里仍打印 `+0.00% / 夏普 — / (None 个交易日)`，看起来像"回测没赚钱"，
+        #    而实际是"这项没生成"——2026-10-20 实测被误读成回测异常。
+        if not w:
+            print("  窗口口径：未生成（--no-report 不落 metrics.json；要看窗口口径请去掉该旗标）")
+        else:
+            print(f"  窗口口径：总收益 {(w.get('total_return') or 0) * 100:+.2f}%  "
+                  f"年化(几何,{_ad}日) {(w.get('annualized_geom') or 0) * 100:+.2f}%  "
+                  f"夏普 {'—' if _sh is None else _sh}  "
+                  f"回撤 {'—' if w.get('max_drawdown') is None else format(-w['max_drawdown'] * 100, '.2f') + '%'}"
+                  f"  （{w.get('days')} 个交易日）")
         if w.get("diluted_by_engine_scope"):
             print(f"    ⚠ 引擎 perf 在整段 bars（{w.get('engine_scope_days')} 个交易日，含区间前空仓平坦段）上算，"
                   f"短窗口请以窗口口径为准")
@@ -670,6 +682,8 @@ def main(argv: list[str] | None = None) -> int:
             return _stress(argv[1:], cmd, as_json)
         if argv and argv[0] == "snapshot":
             return _snapshot(argv[1:], cmd, as_json)
+        if argv and argv[0] == "paper":
+            return _paper(argv[1:], cmd, as_json)
         if argv and argv[0] == "backtest":
             return _backtest(argv[1:], cmd, as_json)
         if argv and argv[0] == "returns":
@@ -688,6 +702,130 @@ def main(argv: list[str] | None = None) -> int:
 
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+def _paper(args: list[str], cmd: str, as_json: bool) -> int:
+    r"""`paper` 子命令：**模拟盘（第三档）** —— 逐日推进 + 账户跨日连续。
+
+    与 `backtest` 的区别只有一处：**每天只跑一次、账户从磁盘续跑**（同一套会计、同一个引擎）。
+    所以它的终态应当与「同样决策集的一次跑」等价（判据见
+    `工作区\策略层架构调整_20261019\_P6_执行层对拍.py`：实测 ≤0.2% 初始资金）。
+
+    用法：
+        python -m strategy paper --strategy <文件> --start 20260901 --end 20260930 \
+            --capital 100000 --dir <账户目录> [--reset] [--json]
+
+    账户目录（**这就是模拟盘状态**，可备份/续跑）：
+        cursor.json / account.json / pending.json / state/ / days/<date>/
+
+    ⚠️ 准备阶段会先跑一次基准回测（落 `<dir>/_prep`）拿 bars 快照 + entries + ind ——
+       自己重造这三样必然与管线分叉，多花 ~30s 换"同源"是值得的。
+    """
+    from pathlib import Path
+
+    from .pipeline import run_backtest_pipeline
+    from .paper import run_paper
+    from .sources import DEFAULT_DOMAIN, resolve_domain, domain_manage
+    from .loader import load as load_strategy
+
+    strs = {"--strategy": "", "--start": "", "--end": "", "--dir": "", "--exe": ""}
+    nums: dict[str, float] = {}
+    reset = False
+    i = 0
+    while i < len(args):
+        k = args[i]
+        if k in strs:
+            strs[k] = _get(args, k, i)
+            i += 2
+        elif k == "--capital":
+            try:
+                nums[k] = float(_get(args, k, i))
+            except ValueError:
+                raise BadArgs("--capital 须为数字") from None
+            i += 2
+        elif k == "--reset":
+            reset = True
+            i += 1
+        elif k.startswith("-"):
+            raise BadArgs(f"未知参数 {k}")
+        else:
+            raise BadArgs(f"多余的位置参数 {k!r}")
+
+    strategy = strs["--strategy"]
+    if not strategy:
+        raise BadArgs("paper 缺少 --strategy <策略文件路径>")
+    if not os.path.exists(strategy):
+        raise BadArgs(f"策略文件不存在：{strategy}")
+    adir = strs["--dir"]
+    if not adir:
+        raise BadArgs("paper 缺少 --dir <账户目录>（模拟盘状态就存在这里）")
+    start = strs["--start"].replace("-", "")
+    end = strs["--end"].replace("-", "")
+    for _v, _n in ((start, "--start"), (end, "--end")):
+        if not (_v and len(_v) == 8 and _v.isdigit()):
+            raise BadArgs(f"{_n} 须为 8 位日期（YYYYMMDD）")
+        try:
+            datetime.strptime(_v, "%Y%m%d")
+        except ValueError:
+            raise BadArgs(f"{_n} 不是合法日历日：{_v!r}") from None
+    capital = float(nums.get("--capital") or 1e5)
+    exe = strs["--exe"] or STRATEGY_EXE
+
+    adir_p = Path(adir)
+    prep = adir_p / "_prep"
+    if reset:
+        import shutil
+        for _p in (adir_p / "cursor.json", adir_p / "account.json", adir_p / "pending.json"):
+            if _p.exists():
+                _p.unlink()
+        shutil.rmtree(adir_p / "state", ignore_errors=True)
+
+    # ① 准备：一次基准回测（拿 bars / entries / ind，且顺带给出同源对照读数）
+    base = run_backtest_pipeline({
+        "strategy": strategy, "start": start, "end": end,
+        "out_dir": str(prep), "report_root": None, "exe": exe, "capital": capital,
+    })
+    bars = str(prep / "inputs" / "bars.day.parquet")
+    entries = str(prep / "entries.parquet")
+    if not (os.path.exists(bars) and os.path.exists(entries)):
+        raise BadArgs(f"准备阶段没产出 bars/entries（{prep}）—— 该域可能不支持模拟盘")
+    ind_p = prep / "inputs" / "ind.day.parquet"
+    rd = resolve_domain(strategy) or DEFAULT_DOMAIN
+    st = load_strategy(strategy)
+
+    # ② 逐日推进
+    res = run_paper(
+        strategy=strategy, bars=bars, entries_parquet=entries,
+        start=start, end=end, capital=capital, account_dir=str(adir_p), exe=exe,
+        manage_fn=domain_manage(rd) if st.manage is not None else None,
+        strategy_obj=st,
+        ind_path=str(ind_p) if ind_p.exists() else None,
+        resume=not reset,
+    )
+    bs = (base.get("stats") or {})
+    data = {
+        "account_dir": str(adir_p), "days": res.get("days"),
+        "first": res.get("first"), "last": res.get("last"),
+        "trades": res.get("trades"), "cash_final": res.get("cash_final"),
+        "baseline": {"trades": bs.get("trades"), "cash_final": bs.get("cash_final")},
+        "note": ("模拟盘用**真实账户**逐日推进；基准的 manage 在幻想态下调参 ⇒ 两者交易数不同，"
+                 "那个对比不作判据。执行层等价性用 `_P6_执行层对拍.py` 判（≤0.2% 初始资金）。"),
+        "skipped": res.get("skipped", False),
+    }
+    if as_json:
+        print(json.dumps({"schema": 1, "ok": True, "command": "paper", "data": data},
+                         ensure_ascii=False))
+        return 0
+    if data["skipped"]:
+        print(f"无新交易日可推进（{res.get('reason')}）")
+        print(f"账户目录：{adir_p}")
+        return 0
+    print(f"模拟盘推进 {data['days']} 天（{data['first']} ~ {data['last']}）"
+          f"  成交 {data['trades']} 笔  期末现金 {data['cash_final']}")
+    print(f"  同源基准：成交 {data['baseline']['trades']} 笔  "
+          f"期末现金 {data['baseline']['cash_final']}（对比不作判据，理由见 --help）")
+    print(f"  账户目录：{adir_p}（cursor.json / account.json / pending.json / days/）")
+    return 0
 
 
 def _backtest(args: list[str], cmd: str, as_json: bool) -> int:

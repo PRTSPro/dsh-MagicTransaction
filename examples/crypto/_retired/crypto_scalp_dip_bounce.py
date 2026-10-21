@@ -103,6 +103,7 @@ cd E:\A-data\apps
 CONFIG = {
     "name": "crypto_scalp_dip_bounce",
     "freq": "5min",                      # 必须与 bars 粒度一致（crypto:5m → 5min）
+    "bars": "crypto:5m",
     "universe": [
         "crypto:BTCUSDT,ETHUSDT,SOLUSDT,XRPUSDT,DOGEUSDT,ZECUSDT,SUIUSDT,"
         "1000PEPEUSDT,LTCUSDT,AVAXUSDT,ADAUSDT,LINKUSDT,BNBUSDT",

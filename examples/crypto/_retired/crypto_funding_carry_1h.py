@@ -50,6 +50,7 @@ r"""加密 **资金费横截面套利**（crypto_funding_carry_1h，2026-10-07 �
 CONFIG = {
     "name": "crypto_funding_carry_1h",
     "freq": "60min",                     # 必须与 bars 粒度一致（crypto:1h → 60min）
+    "bars": "crypto:1h",
     # 120 只（1h 成交额前 120，最小约 52 万美元/小时）；池 A/B 交替分配（见 POOL_A/POOL_B）
     "universe": [
             "crypto:BTCUSDT,SOLUSDT,DOGEUSDT,SUIUSDT,"

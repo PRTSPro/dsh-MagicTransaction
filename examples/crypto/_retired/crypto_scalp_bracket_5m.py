@@ -152,6 +152,7 @@ r"""加密 5m **括号剥头皮**（crypto_scalp_bracket_5m，2026-10-07）—�
 CONFIG = {
     "name": "crypto_scalp_bracket_5m",
     "freq": "5min",                      # 必须与 bars 粒度一致（crypto:5m → 5min）
+    "bars": "crypto:5m",
     "universe": [
         "crypto:BTCUSDT,ETHUSDT,SOLUSDT,XRPUSDT,DOGEUSDT,ZECUSDT,SUIUSDT,"
         "1000PEPEUSDT,LTCUSDT,AVAXUSDT,ADAUSDT,LINKUSDT,BNBUSDT",

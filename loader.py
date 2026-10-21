@@ -22,8 +22,14 @@ import pandas as pd
 from .errors import BadArgs
 from .universe import validate_universe
 
-# 合法频率（与 sim_train / 指标库口径一致）
-VALID_FREQS = ("1min", "5min", "15min", "30min", "60min", "day")
+# 合法频率。A 股侧与 sim_train / 指标库口径一致（1min/5min/15min/30min/60min/day）；
+# 加密域**额外放行中频族**（2h/4h/6h/8h/12h ⇒ 120min/240min/360min/480min/720min，
+# 1d ⇒ day）—— 加密独立成域、引擎没有 freq 概念，`CONFIG.freq` 只是**声明**，
+# 但声明必须能表达 bars 粒度（见 sources.CRYPTO_SPAN_MINUTES 的放行规则）。
+# 🔴 加密侧新增一项须与 sources.CRYPTO_FREQS / CRYPTO_SPAN_MINUTES / pipeline.CRYPTO_WANT_FREQ
+# 同步，判据 = tests\test_crypto_freq_whitelist.py（任一处漏改即红）。
+VALID_FREQS = ("1min", "5min", "15min", "30min", "60min",
+               "120min", "240min", "360min", "480min", "720min", "day")
 
 #: 分域目录（2026-10-03 用户要求「A 股策略与加密策略的管理要明显分开」）：
 #: `examples\ashare\` = A 股策略、`examples\crypto\` = 加密策略、`examples\fut\` = 期货策略。

@@ -92,6 +92,13 @@ v2 保留官方"不修剪存量"的语义、只把**新建仓的定仓口径**�
 CONFIG = {
     "name": "etf_asset_trend_mw",
     "freq": "day",
+    # 🔴 `bars="etf"`（2026-10-19 补，缺陷修复）：**ETF 标的不在 biz 业务层湖里** ⇒ 缺省
+    # `bars="lake"` 装配出来是 **0 行**，signals 无任何 buy 边沿、直接
+    # `bad_args: 信号未产生任何买入边沿`（实测 3.8s 就退）。同批兄弟策略
+    # `etf_asset_trend` / `etf_risk_parity` 都显式声明了这一个键，本文件漏了
+    # （2026-10-11 的产物能跑，是因为当时 ETF 走的是另一条装配路径）。
+    # 事实层路径 = `D:\A-data\fact\etf\etf_day\<年>.parquet`（12 个年度文件）。
+    "bars": "etf",
     "universe": ["pool:etf_asset"],
     "universe_mode": "daily",
     # 目标金额口径的**权益反馈轮**（2026-10-11）：声明后管线先跑一轮取实际权益、再跑一轮按

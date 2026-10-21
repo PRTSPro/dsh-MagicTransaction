@@ -27,13 +27,24 @@ import hashlib
 import json
 import os
 import re
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import duckdb
 
 from . import dblink
 from .errors import BadArgs
+
+import sys
+# --- 2026-10-17 三层架构迁移：事实层(D:\A-data\fact)/原始层(D:\A-data\raw) 单一来源 ---
+# ⚠️ 这个头**自足**（不依赖本文件已导入什么）：早期版本用裸 `sys`/`Path`，
+#    碰上 `import sys as _sys_enc` 或只有 `pathlib.Path` 的文件就没绑定 ⇒ NameError，
+#    而它只在**真跑/被 import 时**才炸（实测 t5_业务层 拖垮 run_all ⇒ T1~T10 全不可用）。
+import sys as _sys_p
+import pathlib as _pl_p
+_sys_p.path.insert(0, str(_pl_p.Path(__file__).resolve().parents[2] / "scripts" / "v2"))
+from 路径 import RAW_ROOT, FACT_ROOT  # noqa: E402
 
 # 2026-10-01 全项目 review 清理：回测冻结库 ducklake_bt 已于 2026-09-29 退役删除，
 # `dblink.bt_spec/attach_bt` 两个函数**已不存在**（原注释为悬空引用，勿再照它去找函数）。
@@ -273,7 +284,16 @@ def materialize_intraday(seeds, spec: str, out_dir: Path, *,
 #       而不是"忘了填"，避免以后有人看到 NULL 去猜。
 # ---------------------------------------------------------------------------
 
-CRYPTO_FREQS = ("1d", "1h", "1m", "5m", "15m", "30m")
+#: 加密 bars 可用周期（**升序**，与源侧 `_cryptosrc.BINANCE_INTERVALS` 同序）。
+#: 放行范围 = **源侧原生周期 ∩ 现行 `CONFIG.freq` 词汇可无损表达的周期**
+#: （`<跨度分钟>min`，1d 记 `day`；规则正本 = 下面的 `crypto_config_freq`）。
+#: 故源侧虽还支持 `3m`/`3d`/`1w`/`1M`，这里**刻意不放行**：`3min` 不在 loader 与
+#: sim_train/指标库共用的词表里，后三者没有固定分钟跨度（`1M` 随月 28~31 天）⇒
+#: `CONFIG.freq` 无从表达，硬放行只会把错误推迟成"时间对不上"（比报错难查得多）。
+#: 🔴 本表与 `CRYPTO_SPAN_MINUTES` / `loader.VALID_FREQS` / `pipeline.CRYPTO_WANT_FREQ`
+#: 是**四处必须同步**的声明；判据 = `tests\\test_crypto_freq_whitelist.py`
+#: （任一处漏改即红 —— 本仓有"产线改口径、判据只改一半"的前科）。
+CRYPTO_FREQS = ("1m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "8h", "12h", "1d")
 CRYPTO_DEFAULT_FREQ = "1d"
 CRYPTO_SPEC_MSG = ('bars="crypto[:<freq>]"（freq ∈ ' + "/".join(CRYPTO_FREQS) +
                    f'，缺省 {CRYPTO_DEFAULT_FREQ}）')
@@ -345,8 +365,28 @@ def crypto_freq(spec: Any) -> str:
 
 #: 加密源**固定名派生列**（`funding_<N>d` 由正则另行匹配）
 CRYPTO_OPT_COLS = ("funding_last", "funding_n", "age_bars", "qv_pct")
-#: 各周期一个 bar 的跨度（分钟）—— `cut = ts + 跨度` 的唯一正本
-CRYPTO_SPAN_MINUTES = {"1d": 1440, "1h": 60, "30m": 30, "15m": 15, "5m": 5, "1m": 1}
+#: 各周期一个 bar 的跨度（分钟）—— `cut = ts + 跨度`（派生资金费列）、
+#: `CONFIG.freq` 名、以及"哪个周期被放行"的**唯一正本**。
+#: 🔴 键集必须与 `CRYPTO_FREQS` 逐键相等（判据同下）；值与源侧 `_cryptosrc.INTERVAL_MS`
+#: 必须对得上（4h ⇒ 240，判据里按 `INTERVAL_MS // 60000` 逐个核 —— 源侧改周期语义时这里会红）。
+CRYPTO_SPAN_MINUTES = {"1m": 1, "5m": 5, "15m": 15, "30m": 30, "1h": 60,
+                       "2h": 120, "4h": 240, "6h": 360, "8h": 480, "12h": 720,
+                       "1d": 1440}
+
+
+def crypto_config_freq(freq: str) -> str:
+    """bars 周期 → 对应的 `CONFIG.freq` 名（守卫②的比对基准）。
+
+    **规则单一来源**：`day` ⇔ 跨度 1440 分钟，其余一律 `<跨度分钟>min`
+    ⇒ 这张映射由跨度派生，不另立手抄表；`pipeline.CRYPTO_WANT_FREQ` 必须与它**逐键相等**
+    （判据 `tests\\test_crypto_freq_whitelist.py`，漏一处即红）。
+    """
+    span = CRYPTO_SPAN_MINUTES.get(str(freq))
+    if span is None:
+        raise BadArgs(f"加密 bars 周期 {freq!r} 没有跨度定义"
+                      f"（CRYPTO_SPAN_MINUTES 与 CRYPTO_FREQS 漂移）：可用 "
+                      f"{'/'.join(CRYPTO_FREQS)}")
+    return "day" if span == 1440 else f"{span}min"
 #: `funding_<N>d` 的 N 上限（防呆：别把 1e6 天塞进 SQL）
 CRYPTO_FUND_MAX_DAYS = 60
 #: `qv_pct` 的滚动窗口（根）—— 20 根均成交额
@@ -552,9 +592,24 @@ def materialize_funding_crypto(out_dir: Path, codes: list, *,
     r"""把 `ducklake_crypto.funding` 按引擎契约导出到 `<out_dir>/inputs/funding.parquet`。
 
     - 只导 `codes` 里的标的（引擎的覆盖性检查按 decisions 的标的做，多导没用还慢）；
-    - **丢掉非法行**（`funding_rate`/`mark_price` 非有限、`mark_price <= 0`）——
+    - **丢掉非法行**（`funding_rate` 非有限、`mark_price` 存在但非有限/<=0）——
       引擎对这类值 `rejected` 拒跑，而它们是**源侧脏数据**（不是本策略的问题）：
       丢掉的行数记进 meta 的 `dropped_bad_rows`，**不静默**；
+    - 🔴 **`mark_price` 缺失时用「同标的上一条 bar 的 `open`」兜底**（2026-10-16 首版，2026-10-20 修）：
+      Binance 官方月度归档 `fundingRate` CSV **只有 3 列**（`calc_time,
+      funding_interval_hours, last_funding_rate`）⇒ 归档补进来的行 `mark_price` 天然为 NULL，
+      而引擎**必须**要有标记价才能算费（`payment = size × mark_price × rate`，见
+      `sim_core::pf_crypto::apply_funding`）⇒ 不兜底这些行会被整行丢弃。
+      **口径边界（2026-10-20 对抗式复核后改写，别按旧叙述理解）**：
+        · 本轮**主通路**是真标记价 —— 由 `scripts\\v2\\落地\\加密归档源.py --datasets mark_price`
+          从归档 `markPriceKlines/1h` 补进 `crypto.funding.mark_price`（与 REST `markPrice` 对拍
+          中位相对差 0）。兜底只是**最后一道网**。
+        · 兜底用**上一根 bar 的 `open`**（旧版用 `close`）—— 旧版对 1d bar 等于取**当天收盘价**，
+          而 08:00/16:00 结算的资金费会用到 23:59 的价格 = **成本侧前视**。改 `open` 后严格向后看。
+        · 兜底**依赖本策略 bar 周期**的 K 线覆盖：实测同一批标的里 **1d/5m 不丢行、1h 丢 27.7%、
+          1m 丢 71.5%**（bar 都没有 ⇒ 那一行仍被丢，计入 `dropped_bad_rows`）。
+        · 用了多少行**分开报**：`mark_missing_rows`（库内缺标记价的行数）vs
+          `mark_filled_rows`（其中真被兜底顶上并留在导出里的行数）。
     - 空表即 bad_args（fail-closed：宁可不跑，也别让引擎静默按 0 费率计成本）。
     """
     from . import dblink
@@ -572,12 +627,30 @@ def materialize_funding_crypto(out_dir: Path, codes: list, *,
         dblink.attach_crypto(con)
         con.execute(f"""
         COPY (
-          SELECT symbol, funding_time, funding_rate::DOUBLE AS funding_rate,
-                 mark_price::DOUBLE AS mark_price
-          FROM crypto.funding
-          WHERE symbol IN ({sym_lit})
-            AND funding_rate IS NOT NULL AND isfinite(funding_rate)
-            AND mark_price IS NOT NULL AND isfinite(mark_price) AND mark_price > 0
+          WITH f AS (
+            SELECT symbol, funding_time, funding_rate::DOUBLE AS funding_rate,
+                   mark_price::DOUBLE AS mark_price
+            FROM crypto.funding
+            WHERE symbol IN ({sym_lit}) AND funding_rate IS NOT NULL
+              AND isfinite(funding_rate)
+          ), b AS (
+            SELECT symbol, ts, open::DOUBLE AS bopen
+            FROM crypto.kline
+            WHERE freq = {_q(freq)} AND symbol IN ({sym_lit})
+              AND ts >= (SELECT min(funding_time) FROM f) - INTERVAL '7 days'
+          ), j AS (
+            SELECT f.symbol, f.funding_time, f.funding_rate,
+                   CASE WHEN f.mark_price IS NOT NULL AND isfinite(f.mark_price)
+                             AND f.mark_price > 0
+                        THEN f.mark_price ELSE b.bopen END AS mark_price,
+                   (f.mark_price IS NULL OR NOT isfinite(f.mark_price)
+                    OR f.mark_price <= 0) AS filled
+            FROM f ASOF LEFT JOIN b
+              ON f.symbol = b.symbol AND f.funding_time >= b.ts
+          )
+          SELECT symbol, funding_time, funding_rate, mark_price
+          FROM j
+          WHERE mark_price IS NOT NULL AND isfinite(mark_price) AND mark_price > 0
           ORDER BY symbol, funding_time
         ) TO {_q(out)} (FORMAT PARQUET)
         """)
@@ -586,6 +659,19 @@ def materialize_funding_crypto(out_dir: Path, codes: list, *,
             f"max(funding_time)::VARCHAR FROM read_parquet({_q(out)})").fetchone()
         tot = con.execute(
             f"SELECT count(*) FROM crypto.funding WHERE symbol IN ({sym_lit})").fetchone()[0]
+        n_fill = con.execute(
+            f"SELECT count(*) FROM crypto.funding WHERE symbol IN ({sym_lit}) "
+            f"AND funding_rate IS NOT NULL AND isfinite(funding_rate) "
+            f"AND (mark_price IS NULL OR NOT isfinite(mark_price) OR mark_price <= 0)"
+        ).fetchone()[0]
+        # 真正**用兜底顶上并留在导出里**的行数（不是"有多少行缺标记价"）。
+        # 🔴 2026-10-20 对抗式复核指出：旧写法把"连 bar 都没有、最终被丢掉"的行也算成 filled
+        #    （BTC+ME 样本 4,434 行）⇒ 报"补了多少"时虚高。这里直接按导出产物反算。
+        n_filled_kept = con.execute(
+            f"SELECT count(*) FROM read_parquet({_q(out)}) o "
+            f"JOIN crypto.funding f ON f.symbol = o.symbol AND f.funding_time = o.funding_time "
+            f"WHERE f.mark_price IS NULL OR NOT isfinite(f.mark_price) OR f.mark_price <= 0"
+        ).fetchone()[0]
     finally:
         con.close()
     if not n:
@@ -594,7 +680,12 @@ def materialize_funding_crypto(out_dir: Path, codes: list, *,
             f"检查标的拼写；或先跑 `加密日更.py --datasets funding`（`md_tools crypto status`）。")
     meta = {"source": "crypto.funding", "rows": int(n), "codes": int(nc),
             "time_min": mn, "time_max": mx, "freq_of_bars": freq,
-            "dropped_bad_rows": int(tot) - int(n), "path": out, "sha256": _sha256(out)}
+            "dropped_bad_rows": int(tot) - int(n), "path": out, "sha256": _sha256(out),
+            # `mark_missing_rows` = 库内缺标记价的行数（口径分母）；
+            # `mark_filled_rows` = 其中**真用兜底顶上并留在导出里**的行数（不是同一个数！）
+            "mark_missing_rows": int(n_fill),
+            "mark_filled_rows": int(n_filled_kept),
+            "mark_fill_rule": f"同标的上一根 {freq} bar 的**开盘价 open**（严格向后看，不引入前视）"}
     (dest / "funding.source.json").write_text(
         json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
     return out, meta
@@ -1452,7 +1543,7 @@ def materialize_bars_lake(strat, out_dir: Path, *,
 
 # ---------------------------------------------------------------- etf：ETF 事实层双视图（2026-10-10）
 
-_ETF_DAY = Path(r"E:\A-data\parquet_v2\etf\etf_day")
+_ETF_DAY = FACT_ROOT / "etf" / "etf_day"
 
 
 def is_etf_spec(spec) -> bool:
@@ -1578,3 +1669,318 @@ def materialize_bars_etf(strat, out_dir: Path, *,
     (dest / f"bars.{freq}.source.json").write_text(
         json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
     return out, meta
+
+# ===========================================================================
+# 资产域注册表（DOMAINS）—— 2026-10-18「域分派收成一张表」task-3 阶段 1
+# ===========================================================================
+# 为什么要有这张表（实测代价，正本 = 工作区\架构审查_20261018\队友产出\audit-strategy_boundaries.md §2.3）：
+#   新增一个资产域此前要动 **10 个文件 / ~38 处分支** —— `pipeline.py` 一家就有
+#   5 路数据源 `if/elif`（:535/654/710/723/747）+ 3 路 manage `if/elif`（:1024/1046/1066）
+#   + 9 处 `market ==` 字面链；而 `apps\live\feeds.py:197-205` **又复制了一份三路分派**
+#   ⇒ 两份必须手工同步，且**没有任何判据**保证同步。
+#
+# 本表 = **域知识的单一来源**：判域 / 物化 / 频率解析 / 年化天数 / 日结偏移 / 拒单列名 /
+# 成交口径 / 成本模型 / 试跑开仓口径 / manage 入口，全部一行声明。管线与实盘侧一律**查表**。
+#
+# ⚠️ **阶段 1 只加表，不改任何既有分派路径**：旧分支原样保留，由
+#   `tests\test_domains_registry.py` 的一致性判据证明「查表结果 == 旧分支结果」。
+#   阶段 2/3 才把 pipeline / live.feeds 改成查表，且以**四域逐位对拍**为硬判据。
+#
+# ⚠️ 字段取值**不是设计意图的重新表述，而是既有行为的逐项抄录**（抄错 ⇒ 对拍红）。
+#   每个字段都注明了"对应原来哪一行、为什么是这个值"。**改动本表 = 改域语义**，
+#   必须走对拍（`对拍规范.md` §1「口径/语义变更」行），不许"看着对"就改。
+#
+# 新增一个域的最小动作（阶段 2/3 落地后的目标）：
+#   ① `sources` 里写物化函数；② 有 manage 的写 `managed_<域>`；③ **本表加一行**；
+#   ④ `apps\live` 侧水位/门禁；⑤ 引擎侧（Rust，`--market` 分支）。 —— 管线自身零改动。
+
+#: `DomainSpec.market` 的合法取值（引擎 `--market` 的取值域 + 报告语义域）。
+#: ⚠️ **不是每个域一个 market**：ETF 走 A 股引擎与 A 股 manage，`market` 就是 `"ashare"`
+#: （`pipeline.py` 的 etf 分支**刻意不设 `market`** —— 它不是"第三个市场"，只是另一条数据源）。
+DOMAIN_MARKETS = ("ashare", "crypto", "fut")
+
+
+@dataclass(frozen=True)
+class DomainSpec:
+    """一个资产域的全部声明（字段语义见各注释；取值 = 既有行为的抄录）。
+
+    ⚠️ 本类是**冻结**的（`frozen=True`）：域知识是声明，不是可变的运行时状态。
+    """
+
+    #: 域键（`DOMAINS` 的键；也是 `live` 侧水位/门禁按域分派的键）。
+    key: str
+    #: **判域函数**：`bars` 源 spec（str）→ 是否属于本域。正本 = 本文件里的 `is_*_spec`。
+    #: 🔴 各域判定**刻意不重叠**（`crypto:`/`fut:`/`etf`/`lake` 前缀互斥），见一致性判据 ①。
+    detect: Callable[[Any], bool]
+    #: **物化函数**：`materialize_bars_*(strat, out_dir, *, period, ...) -> (bars_path, meta)`。
+    #: 签名不统一（加密吃 `freq`、期货吃 `freq`+`codes`、A 股/ETF 吃 `universe_mode`）
+    #: ⇒ 调用侧按 `freq_of` 是否为 None 分两族传参；**不强行统一签名**（统一 = 改行为）。
+    #: `retired` 的域（kline）为 None —— 判定保留、入口 fail-fast。
+    materialize: Callable[..., Any] | None = None
+    #: **频率解析**：spec → 粒度（`crypto_freq` / `fut_freq`）。A 股/ETF 无频率后缀 ⇒ None。
+    freq_of: Callable[[Any], str] | None = None
+    #: 引擎/报告语义市场 ∈ `DOMAIN_MARKETS`。它决定 `--market` 旗标、报告的年化与基准口径、
+    #: 以及 `_run_exe` 里 `--defer-max` 的注入与否（A 股专属旗标）。ETF = `"ashare"`。
+    market: str = "ashare"
+    #: **年化天数**（兜底值）。引擎自报的 `perf.annual_days` 是唯一权威（`reports.py:530`），
+    #: 本字段是引擎缺该键时的回落值 + 声明层单一来源。实测（四域 baseline 产物
+    #: `perf.annual_days`）：A 股 244 / 加密 365 / 期货 244 / ETF 244。
+    annual_days: int = 244
+    #: **日结决策偏移秒数**（`managed.merge` / `_mgr_time_keys` 用，见 `managed._to_td_scalar`）：
+    #: 纯日期串的 manage 决策补到"收盘确认时刻"，否则引擎在当日 00:00 成交 = 前视。
+    #: A 股/ETF = 15:00（`ASHARE_DAY_OFFSET_S`，既有缺省）；加密 = 23:59:59（7×24 无收盘）。
+    #: ⚠️ 期货 = **15:00，但对该域不生效**（期货决策一律带完整时刻 ⇒ 永不进补偏移分支）；
+    #: 这里抄的是 pipeline 的既有取值（它从不给期货改 `_day_off_s`），不改 = 逐位不变。
+    day_offset_s: float = 15 * 3600
+    #: 本域决策是否**必须**带完整时刻（含时钟）。期货 True：收市时刻随品种/日夜盘变化，
+    #: **没有固定 offset 可用** ⇒ 管线对纯日期决策 fail-closed（`pipeline.py` 的 `_bad_t` 守卫）。
+    require_full_time: bool = False
+    #: **拒单行的标的列名**（`pipeline._rej_code`）：A 股/ETF 引擎写 `ts_code`，
+    #: 加密/期货引擎写 `symbol`（正本 = `apps\strategy_rs\src\main.rs` 的三处 rejects_json）。
+    reject_code_key: str = "ts_code"
+    #: 引擎 `allow_short`（目标方向协议：`sell` = 目标持空）。A 股/ETF 单向 ⇒ False。
+    #: 正本写法 = pipeline 的两处 `allow_short=(market in ("crypto","fut"))`（:843/:944）。
+    allow_short: bool = False
+    #: **成本模型族**（三套刻意独立、不通用）：`ashare`（佣金/印花/滑点）/ `crypto`
+    #: （taker/maker/滑点/资金费）/ `fut`（规格表：乘数/tick/保证金率/三档手续费）。
+    #: 用于 `pl["fees"]` 的 A 股专属守卫（`pipeline.py:526`）。
+    costs_model: str = "ashare"
+    #: 成本模型错配时的**修法提示**（原 `pipeline.py:527-531` 的报错文案，逐字抄录）。
+    costs_hint: str = ""
+    #: `sell_fill` 缺省（A 股/ETF = `"close"`：买 T+1 开盘 / 卖触发日收盘）。
+    #: 加密/期货 = None（引擎不吃该旗标，注入即 fail-closed）。
+    default_sell_fill: str | None = "close"
+    #: `fill_mode` 缺省覆盖（加密/期货 = `"next_open"`：7×24 与无集合竞价 ⇒ 次根开盘更贴近真实；
+    #: 且 `crypto_momentum.py` 自己的注释就写「成交错位由引擎承担」）。None = 不覆盖上层缺省。
+    default_fill_mode: str | None = None
+    #: manage 存在且调用侧未给 ind 时，本域是否**内建 ind 快照**（A 股/ETF 走 `materialize_ind_lake`）。
+    #: 正本 = pipeline 两处 `not pl.get("ind") and strat.manage is not None and market == "ashare"`
+    #: （显式 parquet 源路径下也不内建 —— 那两处只在 lake/etf 分支里）。
+    ind_snapshot: bool = True
+    #: 公司行为事件表的**缺省路径**（`--xdxr`）。ETF = `parquet_v2/etf/etf_ca.parquet`
+    #: （2026-10-11 起缺省挂载；不挂时 8 只 ETF 组合 10.7 年少算约 130pct）。
+    #: None = 不注入 ⇒ 引擎用自己缺省（A 股引擎缺省目录 `fact\xdxr`；加密/期货无此概念）。
+    ca_events: Path | None = None
+    #: 试跑（pass 1）**开仓类决策的判定口径**：True = 按 `note == "sig:open"`（双向域必须，
+    #: 否则空头全丢）；False = 按 `action == "buy"`（单向域既有口径）。
+    #: ⚠️ 期货**刻意是 False** —— 期货虽同为目标方向协议，但 pipeline 既有行为就是走 `buy` 分支；
+    #: 改成 True 属**语义变更**（试跑锚点集会变 ⇒ 决策集变），须单独走对拍，不在本轮范围。
+    trial_entry_by_note: bool = False
+    #: 引擎是否吃 `--defer-max`（"推迟成交上限"，配合涨跌停/停牌）—— **A 股专属旗标**，
+    #: 异域注入即引擎 fail-closed（bad_args）。正本 = pipeline `_run_exe` 的
+    #: `_mkt not in ("crypto","fut")`（2026-10-18 改为查本字段）。
+    supports_defer_max: bool = True
+    #: 本域**禁止** `bars_intraday`（分钟成交快照）时的报错文案（空串 = 允许）。
+    #: 正本 = pipeline 的 `if market == "crypto": ... raise BadArgs('加密回测不支持 bars_intraday…')`。
+    forbids_intraday_msg: str = ""
+    #: 本域**禁止** `universe_mode="daily"`（逐日成分列）时的报错文案（空串 = 允许）。
+    forbids_universe_daily_msg: str = ""
+    #: 锚点式 manage 的**参数键名**（按序取第一个非空）：加密 `("crypto_anchor",)`；
+    #: 期货 `("fut_anchor","crypto_anchor")`（既有行为就是两者都认）。空元组 = 非锚点式。
+    anchor_pl_keys: tuple[str, ...] = ()
+    #: `pl["manage_state_mode"]=="prev"` 是否对本域生效（False = 该域用自己的锚点机制，
+    #: 正本 = pipeline 的 `market != "crypto" and _st_mode == "prev"`）。
+    manage_state_mode_applies: bool = True
+    #: manage 入口：`"<模块名>:<函数名>"`（**字符串延迟解析**，见 `domain_manage`）。
+    #: 为什么用字符串：`managed_crypto` / `managed_fut` 在 pipeline 里本就是**函数内延迟 import**
+    #: （避免 `sources` ← `managed*` 的导入环与导入税），注册表若直接持有函数对象就得在
+    #: 模块级 import 它们 ⇒ 把环引入脚本层。字符串 + 运行时解析 = 保留既有导入时机。
+    manage_ref: str | None = None
+    #: 本域已退役时的 fail-fast 文案（kline：判定保留、入口拒绝）。None = 在用域。
+    retired_msg: str | None = None
+    #: 退役域在**分钟快照**入口的 fail-fast 文案（kline 有两套文案，见 `pipeline.py:763`）。
+    retired_intraday_msg: str | None = None
+    #: **本域的缺省 spec**：调用侧完全没声明数据源时要用的源名（A 股 = `"lake"`）。
+    #: None = 本域**没有**缺省源（必须显式声明才可能落到本域）—— 只有缺省域该有值。
+    spec_default: str | None = None
+    #: 一句话说明（人读；也是"这一行代表什么"的落点）。
+    note: str = ""
+
+
+#: 域分派顺序 = **既有 if/elif 链的顺序**（`pipeline.py` 数据源分派：
+#: crypto → fut → etf → lake → kline）。各域判定互斥，顺序在语义上不影响结果，
+#: 但**保留原顺序**是为了让"查表"与"旧分支"在最坏情况下也走同一条路（对拍的可解释性）。
+#: `kline` 列在末位：它是**已退役的域**（判定保留、入口 fail-fast），不是在用数据源。
+DOMAIN_ORDER = ("crypto", "fut", "etf", "ashare", "kline")
+
+#: 域注册表 —— **加一个域 = 加一行**。字段语义见 `DomainSpec`，取值 = 既有行为逐项抄录。
+DOMAINS: dict[str, DomainSpec] = {
+    # ---------------- A 股（业务层 lake 双视图；默认域） ----------------
+    "ashare": DomainSpec(
+        key="ashare",
+        detect=is_lake_spec,
+        materialize=materialize_bars_lake,
+        freq_of=None,
+        market="ashare",
+        annual_days=244,                      # 实测 perf.annual_days=244（reports 回落 244）
+        day_offset_s=15 * 3600,
+        require_full_time=False,
+        reject_code_key="ts_code",            # main.rs:970 的 rejects_json
+        allow_short=False,
+        costs_model="ashare",
+        costs_hint="",
+        default_sell_fill="close",
+        default_fill_mode=None,               # 不覆盖上层（引擎/CLI 缺省 next_open）
+        ind_snapshot=True,
+        ca_events=None,                       # 引擎缺省目录 fact\xdxr
+        trial_entry_by_note=False,
+        spec_default="lake",                  # 调用侧没声明 bars 时的缺省源（唯一有缺省源的域）
+        manage_ref="managed:run_manage",
+        note="业务层 day_adj × raw_adj_factor 双视图（后复权信号 / 原始价撮合）；池 + fin_sql + 指标 + 除权除息会计",
+    ),
+    # ---------------- 加密（独立域：UTC naive / 7×24 / 无复权 / 可做空） ----------------
+    "crypto": DomainSpec(
+        key="crypto",
+        detect=is_crypto_spec,
+        materialize=materialize_bars_crypto,
+        freq_of=crypto_freq,
+        market="crypto",
+        annual_days=365,                      # 实测 perf.annual_days=365（7×24）
+        day_offset_s=23 * 3600 + 59 * 60 + 59,   # 当日末刻：7×24 无收盘，补 15:00 会前视 ≤8h
+        require_full_time=False,
+        reject_code_key="symbol",             # main.rs:1196 的 rejects_json
+        allow_short=True,                     # 目标方向协议（sell = 目标持空）
+        costs_model="crypto",
+        costs_hint=('pl["fees"] 是 **A 股**成本覆盖；加密域用 pl["taker_rate"]/["maker_rate"]/'
+                    '["slippage"] + pl["exit_fill"]，期货域用**规格表**'
+                    '（`--specs`：乘数/tick/保证金率/三档手续费）—— 三套成本模型刻意独立，不通用'),
+        default_sell_fill=None,               # 引擎 fail-closed：--sell-fill 是 A 股专属旗标
+        default_fill_mode="next_open",        # 7×24 无收盘竞价：次根开盘更贴近真实成交
+        ind_snapshot=False,                   # 不走 A 股池/fin_sql/指标
+        ca_events=None,                       # 无复权 ⇒ 无公司行为
+        trial_entry_by_note=True,             # 只按 action=='buy' 会漏掉全部空头
+        supports_defer_max=False,             # A 股专属旗标，加密引擎 fail-closed
+        forbids_intraday_msg=('加密回测不支持 bars_intraday（A 股分钟物化路径）：'
+                              '加密粒度直接写在 bars 里，如 bars="crypto:1h"'),
+        forbids_universe_daily_msg=('加密回测不支持 universe_mode="daily"（A 股池逐日成分）：'
+                                    '标的用 CONFIG.crypto_symbols 显式声明'),
+        anchor_pl_keys=("crypto_anchor",),    # 锚点式 manage（只有加密轨迹有这一个键）
+        manage_state_mode_applies=False,      # 加密用 crypto_anchor，不看 manage_state_mode
+        manage_ref="managed_crypto:run_manage_crypto",
+        note="crypto.kline 快照；恒等双视图（adj_factor=1.0）；资金费/杠杆/清算；双向目标方向协议",
+    ),
+    # ---------------- 期货（独立域：trading_day 夜盘归次日 / 规格表 / 可做空） ----------------
+    "fut": DomainSpec(
+        key="fut",
+        detect=is_fut_spec,
+        materialize=materialize_bars_fut,
+        freq_of=fut_freq,
+        market="fut",
+        annual_days=244,                      # main.rs:1462 metrics_with_days(..., 244.0)
+        day_offset_s=15 * 3600,               # ⚠️ 抄录入既有取值；期货决策一律带时刻 ⇒ 不生效
+        require_full_time=True,               # 收市时刻随品种/日夜盘变 ⇒ 无固定 offset，纯日期 fail-closed
+        reject_code_key="symbol",             # main.rs:1500+ 的 rejects_json（FutReject.symbol）
+        allow_short=True,
+        costs_model="fut",
+        costs_hint=('pl["fees"] 是 **A 股**成本覆盖；加密域用 pl["taker_rate"]/["maker_rate"]/'
+                    '["slippage"] + pl["exit_fill"]，期货域用**规格表**'
+                    '（`--specs`：乘数/tick/保证金率/三档手续费）—— 三套成本模型刻意独立，不通用'),
+        default_sell_fill=None,
+        default_fill_mode="next_open",        # 无收盘集合竞价
+        ind_snapshot=False,
+        ca_events=None,
+        trial_entry_by_note=False,            # ⚠️ 既有行为就是 buy 分支（见字段注释）
+        supports_defer_max=False,             # A 股专属旗标（期货无涨跌停/停牌推迟概念）
+        anchor_pl_keys=("fut_anchor", "crypto_anchor"),   # 既有写法认两个键
+        manage_ref="managed_fut:run_manage_fut",
+        note="ducklake_fut；bars 带 trading_day + in_universe + 独立 specs.parquet；整手/保证金/三档手续费/换月",
+    ),
+    # ---------------- ETF（ETF 事实层；**不是第三个市场** —— 走 A 股引擎与 A 股 manage） ----------------
+    "etf": DomainSpec(
+        key="etf",
+        detect=is_etf_spec,
+        materialize=materialize_bars_etf,
+        freq_of=None,
+        market="ashare",                      # 关键：ETF 复用 A 股引擎/ctx/manage，列契约与 lake2 逐列相同
+        annual_days=244,
+        day_offset_s=15 * 3600,
+        require_full_time=False,
+        reject_code_key="ts_code",            # 与 A 股同一引擎 ⇒ 同一 rejects 契约
+        allow_short=False,
+        costs_model="ashare",                 # A 股成本四件套对 ETF 同样适用
+        costs_hint="",
+        default_sell_fill="close",
+        default_fill_mode=None,
+        ind_snapshot=True,                    # 走 materialize_ind_lake（fin_sql = etf_ind.sql）
+        ca_events=FACT_ROOT / "etf" / "etf_ca.parquet",   # 未挂时 8 只组合 10.7 年少算约 130pct
+        trial_entry_by_note=False,
+        manage_ref="managed:run_manage",
+        note="parquet_v2/etf 双视图（CHESHI 迁移 + 腾讯日更）；仅支持 freq=day；逐日成分 in_universe",
+    ),
+    # ---------------- kline（**已退役的域**：判定保留、入口 fail-fast） ----------------
+    "kline": DomainSpec(
+        key="kline",
+        detect=is_kline_spec,
+        materialize=None,
+        freq_of=None,
+        market="ashare",
+        day_offset_s=15 * 3600,
+        retired_msg=KLINE_RETIRED_MSG,
+        retired_intraday_msg=INTRADAY_KLINE_RETIRED_MSG,
+        note="冻结库 ducklake_bt 已退役（2026-09-29）：判定函数保留，入口一律 bad_args fail-fast",
+    ),
+}
+
+
+#: **缺省域键**：显式 parquet 快照路径 / 引擎未回显 market / 无域上下文 ⇒ 一律按该域口径。
+#: 为什么不是"第一行"：缺省是**语义选择**（A 股是主域），不是表内顺序的副产物 —— 显式命名。
+DEFAULT_DOMAIN_KEY = "ashare"
+#: 缺省域声明（同上）—— 调用侧 `DOMAINS[DEFAULT_DOMAIN_KEY]` 或直接用本常量。
+DEFAULT_DOMAIN: DomainSpec = DOMAINS[DEFAULT_DOMAIN_KEY]
+
+
+def resolve_domain(spec: Any) -> DomainSpec | None:
+    """`bars` 源 spec → 域声明；**无法判定返回 None**（= 显式 parquet 快照路径，既有行为透传）。
+
+    语义 = **既有 `if/elif` 链的等价物**（`pipeline.py:535/654/710/723/747`）：
+    `is_crypto_spec → is_fut_spec → is_etf_spec → is_lake_spec → is_kline_spec`。
+    `None` 对应旧链的 `else: bars = str(bars_in)`（显式快照路径，不做任何域装配）。
+    退役域（kline）**照常返回声明**，由调用侧 `dom.retired_msg` fail-fast —— 判定与处置分离。
+    """
+    for _k in DOMAIN_ORDER:
+        _d = DOMAINS[_k]
+        if _d.detect(spec):
+            return _d
+    return None
+
+
+def market_spec(market: Any) -> DomainSpec | None:
+    """按 **market 名**（引擎 `--market` 取值 / `run.json.market`）取域声明。
+
+    ⚠️ **判域永远用 `resolve_domain(spec)`**；本函数只服务"按 market 取共享口径"的场景
+    （`--defer-max` 是否注入、年化天数兜底、报告分块），输入是已经落定的市场名而非源 spec。
+    优先取"域键 == market"的域（ashare/crypto/fut 三者同名），否则取 `DOMAIN_ORDER` 里
+    market 匹配的第一个（`ashare` 与 `etf` 同 market；两者在 market 级字段上必须一致，
+    由 `tests\test_domains_registry.py` 的 D3 判据钉住）。
+    None = **未注册的 market** ⇒ 调用侧按既有缺省行事（不许猜成某个域）。
+    """
+    m = "" if market is None else str(market)
+    if m in DOMAINS:
+        return DOMAINS[m]
+    for _k in DOMAIN_ORDER:
+        if DOMAINS[_k].market == m:
+            return DOMAINS[_k]
+    return None
+
+
+def domain_manage(dom: DomainSpec):
+    """按 `manage_ref` 解析 manage 入口（**延迟 import**，见字段注释）。
+
+    `"managed_crypto:run_manage_crypto"` → 该函数对象。解析不到 ⇒ `BadArgs`
+    （不是 ImportError/AttributeError）：注册表与模块漂移属**声明层缺陷**，要给可执行的报错。
+    """
+    if not dom.manage_ref:
+        raise BadArgs(f"域 {dom.key!r} 没声明 manage 入口（manage_ref 为空）")
+    _mod, _, _fn = dom.manage_ref.partition(":")
+    if not _mod or not _fn:
+        raise BadArgs(f"域 {dom.key!r} 的 manage_ref 格式非法：{dom.manage_ref!r}"
+                      "（须为 '<模块>:<函数>'）")
+    import importlib
+    try:
+        m = importlib.import_module(f".{_mod}", __package__)
+    except ImportError as e:                       # pragma: no cover —— 声明层漂移
+        raise BadArgs(f"域 {dom.key!r} 的 manage 模块 {_mod!r} 不存在：{e}") from None
+    fn = getattr(m, _fn, None)
+    if fn is None:                                 # pragma: no cover —— 声明层漂移
+        raise BadArgs(f"域 {dom.key!r} 的 manage 函数 {_mod}.{_fn} 不存在")
+    return fn

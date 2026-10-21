@@ -49,6 +49,7 @@ r"""加密 **5m 反转双向 + 杠杆**（研究驱动，2026-10-03）。
 CONFIG = {
     "name": "crypto_rev_dual_5m",
     "freq": "5min",
+    "bars": "crypto:5m",
     "universe": ["crypto:BTCUSDT,ETHUSDT,SOLUSDT,ZECUSDT,XRPUSDT,DOGEUSDT"],
     "period": ["20240901", "20261003"],
     "funding_rate": 0.0001,

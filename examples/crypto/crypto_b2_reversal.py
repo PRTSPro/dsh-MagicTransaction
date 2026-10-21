@@ -56,6 +56,7 @@ A 股原型：`b2_lowvol.py`（= `b2_managed.py` 换低波动池），原版 `�
 CONFIG = {
     "name": "crypto_b2_reversal",
     "freq": "day",                       # 必须与 bars="crypto:1d" 一致（pipeline 会校验）
+    "bars": "crypto:1d",
     "universe": ["crypto:BTCUSDT"],      # 必填项；实际标的走 crypto_symbols（见 sources 优先级）
     # 全池：ducklake_crypto.kline 里 freq='1d' 的全部标的（523 只；2026-10-03 快照）
     "crypto_symbols": [

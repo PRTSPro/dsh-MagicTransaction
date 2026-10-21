@@ -40,6 +40,7 @@ r"""加密 5m **双向 + 杠杆 + 逐 bar 硬止损**剥头皮（crypto_scalp_du
 CONFIG = {
     "name": "crypto_scalp_dual_lev_5m",
     "freq": "5min",                      # 必须与 bars 粒度一致（crypto:5m → 5min）
+    "bars": "crypto:5m",
     "universe": [
         "crypto:BTCUSDT,ETHUSDT,SOLUSDT,XRPUSDT,DOGEUSDT,ZECUSDT,SUIUSDT,"
         "1000PEPEUSDT,LTCUSDT,AVAXUSDT,ADAUSDT,LINKUSDT,BNBUSDT",

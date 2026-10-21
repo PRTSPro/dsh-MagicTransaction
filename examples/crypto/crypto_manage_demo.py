@@ -23,6 +23,7 @@
 CONFIG = {
     "name": "crypto_manage_demo",
     "freq": "60min",
+    "bars": "crypto:1h",
     "universe": ["crypto:BTCUSDT,ETHUSDT,SOLUSDT"],
     "period": ["20251001", "20251231"],
     "params": {

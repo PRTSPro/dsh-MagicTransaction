@@ -17,6 +17,7 @@ r"""加密 **1m** 双向 + 杠杆 + 逐 bar 硬止损剥头皮（crypto_scalp_du
 CONFIG = {
     "name": "crypto_scalp_dual_lev_1m",
     "freq": "1min",                      # 必须与 bars 粒度一致（crypto:1m → 1min）
+    "bars": "crypto:1m",
     "universe": [
         "crypto:1000PEPEUSDT,AAVEUSDT,ADAUSDT,AVAXUSDT,BNBUSDT,BTCUSDT,DOGEUSDT,ENAUSDT,"
         "ETHUSDT,LINKUSDT,LTCUSDT,MOVRUSDT,NEARUSDT,QNTUSDT,SOLUSDT,SUIUSDT,TAOUSDT,"

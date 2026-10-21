@@ -42,6 +42,7 @@ CONFIG = {
     "desc": "BTC 单标的 5m：跌≥1% 反转做多（空侧可选）/ 波动率止损 / 日+10% 收手 / 10x",
     "market": "crypto",
     "freq": "5min",
+    "bars": "crypto:5m",
     "universe": ["crypto:BTCUSDT"],
     "period": ["20240101", "20261004"],
     "params": {

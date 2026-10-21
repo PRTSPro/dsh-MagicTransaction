@@ -430,7 +430,7 @@ def _run_account_loop(
     *, strat, bars: str, entries_buy: str, out_dir: Path, extra: list[str],
     fill_mode: str, defer_max: str, exe: str, t_ty: str | None,
     capital: float, manage_fn, ind_path: str | None, segments: int,
-    max_pos: int,
+    max_pos: int, reject_key: str | None = None,
 ) -> dict[str, Any]:
     r"""**P3 段间编排**（2026-10-19）：把长区间切成 N 段，段间用**真实账户**推进。
 
@@ -566,8 +566,13 @@ def _run_account_loop(
         #    汇总里"入场信号被 manage 拒掉多少"永远显示 0（真实 46/61 那种量级的可执行性问题
         #    在汇总层被抹平）。按 (决策时刻, 代码, 方向) 与 manage 本段决策集匹配统计。
         if mgr_dec is not None and not mgr_dec.empty:
+            # 🔴 2026-10-21 23:00 质检（门禁「未定义名检查」抓到的真缺陷）：原先写的是
+            #    `getattr(_rd, "reject_key", None)` —— `_rd` 只在 `run()` 里有，本函数是**另一个
+            #    作用域** ⇒ 一旦走到这条分支就 **NameError**（`account_loop` + manage 有决策时必炸）；
+            #    且属性名也写错了（DomainSpec 的正本是 `reject_code_key`，见 `_rej_code` docstring）。
+            #    修法：由调用方把**本域声明的列名**当参数传进来（`reject_code_key`），本函数不再猜。
             mgr_rejects_n += _count_manage_rejects(
-                d, mgr_dec, t_ty, reject_key=getattr(_rd, "reject_key", None))
+                d, mgr_dec, t_ty, reject_key=reject_key)
         state_dir, account = st_k, acc_k
 
     # ---------- 拼接（X1 修复后：**按段拼接**，段界对齐续跑点；成交按段序） ----------
@@ -1289,6 +1294,8 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
             t_ty=t_ty, capital=float(pl.get("capital") or 1_000_000.0),
             manage_fn=domain_manage(_rd), ind_path=pl.get("ind"),
             segments=int(pl.get("account_loop_segments", 4)), max_pos=max_pos,
+            # 本域声明的拒单标的列名（正本 = DomainSpec.reject_code_key）—— 见 _run_account_loop 内的注释
+            reject_key=getattr(_rd, "reject_code_key", None),
         )
         _res["signals"] = signals_info
         return _res

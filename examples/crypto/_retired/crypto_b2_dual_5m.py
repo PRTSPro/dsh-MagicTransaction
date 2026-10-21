@@ -59,6 +59,7 @@ r"""加密 B2 **5 分钟双向版**（超跌反弹 + 超涨回落，2026-10-03�
 CONFIG = {
     "name": "crypto_b2_dual_5m",
     "freq": "5min",                      # 必须与 bars="crypto:5m" 一致（pipeline 会校验）
+    "bars": "crypto:5m",
     "universe": ["crypto:BTCUSDT,ETHUSDT,SOLUSDT,ZECUSDT,XRPUSDT,DOGEUSDT,BNBUSDT,NEARUSDT"],
     # 集中：只做近 30 天成交额 top8（用户要求"不要太分散"）
     "period": ["20240901", "20261003"],  # 预热 1 个月（vol60 只需 60 根 = 5 小时）

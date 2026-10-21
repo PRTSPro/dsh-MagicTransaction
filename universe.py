@@ -68,7 +68,95 @@ _TSCODE_RE = re.compile(r"^\d{6}\.(SH|SZ|BJ)$")
 # 加密标的清单（2026-10-02）：`crypto:BTCUSDT,ETHUSDT`
 # 与 A 股 ts_code 语法**刻意不重叠**（`BTCUSDT` 既非 6 位数字也无 .SH 后缀），
 # 所以不存在"同一个串两域各解各的"的歧义 —— 这是两个域能共用 universe 键的前提。
-_CRYPTO_RE = re.compile(r"^crypto:([A-Z0-9]{2,20}(?:,[A-Z0-9]{2,20})*)$")
+# 🔴 **单符号规则抽成常量**（2026-10-16 DEF-20261016-06）：清单正则与"逐符号点名"必须用
+# **同一条**规则 —— 两处各写一份必然漂移，而漂移的后果是"点名说的合法"≠"整体接受的合法"。
+# 拼出来的字符串与原字面量**逐字符相同**（`_CRYPTO_RE.pattern` 不变，回归测试钉死）。
+# 上下限也一并抽出来：文案里的「2~20 位」与长度提示里的「上限」都从它取，不再各写一份。
+_CRYPTO_SYM_MIN, _CRYPTO_SYM_MAX = 2, 20
+_CRYPTO_SYM = rf"[A-Z0-9]{{{_CRYPTO_SYM_MIN},{_CRYPTO_SYM_MAX}}}"
+_CRYPTO_SYM_RE = re.compile(rf"^{_CRYPTO_SYM}$")
+_CRYPTO_RE = re.compile(rf"^crypto:({_CRYPTO_SYM}(?:,{_CRYPTO_SYM})*)$")
+
+# 点名时最多列出的非法符号数：清单可能**整串**都不合法（如全中文），
+# 报错是给人定位问题用的，不是把清单再打印一遍（旧行为实测 254 只清单 ⇒ 2374 字符）。
+_CRYPTO_DIAG_MAX = 10
+# 单个名字最多显示几个字符（R1）：超长截断 + 保留长度提示 ⇒ 报错长度与输入规模**解耦**。
+_CRYPTO_DIAG_NAME_MAX = 24
+_CRYPTO_DIAG_ALL = "若确需全池可写 crypto:ALL（由数据源按库内符号现场展开）"
+# 下一步动作**随病灶变**（R2）：空项是「逗号多了」（空串没法「剔除」），非法符号才是「剔除它」。
+_CRYPTO_DIAG_TIP_BAD = "剔除该符号后重试"
+_CRYPTO_DIAG_TIP_EMPTY = "删掉多余逗号后重试"
+_CRYPTO_DIAG_TIP_BOTH = "删掉多余逗号、剔除上述符号后重试"
+
+
+def _crypto_name_disp(name: str) -> str:
+    """名字的展示形态：超长则**掐头留尾**截断 + 保留长度提示（报错长度不随输入线性膨胀）。
+
+    **留尾 4 字是有意的**：超过 24 字的名字必然非法（上限 20），而这类乱串常见于「两个符号漏了逗号」
+    （`BTCUSDTETHUSDT…`）或带后缀 —— 只留头会把区分信息丢掉（截断总长 ≈ `_CRYPTO_DIAG_NAME_MAX`）。
+    """
+    if len(name) <= _CRYPTO_DIAG_NAME_MAX:
+        return repr(name)
+    return f"{name[:16]!r}…{name[-4:]!r}（长 {len(name)} 字，超上限 {_CRYPTO_SYM_MAX}）"
+
+
+def _crypto_spec_diag(spec: str) -> str:
+    r"""`crypto:` 清单**整体失配**时的逐符号诊断（缺陷单 DEF-20261016-06 的修复本体）。
+
+    **为什么需要它**：`_CRYPTO_RE` 用 `^…$` **整体匹配** ⇒ 清单里**一个**非法符号就让整串失配；
+    旧文案只把整串 `repr` 出来 —— 254 只清单实测报错 **2374 字符**，既不告诉调用方"是哪一个"，
+    到了显示层还会被截断（生产侧只看到前几个符号就断了）。
+
+    **库内确有这类符号**：`币安人生USDT`（币安真实可交易合约，`symbol_meta` 里有它），
+    所以"按库内符号自动建池"会**随机踩雷** —— 取决于该时段池里有没有它。
+
+    **三类病灶分开说、各自的下一步动作不同**（2026-10-16 收尾轮 R1/R2/R3）：
+    · **空项**（多余/连续逗号）⇒ 按**出现处数**计，动作 =「删掉多余逗号」（空串没法「剔除」）；
+    · **非法符号** ⇒ 按**去重后个数**计，动作 =「剔除该符号」；
+    · 单个名字**超长**（R1）⇒ 截断显示 + 保留长度提示（见 `_crypto_name_disp`）。
+
+    **计数口径**（R3，两处统一、并在文案里明写）：**符号按去重后的个数**、**空项按出现处数**
+    —— 旧版非法按去重、合法按 token，两个口径混用会让人读错（`BTCUSDT×3,坏符号` 曾报「其余 3 个合法」）。
+
+    **字符集与 fail-closed 都不动**：仍 `[A-Z0-9]{2,20}`（不放宽 —— 符号名会被用于拼路径/文件名，
+    缺陷单 §5 反方考量 3）；非法一律**拒跑**，不静默丢弃（丢弃会让回测标的与声明不符）。
+
+    返回形如：`声明含 1 个非法符号 ['币安人生USDT']；其余 253 个合法（计数口径 = 符号去重后的个数、
+    空项按出现处数；允许 [A-Z0-9]{2,20}：2~20 位大写字母/数字）；剔除该符号后重试；若确需全池可写 crypto:ALL（…）`
+    """
+    body = spec[len("crypto:"):]
+    if not body:
+        return ("声明为空（`crypto:` 后没有任何符号）—— 应形如 `crypto:BTCUSDT,ETHUSDT`，"
+                "全池写 `crypto:ALL`")
+    toks = body.split(",")
+    n_empty = sum(1 for t in toks if not t)      # 空项按**出现处数**计（R2：动作是删逗号）
+    ok_seen: set[str] = set()                     # 合法符号按**去重后个数**计（R3：与非法侧同口径）
+    bad_seen: set[str] = set()
+    bad: list[str] = []
+    for t in toks:
+        if not t:
+            continue                              # 空项单独计数，不算「符号」
+        if _CRYPTO_SYM_RE.match(t):
+            ok_seen.add(t)
+        elif t not in bad_seen:
+            bad_seen.add(t)
+            bad.append(t)
+    if not bad and not n_empty:  # 逐符号都合法却整体失配 ⇒ 不是字符集问题，别给错诊断
+        return (f"声明整体不匹配清单语法（{len(toks)} 个符号逐个合法，疑似分隔符/空白问题）："
+                f"{spec[:120]!r}")
+    parts: list[str] = []
+    if n_empty:
+        parts.append(f"{n_empty} 处空项（多余或连续逗号）")
+    if bad:
+        shown = ", ".join(_crypto_name_disp(t) for t in bad[:_CRYPTO_DIAG_MAX])
+        more = f"（另 {len(bad) - _CRYPTO_DIAG_MAX} 个未列出）" if len(bad) > _CRYPTO_DIAG_MAX else ""
+        parts.append(f"{len(bad)} 个非法符号 [{shown}]{more}")
+    tip = (_CRYPTO_DIAG_TIP_BOTH if (n_empty and bad)
+           else _CRYPTO_DIAG_TIP_EMPTY if n_empty else _CRYPTO_DIAG_TIP_BAD)
+    return (f"声明含 {' 与 '.join(parts)}；其余 {len(ok_seen)} 个合法"
+            f"（计数口径 = 符号去重后的个数、空项按出现处数；允许 {_CRYPTO_SYM}："
+            f"{_CRYPTO_SYM_MIN}~{_CRYPTO_SYM_MAX} 位大写字母/数字）；{tip}；{_CRYPTO_DIAG_ALL}")
+
 
 SPEC_KINDS = ("pool", "csv", "code")
 
@@ -112,6 +200,12 @@ def validate_universe(universe: object) -> list[str]:
         if (_POOL_RE.match(it) or _CSV_RE.match(it) or _TSCODE_RE.match(it)
                 or _CRYPTO_RE.match(it) or _FUT_RE.match(it)):
             out.append(it)
+        elif it.startswith("crypto:"):
+            # 🔴 逐符号点名（2026-10-16 缺陷单 DEF-20261016-06）：整体失配 ≠ 说不清是哪一个。
+            # 判据：`crypto:BTCUSDT,币安人生USDT` ⇒ 报错必须**点名** `币安人生USDT`
+            #（旧文案只回显整串 —— 254 只清单 2374 字符，显示层一截断就什么都看不出来）。
+            # 语义不变：仍然 fail-closed（非法符号一个都不放过，只是"说清楚是谁"）。
+            raise BadArgs(f"CONFIG.universe 语法非法：crypto: {_crypto_spec_diag(it)}")
         else:
             raise BadArgs(
                 f"CONFIG.universe 语法非法：{it!r}"

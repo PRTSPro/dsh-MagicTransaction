@@ -47,6 +47,7 @@ r"""加密永续 · 15m 只做空 + 波动率定杠杆（crypto_short_vol15m，2
 CONFIG = {
     "name": "crypto_short_vol15m",
     "freq": "15min",
+    "bars": "crypto:15m",
     "universe": [
         "crypto:BTCUSDT,ETHUSDT,SOLUSDT,XRPUSDT,BNBUSDT,DOGEUSDT,ADAUSDT,"
         "LINKUSDT,AVAXUSDT,LTCUSDT,1000PEPEUSDT,SUIUSDT",
