@@ -575,10 +575,15 @@ class ManageCtx:
 
     def target_value(self, code: str, amount: float, price: float | None = None,
                      lot: int = 100, reason: str = "", at: str | None = None) -> None:
-        """按**目标金额**调仓：股数 = floor(amount / price / lot) × lot，再走 `target_qty`。
+        """按**目标金额**调仓：股数 = 就近取整(amount / price / lot) × lot，再走 `target_qty`。
 
         price 缺省 = `price_now(code)`（**原始价**，引擎撮合口径；与 `pos().close` 同尺度）。
-        取不到价且未显式给 ⇒ **bad_args**（不静默按 0 算）。`amount<=0` ⇒ 清仓。
+        取不到价且未显式给 ⇒ **bad_args**（不静默按 0 算）。
+
+        三种边界（2026-10-21 老板拍板的口径）：
+        · `amount<=0` ⇒ **清仓**（显式意图）；
+        · `0 < amount < 半手` ⇒ **不动**（做不到一手，不许当"目标 0 股"去清仓）；
+        · 其余 ⇒ 就近取整到整手（≥0.5 手进 1 手）。
         """
         if amount is not None and float(amount) < 0:
             raise BadArgs(f"ctx.target_value amount 须 ≥0：{amount!r}")
@@ -592,8 +597,16 @@ class ManageCtx:
         # 就近取整（**不是 floor**）：目标金额不足一手时 floor 会给出 0 股 ⇒ `target_qty` 把它当
         # "清仓"执行 —— 实测夹具的 600519（价格 1302 元/手 130,293 元）因目标金额略降被整只卖掉
         # （期末只剩 2 只）。就近取整下"不足一手"取 1 手、真 0 元才清仓。
+        # 🔴 2026-10-21 **老板拍板：做不到一手 ⇒ 不动**（不许当"目标持仓 0"去清仓）。
+        #    修前：q=0 直接进 `target_qty(0)`，而它的契约是"目标持仓 0 股 = 清仓"
+        #    ⇒ 策略本意"这只票少配一点/别超配"被执行成**整只卖光**（静默、rc=0、rejects 里也没有）。
+        #    实测形态：目标金额 3 万、茅台一手 13 万 ⇒ 0.23 手 ⇒ 0 手 ⇒ 全卖。
+        #    （`amount<=0` 的**显式清仓**在上面已 return，走不到这里。）
         _lot = max(int(lot), 1)
-        q = int(math.floor(float(amount) / p / _lot + 0.5)) * _lot
+        _lots = float(amount) / p / _lot
+        q = int(math.floor(_lots + 0.5)) * _lot
+        if q <= 0:
+            return
         self.target_qty(code, q, reason or f"target_value {float(amount):.0f}@{p:.4f}", at)
 
     def target_weight(self, code: str, weight: float, lot: int = 100,
