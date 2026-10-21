@@ -59,7 +59,8 @@
 | 关键路径 / 数据规格速查 | `.agents/docs/关键路径与数据规格.md` |
 | v2 管线配方（日更十步 / 质检 / 财务） | `.agents/docs/高频任务配方.md` |
 | **日更编排 / 补数据怎么跑**（机械编排器 = **唯一入口**；实况 `%PY% scripts\v2\日更机械.py --plan`，分族 `--phase ingest|derive`） | `.agents/docs/日更编排.md` + 技能 `data-cli` `references\日更十步.md` |
-| CLI 接口规范（envelope schema=1 / 退出码 0-3 / status 口径） | `.agents/docs/CLI接口规范.md` |
+| CLI 接口规范（envelope schema=1 / 退出码 0-3 / status 口径） | `.agents/docs/CLI接口规范.md`（§6 = 帮助与参数守卫现状） |
+| **★ CLI 清单（有哪些 CLI、怎么调、有没有 `--help`/`--json`）** | `.agents/docs/CLI清单.md`（机械生成：`质检\CLI体检.py --write-doc`；判据 = 门禁「CLI 契约」域）。**统一入口 = `%PY% scripts\v2\adata.py <域> <动词>`**（`adata help` 列出全部；域/命令唯一真相 = `scripts\v2\CLI注册表.py`，判据 = 门禁「CLI 注册表」域） |
 | **契约冻结清单**（envelope / 挂载层 / 语义契约，**只许加不许改**；判据门禁「契约兼容性」域） | `.agents/docs/契约冻结清单.md` |
 | **已知陷阱全集**（动手前命中场景先查） | `.agents/docs/已知陷阱.md` |
 | **★ 全项目门禁 / 交付前自检**（一条命令跑全部域；**任一域硬失败即整体 rc=1**；看「判读」列的 WARN/SKIP） | `%PY% scripts\v2\质检\门禁.py [--fast] [--json]`；域清单 → `.agents/docs/门禁域清单与演进.md` |
@@ -114,8 +115,12 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4313 交易日，202
 - **指数 `ducklake_idx`**：**19 只 = 9 宽基 + 10 中证行业**，腾讯免费源日更；`md_tools status` 的 `index_db` 行。
 - **加密 `ducklake_crypto`**（**独立成域，不与 A 股混合**）：9 张表 = `kline` / `funding` / `open_interest` /
   `long_short` / `taker_ratio` / `symbol_meta` / `import_log` / `fingerprint_log` / `metrics_5m`（归档源 5m 统计族）；落地 = `scripts\v2\落地\加密日更.py`
-  （**日更 ⑥b 步**）；查询 = `md_tools crypto status|query|overview`；质检 = `scripts\v2\质检\加密质检.py`（C1~C9）；
+  （**日更 ⑥b 步**）；查询 = `md_tools crypto status|query|overview`；质检 = `scripts\v2\质检\加密质检.py`（C1~C10）；
   `md_tools status` 的 `crypto` 行（**只报不判** —— 加密与 A 股故障域不串线）。
+  🔴 **节奏（2026-10-20 老板令）：每小时机械只落原始层**（`日更机械.py --phase crypto` = **只有 c1 `--raw-only`**，
+  完全不碰 duckdb ⇒ 无写锁、无让路）；**入库/归档/质检在 23:00 的 `--phase cryptonight`**
+  （n1 `--from-raw` 全档 8 档 / n2 归档源 / n3 质检；与 `crypto` **同锁键** ⇒ 两条链互斥、与别的域不争）。
+  代价与已知：**库里加密数据当天最多落后 1 天**；判据 = `日更机械.py --self-test` 的 ⑬b/⑬c/⑬d（谁把写库步加回小时链就红）。
   > 演进（预算/水位/C3 两桶/逐标的水位缺口/增量窗口，2026-10-14~17）→ `.agents/docs/加密域数据源与完整性.md` §8 §15。
 - **公告 `ducklake_ann`**：3 张表 = `ann_master`（唯一键 `ann_id`）/ `ann_import_log`（逐日账本 + 完整性门）/
   `ann_md_index`；落地 = `scripts\v2\落地\公告日更.py`（**日更 ⑧c 步**）+ `公告事件派生.py`（→ 投影
@@ -149,10 +154,14 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4313 交易日，202
 **配套整仓快照备份** `G:\A-data_snapshots\`（`md_tools backup snapshot|list|prune|verify|restore|anchor|auto|hook`）：
 硬链接去重 + 时间桶保留 + 空间守卫；🔴 **业务层 9 个 `ducklake*` 不进任何档**（2026-10-17 老板令，
 `backup.rs::EXCLUDE_PREFIXES`；旧口径"9 个 lake 全在 light 档 / 双档内容等同"**已作废**）—— **恢复 = 回拷 + 重建业务层**；
-挂日更序列第 ⑨ 步（`--no-prune`）；自动备份 = 写方挂钩 `notify_backup()` 为主 + 计划任务兜底（每 120 分钟）；
-**节奏 480 分钟（≤3 份/天）· `auto`/⑨ 步一律 `--no-prune` · 删除改成周末夜间一次性窗口**
-（载体 `scripts\v2\备份删除窗口.py`，判据在备份体检 **B11** 而非「日更自动化体检」）。
-判据 = 门禁「备份域」`scripts\v2\质检\备份体检.py`（**B1~B8 + B10 + B11，无 B9**；32 例自检）。口径正本 → `.agents/docs/备份体系.md`。
+挂日更序列第 ⑨ 步（走 `auto` 节流，不再直接 `snapshot`）；自动备份 = 写方挂钩 `notify_backup()` 为主 + 计划任务兜底（每 120 分钟醒一次）；
+**节奏 🔴 1440 分钟 = 一天一份（老板 2026-10-20 令；旧 480 分钟/≤3 份/天已作废）·
+`cmd_auto` 有**策略下限**（`--min-interval` 只能更保守、`ADATA_BACKUP_MIN_INTERVAL_FLOOR=0` 可关）·
+手动"立刻打一份"用 `backup snapshot`（不受节流）· 删除改成周末夜间一次性窗口**
+（改 1440 的实测依据：单份快照 **4.9 小时 / 100,796 文件 / 61.5GB**，而任务每 120 分钟触发 ⇒
+2026-10-20 一晚叠出 **4 份 `_INCOMPLETE` 残骸**、全卡在 G: 机械盘 IO，已清理；
+代价 = **RPO 从 8h 变 24h**，老板已知并拍板）。
+判据 = 门禁「备份域」`scripts\v2\质检\备份体检.py`（**B1~B8 + B10 + B11，无 B9**；34 例自检）。口径正本 → `.agents/docs/备份体系.md`。
 ⚠️ 恢复演练 PASS 过（62GB/14.7 分钟 + 914 parquet/18 表行数一致），但**尚未按"在役 9 lake"形态重跑**（现行形态 = 业务层 EXCLUDE + 恢复走「回拷 + 重建」；见 备份体系 §9.1）。
 
 > **v1 冻结层已于 2026-09-22 退役删除**（`parquet\1min`、`minute.duckdb`、`scripts\{拉取,聚合,校验,监控}`）。
@@ -401,3 +410,8 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4313 交易日，202
 14. **GBK 控制台下打印 `⇒` / `⏳` / emoji 会 `UnicodeEncodeError` 崩溃**：Windows 计划任务与管道重定向下
     Python stdout 是 **cp936**（不带 `PYTHONIOENCODING`）⇒ 一句话没打出来、进程先炸，且常被误读成"业务失败"。
     脚本入口一律 `sys.stdout.reconfigure(encoding="utf-8", errors="replace")`（或只打 ASCII）。**2026-10-18 又踩一次**。
+15. **Rust 构建报 `LNK1104: 无法打开文件 ...lnk{GUID}.tmp` ⇒ 把 TMP/TEMP 指到仓内**
+    （2026-10-20 连挂 3 次）：`C:\Users\<用户>\AppData\Local\Temp` 对 PowerShell **可写**（能建测试文件），
+    但 `link.exe` 在该目录建临时文件失败。解法 = `$env:TMP='E:\A-data\.tmp_build'; $env:TEMP=$env:TMP`
+    再跑 `build.py`（实测一次通过 49.8s）。**排查顺序**：① 有没有 `md_tools.exe` 正在跑（计划任务触发的
+    `backup auto` 会持有产物句柄 ⇒ 链接器覆盖不了）；② C: 盘空间；③ 以上都不是 ⇒ 换临时目录。

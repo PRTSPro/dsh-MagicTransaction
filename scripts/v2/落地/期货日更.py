@@ -26,6 +26,7 @@ r"""
 ④ 郑商所在东财是 **3 位月份**（`FG701`），在新浪必须 **4 位**（`FG2701`）—— 见 `_futsrc.to_canonical`。
 
 ## 用法
+其它旗标：--budget / --contracts / --no-raw / --no-verify / --pause / --self-test（见 `--help`）
 
     python 期货日更.py --dry-run                 # 只探数、出计划：不写库、不落原始层
     python 期货日更.py --refresh-contracts       # 只刷新合约清单 + 主力映射

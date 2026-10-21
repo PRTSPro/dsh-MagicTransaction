@@ -1,0 +1,335 @@
+# -*- coding: utf-8 -*-
+r"""CLI 注册表 —— **命令面的唯一真相**（2026-10-20 CLI 升级轮，门禁「CLI 注册表」域）。
+
+## 为什么要有它
+
+本仓 Python 侧有 129 个独立脚本入口、Rust 侧 12 个 `md_tools` 子命令 —— **没有任何一处能回答
+"系统一共有哪些命令、哪些能改数据、哪些是一次性的"**。Agent 找命令靠翻目录/记忆，文档与实现
+两处写就会漂（`kb` 整版漏在 usage 首行、门禁域名写死套件数都是同一类事故）。
+
+本表 = **命令面的单一来源**：
+  · `adata.py` 用它分派（`adata <domain> <verb> …`）；
+  · `质检\CLI体检.py` 用它判 **F11 注册表 ↔ 实际入口双向一致**（少登记红 / 多登记红）；
+  · `CLI清单.md` 的"怎么调/域/稳定性"列由它派生；
+  · 技能与文档的"命令面"段落引用它。
+
+## 字段（只存**政策**，不存能从源码推出来的东西）
+
+| 字段 | 含义 | 谁判 |
+|:--|:--|:--|
+| `domain` / `verb` | 路由：`adata <domain> <verb>` | F11 |
+| `kind` | `py` = 独立脚本 / `rust` = md_tools 子命令 / `py-m` = `python -m` 模块 | F11 |
+| `entry` | py: 相对仓根路径；rust: `md_tools`；py-m: 模块名 | F11 |
+| `stability` | `稳定`（被门禁/编排/计划任务引用）/ `工作台`（人工按需）/ `一次性`（看完即弃、已退役） | 机械生成后人工复核 |
+| `writes` | **会写数据层**（lake 写挂载 / 原始层写入）⇒ 必须能 `--dry-run` 或登记豁免 | F15 |
+| `machine` | **必须**提供机器接口（`--json` + envelope schema=1） | W11 |
+| `dry` | 当前是否已支持 `--dry-run`（实测基线，不是要求） | F15 对照 |
+| `doc` | 一句话说明（`adata help` 展示） | — |
+
+⚠️ **不存旗标清单**：旗标由各脚本自己声明、由 `CLI体检.py` 实测（F7 已把调用点与白名单对平）。
+在这里再抄一份只会制造"第二套真相"。
+
+## 怎么加/改命令
+
+1. 新脚本照 `CLI接口规范` §6 写（`_KNOWN_FLAGS` + `_cli.guard_argv` + `--json` envelope + `--help` 用法行）；
+2. 在 `_PY` / `_MD` / `_APPS` 里加一行（`stability` 按上面口径选）；
+3. 跑 `%PY% scripts\v2\质检\CLI体检.py --check --check-doc` 与 `%PY% scripts\v2\adata.py help --json`；
+4. **忘了登记** ⇒ 门禁「CLI 注册表」红（F11 双向一致），不会静默漏。
+
+## 稳定性分层口径（`_生成注册表` 的规则，改口径同时改门禁判据）
+
+- `一次性`：明确"看完即弃"的对拍脚本 / 金标生成器 / 已退役脚本（**手工清单**，当前 5 条）。
+- `稳定`：被 `质检\门禁.py`、`日更机械.py`、`质检\run_all.py` 或 `*.ps1` 引用，或 `STABLE_EXTRA` 名单。
+- `工作台`：其余（人工按需调用的质检/审查工具）。
+
+`adata help` 默认只展示 `稳定` + `工作台`；一次性命令用 `adata help --all` 或 `adata oneoff <verb>`。
+"""
+from __future__ import annotations
+
+import difflib
+from pathlib import Path
+
+SCHEMA = 1
+ROOT = Path(r"E:\A-data")
+
+# ─────────────────────────────────────────────────────────── Python 侧（机械生成，勿手改）
+# ⚠️ 本块由 `工作区\CLI升级_20261020\_生成注册表2.py` 生成；手改会被下次生成覆盖。
+_EDIT_HINT = "本块机械生成：新增脚本请重跑生成器或手工加一行（字段见模块 docstring）"
+
+_PY: list[dict] = [
+    dict(domain="contract", verb="决策转订单", kind="py", entry="scripts/v2/策略契约/决策转订单.py", stability="工作台", writes=False, machine=True, dry=False, doc="P1 · 决策 → OrderIntent 等价映射 + 全量逐位对拍（2026-10-19）。"),
+    dict(domain="contract", verb="契约校验", kind="py", entry="scripts/v2/策略契约/契约校验.py", stability="工作台", writes=False, machine=True, dry=False, doc="策略层契约校验器（P0 · 2026-10-19）。"),
+    dict(domain="data", verb="内存守卫", kind="py", entry="scripts/v2/内存守卫.py", stability="稳定", writes=False, machine=True, dry=False, doc="内存守卫 —— 全系统顶层约束：**任何操作不得让系统内存占用超过 85%**（老板 2026-10-14 定）。"),
+    dict(domain="data", verb="原始层", kind="py", entry="scripts/v2/原始层.py", stability="稳定", writes=False, machine=True, dry=False, doc="原始层（Source Raw Layer）—— **源返回的原样字节** 的落盘正本。"),
+    dict(domain="data", verb="回看", kind="py", entry="scripts/v2/回看.py", stability="稳定", writes=False, machine=True, dry=True, doc="回看与自我优化 —— 一个模块管两件资产：① **DSH 会话归档** ② **操作台账（含结果）**"),
+    dict(domain="data", verb="备份删除窗口", kind="py", entry="scripts/v2/备份删除窗口.py", stability="稳定", writes=False, machine=True, dry=False, doc="备份删除窗口 —— 把快照删除放进**周末夜间的一次性 Windows 任务**里（老板 2026-10-16 定）。"),
+    dict(domain="data", verb="复盘", kind="py", entry="scripts/v2/复盘.py", stability="稳定", writes=False, machine=True, dry=False, doc="复盘日报 —— 把「今天一天的工作」按 **日 × 模式（开发 / 生产）** 拼成证据包，并管改进台账闭环。"),
+    dict(domain="data", verb="日志", kind="py", entry="scripts/v2/日志.py", stability="稳定", writes=False, machine=True, dry=False, doc="统一日志系统（Python 侧内核 + 查询 CLI）—— 契约正本 .agents\\docs\\日志系统.md（v1 冻结）"),
+    dict(domain="data", verb="日更机械", kind="py", entry="scripts/v2/日更机械.py", stability="稳定", writes=False, machine=True, dry=True, doc="日更机械 —— **确定性步骤的编排器**（挂 Windows 计划任务，不依赖任何 AI 会话）。"),
+    dict(domain="data", verb="研报规则", kind="py", entry="scripts/v2/研报规则.py", stability="工作台", writes=False, machine=False, dry=False, doc="研报域公共规则（ducklake_rep）：**落地脚本与质检/汇总共用一份口径**。"),
+    dict(domain="data", verb="缺陷单", kind="py", entry="scripts/v2/缺陷单.py", stability="稳定", writes=False, machine=True, dry=False, doc="缺陷单.py —— 缺陷单库（`工作区\\缺陷单\\<YYYYMMDD>-NN\\`）的列单/出单/关单载体。"),
+    dict(domain="data", verb="补拉原始层", kind="py", entry="scripts/v2/补拉原始层.py", stability="稳定", writes=False, machine=True, dry=True, doc="原始层补拉 —— 凌晨无人值守任务的正本（\"lake 有、原始层缺\"的日子逐域回填）。"),
+    dict(domain="data", verb="路径", kind="py", entry="scripts/v2/路径.py", stability="稳定", writes=False, machine=True, dry=False, doc="三层架构路径 **单一来源**（2026-10-17 老板令：原始层 / 事实层迁 D 盘）。"),
+    dict(domain="land", verb="ETF公司行为", kind="py", entry="scripts/v2/落地/ETF公司行为.py", stability="工作台", writes=False, machine=True, dry=True, doc="ETF 公司行为（分红 / 份额折算）事件表落地 —— 2026-10-11"),
+    dict(domain="land", verb="ETF日更", kind="py", entry="scripts/v2/落地/ETF日更.py", stability="稳定", writes=False, machine=False, dry=True, doc="ETF 日更（拉取职责，Python 允许）—— 腾讯 fqkline（bfq 价量 + qfq 复权）→ D:/A-data/fact/etf"),
+    dict(domain="land", verb="东财落地", kind="py", entry="scripts/v2/落地/东财落地.py", stability="稳定", writes=True, machine=True, dry=False, doc="东财数据中心落地（龙虎榜 / 两融 / 大宗 / 解禁 / 股东户数 / 分红）—— 表族一次拉齐。"),
+    dict(domain="land", verb="中证成分区间重建", kind="py", entry="scripts/v2/落地/中证成分区间重建.py", stability="工作台", writes=True, machine=False, dry=False, doc="中证成分区间重建(调样公告链 → ducklake_pools.index_cons_history)"),
+    dict(domain="land", verb="中证调样公告落地", kind="py", entry="scripts/v2/落地/中证调样公告落地.py", stability="工作台", writes=False, machine=False, dry=False, doc="中证指数调样公告落地(csindex 官网 → 元数据/中证调样公告/)"),
+    dict(domain="land", verb="交易日历刷新", kind="py", entry="scripts/v2/落地/交易日历刷新.py", stability="工作台", writes=False, machine=True, dry=True, doc="交易日历刷新（2026-10-05 全项目 review ASHARE-PIPE-01 的**写方**）。"),
+    dict(domain="land", verb="公告PDF归档", kind="py", entry="scripts/v2/落地/公告PDF归档.py", stability="工作台", writes=True, machine=True, dry=False, doc="⑬ 落地_公告PDF归档(巨潮静态服务器 → E:\\A-data\\ann_pdf\\)"),
+    dict(domain="land", verb="公告事件派生", kind="py", entry="scripts/v2/落地/公告事件派生.py", stability="稳定", writes=True, machine=True, dry=False, doc="⑧d 落地_公告事件派生(ducklake_ann.ann_master → ducklake_fin.ann_forecast/ann_express/ann_disclosure)"),
+    dict(domain="land", verb="公告日更", kind="py", entry="scripts/v2/落地/公告日更.py", stability="稳定", writes=True, machine=True, dry=False, doc="⑧c 落地_公告日更(巨潮全量公告 → ducklake_ann + 正文 markdown)"),
+    dict(domain="land", verb="分钟单位修正_688", kind="py", entry="scripts/v2/落地/分钟单位修正_688.py", stability="工作台", writes=False, machine=True, dry=False, doc="分钟事实层『科创板成交量×100』回修（2026-10-12）"),
+    dict(domain="land", verb="分钟备用通道", kind="py", entry="scripts/v2/落地/分钟备用通道.py", stability="工作台", writes=False, machine=False, dry=False, doc="T1d · 分钟备用通道(保底爬虫)"),
+    dict(domain="land", verb="分钟腾讯日更", kind="py", entry="scripts/v2/落地/分钟腾讯日更.py", stability="稳定", writes=False, machine=True, dry=True, doc="T1c · 落地_分钟腾讯日更(免费源)"),
+    dict(domain="land", verb="加密归档源", kind="py", entry="scripts/v2/落地/加密归档源.py", stability="稳定", writes=True, machine=True, dry=True, doc="加密归档源落地（Binance 官方公共数据归档 data.binance.vision → ducklake_crypto）"),
+    dict(domain="land", verb="加密日更", kind="py", entry="scripts/v2/落地/加密日更.py", stability="稳定", writes=True, machine=True, dry=True, doc="加密日更落地（Binance 免费公共源 → ducklake_crypto）"),
+    dict(domain="land", verb="加密维持保证金档位", kind="py", entry="scripts/v2/落地/加密维持保证金档位.py", stability="工作台", writes=False, machine=True, dry=True, doc="加密维持保证金档位.py —— 生成**逐符号**维持保证金档位 + 强平清算费率"),
+    dict(domain="land", verb="复权因子xdxr", kind="py", entry="scripts/v2/落地/复权因子xdxr.py", stability="稳定", writes=False, machine=True, dry=False, doc="T3b · 落地_复权因子xdxr(免费源自算)"),
+    dict(domain="land", verb="复权因子落地", kind="py", entry="scripts/v2/落地/复权因子落地.py", stability="工作台", writes=False, machine=True, dry=False, doc="T3 · 落地_复权因子"),
+    dict(domain="land", verb="实时快照", kind="py", entry="scripts/v2/落地/实时快照.py", stability="工作台", writes=False, machine=False, dry=False, doc="实时快照通道 —— A 股**当日快照**（协议正本；apps\\live 只调用、不重写协议）。"),
+    dict(domain="land", verb="快讯日更", kind="py", entry="scripts/v2/落地/快讯日更.py", stability="工作台", writes=False, machine=True, dry=True, doc="快讯日更.py —— **消息面（快讯/新闻）拉取**：源原样字节 → 原始层 → 事实层 parquet。"),
+    dict(domain="land", verb="指数成分月度落地", kind="py", entry="scripts/v2/落地/指数成分月度落地.py", stability="工作台", writes=True, machine=False, dry=False, doc="指数成分月度快照落地(tushare index_weight → ducklake_pools)"),
+    dict(domain="land", verb="指数日线腾讯", kind="py", entry="scripts/v2/落地/指数日线腾讯.py", stability="稳定", writes=False, machine=True, dry=True, doc="T4i · 落地_指数日线腾讯(免费源)"),
+    dict(domain="land", verb="日切片落地", kind="py", entry="scripts/v2/落地/日切片落地.py", stability="稳定", writes=False, machine=False, dry=True, doc="T1 · 落地_日切片"),
+    dict(domain="land", verb="期货日更", kind="py", entry="scripts/v2/落地/期货日更.py", stability="稳定", writes=True, machine=True, dry=True, doc="期货日更落地（新浪分钟/日线 + 东财合约清单 → ducklake_fut）"),
+    dict(domain="land", verb="派生频率落地", kind="py", entry="scripts/v2/落地/派生频率落地.py", stability="稳定", writes=False, machine=True, dry=True, doc="T3b · 落地_派生频率"),
+    dict(domain="land", verb="知识库元数据增强", kind="py", entry="scripts/v2/落地/知识库元数据增强.py", stability="工作台", writes=False, machine=True, dry=True, doc="知识库卡片元数据增强（架构约定·档2，2026-10-10）。"),
+    dict(domain="land", verb="知识库入库", kind="py", entry="scripts/v2/落地/知识库入库.py", stability="工作台", writes=False, machine=True, dry=True, doc="知识入库：库外资料（研报 PDF / md / txt）→ E:\\投资知识库\\40-投研 摘要卡。"),
+    dict(domain="land", verb="知识库源存档", kind="py", entry="scripts/v2/落地/知识库源存档.py", stability="工作台", writes=False, machine=True, dry=True, doc="知识库信源存档：URL / 本地正本 → 抓存到 E:\\投资知识库\\95-网页存档 → 输出卡片可用的引用串。"),
+    dict(domain="land", verb="研报日更", kind="py", entry="scripts/v2/落地/研报日更.py", stability="稳定", writes=True, machine=True, dry=True, doc="研报日更（东财研报中心 → ducklake_rep + rep_md\\ 正文存档）—— 日更 ⑧e 步。"),
+    dict(domain="land", verb="研报汇总", kind="py", entry="scripts/v2/落地/研报汇总.py", stability="稳定", writes=True, machine=True, dry=False, doc="研报汇总（ducklake_rep → 派生表 + 日汇总 md/json）—— 日更 ⑧e 的第二步。"),
+    dict(domain="land", verb="筹码分布", kind="py", entry="scripts/v2/落地/筹码分布.py", stability="工作台", writes=False, machine=True, dry=False, doc="筹码分布（CYQ）—— 移动成本分布 + 集中度/获利盘/穿透率，落 `D:/A-data/fact/cyq`。"),
+    dict(domain="land", verb="行业分类", kind="py", entry="scripts/v2/落地/行业分类.py", stability="工作台", writes=False, machine=True, dry=False, doc="行业分类维表 —— 从东财每日估值表构建**带时点**的行业维表 biz.dim_industry。"),
+    dict(domain="land", verb="补落调样公告", kind="py", entry="scripts/v2/落地/补落调样公告.py", stability="工作台", writes=False, machine=False, dry=True, doc="把\"中证调样公告链\"的**源数据**落进原始层（域 `pool`）—— 7 个 csi 池的重建输入。"),
+    dict(domain="land", verb="财务免费源日更", kind="py", entry="scripts/v2/落地/财务免费源日更.py", stability="稳定", writes=True, machine=True, dry=False, doc="⑨ 落地_财务免费源日更(通达信 gpcw 期文件 → ducklake_fin)"),
+    dict(domain="land", verb="财务公告流", kind="py", entry="scripts/v2/落地/财务公告流.py", stability="一次性", writes=True, machine=True, dry=False, doc="⑪ 落地_财务公告流【已退役 2026-10-05】"),
+    dict(domain="land", verb="财务指标工厂", kind="py", entry="scripts/v2/落地/财务指标工厂.py", stability="稳定", writes=True, machine=True, dry=False, doc="⑩ 财务指标工厂:gpcw 三大报表 → fina_indicator 派生指标(ind_calc 表)"),
+    dict(domain="land", verb="财务数据落地", kind="py", entry="scripts/v2/落地/财务数据落地.py", stability="工作台", writes=False, machine=False, dry=True, doc="T6 · 落地_财务数据"),
+    dict(domain="land", verb="财务时点事件落地", kind="py", entry="scripts/v2/落地/财务时点事件落地.py", stability="稳定", writes=True, machine=True, dry=True, doc="财务时点事件落地 —— 把口径正本 fin_point_views.sql 物化进 ducklake_fin。"),
+    dict(domain="meta", verb="元数据清洗", kind="py", entry="scripts/v2/元数据/元数据清洗.py", stability="工作台", writes=False, machine=True, dry=True, doc="数据清洗(全做版)"),
+    dict(domain="meta", verb="同步元数据表", kind="py", entry="scripts/v2/元数据/同步元数据表.py", stability="工作台", writes=False, machine=True, dry=False, doc="把元数据映射表写入业务层 lake(2026-09-28 起;原 minute_v2.duckdb 已退役)"),
+    dict(domain="qc", verb="A股制度与流动性实测", kind="py", entry="scripts/v2/质检/A股制度与流动性实测.py", stability="工作台", writes=False, machine=True, dry=False, doc="A股制度与流动性实测：用本机全量分钟数据实证交易制度约束与容量锚。"),
+    dict(domain="qc", verb="CLI体检", kind="py", entry="scripts/v2/质检/CLI体检.py", stability="稳定", writes=False, machine=True, dry=False, doc="CLI 体检 —— 门禁域「CLI 契约」/「CLI 契约（自检）」"),
+    dict(domain="qc", verb="ETF质检", kind="py", entry="scripts/v2/质检/ETF质检.py", stability="稳定", writes=False, machine=True, dry=False, doc="ETF 域质检 —— 事实层 + **公司行为事件表**的可跑判据（2026-10-11 新增，已挂门禁）。"),
+    dict(domain="qc", verb="lake视图路径", kind="py", entry="scripts/v2/质检/lake视图路径.py", stability="稳定", writes=False, machine=True, dry=False, doc="lake 视图路径门禁：在役 lake 的视图定义 / 数据文件路径必须只引用本仓（E:\\A-data）。"),
+    dict(domain="qc", verb="run_all", kind="py", entry="scripts/v2/质检/run_all.py", stability="稳定", writes=False, machine=False, dry=False, doc="v2 质检汇总:顺序执行 T1~T10,汇总 PASS/WARN/FAIL/SKIP"),
+    dict(domain="qc", verb="t10_统计异常", kind="py", entry="scripts/v2/质检/t10_统计异常.py", stability="工作台", writes=True, machine=True, dry=False, doc="T10 统计异常:不可能收益 / 量额矛盾 / OHLC 关系(2026-09-27 数据库优化 P2)"),
+    dict(domain="qc", verb="t1_结构完整性", kind="py", entry="scripts/v2/质检/t1_结构完整性.py", stability="工作台", writes=False, machine=True, dry=False, doc="T1 结构完整性:事实层文件级体检"),
+    dict(domain="qc", verb="t2_全量对账", kind="py", entry="scripts/v2/质检/t2_全量对账.py", stability="工作台", writes=False, machine=True, dry=False, doc="T2 全量对账:v2 总行数 = v1 冻结基准行数 + v2 源覆盖之后新增的切片行数"),
+    dict(domain="qc", verb="t3_数据质量抽查", kind="py", entry="scripts/v2/质检/t3_数据质量抽查.py", stability="工作台", writes=False, machine=True, dry=False, doc="T3 数据质量抽查:抽样月文件(随机 4 个)+ 全部日文件"),
+    dict(domain="qc", verb="t4_因子表", kind="py", entry="scripts/v2/质检/t4_因子表.py", stability="工作台", writes=False, machine=True, dry=False, doc="T4 因子表:结构(重复/正数/单调不减) + 覆盖(对照 stock_universe 有数据标的)"),
+    dict(domain="qc", verb="t5_业务层", kind="py", entry="scripts/v2/质检/t5_业务层.py", stability="工作台", writes=False, machine=True, dry=False, doc="T5 业务层:import_log 对账 + 复权抽样 + 不可能值护栏 + 派生频率核对 + 60min 视图 + 元数据表检查"),
+    dict(domain="qc", verb="t6_指标库", kind="py", entry="scripts/v2/质检/t6_指标库.py", stability="工作台", writes=False, machine=True, dry=False, doc="T6 指标库:ind_log 对账 + 滞后检查 + oracle 数值抽验"),
+    dict(domain="qc", verb="t7_指数", kind="py", entry="scripts/v2/质检/t7_指数.py", stability="工作台", writes=False, machine=True, dry=False, doc="T7 指数库:ducklake_idx(2026-09-29 由 index.duckdb 迁入)三方对账 + import_log 日粒度 + 日历连续性"),
+    dict(domain="qc", verb="t9_口径回归", kind="py", entry="scripts/v2/质检/t9_口径回归.py", stability="工作台", writes=False, machine=True, dry=False, doc="T9 口径回归:golden fixture 冻结值 vs 实时指标库逐位比对(2026-09-27 数据库优化 P2)"),
+    dict(domain="qc", verb="业务层重建", kind="py", entry="scripts/v2/质检/业务层重建.py", stability="稳定", writes=False, machine=True, dry=False, doc="业务层「可从原始层+事实层重建」——**可复现的验证载体**（J3 契约，2026-10-17 立）。"),
+    dict(domain="qc", verb="东财质检", kind="py", entry="scripts/v2/质检/东财质检.py", stability="稳定", writes=False, machine=True, dry=False, doc="东财域质检（只读）：账本/实存/接口声明三向对账 + 结构判据 + 新鲜度。"),
+    dict(domain="qc", verb="事实台账", kind="py", entry="scripts/v2/质检/事实台账.py", stability="工作台", writes=False, machine=True, dry=False, doc="事实台账驱动器 —— 把「文档里反复出现的结构计数/口径值」变成可机械核验的单一正本。"),
+    dict(domain="qc", verb="健康检查", kind="py", entry="scripts/v2/质检/健康检查.py", stability="稳定", writes=False, machine=True, dry=False, doc="v2 健康检查:日更后跑一条命令,30 秒内给出全库健康结论"),
+    dict(domain="qc", verb="元数据一致性", kind="py", entry="scripts/v2/质检/元数据一致性.py", stability="工作台", writes=False, machine=True, dry=False, doc="元数据一致性 —— `stock_universe` vs 实际数据的**只读探测**（日更末尾跑，不一致就点名）。"),
+    dict(domain="qc", verb="公告质检", kind="py", entry="scripts/v2/质检/公告质检.py", stability="稳定", writes=False, machine=True, dry=False, doc="公告域质检（ducklake_ann，2026-10-05 新增）"),
+    dict(domain="qc", verb="共享层边界", kind="py", entry="scripts/v2/质检/共享层边界.py", stability="稳定", writes=False, machine=True, dry=False, doc="共享层边界 —— 门禁域「共享层边界」/「共享层边界（自检）」"),
+    dict(domain="qc", verb="内容指纹", kind="py", entry="scripts/v2/质检/内容指纹.py", stability="稳定", writes=False, machine=True, dry=False, doc="内容指纹（Q5/Q10 落地，2026-10-04）"),
+    dict(domain="qc", verb="制品新鲜度", kind="py", entry="scripts/v2/质检/制品新鲜度.py", stability="稳定", writes=False, machine=True, dry=False, doc="制品新鲜度门禁：release 二进制必须比它依赖的源码新。"),
+    dict(domain="qc", verb="加密取数回归", kind="py", entry="scripts/v2/质检/加密取数回归.py", stability="稳定", writes=False, machine=True, dry=False, doc="加密取数回归 —— 2026-10-20「脚本升级」三条验收判据的机械版（**离线、可判红**）。"),
+    dict(domain="qc", verb="加密口径对拍", kind="py", entry="scripts/v2/质检/加密口径对拍.py", stability="工作台", writes=False, machine=True, dry=False, doc="加密市场规则口径 oracle + Rust 金标生成器（2026-10-02，加密支持 阶段 3）"),
+    dict(domain="qc", verb="加密质检", kind="py", entry="scripts/v2/质检/加密质检.py", stability="稳定", writes=False, machine=True, dry=False, doc="加密域质检（ducklake_crypto，2026-10-02 新增）"),
+    dict(domain="qc", verb="原始层开关一致性", kind="py", entry="scripts/v2/质检/原始层开关一致性.py", stability="稳定", writes=True, machine=True, dry=False, doc="原始层开关一致性（`ADATA_RAW_LAYER`）—— **只问谓词，不落盘**。"),
+    dict(domain="qc", verb="原始层接入", kind="py", entry="scripts/v2/质检/原始层接入.py", stability="稳定", writes=True, machine=True, dry=False, doc="原始层**接入覆盖**判据：取源的落地脚本必须落原始层（AGENTS 3b「任何数据第一步只能落原始层」）。"),
+    dict(domain="qc", verb="原始层质检", kind="py", entry="scripts/v2/质检/原始层质检.py", stability="稳定", writes=False, machine=True, dry=False, doc="原始层质检 —— 「lake 有数据 ⇒ 原始层必须有源原样字节」的机械判据。"),
+    dict(domain="qc", verb="发现回归", kind="py", entry="scripts/v2/质检/发现回归.py", stability="工作台", writes=False, machine=True, dry=False, doc="发现回归 —— 机械核验「历史审查发现」的现状：仍在 / 已改 / 符号消失 / 文件消失。"),
+    dict(domain="qc", verb="台账体检", kind="py", entry="scripts/v2/质检/台账体检.py", stability="工作台", writes=False, machine=True, dry=False, doc="台账体检 —— 防「台账自己漂移」（只读）。"),
+    dict(domain="qc", verb="因子对拍", kind="py", entry="scripts/v2/质检/因子对拍.py", stability="稳定", writes=False, machine=False, dry=False, doc="因子对拍.py —— 因子(alpha)子系统的**跨实现对拍**正本（门禁「因子域」，2026-10-08 新增）。"),
+    dict(domain="qc", verb="因子扩库转录", kind="py", entry="scripts/v2/质检/因子扩库转录.py", stability="工作台", writes=False, machine=False, dry=False, doc="因子扩库：**半自动转录器** —— 把参考仓 zoo 的 `compute()` 实现翻成本仓 DSL 候选定义。"),
+    dict(domain="qc", verb="因子扩库金标", kind="py", entry="scripts/v2/质检/因子扩库金标.py", stability="工作台", writes=False, machine=False, dry=False, doc="因子扩库：**参考金标生成器**（跨实现 + 跨进程）。"),
+    dict(domain="qc", verb="因子算子金标生成", kind="py", entry="scripts/v2/质检/因子算子金标生成.py", stability="一次性", writes=False, machine=True, dry=False, doc="因子算子金标生成器 —— **设计 §10 第二层验收（算子边界 oracle）**。"),
+    dict(domain="qc", verb="因子组合层", kind="py", entry="scripts/v2/质检/因子组合层.py", stability="稳定", writes=False, machine=False, dry=False, doc="因子组合层质检（D，2026-10-10 新增）—— 门禁第 21 域。"),
+    dict(domain="qc", verb="因子统计", kind="py", entry="scripts/v2/质检/因子统计.py", stability="稳定", writes=False, machine=True, dry=False, doc="因子统计（C1/C2）—— IC 半衰期/推荐调仓周期/衰减门控 + Fama-MacBeth 两阶段 + Newey-West。"),
+    dict(domain="qc", verb="因子诊断", kind="py", entry="scripts/v2/质检/因子诊断.py", stability="稳定", writes=False, machine=True, dry=False, doc="因子诊断（C3 regime 分层 + C5 分组缩尾）—— 只做**条件诊断**，不做择时。"),
+    dict(domain="qc", verb="备份体检", kind="py", entry="scripts/v2/质检/备份体检.py", stability="稳定", writes=False, machine=True, dry=False, doc="备份域体检：备份**到底在不在工作**（不是\"配置得对不对\"）。"),
+    dict(domain="qc", verb="契约兼容性", kind="py", entry="scripts/v2/质检/契约兼容性.py", stability="稳定", writes=False, machine=True, dry=False, doc="契约兼容性门禁（2026-10-04 新增，AGENTS.md 契约冻结约定的机器判据）"),
+    dict(domain="qc", verb="必驻层体检", kind="py", entry="scripts/v2/质检/必驻层体检.py", stability="稳定", writes=False, machine=True, dry=False, doc="必驻层（AGENTS.md）体检 —— 防止\"必驻层重新膨胀成第二个 docs\""),
+    dict(domain="qc", verb="性能验收", kind="py", entry="scripts/v2/质检/性能验收.py", stability="工作台", writes=False, machine=True, dry=False, doc="T4 验收 + 性能矩阵:业务层(DuckLake) vs 事实层(parquet_v2)"),
+    dict(domain="qc", verb="技能体检", kind="py", entry="scripts/v2/质检/技能体检.py", stability="稳定", writes=False, machine=True, dry=False, doc="技能体检 / 同步 —— 技能库（.agents/skills ↔ .dsh/skills）的固定体检口"),
+    dict(domain="qc", verb="挂载硬编码收敛", kind="py", entry="scripts/v2/质检/挂载硬编码收敛.py", stability="稳定", writes=False, machine=True, dry=False, doc="挂载硬编码收敛 —— 门禁域「挂载硬编码收敛」/「挂载硬编码收敛（自检）」"),
+    dict(domain="qc", verb="文档守卫", kind="py", entry="scripts/v2/质检/文档守卫.py", stability="工作台", writes=False, machine=True, dry=False, doc="文档守卫 —— 把 doc-sync 每轮「手工复制两个脚本」的两件事合并成一条命令（只读，除 --fix-bom）。"),
+    dict(domain="qc", verb="新池脚手架", kind="py", entry="scripts/v2/质检/新池脚手架.py", stability="工作台", writes=False, machine=True, dry=False, doc="新池脚手架 —— 模板生成 + 逐步判据 + 收尾清单（**默认只出计划，不写库**）"),
+    dict(domain="qc", verb="日志质检", kind="py", entry="scripts/v2/质检/日志质检.py", stability="稳定", writes=False, machine=True, dry=False, doc="日志域质检（门禁「日志域质检」，2026-10-12 新增 · 第 30 域）"),
+    dict(domain="qc", verb="日更自动化体检", kind="py", entry="scripts/v2/质检/日更自动化体检.py", stability="稳定", writes=False, machine=True, dry=False, doc="日更自动化体检 —— 定时任务\"还在不在 + 还跑不跑得动\"的机械判据。"),
+    dict(domain="qc", verb="暖机声明同步", kind="py", entry="scripts/v2/质检/暖机声明同步.py", stability="工作台", writes=False, machine=False, dry=False, doc="把 zoo 里的 `min_warmup_bars` 同步为引擎**推导值**（消除静态门告警噪音）。"),
+    dict(domain="qc", verb="期货口径对拍", kind="py", entry="scripts/v2/质检/期货口径对拍.py", stability="工作台", writes=False, machine=True, dry=False, doc="期货口径 oracle + Rust 金标生成器（2026-10-13，期货域 阶段 2）。"),
+    dict(domain="qc", verb="期货史实单日对拍", kind="py", entry="scripts/v2/质检/期货史实单日对拍.py", stability="一次性", writes=False, machine=False, dry=False, doc="期货域 D3 门槛：**史实单日对拍**（2026-10-13，一次性，看完即弃）。"),
+    dict(domain="qc", verb="期货平今平昨对拍", kind="py", entry="scripts/v2/质检/期货平今平昨对拍.py", stability="一次性", writes=False, machine=False, dry=False, doc="**平今 / 平昨 三档手续费 真数据对拍**（2026-10-13，一次性）。"),
+    dict(domain="qc", verb="期货强平对拍", kind="py", entry="scripts/v2/质检/期货强平对拍.py", stability="工作台", writes=False, machine=False, dry=False, doc="**强平 / 逐日保证金 双向核对**（2026-10-13 建立；同日接续轮改为**自足可复跑**）。"),
+    dict(domain="qc", verb="期货换月对拍", kind="py", entry="scripts/v2/质检/期货换月对拍.py", stability="工作台", writes=False, machine=True, dry=False, doc="**期货换月 真数据对拍**（2026-10-13 接续轮，资产化）。"),
+    dict(domain="qc", verb="期货质检", kind="py", entry="scripts/v2/质检/期货质检.py", stability="稳定", writes=False, machine=True, dry=False, doc="期货域质检（ducklake_fut，Asia/Shanghai + 夜盘归下一交易日）—— 2026-10-13 首版"),
+    dict(domain="qc", verb="未定义名检查", kind="py", entry="scripts/v2/质检/未定义名检查.py", stability="稳定", writes=False, machine=True, dry=False, doc="未定义名静态检查 —— 抓\"改口径留旧名\"这类**只有运行时才炸**的 NameError。"),
+    dict(domain="qc", verb="架构边界", kind="py", entry="scripts/v2/质检/架构边界.py", stability="稳定", writes=False, machine=True, dry=False, doc="架构边界 —— 门禁域「架构边界」/「架构边界（自检）」"),
+    dict(domain="qc", verb="模块级引用顺序检查", kind="py", entry="scripts/v2/质检/模块级引用顺序检查.py", stability="稳定", writes=False, machine=True, dry=False, doc="模块级引用顺序检查（2026-10-18 新增；事故来源见下）。"),
+    dict(domain="qc", verb="池库体检", kind="py", entry="scripts/v2/质检/池库体检.py", stability="稳定", writes=False, machine=True, dry=False, doc="池库体检 —— 池资产台账 + pit 真伪 + 区间守恒审计（人机双接口）"),
+    dict(domain="qc", verb="注册表同构判据", kind="py", entry="scripts/v2/质检/注册表同构判据.py", stability="稳定", writes=False, machine=True, dry=False, doc="lake 注册表同构判据 —— 门禁域「注册表同构」/「注册表同构（自检）」"),
+    dict(domain="qc", verb="生成T9金标", kind="py", entry="scripts/v2/质检/生成T9金标.py", stability="一次性", writes=False, machine=False, dry=True, doc="T9 金标（golden fixture）重生成器 —— E 盘 lake 版（2026-10-13 深度审查资产化）。"),
+    dict(domain="qc", verb="知识库检索验收", kind="py", entry="scripts/v2/质检/知识库检索验收.py", stability="稳定", writes=False, machine=False, dry=False, doc="知识库检索验收（B5，2026-10-06）—— 30 题金题集上的机械判据。"),
+    dict(domain="qc", verb="知识库质检", kind="py", entry="scripts/v2/质检/知识库质检.py", stability="稳定", writes=False, machine=True, dry=False, doc="知识库域质检（E:\\投资知识库，2026-10-06 新增 —— 门禁第 16 域）"),
+    dict(domain="qc", verb="研报质检", kind="py", entry="scripts/v2/质检/研报质检.py", stability="稳定", writes=False, machine=True, dry=False, doc="研报域质检（ducklake_rep）—— R1~R8，已挂 门禁.py「研报域质检」。"),
+    dict(domain="qc", verb="缺口归因", kind="py", entry="scripts/v2/质检/缺口归因.py", stability="工作台", writes=False, machine=True, dry=False, doc="差额精确归因(动态):事实层 1min 行数 − 业务层 minute_1_adj 行数 的逐项对平"),
+    dict(domain="qc", verb="缺陷单体检", kind="py", entry="scripts/v2/质检/缺陷单体检.py", stability="稳定", writes=False, machine=True, dry=False, doc="缺陷单体检 —— `工作区\\缺陷单\\<YYYYMMDD>-NN\\` 缺陷单库的机械判据（门禁「缺陷单域」）。"),
+    dict(domain="qc", verb="落地前门禁", kind="py", entry="scripts/v2/质检/落地前门禁.py", stability="稳定", writes=False, machine=True, dry=False, doc="落地前门禁 —— 批次**写入之前**的通用判据（移植 CHESHI staging/checker.py 的判据集，按本仓口径本地化）。"),
+    dict(domain="qc", verb="落地回归", kind="py", entry="scripts/v2/质检/落地回归.py", stability="稳定", writes=False, machine=True, dry=False, doc="落地脚本离线回归（2026-10-03 全项目深度 review 修复批次新增）"),
+    dict(domain="qc", verb="财务质检", kind="py", entry="scripts/v2/质检/财务质检.py", stability="稳定", writes=False, machine=True, dry=False, doc="⑫ 财务质检(ducklake_fin 全链路巡检)"),
+    dict(domain="qc", verb="跨域写登记", kind="py", entry="scripts/v2/质检/跨域写登记.py", stability="稳定", writes=True, machine=True, dry=False, doc="跨域写登记 —— 门禁域「跨域写登记」/「跨域写登记（自检）」"),
+    dict(domain="qc", verb="跨盘一致性", kind="py", entry="scripts/v2/质检/跨盘一致性.py", stability="工作台", writes=False, machine=True, dry=False, doc="跨盘一致性体检（2026-10-04 立，整仓迁 E 盘的三轮审计判据固化）"),
+    dict(domain="qc", verb="通道巡检", kind="py", entry="scripts/v2/质检/通道巡检.py", stability="稳定", writes=False, machine=True, dry=False, doc="⑭ 分钟数据通道巡检(保底体系的眼睛)"),
+    dict(domain="qc", verb="量级合理性", kind="py", entry="scripts/v2/质检/量级合理性.py", stability="稳定", writes=False, machine=True, dry=False, doc="量级合理性判据（数据层）"),
+    dict(domain="qc", verb="门禁", kind="py", entry="scripts/v2/质检/门禁.py", stability="稳定", writes=True, machine=True, dry=False, doc="全项目统一门禁（2026-10-01 全项目 review #28 新增）"),
+    dict(domain="qc", verb="门禁可信度", kind="py", entry="scripts/v2/质检/门禁可信度.py", stability="稳定", writes=False, machine=True, dry=False, doc="门禁可信度（元判据）—— 回答「**门禁自己可不可信**」，而不是「数据对不对」。"),
+    dict(domain="qc", verb="门禁域清单生成", kind="py", entry="scripts/v2/质检/门禁域清单生成.py", stability="工作台", writes=False, machine=False, dry=False, doc="生成 `.agents/docs/门禁域清单与演进.md` 的「当前域清单」（机械生成，**别手改那张表**）"),
+    dict(domain="qc", verb="预设体检", kind="py", entry="scripts/v2/质检/预设体检.py", stability="稳定", writes=False, machine=True, dry=False, doc="预设体检 —— DSH 双模式预设（dev 开发模式 / prod 生产模式）的机械判据。"),
+]
+
+# ─────────────────────────────────────────────────────────── Rust 侧（md_tools 子命令，12 个）
+# 与 `scripts/md_tools/src/main.rs::SUBCOMMANDS` 一一对应（F8 判一致，F11 判登记面）。
+_MD: list[dict] = [
+    dict(domain="md", verb="build-biz", kind="rust", entry="md_tools", stability="稳定",
+         writes=True, machine=True, dry=False, doc="事实层 1min → 业务层（复权入库）"),
+    dict(domain="md", verb="build-ind", kind="rust", entry="md_tools", stability="稳定",
+         writes=True, machine=True, dry=True, doc="业务层 → 指标库"),
+    dict(domain="md", verb="query-ind", kind="rust", entry="md_tools", stability="工作台",
+         writes=False, machine=True, dry=False, doc="指标导出（parquet/duckdb/csv）"),
+    dict(domain="md", verb="archive-month", kind="rust", entry="md_tools", stability="稳定",
+         writes=True, machine=True, dry=False, doc="月归档"),
+    dict(domain="md", verb="mirror", kind="rust", entry="md_tools", stability="一次性",
+         writes=False, machine=True, dry=False, doc="（已退役）只读镜像"),
+    dict(domain="md", verb="status", kind="rust", entry="md_tools", stability="稳定",
+         writes=False, machine=True, dry=False, doc="全链路数据新鲜度"),
+    dict(domain="md", verb="crypto", kind="rust", entry="md_tools", stability="稳定",
+         writes=False, machine=True, dry=False, doc="加密域只读面板"),
+    dict(domain="md", verb="rep", kind="rust", entry="md_tools", stability="稳定",
+         writes=False, machine=True, dry=False, doc="研报域只读面板"),
+    dict(domain="md", verb="kb", kind="rust", entry="md_tools", stability="稳定",
+         writes=True, machine=True, dry=False, doc="投资知识库 + 投研台"),
+    dict(domain="md", verb="lake-maintain", kind="rust", entry="md_tools", stability="稳定",
+         writes=True, machine=True, dry=False, doc="DuckLake 生命周期维护"),
+    dict(domain="md", verb="alpha", kind="rust", entry="md_tools", stability="稳定",
+         writes=True, machine=True, dry=False, doc="因子系统"),
+    dict(domain="md", verb="backup", kind="rust", entry="md_tools", stability="稳定",
+         writes=True, machine=True, dry=False, doc="快照 / 恢复 / 锚点"),
+]
+
+# ─────────────────────────────────────────────────────────── 基础设施（手维护）
+# `adata` 自己也是命令面的一部分（`adata which data adata` 应能打印出真实命令）。
+_INFRA: list[dict] = [
+    dict(domain="data", verb="adata", kind="py", entry="scripts/v2/adata.py", stability="稳定",
+         writes=False, machine=True, dry=False,
+         doc="统一命令入口（薄壳：查表 → 拼真实命令 → 透传参数与退出码）"),
+]
+
+# ─────────────────────────────────────────────────────────── apps 侧（2026-10-21 批 D）
+# 三个应用级入口都是**包**（`apps/<名>/` 带 `__init__.py` + `__main__.py`），统一用
+# `python -m apps.<名> …` 调（`target_argv` 的 `kind="py-m"` 分支），cwd 固定仓根。
+#
+# ⚠️ `writes` 的口径**严格照字段定义**（"会写 lake / 原始层"）：
+#   · `live` 写的是 `apps\live\data\live.duckdb`（实盘台账，不是 lake，也不参与日更）；
+#   · `strategy` 写 `工作区\回测\…` 产物；`sim_train` 写 `apps\sim_train\data\…` 会话。
+# 三者都**不**写数据层 ⇒ `writes=False`。它们真正会写数据层的能力在 md_tools 侧
+# （`strategy pool refresh` 等），那一侧已有自己的 `writes` 登记与判据。
+_APPS: list[dict] = [
+    dict(domain="app", verb="live", kind="py-m", entry="apps.live", stability="稳定",
+         writes=False, machine=True, dry=False,
+         doc="实盘信号台（候选/持仓/操作单/T+1 复盘）—— `python -m live`；写 apps\\live\\data\\live.duckdb，不下单"),
+    dict(domain="app", verb="strategy", kind="py-m", entry="apps.strategy", stability="稳定",
+         writes=False, machine=True, dry=False,
+         doc="策略层 Python 运行器（loader/ctx/runner + 研发循环 loop + 回测产物）"),
+    dict(domain="app", verb="sim_train", kind="py-m", entry="apps.sim_train", stability="稳定",
+         writes=False, machine=True, dry=False,
+         doc="交易模拟训练（/mtw Web 控制台、replay、报告）"),
+]
+
+COMMANDS: list[dict] = _PY + _MD + _INFRA + _APPS
+BY_KEY: dict[tuple[str, str], dict] = {(c["domain"], c["verb"]): c for c in COMMANDS}
+
+#: 域顺序（`adata help` 展示顺序；新域加在这里）
+DOMAIN_ORDER: tuple[str, ...] = ("data", "land", "qc", "meta", "contract", "md", "app")
+DOMAINS: tuple[str, ...] = tuple(d for d in DOMAIN_ORDER if any(c["domain"] == d for c in COMMANDS))
+
+STABILITIES: tuple[str, ...] = ("稳定", "工作台", "一次性")
+
+
+def lookup(domain: str, verb: str) -> dict | None:
+    """按 (域, 动词) 取命令；不存在返回 None。"""
+    return BY_KEY.get((domain, verb))
+
+
+def by_domain(domain: str, include_oneoff: bool = False) -> list[dict]:
+    """某域的命令（默认隐藏一次性）。"""
+    out = [c for c in COMMANDS if c["domain"] == domain]
+    if not include_oneoff:
+        out = [c for c in out if c["stability"] != "一次性"]
+    return sorted(out, key=lambda c: (STABILITIES.index(c["stability"]), c["verb"]))
+
+
+def by_stability(kind: str) -> list[dict]:
+    return [c for c in COMMANDS if c["stability"] == kind]
+
+
+def similar(text: str, n: int = 3) -> list[str]:
+    """给打错的命令找近似项（`adata data 日更机械2` → 建议）。"""
+    keys = [f'{c["domain"]} {c["verb"]}' for c in COMMANDS]
+    return difflib.get_close_matches(text, keys, n=n, cutoff=0.55)
+
+
+def resolve(argv: list[str]) -> tuple[dict | None, str, list[str], str]:
+    """把 `[domain, verb, *rest]` 解析成 (命令, domain, rest, 错误信息)。
+
+    · 只给一个词且**全域唯一** ⇒ 允许省略域（`adata 复盘` == `adata data 复盘`）；
+    · 一个词但多域重名 ⇒ 报"需要域"（歧义不猜）。
+    """
+    if not argv:
+        return None, "", [], "缺少域与动词（`adata help` 看全部）"
+    first = argv[0]
+    if first in DOMAINS:
+        if len(argv) < 2:
+            return None, first, [], f"域 {first} 缺少动词（`adata help {first}`）"
+        cmd = lookup(first, argv[1])
+        if cmd is None:
+            sug = similar(f"{first} {argv[1]}")
+            tip = f"；相近：{', '.join(sug)}" if sug else ""
+            return None, first, argv[2:], f"域 {first} 下没有动词 {argv[1]}{tip}"
+        return cmd, first, argv[2:], ""
+    # 省略域：全域唯一才行
+    hits = [c for c in COMMANDS if c["verb"] == first]
+    if len(hits) == 1:
+        return hits[0], hits[0]["domain"], argv[1:], ""
+    if len(hits) > 1:
+        doms = ", ".join(c["domain"] for c in hits)
+        return None, "", argv[1:], f"动词 {first} 在多个域里（{doms}）⇒ 请写 `adata <域> {first}`"
+    sug = similar(first)
+    tip = f"；相近：{', '.join(sug)}" if sug else ""
+    return None, "", argv[1:], f"未知命令 {first}{tip}（`adata help` 看全部）"
+
+
+def target_argv(cmd: dict, rest: list[str]) -> list[str]:
+    """把注册表条目翻译成**真正要跑的命令行**（adata 只做这一步，参数原样透传）。"""
+    kind = cmd["kind"]
+    if kind == "py":
+        import sys
+        return [sys.executable, str(ROOT / cmd["entry"]), *rest]
+    if kind == "rust":
+        exe = ROOT / "scripts" / "md_tools" / "target" / "release" / "md_tools.exe"
+        return [str(exe), cmd["verb"], *rest]
+    if kind == "py-m":
+        import sys
+        return [sys.executable, "-m", cmd["entry"], *rest]
+    raise ValueError(f"未知 kind: {kind}")
+
+
+def stats() -> dict:
+    return dict(
+        n=len(COMMANDS),
+        by_domain={d: sum(1 for c in COMMANDS if c["domain"] == d) for d in DOMAINS},
+        by_stability={s: sum(1 for c in COMMANDS if c["stability"] == s) for s in STABILITIES},
+        writes=sum(1 for c in COMMANDS if c["writes"]),
+        machine=sum(1 for c in COMMANDS if c["machine"]),
+        dry=sum(1 for c in COMMANDS if c["dry"]),
+    )

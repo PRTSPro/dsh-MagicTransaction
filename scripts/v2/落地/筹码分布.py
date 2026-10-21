@@ -478,7 +478,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-land", action="store_true", help="只算不落盘")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--allow-suspect-turnover", action="store_true",
-                    help="换手率 >100% 时仍然产出（缺省=拒跑，避免静默产出失效的筹码分布）")
+                    # ⚠️ argparse 的 help 会走 `help_string % params`：裸 `%` 会被当格式符，
+                    # `--help` 直接 ValueError 崩掉（2026-10-20 门禁「CLI 契约」域 F5 抓到）⇒ 写成 %%
+                    help="换手率 >100%% 时仍然产出（缺省=拒跑，避免静默产出失效的筹码分布）")
     args = ap.parse_args(argv)
     if args.self_test:
         return _self_test()

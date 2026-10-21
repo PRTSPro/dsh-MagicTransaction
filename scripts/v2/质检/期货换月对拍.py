@@ -281,4 +281,17 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
+    # ── CLI 守卫（.agents\docs\CLI接口规范.md §6；门禁「CLI 契约」域 F2/F6）──────────
+    # -h/--help 打用法退 0；未知旗标 bad_args 退 2；取值旗标缺值 bad_args。
+    # `_cli` 导入即做 stdout/stderr 编码兜底（GBK 管道下打 ⇒/✓ 不再崩，已知陷阱 14）。
+    _KNOWN_FLAGS = ('--assume-specs', '--bars', '--capital', '--contracts', '--decisions', '--freqs', '--json', '--market', '--slippage-ticks', '--specs', '--varieties')
+    _VALUE_FLAGS = ('--bars', '--capital', '--contracts', '--decisions', '--freqs', '--market', '--slippage-ticks', '--specs', '--varieties')
+    import os as _os_q, sys as _sys_q
+    _here_q = _os_q.path.dirname(_os_q.path.abspath(__file__))
+    for _d_q in (_here_q, _os_q.path.dirname(_here_q)):
+        if _d_q not in _sys_q.path:
+            _sys_q.path.insert(0, _d_q)
+    from _cli import guard_argv as _guard_q
+    _guard_q(_KNOWN_FLAGS, __doc__, value_flags=_VALUE_FLAGS,
+              command="期货换月对拍", allow_positional=False)
     sys.exit(main(sys.argv[1:]))

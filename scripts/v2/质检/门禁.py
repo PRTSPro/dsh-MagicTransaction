@@ -45,6 +45,8 @@ ROOT = Path(r"E:\A-data")
 
 # 🔴 备忘录（2026-10-16 收尾，门禁 R4）：**域名里不写套件数**。
 # 这里曾写死「策略层测试（17 套件）」而 run_all.py::SUITES 早已 19 ⇒ 门禁输出与事实不符
+# （2026-10-20 复核：SUITES 已是 **22** 套件 —— 第三次印证「域名里不写套件数」这条纪律：
+#   17 → 19 → 22，每次都是靠人发现，而这条注释本身就是"别再写数字"的证据）
 # （与 AGENTS.md 那句「12 套件」同一类漂移）。套件数以 apps\strategy\tests\run_all.py 的
 # SUITES 为准（run_all.py 自己的汇总行会报套件名与例数）。
 # ⚠️ 为什么不改成「读 SUITES 长度再拼标签」：**门禁可信度.py 静态解析本表**
@@ -76,6 +78,25 @@ GATES = [
     ("加密源（自检）", [str(ROOT / "scripts" / "v2" / "_cryptosrc.py"), "--self-test"],
      str(ROOT / "scripts" / "v2"),
      "`_cryptosrc` 的原始层键自检 5 项：逐标的一份文件 / 读回等于自己 / 忘带 raw_key 会计数", True),
+    # 2026-10-20 新增：**加密取数回归** —— 2026-10-20 历史回补（1.587 亿行）撞出的三条实测判据，
+    # 以及四项脚本改动（cover 切窗 / 令牌桶 / rows= 统一 / 静态站转正）的负例。
+    # 离线、内存桩：**不打网络、不碰真库、不写 D 盘原始层**（实测 ≈2s）。
+    #    R1 `--from-raw` 按原始层 cover 自动切窗（100 天 cover vs 整年请求 ⇒ 100 天全入库；
+    #       负例：旧"按请求窗口切"路径必红）
+    #    R2 weight 令牌桶（4 路并发的桩源里"不节流必 418 / 节流零 418"；端点权重 1/2/5/10；
+    #       `banned until` / `Retry-After` 解析）
+    #    R3 `--raw-only` 与 `--from-raw`/缺省路径的 `--json` **都有 `rows`**
+    #       （起因：生产侧编排器只认 `rows=`，两种模式格式不同 ⇒ 整晚统计成 row=0）
+    #    R4 静态站 CSV → DuckDB 直读 → kline（行数对、**DELETE 不误删相邻月**）
+    # ⚠️ 为什么**不另立"（自检）"那一行**：本脚本每个用例自带**负例**（R1 的旧路径必红 /
+    #    R2 的不节流必 418），"判据能变红"是它自己当场证的，不需要再挂一个自证域。
+    #    但它必须进 GATES：这四条判据的**唯一触发点**否则就是"有人记得手动跑" ——
+    #    本仓栽过四次（原始层质检自检 / 因子域 --full / 日志自检 / 日更机械自检），
+    #    判据随产线改动漂移而无人知。
+    ("加密取数回归", [str(ROOT / "scripts" / "v2" / "质检" / "加密取数回归.py")],
+     str(ROOT / "scripts" / "v2" / "质检"),
+     "两阶段回放按 cover 切窗（负例：旧路径必红）· weight 令牌桶（4 路桩源零 418 / 不节流必 418）· "
+     "两种模式都有 rows= · 静态站 CSV 入库不误删（**离线内存桩**，实测 ≈2s）", True),
     # 2026-10-05 新增：公告域（第 7 个在役 lake）—— 唯一性/逐日账本/markdown 落地/
     # 派生一致性（ann_master 与 fin 三表）四条是"事实源唯一化"的结构判据，
     # 没有它，公告域会重演"状态文件说成功、库内少一截"的老问题。
@@ -573,6 +594,39 @@ GATES = [
      "**10 例**（临时盘面注入违规再真跑）：共享层反向依赖必红 / 未登记 apps 依赖必红 / "
      "跨域互引必红（含『只改 SHARED 也必报』与『已登记不报』两个方向）/ 白名单陈旧必报 / "
      "语法坏文件必报；实测 ~1s", True),
+    # 2026-10-20 新增（CLI 建设轮）：**CLI 契约** —— `.agents\docs\CLI接口规范.md` 从 2026-09-25
+    # 存在至今**一直没有机器判据**：2026-09-30 审计手工补了 25 个脚本的 `--help`/未知旗标守卫，
+    # 2026-10-01/10-02 记下「37/37 全量达标」，到 2026-10-19 复核时仓库已 **129 个脚本**、
+    # **20 个既无 argparse 也无 `--help`**（`原始层质检.py --help` 实测 rc=124 = 把主流程跑起来了）。
+    # 即：**约定写了、判据没有 ⇒ 必然静默腐烂**（与「原始层接入」「跨域写登记」同一个道理）。
+    #
+    # 判据：F1 可解析 · F2 help 路径 · F3 编码兜底 · F4 模块级守卫不污染 import 方 ·
+    #       F5 `--help` 真跑通(rc=0) · F6 未知旗标 rc=2 · F7 **调用点旗标 ⊆ 声明白名单**
+    #       （补守卫时的安全网：漏一个旗标 ⇒ 03:00 日更当场 bad_args）·
+    #       F8 md_tools 分派臂 ↔ `SUBCOMMANDS` 双向一致 · F9 `help --json` 可枚举 · F10 未知子命令 rc=2。
+    # 🔴 **动态探测只在静态判据通过时执行** —— 没守卫的脚本 `--help` 会跑主流程（历史真触发过
+    #    全量财务重导），判据**不许自己成为事故源**。
+    # 成本实测（2026-10-20 本机）：静态 ~28s（133 入口 AST + 调用点扫描）；动态 129 个脚本各 2 次探测
+    # ≈ 120~200s（--jobs 8，受机器负载影响大；空载 123s / 备份并发时 195s）。
+    ("CLI 契约", [str(ROOT / "scripts" / "v2" / "质检" / "CLI体检.py"), "--check", "--jobs", "8",
+                  "--check-doc"],
+     str(ROOT),
+     "CLI 接口规范落地判据：help 路径/编码兜底/未知旗标 fail-fast/`--help` 真跑通/"
+     "调用点旗标⊆白名单/md_tools usage 与登记表一致/`help --json`；**动态探测只在静态通过时执行**；"
+     "实测 静态 ~28s + 动态 120~200s（受负载影响）", True),
+    # 2026-10-20 CLI 升级轮批 A：**命令注册表**是命令面的唯一真相（`adata` 靠它分派、文档靠它生成），
+    # 单独一域是为了"改脚本忘了登记"能秒级暴露（0.2s），不用等整轮 CLI 契约（~3min）。
+    ("CLI 注册表", [str(ROOT / "scripts" / "v2" / "质检" / "CLI体检.py"), "--registry-only"],
+     str(ROOT),
+     "F11 命令注册表 ↔ 实际入口**双向**一致：新脚本没登记（`adata help` 调不到）红 / "
+     "登记了不存在的（死条目）红 / md_tools 子命令与注册表一一对应；实测 ~0.2s", True),
+    ("CLI 契约（自检）", [str(ROOT / "scripts" / "v2" / "质检" / "CLI体检.py"), "--self-test"],
+     str(ROOT),
+     "**34 例**（临时目录造夹具真跑）：无 help 必红 / docstring 里写 --help 不算 / 无关的 `== \"--help\"` 冒充帮助路径必红 / "
+     "argparse 未接线必红 / 模块级守卫污染必红 / 注释里的 reconfigure 必红 / encoding=\"gbk\" 必红 / "
+     "`--help` 只打一行弃用必红 / rc=2 来自缺必填参数必红 / 调用点未声明旗标必红 / "
+     "md_tools 多臂漏登记必红 / `help --json` 与未知子命令各有假二进制负例 / "
+     "**注册表漏登记或死条目必红**（F11 正反例）；实测 ~60s", True),
 ]
 
 
@@ -602,6 +656,178 @@ def scan_verdict(text: str) -> 'tuple[bool, bool]':
     return bool(_WARN_PAT.search(tail)), bool(_SKIP_PAT.search(tail))
 
 
+#: 认「结论行」—— 失败域的**可归因摘要**（不是末行）。
+#: 🔴 2026-10-20 新增（门禁体系评估轮，实测驱动）：原实现把「最后一行」当结论
+#:   （`tail[-1]`），而末行往往是**补充说明**而不是结论。两个实锤（都对归因产生过误导）：
+#:   · `加密域质检`：509 次运行里 477 次 rc=1，末行**全部**是
+#:     `⚠️ 1 条判据本次未验（多为需 --online 的抽样对拍）` ⇒ 按末行归因会得出
+#:     「它是个恒红的无信息域」的**错误结论**；真因是 `✗ C3 周期连续性 —— 整天缺失 62065 个`。
+#:   · `备份域`：末行是 `修：看 备份体系.md §3.3` 这类**处置提示**，不是本次判据结论。
+#:   ⇒ 失败域优先取**结论行**（`结论`/`判读`/`==> ... FAIL|WARN`，取最靠后一个）；
+#:   找不到再退回含 `FAIL` 的行；都没有才用末行。
+#:   **只改归因展示（人读「结论」列 + 日志 gate.domain.conclusion），不改 rc、不改任何判据。**
+_CONCL_PAT = re.compile(r'(?:结论|判读|verdict|==>)[^\n]{0,120}', re.I)
+_FAIL_PAT = re.compile(r'FAIL[^\n]{0,120}')
+
+
+def scan_conclusion(text: str) -> str:
+    """失败域的可归因摘要（结论行 > 含 FAIL 的行 > 末行）。"""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return "（无输出）"
+    for pat in (_CONCL_PAT, _FAIL_PAT):
+        hits = [m.group(0).strip() for ln in lines[-60:] for m in [pat.search(ln)] if m]
+        if hits:
+            return hits[-1]
+    return lines[-1]
+
+
+# ── 各域「上次真跑」台账（2026-10-20 新增，--status）───────────────────────────────
+# 🔴 **为什么需要它**（老板 2026-10-20 提问："不涉及数据域的开发交付也要跑数据域质检吗"）：
+#   答案是不需要 —— **数据域质检已经由每日全量门禁覆盖**（23:00 DSH 质检任务 + 03:30
+#   `日更机械` 的 b4「全项目门禁（收尾判据）」；实测 9 天 12 次全量档）。
+#   开发交付时**重复跑同一批数据域 = 零信息量**，而且它占全量成本的 63%。
+#   缺的那一环是：交付时**怎么确认"数据域昨天/今天真的验过且是绿的"** ——
+#   以前只能"再跑一遍"，这才是 480 次运行里大量重复的根因。
+#   ⇒ `--status` 读 `logs\`（每域每次运行都有 `gate.domain` 事件）回答这个问题，**秒级、不跑任何域**。
+#
+# ⚠️ 它**不是判据**：rc 恒 0，只报事实。强制力留给「门禁可信度」的 G1/G4 与将来的 G6(max-age)。
+_DATA_DOMAINS = {
+    "数据层质检 T1~T10", "原始层质检", "加密域质检", "池库体检", "财务质检（PIT 事件表）",
+    "东财域质检", "公告域质检", "研报域质检", "期货域质检", "ETF 域质检",
+    "数据量级合理性（真跑档）", "内容指纹", "数据层健康检查", "业务层重建", "lake 视图路径",
+}
+_DATA_FRESH_H = 48      # 数据类：48h 内必须有一次**全量档且全绿**（每天 1~2 次全量 ⇒ 留一天余量）
+_STRUCT_FRESH_H = 168   # 结构/代码类：7 天内有一次全量档全绿即可
+
+
+def _dw(s: str) -> int:
+    """显示宽度（中文/全角算 2）。"""
+    import unicodedata as _u
+    return sum(2 if _u.east_asian_width(c) in "WF" else 1 for c in s)
+
+
+def _pad(s: str, width: int) -> str:
+    return s + " " * max(0, width - _dw(s))
+
+
+def _print_status(days: int, as_json: bool) -> int:
+    """读 logs 里的 gate.domain / run.start，逐域报「上次真跑 / 上次全量绿 / 距今」。"""
+    import datetime as _dt
+    import glob as _glob
+    now = _dt.datetime.now(_dt.timezone.utc)
+    dirs = []
+    for i in range(max(1, days)):
+        d = (_dt.date.today() - _dt.timedelta(days=i)).isoformat()
+        p = ROOT / "logs" / d
+        if p.is_dir():
+            dirs.append(p)
+    runs = {}                       # run_id -> {"argv": [...], "doms": {name: (rc, ts)}}
+    for d in dirs:
+        for f in _glob.glob(str(d / "*.jsonl")):
+            try:
+                fh = open(f, "r", encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            with fh:
+                for ln in fh:
+                    if "门禁" not in ln:
+                        continue
+                    if '"gate.domain"' in ln:
+                        pass
+                    elif '"run.start"' in ln:
+                        pass
+                    else:
+                        continue
+                    try:
+                        e = json.loads(ln)
+                    except Exception:
+                        continue
+                    rid = e.get("run_id") or ""
+                    if not rid.endswith("-门禁"):
+                        continue
+                    rec = runs.setdefault(rid, {"argv": [], "doms": {}})
+                    ev = e.get("event")
+                    if ev == "run.start":
+                        rec["argv"] = (e.get("data") or {}).get("argv") or []
+                    elif ev == "gate.domain":
+                        name = (e.get("msg") or "").rsplit(" rc=", 1)[0]
+                        rec["doms"][name] = (e.get("rc"), e.get("ts") or "")
+    # 「全量档」= argv 里没有子集旗标 **且 实际跑到的域数 ≥ 40**。
+    # 🔴 第二个条件不可省（2026-10-20 实测踩到）：一个被中途杀掉、只跑了 16 个域且恰好都绿的 run，
+    #    argv 是干净的 `[]` ⇒ 单看 argv 会把它判成"全量档全绿"，从而给那 16 个域记上一条**假绿**。
+    #    这正是本仓反复踩的"假绿比漏报更伤"。阈值取 40（实测完整档 45~64 域，卡在中间留余量）。
+    full_ids = {rid for rid, r in runs.items()
+                if len(r["doms"]) >= 40
+                and not any(x in r["argv"] for x in ("--fast", "--only", "--affect", "--sec"))}
+    green_full = {rid for rid in full_ids
+                  if all(rc == 0 for rc, _ in runs[rid]["doms"].values())}
+
+    rows = []
+    for gate in GATES:
+        name = gate[0]
+        last_any = last_full = last_green = None
+        for rid, r in runs.items():
+            hit = r["doms"].get(name)
+            if not hit or not hit[1]:
+                continue
+            rc, ts = hit
+            if last_any is None or ts > last_any[0]:
+                last_any = (ts, rc)
+            if rid in full_ids:
+                if last_full is None or ts > last_full[0]:
+                    last_full = (ts, rc)
+                if rc == 0 and (last_green is None or ts > last_green[0]):
+                    last_green = (ts, rc)
+
+        def _age(t):
+            try:
+                return (now - _dt.datetime.fromisoformat(t)).total_seconds() / 3600
+            except Exception:
+                return None
+        a_any, a_green = (_age(last_any[0]) if last_any else None), (_age(last_green[0]) if last_green else None)
+        is_data = name in _DATA_DOMAINS
+        limit = _DATA_FRESH_H if is_data else _STRUCT_FRESH_H
+        if a_green is not None and a_green <= limit:
+            verdict = "✓"
+        elif last_green is None:
+            verdict = "✗ 无全量绿" if is_data else "· 无全量绿"
+        else:
+            verdict = "⚠️ 超期"
+        rows.append({"domain": name, "data": is_data, "verdict": verdict,
+                     "age_any_h": round(a_any, 1) if a_any is not None else None,
+                     "age_green_h": round(a_green, 1) if a_green is not None else None,
+                     "last_green_ts": (last_green[0][:19] if last_green else None),
+                     "last_rc": (last_full[1] if last_full else None), "limit_h": limit})
+
+    n_over = sum(1 for r in rows if r["verdict"].startswith(("⚠️", "✗")))
+    if as_json:
+        print(json.dumps({"schema": 1, "ok": True, "command": "门禁 --status",
+                          "data": {"window_days": days, "runs": len(runs), "full_runs": len(full_ids),
+                                   "green_full_runs": len(green_full), "domains": rows,
+                                   "overdue": n_over}}, ensure_ascii=False))
+        return 0
+    print(f"窗口 {days} 天：门禁 run {len(runs)} 次；全量档 {len(full_ids)} 次（全绿 {len(green_full)} 次）")
+    print("≡" * 62)
+    print(f"{_pad('域', 26)}{_pad('上次全量绿', 18)}{_pad('距今', 9)}{_pad('上次任意', 9)}判定")
+    print("-" * 78)
+    for r in rows:
+        g = r["last_green_ts"][5:16] if r["last_green_ts"] else "—"
+        ag = f"{r['age_green_h']:.1f}h" if r["age_green_h"] is not None else "—"
+        aa = f"{r['age_any_h']:.1f}h" if r["age_any_h"] is not None else "—"
+        lim = f"{r['limit_h']}h"
+        print(f"{_pad(r['domain'], 26)}{_pad(g, 18)}{_pad(ag, 9)}{_pad(aa, 9)}{r['verdict']}"
+              f"{('   (阈值 ' + lim + ')') if r['verdict'].startswith(('⚠️', '✗')) else ''}")
+    print("=" * 78)
+    print(f"超期/无全量绿：{n_over} / {len(rows)} 个域")
+    if n_over:
+        print("⚠️ 数据类域（'✗ 无全量绿' / 24~48h 内无绿）表示**库里的数据最近没被验过**；"
+              "结构类超期表示**该判据很久没真跑**。两者都说明「交付前该补跑这些域」，"
+              "而不是把整个门禁再跑一遍。")
+    print("提示：交付前 = 本表无超期 + 本次改动影响的域全部跑过（--only / --affect）。")
+    return 0
+
+
 # ── 统一日志（2026-10-12 接入）：人读 print 照旧（_LOG.tee 先写原流），逐行同时落盘 logs\
 # 契约正本 .agents\docs\日志系统.md（一次进程运行 = 一个 logs\<日期>\<run_id>.jsonl）
 import os as _os_log, sys as _sys_log
@@ -619,12 +845,19 @@ def main() -> int:
     ap.add_argument("--fail-on-warn", action="store_true",
                     help="把「有域报 WARN」也当失败（默认只标注不红）")
     ap.add_argument("--only", help="只跑名字含该子串的域（如 --only 策略）")
+    ap.add_argument("--status", action="store_true",
+                    help="只看「各域上次真跑」台账（读 logs，秒级，不跑任何域；rc 恒 0）")
+    ap.add_argument("--status-days", type=int, default=7, metavar="N",
+                    help="--status 的回看窗口天数（缺省 7）")
     ap.add_argument("--timeout", type=int, default=1800, metavar="SEC",
                     help="单个域的超时秒数（缺省 1800；超时判 rc=124，不再无限等）")
     try:
         a = ap.parse_args()
     except SystemExit as e:
         return 0 if e.code in (0, None) else 2
+
+    if a.status:                       # 2026-10-20：交付前"看台账"而不是"重跑一遍"
+        return _print_status(a.status_days, a.json)
 
     picked = []
     for name, argv, cwd, why, fast in GATES:
@@ -696,14 +929,15 @@ def main() -> int:
                         f"不是通过；查它是不是卡在子进程/网络等待，或 --timeout 放宽")
         el = time.time() - t0
         tail = [ln.strip() for ln in out_all.splitlines() if ln.strip()][-1:] or ["（无输出）"]
+        concl = scan_conclusion(out_all)      # 2026-10-20：可归因摘要（结论行优先，见 scan_conclusion）
         has_warn, has_skip = scan_verdict(out_all)
-        rows.append((name, rc, round(el, 1), why, tail[0][:90], has_warn, has_skip))
+        rows.append((name, rc, round(el, 1), why, tail[0][:90], has_warn, has_skip, concl[:160]))
         # 统一日志：逐域一条结构化事件（谁跑多久、rc 几、WARN/SKIP 判读、尾行）
         # —— 人读表已由 tee 收进日志，这条让它能被 日志.py stats/grep 按域直接筛（域级耗时对比）
         # quiet=True：人读表已由 tee 收进日志，这条只为机器侧按域筛（别污染门禁的人读表格）
         _LOG.event("gate.domain", f"{name} rc={rc}", quiet=True,
                    rc=rc, seconds=round(el, 1), warn=has_warn, skip=has_skip, why=why,
-                   tail=tail[0][:200])
+                   tail=tail[0][:200], conclusion=concl[:200])
         if rc != 0:
             failed.append((name, rc, out_all))
         elif has_warn:
@@ -713,21 +947,22 @@ def main() -> int:
         print(json.dumps({"schema": 1, "ok": not (failed or (a.fail_on_warn and warned)),
                           "command": "全项目门禁",
                           "data": {"gates": [{"name": n, "rc": rc, "seconds": s, "why": w,
-                                              "tail": t, "warn": hw, "skip": hs}
-                                             for n, rc, s, w, t, hw, hs in rows],
+                                              "tail": t, "conclusion": cd,
+                                              "warn": hw, "skip": hs}
+                                             for n, rc, s, w, t, hw, hs, cd in rows],
                                    "failed": [n for n, _, _ in failed],
                                    "warned": warned,
-                                   "skipped_marked": [n for n, _, _, _, _, _, hs in rows if hs]}},
+                                   "skipped_marked": [n for n, _, _, _, _, _, hs, _ in rows if hs]}},
                          ensure_ascii=False))
         return 1 if (failed or (a.fail_on_warn and warned)) else 0
 
     print("=" * 96)
     print(f"{'域':<24} {'退出码':<7} {'判读':<9} {'耗时':<8} 结论")
     print("-" * 96)
-    for n, rc, s, w, t, hw, hs in rows:
+    for n, rc, s, w, t, hw, hs, cd in rows:
         mark = "✓" if rc == 0 else "✗"
         tag = ("WARN" if hw else "") + ("+SKIP" if hs else "")
-        print(f"{n:<24} {mark} {rc:<5} {tag:<9} {s:>6.1f}s  {t}")
+        print(f"{n:<24} {mark} {rc:<5} {tag:<9} {s:>6.1f}s  {(cd if rc != 0 else t)}")
     print("=" * 96)
     print(f"覆盖：{len(rows)} 个域" + ("（--fast 已跳过数据层全量质检）" if a.fast else ""))
     if warned:

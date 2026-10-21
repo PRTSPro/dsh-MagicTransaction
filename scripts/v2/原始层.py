@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 r"""原始层（Source Raw Layer）—— **源返回的原样字节** 的落盘正本。
 
+用法：%PY% scripts\v2\原始层.py [--self-test | --stats [--domain D] [--json] | --check [D]]
+
 为什么有这个东西（2026-10-13 老板指示）
 =========================================
 规则（写死）：**进 DuckLake 的数据，必须先落原始层；原始层只存源原样的字节。**
@@ -53,7 +55,7 @@ lake 里的一切都是"源数据的字段映射结果"（列改名 / 列位映�
 
 **人工补丁（`.patched`）规矩**：源不可重拉、而库内值确有错时，允许写
 `<标识>.gz.patched`（同样是"想要的源字节"），**但必须**在 `patch()` 里写明
-`--reason` 与来源 —— 不许静默伪造原始层。读取侧用 `iter_stored()` 只看 `.gz`，
+`patch()` 的 `reason=` 与来源 —— 不许静默伪造原始层。读取侧用 `iter_stored()` 只看 `.gz`，
 门禁侧单独统计 `.patched` 并对账（见 质检\原始层质检.py）。
 
 契约
@@ -838,6 +840,27 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
+    # ── CLI 守卫（.agents\docs\CLI接口规范.md §6；门禁「CLI 契约」域 F2/F6）──────────
+    # -h/--help 打用法退 0；未知旗标 bad_args 退 2；取值旗标缺值 bad_args。
+    # 🔴 本模块是**共享层**：不能 import `_cli`（门禁「共享层边界」B1 逐模块允许集：原始层 → 只许 `路径`）
+    #    ⇒ 守卫就地实现（与 `_cli.guard_argv` 同语义，只是不建依赖边）。
+    import sys as _sys_q
+    _KNOWN_FLAGS = ('--self-test', '--stats', '--json', '--domain', '--check')
+    _VALUE_FLAGS = ('--domain',)
+
+    def _guard_argv(argv):
+        for _i, _a in enumerate(argv):
+            if _a in ("-h", "--help"):
+                print(__doc__)
+                raise SystemExit(0)
+            if _a.startswith("-") and _a not in _KNOWN_FLAGS:
+                print(f"bad_args: 原始层 未知参数 {_a}（--help 看用法）", file=_sys_q.stderr)
+                raise SystemExit(2)
+            if _a in _VALUE_FLAGS and (_i + 1 >= len(argv) or argv[_i + 1].startswith("--")):
+                print(f"bad_args: 原始层 {_a} 缺少值（--help 看用法）", file=_sys_q.stderr)
+                raise SystemExit(2)
+        return argv
+
     import sys
     # 🔴 GBK 控制台/计划任务下打印 ⑪ / ⑫ / ⇒ 会 UnicodeEncodeError 崩在**输出**上，
     #    看起来像"脚本坏了"（已知陷阱 #14，2026-10-18 本文件的自检又踩一次）。
@@ -846,4 +869,5 @@ if __name__ == "__main__":
             _s.reconfigure(encoding="utf-8", errors="replace")
         except Exception:                                          # noqa: BLE001
             pass
+    _guard_argv(sys.argv[1:])
     sys.exit(main(sys.argv[1:]))

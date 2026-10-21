@@ -23,7 +23,7 @@ r"""备份域体检：备份**到底在不在工作**（不是"配置得对不�
 | B3 | 无近期 `.aborted-*`（看门狗中止）/ 无陈旧 `_INCOMPLETE` / 无陈旧 `.auto.lock` | 有跑挂掉、或有卡死的写方 |
 | B4 | 对**最新一份**快照真跑 `backup verify`（rc=0） | 快照结构不可恢复（**这是唯一的"能不能恢复"判据**） |
 | B5 | G: 余量 ≥ `MIN_FREE_GB`（水位守卫是 150 GB） | 空间不足会拒绝落盘 = 备份停摆 |
-| B6 | 近 24h 新增快照 ≤ `MAX_SNAPS_24H`（口径 = 480 min ⇒ 期望 ≤3） | 有触发路径**绕过节流**（每份都要给全树建硬链接，G: 是机械盘） |
+| B6 | 近 24h 新增快照 ≤ `MAX_SNAPS_24H`（口径 = **1440 min（老板 2026-10-20 令：一天一份）** ⇒ 期望 ≤1） | 有触发路径**绕过节流**（每份都要给全树建硬链接，G: 是机械盘） |
 | B7 | 保留策略该删的都删掉了（`prune --dry-run` 待删 < 5） | prune 又被掐住了（曾在 2026-10-16 前连着失败 6 天） |
 | B8 | 最近一份 `raw` 档存在且 ≤ `RAW_MAX_AGE_DAYS` 天 | 原始层（**不可再生**：腾讯 m1 只留 ~3.3 日）没有兜底副本 |
 
@@ -59,7 +59,9 @@ DEST = Path(r"G:\A-data_snapshots")
 
 MIN_FREE_GB = 300.0        # 低于它 = 空间守卫（150 GB 水位）随时会兜不住
 WARN_FREE_GB = 500.0
-MAX_ANCHOR_LAG_H = 12.0    # 480 min 节流 + 余量：超 12h 说明备份真落后了
+# 🔴 2026-10-20 老板令「一天一份」：节流 480 → 1440 分钟 ⇒ 锚点滞后阈值同步 12h → 26h
+#    （1440 min + 2h 余量）。不改就会变成"每天备份的正常状态被判 B2 红"= 假红。
+MAX_ANCHOR_LAG_H = 26.0    # 1440 min 节流 + 余量：超 26h 说明备份真落后了
 ABORT_RECENT_H = 24.0      # 近 24h 有过看门狗中止 ⇒ 判红
 INCOMPLETE_STALE_H = 6.0   # 未完成快照超过它还没完成 ⇒ 疑似停摆
 # `.deleting` 残留的告警阈值：**2026-10-16 起删除只在周末夜间窗口跑**（老板定）⇒
@@ -67,7 +69,10 @@ INCOMPLETE_STALE_H = 6.0   # 未完成快照超过它还没完成 ⇒ 疑似停�
 # 否则判据会天天红（"训练人忽略告警"）。⚠️ 残留**永远照报**（不静默），只是不判红。
 DELETING_STALE_H = 8 * 24.0
 LOCK_STALE_MIN = 30.0      # `.auto.lock` 陈旧阈值（`AutoLock::acquire` 同值）
-MAX_SNAPS_24H = 6          # 口径 480 min ⇒ 期望 ≤3；>6 说明有路径绕过节流
+# 🔴 2026-10-20：口径 480 → **1440 min**（老板令"一天一份"）⇒ 期望 ≤1 份/天、>2 份即"绕过节流"。
+#    阈值从 6 收到 2（**变严**：旧口径下 4 份/天也只是 WARN 边上的 PASS，正是 2026-10-20
+#    一晚叠出 4 份 `_INCOMPLETE` 残骸却没人报警的原因）。
+MAX_SNAPS_24H = 2          # 口径 1440 min ⇒ 期望 ≤1；>2 说明有路径绕过节流
 RAW_MAX_AGE_DAYS = 14
 TASKS = (
     ("A-data backup auto", "auto"),
@@ -176,7 +181,7 @@ def verdict_free_gb(gb: float) -> tuple[str, str]:
 def verdict_snaps_24h(n: int) -> tuple[str, str]:
     if n > MAX_SNAPS_24H:
         return "WARN", f"近 24h 新增 {n} 份 > {MAX_SNAPS_24H} ⇒ 疑似有触发路径绕过节流"
-    return "PASS", f"近 24h 新增 {n} 份（口径 ≤3 份/天）"
+    return "PASS", f"近 24h 新增 {n} 份（口径 ≤1 份/天 = 1440 min 节流）"
 
 
 def verdict_raw_age(days: float | None) -> tuple[str, str]:
@@ -516,7 +521,11 @@ def self_test(verbose: bool = True) -> list[tuple[str, bool]]:
        and not PROD_LAKE_RE.match("工作区/备份体系审查_20261016/_scratch/lake_lab/catalog.db"))
     ck("锚点一致 ⇒ PASS", verdict_anchor_lag(None)[0] == "PASS")
     ck("锚点滞后 3h ⇒ WARN", verdict_anchor_lag(3)[0] == "WARN")
-    ck("锚点滞后 20h ⇒ FAIL", verdict_anchor_lag(20)[0] == "FAIL")
+    # 🔴 2026-10-20：节流 480→1440 min ⇒ 阈值 12h→26h。用例值跟着改（**不是放宽**：
+    #    「26h 就 FAIL」比「12h 就 FAIL」更宽，但那是因为一天一份的正常状态本来就会到 24h；
+    #    真正的判据强度由 B6「份数」+ B11「删除窗口」承担）。
+    ck("锚点滞后 20h ⇒ WARN（1440 min 节流下的正常区间）", verdict_anchor_lag(20)[0] == "WARN")
+    ck("锚点滞后 30h ⇒ FAIL（超 26h = 真落后了一整天）", verdict_anchor_lag(30)[0] == "FAIL")
     ck("无中止 ⇒ PASS", verdict_abort_age(None)[0] == "PASS")
     ck("1h 前中止但之后有成功快照 ⇒ WARN（已自愈）",
        verdict_abort_age(1, newer_than_last_snap=False)[0] == "WARN")
@@ -526,7 +535,11 @@ def self_test(verbose: bool = True) -> list[tuple[str, bool]]:
     ck("余量 100GB ⇒ FAIL", verdict_free_gb(100)[0] == "FAIL")
     ck("余量 400GB ⇒ WARN", verdict_free_gb(400)[0] == "WARN")
     ck("余量 2TB ⇒ PASS", verdict_free_gb(2000)[0] == "PASS")
-    ck("24h 内 3 份 ⇒ PASS", verdict_snaps_24h(3)[0] == "PASS")
+    # 🔴 2026-10-20：口径 1440 min ⇒ 期望 **≤1 份/天**、阈值 2。
+    #    旧用例「3 份 ⇒ PASS」正是 2026-10-20 一晚叠 4 份残骸却全绿的漏洞，收到 WARN。
+    ck("24h 内 1 份 ⇒ PASS（一天一份的正常状态）", verdict_snaps_24h(1)[0] == "PASS")
+    ck("24h 内 3 份 ⇒ WARN（超 1440 min 口径 ⇒ 有路径绕过节流）",
+       verdict_snaps_24h(3)[0] == "WARN")
     ck("24h 内 8 份 ⇒ WARN", verdict_snaps_24h(8)[0] == "WARN")
     ck("无 raw ⇒ WARN", verdict_raw_age(None)[0] == "WARN")
     ck("raw 3 天 ⇒ PASS", verdict_raw_age(3)[0] == "PASS")
@@ -581,7 +594,13 @@ def main() -> int:
         if bad:
             print("  自检不过 ⇒ 判据本身失效：%s" % "；".join(bad))
         if fails:
-            print(f"\n  {len(fails)} 条判红 —— 备份链有问题，别等它自己好。")
+            # 🔴 2026-10-20：尾行必须**携带本次失败项的 code**。
+            # 旧实现只打一句固定修法提示 ⇒ 任何判据红都是同一行，门禁「结论」列看到的
+            # 永远是 `修：看 备份体系.md §3.3 ...`，**一天 4 次红的尾行一模一样却原因不同**
+            # （2026-10-20 实测：B1 遗留 Last Result、B11 删除窗口停摆、B3 残骸越线三种混在一起，
+            #  光看尾行分不出是哪种）。这与"加密域 477 次红尾行全是那句未验"是同一个缺陷族。
+            _codes = ",".join(r["code"] for r in fails[:6])
+            print(f"\n  {len(fails)} 条判红（{_codes}）—— 备份链有问题，别等它自己好。")
             print("  修：看 .agents\\docs\\备份体系.md §3.3 与 已知陷阱「备份 prune 被看门狗误杀」条")
         elif warns:
             print(f"\n  全绿但有 {len(warns)} 条 WARN（判读列要看）")

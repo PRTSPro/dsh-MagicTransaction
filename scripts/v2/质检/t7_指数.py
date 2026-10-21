@@ -1,4 +1,5 @@
 r"""T7 指数库:ducklake_idx(2026-09-29 由 index.duckdb 迁入)三方对账 + import_log 日粒度 + 日历连续性
+用法：%PY% scripts\v2\质检	7_指数.py [--json]（也由 run_all.py 以模块方式调用）
           + OHLC 一致性 + universe 一致性 + 新浪对账(联网,容错 SKIP)
 成本受控:idx_day 全表 <10 万行,结构类检查全量;新浪对账 3 只 × 近 60 交易日。
 口径依据:工作区\指数数据库_20260925\_打样报告.md(容差 0.01 = 腾讯两位小数

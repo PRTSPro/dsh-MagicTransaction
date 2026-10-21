@@ -349,6 +349,15 @@ def self_test() -> int:
     return 0 if ok else 1
 
 
+#: 子命令单一来源（`help --json` 与门禁 F13 都读它；与 main() 的分派一一对应）
+SUBCOMMANDS = (
+    ("new", "出单（--title/--area/--severity/--owner/--acceptance）"),
+    ("list", "列单（--status/--area/--json）"),
+    ("show", "看单据正文与六段完整度"),
+    ("close", "关单（--id/--note）"),
+)
+
+
 def main() -> int:
     _force_utf8()
     args = sys.argv[1:]
@@ -356,6 +365,11 @@ def main() -> int:
         return self_test()
     as_json = "--json" in args
     args = [a for a in args if a != "--json"]
+    if args and args[0] == "help" and as_json:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from _cli import emit_subcommands_json
+        emit_subcommands_json("缺陷单", SUBCOMMANDS)
+        return 0
     if not args or args[0] in ("-h", "--help"):
         print(__doc__)
         return 0

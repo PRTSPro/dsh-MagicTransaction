@@ -53,7 +53,8 @@ r"""
     python 加密质检.py --symbols BTCUSDT,ETHUSDT   # 限定标的（缺省：库内全部）
     python 加密质检.py --online --funding-xcheck 5 # 资金费对拍抽样只数（缺省 2）
     python 加密质检.py --no-baseline   # 不读不写"缺口收敛"基线（纯只读跑一次；收敛判据本次未验）
-    python 加密质检.py --selftest      # 离线判据自证（C3 缺口分档+收敛 / C7 覆盖 / C4 资金费结构，不连库）
+    python 加密质检.py --selftest      # 离线判据自证（C3 缺口分档+收敛 / C7 覆盖 / C4 资金费结构 /
+                                       #   C4b 点级完整性 / C9 周期契约 / C10 标记价可用率，不连库）
 """
 from __future__ import annotations
 
@@ -81,6 +82,64 @@ CMD = "加密质检"
 
 #: 交易所只保留最近 30 天的那几张表（其"旧"不是缺陷）
 RECENT_ONLY = ("open_interest", "long_short", "taker_ratio")
+
+#: 🔴 **最新一天宽限（老板 2026-10-21 批准）** —— 判据只要求「**到 `今天 - 本值` 为止**」齐全。
+#:
+#: 为什么必须给：2026-10-20 老板定的节奏是「**小时链只落原始层**（c1 `--raw-only`，完全不碰
+#: duckdb）+ **23:00 一次性入库**（`--phase cryptonight` 的 n1），AGENTS.md「定位」节里写死的
+#: 代价就是「库里加密数据**当天最多落后 1 天**」。而改动前 C3/C7 的口径是「今天之前的每一天
+#: 都齐 / 15m 落后 ≤3h」—— 与已批准的节奏**直接冲突** ⇒ 库里数据完全正常时判据也必然红
+#: （红的是判据与节奏不一致，不是数据）。按 UTC 算：UTC 日 D 的 0~15 时之间，库里最新完整日
+#: 只能是 D-2 ⇒ 只宽限 1 天仍会在这个时段误红，故取 **2**（= 落后 1 天 + 跨日那半天）。
+#: ⚠️ 这**不是**放弃缺漏判定：`D-1`、`D` 之外的所有历史日仍逐日判红，缺口数照样进基线收敛检查。
+LATEST_DAY_GRACE_DAYS = 2
+
+#: 「源侧结构缺段」豁免账本（老板 2026-10-21 批准）—— 路径与结构见 `load_source_gaps()`。
+SOURCE_GAP_LEDGER = Path(r"E:\A-data\_state\加密\源侧缺段.json")
+
+
+def load_source_gaps(path=None) -> list:
+    """读「源侧结构缺段」豁免账本 → `[{symbol, freqs, lo, hi, reason, evidence}]`。
+
+    🔴 为什么要有这个账本（2026-10-21，老板批准后才加）：C3 的口径是"标的自身跨度内、
+    `< 判据日` 的每一天都必须有该周期的行"。但**有些日子源侧本来就没有数据** ——
+    实测 `TLMUSDT` 2023-03 整月：REST `/fapi/v1/klines` 返回 **0 根**，归档月度
+    `TLMUSDT-1h-2023-03.zip` 全月只有 **36 根 1h**（交易所当时几乎无成交 / 历史被重上架切断）。
+    这种段**补不出来**，硬判红就是"判据在要求不存在的数据"，只会训练人忽略告警。
+
+    ⚠️ 三条防滥用红线（写死在代码里，不靠自觉）：
+      ① 每条**必须**有非空 `reason` 与 `evidence`，否则 C3 直接判红
+         （不许拿它当静音开关）；
+      ② 只豁免**指定周期 × 指定日期区间**，不写 `freqs` 就一条都不豁；
+      ③ 若豁免区间后来**真的有数据了**，C3 报 WARN 提示摘除（账本要跟着数据走）。
+    """
+    path = path or SOURCE_GAP_LEDGER
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return []
+    except Exception as e:                                      # noqa: BLE001
+        raise ValueError(f"源侧缺段账本无法解析：{path}：{e}") from e
+    out = []
+    for i, e in enumerate(data.get("entries") or []):
+        bad = [k for k in ("symbol", "lo", "hi", "reason", "evidence") if not e.get(k)]
+        if bad or not e.get("freqs"):
+            raise ValueError(f"源侧缺段账本第 {i} 条缺字段 {bad or ['freqs']}（不许当静音开关）")
+        out.append(e)
+    return out
+
+
+def gap_exempt(entries, symbol, freq, day) -> bool:
+    """该 `(标的, 周期, 日)` 是否落在某条**已核实**的源侧缺段内（纯函数，自检可注入）。"""
+    for e in entries or ():
+        if e["symbol"] != symbol or freq not in (e.get("freqs") or ()):
+            continue
+        if str(e["lo"]) <= str(day) <= str(e["hi"]):
+            return True
+    return False
+
+
 #: 水位滞后的容忍（小时）—— 按各表自身节奏给，不搞一刀切
 LAG_LIMIT = {"kline": 3.0, "funding": 9.0, "open_interest": 3.0,
              "long_short": 3.0, "taker_ratio": 3.0,
@@ -101,6 +160,19 @@ LAG_LIMIT = {"kline": 3.0, "funding": 9.0, "open_interest": 3.0,
              # ×2 留"整轮失败/跳过一次刷新"的余量；"停更半天"照样抓得住
              # （比 1h/1d 的 26h 严得多 —— 那个 26h 是"日更每日一步"时代的遗留值）。
              "kline:4h": 8.0, "kline:8h": 16.0}
+
+# 🔴 **2026-10-21 老板批准：把上面"日更每日一步"的 26h 口径**推广到全部键**。
+# 起因：数据入库从"每小时"改成"23:00 一次性"（见 `LATEST_DAY_GRACE_DAYS` 的注释），
+# 于是**所有**数据集的水位天然落后 ≤1 天：`funding` 原来 9h、`open_interest`/`long_short`/
+# `taker_ratio`/`kline:15m`/`kline:30m` 原来 3h ⇒ 库里完全正常时也天天空半天红。
+# 现在统一按 **26h（= 1 天 + 2h 余量）**；比它更大才叫"停更"。
+# ⚠️ 只放宽**阈值**，判据结构与"逐 freq 都要看"的覆盖不变 —— 真停更照样抓得住。
+LAG_LIMIT_FOLLOW_DAILY = 26.0
+for _k in ("kline", "funding", "open_interest", "long_short", "taker_ratio",
+           "kline:15m", "kline:30m"):
+    LAG_LIMIT[_k] = LAG_LIMIT_FOLLOW_DAILY
+del _k
+
 
 #: 「缺口在收敛」判据（Q10(c)）的**上一轮基线**存放处。
 #: 为什么必须落盘：判据是"跨轮比较"，而每一轮质检都是**独立进程**（门禁 / 人工 / 日更后各跑一次）
@@ -357,6 +429,8 @@ def c3_minute_continuity(con, rep: Report, symbols: list, *, use_baseline: bool 
     由本函数在末尾**原子写**回；首轮无基线只写不判（见 `compare_baseline`）。
     """
     today = datetime.now(timezone.utc).date()
+    # 只判到 `今天 - LATEST_DAY_GRACE_DAYS`（老板 2026-10-21 批准；见该常量的注释）
+    graded_end = today - timedelta(days=LATEST_DAY_GRACE_DAYS)
     led = {(r[0], r[1], r[2]): r[3] for r in con.execute(
         "SELECT symbol, freq, trade_date, status FROM import_log "
         "WHERE dataset='kline'").fetchall()}
@@ -387,7 +461,7 @@ def c3_minute_continuity(con, rep: Report, symbols: list, *, use_baseline: bool 
             if sym not in first_day_of or d < first_day_of[sym]:
                 first_day_of[sym] = d
         for sym, d, n in rs:
-            if n == want or d == today or d == first_day_of[sym]:
+            if n == want or d >= graded_end or d == first_day_of[sym]:
                 continue
             bad_items.append((sym, freq, str(d), n))
         # 整天缺失：标的自身跨度内、且 < 今日的每一天都必须存在
@@ -406,7 +480,7 @@ def c3_minute_continuity(con, rep: Report, symbols: list, *, use_baseline: bool 
             )
             SELECT e.symbol, e.d FROM expect e
             LEFT JOIN have h ON h.symbol = e.symbol AND h.d = e.d
-            WHERE h.d IS NULL AND e.d < DATE '{today}'
+            WHERE h.d IS NULL AND e.d < DATE '{graded_end}'
             ORDER BY 1, 2
             """, [symbols, symbols]).fetchall()
         for s, d in miss:
@@ -434,11 +508,27 @@ def c3_minute_continuity(con, rep: Report, symbols: list, *, use_baseline: bool 
         d1_late = 0
 
     # ── Q12(a)：按账本把缺口分成「从未尝试 / 取了但缺 / 已知未落全」 ────────────────────
+    # 🔴 先摘掉「源侧结构缺段」（老板 2026-10-21 批准；账本见 `load_source_gaps`）——
+    #    这些段源侧本来没有数据，补不出来；但账本本身有问题（缺 reason/evidence）就判红。
+    n_exempt = 0
+    try:
+        _sg = load_source_gaps()
+        if _sg:
+            _b0, _m0 = len(bad_items), len(miss_items)
+            bad_items = [x for x in bad_items if not gap_exempt(_sg, x[0], x[1], x[2])]
+            miss_items = [x for x in miss_items if not gap_exempt(_sg, x[0], x[1], x[2])]
+            n_exempt = (_b0 - len(bad_items)) + (_m0 - len(miss_items))
+    except ValueError as ex:
+        rep.add("C3", "周期连续性", "FAIL", f"源侧缺段账本不合法：{ex}")
+        return
     bb = split_gaps(led, bad_items)          # 根数不足
     mb = split_gaps(led, miss_items)         # 整天缺失
     miss_never, miss_broken, miss_pending = mb[NEVER], mb[BROKEN], mb[PENDING]
     bad_never, bad_broken, bad_pending = bb[NEVER], bb[BROKEN], bb[PENDING]
     status = c3_status(mb, bb, d1_trunc=len(d1_trunc))
+    # 豁免项要**说出口**：判绿的同时必须让人看见"有 N 个单元是靠账本豁免的"（不许静音）
+    exempt_note = (f"｜源侧结构缺段豁免 {n_exempt} 个（账本 {SOURCE_GAP_LEDGER}）"
+                   if n_exempt else "")
 
     # ── Q10(c)：「缺口在收敛」—— 整天缺失个数 vs **上一轮基线** ───────────────────────
     # 比的是 `never + broken`（= 旧口径那个"整天缺失（账本无据/ok）"数，可跨版本对照），
@@ -502,6 +592,8 @@ def c3_minute_continuity(con, rep: Report, symbols: list, *, use_baseline: bool 
                           for f, rs in sorted(by_freq.items()) if f in BARS_PER_DAY)
         rep.add("C3", "周期连续性", "PASS",
                 f"逐周期日完整性：{detail}；除首日与当日外均满根、无整天缺失"
+                f"（判据日截止 = {graded_end}，最新 {LATEST_DAY_GRACE_DAYS} 天按节奏宽限）"
+                + exempt_note
                 + (f"；1d 起点晚于上线日>30 天：{d1_late} 只（源侧限制，非丢数，仅信息）"
                    if d1_late else "")
                 + f"；收敛：{conv_text}")
@@ -758,6 +850,109 @@ def c4b_funding_points(con, rep: Report, *, days: int = C4B_WINDOW_DAYS) -> None
             f"前提是**判据窗 ≥ 补漏窗**（见 `C4B_WINDOW_DAYS` 的注释：错位就会"
             f"「修好没人验、修不好没人报」）；若这些日子**长红不退**，先看加密机械的 funding "
             f"预算是否每轮都被别处吃光（`[funding]` 行的 ok/pending 读数）" + _ex_txt)
+
+
+# ---------------------------------------------------------------- C10 资金费标记价可用率
+#
+# 2026-10-20 新增（缺陷起因：生产模式回测报「资金费率数据仍然有很大缺漏」）。
+#
+# 🔴 判的是**引擎视角的可用性**，不是"表里有没有行"：
+#   引擎 `sim_core::pf_crypto` 结算资金费要 `payment = size × mark_price × rate`，
+#   `load_funding` 对 `mark_price` 缺失 / 非有限 / <=0 的行 **fail-closed 丢弃**
+#   （`apps\strategy\sources.py::materialize_funding_crypto` 也只导出合法行）。
+#   ⇒ 一行 `mark_price` 无效的资金费 = **引擎眼里不存在这一笔** = 那段成本被静默按 0 计。
+#   ⇒ 日级（C3/C7）与点级（C4b）判据**全都看不见**它：它们数的是"有没有行"。
+#
+# 病根两条（2026-10-20 实测，已由 `落地\加密归档源.py --datasets mark_price` 修）：
+#   ① 归档 `fundingRate` CSV 只有 3 列、**没有标记价** ⇒ 归档补的行天然 NULL（691,724 行）；
+#   ② REST `/fapi/v1/fundingRate` 对 **2023 及更早**返回 `markPrice: ""` ⇒ 落库是 0.0（342,890 行）。
+#   修前全库无效占比 **47.2%**、可回测窗内同样 **47.2%**。
+#
+# 阈值怎么来的（**变严不是放宽**：本条是新增判据，此前该缺陷完全无判据）：
+#   · 全库窗内无效占比 > `MARK_BAD_MAX_RATIO` ⇒ FAIL。取 **1%**：修后残差来自
+#     "结算时刻早于该符号第一条标记价 K 线 / 归档缺该整点"，实测远低于此；
+#   · 逐符号有效率 < `MARK_SYM_MIN_COVER`（且窗内行数 >= `MARK_SYM_MIN_ROWS`）⇒ FAIL：
+#     单符号长期缺标记价会让**只跑它的回测**静默少算成本，全局占比看不出来；
+#   · 有无效但不越线 ⇒ WARN（如实可见，不许静默当 PASS）。
+#   ⇒ 修复入口固定写在 detail 里（判据必须指得出"红了怎么办"，否则就是永久假红）。
+MARK_BAD_MAX_RATIO = 0.01
+MARK_SYM_MIN_COVER = 0.90
+MARK_SYM_MIN_ROWS = 30
+
+
+def mark_usable_stats(rows: list, *, max_bad_ratio: float = MARK_BAD_MAX_RATIO,
+                      sym_min_cover: float = MARK_SYM_MIN_COVER,
+                      sym_min_rows: int = MARK_SYM_MIN_ROWS) -> dict:
+    """`[(symbol, n_rows, n_bad), …]` → 判读结果（**纯函数**，离线可自证）。
+
+    `n_bad` = 该符号在**可回测窗内**（1d bars 首根→末根）`mark_price` 无效的行数。
+    """
+    tot = sum(r[1] for r in rows)
+    bad = sum(r[2] for r in rows)
+    ratio = (bad / tot) if tot else 0.0
+    worst = []
+    for sym, n, b in rows:
+        if n < sym_min_rows or not n:
+            continue
+        cover = (n - b) / n
+        if cover < sym_min_cover:
+            worst.append((sym, n, b, cover))
+    worst.sort(key=lambda x: (x[3], -x[2]))
+    status = "PASS"
+    if tot == 0:
+        status = "WARN"
+    elif ratio > max_bad_ratio or worst:
+        status = "FAIL"
+    elif bad:
+        status = "WARN"
+    return {"rows": tot, "bad": bad, "ratio": ratio, "worst": worst, "status": status,
+            "max_bad_ratio": max_bad_ratio, "sym_min_cover": sym_min_cover,
+            "sym_min_rows": sym_min_rows}
+
+
+def c10_funding_mark_price(con, rep: Report) -> None:
+    """C10：资金费**标记价可用率**（引擎视角；窗 = `1h`∪`1d` bars 的并集首末之间）。
+
+    🔴 **窗为什么是 1h ∪ 1d 的并集**（2026-10-20 对抗式复核指出，修前只看 `1d`）：
+    实测 **9 只符号的 1d 起点晚于 1h**（最多 1087 天），其中 4 只在"1d 窗外、1h 窗内"的盲区里
+    有 546 行坏值 —— **1h 策略会真的丢这些费，而只看 1d 的判据一条都看不见**。
+    取并集 = 只把判据看得更宽（更严），不放宽任何阈值。
+    ⚠️ 已知边界（`PASS ≠ 零缺漏`）：① 1% 阈值对全库 ≈ 2.2 万行；② 逐符号 <90% 才红、<30 行豁免；
+    ③ **"funding 整段没有行"不进本判据的分母**（那类由 C3/C4b 的日/点级判据管，但两者都不判
+    "中途整段缺失"；现库实测该形态几乎不存在：bars 窗内应有 16,279 个 (符号,月)、实际 16,278）。
+    """
+    try:
+        rows = con.execute("""
+            WITH k AS (SELECT symbol, min(ts) AS kmin, max(ts) AS kmax
+                       FROM kline WHERE freq IN ('1h', '1d') GROUP BY symbol)
+            SELECT f.symbol, count(*) AS n,
+                   count(*) FILTER (WHERE f.mark_price IS NULL
+                                      OR NOT isfinite(f.mark_price)
+                                      OR f.mark_price <= 0) AS n_bad
+            FROM funding f JOIN k ON k.symbol = f.symbol
+            WHERE f.funding_time >= k.kmin AND f.funding_time <= k.kmax
+            GROUP BY 1
+        """).fetchall()
+    except Exception as e:                                        # noqa: BLE001
+        rep.add("C10", "资金费标记价可用率", "FAIL",
+                f"查询失败：{type(e).__name__}: {str(e)[:160]}（fail-closed：判不了就判红）")
+        return
+    got = mark_usable_stats([tuple(r) for r in rows])
+    fix = ("修：`%PY% scripts\\v2\\落地\\加密归档源.py --datasets mark_price`"
+           "（归档 markPriceKlines/1h → 只补无效行；补不动的加 `--force`）")
+    if got["status"] == "PASS":
+        rep.add("C10", "资金费标记价可用率", "PASS",
+                f"可回测窗内 {got['rows']:,} 行资金费**引擎全部可用**"
+                f"（mark_price 无效 0 行；判红线 {got['max_bad_ratio']:.0%}）")
+        return
+    detail = (f"可回测窗内 {got['rows']:,} 行里 **{got['bad']:,} 行 mark_price 无效**"
+              f"（{got['ratio']:.1%}；引擎 fail-closed 丢行 ⇒ 这段资金费成本被**静默按 0 计**）；"
+              f"判红线 = 全库 {got['max_bad_ratio']:.0%} / 逐符号有效率 "
+              f"{got['sym_min_cover']:.0%}（行数 >= {got['sym_min_rows']}）")
+    if got["worst"]:
+        ex = ", ".join(f"{s}({n - b}/{n}={c:.0%})" for s, n, b, c in got["worst"][:4])
+        detail += f"；不达标符号 {len(got['worst'])} 只，例：{ex}"
+    rep.add("C10", "资金费标记价可用率", got["status"], detail + "；" + fix)
 
 
 # ---------------------------------------------------------------- C5 统计类内部一致
@@ -1572,6 +1767,90 @@ def selftest() -> int:
          f"{_c4b_not_first['status']}｜{_c4b_not_first['detail'][:130]}"),
     ]
 
+    # ---- C10：资金费**标记价可用率**（2026-10-20，生产模式"资金费仍有很大缺漏"的本体判据）----
+    # 为什么必须有它：C1/C3/C4b/C7 数的都是"**有没有行**"，而引擎 fail-closed 丢的是
+    # "**行在但 mark_price 无效**" —— 修前全库 47.2% 的行属于这一类，所有日级/点级判据全绿。
+    # 用**内存库**造同形（不连生产 lake）：走真 SQL + 真判据，不是只测纯函数。
+    def _mk_mark(bad_ratio: float, *, syms=("AAUSDT",), n_days=40, nuid=None, n_bad=None):
+        """造 `n_days` 天 × 3 点的 funding（每符号一份）+ 1d kline 覆盖；按比例把 mark_price 置 NULL。"""
+        import duckdb as _dk
+        _c = _dk.connect()
+        _c.execute("CREATE TABLE kline (symbol VARCHAR, freq VARCHAR, ts TIMESTAMP)")
+        _c.execute("CREATE TABLE funding (symbol VARCHAR, funding_time TIMESTAMP, "
+                   "funding_rate DOUBLE, mark_price DOUBLE)")
+        _t0 = datetime(2026, 8, 1)
+        _rows, _krows = [], []
+        for s in syms:
+            _krows.append((s, "1d", _t0))
+            _krows.append((s, "1d", _t0 + timedelta(days=n_days)))
+            _n = n_days * 3
+            _nb = int(round(_n * bad_ratio)) if n_bad is None else int(n_bad)
+            for i in range(_n):
+                _t = _t0 + timedelta(hours=8 * i)
+                _rows.append((s, _t, 0.0001, None if i < _nb else 100.0 + i))
+        _c.executemany("INSERT INTO kline VALUES (?,?,?)", _krows)
+        _c.executemany("INSERT INTO funding VALUES (?,?,?,?)", _rows)
+        _r = Report()
+        c10_funding_mark_price(_c, _r)
+        _c.close()
+        return _r.checks[0]
+
+    _c10_ok = _mk_mark(0.0)
+    _c10_all = _mk_mark(1.0)
+    _c10_half = _mk_mark(0.472)      # 真库修前的实测形状
+    _c10_tiny = _mk_mark(0.0, n_bad=1)   # 1/120 = 0.8%：有无效但低于 1% 线 ⇒ WARN（不许静默 PASS）
+    _c10_one = _mk_mark(0.5, syms=("AAUSDT", "BBUSDT", "CCUSDT"))   # 三只都 50% ⇒ 全局 50%
+    cases += [
+        ("C10 全可用 ⇒ PASS 且给出可判读的行数",
+         _c10_ok["status"] == "PASS" and "引擎全部可用" in _c10_ok["detail"],
+         f"{_c10_ok['status']}｜{_c10_ok['detail'][:110]}"),
+        ("C10🔴 全无效 ⇒ FAIL（引擎会把整段资金费按 0 计）",
+         _c10_all["status"] == "FAIL" and "静默按 0 计" in _c10_all["detail"],
+         f"{_c10_all['status']}｜{_c10_all['detail'][:120]}"),
+        ("C10🔴 47.2% 无效（修前真库形状）⇒ FAIL",
+         _c10_half["status"] == "FAIL", f"{_c10_half['status']}｜{_c10_half['detail'][:120]}"),
+        ("C10 有少量无效但远低于 1% 线 ⇒ **WARN**（如实可见，不许当 PASS）",
+         _c10_tiny["status"] == "WARN", f"{_c10_tiny['status']}｜{_c10_tiny['detail'][:120]}"),
+        ("C10 判据带**修复入口**（红了怎么办必须写出来，否则就是永久假红）",
+         "加密归档源.py --datasets mark_price" in _c10_half["detail"], "fix-hint"),
+        ("C10 纯函数：行数不足 `sym_min_rows` 的符号不进「逐符号不达标」桶（防小样本噪声）",
+         mark_usable_stats([("X", 5, 5)], sym_min_rows=30)["worst"] == []
+         and mark_usable_stats([("Y", 300, 300)], sym_min_rows=30)["worst"] != [],
+         "small-sample"),
+        ("C10 纯函数：空输入 ⇒ WARN（不是 PASS —— 判不了就别说过关）",
+         mark_usable_stats([])["status"] == "WARN", "vacuous"),
+    ]
+
+    # ── 2026-10-21（老板批准的三个口径）各配一条能变红的回归 ─────────────────────────
+    import json as _json
+    import tempfile as _tf
+    _sg_entries = [{"symbol": "TLMUSDT", "freqs": ["1h", "8h"], "lo": "2023-03-01",
+                    "hi": "2023-03-29", "reason": "源侧 0 根", "evidence": {"rest_rows": 0}}]
+    cases += [
+        # ① 源侧结构缺段豁免：几何正确（周期×日期区间都要对上）
+        ("C3★ 源侧缺段豁免：命中区间内 ⇒ 豁免；周期不符 / 区间外 ⇒ **不**豁免（不许放宽成一刀切）",
+         gap_exempt(_sg_entries, "TLMUSDT", "1h", "2023-03-15")
+         and gap_exempt(_sg_entries, "TLMUSDT", "1h", "2023-03-29")
+         and not gap_exempt(_sg_entries, "TLMUSDT", "1h", "2023-03-30")
+         and not gap_exempt(_sg_entries, "TLMUSDT", "15m", "2023-03-15")
+         and not gap_exempt(_sg_entries, "BTCUSDT", "1h", "2023-03-15"),
+         "命中/周期不符/区间外/标的不符 四态"),
+        # ② 账本防滥用：缺 reason 或 evidence 必须抛（不许当静音开关）
+        ("C3★ 源侧缺段账本：缺 `reason`/`evidence`/`freqs` 一律**抛错**（判据随即判红）",
+         (lambda: [_raises() for _ in range(1)] and True)()
+         if False else _ledger_rejects(_json, _tf, load_source_gaps, gap_exempt),
+         "缺字段三条各抛一次"),
+        # ③ 阈值按"1 天节奏"对齐：任一键 < 26h 就说明又漂回"按粒度给阈值"
+        ("C7★ 滞后阈值全部 ≥ 26h（= 数据入库改 23:00 一次性后的节奏；漂回 3h/9h 即红）",
+         all(v >= 26.0 for v in LAG_LIMIT.values()),
+         f"min={min(LAG_LIMIT.values())} 键数={len(LAG_LIMIT)}"),
+        # ④ C3 判据日必须真的用上 graded_end（源码级：改回 today 就红）
+        ("C3★ 源码里整天缺失的 SQL 用的是 `graded_end`（宽限常量真接进去了，不是摆设）",
+         "e.d < DATE '{graded_end}'" in open(__file__, encoding="utf-8").read()
+         and LATEST_DAY_GRACE_DAYS >= 1,
+         f"LATEST_DAY_GRACE_DAYS={LATEST_DAY_GRACE_DAYS}"),
+    ]
+
     bad = 0
     out("【离线判据自证（C3 缺口分档+收敛 / C7 覆盖+逐标的水位 / C4 资金费结构 / C9 周期契约）】")
     for label, cond, detail in cases:
@@ -1635,6 +1914,7 @@ def main(argv: list) -> int:
     c3_minute_continuity(con, rep, symbols, use_baseline=use_baseline)
     c4_funding(con, rep)
     c4b_funding_points(con, rep)   # 2026-10-18 E-07：日级判据看不见「点级缺条」
+    c10_funding_mark_price(con, rep)   # 2026-10-20：日级/点级都看不见「有行但标记价无效」
     c5_internal(con, rep)
     c6_import_log(con, rep)
     c7_coverage(con, rep)          # CD-CR-04：逐 freq 的标的覆盖（事实必须可见）

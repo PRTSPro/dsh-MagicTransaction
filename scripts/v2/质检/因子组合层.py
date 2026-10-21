@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 r"""因子组合层质检（D，2026-10-10 新增）—— 门禁第 21 域。
 
+用法：%PY% scripts\v2\质检\因子组合层.py [--json]（离线；组合层旗标/列/尾部剔除/中性化正反例）
+
 为什么需要：组合层（A1/A2/A5/A6）的能力**全是可静默回退的** ——
 旗标消失 / CSV 列丢失 / 尾部剔除不生效 / 中性化没真正交，任何一条发生，
 历史结论就再也复现不出来，而其它域**一个都不会红**（因子域只查注册表与静态门）。
@@ -116,4 +118,17 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    # ── CLI 守卫（.agents\docs\CLI接口规范.md §6；门禁「CLI 契约」域 F2/F6）──────────
+    # -h/--help 打用法退 0；未知旗标 bad_args 退 2；取值旗标缺值 bad_args。
+    # `_cli` 导入即做 stdout/stderr 编码兜底（GBK 管道下打 ⇒/✓ 不再崩，已知陷阱 14）。
+    _KNOWN_FLAGS = ()
+    _VALUE_FLAGS = ()
+    import os as _os_q, sys as _sys_q
+    _here_q = _os_q.path.dirname(_os_q.path.abspath(__file__))
+    for _d_q in (_here_q, _os_q.path.dirname(_here_q)):
+        if _d_q not in _sys_q.path:
+            _sys_q.path.insert(0, _d_q)
+    from _cli import guard_argv as _guard_q
+    _guard_q(_KNOWN_FLAGS, __doc__, value_flags=_VALUE_FLAGS,
+              command="因子组合层", allow_positional=False)
     sys.exit(main())

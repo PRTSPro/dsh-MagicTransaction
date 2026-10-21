@@ -1,5 +1,8 @@
 # -*- coding: utf-8 -*-
-"""把元数据映射表写入业务层 lake(2026-09-28 起;原 minute_v2.duckdb 已退役)"""
+"""把元数据映射表写入业务层 lake(2026-09-28 起;原 minute_v2.duckdb 已退役)
+
+用法：%PY% scripts\v2\元数据\同步元数据表.py [--table stock_universe|factor_gap|all] [--json]
+"""
 _KNOWN_FLAGS = ("--table", "--json")   # CLI 参数白名单（2026-09-30 审计 P0-2）
 
 # CLI 守卫（2026-09-30 CLI 审计 P0-2）：-h/--help 打印用法退出 0；未知旗标 bad_args 退出 2

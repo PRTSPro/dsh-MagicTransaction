@@ -13,7 +13,8 @@ whenToUse: '当用户说「跑日更/今天数据更了吗/补数据/回补/缺�
 > **整仓快照的 ⑨ 步位置与判读** → `references\备份快照.md`（命令/档位/清理/恢复细节 → 技能 `backup-cli`）。
 > ⚙️ **自动化载体（2026-10-14 老板定"机械式下沉 Windows"；2026-10-19 实测 `日更机械.py --plan`）**：
 > **Windows 计划任务跑机械层** —— `A-data 日更机械`（`--phase ingest`，**17:00**）/`A-data 业务层派生`（`--phase derive`，**01:30**）/
-> `A-data 加密机械`（`--phase crypto`，每小时）/`A-data 期货机械`（`--phase futures`，**17:40**）/`A-data 研报机械`（`--phase research`，**22:40**）/
+> `A-data 加密机械`（`--phase crypto`，每小时，**只落原始层**）/`A-data 期货机械`（`--phase futures`，**17:40**）/`A-data 研报机械`（`--phase research`，**22:40**）；
+> 加密的**入库/归档/质检**在 **23:00 质检任务的 `--phase cryptonight`**（2026-10-20 老板令，避免与别的写方争锁；库内数据当天最多落后 1 天）/
 > `A-data 原始层补拉`（`--phase rawbackfill`，**03:30**）/`A-data 月度池刷新`（`--phase pools`，09:00 探测）/`backup auto`·`backup raw`·`review ingest`；
 > **DSH 只留 2 条**：`A-data 每日质检`（23:00）、`A-data 每日复盘`（03:00）。编排器 `scripts\v2\日更机械.py`（`--plan` 看实况），
 > 第 0 步跑 `日更自动化体检.py` 核"任务在不在 / `/TR` 参数有没有被改掉 / 脚本面通不通"。

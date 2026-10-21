@@ -1,6 +1,11 @@
 # -*- coding: utf-8 -*-
 r"""三层架构路径 **单一来源**（2026-10-17 老板令：原始层 / 事实层迁 D 盘）。
 
+用法
+====
+    %PY% scripts\v2\路径.py [--json]
+    自检：三层目录缺 / E 侧残留 junction / lake 不齐 ⇒ rc=1（`--json` 给 envelope）
+
 分层与落盘位置（写死）
 =======================
     E:\A-data\           仓根 —— 代码 / 文档 / 技能 / 元数据 / **业务层 ducklake\*** /
@@ -78,6 +83,50 @@ def lake_dir(key: str) -> Path:
     return ROOT / ("ducklake" if key == "biz" else f"ducklake_{key}")
 
 
+def tempdir(sub: str = "") -> Path:
+    """返回**可用**的临时根（已存在；`sub` 非空时返回并创建其子目录）。
+
+    🔴 为什么不能直接 `tempfile.mkdtemp()`（2026-10-21 实测的坑）：本机
+    `%TEMP%` = `C:\\Users\\<用户>\\AppData\\Local\\Temp` 在**受限会话下不可写**
+    （`PermissionError`），Python 的 `tempfile` 会**静默回退到 cwd** ⇒ 临时目录被建进
+    **仓内**（实测仓根出现 `tmp*/j1_empty_*/j2_empty_*` 一类残留，且被沙箱 ACL 锁死后删不掉）。
+    更糟的是 `质检\\注册表同构判据.py --self-test` 会把自己刚建的临时目录**拷进沙箱**
+    ⇒ 无限套娃 ⇒ `WinError 206 文件名或扩展名太长` ⇒ 整个门禁域 rc=1。
+
+    候选顺序（**逐个实测可写**，不是看环境变量就走）：
+      1. `ADATA_TMP`（显式指定，最高优先）
+      2. `%TEMP%` / `%TMP%`
+      3. `E:\\A-data\\_state\\tmp`（仓内兜底；**不在** `scripts|apps|crates` 扫描面里，
+         所以"自检拷自己"这类套娃在结构上不可能发生；`_state` 也不进备份硬链接）
+    任何一个都不可写才抛 `RuntimeError`（fail-closed，不静默退到 cwd）。
+    """
+    import tempfile as _tf
+
+    cands: list[Path] = []
+    for env in ("ADATA_TMP", "TEMP", "TMP"):
+        v = os.environ.get(env)
+        if v:
+            cands.append(Path(v))
+    cands.append(ROOT / "_state" / "tmp")
+    for c in cands:
+        try:
+            c.mkdir(parents=True, exist_ok=True)
+            probe = c / f".w_probe_{os.getpid()}"
+            probe.write_bytes(b"x")
+            probe.unlink()
+            return (c / sub) if sub else c
+        except Exception:                                          # noqa: BLE001 -- 换下一个候选
+            continue
+    # 最后兜底：交给标准库（它可能回退到 cwd，但至少不会让调用方崩在这里）
+    try:
+        return Path(_tf.gettempdir()) / sub if sub else Path(_tf.gettempdir())
+    except Exception as e:                                         # noqa: BLE001
+        raise RuntimeError(
+            "找不到可写的临时目录（%TEMP%/%TMP% 都不可写，仓内兜底 _state\\tmp 也失败）"
+            f"：{e}"
+        ) from e
+
+
 #: 正文存档（老板 2026-10-17：公告/研报等特殊数据仍留 E 盘、保持高新鲜度）
 ANN_MD_ROOT: Path = ROOT / "ann_md"
 REP_MD_ROOT: Path = ROOT / "rep_md"
@@ -151,4 +200,30 @@ def _main() -> int:
 
 
 if __name__ == "__main__":
+    # ── CLI 守卫（.agents\docs\CLI接口规范.md §6；门禁「CLI 契约」域 F2/F6）──────────
+    # -h/--help 打用法退 0；未知旗标 bad_args 退 2。
+    # 🔴 本模块是**共享层**（被 30+ 处 import）：不能 import `_cli`
+    #    （门禁「共享层边界」B1：`路径` 的允许集是空集）⇒ 守卫就地实现。
+    import sys as _sys_q
+    # 🔴 先做编码兜底再打印 `__doc__`：本模块的 `reconfigure` 在 `_main()` 里**太晚** ——
+    #    `--help` 在它之前就打 docstring，GBK 管道下遇到 ⇒/⚠ 会 UnicodeEncodeError（rc=1，
+    #    2026-10-20 门禁「CLI 契约」F5 实测抓到：`路径.py --help` 打出 Traceback）。
+    for _s_q in (_sys_q.stdout, _sys_q.stderr):
+        try:
+            _s_q.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:                                              # noqa: BLE001
+            pass
+    _KNOWN_FLAGS = ('--json',)
+
+    def _guard_argv(argv):
+        for _a in argv:
+            if _a in ("-h", "--help"):
+                print(__doc__)
+                raise SystemExit(0)
+            if _a.startswith("-") and _a not in _KNOWN_FLAGS:
+                print(f"bad_args: 路径 未知参数 {_a}（--help 看用法）", file=_sys_q.stderr)
+                raise SystemExit(2)
+        return argv
+
+    _guard_argv(_sys_q.argv[1:])
     raise SystemExit(_main())

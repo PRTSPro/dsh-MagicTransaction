@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 r"""研报汇总（ducklake_rep → 派生表 + 日汇总 md/json）—— 日更 ⑧e 的第二步。
 
+用法：%PY% scripts\v2\落地\研报汇总.py --date D [--window N] [--json]
+
 ## 干什么
 1. **派生层**（全部按日幂等重建，DELETE 当日 → INSERT）：
    - rep_daily_stats   类别级概览（机构数/标的数/评级档分布/评级变动/目标价/EPS 覆盖）
@@ -21,6 +23,7 @@ r"""研报汇总（ducklake_rep → 派生表 + 日汇总 md/json）—— 日�
     %PY% scripts\v2\落地\研报汇总.py --start 2026-10-09 --end 2026-10-12
     %PY% scripts\v2\落地\研报汇总.py --date 2026-10-12 --window 5     # 近 5 日合并视图
     %PY% scripts\v2\落地\研报汇总.py --status / --verify / --self-test
+    %PY% scripts\v2\落地\研报汇总.py --date 2026-10-12 --dry-run       # 只出计划，不写派生/不落汇总文件
 
 ## 退出码
 0 = ok；1 = 该日无数据（no_data）或派生核对不一致；2 = 参数错。
@@ -34,7 +37,7 @@ for _stream in (sys.stdout, sys.stderr):
         pass
 
 _KNOWN_FLAGS = ("--date", "--start", "--end", "--window", "--json", "--self-test", "--status",
-                "--verify", "--force", "--no-sum", "--no-derived", "--top")
+                "--verify", "--force", "--no-sum", "--no-derived", "--top", "--dry-run")
 _KNOWN_SWITCHES = ()
 _VALUE_FLAGS = ("--date", "--start", "--end", "--window", "--top")
 
@@ -495,6 +498,74 @@ from 日志 import setup as _日志setup
 _LOG = _日志setup("研报汇总")
 
 
+def dry_run(days: list, args) -> int:
+    r"""`--dry-run`：**只读**算计划后 rc=0（不建表、不写派生、不落汇总文件）。
+
+    🔴 短路点：真跑的第一笔写是 `lake_attach(con, LAKE_KEY, ro=False)` 之后的
+    `CREATE TABLE IF NOT EXISTS`（`研报规则.DDL`，5 张派生表）⇒ 这里只开**只读**挂载。
+
+    计划数与真跑**同源**：派生行数用同一个 `derive()`/`eps_revision()` 在内存里算（纯函数 +
+    只读 SQL，不写库），汇总只用 `build_summary()` 读出内容量（不渲染、不落文件）。
+    口径 = `工作区\CLI升级_20261020\dry_run矩阵.md` §4；判据 = `质检\CLI体检.py` 的 W11。
+    """
+    import duckdb
+    con = duckdb.connect()
+    con.execute("SET threads=2")
+    con.execute("SET memory_limit='4GB'")
+    lake_attach(con, LAKE_KEY, ro=True, use=True)                  # 🔴 只读
+    plan = {"lake": LAKE_KEY, "days": [], "window": args.window, "top": args.top,
+            "no_derived": bool(args.no_derived), "no_sum": bool(args.no_sum),
+            "sum_root": str(R.SUM_ROOT)}
+    try:
+        for d in days:
+            item = {"date": d, "reports": 0, "status": "no_data", "derived": {}, "files": []}
+            df = load(con, d)
+            item["reports"] = int(len(df))
+            if not df.empty:
+                item["status"] = "ok"
+                if not args.no_derived:
+                    fr = derive(df, d)
+                    fr["rep_eps_revision"] = eps_revision(con, d)
+                    item["derived"] = {t: int(0 if x is None else len(x)) for t, x in fr.items()}
+                if not args.no_sum:
+                    s = build_summary(con, d, args.window, args.top)
+                    stem = d if args.window == 1 else "%s_近%d日" % (d, args.window)
+                    item["files"] = [str(R.SUM_ROOT / (stem + ".md")),
+                                     str(R.SUM_ROOT / (stem + ".json"))]
+                    item["summary_total"] = int((s or {}).get("total", 0))
+            plan["days"].append(item)
+    finally:
+        con.close()
+
+    n_ok = sum(1 for x in plan["days"] if x["status"] == "ok")
+    if args.json:
+        env = {"schema": 1, "ok": n_ok > 0, "command": "研报汇总 --dry-run",
+               "data": dict(plan, dry_run=True)}
+        if n_ok == 0:
+            env["error"] = {"code": "no_data", "message": "计划窗口内 rep_master 无数据"}
+        print(json.dumps(env, default=str, ensure_ascii=False), flush=True)
+        return 0
+    print("== 研报汇总 --dry-run（只出计划：不建表 / 不写派生 / 不落汇总文件）==")
+    print("  目标库：rep（本次只读挂载；真跑是 ro=False 写挂载 + 研报规则.DDL ×%d 条 "
+          "CREATE TABLE IF NOT EXISTS：3 基表 + 5 派生表）" % len(R.DDL))
+    print("  派生层：%s；汇总层：%s" % (
+        "跳过（--no-derived）" if args.no_derived else "5 表按日 DELETE+INSERT（幂等重建）",
+        "跳过（--no-sum）" if args.no_sum else plan["sum_root"] + "\\<日期>.md/.json"))
+    for x in plan["days"]:
+        if x["status"] != "ok":
+            print("  %s：rep_master 无数据（真跑记 no_data，不写任何表）" % x["date"])
+            continue
+        print("  %s：rep_master %d 篇" % (x["date"], x["reports"]))
+        if x["derived"]:
+            print("    派生预计写入：" + "；".join("%s %d 行" % (t, n) for t, n in x["derived"].items()))
+        for f in x["files"]:
+            print("    汇总文件：" + f)
+    print("  合计：%d 天有数据 / %d 天无数据；窗口 --window %d / --top %d"
+          % (n_ok, len(plan["days"]) - n_ok, args.window, args.top))
+    print("  不写：rep_master（只读源）；不落任何文件；不触发 notify_backup")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(add_help=False)
     ap.add_argument("--date", default="")
@@ -523,6 +594,13 @@ def main() -> int:
             except ValueError:
                 print("bad_args: 日期需为 YYYY-MM-DD，收到 %r" % d, file=sys.stderr)
                 return 2
+
+    # 🔴 `--dry-run` 短路（2026-10-21 批 C）：必须落在**第一次写入之前** ——
+    #    真跑的写从 `lake_attach(ro=False)` + `CREATE TABLE IF NOT EXISTS`（5 张派生表）
+    #    与 `write_summary()` 落 rep_sum\*.md/.json 开始。这里只开只读挂载算计划。
+    #    `--status/--verify/--self-test` 本身只读，但同传 `--dry-run` 时一律以计划为准（不写库）。
+    if "--dry-run" in sys.argv:
+        return dry_run(days_of(args), args)
 
     import duckdb
     con = duckdb.connect()

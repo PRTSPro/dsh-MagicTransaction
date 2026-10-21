@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 r"""期货域 D3 门槛：**史实单日对拍**（2026-10-13，一次性，看完即弃）。
 
+用法：%PY% scripts\v2\质检\期货史实单日对拍.py [--market fut] [--bars F] [--slippage-ticks N]
+
 判据（总纲 D3「先过这关再谈策略」）：拿**真库真行情**，
  ① 用**装配器**（`apps\strategy\sources.materialize_bars_fut`）生成 bars + specs；
  ② 由原始 K 线**独立手算**保证金/手续费/盈亏/权益（本脚本自己算，不 import 会计层）；
@@ -25,6 +27,19 @@ import duckdb  # noqa: E402
 
 from strategy import dblink, sources  # noqa: E402
 
+# ── CLI 守卫（.agents\docs\CLI接口规范.md §6；门禁「CLI 契约」域 F2/F6）──────────
+# -h/--help 打用法退 0；未知旗标 bad_args 退 2；取值旗标缺值 bad_args。
+# `_cli` 导入即做 stdout/stderr 编码兜底（GBK 管道下打 ⇒/✓ 不再崩，已知陷阱 14）。
+_KNOWN_FLAGS = ('--bars', '--capital', '--decisions', '--market', '--slippage-ticks', '--specs')
+_VALUE_FLAGS = ('--bars', '--capital', '--decisions', '--market', '--slippage-ticks', '--specs')
+import os as _os_q, sys as _sys_q
+_here_q = _os_q.path.dirname(_os_q.path.abspath(__file__))
+for _d_q in (_here_q, _os_q.path.dirname(_here_q)):
+    if _d_q not in _sys_q.path:
+        _sys_q.path.insert(0, _d_q)
+from _cli import guard_argv as _guard_q
+_guard_q(_KNOWN_FLAGS, __doc__, value_flags=_VALUE_FLAGS,
+          command="期货史实单日对拍", allow_positional=False)
 EXE = r"E:\A-data\scripts\md_tools\target\release\strategy.exe"
 OUT = Path(r"E:\A-data\工作区\期货域_20261013\_duipai")
 OUT.mkdir(parents=True, exist_ok=True)

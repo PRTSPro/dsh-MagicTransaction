@@ -155,6 +155,19 @@ RULES: list[dict] = [
         "id_col": "symbol",
         "id_cols": ["symbol", "freq"],  # 逐 (标的 × 周期) 对账（E-04）
         "ident_lag": "{symbol}.klines.{freq}",
+        # 🔴 **另一种归档形态也算证据**（2026-10-20 加）：静态站通道（`加密日更.py --source vision`）
+        # 落的是**同一个数据事实**的 CSV 载荷（`data.binance.vision` 的月度/日度 ZIP 里的 CSV，
+        # 原样字节 gzip 存成 `<SYM>.klines.<IV>.csv.gz`）。它不叫 `.klines.<IV>` 是因为**格式不同**：
+        # API 那份是 JSON（`--from-raw` 要按 JSON 回放），CSV 必须分开命名才不会互相污染。
+        # 不加这一行会怎样（实测）：生产侧 2026-10-20 用静态站把 1.58 亿行灌进库之后，
+        # 本判据把 **60 个 (日×标识)** 报成"缺原始层"（2026-10-17/18 的 5m，例 0GUSDT/ASTERUSDT/
+        # 币安人生USDT）—— 文件就在**当日目录**里，只是名字带 `.csv`。这不是"放宽"：
+        # 判据本意是"lake 有数据的日子，原始层必须有源字节"；**字节在不在**才是判据，格式不是。
+        # ⚠️ 取证强度要说准（别写成"更严"）：JSON 那份走**字节解析**（evidence=bytes），
+        #    CSV 只能走 `.meta.cover`（evidence=meta）—— **比字节软**。但它仍要求两件事：
+        #    ① 当日目录里**真有** `.csv.gz`；② `.meta.cover` 覆盖到这一天。
+        #    命中条数进 `原始层质检` 的 `detail_alt_hits`（可数可审），不是"把缺判成有"。
+        "ident_alts": ["{symbol}.klines.{freq}.csv"],
         # 覆盖语义：区间请求的载荷归档在**请求起点日** ⇒ 覆盖 D 的响应可能在**更早**的目录里
         # （实测：一次 10-13~10-18 的回补请求把 525 份文件全落进 `2026-10-13/`）。
         "cover_semantics": True,

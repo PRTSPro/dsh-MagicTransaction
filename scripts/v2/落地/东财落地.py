@@ -52,6 +52,7 @@ r"""东财数据中心落地（龙虎榜 / 两融 / 大宗 / 解禁 / 股东户�
 
     %PY% scripts\v2\落地\东财落地.py --self-test
     %PY% scripts\v2\落地\东财落地.py --date 2026-10-09                 # 六族全拉（解禁/户数按窗口）
+    %PY% scripts\v2\落地\东财落地.py --dry-run --date 2026-10-09        # 只出计划（不写湖/不落原始层/不落文件）
     %PY% scripts\v2\落地\东财落地.py --dataset lhb,margin --start 20261008 --end 20261009
     %PY% scripts\v2\落地\东财落地.py --status
     %PY% scripts\v2\落地\东财落地.py --verify                        # 账本 vs 实存对账（不拉数）
@@ -68,6 +69,7 @@ from typing import Any
 sys.path.insert(0, r"E:\A-data\scripts\v2")
 sys.path.insert(0, r"E:\A-data\scripts\v2\落地")     # `_原始层助手` 与落地脚本同目录
 from _原始层助手 import raw_scope, set_raw, raw_state            # noqa: E402
+from _cli import _w as _disp_w          # 显示宽度（东亚宽字符算 2；硬性约定三），与 _cli 同源
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0 Safari/537.36"
 API = "https://datacenter-web.eastmoney.com/api/data/v1/get"
@@ -97,6 +99,12 @@ def _iso(d: str) -> str:
     if len(s) != 8 or not s.isdigit():
         raise EmError(f"bad_args: 日期须为 YYYYMMDD，得到 {d!r}")
     return f"{s[:4]}-{s[4:6]}-{s[6:8]}"
+
+
+def _pad(s: str, width: int, right: bool = False) -> str:
+    """按**显示宽度**补位（中文/全角算 2 —— 硬性约定三：不能用 len() 对齐中文列）。"""
+    gap = " " * max(0, width - _disp_w(s))
+    return gap + s if right else s + gap
 
 
 # ── 数据集规格：报表名 / 过滤字段 / 拉取模式 / 列映射 / 主键 ──
@@ -480,6 +488,117 @@ def land(con, name: str, start: str, end: str, *, rows: list | None = None,
             "table": tbl, "dup_key_groups": dup_groups, "raw": raw_info}
 
 
+def _effective_window(name: str, start: str, end: str) -> tuple[str, str]:
+    """数据集**实际写入区间**（解禁/分红往后扩窗口、股东户数按报告期向前看）。
+
+    🔴 2026-10-21（批 C 补 `--dry-run`）：这段逻辑原来内联在 `run_batch` 循环里；
+    计划与真跑各写一份必然漂移（"计划说写 A 区间、真跑却删 B 区间"）⇒ 提成**单一来源**，
+    `plan()` 与 `run_batch()` 共用。语义与提取前逐字一致。
+    """
+    spec = DATASETS[name]
+    s, e = start, end
+    if spec["mode"] == "window":             # 解禁/分红：往前/往后扩窗口（未来事件）
+        e = (datetime.strptime(_iso(end), "%Y-%m-%d")
+             + timedelta(days=int(spec.get("days") or 0))).strftime("%Y-%m-%d")
+        if spec.get("days"):
+            s = _iso(start)
+    elif spec["mode"] == "period":           # 股东户数：报告期，向前看 days
+        s = (datetime.strptime(_iso(start), "%Y-%m-%d")
+             - timedelta(days=int(spec.get("days") or 0))).strftime("%Y-%m-%d")
+    return s, e
+
+
+def plan(names: list[str], start: str, end: str, *, as_json: bool = False,
+         raw_on: bool = True) -> int:
+    """`--dry-run` 计划：**只读湖**，不拉源、不写库、不写原始层、不落任何文件。
+
+    🔴 短路位置 = `run_batch` 之前 ⇒ `lake_attach(con,"biz",ro=False)`、`ensure_tables`、
+    原始层 `raw_scope` 全都不执行：表不会被建、行不会被删/插、账本不动、磁盘无新文件。
+
+    每族给一行可核对项：落盘表 / 实际写入区间（含窗口扩展）+ 日期列 / **区间内现有行数
+    （= 真跑将被 DELETE 的行数）** / 预计 INSERT 行数 + 估算依据。
+    预计行数口径 = **同族最近一次 `status='ok'` 批次的账本 `rows`**（`em_import_log` 真实
+    读数，估算依据里连批次键一起打出来）；该族还没落过库 ⇒ 打 `?` 并注明"要拉源才知道"
+    —— **不许瞎猜**。
+    """
+    from lakedb import lake_attach
+    import duckdb
+    day = _iso(end)                          # 原始层目录键 = 请求日（与 run_batch 的 req_day 同口径）
+    con = duckdb.connect()
+    con.execute("SET threads=2")
+    con.execute("SET memory_limit='2GB'")
+    lake_attach(con, "biz", ro=True, use=True)      # 🔴 只读挂载：计划里不存在写路径
+    rows: list[dict] = []
+    try:
+        have = {r[0] for r in con.execute("SHOW TABLES").fetchall()}
+        for name in names:
+            spec = DATASETS[name]
+            tbl, dcol = spec["table"], _date_col(name)
+            s, e = _effective_window(name, start, end)
+            key = f"{_iso(s)}~{_iso(e)}"
+            cur = (con.execute(
+                f"SELECT count(*) FROM {tbl} WHERE {dcol} "
+                f"BETWEEN DATE '{_iso(s)}' AND DATE '{_iso(e)}'").fetchone()[0]
+                if tbl in have else None)
+            est, basis = None, "该族账本里没有非空批次（估不出：要拉源才知道）"
+            if "em_import_log" in have:
+                r = con.execute(
+                    "SELECT rows, batch_key FROM em_import_log WHERE dataset=? AND status='ok' "
+                    "AND rows>0 ORDER BY fetched_at DESC LIMIT 1", [name]).fetchone()
+                if r:
+                    est, basis = int(r[0]), f"账本最近非空批次 {r[1]} 实落 {int(r[0])} 行"
+            rows.append({"dataset": name, "table": tbl, "date_col": dcol,
+                         "window": [_iso(s), _iso(e)], "ledger_batch_key": key,
+                         "table_exists": tbl in have, "rows_to_delete": cur,
+                         "est_insert": est, "est_basis": basis,
+                         "raw_target": f"raw/eastmoney/{day}/{name}.gz"})
+    finally:
+        con.close()
+
+    n_del = sum(r["rows_to_delete"] or 0 for r in rows)
+    n_est = sum(r["est_insert"] or 0 for r in rows)
+    n_unknown = sum(1 for r in rows if r["est_insert"] is None)
+    no_tbl = [r["table"] for r in rows if not r["table_exists"]]
+    doc = {
+        "dry_run": True, "lake": "biz", "request_day": day,
+        "input_window": [_iso(start), _iso(end)], "datasets": rows,
+        "raw_layer": bool(raw_on), "raw_dir": f"raw/eastmoney/{day}",
+        "tables_to_create": no_tbl,
+        "totals": {"rows_to_delete": n_del, "est_insert": n_est,
+                   "est_unknown": n_unknown, "datasets": len(rows)},
+        "note": "静态估算（不联网）：INSERT 行数以同族最近成功批次为参照，真跑会写后读回核对",
+    }
+    if as_json:
+        print(json.dumps({"schema": 1, "ok": True, "command": "dry-run", "data": doc},
+                         ensure_ascii=False))
+        return 0
+
+    w_ds, w_tb, w_win, w_cur, w_est = 10, 15, 30, 11, 11
+    print("── 东财落地 --dry-run 计划（不写湖 / 不写原始层 / 不落任何文件 / 不联网）──")
+    print(f"lake=biz · 请求日 {day} · 输入区间 {_iso(start)} ~ {_iso(end)} · "
+          f"数据集 {len(rows)} 族 · 原始层 {'开' if raw_on else '关（--no-raw）'}")
+    print(_pad("数据集", w_ds) + _pad("落盘表", w_tb) + _pad("写入区间[日期列]", w_win)
+          + _pad("现有(将删)", w_cur, right=True) + _pad("预计INSERT", w_est, right=True)
+          + "  估算依据")
+    for r in rows:
+        win = f"{r['window'][0]}~{r['window'][1]}[{r['date_col']}]"
+        cur = "—" if r["rows_to_delete"] is None else f"{r['rows_to_delete']:,}"
+        est = "?" if r["est_insert"] is None else f"{r['est_insert']:,}"
+        print(_pad(r["dataset"], w_ds) + _pad(r["table"], w_tb) + _pad(win, w_win)
+              + _pad(cur, w_cur, right=True) + _pad(est, w_est, right=True)
+              + "  " + r["est_basis"])
+    print(f"合计：将 DELETE {n_del:,} 行 → 预计 INSERT {n_est:,} 行"
+          + (f"（另有 {n_unknown} 族估不出，标 ?）" if n_unknown else ""))
+    print("账本：em_import_log 每族 1 行 upsert（键 = dataset + batch_key，先删后插）")
+    print("原始层：" + (f"将写 {doc['raw_dir']}/<dataset>.gz × {len(rows)}（同日重跑幂等）"
+                       if raw_on else "不写（--no-raw / ADATA_RAW_LAYER=0）"))
+    if no_tbl:
+        print("⚠️ 库里还没有这些表 ⇒ 真跑会先 CREATE：" + ", ".join(no_tbl))
+    print("⚠️ 本计划是静态估算：INSERT 行数以同族最近成功批次为参照，"
+          "实际以真跑写后读回核对为准（`--verify` 判账本 vs 实存）")
+    return 0
+
+
 def run_batch(datasets: list[str], start: str, end: str, *, status=None) -> list[dict]:
     """按数据集列表落地（每个数据集各自 [start,end]；解禁/户数/分红按窗口扩展）。"""
     from lakedb import lake_attach, notify_backup
@@ -491,16 +610,7 @@ def run_batch(datasets: list[str], start: str, end: str, *, status=None) -> list
     try:
         ensure_tables(con)
         for name in datasets:
-            spec = DATASETS[name]
-            s, e = start, end
-            if spec["mode"] == "window":             # 解禁/分红：往前/往后扩窗口（未来事件）
-                e = (datetime.strptime(_iso(end), "%Y-%m-%d")
-                     + timedelta(days=int(spec.get("days") or 0))).strftime("%Y-%m-%d")
-                if spec.get("days"):
-                    s = _iso(start)
-            elif spec["mode"] == "period":           # 股东户数：报告期，向前看 days
-                s = (datetime.strptime(_iso(start), "%Y-%m-%d")
-                     - timedelta(days=int(spec.get("days") or 0))).strftime("%Y-%m-%d")
+            s, e = _effective_window(name, start, end)
             info = land(con, name, s, e, req_day=_iso(end))
             # ⚠️ `req_day=_iso(end)` = **用户给的请求日**（不是被窗口扩过的 `e`）——
             #    窗口族的 `e` 是未来日，拿它当目录键会让跨日批次互相覆盖（见 land 的注释）。
@@ -712,6 +822,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-raw", action="store_true",
                     help="本次不落原始层（等价 ADATA_RAW_LAYER=0；只影响落盘，不影响取数）")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="只出计划：打印将写哪些表/区间/行数，不写湖、不写原始层、不落任何文件")
     args = ap.parse_args(argv)
     set_interval(args.interval)
     if args.no_raw:
@@ -743,6 +855,10 @@ def main(argv: list[str] | None = None) -> int:
     if unknown:
         print(f"bad_args: 未知数据集 {unknown}；可用 {sorted(DATASETS)}")
         return 2
+    # 🔴 `--dry-run` 短路：**在 run_batch 之前**（那里才 `lake_attach(ro=False)` + 建表 +
+    #    DELETE/INSERT + 原始层落盘）⇒ 计划里没有任何写路径。位置见 docs 与 dry_run矩阵.md。
+    if args.dry_run:
+        return plan(names, start, end, as_json=args.json, raw_on=not args.no_raw)
     try:
         res = run_batch(names, start, end, status=(None if args.json else print))
     except EmError as e:

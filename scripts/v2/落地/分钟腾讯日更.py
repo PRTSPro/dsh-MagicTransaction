@@ -558,8 +558,14 @@ def verify(day) -> bool:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true")
-    ap.add_argument("--日期", type=str, default="", help="强制回补指定交易日(逗号分隔)")
-    ap.add_argument("--验证", type=str, default="", help="与已入库切片逐值比对")
+    # 🔴 中文旗标是**冻结契约**（`CLI词表.LEGACY_CJK` 登记制），英文别名是**纯加法**：
+    #    两个都收，语义完全一致（`CLI词表.ALIASES`：`--日期` ⇒ `--date`、`--验证` ⇒ `--verify`）。
+    #    本脚本不走 `_cli.guard_argv`（argparse 直连）⇒ 归一能力到不了这里，别名得自己加。
+    #    `dest` 显式写死 = 下游读的 `args.日期` / `args.验证` **一个都不许变**。
+    ap.add_argument("--日期", "--date", dest="日期", type=str, default="",
+                    help="强制回补指定交易日(逗号分隔)")
+    ap.add_argument("--验证", "--verify", dest="验证", type=str, default="",
+                    help="与已入库切片逐值比对")
     ap.add_argument("--json", action="store_true", help="机器接口:末尾输出 JSON envelope")
     ap.add_argument("--no-failover", action="store_true",
                     help="关闭备用通道自动降级（缺省开启：主通道空返回/异常时走 分钟备用通道）")

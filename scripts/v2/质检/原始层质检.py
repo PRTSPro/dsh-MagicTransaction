@@ -535,7 +535,23 @@ def covers_day(cover: dict, day: str, *, fut_like: bool = False) -> bool:
     return bool(st) and st <= day <= (en or st)
 
 
-def cover_hit(domain: str, day: str, ident: str, rule: dict) -> dict | None:
+def _alts_of(rule: dict, kv: dict) -> list:
+    """把规则的 `ident_alts`（**另一种归档形态**的 ident 模板）渲染成本次的候选名。
+
+    例：`crypto.kline` 的 `{symbol}.klines.{freq}.csv` = 静态站 vision 通道落的 CSV 载荷
+    （与 API 那份 JSON 是**同一份数据事实**的两种归档形态，见 `_visionsrc` 模块头）。
+    """
+    out: list = []
+    for t in (rule.get("ident_alts") or ()):
+        try:
+            out.append(t.format(**kv))
+        except (KeyError, IndexError):
+            continue
+    return out
+
+
+def cover_hit(domain: str, day: str, ident: str, rule: dict,
+              alt_idents=()) -> dict | None:
     """在**邻日目录**里找一份覆盖 `day` 的响应 → `{"dir","ident","evidence","cover"}`；找不到 None。
 
     搜索窗口由规则给（`cover_back_days` / `cover_fwd_days`）；命中即返回（最近优先）。
@@ -579,15 +595,22 @@ def cover_hit(domain: str, day: str, ident: str, rule: dict) -> dict | None:
             if _has_prefix(domain, d, pref):
                 cand.append(d)
     else:
-        name = ident
+        # 主 ident + `ident_alts`（同一数据事实的另一种归档形态）都算"这个名字在这天有文件"
+        names = [ident] + [a for a in (alt_idents or ()) if a and a != ident]
         for d in window:
-            if name in dir_names(domain, d):
+            have_names = dir_names(domain, d)
+            if any(n in have_names for n in names):
                 cand.append(d)
     # 近的目录优先（取证成本低、语义上更可能）
     cand.sort(key=lambda d: abs((_ord(d) - _ord(day))))
     for d in cand:
-        names = [ident] if "*" not in ident else sorted(
-            n for n in dir_names(domain, d) if n.startswith(ident.split("*")[0]))
+        if "*" not in ident:
+            # 主 ident 优先（字节取证最硬），`ident_alts` 跟在后面（CSV 只能走 meta 取证）
+            names = [n for n in ([ident] + list(alt_idents or ()))
+                     if n and n in dir_names(domain, d)]
+        else:
+            names = sorted(n for n in dir_names(domain, d)
+                           if n.startswith(ident.split("*")[0]))
         for n in names:
             got = _cover_of_file(domain, d, n, probe,
                                  allow_meta=bool(rule.get("cover_meta_fallback", True)))
@@ -708,6 +731,7 @@ def check_rw1(con, ledger: dict) -> dict:
         id_cols = list(r.get("id_cols") or ([id_col] if id_col else []))
         detail_days: list[str] = []
         n_ids_checked = 0
+        alt_hits = 0                  # 靠"另一种归档形态"（ident_alts）命中的条数
         truncated = False
         if r.get("ident_lag") and "{" in r["ident_lag"]:
             detail_days = [d for d in want_days if d in have and d not in accepted]
@@ -726,7 +750,8 @@ def check_rw1(con, ledger: dict) -> dict:
                         kv.setdefault("pub_date", d)
                         kv.setdefault("date", d)
                         try:
-                            idents.append(r["ident_lag"].format(**kv))
+                            idents.append((r["ident_lag"].format(**kv),
+                                           _alts_of(r, kv)))
                         except (KeyError, IndexError):
                             continue
                 else:
@@ -735,11 +760,10 @@ def check_rw1(con, ledger: dict) -> dict:
                                                  r.get("date_col", ""), d, id_col)
                     except Exception:  # noqa: BLE001
                         ids = []
-                    idents = [r["ident_lag"].format(**{id_col: i, "ann_date": d,
-                                                       "pub_date": d, "date": d})
-                              for i in ids]
+                    _kvs = [{id_col: i, "ann_date": d, "pub_date": d, "date": d} for i in ids]
+                    idents = [(r["ident_lag"].format(**kv), _alts_of(r, kv)) for kv in _kvs]
                 n_ids_checked += len(idents)
-                for ident in idents:
+                for ident, alts in idents:
                     if "*" in ident:
                         pref = ident.split("*")[0]
                         dd = RAW.RAW_ROOT / domain / d
@@ -747,11 +771,25 @@ def check_rw1(con, ledger: dict) -> dict:
                                   for f in dd.iterdir()) if dd.exists() else False
                     else:
                         hit = RAW.has(domain, d, ident)
+                        # 🔴 2026-10-20：**同一份数据事实的另一种归档形态**也算命中
+                        #    （`ident_alts` = 静态站 vision 的 `.klines.<IV>.csv`）。
+                        #    起因：生产侧用静态站把 1.58 亿行灌进库，原始层里落的是 **CSV**，
+                        #    而判据只认 API 那份 JSON 的 ident ⇒ 实测 60 个 (日×标识) 被判"缺原始层"
+                        #    （2026-10-17/18 的 5m，例 0GUSDT/ASTERUSDT/币安人生USDT —— 文件就在
+                        #    当日目录里，只是名字带 `.csv`）。这不是放宽：**当日目录里有源字节**
+                        #    才是这条判据的本意；字节格式不是。
+                        if not hit:
+                            for _a in alts:
+                                if _a and _a != ident and RAW.has(domain, d, _a):
+                                    hit = True
+                                    alt_hits += 1
+                                    break
                     if hit:
                         continue
                     # 覆盖语义（老板拍板 (d)）：当日目录没有 ⇒ 找"覆盖这一天"的邻日/**期日**响应，
                     # 且**必须从字节/meta 取证**（`cover_hit` 无证不算命中）。
-                    ch = cover_hit(domain, d, ident, r) if r.get("cover_semantics") else None
+                    ch = (cover_hit(domain, d, ident, r, alt_idents=alts)
+                          if r.get("cover_semantics") else None)
                     if ch:
                         ev_counts[ch["evidence"]] = ev_counts.get(ch["evidence"], 0) + 1
                         if ch.get("scope") == "period":
@@ -787,6 +825,9 @@ def check_rw1(con, ledger: dict) -> dict:
             # 细判**实际查了多少个标识**（可观测性）：查 0 个而模板又带占位符 ⇒ 细判是空转的
             # （B-01 那一类"判据结构上跑不到"的早期信号 —— 数字摆在读数里，别靠人记得去查）。
             "detail_idents_checked": n_ids_checked,
+            # 靠 `ident_alts`（同一数据事实的另一种归档形态，如静态站 CSV）命中的条数：
+            # 它**不是**"缺"，但必须可数可见 —— 否则"判据认不出新通道"会变成静默假红/假绿。
+            "detail_alt_hits": alt_hits,
             # 模板里的**非日派生**占位符（{symbol}/{ts_code}/…）：有它才"必须"逐标识核；
             # `{ann_date}`/`{pub_date}`/`{date}` 是"日"本身的占位符（ann/rep 那种），
             # 日级判据已等价覆盖 ⇒ 不算细判空转（否则那两条规则会天天报假 WARN）。
@@ -1713,4 +1754,17 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
+    # ── CLI 守卫（.agents\docs\CLI接口规范.md §6；门禁「CLI 契约」域 F2/F6）──────────
+    # -h/--help 打用法退 0；未知旗标 bad_args 退 2；取值旗标缺值 bad_args。
+    # `_cli` 导入即做 stdout/stderr 编码兜底（GBK 管道下打 ⇒/✓ 不再崩，已知陷阱 14）。
+    _KNOWN_FLAGS = ('--init-ledger', '--json', '--only', '--prune-ledger', '--self-test')
+    _VALUE_FLAGS = ('--only',)
+    import os as _os_q, sys as _sys_q
+    _here_q = _os_q.path.dirname(_os_q.path.abspath(__file__))
+    for _d_q in (_here_q, _os_q.path.dirname(_here_q)):
+        if _d_q not in _sys_q.path:
+            _sys_q.path.insert(0, _d_q)
+    from _cli import guard_argv as _guard_q
+    _guard_q(_KNOWN_FLAGS, __doc__, value_flags=_VALUE_FLAGS,
+              command="原始层质检", allow_positional=False)
     sys.exit(main(sys.argv[1:]))

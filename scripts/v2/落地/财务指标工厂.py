@@ -16,8 +16,9 @@
 用法:
     python 财务指标工厂.py            # 按 dic_ind_formula 重建 ind_calc
     python 财务指标工厂.py --报表     # 打印各指标校准质量
+    python 财务指标工厂.py --dry-run  # 只读算计划(不建视图/不物化/不落文件),rc=0
 """
-_KNOWN_FLAGS = ('--json', '--报表')   # CLI 参数白名单（2026-09-30 审计 P0-2）
+_KNOWN_FLAGS = ('--json', '--报表', '--dry-run')   # CLI 参数白名单（2026-09-30 审计 P0-2；--dry-run 2026-10-21 批 C）
 
 import os, sys, time, json
 
@@ -154,6 +155,73 @@ def log(msg):
     _LOG.info(msg, quiet=True)   # 只落盘：人读那行仍由上面的 print 出
 
 
+def dry_run(as_json: bool = False) -> int:
+    r"""`--dry-run`：**只读**算计划后 rc=0（不建视图、不物化、不落任何文件）。
+
+    🔴 短路点必须在**第一次写入之前**：真跑的第一笔写是 `lake_attach(..., ro=False)` 的写挂载
+    紧接着 `CREATE OR REPLACE VIEW v_ind_base`（视图 = catalog 写），所以本函数**只开只读挂载**
+    （`ro=True`）算「要写哪张表 / 多少行 / 多少指标」，一笔不落。
+    口径 = `工作区\CLI升级_20261020\dry_run矩阵.md` §4；判据 = `质检\CLI体检.py` 的 W11。
+    """
+    import duckdb
+    plan = {"lake": "fin", "writes": ["v_ind_base(view)", "ind_calc(table)"],
+            "indicators": None, "rows": None, "periods": None,
+            "current_ind_calc_rows": None, "missing_sql": []}
+    con = duckdb.connect()
+    con.execute("SET threads=2")
+    con.execute("SET memory_limit='4GB'")
+    lake_attach(con, "fin", alias="fin2", ro=True)             # 🔴 只读：计划期不许有写挂载
+    try:
+        reg = con.execute("""
+            SELECT field, tier FROM fin2.dic_ind_formula
+            WHERE tier IN ('精确', '可用') ORDER BY field""").fetchdf()
+        plan["indicators"] = int(len(reg))
+        plan["precise"] = int((reg["tier"] == "精确").sum())
+        plan["usable"] = int((reg["tier"] == "可用").sum())
+        plan["missing_sql"] = [f for f in reg["field"] if f not in FIELD_SQL]
+        n, p = con.execute("""
+            SELECT count(*), count(DISTINCT period) FROM (
+                SELECT DISTINCT code, period FROM fin2.v_gpcw_core)""").fetchone()
+        plan["rows"], plan["periods"] = int(n), int(p)
+        try:
+            plan["current_ind_calc_rows"] = int(
+                con.execute("SELECT count(*) FROM fin2.ind_calc").fetchone()[0])
+        except Exception:                                      # noqa: BLE001
+            plan["current_ind_calc_rows"] = None               # 还没建过
+    finally:
+        con.close()
+
+    if as_json:
+        env = {"schema": 1, "ok": not plan["missing_sql"],
+               "command": "财务指标工厂 --dry-run",
+               "data": dict(plan, dry_run=True)}
+        if plan["missing_sql"]:
+            env["error"] = {"code": "missing_sql",
+                            "message": "注册表字段缺 SQL 实现（真跑会 rc=1）: %s" % plan["missing_sql"]}
+        print(json.dumps(env, default=str, ensure_ascii=False), flush=True)
+        return 0
+    cur = plan["current_ind_calc_rows"]
+    print("== 财务指标工厂 --dry-run（只出计划：不写库 / 不建视图 / 不落文件）==")
+    print("  目标库：fin（本次只读挂载；真跑是 ro=False 写挂载 + 自动 USE fin2）")
+    print("  写入 1/2：CREATE OR REPLACE VIEW v_ind_base —— gpcw 去重 + 去年同期/期初/上季对齐")
+    print("  写入 2/2：CREATE OR REPLACE TABLE ind_calc ← 注册表 dic_ind_formula（精确+可用）")
+    print("  指标 %d 个（精确 %d / 可用 %d）；输入 v_gpcw_core 去重后 %s 行 × %s 期"
+          % (plan["indicators"], plan["precise"], plan["usable"],
+             f"{plan['rows']:,}", f"{plan['periods']:,}"))
+    print("  预计写入 ind_calc：%s 行 × %d 指标（整表重建，非增量）"
+          % (f"{plan['rows']:,}", plan["indicators"]))
+    print("  现状：ind_calc %s" % ("（表还不存在，真跑会新建）" if cur is None
+                                  else f"{cur:,} 行（会被**整表替换**，行数可能变）"))
+    print("  不写：src_gpcw / fin_import_log（只读输入）；不落任何文件；不触发 notify_backup")
+    if plan["missing_sql"]:
+        print("  ✗ 注册表有 %d 个字段缺 SQL 实现 ⇒ 真跑会 rc=1（missing_sql）：%s"
+              % (len(plan["missing_sql"]), plan["missing_sql"]))
+    else:
+        print("  ✓ 注册表字段与 FIELD_SQL 实现一一对应（%d/%d）"
+              % (plan["indicators"], plan["indicators"]))
+    return 0
+
+
 def main() -> int:
     import duckdb
     as_json = "--json" in sys.argv
@@ -164,6 +232,11 @@ def main() -> int:
         env = {"schema": 1, "ok": ok, "command": "财务指标工厂"}
         env["data" if ok else "error"] = data if ok else {"code": code, "message": msg}
         print(json.dumps(env, default=str), flush=True)
+
+    # 🔴 `--dry-run` 短路（2026-10-21 批 C）：**必须在建连写挂载/建视图之前**，
+    #    否则"试跑"就已经把视图写进 catalog 了（视图 = 写，不是只读）。
+    if "--dry-run" in sys.argv:
+        return dry_run(as_json)
 
     con = duckdb.connect()
     con.execute("SET threads=4")

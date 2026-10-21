@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 r"""**强平 / 逐日保证金 双向核对**（2026-10-13 建立；同日接续轮改为**自足可复跑**）。
 
+用法：%PY% scripts\v2\质检\期货强平对拍.py [--strategy F] [--no-report]（详见 --help）
+
 引擎规则（文档化）：每根 bar 更新盯市价 → 撮合 → **成交后复查**：若
 `权益(当日收盘重估) < 所需保证金(当日收盘)` 则清仓（记 `action="liquidation"`）。
 
@@ -27,6 +29,19 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 import duckdb
 
 PY = r"E:\A-data\.venv\Scripts\python.exe"
+# ── CLI 守卫（.agents\docs\CLI接口规范.md §6；门禁「CLI 契约」域 F2/F6）──────────
+# -h/--help 打用法退 0；未知旗标 bad_args 退 2；取值旗标缺值 bad_args。
+# `_cli` 导入即做 stdout/stderr 编码兜底（GBK 管道下打 ⇒/✓ 不再崩，已知陷阱 14）。
+_KNOWN_FLAGS = ('--bars', '--capital', '--decisions', '--market', '--no-report', '--out-dir', '--specs', '--strategy')
+_VALUE_FLAGS = ('--bars', '--capital', '--decisions', '--market', '--out-dir', '--specs', '--strategy')
+import os as _os_q, sys as _sys_q
+_here_q = _os_q.path.dirname(_os_q.path.abspath(__file__))
+for _d_q in (_here_q, _os_q.path.dirname(_here_q)):
+    if _d_q not in _sys_q.path:
+        _sys_q.path.insert(0, _d_q)
+from _cli import guard_argv as _guard_q
+_guard_q(_KNOWN_FLAGS, __doc__, value_flags=_VALUE_FLAGS,
+          command="期货强平对拍", allow_positional=False)
 EXE = r"E:\A-data\scripts\md_tools\target\release\strategy.exe"
 STRAT = r"E:\A-data\apps\strategy\examples\fut\fut_trend_ma.py"
 CAP = 10000.0

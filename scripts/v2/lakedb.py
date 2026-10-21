@@ -265,11 +265,17 @@ def notify_backup() -> bool:
         # 🔴 2026-10-16 备份审查（老板拍板）：缺省 **240 → 480 分钟**。
         #    理由：每份快照的成本 ∝ **全树文件数**（最新一份 122,099 文件，G: 是 3TB 机械盘、
         #    实测 ~673 µs/文件）⇒ 频率就是成本本身；口径定为 **≤3 份/天**（最坏丢 8 小时数据）。
+        # 🔴 **2026-10-20 老板令：480 → 1440 分钟（一天一份）**。
+        #    起因（当日实测）：一份快照要跑 **4.9 小时**（13:00 启动、17:47 才 finish，100,796 文件 /
+        #    61.5GB），而计划任务每 120 分钟触发 + 写方 hook ⇒ **一晚叠出 4 份 `_INCOMPLETE` 残骸**
+        #    （01:33 / 15:27 / 16:01 / 17:13，各卡在 G: 盘 IO，CPU 停摆；我 22:4x 手工 kill 了 3 个孤儿）。
+        #    一天一份 ⇒ 快照窗口（≤5h）与触发间隔（24h）不再重叠，从结构上消掉"叠跑"。
+        #    代价（老板已知）：**RPO 从 8 小时变成 24 小时**。
         #    ⚠️ **三处必须同口径**：本处（Python 写方 hook）· `backup.rs::spawn_auto_backup`
-        #    （Rust 侧写方 hook，曾漏掉 ⇒ 绕过节流）· 计划任务 `backup hook install --min-interval`。
-        #    判据 = `质检\备份体检.py` 的 B6（近 24h 新增份数）。
+        #    （Rust 侧写方 hook，曾漏掉 ⇒ 绕过节流）· 计划任务 `A-data backup auto --min-interval`。
+        #    判据 = `质检\备份体检.py` 的 B6（近 24h 新增份数）+ B2（锚点滞后 ≤26h）。
         # `ADATA_BACKUP_MIN_INTERVAL` 可覆盖（分钟）。
-        _mi = os.environ.get("ADATA_BACKUP_MIN_INTERVAL", "480").strip() or "480"
+        _mi = os.environ.get("ADATA_BACKUP_MIN_INTERVAL", "1440").strip() or "1440"
         flags = 0
         if os.name == "nt":
             flags = 0x00000008 | 0x00000200 | 0x08000000  # DETACHED|NEW_GROUP|NO_WINDOW

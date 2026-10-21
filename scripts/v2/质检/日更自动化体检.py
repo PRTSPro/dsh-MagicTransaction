@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 r"""日更自动化体检 —— 定时任务"还在不在 + 还跑不跑得动"的机械判据。
 
+用法：%PY% scripts\v2\质检\日更自动化体检.py [--json] [--self-test]
+
 为什么需要它（2026-10-09 立）：本仓日更挂在 **DSH 会话定时任务**上（工作日 17:30 主任务 +
 22:00 夜间复核），而这类自动化**会静默消失**——2026-10-04 实测 `~/.dsh/storages/schedule.json`
 的 `tasks` 为空、task-board 也为空，"已挂自动化"的说法当时是**假的**，且没有任何告警。
@@ -170,9 +172,80 @@ TASK_REQUIRED: dict[str, list[str]] = {
 }
 
 
-#: `schtasks` 明确"任务不存在"的输出特征（中文 PS 5.1 / 英文两套都收）。
-#: ⚠️ 必须与"查询本身失败"区分开 —— 见 `_win_tasks()` 的根因注释。
-_MISSING_HINTS = ("找不到", "cannot find", "不存在", "does not exist", "指定的文件")
+#: `schtasks` 明确"任务不存在"的输出特征（中文 / 英文两套都收）。
+#: ⚠️ 必须与"查询本身失败"区分开 —— 见 `_win_tasks()` 的根因注释与 `looks_missing()`。
+#:
+#: 🔴 **2026-10-20 修（误报机理，实测）**：原口径含裸的 `"找不到"`，而 `schtasks` 在**环境受限**时的
+#:    报错是 `ERROR: The system cannot find the path specified.` / 中文 `错误: 系统找不到指定的路径。`
+#:    —— 里面**就含"找不到"** ⇒ 被当成"任务不存在" ⇒ ⑦ 报 10 条任务"未挂载"、⑦b 全红；
+#:    而现场真值是 **11 条任务全在挂且 Ready**（宿主 `Get-ScheduledTask` 交叉核对）。
+#:    真·"任务不存在"的特征是 **指定的文件 / the file specified**（schtasks 找不到任务的 XML），
+#:    与"指定的**路径**"只差一个词 —— 这里必须逐字锚定，不许用泛化的"找不到"。
+_MISSING_HINTS = ("指定的文件", "the file specified", "does not exist", "不存在该任务")
+
+
+def looks_missing(txt: str) -> bool:
+    """`schtasks` 输出是否**明确**表示"任务不存在"（纯函数，`--self-test` 钉死负例）。
+
+    只认"指定的**文件** / the file specified"这一族 —— **不认**泛化的"找不到"：
+    环境受限时 schtasks 报的是"找不到指定的**路径**"，那是**查询失败**，不是任务不存在。
+    """
+    t = (txt or "").lower()
+    return any(h.lower() in t for h in _MISSING_HINTS)
+
+
+#: 计划任务定义的**权威来源**（Task Scheduler 落盘的 XML，`schtasks` 自己也是读它）。
+_TASKS_DIR = pathlib.Path(r"C:\Windows\System32\Tasks")
+
+
+def _task_xml_text(name: str) -> str | None:
+    """直读任务定义 XML → (`原文` | `""` = 任务不存在 | `None` = 读不到)。
+
+    🔴 **为什么不用 `schtasks /query /tn <名> /xml`（2026-10-20 实测）**：
+       本机由 **python 子进程** 调 `schtasks` **恒失败**（rc=1，
+       `ERROR: The system cannot find the path specified.`；宿主 pwsh 直跑正常、
+       计划任务自身环境正常），`/query /xml` 同样失败 ⇒ ⑦b 的 `<LogonType>` 一路读不到、
+       **天天 fail-closed 判红**（判据在报警，但报的是"读不到"而不是真实形态）。
+       改读 XML 文件**不依赖那个环境**，且取到的字段更全（`<Command>`/`<Arguments>`/`<LogonType>`
+       /`<StartWhenAvailable>`/`<Enabled>` 一次到位）。
+
+    ⚠️ **只许按名直读，不能 `os.listdir`**：实测 `os.listdir(r"C:\\Windows\\System32\\Tasks")`
+       抛 `PermissionError [WinError 5] 拒绝访问`，而**同目录下 `open('<任务名>')` 可读**。
+       ⇒ ⑦/⑦b 只能核 `EXPECT_WIN_TASKS` 名单内的任务（名单外的本来也不需要判）。
+    """
+    try:
+        raw = _TASKS_DIR.joinpath(name).read_bytes()
+    except FileNotFoundError:
+        return ""                      # 文件不存在 = 任务确实没挂载（权威结论）
+    except Exception:                  # noqa: BLE001  权限/占用等 ⇒ "读不到"，交上层判查询失败
+        return None
+    for enc in ("utf-16", "utf-8-sig", "utf-8"):
+        try:
+            txt = raw.decode(enc)
+        except Exception:              # noqa: BLE001
+            continue
+        if "<Task " in txt:
+            return txt
+    return None
+
+
+def _tr_from_xml(txt: str) -> str:
+    """从任务 XML 拼出等价 `/TR`（`<Exec><Command>` + `<Arguments>`）。"""
+    def _g(tag: str) -> str:
+        m = re.search(rf"<{tag}>([^<]*)</{tag}>", txt or "")
+        return (m.group(1) if m else "").strip()
+
+    cmd, args = _g("Command"), _g("Arguments")
+    if not cmd:
+        return ""
+    return (cmd + " " + args).strip() if args else cmd
+
+
+def _xml_enabled_state(txt: str) -> str:
+    """XML → 启用态（`<Enabled>false</Enabled>` ⇒ `Disabled`；缺席/true ⇒ `Enabled`）。"""
+    m = re.search(r"<Enabled>\s*([^<]*?)\s*</Enabled>", txt or "", re.I)
+    v = (m.group(1) if m else "").strip().lower()
+    return "Disabled" if v in ("false", "0") else "Enabled"
 
 
 def _win_tasks() -> tuple[dict[str, str], list[str], dict[str, str]]:
@@ -220,12 +293,25 @@ def _win_tasks() -> tuple[dict[str, str], list[str], dict[str, str]]:
                         # `Status:` 是人读表里的另一处同义读数（Disabled 时两处都是 Disabled）
                         states[name] = ln.split(":", 1)[1].strip()
                 break
-            if any(h in txt for h in _MISSING_HINTS):
+            if looks_missing(txt):
                 missing = True
                 break
             time.sleep(1)                       # 既非成功也非"不存在" ⇒ 查询失败，重试
         if not tr and not missing:
-            qfail.append(name)                  # 重试后仍查不到 ⇒ 报"查询失败"（不判红）
+            # 🔴 2026-10-20：schtasks 在**本机会话的 python 子进程**里恒失败（见 `_task_xml_text`），
+            #    先直读任务 XML 兜住 —— 它是 Task Scheduler 的权威定义，不比人读表差。
+            #    三种结果必须分开，否则又会退化成"把查询失败当没挂载"：
+            #      有 XML      ⇒ 取到 `/TR` 等价物 + 启用态；
+            #      文件不存在  ⇒ **真·未挂载**（判红，这是本条判据存在的理由）；
+            #      读不到      ⇒ 「查询失败」（显式报出、不判红）。
+            xml = _task_xml_text(name)
+            if xml:
+                tr = _tr_from_xml(xml)
+                states[name] = _xml_enabled_state(xml)
+            elif xml == "":
+                missing = True
+            else:
+                qfail.append(name)              # 重试后仍查不到 ⇒ 报"查询失败"（不判红）
         if missing:
             states.setdefault(name, "")
         out[name] = tr
@@ -350,9 +436,15 @@ def _task_xml_flags(name: str) -> tuple[str, str, str]:
     ⚠️ 读 **XML** 而不是 `/fo LIST /v` 的人读列 —— 后者中英混排（"Logon Mode: Interactive/Background"），
     解析脆弱；XML 是权威且字段名固定。
     ⚠️ `Enabled` 是 2026-10-18（D-01）追加的第三条读数：见 `judge_xml_enabled` 的口径说明。
+    🔴 **2026-10-20**：首选**直读 XML 文件**（`_task_xml_text`），读不到才退回 `schtasks /query /xml`
+    —— 后者在本机会话的 python 子进程里恒失败（实测），退回只为留住老路径、不改变判据语义。
     """
-    rc, txt = _run(["schtasks", "/query", "/tn", name, "/xml"])
-    if rc != 0:
+    txt = _task_xml_text(name)
+    if txt is None:                     # 直读失败（权限/占用）⇒ 退回 schtasks（老路径）
+        rc, txt = _run(["schtasks", "/query", "/tn", name, "/xml"])
+        if rc != 0:
+            return "", "", ""
+    if not txt:                         # 文件不存在 = 任务没挂载 ⇒ 三字段全空（fail-closed 由 judge_* 判）
         return "", "", ""
 
     def _g(tag: str) -> str:
@@ -403,6 +495,22 @@ def self_test() -> int:
        judge_xml_enabled("false")[0] is False)
     ck("⑫ XML `<Enabled>` **缺席** = 启用（本机启用中的任务实测缺席）⇒ 合格",
        judge_xml_enabled("")[0] is True and judge_xml_enabled("true")[0] is True)
+
+    # ── ⑬~⑯（2026-10-20 加）：**"查询失败" vs "任务不存在"** 的区分 + 直读 XML 的两个纯函数 ──
+    #   负例是本次误报的化身：旧 `_MISSING_HINTS` 含裸的"找不到"，把环境受限的
+    #   `找不到指定的**路径**` 判成"任务不存在" ⇒ 10 条在挂任务被报"未挂载"、⑦b 全红。
+    ck("⑬ `找不到指定的*路径*`（查询环境受限）⇒ **不算**任务不存在",
+       looks_missing("ERROR: The system cannot find the path specified.") is False
+       and looks_missing("错误: 系统找不到指定的路径。") is False)
+    ck("⑭ `找不到指定的*文件*`（真·任务不存在）⇒ 算",
+       looks_missing("ERROR: The system cannot find the file specified.") is True
+       and looks_missing("错误: 系统找不到指定的文件。") is True)
+    ck("⑮ XML→`/TR`：`<Command>`+`<Arguments>` 能拼出判据要核的 phase 参数",
+       "--phase ingest" in _tr_from_xml(
+           "<Exec><Command>C:\\py.exe</Command><Arguments>a.py --phase ingest</Arguments></Exec>"))
+    ck("⑯ XML→启用态：`<Enabled>false</Enabled>` ⇒ Disabled；缺席 ⇒ Enabled",
+       _xml_enabled_state("<Enabled>false</Enabled>") == "Disabled"
+       and _xml_enabled_state("<Triggers/>") == "Enabled")
     print(f"\n判据自检 {'全部通过' if ok else '有失败'}（{n} 例）")
     return 0 if ok else 1
 
@@ -779,4 +887,17 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    # ── CLI 守卫（.agents\docs\CLI接口规范.md §6；门禁「CLI 契约」域 F2/F6）──────────
+    # -h/--help 打用法退 0；未知旗标 bad_args 退 2；取值旗标缺值 bad_args。
+    # `_cli` 导入即做 stdout/stderr 编码兜底（GBK 管道下打 ⇒/✓ 不再崩，已知陷阱 14）。
+    _KNOWN_FLAGS = ('--json', '--self-test')
+    _VALUE_FLAGS = ()
+    import os as _os_q, sys as _sys_q
+    _here_q = _os_q.path.dirname(_os_q.path.abspath(__file__))
+    for _d_q in (_here_q, _os_q.path.dirname(_here_q)):
+        if _d_q not in _sys_q.path:
+            _sys_q.path.insert(0, _d_q)
+    from _cli import guard_argv as _guard_q
+    _guard_q(_KNOWN_FLAGS, __doc__, value_flags=_VALUE_FLAGS,
+              command="日更自动化体检", allow_positional=False)
     sys.exit(main())

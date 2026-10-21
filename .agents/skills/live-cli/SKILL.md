@@ -9,7 +9,7 @@ whenToUse: '当用户说「实盘/操作单/今天买什么/该不该卖/持仓/
 > 应用正本 `E:\A-data\apps\live\`(独立本地仓、**永不推送**——台账含个人交易记录);
 > 设计正本 `.agents\docs\实盘系统设计.md`;用法速查 `apps\live\README.md`。
 > **必须在 `E:\A-data\apps` 下运行**(否则 `No module named live`);解释器 `E:\A-data\.venv\Scripts\python.exe`。
-> 契约(envelope schema=1 / 退出码 0-3)同 `.agents\docs\CLI接口规范.md`。
+> 契约(envelope schema=1 / 退出码 0-3)同 `.agents\docs\CLI接口规范.md`。**两种调法**(2026-10-21 批 D 注册):`adata app live <子命令>`(以 cwd=仓根跑 `python -m apps.live`,`adata which app live` 可查真实命令,实测 `--help` rc=0)或按上一条在 `apps\` 下 `python -m live`。
 
 ## 0. 铁律(违反必错)
 

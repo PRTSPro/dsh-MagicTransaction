@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-r"""CLI 公共守卫（2026-09-30 CLI 审计 P0-2）。
+r"""CLI 公共守卫（2026-09-30 CLI 审计 P0-2；2026-10-20 升级轮批 B：结构化帮助）。
 
 背景：全项目 25 个 Python 脚本原先既不认 `--help`、也不拦未知参数 —— 传 `--help` 会**直接执行主流程**
 （审计实测触发过全量财务重导与元数据写回）。本模块把三件事统一，契约照
@@ -15,11 +15,33 @@ r"""CLI 公共守卫（2026-09-30 CLI 审计 P0-2）。
     guard_argv(_KNOWN_FLAGS, __doc__, value_flags=("--limit",), command="财务质检",
                allow_positional=False)
 
+**2026-10-20 起**还可以传结构化帮助（不传则输出与旧版**逐字节一致**，保护 golden 快照）：
+
+    guard_argv(_KNOWN_FLAGS, __doc__, value_flags=_VALUE_FLAGS, command="日志",
+               subcommands=(("list", "列出日志"), ("tail", "追最新")),
+               examples=("日志.py list --json", "日志.py tail --limit 20"),
+               flag_help={"--limit": "最多几条（默认 50）"})
+
 新增脚本请照此接入；参数白名单写在该脚本的 `_KNOWN_FLAGS` 常量里（未知旗标一律拒绝）。
+
+**2026-10-21 批 C：英文别名归一（一处实现，全脚本受益）**
+
+`CLI词表.ALIASES` 登记了 23 条「中文旗标 → 英文别名」（如 `--日期` ⇒ `--date`）。
+本模块在 `guard()` 里做**纯加法**归一：只有当**目标中文旗标属于该脚本自己的白名单**时才改写
+（`--date` ⇒ `--日期`），因此
+
+  · 只认 `--日期` 的老脚本：`--date` 现在也能用（Agent 不必记中文）；
+  · 自带英文 `--verify` 的脚本：若它没有 `--验证`，归一不会触发 ⇒ 原语义零影响；
+  · 帮助文本不变（推荐写法仍是中文旗标，别名可发现性由 `CLI清单.md` 与 CLI接口规范 §5 承担）。
+
+`guard_argv()` 会把归一后的 argv **回写 `sys.argv`**，这样随后用 argparse / 手写解析读 `sys.argv`
+的脚本也看到归一结果（`guard_argv` 是脚本入口，回写是它的职责）。
+判据 = `质检\CLI体检.py` 的 **F15**（别名实跑必须被接受）与 `python _cli.py --self-test`。
 """
 from __future__ import annotations
 
 import sys
+import unicodedata
 
 # 模块导入即做 stdout/stderr 编码兜底（2026-09-30 CLI 审计 P0-1）：
 # Windows 下 stdout 为管道/文件时 Python 按 locale(cp936) 编码，本模块要把脚本 docstring
@@ -31,10 +53,112 @@ for _stream in (sys.stdout, sys.stderr):
     except Exception:                                          # noqa: BLE001
         pass
 
+#: 退出码语义（CLI接口规范 §2）—— render_help 打印的人读摘要
+EXIT_CODES = "退出码：0 成功 / 1 业务失败（rejected·partial_fail·no_data·db_locked）/ 2 用法错误 / 3 内部错误"
 
-def guard(argv, known=(), usage="", value_flags=(), command="", allow_positional=True):
-    """校验命令行参数。命中即 SystemExit(0/2)，否则原样返回 argv。"""
-    argv = list(argv)
+
+def _w(s: str) -> int:
+    """显示宽度：东亚宽字符算 2（硬性约定三：中文按显示宽度对齐，不能用 len()）。"""
+    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in s)
+
+
+def _pad(s: str, width: int) -> str:
+    return s + " " * max(0, width - _w(s))
+
+
+def render_help(usage: str = "", command: str = "", flags=(), value_flags=(),
+                subcommands=(), examples=(), flag_help: dict | None = None,
+                exits: bool = False) -> str:
+    """把「用法 + 旗标表 + 子命令 + 例子 + 退出码」渲染成人读帮助。
+
+    · `usage` 原样保留在最前面（通常是脚本 docstring）——**不改一个字**；
+    · `flags` / `value_flags` 与守卫的白名单**同源**（不要另写一份，否则就会漂）；
+    · 中文按显示宽度对齐（`_w`），不用 `len()`。
+    """
+    out: list[str] = []
+    head = (usage or "").strip()
+    out.append(head if head else f"用法：{command or '本脚本'} [--help]")
+
+    flags = list(flags)
+    vf = set(value_flags)
+    if flags:
+        fh = flag_help or {}
+        rows = [(f + (" VALUE" if f in vf else ""), "取值" if f in vf else "开关", fh.get(f, "")) for f in flags]
+        fw = max(_w(r[0]) for r in rows)
+        out += ["", "旗标："]
+        for name, kind, desc in rows:
+            out.append(f"  {_pad(name, fw)}  {kind}    {desc}".rstrip())
+
+    if subcommands:
+        rows = [(n, s) for n, s in subcommands]
+        nw = max(_w(r[0]) for r in rows)
+        out += ["", "子命令："]
+        for name, summary in rows:
+            out.append(f"  {_pad(name, nw)}  {summary}".rstrip())
+
+    if examples:
+        out += ["", "例子："]
+        out += [f"  {e}" for e in examples]
+
+    if exits:
+        out += ["", EXIT_CODES]
+    return "\n".join(out).rstrip()
+
+
+#: 英文别名表缓存：{英文别名: 中文旗标}（由 `CLI词表.ALIASES` 翻转而来；读不到 = 空表）
+_ALIAS_MAP: dict[str, str] | None = None
+
+
+def alias_map() -> dict[str, str]:
+    """读 `scripts/v2/CLI词表.py` 的 `ALIASES` 并翻转成 `{英文别名: 中文旗标}`。
+
+    · **fail-open 到旧行为**：词表缺失/损坏 ⇒ 空表 ⇒ 不归一（老脚本照样能跑）；
+    · 按文件路径加载（不 import）：`_cli` 被 65 个脚本以各种 `sys.path` 形态 import，
+      靠 import 名解析会在某些入口下失败。
+    """
+    global _ALIAS_MAP
+    if _ALIAS_MAP is None:
+        _ALIAS_MAP = {}
+        try:
+            import importlib.util
+            from pathlib import Path as _Path
+            p = _Path(__file__).resolve().parent / "CLI词表.py"
+            if p.is_file():
+                spec = importlib.util.spec_from_file_location("_cli_vocab_alias", p)
+                mod = importlib.util.module_from_spec(spec)          # type: ignore[arg-type]
+                spec.loader.exec_module(mod)                         # type: ignore[union-attr]
+                _ALIAS_MAP = {str(en): str(cjk)
+                              for cjk, en in (getattr(mod, "ALIASES", {}) or {}).items()}
+        except Exception:                                            # noqa: BLE001 -- 词表坏了不连坐
+            _ALIAS_MAP = {}
+    return _ALIAS_MAP
+
+
+def normalize_flags(argv, known=()) -> list[str]:
+    """把英文别名改写成中文旗标（**只映射目标中文在 `known` 里的那些**）。
+
+    纯函数、不改入参；映射不到就原样返回 ⇒ 调用方的白名单校验仍然是唯一守门人。
+    """
+    out = list(argv)
+    amap = alias_map()
+    if not amap:
+        return out
+    ks = set(known)
+    for i, a in enumerate(out):
+        tgt = amap.get(a)
+        if tgt and tgt in ks:
+            out[i] = tgt
+    return out
+
+
+def guard(argv, known=(), usage="", value_flags=(), command="", allow_positional=True,
+          subcommands=(), examples=(), flag_help=None, show_exits=False):
+    """校验命令行参数。命中即 SystemExit(0/2)，否则原样返回 argv。
+
+    `subcommands` / `examples` / `flag_help` 是**可选**的结构化帮助（2026-10-20 批 B）：
+    不传 ⇒ 输出与旧版逐字节一致（历史 golden 快照/文档不受影响）。
+    """
+    argv = list(normalize_flags(list(argv), known))
     # 2026-10-12：本函数的两条早退路径（--help / bad_args）是**正常运行**，不是崩溃 ——
     # 但 `raise SystemExit(...)` 绕过日志的 sys.exit 补丁 ⇒ 会被 atexit 记成"未收尾"，
     # 而每次 --help 都留下一条假告警（实测 22 条）。这里显式收尾把 rc 落账（rc=0 或 2）。
@@ -47,8 +171,24 @@ def guard(argv, known=(), usage="", value_flags=(), command="", allow_positional
             pass
     for a in argv:
         if a in ("-h", "--help"):
-            text = (usage or "").strip()
-            print(text if text else f"用法：{command or '本脚本'} [--help]")
+            structured = bool(subcommands or examples or flag_help)
+            if structured:
+                print(render_help(usage, command, known, value_flags, subcommands,
+                                  examples, flag_help, show_exits))
+            else:
+                text = (usage or "").strip()
+                print(text if text else f"用法：{command or '本脚本'} [--help]")
+                # 🔴 2026-10-20 批 B：**自动补旗标表**（只补 docstring 没提到的那些）。
+                #    为什么自动：白名单 `known` 与校验用的是同一份数据（单一真相），
+                #    手写旗标表必然漂（本仓实测 35/129 帮助与参数面对不上）。docstring 已提到的
+                #    不重复打印 ⇒ 老脚本输出基本不变，只是**漏写的**被补齐。
+                _auto = [f for f in sorted(known) if f not in text]
+                if _auto:
+                    print("")
+                    print("旗标（自动补齐：docstring 未提及）")
+                    _vf = set(value_flags)
+                    for f in _auto:
+                        print(f"  {f}{' VALUE' if f in _vf else ''}    {'取值' if f in _vf else '开关'}")
             _done(0)
             raise SystemExit(0)
 
@@ -82,6 +222,86 @@ def guard(argv, known=(), usage="", value_flags=(), command="", allow_positional
     return argv
 
 
-def guard_argv(known=(), usage="", value_flags=(), command="", allow_positional=True):
-    """同 guard，但直接取 `sys.argv[1:]`（脚本入口用）。"""
-    return guard(sys.argv[1:], known, usage, value_flags, command, allow_positional)
+def guard_argv(known=(), usage="", value_flags=(), command="", allow_positional=True,
+               subcommands=(), examples=(), flag_help=None, show_exits=False):
+    """同 guard，但直接取 `sys.argv[1:]`；**归一后的 argv 回写 `sys.argv`**。
+
+    回写的原因：一批脚本（`研报日更` / `门禁` 等）在 `guard_argv` 之后用 `argparse.parse_args()`
+    读进程 argv，不回写的话英文别名只在守卫里被认、到不了解析器。
+    """
+    raw = list(sys.argv[1:])
+    argv = guard(raw, known, usage, value_flags, command, allow_positional,
+                 subcommands, examples, flag_help, show_exits)
+    if argv != raw:
+        sys.argv[1:] = argv
+    return argv
+
+def emit_subcommands_json(command: str, subcommands) -> None:
+    """子命令式 CLI 的 `help --json`：envelope 里给 `data.commands=[{name,summary}]`。
+
+    与 `md_tools help --json` **同构**（契约冻结清单 §1.A）—— 机器侧用同一段代码就能枚举
+    Python 与 Rust 两侧的子命令。
+    """
+    import json as _json
+    rows = [dict(name=str(n), summary=str(s)) for n, s in subcommands]
+    print(_json.dumps({"schema": 1, "ok": True, "command": command + " help",
+                       "data": {"commands": rows, "n": len(rows)}}, ensure_ascii=False))
+
+
+# ────────────────────────────────────────────────── 自检（`python _cli.py --self-test`）
+def _self_test() -> int:
+    """别名归一的判据自证：7 例，覆盖"该映射 / 不该映射 / 归一再校验"三面。"""
+    saved = sys.modules.pop("日志", None)          # 别让 guard 的收尾钩子在自检里写日志
+    cases: list[tuple[str, bool]] = []
+
+    def chk(name: str, cond: bool) -> None:
+        cases.append((name, bool(cond)))
+
+    known = ("--json", "--日期", "--验证", "--limit")
+    chk("归一：目标在 known ⇒ 改写",
+        normalize_flags(["--date", "2026-10-20", "--verify"], known)
+        == ["--日期", "2026-10-20", "--验证"])
+    chk("fail-open：目标不在 known ⇒ 原样",
+        normalize_flags(["--date"], ("--json",)) == ["--date"])
+    chk("不误伤：自带英文旗标（非别名目标）⇒ 原样",
+        normalize_flags(["--verify"], ("--verify",)) == ["--verify"])
+    chk("纯函数：不改入参",
+        (lambda a: (normalize_flags(a, known), a)[1])(["--date"]) == ["--date"])
+    chk("空表/空 argv 不炸", normalize_flags([], known) == [])
+
+    # 归一再校验：`--date`（取值）缺值 ⇒ 仍由 guard 判 rc=2
+    try:
+        guard(["--date", "--json"], known, value_flags=("--日期",), command="t")
+        chk("归一后缺值仍被拒（SystemExit 2）", False)
+    except SystemExit as e:
+        chk("归一后缺值仍被拒（SystemExit 2）", e.code == 2)
+    # 归一后未知旗标仍被拒
+    try:
+        guard(["--date", "x", "--zzz"], known, value_flags=("--日期",), command="t")
+        chk("归一后未知旗标仍被拒（SystemExit 2）", False)
+    except SystemExit as e:
+        chk("归一后未知旗标仍被拒（SystemExit 2）", e.code == 2)
+    # guard_argv 回写 sys.argv（argparse 才看得到）
+    argv_saved = sys.argv[1:]
+    sys.argv[1:] = ["--date", "x"]
+    try:
+        got = guard_argv(known, command="t", value_flags=("--日期",))
+        chk("guard_argv 回写 sys.argv", got == ["--日期", "x"] and sys.argv[1:] == ["--日期", "x"])
+    finally:
+        sys.argv[1:] = argv_saved
+
+    bad = [n for n, ok in cases if not ok]
+    for n, ok in cases:
+        print(f"  {'PASS' if ok else 'FAIL'} {n}")
+    print(f"_cli self-test：{len(cases) - len(bad)}/{len(cases)} 例通过")
+    if saved is not None:
+        sys.modules["日志"] = saved
+    return 0 if not bad else 1
+
+
+if __name__ == "__main__":
+    if "--self-test" in sys.argv[1:]:
+        raise SystemExit(_self_test())
+    print(render_help(__doc__, "_cli", flags=("--self-test",)))
+    raise SystemExit(0)
+

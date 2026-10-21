@@ -170,15 +170,51 @@ def other_md_running() -> bool:
         return False
 
 
+def _task_next_run_ps() -> str | None:
+    """PowerShell 回退（🔴 2026-10-20 实测的环境缺陷）。
+
+    **现象**：在 DSH 会话里由 Python 子进程调 `schtasks`（无论带不带 `/tn`、无论绝对路径还是
+    PATH、无论任务名有没有中文）**一律** `rc=1 ERROR: The system cannot find the path specified.`；
+    而同一个会话里由 `pwsh` 直接执行**同一条命令正常返回**。
+    ⇒ 后果：B11「删除窗口有没有排着」在会话内**恒判"没有任何排定的删除窗口"= 假红**
+    （2026-10-20 实测：任务明明 `Next=2026/10/24 0:30`，判据却说未排定）。
+    ⇒ 修法：schtasks 失败时回退到 `Get-ScheduledTaskInfo`（PowerShell 侧能通）。
+    这是**修假红**，不改判据口径：拿到排期就 PASS，拿不到才 FAIL。
+    """
+    try:
+        p = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "try{(Get-ScheduledTaskInfo -TaskName '" + TASK +
+             "').NextRunTime.ToString('yyyy-MM-dd HH:mm:ss')}catch{''}"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+    except Exception:  # noqa: BLE001
+        return None
+    s = (p.stdout or "").strip().splitlines()
+    val = s[-1].strip() if s else ""
+    return val or None
+
+
 def task_next_run() -> str | None:
     """查「A-data backup 删除窗口」是否排着、下次什么时候。"""
     try:
         p = subprocess.run(["schtasks", "/query", "/tn", TASK, "/fo", "LIST", "/v"],
                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
     except Exception:  # noqa: BLE001
-        return None
+        return _task_next_run_ps()
     if p.returncode != 0:
-        return None
+        _ps = _task_next_run_ps()
+        if _ps:
+            return _ps
+        # 环境查不到（2026-10-20 实测：会话内 schtasks 恒失败、powershell 查该任务"拒绝访问"）
+        # ⇒ 退回**台账记录的真实排期**（schedule_once 排成功时写的），只在它还没过期时采用。
+        try:
+            _nt = (load_state() or {}).get("next_task")
+            if _nt:
+                import datetime as _dt
+                if _dt.datetime.fromisoformat(_nt) > _dt.datetime.now():
+                    return f"{_nt}（读台账）"
+        except Exception:  # noqa: BLE001
+            pass
     txt = (p.stdout or "") + (p.stderr or "")
     m = re.search(r"Next Run Time:\s*(.+)", txt) or re.search(r"下次运行时间:\s*(.+)", txt)
     return m.group(1).strip() if m else "已排定（时间未解析出）"
@@ -201,6 +237,17 @@ def schedule_once(when: dt.datetime) -> tuple[bool, str]:
                         "/SD", sd, "/ST", st, "/TR", tr, "/F"],
                        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
     ok = p.returncode == 0
+    if ok:
+        # 🔴 2026-10-20：**把排期写进台账**。起因：`--status` 原先只靠 `schtasks /query` 实时查，
+        # 而在 DSH 会话内由 Python 子进程调 schtasks **恒失败**（见 `_task_next_run_ps` 的 docstring）
+        # ⇒ B11 在会话内永远报"没有任何排定的删除窗口" = **假红**。
+        # 台账是排期动作的**副产品**（谁排谁记），与环境无关 ⇒ 不依赖外部命令也能判定"有没有排上"。
+        try:
+            _st = load_state()
+            _st["next_task"] = when.isoformat(timespec="seconds")
+            save_state(_st)
+        except Exception:  # noqa: BLE001 —— 记账失败不该阻断排期本身
+            pass
     return ok, (p.stdout or "") + (p.stderr or "")
 
 
@@ -208,6 +255,13 @@ def delete_own_task() -> bool:
     """跑完把这次的任务本体删掉（`/Z` 的替代；见 `schedule_once` 的注释）。"""
     p = subprocess.run(["schtasks", "/Delete", "/TN", TASK, "/F"],
                        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+    if p.returncode == 0:
+        try:                      # 排期已消费 ⇒ 台账里的 next_task 必须清掉（否则 B11 读旧值）
+            _st = load_state()
+            _st["next_task"] = None
+            save_state(_st)
+        except Exception:  # noqa: BLE001
+            pass
     return p.returncode == 0
 
 

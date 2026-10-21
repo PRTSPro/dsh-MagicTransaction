@@ -31,6 +31,7 @@ r"""
     python 公告事件派生.py                          # 日更：上次成功日-1 ~ min(今天, 公告域最后覆盖日)
     python 公告事件派生.py --起 20260715 --止 20261003   # 指定窗口
     python 公告事件派生.py --起 20260715 --止 20260731 --验证   # 顺带与 tsh_* 冻结基线对账
+    python 公告事件派生.py --dry-run                 # 只出计划(只读投影,不写库/不写状态),rc=0
     python 公告事件派生.py --json
 退出码:0 成功 / 1 覆盖门拒绝或写后核对失败 / 2 bad_args
 """
@@ -42,7 +43,7 @@ for _stream in (sys.stdout, sys.stderr):
     except Exception:                                             # noqa: BLE001
         pass
 
-_KNOWN_FLAGS = ("--起", "--止", "--json", "--验证")
+_KNOWN_FLAGS = ("--起", "--止", "--json", "--验证", "--dry-run")
 _KNOWN_SWITCHES = ("--允许缺日", "--self-test")
 
 import json                                                      # noqa: E402
@@ -305,6 +306,23 @@ def last_covered_day(con_ann):
     return row[0] if row and row[0] else None
 
 
+def norm_date(v, flag: str = "--起"):
+    """把 `YYYYMMDD` / `YYYY-MM-DD` / `YYYY/MM/DD` 统一成 `YYYYMMDD`（None 原样返回）。
+
+    🔴 2026-10-21 修（CLI 升级轮的对拍抓到的**既有缺陷**，HEAD 版本同样有）：
+    `--起 2026-10-20` 原先原样传进 `coverage_gap`，那里的
+    `f"{ws[:4]}-{ws[4:6]}-{ws[6:]}"` 会把它拼成 `"2026--1-0-20"` ⇒
+    `Conversion Error: invalid date field format` ⇒ rc=1，被当成"业务失败"（真该是 bad_args）。
+    与 `落地\\公告日更.py` 的 `_norm_date` 同一口径：横线/斜杠都接受，其余显式 bad_args。
+    """
+    if v is None:
+        return None
+    s = str(v).strip().replace("-", "").replace("/", "")
+    if len(s) != 8 or not s.isdigit():
+        raise ValueError(f"{flag} 需 YYYYMMDD 或 YYYY-MM-DD（收到 {v!r}）")
+    return s
+
+
 def self_test() -> int:
     """纯函数自检（不连库）。🔴 末条是**墙钟守卫**：把默认终点改回今天 ⇒ 必红。"""
     cases = [
@@ -330,10 +348,77 @@ def self_test() -> int:
             log(f"  ✗ {why}：期望 {exp} 实得 {tuple(got)}")
     bad = default_window("20261016", "20261018", "20261019")
     guard = bad[1] != "20261019"
+    # 日期标准化（2026-10-21 回归）：`--起 2026-10-20` 曾把 coverage_gap 喂成 "2026--1-0-20"
+    # ⇒ ConversionException rc=1。正例 4 条 + 负例 1 条（非法形态必须 ValueError 而不是放行）。
+    _nd = [("2026-10-20", "20261020"), ("2026/10/20", "20261020"),
+           ("20261020", "20261020"), (None, None)]
+    nd_ok = sum(1 for v, exp in _nd if norm_date(v) == exp)
+    try:
+        norm_date("2026-1")
+        nd_reject = False
+    except ValueError:
+        nd_reject = True
     log(f"自检 {ok}/{len(cases)} 例" +
         ("，墙钟守卫 ✓（默认终点锚数据）" if guard
-         else "，墙钟守卫 ✗（默认终点又回到墙钟今天了）"))
-    return 0 if (ok == len(cases) and guard) else 1
+         else "，墙钟守卫 ✗（默认终点又回到墙钟今天了）") +
+        f"，日期标准化 {nd_ok}/{len(_nd)}{' ✓' if nd_reject else ' ✗（非法日期没被拒）'}")
+    return 0 if (ok == len(cases) and guard and nd_ok == len(_nd) and nd_reject) else 1
+
+
+def dry_run(con_ann, ws: str, we: str, anchor: str, as_json: bool,
+            verify: bool = False) -> int:
+    r"""`--dry-run`：**只读**算计划后 rc=0（不写 fin 三表、不写状态文件、不落任何文件）。
+
+    🔴 短路点：真跑的第一笔写是 `lake_attach(con, "fin", ..., ro=False)` 之后的
+    `CREATE TABLE IF NOT EXISTS` 与窗口 DELETE+INSERT。这里只开**只读** fin 挂载，
+    并用**同一个 `project()`**（纯投影、无写库）算出各表预计行数 —— 计划数与真跑一致，
+    不是估的。
+
+    口径 = `工作区\CLI升级_20261020\dry_run矩阵.md` §4；判据 = `质检\CLI体检.py` 的 W11。
+    """
+    import duckdb
+    parts = project(con_ann, ws, we)                       # 纯投影：ann_master 只读读
+    plan = {"lake": "fin", "window": [ws, we], "anchor": anchor, "verify": bool(verify),
+            "tables": {}, "extra_cols": {}, "state_file": str(STATE)}
+    for t in TABLE_DDL:
+        df = parts.get(t)
+        plan["tables"][t] = 0 if df is None else int(len(df))
+    con_fin = duckdb.connect()
+    con_fin.execute("SET threads=2")
+    try:
+        lake_attach(con_fin, "fin", alias="fin2", ro=True, use=True)   # 🔴 只读
+        for t in TABLE_DDL:
+            try:
+                plan.setdefault("current", {})[t] = int(con_fin.execute(
+                    f"SELECT count(*) FROM {t} WHERE ann_date BETWEEN ? AND ?",
+                    [ws, we]).fetchone()[0])
+                plan["extra_cols"][t] = len(_extra_cols(con_fin, t, TABLE_COLS[t]))
+            except Exception:                              # noqa: BLE001
+                plan.setdefault("current", {})[t] = None   # 表还不存在（真跑会建）
+                plan["extra_cols"][t] = None
+    finally:
+        con_fin.close()
+
+    if as_json:
+        env = {"schema": 1, "ok": True, "command": "公告事件派生 --dry-run",
+               "data": dict(plan, dry_run=True)}
+        print(json.dumps(env, ensure_ascii=False, default=str), flush=True)
+        return 0
+    print("== 公告事件派生 --dry-run（只出计划：不写库 / 不写状态 / 不落文件）==")
+    print("  目标库：fin（本次只读挂载；真跑是 ro=False 写挂载 + USE fin2）")
+    print("  窗口：%s~%s（锚 %s）%s" % (ws, we, anchor, "；--验证（与 tsh_* 基线对账）" if verify else ""))
+    print("  源：ann.ann_master（只读）· 三表均按窗口「先 DELETE 再 INSERT」+ 写后读回核对")
+    for t in TABLE_DDL:
+        cur = plan["current"].get(t)
+        ex = plan["extra_cols"].get(t)
+        print("    %-15s 预计写入 %5d 行 ｜ 窗口内现有 %s 行 ｜ 非契约列 %s 个（写后回填）"
+              % (t, plan["tables"][t],
+                 "（表不存在）" if cur is None else f"{cur:,}",
+                 "（表不存在）" if ex is None else ex))
+    print("  状态文件：%s" % plan["state_file"])
+    print("            真跑会推进 last_success=%s 并 append history（dry-run 不写）" % we)
+    print("  不写：ann_master（只读源）；不触发 notify_backup；不落任何文件")
+    return 0
 
 
 def main() -> int:
@@ -351,6 +436,13 @@ def main() -> int:
         return argv[argv.index(flag) + 1] if flag in argv else default
 
     ws_exp, we_exp = val("--起"), val("--止")
+    try:                                       # 2026-10-21：带横线/斜杠的日期先标准化，
+        ws_exp = norm_date(ws_exp, "--起")      # 否则 coverage_gap 的日期拼装会拼出
+        we_exp = norm_date(we_exp, "--止")      # "2026--1-0-20" ⇒ ConversionException（rc=1）
+    except ValueError as _e:
+        log(f"bad_args: {_e}")
+        emit(False, code="bad_args", msg=str(_e))
+        return 2
     st = load_state()
     verify = "--验证" in argv
     allow_gap = "--允许缺日" in argv
@@ -381,6 +473,16 @@ def main() -> int:
         emit(False, code="rejected", msg=msg)
         con_ann.close()
         return 1
+
+    # 🔴 `--dry-run` 短路（2026-10-21 批 C）：必须落在**第一次写入之前** ——
+    #    真跑的写从 `lake_attach(ro=False)` + 三表 `CREATE TABLE IF NOT EXISTS` 开始，
+    #    所以计划只用 ann 的只读挂载（已在上面建好）+ 一个临时只读 fin 挂载算出来。
+    if "--dry-run" in argv:
+        try:
+            rc = dry_run(con_ann, ws, we, anchor, as_json, verify)
+        finally:
+            con_ann.close()
+        return rc
 
     con = duckdb.connect()
     con.execute("SET threads=4")

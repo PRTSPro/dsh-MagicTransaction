@@ -1,4 +1,5 @@
 """T4 因子表:结构(重复/正数/单调不减) + 覆盖(对照 stock_universe 有数据标的)
+用法：%PY% scripts\v2\质检\t4_因子表.py [--json] [--allow-partial]（也由 run_all.py 以模块方式调用）
 - 重复 (ts_code, trade_date)
 - adj_factor <= 0
 - 每标的因子按日期单调不减(tushare 累计因子性质),抽样 300 码

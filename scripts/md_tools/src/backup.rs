@@ -3513,8 +3513,19 @@ pub fn cmd_anchor(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 /// 抽出来的理由：原逻辑内联在 `cmd_auto` 里（依赖文件系统），**没法测**——
 /// 而 2026-10-18 那次雪崩恰恰就藏在这里（用"最新**完整**快照"算间隔 ⇒ 在写的那份被滤掉 ⇒ 永不节流）。
 /// `last_secs` = **任意最新快照目录**的 mtime（含在写的）；`None` = 一份都没有 ⇒ 不节流。
-fn is_throttled(now_secs: u64, last_secs: Option<u64>, min_interval: u64) -> bool {
-    if min_interval == 0 {
+/// 备份节奏的**策略下限**（分钟）：老板 2026-10-20 令「G 盘备份一天一份」⇒ 1440。
+/// 为什么要有这一层见 `cmd_auto` 里那段长注释（计划任务那条命令需要管理员权限才能改）。
+fn backup_daily_floor() -> u64 {
+    1440
+}
+
+/// `--min-interval` 与策略下限的合成口径：**只能更保守，不能更频繁**。
+/// 纯函数（自检可断言，不必碰真盘）。
+fn effective_min_interval(arg: u64, floor: u64) -> u64 {
+    arg.max(floor)
+}
+
+fn is_throttled(now_secs: u64, last_secs: Option<u64>, min_interval: u64) -> bool {    if min_interval == 0 {
         return false;
     }
     match last_secs {
@@ -3583,6 +3594,22 @@ pub fn cmd_auto(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     //    "最近写入时刻"，天然把"同一份还没写完"的这段时间也节流掉。
     //    `unchanged` 仍只用**完整**快照（锚点必须可信，不能用半成品判断"数据没变"）。
     let newest_any = list_snaps(&dest).into_iter().next();
+    // 🔴 2026-10-20 老板令「G 盘备份一天一份」的**硬下限**（`--min-interval` 只能更保守、不能更频繁）。
+    //
+    // 为什么需要这一层（而不是直接改计划任务的参数）：`A-data backup auto` 计划任务里写的是
+    // `--min-interval 480`（2026-10-16 口径），而**改那条计划任务需要管理员权限**
+    // （S4U 任务；本机 `IsAdmin=False`，`Set-ScheduledTask` 实测"拒绝访问"）。
+    // 若只改 Rust/Python 的缺省值，那条任务仍每小时传 480 ⇒ 一天 3 份 ⇒ 老板的要求落空。
+    // ⇒ 加一层**策略下限**：缺省 1440（一天），可被 `ADATA_BACKUP_MIN_INTERVAL_FLOOR` 覆盖（0 = 关闭下限）。
+    //   手动"立刻打一份"的正确姿势是 `backup snapshot`（不走本函数、不受节流），已在文档写明。
+    //
+    // 实测依据（2026-10-20）：单份快照 **4.9 小时**（100,796 文件 / 61.5GB），而任务每 120 分钟触发
+    // ⇒ 一晚叠出 4 份 `_INCOMPLETE` 残骸（01:33 / 15:27 / 16:01 / 17:13，全卡在 G: 机械盘 IO）。
+    let floor: u64 = std::env::var("ADATA_BACKUP_MIN_INTERVAL_FLOOR")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(backup_daily_floor());
+    let eff_min = effective_min_interval(min_interval, floor);
     // 节流：距上次快照不足 min_interval 分钟（判定见 `is_throttled` 的注释：用**任意最新**快照）
     let last_secs = newest_any.and_then(|s| {
         // 快照目录 mtime 作为"上次快照时刻"（在写的目录 = 最近写入时刻）
@@ -3595,7 +3622,7 @@ pub fn cmd_auto(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let throttled = is_throttled(now_secs, last_secs, min_interval);
+    let throttled = is_throttled(now_secs, last_secs, eff_min);
     if unchanged || throttled {
         let reason = if unchanged { "unchanged" } else { "throttled" };
         let msg = if unchanged {
@@ -3609,7 +3636,9 @@ pub fn cmd_auto(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 json!({"schema": 1, "ok": true, "command": "auto",
                        "data": {"action": "skip", "reason": reason,
                                 "last": last.map(|s| s.stamp.clone()),
-                                "min_interval": min_interval}})
+                                "min_interval": eff_min,
+                                "min_interval_arg": min_interval,
+                                "min_interval_floor": floor}})
             );
         } else {
             out(&format!("[backup auto] {msg}"));
@@ -3715,8 +3744,11 @@ impl Drop for AutoLock {
 /// （`--min-interval` 缺省 0 ⇒ **不节流**）—— 2026-10-15 的节流修复只打到了
 /// `lakedb.notify_backup()` 上，**Rust 侧这条路径整个漏掉了**（实测 2026-10-16 08:26:54
 /// 一次 `cwd=apps\strategy_rs` 的裸 `backup auto` 直接起了一份快照）。
-/// 口径（老板 2026-10-16 拍板）= **480 分钟**，与 `ADATA_BACKUP_MIN_INTERVAL` 同源同缺省；
-/// 判据 = `质检\备份体检.py` B6。
+/// 口径（老板 2026-10-16 拍板 480 分钟；🔴 **2026-10-20 老板令改 1440 分钟 = 一天一份**）=
+/// 与 `ADATA_BACKUP_MIN_INTERVAL` / `lakedb.notify_backup()` / 计划任务三处同源同缺省。
+/// 改 1440 的起因：实测一份快照跑 **4.9 小时**（100,796 文件 / 61.5GB），而 120 分钟一触发 ⇒
+/// 一晚叠出 **4 份 `_INCOMPLETE` 残骸**（都卡在 G: 机械盘 IO）。一天一份 ⇒ 窗口与间隔不再重叠。
+/// 代价：RPO 8h → 24h（老板已知并拍板）。判据 = `质检\备份体检.py` B6（份数）+ B2（锚点滞后）。
 pub fn spawn_auto_backup() {
     // 与 lakedb.notify_backup() / pool.rs::notify_backup() 同一开关：跑大批量重建时
     // 可整体禁用自动触发（`ADATA_NO_AUTO_BACKUP=1`），免得每步都去判一次锚点。
@@ -3733,7 +3765,7 @@ pub fn spawn_auto_backup() {
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "480".to_string());
+        .unwrap_or_else(|| "1440".to_string());
     let _ = std::process::Command::new(exe)
         .args(["backup", "auto", "--min-interval", &mi])
         .stdin(std::process::Stdio::null())
@@ -3747,8 +3779,11 @@ pub fn spawn_auto_backup() {
 pub fn cmd_hook(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     const TASK: &str = "A-data backup auto";
     let action = rest.first().map(|s| s.as_str()).unwrap_or("");
-    let mut every: u64 = 60;
-    let mut min_interval: u64 = 30;
+    // 🔴 2026-10-20 老板令：一天一份 ⇒ 任务触发间隔与节流**同时**改 1440 分钟。
+    //    `--every` 管"多久醒一次"，`--min-interval` 管"醒了以后要不要真打"；
+    //    两个都 1440 才不会出现"每小时醒、每 8 小时真打"的旧形态。
+    let mut every: u64 = 1440;
+    let mut min_interval: u64 = 1440;
     let mut as_json = false;
     let mut i = 1;
     while i < rest.len() {
@@ -5077,9 +5112,20 @@ mod materialize_tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    /// 2026-10-20 老板令「G 盘备份一天一份」：`--min-interval` 只能更保守，不能更频繁。
+    /// 这条守住"计划任务传 480 也翻不成 3 份/天"（任务参数需管理员权限才能改，见 `cmd_auto` 注释），
+    /// 同时保证"更保守的要求照做"与"下限设 0 = 关掉下限"两条逃生路径都在。
     #[test]
-    fn transient_skip_is_distinct_from_copy() {
-        let base = tmpdir("transient");
+    fn backup_min_interval_floor_is_daily() {
+        assert_eq!(backup_daily_floor(), 1440, "老板令：一天一份");
+        assert_eq!(effective_min_interval(480, 1440), 1440, "任务传 480 ⇒ 抬到 1440");
+        assert_eq!(effective_min_interval(0, 1440), 1440, "缺省 0（不节流）也必须抬到 1440");
+        assert_eq!(effective_min_interval(2880, 1440), 2880, "更保守的要求照做（不许被压低）");
+        assert_eq!(effective_min_interval(480, 0), 480, "下限设 0 ⇒ 关闭下限（运维逃生门）");
+    }
+
+    #[test]
+    fn transient_skip_is_distinct_from_copy() {        let base = tmpdir("transient");
         let mirror = base.join("mirror");
         fs::create_dir_all(&mirror).unwrap();
         let it = item("gone.bin", base.join("不存在的源文件.bin"), None, 123);

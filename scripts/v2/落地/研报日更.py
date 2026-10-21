@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 r"""研报日更（东财研报中心 → ducklake_rep + rep_md\ 正文存档）—— 日更 ⑧e 步。
 
+用法：%PY% scripts\v2\落地\研报日更.py [--date D | --start D --end D] [--补漏|--backfill] [--dry-run] [--json]
+
 ## 干什么
 1. **元数据**：按日全市场枚举当日研报（个股/行业/策略·宏观·晨会），落 `ducklake_rep.rep_master`；
 2. **正文存档**：逐篇取 PDF → pypdfium2 抽文本 → markdown 落
@@ -20,7 +22,7 @@ r"""研报日更（东财研报中心 → ducklake_rep + rep_md\ 正文存档）
     %PY% scripts\v2\落地\研报日更.py --init                 # 首次建库（建 8 张表）
     %PY% scripts\v2\落地\研报日更.py --date 2026-10-12      # 当天（缺省就是今天）
     %PY% scripts\v2\落地\研报日更.py --start 2026-10-09 --end 2026-10-12
-    %PY% scripts\v2\落地\研报日更.py --补漏                  # 重跑账本里非 ok 的日子
+    %PY% scripts\v2\落地\研报日更.py --补漏                  # 重跑账本里非 ok 的日子（别名 --backfill，同义）
     %PY% scripts\v2\落地\研报日更.py --no-md --date ...     # 只回填元数据（正文稍后补）
     %PY% scripts\v2\落地\研报日更.py --status / --verify    # 看进度 / 账本对账（不拉数）
     %PY% scripts\v2\落地\研报日更.py --self-test            # 离线自检（不联网）
@@ -45,7 +47,7 @@ for _stream in (sys.stdout, sys.stderr):
         pass
 
 _KNOWN_FLAGS = ("--date", "--start", "--end", "--json", "--self-test", "--status", "--verify",
-                "--dry-run", "--补漏", "--force-md", "--no-md", "--keep-pdf", "--init",
+                "--dry-run", "--补漏", "--backfill", "--force-md", "--no-md", "--keep-pdf", "--init",
                 "--limit", "--interval", "--md-scope")
 _KNOWN_SWITCHES = ()
 _VALUE_FLAGS = ("--date", "--start", "--end", "--limit", "--interval", "--md-scope")
@@ -835,7 +837,10 @@ def main() -> int:
     ap.add_argument("--status", action="store_true")
     ap.add_argument("--verify", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
-    ap.add_argument("--补漏", action="store_true")
+    # 🔴 中文旗标是**冻结契约**（`CLI词表.LEGACY_CJK`），英文别名是**纯加法**（`CLI词表.ALIASES`：
+    #    `--补漏` ⇒ `--backfill`）。本脚本虽然过 `_cli.guard_argv`，但归一只发生在守卫里；
+    #    白名单与 argparse 两侧都显式登记别名 ⇒ 帮助可发现（W10）+ 静态参数面一致（F15 口径）。
+    ap.add_argument("--补漏", "--backfill", dest="补漏", action="store_true")
     ap.add_argument("--force-md", action="store_true")
     ap.add_argument("--no-md", action="store_true")
     ap.add_argument("--keep-pdf", action="store_true")

@@ -39,6 +39,7 @@ r"""
     python 公告日更.py --md-scope all               # md 全量(定期报告正文也做)
     python 公告日更.py --md-scope none              # 只入库元数据,不做 md
     python 公告日更.py --只索引                      # 只重建当日 _index.md(不下载正文)
+    python 公告日更.py --dry-run                    # 只出计划(不拉源/不写库/不落盘),rc=0
     python 公告日更.py --json
 退出码:0 全成 / 1 有日 partial·fail 或 md 失败 / 2 bad_args
 
@@ -55,7 +56,7 @@ for _stream in (sys.stdout, sys.stderr):
         pass
 
 _KNOWN_FLAGS = ("--起", "--止", "--md-scope", "--md-limit", "--json", "--只索引", "--间隔",
-                "--补漏", "--只做md")
+                "--补漏", "--只做md", "--dry-run")
 # ⚠️ 2026-10-06 移除死开关 `--md`：全仓无任何调用点，而它**不接受也不生效**（静默忽略）
 # ⇒ 与其让人以为"传了就做 md"，不如让未知参数 fail fast（rc=2）。做 md 用 `--md-scope key|all`。
 _KNOWN_SWITCHES = ()
@@ -1036,6 +1037,112 @@ def daterange(ws: str, we: str) -> list:
     return out
 
 
+# ---------------------------------------------------------------- dry-run
+def dry_run(ws: str, we: str, days: list, md_scope: str, md_limit: int, argv, as_json: bool,
+            anchor: str = "") -> int:
+    r"""`--dry-run`：**只读**算计划后 rc=0（不拉源、不写 lake、不写原始层、不落任何文件）。
+
+    🔴 短路点：真跑的第一笔写是 `lake_attach(con, "ann", ro=False, create=True)`（建库 + 写挂载）
+    之后的 `CREATE TABLE IF NOT EXISTS` / `ensure_columns`，再往后才是取数与
+    `INSERT INTO ann_master` / `ann_import_log` / `ann_md_index`、`ann_md\` 正文与原始层 gz 落盘。
+    所以本函数**只开只读挂载**（`ro=True`），把"要动哪些日 / 各表现状 / md 积压"一次算清。
+
+    计划数与真跑同源：`--补漏` 的日清单取自同一句 `ann_import_log` 查询；md 候选/积压用
+    `do_markdown` 的同一套 `LEFT JOIN ann_md_index` + `md_wanted()` 口径（只读）。
+    口径 = `工作区\CLI升级_20261020\dry_run矩阵.md` §4；判据 = `质检\CLI体检.py` 的 W11。
+    """
+    import duckdb
+    con = duckdb.connect()
+    con.execute("SET threads=2")
+    con.execute("SET memory_limit='4GB'")
+    lake_attach(con, "ann", ro=True, use=True)                     # 🔴 只读
+    only_md = "--只做md" in argv
+    only_index = "--只索引" in argv
+    plan = {"lake": "ann", "window": [ws, we], "anchor": anchor, "days": [],
+            "mode": ("只做md" if only_md else ("只索引" if only_index else "日更")),
+            "md_scope": md_scope, "md_limit": md_limit, "md": {},
+            "state_file": str(STATE), "raw_root": "D:/A-data/raw/ann/<YYYY-MM-DD>/ann_<YYYY-MM-DD>.gz"}
+    try:
+        if "--补漏" in argv:
+            days = [r[0] for r in con.execute(
+                "SELECT ann_date FROM ann_import_log WHERE status IN ('partial','fail') "
+                "ORDER BY ann_date").fetchall() if r[0]]
+            plan["days"] = [{"date": d, "reason": "ledger partial/fail"} for d in days]
+            plan["window"] = [days[0], days[-1]] if days else [None, None]
+        if not only_md:
+            for d in days:
+                r = con.execute(
+                    "SELECT count(*) FROM ann_master WHERE ann_date = ?", [d]).fetchone()[0]
+                lg = con.execute(
+                    "SELECT status, src_total, n_pages FROM ann_import_log "
+                    "WHERE ann_date = ? ORDER BY last_try_at DESC LIMIT 1", [d]).fetchone()
+                plan["days"].append({
+                    "date": d, "ann_master_rows": int(r),
+                    "ledger": None if lg is None else
+                    {"status": lg[0], "src_total": lg[1], "n_pages": lg[2]}})
+        # md 层计划（--只做md / 日更 / --只索引 都要报）：候选 = 未 ok 的公告，按 md_wanted 过滤
+        if md_scope != "none" and days:
+            wl = ",".join("'%s'" % d for d in days)
+            cand = con.execute(f"""
+                SELECT m.ann_id, m.title FROM ann_master m
+                LEFT JOIN ann_md_index i ON m.ann_id = i.ann_id
+                WHERE m.ann_date IN ({wl}) AND (i.ann_id IS NULL OR i.status = 'failed')""").fetchall()
+            want = [c for c in cand if md_wanted(c[1], md_scope)]
+            plan["md"] = {"candidates": len(cand), "wanted": len(want),
+                          "process": min(len(want), md_limit),
+                          "backlog": max(0, len(want) - md_limit),
+                          "skipped_by_scope": len(cand) - len(want)}
+        elif md_scope == "none":
+            plan["md"] = {"index_only": True}
+    finally:
+        con.close()
+
+    if as_json:
+        env = {"schema": 1, "ok": True, "command": "公告日更 --dry-run",
+               "data": dict(plan, dry_run=True)}
+        print(json.dumps(env, default=str, ensure_ascii=False), flush=True)
+        return 0
+    print("== 公告日更 --dry-run（只出计划：不拉源 / 不写库 / 不写原始层 / 不落文件）==")
+    print("  目标库：ann（本次只读挂载；真跑是 ro=False 建库写挂载 + USE ann）")
+    print("  模式：%s ｜ 窗口 %s~%s ｜ %d 天%s"
+          % (plan["mode"], plan["window"][0], plan["window"][1], len(plan["days"]),
+             f"（锚 {anchor}）" if anchor else ""))
+    if "--补漏" in argv and not plan["days"]:
+        print("  --补漏：账本无 partial/fail，真跑会直接 rc=0（不拉源、不写库）")
+        print("  不写：ann_master / ann_import_log / ann_md_index；不落任何文件")
+        return 0
+    if not only_md:
+        print("  取数（真跑）：GET 巨潮公告全量接口 ×每天 ceil(源总量/30) 页 → 解析入库")
+        _bad = [x for x in plan["days"]
+                if x.get("ledger") and x["ledger"]["status"] != "ok"]
+        for x in plan["days"][:12]:
+            lg = x.get("ledger")
+            print("    %s：ann_master 现有 %5d 行 ｜ 账本 %s"
+                  % (x["date"], x.get("ann_master_rows", 0),
+                     "（无记录）" if lg is None else
+                     "%s（源声明 %s / %s 页）" % (lg["status"], lg["src_total"], lg["n_pages"])))
+        if len(plan["days"]) > 12:
+            print("    …（共 %d 天，只列前 12）" % len(plan["days"]))
+        print("  写库（真跑）：每日 ann_master「先 DELETE 当日 → INSERT」(行数=源声明总量，"
+              "真跑才知道) + ann_import_log 1 行/日（完整性门）")
+        if _bad:
+            print("  ⚠ 账本里 %d 天当前非 ok：%s（真跑会重拉覆盖）"
+                  % (len(_bad), "、".join(x["date"] for x in _bad[:8])))
+    md = plan["md"]
+    if md.get("index_only"):
+        print("  正文层：--md-scope none ⇒ 只重建 ann_md\\<年>\\<日>\\_index.md，不下载正文")
+    elif md:
+        print("  正文层（真跑）：候选 %d 条（未 ok）→ 范围(%s)命中 %d 条 → 本次处理 %d 条、积压 %d 条"
+              % (md["candidates"], md_scope, md["wanted"], md["process"], md["backlog"]))
+        print("            每篇：GET PDF → markdown → ann_md\\<YYYY>\\<日期>\\<ann_id>.md（原子写）"
+              " + ann_md_index DELETE+INSERT 1 行")
+    print("  原始层（真跑）：%s（一天一份，当日全部页合并成 JSON 数组）" % plan["raw_root"])
+    print("  状态文件（真跑）：%s → last_success = max(旧, %s) + append history"
+          % (plan["state_file"], we))
+    print("  不写：本次不拉源、不写三张表、不落 ann_md/原始层/状态文件、不触发 notify_backup")
+    return 0
+
+
 # ---------------------------------------------------------------- 主流程
 def main() -> int:
     # 诊断开关：`AD_ANN_DEBUG=1` 时每 60s 把所有线程栈打进 stderr（默认不启用，零开销）。
@@ -1136,6 +1243,13 @@ def main() -> int:
         emit(False, code="bad_args", msg="起晚于止")
         return 2
     days = daterange(ws, we)
+
+    # 🔴 `--dry-run` 短路（2026-10-21 批 C）：必须落在**第一次写入之前** ——
+    #    真跑的写从 `lake_attach(con, "ann", ro=False, create=True)`（建库 + 写挂载）
+    #    + `CREATE TABLE IF NOT EXISTS`/`ensure_columns` 开始，再往后才是取数入库、
+    #    ann_md\ 正文、原始层 gz 与状态文件。这里只开只读挂载算计划。
+    if "--dry-run" in argv:
+        return dry_run(ws, we, days, md_scope, md_limit, argv, as_json)
 
     con = duckdb.connect()
     con.execute("SET threads=4")

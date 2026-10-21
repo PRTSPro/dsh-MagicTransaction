@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 r"""东财域质检（只读）：账本/实存/接口声明三向对账 + 结构判据 + 新鲜度。
 
+用法：%PY% scripts\v2\质检\东财质检.py [--json] [--self-test]
+
 配套 \`scripts\v2\落地\东财落地.py\`（六族：lhb/margin/block/lockup/holder/dividend）。
 本脚本**只读**（\`ro=True\`），可进 \`门禁.py\`；不连网 —— "接口声明量"取自落地时记的账本。
 
@@ -275,6 +277,19 @@ def main(as_json: bool = False) -> int:
 
 
 if __name__ == "__main__":
+    # ── CLI 守卫（.agents\docs\CLI接口规范.md §6；门禁「CLI 契约」域 F2/F6）──────────
+    # -h/--help 打用法退 0；未知旗标 bad_args 退 2；取值旗标缺值 bad_args。
+    # `_cli` 导入即做 stdout/stderr 编码兜底（GBK 管道下打 ⇒/✓ 不再崩，已知陷阱 14）。
+    _KNOWN_FLAGS = ('--json', '--self-test')
+    _VALUE_FLAGS = ()
+    import os as _os_q, sys as _sys_q
+    _here_q = _os_q.path.dirname(_os_q.path.abspath(__file__))
+    for _d_q in (_here_q, _os_q.path.dirname(_here_q)):
+        if _d_q not in _sys_q.path:
+            _sys_q.path.insert(0, _d_q)
+    from _cli import guard_argv as _guard_q
+    _guard_q(_KNOWN_FLAGS, __doc__, value_flags=_VALUE_FLAGS,
+              command="东财质检", allow_positional=False)
     if "--self-test" in sys.argv:                 # 纯自检：钉 A6 语义（不连库、不联网）
         sys.exit(_self_test())
     sys.exit(main("--json" in sys.argv))

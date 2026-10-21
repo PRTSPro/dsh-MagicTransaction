@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 r"""研报域公共规则（ducklake_rep）：**落地脚本与质检/汇总共用一份口径**。
 
+用法：%PY% scripts\v2\研报规则.py（__main__ 只跑自检，无参数面）
+
 为什么不把 DDL 与映射写在落地脚本里（照 `公告规则.py` 的分工）：研报域有三类消费方
 （`落地\研报日更.py` 写元数据与正文、`落地\研报汇总.py` 算派生、`质检\研报质检.py` 判一致性），
 若各写一份类别映射/PK/字段表，就会出现"落地按 A 算、质检按 B 判"的静默分歧
@@ -746,6 +748,14 @@ def self_test() -> list:
 
 
 if __name__ == "__main__":
+    # ── CLI 守卫（.agents\docs\CLI接口规范.md §6；门禁「CLI 契约」域 F2/F6）──────────
+    # -h/--help 打用法退 0；未知旗标 bad_args 退 2（本模块无参数面，`__main__` 只跑自检）。
+    import os as _os_q, sys as _sys_q
+    _here_q = _os_q.path.dirname(_os_q.path.abspath(__file__))
+    if _here_q not in _sys_q.path:
+        _sys_q.path.insert(0, _here_q)
+    from _cli import guard_argv as _guard_q
+    _guard_q((), __doc__, value_flags=(), command="研报规则", allow_positional=False)
     fails = self_test()
     print("研报规则 self-test:", "PASS" if not fails else "FAIL")
     for f in fails:

@@ -14,6 +14,7 @@
 用法:
     python 中证成分区间重建.py               # 重建+校验+落库
     python 中证成分区间重建.py --no-write    # 只看校验报告,不落库
+    python 中证成分区间重建.py --dry-run     # 只出计划(将删除/重建哪些池、多少区间),不写湖/不落原始层/不落报告
 """
 # ── stdout/stderr 编码兜底（2026-09-30 CLI 审计 P0-1）─────────────────────────
 # Windows 下 stdout 为管道/文件时 Python 按 locale(cp936) 编码，打印 ✓/✗/⚠ 会
@@ -38,6 +39,13 @@ ROOT = Path(r"E:\A-data")
 META = ROOT / "元数据" / "中证调样公告"
 sys.path.insert(0, str(ROOT / "scripts" / "v2"))
 from lakedb import LAKES, lake_attach, notify_backup                    # noqa: E402
+from _cli import _w as _disp_w          # 显示宽度（东亚宽字符算 2；硬性约定三），与 _cli 同源
+
+
+def _pad(s: str, width: int, right: bool = False) -> str:
+    """按**显示宽度**补位（中文列不能用 len() 对齐 —— 硬性约定三）。"""
+    gap = " " * max(0, width - _disp_w(s))
+    return gap + s if right else s + gap
 
 # 2026-09-29 DuckLake 化：池库 = ducklake_pools；旧 pools.duckdb 留作回滚
 POOL_DIR = LAKES["pools"].catalog.parent
@@ -368,12 +376,19 @@ def _raw_land_cons(index_code: str, content: bytes, day: str | None = None) -> N
         print(f"  ⚠️ 原始层写失败 {index_code}cons.xls：{type(e).__name__}: {e}（已继续）")
 
 
-def load_anchor_official(index_code):
+def load_anchor_official(index_code, allow_write=True):
     """官方锚点:csindex autofile cons.xls(当前样本名单,免费)。
-    缓存于 元数据/中证调样公告/锚点/<code>cons.xls,不存在则下载。返回 (codes, anchor_date)。"""
+    缓存于 元数据/中证调样公告/锚点/<code>cons.xls,不存在则下载。返回 (codes, anchor_date)。
+
+    `allow_write=False`（`--dry-run`）：**不下载、不落原始层、不建目录** —— 锚点缺失就
+    当场停（`SystemExit` 带原因），绝不为了"跑通计划"往磁盘写东西。
+    """
     import requests
     p = META / "锚点" / f"{index_code}cons.xls"
     if not p.exists():
+        if not allow_write:
+            raise SystemExit(f"锚点文件缺失且 --dry-run 不许下载：{p}"
+                             f"（真跑会下载并落原始层；先跑一次真跑或用 git 恢复锚点）")
         p.parent.mkdir(parents=True, exist_ok=True)
         s = requests.Session()
         s.trust_env = False
@@ -538,15 +553,95 @@ from 日志 import setup as _日志setup
 _LOG = _日志setup("中证成分区间重建")
 
 
+def _plan(want, clipped, floors, floor, audit, bad_idx, anchor_dates, n_events,
+          *, db: str = "") -> int:
+    """`--dry-run` 计划：**只读**目标 lake，打印"将删除/重建哪些池、多少区间"。
+
+    🔴 不写湖（`ro=True` / `READ_ONLY`）、不落原始层、**不写 `元数据/区间重建报告_*.json`**。
+    每池一行：现有行数（= 真跑将被 DELETE 的行数）· 将 INSERT 的段数 · floor · 锚点日 ·
+    守恒审计（FAIL 的池真跑 fail-closed 跳过 ⇒ 库内保持原状，这里显式标出"将跳过"）。
+    """
+    import duckdb
+    con = duckdb.connect()
+    con.execute("SET threads=2")
+    con.execute("SET memory_limit='2GB'")
+    cur: dict[str, int] = {}
+    tbl_ok, src = False, ""
+    try:
+        if db:
+            _p = Path(db)
+            if (_p / "catalog.db").exists():
+                con.execute("LOAD ducklake")
+                con.execute("LOAD sqlite")
+                con.execute(f"ATTACH 'ducklake:sqlite:{(_p / 'catalog.db').as_posix()}' AS p "
+                            f"(DATA_PATH '{(_p / 'data').as_posix()}', READ_ONLY)")
+                con.execute("USE p")
+                src = f"{_p}（--db，只读挂载）"
+                tbl_ok = "index_cons_history" in {r[0] for r in con.execute("SHOW TABLES").fetchall()}
+            else:
+                src = f"{_p}（--db 目录里还没有 catalog.db ⇒ 真跑会新建）"
+        else:
+            lake_attach(con, "pools", ro=True, use=True)
+            src = f"{LAKES['pools'].catalog.parent}（在役 pools lake，只读挂载）"
+            tbl_ok = "index_cons_history" in {r[0] for r in con.execute("SHOW TABLES").fetchall()}
+        if tbl_ok:
+            cur = {str(c): int(n) for c, n in con.execute(
+                "SELECT index_code, count(*) FROM index_cons_history GROUP BY 1").fetchall()}
+    finally:
+        con.close()
+
+    rows, n_del, n_ins = [], 0, 0
+    for idx in want:
+        row = {"index": idx, "name": TARGETS.get(idx, "?"),
+               "anchor": str(anchor_dates.get(idx, "?")), "floor": str(floors.get(idx, floor)),
+               "current": cur.get(idx, 0), "segments": 0, "codes": 0, "skip": ""}
+        if idx not in clipped:
+            row["skip"] = "未构建该链（不写）"
+        elif idx in bad_idx:
+            row["skip"] = "守恒审计 FAIL ⇒ fail-closed 跳过（库内保持原状）"
+        else:
+            iv = clipped[idx]
+            row["segments"] = len(iv)
+            row["codes"] = int(iv.code.nunique())
+            n_del += row["current"]
+            n_ins += row["segments"]
+        rows.append(row)
+
+    w_idx, w_name, w_anch, w_floor, w_cur, w_seg, w_codes = 7, 9, 12, 12, 11, 13, 8
+    print("── 中证成分区间重建 --dry-run 计划（不写湖 / 不写原始层 / 不落报告文件）──")
+    print(f"输入：元数据\\中证调样公告\\（事件行 {n_events}）· 目标表 pool.index_cons_history")
+    print(f"目标 lake：{src}{'' if tbl_ok else ' · 表不存在（真跑将 CREATE）'}")
+    print(_pad("指数", w_idx) + _pad("名称", w_name) + _pad("锚点日", w_anch)
+          + _pad("floor(起点)", w_floor) + _pad("现有(将删)", w_cur, right=True)
+          + _pad("将建段数", w_seg, right=True) + _pad("标的数", w_codes, right=True) + "  动作")
+    for r in rows:
+        act = r["skip"] or "DELETE 本池区间 → 按事件链重灌"
+        print(_pad(r["index"], w_idx) + _pad(r["name"], w_name) + _pad(r["anchor"], w_anch)
+              + _pad(r["floor"], w_floor) + _pad(f"{r['current']:,}", w_cur, right=True)
+              + _pad(f"{r['segments']:,}", w_seg, right=True)
+              + _pad(f"{r['codes']:,}", w_codes, right=True) + "  " + act)
+    other = sorted(set(cur) - set(want))
+    print(f"合计：将 DELETE {n_del:,} 行 → INSERT {n_ins:,} 段"
+          f"（同一事务；表内其他池 {len(other)} 个不动{('：' + ','.join(other)) if other else ''}）")
+    print(f"报告：将写 元数据\\中证调样公告\\区间重建报告_{date.today():%Y%m%d}.json"
+          f"（--dry-run 不写）")
+    print("⚠️ 段数/行数由「调样公告链 + 官方锚点」确定性推导（同一输入必然同值），"
+          "真跑写后可用 --verify 口径复核：本表行数 == 各池段数之和")
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--no-write", action="store_true")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="只出计划：打印将删除/重建哪些池、多少区间，不写湖、不落原始层、不落报告文件")
     ap.add_argument("--indices", default=",".join(DEFAULT_INDICES),
                     help="逗号分隔的指数代码（缺省全部；如 --indices 000852）")
     ap.add_argument("--db", default="",
                     help="池库目录（缺省 = 在役 ducklake_pools）。给重建验证用（J3："
                          "`业务层重建.py --domain pools` 会把它输出到临时 lake 再对拍）")
     args = ap.parse_args()
+    DRY = bool(args.dry_run)                 # `--dry-run` ⊂ `--no-write`：计算照旧，只不落盘
     want = tuple(x.strip() for x in args.indices.split(",") if x.strip())
     print(f"待重建指数: {want}")
 
@@ -575,13 +670,13 @@ def main():
     chains, anchor_dates = {}, {}
     # 300/500/906 三个链是 800 合成与 oracle 门的基础，**无论 --indices 都要建**（成本 0.1s/个）
     for idx in ("000300", "000905", "000906"):
-        codes, adate = load_anchor_official(idx)
+        codes, adate = load_anchor_official(idx, allow_write=not DRY)
         anchor_dates[idx] = adate
         chains[idx] = reconstruct(events, idx, {f"{c}.SZ" for c in codes}, adate)
         print(f"{idx} 链(官方锚点 {adate}): {len(chains[idx])} 段 / {chains[idx].code.nunique()} 只")
     for new_idx in ("000852", "000510"):
         if new_idx in want or new_idx in DEFAULT_INDICES:
-            codes, adate = load_anchor_official(new_idx)
+            codes, adate = load_anchor_official(new_idx, allow_write=not DRY)
             anchor_dates[new_idx] = adate
             chains[new_idx] = reconstruct(events, new_idx, {f"{c}.SZ" for c in codes}, adate)
             print(f"{new_idx} 链(官方锚点 {adate}): {len(chains[new_idx])} 段 / "
@@ -650,7 +745,12 @@ def main():
         iv["valid_from"] = iv.valid_from.map(lambda d: max(d, f0))
         clipped[name] = iv
 
-    if args.no_write:
+    if args.no_write or DRY:
+        # 🔴 `--dry-run` 短路点：**在 `duckdb.connect()` / `lake_attach(ro=False)` / 报告落盘
+        #    之前**（上面全是只读计算：读 元数据\ 公告与锚点、只读挂 biz.stock_universe）
+        if DRY:
+            return _plan(want, clipped, floors, floor, audit, bad_idx, anchor_dates,
+                         len(events), db=args.db)
         print("(--no-write,不落库)")
         return
 

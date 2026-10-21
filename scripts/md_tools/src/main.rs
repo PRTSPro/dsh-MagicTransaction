@@ -99,9 +99,40 @@ pub(crate) fn harden(conn: &Connection) -> Result<(), duckdb::Error> {
 /// 项目其余时间戳（Python 侧、ind_log、idx/fin 元数据）同为本地墙钟，读侧不必再猜。
 pub(crate) const LOCAL_NOW_SQL: &str = "CAST(now() AS TIMESTAMP) + INTERVAL 8 HOUR";
 
+/// **子命令单一来源**（2026-10-20 CLI 建设轮）。
+///
+/// 为什么要有它：usage 首行此前是**手写字符串**，加了 `kb` 子命令（8 个入口）却忘了改首行
+/// ⇒ 人/Agent 从 `md_tools` 无参输出里**看不到 kb**，只能靠翻源码或记性。同族事故是
+/// 2026-10-16 那次「门禁域名里写死套件数」——**凡是"声明"和"实现"分两处写，就会漂**。
+///
+/// 现在：分派臂（`match cmd.as_str()`）与 usage 首行、`help --json` 都从这张表派生；
+/// 单测 `usage_lists_every_subcommand` 逐条断言，漏登记/漏改当场红。
+///
+/// ⚠️ 加子命令时只需改这一处 + 分派臂，**不要**再手写 usage 首行。
+const SUBCOMMANDS: &[(&str, &str)] = &[
+    ("build-biz", "事实层 1min → 业务层（复权入库）"),
+    ("build-ind", "业务层 → 指标库"),
+    ("query-ind", "指标导出（parquet/duckdb/csv）"),
+    ("archive-month", "月归档"),
+    ("mirror", "（已退役）只读镜像"),
+    ("status", "全链路数据新鲜度"),
+    ("crypto", "加密域只读面板"),
+    ("rep", "研报域只读面板"),
+    ("kb", "投资知识库 + 投研台"),
+    ("lake-maintain", "DuckLake 生命周期维护"),
+    ("alpha", "因子系统"),
+    ("backup", "快照 / 恢复 / 锚点"),
+];
+
+fn usage_first_line() -> String {
+    let names: Vec<&str> = SUBCOMMANDS.iter().map(|(n, _)| *n).collect();
+    format!("usage: md_tools <{}> [...]", names.join(" | "))
+}
+
 fn usage_text() -> String {
-    "usage: md_tools <build-biz | build-ind | query-ind | archive-month | status | crypto | rep | lake-maintain | alpha | backup> [...]
+    format!("{}
   子命令级帮助：md_tools <子命令> --help（打印本用法并退出 0；2026-09-30 审计 P1-5 新增）
+  机器可枚举：md_tools help --json（envelope 的 data.commands = 子命令 + 一句话说明）
   build-biz     --full | --date YYYYMMDD | --auto [--force] [--lake] [--db DB] [--raw DIR] [--fac GLOB] [--json]
                 (--auto: 自愈补做 P = 事实层日期 − import_log 日期,幂等;--lake: 双写 DuckLake 并行观察期)
   build-ind     --full | --date D | --start D --end D [--freq day|30min|15min|5min|1min]
@@ -119,7 +150,7 @@ fn usage_text() -> String {
                                                       投研建议：市场状态 + 底线集裁决 + 检索证据（只读 biz，不联网）
                 log    [--days N] [--json]            建议台账清单（只读文件，不连库）
                 review [--days N] [--json]            到期复查：D+1/D+5/D+20 真实前瞻收益（只读 biz，按卡内基准日）
-                decide --date D --code C [--seq N] (--did|--not) [--why T]  回填「做没做」（归因闭环输入）
+                decide --date D --code C [--seq N] (--did|--not) [--why T]  回填「做没做」（归因闭环输入）", usage_first_line()) + r#"
   crypto        status   [--json]                    加密数据层水位/规模（第 7 个库 ducklake_crypto）
                 query    --symbol S [--freq 1m|1d|…] [--start D] [--end D]
                          [--out FILE.parquet|.csv] [--limit N] [--json]
@@ -223,8 +254,16 @@ fn usage_text() -> String {
                                              把 auto 注册为 Windows 计划任务
                 (整仓快照：硬链接去重 + 时间桶保留 + 空间守卫；默认 G:/A-data_snapshots)
                 (七个 lake 全部随 light 档；full 现与 light 等同。catalog.db 实拷、data/*.parquet 可硬链接)
-退出码：0 成功 / 1 业务失败 / 2 用法错误 / 3 内部错误；--json 走 envelope schema=1（stdout）"
-        .into()
+退出码：0 成功 / 1 业务失败 / 2 用法错误 / 3 内部错误；--json 走 envelope schema=1（stdout）"#
+}
+
+/// `help --json` 的 data（机器可枚举子命令；2026-10-20 新增，**只加不改**）。
+fn commands_json() -> serde_json::Value {
+    let rows: Vec<serde_json::Value> = SUBCOMMANDS
+        .iter()
+        .map(|(name, summary)| serde_json::json!({"name": name, "summary": summary}))
+        .collect();
+    serde_json::json!({"commands": rows, "n": rows.len(), "usage_first": usage_first_line()})
 }
 
 /// T0 历史迁移:按标的 5841 个 parquet → 月分区 + 当月按日
@@ -1445,7 +1484,13 @@ fn real_main() -> i32 {
             }
         }
         "" | "help" | "--help" | "-h" => {
-            out(&usage_text());
+            // 机器可枚举（2026-10-20）：`md_tools help --json` → data.commands。
+            // 人读路径**逐字节不变**（仍是 usage_text 全文走 out()）。
+            if as_json {
+                println!("{}", emit::ok("help", &commands_json()));
+            } else {
+                out(&usage_text());
+            }
             Ok(())
         }
         _ => {
@@ -1494,6 +1539,49 @@ mod tests {
             "m.vol >= 0",
         ] {
             assert!(sql.contains(cond), "adj_select_sql 缺条件 {cond}");
+        }
+    }
+
+    /// 2026-10-20 CLI 建设轮：**usage 首行的子命令清单必须齐全**。
+    ///
+    /// 抓的是这次的真实事故：`kb` 有 8 个入口，却在 usage 首行漏了整整一个版本 ——
+    /// 因为首行是手写字符串、分派臂是另一处（"声明与实现分两处写就会漂"）。
+    /// 现在首行由 `SUBCOMMANDS` 派生，本测试钉住"表里每个都在首行里、且首行没有多余名字"。
+    #[test]
+    fn usage_lists_every_subcommand() {
+        let first = super::usage_first_line();
+        for (name, _) in super::SUBCOMMANDS {
+            assert!(
+                first.contains(name),
+                "usage 首行缺子命令 {name}（加子命令要登记 SUBCOMMANDS）"
+            );
+        }
+        // 反向：首行里的名字必须都在表里（防止删了表项而首行还留着旧名字）
+        let inner = first
+            .trim_start_matches("usage: md_tools <")
+            .trim_end_matches("> [...]");
+        for token in inner.split('|').map(|s| s.trim()) {
+            assert!(
+                super::SUBCOMMANDS.iter().any(|(n, _)| *n == token),
+                "usage 首行出现了未登记的子命令 {token}（登记 SUBCOMMANDS 或删掉它）"
+            );
+        }
+    }
+
+    /// `md_tools help --json` 的 data.commands 必须与 `SUBCOMMANDS` 一一对应
+    /// （机器侧靠它枚举子命令；少一条就等于少一个可被 Agent 发现的入口）。
+    #[test]
+    fn help_json_lists_all_commands() {
+        let v = super::commands_json();
+        let rows = v["commands"].as_array().expect("commands 不是数组");
+        assert_eq!(rows.len(), super::SUBCOMMANDS.len());
+        assert_eq!(v["n"].as_u64().unwrap() as usize, super::SUBCOMMANDS.len());
+        for (i, (name, _)) in super::SUBCOMMANDS.iter().enumerate() {
+            assert_eq!(rows[i]["name"].as_str().unwrap(), *name);
+            assert!(
+                !rows[i]["summary"].as_str().unwrap().is_empty(),
+                "{name} 缺说明"
+            );
         }
     }
 }

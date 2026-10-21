@@ -1,4 +1,5 @@
 """T1 结构完整性:事实层文件级体检
+用法：%PY% scripts\v2\质检	1_结构完整性.py [--json]（也由 run_all.py 以模块方式调用）
 - 1min 全部 parquet footer 可读
 - 月目录自 2009-01 起连续齐全(缺失即 FAIL)
 - 形态规则(不依赖归档进度):含 data.parquet 的月目录只准有 data.parquet;

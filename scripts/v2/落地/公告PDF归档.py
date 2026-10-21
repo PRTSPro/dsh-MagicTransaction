@@ -18,6 +18,7 @@ r"""
     python 公告PDF归档.py --limit 200   # 提高批量
     python 公告PDF归档.py --补漏        # 只重试 failed 的
     python 公告PDF归档.py --清理 --止 20260630   # 删除 ann_date ≤ 上季末的文件(索引保留)
+    python 公告PDF归档.py --dry-run     # 只出计划(不下载/不写库/不落文件),rc=0
 ⚠️ 限速 1.5 秒/个(巨潮低风险但不失礼);年报全文单文件可达数 MB
 """
 # ── stdout/stderr 编码兜底（2026-09-30 CLI 审计 P0-1）─────────────────────────
@@ -29,7 +30,8 @@ for _stream in (_sys_enc.stdout, _sys_enc.stderr):
         _stream.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
-_KNOWN_FLAGS = ('--limit', '--json', '--补漏', '--清理', '--止')   # CLI 参数白名单（2026-09-30 审计 P0-2）
+#: CLI 参数白名单（2026-09-30 审计 P0-2；`--dry-run` 2026-10-21 批 C）
+_KNOWN_FLAGS = ('--limit', '--json', '--补漏', '--清理', '--止', '--dry-run')
 
 import os, sys, time, hashlib, json
 from pathlib import Path
@@ -164,6 +166,111 @@ def purge(con, cutoff):
         f"释放 {freed/1024**3:.2f} GB(索引保留)")
 
 
+def _pdf_batch_sql(has_index: bool, only_failed: bool) -> tuple:
+    """待归档清单 SQL（`has_index=False` 时索引表还不存在，省掉 LEFT JOIN）。"""
+    union = """
+        SELECT regexp_extract(pdf, '([0-9]+)\\.PDF$', 1) AS ann_id,
+               ts_code, ann_date, 'forecast' AS kind, title, pdf AS url
+        FROM ann_forecast
+        UNION ALL
+        SELECT regexp_extract(pdf, '([0-9]+)\\.PDF$', 1), ts_code, ann_date,
+               'express', title, pdf FROM ann_express
+        UNION ALL
+        SELECT regexp_extract(pdf, '([0-9]+)\\.PDF$', 1), ts_code, ann_date,
+               'disclosure', title, pdf FROM ann_disclosure"""
+    if not has_index:
+        return (f"SELECT * FROM ({union}) a WHERE a.ann_id != '' LIMIT ?", [])
+    cond = "p.status = 'failed'" if only_failed else "p.ann_id IS NULL"
+    return (f"""SELECT a.ann_id, a.ts_code, a.ann_date, a.kind, a.title, a.url
+        FROM ({union}) a
+        LEFT JOIN ann_pdf_files p ON a.ann_id = p.ann_id
+        WHERE a.ann_id != '' AND {cond} LIMIT ?""", [])
+
+
+def dry_run(limit: int, only_failed: bool, as_json: bool,
+            purge_mode: bool = False, cutoff: str = "") -> int:
+    r"""`--dry-run`：**只读**算计划后 rc=0（不下载、不写库、不落原始层/PDF 文件）。
+
+    🔴 短路点：真跑的第一笔写是 `lake_attach(..., ro=False)`＋`CREATE TABLE IF NOT EXISTS
+    ann_pdf_files`（建索引表 = 写），随后才是下载与 DELETE+INSERT。本函数只开只读挂载。
+    口径 = `工作区\CLI升级_20261020\dry_run矩阵.md` §4；判据 = `质检\CLI体检.py` 的 W11。
+    """
+    import duckdb
+    con = duckdb.connect()
+    con.execute("SET threads=2")
+    # `use=True`：与真跑同一套无前缀表名（真跑 ro=False 自动 USE fin2）——`USE` 本身不是写
+    lake_attach(con, "fin", alias="fin2", ro=True, use=True)    # 🔴 只读：计划期不许有写挂载
+    has_idx = bool(con.execute(
+        "SELECT count(*) FROM information_schema.tables "
+        "WHERE table_name='ann_pdf_files'").fetchone()[0])
+    plan = {"lake": "fin", "index_table_exists": has_idx, "mode": "archive",
+            "pending": None, "by_day": {}, "by_kind": {}, "index_rows": None,
+            "index_ok": None, "index_failed": None, "purge": None}
+    try:
+        if has_idx:
+            n, ok, bad = con.execute(
+                "SELECT count(*), count(*) FILTER (WHERE status='ok'), "
+                "count(*) FILTER (WHERE status='failed') FROM fin2.ann_pdf_files").fetchone()
+            plan["index_rows"], plan["index_ok"], plan["index_failed"] = int(n), int(ok), int(bad)
+        if purge_mode:
+            plan["mode"] = "purge"
+            rows = con.execute("""
+                SELECT count(*), COALESCE(SUM(size_bytes), 0) FROM fin2.ann_pdf_files
+                WHERE status = 'ok' AND ann_date <= ? AND path != ''""", [cutoff]).fetchone() \
+                if has_idx else (0, 0)
+            plan["purge"] = {"cutoff": cutoff, "files": int(rows[0]), "bytes": int(rows[1])}
+        else:
+            sql, params = _pdf_batch_sql(has_idx, only_failed)
+            batch = con.execute(sql, params + [limit]).fetchall()
+            plan["mode"] = "补漏(只重试 failed)" if only_failed else "增量(从未归档)"
+            plan["pending"] = len(batch)
+            by_day, by_kind = {}, {}
+            for _i, _t, d, k, _ti, _u in batch:
+                by_day[d] = by_day.get(d, 0) + 1
+                by_kind[k] = by_kind.get(k, 0) + 1
+            plan["by_day"] = dict(sorted(by_day.items()))
+            plan["by_kind"] = dict(sorted(by_kind.items()))
+    finally:
+        con.close()
+
+    if as_json:
+        env = {"schema": 1, "ok": True, "command": "公告PDF归档 --dry-run",
+               "data": dict(plan, dry_run=True, limit=limit)}
+        print(json.dumps(env, default=str, ensure_ascii=False), flush=True)
+        return 0
+    print("== 公告PDF归档 --dry-run（只出计划：不下载 / 不写库 / 不写原始层 / 不落文件）==")
+    print("  目标库：fin（本次只读挂载；真跑是 ro=False 写挂载 → USE fin2）")
+    print("  索引表 ann_pdf_files：%s" % (
+        ("%s 行（ok %s / failed %s）" % (f"{plan['index_rows']:,}",
+                                       f"{plan['index_ok']:,}", f"{plan['index_failed']:,}"))
+        if has_idx else "**不存在** —— 真跑会先 CREATE TABLE（这也是一笔写）"))
+    if purge_mode:
+        p = plan["purge"]
+        print("  模式：--清理（按季滚动）  止=%s" % p["cutoff"])
+        print("  真跑会：删除 ann_date ≤ %s 的 **%s** 个 PDF 文件（释放约 %.1f MB），"
+              "索引保留（status→purged、path=''）"
+              % (p["cutoff"], f"{p['files']:,}", p["bytes"] / 1024 ** 2))
+        print("  写库：ann_pdf_files 逐行 UPDATE %s 条（DELETE 文件 ≠ 删索引）" % f"{p['files']:,}")
+        print("  不写：不下载任何 PDF、不写原始层、不动 ann_pdf 下其它文件")
+        return 0
+    print("  模式：%s   --limit %d" % (plan["mode"], limit))
+    print("  待归档：%s 个" % plan["pending"])
+    if plan["by_day"]:
+        _bd = "、".join("%s×%d" % (d, n) for d, n in list(plan["by_day"].items())[:8])
+        print("    按公告日：%s%s" % (_bd, "…" if len(plan["by_day"]) > 8 else ""))
+    if plan["by_kind"]:
+        print("    按类型：%s" % "、".join("%s×%d" % (k, n) for k, n in plan["by_kind"].items()))
+    print("  真跑会：① GET %s<url> → %s\\<ann_date>\\<ann_id>.PDF（.tmp→os.replace 原子写）"
+          % (BASE, PDF_DIR))
+    print("           ② 原始层 D:/A-data/raw/ann/<ann_date>/pdf_<ann_id>.gz（源原样字节）")
+    print("           ③ fin.ann_pdf_files 每个 DELETE+INSERT 1 行 ⇒ 索引预计 +%s 行"
+          % plan["pending"])
+    print("           ④ notify_backup()（锚点变了才打快照）")
+    print("  预计耗时 ≈ %d 秒（限速 1.5s/个 + sha256 读回）" % (plan["pending"] * 2))
+    print("  不写：不下载、不落 PDF/原始层、不动 ann_pdf_files 既有行")
+    return 0
+
+
 def main() -> int:
     limit = 50
     if "--limit" in sys.argv:
@@ -177,6 +284,16 @@ def main() -> int:
         env = {"schema": 1, "ok": ok_, "command": "公告PDF归档"}
         env["data" if ok_ else "error"] = data if ok_ else {"code": code, "message": msg}
         print(json.dumps(env, default=str), flush=True)
+
+    # 🔴 `--dry-run` 短路（2026-10-21 批 C）：必须在 `lake_attach(ro=False)` / DDL /
+    #    任何下载或落盘之前 —— 三个模式（增量 / --补漏 / --清理）都只出计划。
+    if "--dry-run" in sys.argv:
+        if "--清理" in sys.argv:
+            if "--止" not in sys.argv or sys.argv.index("--止") + 1 >= len(sys.argv):
+                print("bad_args: --清理 需要 --止 YYYYMMDD（dry-run 同样校验）", file=sys.stderr)
+                return 2
+            return dry_run(limit, only_failed, as_json, True, sys.argv[sys.argv.index("--止") + 1])
+        return dry_run(limit, only_failed, as_json)
 
     import duckdb
     con = duckdb.connect()

@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 r"""**平今 / 平昨 三档手续费 真数据对拍**（2026-10-13，一次性）。
 
+用法：%PY% scripts\v2\质检\期货平今平昨对拍.py [--bars F] [--capital N]（详见 --help）
+
 判据：同一开仓、只差**平仓发生在当日还是次日** ⇒ 手续费必须按**两档不同费率**收。
 唯一能区分两档的品种是 **TA（PTA）**：表里 `fee_close=3.0 元/手`、**`fee_close_today=0.0`（平今免）**
 （见 `scripts\v2\期货规则.py::SPEC["TA"]`，出处 CZCE FutureDataClearParams）。
@@ -22,6 +24,19 @@ import duckdb
 
 from strategy import dblink, sources
 
+# ── CLI 守卫（.agents\docs\CLI接口规范.md §6；门禁「CLI 契约」域 F2/F6）──────────
+# -h/--help 打用法退 0；未知旗标 bad_args 退 2；取值旗标缺值 bad_args。
+# `_cli` 导入即做 stdout/stderr 编码兜底（GBK 管道下打 ⇒/✓ 不再崩，已知陷阱 14）。
+_KNOWN_FLAGS = ('--bars', '--capital', '--decisions', '--market', '--slippage-ticks', '--specs')
+_VALUE_FLAGS = ('--bars', '--capital', '--decisions', '--market', '--slippage-ticks', '--specs')
+import os as _os_q, sys as _sys_q
+_here_q = _os_q.path.dirname(_os_q.path.abspath(__file__))
+for _d_q in (_here_q, _os_q.path.dirname(_here_q)):
+    if _d_q not in _sys_q.path:
+        _sys_q.path.insert(0, _d_q)
+from _cli import guard_argv as _guard_q
+_guard_q(_KNOWN_FLAGS, __doc__, value_flags=_VALUE_FLAGS,
+          command="期货平今平昨对拍", allow_positional=False)
 EXE = r"E:\A-data\scripts\md_tools\target\release\strategy.exe"
 OUT = Path(r"E:\A-data\工作区\期货域_20261013\_pingjin")
 OUT.mkdir(parents=True, exist_ok=True)

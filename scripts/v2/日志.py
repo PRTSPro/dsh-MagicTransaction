@@ -1900,6 +1900,17 @@ def _fmt_bytes(n: int) -> str:
 # ---------------------------------------------------------------- CLI
 USAGE = __doc__
 
+#: 子命令单一来源（`help --json` 与 F13 判据都读它；与下面的 KNOWN 一一对应）
+SUBCOMMANDS = (
+    ("list", "列出运行记录（--days/--day/--command/--limit）"),
+    ("tail", "追最新记录（-n/--level）"),
+    ("stats", "按命令/rc 统计（--days/--day）"),
+    ("grep", "全文检索 JSONL（--run/--level/--limit）"),
+    ("prune", "清理旧日志（--keep-days/--total-gb/--yes/--dry-run）"),
+    ("seal", "分段封口 + 指纹（--day/--max-age/--backfill/--dry-run）"),
+    ("path", "打印日志目录/今日文件路径"),
+)
+
 KNOWN = {
     "list": {"--days": True, "--day": True, "--command": True, "--limit": True,
              "--max-files": True, "--json": False},
@@ -2272,6 +2283,14 @@ def _cli_main(argv) -> int:
             s.reconfigure(encoding="utf-8", errors="replace")
         except Exception:                                        # noqa: BLE001
             pass
+    if argv[0] == "help" and "--json" in argv[1:]:
+        # ⚠️ 这里**不 import `_cli`**：`日志.py` 属共享层（`共享层边界` 域允许集为空，
+        #    越界即红）。所以就地打同构 envelope（与 `_cli.emit_subcommands_json` 逐字段一致）。
+        import json as _json
+        _rows = [{"name": n, "summary": s} for n, s in SUBCOMMANDS]
+        print(_json.dumps({"schema": 1, "ok": True, "command": "logs help",
+                           "data": {"commands": _rows, "n": len(_rows)}}, ensure_ascii=False))
+        return 0
     if not argv or argv[0] in ("-h", "--help", "help"):
         print((USAGE or "").strip())
         return 0

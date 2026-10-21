@@ -113,8 +113,8 @@ python -m strategy backtest --strategy strategy\examples\ashare\b2_lowvol.py ^
 - **manage 策略的 ind 快照由管线自建**(2026-10-07,`sources.materialize_ind_lake`)——不必再复刻 `prep_ind`;
   显式给 `--ind`(或 `pl["ind"]`)时尊重调用侧。库内/脚本走 `run_backtest_pipeline(pl)`,语义与 CLI 同源。
 - 产物自带 **`window_perf`(窗口口径年化/夏普)+ `benchmarks`(同池等权/指数)+ `funnel`(信号漏斗)**
-  (2026-10-07),report.md 同名三章。⚠️ **引擎 `perf.annualized/sharpe` 按整段 bars 算**,
-  短窗口被区间前平坦段稀释(2 个月窗口实测 −0.54% vs 窗口口径 −11.09%)⇒ **短窗口以 `window_perf` 为准**;
-  `total_return` 与 `max_drawdown` 不受影响(平坦段无回撤)。
+  (2026-10-07),report.md 同名三章。⚠️ **引擎 `perf.annualized/sharpe` 按整段 bars 算**,短窗口被区间前平坦段
+  稀释(2 个月 −0.54% vs 窗口 −11.09%;2026-09 −0.80% vs −27.25%)⇒ **短窗口以 `window_perf` 为准**,`total_return`/`max_drawdown` 不受影响。
+  🔴 **`--no-report` 时 `window_perf`/`benchmarks`/`funnel` 根本不生成**（随 metrics.json 落盘）⇒ 看窗口口径必须去掉该旗标（CLI 已显示「未生成」，2026-10-20 修）。
 - 实测耗时(2026-10-07,含物化 + 两遍 manage):2 个月窗口(1001 码)**9s**、官方全窗 2024-01~2026-08(767 obs)**15.7s**;
   旧基线 ~203s 是 2,385 码池的存量环境数(组件计时:signals 4s / bars 物化 9s / 引擎单次 6.6s)。

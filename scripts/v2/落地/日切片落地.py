@@ -206,12 +206,15 @@ def main():
             "确要按旧口径跑，加 --force-legacy")
         return 2
     ap = argparse.ArgumentParser()
+    # 🔴 中文旗标是**冻结契约**（`CLI词表.LEGACY_CJK`），英文别名是**纯加法**（`CLI词表.ALIASES`：
+    #    `--回溯天数` ⇒ `--back-days`、`--强制日` ⇒ `--force-day`）。本脚本 argparse 直连、
+    #    不走 `_cli.guard_argv` ⇒ 别名得自己加；`dest` 显式写死 = 下游 `args.back_days` / `args.强制日` 不变。
     ap.add_argument("--dry-run", action="store_true")
-    ap.add_argument("--回溯天数", dest="back_days", type=int, default=0)
+    ap.add_argument("--回溯天数", "--back-days", dest="back_days", type=int, default=0)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--codes-file", type=str, default="",
                     help="只拉清单里的标的(用于失败补拉)")
-    ap.add_argument("--强制日", type=str, default="",
+    ap.add_argument("--强制日", "--force-day", dest="强制日", type=str, default="",
                     help="强制重拉指定交易日(逗号分隔 YYYYMMDD,写时合并去重)")
     args = ap.parse_args()
 

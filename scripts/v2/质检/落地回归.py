@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 r"""落地脚本离线回归（2026-10-03 全项目深度 review 修复批次新增）
 
+用法：%PY% scripts\v2\质检\落地回归.py [--json]（离线 mock，秒级；详见 --help）
+
 **为什么单开这个脚本**：`scripts\v2\落地\` 的拉取/落地脚本此前**没有任何自动化用例** ——
 T1~T10 查的是"库里的数据对不对"，而这些脚本的 bug 表现为"库里少了一部分数据、
 状态文件却说成功"，T1~T10 结构性看不到（review C-1 实测：窗口 503 行只存 304，
@@ -2325,8 +2327,9 @@ def case_CRYPTO04_archive_source_check_selftest() -> list:
                        capture_output=True, text=True, encoding="utf-8", errors="replace")
     t = ((r.stdout or "") + (r.stderr or "")).strip()
     return [
-        ("CRYPTO-04 加密归档源 --self-test 全过（90 条：URL/成员名/上界夹取/404 策略/空值⇒NULL/"
-         "D2 清单解析·翻页·窗口夹取·三路径账本并集·候选水位排序）",
+        ("CRYPTO-04 加密归档源 --self-test 全过（119 条：URL/成员名/上界夹取/404 策略/空值⇒NULL/"
+         "无表头 K 线结构不变量/D2 清单解析·翻页·窗口夹取·三路径账本并集·候选水位排序/"
+         "mark_price 只补无效值·不动有效值·月窗口·行数不变）",
          r.returncode == 0 and "全部通过" in t,
          (t.splitlines()[-1][:140] if t else "")),
     ]
@@ -2357,6 +2360,31 @@ def case_CRYPTO05_mmr_tiers_selftest() -> list:
     ]
 
 
+def case_CRYPTO06_crypto_qc_selftest() -> list:
+    """CRYPTO-06（2026-10-20）：加密域质检**自身的离线自证**进回归网。
+
+    为什么到现在才挂：`加密质检.py --selftest` 一直只能人工跑（C3 缺口分档 / C7 覆盖与逐标的
+    水位 / C4 资金费结构 / C4b 点级完整性 / C9 周期契约 / **C10 标记价可用率**）。
+    判据本身也会腐烂（本仓三次先例：原始层自检漂移成恒 FAIL / 量级合理性 `--full` 从不执行 /
+    日志自检 30 例从不执行）⇒ 每次门禁都跑一遍。
+    背景：C10 是 2026-10-20「生产模式报资金费仍有很大缺漏」那轮新增的判据 ——
+    它判的是引擎视角（`mark_price` 无效 = 引擎丢行 = 成本静默按 0 计），
+    而 C1~C9 数的都是"有没有行"，对这一类**完全看不见**。
+    本用例只跑 `--selftest`（**不连库、不联网、秒级**；内存库夹具）。
+    """
+    import subprocess
+    mod = QC / "加密质检.py"
+    r = subprocess.run([sys.executable, str(mod), "--selftest"],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    t = ((r.stdout or "") + (r.stderr or "")).strip()
+    return [
+        ("CRYPTO-06 加密质检 --selftest 全过（C3 缺口分档+收敛/C7 覆盖+逐标的水位/C4 结构/"
+         "C4b 点级+首末日豁免/C9 周期契约/**C10 标记价可用率**）",
+         r.returncode == 0 and "==> PASS" in t,
+         (t.splitlines()[-1][:140] if t else "")),
+    ]
+
+
 CASES = {    "REP-01 研报域（类别·路径·NaN·反爬·派生列名·三脚本自检）": case_REP01_report_domain,
     "RT-SNAP-01 实时快照通道（单位/停牌/前缀/failover）": case_RT_SNAP01_snapshot_channel,
     "C-1 财务公告流四关键词共写": case_C1_ann_disclosure_multi_keyword,    "C-1b 写后读回核对判据自证": case_C1_merge_readback_guard,
@@ -2378,6 +2406,7 @@ CASES = {    "REP-01 研报域（类别·路径·NaN·反爬·派生列名·三�
     "CRYPTO-03 加密日更预算闸 fail-fast（自检）": case_CRYPTO03_budget_failfast_selftest,
     "CRYPTO-04 加密归档源（D1 落地 + D2 账本↔S3 对拍判据，自检）": case_CRYPTO04_archive_source_check_selftest,
     "CRYPTO-05 加密维持保证金档位（家族映射/换算/合并不收缩/Bybit 对拍，自检）": case_CRYPTO05_mmr_tiers_selftest,
+    "CRYPTO-06 加密域质检自身（C3/C4/C4b/C7/C9/C10 离线自证，含标记价可用率）": case_CRYPTO06_crypto_qc_selftest,
     "CD-CR-04 加密逐标的覆盖判据": case_CDCR04_symbol_coverage,
     "AP-01 交易日历水平线 fail-closed": case_AP01_calendar_horizon,
     "GATE-NEW-02 指纹报警不洗白基线": case_FP02_changed_not_washed,

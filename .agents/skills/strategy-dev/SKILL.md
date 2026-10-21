@@ -38,9 +38,8 @@ whenToUse: '当用户说「写个策略/改策略/迭代策略/新策略上机/�
    `scripts\v2\lakedb.py` 的 `lake_attach`（biz/ind/… ）或 `apps\strategy\dblink.py`，
    **`mirror\minute_v2.duckdb` 与 `mirror\indicators.duckdb` 都已退役**（原日更 ⑨b `md_tools mirror --verify`
    步骤取消）;lake MVCC 下常驻只读不再阻塞写入方,**读写都是同一份 lake,无需双通道**;
-   回滚/对拍用 `ADATA_DB_MODE=legacy`（全局）或各消费点 env（`STRATEGY_IND_DB`/
-   `SIM_TRAIN_DB_IND`,指回旧单体 `.duckdb` 即走旧形态,覆盖点见 `apps\strategy\dblink.py`
-   与 `apps\sim_train\config.py`;`STRATEGY_KLINE_DB` 随冻结库退役,已无消费方）。
+   回滚/对拍用 `ADATA_DB_MODE=legacy`（全局）或各消费点 env（`STRATEGY_IND_DB`/`SIM_TRAIN_DB_IND`，
+   覆盖点见 `apps\strategy\dblink.py`）。
 8. **数据源选择（2026-09-28 直连改造 / 2026-09-29 双视图定稿）**:回测 bars 一律 `bars="lake"`
    （业务层现场装配**双视图**:`open/high/low/close`=后复权做信号与指标、`raw_open/raw_high/raw_low/raw_close`
    （+别名 `close_raw`）=原始价做撮合/涨跌停/手数/资金，无 f_end 缩放；预热起点写 `CONFIG["bars_start"]`,
@@ -50,24 +49,23 @@ whenToUse: '当用户说「写个策略/改策略/迭代策略/新策略上机/�
    **`bars="kline"` / 冻结库 `ducklake_bt` 已退役**（2026-09-29,fail fast）;快照机制退役,
    旧 pe_gap 快照链路仅存档。事件表过期会在消费时报错并给出重建命令,**禁止绕过水位检查**。
 
-9. **多标的组合的仓位口径（2026-10-11 实测,ETF 组合轮动踩到）**:引擎买入 = 「**可用现金 × pct_per_position**」
-   **逐笔顺序扣减** ⇒ K 只组合权重**几何递减**,实测 8 只组合 top1 权重均值 **0.80**（≈单资产）,且结果对买入顺序
-   （`prio` 升序）从 **−12% 摆到 +107%** —— **不能用它表达等权组合**。正解 = **`qty` 协议**（信号 SQL 直接
-   输出股数,runner 原样直通,引擎支持）:目标金额 = `capital_ref × NAV代理 × haircut / K`。
-   🆕 另有**权益反馈轮**（`CONFIG["sizing_ref"]`，§8.2b：对满仓轮动型**无增益**、写错对象会**惰性失效**）
-   与 **manage 目标仓位原语**（`buy/target_qty/target_value/target_weight`，契约 v5，§8.4）。
+9. **多标的组合的仓位口径（2026-10-11 实测 / 2026-10-19 更新）**:引擎缺省买入 = 「**可用现金 × pct_per_position**」
+   **逐笔顺序扣减** ⇒ K 只组合权重**几何递减**,实测 8 只组合 top1 权重 **0.80**（≈单资产）,且结果对买入顺序
+   （`prio`）从 **−12% 摆到 +107%** —— **不能用它表达等权组合**。
+   ✅ **正解 = `weight` 协议（契约 v6，2026-10-19）**:信号 SQL 直接输出 `weight` 列 = **目标权重**（占权益）,
+   引擎按「权益×weight − 该标的已有市值」补买 ⇒ K 只等权直接写 `1/K`。实测 5 只各 `0.2` ⇒ 每只成交
+   **20%±2%**、顺序敏感性 **8.76% → 1.29%**。⚠️ 旧方案 `qty` 协议（显式股数）仍可用但要自己估 NAV,
+   **优先 `weight`**;`weight ∉ [0,1]` 与「目标已满足」都**拒单**（不静默退回 0.95）。
+   另有 **manage 目标仓位原语**（`buy/target_qty/target_value/target_weight`，契约 v5，§8.4）。
 10. **池成员过滤只能作用在候选,不能作用在信号序列**:若 `src` 就按 `in_universe` 过滤,标的**掉出池后行整体消失**
    ⇒ runner 的 lag 边沿看不到 1→0 ⇒ **卖出决策永不产生** ⇒ 僵尸持仓占满 `max_positions`
    （实测:8 槽位被 6 只僵尸占死、138 次「仓位已满」、目标集与实持交集掉到 2/8,得出 +36% 的假结果）。
    正解:`src` = 全物化码,**只有候选 CTE 才要求 `in_universe`**（卖出侧也不看成分）。
    **判据（回归 `tests\test_etf_source.py` E5）**:信号行数 == bars 行数、非成分日仍在序列里、
-   掉出池留下 1→0 卖出边沿。2026-10-11 同批修复 `etf_rotation`/`etf_multifactor`/`b2_lowvol`
-   （`etf_asset_trend` 首版即正确形态,`macd_csi1000` 一直正确）。⚠️ 对 `b2_lowvol` 是**实质修复**:
-   滚动窗被拉长 ⇒ 入场被放宽 ⇒ A 池 +80.66% → **+72.44%**（B/C 两池逐位不变）,
-   见 `报告\回测\b2_lowvol\NOTES.md` §六.3。
+   掉出池留下 1→0 卖出边沿。2026-10-11 同批修复 4 个策略（`b2_lowvol` 是**实质修复**：
+   A 池 +80.66% → **+72.44%**，B/C 逐位不变；台账见 `NOTES.md` §六.3）。
 11. **长文件改动一律用 `edit`（定点替换）,禁止 read→write 回写**:`read` 的返回**可能被截断**
-   （实测 834 行的 `pipeline.py` 只回 781 行、794 行的 `AGENTS.md` 只回 388 行,而 `totalLines` 是真值）
-   ⇒ 拿 read 结果拼回去 `write` 会**静默截断文件**（实测把 pipeline.py 砍到 804 行 → SyntaxError）。
+   （实测 834 行的 `pipeline.py` 只回 781 行）⇒ 拼回去 `write` 会**静默截断文件**。
    判据:`lines.length == totalLines` 才允许整文件重写。
 
 ## 1. 命令面(loop 研发循环)
@@ -99,6 +97,8 @@ python -m strategy loop journal --work <dir> [--since-seq N] [--json]
 | **契约速查**(CONFIG 全键/signals·decide·manage 契约/ctx 原语表/口径正本索引) | references\契约速查.md |
 | 审阅门语义/回测步口径/卡住处置 | references\策略开发循环.md §1 |
 | 策略性能与刀锋纪律 / **六道闸上线体检**（`python -m strategy gates --strategy F`，缺闸/空实测/机械判据都红） | 性能 → references\策略开发循环.md §5；**闸 0~6 判据与台账格式 → `apps\strategy\gates.py` 头部 + `.agents\docs\因子系统.md` §18** |
+| **仓位表达**（`weight` 目标权重 / `qty` / `frac` 三者怎么选） | references\契约速查.md §仓位协议 |
+| **模拟盘**（逐日推进 + 真实账户；`python -m strategy paper --dir <账户目录>`） | references\契约速查.md §模拟盘 |
 | 回测怎么跑/复现/产物解读/数据源 | 技能 **backtest-cli** |
 | 股票池(pool:/csv: 与区间语义) | 技能 **pool-cli** |
 | 行情/指标/财务数据本身 | 技能 **data-cli** |

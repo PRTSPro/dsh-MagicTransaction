@@ -49,9 +49,7 @@ whenToUse: '当用户说「备份/快照/灾备/恢复/恢复演练/自动备份
    **`hook`(计划任务)与写方挂钩都只是"触发",判定全在 `auto`;两者都不替代 ⑨ 步。**
    (写方挂钩 = `build-biz`/`build-ind`/`strategy pool` 写命令收尾 + `scripts\v2\落地\` 16 个脚本 23 处
    `notify_backup()`;`ADATA_NO_AUTO_BACKUP=1` 可临时禁用;细节见 `references\锚点与自动备份.md`。)
-   **🔴 2026-10-16 起节奏 = 480 分钟(≤3 份/天)**,三处**同源同口径**(Python `lakedb.notify_backup` 缺省 480 ·
-   Rust `spawn_auto_backup` 曾漏节流已补 · 计划任务 `--min-interval 480`)—— 因为每份快照成本 ∝
-   **全树文件数**(实测 12 万文件 × 553~673 µs),频率就是成本。判据 = 备份体检 B6(抓绕过节流的路径)。
+   **🔴 2026-10-20 老板令:一天一份 = 1440 分钟(RPO 24h)** —— 三处同源全部 1440;计划任务那条命令仍写 480 但**改它要管理员权限** ⇒ `cmd_auto` 加**策略下限** `backup_daily_floor()`=1440(`..._FLOOR=0` 可关);**立刻打一份用 `backup snapshot`**(不走节流)。事故/判据阈值 → `references\锚点与自动备份.md` §节奏。
    **删除(prune)与快照解耦**:`auto`/⑨ 步一律 `--no-prune`(删一份 **110,487 条目**的快照要 **18~33 分钟**,
    `.auto.lock` 在 prune 期间一直被持有 ⇒ 会把快照堵住)⇒ 删除改成
    **🔴 周末夜间的一次性窗口**(老板 2026-10-16 令)——**载体/时点/参数/判据/产能账全在
@@ -75,7 +73,7 @@ whenToUse: '当用户说「备份/快照/灾备/恢复/恢复演练/自动备份
 | `restore <stamp>` | 回拷恢复(**唯一推荐恢复路径**,2026-09-30 新增) | `--to DIR`(缺省原路径 `E:/A-data`)`--yes`(覆盖在役仓库必给,否则 bad_args)`--verify`(逐文件核对)`--rewrite-catalog`(异路径改写副本 catalog)`--dry-run`;**只增不删**(与 robocopy `/MIR` 相反) |
 | `anchor` | 打印数据层锚点 | `--json`;排障/编排用 |
 | `auto` | **锚点变了才打**(写方挂钩/计划任务三条触发链都调它) | `--min-interval MIN` `--tier` `--label` `--dest` `--dry-run` `--json`;幂等、可反复跑;自带 `.auto.lock` 进程间互斥(抢不到 → `reason":"locked"`);**2026-10-16 起自带 `--no-prune`** |
-| `hook` | 注册**兜底**用的 Windows 计划任务(主触发是写方挂钩,不是它) | `install\|status\|uninstall [--every MIN=120] [--min-interval MIN=480]` |
+| `hook` | 注册**兜底**用的 Windows 计划任务(主触发是写方挂钩,不是它) | `install\|status\|uninstall [--every MIN=1440] [--min-interval MIN=1440]`。⚠️ `--every ≥ 1440` 会撞 `schtasks /MO` 取值上限(实测 `Invalid value for /MO`)⇒ 需改 `--` 分支,见 备份体系 §11.4 |
 | (`lake-maintain`) | ⑨b 收尾步 + **小文件治理** | 属 data-cli:`--key … --keep-snapshots N --dry-run`;**🆕 `--compact [--target-file-size 64MB] [--delete-threshold 0.05] [--compact-rounds 8]`** = rewrite_data_files(消 `-delete.parquet`)+ merge 收敛循环 + cleanup;⚠️ `--target-file-size` **必须带单位**(传裸字节数引擎拒) |
 
 ## 2. 现状基线(以 `backup list` / `备份体检.py` 实时为准)
@@ -84,7 +82,7 @@ whenToUse: '当用户说「备份/快照/灾备/恢复/恢复演练/自动备份
   light 单份 **≈12 万文件 / 246 GB 逻辑 / 常规实拷 200~400 MB / 80~230 s**(G: 是 3TB 机械盘)。
   **份数/实占/最新 stamp 一律以 `backup list --json` 实时为准**(这份会随写入一直变)。
 - **单位陷阱**:`human_bytes` 是二进制(÷1024)却标 `KB/MB/GB` → 178.55 GB = 191.7e9 字节。**触发现状**:主 = 写方挂钩(写完即 spawn `backup auto`,已实测 `build-ind`/`strategy pool` 两条链);
-  兜底 = 计划任务「A-data backup auto」(每 120 分钟探、**最小间隔 480 分钟**);正式 = 日更 ⑨ 步;
+  兜底 = 计划任务「A-data backup auto」(每 120 分钟探、**最小间隔 1440 分钟**);正式 = 日更 ⑨ 步(**已改成走 `auto` 节流**);
   **删除 = 周末夜间的一次性窗口**(见 §0.7;**没有常驻任务**)。
 - **窗口怎么用**:`%PY% scripts\v2\备份删除窗口.py --status|--install|--run|--uninstall`(`--status` 给三读数 + 产能判读)。
 
@@ -97,7 +95,8 @@ set MD=E:\A-data\scripts\md_tools\target\release\md_tools.exe
 %MD% backup snapshot --label 里程碑         :: 正式打一份(label 永不自动删)
 %MD% backup verify 20261016_093029         :: 打完必验(日常不加 --deep)
 %MD% backup list                           :: 份数/实占/盘余
-%MD% backup auto --min-interval 480         :: 幂等:数据层没变就秒级跳过;没满 480 分钟也跳过
+%MD% backup auto --min-interval 1440        :: 幂等:数据层没变就秒级跳过;没满 1440 分钟也跳过
+%MD% backup snapshot                        :: **立刻打一份**(不走节流;手动备份的正确姿势)
 %MD% backup hook status                    :: 计划任务在不在、**Last Result 是多少**(0=成功)
 %PY% scripts\v2\质检\备份体检.py             :: 门禁「备份域」:B1~B11(含真跑 verify,4 秒 + 删除窗口判读)
 %PY% scripts\v2\备份删除窗口.py --status      :: 删除窗口:待删/残留/下次排期 + 产能判读

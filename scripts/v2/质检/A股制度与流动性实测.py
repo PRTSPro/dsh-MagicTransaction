@@ -109,8 +109,11 @@ def expected_listed() -> "object":
 
 def main() -> int:
     ap = argparse.ArgumentParser(add_help=True)
-    ap.add_argument("--起", required=True)
-    ap.add_argument("--止", required=True)
+    # 🔴 中文旗标是**冻结契约**（`CLI词表.LEGACY_CJK`），英文别名是**纯加法**（`CLI词表.ALIASES`：
+    #    `--起` ⇒ `--start`、`--止` ⇒ `--end`）。本脚本 argparse 直连、不走 `_cli.guard_argv`
+    #    ⇒ 别名得自己加。`dest` 显式写死 = 下游读的 `a.起` / `a.止` **一个字都不许变**。
+    ap.add_argument("--起", "--start", dest="起", required=True)
+    ap.add_argument("--止", "--end", dest="止", required=True)
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args()
 

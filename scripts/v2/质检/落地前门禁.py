@@ -832,7 +832,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--days", type=int, default=RECONCILE_DAYS,
                     help=f"对账窗口 = 最近 N 个交易日（缺省 {RECONCILE_DAYS}）")
     ap.add_argument("--min-step", type=float, default=RECONCILE_MIN_STEP,
-                    help=f"因子跳变阈值（缺省 {RECONCILE_MIN_STEP:.4%}）")
+                    # ⚠️ argparse 会把 help 文本再走一遍 `% params`，**最终字符串**里必须是 `%%`；
+                    # 所以在 f-string 里直接写 `%%`（f-string 不处理 %），别用 `"%.4f%%" % x`
+                    # —— 那会先塌成单个 `%` 再被 argparse 当格式符（2026-10-20 F5 抓到两轮）。
+                    help=f"因子跳变阈值（缺省 {RECONCILE_MIN_STEP * 100:.4f}%%）")
     ap.add_argument("--all-history", action="store_true", help="对账扫全史（慢；默认只扫窗口）")
     ap.add_argument("--json", action="store_true", help="机器接口（envelope schema=1）")
     args = ap.parse_args(argv)

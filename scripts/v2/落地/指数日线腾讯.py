@@ -582,10 +582,15 @@ def main():
     global JSON_MODE      # 🔴 必须 global（见 emit_envelope）：漏了它模块级恒 False
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true")
-    ap.add_argument("--日期", type=str, default="", help="强制重跑指定交易日(逗号分隔)")
+    # 🔴 中文旗标是**冻结契约**（`CLI词表.LEGACY_CJK`），英文别名是**纯加法**（`CLI词表.ALIASES`：
+    #    `--日期` ⇒ `--date`、`--验证` ⇒ `--verify`）。本脚本 argparse 直连、不走 `_cli.guard_argv`
+    #    ⇒ 归一能力到不了这里，别名得自己加。`dest` 显式写死 = 下游 `args.日期` / `args.验证` 不变。
+    ap.add_argument("--日期", "--date", dest="日期", type=str, default="",
+                    help="强制重跑指定交易日(逗号分隔)")
     ap.add_argument("--回补", action="store_true", help="全历史回补(建库)")
     ap.add_argument("--force", action="store_true", help="回补时清空重建")
-    ap.add_argument("--验证", type=str, default="", help="重拉近 250 根与库内比对")
+    ap.add_argument("--验证", "--verify", dest="验证", type=str, default="",
+                    help="重拉近 250 根与库内比对")
     ap.add_argument("--json", action="store_true", help="机器接口:末尾输出 JSON")
     args = ap.parse_args()
     # 必须在各 run_* 之前赋值：jemit() 在事件发生时就按 JSON_MODE 决定收不收

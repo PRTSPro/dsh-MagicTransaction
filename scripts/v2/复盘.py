@@ -3098,12 +3098,28 @@ def cmd_会话收尾(root: Path, a) -> int:
 
 
 # ---------------------------------------------------------------- main
+#: 子命令单一来源（`help --json` 与门禁 F13 判据都读它；与下面 `add_parser` 的四个子解析器一一对应）
+SUBCOMMANDS = (
+    ("日报", "采集一天的事实 → 证据包（--date/--no-write/--no-external）"),
+    ("台账", "改进项台账闭环（add|list|block|kind|close|drop）"),
+    ("体检", "门禁入口：自检 + 判断篇新鲜度 + 台账结构（--days）"),
+    ("会话收尾", "读当天所有会话 → 抽待办/错误面/技能面/收尾清单"),
+)
+
+
 def main() -> int:
     for s in (sys.stdout, sys.stderr):
         try:
             s.reconfigure(encoding="utf-8", errors="replace")
         except Exception:                                               # noqa: BLE001
             pass
+    # `help --json` 必须在 argparse **之前**拦：argparse 会把 `help` 当未知子命令（rc=2），
+    # 机器侧就枚举不到子命令了（门禁 F13；envelope 与 `md_tools help --json` 同构）。
+    _argv = sys.argv[1:]
+    if _argv and _argv[0] == "help" and "--json" in _argv[1:]:
+        from _cli import emit_subcommands_json                          # noqa: PLC0415
+        emit_subcommands_json("复盘", SUBCOMMANDS)
+        return 0
     ap = argparse.ArgumentParser(description="复盘日报（按日 × 模式复盘 + 改进台账闭环）")
     ap.add_argument("--root", default=str(DEFAULT_ROOT), help="库根（自检用夹具目录）")
     ap.add_argument("--vault", default=str(DEFAULT_VAULT), help="投资知识库根")

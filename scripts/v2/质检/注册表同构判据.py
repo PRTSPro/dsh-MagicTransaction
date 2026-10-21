@@ -969,9 +969,54 @@ def _verdict(ck: Checker) -> tuple[bool, list[str]]:
     return (not fails), fails
 
 
+def _tmp_root(real_root: Path) -> Path:
+    """可写且**不在被扫描面内**的临时根。
+
+    🔴 2026-10-21（门禁实红）：本机 `%TEMP%` 不可写（`PermissionError`）⇒ Python 的 `tempfile`
+    **静默回退到 cwd** ⇒ `mkdtemp()` 把临时目录建进仓内。对本脚本是致命的：
+    `_make_sandbox` 会把 `scripts/` 全树拷进 sandbox，而临时目录就在 `scripts\\v2\\质检\\` 里
+    ⇒ **拷到自己身上** ⇒ 无限套娃 ⇒ `FileNotFoundError [WinError 206] 文件名或扩展名太长`。
+    """
+    cands: list[Path] = []
+    for env in ("ADATA_TMP", "TEMP", "TMP"):
+        v = os.environ.get(env)
+        if v:
+            cands.append(Path(v))
+    cands.append(real_root / "_state" / "tmp")     # 仓内兜底：`_state` 不在 DISCOVER_ROOTS 里
+    scanned: list[str] = []
+    for r in DISCOVER_ROOTS:
+        try:
+            scanned.append(str((real_root / r).resolve()))
+        except Exception:                                          # noqa: BLE001
+            scanned.append(str(real_root / r))
+    for c in cands:
+        try:
+            cr = str(c.resolve())
+        except Exception:                                          # noqa: BLE001
+            cr = str(c)
+        if any(cr == s or cr.startswith(s + os.sep) for s in scanned):
+            continue                                              # 落在扫描面内 ⇒ 会套娃，跳过
+        try:
+            c.mkdir(parents=True, exist_ok=True)
+            probe = c / f".w_{os.getpid()}"
+            probe.write_bytes(b"x")
+            probe.unlink()
+            return c
+        except Exception:                                          # noqa: BLE001 -- 换下一个候选
+            continue
+    raise JudgeError(f"找不到可写且不在扫描面内的临时目录（候选 {[str(x) for x in cands]}）")
+
+
 def self_test(real_root: Path) -> int:
     """负例自证：每例真在临时目录造副本、真跑判据、真读结论。"""
-    tmp = Path(tempfile.mkdtemp(prefix="regjudge_selftest_"))
+    tmp = Path(tempfile.mkdtemp(prefix="regjudge_selftest_", dir=str(_tmp_root(real_root))))
+    for r in DISCOVER_ROOTS:                   # 结构护栏：临时目录绝不许出现在被扫描面内
+        try:
+            base = str((real_root / r).resolve())
+        except Exception:                                          # noqa: BLE001
+            continue
+        if str(tmp.resolve()).startswith(base + os.sep):
+            raise JudgeError(f"自检临时目录落在被扫描面内，会无限套娃：{tmp}")
     cases: list[tuple[str, str]] = []
 
     def run_case(name: str, root: Path, expect_red: bool, must: str = "") -> None:

@@ -206,15 +206,30 @@ def load_gate_history(days: int):
 
 
 # ─────────────────────────────────────────────── G1 / G4
+def _is_full_run(argv) -> bool:
+    """只有**既不带 --fast 也不带 --only（以及将来的子集档旗标）**的运行才算「全量档」。
+
+    🔴 2026-10-20 收严（门禁体系评估轮）：原先只判 `"--fast" not in argv` ⇒ **`--only` 单域
+    运行被当成全量覆盖**。日志实测：473 次门禁运行里 226 次带 `--only`，其中 40 次无 `--fast`
+    ⇒ 这 40 次只跑了 1~2 个域，却给 G1 记了"真覆盖"。这是**元判据自己的假绿通道**：
+    G1 存在的唯一理由就是回答"某域最近到底真跑过没有"，而它把"只跑了一个域"读成了"跑过全部"。
+    一旦将来有数据类域标 `fast=False`（现在只有 T1~T10），假绿会立刻放大成"数据域从未真跑却全绿"。
+    ⇒ 口径：**任何档位选择旗标在场 ⇒ 本次运行一律算子集档**（宁可低估覆盖，不可高估）。
+    这不是放宽：它只会让 G1 更容易判红（变严）。
+    """
+    a = list(argv or [])
+    return not any(x in a for x in ("--fast", "--only", "--affect", "--sec"))
+
+
 def judge_coverage(gates, runs, days, fresh_gates=None):
-    """→ (rows, fails, warns, n_full, n_all)。非 --fast 运行才算"真覆盖"。
+    """→ (rows, fails, warns, n_full, n_all)。只有全量档运行才算"真覆盖"。
 
     `fresh_gates`：None = 自动判定（门禁 GATES 在上次运行后被改过 ⇒ 新域宽限）；
     自检里显式传 True/False 以便两个方向都断言。
     """
     cov = {}
     for r in runs:
-        full = "--fast" not in r["argv"]        # 非 --fast = 全量档
+        full = _is_full_run(r["argv"])        # 2026-10-20：--only 也算子集档（见 _is_full_run）
         for d in r["doms"]:
             c = cov.setdefault(d["name"], {"runs": 0, "full": 0, "rcs": [], "last": None})
             c["runs"] += 1
@@ -223,7 +238,7 @@ def judge_coverage(gates, runs, days, fresh_gates=None):
             c["rcs"].append(d["rc"])
             c["last"] = r["date"]
     rows, fails, warns = [], [], []
-    full_runs = [r for r in runs if "--fast" not in r["argv"]]
+    full_runs = [r for r in runs if _is_full_run(r["argv"])]
     # 「新域宽限」：门禁.py 的 GATES 被改过之后还没跑过 ⇒ 该域"从未出现"是**必然**的，
     # 不是缺陷（2026-10-14 首跑就撞上：新加的两条域自己判自己"从未跑过" = 假红）。
     gate_mtime = datetime.fromtimestamp(GATE_SRC.stat().st_mtime)
@@ -248,8 +263,8 @@ def judge_coverage(gates, runs, days, fresh_gates=None):
         elif n_full == 0 and not g["fast"]:
             # 只有 fast=False 的域才有"必须靠全量档才跑到"的问题；fast=True 的域在 --fast 档
             # 本来就会跑 ⇒ 出现即算覆盖（2026-10-14 首跑误报过「原始层质检（自检）」这类域）。
-            fails.append(f"G1 {g['name']}：最近 {days} 天只在 --fast 档运行过 —— 该域标着 fast=False，"
-                         f"却没有任何一次全量门禁覆盖它（等于从未真跑）")
+            fails.append(f"G1 {g['name']}：最近 {days} 天只在 --fast/子集档（--only 等）运行过 —— "
+                         f"该域标着 fast=False，却没有任何一次全量门禁覆盖它（等于从未真跑）")
             flag = "✗ 仅 --fast 档"
         # G4 只报**真信号**：连续红（训练人忽略告警）。
         # ⚠️ 不再把"自检域全绿"当假绿嫌疑 —— 自检域本来就不检查数据、全绿是设计使然，
@@ -370,6 +385,20 @@ def _selftest():
              "doms": [{"name": "X域", "rc": 0, "warn": False, "skip": False}]}]
     rows, fails, warns, nf, nr = judge_coverage(gates, runs, 30)
     chk("G1 仅 --fast 档 ⇒ 判红", bool(fails) and "从未真跑" in fails[0], fails[0][:60] if fails else "")
+
+    # 🔴 G1 收严（2026-10-20）：**--only / --affect / --sec 单域运行不许冒充全量覆盖**。
+    #    事故形态：日志里 40 次"只跑了 1~2 个域"的 --only 运行被记成 full（见 _is_full_run docstring）。
+    #    两个方向的断言都要有：子集档 ⇒ 必红；无旗标全量档 ⇒ 不红（不误报）。
+    for _flag in (["--only", "加密"], ["--affect", r"scripts\v2\lakedb.py"], ["--sec"]):
+        _r = [{"file": "f-only", "date": date(2026, 10, 13), "argv": _flag,
+               "doms": [{"name": "X域", "rc": 0, "warn": False, "skip": False}]}]
+        _, _f, _, _nf, _ = judge_coverage(gates, _r, 30)
+        chk(f"G1 子集档 {' '.join(_flag)} 冒充全量覆盖 ⇒ 必红",
+            bool(_f) and _nf == 0, (_f[0][:60] if _f else "未判红（假绿！）"))
+    _r = [{"file": "f-full", "date": date(2026, 10, 13), "argv": [],
+           "doms": [{"name": "X域", "rc": 0, "warn": False, "skip": False}]}]
+    _, _f, _, _nf, _ = judge_coverage(gates, _r, 30)
+    chk("G1 无档位旗标的全量运行 ⇒ 记真覆盖、不判红（不误报）", not _f and _nf == 1, str(_f))
 
     # G1 反向：fast=True 的域在 --fast 档出现 ⇒ **不报**（不误报；首跑曾把自检域误判成 FAIL）
     gates_fast = [{"name": "X域", "entry": "x", "argv": ["x.py"], "why": "", "fast": True,

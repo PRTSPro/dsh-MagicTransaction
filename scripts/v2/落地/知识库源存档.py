@@ -35,6 +35,7 @@ r"""知识库信源存档：URL / 本地正本 → 抓存到 E:\投资知识库\
     3 = 内部错误
 
 用法：
+  其它旗标：--slug / --存档目录（别名 --archive-dir）/ --超时（别名 --timeout）
     %PY% 知识库源存档.py --url <URL> --名称 "上交所交易规则"          # 抓网页并转 MD
     %PY% 知识库源存档.py --file D:\x\研报.pdf --名称 "XX研报"          # 本地正本，不联网
     %PY% 知识库源存档.py --url <URL> --dry-run                         # 只探测类型与可转性，不落盘
@@ -49,8 +50,12 @@ for _stream in (sys.stdout, sys.stderr):
         pass
 
 _KNOWN_FLAGS = ("--url", "--file", "--名称", "--slug", "--dry-run", "--force", "--json",
-                "--存档目录", "--超时", "--最小字数")
+                "--存档目录", "--archive-dir", "--超时", "--timeout", "--最小字数")
 _VALUE_FLAGS = ("--url", "--file", "--名称", "--slug", "--存档目录", "--超时", "--最小字数")
+#: 英文别名 → 中文旗标（`CLI词表.ALIASES` 的子集）。🔴 中文名是**冻结契约**（`LEGACY_CJK`），
+#: 别名是**纯加法**：手写解析**先归一再解析**，两个写法语义完全等价（与 `_cli.normalize_flags` 同口径）。
+#: 本脚本不走 `_cli.guard_argv`（手写 argv 解析）⇒ 归一能力到不了这里，得自己加。
+_ALIASES = {"--archive-dir": "--存档目录", "--timeout": "--超时"}
 
 import hashlib                                               # noqa: E402
 import json                                                  # noqa: E402
@@ -118,7 +123,7 @@ def _guard_argv() -> dict:
            "超时": DEFAULT_TIMEOUT, "最小字数": MIN_CONVERT_CHARS}
     i = 0
     while i < len(args):
-        a = args[i]
+        a = _ALIASES.get(args[i], args[i])      # 🔴 英文别名先归一（否则 `key = a.lstrip('-')` 会变成 archive-dir）
         if a in ("--dry-run",):
             out["dry_run"] = True
         elif a in ("--force",):

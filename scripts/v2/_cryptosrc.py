@@ -62,8 +62,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys as _sys
+import threading
 import time
+from collections import deque
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path as _Path
@@ -129,6 +132,306 @@ DEFAULT_BUDGET_S = 120.0
 MAX_PAGES = 400                      # 硬上限：再多说明区间/周期配错了
 
 
+# ---------------------------------------------------------------- weight 令牌桶（自我节流）
+#
+# 🔴 为什么内置节流（2026-10-20 事故，实测证据在
+#    `工作区\加密历史回补_20261019\事故_8路并行被封IP_20261020.md`）：
+#    并发全靠调用方自觉 ⇒ 编排器把 `--workers` 开到 8，8 个 worker **60~150 秒内全部 rc=1**，
+#    服务端原文 `HTTP 418 code=-1003 "Way too many requests; IP(192.0.2.13) banned until ..."`。
+#    实测矩阵（`klines limit=1500` ⇒ weight 10）：1 路 2.5 req/s ≈ 1500 weight/min 安全；
+#    4 路 10 req/s = 6000 weight/min ⇒ **418**。而 2400 weight/min ÷ 10 ≈ 理论 4 req/s
+#    ⇒ **余量必须留给"突发"，不能按理论值跑满。**
+#
+# 口径（改了就是改护栏，先想清楚）：
+#   · 上限 = `WEIGHT_LIMIT_PER_MIN`(2400) × `WEIGHT_SAFETY`(0.75) = **1800 weight/min = 30 weight/s**；
+#   · 突发容量 = 6 秒额度（180）—— 够一次宽段请求翻十几页，又不至于攒够一口气打爆；
+#   · 服务端 `X-MBX-USED-WEIGHT-1M` **校准**（它按 60 秒滚动窗口算，我们照同样窗口比）；
+#   · 命中 429/418 解析 `banned until`（ms epoch）或 `Retry-After`(秒) ⇒ **全局**退避：
+#     同一台机的**所有进程**共享（IP 是共享的），到点前一律不发请求；
+#     退避超出本轮墙钟预算 ⇒ 抛 `CryptoBudgetError`（= "本轮没跑、下轮续"，不是失败）。
+#   · 逃生开关 `ADATA_CRYPTO_THROTTLE=0`（**只给离线基准/桩用**；产线不许关）。
+
+#: 服务端 `REQUEST_WEIGHT` 上限（429 原文："current limit of IP(...) is 2400 requests per minute"）
+WEIGHT_LIMIT_PER_MIN = 2400
+
+#: 只用到上限的这个比例（**规格书 §3.2 定 75%** ⇒ 1800 weight/min = 30 weight/s）。
+#: ⚠️ **口径要说清**（独立复核点名过）：规格书 §4 的字面是"限到 ≤1 路等效速率"，而 1 路实测安全值
+#: 是 **1500 weight/min**（2.5 req/s × weight 10）⇒ 1800 其实是 **1.2 个单路**。
+#: 两个数都出自规格书；本实现按 §3.2 取 75%。**要压到严格 ≤1 路，把这里改成 0.625**（=1500/min）。
+WEIGHT_SAFETY = 0.75
+
+#: 突发容量（秒额度）—— `capacity = rate_per_s * WEIGHT_BURST_S`
+WEIGHT_BURST_S = 6.0
+
+#: 校准/退避的共享状态文件（**跨进程**：IP 级限流不认进程）
+#: 位置 `E:\A-data\_state\加密\weight_ban.json`（原子写，读失败一律 fail-open —— 它只是加速器）
+BAN_STATE_PATH = _Path(__file__).resolve().parents[2] / "_state" / "加密" / "weight_ban.json"
+
+#: 环境逃生开关（`0`/`off` 关闭节流；**只给离线基准/桩**）
+THROTTLE_ENV = "ADATA_CRYPTO_THROTTLE"
+
+#: 单次封禁等待的硬上限（秒）：超过就当作"本轮做不了"（抛预算错），不许把一轮挂死在等封禁上
+BAN_WAIT_MAX_S = 900.0
+
+
+def throttle_enabled() -> bool:
+    v = (os.environ.get(THROTTLE_ENV) or "").strip().lower()
+    return v not in ("0", "off", "false", "no")
+
+
+def binance_weight(url: str, params: dict | None = None) -> int:
+    """一次请求的**端点真实 weight**（用于令牌桶记账）。
+
+    ⚠️ 只有 `klines` 的 **1/2/5/10**（按 `limit`）是**实测夹逼**出来的口径
+    （与"2400 weight/min、4 路必封 / 1 路安全"两点一致）；
+    其余端点一律按 **1** 计 —— 宁可低估，靠 `X-MBX-USED-WEIGHT-1M` 校准兜住
+    （低估时服务端会告诉我们真实用量，我们补记差额）。
+    """
+    p = dict(params or {})
+    u = (url or "").lower()
+    if "klines" in u:
+        try:
+            lim = int(p.get("limit") or 500)
+        except (TypeError, ValueError):
+            lim = 500
+        if lim <= 100:
+            return 1
+        if lim <= 500:
+            return 2
+        if lim <= 1000:
+            return 5
+        return 10
+    if "aggtrades" in u:                 # 不在用，但别让它按 1 记账
+        return 20
+    return 1
+
+
+_BAN_RE = re.compile(r"banned?\s+until\s+(\d{10,13})", re.I)
+
+
+def parse_ban_until_ms(body: str = "", headers=None) -> int:
+    """从 418/429 响应里解出**解封时刻**（ms epoch）；解不出 ⇒ 0。
+
+    来源优先级：① 响应体里的 `banned until <ms>`（Binance 原文写法，实测就是这个）；
+    ② 响应头 `Retry-After`（秒，部分网关给）；③ 头 `X-MBX-BAN-UNTIL`（非标准，有就认）。
+    """
+    if body:
+        m = _BAN_RE.search(body)
+        if m:
+            try:
+                v = int(m.group(1))
+                # 10 位 = 秒级时间戳（老接口写法）⇒ 补成毫秒
+                return v * 1000 if v < 10 ** 11 else v
+            except ValueError:
+                pass
+    h = headers or {}
+    try:
+        ra = h.get("Retry-After") or h.get("retry-after")
+        if ra:
+            return int(time.time() * 1000) + int(float(ra) * 1000)
+    except (TypeError, ValueError):
+        pass
+    try:
+        v = h.get("X-MBX-BAN-UNTIL") or h.get("x-mbx-ban-until")
+        if v:
+            iv = int(v)
+            return iv * 1000 if iv < 10 ** 11 else iv
+    except (TypeError, ValueError):
+        pass
+    return 0
+
+
+#: 进程内共享的解封时刻（ms epoch，0 = 未封）。`_BAN_LOCK` 只保护读写，不做重活。
+_BAN_UNTIL_MS = 0
+_BAN_LOCK = threading.Lock()
+#: 共享文件的**轮询节流**（`<= BAN_FILE_POLL_S` 秒内不重复读盘）—— 每个请求都读一个小 json
+#: 在 2.5 req/s 下也不是问题，但没必要；封禁期间本地值本身就会命中缓存。
+_BAN_FILE_TS = 0.0
+BAN_FILE_POLL_S = 2.0
+
+#: 服务端没给"解封时刻"时的保守默认退避（秒）
+BAN_DEFAULT_S = 60.0
+
+#: 单次运行里最多容忍几次"封禁等待"（之后一律按源码错抛出，避免无进展空转）
+BAN_MAX_WAITS = 3
+
+
+def ban_until_ms() -> int:
+    """当前记录的解封时刻（ms epoch）；本地无有效值时**读一次**共享文件（2 秒内不重复读）。"""
+    global _BAN_UNTIL_MS, _BAN_FILE_TS
+    now_ms = time.time() * 1000
+    with _BAN_LOCK:
+        cur = _BAN_UNTIL_MS
+    if cur and cur > now_ms:
+        return cur
+    mono = time.monotonic()
+    if mono - _BAN_FILE_TS < BAN_FILE_POLL_S:
+        return cur
+    _BAN_FILE_TS = mono
+    try:
+        doc = json.loads(BAN_STATE_PATH.read_text(encoding="utf-8"))
+        v = int(doc.get("until_ms") or 0)
+    except Exception:                                        # noqa: BLE001 —— 只是加速器
+        v = 0
+    with _BAN_LOCK:
+        _BAN_UNTIL_MS = max(v, _BAN_UNTIL_MS if _BAN_UNTIL_MS > now_ms else 0)
+        return _BAN_UNTIL_MS
+
+
+def set_ban(until_ms: int, *, why: str = "", share: bool = True) -> int:
+    """登记"到 `until_ms` 为止全局不发请求"；`share=True` 时写进**跨进程**共享文件。"""
+    global _BAN_UNTIL_MS
+    until_ms = int(until_ms or 0)
+    if until_ms <= 0:
+        return 0
+    with _BAN_LOCK:
+        _BAN_UNTIL_MS = max(_BAN_UNTIL_MS, until_ms)
+        cur = _BAN_UNTIL_MS
+    if share:
+        try:
+            BAN_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+            doc = {"until_ms": cur, "why": str(why)[:200],
+                   "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+            tmp = BAN_STATE_PATH.with_name(BAN_STATE_PATH.name + ".tmp")
+            tmp.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, BAN_STATE_PATH)
+        except Exception:                                    # noqa: BLE001
+            pass
+    return cur
+
+
+def ban_remaining_s() -> float:
+    """距解封还有多少秒（未封 ⇒ 0）。"""
+    u = ban_until_ms()
+    return max(0.0, (u - time.time() * 1000) / 1000.0)
+
+
+class WeightBucket:
+    """按**权重**自我节流的令牌桶（进程内共享、线程安全；可用假时钟做回归）。
+
+    语义：`acquire(weight)` 拿不到令牌就**阻塞等待**（不是丢弃请求）。
+    等待受**调用方墙钟预算**约束：等不起 ⇒ `CryptoBudgetError`（= 本轮没跑、下轮续）。
+    """
+
+    def __init__(self, weight_per_min: float = WEIGHT_LIMIT_PER_MIN, *,
+                 safety: float = WEIGHT_SAFETY, burst_s: float = WEIGHT_BURST_S,
+                 clock=time.monotonic, sleep=time.sleep):
+        self.rate = float(weight_per_min) * float(safety) / 60.0     # weight/s
+        self.capacity = max(1.0, self.rate * float(burst_s))
+        self._tokens = self.capacity
+        self._ts = clock()
+        self._clock = clock
+        self._sleep = sleep
+        self._lock = threading.Lock()
+        self._hist: deque = deque()          # [(ts, weight)] —— 60s 滚动窗口，供服务端校准用
+        self.acquired = 0                    # 成功取令牌次数
+        self.weight_total = 0                # 累计取走权重
+        self.waited_s = 0.0                  # 累计等待秒
+        self.calibrated_extra = 0.0          # 服务端校准补记的权重（可观测）
+
+    # -- 内部 --
+    def _refill(self) -> None:
+        now = self._clock()
+        dt = now - self._ts
+        if dt > 0:
+            self._tokens = min(self.capacity, self._tokens + dt * self.rate)
+            self._ts = now
+
+    def _prune_hist(self, now: float) -> None:
+        while self._hist and now - self._hist[0][0] > 60.0:
+            self._hist.popleft()
+
+    def local_weight_60s(self) -> float:
+        """本桶记到的"最近 60 秒权重"（与服务端 `X-MBX-USED-WEIGHT-1M` 同窗口口径）。"""
+        with self._lock:
+            now = self._clock()
+            self._prune_hist(now)
+            return float(sum(w for _t, w in self._hist))
+
+    # -- 取令牌 --
+    #: 浮点容差：`tokens >= w` 在"睡 0.333s 攒回 10 个令牌"这类场景下会卡在 9.999999999
+    #: ⇒ 循环永不前进（2026-10-20 首版实测：假时钟跑到第 22 次就活锁）。容差 + 最小睡眠双保险。
+    _EPS = 1e-6
+    _MIN_SLEEP = 1e-3
+
+    def acquire(self, weight: int = 1, *, deadline: float | None = None) -> float:
+        """取 `weight` 个令牌；返回**等待了多少秒**（0 = 不用等）。
+
+        `deadline` = `time.monotonic()` 绝对时刻（本轮预算终点）。等不起 ⇒ `CryptoBudgetError`。
+        """
+        w = max(1, int(weight))
+        with self._lock:
+            if w > self.capacity:            # 单请求比整桶还大 ⇒ 把容量提到恰好容得下（记下来）
+                self.capacity = float(w)
+                self._tokens = float(w)
+        waited = 0.0
+        while True:
+            with self._lock:
+                self._refill()
+                if self._tokens >= w - self._EPS:
+                    self._tokens -= w
+                    now = self._clock()
+                    self._hist.append((now, w))
+                    self._prune_hist(now)
+                    self.acquired += 1
+                    self.weight_total += w
+                    self.waited_s += waited
+                    return waited
+                need = (w - self._tokens) / self.rate
+            if deadline is not None:
+                left = deadline - self._clock()
+                if left <= 0 or need > left:
+                    raise CryptoBudgetError(
+                        f"weight 令牌桶等待 {need:.1f}s 超出本轮预算（剩 {max(0.0, left):.1f}s）"
+                        f"⇒ 本轮不发请求（下轮续；这是节流不是失败）")
+            step = max(min(need, 1.0), self._MIN_SLEEP)
+            self._sleep(step)
+            waited += step
+
+    def note_server_used(self, used_weight) -> float:
+        """用响应头 `X-MBX-USED-WEIGHT-1M` **校准**：服务端说已用 U，就补记差额（只补不撤）。
+
+        **为什么只补不撤**：我们少算了（其它进程/端点/重试也吃权重）时必须补，否则会一路低估；
+        我们多算了（保守）时**不许**把额度还回去 —— 还回去就是在限频边界上试探。
+        """
+        try:
+            u = float(used_weight)
+        except (TypeError, ValueError):
+            return 0.0
+        if u <= 0:
+            return 0.0
+        with self._lock:
+            self._refill()
+            now = self._clock()
+            self._prune_hist(now)
+            local = float(sum(w for _t, w in self._hist))
+            extra = u - local
+            if extra > 0:
+                self._tokens -= extra
+                self.calibrated_extra += extra
+                return extra
+        return 0.0
+
+    def stats(self) -> dict:
+        with self._lock:
+            self._refill()
+            return {"rate_per_s": round(self.rate, 2), "capacity": round(self.capacity, 1),
+                    "tokens": round(self._tokens, 1), "acquired": self.acquired,
+                    "weight_total": self.weight_total,
+                    "waited_s": round(self.waited_s, 2),
+                    "calibrated_extra": round(self.calibrated_extra, 1)}
+
+
+#: 进程级单例（**同一进程内所有 HttpClient 共用**：限频是按 IP 算的，不是按客户端实例）
+_BUCKET = WeightBucket()
+
+
+def bucket() -> WeightBucket:
+    """进程级令牌桶（回归/基准可替换 `_BUCKET`）。"""
+    return _BUCKET
+
+
+
 class CryptoSourceError(RuntimeError):
     """取数失败（含超预算、取不满、业务错误码）。"""
 
@@ -178,6 +481,16 @@ def raw_state() -> dict:
 def _raw_log(msg: str) -> None:
     """原始层告警的日志汇（**缩进在这里**；见 `_原始层助手._print_log` 的说明）。"""
     print("  " + msg, flush=True)
+
+
+def _throttle_log(msg: str) -> None:
+    """节流/封禁告警 → **stderr**（`--json` 时 stdout 只许有 envelope，见 CLI 接口规范 §1）。
+
+    ⚠️ 刻意不复用 `_raw_log`：那条既有路径打的是 **stdout**（历史行为，本次不动它），
+    而"命中 429/418 全局退避"恰恰是**可能在 `--json` 轮次里发生**的事件 ——
+    打到 stdout 会把机器接口的 envelope 弄脏（下游 json.loads 直接失败）。
+    """
+    print("  " + msg, file=_sys.stderr, flush=True)
 
 
 def _raw_on() -> bool:
@@ -282,7 +595,8 @@ class HttpClient:
                  backoff: Iterable[float] = DEFAULT_BACKOFF,
                  budget_s: float = DEFAULT_BUDGET_S, pause: float = 0.0,
                  proxy: str | None = None,
-                 raw_domain: str = "", raw_date: str = ""):
+                 raw_domain: str = "", raw_date: str = "",
+                 throttle: bool | None = None, bucket=None):
         self.timeout = float(timeout)
         self.retry = int(retry)
         self.backoff = tuple(backoff)
@@ -294,6 +608,13 @@ class HttpClient:
         self._deadline = time.monotonic() + self.budget_s
         self.calls = 0                                  # 供测试断言"调用次数有界"
         self.proxy = resolve_proxy() if proxy is None else proxy
+        # ── 自我节流（2026-10-20，见模块头「weight 令牌桶」）─────────────────────
+        # `throttle=None` ⇒ 看环境开关（缺省 **开**）。关掉只给离线基准/桩用。
+        self.throttle = throttle_enabled() if throttle is None else bool(throttle)
+        self._bucket = bucket if bucket is not None else _BUCKET
+        self.weight_used = 0                            # 本实例累计记账的 weight
+        self.throttle_waited_s = 0.0                    # 本实例因令牌桶等待的秒数
+        self.bans = 0                                   # 本实例命中封禁次数（可观测）
         # ── 原始层（2026-10-13 老板指示）：**源原样字节**先落盘再进 lake ──────────
         # 挂在请求层是刻意的：每个端点的每次请求都自动覆盖，业务侧零改动、不会漏。
         # ⚠️ 落盘失败**不阻断取数**（原始层是新增要求，不该拖垮生产链路）；
@@ -351,35 +672,119 @@ class HttpClient:
 
         成功时**先把响应原始字节交给原始层**（`_raw_land`），再返回解析结果 ——
         原始层是"每个请求都落"，挂在这里业务侧零改动、也不会漏。
+
+        🔴 2026-10-20 内置三道**自我节流**（口径见模块头「weight 令牌桶」一节）：
+          ① `_wait_ban()` —— IP 级封禁（**跨进程共享**）未解封前不发请求；
+          ② `WeightBucket.acquire(weight)` —— 按端点真实 weight 取令牌（等不起 ⇒ 预算错）；
+          ③ `X-MBX-USED-WEIGHT-1M` 校准 + 429/418 解析 `banned until` 登记全局退避。
+        命中封禁**不消耗重试次数**：IP 级状态不是"这次请求错了"，耗重试只会让下一个 unit
+        白挨一次失败（实测 8 路事故里 8 个 worker 全记 rc=1 就是这么来的）。
         """
         last: Exception | None = None
-        for attempt in range(self.retry + 1):
+        attempt = 0
+        ban_waits = 0
+        while attempt <= self.retry:
             left = self._left()
             if left <= 0:
                 raise CryptoBudgetError(
                     f"取数超预算（{self.budget_s:.0f}s）：{label or url}"
                     + (f"（最后一次错误：{last}）" if last else ""))
+            # ① 全局封禁：到点前一律不发请求（`)` 里可能把预算等穿 ⇒ 直接转 defer）
+            self._wait_ban(label)
+            # ② 令牌桶：按端点 weight 记账（多路并行时不会叠着把 IP 打爆）
+            w = binance_weight(url, params)
+            if self.throttle:
+                self.throttle_waited_s += self._bucket.acquire(w, deadline=self._deadline)
+                self.weight_used += w
             if self.pause > 0:
                 time.sleep(self.pause)
             self.calls += 1
             try:
                 r = self._s.get(url, params=params, timeout=self.timeout)
-                if r.status_code == 200:
-                    self._raw_land(url, params, r)      # 原始层：源原样字节入缓冲
-                    return r.json()
-                # 429/5xx 瞬态；其余（400/404 等）是请求本身的问题，重试无益
-                if r.status_code == 429 or 500 <= r.status_code < 600:
-                    last = CryptoSourceError(f"HTTP {r.status_code}: {r.text[:160]}")
-                else:
-                    raise CryptoSourceError(
-                        f"{label or url} 返回 HTTP {r.status_code}：{r.text[:200]}")
-            except CryptoSourceError:
-                raise
             except requests.RequestException as e:       # 连接/超时 → 瞬态
                 last = e
-            if attempt < self.retry:
-                time.sleep(min(self.backoff[attempt], max(0.0, self._left())))
+                attempt += 1
+                if attempt <= self.retry:
+                    time.sleep(min(self.backoff[min(attempt - 1, len(self.backoff) - 1)],
+                                   max(0.0, self._left())))
+                continue
+            # ③ 服务端用量校准（418/429 也带这个头 ⇒ 先校准再判状态）
+            if self.throttle:
+                self._note_weight(r)
+            if r.status_code == 200:
+                self._raw_land(url, params, r)      # 原始层：源原样字节入缓冲
+                return r.json()
+            if self._is_ban(r):
+                ban_waits += 1
+                self.bans += 1
+                self._register_ban(r, label)
+                if ban_waits > BAN_MAX_WAITS:
+                    raise CryptoSourceError(
+                        f"{label or url} 连续 {ban_waits} 次命中限流封禁（已登记解封时刻）"
+                        f"—— 本轮不再重试（请降到 1 路并发/走 --source vision）")
+                continue                            # **不**消耗重试次数
+            # 429/5xx 之外的 5xx 才是"真瞬态"；其余（400/404 等）是请求本身的问题
+            if 500 <= r.status_code < 600:
+                last = CryptoSourceError(f"HTTP {r.status_code}: {r.text[:160]}")
+                attempt += 1
+                if attempt <= self.retry:
+                    time.sleep(min(self.backoff[min(attempt - 1, len(self.backoff) - 1)],
+                                   max(0.0, self._left())))
+                continue
+            raise CryptoSourceError(
+                f"{label or url} 返回 HTTP {r.status_code}：{r.text[:200]}")
         raise CryptoSourceError(f"{label or url} 重试 {self.retry} 次仍失败：{last}")
+
+    # -- 自我节流的小件 -----------------------------------------------------------------
+    @staticmethod
+    def _is_ban(r) -> bool:
+        """429 / 418 / 响应体带 `code=-1003` ⇒ 都按"限流封禁"处理。"""
+        if r.status_code in (418, 429):
+            return True
+        return "-1003" in (getattr(r, "text", "") or "")
+
+    def _note_weight(self, r) -> None:
+        """响应头 `X-MBX-USED-WEIGHT-1M`（ms 版是 `-1M`，另有按秒的 `X-MBX-USED-WEIGHT`）。"""
+        h = getattr(r, "headers", None) or {}
+        try:
+            used = h.get("X-MBX-USED-WEIGHT-1M") or h.get("x-mbx-used-weight-1m")
+        except AttributeError:
+            used = None
+        if used:
+            self._bucket.note_server_used(used)
+
+    def _register_ban(self, r, label: str) -> int:
+        """解析并登记解封时刻（解析不出 ⇒ 保守退避 `BAN_DEFAULT_S`）。返回 until_ms。"""
+        until = parse_ban_until_ms(getattr(r, "text", "") or "",
+                                   getattr(r, "headers", None) or {})
+        if not until:
+            until = int(time.time() * 1000) + int(BAN_DEFAULT_S * 1000)
+        set_ban(until, why=f"{label or ''} HTTP {r.status_code}")
+        rem = max(0.0, (until - time.time() * 1000) / 1000.0)
+        _throttle_log(f"⛔ 命中限流封禁（{label or '?'} HTTP {r.status_code}）："
+                      f"服务端解封还有 {rem:.0f}s ⇒ 全局退避（同机所有进程共享），不消耗重试次数")
+        return until
+
+    def _wait_ban(self, label: str = "") -> None:
+        """等封禁解除；剩余封禁**超出本轮预算** ⇒ 抛 `CryptoBudgetError`（本轮不做，下轮续）。"""
+        rem = ban_remaining_s()
+        if rem <= 0:
+            return
+        left = self._left()
+        # 等不起（超出预算或超出单次等待硬上限）⇒ 立刻转 defer，别把一轮挂死在等封禁上
+        if rem > BAN_WAIT_MAX_S or rem > left:
+            raise CryptoBudgetError(
+                f"IP 处于限流封禁中还有 {rem:.0f}s（本轮预算剩 {max(0.0, left):.0f}s、"
+                f"单次等待上限 {BAN_WAIT_MAX_S:.0f}s）⇒ 本轮不发请求（下轮续；这不是失败）："
+                f"{label or ''}")
+        _throttle_log(f"⏳ 等限流解封 {rem:.0f}s 后再发请求（{label or ''}）")
+        t0 = time.monotonic()
+        while True:
+            rem = ban_remaining_s()
+            if rem <= 0:
+                break
+            time.sleep(min(2.0, rem))
+        self.throttle_waited_s += time.monotonic() - t0
 
     def _raw_land(self, url: str, params: dict | None, r) -> None:
         """把**源返回的原始字节**暂存进缓冲（真正的落盘在 `_raw_scope` 退出时）。
@@ -1157,7 +1562,7 @@ class RawReplayClient:
 
     # -- 与 HttpClient 同形的小接口（落地层的预算闸/日志会用到）------------------------
     def left(self) -> float:
-        """本窗口还剩多少秒；**没设预算时返回 `inf`**（`_budget_gate` 永不停手）。
+        r"""本窗口还剩多少秒；**没设预算时返回 `inf`**（`_budget_gate` 永不停手）。
 
         🔴 **2026-10-19 加（两阶段的实测教训，别改回 `inf`）**：`--from-raw` 刚接进
         「加密机械」时（`日更机械.py` c1b）用的是恒 `inf` ⇒ 主循环**没有停手点** ——
@@ -1186,6 +1591,39 @@ class RawReplayClient:
         return {"domain": self.domain, "calls": self.calls, "served": self.served,
                 "idents": len(self._files), "missing": len(self.missing),
                 "missing_detail": self.missing[:20]}
+
+    def unit_windows(self, ident: str, params: dict | None = None) -> list:
+        """原始层里该 `ident` **记录过的请求单元窗口** `[(start_ms, end_ms)]`（升序）。
+
+        🔴 为什么要有它（2026-10-20 加，规格书 §3.1）：`--from-raw` 原来"调用方给什么窗口
+        就按什么窗口回放"，而原始层里**每个标的的 cover 各不相同**（同一份文件会被后来的
+        写入覆盖；粒度也不一致：逐日 / 5 天以上宽段 / 静态站月度 CSV）⇒ 用一个**整年窗口**
+        去回放一个只有 100 天 cover 的标的，会被 `_assert_window` **整段 fail-closed 拒掉**，
+        已经落好的那 100 天**一行都灌不进去**。
+        这个接口把"原始层真记录过的请求窗口"读出来，让落地侧按它们切段（见
+        `加密日更.raw_replay_units`）。
+
+        口径：**同一 `endTime` 的各页 = 一次请求单元** —— 宽段请求会翻多页，页间
+        `startTime` 逐页递进、`endTime` 恒定 ⇒ 单元窗口 = (最小 startTime, 该 endTime)。
+        `partial` 标记的页**不算**（半截文件回放不出完整窗口，宁可报缺）。
+
+        `params` 只用来定位日目录（取 `startTime` 所在日，与 `_candidate_days` 同语义）——
+        调用方传 `{"startTime": <窗口起点的毫秒>}` 即可。
+        """
+        pages = self._files_of(ident, dict(params or {}))
+        grp: dict = {}
+        for pg in pages:
+            if pg.params.get("_partial"):
+                continue
+            try:
+                s = int(pg.params.get("startTime"))
+                e = int(pg.params.get("endTime"))
+            except (TypeError, ValueError):
+                continue
+            if not e:
+                continue
+            grp[e] = min(s, grp.get(e, s))
+        return sorted((s, e) for e, s in grp.items())
 
     # -- 定位 ------------------------------------------------------------------------
     def _all_days(self) -> list:

@@ -1095,12 +1095,33 @@ def self_test() -> int:
 
 
 # ---------------------------------------------------------------- CLI
+#: 子命令单一来源（`help --json` 与门禁 F13 判据都读它；与下面 `add_parser` 的九个子解析器一一对应）
+SUBCOMMANDS = (
+    ("ingest", "采集（DSH 轨迹 / PS 历史；--source/--since/--full/--dry-run）"),
+    ("list", "列出操作（--days/--source/--tool/--errors/--limit）"),
+    ("stats", "汇总（--days）"),
+    ("run", "包装任意命令并记账"),
+    ("sessions", "会话清单（归档资产；--days/--limit/--preset）"),
+    ("show", "看某段会话（归档；<sid> --head N）"),
+    ("分析", "四维度复盘（自我优化）"),
+    ("索引", "只重建索引"),
+    ("hook", "计划任务（install|status|uninstall|remove；--every）"),
+)
+
+
 def main() -> int:
     for s in (sys.stdout, sys.stderr):
         try:
             s.reconfigure(encoding="utf-8", errors="replace")
         except Exception:                                             # noqa: BLE001
             pass
+    # `help --json` 必须在 argparse **之前**拦：argparse 会把 `help` 当未知子命令（rc=2），
+    # 机器侧就枚举不到子命令了（门禁 F13；envelope 与 `md_tools help --json` 同构）。
+    _argv = sys.argv[1:]
+    if _argv and _argv[0] == "help" and "--json" in _argv[1:]:
+        from _cli import emit_subcommands_json                        # noqa: PLC0415
+        emit_subcommands_json("回看", SUBCOMMANDS)
+        return 0
     ap = argparse.ArgumentParser(description="回看（DSH 会话归档 + 操作台账 + 四维度复盘）")
     sub = ap.add_subparsers(dest="sub")
 

@@ -6,6 +6,9 @@
 >
 > **接口契约**（envelope `schema=1` / 退出码 `0/1/2/3` / 未知参数 fail-fast / 子命令级 `--help`）
 > 正本 → `.agents/docs/CLI接口规范.md`。
+> 🆕 **机器可枚举子命令（2026-10-20）**：`md_tools help --json` → envelope `data.commands=[{name,summary}]`
+> （子命令清单的**单一来源** = `main.rs::SUBCOMMANDS`，usage 首行由它派生；Rust 单测钉住，
+> 门禁「CLI 契约」域 F8 判「分派臂 ↔ 登记表」双向一致）。人读输出仍是 usage 全文，**逐字节不变**。
 > **各域用法** → 技能：`data-cli`（数据层）/ `alpha-cli`（因子）/ `backup-cli`（备份）/
 > `investment-desk`（知识库 `kb`）/ `crypto-cli`（加密）/ `pool-cli`（股票池）/ `log-cli`（日志）。
 > **四环怎么跑**（**2026-10-20 起本节即正本**：原 `.agents\docs\Rust工作流与分层.md` 已并入本文并退役）：

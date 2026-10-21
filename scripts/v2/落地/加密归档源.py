@@ -8,6 +8,10 @@ r"""加密归档源落地（Binance 官方公共数据归档 data.binance.vision
     数据集                    归档路径                                              落到哪
     metrics（统计族 5 分钟）  futures/um/**daily**/metrics/<SYM>/<SYM>-metrics-<D>.zip    新表 metrics_5m
     fundingRate（资金费）     futures/um/**monthly**/fundingRate/<SYM>/<SYM>-fundingRate-<YYYY-MM>.zip  既有表 funding（只补缺口）
+    markPriceKlines（标记价）  futures/um/**monthly**/markPriceKlines/<SYM>/**1h**/<SYM>-1h-<YYYY-MM>.zip
+                                                                                        既有表 funding 的 **mark_price**（只补无效值）
+    ⚠️ 第三样是 2026-10-20 新增（缺陷起因见「mark_price」段）：归档 `fundingRate` **不含标记价**、
+       REST 对 **2023 及更早**也不给 ⇒ 47% 的资金费行引擎不可用，回测里那段成本被静默按 0 计。
 
 为什么要接（源侧事实，详见 `.agents\docs\加密域数据源与完整性.md`）
 ------------------------------------------------------------------
@@ -109,6 +113,9 @@ r"""加密归档源落地（Binance 官方公共数据归档 data.binance.vision
     %PY% scripts\v2\落地\加密归档源.py --datasets metrics --symbols "BTCUSDT,ETHUSDT" --start 2026-10-01
     %PY% scripts\v2\落地\加密归档源.py --datasets metrics --symbols all --start 2025-01-01 --limit 200
     %PY% scripts\v2\落地\加密归档源.py --datasets funding --symbols all --start 2020-01 --end 2021-12
+    %PY% scripts\v2\落地\加密归档源.py --datasets mark_price                      # 补资金费标记价（数据即状态，补完 0 文件）
+    %PY% scripts\v2\落地\加密归档源.py --datasets mark_price --limit 250         # 分批（每轮退出即释放写锁）
+    %PY% scripts\v2\落地\加密归档源.py --datasets mark_price --force             # 账本已 ok 的 (符号,月) 也重做
     %PY% scripts\v2\落地\加密归档源.py --self-test                  # 判据自证（不联网不连库）
     %PY% scripts\v2\落地\加密归档源.py --source-check --sample 10  # **D2**：账本 ↔ S3 归档清单对拍（只列举，不下载）
     %PY% scripts\v2\落地\加密归档源.py --json                       # 机器接口（envelope schema=1）
@@ -157,7 +164,7 @@ import _cryptosrc as CS                                                  # noqa:
 _KNOWN_FLAGS = (
     "--dry-run", "--json", "--help", "--self-test",
     "--symbols", "--datasets", "--start", "--end",
-    "--budget", "--pause", "--limit",
+    "--budget", "--pause", "--limit", "--force",
     "--source-check", "--sample", "--compare-symbols",
 )
 
@@ -171,10 +178,14 @@ S3_LIST = "https://s3-ap-northeast-1.amazonaws.com/data.binance.vision"
 _S3_KV = "{http://s3.amazonaws.com/doc/2006-03-01/}"
 #: S3 每页上限（实测 1000；**不翻页会静默截断** ⇒ 见 `s3_list_prefix` 的红字）
 S3_PAGE_ITEMS = 1000
-#: D2 数据集 → S3 前缀段（daily metrics / monthly fundingRate）
+#: D2 数据集 → S3 前缀段（daily metrics / monthly fundingRate / monthly markPriceKlines）
 ARCHIVE_SET = {
     "metrics": ("daily", "metrics"),
     "funding": ("monthly", "fundingRate"),
+    # ⚠️ mark_price 的 S3 路径**多一层周期间隔段**（`<SYM>/<interval>/<file>.zip`），
+    #    与上面两个不同形 ⇒ `--source-check`（"数据集前缀 + 符号"两段列举）**不支持它**：
+    #    main() 里显式 bad_args 拒绝，别让它静默按错误前缀跑出一份假清单（2026-10-20）。
+    "mark_price": ("monthly", "markPriceKlines"),
 }
 
 
@@ -194,6 +205,12 @@ METRICS_SRC = ("create_time", "symbol", "sum_open_interest", "sum_open_interest_
                "count_long_short_ratio", "sum_taker_long_short_vol_ratio")
 #: fundingRate 归档 CSV 的列（同上，按列名）
 FUNDING_SRC = ("calc_time", "funding_interval_hours", "last_funding_rate")
+#: markPriceKlines 归档 CSV 的列（同上，按列名）。归档 K 线是**12 列**标准形
+#: （`open_time,open,high,low,close,volume,close_time,quote_volume,count,`
+#:  `taker_buy_volume,taker_buy_quote_volume,ignore`）；本模块只用 **`open_time` + `open`**：
+#: 资金费结算时刻**落在整点**（00/04/08/12/16/20 UTC），而资金费按**标记价**的名义额计费
+#: ⇒ 「结算时刻所在整点 1h K 线的 `open`」就是那一刻的标记价（对拍证据见模块头）。
+MARK_PRICE_SRC = ("open_time", "open")
 
 #: 落表列（顺序必须与 DDL 一致 —— `INSERT INTO t SELECT * FROM df` 按列序）
 METRICS_COLS = ("symbol", "period", "ts", "sum_open_interest", "sum_open_interest_value",
@@ -211,12 +228,27 @@ SOURCE_FUNDING = "binance-vision"
 #: 账本 dataset 名（**故意与 REST 路径分开**，见模块头「写库纪律」）
 DATASET_METRICS = "metrics_5m"
 DATASET_FUNDING = "funding_archive"
+#: mark_price 的账本（`period='1M'`，`trade_date` = 该月 1 日）。
+#: ⚠️ **不写进 `dataset='funding'`**：那条账本是 REST 每日粒度、`加密日更.py` 按它决定
+#: 要不要重取某日；塞一条月粒度行进去会把那天的"该取"判成"取过了"。
+DATASET_MARK_PRICE = "mark_price_archive"
 
 #: 归档物理起点（本机列举实测）：metrics 最早 2020-09-01、fundingRate 最早 2020-01。
 #: ⚠️ 实测**逐符号不同**（ETHUSDT metrics 起 2021-12-01）⇒ 这两个常量只用来**夹窗口下界**，
 #: 不能用它推断"某符号该有文件"。
 METRICS_FLOOR = _date(2020, 9, 1)
 FUNDING_FLOOR = _date(2020, 1, 1)
+#: markPriceKlines 归档起点（本机 S3 列举实测 2026-10-20）：
+#: monthly 最早 **2020-01**、daily 最早 **2019-12-23** ⇒ **2019-12-23 之前的标记价源侧没有**。
+#: funding 表最早的数据是 2019-09-10 ⇒ 那 3 个月的标记价**物理不可补**（登记进 docs，
+#: 不假造），且它们远早于本库 bars 覆盖窗（1d 起点中位 2024-12-27）⇒ 不影响可回测区间。
+MARK_PRICE_FLOOR = _date(2020, 1, 1)
+#: 标记价 K 线的周期间隔。**必须 1h**：资金费结算间隔实测有 **1/4/8 小时**三档，
+#: 1h 是唯一能同时对齐这三种时刻的公共粒度；更大的间隔（4h/8h）会漏掉 1h/4h 合约的结算点。
+MARK_PRICE_INTERVAL = "1h"
+#: 上一档的**小时数**（`MARK_PRICE_INTERVAL` 的数值形式；无表头文件的结构不变量要用它算
+#: `close_time - open_time`）。两者必须自洽 —— 自检里有判据钉住。
+MARK_PRICE_INTERVAL_H = 1
 
 #: daily 文件的发布滞后（本机实测 2026-10-15 时 10-14 仍 404、10-13 可用）。
 #: 窗口上界 = 今天 − TAIL_LAG_DAYS；**尾部 404 记 partial（下轮重试）而不是失败**。
@@ -230,7 +262,7 @@ DEFAULT_BUDGET_S = 900.0
 DEFAULT_METRICS_DAYS = 7
 DEFAULT_FUNDING_MONTHS = 2
 
-ALL_DATASETS = ("metrics", "funding")
+ALL_DATASETS = ("metrics", "funding", "mark_price")
 
 MAX_SYMBOL_LEN = 30
 _SYMBOL_RE = re.compile(r"^[A-Z0-9_]{2,%d}$" % MAX_SYMBOL_LEN)
@@ -597,8 +629,21 @@ def parse_funding_csv(text: str, *, symbol: str, month: _date) -> tuple[list[tup
 
 # ---------------------------------------------------------------- 计划（纯函数，自检主对象）
 
+def quota_stop(files_left) -> bool:
+    """`--limit` 的额度是否**真的**用尽 —— 唯一判据是 `files_left <= 0`；`None` = 不限量。
+
+    🔴 **为什么必须有这个纯函数**（2026-10-20 对抗式复核抓到的既有缺陷，真丢过数据的形状）：
+    旧写法把"**本单元（日/月）没有待办**"（`todo` 为空）也当成"额度用尽"并 `break` ——
+    而 `days`/`months` 都是**降序**，最新那天/那月常常刚好已经没有待办 ⇒ **一遇到空单元就整段停手**，
+    后面所有真缺口**永远轮不到**。实测后果：metrics **2026-10-12 还缺 387 个 (符号,日)**没取，
+    而每轮 c3 都报"--limit 已用尽 / 文件 0"；统计族是交易所**只留 30 天**的 ⇒ 第二天就永久滑出默认窗。
+    ⇒ 判"停手"只认额度，且必须在**取数之后**再判；空单元一律 `continue`。
+    """
+    return files_left is not None and files_left <= 0
+
+
 def take_files_left(unit_syms: list, left) -> tuple[list, int]:
-    """`--limit` 的切片（**纯函数**）：`(本轮要做的符号, 剩余额度)`。
+    """`--limit` 的切片（**纯函数**）：`(本轮要做的符号, 当前额度)`。
 
     `left is None` ⇒ 不限（原样返回）；`left <= 0` ⇒ 一个都不做（返回空 + 0）。
     ⚠️ 额度**每个数据集各算一份**（见 main 里的注释与模块头用法）：全局共享会让前一个
@@ -807,6 +852,26 @@ def logged_keys(con, dataset: str, lo: _date, hi: _date, *, period: str) -> set:
     rows = con.execute(
         "SELECT symbol, trade_date FROM import_log WHERE dataset=? AND period=? AND status='ok' "
         "AND trade_date >= ? AND trade_date <= ?", [dataset, period, lo, hi]).fetchall()
+    return {(r[0], r[1]) for r in rows}
+
+
+def recently_attempted(con, dataset: str, lo: _date, hi: _date, *, period: str,
+                       days: int = 7) -> set:
+    """近期**试过但没成**（`status='partial'`）的 `(symbol, 单元起点)` —— 用于**避免空转**。
+
+    🔴 为什么需要它（2026-10-20 自己引入后实测发现）：
+    `land_mark_price_month` 会把"归档下到但仍有残余坏行"的符号记成 `partial`
+    （为了**可重试、可见**）。但 `partial` 不属于"完成" ⇒ 下一轮又排进待办 ⇒
+    少数几对**源侧确实没有**的（如 XMRUSDT 2020-01：monthly 与 daily 归档都 404）
+    会**每轮重复下载、挤占 `--limit` 额度**，把真正待补的月份饿在后面（实测 2025-11 连跑两轮、
+    `补上 0`）。故：`partial` 的单元在 `days` 天内**不再自动排入**（仍可由 `--force` 强做），
+    既不空转也不永久放弃。
+    """
+    rows = con.execute(
+        "SELECT symbol, trade_date FROM import_log WHERE dataset=? AND period=? "
+        "AND status='partial' AND trade_date >= ? AND trade_date <= ? "
+        "AND created_at >= ?", [dataset, period, lo, hi,
+                                datetime.now() - timedelta(days=int(days))]).fetchall()
     return {(r[0], r[1]) for r in rows}
 
 
@@ -1111,6 +1176,396 @@ def land_funding_month(con, http, month: _date, symbols: list, *,
     elapsed = int((time.time() - t0) * 1000)
     if write and con is not None:
         mark_units(con, DATASET_FUNDING, "1M", month, marks, elapsed)
+    return stat, marks
+
+
+# ---------------------------------------------------------------- mark_price（标记价补齐）
+#
+# 2026-10-20 新增（生产模式反馈「资金费率数据仍然有很大缺漏」→ 开发模式定位并修）。
+#
+# 🔴 病根**不是"没有资金费行"**，而是"**有行但标记价无效**"⇒ 引擎 `load_funding` fail-closed 丢行：
+#    · 归档 `fundingRate` CSV **只有 3 列**（`calc_time,funding_interval_hours,last_funding_rate`）
+#      ⇒ 由 `binance-vision` 补进来的行天然 `mark_price IS NULL`（实测 **691,724 行**）；
+#    · REST `/fapi/v1/fundingRate` 对 **2023 及更早** 返回 `markPrice: ""`（2026-10-20 实测：
+#      2022-01-01/2023-06-01 为空、2024-01-01/2025-06-01 有值）⇒ 落到库里是 **0.0**（342,890 行）。
+#    ⇒ 全库 **47.2%** 的资金费行引擎不可用；**可回测窗内**（每符号 1d bars 起点之后）同样是 47.2%
+#      （实测 1,030,180 / 2,182,651 行）—— 而 bars 窗正是回测真正消费的那段。
+#
+# 修复通路 = 归档 `markPriceKlines/<SYM>/<interval>/`（**REST 拿不到的那段它有**）：
+#    · 用 **1h** 间隔：资金费结算间隔实测有 **1/4/8 小时**三档，1h 是唯一能对齐这三档的公共粒度；
+#    · 结算时刻都在**整点**（00/04/08/12/16/20 UTC）⇒ 该整点 1h K 线的 **`open`** 就是结算那一刻的标记价；
+#    · **对拍证据**（本机 2026-10-20，REST 有 markPrice 的区间 4000 条逐条比）：
+#      中位相对差 **0.000e+00**、p99 **1.56e-04**、最大 **1.72e-04** ⇒ 与 REST 同一序列（差在两位源舍入）。
+#    · 覆盖起点：monthly **2020-01**、daily 2019-12-23（实测列举）⇒ **2019-12-23 之前的标记价源侧没有**
+#      （funding 最早 2019-09-10，那 3 个月物理不可补，如实留空、不假造）。
+#
+# 口径边界（写进 docs，别在消费侧猜）：
+#    标记价**只影响资金费的金额量级**（`payment = size × mark_price × rate`），不影响方向与覆盖；
+#    归档值就是交易所当时的标记价，**不是**任何"用收盘价顶替"的推定值 —— 本数据集补的就是真值。
+
+def mark_price_zip_name(sym: str, month: _date) -> str:
+    """`BTCUSDT-1h-2026-09.zip`（**间隔段在文件名里**，与 klines/metrics 的命名不同形）。"""
+    s = norm_symbol(sym)
+    return f"{s}-{MARK_PRICE_INTERVAL}-{month:%Y-%m}.zip"
+
+
+def mark_price_csv_name(sym: str, month: _date) -> str:
+    """zip **内层**成员名 = 同名的 `.csv`（实测）。"""
+    return mark_price_zip_name(sym, month)[:-4] + ".csv"
+
+
+def mark_price_url(sym: str, month: _date) -> str:
+    """`…/futures/um/monthly/markPriceKlines/<SYM>/<interval>/<file>.zip`。
+
+    ⚠️ 比 metrics/fundingRate 的 URL **多一层周期间隔目录** —— 这也是
+    `--source-check` 不支持本数据集的原因（见 `ARCHIVE_SET` 的注释）。
+    """
+    s = norm_symbol(sym)
+    return (f"{ARCHIVE_BASE}/monthly/markPriceKlines/{s}/{MARK_PRICE_INTERVAL}/"
+            f"{mark_price_zip_name(s, month)}")
+
+
+def _ms_to_utc_hour(ms) -> datetime:
+    """epoch **毫秒** → UTC naive 时间，并**截到整点**。
+
+    为什么要截：归档 K 线的 `open_time` 是整点毫秒（实测），但库里 `funding_time` 带毫秒噪声
+    （源侧 `fundingTime` 尾数有 `001`~`012` ms）⇒ 对不上就只能靠"截到同一小时"来 join。
+    """
+    return (datetime(1970, 1, 1) + timedelta(milliseconds=int(ms))).replace(
+        minute=0, second=0, microsecond=0)
+
+
+def _looks_like_epoch_ms(s: str) -> bool:
+    """首字段像不像 epoch 毫秒（判断该 CSV **有没有表头**）。"""
+    try:
+        v = int(float(str(s).strip()))
+    except (TypeError, ValueError):
+        return False
+    return 1_000_000_000_000 <= v <= 4_000_000_000_000     # 2001-09 ~ 2096 年
+
+
+def _headerless_mark_cols(rows: list[list[str]], month: _date) -> dict:
+    """**无表头**归档 K 线的列索引 —— 按标准 12 列布局，并用结构不变量兜底。
+
+    🔴 为什么必须有一条不变量（2026-10-20 实测踩到）：源侧 **2022 及更早**的
+    `markPriceKlines` CSV **首行就是数据、没有表头**（2020-01/2020-06/2021-01/2022-01 实测，
+    2023-01 起才有表头）。没有表头就只能按位置解析 —— 而"按位置解析"正是本仓
+    `_require_cols` 明令禁止的那种**静默错位**（源侧一加列，`open` 就会读到 `close`）。
+    所以这里不盲信位置：用 `close_time - open_time == 周期毫秒 - 1`（1h ⇒ 3599999）
+    + 整点对齐 + 12 列 三条**结构不变量**验证布局，任一条不成立就**拒**（宁可失败也不写错值）。
+    """
+    if not rows:
+        raise ArchiveParseError("markPriceKlines 无表头且 0 行 —— 判异常（不当作成功）")
+    first = rows[0]
+    if len(first) != 12:
+        raise ArchiveParseError(
+            f"markPriceKlines 无表头、列数 {len(first)}≠12 —— 版本变了，拒绝按位置解析")
+    span = MARK_PRICE_INTERVAL_H * 3600 * 1000 - 1
+    try:
+        o, c = int(float(first[0])), int(float(first[6]))
+    except (TypeError, ValueError) as e:
+        raise ArchiveParseError(f"markPriceKlines 无表头且 open_time/close_time 不是数：{first[:7]}") from e
+    if c - o != span:
+        raise ArchiveParseError(
+            f"markPriceKlines 无表头：close_time-open_time = {c - o}（期望 {span}）"
+            f" —— 布局与 1h 标准形不符，拒绝按位置解析")
+    if o % (MARK_PRICE_INTERVAL_H * 3600 * 1000) != 0:
+        raise ArchiveParseError(
+            f"markPriceKlines 无表头：open_time {o} 不在整点（1h K 线必须整点）—— 拒绝")
+    return {"open_time": 0, "open": 1}
+
+
+def parse_mark_price_csv(text: str, *, symbol: str, month: _date) -> tuple[list[tuple], int, int]:
+    """归档 markPriceKlines CSV → `[(symbol, ts_hour, mark_price), …]` + `(去重条数, 丢弃条数)`。
+
+    判据（错一条都会静默污染费用）：
+      · **表头可有可无**：2022 及更早的源侧文件无表头（实测），有则按**列名**取
+        `open_time`/`open`，无则按标准 12 列布局 + 结构不变量（见 `_headerless_mark_cols`）；
+      · `open_time` 必须落在本文件所属月份内（文件与月份错位 ⇒ 拒，不是"警告后照写"）；
+      · `open` 必须是**正**有限数（标记价 <=0 无意义；归档实测没有 0，但仍按拒处理并计数）；
+      · 同一小时只能有一条（`_dedupe` 会在"键同值不同"时拒 —— 那是自相矛盾的数据）。
+    """
+    hdr, body = _csv_table(text)
+    if _looks_like_epoch_ms(hdr[0]):
+        body = [hdr] + body
+        cols = _headerless_mark_cols(body, month)
+        i_t, i_open, ncol = cols["open_time"], cols["open"], 12
+    else:
+        idx = _require_cols(hdr, MARK_PRICE_SRC, "markPriceKlines")
+        i_t, i_open, ncol = idx["open_time"], idx["open"], None
+    if not body:
+        raise ArchiveParseError("markPriceKlines CSV 只有表头、0 数据行 —— 判异常（不当作成功）")
+    sym = norm_symbol(symbol)
+    out: list[tuple] = []
+    bad = 0
+    for r in body:
+        if ncol is not None and len(r) != ncol:
+            raise ArchiveParseError(f"markPriceKlines 数据行列数 {len(r)}≠{ncol}：{r[:4]}")
+        raw_t = r[i_t]
+        try:
+            t = int(float(raw_t))
+        except (TypeError, ValueError) as e:
+            raise ArchiveParseError(f"open_time 不是 epoch 毫秒：{raw_t!r}") from e
+        ts = _ms_to_utc_hour(t)
+        if ts.year != month.year or ts.month != month.month:
+            raise ArchiveParseError(
+                f"open_time {ts} 不在 {month:%Y-%m} 内 —— 文件与月份错位，拒绝入库")
+        mp = _fnum(r[i_open], "open")
+        if mp <= 0:
+            bad += 1
+            continue
+        out.append((sym, ts, mp))
+    uniq, dup = _dedupe(out, 1, "markPriceKlines")
+    if not uniq:
+        raise ArchiveParseError("markPriceKlines 去重后 0 行 —— 判异常（不当作成功）")
+    return uniq, dup, bad
+
+
+def mark_price_pending(con, *, lo: _date | None = None, hi: _date | None = None,
+                       symbols: list | None = None) -> list[tuple]:
+    """库里**标记价无效**的 `(symbol, 月首日, 坏行数)` —— 待办清单（**数据即状态**）。
+
+    🔴 为什么本数据集不像另两个那样按"日历 × 账本"规划：那两个的缺口是**时间**造成的
+    （某天没取过），而本数据集的缺口是**数据本身**造成的 —— 同一个月的 528 只里可能只有 3 只、
+    或某只只有 5 行需要补。按日历规划 = 为了 5 行去下 7,738 个文件；按数据规划，
+    **补干净之后下一轮 0 个文件**（可自证、可收敛，这是"越来越自动化"的前提）。
+    """
+    q = ["SELECT symbol, date_trunc('month', funding_time)::DATE AS ym, count(*) AS n",
+         "FROM funding",
+         "WHERE (mark_price IS NULL OR NOT isfinite(mark_price) OR mark_price <= 0)"]
+    args: list = []
+    if lo is not None:
+        q.append("AND funding_time >= ?")
+        args.append(datetime(lo.year, lo.month, 1))
+    if hi is not None:
+        # `hi` 是**含**的月份 ⇒ 上界 = 下月 1 日（**互斥**）。
+        # 🔴 别写 `+ timedelta(days=32)`：那会连下个月一起圈进来（2026-10-20 实测踩到，
+        #    `--end 2025-06-30` 把 7 月也补了）—— 补多不算错，但"窗口语义与参数不一致"
+        #    会让操作者以为只动了一个月。
+        nxt = datetime(hi.year + 1, 1, 1) if hi.month == 12 else datetime(hi.year, hi.month + 1, 1)
+        q.append("AND funding_time < ?")
+        args.append(nxt)
+    if symbols:
+        q.append("AND symbol IN (" + ",".join("?" * len(symbols)) + ")")
+        args.extend(symbols)
+    # 🔴 排序 = **月份倒序、符号正序**（2026-10-20 定）：近期月份才是回测真的消费的那段
+    #    （本库 1d bars 起点中位 2024-12），而 `--limit`/预算会截断 ⇒ 正序会让最有价值的部分
+    #    永远排在最后。长红风险：若预算每轮只够几个文件，"近期"永远补不完 —— 不会，因为
+    #    补干净的对数会从待办里消失（数据即状态），倒序只是让**先做的**更有价值。
+    q.append("GROUP BY 1,2 ORDER BY ym DESC, symbol")
+    return [(r[0], r[1], int(r[2])) for r in con.execute(" ".join(q), args).fetchall()]
+
+
+def fill_mark_price_rows(con, month: _date, rows: list) -> dict:
+    """把标记价补到**既有** funding 行上：**只改无效值，不新增行、不删行、不碰有效值**。
+
+    做法 = 一个月份一次事务：先物化"打完补丁的整月快照"（`_patched`），再删该批符号的整月、
+    整段回插。为什么不 `UPDATE … FROM`：DuckLake 的 UPDATE 支持面本仓**未经验证**，
+    而"删+整段回插"是 `加密日更.bulk_replace` 已经跑了上千次的既有原语（不新造机器）。
+
+    三道写后核对（对不上就 rollback + 抛错，**不许静默放过**）：
+      ① 该批符号的月内**行数前后相等**（不许凭空多/少行 —— 那意味着我们改的是别的行）；
+      ② 回插后"仍无效的行数"必须**等于补丁快照里的无效行数**（抓"静默不落库"）；
+      ③ 实际补上的行数必须**等于**补插前算出的可补行数（抓"补了一部分就停"）。
+    """
+    import pandas as pd
+    m0 = datetime(month.year, month.month, 1)
+    m1 = datetime(*month_end(month).timetuple()[:3])
+    out = {"staged": len(rows), "filled": 0, "still_bad": 0, "rows": 0, "no_match": 0}
+    if not rows:
+        return out
+    df = pd.DataFrame(rows, columns=["symbol", "ts", "mp"])
+    bad_pred = ("(f.mark_price IS NULL OR NOT isfinite(f.mark_price) OR f.mark_price <= 0)")
+    con.execute("BEGIN TRANSACTION")
+    try:
+        con.register("_mp", df)
+        try:
+            before_rows = con.execute(
+                "SELECT count(*) FROM funding WHERE funding_time >= ? AND funding_time < ? "
+                "AND symbol IN (SELECT DISTINCT symbol FROM _mp)", [m0, m1]).fetchone()[0]
+            bad_before = con.execute(
+                f"SELECT count(*) FROM funding f WHERE f.funding_time >= ? AND f.funding_time < ? "
+                f"AND f.symbol IN (SELECT DISTINCT symbol FROM _mp) AND {bad_pred}",
+                [m0, m1]).fetchone()[0]
+            expect_fill = con.execute(
+                f"SELECT count(*) FROM funding f JOIN _mp m ON f.symbol = m.symbol "
+                f"AND date_trunc('hour', f.funding_time) = m.ts "
+                f"WHERE f.funding_time >= ? AND f.funding_time < ? AND {bad_pred} "
+                f"AND f.symbol IN (SELECT DISTINCT symbol FROM _mp)", [m0, m1]).fetchone()[0]
+            con.execute(
+                "CREATE OR REPLACE TEMP TABLE _patched AS "
+                "SELECT f.symbol, f.funding_time, f.funding_rate, "
+                "  CASE WHEN " + bad_pred + " THEN m.mp ELSE f.mark_price END AS mark_price, "
+                "  f.source "
+                "FROM funding f LEFT JOIN _mp m ON f.symbol = m.symbol "
+                "  AND date_trunc('hour', f.funding_time) = m.ts "
+                "WHERE f.funding_time >= ? AND f.funding_time < ? "
+                "  AND f.symbol IN (SELECT DISTINCT symbol FROM _mp)", [m0, m1])
+            bad_after = con.execute(
+                "SELECT count(*) FROM _patched WHERE mark_price IS NULL "
+                "OR NOT isfinite(mark_price) OR mark_price <= 0").fetchone()[0]
+            n_patch = con.execute("SELECT count(*) FROM _patched").fetchone()[0]
+            # 🔴 **整月全表**行数（不只本批符号）：新增的一道"跨批误删"守卫。
+            # 2026-10-20 对抗式复核证伪过：把 DELETE 的 symbol 谓词拿掉（模拟将来有人改谓词），
+            # 原先三道核对**全过**，而全表 3→2 行、无告警 —— 因为三道都只数"本批符号本月"。
+            tot_before = con.execute(
+                "SELECT count(*) FROM funding WHERE funding_time >= ? AND funding_time < ?",
+                [m0, m1]).fetchone()[0]
+            con.execute(
+                "DELETE FROM funding WHERE funding_time >= ? AND funding_time < ? "
+                "AND symbol IN (SELECT DISTINCT symbol FROM _mp)", [m0, m1])
+            con.execute("INSERT INTO funding SELECT * FROM _patched")
+            after_rows = con.execute(
+                "SELECT count(*) FROM funding WHERE funding_time >= ? AND funding_time < ? "
+                "AND symbol IN (SELECT DISTINCT symbol FROM _mp)", [m0, m1]).fetchone()[0]
+            tot_after = con.execute(
+                "SELECT count(*) FROM funding WHERE funding_time >= ? AND funding_time < ?",
+                [m0, m1]).fetchone()[0]
+            left_bad = con.execute(
+                f"SELECT count(*) FROM funding f WHERE f.funding_time >= ? AND f.funding_time < ? "
+                f"AND f.symbol IN (SELECT DISTINCT symbol FROM _mp) AND {bad_pred}",
+                [m0, m1]).fetchone()[0]
+            con.execute("DROP TABLE IF EXISTS _patched")
+        finally:
+            con.unregister("_mp")
+        out.update({"filled": bad_before - bad_after, "still_bad": bad_after,
+                    "rows": n_patch, "no_match": bad_before - expect_fill})
+        if VERIFY:
+            if before_rows != after_rows or after_rows != n_patch:
+                raise CS.CryptoSourceError(
+                    f"写后核对失败：funding {month:%Y-%m} 该批符号行数 {before_rows}→{after_rows}"
+                    f"（补丁快照 {n_patch} 行）—— 疑似静默丢行/多行")
+            if tot_after != tot_before:
+                raise CS.CryptoSourceError(
+                    f"写后核对失败：funding {month:%Y-%m} **整月全表**行数 {tot_before}→{tot_after}"
+                    f" —— 删/插谓词不同集（跨批误删），立即回滚")
+            if left_bad != bad_after:
+                raise CS.CryptoSourceError(
+                    f"写后核对失败：funding {month:%Y-%m} 回插后仍无效 {left_bad} 行，"
+                    f"期望 {bad_after} 行 —— 疑似静默不落库")
+            if bad_before - bad_after != expect_fill:
+                raise CS.CryptoSourceError(
+                    f"写后核对失败：funding {month:%Y-%m} 实际补上 {bad_before - bad_after} 行，"
+                    f"可补 {expect_fill} 行 —— 补丁只生效了一部分")
+        con.execute("COMMIT")
+    except Exception:
+        _rollback(con)
+        raise
+    return out
+
+
+def land_mark_price_month(con, http, month: _date, symbols: list, *,
+                          fetch: Callable = fetch_bytes, today: _date | None = None,
+                          write: bool = True) -> tuple[dict, list]:
+    """落地**一个月**的标记价（逐符号下载 → 解析 → 只补既有行的无效 `mark_price` + 记账）。"""
+    stat = _blank_day_stat()
+    stat.update({"filled": 0, "still_bad": 0, "no_match": 0})
+    marks: list = []
+    stage: list = []
+    today = today or _utcnow().date()
+    t0 = time.time()
+    for i, sym in enumerate(symbols):
+        if http.left() <= 0:
+            stat["deferred"] = len(symbols) - i
+            log(f"  ⏱ mark_price {month:%Y-%m} 预算窗口耗尽 ⇒ 剩余 {stat['deferred']} 个符号未跑（下轮续）")
+            break
+        try:
+            payload = fetch(http, mark_price_url(sym, month),
+                            label=f"markPriceKlines {sym} {month:%Y-%m}")
+        except (ArchiveMissing, CS.CryptoBudgetError, CS.CryptoSourceError) as ex:
+            kind = classify_error(ex)
+            if kind == "defer":
+                stat["deferred"] = len(symbols) - i
+                log(f"  ⏱ mark_price {sym} {month:%Y-%m} 超预算未跑（下轮续）")
+                break
+            if kind == "missing":
+                st, why = decide_absent(month_end(month) - timedelta(days=1), today)
+                if month >= _date(today.year, today.month, 1) - timedelta(days=1):
+                    st, why = "partial", "absent_recent"
+                stat[why] += 1
+                marks.append((sym, 0, st))
+                continue
+            stat["failed"] += 1
+            marks.append((sym, 0, "fail"))
+            log(f"  ✗ mark_price {sym} {month:%Y-%m} 下载失败：{str(ex)[:140]}")
+            continue
+        stat["files"] += 1
+        try:
+            name, text = read_zip_csv(payload, expect_name=mark_price_csv_name(sym, month))
+            rows, dup, bad = parse_mark_price_csv(text, symbol=sym, month=month)
+        except ArchiveParseError as ex:
+            stat["failed"] += 1
+            marks.append((sym, 0, "fail"))
+            log(f"  ✗ mark_price {sym} {month:%Y-%m} 解析拒绝入库：{str(ex)[:160]}")
+            continue
+        stat["dup_rows"] += dup
+        if write:            # 同 metrics：自检/试跑模式绝不碰原始层
+            r = _raw_write(f"{month:%Y-%m}-01", f"{sym}.markPriceKlines.{MARK_PRICE_INTERVAL}",
+                           payload, mark_price_url(sym, month))
+            stat["raw_ok"] += (r == "ok")
+            stat["raw_bad"] += (r == "error")
+        stage.extend(rows)
+        stat["rows"] += len(rows)
+        stat["ok"] += 1
+        # 账本 `rows` 记**归档该月有的行数**（不是"补了几行"）—— 与 funding 同口径，
+        # 否则重跑会写 0，账本里"0 行"与"没有数据的月"就长得一模一样（CD-04 老坑）。
+        marks.append((sym, len(rows), "ok"))
+    if write and con is not None and stage:
+        try:
+            res = fill_mark_price_rows(con, month, stage)
+        except Exception as ex:                                       # noqa: BLE001
+            # 🔴 撞上别的写方（`catalog.db` 是 SQLite WAL **单写者**）时 DuckLake 的 `COMMIT`
+            #    抛 `database is locked`。这不是"这笔数据坏了"，而是"**现在轮不到我写**"
+            #    ⇒ 按**未跑（下轮续）**处理、**不写账本**（否则这一月会被永久记成"处理过"，
+            #    而它的坏行还在 → 变成"没人再补也没人报"的死角）。
+            #    正确姿势：长跑写方一律 `日更机械.py --with-lock --priority N -- <命令>`（docs §20）。
+            if "locked" in str(ex).lower():
+                log(f"  ⏱ mark_price {month:%Y-%m} 写库被占（database is locked）⇒ 未入库，"
+                    f"下轮续；长跑写方请用 `日更机械.py --with-lock --priority N` 包一层")
+                stat["deferred"] = 1
+                return stat, marks
+            raise
+        for k in ("filled", "still_bad", "no_match"):
+            stat[k] = res[k]
+    # 🔴 **补不上的对必须留痕、且能被下一轮重试**（2026-10-20 对抗式复核的现实实例）：
+    #    旧写法在"归档下到并解析成功"那一刻就记 `ok`，`logged_keys` 只认 ok 即跳过 ⇒
+    #    只要 `still_bad > 0`，这些坏行就**永久不再被尝试、也没有任何判据点名**
+    #    （实测已卡 2 对 53 行：XMRUSDT 2020-01 / ALGOUSDT 2020-05 —— 那两个月 monthly 与 daily
+    #    归档都是 404，源侧确实没有）。故这里在**写完之后**回查残余，把仍有坏行的符号改记 `partial`：
+    #    `logged_keys` 不认 partial ⇒ 下一轮重试（404 只花 0.4s/次，代价可接受），
+    #    而"账本 ok 而坏行还在"这种自相矛盾状态在账本里直接看得见。
+    if write and con is not None and marks:
+        _sym_list = sorted({m[0] for m in marks})
+        if _sym_list:
+            m0 = datetime(month.year, month.month, 1)
+            m1 = datetime(*month_end(month).timetuple()[:3])
+            try:
+                _resid = {r[0] for r in con.execute(
+                    "SELECT DISTINCT symbol FROM funding WHERE funding_time >= ? "
+                    "AND funding_time < ? AND (mark_price IS NULL "
+                    "OR NOT isfinite(mark_price) OR mark_price <= 0) "
+                    "AND symbol IN (" + ",".join("?" * len(_sym_list)) + ")",
+                    [m0, m1] + _sym_list).fetchall()}
+            except Exception:                                          # noqa: BLE001
+                _resid = set()      # 回查失败不许阻断（真结论由 C10 与下一轮补数给出）
+            if _resid:
+                marks = [(s, n, ("partial" if s in _resid and st == "ok" else st))
+                         for (s, n, st) in marks]
+                log(f"  ⚠️ mark_price {month:%Y-%m}：{len(_resid)} 个符号仍有无效行"
+                    f"（归档缺该时刻/源侧无此文件）⇒ 记 partial，下轮重试；"
+                    f"例 {sorted(_resid)[:3]}")
+    elapsed = int((time.time() - t0) * 1000)
+    if write and con is not None and marks:
+        try:
+            mark_units(con, DATASET_MARK_PRICE, "1M", month, marks, elapsed)
+        except Exception as ex:                                       # noqa: BLE001
+            # 账本写不进去 ≠ 数据没补上（上面已 commit）。如实报"下轮续"，
+            # 下一轮会重取同一个月（`fill_mark_price_rows` 幂等：已补好的没有无效值可补）。
+            if "locked" in str(ex).lower():
+                log(f"  ⏱ mark_price {month:%Y-%m} 账本写入被占（database is locked）⇒ 下轮续")
+                stat["deferred"] = 1
+                return stat, marks
+            raise
     return stat, marks
 
 
@@ -1786,6 +2241,143 @@ def self_test() -> int:
                                 ["BBB", "AAA", "CCC"], lo=_lo, hi=_hi),
         ["AAA", "BBB", "CCC"])
 
+    # ── mark_price（标记价补齐，2026-10-20）：**最要紧的一组** —— 它直接改既有表的值 ──────────
+    print("\n【⑥ mark_price 标记价补齐（改既有 funding 行的值 ⇒ 判据必须比别处更硬）】")
+    chk("markPriceKlines URL（多一层周期间隔段；小写符号 / 月份补零）",
+        mark_price_url("btcusdt", parse_month("2026-9")),
+        f"{ARCHIVE_BASE}/monthly/markPriceKlines/BTCUSDT/1h/BTCUSDT-1h-2026-09.zip")
+    chk("markPriceKlines zip 内层成员名 = 同名 .csv",
+        mark_price_csv_name("BTCUSDT", _date(2026, 9, 1)), "BTCUSDT-1h-2026-09.csv")
+    chk("间隔固定 1h（1/4/8 小时三档结算时刻的唯一公共粒度）", MARK_PRICE_INTERVAL, "1h")
+    chk("epoch 毫秒 → 整点（资金费时刻带 001~012ms 噪声，必须截断才能 join）",
+        _ms_to_utc_hour(1756684800012), datetime(2025, 9, 1, 0, 0))
+    chk("epoch 毫秒 → 整点（08:00:00.007 仍归 08:00）",
+        _ms_to_utc_hour(1756713600007), datetime(2025, 9, 1, 8, 0))
+
+    _mp_hdr = ("open_time,open,high,low,close,volume,close_time,quote_volume,count,"
+               "taker_buy_volume,taker_buy_quote_volume,ignore")
+    _mp_txt = "\n".join([_mp_hdr,
+                         "1756684800000,111.5,112,110,111,9,1756688399999,1000,5,4,400,0",
+                         "1756717200000,109.25,110,108,109,8,1756720799999,900,4,3,300,0"])
+    _mrows, _mdup, _mbad = parse_mark_price_csv(_mp_txt, symbol="btcusdt", month=_date(2025, 9, 1))
+    chk("标记价按**列名**取值（表头 12 列只需 open_time/open）",
+        _mrows, [("BTCUSDT", datetime(2025, 9, 1, 0, 0), 111.5),
+                 ("BTCUSDT", datetime(2025, 9, 1, 9, 0), 109.25)])
+    chk("正常文件无重复、无丢弃", (_mdup, _mbad), (0, 0))
+    chk_raises("只有表头 0 数据行 ⇒ 拒（不许当成功）",
+               parse_mark_price_csv, _mp_hdr, symbol="BTCUSDT", month=_date(2025, 9, 1))
+    chk_raises("open_time 落在别的月份 ⇒ 拒（文件与月份错位是最容易静默污染费用的一种）",
+               parse_mark_price_csv,
+               _mp_hdr + "\n1756684800000,111.5,1,1,1,1,1,1,1,1,1,0",
+               symbol="BTCUSDT", month=_date(2025, 8, 1))
+    chk_raises("缺 open 列 ⇒ 拒（不按位置解析）",
+               parse_mark_price_csv, "open_time,close\n1756684800000,1",
+               symbol="BTCUSDT", month=_date(2025, 9, 1))
+    _m2, _, _b2 = parse_mark_price_csv(
+        _mp_hdr + "\n1756684800000,0,1,1,1,1,1,1,1,1,1,0\n1756717200000,109.25,1,1,1,1,1,1,1,1,1,0",
+        symbol="BTCUSDT", month=_date(2025, 9, 1))
+    chk("标记价 <=0 的行**丢弃并计数**（不许当 0 价入账）", (len(_m2), _b2), (1, 1))
+    _m3, _d3, _ = parse_mark_price_csv(
+        _mp_hdr + "\n1756684800000,111.5,1,1,1,1,1,1,1,1,1,0\n1756684800000,111.5,1,1,1,1,1,1,1,1,1,0",
+        symbol="BTCUSDT", month=_date(2025, 9, 1))
+    chk("同一整点原样重复 ⇒ 静默去重并计数（与 metrics 同口径）", (len(_m3), _d3), (1, 1))
+    chk_raises("同一整点**值不同** ⇒ 拒（自相矛盾的数据不许入库）",
+               parse_mark_price_csv,
+               _mp_hdr + "\n1756684800000,111.5,1,1,1,1,1,1,1,1,1,0\n1756684800000,999,1,1,1,1,1,1,1,1,1,0",
+               symbol="BTCUSDT", month=_date(2025, 9, 1))
+    # 🔴 **无表头**（源侧 2022 及更早的真实形状，2026-10-20 实测；不做这条 ⇒ 2020-2022 全月
+    #    "解析拒绝入库"，而它正是本次要补的那段历史）
+    _nh = "\n".join(["1577836800000,7195.36581933,7195.36581933,7175.82766909,7176.60076074,0,"
+                     "1577840399999,0,3600,0,0,0",
+                     "1577840400000,7176.60076074,7180.1,7170.2,7178.9,0,1577843999999,0,3600,0,0,0"])
+    _nhrows, _nhdup, _nhbad = parse_mark_price_csv(_nh, symbol="BTCUSDT", month=_date(2020, 1, 1))
+    chk("无表头（2020-01 真实形状）⇒ 按 12 列布局 + 结构不变量解析出 2 行",
+        _nhrows, [("BTCUSDT", datetime(2020, 1, 1, 0, 0), 7195.36581933),
+                  ("BTCUSDT", datetime(2020, 1, 1, 1, 0), 7176.60076074)])
+    chk("无表头解析无重复无丢弃", (_nhdup, _nhbad), (0, 0))
+    chk_raises("无表头但 close_time-open_time ≠ 3599999 ⇒ 拒（布局不符，不许按位置硬读）",
+               parse_mark_price_csv,
+               "1577836800000,7195,7195,7175,7176,0,1577836800001,0,3600,0,0,0",
+               symbol="BTCUSDT", month=_date(2020, 1, 1))
+    chk_raises("无表头但列数 ≠ 12 ⇒ 拒（源侧加/删列必须显式失败）",
+               parse_mark_price_csv,
+               "1577836800000,7195,7195,7175,7176,0,1577840399999",
+               symbol="BTCUSDT", month=_date(2020, 1, 1))
+    chk("间隔常量自洽（1h ⇔ 1 小时；结构不变量按它算）",
+        (MARK_PRICE_INTERVAL, MARK_PRICE_INTERVAL_H), ("1h", 1))
+
+    # 真·写库路径：**内存 duckdb**（不连 lake、不联网）验证"只改无效值、不动有效值、行数不变"
+    try:
+        import duckdb as _duck
+        _c = _duck.connect(":memory:")
+        _c.execute("CREATE TABLE funding (symbol VARCHAR, funding_time TIMESTAMP, "
+                   "funding_rate DOUBLE, mark_price DOUBLE, source VARCHAR)")
+        _c.execute("INSERT INTO funding VALUES "
+                   "('AAAUSDT', TIMESTAMP '2025-09-01 00:00:00', 0.0001, NULL,    'binance-vision'),"
+                   "('AAAUSDT', TIMESTAMP '2025-09-01 08:00:00', 0.0001, NULL,    'binance-vision'),"
+                   "('AAAUSDT', TIMESTAMP '2025-09-01 16:00:00', 0.0002, 100.0,   'binance'),"
+                   "('BBBUSDT', TIMESTAMP '2025-09-01 00:00:00', 0.0003, 0.0,     'binance'),"
+                   "('BBBUSDT', TIMESTAMP '2025-09-01 08:00:00', 0.0003, NULL,    'binance-vision'),"
+                   "('BBBUSDT', TIMESTAMP '2025-10-01 00:00:00', 0.0004, NULL,    'binance-vision')")
+        _res = fill_mark_price_rows(_c, _date(2025, 9, 1), [
+            ("AAAUSDT", datetime(2025, 9, 1, 0, 0), 111.0),
+            ("AAAUSDT", datetime(2025, 9, 1, 8, 0), 112.0),
+            ("AAAUSDT", datetime(2025, 9, 1, 16, 0), 999.0),   # 🔴 这行原本有效，999 不许覆盖
+            ("BBBUSDT", datetime(2025, 9, 1, 0, 0), 222.0),    # 0.0 视为无效 ⇒ 要补
+        ])
+        chk("补上 3 行（NULL×2 + 0.0×1）", _res["filled"], 3)
+        chk("仍无效 1 行 = 归档没有该结算时刻（如实留空，不假造）", _res["still_bad"], 1)
+        chk("归档缺该时刻的行数单列（no_match）", _res["no_match"], 1)
+        chk("月内该批符号快照行数 = 5（下个月的行不许被本批圈进来）", _res["rows"], 5)
+        _got = dict((str(s) + "@" + str(t)[:16], mp) for s, t, mp in
+                    _c.execute("SELECT symbol, funding_time, mark_price FROM funding "
+                               "ORDER BY symbol, funding_time").fetchall())
+        chk("🔴 原本有效的 100.0 一字未动（归档值不得覆盖既有有效值）", _got["AAAUSDT@2025-09-01 16:00"], 100.0)
+        chk("NULL 被补成归档值", _got["AAAUSDT@2025-09-01 00:00"], 111.0)
+        chk("0.0 被补成归档值", _got["BBBUSDT@2025-09-01 00:00"], 222.0)
+        chk("归档无该时刻 ⇒ 留 NULL（不拿相邻值顶）", _got["BBBUSDT@2025-09-01 08:00"], None)
+        chk("🔴 别的月份的行完全不动（月窗口没夹住会静默改掉整库）",
+            _got["BBBUSDT@2025-10-01 00:00"], None)
+        chk("总行数不变（只改值、不增删）",
+            _c.execute("SELECT count(*) FROM funding").fetchone()[0], 6)
+        chk("空输入 ⇒ 全 0、不写库",
+            fill_mark_price_rows(_c, _date(2025, 9, 1), []),
+            {"staged": 0, "filled": 0, "still_bad": 0, "rows": 0, "no_match": 0})
+        _c.close()
+    except ImportError:                                                   # noqa: BLE001
+        ok = False
+        print("  ✗ 无法 import duckdb ⇒ mark_price 写库判据**没跑**（不许静默通过）")
+
+    # ── `--limit` 的"停手"判据（2026-10-20 复核回归：真丢过数据的形状）────────────────
+    print("\n【⑦ 额度闸：空单元不许把整段扫描停掉】")
+    chk("quota_stop：None（不限量）⇒ 永不停手", quota_stop(None), False)
+    chk("quota_stop：还有额度 ⇒ 不停手", quota_stop(1), False)
+    chk("quota_stop：额度为 0 ⇒ 停手", quota_stop(0), True)
+    chk("quota_stop：额度为负（被扣成负）⇒ 停手", quota_stop(-3), True)
+
+    def _walk(units: list, limit) -> list:
+        """复刻 main() 里三处循环骨架的额度/空单元分支，返回"真正跑过的单元名"。"""
+        left, ran = limit, []
+        for name, todo in units:
+            if quota_stop(left):
+                break
+            if left is not None:
+                todo, left = take_files_left(todo, left)
+            if not todo:
+                continue                      # ← 修后：空单元继续下一天/下一月
+            ran.append(name)
+            if left is not None:
+                left -= len(todo)
+        return ran
+
+    chk("🔴 首个单元没待办 ⇒ **不许停手**（旧写法在此 break；metrics 2026-10-12 的 387 个就是这样丢的）",
+        _walk([("空日", []), ("真缺口", ["a", "b"])], 10), ["真缺口"])
+    chk("连续多个空单元 ⇒ 一直找到真缺口", _walk([("空1", []), ("空2", []), ("真", ["a"])], 5), ["真"])
+    chk("额度真用尽 ⇒ 后面的单元不再跑（这是 --limit 的本意）",
+        _walk([("A", ["a", "b"]), ("B", ["c", "d"])], 2), ["A"])
+    chk("完全没给 --limit（None）⇒ 全跑", _walk([("空", []), ("A", ["a"])], None), ["A"])
+    chk("额度 0 ⇒ 一个都不跑", _walk([("A", ["a"])], 0), [])
+
     print(f"\n自检：{checks} 条判据" + ("全部通过" if ok else "**有失败**"))
     return 0 if ok else 1
 
@@ -1794,13 +2386,16 @@ def self_test() -> int:
 
 def parse_args(argv: list) -> dict:
     a = {"dry_run": False, "symbols": "", "datasets": "", "start": "", "end": "",
-         "budget": 0.0, "pause": 0.0, "limit": 0,
+         "budget": 0.0, "pause": 0.0, "limit": 0, "force": False,
          "source_check": False, "sample": None, "compare_symbols": ""}
     i = 0
     while i < len(argv):
         x = argv[i]
         if x == "--dry-run":
             a["dry_run"] = True
+        elif x == "--force":
+            # 只对 `--datasets mark_price` 有意义：账本已记 ok 的 (符号, 月) 也重做
+            a["force"] = True
         elif x == "--source-check":
             a["source_check"] = True
         elif x in ("--symbols", "--datasets", "--start", "--end", "--budget", "--pause",
@@ -1845,6 +2440,12 @@ def main(argv: list) -> int:
         if d not in ALL_DATASETS:
             log(f"bad_args: 未知数据集 {d!r}（可用 {'/'.join(ALL_DATASETS)}）")
             return 2
+    # ⚠️ mark_price 的 S3 路径比另两个**多一层周期间隔目录** ⇒ D2 的"数据集前缀 + 符号"列举
+    #    对它不成立（会列举到 0 项而看起来"归档里什么都没有"）⇒ 显式拒绝，不给假清单。
+    if a["source_check"] and "mark_price" in datasets:
+        log("bad_args: --source-check 不支持 mark_price（归档路径多一层周期间隔段）；"
+            "请用 `--datasets metrics,funding`")
+        return 2
 
     today = _utcnow().date()
     # 「上一个**完整**月」= 今天所在月的月初 − 1 天（月度文件下个月第一个周一才发布）
@@ -1947,7 +2548,7 @@ def main(argv: list) -> int:
                      "datasets": {}, "proxy": http.proxy or "direct",
                      "files": 0, "rows": 0, "inserted": 0, "failed": 0, "absent_source": 0,
                      "absent_recent": 0, "deferred": 0, "raw_ok": 0, "raw_bad": 0,
-                     "dup_rows": 0, "limit": limit}
+                     "dup_rows": 0, "filled": 0, "still_bad": 0, "limit": limit}
     files_left = limit if limit > 0 else None
 
     if "metrics" in datasets:
@@ -1991,15 +2592,23 @@ def main(argv: list) -> int:
                     if (s, d) in done:
                         continue
                     todo.append(s)
+                # 🔴 **"这一天没待办" ≠ "额度用尽"**（2026-10-20 对抗式复核抓到的既有缺陷）：
+                # 旧写法是 `take_files_left([])` 返回空 ⇒ 走 `if not todo: limit_reached + break`，
+                # 于是**只要遇到第一个没有待办的日子就整段停手**（`days` 是降序 ⇒ 最新那天常常刚好
+                # 已经没有待办）⇒ 后面所有真正缺数据的日子**永远轮不到**。
+                # 实测后果：metrics 2026-10-12 还有 **387 个 (符号,日)** 没取，而每轮 c3 都报
+                # "--limit 已用尽 / 文件 0"；`metrics` 是**交易所只留 30 天**的统计族 ⇒ 明天起
+                # 那一天就**永久滑出默认窗**（只有显式 `--start 2026-10-12` 还能补）。
+                # 额度用尽只在**真的没有额度**时判，且必须放在取数之后判。
+                if quota_stop(files_left):
+                    agg["deferred"] = 1
+                    agg["limit_reached"] = True
+                    log(f"  ⏱ --limit {limit} 已用尽 ⇒ 剩余未跑")
+                    break
                 if files_left is not None:
                     todo, files_left = take_files_left(todo, files_left)
-                    if not todo:
-                        agg["deferred"] = 1     # 本日整块未跑（额度用尽）
-                        agg["limit_reached"] = True
-                        log(f"  ⏱ --limit {limit} 已用尽 ⇒ 剩余未跑")
-                        break
                 if not todo:
-                    continue
+                    continue                       # 这一天没有待办 —— 继续下一天，不是停手
                 st, _ = land_metrics_day(con, http, d, todo, today=today)
                 for k in ("ok", "absent_source", "absent_recent", "failed", "deferred",
                           "rows", "files", "dup_rows", "raw_ok", "raw_bad"):
@@ -2053,12 +2662,15 @@ def main(argv: list) -> int:
                     if (s, m) in done:
                         continue
                     todo.append(s)
+                # 同 metrics：**"本月没待办" ≠ "额度用尽"**（2026-10-20 同一批修的既有缺陷，
+                # 见 metrics 段的长注释：旧写法会让第一个空月把后面所有月整段停掉）。
+                if quota_stop(files_left):
+                    agg2["deferred"] = 1
+                    agg2["limit_reached"] = True
+                    log(f"  ⏱ --limit {limit} 已用尽 ⇒ 剩余未跑")
+                    break
                 if files_left is not None:
                     todo, files_left = take_files_left(todo, files_left)
-                    if not todo:
-                        agg2["deferred"] = 1
-                        agg2["limit_reached"] = True
-                        break
                 if not todo:
                     continue
                 st, _ = land_funding_month(con, http, m, todo, today=today)
@@ -2076,9 +2688,89 @@ def main(argv: list) -> int:
         agg2["elapsed_s"] = round(time.time() - t_ds, 1)
         summary["datasets"]["funding"] = agg2
 
+    if "mark_price" in datasets:
+        t_ds = time.time()
+        agg3 = _blank_day_stat()
+        agg3.update({"filled": 0, "still_bad": 0, "no_match": 0, "pairs": 0,
+                     "skipped_done": 0, "skipped_recent": 0})
+        # ⚠️ 与另两个数据集**同样**：`--limit` 各算一份（全局共享会让后队一个文件都跑不到）
+        files_left = limit if limit > 0 else None
+        # 窗口：`--start/--end` 给的是**日期**，本数据集按整月夹取（月度归档文件）
+        try:
+            mp_lo = month_of(a["start"]) if a["start"] else MARK_PRICE_FLOOR
+            mp_hi = month_of(a["end"]) if a["end"] else month_of(today)
+        except ValueError as ex:
+            log(f"bad_args: {ex}")
+            return 2
+        pend = mark_price_pending(con, lo=mp_lo, hi=mp_hi, symbols=symbols) \
+            if con is not None else []
+        # 账本跳过的**只限"下过并且解析成功"的 (符号, 月)**；`--force` 全量重做。
+        # 语义说明：账本记 ok 只代表"归档那份文件我们取过"，不代表"这月不该再有坏行"——
+        # 故 `--force` 是"归档事后修订 / 深拉回补把值改回 0 之后"的正确入口。
+        if con is not None and pend and not a["force"]:
+            done = logged_keys(con, DATASET_MARK_PRICE, min(p[1] for p in pend),
+                               max(p[1] for p in pend), period="1M")
+            keep = [p for p in pend if (p[0], p[1]) not in done]
+            agg3["skipped_done"] = len(pend) - len(keep)
+            pend = keep
+        # 近期**试过但补不动**的（`partial`）7 天内不再自动排 —— 否则少数几对源侧确实没有的
+        # 会每轮重下、挤占 `--limit`，把真正待补的月份饿在后面（2026-10-20 实测：2025-11 连跑两轮补上 0）。
+        if con is not None and pend and not a["force"]:
+            _recent = recently_attempted(con, DATASET_MARK_PRICE, min(p[1] for p in pend),
+                                         max(p[1] for p in pend), period="1M")
+            keep = [p for p in pend if (p[0], p[1]) not in _recent]
+            agg3["skipped_recent"] = len(pend) - len(keep)
+            pend = keep
+        agg3["pairs"] = len(pend)
+        log(f"  mark_price 待补 (符号,月) = {len(pend)} 对（账本已 ok 跳过 "
+            f"{agg3['skipped_done']} 对｜近期试过补不动的 partial 跳过 "
+            f"{agg3['skipped_recent']} 对｜窗口 {mp_lo}~{mp_hi}｜坏行 "
+            f"{sum(p[2] for p in pend)} 行）")
+        if a["dry_run"]:
+            agg3["plan_pairs"] = len(pend)
+            log(f"[dry-run] mark_price：{len(pend)} 个 (符号,月) 有待补坏行｜前 3 = {pend[:3]}")
+        else:
+            by_month: dict = {}
+            month_order: list = []
+            for sym, ym, _n in pend:
+                if ym not in by_month:
+                    by_month[ym] = []
+                    month_order.append(ym)
+                by_month[ym].append(sym)
+            # 🔴 顺序 = **查询给的顺序**（月份倒序：近期先补），不要再 `sorted()` ——
+            #    `sorted()` 会把它变回升序，于是预算总花在 2019-2022 那些"库里有行但 bars 没有"的月份上
+            #    （2026-10-20 实测：首轮跑去啃 2020-01，而回测真正消费的 2025-2026 排在最后）。
+            for m in month_order:
+                todo = by_month[m]
+                # 同 metrics/funding：**"本月没待办" ≠ "额度用尽"**（`by_month` 里不会有空月，
+                # 但保留同构写法以免将来加过滤时踩同一个坑）。
+                if quota_stop(files_left):
+                    agg3["deferred"] = 1
+                    agg3["limit_reached"] = True
+                    log(f"  ⏱ --limit {limit} 已用尽 ⇒ 剩余未跑")
+                    break
+                if files_left is not None:
+                    todo, files_left = take_files_left(todo, files_left)
+                if not todo:
+                    continue
+                st, _ = land_mark_price_month(con, http, m, todo, today=today)
+                for k in ("ok", "absent_source", "absent_recent", "failed", "deferred",
+                          "rows", "files", "dup_rows", "raw_ok", "raw_bad",
+                          "filled", "still_bad", "no_match"):
+                    agg3[k] += st.get(k, 0)
+                log(f"  mark_price {m:%Y-%m}：符号 {len(todo)}｜文件 {st['files']}"
+                    f"｜归档行 {st['rows']}｜**补上 {st['filled']}**｜仍无效 {st['still_bad']}"
+                    f"（归档无该时刻 {st['no_match']}）｜失败 {st['failed']}｜未跑 {st['deferred']}")
+                if files_left is not None:
+                    files_left -= st["files"]
+                if st["deferred"]:
+                    break
+        agg3["elapsed_s"] = round(time.time() - t_ds, 1)
+        summary["datasets"]["mark_price"] = agg3
+
     for ds, agg in summary["datasets"].items():
         for k in ("files", "rows", "inserted", "failed", "absent_source", "absent_recent",
-                  "deferred", "raw_ok", "raw_bad", "dup_rows"):
+                  "deferred", "raw_ok", "raw_bad", "dup_rows", "filled", "still_bad"):
             summary[k] += agg.get(k, 0)
     summary["elapsed_s"] = round(time.time() - _t0, 1)
     if con is not None:
@@ -2086,7 +2778,9 @@ def main(argv: list) -> int:
     if summary["raw_bad"]:
         log(f"⚠️ 原始层写失败 {summary['raw_bad']} 次（取数未受影响；缺口由门禁「原始层质检」兜）")
     log(f"完成：文件 {summary['files']}｜入库行 {summary['rows']}"
-        f"（funding 新增 {summary['inserted']}）｜源侧无(旧) {summary['absent_source']}"
+        f"（funding 新增 {summary['inserted']}｜**标记价补上 {summary['filled']}**"
+        f"，仍无效 {summary['still_bad']}）"
+        f"｜源侧无(旧) {summary['absent_source']}"
         f"｜源侧暂无(近) {summary['absent_recent']}｜失败 {summary['failed']}"
         f"｜未跑 {summary['deferred']}｜重复行去重 {summary['dup_rows']}｜{summary['elapsed_s']}s")
 

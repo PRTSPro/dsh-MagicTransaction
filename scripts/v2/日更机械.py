@@ -55,7 +55,16 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(r"E:\A-data")
-PY = str(ROOT / ".venv" / "Scripts" / "python.exe")
+# 🔴 2026-10-21：**跟随启动者**，不再硬编码 venv 路径。
+#   起因（本轮实测）：工作区内解释器自 2026-10-20 17:26 起写不进 D 盘（原始层/事实层全受影响）。
+#   把那 9 条计划任务的 /TR 改成工作区外解释器（C:\adata-venv）后，**本脚本里写死的 venv 路径
+#   又把子进程拉回受限位置** ⇒ 改了任务等于没改（10:27 那轮原始层仍 0 落盘，失败 1353 次同前）。
+#   现口径：**谁启动我，我就用谁去拉子进程**（sys.executable），保证整条子进程链在同一解释器上；
+#   被旧 venv 启动时 sys.executable 就是旧 venv，行为与改动前完全一致（零回归风险）。
+#   `ADATA_PY` 可显式覆盖（测试/演练用）；sys.executable 异常为空时才回退旧路径。
+PY = (os.environ.get("ADATA_PY")
+      or sys.executable
+      or str(ROOT / ".venv" / "Scripts" / "python.exe"))
 MDT = str(ROOT / "scripts" / "md_tools" / "target" / "release" / "md_tools.exe")
 STRAT = str(ROOT / "scripts" / "md_tools" / "target" / "release" / "strategy.exe")
 # 锁与票据的落点（**沿用既有约定位置** `_state\日更\`，只多一个 `.mech.queue\` 放等待票据）。
@@ -91,6 +100,12 @@ PHASE_LOCK = {
     #        两族并发 = 跨族读写竞态（读到的可能是半程状态）。**分时点跑 ≠ 可以并发跑**。
     "ingest": "ashare", "derive": "ashare",
     "crypto": "crypto", "futures": "fut", "research": "rep",
+    # 🔴 2026-10-20（老板令「机械只落原始层，入库放 23:00」）：`cryptonight` 与 `crypto` **同键**
+    #    —— 两者都写 `ducklake_crypto`（c1 落原始层不写库，n1/n2 写库），同键 ⇒ 天然互斥；
+    #    而它与 `ashare`/`rep`/`fut` 键不同 ⇒ 可与它们并行（23:00 那个窗口本来也没人跑）。
+    #    为什么不给 `global`：那会把「23:00 的加密入库」变成挡住**所有**域，
+    #    而它实际只写 crypto 一个 catalog（`跨域写登记` 判据也是这么登记的）。
+    "cryptonight": "crypto",
     "rawbackfill": "global",                 # 见下方 🔴 注释（原写 "raw" 是错的）
 }
 
@@ -177,7 +192,7 @@ def lockfile_holders(exclude_key: str) -> list:
 # 判据：`scripts\v2\质检\日更自动化体检.py`（核任务在挂 + 载体覆盖配方步骤 + 关键参数）；
 #       `%PY% scripts\v2\日更机械.py --plan` 打印本表实况（读 schtasks + schedule.json）。
 # ══════════════════════════════════════════════════════════════════════════════
-PHASES = ("main", "ingest", "derive", "crypto", "futures", "research", "rawbackfill", "pools")
+PHASES = ("main", "ingest", "derive", "crypto", "cryptonight", "futures", "research", "rawbackfill", "pools")
 
 #: 🔴 **异步两族的分步清单**（2026-10-17 老板令「异步更新」）。
 #: `ingest` = 从源拉数据（落**原始层 + 事实层**）—— 盘后第一时间跑，保**新鲜度**；
@@ -1237,7 +1252,7 @@ def build_steps(phase: str, day: str, today: str):
         #     （INSERT + `verify_rows` 写后读回）⇒ 240s ≈ 100 单元/集 × 6 集 ≈ 24 分钟上限。
         #     已给 `RawReplayClient` 补上真预算（`budget_s` / `new_budget_window` / `left`），
         #     语义与网络侧**逐条相同**：窗口耗尽 ⇒ 记「未跑·下轮续」（defer）而不是几百条假失败。
-        #   · 单轮总账（**步超时之和**）：960(c1) + 1500(c1b) + 300(c2) + 360(c3) = **3120s < 3600s**；
+        #   · 单轮总账（**步超时之和**）：960(c1) + 1500(c1b) + 300(c2) + 460(c3) = **3220s < 3600s**；
         #     按**预算**算更小：150×6 + 240×6 + ~40(c2 实测) + 240(c3) = **2620s ≈ 44 分钟**。
         #     （3600 = 每小时一轮的节拍：Windows 任务 `MultipleInstancesPolicy=IgnoreNew`
         #     ⇒ 一旦某轮 > 3600s，下一小时的触发会被**静默丢掉**，事后只看到"少了一轮"。）
@@ -1255,27 +1270,48 @@ def build_steps(phase: str, day: str, today: str):
                                           "--start", _cs, "--end", _ce,
                                           "--budget", "150", "--pause", "0.15", "--raw-only"],
              [], False, 960),
-            # ── 阶段二：从原始层回放入库（单写者；缺原始层 ⇒ 逐个点名 + rc=1，不静默跳过）──────────
-            # 🔴 `deps=["~c1"]`（**软依赖**）不是随手写的：
-            #   · c1 的"预算耗尽"是**设计内的滚动续跑**，但脚本按 2026-10-14 的口径
-            #     （`CryptoBudgetError` 只改文案、**不改退出码**）仍然 rc=1 ⇒ 会被记进 `failed`；
-            #   · 硬依赖 `["c1"]` ⇒ c1b **永远被跳过** ⇒ 入库永不发生（= 把两阶段做成了半截）。
-            #     这与 `research` 的 `r2 ← ~r1` 同型（上游"部分完成"正是该继续的场景）。
-            #   · 方向仍是 fail-closed：c1 真挂（取不到字节）⇒ c1b 回放时**逐个点名缺原始层 + rc=1**，
-            #     不是"跳过"，也不是"写 0 行"。
-            ("c1b", "加密入库（原始层回放 · --from-raw · 单写者）",
-             P("落地", "加密日更.py") + ["--symbols", "all", "--freqs", _cf,
-                                          "--start", _cs, "--end", _ce,
-                                          "--budget", "240", "--from-raw"],
-             ["~c1"], False, 1500),
-            # c2 质检查的是 **lake 里的数据** ⇒ 必须等 c1b（不是 c1）。
-            # 🔴 而且必须是**软依赖**：旧口径 `deps=["c1"]` + c1 rc≠0 ⇒ 一天 24 轮**一次都没跑过**
-            #    （2026-10-19 实测 15/15 轮 state=`skipped(上游失败 c1)`）。质检是**读者**：
-            #    上游"部分完成/部分失败"正是最该看现场的时候，跳过它 = 把判据关掉。
-            #    ⚠️ 已知后果（刻意暴露、不是新缺陷）：c2 开始真跑后，加密域现有的红
-            #    （C3「整天缺失·从未尝试」实测 2026-10-19 23:2x = **29,316** 个）会每小时出现在
-            #    机械层台账的 failed 里。
-            ("c2", "加密质检（离线）", Q("加密质检.py"), ["~c1b"], False, 300),
+            # ── 🔴 2026-10-20 老板令：**每小时的机械只落原始层**，入库/归档/质检全部移出 ────────
+            # 原阶段二（c1b `--from-raw` 入库）在这里，2026-10-20 起移到 `cryptonight` phase
+            # （23:00 质检任务调用）。为什么：每小时一轮里 c1b 是**唯一写 duckdb 的步**，
+            # 它每小时都要抢 crypto 写锁 ⇒ 与日更/研报/补拉/回补编排器**每小时争一次**；
+            # 拆掉后每小时这条链**完全不碰 duckdb**（无锁、无让路、无 busy 台账），
+            # 原始层成了纯粹的缓冲区，入库统一在一个不会与别人抢的时段做。
+            # ⚠️ 代价（已知且刻意）：库里的加密数据**当天最多落后 1 天**（23:00 才入库）。
+            # 判据 = 自检 ⑬b「crypto phase 不得含任何写库步」——谁把它加回来就红。
+
+            # c2 加密质检（读 lake）—— 2026-10-20 起也移到 `cryptonight`（入库之后才看得见新数据）。
+            # 原注释保留在 `cryptonight` 里（含"必须软依赖、质检是读者"那条教训）。
+            # ── c3 加密归档源 —— 2026-10-20 起移到 `cryptonight`（它写 crypto 库 + 取网络）。
+
+        ]
+    if phase == "cryptonight":
+        # 🔴 2026-10-20 老板令：**加密的入库 / 归档 / 质检统一在 23:00 这一轮做**。
+        #    每小时机械（`crypto` phase）从今天起**只落原始层**，完全不碰 duckdb。
+        #
+        # **为什么是 23:00**：那个时点 A 股日更（17:00）已结束、研报（22:40）已结束、
+        #    原始层补拉（03:30）还没开始 ⇒ 这是全天**唯一没有别的写方**的窗口。
+        #    本 phase 持 crypto 写锁时不会与任何人争 —— 这正是老板要的「避免争抢写锁」。
+        #    （旧形态：c1b 每小时入库 ⇒ 每小时与日更/研报/补拉/回补编排器各争一次锁，
+        #      实测 2026-10-19 撞出 `Failed to flush changes into DuckLake: database is locked`。）
+        #
+        # 🔴 **n1 必须用「全档」而不是 `crypto_round_plan()` 的轮转档**：
+        #    每小时 c1 只取 **2 档**（`CRYPTO_FREQ_ROTATION` 按 UTC 小时轮转，24 轮覆盖 8 档），
+        #    所以到 23:00 时，原始层里躺着的是**当天落下来的全部 8 档**。
+        #    入库若跟着"当前小时的轮转档"走 ⇒ 只有 2 档被 land，其余 6 档永远不入库。
+        #    ⇒ n1 的 `--freqs` = 档位轮转表的**并集**（全档），由自检 ⑬c 钉死。
+        #    `--start` 取 **7 天**（不是 3 天）：c1 的窗口是"UTC 今天往前 2 天"，跨 UTC 日会让
+        #    昨晚 23:00 之后那几轮落的数据掉出 3 天窗口 ⇒ 永久不入库。7 天覆盖有余量，
+        #    重复 request 由 `import_log` 幂等跳过（实测不会重复写）。
+        _NIGHT_WINDOW_DAYS = 7
+        _end = datetime.now(timezone.utc).date()
+        _cs2 = (_end - timedelta(days=_NIGHT_WINDOW_DAYS - 1)).isoformat()
+        _ALL_FREQS = "1m,5m,15m,30m,1h,4h,8h,1d"
+        return [
+            ("n1", "加密入库（原始层回放 · --from-raw · 全档 8 档）",
+             P("落地", "加密日更.py") + ["--symbols", "all", "--freqs", _ALL_FREQS,
+                                          "--start", _cs2, "--end", _end.isoformat(),
+                                          "--budget", "600", "--from-raw"],
+             [], False, 3600),
             # ── c3 加密归档源（工单 §5 D1，2026-10-15 接续轮补载体）──────────────────────
             # 🔴 **为什么必须有这一步**：`加密归档源.py` 落地后**没有任何载体调用它**
             #    ⇒ 它是孤儿（同一个坑：脚本在、没人跑 ⇒ 数据永不推进，而体检全绿）。
@@ -1291,10 +1327,26 @@ def build_steps(phase: str, day: str, today: str):
             #   · **不设 dependencies**：归档是**补充层**（主数据在 c1/c1b），取数失败不该连累它；
             #     但它**不能**放进 c1 的 critical 链（缺归档 ≠ 数据坏）。
             #   · 写锁：本 phase 已持 crypto 域键 ⇒ 与 c1b 串行、无并发写（硬约束 4）。
-            ("c3", "加密归档源（metrics 5m + 资金费归档，滚动续跑）",
-             P("落地", "加密归档源.py") + ["--datasets", "metrics,funding", "--budget", "240",
+            #  🆕 `mark_price` 进本步（2026-10-20）：归档 `fundingRate` **不含标记价**，
+            #     c3 每轮补进来的资金费行天然 `mark_price IS NULL`；而引擎对该列 fail-closed
+            #     ⇒ 「行补上了、回测里那段成本仍按 0 计」（修前全库 47.2%，见
+            #     `加密域数据源与完整性.md` §20）。本步顺手把同月的 `markPriceKlines/1h` 拉下来补上，
+            #     于是**新增缺口当场治、不靠人记得跑**。
+            #     ⚠️ 代价可控：它的待办是**数据驱动**的（只算"有无效值的 (符号,月)"），
+            #     steady state ≈ **0 对 ≈ 2s**；有缺口时被本步 budget 截断就 defer 到下一小时。
+            #     ⚠️ 顺序 = metrics **在最前**（30 天墙是唯一"今天不做就永久没有"的），mark_price 在最后。
+            #     预算/超时同步上调：240→330s、步超时 360→460s ⇒ 3600s 节拍内仍有余量
+            #     （自检 ⑬ 求和判据：960+1500+300+460 = 3220 ≤ 3600）。
+            ("n2", "加密归档源（metrics 5m + 资金费归档 + 标记价补齐，滚动续跑）",
+             P("落地", "加密归档源.py") + ["--datasets", "metrics,funding,mark_price",
+                                          "--budget", "330",
                                           "--pause", "0.15", "--limit", "300"],
-             [], False, 360),
+             [], False, 460),
+            # n3 加密质检（读 lake）—— 放在入库之后才看得见新数据。
+            # 🔴 依赖必须是**软依赖**（`~n1`）：旧口径 `deps=["c1"]` 时 c1 只要 rc≠0，
+            #    c2 就被记 `skipped(上游失败 c1)` —— 2026-10-19 实测 **15/15 轮一次都没真跑过**。
+            #    质检是**读者**：上游"部分完成/部分失败"正是最该看现场的时候，跳过它 = 把判据关掉。
+            ("n3", "加密质检（离线）", Q("加密质检.py"), ["~n1"], False, 300),
         ]
     if phase == "futures":
         return [
@@ -1413,7 +1465,12 @@ def build_steps(phase: str, day: str, today: str):
         #    **实证**：10-15 17:00 ⑨ 就是因 prune 拖长而 rc=3 ⇒ **⑨b 被 skipped（上游失败 9）**
         #    ⇒ crypto 的 superseded / `-delete.parquet` 文件从那时起一路堆（`crypto.snapshots` 涨到 10 万+）。
         #    现行口径：日更只打快照，删除交给「A-data backup prune」（每天 04:10，不占快照锁）。
-        ("9",   "⑨整仓快照", [MDT, "backup", "snapshot", "--no-prune"], ["4", "5", "7", "8e"], False, 3600),
+        # 🔴 2026-10-20 老板令「G 盘备份一天一份」：⑨ 步从 `backup snapshot`（**无节流**，
+        #    每跑一次就真打一份）改成 `backup auto --min-interval 1440` —— 与写方 hook 和
+        #    计划任务**共用同一道节流**：锚点没变就秒退，变了才真打，一天最多一份。
+        #    （`cmd_auto` 内部总是透传 `--no-prune`，所以这里不再显式写，语义与旧命令一致。）
+        ("9",   "⑨整仓快照（走 auto 节流 ⇒ 一天一份）",
+         [MDT, "backup", "auto", "--min-interval", "1440"], ["4", "5", "7", "8e"], False, 3600),
         ("9b",  "⑨b lake 维护", [MDT, "lake-maintain", "--key", "all"], ["9"], False, 1800),
     ]
     if phase == "main":
@@ -1478,6 +1535,13 @@ def show_plan() -> int:
     try:
         r = subprocess.run(["schtasks", "/query", "/fo", "CSV", "/nh"],
                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+        # 🔴 2026-10-20（CLI 验收抓到）：此前**不看 returncode** ⇒ 本机 python 子进程里
+        # `schtasks` rc=1（`ERROR: The system cannot find the path specified.`，pwsh 直跑正常）
+        # 时计划表打成 **0 行且无一字告警** —— "0 任务"会被当成事实读（静默假绿）。
+        # 现在 fail-loud：rc≠0 时把 stderr 打出来，并提示"这是查询失败、不是没有任务"。
+        if r.returncode != 0:
+            print(f"  ⚠️ schtasks 查询失败 rc={r.returncode}（**不代表没有任务**）："
+                  f"{(r.stderr or '').strip()[:160]}")
         import csv as _csv, io as _io
         for row in _csv.reader(_io.StringIO(r.stdout or "")):
             if len(row) >= 3 and "A-data" in row[0]:
@@ -1633,11 +1697,26 @@ def _selftest() -> int:
 
     print("日更机械 自检：")
     # ① **守卫名单必须真的能命中**：写错一个脚本名 ⇒ 守卫永不触发 ⇒ "看着判了其实没判"
+    # 🔴 2026-10-20 性能修（门禁体系评估轮，实测驱动）：原实现对**每个** .py 写方各做一次
+    #    `any(ROOT.glob(f"**/{w}"))` = **全仓递归遍历 ×10**。实测单次 1.6~4.3s（热，`any()` 命中
+    #    即停）、冷缓存首个 21.4s ⇒ 合计 **17.8~24.7s，占本自检墙钟 44.7s 的 40~55%**
+    #    （证据 `工作区\门禁性能评估_20261020\_t1_结论.md` §1）。
+    #    修法 = **一次 `os.walk` 建 `normcase(basename)` 索引**，10 次查找退化成集合查询
+    #    （实测 17.80s → 2.57s，-85%；自检 44.7s → ≈29s）。**判据语义逐位等价**，
+    #    对拍脚本：`_t1_a2_等价性对拍.py`（真仓 24 探针 + 合成夹具，三实现逐位一致）。
+    #    ⚠️ 两个必须守住的点（对拍里都踩过）：
+    #      1. `Path.glob` 在 Windows 上**大小写不敏感**（`分钟腾讯日更.PY` 能命中）⇒ 索引必须
+    #         `os.path.normcase`，否则真写方会**漏判**（= 判据变松，属放宽红线）；
+    #      2. 遍历面仍是 **ROOT 全树**（含点号/隐藏目录，与 `**/` 一致）—— 不许"只扫 scripts\v2"。
+    _repo_names = set()
+    for _dp, _dn, _fn in os.walk(ROOT):
+        for _f in _fn:
+            _repo_names.add(os.path.normcase(_f))
     miss = []
     for w in WRITERS:
         if not w.endswith(".py"):
             continue
-        if not any(ROOT.glob(f"**/{w}")):
+        if os.path.normcase(w) not in _repo_names:
             miss.append(w)
     chk("并发守卫名单里的脚本都在盘上（写错名 ⇒ 守卫永不命中）", not miss, miss)
 
@@ -1764,18 +1843,26 @@ def _selftest() -> int:
     chk("旗标判据不误伤子串（`--raw-only-ish` 不算那个旗标）",
         _has_flag("--raw-only-ish", "--raw-only") is False and _has_flag("--raw-only", "--raw-only"),
         "子串误判会让 write 守卫永久失明")
+    # ⑬b/⑬c（2026-10-20 老板令"机械只落原始层、入库放 23:00"的回归）
+    #    旧形态是 c1+c1b 同 phase；现在拆成 crypto（只取数）与 cryptonight（入库+归档+质检）。
+    #    这两条判据存在的意义：**谁把写库的东西加回每小时机械，谁就必须看见它变红**。
     _cst = {s[0]: s for s in build_steps("crypto", "20260101", "2026-01-01")}
-    chk("crypto 两阶段齐备（c1=--raw-only / c1b=--from-raw，缺一 ⇒ 只落原始层不入库 或 反之）",
-        _cst.get("c1") and "--raw-only" in _cst["c1"][2]
-        and _cst.get("c1b") and "--from-raw" in _cst["c1b"][2],
-        f"c1={_cst.get('c1', [None] * 3)[2]}\nc1b={_cst.get('c1b', [None] * 3)[2]}")
-    _argv_freqs = [_cst[k][2][_cst[k][2].index("--freqs") + 1] for k in ("c1", "c1b") if k in _cst]
-    _argv_s = [_cst[k][2][_cst[k][2].index("--start") + 1] for k in ("c1", "c1b") if k in _cst]
-    _argv_e = [_cst[k][2][_cst[k][2].index("--end") + 1] for k in ("c1", "c1b") if k in _cst]
-    chk("c1/c1b 的 --freqs/--start/--end **逐字相同**（不同 ⇒ 回放报缺原始层）",
-        len(_argv_freqs) == 2 and len(set(_argv_freqs)) == 1
-        and len(set(_argv_s)) == 1 and len(set(_argv_e)) == 1,
-        f"freqs={_argv_freqs} start={_argv_s} end={_argv_e}")
+    chk("⑬b crypto phase **只有取数步**（只落原始层，不含入库/归档/质检任何写库步）",
+        set(_cst) == {"c1"} and "--raw-only" in _cst["c1"][2]
+        and not any("--from-raw" in x[2] or "加密归档源" in x[2] or "加密质检" in x[2]
+                    for x in _cst.values()),
+        f"实得步={ {k: v[2][:3] for k, v in _cst.items()} }")
+    _nst = {s[0]: s for s in build_steps("cryptonight", "20260101", "2026-01-01")}
+    _n1_freqs = _nst["n1"][2][_nst["n1"][2].index("--freqs") + 1] if "n1" in _nst else ""
+    chk("⑬c cryptonight 三件事齐备（n1=--from-raw / n2=归档源 / n3=质检）",
+        "n1" in _nst and "--from-raw" in _nst["n1"][2]
+        and any(any("加密归档源" in a for a in x[2]) for x in _nst.values())
+        and any(any("加密质检" in a for a in x[2]) for x in _nst.values()),
+        f"实得步={sorted(_nst)} argv={ {k: v[2][:3] for k, v in _nst.items()} }")
+    chk("⑬d n1 的 --freqs = **全档**（8 档并集；跟着轮转档走 ⇒ 其余 6 档永不入库）",
+        len(_n1_freqs.split(",")) == 8
+        and set(_n1_freqs.split(",")) == {f for g in CRYPTO_FREQ_ROTATION for f in g},
+        f"n1 --freqs={_n1_freqs!r} 轮转并集={sorted({f for g in CRYPTO_FREQ_ROTATION for f in g})}")
 
     # ⑫ 轮转表副本 vs 正本（**跨文件契约**）：`crypto_round_plan()` 在本文件里持有一份
     #    `CRYPTO_FREQ_ROTATION`（必须如此：两阶段要**同一组档位**，不能让子进程各按自己的启动时刻解析）。
@@ -2212,7 +2299,7 @@ def _selftest() -> int:
             _atomic_write_json(lock_path("crypto"), _blk_doc)
         except Exception:                                            # noqa: BLE001
             pass
-        _r = subprocess.run([PY, __file__, "--phase", "crypto", "--only", "c2",
+        _r = subprocess.run([PY, __file__, "--phase", "crypto", "--only", "c1",
                              "--yield-max", "2", "--wait-writers", "10", "--ignore-memory"],
                             capture_output=True, text=True, encoding="utf-8", errors="replace",
                             env=_env_st, cwd=str(ROOT), timeout=120)
@@ -2224,7 +2311,7 @@ def _selftest() -> int:
         chk("④-f 让路超限**如实留痕**：台账 verdict=YIELD_FAILED(让路失败，稍后再试) + blocker + 未跑的步",
             "让路失败" in str(_ydoc.get("verdict")) and bool(
                 (_ydoc.get("give_up") or {}).get("blocker"))
-            and _ydoc.get("skipped_pending") == ["c2"],
+            and _ydoc.get("skipped_pending") == ["c1"],
             f"{_ydoc.get('verdict')!r} / give_up={_ydoc.get('give_up')} / pending={_ydoc.get('skipped_pending')}")
         for _f in _tmp.glob("机械_crypto_*_yield.json"):
             _f.unlink()

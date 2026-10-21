@@ -98,6 +98,9 @@ _KNOWN_FLAGS = (
     # 两阶段落地（缺陷单 DEF-20261019-04）：把「取数+落原始层（无锁）」与
     # 「从原始层回放→入库（单写者，有锁）」拆成两个入口。默认（不带这两个旗标）行为不变。
     "--raw-only", "--from-raw",
+    # 静态站通道（2026-10-20，规格书 §3.4）：`--source vision` = data.binance.vision 的
+    # 月度/日度 ZIP（不占 API weight）。**缺省仍 api** ⇒ 不带这两个旗标时行为逐位不变。
+    "--source", "--vision-threads",
 )
 
 CMD = "加密日更"
@@ -223,6 +226,44 @@ def emit_json(ok: bool, data=None, code: str = "", msg: str = "") -> None:
     env = {"schema": 1, "ok": ok, "command": CMD}
     env["data" if ok else "error"] = data if ok else {"code": code, "message": msg}
     print(json.dumps(env, default=str), flush=True)
+
+
+def _sum_rows(summary: dict) -> int:
+    """一次运行的总行数 —— **两种模式共用这一个口径**（规格书 §3.3）。
+
+    🔴 为什么单列一个函数（2026-10-20）：`--raw-only` 打的是「完成：17280 行」，
+    `--from-raw`/缺省路径打的是 `完成：12.3s`、行数只散在各 `datasets[*].rows` 里 ⇒
+    生产侧编排器（只认 `rows=`）把**整晚统计成 row=0**（回补实战踩到）。
+    现在：两条路都先把 `summary["rows"]` 补齐（`--raw-only` 本来就是顶层 rows），
+    人读行一律带 `rows=`，`--json` 一律有 `data.rows`。
+    """
+    if "rows" in summary:
+        try:
+            return int(summary.get("rows") or 0)
+        except (TypeError, ValueError):
+            return 0
+    tot = 0
+    for v in (summary.get("datasets") or {}).values():
+        try:
+            tot += int((v or {}).get("rows") or 0)
+        except (TypeError, ValueError):
+            pass
+    return tot
+
+
+def _throttle_summary(http) -> dict:
+    """把"这一次跑被节流了多少"变成可读读数（进 `--json`，也供回归断言）。
+
+    ⚠️ 只报数、不改判据：节流是**护栏**（防封 IP），不是失败原因；但"速度慢"必须能归因到它，
+    否则运维会把"每秒 2.5 个请求"当成源侧慢（2026-10-20 实测就是这么误判了一上午）。
+    """
+    b = getattr(http, "_bucket", None)
+    return {"enabled": bool(getattr(http, "throttle", False)),
+            "weight_used": int(getattr(http, "weight_used", 0) or 0),
+            "waited_s": round(float(getattr(http, "throttle_waited_s", 0.0) or 0.0), 1),
+            "bans": int(getattr(http, "bans", 0) or 0),
+            "ban_remaining_s": round(CS.ban_remaining_s(), 1),
+            "bucket": (b.stats() if b is not None and hasattr(b, "stats") else {})}
 
 
 def connect_db(*, read_only: bool = True, create: bool = False):
@@ -654,6 +695,86 @@ def _units_for_days(days: list) -> list:
     return out
 
 
+def _day_dt(d) -> datetime:
+    """`date` → 当日 00:00 的 UTC naive datetime（窗口端点统一口径）。"""
+    return datetime(d.year, d.month, d.day)
+
+
+def raw_replay_units(http, ident: str, days: list) -> tuple:
+    r"""`--from-raw` 专用：按**原始层实际记录过的请求窗口**把待补日切成可回放的单元。
+
+    返回 `(units, missing_days)`：
+
+    * `units = [([date…], datetime s, datetime s_end)]` —— 每项的窗口都**能被原始层回答**
+      （就是当初 `--raw-only` / 静态站落层时记下的那个请求窗口，必要时裁到本次请求范围内）；
+    * `missing_days` = 请求里有、但原始层**没有任何窗口**覆盖的日（升序）。
+
+    🔴 为什么需要（2026-10-20，规格书 §3.1 + 回补实战）：
+      原始层里**每个标的的 cover 各不相同** —— 同一份文件会被后来的写入覆盖，粒度也不一致
+      （逐日 / 5 天以上宽段 / 静态站月度 CSV）。调用方给"整年"窗口时，旧实现照整年发一次
+      回放请求，而原始层只有 100 天那份 ⇒ `_assert_window` 判"覆盖不了" ⇒ **整段 fail-closed**，
+      已经落好的 100 天**一行都入不了库**；反过来（原始层是逐日、请求是宽段）同样被拒。
+      按"原始层真有的窗口"切段后：有多少灌多少，缺的部分**显式报 raw_missing**（不写 0）。
+
+    ⚠️ 刻意**不做**的三件事：
+      · 不猜端点语义 —— 窗口全部来自 `.meta.chunks[*].params`（`RawReplayClient.unit_windows`）；
+      · 不把"窗口覆盖"当"数据一定齐" —— 回放仍走同一套分页/裁剪/写后核对；
+      · 不改网络侧行为 —— 只有回放客户端有 `unit_windows`；`HttpClient` 仍走 `_units_for_days`。
+    """
+    if not days:
+        return [], []
+    lo_day, hi_day = days[0], days[-1]
+    try:
+        wins = http.unit_windows(
+            ident, {"startTime": CS.dt_to_ms(_day_dt(lo_day))})
+    except Exception as ex:                                  # noqa: BLE001
+        # 没有该接口的客户端（桩/老版本）⇒ 退回原路径，口径与改前逐位一致
+        log(f"  ⚠️ 回放窗口探测不可用（{type(ex).__name__}: {str(ex)[:80]}）⇒ 退回按请求窗口切段")
+        return ([_std_unit(u) for u in _units_for_days(days)], [])
+    want = set(days)
+    covered: set = set()
+    units: list = []
+    for ws, we in wins:
+        try:
+            lo = CS.ms_to_dt(ws).date()
+            # `endTime` 是"闭区间近似"（`_fetch_*` 传 `s_end-1s`）⇒ 减 1ms 取**最后一个有数据的日**
+            hi = CS.ms_to_dt(int(we) - 1).date()
+        except (TypeError, ValueError):
+            continue
+        seg = sorted(d for d in want if lo <= d <= hi and d not in covered)
+        if not seg:
+            continue
+        covered.update(seg)
+        s = max(_day_dt(lo), _day_dt(lo_day))
+        s_end = min(_day_dt(hi) + timedelta(days=1), _day_dt(hi_day) + timedelta(days=1))
+        if s_end <= s:
+            continue
+        units.append((seg, s, s_end))
+    missing = sorted(want - covered)
+    # 覆盖不到的段**照样下发**（让回放客户端 fail-closed 点名 `raw_missing` 并记 fail），
+    # 但按原切分（短段逐日/长段整段）—— 这些段本来就没有字节，一条宽的报一次更清楚、也不写 0。
+    for run in contiguous_runs(missing):
+        for u in raw_day_runs(run):
+            units.append((u, _day_dt(u[0]), _day_dt(u[-1]) + timedelta(days=1)))
+    units.sort(key=lambda x: (x[1], x[0][0]))
+    return units, missing
+
+
+def _std_unit(u) -> tuple:
+    """`_units_for_days` 的一个单元（日列表）→ `(days, s, s_end)` 三元组。"""
+    u = list(u)
+    return (u, _day_dt(u[0]), _day_dt(u[-1]) + timedelta(days=1))
+
+
+def _units_for_http(http, ident: str, days: list) -> tuple:
+    """待补日 → 请求单元 `[(days, s, s_end)]`；**回放客户端**改按原始层窗口切（见上）。"""
+    if not days:
+        return [], []
+    if hasattr(http, "unit_windows"):
+        return raw_replay_units(http, ident, days)
+    return ([_std_unit(u) for u in _units_for_days(days)], [])
+
+
 _ONBOARD_CACHE: dict = {}
 
 
@@ -679,12 +800,14 @@ def land_kline(con, http, symbol: str, freq: str, days: list, *, force: bool) ->
     todo = [d for d in days if force or d not in done]
     ok = failed = deferred = row_total = 0
     wide = 0
-    for unit in _units_for_days(todo):
+    # 🔴 2026-10-20（规格书 §3.1）：待补日 → 请求单元走 `_units_for_http` ——
+    #    `--from-raw` 时它按**原始层实际记录过的窗口**切段（每个标的 cover 不同 ⇒ 整年窗口
+    #    会被 fail-closed 整段拒掉），网络侧仍是 `_units_for_days`（逐位不变）。
+    units, raw_missing = _units_for_http(http, f"{symbol}.klines.{freq}", todo)
+    for unit, s, s_end in units:
         if len(unit) > 1:
             wide += 1
         t = time.time()
-        s = datetime(unit[0].year, unit[0].month, unit[0].day)
-        s_end = datetime(unit[-1].year, unit[-1].month, unit[-1].day) + timedelta(days=1)
         try:
             rows = _fetch_kline(http, symbol, freq, s, s_end)
             n = bulk_replace(con, "kline",
@@ -727,7 +850,9 @@ def land_kline(con, http, symbol: str, freq: str, days: list, *, force: bool) ->
                 log(f"  ✗ kline {symbol} {freq} {unit[0]}~{unit[-1]} 失败：{str(ex)[:140]}")
                 failed += len(unit)
     return {"ok": ok, "skipped": len(days) - len(todo), "failed": failed,
-            "deferred": deferred, "rows": row_total, "wide_chunks": wide}
+            "deferred": deferred, "rows": row_total, "wide_chunks": wide,
+            # `--from-raw` 且原始层没有任何窗口覆盖的日（显式上报；网络侧恒空）
+            "raw_missing_days": raw_missing}
 
 
 def per_symbol_todo_days(days: list, wm, *, lookback_days: int = FUNDING_LOOKBACK_DAYS,
@@ -937,12 +1062,12 @@ def land_funding(con, http, symbol: str, days: list, *, force: bool,
     ok = failed = deferred = row_total = 0
     no_gain = 0
     wide = 0
-    for unit in _units_for_days(todo):
+    # 同 `land_kline`：`--from-raw` 时按原始层记录过的窗口切段（2026-10-20，规格书 §3.1）
+    units, raw_missing = _units_for_http(http, f"{symbol}.funding", todo)
+    for unit, s, s_end in units:
         if len(unit) > 1:
             wide += 1
         t = time.time()
-        s = datetime(unit[0].year, unit[0].month, unit[0].day)
-        s_end = datetime(unit[-1].year, unit[-1].month, unit[-1].day) + timedelta(days=1)
         try:
             rows = _fetch_funding(http, symbol, s, s_end)
             # 不缩水护栏：只对**强制重取**的日子生效，且 `--force-days`/`--full` 时**关掉**
@@ -987,7 +1112,7 @@ def land_funding(con, http, symbol: str, days: list, *, force: bool,
                 failed += len(unit)
     return {"ok": ok, "skipped": len(days) - len(todo), "failed": failed,
             "deferred": deferred, "rows": row_total, "wide_chunks": wide,
-            "no_gain": no_gain}
+            "no_gain": no_gain, "raw_missing_days": raw_missing}
 
 
 def land_recent_stats(con, http, symbol: str, days: list, *, datasets: tuple) -> dict:
@@ -2351,9 +2476,11 @@ def run_raw_only(a: dict, freqs: tuple, datasets: tuple, days: list, *, force: b
         "failed": http.raw_failed,
         "root": str(RAWLAYER.RAW_ROOT / CS.RAW_DOMAIN),
     }
+    # 自我节流读数（2026-10-20）：编排器/复盘要能分辨"节流把速度压住了"还是"源慢"
+    summary["throttle"] = _throttle_summary(http)
     if http.raw_failed:
         log(f"⚠️ 原始层写失败 {http.raw_failed} 次（缺口待门禁/补拉发现）")
-    log(f"[raw-only] 完成：{summary['rows']} 行 / {summary['elapsed_s']}s "
+    log(f"[raw-only] 完成：rows={summary['rows']}｜{summary['elapsed_s']}s "
         f"= **{summary['rows_per_s']} 行/s**｜请求 {http.calls} 次"
         f"｜原始层 {http.raw_files} 份文件/{http.raw_written} 个分片"
         f"｜跳过已有 {summary['skipped_days']} (标的×日)"
@@ -2371,12 +2498,157 @@ def run_raw_only(a: dict, freqs: tuple, datasets: tuple, days: list, *, force: b
 
 
 
+def _symbols_for_vision(sym_arg: str) -> list:
+    """vision 通道的标的来源：显式清单 / `all`。
+
+    `all` **不打 API**：直接读库里的 `symbol_meta`（`--symbols all` 的口径与 D4 池一致 ——
+    库内那批就是当初按"可交易 ∩ 请求"过滤后的结果）。
+    """
+    s = (sym_arg or "").strip()
+    if s and s.lower() != "all":
+        return [x.strip().upper() for x in s.split(",") if x.strip()] or list(DEFAULT_SYMBOLS)
+    con = connect_db(read_only=True)
+    try:
+        rows = con.execute("SELECT DISTINCT symbol FROM symbol_meta ORDER BY 1").fetchall()
+    finally:
+        con.close()
+    return [r[0] for r in rows if r[0]]
+
+
+def run_vision_source(a: dict, freqs: tuple, datasets: tuple, days: list) -> int:
+    r"""`--source vision`：静态站 ZIP → 原始层（ident 带 `.csv`）→ 入库，**一条链**。
+
+    规格书 §3.4 的"转正"实现（把 `工作区\加密历史回补_20261019\_vision_bulk.py` /
+    `_vision_land.py` 的能力收进正式脚本）。三个要点：
+
+    * **不占 API weight**：CDN 静态文件（实测 12 线程 63,700 行/s），
+      所以"4 路并行封 IP"那条限频事故在这里不适用 —— 但仍**不鼓励**开几百线程；
+    * **默认不变**：`--source` 缺省 `api`；本分支只在显式 `--source vision` 时进入；
+    * **只做 kline**：静态站还有 `fundingRate` 月度档，本版未接 ⇒ 显式 `bad_args`
+      （悄悄降级成"什么都没做"是最坏的行为）。
+    """
+    global _t0
+    import _visionsrc as VI                                     # 局部导入：api 路径零开销
+    if tuple(datasets) != ("kline",):
+        log(f"bad_args: --source vision 目前只支持 `--datasets kline`（收到 {list(datasets)}）"
+            f"；静态站的 fundingRate/metrics 档本版未接")
+        return 2
+    try:
+        lo, hi = days[0], days[-1]
+    except IndexError:
+        log("bad_args: 日集合为空")
+        return 2
+    t0 = time.time()
+    symbols = _symbols_for_vision(a["symbols"])
+    try:
+        threads = int(a["vision_threads"] or VI.DEFAULT_THREADS)
+    except ValueError:
+        log(f"bad_args: --vision-threads 须为整数，得到 {a['vision_threads']!r}")
+        return 2
+    try:
+        plan = VI.plan_jobs(symbols, freqs, lo, hi)
+    except VI.VisionError as ex:
+        log(f"bad_args: {ex}")
+        return 2
+    jobs = plan["monthly"] + plan["daily"]
+    b = plan["bounds"]
+    log(f"[vision] 标的 {len(symbols)}｜周期 {'/'.join(freqs)}｜窗口 {lo} ~ {hi}"
+        f"（月度档到 {b['last_complete_month']}、日度档到 {b['daily_available_until']}）")
+    log(f"[vision] 任务：月度 {len(plan['monthly'])} + 日度 {len(plan['daily'])}"
+        f"｜源侧还没有的日 {len(plan['not_yet'])}（不是失败）｜线程 {threads}"
+        f"｜原始层={RAWLAYER.RAW_ROOT / CS.RAW_DOMAIN}")
+    if plan["not_yet"]:
+        _ny = sorted({x["day"] for x in plan["not_yet"]})
+        log(f"[vision] ⏳ {len(_ny)} 个日期源侧尚未发布（最新 {_ny[-1]}），本轮到 "
+            f"{b['daily_available_until']} 为止 —— 明天重跑会自动补上")
+    dl = VI.download(jobs, domain=CS.RAW_DOMAIN, threads=threads, log=log) if jobs else \
+        {"ok": 0, "skip": 0, "missing": 0, "fail": 0, "rows": 0,
+         "elapsed_s": 0.0, "missing_detail": [], "fail_detail": []}
+    log(f"[vision] 下载完成：ok={dl['ok']} skip={dl['skip']} 404={dl['missing']} "
+        f"fail={dl['fail']}｜{dl['rows']:,} 行｜{dl.get('elapsed_s', 0)}s")
+    if dl["fail_detail"]:
+        for x in dl["fail_detail"][:5]:
+            log(f"  ✗ {x['symbol']} {x['freq']} {x['day']}：{x['why']}")
+
+    # ---------------- 入库（单写者：自取 crypto 写锁）----------------
+    if not os.environ.get("ADATA_MECH_LOCK_HELD"):
+        tok, why = _self_lock_backfill()
+        if tok is None:
+            log(f"rejected: 取不到 crypto 写锁（{why}）—— 下载已完成、本轮不入库，rc=3")
+            emit_json(False, {"mode": "vision", "download": dl,
+                              "symbols": len(symbols)},
+                      code="locked", msg=f"取不到 crypto 写锁：{why}")
+            return 3
+        import atexit as _atexit
+        _atexit.register(lambda: _self_unlock_backfill(tok))
+        log(f"已自取 crypto 写锁（--source vision 入库是单写者，等待 {why}）")
+    budget = float(a["budget"]) or 0.0
+    t_land = time.time()
+    con = connect_db(read_only=False, create=True)
+    ensure_schema(con)
+    rows_landed = 0
+    n_ok = n_empty = 0
+    pending = 0
+    try:
+        for fq in freqs:
+            for sym in symbols:
+                if budget and (time.time() - t_land) > budget:
+                    pending += 1
+                    continue
+                files = VI.raw_files(CS.RAW_DOMAIN, sym, fq, lo, hi)
+                if not files:
+                    n_empty += 1
+                    continue
+                try:
+                    r = VI.land_one(con, sym, fq, files)
+                except Exception as ex:                        # noqa: BLE001
+                    log(f"  ✗ 入库 {sym} {fq} 失败：{type(ex).__name__}: {str(ex)[:140]}")
+                    continue
+                n_ok += 1
+                rows_landed += int(r.get("rows") or 0)
+                if n_ok % 50 == 0:
+                    log(f"  [vision] 入库 {n_ok} 个 (标的×周期)｜{rows_landed:,} 行｜"
+                        f"{round(time.time() - t_land, 1)}s")
+    finally:
+        con.close()
+    summary = {"mode": "vision",
+               "source": "vision",
+               "symbols": len(symbols), "freqs": list(freqs),
+               "days": len(days), "bounds": b,
+               "plan": {"monthly": len(plan["monthly"]), "daily": len(plan["daily"]),
+                        "not_yet": len(plan["not_yet"])},
+               "download": dl,
+               "land": {"ok_idents": n_ok, "empty": n_empty, "pending": pending,
+                        "elapsed_s": round(time.time() - t_land, 1)},
+               # 🔴 `rows` = **两条模式的统一口径**（规格书 §3.3）：这里报的是**入库行数**
+               #    （下载行数另在 download.rows，可对照）
+               "rows": rows_landed,
+               "elapsed_s": round(time.time() - t0, 1),
+               "not_yet_detail": plan["not_yet"][:20],
+               "missing_detail": dl.get("missing_detail") or [],
+               "fail_detail": dl.get("fail_detail") or []}
+    # ⚠️ `rows=` 后面**只许裸数字**（独立复核点出：`{rows_landed:,}` 的千分位会让
+    #    生产侧 `rows=(\d+)` 正则只截到第一个逗号前 —— 与 §3.3 统一口径的目的正好相反）
+    log(f"[vision] 入库完成：{n_ok} 个 (标的×周期)｜rows={rows_landed}（{rows_landed:,} 行）｜"
+        f"{summary['land']['elapsed_s']}s｜空 {n_empty}｜未跑(预算) {pending}")
+    if dl["fail"] or pending:
+        emit_json(False, summary, code=("partial_fail" if dl["fail"] else "budget_exhausted"),
+                  msg=(f"{dl['fail']} 个文件下载/落盘失败" if dl["fail"]
+                       else f"预算耗尽，{pending} 个 (标的×周期) 未入库（可续跑）"))
+        notify_backup()
+        return 1
+    emit_json(True, summary)
+    notify_backup()
+    return 0
+
+
 def parse_args(argv: list) -> dict:
     """手写解析（与 md_tools 同风格：未知参数已由 guard 拦下，这里只取值）。"""
     a = {"dry_run": False, "full": False, "symbols": "", "freqs": "", "start": "",
          "end": "", "datasets": "", "budget": 0.0, "pause": 0.15, "force_days": "",
          "no_verify": False, "funding_backfill": False, "chunk_days": "365",
-         "raw_only": False, "from_raw": False}
+         "raw_only": False, "from_raw": False,
+         "source": "api", "vision_threads": ""}
     i = 0
     while i < len(argv):
         x = argv[i]
@@ -2399,7 +2671,8 @@ def parse_args(argv: list) -> dict:
         elif x == "--json":
             pass                                   # 已在 main 里置 JSON_MODE
         elif x in ("--symbols", "--freqs", "--start", "--end", "--datasets",
-                   "--budget", "--pause", "--force-days", "--chunk-days"):
+                   "--budget", "--pause", "--force-days", "--chunk-days",
+                   "--source", "--vision-threads"):
             v = argv[i + 1] if i + 1 < len(argv) else ""
             a[x[2:].replace("-", "_")] = v
             i += 1
@@ -2420,6 +2693,14 @@ def main(argv: list) -> int:
         return 2
     if a["from_raw"] and a["funding_backfill"]:
         log("bad_args: --from-raw 与 --funding-backfill 互斥（两个入口都会自取写锁 ⇒ 自我死锁）")
+        return 2
+    src = (a["source"] or "api").strip().lower()
+    if src not in ("api", "vision"):
+        log(f"bad_args: --source 只能是 api|vision（收到 {a['source']!r}）")
+        return 2
+    if src == "vision" and (a["raw_only"] or a["from_raw"] or a["funding_backfill"]):
+        log("bad_args: --source vision 与 --raw-only/--from-raw/--funding-backfill 互斥"
+            "（vision 是自成一链的通道：下载→落原始层→入库）")
         return 2
 
     end = _d(a["end"]) if a["end"] else _utcnow()
@@ -2451,6 +2732,10 @@ def main(argv: list) -> int:
             log(f"bad_args: 未知周期 {f!r}（可用 {'/'.join(CS.BINANCE_INTERVALS)}）{hint}")
             return 2
     datasets = tuple(d.strip() for d in a["datasets"].split(",") if d.strip()) or ALL_DATASETS
+    # `--source vision` 只做 kline ⇒ **不给 `--datasets` 时缺省就是 kline**（而不是报错：
+    # "我什么都没做"是最坏的行为，而"只做它能做的那一样"是可预期的）
+    if src == "vision" and not a["datasets"].strip():
+        datasets = ("kline",)
     for d in datasets:
         if d not in ALL_DATASETS:
             log(f"bad_args: 未知数据集 {d!r}（可用 {'/'.join(ALL_DATASETS)}）")
@@ -2476,14 +2761,23 @@ def main(argv: list) -> int:
     if a["dry_run"]:
         plan = {"start": str(start), "end": str(end), "days": len(days), "freqs": list(freqs),
                 "datasets": list(datasets), "dry_run": True,
+                "source": src,
                 "note": "dry-run：只报计划，未联网、未写库"}
         log(f"[dry-run] 区间 {start} ~ {end}（{len(days)} 个 UTC 日）"
-            f" 周期={'/'.join(freqs)} 数据集={'/'.join(datasets)}")
+            f" 周期={'/'.join(freqs)} 数据集={'/'.join(datasets)} 通道={src}")
         log(f"[dry-run] 标的：{a['symbols'] or ','.join(DEFAULT_SYMBOLS)}")
         log("[dry-run] 注：持仓量/多空比/主动买卖量交易所只保留最近 30 天，更早区间要不到数据")
         log("[dry-run] 注：PowerShell 下逗号列表请加引号（--freqs \"1m,1d\"）")
+        if src == "vision":
+            log("[dry-run] 注：vision 通道只做 kline；月度档到上月、日度档到 T-2（源侧还没有的日不算失败）")
         emit_json(True, plan)
         return 0
+
+    # ================= 静态站通道：--source vision（规格书 §3.4）=================
+    # 位置在 `--raw-only` 之前：它是**自成一链**的通道（下载 → 落原始层 → 入库），
+    # 不吃 api 那套 `--raw-only/--from-raw` 的两阶段参数。缺省 `--source api` ⇒ 不进这里。
+    if src == "vision":
+        return run_vision_source(a, freqs, datasets, days)
 
     # ================= 两阶段落地的第一阶段：--raw-only（**完全不碰 duckdb**）=============
     # 位置刻意在这里：**开库之前**。两阶段的全部意义就是"取数+落原始层"这一段能多路并行，
@@ -2788,6 +3082,9 @@ def main(argv: list) -> int:
                         r = land_kline(con, http, sym, f, _todo, force=force_all)
                         for k in ("ok", "skipped", "failed", "deferred", "rows"):
                             agg[k] += r.get(k, 0)
+                        # `--from-raw`：原始层没有任何窗口覆盖的日（显式计数，见 raw_replay_units）
+                        agg["raw_missing"] = (agg.get("raw_missing", 0)
+                                              + len(r.get("raw_missing_days") or ()))
                 elif ds == "funding":
                     # 同上（资金费独立水位；它不受 30 天限制，可全历史）。
                     # 🔴 2026-10-18（E-07）：`gaps=` 传**点级**中间洞 —— 不然"某天少一个结算点"
@@ -2813,6 +3110,8 @@ def main(argv: list) -> int:
                     for k in ("ok", "skipped", "failed", "deferred", "rows"):
                         agg[k] += r.get(k, 0)
                     agg["no_gain"] = agg.get("no_gain", 0) + r.get("no_gain", 0)
+                    agg["raw_missing"] = (agg.get("raw_missing", 0)
+                                          + len(r.get("raw_missing_days") or ()))
         agg["elapsed_s"] = round(time.time() - t_ds, 1)
         summary["datasets"][ds] = agg
         summary["failed"] += agg.get("failed", 0)
@@ -2834,6 +3133,10 @@ def main(argv: list) -> int:
 
     con.close()
     summary["elapsed_s"] = round(time.time() - _t0, 1)
+    # 🔴 行数**必须顶层可读**（规格书 §3.3）：两条路（`--raw-only` / 缺省与 `--from-raw`）
+    #    统一由 `_sum_rows` 算出 `summary["rows"]`，人读行一律带 `rows=`、`--json` 一律有
+    #    `data.rows` —— 否则只认 `rows=` 的编排器会把整晚统计成 row=0（回补实战踩到）。
+    summary["rows"] = _sum_rows(summary)
     # 原始层统计进 summary（可判读）：写了几份 / 失败几次。
     # ⚠️ 失败**不阻断**取数（原始层是新增要求），但必须显式报出 —— 缺口由门禁
     # 「原始层质检」与凌晨补拉任务兜住，不许静默。
@@ -2843,6 +3146,7 @@ def main(argv: list) -> int:
         "failed": http.raw_failed,
         "root": str(RAWLAYER.RAW_ROOT / CS.RAW_DOMAIN),
     }
+    summary["throttle"] = _throttle_summary(http)
     if http.raw_failed:
         log(f"⚠️ 原始层写失败 {http.raw_failed} 次（取数未受影响；缺口待门禁/补拉发现）")
     elif from_raw:
@@ -2868,7 +3172,8 @@ def main(argv: list) -> int:
             return 1
 
     if summary["failed"]:
-        log(f"完成（有失败）：{summary['failed']} 项失败，见上方 ✗ 行；重跑本命令会自动重做失败项")
+        log(f"完成（有失败）：rows={summary.get('rows', 0)}｜{summary['failed']} 项失败，"
+            f"见上方 ✗ 行；重跑本命令会自动重做失败项")
         emit_json(False, summary, code="partial_fail",
                   msg=f"{summary['failed']} 项失败（import_log 已记 fail，重跑自动重做）")
         notify_backup()
@@ -2880,14 +3185,15 @@ def main(argv: list) -> int:
     # 区别只在于**文案与 code**：`budget_exhausted`（时间不够，下轮续，**不是数据/源的问题**）
     # 与 `partial_fail`（真失败，import_log 已记 fail）必须能一眼分开。
     if summary.get("pending_total"):
-        log(f"完成（**未跑完**）：{summary['pending_total']} 个标的因预算窗口耗尽未跑 —— "
+        log(f"完成（**未跑完**）：rows={summary.get('rows', 0)}｜"
+            f"{summary['pending_total']} 个标的因预算窗口耗尽未跑 —— "
             f"下一轮按滚动续跑自动继续；这不是失败，别按失败排查")
         emit_json(False, summary, code="budget_exhausted",
                   msg=f"预算窗口耗尽：{summary['pending_total']} 个标的未跑（可续跑；非失败）")
         notify_backup()
         return 1
 
-    log(f"完成：{summary['elapsed_s']}s")
+    log(f"完成：rows={summary.get('rows', 0)}｜{summary['elapsed_s']}s")
     emit_json(True, summary)
     notify_backup()
     return 0
@@ -2897,6 +3203,7 @@ if __name__ == "__main__":
     from _cli import guard_argv as _guard
     _guard(_KNOWN_FLAGS, __doc__,
            value_flags=("--symbols", "--freqs", "--start", "--end", "--datasets",
-                        "--budget", "--pause", "--force-days"),
+                        "--budget", "--pause", "--force-days", "--chunk-days",
+                        "--source", "--vision-threads"),
            command=CMD, allow_positional=False)
     sys.exit(_LOG.run(main, sys.argv[1:]))

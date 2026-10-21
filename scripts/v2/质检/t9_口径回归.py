@@ -1,4 +1,5 @@
 r"""T9 口径回归:golden fixture 冻结值 vs 实时指标库逐位比对(2026-09-27 数据库优化 P2)
+用法：%PY% scripts\v2\质检\t9_口径回归.py [--json] [--self-test]（也由 run_all.py 以模块方式调用）
 fixture = scripts/v2/质检/fixtures/golden_ind_day.parquet(3 只样本 day 频全历史)。
 
 生成/重生成命令 = `%PY% scripts\v2\质检\生成T9金标.py`（E 盘 lake 版，2026-10-13 资产化；

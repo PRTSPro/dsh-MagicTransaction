@@ -1,0 +1,726 @@
+# -*- coding: utf-8 -*-
+r"""加密取数回归 —— 2026-10-20「脚本升级」三条验收判据的机械版（**离线、可判红**）。
+
+出处：`工作区\加密历史回补_20261019\交接_脚本与技能升级规格_20261020.md` §4 的三条判据
++ 本次四项脚本改动的负例。**不打网络、不碰真库、不碰 D 盘原始层**（全部内存/桩）。
+
+判据
+=====
+    R1 cover 切窗   `--from-raw` 按原始层**实际记录过的窗口**自动切段：
+                    · 构造一个 cover 只有 100 天的标的 + **整年**请求 ⇒
+                      **那 100 天必须全部入库**（旧行为：整段 fail-closed，一行也进不去）；
+                    · 覆盖不到的日子 ⇒ 显式 `raw_missing`（记 fail、**不写 0**）；
+                    · 负例（红）：按旧的"按请求窗口切"方式回放 ⇒ 必抛 `RawMissingError`。
+    R2 令牌桶       模拟 4 路并发（假时钟 + 会真的回 418 的桩源）：
+                    · 开节流 ⇒ **不出现 418**、速率 ≤ `WEIGHT_LIMIT_PER_MIN × WEIGHT_SAFETY`；
+                    · 负例（红）：不走节流的客户端在同一桩源上**必被打回 418**；
+                    · 端点权重按 limit 是 1/2/5/10；`banned until` / `Retry-After` 解析正确。
+    R3 输出格式     `--raw-only` 与 `--from-raw`/缺省路径的 `--json` **都有 `rows` 字段**，
+                    人读行的收尾也带 `rows=`（生产侧编排器只认它）。
+    R4 静态站入库   vision CSV（gz）→ DuckDB 直读 → `kline`：行数对得上、
+                    DELETE 只覆盖本批实际期（不误删相邻月份）。
+
+跑法
+=====
+    %PY% scripts\v2\质检\加密取数回归.py            # 人读
+    %PY% scripts\v2\质检\加密取数回归.py --json     # 机器接口（envelope schema=1）
+    %PY% scripts\v2\质检\加密取数回归.py --self-test  # 同缺省（保留习惯）
+
+退出码：0 全过 / 1 有红 / 2 用法错
+"""
+from __future__ import annotations
+
+import io
+import json
+import sys
+import threading
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[3]           # E:\A-data
+sys.path.insert(0, str(ROOT / "scripts" / "v2"))
+sys.path.insert(0, str(ROOT / "scripts" / "v2" / "落地"))
+
+import _cryptosrc as CS                                                  # noqa: E402
+import 加密日更 as RIJ                                                   # noqa: E402
+
+JSON_MODE = "--json" in sys.argv
+FAILS: list[str] = []
+CASES: list[dict] = []
+
+
+def ok(name: str, detail: str = "") -> None:
+    CASES.append({"name": name, "ok": True, "detail": detail})
+    if not JSON_MODE:
+        print(f"  ✓ {name}" + (f"｜{detail}" if detail else ""), flush=True)
+
+
+def bad(name: str, detail: str = "") -> None:
+    CASES.append({"name": name, "ok": False, "detail": detail})
+    FAILS.append(f"{name}：{detail}")
+    print(f"  ✗ {name}｜{detail}", flush=True)
+
+
+def section(title: str) -> None:
+    if not JSON_MODE:
+        print(f"\n【{title}】", flush=True)
+
+
+# ---------------------------------------------------------------- R1：cover 切窗
+
+class _MemStore:
+    """内存版原始层（自检/回归用）—— 只实现 `RawReplayClient` 要的四件事。"""
+
+    def __init__(self, files: dict):
+        #: `{(day, ident): (payload_bytes, meta_dict)}`
+        self.files = dict(files)
+
+    def days(self) -> list:
+        return sorted({d for (d, _i) in self.files})
+
+    def has(self, day: str, ident: str) -> bool:
+        return (day, ident) in self.files
+
+    def read(self, day: str, ident: str):
+        v = self.files.get((day, ident))
+        return v[0] if v else None
+
+    def meta(self, day: str, ident: str) -> dict:
+        v = self.files.get((day, ident))
+        return dict((v[1] if v else {}) or {})
+
+
+def _ms(dt: datetime) -> int:
+    """裸 datetime **按 UTC** 解释成毫秒（踩过的坑：`.timestamp()` 会按本地时区 UTC+8 算 ⇒
+    首根 bar 落到前一天 16:00，被 `clip_rows` 裁掉一根，看起来像"少一行"）。"""
+    return int(dt.replace(tzinfo=timezone.utc).timestamp() * 1000)
+
+
+def _bars(sym: str, freq: str, start: datetime, n: int) -> list:
+    """构造 n 根 1d K 线（12 列，与 Binance 响应同构）。"""
+    span = CS.INTERVAL_MS[freq]
+    out = []
+    for i in range(n):
+        t = _ms(start + timedelta(milliseconds=span * i))
+        out.append([t, "1.0", "2.0", "0.5", "1.5", "10.0", t + span - 1,
+                    "15.0", 3, "4.0", "6.0", "0"])
+    return out
+
+
+def _mk_kline_file(sym: str, freq: str, lo: datetime, n_bars: int) -> tuple:
+    """→ (`payload_bytes`, `meta`)：一份**单页**原始层文件，请求窗口 = 整个覆盖区间。"""
+    bars = _bars(sym, freq, lo, n_bars)
+    end_ms = bars[-1][0] + CS.INTERVAL_MS[freq]
+    params = {"symbol": sym, "interval": freq, "startTime": _ms(lo),
+              "endTime": end_ms - 1000, "limit": 1500}
+    payload = json.dumps(bars).encode()
+    last_day = (lo + timedelta(days=n_bars - 1)).strftime("%Y-%m-%d")
+    meta = {"chunks_n": 1, "chunks": [{"params": params}],
+            "cover": {"start": lo.strftime("%Y-%m-%d"), "end": last_day}}
+    return payload, meta
+
+
+def _mem_con():
+    """内存 duckdb + crypto 的 9 张表（用本脚本自己的 `ensure_schema`，与生产同源）。"""
+    import duckdb
+    con = duckdb.connect()
+    RIJ.ensure_schema(con)
+    return con
+
+
+def case_r1() -> None:
+    section("R1：`--from-raw` 按原始层 cover 自动切窗（100 天 cover vs 整年请求）")
+    sym, freq = "XUSDT", "1d"
+    lo = datetime(2023, 1, 1)
+    n_cover_days = 100
+    payload, meta = _mk_kline_file(sym, freq, lo, n_cover_days)
+    store = _MemStore({("2023-01-01", f"{sym}.klines.{freq}"): (payload, meta)})
+    client = CS.RawReplayClient(domain="crypto", store=store, log=lambda m: None, budget_s=0)
+    days = RIJ.utc_dates(datetime(2023, 1, 1), datetime(2023, 12, 31))
+    assert len(days) == 365, len(days)
+
+    # ---- ① 负例（红）：按旧的"按请求窗口切"方式回放 —— 整段必被 fail-closed 拒掉
+    old_units = RIJ._units_for_days(days)
+    if len(old_units) != 1:
+        bad("R1 负例前置", f"旧切分应为 1 个宽段，实得 {len(old_units)}")
+    else:
+        u = old_units[0]
+        try:
+            RIJ._fetch_kline(client, sym, freq,
+                             datetime(u[0].year, u[0].month, u[0].day),
+                             datetime(u[-1].year, u[-1].month, u[-1].day) + timedelta(days=1))
+            bad("R1 负例：旧路径必须红", "整年窗口竟然回放成功（说明判据失效）")
+        except CS.RawMissingError:
+            ok("R1 负例：旧路径必红", "整年窗口 → RawMissingError（一行也进不去）")
+
+    # ---- ② 新切分：能覆盖的 100 天必须被切成可回放的段
+    units, missing = RIJ.raw_replay_units(client, f"{sym}.klines.{freq}", days)
+    cov_days = sorted({d for seg, _s, _e in units for d in seg if d not in missing})
+    n_cov = sum(1 for seg, _s, _e in units if seg and seg[0] not in missing for _ in seg)
+    if n_cov == n_cover_days:
+        ok("R1 切窗：覆盖日数", f"{n_cov} 天（= cover）")
+    else:
+        bad("R1 切窗：覆盖日数", f"应 {n_cover_days} 天，实 {n_cov}")
+    if len(missing) == 365 - n_cover_days:
+        ok("R1 切窗：缺日显式上报", f"{len(missing)} 天（{missing[0]} ~ {missing[-1]}）")
+    else:
+        bad("R1 切窗：缺日显式上报", f"应 {365 - n_cover_days} 天，实 {len(missing)}")
+
+    # ---- ③ 端到端：land_kline 走回放 ⇒ 100 天全部入库、缺的日子记 fail
+    con = _mem_con()
+    try:
+        # ⚠️ 落地函数的人读日志走 stderr（缺的那段会打 `✗ …失败：原始层那份的请求窗口…`）——
+        #    本用例**故意**制造缺段，不吞掉就会漏进门禁的「判读」列（那是"我在报缺"，
+        #    不是"本域失败"），还会被 `SKIP`/`WARN` 词表误标。吞掉，只留断言读数。
+        with redirect_stderr(io.StringIO()):
+            r = RIJ.land_kline(con, client, sym, freq, days, force=False)
+        n_rows = con.execute("SELECT count(*) FROM kline WHERE symbol=? AND freq=?",
+                             [sym, freq]).fetchone()[0]
+        n_days = con.execute(
+            "SELECT count(DISTINCT CAST(ts AS DATE)) FROM kline WHERE symbol=? AND freq=?",
+            [sym, freq]).fetchone()[0]
+        if n_rows == n_cover_days and n_days == n_cover_days:
+            ok("R1 端到端：100 天全部入库", f"{n_rows} 行 / {n_days} 天（cover=N 天，未 fail-closed）")
+        else:
+            bad("R1 端到端：100 天全部入库",
+                f"应 {n_cover_days} 行/{n_cover_days} 天，实 {n_rows} 行/{n_days} 天")
+        if len(r.get("raw_missing_days") or ()) == 365 - n_cover_days:
+            ok("R1 端到端：缺的日子报 raw_missing", f"{len(r['raw_missing_days'])} 天记 fail（不写 0）")
+        else:
+            bad("R1 端到端：缺的日子报 raw_missing",
+                f"应 {365 - n_cover_days} 天，实 {len(r.get('raw_missing_days') or ())}")
+        n_fail = con.execute("SELECT count(*) FROM import_log WHERE dataset='kline' "
+                             "AND symbol=? AND status='fail'", [sym]).fetchone()[0]
+        if n_fail == 365 - n_cover_days:
+            ok("R1 账本：缺口记 fail（可被 C6 看见）", f"fail={n_fail}")
+        else:
+            bad("R1 账本：缺口记 fail（可被 C6 看见）", f"应 {365 - n_cover_days}，实 {n_fail}")
+        # 断言加强（独立复核点名过原版太弱）：**行只许落在 cover 覆盖到的那 100 天里**，
+        # 缺的日子**一行都不许有**（"写错日子/写 0 值"都在这一条里被抓）。
+        covered_days = {d for u, _s, _e in units if u and u[0] not in missing for d in u}
+        rows_by_day = dict(con.execute(
+            "SELECT CAST(ts AS DATE), count(*) FROM kline WHERE symbol=? AND freq=? "
+            "GROUP BY 1", [sym, freq]).fetchall())
+        outside = {d: n for d, n in rows_by_day.items() if d not in covered_days}
+        zero_rows = con.execute("SELECT count(*) FROM kline WHERE symbol=? AND freq=? AND "
+                                "(close IS NULL OR close = 0)", [sym, freq]).fetchone()[0]
+        if not outside and zero_rows == 0 and sum(rows_by_day.values()) == n_cover_days:
+            ok("R1 只写 cover 覆盖的日子（不写 0、不越界）",
+               f"{len(rows_by_day)} 天全在 cover 内；0 值行 0")
+        else:
+            bad("R1 只写 cover 覆盖的日子（不写 0、不越界）",
+                f"越界日 {sorted(outside)[:3]}｜0 值 {zero_rows}｜总行 {sum(rows_by_day.values())}")
+    finally:
+        con.close()
+
+    # ---- ④ 「默认行为不变」的可证伪版：网络侧切分必须与旧 `_units_for_days` **逐位相同**
+    class _NoWin:
+        """只有 HttpClient 该有的东西、**没有** `unit_windows`（= API 通道）。"""
+
+    api_units, api_missing = RIJ._units_for_http(_NoWin(), f"{sym}.klines.{freq}", days)
+    expect = [(list(u),
+               datetime(u[0].year, u[0].month, u[0].day),
+               datetime(u[-1].year, u[-1].month, u[-1].day) + timedelta(days=1))
+              for u in RIJ._units_for_days(days)]
+    if api_units == expect and api_missing == []:
+        ok("R1 默认不变：API 通道切分逐位相同",
+           f"{len(api_units)} 个单元（与 `_units_for_days` 完全相同）")
+    else:
+        bad("R1 默认不变：API 通道切分逐位相同",
+            f"单元数 {len(api_units)} vs {len(expect)}；missing={api_missing[:3]}")
+
+
+# ---------------------------------------------------------------- R2：weight 令牌桶
+
+class _VClock:
+    """虚拟时钟（假 sleep 只推进它，不真睡）。"""
+
+    def __init__(self):
+        self.t = 0.0
+        self.lock = threading.Lock()
+
+    def now(self) -> float:
+        return self.t
+
+    def sleep(self, dt: float) -> None:
+        with self.lock:
+            self.t += float(dt)
+
+    def advance(self, dt: float) -> None:
+        with self.lock:
+            self.t += float(dt)
+
+
+class _Resp:
+    def __init__(self, status: int, body: bytes, headers: dict | None = None):
+        self.status_code = status
+        self.content = body
+        self.text = body.decode("utf-8", "replace")
+        self.headers = headers or {}
+
+    def json(self):
+        return json.loads(self.text)
+
+
+class _BanSession:
+    """会**真的**记 60 秒权重窗口并回 418 的桩源（口径按服务端原文）。
+
+    规则：窗口内已用 weight + 本次 > 2400 ⇒ `HTTP 418 code=-1003 banned until <ms>`。
+    每个请求推进虚拟时钟 `cost_s`（模拟真实耗时）。
+    """
+
+    def __init__(self, vc: _VClock, *, weight: int = 10, cost_s: float = 0.05,
+                 limit_per_min: int = 2400):
+        self.vc = vc
+        self.weight = weight
+        self.cost_s = cost_s
+        self.limit = limit_per_min
+        self.hist: list = []
+        self.lock = threading.Lock()
+        self.calls = 0
+        self.banned = 0
+
+    def get(self, url, params=None, timeout=None):          # noqa: D401 - 与 requests 同签名
+        with self.lock:
+            now = self.vc.now()
+            self.hist = [(t, w) for (t, w) in self.hist if now - t < 60.0]
+            used = sum(w for _t, w in self.hist)
+            self.calls += 1
+            if used + self.weight > self.limit:
+                self.banned += 1
+                until = int((now + 60.0) * 1000) + 1_700_000_000_000
+                body = ('{"code":-1003,"msg":"Way too many requests; IP(1.2.3.4) '
+                        'banned until %d"}' % until)
+                return _Resp(418, body.encode())
+            self.hist.append((now, self.weight))
+            used += self.weight
+            self.vc.advance(self.cost_s)
+            return _Resp(200, b"[]", {"X-MBX-USED-WEIGHT-1M": str(used)})
+
+
+def case_r2() -> None:
+    section("R2：weight 令牌桶（模拟 4 路并发 + 会回 418 的桩源）")
+    # ① 端点权重表（klines 1/2/5/10；其余 1）
+    got = {lim: CS.binance_weight("https://fapi.binance.com/fapi/v1/klines", {"limit": lim})
+           for lim in (100, 500, 1000, 1500)}
+    if got == {100: 1, 500: 2, 1000: 5, 1500: 10}:
+        ok("R2 端点权重", str(got))
+    else:
+        bad("R2 端点权重", f"应 {{100:1,500:2,1000:5,1500:10}}，实 {got}")
+    if CS.binance_weight("https://fapi.binance.com/fapi/v1/exchangeInfo", {}) == 1:
+        ok("R2 非 klines 权重按 1")
+    else:
+        bad("R2 非 klines 权重按 1")
+
+    # ② 封禁解析
+    body = '{"code":-1003,"msg":"... banned until 1792455870358"}'
+    if CS.parse_ban_until_ms(body, {}) == 1792455870358:
+        ok("R2 解析 banned until（ms epoch）")
+    else:
+        bad("R2 解析 banned until（ms epoch）", str(CS.parse_ban_until_ms(body, {})))
+    ra = CS.parse_ban_until_ms("", {"Retry-After": "120"})
+    if ra and ra > 0:
+        ok("R2 解析 Retry-After（秒）")
+    else:
+        bad("R2 解析 Retry-After（秒）", str(ra))
+
+    # ③ 负例（红）：**不节流**的客户端在同一桩源上必被打回 418
+    vc0 = _VClock()
+    sess0 = _BanSession(vc0, weight=10, cost_s=0.005)
+    for _ in range(400):                    # 400 × 10 weight，按 0.005s/req 打 = 200 倍超限
+        r = sess0.get("u")
+        if r.status_code == 418:
+            break
+    if sess0.banned > 0:
+        ok("R2 负例：不节流必 418", f"{sess0.calls} 次请求内被封 {sess0.banned} 次")
+    else:
+        bad("R2 负例：不节流必 418", f"{sess0.calls} 次请求竟然没被封（桩源口径坏了）")
+
+    # ③b 负例走**真实客户端**：同一个桩源 + `throttle=False` ⇒ 客户端必命中 418
+    #    （独立复核点出：③ 只证明"桩源会 418"，没证明"客户端不节流就会撞上"）
+    snapshot_ban2 = CS._BAN_UNTIL_MS
+    try:
+        CS._BAN_UNTIL_MS = 0
+        vc1 = _VClock()
+        sess1 = _BanSession(vc1, weight=10, cost_s=0.005)
+        h1 = CS.HttpClient(pause=0.0, budget_s=0.2, proxy="", raw_domain="", throttle=False)
+        h1._s = sess1
+        hit_ban = False
+        # 这里**故意**撞 418：客户端会往 stderr 打「⛔ 命中限流封禁 …」——
+        # 不吞掉就会漏进门禁的「判读」列（那是本用例的预期行为，不是本域失败）。
+        with redirect_stderr(io.StringIO()):
+            try:
+                for _ in range(400):
+                    h1.get_json("https://fapi.binance.com/fapi/v1/klines",
+                                {"symbol": "XUSDT", "interval": "1d", "limit": 1500,
+                                 "startTime": 0, "endTime": 1}, label="neg")
+            except CS.CryptoBudgetError:
+                hit_ban = True
+            except CS.CryptoSourceError:
+                hit_ban = True
+        if sess1.banned > 0 and hit_ban and h1.bans > 0:
+            ok("R2 负例：客户端不节流 ⇒ 撞 418（并转 defer）",
+               f"被封 {sess1.banned} 次 / http.bans={h1.bans} / 抛预算错=defer")
+        else:
+            bad("R2 负例：客户端不节流 ⇒ 撞 418（并转 defer）",
+                f"banned={sess1.banned} bans={h1.bans} raised={hit_ban}")
+    finally:
+        CS._BAN_UNTIL_MS = snapshot_ban2
+        try:
+            if CS.BAN_STATE_PATH.exists():
+                CS.BAN_STATE_PATH.unlink()
+        except OSError:
+            pass
+
+    # ④ 开节流：4 路并发跑同一桩源 ⇒ 不出现 418，且等效速率 ≤ 上限×余量
+    snapshot_ban = CS._BAN_UNTIL_MS
+    try:
+        CS._BAN_UNTIL_MS = 0
+        vc = _VClock()
+        sess = _BanSession(vc, weight=10, cost_s=0.005)
+        bucket = CS.WeightBucket(clock=vc.now, sleep=vc.sleep)
+        http = CS.HttpClient(pause=0.0, budget_s=3600.0, proxy="", raw_domain="",
+                             throttle=True, bucket=bucket)
+        http._s = sess
+        errs: list = []
+
+        def worker(n: int):
+            try:
+                for _ in range(n):
+                    http.get_json("https://fapi.binance.com/fapi/v1/klines",
+                                  {"symbol": "XUSDT", "interval": "1d", "limit": 1500,
+                                   "startTime": 0, "endTime": 1}, label="t")
+            except Exception as ex:                     # noqa: BLE001
+                errs.append(f"{type(ex).__name__}: {str(ex)[:80]}")
+
+        # 每路 100 次（合计 400 次 = 4000 weight）：跑够长，首桶突发额度才被摊平
+        ths = [threading.Thread(target=worker, args=(100,)) for _ in range(4)]
+        for t in ths:
+            t.start()
+        for t in ths:
+            t.join()
+        elapsed = vc.now()
+        weight_total = sess.calls * 10
+        per_min = weight_total / max(1e-9, elapsed) * 60.0
+        cap = CS.WEIGHT_LIMIT_PER_MIN * CS.WEIGHT_SAFETY
+        if sess.banned == 0:
+            ok("R2 节流：4 路并发无 418", f"{sess.calls} 次请求 / 虚拟 {elapsed:.0f}s")
+        else:
+            bad("R2 节流：4 路并发无 418", f"仍被封 {sess.banned} 次")
+        if not errs:
+            ok("R2 节流：4 路并发无异常", "")
+        else:
+            bad("R2 节流：4 路并发无异常", str(errs[:2]))
+        lane_w = 1500.0                      # 1 路 ≈ 2.5 req/s × weight 10 = 1500 weight/min（实测安全值）
+        if per_min <= cap * 1.15:            # 允许首桶突发（6 秒额度）带来的 15% 头寸
+            ok("R2 节流：等效速率受控",
+               f"{per_min:,.0f} weight/min ≤ 上限 {cap:,.0f}（+突发容差）")
+        else:
+            bad("R2 节流：等效速率受控", f"{per_min:,.0f} weight/min > 上限 {cap:,.0f}")
+        # ⚠️ **口径要说清**（独立复核点名过）：规格书 §4 的字面是"≤1 路等效速率"，而 §3.2 定的上限是
+        #    `2400 × 75% = 1800` weight/min；1 路实测安全值是 1500 ⇒ 1800 = **1.2 个单路**。
+        #    两个数都出自规格书，本实现按 §3.2 取 75%（1800）；要压到严格 ≤1 路，把
+        #    `_cryptosrc.WEIGHT_SAFETY` 调成 0.625（=1500）。这条断言把这个映射写死，防以后误读。
+        if abs(cap - CS.WEIGHT_LIMIT_PER_MIN * CS.WEIGHT_SAFETY) < 1e-6:
+            ok("R2 节流：余量口径可读",
+               f"上限 {cap:,.0f}/min = 服务端 {CS.WEIGHT_LIMIT_PER_MIN}/min × {CS.WEIGHT_SAFETY:.0%}"
+               f"（≈{cap / lane_w:.2f} 个单路 {lane_w:,.0f}/min；要严格 ≤1 路取 0.625）")
+        else:
+            bad("R2 节流：余量口径可读", f"cap={cap} 与常量不一致")
+        ok("R2 节流：读数可见", json.dumps(CS._throttle_stats() if hasattr(CS, "_throttle_stats")
+                                          else RIJ._throttle_summary(http), ensure_ascii=False)[:160])
+    finally:
+        CS._BAN_UNTIL_MS = snapshot_ban
+        # 封禁状态是**跨进程共享文件** ⇒ 回归跑完必须还原，别把真日更卡住
+        try:
+            if CS.BAN_STATE_PATH.exists():
+                CS.BAN_STATE_PATH.unlink()
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------- R3：两种模式都有 rows
+
+class _NullLog:
+    def info(self, *a, **k):
+        return None
+
+    def run(self, fn, argv):
+        return fn(argv)
+
+
+class _StubHttp:
+    """`--raw-only`/缺省路径的桩客户端：按端点回**固定的 K 线**，不联网、不落原始层。"""
+
+    def __init__(self, *a, **k):
+        self.calls = 0
+        self.raw_written = 0
+        self.raw_files = 0
+        self.raw_failed = 0
+        self.raw_key = ""
+        self._raw_partial = False
+        self.proxy = "stub"
+        self.budget_s = 900.0
+        self.throttle = True
+        self.weight_used = 0
+        self.throttle_waited_s = 0.0
+        self.bans = 0
+        self._bucket = CS.bucket()
+
+    def new_budget_window(self, label: str = "") -> float:
+        return self.budget_s
+
+    def left(self) -> float:
+        return float("inf")
+
+    def get_json(self, url, params=None, *, label=""):
+        self.calls += 1
+        p = dict(params or {})
+        if "klines" in (url or ""):
+            s = CS.ms_to_dt(int(p.get("startTime") or 0))
+            e = CS.ms_to_dt(int(p.get("endTime") or 0))
+            freq = (p.get("interval") or "1d")
+            span = CS.INTERVAL_MS.get(freq, 86_400_000)
+            n = 0
+            cur = s
+            out = []
+            # ⚠️ 必须用**按 UTC 解释**的毫秒换算（`_ms`）：`cur.timestamp()` 会按本地时区（UTC+8）
+            #    算 ⇒ 首根 bar 落到前一天 16:00、被 `clip_rows` 裁掉 ⇒ 桩源"有数据但一行不进库"，
+            #    于是 R3 那条「字段存在」断言在"值恒 0"时也能绿（独立复核当场点出）。
+            while cur <= e and n < 10:
+                t = _ms(cur)
+                out.append([t, "1.0", "2.0", "0.5", "1.5", "10.0", t + span - 1,
+                            "15.0", 3, "4.0", "6.0", "0"])
+                cur = cur + timedelta(milliseconds=span)
+                n += 1
+            return out
+        return []
+
+
+def _run_capture(fn) -> tuple:
+    """跑 fn() → (rc, stdout 文本)。
+
+    ⚠️ **stderr 也要吞掉**（2026-10-20 实测）：落地函数的人读日志走 stderr，里面有一句
+    `跳过已有 N (标的×日)` —— 漏到门禁的输出尾部会被它的 `SKIP` 判读正则命中
+    （`跳过` 是裸词匹配，不管后面是不是 0）⇒ 本域被误标 `+SKIP`。吞掉之后门禁读到的
+    尾行是「结果：全部通过（26/26 条）」。
+    """
+    buf, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(buf), redirect_stderr(err):
+        rc = fn()
+    return rc, buf.getvalue()
+
+
+def _envelope(stdout: str):
+    env = None
+    for line in stdout.splitlines():
+        line = line.strip()
+        if line.startswith("{") and '"schema"' in line:
+            try:
+                env = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+    return env
+
+
+def case_r3() -> None:
+    section("R3：`--raw-only` 与 `--from-raw`/缺省路径的输出格式（都有 rows）")
+    old_http, old_con, old_notify, old_log = (CS.HttpClient, RIJ.connect_db,
+                                              RIJ.notify_backup, RIJ._LOG)
+    CS.HttpClient = _StubHttp
+    RIJ._LOG = _NullLog()
+    RIJ.notify_backup = lambda: None
+    try:
+        # ① --raw-only：桩客户端 ⇒ rows=0，但**字段必须在**
+        argv = ["--raw-only", "--symbols", "XUSDT", "--freqs", "1d",
+                "--start", "2023-01-01", "--end", "2023-01-05", "--json", "--datasets", "kline"]
+        rc, out = _run_capture(lambda: RIJ.main(argv))
+        env = _envelope(out)
+        got_rows = (env or {}).get("data", {}).get("rows") if isinstance(
+            (env or {}).get("data"), dict) else None
+        if got_rows is not None and int(got_rows) > 0:
+            ok("R3 --raw-only：envelope 有 rows 且 >0", f"rows={got_rows}（5 天 × 1 天 1 根）")
+        else:
+            bad("R3 --raw-only：envelope 有 rows 且 >0", f"rows={got_rows} rc={rc}（0 行 = 桩源/裁剪坏了）")
+
+        # ② 缺省路径（= `--from-raw` 的同一段代码）：内存库 + 桩客户端 ⇒ rows > 0
+        def _con(**kw):
+            return _mem_con()
+
+        RIJ.connect_db = _con
+        argv2 = ["--symbols", "XUSDT", "--freqs", "1d", "--datasets", "kline",
+                 "--start", "2023-01-01", "--end", "2023-01-05", "--json"]
+        rc2, out2 = _run_capture(lambda: RIJ.main(argv2))
+        env2 = _envelope(out2)
+        got2 = (env2 or {}).get("data", {}).get("rows") if isinstance(
+            (env2 or {}).get("data"), dict) else None
+        # 关键：**必须 >0** —— 若 `_sum_rows` 恒返 0（或聚合键写错），「字段存在」这条断言照样绿，
+        # 而那正是本次要防的静默（生产侧整晚统计成 row=0）。独立复核点出的"没牙"就补在这里。
+        if got2 is not None and int(got2) > 0:
+            ok("R3 缺省/from-raw：envelope 有 rows 且 >0", f"rows={got2} rc={rc2}")
+        else:
+            bad("R3 缺省/from-raw：envelope 有 rows 且 >0", f"rows={got2} rc={rc2} env={str(env2)[:160]}")
+    finally:
+        CS.HttpClient, RIJ.connect_db, RIJ.notify_backup, RIJ._LOG = (
+            old_http, old_con, old_notify, old_log)
+
+
+# ---------------------------------------------------------------- R4：静态站 CSV 入库
+
+def _case_r4_plan(VI) -> None:
+    """`plan_jobs` 的切法：整月已发布 ⇒ 月度；不完整月/未发布月 ⇒ 逐日；T-1 之后 ⇒ not_yet。"""
+    from datetime import date as _date
+    # 以 2026-03-15 为"今天"：月度档到 2026-02，日度档到 2026-03-13（T-2）
+    today = _date(2026, 3, 15)
+    p = VI.plan_jobs(["S"], ["1d"], _date(2026, 1, 1), _date(2026, 3, 31), today=today)
+    m = sorted(j["start"].isoformat() for j in p["monthly"])
+    d = sorted(j["start"].isoformat() for j in p["daily"])
+    ny = sorted(j["day"] for j in p["not_yet"])
+    if m == ["2026-01-01", "2026-02-01"]:
+        ok("R4 plan：整月已发布走月度档", str(m))
+    else:
+        bad("R4 plan：整月已发布走月度档", str(m))
+    if d == ["2026-03-01", "2026-03-02", "2026-03-03", "2026-03-04", "2026-03-05",
+             "2026-03-06", "2026-03-07", "2026-03-08", "2026-03-09", "2026-03-10",
+             "2026-03-11", "2026-03-12", "2026-03-13"]:
+        ok("R4 plan：未发布月走日度档（到 T-2）", f"{len(d)} 天（03-01~03-13）")
+    else:
+        bad("R4 plan：未发布月走日度档（到 T-2）", str(d))
+    # 范围到 03-31，而日度档只到 03-13 ⇒ 03-14~03-31 全进 not_yet（源侧还没发布，**不是失败**）
+    if len(ny) == 18 and ny[0] == "2026-03-14" and ny[-1] == "2026-03-31":
+        ok("R4 plan：T-1 及以后进 not_yet（不是失败）", f"{len(ny)} 天（{ny[0]} ~ {ny[-1]}）")
+    else:
+        bad("R4 plan：T-1 及以后进 not_yet（不是失败）",
+            f"{len(ny)} 天：{ny[:2]}…{ny[-1:]}")
+    # 不完整月（范围起点在月中）必须逐日 —— 否则会把范围外的日子带进来（cover 必须诚实）
+    p2 = VI.plan_jobs(["S"], ["1d"], _date(2026, 1, 15), _date(2026, 2, 28), today=today)
+    m2 = sorted(j["start"].isoformat() for j in p2["monthly"])
+    d2 = sorted(j["start"].isoformat() for j in p2["daily"])
+    if m2 == ["2026-02-01"] and d2 and d2[0] == "2026-01-15" and len(d2) == 17:
+        ok("R4 plan：范围首月不完整 ⇒ 逐日", f"月度={m2} 日度 {len(d2)} 天")
+    else:
+        bad("R4 plan：范围首月不完整 ⇒ 逐日", f"月度={m2} 日度={len(d2)} 天")
+
+
+def case_r4() -> None:
+    section("R4：静态站通道（plan 切法 + CSV → DuckDB 直读 → kline，DELETE 不误删）")
+    import gzip
+    import tempfile
+    import _visionsrc as VI
+    _case_r4_plan(VI)
+    sym, freq = "YUSDT", "1d"
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        f_jan = td / "YUSDT-1d-2023-01.csv.gz"
+        f_feb = td / "YUSDT-1d-2023-02.csv.gz"
+
+        def _csv(month_lo: datetime, n: int) -> bytes:
+            rows = [VI.CSV_HEADER]
+            for i in range(n):
+                t = _ms(month_lo + timedelta(days=i))
+                rows.append(f"{t},1.0,2.0,0.5,1.5,10.0,{t + 86_399_000},15.0,3,4.0,6.0,0")
+            return ("\n".join(rows) + "\n").encode()
+
+        f_jan.write_bytes(gzip.compress(_csv(datetime(2023, 1, 1), 31)))
+        f_feb.write_bytes(gzip.compress(_csv(datetime(2023, 2, 1), 28)))
+        con = _mem_con()
+        try:
+            # 先放一行"1 月"的旧数据 + 一行"3 月"（本批没有 3 月文件 ⇒ **不许被删**）
+            con.execute("INSERT INTO kline VALUES ('YUSDT','1d',TIMESTAMP '2023-01-15 00:00:00',"
+                        "9,9,9,9,9,9,9,9,9,'old')")
+            con.execute("INSERT INTO kline VALUES ('YUSDT','1d',TIMESTAMP '2023-03-15 00:00:00',"
+                        "8,8,8,8,8,8,8,8,8,'keep')")
+            r = VI.land_one(con, sym, freq, [
+                ("2023-01-01", str(f_jan), {"start": "2023-01-01", "end": "2023-01-31"}),
+                ("2023-02-01", str(f_feb), {"start": "2023-02-01", "end": "2023-02-28"})])
+            n = con.execute("SELECT count(*) FROM kline WHERE symbol=? AND freq=? "
+                            "AND ts < TIMESTAMP '2023-03-01'",
+                            [sym, freq]).fetchone()[0]
+            march = con.execute("SELECT count(*) FROM kline WHERE symbol=? AND freq=? "
+                                "AND ts >= TIMESTAMP '2023-03-01'", [sym, freq]).fetchone()[0]
+            old = con.execute("SELECT count(*) FROM kline WHERE symbol=? AND freq=? AND source='old'",
+                              [sym, freq]).fetchone()[0]
+            if n == 31 + 28 and march == 1:
+                ok("R4 vision 入库行数", f"{n} 行（31+28），3 月那行保留={march}")
+            else:
+                bad("R4 vision 入库行数", f"总 {n}（应 59）；3 月保留 {march}（应 1）")
+            if old == 0:
+                ok("R4 覆盖写", "1 月旧行已被本批覆盖（幂等）")
+            else:
+                bad("R4 覆盖写", f"1 月仍有 {old} 行旧数据（DELETE 没覆盖到）")
+            if r.get("ranges") == 1:
+                ok("R4 DELETE 区间合并", f"2 个月合并成 {r['ranges']} 段")
+            else:
+                bad("R4 DELETE 区间合并", f"ranges={r.get('ranges')}")
+            if r.get("verified") is True and r.get("inserted") == r.get("rows"):
+                ok("R4 写后读回核对（fail-closed）", f"inserted={r.get('inserted')} = rows={r.get('rows')}")
+            else:
+                bad("R4 写后读回核对（fail-closed）", json.dumps(r, ensure_ascii=False, default=str)[:160])
+
+            # 🔴 中间**缺一个月**：本批只有 1 月与 3 月 ⇒ DELETE 只许覆盖这两段，
+            #    2 月的既有数据**必须留着**。连续两个月的夹具抓不到这类错法
+            #    （独立复核点出：把 DELETE 改成"按首尾 bounding range 整段删"，连续月夹具结果不变）。
+            con.execute("DELETE FROM kline WHERE symbol=? AND freq=?", [sym, freq])
+            f_mar = td / "YUSDT-1d-2023-03.csv.gz"
+            f_mar.write_bytes(gzip.compress(_csv(datetime(2023, 3, 1), 31)))
+            con.execute("INSERT INTO kline VALUES ('YUSDT','1d',TIMESTAMP '2023-02-10 00:00:00',"
+                        "7,7,7,7,7,7,7,7,7,'feb-keep')")
+            r2 = VI.land_one(con, sym, freq, [
+                ("2023-01-01", str(f_jan), {"start": "2023-01-01", "end": "2023-01-31"}),
+                ("2023-03-01", str(f_mar), {"start": "2023-03-01", "end": "2023-03-31"})])
+            feb = con.execute("SELECT count(*) FROM kline WHERE symbol=? AND freq=? AND source='feb-keep'",
+                              [sym, freq]).fetchone()[0]
+            n3 = con.execute("SELECT count(*) FROM kline WHERE symbol=? AND freq=?",
+                             [sym, freq]).fetchone()[0]
+            if feb == 1 and n3 == 31 + 1 + 31 and r2.get("ranges") == 2:
+                ok("R4 中间缺月不误删", f"2 月那行还在；共 {n3} 行（31+1+31），DELETE {r2['ranges']} 段")
+            else:
+                bad("R4 中间缺月不误删", f"feb={feb} 总行={n3} ranges={r2.get('ranges')}（应 1/63/2）")
+        finally:
+            con.close()
+
+
+# ---------------------------------------------------------------- main
+
+def main(argv: list) -> int:
+    global JSON_MODE
+    JSON_MODE = "--json" in argv
+    if not JSON_MODE:
+        print("加密取数回归（离线；不打网络、不碰真库）", flush=True)
+    case_r1()
+    case_r2()
+    case_r3()
+    case_r4()
+    n_ok = sum(1 for c in CASES if c["ok"])
+    ok_all = not FAILS
+    if JSON_MODE:
+        print(json.dumps({"schema": 1, "ok": ok_all, "command": "加密取数回归",
+                          "data": {"passed": n_ok, "total": len(CASES), "cases": CASES}},
+                         ensure_ascii=False), flush=True)
+    else:
+        print(f"\n结果：{'全部通过' if ok_all else '有红'}（{n_ok}/{len(CASES)} 条）", flush=True)
+        if FAILS:
+            print("失败项：", flush=True)
+            for f in FAILS:
+                print(f"  - {f}", flush=True)
+    return 0 if ok_all else 1
+
+
+if __name__ == "__main__":
+    # ── CLI 守卫（.agents\docs\CLI接口规范.md §6；门禁「CLI 契约」域 F2/F6）──────────
+    # -h/--help 打用法退 0；未知旗标 bad_args 退 2；取值旗标缺值 bad_args。
+    # `_cli` 导入即做 stdout/stderr 编码兜底（GBK 管道下打 ⇒/✓ 不再崩，已知陷阱 14）。
+    _KNOWN_FLAGS = ('--datasets', '--end', '--freqs', '--from-raw', '--json', '--raw-only', '--self-test', '--start', '--symbols')
+    _VALUE_FLAGS = ('--datasets', '--end', '--freqs', '--start', '--symbols')
+    import os as _os_q, sys as _sys_q
+    _here_q = _os_q.path.dirname(_os_q.path.abspath(__file__))
+    for _d_q in (_here_q, _os_q.path.dirname(_here_q)):
+        if _d_q not in _sys_q.path:
+            _sys_q.path.insert(0, _d_q)
+    from _cli import guard_argv as _guard_q
+    _guard_q(_KNOWN_FLAGS, __doc__, value_flags=_VALUE_FLAGS,
+              command="加密取数回归", allow_positional=False)
+    if "--json" not in sys.argv:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.exit(main(sys.argv[1:]))

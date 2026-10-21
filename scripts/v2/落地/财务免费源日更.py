@@ -15,6 +15,7 @@
     python 财务免费源日更.py --回填     # 全量回填全部 120 期(实测可用期数;首次建库用,断点续跑)
     python 财务免费源日更.py --重建视图 # 按 dic_gpcw_item 重建 v_gpcw_core
     python 财务免费源日更.py --期 20260630,20260331   # 强制重导指定期(hash 未变也重导;留痕见日志/JSON)
+    python 财务免费源日更.py --dry-run  # 只出计划(只读账本+源清单,不下载/不写库/不落盘),rc=0
 
 原始层(2026-10-13 老板指示:进 lake 的数据必须先落源原样字节)
 ================================================================
@@ -40,7 +41,8 @@ for _stream in (_sys_enc.stdout, _sys_enc.stderr):
     except Exception:
         pass
 _KNOWN_FLAGS = ('--json', '--回填', '--期', '--重建视图', '--no-raw',
-                '--self-test', '--force-unavailable', '--out')   # --out 2026-10-18（J3 异路径重建）   # CLI 参数白名单（2026-09-30 审计 P0-2）
+                '--self-test', '--force-unavailable', '--out',
+                '--dry-run')   # --out 2026-10-18（J3 异路径重建）；--dry-run 2026-10-21（批 C）  # CLI 参数白名单（2026-09-30 审计 P0-2）
 
 import os, sys, time, json, hashlib, zipfile
 from datetime import date, datetime
@@ -401,6 +403,158 @@ def rebuild_core_view(con):
     log(f"v_gpcw_core 重建:{len(rows)} 个已验证科目")
 
 
+def dry_run(argv) -> int:
+    r"""`--dry-run`：**只读**算计划后 rc=0（不下载、不写 lake、不写原始层、不落任何文件）。
+
+    🔴 短路点：真跑的第一笔写是 `lake_attach(con, "fin", ..., ro=False)`（写挂载 + 自动 USE）
+    之后的 `CREATE TABLE`/`ALTER TABLE`/`DELETE+INSERT src_gpcw` 与 `fin_import_log` 记账；
+    更早还有 `原始层.write` 与 `_state\财务\gpcw\` 缓存落盘。这里只开**只读**挂载读账本。
+
+    计划 = 「账本现状 × 源声明 hash」推出的每期动作（新增/重导/跳过/源不可得），与真跑的
+    `import_period` 判据同源；源清单（`Affair.files()`，一次 TCP 只读调用）取不到时**显式降级**
+    为"只按账本说哪些期还没有 ok"（不许假装算出了 hash 差）。
+
+    口径 = `工作区\CLI升级_20261020\dry_run矩阵.md` §4；判据 = `质检\CLI体检.py` 的 W11。
+    """
+    import duckdb
+    as_json = "--json" in argv
+    out_dir = ""
+    if "--out" in argv:
+        try:
+            out_dir = argv[argv.index("--out") + 1]
+        except IndexError:
+            print("bad_args: --out 需要一个目录参数", file=sys.stderr)
+            return 2
+    rebuild_only = "--重建视图" in argv
+    plan = {"lake": "fin", "out": out_dir or None, "mode": "rebuild_view" if rebuild_only else "daily",
+            "ledger_ok_files": None, "ledger_rows": None, "src_gpcw_rows": None,
+            "src_list": None, "src_error": "", "actions": {},
+            "periods": {"import": [], "reimport": [], "forced": [], "skip": [],
+                        "unavailable_registered": []},
+            "view_cols": None, "raw_domain": RAW_DOMAIN, "cache_dir": DOWNDIR}
+
+    con = duckdb.connect()
+    con.execute("SET threads=2")
+    try:
+        # 真跑在 `--out` 时挂的是**新建的临时 lake**；计划的"现状"一律读**生产 fin**（只读）
+        lake_attach(con, "fin", alias="fin2", ro=True, use=True)   # 🔴 只读
+        rows = con.execute("""
+            SELECT filename, status, COALESCE(md5, ''), rows
+            FROM fin_import_log WHERE source = 'gpcw'
+            ORDER BY imported_at DESC""").fetchall()
+        last_ok, last_fail = {}, {}
+        for fn, stt, md5, nrows in rows:
+            if stt == "ok" and fn not in last_ok:
+                last_ok[fn] = md5
+            if stt == "fail" and fn not in last_fail:
+                last_fail[fn] = md5
+        plan["ledger_rows"] = len(rows)
+        plan["ledger_ok_files"] = len(last_ok)
+        try:
+            plan["src_gpcw_rows"] = int(
+                con.execute("SELECT count(*) FROM src_gpcw").fetchone()[0])
+        except Exception:                                      # noqa: BLE001
+            plan["src_gpcw_rows"] = None
+        if rebuild_only:
+            try:
+                plan["view_cols"] = int(con.execute(
+                    "SELECT count(*) FROM dic_gpcw_item "
+                    "WHERE verified AND tsh_field IS NOT NULL").fetchone()[0])
+            except Exception:                                  # noqa: BLE001
+                plan["view_cols"] = None
+    finally:
+        con.close()
+
+    if not rebuild_only:
+        forced = set()
+        if "--期" in argv:
+            try:
+                forced = set(argv[argv.index("--期") + 1].split(","))
+            except IndexError:
+                print("bad_args: --期 需要一个逗号分隔的期号", file=sys.stderr)
+                return 2
+        try:
+            from mootdx.affair import Affair
+            files = [f for f in Affair.files() if str(f.get("filename", "")).startswith("gpcw")]
+            plan["src_list"] = len(files)
+        except Exception as e:                                 # noqa: BLE001
+            files = []
+            plan["src_error"] = f"{type(e).__name__}: {str(e)[:80]}"
+        if files:
+            todo = files if not forced else [
+                f for f in files if _period_of(f["filename"]) in forced]
+            if "--期" in argv and not forced:
+                todo = []
+            for f in todo:
+                fn, h = f["filename"], str(f.get("hash", "") or "")
+                p = _period_of(fn)
+                if p in forced:                      # `--期` 记的是**期号**，不是文件名
+                    plan["periods"]["forced"].append(p)
+                elif fn in last_ok and last_ok[fn] == h:
+                    plan["periods"]["skip"].append(p)
+                elif fn in last_ok:
+                    plan["periods"]["reimport"].append(p)
+                else:
+                    plan["periods"]["import"].append(p)
+                if _is_source_unavailable(p) and not "--force-unavailable" in argv:
+                    plan["periods"]["unavailable_registered"].append(p)
+            for k in plan["periods"]:
+                plan["periods"][k].sort()
+        else:
+            # 源清单不可得 ⇒ 只按账本给"还没有 ok 记录的期"（不能假算 hash 差）
+            miss = sorted({fn.replace("gpcw", "").replace(".zip", "")
+                           for fn in last_fail if fn not in last_ok})
+            plan["periods"]["import"] = miss if not forced else sorted(forced)
+            plan["periods"]["unavailable_registered"] = [
+                p for p in plan["periods"]["import"] if _is_source_unavailable(p)]
+
+    n_write = 0
+    if not rebuild_only:
+        for k in ("import", "reimport", "forced"):
+            n_write += len(plan["periods"][k])
+
+    if as_json:
+        env = {"schema": 1, "ok": True, "command": "财务免费源日更 --dry-run",
+               "data": dict(plan, dry_run=True, periods_to_write=n_write)}
+        print(json.dumps(env, ensure_ascii=False, default=str), flush=True)
+        return 0
+
+    print("== 财务免费源日更 --dry-run（只出计划：不下载 / 不写库 / 不写原始层 / 不落文件）==")
+    print("  目标库：fin（本次只读挂载；真跑是 ro=False 写挂载%s）"
+          % (f" + --out {out_dir} 新建临时 lake" if out_dir else ""))
+    print("  账本 fin_import_log：%s 条（%s 个期文件有 ok 记录）· src_gpcw 现状 %s 行"
+          % (f"{plan['ledger_rows']:,}", f"{plan['ledger_ok_files']:,}",
+             "（表不存在）" if plan["src_gpcw_rows"] is None else f"{plan['src_gpcw_rows']:,}"))
+    if rebuild_only:
+        print("  模式：--重建视图（只重建 v_gpcw_core，不动 src_gpcw / 账本）")
+        print("  真跑会：CREATE OR REPLACE VIEW v_gpcw_core ← dic_gpcw_item 已验证科目 %s 个"
+              % ("（读不到 dic_gpcw_item）" if plan["view_cols"] is None else plan["view_cols"]))
+        print("  不写：src_gpcw / fin_import_log；不下载；不落任何文件")
+        return 0
+    print("  模式：%s ｜ 源清单（Affair.files）：%s"
+          % ("--期 强制重导" if "--期" in argv else ("--回填 全量" if "--回填" in argv else "日更(hash 比对)"),
+             f"{plan['src_list']} 个期文件" if plan["src_list"] is not None
+             else f"**取不到**（{plan['src_error']}）⇒ 以下按账本降级给出"))
+    print("  将写：fin.src_gpcw（逐期 DELETE+INSERT）· fin.fin_import_log（每期 1 行）"
+          "· v_gpcw_core 视图（有导入时重建）")
+    print("  原始层：D:/A-data/raw/gpcw/<报告期>/gpcw<期>.gz（新下载或复用时落源原样字节）")
+    print("  缓存：%s\\<filename>（双写观察期；真跑会写）" % plan["cache_dir"])
+    print("  需重导 %d 期：新增 %d / hash 变化 %d / --期 强制 %d"
+          % (n_write, len(plan["periods"]["import"]), len(plan["periods"]["reimport"]),
+             len(plan["periods"]["forced"])))
+    for k, label in (("forced", "--期 强制"), ("reimport", "hash 变化"), ("import", "新增")):
+        if plan["periods"][k]:
+            _p = plan["periods"][k]
+            print("    %-9s %s%s" % (label, "、".join(_p[:10]), "…" if len(_p) > 10 else ""))
+    print("  hash 未变跳过 %d 期（账本已有同 hash 的 ok 记录）" % len(plan["periods"]["skip"]))
+    if plan["periods"]["unavailable_registered"]:
+        _u = plan["periods"]["unavailable_registered"]
+        print("  源不可得登记 %d 期（会重试；失败/空包记 unavailable，**不计 rc**）：%s%s"
+              % (len(_u), "、".join(_u[:8]), "…" if len(_u) > 8 else ""))
+    print("  不写：不下载、不落原始层/缓存、不碰 src_gpcw 与账本既有行")
+    return 0
+
+
 def main() -> int:
     import duckdb
     global FORCE_UNAVAILABLE
@@ -412,6 +566,13 @@ def main() -> int:
     if "--no-raw" in sys.argv:
         set_raw(False)
         log(f"原始层:关闭（{raw_state()}）")
+    # 🔴 `--dry-run` 短路（2026-10-21 批 C）：必须落在**第一次写入之前** ——
+    #    真跑的写从 `lake_attach(ro=False)` 的写挂载 + 逐期 DELETE+INSERT src_gpcw /
+    #    fin_import_log，以及 `原始层.write`、`_state\财务\gpcw` 缓存落盘开始。
+    #    这里连 duckdb 的**写挂载都不建**，只开只读账本 + 一次源清单（TCP 只读）算计划。
+    if "--dry-run" in sys.argv:
+        return dry_run(sys.argv)
+
     con = duckdb.connect()
     con.execute("SET threads=4")
     con.execute("SET memory_limit='4GB'")

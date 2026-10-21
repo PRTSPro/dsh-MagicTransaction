@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 r"""财务时点事件落地 —— 把口径正本 fin_point_views.sql 物化进 ducklake_fin。
 
+用法：%PY% scripts\v2\落地\财务时点事件落地.py [--dry-run] [--json] [--out DIR]
+
 口径正本：apps/strategy/fin_sql/fin_point_views.sql（视图形态，事件溯源 PIT）。
 本脚本 = 正本重放（VIEW→TABLE 关键字替换，不做任何口径改写）：
   tsh_income/tsh_balancesheet 版本流 → fin_ttm_ev / fin_share_ev 事件表 + fin_point_meta 水位。

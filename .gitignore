@@ -127,3 +127,16 @@ rep_md/*
 !rep_md/README.md
 rep_sum/*
 !rep_sum/README.md
+
+# ---- 临时目录残留（2026-10-21 立）----
+# 本机 %TEMP% 在受限会话下不可写（PermissionError）⇒ Python 的 tempfile **静默回退到 cwd**，
+# 于是 mkdtemp() 把临时目录建进仓内（实测一次留下 30+ 个 tmp*/、_ap01_*.csv、锁测试目录）。
+# 口径与根因 → .agents\docs\已知陷阱.md「本机 %TEMP% 不可写」条；
+# 新代码用 scripts\v2\路径.py::tempdir(sub)（仓外优先 + 仓内兜底 _state\tmp）。
+# ⚠️ 用 `tmp*/` 而不是 `tmp*/` 之外的写法：mkdtemp 默认前缀就是 `tmp`。
+tmp*/
+adata_logqc_*/
+mech_lock_st_*/
+_ap01_*.csv
+_venvtest2.tmp
+.tmp_build/

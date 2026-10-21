@@ -56,12 +56,13 @@ $ST  = E:\A-data\scripts\md_tools\target\release\strategy.exe
 %PY% ...\加密日更.py --symbols "BTCUSDT,ETHUSDT" --freqs "1m,1h,1d" --datasets "kline,funding"
 %PY% ...\加密日更.py --start 2026-09-01 --end 2026-10-02
 %PY% ...\加密日更.py --full                           # 全历史回补（K线/资金费可；统计类受 30 天限制）
-%PY% ...\加密日更.py --raw-only …  /  --from-raw …    # 大规模回补走两阶段（①无锁并行取数+落层 ②单写者回放入库）
+%PY% ...\加密日更.py --raw-only …  /  --from-raw …    # 两阶段（①无锁并行取数+落层 ②单写者回放入库）；每小时机械只跑 ①（2026-10-20 老板令），② 在 23:00 的 `日更机械.py --phase cryptonight`
+%PY% ...\加密日更.py --source vision --symbols all --freqs "5m" --start 2023-01 --end 2026-09  # 静态站通道（不占 weight）
 ```
 
-- 🔴 **大规模回补走两阶段**（2026-10-19，DEF-20261019-04）：写锁来自 DuckLake `catalog.db`、原始层**无锁** ⇒ `--raw-only` 可 8 路并行（实测 **9,403 行/s**、写失败 0），`--from-raw` 单写者回放入库；两条命令的 **`--start/--end/--freqs/--datasets` 必须一致**（错配 fail-closed 报"缺原始层"）。细节 → `references\质检与运维.md`「两阶段落地」+ `.agents\docs\加密域数据源与完整性.md` §18
-- 缺省标的 10 只主流 USDT 永续（`--symbols all` = 528 只）；**缺省周期 8 档 `1m,5m,15m,30m,1h,4h,8h,1d`**
-  （**4h/8h 2026-10-17 才进缺省集**；1h 是回测默认粒度、2026-10-02 进 —— 同一课：不进缺省集就静默停更）；
+- 🔴 **大规模回补先选通道**（2026-10-20 实战）：**`--source vision`（`data.binance.vision` 月度/日度 ZIP，CDN 静态文件、不占 API weight）** = 1.52 亿行 34 分钟；REST API 1 路 = 11.3 小时。两阶段（`--raw-only` → `--from-raw`）仍是 **API 通道**的唯一并行姿势：原始层无锁 ⇒ 可取数并行（**短时冲刺** 8 路 18.7s = 9,403 行/s；⚠️ **长跑安全并发 = 1 路，≥4 路实测 HTTP 418 封 IP** —— 短时 bench ≠ 长跑能力），`--from-raw` 单写者回放入库。⚠️ 两阶段的 `--start/--end/--freqs/--datasets` 仍须一致（原始层按**请求窗口**归档；`--from-raw` 现在会按每标的实际 cover **自动切窗**并把缺的部分显式报 `raw_missing`）。**静态站配方/对拍证据/自动切窗/两个原始层坑（cover 每标的不同、水位推进后中间洞）** → `references\质检与运维.md`「两阶段落地」「静态站通道」「原始层 cover」三节 + `.agents\docs\加密域数据源与完整性.md` §18。
+- 🔴 **资金费「有行但标记价无效」= 引擎眼里的缺漏**（2026-10-20）：引擎按 `mark_price` 算费、无效即**丢行**（成本静默按 0 计）；归档 `fundingRate` 无标记价、REST 对 2023 及更早给空 ⇒ 修前全库 **47.2%** 无效。判据 = `加密质检 C10`，红了就跑 `%PY% E:\A-data\scripts\v2\落地\加密归档源.py --datasets mark_price`（数据驱动待办，补完 0 文件；只补无效值）—— 口径与对拍 → `.agents\docs\加密域数据源与完整性.md` §20。
+- 缺省标的 10 只主流 USDT 永续（`--symbols all` = 528 只）；**缺省周期 8 档 `1m,5m,15m,30m,1h,4h,8h,1d`** （**4h/8h 2026-10-17 才进缺省集**；1h 是回测默认粒度、2026-10-02 进 —— 同一课：不进缺省集就静默停更）；
   幂等靠 `import_log`：`ok` 跳过、`fail` 重做、**当日（UTC）永远重做**（tail-refresh）→ 失败重跑；收尾自动 `notify_backup()`
 
 ## 3. 查询与面板
@@ -107,7 +108,7 @@ $ST backtest --market crypto ... --no-funding             # ③ 关闭（只测�
 ## 5. 质检与运维
 
 ```bash
-%PY% E:\A-data\scripts\v2\质检\加密质检.py            # 离线 C1~C9（实测 ≈35 秒）；--online 加源站抽样对拍（需代理）
+%PY% E:\A-data\scripts\v2\质检\加密质检.py            # 离线 C1~C10（实测 ≈35 秒）；--online 加源站抽样对拍（需代理）
 $MD lake-maintain --key crypto                        # 过期快照 + 无引用数据文件
 $MD backup anchor                                     # 数据层锚点（含 crypto=快照数/最新）
 ```

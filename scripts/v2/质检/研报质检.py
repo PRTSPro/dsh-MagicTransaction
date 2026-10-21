@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 r"""研报域质检（ducklake_rep）—— R1~R8，已挂 门禁.py「研报域质检」。
 
+用法：%PY% scripts\v2\质检\研报质检.py [--json] [--limit N] [--online]
+
 ## 判据（每条都能红；离线为默认，--online 加源侧对拍）
 - R1 表齐备 + 主键唯一：8 张表在；rep_master.rep_id 全库唯一；rep_md_index.rep_id 唯一
 - R2 逐日账本：声明量 vs 实存、状态枚举合法、md 三态之和 == 当日行数、requests>0
