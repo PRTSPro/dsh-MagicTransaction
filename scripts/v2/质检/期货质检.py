@@ -281,7 +281,24 @@ def f6_main(con) -> tuple[str, str, list[str]]:
     逐日快照累积起来，属未来工作）。判据仍能红：`test` 里 `main=True` 那条正例覆盖。
     """
     bad: list[str] = []
-    latest = con.execute("select max(trading_day) from fut.fut_main").fetchone()[0]
+    # 🔴 2026-10-21 23:00 质检实测（**误报机理**）：`fut_main` 里有 **未来日**的行
+    #    （2026-12-31 · 82 品种 · updated_at=2026-10-18 08:43）⇒ 旧口径 `max(trading_day)`
+    #    直接取到它，再与**当天**的 `fut_contract` 快照比"持仓量最大" ⇒ 必然不符 ⇒
+    #    F6 从 10-21 起**每天假红**（10-19/10-20 之前侥幸还排得上）。
+    #    正确口径：自洽性只核「**有行情数据的最近一个交易日**」；未来日行**如实报出来**
+    #    （写进信息里，不判红 —— 它是不是污染/该不该清，属另一件事，见缺陷单）。
+    latest_data = con.execute("select max(trading_day) from fut.fut_kline").fetchone()[0]
+    if latest_data is None:                                  # 空库兜底：保持旧行为
+        latest = con.execute("select max(trading_day) from fut.fut_main").fetchone()[0]
+        n_future, fut_min, fut_max = 0, None, None
+    else:
+        latest = con.execute("select max(trading_day) from fut.fut_main"
+                             " where trading_day <= ?", [latest_data]).fetchone()[0]
+        n_future, fut_min, fut_max = con.execute(
+            "select count(*), min(trading_day), max(trading_day) from fut.fut_main"
+            " where trading_day > ?", [latest_data]).fetchone()
+    _future_note = (f"；另有 {n_future} 行未来日在库（{fut_min}~{fut_max}，已从本判据排除）"
+                    if n_future else "")
     miss = con.execute("""
         select m.variety, m.main_symbol from fut.fut_main m
         left join fut.fut_contract c on c.symbol = m.main_symbol
@@ -329,8 +346,8 @@ def f6_main(con) -> tuple[str, str, list[str]]:
         bad.append(f"[全历史] prev_symbol/switched 与 main_symbol 历史不符 {len(link)} 条"
                    f"（例 {[(r[0], r[1], r[3], r[4]) for r in link[:2]]}）")
     n = con.execute("select count(*) from fut.fut_main").fetchone()[0]
-    return ("FAIL" if bad else "PASS"), (f"{n} 条主力映射（最新 {latest} 自洽）" if not bad
-                                         else "; ".join(bad)), bad
+    return ("FAIL" if bad else "PASS"), (f"{n} 条主力映射（最新 {latest} 自洽{_future_note}）" if not bad
+                                         else "; ".join(bad) + _future_note), bad
 
 
 def f7_params(con) -> tuple[str, str, list[str]]:
@@ -436,7 +453,7 @@ def _st_con():
 
 def _st_env(con, *, bad_day=False, dup=False, big=False, ohlc=False, ledger=False,
             main=False, param=False, partial=False, unlogged=False, stale_main=False,
-            link_bad=False, weekend_tail=False, weekend_tail_bad=False):
+            link_bad=False, weekend_tail=False, weekend_tail_bad=False, future_main=False):
     """造一个**最小合法集**，再按开关注入一类坏数据。"""
     con.execute("DELETE FROM fut.fut_kline; DELETE FROM fut.fut_contract; DELETE FROM fut.fut_main;"
                 " DELETE FROM fut.fut_variety; DELETE FROM fut.fut_import_log")
@@ -537,6 +554,17 @@ def _st_env(con, *, bad_day=False, dup=False, big=False, ohlc=False, ledger=Fals
                     ["C2701.DCE", "5m", datetime(2026, 10, 12, 9, 5),
                      date.fromisoformat(td_ok), 2200.0, 2201.0, 2199.0, 2200.5,
                      10.0, None, 1000.0, None])
+    # 🔴 未来日主力行（2026-10-21 生产实测形态）：`fut_main` 里有一行 **2026-12-31**、且它的
+    #    `main_symbol` 在当前快照下**不是**持仓量最大 —— 旧口径 `max(trading_day)` 会取到它 ⇒ 假红。
+    #    修好后：判据只看「有行情的最近一个交易日」（2026-10-13）⇒ F6 **不许**判红；
+    #    但若**同时**把真实最新日的主力写错（`main=True`）⇒ 仍必须判红（证明没放宽）。
+    #    该行必须**链接自洽**（prev = lag、switched = prev<>main），否则 F6 的另一条子判据会正确地判红。
+    if future_main:
+        # 列序（见 SELF_TEST_DDL）：trading_day, variety, main_symbol, **second_symbol**, rule,
+        # oi, volume, **prev_symbol**, switched, updated_at —— 第 4 个是 second 不是 prev。
+        con.execute("INSERT INTO fut.fut_main VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    [date.fromisoformat("2026-12-31"), "C", "C2705.DCE", "C2701.DCE", "oi_max",
+                     None, None, "C2701.DCE", True, datetime(2026, 10, 18)])
 
 
 def self_test() -> int:
@@ -551,6 +579,11 @@ def self_test() -> int:
         ("湖内有账本没有（漏记）⇒ F5 红", {"unlogged": True}, [("F5", "FAIL")]),
         ("在途日（账本 partial）⇒ F5 **不**判红", {"partial": True}, []),
         ("主力非持仓量最大 ⇒ F6 红", {"main": True}, [("F6", "FAIL")]),
+        # 2026-10-21 23:00：fut_main 里存在**未来日**行（生产 2026-12-31 · 82 品种）⇒ 旧口径取
+        # max(trading_day) 会假红。修好后：未来日行**不许**把 F6 判红；但真实最新日错了仍须判红。
+        ("未来日主力行（2026-12-31 非最大）⇒ F6 **不**判红", {"future_main": True}, []),
+        ("未来日行 + 真实最新日主力写错 ⇒ F6 仍判红（没放宽）",
+         {"future_main": True, "main": True}, [("F6", "FAIL")]),
         # 2026-10-13 接续轮：陈旧主力行（换月后仍留在表里）**不许**误报 F6
         ("陈旧主力行（换月前一日）⇒ F6 不判红", {"stale_main": True}, []),
         # 2026-10-14 修 FUT-20261014-01：新增「链接自洽」子判据，一负一正自证有牙口

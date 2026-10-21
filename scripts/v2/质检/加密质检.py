@@ -305,7 +305,13 @@ def connect():
     import duckdb
     con = duckdb.connect()
     con.execute("SET threads=4")
-    con.execute("SET memory_limit='4GB'")
+    # 🔴 2026-10-21：4GB → **8GB**（实测 OOM：`c2_unique` 的 `count(DISTINCT symbol,freq,ts)` 在
+    # kline 涨到 1,600 万行 1m + 全库后，4GB 上限下抛
+    # `OutOfMemory Error: failed to allocate 128 KiB (2.8 GiB/3.7 GiB used)`）。
+    # 8GB 仍远低于内存红线（本机 31.9GB × 85% ≈ 27GB），且配 `preserve_insertion_order=false`
+    # 让大聚合少占一份缓冲。判据不变，只是别让判据自己先被内存打死。
+    con.execute("SET memory_limit='8GB'")
+    con.execute("SET preserve_insertion_order=false")
     con.execute("SET temp_directory='E:/A-data/_tmp/duck_spill'")
     con.execute("SET autoinstall_known_extensions=false")
     con.execute("SET autoload_known_extensions=false")

@@ -790,6 +790,18 @@ def onboard_date(con, symbol: str):
     return _ONBOARD_CACHE[symbol]
 
 
+def should_skip_overwrite(old_n: int, new_n: int) -> bool:
+    """**纯函数**：库内已有 `old_n` 行、本次取回 `new_n` 行 ⇒ 该不该跳过写入。
+
+    🔴 2026-10-22（数据丢失类缺陷的守门条件）：`--from-raw` 回放的是**原始层那份**，
+    而原始层可能残缺（小时链容量不足时期 15m 只落 58/96 根）。当时直接整段
+    `bulk_replace` ⇒ 把库里完整的 96 根**覆盖成 58 根**，而且**每跑一次夜间链就再毁一次**
+    （实测：C3 从"全绿"变成"根数不足·取了但缺 35 个"）。
+    口径：**只在"取回更少"时挡**；行数相等或更多照常覆盖（幂等修复仍然有效）。
+    """
+    return bool(old_n) and int(new_n) < int(old_n)
+
+
 def land_kline(con, http, symbol: str, freq: str, days: list, *, force: bool) -> dict:
     """K 线：按**连续缺口区间**取数、一次删一次插（幂等；见 `contiguous_runs`）。
 
@@ -810,6 +822,24 @@ def land_kline(con, http, symbol: str, freq: str, days: list, *, force: bool) ->
         t = time.time()
         try:
             rows = _fetch_kline(http, symbol, freq, s, s_end)
+            # 🔴 2026-10-22 **不许用更少的数据覆盖更多**（数据丢失类缺陷，实测过的形态）：
+            #    `--from-raw` 回放的是**原始层里那份**，而原始层可能是残缺的（小时链容量不足的
+            #    时期只落了一部分 → 15m 只 58/96 根）。当时直接 `bulk_replace` 整段 ⇒
+            #    把库里原本完整的 96 根**覆盖成 58 根**，判据 C3 立刻从"全绿"变成
+            #    "根数不足·取了但缺 35 个"，而且**每跑一次夜间链就再毁一次**。
+            #    守门：同一 (标的,周期,窗口) 库里已有行数 > 本次取回行数 ⇒ **跳过不写**并留痕。
+            #    ⚠️ 只在"取回更少"时挡；行数相等或更多照常覆盖（幂等修复仍然有效）。
+            try:
+                old_n = con.execute(
+                    "SELECT count(*) FROM kline WHERE symbol=? AND freq=? AND ts>=? AND ts<?",
+                    [symbol, freq, s, s_end]).fetchone()[0]
+            except Exception:                                   # noqa: BLE001
+                old_n = 0
+            if should_skip_overwrite(old_n, len(rows)):
+                log(f"  ⚠️ 跳过覆盖：{symbol} {freq} {s.date()}~{s_end.date()} "
+                    f"库内 {old_n} 行 > 本次取回 {len(rows)} 行（防用残缺数据把完整数据覆盖掉）")
+                ok += 1                    # 视为"这次不用做"，不是失败
+                continue
             n = bulk_replace(con, "kline",
                              "symbol=? AND freq=? AND ts>=? AND ts<?",
                              [symbol, freq, s, s_end],
@@ -2258,6 +2288,15 @@ def self_test() -> int:
     else:
         ok = False
         print("  ✗ --raw-only 的跳过判据没读原始层 .meta")
+    # 2026-10-22：**不许用更少的数据覆盖更多**（数据丢失类缺陷；实测夜间链每跑一次毁一次）
+    if (should_skip_overwrite(96, 58) and should_skip_overwrite(96, 0)
+            and not should_skip_overwrite(58, 96) and not should_skip_overwrite(96, 96)
+            and not should_skip_overwrite(0, 58)):
+        print("  ✓ 覆盖守门：库内 96 根遇取回 58/0 根 ⇒ 跳过；取回 96 根/库内空 ⇒ 照写"
+              "（只挡'更少'，幂等修复不被误挡）")
+    else:
+        ok = False
+        print("  ✗ 覆盖守门口径不对（会挡掉正常的等量/增量写入，或没挡住残缺覆盖）")
     print("自检：全部通过" if ok else "自检：**有失败**")
     return 0 if ok else 1
 
