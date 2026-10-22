@@ -42,6 +42,14 @@ r"""
     ⚠️ 不要套 `日更机械.py --with-lock`（那条路不设 `ADATA_MECH_LOCK_HELD` ⇒ 自我死锁）；
       `--from-raw` 自己会取锁，直接跑即可。
 
+ ★ 零量持平块清理（缺陷单 DEF-20261022-01）：退市/结算中的合约，源侧会持续返回"最后一根
+   bar 的复制"（价格冻住、`volume`/`quote_volume` 全 0）。日更入库时这类尾部块**已被拒绝**
+   （`trim_trailing_zero_bars`）；**已入库的历史行**用这条清（不联网、判据同源、幂等）：
+    python 加密日更.py --purge-zero-tails --symbols "PROMPTUSDT,PUMPBTCUSDT" --dry-run
+    python 加密日更.py --purge-zero-tails --symbols "PROMPTUSDT,PUMPBTCUSDT" --freqs "1d,1h"
+    #   ⇒ 只删"最后一根真实 bar 之后"且 `volume=0 且 quote_volume=0` 的**整块**（≥ 1 个完整
+    #     UTC 日）；中间夹着的零量 bar（薄标的没成交）一根不碰。自己取 crypto 写锁。
+
 ⚠️ **逗号列表一律加引号**（PowerShell 陷阱，2026-10-02 实测踩过）：
     PowerShell 把 `1d`/`1l`/`1kb` 这类 token 当**数值字面量后缀**解析，
     不加引号时 `--freqs 1m,1d` 被吞成 `1m,1`；`--freqs "1m,1d"` 才正确。
@@ -98,6 +106,9 @@ _KNOWN_FLAGS = (
     # 两阶段落地（缺陷单 DEF-20261019-04）：把「取数+落原始层（无锁）」与
     # 「从原始层回放→入库（单写者，有锁）」拆成两个入口。默认（不带这两个旗标）行为不变。
     "--raw-only", "--from-raw",
+    # 零量持平块清理（缺陷单 DEF-20261022-01）：**不联网**，只按入库同一判据清库里已存的
+    # 尾部零量块。不带这个旗标时行为逐位不变。
+    "--purge-zero-tails",
     # 静态站通道（2026-10-20，规格书 §3.4）：`--source vision` = data.binance.vision 的
     # 月度/日度 ZIP（不占 API weight）。**缺省仍 api** ⇒ 不带这两个旗标时行为逐位不变。
     "--source", "--vision-threads",
@@ -802,15 +813,87 @@ def should_skip_overwrite(old_n: int, new_n: int) -> bool:
     return bool(old_n) and int(new_n) < int(old_n)
 
 
+#: 应用「尾部零量持平块」裁剪的周期 = **全部周期**（阈值按各周期「一天的根数」换算，
+#: 见 `trim_trailing_zero_bars`）。单列成常量是为了让"这堵墙覆盖哪几档"可被自检/人一眼核到，
+#: 而不是散落在 `if` 里。
+ZERO_TAIL_FREQS = tuple(CS.BINANCE_INTERVALS)
+
+
+def bars_per_day(freq: str) -> int:
+    """该周期**一个 UTC 日**应有的 bar 根数（1d=1 / 8h=3 / 4h=6 / 1h=24 / 1m=1440 …）。
+
+    正本 = `_cryptosrc.INTERVAL_MS`（跨文件契约：源侧改周期语义时这里跟着变，不另抄表）。
+    """
+    try:
+        span_ms = int(CS.INTERVAL_MS[freq])
+    except (KeyError, TypeError):
+        raise ValueError(f"未知周期 {freq!r}（正本 = _cryptosrc.INTERVAL_MS）") from None
+    return max(1, 86_400_000 // span_ms)
+
+
+def is_zero_vol_bar(row) -> bool:
+    """**纯函数**：该 K 线行是否「零量持平 bar」（`volume == 0 且 quote_volume == 0`）。
+
+    行布局 = `_cryptosrc.parse_binance_klines` 的元组
+    `(ts, o, h, l, c, volume, quote_volume, trades, taker_buy_vol, taker_buy_quote)`
+    ⇒ 下标 5 / 6（与 `COLS["kline"]` 的列序对齐：symbol,freq,ts 之后第 6、7 个）。
+
+    解析不出来（None/非数）⇒ 返回 False（**不拦**）：这类行该由入库侧的列类型与写后核对报，
+    不该在这里被"顺手当成零量"静默吞掉。
+    """
+    try:
+        return float(row[5]) == 0.0 and float(row[6]) == 0.0
+    except (TypeError, ValueError, IndexError):
+        return False
+
+
+def trim_trailing_zero_bars(rows: list, freq: str) -> tuple[list, int]:
+    """**纯函数**：砍掉**尾部**「连续零量持平 bar」块 —— 若该块 ≥ **一个完整 UTC 日**的根数。
+
+    返回 `(保留的行, 被砍掉的根数)`。
+
+    🔴 为什么需要（缺陷单 DEF-20261022-01，2026-10-22）：
+    合约退市/结算后，Binance 的 K 线端点会**继续返回"最后一根 bar 的复制"** ——
+    价格冻住、`volume`/`quote_volume` 全 0。落地层原先照收 ⇒ 库里逐日多出零量 bar：
+    实测 `PROMPTUSDT` / `PUMPBTCUSDT` / `1000000BOBUSDT` 在 2026-10-05 08:00（源侧最后一笔
+    资金费）之后仍被补到 10-21，而**装配层拿它当真实行情** ⇒ 资金费覆盖守卫 fail-closed
+    拒跑（任何 top_n ≥ 50 的加密回测），绕过守卫则会拿"零量持平价"算收益（假读数）。
+
+    判据口径（**只砍尾部、且只砍"整日无成交"级**）：
+      · 只有**尾部**连续块才砍 —— 中间夹着的零量 bar（薄标的某些分钟真的没成交，
+        实测 1m 有 21.7 万根、涉及 432 只）是**合法行情**，一根都不能删；
+      · 阈值 = **一个完整 UTC 日**（1d ⇒ 1 根、1h ⇒ 24 根、1m ⇒ 1440 根）：
+        "整整一天一笔都没成交"才判定为停更/退市；日更窗口末端的**未走完 bar**
+        （如 1m 的当前这一分钟恰好没成交，只有 1 根）远小于阈值 ⇒ 不动；
+      · 与 `import_log` 的账本口径配套：整段都是零量 ⇒ 记 `ok`（这段不必再取）并**记数上报**，
+        不许记 `fail`（会让 `加密质检` C6 永久积压、且每轮重取烧预算），也不许静默。
+    """
+    if not rows:
+        return rows, 0
+    run = 0
+    for r in reversed(rows):
+        if not is_zero_vol_bar(r):
+            break
+        run += 1
+    if run < bars_per_day(freq):
+        return rows, 0
+    return rows[:len(rows) - run], run
+
+
 def land_kline(con, http, symbol: str, freq: str, days: list, *, force: bool) -> dict:
     """K 线：按**连续缺口区间**取数、一次删一次插（幂等；见 `contiguous_runs`）。
 
     2026-10-18（老板拍板 (d)）：区间再按 `raw_day_runs` 切成**逐日请求**
     （短段）—— 原始层的"数据日 == 目录日"，判据不必再靠覆盖推断。
+
+    2026-10-22（缺陷单 DEF-20261022-01）：取回的行先过 `trim_trailing_zero_bars`
+    —— 退市/结算中的合约，源侧会持续返回"最后一根 bar 的复制"（零量持平），
+    那**不是行情**，不入库（根数与原因逐次上报，见下方 `zero_tail`）。
     """
     done = logged_days(con, "kline", symbol, freq=freq)
     todo = [d for d in days if force or d not in done]
     ok = failed = deferred = row_total = 0
+    zero_total = 0
     wide = 0
     # 🔴 2026-10-20（规格书 §3.1）：待补日 → 请求单元走 `_units_for_http` ——
     #    `--from-raw` 时它按**原始层实际记录过的窗口**切段（每个标的 cover 不同 ⇒ 整年窗口
@@ -822,6 +905,16 @@ def land_kline(con, http, symbol: str, freq: str, days: list, *, force: bool) ->
         t = time.time()
         try:
             rows = _fetch_kline(http, symbol, freq, s, s_end)
+            # 🔴 2026-10-22（缺陷单 DEF-20261022-01）：**零量持平 bar 不入库**。
+            #    退市/结算后的合约，源侧继续返回"最后一根 bar 的复制"（价格冻住、量全 0）；
+            #    口径与阈值见 `trim_trailing_zero_bars`。整段都被砍掉时下面的记账分支
+            #    会记 `ok` 并点名（不是静默、也不是 fail）。
+            rows, zero_tail = trim_trailing_zero_bars(rows, freq)
+            zero_total += zero_tail
+            if zero_tail:
+                log(f"  ⚠️ kline {symbol} {freq} {unit[0]}~{unit[-1]}：尾部 {zero_tail} 根"
+                    f"**零量持平 bar 拒绝入库**（volume=0 且 quote_volume=0；"
+                    f"≥1 个完整 UTC 日无成交 ⇒ 退市/结算中，源侧仍在返回最后一根的复制）")
             # 🔴 2026-10-22 **不许用更少的数据覆盖更多**（数据丢失类缺陷，实测过的形态）：
             #    `--from-raw` 回放的是**原始层里那份**，而原始层可能是残缺的（小时链容量不足的
             #    时期只落了一部分 → 15m 只 58/96 根）。当时直接 `bulk_replace` 整段 ⇒
@@ -829,10 +922,19 @@ def land_kline(con, http, symbol: str, freq: str, days: list, *, force: bool) ->
             #    "根数不足·取了但缺 35 个"，而且**每跑一次夜间链就再毁一次**。
             #    守门：同一 (标的,周期,窗口) 库里已有行数 > 本次取回行数 ⇒ **跳过不写**并留痕。
             #    ⚠️ 只在"取回更少"时挡；行数相等或更多照常覆盖（幂等修复仍然有效）。
+            #    ⚠️ 2026-10-22：比较的必须是**同类行数** —— 库里那些"零量持平 bar"本次会被
+            #      删掉（它们本来就不该在库里），若拿 `old_n`（含它们）与 `len(rows)`（已剔除）
+            #      比大小，清理动作就会被自己这道守门挡住（实测：16 行假 bar vs 0 行真实行情
+            #      ⇒ 永远"跳过覆盖"⇒ 零量行永远删不掉）。故按**可入库行**计数。
             try:
-                old_n = con.execute(
-                    "SELECT count(*) FROM kline WHERE symbol=? AND freq=? AND ts>=? AND ts<?",
-                    [symbol, freq, s, s_end]).fetchone()[0]
+                _sql_old = ("SELECT count(*) FROM kline WHERE symbol=? AND freq=? "
+                            "AND ts>=? AND ts<?")
+                old_n = con.execute(_sql_old, [symbol, freq, s, s_end]).fetchone()[0]
+                if freq in ZERO_TAIL_FREQS:
+                    old_n = con.execute(
+                        "SELECT count(*) FROM kline WHERE symbol=? AND freq=? "
+                        "AND ts>=? AND ts<? AND NOT (volume=0 AND quote_volume=0)",
+                        [symbol, freq, s, s_end]).fetchone()[0]
             except Exception:                                   # noqa: BLE001
                 old_n = 0
             if should_skip_overwrite(old_n, len(rows)):
@@ -855,11 +957,21 @@ def land_kline(con, http, symbol: str, freq: str, days: list, *, force: bool) ->
             # （源侧本就没有）才记 ok。
             status = "ok"
             if not rows:
-                _ob = onboard_date(con, symbol)
-                if _ob is None or unit[-1] >= _ob:
-                    status = "fail"
-                log(f"  kline {symbol} {freq} {unit[0]}~{unit[-1]} → 0 行（源无数据；"
-                    f"onboard={_ob} ⇒ 记账 {status}）")
+                if zero_tail:
+                    # 🔴 2026-10-22（DEF-20261022-01）整段都是「零量持平 bar」⇒ 这段**没有真实
+                    #    行情**（退市/结算中，源侧只剩最后一根的复制）。记账口径刻意记 **ok**：
+                    #      · 记 `fail` 会让这段永久进 C6 积压（它不会自愈），且每轮重取白烧预算；
+                    #      · 记 `ok` 的语义是"这段不必再取"，对已退市标的正是事实。
+                    #    但**不许静默**：日志 + `summary` 的 `zero_tail_dropped` 都点名。
+                    status = "ok"
+                    log(f"  kline {symbol} {freq} {unit[0]}~{unit[-1]} → 0 行真实行情"
+                        f"（{zero_tail} 根零量持平 bar 已拒绝入库；多为退市/结算中 ⇒ 记账 ok）")
+                else:
+                    _ob = onboard_date(con, symbol)
+                    if _ob is None or unit[-1] >= _ob:
+                        status = "fail"
+                    log(f"  kline {symbol} {freq} {unit[0]}~{unit[-1]} → 0 行（源无数据；"
+                        f"onboard={_ob} ⇒ 记账 {status}）")
             mark_many(con, "kline", symbol, unit, _per_day_counts(rows), status, ms, freq=freq)
             row_total += n
             if status == "ok":
@@ -881,6 +993,9 @@ def land_kline(con, http, symbol: str, freq: str, days: list, *, force: bool) ->
                 failed += len(unit)
     return {"ok": ok, "skipped": len(days) - len(todo), "failed": failed,
             "deferred": deferred, "rows": row_total, "wide_chunks": wide,
+            # DEF-20261022-01：被拒之门外的「零量持平 bar」根数（退市/结算中）——
+            # 与"跳过覆盖""未跑"一样，必须可数、可上报，不许静默消失。
+            "zero_tail_dropped": zero_total,
             # `--from-raw` 且原始层没有任何窗口覆盖的日（显式上报；网络侧恒空）
             "raw_missing_days": raw_missing}
 
@@ -2297,6 +2412,61 @@ def self_test() -> int:
     else:
         ok = False
         print("  ✗ 覆盖守门口径不对（会挡掉正常的等量/增量写入，或没挡住残缺覆盖）")
+
+    # ── DEF-20261022-01：零量持平 bar（退市/结算中）不入库 ──────────────────────────
+    # 每条都带**负例**：把阈值写松（0 根就砍）或写紧（只砍 1d）都会当场判红。
+    def _kb(vol: float, qv: float, day: int = 1) -> tuple:
+        """造一根 K 线行（布局与 `parse_binance_klines` 同构：下标 5=volume、6=quote_volume）。"""
+        return (datetime(2026, 10, day), 1.0, 1.0, 1.0, 1.0, vol, qv, 1, 0.0, 0.0)
+
+    # ① 一个完整 UTC 日的根数（正本 = _cryptosrc.INTERVAL_MS）
+    _bpd_ok = (bars_per_day("1d") == 1 and bars_per_day("1h") == 24
+               and bars_per_day("8h") == 3 and bars_per_day("1m") == 1440)
+    if _bpd_ok:
+        print("  ✓ 零量 bar①：一天的根数 1d=1 / 8h=3 / 1h=24 / 1m=1440（= INTERVAL_MS 派生）")
+    else:
+        ok = False
+        print(f"  ✗ 零量 bar① 根数换算不对：1d={bars_per_day('1d')} 8h={bars_per_day('8h')} "
+              f"1h={bars_per_day('1h')} 1m={bars_per_day('1m')}")
+    # ② 行判据：两个量都 0 才算；只有一个是 0（或解析不出）不算
+    _z_ok = (is_zero_vol_bar(_kb(0.0, 0.0)) and not is_zero_vol_bar(_kb(0.0, 1.0))
+             and not is_zero_vol_bar(_kb(1.0, 0.0)) and not is_zero_vol_bar((None,) * 10))
+    if _z_ok:
+        print("  ✓ 零量 bar②：只有 volume=0 **且** quote_volume=0 判零量；"
+              "单边 0 / 解析不出的行不拦（交给入库侧报）")
+    else:
+        ok = False
+        print("  ✗ 零量 bar② 判据不对（单边 0 或坏行被误判成零量 ⇒ 会吃真行情）")
+    # ③ 尾部整块（1d × 16 根假 bar）⇒ 全砍；**正例**：真 bar 在尾部则一根不砍
+    _fake = [_kb(0.0, 0.0, d) for d in range(6, 22)]          # 2026-10-06 ~ 10-21（实测同形）
+    _real_tail = [_kb(1.0, 10.0, 5)] + _fake[:3] + [_kb(1.0, 10.0, 20)]
+    _c1, _n1 = trim_trailing_zero_bars([_kb(1.0, 10.0, 5)] + _fake, "1d")
+    _c2, _n2 = trim_trailing_zero_bars(_real_tail, "1d")
+    if _n1 == len(_fake) and len(_c1) == 1 and _n2 == 0 and len(_c2) == len(_real_tail):
+        print(f"  ✓ 零量 bar③：退市尾部整块砍掉（{_n1} 根）；**尾部是真 bar 时一根不砍**"
+              f"（中间夹着的零量 bar 合法，实测 1m 有 21.7 万根）")
+    else:
+        ok = False
+        print(f"  ✗ 零量 bar③ 不对：砍 {_n1}/{len(_fake)} 根（应为全砍）；"
+              f"尾部真 bar 那组砍了 {_n2} 根（应为 0）")
+    # ④ **阈值**别写松：1m 尾部只有 1~1439 根零量 ⇒ 不许砍（那是"当前这一分钟没成交"）
+    _short = [_kb(1.0, 1.0)] * 3 + [_kb(0.0, 0.0)] * 1439
+    _c4, _n4 = trim_trailing_zero_bars(_short, "1m")
+    _long = [_kb(1.0, 1.0)] * 3 + [_kb(0.0, 0.0)] * 1440
+    _c5, _n5 = trim_trailing_zero_bars(_long, "1m")
+    if _n4 == 0 and _n5 == 1440:
+        print("  ✓ 零量 bar④：阈值 = 一整天（1m 尾部 1439 根不砍 / 1440 根才砍）"
+              "——日更窗口末端的未走完 bar 不会被误删")
+    else:
+        ok = False
+        print(f"  ✗ 零量 bar④ 阈值不对：1439 根砍了 {_n4}（应 0）、1440 根砍了 {_n5}（应 1440）")
+    # ⑤ 空输入 / 全是零量（整段退市）都不许抛
+    if trim_trailing_zero_bars([], "1d") == ([], 0) \
+            and trim_trailing_zero_bars([_kb(0.0, 0.0)], "1d")[1] == 1:
+        print("  ✓ 零量 bar⑤：空输入、整段零量都不抛（后者砍 1 根 ⇒ 记账 ok + 点名）")
+    else:
+        ok = False
+        print("  ✗ 零量 bar⑤：空输入或整段零量的分支不对")
     print("自检：全部通过" if ok else "自检：**有失败**")
     return 0 if ok else 1
 
@@ -2681,12 +2851,117 @@ def run_vision_source(a: dict, freqs: tuple, datasets: tuple, days: list) -> int
     return 0
 
 
+def purge_zero_tails(a: dict, freqs: tuple) -> int:
+    r"""`--purge-zero-tails` 主流程：按**与入库同一判据**清掉库里「尾部零量持平块」。
+
+    🔴 为什么需要单独一条（缺陷单 DEF-20261022-01 §5：「已入库的零量行**通过重跑落地脚本修**，
+    不是手写 DELETE」）：
+
+    · **重跑不总能修**：退市合约在源侧可能对某些周期**直接返回空**（不是复制行）。那样
+      `land_kline` 会走"0 行 ⇒ 记 fail"的分支 —— 库里那批假 bar 一行都不会被删，还多出一堆
+      `fail` 账本（C6 永久积压）。而"空返回"与"复制行"对**清理**是同一件事：这段没有真行情。
+    · **判据同源、幂等、可复核**：尾部零量块 = `ts > max(ts | 非零量)` 且
+      `volume = 0 AND quote_volume = 0`，且**整块 ≥ 一个完整 UTC 日的根数**（与
+      `trim_trailing_zero_bars` 同一口径，唯一的区别是从库里读而不是从响应里读）。
+      重复跑是 no-op（第二次跑时尾部已无非零行之后的零量行）。
+    · **只删"非零量行之后"的零量行**：中间夹着的零量 bar（薄标的某些分钟没成交）一根都不碰。
+
+    安全边界（都写成断言/守卫，不靠调用方记性）：
+      ① 自称写方：与 `--from-raw` 同一把 crypto 写锁（机械层已持锁时跳过）；
+      ② 必须显式 `--symbols`（`all` = 库内出现过的全部标的，不解析 exchangeInfo ⇒ **不联网**）；
+      ③ 每对 (标的,周期) 删前**读回核对**（`verify_rows` 期望 0 行）；
+      ④ `--dry-run` 只报不删；⑤ 与 `--raw-only`/`--from-raw`/`--funding-backfill` 互斥。
+
+    ⚠️ **不改 `import_log`**：账本记的是"当次从源取到了什么"（历史事实），清理是事后订正；
+    C3 的日跨度按**库内实际行**算（`min/max(ts)`），尾部清掉后跨度自动缩短，不会因此判红。
+    """
+    sym_arg = (a["symbols"] or "").strip()
+    if not sym_arg:
+        log("bad_args: --purge-zero-tails 必须显式给 --symbols（标的清单，或 `all` = 库内全部）")
+        return 2
+    dry = bool(a["dry_run"])
+    if not os.environ.get("ADATA_MECH_LOCK_HELD"):
+        tok, why = _self_lock_backfill()
+        if tok is None:
+            log(f"rejected: 取不到 crypto 写锁（{why}）—— 本轮不改库，rc=3")
+            return 3
+        import atexit as _atexit
+        _atexit.register(lambda: _self_unlock_backfill(tok))
+        log(f"已自取 crypto 写锁（--purge-zero-tails 是写方，等待 {why}）")
+    con = connect_db(read_only=bool(dry), create=not dry)
+    # 只读挂载时 `lake_attach` **不 USE**（`use = not ro`）⇒ 无前缀表名解析不到，显式切库。
+    con.execute("USE crypto")
+    summary = {"mode": "purge-zero-tails", "dry_run": dry, "freqs": list(freqs),
+               "deleted": 0, "pairs": 0, "skipped_short": 0, "deleted_by": {}}
+    try:
+        if sym_arg.lower() == "all":
+            syms = [r[0] for r in con.execute(
+                "SELECT DISTINCT symbol FROM kline ORDER BY 1").fetchall()]
+        else:
+            syms = [s.strip().upper() for s in sym_arg.split(",") if s.strip()]
+        if not syms:
+            log("bad_args: --purge-zero-tails 的标的集为空")
+            return 2
+        log(f"[purge] 标的 {len(syms)}｜周期 {'/'.join(freqs)}｜"
+            f"{'**dry-run（只报不删）**' if dry else '真删'}｜判据 = 尾部零量块 ≥ 1 个完整 UTC 日")
+        for f in freqs:
+            bpd = bars_per_day(f)
+            # 一次扫一个周期：每个标的的"最后一根真实 bar"与它之后的零量行（判据与入库侧同源）
+            rows = con.execute(
+                f"""WITH f AS (SELECT symbol, ts,
+                                     (volume = 0 AND quote_volume = 0) AS z
+                              FROM kline WHERE freq = ?),
+                        lr AS (SELECT symbol,
+                                      max(CASE WHEN NOT z THEN ts END) AS last_real
+                               FROM f GROUP BY 1)
+                    SELECT f.symbol, lr.last_real,
+                           count(*) FILTER (WHERE lr.last_real IS NULL OR f.ts > lr.last_real) AS n,
+                           min(f.ts) FILTER (WHERE lr.last_real IS NULL OR f.ts > lr.last_real) AS t0,
+                           max(f.ts) FILTER (WHERE lr.last_real IS NULL OR f.ts > lr.last_real) AS t1
+                    FROM f JOIN lr USING (symbol)
+                    GROUP BY 1, 2 HAVING n > 0 ORDER BY 1""", [f]).fetchall()
+            for sym, last_real, n, t0, t1 in rows:
+                if sym not in set(syms):
+                    continue
+                n = int(n or 0)
+                if n < bpd:
+                    summary["skipped_short"] += 1
+                    log(f"  · 跳过 {sym} {f}：尾部零量 {n} 根 < 一个完整日（{bpd} 根）"
+                        f" ⇒ 视为薄标的的正常空 bar，不删")
+                    continue
+                summary["pairs"] += 1
+                if dry:
+                    log(f"  [dry-run] 将删 {sym} {f}：{n} 根零量持平 bar（{t0} ~ {t1}，"
+                        f"最后一根真实 bar = {last_real}）")
+                    summary["deleted"] += n
+                    summary["deleted_by"][f"{sym}.{f}"] = n
+                    continue
+                where = ("symbol = ? AND freq = ? AND volume = 0 AND quote_volume = 0"
+                         + (" AND ts > ?" if last_real is not None else ""))
+                params = [sym, f] + ([last_real] if last_real is not None else [])
+                bulk_replace(con, "kline", where, params, [])
+                verify_rows(con, "kline", where, params, 0)   # 删后核对：必须 0 行
+                summary["deleted"] += n
+                summary["deleted_by"][f"{sym}.{f}"] = n
+                log(f"  ✓ 删除 {sym} {f}：{n} 根零量持平 bar（{t0} ~ {t1}；"
+                    f"最后一根真实 bar = {last_real}）")
+            log(f"[purge] {f} 扫完：累计删除 {summary['deleted']} 根")
+    finally:
+        con.close()
+    log(f"[purge] 完成：{'（dry-run，未改库）' if dry else ''}删 {summary['deleted']} 根 / "
+        f"{summary['pairs']} 个 (标的×周期)；跳过 {summary['skipped_short']} 个（尾部块不足一天）")
+    emit_json(True, summary)
+    if not dry:
+        notify_backup()
+    return 0
+
+
 def parse_args(argv: list) -> dict:
     """手写解析（与 md_tools 同风格：未知参数已由 guard 拦下，这里只取值）。"""
     a = {"dry_run": False, "full": False, "symbols": "", "freqs": "", "start": "",
          "end": "", "datasets": "", "budget": 0.0, "pause": 0.15, "force_days": "",
          "no_verify": False, "funding_backfill": False, "chunk_days": "365",
-         "raw_only": False, "from_raw": False,
+         "raw_only": False, "from_raw": False, "purge_zero_tails": False,
          "source": "api", "vision_threads": ""}
     i = 0
     while i < len(argv):
@@ -2695,6 +2970,9 @@ def parse_args(argv: list) -> dict:
             a["dry_run"] = True
         elif x == "--full":
             a["full"] = True
+        elif x == "--purge-zero-tails":
+            # DEF-20261022-01：按"与入库同一判据"清理库里已存的尾部零量持平块（不联网）
+            a["purge_zero_tails"] = True
         elif x == "--funding-backfill":
             # 深拉回补（缺陷单 CRYPTO-FUNDING-BACKFILL-01）：**独立入口**，
             # ⚠️ 绝不挂进「加密机械」的每小时任务（那有 350s/集预算，深拉会把它挤爆）
@@ -2732,6 +3010,10 @@ def main(argv: list) -> int:
         return 2
     if a["from_raw"] and a["funding_backfill"]:
         log("bad_args: --from-raw 与 --funding-backfill 互斥（两个入口都会自取写锁 ⇒ 自我死锁）")
+        return 2
+    if a["purge_zero_tails"] and (a["raw_only"] or a["from_raw"] or a["funding_backfill"]):
+        log("bad_args: --purge-zero-tails 与 --raw-only/--from-raw/--funding-backfill 互斥"
+            "（它是纯清理入口：不取数、只按判据清库里已存的尾部零量块）")
         return 2
     src = (a["source"] or "api").strip().lower()
     if src not in ("api", "vision"):
@@ -2796,6 +3078,11 @@ def main(argv: list) -> int:
         days = sorted(set(days) | force_set)
         log(f"  --force-days 追加窗口外 {len(_extra)} 日："
             f"{_extra[0]} ~ {_extra[-1]}（工作集共 {len(days)} 日）")
+
+    # ================= 零量持平块清理：--purge-zero-tails（不联网、只碰 kline）=============
+    # 位置在 dry-run 之前：它自己的 `--dry-run` 语义是"报将删多少"，与日更的"报计划"不同。
+    if a["purge_zero_tails"]:
+        return purge_zero_tails(a, freqs)
 
     if a["dry_run"]:
         plan = {"start": str(start), "end": str(end), "days": len(days), "freqs": list(freqs),
@@ -3121,6 +3408,10 @@ def main(argv: list) -> int:
                         r = land_kline(con, http, sym, f, _todo, force=force_all)
                         for k in ("ok", "skipped", "failed", "deferred", "rows"):
                             agg[k] += r.get(k, 0)
+                        # DEF-20261022-01：零量持平 bar 的拒绝根数（退市/结算中）——
+                        # 逐轮可数、进 summary，别让"少了 16 根"这种事只活在滚动日志里。
+                        agg["zero_tail_dropped"] = (agg.get("zero_tail_dropped", 0)
+                                                    + int(r.get("zero_tail_dropped") or 0))
                         # `--from-raw`：原始层没有任何窗口覆盖的日（显式计数，见 raw_replay_units）
                         agg["raw_missing"] = (agg.get("raw_missing", 0)
                                               + len(r.get("raw_missing_days") or ()))
@@ -3160,6 +3451,12 @@ def main(argv: list) -> int:
             # 这是"判据会继续红、且不是我们的 bug"的唯一诚实说法（见 land_funding docstring）。
             log(f"[{ds}] ⚠️ {agg['no_gain']} 个 (标的×日) 强制重取后源侧**仍不比库里多** ⇒ 未写"
                 f"（保留原数据；加密质检 C4b 会继续点名它们）")
+        if agg.get("zero_tail_dropped"):
+            # DEF-20261022-01：**不许静默**。这行读数是"哪些标的已经停更/退市"的唯一线索 ——
+            # 源侧对结算后的合约会永远返回"最后一根 bar 的复制"，我们没有别的信号能分辨。
+            log(f"[{ds}] ⚠️ {agg['zero_tail_dropped']} 根**零量持平 bar 拒绝入库**"
+                f"（volume=0 且 quote_volume=0，≥1 个完整 UTC 日无成交 ⇒ 退市/结算中；"
+                f"明细见上方逐条 ⚠️ 行）")
         if agg.get("budget_exhausted"):
             # 如实报"没跑完"，与"失败"分开 —— 否则看日志的人分不清"源坏了"与"时间不够"
             log(f"[{ds}] {_fmt_ds_line(agg)} "
@@ -3176,6 +3473,10 @@ def main(argv: list) -> int:
     #    统一由 `_sum_rows` 算出 `summary["rows"]`，人读行一律带 `rows=`、`--json` 一律有
     #    `data.rows` —— 否则只认 `rows=` 的编排器会把整晚统计成 row=0（回补实战踩到）。
     summary["rows"] = _sum_rows(summary)
+    # DEF-20261022-01：零量持平 bar 的拒绝总数（顶层可读，`--json` 与编排器都能拿到）。
+    _zt = sum(int(v.get("zero_tail_dropped") or 0) for v in summary["datasets"].values())
+    if _zt:
+        summary["zero_tail_dropped"] = _zt
     # 原始层统计进 summary（可判读）：写了几份 / 失败几次。
     # ⚠️ 失败**不阻断**取数（原始层是新增要求），但必须显式报出 —— 缺口由门禁
     # 「原始层质检」与凌晨补拉任务兜住，不许静默。
