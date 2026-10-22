@@ -56,7 +56,7 @@ whenToUse: '当用户说「写个策略/改策略/迭代策略/新策略上机/�
    引擎按「权益×weight − 该标的已有市值」补买 ⇒ K 只等权直接写 `1/K`。实测 5 只各 `0.2` ⇒ 每只成交
    **20%±2%**、顺序敏感性 **8.76% → 1.29%**。⚠️ 旧方案 `qty` 协议（显式股数）仍可用但要自己估 NAV,
    **优先 `weight`**;`weight ∉ [0,1]` 与「目标已满足」都**拒单**（不静默退回 0.95）。
-   另有 **manage 目标仓位原语**（`buy/target_qty/target_value/target_weight`，契约 v5，§8.4）。
+   另有 **manage 目标仓位原语**（`buy/target_qty/target_value/target_weight`，契约 v5，§8.4）。 🔴 **加密域（契约 v7）**:`weight` 已落地加密引擎(`weight`=名义额/权益),另两个可选列 `leverage`/`close_frac`;加密 manage 用 `target_weight/target_notional/reduce/exit_scale`(**整数 qty 对 BTC 级价位不可用**)。正本 → `docs\策略层契约.md` §2.5
 10. **池成员过滤只能作用在候选,不能作用在信号序列**:若 `src` 就按 `in_universe` 过滤,标的**掉出池后行整体消失**
    ⇒ runner 的 lag 边沿看不到 1→0 ⇒ **卖出决策永不产生** ⇒ 僵尸持仓占满 `max_positions`
    （实测:8 槽位被 6 只僵尸占死、138 次「仓位已满」、目标集与实持交集掉到 2/8,得出 +36% 的假结果）。

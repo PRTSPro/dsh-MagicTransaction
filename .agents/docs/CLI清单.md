@@ -85,6 +85,7 @@
 | qc | 工作台 | `scripts/v2/质检/A股制度与流动性实测.py` | `%PY% scripts\v2\质检\A股制度与流动性实测.py` | argparse | — | — | ✓ | ✓ | A股制度与流动性实测：用本机全量分钟数据实证交易制度约束与容量锚。 |
 | qc | 稳定 | `scripts/v2/质检/CLI体检.py` | `%PY% scripts\v2\质检\CLI体检.py` | argparse | — | ✓ | ✓ | ✓ | CLI 体检 —— 门禁域「CLI 契约」/「CLI 契约（自检）」 |
 | qc | 稳定 | `scripts/v2/质检/ETF质检.py` | `%PY% scripts\v2\质检\ETF质检.py` | argparse | — | — | ✓ | ✓ | ETF 域质检 —— 事实层 + **公司行为事件表**的可跑判据（2026-10-11 新增， |
+| qc | 稳定 | `scripts/v2/质检/lake元数据体检.py` | `%PY% scripts\v2\质检\lake元数据体检.py` | argparse | — | — | ✓ | ✓ | lake 元数据体检：9 个在役 lake 的 **catalog 元数据**必须与"在役形态" |
 | qc | 稳定 | `scripts/v2/质检/lake视图路径.py` | `%PY% scripts\v2\质检\lake视图路径.py` | guard | — | — | ✓ | ✓ | lake 视图路径门禁：在役 lake 的视图定义 / 数据文件路径必须只引用本仓（E:\A-d |
 | qc | 稳定 | `scripts/v2/质检/run_all.py` | `%PY% scripts\v2\质检\run_all.py` | literal | — | — | — | — | v2 质检汇总:顺序执行 T1~T10,汇总 PASS/WARN/FAIL/SKIP |
 | qc | 工作台 | `scripts/v2/质检/t10_统计异常.py` | `%PY% scripts\v2\质检\t10_统计异常.py` | guard | W | — | ✓ | ✓ | T10 统计异常:不可能收益 / 量额矛盾 / OHLC 关系(2026-09-27 数据库优化 |
@@ -116,7 +117,7 @@
 | qc | 稳定 | `scripts/v2/质检/反模式扫描.py` | `%PY% scripts\v2\质检\反模式扫描.py` | argparse | — | — | ✓ | ✓ | 反模式扫描：把「文档里反复警告、却没人守」的写库/查库写法钉成一条判据（2026-10-22 新 |
 | qc | 工作台 | `scripts/v2/质检/发现回归.py` | `%PY% scripts\v2\质检\发现回归.py` | argparse | — | — | ✓ | ✓ | 发现回归 —— 机械核验「历史审查发现」的现状：仍在 / 已改 / 符号消失 / 文件消失。 |
 | qc | 工作台 | `scripts/v2/质检/台账体检.py` | `%PY% scripts\v2\质检\台账体检.py` | argparse | — | — | ✓ | ✓ | 台账体检 —— 防「台账自己漂移」（只读）。 |
-| qc | 稳定 | `scripts/v2/质检/因子对拍.py` | `%PY% scripts\v2\质检\因子对拍.py` | argparse | — | — | ✓ | 缺 schema | 因子对拍.py —— 因子(alpha)子系统的**跨实现对拍**正本（门禁「因子域」，2026 |
+| qc | 稳定 | `scripts/v2/质检/因子对拍.py` | `%PY% scripts\v2\质检\因子对拍.py` | argparse | — | — | ✓ | ✓ | 因子对拍.py —— 因子(alpha)子系统的**跨实现对拍**正本（门禁「因子域」，2026 |
 | qc | 工作台 | `scripts/v2/质检/因子扩库转录.py` | `%PY% scripts\v2\质检\因子扩库转录.py` | argparse | — | — | — | — | 因子扩库：**半自动转录器** —— 把参考仓 zoo 的 `compute()` 实现翻成本仓 |
 | qc | 工作台 | `scripts/v2/质检/因子扩库金标.py` | `%PY% scripts\v2\质检\因子扩库金标.py` | argparse | — | — | — | — | 因子扩库：**参考金标生成器**（跨实现 + 跨进程）。 |
 | qc | 一次性 | `scripts/v2/质检/因子算子金标生成.py` | `%PY% scripts\v2\质检\因子算子金标生成.py` | guard | — | — | — | — | 因子算子金标生成器 —— **设计 §10 第二层验收（算子边界 oracle）**。 |
@@ -164,6 +165,7 @@
 | qc | 稳定 | `scripts/v2/质检/门禁.py` | `%PY% scripts\v2\质检\门禁.py` | argparse | W | — | ✓ | ✓ | 全项目统一门禁（2026-10-01 全项目 review #28 新增） |
 | qc | 稳定 | `scripts/v2/质检/门禁可信度.py` | `%PY% scripts\v2\质检\门禁可信度.py` | argparse | — | — | ✓ | ✓ | 门禁可信度（元判据）—— 回答「**门禁自己可不可信**」，而不是「数据对不对」。 |
 | qc | 工作台 | `scripts/v2/质检/门禁域清单生成.py` | `%PY% scripts\v2\质检\门禁域清单生成.py` | argparse | — | — | — | — | 生成 `.agents/docs/门禁域清单与演进.md` 的「当前域清单」（机械生成，**别手 |
+| qc | 稳定 | `scripts/v2/质检/陷阱台账.py` | `%PY% scripts\v2\质检\陷阱台账.py` | argparse | W | — | ✓ | ✓ | 陷阱台账：`已知陷阱.md` 的每条都必须**登记状态、载体、判据指针与复核日**（2026-1 |
 | qc | 稳定 | `scripts/v2/质检/预设体检.py` | `%PY% scripts\v2\质检\预设体检.py` | guard | — | — | ✓ | ✓ | 预设体检 —— DSH 双模式预设（dev 开发模式 / prod 生产模式）的机械判据。 |
 | meta | 工作台 | `scripts/v2/元数据/元数据清洗.py` | `%PY% scripts\v2\元数据\元数据清洗.py` | guard | — | ✓ | ✓ | ✓ | 数据清洗(全做版) |
 | meta | 工作台 | `scripts/v2/元数据/同步元数据表.py` | `%PY% scripts\v2\元数据\同步元数据表.py` | guard | — | — | ✓ | ✓ | 把元数据映射表写入业务层 lake(2026-09-28 起;原 minute_v2.duckd |
@@ -188,11 +190,10 @@
 |:--|:--|
 | `scripts/v2/落地/ETF日更.py` | 输出拉取统计（dry_run/pulled_rows/events），编排器读来记账 |
 | `scripts/v2/落地/实时快照.py` | 输出快照 payload（bars 子集 + 覆盖率），通道健康检查直接吃 |
-| `scripts/v2/质检/因子对拍.py` | 输出对拍明细（逐项 PASS/FAIL + payload），`--full` 交付档用 |
 
 ## 3c. 写数据层命令 × `--dry-run`（机械生成；判据 = W11）
 
-写数据层命令 **20** 个：已有 `--dry-run` **13** · 登记豁免 **7** · **待补 0**。
+写数据层命令 **21** 个：已有 `--dry-run` **13** · 登记豁免 **7** · **待补 1**。
 
 口径：`--dry-run` 必须**短路在第一次写入之前**（只读挂载算计划 → 打印 → rc=0），**不写 lake / 不写原始层 / 不落文件**。已验证方式见 `.agents\docs\CLI接口规范.md` §6.4。
 
@@ -218,11 +219,13 @@
 | ⬜ 豁免 | `scripts/v2/质检/原始层接入.py` | 只读核对（SQL 里含 CREATE 字样触发误判） |
 | ⬜ 豁免 | `scripts/v2/质检/跨域写登记.py` | 只读登记表核对（同上） |
 | ⬜ 豁免 | `scripts/v2/质检/门禁.py` | 门禁本身只读；`writes` 是它跑各域带出来的副作用 |
+| 🔴 待补 | `scripts/v2/质检/陷阱台账.py` | W11 告警中 |
 
 ## 4. 已知边界
 
 - **动态探测只在静态判据通过时执行**：没 `--help` 路径的脚本**绝不真跑**（历史上那样会跑主流程、触发全量写库）。⇒ 新增/坏掉的脚本先静态红，修好才被真跑校验。
 - **apps\ 侧 CLI**（`apps\strategy\cli.py`、`apps\live\cli.py`、`apps\sim_train\cli.py`）**2026-10-21 已登记进 `CLI注册表._APPS`**（`adata app <动词>` 可发现、可分派，`python -m apps.<名>`）；但**尚未纳入本域扫描面**（F1~F15 不判它们）—— 纳入需先补静态识别规则（它们不是 `scripts/v2` 下的独立脚本，`collect_entries` 扫不到）。
+- **`strategy backtest --mode rolling` = 只是目录标签**（`apps\strategy\cli.py` 的 `ROLLING_IS_LABEL_ONLY=True`）：它能过值域校验、产物目录按 `_rolling` 命名，但管线里**没有**滚动/多折逻辑（行为与 `--mode full` 相同）。要 IS/OOS 请用 `python -m strategy sweep`（train=`in_sample` / OOS=`out_of_sample`）；口径见 `.agents\docs\回测产物规范.md`「★ 模式 rolling」。判据 = `apps\strategy\tests\test_backtest_cli.py` 的 `[mode]` 段（文档与实现不一致即红）。
 - **英文别名（F15）**：`_cli` 路线的别名由 `_cli.normalize_flags` 自动生效（帮助不列，可发现性由本清单 + CLI接口规范 §5 承担）；其他路线必须在 `--help` 里暴露别名，否则 F15 红。
 - `--help` **超时 = 硬红**（判据 F5：说明帮助路径在重活之后）；只有「跑完但 >20s」才 WARN（`--help-max-secs` 可调）。
 

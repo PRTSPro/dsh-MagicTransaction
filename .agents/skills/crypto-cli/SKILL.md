@@ -16,12 +16,9 @@ whenToUse: '当用户说「更新加密数据/币圈数据更了吗/查 BTC/查 
    落地脚本已显式注入 Clash（`ADATA_CRYPTO_PROXY`，缺省 `http://127.0.0.1:7897`；设 `direct` 强制直连）。
    **报错先查代理开没开**，别怀疑 token/权限 —— 加密源**不需要任何 key**。
 2. **时间是 UTC naive，日频 = UTC 日**，与 A 股 `Asia/Shanghai` 交易日**正交**，两边日期**不可互算**。
-3. **资金费 per-8h 小数**（`0.0001`=0.01%），年化 = rate × 3 × 365。⚠️ **但周期不都是 8h**：
-   Binance 会在高波动期把某些合约调成 **4h**（实测 20 只里 3 只是 `[0,4,8,12,16,20]`）。
-   **要准确必须用 `--funding` 真实费率表**；`--funding-rate` 假设 8h，对 4h 合约**少收一半**。
+3. **资金费 per-8h 小数**（`0.0001`=0.01%），年化 = rate × 3 × 365。⚠️ **但周期不都是 8h**：Binance 会在高波动期把某些合约调成 **4h**（实测 20 只里 3 只是 `[0,4,8,12,16,20]`）。**要准确必须用 `--funding` 真实费率表**；`--funding-rate` 假设 8h，对 4h 合约**少收一半**。
 4. **持仓量/多空比/主动买卖量交易所只保留最近 30 天** —— 更早要不到，不是缺口；`--full` 无意义。⚠️ 且窗口起点不能正好 30 天前（实测 `-30` 被拒 `code=-1130`、`-29` 可以）。
-5. **逗号列表必须加引号**：`--freqs "1m,1d"`。不加引号时 PowerShell 把 `1d` 当数值字面量后缀吃掉
-   （实收 `1m,1`）→ 报"未知周期 '1'"。
+5. **逗号列表必须加引号**：`--freqs "1m,1d"`。不加引号时 PowerShell 把 `1d` 当数值字面量后缀吃掉（实收 `1m,1`）→ 报"未知周期 '1'"。
 6. **写 DuckLake 禁用 `executemany`**：4320 行实测 **157 秒**且可能静默不落库；批量 `INSERT ... SELECT` 只要 **0.04 秒**。落地脚本已用后者 + 写后读回核对。
 7. **退出码是成败判据**：0/1/2/3；**禁止 `| tail` 收尾**（吞退出码）。
 
@@ -101,9 +98,10 @@ $ST backtest --market crypto ... --no-funding             # ③ 关闭（只测�
 
 - bars 列契约与 A 股一致（`ts_code,time,open,high,low,close,vol,amount`）、加密无复权**不需 `raw_*`**；**装配默认排除"未走完的 UTC 当日"**（`pl["allow_partial_day"]=True` 可关）
 - 🔴 **成本假设决定结论（2026-10-04 实盘保真轮）**：缺省=参考实现口径（开 taker、**平 maker**、两侧各 5bp 滑点）；实盘要显式选 `pl["exit_fill"]`/`pl["liq_fee_rate"]`/`pl["liq_forfeit_margin"]`（强平一律 taker）；实测敏感度（5m 1337 笔）平仓改 taker ⇒ **−3.02pp**、滑点关掉 ⇒ **+10.98pp**；产物 `crypto.costs` 回显口径与**未建模项**（细节 → `references\表结构与引擎口径.md` §15）
-- 尺寸：`frac` = 可用现金比例（**作保证金**，仓位 = 保证金×杠杆/成交价）；`qty` = 直接数量（整数）；⚠️ `frac=1.0` 因还要留手续费**仍会被拒**（用 0.99）、杠杆 `[1,125]` 越界 fail-closed
+- 尺寸：`frac` = 可用现金比例（**作保证金**，仓位 = 保证金×杠杆/成交价）；`qty` = 直接数量（整数）；⚠️ `frac=1.0` 因还要留手续费**仍会被拒**（用 0.99）、杠杆 `[1,125]` 越界 fail-closed；🆕 **契约 v7**（2026-10-22）另支持 `weight`(目标权重=名义额/权益，优先于 frac/qty)/`leverage`(每笔杠杆)/`close_frac`(部分平仓)——manage ctx 对应 `target_weight/target_notional/reduce/exit_scale`，缺列行为逐字节不变 → `references\表结构与引擎口径.md` §16
 - **manage 日结决策戳当日末刻 23:59:59**（照抄 A 股 15:00 会在 D 16:00 成交、而依据的 `equity[D]` 到 D 24:00 才可知 ⇒ **前视 ≤8h**；细节 → `references\表结构与引擎口径.md` §10.3）
 - 年化 **365**；`--emit-state` 已支持（单开 `state_crypto`：`size` DOUBLE + `direction`，与 A 股 `qty BIGINT`/恒多头不同；持仓行 > 200 万即 bad_args）
+- 🔴 **退市标的零量 bar + bars 物化不前伸**（2026-10-22 DEF-20261022-01/-04）：合约结算后源侧仍返回「最后一根 bar 的复制」（`volume=0 且 quote_volume=0`、close 冻结）⇒ 落地按「**尾部零量块 ≥ 一个完整 UTC 日**」拒收并点名（整段零量记 `ok`、不记 fail），装配侧 **1d** 再拦一道（`meta.zero_volume_dropped`）；**已入库的**用 `%PY% …\加密日更.py --purge-zero-tails --symbols "…"` 清（幂等、自取写锁、可先 `--dry-run`）—— 不清的后果是**资金费覆盖守卫 fail-closed 拒跑**（头/尾缺 >24h）。⚠️ **`REQUIRES.warmup_bars` 只到策略侧、物化起点仍是回测 `--start`** ⇒ 长窗指标（365 日 ER 分位等）前段 NULL、被 `coalesce` 成「不闸」；要前伸就声明 `CONFIG["bars_warmup_bars"]`/`bars_start`，并**自己声明冷启动**（`trade_start` 前 signal=0）、**只认窗口口径**（引擎口径把预热带算进分母）→ `.agents\docs\加密域数据源与完整性.md` §23/§24。
 
 ## 5. 质检与运维
 
