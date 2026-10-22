@@ -64,6 +64,13 @@ import 日志 as LOG                                                      # noqa
 # ⚠️ 这一行**不是**冗余：日志质检 L3a 的静态接入判据按字面量 `from 日志 import setup` 认接入
 #    （只 `import 日志 as LOG` 会被判"未接入" —— 2026-10-14 实测：加进 ADOPTED 登记表后 L3a 判红）。
 from 日志 import setup as _日志setup                                     # noqa: E402
+# 🔴 TMP 钉扎（2026-10-22 老板批准的机制修复；**只改临时根，不动判据/业务逻辑**）：
+#    本机受限会话下 %TEMP% 不可写时，CPython `tempfile` 的候选表最后一项是 **cwd**
+#    （stdlib 原话 "As a last resort, the current directory."）⇒ 本链 spawn 的子脚本
+#    会把临时目录建进**仓根**（判据 = 门禁「仓根洁净度」R1）。`also_env=True` 连
+#    TMP/TEMP/TMPDIR 一起钉，**子进程继承**（只改 `tempfile.tempdir` 管不到子进程）。
+from 路径 import harden_tempfile as _harden_tmp                          # noqa: E402
+_TMP_ROOT = _harden_tmp(also_env=True)                                   # noqa: E402
 
 CST = LOG.CST
 DEFAULT_ROOT = Path(os.environ.get("ADATA_ROOT") or r"E:\A-data")
@@ -2328,6 +2335,27 @@ def self_test() -> tuple:
         chk("⑰ scan_git 的返回必带 dirty 三键（防某个分支漏字段又变空壳）",
             all(k in scan_git(tmp, D) for k in ("dirty", "dirty_crossday", "dirty_available")))
 
+        # ⑲ **会话收尾自己的 git 读数**（2026-10-22 复盘实测的第二个空壳判据）：
+        #    `build_wrap` 原实现从 `证据.json` 取 `dev.git.dirty`，而口径顺序是
+        #    `会话收尾` → `日报` ⇒ 收尾跑时证据.json 不存在 ⇒ 结构性恒报 0 项。
+        #    当天实测同一条命令：证据.json 缺失 ⇒ `git 脏 0`；补跑日报后再跑 ⇒ `git 脏 39`。
+        #    负例要求：**没有 证据.json 时也必须报出脏项**（退回读证据.json 的实现会判 0 ⇒ 这里红）。
+        gwrap = tmp / "gitwrap"
+        (gwrap / "报告" / "复盘" / D).mkdir(parents=True, exist_ok=True)
+        if shutil.which("git"):
+            subprocess.run(["git", "init", "-q", str(gwrap)], capture_output=True, timeout=60)
+            (gwrap / "dirty_x.py").write_text("z = 3\n", encoding="utf-8")
+            ev_missing = not (gwrap / "报告" / "复盘" / D / "证据.json").is_file()
+            wr = build_wrap(gwrap, D, external=False, with_audit=False)
+            chk("⑲ 会话收尾在**无证据.json**时也报出 git 未提交（空壳判据会在这里变红）",
+                ev_missing and wr["readings"]["n_git_dirty"] >= 1,
+                "证据.json 缺失=%s readings=%s" % (ev_missing, wr["readings"].get("n_git_dirty")))
+            chk("⑲ 报出的条目就是那条脏文件（不是随便编一个数）",
+                any("dirty_x.py" in x for x in (wr.get("git_dirty") or [])),
+                str(wr.get("git_dirty"))[:200])
+        else:
+            chk("⑲ git 不可用 ⇒ 跳过（不误报）", True, "no git")
+
         # ⑭ 收尾判据（老板 2026-10-15：不想再看到"未实施的工单"）—— 已批项跨天必须红
         from datetime import date as _d
         T = _d(2026, 10, 15)
@@ -2772,7 +2800,10 @@ def _wrap_render_md(w: dict) -> str:
     L.append("| 同参数 ≥3 次重试组 | %s |" % r["n_retry_groups"])
     L.append("| 技能：在册 / 当天被调 | %s / %s |" % (r["n_skills"], r["n_skills_used"]))
     L.append("| 缺陷单 open / 台账 open / 其中 approved | %s / %s / %s |" % (r["n_defect_open"], r["n_ledger_open"], r["n_ledger_approved"]))
-    L.append("| git 工作树未提交 | %s 项 |" % r["n_git_dirty"])
+    L.append("| git 工作树未提交 | %s 项（其中**跨天未提交 %s**） |"
+             % (r["n_git_dirty"], r.get("n_git_crossday")))
+    if r.get("git_dirty_available") is False:
+        L.append("| └ git 读数不可用 | %s —— **这不是「0 项」** |" % (r.get("git_dirty_reason") or ""))
     L.append("| **规模档** | **%s** |" % w["tier"])
     L.append("")
     if not w.get("audit_evidence"):
@@ -3000,7 +3031,18 @@ def build_wrap(root: Path, d: str, external: bool = True, with_audit: bool = Tru
     ledger_items, _bad = ledger_load(root)
     ledger_open = [x for x in ledger_items if x.get("status") == "open"]
     ledger_open.sort(key=lambda x: (0 if x.get("kind") == "approved" else 1, x.get("date") or ""))
-    git_dirty = ((evidence.get("dev") or {}).get("git") or {}).get("dirty") or []
+    # 🔴 2026-10-22 复盘实测（**又一个空壳判据**，与 `git_dirty()` docstring 记的是同一个病、换了位置复发）：
+    #    原先这里读 `报告\复盘\<D>\证据.json` 的 `dev.git.dirty`，但**口径规定的执行顺序是
+    #    `会话收尾` → `日报`**（daily-review §1）⇒ 收尾跑时 证据.json **还不存在** ⇒
+    #    「git 工作树未提交」与「⑥ 未提交的工作树」**结构性恒为 0 项**。
+    #    当天实测：主仓 39 + apps/strategy 32 + apps/live 1 + apps/sim_train 1 = **60 项未提交**，
+    #    而 会话收尾 打印 `git 脏 0`；把 日报 先跑完再重跑同一命令 ⇒ 打印 `git 脏 39`（同一命令两个数）。
+    #    ⇒ 一律**直接取数**（证据.json 在不在都一样）。判据 = `--self-test` ⑲（旧实现必红）。
+    #    ⚠️ 局部变量**不能**叫 `git_dirty`（同名 ⇒ Python 把整函数内的该名字判成局部，
+    #    上面这行调用立刻 UnboundLocalError）—— 实测踩过，故用 `git_items`。
+    _gd = git_dirty(root, ref_day=d)
+    git_items = list(_gd.get("items") or [])
+    git_crossday = list(_gd.get("crossday") or [])
     auto = {}
     if external:
         hp = root / "scripts" / "v2" / "质检" / "日更自动化体检.py"
@@ -3032,7 +3074,10 @@ def build_wrap(root: Path, d: str, external: bool = True, with_audit: bool = Tru
         "n_skills": len(skills_all), "n_skills_used": len(used),
         "n_defect_open": len(defects_open), "n_ledger_open": len(ledger_open),
         "n_ledger_approved": sum(1 for x in ledger_open if x.get("kind") == "approved"),
-        "n_git_dirty": len(git_dirty),
+        "n_git_dirty": len(git_items),
+        "n_git_crossday": len(git_crossday),
+        "git_dirty_available": _gd.get("available"),
+        "git_dirty_reason": _gd.get("reason", ""),
     }
     # 口径差：轨迹总数 − 审计顶层数 = 程序内分派次数（<0 说明两源时点差 ⇒ 显示 —
     # 但**不许静默**：把它写进 gaps，让下游知道两个数不是同一口径）
@@ -3064,7 +3109,7 @@ def build_wrap(root: Path, d: str, external: bool = True, with_audit: bool = Tru
         "skills_unused": [s for s in skills_all if s not in dict(used)],
         "defects_open": defects_open, "defect_trunc": 0,
         "ledger_open": ledger_open, "ledger_trunc": 0,
-        "git_dirty": git_dirty, "automation": auto,
+        "git_dirty": git_items, "git_crossday": git_crossday, "automation": auto,
         "corrections": scan_dialogue(root, d, set(tr["sessions"].keys()), seen),
         "gaps": [
             "**两套解码器口径不同，不是矛盾**：轨迹 `轨迹\\` 记**每一次工具分派**（含 run_code 程序内调的 "
@@ -3119,11 +3164,12 @@ def cmd_会话收尾(root: Path, a) -> int:
         print("  调用 %s ｜ 会话段 %s（子/队友 %s，回传命中 %s）｜ 失败 %s ｜ 重试组 %s"
               % (r["n_calls"], r["n_sessions_active"], r["n_sessions_sub"], r["n_notes_matched"],
                  r["n_tool_fail"], r["n_retry_groups"]))
-        print("  待办 %s（轨迹 %s + 原始流 %s）｜ 回传 原始流 %s 条 ｜ 技能 %s/%s ｜ 缺陷 open %s ｜ 台账 open %s（approved %s）｜ git 脏 %s"
+        print("  待办 %s（轨迹 %s + 原始流 %s）｜ 回传 原始流 %s 条 ｜ 技能 %s/%s ｜ 缺陷 open %s ｜ 台账 open %s（approved %s）｜ git 未提交 %s（跨天 %s）"
               % (len(w["todos"]) + len(w["stream_todos"]), len(w["todos"]), len(w["stream_todos"]),
                  (w.get("stream") or {}).get("n_msg_total"),
                  r["n_skills_used"], r["n_skills"], r["n_defect_open"],
-                 r["n_ledger_open"], r["n_ledger_approved"], r["n_git_dirty"]))
+                 r["n_ledger_open"], r["n_ledger_approved"],
+                 r["n_git_dirty"], r.get("n_git_crossday")))
         print("  自动化体检 rc=%s %s" % (w["automation"].get("rc"),
                                        ((w["automation"].get("fails") or [""])[0])))
         print("  清单：报告\\复盘\\%s\\会话收尾.md" % d)
