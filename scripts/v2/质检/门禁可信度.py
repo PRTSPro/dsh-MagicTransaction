@@ -40,6 +40,13 @@ KNOWN = ROOT / "_state" / "判据" / "已知异常.json"
 
 sys.path.insert(0, str(ROOT / "scripts" / "v2"))
 
+# 🔴 TMP 钉扎（2026-10-22 老板批准的机制修复；**只改临时根，不动判据**）：
+#    自检 G5 用**无前缀** `mkdtemp()` 造「已知异常」台账夹具；受限会话下 %TEMP% 不可写时
+#    CPython 回落到 **cwd**（stdlib 原话 "As a last resort, the current directory."）⇒
+#    临时目录落进**仓根**（= 门禁「仓根洁净度」R1 的同款症状）。`also_env=True` 让子进程继承。
+from 路径 import harden_tempfile as _harden_tmp                         # noqa: E402
+_TMP_ROOT = _harden_tmp(also_env=True)                                  # noqa: E402
+
 KNOWN_STATES = ("open", "accepted", "known")
 
 #: 原始层「声明在役」但**不纳入 RW-1 判据**的域 —— **必须写明理由，且输出里可见**（不许静默豁免）。

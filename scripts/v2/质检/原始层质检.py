@@ -60,6 +60,16 @@ from pathlib import Path
 
 ROOT = Path(r"E:\A-data")
 sys.path.insert(0, str(ROOT / "scripts" / "v2"))
+# 🔴 TMP 钉扎（2026-10-22 老板批准的第二批；**只改临时根，不动判据/业务逻辑**）：
+#    受限会话下 %TEMP% 不可写时 CPython `tempfile` 会静默回落到 **cwd**（stdlib 原话
+#    "As a last resort, the current directory."）⇒ `mkdtemp()` 把临时目录建进**仓根**
+#    （判据 = 门禁「仓根洁净度」R1；根因/修法/判据 → `.agents\docs\已知陷阱.md` 同名条）。
+#    `also_env=True` ⇒ TMP/TEMP/TMPDIR 一起钉（子进程继承），健康时**什么都不做**。
+import sys as _sys_pin                                                # noqa: E402
+_sys_pin.path.insert(0, str(Path(__file__).resolve().parent.parent))  # scripts\v2
+from 路径 import harden_tempfile as _harden_tmp                       # noqa: E402
+_TMP_ROOT = _harden_tmp(also_env=True)                                # noqa: E402
+
 
 import duckdb  # noqa: E402
 

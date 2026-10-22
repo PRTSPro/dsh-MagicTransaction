@@ -62,6 +62,11 @@ ROOT = Path(r"E:\A-data")
 V2 = ROOT / "scripts" / "v2"
 sys.path.insert(0, str(V2))
 import 日志 as LOG                                                    # noqa: E402
+# 🔴 TMP 钉扎（2026-10-22 老板批准的机制修复；**只改临时根，不动判据/业务逻辑**）：
+#    本机受限会话下 %TEMP% 不可写 ⇒ `mkdtemp()` 静默回落到 **cwd**（= 仓根）⇒ 见门禁
+#    「仓根洁净度」R1。`also_env=True` 连 TMP/TEMP/TMPDIR 一起钉（子进程继承）。
+from 路径 import harden_tempfile as _harden_tmp                       # noqa: E402
+_TMP_ROOT = _harden_tmp(also_env=True)                                # noqa: E402
 
 DECODER = V2 / "_dsh解码.py"
 CST = LOG.CST                                                                   # 时区（内核正本）

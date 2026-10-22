@@ -108,7 +108,23 @@ def tempdir(sub: str = "") -> Path:
         if v:
             cands.append(Path(v))
     cands.append(ROOT / "_state" / "tmp")
+
+    def _in_root(p: Path) -> bool:
+        """候选是否落在**仓根内**（2026-10-22 加固，见 `harden_tempfile` 的 also_env 段）：
+        相对路径的 env（如 `TMP=foo`）会按 **cwd** 解析，而质检/自检的 cwd 恰好是仓根
+        ⇒ 探针写成功、于是它会被当成"可用临时根"返回，临时目录照样落在仓内。
+        本函数的契约就是"不落仓内" ⇒ 这类候选**直接跳过**（判据见
+        `工作区\\仓位契约_20261022\\_tmp_pin_judge.py` ②）。"""
+        try:
+            rp = p.resolve()
+        except Exception:                                          # noqa: BLE001
+            return True                                            # 解析不了 = 不可信
+        rr = ROOT.resolve()
+        return rp == rr or rr in rp.parents
+
     for c in cands:
+        if _in_root(c):
+            continue
         try:
             c.mkdir(parents=True, exist_ok=True)
             probe = c / f".w_probe_{os.getpid()}"
@@ -117,9 +133,11 @@ def tempdir(sub: str = "") -> Path:
             return (c / sub) if sub else c
         except Exception:                                          # noqa: BLE001 -- 换下一个候选
             continue
-    # 最后兜底：交给标准库（它可能回退到 cwd，但至少不会让调用方崩在这里）
+    # 最后兜底：仓内 `_state\tmp`（**不再**交给标准库 —— 它会回退到 cwd，正是本函数的反面）
+    fb = ROOT / "_state" / "tmp"
     try:
-        return Path(_tf.gettempdir()) / sub if sub else Path(_tf.gettempdir())
+        fb.mkdir(parents=True, exist_ok=True)
+        return (fb / sub) if sub else fb
     except Exception as e:                                         # noqa: BLE001
         raise RuntimeError(
             "找不到可写的临时目录（%TEMP%/%TMP% 都不可写，仓内兜底 _state\\tmp 也失败）"
@@ -127,7 +145,7 @@ def tempdir(sub: str = "") -> Path:
         ) from e
 
 
-def harden_tempfile() -> str:
+def harden_tempfile(*, also_env: bool = False) -> str:
     r"""把 Python 全局 `tempfile` 的默认目录钉到**可写且不落仓根**的地方（幂等，健康时零改动）。
 
     🔴 根因（2026-10-22 复测，stdlib 源码原话）：CPython `tempfile._candidate_tempdir_list()`
@@ -143,6 +161,14 @@ def harden_tempfile() -> str:
       * `gettempdir()` 落点**可写且不在仓根内** ⇒ **什么都不做**（系统默认行为/性能零变化）；
       * 否则改钉到 `tempdir()`（仓外优先，`_state\\tmp` 兜底 —— 后者不在
         `scripts|apps|crates` 扫描面里，也不会被"自检拷自己"套娃）。
+
+    `also_env`（2026-10-22 老板批准的机制修复，**默认 False ⇒ 既有调用方零行为变化**）：
+      额外把 `TMP`/`TEMP`/`TMPDIR` 三个环境变量也钉到同一根 —— **只对会 spawn 子进程的
+      链入口**需要（子进程继承 env；只改 `tempfile.tempdir` 管不到它们）。
+      经批准的调用方：`复盘.py`（03:00 链入口）、`回看.py`（每小时 ingest + 复盘调用）、
+      `质检\\量级合理性.py` 与 `质检\\门禁可信度.py`（自检里用**无前缀** `mkdtemp()`，
+      实测 2026-10-21 04:11 / 10-22 04:20 各在仓根留下 1 个 `tmpXXXX` = 「仓根洁净度」R1 那两项）。
+      ⚠️ 这里**只改临时根**：不动任何判据、不动业务逻辑。
 
     幂等：可反复调用；返回最终生效的临时根。
     """
@@ -162,11 +188,20 @@ def harden_tempfile() -> str:
             probe.write_bytes(b"x")
             probe.unlink()
             if not inside_root:
+                if also_env:
+                    os.environ["TMP"] = os.environ["TEMP"] = os.environ["TMPDIR"] = str(cur)
                 return str(cur)
         except Exception:                                          # noqa: BLE001 -- 换兜底
             pass
     fallback = tempdir()
+    if fallback.resolve() == ROOT.resolve() or ROOT.resolve() in fallback.resolve().parents:
+        # 理论上不可达（`tempdir()` 已拒收仓内候选）；留着是因为"临时根落仓内"这条
+        # 是本函数存在的唯一理由 —— 宁可多一次断言，也不要静默复发。
+        fallback = ROOT / "_state" / "tmp"
+        fallback.mkdir(parents=True, exist_ok=True)
     _tf.tempdir = str(fallback)
+    if also_env:
+        os.environ["TMP"] = os.environ["TEMP"] = os.environ["TMPDIR"] = str(fallback)
     return str(fallback)
 
 

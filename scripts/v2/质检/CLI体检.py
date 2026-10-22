@@ -86,6 +86,16 @@ COMMAND = "CLI体检"
 SCHEMA = 1
 PY = str(Path(sys.executable))
 ROOT = Path(r"E:\A-data")
+# 🔴 TMP 钉扎（2026-10-22 老板批准的第二批；**只改临时根，不动判据/业务逻辑**）：
+#    受限会话下 %TEMP% 不可写时 CPython `tempfile` 会静默回落到 **cwd**（stdlib 原话
+#    "As a last resort, the current directory."）⇒ `mkdtemp()` 把临时目录建进**仓根**
+#    （判据 = 门禁「仓根洁净度」R1；根因/修法/判据 → `.agents\docs\已知陷阱.md` 同名条）。
+#    `also_env=True` ⇒ TMP/TEMP/TMPDIR 一起钉（子进程继承），健康时**什么都不做**。
+import sys as _sys_pin                                                # noqa: E402
+_sys_pin.path.insert(0, str(Path(__file__).resolve().parent.parent))  # scripts\v2
+from 路径 import harden_tempfile as _harden_tmp                       # noqa: E402
+_TMP_ROOT = _harden_tmp(also_env=True)                                # noqa: E402
+
 
 # 🔴 **判据自己必须守 F3**（2026-10-20 对抗审查实测）：本脚本此前只在 AST/正则里"检查别人有没有
 # reconfigure"，自己**没有** —— 于是 GBK 管道下打 `✗/⚠` 会 UnicodeEncodeError、rc=1 且失败明细全丢
@@ -1511,6 +1521,16 @@ def render_doc(j: dict) -> str:
         "**2026-10-21 已登记进 `CLI注册表._APPS`**（`adata app <动词>` 可发现、可分派，"
         "`python -m apps.<名>`）；但**尚未纳入本域扫描面**（F1~F15 不判它们）—— 纳入需先补静态识别规则"
         "（它们不是 `scripts/v2` 下的独立脚本，`collect_entries` 扫不到）。",
+        # 🔴 DEF-20261022-05（2026-10-22）：apps 侧参数语义**不在** F1~F15 扫描面里，但有一条必须
+        # 写死在清单上（缺陷单验收：`--mode rolling` 的实际状态要在 --help / 本清单 / 回测产物规范
+        # 三处明写，且 `--check-doc` 必须 PASS）。写在这里而不是手改清单：本文件是清单的**生成源**，
+        # 手改会被 `--write-doc` 覆盖、`--check-doc` 也会报漂移。
+        "- **`strategy backtest --mode rolling` = 只是目录标签**（`apps\\strategy\\cli.py` 的 "
+        "`ROLLING_IS_LABEL_ONLY=True`）：它能过值域校验、产物目录按 `_rolling` 命名，但管线里"
+        "**没有**滚动/多折逻辑（行为与 `--mode full` 相同）。要 IS/OOS 请用 "
+        "`python -m strategy sweep`（train=`in_sample` / OOS=`out_of_sample`）；"
+        "口径见 `.agents\\docs\\回测产物规范.md`「★ 模式 rolling」。"
+        "判据 = `apps\\strategy\\tests\\test_backtest_cli.py` 的 `[mode]` 段（文档与实现不一致即红）。",
         "- **英文别名（F15）**：`_cli` 路线的别名由 `_cli.normalize_flags` 自动生效（帮助不列，"
         "可发现性由本清单 + CLI接口规范 §5 承担）；其他路线必须在 `--help` 里暴露别名，否则 F15 红。",
         "- `--help` **超时 = 硬红**（判据 F5：说明帮助路径在重活之后）；只有「跑完但 >20s」才 WARN（`--help-max-secs` 可调）。",

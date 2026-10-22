@@ -42,6 +42,16 @@ from pathlib import Path
 
 JUDGES = ("M1 成交额市值比上界", "M2 日比阶跃", "M3 横向覆盖", "M4 量价自洽")
 
+# 🔴 TMP 钉扎（2026-10-22 老板批准的机制修复；**只改临时根，不动判据**）：
+#    本脚本自检用**无前缀** `mkdtemp()` 造台账夹具；受限会话下 %TEMP% 不可写时 CPython 会
+#    回落到 **cwd**（stdlib 原话 "As a last resort, the current directory."）⇒ 临时目录落进
+#    **仓根**。实测取证：日志里 2026-10-21 04:11:41 / 2026-10-22 04:20:39 各有本脚本的 run，
+#    与仓根 `tmp6meah2a0`(10-21 04:11) / `tmpl_ja0noh`(10-22 04:20) 的 mtime 一一对上
+#    = 门禁「仓根洁净度」R1 的那两项。`also_env=True` 让子进程也继承临时根。
+sys.path.insert(0, r"E:\A-data\scripts\v2")
+from 路径 import harden_tempfile as _harden_tmp                        # noqa: E402
+_TMP_ROOT = _harden_tmp(also_env=True)                                 # noqa: E402
+
 def j_m1_amt_over_mcap(rows, cap: float = 1.0, top: int = 5) -> dict:
     """M1：amount / free_mcap ≤ cap（100%）。rows = [(ts_code, d8, ratio)]"""
     bad = [r for r in rows if r[2] is not None and r[2] > cap]
