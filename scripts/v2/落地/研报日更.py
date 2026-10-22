@@ -404,6 +404,11 @@ def write_day(con, day: str, rows: list, stats: dict, requests_n: int, elapsed: 
                       [day]).fetchone()[0]
     if bad:
         raise RuntimeError("存在空 rep_id 行 %d 条（源侧异常，拒绝落账本）" % bad)
+    # 🔴 2026-10-22 修：整日重写后**必须**清掉主表里已不存在的 md 索引行（源侧撤稿会缩表）
+    orphans = prune_orphan_md(con, day)
+    if orphans:
+        print("[md_index] 清理孤儿 %d 条（源侧撤稿/改写 ⇒ 主表已无该 rep_id）：%s"
+              % (len(orphans), ",".join(orphans[:10])))
     status = "ok" if n_back >= stats["declared"] else "partial"
     note = note or ("源声明 %d / 实存 %d（去重后 %d）" % (stats["declared"], n_back, len(rows)))
     con.execute("""DELETE FROM rep_import_log WHERE pub_date = ? AND source = ?""", [day, R.SOURCE])
@@ -654,7 +659,34 @@ def do_markdown(con, days: list, scope: str, force: bool, limit: int, keep_pdf: 
     return stat
 
 
+def prune_orphan_md(con, day: str) -> list:
+    """删掉当日 `rep_md_index` 里**主表已不存在**的行，返回被删的 rep_id 列表。
+
+    🔴 2026-10-22 修（实测，不是假想）：10-21 那天源侧**两次枚举之间撤掉了 1 篇**
+    （当晚账本 `源声明 99 / 实存 99`，而 `rep_md_index` 仍有 100 行）。根因是
+    `write_day()` 对 `rep_master` 做「整日 DELETE + INSERT」，而 `rep_md_index`
+    **没有任何东西跟着缩表** ⇒ 留下 1 条孤儿（`AP202610211830770016`，status=fail、md_path 空）。
+    后果（研报质检实测）：`R1 md_index 无孤儿` 判红、`R2 每篇都有 md 记录` 计数 99/100 对不上 ——
+    两条判据都没错，缺的是这条清理。
+
+    语义：`rep_md_index` 是**当日研报正文索引**，主表没有的 rep_id 不该有索引行。
+    ⚠️ 只在 `write_day()`（整日重写）之后调用 —— 那是唯一会发生「主表缩表」的地方。
+    """
+    orphans = [r[0] for r in con.execute("""
+        SELECT m.rep_id FROM rep_md_index m
+        LEFT JOIN rep_master r ON r.rep_id = m.rep_id
+        WHERE m.pub_date = ? AND r.rep_id IS NULL""", [day]).fetchall() if r[0]]
+    if orphans:
+        con.execute("DELETE FROM rep_md_index WHERE rep_id IN (%s)"
+                    % ",".join(["?"] * len(orphans)), orphans)      # 批量删；禁用 executemany（硬约束 5）
+    return orphans
+
+
 def _md_index(con, day, rid, path, nbytes, pages, engine, status, note="", sha="") -> None:
+    # 🔴 2026-10-22：索引行**必须**有对应主表行（孤儿 = 质检 R1/R2 双红，见 prune_orphan_md）。
+    # fail-closed：宁可让这一步崩掉（可见），也不要静默写入一条永远不会有人清理的孤儿。
+    if not con.execute("SELECT count(*) FROM rep_master WHERE rep_id = ?", [rid]).fetchone()[0]:
+        raise RuntimeError("rep_md_index 拒写：%s 在 rep_master 里不存在（索引不得有孤儿）" % rid)
     con.execute("DELETE FROM rep_md_index WHERE rep_id = ?", [rid])
     con.execute("""INSERT INTO rep_md_index
         (rep_id, pub_date, md_path, md_chars, md_pages, engine, status, sha256, created_at)
@@ -777,6 +809,29 @@ def cmd_self_test() -> int:
     if row["ts_code"] != "600176.SH" or row["category"] != "个股研报" or row["rating_dir"] != "首次":
         print("研报日更 self-test: FAIL（映射）")
         return 1
+    # 本地逻辑冒烟：**孤儿 md 索引**（2026-10-22 实测缺陷的回归；见 prune_orphan_md）
+    import duckdb
+    con = duckdb.connect()
+    try:
+        for ddl in R.DDL.values():
+            con.execute(ddl)
+        con.execute("""INSERT INTO rep_master (rep_id, pub_date, title)
+                       VALUES ('A1', DATE '2026-10-21', 't1'), ('A2', DATE '2026-10-21', 't2')""")
+        con.execute("""INSERT INTO rep_md_index (rep_id, pub_date, status)
+                       VALUES ('A1', DATE '2026-10-21', 'ok'), ('A9', DATE '2026-10-21', 'fail')""")
+        got = prune_orphan_md(con, "2026-10-21")
+        left = [r[0] for r in con.execute("SELECT rep_id FROM rep_md_index ORDER BY 1").fetchall()]
+        if got != ["A9"] or left != ["A1"]:
+            print("研报日更 self-test: FAIL（孤儿 md 索引未清理：删=%s 剩=%s）" % (got, left))
+            return 1
+        try:
+            _md_index(con, "2026-10-21", "NOPE", None, None, None, "", "fail")
+            print("研报日更 self-test: FAIL（_md_index 未拦住不存在的 rep_id）")
+            return 1
+        except RuntimeError:
+            pass                                   # 期望：fail-closed 拦住
+    finally:
+        con.close()
     print("研报日更 self-test: PASS")
     return 0
 
