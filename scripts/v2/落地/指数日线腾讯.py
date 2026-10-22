@@ -345,6 +345,40 @@ def refresh_universe(con):
         GROUP BY i.tx, i.ts, i.nm, i.mkt""")
 
 
+def _insert_idx_day(con, rows) -> None:
+    r"""把 `rows` 批量写进 `idx_day`（**不用 `executemany`**）。
+
+    🔴 为什么（全项目纪律，见 `.agents\docs\已知陷阱.md` 与 `加密日更.py` 头注）：
+    DuckLake 上 `executemany` 实测 **4320 行 157 秒**（≈36ms/行）且出现过"跑完自报成功、
+    `count(*)` = 0"的**静默不落库**；批量 `INSERT … SELECT` 同量 **0.04 秒**（≈4000 倍）。
+    本脚本 2026-10-22 前一直用 `executemany`（已知陷阱里登记的"遗留待修"），现改为
+    **注册 Arrow 表 + `INSERT … SELECT`** —— 与 `东财落地.py` / `加密日更.py` 同一写法。
+
+    ⚠️ 列序口径不变：`rows` 是按 `idx_day` 建表列序的位置元组
+    （`ts_code, trade_date, open, high, low, close, vol, amount`）；本函数按同一列序构造
+    Arrow 表后 `SELECT *`，与原来的 `VALUES (?,?,?,?,?,?,?,?)` 逐位等价。
+    ⚠️ 必须在调用方的**事务内**使用（本函数不自开事务）；异常向上抛，由调用方 ROLLBACK。
+    """
+    if not rows:
+        return
+    import pyarrow as pa                                        # noqa: PLC0415
+    tbl = pa.table({
+        "ts_code": pa.array([r[0] for r in rows], pa.string()),
+        "trade_date": pa.array([r[1] for r in rows], pa.date32()),
+        "open": pa.array([r[2] for r in rows], pa.float64()),
+        "high": pa.array([r[3] for r in rows], pa.float64()),
+        "low": pa.array([r[4] for r in rows], pa.float64()),
+        "close": pa.array([r[5] for r in rows], pa.float64()),
+        "vol": pa.array([r[6] for r in rows], pa.int64()),
+        "amount": pa.array([r[7] for r in rows], pa.float64()),
+    })
+    con.register("_idx_day_batch", tbl)
+    try:
+        con.execute("INSERT INTO idx_day SELECT * FROM _idx_day_batch")
+    finally:
+        con.unregister("_idx_day_batch")
+
+
 def load_days(con, days, rows_by_date, force=False):
     """入库 + import_log 记账(同事务,断电零残账);返回 (落库日数, sanity违例行)"""
     bad = 0
@@ -360,8 +394,7 @@ def load_days(con, days, rows_by_date, force=False):
         try:
             con.execute("DELETE FROM idx_day WHERE trade_date = ?", [dd])
             if rows:
-                con.executemany(
-                    "INSERT INTO idx_day VALUES (?, ?, ?, ?, ?, ?, ?, ?)", rows)
+                _insert_idx_day(con, rows)
             con.execute("DELETE FROM import_log WHERE freq='day' AND trade_date = ?", [dd])
             con.execute("INSERT INTO import_log VALUES ('day', ?, ?, ?)",
                         [dd, len(rows), now])
@@ -447,11 +480,23 @@ def run_backfill(args):
     days = sorted(rows_by_date)
     con.execute("BEGIN TRANSACTION")
     try:
-        con.executemany("INSERT INTO idx_day VALUES (?, ?, ?, ?, ?, ?, ?, ?)", all_rows)
+        _insert_idx_day(con, all_rows)
         now = datetime.now()
-        con.executemany("INSERT INTO import_log VALUES ('day', ?, ?, ?)",
-                        [(date(int(d[:4]), int(d[4:6]), int(d[6:])),
-                          len(rows_by_date[d]), now) for d in days])
+        _log_rows = [(date(int(d[:4]), int(d[4:6]), int(d[6:])),
+                      len(rows_by_date[d]), now) for d in days]
+        if _log_rows:
+            import pyarrow as _pa
+            con.register("_idx_log_batch", _pa.table({
+                "freq": _pa.array(["day"] * len(_log_rows), _pa.string()),
+                "trade_date": _pa.array([r[0] for r in _log_rows], _pa.date32()),
+                "rows": _pa.array([r[1] for r in _log_rows], _pa.int64()),
+                "imported_at": _pa.array([r[2] for r in _log_rows], _pa.timestamp("us")),
+            }))
+            try:
+                con.execute("INSERT INTO import_log SELECT freq, trade_date, rows, imported_at "
+                            "FROM _idx_log_batch")
+            finally:
+                con.unregister("_idx_log_batch")
         con.execute("COMMIT")
     except Exception:
         con.execute("ROLLBACK")

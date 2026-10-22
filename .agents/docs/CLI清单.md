@@ -113,6 +113,7 @@
 | qc | 稳定 | `scripts/v2/质检/原始层开关一致性.py` | `%PY% scripts\v2\质检\原始层开关一致性.py` | argparse | W | — | ✓ | ✓ | 原始层开关一致性（`ADATA_RAW_LAYER`）—— **只问谓词，不落盘**。 |
 | qc | 稳定 | `scripts/v2/质检/原始层接入.py` | `%PY% scripts\v2\质检\原始层接入.py` | argparse | W | — | ✓ | ✓ | 原始层**接入覆盖**判据：取源的落地脚本必须落原始层（AGENTS 3b「任何数据第一步只能落 |
 | qc | 稳定 | `scripts/v2/质检/原始层质检.py` | `%PY% scripts\v2\质检\原始层质检.py` | guard | — | — | ✓ | ✓ | 原始层质检 —— 「lake 有数据 ⇒ 原始层必须有源原样字节」的机械判据。 |
+| qc | 稳定 | `scripts/v2/质检/反模式扫描.py` | `%PY% scripts\v2\质检\反模式扫描.py` | argparse | — | — | ✓ | ✓ | 反模式扫描：把「文档里反复警告、却没人守」的写库/查库写法钉成一条判据（2026-10-22 新 |
 | qc | 工作台 | `scripts/v2/质检/发现回归.py` | `%PY% scripts\v2\质检\发现回归.py` | argparse | — | — | ✓ | ✓ | 发现回归 —— 机械核验「历史审查发现」的现状：仍在 / 已改 / 符号消失 / 文件消失。 |
 | qc | 工作台 | `scripts/v2/质检/台账体检.py` | `%PY% scripts\v2\质检\台账体检.py` | argparse | — | — | ✓ | ✓ | 台账体检 —— 防「台账自己漂移」（只读）。 |
 | qc | 稳定 | `scripts/v2/质检/因子对拍.py` | `%PY% scripts\v2\质检\因子对拍.py` | argparse | — | — | ✓ | 缺 schema | 因子对拍.py —— 因子(alpha)子系统的**跨实现对拍**正本（门禁「因子域」，2026 |
@@ -154,6 +155,7 @@
 | qc | 稳定 | `scripts/v2/质检/自检覆盖.py` | `%PY% scripts\v2\质检\自检覆盖.py` | argparse | — | — | ✓ | ✓ | 自检覆盖：**有 `--self-test` 的判据脚本，必须真有人跑它**（2026-10-2 |
 | qc | 稳定 | `scripts/v2/质检/落地前门禁.py` | `%PY% scripts\v2\质检\落地前门禁.py` | argparse | — | — | ✓ | ✓ | 落地前门禁 —— 批次**写入之前**的通用判据（移植 CHESHI staging/check |
 | qc | 稳定 | `scripts/v2/质检/落地回归.py` | `%PY% scripts\v2\质检\落地回归.py` | guard | — | — | ✓ | ✓ | 落地脚本离线回归（2026-10-03 全项目深度 review 修复批次新增） |
+| qc | 稳定 | `scripts/v2/质检/财务可重建性.py` | `%PY% scripts\v2\质检\财务可重建性.py` | argparse | — | — | ✓ | ✓ | 财务可重建性：`ducklake_fin.tsh_*` 九表**必须仍能在事实层找到全部键**（ |
 | qc | 稳定 | `scripts/v2/质检/财务质检.py` | `%PY% scripts\v2\质检\财务质检.py` | guard | — | — | ✓ | ✓ | ⑫ 财务质检(ducklake_fin 全链路巡检) |
 | qc | 稳定 | `scripts/v2/质检/跨域写登记.py` | `%PY% scripts\v2\质检\跨域写登记.py` | argparse | W | — | ✓ | ✓ | 跨域写登记 —— 门禁域「跨域写登记」/「跨域写登记（自检）」 |
 | qc | 工作台 | `scripts/v2/质检/跨盘一致性.py` | `%PY% scripts\v2\质检\跨盘一致性.py` | argparse | — | — | ✓ | ✓ | 跨盘一致性体检（2026-10-04 立，整仓迁 E 盘的三轮审计判据固化） |

@@ -80,6 +80,8 @@ TARGETS: list[tuple[str, str, list[str]]] = [
     ("决策转订单", "决策转订单.py", ["--self-test"]),
     ("判据自检（本器）", "判据自检.py", ["--self-test"]),
     ("自检覆盖", "自检覆盖.py", ["--self-test"]),
+    ("财务可重建性", "财务可重建性.py", ["--self-test"]),
+    ("反模式扫描", "反模式扫描.py", ["--self-test"]),
 ]
 
 

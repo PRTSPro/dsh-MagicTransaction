@@ -136,6 +136,8 @@ _PY: list[dict] = [
     dict(domain="qc", verb="文本完整性", kind="py", entry="scripts/v2/质检/文本完整性.py", stability="稳定", writes=False, machine=True, dry=False, doc="文本完整性 —— 控制字符/孤立 CR/非法 UTF-8/Python 无效转义（2026-10-22 立，建域当天扫出 3 处真损坏）。"),
     dict(domain="qc", verb="自检覆盖", kind="py", entry="scripts/v2/质检/自检覆盖.py", stability="稳定", writes=False, machine=True, dry=False, doc="自检覆盖 —— 有 `--self-test` 的判据脚本**必须真有人跑**（治「判据写了没人跑」复发）。"),
     dict(domain="qc", verb="判据自检", kind="py", entry="scripts/v2/质检/判据自检.py", stability="稳定", writes=False, machine=True, dry=False, doc="判据自检（汇总）—— 把 19 个「门禁不带旗标」的判据自检真跑一遍，任一 rc≠0 即红。"),
+    dict(domain="qc", verb="财务可重建性", kind="py", entry="scripts/v2/质检/财务可重建性.py", stability="稳定", writes=False, machine=True, dry=False, doc="财务可重建性 —— tsh_* 九表键集必须仍被事实层覆盖（把「fin 不可重建」变成可判红的判据）。"),
+    dict(domain="qc", verb="反模式扫描", kind="py", entry="scripts/v2/质检/反模式扫描.py", stability="稳定", writes=False, machine=True, dry=False, doc="反模式扫描 —— 7 类禁用写法（executemany/OR IGNORE/DATE ?/count(*) rows/LEFT ASOF/表函数括号/视图 glob）的棘轮判据。"),
     dict(domain="qc", verb="制品新鲜度", kind="py", entry="scripts/v2/质检/制品新鲜度.py", stability="稳定", writes=False, machine=True, dry=False, doc="制品新鲜度门禁：release 二进制必须比它依赖的源码新。"),
     dict(domain="qc", verb="加密取数回归", kind="py", entry="scripts/v2/质检/加密取数回归.py", stability="稳定", writes=False, machine=True, dry=False, doc="加密取数回归 —— 2026-10-20「脚本升级」三条验收判据的机械版（**离线、可判红**）。"),
     dict(domain="qc", verb="加密口径对拍", kind="py", entry="scripts/v2/质检/加密口径对拍.py", stability="工作台", writes=False, machine=True, dry=False, doc="加密市场规则口径 oracle + Rust 金标生成器（2026-10-02，加密支持 阶段 3）"),
