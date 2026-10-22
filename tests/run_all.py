@@ -38,7 +38,27 @@ for _s in (sys.stdout, sys.stderr):
     except (AttributeError, ValueError, OSError):
         pass
 
-_TMP = tempfile.mkdtemp(prefix="live_test_")
+def _safe_tmp_root() -> str:
+    """临时根：一律 `<仓根>\\_state\\tmp`（2026-10-22）。
+
+    理由同 `apps\\strategy\\tests\\run_all.py`：① 本机受限会话下 `%TEMP%` 不可写 ⇒
+    CPython `tempfile` 候选表最后一项是 **cwd**（"As a last resort, the current
+    directory."）⇒ `mkdtemp(prefix="live_test_")` 曾把临时台账建到 `apps\\live_test__*`；
+    ② 本进程能写 %TEMP% 时**子进程未必能**（Rust/CLI 子进程建子目录被拒，实测
+    `创建状态目录失败 …: 拒绝访问 (os error 5)`）⇒ 只探父进程可写不够。
+    """
+    root = HERE.parents[2]                       # E:\A-data
+    d = root / "_state" / "tmp"
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        (d / f".w_probe_{os.getpid()}").write_bytes(b"x")
+        (d / f".w_probe_{os.getpid()}").unlink()
+        return str(d)
+    except OSError:
+        return tempfile.gettempdir()
+
+
+_TMP = tempfile.mkdtemp(prefix="live_test_", dir=_safe_tmp_root())
 os.environ["LIVE_DATA"] = _TMP          # 隔离：测试台账写临时目录，绝不碰真实台账
 
 from live import (advice, config, feeds, report as report_mod, review,  # noqa: E402
