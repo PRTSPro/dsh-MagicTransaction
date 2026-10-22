@@ -1417,6 +1417,14 @@ def build_steps(phase: str, day: str, today: str):
             #   每次都靠手工补跑 r2+r3）。整轮仍 FAIL（r1 的 critical 不变）⇒ 失败可见，只是不再连累下游。
             ("r2", "研报汇总", P("落地", "研报汇总.py") + ["--date", today], ["~r1"], True, 900),
             ("r3", "研报质检", Q("研报质检.py"), ["r2"], False, 600),
+            # 🔴 2026-10-22：把「因子对拍 --full 从不执行」这个**孤儿判据**接上自动保鲜
+            #   （已知陷阱「模块写了、没人调用」里唯一还没解除的那条）。
+            #   口径：`--full-if-stale 10` ⇒ 交付档台账 ≤10 天就**秒退**（0.1s），陈旧才真跑
+            #   全区间（2022~2026 + 300 只）。这样"台账新鲜度"这条判据不再靠人记得去跑。
+            #   非关键步：它红了不该挡住研报派生，但 `rc != 0` 照旧进 `failed_any` ⇒ 整轮 FAIL 可见。
+            #   实测：2026-10-22 首次调用真跑了全区间并 PASS（`ic_max_abs_diff` 5e-11）。
+            ("r4", "因子全区间对拍（陈旧才跑）",
+             Q("因子对拍.py") + ["--full-if-stale", "10"], [], False, 3600),
         ]
     if phase == "rawbackfill":
         return [
@@ -1867,6 +1875,14 @@ def _selftest() -> int:
     chk("pools 的 p1 仍是非 critical（失败照样进整轮 failed ⇒ 可见，不静默）",
         _pst.get("p1", (None, None, None, None, None))[4] is False,
         _pst.get("p1", (None,) * 5)[4])
+    # 2026-10-22：r4 = 「因子全区间对拍（陈旧才跑）」—— 把 `--full` 这个孤儿判据接上自动保鲜。
+    # 负例化身：把命令里的 `--full-if-stale` 去掉 ⇒ 本条判红（那就退回"每天跑全区间"或"没人跑"）。
+    _rst = {s[0]: s for s in build_steps("research", "20260101", "2026-01-01")}
+    _r4 = _rst.get("r4", (None, None, None, None, None))
+    chk("⑱ research 有 r4「因子全区间对拍（陈旧才跑）」且带 `--full-if-stale`",
+        "--full-if-stale" in " ".join(_r4[2] or []), (_r4[2] or [])[-2:])
+    chk("⑱b r4 非 critical（因子对拍红了不该挡住研报派生）但失败仍进 failed_any",
+        _r4[4] is False, _r4[4])
 
     # ④ 交易日解析（机械层所有 --date 的来源）
     d = latest_fact_day()

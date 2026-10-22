@@ -772,6 +772,18 @@ GATES = [
      "`count(*) rows` / `LEFT ASOF JOIN` / 表函数带括号 / 视图 `*.parquet` glob）⇒ 未登记即 FAIL；"
      "注释与 docstring 剔除后再判；ALLOW 棘轮（新增即红、扫不到提示收紧）；"
      "判据自身排除扫描（自检夹具必须写出坏样本）；7 例自证；实测 302 文件 ~1s", True),
+    # 2026-10-22 新增：**lake 元数据体检** —— 把"9 个 lake 都是 WAL / data_path 都指在本仓"
+    # 这两件**从来没被跨库断言过**的事变成判据。`journal_mode` 全仓只有 `lakedb.py::ensure_catalog_wal`
+    # （建库那一刻跑一次）在管；而 catalog 记的是**绝对路径**，迁盘（10-09 迁 E / 10-17 迁 D）
+    # 不会自动改写 —— 已知陷阱「视图/文件里的绝对路径不会随迁移自动改写」正是这一族，
+    # 而老判据 `lake视图路径.py` 只看**视图 SQL**，不看 catalog 自己的 data_path。
+    # 另抽 5 个 data_file 落盘核对：catalog 说有、盘上没有 ⇒ 读的时候才炸（最狠的一种）。
+    ("lake 元数据体检", [str(ROOT / "scripts" / "v2" / "质检" / "lake元数据体检.py")],
+     str(ROOT),
+     "9 个在役 lake：catalog `journal_mode` 必须 wal · `data_path` 必须等于该 lake 的 `data\\` "
+     "（迁盘残留即红）· 列注册表不得为空 · 抽样 5 个 data_file 必须在盘上 · "
+     "退役 `bt` 目录不存在 ⇒ SKIP 不判红；7 例自证；实测 **0.5s**（2026-10-22 读数：九湖全 wal、"
+     "data_path 全对、抽样文件全在）", True),
 ]
 
 

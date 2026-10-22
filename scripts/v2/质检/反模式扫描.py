@@ -85,6 +85,9 @@ RULES: list[tuple[str, re.Pattern, str]] = [
      "DuckDB 表函数不能加括号：`FROM read_parquet(...)`"),
     ("view_glob", re.compile(r"CREATE\s+(?:OR\s+REPLACE\s+)?VIEW[^;]{0,400}?\*\.parquet", re.I | re.S),
      "视图里禁用 `*.parquet` glob（撞 .tmp 半成品 / 增删文件后视图静默变空）"),
+    ("tmp_parquet", re.compile(r"\.tmp\.parquet\b"),
+     "原子落盘的中间名必须是 `<name>.parquet.tmp`（**不能**是 `<name>.tmp.parquet`）："
+     "后者会被事实层的 `*.parquet` glob 视图读到半成品（`raw_adj_factor` 的已知隐患）"),
 ]
 
 #: 棘轮登记表：{rel, sha12, kind, reason}。**新增即红**；扫不到 ⇒ WARN 可收紧。

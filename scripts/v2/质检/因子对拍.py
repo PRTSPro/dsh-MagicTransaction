@@ -371,10 +371,30 @@ def main() -> int:
     mode.add_argument("--fast", action="store_true", help="小窗口（门禁用，默认）")
     mode.add_argument("--full", action="store_true", help="2022~2026 全区间（交付用）")
     mode.add_argument("--status", action="store_true", help="只查交付档台账（不跑对拍）")
+    mode.add_argument("--full-if-stale", type=int, metavar="DAYS",
+                      help="台账超过 DAYS 天才跑 --full，否则**秒退**（给日更编排自动保鲜用；"
+                           "2026-10-22 起 `research` 阶段的 r4 步每轮调它一次）")
     ap.add_argument("--max-age-days", type=float, default=14.0,
                     help="--status 判红阈值：--full 台账超过这么多天未更新即红（默认 14）")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args()
+
+    # 🔴 2026-10-22：把「因子对拍 --full 从不执行」这个**孤儿判据**接上自动保鲜。
+    # 背景（已知陷阱「模块写了、没人调用 = 孤儿」）：门禁只跑 `--fast`（秒级），`--full` 全区间
+    # 1140 天只由「因子域交付档」的**台账新鲜度**间接看门 —— 而台账要人去跑才会新。
+    # 现在：日更 `research` 阶段带一步 `因子对拍.py --full-if-stale 10`，陈旧就真跑、新鲜就秒退。
+    if a.full_if_stale is not None:
+        ok, d = check_delivery_ledger(a.full_if_stale)
+        if ok:
+            msg = (f"[skip] --full 台账仍新鲜（age={d.get('age_days')} 天 ≤ {a.full_if_stale}）"
+                   f"⇒ 本轮不重跑全区间对拍")
+            print(msg)
+            if a.json:
+                print(json.dumps({"schema": 1, "ok": True, "command": "因子对拍",
+                                  "data": {"skipped": True, **d}}, ensure_ascii=False))
+            return 0
+        print(f"[run] --full 台账陈旧或不合格（{d.get('reason') or 'age 超阈值'}）⇒ 本轮真跑全区间对拍")
+        a.full = True
 
     if a.status:
         ok, d = check_delivery_ledger(a.max_age_days)
