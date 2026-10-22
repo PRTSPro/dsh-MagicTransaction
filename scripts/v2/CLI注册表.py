@@ -249,7 +249,11 @@ _APPS: list[dict] = [
          doc="实盘信号台（候选/持仓/操作单/T+1 复盘）—— `python -m live`；写 apps\\live\\data\\live.duckdb，不下单"),
     dict(domain="app", verb="strategy", kind="py-m", entry="apps.strategy", stability="稳定",
          writes=False, machine=True, dry=False,
-         doc="策略层 Python 运行器（loader/ctx/runner + 研发循环 loop + 回测产物）"),
+         # ⚠️ DEF-20261022-05（2026-10-22）：`--mode rolling` **只是目录标签** —— 这句必须留在
+         # doc 里，因为 `CLI清单.md` 由本表生成（`CLI体检.py --write-doc`）⇒ 手改清单会被覆盖、
+         # 且 `--check-doc` 会发现漂移。判据 = apps\strategy\tests\test_backtest_cli.py 的 `[mode]` 段。
+         doc="策略层 Python 运行器（loader/ctx/runner + 研发循环 loop + 回测产物）；"
+             "⚠️ `backtest --mode rolling` **只是目录标签**（不做滚动回测，要 IS/OOS 用 sweep）"),
     dict(domain="app", verb="sim_train", kind="py-m", entry="apps.sim_train", stability="稳定",
          writes=False, machine=True, dry=False,
          doc="交易模拟训练（/mtw Web 控制台、replay、报告）"),
