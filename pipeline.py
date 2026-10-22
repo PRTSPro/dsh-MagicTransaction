@@ -361,7 +361,10 @@ def _emit_report(res: dict, *, strat, strategy_path: str, bars: str, out_dir, pl
             capital=(res.get("effective_params") or {}).get("capital"),
             defaults_applied=(res.get("effective_params") or {}).get("defaults_applied"),
             converge=int(pl.get("converge", 4)) if strat.manage is not None else None,
-            comparison_md=pl.get("comparison_md"))
+            comparison_md=pl.get("comparison_md"),
+            # 段标注（DEF-20261022-09）：sweep 传 in_sample/out_of_sample，手工 backtest 缺省
+            # `unsegmented`（= "管线不知道这段有没有被拿去调参"的诚实缺省）。
+            sample=pl.get("sample"))
         res["run_dir"] = run_dir
     except Exception as e:                       # noqa: BLE001 —— 产物失败不阻断回测结果
         # 🔴 2026-10-13：`{type}: {msg}` 对"元组解包失败"这类错误**完全不够定位**
@@ -619,6 +622,107 @@ def _run_account_loop(
     }
 
 
+#: `pl["sample"]["role"]` 的值域 —— 与 `reports.SAMPLE_ROLES` **逐值相同**（判据见
+#: `tests\test_reports.py` 的 `[sample]` 段：两处漂移即红）。
+_SAMPLE_ROLES = ("in_sample", "out_of_sample", "unsegmented")
+
+
+def _sample_of(pl: dict) -> dict | None:
+    r"""校验 `pl["sample"]`（in-sample / out-of-sample 段标注，DEF-20261022-09）。
+
+    **只做校验与归一，不猜**：`role` 写错 ⇒ `BadArgs`（不是静默降级成 `unsegmented`）——
+    降级会把"填错了"伪装成"没分段"，而本缺陷单要治的正是"状态不可见"。
+
+    形状（产物里落在 `metrics.sample`，正本 = `reports.build_sample_block`）::
+
+        {"role": "in_sample"|"out_of_sample"|"unsegmented",
+         "segment": {"start": "YYYYMMDD", "end": "YYYYMMDD"},
+         "source": "sweep_train"|"sweep_oos"|"manual"|...}
+    """
+    s = pl.get("sample")
+    if s is None:
+        return None
+    if not isinstance(s, dict):
+        raise BadArgs('pl["sample"] 须为对象：{"role": …, "segment": {start,end}, "source": …}')
+    role = str(s.get("role") or "unsegmented")
+    if role not in _SAMPLE_ROLES:
+        raise BadArgs(f'pl["sample"]["role"] 须 ∈ {list(_SAMPLE_ROLES)}，得到 {role!r}')
+    seg = s.get("segment")
+    if seg is not None and not isinstance(seg, dict):
+        raise BadArgs('pl["sample"]["segment"] 须为对象 {"start": …, "end": …}')
+    return {"role": role, "segment": dict(seg or {}), "source": str(s.get("source") or "manual")}
+
+
+def _lake_snapshot(lake: str | None) -> dict[str, Any]:
+    r"""读该 lake 的 DuckLake **当前快照号**（已提交写事务的序号）—— 输入并发写探测（O(1)）。
+
+    为什么用它（缺陷单 DEF-20261022-08）：跑回测期间日更链路在写 lake，实测同一策略两次 run
+    的输入快照不同（bars 字节 25,238,032 → 25,134,328、entries 行 335,346 → 335,307），而产物
+    里**没有任何字段**说明"本次 run 的输入在跑动过程中变过" ⇒ 跨 run 对比会把"策略变了"与
+    "输入变了"当成同一件事。
+
+    为什么不用"重算 bars 全表指纹"：那要重读几十 MB parquet × 两次。DuckLake 每次提交都会在
+    `catalog.db` 的 `ducklake_snapshot` 表加一行（实测 crypto 当前 max(snapshot_id)=407437），
+    读它**只走 SQLite、不碰 parquet** ⇒ 装配窗口再长也几乎零成本（缺陷单"反方考量"要的就是这个）。
+    语义上它严格更敏感（同 lake 的任何提交都会让窗口"脏"），所以宁可见到 `inputs_dirty=true`
+    的提示、也不漏；**不据此拒跑**（否则日更时段什么都干不了）。
+
+    `lake=None`（ETF 事实层 parquet / 显式 parquet 快照路径）⇒ 无 lake 可探，返回
+    `snapshot_id=None, probe="none"`（**不许**假装"干净"：`probe`/`verified` 把这件事说出来）。
+    """
+    out: dict[str, Any] = {"lake": lake, "snapshot_id": None, "error": None, "probe": "none"}
+    if not lake:
+        return out
+    try:
+        import sqlite3
+
+        from lakedb import LAKES          # scripts\v2 已在模块头进 sys.path（路径单一来源）
+        cat = LAKES[lake].catalog
+        con = sqlite3.connect(f"file:{cat.as_posix()}?mode=ro", uri=True, timeout=2.0)
+        try:
+            row = con.execute("SELECT max(snapshot_id) FROM ducklake_snapshot").fetchone()
+        finally:
+            con.close()
+        out.update({"snapshot_id": (int(row[0]) if row and row[0] is not None else None),
+                    "probe": "ducklake_snapshot"})
+    except Exception as e:                 # noqa: BLE001 —— 探测失败**不阻断回测**，但必须留痕
+        out["error"] = f"{type(e).__name__}: {e}"
+    return out
+
+
+def _inputs_block(before: dict[str, Any] | None, after: dict[str, Any] | None,
+                  bars_meta: dict[str, Any] | None,
+                  funding_meta: dict[str, Any] | None) -> dict[str, Any]:
+    r"""装配前后两次探测 → `metrics.inputs` 块 + `inputs_dirty`（缺陷单 DEF-20261022-08 §5）。
+
+    判据（能红，见 `tests\test_artifact_contract.py`）：
+      · 无写入时跑一次 ⇒ `dirty=false`；
+      · 装配窗口内制造一次写入（或注入桩）⇒ `dirty=true`。
+    `verified=false` 表示**探测没做成**（无 lake / 读不到 catalog）——它与"脏=false"是两回事，
+    这正是本缺陷单的教训："没有字段"与"字段说干净"必须可区分。
+    """
+    b_sid = (before or {}).get("snapshot_id")
+    a_sid = (after or {}).get("snapshot_id")
+    verified = b_sid is not None and a_sid is not None
+    bm = bars_meta or {}
+    fm = funding_meta or {}
+    return {
+        "lake": (before or {}).get("lake") or (after or {}).get("lake"),
+        "probe": ((after or {}).get("probe") or (before or {}).get("probe") or "none"),
+        # 探测失败的原因（两条都记，便于判断是锁 / 缺失 / 权限）
+        "probe_error": (after or {}).get("error") or (before or {}).get("error"),
+        "snapshot_before": b_sid, "snapshot_after": a_sid,
+        "verified": verified,
+        "dirty": bool(verified and b_sid != a_sid),
+        # 输入指纹（与 run.json 同口径：sha256 + 行数）—— 跨 run 对比前先看这两个是不是同一份输入
+        "bars": {"rows": bm.get("rows"), "sha256": bm.get("sha256"),
+                 "time_min": bm.get("time_min"), "time_max": bm.get("time_max")},
+        "funding": ({"rows": fm.get("rows"), "sha256": fm.get("sha256")} if fm else None),
+        "note": ("窗口 = 装配起点 → 终跑结束；`dirty=true` 表示该 lake 在窗口内有提交落地 ⇒ "
+                 "本 run 的输入未必与其他 run 是同一份快照，**跨 run 比读数前先核对**"),
+    }
+
+
 def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     """pl 需含 strategy（策略文件）与 bars（快照）；可选 out_dir/fill_mode/defer_max/exe/
     converge（manage 迭代上限）/max_positions（缺省读策略 params）。"""
@@ -628,6 +732,9 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     from .runner import run_to_parquet
 
     strategy_path = str(pl["strategy"])
+    # 段标注（DEF-20261022-09）**fail fast**：写错 role 不许一路跑到产物层才炸
+    # （那是 `_emit_report` 的 except 吞成 `report_error`，产物里就**没有** sample 段了）。
+    pl["sample"] = _sample_of(pl)
     # 🔴 2026-10-21 审查 **B8**：不给 `out_dir` 时**不许**落到策略源码目录。
     #    修前 `Path(pl.get("out_dir") or Path(strategy_path).parent)` —— API 调用方漏传
     #    就把 decisions/state/tmp/entries 一大堆中间产物写进 `examples/ashare/`，
@@ -747,7 +854,8 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     # bars_intraday="lake[:5min|:15min|:30min]" → 推迟到决策产生后物化（白名单依赖决策日），
     #   数据源 = biz.minute_*_adj（双视图）；"kline…" → bad_args（退役提示）；
     #   其它字符串仍按**显式 parquet 快照路径**透传（既有行为，供测试/手工快照用）。
-    from .sources import (crypto_freq, fut_freq, is_intraday_lake_spec,   # noqa: F401
+    from .sources import (crypto_exclude_symbols, crypto_freq, fut_freq,   # noqa: F401
+                        is_intraday_lake_spec,
                         lake_ind_sql, materialize_bars_crypto, materialize_bars_etf,
                         materialize_bars_fut, materialize_bars_lake, materialize_funding_crypto,
                         materialize_intraday)
@@ -775,6 +883,32 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     # 「生效域声明」：**显式 parquet 快照路径**（`_dom is None`）按**缺省域**口径 ——
     # 与旧代码逐位一致（旧代码的 `market` 初值就是 ashare、`_day_off_s` 初值就是 15:00）。
     _rd = _dom if _dom is not None else DEFAULT_DOMAIN
+    # ---- 输入并发写探测（DEF-20261022-08，2026-10-22）：**装配之前**取一次 lake 快照号 ----
+    # 显式 parquet 快照路径（`_dom is None`）不读任何 lake ⇒ 不探（探 biz 只会误报）。
+    _probe_lake = _rd.lake if _dom is not None else None
+    _probe_before = _lake_snapshot(_probe_lake)
+
+    def _attach_inputs(_res: dict[str, Any]) -> dict[str, Any]:
+        """把「输入指纹 + 跑动期间该 lake 是否被写」落进结果（三条返回路径共用）。
+
+        ⚠️ 必须在 `_emit_report(...)` **之前**调用 —— 否则 metrics.json 里没有 `inputs_dirty`。
+        """
+        _bm = dict(bars_src_meta or {})
+        # bars 快照的 sha256：加密/期货的装配元数据自带；A 股/ETF 没有 ⇒ 这里补算一次
+        # （与 run.json 的 `bars_sha256` **同函数同口径**，来源留痕在 `sha256_source`）。
+        if not _bm.get("sha256") and bars and Path(bars).exists():
+            try:
+                from .reports import _sha256_file
+                _bm["sha256"] = _sha256_file(bars)
+                _bm["sha256_source"] = "pipeline(补齐)"
+            except OSError as e:               # noqa: BLE001 —— 指纹算不出不阻断，但留痕
+                _bm["sha256_error"] = f"{type(e).__name__}: {e}"
+        _blk = _inputs_block(_probe_before, _lake_snapshot(_probe_lake),
+                             _bm, keep.get("funding_src"))
+        _res["inputs_dirty"] = _blk["dirty"]
+        _res["inputs"] = _blk
+        return _res
+
     bars_src_meta = None
     ind_sql = None
     market = _rd.market                   # 市场域：由表声明（ashare | crypto | fut）
@@ -817,6 +951,22 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     # 这里只回答"哪一段域专属接线代码该跑"。新增域若忘了接线 ⇒ 末尾 `else` **fail-closed**
     # （旧行为是静默按 A 股跑，那会拿错数据却不报错）。彻底"加一行表就完事"需要把下面四段
     # 接线也搬进注册表（hook 协议）—— 那是后续阶段，本轮不做（见任务分阶段说明）。
+    # 🔴 DEF-20261022-22：`exclude_symbols` 目前**只对加密域**有意义（剔除的是加密符号），
+    # 其它域声明它 ⇒ **fail-closed 报错**而不是静默忽略 —— "旗标被接受、什么都不发生、rc=0"
+    # 是本项目记录在案的坑（加密域 2026-10-02 吃过「旗标静默互串」的亏）。
+    # ⚠️ **域判定必须排在符号校验之前**：A 股写 `exclude_symbols: ["000001.SZ"]` 时，
+    #    先拿它去撞加密符号规则会报"非法符号"——那是**指错方向**的报错（真正的问题是
+    #    "这个域还不支持排除"）。守卫要 fail fast 且指出正确病灶。
+    _excl_raw = (pl.get("exclude_symbols") or strat.config.get("exclude_symbols")
+                 or (strat.params or {}).get("exclude_symbols"))
+    if _excl_raw and _rd.key != "crypto":
+        raise BadArgs(
+            f"exclude_symbols 目前只支持加密域（--market crypto），本轮回测是 "
+            f"{_rd.key!r}；A 股/期货/ETF 的标的排除尚未实现（别让它静默失效）")
+    _excl_decl = crypto_exclude_symbols(
+        pl.get("exclude_symbols"),
+        config=strat.config.get("exclude_symbols"),
+        params=(strat.params or {}).get("exclude_symbols"))
     if _dom is None:
         # 显式 parquet 快照路径：不做任何域装配（旧链的 `else`，既有行为）
         bars = str(bars_in)
@@ -874,7 +1024,10 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
             allow_partial_day=bool(pl.get("allow_partial_day")),
             # 派生列（2026-10-16，缺陷单 CRYPTO-SRC-FUNDING-01）：pl 显式 > CONFIG。
             # 缺省 None = 不开 ⇒ 走原 SQL 分支（既有 run 逐位不变）。
-            cols=pl.get("crypto_columns"))
+            cols=pl.get("crypto_columns"),
+            # 标的排除（DEF-20261022-22）：装配处剔除 ⇒ 不进决策/不进资金费表/
+            # 也就不进资金费覆盖校验（守卫本身不放宽）。
+            excl=pl.get("exclude_symbols"))
         crypto_extra += ["--market", _rd.market]     # 表声明的市场名（引擎 `--market` 契约）
         # 杠杆：**调用侧 pl 优先，其次 CONFIG.params**（2026-10-02 全项目审查 SP-06 修）。
         #
@@ -907,6 +1060,12 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
                     'CONFIG["funding"]="live" 但**解析不出标的集**：'
                     "既没有 pl['codes']/CONFIG.crypto_symbols，也没能从头解析（crypto:ALL）"
                     "—— 资金费表按标的导出，标的为空就无从导出")
+            # DEF-20261022-22：被排除的标的**不许进资金费表**（否则它仍会被引擎的
+            # 覆盖性检查扫到 —— 那条守卫是按 decisions 的标的查的，但表里留着它们
+            # 会让"排除了谁"与"表里有什么"对不上，事后无法自证）。
+            if _excl_decl["symbols"]:
+                _ex_set = set(_excl_decl["symbols"])
+                _fcodes = [c for c in _fcodes if str(c).strip() not in _ex_set]
             _fp, _fmeta = materialize_funding_crypto(out_dir, list(_fcodes), freq=_cf)
             keep["funding_src"] = _fmeta
             _fund = _fp
@@ -1114,6 +1273,31 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         size_extra += ["--risk-config", json.dumps(pl["risk"], ensure_ascii=False, sort_keys=True)]
         keep["risk"] = pl["risk"]
 
+    # ---------- 目标权重日频再平衡（DEF-20261022-18，2026-10-23，**opt-in**） ----------
+    # 三档优先级（与 bars_warmup / exclude_symbols 同一套）：调用侧 pl > CONFIG 顶层 > CONFIG.params。
+    # 缺省关 ⇒ 既有 run 的 decisions **逐行不变**、引擎旗标一个都不加。
+    _wr_raw = (pl.get("weight_rebalance") if pl.get("weight_rebalance") is not None
+               else (strat.config.get("weight_rebalance")
+                     if strat.config.get("weight_rebalance") is not None
+                     else (strat.params or {}).get("weight_rebalance")))
+    _wr_on = bool(_wr_raw) if _wr_raw is not None else False
+    _rt_raw = (pl.get("rebalance_tol") if pl.get("rebalance_tol") is not None
+               else (strat.config.get("rebalance_tol")
+                     if strat.config.get("rebalance_tol") is not None
+                     else (strat.params or {}).get("rebalance_tol")))
+    _rt = float(_rt_raw) if _rt_raw is not None else 0.0
+    if _wr_on:
+        if _rd.key != "crypto":
+            raise BadArgs(
+                f"weight_rebalance 目前只支持加密域（--market crypto），本轮回测是 "
+                f"{_rd.key!r}；A 股/期货/ETF 的日频目标权重再平衡尚未实现（别让它静默失效）")
+        if not (0.0 <= _rt < 1.0):
+            raise BadArgs(f"rebalance_tol 须在 [0,1)（占权益比例），得到 {_rt}")
+        crypto_extra += ["--weight-rebalance"]
+        if _rt > 0.0:
+            crypto_extra += ["--rebalance-tol", str(_rt)]
+        keep["weight_rebalance"] = {"enabled": True, "tol": _rt}
+
     # ---------- 单遍路径（无 manage：零回归） ----------
     if strat.manage is None:
         dec = str(out_dir / "decisions.parquet")
@@ -1132,7 +1316,9 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
                               # 不给则走 DuckDB 默认**相对路径** `.tmp`（按 cwd 解析）⇒ 落进
                               # `E:\A-data\apps\.tmp`，实测堆过 19 文件 / 47.54GB（D7_溢写证据.md）。
                               # 口径与 `sources.py` 的 `<dest>/tmp` 一致：产物目录内的 tmp/。
-                              tmp_dir=Path(out_dir) / "tmp")
+                              tmp_dir=Path(out_dir) / "tmp",
+                              # DEF-20261022-18：目标权重日频再平衡（缺省关 ⇒ 逐行不变）
+                              weight_rebalance=_wr_on)
         if start or end:
             # 单遍路径决策裁剪（2026-09-25 补齐，对齐两遍 _clip 语义）：信号 SQL 仍可
             # 全量算（含预热状态演化），窗外决策不进引擎；冷启动语义由策略信号自己声明
@@ -1211,6 +1397,7 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
             "effective_params": _eff_params(d, fill_mode, defer_max, _sell_fill,
                                            _defaults_applied, None),
         }
+        _attach_inputs(res)          # DEF-20261022-08：必须在落盘**之前**（要进 metrics.json）
         _emit_report(res, strat=strat, strategy_path=strategy_path, bars=bars, out_dir=out_dir,
                      pl=pl, start=start, end=end, fill_mode=fill_mode)
         return res
@@ -1232,7 +1419,9 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     info = run_to_parquet(strat, bars, entries, ind=pl.get("ind"), ind_sql=ind_sql,
                           allow_short=_rd.allow_short,
                           # D7（2026-10-15）：同单遍路径 —— 溢写落 `<out_dir>/tmp`，不落 apps\.tmp
-                          tmp_dir=Path(out_dir) / "tmp")
+                          tmp_dir=Path(out_dir) / "tmp",
+                          # DEF-20261022-18：目标权重日频再平衡（缺省关 ⇒ 逐行不变）
+                          weight_rebalance=_wr_on)
     entries_df = _clip(pd.read_parquet(entries))
     if is_intraday_lake_spec(intraday_in):   # 分钟快照：种子=buy 边沿 (码,日) 对（出场/重试/defer 由 41 日窗覆盖）
         bars_intraday, _m = materialize_intraday(
@@ -1256,7 +1445,11 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     #   期货**刻意保持 False**（走 buy 分支）—— 期货虽同为目标方向协议，但这是既有行为，
     #   改成 True 属语义变更（试跑锚点集会变 ⇒ 决策集变），须单独走对拍（表里已写明）。
     if _rd.trial_entry_by_note:
-        buys = entries_df.loc[entries_df["note"].astype(str) == "sig:open"]
+        # DEF-20261022-18：日频再平衡行（`wgt:rebalance`）在试跑里也算"开仓类"——
+        # 否则目标权重策略的锚点态会**没有持仓**（manage 的出场决策全落空）。
+        # 缺省关时集合只有 `sig:open` ⇒ 既有行为逐位不变。
+        _entry_notes = ("sig:open", "wgt:rebalance") if _wr_on else ("sig:open",)
+        buys = entries_df.loc[entries_df["note"].astype(str).isin(_entry_notes)]
         _no_entry_msg = ("信号未产生任何开仓边沿（note='sig:open' 行）—— 检查 signals 的"
                          "目标方向取值（1=持多 / -1=持空）与预热门槛")
     else:
@@ -1298,6 +1491,7 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
             reject_key=getattr(_rd, "reject_code_key", None),
         )
         _res["signals"] = signals_info
+        _attach_inputs(_res)         # DEF-20261022-08（段间编排路径返回 early，与其他两条同口径）
         return _res
 
     # 试跑（pass 1）= **幻想撮合**（契约 §4 修订）：巨大资金 + 极小仓位 + 不限槽位 →
@@ -1317,6 +1511,8 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     final_path = str(out_dir / "decisions_final.parquet")
     prev_sig = None
     converged = False
+    #: 本次 run 里 manage **实际调用过**的状态反馈型原语（跨轮并集；判据见 DEF-20261022-11/-12）
+    used_primitives: set[str] = set()
     # 管理输入状态（契约 §4 修订）：**首轮用幻想试跑（风控惰性），此后固定为第一轮产物**
     # —— 即"无风控覆盖的真实路径"参考状态。风控决策由它计算后不再随轮次反馈，
     # 决策集按构造确定 → 迭代必然收敛（否则"风控→状态→风控"相互反馈会持续震荡）。
@@ -1363,6 +1559,31 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
             "核对口径请改用 `manage_state_mode=prev`（A股/ETF）或 `crypto_anchor=prev`（加密）/"
             "`fut_anchor=prev`（期货）后重跑，再与本次读数对照。"
         )
+    # ---------- D2（DEF-20261022-12）：目标类原语 + 非真实参考态 ⇒ **fail-closed 拒跑** ----------
+    # 修前这里只写 `reference_warning`（产物字段）而**照跑** ⇒ 用户拿到一个 rc=0、指标齐全、
+    # 但仓位按**幻想权益/幻想持仓**算出来的读数（实测：同一策略 trial 锚点下资金费只付 57.67，
+    # prev 锚点是 6584.74 —— 差 100 倍，肉眼完全看不出）。本项目铁律是"宁可不跑，不给假读数"。
+    # 作用域刻意**只限锚点式域**（加密/期货，`anchor_pl_keys` 非空）：
+    #   · 锚点式的参考态**权益**直接来自 `--capital 1e9` 的试跑表 ⇒ `ctx.equity_now()` 返回 1e9；
+    #   · A 股/ETF 的直连式 `equity_now()` 已按 `capital / 试跑首行权益` 缩放到真实本金
+    #     （`managed.py::equity_now`），且既有 run（如 etf_asset_trend 的 converged=false 那批）
+    #     依赖现行为 ⇒ 那边**保持 warning**（见下方 `reference_warning`）。
+    from .loader import TARGET_PRIMITIVES as _TGT_PRIMS
+    from .loader import FEEDBACK_PRIMITIVES as _FB_PRIMS
+    from .loader import feedback_primitive_calls as _fb_calls
+    _prim_src = _fb_calls(_src_txt)
+    _tgt_src = [p for p in _prim_src if p in _TGT_PRIMS]
+    _d2_msg = (
+        "manage 用了**目标仓位原语** {prims}，但参考态是「{mode}」—— 即**幻想试跑态**"
+        "（`--capital 1000000000` / `size_fraction=1e-4`）：`ctx.equity_now()` 返回 1e9 量级的"
+        "**假权益**、持仓也是幻想持仓 ⇒ 目标差额按假数据算，而 rc 仍 0（实测：同策略 trial 锚点下"
+        "资金费只付 57.67，prev 锚点 6584.74）。请改用**真实参考态**后重跑："
+        "`--crypto-anchor prev`（加密；期货域把该键作为次优先的锚点声明，同样认）；"
+        "或把仓位改在 `signals()` 里用 weight/frac 表达（纯信号策略不依赖参考态）。"
+        "（fail-closed：宁可拒跑，也不给一个'看起来正常但仓位是错的'的读数）")
+    if _anchor_keys and _tgt_src and _ref_mode != "prev":
+        raise BadArgs(_d2_msg.format(prims=_tgt_src, mode=_ref_mode))
+
     for i in range(converge):
         state_in = (cur_state if (_rd.manage_state_mode_applies and _st_mode == "prev")
                     else (ref_state if ref_state is not None else cur_state))
@@ -1413,6 +1634,13 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
                              bars_intraday_path=bars_intraday,
                              intraday_cache=mgr_intraday_cache,
                              ind_path=pl.get("ind"))
+        # ---- 运行期兜底（DEF-20261022-11/-12）：静态扫描看不见**别名/动态**调用 ----
+        # 每轮把 manage 实际调用的原语并进 `used_primitives`；若暴露出"目标类原语 + 非真实
+        # 参考态"，在这里再 fail-closed 一次（此时还没有任何真实回测读数落盘）。
+        used_primitives |= set(getattr(mgr, "primitives", ()) or ())
+        _tgt_run = sorted(used_primitives & set(_TGT_PRIMS))
+        if _anchor_keys and _tgt_run and _ref_mode != "prev":
+            raise BadArgs(_d2_msg.format(prims=_tgt_run, mode=_ref_mode))
         final = merge(entries_df, mgr, day_offset_s=_day_off_s)
         # 拒单键的 time 变换必须与 merge 同源（2026-10-01 修复，见 _mgr_time_keys 注释；
         # 2026-10-02 交付评估 B5：`_day_off_s` 也一并同源，否则加密侧剪枝静默归零）
@@ -1471,6 +1699,31 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
               f" —— 决策集与账户状态可能不一致，结论请按 `manage.converged=false` 判读",
               file=sys.stderr)
         res_converge_note = _why
+        # ---------- D1（DEF-20261022-11）：不收敛 + 状态反馈型 manage ⇒ fail-closed ----------
+        # 为什么不能只告警：`converged=false` 只是产物里的一个布尔，脚本/CI 驱动时 rc 仍是 0，
+        # 而**指标全部照出**（实测 btc_ts_momentum2 策略 prev 锚点：4/4 轮不收敛、pruned
+        # 146→158→8→70 反复震荡，读数却照出 MDD/夏普）。
+        # 判据作用域（刻意收窄，不改既有绿 run）：**锚点式域**（加密/期货）且 manage **实际用过**
+        # 状态反馈型原语（目标类 / `reduce` / `equity_now`）。A 股/ETF 的直连式 manage 保持原行为
+        # （stderr 告警 + 产物字段）—— 那边既有 run（etf_asset_trend 等 converged=false）依赖现语义，
+        # 改它属口径变更，须老板拍板（见缺陷单 DEF-20261022-11「未修部分」）。
+        _fb_used = sorted(used_primitives & set(_FB_PRIMS))
+        if _anchor_keys and _fb_used:
+            raise BadArgs(
+                f"manage 两遍管線**未收敛**，而该策略的 manage 用了**状态反馈型原语** {_fb_used}"
+                f" ⇒ 决策集与账户状态不一致，本次读数**不可用**（fail-closed，不出结论）。"
+                f"实测：{len(rounds)}/{converge} 轮，末轮 stable={_last.get('stable')}、"
+                f"pruned={_last.get('pruned')}、manage_rejects={_last.get('manage_rejects')}；"
+                f"原因={_why}；中间产物在 {out_dir}（无 run.json，`runs list` 不会登记）。"
+                f"可执行的改法（按代价从低到高）："
+                f"① 把这些原语从 manage 挪到 `signals()`，用 weight/frac 表达目标仓位"
+                f"（纯信号策略按构造收敛，同窗口实测 2 轮 converged=true）；"
+                f"② 去掉决策量里的**连续量**（如 `reduce(1 - tgt/cur)` 的比例）：改离散档位"
+                f"（清仓/半仓）+ 拉宽容差带 —— 连续量随参考态每轮微变，"
+                f"「相邻两轮决策集逐位相等」这条不动点条件基本不可能成立；"
+                f"③ 调大 `--converge`（治标，不保证收敛）。"
+                f"⚠️ 退回缺省 trial 锚点不是出路：目标类原语在幻想权益下会被 "
+                f"DEF-20261022-12 直接拒跑。")
     else:
         res_converge_note = None
     res = {
@@ -1514,12 +1767,16 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
             # P3（2026-10-19）：参考态是不是真实账户 + 目标仓位原语的静默风险告警
             "reference_state": "real" if _ref_is_real else _ref_mode,
             "reference_warning": _ref_warn,
+            #: 本 run 里 manage **实际调用过**的状态反馈型原语（DEF-20261022-11/-12 的判据来源）：
+            #: 事后判读"这条读数有没有被参考态/收敛性污染"时先看它是否为空。
+            "primitives_used": sorted(used_primitives),
         },
         "trades_all": d["trades"],
         "equity": d["equity"],
         "effective_params": _eff_params(d, fill_mode, defer_max, _sell_fill,
                                        _defaults_applied, len(rounds)),
     }
+    _attach_inputs(res)              # DEF-20261022-08：必须在落盘**之前**（要进 metrics.json）
     _emit_report(res, strat=strat, strategy_path=strategy_path, bars=bars, out_dir=out_dir,
                  pl=pl, start=start, end=end, fill_mode=fill_mode)
     return res

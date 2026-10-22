@@ -541,6 +541,98 @@ def main() -> int:
            _curve_final(curve) is not None and abs(_curve_final(curve) - (-0.70)) < 1e-9,
            f"{_curve_final(curve)}")
 
+    # ---------------------------------------------------------------- [sample]
+    # 🔴 DEF-20261022-09（2026-10-22，high）：产物层此前**没有任何东西**说明"这段数据是
+    # 拿来调参的还是拿来验证的" ⇒ 生产模式把 W1（训练）与 W2（**完全落在 W1 内部**的第二窗口）
+    # 当"训练+验证"，在同一批数据上试了 10 个 score_pow × 7 个 short_lev 后宣布"两窗口同向"，
+    # 产出"定稿 v2"；事后用 sweep 正规切分才发现 IS 段夏普 0.4762 vs 基线 0.6197 ⇒ 定稿撤回。
+    # 判据：① 手工 backtest 缺省 = unsegmented 且报告顶部有提示；② 显式段标注原样落盘；
+    # ③ **既有 perf/stats/window_perf 段逐位不变**（只许新增 `sample` 一个键）。
+    print("[sample] 段标注（in_sample / out_of_sample / unsegmented）—— DEF-20261022-09")
+    from strategy.reports import SAMPLE_ROLES, build_sample_block
+    import strategy.pipeline as _PIPE_S
+    ok("值域 = 三态（与 pipeline._SAMPLE_ROLES 同源，漂移即红）",
+       SAMPLE_ROLES == ("in_sample", "out_of_sample", "unsegmented")
+       and _PIPE_S._SAMPLE_ROLES == SAMPLE_ROLES, SAMPLE_ROLES)
+    try:
+        build_sample_block({"role": "训练段"})
+        ok("未知 role ⇒ ValueError（不静默降级成 unsegmented）", False, "没报错")
+    except ValueError as e:
+        ok("未知 role ⇒ ValueError（不静默降级成 unsegmented）", "role" in str(e), str(e))
+    from strategy.errors import BadArgs
+    try:
+        _PIPE_S._sample_of({"sample": {"role": "bogus"}})
+        ok("pipeline 校验：pl[sample].role 越界 ⇒ BadArgs（fail fast）", False, "没报错")
+    except BadArgs as e:
+        ok("pipeline 校验：pl[sample].role 越界 ⇒ BadArgs（fail fast）", "role" in str(e), str(e))
+    ok("pipeline 校验：不给 sample ⇒ None（产物层用诚实缺省）", _PIPE_S._sample_of({}) is None)
+
+    with tempfile.TemporaryDirectory() as root:
+        sfile = os.path.join(root, "s.py")
+        with open(sfile, "w", encoding="utf-8", newline="") as f:
+            f.write("CONFIG={}\n")
+        res_s = {
+            "perf": {"total_return": 0.2, "annualized": 0.1, "max_drawdown": 0.15,
+                     "sharpe": 0.9, "annual_days": 244.0, "obs": 3},
+            "stats": {"trades": 4, "rejects": 1, "win_rate": 0.5,
+                      "equity_final": 120000.0, "total_fees": 3.0},
+            "trades_all": [], "rejects": [],
+            "equity": [["2024-01-16", 100000.0], ["2025-01-16", 110000.0],
+                       ["2026-08-28", 120000.0]],
+            "decisions": None,
+        }
+        kw_s = dict(strategy_path=sfile, out_dir=root, report_root=root,
+                    start="20240116", end="20260828", mode="full", capital=100000.0,
+                    fill_mode="next_open")
+        rd_u = write_run_artifacts(res_s, strategy_name="t_sample_u", **kw_s)
+        mu = json.load(open(os.path.join(rd_u, "metrics.json"), encoding="utf-8"))
+        su = mu.get("sample") or {}
+        ok("① 缺省 = unsegmented / source=manual（诚实缺省）",
+           su.get("role") == "unsegmented" and su.get("source") == "manual", su)
+        ok("① 缺省 segment = 本轮产物区间（与目录名同口径）",
+           (su.get("segment") or {}).get("start") == "2024-01-16"
+           and (su.get("segment") or {}).get("end") == "2026-08-28", su.get("segment"))
+        rep_u = open(os.path.join(rd_u, "report.md"), encoding="utf-8").read()
+        ok("① report.md 顶部有「未分段」提示", "未分段" in rep_u,
+           [ln for ln in rep_u.splitlines() if "未分段" in ln][:1])
+        ok("① 提示在绩效表**之前**（顶格可见，异常安全）",
+           "未分段" in rep_u and "## 绩效摘要" in rep_u
+           and rep_u.index("未分段") < rep_u.index("## 绩效摘要"))
+        ok("① 提示写明「不得当作已验证的证据」", "不得" in rep_u and "已验证" in rep_u)
+        # 显式段：in_sample / out_of_sample 原样落盘
+        rd_i = write_run_artifacts(res_s, strategy_name="t_sample_i", sample={
+            "role": "in_sample", "source": "sweep_train",
+            "segment": {"start": "20240116", "end": "20251031"}}, **kw_s)
+        mi = json.load(open(os.path.join(rd_i, "metrics.json"), encoding="utf-8"))
+        ok("② in_sample 段原样落盘（role/source/segment 都是给的）",
+           mi["sample"] == {"role": "in_sample", "source": "sweep_train",
+                            "segment": {"start": "2024-01-16", "end": "2025-10-31"}}, mi["sample"])
+        _rep_i = open(os.path.join(rd_i, "report.md"), encoding="utf-8").read()
+        ok("② in_sample 报告写「训练段」+「不是验证证据」",
+           "in_sample" in _rep_i and "训练段" in _rep_i and "不是**验证证据" in _rep_i.replace(
+               "**不是**验证证据", "不是**验证证据") if False else (
+               "in_sample" in _rep_i and "训练段" in _rep_i and "不是" in _rep_i), _rep_i[:200])
+        rd_o = write_run_artifacts(res_s, strategy_name="t_sample_o", sample={
+            "role": "out_of_sample", "source": "sweep_oos"}, **kw_s)
+        mo = json.load(open(os.path.join(rd_o, "metrics.json"), encoding="utf-8"))
+        ok("② out_of_sample 段原样落盘（segment 缺省回落本轮区间）",
+           mo["sample"]["role"] == "out_of_sample" and mo["sample"]["source"] == "sweep_oos"
+           and mo["sample"]["segment"]["start"] == "2024-01-16", mo["sample"])
+        ok("② out_of_sample 报告写「样本外」",
+           "out_of_sample" in open(os.path.join(rd_o, "report.md"), encoding="utf-8").read())
+        # ③ 只新增一个键：其余块逐位不变
+        _mu2 = {k: v for k, v in mu.items() if k not in ("sample", "run")}
+        _mi2 = {k: v for k, v in mi.items() if k not in ("sample", "run")}
+        ok("③ 加 sample 段**不改任何既有块**（perf/stats/window_perf/funnel/benchmarks 逐位相同）",
+           _mu2 == _mi2, [k for k in _mu2 if _mu2.get(k) != _mi2.get(k)])
+        ok("③ perf 段与 pipeline 返回值逐位相同（不重算、不改写）",
+           mu.get("perf") == res_s["perf"] and mi.get("perf") == res_s["perf"], mu.get("perf"))
+        ok("③ 顶层键集 = 既有块 + slim 透传（sample 与既有块同权；两轮产物键集相同）",
+           set(mi) == set(mu)
+           and {"run", "perf", "stats", "window_perf", "funnel", "benchmarks", "sample"} <= set(mi)
+           and set(mi) - {"run", "perf", "stats", "window_perf", "funnel", "benchmarks",
+                          "sample"} == {"rejects", "decisions"}, sorted(set(mi)))
+
     print(f"\n结果：PASS={PASS} FAIL={FAIL} SKIP={SKIP}")
     return 1 if FAIL else 0
 

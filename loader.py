@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -21,6 +22,158 @@ import pandas as pd
 
 from .errors import BadArgs
 from .universe import validate_universe
+
+# ---------------------------------------------------------------- 受限命名空间指路（D4）
+#: 策略代码**不能 import**（`_ALLOWED_BUILTINS` 里没有 `__import__`）。踩过的两种形态：
+#: ① `import math` 在顶层 ⇒ 加载期 `ImportError: __import__ not found`；
+#: ② 策略函数体内触发库的**惰性 import**（如 `ctx.equity_now()` 后做 pandas str dtype 比较）
+#:    ⇒ 运行期 `KeyError: '__import__'`（栈上的 f_builtins 就是白名单 dict）。
+#: 两处的原始报错都**不指路**（不知道的人只会去查 pandas 文档）⇒ 统一补这段。
+_RESTRICTED_NS_HINT = (
+    "⚠️ 策略在**受限命名空间**里执行 —— **不要 import**（白名单 builtins 只有 pd/np 与纯函数/内建类型，"
+    "也没有 open/exec/eval）。可用的等价写法："
+    "① 开方/幂/绝对值/取整用内置运算：`x ** 0.5`、`x ** 2`、`abs(x)`、`int(x)`、`round(x)`；"
+    "② log/exp/floor/where 等用**已注入的** numpy：`np.log(x)` / `np.exp(x)` / `np.floor(x)`；"
+    "③ 真需要外部库/文件 ⇒ 在管线外先算好落 parquet，再用 `ctx.field()/ctx.bars()/ctx.sql()` 读。"
+)
+
+#: 「受限命名空间」异常的指纹（只在**确实指向 import 能力**时命中，绝不误伤别的错误）
+_RESTRICTED_NS_NEEDLES = ("__import__", "__builtins__", "not found")
+
+
+def restricted_ns_hint(exc: BaseException) -> str:
+    """该异常是不是「在受限命名空间里 import」造成的？是 ⇒ 返回指路文案（前带空格），否则 `""`。
+
+    只认三种形状（`ImportError` / `NameError` / `KeyError` 且文案指向 import 能力）——
+    其余异常原样返回空串，调用侧照旧只报原始错因（不制造"所有错都像 import 问题"的噪音）。
+    """
+    if isinstance(exc, ImportError) and "__import__" in (str(exc) or "not found"):
+        return " " + _RESTRICTED_NS_HINT
+    if isinstance(exc, (NameError, KeyError)):
+        s = str(exc)
+        if any(n in s for n in _RESTRICTED_NS_NEEDLES):
+            return " " + _RESTRICTED_NS_HINT
+    return ""
+
+
+# ---------------------------------------------------------------- 状态反馈型原语（D1/D2）
+#: **目标类**原语：按「权益 × 权重 / 目标金额 / 目标股数」折算仓位 ⇒ 差额对着**参考态**算。
+#: 参考态不是真实账户（加密/期货的 `trial` 锚点 = `--capital 1e9` 的幻想试跑）时，
+#: 目标差额会按**幻想持仓/幻想权益**算 ⇒ 静默算错（DEF-20261022-12）。
+TARGET_PRIMITIVES: tuple[str, ...] = ("target_weight", "target_value", "target_qty",
+                                     "target_notional")
+#: **状态反馈类**原语 = 目标类 + `reduce`（缩仓比例 = f(参考态仓位/权益)）。
+#: 它们的决策量是**连续量**，参考态每轮一变就跟着变 ⇒ 两遍管线的「相邻两轮决策集逐位相等」
+#: 这条不动点条件通常不成立（DEF-20261022-11 实测 4/4 轮不稳定）。
+FEEDBACK_PRIMITIVES: tuple[str, ...] = TARGET_PRIMITIVES + ("reduce",)
+
+#: 源码静态粗筛：`<任意接收者>.target_weight(` 等**调用**（不是参数名/字符串里的同名token
+#: —— `examples\ashare\etf_asset_trend.py` 的 `params.sizing="target_qty"` 就绝不能命中）。
+_RE_PRIMITIVE_CALL = re.compile(
+    r"\.\s*(target_weight|target_value|target_qty|target_notional|reduce)\s*\(")
+
+
+def feedback_primitive_calls(src: str) -> list[str]:
+    """静态扫描策略源码里**显式调用**了哪些状态反馈型原语（升序去重）。
+
+    **只是粗筛**（判据的权威来源是运行期记录 `ManageResult.primitives`：别名
+    `f = ctx.target_weight; f(...)` 静态扫不到）。用途 = 装配层在**花掉第一轮真实回测之前**
+    就能对「目标类原语 + 非真实参考态」fail-closed（见 `pipeline` 的两遍路径）。
+    """
+    if not src:
+        return []
+    return sorted({m.group(1) for m in _RE_PRIMITIVE_CALL.finditer(src)})
+
+
+# ---------------------------------------------------------------- SQL 前置窗口需求（D5）
+#: `ROWS/RANGE [BETWEEN] n PRECEDING` —— 一条 SQL 要**几行的历史**才不是短窗估计。
+#: `n PRECEDING AND CURRENT ROW` ⇒ 需要 `n+1` 行；`ROWS n PRECEDING`（单边简写）同理。
+#: `FOLLOWING` 不消耗前置历史，**刻意不匹配**（它不会造成"窗口前段估计偏短"）。
+_RE_SQL_PRECEDING = re.compile(r"\b(?:ROWS|RANGE)\s+(?:BETWEEN\s+)?(\d+)\s+PRECEDING",
+                               re.IGNORECASE)
+
+
+def _sql_texts(src: str) -> list[str]:
+    """把策略源码里的**字符串常量**摊平（用 AST，注释天然不在里面；docstring 剔除）。
+
+    为什么不用裸正则扫全文：策略的说明文字里常写"`ROWS BETWEEN 364 PRECEDING`"这类
+    **举例**（本仓多处如此），裸扫会把注释当需求 ⇒ 告警变成噪音，最后没人看。
+    解析失败时退回全文（loader 此前已 `compile` 过，正常走不到）。
+    """
+    import ast
+
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return [src]
+    docs: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            body = getattr(node, "body", None) or []
+            if body and isinstance(body[0], ast.Expr) \
+                    and isinstance(body[0].value, ast.Constant) \
+                    and isinstance(body[0].value.value, str):
+                docs.add(id(body[0].value))
+    out: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) \
+                and id(node) not in docs:
+            out.append(node.value)
+    return out
+
+
+def sql_window_need_bars(src: str) -> dict[str, Any]:
+    """策略 SQL 的**前置窗口需求**（D5 / DEF-20261022-15）：`{"need_bars": N, "preceding": [...]}`。
+
+    取策略源码**字符串常量**里所有 `ROWS|RANGE … n PRECEDING` 的最大 `n+1`（无则 0）。
+    用途 = 装配层比对「预热前伸根数」：`need_bars > 前伸根数` ⇒ 回测窗口**前段**的窗口函数是
+    **短窗估计**（分母/样本不足），信号会与全暖机时不同，而这件事**原来完全不可见**
+    （实测：`vol_gate_short` 用 `median(...) OVER (ROWS BETWEEN 249 PRECEDING …)` 需 250 根，
+    策略只声明 `bars_warmup_bars: 200` ⇒ 前 ~50 个交易日的做空闸门估偏）。
+    """
+    vals: list[int] = []
+    examples: list[str] = []
+    for text in _sql_texts(src or ""):
+        for m in _RE_SQL_PRECEDING.finditer(text):
+            try:
+                vals.append(int(m.group(1)))
+            except ValueError:                                  # pragma: no cover
+                continue
+            if len(examples) < 8:
+                examples.append(" ".join(m.group(0).split()))
+    if not vals:
+        return {"need_bars": 0, "preceding": [], "examples": []}
+    vals.sort(reverse=True)
+    return {"need_bars": vals[0] + 1, "preceding": sorted(set(vals), reverse=True)[:8],
+            "examples": examples}
+
+
+def strategy_source_text(strat: Any) -> str:
+    """取策略源码文本（**优先加载态留存** `strat.source_text`，其次按路径重读）。
+
+    只给**静态检查**（D5 的 SQL 窗口需求扫描）用。三级：
+      ① `source_text`（`loader.load/loads` 加载时留下的全文）—— 唯一可靠来源；
+      ② 按 `source` 路径重读（老对象/第三方构造的 strat 兜底）；
+      ③ 都拿不到且 `source` 看起来是个真实路径 ⇒ **stderr 出声**（"检测不可用"必须可见，
+         不许静默按'没有需求声明'处理 —— DEF-20261022-17 的教训）。
+    `"<inline>"` 这类虚拟 source 属正规用法（测试/loop），**不出声**。
+    """
+    txt = getattr(strat, "source_text", "") or ""
+    if txt:
+        return txt
+    src = str(getattr(strat, "source", "") or "")
+    if not src or src.startswith("<"):
+        return ""
+    try:
+        with open(src, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError as e:
+        import sys as _sys
+        print(f"[crypto] ⚠️ 读不到策略源码（{src}：{e}）⇒ **SQL 长窗检测不可用**"
+              f"（D5/DEF-20261022-17）；本 run 的 meta 里不会有 sql_window_check。"
+              f"传绝对路径或用 loader.load() 加载的策略可避免。",
+              file=_sys.stderr)
+        return ""
 
 # 合法频率。A 股侧与 sim_train / 指标库口径一致（1min/5min/15min/30min/60min/day）；
 # 加密域**额外放行中频族**（2h/4h/6h/8h/12h ⇒ 120min/240min/360min/480min/720min，
@@ -114,6 +267,10 @@ class LoadedStrategy:
     signals: Callable    # signals(ctx) -> Series/DataFrame（向量化）
     decide: object | None  # 可选 decide(ctx, sig) -> DataFrame（信号/决策解耦，qlib §3.2）
     manage: object | None = None  # 可选 manage(ctx)：持仓管理（manage 契约 §3，存在即两遍管线）
+    #: 加载时的**源码全文**（D5 / DEF-20261022-17）：静态检查（SQL 长窗扫描）只读它，
+    #: 不再按 `source` 路径重读 —— 相对路径 + 换 cwd 会让重读失败，而失败若被吞成 ""
+    #: 就等于"检测静默失效"（实测：`--strategy ../工作区/…` 那种写法下告警不出现）。
+    source_text: str = ""
 
     @property
     def name(self) -> str:
@@ -179,9 +336,16 @@ def loads(src: str, source: str = "<inline>") -> LoadedStrategy:
     except BadArgs:
         raise
     except NameError as e:
-        raise BadArgs(f"策略引用了不可用的名字（只允许 pd/np/白名单 builtins）：{e}") from e
+        raise BadArgs(f"策略引用了不可用的名字（只允许 pd/np/白名单 builtins）：{e}"
+                      + restricted_ns_hint(e)) from e
+    except ImportError as e:
+        # D4（DEF-20261022-14）：`import math` 在受限命名空间里报 `ImportError: __import__ not found`
+        # —— 原始文案指不到"不要 import"这条纪律上，必须补指路（否则只有踩过的人看得懂）。
+        raise BadArgs(f"策略顶层执行失败（import 不可用）：{type(e).__name__}: {e}"
+                      + restricted_ns_hint(e)) from e
     except Exception as e:  # 策略顶层代码自身的错误
-        raise BadArgs(f"策略顶层执行失败：{type(e).__name__}: {e}") from e
+        raise BadArgs(f"策略顶层执行失败：{type(e).__name__}: {e}"
+                      + restricted_ns_hint(e)) from e
 
     # 校验 3：CONFIG schema
     cfg = ns.get("CONFIG")
@@ -223,7 +387,7 @@ def loads(src: str, source: str = "<inline>") -> LoadedStrategy:
 
     return LoadedStrategy(
         source=source, sha256=digest, config=cfg, requires=dict(requires),
-        signals=sig, decide=decide, manage=manage,
+        signals=sig, decide=decide, manage=manage, source_text=src,
     )
 
 

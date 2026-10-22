@@ -58,6 +58,39 @@ METRICS = {
 LOWER_IS_BETTER = {"window_max_drawdown", "max_drawdown"}
 _MAX_COMBOS_DEFAULT = 60
 
+#: `metrics_from_result` **实际产出**的字段（单一来源：`primary` 的取值域与报告口径都读它）。
+#: 判据 = `_self_test` 的「primary 必须落在已有字段上」+「字段集与 METRIC_FIELDS 逐值相同」
+#: —— 后者能抓"加了指标忘了登记"（登记表漂移会让 primary 指到不存在的字段 ⇒ 报告里一列 —）。
+METRIC_FIELDS: tuple[str, ...] = (
+    "window_sharpe", "window_annualized", "window_total_return", "window_max_drawdown",
+    "sharpe", "annualized", "total_return", "max_drawdown",
+    "calmar", "sortino", "fees_total", "trades", "rejects", "win_rate", "days", "obs",
+)
+
+#: 引擎口径 → **窗口口径的对应字段**（DEF-20261022-10）。
+#: 为什么需要：同一 run 的两套年化实测为 window_annualized **235.9%** vs annualized **140.1%**
+#: （差 96pp），而产物里两套字段平铺、无优先级无说明 ⇒ 跨 run 比较时一侧引 window_*、
+#: 另一侧引 perf.*，会得出假结论。现在产物给出 `primary`（建议引用口径）+ `metric_used`（选优口径）。
+_PRIMARY_OF: dict[str, str] = {
+    "sharpe": "window_sharpe",
+    "annualized": "window_annualized",
+    "total_return": "window_total_return",
+    "max_drawdown": "window_max_drawdown",
+}
+
+
+def primary_metric(metric: str) -> str:
+    """选优指标 → **建议引用口径**（缺省一律往窗口口径折算；返回值必 ∈ `METRIC_FIELDS`）。
+
+    · `window_*` / `calmar` / `sortino` / `trades` 本身已是窗口口径或样本量 ⇒ 原样返回；
+    · 引擎口径（`sharpe`/`annualized`/`total_return`/`max_drawdown`）⇒ 折算到同名 `window_*`；
+    · 未知值 ⇒ 回落到 `window_sharpe`（缺省口径），但**调用方应先用 METRICS 校验**（load_spec 已做）。
+    """
+    m = str(metric or "")
+    if m in METRIC_FIELDS:
+        return _PRIMARY_OF.get(m, m)
+    return DEFAULT_METRIC
+
 
 # ══════════════════════════════════════════════════════════════════
 # spec 读取与校验
@@ -174,11 +207,14 @@ def load_spec(path: str) -> dict[str, Any]:
                 raise ValueError
         except (TypeError, ValueError):
             raise BadArgs(f"spec.capital 须为正数，得到 {raw['capital']!r}") from None
+    # ---- 生效数据源（DEF-20261022-06）：spec 不写则继承策略 CONFIG["bars"] ----
+    # 放在最后：需要策略文件已解析、其余键已校验（继承失败不该掩盖更基础的 spec 错误）。
+    spec["bars_eff"], spec["bars_source"] = _resolve_bars(spec)
     return spec
 
 
 def spec_summary(spec: dict[str, Any]) -> dict[str, Any]:
-    """给 --dry-run / 产物头用的计划摘要。"""
+    """给 --dry-run / 产物头用的计划摘要（**含生效 bars**，DEF-20261022-06）。"""
     combos = expand_grid(spec["grid"])
     return {
         "strategy": spec["strategy"],
@@ -189,8 +225,13 @@ def spec_summary(spec: dict[str, Any]) -> dict[str, Any]:
         "combos": len(combos), "max_combos": spec["max_combos"],
         "overflow": max(0, len(combos) - spec["max_combos"]),
         "universe": spec.get("universe") or ([spec["pool"]] if spec.get("pool") else None),
+        # 生效 data source + 来源：dry-run 一眼看出"实际会用哪个 bars"（修前只给 universe ⇒
+        # 8 分钟全网格有白跑风险：32 组全失败，而计划里看不出根因）。
+        "bars": spec.get("bars_eff"), "bars_source": spec.get("bars_source"),
+        "primary": primary_metric(spec["metric"]),
         "note": spec.get("note"),
     }
+
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -259,6 +300,9 @@ def analyze(rows: list[dict[str, Any]], params: list[str], metric: str,
     · 稳定性 = 1 − 总体变异系数（ddof=0，clip[0,1]；样本 <3 或均值 0 ⇒ 0.5）。
     """
     out: dict[str, Any] = {"metric": metric, "rel": rel, "params": {}}
+    # 口径留痕（DEF-20261022-10）：选优用的是哪套（metric_used）+ 建议引用哪套（primary）
+    out["metric_used"] = metric
+    out["primary"] = primary_metric(metric)
     usable = [r for r in rows if r.get("ok") and _score(r, metric) is not None]
     out["n_total"] = len(rows)
     out["n_ok"] = sum(1 for r in rows if r.get("ok"))
@@ -332,11 +376,37 @@ def analyze(rows: list[dict[str, Any]], params: list[str], metric: str,
 # 跑网格
 # ══════════════════════════════════════════════════════════════════
 
+def _resolve_bars(spec: dict[str, Any]) -> tuple[str, str]:
+    r"""生效数据源 + 来源（`spec` / `config` / `default`）—— 与 `backtest` CLI **同一口径**。
+
+    修的是什么（缺陷单 DEF-20261022-06）：`_base_pl` 原先写死 `spec.get("bars") or "lake"`
+    ⇒ 任何**非 A 股域**（crypto/fut）第一次用 sweep，只要 spec 不写 bars 就**全部组合 rc=1**，
+    而报错是 "bars=\"lake\"/\"lake2\" 要求策略 CONFIG 声明 fin_sql"（**指向 fin_sql，真实根因是
+    bars 没继承**）：生产模式为此浪费一轮工具调用，还一度怀疑策略文件本身有问题。
+
+    继承顺序与 `cli.py::_eff_bars_for_domain` / `pipeline` 一致：spec 显式 > `CONFIG["bars"]`
+    > 表缺省（`sources.DEFAULT_DOMAIN.spec_default`，A 股 = "lake"）。**不写字面量**。
+    """
+    b = str(spec.get("bars") or "").strip()
+    if b:
+        return b, "spec"
+    try:
+        from .loader import load
+        cb = str(((load(spec["strategy"]).config or {}).get("bars")) or "").strip()
+        if cb:
+            return cb, "config"
+    except Exception:      # noqa: BLE001 —— 载入失败不在这里吞成"用 lake"：管线会带着原异常报出来
+        pass
+    from .sources import DEFAULT_DOMAIN
+    return str(DEFAULT_DOMAIN.spec_default), "default"
+
+
 def _base_pl(spec: dict[str, Any]) -> dict[str, Any]:
     """一组回测的 pl 基线（五件套显式注入，与 backtest CLI 同源；report_root=None 不落产物区）。"""
+    _bars = str(spec.get("bars_eff") or spec.get("bars") or "lake")
     pl: dict[str, Any] = {
         "strategy": spec["strategy"],
-        "bars": spec.get("bars") or "lake",
+        "bars": _bars,
         "fill_mode": spec.get("fill_mode") or "next_open",
         "defer_max": int(spec.get("defer_max", 3)),
         "capital": float(spec.get("capital", 100000.0)),
@@ -346,9 +416,10 @@ def _base_pl(spec: dict[str, Any]) -> dict[str, Any]:
         "report_root": None,
         "cli_defaulted": [],
     }
-    # 加密域不吃 sell_fill（引擎 fail-closed，见 cli.py 同名处理）
-    if not str(pl["bars"]).strip().lower().startswith("crypto"):
+    # 加密/期货域不吃 sell_fill（引擎 fail-closed，见 cli.py 同名处理）—— 判**生效 bars**
+    if not _bars.strip().lower().startswith(("crypto", "fut")):
         pl["sell_fill"] = spec.get("sell_fill") or "close"
+
     uni = spec.get("universe") or ([spec["pool"]] if spec.get("pool") else None)
     if uni:
         pl["universe"] = list(uni) if isinstance(uni, (list, tuple)) else [str(uni)]
@@ -428,15 +499,62 @@ def metrics_from_result(res: dict[str, Any], start: str = "", end: str = "") -> 
         "obs": perf.get("obs"),
     }
 
+def _write_group_metrics(out_dir: str, *, sample: dict, period: dict, res: dict,
+                         metrics: dict, params: dict, strategy: str) -> str:
+    r"""单组跑完后落一份 `metrics.json`（**2026-10-22，缺陷单 DEF-20261022-09**）。
+
+    为什么单组也要有产物文件：段标注（in_sample / out_of_sample）此前只活在
+    `recommended.json` 的文字里 ⇒ 单组读数**离开批次上下文就看不出它是训练段还是验证段**
+    （生产模式正是把"训练段读数"当验证结果发布的）。现在每组一份自带 `sample` 的
+    `metrics.json`，"这段数据是拿来调参的还是拿来验证的"跟着读数走。
+
+    🔴 它**不是**九件套里那份 `metrics.json`：sweep 单组不进产物区（见模块头，避免 N 份 bars
+    快照撑爆磁盘）⇒ 显式标 `artifact="sweep_group"`，别被当成完整 run 产物引用。
+    """
+    from .reports import build_sample_block
+    blk = build_sample_block(sample, period.get("start"), period.get("end"))
+    bs = res.get("bars_source") or {}
+    fs = res.get("funding_src") or {}
+    payload = {
+        "schema": 1,
+        "artifact": "sweep_group",
+        "sample": blk,
+        "strategy": os.path.basename(strategy),
+        "params": params,
+        "period": {"start": period.get("start"), "end": period.get("end")},
+        # 输入指纹（与 run.json 同口径：sha256 + 行数）—— 跨组对比前先看这两个是不是同一份输入
+        "inputs": {
+            "bars_sha256": bs.get("sha256"), "bars_rows": bs.get("rows"),
+            "funding_sha256": fs.get("sha256"), "funding_rows": fs.get("rows"),
+        },
+        "perf": res.get("perf"),
+        "metrics": metrics,
+        "effective_params": res.get("effective_params"),
+    }
+    p = Path(out_dir) / "metrics.json"
+    # 自己建目录：产物是**本模块**的东西，不该依赖管线是否已建 out_dir
+    # （打桩测试里管线不建目录 ⇒ 首版这里的写失败被 except 吞成 group_metrics_error，
+    #   单组产物静默缺失；判据 `test_sweep.py` 的「单组产物存在」能红）。
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(payload, ensure_ascii=False, indent=1, allow_nan=False),
+                 encoding="utf-8")
+    return str(p)
+
 
 def _one(spec: dict[str, Any], params: dict[str, Any], tag: str, out_root: str,
-         period: dict[str, str], keep_inputs: bool = False) -> dict[str, Any]:
-    """跑一组：返回 metrics / seconds / out_dir / removed_inputs。"""
+         period: dict[str, str], keep_inputs: bool = False,
+         sample: dict[str, Any] | None = None) -> dict[str, Any]:
+    """跑一组：返回 metrics / seconds / out_dir / removed_inputs。
+
+    `sample` = 段标注（train ⇒ in_sample / OOS ⇒ out_of_sample，见 `_write_group_metrics`）。
+    """
     from .pipeline import run_backtest_pipeline
 
     pl = _base_pl(spec)
     pl["params_override"] = {**(spec.get("base_params") or {}), **params}
     pl["start"], pl["end"] = period["start"], period["end"]
+    if sample is not None:
+        pl["sample"] = dict(sample)
     out_dir = os.path.join(out_root, "runs", tag)
     pl["out_dir"] = out_dir
     t0 = time.time()
@@ -444,15 +562,26 @@ def _one(spec: dict[str, Any], params: dict[str, Any], tag: str, out_root: str,
     seconds = round(time.time() - t0, 2)
 
     metrics = metrics_from_result(res, period.get("start", ""), period.get("end", ""))
+    # 段标注跟着单组读数走（DEF-20261022-09）：写失败**不阻断**整批（与产物层同纪律），
+    # 但要把原因带回去，别让"没有 sample 段"变成无声事件。
+    group_metrics_err = None
+    if sample is not None:
+        try:
+            _write_group_metrics(out_dir, sample=sample, period=period, res=res,
+                                 metrics=metrics, params=params, strategy=spec["strategy"])
+        except Exception as e:                        # noqa: BLE001
+            group_metrics_err = f"{type(e).__name__}: {e}"
     removed = [] if keep_inputs else _clean_inputs(out_dir)
     return {"metrics": metrics, "seconds": seconds, "out_dir": out_dir,
-            "removed_inputs": removed, "effective_params": res.get("effective_params")}
+            "removed_inputs": removed, "effective_params": res.get("effective_params"),
+            "group_metrics_error": group_metrics_err}
 
 
 def run_oos(spec: dict[str, Any], params: dict[str, Any], tag: str, out_root: str,
             keep_inputs: bool = False) -> dict[str, Any]:
     """样本外**只验证**：用同一组参数在 OOS 区间跑一次（绝不据 OOS 结果改参）。"""
-    r = _one(spec, params, os.path.join("oos", tag), out_root, spec["oos"], keep_inputs)
+    r = _one(spec, params, os.path.join("oos", tag), out_root, spec["oos"], keep_inputs,
+             sample={"role": "out_of_sample", "source": "sweep_oos"})
     return {"params": params, "period": spec["oos"], **r}
 
 
@@ -484,6 +613,10 @@ def _report_md(payload: dict[str, Any]) -> str:
     L = [f"# 参数寻优报告 · {plan['strategy_name']}", "",
          f"- 批次：{payload['batch']}",
          f"- 策略：{plan['strategy']}",
+         # 生效数据源（DEF-20261022-06）：不说清 bars 就复现不了这批读数
+         f"- 数据源：`{payload.get('bars') or plan.get('bars')}`"
+         f"（来源 {payload.get('bars_source') or plan.get('bars_source')}"
+         "　spec=显式 / config=继承策略 CONFIG['bars'] / default=表缺省）",
          "- 区间：" + plan["period"]["start"] + " ~ " + plan["period"]["end"]
          + ("（**样本外** " + plan["oos"]["start"] + " ~ " + plan["oos"]["end"] + "）"
             if plan.get("oos") else ""),
@@ -510,16 +643,43 @@ def _report_md(payload: dict[str, Any]) -> str:
     if not oos:
         L.append("（未配置 spec.oos 或本次跳过 ⇒ **无样本外证据**，不得据此宣称稳健）")
     else:
-        cols = ("window_sharpe", "window_total_return", "window_max_drawdown", "trades")
-        L += ["| 组 | 参数 | " + " | ".join("OOS " + c for c in cols) + " |",
-              "|:--|:--|" + "---|" * len(cols)]
+        # 🔴 两套口径**并列但分块、各带定义**（DEF-20261022-10）：同一 run 实测
+        # window_annualized 235.9% vs annualized 140.1%（差 96pp），此前两套字段平铺无说明
+        # ⇒ 跨 run 比较时一侧引 window_*、另一侧引 perf.*，能得出假结论。
+        _mu, _pr = oos.get("metric_used"), oos.get("primary")
+        L += [f"本批**选优口径** = `{_mu}`（train 上比较用的那套）；**建议引用口径** = `{_pr}`。"
+              "下面两套**不可混用**（同一 run 的两个年化实测差 96pp：235.9% vs 140.1%）。", "",
+              f"### 口径 A · 窗口口径（`window_*`，**建议引用 {_pr}**）", "",
+              "定义：把权益曲线**裁剪到本段区间**后现算（= `metrics.json` 的 `window_perf` 块；"
+              "`window_sharpe` / `window_annualized`(几何) / `window_total_return` / "
+              "`window_max_drawdown`）。**短窗口一律以本口径为准** —— 引擎口径会被区间前的"
+              "空仓平坦段稀释（实测同一 run：裁剪 0.67563 vs 不裁剪 0.66896）。", ""]
+        _cw = ("window_sharpe", "window_annualized", "window_total_return",
+               "window_max_drawdown", "trades")
+        L += ["| 组 | 参数 | " + " | ".join("OOS " + c for c in _cw) + " |",
+              "|:--|:--|" + "---|" * len(_cw)]
         for label, key in (("推荐组", "recommended"), ("train 峰顶组", "peak")):
             blk = oos.get(key)
             if not blk:
                 continue
             m = blk["metrics"]
             L.append(f"| {label} | {json.dumps(blk['params'], ensure_ascii=False)} | "
-                     + " | ".join(_fmt(m.get(c), 4) for c in cols) + " |")
+                     + " | ".join(_fmt(m.get(c), 4) for c in _cw) + " |")
+        L += ["", "### 口径 B · 引擎口径（`perf.*`，**仅作对照**）", "",
+              "定义：引擎在**整段 bars 文件**的净值序列上算的 `perf.sharpe` / `perf.annualized`"
+              "（算术 mean×N）/ `perf.total_return` / `perf.max_drawdown`（`obs` = 整段天数，"
+              "含区间之前的空仓平坦段）。区间越短稀释越重 ⇒ **不得与本段读数混用**，"
+              "也不得与另一 run 的 `window_*` 并列比较。", ""]
+        _cp = ("sharpe", "annualized", "total_return", "max_drawdown", "obs")
+        L += ["| 组 | 参数 | " + " | ".join("OOS " + c for c in _cp) + " |",
+              "|:--|:--|" + "---|" * len(_cp)]
+        for label, key in (("推荐组", "recommended"), ("train 峰顶组", "peak")):
+            blk = oos.get(key)
+            if not blk:
+                continue
+            m = blk["metrics"]
+            L.append(f"| {label} | {json.dumps(blk['params'], ensure_ascii=False)} | "
+                     + " | ".join(_fmt(m.get(c), 4) for c in _cp) + " |")
         if oos.get("verdict"):
             L += ["", "**判读**：" + str(oos["verdict"])]
     e1 = payload.get("e1") or {}
@@ -541,11 +701,22 @@ def _report_md(payload: dict[str, Any]) -> str:
     if nb:
         L.append(f"- **邻域稳健性（E1.10）**：{nb['verdict']}")
     L += ["", "## 口径与纪律", "",
-          "- 五件套：fill_mode=" + str(payload["five"]["fill_mode"])
+          "- 五件套：bars=" + str(payload["five"].get("bars"))
+          + "（来源 " + str(payload["five"].get("bars_source")) + "）"
+          + " / fill_mode=" + str(payload["five"]["fill_mode"])
           + " / sell_fill=" + str(payload["five"].get("sell_fill"))
           + " / defer_max=" + str(payload["five"]["defer_max"])
           + " / capital=" + str(payload["five"]["capital"])
           + " / converge=" + str(payload["five"]["converge"]),
+          # 段标注（DEF-20261022-09）：单组读数的 `sample` 段跟着每组产物走
+          "- **段标注**：train 组 = `sample.role=in_sample`（`source=sweep_train`）、"
+          "OOS 组 = `out_of_sample`（`source=sweep_oos`）—— 见 `runs/<组>/metrics.json` 与 "
+          "`runs/oos/<组>/metrics.json` 的 `sample` 段；引用读数**必须**带上它。",
+          # 口径（DEF-20261022-10）
+          "- **口径**：本批选优用 `" + str(payload["analysis"].get("metric_used"))
+          + "`；**建议引用** `" + str(payload["analysis"].get("primary"))
+          + "`（窗口口径）。引擎口径（`perf.*`）只作对照 —— 禁止裸写\"年化\"，"
+          "必须写明 `window_*` 还是 `perf.*`。",
           "- 排序指标缺省 **window_sharpe**（窗口口径）—— 引擎 perf.sharpe 按整段 bars 算，短窗口被稀释；",
           "- 平坦区 = 向零方向放宽 5%（**修掉 CHESHI 在负指标上恒为单点的符号 bug**），"
           "推荐值折算回**已测值中距中点最近者**（保证推荐的这组真跑过）；",
@@ -573,7 +744,20 @@ def _write_artifacts(out_root: str, payload: dict[str, Any]) -> dict[str, str]:
         "combos_total": payload.get("combos_total"),
         "grid_scanned": payload.get("grid_scanned"),
         "strategy": payload["plan"]["strategy"], "batch": payload["batch"],
+        # 生效数据源（DEF-20261022-06）：按这份 recommended.json 复现时必须知道该用哪个 bars，
+        # 以及它是**显式给的**还是从策略 CONFIG 继承来的（`bars_source`）。
+        "bars": payload.get("bars"), "bars_source": payload.get("bars_source"),
         "metric": payload["analysis"]["metric"],
+        # 口径留痕（DEF-20261022-10）：metric_used = 选优口径；primary = **建议引用口径**
+        # （必落在 sweep 产出的字段上 —— 判据见 `_self_test`）。禁止裸写"年化"。
+        "metric_used": payload["analysis"]["metric"],
+        "primary": payload["analysis"]["primary"],
+        # `train` 显式成段：验收要求「train/oos **段**都能读到 metric_used 与 primary」——
+        # 顶层两个键是 train 侧的（选优完全来自 train），这里再给一份同形子块，
+        # 让"读 train 段"与"读 oos 段"是同一段写法（下游不必记住哪个是顶层特例）。
+        "train": {"period": payload["plan"]["period"],
+                  "metric_used": payload["analysis"]["metric"],
+                  "primary": payload["analysis"]["primary"]},
         "recommended": payload["analysis"]["recommended"],
         "peak": payload["analysis"]["peak"],
         "same_as_peak": payload["analysis"]["same_as_peak"],
@@ -613,10 +797,13 @@ def sweep(spec_path: str, *, limit: int | None = None, dry_run: bool = False,
     out_root = out_root or os.path.join(DEFAULT_ROOT, name, "_sweep", batch)
     rows: list[dict[str, Any]] = []
     t_all = time.time()
+    # 段标注（DEF-20261022-09）：网格行 = **训练段**（推荐/峰顶完全来自它）；
+    # OOS 行在 `run_oos` 里标 out_of_sample。两者都落进单组 metrics.json。
+    _train_sample = {"role": "in_sample", "source": "sweep_train"}
     for i, combo in enumerate(combos):
         tag = _tag(i, combo)
         try:
-            r = _one(spec, combo, tag, out_root, spec["period"], keep_inputs)
+            r = _one(spec, combo, tag, out_root, spec["period"], keep_inputs, _train_sample)
             row = {"i": i, "params": combo, "ok": True, "error": None, **r}
         except (BadArgs, StrategyError) as e:
             row = {"i": i, "params": combo, "ok": False, "error": f"{type(e).__name__}: {e}",
@@ -630,7 +817,14 @@ def sweep(spec_path: str, *, limit: int | None = None, dry_run: bool = False,
 
     n_ok = sum(1 for r in rows if r["ok"])
     if n_ok == 0:
-        raise Rejected(f"全部 {len(rows)} 组都失败；第一组错误：{rows[0]['error']}")
+        # 报错必须**点名 bars 与它的来源**（DEF-20261022-06）：修前只转述第一组的错，
+        # 而真实根因（bars 没继承 ⇒ 拿 A 股 lake 跑加密策略）被 fin_sql 的文案盖住。
+        raise Rejected(
+            f"全部 {len(rows)} 组都失败（生效 bars={spec.get('bars_eff')!r}，来源="
+            f"{spec.get('bars_source')}）；第一组错误：{rows[0]['error']}"
+            + ("　⚠️ bars 来源 = 表缺省（spec 与策略 CONFIG 都没声明）—— 若是非 A 股域，"
+               "请在 spec 写 \"bars\": \"crypto:1d\" 或在策略 CONFIG 里声明 bars"
+               if spec.get("bars_source") == "default" else ""))
 
     analysis = analyze(rows, list(spec["grid"]), spec["metric"])
 
@@ -638,7 +832,8 @@ def sweep(spec_path: str, *, limit: int | None = None, dry_run: bool = False,
     base_p = baseline_params(spec)
     try:
         base_row = {"ok": True, "params": base_p,
-                    **_one(spec, base_p, "baseline", out_root, spec["period"], keep_inputs)}
+                    **_one(spec, base_p, "baseline", out_root, spec["period"], keep_inputs,
+                           _train_sample)}
     except Exception as e:  # noqa: BLE001 —— 基线跑失败必须显式可见，不能默认它"没变化"
         base_row = {"ok": False, "params": base_p, "metrics": {},
                     "error": f"{type(e).__name__}: {e}"}
@@ -648,7 +843,9 @@ def sweep(spec_path: str, *, limit: int | None = None, dry_run: bool = False,
 
     oos = None
     if with_oos and spec.get("oos") and analysis["recommended"]:
-        oos = {"period": spec["oos"]}
+        oos = {"period": spec["oos"],
+               # 口径留痕（DEF-20261022-10）：OOS 段**也必须**能读出"选优用哪套、建议引用哪套"
+               "metric_used": spec["metric"], "primary": primary_metric(spec["metric"])}
         oos["recommended"] = run_oos(spec, analysis["recommended"], "recommended", out_root, keep_inputs)
         if analysis["peak"] and analysis["peak"] != analysis["recommended"]:
             oos["peak"] = run_oos(spec, analysis["peak"], "peak", out_root, keep_inputs)
@@ -672,7 +869,7 @@ def sweep(spec_path: str, *, limit: int | None = None, dry_run: bool = False,
             try:
                 rec_train = {"ok": True, "params": rec,
                              **_one(spec, rec, "recommended_train", out_root, spec["period"],
-                                    keep_inputs)}
+                                    keep_inputs, _train_sample)}
             except Exception as e:         # noqa: BLE001
                 rec_train = {"ok": False, "params": rec, "metrics": {},
                              "error": f"{type(e).__name__}: {e}"}
@@ -693,9 +890,13 @@ def sweep(spec_path: str, *, limit: int | None = None, dry_run: bool = False,
                          for k in spec["grid"]},
         "spec": spec,
         "plan": plan,
-        "five": {"fill_mode": spec.get("fill_mode") or "next_open",
+        # 生效数据源 + 来源（DEF-20261022-06）：`spec`=显式 / `config`=继承策略 CONFIG / `default`
+        "bars": spec.get("bars_eff"), "bars_source": spec.get("bars_source"),
+        "five": {"bars": spec.get("bars_eff"), "bars_source": spec.get("bars_source"),
+                 "fill_mode": spec.get("fill_mode") or "next_open",
                  "sell_fill": (spec.get("sell_fill") or "close")
-                              if not str(spec.get("bars") or "lake").lower().startswith("crypto") else None,
+                              if not str(spec.get("bars_eff") or "").lower().startswith(("crypto", "fut"))
+                              else None,
                  "defer_max": int(spec.get("defer_max", 3)),
                  "capital": float(spec.get("capital", 100000.0)),
                  "converge": int(spec.get("converge", 4))},
@@ -1061,6 +1262,46 @@ def _self_test() -> int:
     chk("越小越好的指标取负号参与选优（max_drawdown）",
         _score({"metrics": {"max_drawdown": 0.2}}, "max_drawdown") == -0.2)
     chk("bool 不被当成数值（类别语义）", _num(True) is None and _num(False) is None)
+
+    # ── 2026-10-22 新增：口径（DEF-20261022-10）与 bars 继承（DEF-20261022-06） ──
+    chk("primary 必须落在**已有字段**上（metrics_from_result 的全部键）",
+        all(primary_metric(m) in METRIC_FIELDS for m in METRICS),
+        [m for m in METRICS if primary_metric(m) not in METRIC_FIELDS])
+    _fake = {"perf": {"sharpe": 1.0, "annualized": 0.5, "total_return": 0.1,
+                      "max_drawdown": 0.2, "annual_days": 244.0, "obs": 9},
+             "stats": {"trades": 2}, "equity": [("2024-01-02", 100.0), ("2024-01-03", 101.0)]}
+    chk("metrics_from_result 的字段集与 METRIC_FIELDS **逐值相同**（登记表不漂移）",
+        set(metrics_from_result(_fake)) == set(METRIC_FIELDS),
+        (sorted(set(metrics_from_result(_fake)) ^ set(METRIC_FIELDS))))
+    chk("引擎口径自动折算到窗口口径（sharpe → window_sharpe）",
+        primary_metric("sharpe") == "window_sharpe"
+        and primary_metric("annualized") == "window_annualized"
+        and primary_metric("window_sharpe") == "window_sharpe", primary_metric("annualized"))
+
+    # bars 继承：spec 不写 bars ⇒ 读策略 CONFIG["bars"]（**真文件 + 真 loader**，不连库）
+    import tempfile as _tf
+    with _tf.TemporaryDirectory() as _td:
+        _sp = os.path.join(_td, "t_bars.py")
+        Path(_sp).write_text(
+            'CONFIG = {"name": "t_bars", "freq": "day", "universe": ["600000.SH"],\n'
+            '          "period": ["20240101", "20241231"], "bars": "crypto:1d", "params": {}}\n'
+            'REQUIRES = {"fields": ["close"], "warmup_bars": 0}\n'
+            'def signals(ctx):\n'
+            '    return ctx.sql_signal("""SELECT ts_code, time, 0 AS signal FROM bars""")\n',
+            encoding="utf-8")
+        for _name, _extra, _want, _want_src in (
+                ("inh.json", {}, "crypto:1d", "config"),
+                ("expl.json", {"bars": "crypto:4h"}, "crypto:4h", "spec")):
+            _p = os.path.join(_td, _name)
+            Path(_p).write_text(json.dumps({
+                "strategy": _sp, "period": {"start": "20240101", "end": "20241231"},
+                "grid": {"x": [1]}, **_extra}), encoding="utf-8")
+            _spec2 = load_spec(_p)
+            chk(f"spec={_name} ⇒ 生效 bars={_want}（来源 {_want_src}）",
+                _spec2["bars_eff"] == _want and _spec2["bars_source"] == _want_src,
+                (_spec2["bars_eff"], _spec2["bars_source"]))
+            chk(f"spec={_name} ⇒ dry-run 计划里出现 bars（DEF-20261022-06 验收①）",
+                spec_summary(_spec2)["bars"] == _want, spec_summary(_spec2).get("bars"))
 
     print("sweep 自测：" + ("全部通过" if ok else "有 FAIL"))
     return 0 if ok else 1

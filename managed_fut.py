@@ -37,7 +37,7 @@ from typing import Any
 import pandas as pd
 
 from .errors import BadArgs
-from .loader import LoadedStrategy
+from .loader import LoadedStrategy, restricted_ns_hint
 
 #: 三件套列契约（`state_fut` 的 `--emit-state` 产物）。缺列即 bad_args —— 别让
 #: A 股/加密的状态表静默通过（它们的列名与语义都不同）。
@@ -386,7 +386,8 @@ def run_manage_fut(strategy: LoadedStrategy, state_dir: str | os.PathLike,
         except BadArgs:
             raise
         except Exception as e:  # noqa: BLE001 —— 策略代码错误归 bad_args（与 signals 同口径）
-            raise BadArgs(f"manage(ctx) 执行失败 @ {day}：{type(e).__name__}: {e}") from e
+            raise BadArgs(f"manage(ctx) 执行失败 @ {day}：{type(e).__name__}: {e}"
+                          + restricted_ns_hint(e)) from e
         decisions.extend(ctx._decisions)  # noqa: SLF001 —— 同一模块内的收集
     dec = pd.DataFrame(decisions,
                        columns=["ts_code", "time", "action", "qty", "frac", "note", "step",

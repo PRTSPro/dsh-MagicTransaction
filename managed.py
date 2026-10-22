@@ -25,7 +25,7 @@ import numpy as np
 import pandas as pd
 
 from .errors import BadArgs
-from .loader import LoadedStrategy
+from .loader import LoadedStrategy, restricted_ns_hint
 
 __all__ = ["TrialState", "ManageCtx", "ManageResult", "run_manage", "merge"]
 
@@ -144,6 +144,9 @@ class ManageCtx:
         # 锚点来源（契约 §3 修订）：**固定为幻想试跑**，不随迭代轮次漂移（否则锚点集合
         # 依赖上一轮结果 → 震荡不收敛）。默认与 state 相同（单状态调用场景）。
         self._anchors_state = anchors_state if anchors_state is not None else state
+        #: 本事件里**实际调用过**的状态反馈型原语（`target_*` / `equity_now`）。
+        #: 只记名、不改行为；供 `run_manage` 汇总进 `ManageResult.primitives`（判据用）。
+        self.used_primitives: set[str] = set()
 
     # ---------- 只读视图 ----------
 
@@ -460,7 +463,11 @@ class ManageCtx:
         """当前账户权益（试跑权益表里 ≤ `at` 的最后一行；无则 0.0）。
 
         口径 = 引擎试跑权益（含持仓市值与现金），是"目标权重"的分母。
+        ⚠️ 已按 `capital / 试跑首行权益` 缩放到**真实本金尺度**（见 `__init__` 注释）——
+        与加密域的 `equity_now` 不同：加密没有本金缩放，`trial` 锚点下会拿到 1e9 幻想权益
+        （DEF-20261022-12，那条在装配层被 fail-closed 拦住）。
         """
+        self.used_primitives.add("equity_now")
         e = self.equity()
         if e is None or e.empty:
             return 0.0
@@ -563,6 +570,7 @@ class ManageCtx:
 
         目标权重再平衡的最小原语 —— 策略不必自己读持仓/判方向。
         """
+        self.used_primitives.add("target_qty")
         cur = 0
         p = self.pos(code)
         if p is not None:
@@ -585,6 +593,7 @@ class ManageCtx:
         · `0 < amount < 半手` ⇒ **不动**（做不到一手，不许当"目标 0 股"去清仓）；
         · 其余 ⇒ 就近取整到整手（≥0.5 手进 1 手）。
         """
+        self.used_primitives.add("target_value")
         if amount is not None and float(amount) < 0:
             raise BadArgs(f"ctx.target_value amount 须 ≥0：{amount!r}")
         if float(amount) <= 0:
@@ -615,6 +624,7 @@ class ManageCtx:
 
         这是"等权 K 只 / 风险平价 / 波动率目标"的通用表达 —— 组合侧只需给出权重。
         """
+        self.used_primitives.add("target_weight")
         w = float(weight)
         if not (0.0 <= w <= 1.0):
             raise BadArgs(f"ctx.target_weight weight 须在 [0,1]：{weight!r}")
@@ -660,6 +670,9 @@ class ManageResult:
     scales: list[dict[str, Any]] = field(default_factory=list)
     events: int = 0
     seconds: float = 0.0
+    #: 本 run **实际调用过**的状态反馈型原语名（升序；见 `loader.FEEDBACK_PRIMITIVES`）。
+    #: 与加密/期货两域同口径（`pipeline` 用 getattr 兜底读取）；缺省空集 ⇒ 行为不变。
+    primitives: set[str] = field(default_factory=set)
 
 
 def run_manage(strategy: LoadedStrategy, state_dir: str | os.PathLike,
@@ -688,6 +701,8 @@ def run_manage(strategy: LoadedStrategy, state_dir: str | os.PathLike,
     decisions: list[dict[str, Any]] = []
     blocks: list[dict[str, Any]] = []
     scales: list[dict[str, Any]] = []
+    #: 本次 manage 遍历里**实际调用过**的状态反馈型原语（跨事件并集；判据见 DEF-20261022-11/-12）
+    used_primitives: set[str] = set()
     ev = set(state.events())
     if "date" in state.equity.columns:
         ev |= set(state.equity["date"].astype(str).tolist())
@@ -704,13 +719,16 @@ def run_manage(strategy: LoadedStrategy, state_dir: str | os.PathLike,
         except BadArgs:
             raise
         except Exception as e:  # noqa: BLE001 —— 策略代码错误归 bad_args（与 signals 同口径）
-            raise BadArgs(f"manage(ctx) 执行失败 @ {t}：{type(e).__name__}: {e}") from e
+            raise BadArgs(f"manage(ctx) 执行失败 @ {t}：{type(e).__name__}: {e}"
+                          + restricted_ns_hint(e)) from e
         decisions.extend(ctx._decisions)  # noqa: SLF001 —— 同一模块内的收集
         blocks.extend(ctx._blocks)
         scales.extend(ctx._scales)
+        used_primitives |= ctx.used_primitives  # noqa: SLF001 —— 判据：用了哪些状态反馈原语
     dec = pd.DataFrame(decisions, columns=["ts_code", "time", "action", "qty", "frac", "note"])
     return ManageResult(decisions=dec, blocks=blocks, scales=scales,
-                        events=len(events), seconds=time.perf_counter() - t0)
+                        events=len(events), seconds=time.perf_counter() - t0,
+                        primitives=used_primitives)
 
 
 def _side_rank(action: str) -> int:
@@ -829,6 +847,17 @@ def write_decisions(df: pd.DataFrame, bars_path: str | os.PathLike,
         if "weight" in d.columns:
             d["weight"] = pd.to_numeric(d["weight"], errors="coerce").astype("Float64")
             sel += ", weight"
+        # 🔴 leverage / close_frac 条件落盘（契约 v7，2026-10-22；DEF-20261022-03）：
+        #    · `leverage`   = 每笔杠杆（缺行/缺列 ⇒ 引擎回落全局 `--leverage`）；
+        #    · `close_frac` = 部分平仓比例（缺 ⇒ 全平）。
+        #    与 weight/prio/reduce_only 同款：**没有这两列时不写**（不是恒填 NULL）⇒
+        #    既有 run 的 decisions 文件 schema 与改动前**逐位一致**（sha256 可核）。
+        #    顺序固定在末尾（prio→reduce_only→weight→leverage→close_frac），
+        #    保证"新增列只追加、不改既有列位置"。
+        for _c in ("leverage", "close_frac"):
+            if _c in d.columns:
+                d[_c] = pd.to_numeric(d[_c], errors="coerce").astype("Float64")
+                sel += f", {_c}"
         con.execute(
             f"COPY (SELECT {sel} FROM dec ORDER BY time, action, ts_code) "
             f"TO '{p}' (FORMAT PARQUET)")
@@ -921,6 +950,29 @@ def merge(entries: pd.DataFrame, mgr: ManageResult,
     else:
         df["frac"] = pd.NA
 
+    # ------- 契约 v6/v7 的可选列（weight / leverage / close_frac）：**条件**透传 -------
+    #
+    # 🔴 判据 = entries 侧有该列 **或** manage 侧有该列。两侧都没有 ⇒ 既不建列、也不落盘
+    #    ⇒ 既有 run 的 decisions 文件**逐字节不变**（A 股全部落在"两侧都没有"这一支）。
+    #    · `weight`     = 目标权重（契约 v6/P4）；manage 的 `ctx.target_weight` 也走它
+    #      （2026-10-22 补：原先 manage 侧被无条件置 NA ⇒ 目标权重只能靠信号腿表达）；
+    #    · `leverage`   = 每笔杠杆（契约 v7 / DEF-20261022-03 ②）；缺行/缺列 ⇒ 引擎回落全局；
+    #    · `close_frac` = 部分平仓比例（契约 v7 / DEF-20261022-03 ③）；缺 ⇒ 全平。
+    _mgr_cols = set(mgr.decisions.columns) if not mgr.decisions.empty else set()
+    _opt_cols = [c for c in ("weight", "leverage", "close_frac")
+                 if (c in df.columns) or (c in _mgr_cols)]
+    for _c in _opt_cols:
+        if _c not in df.columns:
+            df[_c] = pd.NA
+        df[_c] = pd.to_numeric(df[_c], errors="coerce").astype("Float64")
+    # reduce_only（契约 v4）**提前归一**：下面的 `exit_scale` 要按"是不是平仓决策"筛行。
+    # 判据与原来逐字一致（entries 侧或 manage 侧带该列即启用），只是把归一提到用之前。
+    _has_ro = (((not mgr.decisions.empty) and ("reduce_only" in mgr.decisions.columns))
+               or ("reduce_only" in df.columns))
+    if _has_ro:
+        df["reduce_only"] = (df["reduce_only"].fillna(False).astype(bool)
+                             if "reduce_only" in df.columns else False)
+
     # blocks / scales（按时间窗与代码集合作用在 entry 行）
     t_str = df["time"].astype(str)
     for b in mgr.blocks:
@@ -953,16 +1005,18 @@ def merge(entries: pd.DataFrame, mgr: ManageResult,
     #    修前 `_cols` 不含 weight ⇒ 两遍路径**静默丢列** ⇒ 引擎退回 `size_fraction`
     #    （2026-10-21 实测：同一策略单遍 qty=25000、两遍掉到 95000 = 5.5 亿 vs 1 亿口径混用）。
     #    条件透传：entries 侧不带该列时输出 schema 与改动前逐位一致（A 股既有 run 不受影响）。
-    if "weight" in df.columns:
-        _cols.append("weight")
+    #    ⚠️ 2026-10-22：判据从"entries 有该列"扩到 `_opt_cols`（entries **或** manage 有）——
+    #    加密 `ctx.target_weight` 是 manage 侧产的，只按 entries 判会把目标权重静默丢掉。
+    #    `leverage`/`close_frac`（契约 v7 / DEF-20261022-03）同族，一起条件透传。
+    _cols.extend(_opt_cols)
     # reduce_only（契约 v4，2026-10-03 review C-2）：**只有加密 manage 产**（`ctx.close()`
     # 发的平仓单带 true）。条件透传，理由与 prio 同：A 股两侧都不带该列 ⇒ 输出 schema
     # 与改动前逐位一致；而加密侧两侧都带 ⇒ 引擎 input.rs 按列存在性启用「仅减仓」守门，
     # 把"参考态与终跑分叉后变成反向开仓"的陈旧平仓单改成**拒单**（可见、可计数）。
     # ⚠️ 2026-10-03 扩宽：**entries 侧也可能带该列**（加密双向策略的反手第一步 = 平旧，
     # 必须带该位 —— 否则同刻两条 sell 顺序颠倒时会变成"加空"）。
-    _has_ro = (((not mgr.decisions.empty) and ("reduce_only" in mgr.decisions.columns))
-               or ("reduce_only" in df.columns))
+    # ⚠️ 2026-10-22：`_has_ro` 与 df["reduce_only"] 的归一已提前到 `exit_scale` 之前
+    #    （那里要按"是不是平仓决策"筛行），此处只负责进 `_cols`。
     if _has_ro:
         _cols.append("reduce_only")
         if "reduce_only" in df.columns:
@@ -997,9 +1051,14 @@ def merge(entries: pd.DataFrame, mgr: ManageResult,
         mg["frac"] = mg["frac"].astype("Float64")
         if "prio" in df.columns:
             mg["prio"] = pd.NA
-        # weight 同 prio：manage 侧不产目标权重列 ⇒ 置 NA（引擎按"该行没给 weight"处理）
-        if "weight" in df.columns:
-            mg["weight"] = pd.NA
+        # weight / leverage / close_frac（契约 v6/v7）：**manage 侧有就用它**，没有则 NA。
+        # ⚠️ 修前这里是 `mg["weight"] = pd.NA` 无条件置空 —— 加密 `ctx.target_weight`
+        #    因此**永远发不出身份**（目标权重只能靠信号腿表达，2026-10-22 补）。
+        # ⚠️ 缺该列时 `mg[col] = pd.NA`：与原来逐位一致（A 股 manage 从不产这三列）。
+        for _c in ("weight", "leverage", "close_frac"):
+            if _c in _cols:
+                mg[_c] = (pd.to_numeric(mg[_c], errors="coerce").astype("Float64")
+                          if _c in mg.columns else pd.NA)
         if _has_ro:
             mg["reduce_only"] = mg["reduce_only"].fillna(False).astype(bool)
         # manage 侧未声明 step 的（A 股全部、加密非 target 的）也置 NA
@@ -1007,6 +1066,37 @@ def merge(entries: pd.DataFrame, mgr: ManageResult,
             if "step" in mg.columns else pd.NA
         parts.append(mg[_cols + ["step"]])
     out = pd.concat(parts, ignore_index=True)
+    # 🔴 `exit_scale`（契约 v7，2026-10-22 / DEF-20261022-03 ③）：与 `entry_scale` **严格对称** ——
+    #    entry_scale 缩放窗口内**开仓**的 qty；exit_scale 缩放窗口内**平仓**的 `close_frac`。
+    #    为什么需要：加密域原先没有任何"对已持仓生效"的缩仓手段（`entry_scale` 只作用于
+    #    买单）⇒ 「回撤闸门 / 月度削峰 / 目标波动率再平衡」这一族表达不出来。
+    #
+    #    ⚠️ **必须放在 concat 之后**（第一版写在 entries 段 ⇒ 只作用于信号平仓边沿，
+    #    而 manage 的 close/reduce 决策在 concat 前还不在表里 ⇒ "窗口内缩仓"对 manage
+    #    平仓单**静默失效**；判据见 tests/test_crypto_manage.py ⑦c）。
+    #    · 只作用在 `reduce_only=True` 的行（平仓语义）；非平仓行带 close_frac 会被引擎
+    #      **拒单**（fail-closed），所以这里绝不无差别写列；
+    #    · 行内已有 `close_frac=f` ⇒ `f × factor`；没有 ⇒ `1.0 × factor`（"全平"被缩成 factor）；
+    #    · 缺 `exit_scales`（A 股、既有策略）⇒ 一根都不碰 ⇒ 与本改动前**逐字节一致**。
+    _xs = getattr(mgr, "exit_scales", None) or []
+    if _xs:
+        t_out = out["time"].astype(str)
+        is_close = (out["reduce_only"].fillna(False).astype(bool)
+                    if "reduce_only" in out.columns
+                    else pd.Series(False, index=out.index))
+        if "close_frac" not in out.columns:
+            out["close_frac"] = pd.Series(pd.NA, index=out.index, dtype="Float64")
+        if "close_frac" not in _cols:
+            _cols.append("close_frac")
+        for s in _xs:
+            f, t = str(s["from"]), str(s["to"])
+            mask = (t_out >= f) & (t_out <= t) & is_close
+            if s.get("codes"):
+                mask &= out["ts_code"].isin(s["codes"])
+            if bool(mask.any()):
+                cur = pd.to_numeric(out.loc[mask, "close_frac"], errors="coerce")
+                out.loc[mask, "close_frac"] = (
+                    cur.fillna(1.0) * float(s["factor"])).astype("Float64")
     out["_rank"] = out["action"].map(_side_rank)
     # step 必须**显式**参与排序（2026-10-05 review CRITICAL-1 的连带加固）：加密反手的
     # 两条决策同刻、同标的、**同 action（都是 sell）**，只按 (time,_rank,ts_code) 排时

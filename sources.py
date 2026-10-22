@@ -393,6 +393,153 @@ CRYPTO_FUND_MAX_DAYS = 60
 CRYPTO_QV_WINDOW = 20
 _CRYPTO_FUND_RE = re.compile(r"^funding_([0-9]{1,2})d$")
 
+# ---------------------------------------------------------------------------
+# 加密 bars 装配的**两道可见性闸门**（2026-10-22，缺陷单 DEF-20261022-01 / -04）
+# ---------------------------------------------------------------------------
+# ## ① 零量持平 bar（DEF-20261022-01，装配侧的同款过滤）
+# 退市/结算中的合约，源侧会持续返回"最后一根 bar 的复制"：价格冻住、`volume` 与
+# `quote_volume` 全 0。落地侧已在 `加密日更.py::trim_trailing_zero_bars` 拒收（尾部整块），
+# 这里再拦一道 —— 理由有两个，都是"静默错"的历史形态：
+#   · **已入库的历史行**只能靠重跑落地脚本清（不许手写 DELETE 改历史），而在清完之前，
+#     任何回测都会把零量持平价当成真实行情；
+#   · 其他通道（静态站 `--source vision`、工作区一次性回补脚本）也可能写进同一张表。
+# 口径与落地侧**同源**：`volume = 0 AND quote_volume = 0`。
+# ⚠️ **只在 1d 上生效**，不是省事：加密 7×24，**在役**永续不会整天一笔都不成交；而
+#   1m/5m 上"某根没成交"是**合法行情**（实测 1m 有 21.7 万根零量、涉及 432 只标的），
+#   在那里按根剔除会把真行情删掉。剔除的根数写进 `meta["zero_volume_dropped"]`（>0 才写，
+#   故既有 run 的 meta 不变）+ 一条 stderr 提示，**不静默**。
+CRYPTO_ZERO_VOL_FREQS = ("1d",)
+
+
+def crypto_zero_vol_sql(freq: str, alias: str = "") -> str:
+    """「剔除零量持平 bar」的 SQL 谓词；**空串 = 本周期不过滤**（见上方段注释的口径）。"""
+    if str(freq) not in CRYPTO_ZERO_VOL_FREQS:
+        return ""
+    p = f"{alias}." if alias else ""
+    return f"NOT ({p}volume = 0 AND {p}quote_volume = 0)"
+
+
+# ## ② 预热前伸（DEF-20261022-04）
+# 🔴 事实（改前）：`REQUIRES.warmup_bars` **只到策略侧**（`ctx.warmup_bars`，可被策略读），
+# **不影响物化** —— `materialize_bars_crypto` 的输出区间起点恒为回测 `--start`。
+# 于是"需要 > warmup 根历史"的指标（365 日 ER 分位、MA365、年度波动…）在窗口**前段为 NULL**，
+# 而 NULL 在信号里通常被 `coalesce` 成"不闸" ⇒ **闸门静默不生效、不报错、不留痕**
+# （实测：2024-02-01 起点的 ER365 分位闸门前 365 天完全失效，差点据此否掉整版策略）。
+#
+# 修法 = **显式前伸**（缺省关，既有 run 的 `bars_sha256` 一个字都不许变）：
+#   · 策略在 CONFIG 里声明 `bars_warmup_bars: N`（前伸 N 根）或 `bars_start: "YYYYMMDD"`
+#     （绝对起点，与前者取更早者）；也接受 `CONFIG.params` 里的同名键（`--params` 可覆盖，
+#     与 `crypto_columns` 同一套优先级：调用侧参数 > CONFIG 顶层 > CONFIG.params）。
+#   · **交易不受影响**：pipeline 在信号算完之后按 `[start, end]` **裁剪决策**
+#     （`pipeline._clip`：`ts >= start`），预热区间只喂指标、不进引擎 —— 这一点是前伸安全的
+#     前提，已在 `tests/test_crypto_sources_warmup.py` 里钉住。
+#   · **`age_bars` 语义不变**：它本来就是"库内上市以来 bar 数"（`ab` 用 `ts < 物化起点` 的
+#     全历史计数 + 区间内序号），是**绝对值**而不是窗口内序号 ⇒ 前伸后同一根 bar 的
+#     `age_bars` 逐位相同（判据见同一个测试文件）。
+#   · **预热不足要可见**：meta 写 `bars_warmup`（请求根数 / 实际前伸根数 / 是否够 /
+#     哪几列因预热不足可能为 NULL），不再靠"看首日 NULL"猜。
+CRYPTO_WARMUP_MAX_BARS = 5000
+
+
+def crypto_exclude_symbols(explicit: Any = None, *, config: Any = None,
+                           params: Any = None) -> dict:
+    r"""解析「加密标的排除」声明 → `{"symbols": [...], "source": explicit|config|params|none}`。
+
+    DEF-20261022-22 交付。**为什么要这个机制**：`crypto:ALL` 全池里天然混着"上市即缺
+    历史"的标的（`JUPUSDT` 上市 2024-01-31、首次资金费 2024-02-01 04:00，头缺 28h），
+    预热前伸让 bars 早于资金费表 ⇒ 资金费覆盖守卫（fail-closed，**不放宽**）整单拒跑。
+    原先的唯一出路是"别用全池"或"别预热"——两个都是把能力废掉。
+
+    优先级（与 `bars_warmup` / `crypto_columns` 同一套）：**调用侧 explicit > CONFIG 顶层
+    > CONFIG.params**（`--params` 覆盖写的就是 params）。空 list / None = 没声明。
+
+    ⚠️ 排除只影响**这一轮回测的标的集**：bars / 决策 / 资金费表三处同时剔除，
+    于是被排除的标的**不进资金费覆盖校验**（它压根不在本次涉及标的里）—— 守卫本身
+    一个字没改，仍在管"所有**参与**的标的必须全覆盖"。这是本机制的边界：**不是放宽判据**。
+    """
+    from .universe import crypto_symbol_list
+    for src, spec in (("explicit", explicit), ("config", config), ("params", params)):
+        if spec:  # None / 空 list / 空串 = 没声明
+            syms = crypto_symbol_list(spec, what="exclude_symbols")
+            if syms:
+                return {"symbols": syms, "source": src}
+    return {"symbols": [], "source": "none"}
+
+
+def apply_symbol_exclusions(syms: list, excl: list) -> dict:
+    r"""按排除清单过滤标的 → `{"kept": [...], "removed": [...], "unmatched": [...]}`。
+
+    - `removed` = 真被剔掉的（同时进产物 meta，**不许静默**）；
+    - `unmatched` = 声明了但本轮池里没有的符号 —— **不报错但必须可见**：拼错一个字符
+      就等于没排除，而它的后果是资金费守卫继续按原名拒跑（可见），不会静默变绿；
+      但"排除了一个不在池里的标的"也是配置漂移的迹象，所以要进 stderr + meta。
+    """
+    ex = {s for s in (excl or [])}
+    keep = [s for s in syms if s not in ex]
+    hit = [s for s in syms if s in ex]
+    miss = [s for s in (excl or []) if s not in set(syms)]
+    return {"kept": keep, "removed": hit, "unmatched": miss}
+
+
+def crypto_bars_warmup(spec: Any = None, *, bars: Any = None, start: Any = None) -> dict:
+    """规范化「预热前伸」声明 → `{"bars": int, "start": "<YYYY-MM-DD 00:00:00>"}`（纯函数）。
+
+    接受三种形态（越靠前的优先，冲突时 `bars` 与 `start` **取更早者**见调用侧）：
+      · `spec` = dict `{"bars": N, "start": "YYYYMMDD"}` / 纯整数（= 根数）/ 纯日期（= 绝对起点）
+      · `bars`  = 根数（int 或数字串；0 = 不前伸）
+      · `start` = 绝对起点（8 位 `YYYYMMDD` 或带横线/带时刻的 ISO 串）
+
+    **永久未知形态一律 `BadArgs`（fail-closed）**：拼错键名/给负数/给 1e9 根都会静默变成
+    "没前伸"或"前伸到宇宙起源"，而这两种后果都看不出来 —— 前者让闸门继续静默失效，
+    后者把物化窗口撑爆。
+    """
+    out = {"bars": 0, "start": ""}
+    if spec is not None and not (isinstance(spec, str) and not spec.strip()):
+        if isinstance(spec, dict):
+            for k, v in spec.items():
+                kl = str(k).strip().lower()
+                if kl in ("bars", "bars_warmup_bars", "warmup_bars"):
+                    bars = v if bars is None else bars
+                elif kl in ("start", "bars_start", "warmup_start"):
+                    start = v if start is None else start
+                else:
+                    raise BadArgs(f"未知的预热前伸键 {k!r}：可用 bars / start"
+                                  f"（或 CONFIG 的 bars_warmup_bars / bars_start）")
+        elif isinstance(spec, (int, float)):
+            bars = spec
+        elif isinstance(spec, str):
+            # 字符串歧义要**显式**消解：8 位纯数字 = 日期（`"20240201"`），
+            # 1~6 位纯数字 = 根数（`"366"`），带分隔符/时刻 = 日期。别让 `"20240201"`
+            # 变成"前伸 2024 万根"（会被上限拦下，但文案会误导人去改上限）。
+            _s = spec.strip()
+            _digits = _s.replace("-", "").replace("/", "").split(" ")[0].split("T")[0]
+            if _digits.isdigit() and len(_digits) == 8:
+                start = spec
+            elif _s.isdigit() and len(_s) <= 6:
+                bars = spec
+            elif any(ch in _s for ch in "-/ T"):
+                start = spec
+            else:
+                raise BadArgs(f"bars_warmup 的字符串形态认不出：{spec!r}"
+                              f"（8 位日期 = 绝对起点 / 纯数字 ≤6 位 = 根数）")
+        else:
+            raise BadArgs(f"bars_warmup 须为 dict / 整数 / 日期串，得到 {type(spec).__name__}")
+    if bars not in (None, "", 0, "0"):
+        try:
+            nb = int(float(bars))
+        except (TypeError, ValueError):
+            raise BadArgs(f"bars_warmup_bars 须为非负整数，得到 {bars!r}") from None
+        if nb < 0 or nb > CRYPTO_WARMUP_MAX_BARS:
+            raise BadArgs(f"bars_warmup_bars 须在 0~{CRYPTO_WARMUP_MAX_BARS}，得到 {nb}")
+        out["bars"] = nb
+    if start not in (None, ""):
+        s = str(start).strip().replace("-", "").replace("/", "")
+        s = s.split(" ")[0].split("T")[0]
+        if not (len(s) == 8 and s.isdigit()):
+            raise BadArgs(f"bars_start 须为 8 位日期（YYYYMMDD），得到 {start!r}")
+        out["start"] = f"{s[:4]}-{s[4:6]}-{s[6:]} 00:00:00"
+    return out
+
 
 def crypto_opt_cols(spec: Any) -> list[str]:
     """规范化加密派生列声明 → 列名列表（保序去重）；非法 → bad_args（fail-closed）。
@@ -435,7 +582,8 @@ def crypto_opt_cols(spec: Any) -> list[str]:
 
 def _crypto_cols_sql(*, freq: str, sym_lit: str, t0: str, t1: str, tail_guard: str,
                      out: str, cols: list[str],
-                     funding_src: str = "crypto.funding") -> str:
+                     funding_src: str = "crypto.funding",
+                     drop_zero_vol: bool = True) -> str:
     """构造**带派生列**的加密装配 SQL（`cols` 非空时用；空时走原 SQL，字节级不变）。
 
     见上方段注释的口径。SQL 只含 Python 侧算好的字面量（`cols` 已过 `crypto_opt_cols`
@@ -444,6 +592,9 @@ def _crypto_cols_sql(*, freq: str, sym_lit: str, t0: str, t1: str, tail_guard: s
     `funding_src`（**测试钩子**，缺省 `crypto.funding`）：资金费表来源。前视判据要用
     "**同一段 SQL、只换一份被扰动过的资金费表**"来证明"未来数据不影响过去" ——
     扰动真实库是**改事实**（禁止），故判据里把它换成 `read_parquet('<扰动副本>')`。
+
+    `drop_zero_vol`（缺省 True）：按 `crypto_zero_vol_sql(freq)` 剔除零量持平 bar
+    （**只对 1d 生效**，见上方段注释）。设 False 只用于"证明这道闸门真的在拦"的负例测试。
     """
     span = CRYPTO_SPAN_MINUTES[freq]
     f_nd = next((int(_CRYPTO_FUND_RE.match(c).group(1)) for c in cols
@@ -461,12 +612,14 @@ def _crypto_cols_sql(*, freq: str, sym_lit: str, t0: str, t1: str, tail_guard: s
         if f_nd:
             k_expr.append(f"ts + INTERVAL '{span} minutes' - INTERVAL '{f_nd} days' AS cut_lo")
     lower = f"TIMESTAMP {_q(t0)}" + (f" - INTERVAL '{warm_min} minutes'" if need_qv else "")
+    _zpf = crypto_zero_vol_sql(freq) if drop_zero_vol else ""
+    zero_guard = f"\n            AND {_zpf}" if _zpf else ""
     ctes = [f"""k AS (
           SELECT {', '.join(k_expr)}
           FROM crypto.kline
           WHERE freq = {_q(freq)} AND symbol IN ({sym_lit})
             AND ts >= {lower}
-            AND ts <= TIMESTAMP {_q(t1)}{tail_guard}
+            AND ts <= TIMESTAMP {_q(t1)}{tail_guard}{zero_guard}
         )"""]
 
     # ② qv20 必须在**前伸区间**上算（前 19 根的窗口），故在 k 之后、截断之前
@@ -696,7 +849,9 @@ def materialize_bars_crypto(strat, out_dir: Path, *,
                             freq: str = CRYPTO_DEFAULT_FREQ,
                             codes: list | None = None,
                             allow_partial_day: bool = False,
-                            cols: Any = None) -> tuple[str, dict]:
+                            cols: Any = None,
+                            warm: Any = None,
+                            excl: Any = None) -> tuple[str, dict]:
     r"""`bars="crypto[:<freq>]"`：从 `ducklake_crypto.kline` 装配 bars 宽表。
 
     **标的必须显式声明**（fail-closed）—— 取 `codes` 参数（pipeline 的 `pl["codes"]`）
@@ -712,6 +867,41 @@ def materialize_bars_crypto(strat, out_dir: Path, *,
     **`cols` 参数（pipeline 的 `pl["crypto_columns"]`）> `CONFIG["crypto_columns"]`
     > `CONFIG["params"]["crypto_columns"]`**（后两者让策略自己声明，`--params` 可覆盖）。
     **缺省空 = 不开**：走与旧版**字节级相同**的 SQL 分支 ⇒ 既有 run 逐位不变。
+
+    **🔴 预热与物化起点的关系**（2026-10-22，缺陷单 DEF-20261022-04 —— 读这一节再写策略）：
+      · `REQUIRES.warmup_bars` 是**策略侧**声明（`ctx.warmup_bars` 可读），它
+        **不会**让物化前伸。物化输出区间的起点 = 回测 `--start`（本函数的 `period[0]`）。
+      · ⇒ 任何需要 **> warmup 根**历史的指标（365 日 ER 分位 / MA365 / 年度波动…）
+        在回测窗口**前段为 NULL**；NULL 若被 `coalesce(x, 缺省)` 吃掉，闸门就**静默不生效**
+        （实测：2024-02-01 起点的 ER365 分位闸门前 365 天完全失效）。
+      · 要前伸就**显式声明**（缺省 0 = 行为与改前逐位相同，`bars_sha256` 不变）：
+          `CONFIG["bars_warmup_bars"] = N`（前伸 N 根）或 `CONFIG["bars_start"] = "YYYYMMDD"`
+          （绝对起点；两者都给取更早者），也可写进 `CONFIG["params"]` 用 `--params` 覆盖，
+          或由调用侧传 `warm=`（优先级最高，测试用）。
+      · 前伸**只喂指标、不进引擎**：pipeline 在信号算完后按 `[start, end]` 裁剪决策，
+        预热区间不会产生成交（`pipeline._clip`）。
+      · ⚠️ **两件必须自己处理的事**（实测踩过，别等报错才发现）：
+        ① **冷启动**：开仓边沿由**信号序列的变化**生成 —— 若信号在预热区就已恒为 1 且一路不变，
+           那条"开仓边沿"落在 `start` 之前、会被裁掉 ⇒ 窗口内**一笔都开不出来**
+           （实测报 `[bad_args] 信号未产生任何开仓边沿`）。声明前伸的策略须自己在
+           `time < trade_start` 上把 signal 置 0（既有加密策略的 `trade_start` param 正是此意）。
+        ② **读数口径**：引擎自报的 perf 在**整段 bars**（含预热带）上算 ⇒ 会被预热段的空仓
+           平坦期稀释。**以"窗口口径"为准**（CLI 会打一行 ⚠ 明示，别拿引擎口径横向比）。
+      · `age_bars` 语义**不变**：它是"库内上市以来 bar 数"（绝对值，非窗口内序号），
+        前伸后同一根 bar 的取值逐位相同。
+      · 前伸够不够**写进 meta**：`meta["bars_warmup"]`（请求根数 / 实际前伸根数 /
+        `warmup_short` / `warmup_short_cols`），不让"首日 NULL"继续静默。
+
+    **零量持平 bar**（2026-10-22，缺陷单 DEF-20261022-01）：`1d` 上 `volume=0 且
+    quote_volume=0` 的行**不进 bars**（退市/结算中的合约，源侧只剩最后一根的复制）。
+    剔除根数记 `meta["zero_volume_dropped"]`（>0 才写）。其它周期**刻意不过滤** ——
+    分钟级"某根没成交"是合法行情（段注释 ① 有实测数字）。
+
+    **标的排除**（2026-10-22，缺陷单 DEF-20261022-22）：`excl=` 显式传入，或
+    `CONFIG["exclude_symbols"]` / `CONFIG["params"]["exclude_symbols"]`（优先级同
+    `bars_warmup`）。被排除的标的**在装配处就消失** ⇒ 不进决策、不进资金费表、
+    也就不进资金费覆盖校验（守卫本身**不放宽**：参与本轮的标的仍须全覆盖）。
+    meta 记 `excluded_symbols` / `exclude_unmatched`（>0 才写，故不开关时既有 run 逐字节不变）。
     """
     from . import dblink
     from .universe import crypto_symbols_of
@@ -747,6 +937,41 @@ def materialize_bars_crypto(strat, out_dir: Path, *,
     t0 = f"{p0[:4]}-{p0[4:6]}-{p0[6:]} 00:00:00"
     t1 = f"{p1[:4]}-{p1[4:6]}-{p1[6:]} 23:59:59"
 
+    # ---- 预热前伸（DEF-20261022-04）：缺省 0 ⇒ 一切照旧（既有 run 的 bars_sha 不变）----
+    _cfg = strat.config
+    _prm = getattr(strat, "params", None) or {}
+    warm = crypto_bars_warmup(
+        # `or` 而不是 `is not None`：与 `crypto_columns` 同一套优先级 ——
+        # **调用侧参数 > CONFIG 顶层 > CONFIG.params**，且 CONFIG 写的 0/空 视为"没声明"
+        # ⇒ `--params '{"bars_warmup_bars": 400}'` 能覆盖策略里的 0（否则它永远改不动）。
+        warm if warm is not None else (_cfg.get("bars_warmup") or _prm.get("bars_warmup")),
+        bars=(_cfg.get("bars_warmup_bars") or _prm.get("bars_warmup_bars")),
+        start=(_cfg.get("bars_start") or _prm.get("bars_start")))
+    t0_eff = t0
+    if warm["bars"] or warm["start"]:
+        from datetime import datetime as _dt, timedelta as _td
+        _span = CRYPTO_SPAN_MINUTES[freq]
+        _cand = [t0]
+        if warm["bars"]:
+            _cand.append((_dt.strptime(t0, "%Y-%m-%d %H:%M:%S")
+                          - _td(minutes=warm["bars"] * _span)).strftime("%Y-%m-%d %H:%M:%S"))
+        if warm["start"]:
+            _cand.append(warm["start"])
+        t0_eff = min(_cand)          # 两条声明都给 ⇒ 取**更早者**（多前伸不会错，少前伸会静默失准）
+
+    # ---- D5（DEF-20261022-15）：策略 SQL 的**前置窗口需求**（静态扫描字符串常量）----
+    # 与"实际前伸了多少根"比对，见下方 `sql_window_check`。读不到源码（inline 加载）⇒ 0。
+    from .loader import sql_window_need_bars, strategy_source_text
+    _sql_need = sql_window_need_bars(strategy_source_text(strat))
+
+    # ---- 标的排除（DEF-20261022-22）：在这里**解析一次**，等 `crypto:ALL` 展开后再过滤 ----
+    # 为什么不能就地过滤：全池模式下 `syms` 是在下面 SQL 段里按库内行情现解析的
+    # （`if all_mode:` 那个块），此刻还是字面量 `["ALL"]`。
+    _excl_decl = crypto_exclude_symbols(
+        excl,
+        config=_cfg.get("exclude_symbols"),
+        params=_prm.get("exclude_symbols"))
+
     # 🔴 **默认排除"未走完的当日"**（2026-10-02 交付评估 D2）：库里的当日 bar 是
     # 日更时刻的**残缺快照**（实测 1h 只 8/24 根、1m 396/1440、1d 中位仅 23.3% 日量），
     # 而装配原先只有 `ts BETWEEN t0 AND t1`（end 缺省 20991231）⇒ 残缺当日直接进回测：
@@ -768,27 +993,53 @@ def materialize_bars_crypto(strat, out_dir: Path, *,
     con = duckdb.connect(":memory:")
     con.execute("SET threads=4; SET memory_limit='4GB'")
     con.execute(f"SET temp_directory='{tmp}'")
+    _zpred = crypto_zero_vol_sql(freq)          # 非空 = 本周期要剔除零量持平 bar（只 1d）
     try:
         dblink.attach_crypto(con)
         if all_mode:
             # 全池 = 该周期在**本区间内**有 bar 的标的（口径可见：只认有行情的符号）。
             # 少了这一段，横截面策略只能把 500+ 个符号硬编码进策略文件。
+            # ⚠️ 区间起点用 `t0_eff`（含预热前伸）且过同一道零量闸门 —— 否则"只有零量假 bar
+            #    的退市标的"会先进池、再由下面的 COPY 被清掉，留下"声明 N 只实得 N-1 只"的
+            #    缺标的假警报（全池模式本来不做缺标的检查，但它会白占 CRC 计算）。
             syms = [r[0] for r in con.execute(
                 f"SELECT DISTINCT symbol FROM crypto.kline "
                 f"WHERE freq = {_q(freq)} "
-                f"  AND ts BETWEEN TIMESTAMP {_q(t0)} AND TIMESTAMP {_q(t1)} {tail_guard} "
-                f"ORDER BY 1").fetchall()]
+                f"  AND ts BETWEEN TIMESTAMP {_q(t0_eff)} AND TIMESTAMP {_q(t1)} {tail_guard} "
+                + (f"  AND {_zpred} " if _zpred else "")
+                + "ORDER BY 1").fetchall()]
             if not syms:
                 raise BadArgs(
-                    f'crypto:ALL 全池为空：freq={freq} × [{t0} ~ {t1}] 没有任何 K 线 —— '
+                    f'crypto:ALL 全池为空：freq={freq} × [{t0_eff} ~ {t1}] 没有任何 K 线 —— '
                     f'检查该周期是否已落库（`md_tools crypto status`）与区间是否落在覆盖内')
+        # ---- 标的排除（DEF-20261022-22）：全池展开之后、拼 SQL 之前过滤 ----
+        # 三处同源（bars / 决策 / 资金费表）全靠这一处：`syms` 下游只被用来拼
+        # `sym_lit`、写 meta、以及给 pipeline 导出资金费表（`symbols_resolved`）。
+        _excl_hit: list[str] = []
+        _excl_miss: list[str] = []
+        if _excl_decl["symbols"]:
+            _ex = apply_symbol_exclusions(syms, _excl_decl["symbols"])
+            if not _ex["kept"]:
+                raise BadArgs(
+                    f"exclude_symbols 把标的集清空了：候选 {len(syms)} 只，声明排除 "
+                    f"{_excl_decl['symbols']} —— 检查 CONFIG.exclude_symbols 是否写错")
+            syms, _excl_hit, _excl_miss = _ex["kept"], _ex["removed"], _ex["unmatched"]
         sym_lit = ",".join(_q(c) for c in syms)
+        # 零量持平 bar 的剔除根数（**可见**：>0 才进 meta + stderr，见段注释的 ①）
+        zero_dropped = 0
+        if _zpred:
+            zero_dropped = int(con.execute(
+                f"SELECT count(*) FROM crypto.kline WHERE freq = {_q(freq)} "
+                f"  AND symbol IN ({sym_lit}) "
+                f"  AND ts BETWEEN TIMESTAMP {_q(t0_eff)} AND TIMESTAMP {_q(t1)} {tail_guard} "
+                f"  AND NOT ({_zpred})").fetchone()[0])
         if want_cols:
             # 带派生列：走 `_crypto_cols_sql`（同一 COPY 目标；列 = 原契约 + 追加列）
-            sql = _crypto_cols_sql(freq=freq, sym_lit=sym_lit, t0=t0, t1=t1,
+            sql = _crypto_cols_sql(freq=freq, sym_lit=sym_lit, t0=t0_eff, t1=t1,
                                    tail_guard=tail_guard, out=out, cols=want_cols)
         else:
             # 原分支：**一个字符都不改**（判据③：不开开关时既有 run 逐位不变）
+            # ⚠️ 唯一的例外是 DEF-20261022-01 的零量闸门（只对 1d 拼上，其它周期逐字节不变）
             sql = f"""
         COPY (
           SELECT symbol AS ts_code, ts AS time, strftime(ts, '%Y%m%d') AS d8,
@@ -800,8 +1051,9 @@ def materialize_bars_crypto(strat, out_dir: Path, *,
                  volume AS vol, quote_volume AS amount
           FROM crypto.kline
           WHERE freq = {_q(freq)} AND symbol IN ({sym_lit})
-            AND ts BETWEEN TIMESTAMP {_q(t0)} AND TIMESTAMP {_q(t1)}
+            AND ts BETWEEN TIMESTAMP {_q(t0_eff)} AND TIMESTAMP {_q(t1)}
             {tail_guard}
+            {('AND ' + _zpred) if _zpred else ''}
           ORDER BY symbol, ts
         ) TO {_q(out)} (FORMAT PARQUET)
         """
@@ -852,6 +1104,96 @@ def materialize_bars_crypto(strat, out_dir: Path, *,
     if want_cols:
         # 派生列**只在真开了才写进 meta**（不开关时 meta 与旧版逐字节相同）
         meta["extra_cols"] = list(want_cols)
+    if zero_dropped:
+        # DEF-20261022-01：剔除的零量持平 bar 根数 —— **>0 才写**，故既有 run 的 meta 逐字节不变。
+        meta["zero_volume_dropped"] = int(zero_dropped)
+        print(f"[crypto] ⚠️ 已从 bars 剔除 {zero_dropped} 根零量持平 bar"
+              f"（volume=0 且 quote_volume=0；退市/结算中的合约，源侧只剩最后一根的复制）"
+              f" —— 落地侧见 `加密日更.py::trim_trailing_zero_bars`", file=sys.stderr)
+    _pre_min, _pre_codes = 0, 0        # 前伸统计（下面两个判据共用；未进统计段 = 0 根前伸）
+    if warm["bars"] or warm["start"] or _sql_need["need_bars"]:
+        # DEF-20261022-04：前伸了多少、够不够，**写进产物**（不让"首日 NULL"继续静默）
+        # D5（DEF-20261022-15）：即使策略**没声明**前伸，只要 SQL 里有长窗口也走这段统计
+        # —— 否则"策略要 250 根、只给 200 根"这条永远没人看得见。
+        try:
+            _c2 = duckdb.connect(":memory:")
+            try:
+                _pre_min, _pre_codes = _c2.execute(
+                    f"SELECT min(n), count(*) FROM ("
+                    f"  SELECT ts_code, count(*) FILTER (WHERE time < TIMESTAMP {_q(t0)}) AS n"
+                    f"  FROM read_parquet({_q(out)}) GROUP BY 1)").fetchone()
+            finally:
+                _c2.close()
+        except Exception as e:                                  # noqa: BLE001
+            print(f"[crypto] 预热前伸统计失败（不阻断）：{type(e).__name__}: {e}",
+                  file=sys.stderr)
+        _pre_min = int(_pre_min or 0)
+    if warm["bars"] or warm["start"]:
+        # 各派生列"至少要多少根前伸才不为 NULL"（只报**声明了的**列）
+        _need = {}
+        if "qv_pct" in want_cols:
+            _need["qv_pct"] = CRYPTO_QV_WINDOW - 1
+        for _c in want_cols:
+            _m = _CRYPTO_FUND_RE.match(_c)
+            if _m:
+                _need[_c] = int(_m.group(1)) * (1440 // CRYPTO_SPAN_MINUTES[freq])
+        _short = sorted([c for c, need in _need.items() if _pre_min < need])
+        meta["bars_warmup"] = {
+            "requested_bars": int(warm["bars"]),
+            "requested_start": warm["start"] or None,
+            "effective_start": t0_eff,
+            "pre_roll_min_bars": _pre_min,       # 各标的**最少**拿到多少根前伸
+            "pre_roll_codes": int(_pre_codes or 0),
+            "warmup_short": bool(_short) or (_pre_min < int(warm["bars"])),
+            "warmup_short_cols": _short,
+            "needed_bars_by_col": _need,
+        }
+        print(f"[crypto] bars 预热前伸：输出起点 {t0} ⇒ **{t0_eff}**"
+              f"（请求 {warm['bars']} 根 / 每标的实得最少 {_pre_min} 根）"
+              + (f"；⚠️ 预热不足的列 {_short}" if _short else "")
+              + ("；⚠️ 有标的前伸根数少于请求值" if _pre_min < int(warm["bars"]) else ""),
+              file=sys.stderr)
+    # ---- D5（DEF-20261022-15）：策略 SQL 的长窗 vs 实际前伸 ----
+    # 判据 = 「源码里最长 `ROWS/RANGE n PRECEDING` 需要 n+1 根」> 「每标的实得前伸根数」。
+    # 后果：**回测窗口前段**的窗口函数是短窗估计（分母/样本不足）⇒ 信号与全暖机不同，
+    # 且多数情况下数据补不上（BTC 1d 从 2019-09-08 起，往前没有 K 线）。
+    # 处置 = **可见**（stderr 醒目告警 + 产物 meta 点名缺多少根、怎么改）——
+    # 不改 rc、不改 bars：既有 run 的读数口径由此变成"可判读"，而不是"静默错"。
+    if int(_sql_need["need_bars"]) > _pre_min:
+        _short_q = int(_sql_need["need_bars"]) - _pre_min
+        meta["sql_window_check"] = {
+            "sql_window_need_bars": int(_sql_need["need_bars"]),
+            "sql_preceding_max": (_sql_need["preceding"] or [None])[0],
+            "pre_roll_min_bars": _pre_min,
+            "shortfall_bars": _short_q,
+            "shortfall_example": _sql_need["examples"][:3],
+            "advice": (f"把 CONFIG['bars_warmup_bars'] 提到 ≥{int(_sql_need['need_bars'])}"
+                       f"（或用 --params '{{\"bars_warmup_bars\": "
+                       f"{int(_sql_need['need_bars'])}}}' 覆盖）；"
+                       f"若库内没有更早历史则这段读数**永久带短窗估计**，须在报告里声明"),
+        }
+        print(f"[crypto] ⚠️ 策略 SQL 的长窗需要 {int(_sql_need['need_bars'])} 根"
+              f"（最长 ROWS {(_sql_need['preceding'] or ['?'])[0]} PRECEDING），"
+              f"但实际前伸只有 {_pre_min} 根 ⇒ 回测窗口**前 {_short_q} 根**的窗口函数是"
+              f"短窗估计（信号会与全暖机不同）。"
+              f"修法：CONFIG['bars_warmup_bars'] ≥ {int(_sql_need['need_bars'])}"
+              f"（或 --params '{{\"bars_warmup_bars\": {int(_sql_need['need_bars'])}}}'）。"
+              f"详见产物 metrics.json 的 bars_source['sql_window_check']", file=sys.stderr)
+    # ---- 标的排除的**留痕**（DEF-20261022-22）------
+    # 判据：被排除/被豁免的标的必须能在产物里查到（不许静默）。**只在声明了才写** ⇒
+    # 不声明时既有 run 的 meta 逐字节不变（判据④：既有读数逐位不变）。
+    # 一个键装齐四件事：谁声明的 / 声明了什么 / 真剔了谁 / 声明了但池里没有谁。
+    if _excl_decl["symbols"]:
+        meta["symbol_exclusion"] = {
+            "source": _excl_decl["source"],
+            "declared": list(_excl_decl["symbols"]),
+            "removed": list(_excl_hit),
+            "unmatched": list(_excl_miss),
+        }
+        print(f"[crypto] 标的排除：剔除 {len(_excl_hit)} 只 {_excl_hit}"
+              + (f"；⚠️ 声明了但本轮池里没有 {_excl_miss}（拼错？）" if _excl_miss else "")
+              + f"（来源 {_excl_decl['source']}；被排除标的不进资金费覆盖校验）",
+              file=sys.stderr)
     if all_mode:
         # 全池模式的解析结果必须落进产物（否则事后无法回答"这一轮到底跑了哪些符号"）
         # ⚠️ 只在全池时写：显式列表的 run 其 meta 与旧版**逐字节相同**（判据③）
@@ -1793,6 +2135,12 @@ class DomainSpec:
     #: **本域的缺省 spec**：调用侧完全没声明数据源时要用的源名（A 股 = `"lake"`）。
     #: None = 本域**没有**缺省源（必须显式声明才可能落到本域）—— 只有缺省域该有值。
     spec_default: str | None = None
+    #: **本域 bars 装配读哪个 lake**（`lakedb.LAKES` 的键；None = 不读 lake）。
+    #: 用途（2026-10-22，缺陷单 DEF-20261022-08）：装配前后各取一次该 lake 的
+    #: `ducklake_snapshot.max(snapshot_id)` ⇒ 若跑动期间有提交落地，产物记
+    #: `inputs_dirty=true`（防"两次 run 的输入不同却被当成策略效果不同"）。
+    #: ETF 是**事实层 parquet**（`D:\A-data\fact\etf`）⇒ 无 lake 可探（None）。
+    lake: str | None = None
     #: 一句话说明（人读；也是"这一行代表什么"的落点）。
     note: str = ""
 
@@ -1825,6 +2173,7 @@ DOMAINS: dict[str, DomainSpec] = {
         ca_events=None,                       # 引擎缺省目录 fact\xdxr
         trial_entry_by_note=False,
         spec_default="lake",                  # 调用侧没声明 bars 时的缺省源（唯一有缺省源的域）
+        lake="biz",                           # 装配读 ducklake（业务层 A 股）
         manage_ref="managed:run_manage",
         note="业务层 day_adj × raw_adj_factor 双视图（后复权信号 / 原始价撮合）；池 + fin_sql + 指标 + 除权除息会计",
     ),
@@ -1857,6 +2206,7 @@ DOMAINS: dict[str, DomainSpec] = {
         anchor_pl_keys=("crypto_anchor",),    # 锚点式 manage（只有加密轨迹有这一个键）
         manage_state_mode_applies=False,      # 加密用 crypto_anchor，不看 manage_state_mode
         manage_ref="managed_crypto:run_manage_crypto",
+        lake="crypto",                        # 装配读 ducklake_crypto（输入并发写探测用）
         note="crypto.kline 快照；恒等双视图（adj_factor=1.0）；资金费/杠杆/清算；双向目标方向协议",
     ),
     # ---------------- 期货（独立域：trading_day 夜盘归次日 / 规格表 / 可做空） ----------------
@@ -1883,6 +2233,7 @@ DOMAINS: dict[str, DomainSpec] = {
         supports_defer_max=False,             # A 股专属旗标（期货无涨跌停/停牌推迟概念）
         anchor_pl_keys=("fut_anchor", "crypto_anchor"),   # 既有写法认两个键
         manage_ref="managed_fut:run_manage_fut",
+        lake="fut",                           # 装配读 ducklake_fut（输入并发写探测用）
         note="ducklake_fut；bars 带 trading_day + in_universe + 独立 specs.parquet；整手/保证金/三档手续费/换月",
     ),
     # ---------------- ETF（ETF 事实层；**不是第三个市场** —— 走 A 股引擎与 A 股 manage） ----------------
@@ -1905,6 +2256,7 @@ DOMAINS: dict[str, DomainSpec] = {
         ca_events=FACT_ROOT / "etf" / "etf_ca.parquet",   # 未挂时 8 只组合 10.7 年少算约 130pct
         trial_entry_by_note=False,
         manage_ref="managed:run_manage",
+        lake=None,                            # ETF 走事实层 parquet（D:\A-datafact\etf），无 lake 可探
         note="parquet_v2/etf 双视图（CHESHI 迁移 + 腾讯日更）；仅支持 freq=day；逐日成分 in_universe",
     ),
     # ---------------- kline（**已退役的域**：判定保留、入口 fail-fast） ----------------

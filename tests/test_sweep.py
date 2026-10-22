@@ -155,10 +155,13 @@ def main() -> int:
     print("[5] 编排（打桩管线，不跑真回测）")
     import strategy.pipeline as PIPE
     real = PIPE.run_backtest_pipeline
-    state = {"oos_mult": 1.0, "calls": 0}
+    state = {"oos_mult": 1.0, "calls": 0, "samples": []}
 
     def fake(pl):
         state["calls"] += 1
+        # 段标注必须真的**进管线**（DEF-20261022-09）：train/oos 的 role 由此断言 ——
+        # 只看产物文件不够（产物是管线写的，管线没收到就等于没有）。
+        state["samples"].append(((pl.get("sample") or {}).get("role"), str(pl.get("start"))))
         x = float(pl["params_override"].get("x", 0.0))
         base = 1.0 - abs(x - 0.5) * 2.0                       # x=0.5 最优，0.3/0.7 对称
         is_oos = "2027" in str(pl["start"])
@@ -209,6 +212,51 @@ def main() -> int:
             ok("OOS 两端都跑（推荐组 + 峰顶组对照或同组对照）",
                r["oos"] and r["oos"].get("recommended") and r["oos"].get("verdict"), r.get("oos"))
 
+            # ---- 2026-10-22（DEF-20261022-09）：段标注必须真的进管线、也落在单组产物 ----
+            _roles = {role for role, _s in state["samples"]}
+            ok("段标注进了管线：两组 role 都出现（train=in_sample / oos=out_of_sample）",
+               _roles == {"in_sample", "out_of_sample"}, sorted(map(str, _roles)))
+            ok("段标注与区间一致：train 组全 in_sample、OOS 组全 out_of_sample",
+               all((role == "out_of_sample") == ("2027" in s) for role, s in state["samples"]),
+               state["samples"])
+            _gm = Path(out) / "runs" / "c001_x=0.5" / "metrics.json"
+            ok("单组产物 runs/<组>/metrics.json 存在且标 artifact=sweep_group",
+               _gm.exists() and json.loads(_gm.read_text(encoding="utf-8")).get("artifact")
+               == "sweep_group", str(_gm))
+            _gmj = (json.loads(_gm.read_text(encoding="utf-8")) if _gm.exists() else {})
+            ok("train 组 metrics.sample.role == 'in_sample'（验收①）",
+               (_gmj.get("sample") or {}).get("role") == "in_sample"
+               and (_gmj.get("sample") or {}).get("source") == "sweep_train", _gmj.get("sample"))
+            _go = Path(out) / "runs" / "oos" / "recommended" / "metrics.json"
+            _goj = (json.loads(_go.read_text(encoding="utf-8")) if _go.exists() else {})
+            ok("OOS 组 metrics.sample.role == 'out_of_sample'（验收①）",
+               (_goj.get("sample") or {}).get("role") == "out_of_sample"
+               and (_goj.get("sample") or {}).get("source") == "sweep_oos", _goj.get("sample"))
+            ok("OOS 单组产物带**样本外区间**（segment 取自 spec.oos，不是整批区间）",
+               (_goj.get("sample") or {}).get("segment") == {"start": "2027-01-01",
+                                                             "end": "2027-06-30"},
+               (_goj.get("sample") or {}).get("segment"))
+            ok("report.md 写了段标注（人读层与机器接口同源）",
+               "sample.role=in_sample" in md and "out_of_sample" in md, md[:300])
+
+            # ---- 2026-10-22（DEF-20261022-10）：两套口径并列且各带定义 ----
+            ok("recommended.json 有 metric_used / primary（顶层）",
+               rec.get("metric_used") == "window_sharpe" and rec.get("primary") == "window_sharpe",
+               (rec.get("metric_used"), rec.get("primary")))
+            ok("recommended.json 的 oos 段有 metric_used / primary（验收①）",
+               (rec.get("oos") or {}).get("metric_used") == "window_sharpe"
+               and (rec.get("oos") or {}).get("primary") == "window_sharpe",
+               list(rec.get("oos") or {}))
+            ok("recommended.json 的 **train 段**也有 metric_used / primary（验收①）",
+               (rec.get("train") or {}).get("metric_used") == "window_sharpe"
+               and (rec.get("train") or {}).get("primary") == "window_sharpe",
+               list(rec.get("train") or {}))
+            ok("report.md 两套口径**分块**且各带定义（验收②：window_perf 出现 ≥1 次）",
+               "### 口径 A" in md and "### 口径 B" in md
+               and md.count("window_perf") >= 1 and "perf.*" in md, md.count("window_perf"))
+            ok("report.md 明写「不可混用」+ 96pp 反例（不是裸并列）",
+               "不可混用" in md and "96pp" in md, [x for x in md.splitlines() if "96pp" in x][:1])
+
             # OOS 只验证：把 OOS 指标改坏，推荐组必须一字不变
             rec_before = json.dumps(r["analysis"]["recommended"], sort_keys=True)
             state["oos_mult"] = -9.0
@@ -255,8 +303,18 @@ def main() -> int:
         env = json.loads(out)
         ok("dry-run --json：rc=0 + schema=1 + 计划",
            rc == 0 and env["schema"] == 1 and env["ok"] and env["data"]["plan"]["combos"] == 3, out[:160])
+        # DEF-20261022-06：plan 必须带**生效 bars 与来源**（修前只给 universe ⇒ 非 A 股域
+        # "32 组全失败"要等跑完才知道，根因还看不到）
+        _plan = env["data"]["plan"]
+        ok("dry-run 计划含 bars 与 bars_source（验收①）",
+           bool(_plan.get("bars")) and _plan.get("bars_source") in ("spec", "config", "default"),
+           (_plan.get("bars"), _plan.get("bars_source")))
+        ok("dry-run 计划含 primary（建议引用口径）", _plan.get("primary") == "window_sharpe",
+           _plan.get("primary"))
         rc2, out2 = _cli(["sweep", "--spec", sp, "--dry-run"])
         ok("dry-run 人读含网格与组合数", rc2 == 0 and "dry-run" in out2 and "组合 3" in out2, out2[:200])
+        ok("dry-run 人读显示数据源与来源（06 的可发现性）",
+           "数据源" in out2 and f"来源 {_plan.get('bars_source')}" in out2, out2[:200])
         rc3, _ = _cli(["sweep"])
         ok("缺 --spec ⇒ rc=2", rc3 == 2, rc3)
         rc4, _ = _cli(["sweep", "--spec", sp, "--bogus"])

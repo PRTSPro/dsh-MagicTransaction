@@ -90,6 +90,107 @@ class _Strat:
         self.config = cfg
 
 
+def _weight_protocol() -> None:
+    r"""**契约 v7 的 `weight` 列必须被加密引擎消费**（缺陷单 DEF-20261022-02 ③ /
+    DEF-20261022-03 ③）。
+
+    这是一条**端到端**判据（真调 `strategy.exe --market crypto`），两段牙：
+
+    ① **K 只等权**：5 只各 `weight=0.2`、本金 10 万、价 100 ⇒ 每只名义额 ≈ 20,000
+       （`frac` 口径下会因"逐笔按剩余现金"几何递减 —— 首只 20%、第二只只剩 16%…
+       这正是缺陷单 §1 记的现象）；
+    ② **小数能力**：BTC 级价位（60,000）下 `weight=0.1`（≈1 万美元）必须**成交**，
+       且数量是**小数**（0.166667），不是被整手/整数取整成 0 或 1 手。
+
+    ⚠️ 修前 `engine_crypto.rs` 没有 weight 分支 ⇒ 这一列被**静默忽略**（不报错、不留痕），
+    引擎退回 `size_fraction`（每笔相同）—— 两个断言都会红。
+    """
+    import json as _json
+    import subprocess
+
+    import pandas as pd
+
+    from strategy.managed import write_decisions
+    from strategy.pipeline import STRATEGY_EXE
+
+    if not Path(STRATEGY_EXE).exists():
+        ok("引擎可执行存在（§5a 的前提）", False,
+           f"缺失 {STRATEGY_EXE} —— 先 `python scripts\\md_tools\\build.py build --release`")
+        return
+
+    def _run(bars_rows, dec_rows, capital=100000.0):
+        out = TMP / "weight_proto"
+        out.mkdir(parents=True, exist_ok=True)
+        bars = out / f"bars_{len(bars_rows)}_{capital}.parquet"
+        dec = out / f"dec_{len(bars_rows)}_{capital}.parquet"
+        pd.DataFrame(bars_rows, columns=["ts_code", "time", "open", "high", "low", "close",
+                                         "vol", "amount"]).to_parquet(bars, index=False)
+        d = pd.DataFrame(dec_rows, columns=["ts_code", "time", "action", "weight"])
+        d["note"] = ""      # write_decisions 的必需列（决策契约 §4）
+        write_decisions(d, bars, dec)          # 顺带验 write_decisions 的 weight 条件落盘
+        # ⚠️ 费用/滑点归零：本例断言的是**尺寸口径**（wire 上的 weight 语义），
+        # 而 5×20% 已经吃满 100% 权益 —— 留着 5bp taker + 5bp 滑点会让第 5 笔
+        # "保证金不足"被拒（实测 4 笔 / 合计 99.97%，那是**现金约束**，不是 weight 失效）。
+        r = subprocess.run(
+            [STRATEGY_EXE, "backtest", "--bars", str(bars), "--decisions", str(dec),
+             "--fill-mode", "next_open", "--market", "crypto", "--capital", str(capital),
+             "--taker-rate", "0", "--maker-rate", "0", "--slippage", "0", "--json"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace")
+        env = _json.loads(r.stdout) if r.stdout.strip() else {}
+        return env.get("data") or {}
+
+    # ① K=5 等权（2 根 bar/只：决策在 t0、成交在 t1 的 open）
+    syms = ["AAAUSDT", "BBBUSDT", "CCCUSDT", "DDDUSDT", "EEEUSDT"]
+    bars_rows, dec_rows = [], []
+    for s in syms:
+        for m in (0, 1):
+            bars_rows.append({"ts_code": s, "time": f"2026-10-01 00:0{m}:00", "open": 100.0,
+                              "high": 100.0, "low": 100.0, "close": 100.0,
+                              "vol": 0.0, "amount": 0.0})
+        dec_rows.append({"ts_code": s, "time": "2026-10-01 00:00:00", "action": "buy",
+                         "weight": 0.2})
+    d1 = _run(bars_rows, dec_rows)
+    tr1 = d1.get("trades") or []
+    ok("🔴 5 只各 weight=0.2 ⇒ 5 笔都成交", len(tr1) == 5,
+       [(t.get("symbol"), t.get("size")) for t in tr1])
+    notional = [float(t["size"]) * float(t["price"]) for t in tr1]
+    ok("🔴 每只名义额 ≈ 权益×20% = 20,000（不是逐笔几何递减）",
+       bool(notional) and all(abs(x - 20_000.0) < 1.0 for x in notional),
+       [round(x, 2) for x in notional])
+    ok("5 只合计名义额 ≈ 100% 权益", abs(sum(notional) - 100_000.0) < 2.0, round(sum(notional), 2))
+    ok("weight 决策文件带 weight 列（write_decisions 条件落盘）",
+       "weight" in _cols_of(TMP / "weight_proto" / f"dec_{len(bars_rows)}_{100000.0}.parquet"),
+       _cols_of(TMP / "weight_proto" / f"dec_{len(bars_rows)}_{100000.0}.parquet"))
+
+    # ② BTC 级价位 + weight=0.1 ⇒ 必须以**小数数量**成交（≈1 万美元）
+    bars2, dec2 = [], []
+    for m in (0, 1):
+        bars2.append({"ts_code": "BTCUSDT", "time": f"2026-10-01 00:0{m}:00",
+                      "open": 60000.0, "high": 60000.0, "low": 60000.0, "close": 60000.0,
+                      "vol": 0.0, "amount": 0.0})
+    dec2.append({"ts_code": "BTCUSDT", "time": "2026-10-01 00:00:00", "action": "buy",
+                 "weight": 0.1})
+    d2 = _run(bars2, dec2)
+    tr2 = d2.get("trades") or []
+    ok("🔴 BTC 级价位 weight=0.1 ⇒ 成交（不是被取整成 0/1 手）", len(tr2) == 1,
+       [(t.get("symbol"), t.get("size")) for t in tr2])
+    if tr2:
+        sz = float(tr2[0]["size"])
+        nt = sz * float(tr2[0]["price"])
+        ok("🔴 数量是**小数**（0 < size < 1 ⇒ 未被整手/整数取整）", 0.0 < sz < 1.0, sz)
+        ok("名义额 ≈ 权益×10% = 10,000", abs(nt - 10_000.0) < 20.0, round(nt, 2))
+
+
+def _cols_of(p: Path) -> list:
+    import duckdb
+    con = duckdb.connect()
+    try:
+        return [r[0] for r in con.execute(
+            f"DESCRIBE SELECT * FROM read_parquet('{Path(p).as_posix()}')").fetchall()]
+    finally:
+        con.close()
+
+
 def _flip_two_legs() -> None:
     """信号 [1,1,-1,-1]（含一次 1→-1 反手）⇒ SQL 路径必须同时给出：
 
@@ -338,10 +439,11 @@ def _derived_cols() -> None:
         # ---- 5c.5 前视判据（信号层：跑真策略的决策序列）----
         from strategy import run_to_parquet  # noqa: PLC0415
         from strategy.loader import load as _load  # noqa: PLC0415
-        # ⚠️ 2026-10-20：它因 funding 表覆盖不足跑不进统一窗口，已归档到 `_retired/`
-        # （老板令「把跑不通的删掉」）。**本用例仍用它**：前视判据要的策略必须对
-        # "扰动未来 bar"敏感 —— 试过 `crypto_b2_reversal`，负对照失效（扰动后决策无变化，
-        # 1644 vs 1644），说明它不适合当这条判据的样本。归档路径 + 短窗口 = 与原行为一致。
+        # ⚠️ 2026-10-20 归档到 `_retired/`；2026-10-22 曾短暂恢复现役，**同日再次归档**
+        # （老板令「不要留」—— 按当前 CONFIG 全池口径实测 −95.74%，不合格）。
+        # **本用例仍用它**：前视判据要的策略必须对"扰动未来 funding"敏感 —— 试过
+        # `crypto_b2_reversal`，负对照失效（扰动后决策无变化，1644 vs 1644），说明它不适合
+        # 当这条判据的样本。短窗口用法与归档期完全一致（只改路径，不改判据）。
         strat_real = _load(
             r"E:\A-data\apps\strategy\examples\crypto\_retired\crypto_funding_short.py")
         dec_a = TMP / "dec_pert_a.parquet"
@@ -463,6 +565,9 @@ def main() -> int:
                    _Strat(period=["2024-01-01", "20241231"], universe=["crypto:BTCUSDT"]),
                    TMP, freq="1h"),
                "8 位日期")
+
+    print("== 5a. 契约 v7：加密引擎吃 weight 列（DEF-20261022-02 ③）==")
+    _weight_protocol()
 
     if not CRYPTO_CATALOG.exists():
         # 2026-10-21（D2）：原为 `== 6/7 SKIP：ducklake_crypto 不存在 ==` + `return 0`

@@ -1,4 +1,4 @@
-# `_retired/` —— 归档的加密策略（2026-10-20）
+# `_retired/` —— 归档的加密策略（2026-10-20 建立，11 个；2026-10-22 曾恢复 1 个、同日再次归档 ⇒ 仍 11 个）
 
 老板 2026-10-20 指示「把跑不通的删掉」。这里保留的是**归档副本**（不是硬删），
 目的有二：① 可追溯（git 历史 + 文件都在）；② 符合「不自动删、保留作反面证据」的既定口径。
@@ -11,13 +11,21 @@
 | `crypto_scalp_bracket_wide_5m` | 内存上限：决策涉及 1707 万行 bar > 1500 万 |
 | `crypto_funding_carry_1h` | funding 表覆盖不足（`funding` 指向工作区临时 parquet） |
 | `crypto_funding_neutral` | funding 表覆盖不足（universe 含 2024 后才上市标的） |
-| `crypto_funding_short` | 同上 |
+| `crypto_funding_short` | 🔴 **池前视**（2026-10-22 查实）：显式 193 只池 **+95.67% / 夏普 1.4718**，换当前 CONFIG 全池 528 只同窗口 **−95.74% / −1.9549 / MDD 97.36%** ⇒ 归档根因「funding 覆盖不足」只是表象 |
 | `crypto_scalp_bracket_5m` | funding 表覆盖不足（指向工作区临时 parquet） |
 | `crypto_scalp_dip_bounce` | funding 表覆盖不足 |
 | `crypto_scalp_dual_lev_1m` | funding 表覆盖不足 |
 | `crypto_scalp_dual_lev_5m` | funding 表覆盖不足 |
 | `crypto_short_vol15m` | funding 表覆盖不足（指向工作区临时 parquet）**⚠️ 见下** |
 | `crypto_rev_dual_5m` | **跑 20 分钟超时**（5m × 6 标的 × 20 个月；原因未查明） |
+
+## 🔁 曾恢复、已再次归档（2026-10-22 同日）
+
+| 策略 | 过程 | 结论 |
+|:--|:--|:--|
+| `crypto_funding_short` | 10-22 老板令**恢复现役** → 现场按当前 CONFIG 全池重跑 ⇒ **−95.74% / 夏普 −1.9549 / MDD 97.36%**（vs 显式 193 只池 +95.67%）→ 老板裁定「**不要留**」→ **同日 `git mv` 归档** | 「三项全过」是**池前视**的产物；`tests/test_crypto.py` 的前视判据路径已随之改回本目录（只改路径、不改判据），复跑 **PASS=95 / FAIL=0** |
+
+（原「已恢复现役」表已作废，保留于 git 历史。）
 
 ## ⚠️ `crypto_short_vol15m` 的特殊性
 

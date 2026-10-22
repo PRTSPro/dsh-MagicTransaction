@@ -142,6 +142,65 @@ def main() -> int:
     ok("B2 发射口不再 `or 3`（修前会把 None 变回 \"3\"）",
        "\"defer_max\") or 3" not in src2, "发射口仍在使用 or 3")
 
+    # ---------------- DEF-20261022-08：输入并发写检测（inputs_dirty） ----------------
+    # 判据：① 块形状（dirty / verified / snapshot 三态可区分）；② 探测真做成了才能说"干净"；
+    #       ③ 产物侧只**新增**两个键，报告顶部有 dirty 告警（且 false 时不出现）。
+    from strategy.pipeline import _inputs_block
+    _b0 = {"lake": "crypto", "snapshot_id": 100, "error": None, "probe": "ducklake_snapshot"}
+    _b1 = {"lake": "crypto", "snapshot_id": 100, "error": None, "probe": "ducklake_snapshot"}
+    _b2 = {"lake": "crypto", "snapshot_id": 104, "error": None, "probe": "ducklake_snapshot"}
+    _bars_meta = {"rows": 10, "sha256": "abc", "time_min": "a", "time_max": "b"}
+    _clean = _inputs_block(_b0, _b1, _bars_meta, None)
+    _dirty = _inputs_block(_b0, _b2, _bars_meta, {"rows": 3, "sha256": "def"})
+    ok("① 无写入（前后快照号相同）⇒ dirty=false + verified=true",
+       _clean["dirty"] is False and _clean["verified"] is True, _clean)
+    ok("① 窗口内有提交（快照号变了）⇒ dirty=true（验收②）",
+       _dirty["dirty"] is True and _dirty["snapshot_before"] == 100
+       and _dirty["snapshot_after"] == 104, _dirty)
+    ok("① 输入指纹落块（bars sha/rows；funding 有则带上）",
+       _clean["bars"]["sha256"] == "abc" and _dirty["funding"]["sha256"] == "def", _clean["bars"])
+    _none = _inputs_block({"lake": None, "snapshot_id": None, "error": None, "probe": "none"},
+                          {"lake": None, "snapshot_id": None, "error": None, "probe": "none"},
+                          None, None)
+    ok("① 探测没做成 ⇒ dirty=false 但 **verified=false**（「没做」与「干净」可区分）",
+       _none["dirty"] is False and _none["verified"] is False, _none)
+    # 真 lake 探测：crypto 库可读（本机在役）⇒ 返回 int 快照号
+    from strategy.pipeline import _lake_snapshot
+    _live = _lake_snapshot("crypto")
+    ok("① 真探测：crypto lake 的快照号可读（O(1) 查 catalog.db）",
+       isinstance(_live.get("snapshot_id"), int) and _live.get("probe") == "ducklake_snapshot", _live)
+    ok("① 无 lake 的域（ETF/显式快照）⇒ probe=none 且不报错",
+       _lake_snapshot(None)["probe"] == "none" and _lake_snapshot(None)["error"] is None)
+
+    # ---------------- 产物侧：只新增字段 + 报告 dirty 告警 ----------------
+    _wf = work / "inputs_art"
+    _wf.mkdir(parents=True, exist_ok=True)
+    _sf = work / "s_inp.py"
+    _sf.write_text("CONFIG={}\n", encoding="utf-8")
+    _res0 = {"perf": {"total_return": 0.01, "annualized": 0.01, "max_drawdown": 0.01,
+                      "sharpe": 0.5, "annual_days": 244.0, "obs": 2},
+             "stats": {"trades": 1}, "trades_all": [], "rejects": [],
+             "equity": [["2024-01-02", 100.0], ["2024-01-03", 101.0]], "decisions": None}
+    _kw = dict(strategy_path=str(_sf), out_dir=str(_wf), report_root=str(_wf),
+               start="20240102", end="20240103", mode="full", capital=1e5,
+               fill_mode="next_open")
+    _rd_clean = reports.write_run_artifacts(_res0, strategy_name="t_inp_clean", **_kw)
+    _rd_dirty = reports.write_run_artifacts(
+        {**_res0, "inputs_dirty": True, "inputs": _dirty}, strategy_name="t_inp_dirty", **_kw)
+    _m_clean = json.loads((Path(_rd_clean) / "metrics.json").read_text(encoding="utf-8"))
+    _m_dirty = json.loads((Path(_rd_dirty) / "metrics.json").read_text(encoding="utf-8"))
+    ok("③ metrics 只新增 inputs / inputs_dirty 两个顶层键（其余逐位相同）",
+       set(_m_dirty) - set(_m_clean) == {"inputs", "inputs_dirty"}
+       and {k: v for k, v in _m_dirty.items() if k not in ("inputs", "inputs_dirty", "run")}
+       == {k: v for k, v in _m_clean.items() if k not in ("inputs", "inputs_dirty", "run")},
+       sorted(set(_m_dirty) ^ set(_m_clean)))
+    _rep_clean = (Path(_rd_clean) / "report.md").read_text(encoding="utf-8")
+    _rep_dirty = (Path(_rd_dirty) / "report.md").read_text(encoding="utf-8")
+    ok("③ dirty=true ⇒ report.md 顶部告警（绩效表之前）",
+       "输入在跑动期间被写过" in _rep_dirty
+       and _rep_dirty.index("输入在跑动期间被写过") < _rep_dirty.index("## 绩效摘要"), _rep_dirty[:200])
+    ok("③ 对照：dirty=false ⇒ 不出现告警", "输入在跑动期间被写过" not in _rep_clean, "出现了告警")
+
     print(f"\n结果：PASS={PASS} FAIL={FAIL} SKIP=0")
     return 0 if FAIL == 0 else 1
 

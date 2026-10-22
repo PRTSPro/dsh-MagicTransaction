@@ -47,6 +47,41 @@ for _s in (sys.stdout, sys.stderr):
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
+
+def _safe_tmp_root() -> str:
+    """给**子套件**钉临时根：一律 `<仓根>\\_state\\tmp`（2026-10-22）。
+
+    两个实测理由（缺一条都不行）：
+    ① 本机受限会话下 `%TEMP%` 不可写 ⇒ CPython `tempfile` 候选表最后一项是 **cwd**
+       （stdlib 原话 "As a last resort, the current directory."）⇒ 套件 `mkdtemp()` 把
+       临时目录建进仓根（实测 `mg_scale_*` 7 个 / `tmp*` 6 个，2026-10-20~22）；
+    ② 更要紧的：**本机由本进程拉起的子进程（Rust `strategy.exe`）在 `%TEMP%` 下建子目录会被
+       拒**（实测 `RuntimeError: 回测失败 error: 创建状态目录失败
+       C:\\Users\\…\\Temp\\tmpXXXX\\manage_state: 拒绝访问 (os error 5)`）——
+       即父进程能写 %TEMP%、子进程不能 ⇒ 只探"父进程可写"是不够的。
+       实测对照：TMP 指 `_state\\tmp` 后 `test_manage` **52/52 PASS**。
+    所以这里**无条件**钉到仓内兜底区（不在扫描面、不进备份），不做"系统临时盘可用就放行"的条件分支。
+    """
+    root = Path(HERE).resolve().parents[2]          # HERE=…\apps\strategy\tests ⇒ parents[2]=E:\A-data
+    d = root / "_state" / "tmp"
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        (d / f".w_probe_{os.getpid()}").write_bytes(b"x")
+        (d / f".w_probe_{os.getpid()}").unlink()
+        return str(d)
+    except OSError:
+        import tempfile as _tf
+
+        return _tf.gettempdir()
+
+
+_TMP_ENV = {k: _safe_tmp_root() for k in ("TMP", "TEMP", "TMPDIR")}
+#: 本进程也钉（`tempfile` 一旦把 cwd 缓存进 `tempdir` 就改不回来了）
+import tempfile as _tf_mod  # noqa: E402
+
+_tf_mod.tempdir = _TMP_ENV["TMP"]
+
+
 #: 套件往 tests/ 里漏的临时目录前缀（2026-10-20 实测四族；见 main() 里的清理段）
 _TMP_PREFIXES = ("_adata_", "mg_scale_", "strat_snap_", "tmp")
 #: 已退役的**固定名**测试产物（D8，2026-10-21）：套件已改用 `_adata_*` 唯一名，
@@ -117,6 +152,12 @@ SUITES = [
      "成本压力测试（run 元数据/场景表/编排/判读/产物/CLI 契约）"),
     ("sweep", "test_sweep.py",
      "参数寻优（spec 校验/网格/平坦区符号回归/类别与布尔/编排/OOS 只验证/CLI 契约）"),
+    # 🔴 2026-10-22（缺陷单 DEF-20261022-08）：`test_artifact_contract.py` 是 2026-10-21 审查
+    # B2/B3/B7/B8 的产物契约套件，但**一直没登记进 SUITES** ⇒ 那 22 例从来没在门禁里跑过
+    # （本仓栽过四次的「判据没人跑」同款）。本轮把输入并发写检测（`inputs_dirty`）也放进该套件，
+    # 顺手把它接上触发点：现在删掉 `_inputs_block`/报告告警 都会让门禁红。
+    ("artifact_contract", "test_artifact_contract.py",
+     "产物契约（B2/B3/B7/B8 + **输入并发写 inputs_dirty**：块形状/verified 三态/只新增键/报告告警）"),
     # 2026-10-15：D7 DuckDB 溢写堆积（上一会话实测一次回测在 apps\.tmp 堆 47.5GB）。
     # 判据：策略执行连接必须显式设 temp_directory/memory_limit/threads（与 sources.py 六处同口径）、
     # 溢写必须落在**指定目录**（真的触发一次溢写再看）、仓库内 apps\.tmp 新增 = 0。
@@ -161,6 +202,34 @@ SUITES = [
     # 且 test_manage.py:320 的注释与 :329 的断言相反）。
     ("layers", "test_layers.py",
      "跨层透传面（weight/risk/step ⇒ 产物列 ≡ 引擎实收列）+ 两遍 manage 达上限未收敛"),
+    # ================= 2026-10-22 缺陷单 DEF-20261022-01 / -04 的两条钉子（dev-crypto-data）=====
+    # 两条都是「装配层**静默**错」的形状：数据看着正常、判据全绿、结果不可用。
+    # 夹具自建（临时候 DuckLake + 合成 bars），**不连真库**、秒级；真库那两批假行已被清，
+    # 用真库测只会**恒绿**（假绿）—— 所以这里刻意不依赖真库。
+    ("crypto_zero_vol", "test_crypto_sources_zero_vol.py",
+     "加密 bars 零量持平 bar 闸门（DEF-20261022-01：1d 剔除 + meta 记数；负对照：1m 一根不删）"),
+    ("crypto_warmup", "test_crypto_sources_warmup.py",
+     "加密 bars 预热前伸（DEF-20261022-04：声明解析 fail-closed / 365 日参考窗有值 / age_bars 不变）"
+     " + D5（DEF-20261022-17：策略 SQL 长窗 > 前伸 ⇒ meta 点名短窗估计）"),
+    # ================= 2026-10-22 缺陷清理轮（defects-dev）的两条钉子 ====================
+    # D1/D2（DEF-20261022-11/-12）：两遍管线的**锚点 fail-closed** —— 目标权重型 manage 在
+    # 幻想锚点（capital=1e9）下算错仓位、状态反馈型 manage 在 prev 下结构上不收敛，两条都曾
+    # 以 rc=0 交付"看起来正常"的读数。判据带四处负对照（prev 不拒跑 / 只用 close() 的 manage
+    # 不拒跑 / 纯信号策略不拒跑 / 静态粗筛不认同名参数），避免把合法策略一起毙掉。
+    ("anchor_failclosed", "test_manage_anchor_failclosed.py",
+     "两遍管线锚点 fail-closed（D2 幻想权益拒绝跑 / D1 未收敛+状态反馈原语拒绝跑 / 三处负对照）"),
+    # D4（DEF-20261022-14）：策略在受限命名空间执行 ⇒ import 报错必须指路；外加 D5 的静态
+    # 底座（sql_window_need_bars 的 docstring/FOLLOWING 两条负对照）。不连库、秒级。
+    ("restricted_ns", "test_loader_restricted_ns.py",
+     "受限命名空间 import 报错指路（D4）+ 原语静态粗筛与 SQL 长窗扫描的负对照（D5 底座）"),
+    # DEF-20261022-22：预热前伸撞资金费覆盖守卫（新上市标的头缺 28h）⇒ **标的排除机制**。
+    # 判据带三处负对照（不声明不删任何标的 / 拼错不误伤标的集 / 清空拒跑），全用临时 DuckLake。
+    ("crypto_exclude", "test_crypto_exclude.py",
+     "加密标的排除（DEF-20261022-22：符号规则与 universe 同源 / 三档优先级 / meta 留痕 / 三处负对照）"),
+    # DEF-20261022-18：目标权重**日频再平衡**（opt-in）—— 端到端开/关两组对照 +
+    # 减仓成交 + 零拒单 + 死区。判据能变红：引擎退回"Δ≤0 拒单" ⇒ 两组逐字相同。
+    ("weight_rebalance", "test_weight_rebalance.py",
+     "目标权重双向（DEF-20261022-18：开/关成交笔数必须不同 / 减仓生效不被买回 / 零拒单 / 死区）"),
 ]
 
 
@@ -231,7 +300,8 @@ def main() -> int:
         r = subprocess.run([PY, path] + extra, capture_output=True, text=True,
                            encoding="utf-8", errors="replace", cwd=HERE,
                            # 子套件也钉 UTF-8：它们同样打印 `✓`/`⚠`（同上，防 GBK 假红）
-                           env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+                           # + 临时根（2026-10-22）：套件的 mkdtemp 不许落仓根
+                           env={**os.environ, "PYTHONIOENCODING": "utf-8", **_TMP_ENV})
         el = time.time() - t0
         out = (r.stdout or "") + (r.stderr or "")
         sm = _summary_of(out)

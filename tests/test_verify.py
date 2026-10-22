@@ -305,6 +305,85 @@ def main() -> int:
         ok("run 目录不存在 ⇒ rc=2 + bad_args",
            rc11 == 2 and json.loads(out11)["error"]["code"] == "bad_args", out11[:160])
 
+    # ---------------------------------------------------------------- [repro]
+    # 🔴 DEF-20261022-07（2026-10-22，medium）：`decisions_final.parquet` 的 **sha256 不能作
+    # 回归判据** —— 同代码同输入两跑，frac 列差 1433 行 / 最大 7.105e-15（≈1 ULP），两个文件
+    # sha 不同（而 bars_source.sha256 完全相同）。任何"比 decisions sha"的对拍都会结构性假红。
+    # 判据（本段）：① 同代码同输入的"另一跑"（frac 差 1 ULP）⇒ repro PASS 而 sha **不同**；
+    # ② 人为改一条决策（frac +1e-6）⇒ repro FAIL（**不是恒绿**）；③ CLI rc 与人读视图。
+    # ⚠️ 本段进 test_verify.py（而不是只留在 `verify --self-test`）：后者**不在门禁触发点**上
+    #    （run_all 只跑本套件），"自检没人跑"是本仓栽过四次的坑。
+    print("[repro] 决策等价判据（DEF-20261022-07：FP 抖动下 sha 假红、真改动要红）")
+    import duckdb as _dq
+    import pandas as _pd
+
+    def _wdec(p: str, rows: list) -> str:
+        _c = _dq.connect()
+        try:
+            _c.register("d", _pd.DataFrame(rows, columns=["ts_code", "time", "action",
+                                                          "qty", "note", "frac"]))
+            _c.execute(f"COPY (SELECT * FROM d) TO '{p}' (FORMAT PARQUET)")
+        finally:
+            _c.close()
+        return p
+
+    with tempfile.TemporaryDirectory() as td:
+        _base = [("BTCUSDT", "2024-02-01 00:00:00", "buy", None, "sig:open", 0.5),
+                 ("BTCUSDT", "2024-02-02 00:00:00", "sell", None, "sig:close", 0.5),
+                 ("ETHUSDT", "2024-02-01 00:00:00", "buy", None, "sig:open", 0.25)]
+        _ra, _rb, _rc = (os.path.join(td, n) for n in ("a.parquet", "b.parquet", "c.parquet"))
+        _wdec(_ra, _base)
+        # ① 另一跑：结构全等，frac 差 1 ULP（实测形态）
+        _wdec(_rb, [(_c0, _t0, _a0, _q0, _n0,
+                     (_f0 if i != 1 else _f0 + 7.105427357601002e-15))
+                    for i, (_c0, _t0, _a0, _q0, _n0, _f0) in enumerate(_base)])
+        _r1 = V.repro(_ra, _rb)
+        ok("① 同代码同输入两跑（frac 差 1 ULP）⇒ repro PASS", _r1["verdict"] == "pass", str(_r1["frac"]))
+        ok("① 同一对文件 sha256 **不同**（证明 sha 判据抓不到 FP 抖动）",
+           _r1["sha256"]["equal"] is False, _r1["sha256"]["equal"])
+        ok("① 如实报出原始逐位差异行数与量级（判读用，不进判据）",
+           _r1["frac"]["raw_diff_rows"] == 1 and 0 < _r1["frac"]["max_abs_diff"] < 1e-12, _r1["frac"])
+        # ② 人为改一条决策 ⇒ FAIL
+        _wdec(_rc, [_base[0], _base[1], ("ETHUSDT", "2024-02-01 00:00:00", "buy", None,
+                                         "sig:open", 0.25 + 1e-6)])
+        _r2 = V.repro(_ra, _rc)
+        ok("② 改一条 frac（+1e-6）⇒ repro FAIL（不是恒绿）",
+           _r2["verdict"] == "fail" and _r2["frac"]["equal"] is False
+           and abs(_r2["frac"]["max_abs_diff"] - 1e-6) < 1e-12, _r2["frac"])
+        # ②b 改一条 qty（结构列）⇒ FAIL
+        _rd2 = os.path.join(td, "d.parquet")
+        _wdec(_rd2, [(_base[0][0], _base[0][1], _base[0][2], 100, "sig:open", 0.5)] + _base[1:])
+        _r3 = V.repro(_ra, _rd2)
+        ok("②b 改一条 qty ⇒ FAIL（结构多重集不等）",
+           _r3["verdict"] == "fail" and _r3["structure"]["only_in_a"] == 1
+           and _r3["structure"]["only_in_b"] == 1, _r3["structure"])
+        # ③ CLI：PASS→rc0 / FAIL→rc1 / 缺参数→rc2 / envelope 与人读
+        rc_a, out_a = _cli(["verify", "repro", "--run-a", _ra, "--run-b", _rb, "--json"])
+        env_a = json.loads(out_a)
+        ok("③ CLI repro PASS ⇒ rc=0 + envelope + kind=repro",
+           rc_a == 0 and env_a["schema"] == 1 and env_a["ok"]
+           and env_a["data"]["verdict"] == "pass" and env_a["data"]["kind"] == "repro", out_a[:160])
+        rc_b, out_b = _cli(["verify", "repro", "--run-a", _ra, "--run-b", _rc, "--json"])
+        ok("③ CLI repro FAIL ⇒ rc=1（--json 与人读同码，CI 可分流）",
+           rc_b == 1 and json.loads(out_b)["data"]["verdict"] == "fail", (rc_b, out_b[:120]))
+        rc_c, out_c = _cli(["verify", "repro", "--run-a", _ra, "--run-b", _rb])
+        ok("③ 人读视图含判据与 sha 对照（「sha 不同」不再等于「行为变了」）",
+           rc_c == 0 and "结构多重集" in out_c and "sha256" in out_c and "PASS" in out_c, out_c[:240])
+        rc_d, _ = _cli(["verify", "repro", "--run-a", _ra, "--json"])
+        ok("③ 缺 --run-b ⇒ rc=2", rc_d == 2, rc_d)
+        rc_e, out_e = _cli(["verify", "repro", "--run-a", os.path.join(td, "nope"),
+                            "--run-b", _rb, "--json"])
+        ok("③ 路径不存在 ⇒ rc=2 + bad_args（不是 rc=3）",
+           rc_e == 2 and json.loads(out_e)["error"]["code"] == "bad_args", out_e[:160])
+        # ④ run 目录形态（给目录 = 取 decisions_final.parquet）
+        _d1, _d2 = os.path.join(td, "runA"), os.path.join(td, "runB")
+        os.makedirs(_d1, exist_ok=True)
+        os.makedirs(_d2, exist_ok=True)
+        _wdec(os.path.join(_d1, "decisions_final.parquet"), _base)
+        _wdec(os.path.join(_d2, "decisions_final.parquet"), _base)
+        ok("④ 给 run 目录也对（自动取 decisions_final.parquet）",
+           V.repro(_d1, _d2)["verdict"] == "pass")
+
     print("[7] 真实 run 交叉核对（产物区必须有带成交的 run —— 缺则 FAIL，D2 口径）")
     # 2026-10-21（D2）：原实现是 `if cand: … else: print("[SKIP] 产物区无带成交的 run")`
     # + 外层 `except Exception: print("[SKIP] 真实 run 核对跳过：…")`

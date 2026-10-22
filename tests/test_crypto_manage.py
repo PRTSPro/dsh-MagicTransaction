@@ -417,6 +417,245 @@ with tempfile.TemporaryDirectory() as td:
     ok("A 股路径：输出不含 reduce_only（schema 不变）",
        "reduce_only" not in out_a.columns, list(out_a.columns))
 
+# ---------------------------------------------------------------- ⑦ 契约 v7
+print("\n== ⑦ 契约 v7（DEF-20261022-03）：target_weight / target_notional / reduce / exit_scale ==")
+# 缺口（缺陷单 §1）：整数 qty 遇到 BTC（一手 ≈ 6 万美元）会把 target_weight=0.1（≈1 万美元）
+# **取整成 0 手 ⇒ 静默不动**；`entry_scale` 只缩开仓、对已持仓无效。
+# 判据：这些原语发出的决策必须带 `weight` / `close_frac` / `leverage`（**小数能力**的载体），
+# 而不是被取整成整数股数；且**不用的策略**输出的列/schema 与改动前逐位一致。
+
+_EMPTY_POS = pd.DataFrame({c: [] for c in
+                          ["symbol", "time", "date", "size", "direction", "entry_price",
+                           "entry_time", "leverage", "margin", "mark_price", "unrealized"]})
+_EMPTY_TR = pd.DataFrame({c: [] for c in
+                         ["decision_time", "symbol", "time", "date", "action", "side", "size",
+                          "price", "notional", "fee", "pnl", "note"]})
+_BASE_COLS = ["ts_code", "time", "action", "qty", "frac", "note", "step", "reduce_only"]
+
+
+def _mk_flat_state(dirp: Path, equity: float = 100_000.0) -> Path:
+    """空仓状态（权益 10 万；BTC 价位不写在状态里 —— 引擎按 bars 价定仓）。"""
+    eq = pd.DataFrame([{"date": "2026-10-01", "cash": equity, "equity": equity,
+                        "margin_used": 0.0, "unrealized": 0.0}])
+    return _mk_state(dirp, positions=_EMPTY_POS, equity=eq, trades=_EMPTY_TR)
+
+
+with tempfile.TemporaryDirectory() as td:
+    c = _ctx(_mk_flat_state(Path(td) / "flat"))
+    ok("equity_now = 日级权益（10 万）", abs(c.equity_now() - 100_000.0) < 1e-9, c.equity_now())
+    c.target_weight("BTCUSDT", 0.1, reason="等权 10%")
+    d0 = c._decisions[-1]
+    ok("🔴 target_weight(0.1) 发的是 **weight=0.1**（不是被取整成 0/1 手）",
+       d0.get("weight") is not None and abs(d0["weight"] - 0.1) < 1e-12, d0)
+    ok("target_weight 不带 qty / frac（小数能力走 weight 列）",
+       d0["qty"] is None and d0["frac"] is None, d0)
+    ok("target_weight 正数 = 做多（action=buy）", d0["action"] == "buy", d0)
+
+with tempfile.TemporaryDirectory() as td:
+    c = _ctx(_mk_flat_state(Path(td) / "flat2"))
+    c.target_notional("BTCUSDT", 10_000.0)
+    d0 = c._decisions[-1]
+    ok("target_notional(10_000) ⇒ weight = 名义额 / 权益 = 0.1",
+       abs(d0["weight"] - 0.1) < 1e-12, d0)
+    c.target_notional("ETHUSDT", -25_000.0)
+    d1 = c._decisions[-1]
+    ok("target_notional 负数 = 目标做空（action=sell + weight=0.25）",
+       d1["action"] == "sell" and abs(d1["weight"] - 0.25) < 1e-12, d1)
+    expect_bad("target_notional 超过权益 ⇒ fail-closed（不隐式加杠杆）",
+               lambda: c.target_notional("BTCUSDT", 200_000.0), "不允许隐式杠杆")
+    expect_bad("target_weight 越界 ⇒ fail-closed",
+               lambda: c.target_weight("BTCUSDT", 1.5), "须在 [-1,1]")
+
+with tempfile.TemporaryDirectory() as td:
+    c = _ctx(_mk_state(Path(td) / "held"))       # 持多 0.5（mark 90）
+    c.target_weight("BTCUSDT", 0.0)
+    ok("target_weight(0) 持多 ⇒ 平仓（sell + reduce_only）",
+       c._decisions[-1]["action"] == "sell"
+       and c._decisions[-1]["reduce_only"] is True, c._decisions[-1])
+
+with tempfile.TemporaryDirectory() as td:
+    c = _ctx(_mk_state(Path(td) / "red"))        # 持多
+    c.reduce("BTCUSDT", 0.25, reason="月度削峰")
+    d0 = c._decisions[-1]
+    ok("🔴 reduce ⇒ close_frac=0.25（部分平仓，不是全平）",
+       d0.get("close_frac") is not None and abs(d0["close_frac"] - 0.25) < 1e-12, d0)
+    ok("reduce 走平仓路径（action=sell + reduce_only=True）",
+       d0["action"] == "sell" and d0["reduce_only"] is True, d0)
+    expect_bad("reduce 未持有 ⇒ fail-closed", lambda: c.reduce("ETHUSDT", 0.5), "只对已持仓有意义")
+    expect_bad("reduce frac 越界 ⇒ fail-closed", lambda: c.reduce("BTCUSDT", 1.5), "须在 (0,1]")
+
+with tempfile.TemporaryDirectory() as td:
+    pos_s = pd.DataFrame([{
+        "symbol": "BTCUSDT", "time": "2026-10-01 00:00:00", "date": "2026-10-01",
+        "size": 0.5, "direction": "short", "entry_price": 100.0,
+        "entry_time": "2026-09-30 00:00:00", "leverage": 2.0, "margin": 25.0,
+        "mark_price": 110.0, "unrealized": -5.0}])
+    c = _ctx(_mk_state(Path(td) / "reds", positions=pos_s))
+    c.reduce_all(0.5, reason="组合削峰")
+    ok("reduce_all 持空 ⇒ buy 平空 + close_frac=0.5",
+       c._decisions[-1]["action"] == "buy"
+       and abs(c._decisions[-1]["close_frac"] - 0.5) < 1e-12, c._decisions[-1])
+
+with tempfile.TemporaryDirectory() as td:
+    c = _ctx(_mk_flat_state(Path(td) / "lev"))
+    c.open("BTCUSDT", "long", frac=0.2, leverage=2.0)
+    ok("open(leverage=2) ⇒ 决策带 leverage=2（每笔杠杆）",
+       c._decisions[-1].get("leverage") == 2.0, c._decisions[-1])
+    expect_bad("leverage 越界 ⇒ fail-closed",
+               lambda: c.open("BTCUSDT", "long", frac=0.1, leverage=1000.0), "须在 [1,125]")
+    expect_bad("exit_scale factor 越界 ⇒ fail-closed",
+               lambda: c.exit_scale("2026-10-01", None, 1.5), "须在 (0,1]")
+
+# ⑦b merge：新列只在**真的用到**时才出现（A 股 schema 不变）
+print("\n== ⑦b merge 条件透传：weight / leverage / close_frac（缺省不加列）==")
+_ENTRIES = pd.DataFrame([
+    {"ts_code": "ETHUSDT", "time": "2026-09-30 00:00:00", "action": "buy",
+     "qty": None, "frac": 0.1, "note": "sig:open"}])
+with tempfile.TemporaryDirectory() as td:
+    c = _ctx(_mk_flat_state(Path(td) / "mw"))
+    c.target_weight("BTCUSDT", 0.1)
+    mgr = _Mgr(pd.DataFrame(c._decisions, columns=_BASE_COLS + ["weight"]))
+    out = merge(_ENTRIES, mgr)
+    ok("manage 侧产 weight ⇒ merge 输出**含** weight 列",
+       "weight" in out.columns, list(out.columns))
+    if "weight" in out.columns:
+        row = out.loc[out["ts_code"] == "BTCUSDT"]
+        ok("manage 行的 weight 值被保留（修前被无条件置 NA）",
+           abs(float(row["weight"].iloc[0]) - 0.1) < 1e-12, out.to_dict("records"))
+        ok("entries 行的 weight 为 NA（没给 ⇒ 引擎按缺省口径）",
+           out.loc[out["ts_code"] == "ETHUSDT", "weight"].isna().all(), out.to_dict("records"))
+
+    # 两侧都不带新列 ⇒ 列集合与改动前**逐位一致**
+    mgr_a = _Mgr(pd.DataFrame([
+        {"ts_code": "BTCUSDT", "time": "2026-10-01 00:00:00", "action": "sell",
+         "qty": None, "frac": None, "note": "a"}],
+        columns=["ts_code", "time", "action", "qty", "frac", "note"]))
+    out_a = merge(_ENTRIES, mgr_a)
+    ok("A 股式（无 weight/leverage/close_frac）⇒ 输出列与改动前一致",
+       list(out_a.columns) == ["ts_code", "time", "action", "qty", "frac", "note"],
+       list(out_a.columns))
+
+    # leverage / close_frac 同上：有则加列
+    mgr_l = _Mgr(pd.DataFrame([
+        {"ts_code": "BTCUSDT", "time": "2026-10-01 00:00:00", "action": "buy",
+         "qty": None, "frac": None, "note": "lev", "leverage": 2.0, "close_frac": None}],
+        columns=["ts_code", "time", "action", "qty", "frac", "note", "leverage", "close_frac"]))
+    out_l = merge(_ENTRIES, mgr_l)
+    ok("leverage / close_frac 条件透传（有则加列）",
+       "leverage" in out_l.columns and "close_frac" in out_l.columns, list(out_l.columns))
+
+# ⑦c exit_scale：窗口内的**平仓**行按 factor 缩，开仓行不动
+print("\n== ⑦c exit_scale：缩已持仓（只作用在 reduce_only 行）==")
+with tempfile.TemporaryDirectory() as td:
+    c = _ctx(_mk_state(Path(td) / "xs"))         # 持多
+    c.exit_scale("2026-10-01", "2026-10-01 23:59:59", 0.6)
+    xs = c._exit_scales
+    ok("exit_scale 登记规则（factor=0.6）", len(xs) == 1 and xs[0]["factor"] == 0.6, xs)
+
+    mgr = _Mgr(pd.DataFrame([
+        # 窗口内的**平仓**行（reduce_only）⇒ 应被置 close_frac=0.6
+        {"ts_code": "BTCUSDT", "time": "2026-10-01 00:00:00", "action": "sell",
+         "qty": None, "frac": None, "note": "清仓", "reduce_only": True},
+        # 窗口内的**开仓**行 ⇒ 不得被动（否则"缩仓"变成"缩开仓"，语义相反）
+        {"ts_code": "ETHUSDT", "time": "2026-10-01 00:00:00", "action": "buy",
+         "qty": None, "frac": None, "note": "开仓", "reduce_only": False},
+    ], columns=["ts_code", "time", "action", "qty", "frac", "note", "reduce_only"]))
+    mgr.exit_scales = xs
+    out = merge(_ENTRIES, mgr)
+    ok("merge 输出含 close_frac 列（exit_scale 触发）", "close_frac" in out.columns,
+       list(out.columns))
+    if "close_frac" in out.columns:
+        r_sell = out.loc[out["action"] == "sell"]
+        r_buy = out.loc[out["ts_code"] == "ETHUSDT"]
+        ok("🔴 平仓行 close_frac = 0.6（全平被缩成 60%）",
+           abs(float(r_sell["close_frac"].iloc[0]) - 0.6) < 1e-12, out.to_dict("records"))
+        ok("开仓行 close_frac 为 NA（不被误写）",
+           bool(r_buy["close_frac"].isna().all()), out.to_dict("records"))
+
+    # 无 exit_scales ⇒ 不产生该列（逐字节不变的那一支）
+    mgr2 = _Mgr(pd.DataFrame([
+        {"ts_code": "BTCUSDT", "time": "2026-10-01 00:00:00", "action": "sell",
+         "qty": None, "frac": None, "note": "清仓", "reduce_only": True}],
+        columns=["ts_code", "time", "action", "qty", "frac", "note", "reduce_only"]))
+    out2 = merge(_ENTRIES, mgr2)
+    ok("无 exit_scale ⇒ 不产生 close_frac 列（schema 不变）",
+       "close_frac" not in out2.columns, list(out2.columns))
+
+# ⑦d run_manage_crypto：新列**只在真的用到**时才是列（否则 decisions schema 变宽 ⇒ sha 会变）
+print("\n== ⑦d run_manage_crypto 条件列（不用的策略 schema 逐位不变）==")
+
+
+class _StratNoNew:
+    requires = {"fields": []}
+
+    @staticmethod
+    def manage(ctx):
+        return None
+
+
+class _StratUseNew:
+    requires = {"fields": []}
+
+    @staticmethod
+    def manage(ctx):
+        if ctx.pos("BTCUSDT") is not None:
+            ctx.reduce("BTCUSDT", 0.5)
+
+
+with tempfile.TemporaryDirectory() as td:
+    sd = _mk_state(Path(td) / "rmc")
+    r1 = run_manage_crypto(_StratNoNew(), sd, None)
+    ok("不产新字段 ⇒ decisions 列 = 8 列基线（schema 与改动前一致）",
+       list(r1.decisions.columns) == _BASE_COLS, list(r1.decisions.columns))
+    ok("exit_scales 缺省空（无损）", r1.exit_scales == [], r1.exit_scales)
+    r2 = run_manage_crypto(_StratUseNew(), sd, None)
+    ok("用了 reduce ⇒ decisions **多一列** close_frac",
+       "close_frac" in r2.decisions.columns and len(r2.decisions.columns) == 9,
+       list(r2.decisions.columns))
+    if "close_frac" in r2.decisions.columns:
+        ok("close_frac 值 = 0.5、reduce_only=True",
+           abs(float(r2.decisions["close_frac"].iloc[0]) - 0.5) < 1e-12
+           and bool(r2.decisions["reduce_only"].iloc[0]) is True,
+           r2.decisions.to_dict("records"))
+
+# ⑦e write_decisions：新列**条件落盘**（缺省时 parquet schema 与改动前一致）
+print("\n== ⑦e write_decisions：leverage / close_frac 条件落盘 ==")
+
+
+def _schema_of(p: Path) -> list:
+    import duckdb  # noqa: PLC0415
+    con = duckdb.connect()
+    try:
+        return [r[0] for r in con.execute(
+            f"DESCRIBE SELECT * FROM read_parquet('{p.as_posix()}')").fetchall()]
+    finally:
+        con.close()
+
+
+with tempfile.TemporaryDirectory() as td:
+    d = Path(td)
+    bars = d / "bars.parquet"
+    pd.DataFrame({"ts_code": ["BTCUSDT"], "time": pd.to_datetime(["2026-10-01"]),
+                  "open": [1.0], "high": [1.0], "low": [1.0], "close": [1.0],
+                  "vol": [1.0], "amount": [1.0]}).to_parquet(bars, index=False)
+    base = pd.DataFrame([{"ts_code": "BTCUSDT", "time": "2026-10-01", "action": "buy",
+                          "qty": None, "frac": 0.1, "note": ""}])
+    p0 = d / "d0.parquet"
+    write_decisions(base.copy(), bars, p0)
+    ok("基线 schema（无新列）逐位不变",
+       _schema_of(p0) == ["ts_code", "time", "action", "qty", "frac", "note"],
+       _schema_of(p0))
+    full = base.copy()
+    full["leverage"] = 2.0
+    full["close_frac"] = pd.NA
+    full["weight"] = 0.2
+    p1 = d / "d1.parquet"
+    write_decisions(full, bars, p1)
+    sch = _schema_of(p1)
+    ok("新列追加在末尾且顺序固定（weight → leverage → close_frac）",
+       sch == ["ts_code", "time", "action", "qty", "frac", "note",
+               "weight", "leverage", "close_frac"], sch)
+
 # ---------------------------------------------------------------- ⑥ 端到端
 print("\n== ⑥ 端到端：真跑一次加密两遍管线 ==")
 # 2026-10-21（D2）：原为两处 `print("  [SKIP] …")`（缺库 / 缺示例策略），既不计 FAIL 也不改

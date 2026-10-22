@@ -21,7 +21,7 @@ import pandas as pd
 
 from .ctx import SqlSignal, StrategyContext
 from .errors import BadArgs
-from .loader import LoadedStrategy
+from .loader import LoadedStrategy, restricted_ns_hint
 
 __all__ = ["run", "run_to_parquet"]
 
@@ -57,7 +57,8 @@ def run(
     except BadArgs:
         raise
     except Exception as e:
-        raise BadArgs(f"signals(ctx) 执行失败：{type(e).__name__}: {e}") from e
+        raise BadArgs(f"signals(ctx) 执行失败：{type(e).__name__}: {e}"
+                      + restricted_ns_hint(e)) from e
 
     sig = _normalize_signal(raw, ctx.row_count(), ctx, allow_short=allow_short)
 
@@ -72,7 +73,8 @@ def run(
         try:
             out = strategy.decide(ctx, sig_t)
         except Exception as e:
-            raise BadArgs(f"decide(ctx, sig) 执行失败：{type(e).__name__}: {e}") from e
+            raise BadArgs(f"decide(ctx, sig) 执行失败：{type(e).__name__}: {e}"
+                          + restricted_ns_hint(e)) from e
         if not isinstance(out, pd.DataFrame) or "action" not in out.columns:
             raise BadArgs("decide(ctx, sig) 须返回带 action 列的 DataFrame")
         out = out.reset_index(drop=True)
@@ -185,6 +187,7 @@ def run_to_parquet(
     *,
     allow_short: bool = False,
     tmp_dir: "str | os.PathLike | None" = None,
+    weight_rebalance: bool = False,
 ) -> dict:
     """全量链路（方案 §4：决策序列 = parquet）：信号 SQL + 边沿动作 + 输出，一条 DuckDB 语句完成。
 
@@ -195,6 +198,11 @@ def run_to_parquet(
     `tmp_dir`（2026-10-15 修 D7，**仅关键字**）：透传给 `StrategyContext` 的 DuckDB
     溢写目录。**调用侧应显式给**（pipeline 给的是 `<回测 out_dir>/tmp`，与
     `sources.py` 的 `<dest>/tmp` 同口径）——缺省链见 `ctx._resolve_tmp_dir`。
+
+    `weight_rebalance`（2026-10-23，DEF-20261022-18，**仅关键字、缺省 False**）：
+    目标权重**日频再平衡**。True 时带 `weight` 的行**每根 bar 都出一条决策**
+    （`note='wgt:rebalance'`，方向由 `signal` 给）；False 时仍只在信号边沿出决策
+    —— **缺省 False 是判据**：既有 run 的 decisions 逐行不变。
 
     要求：strategy.signals 必须返回 ctx.sql_signal(...) 声明的 SQL（输出
     ts_code/time/signal 三列）。返回 {path, rows, seconds}。
@@ -210,7 +218,8 @@ def run_to_parquet(
     except BadArgs:
         raise
     except Exception as e:
-        raise BadArgs(f"signals(ctx) 执行失败：{type(e).__name__}: {e}") from e
+        raise BadArgs(f"signals(ctx) 执行失败：{type(e).__name__}: {e}"
+                      + restricted_ns_hint(e)) from e
     if not isinstance(sig, SqlSignal):
         raise BadArgs(
             "run_to_parquet 要求 signals(ctx) 返回 ctx.sql_signal(...)（全量零中转）；"
@@ -238,7 +247,7 @@ def run_to_parquet(
     has_frac = "frac" in cols
     frac_col = "frac" if has_frac else "NULL::DOUBLE"   # nn CTE 里的取值（列名恒有）
     frac_sel = ", frac" if has_frac else ""             # 是否把该列**输出**到 decisions
-    # 🔴 可选 weight 列（契约 v6 / P4，2026-10-19）：信号 SQL 输出 `weight` 即直通 ——
+    # 🔴 **可选 `weight` 列**（契约 v6 / P4，2026-10-19）：信号 SQL 输出 `weight` 即直通 ——
     #    **目标权重**（该标的市值 / 当前权益；K 只等权写 1/K）。引擎按
     #    「权益×weight − 已有市值」补买 ⇒ 消除 `size_fraction` 逐笔顺序扣减造成的
     #    几何递减（实测 8 只组合 top1 权重 0.80）。
@@ -247,6 +256,33 @@ def run_to_parquet(
     has_weight = "weight" in cols
     weight_col = "weight" if has_weight else "NULL::DOUBLE"  # nn CTE 里的取值
     weight_sel = ", weight" if has_weight else ""            # 是否输出到 decisions
+    # 🔴 **目标权重日频再平衡**（DEF-20261022-18，2026-10-23，**opt-in**）：
+    #    `weight_rebalance=True` 时，凡是带 `weight` 的行**每根 bar 都出一条决策**
+    #    （不再只在信号边沿出）—— 否则"目标权重下移"永远没有决策去表达它。
+    #    · 方向由 `signal` 给（1=多 / -1=空），`weight>0` 才是有效目标；
+    #    · `weight` 为 NULL 或 0 的行**仍走原边沿逻辑**（平仓/保持靠信号边沿）；
+    #    · 需要 SQL 里真有 `weight` 列，否则这个开关没有载体 ⇒ fail-closed。
+    if weight_rebalance and not has_weight:
+        raise BadArgs(
+            "weight_rebalance=True 要求信号 SQL 输出 `weight` 列（目标市值/权益）—— "
+            "没有 weight 就没有「目标」，日频再平衡无从谈起")
+    _rb_where = ("weight IS NOT NULL AND weight > 0 AND signal <> 0 AND nxt IS NOT NULL"
+                 if weight_rebalance else "FALSE")
+    # 🔴 可选 `leverage` / `close_frac` 列（契约 v7，2026-10-22；缺陷单 DEF-20261022-03）：
+    #    · `leverage`  = **每笔杠杆**（加密域消费：这一笔用几倍；缺列 ⇒ 引擎回落全局
+    #      `--leverage`）—— 「多空各自不同杠杆」的载体（用全局杠杆替代会让强平从 5 次
+    #      爆到 32 次，见缺陷单 §4.2）；
+    #    · `close_frac`= **部分平仓比例**（平仓决策只平掉当前持仓的该比例；缺列 ⇒ 全平）
+    #      —— 「动态减仓/月度削峰」的载体（`entry_scale` 只缩开仓，缩不了已持仓）。
+    #    ⚠️ 与 frac/weight 同款：**缺列时不加该列**（不是恒填 NULL）⇒ 既有 run 的
+    #    decisions 文件**逐字节不变**（sha256 可核）；引擎 `input.rs` 对缺列自动
+    #    `NULL::DOUBLE AS leverage/close_frac`，两条路径行为一致。
+    has_lev = "leverage" in cols
+    lev_col = "leverage" if has_lev else "NULL::DOUBLE"
+    lev_sel = ", leverage" if has_lev else ""
+    has_cf = "close_frac" in cols
+    cf_col = "close_frac" if has_cf else "NULL::DOUBLE"
+    cf_sel = ", close_frac" if has_cf else ""
     # 🔴 allow_short（2026-10-03，加密域专属）：`_edges_to_actions` 的 SQL 同构版。
     #    值域 {-1,0,1} = 目标方向；**反手发两条同刻决策**（step=0 平旧 + reduce_only、
     #    step=1 开新）—— 与 `manage` 的 `ctx.target()` 同构，理由同：引擎「每条决策
@@ -268,27 +304,46 @@ def run_to_parquet(
         full = f"""
         COPY (
           WITH n AS (
-            SELECT *, lag(signal, 1) OVER (PARTITION BY ts_code ORDER BY time) AS prev
+            SELECT *, lag(signal, 1) OVER (PARTITION BY ts_code ORDER BY time) AS prev,
+                   -- `nxt`：该标的**下一根 bar 是否存在**（2026-10-23，DEF-20261022-18）。
+              -- 日频再平衡行只在"有下一根 bar 可成交"时出 —— 否则每轮都会在区间末端
+              -- 多出一条 `决策后无可用 bar（区间末端）` 拒单（实测每 run 1 条，纯噪声）。
+              -- ⚠️ 只在 `weight_rebalance=True` 时被引用；关着时该列不参与任何判定。
+                   lead(time) OVER (PARTITION BY ts_code ORDER BY time) AS nxt
             FROM ({sig.sql}) s
           ), nn AS (
             SELECT ts_code, time, signal, {qty_expr} AS qty, {prio_expr} AS prio,
-                   {frac_col} AS frac, {weight_col} AS weight, coalesce(prev, 0) AS prev
+                   {frac_col} AS frac, {weight_col} AS weight,
+                   {lev_col} AS leverage, {cf_col} AS close_frac,
+                   coalesce(prev, 0) AS prev, nxt
             FROM n
           )
           SELECT * FROM (
             -- ① 反手第一步：平旧（reduce_only ⇒ 引擎只允许平反向持仓，同向/空仓拒单）
-            SELECT ts_code, time, signal, qty, prio{frac_sel}{weight_sel},
+            SELECT ts_code, time, signal, qty, prio{frac_sel}{weight_sel}{lev_sel}{cf_sel},
                    CASE WHEN prev = 1 THEN 'sell' ELSE 'buy' END AS action,
                    'sig:close' AS note, 0 AS step, TRUE AS reduce_only
             FROM nn WHERE (prev = 1 AND signal = -1) OR (prev = -1 AND signal = 1)
             UNION ALL
-            -- ② 全部行（含反手第二步 = 开新；step=1）——**不得排除反转行**：
-            --    反转行在 ② 里给出的正是「开新」那条（signal=-1,prev>=0 → sell /
+            -- ② **日频再平衡行**（DEF-20261022-18，2026-10-23，opt-in）：
+            --    带 `weight` 的行**每根 bar 都出一条决策**，方向由 `signal` 给。
+            --    这是"目标权重下移能被表达"的唯一载体 —— 只在边沿出决策时，
+            --    同一信号（持多）期间永远没有第二条决策去减仓（缺陷单 §1 的现象）。
+            --    `reduce_only=false`：这条决策既可能加也可能减，方向由**目标 vs 现有**决定
+            --    （引擎 `open_by_weight` 在 `--weight-rebalance` 下双向）。
+            SELECT ts_code, time, signal, qty, prio{frac_sel}{weight_sel}{lev_sel}{cf_sel},
+                   CASE WHEN signal > 0 THEN 'buy' ELSE 'sell' END AS action,
+                   'wgt:rebalance' AS note, 1 AS step, FALSE AS reduce_only
+            FROM nn WHERE {_rb_where}
+            UNION ALL
+            -- ③ 其余行（原边沿逻辑；`weight_rebalance=False` 时 `_rb_where=FALSE`
+            --    ⇒ 本支覆盖**全部行**，行集与改动前逐行相同）。
+            --    反转行在这里给出的正是「开新」那条（signal=-1,prev>=0 → sell /
             --    signal=1,prev<=0 → buy；note='sig:open'、reduce_only=false），
             --    ① 只负责平旧那条。2026-10-05 全项目 review CRITICAL-1：原先此处写成
             --    WHERE NOT (反转) ⇒ 反手只平不开（实测 24/24 个反手点缺开仓腿，
             --    该 run 开仓类 679 vs 平仓类 703）。回归见 tests/test_crypto.py 5b 段。
-            SELECT ts_code, time, signal, qty, prio{frac_sel}{weight_sel},
+            SELECT ts_code, time, signal, qty, prio{frac_sel}{weight_sel}{lev_sel}{cf_sel},
                    -- 🔴 **必须判边沿**（不能只看 signal 的值）：信号是"目标方向"，
                    -- 保持窗内同值会连续出现 N 根，若每根都出 buy ⇒ **连环加仓**
                    -- （实测 17 根 = 17 次 increase，且引擎对未知 action 宽松，
@@ -309,7 +364,7 @@ def run_to_parquet(
                    -- **变成开仓或加仓**（加密 `sell` 空仓=开空）。带上它 ⇒ 空仓/同向
                    -- 一律拒单（进 rejects、可观测），语义才闭合。
                    (signal = 0 AND prev <> 0) AS reduce_only
-            FROM nn
+            FROM nn WHERE NOT ({_rb_where})
           ) u
           ORDER BY time, action, ts_code, step   -- 确定性行序 → 产物可复现
         ) TO '{out_path.replace(chr(39), chr(39) * 2)}' (FORMAT PARQUET)
@@ -338,7 +393,7 @@ def run_to_parquet(
                       ELSE 'hold' END AS action,
                  '' AS note,
                  {qty_expr} AS qty,
-                 {prio_expr} AS prio{frac_sel}{weight_sel}
+                 {prio_expr} AS prio{frac_sel}{weight_sel}{lev_sel}{cf_sel}
           FROM (
             SELECT *, lag(signal, 1) OVER (PARTITION BY ts_code ORDER BY time) AS prev
             FROM ({sig.sql}) s

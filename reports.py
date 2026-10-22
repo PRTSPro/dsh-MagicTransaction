@@ -43,8 +43,22 @@ from pathlib import Path
 # 不再在产物层写 `str(market) == "crypto"` 这类字面量（口径单一来源 = sources.DOMAINS）。
 from .sources import DEFAULT_DOMAIN, market_spec
 
-__all__ = ["DEFAULT_ROOT", "build_run_dir_name", "parse_run_dir_name", "write_run_artifacts",
-           "list_runs", "ensure_root_readme"]
+__all__ = ["DEFAULT_ROOT", "SAMPLE_ROLES", "build_run_dir_name", "build_sample_block",
+           "parse_run_dir_name", "write_run_artifacts", "list_runs", "ensure_root_readme"]
+
+#: `metrics.sample.role` 的**值域**（DEF-20261022-09，2026-10-22）。
+#:
+#: 为什么必须有这个段：产物层此前**没有任何东西**说明"这段数据是拿来调参的还是拿来验证的"
+#: ⇒ 生产模式把 W1（训练）与 W2（**完全落在 W1 内部**的第二窗口）当成"训练+验证"，在同一批
+#: 数据上试了 10 个 score_pow × 7 个 short_lev 之后宣布"两窗口同向"，产出"定稿 v2"；
+#: 事后用 `strategy sweep` 正规切分才发现 IS 段夏普 0.4762 vs 基线 0.6197 ⇒ 定稿撤回。
+#: 若产物层在写报告那一刻就强制标段，这次错误会被它自己的字面标注拦住。
+#:
+#: - `in_sample`      = 该段读数**参与过**选参（sweep 的 train 组 / walk-forward 的 IS 折）；
+#: - `out_of_sample`  = 该段读数**未参与**选参（sweep 的 OOS 组 / walk-forward 的 OOS 折）；
+#: - `unsegmented`    = 手工 `strategy backtest` 的**诚实缺省**：管线无从知道使用者的行为
+#:   （这段到底有没有被拿去试参数），所以它不给"已验证"的暗示，也不假装知道。
+SAMPLE_ROLES: tuple[str, ...] = ("in_sample", "out_of_sample", "unsegmented")
 
 DEFAULT_ROOT = r"E:\A-data\报告\回测"
 INDEX_DB = r"E:\A-data\ducklake_idx"     # 指数日线库（2026-09-29 DuckLake 化：catalog.db + parquet 数据）
@@ -100,6 +114,54 @@ def _norm_iso(s: str) -> str:
     """
     s = str(s).replace("-", "")
     return f"{s[:4]}-{s[4:6]}-{s[6:8]}" if len(s) == 8 else s
+
+
+def build_sample_block(sample: dict | None, start: str | None = None,
+                       end: str | None = None) -> dict:
+    r"""`metrics.json` 的 `sample` 段（**单一来源**：产物层与 sweep/rolling 都走这里）。
+
+    形状（缺陷单 DEF-20261022-09 §5 定的口径，只增不改）::
+
+        {"role": "in_sample" | "out_of_sample" | "unsegmented",
+         "segment": {"start": "YYYYMMDD", "end": "YYYYMMDD"},
+         "source": "sweep_train" | "sweep_oos" | "rolling_is" | "rolling_oos" | "manual"}
+
+    缺省（`sample=None`）= `unsegmented` + `source=manual` + 区间取本轮产物区间 ——
+    这正是"手工 backtest 无法自动知道这段是不是被拿来调参"的诚实缺省：它不解决问题，
+    但把"未验证"变成**显式状态**（此前是"什么都没写"，读者默认当验证结果）。
+
+    `role` 越界 ⇒ `ValueError`（不静默降级成 unsegmented：那会把"填错了"伪装成"没分段"）。
+    """
+    s = dict(sample or {})
+    role = str(s.get("role") or "unsegmented")
+    if role not in SAMPLE_ROLES:
+        raise ValueError(f"sample.role 须 ∈ {list(SAMPLE_ROLES)}，得到 {role!r}")
+    seg = dict(s.get("segment") or {})
+    _s = seg.get("start") or start
+    _e = seg.get("end") or end
+    return {
+        "role": role,
+        "segment": {"start": _norm_iso(_s) if _s else None, "end": _norm_iso(_e) if _e else None},
+        "source": str(s.get("source") or "manual"),
+    }
+
+
+def _sample_banner(blk: dict) -> list[str]:
+    """报告顶部**一段话**说清"这段读数能不能当验证证据"（人读层，别让读者靠猜）。"""
+    role = str(blk.get("role") or "unsegmented")
+    seg = blk.get("segment") or {}
+    _span = (f"{seg.get('start')} ~ {seg.get('end')}"
+             if seg.get("start") and seg.get("end") else "区间未记录")
+    src = blk.get("source") or "manual"
+    if role == "in_sample":
+        return [f"> 📍 **段标注：in_sample（训练段；source={src}）**　{_span} —— "
+                "本段读数**参与过**选参，**不是**验证证据（只能说明'拟合得怎样'）。"]
+    if role == "out_of_sample":
+        return [f"> 📍 **段标注：out_of_sample（样本外；source={src}）**　{_span} —— "
+                "本段读数**未参与**选参，可作为验证证据（引用时请写明段来源）。"]
+    return [f"> ⚠️ **未分段（sample.role=unsegmented；source={src}）**　{_span} —— "
+            "手工回测**不知道**这段数据是否被用于调参 ⇒ 该读数**不得**当作「已验证」的证据；"
+            "要 IS/OOS 请用 `python -m strategy sweep`（口径见 `.agents\\docs\\回测产物规范.md`）。"]
 
 
 def _benchmark_curve(bars_path: str, start: str, end: str) -> tuple[list[tuple[str, float]], str]:
@@ -509,10 +571,12 @@ def write_run_artifacts(
     defaults_applied: list | None = None,
     index_code: str | None = DEFAULT_INDEX, index_db: str = INDEX_DB,
     comparison_md: str | None = None,
+    sample: dict | None = None,
 ) -> str:
     """落一轮规范产物，返回运行目录路径。
 
     `result` = pipeline 返回值（含 perf/stats/manage；trades/equity 从引擎 data 重算 json 由调用方打包）。
+    `sample` = in-sample/out-of-sample 段标注（DEF-20261022-09）；`None` ⇒ `unsegmented`（诚实缺省）。
     """
     root = Path(report_root or DEFAULT_ROOT)
     # 🔴 AG-01（2026-10-11 全项目深度review，high）：调用方把 `report_root` 直接指到
@@ -556,6 +620,9 @@ def write_run_artifacts(
         _annual_days = int(_annual_days)
     window_perf = _window_perf(eq, _annual_days, perf.get("obs"))   # 窗口口径（新增）
     funnel = _funnel(result)                                        # 信号漏斗（新增）
+    # 段标注（DEF-20261022-09，2026-10-22）：**只新增一个顶层 `sample` 键**，
+    # 既有 perf/stats/run 段逐位不变（判据 = tests\test_reports.py 的 [sample] 段）。
+    sample_block = build_sample_block(sample, run_start, run_end)
     run_meta = {
         "strategy": os.path.basename(strategy_path),
         "strategy_sha256": _sha256_file(strategy_path) if os.path.exists(strategy_path) else None,
@@ -668,7 +735,7 @@ def write_run_artifacts(
 
     # ---- 机器接口（**放最后写**：window_perf / funnel / benchmarks 要一次写全）----
     metrics = {**slim, "run": run_meta, "window_perf": window_perf,
-               "funnel": funnel, "benchmarks": benchmarks}
+               "funnel": funnel, "benchmarks": benchmarks, "sample": sample_block}
     _write_text_atomic(run_dir / "metrics.json",
                        json.dumps(metrics, ensure_ascii=False, indent=1))
     _write_text_atomic(run_dir / "run.json",
@@ -717,13 +784,27 @@ def write_run_artifacts(
     _bankrupt_note = (["> ⚠️ **权益曾穿零（`crypto.bankrupt=true`）**：年化 / 夏普 / 最大回撤"
                        "**不具备统计含义**（穿零后收益点已按非正分母跳过，比值仍无法解释）"
                        "—— 不要与其它 run 比较。", ""] if _bankrupt else [])
+    # 🔴 输入并发写告警（DEF-20261022-08）：`inputs_dirty=true` 表示**跑动期间 lake 有提交落地**
+    # （实测同一策略两次 run 的 bars 字节 25,238,032 → 25,134,328、entries 行 335,346 → 335,307）
+    # ⇒ 本 run 的输入未必是同一份快照，**不要拿它当"策略效果"的干净对照**。
+    _inp = result.get("inputs") or {}
+    _dirty = bool(result.get("inputs_dirty") or _inp.get("dirty"))
+    _dirty_note = (["> ⚠️ **输入在跑动期间被写过（`inputs_dirty=true`）**：lake="
+                    f"`{_inp.get('lake')}` 的快照号 {_inp.get('snapshot_before')} → "
+                    f"{_inp.get('snapshot_after')} ⇒ 本次 run 的输入可能与其他 run 不是同一份快照，"
+                    "**横向对比前先核对 `inputs.bars.sha256`**（`runs list` 里也标了 ⚠输入并发写）。",
+                    ""] if _dirty else [])
     lines = [
         f"# 回测报告：{strategy_name}", "",
         f"> 生成时间: {run_meta['created_at']}　区间: {run_start} ~ {run_end}　模式: {mode}",
         f"> 策略: `{run_meta['strategy']}`（sha256 {str(run_meta['strategy_sha256'])[:12]}…）",
         f"> 数据: `{run_meta['bars']}`（sha256 {str(run_meta['bars_sha256'])[:12]}…）",
         f"> 成交口径: fill={fill_mode} / sell_fill={sell_fill or fill_mode}　"
-        f"资金: {capital}　收敛: converge={converge}", "",
+        f"资金: {capital}　收敛: converge={converge}",
+        # 段标注**顶格**（DEF-20261022-09）：读者先看到"这段是不是验证数据"，再看绩效表。
+        *_sample_banner(sample_block),
+        # 输入并发写告警（DEF-20261022-08）：同样是顶格 —— 它决定"这个读数能不能横向比"。
+        *_dirty_note, "",
         # 穿零告示**顶格**（仅 bankrupt=True 时插入）：放在「## 绩效摘要」之前，
         # 让读者**先看到"这些比值不可解释"**，再去看那些垃圾数（CE-CR-02）。
         *_bankrupt_note,
@@ -959,6 +1040,9 @@ def list_runs(root: str | None = None, strategy: str | None = None) -> list[dict
                                 for k in ("total_return", "annualized", "max_drawdown", "sharpe")})
                     rec["trades"] = (m.get("stats") or {}).get("trades")
                     rec["converged"] = (m.get("manage") or {}).get("converged")
+                    # 输入并发写标记（DEF-20261022-08）：真 = 该 run 跑动期间 lake 被写过，
+                    # 不能当干净基线。缺失（旧产物）= None，与 false **可区分**。
+                    rec["inputs_dirty"] = m.get("inputs_dirty")
                 except Exception:  # noqa: BLE001
                     pass
             out.append(rec)

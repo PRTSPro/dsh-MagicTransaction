@@ -100,7 +100,10 @@ def main() -> int:
     ok('未知参数 → rc=2（不静默忽略）', rc == 2, out.strip()[:100])
     for bad, desc in (('--mode nope', '非法 --mode'), ('--start 2026-9-1', '非法 --start'),
                       ('--universe-mode xx', '非法 --universe-mode'),
-                      ('--capital 0', '非正 --capital'), ('--converge 0', '非法 --converge')):
+                      ('--capital 0', '非正 --capital'), ('--converge 0', '非法 --converge'),
+                      # DEF-20261022-13（D3）：锚点取值 fail-closed —— 拼错不许静默当缺省 trial 跑
+                      ('--manage-state-mode nope', '非法 --manage-state-mode'),
+                      ('--crypto-anchor nope', '非法 --crypto-anchor')):
         rc, out = run_cli(['backtest', '--strategy', SINGLE] + bad.split() + ['--json'])
         ok(f'{desc} → rc=2', rc == 2, out.strip()[:100])
     # 🔴 2026-10-08 review L7-03：以下四类此前逃逸成 **rc=3（内部错误）**，
@@ -120,6 +123,79 @@ def main() -> int:
             ok(f'{desc} → rc=2（不是 rc=3 内部错误）', rc == 2, f'rc={rc} {out.strip()[:90]}')
     rc, out = run_cli(['--help'])
     ok('--help 列出 backtest 用法', rc == 0 and 'strategy backtest --strategy' in out)
+    # DEF-20261022-13（D3）：`--crypto-anchor` 必须有 --help 入口（此前只能走库内 pl 键）
+    ok('--help 列出 --crypto-anchor（加密/期货锚点模式的唯一 CLI 入口）',
+       '--crypto-anchor' in out and 'trial|prev' in out, out[-500:])
+    # 传错域 ⇒ **不许静默忽略**（A股/ETF 根本不读 crypto_anchor）
+    _ash = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "..", "examples", "ashare", "etf_risk_parity.py")
+    rc, out = run_cli(['backtest', '--strategy', _ash, '--crypto-anchor', 'prev', '--json'])
+    _e = (_env(out).get('error') or {})
+    ok('A股/ETF 策略带 --crypto-anchor → rc=2 且点名「锚点式域」',
+       rc == 2 and '锚点式域' in str(_e.get('message') or ''), out.strip()[:200])
+    # paper 侧：接受参数但**明确拒跑**（加密模拟盘未实现 ⇒ 收下不改行为才是静默降级）
+    rc, out = run_cli(['paper', '--strategy', _ash, '--start', '20260901', '--end', '20260930',
+                       '--dir', os.path.join(tempfile.gettempdir(), '_adata_paper_anchor'),
+                       '--crypto-anchor', 'prev', '--json'])
+    _e2 = (_env(out).get('error') or {})
+    ok('paper 带 --crypto-anchor → rc=2 且说明「模拟盘未实现」',
+       rc == 2 and '模拟盘' in str(_e2.get('message') or ''), out.strip()[:200])
+
+    # ---------------------------------------------------------------- [mode]
+    # 🔴 DEF-20261022-05（2026-10-22，high）：`--mode rolling` 曾是**空壳** —— 能过值域校验、
+    # 产物目录也叫 `_rolling`，但 pipeline 里零命中（行为与 `--mode full` 完全一致），
+    # 而名字让人以为系统支持滚动验证。生产模式据此把 W2（完全落在 W1 内部的第二窗口）当样本外，
+    # 产出"定稿 v2"→ 事后 sweep 正规切分发现 IS 段夏普 0.4762 vs 基线 0.6197 ⇒ 定稿撤回。
+    # 本轮选择**诚实标注**（`cli.ROLLING_IS_LABEL_ONLY=True`）+ 三处文档明写 + CLI 每跑出声。
+    # 判据：① 文档与实现必须一致（按那个布尔分两支，**两种状态可机械区分** —— 验收②）；
+    #       ② 行为不变：rolling 与 full 的 rc 与产物语义都不受影响；③ 提示只在 rolling 时出现。
+    print('[mode] --mode rolling 的实现状态 × 文档一致性（DEF-20261022-05）')
+    _repo = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))   # HERE=apps\strategy\tests
+    ok('cli.ROLLING_IS_LABEL_ONLY 是布尔（唯一开关，两支判据都读它）',
+       isinstance(cli.ROLLING_IS_LABEL_ONLY, bool), cli.ROLLING_IS_LABEL_ONLY)
+    _usage = cli.USAGE
+    _doc_path = os.path.join(_repo, '.agents', 'docs', '回测产物规范.md')
+    _list_path = os.path.join(_repo, '.agents', 'docs', 'CLI清单.md')
+    _pipe_path = os.path.join(_repo, 'apps', 'strategy', 'pipeline.py')
+    _t = [open(p, encoding='utf-8').read() for p in (_doc_path, _list_path, _pipe_path)]
+    _doc, _list, _pipe_src = _t
+    if cli.ROLLING_IS_LABEL_ONLY:
+        ok('① USAGE 明写「只是目录标签」（--help 是第一发现点）',
+           '只是目录标签' in _usage, _usage[:80])
+        ok('① 回测产物规范.md 有专节 + 明写', '★ 模式 `rolling`' in _doc
+           and '只是目录标签' in _doc, '缺专节或文案')
+        ok('① CLI清单.md 明写（生成源 = CLI体检.py，手改会被 --write-doc 覆盖）',
+           '只是目录标签' in _list, [x for x in _list.splitlines() if 'rolling' in x][:1])
+        ok('① 实现侧**无** rolling 分支（标注态的机械判据：两种状态可区分）',
+           'rolling' not in _pipe_src,
+           [x for x in _pipe_src.splitlines() if 'rolling' in x][:2])
+    else:
+        ok('① 实现态：pipeline.py 有折叠实现的落点（--folds / --oos-days）',
+           '--folds' in _pipe_src and '--oos-days' in _pipe_src, '翻成 False 却没实现')
+        ok('① 实现态：USAGE 不得再自称"只是目录标签"',
+           '只是目录标签' not in _usage, _usage[:80])
+
+    def _run_err(args: list):
+        """进程内跑 CLI，同时捕获 stdout 与 stderr（警告走 stderr，别只抓 stdout）。"""
+        _o, _e = io.StringIO(), io.StringIO()
+        from contextlib import redirect_stderr
+        with redirect_stdout(_o), redirect_stderr(_e):
+            _rc = cli.main(list(args))
+        return _rc, _o.getvalue(), _e.getvalue()
+
+    # 行为判据用**退役源**当刹车（`--bars kline` 在装配前 fail fast）：
+    # 这样能在**不跑真回测**的前提下验证"提示在跑之前出声"且"mode 本身不改 rc"。
+    _rc_r, _o_r, _e_r = _run_err(['backtest', '--strategy', SINGLE, '--bars', 'kline',
+                                  '--mode', 'rolling', '--json'])
+    _rc_f, _o_f, _e_f = _run_err(['backtest', '--strategy', SINGLE, '--bars', 'kline',
+                                  '--mode', 'full', '--json'])
+    ok('② rolling 的 rc 与 full **相同**（提示不改退出码语义；此处两者都由 bars 刹车定 rc=2）',
+       _rc_r == _rc_f == 2, f'rolling={_rc_r} full={_rc_f}')
+    if cli.ROLLING_IS_LABEL_ONLY:
+        ok('③ rolling 时 stderr 出声（"只是目录标签" + 指向 sweep）',
+           '只是目录标签' in _e_r and 'strategy sweep' in _e_r, _e_r.strip()[:200])
+        ok('③ 对照：full 时**不**出声（不是无条件打印）',
+           '只是目录标签' not in _e_f, _e_f.strip()[:200])
 
     # 🔴 2026-10-11 XD-03（全项目深度review）：引擎已分好的错误类**不许压平** ——
     # 修复前 _run_exe 对引擎 rejected/db_locked/internal 一律 raise BadArgs ⇒ rc=2，
@@ -194,6 +270,63 @@ def main() -> int:
                 m = json.load(open(os.path.join(rd, 'metrics.json'), encoding='utf-8'))
             ok('metrics.json 三新块齐', all(k in m for k in ('window_perf', 'funnel', 'benchmarks')),
                list(m.keys())[:16])
+            # ---- DEF-20261022-08（2026-10-22）：输入并发写探测 ----
+            # 无写入时跑一次 ⇒ inputs_dirty=false 且**探测真的做成了**（verified=true）；
+            # 修复前产物里没有任何字段能回答"本次 run 的输入在跑动过程中是否变过"。
+            _inp = m.get('inputs') or {}
+            ok('① metrics.inputs_dirty 存在且为 false（无写入时）',
+               m.get('inputs_dirty') is False, m.get('inputs_dirty'))
+            ok('① 探测真的执行了（verified=true / probe=ducklake_snapshot），不是"没做也说干净"',
+               _inp.get('verified') is True and _inp.get('probe') == 'ducklake_snapshot'
+               and isinstance(_inp.get('snapshot_before'), int)
+               and _inp.get('snapshot_before') == _inp.get('snapshot_after'), _inp)
+            ok('① 输入指纹落盘（bars sha256 + 行数，跨 run 对比前可核对）',
+               bool((_inp.get('bars') or {}).get('sha256')) and (_inp.get('bars') or {}).get('rows'),
+               _inp.get('bars'))
+            ok('① report.md 无写入时**不**出现脏告警（不是无条件打印）',
+               '输入在跑动期间被写过' not in open(os.path.join(rd, 'report.md'),
+                                                   encoding='utf-8').read(),
+               '出现了告警')
+            # ② 注入桩：装配窗口内"发生了一次提交" ⇒ dirty=true + 报告顶部告警 + runs list 打标
+            _pipe = __import__('strategy.pipeline', fromlist=['x'])
+            _orig_probe = _pipe._lake_snapshot
+            _calls = {'n': 0}
+
+            def _stub_probe(lake):
+                _calls['n'] += 1
+                _r = _orig_probe(lake)
+                if _r.get('snapshot_id') is not None:
+                    _r['snapshot_id'] += (_calls['n'] - 1)      # 第 2 次调用起"多了一次提交"
+                return _r
+
+            _pipe._lake_snapshot = _stub_probe
+            try:
+                rc2, out2 = run_cli(['backtest', '--strategy', SINGLE, '--start', '20260901',
+                                     '--end', '20260930',
+                                     '--out-dir', os.path.join(root, 'w_dirty'),
+                                     '--report-root', root, '--json'])
+            finally:
+                _pipe._lake_snapshot = _orig_probe
+            _d2 = _env(out2).get('data') or {}
+            _rd2 = _d2.get('run_dir') or ''
+            _m2 = (json.load(open(os.path.join(_rd2, 'metrics.json'), encoding='utf-8'))
+                   if _rd2 and os.path.exists(os.path.join(_rd2, 'metrics.json')) else {})
+            ok('② 注入桩（窗口内有提交）⇒ inputs_dirty=true（验收②）',
+               rc2 == 0 and _m2.get('inputs_dirty') is True, (_m2.get('inputs_dirty'), rc2))
+            _rep2 = (open(os.path.join(_rd2, 'report.md'), encoding='utf-8').read()
+                     if _rd2 and os.path.exists(os.path.join(_rd2, 'report.md')) else '')
+            ok('② report.md 顶部出现脏告警（在绩效表之前）',
+               '输入在跑动期间被写过' in _rep2
+               and _rep2.index('输入在跑动期间被写过') < _rep2.index('## 绩效摘要'), _rep2[:200])
+            _rows2 = __import__('strategy.reports', fromlist=['x']).list_runs(root)
+            _hit = [r for r in _rows2 if r.get('inputs_dirty') is True]
+            ok('② runs list 给 dirty 的 run 打标（inputs_dirty 进检索记录）',
+               bool(_hit) and any(r.get('inputs_dirty') is False for r in _rows2), _rows2[:2])
+            _buf2 = io.StringIO()
+            with redirect_stdout(_buf2):
+                rc3 = cli.main(['runs', 'list', '--root', root])
+            ok('② 人读 runs list 打出「⚠输入并发写」标记',
+               rc3 == 0 and '⚠输入并发写' in _buf2.getvalue(), _buf2.getvalue()[:200])
             ok('基准口径随 universe_mode 标注（无 in_universe ⇒ 并集口径）',
                '并集' in ((m.get('benchmarks') or {}).get('pool_equal_weight') or {}).get('basis', ''),
                m.get('benchmarks'))

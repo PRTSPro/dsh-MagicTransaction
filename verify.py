@@ -1016,6 +1016,167 @@ def verify_all(run_dir: str, n_perm: int = 10000, n_boot: int = 10000, seed: int
     }
 
 
+# ══════════════════════════════════════════════════════════════════
+# 决策等价复现判据（repro）—— DEF-20261022-07（2026-10-22）
+# ══════════════════════════════════════════════════════════════════
+
+#: frac 归一小数位（判据口径；改它 = 改判据，须走缺陷单/老板表态）
+REPRO_FRAC_DIGITS = 12
+#: 结构列的**规范名** → 候选源列名（域间不同：A 股 `ts_code/qty`、加密/期货 `symbol/size`）
+_REPRO_COLS: dict[str, tuple[str, ...]] = {
+    "code": ("ts_code", "symbol"),
+    "qty": ("qty", "size"),
+    "note": ("note",),
+    "reduce_only": ("reduce_only",),
+}
+
+
+def _dec_path(x: str) -> str:
+    """`--run-a/--run-b` 允许给**run 目录**或直接给 `decisions_final.parquet`。"""
+    p = Path(x)
+    if p.is_dir():
+        p = p / "decisions_final.parquet"
+    if not p.is_file():
+        raise FileNotFoundError(
+            f"找不到决策文件：{p}（给 run 目录时须含 decisions_final.parquet）")
+    return str(p)
+
+
+def _q12(v: Any) -> str:
+    """数值 → **判据用的规范字符串**：四舍五入到 `REPRO_FRAC_DIGITS` 位。
+
+    为什么用字符串而不是浮点比较：DuckDB 的并行聚合让 `sum(...) OVER (PARTITION BY time)`
+    的求和顺序不固定 ⇒ `frac` 末位抖动（实测 1433 行、最大差 7.1e-15 ≈ 1 ULP）。
+    归一到 12 位十进制后再比，两侧字节相同才能救回"同代码同输入"的等价性。
+    """
+    try:
+        return f"{round(float(v), REPRO_FRAC_DIGITS):.{REPRO_FRAC_DIGITS}f}"
+    except (TypeError, ValueError):
+        return "nan"
+
+
+def _load_decisions(path: str) -> dict[str, Any]:
+    """读一份决策 parquet → 归一后的行集（结构键 + frac）。
+
+    归一化点（都为了**跨域可比**）：
+      · 标的列：`ts_code`（A 股/ETF）或 `symbol`（加密/期货）→ 统一取第一个存在的；
+      · 数量列：`qty`（整手）或 `size`（小数）→ 统一成 12 位规范字符串；
+      · `time`：一律 `CAST(... AS VARCHAR)`（DATE 与 TIMESTAMP 在同一份文件内本就一致）；
+      · 缺 `note`/`reduce_only`/`frac` 列 → 用 `''`/`NULL` 兜底（**不凭空造值**）。
+    """
+    import duckdb
+
+    con = duckdb.connect(":memory:")
+    try:
+        q = str(path).replace("'", "''")
+        cols = [r[0] for r in con.execute(
+            f"DESCRIBE SELECT * FROM read_parquet('{q}')").fetchall()]
+        if "time" not in cols or "action" not in cols:
+            raise BadArgs(f"决策文件缺 time/action 列：{path}（存在列 {cols[:12]}）")
+
+        def _col(name: str, default: str) -> str:
+            for cand in _REPRO_COLS[name]:
+                if cand in cols:
+                    return cand
+            return default
+
+        code_c = _col("code", "''")
+        qty_c = _col("qty", "NULL")
+        note_c = _col("note", "''")
+        ro_c = _col("reduce_only", "''")
+        frac_c = "frac" if "frac" in cols else "NULL"
+        rows = con.execute(
+            f"SELECT CAST({code_c} AS VARCHAR), CAST(time AS VARCHAR), CAST(action AS VARCHAR),"
+            f"       CAST({qty_c} AS DOUBLE), CAST({note_c} AS VARCHAR),"
+            f"       CAST({ro_c} AS VARCHAR), CAST({frac_c} AS DOUBLE)"
+            f"  FROM read_parquet('{q}')").fetchall()
+    finally:
+        con.close()
+    struct: list[tuple[str, ...]] = []
+    fracs: list[float | None] = []
+    for code, t, act, qty, note, ro, frac in rows:
+        struct.append((str(code or ""), str(t or ""), str(act or ""), _q12(qty),
+                       str(note or ""), str(ro or "")))
+        fracs.append(None if frac is None else float(frac))
+    return {"path": str(path), "rows": len(struct), "struct": struct, "fracs": fracs,
+            "has_frac": frac_c != "NULL"}
+
+
+def repro(a: str, b: str, frac_digits: int = REPRO_FRAC_DIGITS) -> dict[str, Any]:
+    r"""**决策等价**判据：同代码同输入两跑必须 PASS，而 sha256 必须 FAIL（缺陷单 DEF-20261022-07）。
+
+    为什么不能比 sha256：`decisions_final.parquet` 的 `frac` 列在 DuckDB **并行聚合**下末位抖动
+    （实测同代码同输入两跑：1433 行不同、最大绝对差 7.1e-15 ≈ 1 ULP，而
+    `bars_source.sha256` / `funding_src.sha256` **完全相同**）⇒ 任何"比 decisions sha"的回归
+    判据都会**结构性假红**（真差异被淹没在假红里，或反过来被当噪音忽略）。
+
+    判据（三层，缺一不可）：
+      ① 行数相等；
+      ② **结构列多重集**全等：`code/time/action/qty(12 位规范)/note/reduce_only`（**多重集**，
+         不是逐行对齐 —— 行序不该影响等价性；引擎本来就自带 ORDER BY）；
+      ③ `frac` 四舍五入到 `frac_digits` 位后**多重集**全等（同上）。
+
+    输出同时给 `sha256` 两侧值与 `sha_equal` —— 它不是判据，而是**显式的对照证据**：
+    "sha 不同"这件事本身不再等于"行为变了"。
+    """
+    import hashlib
+    from collections import Counter
+
+    pa, pb = _dec_path(a), _dec_path(b)
+    da, db = _load_decisions(pa), _load_decisions(pb)
+    sa, sb = Counter(da["struct"]), Counter(db["struct"])
+    only_a = sa - sb
+    only_b = sb - sa
+    struct_equal = not only_a and not only_b and da["rows"] == db["rows"]
+
+    # frac：归一到 `frac_digits` 后比多重集；另给"排序配对"的最大绝对差（量级判读用）
+    fa = sorted(x for x in da["fracs"] if x is not None)
+    fb = sorted(x for x in db["fracs"] if x is not None)
+    ca = Counter(_q12(x) for x in fa)
+    cb = Counter(_q12(x) for x in fb)
+    frac_equal = ca == cb
+    pair_n = min(len(fa), len(fb))
+    diffs = [abs(fa[i] - fb[i]) for i in range(pair_n)]
+    diff_rows = sum(1 for d in diffs if d > 0)
+    max_abs = max(diffs) if diffs else 0.0
+
+    def _sha(p: str) -> str:
+        h = hashlib.sha256()
+        with open(p, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+
+    sha_a, sha_b = _sha(pa), _sha(pb)
+    verdict = "pass" if (struct_equal and frac_equal) else "fail"
+    return {
+        "schema": 1,
+        "a": pa, "b": pb,
+        "rows": {"a": da["rows"], "b": db["rows"]},
+        "structure": {
+            "equal": struct_equal,
+            "only_in_a": sum(only_a.values()), "only_in_b": sum(only_b.values()),
+            "examples_a": [list(k) for k in list(only_a)[:5]],
+            "examples_b": [list(k) for k in list(only_b)[:5]],
+        },
+        "frac": {
+            "digits": frac_digits,
+            "has_frac": da["has_frac"] and db["has_frac"],
+            "values_a": len(fa), "values_b": len(fb),
+            "equal": frac_equal,
+            # 逐位不同的**原始**行数（未归一）：这正是 sha 会红的原因，量级约 1 ULP
+            "raw_diff_rows": diff_rows,
+            "max_abs_diff": max_abs,
+        },
+        "sha256": {"a": sha_a, "b": sha_b, "equal": sha_a == sha_b},
+        "verdict": verdict,
+        "criterion": (f"行数 + 结构多重集 + frac round({frac_digits}) 多重集；"
+                      "**sha256 不是判据**（并行 FP 抖动实测 ≈1 ULP）"),
+        "note": ("`sha256.equal=false` 与 `verdict=pass` 可以同时成立 —— 那说明差异只是 FP 抖动；"
+                 "结构或 frac(12 位) 有任何不等 ⇒ fail（真差异）"),
+    }
+
+
 def _self_test() -> int:
     """模块自测（合成数据，确定性）：口径/边界/配对/JSON 合法性。"""
     import json as _json
@@ -1105,6 +1266,74 @@ def _self_test() -> int:
     ru = _np.asarray([0.001] * 50)
     fl = (ru * (_np.where(_np.arange(0, 100 * 50) % 2 == 0, 1.0, -1.0).reshape(100, 50))).mean(axis=1)
     chk("退化序列的均值确实不随符号翻转改变（教训的可复现性）", float(_np.abs(fl).max() - 0.001) < 1e-15)
+
+    # ---- repro（DEF-20261022-07）：同代码同输入两跑 PASS 而 sha256 必 FAIL；改一条决策必 FAIL ----
+    import tempfile as _tf2
+
+    import duckdb as _dq
+    import pandas as _pd
+
+    def _write_dec(p: str, rows: list[tuple]) -> None:
+        _df = _pd.DataFrame(rows, columns=["ts_code", "time", "action", "qty", "note", "frac"])
+        _c = _dq.connect()
+        try:
+            _c.register("d", _df)
+            _c.execute(f"COPY (SELECT * FROM d) TO '{p}' (FORMAT PARQUET)")
+        finally:
+            _c.close()
+
+    _base = [("BTCUSDT", "2024-02-01 00:00:00", "buy", 1.0, "sig:open", 0.5),
+             ("BTCUSDT", "2024-02-02 00:00:00", "sell", 1.0, "sig:close", 0.5),
+             ("ETHUSDT", "2024-02-01 00:00:00", "buy", 2.0, "sig:open", 0.25)]
+    with _tf2.TemporaryDirectory() as _td2:
+        _a = f"{_td2}/a.parquet"
+        _b = f"{_td2}/b.parquet"
+        _write_dec(_a, _base)
+        # ① **同代码同输入的"另一跑"**：结构全等、frac 差 ≈1 ULP（7.105e-15 的实测形态）
+        _write_dec(_b, [(_c0, _t0, _a0, _q0, _n0,
+                         (_f0 if i != 1 else _f0 + 7.105427357601002e-15))
+                        for i, (_c0, _t0, _a0, _q0, _n0, _f0) in enumerate(_base)])
+        _r = repro(_a, _b)
+        chk("repro：同代码同输入两跑（frac 差 1 ULP）⇒ PASS（sha 判据会假红）",
+            _r["verdict"] == "pass" and _r["structure"]["equal"] and _r["frac"]["equal"], str(_r["frac"]))
+        chk("repro：同一次对比里 sha256 **不同**（证明 sha 判据确实抓不到 FP 抖动）",
+            _r["sha256"]["equal"] is False, _r["sha256"]["equal"])
+        chk("repro：如实报出原始逐位差异行数与量级（−判读用，不是判据）",
+            _r["frac"]["raw_diff_rows"] == 1 and 0 < _r["frac"]["max_abs_diff"] < 1e-12, str(_r["frac"]))
+        # ② 负例 A：改一条 **qty** ⇒ 结构不等 ⇒ FAIL
+        _c = f"{_td2}/c.parquet"
+        _write_dec(_c, [_base[0], _base[1], ("ETHUSDT", "2024-02-01 00:00:00", "buy", 3.0,
+                                             "sig:open", 0.25)])
+        _r2 = repro(_a, _c)
+        chk("repro 负例：改一条 qty ⇒ FAIL（结构多重集不等，不是恒绿）",
+            _r2["verdict"] == "fail" and _r2["structure"]["only_in_a"] == 1
+            and _r2["structure"]["only_in_b"] == 1, str(_r2["structure"]))
+        # ③ 负例 B：frac 动 1e-6（远超 FP 抖动）⇒ FAIL
+        _e = f"{_td2}/e.parquet"
+        _write_dec(_e, [_base[0], _base[1], ("ETHUSDT", "2024-02-01 00:00:00", "buy", 2.0,
+                                             "sig:open", 0.25 + 1e-6)])
+        _r3 = repro(_a, _e)
+        chk("repro 负例：frac 动 1e-6 ⇒ FAIL（12 位归一不等于「什么都算等」）",
+            _r3["verdict"] == "fail" and _r3["frac"]["equal"] is False
+            and abs(_r3["frac"]["max_abs_diff"] - 1e-6) < 1e-12, str(_r3["frac"]))
+        # ④ 行数不等 ⇒ FAIL（多重集比较不能把"少一行"当等价）
+        _f = f"{_td2}/f.parquet"
+        _write_dec(_f, _base[:2])
+        chk("repro 负例：少一行 ⇒ FAIL（行数也进判据）", repro(_a, _f)["verdict"] == "fail")
+        # ⑤ run 目录形态（给目录 = 取其中的 decisions_final.parquet）
+        _rd_a, _rd_b = f"{_td2}/runA", f"{_td2}/runB"
+        import os as _os
+        _os.makedirs(_rd_a, exist_ok=True)
+        _os.makedirs(_rd_b, exist_ok=True)
+        _write_dec(f"{_rd_a}/decisions_final.parquet", _base)
+        _write_dec(f"{_rd_b}/decisions_final.parquet", _base)
+        chk("repro：给 run 目录也对（自动取 decisions_final.parquet）",
+            repro(_rd_a, _rd_b)["verdict"] == "pass")
+        try:
+            repro(f"{_td2}/nope", _rd_b)
+            chk("repro：路径不存在 ⇒ FileNotFoundError（CLI 层转 bad_args）", False, "没报错")
+        except FileNotFoundError:
+            chk("repro：路径不存在 ⇒ FileNotFoundError（CLI 层转 bad_args）", True)
 
     print("verify 自测：" + ("全部通过" if ok else "有 FAIL"))
     return 0 if ok else 1

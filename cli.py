@@ -20,6 +20,17 @@ from .loop import REVIEW_POINTS, STEPS, Loop
 from .pipeline import STRATEGY_EXE
 
 SCHEMA = 1
+#: `--mode rolling` 的**实现状态**（缺陷单 DEF-20261022-05，2026-10-22 定）。
+#:
+#: True  = **只是目录标签**：能过值域校验、产物目录按 `_rolling` 命名，但管线里**没有**
+#:         滚动/多折逻辑（与 `--mode full` 行为完全一致）。要 IS/OOS 请用 `strategy sweep`。
+#: False = pipeline 里真有 walk-forward 分支（`--folds/--oos-days` 产多折 + IS/OOS 汇总）。
+#:
+#: 🔴 这是**唯一开关**：`tests\test_backtest_cli.py` 的 `[mode]` 段按它校验「文档与实现必须一致」
+#: —— 实现了折叠逻辑却没翻这个值、或翻了却没实现，判据都会红。改状态时**三处文档同步**：
+#: 本文件 USAGE / `scripts\v2\CLI注册表.py`（= CLI清单.md 的生成源）/ `.agents\docs\回测产物规范.md`。
+ROLLING_IS_LABEL_ONLY = True
+
 USAGE = r"""\
 strategy —— A-data 策略层 CLI（阶段 5：研发循环）
 
@@ -30,6 +41,7 @@ strategy —— A-data 策略层 CLI（阶段 5：研发循环）
   模拟盘（★ 第三档：逐日推进 + 账户跨日连续；与回测同一套会计/同一个引擎）
   python -m strategy paper --strategy <策略文件> --start YYYYMMDD --end YYYYMMDD
                              --dir <账户目录> [--capital 100000] [--reset] [--json]
+      ⚠️ 仅支持 A股/ETF（加密/期货模拟盘未实现；传 `--crypto-anchor` 会被明确拒跑）。
       账户目录即模拟盘状态：cursor.json / account.json / pending.json / state/ / days/<日期>/
       续跑：不给 --reset 就从上一次 cursor.json 的 last_day 之后接着推进（无新交易日则跳过）
 
@@ -41,8 +53,17 @@ strategy —— A-data 策略层 CLI（阶段 5：研发循环）
                               [--universe-mode union|daily]                # 区间制池逐日成分用 daily
                               [--fill-mode next_open] [--sell-fill close] [--defer-max 3]
                               [--capital 100000] [--converge 4] [--max-positions N]
+                              [--manage-state-mode trial|prev]   # A股/ETF 的 manage 参考态
+                              [--crypto-anchor trial|prev]      # 加密/期货 的 manage 锚点
+                              [--mode full|rolling|signal]      # ⚠ rolling 只是**目录标签**
                               [--bars lake] [--ind F] [--out-dir DIR] [--report-root DIR]
                               [--no-report] [--json]
+      🔴 `--mode rolling` 目前**只是目录标签**：不做滚动/多折回测（管线里**没有** rolling 分支，
+      行为与 `--mode full` 完全一致）；要 IS/OOS 请用 `python -m strategy sweep`
+      （口径见 .agents\docs\回测产物规范.md「★ 模式 rolling」节）。
+      `--crypto-anchor prev` = 用**上一轮真实态**做 manage 参考态（目标权重/缩量原语必须带它，
+      否则参考态是 capital=1e9 的幻想试跑 ⇒ 目标差额按假权益算）。缺省 trial。
+      `--manage-state-mode` 是 A股/ETF 的同名开关（两域机制不同，别混用：传错域一律 rc=2）。
       缺省即文档五件套（next_open/close/3/1e5/converge=4）；未显式指定的项在 --json 的
       `cli_defaulted` 里回报。manage 策略要的 ind 快照由管线自建，调用侧无需准备。
       产物：报告/回测/<策略名>/<时刻>_<区间>_<模式>/（九件套），可 `runs list` 检索。
@@ -118,6 +139,7 @@ step backtest 自动管线（payload 带 strategy/bars 时）：
 
 后处理验证集（2026-10-11；移植自 CHESHI bt/ 工具箱，口径本地化见 verify.py 头部）：
   python -m strategy verify metrics      --run <run目录> [--annual-days N] [--json]
+  python -m strategy verify repro        --run-a <A> --run-b <B> [--json]   # 决策等价（不重跑）
   python -m strategy verify significance --run <run目录> [--n-perm N] [--n-boot N] [--seed S] [--json]
   python -m strategy verify regret       --run <run目录> [--min-profit 0.01] [--json]
   python -m strategy verify turnover     --run <run目录> [--json]
@@ -127,6 +149,10 @@ step backtest 自动管线（payload 带 strategy/bars 时）：
       significance=符号翻转 p 值 + Bootstrap 95%CI + DW 前置门；regret=FIFO 逐笔配对 + 持有期
       MFE/MAE + 后悔交易占比与止盈线指引；turnover=换手/持仓数/集中度/容量占比。
       ⚠️ 年化日数取引擎自报（A股 244 / 加密 365）；全部分量按**窗口口径**（equity_curve.csv）。
+      repro = **决策等价**判据（2026-10-22，DEF-20261022-07）：比两份 decisions_final.parquet 的
+      **结构多重集 + frac round(12) 多重集**（PASS/FAIL，rc 0/1）。**不要比 sha256** ——
+      DuckDB 并行聚合让 frac 末位抖动（实测同代码同输入两跑 1433 行差 7.1e-15 ≈ 1 ULP），
+      sha 判据会结构性假红；repro 的输出同时给 `sha_equal` 作对照证据。
 
 验收 oracle（收益率路径；2026-09-30 CLI 审计 P2-7 补 CLI——此前只能 import）：
   python -m strategy returns --bars base.parquet --weights w.parquet
@@ -312,11 +338,13 @@ def _print_human(cmd: str, data: dict[str, Any]) -> None:
                 v = _r.get("max_drawdown")
                 return f"-{v * 100:.2f}%" if isinstance(v, (int, float)) else "—"
 
+            # DEF-20261022-08：`inputs_dirty=true` 的 run **不能当干净基线**（跑动期间 lake 被写过）
+            _dirty = ("  ⚠输入并发写" if r.get("inputs_dirty") else "")
             print(f"  {r['strategy']:<16} {r['when']} {r['mode']:<7} "
                   f"{r.get('start') or '?'}-{r.get('end') or '?'} "
                   f"收益 {_p('total_return'):>9} 回撤 {_dd():>9} "
                   f"夏普 {r.get('sharpe') if r.get('sharpe') is not None else '—':>6} "
-                  f"成交 {r.get('trades') if r.get('trades') is not None else '—':>5}")
+                  f"成交 {r.get('trades') if r.get('trades') is not None else '—':>5}{_dirty}")
     elif cmd == "loop journal":
         rows = data.get("entries") or []
         print(f"台账 {len(rows)} 条（自 seq {data.get('since_seq')}，最新 {data.get('seq')}）")
@@ -459,6 +487,10 @@ def _print_sweep(data: dict[str, Any]) -> None:
         print(f"  区间 {p['period']['start']}~{p['period']['end']}"
               + (f"   样本外 {p['oos']['start']}~{p['oos']['end']}" if p.get("oos") else "   样本外 无"))
         print(f"  排序指标 {p['metric']}   池 {p.get('universe') or '（策略 CONFIG）'}")
+        # 生效数据源（DEF-20261022-06）：修前 dry-run 只给 universe，不给 bars ⇒
+        # "32 组全失败"要等跑完才知道（根因还是它）。
+        print(f"  数据源 {p.get('bars')}（来源 {p.get('bars_source')}）"
+              f"   建议引用口径 {p.get('primary')}")
         print("  网格 " + "   ".join(f"{k}×{v}" for k, v in p["grid_sizes"].items())
               + f"  ⇒ 组合 {p['combos']}（上限 {p['max_combos']}）")
         if p.get("overflow"):
@@ -728,7 +760,11 @@ def _paper(args: list[str], cmd: str, as_json: bool) -> int:
     from .sources import DEFAULT_DOMAIN, resolve_domain, domain_manage
     from .loader import load as load_strategy
 
-    strs = {"--strategy": "", "--start": "", "--end": "", "--dir": "", "--exe": ""}
+    strs = {"--strategy": "", "--start": "", "--end": "", "--dir": "", "--exe": "",
+            # DEF-20261022-13 的 paper 侧：**接受参数但 fail-closed 说明它在这条路上无效**
+            # —— `run_paper` 走的是 A股/ETF 的直连式 `run_manage(anchors_dir=…)`，
+            # 加密/期货的模拟盘尚未实现 ⇒ 静默收下这个旗标才是真缺陷。
+            "--crypto-anchor": ""}
     nums: dict[str, float] = {}
     reset = False
     i = 0
@@ -756,6 +792,15 @@ def _paper(args: list[str], cmd: str, as_json: bool) -> int:
         raise BadArgs("paper 缺少 --strategy <策略文件路径>")
     if not os.path.exists(strategy):
         raise BadArgs(f"策略文件不存在：{strategy}")
+    if strs["--crypto-anchor"]:
+        _v = strs["--crypto-anchor"]
+        if _v not in ("trial", "prev"):
+            raise BadArgs(f"--crypto-anchor 须为 trial|prev，得到 {_v!r}")
+        raise BadArgs(
+            "paper 目前只支持 A股/ETF（直连式 `run_manage`：真实账户逐日推进），"
+            f"加密/期货的模拟盘尚未实现 ⇒ `--crypto-anchor {_v}` 在这条路上**没有落点**"
+            "（收下不改行为 = 静默降级，故直接拒跑）。要跑加密锚点回测请用："
+            "`python -m strategy backtest --crypto-anchor prev ...`")
     adir = strs["--dir"]
     if not adir:
         raise BadArgs("paper 缺少 --dir <账户目录>（模拟盘状态就存在这里）")
@@ -849,6 +894,10 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
         "--strategy": "", "--pool": "", "--start": "", "--end": "",
         "--params": "", "--params-file": "", "--bars": "", "--bars-intraday": "", "--ind": "",
         "--out-dir": "", "--report-root": "", "--universe-mode": "", "--manage-state-mode": "",
+        # 加密/期货的**锚点模式**（DEF-20261022-13）：此前只能走库内
+        # `run_backtest_pipeline(pl["crypto_anchor"]="prev")` —— CLI 用户根本够不到，
+        # 于是「目标权重/缩量型 manage 需要真实参考态」这条在本仓等于没有实现。
+        "--crypto-anchor": "",
         "--fill-mode": "", "--sell-fill": "", "--mode": "",
         # 状态三件套输出目录（manage 契约）。**三域共用**：引擎 `--emit-state` 落
         # trades/positions/equity 三张表；此前只有 Python 侧直接调 exe 的 manage 路径能用，
@@ -900,9 +949,25 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
     mode = strs["--mode"] or "full"
     if mode not in ("full", "rolling", "signal"):
         raise BadArgs(f"--mode 须为 full|rolling|signal，得到 {mode!r}")
+    # 🔴 DEF-20261022-05（2026-10-22）：`--mode rolling` **只是目录标签**时必须在**跑之前**
+    # 就说出来 —— 修前它能过值域校验、产物目录也叫 `_rolling`，与 `--mode full` 行为完全一致，
+    # 而"名字"让人以为系统支持滚动验证（生产模式正是据此把 W2 当样本外，产出"定稿 v2"后被撤回）。
+    # rc 不动（既有绿 run 不许因此变红），但**每一跑都出声** + 三处文档明写 + 判据钉住文案。
+    if mode == "rolling" and ROLLING_IS_LABEL_ONLY:
+        print("⚠️ --mode rolling 目前**只是目录标签**：不做滚动/多折回测，"
+              "行为与 --mode full 完全一致（管线里没有 rolling 分支）。\n"
+              "   要 IS/OOS（样本内选参 / 样本外验证）请用：python -m strategy sweep "
+              "--spec <spec.json>（见 .agents\\docs\\回测产物规范.md「★ 模式 rolling」节）。",
+              file=sys.stderr, flush=True)
     _msm = strs["--manage-state-mode"]
     if _msm and _msm not in ("trial", "prev"):
         raise BadArgs(f"--manage-state-mode 须为 trial|prev，得到 {_msm!r}")
+    # DEF-20261022-13：`--crypto-anchor` 取值 fail-closed（拼错不许静默当缺省 trial 跑）
+    _canchor = strs["--crypto-anchor"]
+    if _canchor and _canchor not in ("trial", "prev"):
+        raise BadArgs(f"--crypto-anchor 须为 trial|prev，得到 {_canchor!r}"
+                      f"（trial=缺省，参考态是 capital=1e9 的幻想试跑；"
+                      f"prev=上一轮真实态，目标权重/缩量型 manage 必须用这个）")
     um = strs["--universe-mode"]
     if um and um not in ("union", "daily"):
         raise BadArgs(f"--universe-mode 须为 union|daily，得到 {um!r}")
@@ -991,6 +1056,19 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
         pl["universe_mode"] = um
     if _msm:
         pl["manage_state_mode"] = _msm      # manage 参考态模式（目标仓位原语需要 prev）
+    if _canchor:
+        # 🔴 **不许静默忽略**：A股/ETF（直连式域）根本不读 `crypto_anchor`，传了等于没传
+        # ⇒ 在这里 fail-closed 并指路到对应的开关（与"缺数据不许用 0 糊"同一条纪律）。
+        from .sources import resolve_domain as _resolve_domain
+        _dom = _resolve_domain(_eff_bars_for_domain)
+        _akeys = tuple(getattr(_dom, "anchor_pl_keys", ()) or ())
+        if "crypto_anchor" not in _akeys:
+            raise BadArgs(
+                f"--crypto-anchor 只对**锚点式域**（加密/期货，pl 键 crypto_anchor）生效；"
+                f"当前生效数据源是 {_eff_bars_for_domain!r}"
+                f"（域={getattr(_dom, 'key', None) or '显式快照/未注册'}）⇒ 传了也不会被读。"
+                f"A股/ETF 请用 `--manage-state-mode prev`（目标仓位原语的参考态开关）")
+        pl["crypto_anchor"] = _canchor    # 锚点模式（加密；期货域把该键作为次优先声明）
     if strs["--ind"]:
         # 🔴 2026-10-08 review L7-03：此前只判非空不判存在 ⇒ 路径写错逃逸成
         # `rc=3 error: FileNotFoundError`（内部错误），而这是**用户输入错**（rc=2）。
@@ -1428,7 +1506,9 @@ def _verify(args: list[str], cmd: str, as_json: bool) -> int:
     i = 0
     while i < len(rest):
         k = rest[i]
-        if k in ("--run", "--min-profit", "--n-perm", "--n-boot", "--seed", "--annual-days"):
+        if k in ("--run", "--min-profit", "--n-perm", "--n-boot", "--seed", "--annual-days",
+                 # 2026-10-22（DEF-20261022-07）：决策等价复现判据的两侧
+                 "--run-a", "--run-b"):
             opts[k] = _get(rest, k, i)
             i += 2
         elif k == "--self-test":
@@ -1448,11 +1528,38 @@ def _verify(args: list[str], cmd: str, as_json: bool) -> int:
         except ValueError:
             raise BadArgs(f"{key} 须为数值，得到 {v!r}") from None
 
+    from . import verify as V
+    # ---- repro：**决策等价**判据（DEF-20261022-07）——不读单个 run 的绩效，比两份决策 --------
+    if act == "repro":
+        a, b = (opts.get("--run-a") or "").strip(), (opts.get("--run-b") or "").strip()
+        if not (a and b):
+            raise BadArgs("verify repro 需要 --run-a <A> --run-b <B>"
+                          "（各给 run 目录或 decisions_final.parquet）")
+        try:
+            data = V.repro(a, b)
+        except FileNotFoundError as e:
+            raise BadArgs(str(e)) from None
+        _rc = 0 if data["verdict"] == "pass" else 1
+        data["kind"] = "repro"
+        if as_json:
+            _ok(cmd, data, True)
+            return _rc                      # 与人读路径同一退出码（否则 CI 里恒绿）
+        st, fr, sh = data["structure"], data["frac"], data["sha256"]
+        print(f"决策等价复现  A={data['a']}")
+        print(f"              B={data['b']}")
+        print(f"  行数  A={data['rows']['a']}  B={data['rows']['b']}")
+        print(f"  结构多重集  {'✅ 全等' if st['equal'] else '❌ 不等'}"
+              f"（only_in_A {st['only_in_a']} / only_in_B {st['only_in_b']}）")
+        print(f"  frac round({fr['digits']}) 多重集  {'✅ 全等' if fr['equal'] else '❌ 不等'}"
+              f"（原始逐位不同 {fr['raw_diff_rows']} 行，最大绝对差 {fr['max_abs_diff']:.3g}）")
+        print(f"  sha256  {'相同' if sh['equal'] else '**不同**（预期：并行 FP 抖动，不作判据）'}")
+        print(f"  ⇒ {data['verdict'].upper()}　判据 = {data['criterion']}")
+        return _rc
+
     if not opts.get("--run"):
         raise BadArgs("verify 缺少 --run <run目录>（python -m strategy --help）")
     run = opts["--run"]
     nd = _num("--annual-days", None)
-    from . import verify as V
     try:
         if act == "metrics":
             data = V.ext_metrics(run, nd)

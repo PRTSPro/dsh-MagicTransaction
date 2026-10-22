@@ -215,6 +215,51 @@ def validate_universe(universe: object) -> list[str]:
     return out
 
 
+def crypto_symbol_list(spec: object, *, what: str = "exclude_symbols") -> list[str]:
+    r"""把"一串加密符号"规范成**去重保序**的清单（DEF-20261022-22 交付）。
+
+    为什么要它：`exclude_symbols` 这类"点名"声明必须与 `universe` 的 `crypto:` 清单用
+    **同一条**符号规则（`_CRYPTO_SYM`）—— 两处各写一份正则必然漂移，漂移的后果是
+    "universe 认的符号，排除项不认"（或反过来），而这类不一致只在某些池子上才暴露。
+
+    接受形态：`None` / 空串（= 不排除）、`list[str]`、逗号或空白分隔的 `str`。
+    每个 token 须匹配 `[A-Z0-9]{2,20}`（**大写**，与 `crypto:` 清单同规则；不做静默 upper
+    —— 拼错大小写就等于没排除，宁可在装配前报错点名）。非法/空 token ⇒ `BadArgs`。
+    """
+    if spec is None:
+        return []
+    if isinstance(spec, str):
+        toks = [t for t in re.split(r"[,\s]+", spec.strip()) if t]
+    elif isinstance(spec, (list, tuple, set)):
+        toks = []
+        for it in spec:
+            if not isinstance(it, str):
+                raise BadArgs(f"CONFIG.{what} 的元素须为 str，得到 {type(it).__name__}: {it!r}")
+            toks += [t for t in re.split(r"[,\s]+", it.strip()) if t]
+    else:
+        raise BadArgs(
+            f"CONFIG.{what} 须为 list[str] 或逗号分隔的 str，得到 {type(spec).__name__}")
+    bad: list[str] = []
+    out: list[str] = []
+    seen: set[str] = set()
+    for t in toks:
+        if not _CRYPTO_SYM_RE.match(t):
+            if t not in bad:
+                bad.append(t)
+            continue
+        if t not in seen:
+            seen.add(t)
+            out.append(t)
+    if bad:
+        shown = ", ".join(_crypto_name_disp(t) for t in bad[:_CRYPTO_DIAG_MAX])
+        more = f"（另 {len(bad) - _CRYPTO_DIAG_MAX} 个未列出）" if len(bad) > _CRYPTO_DIAG_MAX else ""
+        raise BadArgs(
+            f"CONFIG.{what} 含 {len(bad)} 个非法符号 [{shown}]{more}"
+            f"（允许 {_CRYPTO_SYM}：{_CRYPTO_SYM_MIN}~{_CRYPTO_SYM_MAX} 位**大写**字母/数字，"
+            f"与 universe 的 crypto: 清单同一条规则）—— 拼错的排除项等于没排除，故拒跑")
+    return out
+
+
 def crypto_symbols_of(universe: object) -> list[str]:
     """从 universe 里取加密标的（`crypto:` 项）；无则空列表。
 
