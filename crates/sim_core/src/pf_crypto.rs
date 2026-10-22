@@ -79,6 +79,14 @@ pub struct PfCrypto {
     pub realized_pnl: f64,
     /// 累计资金费支出（正数 = 净支出）
     pub funding_paid: f64,
+    /// **逐标的**资金费累计：`code → (净支出, 结算笔数)`（DEF-20261022-20 交付）。
+    ///
+    /// 为什么要有它：`funding_paid` 只有一个总数，"这笔钱是谁贡献的"必须能自证 ——
+    /// 2026-10-22 的 OOS 基线里 **1 个标的（LABUSDT）占了 94%** 的资金费收入
+    /// （−112,305 / −119,799），只给总数会让复核者以为"是不是符号/单位写反了"，
+    /// 反复做独立复算（那次差 7.5 倍的根因就是没能看见"是单一标的"）。
+    /// 空表 = 没有资金费发生（与旧行为逐位一致：本字段只累加、不参与任何判定）。
+    pub funding_by_symbol: BTreeMap<String, (f64, u32)>,
     pub taker_rate: f64,
     pub maker_rate: f64,
     pub slippage: f64,
@@ -135,6 +143,7 @@ impl PfCrypto {
             total_fees: 0.0,
             realized_pnl: 0.0,
             funding_paid: 0.0,
+            funding_by_symbol: BTreeMap::new(),
             taker_rate: crypto::TAKER_RATE,
             maker_rate: crypto::MAKER_RATE,
             slippage: crypto::SLIPPAGE,
@@ -410,6 +419,25 @@ impl PfCrypto {
     /// `settlements` 由调用方用 [`crypto::funding_settlements`] 算好（它需要 bar 跨度
     /// 与槽位去重集，那属于引擎的时序知识，不该塞进账本）。
     /// 返回本次净支出（正 = 账户现金减少）。
+    ///
+    /// ## 符号与单位约定（**DEF-20261022-20 把它钉在这里，别再靠猜**）
+    ///
+    /// | 量 | 单位 | 语义 |
+    /// |:--|:--|:--|
+    /// | `p.size` | **币数量**（不是名义额） | 1.0 = 1 个 BTC |
+    /// | `mark_price` | 计价币/USDT | 交易所**标记价**（资金费按 `size × mark` 计名义额） |
+    /// | `rate` | **每结算间隔**的小数（0.0001 = 0.01%） | 有正负：>0 = 多头付空头 |
+    /// | `payment` | USDT，正 = **现金流出** | `size × mark × rate × direction × settlements` |
+    /// | `self.funding_paid` | 累计 USDT，**正 = 净支出**（负数 = 净收） | `Σ payment` |
+    ///
+    /// 🔴 **`rate` 是"每次结算"的费率，不是"每 8h"的费率**：多数合约 8h 一结，但
+    /// 交易所会在费率触顶/贴底时把间隔切到 4h 甚至 **1h**（实测 LABUSDT 2026-06 整整
+    /// 一个月是 1h 一结、费率 −0.1%~−2%/次）。真实费率路径（引擎 `apply_funding` 第一分支）
+    /// 按表里 `funding_time` **逐笔**结 ⇒ 1h 的 24 笔就结 24 次；只有**固定费率**
+    /// 兜底路径才用 8h 假设（`settlements` 参数就是给那条路径折算次数的）。
+    ///
+    /// 语义边界（与交易所一致）：开仓**那一刻**的结算不算（仓位还没建），平仓**那一刻**
+    /// 的结算要算（该仓位确实持过了结算瞬间）—— 这个次序由引擎保证（资金费在撮合之前跑）。
     pub fn apply_funding(
         &mut self,
         code: &str,
@@ -445,6 +473,13 @@ impl PfCrypto {
         // （`crypto::check_liquidation_with(size, entry, direction, leverage, adverse, mmr)`），
         // 从头到尾不读 `p.margin` —— 故这里保持保证金为名义值也不会削弱风控。
         self.funding_paid += payment;
+        // 逐标的分解（DEF-20261022-20）：只累加，不参与任何判定 ⇒ 对既有读数零影响
+        let e = self
+            .funding_by_symbol
+            .entry(code.to_string())
+            .or_insert((0.0, 0));
+        e.0 += payment;
+        e.1 += settlements;
         payment
     }
 
@@ -636,6 +671,61 @@ mod tests {
             (marked - closed - fee).abs() < 1e-6,
             "marked={marked} closed={closed} fee={fee}"
         );
+    }
+
+    /// 🔴 **DEF-20261022-20 的最小可复现用例**：1 标的 / 1 次结算 / 手算逐位对齐。
+    ///
+    /// 刻意让 **结算时的标记价（250）≠ 开仓价（100）**：这正是那次"复算差 7.5 倍"的根因 ——
+    /// 复核脚本拿**开仓价**当名义额，而账本用的是**结算时刻的标记价**
+    /// （`payment = size × mark_price × rate × direction`）。持仓几个月、标的价格涨 2.5 倍时，
+    /// 两者相差就是 2.5 倍，且**方向看起来还相反**（收得更多/付得更多）。
+    ///
+    /// 手算（size=50 币、mark=250、rate=−0.002、多头）：
+    ///   payment = 50 × 250 × (−0.002) × (+1) = **−25** ⇒ 账户**收** 25 USDT。
+    #[test]
+    fn funding_uses_settlement_mark_price_not_entry_price() {
+        let mk = || {
+            let mut pf = PfCrypto::new(100_000.0);
+            pf.slippage = 0.0;
+            pf.taker_rate = 0.0;
+            pf.maker_rate = 0.0;
+            pf.open("BTCUSDT", 1, 100.0, 50.0, "t0", Some(1.0)).unwrap();
+            pf
+        };
+        // ① 多头、负费率 ⇒ 收钱
+        let mut a = mk();
+        let paid = a.apply_funding("BTCUSDT", 250.0, -0.002, 1);
+        assert!(
+            (paid - (-25.0)).abs() < 1e-12,
+            "多头 × 负费率应收 25，实得 {paid}（若按开仓价 100 会算成 −10 = 2.5 倍偏差）"
+        );
+        assert!((a.funding_paid - (-25.0)).abs() < 1e-12);
+        assert_eq!(a.funding_by_symbol["BTCUSDT"].1, 1, "逐标的结算笔数");
+        assert!((a.funding_by_symbol["BTCUSDT"].0 - (-25.0)).abs() < 1e-12);
+
+        // ② 同一价位、同一费率、**空头** ⇒ 付钱（符号由 direction 决定，其余不变）
+        let mut b = PfCrypto::new(100_000.0);
+        b.slippage = 0.0;
+        b.taker_rate = 0.0;
+        b.maker_rate = 0.0;
+        b.open("BTCUSDT", -1, 100.0, 50.0, "t0", Some(1.0)).unwrap();
+        let paid_b = b.apply_funding("BTCUSDT", 250.0, -0.002, 1);
+        assert!(
+            (paid_b - 25.0).abs() < 1e-12,
+            "空头 × 负费率应付 25，实得 {paid_b}"
+        );
+
+        // ③ 多次结算的是**累加**（1h 间隔的合约一天 24 笔，就是 24 次累加，不是"一天 3 次"）
+        let mut c = mk();
+        for _ in 0..24 {
+            c.apply_funding("BTCUSDT", 250.0, -0.002, 1);
+        }
+        assert!(
+            (c.funding_paid - (-600.0)).abs() < 1e-9,
+            "24 笔 × (−25) = −600，实得 {}",
+            c.funding_paid
+        );
+        assert_eq!(c.funding_by_symbol["BTCUSDT"].1, 24);
     }
 
     #[test]

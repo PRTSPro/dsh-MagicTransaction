@@ -32,9 +32,16 @@
 //!
 //! ## 尺寸口径
 //!
+//! - `weight` 给了 → **目标权重**协议（契约 v7，2026-10-22 / DEF-20261022-02）：
+//!   本次下单让该标的**名义额**达到 `权益 × weight`（`margin = 名义 / 杠杆`）。优先级最高
+//!   （给了 weight 就不看 `frac`/`qty`）。语义与 A 股主引擎一致，见 [`open_by_weight`]。
 //! - `frac` 给了 → 投入 `可用现金 × frac` 作为**保证金**，仓位 = 保证金 × 杠杆 / 价格
-//! - `qty` 给了 → 直接指定数量（整数；小数请用 `frac`）
+//! - `qty` 给了 → 直接指定数量（整数；小数请用 `frac` 或 `weight`）
 //! - 都没给 → `cfg.size_fraction × 可用现金` 作为保证金
+//! - **每笔杠杆**（契约 v7 / DEF-20261022-03 ②）：决策带 `leverage` 列就用它，
+//!   缺列 ⇒ 回落全局 `--leverage`
+//! - **部分平仓**（契约 v7 / DEF-20261022-03 ③）：决策带 `close_frac` ⇒ 只平当前持仓的该比例；
+//!   缺列 ⇒ 全平（既有行为）
 //!
 //! ## 时序（每根 bar 的处理次序，与参考实现 `before_rebalance_bar` 同序）
 //!
@@ -91,6 +98,23 @@ pub struct CryptoCfg {
     pub maint_tiers: Option<String>,
     /// `--liq-fee-rate` 是否**显式**给过（显式优先于档位文件里的逐符号费率）
     pub liq_fee_explicit: bool,
+    /// **目标权重双向**（DEF-20261022-18，2026-10-23）：`weight` 协议从"只增"变"可增可减"。
+    ///
+    /// 缺省 `false` = **与引入前逐位相同**（目标已满足/下移仍拒单，见 [`open_by_weight`]）。
+    /// `true` 时：`权益×weight < 现有市值` ⇒ 走 [`PfCrypto::close`] **减仓**（不是拒单），
+    /// 于是"日频再平衡 / 回撤闸门 / 净敞口上限"这类**持久下调敞口**的机制第一次可表达。
+    ///
+    /// 🔴 为什么要开关而不是直接改语义：`weight` 的"Δ≤0 拒单"是**契约 v7 已发布行为**
+    /// （2026-10-22，DEF-20261022-02 的 ② 号边界，带回归用例）。静默改掉会让既有
+    /// weight 型 run 的拒单变成成交 —— 那是"结论变了却没有信号"。
+    pub weight_rebalance: bool,
+    /// **再平衡死区**（占权益的比例）：`|目标−现有|/权益 ≤ 该值` ⇒ **不动手**（no-op，不拒单）。
+    ///
+    /// 只在 `weight_rebalance=true` 时有意义；缺省 `0.0` = 严格贴合目标。
+    /// 为什么需要它：日频再平衡的对手是**权益漂移**（权益每天变 ⇒ 同一份 weight 的目标金额
+    /// 每天变），没有死区时每一根 bar 都会产生一笔微调成交 —— 换手/手续费会吃掉收益
+    /// （缺陷单 DEF-20261022-21 §5 反方考量点名了这条）。
+    pub rebalance_tol: f64,
     pub emit_state: Option<String>,
 }
 
@@ -114,6 +138,8 @@ impl Default for CryptoCfg {
             liquidation_enabled: true,
             maint_tiers: None,
             liq_fee_explicit: false,
+            weight_rebalance: false,
+            rebalance_tol: 0.0,
             emit_state: None,
         }
     }
@@ -278,18 +304,33 @@ pub struct CryptoSummary {
     /// 真实资金费表里各符号的**结算间隔中位数（小时）**（D-FUNDIDX 回显）；
     /// 无表时为空。消费侧用它判"固定 8h 口径对该符号准不准"。
     pub funding_intervals_h: BTreeMap<String, f64>,
-    /// **显式 `frac == 0` 被跳过（不开仓）的决策条数**（契约 v5 口径，2026-10-16）。
+    /// **逐标的**资金费累计：`code → (净支出, 结算笔数)`（DEF-20261022-20 交付）。
     ///
+    /// 消费侧最常问的两个问题都由它回答：①"这 12 万是谁贡献的"（实测 OOS 基线
+    /// **LABUSDT 一只占 94%**）；②"这个符号一天结几次"（笔数/持仓天数 = 实际间隔，
+    /// 与 `funding_intervals_h` 互为独立证据）。累加在 `PfCrypto` 里做，本字段只搬运。
+    pub funding_by_symbol: BTreeMap<String, (f64, u32)>,
+    /// **显式 `frac == 0` 被跳过（不开仓）的决策条数**（契约 v5 口径，2026-10-16）。    ///
     /// 语义 = 策略显式声明"这一仓我不要"：不成交、**不进 `rejects`**（不是执行失败），
     /// 但**必须计数** —— 否则"策略算错给出 0"会静默变成"没信号"。
     /// 只对"会开/加新仓"的决策生效；平仓（`reduce_only`）与反手平旧腿照常执行；
     /// 越界（<0 / >1）**仍走 fail-closed 进 `rejects`**（口径未放宽）。
     pub frac_zero_n: usize,
+    /// **目标权重双向模式**（DEF-20261022-18）：落在"目标已满足/死区"的**不动手**决策数。
+    ///
+    /// 与 `rejects` **刻意分开**：日频再平衡的绝大多数决策日都是"已满足"（权益漂移使目标
+    /// 每天微变），若进拒单会把真正的失败淹掉。只在 `--weight-rebalance` 打开时可能非 0。
+    pub rebalance_noop_n: usize,
+    /// **目标权重下移产生的减仓成交数**（`reduce`/`close`）—— "能力真的生效了"的产物证据。
+    pub rebalance_reduce_n: usize,
 }
 
 /// 真实资金费序列：`symbol → 按时间升序的 (结算时刻, 费率, 标记价)`。
 ///
-/// 费率是 **per-8h 小数**（`0.0001` = 0.01%），**有正负**：正 = 多头付空头。
+/// 费率单位 = **该次结算**的小数（0.0001 = 0.01%），**有正负**：正 = 多头付空头。
+/// 🔴 **不是"per-8h"**（DEF-20261022-20 修正）：交易所会在极端行情把间隔切成 4h/1h
+/// （实测 `LABUSDT` 2026-06 整月 1h 一结、单次 −0.1%~−2%），按表里的 `funding_time`
+/// **逐笔**结才对 —— 每条记录都对应交易所**真收过一次**。
 /// 标记价用交易所给的 `mark_price`（**不是 bar 收盘价**）—— 资金费按标记价的名义额计，
 /// 拿收盘价算是常见但真实的偏差。
 pub type FundingTable = BTreeMap<String, Vec<(String, f64, f64)>>;
@@ -736,6 +777,12 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
     //      · 只有"开/加新仓"的决策会被跳过；
     //      · 越界（<0 / >1）仍走 `execute` 里的 fail-closed（进 `rejects`）—— **口径未放宽**。
     let mut frac_zero_n = 0usize;
+    // 目标权重双向模式的两个计数器（DEF-20261022-18，2026-10-23）：
+    //   · `rebalance_noop_n`   = "目标已满足/落在死区"的不动手决策数（**不进 rejects**）
+    //   · `rebalance_reduce_n` = 由 `weight` 下移产生的减仓成交数（`reduce`/`close`）
+    // 只在 `weight_rebalance=true` 时非 0 ⇒ 既有 run 的产物里这两个字段恒 0（可核）。
+    let mut rebalance_noop_n = 0usize;
+    let mut rebalance_reduce_n = 0usize;
 
     let mut trades: Vec<CryptoTrade> = Vec::new();
     let mut rejects: Vec<CryptoReject> = Vec::new();
@@ -1116,19 +1163,35 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
                 // 🔴 显式 `frac == 0` ⇒ **不开仓 + 计数**（语义见 `frac_zero_n` 声明处）。
                 //    判定"会不会开/加新仓"用与 `execute()` 同源的 2 行规则：
                 //    持反向仓 ⇒ 走平旧分支（不吃 frac，照常执行）；否则开/加 ⇒ 跳过。
+                //
+                //    ⚠️ 契约 v7（2026-10-22）：`weight` 在时 **frac 不参与定仓**
+                //    （见 `execute` 的尺寸分派）⇒ 这里的跳过判定也只看"没有 weight"的行，
+                //    否则一条显式给了目标权重的决策会被同行的 frac=0 静默吞掉。
+                //    缺列（既有决策文件）时该条件与改动前**逐字等价**。
                 {
                     let want_long = d.action == "buy";
                     let reverse = pf
                         .positions
                         .get(&d.ts_code)
                         .is_some_and(|p| (p.direction > 0) != want_long);
-                    if d.frac == Some(0.0) && !d.reduce_only && !reverse {
+                    if d.frac == Some(0.0) && d.weight.is_none() && !d.reduce_only && !reverse {
                         frac_zero_n += 1;
                         continue;
                     }
                 }
                 match execute(&mut pf, d, dbar, cfg, &mut marks) {
-                    Ok(tr) => {
+                    // `Ok(None)`（DEF-20261022-18）：目标权重双向模式下"死区/已满足"的
+                    // **不动手** —— 不是拒单（日频再平衡天天会遇到），计数即可。
+                    Ok(None) => rebalance_noop_n += 1,
+                    Ok(Some(tr)) => {
+                        if d.weight.is_some()
+                            && cfg.weight_rebalance
+                            && tr.action != "open"
+                            && tr.action != "increase"
+                        {
+                            // 目标权重**减仓**支产生的成交（`reduce`/`close`）—— 产物可见
+                            rebalance_reduce_n += 1;
+                        }
                         trades.push(tr);
                         // ③b 成交后**立即复查强平**（对齐参考实现 `after_rebalance_bar`）：
                         // 开仓当根就出现不利插针时，只在成交前检查会漏掉 —— 那正是
@@ -1263,7 +1326,10 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
         liq_fee_unmodeled_n,
         liq_fee_covered,
         funding_intervals_h,
+        funding_by_symbol: pf.funding_by_symbol.clone(),
         frac_zero_n,
+        rebalance_noop_n,
+        rebalance_reduce_n,
     })
 }
 
@@ -1319,7 +1385,7 @@ fn execute(
     bar: &Bar,
     cfg: &CryptoCfg,
     marks: &mut BTreeMap<String, f64>,
-) -> Result<CryptoTrade, String> {
+) -> Result<Option<CryptoTrade>, String> {
     let code = d.ts_code.as_str();
     // 撮合视图价（`exec_*` = 有 raw 列用 raw，否则回退信号价）—— 加密无复权，
     // 两者本应相同；走 `exec_*` 是为了让"误喂了一份带 raw 列的 A 股式快照"也不会混价。
@@ -1365,41 +1431,88 @@ fn execute(
     if let Some(p) = &held
         && (p.direction > 0) != want_long
     {
-        let tr = pf.close(code, price, None, &bar.time)?;
-        return Ok(trade_from_value(&tr, &bar.date, &bar.time, &d.time));
+        // 契约 v7（2026-10-22 / DEF-20261022-03 ③）：`close_frac` = **部分平仓比例**。
+        // 缺列/NULL ⇒ `None` ⇒ 全平 —— 这是引入该列**之前**本分支的全部语义，
+        // 故旧决策文件与既有 run 的行为**逐字节不变**（回归见 `close_frac_*` 用例）。
+        // `close_frac >= 1` 时同样走 `None`（全平）：避免 `round_size(1.0×size)` 把数量
+        // 舍掉 1e-6 后留下"残渣仓"（`pf.close` 只在 ratio≈1 时才删仓）。
+        let part = match d.close_frac {
+            None => None,
+            Some(f) => {
+                if !(0.0 < f && f <= 1.0) {
+                    return Err(format!("close_frac 非法（须在 (0,1]，实际 {f}）"));
+                }
+                if f >= 1.0 { None } else { Some(p.size * f) }
+            }
+        };
+        let tr = pf.close(code, price, part, &bar.time)?;
+        return Ok(Some(trade_from_value(&tr, &bar.date, &bar.time, &d.time)));
+    }
+
+    // `close_frac` 只对**平仓路径**有意义（见 `input::Decision::close_frac`）：能走到这里
+    // 说明这条决策不平仓（空仓 / 同向加仓）⇒ **fail-closed 拒单**，不静默忽略
+    // （忽略的后果是"缩仓"被执行成"加仓"，方向相反的静默错误）。
+    if let Some(f) = d.close_frac {
+        return Err(format!(
+            "close_frac={f} 只用于平仓决策，但当前{} —— 拒单（不静默忽略、也不改判为加仓）",
+            if held.is_none() {
+                "空仓"
+            } else {
+                "已持同向仓位"
+            }
+        ));
     }
 
     // --- 同向或空仓 → 开/加 ---
     let direction: i32 = if want_long { 1 } else { -1 };
-    let lev = cfg.leverage;
+    // **每笔杠杆**（契约 v7 / DEF-20261022-03 ②）：决策带 `leverage` 就用它，
+    // 缺列/NULL ⇒ 回落全局 `--leverage`（`cfg.leverage`）—— 缺列时与改动前逐字节一致。
+    let lev = d.leverage.unwrap_or(cfg.leverage);
+    // 拒单文案里的来源标记：只在**决策给了杠杆**时追加（全局路径的文案与改动前逐字相同）
+    let lev_src = if d.leverage.is_some() {
+        "（来自决策 leverage 列）"
+    } else {
+        ""
+    };
     // 🔴 **杠杆上下界 fail-closed**（2026-10-04 实盘保真轮）：原先只校验"正的有限数"
     // （main.rs），实测 `--leverage 0.5` 与 `--leverage 1000` 都 rc=0 照跑 ——
     // 而实盘下不出这两种单（Binance USDT-M 天花板 125x，且逐标的更低）。
     // 静默接受非法杠杆 = 回测数字来自一个下不出去的配置。
     if !(lev.is_finite() && lev >= 1.0) {
-        return Err(format!("杠杆非法：{lev}（实盘最低 1x，<1 无意义）"));
+        return Err(format!(
+            "杠杆非法：{lev}{lev_src}（实盘最低 1x，<1 无意义）"
+        ));
     }
     if lev > rules::MAX_LEVERAGE {
         return Err(format!(
-            "杠杆超上限：{lev}x > 交易所天花板 {}x（逐标的真实上限更低，见 leverageBracket）",
+            "杠杆超上限：{lev}x{lev_src} > 交易所天花板 {}x（逐标的真实上限更低，见 leverageBracket）",
             rules::MAX_LEVERAGE
         ));
     }
-    // 尺寸：frac = 现金比例（作为保证金）；qty = 直接数量；缺省 = size_fraction
-    let (margin_budget, explicit_qty) = match (d.frac, d.qty) {
-        (Some(f), _) => {
-            if !(0.0 < f && f <= 1.0) {
-                return Err(format!("frac 非法（须在 (0,1]，实际 {f}）"));
+    // 尺寸：**weight（目标权重）> frac（现金比例，作为保证金）> qty（直接数量）> size_fraction**。
+    //
+    // 契约 v7（2026-10-22 / DEF-20261022-02）：`weight` 在时不解析 `frac`/`qty` ——
+    // 它是**绝对口径**（目标市值/权益），与 `frac`（增量口径）不可混用，混用只会让
+    // "哪个生效"变成隐式约定。**缺列时下面这条 match 与改动前逐字一致** ⇒
+    // 既有 crypto run 的行为逐字节不变（`frac`/`qty` 之间的既有优先级**未被改动**）。
+    let (margin_budget, explicit_qty) = if d.weight.is_some() {
+        (0.0, None)
+    } else {
+        match (d.frac, d.qty) {
+            (Some(f), _) => {
+                if !(0.0 < f && f <= 1.0) {
+                    return Err(format!("frac 非法（须在 (0,1]，实际 {f}）"));
+                }
+                (pf.cash * f, None)
             }
-            (pf.cash * f, None)
-        }
-        (None, Some(n)) => {
-            if n <= 0 {
-                return Err(format!("qty 非法（须为正整数，实际 {n}）"));
+            (None, Some(n)) => {
+                if n <= 0 {
+                    return Err(format!("qty 非法（须为正整数，实际 {n}）"));
+                }
+                (0.0, Some(n as f64))
             }
-            (0.0, Some(n as f64))
+            (None, None) => (pf.cash * cfg.size_fraction, None),
         }
-        (None, None) => (pf.cash * cfg.size_fraction, None),
     };
     // 仓位上限：加仓不占新槽（与 A 股同语义）
     //
@@ -1407,12 +1520,17 @@ fn execute(
     // 原先 `if let Some(n) = explicit_qty { ... return }` 在前面 ⇒ **带 `qty` 的决策
     // 完全绕过 `--max-positions`**，而带 `frac`/缺省的决策受约束 —— 同一个参数
     // 对两类决策一个生效一个不生效，且没有任何提示。
+    // （`weight` 走的是"开/加"同一条路 ⇒ 同样受它约束，见下面的分派顺序。）
     if cfg.max_positions > 0 && held.is_none() && pf.positions.len() >= cfg.max_positions {
         return Err(format!("仓位已满（max-positions={}）", cfg.max_positions));
     }
+    // ---------- 契约 v7（2026-10-22 / DEF-20261022-02）：**目标权重**协议 ----------
+    if let Some(w) = d.weight {
+        return open_by_weight(pf, code, direction, bar, price, w, lev, cfg, marks, &d.time);
+    }
     if let Some(n) = explicit_qty {
         let tr = pf.open(code, direction, price, n, &bar.time, Some(lev))?;
-        return Ok(trade_from_value(&tr, &bar.date, &bar.time, &d.time));
+        return Ok(Some(trade_from_value(&tr, &bar.date, &bar.time, &d.time)));
     }
     // 保证金 → 数量：size = margin × leverage / **成交价**
     //
@@ -1439,7 +1557,126 @@ fn execute(
         ));
     }
     let tr = pf.open(code, direction, price, size, &bar.time, Some(lev))?;
-    Ok(trade_from_value(&tr, &bar.date, &bar.time, &d.time))
+    Ok(Some(trade_from_value(&tr, &bar.date, &bar.time, &d.time)))
+}
+
+/// **目标权重**协议的定仓与开仓（契约 v7，2026-10-22 / 缺陷单 DEF-20261022-02）。
+///
+/// 语义与 A 股主引擎 `engine.rs`（契约 v6 / P4，L711-743）**一致**：本次买入/卖空让该标的的
+/// **市值（名义额）**达到 `权益 × weight`，本次下单的名义额 = `权益×weight − 同向持仓市值`。
+/// 与 `frac` 的差别：分母是**权益**（不是可用现金）、且是**目标值**（不是增量）⇒
+/// 「K 只等权」可直接写 `weight = 1/K`，不会出现"逐笔顺序扣减 ⇒ 权重几何递减"
+/// （A 股实测：8 只组合 top1 权重 0.80、结果对 prio 从 −12% 摆到 +107%）。
+///
+/// 🔴 **加密特有：`weight` 是名义额占权益的比例，不是保证金比例。**
+///    `margin = 名义 / 杠杆` ⇒ 「目标权重（敞口）」与「每笔杠杆（保证金效率）」**正交**：
+///    同一份 weight 在 2x 下敞口不变、只省保证金（若按保证金定 weight，改杠杆就会悄悄改敞口，
+///    而"分侧杠杆"的本意恰好是"不改仓位、只改保证金效率"，见 DEF-20261022-03 §4.2）。
+///
+/// 边界（**逐条 fail-closed，与 A 股同款、不静默兜底**）：
+/// * `weight ∉ [0,1]` ⇒ 拒单（不按 0.95 之类兜底）；
+/// * `weight_rebalance=false`（缺省）时目标已满足（Δ≤0）⇒ **拒单**并给 target/现有市值
+///   （A 股同文案）—— 这是契约 v7 的已发布行为，**逐字保留**；
+/// * `weight_rebalance=true` 时 Δ≤0 走减仓/不动手，见下表；
+/// * Δ 小到 `round_size` 后为 0 ⇒ 补买支拒单（不按最小下单量凑单）。
+///
+/// ## 双向（DEF-20261022-18，2026-10-23，**opt-in**）
+///
+/// | 条件 | 行为 | 返回 |
+/// |:--|:--|:--|
+/// | `Δ > 0` | 补买（开/加），数量 = `Δ / 成交价` | `Ok(Some(trade))` |
+/// | `Δ < 0` 且 `|Δ|/权益 > rebalance_tol` | **减仓**（`pf.close`，部分平仓；`|Δ|` 超过现有市值则全平） | `Ok(Some(trade))` |
+/// | `|Δ|/权益 ≤ rebalance_tol`（含 Δ=0） | **不动手**（不是拒单） | `Ok(None)` |
+///
+/// 🔴 为什么"目标已满足"必须返回 `Ok(None)` 而不是 `Err`：日频目标权重的绝大多数决策日都是
+/// "已满足"（权益漂移使目标每天微变），若进 `rejects` 会把真正的拒单淹掉
+/// （实测口径：2 年 × 20 持仓的 run 会多出上千条）。`Ok(None)` 计入 `rebalance_noop_n`。
+///
+/// 减仓用的价与 `cur` 同口径（本根收盘/开盘的撮合视图价，见 `execute` 的 `price`）——
+/// 不另取滑点后价，否则"减到目标"会系统性多减/少减（滑点已由 `pf.close` 计进现金流）。
+#[allow(clippy::too_many_arguments)]
+fn open_by_weight(
+    pf: &mut PfCrypto,
+    code: &str,
+    direction: i32,
+    bar: &Bar,
+    price: f64,
+    w: f64,
+    lev: f64,
+    cfg: &CryptoCfg,
+    marks: &BTreeMap<String, f64>,
+    decision_time: &str,
+) -> Result<Option<CryptoTrade>, String> {
+    if !(0.0..=1.0).contains(&w) {
+        return Err(format!("weight 非法（须在 [0,1]，实际 {w}）"));
+    }
+    // 权益口径 = `marks`（本轮已处理 bar 的收盘价；与日级权益曲线 `pf.equity(&marks)` 同源）。
+    // **不是前视**：决策就产生在这根 bar 的收盘上（`marks` 在 `execute` 开头已写入本根 close）。
+    let eq = pf.equity(marks);
+    if !(eq.is_finite() && eq > 0.0) {
+        return Err(format!("权益非正（{eq}），无法按 weight 定仓"));
+    }
+    // 现有**同向**持仓市值（名义额）。反向仓已被 `execute` 的"平旧"分支接走，
+    // 故此处只可能是空仓（cur=0）或同向加仓。
+    let cur = match pf.positions.get(code) {
+        Some(p) if p.direction == direction => p.size * price,
+        _ => 0.0,
+    };
+    let target = eq * w;
+    let delta = target - cur;
+    if delta > 0.0 {
+        // 名义额 → 数量：必须用**滑点后**成交价反解（与 frac 分支同源口径 —— 见 `execute`
+        // 里"保证金 → 数量"的注释：用未滑点价会让名义额与账本实收不同源）。
+        let fill_ref = rules::apply_slippage(price, direction, cfg.slippage);
+        let size = if fill_ref > 0.0 {
+            rules::round_size(delta / fill_ref)
+        } else {
+            0.0
+        };
+        if !(size.is_finite() && size > 0.0) {
+            return Err(format!(
+                "目标金额不足最小下单量（需补 {delta:.2} 名义额 ÷ 价 {price:.6}）"
+            ));
+        }
+        let tr = pf.open(code, direction, price, size, &bar.time, Some(lev))?;
+        return Ok(Some(trade_from_value(
+            &tr,
+            &bar.date,
+            &bar.time,
+            decision_time,
+        )));
+    }
+    // ---------- Δ ≤ 0：缺省拒单（契约 v7 已发布行为，逐字保留）----------
+    if !cfg.weight_rebalance {
+        return Err(format!(
+            "目标权重已满足（target {target:.2} ≤ 现有市值 {cur:.2}，weight {w}）"
+        ));
+    }
+    // ---------- 双向模式（opt-in）----------
+    let Some(p) = pf.positions.get(code) else {
+        // 空仓 + 目标 ≤ 0 ⇒ 无可减之物（不是错，也不是"已满足"的拒单）
+        return Ok(None);
+    };
+    // 死区：|Δ|/权益 小于容忍 ⇒ 不动手（对手是权益漂移，不是目标变化）
+    if (-delta) / eq <= cfg.rebalance_tol {
+        return Ok(None);
+    }
+    let qty = if price > 0.0 {
+        rules::round_size((-delta) / price)
+    } else {
+        0.0
+    };
+    if !(qty.is_finite() && qty > 0.0) {
+        return Ok(None); // 不足 1e-6 个币：减不出东西（拒单会淹掉真问题）
+    }
+    let part = if qty >= p.size { None } else { Some(qty) };
+    let tr = pf.close(code, price, part, &bar.time)?;
+    Ok(Some(trade_from_value(
+        &tr,
+        &bar.date,
+        &bar.time,
+        decision_time,
+    )))
 }
 
 /// 加密绩效年化因子（365 天；A 股是 244 —— 两者不可混用）
@@ -1523,6 +1760,8 @@ mod tests {
             liquidation_enabled: true,
             maint_tiers: None,
             liq_fee_explicit: false,
+            weight_rebalance: false,
+            rebalance_tol: 0.0,
             emit_state: None,
         }
     }
@@ -1607,8 +1846,49 @@ mod tests {
         )
     }
 
+    /// 决策带**任意可选列**的 fixture（契约 v7 用）：`cols` 给定决策表的列名/列序，
+    /// 例 `"ts_code, time, action, weight"`、`"ts_code, time, action, leverage"`、
+    /// `"ts_code, time, action, close_frac"`。bars 侧与 [`fixture`] 完全一致。
+    fn fixture_dec_cols(bars_rows: &[&str], cols: &str, dec_rows: &[&str]) -> (String, String) {
+        let dir = std::env::temp_dir().join(format!(
+            "adata_crypto_v7_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bars = dir.join("bars.parquet");
+        let dec = dir.join("decisions.parquet");
+        let con = Connection::open_in_memory().unwrap();
+        con.execute(
+            &format!(
+                "COPY (SELECT * FROM (VALUES {}) AS v(ts_code, time, open, high, low, close, vol, amount)) \
+                 TO '{}' (FORMAT PARQUET)",
+                rows(bars_rows),
+                bars.to_string_lossy().replace('\'', "''")
+            ),
+            [],
+        )
+        .unwrap();
+        con.execute(
+            &format!(
+                "COPY (SELECT * FROM (VALUES {}) AS v({cols})) \
+                 TO '{}' (FORMAT PARQUET)",
+                rows(dec_rows),
+                dec.to_string_lossy().replace('\'', "''")
+            ),
+            [],
+        )
+        .unwrap();
+        (
+            bars.to_string_lossy().to_string(),
+            dec.to_string_lossy().to_string(),
+        )
+    }
+
     /// 🔴 显式 `frac == 0` ⇒ **不开仓 + 计数**（契约 v5 配套口径，2026-10-16）。
-    ///
     /// 口径：0 = 策略显式声明"这一仓我不要" ⇒ 不成交、**不进 `rejects`**（不是执行失败），
     /// 但必须**可见**（`frac_zero_n`）—— 否则"策略算错给出 0"会静默变成"没信号"。
     /// 同一条用例钉住**没被放宽**的那一半：越界（<0 / >1）仍 fail-closed 进 `rejects`。
@@ -2242,6 +2522,482 @@ mod tests {
         );
     }
 
+    // ==================== 契约 v7（2026-10-22）：weight / leverage / close_frac ====================
+    //
+    // 两条缺陷单（DEF-20261022-02 / DEF-20261022-03）的验收判据落在这里：
+    //   · DEF-02 ②：K 只各 weight=1/K ⇒ 每只成交金额 ≈ 权益/K；
+    //   · DEF-03 ②：leverage 列 2x ⇒ 名义翻倍、缺列回落全局；
+    //   · DEF-03 ③：BTC 级价位的 target_weight=0.1 ⇒ **必须以小数数量成交**
+    //     （不是被取整成 0/1 —— 这正是缺陷单 §1 的现象）。
+    //
+    // ⚠️ 回归的另一半（缺列行为逐字节不变）由「既有 79 例加密用例全绿」+ 真实 run 的
+    //    `decisions_final.parquet` sha256 对照承担，见缺陷单 close note。
+
+    /// **weight 协议**：K 只各 `weight = 1/K` ⇒ 每只名义额 ≈ 权益/K（消除逐笔几何递减）。
+    ///
+    /// 5 只 × 20%，本金 10 万、价 100、零费用零滑点 ⇒ 每只 2 万名义额（size 200）。
+    /// 若退回 `size_fraction`/`frac` 口径，逐笔会按"剩余现金"递减（首只 20% 之后
+    /// 第二只只剩 16%…），末只远低于 2 万 —— 这条用例就是那个几何递减的牙。
+    #[test]
+    fn weight_protocol_gives_equal_weights_across_k_symbols() {
+        let syms = ["AAA", "BBB", "CCC", "DDD", "EEE"];
+        let mut bars: Vec<String> = Vec::new();
+        let mut dec: Vec<String> = Vec::new();
+        for s in syms {
+            bars.push(format!(
+                "'{s}USDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0"
+            ));
+            bars.push(format!(
+                "'{s}USDT','2026-10-01 00:01:00',100.0,100.0,100.0,100.0,0,0"
+            ));
+            dec.push(format!("'{s}USDT','2026-10-01 00:00:00','buy',0.2"));
+        }
+        let bars_r: Vec<&str> = bars.iter().map(String::as_str).collect();
+        let dec_r: Vec<&str> = dec.iter().map(String::as_str).collect();
+        let (b, d) = fixture_dec_cols(&bars_r, "ts_code, time, action, weight", &dec_r);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg();
+        c.capital = 100_000.0;
+        c.taker_rate = 0.0;
+        c.maker_rate = 0.0;
+        let s = run(&store, &c).expect("run");
+
+        assert!(s.rejects.is_empty(), "不该有拒单：{:?}", s.rejects);
+        assert_eq!(s.trades.len(), 5, "5 只都该成交：{:?}", s.trades);
+        for t in &s.trades {
+            let notional = t.size * t.price;
+            assert!(
+                (notional - 20_000.0).abs() < 1e-6,
+                "{} 的名义额应 ≈ 权益×20% = 20000，实际 {notional}（size={} price={}）",
+                t.symbol,
+                t.size,
+                t.price
+            );
+            assert!(
+                (t.size - 200.0).abs() < 1e-9,
+                "{} 的 size 应 ≈ 200，实际 {}",
+                t.symbol,
+                t.size
+            );
+        }
+        let total: f64 = s.trades.iter().map(|t| t.size * t.price).sum();
+        assert!(
+            (total - 100_000.0).abs() < 1e-6,
+            "5 只合计名义额应 = 100% 权益，实际 {total}"
+        );
+    }
+
+    /// **DEF-20261022-03 ③**：BTC 这种高价标的 `target_weight = 0.1` 必须**成交**，
+    /// 且数量是**小数**（不是被"整手/整数"取整成 0 或 1）。
+    ///
+    /// 本金 10 万、价 60,000（BTC 量级）、weight 0.1 ⇒ 目标名义 1 万 ⇒ size ≈ 0.16667 BTC。
+    #[test]
+    fn weight_protocol_fills_fractional_size_on_btc_priced_symbol() {
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',60000.0,60000.0,60000.0,60000.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',60000.0,60000.0,60000.0,60000.0,0,0",
+        ];
+        let dec = ["'BTCUSDT','2026-10-01 00:00:00','buy',0.1"];
+        let (b, d) = fixture_dec_cols(&bars, "ts_code, time, action, weight", &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg();
+        c.capital = 100_000.0;
+        c.taker_rate = 0.0;
+        c.maker_rate = 0.0;
+        let s = run(&store, &c).expect("run");
+
+        assert!(s.rejects.is_empty(), "不该有拒单：{:?}", s.rejects);
+        assert_eq!(s.trades.len(), 1, "weight=0.1 必须成交（不是「不动」）");
+        let t = &s.trades[0];
+        let notional = t.size * t.price;
+        // 容差 0.1 USDT：`round_size` 把数量截到 6 位小数（0.166667 BTC ⇒ +0.02 USDT 的
+        // 量化误差，相对 2e-6）。断言的是"按 weight 定仓"，不是"零舍入"。
+        assert!(
+            (notional - 10_000.0).abs() < 0.1,
+            "名义额应 ≈ 权益×10% = 10000，实际 {notional}"
+        );
+        assert!(
+            (t.size - 10_000.0 / 60_000.0).abs() < 1e-6,
+            "数量应为小数 ≈ 0.166667 BTC，实际 {}（被取整成整数就是本缺陷单的现象）",
+            t.size
+        );
+        assert!(
+            t.size > 0.0 && t.size < 1.0,
+            "数量必须落在 (0,1) —— 0 或 1 都说明仍走了整数/整手口径：{}",
+            t.size
+        );
+    }
+
+    // ==================== DEF-20261022-18（2026-10-23）：目标权重**双向**（opt-in） ====================
+    //
+    // 三条判据（缺陷单 §6）：
+    //   ① 已持仓时目标下移 ⇒ **产生减仓成交**（不是拒单）；重复发同一 w ⇒ **不被买回**；
+    //   ② 关掉开关（缺省）⇒ 与契约 v7 逐字一致（Δ≤0 仍拒单）；
+    //   ③ 死区（`rebalance_tol`）⇒ 权益漂移引起的小差不动手（no-op，不进 rejects）。
+
+    /// 造「同价 4 根 bar + 逐日 weight 决策」的夹具（fill_mode=NextOpen ⇒ 决策在下一根成交）。
+    fn weight_rebalance_fixture(dec_rows: &[&str]) -> (String, String) {
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:02:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:03:00',100.0,100.0,100.0,100.0,0,0",
+        ];
+        fixture_dec_cols(&bars, "ts_code, time, action, weight", dec_rows)
+    }
+
+    /// ① **能减仓 + 不被买回**（本缺陷单的核心判据）。
+    ///
+    /// 序列：建 40% ⇒ 目标降到 20%（必须**减仓**）⇒ 再发一次 20%（必须**不动手**）。
+    /// 判据：成交 2 笔（open + reduce）、终态 size = 200（= 20% × 10 万 ÷ 100）、
+    /// `rebalance_reduce_n = 1`、`rebalance_noop_n ≥ 1`、**零拒单**。
+    #[test]
+    fn weight_down_reduces_position_and_repeat_does_not_buy_back() {
+        let dec = [
+            "'BTCUSDT','2026-10-01 00:00:00','buy',0.4",
+            "'BTCUSDT','2026-10-01 00:01:00','buy',0.2",
+            "'BTCUSDT','2026-10-01 00:02:00','buy',0.2",
+        ];
+        let (b, d) = weight_rebalance_fixture(&dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg();
+        c.capital = 100_000.0;
+        c.taker_rate = 0.0;
+        c.maker_rate = 0.0;
+        c.slippage = 0.0;
+        c.weight_rebalance = true;
+        let s = run(&store, &c).expect("run");
+
+        assert!(s.rejects.is_empty(), "双向模式不该拒单：{:?}", s.rejects);
+        assert_eq!(
+            s.trades.len(),
+            2,
+            "应恰好 2 笔（建仓 + 减仓；第三日重复同 weight 不该再成交）：{:?}",
+            s.trades
+                .iter()
+                .map(|t| (&t.action, t.size))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(s.trades[0].action, "open");
+        assert!(
+            (s.trades[0].size - 400.0).abs() < 1e-9,
+            "首笔应建 40% = 400 张"
+        );
+        assert_eq!(
+            s.trades[1].action, "reduce",
+            "目标下移必须走**减仓**（不是拒单）"
+        );
+        let p = s.open_positions;
+        assert_eq!(p, 1, "仍应持有 1 个仓位（部分减仓，不是全平）");
+        let left = s.trades.iter().filter(|t| t.action == "reduce").count();
+        assert_eq!(left, 1);
+        assert_eq!(s.rebalance_reduce_n, 1, "减仓计数");
+        assert!(
+            s.rebalance_noop_n >= 1,
+            "重复同 weight 应记 no-op：{}",
+            s.rebalance_noop_n
+        );
+    }
+
+    /// ② **关掉开关 ⇒ 契约 v7 行为逐字不变**（Δ≤0 拒单，不产生减仓成交）。
+    ///
+    /// 这条是"既有 run 不受影响"的**机制保证**：开关默认关，默认路径连分支都不进。
+    #[test]
+    fn weight_rebalance_off_keeps_v7_reject_semantics() {
+        let dec = [
+            "'BTCUSDT','2026-10-01 00:00:00','buy',0.4",
+            "'BTCUSDT','2026-10-01 00:01:00','buy',0.2",
+        ];
+        let (b, d) = weight_rebalance_fixture(&dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg();
+        c.capital = 100_000.0;
+        c.taker_rate = 0.0;
+        c.maker_rate = 0.0;
+        c.slippage = 0.0;
+        // c.weight_rebalance 保持缺省 false
+        let s = run(&store, &c).expect("run");
+        assert_eq!(s.trades.len(), 1, "只该有建仓那笔");
+        assert_eq!(s.rejects.len(), 1, "目标已满足应**拒单**（契约 v7）");
+        assert!(
+            s.rejects[0].reason.contains("目标权重已满足"),
+            "拒单文案须与契约 v7 一致：{}",
+            s.rejects[0].reason
+        );
+        assert_eq!(s.rebalance_reduce_n, 0);
+        assert_eq!(s.rebalance_noop_n, 0, "关掉开关时 no-op 计数必须恒 0");
+    }
+
+    /// ③ **死区**：|Δ|/权益 ≤ tol ⇒ 不动手（no-op），超了才减。
+    ///
+    /// 为什么需要：日频再平衡的对手是**权益漂移**，没有死区时每根 bar 都会产生微调成交
+    /// （换手/手续费吃掉收益）。判据：tol=0.05 时 40%→38% 不动，→20% 才减。
+    #[test]
+    fn rebalance_tol_deadband_skips_small_drift() {
+        let dec = [
+            "'BTCUSDT','2026-10-01 00:00:00','buy',0.4",
+            "'BTCUSDT','2026-10-01 00:01:00','buy',0.38", // Δ = 2% 权益 < tol 5% ⇒ 不动
+            "'BTCUSDT','2026-10-01 00:02:00','buy',0.2",  // Δ = 18% ⇒ 减
+        ];
+        let (b, d) = weight_rebalance_fixture(&dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg();
+        c.capital = 100_000.0;
+        c.taker_rate = 0.0;
+        c.maker_rate = 0.0;
+        c.slippage = 0.0;
+        c.weight_rebalance = true;
+        c.rebalance_tol = 0.05;
+        let s = run(&store, &c).expect("run");
+        assert!(s.rejects.is_empty(), "死区内不该拒单：{:?}", s.rejects);
+        assert_eq!(
+            s.trades.len(),
+            2,
+            "应只有建仓 + 一次减仓（38% 那次落在死区）：{:?}",
+            s.trades
+                .iter()
+                .map(|t| (&t.action, t.size))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(s.trades[1].action, "reduce");
+        assert_eq!(s.rebalance_noop_n, 1, "死区跳过应计 no-op");
+    }
+
+    /// 空头方向的减仓（`direction=-1` 走同一条路；`pf.close` 按持仓方向平）。
+    #[test]
+    fn weight_down_reduces_short_position_too() {
+        let dec = [
+            "'BTCUSDT','2026-10-01 00:00:00','sell',0.4",
+            "'BTCUSDT','2026-10-01 00:01:00','sell',0.1",
+        ];
+        let (b, d) = weight_rebalance_fixture(&dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg();
+        c.capital = 100_000.0;
+        c.taker_rate = 0.0;
+        c.maker_rate = 0.0;
+        c.slippage = 0.0;
+        c.weight_rebalance = true;
+        let s = run(&store, &c).expect("run");
+        assert!(s.rejects.is_empty(), "{:?}", s.rejects);
+        assert_eq!(s.trades.len(), 2, "{:?}", s.trades);
+        assert_eq!(s.trades[1].action, "reduce");
+        // 空头 40% → 10%：减掉 30% 名义 = 300 张
+        assert!(
+            (s.trades[1].size - 300.0).abs() < 1e-9,
+            "空头应减 300 张，实际 {}",
+            s.trades[1].size
+        );
+    }
+
+    /// weight 的**边界与优先级**（不静默兜底、不改变 frac/qty 既有优先级）：
+    /// ① 越界（1.5）⇒ 拒单且点名 weight；② 目标已满足（Δ≤0）⇒ 拒单（与 A 股同文案）；
+    /// ③ weight 在时 `frac=0` **不吞**这条决策（frac 不参与定仓）。
+    #[test]
+    fn weight_protocol_rejects_bad_and_satisfied_targets_but_beats_frac_zero() {
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:02:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:03:00',100.0,100.0,100.0,100.0,0,0",
+        ];
+        // ① 越界；② 先建 20%，再一次 20% ⇒ 目标已满足；③ frac=0 + weight=0.2 ⇒ 应成交
+        let dec = [
+            "'BTCUSDT','2026-10-01 00:00:00','buy',NULL,1.5",
+            "'BTCUSDT','2026-10-01 00:00:00','buy',0.0,0.2",
+            "'BTCUSDT','2026-10-01 00:02:00','buy',NULL,0.2",
+        ];
+        let (b, d) = fixture_dec_cols(&bars, "ts_code, time, action, frac, weight", &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg();
+        c.capital = 100_000.0;
+        c.taker_rate = 0.0;
+        c.maker_rate = 0.0;
+        let s = run(&store, &c).expect("run");
+
+        assert!(
+            s.rejects
+                .iter()
+                .any(|r| r.reason.contains("weight 非法") && r.reason.contains("1.5")),
+            "越界 weight 应拒单并点名：{:?}",
+            s.rejects
+        );
+        assert!(
+            s.rejects
+                .iter()
+                .any(|r| r.reason.contains("目标权重已满足")),
+            "第二次 20% 应拒单（目标已满足，不静默加仓）：rejects={:?}",
+            s.rejects
+        );
+        // ③ frac=0 + weight=0.2 ⇒ 按 weight 成交（frac_zero_n 不该吞掉它）
+        assert_eq!(
+            s.trades.len(),
+            1,
+            "只该有 frac=0+weight=0.2 那一条成交：{:?} / rejects={:?}",
+            s.trades,
+            s.rejects
+        );
+        assert_eq!(
+            s.frac_zero_n, 0,
+            "weight 在时 frac=0 不参与定仓 ⇒ 不该计入 frac_zero_n"
+        );
+        assert!(
+            (s.trades[0].size * s.trades[0].price - 20_000.0).abs() < 1e-6,
+            "该笔应按 weight=0.2 建 2 万名义额，实际 {}",
+            s.trades[0].size * s.trades[0].price
+        );
+    }
+
+    /// **每笔杠杆**（DEF-20261022-03 ②）：`leverage` 列覆盖全局 `--leverage`；
+    /// 缺列时**回落全局**（两条路径的保证金相同 = 同一份现金预算，只有名义额不同）。
+    #[test]
+    fn leverage_column_overrides_global_and_falls_back_when_absent() {
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',100.0,100.0,100.0,100.0,0,0",
+        ];
+        // 三条对照：(决策列, 全局) ⇒ 期望 size（size_fraction=0.5 ⇒ 保证金 50,000）
+        //   (2.0, 1.0) ⇒ 列生效 ⇒ 名义 100,000 ⇒ 1000
+        //   (None, 2.0) ⇒ 回落全局 ⇒ 名义 100,000 ⇒ 1000（与上面**同额**）
+        //   (1.0, 2.0) ⇒ 列生效 ⇒ 名义 50,000 ⇒ 500（列**优先于**全局）
+        let cases: [(Option<f64>, f64, f64); 3] = [
+            (Some(2.0), 1.0, 1_000.0),
+            (None, 2.0, 1_000.0),
+            (Some(1.0), 2.0, 500.0),
+        ];
+        for (col, global, want_size) in cases {
+            let (b, d) = match col {
+                Some(l) => fixture_dec_cols(
+                    &bars,
+                    "ts_code, time, action, leverage",
+                    &[&format!("'BTCUSDT','2026-10-01 00:00:00','buy',{l}")],
+                ),
+                None => fixture(&bars, &["'BTCUSDT','2026-10-01 00:00:00','buy'"]),
+            };
+            let store = Store::open_ex(&b, &d, None).expect("open");
+            let mut c = cfg();
+            c.leverage = global;
+            c.taker_rate = 0.0;
+            c.maker_rate = 0.0;
+            let s = run(&store, &c).expect("run");
+            assert!(
+                s.rejects.is_empty(),
+                "列={col:?} 全局={global} 不该被拒：{:?}",
+                s.rejects
+            );
+            assert_eq!(s.trades.len(), 1, "列={col:?} 应成交 1 笔");
+            let t = &s.trades[0];
+            assert!(
+                (t.size - want_size).abs() < 1e-9,
+                "列={col:?} 全局={global} ⇒ 期望 size={want_size}，实际 {}（列必须优先于全局；缺列才回落）",
+                t.size
+            );
+            // 保证金恒定 = 现金预算（50,000）—— 这正是"分侧杠杆只改保证金效率"的口径
+            assert!(
+                (t.size * t.price / col.unwrap_or(global) - 50_000.0).abs() < 1e-6,
+                "保证金应恒为预算 50000"
+            );
+        }
+    }
+
+    /// `leverage` 列的非法值**同样 fail-closed**（不放宽：护栏只跟着来源走，不跟着列走）。
+    #[test]
+    fn leverage_column_out_of_range_is_rejected() {
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',100.0,100.0,100.0,100.0,0,0",
+        ];
+        let (b, d) = fixture_dec_cols(
+            &bars,
+            "ts_code, time, action, leverage",
+            &["'BTCUSDT','2026-10-01 00:00:00','buy',0.5"],
+        );
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let s = run(&store, &cfg()).expect("run");
+        assert_eq!(s.trades.len(), 0, "0.5x 不该成交");
+        assert_eq!(s.rejects.len(), 1, "0.5x 应进 rejects：{:?}", s.rejects);
+        assert!(
+            s.rejects[0].reason.contains("杠杆非法")
+                && s.rejects[0].reason.contains("决策 leverage 列"),
+            "拒单理由应点名杠杆并标出来源：{}",
+            s.rejects[0].reason
+        );
+    }
+
+    /// **部分平仓**（DEF-20261022-03 ③ 的缩仓原语）：`close_frac` 只平该比例；
+    /// 缺列 ⇒ 仍**全平**（既有行为）；剩下的部分再全平时数量恰好是余量。
+    #[test]
+    fn close_frac_partially_closes_and_absent_close_frac_still_fully_closes() {
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:02:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:03:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:04:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:05:00',100.0,100.0,100.0,100.0,0,0",
+        ];
+        // ① 开多（size_fraction=0.5 ⇒ 500 张）② close_frac=0.5 ⇒ 平 250 ③ 缺列 ⇒ 全平余额 250
+        let dec = [
+            "'BTCUSDT','2026-10-01 00:00:00','buy',NULL",
+            "'BTCUSDT','2026-10-01 00:02:00','sell',0.5",
+            "'BTCUSDT','2026-10-01 00:04:00','sell',NULL",
+        ];
+        let (b, d) = fixture_dec_cols(&bars, "ts_code, time, action, close_frac", &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg();
+        c.capital = 100_000.0;
+        c.size_fraction = 0.5;
+        c.taker_rate = 0.0;
+        c.maker_rate = 0.0;
+        let s = run(&store, &c).expect("run");
+
+        assert!(s.rejects.is_empty(), "不该有拒单：{:?}", s.rejects);
+        assert_eq!(
+            s.trades.len(),
+            3,
+            "开 + 部分平 + 全平 = 3 笔：{:?}",
+            s.trades
+        );
+        assert_eq!(s.trades[0].size, 500.0, "开仓 500 张");
+        assert_eq!(
+            s.trades[1].action, "reduce",
+            "close_frac=0.5 必须走**部分平仓**（action=reduce）：{:?}",
+            s.trades[1]
+        );
+        assert_eq!(s.trades[1].size, 250.0, "应平掉一半");
+        assert_eq!(
+            s.trades[2].action, "close",
+            "缺 close_frac 时仍应**全平**（既有行为不变）：{:?}",
+            s.trades[2]
+        );
+        assert_eq!(
+            s.trades[2].size, 250.0,
+            "全平数量应等于余量 250（说明部分平仓真的只减了一半）"
+        );
+        assert_eq!(s.open_positions, 0, "最后应清仓");
+    }
+
+    /// `close_frac` 用在**不具备平仓语义**的决策上 ⇒ **拒单**（不静默忽略、不改判为加仓）。
+    #[test]
+    fn close_frac_on_non_closing_decision_is_rejected() {
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',100.0,100.0,100.0,100.0,0,0",
+        ];
+        // 空仓 + buy + close_frac ⇒ 不是平仓决策
+        let dec = ["'BTCUSDT','2026-10-01 00:00:00','buy',0.5"];
+        let (b, d) = fixture_dec_cols(&bars, "ts_code, time, action, close_frac", &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let s = run(&store, &cfg()).expect("run");
+        assert_eq!(s.trades.len(), 0, "不该成交（不是平仓决策）");
+        assert_eq!(s.rejects.len(), 1, "{:?}", s.rejects);
+        assert!(
+            s.rejects[0].reason.contains("只用于平仓决策"),
+            "拒单理由应说明用法：{}",
+            s.rejects[0].reason
+        );
+    }
+
     /// 实盘保真：`frac` 的保证金在两个方向上必须**同源同额**
     /// （回归 2026-10-04 修的"size 用未滑点价、保证金用滑点价"⇒ frac=1.0 多单被拒/空单成交）。
     #[test]
@@ -2775,6 +3531,93 @@ mod tests {
             s.funding_paid,
             size * 100.0 * 0.0002
         );
+    }
+
+    /// 🔴 **DEF-20261022-20 的最小可复现用例（1 标的 / 1 天 / 1 个结算点 / 手算逐位对齐）**。
+    ///
+    /// 场景刻意让 **结算时的标记价（250）≠ 开仓价（100）**，这是那次"独立复算与引擎差
+    /// 6~7.5 倍"的根因：复核脚本用**开仓价**当名义额，而账本用**结算时刻的 mark_price**。
+    /// 持仓两个月的标的价格涨 2.5 倍时，两者本就该差 2.5 倍。
+    ///
+    /// 手算：size = 50000/100 = 500 币，多头；结算 rate = −0.002、mark = 250
+    ///   ⇒ payment = 500 × 250 × (−0.002) = **−250** ⇒ `funding_paid = −250`（净收 250）。
+    /// 若把 mark 换成开仓价 100（旧复核口径）会得 −100 —— 5 倍偏差，本用例能当场判红。
+    #[test]
+    fn funding_minimum_case_hand_computed_matches_engine() {
+        let bars = [
+            "'BTCUSDT','2026-10-01 07:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 08:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 09:00:00',100.0,100.0,100.0,100.0,0,0",
+        ];
+        let dec = ["'BTCUSDT','2026-10-01 07:00:00','buy'"];
+        let (b, d) = fixture(&bars, &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let fund = funding_fixture(&[
+            // 08:00 那次结算发生在开仓**之前** ⇒ 不该收（本用例里仓在 08:00 成交时建立）
+            "'BTCUSDT','2026-10-01 08:00:00',-0.002,250.0",
+            // 09:00 那次该收：500 币 × 250 × (−0.002) = −250（账户收钱）
+            "'BTCUSDT','2026-10-01 09:00:00',-0.002,250.0",
+        ]);
+        let mut c = cfg();
+        c.funding_enabled = true;
+        c.funding = Some(fund);
+        c.leverage = 1.0;
+        let s = run(&store, &c).expect("run");
+        let size = round_n(50_000.0 / 100.0, 6); // 500 币
+        let want = size * 250.0 * -0.002; // −250
+        let rel = (s.funding_paid - want).abs() / want.abs();
+        assert!(
+            rel <= 1e-9,
+            "手算 {want}（=500×250×−0.002）vs 引擎 {}，相对误差 {rel:.3e} 超 1e-9",
+            s.funding_paid
+        );
+        // 逐标的分解必须同时给出（"这笔钱是谁的"不能只留一个总数）
+        assert_eq!(s.funding_by_symbol.len(), 1);
+        let (amt, n) = s.funding_by_symbol["BTCUSDT"];
+        assert!((amt - want).abs() / want.abs() <= 1e-9, "逐标的金额 {amt}");
+        assert_eq!(n, 1, "只结 1 笔");
+    }
+
+    /// 🔴 **1h 一结的合约：一天 24 笔就结 24 次**（DEF-20261022-20 的第二根刺）。
+    ///
+    /// 实测 `LABUSDT` 2026-06 整月是 1h 间隔、单次费率 −0.1%~−2%（Binance 公开接口
+    /// `/fapi/v1/fundingRate` 原样记录）。若谁把费率当"per-8h"、或按"一天 3 次"折算，
+    /// 就会少算 8 倍 —— 这条用例把"**按表里实际时刻逐笔结**"钉死。
+    #[test]
+    fn funding_settles_every_hourly_row_not_three_times_a_day() {
+        let bars = [
+            "'BTCUSDT','2026-09-30 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-02 00:00:00',100.0,100.0,100.0,100.0,0,0",
+        ];
+        let dec = ["'BTCUSDT','2026-09-30 00:00:00','buy'"]; // 成交在下一根 bar（10-01 00:00）
+        let (b, d) = fixture(&bars, &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        // 覆盖性守卫要求表覆盖 bars 首尾（头/尾各容忍 24h）：起点放 09-30 08:00（此刻无仓）
+        let mut rows_v: Vec<String> = vec!["'BTCUSDT','2026-09-30 08:00:00',0.0,250.0".into()];
+        // 10-01 01:00 ~ 10-02 00:00 逐小时 24 笔（10-01 00:00 那笔在开仓之前，单独放一行）
+        rows_v.push("'BTCUSDT','2026-10-01 00:00:00',-0.002,250.0".into());
+        for h in 1..=23 {
+            rows_v.push(format!("'BTCUSDT','2026-10-01 {h:02}:00:00',-0.002,250.0"));
+        }
+        rows_v.push("'BTCUSDT','2026-10-02 00:00:00',-0.002,250.0".into());
+        let refs: Vec<&str> = rows_v.iter().map(|s| s.as_str()).collect();
+        let fund = funding_fixture(&refs);
+        let mut c = cfg();
+        c.funding_enabled = true;
+        c.funding = Some(fund);
+        c.leverage = 1.0;
+        let s = run(&store, &c).expect("run");
+        let size = round_n(50_000.0 / 100.0, 6);
+        // 10-01 01:00 ~ 10-02 00:00 共 24 笔；10-01 00:00 那笔在开仓瞬间之前 ⇒ 不计
+        let want = size * 250.0 * -0.002 * 24.0;
+        let rel = (s.funding_paid - want).abs() / want.abs();
+        assert!(
+            rel <= 1e-9,
+            "应结 24 笔（合计 {want}），实得 {}（少 8 倍 = 按 3 次/天折算过的典型形状）",
+            s.funding_paid
+        );
+        assert_eq!(s.funding_by_symbol["BTCUSDT"].1, 24, "逐标的笔数须为 24");
     }
 
     #[test]

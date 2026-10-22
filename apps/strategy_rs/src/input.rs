@@ -83,6 +83,23 @@ pub struct Decision {
     /// 结果对 prio 从 −12% 摆到 +107%，见 `strategy-dev` 铁律 9）。
     /// 缺失/NULL ⇒ None（旧决策文件与既有路径**逐位不变**）。
     pub weight: Option<f64>,
+    /// **每笔杠杆**（契约 v7，2026-10-22 / 缺陷单 DEF-20261022-03 ②）：可选列 `leverage`。
+    /// `Some(l)` ⇒ 这一笔用 `l` 倍杠杆；缺列/NULL ⇒ `None` ⇒ 引擎回落**全局** `--leverage`
+    /// （`cfg.leverage`）—— 缺列时行为与引入前**逐字节不变**（旧决策文件没有该列）。
+    /// 只在加密引擎消费（`engine_crypto`）；A 股/期货引擎**不读**该字段（无杠杆概念）。
+    ///
+    /// 🔴 为什么需要它：加密的「多空各自不同杠杆」原先只能退化成 frac 乘数
+    /// （`long_scale`/`short_scale`）—— 那是"仓位"语义，不是"保证金效率"；
+    /// 用全局 `--leverage` 替代会让强平次数从 5 次爆到 32 次（实测 2x，见缺陷单 §4.2）。
+    pub leverage: Option<f64>,
+    /// **部分平仓比例**（契约 v7，2026-10-22 / DEF-20261022-03 ③）：可选列 `close_frac`。
+    /// `Some(f)`（0 < f ≤ 1）= 本笔**平仓**只平掉当前持仓的 `f`（`PfCrypto::close(…, Some(size·f), …)`）；
+    /// 缺列/NULL ⇒ 全平（既有行为**逐字节不变**）。
+    ///
+    /// 语义边界（fail-closed，不静默忽略）：它**只对平仓路径有意义** —— 决策方向与当前持仓
+    /// 相反时才是平仓。若一条决策不具备平仓语义（空仓 / 同向加仓）却带了 `close_frac`，
+    /// 加密引擎**拒单**并说明原因，而不是悄悄当没看见。
+    pub close_frac: Option<f64>,
     /// 排序优先级（契约 v3，2026-09-29）：可选列；同成交时点+同决策时点的 buy 按 prio
     /// 升序先执行（None=最后，其后仍按 ts_code）——深度选股协议；缺列/NULL=现行为
     pub prio: Option<f64>,
@@ -116,6 +133,10 @@ pub struct Store {
     dec_has_frac: bool,
     /// 契约 v6（P4，2026-10-19）：决策带 `weight` 列（目标权重，占权益比例）
     dec_has_weight: bool,
+    /// 契约 v7（2026-10-22 / DEF-20261022-03）：决策带 `leverage` 列（每笔杠杆）与
+    /// `close_frac` 列（部分平仓比例）。缺列 ⇒ 恒 None（旧决策文件逐字节不变）
+    dec_has_leverage: bool,
+    dec_has_close_frac: bool,
     dec_has_prio: bool,
     /// 契约 v4：决策带 `reduce_only` 列（仅加密 manage 平仓单会写 true）
     dec_has_reduce_only: bool,
@@ -191,6 +212,8 @@ impl Store {
         let mut dec_has_qty = false;
         let mut dec_has_frac = false;
         let mut dec_has_weight = false;
+        let mut dec_has_leverage = false;
+        let mut dec_has_close_frac = false;
         let mut dec_has_prio = false;
         let mut dec_has_reduce_only = false;
         let mut bars_has_raw = false;
@@ -230,6 +253,9 @@ impl Store {
                 dec_has_qty = n.split(',').any(|x| x == "qty");
                 dec_has_frac = n.split(',').any(|x| x == "frac");
                 dec_has_weight = n.split(',').any(|x| x == "weight");
+                // 契约 v7（2026-10-22）：每笔杠杆 / 部分平仓比例（缺列 ⇒ 恒 NULL）
+                dec_has_leverage = n.split(',').any(|x| x == "leverage");
+                dec_has_close_frac = n.split(',').any(|x| x == "close_frac");
                 dec_has_prio = n.split(',').any(|x| x == "prio");
                 dec_has_reduce_only = n.split(',').any(|x| x == "reduce_only");
             }
@@ -370,6 +396,8 @@ impl Store {
             dec_has_qty,
             dec_has_frac,
             dec_has_weight,
+            dec_has_leverage,
+            dec_has_close_frac,
             dec_has_prio,
             dec_has_reduce_only,
             has_intraday,
@@ -410,11 +438,23 @@ impl Store {
         } else {
             "FALSE AS reduce_only"
         };
+        // 契约 v7（2026-10-22 / DEF-20261022-03）：每笔杠杆 / 部分平仓比例；
+        // 缺列 ⇒ 恒 NULL（旧决策文件逐字段不变 —— 引擎回落全局杠杆 / 全平）
+        let lev_expr = if self.dec_has_leverage {
+            "leverage"
+        } else {
+            "NULL::DOUBLE AS leverage"
+        };
+        let cf_expr = if self.dec_has_close_frac {
+            "close_frac"
+        } else {
+            "NULL::DOUBLE AS close_frac"
+        };
         let mut st = self
             .con
             .prepare(&format!(
                 "SELECT ts_code, CAST(time AS VARCHAR), action, {qty_expr}, {frac_expr}, \
-                 {weight_expr}, {prio_expr}, {ro_expr} FROM decisions \
+                 {weight_expr}, {prio_expr}, {ro_expr}, {lev_expr}, {cf_expr} FROM decisions \
                  WHERE action IN ('buy','sell') ORDER BY time, ts_code, action DESC"
             ))
             .map_err(|e| format!("bad_args: 读决策失败: {e}"))?;
@@ -429,6 +469,8 @@ impl Store {
                     weight: r.get(5)?,
                     prio: r.get(6)?,
                     reduce_only: r.get(7)?,
+                    leverage: r.get(8)?,
+                    close_frac: r.get(9)?,
                     orig_time: None,
                 })
             })

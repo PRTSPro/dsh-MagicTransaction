@@ -343,6 +343,11 @@ pub fn run(
                     qty: f("qty").map(|x| x as i64),
                     frac: f("frac"),
                     weight: f("weight"),
+                    // 契约 v7（2026-10-22）：挂单文件里带 leverage / close_frac 时原样保留 —
+                    // A 股引擎不消费它们（无杠杆/部分平仓概念），只保证**字段不丢**
+                    // （加密若将来接入挂单，语义已就位；缺字段 ⇒ None 与旧挂单逐位一致）。
+                    leverage: f("leverage"),
+                    close_frac: f("close_frac"),
                     prio: f("prio"),
                     reduce_only: v
                         .get("reduce_only")

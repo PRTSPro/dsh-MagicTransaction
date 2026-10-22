@@ -322,6 +322,20 @@ struct BacktestArgs {
     liq_fee_explicit: bool,
     /// 加密：关闭强平检查（对拍用 —— 无约束场景不该被强平打断）
     no_liquidation: bool,
+    /// 加密：**目标权重双向**（DEF-20261022-18，2026-10-23）。
+    ///
+    /// `weight` 协议缺省是"只增"（目标已满足/下移 ⇒ 拒单，契约 v7 已发布行为）。
+    /// 打开后 `权益×weight < 现有市值` ⇒ 走**减仓**（部分平仓），于是日频再平衡 /
+    /// 回撤闸门 / 净敞口上限这类"持久下调敞口"的机制第一次可表达。
+    /// **缺省 false ⇒ 既有 run 逐位不变**（判据：`verify repro` 结构多重集全等）。
+    weight_rebalance: bool,
+    /// 加密：再平衡死区（占权益比例）—— `|目标−现有|/权益 ≤ 该值` ⇒ 不动手（no-op）。
+    /// 只在 `--weight-rebalance` 打开时有意义；缺省 0 = 严格贴合目标。
+    rebalance_tol: f64,
+    /// `--weight-rebalance` / `--rebalance-tol` 是否**显式给过**（异域见到即拒，
+    /// 与其它域专属旗标同规矩：参数被静默吃掉 = 结论变了却无信号）
+    weight_rebalance_explicit: bool,
+    rebalance_tol_explicit: bool,
     /// A 股：成本覆盖四件套（佣金率 / 最低佣金 / 印花税 / 滑点 bp）。None = 用
     /// sim_core::portfolio::defaults（0.00025 / 5.0 / 0.0005 / 1.0）。
     ///
@@ -457,6 +471,11 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
         no_liquidation: false,
         maint_tiers: String::new(),
         liq_fee_explicit: false,
+        // 目标权重双向（DEF-20261022-18）：缺省关 = 既有行为
+        weight_rebalance: false,
+        rebalance_tol: 0.0,
+        weight_rebalance_explicit: false,
+        rebalance_tol_explicit: false,
         // 显式标记一律从 false 起 —— 只有解析到该旗标才置位（见结构体上的说明）
         leverage_explicit: false,
         funding_rate_explicit: false,
@@ -790,6 +809,24 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
                 a.liq_fee_explicit = true;
             }
             "--liq-forfeit-margin" => a.liq_forfeit_margin = true,
+            // 目标权重双向（DEF-20261022-18，2026-10-23）：加密专属，异域见到即拒
+            "--weight-rebalance" => {
+                a.weight_rebalance = true;
+                a.weight_rebalance_explicit = true;
+            }
+            "--rebalance-tol" => {
+                let v = take(&mut i, "--rebalance-tol")?;
+                let r: f64 = v
+                    .parse()
+                    .map_err(|_| format!("bad_args: --rebalance-tol 须为数值，得到 {v:?}"))?;
+                if !(r.is_finite() && (0.0..1.0).contains(&r)) {
+                    return Err(format!(
+                        "bad_args: --rebalance-tol 须在 [0,1)（占权益比例），得到 {r}"
+                    ));
+                }
+                a.rebalance_tol = r;
+                a.rebalance_tol_explicit = true;
+            }
             // 逐符号维持保证金档位 + 强平清算费表（2026-10-15 D-MMR / D-LIQFEE）
             "--maint-tiers" => a.maint_tiers = take(&mut i, "--maint-tiers")?,
             "--json" => a.json = true,
@@ -933,6 +970,9 @@ fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             (a.liq_fee_rate.is_some(), "--liq-fee-rate"),
             (a.liq_forfeit_margin, "--liq-forfeit-margin"),
             (a.no_liquidation, "--no-liquidation"),
+            // 目标权重双向（DEF-20261022-18）：加密引擎专属，期货没有 weight 协议
+            (a.weight_rebalance_explicit, "--weight-rebalance"),
+            (a.rebalance_tol_explicit, "--rebalance-tol"),
         ]
         .iter()
         .filter(|(set, _)| *set)
@@ -962,6 +1002,9 @@ fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
         (a.liq_fee_rate.is_some(), "--liq-fee-rate"),
         (a.liq_forfeit_margin, "--liq-forfeit-margin"),
         (a.no_liquidation, "--no-liquidation"),
+        // 目标权重双向（DEF-20261022-18）：加密引擎专属
+        (a.weight_rebalance_explicit, "--weight-rebalance"),
+        (a.rebalance_tol_explicit, "--rebalance-tol"),
         // 期货专属（2026-10-13）：见到即拒（静默忽略 = 结论变了却无任何信号）
         (a.specs_explicit, "--specs"),
         (a.slippage_ticks_explicit, "--slippage-ticks"),
@@ -1257,6 +1300,48 @@ fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
 ///
 /// 为什么必须报出来：真实费率路径本身就按表的**实际时刻**逐笔结（口径没错），
 /// 错的是**消费侧的比较** —— 把 4h 符号的 run 与 8h 符号的 run 放同一张表里比年化。
+/// **逐标的资金费分解**（DEF-20261022-20）：按 |净支出| 降序取前 10，带占比与结算笔数。
+///
+/// 为什么要有它（不是"多打点信息"）：`funding_paid` 只有总数时，复核者无法区分
+/// ①"符号/单位写反了一个数量级" 与 ②"某一只小票在极端贴水期被长期持有"。
+/// 2026-10-22 的 OOS 基线正是 ②（LABUSDT 一只 = 94%，持仓期内价格从 1.62 涨到 8.89、
+/// 期间 1h 一结、单次费率 −0.1%~−2%），而当时**没有任何字段能让这件事可见**，
+/// 于是被反复当成 ① 查（三版独立复算、差 6~7.5 倍）。
+///
+/// 口径：`paid` 与 `funding_paid` 同号（正=净支出 / 负=净收）；`share` = paid / funding_paid
+/// （总数非 0 时才有）；`settlements` = 该标的实际结算笔数。
+fn funding_top_json(by_symbol: &BTreeMap<String, (f64, u32)>, total: f64) -> serde_json::Value {
+    if by_symbol.is_empty() {
+        return serde_json::Value::Null;
+    }
+    let mut v: Vec<(&String, &(f64, u32))> = by_symbol.iter().collect();
+    v.sort_by(|a, b| {
+        b.1.0
+            .abs()
+            .partial_cmp(&a.1.0.abs())
+            .unwrap_or(std::cmp::Ordering::Equal)
+            // 同额时按符号名定序 —— 让产物可复现（不依赖 BTreeMap 之外的顺序）
+            .then_with(|| a.0.cmp(b.0))
+    });
+    let items: Vec<serde_json::Value> = v
+        .into_iter()
+        .take(10)
+        .map(|(k, (paid, n))| {
+            json!({
+                "symbol": k,
+                "paid": sim_core::fmt::round_n(*paid, 4),
+                "settlements": *n,
+                "share": if total != 0.0 {
+                    json!(sim_core::fmt::round_n(paid / total, 6))
+                } else {
+                    serde_json::Value::Null
+                },
+            })
+        })
+        .collect();
+    json!(items)
+}
+
 fn funding_interval_warning(intervals: &BTreeMap<String, f64>, mode: &str) -> serde_json::Value {
     if intervals.is_empty() {
         return serde_json::Value::Null;
@@ -1322,6 +1407,9 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             Some(a.maint_tiers.clone())
         },
         liq_fee_explicit: a.liq_fee_explicit,
+        // 目标权重双向（DEF-20261022-18，2026-10-23）：缺省关 ⇒ 既有 run 逐位不变
+        weight_rebalance: a.weight_rebalance,
+        rebalance_tol: a.rebalance_tol,
         funding_rate: a.funding_rate,
         funding: if a.funding.is_empty() {
             None
@@ -1501,6 +1589,27 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             "funding_assumed_settlements_per_day":
                 if funding_mode == "fixed" { json!(3.0) } else { json!(null) },
             "funding_interval_warning": funding_interval_warning(&s.funding_intervals_h, funding_mode),
+            // 🔴 **逐标的资金费分解**（2026-10-22 DEF-20261022-20 交付）：
+            // 原先只有 `funding_paid` 一个总数 ⇒ 复核者看不出"这笔钱是谁贡献的"，
+            // 于是把"单一标的贡献 94%"误读成"符号/单位写反了"（实测 OOS 基线：
+            // LABUSDT −112,305 / 总 −119,799，该标的在持仓期内涨到 5.5 倍）。
+            // 口径：`paid` 与 `funding_paid` **同号**（正=净支出 / 负=净收），
+            //      `settlements` = 该标的实际结算笔数（笔数÷持仓天数 = 实际间隔，
+            //      与 `funding_intervals_h` 互为独立证据），`share` = paid / funding_paid。
+            // 按 |paid| 降序取前 10；`funding_symbols_n` = 有资金费发生的标的总数。
+            "funding_by_symbol_top10": funding_top_json(&s.funding_by_symbol, s.funding_paid),
+            "funding_symbols_n": s.funding_by_symbol.len(),
+            // 🔴 **目标权重双向**（DEF-20261022-18，2026-10-23）：能力开关与生效证据。
+            // `enabled=false`（缺省）时三个计数恒 0 ⇒ 既有 run 的产物只多一个"全 0 + false"的块。
+            "weight_rebalance": {
+                "enabled": cfg.weight_rebalance,
+                "tol": cfg.rebalance_tol,
+                // "目标已满足/落在死区"的**不动手**决策数（**不进 rejects** —— 日频再平衡
+                // 绝大多数决策日都是"已满足"，进拒单会把真正的失败淹掉）
+                "noop_n": s.rebalance_noop_n as u64,
+                // 由 weight 下移产生的**减仓**成交数（`reduce`/`close`）—— 能力真的生效的证据
+                "reduce_n": s.rebalance_reduce_n as u64,
+            },
 
             // 🔴 由**账本末态**直接给（2026-10-02 审查 CE-07 修）：
             // 原先从 s.marks + trades 反推 —— 判据是"曾经有过非 close 流水"，

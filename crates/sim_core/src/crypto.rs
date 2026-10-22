@@ -238,15 +238,27 @@ pub fn funding_settlements(bar_span_hours: Option<f64>, hour: u32, dedup_hit: bo
 /// 资金费金额。`正数 = 多头付给空头`（多头付钱 → 账户现金减少）。
 ///
 /// `size × mark × rate × direction × settlements`，与参考实现
-/// `_market_hooks.py:462` 逐字一致。
+/// `_market_hooks.py:462` 逐字一致（`size` = **币数量**，`mark` = 计价币/U）。
 ///
-/// ⚠️ **`rate` 是 per-8h 小数**（`0.0001` = 0.01%）。年化用 [`annualize_funding`]，
-/// 不是 `× 365`（会少 3 倍）。
+/// 🔴 **`rate` 的单位是"每次结算"，不是"每 8h"**（DEF-20261022-20 修正这条注释；
+/// 旧文案写成"per-8h 小数"，正是复核侧误判"单位差 100 倍/量级不对"的来源之一）：
+/// - 多数 USDT 永续 8h 一结；但交易所会在费率触顶/贴底时把间隔切成 4h、甚至 **1h**
+///   （实测 `LABUSDT` 2026-06 整月是 1h 一结、单次费率 −0.1%~−2%）；
+/// - 库里 `crypto.funding.funding_rate` 是**该次结算实际收取的费率**（
+///   `/fapi/v1/fundingRate` 的 `fundingRate` 原值），所以**按行逐笔结**才是对的：
+///   `settlements` 这个参数只给**固定费率**兜底路径按 bar 跨度折算次数用，真实费率路径恒传 1。
+///
+/// 年化要用 [`annualize_funding`]（8h 假设）或用"实付/平均权益"口径 —— **不能** `× 365`
+/// （会少 3 倍），也**不能**对 1h 符号套 8h 年化（会少 8 倍）。
 pub fn funding_fee(size: f64, mark_price: f64, rate: f64, direction: i32, settlements: u32) -> f64 {
     size * mark_price * rate * direction as f64 * settlements as f64
 }
 
-/// 资金费年化：`rate × 3 × 365`（一天 3 次结算、一年 365 天）。
+/// 资金费年化：`rate × 3 × 365`（**8h 一结的假设**：一天 3 次、一年 365 天）。
+///
+/// ⚠️ 只对"固定费率"口径成立（那个费率本身就是 per-8h 的假设值）。真实费率路径的年化
+/// 走 `funding_paid / 平均权益 × 365/天数`（`main.rs` 的 `funding_annualized`），
+/// **与结算间隔无关**；反过来，把 1h 一结的符号按 `× 3 × 365` 年化会低估 8 倍。
 ///
 /// 参考实现专门强调这个单位口径（表格里的 `%` 要 ÷100 才能进代码）。
 pub fn annualize_funding(rate_8h: f64) -> f64 {
