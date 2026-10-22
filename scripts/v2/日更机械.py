@@ -1553,6 +1553,17 @@ def unmet_deps(deps: list, failed: set) -> list:
     return [d for d in deps if not d.startswith("~") and d in failed]
 
 
+def only_unmatched(only: set, step_ids: list) -> bool:
+    """`--only` 是否**一步都不匹配**（纯函数，供自检与 main 共用同一口径）。
+
+    🔴 2026-10-22 修已知陷阱「编排器对不匹配的 `--only` 不 fail-fast」（2026-10-14 登记、长期未修）：
+    旧行为 = 不匹配 ⇒ 每一步都记 `skipped(人工)` ⇒ `summarize()` 跳过 `rc is None` ⇒
+    打「结论 PASS：成功 0 / 失败 0」并 **rc=0**。那等于把"参数打错"报成"这一轮没问题"。
+    现在 `main()` 用它 fail-fast 成 **bad_args rc=2**。
+    """
+    return bool(only) and not (set(only) & set(step_ids))
+
+
 def run_step(st: tuple, env: dict):
     sid, name, argv, deps, crit, tmo = st
     # `{day}` = **执行时**才解析的事实层最新交易日（不是构建计划时）。
@@ -1836,6 +1847,14 @@ def _selftest() -> int:
         unmet_deps(["~a"], {"a"}))
     chk("软依赖不掩盖硬依赖", unmet_deps(["~a", "b"], {"a", "b"}) == ["b"],
         unmet_deps(["~a", "b"], {"a", "b"}))
+    # 2026-10-22（已知陷阱「编排器对不匹配的 --only 不 fail-fast」）：空匹配必须 fail-fast。
+    # 负例化身：把 only_unmatched 改回 `return False` ⇒ 本条判红。
+    _ids = [s[0] for s in build_steps("crypto", "20260101", "2026-01-01")]
+    chk("⑰ `--only` 空匹配 ⇒ 判为 bad_args（旧行为是「全 skipped 再报 PASS」）",
+        only_unmatched({"zzz-none"}, _ids) is True, _ids)
+    chk("⑰b `--only` 命中任一步 ⇒ 不算空匹配（不误拦）",
+        only_unmatched({"c1"}, _ids) is False, _ids)
+    chk("⑰c `--only` 未给 ⇒ 不算空匹配", only_unmatched(set(), _ids) is False, _ids)
     _rdeps = {s[0]: s[3] for s in build_steps("research", "20260101", "2026-01-01")}
     chk("research 的 r2 对 r1 是软依赖（否则 r1 部分失败会跳过派生）", "~r1" in _rdeps.get("r2", []),
         _rdeps.get("r2"))
@@ -2656,6 +2675,17 @@ def main() -> int:
     steps = build_steps(a.phase, day, today)
     only = set((a.only or "").split(",")) - {""}
     skip = set((a.skip or "").split(",")) - {""}
+
+    # 🔴 2026-10-22 修（已知陷阱「编排器对不匹配的 `--only` 不 fail-fast」，那条 10-14 就登记了）：
+    # 原行为：`--only zzz-none` 不匹配任何步 ⇒ **每一步都记 skipped(人工)**、一步不跑，
+    # 而 `summarize()` 跳过 rc=None 的项 ⇒ 打「结论 PASS：成功 0 / 失败 0」并 **rc=0**。
+    # 那等于把"我打错了参数"报成"这一轮没问题" —— 与"编排器 PASS 0/0"是同一族病。
+    # 现在：不匹配 ⇒ **bad_args rc=2**（fail-fast），并把该 phase 的可用步 id 打出来。
+    if only_unmatched(only, [st[0] for st in steps]):
+        print(f"✗ --only 与本阶段任何步都不匹配：{sorted(only)}\n"
+              f"  阶段 [{a.phase}] 可用步 id：{[st[0] for st in steps]}\n"
+              f"  （不匹配时**不跑任何步**，也不会报 PASS —— 这是 bad_args）", file=sys.stderr)
+        return 2
 
     print("=" * 88)
     print(f"日更机械 [{a.phase}] —— 交易日 {day}  共 {len(steps)} 步  {datetime.now():%Y-%m-%d %H:%M:%S}")

@@ -43,6 +43,70 @@ for _s in (sys.stdout, sys.stderr):
 PY = r"E:\A-data\.venv\Scripts\python.exe"
 ROOT = Path(r"E:\A-data")
 
+
+def _safe_tmp_root() -> str:
+    """给本进程与**全部域子进程**钉一个可用临时根（2026-10-22）。
+
+    起因：本机受限会话下 `%TEMP%` 不可写 ⇒ CPython `tempfile` 的候选表最后一项是 cwd
+    ⇒ `mkdtemp()` 把临时目录建进仓根（实测 3 天积累 44 个 `tmp*/j1_empty_*/j2_empty_*/…`）。
+    门禁是这些自检的**唯一集中入口**，所以在这里一次性钉住：子进程继承 env + 本进程
+    `tempfile.tempdir` 也改钉（`TemporaryFile()` 捕获输出同受益）。
+    判据 = 门禁「仓根洁净度」域（`质检\\仓根洁净度.py`）。
+    """
+    d = ROOT / "_state" / "tmp"
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        p = d / f".w_probe_{os.getpid()}"
+        p.write_bytes(b"x")
+        p.unlink()
+        return str(d)
+    except OSError:
+        return tempfile.gettempdir()
+
+
+_SAFE_TMP = _safe_tmp_root()
+os.environ["TMP"] = os.environ["TEMP"] = os.environ["TMPDIR"] = _SAFE_TMP
+tempfile.tempdir = _SAFE_TMP
+
+
+def _sweep_safe_tmp(days: int = 7) -> int:
+    """回收 `_state\\tmp` 里**7 天前**的残留（2026-10-22）。
+
+    为什么必须有：TMP 钉到 `_state\\tmp` 只是把"临时目录落仓根"换成"落兜底区"，
+    而各域自检的 `mkdtemp()` 依然**只增不删**（实测 28 个脚本在用）⇒ 不回收就是
+    把老板看到的那个问题搬个地方。这里在门禁启动时按**年龄**清，只动这一棵目录树，
+    且阈值 7 天 ⇒ 不会碰到任何正在跑的任务的临时目录（本机最长任务 <1 天）。
+    统计口径交给「仓根洁净度」域 R4（>200 项 / >500MB ⇒ WARN）看趋势。
+    """
+    import shutil
+    import time as _t
+
+    d = Path(_SAFE_TMP)
+    if not d.is_dir():
+        return 0
+    cutoff = _t.time() - days * 86400
+    n = 0
+    try:
+        entries = list(d.iterdir())
+    except OSError:
+        return 0
+    for p in entries:
+        try:
+            if p.stat().st_mtime > cutoff:
+                continue
+            if p.is_dir():
+                shutil.rmtree(p, ignore_errors=True)
+            else:
+                p.unlink()
+            n += 1
+        except OSError:
+            continue
+    return n
+
+
+_swept = _sweep_safe_tmp()
+
+
 # 🔴 备忘录（2026-10-16 收尾，门禁 R4）：**域名里不写套件数**。
 # 这里曾写死「策略层测试（17 套件）」而 run_all.py::SUITES 早已 19 ⇒ 门禁输出与事实不符
 # （2026-10-20 复核：SUITES 已是 **22** 套件 —— 第三次印证「域名里不写套件数」这条纪律：
@@ -643,6 +707,47 @@ GATES = [
      "`--help` 只打一行弃用必红 / rc=2 来自缺必填参数必红 / 调用点未声明旗标必红 / "
      "md_tools 多臂漏登记必红 / `help --json` 与未知子命令各有假二进制负例 / "
      "**注册表漏登记或死条目必红**（F11 正反例）；实测 ~60s", True),
+    # 2026-10-22 新增：**仓根洁净度** —— 老板问"根目录怎么多出一堆奇怪文件夹"引出的判据。
+    # 实测 3 天（10-20~22）仓根累积 **44 个**临时产物（`tmp*/ j1_empty_*/ j2_empty_*/
+    # mg_scale_*/ verify_live*/ _ap01_*.csv`），根因 = CPython `tempfile` 候选表最后一项是
+    # **cwd**（"As a last resort, the current directory."）⇒ 受限会话下 `%TEMP%` 不可写时
+    # `mkdtemp()` 静默落到仓根。写入侧已修（`路径.py::harden_tempfile()` 导入即自愈 +
+    # 本文件给全部域子进程钉 TMP/TEMP/TMPDIR），本域是**回归守卫**：谁再写回仓根，次日即红。
+    # 另判"仓根条目必须可读"（沙箱 ACL 锁死的残留非管理员删不掉，只能人工清）。
+    ("仓根洁净度", [str(ROOT / "scripts" / "v2" / "质检" / "仓根洁净度.py")],
+     str(ROOT),
+     "仓根（+scripts/v2/质检+apps 一层）不得有瞬时产物家族 `tmp*/j1_empty_*/j2_empty_*/"
+     "mg_scale_*/verify_live*/_adata_*` 等 ⇒ FAIL · 条目不可读 ⇒ FAIL（ACL 锁死须管理员清）· "
+     "未知新条目 ⇒ WARN · `_state\\tmp` 膨胀 ⇒ WARN；6 例自证能红（实测 ~0.2s）", True),
+    # 2026-10-22 新增：**文本完整性** —— 起因是"用非 raw 字符串拼 Windows 路径"那条陷阱
+    # （`\v` → 0x0B / `\f` → 0x0C / `\r` → CR：文件写成功、py_compile 通过、`--help` 正常，
+    # 只有内容被静默改坏；`git diff` 常看不出）。建域当天**扫出 3 处真损坏**：
+    # `test_crypto_xcheck.py`（`\fmt::`）、`engine_crypto.rs`（`\frac/`）、本仓 `已知陷阱.md`
+    # （`target\release` 的 `\r`）—— 全部修好；另有 1 个 `\r\r\n` 双 CR 的证据文件一并清干净。
+    # 口径：控制字符/非法 UTF-8 一律判红；孤立 CR 对**代码/配置**判红、对**文档**只 WARN
+    # （`报告\复盘\` 的证据包含贴入的控制台输出，一刀红会天天假红 ⇒ 铁律：假红与漏报一样伤）。
+    ("文本完整性", [str(ROOT / "scripts" / "v2" / "质检" / "文本完整性.py")],
+     str(ROOT),
+     "控制字符 0x00-0x08/0x0B/0x0C/0x0E-0x1F · 非法 UTF-8 · 代码/配置类孤立 CR ⇒ FAIL；"
+     "文档类孤立 CR ⇒ 只 WARN（多为贴入的控制台输出）；棘轮 `ALLOW`（新增即红 / 扫不到提示收紧）；"
+     "分母必报（已扫 N / 跳过 >3MB / 非文本）；8 例自证能红（实测 ~3s，4,224 个文本文件）", True),
+    # 2026-10-22 新增：**自检覆盖** —— 治的是本仓复发 4 次的那类病：
+    # 「判据脚本写了 `--self-test`，而门禁跑它时不带该旗标 ⇒ 那几条自检从来没执行过」。
+    # 首跑点名 **9 个**（`t5/t6/t9`、`缺陷单体检`、`预设体检`、`研报质检`、`决策转订单`…），
+    # 其中 `预设体检 --self-test` **实测就是红的**（协作段锚点过期 ⇒ AssertionError）——
+    # 它恒红至今没人知道，正因为这条命令从没人跑。现全部收进「判据自检（汇总）」域。
+    ("自检覆盖", [str(ROOT / "scripts" / "v2" / "质检" / "自检覆盖.py")],
+     str(ROOT),
+     "有自检旗标的判据脚本必须真有人跑：门禁带旗标 / 收进「判据自检（汇总）」的 TARGETS / "
+     "显式 EXEMPT（带理由）/ 主路径无条件执行（带行号）；四处都没有 ⇒ FAIL；"
+     "豁免指向已消失的脚本 ⇒ WARN（可收紧）；7 例自证（纯函数喂合成事实，~0.1s）", True),
+    # 2026-10-22 新增：**判据自检（汇总）** —— 把"写了没人跑"的自检真正跑起来（19 个目标）。
+    # 为什么是一个汇总域而不是 19 个「（自检）」域：域数会翻倍，而自检本身只要"被执行"。
+    # 与「自检覆盖」互锁：那边保证"没有漏网的自检"，这边保证"已登记的自检真的跑绿"。
+    ("判据自检（汇总）", [str(ROOT / "scripts" / "v2" / "质检" / "判据自检.py")],
+     str(ROOT),
+     "19 个「门禁不带旗标」的判据自检逐个跑 `--self-test`：任一 rc≠0 / 超时 / 脚本不存在 ⇒ FAIL；"
+     "逐个报 rc 与耗时；聚合器自身 3 例自证（rc=0 判过 / rc=1 判红 / 缺脚本判红）；实测 ~8s", True),
 ]
 
 
@@ -904,6 +1009,8 @@ def main() -> int:
     if _busy:
         print("⚠️ 并发写方提示：机械层有活着的写者 —— 某些域的红可能是**时序假象**，"
               "请先复跑该域再下结论（写方：%s）" % "；".join(_busy[:5]))
+    if _swept:
+        print(f"（已回收 _state\\tmp 里 7 天前的临时残留 {_swept} 个 —— 见 `_sweep_safe_tmp`）")
 
     rows, warned, failed = [], [], []
     for name, argv, cwd, why in picked:
@@ -930,7 +1037,10 @@ def main() -> int:
                                    # 子进程也钉 UTF-8（2026-10-02 交付评估）：`tests/run_all.py`
                                    # 汇总行同样打印 `✓`，默认 GBK 下会崩 ⇒ 本域**假红**
                                    # （实测门禁同款调用 rc=1 + UnicodeEncodeError，而套件本身全绿）。
-                                   env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+                                   # TMP/TEMP/TMPDIR（2026-10-22）：域脚本的 mkdtemp 不许落仓根
+                                   # —— 见 `_safe_tmp_root()` 与「仓根洁净度」域。
+                                   env={**os.environ, "PYTHONIOENCODING": "utf-8",
+                                        "TMP": _SAFE_TMP, "TEMP": _SAFE_TMP, "TMPDIR": _SAFE_TMP})
                 rc = r.returncode
             except subprocess.TimeoutExpired:
                 rc = 124

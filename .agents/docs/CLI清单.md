@@ -99,11 +99,13 @@
 | qc | 稳定 | `scripts/v2/质检/业务层重建.py` | `%PY% scripts\v2\质检\业务层重建.py` | argparse | — | — | ✓ | ✓ | 业务层「可从原始层+事实层重建」——**可复现的验证载体**（J3 契约，2026-10-17  |
 | qc | 稳定 | `scripts/v2/质检/东财质检.py` | `%PY% scripts\v2\质检\东财质检.py` | guard | — | — | ✓ | ✓ | 东财域质检（只读）：账本/实存/接口声明三向对账 + 结构判据 + 新鲜度。 |
 | qc | 工作台 | `scripts/v2/质检/事实台账.py` | `%PY% scripts\v2\质检\事实台账.py` | argparse | — | — | ✓ | ✓ | 事实台账驱动器 —— 把「文档里反复出现的结构计数/口径值」变成可机械核验的单一正本。 |
+| qc | 稳定 | `scripts/v2/质检/仓根洁净度.py` | `%PY% scripts\v2\质检\仓根洁净度.py` | argparse | — | — | ✓ | ✓ | 仓根洁净度：仓库根目录**不许长临时产物**（2026-10-22 新增）。 |
 | qc | 稳定 | `scripts/v2/质检/健康检查.py` | `%PY% scripts\v2\质检\健康检查.py` | guard | — | — | ✓ | ✓ | v2 健康检查:日更后跑一条命令,30 秒内给出全库健康结论 |
 | qc | 工作台 | `scripts/v2/质检/元数据一致性.py` | `%PY% scripts\v2\质检\元数据一致性.py` | argparse | — | — | ✓ | ✓ | 元数据一致性 —— `stock_universe` vs 实际数据的**只读探测**（日更末尾 |
 | qc | 稳定 | `scripts/v2/质检/公告质检.py` | `%PY% scripts\v2\质检\公告质检.py` | guard | — | — | ✓ | ✓ | 公告域质检（ducklake_ann，2026-10-05 新增） |
 | qc | 稳定 | `scripts/v2/质检/共享层边界.py` | `%PY% scripts\v2\质检\共享层边界.py` | argparse | — | — | ✓ | ✓ | 共享层边界 —— 门禁域「共享层边界」/「共享层边界（自检）」 |
 | qc | 稳定 | `scripts/v2/质检/内容指纹.py` | `%PY% scripts\v2\质检\内容指纹.py` | argparse | — | — | ✓ | ✓ | 内容指纹（Q5/Q10 落地，2026-10-04） |
+| qc | 稳定 | `scripts/v2/质检/判据自检.py` | `%PY% scripts\v2\质检\判据自检.py` | argparse | — | — | ✓ | ✓ | 判据自检（汇总）：把「判据脚本自带的自检」真正跑起来，一个域收口（2026-10-22 新增）。 |
 | qc | 稳定 | `scripts/v2/质检/制品新鲜度.py` | `%PY% scripts\v2\质检\制品新鲜度.py` | argparse | — | — | ✓ | ✓ | 制品新鲜度门禁：release 二进制必须比它依赖的源码新。 |
 | qc | 稳定 | `scripts/v2/质检/加密取数回归.py` | `%PY% scripts\v2\质检\加密取数回归.py` | guard | — | — | ✓ | ✓ | 加密取数回归 —— 2026-10-20「脚本升级」三条验收判据的机械版（**离线、可判红**） |
 | qc | 工作台 | `scripts/v2/质检/加密口径对拍.py` | `%PY% scripts\v2\质检\加密口径对拍.py` | guard | — | — | ✓ | ✓ | 加密市场规则口径 oracle + Rust 金标生成器（2026-10-02，加密支持 阶段  |
@@ -126,6 +128,7 @@
 | qc | 工作台 | `scripts/v2/质检/性能验收.py` | `%PY% scripts\v2\质检\性能验收.py` | guard | — | — | ✓ | ✓ | T4 验收 + 性能矩阵:业务层(DuckLake) vs 事实层(parquet_v2) |
 | qc | 稳定 | `scripts/v2/质检/技能体检.py` | `%PY% scripts\v2\质检\技能体检.py` | argparse | — | — | ✓ | ✓ | 技能体检 / 同步 —— 技能库（.agents/skills ↔ .dsh/skills）的固 |
 | qc | 稳定 | `scripts/v2/质检/挂载硬编码收敛.py` | `%PY% scripts\v2\质检\挂载硬编码收敛.py` | argparse | — | — | ✓ | ✓ | 挂载硬编码收敛 —— 门禁域「挂载硬编码收敛」/「挂载硬编码收敛（自检）」 |
+| qc | 稳定 | `scripts/v2/质检/文本完整性.py` | `%PY% scripts\v2\质检\文本完整性.py` | argparse | — | — | ✓ | ✓ | 文本完整性：仓内**文本文件**不许含控制字符 / 孤立 CR / 非法 UTF-8（2026- |
 | qc | 工作台 | `scripts/v2/质检/文档守卫.py` | `%PY% scripts\v2\质检\文档守卫.py` | argparse | — | — | ✓ | ✓ | 文档守卫 —— 把 doc-sync 每轮「手工复制两个脚本」的两件事合并成一条命令（只读，除  |
 | qc | 工作台 | `scripts/v2/质检/新池脚手架.py` | `%PY% scripts\v2\质检\新池脚手架.py` | argparse | — | — | ✓ | ✓ | 新池脚手架 —— 模板生成 + 逐步判据 + 收尾清单（**默认只出计划，不写库**） |
 | qc | 稳定 | `scripts/v2/质检/日志质检.py` | `%PY% scripts\v2\质检\日志质检.py` | argparse | — | — | ✓ | ✓ | 日志域质检（门禁「日志域质检」，2026-10-12 新增 · 第 30 域） |
@@ -148,6 +151,7 @@
 | qc | 稳定 | `scripts/v2/质检/研报质检.py` | `%PY% scripts\v2\质检\研报质检.py` | argparse | — | — | ✓ | ✓ | 研报域质检（ducklake_rep）—— R1~R8，已挂 门禁.py「研报域质检」。 |
 | qc | 工作台 | `scripts/v2/质检/缺口归因.py` | `%PY% scripts\v2\质检\缺口归因.py` | guard | — | — | ✓ | ✓ | 差额精确归因(动态):事实层 1min 行数 − 业务层 minute_1_adj 行数 的逐项 |
 | qc | 稳定 | `scripts/v2/质检/缺陷单体检.py` | `%PY% scripts\v2\质检\缺陷单体检.py` | guard | — | — | ✓ | ✓ | 缺陷单体检 —— `工作区\缺陷单\<YYYYMMDD>-NN\` 缺陷单库的机械判据（门禁「缺 |
+| qc | 稳定 | `scripts/v2/质检/自检覆盖.py` | `%PY% scripts\v2\质检\自检覆盖.py` | argparse | — | — | ✓ | ✓ | 自检覆盖：**有 `--self-test` 的判据脚本，必须真有人跑它**（2026-10-2 |
 | qc | 稳定 | `scripts/v2/质检/落地前门禁.py` | `%PY% scripts\v2\质检\落地前门禁.py` | argparse | — | — | ✓ | ✓ | 落地前门禁 —— 批次**写入之前**的通用判据（移植 CHESHI staging/check |
 | qc | 稳定 | `scripts/v2/质检/落地回归.py` | `%PY% scripts\v2\质检\落地回归.py` | guard | — | — | ✓ | ✓ | 落地脚本离线回归（2026-10-03 全项目深度 review 修复批次新增） |
 | qc | 稳定 | `scripts/v2/质检/财务质检.py` | `%PY% scripts\v2\质检\财务质检.py` | guard | — | — | ✓ | ✓ | ⑫ 财务质检(ducklake_fin 全链路巡检) |

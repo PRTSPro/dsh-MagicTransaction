@@ -146,3 +146,15 @@ j2_empty_*/
 # 自检/短命进程会在仓根留下 tmpXXXXXXXX（进程退出即自删；只有被 kill 时才残留）。
 # 见 DEF-20261021-01。加这条只是别让它们被误提交，**不是**认可它们落在仓根。
 /tmp*/
+
+# ---- 瞬时产物家族（2026-10-22 补全；判据 = 门禁第 68 域「仓根洁净度」）----
+# 这些前缀全部来自 `tempfile.mkdtemp()` 在**受限会话**下的 cwd 回退（根因见
+# .agents\docs\已知陷阱.md「本机 %TEMP% 不可写」条）。写入侧已修（路径.harden_tempfile +
+# 门禁给子进程钉 TMP），这里只是**别让它们被误提交** —— 归零由判据负责，不靠 ignore。
+mg_scale_*/
+verify_live*/
+live_test_*/
+_adata_*/
+strat_snap_*/
+rawqc_*/
+cli_check_*/

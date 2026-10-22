@@ -2193,7 +2193,7 @@ mod tests {
     /// 🔴 **带 qty 的决策也必须受 --max-positions 约束**（2026-10-02 审查 CE-05 修）。
     ///
     /// 原先 if let Some(n) = explicit_qty { ... return } 排在仓位上限检查**之前**
-    /// ⇒ **显式数量的决策完全绕过 --max-positions**，而 rac/缺省的受约束 ——
+    /// ⇒ **显式数量的决策完全绕过 --max-positions**，而 frac/缺省的受约束 ——
     /// 同一个参数对两类决策一个生效一个不生效，且没有任何提示。
     #[test]
     fn explicit_qty_decisions_respect_max_positions() {

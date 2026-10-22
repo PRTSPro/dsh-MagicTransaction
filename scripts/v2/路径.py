@@ -127,6 +127,54 @@ def tempdir(sub: str = "") -> Path:
         ) from e
 
 
+def harden_tempfile() -> str:
+    r"""把 Python 全局 `tempfile` 的默认目录钉到**可写且不落仓根**的地方（幂等，健康时零改动）。
+
+    🔴 根因（2026-10-22 复测，stdlib 源码原话）：CPython `tempfile._candidate_tempdir_list()`
+    的最后一项是 `_os.getcwd()` —— *"As a last resort, the current directory."*（本机
+    `Python313\Lib\tempfile.py`）。所以本机**受限会话**下 `%TEMP%` 不可写时（PermissionError），
+    `tempfile.mkdtemp()` 会**静默退到当前工作目录**；而质检/自检的 cwd 恰好是仓根 ⇒
+    临时目录被建进 `E:\A-data\`。2026-10-20~22 实测仓根累积 **44 个**：
+    `tmp*/`（门禁可信度自检）· `j1_empty_*/`（挂载硬编码收敛⑨）· `j2_empty_*/`（共享层边界⑪）·
+    `mg_scale_*/`（apps/strategy test_manage）· `verify_live*/`（实盘只读查证）· `_ap01_*.csv`。
+    其中 8 个被创建时的沙箱 ACL 锁死（非管理员读不了也删不掉）—— 见门禁「仓根洁净度」域。
+
+    口径：
+      * `gettempdir()` 落点**可写且不在仓根内** ⇒ **什么都不做**（系统默认行为/性能零变化）；
+      * 否则改钉到 `tempdir()`（仓外优先，`_state\\tmp` 兜底 —— 后者不在
+        `scripts|apps|crates` 扫描面里，也不会被"自检拷自己"套娃）。
+
+    幂等：可反复调用；返回最终生效的临时根。
+    """
+    import tempfile as _tf
+
+    try:
+        cur = Path(_tf.gettempdir())
+    except Exception:                                              # noqa: BLE001 -- 无可用临时目录
+        cur = None
+    if cur is not None:
+        try:
+            inside_root = (
+                cur.resolve() == ROOT.resolve()
+                or ROOT.resolve() in cur.resolve().parents
+            )
+            probe = cur / f".w_probe_{os.getpid()}"
+            probe.write_bytes(b"x")
+            probe.unlink()
+            if not inside_root:
+                return str(cur)
+        except Exception:                                          # noqa: BLE001 -- 换兜底
+            pass
+    fallback = tempdir()
+    _tf.tempdir = str(fallback)
+    return str(fallback)
+
+
+# 导入即自愈（2026-10-22）：任何 import 了本模块的进程都不会再把临时目录建进仓根。
+# 健康时上面那句是"读一次 + 一次探测"，**不改任何行为**；坏了才改钉 —— 所以放在模块级安全。
+harden_tempfile()
+
+
 #: 正文存档（老板 2026-10-17：公告/研报等特殊数据仍留 E 盘、保持高新鲜度）
 ANN_MD_ROOT: Path = ROOT / "ann_md"
 REP_MD_ROOT: Path = ROOT / "rep_md"

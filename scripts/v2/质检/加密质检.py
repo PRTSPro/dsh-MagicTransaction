@@ -497,12 +497,18 @@ def c3_minute_continuity(con, rep: Report, symbols: list, *, use_baseline: bool 
     # 某日 1h 满 24 根时，该日 1d 的量必须与 1h 合计一致（容忍 10%）。
     # 阈值实测：0.99 ⇒ 65 例（全为 2024-10-28 的 1%~2% 源侧差，属噪声）；
     #          0.90 ⇒ 2 例（同为该日 0.977/0.983）⇒ 取 0.90 只抓量级性截断。
-    d1_trunc = con.execute(
+    #
+    # 🔴 2026-10-22：**要先摘掉「源侧结构缺段」账本里的条目再判** —— 实测有一类
+    # 源侧自己就不一致的日子（BSVUSDT 2023-11-10：API 1d = 288,503.1，而同日 1h 合计
+    # 393,478.5 ⇒ 换着取也一样），那不是我们丢数。账本机制与 C3 的日完整性共用一份。
+    _sg_early = load_source_gaps()
+    d1_trunc = [r for r in con.execute(
         "WITH h AS (SELECT symbol, ts::DATE d, count(*) n, sum(volume) v FROM kline "
         "WHERE freq='1h' GROUP BY 1,2 HAVING count(*)=24) "
         "SELECT k.symbol, k.ts::DATE d, k.volume, h.v FROM kline k "
         "JOIN h ON h.symbol = k.symbol AND h.d = k.ts::DATE "
-        "WHERE k.freq='1d' AND k.volume < h.v * 0.90 ORDER BY 1,2 LIMIT 5").fetchall()
+        "WHERE k.freq='1d' AND k.volume < h.v * 0.90 ORDER BY 1,2").fetchall()
+        if not gap_exempt(_sg_early, r[0], "1d", str(r[1]))]
     try:
         d1_late = con.execute(
             "WITH s AS (SELECT symbol, CAST(min(ts) AS DATE) d0 FROM kline "

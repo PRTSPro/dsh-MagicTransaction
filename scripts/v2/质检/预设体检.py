@@ -752,10 +752,16 @@ def self_test() -> int:
     assert dev_only_renamed.count("团队协作") == 1 and real.count(dev_mark) == 2, \
         "单边改名用例的 mutation 未生效（两侧被一起改了 = 空操作）"
     cases.append(("team-section-dev-renamed", dev_only_renamed))
-    prod_body = "mode` **一律显式**（省略＝继承我的模式）"
+    # 🔴 2026-10-22 修：锚点原为 `mode` **一律显式**（省略＝继承我的模式）`，而协作段在
+    #    2026-10-21（插件 v24 轮）改成了 `（省略＝继承；未知 id fail-closed 并列出可用 id）`
+    #    ⇒ 本自检**恒红而无人知** —— 因为门禁跑本域不带 `--self-test`
+    #    （现由「判据自检（汇总）」域执行，见 `质检\已知陷阱` 与 `自检覆盖.py`）。
+    #    教训：锚点抄的是别人的文案，文案一改就失效 ⇒ 取**语义上必要**的最短子串，
+    #    并保留"锚点缺失"断言（它会直接给出原因，而不是静默）。
+    prod_body = "（省略＝继承；未知 id fail-closed 并列出可用 id）"
     assert real.count(prod_body) >= 2, "prod 侧协作段锚点缺失 —— 单边漂移用例锚点失效"
     cases.append(("team-section-prod-altered", real.replace(
-        prod_body, "mode` 可显式（省略即继承我的模式）", 1)))
+        prod_body, "（省略即继承；未知 id 由宿主兜底）", 1)))
 
     def expect_red(label: str) -> bool:
         """`good` 与 `ok:` 前缀是**反向控制**（期望不红），其余负例一律期望红。"""

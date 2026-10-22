@@ -344,14 +344,14 @@ def wfo_stability(ic_by_day: dict, *, train: int = 60, val: int = 20, step: int 
     """滚动 walk-forward 稳定性（逐日 IC 再窗内平均，**拒绝 pooled flatten**）。
 
     原版（`compute_wfo_ic`）：train=60 / val=20 / step=20，逐窗算验证窗 IC，
-    \`stability_score\` = **验证窗 IC > 0 的比例**。
+    `stability_score` = **验证窗 IC > 0 的比例**。
 
     🔴 **原版的这个口径是错的（本仓修正并保留兼容列）**：IC 恒为负的因子（本仓真数据里
     mom20/vol60 就是）在"IC>0 比例"下**恒等于 0 = 判成极不稳定**，而它其实非常稳定（一致为负）。
-    故本仓以 \`stability_sign\`（**验证窗符号与训练窗一致的比例**）为主判据，
-    原口径作为 \`stability_pos\` 兼容列一并输出（对拍/历史可比）。
+    故本仓以 `stability_sign`（**验证窗符号与训练窗一致的比例**）为主判据，
+    原口径作为 `stability_pos` 兼容列一并输出（对拍/历史可比）。
 
-    另给 \`degradation\` = |训练窗 IC| 均值 − |验证窗 IC| 均值（IS→OOS 衰减，对应 E1.9「IS−OOS 差」）。
+    另给 `degradation` = |训练窗 IC| 均值 − |验证窗 IC| 均值（IS→OOS 衰减，对应 E1.9「IS−OOS 差」）。
     """
     days = sorted(ic_by_day)
     arr = np.array([ic_by_day[d] for d in days], dtype=float)
