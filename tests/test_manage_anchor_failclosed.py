@@ -45,7 +45,11 @@ sys.path.insert(0, r"E:\A-data\apps")
 from strategy.errors import BadArgs  # noqa: E402
 
 PASS = FAIL = 0
-CRYPTO_CATALOG = Path(r"E:\A-data\ducklake_crypto\catalog.db")
+# ⚠️ 路径一律**从本文件位置推**，不写盘符字面量（2026-10-23 门禁收口）：
+#    写死 `E:\A-data\ducklake_crypto\catalog.db` 会被门禁「挂载硬编码收敛」判红
+#    （站点 42 → 新增 2 之一），并被「注册表同构」当成"D1 未登记的 lake 注册副本"。
+_ROOT = Path(__file__).resolve().parents[3]          # tests→strategy→apps→<仓根>
+CRYPTO_CATALOG = _ROOT / "ducklake_crypto" / "catalog.db"
 TMP = Path(tempfile.mkdtemp(prefix="_adata_anchor_fc_"))
 
 
