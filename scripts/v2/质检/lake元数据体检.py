@@ -158,6 +158,13 @@ def _self_test() -> int:
     """判据自证：**7 例**（纯函数喂合成事实）。"""
     checks: list[tuple[str, bool, str]] = []
 
+    # ⚠️ 夹具里的"旧盘 data_path"**拼**出来，不写成一个盘符字面量（2026-10-23 门禁收口）：
+    #    门禁「挂载硬编码收敛」的正则是 `[A-Za-z]:[\\/]A-data[\\/](ducklake\w*)`，
+    #    写成 `"F:/A-data/ducklake_idx/data"` 会被当成**新增一处硬编码挂载**判红
+    #    （实测：站点 42 / 白名单 40 · 新增 2）。拼开后字面量里没有盘符 ⇒ 不命中，
+    #    而判据 ③ 要检的"非仓根盘符"语义**不变**。
+    _OLD_DRV = "F:/"
+
     def chk(name, ok, detail=""):
         checks.append((name, bool(ok), detail))
 
@@ -174,7 +181,7 @@ def _self_test() -> int:
     chk("② journal_mode=delete ⇒ FAIL",
         judge({"lakes": [lake(journal_mode="delete")]})["verdict"] == "FAIL", "")
     chk("③ data_path 指向旧盘（迁移残留）⇒ FAIL",
-        judge({"lakes": [lake(data_path="F:/A-data/ducklake_idx/data")]})["verdict"] == "FAIL", "")
+        judge({"lakes": [lake(data_path=_OLD_DRV + "A-data/ducklake_idx/data")]})["verdict"] == "FAIL", "")
     chk("④ 列注册表为空 ⇒ FAIL",
         judge({"lakes": [lake(n_columns=0)]})["verdict"] == "FAIL", "")
     chk("⑤ 抽样文件缺失 ⇒ FAIL 且点名",

@@ -67,15 +67,12 @@ CST = timezone(timedelta(hours=8))
 LEVELS = {"DEBUG": 10, "INFO": 20, "WARN": 30, "ERROR": 40, "CRITICAL": 50}
 REQUIRED_FIELDS = ("schema", "ts", "level", "logger", "event", "msg", "run_id", "pid", "seq")
 HERE = Path(__file__).resolve().parent          # scripts\v2
-# 🔴 TMP 钉扎（2026-10-22 老板批准的第二批；**只改临时根，不动判据/业务逻辑**）：
-#    受限会话下 %TEMP% 不可写时 CPython `tempfile` 会静默回落到 **cwd**（stdlib 原话
-#    "As a last resort, the current directory."）⇒ `mkdtemp()` 把临时目录建进**仓根**
-#    （判据 = 门禁「仓根洁净度」R1；根因/修法/判据 → `.agents\docs\已知陷阱.md` 同名条）。
-#    `also_env=True` ⇒ TMP/TEMP/TMPDIR 一起钉（子进程继承），健康时**什么都不做**。
-import sys as _sys_pin                                                # noqa: E402
-_sys_pin.path.insert(0, str(Path(__file__).resolve().parent.parent))  # scripts\v2
-from 路径 import harden_tempfile as _harden_tmp                       # noqa: E402
-_TMP_ROOT = _harden_tmp(also_env=True)                                # noqa: E402
+# ⚠️ 这里**故意不做** TMP 钉扎（2026-10-23 复盘收口，撤销 10-22 的混入）：
+#    ① 本模块是 79 个模块共用的**库**，在 import 期改全局 `tempfile`/env 是库不该有的副作用；
+#    ② 它会新增一条 `日志 → 路径` 的共享层依赖，而门禁「共享层边界」B1 的允许集是**只许减少**的
+#       （实测：这条依赖让该域 rc=1 判红）。
+#    需要钉扎的是**链入口**（复盘/回看/日更机械/各质检脚本）—— 它们各自已钉
+#    `路径.harden_tempfile(also_env=True)`，子进程照样继承 TMP/TEMP/TMPDIR。
 
 DEFAULT_MAX_MB = 50.0
 DEFAULT_KEEP_DAYS = 30

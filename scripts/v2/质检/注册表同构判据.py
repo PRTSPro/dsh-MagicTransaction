@@ -217,6 +217,10 @@ SOURCES: list[dict] = [
          role="path_const", bind="pools", expect="dir", discover="D1", on_absent="note",
          why="usage 文本里的池库目录（**文档不许说谎**；改目录即红）"),
     # ---------------------------------------------------------- 单湖路径常量（Python）
+    dict(rel="apps/strategy/tests/test_manage_anchor_failclosed.py", symbol="CRYPTO_CATALOG",
+         kind="path_const", role="path_const", bind="crypto", expect="dir", discover="D2",
+         why="锚点 fail-closed 回归要**真库**判据（DEF-20261022-11/-12）；路径由 parents[3] 推导，"
+             "登记后本判据会核对它仍指向 crypto 的 catalog.db（登记 ≠ 放过）"),
     dict(rel="scripts/v2/期货规则.py", symbol="LAKE_CATALOG", kind="path_const",
          role="path_const", bind="fut", expect="dir", discover="D2",
          why="`ROOT / \"ducklake_fut\" / \"catalog.db\"` 拼装式 ⇒ 值级只到**目录**粒度"),

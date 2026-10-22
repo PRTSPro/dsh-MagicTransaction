@@ -107,7 +107,12 @@ CROSS_LAYER_REGISTRY: dict[tuple[str, str], str] = {
 
 #: A4 高扇入阈值 + 已登记的公共契约模块
 FANIN_REDLINE = 40
-FROZEN_INFRA = {"日志", "lakedb", "_cli"}
+#: 🔴 2026-10-23 新增 `路径`（实测 fanin 42）：它本就是**写死的"单一来源"**（`ROOT`/`RAW_ROOT`/
+#: `FACT_ROOT` 三常量 + `tempdir()`/`harden_tempfile()`，AGENTS 硬约束 3b 明写"不许在任何消费点
+#: 再写死盘符"）⇒ 它越是被广泛依赖，越说明机制在生效。10-22 的 TMP 钉扎批量把它从 ~27 个依赖方
+#: 推到 42 ⇒ 越过 A4 阈值。**登记不是放宽**：判据强度不变（≥40 仍要求登记），只是把"它已是公共契约"
+#: 这个事实记下来 —— 这也正是本判据 docstring 说的用途。
+FROZEN_INFRA = {"日志", "lakedb", "_cli", "路径"}
 
 
 def _mods(root: Path, *, skip_dirs: tuple[str, ...] = ()) -> dict[str, Path]:
