@@ -903,6 +903,12 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
         # trades/positions/equity 三张表；此前只有 Python 侧直接调 exe 的 manage 路径能用，
         # CLI 用户拿不到（2026-10-13 接续轮补齐，期货域同时打通 `--market fut` 的落盘）。
         "--emit-state": "",
+        # 加密：杠杆/强平口径（2026-10-23，杠杆体系 P0/P1）—— 此前这些引擎旗标
+        # 在 CLI 上**没有入口**（只能靠脚本直调 exe 或写死进策略），扫描脚本够不到。
+        "--leverage": "", "--liq-fee-rate": "", "--maint-tiers": "", "--exit-fill": "",
+        "--taker-rate": "", "--maker-rate": "", "--slippage": "",
+        "--notional-lev": "", "--leverage-brackets": "", "--symbol-filters": "",
+        "--liq-fee-fallback": "", "--liq-partial-buffer": "", "--liq-trigger": "",
     }
     nums: dict[str, float] = {}          # 只在显式给出时进 pl（缺省由本函数补五件套）
     given: set[str] = set()
@@ -922,6 +928,9 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
             given.add(k)
             i += 2
         elif k == "--no-report":
+            given.add(k)
+            i += 1
+        elif k == "--liq-partial":
             given.add(k)
             i += 1
         elif k.startswith("-"):
@@ -1080,6 +1089,27 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
         pl["emit_state"] = strs["--emit-state"]
     if "--max-positions" in nums:
         pl["max_positions"] = int(nums["--max-positions"])
+    # ---------- 加密：杠杆/强平口径（2026-10-23，杠杆体系 P0/P1/P2）----------
+    # **加密专属**：先在 CLI 侧 fail-closed 拦一次（异域传了就是错用法），
+    # 再交给管线（pipeline 侧还有一道同源守卫，两层都拦是因为 CLI 可能被别的入口绕过）。
+    _crypto_flags_given = [k for k in (
+        "--leverage", "--liq-fee-rate", "--maint-tiers", "--exit-fill",
+        "--taker-rate", "--maker-rate", "--slippage",
+        "--notional-lev", "--leverage-brackets", "--symbol-filters",
+        "--liq-fee-fallback", "--liq-partial-buffer", "--liq-partial", "--liq-trigger",
+    ) if k in given]
+    if _crypto_flags_given:
+        from .sources import resolve_domain as _rd3
+        _d3 = _rd3(_eff_bars_for_domain or "lake")
+        if getattr(_d3, "key", None) != "crypto":
+            raise BadArgs(
+                f"{_crypto_flags_given} 只对加密域（--market crypto）生效；本轮生效数据源是 "
+                f"{_eff_bars_for_domain or 'lake'!r}（域={getattr(_d3, 'key', None) or '未注册'}）"
+                f" ⇒ 传了也不会被读（拒绝静默忽略）。")
+    for _flag, _pk in (("--leverage", "leverage"), ("--liq-fee-rate", "liq_fee_rate"),
+                       ("--maint-tiers", "maint_tiers"), ("--exit-fill", "exit_fill")):
+        if strs[_flag]:
+            pl[_pk] = strs[_flag]
     if strs["--params-file"]:
         # 🔴 2026-10-08 review L7-03：open/json 失败此前是裸异常 ⇒ rc=3；
         # 与 `--params` 的 JSONDecodeError（rc=2）**同一功能两个入口分级不一致**。

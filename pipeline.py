@@ -967,6 +967,18 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         pl.get("exclude_symbols"),
         config=strat.config.get("exclude_symbols"),
         params=(strat.params or {}).get("exclude_symbols"))
+    # 🔴 **杠杆/强平口径加固（2026-10-23）的键只对加密域有意义**：异域声明即 fail-closed。
+    #    （与 `exclude_symbols` 同规矩：参数被接受、什么都不发生、rc=0 是本项目记录在案的坑。）
+    _LEV_KEYS = ("notional_lev", "liq_fee_fallback", "liq_partial", "liq_partial_buffer",
+                 "leverage_brackets", "symbol_filters", "liq_trigger")
+    if _rd.key != "crypto":
+        _lev_hit = [k for k in _LEV_KEYS
+                    if pl.get(k) is not None or strat.config.get(k) is not None
+                    or (strat.params or {}).get(k) is not None]
+        if _lev_hit:
+            raise BadArgs(
+                f"{_lev_hit} 目前只支持加密域（--market crypto），本轮回测是 {_rd.key!r}；"
+                f"A 股/期货/ETF 没有逐标的杠杆档位与保险清算费（别让它静默失效）")
     if _dom is None:
         # 显式 parquet 快照路径：不做任何域装配（旧链的 `else`，既有行为）
         bars = str(bars_in)
@@ -1003,6 +1015,46 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
             _mt = Path(REPO_ROOT) / "报告" / "元数据" / "crypto" / "mmr_tiers.json"
             if _mt.exists():
                 crypto_extra += ["--maint-tiers", str(_mt)]
+        # 🔴 **杠杆/强平口径加固（2026-10-23，杠杆体系 P0/P1/P2）**：全部 **opt-in**。
+        # 优先级与其它加密键一致：`pl`（CLI/API）> `CONFIG` 顶层 > `CONFIG.params`。
+        # 缺省一个都不传 ⇒ 引擎行为与引入前逐位一致（零回归）。
+        def _crypto_opt(_key):
+            if pl.get(_key) is not None:
+                return pl[_key]
+            if strat.config.get(_key) is not None:
+                return strat.config[_key]
+            return (strat.params or {}).get(_key)
+
+        _nl_raw = _crypto_opt("notional_lev")
+        if _nl_raw is not None:
+            try:
+                _nl = float(_nl_raw)
+            except (TypeError, ValueError):
+                raise BadArgs(f"notional_lev 须为数值，得到 {_nl_raw!r}") from None
+            if not (1.0 <= _nl <= 125.0):
+                raise BadArgs(f"notional_lev 须在 [1, 125]（名义倍数），得到 {_nl}")
+            crypto_extra += ["--notional-lev", str(_nl)]
+        _lff = _crypto_opt("liq_fee_fallback")
+        if _lff is not None:
+            # 取值合法性交给引擎（off / exchange_worst / 数值），这里只做透传
+            crypto_extra += ["--liq-fee-fallback", str(_lff)]
+        if _crypto_opt("liq_partial"):
+            crypto_extra.append("--liq-partial")
+        _lpb = _crypto_opt("liq_partial_buffer")
+        if _lpb is not None:
+            crypto_extra += ["--liq-partial-buffer", str(float(_lpb))]
+        # 强平判定价口径（2026-10-23）：extreme（缺省，现行为）/ close（乐观，用于 A/B 对拍）
+        _lt = _crypto_opt("liq_trigger")
+        if _lt is not None:
+            crypto_extra += ["--liq-trigger", str(_lt)]
+        for _k, _flag in (("leverage_brackets", "--leverage-brackets"),
+                          ("symbol_filters", "--symbol-filters")):
+            _v = _crypto_opt(_k)
+            if _v:
+                _p = Path(str(_v))
+                if not _p.exists():
+                    raise BadArgs(f"{_k} 指向的文件不存在：{_v}")
+                crypto_extra += [_flag, str(_p)]
         # 守卫①：**两域不混跑**。universe 里同时出现 crypto: 与 pool:/裸代码 = 配置矛盾
         # （一个回测只能属于一个市场），fail-closed 而不是"忽略另一边的项"。
         from .universe import crypto_symbols_of
