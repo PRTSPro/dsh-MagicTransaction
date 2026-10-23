@@ -58,7 +58,7 @@ use serde_json::Value;
 use sim_core::crypto as rules;
 use sim_core::crypto::MaintenanceTier;
 use sim_core::fmt::group_fixed;
-use sim_core::pf_crypto::PfCrypto;
+use sim_core::pf_crypto::{LiqOutcome, PfCrypto};
 
 use crate::engine::FillMode;
 use crate::input::{Bar, Decision, Store};
@@ -116,6 +116,37 @@ pub struct CryptoCfg {
     /// （缺陷单 DEF-20261022-21 §5 反方考量点名了这条）。
     pub rebalance_tol: f64,
     pub emit_state: Option<String>,
+    // ---------------- 杠杆/强平口径加固（2026-10-23，杠杆体系 P0/P1） ----------------
+    /// **未覆盖符号**的强平费兜底策略（P0-1）。缺省 [`rules::LiqFeeFallback::Off`] = 现行为。
+    pub liq_fee_fallback: rules::LiqFeeFallback,
+    /// **部分强平**开关（P1-1）。缺省 `false` = 整笔强平（现行为）。
+    pub liq_partial: bool,
+    /// 部分强平的**安全区缓冲**（占维持保证金的比例）。只在 `liq_partial=true` 时有意义。
+    ///
+    /// 0.05 = 减仓到「权益 = 1.05 × 维持保证金」。⚠️ 这是**建模假设**（官方未公开该倍数），
+    /// 产物 `crypto.liquidation_partial.rule` 会把它写出来。
+    pub liq_partial_buffer: f64,
+    /// **目标名义倍数**（P0-3，2026-10-23 老板追加）：`目标名义 = 权益 × weight × notional_lev`。
+    ///
+    /// 缺省 `1.0` ⇒ 与引入前**逐位一致**（`x × 1.0` 在 IEEE754 下精确无舍入）。
+    /// 只作用于 **weight 定仓路径**：`frac`/`qty` 是显式尺寸（保证金预算 / 直接数量），
+    /// 再乘一次倍数等于重复放大 —— 那会让"我给了明确数量"变成隐式改量。
+    pub notional_lev: f64,
+    /// **逐标的杠杆档位表**（P0-2；JSON，生成器 `scripts\v2\落地\加密杠杆与下单规则.py`）。
+    ///
+    /// 给了就按符号校验「该杠杆 + 该名义额真实能不能下」；未覆盖的符号**如实点名**
+    /// （不静默放行成"未检测"，也不静默拒单）。缺省 `None` = 现行为（只校验全局天花板 125x）。
+    pub leverage_brackets: Option<String>,
+    /// **逐标的下单过滤器**（P1-2；step/tick/minNotional，同上生成器）。
+    ///
+    /// 给了就按符号取整数量/价格，并在**不足最小名义额时拒单**。缺省 `None` = 现行为。
+    pub symbol_filters: Option<String>,
+    /// **强平判定价口径**（`--liq-trigger`，2026-10-23 生产侧提出）。
+    ///
+    /// 缺省 [`rules::LiqTrigger::Extreme`] = 现行为（bar 不利极值，判定价 = 成交价）。
+    /// `Close` = 用该 bar 收盘价判定与成交 —— **偏乐观**（插针后收回的 bar 不触发）。
+    /// 产物 `crypto.liquidation_trigger` 会把两种口径的**判定次数差**与"成交价悲观度"一起回显。
+    pub liq_trigger: rules::LiqTrigger,
 }
 
 impl Default for CryptoCfg {
@@ -141,6 +172,13 @@ impl Default for CryptoCfg {
             weight_rebalance: false,
             rebalance_tol: 0.0,
             emit_state: None,
+            liq_fee_fallback: rules::LiqFeeFallback::Off,
+            liq_partial: false,
+            liq_partial_buffer: 0.05,
+            notional_lev: 1.0,
+            leverage_brackets: None,
+            symbol_filters: None,
+            liq_trigger: rules::LiqTrigger::Extreme,
         }
     }
 }
@@ -242,6 +280,291 @@ fn load_maint_tiers(path: &str) -> Result<MaintTiersTable, String> {
     Ok(t)
 }
 
+// ================= 逐标的杠杆档位（P0-2）与下单过滤器（P1-2） =================
+
+/// 一档杠杆档位：该档允许的最大名义额与该档的杠杆上限。
+///
+/// 口径来源 = Binance `leverageBracket` 的 `notionalCap` / `initialLeverage`
+/// （官方端点 `GET /fapi/v1/leverageBracket` 需签名，本仓无密钥 ⇒ 用同所网页前端公开的
+/// `bapi/futures/v1/friendly/future/common/brackets`：字段一一对应
+/// `bracketNotionalCap ↔ notionalCap`、`maxOpenPosLeverage ↔ initialLeverage`；
+/// **该 bapi 未登记在官方 API 文档里**，属"未查证 API 契约、仅实测字段"——见 docs）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LeverageBracket {
+    pub notional_cap: f64,
+    pub max_leverage: f64,
+}
+
+/// 逐标的杠杆档位表（`--leverage-brackets` 文件的解析结果）。
+///
+/// 文件契约（生成器 `scripts\v2\落地\加密杠杆与下单规则.py`，产物
+/// `报告\元数据\crypto\leverage_brackets.json`）：
+/// ```json
+/// { "_meta": {...},
+///   "symbols": { "BTCUSDT": { "max_leverage": 150,
+///                             "brackets": [{"notional_cap": 300000.0, "max_leverage": 150}, ...] } } }
+/// ```
+#[derive(Debug, Default, Clone)]
+pub struct LeverageBrackets {
+    /// symbol → 档位（升序 `notional_cap`）
+    pub by_symbol: BTreeMap<String, Vec<LeverageBracket>>,
+    /// 解析/校验被拒的条目（**不静默**：进产物告警与 stderr）
+    pub warns: Vec<String>,
+}
+
+impl LeverageBrackets {
+    /// 该标的在**给定杠杆**下的名义额上限：取"杠杆上限 ≥ lev"的**最后一档**（cap 最大者）。
+    ///
+    /// 语义：交易所档位是「杠杆越高、允许的名义额越小」—— lev 落在哪一档，就受那一档的
+    /// `notionalCap` 约束（实测 BTCUSDT：lev 150 ⇒ 30 万，lev 100 ⇒ 80 万，lev 10 ⇒ 1.2 亿）。
+    pub fn max_notional_at(&self, code: &str, lev: f64) -> Option<f64> {
+        let rows = self.by_symbol.get(code)?;
+        rows.iter()
+            .rev()
+            .find(|r| r.max_leverage + 1e-9 >= lev)
+            .map(|r| r.notional_cap)
+    }
+
+    /// 该标的的**最高杠杆**（= 首档 `max_leverage`，档位按 cap 升序）。
+    pub fn max_leverage(&self, code: &str) -> Option<f64> {
+        let rows = self.by_symbol.get(code)?;
+        rows.first().map(|r| r.max_leverage)
+    }
+}
+
+/// 读 `--leverage-brackets` 指向的 JSON。
+///
+/// **fail closed**：路径不存在 / JSON 坏 / 某符号档位结构非法 ⇒ 报错（bad_args），
+/// 不"跳过坏条目继续跑" —— 杠杆上限错一档，就是"这个配置实盘下不出去却回测出数"。
+fn load_leverage_brackets(path: &str) -> Result<LeverageBrackets, String> {
+    let p = std::path::Path::new(path);
+    if !p.exists() {
+        return Err(format!(
+            "bad_args: --leverage-brackets 路径不存在：{path}（生成器见 \
+             scripts\\v2\\落地\\加密杠杆与下单规则.py，产物 报告\\元数据\\crypto\\leverage_brackets.json）"
+        ));
+    }
+    let raw = std::fs::read_to_string(p).map_err(|e| format!("bad_args: 读杠杆档位表失败：{e}"))?;
+    let v: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("bad_args: 杠杆档位表不是合法 JSON：{e}"))?;
+    let syms = v
+        .get("symbols")
+        .and_then(|s| s.as_object())
+        .ok_or_else(|| {
+            "bad_args: 杠杆档位表缺少 symbols 对象（见 load_leverage_brackets 的契约注释）"
+                .to_string()
+        })?;
+    let mut t = LeverageBrackets::default();
+    for (sym, e) in syms {
+        let rows = e
+            .get("brackets")
+            .and_then(|x| x.as_array())
+            .ok_or_else(|| format!("bad_args: 杠杆档位表 {sym} 缺少 brackets 数组"))?;
+        let mut brs: Vec<LeverageBracket> = Vec::with_capacity(rows.len());
+        for r in rows {
+            let cap = r.get("notional_cap").and_then(|x| x.as_f64());
+            let lev = r.get("max_leverage").and_then(|x| x.as_f64());
+            match (cap, lev) {
+                (Some(c), Some(l)) if c > 0.0 && l >= 1.0 && l.is_finite() => {
+                    brs.push(LeverageBracket {
+                        notional_cap: c,
+                        max_leverage: l,
+                    })
+                }
+                _ => {
+                    return Err(format!(
+                        "bad_args: 杠杆档位表 {sym} 有条目非法（notional_cap>0 且 max_leverage≥1）：{r}"
+                    ));
+                }
+            }
+        }
+        if brs.is_empty() {
+            return Err(format!("bad_args: 杠杆档位表 {sym} 的 brackets 为空"));
+        }
+        if brs
+            .windows(2)
+            .any(|w| w[0].notional_cap >= w[1].notional_cap)
+        {
+            return Err(format!(
+                "bad_args: 杠杆档位表 {sym} 的 notional_cap 必须严格递增（否则档位区间无意义）"
+            ));
+        }
+        // 杠杆上限必须随档位**单调不增**（交易所语义：名义越大、可用杠杆越低）。
+        // 违反 ⇒ 剖面自相矛盾，宁可报错也不用它算上限。
+        if brs
+            .windows(2)
+            .any(|w| w[0].max_leverage + 1e-9 < w[1].max_leverage)
+        {
+            return Err(format!(
+                "bad_args: 杠杆档位表 {sym} 的 max_leverage 必须随档位单调不增（否则档位语义自相矛盾）"
+            ));
+        }
+        t.by_symbol.insert(sym.clone(), brs);
+    }
+    if t.by_symbol.is_empty() {
+        return Err("bad_args: 杠杆档位表里没有任何可用符号".into());
+    }
+    Ok(t)
+}
+
+/// 逐标的下单过滤器（step / tick / 最小名义额）。
+///
+/// 口径来源 = Binance 公开 `GET /fapi/v1/exchangeInfo` 的 `symbols[].filters`：
+/// `LOT_SIZE.stepSize`、`LOT_SIZE.minQty`、`PRICE_FILTER.tickSize`、
+/// `MIN_NOTIONAL.notional`（老合约是 `MIN_NOTIONAL.minNotional`）。这些是**公开免鉴权**字段。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SymbolFilter {
+    pub step_size: f64,
+    pub min_qty: f64,
+    pub tick_size: f64,
+    pub min_notional: f64,
+}
+
+/// 逐标的下单过滤器表（`--symbol-filters` 文件的解析结果）。
+///
+/// 文件契约（同上生成器）：`{ "symbols": { "BTCUSDT": {"step_size":..,"min_qty":..,
+/// "tick_size":..,"min_notional":..} } }`。
+#[derive(Debug, Default, Clone)]
+pub struct SymbolFilters {
+    pub by_symbol: BTreeMap<String, SymbolFilter>,
+    pub warns: Vec<String>,
+}
+
+/// 读 `--symbol-filters` 指向的 JSON（fail-closed，规矩同 `load_leverage_brackets`）。
+fn load_symbol_filters(path: &str) -> Result<SymbolFilters, String> {
+    let p = std::path::Path::new(path);
+    if !p.exists() {
+        return Err(format!(
+            "bad_args: --symbol-filters 路径不存在：{path}（生成器见 \
+             scripts\\v2\\落地\\加密杠杆与下单规则.py，产物 报告\\元数据\\crypto\\symbol_filters.json）"
+        ));
+    }
+    let raw =
+        std::fs::read_to_string(p).map_err(|e| format!("bad_args: 读下单过滤器表失败：{e}"))?;
+    let v: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("bad_args: 下单过滤器表不是合法 JSON：{e}"))?;
+    let syms = v
+        .get("symbols")
+        .and_then(|s| s.as_object())
+        .ok_or_else(|| "bad_args: 下单过滤器表缺少 symbols 对象".to_string())?;
+    let mut out = SymbolFilters::default();
+    for (sym, e) in syms {
+        let g = |k: &str| e.get(k).and_then(|x| x.as_f64());
+        let (Some(step), Some(min_qty), Some(tick), Some(min_notional)) = (
+            g("step_size"),
+            g("min_qty"),
+            g("tick_size"),
+            g("min_notional"),
+        ) else {
+            return Err(format!(
+                "bad_args: 下单过滤器 {sym} 缺字段（须有 step_size/min_qty/tick_size/min_notional）：{e}"
+            ));
+        };
+        if !(step > 0.0 && tick > 0.0 && min_qty >= 0.0 && min_notional >= 0.0) {
+            return Err(format!(
+                "bad_args: 下单过滤器 {sym} 数值非法（step/tick 须 >0，min_qty/min_notional 须 ≥0）：{e}"
+            ));
+        }
+        out.by_symbol.insert(
+            sym.clone(),
+            SymbolFilter {
+                step_size: step,
+                min_qty,
+                tick_size: tick,
+                min_notional,
+            },
+        );
+    }
+    if out.by_symbol.is_empty() {
+        return Err("bad_args: 下单过滤器表里没有任何可用符号".into());
+    }
+    Ok(out)
+}
+
+/// 本轮"交易所规则校验"的运行时状态（P0-2 / P1-2 / P0-3 的统计都落这里）。
+#[derive(Debug, Default)]
+pub struct RulesCtx {
+    pub brackets: Option<LeverageBrackets>,
+    pub filters: Option<SymbolFilters>,
+    /// 杠杆档位检出的**拒单**（点名：符号 / 请求杠杆 / 实际上限 / 名义额）
+    pub lever_rejects: Vec<String>,
+    /// 下单过滤器检出的**拒单**（点名：符号 / 规模 / 下限）
+    pub filter_rejects: Vec<String>,
+    /// 本轮涉及但档位表/过滤器表**未覆盖**的符号（不静默，进产物）
+    pub lever_uncovered: Vec<String>,
+    pub filter_uncovered: Vec<String>,
+    /// 数量按 step 取整过的笔数 / 价格按 tick 取整过的笔数
+    pub size_step_rounded_n: usize,
+    pub price_tick_rounded_n: usize,
+    /// 目标名义/权益、保证金/权益的样本（P0-3 回显；只留聚合 + top5，不逐笔膨胀）
+    pub sizing: SizingStats,
+}
+
+/// 定仓口径的**生效证据**（P0-3）：消费侧要能回答"这档到底是几倍"。
+///
+/// ## 四个比值的**逐字定义**（2026-10-23 修正：`max_position_leverage` 原先算错了）
+///
+/// 记一笔开/加仓：`N` = 实际名义额（滑点后成交价 × 数量）、`M` = 该笔保证金（`N / lev`）、
+/// `E` = 决策时刻的权益（`pf.equity(&marks)`）。则：
+///
+/// | 字段 | 定义 | 含义 |
+/// |:--|:--|:--|
+/// | `max_notional_over_equity` | `max(N / E)` | **单笔账户杠杆**（名义 ÷ 权益）——"这档名义是几倍权益" |
+/// | `max_margin_over_equity` | `max(M / E)` | 单笔保证金占用 ÷ 权益 |
+/// | `max_position_leverage` | `max(N / M)` | **逐仓杠杆**（名义 ÷ 保证金）= 下单时的 `leverage`（交易所口径） |
+/// | `min_position_leverage` | `min(N / M)` | 同上取下界（同一轮里不同决策可带不同 `leverage` 列） |
+///
+/// 🔴 **修正前的错**（2026-10-23 Lead 复核抓到）：旧实现算的是
+/// `max_notional_over_equity / max_margin_over_equity` —— **两个独立最大值相除**，
+/// 不是任何一笔的杠杆；只有"每笔比值都相同"时才碰巧相等。现在改成**逐笔** `N/M` 取最值。
+#[derive(Debug, Default, Clone)]
+pub struct SizingStats {
+    pub opens_n: usize,
+    pub sum_notional_over_equity: f64,
+    pub max_notional_over_equity: f64,
+    pub max_margin_over_equity: f64,
+    pub max_position_leverage: f64,
+    pub min_position_leverage: f64,
+    /// (symbol, time, notional, margin, notional/equity, notional/margin) —— 按名义额降序留前 5
+    pub top: Vec<(String, String, f64, f64, f64, f64)>,
+}
+
+impl SizingStats {
+    fn record(&mut self, code: &str, time: &str, notional: f64, margin: f64, eq: f64) {
+        if !(notional.is_finite() && eq.is_finite() && eq > 0.0) {
+            return;
+        }
+        let ratio = notional / eq;
+        // **逐笔**的仓位杠杆（= 下单时的 leverage）；保证金为 0 时该笔不计杠杆
+        let pos_lev = if margin.is_finite() && margin > 0.0 {
+            notional / margin
+        } else {
+            0.0
+        };
+        if pos_lev > 0.0 {
+            if self.max_position_leverage <= 0.0 {
+                self.min_position_leverage = pos_lev;
+            }
+            self.max_position_leverage = self.max_position_leverage.max(pos_lev);
+            self.min_position_leverage = self.min_position_leverage.min(pos_lev);
+        }
+        self.opens_n += 1;
+        self.sum_notional_over_equity += ratio;
+        self.max_notional_over_equity = self.max_notional_over_equity.max(ratio);
+        self.max_margin_over_equity = self.max_margin_over_equity.max(margin / eq);
+        self.top.push((
+            code.to_string(),
+            time.to_string(),
+            notional,
+            margin,
+            ratio,
+            pos_lev,
+        ));
+        self.top.sort_by(|a, b| b.4.total_cmp(&a.4));
+        self.top.truncate(5);
+    }
+}
+
 /// 一笔加密成交（`qty` 为 f64 —— 这是与 A 股 `Trade` 不可共用的根因）
 #[derive(Debug, Clone)]
 pub struct CryptoTrade {
@@ -323,6 +646,39 @@ pub struct CryptoSummary {
     pub rebalance_noop_n: usize,
     /// **目标权重下移产生的减仓成交数**（`reduce`/`close`）—— "能力真的生效了"的产物证据。
     pub rebalance_reduce_n: usize,
+    // ---------------- 杠杆/强平口径加固（2026-10-23） ----------------
+    /// 部分强平（P1-1）的**减仓笔数**（`liquidation_partial_n`）与**整笔强平笔数**。
+    /// `liquidations`（= 事件总数）与它们的关系：`liquidations == partial_n + full_n`。
+    pub liq_partial_n: usize,
+    pub liq_full_n: usize,
+    /// 其中**"减仓无法自愈"**（`LiqOutcome::NotCurable`）的笔数 —— 与破产仓分开，
+    /// 让消费侧能判断本轮强平落在哪个 regime（跨档位可自愈 vs 常态整笔了结）。
+    pub liq_not_curable_n: usize,
+    /// 逐符号**本轮生效的强平费率**（P0-1；含兜底后的值）。
+    ///
+    /// 只收录 `involved_syms`；未覆盖且无兜底的符号费率 = 0（= 未建模，另见
+    /// `liq_fee_uncovered` 点名）。**消费侧要引用费率就引这里**，别只看全局缺省。
+    pub liq_fee_effective: BTreeMap<String, f64>,
+    /// 未覆盖符号实际用到的**兜底费率**；`None` = 兜底策略要求"用实测最大值"但表里没有实测值
+    /// （无从兜底 —— 产物必须显式说出来，不许悄悄按 0）。
+    pub liq_fee_fallback_rate: Option<f64>,
+    /// 本轮会按**兜底/0** 计强平费的符号名（点名，不静默）。
+    pub liq_fee_uncovered: Vec<String>,
+    /// 逐标的杠杆档位（P0-2）：实际生效符号数 / 未覆盖符号名（点名）。
+    pub leverage_caps_used: usize,
+    pub leverage_caps_uncovered: Vec<String>,
+    /// 杠杆档位/下单过滤器引起的**拒单条数**与拒单原因（前 20 条，逐条点名）。
+    pub leverage_cap_rejects_n: usize,
+    pub order_filter_rejects_n: usize,
+    pub rule_rejects_sample: Vec<String>,
+    pub order_filters_used: usize,
+    pub order_filters_uncovered: Vec<String>,
+    pub size_step_rounded_n: usize,
+    pub price_tick_rounded_n: usize,
+    /// 定仓口径证据（P0-3）
+    pub sizing: SizingStats,
+    /// 强平判定价口径的对拍统计（P0 加固，`--liq-trigger`）
+    pub liq_trigger: LiqTriggerStats,
 }
 
 /// 真实资金费序列：`symbol → 按时间升序的 (结算时刻, 费率, 标记价)`。
@@ -765,7 +1121,6 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
 
     let mut tiers_used = 0usize;
     let mut tiers_uncovered: Vec<String> = Vec::new();
-    let mut liq_fee_unmodeled_n = 0usize;
     let mut liq_fee_covered: Vec<String> = Vec::new();
     let mut funding_intervals_h: BTreeMap<String, f64> = BTreeMap::new();
     // 🔴 **显式 `frac == 0` 的"不开仓"计数**（2026-10-16，契约 v5 配套口径）：
@@ -810,6 +1165,11 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
     // 不按"谁的 bar 走到这里"结（见 `apply_funding` 的说明）
     let mut last_t = String::new();
     let mut liq_count = 0usize;
+    // 部分强平（P1-1）/ 整笔强平各自计数：`liq_count == partial_n + full_n`
+    // （`full_n` 里再分"破产仓"与"减仓不解决问题"两种，见 `LiqStats`）
+    let mut liq_stats = LiqStats::default();
+    // `--liq-trigger` 的对拍统计（两种口径在同一轮里都判一次）
+    let mut liq_trig = LiqTriggerStats::default();
     let mut cur_date = String::new();
     // 被强平的标的**当根 bar 不得重开**（与参考实现 `_blocked_symbols` 同语义）
     let mut blocked: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -936,35 +1296,55 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect();
+    let mut liq_fee_effective: BTreeMap<String, f64> = BTreeMap::new();
+    let mut liq_fee_fallback_rate: Option<f64> = None;
+    let mut liq_fee_uncovered: Vec<String> = Vec::new();
     if let Some(path) = &cfg.maint_tiers {
         let t = load_maint_tiers(path)?;
         for w in &t.warns {
             eprintln!("WARN: --maint-tiers {w}");
         }
         // 强平清算费（D-LIQFEE）：**逐符号注入**（交易所费率是逐标的的，12 币实测 1.25%~1.50%）。
-        // 回落链：显式 `--liq-fee-rate` > 逐符号实测值 > 0（未建模，照实报出）。
+        // 回落链：显式 `--liq-fee-rate` > 逐符号实测值 > 兜底（`--liq-fee-fallback`）> 0（未建模）。
         // 🔴 修前实测的漏洞（2026-10-15 目标轮自查）：这些值当时只被用来"取最大写全局"，
         //    而全局缺省是 0 ⇒ **有实测值却一分不收**。现在逐符号写进 `pf.liq_fee_by_symbol`。
         for code in &involved_syms {
             if let Some(r) = t.liq_fee_by_symbol.get(code).copied() {
                 pf.liq_fee_by_symbol.insert(code.clone(), r);
                 liq_fee_covered.push(code.clone());
-            } else {
-                liq_fee_unmodeled_n += 1;
             }
         }
         if !cfg.liq_fee_explicit {
-            // 未覆盖的符号怎么办？—— 有实测值的符号用实测值（上面已注入），
-            // **一个都没有实测值时**才把全局设成样本里的最大值（保守方向，别留 0 的真空）。
-            // 覆盖不全时**不"取最大套用"**：把 1.5% 硬套到 BTC（实测 1.25%）就是编数据。
-            if liq_fee_covered.is_empty()
-                && let Some(worst) = t
-                    .liq_fee_by_symbol
-                    .values()
-                    .copied()
-                    .fold(None::<f64>, |acc, v| Some(acc.map_or(v, |a: f64| a.max(v))))
-            {
-                pf.liquidation_fee_rate = worst;
+            let worst = t
+                .liq_fee_by_symbol
+                .values()
+                .copied()
+                .fold(None::<f64>, |acc, v| Some(acc.map_or(v, |a: f64| a.max(v))));
+            match cfg.liq_fee_fallback {
+                // 缺省（off）= 与引入前**逐位一致**：只有"一个符号都没实测值"时才拿最大值兜底
+                rules::LiqFeeFallback::Off => {
+                    if liq_fee_covered.is_empty()
+                        && let Some(w) = worst
+                    {
+                        pf.liquidation_fee_rate = w;
+                    }
+                }
+                // 显式兜底（P0-1）：**未覆盖符号**按它计费（逐符号实测值仍然优先）
+                other => match other.rate(worst) {
+                    Some(r) => {
+                        pf.liquidation_fee_rate = r;
+                        liq_fee_fallback_rate = Some(r);
+                    }
+                    None => {
+                        // exchange_worst 但表里没有任何实测值 ⇒ **无从兜底**。
+                        // 不悄悄按 0：把这件事如实记在产物里（`liq_fee_fallback_rate=null`
+                        // + `liq_fee_uncovered` 点名），并在 stderr 出声。
+                        eprintln!(
+                            "WARN: --liq-fee-fallback exchange_worst 但输入表里没有任何实测强平费率 \
+                             ⇒ 未覆盖符号仍按 0 计（产物 liq_fee_fallback_rate=null）"
+                        );
+                    }
+                },
             }
         }
         for code in &involved_syms {
@@ -976,6 +1356,59 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
                 None => tiers_uncovered.push(code.clone()),
             }
         }
+    }
+    // 本轮每个涉及标的的**生效费率**（逐符号实测 > 显式全局 > 兜底 > 0）。
+    // 这才是消费侧该引的数：`costs.liq_fee_rate` 只是"全局缺省"，不是真收费率。
+    for code in &involved_syms {
+        let r = pf.liq_fee_rate_for(code);
+        if r <= 0.0 {
+            liq_fee_uncovered.push(code.clone());
+        }
+        liq_fee_effective.insert(code.clone(), r);
+    }
+    // 口径：`liq_fee_unmodeled_n` = "**档位表没给出实测费率**的涉及标的数"（既有语义，不因兜底变绿）；
+    // 兜底后真正按 0 收的符号由 `liq_fee_uncovered` 点名（那是另一件事）。
+    let liq_fee_unmodeled_n: usize = involved_syms
+        .iter()
+        .filter(|c| !liq_fee_covered.contains(c))
+        .count();
+    if cfg.liq_fee_explicit {
+        // 显式给了全局费率 ⇒ 每个符号都按它计（除非逐符号实测值，逐符号已在上面注入而且
+        // `liquidate` 里逐符号优先）—— 与引入前语义一致，这里只把"生效费率"算准。
+        for code in involved_syms.iter() {
+            let r = pf.liq_fee_rate_for(code);
+            liq_fee_effective.insert(code.clone(), r);
+        }
+        liq_fee_uncovered.retain(|c| pf.liq_fee_rate_for(c) <= 0.0);
+    }
+
+    // ---------- 逐标的杠杆档位（P0-2）与下单过滤器（P1-2）----------
+    // 两个表都**显式给才生效**（缺省 None ⇒ 一个字段都不动，既有 run 逐位不变）：
+    // 杠杆档位若自动启用，会改变既有 run 的拒单/成交集合 —— 那是未批准的改口径。
+    let mut rules = RulesCtx::default();
+    if let Some(path) = &cfg.leverage_brackets {
+        let b = load_leverage_brackets(path)?;
+        for w in &b.warns {
+            eprintln!("WARN: --leverage-brackets {w}");
+        }
+        for code in &involved_syms {
+            if !b.by_symbol.contains_key(code) {
+                rules.lever_uncovered.push(code.clone());
+            }
+        }
+        rules.brackets = Some(b);
+    }
+    if let Some(path) = &cfg.symbol_filters {
+        let f = load_symbol_filters(path)?;
+        for w in &f.warns {
+            eprintln!("WARN: --symbol-filters {w}");
+        }
+        for code in &involved_syms {
+            if !f.by_symbol.contains_key(code) {
+                rules.filter_uncovered.push(code.clone());
+            }
+        }
+        rules.filters = Some(f);
     }
 
     // ---------- 真实资金费表的**结算间隔**统计（D-FUNDIDX 回显，**只报不改口径**） ----------
@@ -1092,25 +1525,26 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
             last_t = t.clone();
         }
 
-        // ② 强平：用**不利极值**判定，且判定价 = 成交价
-        if cfg.liquidation_enabled && pf.positions.contains_key(code) {
-            let entry = pf.positions[code].entry_price;
-            let dir = pf.positions[code].direction;
-            let adverse = rules::liquidation_mark(
-                Some(bar.high),
-                Some(bar.low),
-                Some(price_close),
-                entry,
-                dir,
-            );
-            if pf.check_liquidation(code, adverse)? {
-                pf.liquidate(code, adverse, t);
-                liq_count += 1;
+        // ② 强平：判定价口径由 `--liq-trigger` 决定（缺省 = 不利极值，判定价 = 成交价）
+        if cfg.liquidation_enabled
+            && pf.positions.contains_key(code)
+            && let Some(fill) = decide_liquidation(
+                &pf,
+                code,
+                bar.high,
+                bar.low,
+                price_close,
+                cfg,
+                &mut liq_trig,
+            )?
+        {
+            // 部分强平（P1-1，`--liq-partial`）与整笔强平走**同一个入口**：
+            // 由 `liq_now` 决定"减到安全区"还是"整笔了结"，并把笔数记进两个计数器。
+            if let Some(tr) = liq_now(&mut pf, code, fill, t, cfg, &mut liq_stats)? {
                 blocked.insert(code.clone());
-                if let Some(tr) = pf.trades.last() {
-                    // ② 强平由**价格**触发，不对应任何决策 → decision_time 留空（语义正确）
-                    trades.push(trade_from_value(tr, &bar.date, &bar.time, ""));
-                }
+                // ② 强平由**价格**触发，不对应任何决策 → decision_time 留空（语义正确）
+                trades.push(trade_from_value(&tr, &bar.date, &bar.time, ""));
+                liq_count += 1;
             }
         }
 
@@ -1179,7 +1613,7 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
                         continue;
                     }
                 }
-                match execute(&mut pf, d, dbar, cfg, &mut marks) {
+                match execute(&mut pf, d, dbar, cfg, &mut marks, &mut rules) {
                     // `Ok(None)`（DEF-20261022-18）：目标权重双向模式下"死区/已满足"的
                     // **不动手** —— 不是拒单（日频再平衡天天会遇到），计数即可。
                     Ok(None) => rebalance_noop_n += 1,
@@ -1196,27 +1630,24 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
                         // ③b 成交后**立即复查强平**（对齐参考实现 `after_rebalance_bar`）：
                         // 开仓当根就出现不利插针时，只在成交前检查会漏掉 —— 那正是
                         // 高杠杆最容易被扫的形态（用例 `liquidation_fires_..._within_a_bar`）。
-                        if cfg.liquidation_enabled && pf.positions.contains_key(&d.ts_code) {
-                            let p = &pf.positions[&d.ts_code];
-                            let (entry, dir) = (p.entry_price, p.direction);
-                            let adverse = rules::liquidation_mark(
-                                Some(dbar.high),
-                                Some(dbar.low),
-                                Some(dbar.close),
-                                entry,
-                                dir,
-                            );
-                            if pf.check_liquidation(&d.ts_code, adverse)? {
-                                pf.liquidate(&d.ts_code, adverse, t);
-                                liq_count += 1;
-                                blocked.insert(d.ts_code.clone());
-                                if let Some(ltr) = pf.trades.last() {
-                                    // ③c 成交后复查强平：由**刚执行的那条决策**的成交引发 → 带上它
-                                    trades.push(trade_from_value(
-                                        ltr, &dbar.date, &dbar.time, &d.time,
-                                    ));
-                                }
-                            }
+                        if cfg.liquidation_enabled
+                            && pf.positions.contains_key(&d.ts_code)
+                            && let Some(fill) = decide_liquidation(
+                                &pf,
+                                &d.ts_code,
+                                dbar.high,
+                                dbar.low,
+                                dbar.close,
+                                cfg,
+                                &mut liq_trig,
+                            )?
+                            && let Some(ltr) =
+                                liq_now(&mut pf, &d.ts_code, fill, t, cfg, &mut liq_stats)?
+                        {
+                            blocked.insert(d.ts_code.clone());
+                            // ③c 成交后复查强平：由**刚执行的那条决策**的成交引发 → 带上它
+                            trades.push(trade_from_value(&ltr, &dbar.date, &dbar.time, &d.time));
+                            liq_count += 1;
                         }
                     }
                     Err(reason) => rejects.push(CryptoReject {
@@ -1330,7 +1761,267 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
         frac_zero_n,
         rebalance_noop_n,
         rebalance_reduce_n,
+        liq_partial_n: liq_stats.partial_n,
+        liq_full_n: liq_stats.full_n,
+        liq_not_curable_n: liq_stats.not_curable_n,
+        liq_fee_effective,
+        liq_fee_fallback_rate,
+        liq_fee_uncovered,
+        leverage_caps_used: rules.brackets.as_ref().map_or(0, |b| {
+            involved_syms
+                .iter()
+                .filter(|c| b.by_symbol.contains_key(*c))
+                .count()
+        }),
+        leverage_caps_uncovered: rules.lever_uncovered.clone(),
+        leverage_cap_rejects_n: rules.lever_rejects.len(),
+        order_filter_rejects_n: rules.filter_rejects.len(),
+        rule_rejects_sample: rules
+            .lever_rejects
+            .iter()
+            .chain(rules.filter_rejects.iter())
+            .take(20)
+            .cloned()
+            .collect(),
+        order_filters_used: rules.filters.as_ref().map_or(0, |f| {
+            involved_syms
+                .iter()
+                .filter(|c| f.by_symbol.contains_key(*c))
+                .count()
+        }),
+        order_filters_uncovered: rules.filter_uncovered.clone(),
+        size_step_rounded_n: rules.size_step_rounded_n,
+        price_tick_rounded_n: rules.price_tick_rounded_n,
+        sizing: rules.sizing.clone(),
+        liq_trigger: liq_trig,
     })
+}
+
+/// 强平**唯一入口**（P1-1）：`--liq-partial` 开 ⇒ 先试部分减仓，否则整笔了结。
+///
+/// 返回 `Ok(None)` = 判定"当前不该动手"（部分强平解出 `Noop`，例如判据与账本不一致）——
+/// 调用方据此**不计数、不封锁**，而不是把一次没发生的强平记成发生过。
+fn liq_now(
+    pf: &mut PfCrypto,
+    code: &str,
+    adverse: f64,
+    t: &str,
+    cfg: &CryptoCfg,
+    st: &mut LiqStats,
+) -> Result<Option<Value>, String> {
+    if cfg.liq_partial {
+        match pf.liquidate_with_partial(code, adverse, t, cfg.liq_partial_buffer) {
+            Some(res) => match res? {
+                LiqOutcome::Partial(tr) => {
+                    st.partial_n += 1;
+                    Ok(Some(tr))
+                }
+                LiqOutcome::Full(tr) => {
+                    st.full_n += 1;
+                    Ok(Some(tr))
+                }
+                LiqOutcome::NotCurable(tr) => {
+                    // 与破产仓刻意分开：前者是"减仓不解决问题"，后者是"没东西可减"
+                    st.not_curable_n += 1;
+                    st.full_n += 1;
+                    Ok(Some(tr))
+                }
+            },
+            None => Ok(None),
+        }
+    } else {
+        match pf.liquidate(code, adverse, t) {
+            Some(res) => {
+                let tr = res?;
+                st.full_n += 1;
+                Ok(Some(tr))
+            }
+            None => Ok(None),
+        }
+    }
+}
+
+/// 强平计数（三种分支各自可观测）
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LiqStats {
+    pub partial_n: usize,
+    pub full_n: usize,
+    pub not_curable_n: usize,
+}
+
+/// **强平判定价口径的对拍统计**（`--liq-trigger`，2026-10-23 生产侧提出）。
+///
+/// 同一轮里把**两种口径都判一次**（`check_liquidation` 只读），于是：
+/// * `n_extreme` / `n_close` = 两种口径各自会触发的**判定次数**；
+/// * `extreme_only_n` = 只有极值口径触发（= 插针后收回的 bar）—— **这就是口径差本身**；
+/// * `gap_*` = 极值口径的成交价与**理论爆仓价**的差（bp）—— 量化"成交价悲观度"。
+///
+/// 单调性：多单 `low ≤ close`、空单 `high ≥ close` ⇒ `close` 触发集合基本是 `extreme`
+/// 的子集（只有 mmr 随价格微变的边界情形例外），故 `close_only` 恒 ≈ 0。
+#[derive(Debug, Default, Clone)]
+pub struct LiqTriggerStats {
+    pub n_extreme: usize,
+    pub n_close: usize,
+    pub n_extreme_only: usize,
+    pub gap_n: usize,
+    pub gap_sum_bp: f64,
+    pub gap_max_bp: f64,
+}
+
+impl LiqTriggerStats {
+    fn note_gap(&mut self, extreme: f64, liq_price: f64) {
+        if !(extreme.is_finite() && liq_price.is_finite() && liq_price > 0.0) {
+            return;
+        }
+        let gap_bp = (liq_price - extreme).abs() / liq_price * 1e4;
+        if !gap_bp.is_finite() {
+            return;
+        }
+        self.gap_n += 1;
+        self.gap_sum_bp += gap_bp;
+        self.gap_max_bp = self.gap_max_bp.max(gap_bp);
+    }
+}
+
+/// 强平判定（`--liq-trigger`）：**两种口径都判、只按选中口径动手**。
+///
+/// 返回 `Some(fill_price)` = 本轮该动手，成交价 = 该口径的判定价（保持"判定价=成交价"
+/// 的既有承诺）；`None` = 不动手（或该标的无持仓）。
+fn decide_liquidation(
+    pf: &PfCrypto,
+    code: &str,
+    high: f64,
+    low: f64,
+    close: f64,
+    cfg: &CryptoCfg,
+    st: &mut LiqTriggerStats,
+) -> Result<Option<f64>, String> {
+    let Some(p) = pf.positions.get(code) else {
+        return Ok(None);
+    };
+    let (entry, dir) = (p.entry_price, p.direction);
+    // 极值口径（现行为）：多 low / 空 high，缺失回退 close、再回退开仓价
+    let extreme = rules::liquidation_mark(Some(high), Some(low), Some(close), entry, dir);
+    // 收盘口径：该 bar 的收盘价（非正数时退回极值，保证判据总能算）
+    let close_px = if close.is_finite() && close > 0.0 {
+        close
+    } else {
+        extreme
+    };
+    let trig_extreme = pf.check_liquidation(code, extreme)?;
+    let trig_close = pf.check_liquidation(code, close_px)?;
+    if trig_extreme {
+        st.n_extreme += 1;
+    }
+    if trig_close {
+        st.n_close += 1;
+    }
+    if trig_extreme && !trig_close {
+        st.n_extreme_only += 1;
+    }
+    // 成交价悲观度诊断（只读）：**只要极值口径触发就记**（与当前 mode 无关）——
+    // 这样 `close` 模式下也能看到"躲掉的那次强平本来会按多差的价成交"。
+    if trig_extreme && let Some((liq_px, _mmr)) = pf.liquidation_price(code, extreme)? {
+        st.note_gap(extreme, liq_px);
+    }
+    let (act, fill) = match cfg.liq_trigger {
+        rules::LiqTrigger::Extreme => (trig_extreme, extreme),
+        rules::LiqTrigger::Close => (trig_close, close_px),
+        rules::LiqTrigger::LiqPrice => {
+            // 触发同极值口径；成交价换成**与判据自洽的爆仓价**（利好方向 = 少亏，
+            // 但这是真实交易所的行为：价格**穿过**爆仓价那一刻就了结，而不是等 bar 走到最低）。
+            let px = pf
+                .liquidation_price(code, extreme)?
+                .map(|(p, _m)| p)
+                .unwrap_or(extreme);
+            (trig_extreme, px)
+        }
+    };
+    if !act {
+        return Ok(None);
+    }
+    Ok(Some(fill))
+}
+
+/// 下单前按**交易所规则**取整与校验（P0-2 杠杆档位 / P1-2 step·tick·minNotional）。
+///
+/// 两个表都由调用方**显式给**（`--leverage-brackets` / `--symbol-filters`）才生效；
+/// 都没给时本函数是**恒等映射**（逐字返回入参 ⇒ 既有 run 逐位不变）。
+///
+/// 顺序（刻意固定）：先按过滤器取整数量/价格 → 再用**取整后**的规模校验最小名义额与杠杆档位。
+/// 反过来会让"取整前够、取整后不够"的订单漏过去 —— 那是实盘下不出的单。
+///
+/// 取整方向：数量**向下**（不能超量）、价格**朝不利方向**（买 ceil / 卖 floor），
+/// 与滑点同向 ⇒ 保守，不制造"恰好卡在 tick 上"的乐观成交。
+fn apply_order_rules(
+    code: &str,
+    direction: i32,
+    lev: f64,
+    size_in: f64,
+    price: f64,
+    rules: &mut RulesCtx,
+) -> Result<(f64, f64), String> {
+    let mut size = size_in;
+    let mut px = price;
+    if let Some(f) = &rules.filters
+        && let Some(r) = f.by_symbol.get(code).copied()
+    {
+        if r.step_size > 0.0 {
+            let stepped = sim_core::fmt::round_n((size / r.step_size).floor() * r.step_size, 6);
+            if (stepped - size).abs() > 1e-12 {
+                rules.size_step_rounded_n += 1;
+            }
+            size = stepped;
+        }
+        if size <= 0.0 || (r.min_qty > 0.0 && size + 1e-12 < r.min_qty) {
+            let msg = format!(
+                "{code}: 数量 {size} 低于交易所 minQty {}（step {}）",
+                r.min_qty, r.step_size
+            );
+            rules.filter_rejects.push(msg.clone());
+            return Err(format!("下单过滤器拒单：{msg}"));
+        }
+        if r.tick_size > 0.0 {
+            let q = price / r.tick_size;
+            let k = if direction > 0 { q.ceil() } else { q.floor() };
+            let ticked = sim_core::fmt::round_n(k * r.tick_size, 8);
+            if (ticked - price).abs() > 1e-12 {
+                rules.price_tick_rounded_n += 1;
+            }
+            px = ticked;
+        }
+        let notional = size * px;
+        if r.min_notional > 0.0 && notional + 1e-9 < r.min_notional {
+            let msg = format!(
+                "{code}: 名义额 {notional:.2} 低于交易所 minNotional {:.2}",
+                r.min_notional
+            );
+            rules.filter_rejects.push(msg.clone());
+            return Err(format!("下单过滤器拒单：{msg}"));
+        }
+    }
+    if let Some(b) = &rules.brackets
+        && b.by_symbol.contains_key(code)
+    {
+        let max_lev = b.max_leverage(code).unwrap_or(f64::INFINITY);
+        if lev > max_lev + 1e-9 {
+            let msg = format!(
+                "{code}: 请求 {lev}x 超过该标的交易所杠杆上限 {max_lev}x（leverageBracket 首档）"
+            );
+            rules.lever_rejects.push(msg.clone());
+            return Err(format!("杠杆档位拒单：{msg}"));
+        }
+        let cap = b.max_notional_at(code, lev).unwrap_or(f64::INFINITY);
+        let notional = size * px;
+        if notional > cap + 1e-6 {
+            let msg = format!(
+                "{code}: {lev}x 下名义额 {notional:.2} 超过交易所档位上限 {cap:.2}（leverageBracket）"
+            );
+            rules.lever_rejects.push(msg.clone());
+            return Err(format!("杠杆档位拒单：{msg}"));
+        }
+    }
+    Ok((size, px))
 }
 
 /// 把账本流水转成 CryptoTrade
@@ -1385,6 +2076,7 @@ fn execute(
     bar: &Bar,
     cfg: &CryptoCfg,
     marks: &mut BTreeMap<String, f64>,
+    rules: &mut RulesCtx,
 ) -> Result<Option<CryptoTrade>, String> {
     let code = d.ts_code.as_str();
     // 撮合视图价（`exec_*` = 有 raw 列用 raw，否则回退信号价）—— 加密无复权，
@@ -1526,10 +2218,15 @@ fn execute(
     }
     // ---------- 契约 v7（2026-10-22 / DEF-20261022-02）：**目标权重**协议 ----------
     if let Some(w) = d.weight {
-        return open_by_weight(pf, code, direction, bar, price, w, lev, cfg, marks, &d.time);
+        return open_by_weight(
+            pf, code, direction, bar, price, w, lev, cfg, marks, rules, &d.time,
+        );
     }
     if let Some(n) = explicit_qty {
-        let tr = pf.open(code, direction, price, n, &bar.time, Some(lev))?;
+        // P1-2：显式数量也要过交易所过滤器（step 取整 / minQty / minNotional）
+        // 与 P0-2 杠杆档位 —— 否则"我直接给数量"这条路径会绕过全部实盘约束。
+        let (n2, px2) = apply_order_rules(code, direction, lev, n, price, rules)?;
+        let tr = pf.open(code, direction, px2, n2, &bar.time, Some(lev))?;
         return Ok(Some(trade_from_value(&tr, &bar.date, &bar.time, &d.time)));
     }
     // 保证金 → 数量：size = margin × leverage / **成交价**
@@ -1556,7 +2253,10 @@ fn execute(
             price
         ));
     }
-    let tr = pf.open(code, direction, price, size, &bar.time, Some(lev))?;
+    let tr = {
+        let (size2, px2) = apply_order_rules(code, direction, lev, size, price, rules)?;
+        pf.open(code, direction, px2, size2, &bar.time, Some(lev))?
+    };
     Ok(Some(trade_from_value(&tr, &bar.date, &bar.time, &d.time)))
 }
 
@@ -1605,6 +2305,7 @@ fn open_by_weight(
     lev: f64,
     cfg: &CryptoCfg,
     marks: &BTreeMap<String, f64>,
+    rules: &mut RulesCtx,
     decision_time: &str,
 ) -> Result<Option<CryptoTrade>, String> {
     if !(0.0..=1.0).contains(&w) {
@@ -1622,7 +2323,16 @@ fn open_by_weight(
         Some(p) if p.direction == direction => p.size * price,
         _ => 0.0,
     };
-    let target = eq * w;
+    // 🔴 **P0-3（2026-10-23 老板追加）：目标名义倍数。**
+    //
+    // `weight ∈ [0,1]` 是契约 v7 的**已发布边界**（放开它 = 放宽既有护栏，需老板批），
+    // 所以"单笔 10x 名义"用**乘法系数**表达而不是放开 weight：
+    //     目标名义 = 权益 × weight × notional_lev
+    // 缺省 `notional_lev = 1.0` ⇒ `eq×w×1.0` 与 `eq×w` 在 IEEE754 下**逐位相同**
+    // （乘 1.0 是精确操作，无舍入）⇒ 既有 run 读数不变。
+    // 杠杆（`lev`）不参与这里：它只决定**保证金占用**（`margin = 名义/lev`），
+    // 与"敞口几倍"正交 —— 这正是域内那条"10x 不是收益放大器"的口径。
+    let target = eq * w * cfg.notional_lev;
     let delta = target - cur;
     if delta > 0.0 {
         // 名义额 → 数量：必须用**滑点后**成交价反解（与 frac 分支同源口径 —— 见 `execute`
@@ -1638,7 +2348,14 @@ fn open_by_weight(
                 "目标金额不足最小下单量（需补 {delta:.2} 名义额 ÷ 价 {price:.6}）"
             ));
         }
-        let tr = pf.open(code, direction, price, size, &bar.time, Some(lev))?;
+        // P0-2 / P1-2：杠杆档位 + 交易所过滤器（显式给了表才生效）
+        let (size2, px2) = apply_order_rules(code, direction, lev, size, price, rules)?;
+        let tr = pf.open(code, direction, px2, size2, &bar.time, Some(lev))?;
+        // P0-3 回显：**实际**名义 / 保证金 / 等效杠杆（口径 = 账本同款：滑点后价 × 量）
+        let notional = size2 * fill_ref;
+        rules
+            .sizing
+            .record(code, &bar.time, notional, notional / lev, eq);
         return Ok(Some(trade_from_value(
             &tr,
             &bar.date,
@@ -1763,6 +2480,14 @@ mod tests {
             weight_rebalance: false,
             rebalance_tol: 0.0,
             emit_state: None,
+            // 杠杆/强平口径加固（2026-10-23）：测试基线也走"关"（= 现行为）
+            liq_fee_fallback: rules::LiqFeeFallback::Off,
+            liq_partial: false,
+            liq_partial_buffer: 0.05,
+            notional_lev: 1.0,
+            leverage_brackets: None,
+            symbol_filters: None,
+            liq_trigger: rules::LiqTrigger::Extreme,
         }
     }
 
@@ -3888,5 +4613,456 @@ mod tests {
             "固定费率兜底路径：{}",
             s.funding_paid
         );
+    }
+
+    // =====================================================================
+    // 杠杆/强平口径加固（2026-10-23，杠杆体系 P0/P1）——
+    // 每条判据都能**变红**：把它测的那个开关关掉/接错，用例直接失败。
+    // =====================================================================
+
+    /// 写一份临时 JSON（元数据表），返回绝对路径。
+    fn tmp_json(tag: &str, body: &str) -> String {
+        let p = std::env::temp_dir().join(format!(
+            "adata_crypto_meta_{}_{}_{}.json",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&p, body.as_bytes()).expect("写临时 JSON");
+        p.to_string_lossy().to_string()
+    }
+
+    /// P0-3 判据 ①（老板口径）：**关开关时同 weight 不同 leverage 的读数逐位相同**。
+    ///
+    /// 若有人把 leverage 接进名义计算（路线 3 的"顺手改"），本用例当场红。
+    #[test]
+    fn notional_lev_off_means_leverage_does_not_change_notional_or_equity() {
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:02:00',103.0,103.0,103.0,103.0,0,0",
+        ];
+        let dec = [
+            "'BTCUSDT','2026-10-01 00:00:00','buy',0.15",
+            "'BTCUSDT','2026-10-01 00:01:00','sell',0.0",
+        ];
+        let (b, d) = fixture_dec_cols(&bars, "ts_code, time, action, weight", &dec);
+        let run_with = |lev: f64| {
+            let store = Store::open_ex(&b, &d, None).expect("open");
+            let mut c = cfg();
+            c.capital = 100_000.0;
+            c.taker_rate = 0.0;
+            c.maker_rate = 0.0;
+            c.leverage = lev;
+            run(&store, &c).expect("run")
+        };
+        let a = run_with(1.0);
+        let b10 = run_with(10.0);
+        // 成交数量/价格逐位相同（杠杆只影响保证金占用）
+        assert_eq!(a.trades.len(), b10.trades.len());
+        for (x, y) in a.trades.iter().zip(b10.trades.iter()) {
+            assert_eq!(x.size, y.size, "成交量不该随 leverage 变");
+            assert_eq!(x.price, y.price);
+        }
+        // 权益曲线逐位相同 —— 这就是"同 weight 不同 leverage 读数不变"的机器判据
+        assert_eq!(a.equity.len(), b10.equity.len());
+        for ((d1, _, v1), (d2, _, v2)) in a.equity.iter().zip(b10.equity.iter()) {
+            assert_eq!(d1, d2);
+            assert_eq!(
+                v1, v2,
+                "权益必须逐位相同（date={d1}）：lev1={v1} lev10={v2}"
+            );
+        }
+    }
+
+    /// P0-3 判据 ②：`notional_lev=4` ⇒ 单笔名义 ≈ 4 × (权益×weight)，保证金 = 名义/lev。
+    #[test]
+    fn notional_lev_scales_target_notional_and_reports_sizing() {
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',100.0,100.0,100.0,100.0,0,0",
+        ];
+        let dec = ["'BTCUSDT','2026-10-01 00:00:00','buy',0.15"];
+        let (b, d) = fixture_dec_cols(&bars, "ts_code, time, action, weight", &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg();
+        c.capital = 100_000.0;
+        c.taker_rate = 0.0;
+        c.maker_rate = 0.0;
+        c.leverage = 10.0;
+        c.notional_lev = 4.0;
+        let s = run(&store, &c).expect("run");
+        assert_eq!(s.trades.len(), 1, "应成交 1 笔：{:?}", s.rejects);
+        let t = &s.trades[0];
+        let notional = t.size * t.price;
+        // 0.15 × 4 = 0.60 倍权益 = 60,000（round_size 到 6 位，容差 0.1 USDT）
+        assert!(
+            (notional - 60_000.0).abs() < 0.5,
+            "名义额应 ≈ 权益×0.15×4 = 60000，实际 {notional}"
+        );
+        // 保证金 = 名义/杠杆 = 6000（= 6% 权益）—— 回显证据
+        assert!(
+            (s.sizing.max_notional_over_equity - 0.6).abs() < 1e-5,
+            "回显的 notional/equity 应为 0.6，实际 {}",
+            s.sizing.max_notional_over_equity
+        );
+        assert!(
+            (s.sizing.max_margin_over_equity - 0.06).abs() < 1e-5,
+            "回显的 margin/equity 应为 0.06，实际 {}",
+            s.sizing.max_margin_over_equity
+        );
+        assert_eq!(s.sizing.opens_n, 1);
+    }
+
+    /// P0-2：逐标的杠杆上限 —— **超限拒单并点名**（符号 + 实际上限）。
+    #[test]
+    fn leverage_bracket_rejects_over_symbol_cap_and_names_it() {
+        let path = tmp_json(
+            "brk_reject",
+            r#"{"symbols":{"BTCUSDT":{"max_leverage":20.0,"brackets":[
+                 {"notional_cap":150000.0,"max_leverage":20.0},
+                 {"notional_cap":1000000.0,"max_leverage":10.0}]}}}"#,
+        );
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',100.0,100.0,100.0,100.0,0,0",
+        ];
+        let dec = ["'BTCUSDT','2026-10-01 00:00:00','buy',0.15"];
+        let (b, d) = fixture_dec_cols(&bars, "ts_code, time, action, weight", &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg();
+        c.capital = 100_000.0;
+        c.leverage = 50.0; // > 该标的 20x 上限
+        c.leverage_brackets = Some(path.clone());
+        let s = run(&store, &c).expect("run");
+        assert_eq!(s.trades.len(), 0, "超上限的配置不该成交");
+        assert_eq!(s.rejects.len(), 1, "应拒单：{:?}", s.rejects);
+        let reason = &s.rejects[0].reason;
+        assert!(
+            reason.contains("BTCUSDT") && reason.contains("20"),
+            "拒单理由必须点名符号与实际杠杆上限：{reason}"
+        );
+        assert_eq!(s.leverage_cap_rejects_n, 1);
+        assert!(s.leverage_caps_uncovered.is_empty());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// P0-2：**数据缺失必须显式写「未检测 + 点名」**，不是静默放行也不是静默拒单。
+    #[test]
+    fn leverage_bracket_missing_symbol_is_reported_as_uncovered() {
+        let path = tmp_json(
+            "brk_missing",
+            r#"{"symbols":{"ETHUSDT":{"max_leverage":50.0,"brackets":[
+                 {"notional_cap":1000000.0,"max_leverage":50.0}]}}}"#,
+        );
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',100.0,100.0,100.0,100.0,0,0",
+        ];
+        let dec = ["'BTCUSDT','2026-10-01 00:00:00','buy',0.15"];
+        let (b, d) = fixture_dec_cols(&bars, "ts_code, time, action, weight", &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg();
+        c.leverage = 10.0;
+        c.leverage_brackets = Some(path.clone());
+        let s = run(&store, &c).expect("run");
+        assert_eq!(s.trades.len(), 1, "未覆盖 ≠ 拒单（照常成交）");
+        assert_eq!(s.leverage_caps_used, 0);
+        assert_eq!(
+            s.leverage_caps_uncovered,
+            vec!["BTCUSDT".to_string()],
+            "必须点名未检测的标的"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// P1-2：最小名义额不足 ⇒ **拒单并计数**（进 rejects，不静默成交）。
+    #[test]
+    fn symbol_filter_rejects_below_min_notional() {
+        let path = tmp_json(
+            "flt_minnotional",
+            r#"{"symbols":{"BTCUSDT":{"step_size":0.00001,"min_qty":0.0,
+                 "tick_size":0.1,"min_notional":50000.0}}}"#,
+        );
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',100.0,100.0,100.0,100.0,0,0",
+        ];
+        let dec = ["'BTCUSDT','2026-10-01 00:00:00','buy',0.15"]; // 名义 ≈ 15,000 < 50,000
+        let (b, d) = fixture_dec_cols(&bars, "ts_code, time, action, weight", &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg();
+        c.capital = 100_000.0;
+        c.symbol_filters = Some(path.clone());
+        let s = run(&store, &c).expect("run");
+        assert_eq!(s.trades.len(), 0, "不足最小名义额不该成交");
+        assert_eq!(s.order_filter_rejects_n, 1);
+        assert!(
+            s.rejects[0].reason.contains("minNotional") && s.rejects[0].reason.contains("BTCUSDT"),
+            "拒单理由必须点名最小名义额与符号：{}",
+            s.rejects[0].reason
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// P1-2：给了过滤器就按 **step 向下取整**、按 **tick 朝不利方向取整**。
+    #[test]
+    fn symbol_filter_rounds_size_down_to_step_and_price_to_tick() {
+        let path = tmp_json(
+            "flt_step",
+            r#"{"symbols":{"BTCUSDT":{"step_size":0.25,"min_qty":0.25,
+                 "tick_size":1.0,"min_notional":0.0}}}"#,
+        );
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',100.0,100.0,100.0,100.0,0,0",
+        ];
+        // weight 0.3 ⇒ 目标 30,000 ⇒ size 300.0（恰好整数，不受 step 影响）
+        // 用 weight 0.301 ⇒ 30,100 ⇒ size 301.0 → 302? 用 price 100 时 size=301 ⇒ step 0.25 → 301.0
+        let dec = ["'BTCUSDT','2026-10-01 00:00:00','buy',0.3001"]; // 30010/100 = 300.1 → step .25 → 300.0
+        let (b, d) = fixture_dec_cols(&bars, "ts_code, time, action, weight", &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg();
+        c.capital = 100_000.0;
+        c.taker_rate = 0.0;
+        c.maker_rate = 0.0;
+        c.symbol_filters = Some(path.clone());
+        let s = run(&store, &c).expect("run");
+        assert_eq!(s.trades.len(), 1, "{:?}", s.rejects);
+        let t = &s.trades[0];
+        assert_eq!(t.size, 300.0, "数量必须向下取到 0.25 的整数倍");
+        assert_eq!(s.size_step_rounded_n, 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// P0-1：未覆盖符号的强平费**兜底**（exchange_worst）与缺省 off 的差异必须可见。
+    #[test]
+    fn liq_fee_fallback_covers_uncovered_symbols_on_demand() {
+        // 档位表只给 ETH 的费率 1.5%（BTC 未覆盖）
+        let tiers = tmp_json(
+            "tiers_liqfee",
+            r#"{"symbols":{"ETHUSDT":{"liq_fee_rate":0.015,"tiers":[
+                 {"notional_cap":1000000.0,"maintenance_rate":0.004,
+                  "cumulative_maintenance_amount":0.0}]}}}"#,
+        );
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',100.0,100.0,100.0,100.0,0,0",
+            // ETH 只作为"本轮涉及"的第二个标的：让"已覆盖集合"非空 ⇒ 落到"部分覆盖"分支
+            // （既有的 off 口径只在**一个符号都没实测值**时才拿最大值兜底）
+            "'ETHUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'ETHUSDT','2026-10-01 00:01:00',100.0,100.0,100.0,100.0,0,0",
+        ];
+        // ETH 必须有**决策**才会进「本轮涉及」集合（`Store::codes` 只取 decisions 的标的，
+        // bars 里多写的行会被过滤掉 —— 2026-10-23 实测踩到，留在这里省下一个人半天的排查）
+        let dec = [
+            "'BTCUSDT','2026-10-01 00:00:00','buy',0.15",
+            "'ETHUSDT','2026-10-01 00:00:00','buy',0.05",
+        ];
+        let (b, d) = fixture_dec_cols(&bars, "ts_code, time, action, weight", &dec);
+        let mk = |mode: rules::LiqFeeFallback| {
+            let store = Store::open_ex(&b, &d, None).expect("open");
+            let mut c = cfg();
+            c.maint_tiers = Some(tiers.clone());
+            c.liq_fee_fallback = mode;
+            run(&store, &c).expect("run")
+        };
+        let off = mk(rules::LiqFeeFallback::Off);
+        assert_eq!(
+            off.liq_fee_covered,
+            vec!["ETHUSDT".to_string()],
+            "用例前置：ETH 应作为已覆盖符号进 liq_fee_covered（covered={:?}，uncovered={:?}）",
+            off.liq_fee_covered,
+            off.tiers_uncovered
+        );
+        assert_eq!(
+            off.liq_fee_effective.get("BTCUSDT").copied(),
+            Some(0.0),
+            "缺省（off）必须与现行为一致：未覆盖符号按 0 计"
+        );
+        assert_eq!(off.liq_fee_uncovered, vec!["BTCUSDT".to_string()]);
+        let worst = mk(rules::LiqFeeFallback::ExchangeWorst);
+        assert_eq!(
+            worst.liq_fee_effective.get("BTCUSDT").copied(),
+            Some(0.015),
+            "exchange_worst 应把实测最大值兜到未覆盖符号"
+        );
+        assert_eq!(worst.liq_fee_fallback_rate, Some(0.015));
+        assert!(worst.liq_fee_uncovered.is_empty());
+        let _ = std::fs::remove_file(&tiers);
+    }
+
+    /// **强平判定价口径**（`--liq-trigger`）：同一根"插针后收回"的 bar，
+    /// `extreme` 触发强平、`close` 不触发 —— 且两种口径的**判定次数在同一轮里都可见**。
+    ///
+    /// 构造：10x 多单 entry=100；该 bar low=90.2（equity=20 < mm=36.08 ⇒ 极值口径触发），
+    /// close=99.0（equity=900 > mm=39.6 ⇒ 收盘口径不触发）。
+    /// **判据能变红**：把 close 口径实现成"仍然用极值" ⇒ 第二跑会多出 1 次强平；
+    /// 把计数写成"只数实际动手的次数" ⇒ 两跑的 `triggered_n_*` 不再相等。
+    #[test]
+    fn liquidation_trigger_extreme_vs_close_on_the_same_wick_bar() {
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',100.0,100.0,90.2,99.0,0,0",
+            "'BTCUSDT','2026-10-01 00:02:00',99.0,99.0,99.0,99.0,0,0",
+        ];
+        let dec = ["'BTCUSDT','2026-10-01 00:00:00','buy',0.1"];
+        let (b, d) = fixture_dec_cols(&bars, "ts_code, time, action, weight", &dec);
+        let mk = |mode: rules::LiqTrigger| {
+            let store = Store::open_ex(&b, &d, None).expect("open");
+            let mut c = cfg();
+            c.capital = 100_000.0;
+            c.taker_rate = 0.0;
+            c.maker_rate = 0.0;
+            c.leverage = 10.0;
+            c.liq_trigger = mode;
+            run(&store, &c).expect("run")
+        };
+        let ex = mk(rules::LiqTrigger::Extreme);
+        assert_eq!(ex.liquidations, 1, "极值口径应触发强平（现行为）");
+        assert_eq!(ex.open_positions, 0);
+        let cl = mk(rules::LiqTrigger::Close);
+        assert_eq!(cl.liquidations, 0, "收盘口径下这根 bar 不该触发强平");
+        assert_eq!(cl.open_positions, 1, "仓位应保留");
+        // `liqprice`：触发同极值，但成交价换成**爆仓价**（介于 low 与 entry 之间 ⇒ 比极值少亏）
+        let lp = mk(rules::LiqTrigger::LiqPrice);
+        assert_eq!(lp.liquidations, 1, "liqprice 口径下照常触发");
+        let liq_trade = lp
+            .trades
+            .iter()
+            .find(|t| t.action == "liquidation")
+            .expect("应有强平流水");
+        assert!(
+            liq_trade.price > 90.2 && liq_trade.price < 100.0,
+            "liqprice 的成交价应在 (low, entry) 内，实际 {}（extreme 口径会是 90.2）",
+            liq_trade.price
+        );
+        // **两种口径的判定次数与"口径差"在同一轮里都可见**（与 mode 无关）
+        for (tag, s) in [("extreme", &ex), ("close", &cl), ("liqprice", &lp)] {
+            assert_eq!(s.liq_trigger.n_extreme, 1, "[{tag}] 极值判定次数");
+            assert_eq!(s.liq_trigger.n_close, 0, "[{tag}] 收盘判定次数");
+            assert_eq!(s.liq_trigger.n_extreme_only, 1, "[{tag}] 口径差次数");
+            assert_eq!(s.liq_trigger.gap_n, 1, "[{tag}] 成交价悲观度样本数");
+            assert!(
+                s.liq_trigger.gap_max_bp > 0.0,
+                "[{tag}] 极值成交价与理论爆仓价应有差（bp）"
+            );
+        }
+    }
+
+    /// P0-3：`max_position_leverage` 必须是**逐笔** `名义/保证金` 的最值 —— 不是"两个最大值相除"。
+    ///
+    /// 构造：两只标的、各自的 `leverage` 不同（10x / 30x）、weight 相同。
+    /// 旧实现（`max(名义/权益) / max(保证金/权益)`）会报 **10**（把 30x 那笔藏掉）；
+    /// **判据能变红**：把实现改回两最大相除 ⇒ 本用例红。
+    #[test]
+    fn sizing_reports_per_trade_position_leverage_not_ratio_of_maxima() {
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',100.0,100.0,100.0,100.0,0,0",
+            "'ETHUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'ETHUSDT','2026-10-01 00:01:00',100.0,100.0,100.0,100.0,0,0",
+        ];
+        let dec = [
+            "'BTCUSDT','2026-10-01 00:00:00','buy',0.3,10.0",
+            "'ETHUSDT','2026-10-01 00:00:00','buy',0.3,30.0",
+        ];
+        let (b, d) = fixture_dec_cols(&bars, "ts_code, time, action, weight, leverage", &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg();
+        c.capital = 100_000.0;
+        c.taker_rate = 0.0;
+        c.maker_rate = 0.0;
+        c.slippage = 0.0;
+        let s = run(&store, &c).expect("run");
+        assert_eq!(s.trades.len(), 2, "{:?}", s.rejects);
+        assert_eq!(s.sizing.opens_n, 2);
+        assert!(
+            (s.sizing.max_position_leverage - 30.0).abs() < 1e-6,
+            "max 应为逐笔 30x，实际 {}",
+            s.sizing.max_position_leverage
+        );
+        assert!(
+            (s.sizing.min_position_leverage - 10.0).abs() < 1e-6,
+            "min 应为逐笔 10x，实际 {}",
+            s.sizing.min_position_leverage
+        );
+        // 反证：两个最大值相除恰好是 10（旧实现的错值）—— 与上面的 30 必须不同
+        let wrong = s.sizing.max_notional_over_equity / s.sizing.max_margin_over_equity;
+        assert!(
+            (wrong - 10.0).abs() < 1e-6,
+            "本用例要能区分两种口径：旧口径应得 10，实际 {wrong}"
+        );
+    }
+
+    /// P1-1：部分强平的三种 regime 都要被引擎走一遍（含"跨档位可自愈"与"平档位不可自愈"）。
+    #[test]
+    fn partial_liquidation_keeps_position_open_only_when_curable() {
+        // 档位：≤8000 名义 0.4%，超出 20%（跨档位 ⇒ 存在自愈解）
+        let tiers = tmp_json(
+            "tiers_partial",
+            r#"{"symbols":{"BTCUSDT":{"tiers":[
+                 {"notional_cap":8000.0,"maintenance_rate":0.004,
+                  "cumulative_maintenance_amount":0.0},
+                 {"notional_cap":1000000000.0,"maintenance_rate":0.20,
+                  "cumulative_maintenance_amount":0.0}]}}}"#,
+        );
+        let bars_soft = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',100.0,100.0,99.5,99.5,0,0",
+            "'BTCUSDT','2026-10-01 00:02:00',99.5,99.5,99.5,99.5,0,0",
+        ];
+        let bars_hard = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',100.0,100.0,99.2,99.2,0,0",
+            "'BTCUSDT','2026-10-01 00:02:00',99.2,99.2,99.2,99.2,0,0",
+        ];
+        let dec = ["'BTCUSDT','2026-10-01 00:00:00','buy',0.1"]; // 名义 10,000（跨档）
+        let mk = |bars: &[&str], partial: bool, with_tiers: bool| {
+            let (b, d) = fixture_dec_cols(bars, "ts_code, time, action, weight", &dec);
+            let store = Store::open_ex(&b, &d, None).expect("open");
+            let mut c = cfg();
+            c.capital = 100_000.0;
+            c.taker_rate = 0.0;
+            c.maker_rate = 0.0;
+            c.leverage = 100.0;
+            c.liq_fee_rate = 0.0125;
+            c.liq_partial = partial;
+            c.maint_tiers = if with_tiers {
+                Some(tiers.clone())
+            } else {
+                None
+            };
+            run(&store, &c).expect("run")
+        };
+        // ① 缺省（不开部分强平）：整笔强平
+        let full = mk(&bars_soft, false, true);
+        assert_eq!(full.liq_full_n, 1, "缺省必须整笔强平（现行为）");
+        assert_eq!(full.open_positions, 0);
+        // ② 开部分强平 + 跨档位 ⇒ 只减一部分，仓位还在
+        let part = mk(&bars_soft, true, true);
+        assert_eq!(part.liq_partial_n, 1, "跨档位仓位应走部分减仓");
+        assert_eq!(part.liq_full_n, 0);
+        assert_eq!(part.liq_not_curable_n, 0);
+        assert_eq!(part.open_positions, 1, "部分强平后仓位必须还在");
+        let liq = part
+            .trades
+            .iter()
+            .find(|t| t.action == "liquidation")
+            .expect("必须有强平流水");
+        assert!(
+            liq.size > 0.0 && liq.size < 100.0,
+            "减仓量应小于整笔（实际 {}）",
+            liq.size
+        );
+        // ③ 开部分强平 + 平档位（简化表）⇒ 不可自愈 ⇒ 整笔了结，但**单独计数**
+        let flat = mk(&bars_hard, true, false);
+        assert_eq!(flat.liq_not_curable_n, 1, "平档位应记 not_curable");
+        assert_eq!(flat.liq_partial_n, 0);
+        assert_eq!(flat.open_positions, 0);
+        let _ = std::fs::remove_file(&tiers);
     }
 }

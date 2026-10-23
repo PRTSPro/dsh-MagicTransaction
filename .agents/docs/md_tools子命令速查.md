@@ -47,7 +47,7 @@
   **lake 目录**，传 `.duckdb` 报 bad_args）/ `query-ind`（现算）/ `archive-month`（月归档）/
   `lake-maintain`（**日更收尾步**：`[--key biz|fin|idx|pools|ind|crypto|ann|rep|fut|bt|all] [--keep-snapshots N]
   [--dry-run] [--json]`，过期旧快照 + 清理无引用数据文件；实测 ind 快照 12→8、清理 3 文件、行数不变）【**2026-10-05 复测**：ind 已是 22→22、且「待删 8」长期不变（E/F 两侧一致）—— 该示例只是历史值，别当现状】【**2026-10-19 复测**：旧用法串只列 `biz|fin|idx|pools|ind|bt|all`，**实测 `--key crypto` / `ann` / `rep` / `fut` 均 rc=0**（`--key all` 遍历在役 9 + `bt` 输出 `[skip] bt 未迁移`）⇒ **四个新 lake 的键可用但未登记在用法串里**（同一句在 `md_tools` 源码用法文本，待同改）】/
-  `status`（全链路新鲜度只读聚合，基准=事实层最新日，busy 不计失败）/
+  `status`（全链路新鲜度只读聚合，基准=事实层最新日，busy 不计失败；**2026-10-23 起人读模式的第一行固定打 `(人读表走 stderr；--json 走 stdout)`** —— 人读表整张走 stderr、stdout 只有 `--json` 的信封，见已知陷阱「只读 stdout 去消费人读视图」）/
   `alpha`（**因子(alpha)研究系统，2026-10-08 新增**，`scripts\md_tools\src\alpha*.rs`）：
   `list/show/check`（注册表 + 静态门，清单 **5 zoo 225 条**（2026-10-08 扩库：23→223；2026-10-10 新增本仓自研 zoo adata 2 条 = adata_etf_accel / adata_etf_trendq，来自 ETF 多因子实验），每条带**参考实现金标**，
   转录/金标/暖机同步三脚本在 `scripts\v2\质检\因子扩库转录.py`·`因子扩库金标.py`·`暖机声明同步.py`）；
@@ -110,11 +110,17 @@
   🔴 **判断"强平费建模了没有"看 `liq_fee_unmodeled_symbols_n`（0 = 逐符号全覆盖），不是看 `liq_fee_source`** —— 后者描述的是**全局兜底率**，逐符号命中时根本不走它（2026-10-16 生产侧据此读错过一次）。
   ⚠️ **真实费率路径本来就按 `funding_time` 实际时刻逐笔结**（4h/8h/1h 全对）；"固定费率路径按 8h 槽位"是**假定口径**，两者互斥（旧注释只描述了一条，别照它改另一条 —— 本轮据此改过一次，实测后回滚）；
   ⚠️ **符号级强平费精确计费已做**（逐符号 `liq_fee_by_symbol`，来源 = Binance `exchangeInfo.liquidationFee`，2026-10-16 task-15 起全覆盖；旧文案"现为全局单一费率取最大"已过期）。
+  **2026-10-23 杠杆/强平口径加固（P0/P1；口径正本 `.agents\docs\加密域数据源与完整性.md` §28）**：
+  新增 opt-in 旗标 `--notional-lev`（目标名义 = 权益×weight×倍数，缺省 1.0）· `--leverage-brackets <JSON>`（逐标的杠杆档位，超限**拒单点名**、未覆盖**点名写"未检测"**）· `--symbol-filters <JSON>`（step/tick 取整 + **minNotional 不足拒单**）· `--liq-fee-fallback <off|exchange_worst|数值>` · `--liq-partial [--liq-partial-buffer]` · **`--liq-trigger <extreme|liqprice|close>`**（缺省 extreme = 现行为；`liqprice` = 成交价改用与判据自洽的**爆仓价** = **最接近交易所**；`close` 偏乐观，只当乐观下界 —— 实测 `extreme` 的成交价比爆仓价多亏 **29%~55%**，见 `加密域数据源与完整性.md` §28.9）；
+  生成器 `scripts\v2\落地\加密杠杆与下单规则.py` → `报告\元数据\crypto\leverage_brackets.json` + `symbol_filters.json`（各 522 符号；`--self-test` 10 例 / `--verify`）；
+  产物新增 `crypto.costs.liquidation_fee{…,effective_rate_by_symbol,uncovered_symbols,modeled}` · `crypto.leverage_caps{…}` · `crypto.order_filters{…}` · `crypto.liquidation_partial{partial_n,full_n,not_curable_n}` · `crypto.notional_leverage{…}` · **`crypto.liquidation_trigger{…}`** · `liquidations_partial_n/_full_n`；
+  `--leverage/--liq-fee-rate/--maint-tiers/--exit-fill/--taker-rate/--maker-rate/--slippage` 同时补上 **`strategy backtest` CLI 入口**（异域传了即 rc=2）。
+  🔴 **部分强平在单标的逐仓下多数"救不活"**（单位亏损 > 单位维持保证金释放 ⇒ `NoCure` ⇒ 整笔了结；只有**跨档位**仓位可自愈）—— `not_curable_n` 是显式登记，不是"没生效"。
   **D7 溢写**（同行清算）：策略执行连接（`apps\strategy\ctx.py`）现显式设 `threads=4 / memory_limit=4GB / temp_directory`（与 `sources.py` 六处同口径；解析优先级 **显式参数 > `ADATA_STRATEGY_TMP` > `_state\tmp\strategy`**，目录建不出即 `BadArgs` fail-closed）
   —— 修前一次回测在 `apps\.tmp` 堆 **47.5GB**；判据 = `apps\.tmp` 新增文件数 = 0（回归 `cd apps && %PY% strategy\tests\run_all.py --only spill`）。
   **D8 存档解析**（同行清算）：`95-网页存档` 的 `.md` 缺 frontmatter ⇒ 解析失败（kb 只打一行 stderr 就丢）。已补 3 个存量文件、**解析失败 0**；
   判据 = `kb stats` 新增 `n_archive_missing_frontmatter`（非 0 ⇒ 抓取脚本绕过了正式入口 `知识库源存档.py::ensure_md_frontmatter`），回归 `落地回归 KB-SRC-01`。/
-  `backup`（整仓快照：`snapshot|list|prune|verify` + **`restore`**（**2026-09-30 新增**：回拷快照到目标，覆盖在役仓库须 `--yes`、异路径配 `--rewrite-catalog`、`--verify` 逐文件核对）/ **`anchor`**（数据层锚点）/ **`auto`**（锚点变了才打）/ **`hook`**（注册为 Windows 计划任务，`install|status|uninstall`），硬链接去重 + 时间桶保留 + 空间守卫）/
+  `backup`（整仓快照：`snapshot|list|prune|verify` + **`restore`**（**2026-09-30 新增**：回拷快照到目标，覆盖在役仓库须 `--yes`、异路径配 `--rewrite-catalog`、`--verify` 逐文件核对）/ **`anchor`**（数据层锚点）/ **`auto`**（锚点变了才打；**2026-10-23 起 = 抢锁在算锚点之前 + 判活 + 背压**：锁被**活着的**写者持有 ⇒ `skip/reason=locked`（**不抢锁**，写者已退出才宽限 120 s 回收）；`dest` 下已有写者还活着的 `_COMPLETE=False` ⇒ `skip/reason=in_progress`；写者已退出 ⇒ `incomplete_recent` 宽限 6 h；`--dry-run` 用 `blocked_by` 预答「真跑会不会被拦」。口径与实测 → 技能 `backup-cli` §0.7 / `references\锚点与自动备份.md`）/ **`hook`**（注册为 Windows 计划任务，`install|status|uninstall`），硬链接去重 + 时间桶保留 + 空间守卫）/
   `mirror`（**已退役**：只读镜像 `indicators.duckdb` → `E:\A-data\mirror\`；lake 化后指标消费直连
   `ducklake_ind\`（MVCC），子命令本体暂留但不再是日更步骤，`mirror\` 也自 2026-09-29 起排除出所有备份档）——
   `kb`（**投资知识库 + 投研台，2026-10-06 新增**，`scripts\md_tools\src\kb.rs`）：

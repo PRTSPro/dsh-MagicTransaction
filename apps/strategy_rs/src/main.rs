@@ -6,7 +6,11 @@
 //! - 退出码：0 成功 / 1 业务拒绝 / 2 用法错误 / 3 内部错误（对齐 sim_train）
 //!
 //! 手写参数解析（不引 clap —— 项目惯例）；依赖只有 duckdb（features 同 md_tools，零冷编）。
-#![allow(linker_messages)] // MSVC link.exe stdout noise
+#![allow(linker_messages)]
+// MSVC link.exe stdout noise
+// `json!` 是**递归宏**：产物块每加一层嵌套就多吃一层递归预算。加密产物在 2026-10-23
+// （杠杆体系 P0/P1/P2 回显块）撞到默认 128 上限 ⇒ 显式抬高到 256（只影响宏展开，无运行时开销）。
+#![recursion_limit = "256"]
 mod ca;
 mod emit;
 mod engine;
@@ -320,6 +324,27 @@ struct BacktestArgs {
     maint_tiers: String,
     /// 加密：`--liq-fee-rate` 是否**显式**给过（显式 ⇒ 压过档位文件里的逐符号费率）
     liq_fee_explicit: bool,
+    // ---- 杠杆/强平口径加固（2026-10-23，杠杆体系 P0/P1；全部缺省 = 现行为）----
+    /// 加密：**未覆盖符号**的强平费兜底（`off` 缺省 / `exchange_worst` / 数值）。
+    liq_fee_fallback: sim_core::crypto::LiqFeeFallback,
+    liq_fee_fallback_explicit: bool,
+    /// 加密：**部分强平**开关（减到安全区而不是整笔了结）
+    liq_partial: bool,
+    /// 加密：部分强平的安全区缓冲（占维持保证金比例；仅 `--liq-partial` 时有意义）
+    liq_partial_buffer: f64,
+    liq_partial_buffer_explicit: bool,
+    /// 加密：**目标名义倍数**（P0-3）：`目标名义 = 权益 × weight × notional_lev`，缺省 1.0
+    notional_lev: f64,
+    notional_lev_explicit: bool,
+    /// 加密：**逐标的杠杆档位表**（P0-2；JSON）
+    leverage_brackets: String,
+    leverage_brackets_explicit: bool,
+    /// 加密：**逐标的下单过滤器**（P1-2；step/tick/minNotional，JSON）
+    symbol_filters: String,
+    symbol_filters_explicit: bool,
+    /// 加密：**强平判定价口径**（`extreme` 缺省 = 现行为 / `close` = 用 bar 收盘价，偏乐观）
+    liq_trigger: sim_core::crypto::LiqTrigger,
+    liq_trigger_explicit: bool,
     /// 加密：关闭强平检查（对拍用 —— 无约束场景不该被强平打断）
     no_liquidation: bool,
     /// 加密：**目标权重双向**（DEF-20261022-18，2026-10-23）。
@@ -472,6 +497,20 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
         no_liquidation: false,
         maint_tiers: String::new(),
         liq_fee_explicit: false,
+        // 杠杆/强平口径加固（2026-10-23）：全部缺省 = 现行为（零回归）
+        liq_fee_fallback: sim_core::crypto::LiqFeeFallback::Off,
+        liq_fee_fallback_explicit: false,
+        liq_partial: false,
+        liq_partial_buffer: 0.05,
+        liq_partial_buffer_explicit: false,
+        notional_lev: 1.0,
+        notional_lev_explicit: false,
+        leverage_brackets: String::new(),
+        leverage_brackets_explicit: false,
+        symbol_filters: String::new(),
+        symbol_filters_explicit: false,
+        liq_trigger: sim_core::crypto::LiqTrigger::Extreme,
+        liq_trigger_explicit: false,
         // 目标权重双向（DEF-20261022-18）：缺省关 = 既有行为
         weight_rebalance: false,
         rebalance_tol: 0.0,
@@ -830,6 +869,57 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
             }
             // 逐符号维持保证金档位 + 强平清算费表（2026-10-15 D-MMR / D-LIQFEE）
             "--maint-tiers" => a.maint_tiers = take(&mut i, "--maint-tiers")?,
+            // ---------- 杠杆/强平口径加固（2026-10-23，P0/P1） ----------
+            // 全部 **加密专属**：异域见到即拒（见 run_backtest 的两处 fail-closed 白名单）。
+            "--liq-fee-fallback" => {
+                let v = take(&mut i, "--liq-fee-fallback")?;
+                a.liq_fee_fallback = sim_core::crypto::LiqFeeFallback::parse(&v)?;
+                a.liq_fee_fallback_explicit = true;
+            }
+            "--liq-partial" => {
+                a.liq_partial = true;
+            }
+            "--liq-partial-buffer" => {
+                let v = take(&mut i, "--liq-partial-buffer")?;
+                let r: f64 = v
+                    .parse()
+                    .map_err(|_| format!("bad_args: --liq-partial-buffer 须为数值，得到 {v:?}"))?;
+                if !(r.is_finite() && (0.0..=1.0).contains(&r)) {
+                    return Err(format!(
+                        "bad_args: --liq-partial-buffer 须在 [0,1]（占维持保证金比例），得到 {r}"
+                    ));
+                }
+                a.liq_partial_buffer = r;
+                a.liq_partial_buffer_explicit = true;
+            }
+            "--notional-lev" => {
+                let v = take(&mut i, "--notional-lev")?;
+                let r: f64 = v
+                    .parse()
+                    .map_err(|_| format!("bad_args: --notional-lev 须为数值，得到 {v:?}"))?;
+                // 上界 = 交易所全天花板（125x）：再高的"名义倍数"没有实盘含义
+                if !(r.is_finite() && (1.0..=sim_core::crypto::MAX_LEVERAGE).contains(&r)) {
+                    return Err(format!(
+                        "bad_args: --notional-lev 须在 [1, {}]（名义倍数），得到 {r}",
+                        sim_core::crypto::MAX_LEVERAGE
+                    ));
+                }
+                a.notional_lev = r;
+                a.notional_lev_explicit = true;
+            }
+            "--leverage-brackets" => {
+                a.leverage_brackets = take(&mut i, "--leverage-brackets")?;
+                a.leverage_brackets_explicit = true;
+            }
+            "--symbol-filters" => {
+                a.symbol_filters = take(&mut i, "--symbol-filters")?;
+                a.symbol_filters_explicit = true;
+            }
+            "--liq-trigger" => {
+                let v = take(&mut i, "--liq-trigger")?;
+                a.liq_trigger = sim_core::crypto::LiqTrigger::parse(&v)?;
+                a.liq_trigger_explicit = true;
+            }
             "--json" => a.json = true,
             other if other.starts_with('-') => {
                 return Err(format!("bad_args: 未知参数 {other}"));
@@ -849,6 +939,12 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
     }
     if a.trial && a.emit_state.is_empty() {
         return Err("bad_args: --trial 须配合 --emit-state <dir>".into());
+    }
+    // 参数被静默吃掉是最坏的一类错（本项目反复踩过）：缓冲区只在开部分强平时有意义
+    if a.liq_partial_buffer_explicit && !a.liq_partial {
+        return Err(
+            "bad_args: --liq-partial-buffer 只在 --liq-partial 打开时有意义（拒绝静默忽略）".into(),
+        );
     }
     Ok(a)
 }
@@ -974,6 +1070,14 @@ fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             // 目标权重双向（DEF-20261022-18）：加密引擎专属，期货没有 weight 协议
             (a.weight_rebalance_explicit, "--weight-rebalance"),
             (a.rebalance_tol_explicit, "--rebalance-tol"),
+            // 杠杆/强平口径加固（2026-10-23）：加密永续专属，期货没有 leverageBracket/保险清算费
+            (a.liq_fee_fallback_explicit, "--liq-fee-fallback"),
+            (a.liq_partial, "--liq-partial"),
+            (a.liq_partial_buffer_explicit, "--liq-partial-buffer"),
+            (a.notional_lev_explicit, "--notional-lev"),
+            (a.leverage_brackets_explicit, "--leverage-brackets"),
+            (a.symbol_filters_explicit, "--symbol-filters"),
+            (a.liq_trigger_explicit, "--liq-trigger"),
         ]
         .iter()
         .filter(|(set, _)| *set)
@@ -1006,6 +1110,13 @@ fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
         // 目标权重双向（DEF-20261022-18）：加密引擎专属
         (a.weight_rebalance_explicit, "--weight-rebalance"),
         (a.rebalance_tol_explicit, "--rebalance-tol"),
+        // 杠杆/强平口径加固（2026-10-23）：加密永续专属（A 股没有杠杆/强平/逐标的档位）
+        (a.liq_fee_fallback_explicit, "--liq-fee-fallback"),
+        (a.liq_partial, "--liq-partial"),
+        (a.liq_partial_buffer_explicit, "--liq-partial-buffer"),
+        (a.notional_lev_explicit, "--notional-lev"),
+        (a.leverage_brackets_explicit, "--leverage-brackets"),
+        (a.symbol_filters_explicit, "--symbol-filters"),
         // 期货专属（2026-10-13）：见到即拒（静默忽略 = 结论变了却无任何信号）
         (a.specs_explicit, "--specs"),
         (a.slippage_ticks_explicit, "--slippage-ticks"),
@@ -1408,6 +1519,22 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             Some(a.maint_tiers.clone())
         },
         liq_fee_explicit: a.liq_fee_explicit,
+        // 杠杆/强平口径加固（2026-10-23）：缺省 = 现行为（详见各字段注释）
+        liq_fee_fallback: a.liq_fee_fallback,
+        liq_partial: a.liq_partial,
+        liq_partial_buffer: a.liq_partial_buffer,
+        notional_lev: a.notional_lev,
+        leverage_brackets: if a.leverage_brackets.is_empty() {
+            None
+        } else {
+            Some(a.leverage_brackets.clone())
+        },
+        symbol_filters: if a.symbol_filters.is_empty() {
+            None
+        } else {
+            Some(a.symbol_filters.clone())
+        },
+        liq_trigger: a.liq_trigger,
         // 目标权重双向（DEF-20261022-18，2026-10-23）：缺省关 ⇒ 既有 run 逐位不变
         weight_rebalance: a.weight_rebalance,
         rebalance_tol: a.rebalance_tol,
@@ -1505,12 +1632,26 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
     };
 
     // 未建模清单（**随本轮输入动态生成**，见 `costs.unmodeled` 的注释）
-    let mut unmodeled_items: Vec<&str> = vec![
-        "liquidation_partial_reduce",
-        "margin_mode_cross_isolated",
-        "step_tick_min_notional",
-        "participation_cap",
-    ];
+    //
+    // 🔴 2026-10-23（杠杆体系）：清单里"是否还在"必须由**本轮实际生效的输入**决定，
+    //    否则"未建模"四个字会与实际口径相反（本项目 2026-10-15 已因同类问题判红过一次）：
+    //    · 开了 `--liq-partial` ⇒ 移出 `liquidation_partial_reduce`（但把"减仓规则是
+    //      本仓建模假设"写进 `liquidation_partial.rule`，不许让人误以为是交易所逐位复刻）；
+    //    · 给了 `--symbol-filters` 且本轮涉及的符号**全覆盖** ⇒ 移出 `step_tick_min_notional`；
+    //    · 给了 `--leverage-brackets` 且全覆盖 ⇒ 移出 `leverage_bracket_per_symbol`
+    //      （本轮新增的条目，只在没给/没覆盖时出现）。
+    let mut unmodeled_items: Vec<&str> = Vec::new();
+    if !cfg.liq_partial {
+        unmodeled_items.push("liquidation_partial_reduce");
+    }
+    unmodeled_items.push("margin_mode_cross_isolated");
+    if !(cfg.symbol_filters.is_some() && s.order_filters_uncovered.is_empty()) {
+        unmodeled_items.push("step_tick_min_notional");
+    }
+    unmodeled_items.push("participation_cap");
+    if !(cfg.leverage_brackets.is_some() && s.leverage_caps_uncovered.is_empty()) {
+        unmodeled_items.push("leverage_bracket_per_symbol");
+    }
     if s.tiers_used == 0 || !s.tiers_uncovered.is_empty() {
         unmodeled_items.push("official_maintenance_tiers_per_symbol");
     }
@@ -1564,6 +1705,9 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             "funding_paid": sim_core::fmt::round_n(s.funding_paid, 4),
             "realized_pnl": sim_core::fmt::round_n(s.realized_pnl, 4),
             "liquidations": s.liquidations as u64,
+            // P1-1：强平事件按"部分减仓 / 整笔了结"拆开（`liquidations == 两者之和`）
+            "liquidations_partial_n": s.liq_partial_n as u64,
+            "liquidations_full_n": s.liq_full_n as u64,
             // 口径标记：real（真实费率表）/ fixed（配置固定费率）/ off（--no-funding）
             "funding_mode": funding_mode,
             "funding_rate_8h": if funding_mode == "fixed" { a.funding_rate } else { 0.0 },
@@ -1644,6 +1788,9 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
                     "liquidation_disabled"
                 } else if a.liq_fee_explicit {
                     "explicit"
+                } else if s.liq_fee_fallback_rate.is_some() {
+                    // 2026-10-23（P0-1）：未覆盖符号按兜底费率计（逐符号实测值仍然优先）
+                    "fallback"
                 } else if cfg.maint_tiers.is_some() && cfg.liq_fee_rate > 0.0 {
                     "maint_tiers_max"
                 } else {
@@ -1661,6 +1808,27 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
                     && s.liq_fee_unmodeled_n > 0,
                 "liq_fee_symbols_covered": s.liq_fee_covered.clone(),
                 "liq_fee_symbols_covered_n": s.liq_fee_covered.len(),
+                // 🔴 **P0-1 生效回显**（2026-10-23）：`liq_fee_rate` 只是"全局缺省"，
+                //    **不是**本轮真收费率 —— 逐符号实测值/兜底都会覆盖它。消费侧要引用费率
+                //    就引下面这一块：`effective_rate_by_symbol` 是账本实际用的数。
+                //    `uncovered_symbols` = 本轮会按兜底/0 计的标的（**点名**，不静默）；
+                //    `modeled` = 是否**每个**涉及标的都有 >0 的费率（全建模才是 true）。
+                "liquidation_fee": {
+                    "global_default_rate": cfg.liq_fee_rate,
+                    "fallback_mode": cfg.liq_fee_fallback.as_str(),
+                    "fallback_rate": s.liq_fee_fallback_rate,
+                    "uncovered_symbols": s.liq_fee_uncovered.clone(),
+                    "uncovered_symbols_n": s.liq_fee_uncovered.len(),
+                    "effective_rate_by_symbol": s
+                        .liq_fee_effective
+                        .iter()
+                        .map(|(k, v)| (k.clone(), json!(v)))
+                        .collect::<serde_json::Map<String, serde_json::Value>>(),
+                    "modeled": cfg.liquidation_enabled && s.liq_fee_uncovered.is_empty(),
+                    // 官方口径（2026-10-23 查证）：Insurance Clearance Fee = Notional × Fee Rate，
+                    // 逐标的费率 = 公开 exchangeInfo.symbols[].liquidationFee；破产仓不收。
+                    "formula": "notional * rate",
+                },
                 // 🔴 逐符号维持保证金档位（D-MMR）：实际生效符号数 / 未覆盖的符号名单
                 //    （未覆盖的仍走简化表 —— 如实列出，不静默）
                 "maint_tiers": {
@@ -1677,6 +1845,105 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
                 //    `liquidation_fee` —— 否则"未建模"四个字会与实际口径相反（旧版无论
                 //    传什么都在清单里钉着那一项，属"产物说谎"）。
                 "unmodeled": unmodeled_items,
+            },
+            // 🔴 **强平判定价口径**（`--liq-trigger`，2026-10-23 生产侧提出）：它决定杠杆研究的
+            //    结论 —— 三档，缺省第一档：
+            //      `extreme`（现行为，**悲观**）：bar 不利极值触发 + 按该极值成交；
+            //      `liqprice`（**最接近交易所**）：触发同极值，成交价换成与判据自洽的**爆仓价**；
+            //      `close`（**乐观**）：用该 bar 收盘价触发与成交。
+            //    另给 `extreme_fill_gap_vs_liqprice_bp`：极值价与理论爆仓价的相对差（bp）——
+            //    它就是 `extreme` 相对 `liqprice` 的**成交价悲观度**（实测可达数千 bp，见 docs）。
+            "liquidation_trigger": {
+                "mode": cfg.liq_trigger.as_str(),
+                "modes_available": ["extreme", "liqprice", "close"],
+                "triggered_n_extreme": s.liq_trigger.n_extreme as u64,
+                "triggered_n_close": s.liq_trigger.n_close as u64,
+                "extreme_only_n": s.liq_trigger.n_extreme_only as u64,
+                "note": "extreme/close 两种**触发判定**在同一轮里各判一次（只读）；close 的触发集合基本是 extreme 的子集；liqprice 与 extreme 触发相同、只改成交价",
+                "extreme_fill_gap_vs_liqprice_bp": {
+                    "n": s.liq_trigger.gap_n as u64,
+                    "mean": if s.liq_trigger.gap_n > 0 {
+                        sim_core::fmt::round_n(
+                            s.liq_trigger.gap_sum_bp / s.liq_trigger.gap_n as f64, 1)
+                    } else {
+                        0.0
+                    },
+                    "max": sim_core::fmt::round_n(s.liq_trigger.gap_max_bp, 1),
+                    "meaning": "extreme 口径的成交价（bar 极值）与理论爆仓价的相对差；= liqprice 口径相对 extreme 少亏的比例",
+                },
+            },
+            // 🔴 **P1-1 部分强平**（2026-10-23）：能力开关 + 生效证据 + **假设登记**。
+            //    `rule` 是本仓的建模规则；官方未公开"减到多少"，所以 `assumption_is` 必须与
+            //    数字一起读 —— 别把这里的 buffer 当交易所事实。
+            "liquidation_partial": {
+                "enabled": cfg.liq_partial,
+                "buffer": cfg.liq_partial_buffer,
+                "rule": "reduce_to_(1+buffer)*maintenance_when_curable_else_full_close",
+                "assumption_is": "本仓建模假设：官方未公开部分强平的减仓倍数；buffer 由 --liq-partial-buffer 控制",
+                // 口径事实（2026-10-23 推导，单测 `partial_reduce_qty_*` 固定）：单标的逐仓下
+                // **多数强平无法靠减仓自愈**（单位亏损 > 单位维持保证金释放），只有跨档位仓位
+                // 能。`not_curable_n` 就是这个 regime 的计数 —— 非 0 说明本轮"部分强平"
+                // 实际上多数回落成了整笔了结。
+                "curable_requires": "减仓释放的维持保证金 > 单位实现亏损（通常仅在跨档位大仓位上成立）",
+                "partial_n": s.liq_partial_n as u64,
+                "full_n": s.liq_full_n as u64,
+                "not_curable_n": s.liq_not_curable_n as u64,
+            },
+            // 🔴 **P0-2 逐标的杠杆档位**（2026-10-23）：实际校验了哪些符号 / 哪些**未检测**。
+            //    ⚠️ `symbols_uncovered` 非空 = 这些符号**没做校验**（不是"已合规"，也不是
+            //    "已拒单"）—— 消费侧引用"某档真实能不能下"之前必须先看这个名单。
+            "leverage_caps": {
+                "enabled": cfg.leverage_brackets.is_some(),
+                "path": cfg.leverage_brackets.clone().unwrap_or_default(),
+                "symbols_used": s.leverage_caps_used,
+                "symbols_uncovered": s.leverage_caps_uncovered.clone(),
+                "rejects_n": s.leverage_cap_rejects_n as u64,
+                "rejects_sample": s.rule_rejects_sample.clone(),
+            },
+            // 🔴 **P1-2 下单过滤器**（step / tick / minNotional）：取整与拒单证据。
+            "order_filters": {
+                "enabled": cfg.symbol_filters.is_some(),
+                "path": cfg.symbol_filters.clone().unwrap_or_default(),
+                "symbols_used": s.order_filters_used,
+                "symbols_uncovered": s.order_filters_uncovered.clone(),
+                "rejects_n": s.order_filter_rejects_n as u64,
+                "size_step_rounded_n": s.size_step_rounded_n as u64,
+                "price_tick_rounded_n": s.price_tick_rounded_n as u64,
+            },
+            // 🔴 **P0-3 名义杠杆**（2026-10-23 老板追加）：`weight` 定仓下"实际几倍"的四件套。
+            //    **逐字定义见 `SizingStats` 的表格**（2026-10-23 修正：`max_position_leverage`
+            //    原先算成"两个独立最大值相除"，不是任何一笔的杠杆 —— 现改为**逐笔** `N/M` 取最值）。
+            //    · `max_notional_over_equity` = max(单笔名义 / 权益) → **账户杠杆**
+            //    · `max_margin_over_equity`   = max(单笔保证金 / 权益)
+            //    · `max/min_position_leverage` = max/min(单笔名义 / 单笔保证金) → **逐仓杠杆**
+            //      （= 该笔下单时生效的 `leverage`，交易所口径）
+            "notional_leverage": {
+                "notional_lev": cfg.notional_lev,
+                "weight_mode": "target_notional = equity * weight * notional_lev; margin = notional / leverage",
+                "opens_n": s.sizing.opens_n as u64,
+                "mean_notional_over_equity": if s.sizing.opens_n > 0 {
+                    sim_core::fmt::round_n(
+                        s.sizing.sum_notional_over_equity / s.sizing.opens_n as f64, 6)
+                } else {
+                    0.0
+                },
+                "max_notional_over_equity": sim_core::fmt::round_n(
+                    s.sizing.max_notional_over_equity, 6),
+                "max_margin_over_equity": sim_core::fmt::round_n(
+                    s.sizing.max_margin_over_equity, 6),
+                "max_position_leverage": sim_core::fmt::round_n(
+                    s.sizing.max_position_leverage, 4),
+                "min_position_leverage": sim_core::fmt::round_n(
+                    s.sizing.min_position_leverage, 4),
+                // 按名义额降序前 5 笔（含逐笔的 position_leverage，便于逐条核对）
+                "top_opens": s.sizing.top.iter()
+                    .map(|(sym, t, notional, margin, ratio, pos_lev)| json!({
+                        "symbol": sym, "time": t,
+                        "notional": sim_core::fmt::round_n(*notional, 2),
+                        "margin": sim_core::fmt::round_n(*margin, 2),
+                        "notional_over_equity": sim_core::fmt::round_n(*ratio, 6),
+                        "position_leverage": sim_core::fmt::round_n(*pos_lev, 4),
+                    })).collect::<Vec<_>>(),
             },
         },
         // 状态三件套回显（与 A 股同形；未开 --emit-state 时为 null）

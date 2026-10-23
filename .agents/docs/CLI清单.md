@@ -61,6 +61,7 @@
 | land | 稳定 | `scripts/v2/落地/分钟腾讯日更.py` | `%PY% scripts\v2\落地\分钟腾讯日更.py` | argparse | — | ✓ | ✓ | ✓ | T1c · 落地_分钟腾讯日更(免费源) |
 | land | 稳定 | `scripts/v2/落地/加密归档源.py` | `%PY% scripts\v2\落地\加密归档源.py` | guard | W | ✓ | ✓ | ✓ | 加密归档源落地（Binance 官方公共数据归档 data.binance.vision → d |
 | land | 稳定 | `scripts/v2/落地/加密日更.py` | `%PY% scripts\v2\落地\加密日更.py` | guard | W | ✓ | ✓ | ✓ | 加密日更落地（Binance 免费公共源 → ducklake_crypto） |
+| land | 工作台 | `scripts/v2/落地/加密杠杆与下单规则.py` | `%PY% scripts\v2\落地\加密杠杆与下单规则.py` | argparse | — | ✓ | — | — | 加密杠杆与下单规则.py —— 生成**逐标的杠杆档位**与**逐标的下单过滤器**（P0-2  |
 | land | 工作台 | `scripts/v2/落地/加密维持保证金档位.py` | `%PY% scripts\v2\落地\加密维持保证金档位.py` | argparse | — | ✓ | ✓ | ✓ | 加密维持保证金档位.py —— 生成**逐符号**维持保证金档位 + 强平清算费率 |
 | land | 稳定 | `scripts/v2/落地/复权因子xdxr.py` | `%PY% scripts\v2\落地\复权因子xdxr.py` | argparse | — | — | — | — | T3b · 落地_复权因子xdxr(免费源自算) |
 | land | 工作台 | `scripts/v2/落地/复权因子落地.py` | `%PY% scripts\v2\落地\复权因子落地.py` | guard | — | — | ✓ | ✓ | T3 · 落地_复权因子 |

@@ -86,6 +86,7 @@ _PY: list[dict] = [
     dict(domain="land", verb="加密归档源", kind="py", entry="scripts/v2/落地/加密归档源.py", stability="稳定", writes=True, machine=True, dry=True, doc="加密归档源落地（Binance 官方公共数据归档 data.binance.vision → ducklake_crypto）"),
     dict(domain="land", verb="加密日更", kind="py", entry="scripts/v2/落地/加密日更.py", stability="稳定", writes=True, machine=True, dry=True, doc="加密日更落地（Binance 免费公共源 → ducklake_crypto）"),
     dict(domain="land", verb="加密维持保证金档位", kind="py", entry="scripts/v2/落地/加密维持保证金档位.py", stability="工作台", writes=False, machine=True, dry=True, doc="加密维持保证金档位.py —— 生成**逐符号**维持保证金档位 + 强平清算费率"),
+    dict(domain="land", verb="加密杠杆与下单规则", kind="py", entry="scripts/v2/落地/加密杠杆与下单规则.py", stability="工作台", writes=False, machine=True, dry=True, doc="加密杠杆与下单规则.py —— 生成**逐标的杠杆档位**（P0-2）与**下单过滤器**（step/tick/minNotional，P1-2）"),
     dict(domain="land", verb="复权因子xdxr", kind="py", entry="scripts/v2/落地/复权因子xdxr.py", stability="稳定", writes=False, machine=True, dry=False, doc="T3b · 落地_复权因子xdxr(免费源自算)"),
     dict(domain="land", verb="复权因子落地", kind="py", entry="scripts/v2/落地/复权因子落地.py", stability="工作台", writes=False, machine=True, dry=False, doc="T3 · 落地_复权因子"),
     dict(domain="land", verb="实时快照", kind="py", entry="scripts/v2/落地/实时快照.py", stability="工作台", writes=False, machine=False, dry=False, doc="实时快照通道 —— A 股**当日快照**（协议正本；apps\\live 只调用、不重写协议）。"),

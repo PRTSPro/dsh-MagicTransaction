@@ -1795,10 +1795,13 @@ def case_EM01_eastmoney_lander() -> list:
                 all(rej.values()), rej))
 
     # (e) 自检（纯函数、不连网）
+    # ⚠️ 项数 2026-10-23 由 21 → 39（DEF-20261021-05：新增空壳闸门 / 台账 empty 语义 /
+    #    逐日拆分 / 回退候选 / 空应答不删既有行 / 主键完整性核对 —— 每条都能变红）。
+    #    断言本身**只看 rc 与"全部通过"、不锁项数**（锁了就得每加一条自检都改这里）。
     import subprocess
     p = subprocess.run([sys.executable, str(LANDING / "东财落地.py"), "--self-test"],
                        capture_output=True, text=True, encoding="utf-8", errors="replace")
-    res.append(("EM-01 --self-test 全过（21 项、不连网）",
+    res.append(("EM-01 --self-test 全过（39 项、不连网）",
                 p.returncode == 0 and "全部通过" in p.stdout,
                 (p.stdout or p.stderr).strip().splitlines()[-1] if (p.stdout or p.stderr) else "无输出"))
 
@@ -2395,7 +2398,33 @@ def case_CRYPTO06_crypto_qc_selftest() -> list:
     ]
 
 
-CASES = {    "REP-01 研报域（类别·路径·NaN·反爬·派生列名·三脚本自检）": case_REP01_report_domain,
+def case_CRYPTO07_leverage_rules_selftest() -> list:
+    """CRYPTO-07（2026-10-23，杠杆体系 P0-2/P1-2）：杠杆档位 + 下单过滤器生成器的离线自证。
+
+    为什么必须进回归网：这两张表是引擎 `--leverage-brackets` / `--symbol-filters` 的**唯一输入**，
+    而它们的错误形态全是"看着合理、其实致命"：
+      · 标的全集靠名字猜 ⇒ 交割合约（`BTCUSDT_250627`）混进永续集合；
+      · 档位 `bracketNotionalCap` 不严格递增 / `maxOpenPosLeverage` 不单调不增 ⇒
+        "该杠杆下允许多大名义额"查出来是错的（= 实盘下不出去却回测出数）；
+      · `MIN_NOTIONAL` 只认新字段名 ⇒ 老符号的最小名义额按 0 ⇒ 不足最小额的订单被放行。
+    本用例只跑 `--self-test`（**不联网、不连库、秒级**）；真取数与产物体检见
+    `--refresh` / `--verify`（要联网，不进 CI）。
+    """
+    import subprocess
+    mod = LANDING / "加密杠杆与下单规则.py"
+    r = subprocess.run([sys.executable, str(mod), "--self-test"],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    t = ((r.stdout or "") + (r.stderr or "")).strip()
+    return [
+        ("CRYPTO-07 加密杠杆与下单规则 --self-test 全过（10 例：标的集只认 U 本位永续/档位单调性"
+         "正反例/cap 重复必报错/过滤器两种 MIN_NOTIONAL 字段名/缺口点名/mmr 缺失不炸）",
+         r.returncode == 0 and "10/10 例通过" in t,
+         (t.splitlines()[-1][:140] if t else "")),
+    ]
+
+
+CASES = {
+    "CRYPTO-07 加密杠杆与下单规则（杠杆档位/下单过滤器生成器，自检）": case_CRYPTO07_leverage_rules_selftest,    "REP-01 研报域（类别·路径·NaN·反爬·派生列名·三脚本自检）": case_REP01_report_domain,
     "RT-SNAP-01 实时快照通道（单位/停牌/前缀/failover）": case_RT_SNAP01_snapshot_channel,
     "C-1 财务公告流四关键词共写": case_C1_ann_disclosure_multi_keyword,    "C-1b 写后读回核对判据自证": case_C1_merge_readback_guard,
     "C-1c 公告翻页不看 totalpages（修前每日丢尾部）": case_C1c_ann_pagination,
