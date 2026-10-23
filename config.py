@@ -13,8 +13,15 @@ import os
 import sys
 from pathlib import Path
 
-#: 库根（**必须定义在下面那次 `sys.path.insert` 之前**；不能下移 —— 移动它会再次打断导入链）
-ROOT = Path(r"E:\A-data")
+#: 库根：`ADATA_ROOT` 优先（与 `scripts\v2\路径.py` 同一套变量名），
+#: 缺省按**本文件位置推导**（`<根>\apps\live\config.py` → 上两级 = 仓根）。
+#:
+#: 🔴 2026-10-23 容器化改造：原为字面量 `Path(r"E:\A-data")` —— Windows 本机没事，
+#: 但实盘容器跑在 Linux 服务器上（挂载点 `/opt/adata`），字面量会让 `sys.path.insert`
+#: 指向不存在的目录 ⇒ `from 路径 import ...` 直接 ModuleNotFoundError（整个 live 不可导入）。
+#: 推导 + 环境变量两条路都指向"代码实际被放在哪"，与 `路径.py::_resolve_root()` 同口径。
+_ENV_ROOT = os.environ.get("ADATA_ROOT")
+ROOT = Path(_ENV_ROOT).resolve() if _ENV_ROOT else Path(__file__).resolve().parents[2]
 
 # --- 2026-10-17 三层架构迁移：事实层(D:\A-data\fact)/原始层(D:\A-data\raw) 单一来源 ---
 # ⚠️ 2026-10-18 事故（本行修复）：这段曾被插在 `ROOT` 定义**之前** ⇒ 模块级 `NameError`
@@ -34,7 +41,10 @@ REPORT_DIR = DATA_DIR / "reports"              # Markdown 报告（按策略/日
 WORK_DIR = DATA_DIR / "work"                   # 物化产物（bars/ind/state，可整体清理）
 STATE_DIR = DATA_DIR / "state"                 # 合成给 run_manage 的 state 三件套
 
-PY = str(ROOT / ".venv" / "Scripts" / "python.exe")
+#: 解释器路径（供**子进程**调用；`cli.py` 里跑 duckdb 一次性脚本用）。
+#: 容器/非 Windows 环境没有 `.venv\Scripts\python.exe` ⇒ 退回当前解释器（同版本同包）。
+PY = (os.environ.get("ADATA_PY")
+      or (str(ROOT / ".venv" / "Scripts" / "python.exe") if os.name == "nt" else sys.executable))
 V2 = ROOT / "scripts" / "v2"                    # lakedb 等共享层
 APPS = ROOT / "apps"                            # strategy 包所在（import 语义）
 STRATEGY_EXAMPLES = APPS / "strategy" / "examples" / "ashare"
@@ -75,21 +85,60 @@ def save_registry(reg: dict) -> None:
     os.replace(tmp, REGISTRY)
 
 
+#: 仓根下的顶层目录名 —— 跨机/跨容器重定位时的锚点（见 `relocate`）
+_REPO_ANCHORS = ("apps", "scripts", "fin_sql", "docs", ".agents", "ducklake")
+
+
+def relocate(p: str | Path | None) -> Path | None:
+    """把**另一台机器/另一个平台**记下的路径重定位到**当前仓根**下。
+
+    为什么需要（2026-10-23 容器化实测）：`live.duckdb.accounts.strategy_file` 与
+    `registry.json` 里存的是 `E:\\A-data\\apps\\...`（Windows 绝对路径）。实盘容器跑在
+    Linux 上（挂载点 `/opt/adata`）⇒ 这些路径**全部不存在**，`live strategies` 一片「缺失」。
+    🔴 台账是**老板的事实**，不许为了部署去改写它（红线）⇒ 只能让**解析侧**容错。
+
+    口径（顺序固定，不猜）：
+      1. 路径存在 ⇒ 原样返回；
+      2. 先按**当前平台重新分词**（Windows 反斜杠在 POSIX 上是普通字符，必须先归一）；
+      3. 从最靠左的「仓根锚点」（`apps` / `scripts` / `fin_sql` …）开始，拼到 `ROOT` 下；
+         存在 ⇒ 返回；
+      4. 都不在 ⇒ 返回 `None`（调用侧按原样报错，**不伪造路径**）。
+    """
+    if not p:
+        return None
+    raw = str(p).replace("\\", "/")
+    q = Path(raw)
+    if q.exists():
+        return q
+    parts = q.parts
+    for i, part in enumerate(parts):
+        if part in _REPO_ANCHORS:
+            cand = ROOT.joinpath(*parts[i:])
+            if cand.exists():
+                return cand
+    return None
+
+
 def resolve_strategy(spec: str) -> str:
     """把 --strategy 的取值解析为策略文件路径。
 
     接受：① 存在的文件路径；② 注册表里的名字；③ examples\\ashare 下的裸名字（如 b2_lowvol）。
+    ⚠️ ②③ 都经 `relocate()`：跨机/跨容器时台账里另一台机器的绝对路径会自动落到本仓根下。
     """
     p = Path(spec)
     if p.exists():
         return str(p)
     reg = load_registry()
-    if spec in reg and Path(reg[spec]).exists():
-        return str(reg[spec])
+    if spec in reg:
+        hit = relocate(reg[spec])
+        if hit is not None:
+            return str(hit)
     cand = STRATEGY_EXAMPLES / (spec if spec.endswith(".py") else spec + ".py")
     if cand.exists():
         return str(cand)
-    raise FileNotFoundError(f"策略不存在：{spec}（既不是文件，也不在注册表，也不在 {STRATEGY_EXAMPLES}）")
+    raise FileNotFoundError(
+        f"策略不存在：{spec}（既不是文件，也不在注册表，也不在 {STRATEGY_EXAMPLES}；"
+        f"仓根 = {ROOT}）")
 
 
 def lake_attach(con, key: str, alias: str | None = None, ro: bool = True):

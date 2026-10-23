@@ -255,6 +255,11 @@ def _resolve_book_path(p: str | None) -> str | None:
     """
     if not p:
         return None
+    # 🔴 2026-10-23 容器化：绝对路径也可能"来自另一台机器"（Windows 台账 / Linux 容器）
+    # ⇒ 先试原样，再按仓根锚点重定位（台账**不改编写**，只在解析侧容错）。
+    hit = config.relocate(p)
+    if hit is not None:
+        return str(hit)
     q = Path(str(p))
     if q.is_absolute():
         return str(q)
@@ -358,12 +363,13 @@ def cmd_strategies(opts: dict, as_json: bool) -> int:
     reg = config.load_registry()
     rows_r = []
     for n, p in sorted(reg.items()):
-        exists = Path(p).exists()
-        kind = "—"
+        # 2026-10-23：跨机/跨容器时台账里的绝对路径可能不属本机 ⇒ 先尝试按仓根重定位
+        loc = config.relocate(p)
+        exists = loc is not None
         if exists:
             try:
                 from strategy.loader import load
-                nm = load(p).name
+                nm = load(str(loc)).name
                 kind = "策略名" if nm == n else f"**账户别名**（策略实为 {nm}）"
             except Exception as e:                          # noqa: BLE001
                 kind = f"**加载失败**：{type(e).__name__}"

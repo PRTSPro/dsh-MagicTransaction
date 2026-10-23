@@ -1682,6 +1682,41 @@ def t_frozen_dir_identity():
         "旧副本没被认出来 ⇒ 它会被当成普通策略文件写回 registry/台账（C2 复发）"
 
 
+@case
+def t_path_relocation_across_machines():
+    """**跨机/跨容器路径重定位**（2026-10-23 容器化落地时新增）。
+
+    实盘容器跑在 Linux（挂载点 `/opt/adata`），而 `live.duckdb.accounts.strategy_file`
+    与 `registry.json` 里存的是 `E:\\A-data\\apps\\...`（Windows 绝对路径）。台账是**老板的事实**，
+    不许为部署改写 ⇒ 只能让解析侧容错。
+
+    修前必红：`config.relocate` 不存在 / 直接返回不存在的绝对路径 ⇒ 容器里 `live strategies`
+    一片「缺失」、`run --all` 整轮中断。
+    """
+    # ① 另一台机器的绝对路径（盘符 Z 不存在）⇒ 按 `apps` 锚点落回本仓根
+    foreign = r"Z:\somewhere\A-data\apps\live\config.py"
+    got = config.relocate(foreign)
+    assert got is not None, "跨机绝对路径没有重定位到本仓根"
+    assert got == config.ROOT / "apps" / "live" / "config.py", f"重定位结果不对：{got}"
+    assert got.exists(), "重定位后仍不存在（锚点算错了）"
+
+    # ② 尾部也带反斜杠混写的路径（Windows 台账真实形态）
+    got2 = config.relocate("E:\\A-data\\scripts\\v2\\路径.py")
+    assert got2 is not None and got2.exists(), f"混写路径没解析：{got2}"
+
+    # ③ 完全不存在的相对段 ⇒ None（**不伪造路径**）
+    assert config.relocate(r"Z:\nope\nothing.py") is None, "不存在的路径不许被伪造成存在的"
+    assert config.relocate(None) is None and config.relocate("") is None
+
+    # ④ 真实存在的路径原样返回（不许把本机路径搬来搬去）
+    real = config.STRATEGY_EXAMPLES / "b2_lowvol.py"
+    assert config.relocate(str(real)) == real
+
+    # ⑤ registry 解析走 relocate：跨机路径也能取到本仓的策略文件
+    from live import cli as live_cli
+    assert live_cli._resolve_book_path(foreign) == str(got)
+
+
 def main(argv: list[str]) -> int:
     full = "--full" in argv
     print(f"apps/live 测试（{'full' if full else '快档'}；隔离目录 {_TMP}）")
@@ -1698,7 +1733,9 @@ def main(argv: list[str]) -> int:
             t_allocate_shares, t_store_oversell_asof, t_backfill_no_overwrite,
             t_calendar_anchored_freshness, t_calendar_failclosed, t_run_stale_guard,
             t_frozen_no_pollution, t_freeze_unpin, t_run_all_isolation,
-            t_snapshot_reuse_no_nameerror, t_doctor_ledger_source, t_frozen_dir_identity]
+            t_snapshot_reuse_no_nameerror, t_doctor_ledger_source, t_frozen_dir_identity,
+            # 2026-10-23 容器化：跨机/跨容器路径重定位（台账不改写，解析侧容错）
+            t_path_relocation_across_machines]
     full_cases = [t_parity_oracle, t_advice_overdue, t_late_fills_excluded,
                   t_backfill_eval, t_doctor_judges, t_pool_scope_daily, t_inject_parity,
                   t_inject_parity_computed, t_indicators_vs_lake, t_inject_parity_etf]
