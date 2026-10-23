@@ -39,6 +39,7 @@
 | data | 稳定 | `scripts/v2/回看.py` | `%PY% scripts\v2\回看.py` | argparse | — | ✓ | ✓ | ✓ | 回看与自我优化 —— 一个模块管两件资产：① **DSH 会话归档** ② **操作台账（含结果 |
 | data | 稳定 | `scripts/v2/备份删除窗口.py` | `%PY% scripts\v2\备份删除窗口.py` | argparse | — | — | ✓ | ✓ | 备份删除窗口 —— 把快照删除放进**周末夜间的一次性 Windows 任务**里（老板 202 |
 | data | 稳定 | `scripts/v2/复盘.py` | `%PY% scripts\v2\复盘.py` | argparse | — | — | ✓ | ✓ | 复盘日报 —— 把「今天一天的工作」按 **日 × 模式（开发 / 生产）** 拼成证据包，并管 |
+| app | 实验 | `scripts/v2/实盘数据面.py` | `%PY% scripts\v2\实盘数据面.py` | argparse | W | — | ✓ | ✓ | 实盘数据面.py —— 在服务器侧建一套**最小数据集**（迷你 lake），供 A 股伪实盘容 |
 | data | 稳定 | `scripts/v2/日志.py` | `%PY% scripts\v2\日志.py` | literal | — | — | ✓ | ✓ | 统一日志系统（Python 侧内核 + 查询 CLI）—— 契约正本 .agents\docs\ |
 | data | 稳定 | `scripts/v2/日更机械.py` | `%PY% scripts\v2\日更机械.py` | argparse | — | ✓ | ✓ | ✓ | 日更机械 —— **确定性步骤的编排器**（挂 Windows 计划任务，不依赖任何 AI 会话 |
 | data | 工作台 | `scripts/v2/研报规则.py` | `%PY% scripts\v2\研报规则.py` | guard | — | — | — | — | 研报域公共规则（ducklake_rep）：**落地脚本与质检/汇总共用一份口径**。 |
@@ -194,7 +195,7 @@
 
 ## 3c. 写数据层命令 × `--dry-run`（机械生成；判据 = W11）
 
-写数据层命令 **21** 个：已有 `--dry-run` **13** · 登记豁免 **7** · **待补 1**。
+写数据层命令 **22** 个：已有 `--dry-run` **13** · 登记豁免 **7** · **待补 2**。
 
 口径：`--dry-run` 必须**短路在第一次写入之前**（只读挂载算计划 → 打印 → rc=0），**不写 lake / 不写原始层 / 不落文件**。已验证方式见 `.agents\docs\CLI接口规范.md` §6.4。
 
@@ -220,6 +221,7 @@
 | ⬜ 豁免 | `scripts/v2/质检/原始层接入.py` | 只读核对（SQL 里含 CREATE 字样触发误判） |
 | ⬜ 豁免 | `scripts/v2/质检/跨域写登记.py` | 只读登记表核对（同上） |
 | ⬜ 豁免 | `scripts/v2/质检/门禁.py` | 门禁本身只读；`writes` 是它跑各域带出来的副作用 |
+| 🔴 待补 | `scripts/v2/实盘数据面.py` | W11 告警中 |
 | 🔴 待补 | `scripts/v2/质检/陷阱台账.py` | W11 告警中 |
 
 ## 4. 已知边界

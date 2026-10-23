@@ -252,6 +252,11 @@ _APPS: list[dict] = [
          doc="远端实盘控制面（SSH 封装：status/exec/run/logs/deploy/rollback/audit）—— "
              "本机操控服务器上的实盘容器。不绕过任何守门（动作全走容器内既有 CLI）；"
              "未配置 _state\\远端实盘.json 时 rc=2 fail-closed"),
+    dict(domain="app", verb="实盘数据面", kind="py", entry="scripts/v2/实盘数据面.py", stability="实验",
+         writes=True, machine=True, dry=False,
+         doc="实盘最小数据集（迷你 lake）：inspect/init/sync/verify —— "
+             "在服务器侧建 biz/ind/pools/idx/fin 五个同构小库（510MB），"
+             "替代数百 GB 生产库供 A 股伪实盘容器使用；判据 = docker/verify_minilake.py（J3）"),
     dict(domain="app", verb="strategy", kind="py-m", entry="apps.strategy", stability="稳定",
          writes=False, machine=True, dry=False,
          # ⚠️ DEF-20261022-05（2026-10-22）：`--mode rolling` **只是目录标签** —— 这句必须留在

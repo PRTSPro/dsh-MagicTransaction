@@ -507,7 +507,13 @@ def rs_scan_units(text: str) -> dict[str, tuple[str, list[str]]]:
 
 
 def py_eval_path(node: ast.AST, names: dict[str, str]) -> str | None:
-    """把 `ROOT / "ducklake_fin" / "catalog.db"`、`Path(r"E:\\A-data\\ducklake")` 求值成字符串。"""
+    """把 `ROOT / "ducklake_fin" / "catalog.db"`、`Path(r"E:\\A-data\\ducklake")` 求值成字符串。
+
+    🔴 2026-10-23 新增 `or` 分支：实盘容器化后根常量写成
+    `ROOT = Path(os.environ.get("ADATA_ROOT") or r"E:\\A-data")`（环境变量优先、字面量兜底），
+    静态求值器认不出 `os.environ.get` ⇒ 整个常量算成 None ⇒ 「目录约定」被误判成红。
+    语义上 `A or B` 的**静态缺省值就是 B**，取最后一个可求值的分支即可。
+    """
     if isinstance(node, ast.Constant):
         return None if node.value is None else str(node.value)
     if isinstance(node, ast.Name):
@@ -515,6 +521,12 @@ def py_eval_path(node: ast.AST, names: dict[str, str]) -> str | None:
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
         a, b = py_eval_path(node.left, names), py_eval_path(node.right, names)
         return None if (a is None or b is None) else a.rstrip("/" + _BS) + "/" + b
+    if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
+        for v in reversed(node.values):            # `env(...) or "字面量"` ⇒ 取字面量
+            r = py_eval_path(v, names)
+            if r is not None:
+                return r
+        return None
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("Path", "str"):
         return py_eval_path(node.args[0], names) if node.args else None
     return None
@@ -529,6 +541,13 @@ def py_const_paths(text: str) -> dict[str, str]:
             v = py_eval_path(st.value, names)
             if v is not None:
                 names[st.targets[0].id] = v
+    # 🔴 2026-10-23：`lakedb.LAKE_ROOT = Path(os.environ.get("ADATA_LAKE_ROOT") or ROOT)` 是
+    #    **运行时**求值的（静态求值器认不出 `os.environ.get`）⇒ `LAKE_ROOT / "ducklake_ann"`
+    #    会被算成 None，把「目录约定」误判成红。语义上 LAKE_ROOT **缺省就等于 ROOT**
+    #    （实盘容器化才把代码根与数据根分开），所以这里做等价绑定 ——
+    #    本判据关心的是**目录名约定**（ducklake_ann），不是绝对路径。
+    if "LAKE_ROOT" not in names and "ROOT" in names:
+        names["LAKE_ROOT"] = names["ROOT"]
     return names
 
 
@@ -1089,9 +1108,12 @@ def self_test(real_root: Path) -> int:
                   lambda t: t.replace('const DEFAULT_DB: &str = "' + _F("ducklake_pools", tail="") + '";',
                                       'const DEFAULT_DB: &str = "' + _F("ducklake_ind", tail="") + '";', 1)))
         case("c8", "例8 权威自身目录约定被破坏必红", True, "AUTH.DIR[fin]",
+             # ⚠️ 夹具必须跟权威源**同一套拼装式**（2026-10-23：`lakedb` 的 LAKES 由 `ROOT /`
+             #    改成 `LAKE_ROOT /`（实盘容器化：代码根与数据根分离）⇒ 这里不同步就
+             #    "没改到东西"、自检当场红，这正是自证该抓的那类漂移）
              _mut(AUTH_REL,
-                  lambda t: t.replace('"fin": Lake("fin", ROOT / "ducklake_fin" / "catalog.db"',
-                                      '"fin": Lake("fin", ROOT / "ducklake_idx" / "catalog.db"', 1)))
+                  lambda t: t.replace('"fin": Lake("fin", LAKE_ROOT / "ducklake_fin" / "catalog.db"',
+                                      '"fin": Lake("fin", LAKE_ROOT / "ducklake_idx" / "catalog.db"', 1)))
         case("c9", "例9 新增未登记副本（新文件+注册表形状）必红", True, "未登记",
              _new_file("scripts/md_tools/src/lake_dup.rs",
                        'const LAKE_DIRS2: &[(&str, &str)] = &[\n'

@@ -41,7 +41,17 @@ from pathlib import Path
 # ② .agents\docs\契约冻结清单.md —— 三处同改，git diff 会把这次\「故意的破坏」标出来。
 CONTRACT_VERSION = "1.0"
 
-ROOT = Path(r"E:\A-data")
+#: 仓根（代码 / 文档 / 正文存档）。**2026-10-23 起可配**：`ADATA_ROOT` 优先，缺省仍是 E 盘字面量
+#: ⇒ 本机行为逐位不变；实盘容器里设 `ADATA_ROOT=/opt/adata` 即可（与 `路径.py` 同一套变量名，
+#: 消灭"两处各写一份根"的漂移）。
+ROOT = Path(os.environ.get("ADATA_ROOT") or r"E:\A-data")
+
+#: **lake 根**（在役 9 个 `ducklake*` 的父目录）。缺省 = `ROOT`（本机就是这样）。
+#: 单独一个变量的理由（2026-10-23 实盘容器化）：容器里**代码**与**数据**分属不同卷 ——
+#: 代码在镜像 `/opt/adata`（只读），最小数据集在 `/data/lakes`（持久卷）⇒ 一个 `ADATA_ROOT`
+#: 表达不了两件事。**只影响路径解析，不改 `LAKES` 键集、不改 `lake_attach()` 签名** ⇒
+#: `CONTRACT_VERSION` 不动（判据 = `质检\契约兼容性.py` 的 B 段仍校验 1.0）。
+LAKE_ROOT = Path(os.environ.get("ADATA_LAKE_ROOT") or ROOT)
 
 
 @dataclass(frozen=True)
@@ -58,36 +68,36 @@ class Lake:
 
 
 LAKES: dict[str, Lake] = {
-    "biz": Lake("biz", ROOT / "ducklake" / "catalog.db", ROOT / "ducklake" / "data",
+    "biz": Lake("biz", LAKE_ROOT / "ducklake" / "catalog.db", LAKE_ROOT / "ducklake" / "data",
                 "biz", None),
-    "fin": Lake("fin", ROOT / "ducklake_fin" / "catalog.db", ROOT / "ducklake_fin" / "data",
+    "fin": Lake("fin", LAKE_ROOT / "ducklake_fin" / "catalog.db", LAKE_ROOT / "ducklake_fin" / "data",
                 "fin", ROOT / "financial.duckdb"),
-    "idx": Lake("idx", ROOT / "ducklake_idx" / "catalog.db", ROOT / "ducklake_idx" / "data",
+    "idx": Lake("idx", LAKE_ROOT / "ducklake_idx" / "catalog.db", LAKE_ROOT / "ducklake_idx" / "data",
                 "idx", ROOT / "index.duckdb"),
-    "pools": Lake("pools", ROOT / "ducklake_pools" / "catalog.db", ROOT / "ducklake_pools" / "data",
+    "pools": Lake("pools", LAKE_ROOT / "ducklake_pools" / "catalog.db", LAKE_ROOT / "ducklake_pools" / "data",
                   "pool", ROOT / "pools.duckdb"),
-    "ind": Lake("ind", ROOT / "ducklake_ind" / "catalog.db", ROOT / "ducklake_ind" / "data",
+    "ind": Lake("ind", LAKE_ROOT / "ducklake_ind" / "catalog.db", LAKE_ROOT / "ducklake_ind" / "data",
                 "ind", ROOT / "indicators.duckdb"),
     # crypto：加密货币（2026-10-02 新增，第 7 个库；独立成域，不与 A 股混合）。
     # 无 legacy 单体库 —— 它自建立起就是 lake 形态，没有"迁移前"这一说。
     # 时间口径一律 **UTC naive**（交易所原生毫秒时间戳），与 A 股的 Asia/Shanghai 交易日正交：
     # 加密 7×24 无交易日历概念，`date` 一律取 UTC 日。
-    "crypto": Lake("crypto", ROOT / "ducklake_crypto" / "catalog.db",
-                   ROOT / "ducklake_crypto" / "data", "crypto", None),
+    "crypto": Lake("crypto", LAKE_ROOT / "ducklake_crypto" / "catalog.db",
+                   LAKE_ROOT / "ducklake_crypto" / "data", "crypto", None),
     # ann：公告域（2026-10-05 新增，第 7 个在役库；独立成域，与 A 股行情/财务分析库解耦）。
     # 全量公告元数据（巨潮免 token 接口，实测 2,238 条/日平日 ~ 6,537 条/日高峰）+
     # 正文 markdown 存档索引（文件在 E:\A-data\ann_md\，**这是持久层**；
     # ann_pdf\ 仍是按季清理的临时中间物）。
     # 与 fin 库的分工：fin.ann_forecast/ann_express/ann_disclosure 是**本库 ann_master 的规则投影**
     # （下游消费端契约不变），事实源唯一化到本库。
-    "ann": Lake("ann", ROOT / "ducklake_ann" / "catalog.db", ROOT / "ducklake_ann" / "data",
+    "ann": Lake("ann", LAKE_ROOT / "ducklake_ann" / "catalog.db", LAKE_ROOT / "ducklake_ann" / "data",
                 "ann", None),
     # rep：研报域（2026-10-12 新增，第 8 个在役库；独立成域，与行情/财务/公告解耦）。
     # 三张基表 = rep_master（东财研报中心全市场按日枚举，唯一键 rep_id=infoCode）/
     # rep_import_log（逐日账本：源声明 hits vs 实存）/ rep_md_index（正文 markdown 索引）；
     # 四张派生表（rep_daily_stats/rep_stock_daily/rep_org_daily/rep_eps_revision）由
     # scripts\v2\落地\研报汇总.py 重建。正文 markdown 持久层在 E:\A-data\rep_md\。
-    "rep": Lake("rep", ROOT / "ducklake_rep" / "catalog.db", ROOT / "ducklake_rep" / "data",
+    "rep": Lake("rep", LAKE_ROOT / "ducklake_rep" / "catalog.db", LAKE_ROOT / "ducklake_rep" / "data",
                 "rep", None),
     # fut：期货域（2026-10-13 新增，第 9 个在役库；**独立成域**，不与 A 股/加密混合）。
     # 覆盖 5 家交易所的商品/金融期货（SHFE/DCE/CZCE/INE/CFFEX），只落"1 万元本金可做"的品种。
@@ -97,10 +107,10 @@ LAKES: dict[str, Lake] = {
     #    `trading_day` 显式落列 —— **夜盘（21:00 起）归属下一交易日**，跨零点后的
     #    00:00~02:30 bar 与前一晚 21:00 的 bar 同属一个 trading_day。日历用 A 股交易日历
     #    （节假日一致），但**日盘/夜盘边界不能套 A 股的 09:30~15:00 语义**。
-    "fut": Lake("fut", ROOT / "ducklake_fut" / "catalog.db", ROOT / "ducklake_fut" / "data",
+    "fut": Lake("fut", LAKE_ROOT / "ducklake_fut" / "catalog.db", LAKE_ROOT / "ducklake_fut" / "data",
                 "fut", None),
     # bt：注册项暂留、目录 2026-09-29 已删（挂载即失败）；保留供退役检测与错误文案引用
-    "bt": Lake("bt", ROOT / "ducklake_bt" / "catalog.db", ROOT / "ducklake_bt" / "data",
+    "bt": Lake("bt", LAKE_ROOT / "ducklake_bt" / "catalog.db", LAKE_ROOT / "ducklake_bt" / "data",
                "bt", ROOT / "backtest_kline.duckdb"),
 }
 
