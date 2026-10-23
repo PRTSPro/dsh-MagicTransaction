@@ -369,28 +369,28 @@
    "args": [
     99999.0
    ],
-   "want": 0.004
+   "want": 0.005
   },
   {
    "kind": "maintenance_rate",
    "args": [
     100000.0
    ],
-   "want": 0.004
+   "want": 0.005
   },
   {
    "kind": "maintenance_rate",
    "args": [
     100001.0
    ],
-   "want": 0.006
+   "want": 0.005
   },
   {
    "kind": "maintenance_rate",
    "args": [
     500000.0
    ],
-   "want": 0.006
+   "want": 0.01
   },
   {
    "kind": "maintenance_rate",
@@ -411,42 +411,42 @@
    "args": [
     1000001.0
    ],
-   "want": 0.02
+   "want": 0.01
   },
   {
    "kind": "maintenance_rate",
    "args": [
     5000000.0
    ],
-   "want": 0.02
+   "want": 0.025
   },
   {
    "kind": "maintenance_rate",
    "args": [
     5000001.0
    ],
-   "want": 0.05
+   "want": 0.025
   },
   {
    "kind": "maintenance_rate",
    "args": [
     10000000.0
    ],
-   "want": 0.05
+   "want": 0.025
   },
   {
    "kind": "maintenance_rate",
    "args": [
     10000001.0
    ],
-   "want": 0.1
+   "want": 0.025
   },
   {
    "kind": "maintenance_rate",
    "args": [
     1000000000000.0
    ],
-   "want": 0.1
+   "want": 0.5
   },
   {
    "kind": "maintenance_margin_tiered",
@@ -1021,7 +1021,7 @@
     20.0,
     82033.96343101146
    ],
-   "want": true
+   "want": false
   },
   {
    "kind": "check_liquidation",

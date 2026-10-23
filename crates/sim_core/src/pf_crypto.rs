@@ -66,6 +66,27 @@ pub struct Pos {
     pub margin: f64,
 }
 
+/// 强平**结果**（P1-1，2026-10-23）：三种分支必须能被消费侧区分。
+///
+/// * `Partial` —— 减仓到自愈点（只能发生在跨档位仓位上，见 `crypto::partial_reduce_qty`）
+/// * `Full` —— 破产仓整笔了结（权益 ≤ 0；官方口径：破产仓不扣清算费）
+/// * `NotCurable` —— 数学上无法靠减仓自愈 ⇒ 整笔了结（**单独计数**，避免与破产仓混成一个数）
+#[derive(Debug, Clone)]
+pub enum LiqOutcome {
+    Partial(Value),
+    Full(Value),
+    NotCurable(Value),
+}
+
+impl LiqOutcome {
+    /// 底层流水（不论哪个分支都有一条成交）
+    pub fn trade(&self) -> &Value {
+        match self {
+            LiqOutcome::Partial(v) | LiqOutcome::Full(v) | LiqOutcome::NotCurable(v) => v,
+        }
+    }
+}
+
 /// 加密保证金账本
 #[derive(Debug, Clone)]
 pub struct PfCrypto {
@@ -185,6 +206,60 @@ impl PfCrypto {
     /// "跑的是官方逐符号档位"还是"简化表"）。
     pub fn n_symbols_with_tiers(&self) -> usize {
         self.tiers_by_symbol.len()
+    }
+
+    /// 维持保证金**金额**（不是比率）：`rate(notional) × notional`。
+    ///
+    /// 部分强平（P1-1）要按"金额"求根（[`crypto::partial_reduce_qty`]），
+    /// 而 [`Self::maint_rate`] 给的是比率 —— 两者不可混用（比率乘错一次就多/少扣 2~7 倍）。
+    pub fn maint_amount(&self, code: &str, notional: f64) -> Result<f64, String> {
+        if !(notional.is_finite() && notional >= 0.0) {
+            return Err(format!("[{code}] 名义额非法：{notional}"));
+        }
+        Ok(self.maint_rate(code, notional)? * notional)
+    }
+
+    /// 该符号本轮的**强平清算费率**（P0-1）。
+    ///
+    /// 回落链（口径写死在这里，别在调用点各写一份）：逐符号实测值 → 全局缺省
+    /// （`liquidation_fee_rate`，缺省 0 = 参考实现）。未覆盖符号的兜底由**引擎**在注入时
+    /// 决定（`--liq-fee-fallback`）—— 账本只认"最终写进来的数"，不猜。
+    pub fn liq_fee_rate_for(&self, code: &str) -> f64 {
+        self.liq_fee_by_symbol
+            .get(code)
+            .copied()
+            .unwrap_or(self.liquidation_fee_rate)
+    }
+
+    /// 该仓位在**当前判定价**下的**理论爆仓价**（P0 加固，2026-10-23）。
+    ///
+    /// 用途：`--liq-trigger extreme` 的成交价是 bar 的**最差价**（悲观方向），这里给出
+    /// 与 [`Self::check_liquidation`] **同一份判据反解**出来的爆仓价 —— 两者的差（bp）
+    /// 就是"成交价悲观度"，产物把它聚合出来，供生产侧判断"读数到底是市场狠还是口径狠"。
+    ///
+    /// 返回 `(爆仓价, 该价下的维持保证金率)`；以下返回 `None`：
+    /// 无持仓 / 1x 多单豁免（破产价 0，给出来是噪声）/ `mmr ≥ 1`（判据无解）。
+    pub fn liquidation_price(
+        &self,
+        code: &str,
+        adverse_price: f64,
+    ) -> Result<Option<(f64, f64)>, String> {
+        let Some(p) = self.positions.get(code) else {
+            return Ok(None);
+        };
+        if !is_positive_finite(p.size) || !is_positive_finite(adverse_price) {
+            return Ok(None);
+        }
+        if p.leverage <= 1.0 && p.direction > 0 {
+            return Ok(None);
+        }
+        let mmr = self.maint_rate(code, p.size * adverse_price)?;
+        let px = crypto::liquidation_price_exact(p.entry_price, p.direction, p.leverage, mmr);
+        Ok(if px.is_finite() && px > 0.0 {
+            Some((px, mmr))
+        } else {
+            None
+        })
     }
 
     /// 强平判定（用 `adverse_price` = 多单 low / 空单 high，见 [`crypto::liquidation_mark`]）
@@ -506,11 +581,7 @@ impl PfCrypto {
         //    也用不上它 —— 修前实测：档位文件带了 `liq_fee_rate`，但全局缺省 0 时
         //    `pf.liquidation_fee_rate = 0` ⇒ 强平费照旧一分不收（**有数据却不用**）。
         //    回落链：该符号实测值 → 全局 `liquidation_fee_rate`（人工指定的兜底/默认）。
-        let rate = self
-            .liq_fee_by_symbol
-            .get(code)
-            .copied()
-            .unwrap_or(self.liquidation_fee_rate);
+        let rate = self.liq_fee_rate_for(code);
         let fee = p.size * adverse_price * rate;
         // 强平走 taker（临时覆盖，随后还原 —— 绝不让"强平"污染策略自己的平仓口径）
         let saved_exit_fill = self.exit_fill;
@@ -570,6 +641,112 @@ impl PfCrypto {
         }
     }
 
+    /// **部分强平**（P1-1，2026-10-23，`--liq-partial`）：把仓位减到"保证金回到安全区"，
+    /// 而不是一次性全平。
+    ///
+    /// 口径（与 [`crypto::partial_reduce_qty`] 同一份推导）：减仓量 `q` = 使
+    /// `(size−q)·u = (1+buffer)·maintenance((size−q)·P)` 的解，其中
+    /// `u = entry/lev + direction×(P−entry)` = **强平判据左边的单位权益**。
+    ///
+    /// 三种结果（[`LiqOutcome`]）：
+    /// * `Partial` —— 减到自愈点（**只可能是跨档位的仓位**，见 `partial_reduce_qty` 的说明）；
+    /// * `Full` —— 破产仓（权益 ≤ 0）：整笔了结，且**不收清算费**（官方 FAQ「unless the
+    ///   position is a bankrupt position」）；
+    /// * `NotCurable` —— 数学上无法靠减仓自愈（单位亏损 > 单位维持保证金释放）⇒ 整笔了结。
+    ///   单独一个变体是为了让**产物能看出本轮落在哪个 regime**，而不是把两者混成一个数。
+    ///
+    /// 减仓走 **taker**（强平不是我们的挂单，与 [`Self::liquidate`] 同规矩）；清算费只对
+    /// **已减掉**的名义额收：`q × 判定价 × rate`（官方 FAQ：Fee = Notional × Rate）。
+    ///
+    /// 返回 `None` = 该标的无持仓 **或** 判定"不在强平区/无需减仓"（调用方应据此不动手，
+    /// 而不是当作强平成功）。
+    ///
+    /// 🔴 **这不是交易所逐位复刻**：官方未公开"减到多少"的公式，`buffer` 是本仓显式建模假设
+    /// （缺省 0.05）。产物里 `liquidation_partial.rule` 会把这条假设写出来。
+    pub fn liquidate_with_partial(
+        &mut self,
+        code: &str,
+        adverse_price: f64,
+        time: &str,
+        buffer: f64,
+    ) -> Option<Result<LiqOutcome, String>> {
+        let p = self.positions.get(code)?.clone();
+        let rate = self.liq_fee_rate_for(code);
+        // 先在**只借用 &self** 的块里求根（出了块才能做可变操作）
+        let outcome = {
+            let mm = |n: f64| self.maint_amount(code, n);
+            match crypto::partial_reduce_qty(
+                p.size,
+                p.entry_price,
+                p.direction,
+                p.leverage,
+                adverse_price,
+                buffer,
+                mm,
+            ) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            }
+        };
+        let q = match outcome {
+            crypto::PartialReduce::Noop => return None,
+            crypto::PartialReduce::Bankrupt => {
+                return Some(match self.liquidate(code, adverse_price, time)? {
+                    Ok(v) => Ok(LiqOutcome::Full(v)),
+                    Err(e) => Err(e),
+                });
+            }
+            crypto::PartialReduce::NoCure => {
+                return Some(match self.liquidate(code, adverse_price, time)? {
+                    Ok(v) => Ok(LiqOutcome::NotCurable(v)),
+                    Err(e) => Err(e),
+                });
+            }
+            crypto::PartialReduce::Cure(q) => q,
+        };
+        let saved_exit_fill = self.exit_fill;
+        self.exit_fill = crypto::ExitFill::Taker;
+        let closed = self.close(code, adverse_price, Some(q), time);
+        self.exit_fill = saved_exit_fill;
+        match closed {
+            Ok(tr) => {
+                let fee = q * adverse_price * rate;
+                if fee > 0.0 {
+                    self.cash -= fee;
+                    self.total_fees += fee;
+                }
+                let filled = tr
+                    .get("price")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(adverse_price);
+                let remaining = self.positions.get(code).map(|x| x.size).unwrap_or(0.0);
+                let stamped = {
+                    let last = self.trades.last_mut().and_then(|v| v.as_object_mut())?;
+                    last.insert("liquidation".into(), json!(true));
+                    last.insert("partial".into(), json!(true));
+                    if fee > 0.0 {
+                        last.insert("liquidation_fee".into(), json!(round_n(fee, 4)));
+                    }
+                    last.insert("remaining_size".into(), json!(round_n(remaining, 6)));
+                    Value::Object(last.clone())
+                };
+                self.liquidations.push(json!({
+                    "time": time, "symbol": code, "action": "partial_liquidation",
+                    "direction": p.direction, "reduce_size": round_n(q, 6),
+                    "remaining_size": round_n(remaining, 6),
+                    "price": round_n(filled, 6),
+                    "mark_price": round_n(adverse_price, 6),
+                    "entry_price": round_n(p.entry_price, 6),
+                    "leverage": round_n(p.leverage, 4),
+                    "buffer": round_n(buffer, 6),
+                    "liquidation_fee": round_n(fee, 4),
+                }));
+                Some(Ok(LiqOutcome::Partial(stamped)))
+            }
+            Err(e) => Some(Err(e)),
+        }
+    }
+
     /// 仓位快照（对齐 `Pf::snapshot` 的角色：状态三件套输出用）
     pub fn snapshot(&self) -> Value {
         let mut positions = serde_json::Map::new();
@@ -610,13 +787,14 @@ mod tests {
     #[test]
     fn open_locks_margin_and_charges_taker() {
         let mut pf = PfCrypto::new(100_000.0);
-        // 1×60000 @ 10x：保证金 6000、taker 费 30（滑点默认 0.0005 → 成交价 60030）
+        // 1×60000 @ 10x：保证金 6000、taker 费 24（滑点默认 0.0005 → 成交价 60030）
         pf.slippage = 0.0; // 先关掉滑点，把费用口径单独钉死
         pf.open("BTCUSDT", 1, 60_000.0, 1.0, "t0", Some(10.0))
             .unwrap();
         assert!((pf.positions["BTCUSDT"].margin - 6_000.0).abs() < 1e-9);
-        assert!((pf.total_fees - 30.0).abs() < 1e-9, "taker 0.0005×60000=30");
-        assert!((pf.cash - (100_000.0 - 6_000.0 - 30.0)).abs() < 1e-9);
+        // 2026-10-23 改口径：taker 0.0004（币安实测）⇒ 60000×0.0004 = 24
+        assert!((pf.total_fees - 24.0).abs() < 1e-9, "taker 0.0004×60000=24");
+        assert!((pf.cash - (100_000.0 - 6_000.0 - 24.0)).abs() < 1e-9);
         assert!((pf.equity(&marks(&[("BTCUSDT", 60_000.0)])) - (pf.cash + 6_000.0)).abs() < 1e-9);
     }
 
@@ -914,10 +1092,22 @@ mod tests {
             (got_b - 0.015).abs() < 1e-9,
             "未命中应回落全局（等效 {got_b:.6}，应 0.015）"
         );
-        // ③ 空表 + 全局 0 = 旧行为逐位不变（`fee > 0` 才写 `liquidation_fee` 字段 ⇒ 读不到 = 0）
+        // ③ 空表 ⇒ 回落**全局缺省**。缺省已于 2026-10-23 由 0 改为 0.02（币安实测，老板授权），
+        //    所以这里断言"按 2% 计费" —— 判据的**实质**不变（未覆盖符号必须能回落到一个明确的率），
+        //    变的是那个率的值。
         let mut c = mk();
         let _ = c.liquidate("BTCUSDT", 60_000.0, "t1");
-        assert_eq!(liq_fee(&c), 0.0, "空表 + 全局 0 必须仍未计费（零变化）");
+        let got_c = liq_fee(&c) / (60_000.0 * 1.0);
+        assert!(
+            (got_c - crypto::LIQUIDATION_FEE_RATE).abs() < 1e-9,
+            "空表应回落全局缺省 {:.4}（实得 {got_c:.6}）",
+            crypto::LIQUIDATION_FEE_RATE
+        );
+        // ④ **显式把全局设 0** ⇒ 不计费（这是"关闭强平费建模"的正当入口，仍须可用）
+        let mut d = mk();
+        d.liquidation_fee_rate = 0.0;
+        let _ = d.liquidate("BTCUSDT", 60_000.0, "t1");
+        assert_eq!(liq_fee(&d), 0.0, "显式全局 0 ⇒ 不计费");
     }
 
     #[test]
@@ -942,7 +1132,8 @@ mod tests {
         assert!((r - 250.0 / 60_000.0).abs() < 1e-12, "等效率 {r}");
         // 简化轨（tiers=None）用固定档位表
         pf.tiers = None;
-        assert!((pf.maint_rate("BTCUSDT", 60_000.0).unwrap() - 0.004).abs() < 1e-12);
+        // 换表（币安 10 档）：60k 名义落在 50k~250k 档 ⇒ 0.005（旧 OKX 表是 0.004）
+        assert!((pf.maint_rate("BTCUSDT", 60_000.0).unwrap() - 0.005).abs() < 1e-12);
     }
 
     #[test]
@@ -1188,7 +1379,7 @@ mod tests {
         let trade = &pf.trades[1];
         assert_eq!(trade["price"], json!(59_940.0));
         assert!(
-            (trade["fee"].as_f64().unwrap() - 59_940.0 * 0.0005).abs() < 1e-6,
+            (trade["fee"].as_f64().unwrap() - 59_940.0 * 0.0004).abs() < 1e-6,
             "taker 费率：{:?}",
             trade["fee"]
         );
@@ -1207,7 +1398,7 @@ mod tests {
         assert_eq!(trade["liquidation"], json!(true));
         assert_eq!(trade["price"], json!(53_946.0), "强平再叠 10bp 滑点");
         assert!(
-            (trade["fee"].as_f64().unwrap() - 53_946.0 * 0.0005).abs() < 1e-6,
+            (trade["fee"].as_f64().unwrap() - 53_946.0 * 0.0004).abs() < 1e-6,
             "强平按 taker：{:?}",
             trade["fee"]
         );
@@ -1228,7 +1419,7 @@ mod tests {
         assert!((last["liquidation_fee"].as_f64().unwrap() - liq_fee).abs() < 1e-4);
         // 总损失按**权益**算（现金会把返还的保证金加回来，直接比现金会看不出损失）：
         // 权益(开仓后) = 现金 + 锁定保证金（此刻未实现盈亏为 0）
-        let taker_fee = notional * 0.0005;
+        let taker_fee = notional * crypto::TAKER_RATE; // 2026-10-23 改用常量，口径变了自动跟随
         let equity_before = cash_before + 6_000.0;
         let loss = equity_before - pf.cash;
         let expected = 6_000.0 + taker_fee + liq_fee; // 价跌 6000 + 吃单费 + 清算费
@@ -1257,5 +1448,118 @@ mod tests {
             "没收残余保证金应恰少 6000：keep={keep} forfeit={forfeit}"
         );
         assert!(forfeit < 100_000.0 - 6_000.0, "被强平后现金必然少于本金");
+    }
+
+    // ---------------- P1-1 部分强平（2026-10-23） ----------------
+
+    /// 造"跨档位"逐符号档位：≤1000 名义 0.4%，超出部分 20%（跨档位才可能自愈，见 crypto 侧推导）。
+    fn edge_tiers() -> Vec<crypto::MaintenanceTier> {
+        vec![
+            crypto::MaintenanceTier {
+                notional_cap: 1_000.0,
+                maintenance_rate: 0.004,
+                cumulative_maintenance_amount: 0.0,
+            },
+            crypto::MaintenanceTier {
+                notional_cap: 1e12,
+                maintenance_rate: 0.20,
+                cumulative_maintenance_amount: 0.0,
+            },
+        ]
+    }
+
+    /// 部分强平：仓位**部分保留**、清算费只按减掉的名义额收、流水带 partial 标记。
+    /// **判据能变红**：把 `Cure` 分支改成整笔 `liquidate` ⇒ 本用例红（仓位数变 0）。
+    #[test]
+    fn partial_liquidation_keeps_remaining_position_and_charges_fee_on_reduced_notional() {
+        let mut pf = PfCrypto::new(100_000.0);
+        pf.slippage = 0.0;
+        pf.liquidation_fee_rate = 0.0125;
+        pf.tiers_by_symbol.insert("BTCUSDT".into(), edge_tiers());
+        // 12 个 × 100 = 1200 名义（跨档）⇒ mm = 0.004×1000 + 0.20×200 = 44
+        // 100x ⇒ 保证金 12；判定价 99.5 ⇒ 权益 = 12×0.5 = 6 < 44 ⇒ 在强平区
+        pf.open("BTCUSDT", 1, 100.0, 12.0, "t0", Some(100.0))
+            .unwrap();
+        assert!(pf.check_liquidation("BTCUSDT", 99.5).unwrap());
+        let out = pf
+            .liquidate_with_partial("BTCUSDT", 99.5, "t1", 0.05)
+            .expect("应有持仓")
+            .expect("部分强平应成功");
+        let tr = match out {
+            LiqOutcome::Partial(v) => v,
+            other => panic!("应走部分减仓，得到 {}", other.trade()),
+        };
+        let reduce_size = tr["size"].as_f64().unwrap();
+        assert!(tr.get("partial").is_some(), "流水必须带 partial 标记：{tr}");
+        assert!(
+            reduce_size > 0.0 && reduce_size < 12.0,
+            "应只减一部分（实际 {reduce_size}）"
+        );
+        let left = pf.positions.get("BTCUSDT").expect("剩余仓位必须还在");
+        assert!((left.size - (12.0 - reduce_size)).abs() < 1e-6);
+        // 清算费 = 减仓量 × 判定价 × 费率（**不是**整笔名义额）
+        let fee = tr["liquidation_fee"].as_f64().unwrap();
+        let want_fee = reduce_size * 99.5 * 0.0125;
+        assert!(
+            (fee - want_fee).abs() < 1e-3,
+            "清算费应按已减名义额收：got={fee} want={want_fee}"
+        );
+        // 减仓后应脱离强平区
+        assert!(!pf.check_liquidation("BTCUSDT", 99.5).unwrap());
+        // 强平账本记的是 partial_liquidation，且带剩余仓位
+        let liq = pf.liquidations.last().unwrap();
+        assert_eq!(liq["action"], "partial_liquidation");
+        assert!(liq["remaining_size"].as_f64().unwrap() > 0.0);
+    }
+
+    /// 平档位（简化表）：**减仓无法自愈** ⇒ `NotCurable`（整笔了结，且单独一类）。
+    /// 把 NoCure 悄悄当成 partial ⇒ 本用例红。
+    #[test]
+    fn partial_liquidation_reports_not_curable_on_flat_tiers() {
+        let mut pf = PfCrypto::new(100_000.0);
+        pf.slippage = 0.0;
+        pf.open("BTCUSDT", 1, 60_000.0, 1.0, "t0", Some(10.0))
+            .unwrap();
+        let out = pf
+            .liquidate_with_partial("BTCUSDT", 54_200.0, "t1", 0.05)
+            .expect("应有持仓")
+            .expect("应成功");
+        assert!(
+            matches!(out, LiqOutcome::NotCurable(_)),
+            "平档位下无法自愈，必须是 NotCurable：{}",
+            out.trade()
+        );
+        assert!(pf.positions.get("BTCUSDT").is_none(), "该分支必须整笔了结");
+    }
+
+    /// 破产仓（跌破维持保证金且权益 ≤ 0）⇒ `Full`（整笔了结，不扣清算费）。
+    #[test]
+    fn partial_liquidation_falls_back_to_full_close_when_bankrupt() {
+        let mut pf = PfCrypto::new(100_000.0);
+        pf.slippage = 0.0;
+        pf.open("BTCUSDT", 1, 60_000.0, 1.0, "t0", Some(10.0))
+            .unwrap();
+        // 跌 30% ⇒ 单位权益 = 0.1 − 0.3 < 0
+        let out = pf
+            .liquidate_with_partial("BTCUSDT", 42_000.0, "t1", 0.05)
+            .expect("应有持仓")
+            .expect("应成功");
+        assert!(matches!(out, LiqOutcome::Full(_)), "破产仓走 Full 分支");
+        assert!(pf.positions.get("BTCUSDT").is_none(), "破产仓必须全平");
+        assert!(
+            out.trade().get("partial").is_none(),
+            "全平流水不该带 partial 标记：{}",
+            out.trade()
+        );
+    }
+
+    /// 逐符号强平费率优先于全局缺省（P0-1 的回落链）；未覆盖符号落回全局值。
+    #[test]
+    fn liq_fee_rate_for_prefers_per_symbol_then_global() {
+        let mut pf = PfCrypto::new(100_000.0);
+        pf.liquidation_fee_rate = 0.01;
+        pf.liq_fee_by_symbol.insert("BTCUSDT".into(), 0.0125);
+        assert!((pf.liq_fee_rate_for("BTCUSDT") - 0.0125).abs() < 1e-12);
+        assert!((pf.liq_fee_rate_for("OTHERUSDT") - 0.01).abs() < 1e-12);
     }
 }

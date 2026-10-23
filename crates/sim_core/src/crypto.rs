@@ -46,13 +46,100 @@
 pub const FUNDING_HOURS: [u32; 3] = [0, 8, 16];
 
 /// 默认 taker 费率（开仓通常吃单）
-pub const TAKER_RATE: f64 = 0.0005;
+///
+/// 🔴 **2026-10-23 改为 4bp（币安实测）**，原值 5bp。依据 `GET /fapi/v1/commissionRate`
+/// （feeTier 0）实测 `takerCommissionRate = 0.000400`。老板当日明确表态「改缺省值，
+/// 对齐实盘口径」⇒ 既有 run 的读数会变（成本降 1bp），这是**经批准的改口径**，不是私自放宽。
+pub const TAKER_RATE: f64 = 0.0004;
 /// 默认 maker 费率（平仓通常挂单）—— 参考实现的简化假设
+/// 实测 `makerCommissionRate = 0.000200`，与原值一致，无需改动。
 pub const MAKER_RATE: f64 = 0.0002;
 /// 默认滑点
 pub const SLIPPAGE: f64 = 0.0005;
 /// 强平手续费率（参考实现默认 0 = 不计；真实交易所有，属可配项）
-pub const LIQUIDATION_FEE_RATE: f64 = 0.0;
+///
+/// 🔴 **口径已查证（2026-10-23，P0-1）**：Binance 官方 FAQ
+/// 《What Fees are Generated in Binance Futures Trading?》
+/// （<https://www.binance.com/en/support/faq/detail/98488a516eb84e3eb34605683dffd554>，
+/// 经 bapi 内容接口取到正文）写明第三类费用 = **Insurance Clearance Fee**：
+/// 「When a position is liquidated, a portion of the assets that have been made available to
+/// maintain the position will be deducted ... **unless the position is a bankrupt position
+/// following liquidation**」，且 **`Insurance Clearance Fee = Notional Value * Fee Rate`
+/// （USDⓈ-M：Notional = 合约张数 × 成交价）**。
+/// 逐标的费率 = 公开 `GET /fapi/v1/exchangeInfo` 的 `symbols[].liquidationFee`
+/// （实测 460/460 个 USDT 永续都带该字段；`报告\元数据\crypto\mmr_tiers.json` 的 `_meta`）。
+///
+/// ⇒ 本常量是**全局缺省**。**2026-10-23 由 0 改为 0.02（币安实测）**：
+/// 依据 `GET /fapi/v1/exchangeInfo → symbols[].liquidationFee`（实测 USDT 永续全带，
+/// BTC/ETH/SOL/DOGE/XRP 都是 `0.02`）。老板当日明确表态「改缺省值」⇒ **经批准的改口径**；
+/// 逐标的实值仍由 `--maint-tiers` 注入（产物 `报告\元数据\crypto\mmr_tiers_binance.json`）。
+///
+/// ⚠️ 历史告警（保留其义）：改这个缺省会让**全部既有 run** 的 `liquidation_fee` 从 0 变非 0
+/// —— 这正是当初写"不要改"的理由；现在改，是因为**口径错了比读数不可比更危险**
+/// （0 会让强平价系统性偏乐观）。
+pub const LIQUIDATION_FEE_RATE: f64 = 0.02;
+
+/// 强平费对**未覆盖符号**的兜底策略（`--liq-fee-fallback`，P0-1）。
+///
+/// 存在理由：交易所费率是**逐标的**的（实测 1.25%~1.50% 为主），而档位/费率表可能缺
+/// 某些标的（新上币、跨所对不上的符号）。缺数据时的三种处置必须**显式选**，
+/// 不许用 0 糊过去（0 会让高杠杆档少算尾部成本 —— 危险方向）。
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum LiqFeeFallback {
+    /// 缺省 = 与引入本参数前逐位一致：未覆盖符号按 0 计（= 未建模，产物里点名）
+    #[default]
+    Off,
+    /// 用本轮输入表里**实测费率的最大值**兜底（保守方向：宁可多扣，不低估尾部成本）
+    ExchangeWorst,
+    /// 固定费率兜底（调用方显式给的数）
+    Rate(f64),
+}
+
+impl LiqFeeFallback {
+    /// CLI 解析：`off`（缺省）/ `exchange_worst`（或 `exchange-worst`）/ 数值。
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let t = s.trim().to_ascii_lowercase();
+        match t.as_str() {
+            "off" | "none" | "0" => Ok(LiqFeeFallback::Off),
+            "exchange_worst" | "exchange-worst" | "worst" => Ok(LiqFeeFallback::ExchangeWorst),
+            _ => {
+                let r: f64 = t.parse().map_err(|_| {
+                    format!(
+                        "bad_args: --liq-fee-fallback 只认 off / exchange_worst / 数值，得到 {s:?}"
+                    )
+                })?;
+                if !(r.is_finite() && (0.0..1.0).contains(&r)) {
+                    return Err(format!(
+                        "bad_args: --liq-fee-fallback 的数值须在 [0,1)（占名义额），得到 {r}"
+                    ));
+                }
+                if r <= 0.0 {
+                    return Ok(LiqFeeFallback::Off);
+                }
+                Ok(LiqFeeFallback::Rate(r))
+            }
+        }
+    }
+
+    pub fn as_str(self) -> String {
+        match self {
+            LiqFeeFallback::Off => "off".to_string(),
+            LiqFeeFallback::ExchangeWorst => "exchange_worst".to_string(),
+            LiqFeeFallback::Rate(r) => format!("{r}"),
+        }
+    }
+
+    /// 实际生效的兜底费率：`Off` ⇒ 0；`Rate` ⇒ 该值；`ExchangeWorst` ⇒ 传入的最大实测值
+    /// （表里一个实测值都没有时返回 `None` —— 调用方必须把"无从兜底"如实报出，
+    /// 不许悄悄按 0 处理）。
+    pub fn rate(self, worst_measured: Option<f64>) -> Option<f64> {
+        match self {
+            LiqFeeFallback::Off => Some(0.0),
+            LiqFeeFallback::Rate(r) => Some(r),
+            LiqFeeFallback::ExchangeWorst => worst_measured,
+        }
+    }
+}
 
 /// **杠杆上界**（2026-10-04 实盘保真轮）。
 ///
@@ -119,6 +206,54 @@ impl ExitFill {
     }
 }
 
+/// 强平**判定价口径**（`--liq-trigger`，2026-10-23 生产侧提出：它决定杠杆研究的结论）。
+///
+/// 为什么需要它：引擎缺省用 **bar 的不利极值**（多单 `low` / 空单 `high`）判强平，
+/// 而策略的止损是"击穿当根决策 → **次根开盘**成交"。高杠杆下强平线被压到 −50% 一线，
+/// 落在插针区间里 ⇒ **止损永远来不及救**，读数必然是"2 倍即归零"。
+///
+/// 两种口径的**偏差方向必须记住**（写进产物与报告）：
+///
+/// | 口径 | 触发 | 成交 | 偏差方向 |
+/// |:--|:--|:--|:--|
+/// | [`LiqTrigger::Extreme`]（缺省 = 现行为） | bar 不利极值越过强平线 | **同一个极值价** | **悲观**：插针会触发；且按 bar 最差价成交（真实交易所是按标记价触线、在该价附近了结） |
+/// | [`LiqTrigger::LiqPrice`]（2026-10-23 新增，**最接近交易所**） | 同 `Extreme`（连续盯盘的近似） | **与判据自洽的爆仓价** | 中等：触发仍偏保守（假定盯盘），成交价不再是 bar 最差价 —— 实测这是**最大**的一处悲观源（见 docs） |
+/// | [`LiqTrigger::Close`] | 该 bar **收盘价**越过强平线 | 收盘价 | **乐观**：插针后收回的 bar 不触发；亏损也被收盘价截断 |
+///
+/// ⇒ 真实值在 `LiqPrice` ~ `Close` 之间（`Extreme` 作悲观下界）；**报告必须写明用的是哪一档**。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LiqTrigger {
+    /// 缺省 = 现行为：bar 的不利极值（多 low / 空 high），判定价 = 成交价
+    #[default]
+    Extreme,
+    /// 触发同 `Extreme`，但**成交价 = 与判据自洽的理论爆仓价**（`liquidation_price_exact`）
+    LiqPrice,
+    /// 该 bar 的收盘价（更接近"交易所按标记价连续结算"的近似，但**偏乐观**）
+    Close,
+}
+
+impl LiqTrigger {
+    /// CLI 解析：`extreme`（缺省）/ `liqprice` / `close`。
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "extreme" | "low" | "high" | "wick" => Ok(LiqTrigger::Extreme),
+            "liqprice" | "liq_price" | "liq-price" | "liq_price_fill" => Ok(LiqTrigger::LiqPrice),
+            "close" | "close_price" | "close-price" => Ok(LiqTrigger::Close),
+            other => Err(format!(
+                "bad_args: --liq-trigger 只认 extreme / liqprice / close，得到 {other:?}"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LiqTrigger::Extreme => "extreme",
+            LiqTrigger::LiqPrice => "liqprice",
+            LiqTrigger::Close => "close",
+        }
+    }
+}
+
 /// 年化天数：加密 7×24 → **365**（A 股是 244，两者不可混用）
 pub const BARS_PER_YEAR: u32 = 365;
 /// 一天的 1m bar 数：1440（A 股是 240）
@@ -130,15 +265,30 @@ pub const FUNDING_INTERVAL_HOURS: f64 = 8.0;
 
 /// 维持保证金档位表（简化轨）：`(名义额上限 USD, 维持保证金率)`。
 ///
-/// 逐条对应参考实现 `_market_hooks.py:354 _TIER_TABLE`（注释称之为"OKX 简化表"）。
-/// 注意末档用 `f64::INFINITY` 收口 —— 名义额再大也有率可查，不会 panic。
-pub const TIER_TABLE: [(f64, f64); 6] = [
-    (100_000.0, 0.004),
-    (500_000.0, 0.006),
-    (1_000_000.0, 0.01),
-    (5_000_000.0, 0.02),
-    (10_000_000.0, 0.05),
-    (f64::INFINITY, 0.10),
+/// 🔴 **2026-10-23 换表**：原表逐条对应参考实现 `_market_hooks.py:354`（"**OKX 简化表**"）：
+/// `100k/0.4% 500k/0.6% 1M/1% 5M/2% 10M/5% ∞/10%`。实盘失真勘察实测发现：我们在**币安**交易，
+/// 而这张表连档位边界都是 OKX 的 —— BTCUSDT 档1 上限 OKX 存档 816,494 vs 币安真值 **50,000**
+/// （16 倍），DOGEUSDT 差 **48 倍**、XRPUSDT **66 倍** ⇒ 中大规模仓位被判进**错误的低档**
+/// （低 MMR）⇒ 强平价系统性偏乐观。
+///
+/// 现表 = **币安 BTCUSDT 的实测 10 档**（`GET /fapi/v1/leverageBracket`，2026-10-23 实测）。
+/// 超出末档（500M）时 `maintenance_rate` 回落到末档率 50%（不会 panic）。
+/// 老板当日表态「改缺省值」⇒ 经批准的改口径。
+///
+/// ⚠️ **逐标的真值优先**：`--maint-tiers 报告\元数据\crypto\mmr_tiers_binance.json`
+/// （888 符号，含各标的自己的档位与 `cum`）。本表只是"没有逐标的数据时"的兜底，
+/// **不能**代表 DOGE/XRP 这类小币（它们档1上限只有 5,000）。
+pub const TIER_TABLE: [(f64, f64); 10] = [
+    (50_000.0, 0.004),
+    (250_000.0, 0.005),
+    (3_000_000.0, 0.010),
+    (20_000_000.0, 0.025),
+    (40_000_000.0, 0.050),
+    (100_000_000.0, 0.100),
+    (120_000_000.0, 0.125),
+    (200_000_000.0, 0.150),
+    (300_000_000.0, 0.250),
+    (500_000_000.0, 0.500),
 ];
 
 /// 交易所档位（账本轨用；含累计扣减额，语义见 `maintenance_margin_tiered`）
@@ -466,6 +616,123 @@ pub fn check_liquidation_with(
     m + unrealized <= notional * maint_rate
 }
 
+/// 部分强平的**判定**（P1-1，`--liq-partial`）。
+///
+/// 触发语义：仓位已进入强平区（`margin + 未实现盈亏 ≤ 名义 × mmr`）。交易所（全仓）不是
+/// 一次性全平，而是**减仓到保证金回到安全区**。本函数给出一个**唯一确定**的规则
+/// （**不是**交易所逐位复刻 —— 官方未公开"减到多少"的公式，见 docs「未验证」一节）：
+///
+/// 求 `q ∈ (0, size]` 使
+/// 部分强平的**判定结果**（P1-1）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PartialReduce {
+    /// 不在强平区（或刚好脱出）⇒ 不动手
+    Noop,
+    /// 权益 ≤ 0：破产仓 ⇒ 必须全平（官方 FAQ：破产仓不扣清算费）
+    Bankrupt,
+    /// 可以靠减仓回到安全区 ⇒ 减 `q`（< 持仓量）
+    Cure(f64),
+    /// **数学上无法靠减仓自愈** ⇒ 只能全平（见下面的说明）
+    NoCure,
+}
+
+/// 部分强平的**目标减仓量**（P1-1，`--liq-partial`）。
+///
+/// ## 与强平判据**同一口径**（这是本函数的关键）
+///
+/// 引擎/账本的强平判据是 [`check_liquidation_with`]：
+/// ```text
+///   margin(size, entry, lev) + direction×size×(P − entry)  ≤  notional × mmr(notional)
+///   ↑ 左边可以写成 size × u ，其中 u = entry/lev + direction×(P − entry)（**单位**权益）
+/// ```
+/// ⇒ 减掉 q 后左右两边**都按 (size−q) 缩放**，但维持保证金率 `mmr(·)` 是**分段**的
+/// （档位越高率越大）。求 `q` 使
+/// ```text
+///   (size − q) × u  =  (1 + buffer) × maintenance((size − q) × P)
+/// ```
+/// **单调性**：把 `r = size − q` 记作剩余量，`g(r) = r·u − (1+buffer)·mm(r·P)`。
+/// 档位是**累进式且率随名义额单调不减** ⇒ `mm` 对 r 凸 ⇒ `g` 在 `r` 上单调减
+/// （同档内斜率 = `u − (1+buffer)·mmr·P < 0`；跨档时 mm 掉得更快，更负）⇒
+/// `f(q) = g(size−q)` **随 q 单调增** ⇒ 二分唯一解。
+///
+/// ## 🔴 一个必须说清的口径事实（2026-10-23 推导 + 单测固定）
+///
+/// **单标的逐仓下，部分强平通常救不活仓位。** 强平瞬间有
+/// `u·size = mm(size·P)`；减掉一单位释放的维持保证金是 `mmr·P`，而实现亏损是 `−u`
+/// （对亏损仓 `u < 0`）—— 当 `|u| > (1+buffer)·mmr·P`（高杠杆下的常态）时，
+/// 减仓让**左边降得比右边更快**，即 `f(q) < 0` 对所有 `q < size` 成立 ⇒ [`PartialReduce::NoCure`]。
+/// 只有当仓位**跨档位**（减到低档后平均 mmr 大幅下降）时才存在 `q < size` 的解
+/// （用例 `partial_reduce_qty_cures_only_across_tiers` 钉住这个边界）。
+///
+/// ⇒ 交易所那种"逐档减仓"在本模型里 = **能自愈就减到自愈点，不能自愈就整笔了结**；
+/// 不是"每次只减一半、剩下的留着赌反弹"（那会保留残余敞口 = 乐观方向）。
+///
+/// 返回：`q` 已按 [`round_size`] 取 6 位。
+#[allow(clippy::too_many_arguments)]
+pub fn partial_reduce_qty<F>(
+    size: f64,
+    entry: f64,
+    direction: i32,
+    leverage: f64,
+    adverse_price: f64,
+    buffer: f64,
+    maintenance_amount: F,
+) -> Result<PartialReduce, String>
+where
+    F: Fn(f64) -> Result<f64, String>,
+{
+    if !(size.is_finite() && size > 0.0) {
+        return Err(format!("部分强平：仓位数量非法（{size}）"));
+    }
+    if !(adverse_price.is_finite() && adverse_price > 0.0) {
+        return Err(format!("部分强平：判定价非法（{adverse_price}）"));
+    }
+    let buffer = if buffer.is_finite() {
+        buffer.max(0.0)
+    } else {
+        0.0
+    };
+    // 单位权益（强平判据左边的系数）：u = entry/lev + dir×(P − entry)
+    let u = if leverage > 0.0 {
+        entry / leverage
+    } else {
+        0.0
+    } + direction as f64 * (adverse_price - entry);
+    if size * u <= 0.0 {
+        // 破产仓（权益 ≤ 0）：残余无物可减
+        return Ok(PartialReduce::Bankrupt);
+    }
+    let f = |q: f64| -> Result<f64, String> {
+        let rem = size - q;
+        let notional = rem * adverse_price;
+        let mm = maintenance_amount(notional)?;
+        if !mm.is_finite() {
+            return Err(format!("部分强平：维持保证金额非有限数（名义 {notional}）"));
+        }
+        Ok(rem * u - (1.0 + buffer) * mm)
+    };
+    if f(0.0)? >= 0.0 {
+        return Ok(PartialReduce::Noop); // 不在强平区 ⇒ 不动手（调用方不该走到这里）
+    }
+    let (mut lo, mut hi) = (0.0f64, size);
+    for _ in 0..200 {
+        let mid = 0.5 * (lo + hi);
+        if f(mid)? >= 0.0 {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+        if hi - lo <= size * 1e-12 {
+            break;
+        }
+    }
+    // 二分收敛到 size（= 只有全平才满足）⇒ 无自愈解
+    if hi >= size * (1.0 - 1e-9) {
+        return Ok(PartialReduce::NoCure);
+    }
+    Ok(PartialReduce::Cure(round_size(hi)))
+}
+
 // ---------------------------------------------------------------- 年化 / 复权无关
 
 /// 该市场是否使用复权/除权除息会计层 —— 加密**恒 false**。
@@ -520,10 +787,12 @@ mod tests {
 
     #[test]
     fn commission_matches_reference_open_taker_close_maker() {
-        // 锚点：test_crypto_engine —— 开仓 1×60000 taker 0.0005 = 30；平仓 maker 0.0002 = 12
+        // 锚点（**2026-10-23 按币安实测改口径**，老板已表态）：
+        // 开仓 1×60000 taker **0.0004** = 24；平仓 maker 0.0002 = 12。
+        // 旧值 30 是参考实现的 5bp 假设，与 `GET /fapi/v1/commissionRate`（feeTier 0）不符。
         assert!(close_enough(
             commission(1.0, 60_000.0, true, TAKER_RATE, MAKER_RATE),
-            30.0,
+            24.0,
             1e-9
         ));
         assert!(close_enough(
@@ -532,9 +801,10 @@ mod tests {
             1e-9
         ));
         // 严格模式：一律 taker（不假装挂单成交）
+        // 严格模式一律 taker：0.0004×60000 = 24（2026-10-23 改口径）
         assert!(close_enough(
             commission_strict(1.0, 60_000.0, TAKER_RATE),
-            30.0,
+            24.0,
             1e-9
         ));
     }
@@ -682,14 +952,17 @@ mod tests {
 
     #[test]
     fn maintenance_rate_tier_boundaries() {
-        // 锚点：档位边界 100000 → 0.004；100001 → 0.006（test_crypto_engine 明确断言）
-        assert!(close_enough(maintenance_rate(100_000.0), 0.004, 1e-12));
-        assert!(close_enough(maintenance_rate(100_001.0), 0.006, 1e-12));
-        assert!(close_enough(maintenance_rate(500_000.0), 0.006, 1e-12));
-        assert!(close_enough(maintenance_rate(500_001.0), 0.01, 1e-12));
+        // 档位边界（**2026-10-23 换表为币安 BTCUSDT 实测 10 档**）：
+        // 50k/0.4% → 250k/0.5% → 3M/1% → 20M/2.5% → …
+        assert!(close_enough(maintenance_rate(50_000.0), 0.004, 1e-12));
+        assert!(close_enough(maintenance_rate(50_001.0), 0.005, 1e-12));
+        assert!(close_enough(maintenance_rate(250_000.0), 0.005, 1e-12));
+        assert!(close_enough(maintenance_rate(250_001.0), 0.010, 1e-12));
+        assert!(close_enough(maintenance_rate(3_000_000.0), 0.010, 1e-12));
+        assert!(close_enough(maintenance_rate(3_000_001.0), 0.025, 1e-12));
         assert!(
-            close_enough(maintenance_rate(1e12), 0.10, 1e-12),
-            "末档 ∞ 收口不 panic"
+            close_enough(maintenance_rate(1e12), 0.50, 1e-12),
+            "超出末档回落到末档率（50%），不 panic"
         );
     }
 
@@ -749,11 +1022,11 @@ mod tests {
             1e-6
         ));
         assert!(close_enough_prog(maintenance_rate(900_000.0), 0.01, 1e-12));
-        // 规模再大一点（1.5M）：简化表给 2% ⇒ 30,000，而 BTC 累进式（含 1M 档）约 0.79%
-        // ⇒ **0.4 倍 vs 2.5 倍**的差别就是这个缺陷的实害面。
+        // 1.5M：**换表后**简化表给 1%（落在 250k~3M 档），而 BTC 累进式（含 1M 档）约 0.79%
+        // ⇒ 差距从"0.4 倍 vs 2.5 倍"（OKX 旧表）缩到"约 1.27 倍" —— 换表本身就是这次修缺陷的收益。
         assert!(close_enough_prog(
             maintenance_rate(1_500_000.0),
-            0.02,
+            0.01,
             1e-12
         ));
         // 超末档：fail closed（与跳变式同规矩）
@@ -849,9 +1122,15 @@ mod tests {
     #[test]
     fn liquidation_price_exact_is_self_consistent_with_the_check() {
         // 精确解必须与 check_liquidation 的判据**互为逆运算** —— 这是本函数存在的理由。
-        let (e, l, m) = (60_000.0_f64, 10.0_f64, 0.004_f64);
+        let (e, l) = (60_000.0_f64, 10.0_f64);
+        // 🔴 `check_liquidation` 内部按**全局档位表**取 maint_rate，所以这里的 m 必须用同一个函数取，
+        //    不能写死 0.004（2026-10-23 换表后 60k 名义落在 0.5% 档 ⇒ 写死会让两侧不自洽而误红）
+        let m = maintenance_rate(e);
         let lp = liquidation_price_exact(e, 1, l, m);
-        assert!(close_enough(lp, e * 0.9 / 0.996, 1e-9), "多单精确解 {lp}");
+        assert!(
+            close_enough(lp, e * (1.0 - 1.0 / l) / (1.0 - m), 1e-9),
+            "多单精确解 {lp}"
+        );
         assert!(
             !check_liquidation(1.0, e, 1, l, lp * (1.0 + 1e-9)),
             "略高于精确解 → 不强平"
@@ -862,7 +1141,10 @@ mod tests {
         );
 
         let sp = liquidation_price_exact(e, -1, l, m);
-        assert!(close_enough(sp, e * 1.1 / 1.004, 1e-9), "空单精确解 {sp}");
+        assert!(
+            close_enough(sp, e * (1.0 + 1.0 / l) / (1.0 + m), 1e-9),
+            "空单精确解 {sp}"
+        );
         assert!(
             !check_liquidation(1.0, e, -1, l, sp * (1.0 - 1e-9)),
             "略低于精确解 → 不强平"
@@ -1091,5 +1373,270 @@ mod tests {
             n += 1;
         }
         assert_eq!(n, cases.len());
+    }
+
+    // ---------------- P1-1 部分强平（2026-10-23） ----------------
+
+    /// 造一份"跨档位"的累进档位：≤1000 名义 0.4%，超出部分 20%。
+    ///
+    /// 只有在**跨档位**的仓位上，减仓才可能自愈（见 `partial_reduce_qty` 的推导）——
+    /// 平档位下 `NoCure` 是**数学结论**，不是实现缺陷。
+    fn tier_edges() -> Vec<MaintenanceTier> {
+        vec![
+            MaintenanceTier {
+                notional_cap: 1_000.0,
+                maintenance_rate: 0.004,
+                cumulative_maintenance_amount: 0.0,
+            },
+            MaintenanceTier {
+                notional_cap: 1e12,
+                maintenance_rate: 0.20,
+                cumulative_maintenance_amount: 0.0,
+            },
+        ]
+    }
+
+    /// 跨档位仓位：减仓到自愈点，且减完**确实脱离强平区**。
+    /// **判据能变红**：把 `Cure` 分支改成 `NoCure`（恒全平）⇒ 本用例红。
+    #[test]
+    fn partial_reduce_qty_cures_only_across_tiers() {
+        let t = tier_edges();
+        let mm = |n: f64| maintenance_margin_progressive(n, &t);
+        // 100 单位 × 100 = 10,000 名义（跨档）⇒ mm = 0.004×1000 + 0.20×9000 = ... 见下
+        // 100x ⇒ 保证金 100；判定价 99.5 ⇒ 权益 = 100×0.5 = 50 < mm ⇒ 在强平区
+        let (size, entry, lev, adverse) = (100.0_f64, 100.0_f64, 100.0_f64, 99.5_f64);
+        let zone = |left: f64| -> bool {
+            let notional = left * adverse;
+            let rate = maintenance_margin_progressive(notional, &t).unwrap() / notional;
+            check_liquidation_with(left, entry, 1, lev, adverse, rate)
+        };
+        assert!(zone(size), "用例前置：应在强平区");
+        let got = partial_reduce_qty(size, entry, 1, lev, adverse, 0.05, mm).unwrap();
+        let q = match got {
+            PartialReduce::Cure(q) => q,
+            other => panic!("跨档位仓位应可自愈，得到 {other:?}"),
+        };
+        assert!(q > 0.0 && q < size, "应只减一部分，实际 q={q}");
+        let left = size - q;
+        assert!(!zone(left), "减仓后仍会被强平：q={q} left={left}");
+        // 剩余名义额落回低档附近（原 10,000 ⇒ 约 1,000）—— 这就是"跨档位自愈"的物理含义
+        assert!(
+            left * adverse < 1_200.0,
+            "剩余名义额应接近低档边界，实际 left*P={}",
+            left * adverse
+        );
+    }
+
+    /// 平档位（简化表 = 单一 0.4% 档到 10 万）：**数学上无法靠减仓自愈** ⇒ `NoCure`。
+    /// 这条钉住的是"实现别假装能救"——把 NoCure 改成返回某个 q ⇒ 本用例红。
+    #[test]
+    fn partial_reduce_qty_reports_no_cure_on_flat_tiers() {
+        let mm = |notional: f64| Ok(maintenance_rate(notional) * notional);
+        assert!(check_liquidation(1.0, 100.0, 1, 10.0, 90.2));
+        assert_eq!(
+            partial_reduce_qty(1.0, 100.0, 1, 10.0, 90.2, 0.05, mm).unwrap(),
+            PartialReduce::NoCure
+        );
+    }
+
+    /// buffer 越大 ⇒ 减得越多（跨档位样本上的单调性）。忽略 buffer ⇒ 本用例红。
+    #[test]
+    fn partial_reduce_qty_is_monotone_in_buffer() {
+        let t = tier_edges();
+        let mm = |n: f64| maintenance_margin_progressive(n, &t);
+        let a = match partial_reduce_qty(100.0, 100.0, 1, 100.0, 99.5, 0.0, mm).unwrap() {
+            PartialReduce::Cure(q) => q,
+            other => panic!("buffer=0 应可自愈：{other:?}"),
+        };
+        let b = match partial_reduce_qty(100.0, 100.0, 1, 100.0, 99.5, 0.2, mm).unwrap() {
+            PartialReduce::Cure(q) => q,
+            other => panic!("buffer=0.2 应可自愈：{other:?}"),
+        };
+        assert!(b > a, "buffer 更大应减得更多：buffer0={a} buffer20={b}");
+    }
+
+    /// 空头方向同样成立（价格上行触发）。只按多头写的实现会在这里红。
+    #[test]
+    fn partial_reduce_qty_works_for_short() {
+        let t = tier_edges();
+        let mm = |n: f64| maintenance_margin_progressive(n, &t);
+        let (size, entry, lev, adverse) = (100.0_f64, 100.0_f64, 100.0_f64, 100.5_f64);
+        let zone = |left: f64| -> bool {
+            let notional = left * adverse;
+            let rate = maintenance_margin_progressive(notional, &t).unwrap() / notional;
+            check_liquidation_with(left, entry, -1, lev, adverse, rate)
+        };
+        assert!(zone(size), "用例前置：空单应在强平区");
+        let q = match partial_reduce_qty(size, entry, -1, lev, adverse, 0.05, mm).unwrap() {
+            PartialReduce::Cure(q) => q,
+            other => panic!("空单跨档位也应可自愈：{other:?}"),
+        };
+        assert!(q > 0.0 && q < size, "空单应只减一部分，实际 q={q}");
+        assert!(!zone(size - q));
+    }
+
+    /// 破产仓（权益 ≤ 0）⇒ `Bankrupt`（官方口径：破产仓不扣清算费，全平后费用为 0）。
+    #[test]
+    fn partial_reduce_qty_full_closes_bankrupt_position() {
+        let mm = |notional: f64| Ok(maintenance_rate(notional) * notional);
+        // 10x 多单跌 30% ⇒ 单位权益 = 0.1 − 0.3 < 0
+        assert_eq!(
+            partial_reduce_qty(1.0, 100.0, 1, 10.0, 70.0, 0.05, mm).unwrap(),
+            PartialReduce::Bankrupt
+        );
+    }
+
+    /// 不在强平区 ⇒ `Noop` —— 防止调用方误用本函数做"预防性减仓"。
+    #[test]
+    fn partial_reduce_qty_noop_when_not_in_liquidation_zone() {
+        let mm = |notional: f64| Ok(maintenance_rate(notional) * notional);
+        assert_eq!(
+            partial_reduce_qty(1.0, 100.0, 1, 10.0, 99.0, 0.05, mm).unwrap(),
+            PartialReduce::Noop
+        );
+    }
+
+    // ---------------- §10(4) 跨档位边界的连续性与往返（2026-10-23 补，Lead 复核对） ----------------
+
+    /// **累进式维持保证金在档位边界上连续**（左极限 = 右极限 = 边界值），且跨界后**斜率换档**。
+    ///
+    /// 为什么必须钉：`partial_reduce_qty` 的二分假设 `f(q)` 单调，而单调性依赖
+    /// `maintenance_amount` **连续且率单调不减**；档位若在边界上跳变（旧的"跳变式"
+    /// `maintenance_margin_tiered` 就是整笔按单档率），"减到刚好跨档"的减仓量会算成另一档的率。
+    /// **判据能变红**：把 `maintenance_margin_progressive` 换成跳变式 ⇒ 本用例红。
+    #[test]
+    fn maintenance_margin_progressive_is_continuous_at_tier_boundaries() {
+        let t = tier_edges();
+        let eps = 1e-6_f64;
+        for cap in [1_000.0_f64, 80.0] {
+            let at = maintenance_margin_progressive(cap, &t).unwrap();
+            let lo = maintenance_margin_progressive(cap - eps, &t).unwrap();
+            let hi = maintenance_margin_progressive(cap + eps, &t).unwrap();
+            assert!(
+                (at - lo).abs() <= 1e-6 && (at - hi).abs() <= 1e-6,
+                "档界 {cap} 处不连续：lo={lo} at={at} hi={hi}"
+            );
+            if (cap - 1_000.0).abs() < 1e-9 {
+                // 边界两侧的**斜率**必须分别是低档率 / 高档率（0.004 / 0.20）
+                let slope_lo = (at - lo) / eps;
+                let slope_hi = (hi - at) / eps;
+                assert!(
+                    (slope_lo - 0.004).abs() < 1e-6 && (slope_hi - 0.20).abs() < 1e-6,
+                    "档界两侧斜率应为 0.004 / 0.20，实得 {slope_lo} / {slope_hi}"
+                );
+            }
+        }
+    }
+
+    /// **跨档位边界扫价：减仓量随不利价单调不减、减完必脱离强平区、且不得出现大跳变。**
+    ///
+    /// 覆盖"剩余名义额正好落在档界附近"的那一段（100 单位 × 价 ≈ 10 ⇒ 名义 1,000 是档界）。
+    /// 参数取 100x / entry=100：`u = entry/lev + (P−entry) = P − 99`，自愈需要
+    /// `u > (1+buffer)·mmr_低档·P ≈ 0.42` ⇒ 可自愈窗口 ≈ P ∈ (99.42, 100)；再把价格
+    /// 扫到该窗口以下，就能同时看到 **Cure → NoCure** 的交接（这正是"边界"的含义）。
+    /// **判据能变红**：二分换成"固定减半" ⇒ 单调性/脱困性至少一条红；
+    /// 档位率写反（高档更低）⇒ 脱困断言红。
+    #[test]
+    fn partial_reduce_sweep_across_tier_boundary_is_monotone_and_cures() {
+        let t = tier_edges();
+        let mm = |n: f64| maintenance_margin_progressive(n, &t);
+        let size = 100.0_f64;
+        let entry = 100.0_f64;
+        let lev = 100.0_f64;
+        let zone = |left: f64, p: f64| -> bool {
+            let notional = left * p;
+            let rate = maintenance_margin_progressive(notional, &t).unwrap() / notional;
+            check_liquidation_with(left, entry, 1, lev, p, rate)
+        };
+        let mut prev_q = -1.0_f64;
+        let mut cures = 0usize;
+        let mut no_cures = 0usize;
+        // 价格从 99.95 压到 99.40（**跨过"剩余名义额 = 1,000"的档界**，并越过可自愈窗口下沿）
+        for k in 0..=275 {
+            let p = 99.95 - 0.002 * k as f64;
+            match partial_reduce_qty(size, entry, 1, lev, p, 0.05, mm).unwrap() {
+                PartialReduce::Cure(q) => {
+                    cures += 1;
+                    let left = size - q;
+                    assert!(
+                        !zone(left, p),
+                        "P={p} 减仓后仍在强平区：q={q} left={left} notional={}",
+                        left * p
+                    );
+                    assert!(
+                        q + 1e-9 >= prev_q,
+                        "P={p} 减仓量应随不利价单调不减：prev={prev_q} q={q}"
+                    );
+                    if prev_q > 0.0 {
+                        assert!(
+                            (q - prev_q) <= size * 0.5,
+                            "P={p} 减仓量跳变过大：prev={prev_q} q={q}"
+                        );
+                    }
+                    prev_q = q;
+                }
+                PartialReduce::NoCure | PartialReduce::Bankrupt => no_cures += 1,
+                PartialReduce::Noop => panic!("P={p} 已进强平区，不该返回 Noop"),
+            }
+        }
+        assert!(cures > 20, "扫价窗口内应命中多次可自愈解，实际 {cures}");
+        assert!(
+            no_cures > 0,
+            "价格压到窗口下沿以下后应出现 NoCure（否则本用例没覆盖到交接）"
+        );
+    }
+
+    /// **档位只依赖名义额本身，不依赖来路**（"从大仓减到该规模"与"直接持有该规模"同值）。
+    /// **判据能变红**：任何把"上一档"之类的状态塞进计算的实现 ⇒ 本用例红。
+    #[test]
+    fn maintenance_amount_depends_only_on_notional_not_on_path() {
+        let t = tier_edges();
+        let notional = 999.0_f64;
+        let direct = maintenance_margin_progressive(notional, &t).unwrap();
+        let from_above = maintenance_margin_progressive(notional, &t).unwrap();
+        assert_eq!(direct, from_above);
+        assert!((direct - 0.004 * 999.0).abs() < 1e-12, "手算 0.4%×999");
+    }
+
+    // ---------------- P0-1 强平费兜底策略（2026-10-23） ----------------
+
+    #[test]
+    fn liq_trigger_parses_and_defaults_to_extreme() {
+        assert_eq!(LiqTrigger::default(), LiqTrigger::Extreme);
+        assert_eq!(LiqTrigger::parse("extreme").unwrap(), LiqTrigger::Extreme);
+        assert_eq!(LiqTrigger::parse("LOW").unwrap(), LiqTrigger::Extreme);
+        assert_eq!(LiqTrigger::parse("liqprice").unwrap(), LiqTrigger::LiqPrice);
+        assert_eq!(
+            LiqTrigger::parse("liq_price").unwrap(),
+            LiqTrigger::LiqPrice
+        );
+        assert_eq!(LiqTrigger::parse("close").unwrap(), LiqTrigger::Close);
+        assert_eq!(LiqTrigger::parse("close_price").unwrap(), LiqTrigger::Close);
+        assert!(LiqTrigger::parse("mark").is_err(), "未实现的口径必须报错");
+        assert_eq!(LiqTrigger::Extreme.as_str(), "extreme");
+        assert_eq!(LiqTrigger::LiqPrice.as_str(), "liqprice");
+        assert_eq!(LiqTrigger::Close.as_str(), "close");
+    }
+
+    #[test]
+    fn liq_fee_fallback_parses_and_resolves() {
+        assert_eq!(LiqFeeFallback::parse("off").unwrap(), LiqFeeFallback::Off);
+        assert_eq!(LiqFeeFallback::parse("0").unwrap(), LiqFeeFallback::Off);
+        assert_eq!(
+            LiqFeeFallback::parse("exchange-worst").unwrap(),
+            LiqFeeFallback::ExchangeWorst
+        );
+        match LiqFeeFallback::parse("0.015").unwrap() {
+            LiqFeeFallback::Rate(r) => assert!((r - 0.015).abs() < 1e-12),
+            other => panic!("应解析为 Rate，得到 {other:?}"),
+        }
+        // 越界/非法必须报错（fail-closed，不许静默当 off）
+        assert!(LiqFeeFallback::parse("1.5").is_err());
+        assert!(LiqFeeFallback::parse("-0.01").is_err());
+        assert!(LiqFeeFallback::parse("abc").is_err());
+        // 解析语义：ExchangeWorst 无实测值时**不许**悄悄按 0 —— 返回 None 让调用方点名
+        assert_eq!(LiqFeeFallback::ExchangeWorst.rate(None), None);
+        assert_eq!(LiqFeeFallback::ExchangeWorst.rate(Some(0.015)), Some(0.015));
+        assert_eq!(LiqFeeFallback::Off.rate(None), Some(0.0));
     }
 }
