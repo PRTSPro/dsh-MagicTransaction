@@ -457,6 +457,34 @@ def _read_last_full_run(path=None) -> dict:
             "events_written": r.get("events_written")}
 
 
+#: 「事件带实质调整」的判定 —— **不再只看"字段非零"**（2026-10-23 修假阳）。
+#:
+#: 机理（实测 `300215.SZ@20261023`）：A 股报价精度 = 0.01 元，而除权参考价按**交易所口径
+#: 保留 2 位小数**（`复权因子xdxr.py:461` 的 `round(ex_ref, 2)`）。当前收是整分（必为 0.01
+#: 的整数倍）而**每股派息 < 0.005 元**时，`round(P - div, 2) == P` ⇒ 参考价根本没变
+#: ⇒ 复权因子"纹丝不动"是**正确行为**，不是"除权未被处理"。
+#: 实例：300215.SZ 派 0.0035 元 @ 前收 6.01 → 6.0065 → round 回 6.01（因子 18.8482 不变）。
+#: ⇒ 反向判据必须排除这一类，否则每个"派息不足半分钱"的日子都会假红，且红得莫名其妙。
+#: ⚠️ 这是**修正判据逻辑**（原判据少了一个维度），**不是放宽阈值**：
+#:    · `RECONCILE_MIN_STEP`（0.05%）一个字没动；
+#:    · 被排除的每一起都进 `zero_adjust_events` 桶**显式打印**（不静默吞掉）；
+#:    · 送股/转增/配股一律仍算"实质调整"（它们必然改参考价，与小数无关）。
+_MATERIAL_MIN_DIV = 0.005       # 元/股；低于它 ⇒ 2 位小数圆整后参考价不变
+
+
+def _material_adjust(div, send, pei) -> bool:
+    """事件是否**必然**产生价格跳变（= 该不该进"反向"判据）。"""
+    try:
+        d = float(div or 0.0)
+        s = float(send or 0.0)
+        p = float(pei or 0.0)
+    except (TypeError, ValueError):
+        return True                     # 读不懂 ⇒ 宁可判红（fail-loud），不静默放过
+    if s > 0 or p > 0:                  # 送股/转增/配股：必然改参考价
+        return True
+    return d >= _MATERIAL_MIN_DIV
+
+
 def judge_reconcile(day_rows: list, reverse: list, ledger: dict, *,
                     min_step: float, window: list, scope: str) -> dict:
     """**纯函数**判读（不连库、不读盘）：窗口内零容忍，逐条点名。
@@ -548,7 +576,7 @@ def xdxr_reconcile(*, days: int = RECONCILE_DAYS, min_step: float = RECONCILE_MI
           FROM raw_adj_factor WHERE trade_date >= ?
         WINDOW w AS (PARTITION BY ts_code ORDER BY trade_date))
       SELECT e.ts_code, e.ex_date, f.adj_factor / f.pf AS ratio,
-             (e.div_per_share > 0 OR e.send_per_share > 0 OR e.pei_per_share > 0) AS material
+             e.div_per_share, e.send_per_share, e.pei_per_share
         FROM (SELECT * FROM ev WHERE ex_date >= ? AND ex_date <= ?) e
         JOIN f ON f.ts_code = e.ts_code AND f.trade_date = e.ex_date
        WHERE f.pf > 0
@@ -570,14 +598,15 @@ def xdxr_reconcile(*, days: int = RECONCILE_DAYS, min_step: float = RECONCILE_MI
                 {"ts_code": code, "date": d, "factor_ratio": round(float(ratio), 6)})
     day_rows = [per_day[d] for d in sorted(per_day)]
     reverse, zero_ev = [], []
-    for c, d, r, material in rev:
+    for c, d, r, _div, _send, _pei in rev:
         item = {"ts_code": c, "date": str(d), "factor_ratio": round(float(r), 6),
                 "bj": str(c).endswith(".BJ")}
-        (reverse if material else zero_ev).append(item)
+        (reverse if _material_adjust(_div, _send, _pei) else zero_ev).append(item)
     out = judge_reconcile(day_rows, reverse, _read_last_full_run(),
                           min_step=min_step, window=window,
                           scope="all" if all_history else f"recent:{days}")
-    out["zero_adjust_events"] = zero_ev                   # 全零事件（本就不该跳）—— 只报不判
+    #: 「本就不该跳」桶（只报不判）：事件三项皆 0，**或**每股派息小到被 2 位小数圆整吃掉。
+    out["zero_adjust_events"] = zero_ev
     return out
 
 
@@ -747,6 +776,17 @@ def _self_test() -> int:
         d["ok"] and len(d["reverse_bj"]) == 1 and "北交所反向项 1 起" in d["bj_note"],
         d["bj_note"][:60])
 
+    # ★4b（2026-10-23 修假阳的回归）：每股派息 < 0.005 元在整分价上被 2 位小数圆整吃掉
+    #      ⇒ 参考价不变 ⇒ 因子不跳是**正确行为**，不许再判"除权未被处理"。
+    #      实例 300215.SZ@20261023（派 0.0035 @ 前收 6.01 → 6.0065 → 6.01）。
+    chk("★4b 实质调整判定：派息 < 0.005 元不算实质调整；≥0.005 或带送/配 ⇒ 仍算",
+        _material_adjust(0.0035, 0, 0) is False
+        and _material_adjust(0.005, 0, 0) is True
+        and _material_adjust(0.0100, 0, 0) is True
+        and _material_adjust(0.0, 0.4, 0.0) is True
+        and _material_adjust(0.0, 0.0, 3.0) is True,
+        (_material_adjust(0.0035, 0, 0), _material_adjust(0.005, 0, 0)))
+
     d = judge_reconcile(good_days, [], {**_L0, "rc": 1, "failed": 3,
                                         "failed_codes": ["600000.SH"]},
                         min_step=0.0005, window=["20261012", "20261013"], scope="recent:10")
@@ -805,7 +845,8 @@ def _print_reconcile(d: dict) -> None:
     if d["bj_note"]:
         print("    · " + d["bj_note"])
     if d.get("zero_adjust_events"):
-        print(f"    · 全零事件（分红/送转/配股三项皆 0 ⇒ 本就不该跳变，只报不判）"
+        print(f"    · 无实质调整事件（三项皆 0，**或**每股派息 < {_MATERIAL_MIN_DIV} 元被 2 位小数"
+              f"圆整吃掉 ⇒ 本就不该跳变，只报不判）"
               f" {len(d['zero_adjust_events'])} 起："
               f"{[x['ts_code'] + '@' + x['date'] for x in d['zero_adjust_events'][:6]]}")
     lg = d["ledger"]

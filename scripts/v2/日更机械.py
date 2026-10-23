@@ -199,8 +199,17 @@ PHASES = ("main", "ingest", "derive", "crypto", "cryptonight", "futures", "resea
 #: `derive` = **业务层**（DuckLake）的重计算 —— 夜间跑，不跟白天的活抢资源。
 #: ⚠️ 两族**合起来必须等于 `main` 的全部 id**（判据在自检里：漏一个 = 某步永远不跑，
 #: 而"某步没跑"在台账上表现为"那一步从没出现过"，不会自己报错 —— 必须由判据兜住）。
-_INGEST_IDS = ("0", "1", "2", "3", "3g", "6", "6c", "8a", "8c")
-_DERIVE_IDS = ("0", "4", "5", "5g", "7", "7b", "7g", "8b", "8d", "8e", "9", "9b")
+#: 🔴 **2026-10-23：`8d 公告事件派生` 从 derive 族移到 ingest 族**（紧跟它唯一的硬依赖 `8c`）。
+#:   起因（实测）：`8c` 17:00 写完 `ducklake_ann`，而 `8d` 在 derive 族 01:30 才跑 ⇒
+#:   **每天 17:00~次日 01:30 这 8.5 小时里 `fin` 三张公告投影表都滞后于 `ann_master`**，
+#:   而 23:00 的质检正好落在这个窗口里 ⇒ 公告质检 `A5 派生一致性` **每天都红**
+#:   （2026-10-23 实测：fin 10960 vs 投影 11025，投影多 65 行未派生）。
+#:   常红判据 = 训练人忽略告警，正解是**让数据链自洽**（写完立即投影），不是给判据开口子。
+#:   ⚠️ 副作用与取舍：`8c` 失败时 `8d` 因硬依赖 skipped ⇒ ingest 族整轮 FAIL —— 这是**要的**
+#:   （公告日更挂了必须有人看）；旧形态"derive 次日兜底"并未真正兜住什么（8c 失败那天
+#:   派生跑的是旧数据，A5 照样红）。
+_INGEST_IDS = ("0", "1", "2", "3", "3g", "6", "6c", "8a", "8c", "8d")
+_DERIVE_IDS = ("0", "4", "5", "5g", "7", "7b", "7g", "8b", "8e", "9", "9b")
 
 sys.path.insert(0, str(ROOT / "scripts" / "v2"))
 from 路径 import RAW_ROOT, FACT_ROOT  # noqa: E402  (2026-10-17 三层架构迁移)
@@ -520,6 +529,41 @@ def _step_is_pending(s, rc) -> bool:
     if "pending" in s:
         return bool(s.get("pending"))
     return classify_pending(tail, rc)
+
+
+def _ledger_started(p: Path) -> str:
+    """台账的**开始时刻** —— `--status` 的排序键（ISO 字符串，可直接字典序比较）。
+
+    🔴 为什么要有它（2026-10-23 修 bug）：`--status` 原实现是
+    `sorted(STATE.glob("机械_*.json"), reverse=True)[:N]` —— 按**文件名**倒序取 N。
+    文件名是 `机械_<phase>_<stamp>.json`，**phase 名参与字典序**
+    （`with-lock` > `research`/`rawbackfill` > `pools` > `main` > `ingest` >
+    `futures` > `derive` > `cryptonight`/`crypto` > 无 phase 的 `机械_<stamp>`），
+    ⇒ 取前 N 条**系统性只看到 with-lock 与 research**，crypto/main/ingest/derive 的台账
+    一条都不显示。实测 2026-10-23：`--status 12` 打出 4 条 research + 2 条 with-lock(10-15)，
+    而加密机械每小时都在跑、当天就有 20+ 条 crypto 台账 —— 任务提示词把它当核心工具，
+    却整天看不见那 4 个 phase（"判据腐烂"的典型：工具还在，读数已经不全面）。
+
+    坏 JSON / 缺 `started` ⇒ 退回文件 mtime（宁可位置略偏，也不要整块看不见）。
+    """
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+        ts = str(d.get("started") or "")
+    except Exception:                                            # noqa: BLE001
+        ts = ""
+    if not ts:
+        try:
+            ts = datetime.fromtimestamp(p.stat().st_mtime).isoformat()
+        except OSError:
+            ts = ""
+    return ts
+
+
+def _ledger_files_recent(n: int) -> list:
+    """最近 n 次执行台账 —— **按 `started` 排序**，不按文件名（见 `_ledger_started`）。"""
+    items = [(_ledger_started(p), p.name, p) for p in STATE.glob("机械_*.json")]
+    items.sort(key=lambda t: (t[0], t[1]), reverse=True)
+    return [t[2] for t in items[:max(int(n), 0)]]
 
 
 def summarize(results: list) -> tuple[str, list, list, list, list]:
@@ -1732,6 +1776,16 @@ def _with_lock(a) -> int:
 
     给**非本编排器的写方**用（复盘/质检会话的写操作）：它声明高优先级 ⇒ 机械 phase 会让路；
     它自己在持锁期间独占（同一 catalog 不会有两个写方）。
+
+    🔴 2026-10-23（老板当场拍板）：本入口**也认 `--no-writer-guard`** —— 只跳过
+    `check_external`（进程名启发式 = "非锁感知写方" 那半条判据），**仍然拿文件锁**
+    （`acquire_queued` 的权威那半条不动）。
+    起因（实测，非假想）：夜间加密历史回补的 4 个 worker 进程名就是 `加密日更.py`，
+    被 `WRITERS` 认定为写方 ⇒ 整段回补期间**任何** `--with-lock` 都只能排队：
+    本轮 23:22 那次等 320s+ 仍未开始，只能绕开包装直接跑命令（依据：crypto 与 rep 是两个 catalog，
+    分域键本来就允许并行）。这是"逃生口只给了 phase、没给临时会话"的缺口，补的是**一致性**，
+    不是把守卫拆掉：文件锁仍独占 ⇒ "同一 catalog 两个写方"这条硬约束不变。
+    口径：**每次用都要在报告里写明理由**（我改完必须把护栏有没有变单列进报告）。
     """
     cmd = [x for x in (a.cmd or []) if x != "--"]
     if not cmd:
@@ -1740,16 +1794,20 @@ def _with_lock(a) -> int:
     name = a.lock_name or "外部写方"
     _lk = a.lock_key or "global"                # 临时会话**缺省 global**（挡住全部域 / 被全部域挡）
     set_lock_key(_lk)
+    # `--no-writer-guard` ⇒ 只关掉"进程名启发式"（check_external），**文件锁照拿**（权威那半条不动）
+    _ext = (lambda k=_lk: []) if a.no_writer_guard else (lambda k=_lk: other_writer_running() + lockfile_holders(k))
     res = acquire_queued(name=name, phase="with-lock", priority=a.priority,
                          max_wait=a.wait_writers, yield_max=a.yield_max, poll=a.poll,
-                         check_external=lambda k=_lk: other_writer_running() + lockfile_holders(k))
+                         check_external=_ext)
     if not res["ok"]:
         p = write_giveup_record("with-lock", res)
         print(f"✗ {name} 没拿到写锁：{res['why']}（kind={res['kind']}，等待 {res['waited']}s）⇒ rc=3；台账：{p}")
         return 3
     hbw = LockHeartbeat(token=res.get("token")).start()
     print(f"✓ {name}(prio={a.priority}) 持锁运行：{subprocess.list2cmdline(cmd)}"
-          f"（等待 {res['waited']}s）", flush=True)
+          f"（等待 {res['waited']}s）"
+          + ("｜⚠️ --no-writer-guard：跳过进程表启发式（文件锁仍独占）" if a.no_writer_guard else ""),
+          flush=True)
     rc = 125
     try:
         try:
@@ -2563,6 +2621,25 @@ def _selftest() -> int:
         chk("⑦f-⑪ 留痕**同月同原因去重**（就地 n+1、保留 first_at），条数不增",
             len(_sd2["items"]) == _n0 and _sd2["items"][-1]["n"] == 2
             and _sd2["items"][-1].get("first_today") == "20261101", _sd2["items"][-1])
+
+        # ══════════════════════════════════════════════════════════════════════
+        # ⑦g `--status` 的排序口径（2026-10-23 修 bug 的回归）
+        #    旧实现 `sorted(glob("机械_*.json"), reverse=True)[:N]` 按**文件名**倒序 ⇒
+        #    phase 名参与字典序，取前 N 只出 with-lock/research（实测当天 --status 12
+        #    一条 crypto/main/ingest/derive 都看不到）。这里构造**文件名顺序与时间顺序相反**
+        #    的三条台账：改回旧口径 ⇒ 断言必红。
+        # ══════════════════════════════════════════════════════════════════════
+        for _nm, _ts in (("机械_with-lock_20990101-000000.json", "2099-01-01T00:00:00"),
+                         ("机械_research_20990102-000000.json", "2099-01-02T00:00:00"),
+                         ("机械_crypto_20990103-000000.json", "2099-01-03T00:00:00")):
+            (_tmp / _nm).write_text(
+                json.dumps({"schema": 1, "started": _ts, "verdict": "PASS", "steps": []},
+                           ensure_ascii=False), encoding="utf-8")
+        _got = [p.name for p in _ledger_files_recent(3)]
+        chk("⑦g `--status` 按 `started` 排序（旧按文件名 ⇒ crypto/ingest/derive 永远看不见）",
+            _got == ["机械_crypto_20990103-000000.json",
+                     "机械_research_20990102-000000.json",
+                     "机械_with-lock_20990101-000000.json"], _got)
     finally:
         STATE, LOCK, QUEUE = _saved
         shutil.rmtree(_tmp, ignore_errors=True)
@@ -2641,7 +2718,7 @@ def main() -> int:
         return _with_lock(a)
 
     if a.status:
-        files = sorted(STATE.glob("机械_*.json"), reverse=True)[:a.status]
+        files = _ledger_files_recent(a.status)     # 按 started 排序（2026-10-23 修：原按文件名）
         if not files:
             print("（暂无执行台账：%s）" % STATE)
             return 0

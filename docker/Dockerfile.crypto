@@ -29,6 +29,10 @@ WORKDIR /opt/adata
 COPY scripts/v2 ./scripts/v2
 COPY apps/live_core ./apps/live_core
 COPY apps/live_crypto ./apps/live_crypto
+# 🔴 策略层（2026-10-23 加）：`strategy_bridge` 要物化 bars + 跑 signals，
+#    需要 `strategy` 包与加密策略文件本体（只读，容器内不写）。
+#    `apps/strategy/fin_sql` 也在里面（加密策略不用，但同一包结构缺了会 import 失败）。
+COPY apps/strategy ./apps/strategy
 
 ENV ADATA_ROOT=/opt/adata \
     PYTHONPATH=/opt/adata/apps:/opt/adata/scripts/v2 \
