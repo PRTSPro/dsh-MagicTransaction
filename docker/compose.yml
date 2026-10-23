@@ -73,6 +73,9 @@ services:
       # 同 ashare：`.env` 里的同名变量是宿主路径（给 volume 用），容器内必须改写
       ADATA_STATE_DIR: /state
       ADATA_DATA_DIR: /data
+      # 加密域数据面：`ducklake_crypto`（kline 1d + funding，57MB）与 A 股**同一 lake 根**
+      ADATA_LAKE_ROOT: /data/lakes
+      ADATA_LAKE_OVERRIDE_DATA_PATH: "1"     # lake 从本机搬来 ⇒ catalog 里是旧绝对路径
       ADATA_FACT_ROOT: /data/fact
       ADATA_RAW_ROOT: /data/raw
       TZ: UTC                      # 加密域口径 = UTC（资金费 00/08/16 UTC）

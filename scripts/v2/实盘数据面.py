@@ -64,6 +64,11 @@ LAKE_PLAN: dict[str, list[str]] = {
     #    四张表缺一张，实盘**一行信号都出不来**（而策略的 fin_sql 一个财务列都不读 —— 纯框架依赖）。
     "fin": ["fin_point_meta", "fin_ttm_ev", "fin_share_ev", "tsh_income", "tsh_balancesheet",
             "ann_forecast", "ann_express", "ann_disclosure"],
+    # 加密域（2026-10-23 加）：策略 `crypto_trend_daily_v3` 是**日线**策略（1d 是唯一跨 regime 的
+    # 周期），只需要 `kline(1d)` + `funding`（资金费按 `funding="live"` 逐笔结算）。
+    # ⚠️ `kline` 是多频同表 ⇒ sync 里**只灌 freq='1d'**（1m/1h 在服务器上没有用处，且大两个数量级）。
+    # 量级实测：1d 48.1 万行 / 528 只；funding 222 万行。
+    "crypto": ["kline", "funding"],
 }
 
 
@@ -185,66 +190,80 @@ def cmd_sync(a) -> int:
     dest = Path(a.dest).resolve()
     d8 = a.date.replace("-", "")
     con = _con_with_ext()
-    for key in LAKE_PLAN:
+    only = [s.strip() for s in (getattr(a, "lake", "") or "").split(",") if s.strip()]
+    plan = {k: v for k, v in LAKE_PLAN.items() if not only or k in only}
+    for key in plan:
         _attach(con, key, dest, create=True)
     stat = {}
 
-    # ── 先挂 pools：码集要以它为准（时点有效成分）────────────────────────
-    _src_attach(con, "pools")
-    _codes_sql._asof = f"{d8[:4]}-{d8[4:6]}-{d8[6:]}"   # 时点口径用目标日
-    codes_sql = "SELECT DISTINCT ts_code FROM src_biz.day_adj" if a.all_codes \
-        else _codes_sql(con, a.pool)
-    n_codes = con.execute(f"SELECT count(*) FROM ({codes_sql})").fetchone()[0]
-    stat["codes"] = {"pool": a.pool, "asof": _codes_sql._asof, "n": n_codes}
-    if n_codes == 0:
-        return _fail("sync", f"码集为空（池 {a.pool} 在 {_codes_sql._asof} 无有效成分）——"
-                             f"检查池名或改用 --all-codes", a.json, 1)
+    # ── 码集：**只有 biz/ind 段需要**（加密 lake 是整表按 freq 过滤，不按码集）──
+    codes_sql = ""
+    if "biz" in plan or "ind" in plan:
+        _src_attach(con, "pools")
+        _codes_sql._asof = f"{d8[:4]}-{d8[4:6]}-{d8[6:]}"   # 时点口径用目标日
+        # ⚠️ `--all-codes` 曾经写成 `src_biz.day_adj`，但那时 `src_biz` **还没 attach**
+        #    ⇒ `Catalog Error: Table with name "src_biz.day_adj" does not exist`（2026-10-23 实测）。
+        #    改用已经挂上的 `src_pools.pool_members`（全量码）。
+        codes_sql = ("SELECT DISTINCT ts_code FROM src_pools.pool_members" if a.all_codes
+                     else _codes_sql(con, a.pool))
+        n_codes = con.execute(f"SELECT count(*) FROM ({codes_sql})").fetchone()[0]
+        stat["codes"] = {"pool": a.pool, "asof": _codes_sql._asof, "n": n_codes}
+        if n_codes == 0:
+            return _fail("sync", f"码集为空（池 {a.pool} 在 {_codes_sql._asof} 无有效成分）——"
+                                 f"检查池名或改用 --all-codes", a.json, 1)
 
     # ── biz.day_adj / raw_adj_factor：按**码集 + 日期**灌（幂等：NOT EXISTS 去重）──
     # ⚠️ 两表的日期列**类型不同**（实测 2026-10-23）：`day_adj.trade_date` = DATE，
     #    `raw_adj_factor.trade_date` = VARCHAR 且格式是紧凑 `20090105`（不是 ISO）。
     #    直接 `DATE '2026-10-22'` 比 VARCHAR 会抛 ConversionException。
-    _src_attach(con, "biz")
-    for t, datecol, lit in (
-        ("day_adj", "trade_date", f"DATE '{d8[:4]}-{d8[4:6]}-{d8[6:]}'"),
-        ("raw_adj_factor", "trade_date", f"'{d8}'"),
-    ):
-        before = con.execute(f"SELECT count(*) FROM biz.{t}").fetchone()[0]
-        con.execute(
-            f"INSERT INTO biz.{t} SELECT * FROM src_biz.{t} s "
-            f"WHERE s.ts_code IN ({codes_sql}) AND s.{datecol} <= {lit} "
-            f"AND NOT EXISTS (SELECT 1 FROM biz.{t} b "
-            f"  WHERE b.ts_code = s.ts_code AND b.{datecol} = s.{datecol})")
-        after = con.execute(f"SELECT count(*) FROM biz.{t}").fetchone()[0]
-        stat[t] = {"before": before, "after": after, "added": after - before}
-    con.execute("DETACH src_biz")
+    if "biz" in plan:
+        _src_attach(con, "biz")
+        for t, datecol, lit in (
+            ("day_adj", "trade_date", f"DATE '{d8[:4]}-{d8[4:6]}-{d8[6:]}'"),
+            ("raw_adj_factor", "trade_date", f"'{d8}'"),
+        ):
+            before = con.execute(f"SELECT count(*) FROM biz.{t}").fetchone()[0]
+            con.execute(
+                f"INSERT INTO biz.{t} SELECT * FROM src_biz.{t} s "
+                f"WHERE s.ts_code IN ({codes_sql}) AND s.{datecol} <= {lit} "
+                f"AND NOT EXISTS (SELECT 1 FROM biz.{t} b "
+                f"  WHERE b.ts_code = s.ts_code AND b.{datecol} = s.{datecol})")
+            after = con.execute(f"SELECT count(*) FROM biz.{t}").fetchone()[0]
+            stat[t] = {"before": before, "after": after, "added": after - before}
+        con.execute("DETACH src_biz")
     # ⚠️ `src_pools` 先别 DETACH —— 下面 ind 段还要用 `codes_sql`（它引用 src_pools）
 
     # ── ind.ind_day 也按码集过滤（2026-10-23 实测：整表灌 = 1.2 GB，占总体积 92%）──
     # 为什么能只灌池内：策略的指标列全部在 `fin_sql` 视图里**现算**（调研报告 §4），
     # `ind_day` 对实盘的用途是**水位判据**（feeds.gate / doctor 判"指标到没到目标日"）+ 少量
     # 直通列；不需要全市场 1,468 万行历史。800 只 ⇒ 约 180 MB。
-    _src_attach(con, "ind")
-    before = con.execute("SELECT count(*) FROM ind.ind_day").fetchone()[0]
-    con.execute(
-        f"INSERT INTO ind.ind_day SELECT * FROM src_ind.ind_day s "
-        f"WHERE s.ts_code IN ({codes_sql}) "
-        f"AND NOT EXISTS (SELECT 1 FROM ind.ind_day b "
-        f"  WHERE b.ts_code = s.ts_code AND b.trade_date = s.trade_date)")
-    after = con.execute("SELECT count(*) FROM ind.ind_day").fetchone()[0]
-    stat["ind.ind_day"] = {"before": before, "after": after, "added": after - before}
-    con.execute("DETACH src_ind")
-    con.execute("DETACH src_pools")
+    if "ind" in plan:
+        _src_attach(con, "ind")
+        before = con.execute("SELECT count(*) FROM ind.ind_day").fetchone()[0]
+        con.execute(
+            f"INSERT INTO ind.ind_day SELECT * FROM src_ind.ind_day s "
+            f"WHERE s.ts_code IN ({codes_sql}) "
+            f"AND NOT EXISTS (SELECT 1 FROM ind.ind_day b "
+            f"  WHERE b.ts_code = s.ts_code AND b.trade_date = s.trade_date)")
+        after = con.execute("SELECT count(*) FROM ind.ind_day").fetchone()[0]
+        stat["ind.ind_day"] = {"before": before, "after": after, "added": after - before}
+        con.execute("DETACH src_ind")
+    if "biz" in plan or "ind" in plan:
+        con.execute("DETACH src_pools")
 
     # ── 其余小表：整表灌（体积都在 MB 级）────────────────────────────────
-    for key, tables in LAKE_PLAN.items():
+    for key, tables in plan.items():
         if key in ("biz", "ind"):                   # 已按码集单独处理
             continue
         _src_attach(con, key)
         for t in tables:
             before = con.execute(f"SELECT count(*) FROM {key}.{t}").fetchone()[0]
             con.execute(f"DELETE FROM {key}.{t}")
-            con.execute(f"INSERT INTO {key}.{t} SELECT * FROM src_{key}.{t}")
+            if key == "crypto" and t == "kline":
+                # 多频同表：**只留日线**（服务器上不需要 1m/1h；1d 是策略唯一用的周期）
+                con.execute(f"INSERT INTO {key}.{t} SELECT * FROM src_{key}.{t} WHERE freq = '1d'")
+            else:
+                con.execute(f"INSERT INTO {key}.{t} SELECT * FROM src_{key}.{t}")
             after = con.execute(f"SELECT count(*) FROM {key}.{t}").fetchone()[0]
             stat[f"{key}.{t}"] = {"before": before, "after": after}
         con.execute(f"DETACH src_{key}")
@@ -351,6 +370,7 @@ def main(argv: list[str]) -> int:
     p.add_argument("--date", required=True, help="灌到该交易日（含）")
     p.add_argument("--pool", default="pool:csi800_pit")
     p.add_argument("--all-codes", action="store_true")
+    p.add_argument("--lake", default="", help="只处理这些 lake（逗号分隔，例 crypto）")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_sync)
 
