@@ -107,6 +107,10 @@ SUITES = [
     # 「逐符号点名」：含负对照（旧文案必须判红）+ 真变异证明（关掉修复 ⇒ 17 例 FAIL）。
     ("crypto_symbol_state", "test_universe_crypto_symbols.py",
      "crypto: 清单逐符号点名（DEF-20261016-06）"),
+    # 2026-10-23：引擎改口径（`weight`=目标名义/权益 + `--weight-rebalance` + `--notional-lev`）
+    # 与「试跑轮（capital=1e9）撞逐符号档位末档 ⇒ rc=3」的修复 —— 策略侧口径与试跑剥离的钉子。
+    ("crypto_sizing", "test_crypto_sizing_weight.py",
+     "加密仓位/杠杆口径（Σweight≤1 · frac 旧口径可复现 · 试跑剥离 --maint-tiers）"),
     # 2026-10-13 期货域接线轮：把当轮手工验过的三件事转成**永久钉子** ——
     # 市场路由（年化 244 而非加密的 365）、`trading_day` 必须 8 位 YYYYMMDD、
     # 真实合约的 `in_universe` 覆盖守卫（`fut_main` 只有单日快照 ⇒ 覆盖不到就静默全错）。

@@ -79,6 +79,24 @@ def check_crypto_freq_guard(bars_freq: str, config_freq: Any) -> str:
     return want
 
 
+def _strip_flag_pairs(extra: list[str], flags: set[str]) -> list[str]:
+    """按「旗标 + 一个值」成对剥离（`--flag value`）。
+
+    用于**试跑轮**去掉实盘约束注入（见 `_run_manage_two_pass` 里 `--maint-tiers` 的注释：
+    幻想本金 1e9 下的名义额会越过交易所档位末档 ⇒ `maintenance_margin_progressive` fail-closed
+    ⇒ 整个回测 rc=3）。只剥显式列出的旗标，其余参数原样透传。
+    """
+    out: list[str] = []
+    i = 0
+    while i < len(extra):
+        if extra[i] in flags:
+            i += 2          # 跳过旗标与它的值（这些旗标都是 `--flag <path>` 形式）
+            continue
+        out.append(extra[i])
+        i += 1
+    return out
+
+
 def _run_exe(exe: str, bars: str, decisions: str, fill_mode: str, defer_max: str,
              extra: list[str] | None = None) -> dict[str, Any]:
     """调 strategy.exe backtest，返回 envelope data（失败 → BadArgs）。"""
@@ -1692,9 +1710,23 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     state_dir = out_dir / "manage_state"
     trial_extra = (["--bars-intraday", bars_intraday]
                    if bars_intraday else [])
+    # 🔴 2026-10-23（开发模式实测，`crypto_trend_daily_v3` 接实盘线时撞出来）：
+    #    **幻想试跑会被「逐符号维持保证金档位表」打死** —— 试跑本金 `--capital 1e9`，
+    #    而按 `frac`/`weight` 成比例建仓的加密策略在这个本金下名义额轻松越过币安末档
+    #    （实测：DOGE 名义 **4,191 万** > 末档 3,000 万；SUI **8,677 万** > 500 万；
+    #    XRP 7,980 万 > 5,000 万），`maintenance_margin_progressive` **fail-closed**
+    #    ⇒ 整个回测 rc=3、一条读数都拿不到。**这不是策略的错**：试跑轮的任务是
+    #    "每笔入场决策都得到若成交的价格/日期事实"，它不该被真实交易所的档位上限卡住
+    #    （真实档位校验在**终跑**轮照旧全开，那里才是要出读数的地方）。
+    #    ⇒ 试跑轮剥离 `--maint-tiers`（只剥这一个：`--leverage-brackets`/`--symbol-filters`
+    #    是"拒单"而非"报错"，留着还能暴露"幻想态下会被拒多少单"）。
+    _trial_crypto_extra = _strip_flag_pairs(crypto_extra, {"--maint-tiers"})
     _run_exe(exe, bars, entries_buy, fill_mode, defer_max,
              ["--capital", "1000000000", "--size-fraction", "0.0001",
-              "--trial", "--emit-state", str(state_dir)] + trial_extra + crypto_extra)
+              "--trial", "--emit-state", str(state_dir)]
+             + trial_extra + _trial_crypto_extra)
+    if len(_trial_crypto_extra) != len(crypto_extra):
+        keep["trial_stripped_flags"] = ["--maint-tiers"]
 
     mgr = None
     rounds: list[dict[str, Any]] = []
