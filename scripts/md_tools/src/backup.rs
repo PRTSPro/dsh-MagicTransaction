@@ -340,7 +340,14 @@ fn now_parts() -> (i32, u32, u32, u32, u32, u32) {
     let days = local.div_euclid(86_400);
     let sod = local.rem_euclid(86_400);
     let (y, mo, d) = civil_from_days(days);
-    (y, mo, d, (sod / 3600) as u32, ((sod % 3600) / 60) as u32, (sod % 60) as u32)
+    (
+        y,
+        mo,
+        d,
+        (sod / 3600) as u32,
+        ((sod % 3600) / 60) as u32,
+        (sod % 60) as u32,
+    )
 }
 
 #[cfg(not(windows))]

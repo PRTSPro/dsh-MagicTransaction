@@ -1214,7 +1214,14 @@ fn now_parts() -> (i32, u32, u32, u32, u32, u32) {
     let days = local.div_euclid(86_400);
     let sod = local.rem_euclid(86_400);
     let (y, mo, d) = civil_from_days(days);
-    (y, mo, d, (sod / 3600) as u32, ((sod % 3600) / 60) as u32, (sod % 60) as u32)
+    (
+        y,
+        mo,
+        d,
+        (sod / 3600) as u32,
+        ((sod % 3600) / 60) as u32,
+        (sod % 60) as u32,
+    )
 }
 
 /// 时区偏移（小时）—— **Windows 版**：本机为中国标准时间（UTC+8、**无夏令时**），
@@ -1243,13 +1250,13 @@ fn tz_offset_hours() -> i64 {
 fn civil_from_days(z: i64) -> (i32, u32, u32) {
     let z = z + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as i64;                     // [0, 146096]
+    let doe = (z - era * 146_097) as i64; // [0, 146096]
     let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
     let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);        // [0, 365]
-    let mp = (5 * doy + 2) / 153;                            // [0, 11]
-    let d = doy - (153 * mp + 2) / 5 + 1;                    // [1, 31]
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };            // [1, 12]
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
     ((y + i64::from(m <= 2)) as i32, m as u32, d as u32)
 }
 

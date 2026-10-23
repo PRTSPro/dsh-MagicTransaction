@@ -107,8 +107,14 @@ mod tests {
     fn env_override_resolves_or_falls_back() {
         let d = "D:/A-data/fact";
         assert_eq!(resolve_root_with("ADATA_FACT_ROOT", d, |_| None), d);
-        assert_eq!(resolve_root_with("ADATA_FACT_ROOT", d, |_| Some(String::new())), d);
-        assert_eq!(resolve_root_with("ADATA_FACT_ROOT", d, |_| Some("   ".into())), d);
+        assert_eq!(
+            resolve_root_with("ADATA_FACT_ROOT", d, |_| Some(String::new())),
+            d
+        );
+        assert_eq!(
+            resolve_root_with("ADATA_FACT_ROOT", d, |_| Some("   ".into())),
+            d
+        );
         assert_eq!(
             resolve_root_with("ADATA_FACT_ROOT", d, |_| Some("/data/fact/".into())),
             "/data/fact",

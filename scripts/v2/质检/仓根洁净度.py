@@ -87,6 +87,11 @@ ALLOW_ROOTS = {
     "apps", "crates", "docs", "scripts", "元数据", "工作区", "报告",
     # —— 正文存档 / 日志 / 会话 / 状态 ——
     "ann_md", "ann_pdf", "rep_md", "rep_sum", "logs", "dsh_sessions", "_state", "_tmp",
+    # —— 实盘容器化（2026-10-23 立）——
+    #   `docker/` = Dockerfile / compose / .env 模板；`.dockerignore` = build context 白名单
+    #   （仓根有 100GB 级数据目录，不设白名单会把它们全送进 daemon）。
+    #   判据 = `docker/Dockerfile.rust` 能构建出 linux 制品（门禁「实盘容器」域，待建）。
+    "docker", ".dockerignore",
 }
 
 
