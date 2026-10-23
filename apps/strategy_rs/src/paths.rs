@@ -18,9 +18,57 @@
 /// 只让除权日持仓凭空跳空（拆分/分红日市值腰斩而回测照跑）。这个值必须与事实层实际位置逐字一致。
 pub const FACT_XDXR_DIR: &str = "D:/A-data/fact/xdxr";
 
+/// **运行时**事件表目录：`ADATA_FACT_ROOT` 优先（Linux 容器/服务器上事实层不在 D 盘），
+/// 缺省 = [`FACT_XDXR_DIR`]。语义与 Python 正本 `scripts\v2\路径.py` 的
+/// `ADATA_FACT_ROOT` 一致（那变量本来就存在，本函数只是让 Rust 侧也认）。
+///
+/// 为什么要运行时可配（2026-10-23 实盘容器化）：容器里事实层挂在 `/data/fact`，
+/// 而**同一份二进制**仍要在 Windows 本机跑回测（不设环境变量 ⇒ 行为逐位不变）。
+pub fn default_xdxr_dir() -> String {
+    match std::env::var("ADATA_FACT_ROOT") {
+        Ok(v) => {
+            let t = v.trim();
+            if t.is_empty() {
+                FACT_XDXR_DIR.to_string()
+            } else {
+                format!("{}/xdxr", t.trim_end_matches(['/', '\\']))
+            }
+        }
+        Err(_) => FACT_XDXR_DIR.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 运行时覆盖：env 未设 ⇒ 常量（Windows 口径不变）；设了 ⇒ `<env>/xdxr` 且无重复斜杠。
+    /// 用纯逻辑分支而非改进程环境（测试并行安全）：这里直接验证两条分支的等价实现。
+    #[test]
+    fn default_xdxr_dir_env_semantics() {
+        fn resolve(env: Option<&str>) -> String {
+            match env {
+                Some(v) => {
+                    let t = v.trim();
+                    if t.is_empty() {
+                        FACT_XDXR_DIR.to_string()
+                    } else {
+                        format!("{}/xdxr", t.trim_end_matches(['/', '\\']))
+                    }
+                }
+                None => FACT_XDXR_DIR.to_string(),
+            }
+        }
+        assert_eq!(resolve(None), "D:/A-data/fact/xdxr");
+        assert_eq!(resolve(Some("")), "D:/A-data/fact/xdxr");
+        assert_eq!(resolve(Some("   ")), "D:/A-data/fact/xdxr");
+        assert_eq!(resolve(Some("/data/fact")), "/data/fact/xdxr");
+        assert_eq!(resolve(Some("/data/fact/")), "/data/fact/xdxr");
+        // 真实路径：未设环境变量时必须等于常量
+        if std::env::var("ADATA_FACT_ROOT").is_err() {
+            assert_eq!(default_xdxr_dir(), FACT_XDXR_DIR);
+        }
+    }
 
     /// **跨 crate 对拍**：md_tools 正本 `paths.rs` 的 `FACT_ROOT` + `/xdxr` 必须等于本常量。
     #[test]

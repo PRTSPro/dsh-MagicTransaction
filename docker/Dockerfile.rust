@@ -1,0 +1,60 @@
+# Linux 版 Rust 制品构建镜像（2026-10-23 立）
+#   用途：把 workspace 的 binary 编成 **linux/amd64** 制品，供实盘容器在腾讯云 Linux 服务器上运行。
+#
+#   用法（本机）：
+#     docker build --pull=false -f docker/Dockerfile.rust -t adata-rust:linux .
+#   境内服务器（镜像源可达时）：docker build --build-arg RUST_IMAGE=docker.m.daocloud.io/library/rust:1-slim ...
+#
+#   🔴 为什么必须 bundled：md_tools / strategy_rs / sim_train_rs 三者的 duckdb features 写死
+#      `bundled,parquet`（见各自 Cargo.toml 的依赖铁律）。Linux 侧没有系统 libduckdb，
+#      bundled 会从源码编 DuckDB C++（实测 ~8 分钟；用 cache mount 后只在首次付）。
+#   🔴 1037 条依赖里含 Windows-only API：`crates/adata_log` 与 `scripts/md_tools/src/backup.rs`
+#      曾无条件 `#[link(name = "kernel32")]`（编译能过、**链接才炸**，实测炸在 8 分钟后）。
+#      adata_log 已做 cfg 双实现；backup.rs 的移植见该文件 275~320 行注释。
+
+ARG RUST_IMAGE=rust:1-slim
+FROM ${RUST_IMAGE}
+
+# apt 用官方源（2026-10-23 实测：`rust:1-slim` 是 Debian trixie，阿里云镜像**没有 trixie** ⇒ 换源必 404；
+# 官方源 271 kB/s，失败是偶发 502 ⇒ 用 Acquire::Retries 就地重试）
+RUN set -eux; \
+    apt-get -o Acquire::Retries=8 -o Acquire::http::Timeout=60 update; \
+    apt-get -o Acquire::Retries=8 -o Acquire::http::Timeout=60 install -y --no-install-recommends \
+        build-essential cmake ninja-build pkg-config ca-certificates; \
+    rm -rf /var/lib/apt/lists/*
+
+# crates.io 走 rsproxy 稀疏索引（境内直连 crates.io 同样慢）
+ENV CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse
+RUN mkdir -p "${CARGO_HOME}" && printf '%s\n' \
+    '[source.crates-io]' \
+    'replace-with = "rsproxy-sparse"' \
+    '[source.rsproxy-sparse]' \
+    'registry = "sparse+https://rsproxy.cn/index/"' \
+    > "${CARGO_HOME}/config.toml"
+
+WORKDIR /src
+
+# cargo 解析的是**整个 workspace** ⇒ 四个成员的 manifest 必须都在位
+COPY Cargo.toml Cargo.lock ./
+COPY crates/sim_core ./crates/sim_core
+COPY crates/adata_log ./crates/adata_log
+COPY scripts/md_tools/Cargo.toml ./scripts/md_tools/Cargo.toml
+COPY scripts/md_tools/src ./scripts/md_tools/src
+COPY apps/strategy_rs/Cargo.toml ./apps/strategy_rs/Cargo.toml
+COPY apps/strategy_rs/src ./apps/strategy_rs/src
+COPY apps/sim_train_rs/Cargo.toml ./apps/sim_train_rs/Cargo.toml
+COPY apps/sim_train_rs/src ./apps/sim_train_rs/src
+
+# 仓内 .cargo/config.toml 把 target-dir 钉在 Windows 绝对路径上（且未 COPY 进来）⇒ 这里显式指定
+ENV CARGO_TARGET_DIR=/src/target
+
+# 编译缓存挂载：DuckDB C++ 只编一次（换代码重建时复用）。产物必须拷出 cache mount 才进镜像层。
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    set -eux; \
+    cargo build --release -p strategy_rs; \
+    mkdir -p /out; \
+    cp target/release/strategy /out/
+
+# 冒烟：二进制能在 Linux 上跑起来（--help 走 exit(0)，不碰 DuckDB 扩展加载）
+RUN /out/strategy --help > /dev/null && echo "SMOKE OK: strategy --help"

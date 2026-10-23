@@ -1,0 +1,75 @@
+# 实盘容器组（2026-10-23 立）
+#
+# 用法（服务器）：
+#   cd /srv/adata && cp .env.example .env && vi .env    # 填密钥
+#   docker compose -f compose.yml up -d
+#   docker compose -f compose.yml ps
+#
+# 🔴 铁律：
+#  1. **不暴露任何公网端口** —— 控制一律走 SSH + `docker compose exec`（见 scripts/v2/远端实盘.py）。
+#  2. 所有可变状态只在卷里：`/state`（台账/报告/钉版策略/cursor）、`/data`（最小数据集）、`/logs`。
+#     容器本身可随时 `rm` 重建 —— 这是「可重建」判据 J2 的前提。
+#  3. 两个实盘**故障域隔离**：A 股伪实盘与加密实盘不共享进程、不共享台账；只共享只读的基础镜像。
+
+name: adata-live
+
+services:
+  # ① A 股伪实盘：只出操作单，**永不自动下单**
+  ashare:
+    image: adata-live-ashare:${ADATA_VERSION:-latest}
+    container_name: adata-ashare
+    restart: unless-stopped
+    env_file: [.env]
+    environment:
+      ADATA_LIVE_ROLE: ashare
+      # 容器内三层路径（Linux 无 D:/E: 盘）—— 与 Python 路径.py / Rust paths.rs 同一套变量名
+      ADATA_ROOT: /opt/adata
+      ADATA_FACT_ROOT: /data/fact
+      ADATA_RAW_ROOT: /data/raw
+      TZ: Asia/Shanghai
+    volumes:
+      - ${ADATA_STATE_DIR:-/srv/adata/state}/ashare:/state
+      - ${ADATA_DATA_DIR:-/srv/adata/data}:/data
+      - ${ADATA_LOG_DIR:-/srv/adata/logs}:/logs
+    healthcheck:
+      test: ["CMD", "python", "-m", "live_core.health", "--role", "ashare"]
+      interval: 5m
+      timeout: 60s
+      retries: 3
+      start_period: 2m
+
+  # ② 加密实盘：币安 U 本位合约；testnet 先跑，14 天对账零异常后才切 live
+  crypto:
+    image: adata-live-crypto:${ADATA_VERSION:-latest}
+    container_name: adata-crypto
+    restart: unless-stopped
+    env_file: [.env]
+    environment:
+      ADATA_LIVE_ROLE: crypto
+      ADATA_ROOT: /opt/adata
+      ADATA_FACT_ROOT: /data/fact
+      ADATA_RAW_ROOT: /data/raw
+      TZ: UTC                      # 加密域口径 = UTC（资金费 00/08/16 UTC）
+    volumes:
+      - ${ADATA_STATE_DIR:-/srv/adata/state}/crypto:/state
+      - ${ADATA_DATA_DIR:-/srv/adata/data}:/data
+      - ${ADATA_LOG_DIR:-/srv/adata/logs}:/logs
+    healthcheck:
+      test: ["CMD", "python", "-m", "live_core.health", "--role", "crypto"]
+      interval: 5m
+      timeout: 60s
+      retries: 3
+      start_period: 2m
+
+  # ③ 币安出口（境内节点必需）：mihomo 内核 + 订阅；见 docker/proxy/README.md
+  #    · 未启用时 `docker compose --profile proxy up -d`
+  #    · 加密容器通过 ADATA_CRYPTO_PROXY=http://adata-proxy:7890 走它（.env 里配）
+  proxy:
+    image: ${ADATA_PROXY_IMAGE:-metacubex/mihomo:latest}
+    container_name: adata-proxy
+    profiles: ["proxy"]
+    restart: unless-stopped
+    volumes:
+      - ${ADATA_PROXY_CONFIG:-/srv/adata/proxy/config.yaml}:/root/.config/mihomo/config.yaml:ro
+    # 不对外发布端口：只有 compose 网络内的 adata-crypto 能访问
+    expose: ["7890"]

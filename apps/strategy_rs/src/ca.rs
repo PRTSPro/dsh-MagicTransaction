@@ -28,7 +28,12 @@ use sim_core::portfolio::CaOutcome;
 ///
 /// 盘符与根目录的唯一来源 = `crate::paths`（本 crate 无共享库可放常量 ⇒ 该模块由测试
 /// 与 md_tools 正本对拍防漂移）。**改盘只改那里。**
-pub const DEFAULT_DIR: &str = crate::paths::FACT_XDXR_DIR;
+///
+/// 2026-10-23 起它是**函数**：`paths::default_xdxr_dir()` 支持 `ADATA_FACT_ROOT` 运行时覆盖
+/// （Linux 容器里事实层在 `/data/fact`）；Windows 本机不设环境变量 ⇒ 行为逐位不变。
+pub fn default_dir() -> String {
+    crate::paths::default_xdxr_dir()
+}
 
 /// 除权除息事件（表一行；无事件语义的行已在装载时剔除）
 #[derive(Debug, Clone, PartialEq)]

@@ -222,6 +222,12 @@ const BIG_DBS: &[&str] = &[];
 // ---------------------------------------------------------------- Windows 系统调用
 // 零依赖取「本地时间」与「磁盘余量」：std 在 stable 上既无 available_space，
 // MetadataExt::number_of_links 也仍是 unstable（2026-09-27 实测 rustc 1.98.1）。
+/// Windows SYSTEMTIME（项目零依赖取本地时间的既有做法）。
+///
+/// 2026-10-23 实盘容器化：整块加 `#[cfg(windows)]` —— 原实现**无条件** `#[link(name = "kernel32")]`，
+/// Linux 上「编译能过、链接必炸」（`rust-lld: error: unable to find library -lkernel32`）。
+/// 非 Windows 侧的等价实现见下方 `pid_alive` / `now_parts` / `free_space` 各自的 cfg 分支。
+#[cfg(windows)]
 #[repr(C)]
 #[derive(Default)]
 struct SysTime {
@@ -235,6 +241,7 @@ struct SysTime {
     _ms: u16,
 }
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetLocalTime(t: *mut SysTime);
@@ -244,8 +251,67 @@ unsafe extern "system" {
         total: *mut u64,
         free_total: *mut u64,
     ) -> i32;
+    // 🔴 2026-10-23（缺陷单 DEF-20261020-01）：`AutoLock` / `_INCOMPLETE` 的**写者存活探测**。
+    //    为什么非要有这一步：旧实现的"锁陈旧"只看**锁文件 mtime**（>30 分钟即回收），
+    //    而实测一份快照要 **40 分钟 ~ 4.9 小时**（`backup list` 实测 2414s/3793s/17580s）
+    //    ⇒ 持有者明明还在拷，锁却被判"陈旧"并被后一个 auto 抢走 ⇒ **并发快照**（事故机理）。
+    //    判活口径 = 句柄能打开 + 退出码仍 `STILL_ACTIVE(259)`（只看句柄不够：已退出的进程对象
+    //    在句柄未全关前仍能被 OpenProcess 打开）。
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+    fn GetExitCodeProcess(h: isize, code: *mut u32) -> i32;
+    fn CloseHandle(h: isize) -> i32;
+    fn GetLastError() -> u32;
 }
 
+/// 写者进程是否仍存活（`.auto.lock` / `_INCOMPLETE` 的 pid 用）。
+///
+/// 三个非显然的口径（都踩过或能踩）：
+/// 1. **不能只看 `OpenProcess` 成功** —— 已退出但句柄未全关的进程对象仍能被打开
+///    ⇒ 必须再问 `GetExitCodeProcess == STILL_ACTIVE(259)`。
+/// 2. **打不开 ≠ 已退出**：`ERROR_ACCESS_DENIED(5)`（别的账户/更高完整性级别跑的进程）
+///    必须当成**还活着**（保守 ⇒ 不抢锁），否则会把活着的写者判死、抢过锁 ⇒ 并发。
+/// 3. `pid = 0` / 自己的 pid 直接短路（前者非法，后者必然活着）。
+#[cfg(windows)]
+fn pid_alive(pid: u32) -> bool {
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const STILL_ACTIVE: u32 = 259;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    if pid == 0 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid) };
+    if h == 0 {
+        return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+    }
+    let mut code = 0u32;
+    let ok = unsafe { GetExitCodeProcess(h, &mut code) };
+    unsafe { CloseHandle(h) };
+    ok != 0 && code == STILL_ACTIVE
+}
+
+/// 进程存活 —— **非 Windows 版（2026-10-23）**：`/proc/<pid>` 存在即活。
+///
+/// 为什么不追求与 Windows 逐位等价：本判据只用于「快照写者是否还在跑」的**保守**判定
+/// （宁可当它活着、多等一轮，也不要抢锁并发写）。Linux 的 `/proc` 在进程退出后立刻消失，
+/// 比 Windows「句柄未全关仍能打开进程对象」更严格 ⇒ 不会误判为活。
+/// ⚠️ 容器里若 `/proc` 未挂载（罕见），`exists()` 恒 false ⇒ 会**提前回收锁**。这是已知降级：
+/// 备份功能在容器里本就不启用（见 `free_space`）。
+#[cfg(not(windows))]
+fn pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+    std::path::Path::new(&format!("/proc/{pid}")).exists()
+}
+
+#[cfg(windows)]
 fn now_parts() -> (i32, u32, u32, u32, u32, u32) {
     let mut t = SysTime::default();
     unsafe { GetLocalTime(&mut t) };
@@ -259,6 +325,51 @@ fn now_parts() -> (i32, u32, u32, u32, u32, u32) {
     )
 }
 
+/// 本地墙钟 —— **非 Windows 版（2026-10-23）**：UTC 秒 + 时区偏移 + 公历换算。
+///
+/// 时区来源与 `crates/adata_log` 完全一致：`ADATA_TZ_OFFSET_HOURS`（显式整数小时）→
+/// `TZ` 含 `Shanghai`/`Asia/` ⇒ +8 → 否则 0（UTC）。**备份在容器里不启用**，
+/// 这里做到「同口径不炸」即可，不追求与 GetLocalTime 逐位等价。
+#[cfg(not(windows))]
+fn now_parts() -> (i32, u32, u32, u32, u32, u32) {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let local = secs + tz_offset_hours() * 3600;
+    let days = local.div_euclid(86_400);
+    let sod = local.rem_euclid(86_400);
+    let (y, mo, d) = civil_from_days(days);
+    (y, mo, d, (sod / 3600) as u32, ((sod % 3600) / 60) as u32, (sod % 60) as u32)
+}
+
+#[cfg(not(windows))]
+fn tz_offset_hours() -> i64 {
+    if let Ok(v) = std::env::var("ADATA_TZ_OFFSET_HOURS") {
+        if let Ok(h) = v.trim().parse::<i64>() {
+            return h.clamp(-12, 14);
+        }
+    }
+    match std::env::var("TZ") {
+        Ok(t) if t.contains("Shanghai") || t.contains("Chongqing") || t.contains("Asia/") => 8,
+        _ => 0,
+    }
+}
+
+#[cfg(not(windows))]
+fn civil_from_days(z: i64) -> (i32, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    ((y + i64::from(m <= 2)) as i32, m as u32, d as u32)
+}
+
 fn stamp_now() -> String {
     let (y, mo, d, h, mi, s) = now_parts();
     format!("{y:04}{mo:02}{d:02}_{h:02}{mi:02}{s:02}")
@@ -270,11 +381,21 @@ fn local_iso() -> String {
 }
 
 /// 磁盘余量（字节）；失败返回 None
+///
+/// **非 Windows 版（2026-10-23）**：返回 `None` —— 明确的**能力降级**，不是静默失败：
+/// 备份子系统（快照/硬链接/prune）只在本机 Windows 上运行（目标是 G: 机械盘），
+/// 实盘容器不需要它。`None` 会让调用侧走「余量未知」分支（该分支已存在，见调用点）。
+#[cfg(windows)]
 fn free_space(dir: &str) -> Option<u64> {
     let wide: Vec<u16> = dir.encode_utf16().chain(std::iter::once(0)).collect();
     let (mut f, mut tot, mut ft) = (0u64, 0u64, 0u64);
     let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut f, &mut tot, &mut ft) };
     (ok != 0).then_some(f)
+}
+
+#[cfg(not(windows))]
+fn free_space(_dir: &str) -> Option<u64> {
+    None
 }
 
 /// Howard Hinnant civil→days：纯算术日期运算，不引入 chrono
@@ -694,9 +815,11 @@ fn spawn_watchdog(dest: PathBuf) {
                 // 不清则 `.auto.lock` 残留 **30 分钟**（`AutoLock::acquire` 的陈旧阈值），
                 // 期间每一个 `backup auto` 都判 `locked` 秒退 ⇒ 备份出现 30 分钟真空期。
                 // 只删"内容 PID == 自己"的那份（别的进程持锁时绝不能碰）。
+                // 2026-10-23：改用 `marker_pid` 解析（锁内容首行 = 裸 pid，其后有 `pid=`/`started=`
+                // 行 ⇒ 旧的 `s.trim() == pid` 精确比对会失配、留下陈旧锁把后续 auto 全堵住）。
                 let lock = dest_for_msg.join(".auto.lock");
                 if let Ok(s) = fs::read_to_string(&lock)
-                    && s.trim() == std::process::id().to_string()
+                    && marker_pid(&s) == Some(std::process::id())
                 {
                     let _ = fs::remove_file(&lock);
                 }
@@ -1781,7 +1904,11 @@ pub fn cmd_snapshot(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         return Err(format!("rejected: 快照目录已存在 {}", root.display()).into());
     }
     fs::create_dir_all(&mirror)?;
-    fs::write(root.join(INCOMPLETE), b"")?;
+    // `_INCOMPLETE` 的内容 = 写者 pid（2026-10-23，DEF-20261020-01）：
+    // 旧实现写空文件 ⇒ 后一轮只能靠"标记年龄"猜它是不是还在写，猜错就是并发快照。
+    // 落 pid 后 `cmd_auto` 的背压能直接判活（`inflight_snapshots` → `pid_alive`）。
+    // 兼容：老二进制只判 `.exists()`，多余内容无影响。
+    fs::write(root.join(INCOMPLETE), owner_marker_body(std::process::id()))?;
 
     let mut copied = 0u64;
     let mut copied_bytes = 0u64;
@@ -3575,6 +3702,57 @@ pub fn cmd_auto(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             other => return Err(format!("bad_args: auto 未知参数 {other}").into()),
         }
     }
+    // 🔴 **2026-10-23（DEF-20261020-01 同根的第二层）：抢锁挪到"算锚点之前"。**
+    //
+    // 为什么（**现场实测，不是推测**）：写方 hook（`spawn_auto_backup`）是"一写就 spawn 一个"，
+    // 2026-10-23 09:31 实测同一时刻有 **13 个 `md_tools.exe backup auto`** 在跑 ——
+    // 它们一个都不会打快照（都被节流 skip），但**每一个都要先把锚点算一遍**
+    // （递归扫 `D:\A-data\raw` 的 182,349 个文件 + 10 个 lake catalog）⇒ 十三份全树扫描互相拖慢，
+    // 正是"重活叠加把一切判据拖成假超时"的那种形态。
+    // 旧顺序是「读锚点 → 判定 → 抢锁」，锁只覆盖最后一步 ⇒ 风暴里每个进程都付了扫描代价。
+    // 新顺序：「抢锁 → 读锚点 → 判定 → 打快照」—— 扫锚点也是**读后写**的一部分（判据必须可信），
+    // 抢不到的进程 **一句 rc=0 秒退**（`reason=locked`），不再扫全树。
+    //
+    // `--dry-run` 不抢锁（只读、且要能预先判读"真跑会不会被拦"），改为**只读偷看**锁的状态。
+    let lock_path = dest.join(".auto.lock");
+    let peek = read_lock_state(&lock_path);
+    let _guard: Option<AutoLock> = if dry_run {
+        None
+    } else {
+        match AutoLock::acquire(&lock_path) {
+            LockTry::Acquired(g) => Some(g),
+            LockTry::Busy {
+                holder,
+                age_secs,
+                alive,
+            } => {
+                let held_min = age_secs / 60;
+                let holder_txt = match (holder, alive) {
+                    (Some(p), true) => format!("pid={p}（仍在运行，已持有 {held_min} 分钟）"),
+                    (Some(p), false) => format!("pid={p}（进程已退出，宽限期内）"),
+                    (None, _) => "pid 不可知（老格式锁文件）".to_string(),
+                };
+                let msg = format!(
+                    "另一个 backup 正在打快照：{holder_txt} ⇒ 背压 skip（不抢锁；锚点由它记录）。\
+                     ⚠ 它期间占着 md_tools.exe ⇒ `build.py build --release` 会 LNK1104（已知陷阱 #15）\
+                     —— 要编译就等它跑完或先结束它"
+                );
+                if as_json {
+                    println!(
+                        "{}",
+                        json!({"schema": 1, "ok": true, "command": "auto",
+                               "data": {"action": "skip", "reason": "locked",
+                                        "holder_pid": holder,
+                                        "holder_alive": alive,
+                                        "held_min": held_min}})
+                    );
+                } else {
+                    out(&format!("[backup auto] {msg}"));
+                }
+                return Ok(());
+            }
+        }
+    };
     let cur = data_anchor()?;
     // 最近一份完整快照
     // list_snaps 是「新 → 旧」降序，故取 first() 才是最近一份完整快照
@@ -3646,36 +3824,79 @@ pub fn cmd_auto(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
+    // 背压门（**纯读**）：`--dry-run` 也照算，好让"现在起会不会被拦"可预先判读
+    // （dry-run 不抢锁、不落盘，所以它看到的是"此刻"的未完成档 + 锁状态）。
+    let gate = inflight_snapshots(&dest);
+    let (gate_blocked, gate_detail) = verdict_inflight(&gate, INFLIGHT_ABANDON_SECS);
+    // 真跑时锁已经在手（见函数开头）；dry-run 用只读偷看的结果回答"会不会被锁挡住"
+    let blocked_by = gate_blocked.or(if dry_run && peek.is_some() {
+        Some("locked")
+    } else {
+        None
+    });
     if dry_run {
+        let inflight_json: Vec<serde_json::Value> = gate.iter().map(|i| i.to_json()).collect();
         if as_json {
             println!(
                 "{}",
                 json!({"schema": 1, "ok": true, "command": "auto",
                        "data": {"action": "snapshot", "dry_run": true,
-                                "last": last.map(|s| s.stamp.clone())}})
+                                "last": last.map(|s| s.stamp.clone()),
+                                "blocked_by": blocked_by,
+                                "lock": peek.as_ref().map(|(pid, age, alive)| json!({
+                                    "holder_pid": pid, "held_min": age / 60, "holder_alive": alive,
+                                })),
+                                "inflight": inflight_json,
+                                "gate_detail": gate_detail}})
             );
         } else {
             out("[backup auto] 数据层已变化 → 将打快照（--dry-run，未执行）");
+            if let Some((pid, age, alive)) = peek {
+                let holder = match pid {
+                    Some(p) => format!("pid={p}"),
+                    None => "pid 不可知（老格式）".to_string(),
+                };
+                out(&format!(
+                    "[backup auto] 但真跑会被**锁**拦下（reason=locked）：持有者 {holder}，\
+                     已持有 {} 分钟，{}",
+                    age / 60,
+                    if alive {
+                        "仍在运行"
+                    } else {
+                        "进程已退出（宽限期内）"
+                    }
+                ));
+            }
+            if let Some(r) = gate_blocked {
+                out(&format!(
+                    "[backup auto] 但真跑会被**背压**拦下（reason={r}）：{gate_detail}"
+                ));
+            }
         }
         return Ok(());
     }
-    // 数据层变了 → 抢锁后走正常快照流程（抢不到说明已有 auto 在打，直接放行）
-    let lock_path = dest.join(".auto.lock");
-    let _guard = match AutoLock::acquire(&lock_path) {
-        Some(g) => g,
-        None => {
-            if as_json {
-                println!(
-                    "{}",
-                    json!({"schema": 1, "ok": true, "command": "auto",
-                           "data": {"action": "skip", "reason": "locked"}})
-                );
-            } else {
-                out("[backup auto] 另一个 auto 正在打快照 → 跳过（锚点由它记录）");
-            }
-            return Ok(());
+    // 持锁（已在函数开头抢到）后再判一次背压：**已有写者活着 ⇒ 绝不起新一轮**。
+    // 这条覆盖 `backup snapshot`（手工/「A-data backup raw」计划任务）那条**不持 auto 锁**的路径。
+    if let Some(reason) = gate_blocked {
+        if as_json {
+            println!(
+                "{}",
+                json!({"schema": 1, "ok": true, "command": "auto",
+                       "data": {"action": "skip", "reason": reason,
+                                "inflight": gate.iter().map(|i| i.to_json())
+                                    .collect::<Vec<_>>(),
+                                "gate_detail": gate_detail}})
+            );
+        } else {
+            out(&format!(
+                "[backup auto] 背压 skip（reason={reason}）：{gate_detail}"
+            ));
         }
-    };
+        return Ok(()); // guard 在此 drop ⇒ 释放锁
+    }
+    if !gate_detail.is_empty() {
+        out(&gate_detail); // 放弃的残留：照常起，但大声报出来
+    }
     passthru.push("--tier".into());
     passthru.push(tier);
     passthru.push("--dest".into());
@@ -3699,20 +3920,116 @@ pub fn cmd_auto(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     cmd_snapshot(&passthru)
 }
 
-/// `backup auto` 的进程间互斥锁（`.auto.lock`，陈旧 >30 分钟自动回收）。
+// ── 互斥与背压（DEF-20261020-01，2026-10-23）───────────────────────────────────────
+//
+// 🔴 事故机理（实测，不是推测）：2026-10-20 出现 **4 个并发 `md_tools backup auto`**
+// （启动 14:52 / 15:26 / 15:59 / 17:10），4 份 `_COMPLETE=False` 残骸、`md_tools.exe` 被占到
+// 无法 relink。根因是**互斥锁的"陈旧"口径与快照时长不匹配**：
+//   旧 `AutoLock` 只看锁文件 mtime，> 1800 s（30 分钟）就判陈旧并删掉抢锁；
+//   而 `backup list` 实测单份快照耗时 **2414 s / 3793 s / 17,580 s**（40 分钟 / 63 分钟 / 4.9 小时）
+//   ⇒ 只要一轮快照超过 30 分钟，**活着的持有者就会被判"陈旧"**、锁被下一个 auto 抢走
+//   ⇒ 30~70 分钟起一份、四份并行写同一棵树（与事故时间线逐个对上）。
+// 修法（三层，缺一层都能复现）：
+//   ① **判活不判时间**：持有者进程还活着 ⇒ 永不抢锁（`pid_alive`）；
+//      只有"写者已退出"才回收，且给 `LOCK_ORPHAN_GRACE_SECS` 宽限（防"刚 create 还没写 pid"）。
+//   ② **背压**：真起新一轮前，`dest` 下若已有**写者还活着**的 `_COMPLETE=False` 目录 ⇒ 直接 skip
+//      （覆盖 `backup snapshot` 手工/计划任务这条不持锁的路径）。
+//   ③ **失败要可判读**：跳过一律 `rc=0` + 打印原因（人读 stderr / `--json` 带 `reason`+持有者 pid），
+//      判据侧另有 `质检\备份体检.py` B12 兜底（并发进程数 / 未完成份数）。
+
+/// 锁文件 / `_INCOMPLETE` 标记的内容（**首行永远是裸 pid**：老二进制只读 `trim()` 比对，
+/// 新二进制用 `marker_pid` 解析；后面几行给人看与排障）。
+fn owner_marker_body(pid: u32) -> String {
+    format!("{pid}\npid={pid}\nstarted={}\n", unix_secs())
+}
+
+/// 从锁文件 / `_INCOMPLETE` 内容里取 pid。**兼容两种格式**：
+/// 老格式 = 裸 pid 一行；新格式 = `pid=<n>` 行（外加 `started=<epoch>`）。
+fn marker_pid(body: &str) -> Option<u32> {
+    for line in body.lines() {
+        let l = line.trim();
+        if l.is_empty() {
+            continue;
+        }
+        if let Some(rest) = l.strip_prefix("pid=")
+            && let Ok(p) = rest.trim().parse::<u32>()
+        {
+            return Some(p);
+        }
+        if l.chars().all(|c| c.is_ascii_digit())
+            && let Ok(p) = l.parse::<u32>()
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// 老格式（读不出 pid）锁的兜底陈旧阈值：**历史口径，保留**（v0.1 二进制只写 pid 也读得出，
+/// 所以这条实际上只接"文件被截断/手写"这种边角）。
+const LOCK_STALE_SECS: u64 = 1800;
+/// 写者**已退出**时的回收宽限：防两台机器/两个进程在"刚 create、还没写 pid"的瞬间互相踩。
+const LOCK_ORPHAN_GRACE_SECS: u64 = 120;
+/// 活着的持有者也不会被抢锁 —— 除非它已持有超过这个时长。
+/// 为什么还要上限：极端情况下进程 pid 被复用（真的是别的进程了）会让锁永远不释放；
+/// 24 h 远超任何真实快照（看门狗 15 分钟零进展就掐），所以这个上限不会制造并发。
+const LOCK_MAX_HOLD_SECS: u64 = 86_400;
+
+/// 锁该不该被回收（**纯函数**，单测直接喂数字）。
+/// `holder` = 读写出的 pid；`alive` = `pid_alive(holder)` 的结果；`age_secs` = 锁文件 mtime 年龄。
+fn lock_is_stale(holder: Option<u32>, age_secs: u64, alive: bool) -> bool {
+    match holder {
+        // 活着 ⇒ 只有"活过 24h"才当作 pid 复用（正常快照绝不可能跑满一天）
+        Some(_) if alive => age_secs > LOCK_MAX_HOLD_SECS,
+        // 已退出 ⇒ 宽限后回收（这是**主路径**：上一轮崩了/被看门狗掐了，锁要能自愈）
+        Some(_) => age_secs > LOCK_ORPHAN_GRACE_SECS,
+        // 读不出 pid（老文件/被截断）⇒ 退回历史 30 分钟口径
+        None => age_secs > LOCK_STALE_SECS,
+    }
+}
+
+/// 抢锁结果：`Busy` 带上持有者信息，好让调用方打出**可判读**的跳过原因（而不是默默放行）。
+enum LockTry {
+    Acquired(AutoLock),
+    Busy {
+        holder: Option<u32>,
+        age_secs: u64,
+        alive: bool,
+    },
+}
+
+/// **只读**偷看锁状态：`(持有者 pid, 已持有秒数, 是否仍存活)`；锁文件不存在 ⇒ `None`。
+/// 给 `--dry-run`（不抢锁，但要能回答"真跑会不会被拦"）与 `spawn_auto_backup`（风暴抑制）用。
+fn read_lock_state(path: &Path) -> Option<(Option<u32>, u64, bool)> {
+    let md = fs::metadata(path).ok()?;
+    let age = mtime_of(&md).elapsed().map(|d| d.as_secs()).unwrap_or(0);
+    let pid = fs::read_to_string(path).ok().and_then(|s| marker_pid(&s));
+    let alive = pid.map(pid_alive).unwrap_or(false);
+    Some((pid, age, alive))
+}
+
+/// `backup auto` 的进程间互斥锁（`.auto.lock`）。
 /// 为什么需要：数据写方（build-biz/build-ind/落地脚本…）收尾时各自 spawn 一个 auto，
 /// 而"读锚点 → 判定 → 打快照"是读后写；不加锁会两个进程同时判定"数据变了"、
 /// 各打一份快照（既浪费又互相干扰硬链接基线）。
 struct AutoLock(PathBuf);
 impl AutoLock {
-    fn acquire(path: &Path) -> Option<AutoLock> {
+    fn acquire(path: &Path) -> LockTry {
         if let Ok(md) = fs::metadata(path) {
-            let stale = mtime_of(&md)
-                .elapsed()
-                .map(|d| d.as_secs() > 1800)
-                .unwrap_or(true);
-            if stale {
-                fs::remove_file(path).ok();
+            let mt = mtime_of(&md);
+            let age = mt.elapsed().map(|d| d.as_secs()).unwrap_or(u64::MAX);
+            let holder = fs::read_to_string(path).ok().and_then(|s| marker_pid(&s));
+            let alive = holder.map(pid_alive).unwrap_or(false);
+            if lock_is_stale(holder, age, alive) {
+                // ⚠️ 回收前**复核 mtime 没变**：否则可能把"别人刚刚抢到的新锁"删掉
+                //    （两个进程同时判旧锁陈旧 ⇒ A 删了建新锁 ⇒ B 再删 A 的锁 = 双持有）。
+                //    这是省事版 CAS；残余竞态窗口 = 微秒级，且第二层背压（`_INCOMPLETE` 判活）
+                //    会把漏网的并发拦住（见 `inflight_snapshots`）。
+                if let Ok(md2) = fs::metadata(path)
+                    && mtime_of(&md2) == mt
+                {
+                    let _ = fs::remove_file(path);
+                }
             }
         }
         match fs::OpenOptions::new()
@@ -3722,10 +4039,25 @@ impl AutoLock {
         {
             Ok(mut f) => {
                 use std::io::Write as _;
-                let _ = write!(f, "{}", std::process::id());
-                Some(AutoLock(path.to_path_buf()))
+                let _ = write!(f, "{}", owner_marker_body(std::process::id()));
+                LockTry::Acquired(AutoLock(path.to_path_buf()))
             }
-            Err(_) => None,
+            Err(_) => {
+                // 抢不到 ⇒ 报告当前持有者（可能刚被别人建出来）
+                let md = fs::metadata(path).ok();
+                let age_secs = md
+                    .as_ref()
+                    .and_then(|m| mtime_of(m).elapsed().ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let holder = fs::read_to_string(path).ok().and_then(|s| marker_pid(&s));
+                let alive = holder.map(pid_alive).unwrap_or(false);
+                LockTry::Busy {
+                    holder,
+                    age_secs,
+                    alive,
+                }
+            }
         }
     }
 }
@@ -3733,6 +4065,152 @@ impl Drop for AutoLock {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
     }
+}
+
+/// `dest` 下一份**未完成快照**（有 `_INCOMPLETE`、无 `_COMPLETE`）及其写者状态。
+/// `alive`：`Some(true)` 写者还活着 / `Some(false)` 已退出 / `None` 读不出 pid（老格式空标记）。
+#[derive(Debug, Clone)]
+struct Inflight {
+    stamp: String,
+    /// `_INCOMPLETE` 标记自身 mtime 的年龄（秒）—— 写者**开打时**落这个标记、完成时删掉，
+    /// 所以它是"这一轮什么时候开的"，不是"最后进展"（进展看 `.aborted-*` 与看门狗）。
+    age_secs: u64,
+    pid: Option<u32>,
+    alive: Option<bool>,
+}
+
+impl Inflight {
+    fn to_json(&self) -> serde_json::Value {
+        json!({
+            "stamp": self.stamp,
+            "age_min": self.age_secs / 60,
+            "pid": self.pid,
+            "writer_alive": self.alive,
+        })
+    }
+}
+
+/// 扫 `dest` 里正在写/写残了的快照（**纯读**，不抢锁、不动文件）。
+/// 只认"名字恰好 `YYYYMMDD_HHMMSS`"的目录 —— `.deleting` 残留、`.aborted-*` 标记一概不碰
+/// （口径与 `list_snaps` 一致：`.deleting` 不是快照）。
+fn inflight_snapshots(dest: &Path) -> Vec<Inflight> {
+    let mut out_v: Vec<Inflight> = Vec::new();
+    let Ok(rd) = fs::read_dir(dest) else {
+        return out_v;
+    };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if !(name.len() == 15 && stamp_parts(&name).is_some()) {
+            continue;
+        }
+        let p = e.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let marker = p.join(INCOMPLETE);
+        if !marker.exists() || p.join(COMPLETE).exists() {
+            continue;
+        }
+        let age_secs = fs::metadata(&marker)
+            .ok()
+            .and_then(|m| mtime_of(&m).elapsed().ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let pid = fs::read_to_string(&marker)
+            .ok()
+            .and_then(|s| marker_pid(&s));
+        let alive = pid.map(pid_alive);
+        out_v.push(Inflight {
+            stamp: name,
+            age_secs,
+            pid,
+            alive,
+        });
+    }
+    out_v.sort_by(|a, b| b.stamp.cmp(&a.stamp)); // 新 → 旧（与 list_snaps 同序）
+    out_v
+}
+
+/// 写者已退出/读不出 pid 的未完成档，要等多久才允许起**新一轮**（秒）。
+/// 取 6 h = `质检\备份体检.py::INCOMPLETE_STALE_H`（同一口径）：超过它 B3 已经判红
+/// ⇒ 此时"再等"只会让备份一直停摆（RPO 无限拉长），宁可起新一轮并**大声报出残留**。
+const INFLIGHT_ABANDON_SECS: u64 = 6 * 3600;
+
+/// 背压判据（**纯函数**）：给定未完成档，回答"能不能起新一轮"。
+/// 返回 `(Some(reason), 人读说明)` = 不许起；`(None, 说明)` = 可以起（说明可能非空，如放弃残留）。
+///
+/// 为什么"活着就绝不并行"是硬规则：并发写同一棵树正是 2026-10-20 事故本体
+/// （四份快照互抢 G: 机械盘 IO ⇒ 谁都不前进、`md_tools.exe` 被占死 ⇒ 无法编译）。
+fn verdict_inflight(items: &[Inflight], abandon_secs: u64) -> (Option<&'static str>, String) {
+    if items.is_empty() {
+        return (None, String::new());
+    }
+    let brief = |v: &[Inflight]| {
+        v.iter()
+            .take(3)
+            .map(|i| {
+                format!(
+                    "{}（{} 分钟前开，写者 {}）",
+                    i.stamp,
+                    i.age_secs / 60,
+                    match i.alive {
+                        Some(true) => match i.pid {
+                            Some(p) => format!("pid={p} 仍在跑"),
+                            None => "存活".to_string(),
+                        },
+                        Some(false) => match i.pid {
+                            Some(p) => format!("pid={p} 已退出"),
+                            None => "已退出".to_string(),
+                        },
+                        None => "pid 不可知（老格式标记）".to_string(),
+                    }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" / ")
+    };
+    let live: Vec<&Inflight> = items
+        .iter()
+        .filter(|i| i.alive == Some(true) && i.age_secs <= LOCK_MAX_HOLD_SECS)
+        .collect();
+    if !live.is_empty() {
+        return (
+            Some("in_progress"),
+            format!(
+                "另有快照正在写（{}）⇒ 背压：不起新一轮（并发写同一棵树会把 G: IO 拖死、\
+                 并占住 md_tools.exe 导致无法编译）",
+                brief(&live.into_iter().cloned().collect::<Vec<_>>())
+            ),
+        );
+    }
+    // 写者已退出或读不出 pid：宽限期内等它自己好（可能是刚崩、也可能是老二进制正在写）
+    let recent: Vec<Inflight> = items
+        .iter()
+        .filter(|i| i.age_secs <= abandon_secs)
+        .cloned()
+        .collect();
+    if !recent.is_empty() {
+        return (
+            Some("incomplete_recent"),
+            format!(
+                "有未完成快照且写者已不在（{}）⇒ 背压：宽限 {} 分钟内不起新一轮\
+                 （确认是残骸可清理后由 `backup prune`/人工处理；判据见 备份体检 B3[残骸]）",
+                brief(&recent),
+                abandon_secs / 3600
+            ),
+        );
+    }
+    // 全是"已退出 + 超过宽限"的残骸 ⇒ 允许起（否则备份永久停摆），但必须大声报出来
+    (
+        None,
+        format!(
+            "[backup auto] ⚠ 检测到 {} 份**放弃的未完成快照**（{}）：它们无清单 ⇒ 不会进硬链接基线、\
+             也不会被当成快照参与恢复；本次照常起新一轮，但残留目录仍在吃 G: 空间 ⇒ \
+             判据 备份体检 B12（未完成份数 >1 即判红）会持续报到清理为止",
+            items.len(),
+            brief(items)
+        ),
+    )
 }
 
 /// 数据写方收尾时的**异步触发**：spawn 一个后台 `backup auto` 就返回，不阻塞写方、
@@ -3756,6 +4234,16 @@ pub fn spawn_auto_backup() {
     if std::env::var("ADATA_NO_AUTO_BACKUP")
         .map(|v| v == "1" || v == "true")
         .unwrap_or(false)
+    {
+        return;
+    }
+    // 🔴 **2026-10-23（DEF-20261020-01）：已有**活着的** auto 在跑就不要再 spawn 一个。**
+    // 现场实测（09:31）：同一时刻 **13 个 `md_tools.exe backup auto`** —— 每个都要先把锚点算一遍
+    // （递归扫 182,349 个原始层文件），而它们**一个都不会打快照**（全被节流 skip）。
+    // 这一层在"进程还没起来"时就掐掉风暴，比让子进程自己抢锁再秒退更省（省掉进程启动 + 调度）。
+    // 口径与 `backup auto` 的 locked 分支一致：锚点由持有者记录，跳过不影响 RPO。
+    if let Some((pid, _age, true)) = read_lock_state(&Path::new(DEFAULT_DEST).join(".auto.lock"))
+        && pid != Some(std::process::id())
     {
         return;
     }
@@ -4179,6 +4667,14 @@ mod tests {
         snap_stamp(stamp, tier, label, complete)
     }
 
+    /// 临时目录夹具（与 `materialize_tests::tmpdir` 同款；本模块自备一份，别跨模块引用）。
+    fn tmpdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("md_backup_test_{tag}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
     /// 2026-10-15（老板批 a+b）：原始层大域单列 `raw` 档 + `logs` 任何档都不进。
     ///
     /// 判据能红（**已实测**）：首版把过滤写成 `in_raw_tier(rel) != (tier=="raw")`，
@@ -4552,6 +5048,233 @@ mod tests {
         assert!(!is_throttled(now, Some(now), 0));
         // ⑥ 时钟回拨/未来时间：`saturating_sub` 不得 panic
         assert!(is_throttled(now, Some(now + 999), 480));
+    }
+
+    /// 🔴 **DEF-20261020-01（2026-10-23）**：`.auto.lock` 的"陈旧"**不许再只看时间**。
+    ///
+    /// 事故机理（实测数字）：锁陈旧阈值 **1800 s**，而 `backup list` 实测单份快照
+    /// **2414 s / 3793 s / 17,580 s**（40 分钟 / 63 分钟 / 4.9 小时）⇒ 只要一轮跑过 30 分钟，
+    /// **活着的持有者**就会被判"陈旧"、锁被下一个 auto 抢走 ⇒ 2026-10-20 那次
+    /// 4 个并发 `backup auto`（14:52 / 15:26 / 15:59 / 17:10）+ 4 份 `_COMPLETE=False` 残骸。
+    ///
+    /// 自证能红：把 `Some(_) if alive => age > LOCK_MAX_HOLD_SECS` 改回"只看 `age > 1800`"
+    /// ⇒ ①②④ 三条红（活着的持有者被抢锁）。
+    #[test]
+    fn lock_is_stale_never_steals_a_live_holder() {
+        let p = Some(20264u32);
+        // ① 活着的持有者跑了 5 小时（实测最长一份 4.9h）⇒ **绝不抢锁**（旧逻辑在此抢锁 = 事故）
+        assert!(!lock_is_stale(p, 5 * 3600, true));
+        // ② 活着的持有者刚起 30 分钟（正常一份快照的中位时长）⇒ 不抢
+        assert!(!lock_is_stale(p, 1800, true));
+        // ③ 活着但已持有 25 小时 ⇒ 判"pid 可能被复用"，允许回收（24h 远超任何真实快照）
+        assert!(lock_is_stale(p, 25 * 3600, true));
+        // ④ 持有者已退出 ⇒ 宽限期内不回收（防"刚 create、还没写 pid"时互相踩）
+        assert!(!lock_is_stale(p, 60, false));
+        // ⑤ 持有者已退出且过了宽限 ⇒ 必须回收（这是自愈主路径：上一轮崩了/被看门狗掐了）
+        assert!(lock_is_stale(p, LOCK_ORPHAN_GRACE_SECS + 60, false));
+        // ⑥ 上一轮跑满 4.9h 后被看门狗掐掉 ⇒ 锁必须能立刻回收，**不许**等满 24 小时
+        assert!(lock_is_stale(p, 8 * 3600, false));
+        // ⑦ 读不出 pid（老格式/被截断）⇒ 退回历史 30 分钟口径
+        assert!(!lock_is_stale(None, 29 * 60, false));
+        assert!(lock_is_stale(None, 31 * 60, false));
+    }
+
+    /// 锁内容格式：**首行裸 pid**（老二进制只 `trim()` 比对）+ `pid=`/`started=` 行（给人/排障）。
+    /// 两种格式都必须解析得出来 —— 老锁文件不能被当成"读不出 pid"而按 30 分钟口径误回收。
+    #[test]
+    fn marker_pid_parses_legacy_and_new_format() {
+        assert_eq!(marker_pid("12345"), Some(12345), "老格式：裸 pid");
+        assert_eq!(marker_pid("12345\n"), Some(12345));
+        assert_eq!(
+            marker_pid(&owner_marker_body(4321)),
+            Some(4321),
+            "新格式首行仍是裸 pid"
+        );
+        assert_eq!(
+            marker_pid("pid=777\nstarted=1792088084\n"),
+            Some(777),
+            "没有首行裸 pid 时靠 pid= 行"
+        );
+        assert_eq!(marker_pid(""), None);
+        assert_eq!(marker_pid("garbage"), None);
+        // ⚠️ 只有 `started=` 行时**不许**把时间当 pid（会误判成"某个活着的进程持有锁"）
+        assert_eq!(marker_pid("started=1792088084\n"), None);
+    }
+
+    /// 抢锁的进程间行为：第二个人拿不到 ⇒ `Busy` 且**带上持有者 pid**（可判读的跳过原因）；
+    /// 持有者退出后 ⇒ 必须能自愈拿回。
+    /// 自证能红：把 `create_new(true)` 改成 `create(true)`（覆盖写）⇒ 第二次也"抢到"、断言红。
+    #[test]
+    fn auto_lock_is_exclusive_and_reports_holder() {
+        let base = tmpdir("autolock");
+        let lock = base.join(".auto.lock");
+        let first = match AutoLock::acquire(&lock) {
+            LockTry::Acquired(g) => g,
+            LockTry::Busy { .. } => panic!("首次抢锁必须成功"),
+        };
+        // 锁文件里记的是自己的 pid（老二进制也读得懂：首行裸 pid）
+        let body = fs::read_to_string(&lock).unwrap();
+        assert_eq!(marker_pid(&body), Some(std::process::id()));
+        match AutoLock::acquire(&lock) {
+            LockTry::Acquired(_) => panic!("第二个持锁者必须拿不到（否则就是并发快照）"),
+            LockTry::Busy {
+                holder,
+                alive,
+                age_secs,
+            } => {
+                assert_eq!(holder, Some(std::process::id()));
+                assert!(alive, "持有者（本进程）必须被判活");
+                assert!(age_secs < 60, "刚建的锁，年龄应≈0，实得 {age_secs}");
+            }
+        }
+        drop(first);
+        assert!(!lock.exists(), "Drop 必须释放锁文件");
+        assert!(
+            matches!(AutoLock::acquire(&lock), LockTry::Acquired(_)),
+            "释放后必须能重新抢到"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// 崩溃留下的**陈旧锁**（写者已死 + 早已过宽限）必须能被回收，否则备份永久停摆。
+    /// ⚠️ 用"肯定不存在的 pid"造死锁（`OpenProcess` 失败但**不是** ACCESS_DENIED ⇒ 判死）；
+    /// 自证能红：把 `lock_is_stale` 改成恒 false（永不回收）⇒ 这条红。
+    #[test]
+    fn auto_lock_reaps_stale_lock_from_dead_writer() {
+        let base = tmpdir("autolock_stale");
+        let lock = base.join(".auto.lock");
+        let dead_pid = 0xFFFF_FFFEu32; // 不存在的 pid（OpenProcess 非法参数）
+        assert!(!pid_alive(dead_pid), "夹具前提：这个 pid 必须被判死");
+        assert!(!pid_alive(0), "pid 0 非法 ⇒ 判死");
+        assert!(pid_alive(std::process::id()), "自己的 pid 必须判活");
+        fs::write(&lock, owner_marker_body(dead_pid)).unwrap();
+        {
+            let f = fs::File::options().write(true).open(&lock).unwrap();
+            f.set_modified(SystemTime::now() - std::time::Duration::from_secs(3600))
+                .unwrap();
+        }
+        match AutoLock::acquire(&lock) {
+            // ⚠️ 必须绑到变量上（`Acquired(_)` 会立刻 drop ⇒ 顺手把锁文件删掉，断言就看不见内容了）
+            LockTry::Acquired(g) => {
+                assert_eq!(
+                    marker_pid(&fs::read_to_string(&lock).unwrap()),
+                    Some(std::process::id()),
+                    "回收后锁属于本进程"
+                );
+                drop(g);
+            }
+            LockTry::Busy { holder, .. } => panic!("死锁必须被回收，实得 Busy(holder={holder:?})"),
+        }
+        assert!(!lock.exists(), "guard drop 后锁文件必须消失");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// 🔴 **背压判据**（DEF-20261020-01 的核心）：**有写者还活着就绝不起新一轮**。
+    /// 这条覆盖 `backup snapshot`（手工/「A-data backup raw」计划任务）这条不持 auto 锁的路径 ——
+    /// 2026-10-20 那 4 份里有就是被这种"没锁的写者"叠上去的。
+    /// 自证能红：把 `alive == Some(true)` 那一支删掉（只按时长判）⇒ ① 红（活写者被当成可并行的残留）。
+    #[test]
+    fn backpressure_blocks_live_writer_and_bounds_stall() {
+        let mk = |stamp: &str, age_secs: u64, pid: Option<u32>, alive: Option<bool>| Inflight {
+            stamp: stamp.to_string(),
+            age_secs,
+            pid,
+            alive,
+        };
+        // ① 无未完成档 ⇒ 放行，且无告警
+        assert_eq!(verdict_inflight(&[], INFLIGHT_ABANDON_SECS).0, None);
+        // ② 写者活着（10 分钟前开的那份正在写）⇒ **拦**，且说明里要带 stamp 与 pid（可判读）
+        let (r, msg) = verdict_inflight(
+            &[mk("20261020_145357", 600, Some(35684), Some(true))],
+            INFLIGHT_ABANDON_SECS,
+        );
+        assert_eq!(r, Some("in_progress"), "活写者必须挡住新一轮");
+        assert!(
+            msg.contains("20261020_145357") && msg.contains("35684"),
+            "{msg}"
+        );
+        // ③ 写者已退出但还很新（可能刚崩/老二进制正在写）⇒ 宽限期内也拦
+        let (r, _) = verdict_inflight(
+            &[mk("20261020_160158", 600, Some(28392), Some(false))],
+            INFLIGHT_ABANDON_SECS,
+        );
+        assert_eq!(r, Some("incomplete_recent"));
+        // ④ 读不出 pid（老格式空 `_INCOMPLETE`）⇒ 保守起见同样拦（没法证明没人在写）
+        let (r, _) = verdict_inflight(
+            &[mk("20261020_152735", 60, None, None)],
+            INFLIGHT_ABANDON_SECS,
+        );
+        assert_eq!(r, Some("incomplete_recent"));
+        // ⑤ 混合（一份刚退出 + 一份活）⇒ 只要有一个活的就拦
+        let (r, _) = verdict_inflight(
+            &[
+                mk("20261020_160158", 600, Some(1), Some(false)),
+                mk("20261020_171327", 60, Some(2), Some(true)),
+            ],
+            INFLIGHT_ABANDON_SECS,
+        );
+        assert_eq!(r, Some("in_progress"));
+        // ⑥ 全是"死 + 超宽限"的残骸 ⇒ **放行**（否则备份永久停摆 = RPO 无限拉长），但必须告警
+        let (r, msg) = verdict_inflight(
+            &[mk(
+                "20261020_085408",
+                INFLIGHT_ABANDON_SECS + 3600,
+                Some(1),
+                Some(false),
+            )],
+            INFLIGHT_ABANDON_SECS,
+        );
+        assert_eq!(r, None, "放弃的残骸不许永久挡住备份");
+        assert!(msg.contains("放弃的未完成快照"), "{msg}");
+        // ⑦ 活着的写者超 24h ⇒ 当作 pid 复用（放行 + 告警），与 `lock_is_stale` 同口径
+        let (r, _) = verdict_inflight(
+            &[mk("20261019_235138", 25 * 3600, Some(4), Some(true))],
+            INFLIGHT_ABANDON_SECS,
+        );
+        assert_eq!(r, None);
+    }
+
+    /// `inflight_snapshots` 的扫描口径：只认"恰好 stamp 格式 + 有 `_INCOMPLETE` + 无 `_COMPLETE`"，
+    /// 并把写者 pid/存活读出来（这是背压的输入，读错了就是误拦或误放）。
+    /// 自证能红：把 `if !marker.exists() || p.join(COMPLETE).exists()` 的 `||` 改成 `&&` ⇒ ② 红。
+    #[test]
+    fn inflight_scan_ignores_complete_and_junk_and_reads_writer() {
+        let base = tmpdir("inflight");
+        // ① 完整档 ⇒ 不算未完成
+        fixture_complete(&base, "20261022_234501", 0).unwrap();
+        // ② 正在写（新格式 marker 带本进程 pid）⇒ 必须认出来且判活
+        let live = base.join("20261023_091500");
+        fs::create_dir_all(live.join("mirror")).unwrap();
+        fs::write(live.join(INCOMPLETE), owner_marker_body(std::process::id())).unwrap();
+        // ③ 老格式空 marker（老二进制留下的残骸）⇒ 认得出，但 pid/alive 未知
+        fixture_incomplete(&base, "20261020_145357", Some(0)).unwrap();
+        // ④ 非 stamp 名 / `.deleting` 残留 ⇒ 一概不碰（它们不是快照）
+        fs::create_dir_all(base.join("notastamp")).unwrap();
+        fs::write(base.join("notastamp").join(INCOMPLETE), b"x").unwrap();
+        fs::create_dir_all(base.join("20261020_141702.deleting")).unwrap();
+        fs::write(base.join("20261020_141702.deleting").join(INCOMPLETE), b"x").unwrap();
+        let got = inflight_snapshots(&base);
+        let stamps: Vec<String> = got.iter().map(|i| i.stamp.clone()).collect();
+        assert_eq!(
+            stamps,
+            vec!["20261023_091500".to_string(), "20261020_145357".to_string()],
+            "只认未完成的真 stamp 目录（新 → 旧）"
+        );
+        assert_eq!(got[0].pid, Some(std::process::id()));
+        assert_eq!(got[0].alive, Some(true), "本进程写的标记必须判活");
+        assert_eq!(got[1].pid, None, "老格式空 marker ⇒ pid 不可知");
+        assert_eq!(got[1].alive, None);
+        assert!(
+            got[0].age_secs < 120,
+            "标记刚写，年龄应≈0，实得 {}",
+            got[0].age_secs
+        );
+        // 整棵树一起喂给判据：有活写者 ⇒ 拦
+        assert_eq!(
+            verdict_inflight(&got, INFLIGHT_ABANDON_SECS).0,
+            Some("in_progress")
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

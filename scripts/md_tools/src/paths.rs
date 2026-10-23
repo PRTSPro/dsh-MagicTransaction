@@ -44,9 +44,86 @@ pub const RAW_ROOT: &str = "D:/A-data/raw";
 /// `status.rs`（事实层切片 + 中段缺日对账）、`alpha_panel.rs`（ETF 日线面板）。
 pub const FACT_ROOT: &str = "D:/A-data/fact";
 
+// ─────────────────────────────────────────────────────────────────────────────
+// 运行时覆盖（2026-10-23 实盘容器化）：**同一份二进制，Windows 本机与 Linux 容器都读对位置**
+//
+// 起因：实盘系统要跑在腾讯云 Linux 服务器上，那里没有 D:/E: 盘，事实层挂在 `/data/fact`。
+// 只改常量不行 —— 本机（回测/日更）与容器（Linux）用的必须是**同一个编译产物**，否则
+// 「回测在这台、实盘在那台」又变成两套口径。
+//
+// 语义与 Python 正本 `scripts\v2\路径.py` 的 `ADATA_ROOT` / `ADATA_RAW_ROOT` /
+// `ADATA_FACT_ROOT` **完全一致**（那三个变量本来就存在，本函数只是让 Rust 侧也认它们）：
+//   · 未设 / 设成空串 ⇒ 用编译期常量（**Windows 行为逐位不变**）
+//   · 设了 ⇒ 用它（去掉尾部分隔符，拼接不产生双斜杠）
+//
+// ⚠️ 刻意**不做** Python 侧的「设了但目录不存在 ⇒ 抛错」检查：调用点分布在 `status`
+//    （只读面板，缺目录要降级显示而不是崩）与 `build-biz`（`--raw` 的缺省值，用户可显式
+//    覆盖）—— 抛错会把「看一眼状态」变成硬失败。目录存在性由各自 `is_dir()` 分支与门禁判据管。
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// **运行时**事实层根：`ADATA_FACT_ROOT` 优先，缺省 = [`FACT_ROOT`]。
+pub fn fact_root() -> String {
+    resolve_root("ADATA_FACT_ROOT", FACT_ROOT)
+}
+
+/// **运行时**原始层根：`ADATA_RAW_ROOT` 优先，缺省 = [`RAW_ROOT`]。
+#[allow(dead_code)]
+pub fn raw_root() -> String {
+    resolve_root("ADATA_RAW_ROOT", RAW_ROOT)
+}
+
+/// **运行时**仓根：`ADATA_ROOT` 优先，缺省 = [`ROOT`]。
+#[allow(dead_code)]
+pub fn repo_root() -> String {
+    resolve_root("ADATA_ROOT", ROOT)
+}
+
+/// 环境变量解析（**纯函数**：getter 注入 ⇒ 测试不碰进程全局环境，避免测试并行竞态）。
+fn resolve_root_with(key: &str, default: &str, get: impl Fn(&str) -> Option<String>) -> String {
+    match get(key) {
+        Some(v) => {
+            let t = v.trim();
+            if t.is_empty() {
+                default.to_string()
+            } else {
+                t.trim_end_matches(['/', '\\']).to_string()
+            }
+        }
+        None => default.to_string(),
+    }
+}
+
+fn resolve_root(key: &str, default: &str) -> String {
+    resolve_root_with(key, default, |k| std::env::var(k).ok())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 运行时覆盖：未设 / 空串 ⇒ 常量；设了 ⇒ 去尾分隔符后生效。
+    /// 用纯函数 + 假 getter ⇒ 不动进程环境（测试并行安全）。
+    #[test]
+    fn env_override_resolves_or_falls_back() {
+        let d = "D:/A-data/fact";
+        assert_eq!(resolve_root_with("ADATA_FACT_ROOT", d, |_| None), d);
+        assert_eq!(resolve_root_with("ADATA_FACT_ROOT", d, |_| Some(String::new())), d);
+        assert_eq!(resolve_root_with("ADATA_FACT_ROOT", d, |_| Some("   ".into())), d);
+        assert_eq!(
+            resolve_root_with("ADATA_FACT_ROOT", d, |_| Some("/data/fact/".into())),
+            "/data/fact",
+            "必须去掉尾斜杠（拼接会出双斜杠）"
+        );
+        assert_eq!(
+            resolve_root_with("ADATA_FACT_ROOT", d, |_| Some(" /data/fact ".into())),
+            "/data/fact",
+            "必须 trim 空白"
+        );
+        // 真实环境未设时 = 常量（Windows 本机口径，逐位不变）
+        if std::env::var("ADATA_FACT_ROOT").is_err() {
+            assert_eq!(fact_root(), FACT_ROOT);
+        }
+    }
 
     /// 常量值 = 迁移口径的写死值。**改这里 = 改盘**，必须同时改 Python 正本（见下一个测试）。
     #[test]

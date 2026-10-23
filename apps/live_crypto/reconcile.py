@@ -1,0 +1,568 @@
+# -*- coding: utf-8 -*-
+r"""**对账原语**：本地台账（成交 / 持仓 / 权益）vs 交易所真值，逐笔比对出**结构化差异清单**。
+
+工作区原型：`工作区\加密实盘通道_20261023\`。设计目标只有一句话：
+**让"本地记的"和"交易所认的"不一致这件事，变成一个可判红/判绿的布尔**，
+而不是"打开两个界面用眼睛比"。
+
+## 0. 为什么对账是实盘的第一等公民（不是附属功能）
+
+老板的验收条件写死了：「**连续 14 天对账零异常**才接真金下单」。所以对账不能是
+"事后写个脚本看看"，它必须是**执行层每个交易日必跑、且结果可机读**的判据。
+本模块只做**比对**（纯函数，不联网、不写库），取数由调用方决定：
+
+```
+本地台账(成交/持仓/权益)  ─┐
+                          ├─→ reconcile() ─→ ReconcileReport{zero_anomaly, anomalies[]}
+交易所真值(orders/trades/  ─┘
+           positions/account)
+```
+
+## 1. 六类差异（与任务书一致，一个不多一个不少）
+
+| 类别 | 含义 | 典型成因 |
+|:--|:--|:--|
+| `MISSING_ORDER` | **缺单**：本地有、交易所有 | 下单请求丢了/本地记了但实际被拒；或漏同步 |
+| `EXTRA_ORDER` | **多单**：交易所有、本地无 | 手工在 App 下过单；重试造出第二单（**最危险**） |
+| `QTY_MISMATCH` | **数量不符**：同一笔的 qty 不同 | 部分成交未回填；小数精度截断 |
+| `PRICE_MISMATCH` | **价格不符**：同一笔的 price 不同 | 滑点/均价 vs 成交价混用；改单未回填 |
+| `POSITION_MISMATCH` | **持仓不符**：净持仓（或开仓均价）不同 | 上面四类的累积后果；资金费率/ADL 未记 |
+| `EQUITY_MISMATCH` | **权益不符**：钱包/保证金/可用余额不同 | 手续费、资金费、未实现盈亏口径不一致 |
+
+**零异常必须显式**：`report.zero_anomaly is True` + `verdict == "ZERO_ANOMALY"` +
+`summary` 里带核对条数 —— 不用"空列表"含糊了事（空列表既可能是"真的没问题"，
+也可能是"根本没比"）。
+
+## 2. 字段归一：两侧都过同一个 normalizer
+
+交易所字段是 `clientOrderId/origQty/executedQty/positionAmt/entryPrice`（camelCase 字符串数字），
+本地台账大概率是 snake_case。**不归一就会产生假差异**（"价格不符"，其实只是字段名不同）。
+因此所有输入都先过 `norm_*()`，支持两种拼写，数字一律 `Decimal`。
+
+## 3. 刻意**不**比的东西（写清边界，避免"以为查了其实没查"）
+
+1. **已结束订单（FILLED/CANCELED/EXPIRED）不在 orders 维度比**：
+   官方 `GET /fapi/v1/openOrders` 只给"当前挂单"，历史单要去 `allOrders`（仅保留近 7 天）。
+   拿 open 集合去比全量本地订单，会把每笔已成交单都报成"缺单"（**假绿的反面：假红**）。
+   ⇒ orders 维度只比**未结束集合**；已成交的部分由 trades / positions 维度兜住。
+2. **成交（trades）用 `orderId` + 成交 `id` 配对**：官方 `userTrades` 响应里**没有**
+   `clientOrderId`（只有 `orderId`/`id`/`price`/`qty`/`time`…，2026-10-23 抄录），
+   所以本地台账必须**存下 `orderId`** 才能逐笔对；存不下的只能按 (symbol, side, price, qty)
+   配对，遇到同价同量多笔会合并计数（`paired_by="composite"` 会在报告里标出来）。
+3. **资金费用（funding fee）不从 trades 推断**：它在 `income` 流里（`/fapi/v1/income`，
+   `incomeType=FUNDING_FEE`），本原型未实现 ⇒ 权益差异里若出现"正好是 8 小时一次的金额"，
+   先怀疑资金费没入账，而不是去改对账阈值。
+4. **不做跨日累计**：`equity` 比的是**同一时刻**的快照；本地快照与交易所快照时间差 > 5s 时
+   会给出 `stale_equity_snapshot` 提示（未实现盈亏变动会造成假差异）。
+5. **不猜**：任何一侧缺字段 ⇒ 该条记 `note="无法比对：缺字段 X"` 并**计入 anomalies**
+   （fail-closed：宁可判红让人看，也不静默放过）。
+
+## 4. 容差（默认全 0，可显式放宽 —— 但放宽要留痕）
+
+价格/数量默认**严格相等**（交易所返回的是字符串定点数，`Decimal` 精确比较没有浮点问题）。
+权益默认容差 `0.01 USDT`（交易所同一字段在不同端点间偶有 1e-8 级差异）。
+`Tolerances.to_dict()` 会进报告 —— 改容差必须能从报告里看出来。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import Any, Iterable, Mapping, Sequence
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:                                   # pragma: no cover
+    pass
+
+#: 六类差异（顺序 = 报告里的展示顺序 = 严重度从高到低）
+KIND_MISSING_ORDER = "MISSING_ORDER"
+KIND_EXTRA_ORDER = "EXTRA_ORDER"
+KIND_QTY_MISMATCH = "QTY_MISMATCH"
+KIND_PRICE_MISMATCH = "PRICE_MISMATCH"
+KIND_POSITION_MISMATCH = "POSITION_MISMATCH"
+KIND_EQUITY_MISMATCH = "EQUITY_MISMATCH"
+KINDS: tuple[str, ...] = (KIND_MISSING_ORDER, KIND_EXTRA_ORDER, KIND_QTY_MISMATCH,
+                          KIND_PRICE_MISMATCH, KIND_POSITION_MISMATCH, KIND_EQUITY_MISMATCH)
+
+#: 交易所"未结束"状态（只有这些才参与 orders 维度比对，见模块头 §3.1）
+OPEN_STATUSES = frozenset({"NEW", "PARTIALLY_FILLED", "PENDING_NEW"})
+
+#: 权益字段（本地 ↔ 交易所 account 字段）
+EQUITY_FIELDS: tuple[tuple[str, str], ...] = (
+    ("total_wallet_balance", "totalWalletBalance"),
+    ("total_margin_balance", "totalMarginBalance"),
+    ("available_balance", "availableBalance"),
+)
+
+
+# ---------------------------------------------------------------- 归一
+
+def _dec(v: Any) -> Decimal | None:
+    """任何数字表示 → `Decimal`；空/不可解析 ⇒ `None`（调用方按"缺字段"处理）。"""
+    if v is None or v == "":
+        return None
+    if isinstance(v, Decimal):
+        return v
+    try:
+        return Decimal(str(v))
+    except (InvalidOperation, ValueError):
+        return None
+
+
+def _pick(d: Mapping[str, Any], keys: Iterable[str]) -> Any:
+    for k in keys:
+        if k in d and d[k] is not None and d[k] != "":
+            return d[k]
+    return None
+
+
+def norm_order(o: Mapping[str, Any]) -> dict:
+    """订单 → 统一结构（两侧同一套键；同时保留 `raw` 便于追证）。"""
+    return {
+        "client_order_id": _pick(o, ("client_order_id", "clientOrderId", "cid", "origClientOrderId")),
+        "exchange_order_id": _pick(o, ("exchange_order_id", "orderId", "order_id")),
+        "symbol": _pick(o, ("symbol",)),
+        "side": (_pick(o, ("side",)) or "").upper() or None,
+        "type": (_pick(o, ("type", "origType")) or "").upper() or None,
+        "status": (_pick(o, ("status",)) or "").upper() or None,
+        "qty": _dec(_pick(o, ("qty", "origQty", "quantity"))),
+        "price": _dec(_pick(o, ("price",))),
+        "filled_qty": _dec(_pick(o, ("filled_qty", "executedQty", "cumQty"))),
+        "avg_price": _dec(_pick(o, ("avg_price", "avgPrice"))),
+        "reduce_only": _pick(o, ("reduce_only", "reduceOnly")),
+        "position_side": (_pick(o, ("position_side", "positionSide")) or None),
+        "update_ms": _pick(o, ("update_ms", "updateTime", "time")),
+        "raw": dict(o),
+    }
+
+
+def norm_trade(t: Mapping[str, Any]) -> dict:
+    """成交 → 统一结构（官方 userTrades 字段见模块头 §3.2）。"""
+    return {
+        "trade_id": _pick(t, ("trade_id", "id")),
+        "exchange_order_id": _pick(t, ("exchange_order_id", "orderId", "order_id")),
+        "client_order_id": _pick(t, ("client_order_id", "clientOrderId", "cid")),
+        "symbol": _pick(t, ("symbol",)),
+        "side": (_pick(t, ("side",)) or "").upper() or None,
+        "position_side": (_pick(t, ("position_side", "positionSide")) or None),
+        "qty": _dec(_pick(t, ("qty", "quantity"))),
+        "price": _dec(_pick(t, ("price",))),
+        "commission": _dec(_pick(t, ("commission",))),
+        "commission_asset": _pick(t, ("commission_asset", "commissionAsset")),
+        "realized_pnl": _dec(_pick(t, ("realized_pnl", "realizedPnl"))),
+        "time_ms": _pick(t, ("time_ms", "time")),
+        "raw": dict(t),
+    }
+
+
+def norm_position(p: Mapping[str, Any]) -> dict:
+    return {
+        "symbol": _pick(p, ("symbol",)),
+        "position_side": (_pick(p, ("position_side", "positionSide")) or "BOTH"),
+        "qty": _dec(_pick(p, ("qty", "positionAmt", "position_amt"))),
+        "entry_price": _dec(_pick(p, ("entry_price", "entryPrice"))),
+        "mark_price": _dec(_pick(p, ("mark_price", "markPrice"))),
+        "leverage": _dec(_pick(p, ("leverage",))),
+        "raw": dict(p),
+    }
+
+
+def norm_equity(e: Mapping[str, Any]) -> dict:
+    """权益：本地可用 snake_case，也可直接塞交易所 account 原始 dict（camelCase）。"""
+    out: dict[str, Decimal | None] = {}
+    for snake, camel in EQUITY_FIELDS:
+        out[snake] = _dec(_pick(e, (snake, camel)))
+    out["as_of_ms"] = _pick(e, ("as_of_ms", "updateTime"))
+    return out
+
+
+# ---------------------------------------------------------------- 数据结构
+
+@dataclass
+class Tolerances:
+    qty_abs: Decimal = Decimal("0")
+    price_abs: Decimal = Decimal("0")
+    position_qty_abs: Decimal = Decimal("0")
+    position_price_abs: Decimal = Decimal("0")
+    equity_abs: Decimal = Decimal("0.01")
+    equity_snapshot_max_gap_ms: int = 5_000
+
+    def to_dict(self) -> dict:
+        return {k: str(v) if isinstance(v, Decimal) else v for k, v in self.__dict__.items()}
+
+
+@dataclass
+class Anomaly:
+    kind: str
+    key: str
+    note: str = ""
+    symbol: str | None = None
+    local: Any = None
+    exchange: Any = None
+    delta: str | None = None
+
+    def to_dict(self) -> dict:
+        return {"kind": self.kind, "key": self.key, "symbol": self.symbol,
+                "note": self.note, "local": self.local, "exchange": self.exchange,
+                "delta": self.delta}
+
+
+@dataclass
+class ReconcileReport:
+    anomalies: list[Anomaly] = field(default_factory=list)
+    checked: dict[str, int] = field(default_factory=dict)
+    tolerances: dict = field(default_factory=dict)
+    env: str = ""
+    checked_at: str = ""
+
+    # -- 判据 -------------------------------------------------------------------
+    @property
+    def zero_anomaly(self) -> bool:
+        return not self.anomalies
+
+    @property
+    def verdict(self) -> str:
+        return "ZERO_ANOMALY" if self.zero_anomaly else "ANOMALIES_FOUND"
+
+    def by_kind(self) -> dict[str, int]:
+        out = {k: 0 for k in KINDS}
+        for a in self.anomalies:
+            out[a.kind] = out.get(a.kind, 0) + 1
+        return out
+
+    def summary(self) -> str:
+        c = self.checked
+        counts = ", ".join(f"{k}={v}" for k, v in c.items())
+        if self.zero_anomaly:
+            return (f"zero-anomaly：六类差异全部未命中（核对 {counts}）"
+                    f"；容差 {self.tolerances}")
+        breakdown = ", ".join(f"{k}×{n}" for k, n in self.by_kind().items() if n)
+        return (f"发现 {len(self.anomalies)} 条差异（{breakdown}）；核对 {counts}"
+                f"；容差 {self.tolerances}")
+
+    def to_dict(self) -> dict:
+        return {"verdict": self.verdict, "zero_anomaly": self.zero_anomaly,
+                "anomaly_count": len(self.anomalies), "by_kind": self.by_kind(),
+                "checked": dict(self.checked), "tolerances": self.tolerances,
+                "env": self.env, "checked_at": self.checked_at,
+                "anomalies": [a.to_dict() for a in self.anomalies],
+                "summary": self.summary()}
+
+
+# ---------------------------------------------------------------- 比对核心
+
+def _cmp_dec(a: Decimal | None, b: Decimal | None, tol: Decimal) -> tuple[bool, str | None]:
+    """比较两个 Decimal；返回值 `(相等, delta 描述)`。缺一侧 ⇒ 不相等（由调用方记 note）。"""
+    if a is None or b is None:
+        return (False, None)
+    d = a - b
+    if abs(d) <= tol:
+        return (True, None)
+    return (False, str(d))
+
+
+def _match_orders(local: Sequence[dict], exch: Sequence[dict]) -> tuple[list, list, list]:
+    """按 `client_order_id`（优先）或 `exchange_order_id` 配对；返回 (配对, 仅本地, 仅交易所)。"""
+    def key_of(o: Mapping[str, Any]) -> list[str]:
+        ks: list[str] = []
+        if o.get("client_order_id"):
+            ks.append(f"cid:{o['client_order_id']}")
+        if o.get("exchange_order_id") is not None:
+            ks.append(f"oid:{o['exchange_order_id']}")
+        return ks
+
+    used: set[int] = set()
+    pairs: list[tuple[dict, dict]] = []
+    for lo in local:
+        lk = key_of(lo)
+        hit = None
+        for i, eo in enumerate(exch):
+            if i in used:
+                continue
+            if set(lk) & set(key_of(eo)):
+                hit = i
+                break
+        if hit is None:
+            continue
+        used.add(hit)
+        pairs.append((lo, exch[hit]))
+    only_local = [o for o in local if not any(o is p[0] for p in pairs)]
+    only_exch = [o for i, o in enumerate(exch) if i not in used]
+    return pairs, only_local, only_exch
+
+
+def _match_trades(local: Sequence[dict], exch: Sequence[dict]) -> tuple[list, list, list, str]:
+    """成交配对：优先 `(orderId, trade_id)`；退化到 `(symbol, side, qty, price)` 计数配对。"""
+    strat = "order_id+trade_id"
+    pairs: list[tuple[dict, dict]] = []
+    used: set[int] = set()
+    rest_local: list[dict] = []
+    for lt in local:
+        if lt.get("exchange_order_id") is None or lt.get("trade_id") is None:
+            rest_local.append(lt)
+            continue
+        hit = None
+        for i, et in enumerate(exch):
+            if i in used:
+                continue
+            if (et.get("exchange_order_id") == lt.get("exchange_order_id")
+                    and str(et.get("trade_id")) == str(lt.get("trade_id"))):
+                hit = i
+                break
+        if hit is None:
+            rest_local.append(lt)
+        else:
+            used.add(hit)
+            pairs.append((lt, exch[hit]))
+    # 退化层：同 (symbol, side, qty, price) 一对一消耗
+    still_local: list[dict] = []
+    for lt in rest_local:
+        hit = None
+        for i, et in enumerate(exch):
+            if i in used:
+                continue
+            if (et.get("symbol") == lt.get("symbol") and et.get("side") == lt.get("side")
+                    and et.get("qty") == lt.get("qty") and et.get("price") == lt.get("price")):
+                hit = i
+                break
+        if hit is None:
+            still_local.append(lt)
+        else:
+            used.add(hit)
+            pairs.append((lt, exch[hit]))
+            strat = "order_id+trade_id+composite"
+    only_exch = [t for i, t in enumerate(exch) if i not in used]
+    return pairs, still_local, only_exch, strat
+
+
+def reconcile(local: Mapping[str, Any], exchange: Mapping[str, Any], *,
+              tolerances: Tolerances | None = None, env: str = "",
+              require_equity: bool = True,
+              require_positions: bool = True) -> ReconcileReport:
+    """逐笔对账。**纯函数**（不联网、不写库）⇒ 可在自测里构造任意差异。
+
+    `local` 支持键：`orders` / `trades` / `positions` / `equity` / `as_of_ms`（均可缺）
+    `exchange` 支持键：`orders` / `trades` / `positions` / `account`（`account` 可直接是
+    `/fapi/v2/account` 的原始响应）
+    """
+    tol = tolerances or Tolerances()
+    rep = ReconcileReport(tolerances=tol.to_dict(), env=env,
+                          checked_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+
+    # ---------------- ① 订单（仅未结束集合，见模块头 §3.1）
+    l_orders = [norm_order(o) for o in (local.get("orders") or [])]
+    l_orders_open = [o for o in l_orders if (o.get("status") or "") in OPEN_STATUSES]
+    e_orders = [norm_order(o) for o in (exchange.get("orders") or [])]
+    e_orders_open = [o for o in e_orders if (o.get("status") or "") in OPEN_STATUSES
+                     or not o.get("status")]
+    pairs, only_local, only_exch = _match_orders(l_orders_open, e_orders_open)
+    rep.checked["orders"] = len(l_orders_open) + len(e_orders_open)
+    for o in only_local:
+        rep.anomalies.append(Anomaly(
+            kind=KIND_MISSING_ORDER, key=_okey(o), symbol=o.get("symbol"),
+            local=_slim(o), exchange=None,
+            note="本地记为未结束，但交易所当前挂单里没有（可能已被拒/已结束未回填）"))
+    for o in only_exch:
+        rep.anomalies.append(Anomaly(
+            kind=KIND_EXTRA_ORDER, key=_okey(o), symbol=o.get("symbol"),
+            local=None, exchange=_slim(o),
+            note="交易所有挂单，本地台账没有（手工下单？重试造出第二单？）"))
+    for lo, eo in pairs:
+        eq, dq = _cmp_dec(lo.get("qty"), eo.get("qty"), tol.qty_abs)
+        if not eq:
+            rep.anomalies.append(Anomaly(
+                kind=KIND_QTY_MISMATCH, key=_okey(lo), symbol=lo.get("symbol"),
+                local=str(lo.get("qty")), exchange=str(eo.get("qty")), delta=dq,
+                note="订单数量不一致" if dq else "一侧缺 qty 字段，无法比对"))
+        ep, dp = _cmp_dec(lo.get("price"), eo.get("price"), tol.price_abs)
+        if not ep:
+            rep.anomalies.append(Anomaly(
+                kind=KIND_PRICE_MISMATCH, key=_okey(lo), symbol=lo.get("symbol"),
+                local=str(lo.get("price")), exchange=str(eo.get("price")), delta=dp,
+                note="订单价格不一致" if dp else "一侧缺 price 字段，无法比对"))
+
+    # ---------------- ② 成交（逐笔）
+    l_trades = [norm_trade(t) for t in (local.get("trades") or [])]
+    e_trades = [norm_trade(t) for t in (exchange.get("trades") or [])]
+    tpairs, t_only_local, t_only_exch, strat = _match_trades(l_trades, e_trades)
+    rep.checked["trades"] = len(l_trades) + len(e_trades)
+    rep.checked["trade_pairs"] = len(tpairs)
+    if strat != "order_id+trade_id":
+        rep.checked["trades_paired_by_composite"] = 1
+    for t in t_only_local:
+        rep.anomalies.append(Anomaly(
+            kind=KIND_MISSING_ORDER, key=_tkey(t), symbol=t.get("symbol"),
+            local=_slim(t), exchange=None,
+            note=f"本地有这笔成交，交易所成交列表里没有（配对策略 {strat}）"))
+    for t in t_only_exch:
+        rep.anomalies.append(Anomaly(
+            kind=KIND_EXTRA_ORDER, key=_tkey(t), symbol=t.get("symbol"),
+            local=None, exchange=_slim(t),
+            note=f"交易所有这笔成交，本地没有（配对策略 {strat}）"))
+    for lt, et in tpairs:
+        eq, dq = _cmp_dec(lt.get("qty"), et.get("qty"), tol.qty_abs)
+        if not eq:
+            rep.anomalies.append(Anomaly(
+                kind=KIND_QTY_MISMATCH, key=_tkey(lt), symbol=lt.get("symbol"),
+                local=str(lt.get("qty")), exchange=str(et.get("qty")), delta=dq,
+                note="成交数量不一致" if dq else "一侧缺 qty，无法比对"))
+        ep, dp = _cmp_dec(lt.get("price"), et.get("price"), tol.price_abs)
+        if not ep:
+            rep.anomalies.append(Anomaly(
+                kind=KIND_PRICE_MISMATCH, key=_tkey(lt), symbol=lt.get("symbol"),
+                local=str(lt.get("price")), exchange=str(et.get("price")), delta=dp,
+                note="成交价格不一致" if dp else "一侧缺 price，无法比对"))
+
+    # ---------------- ③ 持仓
+    l_pos = [norm_position(p) for p in (local.get("positions") or [])]
+    e_pos = [norm_position(p) for p in (exchange.get("positions") or [])]
+    if require_positions and not e_pos:
+        rep.anomalies.append(Anomaly(
+            kind=KIND_POSITION_MISMATCH, key="*", note="交易所持仓为空 ⇒ 无法比对（fail-closed）"))
+    lmap = {(p.get("symbol"), p.get("position_side") or "BOTH"): p for p in l_pos}
+    emap = {(p.get("symbol"), p.get("position_side") or "BOTH"): p for p in e_pos}
+    rep.checked["positions"] = len(set(lmap) | set(emap))
+    for k in sorted(set(lmap) | set(emap), key=str):
+        lp, ep_ = lmap.get(k), emap.get(k)
+        lq = (lp or {}).get("qty") or Decimal("0")
+        eq_ = (ep_ or {}).get("qty") or Decimal("0")
+        same, d = _cmp_dec(lq, eq_, tol.position_qty_abs)
+        if not same:
+            rep.anomalies.append(Anomaly(
+                kind=KIND_POSITION_MISMATCH, key=f"{k[0]}/{k[1]}", symbol=k[0],
+                local=str(lq), exchange=str(eq_), delta=d,
+                note="净持仓不一致" if d else "一侧缺持仓数量，无法比对"))
+            continue
+        if lq != 0:
+            epx, dp2 = _cmp_dec((lp or {}).get("entry_price"), (ep_ or {}).get("entry_price"),
+                                tol.position_price_abs)
+            if not epx:
+                rep.anomalies.append(Anomaly(
+                    kind=KIND_POSITION_MISMATCH, key=f"{k[0]}/{k[1]}/entryPrice",
+                    symbol=k[0], local=str((lp or {}).get("entry_price")),
+                    exchange=str((ep_ or {}).get("entry_price")), delta=dp2,
+                    note="持仓数量一致但开仓均价不一致" if dp2 else "开仓均价缺一侧"))
+
+    # ---------------- ④ 权益
+    le = norm_equity(local.get("equity") or {})
+    raw_acc = exchange.get("account") or {}
+    ee = norm_equity(raw_acc.get("account") if isinstance(raw_acc.get("account"), dict)
+                     else raw_acc)
+    if require_equity and all(ee[snake] is None for snake, _ in EQUITY_FIELDS):
+        rep.anomalies.append(Anomaly(
+            kind=KIND_EQUITY_MISMATCH, key="*", note="交易所账户权益缺失 ⇒ 无法比对（fail-closed）"))
+    rep.checked["equity_fields"] = sum(1 for snake, _ in EQUITY_FIELDS
+                                          if ee[snake] is not None)
+    # 快照时差提示（超过阈值只提示，不判红：未实现盈亏本来就会动）
+    l_as, e_as = le.get("as_of_ms"), ee.get("as_of_ms")
+    try:
+        if l_as is not None and e_as is not None:
+            gap = abs(int(l_as) - int(e_as))
+            if gap > tol.equity_snapshot_max_gap_ms:
+                rep.checked["equity_snapshot_gap_ms"] = gap
+    except (TypeError, ValueError):
+        pass
+    for snake, _camel in EQUITY_FIELDS:
+        eqf, df = _cmp_dec(le[snake], ee[snake], tol.equity_abs)
+        if not eqf:
+            rep.anomalies.append(Anomaly(
+                kind=KIND_EQUITY_MISMATCH, key=snake, local=str(le[snake]),
+                exchange=str(ee[snake]), delta=df,
+                note="权益不一致" if df else "一侧缺该权益字段，无法比对"))
+
+    return rep
+
+
+def _okey(o: Mapping[str, Any]) -> str:
+    if o.get("client_order_id"):
+        return f"cid:{o['client_order_id']}"
+    if o.get("exchange_order_id") is not None:
+        return f"oid:{o['exchange_order_id']}"
+    return f"nolink:{o.get('symbol')}/{o.get('side')}/{o.get('qty')}@{o.get('price')}"
+
+
+def _tkey(t: Mapping[str, Any]) -> str:
+    if t.get("exchange_order_id") is not None and t.get("trade_id") is not None:
+        return f"oid:{t['exchange_order_id']}/tid:{t['trade_id']}"
+    if t.get("client_order_id"):
+        return f"cid:{t['client_order_id']}"
+    return f"composite:{t.get('symbol')}/{t.get('side')}/{t.get('qty')}@{t.get('price')}"
+
+
+def _slim(d: Mapping[str, Any]) -> dict:
+    """报告里只放可读摘要（不要把 raw 全塞进去，报告要能贴进缺陷单）。"""
+    return {k: (str(v) if isinstance(v, Decimal) else v)
+            for k, v in d.items() if k != "raw" and v is not None}
+
+
+# ---------------------------------------------------------------- 取真值（可选，需凭据）
+
+def fetch_exchange_truth(client: Any, *, symbols: Sequence[str] | None = None,
+                         trades_days: int = 1) -> dict:
+    """用 `binance_um.UmClient` 拉一次交易所真值（orders/trades/positions/account）。
+
+    ⚠️ 只读端点。`trades` 按 symbol 逐个拉（`userTrades` 必须带 symbol）；
+    `trades_days` 默认 1 天（对账建议每日一次、窗口 = 上一个结算周期）。
+    """
+    import time as _time
+
+    orders = client.open_orders() if not symbols else client.open_orders()
+    positions = client.position_risk()
+    account = client.account()
+    end = int(_time.time() * 1000)
+    start = end - int(trades_days) * 86_400_000
+    trades: list = []
+    syms = list(symbols or sorted({o.get("symbol") for o in orders if o.get("symbol")}
+                                  | {p.get("symbol") for p in positions
+                                     if p.get("symbol") and _dec(p.get("positionAmt"))}))
+    for s in syms:
+        trades.extend(client.user_trades(s, start_ms=start, end_ms=end))
+    return {"orders": orders, "trades": trades, "positions": positions, "account": account}
+
+
+# ---------------------------------------------------------------- CLI
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(
+        prog="reconcile.py",
+        description="本地台账 vs 交易所真值逐笔对账（纯比对；零异常显式输出 zero-anomaly）")
+    p.add_argument("--local", required=True, help="本地台账 JSON 文件（orders/trades/positions/equity）")
+    p.add_argument("--exchange", help="交易所真值 JSON 快照文件（orders/trades/positions/account）")
+    p.add_argument("--env", default="", help="环境标签（仅写进报告）")
+    p.add_argument("--equity-abs", default="0.01", help="权益容差（默认 0.01 USDT）")
+    p.add_argument("--qty-abs", default="0", help="数量容差（默认 0，严格相等）")
+    p.add_argument("--price-abs", default="0", help="价格容差（默认 0，严格相等）")
+    p.add_argument("--json", action="store_true", help="输出 JSON envelope")
+    a = p.parse_args(argv)
+    try:
+        local = json.loads(Path(a.local).read_text(encoding="utf-8"))
+        exchange = {}
+        if a.exchange:
+            exchange = json.loads(Path(a.exchange).read_text(encoding="utf-8"))
+        tol = Tolerances(qty_abs=Decimal(a.qty_abs), price_abs=Decimal(a.price_abs),
+                         equity_abs=Decimal(a.equity_abs))
+        rep = reconcile(local, exchange, tolerances=tol, env=a.env)
+    except FileNotFoundError as e:
+        print(f"文件不存在：{e}", file=sys.stderr)
+        return 2
+    except (json.JSONDecodeError, InvalidOperation) as e:
+        print(f"输入解析失败：{e}", file=sys.stderr)
+        return 2
+    if a.json:
+        print(json.dumps(rep.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        print(f"[{rep.verdict}] {rep.summary()}")
+        for an in rep.anomalies:
+            print(f"  - {an.kind} key={an.key} symbol={an.symbol} "
+                  f"local={an.local} exchange={an.exchange} delta={an.delta} | {an.note}")
+    return 0 if rep.zero_anomaly else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -145,7 +145,7 @@ pub enum DataSource {
 /// 之间不能拼字符串（`concat!` 只吃字面量、不吃常量标识符）⇒ 写成常量就得把盘符再抄一遍
 /// —— 那正是本次迁移要消灭的东西。调用点本来就在 `format!` 里，函数零额外成本。
 pub fn etf_day_glob() -> String {
-    format!("{}/etf/etf_day/*.parquet", crate::paths::FACT_ROOT)
+    format!("{}/etf/etf_day/*.parquet", crate::paths::fact_root())
 }
 
 impl DataSource {

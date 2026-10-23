@@ -450,7 +450,8 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
         trial: false,
         emit_state: String::new(),
         // 默认吃标准事件表；表不存在时引擎静默降级为"无事件"（旧回测行为不变）
-        xdxr: crate::ca::DEFAULT_DIR.to_string(),
+        // 2026-10-23：改为运行时解析（ADATA_FACT_ROOT 覆盖，容器里事实层在 /data/fact）
+        xdxr: crate::ca::default_dir(),
         // 默认 A 股 —— **默认值不变 = A 股路径逐位回归**（加密必须显式 --market crypto）
         market: Market::AShare,
         // 期货（`--market fut` 才用到）：规格表必填；滑点缺省 1 跳；平仓批次缺省平昨优先

@@ -1,0 +1,14 @@
+# docker build 白名单（2026-10-23 立）：只放行 workspace 编译所需的最小集
+#   理由：仓根 context 里含 100GB 级数据目录（raw/ fact/ ducklake*/ 报告/ 工作区/），
+#   全量发送到 daemon 既慢又会误把数据打进构建缓存。
+#   ⚠️ 新增 Rust 成员或改动 COPY 清单时，必须同步改本文件与 docker/Dockerfile.rust。
+*
+!Cargo.toml
+!Cargo.lock
+!crates
+!scripts/md_tools
+!apps/strategy_rs
+!apps/sim_train_rs
+!docker
+!apps/live
+!apps/live_crypto

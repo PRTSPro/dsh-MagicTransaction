@@ -1158,6 +1158,7 @@ fn kv_text(v: &Value) -> String {
 // ---------------------------------------------------------------- 时间 / 路径
 
 /// Windows SYSTEMTIME（与 backup.rs::SysTime 同构；项目零依赖取本地时间的既有做法）。
+#[cfg(windows)]
 #[repr(C)]
 #[derive(Default)]
 struct SysTime {
@@ -1171,12 +1172,14 @@ struct SysTime {
     _ms: u16,
 }
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetLocalTime(t: *mut SysTime);
 }
 
-/// 本地墙钟 (年,月,日,时,分,秒)。项目只在 Windows（MSVC）上构建 —— 与 backup.rs 同款零依赖做法。
+/// 本地墙钟 (年,月,日,时,分,秒) —— **Windows 版**：kernel32 `GetLocalTime`。
+#[cfg(windows)]
 fn now_parts() -> (i32, u32, u32, u32, u32, u32) {
     let mut t = SysTime::default();
     unsafe { GetLocalTime(&mut t) };
@@ -1188,6 +1191,66 @@ fn now_parts() -> (i32, u32, u32, u32, u32, u32) {
         t.mi as u32,
         t.s as u32,
     )
+}
+
+/// 本地墙钟 —— **非 Windows 版（2026-10-23 实盘容器化新增）**。
+///
+/// 为什么必须另写一份：原实现无条件 `#[link(name = "kernel32")]` ⇒ **Linux 上编译能过、
+/// 链接必失败**（`rust-lld: error: unable to find library -lkernel32`，实测 8 分钟编译后炸在
+/// 链接）。实盘容器跑在 Linux 服务器上，`strategy` 二进制必须能在那里构建。
+///
+/// 口径：本 crate 零外部依赖（铁律），所以不引 libc，直接用「UTC 秒 + 时区偏移 + 公历换算」。
+/// 时区来源：`ADATA_TZ_OFFSET_HOURS`（显式，整数小时）→ 否则 `TZ` 含 `Shanghai`/`Asia` ⇒ +8 →
+/// 否则 0（UTC）。⚠️ 只支持整小时偏移：本系统只用 UTC 与 Asia/Shanghai（+8，无夏令时），
+/// 足够；出现半小时时区时**必须**显式设 `ADATA_TZ_OFFSET_HOURS`，否则时间戳会偏 ——
+/// 偏移值会随 `run.start` 记录进日志，可事后核对。
+#[cfg(not(windows))]
+fn now_parts() -> (i32, u32, u32, u32, u32, u32) {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let local = secs + tz_offset_hours() * 3600;
+    let days = local.div_euclid(86_400);
+    let sod = local.rem_euclid(86_400);
+    let (y, mo, d) = civil_from_days(days);
+    (y, mo, d, (sod / 3600) as u32, ((sod % 3600) / 60) as u32, (sod % 60) as u32)
+}
+
+/// 时区偏移（小时）—— **Windows 版**：本机为中国标准时间（UTC+8、**无夏令时**），
+/// 与 main.rs::LOCAL_NOW_SQL 的注释同源（那边也是显式 +8 小时补偿）。
+#[cfg(windows)]
+fn tz_offset_hours() -> i64 {
+    8
+}
+
+/// 时区偏移（小时）。见 [`now_parts`] 非 Windows 版的注释。
+#[cfg(not(windows))]
+fn tz_offset_hours() -> i64 {
+    if let Ok(v) = std::env::var("ADATA_TZ_OFFSET_HOURS") {
+        if let Ok(h) = v.trim().parse::<i64>() {
+            return h.clamp(-12, 14);
+        }
+    }
+    match std::env::var("TZ") {
+        Ok(t) if t.contains("Shanghai") || t.contains("Chongqing") || t.contains("Asia/") => 8,
+        _ => 0,
+    }
+}
+
+/// 公历换算（Howard Hinnant 的 civil_from_days；只含四则运算，无外部依赖）。
+#[cfg(not(windows))]
+fn civil_from_days(z: i64) -> (i32, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as i64;                     // [0, 146096]
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);        // [0, 365]
+    let mp = (5 * doy + 2) / 153;                            // [0, 11]
+    let d = doy - (153 * mp + 2) / 5 + 1;                    // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };            // [1, 12]
+    ((y + i64::from(m <= 2)) as i32, m as u32, d as u32)
 }
 
 /// §2.2：YYYY-MM-DDTHH:MM:SS.mmm+08:00。
@@ -1202,7 +1265,10 @@ fn now_ts() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.subsec_millis())
         .unwrap_or(0);
-    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{ms:03}+08:00")
+    let off = tz_offset_hours();
+    let sign = if off >= 0 { '+' } else { '-' };
+    let a = off.abs();
+    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{ms:03}{sign}{a:02}:00")
 }
 
 /// §2.1：slug 清洗 —— 非 [0-9A-Za-z_\u4e00-\u9fff.-] 字符换 _。

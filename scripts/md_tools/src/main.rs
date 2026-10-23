@@ -730,8 +730,9 @@ pub(crate) fn ducklake_attach(
 }
 
 fn cmd_build_biz(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let mut raw = format!("{}/1min", paths::FACT_ROOT); // 事实层目录(按月/按日)
-    let mut fac = format!("{}/adj_factor/*.parquet", paths::FACT_ROOT);
+    // 运行时路径（ADATA_FACT_ROOT 优先）：容器里事实层不在 D 盘，见 paths.rs 头注
+    let mut raw = format!("{}/1min", paths::fact_root()); // 事实层目录(按月/按日)
+    let mut fac = format!("{}/adj_factor/*.parquet", paths::fact_root());
     let mut full = false;
     let mut date = String::new();
     let mut auto = false;
@@ -1041,7 +1042,7 @@ fn collect_day_files(dir: &Path, ym: &str) -> Vec<String> {
 /// M2 月归档:日切片 → 月文件(先写月文件、校验行数/量/区间、再删日文件)
 /// 参数:--ym YYYY-MM(必填,拒绝当月) --raw DIR --dry-run
 fn cmd_archive_month(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let mut raw = format!("{}/1min", paths::FACT_ROOT);
+    let mut raw = format!("{}/1min", paths::fact_root());
     let mut ym = String::new();
     let mut dry = false;
     let mut as_json = false;
@@ -1459,7 +1460,16 @@ fn real_main() -> i32 {
         "query-ind" => ind::cmd_query_ind(&rest),
         "archive-month" => cmd_archive_month(&rest),
         "mirror" => cmd_mirror(&rest),
-        "status" => status::cmd_status(&rest),
+        "status" => {
+            // 流路由提示（缺陷单 DEF-20261016-01 验收项，2026-10-23）：
+            // 实测 `md_tools status` 的**人读表整张走 stderr**、stdout 在非 `--json` 模式下为空；
+            // 不知道这件事的消费方只读 stdout ⇒ **静默读成"无输出"**（rc=0，没有任何报错）。
+            // 一行成本换掉一个静默失效面；`--json` 时 stdout 的信封契约**一点不动**。
+            if !as_json {
+                out("(人读表走 stderr；--json 走 stdout)");
+            }
+            status::cmd_status(&rest)
+        }
         "crypto" => crypto::cmd_crypto(&rest),
         "rep" => rep::cmd_rep(&rest),
         "kb" => kb::cmd_kb(&rest),
