@@ -116,6 +116,12 @@ r"""加密归档源落地（Binance 官方公共数据归档 data.binance.vision
     %PY% scripts\v2\落地\加密归档源.py --datasets mark_price                      # 补资金费标记价（数据即状态，补完 0 文件）
     %PY% scripts\v2\落地\加密归档源.py --datasets mark_price --limit 250         # 分批（每轮退出即释放写锁）
     %PY% scripts\v2\落地\加密归档源.py --datasets mark_price --force             # 账本已 ok 的 (符号,月) 也重做
+    %PY% scripts\v2\落地\加密归档源.py --datasets funding --force --start 2026-09 --symbols BTCUSDT
+    #                                                                              ↑ 归档月账本也忽略（重取验证用）
+    %PY% scripts\v2\落地\加密归档源.py --funding-backfill                       # ★ 资金费**全史深拉**（REST，一次通宵；幂等）
+    %PY% scripts\v2\落地\加密归档源.py --funding-backfill --symbols "BTCUSDT,CVXUSDT"   # 试点 N 只
+    %PY% scripts\v2\落地\加密归档源.py --funding-backfill --force                # 账本 ok 的年块也重取（补原始层/归档修订）
+    %PY% scripts\v2\落地\加密归档源.py --datasets metrics,funding,mark_price --budget-per-dataset 300
     %PY% scripts\v2\落地\加密归档源.py --self-test                  # 判据自证（不联网不连库）
     %PY% scripts\v2\落地\加密归档源.py --source-check --sample 10  # **D2**：账本 ↔ S3 归档清单对拍（只列举，不下载）
     %PY% scripts\v2\落地\加密归档源.py --json                       # 机器接口（envelope schema=1）
@@ -125,6 +131,53 @@ r"""加密归档源落地（Binance 官方公共数据归档 data.binance.vision
     ⚠️ `--source-check` 是**独立模式**（不下载、不写库、不写原始层；只读挂库 + 逐符号 S3 列举）：
        每个(dataset, 符号) 1 次 HTTP ⇒ `--sample N` 控制抽检规模。判红两类：
        「归档有 / 我们无账本」（覆盖缺口）与「账本 ok / 归档没有」（🔴 账本在撒谎）。
+
+资金费**深拉回补**（`--funding-backfill`，DEF-20261016-04）
+==========================================================
+归档 `fundingRate`（月 zip）能补历史，但它有两条**结构性天花板**，补不到"源站起点"：
+  ① **按 `symbol_meta.onboard_date` 夹月**（`plan_months`）—— 实测 `CVXUSDT` 库内 2025-07 起、
+     源站 **2022-09-22** 就有；`PUMPUSDT` 库内 2025-07-10、源站 **2025-04-12**（退市重上/换码，
+     API 保留了旧段）⇒ **按上市日切永久漏**（与 `加密日更.py::funding_backfill` 同一条实测结论）；
+  ② 缺省窗口只有"近 2 个完整月"⇒ 不显式 `--start 2020-01` 时它**永远只看最近两个月**。
+⇒ 深度补齐走本入口：**REST `/fapi/v1/fundingRate` 按 `startTime` 分页到源站最早**。
+
+口径（每条都对应一次实测/一条判据）：
+  · **单位 = 日历年**（`<YYYY>-01-01` → 次年 01-01，当前年截到今天）。为什么按年而不是一次拉全史：
+    ① 原始层目录 = 请求起点日 ⇒ 整年的载荷落在 `<YYYY>-01-01\`，而 `原始层规则.crypto.funding`
+       的 `cover_back_days=60` **够不到** 7 年前的目录；`原始层质检.cover_hit` 的**期日候选**
+       （`<YYYY>-01-01` / `<YYYY-MM>-01`）能命中 ⇒ 逐日的 RW-1 覆盖仍由**字节**证明；
+       一次拉全史会全落进 `2019-09-01\`，2024 年的日子**一条覆盖都查不到**（那是自造假红）。
+    ② 部分进度可落库：预算按"年"切，前面若干年已入表，被打断只丢当前年。
+    ③ 请求数：8 次/符号（每年 1~2 页）vs 按月 80 次/符号。
+  · **起点 `BACKFILL_START = 2019-01-01`**（不是 `FULL_START=2019-09-01`）：只为让首个年块
+    落在 `2019-01-01\`（= 2019 全年的期日目录）。源站最早结算实为 2019-09-10（BTCUSDT）。
+  · **幂等**：`INSERT … WHERE NOT EXISTS(symbol, funding_time)` ⇒ 第二轮 **+0 行**；
+    **既有行一字不动**（只插缺的，不 UPDATE —— mark_price / 费率都不覆盖）。
+  · **账本**：`import_log.dataset='funding_backfill'`、`period='1Y'`、`trade_date=<年首日>`；
+    **完整年记 `ok`**、**当前年记 `partial`**（下轮必重查尾部）。⚠️ 故意**不写** `dataset='funding'`：
+    那是 REST 逐日路径的账本，`加密日更.py` 按它决定"那天取过没有"，塞年行进去会让它整天跳过。
+  · **预算耗尽 ⇒ 记 pending（rc=1 `budget_exhausted`），不记假失败**：不写 `fail` 账本行、
+    不把没取到的行当失败；下一轮从账本续。
+  · 原始层：`raw\crypto\<YYYY>-01-01\<SYM>.funding.gz`（分页在 `_cryptosrc._raw_scope` 内**合并后
+    一次落盘**，多页不会互相覆盖；`raw_key` 与 `原始层规则` 的 ident 逐字一致）。
+    ⚠️ 年块落在 `<YYYY>-01-01\` 不是随意选的：`原始层质检.cover_hit` 的**期日候选**里有
+    `<YYYY>-01-01` ⇒ 该年每一天的 RW-1 覆盖都能由**字节**证明（`cover_back_days=60` 够不到 7 年前）。
+  · `--force`：账本已 `ok` 的年块也重取（**补原始层 / 归档事后修订 / 口径重取**的正确入口）；
+    重取只 +0 行（anti-join），不会改既有行。
+  ⚠️ 实测成本（2026-10-23 本机）：**0.5~0.6 s/请求**、funding 端点 weight=1（不触发限流）；
+    全池 528 只 × 8 年 ≈ **4200 次请求 / 约 70~90 分钟 / 约 250 MB 下行**；
+    第二轮只剩当前年（~1.5 次/只）⇒ **~8 分钟**。
+  🔴 **不要塞进每小时机械任务**（`n2` 步 330s 预算会被挤爆）—— 它是**独立入口**。
+
+预算隔离（DEF-20261016-13）
+============================
+`--datasets a,b,c` 时**墙钟预算按数据集切窗**（不只按 `--limit`）：`--budget` 是**整轮总预算**，
+每个数据集至少拿到 `剩余/剩余数据集数`（用不完的**自动滚给后面的**），因此**前一个数据集
+再也不能把后一个饿死**。`--budget-per-dataset S` 改成"每个数据集各 S 秒"（总量 ≤ 数据集数×S；
+给机械层用请用默认的整轮总预算口径）。
+⇒ 日志/`--json` 里每个数据集都有 `files` 与 `ran`；**"本次没跑"（未选中 / 窗口切到 0s）
+与"跑了但没跑完（deferred）"分开表述**，rc 的解释与它一致（都是 `budget_exhausted` = 下轮续，
+不是失败）。
 
 ⚠️ **逗号列表一律加引号**（PowerShell 会把 `1d`/`1l` 当数值字面量后缀，本仓已踩过）。
 ⚠️ 网络：加密源**必须显式走代理**，只认 `ADATA_CRYPTO_PROXY`（缺省 `http://127.0.0.1:7897`；
@@ -166,6 +219,8 @@ _KNOWN_FLAGS = (
     "--symbols", "--datasets", "--start", "--end",
     "--budget", "--pause", "--limit", "--force",
     "--source-check", "--sample", "--compare-symbols",
+    # 2026-10-23（DEF-20261016-04 / -13）
+    "--funding-backfill", "--budget-per-dataset",
 )
 
 CMD = "加密归档源"
@@ -228,6 +283,19 @@ SOURCE_FUNDING = "binance-vision"
 #: 账本 dataset 名（**故意与 REST 路径分开**，见模块头「写库纪律」）
 DATASET_METRICS = "metrics_5m"
 DATASET_FUNDING = "funding_archive"
+#: funding **深拉回补**（`--funding-backfill`）的账本：`period='1Y'`、`trade_date=<年首日>`。
+#: ⚠️ 与 `DATASET_FUNDING`（归档月 zip，`period='1M'`）和 REST 逐日的 `dataset='funding'` 都分开：
+#: 三者的"单元"粒度不同，共用一条账本会互相覆盖（见模块头「资金费深拉回补」）。
+DATASET_FUNDING_BF = "funding_backfill"
+#: 深拉回补的账本周期标记（年）
+BACKFILL_PERIOD = "1Y"
+#: 深拉回补的起点：**日历年首**（只为让首个年块落在 `<YYYY>-01-01\` = 该年全年的期日目录）。
+#: 源站最早结算实测 2019-09-10（BTCUSDT）；2019-01~08 的年块会返回 0 行并记 `ok/0`（一次性）。
+BACKFILL_START = _date(2019, 1, 1)
+#: 深拉回补的落库标签（与 `加密日更.py` 的 REST 路径逐字一致 —— 同一数据源同一口径）
+SOURCE_FUNDING_REST = "binance"
+#: 回补暂存多少行就冲一次（一次事务）。50k 行 ≈ 5MB 内存，比"每符号一次事务"少 20 倍 catalog 快照。
+BACKFILL_FLUSH_ROWS = 50_000
 #: mark_price 的账本（`period='1M'`，`trade_date` = 该月 1 日）。
 #: ⚠️ **不写进 `dataset='funding'`**：那条账本是 REST 每日粒度、`加密日更.py` 按它决定
 #: 要不要重取某日；塞一条月粒度行进去会把那天的"该取"判成"取过了"。
@@ -258,6 +326,10 @@ TAIL_LAG_DAYS = 2
 ABSENT_OLD_DAYS = 30
 
 DEFAULT_BUDGET_S = 900.0
+#: 预算隔离（DEF-20261016-13）：多数据集时的**每窗保底秒数**。
+#: 只有在"剩余预算够给所有剩下的数据集都发一份保底"时才生效（否则按均分，谁也不会被切成 0）。
+#: 取 45s：无缺口时 2s 就走完；有缺口时 45s ≈ 70~90 个文件（实测 0.5~0.7s/文件）⇒ **足以让每轮 files>0**。
+MIN_DATASET_BUDGET_S = 45.0
 #: 缺省增量窗口：metrics 取近 7 个 UTC 日（覆盖机械任务停摆后的追赶），funding 取近 2 个完整月。
 DEFAULT_METRICS_DAYS = 7
 DEFAULT_FUNDING_MONTHS = 2
@@ -656,6 +728,46 @@ def take_files_left(unit_syms: list, left) -> tuple[list, int]:
     return list(unit_syms[:left]), int(left)
 
 
+def take_budget_slice(remaining_s: float, ds_left: int, *,
+                      floor_s: float = MIN_DATASET_BUDGET_S) -> float:
+    """**墙钟预算切片**（纯函数）：当前数据集该拿多少秒。
+
+    🔴 为什么必须有（DEF-20261016-13 的根因，实测：`加密归档源 --datasets metrics,funding`
+    每轮 2s 结束、`funding files=0`）：`--limit` 早就"每数据集各一份"了，但**墙钟**只有一个
+    deadline ⇒ metrics 用 300 项把 330s 吃光，funding 拿到的窗口是 **0s**，于是它
+    「一次都没跑过」却看起来正常结束。⇒ 预算也必须按数据集切。
+
+    口径：
+      · `remaining_s` = **本轮总预算还剩多少秒**（实际测量值，不是名义值）⇒ 用不完的
+        自然滚给后面的数据集（前一个 2s 就跑完，后一个就能多拿）；
+      · 均分：`remaining_s / ds_left`；
+      · 保底 `floor_s`：**只在"剩余够给每个都发一份保底"时**生效 —— 否则 15s 预算 3 个数据集时
+        第一个会拿走整 15s、最后一个归零（那是把"饿死最后一个"换个位置复现）；
+      · `ds_left <= 0` 或 `remaining_s <= 0` ⇒ 0（调用方据此**显式**记"本次没跑"）。
+    """
+    if ds_left <= 0 or remaining_s <= 0:
+        return 0.0
+    share = float(remaining_s) / float(ds_left)
+    if remaining_s >= float(floor_s) * float(ds_left):
+        share = max(share, float(floor_s))
+    return round(min(float(remaining_s), share), 3)
+
+
+def not_run_reason(selected: bool, slice_s: float) -> str:
+    """数据集本轮**没跑**的原因（`''` = 跑了）。纯函数 —— 日志/`--json`/rc 共用这一份口径。
+
+    DEF-20261016-13 的验收 ③：必须能把「**本次没跑**」和「**不可补**」分开说。
+    本函数只承认两种"没跑"（都是**编排事实**、都不是数据坏）：
+      ① 没被选中（`--datasets` 不含它）；
+      ② 选中的，但总预算已被前面的数据集用尽 ⇒ 数据集窗口切到 0s。
+    """
+    if not selected:
+        return "未选中（--datasets 不含它）"
+    if slice_s <= 0:
+        return "总预算已用尽 ⇒ 数据集窗口 0s（不是数据不可补）"
+    return ""
+
+
 def days_desc(lo: _date, hi: _date) -> list[_date]:
     """`[lo, hi]` 内的日期**倒序**（新→旧；预算被切断时先保住最新那段）。"""
     out, cur = [], hi
@@ -965,16 +1077,19 @@ def replace_day_rows(con, day: _date, rows: list) -> int:
     return len(rows)
 
 
-def merge_funding_rows(con, month: _date, rows: list) -> dict:
-    """funding：**只补缺口**（anti-join），一个月份一次事务 + 写后读回核对。
+def funding_anti_join_insert(con, rows: list, *, lo: datetime, hi: datetime,
+                             label: str) -> dict:
+    """funding：**只补缺口**（anti-join），一次事务 + 写后读回核对 —— **唯一实现**。
 
-    为什么不是 DELETE+INSERT：既有 `funding` 行来自 REST（**带 `mark_price`**），
-    归档没有这个字段 ⇒ 覆盖写会**丢掉 mark_price**。只插缺的既补了全史、又不动既有行，
-    且重跑天然幂等（第二遍新增 0 行）。
+    归档月 zip（`merge_funding_rows`）与 REST 深拉回补（`land_funding_backfill`）**共用这一份**：
+    两条通道的行形状相同（`FUNDING_COLS`）、幂等语义相同（第二遍 +0 行），分开写必然漂。
+
+    为什么不是 DELETE+INSERT：既有 `funding` 行来自 REST（**带 `mark_price`**），归档没有这个字段
+    ⇒ 覆盖写会**丢掉 mark_price**。只插缺的既补了全史、又不动既有行（**既有行一字不动**）。
 
     核对三道（都对不上就 rollback + 抛错）：
       ① `新增行数 == 本批里"库里还没有"的行数`（在事务内、插入前算，确定性）；
-      ② `插入后月内行数 − 插入前月内行数 == 新增行数`（抓"静默不落库"）；
+      ② `区间行数 插入前 → 插入后 == 新增行数`（抓"静默不落库"）；
       ③ 本批每个 `(symbol, funding_time)` 插入后都能查到（抓"部分丢行"）。
     另外**交叉核对**本批与既有行重合的部分：费率不一致的条数（只报数，不判失败 ——
     归档会事后修订，且 REST 侧是交易所同一序列，差异应当极少）。
@@ -982,8 +1097,6 @@ def merge_funding_rows(con, month: _date, rows: list) -> dict:
     import pandas as pd
     if not rows:
         return {"staged": 0, "inserted": 0, "same": 0, "conflict": 0}
-    m0 = datetime(month.year, month.month, 1)
-    m1 = datetime(*month_end(month).timetuple()[:3])
     df = pd.DataFrame(rows, columns=list(FUNDING_COLS))
     out = {"staged": len(rows), "inserted": 0, "same": 0, "conflict": 0}
     con.execute("BEGIN TRANSACTION")
@@ -992,7 +1105,7 @@ def merge_funding_rows(con, month: _date, rows: list) -> dict:
         try:
             n_before = con.execute(
                 "SELECT count(*) FROM funding WHERE funding_time >= ? AND funding_time < ?",
-                [m0, m1]).fetchone()[0]
+                [lo, hi]).fetchone()[0]
             expect_new = con.execute(
                 "SELECT count(*) FROM _stage_df s WHERE NOT EXISTS ("
                 "  SELECT 1 FROM funding f WHERE f.symbol = s.symbol AND f.funding_time = s.funding_time)"
@@ -1002,14 +1115,17 @@ def merge_funding_rows(con, month: _date, rows: list) -> dict:
                 "ON f.symbol = s.symbol AND f.funding_time = s.funding_time "
                 "WHERE f.funding_rate <> s.funding_rate").fetchone()[0]
             out["same"] = len(rows) - expect_new - out["conflict"]
+            # ⚠️ `mark_price` 取**暂存值**（归档路径的暂存值是 None ⇒ NULL，与改前逐位一致；
+            #    回补路径的 REST 值有就带上 —— 少了它等于把源侧给的标记价扔掉）。
             con.execute(
                 "INSERT INTO funding (symbol, funding_time, funding_rate, mark_price, source) "
-                "SELECT s.symbol, s.funding_time, s.funding_rate, NULL, s.source FROM _stage_df s "
+                "SELECT s.symbol, s.funding_time, s.funding_rate, s.mark_price, s.source "
+                "FROM _stage_df s "
                 "WHERE NOT EXISTS (SELECT 1 FROM funding f "
                 "  WHERE f.symbol = s.symbol AND f.funding_time = s.funding_time)")
             n_after = con.execute(
                 "SELECT count(*) FROM funding WHERE funding_time >= ? AND funding_time < ?",
-                [m0, m1]).fetchone()[0]
+                [lo, hi]).fetchone()[0]
             present = con.execute(
                 "SELECT count(*) FROM _stage_df s WHERE EXISTS ("
                 "  SELECT 1 FROM funding f WHERE f.symbol = s.symbol AND f.funding_time = s.funding_time)"
@@ -1020,16 +1136,25 @@ def merge_funding_rows(con, month: _date, rows: list) -> dict:
         if VERIFY:
             if n_after - n_before != expect_new:
                 raise CS.CryptoSourceError(
-                    f"写后核对失败：funding {month:%Y-%m} 区间行数 {n_before}→{n_after}"
+                    f"写后核对失败：funding {label} 区间行数 {n_before}→{n_after}"
                     f"（+{n_after - n_before}），期望新增 {expect_new} —— 疑似静默不落库")
             if present != len(rows):
                 raise CS.CryptoSourceError(
-                    f"写后核对失败：funding {month:%Y-%m} 本批 {len(rows)} 行里只有 {present} 行可查回")
+                    f"写后核对失败：funding {label} 本批 {len(rows)} 行里只有 {present} 行可查回")
         con.execute("COMMIT")
     except Exception:
         _rollback(con)
         raise
     return out
+
+
+def merge_funding_rows(con, month: _date, rows: list) -> dict:
+    """归档月 zip 的入库（**一个月一个事务**）—— 薄壳，口径全在 `funding_anti_join_insert`。"""
+    if not rows:
+        return {"staged": 0, "inserted": 0, "same": 0, "conflict": 0}
+    m0 = datetime(month.year, month.month, 1)
+    m1 = datetime(*month_end(month).timetuple()[:3])
+    return funding_anti_join_insert(con, rows, lo=m0, hi=m1, label=f"{month:%Y-%m}")
 
 
 # ---------------------------------------------------------------- 落地（单元 = 日 / 月）
@@ -1177,6 +1302,247 @@ def land_funding_month(con, http, month: _date, symbols: list, *,
     if write and con is not None:
         mark_units(con, DATASET_FUNDING, "1M", month, marks, elapsed)
     return stat, marks
+
+
+# ---------------------------------------------------------------- funding 深拉回补（REST）
+#
+# DEF-20261016-04（2026-10-23 开发模式实施）：**funding 的历史广度远小于源站可得**。
+# 为什么不能靠归档月 zip 补到源站起点 —— 两条结构性天花板，都是实测的：
+#   ① 归档路径 `plan_months` **按 `symbol_meta.onboard_date` 夹月**，而源站有"上市日之前"的记录：
+#      实测 `CVXUSDT` 库内起点 2025-07-23 / 源站 **2022-09-22**；`PUMPUSDT` 库内 2025-07-10 /
+#      源站 **2025-04-12**（退市重上/换码时 API 保留旧段）⇒ **按上市日切永久漏**；
+#   ② 归档路径缺省窗口只有"近 2 个完整月"（`DEFAULT_FUNDING_MONTHS`）⇒ 不显式 `--start`
+#      永远只看最近两个月。
+# ⇒ 深度补齐只能走 REST 分页（`/fapi/v1/fundingRate`，单页 1000 ≈ 8h 结算的 333 天）。
+# 口径见模块头「资金费深拉回补」；三条硬要求（缺陷单验收）在这里逐条落地：
+#   幂等（第二轮 +0 行，`funding_anti_join_insert` 的 anti-join）· 原始层照走（`_raw_scope` 合并
+#   多页后一次落盘）· 部分进度落库（按**年**切块 + 账本）· 预算耗尽记 pending 不记假失败。
+
+def backfill_years(today: _date) -> list:
+    """回补要跑的年块（**年首日**，升序；含 `today` 所在年）。纯函数。
+
+    升序的理由：预算被切断时先保住**最老那几年**（那正是"头缺"所在），
+    而最近一年本来就有 REST 逐日路径在供数。
+    """
+    y, out = BACKFILL_START.year, []
+    while y <= today.year:
+        out.append(_date(y, 1, 1))
+        y += 1
+    return out
+
+
+def year_span(y: _date, today: _date) -> tuple[datetime, datetime]:
+    """年块 → **半开区间** `[年首, 次年首)`；当前年截到 `今天+1 天`。纯函数。"""
+    y0 = datetime(y.year, 1, 1)
+    y1 = datetime(y.year + 1, 1, 1)
+    cap = datetime(today.year, today.month, today.day) + timedelta(days=1)
+    hi = min(y1, cap)
+    if hi <= y0:
+        raise ValueError(f"年块 {y.year} 的区间为空（today={today}）")
+    return y0, hi
+
+
+def funding_backfill_plan(years: list, done: set, today: _date, *, force: bool = False) -> list:
+    """**单个符号**待跑的年块：去掉账本 `ok` 的，但**当前年永远重跑**（尾部会继续长）。纯函数。
+
+    ⚠️ 当前年记 `partial`（见 `funding_unit_status`），`logged_keys` 只认 `ok` ⇒ 它天然不会被跳过；
+    这里再显式 `or y == cur` 是**双保险**：万一有人把当前年记成了 ok，也不会让尾部永久停更。
+    `force=True` ⇒ **忽略账本全重取**（补原始层 / 归档事后修订 / 口径重取的正确入口；
+    幂等由 anti-join 保证，重取只会 +0 行）。
+    """
+    if force:
+        return list(years)
+    cur = _date(today.year, 1, 1)
+    return [y for y in years if y == cur or y not in done]
+
+
+def funding_unit_status(y: _date, today: _date) -> str:
+    """年块账本状态：**完整年 = `ok`**（不再重取）· **当前年 = `partial`**（下轮必重查尾部）。"""
+    return "partial" if y.year >= today.year else "ok"
+
+
+def funding_rows_from_rest(rows: Iterable, symbol: str) -> list:
+    """`_cryptosrc.binance_funding` 的行 → `FUNDING_COLS` 形状（纯函数）。
+
+    🔴 **`mark_price` 的处理与既有 REST 路径不同，是刻意的**：`parse_funding` 对空 `markPrice`
+    给 `0.0`（实测 2023 及更早源侧返回 `""`），而 `0.0` 在引擎 `load_funding` 里是
+    fail-closed 拒跑、在 `mark_price_pending` 里是"待补"的同义词 ⇒ 落 `NULL` 比落 `0.0` **更如实**
+    （"源没给" ≠ "标记价是 0"），且 `--datasets mark_price` 之后能照常把它补上。
+    有正值的照带（这一段标记价是真的，丢了等于白取）。
+    """
+    sym = norm_symbol(symbol)
+    out: list = []
+    for dt, rate, mark in rows:
+        if dt is None:
+            continue
+        mp = None
+        if mark is not None:
+            try:
+                f = float(mark)
+            except (TypeError, ValueError):
+                f = 0.0
+            if f == f and not (f in (float("inf"), float("-inf"))) and f > 0:
+                mp = f
+        out.append((sym, dt.replace(microsecond=0), float(rate), mp, SOURCE_FUNDING_REST))
+    return out
+
+
+def fetch_funding_rest(http, symbol: str, y0: datetime, y1: datetime) -> list:
+    """取一个年块的资金费（**复用 `_cryptosrc.binance_funding`**：同 HTTP 栈/同代理解析/
+    同 `CryptoBudgetError` 预算纪律/同原始层合并落盘，不另造一套）。
+
+    `raw_key` 必须与 `原始层规则.crypto.funding` 的 `ident_lag`（`{symbol}.funding`）逐字一致，
+    否则判据一边报缺、一边白存。`startTime` = 年首 ⇒ 原始层落在 `raw\\crypto\\<YYYY>-01-01\\`，
+    正好是该年逐日 RW-1 判据的**期日目录**（`原始层质检.cover_hit` 会去那里找）。
+    """
+    return CS.binance_funding(http, symbol, y0, y1 - timedelta(seconds=1),
+                              raw_key=f"{norm_symbol(symbol)}.funding")
+
+
+def symbols_funding_min(con, symbols: list) -> dict:
+    """`{symbol: (min(funding_time), 行数)}`（一次查询；没数据的符号不在字典里）。"""
+    if con is None or not symbols:
+        return {}
+    rows = con.execute(
+        "SELECT symbol, min(funding_time), count(*) FROM funding WHERE symbol IN ("
+        + ",".join("?" * len(symbols)) + ") GROUP BY 1", list(symbols)).fetchall()
+    return {r[0]: (r[1], int(r[2] or 0)) for r in rows}
+
+
+def order_symbols_by_head(con, symbols: list) -> list:
+    """按**库内起始时间倒序**（起点最晚 = 头缺最重 ⇒ 排最前）。纯函数 + 一次查询。
+
+    与 `order_symbols_by_ledger` 同一条纪律：预算一旦切断，**不许**让字母序决定谁永远轮不到。
+    """
+    got = symbols_funding_min(con, symbols)
+    far = datetime(1970, 1, 1)
+    return sorted(list(symbols),
+                  key=lambda s: (got.get(s, (None, 0))[0] is None,
+                                 got.get(s, (None, 0))[0] or far),
+                  reverse=True)
+
+
+def land_funding_backfill(con, http, symbols: list, *, today: _date | None = None,
+                          fetch: Callable = fetch_funding_rest, write: bool = True,
+                          force: bool = False) -> tuple[dict, list]:
+    """资金费**全史深拉**：逐符号 × 逐**年块** REST 分页 → anti-join 入库 → 记年账本。
+
+    返回 `(统计, 读数)`；`读数 = [(symbol, min_before, rows_before, min_after, rows_after)]` ——
+    验收判据「起点前移到源站起点」直接读它，不靠肉眼比日志。
+
+    `write=False`（或 `con=None`）⇒ 只取数/不写库不记账（自检与试跑用；**绝不碰原始层以外的东西**，
+    原始层仍由 `binance_funding` 的 `_raw_scope` 落 —— 自检时传假 http 就不会落）。
+
+    🔴 **原始层是这条路径的硬要求**（三层架构铁律：进 lake 的数据必须先有源字节）：
+    `fetch_funding_rest` → `binance_funding` 的 `_raw_scope` 按 `raw_key={SYM}.funding` 缓冲、
+    **作用域退出时把多页合并成一份** `raw\\crypto\\<YYYY>-01-01\\<SYM>.funding.gz`
+    （每页各写一次会互相覆盖 ⇒ 只留最后一页；这里靠 `_raw_scope` 规避，不在本函数里落盘）。
+    ⚠️ 因此调用方必须把 `http.raw_domain` 设成 `"crypto"`（main 里按模式设）——
+    归档 zip 路径是**直接写** `_raw_write` 的，那条路径**不**走 `_raw_scope`。
+    """
+    stat = {"files": 0, "rows": 0, "ok": 0, "absent": 0, "failed": 0, "deferred": 0,
+            "inserted": 0, "same": 0, "conflict": 0, "units": 0,
+            "symbols_done": 0, "symbols_total": len(symbols), "pending_symbols": 0,
+            "years": [], "budget_stop": False}
+    readings: list = []
+    if not symbols:
+        return stat, readings
+    today = today or _utcnow().date()
+    years_all = backfill_years(today)
+    stat["years"] = [str(y.year) for y in years_all]
+    done = (logged_keys(con, DATASET_FUNDING_BF, years_all[0], years_all[-1],
+                        period=BACKFILL_PERIOD) if con is not None else set())
+    before = symbols_funding_min(con, symbols)
+    order = order_symbols_by_head(con, symbols)
+    touched: list = []
+    pending_rows: list = []
+    pending_marks: list = []          # [(年首日, 符号, 该年源侧行数, 状态)]
+    t_all = time.time()
+
+    def _flush() -> None:
+        """把暂存的行/账本一次性落库（**先数据后账本**：账本不许先于数据说"取过了"）。"""
+        nonlocal pending_rows, pending_marks
+        if not write or con is None:
+            pending_rows, pending_marks = [], []
+            return
+        if pending_rows:
+            ts = [r[1] for r in pending_rows]
+            res = funding_anti_join_insert(con, pending_rows, lo=min(ts),
+                                           hi=max(ts) + timedelta(seconds=1),
+                                           label="funding-backfill")
+            for k in ("inserted", "same", "conflict"):
+                stat[k] += res[k]
+            pending_rows = []
+        if pending_marks:
+            by_unit: dict = {}
+            for (u, s, n, stt) in pending_marks:
+                by_unit.setdefault(u, []).append((s, n, stt))
+            for u, marks in sorted(by_unit.items()):
+                mark_units(con, DATASET_FUNDING_BF, BACKFILL_PERIOD, u, marks,
+                           int((time.time() - t_all) * 1000))
+            pending_marks = []
+
+    try:
+        for i, sym in enumerate(order):
+            if http.left() <= 0:
+                stat["deferred"] += len(order) - i
+                stat["pending_symbols"] = len(order) - i
+                stat["budget_stop"] = True
+                log(f"  ⏱ funding-backfill 预算窗口耗尽 ⇒ 剩余 {len(order) - i} 只未跑"
+                    f"（记 pending，下轮从账本续；**不是失败**）")
+                break
+            y_done = {yy for (s, yy) in done if s == sym}
+            plan = funding_backfill_plan(years_all, y_done, today, force=force)
+            if not plan:
+                continue
+            touched.append(sym)
+            n_new = 0
+            stop = False
+            for y in plan:
+                y0, y1 = year_span(y, today)
+                try:
+                    got = fetch(http, sym, y0, y1)
+                except CS.CryptoBudgetError as ex:
+                    # 🔴 预算切在取数中间 ⇒ **未跑**（不写 fail 账本、不推进账本）；计数口径与
+                    #    `land_metrics_day` 一致 = "还剩几只符号没跑"（含当前这只）。
+                    stat["deferred"] += len(order) - i
+                    stat["budget_stop"] = True
+                    log(f"  ⏱ funding-backfill {sym} {y.year} 超预算未跑（下轮续）：{str(ex)[:90]}")
+                    stop = True
+                    break
+                except (ArchiveMissing, CS.CryptoSourceError) as ex:
+                    stat["failed"] += 1
+                    pending_marks.append((y, sym, 0, "fail"))
+                    log(f"  ✗ funding-backfill {sym} {y.year} 取数失败：{str(ex)[:140]}")
+                    break
+                stat["files"] += 1
+                stat["units"] += 1
+                rows = funding_rows_from_rest(got, sym)
+                if rows:
+                    pending_rows.extend(rows)
+                    stat["rows"] += len(rows)
+                    stat["ok"] += 1
+                    n_new += len(rows)
+                else:
+                    stat["absent"] += 1          # 该年源侧确实没有（上市前/无结算）—— 记 ok/0
+                pending_marks.append((y, sym, len(rows), funding_unit_status(y, today)))
+                if len(pending_rows) >= BACKFILL_FLUSH_ROWS:
+                    _flush()
+            if stop:
+                stat["pending_symbols"] = len(order) - i
+                break
+            stat["symbols_done"] += 1
+            if n_new:
+                log(f"  funding-backfill {sym}：{n_new} 行（源侧该符号年块已拉到源站最早）")
+    finally:
+        _flush()
+
+    after = symbols_funding_min(con, touched) if con is not None else {}
+    for sym in touched:
+        b = before.get(sym, (None, 0))
+        a = after.get(sym, (None, 0))
+        readings.append((sym, b[0], b[1], a[0], a[1]))
+    return stat, readings
 
 
 # ---------------------------------------------------------------- mark_price（标记价补齐）
@@ -2378,16 +2744,150 @@ def self_test() -> int:
     chk("完全没给 --limit（None）⇒ 全跑", _walk([("空", []), ("A", ["a"])], None), ["A"])
     chk("额度 0 ⇒ 一个都不跑", _walk([("A", ["a"])], 0), [])
 
+    # ── ⑧ 预算隔离（DEF-20261016-13）────────────────────────────────────────────────
+    # 红例：把 `take_budget_slice` 改成 `return remaining_s`（旧行为 = 第一个吃饱）
+    #       ⇒ 「330s/3 ⇒ 110」与「合计不超预算」两条立刻红。
+    print("\n【⑧ 预算隔离：每个数据集独立窗口（DEF-20261016-13）】")
+    chk("均分：330s / 3 个数据集 ⇒ 每个 110s", take_budget_slice(330, 3), 110.0)
+    chk("最后一个数据集拿到剩余全部（前面没花完的自动滚给它）", take_budget_slice(40, 1), 40.0)
+    chk("剩余够发保底 ⇒ 均分不低于保底（135/3=45）", take_budget_slice(135, 3), 45.0)
+    chk("剩余不够发保底 ⇒ 仍按均分（不许把最后一个切成 0）", take_budget_slice(15, 3), 5.0)
+    chk("预算 0 ⇒ 0（调用方据此记「本次没跑」）", take_budget_slice(0, 3), 0.0)
+    chk("负剩余 ⇒ 0（不许给出负窗口）", take_budget_slice(-5, 2), 0.0)
+    chk("ds_left=0 ⇒ 0（不许除零）", take_budget_slice(100, 0), 0.0)
+    chk("🔴 切片合计**不许超总预算**（滚动的代价不许变超支）",
+        round(sum(take_budget_slice(max(0.0, 330 - i * 110), 3 - i) for i in range(3)), 3), 330.0)
+    chk("滚动：metrics 只花 20s ⇒ funding 拿到剩下的 155（而不是 110）",
+        take_budget_slice(310, 2), 155.0)
+    chk("没跑原因①未选中", not_run_reason(False, 100.0), "未选中（--datasets 不含它）")
+    chk("没跑原因②窗口 0s（措辞里必须点明不是数据不可补）",
+        "不是数据不可补" in not_run_reason(True, 0.0), True)
+    chk("跑了 ⇒ 原因为空（不许给跑了的数据集安一个理由）", not_run_reason(True, 60.0), "")
+
+    # ── ⑨ funding 深拉回补（DEF-20261016-04）────────────────────────────────────────
+    # 红例：把 `funding_backfill_plan` 改成"账本 ok 就跳过（含当前年）" ⇒ 当前年那条立刻红；
+    #      把 `funding_rows_from_rest` 的 0.0 判据去掉 ⇒ 「空 markPrice ⇒ None」红。
+    print("\n【⑨ funding 深拉回补：年块/账本/行口径（DEF-20261016-04）】")
+    _td = _date(2026, 10, 23)
+    chk("年块升序且含当前年（2019~2026 共 8 块）", [y.year for y in backfill_years(_td)],
+        [2019, 2020, 2021, 2022, 2023, 2024, 2025, 2026])
+    chk("年块起点 = 日历年首（原始层才能落进该年的**期日目录**）",
+        backfill_years(_td)[0], _date(2019, 1, 1))
+    chk("年区间：完整年 = [年首, 次年首)", year_span(_date(2024, 1, 1), _td),
+        (datetime(2024, 1, 1), datetime(2025, 1, 1)))
+    chk("年区间：当前年截到「今天+1 天」（半开区间，含今天）",
+        year_span(_date(2026, 1, 1), _td),
+        (datetime(2026, 1, 1), datetime(2026, 10, 24)))
+    chk_raises("未来的年块 ⇒ 拒（空区间不许静默跑）", year_span, _date(2027, 1, 1), _td)
+    chk("账本 ok 的**完整年**被跳过",
+        funding_backfill_plan(backfill_years(_td), {_date(2019, 1, 1)}, _td)[0], _date(2020, 1, 1))
+    chk("🔴 **当前年即使账本记了 ok 也要重跑**（尾部还在长，跳过它等于永久停更）",
+        _date(2026, 1, 1) in funding_backfill_plan(backfill_years(_td), {_date(2026, 1, 1)}, _td), True)
+    chk("--force ⇒ 账本全忽略（补原始层/归档修订的入口）",
+        funding_backfill_plan(backfill_years(_td), {y for y in backfill_years(_td)}, _td, force=True),
+        backfill_years(_td))
+    chk("完整年账本状态 = ok", funding_unit_status(_date(2025, 1, 1), _td), "ok")
+    chk("当前年账本状态 = partial（下轮必重查）", funding_unit_status(_date(2026, 1, 1), _td), "partial")
+    _rr = funding_rows_from_rest([(datetime(2020, 9, 3, 8), 0.0001, 0.0),
+                                  (datetime(2026, 9, 1, 0), -0.0002, 111.5)], "btcusdt")
+    chk("REST 行形状：符号归一 + 出处 = binance", (_rr[0][0], _rr[0][4]), ("BTCUSDT", "binance"))
+    chk("空 markPrice（源侧给 0.0）⇒ NULL（落 0.0 会被引擎 fail-closed 拒跑）", _rr[0][3], None)
+    chk("有 markPrice ⇒ 照带（丢了等于白取）", _rr[1][3], 111.5)
+    chk("资金费**允许负值**", _rr[1][2], -0.0002)
+
+    # 真·写库路径（内存 duckdb，不连 lake 不联网）：幂等 / 既有行一字不动 / 预算耗尽不记假失败
+    try:
+        import duckdb as _duck
+
+        def _mk_db():
+            c = _duck.connect(":memory:")
+            for stmt in (FUNDING_DDL, IMPORT_LOG_DDL):
+                c.execute(stmt.strip())
+            return c
+
+        def _fetch_year(http, symbol, y0, y1):
+            return [(datetime(y0.year, 1, 1, 0), 0.0001, 0.0),
+                    (datetime(y0.year, 1, 1, 8), 0.0002, 123.0)]
+
+        def _fetch_budget(http, symbol, y0, y1):
+            raise CS.CryptoBudgetError("取数超预算（测试构造）")
+
+        def _fetch_boom(http, symbol, y0, y1):
+            raise CS.CryptoSourceError("连接被重置（测试构造）")
+
+        _c = _mk_db()
+        # 既有行：与回补要插的 (AAAUSDT, 2026-01-01 00:00) **同键**，但费率/标记价不同
+        _c.execute("INSERT INTO funding VALUES "
+                   "('AAAUSDT', TIMESTAMP '2026-01-01 00:00:00', 0.0005, 99.0, 'binance')")
+        _st1, _rd1 = land_funding_backfill(_c, _FakeHttp(), ["AAAUSDT"], today=_td,
+                                           fetch=_fetch_year)
+        chk("回补：8 个年块各取 1 次 ⇒ files=8、units=8", (_st1["files"], _st1["units"]), (8, 8))
+        chk("回补：源侧行 16、**新增 15**（同键那条不重插）", (_st1["rows"], _st1["inserted"]), (16, 15))
+        chk("回补：同键重叠 1 条且**费率不一致**（`same` 只数「键同值也同」，冲突单列）",
+            (_st1["same"], _st1["conflict"]), (0, 1))
+        chk("🔴 既有行**一字不动**（费率 0.0005 / 标记价 99.0 不许被源侧值覆盖）",
+            _c.execute("SELECT funding_rate, mark_price, source FROM funding WHERE symbol='AAAUSDT' "
+                       "AND funding_time=TIMESTAMP '2026-01-01 00:00:00'").fetchone(),
+            (5e-4, 99.0, "binance"))
+        chk("新插的行带上源侧标记价（123.0）",
+            _c.execute("SELECT mark_price FROM funding WHERE funding_time="
+                       "TIMESTAMP '2024-01-01 08:00:00'").fetchone()[0], 123.0)
+        chk("(symbol,funding_time) 无重复",
+            _c.execute("SELECT count(*) FROM (SELECT symbol, funding_time FROM funding "
+                       "GROUP BY 1,2 HAVING count(*)>1)").fetchone()[0], 0)
+        chk("账本：完整年 ok / 当前年 partial",
+            sorted((str(r[0].year), r[1]) for r in _c.execute(
+                "SELECT trade_date, status FROM import_log WHERE dataset=?",
+                [DATASET_FUNDING_BF]).fetchall())[-1], ("2026", "partial"))
+        # 第二轮：完整年被账本跳过 ⇒ 只剩当前年 ⇒ **+0 行**
+        _st2, _ = land_funding_backfill(_c, _FakeHttp(), ["AAAUSDT"], today=_td, fetch=_fetch_year)
+        chk("🔴 幂等：第二轮 files=1（只重查当前年）、**新增 0 行**",
+            (_st2["files"], _st2["inserted"]), (1, 0))
+        chk("幂等：表行数不变（16）",
+            _c.execute("SELECT count(*) FROM funding").fetchone()[0], 16)
+        _c.close()
+
+        _c2 = _mk_db()
+        # 🔴 归档月 zip 路径的**口径不变量**（重构 `merge_funding_rows` 后必须逐位不变）：
+        #    归档行没有 mark_price ⇒ 落 **NULL**；重跑幂等 +0 行。
+        _arc = [("BBBUSDT", datetime(2026, 9, 1, 0), 0.0001, None, SOURCE_FUNDING),
+                ("BBBUSDT", datetime(2026, 9, 1, 8), -0.0002, None, SOURCE_FUNDING)]
+        _m1 = merge_funding_rows(_c2, _date(2026, 9, 1), _arc)
+        chk("归档月路径：首轮新增 2 行", (_m1["staged"], _m1["inserted"]), (2, 2))
+        chk("归档行 mark_price 仍落 **NULL**（与重构前逐位一致）",
+            _c2.execute("SELECT count(*) FROM funding WHERE symbol='BBBUSDT' "
+                        "AND mark_price IS NULL").fetchone()[0], 2)
+        _m2 = merge_funding_rows(_c2, _date(2026, 9, 1), _arc)
+        chk("归档月路径：重跑 **+0 行**（anti-join 幂等）", _m2["inserted"], 0)
+        _c2.close()
+
+        _c3 = _mk_db()
+        _st3, _ = land_funding_backfill(_c3, _FakeHttp(), ["AAAUSDT", "BBBUSDT"], today=_td,
+                                        fetch=_fetch_budget)
+        chk("🔴 预算耗尽 ⇒ 记 pending（deferred=2）、**失败 0**",
+            (_st3["deferred"], _st3["failed"]), (2, 0))
+        chk("🔴 预算耗尽**不写 fail 账本**（不把'没跑'记成'失败'）",
+            _c3.execute("SELECT count(*) FROM import_log WHERE status='fail'").fetchone()[0], 0)
+        chk("预算耗尽 ⇒ budget_stop 置位（调用方据此判 rc）", _st3["budget_stop"], True)
+        _st4, _ = land_funding_backfill(_c3, _FakeHttp(), ["AAAUSDT"], today=_td, fetch=_fetch_boom)
+        chk("真失败仍记 fail（fail-closed，不许当成 pending）",
+            (_st4["failed"], _c3.execute(
+                "SELECT count(*) FROM import_log WHERE status='fail'").fetchone()[0]), (1, 1))
+        _c3.close()
+    except ImportError:                                                   # noqa: BLE001
+        ok = False
+        print("  ✗ 无法 import duckdb ⇒ 深拉回补写库判据**没跑**（不许静默通过）")
+
     print(f"\n自检：{checks} 条判据" + ("全部通过" if ok else "**有失败**"))
     return 0 if ok else 1
-
 
 # ---------------------------------------------------------------- CLI
 
 def parse_args(argv: list) -> dict:
     a = {"dry_run": False, "symbols": "", "datasets": "", "start": "", "end": "",
          "budget": 0.0, "pause": 0.0, "limit": 0, "force": False,
-         "source_check": False, "sample": None, "compare_symbols": ""}
+         "source_check": False, "sample": None, "compare_symbols": "",
+         "funding_backfill": False, "budget_per_dataset": 0.0}
     i = 0
     while i < len(argv):
         x = argv[i]
@@ -2398,8 +2898,10 @@ def parse_args(argv: list) -> dict:
             a["force"] = True
         elif x == "--source-check":
             a["source_check"] = True
+        elif x == "--funding-backfill":
+            a["funding_backfill"] = True
         elif x in ("--symbols", "--datasets", "--start", "--end", "--budget", "--pause",
-                   "--limit", "--sample", "--compare-symbols"):
+                   "--limit", "--sample", "--compare-symbols", "--budget-per-dataset"):
             v = argv[i + 1] if i + 1 < len(argv) else ""
             a[x[2:].replace("-", "_")] = v
             i += 1
@@ -2469,10 +2971,50 @@ def main(argv: list) -> int:
     except ValueError:
         log("bad_args: --limit 必须是整数")
         return 2
+    try:
+        per_ds = float(a["budget_per_dataset"] or 0.0)
+    except ValueError:
+        log("bad_args: --budget-per-dataset 必须是秒数")
+        return 2
+    if per_ds < 0:
+        log("bad_args: --budget-per-dataset 不许为负（0 = 不用它，走整轮总预算按数据集切窗）")
+        return 2
+    # `--funding-backfill` 是**独立模式**：它自己就是唯一"数据集"，不与归档三数据集混跑
+    # （混跑会让"这次跑了什么"变成"看日志才知道"，且 330s 预算会被三份分掉）。
+    if a["funding_backfill"]:
+        if a["source_check"]:
+            # 🔴 两个都是独立模式 ⇒ 显式拒绝（否则 `--source-check` 的早退会把回补**静默跳过**，
+            #    反过来也一样 —— 那正是本仓最忌的"跑没跑要看日志才知道"）。
+            log("bad_args: --funding-backfill 与 --source-check 不能同时用（两个都是独立模式）")
+            return 2
+        if datasets != ALL_DATASETS and a["datasets"]:
+            log(f"  ⚠️ --funding-backfill 是独立模式 ⇒ 忽略 --datasets {a['datasets']!r}")
+        datasets = ()
 
     http = CS.HttpClient(budget_s=float(a["budget"]) or DEFAULT_BUDGET_S,
                          pause=float(a["pause"] or 0.0),
-                         raw_domain="")     # 原始层由本模块**直接**写（zip 原样字节）
+                         # 归档 zip 路径**直接**写原始层（`_raw_write`，zip 原样字节）⇒ raw_domain 关；
+                         # `--funding-backfill` 走 REST，靠 `_raw_scope`（多页合并）落盘 ⇒ 必须开。
+                         raw_domain=(CS.RAW_DOMAIN if a["funding_backfill"] else ""))
+    # ── 预算隔离（DEF-20261016-13）────────────────────────────────────────────────
+    # 🔴 `--limit` 早就"每数据集各一份"了，但**墙钟**只有一个 deadline ⇒ metrics 用 300 项把
+    #    330s 吃光，funding 拿到 0s 窗口（实测每轮 2s 结束、files=0、rc=1，而日志只说"未跑 2"）。
+    #    修法：进每个数据集之前**重开一个窗口**（`new_budget_window`），窗口大小 = 剩余预算/剩余数据集数
+    #    （用完的自动滚给后面）；`--budget-per-dataset S` ⇒ 每个数据集各 S 秒。
+    _budget_deadline = time.monotonic() + float(http.budget_s)
+    _ds_left = [1 if a["funding_backfill"] else len(datasets)]
+
+    def _open_dataset_window(ds: str) -> float:
+        """给 `ds` 开一个独立墙钟窗口 → 返回秒数（0 = 本次没跑，调用方须显式记原因）。"""
+        left = max(1, int(_ds_left[0]))
+        if per_ds > 0:
+            s = per_ds
+        else:
+            s = take_budget_slice(_budget_deadline - time.monotonic(), left)
+        _ds_left[0] = max(0, _ds_left[0] - 1)
+        http.budget_s = float(s)
+        http.new_budget_window(label=ds)
+        return round(float(s), 3)
     con = None
     syms_arg = a["symbols"].strip()
     if a["dry_run"]:
@@ -2543,17 +3085,34 @@ def main(argv: list) -> int:
         return 0 if ok_d2 else 1
 
     log(f"标的 {len(symbols)} 只｜代理={http.proxy or 'direct'}｜预算={http.budget_s:.0f}s"
-        f"｜数据集={'/'.join(datasets)}｜原始层={'开' if CS.raw_state()['enabled'] else '⚠️ 关'}")
+        f"｜数据集={'/'.join(datasets) or '（独立模式 funding-backfill）'}"
+        f"｜预算切窗={'每数据集 ' + str(per_ds) + 's' if per_ds > 0 else '整轮总预算按数据集均分+滚动'}"
+        f"｜原始层={'开' if CS.raw_state()['enabled'] else '⚠️ 关'}")
     summary: dict = {"symbols": len(symbols), "skipped_symbols": skipped_syms,
                      "datasets": {}, "proxy": http.proxy or "direct",
                      "files": 0, "rows": 0, "inserted": 0, "failed": 0, "absent_source": 0,
-                     "absent_recent": 0, "deferred": 0, "raw_ok": 0, "raw_bad": 0,
-                     "dup_rows": 0, "filled": 0, "still_bad": 0, "limit": limit}
+                     "absent_recent": 0, "absent": 0, "deferred": 0, "raw_ok": 0, "raw_bad": 0,
+                     "dup_rows": 0, "filled": 0, "still_bad": 0, "limit": limit,
+                     "budget_s": round(float(http.budget_s), 3), "budget_per_dataset_s": per_ds,
+                     "mode": ("funding-backfill" if a["funding_backfill"] else "archive"),
+                     "not_run": {}}
     files_left = limit if limit > 0 else None
+
+    def _slice_for(ds: str, agg: dict) -> float:
+        """给一个数据集开窗（`--dry-run` 也照算：它报的是**真实计划**，不是"每块都能拿满"）。"""
+        s = _open_dataset_window(ds)
+        agg["budget_s"] = round(s, 3)
+        agg["ran"] = s > 0
+        if s <= 0:
+            agg["not_run"] = not_run_reason(True, s)
+            summary["not_run"][ds] = agg["not_run"]
+            log(f"  ⚠️ {ds}：**本次没跑** —— {agg['not_run']}")
+        return s
 
     if "metrics" in datasets:
         t_ds = time.time()
         agg = _blank_day_stat()
+        _slice_for("metrics", agg)
         done = logged_keys(con, DATASET_METRICS, m_start, min(m_end, today), period=METRICS_PERIOD) \
             if con is not None else set()
         days = [d for d in days_desc(max(m_start, METRICS_FLOOR),
@@ -2627,12 +3186,16 @@ def main(argv: list) -> int:
         t_ds = time.time()
         agg2 = _blank_day_stat()
         agg2.update({"inserted": 0, "same": 0, "conflict": 0})
+        _slice_for("funding", agg2)
         # ⚠️ `--limit` **每个数据集各算一份**（不是全局共享）—— 2026-10-15 自查发现：
         # 全局共享时，前面的数据集会把额度吃光，后面那个**一个文件都不跑**而且
         # 看起来"正常结束"（与本仓刚修过的 CRYPTO-BUDGET-01「头部队饿死后队」同一形状的坑）。
         files_left = limit if limit > 0 else None
-        done = logged_keys(con, DATASET_FUNDING, f_start, f_end, period="1M") \
-            if con is not None else set()
+        # `--force` 对 funding 同样有效（2026-10-23）：**账本已 ok 的 (符号,月) 也重取**
+        # —— 归档事后修订 / 补原始层 / 口径重取的正确入口。幂等由 anti-join 保证（重取 +0 行），
+        # 既有行（含 mark_price）不会被覆盖。
+        done = (logged_keys(con, DATASET_FUNDING, f_start, f_end, period="1M")
+                if (con is not None and not a["force"]) else set())
         months = months_desc(max(f_start, FUNDING_FLOOR),
                              min(f_end, _date(today.year, today.month, 1) - timedelta(days=1)))
         if a["dry_run"]:
@@ -2693,6 +3256,7 @@ def main(argv: list) -> int:
         agg3 = _blank_day_stat()
         agg3.update({"filled": 0, "still_bad": 0, "no_match": 0, "pairs": 0,
                      "skipped_done": 0, "skipped_recent": 0})
+        _slice_for("mark_price", agg3)
         # ⚠️ 与另两个数据集**同样**：`--limit` 各算一份（全局共享会让后队一个文件都跑不到）
         files_left = limit if limit > 0 else None
         # 窗口：`--start/--end` 给的是**日期**，本数据集按整月夹取（月度归档文件）
@@ -2768,9 +3332,61 @@ def main(argv: list) -> int:
         agg3["elapsed_s"] = round(time.time() - t_ds, 1)
         summary["datasets"]["mark_price"] = agg3
 
+    # ── funding 深拉回补（**独立模式**，DEF-20261016-04）──────────────────────────────
+    # 放在三个归档数据集之后执行：`--funding-backfill` 时 `datasets` 已被置空 ⇒ 上面三块一个都不跑，
+    # 直接落到这里（不必为了"独立入口"把三百行归档逻辑再包一层 if）。
+    if a["funding_backfill"]:
+        t_ds = time.time()
+        stat = {"files": 0, "rows": 0, "ok": 0, "absent": 0, "failed": 0, "deferred": 0,                "inserted": 0, "same": 0, "conflict": 0, "units": 0, "symbols_done": 0,
+                "symbols_total": len(symbols), "pending_symbols": 0, "raw_ok": 0, "raw_bad": 0,
+                "dup_rows": 0, "absent_source": 0, "absent_recent": 0}
+        _slice_for("funding_backfill", stat)
+        years_all = backfill_years(today)
+        log(f"  funding 深拉回补：年块 {years_all[0].year}~{years_all[-1].year}"
+            f"（{len(years_all)} 块/符号）｜标的 {len(symbols)} 只｜窗口 {stat['budget_s']:.0f}s"
+            f"｜起点 BACKFILL_START={BACKFILL_START}（源站最早结算实测 2019-09-10）")
+        if a["dry_run"]:
+            _want = set(symbols)
+            done_bf = {t for t in (logged_keys(con, DATASET_FUNDING_BF, years_all[0], years_all[-1],
+                                               period=BACKFILL_PERIOD)
+                                   if con is not None else set()) if t[0] in _want}
+            units = 0
+            for s in symbols:
+                yd = {yy for (ss, yy) in done_bf if ss == s}
+                units += len(funding_backfill_plan(years_all, yd, today, force=a["force"]))
+            stat["plan_units"] = units
+            stat["ledger_ok_units"] = len(done_bf)
+            log(f"[dry-run] funding-backfill：{units} 个 (符号,年) 待跑"
+                f"（账本已 ok 的年块 {len(done_bf)} 个｜--force={bool(a['force'])}）")
+        else:
+            st, readings = land_funding_backfill(con, http, symbols, today=today,
+                                                force=a["force"])
+            stat.update({k: v for k, v in st.items() if k not in ("years",)})
+            moved = [r for r in readings
+                     if r[1] is None or (r[3] is not None and r[3] < r[1])]
+            log(f"  funding-backfill 收尾：单位 {st['units']}（文件 {st['files']}）｜"
+                f"源侧行 {st['rows']}｜**新增 {st['inserted']}**｜已存在 {st['same']}｜"
+                f"费率不一致 {st['conflict']}｜源侧无(空年块) {st['absent']}｜"
+                f"失败 {st['failed']}｜pending {st['deferred']}")
+            log(f"  起点前移的符号 {len(moved)}/{len(readings)} 只"
+                + (f"：{[(r[0], str(r[1]), str(r[3])) for r in moved[:8]]}" if moved else ""))
+            summary["readings"] = [
+                {"symbol": r[0], "min_before": str(r[1]) if r[1] else None,
+                 "rows_before": r[2], "min_after": str(r[3]) if r[3] else None,
+                 "rows_after": r[4], "added": r[4] - r[2]} for r in readings]
+        stat["elapsed_s"] = round(time.time() - t_ds, 1)
+        summary["datasets"]["funding_backfill"] = stat
+
+    # ── 数据集"没跑"的口径统一在这里出（未选中的也点名，不许静默）──────────────────────
+    if not a["funding_backfill"]:
+        for ds in ALL_DATASETS:
+            if ds not in datasets:
+                summary["not_run"][ds] = not_run_reason(False, 0.0)
+                log(f"  {ds}：**本次没跑** —— {summary['not_run'][ds]}")
+
     for ds, agg in summary["datasets"].items():
         for k in ("files", "rows", "inserted", "failed", "absent_source", "absent_recent",
-                  "deferred", "raw_ok", "raw_bad", "dup_rows", "filled", "still_bad"):
+                  "absent", "deferred", "raw_ok", "raw_bad", "dup_rows", "filled", "still_bad"):
             summary[k] += agg.get(k, 0)
     summary["elapsed_s"] = round(time.time() - _t0, 1)
     if con is not None:
@@ -2783,6 +3399,20 @@ def main(argv: list) -> int:
         f"｜源侧无(旧) {summary['absent_source']}"
         f"｜源侧暂无(近) {summary['absent_recent']}｜失败 {summary['failed']}"
         f"｜未跑 {summary['deferred']}｜重复行去重 {summary['dup_rows']}｜{summary['elapsed_s']}s")
+    # 🔴 DEF-20261016-13 验收 ③：**每个数据集**的 files/窗口/没跑原因都点名 —— 一条日志就能回答
+    #    "这次 funding 跑了没有、为什么没跑、跑没跑完"，不必再去猜 rc=1 是哪一块。
+    _per = []
+    for _ds, _v in summary["datasets"].items():
+        # files 与 deferred **一律打出来**（DEF-20261016-13 验收 ③ 的字面要求：两个读数都要有）。
+        _seg = (f"{_ds}: files={_v.get('files', 0)} 未跑完={_v.get('deferred', 0)}"
+                f" 窗口={_v.get('budget_s', 0):.0f}s 新增={_v.get('inserted', 0)}")
+        if _v.get("not_run"):
+            _seg += f" **本次没跑**({_v['not_run']})"
+        elif not _v.get("deferred") and not _v.get("files") and not a["dry_run"]:
+            # 四个状态必须能分开说：跑了但**无待办** ≠ 没跑 ≠ 不可补。
+            _seg += "（本轮无待办：跑了，源侧没有可做的单元）"
+        _per.append(_seg)
+    log("各数据集：" + ("｜".join(_per) if _per else "（无）"))
 
     if summary["failed"]:
         emit_json(False, summary, code="partial_fail",
@@ -2792,9 +3422,12 @@ def main(argv: list) -> int:
         return 1
     if summary["deferred"]:
         _limited = any(v.get("limit_reached") for v in summary["datasets"].values())
+        _pending = [d for d, v in summary["datasets"].items()
+                    if v.get("deferred") and not v.get("limit_reached")]
         emit_json(False, summary, code=("limit_reached" if _limited else "budget_exhausted"),
                   msg=(f"--limit 用尽：{summary['deferred']} 块未跑（下轮续；非失败）" if _limited
-                       else f"预算窗口耗尽：{summary['deferred']} 块未跑（下轮续；非失败）"))
+                       else f"预算窗口耗尽：{summary['deferred']} 块未跑"
+                            f"（{','.join(_pending) or '—'}；下轮续，**不是数据不可补、也不是失败**）"))
         if summary["rows"]:
             notify_backup()
         return 1
@@ -2809,6 +3442,6 @@ if __name__ == "__main__":
     _guard(_KNOWN_FLAGS, __doc__,
            value_flags=("--symbols", "--datasets", "--start", "--end",
                         "--budget", "--pause", "--limit",
-                        "--sample", "--compare-symbols"),
+                        "--sample", "--compare-symbols", "--budget-per-dataset"),
            command=CMD, allow_positional=False)
     sys.exit(_LOG.run(main, sys.argv[1:]))
