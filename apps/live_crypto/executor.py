@@ -46,6 +46,7 @@ class ExecResult:
     rejected: list[dict] = field(default_factory=list)    # 风控/过滤器拒掉的
     failed: list[dict] = field(default_factory=list)      # 下单异常
     skipped: list[dict] = field(default_factory=list)     # 无需动作（已在目标附近）
+    lev_errors: list[str] = field(default_factory=list)   # 杠杆设置失败（D3；不静默吞）
     seconds: float = 0.0
 
     @property
@@ -53,9 +54,12 @@ class ExecResult:
         return not self.failed
 
     def summary(self) -> dict:
-        return {"placed": len(self.placed), "rejected": len(self.rejected),
-                "failed": len(self.failed), "skipped": len(self.skipped),
-                "seconds": round(self.seconds, 2)}
+        d = {"placed": len(self.placed), "rejected": len(self.rejected),
+             "failed": len(self.failed), "skipped": len(self.skipped),
+             "seconds": round(self.seconds, 2)}
+        if self.lev_errors:
+            d["lev_errors"] = len(self.lev_errors)
+        return d
 
 
 def _dec(x: Any) -> Decimal | None:
@@ -168,6 +172,26 @@ def execute(plans: list[dict], *, client, ledger, limits: risk_mod.RiskLimits,
     gross = sum(abs(float(p.get("positionAmt") or 0) * float(p.get("markPrice") or 0))
                 for p in positions_live)
     day_start = ledger.day_start_equity(utc_date) or 0.0
+
+    # 🔴 D3 杠杆对齐（2026-10-23 失真勘察）：币安的杠杆是**符号级设置**（`POST /fapi/v1/leverage`
+    #    一次性生效），**不是每单参数**；回测里 `--leverage` 却是每单可给。
+    #    ⇒ 两件事必须做，否则 `ADATA_RISK_MAX_LEVERAGE` 这道闸是**空的**：
+    #    ① 下单前把符号杠杆设成配置值（让实盘与策略假设 `lev=1` 一致）；
+    #    ② 风控用**账户实际杠杆**（`positionRisk.leverage`）而不是配置值 ——
+    #       外部若把杠杆改成 20x，敞口不变但保证金占用变 1/20 ⇒ 必须能看出来。
+    want_lev = int(limits.max_leverage)
+    lev_by_sym = {p.get("symbol"): float(p.get("leverage") or 0) for p in positions_live
+                  if p.get("symbol")}
+    symbols_to_trade = sorted({p["symbol"] for p in plans if p["action"] == "order"})
+    lev_errors: list[str] = []
+    for sym in symbols_to_trade:
+        try:
+            client.set_leverage(sym, want_lev)
+            lev_by_sym[sym] = float(want_lev)
+        except Exception as e:                                 # noqa: BLE001
+            # 设置失败不阻断（可能"已有持仓不允许改"），但**后面用实际值判风控** ⇒ 超配会被拦
+            lev_errors.append(f"{sym}: {type(e).__name__}: {str(e)[:120]}")
+
     allowed = allowed_symbols if allowed_symbols is not None else frozenset()
     state = risk_mod.AccountState(
         equity=equity, gross_notional=gross, day_start_equity=day_start,
@@ -182,9 +206,11 @@ def execute(plans: list[dict], *, client, ledger, limits: risk_mod.RiskLimits,
         sym = p["symbol"]
         notional = float(p["notional"])
         side = p["side"]
+        # 实际杠杆（设过就是配置值；设失败就是账户原值 —— 超配会被 LEVERAGE_EXCEEDED 拦）
+        actual_lev = lev_by_sym.get(sym) or float(limits.max_leverage)
         intent = risk_mod.OrderIntent(
             symbol=sym, side=side, notional=notional,
-            reduce_only=bool(p.get("reduce_only")), leverage=float(limits.max_leverage))
+            reduce_only=bool(p.get("reduce_only")), leverage=actual_lev)
         d = risk_mod.evaluate(intent, state, limits)
         if not d.ok:
             ledger.record_risk(d.code, sym, side, notional,
@@ -232,4 +258,6 @@ def execute(plans: list[dict], *, client, ledger, limits: risk_mod.RiskLimits,
                                "error": f"{type(e).__name__}: {str(e)[:200]}"})
 
     res.seconds = time.time() - t0
+    if lev_errors:
+        res.lev_errors = lev_errors                       # 供 tick 报告（不静默吞）
     return res

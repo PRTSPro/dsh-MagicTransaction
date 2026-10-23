@@ -221,6 +221,8 @@ def run_tick(*, env: str = "testnet", dry_run: bool = False, state: Path | None 
         out["exec"] = {"summary": res.summary(), "placed": res.placed,
                        "rejected": res.rejected, "failed": res.failed,
                        "skipped": res.skipped}
+        if res.lev_errors:
+            out["exec"]["lev_errors"] = res.lev_errors
     else:
         out["exec"] = {"summary": {"placed": 0, "rejected": 0, "failed": 0,
                                    "skipped": 0, "seconds": 0.0},
