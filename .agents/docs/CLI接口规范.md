@@ -5,6 +5,10 @@
 > **契约版本：schema=1 语义版 1.0**（2026-10-04 冻结）—— 正本 .agents\docs\契约冻结清单.md，
 > 机器判据 scripts\v2\质检\契约兼容性.py（已挂门禁「契约兼容性」域）；
 > 变更须三处同改版本号：本行 · lakedb.py::CONTRACT_VERSION · 契约兼容性.py::EXPECT_VERSION。
+>
+> 🔴 **流路由（§1.1，2026-10-23 写死）**：**人读视图 → stderr；`--json` envelope → stdout（末行）**。
+> ⇒ **只读 stdout 的消费方读不到人读输出**；要拿人读必须 `2>&1`（**重定向顺序不能反**）或显式读 stderr。
+> 机器判据 = 门禁「契约兼容性」域 **A5 / A2**（缺陷单 `工作区\缺陷单\20261016-01`）。
 
 ## 1. envelope schema=1(机器输出,全项目逐字段一致)
 
@@ -30,10 +34,75 @@
 
 - `--json` 时 envelope 恒走 **stdout**;人读日志恒走 **stderr**(md_tools 本就如此;
   Python 脚本人读 print 在 stdout,JSON 行追加在最后一行,逐行解析取最后一行 `{` 开头者)
+  —— **消费方判据（只读 stdout 读不到人读输出 / `2>&1` 顺序）见 §1.1**（2026-10-23 写死）
 - **Python 侧 json.dumps 一律不带 ensure_ascii=False**(默认 ASCII 转义):Windows
   重定向 stdout 时 Python 按 locale(GBK)编码写管道,ensure_ascii=False 会产出
   GBK 字节流,下游按 UTF-8 解析必乱;ASCII 转义零编码歧义,json.loads 后还原中文
 - Rust 侧 serde_json 直接输出 UTF-8 字节,无编码转换问题,保持中文原样
+
+### 1.1 流路由：人读视图 → stderr；`--json` envelope → stdout（2026-10-23 写死）
+
+> **条款（一句话）**：**人读视图恒走 stderr；`--json` 的 envelope 恒在 stdout 的末行。**
+> **消费方判据（一句话）**：**只读 stdout ⇒ 读不到人读输出**（那是一条**空流**，不是"命令没干活"）；
+> 要人读输出必须 `2>&1`（**顺序不能反**）或显式读 stderr；**`--json` 消费不受影响**（envelope 恒在 stdout）。
+
+**为什么写死**（缺陷单 `工作区\缺陷单\20261016-01`）：`md_tools status` 的人读表**整张走 stderr**，
+stdout 在非 `--json` 时**为空**；一个只读 stdout 的消费方（2026-10-16 的 prod 验收队友）拿到 0 字节，
+把"流选错"读成了"status 没输出 / 命令没干活"。平台不为这种事报错 —— 它只是**静默地什么都读不到**，
+所以必须有可查条款 + 机器判据，不能靠"常见 CLI 直觉"。
+
+**实测事实（本机 2026-10-23，`md_tools` release 二进制）**：
+
+| 调用 | 退出码 | stdout | stderr |
+|:--|:--|:--|:--|
+| `md_tools status` | 0 / **1**（数据 stale） | **0 字节（空）** | 人读表（≈1.5 KB） |
+| `md_tools status --json` | 同上 | **envelope（1 行，末行）** | 人读表（照打，不因 `--json` 消失） |
+| `md_tools help` / `md_tools`（无参） | 0 | **0 字节（空）** | usage 全文 |
+| `md_tools help --json` | 0 | envelope（含 `data.commands`） | 空 |
+
+**根因位置（Rust 侧）**：`scripts\md_tools\src\main.rs::out()` 写 `std::io::stderr()` —— 所有人读视图走它；
+envelope 走 `println!`（stdout）。⇒ 谁把人读"为了方便"改回 stdout，本条款的判据当场红。
+另：`md_tools status` **首行**自 2026-10-23 起打印 `(人读表走 stderr；--json 走 stdout)`
+（`main.rs::cmd_status` 入口），它同样走 stderr ⇒ 人眼一眼能看到该取哪路；但它**不是判据**（判据是下面的 A5/A2）。
+
+**消费方怎么取（照抄其一）**：
+
+```bash
+# ✅ 两路都要进文件（顺序！先定 stdout，再让 stderr 跟随）
+md_tools.exe status > out.txt 2>&1
+# ❌ 顺序反了：stderr 仍指向终端，out.txt 里只有空的 stdout（实测 0 字节）
+md_tools.exe status 2>&1 > out.txt
+# ✅ 只要人读（stdout 丢弃）——这个顺序是对的：先把 stderr 接到终端，再把 stdout 丢掉
+md_tools.exe status 2>&1 >/dev/null
+```
+
+```powershell
+& $exe status 2>&1 | Out-String        # 合并两路进管道（此后分不清来源，只适合"两路全要"）
+& $exe status 1> out.txt 2> err.txt    # 分队（要判别来源就用这个：实测 out=0B / err≈1.5KB）
+& $exe status *> all.txt               # 全合并进文件
+$so = & $exe status 2>$null            # 只读 stdout ⇒ 人读表全丢（实测长度 0）
+```
+
+- ⚠️ **顺序**：bash 的 `2>&1 >file`（想把两路都收进文件时）会把 stderr 留在终端；**先定 stdout，再让 stderr 跟上**。
+- ⚠️ **混流后不可分**：一旦 `2>&1` 合并，就再也分不出哪行是人读、哪行是 envelope；判 envelope 请**只读 stdout**
+  （口径同 §1：取最后一个 `{` 开头的行）。
+- **`--json` 消费不受本条影响**：envelope 恒在 stdout，`subprocess.run(capture_output=True)` 的 `.stdout` 就是它。
+
+**Python 脚本一侧（与本条不同，别套错）**：`scripts\v2\` 的 Python CLI 人读 `print` 在 **stdout**，
+envelope **追加在最后一行**（同一流）⇒ 消费方读 stdout、取最后一行 `{` 开头者（§1 第 2 条）。
+本节"两路分流"只对 `md_tools`（及照此实现的 Rust 二进制）成立。
+
+**机器判据**：`%PY% scripts\v2\质检\契约兼容性.py` 的 **A5 / A2 / A1**（门禁「契约兼容性」域）：
+
+| 码 | 判据 | 2026-10-23 实测 |
+|:--|:--|:--|
+| **A5** | `md_tools help`（人读）**stdout 必须为空**、stderr 非空 ⇒ 否则红（流被 flip / 人读被灌进 stdout） | `stdout 0B / stderr 10039 字符` ⇒ OK |
+| **A2** | `md_tools status --json` 的 envelope 必须在 **stdout 末行**且 `schema==1`、`ok` 是布尔（**不看 rc**） | OK |
+| **A1** | `md_tools help --json` **rc=0** + envelope `schema=1/ok=true` + `data.commands` 非空（**与数据无关的存活探针**） | OK |
+
+**可复跑的负例（证明这三条真会红）**：`工作区\缺陷单清理_20261023\_负例验证.py`
+—— 造假二进制（`rc=0` 但 stdout 不是 envelope / `schema=2` / 人读写进 stdout）⇒ 本域 rc=1；
+再用「模拟数据 stale 日」的假二进制证明**数据落后不再假红**（同一夹具喂旧判据则 rc=1）。
 
 ## 2. 退出码语义(0/1/2/3)
 
@@ -89,6 +158,10 @@
   index_db 落后 fact → stale;**finance 独立期节奏只报不判**;通道健康 primary_alive
   失活 → stale;v2_health 状态 FAIL → stale
 - 库被锁(日更写入中)→ 该节 `busy`,不计入失败退出码;退出码 0=无 stale/missing,1=有
+- 🔴 **`status` 的退出码不是「CLI 活着」的证据**（缺陷单 20261020-02 的根因）：数据 stale/missing 即 **rc=1**，
+  而且 stale 时它**仍会打印合法 envelope**（`emit::ok` ⇒ `ok=true`，见 `scripts\md_tools\src\status.rs`）
+  ⇒ 任何"健康探针/存活检查"**都不许**拿 `status` 的 rc 当二进制存活判据 —— 数据新鲜度与 CLI 契约正交。
+  存活探针一律用 **`help --json`**（只读 `SUBCOMMANDS` 常量表、不打开任何 lake）⇒ 见 §1.1 的 A1/A2/A5。
 - 派生 5/15/30min 大表**不做** max 扫描(可能慢)——新鲜度由 派生频率落地.py
   幂等对账与健康检查兜底;连接先 `SET autoinstall/autoload_known_extensions=false`
   (icu 联网挂死陷阱)
