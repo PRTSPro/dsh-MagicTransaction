@@ -54,20 +54,48 @@ def _utc_date() -> str:
 
 
 def load_targets(state: Path) -> dict[str, float]:
-    """目标权重来源：env `ADATA_CRYPTO_TARGETS`（JSON）→ `<state>/targets.json` → {}。"""
+    """目标权重来源，**优先级从高到低**：
+
+    1. env `ADATA_CRYPTO_TARGETS`（JSON，手工指定/测试用）；
+    2. `<state>/targets.json`（外部写入，供生产模式手工干预）；
+    3. **真策略**（`ADATA_CRYPTO_STRATEGY_FILE` 指向策略文件）⇒ 走 `strategy_bridge`：
+       物化 crypto bars → 跑 signals → 取最新日 `signal × frac`。
+
+    ⚠️ 三者都没有 ⇒ 返回 `{}`（= 目标 0 ⇒ 只平仓不开仓），并**明确打日志**，
+    不许静默当成"今天没事做"。
+    """
     raw = os.environ.get("ADATA_CRYPTO_TARGETS", "").strip()
     if raw:
         try:
-            return {str(k): float(v) for k, v in json.loads(raw).items()}
+            t = {str(k): float(v) for k, v in json.loads(raw).items()}
+            print(f"[targets] 来源=env ADATA_CRYPTO_TARGETS，{len(t)} 只", file=sys.stderr)
+            return t
         except (ValueError, TypeError):
-            print("[warn] ADATA_CRYPTO_TARGETS 不是合法 JSON —— 按空目标（只平仓）处理",
-                  file=sys.stderr)
+            print("[warn] ADATA_CRYPTO_TARGETS 不是合法 JSON —— 忽略", file=sys.stderr)
     f = state / "targets.json"
     if f.exists():
         try:
-            return {str(k): float(v) for k, v in json.loads(f.read_text(encoding="utf-8")).items()}
+            t = {str(k): float(v) for k, v in json.loads(f.read_text(encoding="utf-8")).items()}
+            print(f"[targets] 来源={f}，{len(t)} 只", file=sys.stderr)
+            return t
         except (OSError, ValueError, TypeError):
-            print(f"[warn] {f} 读不懂 —— 按空目标处理", file=sys.stderr)
+            print(f"[warn] {f} 读不懂 —— 忽略", file=sys.stderr)
+    sp = os.environ.get("ADATA_CRYPTO_STRATEGY_FILE", "").strip()
+    if sp:
+        try:
+            from . import strategy_bridge as sb
+            r = sb.build_targets(strategy_path=sp, end=os.environ.get(
+                "ADATA_CRYPTO_STRATEGY_END", "20991231"),
+                work_dir=state / "strat_work")
+            print(f"[targets] 来源=策略 {Path(sp).name} as_of={r['as_of']} "
+                  f"持仓 {r['n_positions']} 只 Σ|w|={r['gross']} "
+                  f"(bars {r['bars_rows']}/{r['seconds']}s)", file=sys.stderr)
+            return dict(r["targets"])
+        except Exception as e:                              # noqa: BLE001
+            print(f"[warn] 策略出目标失败：{type(e).__name__}: {str(e)[:200]}"
+                  f" —— 本轮按空目标（只平仓）处理", file=sys.stderr)
+            return {}
+    print("[targets] **没有任何目标来源** ⇒ 空目标（只平仓、不开仓）", file=sys.stderr)
     return {}
 
 
