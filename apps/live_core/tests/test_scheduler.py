@@ -95,11 +95,13 @@ def main() -> int:
             (st4 / "scheduler.log").exists()
             and "故意炸" in (st4 / "scheduler.log").read_text(encoding="utf-8"), True)
 
-        # 未接线的加密执行层：必须明确说"不下单"，不许假装在交易
+        # 执行开关关闭时：必须明确说"不下单"（不许假装在交易）
+        # 2026-10-23 更新：执行层已接线（P4），文案从"未接线"改为"只读账户+对账，不下单"；
+        # 判据的**实质**不变 —— 开关 off 时日志必须出现"不下单"。
         st5 = tmp / "s5"
         rc = scheduler.main(["--role", "crypto", "--state", str(st5), "--once", "--dry-run"])
         log = (st5 / "scheduler.log").read_text(encoding="utf-8") if (st5 / "scheduler.log").exists() else ""
-        chk("crypto 未接线时明确记账", "执行层未接线" in log or "尚未实现" in log, True)
+        chk("crypto 开关关闭时明确记账", "不下单" in log, True)
         chk("crypto --dry-run rc=0", rc, 0)
 
         print(f"=== {_pass} PASS / {_fail} FAIL ===")

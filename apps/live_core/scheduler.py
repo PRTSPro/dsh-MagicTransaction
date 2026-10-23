@@ -131,18 +131,60 @@ def _ashare_tick(st: Path, dry: bool) -> None:
 
 
 def _crypto_tick(st: Path, dry: bool) -> None:
-    """加密实盘：UTC 日频调仓 + 对账。
+    """加密实盘：**每 N 分钟一轮**（对账为主），**下单只在 UTC 日首次**（日频调仓）。
 
-    ⚠️ **执行层未接线**（P4）：本轮只做通道探活并如实记账，**不下单**。
+    三条口径：
+    1. `ADATA_CRYPTO_EXEC` 不是 on ⇒ 只读账户 + 对账，**绝不下单**（默认 off）；
+    2. 对账频率 `ADATA_CRYPTO_RECONCILE_MIN`（缺省 15 分钟）—— 币安 weight 按 IP 计，
+       60 秒一轮会把共享出口 IP 的额度烧光；
+    3. 下单**每天最多一轮**（`<state>/crypto_last_exec` 记 UTC 日期）—— 日频策略不需要更频繁，
+       也是 `ADATA_RISK_MAX_ORDERS_PER_DAY` 之外的第二道闸。
     """
-    at = os.environ.get("ADATA_CRYPTO_RUN_AT", "00:05")
-    due = _now("UTC").strftime("%H:%M") == at
-    if not (due or dry):
+    interval_min = float(os.environ.get("ADATA_CRYPTO_RECONCILE_MIN", "15") or 15)
+    stamp = st / "crypto_last_tick"
+    last = 0.0
+    try:
+        last = float(stamp.read_text(encoding="utf-8").strip() or 0)
+    except (OSError, ValueError):
+        pass
+    if not dry and (time.time() - last) < interval_min * 60:
         return
-    if os.environ.get("ADATA_CRYPTO_EXEC") != "on":
-        _log(st, "[crypto] 执行层未接线（ADATA_CRYPTO_EXEC != on）—— 本轮不下单，仅记心跳")
+
+    from live_crypto import tick as crypto_tick          # 延迟导入：ashare 容器里没有它
+
+    env = os.environ.get("BINANCE_ENV", "testnet")
+    exec_on = os.environ.get("ADATA_CRYPTO_EXEC", "off").strip().lower() in ("1", "true", "on", "yes")
+    utc_date = _now("UTC").strftime("%Y%m%d")
+    flag = st / "crypto_last_exec"
+    did_exec_today = False
+    try:
+        did_exec_today = flag.exists() and flag.read_text(encoding="utf-8").strip() == utc_date
+    except OSError:
+        pass
+    if not exec_on:
+        _log(st, "[crypto] ADATA_CRYPTO_EXEC != on ⇒ 本轮只读账户+对账，不下单")
+    elif did_exec_today:
+        _log(st, f"[crypto] {utc_date} 已完成调仓（日频，不重复下单）")
+    try:
+        res = crypto_tick.run_tick(env=env, dry_run=(dry or not exec_on or did_exec_today))
+    except Exception as e:                                  # noqa: BLE001 —— 不许杀调度器
+        _log(st, f"[crypto] tick 异常 {type(e).__name__}: {str(e)[:200]}")
         return
-    _log(st, "[crypto] 执行层尚未实现（P4）—— 拒绝假装在交易")
+    finally:
+        try:
+            stamp.write_text(str(time.time()), encoding="utf-8")
+        except OSError:
+            pass
+    acct = res.get("account") or {}
+    rc = res.get("reconcile") or {}
+    _log(st, f"[crypto] tick ok={res.get('ok')} 权益={acct.get('equity')} "
+             f"执行={(res.get('exec') or {}).get('summary')} "
+             f"对账={rc.get('verdict')}({rc.get('n_anomalies')})")
+    if exec_on and not did_exec_today and (res.get("exec") or {}).get("summary", {}).get("placed"):
+        try:
+            flag.write_text(utc_date, encoding="utf-8")
+        except OSError:
+            pass
 
 
 def build_parser() -> argparse.ArgumentParser:
