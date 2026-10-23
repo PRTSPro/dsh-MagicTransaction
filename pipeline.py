@@ -366,6 +366,13 @@ def _emit_report(res: dict, *, strat, strategy_path: str, bars: str, out_dir, pl
             # `unsegmented`（= "管线不知道这段有没有被拿去调参"的诚实缺省）。
             sample=pl.get("sample"))
         res["run_dir"] = run_dir
+        # ---- 溯源回填（DEF-20261022-15 / DEF-20261023-01，2026-10-23）----
+        # 落盘之后才知道 artifact_dir；`strategy_file`/`strategy_name` 一并在这里补进
+        # run.json（原 run.json 只有 `strategy` 的 **basename**，变体与基线不可区分）。
+        _tr = _patch_artifact_trace(
+            run_dir, _trace_identity(strategy_path, strat.name))
+        _patch_report_note(run_dir, _tr)
+        res.update(_tr)                  # 同一条 trace 进 CLI `--json`，口径不二写
     except Exception as e:                       # noqa: BLE001 —— 产物失败不阻断回测结果
         # 🔴 2026-10-13：`{type}: {msg}` 对"元组解包失败"这类错误**完全不够定位**
         # （实测只得到 `ValueError: too many values to unpack (expected 2)`，
@@ -404,6 +411,116 @@ def _patch_sizing_ref(run_dir: "str | None", meta: dict) -> None:
         except Exception as e:                       # noqa: BLE001 —— 回填失败不阻断
             print(f"[warn] sizing_ref 回填 {name} 失败：{type(e).__name__}: {e}",
                   file=sys.stderr)
+
+
+#: 溯源字段（DEF-20261022-15 / DEF-20261023-01）—— 产物里"这条 run 是哪个文件跑的、交在哪"。
+#: **纯新增**：不参与任何绩效计算，`perf` / `stats` / `window_perf` 逐位不变（判据见缺陷单清理轮）。
+TRACE_KEYS: tuple[str, ...] = ("strategy_file", "strategy_name", "strategy_stem",
+                               "strategy_name_mismatch", "artifact_dir")
+
+
+def _trace_identity(strategy_path: str, strategy_name: str) -> dict[str, Any]:
+    r"""源策略文件 × `CONFIG.name` 的溯源指纹（**只记不拦**）。
+
+    两个缺陷单的共同病灶是"产物不知道自己是谁跑出来的"：
+
+    - DEF-20261022-15：`metrics.json` 只有指向**临时**中间目录的 `out_dir`，事后要按
+      `run.created_at` 反推正式产物目录才能拿到 `benchmark_curve.csv`；
+    - DEF-20261023-01：策略变体复制时沿用 `CONFIG["name"]` ⇒ 产物落进**原策略**的同名目录，
+      而 `run.json` 只记 `strategy` 的**basename**、`metrics` 只记调用侧传来的路径串
+      ⇒ 分不清是哪个文件跑的（实测 `crypto_trend_daily_sw.py` 与基线同名同目录）。
+
+    ⚠️ **刻意不 fail-closed**：单子里写明了反方考量 —— 强制 `name == 文件名` 会禁掉
+    "一个文件多种配置"（`--params` 切变体）的合法用法。所以这里只把两者记进产物，
+    并在 report.md 顶部提示；拦不拦留给策略作者。
+
+    `strategy_stem` / `strategy_name_mismatch` 是**派生字段**：让"名字是否漂移"成为
+    机器可判的布尔，而不是让人每次都重新算 stem 去比。
+    """
+    sf = os.path.abspath(str(strategy_path))
+    stem = os.path.splitext(os.path.basename(sf))[0]
+    name = str(strategy_name)
+    return {"strategy_file": sf, "strategy_name": name, "strategy_stem": stem,
+            "strategy_name_mismatch": stem != name}
+
+
+def _patch_artifact_trace(run_dir: str | None, trace: dict) -> dict:
+    r"""把溯源字段补进 `run.json` / `metrics.json`（原子写），返回**完整** trace。
+
+    为什么要"回填"而不是让 `reports.write_run_artifacts` 直接写：`artifact_dir` 就是产物
+    目录本身，**落盘之后才知道**；而且 `reports.py` 不在本轮写域内。回填沿用
+    `_patch_sizing_ref` 的同款机制（读 → 合 → `.tmp` → `os.replace`），三份字段由
+    **同一个 dict** 写入 ⇒ 两处产物不会出现两种口径。
+    """
+    full = {**trace, "artifact_dir": os.path.abspath(str(run_dir)) if run_dir else None}
+    if not run_dir:
+        return full
+    for name in ("run.json", "metrics.json"):
+        p = Path(run_dir) / name
+        if not p.exists():
+            continue
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+            d.update(full)
+            tmp = p.with_suffix(p.suffix + ".tmp")
+            tmp.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
+            os.replace(tmp, p)
+        except Exception as e:                       # noqa: BLE001 —— 回填失败不阻断回测
+            print(f"[warn] 溯源字段回填 {name} 失败：{type(e).__name__}: {e}", file=sys.stderr)
+    return full
+
+
+#: report.md 顶部提示的幂等标记（缺陷单号即可，别再加隐藏注释 —— 读报告的人也要能搜到）
+_REPORT_NOTE_MARK = "DEF-20261023-01"
+
+
+def _patch_report_note(run_dir: str | None, trace: dict) -> bool:
+    r"""`report.md` **顶部**加一条"源文件名 ≠ `CONFIG.name`"的提示（DEF-20261023-01）。
+
+    - 插在 H1（`# 回测报告：…`）之后：首行保持不动（既有读者/测试按首行识别报告）；
+    - **幂等**：已含标记即跳过（重复回填/重跑补丁不会叠字）；
+    - **保持行尾族**：按原文件的 CRLF/LF 族写回（本仓踩过"改一处把整份文件行尾换了"的坑，
+      见 AGENTS 已知陷阱 7）；
+    - 只做纯文本插入，不动其它任何行/段。
+    """
+    if not run_dir or not trace.get("strategy_name_mismatch"):
+        return False
+    p = Path(run_dir) / "report.md"
+    if not p.exists():
+        return False
+    try:
+        raw = p.read_bytes()
+        text = raw.decode("utf-8")
+        if _REPORT_NOTE_MARK in text:
+            return True
+        crlf = "\r\n" in text
+        norm = text.replace("\r\n", "\n")
+        lines = norm.splitlines(keepends=True)
+        note = [
+            "\n",
+            "> ⚠️ **源策略文件名与 `CONFIG.name` 不一致**（" + _REPORT_NOTE_MARK
+            + "，只记不拦）：`strategy_file` = `" + str(trace.get("strategy_file")) + "`"
+            + "（文件名 `" + str(trace.get("strategy_stem")) + "`），`CONFIG.name` = `"
+            + str(trace.get("strategy_name")) + "` ⇒ 本 run 产物落 "
+            + "`报告/回测/" + str(trace.get("strategy_name")) + "/`，"
+            + "与**同名策略的其它变体共用同一目录** ⇒ \"按目录取最新 run\"的脚本可能取到别的变体。\n",
+            "> 溯源一律以 `metrics.json` / `run.json` 的 `strategy_file`（绝对路径）为准。\n",
+        ]
+        idx = 0
+        for i, ln in enumerate(lines[:5]):
+            if ln.lstrip().startswith("# 回测报告"):
+                idx = i + 1
+                break
+        out = "".join(lines[:idx] + note + lines[idx:])
+        if crlf:
+            out = out.replace("\n", "\r\n")
+        tmp = p.with_suffix(p.suffix + ".tmp")
+        tmp.write_bytes(out.encode("utf-8"))
+        os.replace(tmp, p)
+        return True
+    except Exception as e:                           # noqa: BLE001 —— 提示失败不阻断产物
+        print(f"[warn] report.md 溯源提示写入失败：{type(e).__name__}: {e}", file=sys.stderr)
+        return False
 
 
 def _capital_effective(engine_json: dict) -> float | None:
@@ -907,6 +1024,10 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
                              _bm, keep.get("funding_src"))
         _res["inputs_dirty"] = _blk["dirty"]
         _res["inputs"] = _blk
+        # 溯源身份（DEF-20261022-15 / DEF-20261023-01）：**三条返回路径共用**，且在
+        # `_emit_report` **之前** ⇒ `--no-report` / API 直调也拿得到"这轮是哪个文件跑的"。
+        # `artifact_dir` 由 `_emit_report` 在落盘后补（那时才知道目录）。
+        _res.update(_trace_identity(strategy_path, strat.name))
         return _res
 
     bars_src_meta = None
@@ -1012,9 +1133,18 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
             if pl.get("maint_tiers"):
                 crypto_extra += ["--maint-tiers", str(pl["maint_tiers"])]
         else:
-            _mt = Path(REPO_ROOT) / "报告" / "元数据" / "crypto" / "mmr_tiers.json"
-            if _mt.exists():
-                crypto_extra += ["--maint-tiers", str(_mt)]
+            # 🔴 **2026-10-23 修：优先用币安真值**。此前只找 `mmr_tiers.json`，而那份文件的
+            #    档位 `source = "okx_public_position_tiers_archived"` —— **档位来自 OKX**、
+            #    我们在**币安**交易。实测差异：BTCUSDT 档1 上限 816,494 vs 币安 **50,000**（16×）、
+            #    DOGEUSDT 48×、XRPUSDT 66×；SOLUSDT 维持保证金率 0.40% vs 币安 **1.00%**。
+            #    ⇒ 中大规模仓位被判进错误的低档（低 MMR）⇒ 强平价系统性偏乐观。
+            #    口径正确性 > 读数可比性：引擎只对**真实交易规则**负责（老板 2026-10-23 明示）。
+            _mtd = Path(REPO_ROOT) / "报告" / "元数据" / "crypto"
+            for _name in ("mmr_tiers_binance.json", "mmr_tiers.json"):
+                _mt = _mtd / _name
+                if _mt.exists():
+                    crypto_extra += ["--maint-tiers", str(_mt)]
+                    break
         # 🔴 **杠杆/强平口径加固（2026-10-23，杠杆体系 P0/P1/P2）**：全部 **opt-in**。
         # 优先级与其它加密键一致：`pl`（CLI/API）> `CONFIG` 顶层 > `CONFIG.params`。
         # 缺省一个都不传 ⇒ 引擎行为与引入前逐位一致（零回归）。
@@ -1055,6 +1185,16 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
                 if not _p.exists():
                     raise BadArgs(f"{_k} 指向的文件不存在：{_v}")
                 crypto_extra += [_flag, str(_p)]
+            elif _v is None:
+                # 🔴 **2026-10-23 修：缺省自动加载真值**。此前这两个键**只在显式传参时**注入
+                #    ⇒ `报告\元数据\crypto\symbol_filters.json` 明明存在却完全不生效，
+                #    回测里能下 5 USDT 的单、数量也不量化 —— 而实盘 `MIN_NOTIONAL=50`、
+                #    `stepSize` 卡着。**引擎只对真实交易规则负责**：有真值就必须用。
+                #    （显式传 `""` ⇒ `_v == ""` 不是 None ⇒ 走上面的 `if _v` 不成立、也不进本分支
+                #      = 显式关闭，保留关闭能力。）
+                _cand = Path(REPO_ROOT) / "报告" / "元数据" / "crypto" / f"{_k}.json"
+                if _cand.exists():
+                    crypto_extra += [_flag, str(_cand)]
         # 守卫①：**两域不混跑**。universe 里同时出现 crypto: 与 pool:/裸代码 = 配置矛盾
         # （一个回测只能属于一个市场），fail-closed 而不是"忽略另一边的项"。
         from .universe import crypto_symbols_of
