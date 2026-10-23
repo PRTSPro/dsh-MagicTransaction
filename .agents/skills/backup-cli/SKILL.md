@@ -49,7 +49,7 @@ whenToUse: '当用户说「备份/快照/灾备/恢复/恢复演练/自动备份
    **`hook`(计划任务)与写方挂钩都只是"触发",判定全在 `auto`;两者都不替代 ⑨ 步。**
    (写方挂钩 = `build-biz`/`build-ind`/`strategy pool` 写命令收尾 + `scripts\v2\落地\` 16 个脚本 23 处
    `notify_backup()`;`ADATA_NO_AUTO_BACKUP=1` 可临时禁用;细节见 `references\锚点与自动备份.md`。)
-   **🔴 2026-10-20 老板令:一天一份 = 1440 分钟(RPO 24h)** —— 三处同源全部 1440;计划任务那条命令仍写 480 但**改它要管理员权限** ⇒ `cmd_auto` 加**策略下限** `backup_daily_floor()`=1440(`..._FLOOR=0` 可关);**立刻打一份用 `backup snapshot`**(不走节流)。事故/判据阈值 → `references\锚点与自动备份.md` §节奏。
+   **🔴 2026-10-20 老板令:一天一份 = 1440 分钟(RPO 24h)** —— 三处同源全部 1440;计划任务那条命令仍写 480 但**改它要管理员权限** ⇒ `cmd_auto` 加**策略下限** `backup_daily_floor()`=1440(`..._FLOOR=0` 可关);**立刻打一份用 `backup snapshot`**(不走节流)。事故/判据阈值 → `references\锚点与自动备份.md` §节奏。**🔴 2026-10-23(DEF-20261020-01):互斥改成「判活不判时间」+ 背压** —— 锁被**还活着**的写者持有 ⇒ `skip/reason=locked`(**绝不抢锁**;旧实现只看锁 mtime>1800 s ⇒ 活着的持有者被抢锁 ⇒ **并发快照**:2026-10-20 同时 4 个 `backup auto` / 4 份 `_COMPLETE=False`);`dest` 下已有写者活着的 `_COMPLETE=False` ⇒ `skip/reason=in_progress`(连 `backup snapshot` 手工/周任务这条**不持 auto 锁**的路径也挡得住);写者已退出 ⇒ 宽限 120 s 回收、`_INCOMPLETE` 标记超 6 h 才允许起新一轮。细节/实测 → `references\锚点与自动备份.md` §互斥与背压。
    **删除(prune)与快照解耦**:`auto`/⑨ 步一律 `--no-prune`(删一份 **110,487 条目**的快照要 **18~33 分钟**,
    `.auto.lock` 在 prune 期间一直被持有 ⇒ 会把快照堵住)⇒ 删除改成
    **🔴 周末夜间的一次性窗口**(老板 2026-10-16 令)——**载体/时点/参数/判据/产能账全在
@@ -57,7 +57,7 @@ whenToUse: '当用户说「备份/快照/灾备/恢复/恢复演练/自动备份
 8. **空间守卫**:落盘前算实拷字节,`G 余量 < 需实拷 + 水位(默认 150 GB)` → 先按桶删最老,
    仍不够则 **rejected(rc=1)**,**不会写出半成品**。别在快照目录里手改文件(快照间共享 inode)。
    ⚠️ 这条守卫在持 `.auto.lock` 时也会删 ⇒ **别让它成为第一道删除**(那会退化成 §0.7 的事故链)。
-9. **判据 = 门禁「备份域」`%PY% scripts\v2\质检\备份体检.py`**(B1~B11;`--self-test` **32 例**)。
+9. **判据 = 门禁「备份域」`%PY% scripts\v2\质检\备份体检.py`**(B1~B8 + B10~B12 —— **B12 = 堆积**：`_COMPLETE=False` 份数 >1 / **长命(≥120 s)**写快照进程 >1 / 单份残骸(写者已退出且标记 >6 h) ⇒ 红;`--self-test` **61 例**)。
    🔴 **「任务在挂」≠「任务成功」**:`schtasks` 的 `Status: Ready` + `Scheduled Task State: Enabled`
    与 `Last Result: 1` 可以同时成立(2026-10-16 实测该任务天天 rc=1 而无人知);
    `Last Result` 里 **267008/267011 不是失败**(READY / 还没跑过),见 WinError.h 常量表。
@@ -72,7 +72,7 @@ whenToUse: '当用户说「备份/快照/灾备/恢复/恢复演练/自动备份
 | `verify <stamp>` | 可恢复性核验(最新一份 4 秒) | 树 vs 清单 + duckdb 只读打开 + **逐 lake catalog 引用完整性** + parquet 抽样 12 个;`--deep` 加行数对拍;不过 rc=1。**易失侧车 `-shm/-wal` 单列对账**(2026-10-16:verify 自己会往快照里写 `-shm` ⇒ 清单数永远对不上;现核完即清掉自己建的、老清单退回原口径) |
 | `restore <stamp>` | 回拷恢复(**唯一推荐恢复路径**,2026-09-30 新增) | `--to DIR`(缺省原路径 `E:/A-data`)`--yes`(覆盖在役仓库必给,否则 bad_args)`--verify`(逐文件核对)`--rewrite-catalog`(异路径改写副本 catalog)`--dry-run`;**只增不删**(与 robocopy `/MIR` 相反) |
 | `anchor` | 打印数据层锚点 | `--json`;排障/编排用 |
-| `auto` | **锚点变了才打**(写方挂钩/计划任务三条触发链都调它) | `--min-interval MIN` `--tier` `--label` `--dest` `--dry-run` `--json`;幂等、可反复跑;自带 `.auto.lock` 进程间互斥(抢不到 → `reason":"locked"`);**2026-10-16 起自带 `--no-prune`** |
+| `auto` | **锚点变了才打**(写方挂钩/计划任务三条触发链都调它) | `--min-interval MIN` `--tier` `--label` `--dest` `--dry-run` `--json`;幂等、可反复跑;自带 `.auto.lock` 进程间互斥(抢不到 → `reason":"locked"`);`--dry-run` 用 `blocked_by` 预答「真跑会不会被拦」;**2026-10-16 起自带 `--no-prune`**;**2026-10-23 起:抢锁挪到算锚点之前 + 判活 + 背压**(跳过原因 = `unchanged`/`throttled`/`locked`/`in_progress`/`incomplete_recent`;口径见 §0.7) |
 | `hook` | 注册**兜底**用的 Windows 计划任务(主触发是写方挂钩,不是它) | `install\|status\|uninstall [--every MIN=1440] [--min-interval MIN=1440]`。⚠️ `--every ≥ 1440` 会撞 `schtasks /MO` 取值上限(实测 `Invalid value for /MO`)⇒ 需改 `--` 分支,见 备份体系 §11.4 |
 | (`lake-maintain`) | ⑨b 收尾步 + **小文件治理** | 属 data-cli:`--key … --keep-snapshots N --dry-run`;**🆕 `--compact [--target-file-size 64MB] [--delete-threshold 0.05] [--compact-rounds 8]`** = rewrite_data_files(消 `-delete.parquet`)+ merge 收敛循环 + cleanup;⚠️ `--target-file-size` **必须带单位**(传裸字节数引擎拒) |
 
@@ -95,10 +95,10 @@ set MD=E:\A-data\scripts\md_tools\target\release\md_tools.exe
 %MD% backup snapshot --label 里程碑         :: 正式打一份(label 永不自动删)
 %MD% backup verify 20261016_093029         :: 打完必验(日常不加 --deep)
 %MD% backup list                           :: 份数/实占/盘余
-%MD% backup auto --min-interval 1440        :: 幂等:数据层没变就秒级跳过;没满 1440 分钟也跳过
+%MD% backup auto --min-interval 1440        :: 幂等:没变就秒级跳过;没满 1440 分钟也跳过;有写者在打同样跳过(locked/in_progress)
 %MD% backup snapshot                        :: **立刻打一份**(不走节流;手动备份的正确姿势)
 %MD% backup hook status                    :: 计划任务在不在、**Last Result 是多少**(0=成功)
-%PY% scripts\v2\质检\备份体检.py             :: 门禁「备份域」:B1~B11(含真跑 verify,4 秒 + 删除窗口判读)
+%PY% scripts\v2\质检\备份体检.py             :: 门禁「备份域」:B1~B8+B10~B12 / 61 例(含真跑 verify,4 秒 + 删除窗口判读)
 %PY% scripts\v2\备份删除窗口.py --status      :: 删除窗口:待删/残留/下次排期 + 产能判读
 ```
 
@@ -107,7 +107,7 @@ set MD=E:\A-data\scripts\md_tools\target\release\md_tools.exe
 | 任务 | 读 |
 |:--|:--|
 | 某子命令精确参数、`--json` 字段、清单字段、失败文案处置、**删除窗口细节** | `references\命令手册.md` |
-| 锚点是什么 / `auto` 判定逻辑 / **写方挂钩** / hook 注册与运维 / **怎么验证它在工作** | `references\锚点与自动备份.md` |
+| 锚点是什么 / `auto` 判定逻辑 / **写方挂钩** / hook 注册与运维 / **怎么验证它在工作** / **互斥与背压(判活·未完成档·抢锁顺序)** | `references\锚点与自动备份.md` |
 | 恢复步骤、恢复演练、light 覆盖边界、最坏恢复时间 | `references\恢复与演练.md` |
 | 日更十步、`lake-maintain`(**含 `--compact` 小文件治理**)、lake 查询语义 | 技能 **data-cli** |
 | 回测数据源 / 股票池 / 策略文件 | backtest-cli / pool-cli / strategy-dev |
