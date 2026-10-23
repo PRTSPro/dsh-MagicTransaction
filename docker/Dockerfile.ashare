@@ -1,0 +1,64 @@
+# A 股伪实盘容器（2026-10-23 立）
+#
+# 定位：**只出操作单，永不自动下单**（铁律，见 .agents/docs/实盘系统设计.md §1）。
+# 数据：服务器侧独立最小数据集（自日更）—— 卷 `/data`；状态：卷 `/state`。
+#
+# 构建（两步）：
+#     %PY% docker\build.py                                        # ① 产出 adata-rust:linux
+#     docker build -f docker/Dockerfile.ashare -t adata-live-ashare:dev .   # ② 运行时镜像
+#
+# 依赖关系：`adata-rust:linux` 里已有 /out/strategy + /out/md_tools
+#
+# 🔴 时区：`TZ=Asia/Shanghai` **必须**。Docker 默认 UTC 会让"日历应到日"错一天 = 前视一天
+#    （判据 = `live daily` 的守门日期与本机同一日）。
+#
+# 🔴 Python 依赖为什么用 `BASE_IMAGE` 而不是现装（2026-10-23 实测）：
+#    `python:3.12-slim` + `pip install -i 阿里云 duckdb==1.5.5` 在**容器内下载卡死**
+#    （21.5MB 的 duckdb wheel 15 分钟没下完）；本机 pip 镜像源又**滞后**（最高只到 1.2.2）。
+#    而 Linux Rust 制品内嵌的 DuckDB 是 **1.5.5** —— 两边版本不对齐，parquet/lake 元数据
+#    读写行为可能不一致，这是不能将就的地方。
+#    默认基础镜像 `adata-py-probe:1` 已含同版依赖（duckdb 1.5.5 / pandas 3.0.6 /
+#    pyarrow 25.0.1 / requests 2.34.2 / python 3.13），构建期**断言版本**防漂移。
+#    可用 `--build-arg BASE_IMAGE=...` 换成自建的同版基础镜像（服务器侧推荐）。
+
+ARG RUST_IMAGE=adata-rust:linux
+# 🔴 ARG 必须在**所有 FROM 之前**才是全局的（否则 `FROM ${BASE_IMAGE}` 报
+#    `UndefinedArgInFrom`：那个 ARG 属于前一个 stage 的作用域）
+ARG BASE_IMAGE=adata-py-probe:1
+
+FROM ${RUST_IMAGE} AS rust
+
+FROM ${BASE_IMAGE}
+
+ENV PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    TZ=Asia/Shanghai
+
+# Linux 版 Rust 制品（与 Windows 制品逐位一致，判据 J1 = docker/verify_parity.py）
+COPY --from=rust /out/strategy /usr/local/bin/strategy
+COPY --from=rust /out/md_tools /usr/local/bin/md_tools
+
+WORKDIR /opt/adata
+COPY scripts/v2 ./scripts/v2
+COPY apps/strategy ./apps/strategy
+COPY apps/live ./apps/live
+COPY apps/live_core ./apps/live_core
+
+ENV ADATA_ROOT=/opt/adata \
+    PYTHONPATH=/opt/adata/apps:/opt/adata/scripts/v2 \
+    ADATA_STATE_DIR=/state \
+    ADATA_DATA_DIR=/data \
+    ADATA_LIVE_ROLE=ashare
+
+# 冒烟：依赖**版本对齐** + 两个二进制能跑 + 包能导入（构建期就炸，别等到部署）
+RUN python -c "import duckdb, pandas, pyarrow, requests; \
+import duckdb as d; assert d.__version__ == '1.5.5', f'duckdb {d.__version__} != 1.5.5（与 Rust 制品不同版）'; \
+print('deps ok', d.__version__)" \
+ && strategy --help > /dev/null && md_tools --help > /dev/null \
+ && python -c "import live, live_core, live_core.health, live_core.scheduler; print('imports ok')"
+
+HEALTHCHECK --interval=5m --timeout=60s --retries=3 --start-period=2m \
+    CMD ["python", "-m", "live_core.health", "--role", "ashare"]
+
+ENTRYPOINT ["python", "-m", "live_core.scheduler", "--role", "ashare"]

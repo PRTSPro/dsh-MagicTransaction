@@ -1,7 +1,7 @@
-# docker build 白名单（2026-10-23 立）：只放行 workspace 编译所需的最小集
-#   理由：仓根 context 里含 100GB 级数据目录（raw/ fact/ ducklake*/ 报告/ 工作区/），
-#   全量发送到 daemon 既慢又会误把数据打进构建缓存。
-#   ⚠️ 新增 Rust 成员或改动 COPY 清单时，必须同步改本文件与 docker/Dockerfile.rust。
+# docker build 白名单（2026-10-23 立）：只放行构建所需的最小集
+#   理由：仓根 context 里含 100GB 级数据目录（raw/ fact/ ducklake*/ 报告/ 工作区/）+ apps/live/data（1.1GB 台账/物化），
+#   全量发送到 daemon 既慢（实测几十秒起步）又会把数据打进构建缓存。
+#   ⚠️ 新增 Rust 成员或改动 COPY 清单时，必须同步改本文件与 docker/Dockerfile.*。
 *
 !Cargo.toml
 !Cargo.lock
@@ -10,5 +10,29 @@
 !apps/strategy_rs
 !apps/sim_train_rs
 !docker
+!scripts/v2
 !apps/live
+!apps/live_core
 !apps/live_crypto
+!apps/strategy
+
+# ── 明确排除（白名单之后仍要挡的）──────────────────────────────────────
+# apps/live 下 1.1GB：data/ = 台账 + 物化产物 + 报告（**运行时在卷里，不进镜像**）
+apps/live/data
+apps/live/.git
+apps/live/tests/__pycache__
+apps/live_crypto/__pycache__
+apps/live_core/__pycache__
+apps/strategy/tests
+apps/sim_train_rs
+scripts/md_tools/target
+
+# 🔴 ACL 锁死的遗留目录（2026-10-23 实测）：`scripts/v2/质检/` 下两个 `tmp*` 目录
+#    Permission denied（本会话 `takeown` 非 elevated 失败、容器内 rm 也删不掉）
+#    ⇒ **只要 build context 要读整个 scripts/v2，构建就直接失败**：
+#         `error from sender: open scripts\v2\质检\tmp6meah2a0: Access is denied`
+#    这里先挡住让构建可跑；**根治 = 管理员执行**：
+#         takeown /F <dir> /R /D Y && icacls <dir> /grant %USERNAME%:F /T && rd /s /q <dir>
+#    清理后请删掉这两行（判据：`门禁.py --only 仓根` 的 R1 变绿）。
+scripts/v2/质检/tmp*
+

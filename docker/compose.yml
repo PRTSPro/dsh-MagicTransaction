@@ -13,13 +13,18 @@
 
 name: adata-live
 
+# 说明：`env_file` 用 `required: false` —— 没有 `.env` 时 compose 仍能 `config` 校验/本机试跑，
+#       真实密钥只在服务器上放（`.env` 不入 git）。变量替换的缺省值走下面各处的 `${VAR:-default}`。
+
 services:
   # ① A 股伪实盘：只出操作单，**永不自动下单**
   ashare:
     image: adata-live-ashare:${ADATA_VERSION:-latest}
     container_name: adata-ashare
     restart: unless-stopped
-    env_file: [.env]
+    env_file:
+      - path: .env
+        required: false
     environment:
       ADATA_LIVE_ROLE: ashare
       # 容器内三层路径（Linux 无 D:/E: 盘）—— 与 Python 路径.py / Rust paths.rs 同一套变量名
@@ -43,13 +48,19 @@ services:
     image: adata-live-crypto:${ADATA_VERSION:-latest}
     container_name: adata-crypto
     restart: unless-stopped
-    env_file: [.env]
+    env_file:
+      - path: .env
+        required: false
     environment:
       ADATA_LIVE_ROLE: crypto
       ADATA_ROOT: /opt/adata
       ADATA_FACT_ROOT: /data/fact
       ADATA_RAW_ROOT: /data/raw
       TZ: UTC                      # 加密域口径 = UTC（资金费 00/08/16 UTC）
+      # 🔴 执行层未接线前**必须**是 off：绝不让容器看起来"在交易"。
+      #    接上执行层（P4）并由老板拍板后才改 on；判据 = 容器日志出现
+      #    `[crypto] 执行层未接线` 即说明当前不交易。
+      ADATA_CRYPTO_EXEC: ${ADATA_CRYPTO_EXEC:-off}
     volumes:
       - ${ADATA_STATE_DIR:-/srv/adata/state}/crypto:/state
       - ${ADATA_DATA_DIR:-/srv/adata/data}:/data

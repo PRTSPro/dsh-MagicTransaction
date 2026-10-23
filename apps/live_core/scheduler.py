@@ -1,0 +1,201 @@
+# -*- coding: utf-8 -*-
+r"""scheduler.py —— 实盘容器的**常驻调度器**（容器的主进程）。
+
+## 为什么调度器在容器里，而不是宿主 cron
+
+老板要求「**容器可重建**」：宿主 cron 会让"容器的运行时刻"变成宿主机的配置 —
+换机器、重建容器、回滚版本时都要同步改宿主，且**看不见**（不在 git 里）。
+调度器在容器内 ⇒ 调度规则随镜像走，`docker compose up -d` 即可复现全部行为。
+
+## 时间口径（**两个容器不同，写死别改**）
+
+| role | 时区 | 触发 | 为什么 |
+|:--|:--|:--|:--|
+| `ashare` | **Asia/Shanghai** | 每交易日 `ADATA_ASHARE_RUN_AT`（缺省 17:40） | A 股按北京时间；🔴 容器**必须** `TZ=Asia/Shanghai` —— Docker 默认 UTC 会让"日历应到日"错一天 = **前视一天** |
+| `crypto` | **UTC** | 每 UTC 日 `ADATA_CRYPTO_RUN_AT`（缺省 00:05）+ 每 N 分钟对账 | 加密按 UTC；资金费 00/08/16 UTC |
+
+## 安全动作
+
+* **单飞**：同一 role 只允许一个实例（`<state>/scheduler.lock`，pid + 启动时间；陈旧即回收）
+* **心跳**：每轮写 `<state>/heartbeat.json`（`live_core.health` H4 判它）
+* **优雅退出**：SIGTERM/SIGINT ⇒ 收尾后退出（docker stop 默认给 10s）
+* **失败不自杀**：一次任务失败只记 `<state>/scheduler.log`，下轮重试 ——
+  容器重启解决不了"数据还没日更完"，重启循环只会掩盖问题
+
+## 本轮的边界（诚实标注）
+
+`crypto` 的执行层（下单/对账）**尚未接线**：`_crypto_tick` 目前只做"通道探活 + 写心跳"，
+真正的调仓逻辑等 `apps/live_crypto` 的执行层落地后接进来（P4）。**不许**在没接线的状态下
+让容器看起来"在交易"—— 所以它现在明确打印 `[crypto] 执行层未接线`。
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+from live_core import health, version  # noqa: E402
+
+ROLES = ("ashare", "crypto")
+_STOP = threading.Event()
+
+
+def _now(tz_name: str) -> datetime:
+    if tz_name == "UTC":
+        return datetime.now(timezone.utc)
+    # Asia/Shanghai = UTC+8（无夏令时）—— 不引 zoneinfo，避免容器缺 tzdata 时静默退化成 UTC
+    return datetime.now(timezone(timedelta(hours=8)))
+
+
+def _log(st: Path, msg: str) -> None:
+    line = f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {msg}"
+    print(line, flush=True)
+    try:
+        st.mkdir(parents=True, exist_ok=True)
+        with open(st / "scheduler.log", "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass                                        # 日志写不进去不该拖垮调度
+
+
+def _acquire_lock(st: Path) -> Path:
+    """单飞：同 role 只允许一个调度器。陈旧锁（pid 不活）直接回收。"""
+    st.mkdir(parents=True, exist_ok=True)
+    lock = st / "scheduler.lock"
+    if lock.exists():
+        try:
+            old = int(lock.read_text(encoding="utf-8").split()[0])
+        except (OSError, ValueError, IndexError):
+            old = -1
+        if old > 0 and old != os.getpid() and _pid_alive(old):
+            raise SystemExit(f"已有调度器在跑（pid={old}，锁 {lock}）—— 拒绝起第二个")
+        _log(st, f"[warn] 回收陈旧锁（pid={old}）")
+    lock.write_text(f"{os.getpid()} {time.strftime('%Y-%m-%dT%H:%M:%S')}\n", encoding="utf-8")
+    return lock
+
+
+def _pid_alive(pid: int) -> bool:
+    if sys.platform.startswith("win"):
+        try:
+            import ctypes
+            h = ctypes.windll.kernel32.OpenProcess(0x1000, 0, pid)  # QUERY_LIMITED
+            if not h:
+                return False
+            code = ctypes.c_ulong()
+            ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code))
+            ctypes.windll.kernel32.CloseHandle(h)
+            return code.value == 259                                # STILL_ACTIVE
+        except Exception:                                           # noqa: BLE001
+            return False
+    return Path(f"/proc/{pid}").exists()
+
+
+def _run(cmd: list[str], st: Path, label: str, timeout: float) -> int:
+    _log(st, f"[{label}] 开始：{' '.join(cmd)}")
+    t0 = time.time()
+    try:
+        p = subprocess.run(cmd, timeout=timeout, capture_output=True,
+                           text=True, encoding="utf-8", errors="replace")
+    except subprocess.TimeoutExpired:
+        _log(st, f"[{label}] 超时（>{timeout:.0f}s）—— 不重试本轮，等下个周期")
+        return 124
+    dt = time.time() - t0
+    tail = (p.stdout or "").strip().splitlines()[-6:]
+    _log(st, f"[{label}] rc={p.returncode} 用时 {dt:.1f}s")
+    for ln in tail:
+        _log(st, f"[{label}]   {ln}")
+    if p.returncode != 0 and (p.stderr or "").strip():
+        for ln in (p.stderr or "").strip().splitlines()[-6:]:
+            _log(st, f"[{label}] ! {ln}")
+    return p.returncode
+
+
+# ────────────────────────────── 角色任务 ──────────────────────────────
+
+def _ashare_tick(st: Path, dry: bool) -> None:
+    """A 股伪实盘：**只出操作单，永不自动下单**（铁律）。"""
+    at = os.environ.get("ADATA_ASHARE_RUN_AT", "17:40")
+    if not dry and _now("Asia/Shanghai").strftime("%H:%M") != at:
+        return
+    py = os.environ.get("ADATA_PY") or sys.executable
+    cmd = [py, "-m", "live", "daily", "--json"]
+    _run(cmd, st, "ashare.daily", timeout=3600.0)
+
+
+def _crypto_tick(st: Path, dry: bool) -> None:
+    """加密实盘：UTC 日频调仓 + 对账。
+
+    ⚠️ **执行层未接线**（P4）：本轮只做通道探活并如实记账，**不下单**。
+    """
+    at = os.environ.get("ADATA_CRYPTO_RUN_AT", "00:05")
+    due = _now("UTC").strftime("%H:%M") == at
+    if not (due or dry):
+        return
+    if os.environ.get("ADATA_CRYPTO_EXEC") != "on":
+        _log(st, "[crypto] 执行层未接线（ADATA_CRYPTO_EXEC != on）—— 本轮不下单，仅记心跳")
+        return
+    _log(st, "[crypto] 执行层尚未实现（P4）—— 拒绝假装在交易")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="实盘容器调度器")
+    ap.add_argument("--role", required=True, choices=ROLES)
+    ap.add_argument("--state", default=None, help="状态目录（缺省 ADATA_STATE_DIR 或 /state）")
+    ap.add_argument("--interval", type=float, default=60.0, help="轮询间隔秒（缺省 60）")
+    ap.add_argument("--once", action="store_true", help="只跑一轮就退出（冒烟/测试用）")
+    ap.add_argument("--dry-run", action="store_true", help="忽略时间条件，立刻跑一次任务")
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    a = build_parser().parse_args(argv)
+    st = Path(a.state) if a.state else Path(os.environ.get("ADATA_STATE_DIR") or "/state")
+    lock = _acquire_lock(st)
+    # 🔴 `--state` 必须传给 record_start：缺省它走 ADATA_STATE_DIR/`/state`，
+    #    与本进程实际用的 st 不是一回事（测试 `test_scheduler.py` 抓到过：
+    #    版本清单写到了别处，`--state <临目录>` 下看不到 version.json）。
+    version.record_start(a.role, state=st)
+    _log(st, f"[{a.role}] 调度器启动 pid={os.getpid()} state={st} "
+              f"tz={'UTC' if a.role == 'crypto' else 'Asia/Shanghai'} interval={a.interval}s")
+
+    def _stop(_sig, _frm):
+        _STOP.set()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(sig, _stop)
+        except (ValueError, OSError):               # 非主线程/不支持
+            pass
+
+    tick = _ashare_tick if a.role == "ashare" else _crypto_tick
+    n = 0
+    try:
+        while not _STOP.is_set():
+            n += 1
+            health.beat(st, f"{a.role}#{n}")
+            try:
+                tick(st, a.dry_run)
+            except Exception as e:                  # noqa: BLE001 —— 任务异常不许杀调度器
+                _log(st, f"[{a.role}] 本轮异常 {type(e).__name__}: {e}（继续下一轮）")
+            if a.once:
+                break
+            _STOP.wait(a.interval)
+    finally:
+        _log(st, f"[{a.role}] 调度器退出（跑过 {n} 轮）")
+        try:
+            lock.unlink()
+        except OSError:
+            pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

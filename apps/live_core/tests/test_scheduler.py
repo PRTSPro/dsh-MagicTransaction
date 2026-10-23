@@ -1,0 +1,112 @@
+# -*- coding: utf-8 -*-
+r"""test_scheduler.py —— 调度器的离线自测（不起容器、不联网）。
+
+跑法：`%PY% apps\live_core\tests\test_scheduler.py`
+
+判据取向（每条都能变红）：
+  · **单飞**：同 state 目录起第二个调度器必须被拒（否则两个进程同时下单/出单）
+  · **陈旧锁回收**：pid 不活的锁要能自动回收（否则崩溃一次就永远起不来）
+  · **时区口径**：ashare=UTC+8 / crypto=UTC（这条错了 = 前视一天）
+  · **任务异常不杀调度器**：tick 抛异常后循环还要继续
+"""
+from __future__ import annotations
+
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+APP = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(APP.parent))
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+from live_core import scheduler  # noqa: E402
+
+_fail = 0
+_pass = 0
+
+
+def chk(name: str, got, want) -> None:
+    global _fail, _pass
+    if got == want:
+        _pass += 1
+    else:
+        _fail += 1
+        print(f"  [FAIL] {name}: got={got!r} want={want!r}")
+
+
+def main() -> int:
+    tmp = Path(tempfile.mkdtemp(prefix="sched_"))
+    try:
+        print("=== scheduler 自测 ===")
+        st = tmp / "s"
+
+        # 时区口径（这两条错了就是前视一天）
+        chk("ashare 时区 = UTC+8", scheduler._now("Asia/Shanghai").utcoffset().total_seconds(), 8 * 3600)
+        chk("crypto 时区 = UTC", scheduler._now("UTC").utcoffset().total_seconds(), 0)
+
+        # 正常起 + --once
+        rc = scheduler.main(["--role", "ashare", "--state", str(st), "--once", "--interval", "1"])
+        chk("--once rc=0", rc, 0)
+        chk("version.json 落盘", (st / "version.json").exists(), True)
+        chk("heartbeat 落盘", (st / "heartbeat.json").exists(), True)
+        chk("锁已释放", (st / "scheduler.lock").exists(), False)
+
+        # 单飞：造一把"**别的**活着的 pid"的锁（用自己的 pid 不行 —— 实现里对 self-pid
+        # 有幂等短路，那是刻意的：同进程重复 acquire 不该自杀）
+        st2 = tmp / "s2"
+        st2.mkdir(parents=True)
+        import subprocess
+        import os
+        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            (st2 / "scheduler.lock").write_text(f"{sleeper.pid} fake\n", encoding="utf-8")
+            try:
+                scheduler.main(["--role", "ashare", "--state", str(st2), "--once"])
+            except SystemExit as e:
+                chk("活锁 ⇒ 拒绝起第二个", "已有调度器在跑" in str(e), True)
+            else:
+                chk("活锁 ⇒ 拒绝起第二个", "没有抛 SystemExit", "应抛")
+        finally:
+            sleeper.kill()
+            sleeper.wait(timeout=10)
+
+        # 陈旧锁回收：pid 一定不存在的
+        st3 = tmp / "s3"
+        st3.mkdir(parents=True)
+        (st3 / "scheduler.lock").write_text("999999999 dead\n", encoding="utf-8")
+        rc = scheduler.main(["--role", "crypto", "--state", str(st3), "--once"])
+        chk("陈旧锁可回收", rc, 0)
+
+        # 任务异常不杀调度器：monkeypatch tick 抛错
+        st4 = tmp / "s4"
+        orig = scheduler._ashare_tick
+
+        def boom(_st, _dry):
+            raise RuntimeError("故意炸")
+
+        scheduler._ashare_tick = boom
+        try:
+            rc = scheduler.main(["--role", "ashare", "--state", str(st4), "--once"])
+        finally:
+            scheduler._ashare_tick = orig
+        chk("tick 抛错仍 rc=0（调度器不自杀）", rc, 0)
+        chk("异常写进了 scheduler.log",
+            (st4 / "scheduler.log").exists()
+            and "故意炸" in (st4 / "scheduler.log").read_text(encoding="utf-8"), True)
+
+        # 未接线的加密执行层：必须明确说"不下单"，不许假装在交易
+        st5 = tmp / "s5"
+        rc = scheduler.main(["--role", "crypto", "--state", str(st5), "--once", "--dry-run"])
+        log = (st5 / "scheduler.log").read_text(encoding="utf-8") if (st5 / "scheduler.log").exists() else ""
+        chk("crypto 未接线时明确记账", "执行层未接线" in log or "尚未实现" in log, True)
+        chk("crypto --dry-run rc=0", rc, 0)
+
+        print(f"=== {_pass} PASS / {_fail} FAIL ===")
+        return 1 if _fail else 0
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

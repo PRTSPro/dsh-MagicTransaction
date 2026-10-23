@@ -1,0 +1,52 @@
+# 加密实盘容器（2026-10-23 立）
+#
+# 定位：币安 U 本位合约，**testnet 先跑 → 连续 14 天对账零异常后切 live**（老板 2026-10-23 定）。
+# 与 A 股容器并列、互不 import（加密独立成域）。
+#
+# 构建：docker build -f docker/Dockerfile.crypto -t adata-live-crypto:dev .
+#
+# 🔴 时区：`TZ=UTC` —— 加密域口径（资金费 00/08/16 UTC）。与 A 股容器**故意不同**。
+# 🔴 代理：境内节点访问币安必须走 `ADATA_CRYPTO_PROXY`（compose 内的 adata-proxy 或境外中转）。
+#    容器**不自带**代理内核，避免"容器里悄悄改全局路由"把别的东西也带偏。
+
+ARG RUST_IMAGE=adata-rust:linux
+# 🔴 ARG 必须在**所有 FROM 之前**才是全局的（否则 `FROM ${BASE_IMAGE}` 报 UndefinedArgInFrom）
+ARG BASE_IMAGE=adata-py-probe:1
+
+FROM ${RUST_IMAGE} AS rust
+
+FROM ${BASE_IMAGE}
+
+ENV PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    TZ=UTC
+
+# 加密实盘需要 strategy 做"口径复算"（决策与回测偏差 <1% 是晋级判据之一）
+COPY --from=rust /out/strategy /usr/local/bin/strategy
+
+WORKDIR /opt/adata
+COPY scripts/v2 ./scripts/v2
+COPY apps/live_core ./apps/live_core
+COPY apps/live_crypto ./apps/live_crypto
+
+ENV ADATA_ROOT=/opt/adata \
+    PYTHONPATH=/opt/adata/apps:/opt/adata/scripts/v2 \
+    ADATA_STATE_DIR=/state \
+    ADATA_DATA_DIR=/data \
+    ADATA_LIVE_ROLE=crypto \
+    BINANCE_ENV=testnet
+
+# 冒烟：依赖版本对齐 + 包导入 + **风控自测**（把 30 例判据焊进构建：
+#   风控改坏了，镜像**构建不出来**，而不是上线后才发现）
+RUN python -c "import duckdb, pandas, pyarrow; \
+import duckdb as d; assert d.__version__ == '1.5.5', f'duckdb {d.__version__} != 1.5.5（与 Rust 制品不同版）'; \
+print('deps ok', d.__version__)" \
+ && strategy --help > /dev/null \
+ && python -c "import live_core, live_crypto.risk, live_crypto.binance_um, live_crypto.reconcile; print('imports ok')" \
+ && python apps/live_crypto/tests/test_risk.py > /dev/null && echo "risk selftest ok"
+
+HEALTHCHECK --interval=5m --timeout=60s --retries=3 --start-period=2m \
+    CMD ["python", "-m", "live_core.health", "--role", "crypto"]
+
+ENTRYPOINT ["python", "-m", "live_core.scheduler", "--role", "crypto"]

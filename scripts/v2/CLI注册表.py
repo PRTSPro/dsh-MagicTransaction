@@ -247,6 +247,11 @@ _APPS: list[dict] = [
     dict(domain="app", verb="live", kind="py-m", entry="apps.live", stability="稳定",
          writes=False, machine=True, dry=False,
          doc="实盘信号台（候选/持仓/操作单/T+1 复盘）—— `python -m live`；写 apps\\live\\data\\live.duckdb，不下单"),
+    dict(domain="app", verb="远端实盘", kind="py", entry="scripts/v2/远端实盘.py", stability="实验",
+         writes=False, machine=True, dry=False,
+         doc="远端实盘控制面（SSH 封装：status/exec/run/logs/deploy/rollback/audit）—— "
+             "本机操控服务器上的实盘容器。不绕过任何守门（动作全走容器内既有 CLI）；"
+             "未配置 _state\\远端实盘.json 时 rc=2 fail-closed"),
     dict(domain="app", verb="strategy", kind="py-m", entry="apps.strategy", stability="稳定",
          writes=False, machine=True, dry=False,
          # ⚠️ DEF-20261022-05（2026-10-22）：`--mode rolling` **只是目录标签** —— 这句必须留在
