@@ -24,9 +24,15 @@ import sys
 from datetime import date, datetime
 from pathlib import Path
 
+import os
+
 import pandas as pd
 
-ROOT = Path(r"E:\A-data")
+#: 仓根：`ADATA_ROOT` 优先，缺省仍是 E 盘字面量（本机行为不变）。
+#: 🔴 2026-10-23 实盘容器化修：原为硬编码 `Path(r"E:\A-data")` ⇒ 容器里日历路径算成
+#: `E:\A-data/元数据/交易日历.csv`（Linux 上不存在）⇒ `live run` 直接
+#: 「交易日历不可用 ⇒ 拒绝猜目标日」（fail-closed 是对的，但根因是路径）。
+ROOT = Path(os.environ.get("ADATA_ROOT") or r"E:\A-data")
 #: 权威文件（四个日更脚本与健康检查同源）
 DEFAULT_PATH = ROOT / "元数据" / "交易日历.csv"
 #: 水平线（天）：最后一个**开市日**必须领先今天这么多天。

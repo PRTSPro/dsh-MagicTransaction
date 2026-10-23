@@ -529,6 +529,12 @@ def py_eval_path(node: ast.AST, names: dict[str, str]) -> str | None:
         return None
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("Path", "str"):
         return py_eval_path(node.args[0], names) if node.args else None
+    # 🔴 2026-10-23：路径常量常写成 `(Path(ROOT) / "ducklake" / "catalog.db").as_posix()`
+    #    （实盘容器化后为便于跨平台统一分隔符而加的）。`.as_posix()/.resolve()/.absolute()`
+    #    只做**格式/规范化**，不改变指向 ⇒ 求值器直接看链的主体。
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and node.func.attr in ("as_posix", "resolve", "absolute", "expanduser")):
+        return py_eval_path(node.func.value, names)
     return None
 
 

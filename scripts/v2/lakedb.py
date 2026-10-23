@@ -209,8 +209,20 @@ def lake_attach(con, key: str, alias: str | None = None, ro: bool = True,
         cat_path.parent.mkdir(parents=True, exist_ok=True)
         cat = str(cat_path).replace("\\", "/")
         dat = str(dat_path).replace("\\", "/")
-        sql = (f"ATTACH 'ducklake:sqlite:{cat}' AS {alias} "
-               f"(DATA_PATH '{dat}'{', READ_ONLY' if ro else ''})")
+        # 🔴 catalog 里**硬绑了建库时的绝对路径**（AGENTS 陷阱 4-⑥）。把 lake 目录搬到
+        #    另一个挂载点（实盘容器 `/data/lakes`、异机恢复）时，DuckLake 会拒绝：
+        #      `DATA_PATH "/data/lakes/ducklake/data/" does not match existing data path
+        #       in the catalog "E:/A-data/.../ducklake/data/"`
+        #    官方给了逃生口 `OVERRIDE_DATA_PATH true`（实测有效：2026-10-23 容器内读出
+        #    biz.day_adj 14,746,546 行）。**默认不加**（本机行为逐位不变），只在显式设
+        #    `ADATA_LAKE_OVERRIDE_DATA_PATH=1` 时加 —— 那是"我知道这个 lake 被搬过"的声明。
+        #    ⚠️ 它**不能**解决视图里的硬编码路径（那 12 个视图要在目标侧重建）。
+        if os.environ.get("ADATA_LAKE_OVERRIDE_DATA_PATH", "").strip().lower() in (
+                "1", "true", "yes", "on"):
+            opts = f"DATA_PATH '{dat}'{', READ_ONLY' if ro else ''}, OVERRIDE_DATA_PATH true"
+        else:
+            opts = f"DATA_PATH '{dat}'{', READ_ONLY' if ro else ''}"
+        sql = f"ATTACH 'ducklake:sqlite:{cat}' AS {alias} ({opts})"
     con.execute(sql)
     if use:
         con.execute(f"USE {alias}")

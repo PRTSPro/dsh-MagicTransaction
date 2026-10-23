@@ -15,6 +15,8 @@
 !apps/live_core
 !apps/live_crypto
 !apps/strategy
+# 交易日历（164KB）：live 的时效判据 fail-closed 依赖它
+!元数据/交易日历.csv
 
 # ── 明确排除（白名单之后仍要挡的）──────────────────────────────────────
 # apps/live 下 1.1GB：data/ = 台账 + 物化产物 + 报告（**运行时在卷里，不进镜像**）

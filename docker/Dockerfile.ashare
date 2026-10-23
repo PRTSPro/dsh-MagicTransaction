@@ -44,6 +44,9 @@ COPY scripts/v2 ./scripts/v2
 COPY apps/strategy ./apps/strategy
 COPY apps/live ./apps/live
 COPY apps/live_core ./apps/live_core
+# 交易日历（164KB）：`live` 的时效判据 fail-closed 依赖它（缺了 `live run` 直接拒跑）。
+# 随镜像走而不是挂卷 —— 它是**代码级常量数据**（一年更新一次），不是每日变动数据。
+COPY 元数据/交易日历.csv ./元数据/交易日历.csv
 
 ENV ADATA_ROOT=/opt/adata \
     PYTHONPATH=/opt/adata/apps:/opt/adata/scripts/v2 \
