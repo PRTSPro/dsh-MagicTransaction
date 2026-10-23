@@ -32,7 +32,7 @@ audit-domains_域隔离与重复实现.md` §3.1），并且已经漂移出 5 �
 ====================================================================================
 | # | 分歧点 | 旧形态（A/B/C/D） | 本轮处置 |
 |:--|:--|:--|:--|
-| 1 | **只增不减（拒写）** | **只有 C/D 有**；A/B 没有 ⇒ 一次不完整重跑会把完整的那份抹掉 | **统一默认开**（`guard=True`）：A/B 补上。对照数不再"读载荷数元素"，改读 `.meta.note` 的 `xNchunks`（理由见 `existing_chunks`：Binance 单页就是 `[{…}]`，"元素个数"会把 1 页的 1000 行当 1000 片 ⇒ 反过来拒掉更完整的重跑） |
+| 1 | **只增不减（拒写）** | **只有 C/D 有**；A/B 没有 ⇒ 一次不完整重跑会把完整的那份抹掉 | **统一默认开**（`guard=True`）：A/B 补上。对照数不再"读载荷数元素"，改读 `.meta.note` 的 `xNchunks`（理由见 `existing_chunks`：Binance 单页就是 `[{…}]`，"元素个数"会把 1 页的 1000 行当 1000 片 ⇒ 反过来拒掉更完整的重跑）。**2026-10-23 再加一层**：拒写只在**同一请求作用域**（`.meta.params.batch`）内生效 —— 跨作用域的片数不可比（区间 54 片 vs 单日 9 片），见 `existing_scope` |
 | 2 | **分片元数据** | A 已按分片记（E-05 事故的修法）；B/C/D 只记"第一条"（`.meta` 会撒谎：`params` 说第一页、载荷是全部页） | **统一按分片记**：`flush` 恒把 `chunks=[{index,url,params,sha256,bytes}…]` 交给 `原始层.write`。单片写入时与旧的自动补记**逐字节相同** |
 | 3 | **首页探针标签** | 只有 C 有 `_raw_mark_probe`（首页探针 + 主扫描重复取第 1 页 ⇒ 合并数组里有"同一页两片"） | 收进 `RawWriter.mark_probe()`；C 继续用，其余不用（不用即无副作用） |
 | 4 | **覆盖区间 / 归档日** | 只有 A 有 `_cover_of_payload` / `_cover_of_chunks`（**先读字节**，分页中途失败时不夸大区间）与 `_raw_day_of`（按**请求区间起点**归档，不是运行日） | 参数化：`cover_style="payload-bytes"`（A 用；其余 `None` 走平台的 `cover_from_params`）+ 归档日由调用方传 `day`。⚠️ `payload-bytes` 是**加密域口径**（扫 13 位毫秒时间戳），别的域别开 |
@@ -278,6 +278,9 @@ def existing_chunks(domain: str, day: str, ident: str) -> int:
     ⚠️ **已知边界（方向：保护偏弱）**：`note` 形态是 2026-10-13 起才写 `xNchunks` 的；
     更老的存量若既无 `note` 又是"页 = JSON 数组"（如 fut 的 JSONP 响应）⇒ 只当 1 片，
     保护从**下一次写入**起才精确。这是记录的取舍，不是静默项。
+
+    🔴 2026-10-23：本函数只回答"**已落盘那份有几片**"；**能不能比较**由调用方（`merge_and_write`）
+    按 `existing_scope` 决定 —— 跨作用域比片数是没有意义的（见 `existing_scope`）。
     """
     try:
         import 原始层 as _R
@@ -295,6 +298,38 @@ def existing_chunks(domain: str, day: str, ident: str) -> int:
     if note.strip():
         return 1                                             # ②
     return _payload_chunks(domain, day, ident)               # ③ note 空
+
+
+def existing_scope(domain: str, day: str, ident: str) -> str:
+    """已落盘那份的**请求作用域** = `.meta.params.batch`；`""` = 该写入方不声明作用域。
+
+    为什么需要它（2026-10-23，DEF-20261021-05）：`existing_chunks` 数的是"有几片"，
+    而**片数只在同一个请求作用域内可比** —— 一次跨日区间请求（东财 `10-13~10-21` = 54 片）
+    与一次单日请求（`10-21~10-21` = 9 片）落在同一个 `(域, 日, 标识)` 上时，`9 < 54`
+    是**口径不同**，不是"这次拿到的更少"。旧口径一律当"变少"⇒ 拒写：
+    实测代价 = 东财 `raw/eastmoney/2026-10-21/margin.gz` 被那晚的区间残骸长期占住，
+    该日**单日的真字节永远写不进去**（`东财质检` A8 只能报"跨日区间残留，逐日不可判"）。
+
+    ⚠️ 只在**写入方自己声明了 `params.batch`** 时才有意义。目前只有 `东财落地.py` 声明
+    （`{数据集}_{起}~{止}`）；加密/公告/研报/期货的 `params` 是**源的请求参数**、没有 `batch`
+    ⇒ 两边都是 `""` ⇒ 比较照旧进行（**它们的行为一行没变**，含 `_cryptosrc --self-test` ⑧⑨）。
+    """
+    try:
+        import 原始层 as _R
+        meta = _R.read_meta(domain, day, ident)
+    except Exception:                                        # noqa: BLE001
+        return ""
+    if not isinstance(meta, dict):
+        return ""
+    params = meta.get("params")
+    return str((params if isinstance(params, dict) else {}).get("batch") or "")
+
+
+def _shard_scope(shards: list) -> str:
+    """本次写入的请求作用域（取**首片**的 `params.batch`；与 `.meta.params` 同源）。"""
+    if not shards:
+        return ""
+    return str(dict(getattr(shards[0], "params", None) or {}).get("batch") or "")
 
 
 def _payload_chunks(domain: str, day: str, ident: str) -> int:
@@ -327,6 +362,14 @@ def merge_and_write(*, domain: str, day: str, ident: str, shards: list,
         - `files`：**实际落盘份数**（0 或 1）；拒写 / 开关关 / 写失败都是 0
         - `kept=True`：因"只增不减"**拒写**（已落盘那份更多片，保留它）
         - `failed=1`：写异常或 `原始层.write` 返回 `error`
+
+    🔴 「只增不减」的比较条件是 **同作用域 + 片数变少**（2026-10-23 收窄）：
+    `old_scope == new_scope`（两边 `.meta.params.batch`）时才拒写；作用域不同（如区间
+    54 片 → 单日 9 片）⇒ 片数不可比，**按新作用域重写**并打一行告警留痕。
+    ⚠️ 这意味着跨作用域重写会**丢掉旧作用域的那份字节**：可接受的理由是新口径
+    （东财 2026-10-23 起逐日一份）本身就不再需要跨日区间文件，而"区间文件占住目录日"
+    会让当天的真字节永远写不进去。不声明 `batch` 的写入方（加密/公告/研报/期货）两边都是
+    `""` ⇒ 行为与改动前**逐位相同**。
     """
     n = len(shards)
     if not domain or not ident or n == 0:
@@ -337,13 +380,22 @@ def merge_and_write(*, domain: str, day: str, ident: str, shards: list,
 
     if guard:
         n_old = existing_chunks(domain, day, ident)
-        if n_old > n:
+        old_scope = existing_scope(domain, day, ident)
+        new_scope = _shard_scope(shards)
+        if n_old > n and old_scope == new_scope:
             _KEPT.append({"domain": domain, "day": str(day), "ident": ident,
                           "new_chunks": n, "old_chunks": n_old,
                           "at": time.strftime("%Y-%m-%dT%H:%M:%S%z")})
             log(f"⚠️ 原始层：本次只拿到 {n} 片 < 已落盘 {n_old} 片（{ident}）"
                 f"—— **拒绝覆盖**，保留完整的那份{refuse_hint}")
             return {"files": 0, "chunks": n, "kept": True, "old_chunks": n_old}
+        if n_old > n:
+            # 跨作用域（2026-10-23，DEF-20261021-05）：片数**不可比**，按新作用域重写。
+            # 这一步是"允许覆盖"，所以必须**留痕**（下面这行日志就是留痕）；
+            # 不加这句就等于静默丢掉了旧作用域的那份字节。
+            log(f"⚠️ 原始层：本次 {n} 片 < 已落盘 {n_old} 片，但**请求作用域变了**"
+                f"（已落盘 {old_scope or '未声明'} → 本次 {new_scope or '未声明'}）"
+                f"⇒ 不做强度比较，按新作用域重写（{ident}）")
 
     chunks_meta = [{"index": i, "url": s.url, "params": dict(s.params or {}),
                     "sha256": sha256_hex(s.payload), "bytes": len(s.payload)}

@@ -2281,9 +2281,19 @@
    "review_due": "2027-02-19",
    "note": null
   },
+  "7808ab7e427e": {
+   "title": "🔴 上面那条的**下一层**：光「每进程一个段」还不够 —— 封口/压缩侧还会撞三个并发坑（2026-10-22 事故、2026-10-23 修；DEF-20261022-23 / DEF-20261017-05）",
+   "line": 1830,
+   "kind": "header",
+   "status": "UNVERIFIED",
+   "carrier": null,
+   "judge": null,
+   "review_due": "2027-02-20",
+   "note": null
+  },
   "969187b29a6c": {
    "title": "🚨 判据的「跳过规则」太粗 ⇒ **判据失明**（2026-10-18 实测事故，产线停更半天）",
-   "line": 1830,
+   "line": 1866,
    "kind": "header",
    "status": "FIXED",
    "carrier": "scripts/v2/质检/未定义名检查.py",
@@ -2293,7 +2303,7 @@
   },
   "f2daf231ea52": {
    "title": "🔴 **判据的「跳过/豁免」比判据本身更危险** —— 它对\"哪些东西不被检查\"做了决定，",
-   "line": 1861,
+   "line": 1897,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2303,7 +2313,7 @@
   },
   "c2b6b530cf29": {
    "title": "🔴 **`edit` 工具改代码时，`old_string` 不要只取「函数签名那一行」** —— 取一行、还一行，",
-   "line": 1864,
+   "line": 1900,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2313,7 +2323,7 @@
   },
   "c97309a8e792": {
    "title": "🔴 **「自检里写 `globals()`」会把自己的产线文件踢出静态覆盖** —— 自检代码要用不触发",
-   "line": 1868,
+   "line": 1904,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2323,7 +2333,7 @@
   },
   "08b92baad33e": {
    "title": "🚨 同一个 `NameError` 家族的**第二次**：判据既「顺序盲」又「覆盖盲」⇒ 实盘信号台整体不可导入（2026-10-18 实测，已修 + 已补域）",
-   "line": 1872,
+   "line": 1908,
    "kind": "header",
    "status": "FIXED",
    "carrier": "scripts/v2/质检/模块级引用顺序检查.py",
@@ -2333,7 +2343,7 @@
   },
   "07e978885b5e": {
    "title": "🔴 **「名字定义过」≠「名字定义得够早」** —— 静态检查里凡是拿**集合**做判定的（绑定集、",
-   "line": 1903,
+   "line": 1939,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2343,7 +2353,7 @@
   },
   "ece810938b5f": {
    "title": "🔴 **判据的 `--path` 就是它的覆盖面** —— 新加目录/新加应用（`apps\\live`、`apps\\sim_train`、",
-   "line": 1905,
+   "line": 1941,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2353,7 +2363,7 @@
   },
   "ea2d3e2ac4d4": {
    "title": "🔴 **假红和漏报一样伤**：首版判据把「分支体内绑定」「推导式作用域内绑定」判成红",
-   "line": 1907,
+   "line": 1943,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2363,7 +2373,7 @@
   },
   "69d3cf9f6760": {
    "title": "判据的「结论列」会被 stderr 顶掉（2026-10-18 实测，包 F）",
-   "line": 1913,
+   "line": 1949,
    "kind": "header",
    "status": "FIXED",
    "carrier": "scripts/v2/质检/文本完整性.py",
@@ -2373,7 +2383,7 @@
   },
   "2ffb1fee8256": {
    "title": "🚨 另一个会话正在 `build --release` 时，跑 `md_tools.exe` 会拿到 `0xC0000135`（DLL 缺失）/ `0xC0000142`（初始化失败）（2026-10-20 实测）",
-   "line": 1934,
+   "line": 1970,
    "kind": "header",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2383,7 +2393,7 @@
   },
   "e7e5b00ac29f": {
    "title": "🚨 用非 raw 字符串拼 Windows 路径 ⇒ `\\v` 变**垂直制表符**，一行被劈成两行、而 `py_compile` 照样通过（2026-10-20 实测，差点交付）",
-   "line": 1945,
+   "line": 1981,
    "kind": "header",
    "status": "FIXED",
    "carrier": "scripts/v2/质检/文本完整性.py",
@@ -2393,7 +2403,7 @@
   },
   "12a6552f876a": {
    "title": "🚨 argparse 的 `help` 里写裸 `%` ⇒ `--help` 直接崩（2026-10-20 实测，门禁「CLI 契约」F5 抓到）",
-   "line": 1976,
+   "line": 2012,
    "kind": "header",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2403,7 +2413,7 @@
   },
   "7c5a43e8623f": {
    "title": "🚨 `schtasks` 在 **Python 子进程**里 rc=1（`ERROR: The system cannot find the path specified.`），而 pwsh 直跑正常（2026-10-2",
-   "line": 1999,
+   "line": 2035,
    "kind": "header",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2413,7 +2423,7 @@
   },
   "81fc9f363299": {
    "title": "🔴 2026-10-21 补充：**已定位并已根治** —— 「工作区内启动的进程」写不进 D 盘（按镜像路径判定），**不是杀软**",
-   "line": 2017,
+   "line": 2053,
    "kind": "header",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2423,7 +2433,7 @@
   },
   "d18b93f369dc": {
    "title": "‼️ 时间维度（2026-10-21 补测：这条规则**不是全时段恒定**）",
-   "line": 2085,
+   "line": 2121,
    "kind": "header",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2433,7 +2443,7 @@
   },
   "bb446a8d22a0": {
    "title": "✅ 根治（2026-10-21，老板拍板\"一次性提权\"，已验）",
-   "line": 2096,
+   "line": 2132,
    "kind": "header",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2443,7 +2453,7 @@
   },
   "13349d745928": {
    "title": "🚨 `link.exe` 报 `LNK1104` 打不开 `%TEMP%\\lnk{...}.tmp`（2026-10-20 实测）",
-   "line": 2118,
+   "line": 2154,
    "kind": "header",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2453,7 +2463,7 @@
   },
   "eaaecddf6f6f": {
    "title": "🚨 「同一策略跑两次比 decisions sha256」在**并行 FP 求和**下恒红；活数据上更不可比（2026-10-22 实测）",
-   "line": 2142,
+   "line": 2178,
    "kind": "header",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2463,7 +2473,7 @@
   },
   "5bfbca8c88f5": {
    "title": "🚨 临时目录被建进**仓根**（`mkdtemp()` 静默回落到 cwd）—— 2026-10-22 机制已修",
-   "line": 2181,
+   "line": 2217,
    "kind": "header",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2473,7 +2483,7 @@
   },
   "68fd754512af": {
    "title": "🚨 用 `trades.json` 回放账本时只认 `open`/`close` ⇒ 带 `increase`/`reduce` 的 run 失真 10 倍（2026-10-23 实测，DEF-20261022-21）",
-   "line": 2211,
+   "line": 2247,
    "kind": "header",
    "status": "KNOW",
    "carrier": "工作区/缺陷复核_20261023/_netbeta_state.py",
@@ -2483,13 +2493,63 @@
   },
   "097a1bdc32f4": {
    "title": "🚨 用 `trades.json` 复算加密资金费时**拿开仓价当名义额** ⇒ 与引擎差 6~30 倍，还以为是引擎符号写反了（2026-10-23 实测，DEF-20261022-20）",
-   "line": 2233,
+   "line": 2269,
    "kind": "header",
    "status": "KNOW",
    "carrier": "crates/sim_core/src/pf_crypto.rs",
    "judge": "crates/sim_core/src/pf_crypto.rs::funding_uses_settlement_mark_price_not_entry_price",
    "review_due": "2027-01-20",
    "note": "口径正本 = .agents/docs/加密域数据源与完整性.md §25（rate=每结算间隔、名义额用结算时刻 mark_price）；产物侧 funding_by_symbol_top10 可直接看贡献集中度；实测引擎与逐结算点复算相对差 0.000000%"
+  },
+  "57c14b1c27d8": {
+   "title": "🚨 只读 stdout 去消费 `md_tools` 的**人读视图** ⇒ 拿到\"空流\"，不是\"命令没干活\"（2026-10-16 出单、2026-10-23 写死，DEF-20261016-01）",
+   "line": 2297,
+   "kind": "header",
+   "status": "UNVERIFIED",
+   "carrier": null,
+   "judge": null,
+   "review_due": "2027-02-20",
+   "note": null
+  },
+  "ce3400da2f50": {
+   "title": "要**人读**输出 ⇒ `2>&1`（重定向顺序：`2>&1` 必须写在 `>` 之后才有效）或显式读 stderr；",
+   "line": 2318,
+   "kind": "entry",
+   "status": "UNVERIFIED",
+   "carrier": null,
+   "judge": null,
+   "review_due": "2027-02-20",
+   "note": null
+  },
+  "472934dfab8f": {
+   "title": "要**机器**消费 ⇒ `--json` 并只解析 stdout **末行**；",
+   "line": 2319,
+   "kind": "entry",
+   "status": "UNVERIFIED",
+   "carrier": null,
+   "judge": null,
+   "review_due": "2027-02-20",
+   "note": null
+  },
+  "26db119d7d22": {
+   "title": "⚠️ **Python 子进程是相反口径**：`subprocess.run(..., capture_output=True)` 里 `.stdout` 只有信封、",
+   "line": 2320,
+   "kind": "entry",
+   "status": "UNVERIFIED",
+   "carrier": null,
+   "judge": null,
+   "review_due": "2027-02-20",
+   "note": null
+  },
+  "38be0f485d4d": {
+   "title": "🚨 `.auto.lock` 判\"陈旧\"只看文件 mtime、不看持有者死活 ⇒ 活着的写者被判死、锁被抢、并发快照（2026-10-20 事故根因，2026-10-23 修）",
+   "line": 2326,
+   "kind": "header",
+   "status": "UNVERIFIED",
+   "carrier": null,
+   "judge": null,
+   "review_due": "2027-02-20",
+   "note": null
   }
  }
 }

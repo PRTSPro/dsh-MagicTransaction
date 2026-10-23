@@ -20,6 +20,20 @@ r"""东财域质检（只读）：账本/实存/接口声明三向对账 + 结�
      ⚠️ 交易日数**必须** `COUNT(DISTINCT trade_date)`：`day_adj` 是「每票一行」的日线表，
      `COUNT(*)` 数的是"股票-日行数" —— 2026-10-12 实测区间内 5,208 行其实只有 **1 个交易日**，
      于是"落后 1 天"被放大成"落后 5,208 天"、判据恒红。语义由 `--self-test` 钉住（落地回归 EM-06）
+  A7 **台账连续空批**（2026-10-23 加，DEF-20261021-05 验收项）：日频四族里连续 **≥2 个交易日**
+     的批次都是 0 行 ⇒ **FAIL**。`status='ok'` 但 `rows=0` 同样算空批 —— 那是旧版落地脚本的
+     语义 bug（空批记成成功），`ok 0 0 0` 就是这么连了 9 天没人发现。单日 0 行只记信息
+     （龙虎榜当天可能确实没上榜 ⇒ 单日空**不许**判红，否则训练人忽略告警）。
+  A8 **原始层应答体 ⇄ 湖 跨线对账**（2026-10-23 加，**核心验收项**）：日频四族在最近
+     `RAW_WINDOW_TRADING_DAYS` 个交易日里逐日核「原始层那份文件里到底有没有数据行」：
+       · 湖有该日 & 原始层有真字节 ⇒ ✓
+       · 湖有该日 & 原始层**缺失/是空壳** ⇒ ✗（湖里的数据没有源原样字节可追溯）
+       · 湖**无**该日 & 原始层是**空壳** ⇒ ✗（**假绿本源**：`raw/eastmoney/2026-10-20/margin.gz`
+         存在、内容是 `{"success":false,...,"code":9201}`，旧判据看到"文件在"就判新鲜）
+       · 湖无该日 & 原始层有真字节 ⇒ ✗（落地断了：源给了字节却没进湖）
+       · 两侧都无 ⇒ 只记数（"该日该有"由 A6 负责，不在这里重复判红）
+     ⚠️ 这条**必须读应答体**（不是看文件存在）：`raw_body_summary()` 认两种形态 ——
+     单片源响应 / 多页合并的 JSON 数组 `[<页1>,<页2>,…]`。
 
 跑法：%PY% scripts\v2\质检\东财质检.py [--json]
 """
@@ -51,6 +65,11 @@ SPECS = {                       # 表 → (日期列, 主键, 非负列, 是否�
     "em_dividend": (["ex_date"], ["ex_date", "ts_code", "notice_date"], ["bonus_rmb"], False),
 }
 FRESH_TRADING_DAYS = 5
+#: A7/A8 只判**日频四族**：它们的日期列 = 请求日、每天一份原始层响应。
+#: 窗口族（lockup/holder/dividend）的日期列不是请求日（窗口跨越/未来日）⇒ 逐日对照会一片假红。
+DAY_MODE = ("valuation", "lhb", "margin", "block")
+#: A8 回看窗口（交易日）。10 个交易日足够覆盖"日更断了半个月还没人发现"这类形态。
+RAW_WINDOW_TRADING_DAYS = 12
 
 
 # ── 统一日志（2026-10-12 接入）：人读 print 照旧（_LOG.tee 先写原流），逐行同时落盘 logs\
@@ -102,6 +121,195 @@ def superseded_batches(led) -> set:
     return out
 
 
+def _trading_days() -> list[str]:
+    """交易日列表（`YYYYMMDD` 升序）；日历不可用 ⇒ `[]`（调用方退回"不判/不连坐"）。
+
+    唯一真相源是 `scripts\\v2\\交易日历.py`（本判据不自带日历；读不到就直接放弃判定，
+    而不是猜"工作日=交易日"—— 猜出来的判据会在长假上假红/假绿）。
+    """
+    try:
+        from 交易日历 import read_calendar, open_days
+        return [str(d) for d in open_days(read_calendar())]
+    except Exception:                                        # noqa: BLE001
+        return []
+
+
+def raw_body_summary(payload: bytes) -> dict:
+    """原始层一份文件 → `{chunks, success, rows, shell, why}`。
+
+    `shell=True` 表示**这份文件里没有任何数据行**（`success=false` 或 `result.data` 空）——
+    它存在**不构成**"数据已进湖"的证据，这正是 DEF-20261021-05 的假绿本源。
+    两种形态都要认：多页合并 = JSON 数组 `[<页1>,…,<页n>]`（`_原始层助手.join_chunks`），
+    单片 = 源响应对象本身。
+    """
+    try:
+        v = json.loads(payload.decode("utf-8"))
+    except Exception as e:                                   # noqa: BLE001
+        return {"chunks": 0, "success": None, "rows": 0, "shell": True,
+                "why": f"解析失败 {type(e).__name__}: {str(e)[:80]}"}
+    docs = v if isinstance(v, list) else [v]
+    rows, succ, why = 0, [], []
+    for d in docs:
+        if not isinstance(d, dict):
+            continue
+        s = d.get("success")
+        succ.append(bool(s))
+        if s is False:
+            why.append(f"code={d.get('code')} {d.get('message')}")
+        res = d.get("result")
+        if isinstance(res, dict):
+            rows += len(res.get("data") or [])
+    shell = rows == 0
+    return {"chunks": len(docs), "success": (all(succ) if succ else None),
+            "rows": rows, "shell": shell,
+            "why": ("；".join(dict.fromkeys(why)) or "result.data 为空（rows=0）") if shell else ""}
+
+
+def empty_runs(led: list, trading: list[str]) -> list[list[str]]:
+    """台账批次 → **连续空批**分段（只按交易日连坐）。`led` 行 = `(batch_key, status, rows)`。
+
+    🔴 判空看 `rows==0`，**不看 status**：旧版落地脚本把空批记成 `ok`
+    （`"ok" if recs or api_count == 0 else "empty"`）—— `ok 0 0 0` 就是这么连了 9 天没人发现。
+    ⚠️ 周末/节假日的空批**不参与连坐**：日更链每天都跑，周末天然 0 行，
+    把它们算进去会让每个周一都假红（长期误报 = 训练人忽略告警，本仓明令禁止）。
+    """
+    tset = {str(x).replace("-", "") for x in trading}
+    runs: list[list[str]] = []
+    cur: list[str] = []
+    for k, _st, n in led:
+        a, b = (str(k).split("~") + [""])[:2]
+        d8 = (b or a).replace("-", "")
+        if int(n or 0) == 0 and d8 in tset:
+            cur.append(a)
+        else:
+            if len(cur) >= 2:
+                runs.append(cur)
+            cur = []
+    if len(cur) >= 2:
+        runs.append(cur)
+    return runs
+
+
+def _fmt_days(days: list[str], n: int = 6) -> str:
+    """日子列表压缩成一行（超过 n 个用 `~` 收尾，别把判据打出几屏）。"""
+    if not days:
+        return "—"
+    if len(days) <= n:
+        return "、".join(days)
+    return f"{'、'.join(days[:n])} … 共 {len(days)} 天（{days[0]} ~ {days[-1]}）"
+
+
+def check_ledger_runs(con, trading: list[str]) -> dict:
+    """A7 台账连续空批审计（日频四族）。返回 `{族: (ok, msg, details)}`。"""
+    out: dict = {}
+    for name in DAY_MODE:
+        led = con.execute("SELECT batch_key, status, rows FROM em_import_log WHERE dataset=? "
+                          "ORDER BY batch_key", [name]).fetchall()
+        if not led:
+            continue
+        runs = empty_runs(led, trading)
+        flat = [d for r in runs for d in r]
+        zero = sum(1 for r in led if int(r[2] or 0) == 0)
+        legacy = sum(1 for r in led if int(r[2] or 0) == 0 and str(r[1]) == "ok" and r[0] in
+                     {f"{d}~{d}" for d in flat})
+        warn_extra = (f"｜其中 {legacy} 批被记成 ok（旧语义：0 行也算成功）" if legacy else "")
+        if runs:
+            out[name] = (False,
+                         f"连续空批 {len(flat)} 个交易日（{_fmt_days(flat)}）"
+                         f"｜台账 {len(led)} 批中 0 行的 {zero} 批{warn_extra}"
+                         f" ⇒ 日更/补拉链在空转（源侧未发布 or 参数失效），不是「当天恰好没数据」",
+                         {"runs": runs, "zero_batches": zero, "legacy_ok_zero": legacy})
+        else:
+            out[name] = (True,
+                         f"台账 {len(led)} 批（0 行 {zero} 批，均不足连续 2 个交易日）"
+                         f"｜阈值：连续 ≥2 交易日空批即红",
+                         {"runs": [], "zero_batches": zero})
+    return out
+
+
+def check_raw_cross(con, base, trading: list[str],
+                    window: int = RAW_WINDOW_TRADING_DAYS) -> dict:
+    """A8 原始层**应答体** ⇄ 湖 跨线对账（日频四族）。返回 `{族: (ok, msg, details)}`。
+
+    为什么必须读应答体（DEF-20261021-05）：`原始层质检.py` RW-3 只看"原始层最新日目录 vs lake
+    最新日"，而 `raw\\eastmoney\\2026-10-20\\margin.gz` **存在**（89 字节的
+    `{"success":false,...,"code":9201}` 空壳）⇒ 判据打印「✓ 新鲜度：原始层 2026-10-20 /
+    lake 2026-10-12」——**文件存在被当成了数据进湖**。本判据从字节里读 `success`/`data` 行数，
+    把"空壳"（有文件、无数据）与"真字节"分开，再与湖里该族**逐日**对照。
+    """
+    import 原始层 as RAW
+    out: dict = {}
+    if base is None or not trading:
+        return out
+    try:                                    # 唯一真相源：原始层规则的上线日（存量不补的口径）
+        from 原始层规则 import INIT_HINT
+        since = str(INIT_HINT.get("eastmoney") or "").replace("-", "")
+    except Exception:                       # noqa: BLE001
+        since = ""
+    b8 = str(base).replace("-", "")[:8]
+    days = [d for d in trading if d <= b8 and (not since or d >= since)][-window:]
+    if not days:
+        return out
+    for name in DAY_MODE:
+        tbl = f"em_{name}"
+        try:
+            lake_days = {str(r[0])[:10] for r in
+                         con.execute(f"SELECT DISTINCT trade_date FROM {tbl}").fetchall()}
+        except Exception as ex:                              # noqa: BLE001
+            out[name] = (False, f"湖内日集合查询失败：{type(ex).__name__}", {})
+            continue
+        ok_days, shell_days, miss_days = [], [], []
+        unlanded, both_absent, range_files = [], [], []
+        for d8 in days:
+            d = f"{d8[:4]}-{d8[4:6]}-{d8[6:8]}"
+            has_lake = d in lake_days
+            try:
+                meta = RAW.read_meta("eastmoney", d, name) or {}
+                payload = RAW.read("eastmoney", d, name)
+            except Exception:                               # noqa: BLE001
+                meta, payload = {}, None
+            if payload is None:
+                (miss_days if has_lake else both_absent).append(d)
+                continue
+            if raw_body_summary(payload)["shell"]:
+                shell_days.append(d)                        # 空壳：有文件、无数据
+                continue
+            # 湖里没有该日，也不缺文件 —— 分两种情况：
+            #   · 该文件是**跨日区间请求**的产物（`.meta.params.batch` 不是 `D~D`）⇒ 逐日不可判，
+            #     只记信息（2026-10-21 实测：一晚上的区间补数把 22.6MB 写在 `2026-10-21/` 下，
+            #     文件里根本没有 10-21 的行 ⇒ 它**也不能当 10-21 的追溯证据**）；
+            #   · 单日请求的真字节却没进湖 ⇒ **落地断了**，判红。
+            batch = str(((meta.get("params") or {}) if meta else {}).get("batch") or "")
+            if batch and batch != f"{d}~{d}":
+                range_files.append(d)
+            elif has_lake:
+                ok_days.append(d)
+            else:
+                unlanded.append(d)
+        bad = bool(miss_days or shell_days or unlanded)
+        parts = [f"判 {len(days)} 个交易日（{days[0][:4]}-{days[0][4:6]}-{days[0][6:]} ~ "
+                 f"{days[-1][:4]}-{days[-1][4:6]}-{days[-1][6:]}）",
+                 f"湖/原始层一致 {len(ok_days)} 天"]
+        if shell_days:
+            parts.append(f"🔴原始层空壳 {len(shell_days)} 天（{_fmt_days(shell_days)}）")
+        if miss_days:
+            parts.append(f"🔴湖有/原始层缺 {len(miss_days)} 天（{_fmt_days(miss_days)}）")
+        if unlanded:
+            parts.append(f"🔴原始层有真字节但未进湖 {len(unlanded)} 天（{_fmt_days(unlanded)}）")
+        if range_files:
+            parts.append(f"跨日区间请求写在目录日 {len(range_files)} 天（{_fmt_days(range_files)}，"
+                         f"逐日不可判）")
+        if both_absent:
+            parts.append(f"两侧都无 {len(both_absent)} 天（{_fmt_days(both_absent)}，"
+                         f"该日该不该有由 A6 新鲜度判）")
+        out[name] = (not bad, "｜".join(parts),
+                     {"window": days, "ok_days": len(ok_days), "shell_days": shell_days,
+                      "missing_raw_days": miss_days, "unlanded_days": unlanded,
+                      "range_day_files": range_files, "both_absent": both_absent,
+                      "raw_since": since})
+    return out
+
+
 def _self_test() -> int:
     """纯自检（不连库、不联网）：钉住 A6 的语义 —— 数**交易日**，不是数行。"""
     import duckdb
@@ -147,6 +355,43 @@ def _self_test() -> int:
          superseded_batches([("2026-10-09~2027-01-07", 451, 451, "2026-10-12 10:01:02"),
                              ("2026-10-12~2027-01-10", 456, 456, "2026-10-12 10:01:02")]) == set(),
          "同刻"),
+        # ── 2026-10-23（DEF-20261021-05）新增：A7/A8 的语义回归。四条都能变红 ──
+        ("🔴 A8 空壳应答（`success=false code=9201`）⇒ shell=True + 带理由",
+         (lambda s: s["shell"] and "9201" in s["why"] and s["rows"] == 0)(
+             raw_body_summary(json.dumps({"version": None, "result": None, "success": False,
+                                          "message": "返回数据为空", "code": 9201},
+                                         ensure_ascii=False).encode("utf-8"))),
+         raw_body_summary(json.dumps({"success": False, "result": None,
+                                      "code": 9201}).encode())),
+        ("A8 多页合并形态（JSON 数组）⇒ 逐页累加 rows，不是只看第一页",
+         (lambda s: (not s["shell"]) and s["rows"] == 3 and s["chunks"] == 2 and s["success"])(
+             raw_body_summary(b'[{"success":true,"result":{"data":[{"a":1},{"a":2}]}},'
+                              b'{"success":true,"result":{"data":[{"a":3}]}}]')),
+         raw_body_summary(b'[{"success":true,"result":{"data":[{"a":1}]}},'
+                          b'{"success":true,"result":{"data":[{"a":2}]}}]')),
+        ("A8 单片真应答 ⇒ shell=False（判据看的是「体里有行」，不是「文件在」）",
+         (lambda s: (not s["shell"]) and s["rows"] == 1 and s["chunks"] == 1)(
+             raw_body_summary(b'{"success":true,"result":{"data":[{"SECUCODE":"000001.SZ"}]}}')),
+         raw_body_summary(b'{"success":true,"result":{"data":[{"SECUCODE":"000001.SZ"}]}}')),
+        ("🔴 A7 连续空批：`ok 0 0 0` 连 3 个交易日 ⇒ 判出 1 段（**旧版把它记成 ok，本判据不看 status**）",
+         empty_runs([("2026-10-13~2026-10-13", "ok", 0), ("2026-10-14~2026-10-14", "ok", 0),
+                     ("2026-10-15~2026-10-15", "ok", 0), ("2026-10-16~2026-10-16", "ok", 90)],
+                    ["20261013", "20261014", "20261015", "20261016"])
+         == [["2026-10-13", "2026-10-14", "2026-10-15"]],
+         empty_runs([("2026-10-13~2026-10-13", "ok", 0), ("2026-10-14~2026-10-14", "ok", 0),
+                     ("2026-10-15~2026-10-15", "ok", 0), ("2026-10-16~2026-10-16", "ok", 90)],
+                    ["20261013", "20261014", "20261015", "20261016"])),
+        ("A7 单日空批不算连坐（龙虎榜当天可能确实没上榜）",
+         empty_runs([("2026-10-12~2026-10-12", "ok", 83),
+                     ("2026-10-13~2026-10-13", "empty", 0),
+                     ("2026-10-14~2026-10-14", "ok", 82)], ["20261012", "20261013", "20261014"])
+         == [], ""),
+        ("A7 周末空批不连坐（否则每个周一都假红）",
+         empty_runs([("2026-10-16~2026-10-16", "ok", 90),
+                     ("2026-10-17~2026-10-17", "ok", 0),
+                     ("2026-10-18~2026-10-18", "ok", 0),
+                     ("2026-10-19~2026-10-19", "ok", 88)],
+                    ["20261016", "20261019"]) == [], ""),
     ]
     bad = [c for c in checks if not c[1]]
     print(f"【东财质检 自检】{len(checks)} 项（不连库、不联网）")
@@ -257,6 +502,22 @@ def main(as_json: bool = False) -> int:
                 f"最新批次 {latest}，落后基准 {gap} 个交易日（阈值 {FRESH_TRADING_DAYS}）", gap=gap)
             if not okfresh:
                 warns.append(f"{tbl} 落后 {gap} 个交易日")
+
+    # ── A7/A8（2026-10-23 加，DEF-20261021-05 核心验收项）────────────────────────
+    # 为什么放在逐表循环之后：A7 只看账本、A8 要读原始层**应答体**，都不依赖 A2~A6 的中间量；
+    # 分开写才能把"数据进去了吗"（A6）与"原始层那份文件到底有没有数据"（A8）两条线**分辨开**。
+    trading = _trading_days()
+    if not trading:
+        add("A7/A8", True, "交易日历不可用 ⇒ 跳过连续空批/原始层应答体对账（不猜）", skipped=True)
+    else:
+        for name, (ok7, msg7, det7) in check_ledger_runs(con, trading).items():
+            add(f"em_{name}.台账连续空批", ok7, msg7, **det7)
+            if not ok7:
+                warns.append(f"em_{name} 台账连续空批")
+        for name, (ok8, msg8, det8) in check_raw_cross(con, base, trading).items():
+            add(f"em_{name}.原始层应答体", ok8, msg8, **det8)
+            if not ok8:
+                warns.append(f"em_{name} 原始层应答体对账不过")
     con.close()
 
     ok = not fails

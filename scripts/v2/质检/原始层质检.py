@@ -14,9 +14,21 @@ r"""原始层质检 —— 「lake 有数据 ⇒ 原始层必须有源原样字�
       RW-1b gpcw          按期（非日频，见 `gpcw_check`）
       RW-1c etf           按交易日（对照 `fact/etf/etf_day` 自身，见 `etf_check`）
     RW-2 字节      抽样：`gunzip(文件)` 的 sha256 == `.meta` 登记值（篡改/截断必红）
-    RW-3 新鲜度     各域原始层最新日 vs 该域 lake 水位（落后超容差 = WARN）
+    RW-3 新鲜度     各域原始层**「最近一个载荷里真有数据」的日** vs 该域 lake 水位
+                    （落后超容差 = WARN；**整域最近 N 天全是空壳 = FAIL** —— 见下面的 2026-10-23 段）
     RW-4 缺口账本   **已接受缺口**必须显式登记（区分「存量不补」与「真回归」）；
                    且**已补好的陈旧条目**必须摘除（`ledger_stale` ⇒ WARN，见下）
+
+🔴 **RW-3 为什么必须读应答体（2026-10-23，DEF-20261021-05；变严，不放宽）**
+   旧口径 = `raw_days_of(domain)[-1]`，即「**目录里有文件**就算新鲜」。东财四个族在
+   `raw/eastmoney/<今天>/` 里留的是 89 字节的空壳
+   `{"version":null,"result":null,"success":false,"message":"返回数据为空","code":9201}`
+   ⇒ 判据打印「✓ 新鲜度：原始层 2026-10-20 / lake 2026-10-12（落后 -8 天）」——
+   **文件存在被当成了数据进湖**（假绿），而湖里已经空了 8 个交易日。
+   现口径 = 最近一个**载荷里真有数据**的日（`raw_last_data_day`；只对**小载荷**读字节判空，
+   `payload_shell_reason` 认「零字节 / `success=false` / 数据容器为空」三种形态，
+   **认不出结构一律不判空** —— 宁可漏判也不许把真数据判空）。
+   判据粒度 = **域**；逐族/逐标的的精确对账归各域判据（东财 = `东财质检.py` 的 A8）。
 
 ⚠️ **两种红的语义不同，不许混**：
    - 「已接受缺口」里的 = 登记在案的存量（如公告历史），**只报数、不判红**；
@@ -93,6 +105,17 @@ ETF_FACT_GLOB = "etf/etf_day/*.parquet"      # 相对 FACT_ROOT；ETF 事实层�
 #: **不改任何判据口径**。
 _ONLY_RULE: str | None = None
 FRESH_TOL_DAYS = 3              # RW-3 容差（自然日）
+#: RW-3 判空的**小载荷前置筛**（2026-10-23 加，DEF-20261021-05）：
+#: 只对 `payload_bytes <= 该阈值` 的文件读字节判空；更大的载荷一律当成"有数据"。
+#: 依据：源返回"无数据"时给的是几十~几百字节的**完整小载荷**（如东财的
+#: `{"success":false,...,"code":9201}` = 89 B），不会给几 MB 的空数组。
+#: 这是个前置筛、不是结论：代价是"真·大空壳"漏判 —— 方向是**宁可漏判，不许把真数据判空**
+#: （判据把合法数据判红 = 训练人忽略告警，本仓明令禁止）。
+RW3_SHELL_MAX_BYTES = 2048
+#: RW-3 往回找"有数据的日"最多看这么多个日目录（正常情况第一个日目录就命中，几乎零成本）。
+RW3_SCAN_DAYS = 10
+#: RW-3 每个日目录最多抽检这么多份文件（crypto 一天可能有上千份 ⇒ 要有界）。
+RW3_SCAN_FILES = 12
 
 
 # ---------------------------------------------------------------- 缺口账本
@@ -936,8 +959,159 @@ def check_rw2(sample_n: int = SAMPLE_N) -> dict:
     return out
 
 
+#: "数据容器"键名（判空时只看这些顶层键；认不出结构 ⇒ **不判空**）
+_DATA_KEYS = ("data", "items", "list", "lists", "records", "result", "klines", "rows",
+              "content", "bars", "values", "details")
+#: 容器内的**元数据键**（`pages`/`count`/`total` 这类"描述"不是数据本身）——
+#: 不排除它们的话，`{"result":{"data":[],"pages":0,"count":0}}` 会被当成"有内容"。
+_META_KEYS = {"pages", "count", "total", "totalrecordnum", "totalannouncement",
+              "totalsecurities", "version", "code", "msg", "message", "success",
+              "has_more", "hasmore", "page", "page_size", "pagesize", "size", "hits",
+              "sort", "source", "client", "rt", "traceid", "request_id", "error",
+              "status", "timestamp", "ts", "num", "n"}
+
+
+def _has_data(v, depth: int = 0) -> bool:
+    """容器里到底有没有"数据"（保守）→ 列表非空 / 对象里任一非元数据字段有数据。
+
+    ⚠️ 边界（写清楚，别让它成为静默项）：**数据容器是"纯标量对象"**（`{"data":{"a":1}}`，
+    没有任何列表）会被判成"没数据"。现实 7 个在判域（腾讯 1m/日线、Binance、期货 JSONP、
+    东财、公告、研报）的数据都是列表形态（`data[{…}]` / `m1[[…]]` / `data:{list:[…]}`），
+    实测无此类；若将来有源是这种形态，后果是**判红/告警（响声）**，不是静默假绿。
+    """
+    if depth > 6:
+        return False
+    if isinstance(v, list):
+        return len(v) > 0
+    if isinstance(v, dict):
+        for k, x in v.items():
+            if str(k).lower() in _META_KEYS:
+                continue
+            if isinstance(x, (list, dict)) and _has_data(x, depth + 1):
+                return True
+        return False
+    return False
+
+
+def _shell_of_json(v) -> str | None:
+    """解析后的 JSON → 空壳理由；不是空壳 ⇒ `None`（`payload_shell_reason` 的纯函数内核）。"""
+    if isinstance(v, list):
+        if not v:
+            return "空数组"
+        # 多页合并容器（`[<页1>,<页2>,…]`）或记录数组：任一片"非空"就不算空壳
+        for x in v:
+            if _shell_of_json(x) is None:
+                return None
+        return "合并容器的每一片都为空"
+    if not isinstance(v, dict):
+        return None                                   # 标量/不认识 ⇒ 不判空
+    if v.get("success") is False:
+        return f"success=false code={v.get('code')} message={v.get('message')}"
+    hit = [k for k in _DATA_KEYS if k in v]
+    if not hit:
+        return None                                   # 没有可识别的数据容器 ⇒ 不判空
+    for k in hit:
+        val = v[k]
+        if isinstance(val, (list, dict)) and _has_data(val):
+            return None
+    return f"数据容器 {hit} 里没有数据（空列表 / 只有元数据）"
+
+
+def payload_shell_reason(payload: bytes) -> str | None:
+    """载荷是「空壳」⇒ 理由字符串；不是 ⇒ `None`（**保守：只在明确无数据时判空**）。
+
+    三种**可判空**的形态（DEF-20261021-05 的实测形态）：
+      ① 零字节 / 全空白；
+      ② JSON（含 JSONP/`var _t=([...]);` 包裹）里 `success` 明确为 `false` ——
+         东财未发布的日子就是 `{"version":null,"result":null,"success":false,
+         "message":"返回数据为空","code":9201}`（89 B）；
+      ③ JSON 里**数据容器键存在但记录数为 0**（`{"data":[]}`、`{"result":{"data":[],"count":0}}`…）。
+    其余（纯文本 / 二进制 / 结构不认识 / 解析失败）**一律不判空** —— 宁可漏判（留给各域判据），
+    也不许把真数据判空：判据把合法数据判红 = 训练人忽略告警（本仓明令禁止）。
+    ⚠️ 大载荷由调用方按 `RW3_SHELL_MAX_BYTES` 直接当"有数据"，不进这里。
+    """
+    b = payload.strip()
+    if not b:
+        return "零字节"
+    doc = b
+    if not doc.startswith(b"{") and not doc.startswith(b"["):
+        # JSONP / `/*x*/var _t=([...]);` / `cb({...})` —— 取最外层的 JSON 片段
+        i, j = doc.find(b"{"), doc.rfind(b"}")
+        i2, j2 = doc.find(b"["), doc.rfind(b"]")
+        if i2 >= 0 and (i < 0 or i2 < i):
+            i, j = i2, j2
+        if i < 0 or j <= i:
+            return None                               # 认不出结构 ⇒ 不判空
+        doc = doc[i:j + 1]
+    try:
+        v = json.loads(doc.decode("utf-8", "replace"))
+    except Exception:  # noqa: BLE001
+        return None                                   # 解析不出 ⇒ 不判空（交给域判据）
+    return _shell_of_json(v)
+
+
+def raw_last_data_day(domain: str, *, scan_days: int = RW3_SCAN_DAYS,
+                      scan_files: int = RW3_SCAN_FILES) -> tuple[str, str, list[str]]:
+    """该域**最近一个"载荷里真有数据"的日目录** → `(day, note, shell_dirs)`。
+
+    · `day` = 最近的非空载荷所在日（找不到 ⇒ `""`）；
+    · `note` = 取证说明（哪份文件、多少字节 / 为什么判不出）；
+    · `shell_dirs` = 比 `day` **更新**、但抽检到的全是空壳的日目录（升序）；
+      一个都没找到时 = 抽检过的全空壳日目录。
+
+    成本：正常情况下**第一个日目录的第一份文件**就命中（`.meta.payload_bytes` 大于阈值 ⇒
+    连字节都不用解压），几乎零成本；只有遇到空壳才真的读字节（空壳只有几十~几百字节）。
+    """
+    days = raw_days_cached(domain)
+    if not days:
+        return "", "该域没有日目录", []
+    newer_shells: list[str] = []
+    seen_shell = 0
+    last_why = ""
+    for day in days[-scan_days:][::-1]:
+        names = sorted(dir_names(domain, day))
+        if not names:
+            continue                                  # 空目录：缺文件由 RW-1 管，不参与判空
+        found = ""
+        for nm in names[:scan_files]:
+            meta = RAW.read_meta(domain, day, nm) or {}
+            pb = meta.get("payload_bytes")
+            if isinstance(pb, int) and pb > RW3_SHELL_MAX_BYTES:
+                found = f"{nm} 载荷 {pb}B（> {RW3_SHELL_MAX_BYTES}B）"
+                break
+            try:
+                payload = RAW.read(domain, day, nm)
+            except Exception:  # noqa: BLE001
+                payload = None
+            if payload is None:
+                continue
+            why = payload_shell_reason(payload)
+            if why is None:
+                found = f"{nm} 载荷 {len(payload)}B"
+                break
+            seen_shell += 1
+            last_why = f"{day}/{nm}: {why}"
+        if found:
+            return day, found, sorted(newer_shells)
+        newer_shells.append(day)
+    note = (f"最近 {min(scan_days, len(days))} 个日目录里抽检 {seen_shell} 份全为空壳"
+            + (f"（例：{last_why}）" if last_why else ""))
+    return "", note, sorted(newer_shells)
+
+
 def check_rw3(con) -> dict:
-    """RW-3 新鲜度：原始层最新日 vs lake 最新日。
+    """RW-3 新鲜度：原始层**真数据**最新日 vs lake 最新日。
+
+    🔴 2026-10-23 修（DEF-20261021-05，**变严**）：原口径 = `raw_days_of(domain)[-1]`，
+    也就是「**目录里有文件**就算新鲜」。而东财四个族在 `raw/eastmoney/<今天>/` 里留的是
+    89 字节的空壳 `{"version":null,"result":null,"success":false,"message":"返回数据为空","code":9201}`
+    ⇒ 判据打印「✓ 新鲜度：原始层 2026-10-20 / lake 2026-10-12（落后 -8 天）」——
+    **文件存在被当成了数据进湖**（假绿）。
+    现口径 = 最近一个**载荷里真有数据**的日（`raw_last_data_day` + `payload_shell_reason`）：
+      · `lag_days` 用这个非空日算（假绿会变成真落后）；
+      · `shell_only=True`（最近 `RW3_SCAN_DAYS` 个日目录里**一份非空载荷都没有**）⇒
+        判 **FAIL**（不是 WARN）：那是"整条链在造假绿"，不是"落后几天"；
+      · 有非空日、但**更新的日目录是空壳** ⇒ WARN（空壳文件不算新鲜证据）。
 
     ⚠️ 用 `lake_last_day`（一个 `max()` 聚合）而不是 `lake_days(...)[-1]`：**同语义**，
       但不必为"最新一天"付全表 distinct 的钱（实测 `biz.minute_1_adj` 180s → 19s）。
@@ -955,18 +1129,21 @@ def check_rw3(con) -> dict:
         except Exception as e:  # noqa: BLE001
             out[name] = {"error": str(e)[:120]}
             continue
+        raw_last, raw_note, shell_dirs = raw_last_data_day(r["domain"])
         if not lake_last:
-            out[name] = {"lake_last": "", "raw_last": "", "lag_days": None}
+            out[name] = {"lake_last": "", "raw_last": raw_last, "lag_days": None,
+                         "raw_note": raw_note, "shell_dirs": shell_dirs,
+                         "shell_only": (not raw_last) and bool(shell_dirs)}
             continue
-        rawd = raw_days_of(r["domain"])
-        raw_last = rawd[-1] if rawd else ""
         lag = None
         if raw_last:
             from datetime import date
             y1, m1, d1 = (int(x) for x in lake_last.split("-"))
             y2, m2, d2 = (int(x) for x in raw_last.split("-"))
             lag = (date(y1, m1, d1) - date(y2, m2, d2)).days
-        out[name] = {"lake_last": lake_last, "raw_last": raw_last, "lag_days": lag}
+        out[name] = {"lake_last": lake_last, "raw_last": raw_last, "lag_days": lag,
+                     "raw_note": raw_note, "shell_dirs": shell_dirs,
+                     "shell_only": (not raw_last) and bool(shell_dirs)}
     return out
 
 
@@ -1461,6 +1638,98 @@ def _self_test() -> int:
             print(f"  ⑫ 期货夜盘归下一交易日（日历日 {_me._shift(d1, -1)} 罩得住交易日 {d1}）：",
                   "OK" if good12 else "FAIL")
             ok &= bool(good12)
+            # ⑬ **RW-3 必须读应答体**（2026-10-23 加，DEF-20261021-05）：
+            #    旧口径 = `raw_days_of(domain)[-1]`，即"目录里有文件就算新鲜" ⇒ 东财那 89 字节的
+            #    `{"version":null,"result":null,"success":false,...,"code":9201}` 空壳，把湖里
+            #    **8 个交易日的空洞**判成「✓ 新鲜度：原始层 2026-10-20 / lake 2026-10-12」。
+            #    负例化身：把 `raw_last_data_day` 换回 `raw_days_of(domain)[-1]`
+            #    ⇒ 下面 ③ 恒为 False（`shell_only` 永不成立）⇒ 本项 FAIL。
+            SHELL13 = json.dumps({"version": None, "result": None, "success": False,
+                                  "message": "返回数据为空", "code": 9201},
+                                 ensure_ascii=False).encode("utf-8")
+            good13a = (_me.payload_shell_reason(SHELL13) is not None
+                       and _me.payload_shell_reason(b'{"success":true,"result":{"data":[]}}')
+                       is not None
+                       and _me.payload_shell_reason(b"") is not None
+                       and _me.payload_shell_reason(b'{"success":true,"result":{"data":[{"a":1}]}}')
+                       is None
+                       and _me.payload_shell_reason(b"<html>502 bad gateway</html>") is None
+                       and _me.payload_shell_reason(b"2026-10-20,1,2\n") is None)
+            _dom13 = "news"          # 已登记域、且**没有任何规则用它**（规则表里没有 news）
+            for _d in (d0, d1):      # ⇒ 下面这两天的目录由本项独享，不会被别的用例的夹具污染
+                RAW.write(_dom13, _d, "fam", SHELL13)
+            _me._DIR_CACHE.clear()
+            _me._RAWDAYS_CACHE.clear()
+            day13a, _note13a, sh13a = _me.raw_last_data_day(_dom13)
+            _rule13 = {"name": "SELFTEST.rw3", "domain": _dom13, "key": "biz",
+                       "table": "selftest", "date_col": "d", "ident_lag": "fam"}
+            RULES.RULES.append(_rule13)
+            real_last_day = _me.lake_last_day
+            _me.lake_last_day = lambda *a, **k: d1          # lake 有数据（造假绿的前提）
+            try:
+                r13a = _me.check_rw3(_FakeCon())["SELFTEST.rw3"]
+                RAW.write(_dom13, d1, "fam", b'{"success":true,"result":{"data":[{"a":1}]}}')
+                _me._DIR_CACHE.clear()
+                _me._RAWDAYS_CACHE.clear()
+                r13b = _me.check_rw3(_FakeCon())["SELFTEST.rw3"]
+            finally:
+                _me.lake_last_day = real_last_day
+                RULES.RULES.remove(_rule13)
+            good13 = (day13a == "" and len(sh13a) == 2
+                      and r13a.get("shell_only") is True and r13a.get("raw_last") == ""
+                      and r13b.get("shell_only") is False and r13b.get("raw_last") == d1)
+            print(f"  ⑬ RW-3 读应答体：空壳日 {sh13a} ⇒ 非空日 {day13a or '-'}（shell_only="
+                  f"{r13a.get('shell_only')}）；补一份真载荷 ⇒ 非空日 {r13b.get('raw_last')}"
+                  f"（shell_only={r13b.get('shell_only')}）：",
+                  "OK" if (good13 and good13a) else "FAIL（空壳被当成新鲜证据！）")
+            ok &= bool(good13 and good13a)
+
+            # ⑭ **「只增不减」只在同一请求作用域内比较**（2026-10-23 加，DEF-20261021-05）：
+            #    跨日区间请求（东财 `10-13~10-21` = 54 片）与单日请求（`10-21~10-21` = 9 片）
+            #    落在同一 (域,日,标识) 上时，`9 < 54` 是**口径不同**，不是"拿到的更少"。
+            #    旧口径一律拒写 ⇒ 该日的单日真字节**永远写不进去**（实测：东财 10-21 目录日
+            #    被那晚的区间残骸占住，A8 只能报"跨日区间残留，逐日不可判"）。
+            #    负例化身：把 `existing_scope` 的比较去掉（退回只比片数）⇒ 第二半 FAIL；
+            #              把"同作用域变少仍拒写"去掉 ⇒ 第三半 FAIL（保护被放宽）。
+            # ⚠️ `_原始层助手` 在 `落地\` 下（与落地脚本同目录）⇒ 临时加路径，用完摘掉。
+            _land14 = str(Path(__file__).resolve().parent.parent / "落地")
+            _added14 = _land14 not in sys.path
+            if _added14:
+                sys.path.insert(0, _land14)
+            try:
+                import _原始层助手 as _H
+            finally:
+                if _added14:
+                    sys.path.remove(_land14)
+
+            def _mk14(scope: str, n: int) -> list:
+                return [_H.Shard("page", b'[["x"]]', "u",
+                                 ({"batch": scope} if scope else {})) for _ in range(n)]
+
+            _id14 = "scope14"
+            s14a = _H.merge_and_write(domain=_dom13, day=d1, ident=_id14,
+                                      shards=_mk14("2026-10-13~2026-10-21", 54), guard=True)
+            s14b = _H.merge_and_write(domain=_dom13, day=d1, ident=_id14,
+                                      shards=_mk14("2026-10-21~2026-10-21", 9), guard=True)
+            s14c = _H.merge_and_write(domain=_dom13, day=d1, ident=_id14,
+                                      shards=_mk14("2026-10-21~2026-10-21", 5), guard=True)
+            # 不声明 batch 的写入方（加密/公告/研报/期货）：两边都是 "" ⇒ 变少必须照旧拒写
+            s14d = _H.merge_and_write(domain=_dom13, day=d1, ident="scope14b",
+                                      shards=_mk14("", 3), guard=True)
+            s14e = _H.merge_and_write(domain=_dom13, day=d1, ident="scope14b",
+                                      shards=_mk14("", 1), guard=True)
+            good14 = (s14a.get("chunks") == 54 and s14b.get("files") == 1
+                      and s14b.get("chunks") == 9 and not s14b.get("kept")
+                      and s14c.get("files") == 0 and s14c.get("kept") is True
+                      and s14d.get("files") == 1 and s14e.get("files") == 0
+                      and s14e.get("kept") is True)
+            print(f"  ⑭ 只增不减**按作用域**比较：区间 54 片 → 单日 9 片 "
+                  f"{'放行' if s14b.get('files') == 1 else '被拒'}"
+                  f"／同作用域 9→5 片 {'拒写' if s14c.get('kept') else '放行(!)'}"
+                  f"／未声明 batch 3→1 片 {'拒写' if s14e.get('kept') else '放行(!)'}：",
+                  "OK" if good14 else "FAIL（跨作用域仍被误拒 or 同作用域保护被放宽）")
+            ok &= bool(good14)
+
         finally:
             _me.lake_days = real
     finally:
@@ -1608,6 +1877,14 @@ def main(argv: list[str]) -> int:
                      + f"；例：{etf['missing'][:3]}")
     for name, v in rw3.items():
         lag = v.get("lag_days")
+        # 🔴 2026-10-23（DEF-20261021-05）：**整域最近 N 天全是空壳** ⇒ 直接判 FAIL。
+        # 这不是"落后几天"，而是"文件存在但没有任何数据字节" —— 旧口径会把它读成 ✓ 新鲜。
+        if v.get("shell_only"):
+            fails.append(f"RW-3 {name}：原始层最近 {RW3_SCAN_DAYS} 个日目录里**一份非空载荷都没有**"
+                         f"（{v.get('raw_note') or '全空壳'}）—— 文件存在不代表数据进湖；"
+                         f"lake 已有 {v.get('lake_last') or '-'}"
+                         f"（rw3 从 2026-10-23 起读应答体，不再看目录是否存在）")
+            continue
         if lag is None:
             continue
         # 每规则可显式放宽容差（如东财源侧发布延迟 ⇒ `fresh_tol_days: 5`）。
@@ -1620,6 +1897,11 @@ def main(argv: list[str]) -> int:
         if lag > tol:
             warns.append(f"RW-3 {name}：原始层落后 lake {lag} 天（容差 {tol}）"
                          f"（raw {v['raw_last']} / lake {v['lake_last']}）")
+        elif v.get("shell_dirs"):
+            # 有真数据，但**更新的日目录是空壳** —— 不算新鲜证据，但也不必判红
+            warns.append(f"RW-3 {name}：更新的 {len(v['shell_dirs'])} 个日目录是空壳"
+                         f"（{'、'.join(v['shell_dirs'][-3:])}），真实数据止于 {v['raw_last']}"
+                         f" —— 空壳文件不计入新鲜度")
     # RW-4 缺口账本：**陈旧条目**（已修复却没摘除）必须被点出（B-03）
     if stale.get("repaired_n"):
         warns.append(
@@ -1725,10 +2007,17 @@ def main(argv: list[str]) -> int:
         if v.get("error"):
             continue
         lag = v.get("lag_days")
-        mark = "✓" if (lag is None or lag <= FRESH_TOL_DAYS) else "⚠"
+        if v.get("shell_only"):
+            mark = "✗"                                  # 全空壳 ⇒ 判红（见 main 的 FAIL 段）
+        else:
+            mark = "✓" if (lag is None or lag <= FRESH_TOL_DAYS) else "⚠"
+        # ⚠️ 从 2026-10-23 起这里的"原始层"= **最近一个有真数据的日**（读应答体，不看目录在不在），
+        #    取证跟着打出来，读的人才不会把"空壳目录"当成数据日。
         print(f"  {name:<18} {mark} 新鲜度：原始层 {v['raw_last'] or '-'} / "
               f"lake {v['lake_last'] or '-'}"
-              + (f"（落后 {lag} 天）" if lag is not None else ""))
+              + (f"（落后 {lag} 天）" if lag is not None else "")
+              + (f"｜取证 {v['raw_note']}" if v.get("raw_note") else "")
+              + (f"｜空壳日目录 {len(v['shell_dirs'])} 个" if v.get("shell_dirs") else ""))
     print(f"  缺口账本：{LEDGER}"
           + (f"（init {ledger.get('init_date')}；{stale.get('total', 0)} 条"
              + (f"，陈旧 {stale['repaired_n']} 条" if stale.get("repaired_n") else "")

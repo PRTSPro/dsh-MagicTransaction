@@ -48,6 +48,29 @@ r"""东财数据中心落地（龙虎榜 / 两融 / 大宗 / 解禁 / 股东户�
   \`_cryptosrc\` 2026-10-13 的实测教训，\`_原始层助手\` 沿用同一语义。
 - 关掉：\`--no-raw\` 或 \`ADATA_RAW_LAYER=0\`（只影响落盘，取数照常）。落盘失败**不阻断取数**。
 
+## 🔴 2026-10-23 修：台账 \`ok 0 0 0\` 与跨日分页重复（缺陷单 DEF-20261021-05）
+
+实测（**生产同款 HTTP 栈**；证据 \`工作区\\缺陷单清理_20261023\\em-source_probe*.log\`）：
+
+- 四族的**单日请求本身是好用的**（10-09 / 10-20 / 10-21 / 10-22 都取得到全量）；
+  只有 **请求日 == 取数日**时返回 \`success=false / code=9201 / "返回数据为空"\` ——
+  源侧 **T 日数据 T 日盘后**才发布，而日更/补拉链在 **03:44** 用 \`--date <今天>\` 请求当天
+  ⇒ **必然取空**。旧实现把空应答当成功（\`status="ok" if recs or api_count == 0\`）、且照落
+  原始层 ⇒ 台账 \`ok 0 0 0\` + \`raw\\eastmoney\\<今天>\\<族>.gz\` 是个 89 字节的空壳
+  ⇒ 「原始层有文件」被当成新鲜证据，掩盖湖里 8 个交易日的空洞（**假绿**）。
+- **跨日区间的分页会重叠**（\`sortColumns\` 只有一个日期列 ⇒ 同一天的行在翻页之间顺序不稳，
+  p1 与 p2 出现相同的 \`(日期,证券代码)\`）：一次 \`--start 10-13 --end 10-21\` 取回 26,787 行，
+  去重后只剩 3,000 组唯一键，主键守卫当场 rc=3（**它是对的，不许放宽**）。
+  而**单日**翻页是干净的（valuation 5,575 / margin 4,481 行，去重后 == 接口声明 count）。
+
+处置（三条，**都不放宽任何校验**）：
+1. **日频族跨多日 ⇒ 逐交易日单日循环**（每天一份原始层 + 一条账本），不再做跨日分页（\`_split_days\`）；
+2. **空应答/失败应答不落原始层**（\`_DataOnlySink\` 闸门），台账记 \`empty\` 而不是 \`ok\`
+   （\`_ledger_status\`）；请求日「不是交易日 或 ≥ 今天」且取空时**回退到上一交易日**重取一次
+   （\`_day_candidates\`）—— **过去的工作日取空 = 真缺口，不回退**，不许把源侧缺数据洗成"取到了前一天"；
+3. 落盘前按**主键**对 \`api_count\` 做完整性核对（\`_assert_complete\`）：分页丢行/重叠当场 fail loudly
+   （\`allow_dup_keys\` 的族除外 —— 大宗交易无自然键）。
+
 跑法::
 
     %PY% scripts\v2\落地\东财落地.py --self-test
@@ -82,11 +105,21 @@ RETRY_WAIT = 1.5
 MIN_INTERVAL = 1.0
 _LAST_REQ = [0.0]
 
+#: 日频族「请求日取空 ⇒ 回退上一交易日」开关（`--no-auto-prev` 关；严格复现/对拍时关掉）。
+#: 用 list 而不是 global 标量，是为了让 `set_auto_prev` 能在不引入 `global` 的前提下改它
+#: （本文件的既有风格：`MIN_INTERVAL` 由 `set_interval` 写）。
+_AUTO_PREV = [True]
+
 
 def set_interval(sec: float) -> None:
     """调整请求间隔（对拍/离线自检可设 0；日更批量保持 ≥1s）。"""
     global MIN_INTERVAL
     MIN_INTERVAL = float(sec)
+
+
+def set_auto_prev(enabled: bool) -> None:
+    """开关「请求日取空则回退一个交易日」（只影响日频族；见模块头 2026-10-23 段）。"""
+    _AUTO_PREV[0] = bool(enabled)
 
 
 class EmError(RuntimeError):
@@ -105,6 +138,146 @@ def _pad(s: str, width: int, right: bool = False) -> str:
     """按**显示宽度**补位（中文/全角算 2 —— 硬性约定三：不能用 len() 对齐中文列）。"""
     gap = " " * max(0, width - _disp_w(s))
     return gap + s if right else s + gap
+
+
+# ══════════════════════════════════════════════════════════════════
+# 请求日解析 / 逐日拆分（2026-10-23，DEF-20261021-05）
+# ══════════════════════════════════════════════════════════════════
+
+_CAL: dict[str, Any] = {"days": None}
+
+
+def _trading_days() -> list[str]:
+    """交易日列表（`YYYYMMDD` 升序）；日历不可用 ⇒ `[]`（调用方据此**不做任何猜测**）。"""
+    if _CAL["days"] is None:
+        try:
+            from 交易日历 import read_calendar, open_days
+            _CAL["days"] = [str(d) for d in open_days(read_calendar())]
+        except Exception:                                    # noqa: BLE001
+            _CAL["days"] = []
+    return _CAL["days"]
+
+
+def _is_trading_day(day: str, trading: list[str] | None = None) -> bool:
+    ds = _trading_days() if trading is None else trading
+    return _iso(day).replace("-", "") in set(ds)
+
+
+def _prev_trading_day(day: str, trading: list[str] | None = None) -> str | None:
+    """`day` **之前**（严格小于）最近的交易日（ISO）；没有 / 日历不可用 ⇒ None。"""
+    ds = _trading_days() if trading is None else trading
+    d8 = _iso(day).replace("-", "")
+    prev = [x for x in ds if x < d8]
+    return _iso(prev[-1]) if prev else None
+
+
+def _split_days(name: str, start: str, end: str, *,
+                trading: list[str] | None = None) -> list[tuple[str, str]]:
+    """把一次请求区间拆成**实际要跑的批次**：日频族跨多日 ⇒ 逐交易日；其余 ⇒ 原区间。
+
+    🔴 为什么（DEF-20261021-05 实测）：跨日区间的分页会**重叠** —— `sortColumns` 只有一个
+    日期列时，同一天的行在翻页之间顺序不稳（p1/p2 出现相同 `(日期,代码)`）；一次
+    `10-13~10-21` 的请求取回 26,787 行、去重后只剩 3,000 组唯一键（既重复又缺失）。
+    **单日**翻页是干净的 ⇒ 日更/补数一律走单日循环。
+    ⚠️ 窗口族（解禁 `FREE_DATE` / 分红 `EX_DIVIDEND_DATE` / 户数 `END_DATE`）**不拆**：
+    它们的日期列不是请求日，窗口本身就是语义的一部分（拆了会改写窗口 DELETE 范围）。
+    """
+    spec = DATASETS[name]
+    s, e = _iso(start), _iso(end)
+    if spec["mode"] != "day" or s == e:
+        return [(s, e)]
+    ds = _trading_days() if trading is None else trading
+    if not ds:
+        raise EmError(f"{name}: 日频族跨日请求要用交易日历拆分，但日历不可用 ⇒ 拒绝猜")
+    days = [d for d in ds if s.replace("-", "") <= d <= e.replace("-", "")]
+    if not days:
+        raise EmError(f"{name}: 区间 {s}~{e} 内没有交易日（检查 --start/--end）")
+    return [(_iso(d), _iso(d)) for d in days]
+
+
+def _day_candidates(name: str, day: str, *, today: str | None = None,
+                    trading: list[str] | None = None) -> list[str]:
+    """日频族「单日请求」的候选序列：`[请求日]`，或 `[请求日, 上一交易日]`。
+
+    回退条件（两条都要成立才回退 —— **不许把源侧缺数据洗成"取到了前一天"**）：
+      · 请求日**不是交易日**，或 **请求日 ≥ 今天**（源侧 T 日数据 T 日盘后才发布，而日更/
+        补拉链在 03:44 用 `--date <今天>` 请求当天 ⇒ 必然取空，实测见模块头）；
+      · 由调用方在**首个候选真的取空之后**才启用（不是无条件回退）。
+    过去的工作日取空 ⇒ 只返回 `[请求日]`：那是真缺口，记账 `empty` 并让判据判红。
+    """
+    spec = DATASETS[name]
+    d = _iso(day)
+    out = [d]
+    if spec["mode"] != "day" or not _AUTO_PREV[0]:
+        return out
+    t = _iso(today) if today else _iso(date.today())
+    if _is_trading_day(d, trading) and d < t:
+        return out                       # 过去的工作日：取空就是真缺口，不许回退
+    p = _prev_trading_day(d, trading)
+    if p and p != d:
+        out.append(p)
+    return out
+
+
+def _ledger_status(recs: list, api_count: int) -> str:
+    """账本状态：**只有真落了行才是 `ok`**（`api_count` 不参与判断）。
+
+    🔴 旧实现是 `"ok" if recs or api_count == 0 else "empty"` —— 把"源返回空"记成 `ok`
+    （`ok 0 0 0` 从 2026-10-13 连到 10-23，人和判据都以为"成功了只是没数据"），
+    这是 DEF-20261021-05 假绿的源头之一。语义回归见 `--self-test`。
+    """
+    return "ok" if recs else "empty"
+
+
+def _empty_reason(r: Any) -> str | None:
+    """响应体是否「空壳」：返回理由字符串；不是空壳 ⇒ None。
+
+    空壳两种形态：`success=false`（未发布的日子实测就是
+    `{"version":null,"result":null,"success":false,"message":"返回数据为空","code":9201}`）
+    与 `success=true` 但 `result.data` 为空（页码越界等）。
+    解析不出的响应**不判空壳**（交给 `fetch()` 的 fail loudly）。
+    """
+    try:
+        d = r.json()
+    except Exception:                                        # noqa: BLE001
+        return None
+    if not isinstance(d, dict):
+        return None
+    if d.get("success") is False:
+        return f"success=false code={d.get('code')} message={d.get('message')}"
+    res = d.get("result")
+    if not isinstance(res, dict) or not (res.get("data") or []):
+        return "result.data 为空（rows=0）"
+    return None
+
+
+class _DataOnlySink:
+    """原始层写入器的**空壳闸门**：只把「success=true 且带数据」的应答交出去。
+
+    🔴 为什么（DEF-20261021-05）：原始层的口径是"源原样字节"，但**空壳字节不是数据** ——
+    旧实现把 89 字节的 `{"success":false,...,"code":9201}` 照落成
+    `raw\\eastmoney\\2026-10-20\\margin.gz` ⇒ 「原始层有文件」被当成新鲜证据，掩盖湖里
+    8 个交易日的空洞（判据看到文件就判 ✓）。缺口改由 `质检\\东财质检.py` 的 A8
+    （**读应答体**）与 `原始层质检.py` RW-1 判出。
+    """
+
+    def __init__(self, sink: Any):
+        self._sink = sink
+        self.dropped = 0
+        self.reasons: list[str] = []
+
+    def feed(self, r: Any, **kw: Any) -> None:
+        why = _empty_reason(r)
+        if why:
+            self.dropped += 1
+            if len(self.reasons) < 5:
+                self.reasons.append(why)
+            return
+        self._sink.feed(r, **kw)
+
+    @property
+    def chunks(self) -> list:
+        return list(getattr(self._sink, "chunks", []) or [])
 
 
 # ── 数据集规格：报表名 / 过滤字段 / 拉取模式 / 列映射 / 主键 ──
@@ -428,14 +601,37 @@ def ensure_tables(con) -> None:
         fetched_at TIMESTAMP, note VARCHAR)""")
 
 
+def _fetch_once(name: str, start: str, end: str, day: str) -> tuple[list, int, dict]:
+    """一次（单日 / 单窗口）取数 + 原始层落盘（**空壳不落**）。返回 (rows, api_count, raw_info)。"""
+    spec = DATASETS[name]
+    key = f"{_iso(start)}~{_iso(end)}"
+    scope_key = (f"{name}_{_iso(start)}" if _iso(start) == _iso(end)
+                 else f"{name}_{_iso(start)}~{_iso(end)}")
+    filter_str = batch_filter(name, start, end)
+    with raw_scope(None, domain="eastmoney", day=day, ident=f"{name}",
+                   url=API, params={"reportName": spec["report"], "filter": filter_str,
+                                    "scope": scope_key, "batch": key}) as sink:
+        gate = _DataOnlySink(sink)          # 🔴 空壳/失败应答不进原始层（DEF-20261021-05）
+        rows, api_count = fetch(spec["report"], filter_str, spec["sort"], sink=gate)
+        raw_info = {"domain": "eastmoney", "day": day, "ident": name,
+                    "scope": scope_key, "chunks": len(sink.chunks),
+                    "reserialized": sink.reserialized, "failed": sink.failed,
+                    "empty_dropped": gate.dropped, "empty_why": gate.reasons[:3]}
+    return rows, api_count, raw_info
+
+
 def land(con, name: str, start: str, end: str, *, rows: list | None = None,
          req_day: str = "") -> dict:
     """拉 + 归一 + 幂等落盘 + 记账。返回批次摘要。
 
-    `req_day` = **请求日**（原始层目录键），缺省今天。
+    `req_day` = **原始层目录键**。缺省：日频族 = **数据日**（`end`）；窗口族 = 今天（= 请求日）。
+
+    🔴 2026-10-23（DEF-20261021-05）三条新语义，都在这里收口：
+      ① 日频族「请求日取空 ⇒ 回退上一交易日」（`_day_candidates`；过去的工作日不回退）；
+      ② **空壳应答不落原始层**（`_data_only_sink`），台账记 `empty` 而不是 `ok`；
+      ③ 落盘前按主键对 `api_count` 做完整性核对（`_assert_complete`）。
     """
     spec = DATASETS[name]
-    key = f"{_iso(start)}~{_iso(end)}"
     # ── 原始层（2026-10-13 老板指示）：源原样字节先落盘，再归一进 lake ──────────
     # 🔴 **目录键必须是"请求日"，不能是数据末日**（2026-10-13 实测修）：
     #    窗口族（解禁 `+90 天` / 股东户数 `-120 天`）的 `end` 是**未来日**（实测跑
@@ -443,49 +639,109 @@ def land(con, name: str, start: str, end: str, *, rows: list | None = None,
     #    会落进**同一目录同名覆盖**，历史请求的原始字节就没了。
     #    用请求日后：`eastmoney/<请求日>/<dataset>.gz` —— 一天一份、重跑幂等（内容变则标 changed），
     #    而"这次请求覆盖的数据区间"仍完整记在 `.meta.params`（scope/batch/filter）里可查。
-    day = req_day or _iso(date.today())
-    if rows is not None:            # 离线/自检路径：没有 HTTP 响应可落
-        raw = None
+    # ⚠️ 日频族 2026-10-23 起逐日跑（`_split_days`）⇒ 每份原始层对应**它自己那天**的数据，
+    #    与 `原始层规则.py` 的 `eastmoney.<ds>` RW-1 规则（"每个有数据的交易日都该有一份响应"）同口径。
+    day = req_day or (_iso(end) if spec["mode"] == "day" else _iso(date.today()))
+    requested = day
+    empty_why = ""
+    skipped: list[list[str]] = []            # 回退掉的请求日（如实记账为 empty）
+    if rows is not None:                     # 离线/自检路径：没有 HTTP 响应可落
+        got = rows
         api_count = len(rows)
         raw_info = {"domain": "eastmoney", "day": day, "ident": name,
                     "skipped": "offline"}
     else:
-        scope_key = (f"{name}_{_iso(start)}" if _iso(start) == _iso(end)
-                     else f"{name}_{_iso(start)}~{_iso(end)}")
-        filter_str = batch_filter(name, start, end)
-        with raw_scope(None, domain="eastmoney", day=day, ident=f"{name}",
-                       url=API, params={"reportName": spec["report"], "filter": filter_str,
-                                        "scope": scope_key, "batch": key}) as sink:
-            raw, api_count = fetch(spec["report"], filter_str, spec["sort"], sink=sink)
-            raw_info = {"domain": "eastmoney", "day": day, "ident": name,
-                        "scope": scope_key, "chunks": len(sink.chunks),
-                        "reserialized": sink.reserialized, "failed": sink.failed}
-    recs = normalize(name, raw or [])
+        got, api_count, raw_info = [], 0, {}
+        for cand in _day_candidates(name, requested):
+            if cand != requested:
+                print(f"  ⤵ {name}: 请求日 {requested} 源侧无数据（{empty_why}）"
+                      f" ⇒ 回退到上一交易日 {cand} 重取"
+                      f"（源侧 T 日数据 T 日盘后才发布，见模块头）", flush=True)
+                skipped.append([requested, empty_why])
+            start, end = (cand, cand) if spec["mode"] == "day" else (start, end)
+            got, api_count, raw_info = _fetch_once(name, start, end, cand)
+            day = cand
+            if got:
+                break
+            empty_why = "；".join(raw_info.get("empty_why") or []) or "源返回空"
+            if spec["mode"] != "day":
+                break
+        if not got:
+            # 所有候选都空 ⇒ 原始层一份都没落（空壳不落盘），账本/DELETE 范围回到**请求日**
+            # （不回到"回退日"：那个日子在湖里**有真数据**，一次源侧抽风不能把它当"要覆盖的区间"）。
+            # ⚠️ 只对**日频族**这么做 —— 窗口族的 start/end 是窗口本身，压成一天会写错 batch_key。
+            day = requested
+            if spec["mode"] == "day":
+                start = end = requested
+    recs = normalize(name, got or [])
     dup_groups = _assert_unique(name, recs) if recs else 0
+    if recs:
+        _assert_complete(name, recs, api_count)
     tbl = spec["table"]
     f = _date_col(name)                       # ⚠️ 落盘列名，不是 API 字段名
     cols = list(_col_types(name).keys())
+    key = f"{_iso(start)}~{_iso(end)}"
+    status = _ledger_status(recs, api_count)
+    bits = []
+    if dup_groups:
+        bits.append(f"重复键组 {dup_groups}")
+    if status == "empty":
+        bits.append(f"源返回空：{empty_why or 'rows=0'}")
+    if skipped:
+        bits.append(f"请求日 {requested} 未发布 ⇒ 回退 {_iso(start)}")
+    note = "；".join(bits) or None
     # 写库：**显式事务 + register + INSERT ... SELECT**（本仓纪律：写 DuckLake 禁用
     # `executemany` —— 实测 4320 行 157 秒且出现过"跑完 count(*)=0"的静默不提交；
     # 改批量 INSERT ... SELECT 后 0.04 秒）。幂等语义不变：先按日区间 DELETE 再全量插。
+    # 🔴 2026-10-23：**空应答不构成删除依据** —— 没有行就不 DELETE（否则一次源侧抽风
+    #    会把那天已经进湖的真数据抹掉，而账本只记一句 `empty`）。方向是 fail-safe：
+    #    宁可留旧行 + 判据报红，也不许"用空覆盖有"。
     con.execute("BEGIN TRANSACTION")
     try:
-        con.execute(f"DELETE FROM {tbl} WHERE {f} BETWEEN DATE '{_iso(start)}' AND DATE '{_iso(end)}'")
         if recs:
+            con.execute(f"DELETE FROM {tbl} WHERE {f} BETWEEN DATE '{_iso(start)}' "
+                        f"AND DATE '{_iso(end)}'")
             con.register("df_em_new", _rows_frame(recs, cols))
             con.execute(f"INSERT INTO {tbl} ({', '.join(cols)}) "
                         f"SELECT {', '.join(cols)} FROM df_em_new")
             con.unregister("df_em_new")
         con.execute("DELETE FROM em_import_log WHERE dataset=? AND batch_key=?", [name, key])
         con.execute("INSERT INTO em_import_log VALUES (?,?,?,?,?,?,?)",
-                    [name, key, "ok" if recs or api_count == 0 else "empty", len(recs), api_count,
-                     datetime.now(), (f"重复键组 {dup_groups}" if dup_groups else None)])
+                    [name, key, status, len(recs), api_count, datetime.now(), note])
+        # 回退掉的请求日**如实记账**（`empty` + 理由）：否则台账里只留一条"那天从没跑过"，
+        # 下一个读它的人又要重新查一遍"9201 到底是什么意思"。
+        for d0, why0 in skipped:
+            k0 = f"{_iso(d0)}~{_iso(d0)}"
+            con.execute("DELETE FROM em_import_log WHERE dataset=? AND batch_key=?", [name, k0])
+            con.execute("INSERT INTO em_import_log VALUES (?,?,?,?,?,?,?)",
+                        [name, k0, "empty", 0, 0, datetime.now(),
+                         f"源侧未发布（{why0}）⇒ 已回退落 {_iso(start)}"])
         con.execute("COMMIT")
     except Exception:
         con.execute("ROLLBACK")
         raise
     return {"dataset": name, "batch": key, "rows": len(recs), "api_count": api_count,
-            "table": tbl, "dup_key_groups": dup_groups, "raw": raw_info}
+            "table": tbl, "dup_key_groups": dup_groups, "status": status,
+            "requested_day": requested, "data_day": day, "raw": raw_info}
+
+
+def _assert_complete(name: str, recs: list[dict], api_count: int) -> None:
+    """落盘前**完整性核对**：主键去重后行数必须等于源声明量。
+
+    为什么（DEF-20261021-05）：`fetch()` 的对账只比"总行数 == count"，**重叠 + 丢行可以
+    互相抵消** —— 实测一次跨日区间请求 26,787 行 == count，去重后只剩 3,000 组唯一键
+    （既重复又缺行）。这里按**主键**复核，重叠/丢行当场拒。
+    ⚠️ `allow_dup_keys` 的族（大宗交易无自然键）**不适用**：它们的重复是数据本身的性质。
+    ⚠️ 这是**加固**（比原来更严），不放宽任何既有校验。
+    """
+    if not api_count or DATASETS[name].get("allow_dup_keys"):
+        return
+    keys = DATASETS[name]["keys"]
+    distinct = len({tuple(r.get(k) for k in keys) for r in recs})
+    if distinct != api_count:
+        raise EmError(f"{name}: 主键去重 {distinct} 行 ≠ 接口声明 {api_count} 行"
+                      f"（分页重叠/丢行，禁止静默落半份）")
+
 
 
 def _effective_window(name: str, start: str, end: str) -> tuple[str, str]:
@@ -517,13 +773,15 @@ def plan(names: list[str], start: str, end: str, *, as_json: bool = False,
 
     每族给一行可核对项：落盘表 / 实际写入区间（含窗口扩展）+ 日期列 / **区间内现有行数
     （= 真跑将被 DELETE 的行数）** / 预计 INSERT 行数 + 估算依据。
-    预计行数口径 = **同族最近一次 `status='ok'` 批次的账本 `rows`**（`em_import_log` 真实
-    读数，估算依据里连批次键一起打出来）；该族还没落过库 ⇒ 打 `?` 并注明"要拉源才知道"
+    ⚠️ 日频族跨多日时**按真跑同款逐交易日展开**（`_split_days`）—— 计划与真跑共用一份拆分
+    逻辑（2026-10-23 起），否则"计划说写一个区间、真跑却删 8 天"这种漂移必然重现。
+    预计行数口径 = **同族最近一次 `status='ok'` 且 `rows>0` 批次的账本 `rows`**（`em_import_log`
+    真实读数，估算依据里连批次键一起打出来）；该族还没落过库 ⇒ 打 `?` 并注明"要拉源才知道"
     —— **不许瞎猜**。
     """
     from lakedb import lake_attach
     import duckdb
-    day = _iso(end)                          # 原始层目录键 = 请求日（与 run_batch 的 req_day 同口径）
+    day = _iso(end)                          # 原始层目录键 = 请求日（窗口族与 run_batch 同口径）
     con = duckdb.connect()
     con.execute("SET threads=2")
     con.execute("SET memory_limit='2GB'")
@@ -534,24 +792,26 @@ def plan(names: list[str], start: str, end: str, *, as_json: bool = False,
         for name in names:
             spec = DATASETS[name]
             tbl, dcol = spec["table"], _date_col(name)
-            s, e = _effective_window(name, start, end)
-            key = f"{_iso(s)}~{_iso(e)}"
-            cur = (con.execute(
-                f"SELECT count(*) FROM {tbl} WHERE {dcol} "
-                f"BETWEEN DATE '{_iso(s)}' AND DATE '{_iso(e)}'").fetchone()[0]
-                if tbl in have else None)
-            est, basis = None, "该族账本里没有非空批次（估不出：要拉源才知道）"
-            if "em_import_log" in have:
-                r = con.execute(
-                    "SELECT rows, batch_key FROM em_import_log WHERE dataset=? AND status='ok' "
-                    "AND rows>0 ORDER BY fetched_at DESC LIMIT 1", [name]).fetchone()
-                if r:
-                    est, basis = int(r[0]), f"账本最近非空批次 {r[1]} 实落 {int(r[0])} 行"
-            rows.append({"dataset": name, "table": tbl, "date_col": dcol,
-                         "window": [_iso(s), _iso(e)], "ledger_batch_key": key,
-                         "table_exists": tbl in have, "rows_to_delete": cur,
-                         "est_insert": est, "est_basis": basis,
-                         "raw_target": f"raw/eastmoney/{day}/{name}.gz"})
+            s0, e0 = _effective_window(name, start, end)
+            for s, e in _split_days(name, s0, e0):
+                key = f"{_iso(s)}~{_iso(e)}"
+                rday = _iso(e) if spec["mode"] == "day" else day
+                cur = (con.execute(
+                    f"SELECT count(*) FROM {tbl} WHERE {dcol} "
+                    f"BETWEEN DATE '{_iso(s)}' AND DATE '{_iso(e)}'").fetchone()[0]
+                    if tbl in have else None)
+                est, basis = None, "该族账本里没有非空批次（估不出：要拉源才知道）"
+                if "em_import_log" in have:
+                    r = con.execute(
+                        "SELECT rows, batch_key FROM em_import_log WHERE dataset=? AND status='ok' "
+                        "AND rows>0 ORDER BY fetched_at DESC LIMIT 1", [name]).fetchone()
+                    if r:
+                        est, basis = int(r[0]), f"账本最近非空批次 {r[1]} 实落 {int(r[0])} 行"
+                rows.append({"dataset": name, "table": tbl, "date_col": dcol,
+                             "window": [_iso(s), _iso(e)], "ledger_batch_key": key,
+                             "table_exists": tbl in have, "rows_to_delete": cur,
+                             "est_insert": est, "est_basis": basis,
+                             "raw_target": f"raw/eastmoney/{rday}/{name}.gz"})
     finally:
         con.close()
 
@@ -576,7 +836,7 @@ def plan(names: list[str], start: str, end: str, *, as_json: bool = False,
     w_ds, w_tb, w_win, w_cur, w_est = 10, 15, 30, 11, 11
     print("── 东财落地 --dry-run 计划（不写湖 / 不写原始层 / 不落任何文件 / 不联网）──")
     print(f"lake=biz · 请求日 {day} · 输入区间 {_iso(start)} ~ {_iso(end)} · "
-          f"数据集 {len(rows)} 族 · 原始层 {'开' if raw_on else '关（--no-raw）'}")
+          f"计划 {len(rows)} 批 / {len(names)} 族 · 原始层 {'开' if raw_on else '关（--no-raw）'}")
     print(_pad("数据集", w_ds) + _pad("落盘表", w_tb) + _pad("写入区间[日期列]", w_win)
           + _pad("现有(将删)", w_cur, right=True) + _pad("预计INSERT", w_est, right=True)
           + "  估算依据")
@@ -589,8 +849,10 @@ def plan(names: list[str], start: str, end: str, *, as_json: bool = False,
               + "  " + r["est_basis"])
     print(f"合计：将 DELETE {n_del:,} 行 → 预计 INSERT {n_est:,} 行"
           + (f"（另有 {n_unknown} 族估不出，标 ?）" if n_unknown else ""))
-    print("账本：em_import_log 每族 1 行 upsert（键 = dataset + batch_key，先删后插）")
-    print("原始层：" + (f"将写 {doc['raw_dir']}/<dataset>.gz × {len(rows)}（同日重跑幂等）"
+    print("账本：em_import_log 每族每批 1 行 upsert（键 = dataset + batch_key，先删后插；"
+          "空批记 empty，不再记 ok）")
+    print("原始层：" + (f"将写 raw/eastmoney/<日>/<dataset>.gz × {len(rows)} 份"
+                       f"（日频族目录键 = 数据日、窗口族 = 请求日 {day}；空应答不落盘）"
                        if raw_on else "不写（--no-raw / ADATA_RAW_LAYER=0）"))
     if no_tbl:
         print("⚠️ 库里还没有这些表 ⇒ 真跑会先 CREATE：" + ", ".join(no_tbl))
@@ -600,7 +862,11 @@ def plan(names: list[str], start: str, end: str, *, as_json: bool = False,
 
 
 def run_batch(datasets: list[str], start: str, end: str, *, status=None) -> list[dict]:
-    """按数据集列表落地（每个数据集各自 [start,end]；解禁/户数/分红按窗口扩展）。"""
+    """按数据集列表落地（每个数据集各自 [start,end]；解禁/户数/分红按窗口扩展）。
+
+    🔴 2026-10-23（DEF-20261021-05）：**日频族跨多日 ⇒ 逐交易日单日循环**（`_split_days`）。
+    跨日区间的分页会重叠（实测去重后只剩 3,000 组唯一键 / 26,787 行），单日翻页是干净的。
+    """
     from lakedb import lake_attach, notify_backup
     import duckdb
     con = duckdb.connect()
@@ -611,17 +877,27 @@ def run_batch(datasets: list[str], start: str, end: str, *, status=None) -> list
         ensure_tables(con)
         for name in datasets:
             s, e = _effective_window(name, start, end)
-            info = land(con, name, s, e, req_day=_iso(end))
-            # ⚠️ `req_day=_iso(end)` = **用户给的请求日**（不是被窗口扩过的 `e`）——
-            #    窗口族的 `e` 是未来日，拿它当目录键会让跨日批次互相覆盖（见 land 的注释）。
-            out.append(info)
-            if status:
-                r = info.get("raw") or {}
-                tail = (f"  原始层 {r.get('day')}/{r.get('ident')}.gz "
-                        f"（{r.get('chunks', 0)} 响应片）" if r and not r.get("skipped")
-                        else ("  原始层 跳过（离线）" if r else ""))
-                status(f"  {name:<9} {info['batch']}  行 {info['rows']}"
-                       f"（接口声明 {info['api_count']}）{tail}")
+            spans = _split_days(name, s, e)
+            if status and len(spans) > 1:
+                status(f"  {name:<9} 日频逐日跑 {len(spans)} 个交易日"
+                       f"（{spans[0][1]} ~ {spans[-1][1]}）—— 跨日分页会重叠，见模块头")
+            for (ss, ee) in spans:
+                # ⚠️ 窗口族 `req_day=_iso(end)` = **用户给的请求日**（不是被窗口扩过的 `e`）——
+                #    窗口族的 `e` 是未来日，拿它当目录键会让跨日批次互相覆盖（见 land 的注释）。
+                #    日频族传空 ⇒ land 用**数据日**（逐日一份原始层，与 RW-1 规则同口径）。
+                info = land(con, name, ss, ee,
+                            req_day=("" if DATASETS[name]["mode"] == "day" else _iso(end)))
+                out.append(info)
+                if status:
+                    r = info.get("raw") or {}
+                    tail = (f"  原始层 {r.get('day')}/{r.get('ident')}.gz "
+                            f"（{r.get('chunks', 0)} 响应片）" if r and not r.get("skipped")
+                            else ("  原始层 跳过（离线）" if r else ""))
+                    if r.get("empty_dropped"):
+                        tail += f"｜空壳 {r['empty_dropped']} 片**不落盘**"
+                    st = "" if info.get("status") == "ok" else f"  [{info.get('status')}]"
+                    status(f"  {name:<9} {info['batch']}  行 {info['rows']}"
+                           f"（接口声明 {info['api_count']}）{st}{tail}")
     finally:
         con.close()
     # 数据写方收尾即通知自动备份（本仓惯例：18 个落地脚本 25 处 notify_backup）
@@ -796,6 +1072,109 @@ def _self_test() -> int:
     chk("每族主键都在列映射的落盘列里",
         all(set(DATASETS[d]["keys"]) <= set(_col_types(d)) for d in DATASETS),
         {d: sorted(set(DATASETS[d]["keys"]) - set(_col_types(d))) for d in DATASETS})
+
+    # ── 2026-10-23（DEF-20261021-05）新增：空壳闸门 / 记账语义 / 逐日拆分 / 回退候选 ──
+    # 这四条**都能变红**：把人改回"空壳照落 / 空批记 ok / 跨日不拆 / 过去的工作日也回退"，
+    # 对应行立刻 FAIL。
+    class _R:                                     # 假响应：只带 .json()
+        def __init__(self, d):
+            self._d = d
+
+        def json(self):
+            return self._d
+
+    shell = _R({"version": None, "result": None, "success": False,
+                "message": "返回数据为空", "code": 9201})
+    good = _R({"success": True, "code": 0,
+               "result": {"count": 1, "pages": 1, "data": [{"SECUCODE": "000001.SZ"}]}})
+    chk("空壳应答（code=9201）被识别", _empty_reason(shell) is not None, _empty_reason(shell))
+    chk("正常应答不判空壳", _empty_reason(good) is None, _empty_reason(good))
+    chk("success=true 但 data 空 ⇒ 也判空壳",
+        _empty_reason(_R({"success": True, "result": {"data": []}})) is not None)
+    chk("解析不出的响应不判空壳（交给 fetch 的 fail loudly）",
+        _empty_reason(object()) is None)
+
+    class _S:
+        def __init__(self):
+            self.got = []
+
+        def feed(self, r, **kw):
+            self.got.append(r)
+
+    inner, gate = _S(), _DataOnlySink(_S())
+    gate.feed(shell)
+    gate.feed(good)
+    chk("🔴 空壳**不落原始层**（假绿源头）｜真应答照落",
+        len(gate._sink.got) == 1 and gate.dropped == 1 and gate._sink.got[0] is good,
+        f"落 {len(gate._sink.got)} 片 / 拦 {gate.dropped} 片")
+    chk("🔴 记账语义：源返回空 ⇒ empty（旧版记 ok，`ok 0 0 0` 就是假绿源头）",
+        _ledger_status([], 0) == "empty" and _ledger_status([{"ts_code": "x"}], 5) == "ok",
+        f"{_ledger_status([], 0)}/{_ledger_status([{'ts_code': 'x'}], 5)}")
+    chk("完整性核对：主键去重 == 接口声明 ⇒ 通过",
+        _assert_complete("margin", [{"trade_date": "2026-10-09", "ts_code": "000001.SZ"}], 1) is None)
+    try:
+        _assert_complete("margin", [{"trade_date": "2026-10-09", "ts_code": "000001.SZ"}], 2)
+        chk("🔴 分页丢行（去重 1 < 声明 2）⇒ EmError", False, "没报错")
+    except EmError:
+        chk("🔴 分页丢行（去重 1 < 声明 2）⇒ EmError", True)
+
+    _TR = ["20261015", "20261016", "20261019", "20261020", "20261021", "20261022", "20261023"]
+    chk("逐日拆分：日频族跨周末 ⇒ 只留交易日，跳过 10-17/18",
+        _split_days("margin", "20261016", "20261020", trading=_TR)
+        == [("2026-10-16", "2026-10-16"), ("2026-10-19", "2026-10-19"),
+            ("2026-10-20", "2026-10-20")],
+        _split_days("margin", "20261016", "20261020", trading=_TR))
+    chk("逐日拆分：单日不拆 / 窗口族（解禁）不拆",
+        _split_days("margin", "20261009", "20261009", trading=_TR) == [("2026-10-09", "2026-10-09")]
+        and _split_days("lockup", "20261009", "20261012", trading=_TR)
+        == [("2026-10-09", "2026-10-12")])
+    chk("🔴 回退候选：**过去的工作日**取空不回退（真缺口不许洗成「取到了前一天」）",
+        _day_candidates("margin", "2026-10-20", today="2026-10-23", trading=_TR) == ["2026-10-20"])
+    chk("回退候选：请求日 == 今天 ⇒ 带上一个交易日",
+        _day_candidates("margin", "2026-10-23", today="2026-10-23", trading=_TR)
+        == ["2026-10-23", "2026-10-22"],
+        _day_candidates("margin", "2026-10-23", today="2026-10-23", trading=_TR))
+    chk("回退候选：非交易日（周日 10-18）⇒ 带上一个交易日 10-16",
+        _day_candidates("margin", "2026-10-18", today="2026-10-23", trading=_TR)
+        == ["2026-10-18", "2026-10-16"],
+        _day_candidates("margin", "2026-10-18", today="2026-10-23", trading=_TR))
+    chk("回退候选：窗口族（解禁）不回退",
+        _day_candidates("lockup", "2026-10-23", today="2026-10-23", trading=_TR) == ["2026-10-23"])
+    _was = _AUTO_PREV[0]
+    set_auto_prev(False)
+    try:
+        chk("回退候选：--no-auto-prev 关掉后只剩请求日",
+            _day_candidates("margin", "2026-10-23", today="2026-10-23", trading=_TR)
+            == ["2026-10-23"])
+    finally:
+        set_auto_prev(_was)
+
+    # 🔴 空应答**不许抹掉既有行**（fail-safe）：用内存库真跑 `land()` 的离线路径
+    #    （`rows=[]` = 源返回空；不连网、不连 lake）。
+    try:
+        import duckdb
+        c = duckdb.connect()
+        ensure_tables(c)
+        c.execute("INSERT INTO em_margin (trade_date, ts_code) VALUES "
+                  "(DATE '2026-10-22', '000001.SZ')")
+        land(c, "margin", "20261022", "20261022", rows=[])        # 离线：空应答
+        left = c.execute("SELECT COUNT(*) FROM em_margin").fetchone()[0]
+        st = c.execute("SELECT status, rows FROM em_import_log "
+                       "WHERE dataset='margin'").fetchone()
+        c.close()
+        chk("🔴 空应答不 DELETE 既有行（宁可留旧行 + 判红，不用空覆盖有）",
+            left == 1 and tuple(st) == ("empty", 0), f"留 {left} 行 / 台账 {st}")
+        # 窗口族取空：batch_key 必须仍是**整个窗口**（不许被压成一天 —— 那样账本就指错区间）
+        c2 = duckdb.connect()
+        ensure_tables(c2)
+        land(c2, "lockup", "2026-10-09", "2026-11-07", rows=[])
+        k2 = c2.execute("SELECT batch_key, status FROM em_import_log WHERE dataset='lockup'").fetchone()
+        c2.close()
+        chk("窗口族取空：batch_key 仍是原窗口（不是压成一天）",
+            tuple(k2) == ("2026-10-09~2026-11-07", "empty"), k2)
+    except Exception as e:                                       # noqa: BLE001
+        chk("🔴 空应答不 DELETE 既有行（内存库）", False, f"{type(e).__name__}: {e}")
+
     print("东财落地 自检：" + ("全部通过" if ok else "有 FAIL"))
     return 0 if ok else 1
 
@@ -821,11 +1200,14 @@ def main(argv: list[str] | None = None) -> int:
                     help="请求间隔秒（源级实测 >5/s 会封 IP；缺省 1.0）")
     ap.add_argument("--no-raw", action="store_true",
                     help="本次不落原始层（等价 ADATA_RAW_LAYER=0；只影响落盘，不影响取数）")
+    ap.add_argument("--no-auto-prev", action="store_true",
+                    help="关掉「请求日取空 ⇒ 回退上一交易日」（日频族；严格复现/对拍时用）")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--dry-run", action="store_true",
                     help="只出计划：打印将写哪些表/区间/行数，不写湖、不写原始层、不落任何文件")
     args = ap.parse_args(argv)
     set_interval(args.interval)
+    set_auto_prev(not args.no_auto_prev)
     if args.no_raw:
         set_raw(False)
         print(f"原始层：关闭（{raw_state()}）", flush=True)
