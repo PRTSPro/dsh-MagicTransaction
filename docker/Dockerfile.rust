@@ -49,12 +49,14 @@ COPY apps/sim_train_rs/src ./apps/sim_train_rs/src
 ENV CARGO_TARGET_DIR=/src/target
 
 # 编译缓存挂载：DuckDB C++ 只编一次（换代码重建时复用）。产物必须拷出 cache mount 才进镜像层。
+# ⚠️ 两个 binary 都要：`strategy` = 实盘撮合/会计（与回测同源）；`md_tools` = A 股容器侧日更
+#    （build-biz / build-ind / status）。md_tools 依赖 backup.rs 的 Windows API，已做 cfg 隔离。
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     set -eux; \
-    cargo build --release -p strategy_rs; \
+    cargo build --release -p strategy_rs -p md_tools; \
     mkdir -p /out; \
-    cp target/release/strategy /out/
+    cp target/release/strategy target/release/md_tools /out/
 
-# 冒烟：二进制能在 Linux 上跑起来（--help 走 exit(0)，不碰 DuckDB 扩展加载）
-RUN /out/strategy --help > /dev/null && echo "SMOKE OK: strategy --help"
+# 冒烟：两个二进制都能在 Linux 上跑起来（--help 走 exit(0)，不碰 DuckDB 扩展加载）
+RUN /out/strategy --help > /dev/null && /out/md_tools --help > /dev/null && echo "SMOKE OK: strategy + md_tools"
