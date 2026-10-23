@@ -24,11 +24,19 @@ r"""数据库挂载正本 —— 直连消费模式的统一连接层（2026-09-
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 from .errors import BadArgs
 
-LAKE_CATALOG = r"E:/A-data/ducklake/catalog.db"
-LAKE_DATA = r"E:/A-data/ducklake/data"
+# 🔴 2026-10-23 实盘容器化：原为两条硬编码 `E:/A-data/ducklake{,/data}` ⇒ 容器里
+#    `live run` 报 `Unable to open database "E:/A-data/ducklake/catalog.db"`
+#    （整个 A 股容器一行信号都出不来）。改成与 `lakedb.LAKE_ROOT` **同一套变量优先级**
+#    （`ADATA_LAKE_ROOT` → `ADATA_ROOT` → E 盘字面量），本机行为逐位不变。
+#    ⚠️ idx/fin/ind 等库本来就经 `_lakedb().LAKES` 取路径，只有 biz 这两条是硬编码。
+_LAKE_ROOT = (os.environ.get("ADATA_LAKE_ROOT") or os.environ.get("ADATA_ROOT")
+              or r"E:\A-data")
+LAKE_CATALOG = (Path(_LAKE_ROOT) / "ducklake" / "catalog.db").as_posix()
+LAKE_DATA = (Path(_LAKE_ROOT) / "ducklake" / "data").as_posix()
 # 物化事件表的重建正本（口径 SQL 在 apps/strategy/fin_sql/fin_point_views.sql）
 POINT_REBUILD_CMD = r'E:\A-data\.venv\Scripts\python.exe E:\A-data\scripts\v2\落地\财务时点事件落地.py'
 
@@ -39,7 +47,8 @@ POINT_REBUILD_CMD = r'E:\A-data\.venv\Scripts\python.exe E:\A-data\scripts\v2\�
 def _lakedb():
     """取 v2 共享层 lakedb（该目录不在包路径内，按需入 sys.path；import 有模块缓存）。"""
     import sys
-    v2 = r"E:\A-data\scripts\v2"
+    # 🔴 2026-10-23：`v2` 也从字面量改成按 `ADATA_ROOT` 推导（容器里代码根是 /opt/adata）
+    v2 = str(Path(os.environ.get("ADATA_ROOT") or r"E:\A-data") / "scripts" / "v2")
     if v2 not in sys.path:
         sys.path.insert(0, v2)
     import lakedb
@@ -70,13 +79,30 @@ IND_LEGACY = str(_IND.legacy).replace("\\", "/")   # E:/A-data/indicators.duckdb
 IND_DB_ENV = "STRATEGY_IND_DB"
 
 
+def _lake_opts(data: str, read_only: bool = True) -> str:
+    """DuckLake ATTACH 选项串（**带可移植开关**）。
+
+    🔴 为什么需要（2026-10-23 容器化实测）：DuckLake 的 catalog **硬绑建库时的绝对数据路径**，
+    把 lake 目录搬到另一个挂载点（实盘容器 `/data/lakes`）时 ATTACH 直接失败：
+      `DATA_PATH "/data/lakes/ducklake/data/" does not match existing data path in the
+       catalog "E:/A-data/.../ducklake/data/"`。
+    官方逃生口 = `OVERRIDE_DATA_PATH true`（实测有效）。**默认不加**（本机行为逐位不变），
+    只在显式设 `ADATA_LAKE_OVERRIDE_DATA_PATH=1` 时加 —— 那是"我知道这个 lake 被搬过"的声明。
+    """
+    o = f"DATA_PATH '{data}'"
+    if read_only:
+        o += ", READ_ONLY"
+    if os.environ.get("ADATA_LAKE_OVERRIDE_DATA_PATH", "").strip().lower() in (
+            "1", "true", "yes", "on"):
+        o += ", OVERRIDE_DATA_PATH true"
+    return o
+
+
 def attach_biz(con) -> None:
     """业务层 DuckLake 只读挂载（AS biz；表名需带 biz. 前缀）。"""
     con.execute("LOAD ducklake")
     con.execute("LOAD sqlite")
-    con.execute(
-        f"ATTACH 'ducklake:sqlite:{LAKE_CATALOG}' AS biz "
-        f"(DATA_PATH '{LAKE_DATA}', READ_ONLY)")
+    con.execute(f"ATTACH 'ducklake:sqlite:{LAKE_CATALOG}' AS biz ({_lake_opts(LAKE_DATA)})")
 
 
 def attach_fin(con) -> None:
@@ -111,8 +137,7 @@ def index_attach_sql(alias: str = "idx", catalog: str | None = None,
     else:
         cat, dat = IDX_CATALOG, IDX_DATA
     return (f"LOAD ducklake;\nLOAD sqlite;\n"
-            f"ATTACH 'ducklake:sqlite:{cat}' AS {alias} "
-            f"(DATA_PATH '{dat}', READ_ONLY);")
+            f"ATTACH 'ducklake:sqlite:{cat}' AS {alias} ({_lake_opts(dat)});")
 
 
 def _q(s: str) -> str:
@@ -169,7 +194,7 @@ def attach_ind(con, alias: str = "ind", use: bool = False) -> str:
             con.execute("LOAD ducklake")
             con.execute("LOAD sqlite")
             con.execute(f"ATTACH 'ducklake:sqlite:{target}' AS {alias} "
-                        f"(DATA_PATH {_q(data)}, READ_ONLY)")
+                        f"({_lake_opts(data or '')})")
     if use:
         con.execute(f"USE {alias}")
     return alias
