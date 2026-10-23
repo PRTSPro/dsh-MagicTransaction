@@ -5,26 +5,33 @@ r"""strategy_bridge.py —— **策略 → 目标权重**的唯一接缝（`live
 
 `tick.py` 只该知道"目标权重 dict"，不该知道策略怎么物化、信号怎么出。
 这一层把三件事封起来：物化 bars（`materialize_bars_crypto`）→ 跑信号（`run_to_parquet`）→
-取**最新交易日的目标权重**（`signal × frac`）。
+取**最新交易日的目标权重**（带符号）。
 
 ## 口径（每条都有出处，别自己发明）
 
-* `frac` = **保证金占可用现金比例**（策略 `_signal_sql` 注释）；`frac_mode=runsum` 时
-  `Σfrac = Σ|w|` = **设计目标敞口**。
-* `lev` 在策略里恒为 1（`CONFIG.params.lev`）⇒ `名义 = frac × cash`；
-  实盘侧再由 `executor` 把它换成 `qty = 名义 / price`。
-* **目标权重带符号**：`signal ∈ {-1, 0, 1}`，`weight = signal × frac`。
+**优先读 `weight` 列（契约 v7 的目标权重协议，2026-10-23 起 `crypto_trend_daily_v3`
+用它出信号）**：
+
+* `weight` = **目标名义额 ÷ 权益**（引擎口径，见 `docs\策略层契约.md` §2.5）。
+  `crypto_trend_daily_v3` 的 SQL 已把当日设计总敞口**归一化到 ≤ 1× 权益**
+  （`weight_i = wg_i / max(gross, 1)`）⇒ `Σ|weight| ≤ 1`，与实盘风控
+  `ADATA_RISK_MAX_GROSS=1.0` **天然兼容**（不会再出现"近一半交易日被 GROSS_EXCEEDED 拦"）。
+* **目标权重带符号**：`signal ∈ {-1, 0, 1}`，`weight = signal × weight`。
   `signal=0` ⇒ 目标 0 ⇒ 平掉该标的。
+
+`weight` 列缺席时回落到**旧 `frac` 口径**（保证金占可用现金比例；策略以 1x 杠杆、
+`frac_mode=runsum` 时 `Σfrac = Σ|w|` = 设计目标敞口）——只为兼容尚未迁移的老策略文件，
+`meta.sizing` 会把实际口径如实回报（`weight` / `frac_legacy`）。
+
 * 只取**最新交易日**那一行（策略是日频，UTC 00:00 对齐）。
 
-## 🔴 已知冲突（2026-10-23 实测，**不是本模块能解决的**）
+## 🔴 旧口径的已知冲突（2026-10-23 实测，**不是本模块能解决的**；新口径已消除）
 
-策略近一年（366 天）每日 `Σfrac`：中位 **0.976**、p90 **3.267**、最大 **9.912**，
-**174 天（47.5%）> 1.0**、66 天 > 2.0。
-而老板定的保守风控是 `ADATA_RISK_MAX_GROSS=1.0`（总敞口 ≤1× 权益）。
-⇒ 直接跑会被 `GROSS_EXCEEDED` 拦掉近一半交易日。
-本模块**只如实产出策略要的权重**；怎么调和这个冲突（放宽风控 / 截断 / 降 vol_target）
-是老板的决策，**不在这里偷偷缩放**。
+旧 `frac` 口径下策略近一年（366 天）每日 `Σfrac`：中位 **0.976**、p90 **3.267**、最大 **9.912**，
+**174 天（47.5%）> 1.0**、66 天 > 2.0。而老板定的保守风控是 `ADATA_RISK_MAX_GROSS=1.0`
+⇒ 直接跑会被 `GROSS_EXCEEDED` 拦掉近一半交易日。**新口径（weight）下这个冲突不存在**；
+若 `meta.sizing == "frac_legacy"` 且 `gross > 1`，说明接的还是老策略文件 —— 应把它迁到
+`weight` 口径，而不是在这里偷偷缩放。
 
 用法（服务器容器内）：
     python -m live_crypto.strategy_bridge --end 20261022 --json
@@ -78,20 +85,26 @@ def build_targets(*, strategy_path: str, end: str, work_dir: Path,
     try:
         latest = con.execute(
             "SELECT max(CAST(time AS DATE)) FROM read_parquet(?)", [dec]).fetchone()[0]
+        # 口径探测：新策略出 `weight`（目标名义/权益，契约 v7）；老策略只有 `frac`。
+        # 只按**实际列**选，不做猜测 —— 混用两个口径会让"权重"含义悄悄变。
+        cols = {r[0] for r in con.execute(
+            "DESCRIBE SELECT * FROM read_parquet(?)", [dec]).fetchall()}
+        size_col = "weight" if "weight" in cols else "frac"
         rows = con.execute(
-            "SELECT ts_code, signal, frac FROM read_parquet(?) "
-            "WHERE CAST(time AS DATE) = ? AND signal IS NOT NULL AND frac IS NOT NULL",
+            f"SELECT ts_code, signal, {size_col} FROM read_parquet(?) "   # noqa: S608（白名单）
+            f"WHERE CAST(time AS DATE) = ? AND signal IS NOT NULL AND {size_col} IS NOT NULL",
             [dec, latest]).fetchall()
         n_dec = con.execute("SELECT count(*) FROM read_parquet(?)", [dec]).fetchone()[0]
     finally:
         con.close()
 
     targets: dict[str, float] = {}
-    for sym, sig, frac in rows:
-        w = float(sig) * float(frac)
+    for sym, sig, sz in rows:
+        w = float(sig) * float(sz)
         if abs(w) > 1e-12:
             targets[sym] = w
     return {"targets": targets, "as_of": str(latest), "n_positions": len(targets),
+            "sizing": "weight" if size_col == "weight" else "frac_legacy",
             "gross": round(sum(abs(v) for v in targets.values()), 6),
             "bars_rows": int(meta.get("rows") or 0), "decisions_rows": int(n_dec),
             "seconds": round(time.time() - t0, 2)}
@@ -123,9 +136,12 @@ def main(argv: list[str] | None = None) -> int:
     if a.json:
         print(json.dumps({"schema": 1, "ok": True, **r}, ensure_ascii=False, default=str))
     else:
-        print(f"=== 策略目标权重（as_of {r['as_of']}）===")
+        print(f"=== 策略目标权重（as_of {r['as_of']}，口径 {r['sizing']}）===")
         print(f"持仓 {r['n_positions']} 只  总敞口 Σ|w| = {r['gross']}  "
               f"bars {r['bars_rows']} 行 / decisions {r['decisions_rows']} 行 / {r['seconds']}s")
+        if r["sizing"] == "frac_legacy" and r["gross"] > 1.0:
+            print(f"  ⚠️ 旧 frac 口径且 Σ|w|={r['gross']} > 1：实盘风控 GROSS_EXCEEDED 会拦。"
+                  "请把策略迁到 weight 口径（crypto_trend_daily_v3 已有）。")
         for s, w in sorted(r["targets"].items(), key=lambda kv: -abs(kv[1]))[:12]:
             print(f"  {s:16s} {w:+.4f}")
     return 0
