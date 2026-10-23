@@ -57,6 +57,13 @@ SEG_MANIFEST_DIR = "_seal"
 L9_MAX_FILES_PER_DAY = 20        # 判据 1（老板口径）：单日文件数 ≤20；ADATA_LOG_L9_MAX_FILES 可调
 ENV_L9_MAX_FILES = "ADATA_LOG_L9_MAX_FILES"
 
+# ---------------------------------------------------------------- 存量 / 新增 分账线（**只影响读数，不影响判据**）
+# 2026-10-22 的封口并发事故在 2026-10-23 09:50 前后修完落盘 ⇒ 用这个时刻把「事故期存量」与「修复后新增」
+# 分开报。**归属按段文件 mtime**（不是按记录内容时间；段被合并时记录会被搬走，内容年龄不可再追溯）。
+# ⚠️ 这一行不参与任何档位判定：判据仍是「任一条不合规 ⇒ FAIL」，分账只是让人一眼分清"老账 / 新病"。
+ACCIDENT_CUT = "2026-10-23 09:50:00"
+ACCIDENT_CUT_TS = datetime.strptime(ACCIDENT_CUT, "%Y-%m-%d %H:%M:%S").timestamp()
+
 PY = str(ROOT / ".venv" / "Scripts" / "python.exe")
 MD_TOOLS = ROOT / "scripts" / "md_tools" / "target" / "release" / "md_tools.exe"
 ADATA_LOG_RS = ROOT / "crates" / "adata_log" / "src"
@@ -146,10 +153,21 @@ def scan(root: Path, days: int) -> dict:
                 st["old_files"] += 1
             tolerate_tail = bool(is_tmp or (not is_seg and f.name.endswith(".jsonl")
                                             and not re.search(r"\.jsonl\.\d+$", f.name)))
+            # 「存量 / 新增」归属：**按段文件 mtime**（不是按记录内容时间）。切点 = 事故修复落盘时刻。
+            # 只用于**读数分账**，不参与任何判据档位（判据仍是"任一条即 FAIL"）。
+            try:
+                f_new = f.stat().st_mtime >= ACCIDENT_CUT_TS
+            except Exception:                                    # noqa: BLE001
+                f_new = False
+            st.setdefault("file_new", {})[f.name] = f_new
             per_run = {}                       # run_id -> 该 run 在本文件里的聚合（seqs/bad/trunc/n/pid）
             seqs, bad, trunc, n = [], 0, False, 0
             bad_sealed_here = 0
             cur = None
+            l1_here = [0]
+            def _l1add(note):                 # L1 条目同一处收口：既进明细，也按段做存量/新增计数
+                st["l1"].append(note)
+                l1_here[0] += 1
             with open(f, "r", encoding="utf-8", errors="replace") as fh:
                 pend = None
                 lines = []
@@ -174,27 +192,27 @@ def scan(root: Path, days: int) -> dict:
                     st["records"] += 1
                     for k in REQUIRED:
                         if k not in r:
-                            st["l1"].append("L1 缺必填字段 %s：%s:seq=%s" % (k, f.name, r.get("seq")))
+                            _l1add("L1 缺必填字段 %s：%s:seq=%s" % (k, f.name, r.get("seq")))
                     for k in r:
                         if k not in REQUIRED and k not in OPTIONAL:
-                            st["l1"].append("L1 越界字段 %s：%s" % (k, f.name))
+                            _l1add("L1 越界字段 %s：%s" % (k, f.name))
                     if r.get("schema") != LOGMOD.SCHEMA:
-                        st["l1"].append("L1 schema != %s：%s" % (LOGMOD.SCHEMA, f.name))
+                        _l1add("L1 schema != %s：%s" % (LOGMOD.SCHEMA, f.name))
                     if r.get("level") not in LEVELS_OK:
-                        st["l1"].append("L1 level 非法 %r：%s" % (r.get("level"), f.name))
+                        _l1add("L1 level 非法 %r：%s" % (r.get("level"), f.name))
                     if not TS_RE.match(str(r.get("ts", ""))):
-                        st["l1"].append("L1 ts 不合契约 %r：%s" % (r.get("ts"), f.name))
+                        _l1add("L1 ts 不合契约 %r：%s" % (r.get("ts"), f.name))
                     rid = str(r.get("run_id") or "")
                     # ① 旧布局：run_id 必须等于文件名；② 段布局：run_id 的日期前缀必须 == 目录日（更严）
                     if is_seg:
                         if rid[:8] != d.name.replace("-", ""):
-                            st["l1"].append("L1 run_id(%s) 的日期前缀与目录日(%s) 不一致：%s" % (rid, d.name, f.name))
+                            _l1add("L1 run_id(%s) 的日期前缀与目录日(%s) 不一致：%s" % (rid, d.name, f.name))
                     elif rid != f.name.split(".jsonl")[0]:
-                        st["l1"].append("L1 run_id(%s) 与文件名(%s) 不一致" % (rid, f.name))
+                        _l1add("L1 run_id(%s) 与文件名(%s) 不一致" % (rid, f.name))
                     if not isinstance(r.get("seq"), int):
-                        st["l1"].append("L1 seq 非整数：%s" % f.name)
+                        _l1add("L1 seq 非整数：%s" % f.name)
                     if not isinstance(r.get("pid"), int):
-                        st["l1"].append("L1 pid 非整数：%s" % f.name)
+                        _l1add("L1 pid 非整数：%s" % f.name)
                     seqs.append(r.get("seq"))
                     pr = per_run.setdefault(rid, {"seqs": [], "bad": 0, "trunc": False, "n": 0})
                     pr["seqs"].append(r.get("seq"))
@@ -218,11 +236,32 @@ def scan(root: Path, days: int) -> dict:
                         st.setdefault("rcs", {})
                         st["rcs"][str(r.get("rc"))] = st["rcs"].get(str(r.get("rc")), 0) + 1
             # 坏行归账：旧布局（一 run 一文件）可归到那个 run 头上；段布局只记文件级（L2 判文件）
+            if l1_here[0]:
+                # L1 的**存量 / 新增分账**（与 L2 同口径：按段文件 mtime 归属）
+                if f_new:
+                    st["l1_new"] = st.get("l1_new", 0) + l1_here[0]
+                    st.setdefault("l1_new_files", set()).add(f.name)
+                else:
+                    st["l1_old"] = st.get("l1_old", 0) + l1_here[0]
+                    st.setdefault("l1_old_files", set()).add(f.name)
             if bad:
                 st["l2"].append("L2 坏行 %d 条：%s（%s）" % (bad, f.name,
-                                                              "已封口段 ⇒ 一行都不许坏" if bad_sealed_here else "在写/旧布局"))
+                                                              "已封口段 ⇒ 一行都不许坏"
+                                                              if bad_sealed_here
+                                                              else "**新增**（在写段 + 旧布局）坏行"))
+                if bad_sealed_here:
+                    st["bad_sealed_lines"] = st.get("bad_sealed_lines", 0) + bad_sealed_here
+                    st["l2_bad_entries"] = st.get("l2_bad_entries", 0) + 1
+                    if f_new:
+                        st["bad_new_lines"] = st.get("bad_new_lines", 0) + bad_sealed_here
+                        st.setdefault("bad_new_files", set()).add(f.name)
+                else:
+                    # 「存量 vs 新增」分账：在写段/旧布局的坏行单列（对用户口径就是"新增"）
+                    st["bad_tmp_lines"] = st.get("bad_tmp_lines", 0) + (bad - bad_sealed_here)
+                    st["bad_tmp_files"] = st.get("bad_tmp_files", 0) + 1
             if trunc and not tolerate_tail:
                 st["l2"].append("L2 已封口文件出现截断末行：%s（封口段必须完整）" % f.name)
+                st["l2_trunc_entries"] = st.get("l2_trunc_entries", 0) + 1
             if bad_sealed_here:
                 st["bad_sealed"].append("%s（%d 条坏行）" % (f.name, bad_sealed_here))
             if not is_seg and (bad or trunc):
@@ -240,6 +279,20 @@ def scan(root: Path, days: int) -> dict:
             st["l2"].append("L2 seq 不是 1..N 的排列（重复/跳号）：run=%s in %s（n=%d, uniq=%d%s）"
                             % (_k.split("|", 1)[1], "+".join(_acc["files"]), len(_xs), len(set(_xs)),
                                "，跨 %d 段已聚合" % len(_acc["files"]) if len(_acc["files"]) > 1 else ""))
+            st["l2_seq_entries"] = st.get("l2_seq_entries", 0) + 1
+            # seq 条目同样做存量/新增归属：**任一**参与段是老的 ⇒ 记存量（保守，不把老账算成新增）
+            _fn = st.get("file_new") or {}
+            _is_new = all(_fn.get(_n, False) for _n in _acc["files"])
+            if _is_new:
+                st["l2_seq_new"] = st.get("l2_seq_new", 0) + 1
+                st.setdefault("l2_seq_new_runs", set()).add(_k)
+            else:
+                st["l2_seq_old"] = st.get("l2_seq_old", 0) + 1
+                st.setdefault("l2_seq_old_runs", set()).add(_k)
+    # 🔴 截断必须**先记总数再截**（2026-10-23 修：原来直接 `[:20]` ⇒ 判据只报前 20 条、
+    #    一次"6 段坏行"其实有 32 段 725 条 ⇒ 读数骗人，和 DEF-20261017-01「别把上限当总数」同型）。
+    st["l1_total"] = len(st["l1"])
+    st["l2_total"] = len(st["l2"])
     st["l1"] = st["l1"][:20]
     st["l2"] = st["l2"][:20]
     return st
@@ -955,6 +1008,7 @@ def l10_immutability(root: Path, days: int = 3, st: dict = None) -> list:
     """
     st = st or scan(root, days)
     sealed, missing, changed, touched = 0, 0, [], []
+    missing_names = []
     for d in sorted([p for p in root.iterdir() if p.is_dir() and DAY_RE.fullmatch(p.name)],
                     key=lambda p: p.name, reverse=True)[: max(1, days)] if root.is_dir() else []:
         man = _seal_manifest(d.name, root)
@@ -967,6 +1021,7 @@ def l10_immutability(root: Path, days: int = 3, st: dict = None) -> list:
             ent = man.get(f.name)
             if not ent or "sha256" not in ent:
                 missing += 1
+                missing_names.append("%s/%s" % (d.name, f.name))
                 continue
             try:
                 sx = f.stat()
@@ -984,7 +1039,9 @@ def l10_immutability(root: Path, days: int = 3, st: dict = None) -> list:
     lv = l10_level(sealed, missing, changed)
     ln = ["L10 封口不可变性：窗口内已封口段 %d 个，有指纹 %d 个" % (sealed, sealed - missing)]
     if missing:
-        ln.append("L10 ✗ **有 %d 个已封口段没有指纹**（凭据缺失 ⇒ 无法证明未被改写；`日志.py seal --backfill` 只补缺失条目）" % missing)
+        ln.append("L10 ✗ **有 %d 个已封口段没有指纹**（凭据缺失 ⇒ 无法证明未被改写；`日志.py seal --backfill` 只补缺失条目）"
+                  % missing)
+        ln.append("L10 ✗ 点名（最多 5 个）：%s" % "、".join(missing_names[:5]))
     if changed:
         ln.append("L10 ✗ 已封口段被改写（硬链接会污染旧快照）——**只增不改**，补记要写新段：%s"
                   % "、".join(changed[:5]))
@@ -1008,16 +1065,61 @@ def run_checks(root: Path, days: int = 3, keep_days: int = 30, adopted=None, tmp
         res.append({"id": "L1", "verdict": "FAIL", "notes": ["L1 日志根不存在：%s" % root]})
     else:
         v = "FAIL" if st["l1"] else "PASS"
+        _l1n = list(st["l1"][:6])
+        # 🔴 读数口径（2026-10-23 生产模式现场验收后改**表达**，判据强度不变）：
+        #   ① 首行固定给「合计 / 存量 / 新增」三件事（与 L2 同口径，切点见 ACCIDENT_CUT）；
+        #   ② 明确写「不是坏行数」—— 合计是**判据条目数**（一条记录可贡献多条），别让人误读成 710 行坏数据；
+        #   ③ 术语统一成「新增（在写段 + 旧布局）」，不再单用内部黑话「在写/旧布局」。
+        _l1_old = st.get("l1_old", 0)
+        _l1_new = st.get("l1_new", 0)
+        _l1_line = ("L1 合计 %d 条不合规（**不是坏行数**：一条记录可贡献多条）"
+                    "｜存量 %d 条 / %d 段（已封口段）｜新增 %d 条 / %d 段（在写段 + 旧布局）"
+                    % (st.get("l1_total", 0), _l1_old, len(st.get("l1_old_files") or set()),
+                       _l1_new, len(st.get("l1_new_files") or set())))
+        _n_cross = len([rid for rid, ds in (st.get("run_days") or {}).items() if len(ds) > 1])
+        if _n_cross:
+            _l1_line += "｜另有 %d 条「同一 run 跨日目录」（不计入存量/新增分账）" % _n_cross
+        _l1n.insert(0, _l1_line)
+        if st.get("l1_total", 0) > len(_l1n) - 1:
+            _l1n.insert(1, "L1 下面只列前 6 条明细（合计 %d 条；分账切点 = mtime ≥ %s，按段文件归属）"
+                        % (st["l1_total"], ACCIDENT_CUT))
         res.append({"id": "L1", "verdict": v,
-                    "notes": st["l1"][:6] or ["L1 %d 个 run 文件 / %d 条记录 / %d 个 run：目录·文件名·必填字段·类型·ts·level 全合规"
-                                              % (st["files"], st["records"], st.get("n_runs", 0))]})
+                    "notes": _l1n if st["l1"] else
+                    ["L1 %d 个 run 文件 / %d 条记录 / %d 个 run：目录·文件名·必填字段·类型·ts·level 全合规"
+                     % (st["files"], st["records"], st.get("n_runs", 0))]})
     # 同一 run 不许跨日目录（分段后新增的更严判据；旧布局天然满足）
     cross = [rid for rid, ds in (st.get("run_days") or {}).items() if len(ds) > 1]
     if cross:
         st["l1"].append("L1 同一 run_id 出现在多个日目录：%s" % ", ".join(sorted(cross)[:5]))
     v = "FAIL" if st["l2"] else "PASS"
+    _l2n = list(st["l2"][:6])
+    # 🔴 读数必须给**总数 + 分账**（2026-10-23）：只列前 6 条会把"32 段 725 条坏行"报成"6 段"，
+    #    让人以为是小噪声。存量（已封口段）/ 新增（在写段+旧布局）分开报。
+    #    ⚠️ 再收一次口径（生产模式现场验收 2026-10-23）：
+    #      · 合计是**判据条目数**（坏行条目 + seq 排列条目），不是坏行数 —— 必须写明，否则会被读成"17108 条坏数据"；
+    #      · 术语对用户统一成「新增（在写段 + 旧布局）」，不再只写内部黑话；
+    #      · 判据强度一点没动：任一条目 ⇒ FAIL（存量也判红，老板 2026-10-23 选 A：不动存量、保留红）。
+    _l2_old = st.get("bad_sealed_lines", 0) - st.get("bad_new_lines", 0)          # 事故期存量（已封口段）
+    _l2_old_files = len(st.get("bad_sealed") or []) - len(st.get("bad_new_files") or set())
+    _l2_new = st.get("bad_new_lines", 0) + st.get("bad_tmp_lines", 0)             # 新增 = 新段 + 在写段/旧布局
+    _l2_new_files = len(st.get("bad_new_files") or set()) + st.get("bad_tmp_files", 0)
+    _l2_bad_entries = st.get("l2_bad_entries", 0)
+    _l2_seq = st.get("l2_seq_entries", 0)
+    _l2_seq_old = st.get("l2_seq_old", 0)
+    _l2_seq_new = st.get("l2_seq_new", 0)
+    _sum = ("L2 合计 %d 条判据条目（**不是坏行数**：坏行条目 %d + seq 排列条目 %d）"
+            "｜存量 %d 条坏行 / %d 段（已封口段）｜新增 %d 条坏行 / %d 段（在写段 + 旧布局）"
+            % (st.get("l2_total", 0), _l2_bad_entries, _l2_seq, _l2_old, _l2_old_files,
+               _l2_new, _l2_new_files))
+    if _l2n:
+        _l2n.insert(0, _sum)
+        _l2n.insert(1, "（分账切点 = mtime ≥ %s，按段文件归属；seq 排列条目 %d 个＝存量 %d / 新增 %d。"
+                       "判据强度未变：任一条目 ⇒ FAIL，存量也判红）"
+                    % (ACCIDENT_CUT, _l2_seq, _l2_seq_old, _l2_seq_new))
+        if st.get("l2_total", 0) > 6:
+            _l2n.insert(2, "（下面只列前 6 条明细；合计见上一行 %d 条）" % st["l2_total"])
     res.append({"id": "L2", "verdict": v,
-                "notes": st["l2"][:6] or ["L2 每个 run 的 seq 均为 1..N 排列；已封口段零坏行（只有 `.tmp`/旧布局活文件的末行可为截断）"]})
+                "notes": _l2n or ["L2 每个 run 的 seq 均为 1..N 排列；已封口段零坏行（只有 `.tmp`/旧布局活文件的末行可为截断）"]})
     # L3 覆盖：静态 FAIL / 动态 WARN
     static_bad = [r for r in adopted if not _bootstrap_ok(r)]
     # ⚠️ 必须是 set：写成 [] 时 dyn.add(...) 会抛 AttributeError，且被外层 except 静默吞掉
@@ -1244,6 +1346,23 @@ def self_test() -> int:
         _fixture(b4, bad_line=True)
         check("负例 L2 中间坏行必须红", verdict(run_checks(b4, adopted=[], with_runtime=False), "L2") == "FAIL")
 
+        # 🔴 读数锁（2026-10-23 生产模式现场验收后加）：L1/L2 的**首行**必须同时给出
+        #  「合计（判据条目数，不是坏行数）· 存量 · 新增」三件事 —— 否则又会退回
+        #  "✗ + 17108" 让人误读成"17108 条坏数据"，或退回只列前 6 条把 32 段报成 6 段。
+        _r_read = run_checks(b4, adopted=[], with_runtime=False)
+        _r_read_l1 = run_checks(b, adopted=[], with_runtime=False)     # `b` = 缺必填字段 ⇒ L1 红
+        _l1read = " ".join(n for r in _r_read_l1 if r["id"] == "L1" for n in r["notes"])
+        _l2read = " ".join(n for r in _r_read if r["id"] == "L2" for n in r["notes"])
+        check("L1 读数：首行必须有「合计 / 存量 / 新增」且写明不是坏行数",
+              ("L1 合计" in _l1read and "不是坏行数" in _l1read
+               and "存量" in _l1read and "新增" in _l1read), _l1read[:130])
+        check("L2 读数：首行必须有「合计 / 存量 / 新增」+ 坏行与 seq 条目的拆分（不是坏行数）",
+              ("L2 合计" in _l2read and "不是坏行数" in _l2read and "坏行条目" in _l2read
+               and "seq 排列条目" in _l2read and "存量" in _l2read and "新增" in _l2read
+               and "在写段 + 旧布局" in _l2read), _l2read[:170])
+        check("L2 读数：术语对用户统一成「新增（在写段 + 旧布局）」，不再只写内部黑话「在写/旧布局」",
+              "在写/旧布局" not in _l2read, _l2read[:170])
+
         # L3 负例：登记表里有未接入的脚本
         check("负例 L3 未接入脚本必须红",
               verdict(run_checks(g, adopted=["落地/不存在的脚本.py"], with_runtime=False), "L3a") == "FAIL")
@@ -1452,6 +1571,23 @@ def self_test() -> int:
               str([r["notes"][:2] for r in _r_nomf if r["id"] == "L10"])[:150])
         _mf.write_bytes(_mf_backup)
         check("正例 L10：指纹放回后恢复 PASS（红不是恒红）",
+              verdict(run_checks(segroot, days=1, adopted=[], with_runtime=False), "L10") == "PASS")
+        # 🔴 **定向负例**（2026-10-23，DEF-20261022-23 的判据自证）：台账**还在**（别的段有指纹），
+        #    只把其中**一个**段的条目删掉 ⇒ L10 必须 FAIL 且点名到那个文件。
+        #    这条比"整份台账移走"更贴近这次的真实事故形态（补录时被漏掉的就是个别条目）。
+        _mf_obj = json.loads(_mf_backup.decode("utf-8"))
+        _victim = _seal_rows[1].name
+        _mf_obj["sealed"].pop(_victim, None)
+        _mf.write_text(json.dumps(_mf_obj, ensure_ascii=False), encoding="utf-8")
+        _r_one = run_checks(segroot, days=1, adopted=[], with_runtime=False)
+        check("负例 L10：台账在、只缺**一条**条目 ⇒ 必须 FAIL（补录会漏的正是这一条）",
+              verdict(_r_one, "L10") == "FAIL",
+              str([r["notes"][:2] for r in _r_one if r["id"] == "L10"])[:160])
+        check("负例 L10：且必须**点名到那个段**（人一眼能去补）",
+              any(_victim in n for r in _r_one if r["id"] == "L10" for n in r["notes"]),
+              str([r["notes"][:3] for r in _r_one if r["id"] == "L10"])[:200])
+        _mf.write_bytes(_mf_backup)
+        check("正例 L10：条目补回后恢复 PASS（红不是恒红）",
               verdict(run_checks(segroot, days=1, adopted=[], with_runtime=False), "L10") == "PASS")
         # 🔴 2026-10-19 修（本轮的真假红）：**run 跨两个段**是合法形态（段在 run 中途滚）
         #     ⇒ L2 必须按 (日,run) 聚合判；逐文件判会报"跳号"。实测现场：

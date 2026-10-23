@@ -300,7 +300,10 @@ ENV_SEG_MB = "ADATA_LOG_SEG_MB"
 ENV_SEAL_AGE = "ADATA_LOG_SEAL_AGE"
 SEAL_DIRNAME = "_seal"
 MERGE_DIRNAME = "_merge"          # 合并中转站（claim 过来的小段在这下面，**不参与**日目录扫描）
-SEG_NAME_RE = re.compile(r"^seg-(?P<key>.+)-(?P<seq>\d{%d})\.jsonl(\.tmp)?$" % SEG_SEQ_WIDTH)
+# ⚠️ seq 段宽 `\d{4,}`（**下界，不是定长**）：`%04d` 在 seq ≥ 10000 时自然变成 5 位，
+#    原先写死 `\d{4}` ⇒ 那一天的段名**不算段**（list_segments 看不见 ⇒ 永不封口/永不压缩，
+#    L1 还会报「文件名不合契约」）。2026-10-23 实测单日已到 5427 ⇒ 几天内就会撞上。
+SEG_NAME_RE = re.compile(r"^seg-(?P<key>.+)-(?P<seq>\d{4,})\.jsonl(\.tmp)?$")
 SEG_WRITER_SEP = "~"              # 在写段名里「目标键 ~ 写者标识」的分隔符（合并时剥掉后半截）
 MAX_LINE_BYTES = 64 * 1024        # 单条记录上限（守卫：超大记录换成合法 JSON 的说明记录）
 KEEP_SEALED = 6                   # 同一(天,键)最多留几个已封口段；超了就把它们压成一个（否则一天几百个）
@@ -310,6 +313,11 @@ ENV_SWEEP_N = "ADATA_LOG_SWEEP_N"      # 在写段 ≥ 这个数 ⇒ 不等节�
 DEFAULT_SWEEP_N = 8
 ENV_SWEEP_MIN_AGE = "ADATA_LOG_SWEEP_MIN_AGE"   # 「段数触发」那一轮的**最小年龄**（比默认封口年龄短；见 maybe_sweep）
 DEFAULT_SWEEP_MIN_AGE = 20.0
+ENV_MANIFEST_RETRIES = "ADATA_LOG_MANIFEST_RETRIES"   # 清单写入的重试次数（见 _seal_write_manifest）
+DEFAULT_MANIFEST_RETRIES = 12                        # 12 次 × 退避 ≈ 2.3s（封口不是延迟敏感路径，宁可多等）
+MANIFEST_RETRY_SLEEP = 0.03                          # 退避基数（秒）：第 i 次重试等 i*它
+MAX_SEQ_PROBE = 64                                   # 封口段挑名字时的「排他创建」最多试几个 seq
+STALE_PART_AGE = 600.0                               # 中转站里超过它秒还没被 replace 的 `.part` = 崩溃残留
 
 
 def _rand_tag(n: int = 4) -> str:
@@ -519,17 +527,41 @@ class _SegmentHandler(logging.Handler):
         self.encoding = encoding
         self.path = None
         self.fh = None
+        self._reg_key = None
+        self.refused_duplicate = False
         self._open()
 
     def _open(self) -> None:
-        old, self.fh = self.fh, None
+        old, old_key = self.fh, self._reg_key
+        self.fh, self._reg_key = None, None
         try:
             p = pick_segment(self.day_dir, self.key, self.max_bytes)
+            rk = os.path.normcase(os.path.abspath(str(p)))
+            # 🔴 **本进程「一段一写句柄」断言**（2026-10-23，DEF-20261017-05）：
+            #    同一进程里若出现第二个 handler 指到同一个段文件（= setup() 被两条路径各建一次 /
+            #    logger 上挂了两个同类 handler），两个 fd 各自 O_APPEND 追加 ⇒ 每条记录写两遍
+            #    （`seq` 由 `_Run.seq` 分配一次 ⇒ 磁盘上是 `1,1,2,2…`，`(run_id,seq)` 全重复）。
+            #    这是结构性防呆：**第二个句柄直接不写**，而不是"换个段继续写"（换段仍会让 L2 重复）。
+            if _SEG_DUP_GUARD and rk in _OPEN_SEG_PATHS and _OPEN_SEG_PATHS[rk] is not self:
+                global _DUP_SEG_REFUSED
+                _DUP_SEG_REFUSED += 1
+                self.refused_duplicate = True
+                self.path = None
+                if old is not None:
+                    try:
+                        old.close()
+                    except Exception:                            # noqa: BLE001
+                        pass
+                return
             # 裸 fd + O_APPEND：一次 `os.write` 写整行（单写者，不存在并发穿插）。
             fd = os.open(str(p), os.O_APPEND | os.O_CREAT | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o644)
             self.path, self.fh = p, fd
+            _OPEN_SEG_PATHS[rk] = self
+            self._reg_key = rk
         except Exception:                                        # noqa: BLE001 -- fail-open
             return
+        if old_key is not None and _OPEN_SEG_PATHS.get(old_key) is self:
+            _OPEN_SEG_PATHS.pop(old_key, None)
         if old is not None:
             try:
                 old.close()
@@ -548,6 +580,8 @@ class _SegmentHandler(logging.Handler):
 
     def emit(self, record) -> None:                              # noqa: D102
         try:
+            if self.refused_duplicate:
+                return                                           # 结构性守卫：重复句柄一条都不写
             if not self._identity_ok():
                 self._open()                                     # 被封口/被移走 ⇒ 换段，绝不追加
                 if self.fh is None or not self._identity_ok():
@@ -572,7 +606,52 @@ class _SegmentHandler(logging.Handler):
         except Exception:                                        # noqa: BLE001
             pass
         self.fh = None
+        if self._reg_key is not None and _OPEN_SEG_PATHS.get(self._reg_key) is self:
+            _OPEN_SEG_PATHS.pop(self._reg_key, None)
+        self._reg_key = None
         super().close()
+
+
+# 🔴 写侧结构守卫的状态（2026-10-23，DEF-20261017-05）：
+# `_OPEN_SEG_PATHS`：本进程**持有写句柄**的段路径（一个路径只许一个句柄 ⇒ 不可能双写同一文件）；
+# `_SEG_DUP_GUARD`：只给自检用（变异自证时置 False 复现"去掉守卫就红"），**没有环境变量开关** ——
+#   生产侧不存在"关掉守卫"的入口（放宽写侧护栏要走老板拍板，不由开关决定）。
+_OPEN_SEG_PATHS = {}
+_SEG_DUP_GUARD = True
+_DUP_SEG_REFUSED = 0          # 被"本进程重复建段"守卫拒掉的句柄数
+_DUP_HANDLER_REJECTED = 0     # 被"一 logger 只挂一个文件 sink"守卫拒掉的 handler 数
+_RUN_REFUSED = 0              # 同进程重复 _make_run 被拒（复用现有 run）的次数
+
+
+def _bind_file_handler(run, handler):
+    """把一个**文件 sink** 绑到 run 的 logger 上：**一 run 只许一个**（第二条结构性守卫）。
+
+    为什么（DEF-20261017-05 的直接成因）：`logging.getLogger(name)` 是**按名字全局唯一**的；
+    只要同一条路径让 `setup()` 建了第二个 `_SegmentHandler`（模块被导入两次 / 重置后又建一次 /
+    直接把 handler 挂上去），这个 logger 上就有两个 fd 指到**同一个段**（同进程 ⇒ 同 WRITER_TAG）
+    ⇒ 每条记录写两遍、`seq` 只分配一次 ⇒ 磁盘上是 `1,1,2,2…`，`(run_id,seq)` 全重复。
+    这里的语义是 **fail-closed（对重复的那一个）**：保留已绑的那个，把新来的关掉并计数。
+    """
+    global _DUP_HANDLER_REJECTED
+    if handler is None:
+        return None
+    lg = run.logger
+    for h in list(getattr(lg, "handlers", []) or []):
+        if h is handler:
+            return h
+        if isinstance(h, (_SegmentHandler,)) or getattr(h, "_adata_file_sink", False):
+            try:
+                handler.close()
+            except Exception:                                    # noqa: BLE001
+                pass
+            _DUP_HANDLER_REJECTED += 1
+            return h
+    lg.addHandler(handler)
+    try:
+        handler._adata_file_sink = True
+    except Exception:                                            # noqa: BLE001
+        pass
+    return handler
 
 
 def _stage_dir(d) -> Path:
@@ -635,32 +714,143 @@ def _read_run_lines(p, out):
     return rows
 
 
+def _manifest_seq_hi(day: str, key: str) -> int:
+    """台账里该(天,键)的**已用过的最大 seq**（只增不减的高水位）；读不出来 ⇒ 0。
+
+    为什么需要它（2026-10-23 实测的残留竞态）：段名原本只从**盘上**推（`_next_seq`），
+    可是压缩会把旧段删掉/挪走 ⇒ 那个 seq 又"空出来"了 ⇒ 另一个 sealer 复用同名段，
+    写进**不同内容** ⇒ 台账里留着上一份内容的指纹 ⇒ L10 判「封口后被改」（或反过来"没指纹"）。
+    名字一旦用过就不再复用（高水位只增），这一类竞态从结构上消失。
+    """
+    cur, err = _manifest_read(_seal_manifest_path(day))
+    if err or not isinstance(cur, dict):
+        return 0
+    seq = cur.get("seq") or {}
+    try:
+        return int(seq.get(key) or 0)
+    except Exception:                                            # noqa: BLE001
+        return 0
+
+
 def _next_seq(d, key: str) -> int:
-    segs = list_segments(d, key)                                 # 该键下已存在的最大序号 + 1
-    return (max(s[0] for s in segs) + 1) if segs else 1
+    segs = list_segments(d, key)                                 # 盘上该键的最大序号
+    disk = (max(s[0] for s in segs) + 1) if segs else 1
+    return max(disk, _manifest_seq_hi(Path(d).name, key) + 1)     # 再与台账高水位取大（**不复用名字**）
+
+
+def _create_part(stage: Path, stem: str, final=None):
+    r"""**排他**建 `.part`：同一个 `.part` 名只许一个进程写（2026-10-23 修，见下）。
+
+    返回 `(part_path, fd)`；名字已被别人占（`final` 给定时：已有同名封口段也算占）⇒ 返回 `None`
+    （调用方换下一个 seq）。
+
+    🔴 为什么必须是排他创建（DEF-20261022-23 / DEF-20261017-05 的共同根因）：
+      原写法 `open(part, "wb")` 是**互斥缺失**的 —— 两个 sealer 各自算 `_next_seq` 拿到同一个 seq，
+      于是一起往**同一个 `.part`** 里做带缓冲的写（各自一份文件指针、各自 flush）⇒
+      ① 字节互相覆盖 ⇒ 段里出现「前半截是 A 的记录、后半截是 B 的」**粘连坏行**（L2 红）；
+      ② 后写者的缓冲越写越靠后 ⇒ 前面已写好的记录被二次追加 **重复**（L2 seq 重复）；
+      ③ 谁先 rename 走谁赢，输的那一方剩下半截 `.part` 烂在 `_merge/<day>/` 里
+         （实测残留：10-20 八个、10-21 七个、10-22 五个），它的 `os.replace` 又因为
+         **文件还开着**而抛 WinError 32 ⇒ 段没封成、清单里只剩一条 `{"error": "找不到文件"}`。
+      排他创建把「同名封口段」变成**单一写者**，上面三条一起消失；`.part` 残留只会来自崩溃，
+      且能被下一个人按 `STALE_PART_AGE` 清理。
+    """
+    part = stage / (stem + ".jsonl.part")
+    if final is not None and final.exists():                     # 已有同名封口段 ⇒ 绝不覆盖（L10）
+        return None
+    try:
+        fd = os.open(str(part), os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o644)
+        return part, fd
+    except FileExistsError:
+        pass
+    except Exception:                                            # noqa: BLE001
+        return None
+    # 已存在：崩溃残留（够老 ⇒ 试着清掉，删得掉下一轮就能用；删不掉说明还有人在写）
+    try:
+        st = part.stat()
+        if (time.time() - st.st_mtime) > STALE_PART_AGE:
+            os.unlink(str(part))
+    except Exception:                                            # noqa: BLE001
+        pass
+    return None
 
 
 def _write_sealed(d, key: str, blocks, order, seq0: int, max_bytes: int, out) -> list:
-    """把「按 run 分好组的原始行」写成若干封口段：**一个 run 的记录整块落在同一个段里**。"""
+    """把「按 run 分好组的原始行」写成若干封口段：**一个 run 的记录整块落在同一个段里**。
+
+    ⚠️ 每个段名都是**排他创建**的（见 `_create_part`）：并发 sealer 不会写进同一个 `.part`。
+    名字被占/已有同名封口段 ⇒ 顺延到下一个 seq（最多试 `MAX_SEQ_PROBE` 个）；都不行 ⇒ 抛错，
+    由 `_merge_inputs` 记进 `errors` 并**保留输入段**（宁可没封口，也绝不丢记录）。
+    """
     d = Path(d)
     names, buf, buf_bytes, buf_runs, seq = [], [], 0, 0, seq0
+    hi = [seq0 - 1]                                              # 本批**用过的最大 seq**（回传给台账做高水位）
+
     def flush():
         nonlocal buf, buf_bytes, buf_runs, seq
         if not buf:
             return
-        stem = "%s%s-%0*d" % (SEG_PREFIX, key, SEG_SEQ_WIDTH, seq)
         stage = _stage_dir(d)                                    # .part 落在中转站（日目录里不出现半成品 ⇒ L1 不假红）
         stage.mkdir(parents=True, exist_ok=True)
-        part = stage / (stem + ".jsonl.part")                     # 先落 .part，fsync 后原子改名 ⇒ 只出完整段
-        with open(str(part), "wb") as fh:
-            fh.write(b"\n".join(buf) + b"\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        final = d / (stem + ".jsonl")
-        os.replace(str(part), str(final))                        # 封口 = 这个名字一出现就再不改
-        names.append(final.name)
-        out["records"] += len(buf)
-        seq += 1
+        payload = b"\n".join(buf) + b"\n"
+        got = None
+        part = None
+        for _probe in range(MAX_SEQ_PROBE):
+            if part is None:
+                # 先拿一个**排他**的 `.part`（名字唯一 ⇒ 不可能两个进程写同一份缓冲）
+                made = _create_part(stage, "%s%s-%0*d" % (SEG_PREFIX, key, SEG_SEQ_WIDTH, seq), None)
+                if made is None:
+                    seq += 1
+                    continue
+                part, fd = made
+                try:
+                    with os.fdopen(fd, "wb") as fh:
+                        fh.write(payload)
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                except Exception:
+                    try:
+                        os.unlink(str(part))
+                    except Exception:                           # noqa: BLE001
+                        pass
+                    raise
+            stem = "%s%s-%0*d" % (SEG_PREFIX, key, SEG_SEQ_WIDTH, seq)
+            final = d / (stem + ".jsonl")
+            try:
+                # 🔴 封口名字用**硬链接**落定：`link()` 在目标已存在时原子失败（FileExistsError），
+                #    不像 `os.replace` 那样会**盖掉别人刚封好的同名段**（2026-10-23 实测：
+                #    「检查 final 不存在 → 写 .part → replace」之间有窗口，并发下真把已封口段换掉了，
+                #    L10 于是判「封口后被改」）。这里一个原子动作既"占名"又"发布"。
+                os.link(str(part), str(final))
+            except FileExistsError:
+                seq += 1                                         # 名字被别人占了 ⇒ 换下一个（绝不覆盖）
+                continue
+            except OSError:
+                # 文件系统不支持硬链接 ⇒ 退回「先查后 rename」（有窗口，但只是降级路径）
+                if final.exists():
+                    seq += 1
+                    continue
+                os.replace(str(part), str(final))
+                part = None
+            try:
+                if part is not None:
+                    os.unlink(str(part))                         # 链接成了 ⇒ 中转站的 .part 可以走了
+            except Exception:                                    # noqa: BLE001
+                pass
+            part = None
+            names.append(final.name)
+            out["records"] += len(buf)
+            hi[0] = max(hi[0], seq)
+            seq += 1
+            got = final.name
+            break
+        if got is None:
+            if part is not None:
+                try:
+                    os.unlink(str(part))
+                except Exception:                                # noqa: BLE001
+                    pass
+            raise RuntimeError("封口段挑不到可用名字（试了 %d 个 seq，键 %s）" % (MAX_SEQ_PROBE, key))
         buf, buf_bytes, buf_runs = [], 0, 0
     for rid in order:
         block = blocks[rid]
@@ -672,7 +862,7 @@ def _write_sealed(d, key: str, blocks, order, seq0: int, max_bytes: int, out) ->
         buf_bytes += need
         buf_runs += 1
     flush()
-    return names
+    return names, hi[0]
 
 
 def _merge_inputs(d, key: str, files, max_bytes: int, out, dry: bool = False) -> list:
@@ -704,7 +894,21 @@ def _merge_inputs(d, key: str, files, max_bytes: int, out, dry: bool = False) ->
     if dry:
         out["dry"] = out.get("dry", 0) + len(usable)
         return []
-    names = _write_sealed(d, key, blocks, order, _next_seq(d, key), max_bytes, out)
+    try:
+        names, seq_hi = _write_sealed(d, key, blocks, order, _next_seq(d, key), max_bytes, out)
+    except Exception as e:                                       # noqa: BLE001
+        # 段没写出来 ⇒ **输入段一个都不删**（宁可留在中转站等下一轮，也绝不丢记录）
+        out.setdefault("errors", []).append({"file": "%d 个输入段" % len(usable),
+                                             "err": ("封口段写失败：" + type(e).__name__ + ": " + str(e))[:160]})
+        return []
+    # 🔴 封口即记指纹（2026-10-23 修 DEF-20261022-23）：**封口与指纹之间本来隔着整轮合并**，
+    #    进程在这中间死掉 / 清单写入被并发挡住 ⇒ 段在盘上、指纹没有 ⇒ L10 判红（且 backfill 补完又长回）。
+    #    现在写完一个批量就立刻补一次。
+    #    ⚠️ 这里用 `only_missing=False`：**刚发布**的段名由这里认定指纹。backfill / 复核路径才用
+    #       `only_missing=True`（不许覆盖）。
+    #    同时把 `seq_hi`（名字高水位）记进台账 ⇒ 段名**永不复用**（见 `_manifest_seq_hi` 的说明）。
+    if names:
+        _manifest_note(out, _seal_write_manifest(d, names, only_missing=False, seq_hi={key: seq_hi}))
     # 输入段：合并成功后**删掉**（删不掉不是静默：报进 undeleted，并尽力挪到 _stage/_undel/）
     for p in usable:
         try:
@@ -721,10 +925,57 @@ def _merge_inputs(d, key: str, files, max_bytes: int, out, dry: bool = False) ->
     return names
 
 
+def _manifest_note(out: dict, w: dict) -> None:
+    """把清单写入的结果记进 `out`（**写失败不许静默**：这是 L10 唯一凭据的来源）。"""
+    if not isinstance(out, dict) or not isinstance(w, dict):
+        return
+    if w.get("lost"):
+        out.setdefault("manifest_lost", []).extend(w["lost"])
+    if w.get("error"):
+        out.setdefault("manifest_errors", []).append(str(w["error"])[:300])
+    if w.get("restored"):
+        out.setdefault("manifest_restored", []).extend(w["restored"])
+    if w.get("gone"):
+        out.setdefault("manifest_gone", []).extend(w["gone"])
+
+
+def _compact_lock(d):
+    """压缩的**单写者闸门**：`_merge/<day>/_compact.lock`（`O_EXCL` 创建，原子）。
+
+    为什么改成"闸门"而不是"把段 rename 走"（2026-10-23 实测）：
+      · rename 走的那些段会**短暂从日目录消失** ⇒ 别的进程算指纹时看到"文件不在" ⇒ 台账里没条目 ⇒ L10 判红；
+      · 同一批段被两个压缩者同时读 ⇒ 各写一份新段 ⇒ 同一 `(run_id,seq)` 出现两份（L2 重复，DEF-20261017-05）。
+    现在：谁抢到 lock 谁压，抢不到的**直接跳过**（压缩只是优化，不压不影响正确性）；
+    段在压缩期间始终待在日目录里，指纹视图不会出现"凭空消失"。
+    """
+    stage = _stage_dir(d)
+    try:
+        stage.mkdir(parents=True, exist_ok=True)
+    except Exception:                                            # noqa: BLE001
+        return None, None
+    lock = stage / "_compact.lock"
+    for _ in range(3):
+        try:
+            fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o644)
+            return fd, lock
+        except FileExistsError:
+            try:
+                if (time.time() - lock.stat().st_mtime) > STALE_PART_AGE:
+                    os.unlink(str(lock))                         # 崩溃残留 ⇒ 清掉再来
+                    continue
+            except Exception:                                    # noqa: BLE001
+                pass
+            return None, lock
+        except Exception:                                        # noqa: BLE001
+            return None, lock
+    return None, lock
+
+
 def _compact(d, out, keep: int = KEEP_SEALED, max_bytes: int = None, dry: bool = False) -> list:
-    """同一(天,键)的已封口段多于 `keep` ⇒ 压成一个新段（新文件 + 删旧 + 指纹同步）。
+    """同一(天,键)的已封口段多于 `keep` ⇒ 压成一个新段（新文件 + 旧段删掉 + 指纹同步）。
 
     ⚠️ **不是原地改写**：老段一个字节都不动，只是被「新段 + 删除」取代（老快照硬链接的内容不受影响）。
+    🔒 并发：靠 `_compact_lock` 的 `O_EXCL` 闸门做单写者（抢不到就跳过这一轮）。
     """
     d = Path(d)
     mb = max_bytes or int(_seg_mb() * 1024 * 1024)
@@ -735,21 +986,52 @@ def _compact(d, out, keep: int = KEEP_SEALED, max_bytes: int = None, dry: bool =
         m = SEG_NAME_RE.match(p.name)
         if m:
             keys.add(target_key(m.group("key")))
-    dropped, made = [], []
-    for key in sorted(keys):
-        sealed = [p for _s, p, is_tmp in list_segments(d, key) if not is_tmp]
-        if len(sealed) <= keep:
-            continue
-        if dry:
-            out["compact_dry"] = out.get("compact_dry", 0) + len(sealed)
-            continue
-        before = list(out["sealed"])
-        names = _merge_inputs(d, key, sealed, mb, out)
-        dropped += [p.name for p in sealed]
-        made += names
-        out["sealed"] = before + names
+    if not keys:
+        return []
+    if dry:
+        for key in sorted(keys):
+            n = len([p for _s, p, t in list_segments(d, key) if not t])
+            if n > keep:
+                out["compact_dry"] = out.get("compact_dry", 0) + n
+        return []
+    fd, lock = _compact_lock(d)
+    if fd is None:
+        out["compact_skipped"] = out.get("compact_skipped", 0) + 1
+        return []
+    dropped, made, dropped_sha = [], [], {}
+    try:
+        for key in sorted(keys):
+            sealed = [p for _s, p, is_tmp in list_segments(d, key) if not is_tmp]
+            if len(sealed) <= keep:
+                continue
+            # 先记下"我这一份的指纹"：摘台账时**按 (名字, sha256) 精确匹配**，不许误摘同名的新段
+            # （2026-10-23 实测残留竞态：旧视图的一次 `drop` 会把**新指纹**摘掉）。
+            for p in sealed:
+                try:
+                    dropped_sha[p.name] = _sha256_file(p)
+                except Exception:                            # noqa: BLE001
+                    pass
+            before = list(out["sealed"])
+            names = _merge_inputs(d, key, sealed, mb, out)   # 读不了/有坏行的段会被跳过并**原地留下**
+            sur = {p.name for p in sealed if p.exists()}     # 还活着的 = 没被吃掉的（不许摘指纹）
+            dropped += [n for n in dropped_sha if n not in sur]
+            for n in list(dropped_sha):
+                if n in sur:
+                    dropped_sha.pop(n, None)
+            made += names
+            out["sealed"] = before + names
+    finally:
+        try:
+            os.close(fd)
+        except Exception:                                        # noqa: BLE001
+            pass
+        try:
+            os.unlink(str(lock))
+        except Exception:                                        # noqa: BLE001
+            pass
     out["compacted"] = len(dropped)
     out["compacted_dropped"] = dropped
+    out["compacted_dropped_sha"] = dropped_sha
     return made
 
 
@@ -780,7 +1062,9 @@ def seal_day(d, max_age: float = None, dry: bool = False, own_key=None) -> dict:
         if not dry:
             _compact(d, out, dry=dry)
             if out.get("compacted_dropped"):                     # 压缩也要同步指纹（否则留悬挂条目）
-                _seal_write_manifest(d, out["sealed"], drop=out["compacted_dropped"])
+                _manifest_note(out, _seal_write_manifest(d, out["sealed"], drop=out["compacted_dropped"],
+                                                         only_missing=True,
+                                                         drop_sha=out.get("compacted_dropped_sha")))
         return out
     groups = {}
     stage = _stage_dir(d)
@@ -792,10 +1076,17 @@ def seal_day(d, max_age: float = None, dry: bool = False, own_key=None) -> dict:
     for key in sorted(groups):
         out["sealed"] += _merge_inputs(d, key, sorted(groups[key]), mb, out, dry=dry)
     if not dry:
-        _seal_write_manifest(d, out["sealed"], drop=out.get("compacted_dropped") or [])
+        # `only_missing=True`：段在 `_merge_inputs` 里就已经记过指纹了，这里只做"漏了的再补一次"
+        # （绝不重算/覆盖已有指纹 —— 那是 backfill 的 `--force` 语义，不是封口路径的语义）。
+        _manifest_note(out, _seal_write_manifest(d, out["sealed"],
+                                                 drop=out.get("compacted_dropped") or [],
+                                                 only_missing=True,
+                                                 drop_sha=out.get("compacted_dropped_sha")))
         _compact(d, out, dry=dry)
         if out.get("compacted_dropped"):
-            _seal_write_manifest(d, out["sealed"], drop=out["compacted_dropped"])
+            _manifest_note(out, _seal_write_manifest(d, out["sealed"],
+                                                     drop=out["compacted_dropped"], only_missing=True,
+                                                     drop_sha=out.get("compacted_dropped_sha")))
     return out
 
 
@@ -814,7 +1105,42 @@ def _sha256_file(p, chunk: int = 1 << 20) -> str:
     return h.hexdigest()
 
 
-def _seal_write_manifest(d, names, drop=None, only_missing: bool = False, force: bool = False) -> dict:
+def _manifest_retries() -> int:
+    """清单写入的重试次数：`ADATA_LOG_MANIFEST_RETRIES`（非法回落 8；最少 1）。"""
+    try:
+        v = int(str(os.environ.get(ENV_MANIFEST_RETRIES, "") or DEFAULT_MANIFEST_RETRIES).strip())
+        return max(1, v)
+    except Exception:                                            # noqa: BLE001
+        return DEFAULT_MANIFEST_RETRIES
+
+
+def _manifest_read(mf: Path):
+    """读指纹台账：返回 `(dict, err)`。**「文件不存在」与「读失败」必须分开**。
+
+    为什么（2026-10-23）：原写法 `except: pass` 把任何读失败都当成"空台账"往下走 ⇒
+    一次瞬时读失败（另一个进程正在 `os.replace` 它）就会写出一份**只有本次条目**的新台账，
+    把历史指纹整片洗掉。现在：不存在 ⇒ 空（正常首写）；读失败/坏 JSON ⇒ **返回错误、拒绝写**
+    （宁可这次不记（L10 会红、可见），也不许抹掉已有凭据）。
+    """
+    try:
+        raw = mf.read_bytes()
+    except FileNotFoundError:
+        return {"day": mf.stem, "sealed": {}}, None
+    except Exception as e:                                       # noqa: BLE001
+        return None, "读台账失败 %s: %s" % (type(e).__name__, str(e)[:110])
+    try:
+        cur = json.loads(raw.decode("utf-8", "replace"))
+    except Exception as e:                                       # noqa: BLE001
+        return None, "台账 JSON 坏了（拒绝覆盖）：%s" % (str(e)[:110],)
+    if not isinstance(cur, dict):
+        return None, "台账顶层不是对象（拒绝覆盖）"
+    if not isinstance(cur.get("sealed"), dict):
+        cur["sealed"] = {}
+    return cur, None
+
+
+def _seal_write_manifest(d, names, drop=None, only_missing: bool = False, force: bool = False,
+                         seq_hi=None, drop_sha=None) -> dict:
     """把刚封口的段记进指纹台账（读-合并-写，原子替换）；`drop` = 被合并取代的老段（摘掉其指纹）。
 
     🔴 **`only_missing=True`（`seal --backfill` 用它，2026-10-17 独立验收 ① 后的收严）**：
@@ -822,49 +1148,154 @@ def _seal_write_manifest(d, names, drop=None, only_missing: bool = False, force:
     为什么必须这样：指纹是「段未被改写」的**唯一凭据**；旧口径下 `--backfill` 无条件覆盖 ⇒
     一条 `追加一行 → backfill` 的命令序列就能把「已改写的段」洗成绿的（实测 sha 302dbfa5→234b122c 后仍 rc=0）。
     要覆盖只能显式 `force=True`（CLI 侧 `--force`），且**打显式警告**（不许静默）。
-    返回 `{"written": [...], "refused": [{"name", "was", "now"}], "filled": [...]}`。
+
+    🔴 **2026-10-23 收严（DEF-20261022-23 的根因修法）** —— 三个都必须有，缺一条就会"补完又长回"：
+      ① **只增不减**：合并时以读到的快照为底，`drop` 之外**一条都不许消失**；发现被弄丢 ⇒ 立刻补回并报 `restored`；
+      ② **原子替换 + 重试**：Windows 上 `os.replace` 会被「另一个进程正开着读」挡住（实测 WinError 32），
+         而**并发 sealer 自己就在互相读这份台账** ⇒ 必须重试；旧写法 `except: pass` 把它变成**静默漏写**
+         （函数还返回"written" ⇒ 调用方以为记上了）；
+      ③ **写后校验**：重读台账确认本次条目都在；不在（被别人的旧快照覆盖 = 丢更新）⇒ 重来一轮。
+         实测两进程各写一条、20 轮里就有 1 轮丢；把竞态窗口放大后 8/8 丢。
+      另外 `.tmp` 名字带上 pid+随机（原来所有写方共用 `<台账>.json.tmp`，并发时互相覆盖/抢 rename）。
+
+    返回 `{"written", "refused", "filled", "restored", "lost", "error", "attempts"}`；
+    `lost` 非空 = **没记上**（调用方必须让它可见，不许当成功）。
     """
     d = Path(d)
-    out = {"written": [], "refused": [], "filled": []}
-    if not names and not drop:
+    names = [str(n) for n in (names or []) if n]
+    drop = [str(n) for n in (drop or []) if n]
+    out = {"written": [], "refused": [], "filled": [], "restored": [], "lost": [], "gone": [],
+           "error": "", "attempts": 0}
+    if not names and not drop and not seq_hi:
         return out
     mf = _seal_manifest_path(d.name)
-    cur = {"day": d.name, "sealed": {}}
     try:
-        cur.update(json.loads(mf.read_text(encoding="utf-8")))
+        on_disk = {p.name for p in d.iterdir() if p.is_file()}
     except Exception:                                            # noqa: BLE001
-        pass
-    sealed = cur.get("sealed") or {}
-    for n in (drop or []):
-        sealed.pop(n, None)                                      # 老段已被合并取代 ⇒ 指纹同步摘掉
-    for n in names:
-        p = d / n
-        try:
-            st = p.stat()
-            now_sha = _sha256_file(p)
-        except Exception as e:                                   # noqa: BLE001
-            sealed[n] = {"error": str(e)[:120]}
-            out["written"].append(n)
+        on_disk = set()
+    fp = {}                                                      # 名字 -> (size, mtime, sha256)；重试不重算 sha
+    tries = _manifest_retries()
+    last_err = ""
+    for attempt in range(1, tries + 1):
+        out["attempts"] = attempt
+        cur, rd_err = _manifest_read(mf)
+        if rd_err:
+            last_err = rd_err
+            time.sleep(MANIFEST_RETRY_SLEEP * attempt)
             continue
-        old = sealed.get(n) or {}
-        if only_missing and not force and old.get("sha256") and old.get("sha256") != now_sha:
-            out["refused"].append({"name": n, "was": old.get("sha256", "")[:12],
-                                   "now": now_sha[:12]})
-            continue                                             # **拒绝覆盖**：内容变了 ⇒ 保留旧指纹（判据会红）
-        filled = not old.get("sha256")
-        sealed[n] = {"size": st.st_size, "mtime": round(st.st_mtime, 3), "sha256": now_sha}
-        out["written"].append(n)
-        if filled:
-            out["filled"].append(n)
-    cur["sealed"] = sealed
-    cur["updated"] = _iso(time.time())
-    try:
-        mf.parent.mkdir(parents=True, exist_ok=True)
-        tmp = mf.with_name(mf.name + ".tmp")
-        tmp.write_text(json.dumps(cur, ensure_ascii=False, indent=1, sort_keys=True), encoding="utf-8")
-        os.replace(str(tmp), str(mf))
-    except Exception:                                            # noqa: BLE001 -- fail-open
-        pass
+        before = dict(cur.get("sealed") or {})
+        sealed = dict(before)
+        # ⚠️ `drop` 只摘**现在真的不在盘上**的条目：段名可能已被并发压缩回收后又被重新发布
+        #    （新内容 + 新指纹），这时按旧视图 drop 会把**新指纹**摘掉 ⇒ 文件在盘上却是"无指纹"。
+        #    再加一道精确匹配：给了该名字的 sha256（压缩方自己算的）⇒ 只有台账里**同一份内容**
+        #    才允许摘；已被重新发布（sha 变了）⇒ 不摘。
+        drop_now = []
+        for n in drop:
+            if n in on_disk:
+                continue
+            want = (drop_sha or {}).get(n)
+            have = (sealed.get(n) or {}).get("sha256")
+            if want and have and have != want:
+                continue                                         # 这是**新发布的那一份**的指纹，不许摘
+            drop_now.append(n)
+        for n in drop_now:
+            sealed.pop(n, None)                                  # 老段已被合并取代 ⇒ 指纹同步摘掉
+        for n in names:
+            p = d / n
+            if n not in fp:
+                try:
+                    st = p.stat()
+                except Exception as e:                           # noqa: BLE001
+                    # 段**已经不在**了（被并发压缩取代 ⇒ 内容在更新的段里）。
+                    # ⚠️ 这种"没有文件的条目"**不写进台账**：写了只会攒成悬挂的 `{"error": ...}`
+                    #    （现网实测一天 170 条，全是并发压缩留下的噪声）。有指纹的老条目也绝不降级成 error。
+                    fp[n] = None
+                    out["gone"].append(n)
+                    old_e = sealed.get(n) or {}
+                    if old_e.get("sha256"):
+                        sealed[n] = {**old_e, "stat_error": str(e)[:110]}
+                    continue
+                try:
+                    fp[n] = (st.st_size, round(st.st_mtime, 3), _sha256_file(p))
+                except Exception as e:                           # noqa: BLE001
+                    fp[n] = None
+                    out["gone"].append(n)
+                    old_e = sealed.get(n) or {}
+                    if old_e.get("sha256"):
+                        sealed[n] = {**old_e, "stat_error": str(e)[:110]}
+                    continue
+            got = fp[n]
+            if got is None:
+                continue
+            size, mt, now_sha = got
+            old = sealed.get(n) or {}
+            if only_missing and not force and old.get("sha256"):
+                # 快路径：没动过 ⇒ 什么都不用写（backfill 幂等＝第二次必须补 0 条）
+                if old.get("size") == size and abs(float(old.get("mtime") or 0) - mt) < 1.5:
+                    continue
+                if old.get("sha256") != now_sha:
+                    out["refused"].append({"name": n, "was": old.get("sha256", "")[:12], "now": now_sha[:12]})
+                    continue                                     # **拒绝覆盖**：内容变了 ⇒ 保留旧指纹（判据会红）
+            filled = not old.get("sha256")
+            sealed[n] = {"size": size, "mtime": mt, "sha256": now_sha}
+            out["written"].append(n)
+            if filled:
+                out["filled"].append(n)
+        # ① 只增不减断言：`drop` 之外的已有条目必须原样还在（未来改动若违反，这里补回并留痕）
+        lost_keys = [k for k in before if k not in drop_now and k not in sealed]
+        if lost_keys:
+            for k in lost_keys:
+                sealed[k] = before[k]
+            out["restored"] = lost_keys
+        # 顺手清掉**历史悬挂的空条目**（没有 sha256 且文件已不在）——它们是并发压缩的噪声，不是凭据。
+        # 判据侧只认「盘上的段 vs 台账」，所以清掉它们不改变任何判据结论（只减噪声）。
+        junk = [k for k, v in sealed.items()
+                if not (v or {}).get("sha256") and k not in on_disk and k not in names]
+        for k in junk:
+            sealed.pop(k, None)
+        if junk:
+            out["pruned"] = junk
+        # 名字高水位：只增不减（段名永不复用 ⇒ 同一个名字不会先后对应两份内容）
+        if seq_hi:
+            cur_seq = cur.get("seq") or {}
+            if not isinstance(cur_seq, dict):
+                cur_seq = {}
+            for k, v in seq_hi.items():
+                try:
+                    cur_seq[k] = max(int(cur_seq.get(k) or 0), int(v))
+                except Exception:                                # noqa: BLE001
+                    continue
+            cur["seq"] = cur_seq
+        cur["sealed"] = sealed
+        cur["updated"] = _iso(time.time())
+        try:
+            mf.parent.mkdir(parents=True, exist_ok=True)
+            tmp = mf.with_name(mf.name + ".%d.%s.tmp" % (os.getpid(), _rand_tag(6)))
+            tmp.write_bytes(json.dumps(cur, ensure_ascii=False, indent=1, sort_keys=True).encode("utf-8"))
+            os.replace(str(tmp), str(mf))                        # ② 原子替换
+        except Exception as e:                                   # noqa: BLE001
+            last_err = "写台账失败 %s: %s" % (type(e).__name__, str(e)[:110])
+            try:
+                tmp.unlink()
+            except Exception:                                    # noqa: BLE001
+                pass
+            time.sleep(MANIFEST_RETRY_SLEEP * attempt)
+            continue
+        # ③ 写后校验：本次条目在不在（不在 ⇒ 被别人的旧快照覆盖了 = 丢更新 ⇒ 重来）
+        chk, cerr = _manifest_read(mf)
+        if cerr is not None:
+            last_err = cerr
+            continue
+        after = chk.get("sealed") or {}
+        missing = [n for n in names if (n in sealed) and (n not in after)]
+        if missing:
+            last_err = "写后被覆盖（丢更新）：%s" % "、".join(missing[:4])
+            time.sleep(MANIFEST_RETRY_SLEEP * attempt)
+            continue
+        out["error"] = ""
+        return out
+    out["error"] = last_err or "未知原因"
+    out["lost"] = [n for n in names if n not in out["refused"] and not (fp.get(n) is None)]
     return out
 
 
@@ -1188,6 +1619,17 @@ class _Step:
 
 
 def _make_run(command: str, directory: Path, file_on: bool, max_mb: float):
+    """建（或**复用**）本进程的 run 与写侧 handler。
+
+    🔴 **同进程只许有一个 `_Run`**（2026-10-23，DEF-20261017-05）：`seq` 计数器挂在 `_Run` 上
+    （`itertools.count(1)`）。同一进程出现两个 `_Run` ⇒ 两个计数器都从 1 数 ⇒ 同一个段里出现
+    `1,1,2,2…`（0316/0317 那个形态）。这里做结构性防呆：已有 run 就直接复用它（并计数），
+    **绝不新建第二个计数器**。
+    """
+    global _RUN_REFUSED
+    if _RUN is not None:
+        _RUN_REFUSED += 1
+        return _RUN, _RUN.handler
     stamp = time.strftime("%Y%m%d-%H%M%S")
     run_id = os.environ.get("ADATA_RUN_ID") or (stamp + "-" + str(os.getpid()) + "-" + _slug(command))
     day = time.strftime("%Y-%m-%d")
@@ -1278,7 +1720,9 @@ def setup(command: str, *, level=None, console=None, file=None,
             if handler is not None:
                 try:
                     handler.setFormatter(_JsonFormatter(run))
-                    run.logger.addHandler(handler)
+                    # 🔴 结构性守卫：一个 logger 只挂**一个**文件 sink（第二个当场关掉并计数）
+                    # —— 两个 fd 指同一段 ⇒ 每条记录双写 ⇒ `(run_id,seq)` 重复（DEF-20261017-05）。
+                    _bind_file_handler(run, handler)
                 except Exception:                                # noqa: BLE001
                     pass
             logging.raiseExceptions = False                       # fail-open：写盘异常不喷 stderr
@@ -1393,6 +1837,7 @@ def _reset_for_test() -> None:
                     pass
         _RUN = None
         _LOGS.clear()
+        _OPEN_SEG_PATHS.clear()          # 句柄已关 ⇒ 本进程占用的段路径登记也一起清（守卫只认活句柄）
         _HOOKS_INSTALLED = False
         _ORIG_EXCEPTHOOK = None
 
@@ -2245,16 +2690,20 @@ def cmd_seal(argv) -> int:
         print("日志封口（= 合并）" + ("（dry-run）" if dry else "") + "：max-age " + str(max_age) + "s")
         for r in out:
             print("  %s  合并小段 %d ⇒ 封口 %d 个（记录 %d）；未动 %d 个，半截跳过 %d 个，"
-                  "删不掉 %d 个，压缩 %d 个，错误 %d 个"
+                  "删不掉 %d 个，压缩 %d 个，错误 %d 个，**指纹没记上 %d 个**"
                   % (r["day"], r["merged_inputs"], len(r["sealed"]), r["records"],
                      len(r["skipped_open"]), len(r["bad_tail"]), len(r["undeleted"]),
-                     r["compacted"], len(r["errors"])))
+                     r["compacted"], len(r["errors"]), len(r.get("manifest_lost") or [])))
             for n in (r["undeleted"] + r["bad_tail"])[:5]:
                 print("    ! " + n + "（点名，绝不静默丢）")
             for n in r["sealed"][:8]:
                 print("    + " + n)
             for e in r["errors"][:8]:
                 print("    ! " + e["file"] + " —— " + e["err"])
+            for n in (r.get("manifest_lost") or [])[:8]:
+                print("    ✗ 指纹没记上：" + n + "（清单写入重试仍失败 ⇒ L10 会判红，跑 `seal --backfill` 补）")
+            for e in (r.get("manifest_errors") or [])[:3]:
+                print("    ✗ 清单写入错误：" + e)
     if opts.get("--json"):
         _emit_env("logs seal", True, {"max_age": max_age, "days": out,
                                        "sealed_n": sum(len(x["sealed"]) for x in out),
@@ -2263,10 +2712,12 @@ def cmd_seal(argv) -> int:
                                        "skipped_open_n": sum(len(x["skipped_open"]) for x in out),
                                        "bad_tail_n": sum(len(x["bad_tail"]) for x in out),
                                        "undeleted_n": sum(len(x["undeleted"]) for x in out),
+                                       "manifest_lost_n": sum(len(x.get("manifest_lost") or []) for x in out),
                                        "errors_n": sum(len(x["errors"]) for x in out)})
     n_err = sum(len(x["errors"]) for x in out)
     n_left = sum(len(x["skipped_open"]) + len(x["undeleted"]) for x in out)
-    return 0 if (n_err == 0 and n_left == 0) else 1
+    n_lost = sum(len(x.get("manifest_lost") or []) for x in out)      # 指纹没记上 ⇒ 供应方失败（rc=1）
+    return 0 if (n_err == 0 and n_left == 0 and n_lost == 0) else 1
 
 
 def cmd_path(argv) -> int:
@@ -2727,6 +3178,136 @@ def _self_test(verbose: bool = True) -> int:
             check("㉗ 压缩后记录一条不少（8 条都在）",
                   sum(1 for p in _day.glob("seg-*.jsonl") for _ in p.read_text(encoding="utf-8").splitlines()) == KEEP_SEALED + 2)
             shutil.rmtree(_dc, ignore_errors=True)
+            os.environ.pop("ADATA_LOG_DIR", None)
+            # ㉚ **同进程重复建句柄 / 同秒复跑同命令 ⇒ 段内 (run_id,seq) 必须唯一**
+            #    （2026-10-23 修 DEF-20261017-05：0316/0317 那种 `1,1,2,2…` 的根因
+            #     = 同一个 logger 上挂了两个文件 sink、两个 fd 写同一个段）。
+            #    判据 = ① 守卫在时：一条都不重复；② **变异自证**：把两道守卫都关掉同一过程必须重复
+            #    （否则这条回归是假的、测不出东西）。
+            def _dup_fixture(tag: str):
+                """造一个"两条路径各建一次句柄"的现场，返回 (重复键数, logger 上文件 sink 数, 段字节数)。"""
+                dd = Path(tempfile.mkdtemp(prefix="adata_log_dupbind_%s_" % tag))
+                os.environ["ADATA_LOG_DIR"] = str(dd)
+                os.environ.pop("ADATA_CHAIN_ID", None)
+                ray = _Run("20261023-120000-1-重复夹具", dd, None)
+                ray.logger.setLevel(logging.DEBUG)
+                ray.logger.propagate = False
+                ray.logger.handlers[:] = []
+                h1 = _SegmentHandler(dd, writer_seg_key("misc"), 64 << 20)
+                h1.setFormatter(_JsonFormatter(ray))
+                _bind_file_handler(ray, h1)
+                h2 = _SegmentHandler(dd, writer_seg_key("misc"), 64 << 20)   # 同进程 ⇒ 同 WRITER_TAG ⇒ 同段
+                h2.setFormatter(_JsonFormatter(ray))
+                _bind_file_handler(ray, h2)
+                lgx = Log("重复夹具", ray)
+                for i in range(6):
+                    lgx.info("同秒复跑 " + str(i))
+                for h in list(ray.logger.handlers):
+                    try:
+                        h.flush()
+                    except Exception:                                # noqa: BLE001
+                        pass
+                keys, nbytes = [], 0
+                for f in sorted(dd.glob("seg-*")):
+                    nbytes += f.stat().st_size
+                    for ln in f.read_text(encoding="utf-8").splitlines():
+                        try:
+                            r = json.loads(ln)
+                        except Exception:                            # noqa: BLE001
+                            continue
+                        keys.append((r.get("run_id"), r.get("seq")))
+                n_sink = sum(1 for h in ray.logger.handlers if getattr(h, "_adata_file_sink", False))
+                n_handlers = len(ray.logger.handlers)
+                dups = len(keys) - len(set(keys))
+                for h in list(ray.logger.handlers):
+                    try:
+                        h.close()
+                    except Exception:                                # noqa: BLE001
+                        pass
+                shutil.rmtree(dd, ignore_errors=True)
+                return dups, n_handlers, len(keys)
+
+            global _SEG_DUP_GUARD
+            _reset_for_test()
+            _dups_on, _sink_on, _n_on = _dup_fixture("guard_on")
+            check("㉚ 守卫在：同一 logger 第二次绑文件 sink 被拒（只剩 1 个 handler）",
+                  _sink_on == 1, "handlers=%d" % _sink_on)
+            check("㉚ 守卫在：同进程重复建句柄 + 同秒复跑 ⇒ 段内 (run_id,seq) 无重复、记录不翻倍",
+                  _dups_on == 0 and _n_on == 6, "dups=%d n=%d" % (_dups_on, _n_on))
+            # 变异自证：把两道守卫都拿掉（`_bind_file_handler` 退化成裸 addHandler + 段句柄守卫关掉）
+            _orig_bind, _orig_guard = _bind_file_handler, _SEG_DUP_GUARD
+            globals()["_bind_file_handler"] = lambda run_, h_: (run_.logger.addHandler(h_), h_)[1]
+            _SEG_DUP_GUARD = False
+            try:
+                _dups_off, _handlers_off, _n_off = _dup_fixture("guard_off")
+            finally:
+                globals()["_bind_file_handler"] = _orig_bind
+                _SEG_DUP_GUARD = _orig_guard
+            check("㉚ 变异自证：关掉守卫后同一现场**必须**出现重复（否则这条回归是假的）",
+                  _dups_off > 0 and _handlers_off == 2, "dups=%d handlers=%d n=%d" % (_dups_off, _handlers_off, _n_off))
+            check("㉚ 变异现场记录数是守卫现场的 2 倍（重复=同一条写两遍，不是多写了内容）",
+                  _n_off == 2 * _n_on and _dups_off == _n_on, "off=%d on=%d dups=%d" % (_n_off, _n_on, _dups_off))
+            _reset_for_test()
+            os.environ.pop("ADATA_LOG_DIR", None)
+            # ㉛ 段名正则：seq 涨到 5 位（≥10000）也必须还认得出（否则那天的段永不封口/永不压缩）
+            check("㉛ 段名正则接受 5 位 seq（seg-misc-10000.jsonl）",
+                  bool(SEG_NAME_RE.match("seg-misc-10000.jsonl"))
+                  and SEG_NAME_RE.match("seg-misc-10000.jsonl").group("seq") == "10000"
+                  and bool(SEG_NAME_RE.match("seg-misc~p1a2b-0001.jsonl.tmp")))
+            # ㉜ 清单写入**不许静默丢**：目标文件被别的进程开着读时（Windows 会拒 replace）
+            #    必须重试到成功；实在不行 ⇒ `lost` 非空（而不是"返回 written 却没有条目"）。
+            _dl = Path(tempfile.mkdtemp(prefix="adata_log_mf_"))
+            os.environ["ADATA_LOG_DIR"] = str(_dl)
+            _mday = _dl / datetime.now().strftime("%Y-%m-%d")
+            _mday.mkdir(parents=True, exist_ok=True)
+            _mfseg = _mday / "seg-misc-0001.jsonl"
+            _mfseg.write_text('{"a":1}\n', encoding="utf-8")
+            _seal_write_manifest(_mday, [_mfseg.name])                 # 先建台账
+            _mfpath = _seal_manifest_path(_mday.name)
+            _hold = open(str(_mfpath), "rb")                          # 模拟并发读方占着它
+            try:
+                _hold.read(1)
+                # 0.4 秒后释放占用：**重试机制要能自己等到并写进去**（这才叫"不静默漏写"）
+                _t = threading.Timer(0.4, lambda: _hold.close())
+                _t.start()
+                _seg2 = _mday / "seg-misc-0002.jsonl"
+                _seg2.write_text('{"b":2}\n', encoding="utf-8")
+                _w = _seal_write_manifest(_mday, [_seg2.name])
+                _t.join()
+                _after = json.loads(_mfpath.read_text(encoding="utf-8"))["sealed"]
+                check("㉜ 台账被占用时：重试到写进去为止（不许静默漏写）",
+                      _seg2.name in _after and not _w["lost"] and _w["attempts"] >= 1,
+                      "attempts=%d lost=%s" % (_w["attempts"], _w["lost"]))
+                check("㉜ 且旧条目一条都没丢（只增不减）", _mfseg.name in _after, str(sorted(_after)))
+            finally:
+                try:
+                    _hold.close()
+                except Exception:                                    # noqa: BLE001
+                    pass
+                shutil.rmtree(_dl, ignore_errors=True)
+                os.environ.pop("ADATA_LOG_DIR", None)
+            # ㉝ 台账条目**不许被 error 降级**：段被并发压缩走了（文件不在）时，
+            #    已有指纹必须原样保留（否则凭据被洗掉），且不留下悬挂的 {"error": ...} 噪声条目。
+            _de = Path(tempfile.mkdtemp(prefix="adata_log_gone_"))
+            os.environ["ADATA_LOG_DIR"] = str(_de)
+            _eday = _de / datetime.now().strftime("%Y-%m-%d")
+            _eday.mkdir(parents=True, exist_ok=True)
+            _g1 = _eday / "seg-misc-0001.jsonl"
+            _g1.write_text('{"a":1}\n', encoding="utf-8")
+            _seal_write_manifest(_eday, [_g1.name])
+            _sha_g1 = json.loads(_seal_manifest_path(_eday.name).read_text(encoding="utf-8"))["sealed"][_g1.name]["sha256"]
+            _g1.unlink()                                               # 模拟"刚被封出来又被压缩走"
+            _g2 = _eday / "seg-misc-0002.jsonl"
+            _g2.write_text('{"b":2}\n', encoding="utf-8")
+            _wg = _seal_write_manifest(_eday, [_g1.name, _g2.name])
+            _ent_g = json.loads(_seal_manifest_path(_eday.name).read_text(encoding="utf-8"))["sealed"]
+            check("㉝ 已有指纹不因『文件暂时不在』被降级成 error 条目",
+                  (_ent_g.get(_g1.name) or {}).get("sha256") == _sha_g1 and _g1.name in (_wg.get("gone") or []),
+                  str(_ent_g.get(_g1.name))[:80])
+            check("㉝ 也不留悬挂的空条目（没有 sha 且文件不在的条目会被清掉，不当凭据）",
+                  all((v or {}).get("sha256") or k in {_g1.name, _g2.name} for k, v in _ent_g.items()),
+                  str(sorted(_ent_g))[:120])
+            shutil.rmtree(_de, ignore_errors=True)
             os.environ.pop("ADATA_LOG_DIR", None)
             # ㉘ `--backfill` **只补缺失**（独立验收 ① 的抹红通道）：已存在且 sha 不同 ⇒ **拒绝覆盖**
             _reset_for_test()
