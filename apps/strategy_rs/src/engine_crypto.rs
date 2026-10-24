@@ -43,21 +43,26 @@
 //! - **部分平仓**（契约 v7 / DEF-20261022-03 ③）：决策带 `close_frac` ⇒ 只平当前持仓的该比例；
 //!   缺列 ⇒ 全平（既有行为）
 //!
-//! ## 时序（每根 bar 的处理次序，与参考实现 `before_rebalance_bar` 同序）
+//! ## 时序（每根 bar 的处理次序）
 //!
 //! ```text
 //!   ① 资金费结算（该 bar 落在 00/08/16 UTC 槽位时）
+//!   ②' 本根**开盘**就该成交的「平/减仓」决策先成交（缺省口径填写：见下）
 //!   ② 强平检查（用本 bar 的**不利极值**：多单 low / 空单 high）
-//!   ③ 撮合成交（这一根是该决策的成交 bar 时）
+//!   ③ 其余撮合成交（这一根是该决策的成交 bar 时）+ ③b 成交后复查强平
 //!   ④ UTC 日切换时记一条权益
 //! ```
 //!
-//! ⚠️ **② 与 ③ 的先后是可选的**（`--liq-order`，缺陷单 DEF-20261024-02，2026-10-24）：
+//! 🔴 **②' 在 ② 之前是缺省、也是唯一正确的次序**（缺陷单 DEF-20261024-02；老板 2026-10-24 裁决）：
+//! 策略出场是"决策在 t 收盘 → 成交在 t+1 **开盘**"，而强平用**同一根 bar 之后**的极值去判
+//! ⇒ 拿 bar 内部路径（5m 不可观测）去抢一个"开盘就已卖出"的仓位，是时序倒置。
+//! 旧次序（强平先跑，实测单笔差 23~26pp）已降级为 [`rules::LiqOrder::LegacyLiqFirst`]，
+//! **只为复现 2026-10-24 之前的 run 保留**（用它会 stderr 警告 + 产物 `deprecated=true`）。
 //!
-//! * 缺省 `liq_first`（= 上表、= 历史 run 口径）：强平先跑 ⇒ "上一根触发止损、本根开盘卖"
-//!   的仓位会**先按爆仓价了结**，那张卖单从未成交（**偏悲观**，实测单笔差 23~26pp）。
-//! * `fill_first`：先把本根开盘的**平/减仓**决策按开盘价成交，再对**剩余**仓位判强平
-//!   （见 [`run`] 里 ②' 的说明；**偏乐观** —— 开盘价可成交性只按 `--slippage` 建模）。
+//! ⚠️ `FillFirst` 的开盘成交价只按 `--slippage`（固定 bp）计滑点 —— 这条**不是保留旧次序的理由**
+//! （那说明滑点模型不够细，不是次序该反过来）。它被做成**可观测指标**：
+//! `crypto.fill_slippage_exposure` = 在"剧烈 bar（振幅 > `--violent-bar-threshold`）"上
+//! 按开盘价成交的平仓笔数与占比。
 //!
 //! 两档都不改"判定价 = 成交价"与"同刻强平后不得重开（`blocked`）"这两条既有承诺。
 
@@ -157,15 +162,21 @@ pub struct CryptoCfg {
     /// 产物 `crypto.liquidation_trigger` 会把两种口径的**判定次数差**与"成交价悲观度"一起回显。
     pub liq_trigger: rules::LiqTrigger,
     /// **同一根 bar 内「强平」与「当根开盘撮合」的先后次序**（`--liq-order`，
-    /// 缺陷单 DEF-20261024-02，2026-10-24）。
+    /// 缺陷单 DEF-20261024-02，2026-10-24；**同日老板裁决把缺省改成 `FillFirst`**）。
     ///
-    /// 缺省 [`rules::LiqOrder::LiqFirst`] = 现行为 = 历史 run 口径（强平先用整根 bar 极值判，
-    /// 那张"本根开盘卖"的单子从未成交）⇒ **逐位可复现**，不许改。
-    /// `FillFirst` = 先把当根开盘的**平/减仓**决策按开盘价执行，再对剩余仓位判强平。
-    ///
-    /// 两个口径是同一件事的**悲观下界 / 乐观上界**（偏差方向见 [`rules::LiqOrder`] 的表格）；
-    /// 产物 `crypto.liq_order` 会回显本次用的是哪一档。
+    /// * 缺省 [`rules::LiqOrder::FillFirst`] = **唯一正确语义**：先把当根开盘的平/减仓决策
+    ///   按开盘价成交，再对**剩余**仓位判强平（理由见 [`rules::LiqOrder`] 的 doc）。
+    /// * [`rules::LiqOrder::LegacyLiqFirst`] = **2026-10-24 之前的历史口径**（强平先用整根 bar
+    ///   极值判，那张"本根开盘卖"的单子从未成交）。**只为复现旧 run 保留**：
+    ///   用它时 stderr 会警告、产物 `crypto.liq_order.deprecated = true`。
     pub liq_order: rules::LiqOrder,
+    /// **剧烈 bar 阈值**（振幅 `(high − low) / open` 超过它就算"流动性异常"），
+    /// 只用于观测项 [`FillSlipExposure`]，**不影响任何成交**。缺省 `0.15`（15%）。
+    ///
+    /// 为什么要它：`FillFirst` 的开盘成交价只按 `--slippage`（固定 bp）计滑点，
+    /// 而振幅 >15% 的 bar 上真实市价单会差得多 ⇒ 必须让"结论对未建模滑点有多敏感"**可观测**，
+    /// 而不是靠"偏乐观"三个字压着不修（老板 2026-10-24 口径）。
+    pub violent_bar_threshold: f64,
 }
 
 impl Default for CryptoCfg {
@@ -198,8 +209,11 @@ impl Default for CryptoCfg {
             leverage_brackets: None,
             symbol_filters: None,
             liq_trigger: rules::LiqTrigger::Extreme,
-            // 缺省 = 历史 run 口径（DEF-20261024-02：不许直接改缺省行为）
-            liq_order: rules::LiqOrder::LiqFirst,
+            // 🔴 缺省 = **正确语义**（老板 2026-10-24 裁决：错误口径不该是缺省）。
+            //    旧口径降级为 LegacyLiqFirst，只为复现 2026-10-24 之前的 run。
+            liq_order: rules::LiqOrder::FillFirst,
+            // 观测项阈值（剧烈 bar = 振幅 > 15%）；不影响成交
+            violent_bar_threshold: rules::VIOLENT_BAR_THRESHOLD,
         }
     }
 }
@@ -700,6 +714,54 @@ pub struct CryptoSummary {
     pub sizing: SizingStats,
     /// 强平判定价口径的对拍统计（P0 加固，`--liq-trigger`）
     pub liq_trigger: LiqTriggerStats,
+    /// **未建模滑点的暴露度**（老板 2026-10-24 口径：把"偏乐观"变成可观测指标）
+    pub fill_slip: FillSlipExposure,
+}
+
+/// **未建模滑点的暴露度**（`crypto.fill_slippage_exposure` 的引擎侧来源）。
+///
+/// ## 为什么要有它（老板 2026-10-24）
+///
+/// `FillFirst` 的开盘成交价 = `open × (1 ∓ slippage)`，滑点是**固定 bp**、与流动性无关。
+/// 而真正改变结论的那批成交（崩盘 bar 上的止损）恰恰发生在**振幅 30%~75%** 的 bar 上，
+/// 那里真实市价单会差得多。老板的裁决是：**这不是保留旧次序的理由，但必须变成数字** ——
+/// 于是有了本结构：任何杠杆结论都能自带一句"我有多依赖未建模滑点"。
+///
+/// ## 三个字段的逐字定义（别混）
+///
+/// * `n_close_fills` —— 本轮**平/减仓成交**（`action ∈ {close, reduce}`）的总笔数（分母）。
+/// * `violent_bar_fills_n` —— 其中发生在「**剧烈 bar**」上的笔数。剧烈 bar 的定义：
+///   该决策的成交 bar 满足 `(high − low) / open > threshold`。**只在 `--fill-mode next_open`
+///   （缺省）下统计** —— 那种模式成交价才取**开盘价**；`close`/`next_close` 取收盘价，
+///   不受"开盘单被强平抢先"这条口径影响，故不计入（否则分母掺进无关成交）。
+/// * `violent_bar_fills_share` —— `violent_bar_fills_n / n_close_fills`（分母 0 ⇒ `None`，
+///   产物给 `null`：**"没有平仓"和"0%"是两件事**，不许糊成 0）。
+///
+/// ⚠️ 这是**观测项**：它不改变任何成交、不进 `perf`、不影响判据 —— 只回答问题
+/// "本轮的平仓里有多少笔的真实滑点没被建模"。
+#[derive(Debug, Default, Clone)]
+pub struct FillSlipExposure {
+    pub threshold: f64,
+    pub n_close_fills: usize,
+    pub violent_bar_fills_n: usize,
+}
+
+impl FillSlipExposure {
+    pub fn share(&self) -> Option<f64> {
+        if self.n_close_fills == 0 {
+            None
+        } else {
+            Some(self.violent_bar_fills_n as f64 / self.n_close_fills as f64)
+        }
+    }
+
+    /// 记一笔平/减仓成交：`amp` = 成交 bar 的振幅 `(high − low) / open`（非有限值当 0）。
+    fn record_close(&mut self, amp: f64, at_open: bool) {
+        self.n_close_fills += 1;
+        if at_open && amp.is_finite() && amp > self.threshold {
+            self.violent_bar_fills_n += 1;
+        }
+    }
 }
 
 /// 真实资金费序列：`symbol → 按时间升序的 (结算时刻, 费率, 标记价)`。
@@ -1147,7 +1209,23 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
     // 逐 bar 循环里的**可变计数器**打成一只包（[`RunCounters`]）：`fill_first` 的预成交
     // 与 ③ 必须共用同一段执行代码（[`BarExec::run`]），参数表再逐个展开会失控。
     // 语义与逐字段拆分时**完全一致**（每个字段的注释见 [`RunCounters`]）。
-    let mut ctr = RunCounters::default();
+    let mut ctr = RunCounters {
+        // 观测项的阈值来自 cfg（不参与成交）
+        fill_slip: FillSlipExposure {
+            threshold: cfg.violent_bar_threshold,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // **旧口径必须出声**（老板 2026-10-24：错误口径可以留着复现旧 run，但不许静默）
+    if cfg.liq_order.is_deprecated() {
+        eprintln!(
+            "WARN: --liq-order {} 是**已废弃的历史口径**（强平抢在当根开盘撮合之前，\
+             实测单笔差 23~26pp）。它只为复现 2026-10-24 之前的 run 保留，\
+             **不得用于新结论**；产物 crypto.liq_order.deprecated=true 会记下这件事。",
+            cfg.liq_order.as_str()
+        );
+    }
 
     let mut trades: Vec<CryptoTrade> = Vec::new();
     let mut rejects: Vec<CryptoReject> = Vec::new();
@@ -1799,6 +1877,7 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
         price_tick_rounded_n: rules.price_tick_rounded_n,
         sizing: rules.sizing.clone(),
         liq_trigger: ctr.liq_trig,
+        fill_slip: ctr.fill_slip,
     })
 }
 
@@ -1819,6 +1898,7 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
 ///   只在 `weight_rebalance=true` 时非 0 ⇒ 既有 run 的产物里这两个字段恒 0（可核）。
 /// * `liq_count` / `liq_stats` / `liq_trig` —— 强平笔数（P1-1：`liq_count == partial_n + full_n`）、
 ///   部分/整笔/不可自愈三分支计数、`--liq-trigger` 的对拍统计（两种口径同一轮各判一次）。
+/// * `fill_slip` —— **未建模滑点暴露度**（老板 2026-10-24）：剧烈 bar 上按开盘价成交的平仓笔数。
 #[derive(Debug, Default)]
 struct RunCounters {
     frac_zero_n: usize,
@@ -1827,6 +1907,7 @@ struct RunCounters {
     liq_count: usize,
     liq_stats: LiqStats,
     liq_trig: LiqTriggerStats,
+    fill_slip: FillSlipExposure,
 }
 
 /// **单条成交计划的执行上下文** —— ③/③b/③c 的**唯一**执行路径。
@@ -1924,6 +2005,21 @@ impl BarExec<'_> {
                 {
                     // 目标权重**减仓**支产生的成交（`reduce`/`close`）—— 产物可见
                     self.ctr.rebalance_reduce_n += 1;
+                }
+                // **未建模滑点暴露度**（老板 2026-10-24）：只在"平/减仓成交"上统计
+                // （开/加仓的滑点不是这条口径的产物；强平单另有 `--liq-trigger` 口径）。
+                // `at_open` = 该 run 的成交价确实取开盘价（`next_open`）—— 只有这种成交
+                // 会被"开盘单 vs 强平"的次序影响。
+                if tr.action == "close" || tr.action == "reduce" {
+                    let op = dbar.exec_open();
+                    let amp = if op.is_finite() && op > 0.0 {
+                        (dbar.high - dbar.low) / op
+                    } else {
+                        0.0
+                    };
+                    self.ctr
+                        .fill_slip
+                        .record_close(amp, matches!(cfg.fill_mode, FillMode::NextOpen));
                 }
                 self.trades.push(tr);
                 // ③b 成交后**立即复查强平**（对齐参考实现 `after_rebalance_bar`）：
@@ -2659,9 +2755,10 @@ mod tests {
             leverage_brackets: None,
             symbol_filters: None,
             liq_trigger: rules::LiqTrigger::Extreme,
-            // 缺省 = 历史 run 口径（DEF-20261024-02）；单独改它的用例见
-            // `close_uses_open_price_when_fill_first` / `fill_first_liquidates_only_the_remainder`
-            liq_order: rules::LiqOrder::LiqFirst,
+            // 缺省 = **正确语义** fill_first（老板 2026-10-24）；旧口径用例显式设
+            // `LegacyLiqFirst`（见 `close_uses_open_price_when_fill_first`）
+            liq_order: rules::LiqOrder::FillFirst,
+            violent_bar_threshold: 0.15,
         }
     }
 
@@ -4028,32 +4125,13 @@ mod tests {
         let mut c = cfg();
         c.leverage = 3.0;
 
-        // ① 缺省 `liq_first` —— **历史 run 口径，必须逐位不变**
+        // ① **缺省 = fill_first**（老板 2026-10-24 裁决：正确语义当缺省）
         assert_eq!(
             c.liq_order,
-            rules::LiqOrder::LiqFirst,
-            "缺省必须是历史口径（缺陷单 §5：不许直接改缺省行为）"
+            rules::LiqOrder::FillFirst,
+            "缺省必须是 fill_first —— 有人改回旧次序，本行立刻判红"
         );
-        let s = run(&store, &c).expect("run liq_first");
-        assert_eq!(
-            s.liquidations, 1,
-            "缺省口径下应先按 bar 极值强平：{:?}",
-            s.trades
-        );
-        let liq = s
-            .trades
-            .iter()
-            .find(|t| t.action == "liquidation")
-            .expect("应有一条 liquidation 流水");
-        assert!(
-            (liq.price - 52.0).abs() < 1e-9,
-            "缺省口径成交价 = bar 不利极值 52，实得 {}",
-            liq.price
-        );
-
-        // ② `fill_first` —— 那张止损单必须按**开盘价**成交，且不再发生强平
-        c.liq_order = rules::LiqOrder::FillFirst;
-        let s2 = run(&store, &c).expect("run fill_first");
+        let s2 = run(&store, &c).expect("run default(fill_first)");
         assert_eq!(
             s2.liquidations, 0,
             "开盘单先成交后已无仓位可强平：{:?}",
@@ -4073,6 +4151,25 @@ mod tests {
             s2.trades.iter().all(|t| t.action != "liquidation"),
             "不应有任何强平：{:?}",
             s2.trades
+        );
+
+        // ② **legacy 口径**（仅复现 2026-10-24 之前的 run）：必须仍然复现老行为
+        c.liq_order = rules::LiqOrder::LegacyLiqFirst;
+        let s = run(&store, &c).expect("run legacy_liq_first");
+        assert_eq!(
+            s.liquidations, 1,
+            "legacy 口径下先按 bar 极值强平：{:?}",
+            s.trades
+        );
+        let liq = s
+            .trades
+            .iter()
+            .find(|t| t.action == "liquidation")
+            .expect("应有一条 liquidation 流水");
+        assert!(
+            (liq.price - 52.0).abs() < 1e-9,
+            "legacy 口径成交价 = bar 不利极值 52，实得 {}",
+            liq.price
         );
     }
 
@@ -4119,6 +4216,88 @@ mod tests {
             .find(|t| t.action == "liquidation")
             .expect("liquidation 流水");
         assert!((liq.price - 52.0).abs() < 1e-9, "剩余仓位按极值 52 了结");
+    }
+
+    /// **未建模滑点暴露度**（`crypto.fill_slippage_exposure`，老板 2026-10-24）：
+    /// 把"`fill_first` 偏乐观"从争论变成数字 —— 剧烈 bar（振幅 > 阈值）上按开盘价成交的平仓笔数。
+    ///
+    /// 判据两段牙：
+    /// ① 同一根 **−9%/最低 −48%** 的 bar（振幅 (91−52)/91 ≈ **42.9%** > 15%）⇒ 计 1 笔；
+    /// ② 一根**平静 bar**（振幅 1%）⇒ `n_close_fills=1` 而 `violent_bar_fills_n=0`（share=0.0）——
+    ///    证明它真的在看振幅，不是"有平仓就计"；
+    /// ③ 阈值可配：把阈值抬到 0.5 ⇒ 同一根 42.9% 的 bar **不再算剧烈**（观测项随输入走）。
+    #[test]
+    fn fill_slippage_exposure_counts_violent_bar_open_fills() {
+        // ---- ① 剧烈 bar：与缺陷单实证同形 ----
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,101.0,99.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:02:00',91.0,91.0,52.0,55.0,0,0",
+        ];
+        let dec = [
+            "'BTCUSDT','2026-10-01 00:00:00','buy'",
+            "'BTCUSDT','2026-10-01 00:01:00','sell'",
+        ];
+        let (b, d) = fixture(&bars, &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg();
+        c.leverage = 3.0; // 让开盘 91 仍在强平线（≈66.93）之上、最低 52 之下
+        let s = run(&store, &c).expect("run");
+        assert_eq!(s.fill_slip.n_close_fills, 1, "只有一笔平仓");
+        assert_eq!(
+            s.fill_slip.violent_bar_fills_n, 1,
+            "振幅 42.9% > 15% ⇒ 该笔计入未建模滑点暴露"
+        );
+        assert_eq!(s.fill_slip.share(), Some(1.0));
+        assert!((s.fill_slip.threshold - 0.15).abs() < 1e-12, "缺省阈值 15%");
+
+        // 阈值可配：抬到 50% ⇒ 同一根 bar 不算剧烈
+        let mut c2 = c;
+        c2.violent_bar_threshold = 0.5;
+        let s2 = run(&store, &c2).expect("run thr=0.5");
+        assert_eq!(s2.fill_slip.n_close_fills, 1);
+        assert_eq!(
+            s2.fill_slip.violent_bar_fills_n, 0,
+            "阈值 50% ⇒ 42.9% 不算剧烈（观测项必须随输入走）"
+        );
+        assert_eq!(s2.fill_slip.share(), Some(0.0));
+
+        // ---- ② 平静 bar：振幅 1% ⇒ 计入分母但不计入暴露 ----
+        let calm_bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,100.5,99.5,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',100.0,100.5,99.5,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:02:00',100.0,100.5,99.5,100.0,0,0",
+        ];
+        let calm_dec = [
+            "'BTCUSDT','2026-10-01 00:00:00','buy'",
+            "'BTCUSDT','2026-10-01 00:01:00','sell'",
+        ];
+        let (cb, cd) = fixture(&calm_bars, &calm_dec);
+        let cstore = Store::open_ex(&cb, &cd, None).expect("open");
+        let sc = run(&cstore, &cfg()).expect("run calm");
+        assert_eq!(sc.fill_slip.n_close_fills, 1, "平静 bar 上也有 1 笔平仓");
+        assert_eq!(
+            sc.fill_slip.violent_bar_fills_n, 0,
+            "振幅 1% ⇒ 不计入暴露（不是「有平仓就计」）"
+        );
+        assert_eq!(sc.fill_slip.share(), Some(0.0));
+
+        // ---- ③ 完全没有平仓 ⇒ share = None（"0%"与"没有样本"必须分开） ----
+        let only_open = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,101.0,99.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',100.0,101.0,99.0,100.0,0,0",
+        ];
+        let open_dec = ["'BTCUSDT','2026-10-01 00:00:00','buy'"];
+        let (ob, od) = fixture(&only_open, &open_dec);
+        let ostore = Store::open_ex(&ob, &od, None).expect("open");
+        let so = run(&ostore, &cfg()).expect("run no-close");
+        assert_eq!(so.fill_slip.n_close_fills, 0);
+        assert_eq!(so.fill_slip.violent_bar_fills_n, 0);
+        assert_eq!(
+            so.fill_slip.share(),
+            None,
+            "没有平仓样本 ⇒ null，不许糊成 0.0"
+        );
     }
 
     #[test]

@@ -352,13 +352,18 @@ struct BacktestArgs {
     liq_trigger: sim_core::crypto::LiqTrigger,
     liq_trigger_explicit: bool,
     /// 加密：**同一根 bar 内「强平」与「当根开盘撮合」的先后次序**（`--liq-order`，
-    /// 缺陷单 DEF-20261024-02，2026-10-24）。
+    /// 缺陷单 DEF-20261024-02，2026-10-24；**老板同日裁决把缺省改成 `fill_first`**）。
     ///
-    /// `liq_first`（**缺省 = 历史 run 口径**）= 先按整根 bar 的极值判强平，那张"本根开盘卖"
-    /// 的单子从未成交（偏悲观）；`fill_first` = 先把当根开盘的平/减仓单按开盘价成交，
-    /// 再对剩余仓位判强平（偏乐观：开盘可成交性只按 `--slippage` 建模）。
+    /// `fill_first`（**缺省 = 正确语义**）= 先把当根开盘的平/减仓单按开盘价成交，
+    /// 再对**剩余**仓位判强平；`legacy_liq_first` = 先按整根 bar 的极值判强平
+    /// （2026-10-24 之前的历史口径，**只用于复现旧 run**，用它会 stderr 警告 +
+    /// 产物 `deprecated=true`）。
     liq_order: sim_core::crypto::LiqOrder,
     liq_order_explicit: bool,
+    /// 加密：**剧烈 bar 阈值**（振幅 `(high−low)/open`），只用于观测项
+    /// `crypto.fill_slippage_exposure`，**不影响任何成交**。缺省 `0.15`。
+    violent_bar_threshold: f64,
+    violent_bar_threshold_explicit: bool,
     /// 加密：关闭强平检查（对拍用 —— 无约束场景不该被强平打断）
     no_liquidation: bool,
     /// 加密：**目标权重双向**（DEF-20261022-18，2026-10-23）。
@@ -525,9 +530,13 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
         symbol_filters_explicit: false,
         liq_trigger: sim_core::crypto::LiqTrigger::Extreme,
         liq_trigger_explicit: false,
-        // 缺省 = 历史 run 口径（DEF-20261024-02：不许直接改缺省行为）
-        liq_order: sim_core::crypto::LiqOrder::LiqFirst,
+        // 🔴 缺省 = **正确语义**（老板 2026-10-24 裁决：错误口径不该当缺省）。
+        //    旧口径降级为 LegacyLiqFirst（`--liq-order legacy_liq_first`，仅供复现旧 run）。
+        liq_order: sim_core::crypto::LiqOrder::FillFirst,
         liq_order_explicit: false,
+        // 观测项阈值（剧烈 bar = 振幅 > 15%）；不影响成交
+        violent_bar_threshold: sim_core::crypto::VIOLENT_BAR_THRESHOLD,
+        violent_bar_threshold_explicit: false,
         // 目标权重双向（DEF-20261022-18）：缺省关 = 既有行为
         weight_rebalance: false,
         rebalance_tol: 0.0,
@@ -938,12 +947,27 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
                 a.liq_trigger_explicit = true;
             }
             // DEF-20261024-02（2026-10-24）：本根 bar 内「强平」与「开盘撮合」的先后。
-            // 缺省 `liq_first` = 历史 run 口径（逐位可复现）；`fill_first` 是**乐观上界**，
-            // 必须由调用侧显式选。别名 `--liq-vs-fill-order` = 缺陷单 §5 的原始提法。
+            // **缺省 `fill_first` = 正确语义**（老板 2026-10-24 裁决）；`legacy_liq_first`
+            // 是 2026-10-24 之前的历史口径，**只为复现旧 run 保留**（stderr 会警告）。
+            // 别名 `--liq-vs-fill-order` = 缺陷单 §5 的原始提法。
             "--liq-order" | "--liq-vs-fill-order" => {
                 let v = take(&mut i, "--liq-order")?;
                 a.liq_order = sim_core::crypto::LiqOrder::parse(&v)?;
                 a.liq_order_explicit = true;
+            }
+            // 观测项阈值（剧烈 bar = 振幅 > 它）：只影响产物 `fill_slippage_exposure`，不影响成交
+            "--violent-bar-threshold" => {
+                let v = take(&mut i, "--violent-bar-threshold")?;
+                let r: f64 = v.parse().map_err(|_| {
+                    format!("bad_args: --violent-bar-threshold 须为数值，得到 {v:?}")
+                })?;
+                if !(r.is_finite() && (0.0..1.0).contains(&r)) {
+                    return Err(format!(
+                        "bad_args: --violent-bar-threshold 须在 [0,1)（振幅占比），得到 {r}"
+                    ));
+                }
+                a.violent_bar_threshold = r;
+                a.violent_bar_threshold_explicit = true;
             }
             "--json" => a.json = true,
             other if other.starts_with('-') => {
@@ -1004,6 +1028,25 @@ fn peek_account_codes(path: &str) -> Vec<String> {
         .and_then(|p| p.as_object())
         .map(|m| m.keys().cloned().collect())
         .unwrap_or_default()
+}
+
+/// **无强平域**（A 股/期货）的 `fill_slippage_exposure` 占位块（DEF-20261024-02 判据④）。
+///
+/// 老板 2026-10-24 的原话是「三域都能生成，无强平域给 0 或 null，不许崩」——
+/// 消费侧因此可以**同一把尺子**拿这个键：`applicable=false` 说明"本域没有强平，
+/// 开盘撮合 vs 强平的次序问题不存在"，而不是"观测了但发现 0 笔"。
+/// 数字一律给 0 / `null`（**不编**：A 股/期货的引擎里根本没有这条路径）。
+fn fill_slip_not_applicable(domain: &str) -> serde_json::Value {
+    json!({
+        "applicable": false,
+        "domain": domain,
+        "threshold": sim_core::crypto::VIOLENT_BAR_THRESHOLD,
+        "rule": "violent bar = (high - low) / open > threshold",
+        "n_close_fills": 0u64,
+        "violent_bar_fills_n": 0u64,
+        "violent_bar_fills_share": serde_json::Value::Null,
+        "note": "本域**无强平**（没有杠杆/爆仓）⇒「开盘撮合 vs 强平」的次序问题不存在，该观测项不适用；给 0/null 而不是编一个数",
+    })
 }
 
 fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
@@ -1105,6 +1148,7 @@ fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             (a.liq_trigger_explicit, "--liq-trigger"),
             // DEF-20261024-02：bar 内「强平 vs 开盘撮合」次序 —— 加密永续专属（别的域没有强平）
             (a.liq_order_explicit, "--liq-order / --liq-vs-fill-order"),
+            (a.violent_bar_threshold_explicit, "--violent-bar-threshold"),
         ]
         .iter()
         .filter(|(set, _)| *set)
@@ -1146,6 +1190,7 @@ fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
         (a.symbol_filters_explicit, "--symbol-filters"),
         // DEF-20261024-02（2026-10-24）：bar 内「强平 vs 开盘撮合」次序，A 股没有强平
         (a.liq_order_explicit, "--liq-order / --liq-vs-fill-order"),
+        (a.violent_bar_threshold_explicit, "--violent-bar-threshold"),
         // 期货专属（2026-10-13）：见到即拒（静默忽略 = 结论变了却无任何信号）
         (a.specs_explicit, "--specs"),
         (a.slippage_ticks_explicit, "--slippage-ticks"),
@@ -1398,6 +1443,10 @@ fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
                    // 为什么要回显：成本假设会改变结论（加密域实测平仓口径差 3pp），
                    // 产物里看不见"这笔费用是按什么费率算的"就无法复现与追责。
                    "fees": fees_json},
+        // 观测项**占位**（DEF-20261024-02，老板 2026-10-24「三域都能生成、无强平域给 0 或 null、
+        // 不许崩」）：A 股没有杠杆/爆仓 ⇒「开盘撮合 vs 强平」的次序问题不存在。字段名与加密域
+        // `crypto.fill_slippage_exposure` 对齐（同一把尺子），`applicable=false` 说明为何是 0/null。
+        "fill_slippage_exposure": fill_slip_not_applicable("ashare"),
         "perf": {
             "total_return": sim_core::fmt::round_n(m.total_return, 6),
             "annualized": sim_core::fmt::round_n(m.annualized, 6),
@@ -1564,8 +1613,9 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             Some(a.symbol_filters.clone())
         },
         liq_trigger: a.liq_trigger,
-        // DEF-20261024-02（2026-10-24）：缺省 liq_first = 历史 run 口径（逐位不变）
+        // DEF-20261024-02（2026-10-24）：缺省 fill_first = 正确语义；legacy 仅复现旧 run
         liq_order: a.liq_order,
+        violent_bar_threshold: a.violent_bar_threshold,
         // 目标权重双向（DEF-20261022-18，2026-10-23）：缺省关 ⇒ 既有 run 逐位不变
         weight_rebalance: a.weight_rebalance,
         rebalance_tol: a.rebalance_tol,
@@ -1697,11 +1747,32 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
         unmodeled_items.push("liquidation_fee");
     }
 
+    // 🔴 **未建模滑点的暴露度**（老板 2026-10-24）：把"fill_first 偏乐观"变成数字。
+    //    开盘成交价只按 `costs.slippage`（固定 bp）计滑点，而真正改变结论的平仓
+    //    常落在振幅 30%~75% 的 bar 上 ⇒ 任何杠杆结论都能自带"我有多依赖未建模滑点"。
+    //    `share` 分母为 0 时给 **null**（"没有平仓"与"0%"是两件事）。
+    //
+    //    两处都要有：`crypto.fill_slippage_exposure`（本仓加密域的规定位置）+
+    //    **顶层同名键**（A 股/期货只有顶层占位块）—— 消费侧因此在三种域里
+    //    **同一把尺子**能找到它。
+    let fill_slip_json = json!({
+        "applicable": true,
+        "domain": "crypto",
+        "threshold": cfg.violent_bar_threshold,
+        "rule": "violent bar = (high - low) / open > threshold; 只统计 fill_mode=next_open 的平/减仓成交（成交价取开盘价的那类）",
+        "n_close_fills": s.fill_slip.n_close_fills as u64,
+        "violent_bar_fills_n": s.fill_slip.violent_bar_fills_n as u64,
+        "violent_bar_fills_share": s.fill_slip.share().map(|v| sim_core::fmt::round_n(v, 6)),
+        "note": "这些笔的真实滑点未建模（只按 costs.slippage 的固定 bp）；结论对其敏感 —— share 越高，杠杆/回撤读数越依赖这个假设",
+    });
+
     Ok(json!({
         "config": {"market": "crypto", "capital": a.capital,
                    "size_fraction": a.size_fraction, "leverage": a.leverage,
                    "max_positions": a.max_positions,
                    "funding_rate": a.funding_rate, "funding_enabled": !a.no_funding},
+        // 顶层同名键（与 A 股/期货的占位块同位置，便于"同一把尺子"消费）
+        "fill_slippage_exposure": fill_slip_json.clone(),
         "perf": {
             "total_return": sim_core::fmt::round_n(m.total_return, 6),
             "annualized": sim_core::fmt::round_n(m.annualized, 6),
@@ -1904,19 +1975,26 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
                 },
             },
             // 🔴 **bar 内「强平 vs 开盘撮合」次序**（`--liq-order`，缺陷单 DEF-20261024-02，
-            //    2026-10-24 开发模式修）：同一根 bar 上，`liq_first`（**缺省 = 历史 run 口径**）
-            //    先用整根 bar 的极值判强平 ⇒ "上一根触发止损、本根开盘卖"的仓位被按爆仓价了结
-            //    （实证单笔差 23~26pp，见缺陷单目录证据）；`fill_first` 先把当根开盘的平/减仓单
-            //    成交，再对剩余仓位判强平。
-            //    ⚠️ 两档都不改缺省语义；`fill_first` 的偏差方向是**偏乐观**（开盘可成交性只按
-            //    `costs.slippage` 建模，不含流动性坍塌的额外滑点）—— 报告里必须写用的是哪一档。
+            //    2026-10-24；**老板同日裁决把缺省改成 `fill_first`**）：
+            //    出场 = "决策在 t 收盘 → 成交在 t+1 **开盘**" ⇒ 仓位在开盘就该已经平掉；
+            //    拿同一根 bar **之后**的极值去强平一个"开盘就已卖出"的仓位是时序倒置
+            //    （实证单笔差 23~26pp，见缺陷单目录证据）。
+            //    `legacy_liq_first` = 2026-10-24 之前的历史口径，**只为复现旧 run 保留**：
+            //    用它时 stderr 有 WARN、这里 `deprecated=true`。
             "liq_order": {
                 "mode": cfg.liq_order.as_str(),
-                "modes_available": ["liq_first", "fill_first"],
-                "default": "liq_first",
-                "meaning": "liq_first = 强平先于当根开盘撮合（悲观下界）/ fill_first = 当根开盘的平、减仓单先成交，再对剩余仓位判强平（乐观上界）",
-                "pessimism_note": "fill_first 只按 costs.slippage 计开盘滑点；流动性坍塌的 bar 里真实开盘卖单会更差 ⇒ 它是**上界**，不能当无偏估计",
+                "modes_available": ["fill_first", "legacy_liq_first"],
+                "default": "fill_first",
+                "deprecated": cfg.liq_order.is_deprecated(),
+                "meaning": "fill_first（缺省、正确语义）= 当根开盘的平、减仓单先成交，再对剩余仓位判强平 / legacy_liq_first = 强平先于当根开盘撮合（历史口径，仅供复现 2026-10-24 之前的 run）",
+                "deprecation_note": "legacy_liq_first 是**错误次序**（用 bar 内部路径抢一个开盘就该成交的卖单），不得用于新结论；'偏乐观'的顾虑见同级的 fill_slippage_exposure",
             },
+            // 🔴 **未建模滑点的暴露度**（老板 2026-10-24）：把"fill_first 偏乐观"变成数字。
+            //    开盘成交价只按 `costs.slippage`（固定 bp）计滑点，而真正改变结论的平仓
+            //    常落在振幅 30%~75% 的 bar 上 ⇒ 任何杠杆结论都能自带"我有多依赖未建模滑点"。
+            //    `share` 分母为 0 时给 **null**（"没有平仓"与"0%"是两件事）。
+            //    ⚠️ 同一份内容也出现在**顶层**（与 A 股/期货的占位块同位置）。
+            "fill_slippage_exposure": fill_slip_json,
             // 🔴 **P1-1 部分强平**（2026-10-23）：能力开关 + 生效证据 + **假设登记**。
             //    `rule` 是本仓的建模规则；官方未公开"减到多少"，所以 `assumption_is` 必须与
             //    数字一起读 —— 别把这里的 buffer 当交易所事实。
@@ -2133,6 +2211,8 @@ fn run_backtest_fut(a: &BacktestArgs) -> Result<serde_json::Value, String> {
         "config": {"market": "fut", "capital": a.capital,
                    "size_fraction": a.size_fraction, "max_positions": a.max_positions,
                    "specs": a.specs, "fill_mode": format!("{:?}", a.fill_mode)},
+        // 观测项占位（同上：期货无强平 ⇒ 不适用，给 0/null，不许崩）
+        "fill_slippage_exposure": fill_slip_not_applicable("fut"),
         "perf": {
             "total_return": sim_core::fmt::round_n(m.total_return, 6),
             "annualized": sim_core::fmt::round_n(m.annualized, 6),

@@ -2553,13 +2553,13 @@
   },
   "0d7acc17d38a": {
    "title": "🚨 加密引擎逐 bar 次序：**强平抢在「当根开盘撮合」之前** ⇒ 杠杆回撤被系统性放大（DEF-20261024-02，2026-10-24）",
-   "line": 2359,
+   "line": 2360,
    "kind": "header",
    "status": "FIXED",
    "carrier": "apps/strategy_rs/src/engine_crypto.rs",
    "judge": "apps/strategy_rs/src/engine_crypto.rs::close_uses_open_price_when_fill_first",
    "review_due": "2027-06-30",
-   "note": "缺省仍 liq_first（历史口径，缺陷单 §5 要求逐位可复现）；改正靠 --liq-order fill_first。判据另见 fill_first_liquidates_only_the_remainder / liq_order_parses_and_defaults_to_liq_first"
+   "note": "2026-10-24 老板二次裁决：缺省改为 fill_first（正确语义），旧次序降级 legacy_liq_first（三处打标、仅复现旧 run）；新增 fill_slippage_exposure 观测项"
   }
  }
 }

@@ -264,9 +264,9 @@ impl LiqTrigger {
 }
 
 /// **同一根 bar 内「强平」与「当根开盘撮合」的先后次序**（`--liq-order`，2026-10-24 缺陷单
-/// DEF-20261024-02）。
+/// DEF-20261024-02；**同日老板拍板：默认改为 `fill_first`，旧次序降级为 legacy**）。
 ///
-/// ## 问题是什么
+/// ## 问题是什么（旧次序的错在哪）
 ///
 /// 引擎逐 bar 的原次序是 `① 资金费 → ② 强平（用当根 high/low）→ ③ 撮合（当根开盘成交）`。
 /// 于是**上一根已经触发止损、决策"本根开盘卖"的仓位**，会在 ② 被按爆仓价了结 ——
@@ -283,43 +283,69 @@ impl LiqTrigger {
 ///
 /// ⇒ 杠杆回测的回撤被**系统性放大**（那天 3x 档 OOS：−60% 量级 → −89%）。
 ///
-/// ## 偏差方向（**两档都是边界，真值在中间**）
+/// ## 🔴 为什么 `FillFirst` 才是**正确语义**（老板 2026-10-24 裁决，三条理由）
 ///
-/// | 口径 | 语义 | 偏差方向 |
-/// |:--|:--|:--|
-/// | [`LiqOrder::LiqFirst`]（**缺省 = 历史 run 口径**） | 先判强平（整根 bar 极值），开盘单根本没机会成交 | **悲观**：真实世界里开盘挂出的卖单会先成交 |
-/// | [`LiqOrder::FillFirst`] | 先把「当根开盘成交的**平/减仓**决策」按开盘价执行，再对**剩余**仓位判强平 | **偏乐观**：开盘价可成交性只是按 `--slippage` 建模（固定 bp），流动性坍塌的 bar 里真实开盘卖单也会滑点 |
+/// 1. **时序一致性**：策略出场是"决策在 t 收盘 → 成交在 t+1 **开盘**"。既然成交时点在开盘那一瞬，
+///    仓位在开盘就该已经平掉；拿同一根 bar **之后**的最低价去强平一个"开盘就已卖出"的仓位，是时序倒置。
+/// 2. **只用可观测价格**：`LegacyLiqFirst` 的结局取决于 **bar 内部路径**（5m 粒度不可观测）；
+///    `FillFirst` 只用开盘价 —— 可观测、可复现。
+/// 3. **实盘对照**：真实交易所里上一根收盘下的市价单在次根开盘就成交，不存在"还挂着单却被强平"；
+///    跳空开盘即爆的情形，成交也仍在开盘那一刻（属 `FillFirst` 分支）。
 ///
-/// ⚠️ **不许把 `FillFirst` 当缺省**：它会让所有历史 run 的成交价/回撤变数 ——
-/// 那是"结论变了却没有信号"，且缺省必须是**可复现的既有口径**（缺陷单 §5 明确要求）。
+/// ## 旧口径为什么还留着（`LegacyLiqFirst`，**已降级、不许用于新结论**）
+///
+/// 只为**复现 2026-10-24 之前的加密 run**（那批 run 的数字只在这个次序下存在）。
+/// 用它的时候**三处都会出声**：CLI/产物 `mode = "legacy_liq_first"` + stderr 警告 +
+/// 产物 `crypto.liq_order.deprecated = true`。
+///
+/// ⚠️ **"`FillFirst` 偏乐观"不是保留旧次序的理由**（老板明确否掉）：那说明的是**滑点模型不够细**
+/// （固定 bp，不随流动性变化），不是"次序应该反过来"。拿错误的次序去代偿滑点 = 用一个系统性
+/// 偏差换另一个。该顾虑已变成**可观测指标** —— 产物 `crypto.fill_slippage_exposure`
+/// （振幅 > 阈值 的 bar 上有多少笔平仓是在**开盘价**成交的），见引擎 `FillSlipExposure`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LiqOrder {
-    /// 缺省 = 现行为：强平先于当根开盘撮合（**悲观下界**）
+    /// **缺省（正确语义）**：先把当根开盘就该成交的**平/减仓**决策成交，再对**剩余**仓位判强平
     #[default]
-    LiqFirst,
-    /// 先执行当根开盘的待成交平/减仓决策，再对剩余仓位判强平（**乐观上界**）
     FillFirst,
+    /// **legacy（2026-10-24 前的历史口径，仅供复现旧 run）**：强平先于当根开盘撮合
+    LegacyLiqFirst,
 }
 
 impl LiqOrder {
-    /// CLI 解析：`liq_first`（缺省）/ `fill_first`（另接受连字符与小写无分隔写法）。
+    /// CLI 解析：`fill_first`（缺省）/ `legacy_liq_first`（旧口径，另兼容旧拼法 `liq_first`）。
     pub fn parse(s: &str) -> Result<Self, String> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "liq_first" | "liq-first" | "liqfirst" => Ok(LiqOrder::LiqFirst),
             "fill_first" | "fill-first" | "fillfirst" => Ok(LiqOrder::FillFirst),
+            // 旧拼法（2026-10-24 之前的旗标取值）仍然接受，但**统一升级成 legacy 名** ——
+            // 拒绝它会让所有照抄旧命令的脚本 rc=2；接受但静默则是"参数被吃掉"。
+            "legacy_liq_first" | "legacy-liq-first" | "legacyliqfirst" | "liq_first"
+            | "liq-first" | "liqfirst" => Ok(LiqOrder::LegacyLiqFirst),
             other => Err(format!(
-                "bad_args: --liq-order 只认 liq_first / fill_first，得到 {other:?}"
+                "bad_args: --liq-order 只认 fill_first（缺省、正确语义）/ legacy_liq_first\
+                 （历史口径，仅供复现旧 run），得到 {other:?}"
             )),
         }
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
-            LiqOrder::LiqFirst => "liq_first",
             LiqOrder::FillFirst => "fill_first",
+            LiqOrder::LegacyLiqFirst => "legacy_liq_first",
         }
     }
+
+    /// 是否 **deprecated**（产物回显与 stderr 警告共用一个判据，别写两处）。
+    pub fn is_deprecated(self) -> bool {
+        matches!(self, LiqOrder::LegacyLiqFirst)
+    }
 }
+
+/// **剧烈 bar 的缺省阈值**（振幅 `(high − low) / open`）—— 只用于观测项
+/// `fill_slippage_exposure`（未建模滑点暴露度），**不影响任何成交**。
+///
+/// 15% 的来历：这个量级的单根 5m 振幅已经等于"3x 强平线（−33%）的一半"，也是
+/// 2025-10-10 崩盘 bar（山寨 −48%~−75%）的下界；低于它的 bar 上固定 bp 滑点还算合理。
+pub const VIOLENT_BAR_THRESHOLD: f64 = 0.15;
 
 /// 年化天数：加密 7×24 → **365**（A 股是 244，两者不可混用）
 pub const BARS_PER_YEAR: u32 = 365;
@@ -1688,15 +1714,28 @@ mod tests {
     // ---------------- DEF-20261024-02 强平 vs 开盘撮合次序（2026-10-24） ----------------
 
     #[test]
-    fn liq_order_parses_and_defaults_to_liq_first() {
-        // 缺省必须是**既有 run 口径**（缺陷单 §5：不许直接改缺省行为）
-        assert_eq!(LiqOrder::default(), LiqOrder::LiqFirst);
-        assert_eq!(LiqOrder::parse("liq_first").unwrap(), LiqOrder::LiqFirst);
-        assert_eq!(LiqOrder::parse("LIQ-FIRST").unwrap(), LiqOrder::LiqFirst);
+    fn liq_order_defaults_to_fill_first_and_keeps_legacy_parseable() {
+        // 🔴 2026-10-24 老板裁决：**缺省 = fill_first**（唯一正确语义）。
+        // 有人把它改回 legacy ⇒ 本行立刻判红，别让"错误口径"悄悄回到缺省。
+        assert_eq!(LiqOrder::default(), LiqOrder::FillFirst);
         assert_eq!(LiqOrder::parse("fill_first").unwrap(), LiqOrder::FillFirst);
         assert_eq!(
             LiqOrder::parse(" fill-first ").unwrap(),
             LiqOrder::FillFirst
+        );
+        // 旧口径：canonical 名 + 旧拼法都必须能解析（仅供复现 2026-10-24 之前的 run）
+        assert_eq!(
+            LiqOrder::parse("legacy_liq_first").unwrap(),
+            LiqOrder::LegacyLiqFirst
+        );
+        assert_eq!(
+            LiqOrder::parse("liq_first").unwrap(),
+            LiqOrder::LegacyLiqFirst,
+            "旧命令照抄也要能跑（统一升级成 legacy 名，不静默）"
+        );
+        assert_eq!(
+            LiqOrder::parse("LIQ-FIRST").unwrap(),
+            LiqOrder::LegacyLiqFirst
         );
         // 拼错必须 fail-closed（静默回落缺省 = "参数被吃掉"，本项目记录在案的坑）
         assert!(LiqOrder::parse("fillfirst!").is_err());
@@ -1705,8 +1744,11 @@ mod tests {
             "短别名不是契约：拼半截必须报错"
         );
         assert!(LiqOrder::parse("liq-and-fill").is_err());
-        assert_eq!(LiqOrder::LiqFirst.as_str(), "liq_first");
         assert_eq!(LiqOrder::FillFirst.as_str(), "fill_first");
+        assert_eq!(LiqOrder::LegacyLiqFirst.as_str(), "legacy_liq_first");
+        // deprecated 标记只对 legacy 为真（产物 `deprecated` 与 stderr 警告共用）
+        assert!(!LiqOrder::FillFirst.is_deprecated());
+        assert!(LiqOrder::LegacyLiqFirst.is_deprecated());
     }
 
     #[test]
