@@ -53,6 +53,8 @@ MAX_DESC = 500
 # whenToUse **不进 catalog**（同一渲染路径只取 description）⇒ 触发词必须写进 description；
 # 本阈值只防"写得失控"，不代表可发现性。
 MAX_WHEN = 600
+#: 收集「仍写着无效 whenToUse」的技能名（汇总成**一条** WARN 用；逐条打 21 行会训练人忽略告警）
+_WHEN_UNUSED: list[str] = []
 MAX_LINES = 120
 
 # 技能在别处的**手工副本**（2026-10-01 review #57 纳入自动校验）：(副本相对路径, 正本相对 CANON 路径)
@@ -120,11 +122,15 @@ def audit_skill(p: Path):
         if nm != name:
             errs.append(f"name（{nm}）与目录名（{name}）不一致 —— 加载器按目录名索引，会查不到")
     dlen = len(vals.get("description", ""))
-    wlen = len(vals.get("whenToUse", ""))
     if dlen > MAX_DESC:
         warns.append(f"description {dlen} 字 > {MAX_DESC}（目录预算，建议精简）")
-    if wlen > MAX_WHEN:
-        warns.append(f"whenToUse {wlen} 字 > {MAX_WHEN}")
+    # 🔴 **`whenToUse` 是无效字段**（2026-10-24 用 `dsh-skill-creator` 的 `validate.mjs` 实测）：
+    #    DSH 的 catalog 与加载包装器**只渲染 `description`**，`whenToUse` 存了但**哪里都不显示**
+    #    ⇒ 写在里面的触发词等于没写（`.agents\docs\技能体系.md` L62 早有这条结论，
+    #      但 21 个技能还在写）。判据从"检查长度"改成"提示删除"，
+    #      并**汇总成一条**（逐条打 21 行会训练人忽略告警）。
+    if vals.get("whenToUse"):
+        _WHEN_UNUSED.append(name)
     nlines = len(text.splitlines())
     if nlines > MAX_LINES:
         warns.append(f"SKILL.md {nlines} 行 > {MAX_LINES}（约定 SKILL.md=铁律+路由，细节下沉 references/）")
@@ -149,7 +155,9 @@ def audit_skill(p: Path):
                 warns.append(
                     f"跨技能引用 references/{rel}（本技能无此文件；若指他技能请写明技能名）")
     return {"name": name, "ok": not errs, "errors": errs, "warnings": warns,
-            "lines": nlines, "desc_len": dlen, "when_len": wlen}
+            "lines": nlines, "desc_len": dlen,
+            # `when_len` 保留字段（下游 JSON 消费者兼容），但**不再参与判据**（DSH 不渲染 whenToUse）
+            "when_len": len(vals.get("whenToUse", ""))}
 
 
 def extra_copies_state():
@@ -260,6 +268,11 @@ def main() -> int:
         return 0 if ok else 1
     errors = [f"{s['name']}: {e}" for s in skills for e in s["errors"]]
     warns = [f"{s['name']}: {w}" for s in skills for w in s["warnings"]]
+    if _WHEN_UNUSED:
+        warns.append(
+            f"{len(_WHEN_UNUSED)} 个技能仍写着 `whenToUse`（**DSH 不渲染它**，只有 `description` 参与触发）"
+            f" ⇒ 把独有触发词并进 description 后删掉该行：{', '.join(sorted(_WHEN_UNUSED)[:8])}"
+            + ("…" if len(_WHEN_UNUSED) > 8 else ""))
     errors += copy_diffs          # 手工副本与正本不一致 = 硬失败（见 extra_copies_state）
     if args.json:
         print(json.dumps({"schema": 1, "ok": not errors and same, "command": "技能体检",

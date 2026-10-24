@@ -1,7 +1,7 @@
 ---
 name: live-cli
-description: A-data **实盘**统一手册（A 股信号台 apps\live + 加密实盘 apps\live_crypto + 服务器容器部署运维）。本技能应在用户要求"出今天的操作单/盘后信号"、"该买什么/该卖什么/持仓/记成交"、"盘中看一眼/尾盘预演"、"信号准不准/复盘"、"doctor/守门不过"、"部署策略/上线/发版/换策略/回滚"、"实盘服务器状态/容器起来了吗"、"策略为什么没有信号/一直不开仓"、"容器 unhealthy/对账报错"、"币安 key 是哪个环境/代理/连不上服务器"时使用，或提到 python -m live、live signals、live run --realtime、操作单.md、远端实盘.py、远端部署.py、docker compose、adata-crypto、ADATA_CRYPTO_MODE、intraday、live_crypto、soak、mihomo 时使用。策略文件走 strategy-dev；回测走 backtest-cli；日更走 data-cli；池走 pool-cli。
-whenToUse: '当用户说「实盘/操作单/今天买什么/该不该卖/持仓/记成交/回填/盘中/实时/快照/尾盘/预演/复盘/信号准不准/有没有信号/doctor/守门/人工下单/部署策略/上线/发版/换策略/服务器/容器/unhealthy/没信号/回滚/连不上」等,或 Agent 要驱动 python -m live 的 21 个子命令、要看服务器上那两个容器、要诊断"策略为什么不动"时。'
+description: A-data 实盘统一手册（A 股信号台 apps\live + 加密实盘 apps\live_crypto + 服务器容器部署运维）。Use when 用户要求出今天的操作单/盘后信号、该买什么该卖什么、持仓/记成交、盘中看一眼/尾盘预演、信号准不准/复盘、doctor/守门不过、部署策略/上线/发版/换策略/回滚、实盘服务器状态/容器起来了吗、策略为什么没有信号/一直不开仓、容器 unhealthy/对账报错、币安 key 是哪个环境/代理/连不上服务器；或提到 python -m live、live signals、操作单.md、远端实盘.py、远端部署.py、docker compose、adata-crypto、ADATA_CRYPTO_MODE、intraday、live_crypto、soak、mihomo。策略文件走 strategy-dev；回测走 backtest-cli；日更走 data-cli；池走 pool-cli。
+
 ---
 
 # A-data 实盘（live-cli）—— 信号台 · 加密实盘 · 容器部署

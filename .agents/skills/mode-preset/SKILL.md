@@ -1,7 +1,7 @@
 ---
 name: mode-preset
-description: 'DSH 双模式预设（dev 开发模式 / prod 生产模式）的装配·自检·改动·卸载手册(E:\A-data)。本技能应在用户要求"装预设/换模式/切开发模式/切生产模式/预设不生效/预设选不到/预设坏了/改预设/给预设加工具/卸载预设"，或 Agent 需要核对预设装配状态（Loader 行是否 active、preset 行数、源码目录是否还在、两个预设有没有漂移）、按协议改 persona/工具矩阵并重新装配时使用。⚠️ 管的是**预设这条 Harness 侧落地链**(bundle→install_bundle→Loader 行→新会话验证)与**两个预设有无漂移**；系统定义走 .agents\docs\投资系统总纲.md §6，开发岗位走 dev-mode，投资服务岗位走 prod-mode。'
-whenToUse: '当用户说「装预设/切模式/开发模式/生产模式/这个预设选不到/没生效/改一下你的人设或工具/卸载预设」，或 Agent 要核对装配状态（Loader 行 / preset 行数 / 源码目录）、按顺序改 persona 与工具矩阵、或排查「预设声明了但会话里没人格」时。'
+description: 'DSH 双模式预设（dev 开发模式 / prod 生产模式）的装配·自检·改动·卸载手册(E:\A-data)。本技能应在用户要求"装预设/换模式/切开发模式/切生产模式/预设不生效/预设选不到/预设坏了/改预设/给预设加工具/卸载预设"，或 Agent 需要核对预设装配状态（Loader 行是否 active、preset 行数、源码目录是否还在、两个预设有没有漂移）、按协议改 persona/工具矩阵并重新装配时使用。⚠️ 管的是**预设这条 Harness 侧落地链**(bundle→install_bundle→Loader 行→新会话验证)与**两个预设有无漂移**；系统定义走 .agents\docs\投资系统总纲.md §6，开发岗位走 dev-mode，投资服务岗位走 prod-mode。 当用户说「装预设/切模式/开发模式/生产模式/这个预设选不到/没生效/改一下你的人设或工具/卸载预设」，或 Agent 要核对装配状态（Loader 行 / preset 行数 / 源码目录）、按顺序改 persona 与工具矩阵、或排查「预设声明了但会话里没人格」时。'
+
 ---
 
 # 双模式预设装配手册（mode-preset）

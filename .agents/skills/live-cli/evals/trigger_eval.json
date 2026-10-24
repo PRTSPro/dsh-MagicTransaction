@@ -1,0 +1,23 @@
+[
+  {"query": "把 crypto_panic_rev_5m_2layer 部署到服务器上，明天开盘就跑起来", "should_trigger": true},
+  {"query": "服务器上那个 5m 恐慌反转策略怎么一直没信号啊，帮我看看它到底有没有在跑", "should_trigger": true},
+  {"query": "实盘容器 unhealthy 了，health 里哪条没过？", "should_trigger": true},
+  {"query": "今天该买什么，出个操作单给我", "should_trigger": true},
+  {"query": "我昨天买了 000001 两万股，成交价 12.35，帮我记一下", "should_trigger": true},
+  {"query": "加密实盘那个版本有问题，回滚到上一个吧", "should_trigger": true},
+  {"query": "我给你的这个币安 key 是 testnet 还是实盘环境的？", "should_trigger": true},
+  {"query": "盘中看一眼，现在持仓浮动盈亏多少", "should_trigger": true},
+  {"query": "A 股那套也发到服务器上吧，以后每天自动出单，我不在这台机器上也能看", "should_trigger": true},
+  {"query": "ssh 连 192.0.2.12 超时了，是不是服务器挂了", "should_trigger": true},
+
+  {"query": "帮我写一个 5m 反转策略，单根跌 2% 就抄底，持有 12 根", "should_trigger": false},
+  {"query": "跑一下 crypto_panic_rev_5m 的回测，我要看 2025 年 10 月到现在的夏普和 MDD", "should_trigger": false},
+  {"query": "把这条交易纪律存进知识库：亏损超过 5% 必须停手", "should_trigger": false},
+  {"query": "今天的加密日更跑完了吗，ducklake_crypto 的水位到哪了", "should_trigger": false},
+  {"query": "刷新一下 csi800_pit 这个池子的成分股", "should_trigger": false},
+  {"query": "查一下 BTC 最近 30 天的资金费率和年化", "should_trigger": false},
+  {"query": "把这个文件用 gzip 加密一下再发给我", "should_trigger": false},
+  {"query": "帮我把这份 PDF 报告部署到公司内网服务器上，让同事能下载", "should_trigger": false},
+  {"query": "docker 容器怎么限制内存上限？我另一个项目的 node 服务老是 OOM", "should_trigger": false},
+  {"query": "我想写个 skill，把实盘部署那套流程固化下来，怎么做", "should_trigger": false}
+]
