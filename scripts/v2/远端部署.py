@@ -27,7 +27,11 @@ r"""远端部署.py —— 实盘服务器的**首次部署 / 灾难恢复 / 凭
     put <本地文件>... --remote-dir /srv/adata/images   # 传文件（带进度）
     load <镜像名>              # 服务器侧 docker load 一个已传的 .tar.gz
     key-check [--env testnet]  # 核验币安 API key 属于哪个环境（只读端点，绝不下单）
-    proxy-install              # 用**本机 Clash 的自建节点**在服务器装 mihomo（境内→币安）
+    proxy-install [--bin <路径>]  # 用**本机 Clash 的自建节点**在服务器装 mihomo（境内→币安）
+
+**公共旗标**：`--json`（机器接口，envelope `schema=1`）。
+**各子命令自有旗标**：`ssh --timeout <秒>`（默认 180）· `put --remote-dir <目录>`（必填）·
+`proxy-install --bin <mihomo 二进制本地路径>`（已在 `/opt/mihomo` 时可省）。
 
 ## 退出码
 
@@ -57,7 +61,10 @@ def _cfg() -> dict:
             _fail("bad_args", f"{CFG} 读不懂：{e}", False, 2)
     for env, k in (("ADATA_REMOTE_HOST", "host"), ("ADATA_REMOTE_USER", "user"),
                    ("ADATA_REMOTE_PORT", "port"), ("ADATA_REMOTE_KEY", "key"),
-                   ("ADATA_REMOTE_DIR", "compose_dir")):
+                   ("ADATA_REMOTE_DIR", "compose_dir"),
+                   # 密码：**只在 bootstrap / 首次装 key 时用**（日常走 key）。
+                   # 2026-10-24 老板令：地址/账户/密码/key 一律走环境变量 ⇒ 新会话不必再问。
+                   ("ADATA_REMOTE_PASSWORD", "password")):
         v = os.environ.get(env)
         if v:
             c[k] = int(v) if k == "port" else v

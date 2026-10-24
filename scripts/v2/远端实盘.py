@@ -71,7 +71,10 @@ def _load_cfg() -> dict:
             raise SystemExit(f"[bad_config] {CFG} 读不懂：{e}")
     for env, key in (("ADATA_REMOTE_HOST", "host"), ("ADATA_REMOTE_USER", "user"),
                      ("ADATA_REMOTE_PORT", "port"), ("ADATA_REMOTE_KEY", "key"),
-                     ("ADATA_REMOTE_DIR", "compose_dir")):
+                     ("ADATA_REMOTE_DIR", "compose_dir"),
+                     # 密码读进配置（日常 ssh 走 BatchMode=yes 用不到它；
+                     # 只在 key 缺失/首次装 key 时由 `远端部署.py bootstrap` 消费）
+                     ("ADATA_REMOTE_PASSWORD", "password")):
         v = os.environ.get(env)
         if v:
             cfg[key] = int(v) if key == "port" else v

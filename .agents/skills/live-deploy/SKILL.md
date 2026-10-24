@@ -24,11 +24,16 @@ whenToUse: '当用户说「部署策略/上线/发版/更新服务器上的策�
 %PY% scripts\v2\远端部署.py ssh -- 'docker logs --tail 20 adata-crypto'
 ```
 
+🔴 **凭据已在 User 级系统环境变量里**（2026-10-24 老板令）—— **不要问用户要密码/IP**：
+`ADATA_REMOTE_HOST` / `ADATA_REMOTE_USER` / `ADATA_REMOTE_PORT` / `ADATA_REMOTE_KEY` /
+`ADATA_REMOTE_PASSWORD`（兜底）/ `ADATA_REMOTE_DIR` / `BINANCE_API_KEY` / `BINANCE_API_SECRET` /
+`ADATA_CRYPTO_PROXY`。优先级 **环境变量 > `_state\远端实盘.json`**（文件缺了照样能跑，实测过）。
+
 **连不上时**（rc=255/1）按顺序查：
-① `_state\远端实盘.json` 有没有 host/user/key；
+① 环境变量在不在（`[Environment]::GetEnvironmentVariable('ADATA_REMOTE_HOST','User')`）；
 ② `ssh-keygen -R <ip>` 清旧 host key（**实测踩过**：host key 变了会 `Host key verification failed`）；
 ③ 用户要不在 `docker` 组（`sudo usermod -aG docker ubuntu`，**需重连生效**）；
-④ `远端实盘.py` 走 `BatchMode=yes` **不支持密码** ⇒ 首次部署用 `远端部署.py` 的 paramiko 路径。
+④ `远端实盘.py` 走 `BatchMode=yes` **不支持密码** ⇒ 首次部署用 `远端部署.py`（paramiko，支持密码）。
 
 ## 2. 部署/换策略（最常见的活）
 
