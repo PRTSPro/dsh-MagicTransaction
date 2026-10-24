@@ -21,7 +21,8 @@
 >      （**改它 = 改"什么算合格"，必须走老板**；确需改由人跑 `--accept <id>` 签字）
 > 判据（WARN，不判红）：`open` 超过 `--stale-days`（缺省 14）天仍未清。
 >
-> 用法：%PY% scripts\\v2\\质检\\缺陷单体检.py [--json] [--self-test] [--stale-days N] [--accept ID ...]
+> 用法：%PY% scripts\\v2\\质检\\缺陷单体检.py [--json] [--self-test] [--stale-days N] [--accept ID ... --by <签字人> --why <理由>]
+>   ⚠️ `--accept` 必须带 `--by/--why`（2026-10-24 起）：签字流水落 `_state\\质检\\缺陷单签字.jsonl`，只增不改。
 > 退出码：0 PASS / 1 FAIL（--self-test 时 0 = 全部用例通过）/ 2 用法错误
 """
 from __future__ import annotations
@@ -279,6 +280,32 @@ def self_test() -> int:
     return 0 if ok else 1
 
 
+def _write_signature_log(accept: set[str], base: dict, new_state: dict,
+                         signer: str, why: str) -> None:
+    """把 `--accept` 的签字追加成审计流水（**只增不改**，D6 事后可追溯）。
+
+    为什么另开一个 jsonl 而不是改基线：基线每次全绿就被整体重写（`BASELINE.write_text`），
+    事中那次改动在磁盘上会被抹平 —— 2026-10-24 实测「68 张全部与基线一致」，
+    「昨天的判据改动」已不可从指纹侧追溯。流水文件只 append，永不重写。
+    """
+    import datetime as _dt
+    p = BASELINE.parent / "缺陷单签字.jsonl"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    rows = []
+    for tid in sorted(accept):
+        olds = [d for d, sha in base.get("acceptance", {}).items()
+                if sha != new_state.get("acceptance", {}).get(d)]
+        rows.append({"ts": _dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+                     "id": tid, "by": signer, "why": why,
+                     "changed_dirs": olds,
+                     "old_sha": {d: base.get("acceptance", {}).get(d) for d in olds},
+                     "new_sha": {d: new_state.get("acceptance", {}).get(d) for d in olds}})
+    with p.open("a", encoding="utf-8") as fh:
+        for r in rows:
+            fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+    print(f"  签字已留痕：{p}（{len(rows)} 条）")
+
+
 def main() -> int:
     _force_utf8()
     args = sys.argv[1:]
@@ -287,12 +314,18 @@ def main() -> int:
     as_json = "--json" in args
     accept: set[str] = set()
     stale_days = 14
+    signer = ""
+    sign_why = ""
     for i, a in enumerate(args):
         if a == "--accept":
             j = i + 1
             while j < len(args) and not args[j].startswith("--"):
                 accept.add(args[j])
                 j += 1
+        if a == "--by" and i + 1 < len(args):
+            signer = args[i + 1]
+        if a == "--why" and i + 1 < len(args):
+            sign_why = args[i + 1]
         if a == "--stale-days" and i + 1 < len(args):
             try:
                 stale_days = int(args[i + 1])
@@ -300,10 +333,21 @@ def main() -> int:
                 print("--stale-days 需要整数", file=sys.stderr)
                 return 2
 
+    # 🔴 2026-10-24（老板 grill 选项 A）：`--accept` 是「改什么算合格」的签字通道，
+    # 必须留下**谁签的 / 为什么 / 旧指纹→新指纹**。此前只有一句口头授权，
+    # 会话结束就只剩代码注释里的自述（复盘 2026-10-23 撞到的实例）。
+    if accept and not (signer and sign_why):
+        print("bad_args: --accept 必须同时给 --by <签字人> 与 --why <理由>"
+              "（改验收判据 = 改「什么算合格」，签字要可追溯）", file=sys.stderr)
+        return 2
+
     tickets, fails = inspect(DEFECT_ROOT)
     base = load_baseline()
     f2, new_state = check_fingerprints(tickets, base, accept)
     fails.extend(f2)
+    if accept and not fails:
+        _write_signature_log(accept, base, new_state, signer, sign_why)
+
     warns = check_stale(tickets, stale_days, date.today())
     counts = {s: sum(1 for t in tickets if t["front"].get("status") == s) for s in STATUSES}
     facts = {"n": len(tickets), "counts": counts,
@@ -336,8 +380,8 @@ if __name__ == "__main__":
     # ── CLI 守卫（.agents\docs\CLI接口规范.md §6；门禁「CLI 契约」域 F2/F6）──────────
     # -h/--help 打用法退 0；未知旗标 bad_args 退 2；取值旗标缺值 bad_args。
     # `_cli` 导入即做 stdout/stderr 编码兜底（GBK 管道下打 ⇒/✓ 不再崩，已知陷阱 14）。
-    _KNOWN_FLAGS = ('--accept', '--json', '--self-test', '--stale-days')
-    _VALUE_FLAGS = ('--accept', '--stale-days')
+    _KNOWN_FLAGS = ('--accept', '--by', '--why', '--json', '--self-test', '--stale-days')
+    _VALUE_FLAGS = ('--accept', '--by', '--why', '--stale-days')
     import os as _os_q, sys as _sys_q
     _here_q = _os_q.path.dirname(_os_q.path.abspath(__file__))
     for _d_q in (_here_q, _os_q.path.dirname(_here_q)):

@@ -2977,6 +2977,14 @@ def main() -> int:
            "pending": pending_any, "busy": busy_any,
            "lock": {k: v for k, v in (lock_info or {}).items() if k != "blocker"},
            "priority": a.priority, "yields": yields}
+    # 🔴 2026-10-24（老板 grill 选项 A：保留逃生口，但每次使用必须留痕）：
+    # `--no-writer-guard` 关掉的是「进程名启发式」这半条守卫（文件锁仍独占），
+    # 属**有限放宽**。此前它只打在 stdout 一行里，台账查不到 ⇒ 事后无法回答
+    # "这轮为什么没等别人"。现在钉进台账，门禁/复盘可读。
+    if getattr(a, "no_writer_guard", False):
+        doc["guard_relaxed"] = {"flag": "--no-writer-guard",
+                                "scope": "跳过 check_external 进程表启发式；文件锁仍独占",
+                                "note": "老板 2026-10-24 批准保留；使用即记，见 IMP-20261024-02"}
     if yield_abort is not None:
         # 🔴 让路失败 ⇒ **不许 rc=0 假装做完**：verdict 换成显式结论、台账单列，退出码 3。
         doc["verdict"] = "YIELD_FAILED(让路失败，稍后再试)"
