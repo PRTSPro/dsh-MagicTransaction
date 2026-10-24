@@ -29,6 +29,9 @@ whenToUse: '当用户说「部署策略/上线/发版/更新服务器上的策�
 `ADATA_REMOTE_PASSWORD`（兜底）/ `ADATA_REMOTE_DIR` / `BINANCE_API_KEY` / `BINANCE_API_SECRET` /
 `ADATA_CRYPTO_PROXY`。优先级 **环境变量 > `_state\远端实盘.json`**（文件缺了照样能跑，实测过）。
 
+📋 **明文台账 = `_state\实盘凭据.md`**（本地私有、**永不进远端**）：所有地址/账号/密码/key +
+换机器时一条命令恢复环境变量。**要查具体值就读它**，别在对话里问老板。
+
 **连不上时**（rc=255/1）按顺序查：
 ① 环境变量在不在（`[Environment]::GetEnvironmentVariable('ADATA_REMOTE_HOST','User')`）；
 ② `ssh-keygen -R <ip>` 清旧 host key（**实测踩过**：host key 变了会 `Host key verification failed`）；
