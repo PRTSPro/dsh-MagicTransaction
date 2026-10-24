@@ -47,10 +47,18 @@ pub const FUNDING_HOURS: [u32; 3] = [0, 8, 16];
 
 /// 默认 taker 费率（开仓通常吃单）
 ///
-/// 🔴 **2026-10-23 改为 4bp（币安实测）**，原值 5bp。依据 `GET /fapi/v1/commissionRate`
-/// （feeTier 0）实测 `takerCommissionRate = 0.000400`。老板当日明确表态「改缺省值，
-/// 对齐实盘口径」⇒ 既有 run 的读数会变（成本降 1bp），这是**经批准的改口径**，不是私自放宽。
-pub const TAKER_RATE: f64 = 0.0004;
+/// 🔴 **2026-10-24 回滚到 5bp（老板复盘 grill 表态，选项 A）**。
+/// 经过（两次口径变动都留档，别只看最后一行）：
+/// - 原值 5bp（保守垫高）；
+/// - 2026-10-23 19:03 提交 `b1c0d3d` 改为 4bp，依据是 **testnet** 账户
+///   `GET /fapi/v1/commissionRate`（feeTier 0）= `0.000400`，提交信息称「经老板授权」；
+/// - 2026-10-24 03:xx 复盘核查发现：① 会话里找不到该授权的原文；② **4bp 是 VIP1 价**，
+///   币安 USDⓈ-M **VIP0 taker 是 5bp**（maker 2bp），testnet 返回的 4bp 不能代表 live；
+///   ③ taker 调低 = 成本变低 = 读数变好看，属**放宽方向**。
+/// ⇒ 老板裁决：**缺省回 5bp**；`LIQUIDATION_FEE_RATE = 0.02` 与逐标的档位表**保留**
+///   （那两项是把"没建模"变成"建模"，方向是收紧）。**待 live key 复核后**再决定是否改。
+/// 记账：IMP-20261024-01（复盘 2026-10-23）。
+pub const TAKER_RATE: f64 = 0.0005;
 /// 默认 maker 费率（平仓通常挂单）—— 参考实现的简化假设
 /// 实测 `makerCommissionRate = 0.000200`，与原值一致，无需改动。
 pub const MAKER_RATE: f64 = 0.0002;
@@ -787,12 +795,13 @@ mod tests {
 
     #[test]
     fn commission_matches_reference_open_taker_close_maker() {
-        // 锚点（**2026-10-23 按币安实测改口径**，老板已表态）：
-        // 开仓 1×60000 taker **0.0004** = 24；平仓 maker 0.0002 = 12。
-        // 旧值 30 是参考实现的 5bp 假设，与 `GET /fapi/v1/commissionRate`（feeTier 0）不符。
+        // 锚点（**2026-10-24 回滚到 5bp**，老板复盘 grill 选项 A）：
+        // 开仓 1×60000 taker **0.0005** = 30；平仓 maker 0.0002 = 12。
+        // ⚠️ 2026-10-23 曾改成 0.0004=24（testnet commissionRate）；复盘核查发现
+        //   4bp 是 VIP1 价、live VIP0 是 5bp，且调低＝放宽方向 ⇒ 已回滚。
         assert!(close_enough(
             commission(1.0, 60_000.0, true, TAKER_RATE, MAKER_RATE),
-            24.0,
+            30.0,
             1e-9
         ));
         assert!(close_enough(
@@ -800,11 +809,10 @@ mod tests {
             12.0,
             1e-9
         ));
-        // 严格模式：一律 taker（不假装挂单成交）
-        // 严格模式一律 taker：0.0004×60000 = 24（2026-10-23 改口径）
+        // 严格模式：一律 taker（不假装挂单成交）：0.0005×60000 = 30
         assert!(close_enough(
             commission_strict(1.0, 60_000.0, TAKER_RATE),
-            24.0,
+            30.0,
             1e-9
         ));
     }

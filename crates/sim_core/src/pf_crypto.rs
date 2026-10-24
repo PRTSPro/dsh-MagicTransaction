@@ -787,14 +787,14 @@ mod tests {
     #[test]
     fn open_locks_margin_and_charges_taker() {
         let mut pf = PfCrypto::new(100_000.0);
-        // 1×60000 @ 10x：保证金 6000、taker 费 24（滑点默认 0.0005 → 成交价 60030）
+        // 1×60000 @ 10x：保证金 6000、taker 费 30（滑点默认 0.0005 → 成交价 60030）
         pf.slippage = 0.0; // 先关掉滑点，把费用口径单独钉死
         pf.open("BTCUSDT", 1, 60_000.0, 1.0, "t0", Some(10.0))
             .unwrap();
         assert!((pf.positions["BTCUSDT"].margin - 6_000.0).abs() < 1e-9);
-        // 2026-10-23 改口径：taker 0.0004（币安实测）⇒ 60000×0.0004 = 24
-        assert!((pf.total_fees - 24.0).abs() < 1e-9, "taker 0.0004×60000=24");
-        assert!((pf.cash - (100_000.0 - 6_000.0 - 24.0)).abs() < 1e-9);
+        // 2026-10-24 回滚：taker 0.0005（live VIP0）⇒ 60000×0.0005 = 30
+        assert!((pf.total_fees - 30.0).abs() < 1e-9, "taker 0.0005×60000=30");
+        assert!((pf.cash - (100_000.0 - 6_000.0 - 30.0)).abs() < 1e-9);
         assert!((pf.equity(&marks(&[("BTCUSDT", 60_000.0)])) - (pf.cash + 6_000.0)).abs() < 1e-9);
     }
 
@@ -1379,7 +1379,7 @@ mod tests {
         let trade = &pf.trades[1];
         assert_eq!(trade["price"], json!(59_940.0));
         assert!(
-            (trade["fee"].as_f64().unwrap() - 59_940.0 * 0.0004).abs() < 1e-6,
+            (trade["fee"].as_f64().unwrap() - 59_940.0 * 0.0005).abs() < 1e-6,
             "taker 费率：{:?}",
             trade["fee"]
         );
@@ -1398,7 +1398,7 @@ mod tests {
         assert_eq!(trade["liquidation"], json!(true));
         assert_eq!(trade["price"], json!(53_946.0), "强平再叠 10bp 滑点");
         assert!(
-            (trade["fee"].as_f64().unwrap() - 53_946.0 * 0.0004).abs() < 1e-6,
+            (trade["fee"].as_f64().unwrap() - 53_946.0 * 0.0005).abs() < 1e-6,
             "强平按 taker：{:?}",
             trade["fee"]
         );
