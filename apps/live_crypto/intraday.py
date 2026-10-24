@@ -323,7 +323,17 @@ def _fill_px(client: UmClient, symbol: str, order: dict) -> tuple[float, str]:
 
 def _order_placed(client: UmClient, *, symbol: str, side: str, qty, cid: str,
                   reduce_only: bool = False) -> dict:
-    """下 MARKET 单并回填交易所侧信息（失败抛异常，由调用方隔离）。"""
+    """下 MARKET 单并回填交易所侧信息（失败抛异常，由调用方隔离）。
+
+    🔴 **数量一律规整成 `Decimal`**（2026-10-24 实测事故）：
+    `UmClient.place_order` 的参数校验**拒绝 float**（`UmConfigError: 参数 521.0 是 float`）。
+    入场侧的 `qty` 由 `quantize_qty(Decimal(...))` 得来（本来就是 Decimal），没问题；
+    但**出场侧的 `qty` 是从台账读回来的**（DuckDB `REAL` ⇒ Python `float`）⇒ 每 5 分钟被拒一次，
+    **连续失败 8 小时、仓位一直平不掉**（`事件仓 开1 平0`、`expiry None → None`）。
+    ⇒ 在**唯一的下单出口**统一转换，别再指望每个调用点自己记得。
+    """
+    if not isinstance(qty, Decimal):
+        qty = Decimal(str(qty))
     r = client.place_order(symbol=symbol, side=side, order_type="MARKET",
                            new_client_order_id=cid, quantity=qty,
                            reduce_only=True if reduce_only else None)
@@ -881,6 +891,13 @@ def main(argv: list[str] | None = None) -> int:
     print(f"行情 {res['bars'].get('n_symbols')}/{len(load_spec(a.strategy)['symbols'])} 只到位"
           f"（错误 {res['bars'].get('n_errors', 0)}）")
     for e in res.get("exits") or []:
+        if e.get("error"):
+            # 🔴 **平仓失败必须显式打出来**（2026-10-24 实测教训）：原先这行只打
+            #    `{reason} {entry_px} → {exit_px} pnl=`，而异常分支没有那些字段 ⇒
+            #    日志永远显示 `expiry None → None pnl=None`，看起来像"没到期待平"，
+            #    实际是**下单被拒**（`qty` 是 float）已连错 8 小时。
+            print(f"  出场失败 {e.get('symbol'):14s} {e.get('reason'):6s} {e.get('error')}")
+            continue
         print(f"  出场 {e.get('symbol'):14s} {e.get('reason'):6s} "
               f"{e.get('entry_px')} → {e.get('exit_px')}  pnl={e.get('pnl')}")
     for e in res.get("entries") or []:
