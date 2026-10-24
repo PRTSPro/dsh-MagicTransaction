@@ -927,8 +927,10 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
         "--notional-lev": "", "--leverage-brackets": "", "--symbol-filters": "",
         "--liq-fee-fallback": "", "--liq-partial-buffer": "", "--liq-trigger": "",
         # DEF-20261024-02（2026-10-24）：bar 内「强平 vs 开盘撮合」次序
-        # （`liq_first` 缺省 = 历史口径 / `fill_first`）。别名 `--liq-vs-fill-order`。
-        "--liq-order": "", "--liq-vs-fill-order": "",
+        # （**缺省 fill_first = 正确语义**；`legacy_liq_first` 仅复现 2026-10-24 之前的 run）。
+        # 别名 `--liq-vs-fill-order`。`--violent-bar-threshold` 只影响观测项
+        # `crypto.fill_slippage_exposure`，**不影响成交**。
+        "--liq-order": "", "--liq-vs-fill-order": "", "--violent-bar-threshold": "",
     }
     nums: dict[str, float] = {}          # 只在显式给出时进 pl（缺省由本函数补五件套）
     given: set[str] = set()
@@ -1117,7 +1119,7 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
         "--taker-rate", "--maker-rate", "--slippage",
         "--notional-lev", "--leverage-brackets", "--symbol-filters",
         "--liq-fee-fallback", "--liq-partial-buffer", "--liq-partial", "--liq-trigger",
-        "--liq-order", "--liq-vs-fill-order",
+        "--liq-order", "--liq-vs-fill-order", "--violent-bar-threshold",
     ) if k in given]
     if _crypto_flags_given:
         from .sources import resolve_domain as _rd3
@@ -1155,6 +1157,15 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
                       f"{strs['--liq-vs-fill-order']!r}）")
     if _lo:
         pl["liq_order"] = _lo
+    if strs["--violent-bar-threshold"]:
+        try:
+            _vbt = float(strs["--violent-bar-threshold"])
+        except ValueError:
+            raise BadArgs(f"--violent-bar-threshold 须为数字，"
+                          f"得到 {strs['--violent-bar-threshold']!r}") from None
+        if not (0.0 <= _vbt < 1.0):
+            raise BadArgs(f"--violent-bar-threshold 须在 [0,1)（振幅占比），得到 {_vbt}")
+        pl["violent_bar_threshold"] = _vbt
     for _flag, _pk in (("--leverage-brackets", "leverage_brackets"),
                        ("--symbol-filters", "symbol_filters")):
         if strs[_flag]:

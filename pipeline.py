@@ -119,6 +119,13 @@ def _run_exe(exe: str, bars: str, decisions: str, fill_mode: str, defer_max: str
         cmd += ["--defer-max", defer_max]
     cmd += extra + ["--json"]
     r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    # 🔴 **引擎的 WARN 不许吞掉**（2026-10-24）：`_run_exe` 原先只在失败时用 `r.stderr`，
+    #    成功路径上引擎的 `WARN: ...` 全部消失（实测 `--liq-order legacy_liq_first` 的
+    #    废弃警告、`--leverage-brackets` 的档位警告都到不了调用者）。只转发以 `WARN:`
+    #    开头的行（引擎自己的告警约定），其余静默 —— 不把无关噪声倒进调用方 stderr。
+    for _ln in (r.stderr or "").splitlines():
+        if _ln.startswith("WARN:"):
+            print(_ln, file=sys.stderr)
     if not r.stdout.strip():
         raise BadArgs(f"回测无输出 rc={r.returncode}: {r.stderr[:400]}")
     out = json.loads(r.stdout)
@@ -1111,7 +1118,8 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     _LEV_KEYS = ("notional_lev", "liq_fee_fallback", "liq_partial", "liq_partial_buffer",
                  "leverage_brackets", "symbol_filters", "liq_trigger",
                  # DEF-20261024-02（2026-10-24）：bar 内「强平 vs 开盘撮合」次序
-                 "liq_order")
+                 # + 未建模滑点暴露度的阈值（观测项，不影响成交）
+                 "liq_order", "violent_bar_threshold")
     if _rd.key != "crypto":
         _lev_hit = [k for k in _LEV_KEYS
                     if pl.get(k) is not None or strat.config.get(k) is not None
@@ -1198,11 +1206,24 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         if _lt is not None:
             crypto_extra += ["--liq-trigger", str(_lt)]
         # bar 内「强平 vs 开盘撮合」次序（DEF-20261024-02，2026-10-24）：
-        # liq_first（缺省 = 历史 run 口径，逐位可复现）/ fill_first（开平仓单先按开盘价成交）。
-        # **不传就不传** —— 缺省由引擎给（改成显式传 "liq_first" 也等价，但没有必要）。
+        # **缺省 fill_first = 正确语义**（老板 2026-10-24 裁决）；
+        # `legacy_liq_first` 只用于复现 2026-10-24 之前的 run（引擎会 stderr 警告）。
+        # **不传就不传** —— 缺省由引擎给（显式传 "fill_first" 也等价，但没有必要）。
         _lo = _crypto_opt("liq_order")
         if _lo is not None:
+            # 打标**最早一次**：不管它是从 CLI 还是策略 CONFIG 来的，只要选的是旧口径就先出声
+            # （引擎自己也会再警告一次 —— 两层都要，因为调用方可能只截其中一层）。
+            if str(_lo).strip().lower().replace("-", "_") in (
+                    "legacy_liq_first", "legacyliqfirst", "liq_first", "liqfirst"):
+                print("[warn] liq_order=legacy_liq_first 是**已废弃的历史口径**（强平抢在当根"
+                      "开盘撮合之前，实测单笔差 23~26pp）；只为复现 2026-10-24 之前的 run 保留，"
+                      "**不得用于新结论**。新回测请去掉该键（缺省 fill_first = 正确语义）。",
+                      file=sys.stderr)
             crypto_extra += ["--liq-order", str(_lo)]
+        # 未建模滑点暴露度的阈值（观测项，不影响成交）
+        _vbt = _crypto_opt("violent_bar_threshold")
+        if _vbt is not None:
+            crypto_extra += ["--violent-bar-threshold", str(float(_vbt))]
         for _k, _flag in (("leverage_brackets", "--leverage-brackets"),
                           ("symbol_filters", "--symbol-filters")):
             _v = _crypto_opt(_k)
@@ -1603,6 +1624,8 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
             # 价差、涨跌停建不了模、滑点近似）**到不了产物**，看报告的人会以为期货成本已全建模）。
             # 与 `crypto` 同权：**口径必须看得见**，藏起来就会把"记了"与"没记"当同一个数比较。
             "fut": d.get("fut"),
+            # 观测项同权透传（见两遍路径处的说明）：不传 ⇒ 产物里 `null`
+            "fill_slippage_exposure": d.get("fill_slippage_exposure"),
             # 🔴 **拒单明细必须透传**（2026-10-02 交付评估）：原先只留 `stats.rejects` 计数，
             # 实测 manage run 有 **103 笔**"资金不足：可用 −41.81"被拒单却**看不到原因**
             # （要绕过 pipeline 手搓 `strategy.exe backtest` 才能拿到明细）。
@@ -1979,6 +2002,11 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         # 期货块同权透传（见单遍路径处的长注释）：两遍路径**也必须**带，否则 manage 型期货 run
         # 的产物里看不到成本与未建模清单 —— 与当年 `crypto` 在两遍路径漏传是同一个坑。
         "fut": d.get("fut"),
+        # 观测项**必须透传**（DEF-20261024-02，老板 2026-10-24「三域都能生成」）：
+        # 引擎 `--json` 顶层 `fill_slippage_exposure` = 未建模滑点暴露度（加密域
+        # 另有 `crypto.fill_slippage_exposure`；A 股/期货是 `applicable=false` 占位块）。
+        # 漏传 ⇒ 产物里 `null`，判据④"三域都能生成"在产物层就断了（实测踩过一次）。
+        "fill_slippage_exposure": d.get("fill_slippage_exposure"),
         # 拒单明细（与单遍路径同口径）：两遍路径原先也没有 → manage run 的拒单
         # 只剩一个计数（实测 103 笔"资金不足"看不到原因，见单遍处的注释）。
         "rejects": d.get("rejects", []),
