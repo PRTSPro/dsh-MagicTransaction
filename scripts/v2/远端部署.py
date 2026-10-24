@@ -338,12 +338,12 @@ def main(argv: list[str] | None = None) -> int:
 
     s = sub.add_parser("ssh", help="在服务器上执行命令（-- 之后原样透传）")
     s.add_argument("cmd", nargs=argparse.REMAINDER)
-    s.add_argument("--timeout", default=180)
+    s.add_argument("--timeout", default=180, help="远程命令超时秒数（默认 180）")
     s.set_defaults(fn=cmd_ssh)
 
     s = sub.add_parser("put", help="传文件到服务器")
     s.add_argument("files", nargs="+")
-    s.add_argument("--remote-dir", required=True)
+    s.add_argument("--remote-dir", required=True, help="服务器目标目录（例 /srv/adata）")
     s.set_defaults(fn=cmd_put)
 
     s = sub.add_parser("load", help="服务器侧 docker load 一个 tar.gz")

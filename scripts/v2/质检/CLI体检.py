@@ -750,6 +750,9 @@ _FLAG_TOKEN = re.compile(r"(?<![\w-])--[A-Za-z0-9_\u4e00-\u9fa5][A-Za-z0-9_\u4e0
 #: ① 子命令式 CLI：旗标定义在各子命令解析器里，顶层白名单看不到（→ 由 F13 `help --json` 管）；
 #: ② 帮助里举例说明了**别的命令**的旗标（如 `lake-maintain --compact`、`日更机械 --with-lock`）。
 HELP_SCOPE_EXEMPT: dict[str, str] = {
+    "scripts/v2/远端部署.py": "argparse 子命令式（bootstrap/ssh/put/load/key-check/proxy-install）——"
+                              "`--remote-dir`/`--timeout`/`--bin` 只出现在**子命令**的 help 里，"
+                              "顶层 `--help` 按 argparse 惯例只列子命令名 ⇒ W9 的顶层比较对它不适用",
     "scripts/v2/日志.py": "子命令式（list/tail/stats/grep/prune），旗标在各子命令解析器里",
     "scripts/v2/回看.py": "子命令式（archive/ledger/review），argparse 子解析器",
     "scripts/v2/复盘.py": "子命令式（dev/prod/ledger），argparse 子解析器",
