@@ -55,9 +55,10 @@ pub const FUNDING_HOURS: [u32; 3] = [0, 8, 16];
 /// - 2026-10-24 03:xx 复盘核查发现：① 会话里找不到该授权的原文；② **4bp 是 VIP1 价**，
 ///   币安 USDⓈ-M **VIP0 taker 是 5bp**（maker 2bp），testnet 返回的 4bp 不能代表 live；
 ///   ③ taker 调低 = 成本变低 = 读数变好看，属**放宽方向**。
+///
 /// ⇒ 老板裁决：**缺省回 5bp**；`LIQUIDATION_FEE_RATE = 0.02` 与逐标的档位表**保留**
 ///   （那两项是把"没建模"变成"建模"，方向是收紧）。**待 live key 复核后**再决定是否改。
-/// 记账：IMP-20261024-01（复盘 2026-10-23）。
+///   记账：IMP-20261024-01（复盘 2026-10-23）。
 pub const TAKER_RATE: f64 = 0.0005;
 /// 默认 maker 费率（平仓通常挂单）—— 参考实现的简化假设
 /// 实测 `makerCommissionRate = 0.000200`，与原值一致，无需改动。
@@ -258,6 +259,64 @@ impl LiqTrigger {
             LiqTrigger::Extreme => "extreme",
             LiqTrigger::LiqPrice => "liqprice",
             LiqTrigger::Close => "close",
+        }
+    }
+}
+
+/// **同一根 bar 内「强平」与「当根开盘撮合」的先后次序**（`--liq-order`，2026-10-24 缺陷单
+/// DEF-20261024-02）。
+///
+/// ## 问题是什么
+///
+/// 引擎逐 bar 的原次序是 `① 资金费 → ② 强平（用当根 high/low）→ ③ 撮合（当根开盘成交）`。
+/// 于是**上一根已经触发止损、决策"本根开盘卖"的仓位**，会在 ② 被按爆仓价了结 ——
+/// 那张卖单**从未被执行**，而 ③ 那一瞬仓位已经没了。
+///
+/// 实证（2025-10-10 21:15，3x，`--liq-trigger liqprice`；见
+/// `工作区\缺陷单\20261024-02\证据_崩盘归因_20251010_20261024.md`）：
+///
+/// | 标的 | 本应 21:15 开盘成交 | 引擎实际（爆仓价） | 差 |
+/// |:--|--:|--:|--:|
+/// | ADAUSDT | 0.6505（−9.3%） | 0.481261（−32.9%） | **23.6pp** |
+/// | CRVUSDT | 0.5700（−9.6%） | 0.424242（−32.7%） | 23.1pp |
+/// | DYDXUSDT | 0.4350（−6.9%） | 0.314478（−32.7%） | 25.8pp |
+///
+/// ⇒ 杠杆回测的回撤被**系统性放大**（那天 3x 档 OOS：−60% 量级 → −89%）。
+///
+/// ## 偏差方向（**两档都是边界，真值在中间**）
+///
+/// | 口径 | 语义 | 偏差方向 |
+/// |:--|:--|:--|
+/// | [`LiqOrder::LiqFirst`]（**缺省 = 历史 run 口径**） | 先判强平（整根 bar 极值），开盘单根本没机会成交 | **悲观**：真实世界里开盘挂出的卖单会先成交 |
+/// | [`LiqOrder::FillFirst`] | 先把「当根开盘成交的**平/减仓**决策」按开盘价执行，再对**剩余**仓位判强平 | **偏乐观**：开盘价可成交性只是按 `--slippage` 建模（固定 bp），流动性坍塌的 bar 里真实开盘卖单也会滑点 |
+///
+/// ⚠️ **不许把 `FillFirst` 当缺省**：它会让所有历史 run 的成交价/回撤变数 ——
+/// 那是"结论变了却没有信号"，且缺省必须是**可复现的既有口径**（缺陷单 §5 明确要求）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LiqOrder {
+    /// 缺省 = 现行为：强平先于当根开盘撮合（**悲观下界**）
+    #[default]
+    LiqFirst,
+    /// 先执行当根开盘的待成交平/减仓决策，再对剩余仓位判强平（**乐观上界**）
+    FillFirst,
+}
+
+impl LiqOrder {
+    /// CLI 解析：`liq_first`（缺省）/ `fill_first`（另接受连字符与小写无分隔写法）。
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "liq_first" | "liq-first" | "liqfirst" => Ok(LiqOrder::LiqFirst),
+            "fill_first" | "fill-first" | "fillfirst" => Ok(LiqOrder::FillFirst),
+            other => Err(format!(
+                "bad_args: --liq-order 只认 liq_first / fill_first，得到 {other:?}"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LiqOrder::LiqFirst => "liq_first",
+            LiqOrder::FillFirst => "fill_first",
         }
     }
 }
@@ -1624,6 +1683,30 @@ mod tests {
         assert_eq!(LiqTrigger::Extreme.as_str(), "extreme");
         assert_eq!(LiqTrigger::LiqPrice.as_str(), "liqprice");
         assert_eq!(LiqTrigger::Close.as_str(), "close");
+    }
+
+    // ---------------- DEF-20261024-02 强平 vs 开盘撮合次序（2026-10-24） ----------------
+
+    #[test]
+    fn liq_order_parses_and_defaults_to_liq_first() {
+        // 缺省必须是**既有 run 口径**（缺陷单 §5：不许直接改缺省行为）
+        assert_eq!(LiqOrder::default(), LiqOrder::LiqFirst);
+        assert_eq!(LiqOrder::parse("liq_first").unwrap(), LiqOrder::LiqFirst);
+        assert_eq!(LiqOrder::parse("LIQ-FIRST").unwrap(), LiqOrder::LiqFirst);
+        assert_eq!(LiqOrder::parse("fill_first").unwrap(), LiqOrder::FillFirst);
+        assert_eq!(
+            LiqOrder::parse(" fill-first ").unwrap(),
+            LiqOrder::FillFirst
+        );
+        // 拼错必须 fail-closed（静默回落缺省 = "参数被吃掉"，本项目记录在案的坑）
+        assert!(LiqOrder::parse("fillfirst!").is_err());
+        assert!(
+            LiqOrder::parse("liq").is_err(),
+            "短别名不是契约：拼半截必须报错"
+        );
+        assert!(LiqOrder::parse("liq-and-fill").is_err());
+        assert_eq!(LiqOrder::LiqFirst.as_str(), "liq_first");
+        assert_eq!(LiqOrder::FillFirst.as_str(), "fill_first");
     }
 
     #[test]

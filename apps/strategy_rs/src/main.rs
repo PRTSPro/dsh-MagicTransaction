@@ -100,6 +100,12 @@ strategy —— A-data 策略层（阶段 3：撮合引擎）
                   `costs.maint_tiers.symbols_uncovered` 里**点名**（不静默）；缺省不传 ⇒
                   管线自动带该文件（payload 键 maint_tiers 可覆盖，置空串关闭）。
   --no-liquidation 关闭强平检查（对拍用：无约束场景不该被强平打断）
+  --liq-order MODE 同一根 bar 内「强平」与「当根开盘撮合」的先后（DEF-20261024-02）：
+                  liq_first（**缺省 = 历史 run 口径**，逐位可复现）= 先用整根 bar 极值判强平，
+                  于是「上一根触发止损、本根开盘卖」的仓位会被按爆仓价了结（**偏悲观**）；
+                  fill_first = 先把当根开盘的平/减仓单按开盘价成交，再对剩余仓位判强平
+                  （**偏乐观**：开盘可成交性只按 --slippage 建模）。
+                  别名 --liq-vs-fill-order（缺陷单 §5 的原始提法）。产物 crypto.liq_order 回显。
   --emit-state    加密**同样支持**（2026-10-02 第 8 轮起）：走单开的 `state_crypto`，
                   列契约与 A 股**不同**（`size` 是 DOUBLE 且有 `direction`；A 股是
                   `qty BIGINT` 且恒多头）—— 见 `.agents/skills/crypto-cli/references/`。
@@ -345,6 +351,14 @@ struct BacktestArgs {
     /// 加密：**强平判定价口径**（`extreme` 缺省 = 现行为 / `close` = 用 bar 收盘价，偏乐观）
     liq_trigger: sim_core::crypto::LiqTrigger,
     liq_trigger_explicit: bool,
+    /// 加密：**同一根 bar 内「强平」与「当根开盘撮合」的先后次序**（`--liq-order`，
+    /// 缺陷单 DEF-20261024-02，2026-10-24）。
+    ///
+    /// `liq_first`（**缺省 = 历史 run 口径**）= 先按整根 bar 的极值判强平，那张"本根开盘卖"
+    /// 的单子从未成交（偏悲观）；`fill_first` = 先把当根开盘的平/减仓单按开盘价成交，
+    /// 再对剩余仓位判强平（偏乐观：开盘可成交性只按 `--slippage` 建模）。
+    liq_order: sim_core::crypto::LiqOrder,
+    liq_order_explicit: bool,
     /// 加密：关闭强平检查（对拍用 —— 无约束场景不该被强平打断）
     no_liquidation: bool,
     /// 加密：**目标权重双向**（DEF-20261022-18，2026-10-23）。
@@ -511,6 +525,9 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
         symbol_filters_explicit: false,
         liq_trigger: sim_core::crypto::LiqTrigger::Extreme,
         liq_trigger_explicit: false,
+        // 缺省 = 历史 run 口径（DEF-20261024-02：不许直接改缺省行为）
+        liq_order: sim_core::crypto::LiqOrder::LiqFirst,
+        liq_order_explicit: false,
         // 目标权重双向（DEF-20261022-18）：缺省关 = 既有行为
         weight_rebalance: false,
         rebalance_tol: 0.0,
@@ -920,6 +937,14 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
                 a.liq_trigger = sim_core::crypto::LiqTrigger::parse(&v)?;
                 a.liq_trigger_explicit = true;
             }
+            // DEF-20261024-02（2026-10-24）：本根 bar 内「强平」与「开盘撮合」的先后。
+            // 缺省 `liq_first` = 历史 run 口径（逐位可复现）；`fill_first` 是**乐观上界**，
+            // 必须由调用侧显式选。别名 `--liq-vs-fill-order` = 缺陷单 §5 的原始提法。
+            "--liq-order" | "--liq-vs-fill-order" => {
+                let v = take(&mut i, "--liq-order")?;
+                a.liq_order = sim_core::crypto::LiqOrder::parse(&v)?;
+                a.liq_order_explicit = true;
+            }
             "--json" => a.json = true,
             other if other.starts_with('-') => {
                 return Err(format!("bad_args: 未知参数 {other}"));
@@ -1078,6 +1103,8 @@ fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             (a.leverage_brackets_explicit, "--leverage-brackets"),
             (a.symbol_filters_explicit, "--symbol-filters"),
             (a.liq_trigger_explicit, "--liq-trigger"),
+            // DEF-20261024-02：bar 内「强平 vs 开盘撮合」次序 —— 加密永续专属（别的域没有强平）
+            (a.liq_order_explicit, "--liq-order / --liq-vs-fill-order"),
         ]
         .iter()
         .filter(|(set, _)| *set)
@@ -1117,6 +1144,8 @@ fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
         (a.notional_lev_explicit, "--notional-lev"),
         (a.leverage_brackets_explicit, "--leverage-brackets"),
         (a.symbol_filters_explicit, "--symbol-filters"),
+        // DEF-20261024-02（2026-10-24）：bar 内「强平 vs 开盘撮合」次序，A 股没有强平
+        (a.liq_order_explicit, "--liq-order / --liq-vs-fill-order"),
         // 期货专属（2026-10-13）：见到即拒（静默忽略 = 结论变了却无任何信号）
         (a.specs_explicit, "--specs"),
         (a.slippage_ticks_explicit, "--slippage-ticks"),
@@ -1535,6 +1564,8 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             Some(a.symbol_filters.clone())
         },
         liq_trigger: a.liq_trigger,
+        // DEF-20261024-02（2026-10-24）：缺省 liq_first = 历史 run 口径（逐位不变）
+        liq_order: a.liq_order,
         // 目标权重双向（DEF-20261022-18，2026-10-23）：缺省关 ⇒ 既有 run 逐位不变
         weight_rebalance: a.weight_rebalance,
         rebalance_tol: a.rebalance_tol,
@@ -1871,6 +1902,20 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
                     "max": sim_core::fmt::round_n(s.liq_trigger.gap_max_bp, 1),
                     "meaning": "extreme 口径的成交价（bar 极值）与理论爆仓价的相对差；= liqprice 口径相对 extreme 少亏的比例",
                 },
+            },
+            // 🔴 **bar 内「强平 vs 开盘撮合」次序**（`--liq-order`，缺陷单 DEF-20261024-02，
+            //    2026-10-24 开发模式修）：同一根 bar 上，`liq_first`（**缺省 = 历史 run 口径**）
+            //    先用整根 bar 的极值判强平 ⇒ "上一根触发止损、本根开盘卖"的仓位被按爆仓价了结
+            //    （实证单笔差 23~26pp，见缺陷单目录证据）；`fill_first` 先把当根开盘的平/减仓单
+            //    成交，再对剩余仓位判强平。
+            //    ⚠️ 两档都不改缺省语义；`fill_first` 的偏差方向是**偏乐观**（开盘可成交性只按
+            //    `costs.slippage` 建模，不含流动性坍塌的额外滑点）—— 报告里必须写用的是哪一档。
+            "liq_order": {
+                "mode": cfg.liq_order.as_str(),
+                "modes_available": ["liq_first", "fill_first"],
+                "default": "liq_first",
+                "meaning": "liq_first = 强平先于当根开盘撮合（悲观下界）/ fill_first = 当根开盘的平、减仓单先成交，再对剩余仓位判强平（乐观上界）",
+                "pessimism_note": "fill_first 只按 costs.slippage 计开盘滑点；流动性坍塌的 bar 里真实开盘卖单会更差 ⇒ 它是**上界**，不能当无偏估计",
             },
             // 🔴 **P1-1 部分强平**（2026-10-23）：能力开关 + 生效证据 + **假设登记**。
             //    `rule` 是本仓的建模规则；官方未公开"减到多少"，所以 `assumption_is` 必须与

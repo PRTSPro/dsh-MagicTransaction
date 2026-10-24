@@ -51,6 +51,15 @@
 //!   ③ 撮合成交（这一根是该决策的成交 bar 时）
 //!   ④ UTC 日切换时记一条权益
 //! ```
+//!
+//! ⚠️ **② 与 ③ 的先后是可选的**（`--liq-order`，缺陷单 DEF-20261024-02，2026-10-24）：
+//!
+//! * 缺省 `liq_first`（= 上表、= 历史 run 口径）：强平先跑 ⇒ "上一根触发止损、本根开盘卖"
+//!   的仓位会**先按爆仓价了结**，那张卖单从未成交（**偏悲观**，实测单笔差 23~26pp）。
+//! * `fill_first`：先把本根开盘的**平/减仓**决策按开盘价成交，再对**剩余**仓位判强平
+//!   （见 [`run`] 里 ②' 的说明；**偏乐观** —— 开盘价可成交性只按 `--slippage` 建模）。
+//!
+//! 两档都不改"判定价 = 成交价"与"同刻强平后不得重开（`blocked`）"这两条既有承诺。
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -147,6 +156,16 @@ pub struct CryptoCfg {
     /// `Close` = 用该 bar 收盘价判定与成交 —— **偏乐观**（插针后收回的 bar 不触发）。
     /// 产物 `crypto.liquidation_trigger` 会把两种口径的**判定次数差**与"成交价悲观度"一起回显。
     pub liq_trigger: rules::LiqTrigger,
+    /// **同一根 bar 内「强平」与「当根开盘撮合」的先后次序**（`--liq-order`，
+    /// 缺陷单 DEF-20261024-02，2026-10-24）。
+    ///
+    /// 缺省 [`rules::LiqOrder::LiqFirst`] = 现行为 = 历史 run 口径（强平先用整根 bar 极值判，
+    /// 那张"本根开盘卖"的单子从未成交）⇒ **逐位可复现**，不许改。
+    /// `FillFirst` = 先把当根开盘的**平/减仓**决策按开盘价执行，再对剩余仓位判强平。
+    ///
+    /// 两个口径是同一件事的**悲观下界 / 乐观上界**（偏差方向见 [`rules::LiqOrder`] 的表格）；
+    /// 产物 `crypto.liq_order` 会回显本次用的是哪一档。
+    pub liq_order: rules::LiqOrder,
 }
 
 impl Default for CryptoCfg {
@@ -179,6 +198,8 @@ impl Default for CryptoCfg {
             leverage_brackets: None,
             symbol_filters: None,
             liq_trigger: rules::LiqTrigger::Extreme,
+            // 缺省 = 历史 run 口径（DEF-20261024-02：不许直接改缺省行为）
+            liq_order: rules::LiqOrder::LiqFirst,
         }
     }
 }
@@ -1123,21 +1144,10 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
     let mut tiers_uncovered: Vec<String> = Vec::new();
     let mut liq_fee_covered: Vec<String> = Vec::new();
     let mut funding_intervals_h: BTreeMap<String, f64> = BTreeMap::new();
-    // 🔴 **显式 `frac == 0` 的"不开仓"计数**（2026-10-16，契约 v5 配套口径）：
-    //    0 是策略的**显式声明**（"这一仓我不要"）⇒ 不成交、不进 `rejects`（不是执行失败）；
-    //    但**必须计数**：否则"策略算错给出 0"会静默变成"没信号"（最怕的失效形态）。
-    //    口径边界（与 `execute()` 的同名分支一一对应）：
-    //      · `reduce_only` 的**平仓**决策不吃 frac ⇒ 照常执行（不跳过）；
-    //      · 反手（持反向仓）会走 `execute` 的平旧分支（也不用 frac）⇒ 照常执行；
-    //      · 只有"开/加新仓"的决策会被跳过；
-    //      · 越界（<0 / >1）仍走 `execute` 里的 fail-closed（进 `rejects`）—— **口径未放宽**。
-    let mut frac_zero_n = 0usize;
-    // 目标权重双向模式的两个计数器（DEF-20261022-18，2026-10-23）：
-    //   · `rebalance_noop_n`   = "目标已满足/落在死区"的不动手决策数（**不进 rejects**）
-    //   · `rebalance_reduce_n` = 由 `weight` 下移产生的减仓成交数（`reduce`/`close`）
-    // 只在 `weight_rebalance=true` 时非 0 ⇒ 既有 run 的产物里这两个字段恒 0（可核）。
-    let mut rebalance_noop_n = 0usize;
-    let mut rebalance_reduce_n = 0usize;
+    // 逐 bar 循环里的**可变计数器**打成一只包（[`RunCounters`]）：`fill_first` 的预成交
+    // 与 ③ 必须共用同一段执行代码（[`BarExec::run`]），参数表再逐个展开会失控。
+    // 语义与逐字段拆分时**完全一致**（每个字段的注释见 [`RunCounters`]）。
+    let mut ctr = RunCounters::default();
 
     let mut trades: Vec<CryptoTrade> = Vec::new();
     let mut rejects: Vec<CryptoReject> = Vec::new();
@@ -1164,12 +1174,6 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
     // 资金费推进用的**全局时钟**（上一根 bar 的时刻）—— 资金费按"时间流逝"结，
     // 不按"谁的 bar 走到这里"结（见 `apply_funding` 的说明）
     let mut last_t = String::new();
-    let mut liq_count = 0usize;
-    // 部分强平（P1-1）/ 整笔强平各自计数：`liq_count == partial_n + full_n`
-    // （`full_n` 里再分"破产仓"与"减仓不解决问题"两种，见 `LiqStats`）
-    let mut liq_stats = LiqStats::default();
-    // `--liq-trigger` 的对拍统计（两种口径在同一轮里都判一次）
-    let mut liq_trig = LiqTriggerStats::default();
     let mut cur_date = String::new();
     // 被强平的标的**当根 bar 不得重开**（与参考实现 `_blocked_symbols` 同语义）
     let mut blocked: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1525,6 +1529,75 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
             last_t = t.clone();
         }
 
+        // ②' **`--liq-order fill_first`**（缺陷单 DEF-20261024-02，2026-10-24）：
+        //     本根**开盘**就该成交的「平/减仓」单必须先成交，再对**剩余**仓位判强平。
+        //
+        // 🔴 **必须在 ② 之前**（首版就写错了位置：放在 ② 后面 ⇒ 强平已经把仓位清掉，
+        //    预成交看到"无持仓"直接跳过，用例 `close_uses_open_price_when_fill_first`
+        //    当场判红）。这一段的语义就是"挪到强平之前"，位置本身就是修法。
+        //
+        // 🔴 为什么是"预成交一部分"而不是"把 ③ 整体提到 ② 之前"：
+        //    ③ 只在**该时刻最后一根 bar** 上跑，因为 `blocked`（同刻强平后不得重开 = CE-06）
+        //    必须活到那一刻；整体提前会让"刚被强平的标的能在同一根 bar 里重开"那个已修
+        //    bug 复活。这里只提前**反手/平仓**决策 —— 它们让仓位**消失**，不产生"仓位新生"
+        //    的封锁语义问题。
+        //
+        // ⚠️ 只提前**反向**决策：开/加仓仍留在 ③（③b 会在同一根 bar 里做成交后强平复查）。
+        //    提前开仓等于让"尚未持有的仓位被本根极值判一次"，那是另一类改动，不在本单范围。
+        //
+        // ⚠️ `--no-liquidation` 时**不预成交**：② 根本不动作 ⇒ 次序对结果无影响，
+        //    保持与 `liq_first` 逐位相同（少一条"开关组合产生新口径"的路径）。
+        //
+        // 判据：`close_uses_open_price_when_fill_first`（开盘 −9% / 最低 −48% 的 bar ⇒
+        //      成交价 = 开盘价）；`fill_first_liquidates_only_the_remainder`（剩余仓位照常强平）。
+        if cfg.liq_order == rules::LiqOrder::FillFirst
+            && cfg.liquidation_enabled
+            && pf.positions.contains_key(code)
+        {
+            let mut pre: Vec<usize> = Vec::new();
+            if let Some(list) = due.remove(t) {
+                let mut rest: Vec<usize> = Vec::with_capacity(list.len());
+                for pi in list {
+                    let d = &decisions[plans[pi].di];
+                    // 「反向」判定与 `execute()` / ③ 的 `frac==0` 跳过判定**同源**：
+                    // 持仓方向 ≠ 决策的目标方向 ⇒ execute 走「平旧」分支。
+                    // 动态判定（此刻的账本）而不是按决策侧静态推断 —— 仓位可能已在更早的
+                    // 时点被平掉，那时这条决策就不再是"平仓单"（该走 ③ 的目标方向语义）。
+                    let reverse = d.ts_code == *code
+                        && pf
+                            .positions
+                            .get(&d.ts_code)
+                            .is_some_and(|p| (p.direction > 0) != (d.action == "buy"));
+                    if reverse {
+                        pre.push(pi);
+                    } else {
+                        rest.push(pi);
+                    }
+                }
+                if !rest.is_empty() {
+                    due.insert(t.clone(), rest);
+                }
+            }
+            for pi in pre {
+                BarExec {
+                    decisions: &decisions,
+                    plans: &plans,
+                    bars_mem: &bars_mem,
+                    cfg,
+                    pf: &mut pf,
+                    marks: &mut marks,
+                    rules: &mut rules,
+                    trades: &mut trades,
+                    rejects: &mut rejects,
+                    blocked: &mut blocked,
+                    ctr: &mut ctr,
+                }
+                // `recheck=false`：紧接着的 ② 就用同一根 bar 的 high/low 判一次，
+                // 这里再复查等于把同一次强平判两次（`liq_count` 会翻倍）
+                .run(pi, t, false)?;
+            }
+        }
+
         // ② 强平：判定价口径由 `--liq-trigger` 决定（缺省 = 不利极值，判定价 = 成交价）
         if cfg.liquidation_enabled
             && pf.positions.contains_key(code)
@@ -1535,16 +1608,16 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
                 bar.low,
                 price_close,
                 cfg,
-                &mut liq_trig,
+                &mut ctr.liq_trig,
             )?
         {
             // 部分强平（P1-1，`--liq-partial`）与整笔强平走**同一个入口**：
             // 由 `liq_now` 决定"减到安全区"还是"整笔了结"，并把笔数记进两个计数器。
-            if let Some(tr) = liq_now(&mut pf, code, fill, t, cfg, &mut liq_stats)? {
+            if let Some(tr) = liq_now(&mut pf, code, fill, t, cfg, &mut ctr.liq_stats)? {
                 blocked.insert(code.clone());
                 // ② 强平由**价格**触发，不对应任何决策 → decision_time 留空（语义正确）
                 trades.push(trade_from_value(&tr, &bar.date, &bar.time, ""));
-                liq_count += 1;
+                ctr.liq_count += 1;
             }
         }
 
@@ -1572,91 +1645,23 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
         //    `multi_symbol_fills_use_own_symbol_prices`。
         if is_last_of_time && let Some(list) = due.remove(t) {
             for pi in list {
-                let d = &decisions[plans[pi].di];
-                let Some(dbar) = plans[pi]
-                    .fill
-                    .and_then(|bi| bars_mem.get(&d.ts_code).and_then(|v| v.get(bi)))
-                else {
-                    rejects.push(CryptoReject {
-                        decision_time: d.time.clone(),
-                        symbol: d.ts_code.clone(),
-                        side: d.action.clone(),
-                        reason: "成交 bar 缺失（内部不一致）".into(),
-                    });
-                    continue;
-                };
-                if blocked.contains(&d.ts_code) {
-                    rejects.push(CryptoReject {
-                        decision_time: d.time.clone(),
-                        symbol: d.ts_code.clone(),
-                        side: d.action.clone(),
-                        reason: "本根 bar 内该标的刚被强平，不得重开".into(),
-                    });
-                    continue;
+                // ③/③b/③c 的执行体**只有一份**（[`BarExec::run`]）——
+                // ②' 的 `fill_first` 预成交走同一段代码，否则计数器/拒单口径必然分叉。
+                // `recheck=true` = 保留既有的"成交后立即复查强平"。
+                BarExec {
+                    decisions: &decisions,
+                    plans: &plans,
+                    bars_mem: &bars_mem,
+                    cfg,
+                    pf: &mut pf,
+                    marks: &mut marks,
+                    rules: &mut rules,
+                    trades: &mut trades,
+                    rejects: &mut rejects,
+                    blocked: &mut blocked,
+                    ctr: &mut ctr,
                 }
-                // 🔴 显式 `frac == 0` ⇒ **不开仓 + 计数**（语义见 `frac_zero_n` 声明处）。
-                //    判定"会不会开/加新仓"用与 `execute()` 同源的 2 行规则：
-                //    持反向仓 ⇒ 走平旧分支（不吃 frac，照常执行）；否则开/加 ⇒ 跳过。
-                //
-                //    ⚠️ 契约 v7（2026-10-22）：`weight` 在时 **frac 不参与定仓**
-                //    （见 `execute` 的尺寸分派）⇒ 这里的跳过判定也只看"没有 weight"的行，
-                //    否则一条显式给了目标权重的决策会被同行的 frac=0 静默吞掉。
-                //    缺列（既有决策文件）时该条件与改动前**逐字等价**。
-                {
-                    let want_long = d.action == "buy";
-                    let reverse = pf
-                        .positions
-                        .get(&d.ts_code)
-                        .is_some_and(|p| (p.direction > 0) != want_long);
-                    if d.frac == Some(0.0) && d.weight.is_none() && !d.reduce_only && !reverse {
-                        frac_zero_n += 1;
-                        continue;
-                    }
-                }
-                match execute(&mut pf, d, dbar, cfg, &mut marks, &mut rules) {
-                    // `Ok(None)`（DEF-20261022-18）：目标权重双向模式下"死区/已满足"的
-                    // **不动手** —— 不是拒单（日频再平衡天天会遇到），计数即可。
-                    Ok(None) => rebalance_noop_n += 1,
-                    Ok(Some(tr)) => {
-                        if d.weight.is_some()
-                            && cfg.weight_rebalance
-                            && tr.action != "open"
-                            && tr.action != "increase"
-                        {
-                            // 目标权重**减仓**支产生的成交（`reduce`/`close`）—— 产物可见
-                            rebalance_reduce_n += 1;
-                        }
-                        trades.push(tr);
-                        // ③b 成交后**立即复查强平**（对齐参考实现 `after_rebalance_bar`）：
-                        // 开仓当根就出现不利插针时，只在成交前检查会漏掉 —— 那正是
-                        // 高杠杆最容易被扫的形态（用例 `liquidation_fires_..._within_a_bar`）。
-                        if cfg.liquidation_enabled
-                            && pf.positions.contains_key(&d.ts_code)
-                            && let Some(fill) = decide_liquidation(
-                                &pf,
-                                &d.ts_code,
-                                dbar.high,
-                                dbar.low,
-                                dbar.close,
-                                cfg,
-                                &mut liq_trig,
-                            )?
-                            && let Some(ltr) =
-                                liq_now(&mut pf, &d.ts_code, fill, t, cfg, &mut liq_stats)?
-                        {
-                            blocked.insert(d.ts_code.clone());
-                            // ③c 成交后复查强平：由**刚执行的那条决策**的成交引发 → 带上它
-                            trades.push(trade_from_value(&ltr, &dbar.date, &dbar.time, &d.time));
-                            liq_count += 1;
-                        }
-                    }
-                    Err(reason) => rejects.push(CryptoReject {
-                        decision_time: d.time.clone(),
-                        symbol: d.ts_code.clone(),
-                        side: d.action.clone(),
-                        reason,
-                    }),
-                }
+                .run(pi, t, true)?;
             }
         }
 
@@ -1747,7 +1752,7 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
         fees_total: pf.total_fees,
         funding_paid: pf.funding_paid,
         realized_pnl: pf.realized_pnl,
-        liquidations: liq_count,
+        liquidations: ctr.liq_count,
         // **末态仍有仓**的标的数 —— 直接读账本（pf.positions），
         // 而不是从 trades 反推（那会把"曾经开过仓"当成"现在持有"，CE-07）
         open_positions: pf.positions.len(),
@@ -1758,12 +1763,12 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
         liq_fee_covered,
         funding_intervals_h,
         funding_by_symbol: pf.funding_by_symbol.clone(),
-        frac_zero_n,
-        rebalance_noop_n,
-        rebalance_reduce_n,
-        liq_partial_n: liq_stats.partial_n,
-        liq_full_n: liq_stats.full_n,
-        liq_not_curable_n: liq_stats.not_curable_n,
+        frac_zero_n: ctr.frac_zero_n,
+        rebalance_noop_n: ctr.rebalance_noop_n,
+        rebalance_reduce_n: ctr.rebalance_reduce_n,
+        liq_partial_n: ctr.liq_stats.partial_n,
+        liq_full_n: ctr.liq_stats.full_n,
+        liq_not_curable_n: ctr.liq_stats.not_curable_n,
         liq_fee_effective,
         liq_fee_fallback_rate,
         liq_fee_uncovered,
@@ -1793,8 +1798,174 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
         size_step_rounded_n: rules.size_step_rounded_n,
         price_tick_rounded_n: rules.price_tick_rounded_n,
         sizing: rules.sizing.clone(),
-        liq_trigger: liq_trig,
+        liq_trigger: ctr.liq_trig,
     })
+}
+
+/// 逐 bar 循环里的**可变计数器**（打包成一只，好让 [`BarExec`] 的参数表不失控）。
+///
+/// 这些字段原先都是 `run()` 的局部变量；语义与拆分时**逐字相同**（每个字段的注释照旧）：
+///
+/// * `frac_zero_n` —— 显式 `frac == 0` 的"不开仓"计数（2026-10-16，契约 v5 配套口径）：
+///   0 是策略的**显式声明**（"这一仓我不要"）⇒ 不成交、不进 `rejects`（不是执行失败）；
+///   但**必须计数**：否则"策略算错给出 0"会静默变成"没信号"（最怕的失效形态）。
+///   口径边界（与 `execute()` 的同名分支一一对应）：`reduce_only` 的**平仓**决策不吃 frac
+///   ⇒ 照常执行；反手（持反向仓）走 `execute` 的平旧分支（也不用 frac）⇒ 照常执行；
+///   只有"开/加新仓"的决策会被跳过；越界（<0 / >1）仍走 `execute` 的 fail-closed（进
+///   `rejects`）—— **口径未放宽**。
+/// * `rebalance_noop_n` / `rebalance_reduce_n` —— 目标权重双向模式（DEF-20261022-18）：
+///   前者 = "目标已满足/落在死区"的不动手决策数（**不进 rejects**），
+///   后者 = 由 `weight` 下移产生的减仓成交数（`reduce`/`close`）。
+///   只在 `weight_rebalance=true` 时非 0 ⇒ 既有 run 的产物里这两个字段恒 0（可核）。
+/// * `liq_count` / `liq_stats` / `liq_trig` —— 强平笔数（P1-1：`liq_count == partial_n + full_n`）、
+///   部分/整笔/不可自愈三分支计数、`--liq-trigger` 的对拍统计（两种口径同一轮各判一次）。
+#[derive(Debug, Default)]
+struct RunCounters {
+    frac_zero_n: usize,
+    rebalance_noop_n: usize,
+    rebalance_reduce_n: usize,
+    liq_count: usize,
+    liq_stats: LiqStats,
+    liq_trig: LiqTriggerStats,
+}
+
+/// **单条成交计划的执行上下文** —— ③/③b/③c 的**唯一**执行路径。
+///
+/// 为什么抽成结构体而不是闭包：`--liq-order fill_first`（DEF-20261024-02）要在 ② 强平之前
+/// **提前**执行同一批决策里的平/减仓单，两处必须走**同一段代码**（否则计数器、拒单口径、
+/// `blocked` 语义迟早分叉）。闭包做不到：它会在整个逐 bar 循环里持有 `pf`/`marks`/`rules`
+/// 的 `&mut`，而 ① 资金费与 ② 强平每根 bar 都要用它们（借用冲突）。
+struct BarExec<'a> {
+    decisions: &'a [Decision],
+    plans: &'a [Plan],
+    bars_mem: &'a HashMap<String, Vec<Bar>>,
+    cfg: &'a CryptoCfg,
+    pf: &'a mut PfCrypto,
+    marks: &'a mut BTreeMap<String, f64>,
+    rules: &'a mut RulesCtx,
+    trades: &'a mut Vec<CryptoTrade>,
+    rejects: &'a mut Vec<CryptoReject>,
+    blocked: &'a mut std::collections::HashSet<String>,
+    ctr: &'a mut RunCounters,
+}
+
+impl BarExec<'_> {
+    /// 执行一条计划（决策下标经 `pi` 间接定位）。
+    ///
+    /// `t` = 该时刻（成交时刻）；`recheck` = 成交后是否立即复查强平（既有 ③b）。
+    /// `recheck=false` 只给 `fill_first` 的**预成交**用：它后面紧接着 ②，会用同一根 bar 的
+    /// high/low 判一次 —— 这里再复查等于把同一次强平判两次（`liq_count` 翻倍）。
+    fn run(&mut self, pi: usize, t: &str, recheck: bool) -> Result<(), String> {
+        // 先把共享引用拷出来：`d`/`dbar` 的生命周期就与 `self` 的借用解耦，
+        // 后面才能既持有它们又改 `self.rejects`/`self.trades`（否则借用检查器不让过）。
+        let decisions = self.decisions;
+        let plans = self.plans;
+        let bars_mem = self.bars_mem;
+        let cfg = self.cfg;
+
+        let d = &decisions[plans[pi].di];
+        let Some(dbar) = plans[pi]
+            .fill
+            .and_then(|bi| bars_mem.get(&d.ts_code).and_then(|v| v.get(bi)))
+        else {
+            self.rejects.push(CryptoReject {
+                decision_time: d.time.clone(),
+                symbol: d.ts_code.clone(),
+                side: d.action.clone(),
+                reason: "成交 bar 缺失（内部不一致）".into(),
+            });
+            return Ok(());
+        };
+        if self.blocked.contains(&d.ts_code) {
+            self.rejects.push(CryptoReject {
+                decision_time: d.time.clone(),
+                symbol: d.ts_code.clone(),
+                side: d.action.clone(),
+                reason: "本根 bar 内该标的刚被强平，不得重开".into(),
+            });
+            return Ok(());
+        }
+        // 🔴 显式 `frac == 0` ⇒ **不开仓 + 计数**（语义见 `RunCounters::frac_zero_n`）。
+        //    判定"会不会开/加新仓"用与 `execute()` 同源的 2 行规则：
+        //    持反向仓 ⇒ 走平旧分支（不吃 frac，照常执行）；否则开/加 ⇒ 跳过。
+        //
+        //    ⚠️ 契约 v7（2026-10-22）：`weight` 在时 **frac 不参与定仓**
+        //    （见 `execute` 的尺寸分派）⇒ 这里的跳过判定也只看"没有 weight"的行，
+        //    否则一条显式给了目标权重的决策会被同行的 frac=0 静默吞掉。
+        //    缺列（既有决策文件）时该条件与改动前**逐字等价**。
+        {
+            let want_long = d.action == "buy";
+            let reverse = self
+                .pf
+                .positions
+                .get(&d.ts_code)
+                .is_some_and(|p| (p.direction > 0) != want_long);
+            if d.frac == Some(0.0) && d.weight.is_none() && !d.reduce_only && !reverse {
+                self.ctr.frac_zero_n += 1;
+                return Ok(());
+            }
+        }
+        match execute(
+            &mut *self.pf,
+            d,
+            dbar,
+            cfg,
+            &mut *self.marks,
+            &mut *self.rules,
+        ) {
+            // `Ok(None)`（DEF-20261022-18）：目标权重双向模式下"死区/已满足"的
+            // **不动手** —— 不是拒单（日频再平衡天天会遇到），计数即可。
+            Ok(None) => self.ctr.rebalance_noop_n += 1,
+            Ok(Some(tr)) => {
+                if d.weight.is_some()
+                    && cfg.weight_rebalance
+                    && tr.action != "open"
+                    && tr.action != "increase"
+                {
+                    // 目标权重**减仓**支产生的成交（`reduce`/`close`）—— 产物可见
+                    self.ctr.rebalance_reduce_n += 1;
+                }
+                self.trades.push(tr);
+                // ③b 成交后**立即复查强平**（对齐参考实现 `after_rebalance_bar`）：
+                // 开仓当根就出现不利插针时，只在成交前检查会漏掉 —— 那正是
+                // 高杠杆最容易被扫的形态（用例 `liquidation_fires_..._within_a_bar`）。
+                if recheck
+                    && cfg.liquidation_enabled
+                    && self.pf.positions.contains_key(&d.ts_code)
+                    && let Some(fill) = decide_liquidation(
+                        &*self.pf,
+                        &d.ts_code,
+                        dbar.high,
+                        dbar.low,
+                        dbar.close,
+                        cfg,
+                        &mut self.ctr.liq_trig,
+                    )?
+                    && let Some(ltr) = liq_now(
+                        &mut *self.pf,
+                        &d.ts_code,
+                        fill,
+                        t,
+                        cfg,
+                        &mut self.ctr.liq_stats,
+                    )?
+                {
+                    self.blocked.insert(d.ts_code.clone());
+                    // ③c 成交后复查强平：由**刚执行的那条决策**的成交引发 → 带上它
+                    self.trades
+                        .push(trade_from_value(&ltr, &dbar.date, &dbar.time, &d.time));
+                    self.ctr.liq_count += 1;
+                }
+            }
+            Err(reason) => self.rejects.push(CryptoReject {
+                decision_time: d.time.clone(),
+                symbol: d.ts_code.clone(),
+                side: d.action.clone(),
+                reason,
+            }),
+        }
+        Ok(())
+    }
 }
 
 /// 强平**唯一入口**（P1-1）：`--liq-partial` 开 ⇒ 先试部分减仓，否则整笔了结。
@@ -2488,6 +2659,9 @@ mod tests {
             leverage_brackets: None,
             symbol_filters: None,
             liq_trigger: rules::LiqTrigger::Extreme,
+            // 缺省 = 历史 run 口径（DEF-20261024-02）；单独改它的用例见
+            // `close_uses_open_price_when_fill_first` / `fill_first_liquidates_only_the_remainder`
+            liq_order: rules::LiqOrder::LiqFirst,
         }
     }
 
@@ -3825,6 +3999,126 @@ mod tests {
             "先开仓"
         );
         assert_eq!(s.liquidations, 1, "同一根 bar 内应被强平：{:?}", s.trades);
+    }
+
+    /// ══════════════════════════════════════════════════════════════════════════════════
+    /// 缺陷单 DEF-20261024-02（2026-10-24）：**同一根 bar 内「强平」与「开盘撮合」的先后**。
+    ///
+    /// 场景固定为缺陷单 ② 号判据的形状：一根 **开盘 −9%(91) / 最低 −48%(52)** 的 bar +
+    /// 一根「上一根已触发止损 ⇒ 决策『本根开盘卖』」的 3x 多单（开仓价 100）。
+    /// 3x 的强平线 ≈ `100×(1−1/3)/(1−0.004) ≈ 66.93` ⇒ **开盘价 91 仍在线上、最低 52 远在线下**。
+    /// ══════════════════════════════════════════════════════════════════════════════════
+
+    #[test]
+    fn close_uses_open_price_when_fill_first() {
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,101.0,99.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',100.0,100.0,100.0,100.0,0,0",
+            // 缺陷单实证那根 bar 的形状（ADA 2025-10-10 21:15：open −9.3% / low −48.6%）
+            "'BTCUSDT','2026-10-01 00:02:00',91.0,91.0,52.0,55.0,0,0",
+        ];
+        let dec = [
+            // 00:01 开盘 100 开多（3x）
+            "'BTCUSDT','2026-10-01 00:00:00','buy'",
+            // 止损/平仓决策：在 00:02 **开盘**成交
+            "'BTCUSDT','2026-10-01 00:01:00','sell'",
+        ];
+        let (b, d) = fixture(&bars, &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg();
+        c.leverage = 3.0;
+
+        // ① 缺省 `liq_first` —— **历史 run 口径，必须逐位不变**
+        assert_eq!(
+            c.liq_order,
+            rules::LiqOrder::LiqFirst,
+            "缺省必须是历史口径（缺陷单 §5：不许直接改缺省行为）"
+        );
+        let s = run(&store, &c).expect("run liq_first");
+        assert_eq!(
+            s.liquidations, 1,
+            "缺省口径下应先按 bar 极值强平：{:?}",
+            s.trades
+        );
+        let liq = s
+            .trades
+            .iter()
+            .find(|t| t.action == "liquidation")
+            .expect("应有一条 liquidation 流水");
+        assert!(
+            (liq.price - 52.0).abs() < 1e-9,
+            "缺省口径成交价 = bar 不利极值 52，实得 {}",
+            liq.price
+        );
+
+        // ② `fill_first` —— 那张止损单必须按**开盘价**成交，且不再发生强平
+        c.liq_order = rules::LiqOrder::FillFirst;
+        let s2 = run(&store, &c).expect("run fill_first");
+        assert_eq!(
+            s2.liquidations, 0,
+            "开盘单先成交后已无仓位可强平：{:?}",
+            s2.trades
+        );
+        let close = s2
+            .trades
+            .iter()
+            .find(|t| t.action == "close")
+            .unwrap_or_else(|| panic!("应有一条 close 流水：{:?}", s2.trades));
+        assert!(
+            (close.price - 91.0).abs() < 1e-9,
+            "成交价必须是**开盘价** 91，实得 {}（这正是缺陷本体：23.6pp 的差）",
+            close.price
+        );
+        assert!(
+            s2.trades.iter().all(|t| t.action != "liquidation"),
+            "不应有任何强平：{:?}",
+            s2.trades
+        );
+    }
+
+    #[test]
+    fn fill_first_liquidates_only_the_remainder() {
+        // 同一根 bar，但决策只平**一半**（`close_frac=0.5`）⇒ 预成交后仍有半仓，
+        // 剩下的部分必须**照常**被本根极值打掉。判据：次序是「先平 → 再判剩余」，
+        // 不是「有平仓单就整根 bar 不判强平」（后者会让高杠杆的插针风险凭空消失）。
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,101.0,99.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:02:00',91.0,91.0,52.0,55.0,0,0",
+        ];
+        let dec = [
+            "'BTCUSDT','2026-10-01 00:00:00','buy',NULL",
+            "'BTCUSDT','2026-10-01 00:01:00','sell',0.5",
+        ];
+        let cols = "ts_code, time, action, close_frac";
+        let (b, d) = fixture_dec_cols(&bars, cols, &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg();
+        c.leverage = 3.0;
+        c.liq_order = rules::LiqOrder::FillFirst;
+        let s = run(&store, &c).expect("run");
+        let close = s
+            .trades
+            .iter()
+            .find(|t| t.action == "reduce")
+            .or_else(|| s.trades.iter().find(|t| t.action == "close"))
+            .unwrap_or_else(|| panic!("应有减仓/平仓流水：{:?}", s.trades));
+        assert!(
+            (close.price - 91.0).abs() < 1e-9,
+            "减仓部分按开盘价 91 成交，实得 {}",
+            close.price
+        );
+        assert_eq!(
+            s.liquidations, 1,
+            "剩余半仓仍须被本根极值强平：{:?}",
+            s.trades
+        );
+        let liq = s
+            .trades
+            .iter()
+            .find(|t| t.action == "liquidation")
+            .expect("liquidation 流水");
+        assert!((liq.price - 52.0).abs() < 1e-9, "剩余仓位按极值 52 了结");
     }
 
     #[test]

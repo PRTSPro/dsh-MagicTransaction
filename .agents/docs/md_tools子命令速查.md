@@ -115,6 +115,11 @@
   生成器 `scripts\v2\落地\加密杠杆与下单规则.py` → `报告\元数据\crypto\leverage_brackets.json` + `symbol_filters.json`（各 522 符号；`--self-test` 10 例 / `--verify`）；
   产物新增 `crypto.costs.liquidation_fee{…,effective_rate_by_symbol,uncovered_symbols,modeled}` · `crypto.leverage_caps{…}` · `crypto.order_filters{…}` · `crypto.liquidation_partial{partial_n,full_n,not_curable_n}` · `crypto.notional_leverage{…}` · **`crypto.liquidation_trigger{…}`** · `liquidations_partial_n/_full_n`；
   `--leverage/--liq-fee-rate/--maint-tiers/--exit-fill/--taker-rate/--maker-rate/--slippage` 同时补上 **`strategy backtest` CLI 入口**（异域传了即 rc=2）。
+  **2026-10-24 DEF-20261024-02**：新增 `--liq-order <liq_first|fill_first>`（别名 `--liq-vs-fill-order`；`pl`/`CONFIG` 键 `liq_order`）——
+  同一根 bar 内「强平」与「当根开盘撮合」的先后。**缺省 `liq_first` = 历史 run 口径（逐位可复现）**：
+  先按整根 bar 的极值判强平，于是"上一根触发止损、本根开盘卖"的仓位被按爆仓价了结（实测单笔差 **23~26pp**）；
+  `fill_first` = 先把当根开盘的平/减仓单按开盘价成交，再对剩余仓位判强平（**偏乐观**：开盘滑点只按 `--slippage`）。
+  产物 `crypto.liq_order{mode,modes_available,default,meaning,pessimism_note}`；口径正本 §30（同文件域文档）/ 技能 `backtest-cli` §2.2c。
   🔴 **部分强平在单标的逐仓下多数"救不活"**（单位亏损 > 单位维持保证金释放 ⇒ `NoCure` ⇒ 整笔了结；只有**跨档位**仓位可自愈）—— `not_curable_n` 是显式登记，不是"没生效"。
   **D7 溢写**（同行清算）：策略执行连接（`apps\strategy\ctx.py`）现显式设 `threads=4 / memory_limit=4GB / temp_directory`（与 `sources.py` 六处同口径；解析优先级 **显式参数 > `ADATA_STRATEGY_TMP` > `_state\tmp\strategy`**，目录建不出即 `BadArgs` fail-closed）
   —— 修前一次回测在 `apps\.tmp` 堆 **47.5GB**；判据 = `apps\.tmp` 新增文件数 = 0（回归 `cd apps && %PY% strategy\tests\run_all.py --only spill`）。
