@@ -926,6 +926,9 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
         "--taker-rate": "", "--maker-rate": "", "--slippage": "",
         "--notional-lev": "", "--leverage-brackets": "", "--symbol-filters": "",
         "--liq-fee-fallback": "", "--liq-partial-buffer": "", "--liq-trigger": "",
+        # DEF-20261024-02（2026-10-24）：bar 内「强平 vs 开盘撮合」次序
+        # （`liq_first` 缺省 = 历史口径 / `fill_first`）。别名 `--liq-vs-fill-order`。
+        "--liq-order": "", "--liq-vs-fill-order": "",
     }
     nums: dict[str, float] = {}          # 只在显式给出时进 pl（缺省由本函数补五件套）
     given: set[str] = set()
@@ -1114,6 +1117,7 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
         "--taker-rate", "--maker-rate", "--slippage",
         "--notional-lev", "--leverage-brackets", "--symbol-filters",
         "--liq-fee-fallback", "--liq-partial-buffer", "--liq-partial", "--liq-trigger",
+        "--liq-order", "--liq-vs-fill-order",
     ) if k in given]
     if _crypto_flags_given:
         from .sources import resolve_domain as _rd3
@@ -1141,6 +1145,16 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
         pl["liq_fee_fallback"] = strs["--liq-fee-fallback"]
     if strs["--liq-trigger"]:
         pl["liq_trigger"] = strs["--liq-trigger"]
+    # DEF-20261024-02：两个拼法进同一个 pl 键（引擎侧也是同一个参数）；
+    # 同时给两个且不一致 ⇒ 拒（避免"后写的静默赢"）。
+    _lo = strs["--liq-order"] or strs["--liq-vs-fill-order"]
+    if strs["--liq-order"] and strs["--liq-vs-fill-order"] \
+            and strs["--liq-order"] != strs["--liq-vs-fill-order"]:
+        raise BadArgs(f"--liq-order 与 --liq-vs-fill-order 是同一个参数的两种写法，"
+                      f"取值却不一致（{strs['--liq-order']!r} vs "
+                      f"{strs['--liq-vs-fill-order']!r}）")
+    if _lo:
+        pl["liq_order"] = _lo
     for _flag, _pk in (("--leverage-brackets", "leverage_brackets"),
                        ("--symbol-filters", "symbol_filters")):
         if strs[_flag]:

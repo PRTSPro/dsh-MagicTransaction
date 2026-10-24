@@ -1109,7 +1109,9 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     # 🔴 **杠杆/强平口径加固（2026-10-23）的键只对加密域有意义**：异域声明即 fail-closed。
     #    （与 `exclude_symbols` 同规矩：参数被接受、什么都不发生、rc=0 是本项目记录在案的坑。）
     _LEV_KEYS = ("notional_lev", "liq_fee_fallback", "liq_partial", "liq_partial_buffer",
-                 "leverage_brackets", "symbol_filters", "liq_trigger")
+                 "leverage_brackets", "symbol_filters", "liq_trigger",
+                 # DEF-20261024-02（2026-10-24）：bar 内「强平 vs 开盘撮合」次序
+                 "liq_order")
     if _rd.key != "crypto":
         _lev_hit = [k for k in _LEV_KEYS
                     if pl.get(k) is not None or strat.config.get(k) is not None
@@ -1195,6 +1197,12 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         _lt = _crypto_opt("liq_trigger")
         if _lt is not None:
             crypto_extra += ["--liq-trigger", str(_lt)]
+        # bar 内「强平 vs 开盘撮合」次序（DEF-20261024-02，2026-10-24）：
+        # liq_first（缺省 = 历史 run 口径，逐位可复现）/ fill_first（开平仓单先按开盘价成交）。
+        # **不传就不传** —— 缺省由引擎给（改成显式传 "liq_first" 也等价，但没有必要）。
+        _lo = _crypto_opt("liq_order")
+        if _lo is not None:
+            crypto_extra += ["--liq-order", str(_lo)]
         for _k, _flag in (("leverage_brackets", "--leverage-brackets"),
                           ("symbol_filters", "--symbol-filters")):
             _v = _crypto_opt(_k)
