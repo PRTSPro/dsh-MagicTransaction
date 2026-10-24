@@ -67,6 +67,10 @@ strategy —— A-data 策略层 CLI（阶段 5：研发循环）
       缺省即文档五件套（next_open/close/3/1e5/converge=4）；未显式指定的项在 --json 的
       `cli_defaulted` 里回报。manage 策略要的 ind 快照由管线自建，调用侧无需准备。
       产物：报告/回测/<策略名>/<时刻>_<区间>_<模式>/（九件套），可 `runs list` 检索。
+      🔴 中间产物（bars/ind/decisions/manage_state）默认落
+      `工作区\回测\runs\<策略文件名>_<时刻>\`（**约定的临时目录**，可整体清理；
+      DEF-20261022-15 修复前误落成工作区根的 `工作区\回测runs\`，已 1,600+ 目录/76GB）。
+      正式交付目录 = `报告\回测\...`，两个不是一回事：metrics.json 的 `artifact_dir` 指**后者**。
 
   回测结果归因（只读产物，不重跑；四步：持仓结构 / 逐日残差 / 权益极值 / 权重结构）
   python -m strategy diagnose --run <run目录> [--bars <bars.parquet>] [--top 10]
@@ -94,8 +98,10 @@ step backtest 自动管线（payload 带 strategy/bars 时）：
   loader → run_to_parquet → strategy.exe backtest（close 模式 + defer0）→ 摘 perf/stats 存快照/台账
 
 回测产物（规范正本 apps/strategy/reports.py；产物区 E:\A-data\报告\回测）：
-  python -m strategy runs list [策略名] [--root DIR] [--json]
+  python -m strategy runs list [策略名] [--root DIR] [--file 子串] [--json]
                                 列出运行记录（名称/模式/区间/收益/回撤/夏普/成交）
+                                `--file` = 按**源策略文件**筛（文件名或路径子串）：
+                                变体沿用 CONFIG.name 时会与基线共用产物目录，靠它分辨
 
 快照导出（2026-09-25 固化；基础层=行情定格 / 衍生层=fin-sql 插件，两件套成对）：
   python -m strategy snapshot --pool pool:csi800_mainboard
@@ -262,7 +268,12 @@ def _print_human(cmd: str, data: dict[str, Any]) -> None:
         s = data.get("stats") or {}
         w = data.get("window_perf") or {}
         f = data.get("funnel") or {}
-        print(f"回测完成：{data.get('strategy_name')}  {data.get('start') or '?'}~{data.get('end') or '?'}  "
+        # DEF-20261023-01：源文件名 ≠ CONFIG.name 时**当场点明**（只记不拦）——
+        # 修复前横幅只报文件名，人会以为产物也落在同名目录里（实际落在 CONFIG.name 的目录）。
+        _mis = ("  ⚠ CONFIG.name≠文件名（源文件 " + str(data.get("strategy_stem")) + ".py，"
+                "产物在 " + str(data.get("strategy_name")) + "/ 目录）"
+                if data.get("strategy_name_mismatch") else "")
+        print(f"回测完成：{data.get('strategy_name')}{_mis}  {data.get('start') or '?'}~{data.get('end') or '?'}  "
               f"{'池 ' + ','.join(data['universe']) if data.get('universe') else '（策略 CONFIG.universe）'}"
               f"  耗时 {data.get('seconds')}s")
         _ad = int(p.get("annual_days") or 244)
@@ -328,7 +339,9 @@ def _print_human(cmd: str, data: dict[str, Any]) -> None:
     elif cmd == "runs list":
         rows = data.get("runs") or []
         print(f"产物区 {data.get('root')}"
-              f"{('（策略 ' + data['strategy'] + '）') if data.get('strategy') else ''}：{data.get('count')} 条")
+              f"{('（策略 ' + data['strategy'] + '）') if data.get('strategy') else ''}"
+              f"{('（源文件含 ' + data['file'] + '）') if data.get('file') else ''}"
+              f"：{data.get('count')} 条")
         for r in rows:
             def _p(k, _r=r):
                 v = _r.get(k)
@@ -340,11 +353,15 @@ def _print_human(cmd: str, data: dict[str, Any]) -> None:
 
             # DEF-20261022-08：`inputs_dirty=true` 的 run **不能当干净基线**（跑动期间 lake 被写过）
             _dirty = ("  ⚠输入并发写" if r.get("inputs_dirty") else "")
+            # DEF-20261023-01：源文件名 ≠ CONFIG.name（= 产物目录名）⇒ 变体与基线共用目录。
+            # 只标**不一致**的（一致是常态，逐行刷 stem 会把表挤爆）；`--file` 筛选后可看全。
+            _var = ("  ⚠变体:源 " + str(r.get("strategy_stem"))
+                    if r.get("strategy_name_mismatch") else "")
             print(f"  {r['strategy']:<16} {r['when']} {r['mode']:<7} "
                   f"{r.get('start') or '?'}-{r.get('end') or '?'} "
                   f"收益 {_p('total_return'):>9} 回撤 {_dd():>9} "
                   f"夏普 {r.get('sharpe') if r.get('sharpe') is not None else '—':>6} "
-                  f"成交 {r.get('trades') if r.get('trades') is not None else '—':>5}{_dirty}")
+                  f"成交 {r.get('trades') if r.get('trades') is not None else '—':>5}{_dirty}{_var}")
     elif cmd == "loop journal":
         rows = data.get("entries") or []
         print(f"台账 {len(rows)} 条（自 seq {data.get('since_seq')}，最新 {data.get('seq')}）")
@@ -1110,6 +1127,26 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
                        ("--maint-tiers", "maint_tiers"), ("--exit-fill", "exit_fill")):
         if strs[_flag]:
             pl[_pk] = strs[_flag]
+    for _flag, _pk in (("--taker-rate", "taker_rate"), ("--maker-rate", "maker_rate"),
+                       ("--slippage", "slippage"), ("--notional-lev", "notional_lev"),
+                       ("--liq-partial-buffer", "liq_partial_buffer")):
+        if strs[_flag]:
+            try:
+                pl[_pk] = float(strs[_flag])
+            except ValueError:
+                raise BadArgs(f"{_flag} 须为数字，得到 {strs[_flag]!r}") from None
+    if "--liq-partial" in given:
+        pl["liq_partial"] = True
+    if strs["--liq-fee-fallback"]:
+        pl["liq_fee_fallback"] = strs["--liq-fee-fallback"]
+    if strs["--liq-trigger"]:
+        pl["liq_trigger"] = strs["--liq-trigger"]
+    for _flag, _pk in (("--leverage-brackets", "leverage_brackets"),
+                       ("--symbol-filters", "symbol_filters")):
+        if strs[_flag]:
+            if not os.path.exists(strs[_flag]):
+                raise BadArgs(f"{_flag} 指向的文件不存在：{strs[_flag]}")
+            pl[_pk] = strs[_flag]
     if strs["--params-file"]:
         # 🔴 2026-10-08 review L7-03：open/json 失败此前是裸异常 ⇒ rc=3；
         # 与 `--params` 的 JSONDecodeError（rc=2）**同一功能两个入口分级不一致**。
@@ -1134,7 +1171,13 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
     out_dir = strs["--out-dir"]
     if not out_dir:
         _name = os.path.splitext(os.path.basename(strategy))[0]
-        out_dir = os.path.join(_REPO_ROOT, "工作区", "回测runs",
+        # 🔴 DEF-20261022-15（2026-10-23 修）：**缺一个分隔符**把两段拼成了单段
+        # `"回测runs"` ⇒ 一个直接落在**工作区根**、每跑一次 +1 个目录的垃圾区
+        # （实测 1,619 个目录 / 76 GB，且 `ls 工作区` 第一屏被它挤掉）。
+        # 口径 = 一任务一层：`工作区\回测\runs\<策略文件名>_<时刻>\`（**约定的临时 run 目录**，
+        # 与正式交付目录 `报告\回测\<策略>\<run>\` 是两回事，别混 —— 后者才进 metrics 的
+        # `artifact_dir`/`run_dir`）。
+        out_dir = os.path.join(_REPO_ROOT, "工作区", "回测", "runs",
                                f"{_name}_{time.strftime('%Y%m%d_%H%M%S')}")
     pl["out_dir"] = out_dir
     if "--no-report" in given:
@@ -1164,7 +1207,19 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
             pass
 
     data = {
-        "strategy": strategy, "strategy_name": os.path.splitext(os.path.basename(strategy))[0],
+        "strategy": strategy,
+        # 🔴 DEF-20261023-01（2026-10-23）：`strategy_name` **统一为 `CONFIG.name`**（= 产物目录名）。
+        # 旧值是**文件名 stem** —— 那正是本缺陷的病灶：变体复制过来沿用原名时，横幅报的是文件名、
+        # 产物却落进原策略目录，两边语义不一致谁也看不出来。唯一消费方是本文件的人读横幅
+        # （全仓 grep 无脚本解析该键）；旧值保留为新键 `strategy_stem`，不丢信息。
+        "strategy_name": res.get("strategy_name") or os.path.splitext(os.path.basename(strategy))[0],
+        "strategy_stem": res.get("strategy_stem") or os.path.splitext(os.path.basename(strategy))[0],
+        # 溯源三件（DEF-20261022-15）：`strategy_file`=源策略文件绝对路径、
+        # `artifact_dir`=正式交付目录（=`run_dir`，可直接定位 benchmark_curve.csv）。
+        # 与 metrics.json / run.json 的同名键**同值同源**（pipeline 的同一个 trace dict）。
+        "strategy_file": res.get("strategy_file") or os.path.abspath(strategy),
+        "artifact_dir": res.get("artifact_dir") or run_dir,
+        "strategy_name_mismatch": res.get("strategy_name_mismatch"),
         "universe": pl.get("universe"), "start": res.get("start") or start or None,
         "end": res.get("end") or end or None, "mode": mode,
         "out_dir": out_dir, "run_dir": run_dir, "seconds": round(elapsed, 2),
@@ -1614,16 +1669,56 @@ def _verify(args: list[str], cmd: str, as_json: bool) -> int:
     return 0
 
 
+def _run_trace(root_abs: str, rec: dict) -> dict:
+    r"""一条 run 的**源文件溯源**（DEF-20261023-01）。
+
+    读该 run 的 `run.json`（p50 1.2 KB，全产物区 3.3k 条合计 ≈4.5 MB ⇒ 逐条读得起；
+    **不**读 metrics.json —— 那里 p90 61 KB、最大 2.7 MB，逐条解析会撑内存）。
+
+    旧产物（溯源字段出现之前落的）没有 `strategy_file` ⇒ 该列 `null`（**不追认**），
+    只用 `run.json.strategy` 的 basename 推 `strategy_stem`，并按「stem ≠ 产物目录名」
+    给出 `strategy_name_mismatch` 启发式（产物目录名 = CONFIG.name，这是落盘规则决定的）。
+    """
+    rel = os.path.join(str(rec.get("strategy") or ""), str(rec.get("run") or ""))
+    run_json = os.path.join(root_abs, rel, "run.json")
+    out: dict[str, Any] = {"artifact_dir": os.path.join(root_abs, rel),
+                           "strategy_file": None, "strategy_name": None,
+                           "strategy_stem": None, "strategy_name_mismatch": None}
+    try:
+        with open(run_json, encoding="utf-8") as f:
+            d = json.load(f)
+    except Exception:                    # noqa: BLE001 —— 旧产物/缺文件不阻断检索
+        return out
+    for k in ("strategy_file", "strategy_name", "strategy_stem",
+              "strategy_name_mismatch", "artifact_dir"):
+        if d.get(k) is not None:
+            out[k] = d[k]
+    if out["strategy_stem"] is None and d.get("strategy"):
+        _stem = os.path.splitext(os.path.basename(str(d["strategy"])))[0]
+        out["strategy_stem"] = _stem
+        out["strategy_name_mismatch"] = _stem != str(rec.get("strategy") or "")
+    return out
+
+
 def _runs(args: list[str], cmd: str, as_json: bool) -> int:
-    """runs 命令组：list（产物区检索；命名与落盘正本见 apps/strategy/reports.py）。"""
+    """runs 命令组：list（产物区检索；命名与落盘正本见 apps/strategy/reports.py）。
+
+    🔴 DEF-20261023-01（2026-10-23）：每行补**源策略文件**字段（`strategy_file` 绝对路径 /
+    `strategy_stem` 文件 stem / `strategy_name` CONFIG 名 / `strategy_name_mismatch`），
+    并加 `--file <子串>` 按源文件筛（`--json` 里可直接读）。动机：变体沿用 `CONFIG.name`
+    时会与基线**共用同一个产物目录**，只能靠源文件字段分辨"这条 run 是哪个文件跑的"。
+    """
     if not args or args[0] != "list":
         raise BadArgs("runs 缺少子命令（list）")
-    name, root = "", ""
+    name, root, want_file = "", "", ""
     i = 1
     while i < len(args):
         k = args[i]
         if k == "--root":
             root = _get(args, "--root", i)
+            i += 2
+        elif k == "--file":
+            want_file = _get(args, "--file", i)
             i += 2
         elif k.startswith("-"):
             raise BadArgs(f"未知参数 {k}")
@@ -1632,7 +1727,16 @@ def _runs(args: list[str], cmd: str, as_json: bool) -> int:
             i += 1
     from .reports import DEFAULT_ROOT, list_runs
     rows = list_runs(root or None, name or None)
+    _root_abs = os.path.abspath(str(root or DEFAULT_ROOT))
+    for r in rows:
+        r.update(_run_trace(_root_abs, r))
+    if want_file:
+        _w = want_file.replace("\\", "/").lower()
+        rows = [r for r in rows
+                if _w in str(r.get("strategy_file") or "").replace("\\", "/").lower()
+                or _w in str(r.get("strategy_stem") or "").lower()]
     _ok(cmd, {"root": root or DEFAULT_ROOT, "strategy": name or None,
+              "file": want_file or None,
               "count": len(rows), "runs": rows}, as_json)
     return 0
 
