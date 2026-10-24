@@ -1,6 +1,6 @@
 ---
 name: live-cli
-description: A-data 实盘信号台(apps\live)驱动手册。本技能应在用户要求"出今天的操作单/盘后信号/实盘信号"、"我今天该买什么/该卖什么"、"记一笔成交/我买了/我卖了/持仓多少/现金多少"、"盘中看一下/实时快照/尾盘预演/不用等日更先出信号"、"复盘一下/信号准不准/T+1 表现/灯色"、"实盘自检/doctor/守门不过"、"实盘系统怎么用/实盘对接/人工下单"时使用,或提到 python -m live、live.duckdb、操作单.md、操作单.json、snapshot/watch/run --realtime、planned_exits、盘中快照、预演信号、台账回填时使用。数据日更与行情本身走 data-cli;策略文件(信号/manage 怎么写)走 strategy-dev;回测与复现走 backtest-cli;股票池走 pool-cli。
+description: A-data 实盘**信号台**(apps\live，A 股当日操作单与台账)驱动手册。本技能应在用户要求"出今天的操作单/盘后信号/实盘信号"、"我今天该买什么/该卖什么"、"记一笔成交/我买了/我卖了/持仓多少/现金多少"、"盘中看一下/实时快照/尾盘预演/不用等日更先出信号"、"复盘一下/信号准不准/T+1 表现/灯色"、"实盘自检/doctor/守门不过"、"实盘系统怎么用/实盘对接/人工下单"时使用,或提到 python -m live、live.duckdb、操作单.md、操作单.json、snapshot/watch/run --realtime、planned_exits、盘中快照、预演信号、台账回填时使用。⚠️ **部署策略到服务器 / 容器 / 远端运维 / 加密实盘 / 服务器上的策略没信号** → 走技能 `live-deploy`。数据日更与行情本身走 data-cli;策略文件(信号/manage 怎么写)走 strategy-dev;回测与复现走 backtest-cli;股票池走 pool-cli。
 whenToUse: '当用户说「实盘/操作单/今天买什么/该不该卖/持仓/记成交/回填/盘中/实时/快照/尾盘/预演/复盘/信号准不准/有没有信号/doctor/守门/人工下单」等,或 Agent 要驱动 apps\live 的 python -m live 21 个子命令、读操作单.md、回填台账、跑盘中快照与预演、排查"守门不过/rc=1"时。'
 ---
 

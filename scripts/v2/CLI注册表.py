@@ -64,6 +64,9 @@ _PY: list[dict] = [
     dict(domain="data", verb="原始层", kind="py", entry="scripts/v2/原始层.py", stability="稳定", writes=False, machine=True, dry=False, doc="原始层（Source Raw Layer）—— **源返回的原样字节** 的落盘正本。"),
     dict(domain="data", verb="回看", kind="py", entry="scripts/v2/回看.py", stability="稳定", writes=False, machine=True, dry=True, doc="回看与自我优化 —— 一个模块管两件资产：① **DSH 会话归档** ② **操作台账（含结果）**"),
     dict(domain="data", verb="备份删除窗口", kind="py", entry="scripts/v2/备份删除窗口.py", stability="稳定", writes=False, machine=True, dry=False, doc="备份删除窗口 —— 把快照删除放进**周末夜间的一次性 Windows 任务**里（老板 2026-10-16 定）。"),
+    # 2026-10-24 新增（老板令：工作区 231GB，归档到 G 盘不删）：冷却目录 robocopy /MOVE + E 盘留 junction。
+    # 不进 `工作区` 前缀的备份语义不受影响（工作区本就在 backup EXCLUDE_PREFIXES，例外只有 缺陷单）。
+    dict(domain="data", verb="工作区归档", kind="py", entry="scripts/v2/工作区归档.py", stability="稳定", writes=False, machine=True, dry=False, doc="工作区归档 —— 冷却任务目录搬到 `G:\\A-data_archive\\`，E 盘原路径留 junction（不删/可读/可还原）；`--plan|--apply|--verify|--restore|--self-test`。"),
     dict(domain="data", verb="复盘", kind="py", entry="scripts/v2/复盘.py", stability="稳定", writes=False, machine=True, dry=False, doc="复盘日报 —— 把「今天一天的工作」按 **日 × 模式（开发 / 生产）** 拼成证据包，并管改进台账闭环。"),
     dict(domain="data", verb="日志", kind="py", entry="scripts/v2/日志.py", stability="稳定", writes=False, machine=True, dry=False, doc="统一日志系统（Python 侧内核 + 查询 CLI）—— 契约正本 .agents\\docs\\日志系统.md（v1 冻结）"),
     dict(domain="data", verb="日更机械", kind="py", entry="scripts/v2/日更机械.py", stability="稳定", writes=False, machine=True, dry=True, doc="日更机械 —— **确定性步骤的编排器**（挂 Windows 计划任务，不依赖任何 AI 会话）。"),
@@ -113,6 +116,7 @@ _PY: list[dict] = [
     dict(domain="meta", verb="同步元数据表", kind="py", entry="scripts/v2/元数据/同步元数据表.py", stability="工作台", writes=False, machine=True, dry=False, doc="把元数据映射表写入业务层 lake(2026-09-28 起;原 minute_v2.duckdb 已退役)"),
     dict(domain="qc", verb="A股制度与流动性实测", kind="py", entry="scripts/v2/质检/A股制度与流动性实测.py", stability="工作台", writes=False, machine=True, dry=False, doc="A股制度与流动性实测：用本机全量分钟数据实证交易制度约束与容量锚。"),
     dict(domain="qc", verb="CLI体检", kind="py", entry="scripts/v2/质检/CLI体检.py", stability="稳定", writes=False, machine=True, dry=False, doc="CLI 体检 —— 门禁域「CLI 契约」/「CLI 契约（自检）」"),
+    dict(domain="qc", verb="工作区归档体检", kind="py", entry="scripts/v2/质检/工作区归档体检.py", stability="稳定", writes=False, machine=True, dry=False, doc="工作区归档台账 ↔ E 盘 junction 一致性判据（门禁「工作区归档域」W1~W5，含 8 例自检）。"),
     dict(domain="qc", verb="ETF质检", kind="py", entry="scripts/v2/质检/ETF质检.py", stability="稳定", writes=False, machine=True, dry=False, doc="ETF 域质检 —— 事实层 + **公司行为事件表**的可跑判据（2026-10-11 新增，已挂门禁）。"),
     dict(domain="qc", verb="lake视图路径", kind="py", entry="scripts/v2/质检/lake视图路径.py", stability="稳定", writes=False, machine=True, dry=False, doc="lake 视图路径门禁：在役 lake 的视图定义 / 数据文件路径必须只引用本仓（E:\\A-data）。"),
     dict(domain="qc", verb="run_all", kind="py", entry="scripts/v2/质检/run_all.py", stability="稳定", writes=False, machine=False, dry=False, doc="v2 质检汇总:顺序执行 T1~T10,汇总 PASS/WARN/FAIL/SKIP"),
@@ -253,6 +257,12 @@ _APPS: list[dict] = [
          doc="远端实盘控制面（SSH 封装：status/exec/run/logs/deploy/rollback/audit）—— "
              "本机操控服务器上的实盘容器。不绕过任何守门（动作全走容器内既有 CLI）；"
              "未配置 _state\\远端实盘.json 时 rc=2 fail-closed"),
+    dict(domain="app", verb="远端部署", kind="py", entry="scripts/v2/远端部署.py", stability="实验",
+         writes=False, machine=True, dry=False,
+         doc="实盘服务器**首次部署/灾难恢复/凭据核验**（与 `远端实盘` 分工：这个铺路、那个日常）—— "
+             "bootstrap 装公钥+加 docker 组+建目录树 / ssh 执行 / put 传文件 / load 镜像 / "
+             "key-check 核验币安 key 环境（只读绝不下单）/ proxy-install 用本机 Clash 节点装 mihomo。"
+             "支持 key 与 password 两种认证（`远端实盘` 走 BatchMode 不支持密码）"),
     dict(domain="app", verb="实盘数据面", kind="py", entry="scripts/v2/实盘数据面.py", stability="实验",
          writes=True, machine=True, dry=False,
          doc="实盘最小数据集（迷你 lake）：inspect/init/sync/verify —— "
