@@ -33,7 +33,7 @@ import json
 import os
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import executor as ex
@@ -272,6 +272,12 @@ def run_tick(*, env: str = "testnet", dry_run: bool = False, state: Path | None 
     #     因此 local 用**本轮刚读到的 account**（gap≈0）—— 它防的是"台账写错/读错",
     #     不是"账目缺口"。**不许**因此把 orders/trades 的严格性放松。
     truth = rec_mod.fetch_exchange_truth(client, trades_days=reconcile_trades_days)
+    # 🔴 **本地侧套同一个时间窗**（2026-10-24 实测 bug，与 `intraday.py` 同源）：
+    #    `fetch_exchange_truth(trades_days=N)` 只拉交易所最近 N 天，而 `fills_since()` 不带参数
+    #    返回**全部历史** ⇒ 超过 N 天的本地成交全被判 `MISSING_ORDER` ⇒ H5 永远红。
+    #    ⚠️ `positions` 仍用全历史聚合（持仓是累计量），只 orders/trades 套窗口。
+    _win = (datetime.now(timezone.utc)
+            - timedelta(days=int(reconcile_trades_days))).strftime("%Y-%m-%dT%H:%M:%S")
     pos_local: dict[str, float] = {}
     for f in led.fills_since():
         sign = 1.0 if str(f.get("side") or "").upper() == "BUY" else -1.0
@@ -281,7 +287,8 @@ def run_tick(*, env: str = "testnet", dry_run: bool = False, state: Path | None 
                         "entryPrice": (exch_pos.get(s) or {}).get("entryPrice"),
                         "markPrice": (exch_pos.get(s) or {}).get("markPrice")}
                        for s, q in pos_local.items() if abs(q) > 1e-12]
-    local = {"orders": led.recent_orders(), "trades": led.fills_since(),
+    local = {"orders": led.recent_orders(since_ts=_win),
+             "trades": led.fills_since(since_ts=_win),
              "positions": local_positions,
              # 🔴 权益用**对账那一次**读到的 account（不是函数开头那次）：两次读数之间价格在动，
              #    实测差 0.011 > 容差 0.01 ⇒ 永远红一条"权益不一致"（那是时点差不是账目缺口）。
