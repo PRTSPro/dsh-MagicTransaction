@@ -80,8 +80,8 @@ import requests
 #: 全在助手模块里（差异表见其 docstring；逐字节对拍夹具见
 #: `工作区\架构审查_20261018\原始层对拍\对拍原始层.py`）。
 _sys.path.insert(0, str(_Path(__file__).resolve().parent / "落地"))
-from _原始层助手 import (Shard, join_chunks, merge_and_write,  # noqa: E402
-                         payload_of, sha256_hex)
+from _原始层助手 import (Shard, cover_of_chunks, join_chunks,  # noqa: E402
+                         merge_and_write, payload_of, sha256_hex)
 
 # ---------------------------------------------------------------- 常量
 
@@ -865,8 +865,21 @@ class HttpClient:
             try:
                 # ⚠️ 归到**数据日期**（请求区间起点），不是运行日 —— 否则多天补拉会互相覆盖
                 day = self.raw_date or _raw_day_of(first.get("params"))
+                # 🔴 **未走完的当日 ⇒ 这份字节必然不全**（`DEF-20261024-03`，2026-10-25）。
+                #    源侧对一个还没收线的 UTC 日只能给到"现在"，而 `.meta.cover` 只到**日**
+                #    粒度 ⇒ 不标 `partial` 的话它会被判"已覆盖"，后续轮次再也不重取，
+                #    **当天尾部永久缺失**（实测 10-24/10-25 的 1m 各只有 181 根、停住不动）。
+                #    判据：载荷字节推出来的覆盖区间**够到今天(UTC)或更晚** ⇒ 标 partial。
+                #    ⚠️ 只在"字节推得出区间"时判；推不出（`None`）就保持原状，不瞎标。
+                _part = self._raw_partial
+                if not _part:
+                    _pl = (shards[0].payload if len(shards) == 1
+                           else join_chunks([s.payload for s in shards]))
+                    _cov = cover_of_chunks(shards, _pl)
+                    if _cov and str(_cov.get("end") or "") >= _utc_today_iso():
+                        _part = True
                 st = merge_and_write(domain=self.raw_domain, day=day, ident=key, shards=shards,
-                                     cover_style="payload-bytes", partial=self._raw_partial,
+                                     cover_style="payload-bytes", partial=_part,
                                      guard=True, log=_raw_log,
                                      refuse_hint="（缺页由 补拉原始层.py / 加密归档源 重取）")
                 if st.get("kept"):
@@ -931,6 +944,11 @@ def _raw_scope(http: HttpClient, key: str):
                 http.raw_failed += 1
                 _raw_log(f"⚠️ 原始层合并落盘失败（{type(e).__name__}: {e}）")
         http._raw_partial = prev_partial
+
+
+def _utc_today_iso() -> str:
+    """今天的 UTC 日（`YYYY-MM-DD`）—— 与 `_raw_day_of` / `原始层.cover` 同一口径。"""
+    return now_utc().strftime("%Y-%m-%d")
 
 
 def _raw_day_of(params: dict | None) -> str:
@@ -1474,19 +1492,54 @@ def _ts_ends(obj):
 
 
 class _Page:
-    """原始层里的**一个分片** = 一次 HTTP 响应的原样字节（解析后）。"""
+    """原始层里的**一个分片** = 一次 HTTP 响应的原样字节（解析后）。
 
-    __slots__ = ("params", "obj", "n", "ts_first", "ts_last")
+    `cover_end`（毫秒，可空）= 这份文件**真正能作答到哪一刻**的上界（见
+    `landed_day_ms` 与 `DEF-20261024-03`）：落层时刻早于该分片请求窗口的收线时刻时，
+    窗口尾部那段字节**物理上不可能在里面**（请求发出时数据还不存在）⇒ 这里把它截掉，
+    让"选页"与"覆盖判定"都按**真实可答区间**算，而不是按请求参数谎报的区间。
+    `None` = `.meta.landed_at` 缺失/解析不出 ⇒ **不做截断判定**（行为与改动前逐位相同）。
+    """
 
-    def __init__(self, params, obj):
+    __slots__ = ("params", "obj", "n", "ts_first", "ts_last", "cover_end")
+
+    def __init__(self, params, obj, cover_end=None):
         self.params = dict(params or {})
         self.obj = obj
         self.n = _count_items(obj)
         self.ts_first, self.ts_last = _ts_ends(obj)
+        self.cover_end = cover_end
 
     def __repr__(self) -> str:                                  # pragma: no cover
         return (f"<Page n={self.n} params={self.params} "
-                f"ts={self.ts_first}~{self.ts_last}>")
+                f"ts={self.ts_first}~{self.ts_last} cover_end={self.cover_end}>")
+
+
+def landed_day_ms(meta: dict | None) -> int | None:
+    """`.meta.landed_at` → **落层那一刻所在 UTC 日**的 00:00 毫秒；解析不出 ⇒ `None`。
+
+    🔴 为什么需要（`DEF-20261024-03`，2026-10-25）：加密 1m 的**当日**落层只能拿到
+    「00:00 → 落层时刻」那一截（源侧物理上没有未来），而 `.meta.cover` 是按**载荷字节**
+    推的、粒度只到**日** ⇒ 一份 181 根的 `2026-10-24` 文件照样声称 `cover={10-24..10-24}`
+    、`partial=false`，于是下一轮判"已覆盖"再也不重取，**当天尾部永久缺失**。
+    实测（生产库，2026-10-25）：`D:\\A-data\\raw\\crypto\\2026-10-24\\BTCUSDT.klines.1m.gz`
+    = **181 根**、`landed_at=2026-10-24T11:00:08+0800`（= 03:00 UTC，就在 10-24 当天）。
+
+    判据只用**元数据**、不读字节，所以它**同时**能识别历史遗留（那些文件写的时候还没有
+    任何 `partial` 标记）—— 这是本条能自愈存量、而不用数据迁移的关键：
+    **`landed_at` 的 UTC 日 ≤ 该分片声称覆盖的最后一日 ⇒ 那一天必然不全**。
+
+    ⚠️ 刻意**不猜**：`landed_at` 缺失、或没有时区（老手写文件）⇒ 返回 `None`（不截断）。
+    """
+    s = str((meta or {}).get("landed_at") or "")
+    if not s:
+        return None
+    try:
+        dt = datetime.strptime(s, "%Y-%m-%dT%H:%M:%S%z").astimezone(timezone.utc)
+    except (ValueError, TypeError):
+        return None                       # 无时区/异形 ⇒ 不猜（退回改动前行为）
+    d = dt.date()
+    return int(datetime(d.year, d.month, d.day, tzinfo=timezone.utc).timestamp() * 1000)
 
 
 class _RawStore:
@@ -1548,6 +1601,8 @@ class RawReplayClient:
         self.raw_failed = 0
         self.proxy = "raw"                     # summary 里显示"代理 = raw"（一眼看出没联网）
         self.missing: list[dict] = []           # 显式点名（ident / 请求窗口 / 原因）
+        #: 回放用了**半截**原始层的次数（`DEF-20261024-03`：可数可查，不许静默）
+        self.half_served = 0
         self._store = store if store is not None else _RawStore(self.domain)
         self._log = log
         self._lookback = max(0, int(lookback_days))
@@ -1590,9 +1645,11 @@ class RawReplayClient:
         """回放读数（进 `--json` 的 summary，人读日志也用它）。"""
         return {"domain": self.domain, "calls": self.calls, "served": self.served,
                 "idents": len(self._files), "missing": len(self.missing),
+                "half_served": self.half_served,
                 "missing_detail": self.missing[:20]}
 
-    def unit_windows(self, ident: str, params: dict | None = None) -> list:
+    def unit_windows(self, ident: str, params: dict | None = None,
+                     *, until: str | None = None) -> list:
         """原始层里该 `ident` **记录过的请求单元窗口** `[(start_ms, end_ms)]`（升序）。
 
         🔴 为什么要有它（2026-10-20 加，规格书 §3.1）：`--from-raw` 原来"调用方给什么窗口
@@ -1607,10 +1664,17 @@ class RawReplayClient:
         `startTime` 逐页递进、`endTime` 恒定 ⇒ 单元窗口 = (最小 startTime, 该 endTime)。
         `partial` 标记的页**不算**（半截文件回放不出完整窗口，宁可报缺）。
 
+        🔴 **2026-10-25 两处收紧（`DEF-20261024-03`）**：
+          · `until` = 扫描上界（本次要回放的最后一日）。不传时退回旧口径（只往回看）。
+            没有它时"7 天窗口"只看得到第 1 天的日目录 ⇒ 其余 6 天全被判"原始层没覆盖"
+            ⇒ 整标 fail-closed（实测 1271 条「覆盖不了本次请求」）。
+          · `endTime` 再与 **`cover_end`**（落层日 00:00，见 `landed_day_ms`）取小 ——
+            在"该窗口尚未收线时"落层的文件**不可能**含窗口尾部的字节，不许拿它当覆盖依据。
+
         `params` 只用来定位日目录（取 `startTime` 所在日，与 `_candidate_days` 同语义）——
         调用方传 `{"startTime": <窗口起点的毫秒>}` 即可。
         """
-        pages = self._files_of(ident, dict(params or {}))
+        pages = self._files_of(ident, dict(params or {}), until=until)
         grp: dict = {}
         for pg in pages:
             if pg.params.get("_partial"):
@@ -1622,6 +1686,10 @@ class RawReplayClient:
                 continue
             if not e:
                 continue
+            if pg.cover_end:
+                e = min(e, int(pg.cover_end))
+            if e <= s:
+                continue                  # 整个窗口都落在收线之前 ⇒ 这页答不了任何一天
             grp[e] = min(s, grp.get(e, s))
         return sorted((s, e) for e, s in grp.items())
 
@@ -1631,13 +1699,21 @@ class RawReplayClient:
             self._days = list(self._store.days())
         return self._days
 
-    def _candidate_days(self, params: dict) -> list:
-        """候选日目录（**升序**）：请求起点日及其之前 `lookback_days` 天内的目录。
+    def _candidate_days(self, params: dict, until: str | None = None) -> list:
+        """候选日目录（**升序**）：`[请求起点日 − lookback_days, max(请求起点日, until)]`。
 
         🔴 为什么不能只看"请求起点日"（`_raw_day_of`）：宽段（`raw_day_runs` 对 > 5 天的段
         只发**一次**请求）把字节落在**段起点**目录，而 `.meta.cover` 覆盖到段尾 ——
         从段中间那天去要数据，文件在更早的目录里。§3 的 fail-closed 兜住"找不到"，
         这里只负责"尽量找到"。
+
+        🔴 **`until`（2026-10-25 加，`DEF-20261024-03` 验收③）**：候选集原来**只往回看**
+        （`lo <= d <= want`）⇒ `raw_replay_units` 用"7 天窗口的**第一天**"去问
+        `unit_windows` 时，第 2 天及以后的日目录**根本没被扫到** ⇒ 那些天全被判成
+        "原始层没有覆盖它的窗口"，再被整段下发给回放 ⇒ `_assert_window` 撞上"逐日分片"
+        与"宽段请求"错配 ⇒ 日志刷 **1271 条**「覆盖不了本次请求」、整标 fail-closed
+        （实测 run `20261023-230259-33136-加密日更`：rc=1、3112s、522 只 1m **一行没入库**）。
+        给一个显式上界后，"扫描范围"与"本次要回放的日期范围"一致，逐日分片能被逐日认领。
         """
         days = self._all_days()
         if not days:
@@ -1651,7 +1727,22 @@ class RawReplayClient:
                   - _dt.timedelta(days=self._lookback)).isoformat()
         except ValueError:
             return list(days)
-        return [d for d in days if lo <= d <= want] or list(days)
+        hi = want if not until else max(want, str(until))
+        return [d for d in days if lo <= d <= hi] or list(days)
+
+    def _req_range(self, params: dict, until: str | None = None) -> tuple:
+        """本次请求**需要扫到**的日目录区间 `(lo, hi)`；认不出时间参数 ⇒ 全量。"""
+        want = _raw_day_of(params)
+        if not want:
+            return ("", "9999-12-31")
+        try:
+            import datetime as _dt
+            lo = (_dt.date.fromisoformat(want)
+                  - _dt.timedelta(days=self._lookback)).isoformat()
+        except ValueError:
+            return ("", "9999-12-31")
+        hi = want if not until else max(want, str(until))
+        return (lo, hi)
 
     def _pages_of(self, day: str, ident: str) -> list:
         """读一份原始层文件 → 分片列表（`[]` = 文件不在/读不回）。结果缓存。"""
@@ -1666,6 +1757,8 @@ class RawReplayClient:
             self._note(f"⚠️ 原始层读失败（{day}/{ident}）：{type(e).__name__}: {e}")
             meta, payload = {}, None
         if payload:
+            # 落层日的 00:00（`None` = 不判截断）—— 同一份文件的**所有分片**共用它
+            _ce = landed_day_ms(meta)
             chunks = list(meta.get("chunks") or [])
             nch = int(meta.get("chunks_n") or len(chunks) or 1)
             parts: list = []
@@ -1686,7 +1779,7 @@ class RawReplayClient:
             for i, obj in enumerate(parts):
                 prm = (chunks[i].get("params") if i < len(chunks) and isinstance(chunks[i], dict)
                        else None) or meta.get("params") or {}
-                out.append(_Page(prm, obj))
+                out.append(_Page(prm, obj, cover_end=_ce))
             if meta.get("partial"):
                 # 标了 partial ⇒ 这份字节**本来就不全**（上次分页半途失败）。
                 # 不在这里抛：让 get_json 在真正要它的时候 fail-closed 并带上原因
@@ -1696,25 +1789,29 @@ class RawReplayClient:
         self._pages[key] = out or None
         return out
 
-    def _files_of(self, ident: str, params: dict) -> list:
+    def _files_of(self, ident: str, params: dict, until: str | None = None) -> list:
         """该 ident 在候选日目录里的**全部**分片（按日目录升序、页序原样）。
 
-        缓存按 ident 记"已扫到哪个请求起点日"：候选集是**随请求起点日单调增长**的
-        （`_candidate_days` = 起点日往前 `lookback_days` 天），所以起点日不变/变早时
-        直接用缓存（早 ⇒ 子集，够用），变晚时才需要把新冒出来的日目录补扫一遍。
+        缓存按 `(需要的日目录下界, 上界)` 记 —— 命中条件是"**缓存扫过的范围 ⊇ 本次需要的范围**"。
+        候选集随请求起点日**单调增长**（起点往前 `lookback_days` 天），所以起点不变/变早时
+        直接用缓存；变晚、或 `until` 变大时重扫。
+
         ⚠️ 不这样做就会出这类错：同一 (标的×周期) 先跑 10-15、再跑 10-01 ⇒ 缓存里
         没有 10-01 那份文件 ⇒ 变成"缺原始层"的假失败。
+        🔴 2026-10-25：缓存键**加上了上界** —— 只按"起点日"记的话，`raw_replay_units`
+        先用**更窄**的上界扫过一次，后面按宽上界要页时会**命中旧缓存直接返回**，
+        于是"后半段日目录永远看不见"（`DEF-20261024-03` 验收③ 的根因之一）。
         """
-        want = _raw_day_of(params)
+        lo, hi = self._req_range(params, until)
         hit = self._files.get(ident)
-        if hit is not None and (not want or (hit[0] and want <= hit[0])):
-            return hit[1]
+        if hit is not None and hit[0] <= lo and hit[1] >= hi:
+            return hit[2]
         got: list = []
-        for day in self._candidate_days(params):
+        for day in self._candidate_days(params, until):
             if not self._store.has(day, ident):
                 continue
             got.extend(self._pages_of(day, ident))
-        self._files[ident] = (want, got)
+        self._files[ident] = (lo, hi, got)
         return got
 
     # -- 选页 ------------------------------------------------------------------------
@@ -1739,13 +1836,65 @@ class RawReplayClient:
         except (TypeError, ValueError):
             return None
 
+    @staticmethod
+    def _eff_win(pg):
+        """该分片**真正能作答**的请求窗口 `(start_ms, end_ms)`（已按 `cover_end` 截断）。
+
+        缺任一端 / 认不出 ⇒ `None`（没有窗口信息 ⇒ 不参与"能不能答"的筛选，
+        交给 `_assert_window` 与"分片是否用完"那两条兜底）。
+        """
+        s, e = pg.params.get("startTime"), pg.params.get("endTime")
+        try:
+            if s is None or e is None:
+                return None
+            s, e = int(s), int(e)
+        except (TypeError, ValueError):
+            return None
+        if pg.cover_end:
+            e = min(e, int(pg.cover_end))
+        return (s, e)
+
     def _match(self, pages: list, params: dict):
         """挑出"这次请求该拿到的那个分片" → `(page, 说明)`；挑不出 ⇒ `(None, 原因)`。
 
-        顺序：① 参数逐键相同（正常路径：两阶段用同一窗口 ⇒ 这一步命中）；
+        顺序：⓪ **先筛掉答不了本次窗口的分片**（窗口端点对不上 / 落层时窗口还没收线，
+           见 `_eff_win`）—— 这一筛是 `DEF-20261024-03` 的关键：一个 `landed_at` 就在
+           该日当天的「逐日 181 根」文件，其**请求参数**与本次逐日请求**逐键相同**
+            ⇒ 旧实现按 ① 精确命中它 ⇒ 把 181 根当"这一天"写进库（尾部永久缺失）。
+            真实可答区间（截断到落层日 00:00）根本罩不住这一天 ⇒ 必须让位给更宽的那份。
+             ① 参数逐键相同（正常路径：两阶段用同一窗口 ⇒ 这一步命中）；
              ② 按方向找"包含本次游标"的页（窗口端点不同但更宽的那份仍可用）；
              ③ 都没有 ⇒ None（由调用方 fail-closed，原因要能直接看懂）。
         """
+        win = self._win_of(params)
+        if win is not None:
+            tol = REPLAY_WINDOW_TOL_MS
+            usable: list = []        # 能答本次窗口的
+            complete: list = []      # ↑ 且**不是半截**（落层时窗口已收线 ⇒ 尾部真在字节里）
+            for pg in pages:
+                ew = self._eff_win(pg)
+                if ew is None:       # 没有窗口信息 ⇒ 无从判断，按"能答 + 完整"算
+                    usable.append(pg)
+                    complete.append(pg)
+                    continue
+                if not (ew[0] <= win[0] + tol and ew[1] >= win[1] - tol):
+                    continue
+                usable.append(pg)
+                _e = int(pg.params.get("endTime") or 0)
+                if pg.cover_end is None or int(pg.cover_end) >= _e:
+                    complete.append(pg)
+            if complete:
+                pages = complete    # 🔴 **优先完整的那份**（半截那份的尾部物理不存在）
+            elif usable:
+                # 🔴 没有更完整的 ⇒ **仍然用半截那份**（沿用改动前"能答多少答多少"）：
+                #    历史上只有一份半截文件的日子不该被一刀切成"缺数据"，它们由
+                #    `_raw_cover_days` 的"落层日必须晚于该日"驱动 `--raw-only` 重取，
+                #    重取后自然升级成"完整"，本条就走到 `complete` 分支。
+                pages = usable
+            else:
+                return None, (f"{len(pages)} 个分片**都答不了**本次窗口 "
+                              f"{ms_to_dt(win[0])}~{ms_to_dt(win[1])}"
+                              f"（窗口端点对不上，或那份是在窗口收线前落层的半截）")
         # ① 精确命中（`_partial` 是内部标记，不参与比较）
         want = {k: v for k, v in params.items() if k != "_partial"}
         for pg in pages:
@@ -1821,6 +1970,17 @@ class RawReplayClient:
             raise RawMissingError(
                 f"缺原始层：{ident!r} 那份文件标了 partial（上次分页半途失败，字节不全）"
                 f" —— 先重跑 `--raw-only` 补齐再入库")
+        # 🔴 **不许静默用半截**（`DEF-20261024-03`）：这份是"落层时窗口还没收线"的半截文件，
+        #    因为找不到更完整的那份才退而用它（见 `_match` 的 `complete/usable` 分流）。
+        #    它**能入库**（与改动前一致），但必须可数可查 —— 否则又会变成"库里有行、
+        #    看不出只有半截"，而 `import_log` 一旦记 ok 这天就再也不重取了。
+        #    收敛路径：`--raw-only` 按落层日判据重取该日 ⇒ 文件变完整 ⇒ 自动不再走这条。
+        if pg.cover_end is not None and int(pg.cover_end) < int(pg.params.get("endTime") or 0):
+            self.half_served += 1
+            if self.half_served <= 3:
+                self._note(f"⚠️ 回放用的是**半截**原始层（{ident} 落层早于窗口收线，"
+                           f"实答到 {ms_to_dt(int(pg.cover_end))}）⇒ 这天的尾部要靠重取补齐"
+                           f"（`--raw-only --force-days <该日>`）；累计 {self.half_served} 次")
         self._assert_window(pg, params)
         # ④ 分片已走完但调用方还要下一页（= 本次窗口还没到头）⇒ 截断，fail-closed
         win = self._win_of(params)

@@ -736,8 +736,15 @@ def raw_replay_units(http, ident: str, days: list) -> tuple:
         return [], []
     lo_day, hi_day = days[0], days[-1]
     try:
+        # 🔴 `until=hi_day`（2026-10-25，`DEF-20261024-03` 验收③）：原始层扫描范围必须
+        #    **罩住整个待回放区间**。旧调用只传起点日（`startTime=lo_day`），
+        #    而 `RawReplayClient._candidate_days` 当时只往回看 ⇒ 第 2 天及以后的日目录
+        #    **根本没被扫到** ⇒ 它们全被判成"原始层没有覆盖它的窗口"，再按 `raw_day_runs`
+        #    拼成宽段下发 ⇒ `_assert_window` 撞上"逐日分片 vs 宽段请求"错配 ⇒
+        #    日志刷 **1271 条**「覆盖不了本次请求」、**整标** fail-closed
+        #    （实测 run `20261023-230259-33136-加密日更`：rc=1 / 3112s / 522 只 1m 一行没入库）。
         wins = http.unit_windows(
-            ident, {"startTime": CS.dt_to_ms(_day_dt(lo_day))})
+            ident, {"startTime": CS.dt_to_ms(_day_dt(lo_day))}, until=hi_day.isoformat())
     except Exception as ex:                                  # noqa: BLE001
         # 没有该接口的客户端（桩/老版本）⇒ 退回原路径，口径与改前逐位一致
         log(f"  ⚠️ 回放窗口探测不可用（{type(ex).__name__}: {str(ex)[:80]}）⇒ 退回按请求窗口切段")
@@ -2467,6 +2474,215 @@ def self_test() -> int:
     else:
         ok = False
         print("  ✗ 零量 bar⑤：空输入或整段零量的分支不对")
+    # ════════════ DEF-20261024-03：原始层「当日 cover 谎报整天」①②③ 的回归 ════════════
+    # 这一段守的是**这条缺陷单的本质**（2026-10-25）：
+    #   ① 一个 UTC 日只有在**收线之后**落的层才算"已覆盖"（否则 `--raw-only` 永不重取，
+    #      当天尾部永久缺失 —— 实测 10-24/10-25 各 181 根、停在落层时刻）；
+    #   ② 落层时窗口还没收线的那份字节，**不许**被"逐键相同"精确命中 ⇒ 让位给更宽的那份；
+    #   ③ `--from-raw` 的 7 天窗口必须按**原始层真实记录的分片**切段（旧实现只看得到
+    #      第 1 天的日目录 ⇒ 其余 6 天被判"没覆盖" ⇒ 整标 fail-closed，实测 1271 条）。
+    # 每条都配**负例化身**：删掉对应那一行/一个参数，本项立刻判红。
+
+    # ⑯ `_raw_cover_days`：落层日必须晚于该日（当天落的层不算覆盖那一天）
+    class _RawStub:
+        """假原始层（只提供 `_raw_cover_days` 用到的两个方法，不碰 D 盘）。"""
+
+        def __init__(self, metas):
+            self.metas = metas                       # {(day, ident): meta}
+
+        def has(self, domain, day, ident):
+            return (day, ident) in self.metas
+
+        def read_meta(self, domain, day, ident):
+            return self.metas.get((day, ident))
+
+    _ID = "XUSDT.klines.1m"
+    _stub16 = _RawStub({
+        # 落层 = 该日当天 03:00 UTC ⇒ **半天**，不许算覆盖（负例：去掉 landed 判定 ⇒ 判绿）
+        ("2026-10-24", _ID): {"cover": {"start": "2026-10-24", "end": "2026-10-24"},
+                              "landed_at": "2026-10-24T11:00:08+0800"},
+        # 落层 = 次日 ⇒ 该日已收线，算覆盖
+        ("2026-10-23", _ID): {"cover": {"start": "2026-10-23", "end": "2026-10-23"},
+                              "landed_at": "2026-10-24T11:54:18+0800"},
+        # 宽段 [10-20..10-22] 在 10-22 当天落 ⇒ 只有 10-20/10-21 算覆盖，10-22 不算
+        ("2026-10-20", _ID): {"cover": {"start": "2026-10-20", "end": "2026-10-22"},
+                              "landed_at": "2026-10-22T21:20:43+0800"},
+        # 无 landed_at 的老文件 ⇒ 退回旧口径（不猜）
+        ("2026-10-19", _ID): {"cover": {"start": "2026-10-19", "end": "2026-10-19"}},
+        # partial ⇒ 一律不算覆盖
+        ("2026-10-18", _ID): {"cover": {"start": "2026-10-18", "end": "2026-10-18"},
+                              "landed_at": "2026-10-20T00:10:00+0800", "partial": True},
+    })
+    _probe = [_d(x).date() for x in ("2026-10-24", "2026-10-23", "2026-10-22",
+                                     "2026-10-21", "2026-10-20", "2026-10-19", "2026-10-18")]
+    _saved_raw = globals().get("RAWLAYER")
+    try:
+        globals()["RAWLAYER"] = _stub16
+        _cov16 = _raw_cover_days(_ID, _probe)
+    finally:
+        globals()["RAWLAYER"] = _saved_raw
+    _want16 = {_d("2026-10-23").date(), _d("2026-10-21").date(),
+               _d("2026-10-20").date(), _d("2026-10-19").date()}
+    if _cov16 == _want16:
+        print("  ✓ 原始层覆盖①：当天落的层**不算**覆盖（10-24 重取）；次日落的才算（10-23）；"
+              "宽段按日拆（10-20/21 算、10-22 不算）；无 landed_at 退回旧口径（10-19）")
+    else:
+        ok = False
+        print(f"  ✗ 原始层覆盖① 判据不对：实得 {sorted(str(x) for x in _cov16)}"
+              f"（应为 10-19/10-20/10-21/10-23）")
+
+    # ⑰ 落层时窗口未收线 ⇒ 那份字节**不许**被"逐键相同"精确命中（要让位给更宽的那份）
+    #    live 侧：先按宽段取（后续才收线），得到"整段"应有的行；replay 侧同时存在
+    #    "逐日半截"（参数逐键相同！）与"宽段完整"两份 ⇒ 必须回放出**整段**那些行。
+    _dD = datetime(2026, 10, 20)                       # 目标日
+    _dW = datetime(2026, 10, 17)                       # 宽段起点
+    _b5 = CS.dt_to_ms(_dD)
+    _trunc_obj = [_kl(_b5 + i * _SPAN, 1.0 + i) for i in range(3)]          # 00:00/00:05/00:10
+    _wide_obj = [_kl(_b5 + i * _SPAN, 9.0 + i) for i in range(5)]           # 全在 D 日
+    _end_ms = CS.dt_to_ms(_dD + timedelta(days=1)) - 1000
+    _files17 = {
+        # ① 逐日、参数与本次请求**逐键相同**，但落层就在 D 日当天（03:00 UTC）⇒ 半截
+        ("2026-10-20", "XUSDT.klines.5m"):
+            ({"chunks": [{"index": 0, "params": {
+                "symbol": "XUSDT", "interval": "5m", "limit": 1500,
+                "startTime": CS.dt_to_ms(_dD), "endTime": _end_ms}}],
+              "chunks_n": 1, "partial": False, "landed_at": "2026-10-20T11:00:00+0800",
+              "cover": {"start": "2026-10-20", "end": "2026-10-20", "src": "payload"}},
+             _json.dumps(_trunc_obj).encode("utf-8")),
+        # ② 宽段 [10-17, 10-20]，次日才落（已收线）⇒ 完整，必须被选中
+        ("2026-10-17", "XUSDT.klines.5m"):
+            ({"chunks": [{"index": 0, "params": {
+                "symbol": "XUSDT", "interval": "5m", "limit": 1500,
+                "startTime": CS.dt_to_ms(_dW), "endTime": _end_ms}}],
+              "chunks_n": 1, "partial": False, "landed_at": "2026-10-21T20:00:00+0800",
+              "cover": {"start": "2026-10-17", "end": "2026-10-20", "src": "payload"}},
+             _json.dumps(_wide_obj).encode("utf-8")),
+    }
+    try:
+        _rep17 = CS.binance_klines(
+            CS.RawReplayClient(store=_MemStore(_files17)), "XUSDT", "5m", _dD, _dD + timedelta(days=1),
+            limit=1500)
+    except Exception as _e17:                                  # noqa: BLE001
+        _rep17 = []
+        ok = False
+        print(f"  ✗ 原始层覆盖② 回放抛异常：{type(_e17).__name__}: {_e17}")
+    if len(_rep17) == len(_wide_obj):
+        print(f"  ✓ 原始层覆盖②：落层时未收线的那份（参数逐键相同）**被让位**，"
+              f"回放拿到宽段里的 {len(_rep17)} 行（若按旧口径精确命中 ⇒ 只有 3 行）")
+    else:
+        ok = False
+        print(f"  ✗ 原始层覆盖②：回放只拿到 {len(_rep17)} 行（应为 {len(_wide_obj)} 行 —— "
+              f"说明半截那份仍被精确命中，正是 DEF-20261024-03 的症状）")
+
+    # ⑱ 7 天窗口按**原始层真实分片**切段（`unit_windows(until=…)`）：每个日目录一份逐日文件，
+    #    旧实现只看得到第 1 天的目录 ⇒ 其余 6 天全判"没覆盖" ⇒ 拼成宽段 ⇒ 整标 fail-closed。
+    _files18 = {}
+    _days18 = [_d("2026-10-17").date() + timedelta(days=i) for i in range(7)]
+    for _dd in _days18:
+        _ident = "XUSDT.klines.1m"
+        _s_ms = CS.dt_to_ms(datetime(_dd.year, _dd.month, _dd.day))
+        _e_ms = _s_ms + 86_400_000 - 1000
+        _lms = CS.dt_to_ms(datetime(_dd.year, _dd.month, _dd.day) + timedelta(days=1))
+        _files18[(_dd.isoformat(), _ident)] = (
+            {"chunks": [{"index": 0, "params": {
+                "symbol": "XUSDT", "interval": "1m", "limit": 1500,
+                "startTime": _s_ms, "endTime": _e_ms}}],
+             "chunks_n": 1, "partial": False,
+             "landed_at": CS.ms_to_dt(_lms).strftime("%Y-%m-%dT%H:%M:%S+0000"),
+             "cover": {"start": _dd.isoformat(), "end": _dd.isoformat(), "src": "payload"}},
+            _json.dumps([_kl(_s_ms + i * _SPAN) for i in range(3)]).encode("utf-8"))
+    _http18 = CS.RawReplayClient(store=_MemStore(_files18))
+    _units18, _miss18 = raw_replay_units(_http18, "XUSDT.klines.1m", _days18)
+    _seg18 = [u[0] for u in _units18]
+    if _miss18 == [] and _seg18 == [[d] for d in _days18]:
+        print(f"  ✓ 回放切段③：7 天窗口 ⇒ {len(_units18)} 个**逐日**单元、缺 0 天"
+              f"（旧实现只看到第 1 天 ⇒ 后 6 天全判缺 ⇒ 整标 fail-closed）")
+    else:
+        ok = False
+        print(f"  ✗ 回放切段③ 不对：单元 {_seg18} / 缺 {_miss18}"
+              f"（应为 7 个逐日单元、缺 0 天）")
+    # 负例化身：把 `unit_windows` 的上界去掉（= 旧口径"只往回看"）⇒ 必须**不是** 7 个全绿
+    _http18b = CS.RawReplayClient(store=_MemStore(_files18))
+    try:
+        _w_old = _http18b.unit_windows(
+            "XUSDT.klines.1m", {"startTime": CS.dt_to_ms(datetime(2026, 10, 17))})
+    except Exception:                                          # noqa: BLE001
+        _w_old = []
+    if len(_w_old) < len(_days18):
+        print(f"  ✓ 回放切段③（负例自证）：不带 `until` 只看到 {len(_w_old)} 个窗口 < 7 "
+              f"⇒ 旧口径确实会把后 {7 - len(_w_old)} 天判成「没覆盖」")
+    else:
+        ok = False
+        print(f"  ✗ 回放切段③负例不成立：不带 until 也看到 {len(_w_old)} 个窗口（判据失效）")
+
+    # ⑲ `--from-raw` **不回放未收线的当日**（源码断言：这条守卫一旦被删，夜间就会把半截当整天写库）
+    if ("未走完的当日" in _src and "_today_utc" in _src
+            and "unfinished_days" in _src and "no_closed_day" in _src):
+        print("  ✓ 回放守卫④：`--from-raw` 显式跳过未收线的 UTC 日（并计入 "
+              "summary.unfinished_days，不是静默跳过）")
+    else:
+        ok = False
+        print("  ✗ 回放守卫④ 没接线：--from-raw 会把「只有半截字节的当日」回放进库")
+    # ⑲b `--raw-only` 必须"尾日补完"（否则过了午夜就再也不回头取昨天 ⇒ 昨天永远半截）
+    if "尾日补完" in _inspect.getsource(run_raw_only):
+        print("  ✓ 尾日补完⑤：`--raw-only` 窗口末日在今天时把**昨天**并进来"
+              "（c1 窗口只有当天 ⇒ 这是「每天能闭合」的唯一自动 actor）")
+    else:
+        ok = False
+        print("  ✗ 尾日补完⑤ 没接线：昨天那份原始层会永久停在落层时刻")
+
+    # ⑳ vision `--symbols all` 不许裸表名（DEF-20261024-04）—— 桩连接**模仿 DuckDB 行为**：
+    #    出现裸 `FROM symbol_meta` 就抛 CatalogException（真库实测就是这么崩的）。
+    class _ConStub:
+        def __init__(self, rows):
+            self.rows, self.sqls = list(rows), []
+
+        def execute(self, sql, *a):
+            self.sqls.append(str(sql))
+            import re as _re
+            if _re.search(r"\bFROM\s+symbol_meta\b", str(sql)):
+                raise RuntimeError("Catalog Error: Table with name symbol_meta does not exist! "
+                                   "Did you mean \"crypto.symbol_meta\"?")
+            return self
+
+        def fetchall(self):
+            return self.rows
+
+        def close(self):
+            pass
+
+    _stub20 = _ConStub([("BTCUSDT",), ("ETHUSDT",)])
+    _saved_cdb = globals().get("connect_db")
+    try:
+        globals()["connect_db"] = lambda **kw: _stub20
+        _all20 = _symbols_for_vision("all")
+        _err20 = ""
+    except Exception as _e:                                    # noqa: BLE001
+        _all20, _err20 = [], f"{type(_e).__name__}: {_e}"
+    finally:
+        globals()["connect_db"] = _saved_cdb
+    if _all20 == ["BTCUSDT", "ETHUSDT"]:
+        print("  ✓ vision①：`--symbols all` 读 `crypto.symbol_meta` 成功（桩连接不会抛 Catalog Error）"
+              f"：{_all20}")
+    else:
+        ok = False
+        print(f"  ✗ vision①：`--symbols all` 崩了/读空（{_err20 or _all20}）"
+              f"—— 表名必须带 lake 前缀")
+    # 显式清单分支：**一次都不许碰库**（行为逐字节不变）
+    _stub20b = _ConStub([])
+    _saved_cdb2 = globals().get("connect_db")
+    try:
+        globals()["connect_db"] = lambda **kw: _stub20b
+        _exp20 = _symbols_for_vision("btcusdt, ethusdt")
+    finally:
+        globals()["connect_db"] = _saved_cdb2
+    if _exp20 == ["BTCUSDT", "ETHUSDT"] and not _stub20b.sqls:
+        print("  ✓ vision②：显式清单分支不建连接、不改写内容（'btcusdt, ethusdt' ⇒ "
+              "['BTCUSDT', 'ETHUSDT']）")
+    else:
+        ok = False
+        print(f"  ✗ vision②：显式清单分支变了：{_exp20}（SQL={_stub20b.sqls}）")
+
     print("自检：全部通过" if ok else "自检：**有失败**")
     return 0 if ok else 1
 
@@ -2543,14 +2759,24 @@ def _raw_cover_days(ident: str, days: list, *, domain: str = "crypto") -> set:
             continue                    # 读不出 ⇒ 不算覆盖（宁可重取）
         if meta.get("partial"):
             continue
+        # 🔴 **落层日（UTC）⇒ 只有早于它的日子才算被这份字节覆盖**（`DEF-20261024-03` 验收①）：
+        #    `.meta.cover` 只到**日**粒度，一份在**该日当天**落的"当日 1m"会声称覆盖整天，
+        #    实际只有「00:00 → 落层时刻」那一截。实测（生产原始层，2026-10-25）：
+        #    `2026-10-24/BTCUSDT.klines.1m` = **181 根**、`landed_at` 就在 10-24 当天 ⇒
+        #    旧判据判"已覆盖"⇒ 后续轮次全跳过 ⇒ **当天尾部永久缺失**。
+        #    `landed_at` 缺失 / 无时区 ⇒ `_cut=None` ⇒ 退回旧口径（**不猜**）。
+        _lms = CS.landed_day_ms(meta)
+        _cut = _dt_from_ms(_lms).date() if _lms is not None else None
         cov = meta.get("cover") or {}
         got = cov.get("days")
         if got:
             for x in got:
                 try:
-                    out.add(_d(x).date())
+                    _dd = _d(x).date()
                 except (TypeError, ValueError):
-                    pass
+                    continue
+                if _cut is None or _dd < _cut:
+                    out.add(_dd)
             continue
         st, en = cov.get("start"), cov.get("end")
         if st and en:
@@ -2559,10 +2785,17 @@ def _raw_cover_days(ident: str, days: list, *, domain: str = "crypto") -> set:
             except (TypeError, ValueError):
                 lo = hi = None
             if lo and hi:
-                out.update(x for x in days if lo <= x <= hi)
+                out.update(x for x in days
+                           if lo <= x <= hi and (_cut is None or x < _cut))
                 continue
-        out.add(d)                      # 没有 cover 字段（老文件）⇒ 只知道"这天有文件"
+        if _cut is None or d < _cut:
+            out.add(d)                  # 没有 cover 字段（老文件）⇒ 只知道"这天有文件"
     return out
+
+
+def _dt_from_ms(ms: int) -> datetime:
+    """毫秒 → UTC naive datetime（`CS.landed_day_ms` 的逆运算，`_raw_cover_days` 判定用）。"""
+    return datetime(1970, 1, 1) + timedelta(milliseconds=int(ms))
 
 
 def run_raw_only(a: dict, freqs: tuple, datasets: tuple, days: list, *, force: bool) -> int:
@@ -2575,6 +2808,22 @@ def run_raw_only(a: dict, freqs: tuple, datasets: tuple, days: list, *, force: b
     if not days:
         log("bad_args: --raw-only 的日集合为空")
         return 2
+    # 🔴 **「尾日补完」**（2026-10-25，`DEF-20261024-03` 验收② 的必要条件）：
+    #    请求窗口的最后一天就是**今天(UTC)** 时，把**昨天**也并进来。
+    #    为什么必须有：源侧对一个还没收线的 UTC 日只能给到"现在" ⇒ 那天的原始层文件
+    #    在当天永远是半截；而小时链 c1 的窗口**只有当天**（`CRYPTO_WINDOW_DAYS=1`）
+    #    ⇒ 过了午夜就再也不会回头取昨天 ⇒ 昨天那份**永远停在落层时刻**
+    #    （实测 10-24/10-25 的 1m 各 181 根、`landed_at` 就在当天）。
+    #    并进昨天后：跨过午夜的第一轮就把它重取成 1440 根，之后 `_raw_cover_days`
+    #    判它"已覆盖"⇒ 自动跳过 ⇒ 稳态代价 = 每 (标的×周期) **每天多 1 次请求**
+    #    （相对现在每秒级的总量 ≈ 12%），换来的是"每天都能闭合"。
+    _today_raw = _utcnow().date()
+    if days[-1] >= _today_raw:
+        _yest = _today_raw - timedelta(days=1)
+        if _yest not in days:
+            days = sorted(set(days) | {_yest})
+            log(f"  [raw-only] 尾日补完：把昨天 {_yest} 并进窗口（c1 的窗口只有当天 ⇒ "
+                f"不在收线前落的层永远是半截；并进后它只要重取一次就完整，之后按 .meta 跳过）")
     http = CS.HttpClient(budget_s=float(a["budget"]) or RAW_ONLY_BUDGET_S,
                          pause=float(a["pause"]), raw_domain="crypto")
     symbols, pool_counts = resolve_symbols(http, a["symbols"])
@@ -2718,10 +2967,52 @@ def _symbols_for_vision(sym_arg: str) -> list:
         return [x.strip().upper() for x in s.split(",") if x.strip()] or list(DEFAULT_SYMBOLS)
     con = connect_db(read_only=True)
     try:
-        rows = con.execute("SELECT DISTINCT symbol FROM symbol_meta ORDER BY 1").fetchall()
+        # 🔴 表名必须带 lake 前缀（2026-10-24 修 bug）：`connect_db` 不 `USE crypto`，
+        #    `SELECT … FROM symbol_meta` 会抛 `Catalog Error: Table with name symbol_meta
+        #    does not exist`（候选 `crypto.symbol_meta`）⇒ **`--symbols all` 从来没跑通过**
+        #    （实测：8 个频率全部 0.0 分钟 rc=1）。显式前缀最稳，不依赖连接的默认 schema。
+        rows = con.execute("SELECT DISTINCT symbol FROM crypto.symbol_meta ORDER BY 1").fetchall()
     finally:
         con.close()
     return [r[0] for r in rows if r[0]]
+
+
+def _land_batch(con, batch: list, n_ok: int, rows_landed: int, log) -> tuple:
+    """把一批 `(symbol, freq, files)` 放进**一个事务**落库（2026-10-24 性能档）。
+
+    为什么要有它（实测）：1d 全量 527 只**逐只提交**耗时 **3357.8s**，瓶颈不是解析、
+    也不是扫描（单次 count 仅 0.6s），而是 **DuckLake 每次都写 catalog**。
+    批量后提交次数 527 → 11。
+
+    🔴 **正确性怎么保**：整批里**任一**只抛错就 ROLLBACK 整批，然后**退回逐只事务重做这一批**
+    （慢但稳）。这样"一只坏"既不会废掉整批，也不会让半批数据静默留在库里。
+    逐只档的"写后读回核对"在批量档里仍然生效（`land_one(commit=False)` 在同一事务内读回）。
+    """
+    import _visionsrc as VI
+    con.execute("BEGIN TRANSACTION")
+    results = []
+    try:
+        for sym, fq, files in batch:
+            results.append((sym, fq, VI.land_one(con, sym, fq, files, commit=False)))
+        con.execute("COMMIT")
+    except Exception:                                          # noqa: BLE001
+        try:
+            con.execute("ROLLBACK")
+        except Exception:                                      # noqa: BLE001
+            pass
+        log(f"  [vision] 批量事务失败 ⇒ 退回逐只重做本批 {len(batch)} 只")
+        for sym, fq, files in batch:
+            try:
+                r = VI.land_one(con, sym, fq, files)           # commit=True（自带事务）
+                n_ok += 1
+                rows_landed += int(r.get("rows") or 0)
+            except Exception as ex:                            # noqa: BLE001
+                log(f"  ✗ 入库 {sym} {fq} 失败：{type(ex).__name__}: {str(ex)[:140]}")
+        return n_ok, rows_landed
+    for _sym, _fq, r in results:
+        n_ok += 1
+        rows_landed += int(r.get("rows") or 0)
+    return n_ok, rows_landed
 
 
 def run_vision_source(a: dict, freqs: tuple, datasets: tuple, days: list) -> int:
@@ -2798,8 +3089,14 @@ def run_vision_source(a: dict, freqs: tuple, datasets: tuple, days: list) -> int
     rows_landed = 0
     n_ok = n_empty = 0
     pending = 0
+    #: 🔴 **批量事务档（2026-10-24）**：逐只提交在 1d 全量上实测 **3357.8s / 527 只**
+    #: （瓶颈 = DuckLake 每次 COMMIT 都写 catalog）。改成**每 50 只一个事务**：
+    #: 同一批里的 DELETE+INSERT 一起提交 ⇒ 提交次数从 527 降到 11。
+    #: 正确性不变：`land_one` 的"写后读回核对"仍逐只在**同一事务内**做（同连接可见未提交行）。
+    TXN_BATCH = 50
     try:
         for fq in freqs:
+            batch = []
             for sym in symbols:
                 if budget and (time.time() - t_land) > budget:
                     pending += 1
@@ -2808,16 +3105,17 @@ def run_vision_source(a: dict, freqs: tuple, datasets: tuple, days: list) -> int
                 if not files:
                     n_empty += 1
                     continue
-                try:
-                    r = VI.land_one(con, sym, fq, files)
-                except Exception as ex:                        # noqa: BLE001
-                    log(f"  ✗ 入库 {sym} {fq} 失败：{type(ex).__name__}: {str(ex)[:140]}")
-                    continue
-                n_ok += 1
-                rows_landed += int(r.get("rows") or 0)
-                if n_ok % 50 == 0:
-                    log(f"  [vision] 入库 {n_ok} 个 (标的×周期)｜{rows_landed:,} 行｜"
-                        f"{round(time.time() - t_land, 1)}s")
+                batch.append((sym, fq, files))
+                if len(batch) >= TXN_BATCH:
+                    n_ok, rows_landed = _land_batch(con, batch, n_ok, rows_landed, log)
+                    if n_ok % 50 == 0:
+                        log(f"  [vision] 入库 {n_ok} 个 (标的×周期)｜{rows_landed:,} 行｜"
+                            f"{round(time.time() - t_land, 1)}s")
+                    batch = []
+            if batch:
+                n_ok, rows_landed = _land_batch(con, batch, n_ok, rows_landed, log)
+                log(f"  [vision] 入库 {n_ok} 个 (标的×周期)｜{rows_landed:,} 行｜"
+                    f"{round(time.time() - t_land, 1)}s")
     finally:
         con.close()
     summary = {"mode": "vision",
@@ -3189,8 +3487,40 @@ def main(argv: list) -> int:
     log(f"区间 {start} ~ {end}（{len(days)} 个 UTC 日）｜周期={'/'.join(freqs)}"
         f"｜数据集={'/'.join(datasets)}｜代理={http.proxy or 'direct'}")
 
+    # 🔴 `--from-raw` **不许回放还没收线的 UTC 日**（2026-10-25，`DEF-20261024-03` 验收③/④）。
+    #    理由（物理事实）：源侧对一个**还没走完**的 UTC 日只能给到"请求那一刻"，
+    #    所以那天的原始层字节必然只有半截。旧实现靠 `.meta.cover` 谎报"整天"让这件事
+    #    **静默**发生（实测：库里 10-23 之后整天 0 行 / 10-22 只 8 只），现在把它
+    #    **显式挡在回放之外**并计数上报 —— 不是静默跳过、也不是放宽任何判据：
+    #    · 该日的入库**没有少**：它收线后由下一轮 `--raw-only`（`_raw_cover_days` 的
+    #      "落层日必须晚于该日"会把半截文件判成**未覆盖**⇒ 重取到 1440 根）、凌晨补拉、
+    #      次日 n1 按完整原始层完成；
+    #    · 挡住的只是"把半截当整天写进库"这条**污染**路径（库内当日从此是"还没有"，
+    #      而不是"有 181 根、且被 `logged_days` 判成已完成、永久不再重取"）。
+    _unfinished: list = []
+    if from_raw:
+        _today_utc = _utcnow().date()
+        _unfinished = [d for d in days if d >= _today_utc]
+        if _unfinished:
+            days = [d for d in days if d < _today_utc]
+            log(f"[from-raw] 未走完的当日 {len(_unfinished)} 天"
+                f"（{_unfinished[0]} ~ {_unfinished[-1]}）**不进回放**："
+                f"原始层对未收线的 UTC 日只可能给到落层时刻，回放它=把半截当整天写库；"
+                f"该日等收线后由下一轮 --raw-only / 凌晨补拉 / 次日 n1 按完整原始层入库")
+        if not days:
+            log("bad_args: 窗口内没有**已收线**的 UTC 日可回放（--from-raw 不回放未走完的当日）")
+            emit_json(False, {"mode": "from-raw", "start": str(start), "end": str(end),
+                              "unfinished_days": [str(x) for x in _unfinished]},
+                      code="no_closed_day",
+                      msg="窗口内没有已收线的 UTC 日——请把 --end 前移到昨天，或先等当日收线")
+            con.close()
+            return 2
+
     summary: dict = {"symbols": len(symbols), "days": len(days), "datasets": {}, "failed": 0,
                      "proxy": http.proxy or "direct"}
+    if _unfinished:
+        # 可判读：`--from-raw` 因为"当日还没收线"而**没回放**的天数（`DEF-20261024-03`）
+        summary["unfinished_days"] = [str(x) for x in _unfinished]
     if pool_counts is not None:
         summary["pool"] = pool_counts        # D4 计数上报（--json 可见）
     # `--force-days` 的生效判据（回补分支也要用 ⇒ 提到分支之前算）

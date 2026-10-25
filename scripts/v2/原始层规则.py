@@ -167,7 +167,19 @@ RULES: list[dict] = [
         #    CSV 只能走 `.meta.cover`（evidence=meta）—— **比字节软**。但它仍要求两件事：
         #    ① 当日目录里**真有** `.csv.gz`；② `.meta.cover` 覆盖到这一天。
         #    命中条数进 `原始层质检` 的 `detail_alt_hits`（可数可审），不是"把缺判成有"。
-        "ident_alts": ["{symbol}.klines.{freq}.csv"],
+        "ident_alts": ["{symbol}.klines.{freq}.csv",
+                       # 🔴 **日度归档另一种命名**（2026-10-25 补，`DEF-20261024-03` 清理时抓到）：
+                       #    `_visionsrc.ident_of(daily=True)` 落的是 `<SYM>.klines.<IV>.d.csv`
+                       #    （给日度档单独一个 ident，避免"月首那天月度档与日度档抢同一个文件名"）。
+                       #    不加这一行会怎样（本仓实测）：vision 把 10-23 的 6 只标的
+                       #    （1000000BOBUSDT / EPICUSDT / MITOUSDT / PROMPTUSDT / PTBUSDT /
+                       #    PUMPBTCUSDT —— 都是 **API 取不到、只有静态站有** 的那批）灌进库之后，
+                       #    门禁「原始层质检」RW-1 报"对应日目录里没有原始层文件"——**字节就在那儿**，
+                       #    只是名字是 `.d.csv`。这是**假红**，不是放宽：判据本意是"lake 有数据的日子，
+                       #    原始层必须有源字节"，字节在不在才是判据，**格式/命名不是**。
+                       #    ⚠️ 取证强度同 `.csv`：只能走 `.meta.cover`（evidence=meta，比 JSON 那份的
+                       #    字节解析软），且仍要求"当日目录真有文件 + cover 覆盖该日"。
+                       "{symbol}.klines.{freq}.d.csv"],
         # 覆盖语义：区间请求的载荷归档在**请求起点日** ⇒ 覆盖 D 的响应可能在**更早**的目录里
         # （实测：一次 10-13~10-18 的回补请求把 525 份文件全落进 `2026-10-13/`）。
         "cover_semantics": True,

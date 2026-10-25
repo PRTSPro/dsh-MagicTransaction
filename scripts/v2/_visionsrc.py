@@ -78,6 +78,23 @@ TIMEOUT_S = 120.0
 CSV_HEADER = ("open_time,open,high,low,close,volume,close_time,quote_volume,count,"
               "taker_buy_volume,taker_buy_quote_volume,ignore")
 
+#: 🔴 `read_csv` 的**显式列声明**（2026-10-24 修 bug 的关键）。
+#:
+#: 起因（实测）：官方 klines 归档**老文件没有表头**（第一行直接是 `1577836800000,7189.43,...`），
+#: 而 `land_one` 原来写 `header=true` ⇒ DuckDB 把第一行数据当表头，列名变成
+#: `1577836800000 / 7189.43 / ...`；传多文件时更糟，推断出的列名是 `"0"` ⇒
+#: `Binder Error: Referenced column "open_time" not found` ⇒ **每个 (标的×周期) 入库全失败**。
+#: 实测 2026-10-24：Vision 下载 6/6 成功（176 行），入库 **0 行**（`--source vision` 的
+#: 入库这一半**从来没成功过** —— 库内 1m 的 2026-07 起数据来自 API 通道，不是它）。
+#: 修法：固定 `header=false` + 显式列名，用 `open_time <> 'open_time'` 同时兼容
+#: "有表头"（新月份文件）与"无表头"（老月份文件）两种形态，不猜。
+#: 第 9 列官方叫 `count`（DuckDB 保留字）⇒ 这里取别名 `trade_count`，位置对应即可。
+_CSV_COLUMNS_SQL = (
+    "{'open_time':'VARCHAR','open':'VARCHAR','high':'VARCHAR','low':'VARCHAR',"
+    "'close':'VARCHAR','volume':'VARCHAR','close_time':'VARCHAR',"
+    "'quote_volume':'VARCHAR','trade_count':'VARCHAR',"
+    "'taker_buy_volume':'VARCHAR','taker_buy_quote_volume':'VARCHAR','ignore':'VARCHAR'}")
+
 
 class VisionError(RuntimeError):
     """静态站通道的结构性错误（参数/范围不合法；不是"某个文件 404"）。"""
@@ -176,9 +193,21 @@ def plan_jobs(symbols, freqs, lo: date, hi: date, *, today: date | None = None) 
                        "daily_available_until": daily_hi.isoformat()}}
 
 
-def ident_of(symbol: str, freq: str) -> str:
-    """原始层 ident：`<SYM>.klines.<IV>.csv`（**必须带 .csv**，见模块头）。"""
-    return f"{symbol}.klines.{freq}{IDENT_TAIL}"
+def ident_of(symbol: str, freq: str, *, daily: bool = False) -> str:
+    """原始层 ident。
+
+    · 月度归档：`<SYM>.klines.<IV>.csv`
+    · **日度归档：`<SYM>.klines.<IV>.d.csv`**（2026-10-25 加，见下）
+
+    为什么要给日度单独一个 ident：原始层里**月度 job 的落盘目录 = 该月首日**，
+    **日度 job 的目录 = 当日** ⇒ 在「月首」那天两者**目录 + ident 完全相同**。
+    后果（实测 2026-10-25）：想用日度归档补「月首缺日」时，`RAWLAYER.has()` 看到月度文件
+    已存在就 skip ⇒ 那 302 个「月首缺天」永远补不进（典型：`2022-04-01` 一整批标的）。
+    给日度加 `.d` 后两者不再抢同一个文件名；`raw_files()` **同时扫两种 ident**，
+    入库口径与历史文件（此前已按旧 ident 落的 1,529 个日度文件）**完全兼容**。
+    """
+    tail = ".d.csv" if daily else IDENT_TAIL
+    return f"{symbol}.klines.{freq}{tail}"
 
 
 # ---------------------------------------------------------------- 下载 + 落原始层
@@ -212,7 +241,8 @@ def fetch_one(sess, job: dict, *, domain: str = "crypto", force: bool = False) -
       · `missing` = 官方没有（404）—— **不是失败**（上市前 / 未发布 / 下架后）；
       · `fail` = 网络/解压/落盘错误（**要重试的**是这一类）。
     """
-    ident = ident_of(job["symbol"], job["freq"])
+    ident = ident_of(job["symbol"], job["freq"],
+                     daily=(job.get("kind") == "daily"))
     day = job["day"]
     if not force and RAWLAYER.has(domain, day, ident):
         return {"r": "skip", "rows": 0, "why": "原始层已有"}
@@ -298,9 +328,10 @@ def raw_files(domain: str, symbol: str, freq: str, lo: date, hi: date) -> list:
     """原始层里该 (标的,周期) 在 `[lo, hi]` 内的 **vision CSV 归档** → `[(day, path, cover)]`。
 
     `cover` 优先取 `.meta.cover`（写入时从"期"算出）；没有就退化成"目录日 = 当日"。
-    ⚠️ 只认 ident 带 `.csv` 的那份 —— API 那份是 JSON，格式不同（见模块头）。
+    ⚠️ 只认 ident 带 `.csv` 的那两份（月度 `<IV>.csv` / 日度 `<IV>.d.csv`）——
+    API 那份是 JSON，格式不同（见模块头）。**两种都要扫**，否则月首缺日补下的文件看不见。
     """
-    ident = ident_of(symbol, freq)
+    idents = {ident_of(symbol, freq), ident_of(symbol, freq, daily=True)}
     out: list = []
     # ⚠️ 用 `iter_stored`（yield `(date, ident, path)`）而**不是** `list_entries`：
     #    后者返回的是**索引记录 dict**（没有 path 字段），按三元组解包会直接 ValueError
@@ -312,11 +343,11 @@ def raw_files(domain: str, symbol: str, freq: str, lo: date, hi: date) -> list:
     except Exception:                                         # noqa: BLE001
         entries = []
     for day, name, path in entries:
-        if name != ident:
+        if name not in idents:
             continue
         cov = {"start": day, "end": day}
         try:
-            meta = RAWLAYER.read_meta(domain, day, ident) or {}
+            meta = RAWLAYER.read_meta(domain, day, name) or {}
             c = meta.get("cover") or {}
             if c.get("start") and c.get("end"):
                 cov = {"start": str(c["start"])[:10], "end": str(c["end"])[:10]}
@@ -352,8 +383,14 @@ def _merge_ranges(ranges: list) -> list:
     return [(a.isoformat(), b.isoformat()) for a, b in merged]
 
 
-def land_one(con, symbol: str, freq: str, files: list, *, domain: str = "crypto") -> dict:
-    """把一个 (标的, 周期) 的 vision CSV 灌进 `kline`（**一个事务**，幂等覆盖写）。
+def land_one(con, symbol: str, freq: str, files: list, *, domain: str = "crypto",
+             commit: bool = True) -> dict:
+    """把一个 (标的, 周期) 的 vision CSV 灌进 `kline`（幂等覆盖写）。
+
+    `commit=True`（缺省）⇒ 本函数自己 BEGIN/COMMIT（一次一只，安全但慢）；
+    `commit=False` ⇒ **由调用方管事务边界**（2026-10-24 加的批量档：实测 1d 全量 527 只
+    逐只提交要 **3357.8s**，瓶颈是 DuckLake 每次提交都写 catalog；批量后同一批
+    50 只只提交一次）。
 
     🔴 四条写库纪律（全部踩过，别改）：
       1. **禁用 `executemany`**（4320 行 157 秒 vs 批量 INSERT…SELECT 0.04 秒）；
@@ -364,6 +401,7 @@ def land_one(con, symbol: str, freq: str, files: list, *, domain: str = "crypto"
       4. **写后读回核对行数**（`count(*) over 同一批区间` == INSERT 自报行数）—— 写库路径不能只信返回值。
          ⚠️ 2026-10-20 首版只"读回"、**没比对**（独立复核当场点出）；补上比对后，**它立刻抓到了
          第 3 条**（隙月里的既有行让 `got > inserted`）⇒ 这两条是一起修出来的。
+         ⚠️ `commit=False` 时读回核对仍在**同一事务内**做（同连接能看见未提交行），语义不变。
     """
     if not files:
         return {"ok": 0, "rows": 0, "ranges": 0, "verify": "skipped"}
@@ -381,7 +419,8 @@ def land_one(con, symbol: str, freq: str, files: list, *, domain: str = "crypto"
                                "AND ts>=? AND ts<?", [symbol, freq, a, b]).fetchone()[0] or 0)
 
     rows_before = _count(lo, hi)
-    con.execute("BEGIN TRANSACTION")
+    if commit:
+        con.execute("BEGIN TRANSACTION")
     inserted = 0
     try:
         for s, e in ranges:
@@ -389,27 +428,31 @@ def land_one(con, symbol: str, freq: str, files: list, *, domain: str = "crypto"
             con.execute("DELETE FROM kline WHERE symbol=? AND freq=? AND ts>=? AND ts<?",
                         [symbol, freq, s, e_x])
             inserted += int(con.execute(
-                """
+                f"""
                 INSERT INTO kline
                 SELECT ? AS symbol, ? AS freq,
                        epoch_ms(CAST(open_time AS BIGINT)) AS ts,
                        CAST(open AS DOUBLE), CAST(high AS DOUBLE),
                        CAST(low AS DOUBLE), CAST(close AS DOUBLE),
                        CAST(volume AS DOUBLE), CAST(quote_volume AS DOUBLE),
-                       CAST(count AS BIGINT) AS trades,
+                       CAST(trade_count AS BIGINT) AS trades,
                        CAST(taker_buy_volume AS DOUBLE),
                        CAST(taker_buy_quote_volume AS DOUBLE),
                        'binance' AS source
-                FROM read_csv(?, header=true, all_varchar=true)
-                WHERE epoch_ms(CAST(open_time AS BIGINT)) >= CAST(? AS TIMESTAMP)
+                FROM read_csv(?, header=false, all_varchar=true, columns={_CSV_COLUMNS_SQL})
+                WHERE open_time <> 'open_time'
+                  AND TRY_CAST(open_time AS BIGINT) IS NOT NULL
+                  AND epoch_ms(CAST(open_time AS BIGINT)) >= CAST(? AS TIMESTAMP)
                   AND epoch_ms(CAST(open_time AS BIGINT)) <  CAST(? AS TIMESTAMP)
                 """, [symbol, freq, paths, s, e_x]).fetchone()[0] or 0)
-        con.execute("COMMIT")
+        if commit:
+            con.execute("COMMIT")
     except Exception:
-        try:
-            con.execute("ROLLBACK")
-        except Exception:                                     # noqa: BLE001
-            pass
+        if commit:
+            try:
+                con.execute("ROLLBACK")
+            except Exception:                                 # noqa: BLE001
+                pass
         raise
     got = sum(_count(s, _end_excl(e)) for s, e in ranges)
     # 🔴 **真·写后读回核对（fail-closed）**：`INSERT … SELECT` 自报插了 N 行，读回同一批区间必须还是 N 行。

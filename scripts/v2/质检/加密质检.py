@@ -311,6 +311,53 @@ def out(s: str) -> None:
     print(s, file=sys.stderr, flush=True)
 
 
+def peak_rss_mb() -> int:
+    """本进程**峰值**常驻内存（MB）。取不到 ⇒ -1（**不许**因为量不到就把质检打挂）。
+
+    🔴 2026-10-25（DEF-20261025-01 第 5 条）：病是"随机内存峰值"，而旧 `--json` 只有
+    `elapsed_s` —— **变慢/将 OOM 在机器接口上不可见**，只能靠人翻日志里的 `7.4 GiB/7.4 GiB used`。
+    故 envelope 里补 `peak_rss_mb` / `wall_ms`，让"这次离红线还有多远"可被脚本读。
+    ⚠️ 不引第三方依赖（本机有 psutil，但那不是本仓的运行前提）：
+    Windows 走 `GetProcessMemoryInfo`（`PeakWorkingSetSize`），POSIX 走 `getrusage`。
+    ⚠️ 坑（2026-10-25 实测）：直接 `ctypes.windll.psapi.GetProcessMemoryInfo(
+    ctypes.windll.kernel32.GetCurrentProcess(), …)` **返回 0** —— 缺省 restype 是 `c_int`
+    （32 位）⇒ 64 位进程句柄被截断。正解：声明 `argtypes/restype`，并直接传
+    **伪句柄 `(HANDLE)-1`**（`GetCurrentProcess()` 的返回值本来就是它）；`psapi.dll` 在
+    新系统上可能只暴露 `K32GetProcessMemoryInfo`（在 kernel32 里），两条都试。
+    """
+    try:
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+
+            class _PMC(ctypes.Structure):
+                _fields_ = [("cb", wintypes.DWORD),
+                            ("PageFaultCount", wintypes.DWORD),
+                            ("PeakWorkingSetSize", ctypes.c_size_t),
+                            ("WorkingSetSize", ctypes.c_size_t),
+                            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                            ("PagefileUsage", ctypes.c_size_t),
+                            ("PeakPagefileUsage", ctypes.c_size_t)]
+
+            fn = getattr(ctypes.windll.kernel32, "K32GetProcessMemoryInfo", None)
+            if fn is None:
+                fn = ctypes.windll.psapi.GetProcessMemoryInfo
+            fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD]
+            fn.restype = wintypes.BOOL
+            pmc = _PMC()
+            pmc.cb = ctypes.sizeof(pmc)
+            if not fn(ctypes.c_void_p(-1), ctypes.byref(pmc), pmc.cb):
+                return -1
+            return int(pmc.PeakWorkingSetSize // (1024 * 1024))
+        import resource                                     # noqa: PLC0415
+        return int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024)
+    except Exception:                                        # noqa: BLE001
+        return -1
+
+
 def connect():
     import duckdb
     con = duckdb.connect()
@@ -320,7 +367,14 @@ def connect():
     # `OutOfMemory Error: failed to allocate 128 KiB (2.8 GiB/3.7 GiB used)`）。
     # 8GB 仍远低于内存红线（本机 31.9GB × 85% ≈ 27GB），且配 `preserve_insertion_order=false`
     # 让大聚合少占一份缓冲。判据不变，只是别让判据自己先被内存打死。
-    con.execute("SET memory_limit='8GB'")
+    # 🔴 **2026-10-25 回落到 4GB（DEF-20261025-01）**：那次抬到 8GB 是拿"内存上限"当补丁用，
+    # 而 10-24 夜间 1m 档涨到 **7.07 亿行（kline 全量 9.35 亿行）** 后 8GB 也不够 ——
+    # 实测**同一份代码在 8GB 上限下照样抛 `7.4 GiB/7.4 GiB used` 的 OOM**（04:08 门禁档即此形态）。
+    # 病因是"单个算子的哈希状态与全表同阶"（C2 的整表 DISTINCT、C3 的 391.9 万行 fetchall），
+    # 不是上限太低 ⇒ 本轮把算法改成**分块/单趟台账**（见 c2_unique / c3_minute_continuity），
+    # 上限随之回到 AGENTS.md 的「脚本 4GB 级」。4GB 也是**可证伪的护栏**：
+    # 谁再把某个判据写成"全表一个哈希表"，它会当场 OOM 而不是慢慢吃掉 7.4GB 把夜里门禁拖死。
+    con.execute("SET memory_limit='4GB'")
     con.execute("SET preserve_insertion_order=false")
     con.execute("SET temp_directory='E:/A-data/_tmp/duck_spill'")
     con.execute("SET autoinstall_known_extensions=false")
@@ -332,6 +386,31 @@ def connect():
 class Report:
     def __init__(self):
         self.checks: list[dict] = []
+        #: 逐步骤墙钟（毫秒）—— 2026-10-25 加：C1~C10 各自吃多少时间必须可读
+        #: （本次灯的病因就是"没人知道哪一项吃了 320s 里的哪一段"）
+        self.step_ms: dict = {}
+
+    def step(self, label: str, fn, *a, cid: str = "", cname: str = "", **kw):
+        """跑一步并记账（`--json` 的 `data.step_ms`）；**这一步炸了 ⇒ 记 FAIL，不让整轮崩**。
+
+        🔴 2026-10-25（DEF-20261025-01，**变严不是放宽**）：本轮之前，某个 C 项抛异常
+        （典型就是 `OutOfMemory Error`）会让**整个进程崩掉** —— 门禁那一格既不是 PASS 也不是
+        FAIL，而是**没有结论**。缺陷单把这件事列成第一号危害（"崩 ≠ 红"：红=有判据结论、
+        崩=没有结论，跨天就变成"昨晚没结论"）。
+        现在：哪一项没跑完就**当场给这一项记 FAIL 并写上原因**，其余判据照常跑完 —
+        `fail-closed`（跑不完就不是通过），且信封与退出码仍然可用。
+        ⚠️ 这只是把"崩溃"翻译成"红"，**没有把任何一项的通过条件放松**。
+        """
+        t = time.perf_counter()
+        try:
+            return fn(*a, **kw)
+        except Exception as e:                                # noqa: BLE001
+            self.add(cid or label, cname or label, "FAIL",
+                     f"判据未跑完（fail-closed，跑不完 ≠ 通过）：{type(e).__name__}: "
+                     f"{str(e).splitlines()[0][:200]}")
+            return None
+        finally:
+            self.step_ms[label] = int((time.perf_counter() - t) * 1000)
 
     def add(self, cid: str, name: str, status: str, detail: str = "") -> None:
         self.checks.append({"id": cid, "name": name, "status": status, "detail": detail})
@@ -387,14 +466,51 @@ def c1_tables(con, rep: Report) -> None:
 
 # ---------------------------------------------------------------- C2 唯一键
 
+#: C2 的**真分批**粒度（一次喂多少只标的）。7.07 亿行的 `count(DISTINCT (symbol,freq,ts))`
+#: 一次性算会 OOM；`GROUP BY symbol` 也不够（DuckDB 仍把所有组状态留在内存）。
+#: 20 只 ≈ 2,600 万行，哈希状态约 1~2 GB，稳。
+C2_CHUNK = 20
+
+
 def c2_unique(con, rep: Report) -> None:
     bad = []
-    for tab, key in (("kline", "(symbol, freq, ts)"),
-                     ("funding", "(symbol, funding_time)"),
-                     ("open_interest", "(symbol, period, ts)"),
-                     ("long_short", "(symbol, kind, period, ts)"),
-                     ("taker_ratio", "(symbol, period, ts)")):
-        n = q1(con, f"SELECT count(*) - count(DISTINCT {key}) FROM {tab}")[0]
+    # 🔴 2026-10-25 改实现（语义不变）：原写法对**全表**做 `count(DISTINCT (symbol,freq,ts))`，
+    #    加密全量补齐后 `kline` 从 2.8 亿涨到 **7.07 亿行** ⇒ 哈希整表直接 OOM
+    #    （实测 `OutOfMemoryException … 7.4 GiB/7.4 GiB used`，2026-10-25 07:21）。
+    #    改成**按第一个键列分桶**：每组（=一只标的）内算 `count(*) - count(DISTINCT 其余键)`，
+    #    再求和。判据语义逐字不变（仍然是"同一键是否出现两次"），只是把不可控的大哈希
+    #    拆成 528 个可控的小哈希（1m 单只约 130 万行）。
+    for tab, keys in (("kline", ("symbol", "freq", "ts")),
+                      ("funding", ("symbol", "funding_time")),
+                      ("open_interest", ("symbol", "period", "ts")),
+                      ("long_short", ("symbol", "kind", "period", "ts")),
+                      ("taker_ratio", ("symbol", "period", "ts"))):
+        if len(keys) == 1:
+            n = q1(con, f"SELECT count(*) - count(DISTINCT {keys[0]}) FROM {tab}")[0]
+        else:
+            # ⚠️ 仅仅 `GROUP BY symbol` **不管用**（2026-10-25 实测仍 OOM：DuckDB 的
+            #   分组聚合会把所有组的 DISTINCT 中间状态同时留在内存里，7 亿行照样炸）。
+            #   必须**真分批**：一次只喂 C2_CHUNK 个标的。
+            # ⚠️ 分组的第二列必须带上**剩下的键**（`GROUP BY symbol, freq`），让每组的 DISTINCT
+            #   只对 `ts` 做 —— 实测同判据下 `count(DISTINCT ts) GROUP BY symbol,freq`
+            #   比 `count(DISTINCT (freq,ts)) GROUP BY symbol` **快 13%**（145s vs 166s，
+            #   9.35 亿行/chunk=20 @4GB；struct 哈希比 int64 慢）。
+            #   两式**逐位等价**：键 = (symbol) × (其余键)，重复数 = Σ各组 (行数 − 组内不同键数)。
+            #   这里分组 = **除最后一列外的全部键**（`kline` → `(symbol,freq)`、`funding` → `(symbol)`），
+            #   DISTINCT 只对**最后一列**（一律是时间戳 `ts`/`funding_time`）做。
+            syms = [r[0] for r in con.execute(
+                f"SELECT DISTINCT {keys[0]} FROM {tab}").fetchall() if r[0] is not None]
+            grp = ", ".join(keys[:-1])
+            dist = keys[-1]
+            n = 0
+            for i in range(0, len(syms), C2_CHUNK):
+                part = syms[i:i + C2_CHUNK]
+                ph = ",".join("?" * len(part))
+                n += q1(con, f"""
+                    SELECT coalesce(sum(dup), 0) FROM (
+                      SELECT {grp}, count(*) - count(DISTINCT {dist}) AS dup
+                        FROM {tab} WHERE {keys[0]} IN ({ph})
+                       GROUP BY {grp})""", part)[0]
         if n:
             bad.append(f"{tab} 重复 {n}")
     if bad:
@@ -451,56 +567,84 @@ def c3_minute_continuity(con, rep: Report, symbols: list, *, use_baseline: bool 
         "SELECT symbol, freq, trade_date, status FROM import_log "
         "WHERE dataset='kline'").fetchall()}
 
-    rows = con.execute(
-        "SELECT symbol, freq, ts::DATE d, count(*) n FROM kline "
-        "WHERE (? = [] OR symbol IN (SELECT unnest(?))) GROUP BY 1,2,3 ORDER BY 1,2,3",
-        [symbols, symbols]).fetchall()
-    if not rows:
+    # 🔴 **2026-10-25（DEF-20261025-01）改执行方式，判据口径一个字未动**：
+    #    原写法把 `GROUP BY symbol,freq,ts::DATE` 的 **391.9 万行** 结果 `fetchall()` 进 Python，
+    #    再在 Python 里逐 freq 遍历两遍；紧接着还逐 freq 跑一条 `DISTINCT symbol,ts::DATE` +
+    #    `generate_series` 的 LEFT JOIN（**每档一次全表扫描**）。八档 9.35 亿行下实测：
+    #    C3 单独跑 **82.8s / 峰值 3.6GB**（其中"取回 391.9 万行"一步 16.1s / 2.2GB，
+    #    且这份 Python 列表在后面的 8 次全表扫描期间**一直活着**）。
+    #    现改成：**一趟扫描 → 临时表 `_qc_kline_day`（每 (标的,周期,日) 一行 = 391.9 万行留在库里）
+    #    → 所有判断（首日豁免/根数不足/整天缺失）都在 SQL 里 join 这张表派生**。
+    #    异常项才回 Python（实测 400~1700 行），峰值降到 1GB 以内、墙钟降到 ~30s。
+    _t = time.perf_counter()
+    con.execute(
+        """
+        CREATE OR REPLACE TEMP TABLE _qc_kline_day AS
+        SELECT symbol, freq, ts::DATE AS d, count(*) AS n
+          FROM kline
+         WHERE (? = [] OR symbol IN (SELECT unnest(?)))
+         GROUP BY 1, 2, 3
+        """, [symbols, symbols])
+    rep.step_ms["c3_台账扫描"] = int((time.perf_counter() - _t) * 1000)
+    n_groups = q1(con, "SELECT count(*) FROM _qc_kline_day")[0]
+    if not n_groups:
         rep.add("C3", "周期连续性", "SKIP", "无 K 线数据")
         return
-    by_freq: dict = defaultdict(list)
-    for sym, f, d, n in rows:
-        by_freq[f].append((sym, d, n))
+    #: 判据表 → SQL VALUES（`BARS_PER_DAY` 是本文自有常量，键值都安全，无注入面）
+    _want_sql = ", ".join(f"('{f}', {int(n)})" for f, n in BARS_PER_DAY.items())
 
     # Q12(a)：**先收原始缺口项，最后统一按账本分档**（不再在循环里就地判 pending/real ——
     # 那样把"账本无据"与"账本 ok"合并成一个 bad_real/miss_real，正是要拆掉的那个混口径）。
-    bad_items, miss_items = [], []
-    for freq, rs in sorted(by_freq.items()):
-        want = BARS_PER_DAY.get(freq)
-        if want is None:
-            continue                                     # 未知周期（新增粒度）留给人工确认
-        # ⚠️ **首日豁免必须逐标的**（首版写成"全库首日"⇒ 上线日晚于 2024-10-02 的标的
-        # 全部被误判成"根数不足"：实测列出 0GUSDT 2025-09-17 只有 9 根 —— 那正是它的上线日，
-        # 交易所当天本来就只有半天数据）。判据：该 (标的,周期) 的**自身首日**。
-        first_day_of = {}
-        for sym, d, _ in rs:
-            if sym not in first_day_of or d < first_day_of[sym]:
-                first_day_of[sym] = d
-        for sym, d, n in rs:
-            if n == want or d >= graded_end or d == first_day_of[sym]:
-                continue
-            bad_items.append((sym, freq, str(d), n))
-        # 整天缺失：标的自身跨度内、且 < 今日的每一天都必须存在
-        miss = con.execute(
-            f"""
-            WITH span AS (
-              SELECT symbol, min(ts::DATE) d0, max(ts::DATE) d1 FROM kline
-              WHERE freq='{freq}' AND (? = [] OR symbol IN (SELECT unnest(?))) GROUP BY 1
-            ), expect AS (
-              SELECT symbol, CAST(unnest(generate_series(
-                         CAST(d0 + INTERVAL 1 DAY AS TIMESTAMP),
-                         CAST(d1 AS TIMESTAMP), INTERVAL 1 DAY)) AS DATE) d
-              FROM span
-            ), have AS (
-              SELECT DISTINCT symbol, ts::DATE d FROM kline WHERE freq='{freq}'
-            )
-            SELECT e.symbol, e.d FROM expect e
-            LEFT JOIN have h ON h.symbol = e.symbol AND h.d = e.d
-            WHERE h.d IS NULL AND e.d < DATE '{graded_end}'
-            ORDER BY 1, 2
-            """, [symbols, symbols]).fetchall()
-        for s, d in miss:
-            miss_items.append((s, freq, str(d)))
+    #
+    # ① 根数不足 = 该 (标的,周期,日) 的根数 ≠ 该周期应有根数。
+    # ⚠️ **首日豁免必须逐标的**（首版写成"全库首日"⇒ 上线日晚于 2024-10-02 的标的
+    # 全部被误判成"根数不足"：实测列出 0GUSDT 2025-09-17 只有 9 根 —— 那正是它的上线日，
+    # 交易所当天本来就只有半天数据）。判据：该 (标的,周期) 的**自身首日**（`first.d0`）。
+    # ⚠️ 排序 `freq, symbol, d` 与原实现（`sorted(by_freq)` + 逐 freq 的 (sym,d)）逐位一致 ——
+    #    报告里的"例：[…]"是 `bad_never[:3]`，顺序变了会让人误以为缺口集合变了。
+    bad_items = [(r[0], r[1], str(r[2]), r[3]) for r in con.execute(
+        f"""
+        WITH want(freq, n) AS (VALUES {_want_sql}),
+             first AS (SELECT symbol, freq, min(d) AS d0 FROM _qc_kline_day GROUP BY 1, 2)
+        SELECT t.symbol, t.freq, t.d, t.n
+          FROM _qc_kline_day t
+          JOIN want w ON w.freq = t.freq
+          JOIN first f ON f.symbol = t.symbol AND f.freq = t.freq
+         WHERE t.n <> w.n AND t.d < DATE '{graded_end}' AND t.d <> f.d0
+         ORDER BY t.freq, t.symbol, t.d
+        """).fetchall()]
+
+    # ② 整天缺失：标的自身跨度内、且 < 判据日的每一天都必须存在。
+    # 先用「跨度天数 vs 实有天数」把**没有洞的 (标的,周期)** 整体剪掉（这是**精确等价**的剪枝：
+    # 区间 [d0,d1] 内的天数 = date_diff+1，等于实有行数 ⇒ 一天不缺），再只对真有空缺的跨度
+    # 展开 `generate_series` —— 与原来"每档全表扫 + 全跨度展开"结果逐项相同，但只生成几万个日期。
+    miss_items = [(r[0], r[1], str(r[2])) for r in con.execute(
+        f"""
+        WITH want(freq, n) AS (VALUES {_want_sql}),
+             span AS (SELECT symbol, freq, min(d) AS d0, max(d) AS d1 FROM _qc_kline_day GROUP BY 1, 2),
+             have_n AS (SELECT symbol, freq, count(*) AS n FROM _qc_kline_day GROUP BY 1, 2),
+             cand AS (
+               SELECT s.symbol, s.freq, s.d0, s.d1
+                 FROM span s
+                 JOIN want w ON w.freq = s.freq
+                 JOIN have_n h ON h.symbol = s.symbol AND h.freq = s.freq
+                WHERE date_diff('day', s.d0, s.d1) + 1 > h.n
+             ), expect AS (
+               SELECT symbol, freq, CAST(unnest(generate_series(
+                          CAST(d0 + INTERVAL 1 DAY AS TIMESTAMP),
+                          CAST(d1 AS TIMESTAMP), INTERVAL 1 DAY)) AS DATE) AS d
+                 FROM cand
+             )
+        SELECT e.symbol, e.freq, e.d
+          FROM expect e
+          LEFT JOIN _qc_kline_day t
+                 ON t.symbol = e.symbol AND t.freq = e.freq AND t.d = e.d
+         WHERE t.d IS NULL AND e.d < DATE '{graded_end}'
+         ORDER BY e.freq, e.symbol, e.d
+        """).fetchall()]
+    #: 逐 freq 的 (标的,日) 组数 —— PASS 分支的"f 组/根"事实行要它（原来从 rows 里 len(rs) 数）
+    by_freq_n = {r[0]: r[1] for r in con.execute(
+        "SELECT freq, count(*) FROM _qc_kline_day GROUP BY 1").fetchall()}
 
     # 🔴 2026-10-05 review CRYPTO-DATA-03：1d 的 want == 1 ⇒ n == want 恒真，「根数不足」
     # 对 1d 永不触发（被截断成 4 小时的 1d 蜡烛同样是 1 根）。补一条**独立对照**：
@@ -610,8 +754,8 @@ def c3_minute_continuity(con, rep: Report, symbols: list, *, use_baseline: bool 
                 f"已知未落全 {len(bad_pending) + len(miss_pending)} 个(标的,周期,日)"
                 f"（账本 partial/fail ⇒ 日更会重取；例：{(bad_pending or miss_pending)[:3]}）；收敛：{conv_text}")
     else:
-        detail = "，".join(f"{f} {len(rs)} 组/{BARS_PER_DAY[f]} 根"
-                          for f, rs in sorted(by_freq.items()) if f in BARS_PER_DAY)
+        detail = "，".join(f"{f} {n} 组/{BARS_PER_DAY[f]} 根"
+                          for f, n in sorted(by_freq_n.items()) if f in BARS_PER_DAY)
         rep.add("C3", "周期连续性", "PASS",
                 f"逐周期日完整性：{detail}；除首日与当日外均满根、无整天缺失"
                 f"（判据日截止 = {graded_end}，最新 {LATEST_DAY_GRACE_DAYS} 天按节奏宽限）"
@@ -1085,7 +1229,8 @@ def symbol_staleness(rows, *, limit_days: int = SYMBOL_STALE_DAYS):
     return individual, all_stale
 
 
-def c7_symbol_staleness(con, rep: Report, *, limit_days: int = SYMBOL_STALE_DAYS) -> None:
+def c7_symbol_staleness(con, rep: Report, *, limit_days: int = SYMBOL_STALE_DAYS,
+                        wmax: dict | None = None) -> None:
     """**逐标的**水位落后 —— 2026-10-17 新增（DEF-20261017-03 的配套判据）。
 
     🔴 为什么必须有：`c7_freshness` 看的是**全局** `max(ts)` / `max(funding_time)` ——
@@ -1095,19 +1240,26 @@ def c7_symbol_staleness(con, rep: Report, *, limit_days: int = SYMBOL_STALE_DAYS
     而 C7 / `crypto status` / 门禁**三处全绿**（判据只看全局水位）。
     ⇒ **没有判据盯着 = 静默腐烂**：缺口只在"有人恰好要跑长窗口回测"时才暴露。
     """
-    gt = q1(con, "SELECT max(ts) FROM kline")[0]
+    wm = kline_watermarks(con) if wmax is None else wmax
+    gt = max((t for t in wm.values() if t is not None), default=None)   # = max(ts) FROM kline
     if gt is None:
         rep.add("C7", "逐标的水位落后", "SKIP", "kline 无数据")
         return
     # 逐 (symbol, freq) 的水位 → Python 侧按 symbol 归集（一个标的一行 = 它的各周期落后天数）
-    rows = con.execute(
-        "WITH per AS (SELECT symbol, freq, max(ts) AS last_ts FROM kline GROUP BY 1, 2) "
-        "SELECT symbol, date_diff('day', last_ts, CAST(? AS TIMESTAMP)) AS behind FROM per",
-        [gt]).fetchall()
+    # ⚠️ `date_diff('day', …)` 在 DuckDB 里数的是**日期边界跨越数**（= `日期差`），
+    #    不是"满 24 小时" ⇒ 这里必须按 `.date()` 相减，否则阈值语义会悄悄变。
+    _gt_d = _as_dt(gt).date()
     by_sym: dict = {}
-    for sym, behind in rows:
-        by_sym.setdefault(sym, []).append(float(behind or 0))
+    for (sym, _f), last_ts in wm.items():
+        behind = (_gt_d - _as_dt(last_ts).date()).days if last_ts is not None else 0
+        by_sym.setdefault(sym, []).append(float(behind))
     individual, all_stale = symbol_staleness(list(by_sym.items()), limit_days=limit_days)
+    # 🔴 2026-10-25：样例列表**排一次序**（`落后天数 desc, 标的 asc`），只改"例：[…]"的展示：
+    #    改实现前，同一个库同一天跑两次，`individual[:6]` 的标的也会变（`GROUP BY` 无 ORDER BY
+    #    ⇒ 顺序由执行计划/哈希决定）⇒ 报告 diff 里全是噪声，读的人分不清"数据变了"还是"顺序变了"。
+    #    排序后：**最落后的排前面**（更该先看的就在前面），且**逐轮可复现**。判据/计数/阈值不动。
+    individual.sort(key=lambda x: (-x[1], x[0]))
+    all_stale.sort(key=lambda x: (-x[1], x[0]))
     if individual:
         rep.add("C7", "逐标的水位落后", "FAIL",
                 f"{len(individual)} 只标的**个别周期**落在全局水位 {gt} 之后 > {limit_days} 天"
@@ -1181,16 +1333,30 @@ def symbol_coverage(rows, *, total=None, tol_hours: float = COVER_TOL_H) -> dict
             "fresh": fresh, "lagging": lagging, "lag_frac": frac, "tol_hours": tol_hours}
 
 
-def c7_coverage(con, rep: Report) -> None:
+def kline_watermarks(con) -> dict:
+    """**一趟扫描**取 `{(symbol, freq): 该 (标的,周期) 的最后 ts}` —— C7 三条判据共用。
+
+    🔴 2026-10-25（DEF-20261025-01）：原先 C7 的三条判据各自对 kline 反复扫：
+      · `c7_coverage`  逐 freq 一条 `SELECT symbol, max(ts) … GROUP BY 1`（8 次全表扫）；
+      · `c7_freshness` 再逐 freq 一条 `max(ts)`（又 8 次）+ 1m 基准 1 次；
+      · `c7_symbol_staleness` 再一条 `SELECT symbol, freq, max(ts) … GROUP BY 1,2`。
+    实测 8.3 亿行下这一段 ~50s。三者要的**本来就是同一个东西**（逐 (标的,周期) 水位）⇒
+    在这里算一次，三条判据在自己的口径内各自派生（**判据口径一个字没动**，只是不再重复扫）。
+    """
+    return {(r[0], r[1]): r[2] for r in con.execute(
+        "SELECT symbol, freq, max(ts) FROM kline GROUP BY 1, 2").fetchall()}
+
+
+def c7_coverage(con, rep: Report, wmax: dict | None = None) -> None:
     """逐 freq 的标的覆盖（CD-CR-04）：把"哪些标的没跟上"打成一行**事实**。"""
-    total = q1(con, "SELECT count(DISTINCT symbol) FROM kline")[0] or 0
-    freqs = [r[0] for r in con.execute(
-        "SELECT DISTINCT freq FROM kline ORDER BY freq").fetchall()]
+    wm = kline_watermarks(con) if wmax is None else wmax
+    total = len({s for s, _ in wm})                     # = count(DISTINCT symbol) FROM kline
+    by_freq: dict = defaultdict(list)
+    for (s, f), t in wm.items():
+        by_freq[f].append((s, t))
     status, parts = "PASS", []
-    for f in freqs:
-        rows = con.execute("SELECT symbol, max(ts) FROM kline WHERE freq=? GROUP BY 1",
-                           [f]).fetchall()
-        cv = symbol_coverage(rows, total=total)
+    for f in sorted(by_freq):
+        cv = symbol_coverage(by_freq[f], total=total)
         if cv["status"] == "SKIP":
             continue
         parts.append(f"[{f}] {cv['detail']}")
@@ -1206,7 +1372,7 @@ def c7_coverage(con, rep: Report) -> None:
 
 # ---------------------------------------------------------------- C7 水位新鲜度
 
-def c7_freshness(con, rep: Report) -> None:
+def c7_freshness(con, rep: Report, wmax: dict | None = None) -> None:
     """水位新鲜度。
 
     🔴 **kline 逐 freq 都要看**（2026-10-02 交付评估 B3/D4）：原判据只用
@@ -1218,7 +1384,12 @@ def c7_freshness(con, rep: Report) -> None:
       ② 1m 自身相对 **now** 的滞后 ≤ 26h —— 抓"整体停更"（与 `crypto status`
          的 cadence 同值；日更不是连续跑，阈值必须按更新节奏给，否则天天误报）。
     """
-    base = q1(con, "SELECT max(ts) FROM kline WHERE freq='1m'")[0]
+    wm = kline_watermarks(con) if wmax is None else wmax
+    per_freq_max: dict = {}
+    for (s, f), t in wm.items():
+        if t is not None and (f not in per_freq_max or t > per_freq_max[f]):
+            per_freq_max[f] = t
+    base = per_freq_max.get("1m")                        # = max(ts) WHERE freq='1m'
     if base is None:
         rep.add("C7", "水位新鲜度", "FAIL", "kline 无 1m 数据")
         return
@@ -1234,14 +1405,8 @@ def c7_freshness(con, rep: Report) -> None:
     #    修复前硬编码 ("1h","1d")，对 5m/15m 派生档全盲（实测断更 89h/169h，
     #    三处看门狗无一报红）。库里有什么 freq 就查什么；阈值用缺省 3.0h
     #    （相对 1m 水位，5m/15m 正常滞后只有分钟级，1h/1d 仍有专属 26h 限）。
-    for (f,) in con.execute(
-            "SELECT DISTINCT freq FROM kline WHERE freq <> '1m' ORDER BY 1").fetchall():
-        key = f"kline:{f}"
-        mx = q1(con, "SELECT max(ts) FROM kline WHERE freq=?", [f])[0]
-        if mx is not None:
-            lags[key] = float(
-                q1(con, "SELECT date_diff('minute', CAST(? AS TIMESTAMP), CAST(? AS TIMESTAMP))/60.0",
-                   [mx, base])[0])
+    for f in sorted(k for k in per_freq_max if k != "1m"):
+        lags[f"kline:{f}"] = (base - per_freq_max[f]).total_seconds() / 3600.0
     # ② 1m 自身相对 now（宽松阈值：按日更节奏）
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     lags["kline:1m@now"] = (now - base).total_seconds() / 3600.0
@@ -1491,6 +1656,135 @@ def c9_freq_contract(rep: Report) -> None:
 
 
 # ---------------------------------------------------------------- 离线自证
+
+def _selftest_db_cases() -> list:
+    """**库上真跑**的离线回归（2026-10-25，DEF-20261025-01 验收 ④）。
+
+    为什么必须"库上跑"：本轮改的是 **SQL 的执行方式**，不是纯函数口径 ——
+      · C2：`count(DISTINCT (symbol,freq,ts))` 全表一次 ⇒ **按 symbol 真分块**（`C2_CHUNK`）；
+      · C3：`GROUP BY symbol,freq,day` 的 391.9 万行 `fetchall()` 进 Python ⇒ **单趟扫描 +
+        临时台账表 + 所有判断在 SQL 里派生**。
+    纯函数自证（下面那几百例）**一条都测不到**这两处；而"分块漏了一块"和"SQL 派生写错一个
+    join"恰恰是最可能的回归形态。故这里用 **内存 DuckDB**（不连 lake、不联网、秒级）搭
+    mini `kline`，直接调 `c2_unique` / `c3_minute_continuity` 看它们**能不能变红**。
+
+    用例（"能变红"= 末列必须失败）：
+      ㊀ 干净库 ⇒ C2 PASS；
+      ㊁ 重复行落在**最后一块**（25 只 × CHUNK 20 ⇒ 2 块）⇒ C2 必须 FAIL（少扫一块就漏）；
+      ㊂ C3 三天齐全 ⇒ PASS；
+      ㊃ 中间缺一天（账本无据）⇒ FAIL 且落「从未尝试」桶；
+      ㊄ 同一天账本写 `ok` ⇒ FAIL 且落「取了但缺」桶（两桶不许互相算错）；
+      ㊅ 某日 8h 档只有 2 根（应 3 根）⇒ FAIL 且落「根数不足」。
+    """
+    try:
+        import duckdb                                        # noqa: PLC0415
+    except Exception as e:                                    # noqa: BLE001
+        return [("C2/C3★ 库上回归：内存 DuckDB 起不来 ⇒ **判红**（不许静默跳过）",
+                 False, f"{type(e).__name__}: {e}")]
+
+    def _mk(rows=(), ledger=()):
+        c = duckdb.connect()
+        c.execute("CREATE TABLE kline(symbol VARCHAR, freq VARCHAR, ts TIMESTAMP, volume DOUBLE)")
+        for tab, cols in (("funding", "symbol VARCHAR, funding_time TIMESTAMP"),
+                          ("open_interest", "symbol VARCHAR, period VARCHAR, ts TIMESTAMP"),
+                          ("long_short", "symbol VARCHAR, kind VARCHAR, period VARCHAR, ts TIMESTAMP"),
+                          ("taker_ratio", "symbol VARCHAR, period VARCHAR, ts TIMESTAMP"),
+                          ("import_log", "symbol VARCHAR, freq VARCHAR, trade_date DATE, "
+                                         "status VARCHAR, dataset VARCHAR")):
+            c.execute(f"CREATE TABLE {tab}({cols})")
+        if rows:
+            vals = ",".join("('%s','%s',TIMESTAMP '%s',%r)"
+                            % (s, f, ts.strftime("%Y-%m-%d %H:%M:%S"), v) for s, f, ts, v in rows)
+            c.execute("INSERT INTO kline VALUES " + vals)     # 单条批量 INSERT（禁 executemany）
+        if ledger:
+            vals = ",".join("('%s','%s',DATE '%s','%s','kline')" % x for x in ledger)
+            c.execute("INSERT INTO import_log VALUES " + vals)
+        return c
+
+    def _c2(rows):
+        c = _mk(rows)
+        rep = Report()
+        try:
+            c2_unique(c, rep)
+        finally:
+            c.close()
+        return rep.checks[-1] if rep.checks else {"status": "（无结论）", "detail": ""}
+
+    def _c3(rows, ledger=()):
+        c = _mk(rows, ledger)
+        rep = Report()
+        try:
+            c3_minute_continuity(c, rep, [], use_baseline=False)
+        finally:
+            c.close()
+        return rep.checks[-1] if rep.checks else {"status": "（无结论）", "detail": ""}
+
+    def _failclosed() -> tuple:
+        """把 kline 拆掉 ⇒ `c2_unique` 必抛；要求 `Report.step` 把它翻成 **FAIL** 而不是崩。"""
+        c = _mk()
+        c.execute("DROP TABLE kline")
+        rep = Report()
+        try:
+            ret = rep.step("c2_unique", c2_unique, c, rep, cid="C2", cname="唯一键无重复")
+        except Exception as e:                                # noqa: BLE001
+            return False, f"异常穿透了 step()：{type(e).__name__}"
+        finally:
+            c.close()
+        chk = rep.checks[-1] if rep.checks else {}
+        return (ret is None and chk.get("status") == "FAIL"
+                and "fail-closed" in chk.get("detail", "")), \
+            f"ret={ret} status={chk.get('status')} detail={chk.get('detail', '')[:60]}"
+
+    TS = datetime(2024, 3, 1, 0, 0, 0)
+    D = timedelta(days=1)
+    clean = [(f"S{b:03d}USDT", "1d", TS, 1.0) for b in range(25)]
+
+    # C2 ㊁：把重复行放在 **zebra**（排序后最后一只）⇒ 只有扫到第 2 块才看得见
+    dup = clean + [("S024USDT", "1d", TS, 1.0)]
+    _c2_ok, _c2_dup = _c2(clean), _c2(dup)
+
+    # C3 ㊂/㊃/㊄：三天齐全 / 缺中间那天 / 同一天账本 ok
+    day = [(("AAAUSDT", "1d", TS + D * i, 1.0)) for i in (0, 1, 2)]
+    _c3_all = _c3(day)
+    _c3_miss = _c3([day[0], day[2]])
+    _c3_broken = _c3([day[0], day[2]],
+                     [("AAAUSDT", "1d", "2024-03-02", "ok")])
+    # ㊅ 根数不足：8h 档一天该 3 根，只给 2 根（且不是首日、不是判据日）
+    _c3_short = _c3([
+        ("BBBUSDT", "8h", TS, 1.0),
+        ("BBBUSDT", "8h", TS + timedelta(hours=8), 1.0),
+        ("BBBUSDT", "8h", TS + D, 1.0),
+        ("BBBUSDT", "8h", TS + D + timedelta(hours=8), 1.0),
+        ("BBBUSDT", "8h", TS + D + timedelta(hours=16), 1.0),
+        ("BBBUSDT", "8h", TS + D * 2, 1.0),
+        ("BBBUSDT", "8h", TS + D * 2 + timedelta(hours=8), 1.0),
+        ("BBBUSDT", "8h", TS + D * 3, 1.0),
+        ("BBBUSDT", "8h", TS + D * 3 + timedelta(hours=8), 1.0),
+        ("BBBUSDT", "8h", TS + D * 3 + timedelta(hours=16), 1.0),
+    ])
+    _fc = _failclosed()
+
+    return [
+        ("C2★ 分块回归：干净库 ⇒ PASS（25 只 = 2 块都扫过）",
+         _c2_ok["status"] == "PASS", f"{_c2_ok['status']} {_c2_ok['detail'][:60]}"),
+        ("C2★ 分块回归：重复行在**最后一块** ⇒ 必须 FAIL（少扫一块就漏）",
+         _c2_dup["status"] == "FAIL" and "重复 1" in _c2_dup["detail"],
+         f"{_c2_dup['status']} {_c2_dup['detail'][:60]}"),
+        ("C3★ 台账回归：三天齐全 ⇒ PASS（单趟台账 + SQL 派生没把好日子判红）",
+         _c3_all["status"] == "PASS", f"{_c3_all['status']} {_c3_all['detail'][:60]}"),
+        ("C3★ 台账回归：中间缺一天且账本无据 ⇒ FAIL + 「整天缺失·从未尝试」",
+         _c3_miss["status"] == "FAIL" and "从未尝试" in _c3_miss["detail"],
+         f"{_c3_miss['status']} {_c3_miss['detail'][:80]}"),
+        ("C3★ 台账回归：同一天账本 ok ⇒ FAIL + 「取了但缺」（两桶不许互相算错）",
+         _c3_broken["status"] == "FAIL" and "取了但缺" in _c3_broken["detail"],
+         f"{_c3_broken['status']} {_c3_broken['detail'][:80]}"),
+        ("C3★ 台账回归：8h 某日 2 根（应 3 根）⇒ FAIL + 「根数不足」",
+         _c3_short["status"] == "FAIL" and "根数不足" in _c3_short["detail"],
+         f"{_c3_short['status']} {_c3_short['detail'][:80]}"),
+        ("C★ fail-closed：判据自己炸了 ⇒ 记 FAIL（含 fail-closed 字样）、**不许崩掉整轮**",
+         _fc[0], _fc[1]),
+    ]
+
 
 def selftest() -> int:
     """离线判据自证（**不连库、不联网、秒级**）：C7 覆盖 + C4 资金费结构。
@@ -1900,6 +2194,15 @@ def selftest() -> int:
          f"LATEST_DAY_GRACE_DAYS={LATEST_DAY_GRACE_DAYS}"),
     ]
 
+    # ── 2026-10-25（DEF-20261025-01 验收 ④）：**库上真跑**的离线回归 ───────────────────
+    # 前面几百例都是"纯函数 + 源码级"自证，而本轮改的恰恰是 **SQL 执行方式**
+    # （C2 的按标的分块、C3 的单趟台账 + SQL 派生）—— 纯函数测不到。
+    # 这里在**内存 DuckDB** 里搭一张 mini `kline`（不连 lake、不联网、秒级），
+    # 直接调 `c2_unique` / `c3_minute_continuity` 看它们**能不能变红**：
+    #   · 重复行出现在**最后一块**（25 只 × C2_CHUNK=20 ⇒ 2 块）⇒ 少扫一块就漏 ⇒ 必须 FAIL；
+    #   · 缺一天 / 根数不足 / 账本 ok 的缺口 ⇒ 三个桶各自必须判红（口径不许放宽）。
+    cases += _selftest_db_cases()
+
     bad = 0
     out("【离线判据自证（C3 缺口分档+收敛 / C7 覆盖+逐标的水位 / C4 资金费结构 / C9 周期契约）】")
     for label, cond, detail in cases:
@@ -1959,18 +2262,31 @@ def main(argv: list) -> int:
         emit(as_json, rep, t0)
         return 1
     c1_tables(con, rep)
-    c2_unique(con, rep)
-    c3_minute_continuity(con, rep, symbols, use_baseline=use_baseline)
-    c4_funding(con, rep)
-    c4b_funding_points(con, rep)   # 2026-10-18 E-07：日级判据看不见「点级缺条」
-    c10_funding_mark_price(con, rep)   # 2026-10-20：日级/点级都看不见「有行但标记价无效」
-    c5_internal(con, rep)
-    c6_import_log(con, rep)
-    c7_coverage(con, rep)          # CD-CR-04：逐 freq 的标的覆盖（事实必须可见）
-    c7_freshness(con, rep)
-    c7_symbol_staleness(con, rep)  # DEF-20261017-03：**逐标的**水位（全局水位看不见落后标的）
+    rep.step("c2_unique", c2_unique, con, rep, cid="C2", cname="唯一键无重复")
+    rep.step("c3_continuity", c3_minute_continuity, con, rep, symbols, use_baseline=use_baseline,
+             cid="C3", cname="周期连续性")
+    rep.step("c4_funding", c4_funding, con, rep, cid="C4", cname="资金费结构")
+    rep.step("c4b_funding_points", c4b_funding_points, con, rep,
+             cid="C4b", cname="资金费点级完整性")   # 2026-10-18 E-07：日级判据看不见「点级缺条」
+    rep.step("c10_funding_mark_price", c10_funding_mark_price, con, rep,
+             cid="C10", cname="资金费标记价可用率")   # 2026-10-20：日级/点级都看不见「有行但标记价无效」
+    rep.step("c5_internal", c5_internal, con, rep, cid="C5", cname="统计类内部一致")
+    rep.step("c6_import_log", c6_import_log, con, rep, cid="C6", cname="import_log 无积压")
+    # C7 三条判据共用**一次** kline 水位扫描（2026-10-25 DEF-20261025-01）：
+    # 原先三条各扫各的（8+8+1 次全表扫，实测 ~50s @9.35 亿行）；三者要的是同一个
+    # {(标的,周期) → 最后 ts}。**扫描次数变了，三条判据的口径一个字没变**。
+    _wm = rep.step("c7_watermarks", kline_watermarks, con,
+                   cid="C7", cname="kline 水位扫描（C7 三条共用）")
+    if _wm is not None:
+        rep.step("c7_coverage", c7_coverage, con, rep, wmax=_wm,
+                 cid="C7", cname="标的覆盖（逐 freq）")   # CD-CR-04：逐 freq 的标的覆盖（事实必须可见）
+        rep.step("c7_freshness", c7_freshness, con, rep, wmax=_wm,
+                 cid="C7", cname="水位新鲜度")
+        rep.step("c7_symbol_staleness", c7_symbol_staleness, con, rep, wmax=_wm,
+                 cid="C7", cname="逐标的水位落后")  # DEF-20261017-03：**逐标的**水位（全局水位看不见落后标的）
     if online:
-        c8_online(con, rep, symbols, seed, funding_n)
+        rep.step("c8_online", c8_online, con, rep, symbols, seed, funding_n,
+                 cid="C8", cname="抽样对拍")
     else:
         rep.add("C8", "抽样对拍", "SKIP", "未加 --online（离线模式不打网络）")
     con.close()
@@ -1979,6 +2295,8 @@ def main(argv: list) -> int:
 
 def emit(as_json: bool, rep: Report, t0: float) -> int:
     rc = 1 if rep.failed else 0
+    wall_ms = int(round((time.time() - t0) * 1000))
+    rss = peak_rss_mb()
     notes = [f"{c['id']} {c['name']}: {c['detail']}"
              for c in rep.checks if c["status"] in ("FAIL", "WARN")]
     # 🔴 **把 SKIP 数摆出来**（2026-10-02 全项目审查 TE-03 修）：
@@ -1987,17 +2305,28 @@ def emit(as_json: bool, rep: Report, t0: float) -> int:
     # 显式报 SKIP 数 + 提示，让"没验"与"验过且通过"在输出里长得不一样。
     _skip = sum(1 for c in rep.checks if c["status"] == "SKIP")
     out(f"结论 {rep.verdict}（FAIL {rep.failed} / WARN {rep.warned} / SKIP {_skip}）"
-        f" 耗时 {time.time() - t0:.1f}s")
+        f" 耗时 {wall_ms / 1000:.1f}s｜峰值 RSS {rss}MB")
+    if rep.step_ms:
+        # 给"哪一项吃了多少"一个**常显**的事实行（2026-10-25 DEF-20261025-01）：
+        # 这一轮之前没人量得出"320s 里 C2 占了 166s"，只能靠大概猜。
+        _slow = sorted(rep.step_ms.items(), key=lambda kv: -kv[1])
+        out("  逐项耗时："
+            + "，".join(f"{k} {v / 1000:.1f}s" for k, v in _slow if v >= 200))
     if _skip:
         out(f"  ⚠️ {_skip} 条判据**本次未验**（多为需 --online 的抽样对拍）—— "
             f"离线通过 ≠ 全验通过")
     if as_json:
         # 照 T 系列契约：{verdict, notes}；额外给 checks 便于逐项判读
+        # 🔴 2026-10-25（DEF-20261025-01 第 5 条）：新增 `wall_ms` / `peak_rss_mb` / `step_ms`
+        #    —— **只加字段不改既有字段**（契约冻结清单 §"只许加不许改"）。
         print(json.dumps({"schema": 1, "ok": rc == 0, "command": CMD,
                           "data": {"verdict": rep.verdict, "checks": rep.checks,
                                    "failed": rep.failed, "warned": rep.warned,
-                                   "notes": notes},
-                          "elapsed_s": round(time.time() - t0, 1)}, default=str), flush=True)
+                                   "notes": notes,
+                                   "wall_ms": wall_ms, "peak_rss_mb": rss,
+                                   "step_ms": dict(sorted(rep.step_ms.items(),
+                                                          key=lambda kv: -kv[1]))},
+                          "elapsed_s": round(wall_ms / 1000.0, 1)}, default=str), flush=True)
     return rc
 
 
