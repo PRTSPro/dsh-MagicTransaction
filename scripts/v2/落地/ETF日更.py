@@ -143,20 +143,29 @@ def classify_empty(codes, head: dict, cutoff: str) -> tuple[list[str], list[str]
     return real, dead, never
 
 
-def _raw_land(ts_code, fq, start, end, count, content, bars) -> None:
+def _raw_land(ts_code, fq, start, end, count, content, bars, via: str = "") -> None:
     """把腾讯响应的**源原样字节**落进原始层（域 `etf`）。fail-open（见文件头）。"""
     if not _RAW_OK or content is None or DRY[0]:
         return
     day = raw_day(bars, time.strftime("%Y-%m-%d"))
     try:
         _RAW.write("etf", day, raw_ident(ts_code, fq, start, end, count), content,
-                   url=GW,
+                   url=via or GW,
                    params={"param": f"{tp_key(ts_code)},day,{start},{end},{count},{fq}"},
                    note="腾讯 fqkline day 窗口响应（目录日=响应最新交易日）")
     except Exception as e:                                            # noqa: BLE001
         print(f"  ⚠️ 原始层写失败 {ts_code}@{day}：{type(e).__name__}: {e}（已继续取数）")
 
-GW = "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/fqkline/get"
+GW = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
+#: 🔴 **2026-10-26（每日质检实测，DEF-20261026-05）**：原网关
+#:   `https://proxy.finance.qq.com/ifzqgtimg/appstock/app/fqkline/get` 起返回
+#:   **HTTP 501 + JS 挑战页**（`<!DOCTYPE html>…<script>var i=location.href;var v=window.btoa(`，
+#:   325 字节）⇒ `r.json()` 必然 `JSONDecodeError` ⇒ 全池 2,515 只**全失败**、
+#:   ETF 事实层自 **2026-10-19** 起停更 4 个交易日（而 ETF 域质检当时还全绿，见 DEF-20261026-02）。
+#:   实测老域名 `web.ifzq.gtimg.cn` **仍正常**（HTTP 200 / 纯 JSON / 260 根到 2026-10-23，bfq+qfq 都可）
+#:   ⇒ 主用老域名，原域名留作**备路**（`GWS` 顺序试，任何一个能回 JSON 就用）。
+GW_FALLBACK = "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/fqkline/get"
+GWS = (GW, GW_FALLBACK)
 BASE = FACT_ROOT / "etf"
 DAY = BASE / "etf_day"
 BASIC = BASE / "etf_basic.parquet"
@@ -210,24 +219,26 @@ def fetch(ts_code, start, end, fq="bfq", count=800, retries=3, empty_ok=False):
     last_err = ""
     was_empty = False
     for i in range(retries):
-        try:
-            throttle()
-            r = sess().get(GW, params={"param": f"{key},day,{start},{end},{count},{fq}"}, timeout=20)
-            node = (r.json().get("data") or {}).get(key) or {}
-            bars = node.get("day") or node.get(f"{fq}day") or []
-            if not bars:
-                # 🔴 A-02：空返回**必须与"确实没有"分开** —— 重试（节点粘性）后仍空则入异常通道。
-                was_empty = True
-                last_err = f"空返回（HTTP {r.status_code}，无 {fq} K 线）"
-                time.sleep(0.5 * (i + 1))
-                continue
-            was_empty = False
-            _raw_land(ts_code, fq, start, end, count, r.content, bars)   # 原始层（A-02）
-            return bars
-        except Exception as e:                                              # noqa: BLE001
-            was_empty = False
-            last_err = f"{type(e).__name__}: {e}"
-            time.sleep(0.5 * (i + 1))
+        for _gw in GWS:                                  # 主域名 → 备路（2026-10-26 起必须多路）
+            try:
+                throttle()
+                r = sess().get(_gw, params={"param": f"{key},day,{start},{end},{count},{fq}"},
+                               timeout=20)
+                js = r.json()                            # 非 JSON（WAF 挑战页 501）在这里抛 ⇒ 换备路
+                node = (js.get("data") or {}).get(key) or {}
+                bars = node.get("day") or node.get(f"{fq}day") or []
+                if not bars:
+                    # 🔴 A-02：空返回**必须与"确实没有"分开** —— 重试（节点粘性）后仍空则入异常通道。
+                    was_empty = True
+                    last_err = f"空返回（HTTP {r.status_code}，无 {fq} K 线）"
+                    continue                             # 空返回也试备路
+                was_empty = False
+                _raw_land(ts_code, fq, start, end, count, r.content, bars, via=_gw)   # 原始层（A-02）
+                return bars
+            except Exception as e:                                          # noqa: BLE001
+                was_empty = False
+                last_err = f"{type(e).__name__}: {e}（{_gw.split('/')[2]}）"
+        time.sleep(0.5 * (i + 1))
     if empty_ok:
         return []
     if was_empty:
