@@ -70,6 +70,7 @@ from 日志 import setup as _日志setup                                     # n
 #    会把临时目录建进**仓根**（判据 = 门禁「仓根洁净度」R1）。`also_env=True` 连
 #    TMP/TEMP/TMPDIR 一起钉，**子进程继承**（只改 `tempfile.tempdir` 管不到子进程）。
 from 路径 import harden_tempfile as _harden_tmp                          # noqa: E402
+from 路径 import is_junction as _is_junction                             # noqa: E402
 _TMP_ROOT = _harden_tmp(also_env=True)                                   # noqa: E402
 
 CST = LOG.CST
@@ -828,6 +829,11 @@ def scan_workspace(root: Path, d: str) -> list:
         return out
     for sub in sorted(ws.iterdir()):
         if not sub.is_dir():
+            continue
+        # 🔴 2026-10-24 工作区归档（scripts\v2\工作区归档.py）：已归档条目在 E 盘只剩 junction，
+        #    其 mtime = **建链接那天** ⇒ 不跳过会把几百个归档目录误报成"今天的留痕"
+        #    （且每个要跨盘读一层 G 盘机械盘）。归档 ≠ 本日工作，必须排除。
+        if _is_junction(sub):
             continue
         files = [f for f in sub.glob("*") if f.is_file()]
         today = [f for f in files if _mtime_day(f) == d]
@@ -2212,6 +2218,14 @@ def self_test() -> tuple:
             _p = root / "报告" / "复盘" / D2 / _n
             _p.parent.mkdir(parents=True, exist_ok=True)
             _p.write_text("夹具\n", encoding="utf-8")
+        # ⑥b 归档 junction 夹具（2026-10-24）：源在别处、mtime=今天，但它不是"本日留痕"
+        _arc = root / "_归档源" / "已归档_演示"
+        _arc.mkdir(parents=True, exist_ok=True)
+        (_arc / "old.md").write_text("# 归档证据\n", encoding="utf-8")
+        _touch(_arc / "old.md", D, "16:10")
+        _jr = subprocess.run(["cmd", "/c", "mklink", "/J",
+                              str(root / "工作区" / "已归档_演示"), str(_arc)],
+                             capture_output=True, text=True)
         ev = build_evidence(root, D, tmp / "vault")
         # ① 运行账本：rc≠0 与未收尾都被抓到
         chk("① rc≠0 必须进 failed", any(r.get("command") == "坏脚本" for r in ev["runs"]["failed"]),
@@ -2249,6 +2263,13 @@ def self_test() -> tuple:
         chk("⑥ 工作区留痕（当天改动）被发现",
             any(w["task"].startswith("演示任务") and w["files_today"] >= 2 for w in ev["dev"]["workspace"]),
             str(ev["dev"]["workspace"]))
+        # ⑥b 归档 junction：mtime=建链接日，但它是归档不是留痕（2026-10-24，能变红的回归）
+        if _jr.returncode == 0:
+            chk("⑥b 归档 junction 不计入工作区留痕",
+                not any(w["task"] == "已归档_演示" for w in ev["dev"]["workspace"]),
+                str([w["task"] for w in ev["dev"]["workspace"]]))
+        else:
+            chk("⑥b 归档 junction 不计入工作区留痕（跳过：mklink 不可用）", True, "")
         # ⑦ 渲染 + 落盘
         md = render_evidence_md(ev)
         chk("⑦ 人读证据包含关键节", all(k in md for k in ("读数", "运行账本", "改进台账", "看不到的")))
