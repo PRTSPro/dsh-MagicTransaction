@@ -41,6 +41,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+from datetime import datetime, timezone
 import sys
 import time
 from pathlib import Path
@@ -50,6 +51,26 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 def _apps() -> Path:
     return Path(os.environ.get("ADATA_ROOT") or r"E:\A-data") / "apps"
+
+
+def _check_freshness(latest, *, max_age_days: int = 1, today=None) -> None:
+    """数据新鲜度守着（**纯函数，可单测**）：最新日距今天 > 容忍天数 ⇒ 抛。
+
+    2026-10-25 加（老板问「部署后策略需要的历史数据怎么解决」时查出来的缺口）：
+    服务器上的 `ducklake_crypto` 是**部署时传的快照**，而 `build_targets` 缺省用
+    "数据最新日" ⇒ 不守着就会**静默拿几天前的日线在今天下单**。
+    日频容忍 1 天（当天日线通常还没收盘）；`ADATA_CRYPTO_MAX_DATA_AGE_DAYS` 可覆盖。
+    ⚠️ 5m 事件引擎（`intraday.py`）**不走这里** —— 它每轮实时拉 260 根，零本地库依赖。
+    """
+    if latest is None or not hasattr(latest, "year"):
+        return                                    # 非 date ⇒ 不误伤
+    today = today or datetime.now(timezone.utc).date()
+    age = (today - latest).days
+    if age > int(max_age_days):
+        raise RuntimeError(
+            f"数据过期：最新日 {latest} 距今天 {today} 已 {age} 天 > 容忍 {max_age_days} 天。"
+            f"请先更新 crypto lake（`实盘数据面.py sync --lake crypto`），"
+            f"或改用 `ADATA_CRYPTO_MODE=intraday`（实时拉 5m，不依赖本地库）。")
 
 
 def build_targets(*, strategy_path: str, end: str, work_dir: Path,
@@ -85,6 +106,12 @@ def build_targets(*, strategy_path: str, end: str, work_dir: Path,
     try:
         latest = con.execute(
             "SELECT max(CAST(time AS DATE)) FROM read_parquet(?)", [dec]).fetchone()[0]
+        # 🔴 **数据新鲜度守着（fail-closed）** —— 2026-10-25 老板问「部署后策略需要的历史数据怎么解决」
+        #    时查出来的缺口：服务器上的 `ducklake_crypto` 是**部署时传的快照**（kline 停在 10-22），
+        #    而本函数缺省就用"数据最新日" ⇒ **会静默拿 3 天前的日线算目标权重、在今天下单**。
+        #    判据实现在 `_check_freshness`（纯函数，有 4 例单测）。
+        _check_freshness(latest,
+                         max_age_days=int(os.environ.get("ADATA_CRYPTO_MAX_DATA_AGE_DAYS") or 1))
         # 口径探测：新策略出 `weight`（目标名义/权益，契约 v7）；老策略只有 `frac`。
         # 只按**实际列**选，不做猜测 —— 混用两个口径会让"权重"含义悄悄变。
         cols = {r[0] for r in con.execute(
