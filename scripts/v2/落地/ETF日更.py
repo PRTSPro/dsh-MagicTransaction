@@ -201,6 +201,22 @@ def throttle():
         _last[0] = time.time()
 
 
+#: 🔴 **2026-10-26（DEF-20261026-05）源侧 WAF 挑战页熔断** ——
+#:   实测：`proxy.finance.qq.com` 于 10-20 前后起对该脚本型请求返回 **HTTP 501 + JS 挑战页**，
+#:   `r.json()` 必然 `JSONDecodeError`；一次全池跑因此刷了 5,000+ 次失败请求、白烧 3,106s。
+#:   更糟的证据：03:42 换老域名 `web.ifzq.gtimg.cn` **还能 200**，把全池 8 路刷了一轮之后
+#:   （05:35）**连老域名也变成同样的挑战页** ⇒ 这不是"某个域名坏了"，而是**按访问量触发的封禁**。
+#:   ⇒ 两条纪律写死在这里：① 见到挑战页**立刻中止整轮**（不是逐标的报 2,695 条同名失败）；
+#:   ② 中止信息必须点名"IP/主机可能被挡、别继续刷"，并给恢复办法。
+CHALLENGE_ABORT_N = 12
+_CHAL = {"n": 0}
+_ABORTED = [False]
+
+
+class SourceChallenge(RuntimeError):
+    """源侧返回 **HTML 挑战页**（WAF/封禁）—— 主机级或 IP 级故障，不是单标的取数失败。"""
+
+
 def tp_key(ts_code):
     base = ts_code.split(".")[0]
     return ("sh" if base[0] in "569" else "sz") + base
@@ -224,7 +240,17 @@ def fetch(ts_code, start, end, fq="bfq", count=800, retries=3, empty_ok=False):
                 throttle()
                 r = sess().get(_gw, params={"param": f"{key},day,{start},{end},{count},{fq}"},
                                timeout=20)
-                js = r.json()                            # 非 JSON（WAF 挑战页 501）在这里抛 ⇒ 换备路
+                try:
+                    js = r.json()                        # 非 JSON（WAF 挑战页 501）在这里抛
+                except ValueError:
+                    _t = (r.text or "").lstrip()
+                    if r.status_code >= 400 or _t[:1] == "<":
+                        with _lock:
+                            _CHAL["n"] += 1
+                        raise SourceChallenge(
+                            f"源返回非 JSON（HTTP {r.status_code}，{_gw.split('/')[2]}）"
+                            f"：{_t[:60]!r}") from None
+                    raise
                 node = (js.get("data") or {}).get(key) or {}
                 bars = node.get("day") or node.get(f"{fq}day") or []
                 if not bars:
@@ -235,6 +261,8 @@ def fetch(ts_code, start, end, fq="bfq", count=800, retries=3, empty_ok=False):
                 was_empty = False
                 _raw_land(ts_code, fq, start, end, count, r.content, bars, via=_gw)   # 原始层（A-02）
                 return bars
+            except SourceChallenge:
+                raise                                     # 挑战页 = 主机/IP 级 ⇒ 不许换备路、不许重试
             except Exception as e:                                          # noqa: BLE001
                 was_empty = False
                 last_err = f"{type(e).__name__}: {e}（{_gw.split('/')[2]}）"
@@ -385,11 +413,23 @@ def main() -> int:
             if not a.no_factor:
                 futs[ex.submit(fetch_qfq_recent, c)] = (c, "qfq")
         for f in as_completed(futs):
+            if _CHAL["n"] >= CHALLENGE_ABORT_N:        # 熔断：见 SourceChallenge 的注释
+                print(f"⛔ 熔断：累计 {_CHAL['n']} 次源侧挑战页（HTTP 4xx/5xx 非 JSON）⇒ **中止本轮**。"
+                      f"\n   这不是单标的故障：源主机/本机 IP 很可能已被挡（实测两个域名会先后被挡）。"
+                      f"\n   处置：① 别再刷（越刷越久）；② 过 1~2 小时用 `--workers 1 --pause 1.0` 小流量重试；"
+                      f"\n   ③ 若仍 501，换源（东财 push2his / 新浪）另接一路。", file=sys.stderr)
+                for _f in futs:
+                    _f.cancel()
+                _ABORTED[0] = True
+                break
             code, kind = futs[f]
             try:
                 bars = f.result()
             except EmptyResponse as e:                 # 源返回 200 但没 K 线（A-02）⇒ 计异常
                 empties.append((code, kind, str(e)[:80]))
+                continue
+            except SourceChallenge as e:               # 挑战页：计入失败，靠上面的熔断收口
+                fails.append((code, kind, str(e)[:80]))
                 continue
             except Exception as e:                                          # noqa: BLE001
                 fails.append((code, kind, str(e)[:80]))
@@ -399,6 +439,11 @@ def main() -> int:
             (pulled if kind == "bfq" else qfq_map)[code] = bars
     n_fail_codes = len({c for c, _, _ in fails})
     n_empty_codes = len({c for c, _, _ in empties})
+    if _ABORTED[0]:
+        # 熔断后**不写盘**（半个池子的数据比没有更坏：会被当成"今天就这样"）
+        print(f"⛔ 本轮因源侧挑战页中止：已取到 {len(pulled)} 只，失败 {n_fail_codes} 只 ⇒ **不写事实层**。"
+              f"恢复办法见上一条；本脚本可重入（幂等覆盖）。", file=sys.stderr)
+        return 1
     # 🔴 空返回**必须分类**（A-02）：有近期行情却拉不到 = 真异常（计失败 ⇒ rc≠0）；
     # 长期无数据的死码单列，免得每天一批固定假红（见 classify_empty 的 docstring）。
     empty_cutoff = time.strftime("%Y-%m-%d", time.localtime(time.time() - NO_DATA_DAYS * 86400))
@@ -722,6 +767,62 @@ def _self_test() -> int:
     real2, dead2, never2 = classify_empty(["AAA", "BBB"], {}, "2026-09-18")
     ck(f"③b head 读不到 ⇒ **不许**落进 never（fail-closed）real={real2} / never={never2}",
        sorted(real2) == ["AAA", "BBB"] and never2 == [])
+
+    # ── ④ 源侧挑战页熔断（2026-10-26，DEF-20261026-05）─────────────────────────
+    #   负例化身：把 `_t[:1] == "<"` 或 `status_code >= 400` 删掉 ⇒ ④ 立刻 FAIL
+    #   （挑战页会被当成普通"取数失败"⇒ 又回到"2695 只同名失败、白烧 3000s"）。
+    class _R501:
+        status_code = 501
+        text = '<!DOCTYPE html><html><head><script>var i=location.href</script></head></html>'
+        content = b"<html>"
+
+        def json(self):
+            raise ValueError("Expecting value: line 1 column 1 (char 0)")
+
+    class _S501:
+        def get(self, *a, **k):
+            return _R501()
+
+    global sess
+    _save_sess, _save_n = sess, _CHAL["n"]
+    local_ok = True
+    try:
+        sess = lambda: _S501()                                    # noqa: E731
+        _CHAL["n"] = 0
+        try:
+            fetch("510300.SH", "", "", fq="bfq", count=5, retries=3)
+            local_ok = False
+        except SourceChallenge:
+            pass
+        ck(f"④ 挑战页（501+HTML）⇒ SourceChallenge，**不重试**（计数器只 +1，n={_CHAL['n']}）",
+           local_ok and _CHAL["n"] == 1)
+
+        # 反例：**200 + 空体**不是挑战页 ⇒ 仍走旧路径（RuntimeError/EmptyResponse），不许误判成"被封"
+        class _R200(_R501):
+            status_code = 200
+            text = ""
+            content = b""
+
+        class _S200:
+            def get(self, *a, **k):
+                return _R200()
+
+        local_ok2 = False
+        try:
+            sess = lambda: _S200()                                # noqa: E731
+            _CHAL["n"] = 0
+            try:
+                fetch("510300.SH", "", "", fq="bfq", count=5, retries=1)
+            except SourceChallenge:
+                local_ok2 = False
+            except Exception:                                     # noqa: BLE001
+                local_ok2 = (_CHAL["n"] == 0)
+        except Exception:                                         # noqa: BLE001
+            local_ok2 = False
+        ck(f"④b 200+空体 **不**误判成挑战页（计数器不动，n={_CHAL['n']}）", local_ok2)
+    finally:
+        sess, _CHAL["n"] = _save_sess, _save_n
+
     print("自检：" + ("PASS" if ok else "FAIL"))
     return 0 if ok else 1
 
