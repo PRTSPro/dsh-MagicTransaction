@@ -130,6 +130,27 @@ def _ashare_tick(st: Path, dry: bool) -> None:
     _run(cmd, st, "ashare.daily", timeout=3600.0)
 
 
+def _crypto_intraday_tick(st: Path, dry: bool) -> None:
+    """**5m 事件策略**一轮（`ADATA_CRYPTO_MODE=intraday`，2026-10-24 新增）。
+
+    与日频口径的区别：日频是"每天一次、目标权重"，事件策略是"每根 5m bar 一次、
+    自带生命周期"。所以这里**不做** `crypto_last_exec` 的"每天只许一次"闸 ——
+    取而代之的是引擎自己的**幂等闸**（`<state>/intraday_last_bar`：同一根 bar 只处理一次），
+    加上引擎内的快路径（未到新 bar 边界时直接返回，不拉行情）。
+
+    安全边界：
+    1. `ADATA_CRYPTO_EXEC != on` ⇒ 引擎只算不下单（`exec_on` 在引擎里读同一个变量）；
+    2. 风控档 `intraday` 由 `risk.guard_profile()` 卡成 **testnet-only**（live 直接 raise）；
+    3. 子进程 + 超时：一轮异常/卡死不拖垮调度器（下次敲门重试）。
+    """
+    py = os.environ.get("ADATA_PY") or sys.executable
+    cmd = [py, "-m", "live_crypto.intraday",
+           "--env", os.environ.get("BINANCE_ENV", "testnet")]
+    if dry:
+        cmd.append("--dry-run")
+    _run(cmd, st, "crypto.intraday", timeout=240.0)
+
+
 def _crypto_tick(st: Path, dry: bool) -> None:
     """加密实盘：**每 N 分钟一轮**（对账为主），**下单只在 UTC 日首次**（日频调仓）。
 
@@ -140,6 +161,13 @@ def _crypto_tick(st: Path, dry: bool) -> None:
     3. 下单**每天最多一轮**（`<state>/crypto_last_exec` 记 UTC 日期）—— 日频策略不需要更频繁，
        也是 `ADATA_RISK_MAX_ORDERS_PER_DAY` 之外的第二道闸。
     """
+    mode = (os.environ.get("ADATA_CRYPTO_MODE") or "daily").strip().lower()
+    if mode == "intraday":
+        _crypto_intraday_tick(st, dry)
+        return
+    if mode != "daily":
+        _log(st, f"[crypto] 未知 ADATA_CRYPTO_MODE={mode!r}（daily|intraday）⇒ 本轮不跑")
+        return
     interval_min = float(os.environ.get("ADATA_CRYPTO_RECONCILE_MIN", "15") or 15)
     stamp = st / "crypto_last_tick"
     last = 0.0

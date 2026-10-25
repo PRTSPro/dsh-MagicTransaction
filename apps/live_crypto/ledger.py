@@ -66,6 +66,18 @@ DDL = (
     """CREATE TABLE IF NOT EXISTS runs (
         date VARCHAR, strategy VARCHAR, verdict VARCHAR, summary VARCHAR,
         seconds DOUBLE, ts VARCHAR)""",
+    # 2026-10-24（加密 5m 事件策略上线）：日频目标权重口径表达不了"一笔事件"，
+    # 事件仓必须自带生命周期（止损/移动止盈/到期）与计划出场时刻 ⇒ 单独一张表。
+    # `event_id` 由「信号 bar 开仓毫秒 + 标的 + 层」确定性派生 ⇒ 同一根 bar 重跑**幂等**。
+    """CREATE TABLE IF NOT EXISTS intraday_positions (
+        event_id VARCHAR, symbol VARCHAR, layer VARCHAR,
+        entry_ts VARCHAR, entry_px DOUBLE, qty DOUBLE, notional DOUBLE, leverage DOUBLE,
+        stop_px DOUBLE, arm_px DOUBLE, trail_px DOUBLE,
+        max_high DOUBLE, entry_bar_ms BIGINT, planned_exit_ms BIGINT, hold_bars INTEGER,
+        last_judged_ms BIGINT,
+        exit_ts VARCHAR, exit_bar_ms BIGINT, exit_px DOUBLE, exit_reason VARCHAR,
+        pnl DOUBLE, fee DOUBLE, status VARCHAR,
+        entry_order_id BIGINT, exit_order_id BIGINT, meta VARCHAR)""",
 )
 
 
@@ -208,6 +220,119 @@ class Ledger:
                          summary if isinstance(summary, str)
                          else json.dumps(summary, ensure_ascii=False)[:4000],
                          float(seconds), _now()])
+        finally:
+            con.close()
+
+    # -- 事件仓（5m 事件策略，2026-10-24）-------------------------------------
+    _EV_COLS = ("event_id, symbol, layer, entry_ts, entry_px, qty, notional, leverage, "
+                "stop_px, arm_px, trail_px, max_high, entry_bar_ms, planned_exit_ms, "
+                "hold_bars, last_judged_ms, exit_ts, exit_bar_ms, exit_px, exit_reason, "
+                "pnl, fee, status, entry_order_id, exit_order_id, meta")
+
+    def open_event(self, rec: dict) -> bool:
+        """登记一笔事件仓（幂等：同 `event_id` 不重复插）。返回是否真的插入。"""
+        con = self._con()
+        try:
+            n = con.execute("SELECT count(*) FROM intraday_positions WHERE event_id = ?",
+                            [rec["event_id"]]).fetchone()[0]
+            if n:
+                return False
+            con.execute(
+                f"INSERT INTO intraday_positions ({self._EV_COLS}) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                [rec["event_id"], rec["symbol"], rec["layer"], rec.get("entry_ts"),
+                 float(rec["entry_px"]), float(rec["qty"]), float(rec["notional"]),
+                 float(rec["leverage"]), float(rec["stop_px"]), float(rec["arm_px"]),
+                 float(rec["trail_px"]),
+                 None if rec.get("max_high") is None else float(rec["max_high"]),
+                 int(rec["entry_bar_ms"]), int(rec["planned_exit_ms"]),
+                 int(rec["hold_bars"]), None, None, None, None, None, None, None,
+                 rec.get("status") or "open", rec.get("entry_order_id"), None,
+                 json.dumps(rec.get("meta") or {}, ensure_ascii=False)[:2000]])
+            return True
+        finally:
+            con.close()
+
+    def update_event(self, event_id: str, **fields) -> None:
+        """更新事件仓（白名单列；`max_high` 每轮滚动用它）。"""
+        allow = {"max_high", "stop_px", "entry_px", "qty", "notional", "meta", "status",
+                 "last_judged_ms"}
+        sets, args = [], []
+        for k, v in fields.items():
+            if k not in allow:
+                raise ValueError(f"update_event 不许改列 {k!r}")
+            sets.append(f"{k} = ?")
+            args.append(v)
+        if not sets:
+            return
+        con = self._con()
+        try:
+            con.execute(f"UPDATE intraday_positions SET {', '.join(sets)} WHERE event_id = ?",
+                        [*args, event_id])
+        finally:
+            con.close()
+
+    def close_event(self, event_id: str, *, exit_ts: str, exit_bar_ms: int, exit_px: float,
+                    exit_reason: str, pnl: float, fee: float | None = None,
+                    exit_order_id: int | None = None) -> None:
+        """平仓登记。`exit_ts` = **出厂决策 bar 的 open_time（ISO, UTC）**，
+        `exit_bar_ms` 同值的毫秒数 —— 与回测 `ex_time` 同口径（"同标的下一笔 trig_time
+        必须 > ex_time" 靠它判，而不是靠成交时刻）。实际成交时刻写在 `orders.result_ts`。"""
+        con = self._con()
+        try:
+            con.execute(
+                "UPDATE intraday_positions SET exit_ts = ?, exit_bar_ms = ?, exit_px = ?, "
+                "exit_reason = ?, pnl = ?, fee = ?, exit_order_id = ?, status = 'closed' "
+                "WHERE event_id = ?",
+                [exit_ts, int(exit_bar_ms), float(exit_px), str(exit_reason), float(pnl),
+                 None if fee is None else float(fee), exit_order_id, event_id])
+        finally:
+            con.close()
+
+    def open_events(self) -> list[dict]:
+        con = self._con()
+        try:
+            cur = con.execute(
+                f"SELECT {self._EV_COLS} FROM intraday_positions "
+                "WHERE status = 'open' ORDER BY entry_ts").fetchall()
+            cols = [c.strip() for c in self._EV_COLS.split(",")]
+            return [dict(zip(cols, r)) for r in cur]
+        finally:
+            con.close()
+
+    def events(self, *, status: str | None = None, limit: int = 50) -> list[dict]:
+        con = self._con()
+        try:
+            q = f"SELECT {self._EV_COLS} FROM intraday_positions"
+            args: list = []
+            if status:
+                q += " WHERE status = ?"
+                args.append(status)
+            q += " ORDER BY entry_ts DESC LIMIT ?"
+            args.append(int(limit))
+            cols = [c.strip() for c in self._EV_COLS.split(",")]
+            return [dict(zip(cols, r)) for r in con.execute(q, args).fetchall()]
+        finally:
+            con.close()
+
+    def event_summary(self) -> dict:
+        """事件仓汇总（报告/健康用）：开仓/平仓数、胜率、累计 pnl、分层计数。"""
+        con = self._con()
+        try:
+            n_open, n_closed, pnl, win = con.execute(
+                "SELECT count(*) FILTER (WHERE status='open'), "
+                "count(*) FILTER (WHERE status='closed'), "
+                "coalesce(sum(pnl) FILTER (WHERE status='closed'), 0), "
+                "count(*) FILTER (WHERE status='closed' AND pnl > 0) "
+                "FROM intraday_positions").fetchone()
+            by_layer = con.execute(
+                "SELECT layer, count(*), count(*) FILTER (WHERE status='open'), "
+                "coalesce(sum(pnl), 0) FROM intraday_positions GROUP BY 1 ORDER BY 1").fetchall()
+            return {"n_open": int(n_open), "n_closed": int(n_closed),
+                    "pnl_closed": round(float(pnl), 4),
+                    "win_rate": round(float(win) / n_closed, 4) if n_closed else None,
+                    "by_layer": [{"layer": r[0], "n": int(r[1]), "n_open": int(r[2]),
+                                  "pnl": round(float(r[3]), 4)} for r in by_layer]}
         finally:
             con.close()
 

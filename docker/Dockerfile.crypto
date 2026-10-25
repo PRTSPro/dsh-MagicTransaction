@@ -43,12 +43,16 @@ ENV ADATA_ROOT=/opt/adata \
 
 # 冒烟：依赖版本对齐 + 包导入 + **风控自测**（把 30 例判据焊进构建：
 #   风控改坏了，镜像**构建不出来**，而不是上线后才发现）
+# 2026-10-24 追加：`live_crypto.intraday`（5m 事件引擎）的 91 例自测也焊进构建 ——
+#   它带 3 个红线用例（testnet-only 守卫 / 层封顶 / 同 bar 幂等），坏了必须构建失败。
 RUN python -c "import duckdb, pandas, pyarrow; \
 import duckdb as d; assert d.__version__ == '1.5.5', f'duckdb {d.__version__} != 1.5.5（与 Rust 制品不同版）'; \
 print('deps ok', d.__version__)" \
  && strategy --help > /dev/null \
- && python -c "import live_core, live_crypto.risk, live_crypto.binance_um, live_crypto.reconcile; print('imports ok')" \
- && python apps/live_crypto/tests/test_risk.py > /dev/null && echo "risk selftest ok"
+ && python -c "import live_core, live_crypto.risk, live_crypto.binance_um, live_crypto.reconcile, live_crypto.intraday, live_crypto.soak; print('imports ok')" \
+ && python apps/live_crypto/tests/test_risk.py > /dev/null && echo "risk selftest ok" \
+ && python apps/live_crypto/tests/test_soak.py > /dev/null && echo "soak selftest ok" \
+ && python apps/live_crypto/tests/test_intraday.py > /dev/null && echo "intraday selftest ok"
 
 HEALTHCHECK --interval=5m --timeout=60s --retries=3 --start-period=2m \
     CMD ["python", "-m", "live_core.health", "--role", "crypto"]

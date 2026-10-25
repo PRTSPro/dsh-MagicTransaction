@@ -67,10 +67,40 @@ class RiskLimits:
     max_orders_per_day: int = 60
 
     @classmethod
-    def from_env(cls, env=None) -> "RiskLimits":
-        """环境变量 → 限额；**只取更严**（min），并拒绝非法值（非法 = 用缺省，不静默放宽）。"""
-        e = os.environ if env is None else env
+    def intraday_testnet(cls) -> "RiskLimits":
+        """**5m 事件策略专用档**（分层杠杆 5x/3x，**只在 testnet 允许加载**）。
+
+        ## 为什么必须有这一档（2026-10-24）
+
+        `crypto_panic_rev_5m_2layer` 的设计口径是「逐笔 leverage 5x/3x + 名义 = 权益×weight」，
+        其中 majors 2 槽 × weight 1.00 + alts 4 槽 × 0.45 ⇒ **Σ名义/权益 = 3.80**，单笔名义可达
+        1.00×权益。保守档（`max_gross_ratio=1.0` / `max_leverage=1` / `max_notional=2000`）
+        会把每一笔开仓都判成 `GROSS_EXCEEDED` / `LEVERAGE_EXCEEDED` / `NOTIONAL_EXCEEDED`
+        ⇒ 策略在实盘上等于跑不起来。
+
+        ## 边界（不许越过）
+
+        * **只许 testnet**：`guard_profile()` 在 `BINANCE_ENV != testnet` 时**拒绝加载**本档
+          ⇒ 实盘永远拿不到 5x/3.8 的额度（老板 2026-10-16/2026-10-23 的保守档红线不破）。
+        * 其余口径（日亏 5% 停开仓 / 单日订单笔数 / 权益基数 / 白名单）**沿用保守档，不放宽**。
+        * `from_env()` 仍然只取 `min()` ⇒ 环境变量只能把这一档**调更严**，不能调更松。
+        """
         d = cls()
+        return cls(equity_cap=d.equity_cap, max_notional=d.equity_cap,
+                   max_gross_ratio=3.80, max_leverage=5.0, top_n=40,
+                   daily_loss_halt=d.daily_loss_halt,
+                   max_orders_per_day=d.max_orders_per_day)
+
+    @classmethod
+    def from_env(cls, env=None, *, profile: str | None = None) -> "RiskLimits":
+        """环境变量 → 限额；**只取更严**（min），并拒绝非法值（非法 = 用缺省，不静默放宽）。
+
+        `profile` 缺省读 `ADATA_RISK_PROFILE`（`conservative` | `intraday`）；基线随档位不同，
+        但覆盖语义恒定 = 只能更严。`intraday` 档的 testnet-only 守卫在 `guard_profile()`。
+        """
+        e = os.environ if env is None else env
+        prof = (profile or e.get("ADATA_RISK_PROFILE") or "conservative").strip().lower()
+        d = cls.intraday_testnet() if prof == "intraday" else cls()
 
         def num(key: str, cur: float, lo: float | None = None) -> float:
             raw = e.get(key)
@@ -96,6 +126,24 @@ class RiskLimits:
             max_orders_per_day=int(num("ADATA_RISK_MAX_ORDERS_PER_DAY",
                                        float(d.max_orders_per_day), 1.0)),
         )
+
+
+def guard_profile(profile: str, binance_env: str) -> None:
+    """`intraday` 档的 **testnet-only** 守卫（fail-closed，raise 不返回 False）。
+
+    🔴 这是"放宽护栏"这件事的安全边界：5x/3.80 的额度**只存在于模拟交易**。
+    实盘（live）要跑同一策略 ⇒ 必须老板重新签字改保守档，而不是让这条路径顺手代理。
+    """
+    p = (profile or "conservative").strip().lower()
+    env = (binance_env or "").strip().lower()
+    if p == "intraday" and env != "testnet":
+        raise RuntimeError(
+            f"风控档 intraday 仅限 testnet（当前 BINANCE_ENV={binance_env!r}）—— "
+            "实盘要跑 5x/3.80 必须先由老板签字改保守档（ADATA_RISK_*），"
+            "本函数不会静默降级到 conservative。")
+    if p not in ("conservative", "intraday"):
+        raise RuntimeError(f"未知风控档 ADATA_RISK_PROFILE={profile!r}"
+                           "（只许 conservative | intraday）")
 
 
 @dataclass(frozen=True)
