@@ -40,6 +40,7 @@
 | data | 稳定 | `scripts/v2/备份删除窗口.py` | `%PY% scripts\v2\备份删除窗口.py` | argparse | — | — | ✓ | ✓ | 备份删除窗口 —— 把快照删除放进**周末夜间的一次性 Windows 任务**里（老板 202 |
 | data | 稳定 | `scripts/v2/复盘.py` | `%PY% scripts\v2\复盘.py` | argparse | — | — | ✓ | ✓ | 复盘日报 —— 把「今天一天的工作」按 **日 × 模式（开发 / 生产）** 拼成证据包，并管 |
 | app | 实验 | `scripts/v2/实盘数据面.py` | `%PY% scripts\v2\实盘数据面.py` | argparse | W | — | ✓ | ✓ | 实盘数据面.py —— 在服务器侧建一套**最小数据集**（迷你 lake），供 A 股伪实盘容 |
+| data | 稳定 | `scripts/v2/工作区归档.py` | `%PY% scripts\v2\工作区归档.py` | argparse | — | — | ✓ | ✓ | 工作区归档.py —— 把工作区里**已冷却**的任务目录搬到 G 盘归档区，原路径留 junc |
 | data | 稳定 | `scripts/v2/日志.py` | `%PY% scripts\v2\日志.py` | literal | — | — | ✓ | ✓ | 统一日志系统（Python 侧内核 + 查询 CLI）—— 契约正本 .agents\docs\ |
 | data | 稳定 | `scripts/v2/日更机械.py` | `%PY% scripts\v2\日更机械.py` | argparse | — | ✓ | ✓ | ✓ | 日更机械 —— **确定性步骤的编排器**（挂 Windows 计划任务，不依赖任何 AI 会话 |
 | data | 工作台 | `scripts/v2/研报规则.py` | `%PY% scripts\v2\研报规则.py` | guard | — | — | — | — | 研报域公共规则（ducklake_rep）：**落地脚本与质检/汇总共用一份口径**。 |
@@ -129,6 +130,7 @@
 | qc | 稳定 | `scripts/v2/质检/因子诊断.py` | `%PY% scripts\v2\质检\因子诊断.py` | argparse | — | — | ✓ | ✓ | 因子诊断（C3 regime 分层 + C5 分组缩尾）—— 只做**条件诊断**，不做择时。 |
 | qc | 稳定 | `scripts/v2/质检/备份体检.py` | `%PY% scripts\v2\质检\备份体检.py` | argparse | — | — | ✓ | ✓ | 备份域体检：备份**到底在不在工作**（不是"配置得对不对"）。 |
 | qc | 稳定 | `scripts/v2/质检/契约兼容性.py` | `%PY% scripts\v2\质检\契约兼容性.py` | argparse | — | — | ✓ | ✓ | 契约兼容性门禁（2026-10-04 新增，AGENTS.md 契约冻结约定的机器判据） |
+| qc | 稳定 | `scripts/v2/质检/工作区归档体检.py` | `%PY% scripts\v2\质检\工作区归档体检.py` | argparse | — | — | ✓ | ✓ | 工作区归档体检 —— `G:\A-data_archive\归档台账.jsonl` 与 E 盘  |
 | qc | 稳定 | `scripts/v2/质检/必驻层体检.py` | `%PY% scripts\v2\质检\必驻层体检.py` | argparse | — | — | ✓ | ✓ | 必驻层（AGENTS.md）体检 —— 防止"必驻层重新膨胀成第二个 docs" |
 | qc | 工作台 | `scripts/v2/质检/性能验收.py` | `%PY% scripts\v2\质检\性能验收.py` | guard | — | — | ✓ | ✓ | T4 验收 + 性能矩阵:业务层(DuckLake) vs 事实层(parquet_v2) |
 | qc | 稳定 | `scripts/v2/质检/技能体检.py` | `%PY% scripts\v2\质检\技能体检.py` | argparse | — | — | ✓ | ✓ | 技能体检 / 同步 —— 技能库（.agents/skills ↔ .dsh/skills）的固 |
