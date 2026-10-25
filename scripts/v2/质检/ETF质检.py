@@ -12,11 +12,20 @@ fact_max_date）与**当前事实层水位**比。
 
 判据（rc=0 全过 / 1 有 FAIL / 2 bad_args / 3 内部错）：
   E1 事实层可读：最新交易日 / 行数 / 标的数
+  **E1b 事实层新鲜度：事实层最新交易日 vs 交易日历「最后一个已收盘交易日」的交易日差
+      ≤1 = OK / 2~3 = WARN / >3 = FAIL**（2026-10-26 新增，见下）
   E2 事件表存在（缺 ⇒ FAIL，给重建命令）
   E3 **新鲜度**：事件表构建水位之后事实层新增的交易日数 0~1 = OK / 2~5 = WARN / >5 = FAIL；
      侧车缺失 = FAIL（无法自证"表是按哪天的输入建的"）
   E4 结构：7 列契约 / (ts_code,ex_date) 唯一 / 金额非负 / ex_date 为 8 位数字
   E5 抽样一致性：抽 N 个事件，核对该日**确有一次复权因子阶跃**（|ratio−1| > 1e-3），命中率 ≥ 0.9
+
+🔴 **为什么必须有 E1b（2026-10-26 00:45 质检实测）**：E1/E3 都是**自证式**判据 ——
+E1 只问"能不能读"、E3 只比"侧车水位 vs 事实层水位"。当**两边一起停更**时它们互相印证为绿：
+实测 ETF 事实层停在 **2026-10-19**（落后 4 个交易日）、而 ETF质检 **rc=0 全绿**，
+同期 A 股主链已到 10-23。⇒ 必须有一条**与交易日历对表**的判据（缺陷单 DEF-20261026-02）。
+阈值取 ≤1 放行是**故意的**：ETF 是 T+1、日线只用于收盘后研究，容忍"今天还没落"；
+按**交易日**算而不是自然日，否则每周一/节后必假红（这类假红最后一定会被删掉）。
 
 用法：
     %PY% scripts\v2\质检\ETF质检.py [--json] [--sample 20] [--self-test]
@@ -33,6 +42,7 @@ for _stream in (_sys_enc.stdout, _sys_enc.stderr):
 import argparse
 import json
 import sys
+from datetime import date, datetime
 from pathlib import Path
 
 import duckdb
@@ -57,6 +67,38 @@ def classify(gap_days: int) -> str:
     return "FAIL"
 
 
+def classify_fresh(gap_tr: int) -> str:
+    """纯函数：事实层落后「交易日历最后一个已收盘交易日」几个**交易日** → OK|WARN|FAIL。
+
+    ≤1 = OK（放行"今天还没落"，ETF 是 T+1）/ 2~3 = WARN / >3 = FAIL。
+    `--self-test` 直接覆盖本函数（含 0/1 边界），改阈值必先改那些用例。
+    """
+    if gap_tr <= 1:
+        return "OK"
+    if gap_tr <= 3:
+        return "WARN"
+    return "FAIL"
+
+
+def trading_gap(fact_max, today=None, days=None) -> tuple:
+    """事实层最新交易日 → `(落后交易日数, 最近已收盘交易日)`；日历读不到 ⇒ `(None, None)`。
+
+    "已收盘交易日" = **今天之前**的最后一个交易日（`d < today`）—— 今天的数据 15:00 之后才可能有，
+    把它算进缺口会让每个交易日白天都报红（那是假红，最后一定被删）。
+    `today` / `days` 只为自检注入（真跑时不传）。
+    """
+    if days is None:
+        from 交易日历 import read_calendar, open_days      # 局部导入：本判据不可用时不拖垮整个域
+        days = [datetime.strptime(d, "%Y%m%d").date() for d in open_days(read_calendar())]
+    today = today or date.today()
+    closed = [d for d in days if d < today]
+    if not closed:
+        return None, None
+    last = closed[-1]
+    gap = sum(1 for d in days if fact_max < d < today)
+    return gap, last
+
+
 def probe(sample: int = 20) -> dict:
     con = duckdb.connect()
     con.execute("SET memory_limit='4GB'; SET threads=4")
@@ -75,6 +117,22 @@ def probe(sample: int = 20) -> dict:
     out["fact_max_date"] = str(mx)
     chk("E1 事实层可读（最新交易日/行数/标的数）", rows > 0,
         f"max={mx} rows={rows:,} codes={codes:,}")
+
+    # 🔴 E1b（2026-10-26 新增，DEF-20261026-02）：**与交易日历对表** —— E1/E3 都是自证式判据，
+    #    两个水位一起停更时恒绿（实测 ETF 停在 10-19、域 rc=0 全绿）。本判据是唯一"外部锚"。
+    try:
+        gap_tr, last_closed = trading_gap(mx)
+        lvl = classify_fresh(int(gap_tr)) if gap_tr is not None else "FAIL"
+        out["fresh_gap_trading_days"] = gap_tr
+        out["last_closed_trading_day"] = str(last_closed)
+        chk("E1b 事实层新鲜度（vs 交易日历最后一个已收盘交易日）", lvl != "FAIL",
+            f"事实层={mx} 最近已收盘交易日={last_closed} 落后 {gap_tr} 个交易日 ⇒ {lvl}"
+            f"；补数：%PY% scripts\\v2\\落地\\ETF日更.py --since <事实层次一交易日> --workers 8"
+            if gap_tr is not None else "交易日历读不到 ⇒ 无法与外部锚对表（fail-closed）",
+            warn=(lvl == "WARN"))
+    except Exception as e:                                       # noqa: BLE001
+        chk("E1b 事实层新鲜度（vs 交易日历最后一个已收盘交易日）", False,
+            f"判据自身异常（不许静默当通过）：{type(e).__name__}: {e}")
 
     exists = CA.exists()
     chk("E2 公司行为事件表存在", exists, str(CA) if exists else f"缺失 ⇒ 重建：{REBUILD}")
@@ -157,7 +215,22 @@ def main(argv=None) -> int:
     if a.self_test:
         cases = [(0, "OK"), (1, "OK"), (2, "WARN"), (5, "WARN"), (6, "FAIL"), (99, "FAIL")]
         bad = [(g, classify(g), want) for g, want in cases if classify(g) != want]
-        print("判据自检：%s" % ("通过（6 档）" if not bad else f"不通过 {bad}"))
+        # E1b 的两组：① 阈值纯函数；② trading_gap 的"交易日 vs 自然日"口径（周末不算缺口）
+        fcases = [(0, "OK"), (1, "OK"), (2, "WARN"), (3, "WARN"), (4, "FAIL"), (9, "FAIL")]
+        bad += [("fresh", g, classify_fresh(g), want) for g, want in fcases
+                if classify_fresh(g) != want]
+        _days = [date(2026, 10, d) for d in (19, 20, 21, 22, 23, 26)]
+        # ① 周五收盘后（10-23 数据已落）、今天是周一 10-26 02:00 ⇒ 缺口 0
+        g1 = trading_gap(date(2026, 10, 23), today=date(2026, 10, 26), days=_days)
+        # ② 同上但事实层停在 10-19 ⇒ 缺口 4（10-20..10-23）⇒ 必须判 FAIL
+        g2 = trading_gap(date(2026, 10, 19), today=date(2026, 10, 26), days=_days)
+        # ③ **负例（假红检测）**：周六 10-24 跑、事实层到 10-23 ⇒ 缺口 **0**（按自然日算会得 1 ⇒ WARN）
+        g3 = trading_gap(date(2026, 10, 23), today=date(2026, 10, 24), days=_days)
+        for i, (got, want) in enumerate([(g1[0], 0), (g2[0], 4), (g3[0], 0)], start=1):
+            if got != want:
+                bad.append((f"trading_gap{i}", got, want))
+        print("判据自检：%s" % ("通过（原 6 档 + E1b 阈值 6 档 + 交易日口径 3 例）"
+                              if not bad else f"不通过 {bad}"))
         return 1 if bad else 0
     r = probe(sample=a.sample)
     ok = r["fail"] == 0

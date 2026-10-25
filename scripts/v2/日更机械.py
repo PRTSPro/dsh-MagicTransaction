@@ -1286,9 +1286,25 @@ CRYPTO_FREQ_ROTATION = (("1d", "1h"), ("5m", "30m"), ("15m", "4h"), ("8h", "1m")
 CRYPTO_WINDOW_DAYS = 1
 
 #: c1 的 kline 预算（秒）与实测单请求耗时（秒）—— ⑬e 的容量模型用这两个数，不写魔法数。
-CRYPTO_KLINE_BUDGET_S = 150.0
+#:
+#: 🔴 **2026-10-26 从 150 改成 400**（本日质检实测：小时链长期补不满原始层）：
+#:   · 事实：c1 每轮 `未跑(预算) 3901~4155` 单元（02:00 那轮 3942 / 请求仅 870 次 / 墙钟 610s），
+#:     而 `crypto` phase 现在**只有 c1 一步**（c1b/c2/c3 已在 2026-10-20 移到 `cryptonight`）
+#:     ⇒ 一小时那 3600s 里 **80% 是空的**，预算却还停在"与 c1b 入库能力配套"的旧值
+#:     （150s ≈ 215 单元 ≈ c1b 240s 的 2 倍，那是**同轮两阶段**时代的算法）。
+#:   · 后果实测：原始层 kline 2026-10-24 各档只有 **125~247 / 522 只**、10-25 只有 **97~119 / 522 只**
+#:     ⇒ 库里 5m/15m/30m/1h/4h/8h 的水位停在 10-23（`md_tools status` 报最大滞后 53 小时）。
+#:   · 400s × 5 个数据集窗口 ≈ 2000s（+ symbol_meta）仍在 3600s 节拍内（步超时 3000s ≤ 3600）。
+#:   · 判据：⑬e 容量模型（现在把**尾日补完**那 1 天算进需求）+ 「步超时之和 ≤ 3600s」。
+CRYPTO_KLINE_BUDGET_S = 400.0
 CRYPTO_SEC_PER_REQUEST = 0.69
 CRYPTO_SYMBOLS_EST = 525
+
+#: `--raw-only` 的**尾日补完**额外天数：c1 的窗口是"UTC 今天"，而当天在收线前落的层永远是
+#: 半截 ⇒ `加密日更.py` 会把**昨天**并进窗口重取一次（`尾日补完`）。所以真实需求 = 窗口 + 1 天。
+#: 🔴 2026-10-26 补进 ⑬e：原模型只算 `CRYPTO_WINDOW_DAYS` ⇒ 需求少算一半，容量"看着够"
+#: （1.24×）而实测覆盖率只有 20~45% —— 这就是"判据自己腐烂"的典型形态。
+CRYPTO_TAIL_DAYS = 1
 
 
 def crypto_round_plan(now: datetime | None = None) -> tuple[str, str, str]:
@@ -1335,13 +1351,12 @@ def build_steps(phase: str, day: str, today: str):
         #   diff 0 行**；`--raw-only` 8 路 9,403 行/s、原始层写失败 0。
         #
         # 预算（都是实测算的，不是拍的）：
-        #   · c1 `--budget 150`（**每数据集**窗口）：拆开后这 150s **全部花在取数上**
-        #     （不再被 bulk_insert/verify 吃掉）。350 → 150 的依据：① 取数实测 **0.69s/请求**
-        #     ⇒ 150s ≈ 215 单元/集，是 c1b 入库能力（≈100 单元/集，见下）的 **2 倍以上**
-        #     ⇒ 取数仍然跑在入库前面（原始层是两者之间的**缓冲区**：取快于入时积压在原始层，
-        #     下一轮 c1 按 `.meta.cover` 不重取、c1b 继续消化 —— 这是两阶段带来的额外好处，
-        #     旧单进程做不到）；② 原来的 350 是"取数+入库共用窗口"时代的数，拆开后按新分工重算；
-        #     ③ 生产侧 8 路历史回补正在抢同一个代理 ⇒ 单轮少占带宽也是对全局的贡献。
+        #   · c1 `--budget 400`（**每数据集**窗口）：这 400s **全部花在取数上**
+        #     （不再被 bulk_insert/verify 吃掉）。取数实测 **0.69s/请求** ⇒ 400s ≈ 580 单元/集。
+        #     🔴 **2026-10-26 从 150 改成 400**（8 天后的实测复核，见 `CRYPTO_KLINE_BUDGET_S`
+        #     的注释）：150 是"同轮两阶段"时代的数 —— 当时要与 c1b 的入库能力（≈100 单元/集）
+        #     配比；而 2026-10-20 起 c1b 已移出小时链 ⇒ `crypto` phase **只剩 c1 一步**，
+        #     3600s 里 80% 空转，而每轮仍在 defer 3900+ 单元、原始层 kline 只覆盖 20~45%。
         #   · c1b `--budget 240`（每数据集）：🔴 **必须给预算**（2026-10-19 实测）——
         #     第一版没给（`RawReplayClient.left()` 当时恒 `inf`）⇒ 主循环没有停手点，
         #     528 只 × 2 档 × 3 天**跑到步超时 480s 被杀（rc=124）**，台账上只留一条超时、
@@ -1350,15 +1365,16 @@ def build_steps(phase: str, day: str, today: str):
         #     （INSERT + `verify_rows` 写后读回）⇒ 240s ≈ 100 单元/集 × 6 集 ≈ 24 分钟上限。
         #     已给 `RawReplayClient` 补上真预算（`budget_s` / `new_budget_window` / `left`），
         #     语义与网络侧**逐条相同**：窗口耗尽 ⇒ 记「未跑·下轮续」（defer）而不是几百条假失败。
-        #   · 单轮总账（**步超时之和**）：960(c1) + 1500(c1b) + 300(c2) + 460(c3) = **3220s < 3600s**；
-        #     按**预算**算更小：150×6 + 240×6 + ~40(c2 实测) + 240(c3) = **2620s ≈ 44 分钟**。
+        #   · 单轮总账（**步超时之和**）：crypto phase 现在只有 c1 ⇒ **3000s ≤ 3600s**；
+        #     `cryptonight` = n1 3600 + n2 900 + n3 600（那一轮不在每小时节拍上，见它的注释）。
+        #     按**预算**算：400×5 个数据集窗口 + symbol_meta ≈ **2000s**（留 1600s 余量）。
         #     （3600 = 每小时一轮的节拍：Windows 任务 `MultipleInstancesPolicy=IgnoreNew`
         #     ⇒ 一旦某轮 > 3600s，下一小时的触发会被**静默丢掉**，事后只看到"少了一轮"。）
         #     判据 = 自检 ⑬ 组（求和 > 3600 即判红，加步/加超时先红）。
         _cs, _ce, _cf = crypto_round_plan()
         # `--freqs auto`（2026-10-18，修 IMP-20261018-03）：kline 一个"数据集"含 8 档，
-        #    528 只 × 8 = 4,224 单元，而两阶段后本步只给 150s（≈215 单元）⇒ 8 档**平均摊薄**后
-        #    每档只跑 ~27 只 ⇒ 若不轮转，528 只里大头的 1h K 线会长期停在 1~3 天前（35 小时才转一圈）。
+        #    528 只 × 8 = 4,224 单元，而每轮只转 **2 档**（预算 400s ≈ 580 单元）⇒ 8 档**平均摊薄**后
+        #    每档只跑 ~290 只 ⇒ 若不轮转，528 只里大头的 1h K 线会长期停在 1~3 天前（35 小时才转一圈）。
         #    `auto` = 每小时**专注 2 档**（4 轮覆盖 8 档）⇒ 1d 档可在 2 轮内覆盖 528 只。
         #    ⚠️ 现在由 `crypto_round_plan()` 解析成**显式档位**（理由见那一段）：c1 与 c1b 逐字一致。
         return [
@@ -1366,8 +1382,8 @@ def build_steps(phase: str, day: str, today: str):
             ("c1", "加密取数（只落原始层 · --raw-only）",
              P("落地", "加密日更.py") + ["--symbols", "all", "--freqs", _cf,
                                           "--start", _cs, "--end", _ce,
-                                          "--budget", "150", "--pause", "0.15", "--raw-only"],
-             [], False, 960),
+                                          "--budget", "400", "--pause", "0.15", "--raw-only"],
+             [], False, 3000),
             # ── 🔴 2026-10-20 老板令：**每小时的机械只落原始层**，入库/归档/质检全部移出 ────────
             # 原阶段二（c1b `--from-raw` 入库）在这里，2026-10-20 起移到 `cryptonight` phase
             # （23:00 质检任务调用）。为什么：每小时一轮里 c1b 是**唯一写 duckdb 的步**，
@@ -2044,12 +2060,15 @@ def _selftest() -> int:
     _n_freqs = len({f for g in CRYPTO_FREQ_ROTATION for f in g})
     _cap_per_round = CRYPTO_KLINE_BUDGET_S / CRYPTO_SEC_PER_REQUEST
     _cap_per_day = _cap_per_round * 24
-    _need_per_day = CRYPTO_SYMBOLS_EST * CRYPTO_WINDOW_DAYS * _n_freqs
+    # 🔴 2026-10-26：需求必须含 **尾日补完**（`CRYPTO_TAIL_DAYS`）—— 每天那 2 档要各取
+    #    "今天"+"昨天"两份；原式只算一份 ⇒ 容量"够"而实测覆盖率 20~45%。
+    _need_per_day = CRYPTO_SYMBOLS_EST * (CRYPTO_WINDOW_DAYS + CRYPTO_TAIL_DAYS) * _n_freqs
     chk("⑬e 小时链容量模型：日容量 ≥ 日需求（否则原始层永远补不满 ⇒ C3/C7 天天红）",
         _cap_per_day >= _need_per_day,
         f"日容量={_cap_per_day:.0f} 单元（每轮 {_cap_per_round:.0f} × 24 轮）vs "
-        f"日需求={_need_per_day} 单元（{CRYPTO_SYMBOLS_EST} 只 × {CRYPTO_WINDOW_DAYS} 天 × "
-        f"{_n_freqs} 档）⇒ 余量 {_cap_per_day / _need_per_day:.2f}×")
+        f"日需求={_need_per_day} 单元（{CRYPTO_SYMBOLS_EST} 只 × "
+        f"({CRYPTO_WINDOW_DAYS}+{CRYPTO_TAIL_DAYS}) 天 × {_n_freqs} 档）⇒ "
+        f"余量 {_cap_per_day / _need_per_day:.2f}×")
 
     # ⑬ crypto 一轮的**节拍预算**：Windows 任务是每 60 分钟一次且 `MultipleInstancesPolicy=IgnoreNew`
     #    ⇒ 任何一轮 > 3600s，**下一小时的触发会被静默丢掉**（不报错、不排队，事后只有"少了一轮"）。

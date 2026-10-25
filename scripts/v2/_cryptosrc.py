@@ -1279,7 +1279,8 @@ def binance_funding(http: HttpClient, symbol: str,
 def _page_binance_stats(http: HttpClient, path: str, symbol: str, period: str,
                         start_ms: int, end_ms: int, parse, *,
                         limit: int = 500, label: str = "",
-                        raw_key: str = "stats") -> list[tuple]:
+                        raw_key: str = "stats",
+                        not_before_ms: int | None = None) -> list[tuple]:
     r"""`/futures/data/*` 系列端点的分页（**倒序游标**）。
 
     🔴 **为什么必须倒序**（2026-10-02 扩库时实测，前向分页是错的）：
@@ -1338,13 +1339,26 @@ def _page_binance_stats(http: HttpClient, path: str, symbol: str, period: str,
     # 判据：分页结束后，**最早取到的那条**必须已经够到窗口起点附近。
     # 容差 `2 × 周期`：请求边界不一定正好落在结算点上（周期可能是 5m/15m/1h/1d）。
     # 超出即 fail-closed —— "少取"本来就该报错，而不是安静地少写几行。
-    if oldest_seen is not None and oldest_seen > start_ms + 2 * span:
+    #
+    # 🔴 **2026-10-26 修（口径缺陷：新上币每小时假失败）**：下界不是裸 `start_ms`，而是
+    #    `max(窗口起点, 该标的**上市时刻**)`。起因（实测）：`PREDICTUSDT` 的 `onboardDate`
+    #    是 2026-10-25 08:15，而 c1 的窗口是 `[10-24 00:00, 10-25]` ⇒ 上市前那段**源侧本来
+    #    就没有**，但旧判据拿 `start_ms` 当下界 ⇒ 每小时抛一次 `分页**未覆盖**窗口起点`，
+    #    机械层 `失败 1` 把真失败计数灌满（02:00 那轮：失败 1 = 就是它），且会持续到窗口
+    #    滚过上市日为止（每上一个新币就复现两天）。
+    #    ⚠️ **这不是放宽**：`not_before_ms` 缺省 `None` ⇒ 下界仍是 `start_ms`（老行为一字不改，
+    #    所有既有调用方 fail-closed 不变）；只有**拿到了上市时刻证据**的调用方才启用该下界，
+    #    且"上市之后的缺口"仍然判红（本函数的容差只有 `2 × 周期`）。
+    _floor = start_ms if not_before_ms is None else max(start_ms, int(not_before_ms))
+    if oldest_seen is not None and oldest_seen > _floor + 2 * span:
         import datetime as _dt
         _f = lambda ms: _dt.datetime.utcfromtimestamp(ms / 1000).strftime(
             "%Y-%m-%d %H:%M")
+        _why = ("（窗口起点早于该标的**上市时刻**，下界按上市时刻算 ⇒ 上市前的空窗不算少取）"
+                if _floor > start_ms else "")
         raise CryptoSourceError(
             f"{label or symbol} 分页**未覆盖**窗口起点：最早只取到 {_f(oldest_seen)}，"
-            f"窗口起点 {_f(start_ms)}（少取 {(_f(start_ms))} 之前的部分）。"
+            f"窗口起点 {_f(start_ms)}{_why}（少取 {_f(_floor)} 之前的部分）。"
             f"已翻 {pages} 页 / {len(rows)} 行 —— 该端点窗口超过 limit 时只回最近 limit 条，"
             f"前向分页会静默少取；这里 fail-closed 而不是写半截数据。")
 
@@ -1353,11 +1367,15 @@ def _page_binance_stats(http: HttpClient, path: str, symbol: str, period: str,
 
 def binance_open_interest(http: HttpClient, symbol: str, period: str,
                           start: datetime | str, end: datetime | str, *,
-                          limit: int = 500, raw_key: str = "") -> list[tuple]:
+                          limit: int = 500, raw_key: str = "",
+                          not_before_ms: int | None = None) -> list[tuple]:
     """Binance 持仓量历史。⚠ 该端点**只保留最近 30 天**（交易所限制，无法回补更早）。
 
     ⚠️ 且**窗口起点不能正好是 30 天前**（`code=-1130 startTime is invalid`）——
     实测 -30 天整被拒、-29 天可以。调用方给的起点会被端点钳制，不会报错但会少取。
+
+    `not_before_ms` = 该标的**上市时刻**（`exchangeInfo.onboardDate`）；给了它，覆盖性断言
+    的下界取 `max(窗口起点, 上市时刻)` —— 上市前的空窗不算"少取"（见 `_page_binance_stats`）。
     """
     if period not in DATA_PERIODS:
         raise CryptoSourceError(f"持仓量 period 非法 {period!r}（可用：{'/'.join(DATA_PERIODS)}）")
@@ -1365,7 +1383,8 @@ def binance_open_interest(http: HttpClient, symbol: str, period: str,
     return _page_binance_stats(http, "/futures/data/openInterestHist", symbol, period,
                                s_ms, e_ms, parse_open_interest,
                                limit=limit, label=f"{symbol} openInterest",
-                               raw_key=raw_key or f"{symbol}.open_interest")
+                               raw_key=raw_key or f"{symbol}.open_interest",
+                               not_before_ms=not_before_ms)
 
 
 #: 多空比三种口径 → Binance 端点路径（字段名同构，语义不同，落库用 kind 区分）
@@ -1378,8 +1397,12 @@ LONG_SHORT_KINDS = {
 
 def binance_long_short(http: HttpClient, kind: str, symbol: str, period: str,
                        start: datetime | str, end: datetime | str, *,
-                       limit: int = 500, raw_key: str = "") -> list[tuple]:
-    """Binance 多空比（`kind` ∈ `LONG_SHORT_KINDS`）。⚠ 同样只保留最近 30 天。"""
+                       limit: int = 500, raw_key: str = "",
+                       not_before_ms: int | None = None) -> list[tuple]:
+    """Binance 多空比（`kind` ∈ `LONG_SHORT_KINDS`）。⚠ 同样只保留最近 30 天。
+
+    `not_before_ms` 语义同 `binance_open_interest`（上市前的空窗不算少取）。
+    """
     if kind not in LONG_SHORT_KINDS:
         raise CryptoSourceError(
             f"多空比 kind 非法 {kind!r}（可用：{'/'.join(LONG_SHORT_KINDS)}）")
@@ -1389,20 +1412,26 @@ def binance_long_short(http: HttpClient, kind: str, symbol: str, period: str,
     return _page_binance_stats(http, LONG_SHORT_KINDS[kind], symbol, period,
                                s_ms, e_ms, parse_long_short,
                                limit=limit, label=f"{symbol} {kind}",
-                               raw_key=raw_key or f"{symbol}.long_short.{kind}")
+                               raw_key=raw_key or f"{symbol}.long_short.{kind}",
+                               not_before_ms=not_before_ms)
 
 
 def binance_taker(http: HttpClient, symbol: str, period: str,
                   start: datetime | str, end: datetime | str, *,
-                  limit: int = 500, raw_key: str = "") -> list[tuple]:
-    """Binance 主动买卖量（taker buy/sell）。⚠ 同样只保留最近 30 天。"""
+                  limit: int = 500, raw_key: str = "",
+                  not_before_ms: int | None = None) -> list[tuple]:
+    """Binance 主动买卖量（taker buy/sell）。⚠ 同样只保留最近 30 天。
+
+    `not_before_ms` 语义同 `binance_open_interest`（上市前的空窗不算少取）。
+    """
     if period not in DATA_PERIODS:
         raise CryptoSourceError(f"主动买卖量 period 非法 {period!r}")
     s_ms, e_ms = dt_to_ms(start), dt_to_ms(end)
     return _page_binance_stats(http, "/futures/data/takerlongshortRatio", symbol, period,
                                s_ms, e_ms, parse_taker,
                                limit=limit, label=f"{symbol} taker",
-                               raw_key=raw_key or f"{symbol}.taker_ratio")
+                               raw_key=raw_key or f"{symbol}.taker_ratio",
+                               not_before_ms=not_before_ms)
 
 
 def binance_exchange_info(http: HttpClient, *, raw_key: str = "") -> list[tuple]:
@@ -2295,6 +2324,49 @@ def _self_test() -> int:
                   f"chunks_n={m8c.get('chunks_n')} / kept 未变={raw_state()['kept'] == kept8}）：",
                   "OK" if good9 else "FAIL")
             ok &= bool(good9)
+
+            # ---- ⑩ 统计族覆盖性断言：**上市日之前**的空窗不算"少取"（2026-10-26 新上币假 FAIL 回归）
+            #      来因（实测）：`PREDICTUSDT` onboardDate=2026-10-25 08:15，c1 窗口从 10-24 起
+            #      ⇒ 旧判据拿裸 `start_ms` 当下界 ⇒ 每小时 `分页**未覆盖**窗口起点` ⇒ 机械层
+            #      「失败 1」把真失败计数灌满（每上一个新币就复现约两天）。
+            #      负例化身（改回旧口径必红）：`_floor = max(start_ms, not_before_ms)` → `start_ms`
+            #      ⇒ ⑩-a 由 OK 变 FAIL；把下界改成"恒用上市时刻" ⇒ ⑩-c 由 OK 变 FAIL（上市后缺口被吞）。
+            _listed10 = dt_to_ms("2026-10-25 08:15:00")
+            _page10 = json.dumps([{"timestamp": _listed10 + i * 300000,
+                                   "buySellRatio": "1.0", "buyVol": "10", "sellVol": "10"}
+                                  for i in range(3)]).encode()
+
+            def _taker10(**kw):
+                h = HttpClient(pause=0.0, budget_s=60.0, proxy="", raw_domain=RAW_DOMAIN)
+                h._s = _FakeSession({"NEWUSDT": _page10})
+                return binance_taker(h, "NEWUSDT", "5m", "2026-10-24", "2026-10-25 23:59:59", **kw)
+
+            try:
+                good10a = bool(_taker10(not_before_ms=_listed10))
+                _why10a = ""
+            except CryptoSourceError as ex:
+                good10a, _why10a = False, str(ex)[:80]
+            print("  ⑩-a 上市时刻晚于窗口起点 ⇒ 上市前的空窗**放行**（新上币不再每小时假失败）：",
+                  "OK" if good10a else f"FAIL {_why10a}")
+            ok &= bool(good10a)
+
+            good10b = False
+            try:
+                _taker10()                       # 不给上市时刻 = 旧口径，必须照旧 fail-closed
+            except CryptoSourceError:
+                good10b = True
+            print("  ⑩-b 不给上市时刻（旧口径）⇒ 同样的空窗**仍判红**（不放宽既有调用方）：",
+                  "OK" if good10b else "FAIL（没抛异常 = 守门被削弱）")
+            ok &= bool(good10b)
+
+            good10c = False
+            try:
+                _taker10(not_before_ms=dt_to_ms("2020-01-01"))   # 上市早于窗口 ⇒ 下界回到窗口起点
+            except CryptoSourceError:
+                good10c = True
+            print("  ⑩-c 上市**早于**窗口起点 + 数据仍从窗口中途开始 ⇒ **仍判红**（上市不能当免罪符）：",
+                  "OK" if good10c else "FAIL（正缺口被上市时刻吞掉）")
+            ok &= bool(good10c)
         finally:
             _R.RAW_ROOT = saved
             RAW_ENABLED = saved_enabled

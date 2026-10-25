@@ -661,21 +661,50 @@ def _fetch_funding(http, symbol: str, s: datetime, s_end: datetime) -> list:
 
 
 def _fetch_stats(http, dataset: str, kind: str, symbol: str,
-                 s: datetime, e: datetime) -> list:
+                 s: datetime, e: datetime, *, not_before=None) -> list:
     """**一次请求**的统计族（持仓量/多空比/主动买卖）：取数 + 裁剪到 `[s, e)`。
 
     这三个端点都是"**一次请求覆盖整个窗口**"的形态（倒序分页在 `_page_binance_stats` 内），
     故窗口由调用方给（见 `_stats_window`，与判据侧同一口径）。
+
+    `not_before` = 该标的**上市时刻**（`datetime` 或毫秒；`None` = 不知道）——
+    传给源侧的覆盖性断言，使"窗口起点早于上市时刻"那段空窗**不判失败**（2026-10-26，
+    `PREDICTUSDT` 实测：onboard 2026-10-25 08:15、窗口从 10-24 起 ⇒ 旧口径每小时假 FAIL）。
     """
+    nb_ms = None if not_before is None else (
+        int(not_before) if isinstance(not_before, (int, float)) else CS.dt_to_ms(not_before))
     if dataset == "open_interest":
         rows = CS.binance_open_interest(http, symbol, STATS_PERIOD, s,
-                                        e - timedelta(seconds=1))
+                                        e - timedelta(seconds=1),
+                                        not_before_ms=nb_ms)
     elif dataset == "long_short":
         rows = CS.binance_long_short(http, kind, symbol, STATS_PERIOD, s,
-                                     e - timedelta(seconds=1))
+                                     e - timedelta(seconds=1),
+                                     not_before_ms=nb_ms)
     else:
-        rows = CS.binance_taker(http, symbol, STATS_PERIOD, s, e - timedelta(seconds=1))
+        rows = CS.binance_taker(http, symbol, STATS_PERIOD, s, e - timedelta(seconds=1),
+                                not_before_ms=nb_ms)
     return clip_rows(rows, s, e)
+
+
+def _onboard_ms(http, symbol: str) -> int | None:
+    """该标的的**上市时刻**（毫秒 UTC）—— 统计族覆盖性断言的下界证据；拿不到 ⇒ `None`。
+
+    来源 = 本进程已缓存的 exchangeInfo（`contract_table`）：`--symbols all` 路径上它一定
+    已经取过（`resolve_symbols` 拿它算池口径），显式清单路径最多多一次请求。
+
+    🔴 **拿不到就返回 `None` = fail-closed 一字不改**：不许因为"查不到上市日"把缺口放过去
+    （`_page_binance_stats` 在 `not_before_ms=None` 时下界仍是窗口起点）。
+    """
+    try:
+        cls = contract_table(http)
+        for r in cls.get("rows") or []:
+            if r and r[0] == symbol:
+                v = r[4]
+                return int(v) if isinstance(v, (int, float)) else CS.dt_to_ms(v)
+    except Exception:                                    # noqa: BLE001
+        return None
+    return None
 
 
 def _stats_window(days: list):
@@ -1311,7 +1340,10 @@ def land_recent_stats(con, http, symbol: str, days: list, *, datasets: tuple) ->
     for dataset, kind in jobs:
         t = time.time()
         try:
-            rows = _fetch_stats(http, dataset, kind, symbol, s, e)
+            # 上市时刻（库内 symbol_meta）—— 早于窗口起点的空窗不算"少取"（2026-10-26 新上币假失败）
+            _ob = onboard_date(con, symbol)
+            rows = _fetch_stats(http, dataset, kind, symbol, s, e,
+                                not_before=(str(_ob) if _ob else None))
             if dataset == "open_interest":
                 n = bulk_replace(con, "open_interest", "symbol=? AND period=? AND ts>=? AND ts<?",
                                  [symbol, STATS_PERIOD, s, e],
@@ -2878,7 +2910,8 @@ def run_raw_only(a: dict, freqs: tuple, datasets: tuple, days: list, *, force: b
                         summary["skipped_days"] += len(in_win)
                         continue
                     try:
-                        rows = _fetch_stats(http, ds, kind, sym, s, e)
+                        rows = _fetch_stats(http, ds, kind, sym, s, e,
+                                            not_before=_onboard_ms(http, sym))
                         acc["units"] += 1
                         acc["rows"] += len(rows)
                         summary["rows"] += len(rows)
