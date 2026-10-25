@@ -164,6 +164,18 @@ strategy —— A-data 策略层（阶段 3：撮合引擎）
   --top           人读输出展示的前 N 笔交易（默认 20）
   --json          机器接口（envelope schema=1）
 
+bars 内存阀的覆盖口（DEF-20261025-02；三域与 --bars-intraday **共用同一来源**）：
+  环境变量 ADATA_BAR_ROWS_LIMIT=<十进制正整数行数>
+    · **不设 = 15,000,000 行（缺省，与历史 run 逐位相同）**；设了 = 显式 opt-in 改阀；
+    · 硬上限 100,000,000 行（≈20~28 GB RSS；本机 31.9 GB / 红线 85% ≈ 27 GB）；
+    · 非法值（0 / 负数 / 非数字 / 空串 / 超硬上限 / 非 UTF-8）**fail-closed 报 bad_args**，
+      **绝不静默回落缺省**；
+    · 生效时 stderr 打一行 `WARN: ADATA_BAR_ROWS_LIMIT=… 已生效 …`，并在 `--json` 的
+      `data.bars_rows` 里回显 `{limit, source=default|env, default, max, env, env_raw}`
+      —— 「这一轮放宽过」事后可判，不许静默放宽；
+    · 放宽的是**内存保护**、不是正确性判据：设大之前先 `python scripts\\v2\\内存守卫.py --check`，
+      且不要与别的重活并发（57,024,000 行 = 40 只 × 990 天 1m 全窗，约 9~14 GB RSS）。
+
 口径：费用/T+1/停牌涨跌停/绩效全部来自 sim_core（与 sim_train 同一实现，防口径分裂）。
 时序：全部决策按成交时点排序；**同刻卖先于买**（契约 v2 —— 先释放现金与可卖量）。
 
@@ -1050,6 +1062,28 @@ fn fill_slip_not_applicable(domain: &str) -> serde_json::Value {
 }
 
 fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
+    // 🔴 bars 内存阀的**覆盖口**（DEF-20261025-02，2026-10-25）：在三个域分派**之前**
+    // 解析一次 ——
+    //  ① 非法 `ADATA_BAR_ROWS_LIMIT`（0/负数/非数字/空串/超硬上限/非 UTF-8）立刻
+    //     `bad_args`（rc=2），三域一致，且不会"跑了几分钟才发现"；
+    //  ② 这里也是"这一轮放宽过"的唯一 stderr 播报点（`bar_rows_limit` 内 Once 去重，
+    //     bars/intraday 两处调用只打一行）；
+    //  ③ 生效值进 `--json` 的 `data.bars_rows`（**缺省也写**，`source=default`），
+    //     让"缺省"与"显式放宽"事后可判（只记数值分辨不出来）。
+    let lim = input::bar_rows_limit()?;
+    let mut data = run_backtest_domains(a, &lim)?;
+    if let Some(o) = data.as_object_mut() {
+        o.insert("bars_rows".to_string(), lim.to_json());
+    }
+    Ok(data)
+}
+
+/// 三个域的实际分派与撮合 —— 与 `run_backtest` 拆分只为让**内存阀解析/留痕**
+/// 只有一处（`run_backtest`），域逻辑一行未改。
+fn run_backtest_domains(
+    a: &BacktestArgs,
+    lim: &input::BarRowsLimit,
+) -> Result<serde_json::Value, String> {
     // 市场域分派：加密走独立引擎（`engine_crypto`），A 股走原路径。
     // **两条路径零共享代码**（除数据结构与 Store 读取）—— 见 `Market` 的注释。
     if a.market == Market::Crypto {
@@ -1234,7 +1268,10 @@ fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
     let store = Store::open_ex_codes(&a.bars, &a.decisions, intraday_path, &extra_codes)?;
     let intraday = match intraday_path {
         None => None,
-        Some(_) => Some(store.load_intraday_inmem(15_000_000, &[])?),
+        // DEF-20261025-02：原先这里写死 `15_000_000`（与 bars 阀的常量各写一处），
+        // 现在与 bars 阀**共用同一个来源**（`input::bar_rows_limit`，解析已在
+        // `run_backtest` 做过、`lim` 就是那次的结果）⇒ 不设环境变量时逐位不变。
+        Some(_) => Some(store.load_intraday_inmem(lim.limit, &[])?),
     };
     let cfg = Cfg {
         capital: a.capital,

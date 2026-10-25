@@ -148,7 +148,188 @@ pub struct Store {
 ///
 /// 取值依据：A 股全市场 × 十年日线 ≈ 千万行级；15M 给足余量又能在爆量时 fail-closed
 /// （超限报 `rejected`，不静默降级 —— 静默截断会让回测"成功但全错"）。
+///
+/// 🔴 **覆盖方式 = 环境变量 [`BAR_ROWS_LIMIT_ENV`]**（`ADATA_BAR_ROWS_LIMIT`，
+/// DEF-20261025-02，2026-10-25）：**不设 = 本常量（逐位不变）**；设了 = 显式 opt-in
+/// 改阀；非法值（0 / 负数 / 非数字 / 空串 / 超 [`BAR_ROWS_LIMIT_MAX`]）**fail-closed**
+/// 报 `bad_args`，绝不静默回落缺省。解析与留痕只在 [`bar_rows_limit`] 一处，
+/// 别在别处再读这个环境变量（"同一个阀散落两处"是本仓前科：P5 之前三个引擎各写一遍）。
 pub const BAR_ROWS_LIMIT: u64 = 15_000_000;
+
+/// 覆盖口的环境变量名 —— **全仓唯一字面量**（连文案里的报错都引用它，改名只改这里）。
+pub const BAR_ROWS_LIMIT_ENV: &str = "ADATA_BAR_ROWS_LIMIT";
+
+/// opt-in 的**硬上限**（行）：超过它一律 `bad_args`（**不静默夹到上限** —— 夹了等于
+/// 让"我要 200M"变成"给了 100M 然后静默截断"）。
+///
+/// 换算依据（**动 `Bar` 的字段必须重算** —— 单测 `bar_layout_is_pinned` 会因此变红）：
+/// `size_of::<Bar>()` = 160 B（2×String 48 + 6×f64 48 + 4×Option\<f64\> 64）＋每根 bar
+/// **两个 String 的堆分配**（10 字节内容，分配器按 16~32 B 取整）＋`Vec` 倍增余量
+/// ⇒ 实测口径约 **200~280 B/行**。100M 行 ⇒ 约 **20~28 GB**，已顶到本机 31.9 GB 的
+/// **85% 红线（≈27 GB）** ⇒ 再大不是"调个环境变量"能解决的：那要改引擎省内存
+/// （`Bar.date` 由 `time` 派生、按标的分块流水线），属另开的单（DEF-20261025-02 §5.3）。
+pub const BAR_ROWS_LIMIT_MAX: u64 = 100_000_000;
+
+/// bars 内存阀的**来源**（产物留痕的两态：`default` / `env`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BarRowsSource {
+    /// 常量缺省（未设环境变量 ⇒ 与引入覆盖口之前**逐位相同**）
+    Default,
+    /// 环境变量显式覆盖
+    Env,
+}
+
+impl BarRowsSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Env => "env",
+        }
+    }
+}
+
+/// bars 内存阀的**生效值**（值 + 来源 + 原始串）—— `--json` 的 `data.bars_rows` 就是它。
+///
+/// 为什么要"来源"而不只是"值"：缺省 15000000 与 `ADATA_BAR_ROWS_LIMIT=15000000`
+/// 数值相同、语义不同（后者是有人显式指定过）。只记数值 ⇒ 事后无法分辨
+/// "这一轮放宽过没有"（缺陷单 §5.1 的全部诉求）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BarRowsLimit {
+    /// 生效上限（行）
+    pub limit: u64,
+    pub source: BarRowsSource,
+    /// 环境变量**原始串**（`source=Default` 时 None）—— 留痕不靠"复原猜"
+    pub env_raw: Option<String>,
+}
+
+impl BarRowsLimit {
+    /// 机器可读留痕（引擎 `--json` 的 `data.bars_rows`）：**缺省也写**。
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "limit": self.limit,
+            "source": self.source.as_str(),
+            "default": BAR_ROWS_LIMIT,
+            "max": BAR_ROWS_LIMIT_MAX,
+            "env": BAR_ROWS_LIMIT_ENV,
+            "env_raw": self.env_raw,
+        })
+    }
+
+    /// 人可读播报（stderr）—— **只在环境变量生效时**打；进程内最多一次
+    /// （bars 与 intraday 两处调用不会各打一行）。
+    ///
+    /// `WARN:` 前缀不是花样：`apps/strategy/pipeline.py::_run_exe` 只转发以 `WARN:`
+    /// 开头的引擎 stderr 行，别的会**静默丢掉** ⇒ 不带前缀的播报在 `python -m strategy
+    /// backtest` 这条主路径上根本到不了人眼（实测 `--liq-order` 的废弃警告就曾这样消失）。
+    fn announce(&self) {
+        if self.source != BarRowsSource::Env {
+            return;
+        }
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        let verb = if self.limit > BAR_ROWS_LIMIT {
+            "放宽"
+        } else if self.limit < BAR_ROWS_LIMIT {
+            "收紧"
+        } else {
+            "显式指定（与缺省同值）"
+        };
+        let gb = self.limit as f64 * 250.0 / 1e9; // 按 ~250 B/行 估（见 BAR_ROWS_LIMIT_MAX）
+        let msg = format!(
+            "WARN: {}={:?} 已生效 ⇒ bars 内存阀 {verb}为 {} 行（缺省 {BAR_ROWS_LIMIT}，硬上限 \
+             {BAR_ROWS_LIMIT_MAX}；按 ~250 B/行 ≈ {gb:.1} GB RSS）。放宽的是**内存保护**、不是正确性\
+             判据：先跑 `python scripts\\v2\\内存守卫.py --check`，且不要与别的重活并发。\
+             本值已记入 --json 的 data.bars_rows。",
+            BAR_ROWS_LIMIT_ENV,
+            self.env_raw.as_deref().unwrap_or(""),
+            self.limit
+        );
+        ONCE.call_once(|| eprintln!("{msg}"));
+    }
+}
+
+/// **纯函数**解析（不读环境、不打 stderr）—— 单测全压在这一层，覆盖每条非法分支。
+///
+/// `raw` = 环境变量的值（`None` = 未设置）。判据（全部 `bad_args`，**不静默回落缺省**）：
+/// 空串 / 负数 / 非纯十进制数字 / `0` / 超过 [`BAR_ROWS_LIMIT_MAX`]。
+/// 允许首尾空白（shell 里 `VAR=" 70000000 "` 是常见误写，去掉空白后语义明确）；
+/// **不接受** `+`、下划线、十六进制、小数、单位（`70M`）—— "看起来像数字"的写法
+/// 一旦猜，就会有人以为生效了而其实没有。
+pub fn parse_bar_rows_limit(raw: Option<&str>) -> Result<BarRowsLimit, String> {
+    let Some(s) = raw else {
+        return Ok(BarRowsLimit {
+            limit: BAR_ROWS_LIMIT,
+            source: BarRowsSource::Default,
+            env_raw: None,
+        });
+    };
+    let t = s.trim();
+    if t.is_empty() {
+        return Err(format!(
+            "bad_args: {BAR_ROWS_LIMIT_ENV} 为空（值 {s:?}）—— 空值既不是「未设置」也不是行数。\
+             要么给它一个正整数（如 70000000），要么把该环境变量整个删掉（删掉 = 缺省 {BAR_ROWS_LIMIT}）。\
+             按缺省静默回落会让「我明明设了」与「设了没生效」无法区分，故此处 fail-closed。"
+        ));
+    }
+    if t.starts_with('-') {
+        return Err(format!(
+            "bad_args: {BAR_ROWS_LIMIT_ENV}={s:?} 是负数 —— 行数上限须为正整数（如 70000000）"
+        ));
+    }
+    if !t.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "bad_args: {BAR_ROWS_LIMIT_ENV}={s:?} 不是十进制正整数（只接受 0-9 数字；\
+             不接受正负号/下划线/十六进制/小数/单位，如 70000000）"
+        ));
+    }
+    let v: u64 = t.parse().map_err(|_| {
+        format!("bad_args: {BAR_ROWS_LIMIT_ENV}={s:?} 超出 u64 可表示范围（行数上限没那么大）")
+    })?;
+    if v == 0 {
+        return Err(format!(
+            "bad_args: {BAR_ROWS_LIMIT_ENV}=0 无意义 —— 0 会让任何一次回测都被拒（行数上限须 ≥ 1）"
+        ));
+    }
+    if v > BAR_ROWS_LIMIT_MAX {
+        return Err(format!(
+            "bad_args: {BAR_ROWS_LIMIT_ENV}={v} 超过硬上限 {BAR_ROWS_LIMIT_MAX} 行 —— \
+             按 ~250 B/行 约 {:.1} GB RSS（本机 31.9 GB，85% 红线 ≈ 27 GB）；\
+             更大的窗口要靠省内存的引擎改造（DEF-20261025-02 §5.3），不是调大这个变量。",
+            v as f64 * 250.0 / 1e9
+        ));
+    }
+    Ok(BarRowsLimit {
+        limit: v,
+        source: BarRowsSource::Env,
+        env_raw: Some(s.to_string()),
+    })
+}
+
+/// 读环境变量 → **生效值**：三引擎的 bars 阀（[`Store::load_bars_default`]）与
+/// `main.rs` 的 intraday 阀都只走这里。
+///
+/// 为什么要有这一个口：阀值原先写死在两处（`BAR_ROWS_LIMIT` / `main.rs:1237` 的
+/// `15_000_000`），而 1m 全窗回测（40 只 × 990 天 = 57,024,000 行）根本跑不了 ——
+/// 加密 1m 数据（7.07 亿行）只能分段跑，分段丢失跨段持仓、与 5m 连续基线不可比。
+/// 放宽的是**资源保护**（行数上限），不是任何正确性判据 ⇒ 缺省必须逐位不变，
+/// 且必须"显式 opt-in + 事后可追溯"（`to_json` + stderr），不许静默放宽。
+///
+/// 非 UTF-8 的值**也** fail-closed：`std::env::var` 的 `Err(NotUnicode)` 若当"未设置"
+/// 处理，就是一个静默回落缺省的洞（有人用 UTF-16 存的注册表变量就会命中）。
+pub fn bar_rows_limit() -> Result<BarRowsLimit, String> {
+    let raw = match std::env::var(BAR_ROWS_LIMIT_ENV) {
+        Ok(s) => Some(s),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(v)) => {
+            return Err(format!(
+                "bad_args: {BAR_ROWS_LIMIT_ENV} 的值不是合法 UTF-8（{v:?}）—— \
+                 拒绝按「未设置」处理（那会静默回落缺省 {BAR_ROWS_LIMIT}）；请改成纯数字或删掉该变量"
+            ));
+        }
+    };
+    let lim = parse_bar_rows_limit(raw.as_deref())?;
+    lim.announce();
+    Ok(lim)
+}
 
 impl Store {
     /// 打开快照（parquet）并建内存视图。双快照模式（分钟撮合）时 bars = 日线快照
@@ -494,11 +675,16 @@ impl Store {
     ///
     /// 之前三个引擎各自写 `load_bars_inmem(15_000_000, &[])` —— 同一个内存阀散落三处，
     /// 改一处忘两处就是"某域悄悄换了阀值"。现在统一走这里（挂单标的由调用方另传）。
+    ///
+    /// DEF-20261025-02：**值**可由 [`bar_rows_limit`] 覆盖（`ADATA_BAR_ROWS_LIMIT`）。
+    /// 不设环境变量 ⇒ 常量 [`BAR_ROWS_LIMIT`] ⇒ 与引入覆盖口之前**逐位相同**；
+    /// 非法值在这里原样上抛（`bad_args:` ⇒ rc=2），不静默回落。
     pub fn load_bars_default(
         &self,
         extra_codes: &[String],
     ) -> Result<HashMap<String, Vec<Bar>>, String> {
-        self.load_bars_inmem(BAR_ROWS_LIMIT, extra_codes)
+        let lim = bar_rows_limit()?;
+        self.load_bars_inmem(lim.limit, extra_codes)
     }
 
     /// 分钟成交快照装载（--bars-intraday 双快照模式）：快照本身已按决策日期窗
@@ -842,5 +1028,134 @@ mod tests {
             "两侧同口径应放行"
         );
         let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    // ------------------------------------------------------------------
+    // bars 内存阀覆盖口（DEF-20261025-02，2026-10-25）
+    //
+    // ⚠️ 这一层**只测纯函数** `parse_bar_rows_limit`（不碰环境变量）：edition 2024 下
+    // `std::env::set_var` 是 unsafe 且进程级共享，cargo 测试并行跑时会把环境泄漏给
+    // 别的用例（本文件的 `load_bars_inmem` 用例正受此影响）。**环境→阀**那条链的
+    // 证据在 `apps/strategy/tests/test_bars_rows_limit.py`（真起 strategy.exe、真设
+    // 环境变量、看 `data.bars_rows` 与 `rejected` 文案）—— 两层合起来才闭环。
+    // ------------------------------------------------------------------
+
+    /// 未设置 ⇒ **常量缺省**，且 source=default（"这一轮没放宽"可判）
+    #[test]
+    fn bar_rows_limit_default_when_unset() {
+        let lim = parse_bar_rows_limit(None).expect("未设置必须成功");
+        assert_eq!(lim.limit, BAR_ROWS_LIMIT);
+        assert_eq!(
+            lim.limit, 15_000_000,
+            "缺省值就是 15_000_000（不许顺手调大）"
+        );
+        assert_eq!(lim.source, BarRowsSource::Default);
+        assert_eq!(lim.env_raw, None);
+        // 留痕块：缺省也要有 source=default（否则事后分辨不出"没设"与"设成 15M"）
+        let j = lim.to_json();
+        assert_eq!(j["limit"], 15_000_000);
+        assert_eq!(j["source"], "default");
+        assert_eq!(j["env_raw"], serde_json::Value::Null);
+        assert_eq!(j["env"], BAR_ROWS_LIMIT_ENV);
+    }
+
+    /// 合法覆盖 ⇒ source=env + 原始串留痕（含首尾空白被 trim 的写法）
+    #[test]
+    fn bar_rows_limit_accepts_valid_env() {
+        let lim = parse_bar_rows_limit(Some("70000000")).expect("正整数字符串必须成功");
+        assert_eq!(lim.limit, 70_000_000);
+        assert_eq!(lim.source, BarRowsSource::Env);
+        assert_eq!(lim.env_raw.as_deref(), Some("70000000"));
+        assert_eq!(lim.to_json()["source"], "env");
+        // 首尾空白放行（shell 里 `VAR=" 70000000 "` 的常见误写，语义明确）
+        assert_eq!(
+            parse_bar_rows_limit(Some(" 70000000 ")).unwrap().limit,
+            70_000_000
+        );
+        // 1 与硬上限本身都合法（边界闭区间）；**比缺省更严**也合法（收紧不受限）
+        assert_eq!(parse_bar_rows_limit(Some("1")).unwrap().limit, 1);
+        assert_eq!(
+            parse_bar_rows_limit(Some(&BAR_ROWS_LIMIT_MAX.to_string()))
+                .unwrap()
+                .limit,
+            BAR_ROWS_LIMIT_MAX
+        );
+        // 与缺省同值：值相同但**来源不同**（"显式指定过"这件事必须留痕）
+        let eq = parse_bar_rows_limit(Some("15000000")).unwrap();
+        assert_eq!(eq.limit, BAR_ROWS_LIMIT);
+        assert_eq!(eq.source, BarRowsSource::Env);
+    }
+
+    /// 非法值一律 fail-closed 报 bad_args（**不静默回落缺省**）—— 逐条点名的红判据
+    #[test]
+    fn bar_rows_limit_rejects_every_bad_value() {
+        // (原始串, 错误文案里必须出现的片段) —— 片段是"为什么被拒"，不是随便的前缀
+        let cases: [(&str, &str); 9] = [
+            ("0", "0 无意义"),
+            ("-1", "是负数"),
+            ("-70000000", "是负数"),
+            ("abc", "不是十进制正整数"),
+            ("70M", "不是十进制正整数"),       // 单位后缀
+            ("7_000_000", "不是十进制正整数"), // 下划线分隔
+            ("+70000000", "不是十进制正整数"), // 带符号
+            ("70000.5", "不是十进制正整数"),   // 小数
+            ("", "为空"),
+        ];
+        for (raw, needle) in cases {
+            let e = match parse_bar_rows_limit(Some(raw)) {
+                Ok(v) => panic!("{raw:?} 必须被拒，却解析成 {:?}", v),
+                Err(e) => e,
+            };
+            assert!(
+                e.starts_with("bad_args:"),
+                "{raw:?} 的错误须以 bad_args: 开头，实际: {e}"
+            );
+            assert!(
+                e.contains(needle),
+                "{raw:?} 的文案须含 {needle:?}（说清为什么被拒），实际: {e}"
+            );
+            // 必须点名环境变量：否则用户不知道是哪个变量在拦他
+            assert!(
+                e.contains(BAR_ROWS_LIMIT_ENV),
+                "{raw:?} 的文案须点名变量名，实际: {e}"
+            );
+        }
+        // 纯空白 = 空值同款（不是"未设置"）
+        assert!(
+            parse_bar_rows_limit(Some("   ")).is_err(),
+            "纯空白须按空值拒"
+        );
+        // 超硬上限：文案必须点名"硬上限"与那个数（不静默夹到上限）
+        let e = parse_bar_rows_limit(Some("100000001")).expect_err("超硬上限必须被拒");
+        assert!(
+            e.contains(&BAR_ROWS_LIMIT_MAX.to_string()),
+            "须点名硬上限值: {e}"
+        );
+        assert!(e.contains("硬上限"), "须说明是硬上限: {e}");
+        // u64 溢出（32 位数字）—— 不能被当成 0 或静默截断
+        let e = parse_bar_rows_limit(Some("99999999999999999999999999999999999999"))
+            .expect_err("溢出 u64 必须被拒");
+        assert!(e.starts_with("bad_args:"), "溢出也要 bad_args，实际: {e}");
+    }
+
+    /// `Bar` 的**布局钉子**：`BAR_ROWS_LIMIT_MAX` 的换算是按 160 B/行 算出来的 ——
+    /// 谁给 `Bar` 加字段/换类型，这条先红，逼他重算上限（否则"上限"就成了编的数）。
+    #[test]
+    fn bar_layout_is_pinned() {
+        use std::mem::size_of;
+        assert_eq!(size_of::<String>(), 24, "String 布局变了，换算要重做");
+        assert_eq!(
+            size_of::<Option<f64>>(),
+            16,
+            "Option<f64> 布局变了，换算要重做"
+        );
+        assert_eq!(
+            size_of::<Bar>(),
+            160,
+            "Bar 布局变了 ⇒ BAR_ROWS_LIMIT_MAX 的 250 B/行 换算失效，请重算并改注释"
+        );
+        // 2 个 String 的堆分配（10 字节内容按 16~32 B 取整）⇒ 计入后约 200~280 B/行
+        assert_eq!(BAR_ROWS_LIMIT_MAX, 100_000_000);
+        assert_eq!(BAR_ROWS_LIMIT_ENV, "ADATA_BAR_ROWS_LIMIT");
     }
 }
