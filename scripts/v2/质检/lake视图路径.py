@@ -118,32 +118,42 @@ def self_test() -> list:
             errs.append("自检失败：" + name + " 期望" + ("红" if want_bad else "绿")
                         + "，实得" + ("红" if got else "绿"))
 
-    # ---- 端到端：临时 lake catalog + 一个指向 F: 的视图 → scan() 必须报出 ----
+    # ---- 端到端：临时 lake catalog + 一个指向**本仓外**的视图 → scan() 必须报出 ----
     import shutil
     import tempfile
     tmp = Path(tempfile.mkdtemp(prefix="lakeview_selftest_"))
+    # 🔴 2026-10-24 修：夹具原来硬编码 `F:/A-data/parquet_v2/adj_factor/*.parquet`（v1 遗留路径）。
+    #    F 盘那目录已不存在 ⇒ DuckDB 在 `CREATE VIEW` 时 binder 就抛
+    #    `IOException: No files found that match the pattern "F:/A-data/..."` ⇒ 整条端到端自检崩，
+    #    门禁判红 —— 而判据本体（扫描 SQL 文本里的仓外路径）**根本没跑**。
+    #    修法：在**盘外目录真造一个 parquet** 再建视图，判据语义不变（仍是"本仓外路径"），
+    #    但不再依赖任何外部盘/旧目录的偶然存在。`C:/` 显式指定，避免 TEMP 被指到仓内。
+    tmp_out = Path(tempfile.mkdtemp(prefix="lakeview_outside_", dir="C:/"))
     key = "__selftest__"
     try:
         import duckdb
         cat = tmp / "catalog.db"
         dat = tmp / "data"
         dat.mkdir()
+        probe = tmp_out / "outside_probe.parquet"
         con = duckdb.connect()
         con.execute("LOAD ducklake")
         con.execute("LOAD sqlite")
         con.execute(f"ATTACH 'ducklake:sqlite:{cat.as_posix()}' AS t (DATA_PATH '{dat.as_posix()}')")
+        con.execute(f"COPY (SELECT 1 AS a) TO '{probe.as_posix()}' (FORMAT PARQUET)")
         con.execute("CREATE VIEW t.bad_view AS "
-                    "SELECT * FROM read_parquet('F:/A-data/parquet_v2/adj_factor/*.parquet')")
+                    f"SELECT * FROM read_parquet('{probe.as_posix()}')")
         con.close()
         LAKES[key] = Lake(key, cat, dat, "t", None)
         issues, _detail = scan()
         if not any("本仓外路径" in i for i in issues):
-            errs.append("自检失败：端到端——临时 catalog 里的 F: 视图未被 scan() 报出")
+            errs.append("自检失败：端到端——临时 catalog 里的仓外视图未被 scan() 报出")
     except Exception as e:  # noqa: BLE001
         errs.append(f"自检失败：端到端异常 {type(e).__name__}: {e}")
     finally:
         LAKES.pop(key, None)
         shutil.rmtree(tmp, ignore_errors=True)
+        shutil.rmtree(tmp_out, ignore_errors=True)
     return errs
 
 
