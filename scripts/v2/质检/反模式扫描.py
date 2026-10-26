@@ -23,6 +23,12 @@ r"""反模式扫描：把「文档里反复警告、却没人守」的写库/查
     R1 命中登记表之外的禁用写法 ⇒ FAIL（点名 文件:行 + 该行）
     R2 登记表里的条目**已扫不到** ⇒ WARN（提示收紧/删掉 —— 否则白名单会长成遮羞布）
     R3 分母：已扫 N 个源文件 / 命中 K 处（其中已登记 M）
+    R4 登记项**必须绑内容指纹**（`sha12` 是那一行的真实 sha256 前 12 位）：
+       写 `"*"` / 空 ⇒ **FAIL**（DEF-20261026-33）。原因：`"*"` 只绑 `(rel, kind)`、
+       任何内容都放行 ⇒ 棘轮失效（实测 2026-10-26：5 条 `"*"` 让 3 个文件成为免检区，
+       改回 `executemany` 也 PASS）。**这条判据自身不许有"恒真分支"**。
+    R5 同一 `(rel, kind, sha12)` 的命中**条数**不得超过登记的 `n`（缺省 1）
+       —— 否则"照抄一行已豁免的代码"就是零成本绕过。
 
 ⚠️ **不当判据的那两条**（避免假红）：
   · `count(*) AS rows` 是**合法**的（`元数据清洗.py:90` 在用）：只认**没有 `AS`** 的 `count(*) rows`；
@@ -53,7 +59,10 @@ for _s in (sys.stdout, sys.stderr):
         pass
 
 COMMAND = "反模式扫描"
-ROOT = Path(r"E:\A-data")
+#: 🔴 仓根走**单一来源**（DEF-20261026-38）：本文件原写 `Path(r"E:\A-data")` ——
+#: 换盘/异机恢复（恢复演练、容器）时字面量会指到别处，而"读到别的树"这种失败是静默的。
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from 路径 import ROOT  # noqa: E402 —— scripts\v2\路径.py 是唯一正本
 SCAN_DIRS = ["scripts/v2", "scripts/md_tools/src", "apps/strategy", "apps/live", "crates"]
 SKIP_DIRS = {"__pycache__", "target", ".git", "node_modules", "fixtures"}
 EXTS = {".py", ".rs", ".sql"}
@@ -151,18 +160,31 @@ def auth_anchor_ok(ctx: str, known: tuple[set[str], set[str]] | None = None) -> 
         return True
     return bool(AUTH_DATE_RX.search(ctx))
 
-#: 棘轮登记表：{rel, sha12, kind, reason}。**新增即红**；扫不到 ⇒ WARN 可收紧。
+#: 棘轮登记表：{rel, sha12, kind, reason[, n]}。**新增即红**；扫不到 ⇒ WARN 可收紧。
+#:
+#: 🔴 **2026-10-26 修（DEF-20261026-33）：`sha12` 一律绑**内容指纹**，不许写 `"*"`。**
+#: 事故形态：原表 5 条 `sha12: "*"`（只绑 rel+kind），`judge()` 里 `a["sha12"] == "*"` 恒真、
+#: stale 检查对 `"*"` 永跳过 ⇒ 那 3 个文件是**免检区**：把 `executemany` 改回去也 PASS，
+#: 而 `n_hits=7/n_registered=7` 这份"7/7 已登记"的读数看着像覆盖率。
+#: 现口径：`sha12` = **该命中行 strip 后的 sha256 前 12 位**（与 `scan()` 算的 `hits[*].sha12`
+#: 同一函数 `_sha12`）⇒ 那行代码一改，豁免立刻失效、扫描立刻红，逼人来复核。
+#: 代价是正当修改后要更新指纹 —— 那正是棘轮该有的成本（改豁免必须同时写 `reason`）。
+#: `n` = 该 `(rel, kind, sha12)` 允许出现的**条数**（缺省 1，见 R5）。
 ALLOW: list[dict] = [
     # 自检夹具里的"内存库/临时表"用法：DuckLake 的性能与静默失败风险都不适用。
-    {"rel": "scripts/v2/落地/加密日更.py", "sha12": "*", "kind": "executemany",
+    {"rel": "scripts/v2/落地/加密日更.py", "sha12": "4bd6a6b33266", "kind": "executemany",
      "reason": "自检用 mock 连接 `_mc`（内存库），非产线写路径"},
-    {"rel": "scripts/v2/质检/加密质检.py", "sha12": "*", "kind": "executemany",
-     "reason": "自检/夹具用 in-memory 连接 `_c`，非产线写路径"},
-    {"rel": "scripts/v2/落地/ETF日更.py", "sha12": "*", "kind": "executemany",
+    {"rel": "scripts/v2/质检/加密质检.py", "sha12": "ebb64b415cbb", "kind": "executemany",
+     "reason": "自检/夹具用 in-memory 连接 `_c`，非产线写路径（funding 2 列）"},
+    {"rel": "scripts/v2/质检/加密质检.py", "sha12": "4ca898c57ba0", "kind": "executemany",
+     "reason": "自检/夹具用 in-memory 连接 `_c`，非产线写路径（kline 3 列）"},
+    {"rel": "scripts/v2/质检/加密质检.py", "sha12": "dadaf6f0c100", "kind": "executemany",
+     "reason": "自检/夹具用 in-memory 连接 `_c`，非产线写路径（funding 4 列）"},
+    {"rel": "scripts/v2/落地/ETF日更.py", "sha12": "c0d820a71f30", "kind": "executemany",
      "reason": "写 `CREATE OR REPLACE TEMP TABLE ev`（临时表，非 DuckLake）"},
-    {"rel": "scripts/v2/质检/落地回归.py", "sha12": "*", "kind": "executemany",
+    {"rel": "scripts/v2/质检/落地回归.py", "sha12": "9cd602a98d59", "kind": "executemany",
      "reason": "离线回归夹具：往 `duckdb.connect()` 的**内存库**灌 import_log 造场景"},
-    {"rel": "apps/strategy/tests/test_reports.py", "sha12": "*", "kind": "executemany",
+    {"rel": "apps/strategy/tests/test_reports.py", "sha12": "692da9684cd3", "kind": "executemany",
      "reason": "单测夹具：内存库造 parquet 输入（20 行级），非产线写路径"},
 ]
 
@@ -213,12 +235,20 @@ def _skip_spans(p: Path, text: str) -> list[tuple[int, int]]:
     return spans
 
 
-def scan() -> dict:
+def scan(root: Path | None = None, dirs: list[str] | None = None) -> dict:
+    """扫 `SCAN_DIRS` 下的 `.py/.rs/.sql`，返回 `{n_files, hits}`。
+
+    `root` / `dirs` 可注入（缺省 = 本仓 / `SCAN_DIRS`）—— `--self-test` 的端到端用例
+    在**临时目录**里造夹具真跑，不去动任何在役文件（DEF-20261026-33 回归要求
+    "在豁免文件里加一处 executemany ⇒ 判红"，而那份文件不归本判据改）。
+    """
+    root = ROOT if root is None else root
+    dirs = SCAN_DIRS if dirs is None else dirs
     hits: list[dict] = []
     n_files = 0
     _KNOWN = _known_ids()          # 存在性可核：台账/缺陷单只读一次
-    for d in SCAN_DIRS:
-        base = ROOT / d
+    for d in dirs:
+        base = root / d
         if not base.is_dir():
             continue
         for p in sorted(base.rglob("*")):
@@ -229,7 +259,7 @@ def scan() -> dict:
                 text = p.read_text(encoding="utf-8-sig", errors="replace")
             except OSError:
                 continue
-            rel = str(p.relative_to(ROOT)).replace("\\", "/")
+            rel = str(p.relative_to(root)).replace("\\", "/")
             if rel in EXCLUDE_FILES:
                 continue
             skips = _skip_spans(p, text)
@@ -284,12 +314,32 @@ def auth_claims(text: str, skips: list[tuple[int, int]] | None = None,
 
 
 def judge(facts: dict, allow: list[dict] | None = None) -> dict:
+    """把扫描事实判成 PASS/WARN/FAIL（**纯函数**：`--self-test` 直接喂合成事实）。
+
+    🔴 DEF-20261026-33：**没有"恒真分支"** ——
+      · `sha12` 必须是内容指纹（`"*"`/空 ⇒ 登记项自己判红，见 R4）；
+      · 命中数与登记 `n` 对齐（超了 ⇒ 红，见 R5）；
+      · 扫不到的登记项 ⇒ WARN（棘轮要能收紧）。
+    """
     allow = ALLOW if allow is None else allow
+
+    fails: list[str] = []
+    warns: list[str] = []
+
+    # ── R4：登记项必须绑内容指纹（`"*"` = 只绑 rel+kind = 免检区）──────────────────
+    wild = [a for a in allow if str(a.get("sha12") or "").strip() in ("", "*")]
+    for a in wild[:10]:
+        fails.append(
+            f"ALLOW 条目未绑内容指纹 {a.get('rel')} [{a.get('kind')}] "
+            f"sha12={a.get('sha12')!r} —— `\"*\"` 只绑 (rel,kind)、任何内容都放行 ⇒ 棘轮失效"
+            f"（DEF-20261026-33）；填该命中行的 sha12（`--json` 的 hits[*].sha12）")
+    if len(wild) > 10:
+        fails.append(f"… 另有 {len(wild) - 10} 条 ALLOW 未绑内容指纹")
+
     def _allowed(h):
         return any(a["rel"] == h["rel"] and a["kind"] == h["kind"]
-                   and (a["sha12"] == "*" or a["sha12"] == h["sha12"]) for a in allow)
+                   and a["sha12"] == h["sha12"] for a in allow)
 
-    fails, warns = [], []
     registered, unreg = 0, []
     for h in facts.get("hits", []):
         if _allowed(h):
@@ -301,11 +351,34 @@ def judge(facts: dict, allow: list[dict] | None = None) -> dict:
         fails.append(f"{h['rel']}:{h['line']} [{h['kind']}] {desc.get(h['kind'], '')} —— {h['src']}")
     if len(unreg) > 10:
         fails.append(f"… 另有 {len(unreg) - 10} 处未登记命中（见 --json）")
-    hit_keys = {(h["rel"], h["kind"], h["sha12"]) for h in facts.get("hits", [])}
-    stale = [a for a in allow
-             if a["sha12"] != "*" and (a["rel"], a["kind"], a["sha12"]) not in hit_keys]
+
+    # ── R5：条数棘轮 —— "照抄一行已豁免的代码"不能零成本绕过 ──────────────────────
+    key_counts: dict[tuple, int] = {}
+    for h in facts.get("hits", []):
+        k = (h["rel"], h["kind"], h["sha12"])
+        key_counts[k] = key_counts.get(k, 0) + 1
+    allowed_n: dict[tuple, int] = {}
+    for a in allow:
+        k = (a["rel"], a["kind"], a["sha12"])
+        allowed_n[k] = allowed_n.get(k, 0) + int(a.get("n") or 1)
+    for k, cnt in sorted(key_counts.items()):
+        cap = allowed_n.get(k)
+        if cap is not None and cnt > cap:
+            fails.append(
+                f"{k[0]} [{k[1]}] 同一行内容命中 {cnt} 处 > 登记 {cap} 处 —— "
+                f"新增的那处要单独说明（加 ALLOW 条目并写 reason，或改掉）")
+
+    # ── R2：扫不到的登记项 ⇒ WARN（棘轮要能收紧；`"*"` 不再豁免这条）──────────────
+    hit_keys = set(key_counts)
+    stale = [a for a in allow if (a["rel"], a["kind"], a["sha12"]) not in hit_keys]
     if stale:
         warns.append(f"ALLOW 里 {len(stale)} 条已扫不到（可收紧）：{[a['rel'] for a in stale][:4]}")
+    # 条数变少也提示收紧（命中数 < 登记 n ⇒ 有人删掉了）
+    for k, cap in sorted(allowed_n.items()):
+        cnt = key_counts.get(k, 0)
+        if 0 < cnt < cap:
+            warns.append(f"{k[0]} [{k[1]}] 命中 {cnt} 处 < 登记 {cap} 处（可把 n 收紧到 {cnt}）")
+
     verdict = "FAIL" if fails else ("WARN" if warns else "PASS")
     return {"verdict": verdict, "fails": fails, "warns": warns,
             "n_files": facts.get("n_files", 0), "n_hits": len(facts.get("hits", [])),
@@ -313,7 +386,7 @@ def judge(facts: dict, allow: list[dict] | None = None) -> dict:
 
 
 def _self_test() -> int:
-    """判据自证：**7 例**（纯函数喂合成事实 + 规则自身的正反例）。"""
+    """判据自证：**21 例**（纯函数喂合成事实 + 规则自身正反例 + 棘轮能红的 6 条负例 + 端到端 3 例）。"""
     checks: list[tuple[str, bool, str]] = []
 
     def chk(name, ok, detail=""):
@@ -346,9 +419,33 @@ def _self_test() -> int:
     chk("② 未登记的 executemany ⇒ FAIL 且点名",
         j["verdict"] == "FAIL" and "x.py:1" in j["fails"][0], j["fails"][:1])
 
+    _sha = _sha12("con.executemany(...)")
+    j = judge({"n_files": 1, "hits": [hit("con.executemany(...)")]},
+              [{"rel": "x.py", "kind": "executemany", "sha12": _sha, "reason": "夹具"}])
+    chk("③ 登记过（内容指纹对得上，内存库夹具）⇒ PASS",
+        j["verdict"] == "PASS" and j["n_registered"] == 1, j["verdict"])
+
+    # ── 🔴 DEF-20261026-33：棘轮必须绑内容，以下四条是它的"能红"证明 ──────────────
     j = judge({"n_files": 1, "hits": [hit("con.executemany(...)")]},
               [{"rel": "x.py", "kind": "executemany", "sha12": "*", "reason": "夹具"}])
-    chk("③ 登记过（内存库夹具）⇒ PASS", j["verdict"] == "PASS" and j["n_registered"] == 1, j["verdict"])
+    chk("③b `sha12: \"*\"` 的豁免 ⇒ **FAIL**（只绑 rel+kind = 免检区，R4）",
+        j["verdict"] == "FAIL" and "未绑内容指纹" in j["fails"][0], j["fails"][:1])
+
+    j = judge({"n_files": 1, "hits": [hit("con.executemany(\"INSERT INTO t VALUES (?)\", rows)")]},
+              [{"rel": "x.py", "kind": "executemany", "sha12": _sha, "reason": "夹具"}])
+    chk("③c 内容改了（sha12 不再匹配）⇒ **FAIL**（棘轮：改回反模式必须被抓）",
+        j["verdict"] == "FAIL" and j["n_registered"] == 0, j["fails"][:1])
+
+    _h = hit("con.executemany(...)", line=1)
+    j = judge({"n_files": 1, "hits": [_h, dict(_h, line=9)]},
+              [{"rel": "x.py", "kind": "executemany", "sha12": _sha, "reason": "夹具"}])
+    chk("③d 同内容**第二处**超出登记 n=1 ⇒ **FAIL**（照抄已豁免代码不能零成本绕过，R5）",
+        j["verdict"] == "FAIL" and "命中 2 处" in j["fails"][0], j["fails"][:1])
+
+    j = judge({"n_files": 1, "hits": []},
+              [{"rel": "x.py", "kind": "executemany", "sha12": _sha, "reason": "夹具"}])
+    chk("③e 登记项已扫不到 ⇒ WARN（可收紧，不当通过也不当失败）",
+        j["verdict"] == "WARN" and j["n_registered"] == 0, j["warns"][:1])
 
     # 规则本身的真假两向（防止正则写反）
     rx = dict((k, r) for k, r, _ in RULES)
@@ -364,6 +461,38 @@ def _self_test() -> int:
         bool(rx["date_param"].search("where d = DATE ?"))
         and not rx["date_param"].search("where d = CAST(? AS DATE)"), "")
 
+    # ── ⑧ 端到端（临时目录造夹具**真跑** `scan()`）：DEF-20261026-33 的验收回归 ──────
+    # 验收原文："在豁免文件里加一处 executemany ⇒ 扫描 rc=1"。那 5 个豁免文件不归本判据改，
+    # 所以在**同构的临时目录**里造一份豁免文件的副本真跑：这测的是 scan→judge 整条路径
+    # （含 rel 归一、_sha12 绑定），不是再造一个纯函数例。
+    import shutil as _sh
+    import sys as _sys
+    _sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from 路径 import tempdir as _tempdir                      # noqa: E402 —— 钉住临时根
+    _td = Path(_tempdir("反模式扫描_selftest"))
+    try:
+        _rel = "scripts/v2/落地/加密日更.py"                   # 真表里的第一条豁免
+        _f = _td / _rel
+        _f.parent.mkdir(parents=True, exist_ok=True)
+        _line = '_mc.executemany("INSERT INTO funding VALUES (?, ?, ?)", _r)'
+        _f.write_text(_line + "\n", encoding="utf-8")
+        _j1 = judge(scan(_td, ["scripts/v2"]),
+                    [a for a in ALLOW if a["rel"] == _rel])   # 只留这条 ⇒ 别让"其余 6 条扫不到"变 WARN
+        _f.write_text(_line + "\n" + _line.replace("_r)", "_r2)") + "\n", encoding="utf-8")
+        _j2 = judge(scan(_td, ["scripts/v2"]))
+        _f.write_text(_line + "\n" + "_c.executemany(\"INSERT INTO kline VALUES (?,?,?)\", _k)\n",
+                      encoding="utf-8")
+        _j3 = judge(scan(_td, ["scripts/v2"]))
+        chk("⑧ 端到端：豁免文件原样 ⇒ PASS", _j1["verdict"] == "PASS" and _j1["n_registered"] == 1,
+            (_j1["verdict"], _j1["fails"][:1]))
+        chk("⑧b 端到端：同文件**加一处** executemany ⇒ FAIL（验收原文的回归）",
+            _j2["verdict"] == "FAIL", (_j2["verdict"], _j2["fails"][:1]))
+        chk("⑧c 端到端：换成**另一种**写法 ⇒ 未登记即 FAIL",
+            _j3["verdict"] == "FAIL" and _j3["n_registered"] == 1,
+            (_j3["verdict"], _j3["fails"][:1]))
+    finally:
+        _sh.rmtree(_td, ignore_errors=True)
+
     ok = 0
     print(f"【{COMMAND} 自检】{len(checks)} 例")
     for name, passed, detail in checks:
@@ -376,7 +505,7 @@ def _self_test() -> int:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=COMMAND)
     ap.add_argument("--json", action="store_true", help="envelope schema=1")
-    ap.add_argument("--self-test", action="store_true", help="判据自证（7 例）")
+    ap.add_argument("--self-test", action="store_true", help="判据自证（21 例）")
     try:
         a = ap.parse_args(argv)
     except SystemExit as e:

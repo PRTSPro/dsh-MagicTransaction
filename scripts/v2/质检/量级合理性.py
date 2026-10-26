@@ -256,8 +256,22 @@ KNOWN: dict[str, str] = {
                      "历史 09-21~10-09 的 BJ 分钟数据本机取不到 ⇒ 已登记为已知缺口，待接 BJ 源后消除",
 }
 
+#: 🔴 例外**复核日**（DEF-20261026-27，「登记例外但带复核日」）：键同 `KNOWN`。
+#: 到期 ⇒ **不再降级**（判据照旧 FAIL），逼一次复核。没有这一列，"永久豁免、永不报警"
+#: 就是这张表天然会长成的样子（缺陷单原话）。
+#: `KNOWN_REVIEW` 里没有的键 ⇒ 视为**未带复核日** ⇒ 不降级（fail-closed，不给"忘写就永久静音"留口子）。
+KNOWN_REVIEW: dict[str, str] = {
+    "M3:2026-09-21": "2026-11-22",      # 与 `_state\判据\已知异常.json` 的 KE-004「复查触发」同日
+}
+
 #: 老板可签字的例外台账（状态 accepted/known 才生效）—— 见 `_ledger_known()`。
 LEDGER = Path(r"E:\A-data\_state\判据\已知异常.json")
+
+
+def _norm_day(v) -> str:
+    """复核日归一成 `YYYYMMDD`（台账里人写 `2026-11-22`，判据里比 `20261122`）。"""
+    s = str(v or "").strip().replace("-", "").replace("/", "")[:8]
+    return s if len(s) == 8 and s.isdigit() else ""
 
 
 def _ledger_known() -> dict:
@@ -278,14 +292,30 @@ def _ledger_known() -> dict:
         if str(it.get("状态", "")).lower() not in ("accepted", "known"):
             continue
         jid = str(it.get("判据id", "")).strip()
+        # 复核日：显式 `复查日` 优先；否则从 `复查触发` 自由文本里抠第一个日期
+        # （KE-004 写的是「每 30 天复查一次（下次 2026-11-22）」—— 抠不出 ⇒ 空 ⇒ 不降级）
+        rv = _norm_day(it.get("复查日"))
+        if not rv:
+            import re as _re
+            m = _re.search(r"(20\d{2})[-/年]?(\d{2})[-/月]?(\d{2})", str(it.get("复查触发", "")))
+            if m:
+                rv = "".join(m.groups())
         for k in (it.get("命中键") or []):
             if jid and k:
-                out[f"{jid}:{k}"] = f"[台账 {it.get('id', '?')}] " + str(it.get("定性", ""))[:140]
+                out[f"{jid}:{k}"] = (f"[台账 {it.get('id', '?')}] " + str(it.get("定性", ""))[:140], rv)
     return out
 
 
 def _known_all() -> dict:
-    return {**KNOWN, **_ledger_known()}
+    """合并：脚本内 `KNOWN`（理由 + `KNOWN_REVIEW` 复核日）∪ 台账（PAIR 形式）。
+
+    统一成 `{键: (理由, 复核日YYYYMMDD|"")}`；`复核日` 为空 = **未带复核日 ⇒ 不降级**。
+    """
+    m: dict = {}
+    for k, why in KNOWN.items():
+        m[k] = (why, _norm_day(KNOWN_REVIEW.get(k, "")))
+    m.update(_ledger_known())
+    return m
 
 
 def _apply_known(judges: list) -> list:
@@ -297,24 +327,50 @@ def _apply_known(judges: list) -> list:
     """
     for j in judges:
         pref = str(j["id"]) + ":"
-        kn = _known_all()                      # 脚本内 KNOWN + 台账已签字例外
+        kn = _known_all()                      # 脚本内 KNOWN（含复核日）+ 台账已签字例外
         keys = [k for k in kn if k.startswith(pref)]
         hit = [str(k) for k in (j.get("hit_keys") or [])]
         matched = [k for k in keys if any(k.split(":", 1)[1] == h for h in hit)]
         rest = [h for h in hit if not any(k.split(":", 1)[1] == h for k in keys)]
         if not matched:
             continue
-        j["known"] = [{"key": k, "why": kn[k], "hit": k.split(":", 1)[1]} for k in matched]
+        # 🔴 2026-10-26（DEF-20261026-27）：**复核日**制 —— 到期 ⇒ 不降级（保持 FAIL）。
+        # 没有这一档，"登记例外"天然会长成"永久豁免、永不报警"；缺陷单要求的正是
+        # 「例外可以登记，但必须带复核日、到期重新变红」。
+        # ⚠️ 事件型复核（`复查触发` 写的是"接上新源后重评"这类条件，抠不出日期）不算违规，
+        # 但要在 why 里显式标出来 —— 它和"有日期且没过期"长得不一样。
+        import time as _time
+        today = _time.strftime("%Y%m%d")
+        expired, noreview = [], []
+        for k in matched:
+            _why, _rv = kn[k]
+            if not _rv:
+                noreview.append(k)
+            elif _rv < today:
+                expired.append((k, _rv))
+        j["known"] = [{"key": k, "why": kn[k][0], "review": kn[k][1], "hit": k.split(":", 1)[1]}
+                      for k in matched]
+        notes = []
         if rest:
-            j["why"] += ("｜⚠ 已登记例外 " + str(len(matched)) + " 条；**另有未登记命中** "
-                         + str(rest[:5]) + " ⇒ 仍判 FAIL")
+            notes.append("**另有未登记命中** " + str(rest[:5]))
+        if expired:
+            notes.append("**登记已过期（复核日已过）** "
+                         + "、".join(f"{k.split(':', 1)[1]}@{d}" for k, d in expired[:5]))
+        if notes:
+            # 不降级：保持 FAIL（这一档是 **变严**，不是放宽）
+            j["why"] += (f"｜⚠ 命中 {len(matched)} 条例外登记，但 " + "；".join(notes)
+                         + " ⇒ 仍判 FAIL")
         else:
             j["level"] = "WARN"
             _seen = []
-            for k in matched:                       # 同一台账条目可能命中多天 ⇒ 理由去重
-                if kn[k] not in _seen:
-                    _seen.append(kn[k])
-            j["why"] += "｜⚠ 全部命中均已登记例外（" + "；".join(_seen) + "）"
+            for k in matched:                        # 同一台账条目可能命中多天 ⇒ 理由去重
+                if kn[k][0] not in _seen:
+                    _seen.append(kn[k][0])
+            _dates = sorted({kn[k][1] for k in matched if kn[k][1]})
+            j["why"] += ("｜⚠ 全部命中均已登记例外（"
+                         + (f"复核日 {'、'.join(_dates)}" if _dates else
+                            f"**事件型复核、无日期** {len(noreview)} 条")
+                         + "）：" + "；".join(_seen) + "）")
     return judges
 
 
@@ -358,6 +414,33 @@ def _self_test() -> int:
                         "examples": [], "why": ""}])
     chk("只有新异常（无登记）⇒ FAIL 且不标 known",
         _jn[0]["level"] == "FAIL" and "known" not in _jn[0], _jn[0].get("known"))
+    # 🔴 DEF-20261026-27：例外**必须带复核日**，到期重新变红（"永久豁免、永不报警"是病）
+    _saved_rv = dict(KNOWN_REVIEW)
+    try:
+        KNOWN_REVIEW["M3:2026-09-21"] = "2020-01-01"          # 造一个**已过期**的复核日
+        _je = _apply_known([{"id": "M3", "level": "FAIL", "hit_keys": ["2026-09-21"],
+                            "examples": [], "why": ""}])
+        chk("🔴 复核日已过 ⇒ **不降级**（保持 FAIL 并写「登记已过期」）",
+            _je[0]["level"] == "FAIL" and "登记已过期" in _je[0]["why"],
+            (_je[0]["level"], _je[0]["why"][:80]))
+        KNOWN_REVIEW["M3:2026-09-21"] = "2099-01-01"          # 未过期 ⇒ 照旧降 WARN
+        _jv = _apply_known([{"id": "M3", "level": "FAIL", "hit_keys": ["2026-09-21"],
+                            "examples": [], "why": ""}])
+        chk("复核日未过 ⇒ 降 WARN 且 why 里带出复核日（可追溯）",
+            _jv[0]["level"] == "WARN" and "2099" in _jv[0]["why"],
+            (_jv[0]["level"], _jv[0]["why"][:80]))
+        KNOWN_REVIEW.pop("M3:2026-09-21", None)               # 事件型复核：无日期
+        _jw = _apply_known([{"id": "M3", "level": "FAIL", "hit_keys": ["2026-09-21"],
+                            "examples": [], "why": ""}])
+        chk("无复核日（事件型）⇒ 仍降 WARN，但 why 明确标「事件型复核、无日期」（不许装成有日期）",
+            _jw[0]["level"] == "WARN" and "事件型复核" in _jw[0]["why"],
+            (_jw[0]["level"], _jw[0]["why"][:80]))
+    finally:
+        KNOWN_REVIEW.clear()
+        KNOWN_REVIEW.update(_saved_rv)
+    chk("生产口径：M3 的例外**确实**配了复核日（未配 = 永久静音，本项当场红）",
+        _norm_day(KNOWN_REVIEW.get("M3:2026-09-21", "")) != "",
+        KNOWN_REVIEW.get("M3:2026-09-21"))
     # L6-04：块级单边 ×100 在全窗占比 <2% 时也须由**逐日**判据抓出
     _rows_m4 = [("X%d.SH" % i, "20261009", 1.0) for i in range(2000)]
     _rows_m4 += [("BAD%d.SH" % i, "20261010", 100.0) for i in range(30)]

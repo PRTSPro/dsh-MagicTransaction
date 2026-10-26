@@ -1,24 +1,40 @@
 """v2 健康检查:日更后跑一条命令,30 秒内给出全库健康结论
-检查项:磁盘/内存、数据新鲜度、坏文件、因子新鲜度、残留与重复拉取进程、
-垃圾体积(临时库/实验区/试跑区)、业务层状态。
+检查项:磁盘/内存、数据新鲜度(**外部锚 = 交易日历**)、坏文件、因子新鲜度、残留与重复拉取进程、
+垃圾体积(临时库/实验区/试跑区)、业务层状态、派生层水位、**分域水位(加密/公告,只读输入)**。
 输出:控制台报告 + _state 目录下 v2_health.json;--json 末尾输出 envelope schema=1
 用法: E:/A-data/.venv/Scripts/python.exe 健康检查.py [--json]
+
+🔴 2026-10-26（DEF-20261026-36）：本判据曾是**自指式假绿** —— 同一时段 crypto 落后 39h、
+公告账本 partial、北交所 347 只连续零行，它照样报 `HEALTHY / fails=[] / warns=[]`。
+根因不是阈值松，而是**基准自指**：`数据滞留` 拿事实层自身最新日当"该到哪天"、
+`派生最新日` 只跟同表 `1min` 行比、派生/因子之外的分域根本不在视野里。
+现口径（三条）：
+  ① **外部锚**：一切水位判据的基准 = 交易日历换算出"今天该到哪天"（见 `fact_expect`/`derive_expect`）；
+  ② **派生纳入判定**：`派生最新日` 不再只打印，落后外部锚 ≥2 开市日 ⇒ FAIL（1 个 ⇒ WARN）；
+  ③ **分域水位只读输入**：加密/公告只读各自水位（不重算、不替各域判档），停更至少 WARN。
+判定逻辑抽成**纯函数**（`anchor_day`/`fact_expect`/`derive_expect`/`assess_lag`/`assess_hours`），
+`_self_test()` 在主路径**无条件执行**（不是 `--self-test` 旗标 —— 门禁跑本脚本时不带旗标，
+带旗标的自检历史上从没被执行过，见 `质检\\自检覆盖.py` 的来由）。
 """
 _KNOWN_FLAGS = ('--json',)   # CLI 参数白名单（2026-09-30 审计 P0-2）
 
 import json
 import sys
 import time
+from datetime import date, datetime
 from pathlib import Path
 
 from _common import (V2, V2_GLOB, ADJ_DIR, STATE, duck, out,
                      scan_parquet_files, pullers_running, run_log)
+#: 🔴 仓根走**单一来源**（DEF-20261026-38）：本文件原写 8 处 `Path(r"E:\A-data\…")` ——
+#: 换盘/异机恢复时字面量会指到别处，而"读到别的树"是静默失败（历史上 E→D 迁库踩过两次）。
+from 路径 import ROOT  # noqa: E402 —— `_common` 已把 scripts\v2 放进 sys.path
 
 JUNK_DIRS = [
-    ("T0 迁移临时库", Path(r"E:\A-data\工作区\架构迁移_20260917\_T0临时库")),
-    ("试跑区 parquet_v2_test", Path(r"E:\A-data\parquet_v2_test")),
-    ("实验区(架构审视)", Path(r"E:\A-data\工作区\架构审视_20260917\实验区")),
-    ("溢写缓冲 _tmp", Path(r"E:\A-data\_tmp")),
+    ("T0 迁移临时库", ROOT / "工作区" / "架构迁移_20260917" / "_T0临时库"),
+    ("试跑区 parquet_v2_test", ROOT / "parquet_v2_test"),
+    ("实验区(架构审视)", ROOT / "工作区" / "架构审视_20260917" / "实验区"),
+    ("溢写缓冲 _tmp", ROOT / "_tmp"),
 ]
 
 
@@ -47,34 +63,237 @@ def fmt_gb(n):
 #: 同族已修三处（lake 视图 / 池 rule_sql / 策略 fin_sql），这是第四次。
 from 交易日历 import DEFAULT_PATH as CALENDAR  # noqa: E402
 
+#: 🔴 **外部锚的节奏常量（DEF-20261026-36，2026-10-26）**
+#:
+#: 判据不能自指：如果"该到哪天"由数据自己算出来，那么上游一停，基准跟着停，判据恒绿。
+#: 所以基准一律取**交易日历**（外部事实），再按各层自己的**更新节奏**换算成"今天该到哪天"：
+#:   · 事实层 ingest 每天 **17:00** 跑（`.agents\docs\日更编排.md` §调度表）⇒
+#:     `FACT_READY_HOUR`(20) 之后，**今天**这个开市日的数据必须已在事实层；20 点前不要求
+#:     （当日还没拉，要求了就是跨整点假红）。
+#:   · 业务层由 `derive` **次日 01:30** 建 ⇒ `DERIVE_READY_HOUR`(4) 之后才要求**上一**开市日
+#:     的 biz；04 点前只要求再前一个（derive 可能还在跑 —— 02:10 的每日质检正好落在这个窗口）。
+#:   · 加密入库是 **23:00 一次性**（老板 2026-10-20 令）⇒ 库里天然落后 ≤1 天 = 24h，
+#:     容差取 **26h**，与 `质检\加密质检.py::LAG_LIMIT_FOLLOW_DAILY` 同值（两处口径不许各写一份）。
+#: 三个时刻都留了余量：宁可"少报一小时"，也不要跨整点假红 —— 假红会训练人忽略告警。
+FACT_READY_HOUR = 20
+DERIVE_READY_HOUR = 4
+CRYPTO_LAG_LIMIT_H = 26.0
 
-def _trading_day_lag(last: "date"):
-    """`(滞后交易日数, 基准日)`；基准 = ≤今天 的最后一个开市日。
+#: 派生频率（`biz.import_log` 的 freq 取值）—— 判定用的固定集合
+DERIVED_FREQS = ("5min", "15min", "30min", "1day")
 
-    日历不可读/无覆盖 ⇒ `(None, None)`（调用方退回日历天口径并写明日历不可读）。
+
+def _open_days(path=None):
+    """交易日历里的**开市日**（升序去重）；读不到 ⇒ `None`。
+
+    `None` 的语义是"**没有外部锚**" —— 调用方必须显式降级并写明日历不可读，
+    绝不许静默当成"没滞后"（那正是 DEF-20261026-36 的形态）。
     """
     try:
         import csv
-        from datetime import date as _date
-        today = _date.today()
+        p = path or CALENDAR
         days = []
-        with open(CALENDAR, encoding="utf-8-sig", newline="") as fh:
+        with open(p, encoding="utf-8-sig", newline="") as fh:
             for r in csv.DictReader(fh):
                 if r.get("is_open") == "1" and r.get("cal_date"):
                     s = r["cal_date"]
-                    days.append(_date(int(s[:4]), int(s[4:6]), int(s[6:8])))
-        past = [x for x in days if x <= today]
-        if not past:
-            return None, None
-        expected = max(past)
-        return sum(1 for x in days if last < x <= expected), expected
-    except Exception:                                    # noqa: BLE001
-        return None, None
+                    days.append(date(int(s[:4]), int(s[4:6]), int(s[6:8])))
+        return sorted(set(days)) or None
+    except Exception:                                    # noqa: BLE001 —— 不可读就返回 None
+        return None
+
+
+def _as_date(v):
+    """把 `'YYYY-MM-DD'` / `'YYYYMMDD'` / `date` / `datetime` 统一成 `date`。
+
+    判据里这三种口径**同时存在**（事实层 parquet 给 `datetime`、`biz.import_log` 给
+    `'YYYY-MM-DD'`、`ann_master` 给 `'YYYYMMDD'`）—— 各写一份转换就是下一处漂移。
+    """
+    if v is None:
+        return None
+    if isinstance(v, datetime):
+        return v.date()
+    if isinstance(v, date):
+        return v
+    s = str(v).strip()
+    try:
+        if len(s) >= 8 and s[:8].isdigit():
+            return date(int(s[:4]), int(s[4:6]), int(s[6:8]))
+        return date(int(s[:4]), int(s[5:7]), int(s[8:10]))
+    except (ValueError, IndexError):
+        return None
+
+
+def anchor_day(days, today):
+    """**外部锚** = 最后一个 ≤ `today` 的开市日（长假期间自动停在假期前最后一个开市日）。"""
+    past = [d for d in days if d <= today]
+    return max(past) if past else None
+
+
+def prev_open(days, d):
+    """`d` **之前**的最后一个开市日（不含 `d`）。"""
+    if d is None:
+        return None
+    prev = [x for x in days if x < d]
+    return max(prev) if prev else None
+
+
+def td_lag(days, latest, expect):
+    """`latest` 落后 `expect` 几个**开市日**（= 开市日落在 `(latest, expect]` 的个数）。
+
+    `latest >= expect`（数据超前/正好）⇒ 0。
+    """
+    if latest is None or expect is None:
+        return 0
+    return sum(1 for x in days if latest < x <= expect)
+
+
+def fact_expect(days, now):
+    """事实层"今天该到哪天"：过了 `FACT_READY_HOUR` ⇒ 锚；否则锚的前一个开市日。"""
+    a = anchor_day(days, now.date())
+    if a is None:
+        return None
+    return a if now.hour >= FACT_READY_HOUR else prev_open(days, a)
+
+
+def derive_expect(days, now):
+    """biz 层"今天该到哪天"：`derive` 次日 01:30 建库 ⇒ 过了 `DERIVE_READY_HOUR` 才要求上一开市日。"""
+    a = anchor_day(days, now.date())
+    p1 = prev_open(days, a)
+    if p1 is None:
+        return None
+    return p1 if now.hour >= DERIVE_READY_HOUR else prev_open(days, p1)
+
+
+def assess_lag(label, latest, expect, days, warn_at=1, fail_at=2):
+    """某层"最新日 vs 外部锚换算出的应到日" ⇒ `{verdict, line, msg}`（**纯函数**）。
+
+    口径：落后 0 个开市日 = OK；1 个 = WARN（差一天的常见形态：当日还没拉/derive 未跑完）；
+    ≥2 个 = FAIL（连续两个开市日没前进 = 真停更，不是节奏差）。
+    """
+    if latest is None or expect is None or days is None:
+        return {"verdict": "SKIP", "line": "无数据/无日历 ⇒ 未判（不当通过）", "msg": None}
+    lag = td_lag(days, latest, expect)
+    line = f"{latest}（应至 {expect}，落后 {lag} 个开市日）"
+    if lag >= fail_at:
+        return {"verdict": "FAIL", "line": line,
+                "msg": f"{label} 落后外部锚 {lag} 个开市日（最新 {latest}，应至 {expect}）"}
+    if lag >= warn_at:
+        return {"verdict": "WARN", "line": line,
+                "msg": f"{label} 落后外部锚 {lag} 个开市日（最新 {latest}，应至 {expect}）"}
+    return {"verdict": "OK", "line": line, "msg": None}
+
+
+def assess_hours(label, latest, now, limit_h):
+    """小时口径的水位判据（加密这类 7×24、无交易日历概念的域；**纯函数**）。"""
+    if latest is None:
+        return {"verdict": "SKIP", "line": "无数据 ⇒ 未判", "msg": None}
+    h = (now - latest).total_seconds() / 3600.0
+    line = f"{latest}（落后 {h:.1f}h，容差 {limit_h:.0f}h）"
+    if h > limit_h:
+        return {"verdict": "WARN", "line": line,
+                "msg": f"{label} 落后 {h:.1f}h > 容差 {limit_h:.0f}h（最新 {latest} UTC）"}
+    return {"verdict": "OK", "line": line, "msg": None}
+
+
+def _self_test(verbose: bool = False):
+    """判据自证（**纯函数喂合成日历/水位**，不碰库；返回失败清单，空 = 全过）。
+
+    为什么在主路径无条件执行（而不是 `--self-test` 旗标）：门禁跑本脚本时不带旗标，
+    而"带旗标却从没人跑"正是 `质检\自检覆盖.py` 记录过的复发 4 次的病。
+    成本 = 十几次列表运算，毫秒级。`verbose=True` 逐例打印（人工取证/排查用，主路径不带）。
+    """
+    fails = []
+    total = [0]
+
+    def chk(name, ok, detail=""):
+        total[0] += 1
+        if verbose:
+            print(("  ✓ " if ok else "  ✗ ") + name + (f"   [实际] {detail}" if detail else ""))
+        if not ok:
+            fails.append(f"{name}   [实际] {detail}")
+
+    # 合成日历：2026-10-19(一) ~ 10-23(五) + 10-26(一) + 10-27(二)
+    days = [date(2026, 10, d) for d in (19, 20, 21, 22, 23, 26, 27)]
+
+    # ① 外部锚：周日看上周五；开市日看当天
+    chk("① 外部锚 = 最后一个 ≤today 的开市日",
+        anchor_day(days, date(2026, 10, 25)) == date(2026, 10, 23)
+        and anchor_day(days, date(2026, 10, 26)) == date(2026, 10, 26),
+        (anchor_day(days, date(2026, 10, 25)), anchor_day(days, date(2026, 10, 26))))
+
+    # ② 健康：20 点后事实层=锚 ⇒ OK
+    r = assess_lag("事实层", date(2026, 10, 26), fact_expect(days, datetime(2026, 10, 26, 21, 0)), days)
+    chk("② 20 点后事实层=当日 ⇒ OK（不误伤）", r["verdict"] == "OK", r)
+
+    # ③ 🔴 负例：事实层**停更一天**（20 点后仍是上一开市日）⇒ 必须非健康
+    r = assess_lag("事实层", date(2026, 10, 23), fact_expect(days, datetime(2026, 10, 26, 21, 0)), days)
+    chk("③ 事实层停更一天 ⇒ WARN（HEALTHY 必须变非健康）", r["verdict"] == "WARN", r)
+
+    # ④ 停更两天 ⇒ FAIL
+    r = assess_lag("事实层", date(2026, 10, 23), fact_expect(days, datetime(2026, 10, 27, 21, 0)), days)
+    chk("④ 事实层停更两天 ⇒ FAIL", r["verdict"] == "FAIL", r)
+
+    # ⑤ 盘中不误伤：10 点看 10-26，事实层到 10-23（当日还没拉）⇒ OK
+    r = assess_lag("事实层", date(2026, 10, 23), fact_expect(days, datetime(2026, 10, 26, 10, 0)), days)
+    chk("⑤ 盘中（当日未拉）⇒ OK（跨整点不假红）", r["verdict"] == "OK", r)
+
+    # ⑥ 🔴 自指负例：biz 的 `1min` 行与 派生频率**一起冻结**在 10-22（两个开市日没动）
+    #    —— 旧口径 `lag = [f for f in 派生 if dmax[f] < one]` 恒为 [] ⇒ 绿；
+    #    新口径以外部锚为准 ⇒ 落后 2 个开市日 ⇒ FAIL
+    r = assess_lag("biz", date(2026, 10, 22), derive_expect(days, datetime(2026, 10, 27, 21, 0)), days)
+    chk("⑥ 派生自指负例（1min 与派生一起冻结两个开市日）⇒ FAIL", r["verdict"] == "FAIL", r)
+
+    # ⑦ 派生正常节奏不误伤：10-26 21 点，biz 到 10-23（derive 次日 01:30 才建）⇒ OK
+    r = assess_lag("biz", date(2026, 10, 23), derive_expect(days, datetime(2026, 10, 26, 21, 0)), days)
+    chk("⑦ biz 按节奏落后一天 ⇒ OK（不误伤）", r["verdict"] == "OK", r)
+
+    # ⑧ 02:10（derive 可能仍在跑）⇒ 期望日放宽到再前一个开市日
+    chk("⑧ 04 点前 derive 期望日再退一个开市日",
+        derive_expect(days, datetime(2026, 10, 27, 2, 10)) == date(2026, 10, 23)
+        and derive_expect(days, datetime(2026, 10, 27, 21, 0)) == date(2026, 10, 26),
+        (derive_expect(days, datetime(2026, 10, 27, 2, 10)),
+         derive_expect(days, datetime(2026, 10, 27, 21, 0))))
+
+    # ⑨ 加密夹具：落后 32h（2026-10-26 审计实测值）⇒ WARN；20h（正常节奏）⇒ OK
+    now = datetime(2026, 10, 26, 15, 0)
+    r32 = assess_hours("加密", datetime(2026, 10, 25, 7, 0), now, CRYPTO_LAG_LIMIT_H)
+    r20 = assess_hours("加密", datetime(2026, 10, 25, 19, 0), now, CRYPTO_LAG_LIMIT_H)
+    chk("⑨ 加密落后 32h ⇒ WARN（审计现状夹具）", r32["verdict"] == "WARN", r32)
+    chk("⑨b 加密落后 20h ⇒ OK（23:00 入库节奏内，不误伤）", r20["verdict"] == "OK", r20)
+
+    # ⑩ 长假不误伤：10-03（长假）锚停在 09-30，数据到 09-30 ⇒ OK
+    _hd = [date(2026, 9, 29), date(2026, 9, 30), date(2026, 10, 8)]
+    r = assess_lag("事实层", date(2026, 9, 30),
+                   fact_expect(_hd, datetime(2026, 10, 3, 21, 0)), _hd)
+    chk("⑩ 长假期间 ⇒ OK（锚自动停在假期前）", r["verdict"] == "OK", r)
+
+    # ⑪ 日历不可读 ⇒ `_open_days` 必须给 None（不许静默当"没滞后"）
+    chk("⑪ 日历不可读 ⇒ None（fail-closed，不当绿）", _open_days("Z:/不存在/交易日历.csv") is None)
+    chk("⑪b 无外部锚时 assess_lag 判 SKIP 而不是 OK",
+        assess_lag("x", date(2026, 10, 23), None, None)["verdict"] == "SKIP")
+
+    # ⑫ 日期口径归一：三种写法同一结果
+    chk("⑫ `_as_date` 认 YYYY-MM-DD / YYYYMMDD / datetime",
+        _as_date("2026-10-26") == _as_date("20261026")
+        == _as_date(datetime(2026, 10, 26, 15, 0)) == date(2026, 10, 26),
+        (_as_date("2026-10-26"), _as_date("20261026")))
+    if verbose:
+        print(f"【健康检查 判据自证】{total[0]} 例，失败 {len(fails)} 例")
+    return fails
 
 
 def main():
     t0 = time.time()
     report = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "checks": {}, "warns": [], "fails": []}
+
+    # --- 0 判据自证（无条件执行；见 `_self_test` 的说明）---
+    _st = _self_test()
+    report["checks"]["判据自证"] = "全过" if not _st else f"{len(_st)} 例失败"
+    report["fails"].extend(f"判据自证失败：{m}" for m in _st)
+
+    now = datetime.now()
+    days = _open_days()
 
     # --- 1 磁盘 / 内存 ---
     import shutil
@@ -99,7 +318,7 @@ def main():
     except OSError as _e:
         report["checks"]["磁盘F(仅提示,已非活库)"] = f"不可用({type(_e).__name__})"
 
-    # --- 2 数据新鲜度 ---
+    # --- 2 数据新鲜度（**外部锚 = 交易日历**；DEF-20261026-36）---
     con = duck()
     daily = sorted(p for p in (V2 / "1min").glob("*/*.parquet"))
     last_data = None
@@ -118,31 +337,40 @@ def main():
     con.close()
     report["checks"]["1min总行数"] = f"{n_v2:,}"
     report["checks"]["最新数据"] = str(last_data) if last_data else "无"
+
+    # 🔴 **外部锚**（2026-10-26，DEF-20261026-36）：基准必须是**日历**，不能是数据自己。
+    # 历史（2026-10-04）已修过一次"按日历天判 ⇒ 长假假红"，但那次只换了**日历天→交易日**，
+    # 基准仍是"事实层自己最新日"⇒ 上游一停，基准跟着停（自指）。现在锚显式算出来、写进报告，
+    # 后面的事实层/派生层/公告水位**全部用它**（一处口径，不许各写一份）。
+    anchor = anchor_day(days, now.date()) if days else None
+    fexp = fact_expect(days, now) if days else None
+    dex = derive_expect(days, now) if days else None
+    report["checks"]["交易日锚"] = (
+        f"{anchor}（今天 {now.date()}；应到 事实层 {fexp} / biz {dex}）"
+        if anchor else "日历不可读 ⇒ 水位判据退回日历天口径（不当绿）")
+
     if last_data:
-        from datetime import date
-        d = date(*map(int, str(last_data)[:10].split("-")))
-        age = (date.today() - d).days
-        # 🔴 **2026-10-04 修：原判据按"日历天 >= 4"判 ⇒ 长假必假红。**
-        # 实测：10-03 22:5x 还 PASS，跨过零点到 10-04 立刻 WARN ⇒ 门禁红一个域，
-        # 而 10-01~10-07 全休市（元数据\交易日历.csv），数据**根本不可能**前进
-        # —— 与 `crypto status` 那次的教训同型：按"更新节奏"判，不按日历判。
-        # 现口径：基准 = ≤今天 的**最后一个开市日**；滞后 = 基准之前还差几个交易日。
-        #   0 个 = 跟得上（长假期间恒为 0）；1 个 = 当日数据尚未落（正常，不告警）；
-        #   >=2 个 = 真的掉队 ⇒ WARN。日历不可读时退回旧口径并在告警里写明。
-        lag_td, expected = _trading_day_lag(d)
-        report["checks"]["数据滞留"] = (
-            f"{lag_td} 个交易日 / {age} 日历天" if lag_td is not None else f"{age} 天")
-        if lag_td is None:
+        d = _as_date(last_data)
+        age = (now.date() - d).days if d else -1
+        if days and d:
+            # 0 个开市日 = 跟得上（长假期间恒为 0）；1 个 = 当日还没拉/derive 未跑完 ⇒ WARN；
+            # >=2 个 = 连续两个开市日没前进 ⇒ FAIL（真停更，不是节奏差）。
+            r = assess_lag("事实层 1min", d, fexp, days)
+            report["checks"]["数据滞留"] = f"{r['line']} / {age} 日历天"
+            if r["verdict"] == "FAIL":
+                report["fails"].append(r["msg"])
+            elif r["verdict"] == "WARN":
+                report["warns"].append(r["msg"])
+        else:
+            # 日历不可读 ⇒ 退回日历天口径，并**写明这不是外部锚判据**（降级可见，不静默）
+            report["checks"]["数据滞留"] = f"{age} 日历天（日历不可读，按日历天判）"
             if age >= 4:
                 report["warns"].append(
                     f"数据滞留 {age} 天(最新 {last_data})；交易日历不可读，按日历天判")
-        elif lag_td >= 2:
-            report["warns"].append(
-                f"数据滞留 {lag_td} 个交易日(最新 {last_data}，应至 {expected})")
 
     # --- 2b 交易日历水平线（2026-10-05 全项目 review ASHARE-PIPE-01）---
     # 日历停在 20261231 且全仓无写方 ⇒ 到期后四个日更脚本 missing=[] 静默 rc=0；
-    # 而上面 _trading_day_lag 的期望日**同取自该 CSV**（lag 恒 0）⇒ 三处守门全绿。
+    # 而上面 fact_expect / derive_expect 的期望日**同取自该 CSV**（lag 恒 0）⇒ 三处守门全绿。
     # 这里把「日历必须领先今天 >= MIN_HORIZON_DAYS 天」变成显式 FAIL（提前 ~7 周报警）。
     try:
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -182,14 +410,14 @@ def main():
     try:
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
         from lakedb import LAKES as _LAKES
-        _rs = (Path(r"E:\A-data\scripts\md_tools\src\backup.rs")).read_text(encoding="utf-8")
+        _rs = (ROOT / "scripts" / "md_tools" / "src" / "backup.rs").read_text(encoding="utf-8")
         _keys = set()
         for _m in __import__("re").finditer(r'\("(\w+)",\s*"(ducklake\w*)"\)', _rs):
             _keys.add((_m.group(1), _m.group(2)))
         # 🔴 XD-01（2026-10-11 全项目深度review，high）：**main.rs::LAKES（Rust 引擎的
         # 挂载注册表）也要逐键核对** —— 修复前本判据只对 backup.rs::LAKE_DIRS，
         # main.rs 缺键（md_tools 挂载即失败）无机验判据，冻结清单 §1.B 形同虚设。
-        _mainrs = (Path(r"E:\A-data\scripts\md_tools\src\main.rs")).read_text(encoding="utf-8")
+        _mainrs = (ROOT / "scripts" / "md_tools" / "src" / "main.rs").read_text(encoding="utf-8")
         _l0 = _mainrs.find("const LAKES")
         _lake_region = _mainrs[_l0:_mainrs.find("];", _l0)] if _l0 >= 0 else ""
         _mkeys = set(__import__("re").findall(r'key:\s*"(\w+)"', _lake_region))
@@ -213,7 +441,7 @@ def main():
         # 硬编码存量统计（仅提示）
         import re as _re
         _hard = 0
-        for _p in (Path(r"E:\A-data\scripts\v2")).rglob("*.py"):
+        for _p in (ROOT / "scripts" / "v2").rglob("*.py"):
             if _p.name == "lakedb.py":
                 continue
             try:
@@ -230,6 +458,69 @@ def main():
                 f"`from lakedb import lake_attach`，勿再复制路径（review #17）")
     except Exception as _e:                     # noqa: BLE001 —— 检查自身失败不阻断体检
         report["warns"].append(f"挂载层一致性检查未执行：{type(_e).__name__}: {_e}")
+
+    # --- 3c 分域水位（**只读输入**；DEF-20261026-36）---
+    # 为什么加：2026-10-26 同一时段 crypto 落后 39h、公告账本 `partial`，本判据报
+    # `HEALTHY / fails=[] / warns=[]` —— 它当时只看得见 A 股 1min 链，其他域**根本不在视野里**。
+    # 口径（刻意窄，避免把本判据变成"第二个门禁"）：
+    #   · **只读各域自己的水位**（不重算、不逐标的、不替各域判档）；判定权仍在
+    #     `加密质检`（C1~C11）/`公告质检`（A1~A7）；
+    #   · 目的只有一个：**跨域停更不许再被一句 `HEALTHY` 洗干净** ⇒ 这里最多到 WARN；
+    #   · 读不到就当 WARN（"看不见"不等于"没问题"）。
+    try:
+        import datetime as _dt
+        con = duck()
+        try:
+            sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+            from lakedb import lake_attach as _lake_attach
+
+            # ── 加密：7×24 无交易日历 ⇒ 小时口径；入库 23:00 一次（老板 2026-10-20 令）──
+            try:
+                _lake_attach(con, "crypto", ro=True, use=False)
+                _now_utc = _dt.datetime.now(_dt.timezone.utc).replace(tzinfo=None)
+                # 45 天下限只为**走 zonemap 剪枝**（实测 3.9s → 1.0s）；超 45 天没动 = 早就该红
+                _floor = (_now_utc - _dt.timedelta(days=45)).strftime("%Y-%m-%d")
+                _cmax = con.execute(
+                    "SELECT max(ts) FROM crypto.kline WHERE freq='1m' AND ts >= CAST(? AS TIMESTAMP)",
+                    [_floor]).fetchone()[0]
+                _rc = assess_hours("加密 kline 1m", _cmax, _now_utc, CRYPTO_LAG_LIMIT_H)
+                report["checks"]["加密水位(1m,UTC)"] = _rc["line"]
+                if _rc["msg"]:
+                    report["warns"].append(
+                        _rc["msg"] + "（分档见 加密质检 C1~C11；本处只保证跨域停更可见）")
+            except Exception as _e:                     # noqa: BLE001
+                report["checks"]["加密水位(1m,UTC)"] = f"不可读({type(_e).__name__})"
+                report["warns"].append(
+                    f"加密水位不可读（≠ 没问题）：{type(_e).__name__}: {str(_e)[:80]}")
+
+            # ── 公告：与 ingest 同节奏（17:00 ⑧c）⇒ 复用事实层那根外部锚 ──
+            try:
+                _lake_attach(con, "ann", ro=True, use=False)
+                _amax = con.execute("SELECT max(ann_date) FROM ann.ann_master").fetchone()[0]
+                _ra = assess_lag("公告 ann_master", _as_date(_amax), fexp, days)
+                report["checks"]["公告水位"] = _ra["line"]
+                if _ra["msg"]:
+                    report["warns"].append(_ra["msg"])
+                # 已结算日（严格早于今天）的账本状态 —— **行数类**缺陷水位看不出来
+                # （2026-10-26 实测 A5：源声明 873 / 入库 858），这里只把它**变可见**。
+                _row = con.execute(
+                    "SELECT ann_date, status, note FROM ann.ann_import_log "
+                    "WHERE ann_date < ? ORDER BY ann_date DESC LIMIT 1",
+                    [now.strftime("%Y%m%d")]).fetchone()
+                if _row:
+                    report["checks"]["公告账本(已结算)"] = f"{_row[0]} {_row[1]}"
+                    if str(_row[1]) != "ok":
+                        report["warns"].append(
+                            f"公告账本 {_row[0]} status={_row[1]}（{str(_row[2] or '')[:60]}）"
+                            f"—— 行数类判据归 公告质检 A5，本处只保证它可见")
+            except Exception as _e:                     # noqa: BLE001
+                report["checks"]["公告水位"] = f"不可读({type(_e).__name__})"
+                report["warns"].append(
+                    f"公告水位不可读（≠ 没问题）：{type(_e).__name__}: {str(_e)[:80]}")
+        finally:
+            con.close()
+    except Exception as _e:                         # noqa: BLE001
+        report["warns"].append(f"分域水位检查未执行：{type(_e).__name__}: {_e}")
 
     # --- 4 因子 ---
     fac_max, fac_rows = None, 0
@@ -248,8 +539,15 @@ def main():
     report["checks"]["落地拉取进程"] = pullers
     if pullers > 2:
         report["warns"].append(f"落地拉取进程 {pullers} 个——疑似重复拉取,同一 token 并行会互相限频")
-    if pullers == 0 and fac_max and fac_max < str(last_data or "")[:10]:
-        report["warns"].append(f"因子落后于行情(因子至 {fac_max},行情至 {last_data[:10]})")
+    # ⚠️ 2026-10-26（同轮修）：原判据 `fac_max < str(last_data)[:10]` 拿 `'20261026'`
+    # （`YYYYMMDD`）跟 `'2026-10-26'`（`YYYY-MM-DD`）**比字符串** ⇒ 第 5 个字符 `'1'`(0x31)
+    # 永远大于 `'-'`(0x2d) ⇒ 这条"因子落后"**从未触发过**（格式不一致造成的恒绿）。
+    # 现口径：两边都归成 `date`，基准仍用外部锚 `fexp`（不跟事实层自己比）。
+    _fd = _as_date(fac_max)
+    if pullers == 0 and _fd and days:
+        _rf = assess_lag("复权因子", _fd, fexp, days)
+        if _rf["verdict"] in ("WARN", "FAIL"):
+            report["warns"].append(_rf["msg"] + "（跑 落地\\复权因子xdxr.py）")
 
     # --- 5 垃圾体积 ---
     junk = {}
@@ -262,7 +560,7 @@ def main():
 
     # --- 6 业务层 ---
     # 2026-09-28 起 = DuckLake 目录(catalog + data);minute_v2.duckdb 已退役
-    biz = Path(r"E:\A-data\ducklake")
+    biz = ROOT / "ducklake"
     biz_gb = dir_size(biz)
     report["checks"]["业务层"] = fmt_gb(biz_gb) if biz.exists() else "未建成"
 
@@ -282,16 +580,31 @@ def main():
             dmax = dict(rows)
             one = dmax.get("1min")
             report["checks"]["派生最新日"] = ", ".join(
-                f"{f}:{dmax.get(f) or '缺'}" for f in ("5min", "15min", "30min", "1day"))
-            miss = [f for f in ("5min", "15min", "30min", "1day") if not dmax.get(f)]
-            lag = [f for f in ("5min", "15min", "30min", "1day")
-                   if one and dmax.get(f) and dmax[f] < one]
+                f"{f}:{dmax.get(f) or '缺'}" for f in DERIVED_FREQS)
+            miss = [f for f in DERIVED_FREQS if not dmax.get(f)]
+            lag = [f for f in DERIVED_FREQS
+                   if one and dmax.get(f) and str(dmax[f]) < str(one)]
             if miss:
                 report["warns"].append(f"派生表未建成:{miss}")
             if lag:
                 report["warns"].append(f"派生表落后 1min:{lag}(跑 派生频率落地.py 补齐)")
+            # 🔴 **外部锚判据（DEF-20261026-36）** —— 旧口径只把派生跟**同表的 `1min` 行**比
+            # （`dmax[f] < one`）：build-biz 与 `派生频率落地` 一起停摆时两个数**一起冻结**
+            # ⇒ `lag=[]` 恒绿。实测 2026-10-26 20:58 就是这样：派生停在 10-23，判据全绿。
+            # 现口径：取 5 档里**最弱**的一档，与 `derive_expect`（日历换算出该到哪天）比。
+            _vals = {f: _as_date(dmax.get(f)) for f in ("1min",) + DERIVED_FREQS if dmax.get(f)}
+            if _vals:
+                _worst = min(_vals, key=lambda k: _vals[k])
+                _rb = assess_lag("biz 层", _vals[_worst], dex, days)
+                report["checks"]["biz水位(vs 交易日锚)"] = f"{_worst}:{_vals[_worst]}；{_rb['line']}"
+                if _rb["verdict"] == "FAIL":
+                    report["fails"].append(_rb["msg"] + f"（最弱档 {_worst}；derive 次日 01:30 建库）")
+                elif _rb["verdict"] == "WARN":
+                    report["warns"].append(_rb["msg"] + f"（最弱档 {_worst}；derive 次日 01:30 建库）")
         except Exception as e:
             report["checks"]["派生最新日"] = f"无法读取(库占用? {str(e)[:40]})"
+            # 读不到 = 看不见 ⇒ 至少 WARN（"看不见"不等于"没问题"）
+            report["warns"].append(f"派生层水位不可读（≠ 没问题）：{type(e).__name__}: {str(e)[:80]}")
 
     # --- 结论 ---
     status = "FAIL" if report["fails"] else ("WARN" if report["warns"] else "HEALTHY")
@@ -306,6 +619,11 @@ def main():
     for f_ in report["fails"]:
         out(f"  FAIL: {f_}")
     out(f"耗时 {time.time() - t0:.0f}s")
+    # 🔴 2026-10-26（DEF-20261026-36 同轮）：**结论行必须是门禁认的形态**。
+    # `门禁.py::scan_verdict` 只在**尾部 12 行**里找 `(总体|结论|verdict|==>)…WARN`；
+    # 修复前本脚本的人读尾部只有 `WARN: xxx` 这种**行首**标记 ⇒ 门禁「判读」列永远空，
+    # 于是 status=WARN 的域在门禁表里长得跟 HEALTHY 一模一样（假绿的第二层）。
+    out(f"==> v2 健康检查 {status}")
 
     STATE.mkdir(parents=True, exist_ok=True)
     (STATE / "v2_health.json").write_text(

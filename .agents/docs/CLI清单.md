@@ -50,7 +50,7 @@
 | app | 实验 | `scripts/v2/远端实盘.py` | `%PY% scripts\v2\远端实盘.py` | argparse | — | — | ✓ | ✓ | 远端实盘.py —— **控制面**：本机操控服务器上的实盘容器（唯一入口）。 |
 | app | 实验 | `scripts/v2/远端部署.py` | `%PY% scripts\v2\远端部署.py` | argparse | — | — | ✓ | ✓ | 远端部署.py —— 实盘服务器的**首次部署 / 灾难恢复 / 凭据核验**工具。 |
 | land | 工作台 | `scripts/v2/落地/ETF公司行为.py` | `%PY% scripts\v2\落地\ETF公司行为.py` | argparse | — | ✓ | ✓ | ✓ | ETF 公司行为（分红 / 份额折算）事件表落地 —— 2026-10-11 |
-| land | 稳定 | `scripts/v2/落地/ETF日更.py` | `%PY% scripts\v2\落地\ETF日更.py` | argparse | — | ✓ | ✓ | 缺 schema | ETF 日更（拉取职责，Python 允许）—— 腾讯 fqkline（bfq 价量 + qfq |
+| land | 稳定 | `scripts/v2/落地/ETF日更.py` | `%PY% scripts\v2\落地\ETF日更.py` | argparse | — | ✓ | ✓ | ✓ | ETF 日更（拉取职责，Python 允许）—— 腾讯 fqkline（bfq 价量 + qfq |
 | land | 稳定 | `scripts/v2/落地/东财落地.py` | `%PY% scripts\v2\落地\东财落地.py` | argparse | W | ✓ | ✓ | ✓ | 东财数据中心落地（龙虎榜 / 两融 / 大宗 / 解禁 / 股东户数 / 分红）—— 表族一次拉 |
 | land | 工作台 | `scripts/v2/落地/中证成分区间重建.py` | `%PY% scripts\v2\落地\中证成分区间重建.py` | argparse | W | ✓ | — | — | 中证成分区间重建(调样公告链 → ducklake_pools.index_cons_histo |
 | land | 工作台 | `scripts/v2/落地/中证调样公告落地.py` | `%PY% scripts\v2\落地\中证调样公告落地.py` | argparse | — | — | — | — | 中证指数调样公告落地(csindex 官网 → 元数据/中证调样公告/) |
@@ -87,6 +87,7 @@
 | land | 稳定 | `scripts/v2/落地/财务指标工厂.py` | `%PY% scripts\v2\落地\财务指标工厂.py` | guard | W | ✓ | ✓ | ✓ | ⑩ 财务指标工厂:gpcw 三大报表 → fina_indicator 派生指标(ind_cal |
 | land | 工作台 | `scripts/v2/落地/财务数据落地.py` | `%PY% scripts\v2\落地\财务数据落地.py` | guard | — | ✓ | — | — | T6 · 落地_财务数据 |
 | land | 稳定 | `scripts/v2/落地/财务时点事件落地.py` | `%PY% scripts\v2\落地\财务时点事件落地.py` | guard | W | ✓ | ✓ | ✓ | 财务时点事件落地 —— 把口径正本 fin_point_views.sql 物化进 duckla |
+| land | 稳定 | `scripts/v2/落地/财务视图重铸.py` | `%PY% scripts\v2\落地\财务视图重铸.py` | guard | W | ✓ | ✓ | ✓ | 财务视图重铸 —— 九张财务事实表 → `biz` lake 视图的**唯一重铸入口**（DEF |
 | qc | 工作台 | `scripts/v2/质检/A股制度与流动性实测.py` | `%PY% scripts\v2\质检\A股制度与流动性实测.py` | argparse | — | — | ✓ | ✓ | A股制度与流动性实测：用本机全量分钟数据实证交易制度约束与容量锚。 |
 | qc | 稳定 | `scripts/v2/质检/CLI体检.py` | `%PY% scripts\v2\质检\CLI体检.py` | argparse | — | ✓ | ✓ | ✓ | CLI 体检 —— 门禁域「CLI 契约」/「CLI 契约（自检）」 |
 | qc | 稳定 | `scripts/v2/质检/ETF质检.py` | `%PY% scripts\v2\质检\ETF质检.py` | argparse | — | — | ✓ | ✓ | ETF 域质检 —— 事实层 + **公司行为事件表**的可跑判据（2026-10-11 新增， |
@@ -167,7 +168,7 @@
 | qc | 稳定 | `scripts/v2/质检/财务可重建性.py` | `%PY% scripts\v2\质检\财务可重建性.py` | argparse | — | — | ✓ | ✓ | 财务可重建性：`ducklake_fin.tsh_*` 九表**必须仍能在事实层找到全部键**（ |
 | qc | 稳定 | `scripts/v2/质检/财务质检.py` | `%PY% scripts\v2\质检\财务质检.py` | guard | — | — | ✓ | ✓ | ⑫ 财务质检(ducklake_fin 全链路巡检) |
 | qc | 稳定 | `scripts/v2/质检/跨域写登记.py` | `%PY% scripts\v2\质检\跨域写登记.py` | argparse | W | — | ✓ | ✓ | 跨域写登记 —— 门禁域「跨域写登记」/「跨域写登记（自检）」 |
-| qc | 工作台 | `scripts/v2/质检/跨盘一致性.py` | `%PY% scripts\v2\质检\跨盘一致性.py` | argparse | — | — | ✓ | ✓ | 跨盘一致性体检（2026-10-04 立，整仓迁 E 盘的三轮审计判据固化） |
+| qc | 工作台 | `scripts/v2/质检/跨盘一致性.py` | `%PY% scripts\v2\质检\跨盘一致性.py` | argparse | — | — | ✓ | ✓ | 路径与跨盘一致性体检（2026-10-04 立；**2026-10-26 重构成门禁可挂档**， |
 | qc | 稳定 | `scripts/v2/质检/通道巡检.py` | `%PY% scripts\v2\质检\通道巡检.py` | guard | — | — | ✓ | ✓ | ⑭ 分钟数据通道巡检(保底体系的眼睛) |
 | qc | 稳定 | `scripts/v2/质检/量级合理性.py` | `%PY% scripts\v2\质检\量级合理性.py` | argparse | — | — | ✓ | ✓ | 量级合理性判据（数据层） |
 | qc | 稳定 | `scripts/v2/质检/门禁.py` | `%PY% scripts\v2\质检\门禁.py` | argparse | W | — | ✓ | ✓ | 全项目统一门禁（2026-10-01 全项目 review #28 新增） |
@@ -192,16 +193,18 @@
 | `scripts/v2/原始层规则.py` | 原始层域规则表（被 _cryptosrc/补拉/质检 3 处 import），无 argv |
 | `scripts/v2/期货规则.py` | 期货域规则表（被落地/质检/apps.live 3 处 import），无 argv |
 
-## 3b. 数据流 JSON（`--json` 输出数据本身，不套 envelope — 已登记）
+## 3b. 数据流 JSON（`--json` 输出数据本身，不套 envelope — 已登记 + **绑活 DEF 锚**）
 
-| 入口 | 输出是什么 |
-|:--|:--|
-| `scripts/v2/落地/ETF日更.py` | 输出拉取统计（dry_run/pulled_rows/events），编排器读来记账 |
-| `scripts/v2/落地/实时快照.py` | 输出快照 payload（bars 子集 + 覆盖率），通道健康检查直接吃 |
+> 判据 = **F12**（2026-10-26，DEF-20261026-41）：未登记 ⇒ FAIL；登记的锚缺失/已关单 ⇒ FAIL；
+> 锚仍 open ⇒ W12 WARN（每次运行点名）。**登记不是永久豁免。**
+
+| 入口 | 输出是什么 | 锚（仍 open 的单） |
+|:--|:--|:--|
+| `scripts/v2/落地/实时快照.py` | 输出快照 payload（bars 子集 + 覆盖率），通道健康检查直接吃 | DEF-20261026-41 |
 
 ## 3c. 写数据层命令 × `--dry-run`（机械生成；判据 = W11）
 
-写数据层命令 **22** 个：已有 `--dry-run` **13** · 登记豁免 **7** · **待补 2**。
+写数据层命令 **23** 个：已有 `--dry-run` **14** · 登记豁免 **7** · **待补 2**。
 
 口径：`--dry-run` 必须**短路在第一次写入之前**（只读挂载算计划 → 打印 → rc=0），**不写 lake / 不写原始层 / 不落文件**。已验证方式见 `.agents\docs\CLI接口规范.md` §6.4。
 
@@ -220,6 +223,7 @@
 | ✅ 有 | `scripts/v2/落地/财务免费源日更.py` | `--dry-run` 只出计划、不写库 |
 | ✅ 有 | `scripts/v2/落地/财务指标工厂.py` | `--dry-run` 只出计划、不写库 |
 | ✅ 有 | `scripts/v2/落地/财务时点事件落地.py` | `--dry-run` 只出计划、不写库 |
+| ✅ 有 | `scripts/v2/落地/财务视图重铸.py` | `--dry-run` 只出计划、不写库 |
 | ⬜ 豁免 | `scripts/v2/落地/指数成分月度落地.py` | 已退役（2026-10-19 缺陷单 DEF-20261019-04：tushare 死通道 + 直接写 pools lake 却零原始层 + 不在任何执行链），默认 rc=2 拒跑 ⇒ 不补 dry-run |
 | ⬜ 豁免 | `scripts/v2/落地/财务公告流.py` | 已退役（默认 rc=2 拒跑），不补 dry-run |
 | ⬜ 豁免 | `scripts/v2/质检/t10_统计异常.py` | 只读 SQL 体检 |

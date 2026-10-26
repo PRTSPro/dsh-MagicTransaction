@@ -59,7 +59,9 @@ from pathlib import Path
 import duckdb
 
 sys.path.insert(0, r"E:\A-data\scripts\v2")
+sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))
 from lakedb import notify_backup                         # noqa: E402
+from _写后核对 import WriteVerifyError                   # noqa: E402
 
 # 2026-09-28 DuckLake 切换:业务层 = ducklake(catalog+data),连接见 main 内 ATTACH 段
 TMP_DIR = r"E:\A-data\_tmp"
@@ -179,13 +181,62 @@ def day_identity(con, tab, n, d):
             and got[1] == exp[1] and got[2] == exp[2]), detail
 
 
+def _as_dates(day_dates):
+    """`day_dates` 元素可能是 date / datetime / 'YYYY-MM-DD' / 'YYYYMMDD' ⇒ 归一成 `date`。"""
+    from datetime import date as _d, datetime as _dt
+    out = []
+    for d in day_dates:
+        if isinstance(d, _dt):
+            out.append(d.date())
+        elif isinstance(d, _d):
+            out.append(d)
+        else:
+            s = str(d).replace("-", "")[:8]
+            out.append(_d(int(s[:4]), int(s[4:6]), int(s[6:])))
+    return out
+
+
+def _day_counts(con, tab, date_expr, day_dates):
+    """目标表在给定日子里的逐日行数 `{date: n}`（不存在 ⇒ 0）。"""
+    if not day_dates:
+        return {}
+    got = dict(con.execute(
+        f"SELECT {date_expr} d, count(*) FROM {tab} "
+        f"WHERE {date_expr} >= DATE '{day_dates[0]}' AND {date_expr} <= DATE '{day_dates[-1]}' "
+        f"GROUP BY 1").fetchall())
+    return {d: int(got.get(d, 0)) for d in _as_dates(day_dates)}
+
+
 def insert_chunk(con, freq, tab, n, lo, hi, date_expr, day_dates):
-    """事务内:派生 INSERT + import_log 逐日记账(从落库数据反推,保证账实一致)"""
+    """事务内:派生 INSERT + import_log 逐日记账 + **写后读回对账**（DEF-20261026-32）。
+
+    🔴 原先的病灶：`import_log.rows` 由**目标表反推**（账实同源）⇒ 少写就一起少记，
+    两边永远对得上、永远看不见（这正是缺陷单说的"出问题时连对账都查不出来"）。
+    现在改成三步：
+      ① 用**同一条派生 SQL** 外包一层 `count(*)` 算出**源侧应有**的逐日行数（口径零漂移）；
+      ② 插入前/后各数一次目标表的逐日行数 ⇒ **增量**必须逐日等于源侧应有值
+         （用增量而不是绝对值：该日若已有历史行，绝对值本来就对不上）；
+      ③ 不符 ⇒ `ROLLBACK` + 抛 `WriteVerifyError`（账本连写都不写）。
+    代价：多一次源侧聚合 + 两次窄窗口 count（走分区裁剪，实测秒级）。
+    """
     sql = day_sql() if n is None else bucket_sql(n)
     sql = sql.replace("{lo}", lo).replace("{hi}", hi)
+    _days = _as_dates(day_dates)
     con.execute("BEGIN TRANSACTION")
     try:
+        # ① 源侧应有（同一条 SQL 外包 count；不另写一份分桶逻辑 ⇒ 不会口径漂移）
+        exp = {d: int(c) for d, c in con.execute(
+            f"SELECT CAST(trade_time AS DATE) d, count(*) FROM ({sql}) GROUP BY 1").fetchall()}
+        before = _day_counts(con, tab, date_expr, day_dates)      # ② 插入前基数
         con.execute(f"INSERT INTO {tab} {sql}")
+        after = _day_counts(con, tab, date_expr, day_dates)
+        bad = [(d, exp.get(d, 0), after.get(d, 0) - before.get(d, 0)) for d in _days
+               if (after.get(d, 0) - before.get(d, 0)) != exp.get(d, 0)]
+        if bad:
+            raise WriteVerifyError(
+                f"{tab}（freq={freq}）写后读回不符 —— 逐日 (日, 源侧应有, 实增)："
+                + "、".join(f"{d}({e},{g})" for d, e, g in bad[:5])
+                + "；**拒绝当作成功**（已 ROLLBACK，账本不写）")
         con.execute(f"""
             INSERT INTO import_log (freq, trade_date, rows, imported_at)
             SELECT '{freq}', {date_expr}, COUNT(*), now()

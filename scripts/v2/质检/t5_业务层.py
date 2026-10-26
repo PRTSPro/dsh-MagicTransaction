@@ -19,6 +19,10 @@ for _stream in (_sys_enc.stdout, _sys_enc.stderr):
     except Exception:
         pass
 _KNOWN_FLAGS = ("--json", "--self-test")   # CLI 参数白名单（2026-09-30 审计 P0-2）
+#: 板块缺失判据的回看窗口（入库日）。🔴 DEF-20261026-27：旧实现只比**最近两个入库日**
+#: ⇒ 整板消失满两天后两侧都是 0、判据永久沉默（实测 20 个交易日无人报）。
+#: 取 60 个入库日 ≈ 3 个月：足以跨过任何节假日/短停更，同时不会把"多年前上市又退市"算进来。
+BOARD_BASELINE_DAYS = 60
 
 import os
 from pathlib import Path
@@ -149,6 +153,27 @@ def derived_ledger_report(con, prefix="biz.", n_dates=N_DATES):
     return notes, fails
 
 
+def board_shortfall(base: dict, act: dict, *, min_abs: int = 50,
+                    min_frac: float = 0.2) -> list:
+    """**纯函数**（`--self-test` 覆盖）：板块"整板塌方"判定 → `[(板块, 基线, 实测)]`。
+
+    🔴 DEF-20261026-27 的判据核心：基线 = **近 `BOARD_BASELINE_DAYS` 个入库日里该板块的峰值**，
+    不是"昨天"。旧实现 `s0[mkt] > 0 and s1[mkt] == 0`（只比最近两天）在整板消失满两天后
+    两边都是 0 ⇒ **永久沉默**（实测 20 个交易日、四条判据全绿）。
+
+    判定：`base > 0` 且 `act ≤ 20%×base` 且 `base-act > 50` ⇒ 命中（整板级缺失）。
+    口径出处：缺陷单「整板 100% 缺失一律 FAIL，例外只允许部分缺失」—— 这里把"整板级"
+    量化为"剩不到 20% 且绝对缺口 >50 只"；**部分缺失（343→300）不命中**（那是停牌噪声）。
+    """
+    out_bad = []
+    for mkt in sorted(base):
+        b = int(base.get(mkt) or 0)
+        a = int(act.get(mkt) or 0)
+        if b > 0 and a <= b * min_frac and (b - a) > min_abs:
+            out_bad.append((mkt, b, a))
+    return out_bad
+
+
 def self_test():
     """`--self-test`：内存 DuckDB 造 5 频合成数据，验证 C-02 判据**能红能绿**（不连生产库）。"""
     import duckdb as _dd
@@ -221,6 +246,25 @@ def self_test():
     chk("C02-B 1min 该日无行而派生留行 ⇒ 判红（交人工确认，不自动删）",
         any("1min 无行而派生有行" in x for x in f5), f"{f5[:1]}")
     c.close()
+    # ⑥ 板块整板塌方（DEF-20261026-27）：基线口径**必须抓得住"20 天前就归零"**的形态
+    #    负例化身：把 `board_shortfall` 改回"只比最近两天"（`prev>0 and act==0`）⇒ ⑥b 立刻红；
+    #    把 `min_frac` 调到 1.0（要求整板 0 才判）⇒ ⑥c 红。
+    _bj = board_shortfall({"BJ": 343, "SH": 3188, "SZ": 2100}, {"BJ": 0, "SH": 3188, "SZ": 2100})
+    chk("板块基线：BJ 峰值 343 → 最新日 0 ⇒ 命中（旧实现只比昨天，此刻两边都是 0 = 沉默）",
+        [x[0] for x in _bj] == ["BJ"], f"{_bj}")
+    chk("板块基线：部分缺失（343→300，87%）⇒ **不**命中（停牌噪声不许当整板断更）",
+        board_shortfall({"BJ": 343}, {"BJ": 300}) == [], "part")
+    chk("板块基线：剩 60 只（17% ≤20% 且缺口 283>50）⇒ 命中（整板级缺失，不是零星）",
+        board_shortfall({"BJ": 343}, {"BJ": 60}) == [("BJ", 343, 60)], "17%")
+    chk("板块基线：基线为 0（该板块库内从无数据）⇒ 不命中（那是另一条判据的活）",
+        board_shortfall({"BJ": 0}, {"BJ": 0}) == [], "zero")
+    chk("板块基线：阈值没被放宽（min_frac ≤0.2 / min_abs ≤50）",
+        __import__("inspect").signature(board_shortfall)
+        .parameters["min_frac"].default <= 0.2
+        and __import__("inspect").signature(board_shortfall)
+        .parameters["min_abs"].default <= 50, "threshold")
+    chk("板块缺失判据的回看窗口 ≥60 个入库日（只回看 2 天 = 整板归零后永久沉默）",
+        BOARD_BASELINE_DAYS >= 60, f"{BOARD_BASELINE_DAYS}")
     print(f"  ==> T5 自检 {'PASS' if not fails else f'FAIL（{len(fails)} 项）: ' + '；'.join(fails)}")
     return 0 if not fails else 1
 
@@ -398,19 +442,20 @@ def main():
 
     # --- 4b 标的集合判据（2026-10-03 review QC-01）---
     # 背景：北交所分钟数据自 2026-09-21 起**整板消失**（09-18 有 343 只 / 82,663 行，
-    # 09-21 起 0 只 / 0 行，至 09-30 仍 0 ⇒ 累计 ≈57.9 万行，且每交易日继续少 ≈8.3 万行），
-    # 而 **T1~T10 与门禁 14 域里没有任何"标的集合"判据能发现它**：
+    # 09-21 起 0 只 / 0 行），而 **T1~T10 与门禁 14 域里没有任何"标的集合"判据能发现它**：
     #   import_log 与 biz 逐日相等（两侧同源自减）、factor_gap 两侧同源自减、
     #   stock_universe.has_data 这 345 码仍 345/345。
     # 本判据补这一课：① 相邻入库日的标的数**骤降**；② 某板块**整板消失**；
     # ③ 板块覆盖 vs `stock_universe.has_data`（按板块缺失率，个股停牌是噪声故不逐只判）。
-    # 已知项登记（例外白名单）：**落盘文件**优先，env 可临时覆盖
-    #   文件：`E:\A-data\_state\质检\板块豁免.txt`（每行一个市场后缀，`#` 注释与理由）
-    #   env ：ADATA_QC_BOARD_GAP_EXEMPT=BJ（逗号分隔，覆盖/追加都行）
-    #   —— 与「对拍规范」的例外登记同精神：**显式登记才能静音，不许默默忽略**；
-    #      之所以要落盘：env 只在当次进程有效，靠它静音等于"每次都忘了设"⇒ 门禁长期红
-    #      ⇒ 训练人忽略告警（与 status「落后按更新节奏判」同一条教训）。
-    #   2026-10-03：`BJ` 已按用户决策登记（北交所暂不使用；断更根因在数据源通道）。
+    #
+    # 🔴 2026-10-26 重写（DEF-20261026-27）：旧实现有三处让它**永久沉默**，逐条修掉：
+    #   ① 只比**最近两个入库日** ⇒ 整板消失满两天后两边都是 0，判据再也看不见（实测 20 个交易日无人报）；
+    #      现在比 **`BOARD_BASELINE_DAYS` 个入库日里该板块的峰值**（板块基线）；
+    #   ② 豁免来自 `_state\质检\板块豁免.txt`，**只要一行就永久静音、没有复核日**；
+    #      现在豁免改走 `_state\缺口账本\biz.json`（`质检\_缺口账本.py`）：
+    #      **必须带复核日**、到期自动重新变红；文件里那一行不再单独生效（只作声明）。
+    #   ③ `stock_universe.has_data` 与实存**从不对账**（.BJ 标称 347 只有数据、最新入库日 0 只）；
+    #      现在把这条与"整板缺失"合并报出，并写清"要么修正 has_data、要么登记缺口"。
     exempt = set()
     _ex_file = os.path.join(os.environ.get("ADATA_STATE_DIR") or r"E:\A-data\_state",
                             "质检", "板块豁免.txt")
@@ -420,15 +465,16 @@ def main():
                 for _ln in _f:
                     _ln = _ln.split("#", 1)[0].strip()
                     if _ln:
-                        exempt.add(_ln.upper())
+                        exempt.add(_ln.upper().split()[0])
     except Exception as _e:                                          # noqa: BLE001
         out(f"  WARN: 板块豁免文件不可读（{_ex_file}: {_e}），按未登记处理")
     exempt |= {x.strip().upper() for x in
                os.environ.get("ADATA_QC_BOARD_GAP_EXEMPT", "").split(",") if x.strip()}
     days = [r[0] for r in con.execute(
         "SELECT DISTINCT trade_date FROM biz.import_log WHERE freq='1min' "
-        "ORDER BY trade_date DESC LIMIT 2").fetchall()]
+        "ORDER BY trade_date DESC LIMIT ?", [BOARD_BASELINE_DAYS]).fetchall()]
     if len(days) >= 2:
+        d1, d0 = days[0], days[-1]                   # d1 = 最新入库日；d0 = 窗口最早日
         stat = {}
         for d in days:
             lo, hi = f"DATE '{d}'", f"DATE '{d}' + INTERVAL 1 DAY"
@@ -440,20 +486,42 @@ def main():
                   FROM biz.minute_1_adj
                  WHERE trade_time >= {lo} AND trade_time < {hi}""").fetchone()
             stat[d] = {"n": int(r[0]), "BJ": int(r[1]), "SH": int(r[2]), "SZ": int(r[3])}
-        d1, d0 = days[0], days[1]                    # d1 较新
-        s1, s0 = stat[d1], stat[d0]
-        out(f"  标的集合: {d0} {s0['n']:,} 只 → {d1} {s1['n']:,} 只"
-            f"(BJ {s0['BJ']}→{s1['BJ']}, SH {s0['SH']}→{s1['SH']}, SZ {s0['SZ']}→{s1['SZ']})")
-        if s0["n"] - s1["n"] > 20 and s1["n"] < s0["n"] * 0.99:
-            fails.append(f"标的集合骤降: {d0} {s0['n']:,} → {d1} {s1['n']:,}"
+        s1 = stat[d1]
+        base = {m: max(stat[d][m] for d in days) for m in ("BJ", "SH", "SZ")}
+        # 前一入库日的骤降判定（保留旧判据，改成与"板块基线"并存：它抓**日级**突变，
+        # 基线判据抓**长期整板归零**，两条同时留 = 只会更严）
+        d_prev = days[1]
+        s0p = stat[d_prev]
+        out(f"  标的集合: {d_prev} {s0p['n']:,} 只 → {d1} {s1['n']:,} 只"
+            f"(BJ {s0p['BJ']}→{s1['BJ']}, SH {s0p['SH']}→{s1['SH']}, SZ {s0p['SZ']}→{s1['SZ']})"
+            f"｜近 {len(days)} 个入库日板块峰值 BJ {base['BJ']}/SH {base['SH']}/SZ {base['SZ']}")
+        if s0p["n"] - s1["n"] > 20 and s1["n"] < s0p["n"] * 0.99:
+            fails.append(f"标的集合骤降: {d_prev} {s0p['n']:,} → {d1} {s1['n']:,}"
                          f"（整批标的消失，先查数据源通道）")
-        for mkt in ("BJ", "SH", "SZ"):
-            if s0[mkt] > 0 and s1[mkt] == 0:
-                msg = f"板块 .{mkt} 整板消失: {d0} {s0[mkt]} 只 → {d1} 0 只"
+        # ── 整板缺失：**与板块基线比**（不只看昨天）──────────────────────────
+        # 判红条件：基线 > 0 且 最新入库日 ≤ 20%×基线 且 绝对缺口 > 50 只。
+        # 口径出处：缺陷单要求「整板 100% 缺失一律 FAIL，例外只允许部分缺失」。
+        from _缺口账本 import judge as _gapjudge, summary as _gapsum   # noqa: PLC0415
+        board_bad = board_shortfall(base, {m: s1[m] for m in ("BJ", "SH", "SZ")})
+        lg = _gapjudge("biz", [m for m, _b, _a in board_bad])
+        hard = list(lg["unregistered"]) + list(lg["open"]) + [k for k, _ in lg["expired"]]
+        for mkt, b, a in board_bad:
+            msg = (f"板块 .{mkt} **整板缺失**: 近 {len(days)} 个入库日峰值 {b} 只 → "
+                   f"最新入库日({d1}) {a} 只（缺 {b - a}，{(b - a) / b:.0%}）")
+            if mkt in hard:
+                extra = ""
                 if mkt in exempt:
-                    out(f"    [豁免] {msg}（已登记：{_ex_file}）")
-                else:
-                    fails.append(msg + "（新断更？查数据源；已知项请登记例外）")
+                    extra = (f"；⚠ `板块豁免.txt` 里有 .{mkt}，但该文件**已不再单独生效**"
+                             f"（无复核日的永久静音 = DEF-20261026-27 的病因）")
+                fails.append(msg + extra
+                             + f"；处置二选一：① 接得上源 ⇒ 补数后 build-biz 重跑该板块；"
+                               f"② 物理接不上 ⇒ 登记 `_state\\缺口账本\\biz.json`"
+                               f"（域 biz，键={mkt}，须填 理由/可回补窗口/复核日/判据=T5板块覆盖）")
+            else:
+                out(f"    [已登记缺口] {msg}（{_gapsum(lg)}）")
+        if board_bad and lg["stale"]:
+            out(f"    [提示] 缺口账本 biz 有陈旧条目 {lg['stale'][:4]}（缺口已不在，请摘除）")
+        # ── stock_universe.has_data 与实存对账（账实不符即红）─────────────────
         if "stock_universe" in tabs:
             uni = {m: int(n) for m, n in con.execute(
                 "SELECT right(ts_code, 2) AS mkt, COUNT(*) FROM biz.stock_universe "
@@ -470,10 +538,12 @@ def main():
                     msg = (f"板块 .{mkt} 最新入库日({d1})只有 {n_act}/{n_uni} 只"
                            f"（缺 {gap}，{gap / n_uni:.0%}）—— 整板断更？"
                            f"修复后需 build-biz 重跑该板块")
-                    if mkt in exempt:
-                        out(f"    [豁免] {msg}")
+                    if mkt in hard:
+                        fails.append(msg + "；**账实不符**：`biz.stock_universe.has_data` 仍标称 "
+                                     f"{n_uni} 只有数据 ⇒ 修正 has_data（或标 no_data_reason）"
+                                     f"，或按上一条登记缺口")
                     else:
-                        fails.append(msg + f"；已知项请写入 {_ex_file} 登记（或临时用 ADATA_QC_BOARD_GAP_EXEMPT）")
+                        out(f"    [已登记缺口] {msg}（has_data 陈旧性已登记，复核日见账本）")
     con.close()
 
     for f in fails:                     # 独立跑时要能直接看到原因（可读性硬性约定 3）

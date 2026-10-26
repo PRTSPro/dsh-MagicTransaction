@@ -36,7 +36,15 @@ r"""CLI 体检 —— 门禁域「CLI 契约」/「CLI 契约（自检）」
                            少一个子命令 ⇒ 红（实测 `kb` 的 8 个入口一直不在首行 = 机器侧发现不了）
   F9 **md_tools help --json**  机器可枚举子命令（envelope 的 data.commands），且与分派臂集合一致
   F10 **md_tools 未知子命令 → rc=2**
-  W1 `--json` 但无 `"schema"` 字面 ⇒ WARN（envelope 冻结契约，见 契约冻结清单 §1.A）
+  W1 （2026-10-26 起并入 F12）`--json` 但无 `"schema"` 字面 —— 见下条
+  F12 **`--json` 必须给 envelope（`schema=1`）**（2026-10-26，DEF-20261026-41）
+                           `--json` 却没 `"schema"` 字面 ⇒ **FAIL**（原为 W1 WARN）。
+                           唯一逃生口 = `BARE_JSON_REGISTRY` 登记**并绑一条仍 open 的 DEF 锚**：
+                           登记了但锚缺失/已关单 ⇒ FAIL（**登记不等于永久豁免**，DEF 关单即失效）；
+                           锚仍 open ⇒ W12 WARN（每次运行都点名，不可能再静默）。
+                           来由：契约冻结清单 §1.A 的 envelope 是**全部对外接口**的契约，
+                           而 2026-10-26 审计发现 A1~A5 只冻 Rust 侧、147 个 Python CLI 零冻结，
+                           且 2 个脚本的 `--json` 输出**裸 dict**（机器解析直接失败）却只 WARN。
   W2 无说明（docstring 首行为空）⇒ WARN（清单/可发现性）
 
 为什么"判据自己不能是事故源"写在判据里
@@ -48,7 +56,7 @@ r"""CLI 体检 —— 门禁域「CLI 契约」/「CLI 契约（自检）」
 判据联动（门禁）
 ================
 - **主检查**：`门禁.py::GATES`「CLI 契约」行（`--check --jobs 8 --check-doc`），**快档**（可离线）。
-- **自检**：同一脚本「CLI 契约（自检）」行（`--self-test`，**29 例**，临时目录真跑）。
+- **自检**：同一脚本「CLI 契约（自检）」行（`--self-test`，**42 例**，临时目录真跑）。
   ⚠️ 必须两行：`门禁可信度.py::G2` 抓「只跑自检/真判据从不执行」两头。
 
 用法
@@ -57,7 +65,7 @@ r"""CLI 体检 —— 门禁域「CLI 契约」/「CLI 契约（自检）」
     python scripts\v2\质检\CLI体检.py --check               # 门禁用短输出
     python scripts\v2\质检\CLI体检.py --static-only         # 只静态（秒级，不真起进程）
     python scripts\v2\质检\CLI体检.py --json                # envelope schema=1
-    python scripts\v2\质检\CLI体检.py --self-test           # 判据自证 39 例
+    python scripts\v2\质检\CLI体检.py --self-test           # 判据自证 42 例
     python scripts\v2\质检\CLI体检.py --write-doc           # 重写 .agents\docs\CLI清单.md
     python scripts\v2\质检\CLI体检.py --check-doc           # 只比对清单是否最新（不一致 rc=1）
     python scripts\v2\质检\CLI体检.py --list                # 打印 CLI 清单（就是清单正文）
@@ -128,14 +136,67 @@ LIBRARY_REGISTRY = {
     "scripts/v2/期货规则.py": "期货域规则表（被落地/质检/apps.live 3 处 import），无 argv",
 }
 
-#: **"数据流 JSON"登记**（不是 envelope，但也不是缺陷）：这些脚本的 `--json` 输出的是
-#: **数据本身**（快照 payload / 抓取统计 / 对拍明细），消费方要的就是它，套 envelope 反而改变契约。
-#: 登记即"知情豁免"：新增未登记的 `--json 无 schema` 仍判 W1（WARN），存量条目消失时提示摘除。
+#: **"数据流 JSON"登记**（不是 envelope，但也不是"永久豁免"）。
+#:
+#: 🔴 **2026-10-26 改（DEF-20261026-41）**：原口径是 `{rel: 理由}` —— 登记即**静默放行**
+#: （连 WARN 都不打），于是这三条成了"契约盲区"，且**没有到期机制**。现口径：
+#:   · 每条**必须**带 `def` = 一条**仍 open** 的缺陷单 id（存在性 + 状态**可核**，读 `工作区\缺陷单\`）；
+#:   · 锚缺失 / id 不存在 / 单已关 ⇒ **F12 FAIL**（登记会自己过期，不会长成遮羞布）；
+#:   · 锚仍 open ⇒ **W12 WARN**（每次运行点名，不可能再静默）。
+#: 判据逻辑见 `_bare_def_state()`；`--write-doc` 会把锚一起写进 CLI清单 §3b。
 BARE_JSON_REGISTRY = {
-    "scripts/v2/落地/实时快照.py": "输出快照 payload（bars 子集 + 覆盖率），通道健康检查直接吃",
-    "scripts/v2/落地/ETF日更.py": "输出拉取统计（dry_run/pulled_rows/events），编排器读来记账",
-    "scripts/v2/质检/因子对拍.py": "输出对拍明细（逐项 PASS/FAIL + payload），`--full` 交付档用",
+    "scripts/v2/落地/实时快照.py": {
+        "why": "输出快照 payload（bars 子集 + 覆盖率），通道健康检查直接吃",
+        "def": "DEF-20261026-41"},
+    # ⚠️ 2026-10-26 摘除 2 条（W6 提示"登记已过期"）：`落地/ETF日更.py` 与
+    # `质检/因子对拍.py` 的 `--json` 已改成 envelope（源码里有 `"schema": 1`）⇒ 登记必须摘，
+    # 否则它就是一条"过期豁免"（本判据 2026-10-26 起把过期登记也判 W12/W6 可见）。
 }
+
+def _def_state_for(def_id: str, root: Path | None = None) -> str:
+    """缺陷单锚的存活状态（`ok` / `no_anchor` / `missing` / `closed`；DEF-20261026-41）。
+
+    **存在性 + 状态可核**：这是"登记 ≠ 永久豁免"的落地方式 ——
+      · `missing`：id 形如 DEF-… 但**缺陷单库里没有这张单**（同 `反模式扫描.py` 的授权锚做法）；
+      · `closed` ：单存在但已 `closed`/`accepted` ⇒ 豁免到期（该去转 envelope 或改契约了）。
+    `_DEF_LIVE` 是自检注入的"活锚"集合（夹具目录里没有真单库，不能让自检依赖真实单状态）。
+    """
+    did = (def_id or "").strip()
+    if not did:
+        return "no_anchor"
+    if did in _DEF_LIVE:
+        return "ok"
+    m = re.fullmatch(r"DEF-(\d{8})-(\d{2})", did)
+    if not m:
+        return "missing"
+    p = (root or ROOT) / "工作区" / "缺陷单" / f"{m.group(1)}-{m.group(2)}" / "缺陷单.md"
+    if not p.is_file():
+        return "missing"
+    try:
+        txt = p.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return "missing"
+    st = ""
+    for ln in txt.splitlines()[:20]:
+        if ln.strip().startswith("status:"):
+            st = ln.split(":", 1)[1].strip()
+            break
+    return "closed" if st in ("closed", "accepted") else "ok"
+
+
+def _bare_def_state(rel: str, root: Path | None = None) -> tuple[str, str, str]:
+    """`(state, def_id, why)` —— 数据流 JSON 登记的**锚是否还活着**（DEF-20261026-41）。"""
+    ent = BARE_JSON_REGISTRY.get(rel)
+    if not isinstance(ent, dict):
+        return "no_anchor", "", (ent if isinstance(ent, str) else "")
+    why = str(ent.get("why") or "")
+    did = str(ent.get("def") or "").strip()
+    return _def_state_for(did, root), did, why
+
+
+#: `--self-test` 用的"活锚"注入集合（夹具目录里没有真缺陷单库）。空集 = 现读磁盘。
+_DEF_LIVE: set[str] = set()
+
 
 #: `--help` 探测的最长容忍秒数：超过 ⇒ WARN「help 前面有重活」（比如模块级就在扫全库）。
 #: 🔴 2026-10-20 复盘轮：**12 → 20 秒**。12s 在高负载/并发探测下会飘（同一批脚本空载 0 条、
@@ -1107,13 +1168,27 @@ def judge(root: Path, jobs: int = 8, timeout: float = 45.0, static_only: bool = 
         # F6 静态：未知旗标拒绝路径（argparse 自动 / 守卫 / getopt+GetoptError / 显式"未知参数"分支）
         if not (e["help_path"] == "argparse" or e["guard"] or e["reject_path"] or e["getopt_ok"]):
             fails.append(f"F6 无未知旗标拒绝路径 {rel}（补 `_cli.guard_argv` 或 argparse；已拒绝动态探测）")
-        # W1/W2
+        # F12 / W12：`--json` 必须给 envelope（DEF-20261026-41；原 W1 只 WARN）
         if e["json_flag"] and not e["schema_lit"]:
             if rel in BARE_JSON_REGISTRY:
                 bare_json_seen.add(rel)
+                _st, _did, _why = _bare_def_state(rel)
+                if _st == "ok":
+                    warns.append(f"W12 `--json` 输出裸 dict（未套 envelope schema=1）{rel}"
+                                 f" —— 登记锚 {_did} 仍 open（{_why}）⇒ 待转 envelope 或改契约")
+                elif _st == "closed":
+                    fails.append(f"F12 数据流 JSON 登记的锚**已关单** {rel}（{_did}）—— "
+                                 f"豁免到期：转 envelope（`{{\"schema\":1,…}}`）或改写契约冻结清单 §1.A")
+                elif _st == "missing":
+                    fails.append(f"F12 数据流 JSON 登记的锚**不存在** {rel}（{_did}）—— "
+                                 f"缺陷单库里没有这张单（存在性可核，同 反模式扫描 的授权锚）")
+                else:
+                    fails.append(f"F12 数据流 JSON 登记**未绑 DEF 锚** {rel} —— "
+                                 f"登记不是永久豁免：写 `\"def\": \"DEF-YYYYMMDD-NN\"`（仍 open 的单）")
             else:
-                warns.append(f"W1 --json 但源码无 \"schema\" 字面 {rel}"
-                             f"（envelope 契约：契约冻结清单 §1.A；若确属数据流 JSON，登记 BARE_JSON_REGISTRY）")
+                fails.append(f"F12 `--json` 但源码无 \"schema\" 字面 {rel}"
+                             f"（envelope 契约：契约冻结清单 §1.A；确属数据流 JSON 必须登记 "
+                             f"BARE_JSON_REGISTRY 并绑**仍 open** 的 DEF 锚）")
         elif rel in BARE_JSON_REGISTRY:
             warns.append(f"W6 数据流 JSON 登记已过期 {rel}（现在有 envelope 了，请摘除登记）")
         if not e["doc_first"]:
@@ -1479,13 +1554,19 @@ def render_doc(j: dict) -> str:
         lines.append(f"| `{rel}` | {why} |")
     lines += [
         "",
-        "## 3b. 数据流 JSON（`--json` 输出数据本身，不套 envelope — 已登记）",
+        "## 3b. 数据流 JSON（`--json` 输出数据本身，不套 envelope — 已登记 + **绑活 DEF 锚**）",
         "",
-        "| 入口 | 输出是什么 |",
-        "|:--|:--|",
+        "> 判据 = **F12**（2026-10-26，DEF-20261026-41）：未登记 ⇒ FAIL；登记的锚缺失/已关单 ⇒ FAIL；",
+        "> 锚仍 open ⇒ W12 WARN（每次运行点名）。**登记不是永久豁免。**",
+        "",
+        "| 入口 | 输出是什么 | 锚（仍 open 的单） |",
+        "|:--|:--|:--|",
     ]
     for rel in j.get("bare_json", []):
-        lines.append(f"| `{rel}` | {BARE_JSON_REGISTRY.get(rel, '')} |")
+        _ent = BARE_JSON_REGISTRY.get(rel)
+        _why = _ent.get("why", "") if isinstance(_ent, dict) else str(_ent or "")
+        _did = _ent.get("def", "") if isinstance(_ent, dict) else ""
+        lines.append(f"| `{rel}` | {_why} | {_did or '(缺)'} |")
     # ── §3c 写数据层命令 × `--dry-run`（2026-10-21 批 C：把工作区手写的 dry_run矩阵.md 资产化）
     #  为什么写进清单而不留在工作区：工作区文件按约定"可整体清理"，而这张矩阵是 W11 的配套口径
     #  ⇒ 清掉就等于判据失去解释。机械生成 ⇒ 永不漂。
@@ -1817,7 +1898,22 @@ a = ap.parse_args()
 print(json.dumps({"n": 1}))
 sys.exit(0)
 ''',
-    }, set(), {"W1"}),
+    }, {"F12"}, set()),
+
+    # 🔴 DEF-20261026-41：**已登记 + 活锚** ⇒ 只 WARN（不静默、也不 FAIL —— 缺陷单还开着）
+    ("bare_json_registered_live", {
+        "scripts/v2/落地/实时快照.py": '''# -*- coding: utf-8 -*-
+"""已登记的数据流 JSON（快照 payload）：--json 输出数据本身，不套 envelope。"""
+import argparse, json, sys
+for _s in (sys.stdout, sys.stderr):
+    _s.reconfigure(encoding="utf-8", errors="replace")
+ap = argparse.ArgumentParser(description=__doc__)
+ap.add_argument("--json", action="store_true")
+a = ap.parse_args()
+print(json.dumps({"bars": 1}))
+sys.exit(0)
+''',
+    }, set(), {"W12"}),
 
     ("library_exempt", {
         "scripts/v2/_cli.py": FIX_CLI,
@@ -1939,7 +2035,7 @@ a = ap.parse_args()
 print("OK ✓")
 sys.exit(0)
 ''',
-    }, {"F3"}, {"W1"}),
+    }, {"F3", "F12"}, set()),
 
     ("reconf_gbk", {
         # G4：reconfigure 到 gbk 也算兜底 ⇒ 反而钉死 GBK
@@ -1955,7 +2051,7 @@ a = ap.parse_args()
 print("OK ✓")
 sys.exit(0)
 ''',
-    }, {"F3"}, {"W1"}),
+    }, {"F3", "F12"}, set()),
 
     ("help_no_usage", {
         # G5：--help 只打一行弃用通知，零用法信息
@@ -1990,7 +2086,7 @@ if not a.input:
 print("主流程")
 sys.exit(0)
 ''',
-    }, {"F6"}, {"W1"}),
+    }, {"F6", "F12"}, set()),
 
     ("f7_dynamic_argv", {
         # G7：调用点用 `+ EXTRA` 拼旗标 ⇒ 静态扫不到，必须至少 WARN
@@ -2334,9 +2430,16 @@ _BENIGN_W = {"F9/F10", "W2", "W3", "W5", "W6", "W7", "W8"}
 
 
 def self_test(timeout: float = 4.0) -> int:
-    """39 例：正例必过 / 负例必红（每条判据都有能变红的样本）。"""
+    """42 例：正例必过 / 负例必红（每条判据都有能变红的样本）。
+
+    其中 1 例是 DEF-20261026-41 的 F12（未登记裸 dict ⇒ FAIL）、1 例是 W12（已登记+活锚 ⇒ WARN），
+    另有 4 例锚存活状态直接断言（`_def_state_for` 用临时缺陷单库，**不依赖真实单状态** ——
+    否则真单一关单，自检就跟着变红）。
+    """
     bad = 0
     n = 0
+    global _DEF_LIVE
+    _DEF_LIVE = {"DEF-20261026-41"}      # 夹具目录里没有真缺陷单库 ⇒ 注入"活锚"
     for name, files, want_f, want_w in CASES:
         n += 1
         tmp = Path(tempfile.mkdtemp(prefix=f"cli_check_{name}_"))
@@ -2358,7 +2461,38 @@ def self_test(timeout: float = 4.0) -> int:
                  f"  ← 期望 fail={sorted(want_f)} warn⊇{sorted(want_w)}；"
                  f"多出 {sorted(unexpected_w)} 缺 {sorted(missing_w)}"))
     print(f"CLI体检 self-test：{n - bad}/{n} 例通过" + ("" if bad == 0 else f"（{bad} 例不过）"))
+    if bad == 0 and not _anchor_selftest():
+        bad += 1
+        print("  FAIL anchor_states        ← F12 的锚存活判据（活/已关单/不存在/未绑）有一例不符")
     return 0 if bad == 0 else 1
+
+
+def _anchor_selftest() -> bool:
+    """F12 锚存活状态的**直接断言**（4 例）：用临时缺陷单库，不碰真库、不依赖真实单状态。"""
+    global _DEF_LIVE
+    tmp = Path(tempfile.mkdtemp(prefix="cli_check_anchor_"))
+    try:
+        d = tmp / "工作区" / "缺陷单" / "20261026-88"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "缺陷单.md").write_text("---\nid: DEF-20261026-88\nstatus: closed\n---\n", encoding="utf-8")
+        d2 = tmp / "工作区" / "缺陷单" / "20261026-89"
+        d2.mkdir(parents=True, exist_ok=True)
+        (d2 / "缺陷单.md").write_text("---\nid: DEF-20261026-89\nstatus: open\n---\n", encoding="utf-8")
+        saved, _DEF_LIVE = _DEF_LIVE, set()        # 关掉注入 ⇒ 走真实"读临时库"路径
+        try:
+            cases = [
+                ("活锚（status=open）⇒ ok", _def_state_for("DEF-20261026-89", tmp) == "ok"),
+                ("已关单 ⇒ closed（豁免到期）", _def_state_for("DEF-20261026-88", tmp) == "closed"),
+                ("库里没这张单 ⇒ missing", _def_state_for("DEF-20261026-99", tmp) == "missing"),
+                ("空锚 ⇒ no_anchor", _def_state_for("", tmp) == "no_anchor"),
+            ]
+        finally:
+            _DEF_LIVE = saved
+        for name, ok in cases:
+            print(f"  {'PASS' if ok else 'FAIL'} anchor:{name}")
+        return all(ok for _n, ok in cases)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 # ────────────────────────────────────────────────────────────── CLI
@@ -2374,7 +2508,7 @@ def main(argv: list[str] | None = None) -> int:
                     help="单次探测超时秒（默认 45；并发探测下重导入脚本会飘，见 W3）")
     ap.add_argument("--help-max-secs", type=float, default=HELP_MAX_SECS, dest="help_max",
                     help=f"--help 耗时告警线（默认 {HELP_MAX_SECS}s）")
-    ap.add_argument("--self-test", action="store_true", help="判据自证（39 例）")
+    ap.add_argument("--self-test", action="store_true", help="判据自证（42 例）")
     ap.add_argument("--write-doc", action="store_true", help="重写 CLI清单.md")
     ap.add_argument("--check-doc", action="store_true", help="只比对 CLI清单.md 是否最新")
     ap.add_argument("--list", action="store_true", help="打印 CLI 清单正文")

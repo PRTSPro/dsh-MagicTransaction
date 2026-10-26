@@ -44,7 +44,7 @@ for _stream in (sys.stdout, sys.stderr):
         pass
 
 _KNOWN_FLAGS = ("--起", "--止", "--json", "--验证", "--dry-run")
-_KNOWN_SWITCHES = ("--允许缺日", "--self-test")
+_KNOWN_SWITCHES = ("--允许缺日", "--full-window", "--self-test")
 
 import json                                                      # noqa: E402
 import os                                                        # noqa: E402
@@ -456,6 +456,21 @@ def main() -> int:
 
     # 🕒 默认终点**锚数据不锚钟**（显式 --止 时不查库，省一次扫描）
     last_cov = last_covered_day(con_ann) if we_exp is None else None
+    # 🔴 `--full-window`（2026-10-26，DEF-20261026-25）：**全窗重投影**。
+    # 病：派生是**增量窗口**（`last_success-1` ~ 今天），而 `ann_master` 会被后续回填/幂等
+    # upsert 改写**旧日期** ⇒ 那些日子的投影**永远不刷新** ⇒ fin 三表逐渐少于 ann_master 的
+    # 投影（实测 ann_disclosure 少 139 行，集中在老日子）。本开关把窗口钉成
+    # `min(ann_master) ~ 公告域最后覆盖日`，整段 DELETE+INSERT 重放（幂等，仍受覆盖门约束）。
+    if "--full-window" in argv:
+        _lo = con_ann.execute("SELECT min(ann_date) FROM ann.ann_master").fetchone()[0]
+        if not _lo:
+            log("rejected: ann_master 无数据，--full-window 无从重放")
+            emit(False, code="rejected", msg="ann_master 无数据")
+            con_ann.close()
+            return 1
+        _hi = last_covered_day(con_ann) or str(_lo)
+        ws_exp, we_exp = str(_lo).replace("-", ""), str(_hi).replace("-", "")
+        log(f"--full-window：钉住 {ws_exp}~{we_exp}（整段重放，不走增量窗口）")
     ws, we, anchor = default_window(st.get("last_success"), last_cov,
                                     time.strftime("%Y%m%d"), ws_exp, we_exp)
     log(f"窗口口径：{anchor}｜公告域最后覆盖日 {last_cov or '（无覆盖）'}")

@@ -252,7 +252,10 @@ def attach_lake(con, alias: str = "biz", read_only: bool = True):
 
 # ---------------------------------------------------------------- 数据写方钩子
 
-MD_TOOLS = Path(r"E:\A-data\scripts\md_tools\target\release\md_tools.exe")
+#: md_tools 二进制（写方收尾钩子要调它）。**走 `ROOT` 派生**（DEF-20261026-38）：
+#: 原来写死 `E:\A-data\...`，容器里 `ADATA_ROOT=/opt/adata` 时会去读一个不存在的路径
+#: （钩子是 fail-open 的 ⇒ 静默不备份，最坏的一种失败）。
+MD_TOOLS = ROOT / "scripts" / "md_tools" / "target" / "release" / "md_tools.exe"
 
 
 def notify_backup() -> bool:

@@ -20,7 +20,7 @@ r"""CLI 注册表 —— **命令面的唯一真相**（2026-10-20 CLI 升级轮
 | `domain` / `verb` | 路由：`adata <domain> <verb>` | F11 |
 | `kind` | `py` = 独立脚本 / `rust` = md_tools 子命令 / `py-m` = `python -m` 模块 | F11 |
 | `entry` | py: 相对仓根路径；rust: `md_tools`；py-m: 模块名 | F11 |
-| `stability` | `稳定`（被门禁/编排/计划任务引用）/ `工作台`（人工按需）/ `一次性`（看完即弃、已退役） | 机械生成后人工复核 |
+| `stability` | `稳定`（被门禁/编排/计划任务引用）/ `工作台`（人工按需）/ `实验`（已能跑但形态/契约仍会变，别写进自动化）/ `一次性`（看完即弃、已退役） | 机械生成后人工复核 + 导入期校验 |
 | `writes` | **会写数据层**（lake 写挂载 / 原始层写入）⇒ 必须能 `--dry-run` 或登记豁免 | F15 |
 | `machine` | **必须**提供机器接口（`--json` + envelope schema=1） | W11 |
 | `dry` | 当前是否已支持 `--dry-run`（实测基线，不是要求） | F15 对照 |
@@ -112,6 +112,10 @@ _PY: list[dict] = [
     dict(domain="land", verb="财务指标工厂", kind="py", entry="scripts/v2/落地/财务指标工厂.py", stability="稳定", writes=True, machine=True, dry=False, doc="⑩ 财务指标工厂:gpcw 三大报表 → fina_indicator 派生指标(ind_calc 表)"),
     dict(domain="land", verb="财务数据落地", kind="py", entry="scripts/v2/落地/财务数据落地.py", stability="工作台", writes=False, machine=False, dry=True, doc="T6 · 落地_财务数据"),
     dict(domain="land", verb="财务时点事件落地", kind="py", entry="scripts/v2/落地/财务时点事件落地.py", stability="稳定", writes=True, machine=True, dry=True, doc="财务时点事件落地 —— 把口径正本 fin_point_views.sql 物化进 ducklake_fin。"),
+    # 2026-10-26 新增（DEF-20261026-39）：九张财务事实表 → `biz` 视图的**唯一重铸入口**。
+    # 此前入口在链外（`财务数据落地.py::register_views`，tushare 凭据双死）⇒ 视图年列表冻结。
+    # `--plan` = 只读核对（哪些年"文件在、视图不读"）；真铸会写 biz lake catalog（`writes=True`）。
+    dict(domain="land", verb="财务视图重铸", kind="py", entry="scripts/v2/落地/财务视图重铸.py", stability="稳定", writes=True, machine=True, dry=True, doc="九张财务事实表 → biz 视图（**目录扫描**，新一年文件自动可见）；在役入口 = 财务免费源日更.py --重建视图"),
     dict(domain="meta", verb="元数据清洗", kind="py", entry="scripts/v2/元数据/元数据清洗.py", stability="工作台", writes=False, machine=True, dry=True, doc="数据清洗(全做版)"),
     dict(domain="meta", verb="同步元数据表", kind="py", entry="scripts/v2/元数据/同步元数据表.py", stability="工作台", writes=False, machine=True, dry=False, doc="把元数据映射表写入业务层 lake(2026-09-28 起;原 minute_v2.duckdb 已退役)"),
     dict(domain="qc", verb="A股制度与流动性实测", kind="py", entry="scripts/v2/质检/A股制度与流动性实测.py", stability="工作台", writes=False, machine=True, dry=False, doc="A股制度与流动性实测：用本机全量分钟数据实证交易制度约束与容量锚。"),
@@ -289,7 +293,45 @@ BY_KEY: dict[tuple[str, str], dict] = {(c["domain"], c["verb"]): c for c in COMM
 DOMAIN_ORDER: tuple[str, ...] = ("data", "land", "qc", "meta", "contract", "md", "app")
 DOMAINS: tuple[str, ...] = tuple(d for d in DOMAIN_ORDER if any(c["domain"] == d for c in COMMANDS))
 
-STABILITIES: tuple[str, ...] = ("稳定", "工作台", "一次性")
+#: 稳定性分档 —— **每档都必须在这里列出来**（`adata help` 的分档汇总 / 排序键 / `by_stability()`）。
+# 🔴 2026-10-26（DEF-20261026-22，实测事故）：本元组少一档「实验」⇒ `adata help` 直接崩
+#   （`adata.py:113` `REG.STABILITIES.index("实验")` → `ValueError: tuple.index(x): x not in tuple`，
+#   rc=1 崩了 3 天），而 `adata help qc` 走过滤分支时**静默少 3 条**（头行写「共 162 条
+#   （99/54/6）」= 159，差 3）。当时**没有任何判据跑 `adata help`**（CLI体检只探各脚本自己的
+#   `--help`、契约兼容性只探 md_tools）⇒ 自指式假绿。
+#   修法两层：① 本元组补齐四档（**如实展示**「实验」比静默隐藏安全）；
+#            ② 下面 `_validate_stabilities()` 在**导入期 fail-closed** —— 任何条目的
+#               stability 不在本元组里，本模块 import 即抛错（而不是等某个分支那行才崩）。
+#   判据 = 门禁「CLI 统一入口」域（`adata help` / `--json` / `help <域>` 必须 rc=0 且条数自洽）。
+STABILITIES: tuple[str, ...] = ("稳定", "工作台", "实验", "一次性")
+
+
+def _validate_stabilities(commands: list[dict], valid: tuple[str, ...]) -> None:
+    """导入期校验：`stability ∈ STABILITIES`，与 `verb/domain` 唯一性一并 fail-closed。
+
+    为什么在 import 期而不是在 `stats()`/`help` 里：注册表是**声明**，声明坏了要在它被
+    **第一次读**的时候炸，而不是等某条代码路径（`help` 的无域分支）撞上它。2026-10-26 的事故
+    正是"只有无域分支用 index()，所以全量 help 崩、`help qc` 静默少 3 条"。
+    """
+    bad = [f'{c.get("domain")}/{c.get("verb")} stability={c.get("stability")!r}'
+           for c in commands if c.get("stability") not in valid]
+    if bad:
+        raise RuntimeError(
+            f"CLI注册表：{len(bad)} 条命令的 stability 不在 STABILITIES{valid} 里 ⇒ "
+            f"`adata help` 会崩或静默丢命令。违规：{'; '.join(bad[:8])}"
+            + ("…" if len(bad) > 8 else ""))
+    seen: dict[tuple, str] = {}
+    dup = []
+    for c in commands:
+        k = (c.get("domain"), c.get("verb"))
+        if k in seen:
+            dup.append(f"{k[0]}/{k[1]}")
+        seen[k] = c.get("entry") or ""
+    if dup:
+        raise RuntimeError(f"CLI注册表：{len(dup)} 条 (域,动词) 重复（BY_KEY 会互相覆盖）⇒ {', '.join(dup[:8])}")
+
+
+_validate_stabilities(COMMANDS, STABILITIES)
 
 
 def lookup(domain: str, verb: str) -> dict | None:
@@ -369,3 +411,26 @@ def stats() -> dict:
         machine=sum(1 for c in COMMANDS if c["machine"]),
         dry=sum(1 for c in COMMANDS if c["dry"]),
     )
+
+
+def consistency() -> list[str]:
+    """自洽判据（DEF-20261026-22）：`n` == 分档求和 == 域求和 == `len(COMMANDS)`。
+
+    为什么需要：这三个数分别出现在「头行条数」「`--json` 的 n」「分档汇总」里，
+    **任何一处对不上就说明有命令没被列出**（并且判据必须能自己说出差在哪）。
+    返回问题清单（空 = 自洽）；`adata help` 会把它当 rc=1 的依据。
+    """
+    out: list[str] = []
+    st = stats()
+    n_st = sum(st["by_stability"].values())
+    n_dom = sum(st["by_domain"].values())
+    n_all = len(COMMANDS)
+    if not (st["n"] == n_st == n_dom == n_all):
+        out.append(f"条数不自洽：n={st['n']} 分档求和={n_st} 域求和={n_dom} len(COMMANDS)={n_all}")
+    miss = [s for s, v in st["by_stability"].items() if v == 0]
+    if miss:
+        out.append(f"分档为空（可能是漏登记的 stability 档）：{miss}")
+    uniq = len({(c["domain"], c["verb"]) for c in COMMANDS})
+    if uniq != n_all:
+        out.append(f"(域,动词) 有重复：唯一键 {uniq} < 条目 {n_all}")
+    return out

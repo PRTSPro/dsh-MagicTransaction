@@ -30,6 +30,7 @@ for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]:
 ROOT = Path(r"E:\A-data")
 sys.path.insert(0, str(ROOT / "scripts" / "v2"))
 from lakedb import LAKES, lake_attach, notify_backup                    # noqa: E402
+from _写后核对 import WriteVerifyError, commit_verified   # noqa: E402  DEF-20261026-32
 
 # 2026-09-29 DuckLake 化：池库 = ducklake_pools（catalog.db + parquet）；旧 pools.duckdb 留作回滚
 POOL_DIR = LAKES["pools"].catalog.parent
@@ -68,6 +69,13 @@ def _insert_batch(con, index_code, df, dmin, dmax):
                     [index_code, str(dmin), str(dmax)])
         con.register("ins_df", ins)
         con.execute("INSERT INTO index_weight_monthly SELECT * FROM ins_df")
+        # 🔴 写后读回（DEF-20261026-32）：原先 COMMIT 后**没有 count**，调用方/报告用的都是
+        # **入参行数** `len(ins)` —— 部分落库时"报告说写了 N 行"，实际库里少一截。
+        # 这里按 (指数, 区间) 回读实存行数并与入参对账（不符即 ROLLBACK + 抛，fail-closed）。
+        commit_verified(con, "index_weight_monthly",
+                        where="index_code=? AND trade_date>=? AND trade_date<=?",
+                        where_params=[index_code, str(dmin), str(dmax)],
+                        expect=len(ins), label=f"指数成分月度/{index_code} {dmin}~{dmax}")
         con.execute("COMMIT")
     except Exception:
         con.execute("ROLLBACK")

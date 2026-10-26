@@ -339,7 +339,12 @@ def event_multiplier(events, after=None, upto=None):
 
 
 def day_ledger(con, glob, start, end):
-    """逐日账本（⑥c 判据）：每天有数据的标的数 + ok/partial。"""
+    """逐日账本（⑥c 判据）：每天有数据的标的数 + ok/partial。
+
+    🔴 2026-10-26（DEF-20261026-28）：本函数**算得对但没人用** —— 它只是脚本内部返回值，
+    从不落盘，`ETF质检` 也不读 ⇒ 2026-10-20~10-23「每天只剩 3 只」时**全绿**。
+    现在由 `write_day_ledger()` 原子落成侧车 `etf_day_ledger.json`，并入 `ETF质检` E6 消费。
+    """
     rows = con.execute(f"""
         SELECT CAST(trade_date AS VARCHAR) d, count(DISTINCT ts_code) n
         FROM read_parquet('{glob}') WHERE trade_date BETWEEN DATE '{start}' AND DATE '{end}'
@@ -355,6 +360,29 @@ def day_ledger(con, glob, start, end):
             state = "partial"          # 当日未收盘 ⇒ 次日重跑收敛
         out.append({"date": d, "symbols": n, "state": state})
     return out
+
+
+def write_day_ledger(ledger: list, glob: str, *, path=None) -> str:
+    """把逐日账本**原子落盘**成侧车 JSON（`.tmp` → `os.replace`，与事实层同一落盘纪律）。
+
+    ⚠️ 为什么不建 lake 表：ETF 域**不在 9 个 lake 里**（数据只有 `fact\\etf\\*.parquet`），
+    建表就要另起一个写锁域、且与 23:00 主链抢锁 —— 一张只读侧车足够判据消费。
+    文件里同时写**生成时刻**与**事实层最新日**，用于"账本比事实层旧 ⇒ 不可信"这类自证。
+    """
+    p = pathlib.Path(path) if path else (DAY.parent / "etf_day_ledger.json")
+    doc = {
+        "schema": 1,
+        "_说明": "ETF 事实层逐日标的数账本（落地侧车；判据消费方 = 质检\\ETF质检.py 的 E6）。"
+                 "由 落地\\ETF日更.py::write_day_ledger 原子写；day_ledger() 判 partial 的口径 = "
+                 "某日标的数 < 0.9×本轮窗口峰值。",
+        "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "fact_max_date": (ledger[-1]["date"] if ledger else None),
+        "days": ledger,
+    }
+    tmp = p.with_suffix(p.suffix + ".tmp")
+    tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, p)
+    return str(p)
 
 
 # ── 统一日志（2026-10-12 接入）：人读输出照旧走下面那个 print，同一条同时落盘 logs\
@@ -642,6 +670,15 @@ def main() -> int:
         SELECT count(*) FROM x WHERE p IS NOT NULL AND p > 0 AND abs(close_adj/p - 1) > 0.25
              AND trade_date >= DATE '{start}'""").fetchone()[0]
     ledger = day_ledger(con, glob, start, time.strftime("%Y-%m-%d"))
+    # 🔴 DEF-20261026-28：**算出来的账本必须落盘并被判据消费**（此前只是内部返回值 ⇒ 全绿）。
+    # 落盘失败**不阻断**日更（数据本身已写好），但必须显式喊出来（不许静默）。
+    _led_path = ""
+    if not DRY[0]:
+        try:
+            _led_path = write_day_ledger(ledger, glob)
+        except Exception as _e:                                        # noqa: BLE001
+            print(f"⚠️ 逐日账本落盘失败（ETF质检 E6 将失去侧车核对）：{_e}", file=sys.stderr)
+    _bad_days = [x for x in ledger if x["state"] != "ok"]
     print(f"完成：新增 {added:,} 行 / 覆盖 {replaced:,} 行 / 因子修正 {fixes:,} 行（{n_need} 起事件）| "
           f"事实层最新日 {latest} | 失败标的 {n_fail_codes} | 空返回 {n_empty_codes}"
           f"（真异常 {len(empty_real)} / 长期无数据 {len(empty_dead)} / 从无历史 "
@@ -654,6 +691,12 @@ def main() -> int:
     if events:
         keys = sorted(events)
         print(f"检出事件标的 {len(keys)} 只：{keys[:8]}{' …' if len(keys) > 8 else ''}")
+    if _bad_days:
+        print(f"  ⚠️ 逐日标的数不达标（< 0.9×窗口峰值）{len(_bad_days)} 天："
+              + "、".join(f"{x['date']}({x['symbols']})" for x in _bad_days[:6])
+              + " —— ETF质检 E6 会判红；补数见该判据的 detail", file=sys.stderr)
+    if _led_path:
+        print(f"  逐日账本已落盘：{_led_path}（{len(ledger)} 天）")
     # 🔴 A-02：**异常要让 rc 说话**（原先 `return 0` 恒成功 ⇒ 取数失败与空返回全链静默）。
     #    口径与同仓先例一致（`分钟腾讯日更.py`：fails 非空 ⇒ rc=1）；⑥c 步是 critical=False
     #    ⇒ 失败只记整轮 FAIL、不阻塞下游（可见性与"不误伤链"两者兼顾）。
@@ -670,7 +713,9 @@ def main() -> int:
             "empty_no_data": empty_dead[:20], "empty_never": empty_never[:20], "empties": empties[:20],
             "raw_layer": {"domain": "etf", "root": str(RAW_ROOT / "etf"), "ok": _RAW_OK,
                           "enabled": bool(_RAW_OK and not DRY[0]), "err": _RAW_ERR},
-            "broken_points": broken, "ledger": ledger, "seconds": round(time.time() - t0, 1),
+            "broken_points": broken, "ledger": ledger,
+            "ledger_path": _led_path, "ledger_bad_days": [x["date"] for x in _bad_days],
+            "seconds": round(time.time() - t0, 1),
             "factor_mode": "off" if a.no_factor else "qfq_event",
             "ok": not bad,
         }, ensure_ascii=False))

@@ -718,6 +718,28 @@ GATES = [
      str(ROOT),
      "F11 命令注册表 ↔ 实际入口**双向**一致：新脚本没登记（`adata help` 调不到）红 / "
      "登记了不存在的（死条目）红 / md_tools 子命令与注册表一一对应；实测 ~0.2s", True),
+    # 2026-10-26 新增（DEF-20261026-22）：**CLI 统一入口** —— 回答「`adata help` 到底跑不跑得起来」。
+    #
+    # 🔴 为什么必须单独成域：本仓的门面命令 **崩了 3 天没人知道**。实测 2026-10-26：
+    #    `%PY% scripts\v2\adata.py help` → rc=1，栈顶 `adata.py:113`
+    #    `REG.STABILITIES.index(c["stability"])` → `ValueError: tuple.index(x): x not in tuple`；
+    #    `--json` 同崩；`help qc`（过滤分支）rc=0 但头行写「共 162 条（99/54/6）」= **159**，静默少 3 条。
+    #    根因：`CLI注册表.py::STABILITIES` 少一档「实验」，而注册表有 3 条 `stability="实验"`
+    #    （远端实盘/远端部署/实盘数据面，2026-10-23 实盘容器化那批加进来的）。
+    #    为什么全绿：**没有任何判据执行过 `adata help`** —— 「CLI 契约」只探每个脚本自己的
+    #    `--help`、「契约兼容性」只探 Rust `md_tools`、「CLI 注册表」只比注册表 ↔ 文件；
+    #    于是 F11 那句提示语「脚本没登记 ⇒ `adata help` 看不到它们」的前提整体崩了却没人红。
+    #
+    # 判据：这条命令 rc=0（`adata help` 自己 fail-closed：① 注册表导入期校验
+    #    `stability ∈ STABILITIES`；② 头行/`--json` 的 `n` == 分档求和 == 域求和 == 条目数，
+    #    不自洽即 rc=1 并点名差在哪）。**故意不带旗标**：`--json` 也是同一条代码路径，
+    #    而带旗标会让「CLI 契约」F7 多一条"调用点传了未声明旗标"的 WARN（噪音，不是判据）。
+    # 回归：把 `STABILITIES` 里的「实验」删掉 ⇒ 本域 rc=1（负例自证
+    #    `工作区\缺陷单清理_20261026\gov-gate\_DEF22_负例自证.py` 8/8）。
+    ("CLI 统一入口", [str(ROOT / "scripts" / "v2" / "adata.py"), "help"],
+     str(ROOT / "scripts" / "v2"),
+     "统一入口可发现性：`adata help` rc=0 且条数自洽（n == 分档求和 == 域求和 == 注册表条目）；"
+     "注册表 stability 越界 ⇒ 导入期 fail-closed（DEF-20261026-22，含 8 例负例自证）", True),
     ("CLI 契约（自检）", [str(ROOT / "scripts" / "v2" / "质检" / "CLI体检.py"), "--self-test"],
      str(ROOT),
      "**34 例**（临时目录造夹具真跑）：无 help 必红 / docstring 里写 --help 不算 / 无关的 `== \"--help\"` 冒充帮助路径必红 / "
@@ -802,6 +824,28 @@ GATES = [
      "（迁盘残留即红）· 列注册表不得为空 · 抽样 5 个 data_file 必须在盘上 · "
      "退役 `bt` 目录不存在 ⇒ SKIP 不判红；7 例自证；实测 **0.5s**（2026-10-22 读数：九湖全 wal、"
      "data_path 全对、抽样文件全在）", True),
+    # 2026-10-26 新增（DEF-20261026-26）：**台账体检** —— 回答「事实台账自己会不会漂」。
+    #
+    # 🔴 为什么必须进门前判：`台账体检.py` 与 `发现回归.py` **此前都不在 81 域内**
+    #    （`grep -c "台账体检\|发现回归" 门禁.py` = 0）⇒ 台账可以一直烂而没有任何红灯。
+    #    实测 2026-10-26：`台账体检.py --json` → `ok:false`，两条 hard：
+    #    ① `facts[在役lake数].claims[1]` / `facts[池数].claims[1]` 指向**已删文档**
+    #       `.agents/docs/关键路径与数据规格.md`（2026-10-22 并入投资系统总纲）⇒ **扫描面为空 =
+    #       假归零**（"0 命中"看起来像"没有漂移"）；
+    #    ② `facts.门禁域数.value = 61`（2026-10-19 的读数）而门禁实测 **81 域**，且它的
+    #       `authority` 命令本身 rc=1（`%PY% -c …` 的引号在 shell 下被打散）——**判据先过期**。
+    #    台账是 00:30/03:00 复盘与 doc-sync 的**基线**，基线错了后面全错。
+    #
+    # 口径：本域跑 `台账体检.py`（**不带 `--json`**，避免 CLI 契约 F7 多一条"调用点旗标"噪音），
+    #    rc=0 即结构全过。**只挂结构版**：`发现回归.py --check` 要给 10+ 条历史发现逐条人判，
+    #    进快档会变成"天天红的噪音"（而噪音会训练人忽略红灯 —— DEF-20261026-23 的根因），
+    #    它该进夜间/复盘档，由专项批次处理（见缺陷单 §5⑤ 的反方考量）。
+    # 与「门禁自身完整性 I4」互锁：I4 判**值**（事实台账的门禁域数 == len(GATES)），本域判**结构**。
+    ("台账体检", [str(ROOT / "scripts" / "v2" / "质检" / "台账体检.py")],
+     str(ROOT / "scripts" / "v2" / "质检"),
+     "事实台账/发现台账的**结构**判据：value↔authority 必须都在 · measured 日期戳 · 声明模式有上下文锚 · "
+     "`claims.file` 必须存在（指向已删文档 ⇒ 扫描面为空 = **假归零** ⇒ 红）· 发现台账 id/state/"
+     "fingerprint/location 指针（DEF-20261026-26；实测 ~0.1s）", True),
     # 2026-10-22 新增：**陷阱台账** —— 治老板那句"有的已经过时、过期，有的确实存在"的**根**。
     # 台账当时是散文：2,351 行 / 230 条里只有 22 条带"已修"、3 条带"未修"、**0 条有过期机制**
     # ⇒ 读的人分不清"还活着"和"早修了"。本域把"每条必须交代四件事"变成可判事实：
@@ -919,6 +963,149 @@ def scan_conclusion(text: str) -> str:
     return lines[-1]
 
 
+# ── 门禁自身完整性（2026-10-26 新增；DEF-20261026-34）────────────────────────────
+# 🔴 **为什么要它**：门禁的每个域都靠「载体脚本路径」跑判据，而这些路径**没有版本控制的约束**。
+#   实测事故（2026-10-26 审计）：`磁盘水位` 域与其注册表条目一起加进来，但载体
+#   `scripts\v2\质检\磁盘水位.py` **是 untracked**（`git ls-files` 查无）⇒ 提交/克隆/回滚之后
+#   门禁会因缺文件而红（更糟：域被静默跳过），而**当时没有任何判据看得见**（"注册表同构"
+#   只看 lake 注册表、"CLI 注册表"只看注册表 ↔ 文件在场）。
+#   同族教训：`门禁域清单与演进.md` 的 A5 只判"域名有没有登记"，判不到"载体在不在库里"。
+#
+# 判据（任一 FAIL ⇒ 整体 rc=1，且在跑任何域**之前**就停 —— 载体的洞会让后面的结论都不可信）：
+#   I1 每个域的载体文件在盘上（仓外路径也算 FAIL）；
+#   I2 每个域的载体在 **git 索引**里（`git ls-files`，一次调用比 81 次 `--error-unmatch` 快得多）；
+#   I3 域名不重复（重复会让 `--only` 命中两条、也让「上次全量绿」台账串号）。
+# ⚠️ I2 的**降级口径**：`git` 不可用 / 不是仓库 ⇒ 只 WARN 并**明说这条判据没跑**（zip 导出的
+#   副本没有 .git，此时"不在索引里"不是缺陷）；git 可用而载体真不在索引 ⇒ **FAIL 不降级**。
+
+_GIT_TRACKED: dict[str, 'tuple[set[str] | None, str]'] = {}
+
+
+def _enclosing_repo(p: Path) -> Path | None:
+    """最近的自包含 git 仓根（`p` 或其祖先里有 `.git`；不越过仓根 E:\\A-data）。
+
+    🔴 **为什么不是"只要主仓索引"**：本仓有**已定稿的 Git 边界**（AGENTS.md「Git 与远端边界」）——
+    `apps\\strategy\\` / `apps\\live\\` / `apps\\sim_train\\` / `apps\\dsh_modes_preset\\` 是
+    **独立本地仓、永不入远端**（`.gitignore` 显式忽略整目录）。首版判据只查主仓索引，
+    一跑就把那两个 `run_all.py` 判红 —— 那是**假红**（它们在自己的仓里是被跟踪的），
+    而假红与漏报一样伤。所以口径是：**载体必须在"它所属的那个仓"的索引里**。
+    """
+    d = p if p.is_dir() else p.parent
+    while True:
+        if (d / ".git").exists():
+            return d
+        if d == ROOT or d.parent == d:
+            return None
+        d = d.parent
+
+
+def _git_tracked(repo: Path) -> 'tuple[set[str] | None, str]':
+    """某个仓里全部被跟踪文件的相对路径集合（`/` 分隔）；不可用时给原因。按仓缓存。"""
+    key = str(repo).lower()
+    if key in _GIT_TRACKED:
+        return _GIT_TRACKED[key]
+    try:
+        r = subprocess.run(["git", "-c", "core.quotePath=false", "ls-files", "-z"],
+                           cwd=str(repo), capture_output=True, timeout=180)
+    except (FileNotFoundError, OSError, subprocess.SubprocessError) as e:
+        _GIT_TRACKED[key] = (None, f"git 不可用（{type(e).__name__}）")
+        return _GIT_TRACKED[key]
+    if r.returncode != 0:
+        err = (r.stderr or b"").decode("utf-8", "replace").strip().splitlines()
+        _GIT_TRACKED[key] = (None, f"git ls-files 在 {repo} 下 rc={r.returncode}"
+                                  f"（{err[0][:100] if err else '无 stderr'}）")
+        return _GIT_TRACKED[key]
+    items = [x.replace("\\", "/") for x in r.stdout.decode("utf-8", "replace").split("\0") if x]
+    _GIT_TRACKED[key] = (set(items), "")
+    return _GIT_TRACKED[key]
+
+
+def check_carriers(gates_gates=None) -> 'tuple[list[str], list[str]]':
+    """门禁自身完整性：返回 (FAIL 清单, WARN 清单)。纯只读，实测 ~0.15s（含 2~3 个仓的 git 调用）。"""
+    gates_gates = GATES if gates_gates is None else gates_gates
+    fails: list[str] = []
+    warns: list[str] = []
+
+    names = [g[0] for g in gates_gates]
+    dup = sorted({n for n in names if names.count(n) > 1})
+    if dup:
+        fails.append(f"I3 域名重复 {len(dup)} 个：{', '.join(dup)}")
+
+    untracked: list[str] = []
+    for g in gates_gates:
+        p = Path(g[1][0])
+        try:
+            r = str(p.resolve().relative_to(ROOT)).replace("\\", "/")
+        except ValueError:
+            fails.append(f"I1 域载体在仓外：{g[0]} → {p}")
+            continue
+        if not p.is_file():
+            fails.append(f"I1 域载体不存在：{g[0]} → {r}")
+            continue
+        repo = _enclosing_repo(p.resolve())
+        if repo is None:
+            fails.append(f"I2 域载体不在任何 git 仓内：{g[0]} → {r}")
+            continue
+        tracked, why = _git_tracked(repo)
+        if tracked is None:
+            warns.append(f"I2 **本次没跑**（{why}）—— {r} 的索引核对没过，别当它过了")
+            continue
+        try:
+            rp = str(p.resolve().relative_to(repo)).replace("\\", "/")
+        except ValueError:
+            rp = r
+        if rp not in tracked:
+            untracked.append(f"{g[0]}→{r}")
+    if untracked:
+        fails.append(f"I2 域载体不在**所属仓**的 git 索引内 {len(untracked)} 个"
+                     f"（提交/克隆/回滚后会缺文件，门禁在那时会坏）：" + "; ".join(untracked[:8])
+                     + ("…" if len(untracked) > 8 else "")
+                     + "（修：`git add` 载体脚本；或先把该域从 GATES 撤下）")
+
+    # I4 事实台账的「门禁域数」必须 == GATES 实际域数（DEF-20261026-26 的"自漂"根治）。
+    # 为什么放在这里而不是台账体检里：台账体检只判**结构**（字段在不在、模式合不合法），
+    # 判不到"这个数是不是真的"；而域数是**门禁自己产出的**（len(GATES)）⇒ 唯一能自动比的
+    # 地方就是门禁本体。2026-10-26 实测：台账写 61、门禁 81，差 20 个域，而**没有任何红灯**。
+    try:
+        _led = json.loads((ROOT / ".agents" / "state" / "事实台账.json")
+                          .read_text(encoding="utf-8-sig"))
+        _v = ((_led.get("facts") or {}).get("门禁域数") or {}).get("value")
+        if _v is None:
+            warns.append("I4 事实台账里没有「门禁域数」这一条 —— 本次没核对域数")
+        elif int(_v) != len(gates_gates):
+            fails.append(f"I4 事实台账 `门禁域数` = {_v} 而门禁实测 {len(gates_gates)} 域"
+                         f"（台账是复盘/doc-sync 的基线，值不对 ⇒ 全仓文档都在按旧值校验。"
+                         f"修：改 .agents\\state\\事实台账.json 的 value/measured，再跑 "
+                         f"`事实台账.py --check`）")
+    except Exception as _e:                       # noqa: BLE001 —— 读不到 ≠ 对得上
+        warns.append(f"I4 事实台账读不到（{type(_e).__name__}）—— 本次没核对域数")
+    return fails, warns
+
+
+def _carrier_of(argv: list[str]) -> str:
+    """域载体（判据 id）：argv[0] 相对仓根的路径（`/` 分隔）；仓外则原样。"""
+    if not argv:
+        return ""
+    p = Path(argv[0])
+    try:
+        return str(p.resolve().relative_to(ROOT)).replace("\\", "/")
+    except (ValueError, OSError):
+        return str(argv[0])
+
+
+def _repro_cmd(argv: list[str]) -> str:
+    """可复制的**复现命令**（`%PY% <域载体> <其余参数…>`，仓内路径用相对形式）。
+
+    DEF-20261026-23 的 ③：台账原先只有 `rc` + 结论行 —— 事后要复现某条红，得自己回去翻
+    `门禁.py::GATES` 拼命令（而这一步最容易拼错）。现在每条 `gate.domain` 事件自带可粘贴命令。
+    """
+    parts = []
+    for i, x in enumerate(argv):
+        s = _carrier_of([x]) if i == 0 else x
+        parts.append(f'"{s}"' if " " in s else s)
+    return " ".join(["%PY%"] + parts)
+
+
 # ── 各域「上次真跑」台账（2026-10-20 新增，--status）───────────────────────────────
 # 🔴 **为什么需要它**（老板 2026-10-20 提问："不涉及数据域的开发交付也要跑数据域质检吗"）：
 #   答案是不需要 —— **数据域质检已经由每日全量门禁覆盖**（23:00 DSH 质检任务 + 03:30
@@ -983,13 +1170,17 @@ def _print_status(days: int, as_json: bool) -> int:
                     rid = e.get("run_id") or ""
                     if not rid.endswith("-门禁"):
                         continue
-                    rec = runs.setdefault(rid, {"argv": [], "doms": {}})
+                    rec = runs.setdefault(rid, {"argv": [], "doms": {}, "concl": {}, "repro": {}})
                     ev = e.get("event")
                     if ev == "run.start":
                         rec["argv"] = (e.get("data") or {}).get("argv") or []
                     elif ev == "gate.domain":
                         name = (e.get("msg") or "").rsplit(" rc=", 1)[0]
                         rec["doms"][name] = (e.get("rc"), e.get("ts") or "")
+                        _d = e.get("data") or {}
+                        rec["concl"][name] = _d.get("conclusion") or ""
+                        if _d.get("repro"):
+                            rec["repro"][name] = _d["repro"]
     # 「全量档」= argv 里没有子集旗标 **且 实际跑到的域数 ≥ 40**。
     # 🔴 第二个条件不可省（2026-10-20 实测踩到）：一个被中途杀掉、只跑了 16 个域且恰好都绿的 run，
     #    argv 是干净的 `[]` ⇒ 单看 argv 会把它判成"全量档全绿"，从而给那 16 个域记上一条**假绿**。
@@ -999,6 +1190,23 @@ def _print_status(days: int, as_json: bool) -> int:
                 and not any(x in r["argv"] for x in ("--fast", "--only", "--affect", "--sec"))}
     green_full = {rid for rid in full_ids
                   if all(rc == 0 for rc, _ in runs[rid]["doms"].values())}
+
+    # 🔴 归因（DEF-20261026-23 ③）：**「不全绿」必须能一步归到具体域 + 具体命令**。
+    # 原实现只报 green_full 的计数 —— 14 天 19 次全量 0 次全绿，人看到的只有"0"，
+    # 要查"是哪条造成的"得自己翻 logs 逐 run 找。现在直接报最近一次全量档的逐域 rc≠0
+    # （带结论行 + 可粘贴的复现命令；`repro` 只有 2026-10-26 之后的事件才有）。
+    last_full_id = None
+    if full_ids:
+        last_full_id = max(full_ids, key=lambda rid: max(
+            [ts for _, ts in runs[rid]["doms"].values() if ts] or [""]))
+    reds: list[dict] = []
+    if last_full_id:
+        for name, (rc, ts) in runs[last_full_id]["doms"].items():
+            if rc != 0:
+                reds.append({"domain": name, "rc": rc, "ts": ts,
+                             "conclusion": runs[last_full_id]["concl"].get(name, ""),
+                             "repro": runs[last_full_id]["repro"].get(name, "")})
+        reds.sort(key=lambda r: r["domain"])
 
     rows = []
     for gate in GATES:
@@ -1042,9 +1250,18 @@ def _print_status(days: int, as_json: bool) -> int:
         print(json.dumps({"schema": 1, "ok": True, "command": "门禁 --status",
                           "data": {"window_days": days, "runs": len(runs), "full_runs": len(full_ids),
                                    "green_full_runs": len(green_full), "domains": rows,
+                                   "last_full": ({"run_id": last_full_id, "n_red": len(reds),
+                                                  "reds": reds} if last_full_id else None),
                                    "overdue": n_over}}, ensure_ascii=False))
         return 0
     print(f"窗口 {days} 天：门禁 run {len(runs)} 次；全量档 {len(full_ids)} 次（全绿 {len(green_full)} 次）")
+    if last_full_id:
+        print(f"最近一次全量档：{last_full_id} —— 逐域 rc≠0 {len(reds)} 个"
+              + ("（这就是「不全绿」的归因；下面每条都带复现命令）" if reds else "（= 全绿）"))
+        for r in reds[:12]:
+            print(f"    ✗ {_pad(r['domain'], 24)} rc={r['rc']}  {(r['conclusion'] or '（无结论行）')[:70]}")
+            if r["repro"]:
+                print(f"        复现：{r['repro']}")
     print("≡" * 62)
     print(f"{_pad('域', 26)}{_pad('上次全量绿', 18)}{_pad('距今', 9)}{_pad('上次任意', 9)}判定")
     print("-" * 78)
@@ -1106,6 +1323,33 @@ def main() -> int:
     if not picked:
         print(f"bad_args: --only {a.only!r} 未匹配任何域")
         return 2
+
+    # ---------------------------------------------------------------- 门禁自身完整性（2026-10-26，DEF-20261026-34）
+    # **在跑任何域之前**：载体的洞（缺文件 / 不在 git 索引）会让后面 10 分钟的结论全部不可信，
+    # 而且这类红长得像"某个域坏了"，实际是"门禁自己坏了"。见 `check_carriers()` 的注释。
+    _ci_fail, _ci_warn = check_carriers()
+    for _w in _ci_warn:
+        print(f"⚠️ 门禁自身完整性：{_w}")
+    if _ci_fail:
+        print("=" * 96)
+        print(f"✗ 门禁自身完整性 FAIL {len(_ci_fail)} 条 —— 不在错误的前提下继续跑域：")
+        for _x in _ci_fail:
+            print(f"   ✗ {_x}")
+        try:
+            _LOG.event("gate.integrity", f"FAIL {len(_ci_fail)} 条", rc=1, fails=_ci_fail, warns=_ci_warn)
+        except Exception:                       # noqa: BLE001 —— 台账失败不影响判据
+            pass
+        if a.json:
+            print(json.dumps({"schema": 1, "ok": False, "command": "全项目门禁",
+                              "data": {"gates": [], "failed": ["门禁自身完整性"],
+                                       "warned": [], "skipped_marked": [],
+                                       "integrity": {"fails": _ci_fail, "warns": _ci_warn}}},
+                             ensure_ascii=False))
+        return 1
+    try:
+        _LOG.event("gate.integrity", "PASS", rc=0, domains=len(GATES), warns=_ci_warn, quiet=True)
+    except Exception:                           # noqa: BLE001
+        pass
 
     # ---------------------------------------------------------------- 并发写方前置提示（2026-10-18 新增）
     # **为什么加**：本门禁一次跑几分钟到十几分钟，而机械层（Windows 计划任务：日更 17:00 /
@@ -1177,9 +1421,15 @@ def main() -> int:
         # 统一日志：逐域一条结构化事件（谁跑多久、rc 几、WARN/SKIP 判读、尾行）
         # —— 人读表已由 tee 收进日志，这条让它能被 日志.py stats/grep 按域直接筛（域级耗时对比）
         # quiet=True：人读表已由 tee 收进日志，这条只为机器侧按域筛（别污染门禁的人读表格）
+        # 🔴 2026-10-26（DEF-20261026-23 ③）：补**归因三元组** —— 判据 id（`carrier`）/
+        #    `repro` 复现命令 / `errors`（失败域的输出全文，截 8000 字）。起因：老板问
+        #    「20:59 那次 derive 无法归属」，同一形态在门禁台账上是"只知道某个域 rc=1、
+        #    不知道该跑哪条命令去复现"。**只加字段，不改 rc、不改任何判据。**
         _LOG.event("gate.domain", f"{name} rc={rc}", quiet=True,
                    rc=rc, seconds=round(el, 1), warn=has_warn, skip=has_skip, why=why,
-                   tail=tail[0][:200], conclusion=concl[:200])
+                   tail=tail[0][:200], conclusion=concl[:200],
+                   carrier=_carrier_of(argv), repro=_repro_cmd(argv),
+                   errors=(out_all[:8000] if rc != 0 else None))
         if rc != 0:
             failed.append((name, rc, out_all))
         elif has_warn:

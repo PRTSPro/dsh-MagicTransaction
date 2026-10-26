@@ -47,7 +47,7 @@ sys.path.insert(0, str(V2 / "落地"))
 from _cli import guard_argv                            # noqa: E402
 from lakedb import LAKES, lake_attach                  # noqa: E402
 
-_KNOWN_FLAGS = ("--json", "--help", "--days")
+_KNOWN_FLAGS = ("--json", "--help", "--days", "--self-test")
 CMD = "公告质检"
 MD_ROOT = Path(r"E:\A-data\ann_md")
 
@@ -127,23 +127,86 @@ def a2_unique(con, rep: Report) -> None:
 
 
 # ---------------------------------------------------------------- A3
-def a3_ledger(con, rep: Report, days: int) -> None:
+#: 源侧可回补窗口（天）：巨潮只保留 ~11 天（`.agents\docs\投资系统总纲.md` 的
+#: 「ann 历史不可重建」实测 7.52%）⇒ 早于这个窗口的缺口**物理不可回补**，
+#: 再写「重跑自愈」就是骗人（DEF-20261026-24 §3）。取 14 = 11 + 余量。
+ANN_RECOVER_DAYS = 14
+
+
+def a3_ledger(con, rep: Report, days: int = 0) -> None:
+    """A3 逐日账本完整性 —— **全历史**，只对**未登记**缺口报警。
+
+    🔴 2026-10-26 重写（DEF-20261026-24）：旧实现 `LIMIT days`（缺省 30）⇒ **只覆盖最近 30 天**，
+    8 月那 5 天（合计永久缺 3,282 条）**完全不进判据**；而且它对所有非 ok 日一视同仁地
+    写「重跑 公告日更.py 对应窗口自愈」—— 对源侧窗口外的日子，那句话**物理不可兑现**。
+
+    新口径（三条，全部是**变严**）：
+      1. **覆盖全历史**：不再按天数截断（`--days` 保留只为兼容，语义变成"仅用于文案"）；
+      2. **按可回补性分档**：公告日 ≥ 今天−`ANN_RECOVER_DAYS` ⇒ 可回补（重跑自愈**成立**）⇒ WARN；
+         更早 ⇒ **不可回补** ⇒ 必须登记进 `_state\缺口账本\ann.json`，未登记/open/过期 ⇒ **FAIL**；
+      3. **只对未登记的红**：已登记（accepted/known 且在复核期内）⇒ 报数不判红；
+         登记了但本次测不到该缺口 ⇒ **陈旧登记**（WARN，提示摘除，防账本变永久静音开关）。
+    """
+    from _缺口账本 import judge, summary                      # noqa: PLC0415
+
     last = q1(con, "SELECT max(ann_date) FROM ann.ann_import_log")[0]
     if not last:
         rep.add("A3", "逐日账本完整性", "FAIL", "ann_import_log 没有任何记录")
         return
+    n_all = q1(con, "SELECT count(*) FROM ann.ann_import_log")[0]
     rows = con.execute(
-        """SELECT ann_date, status, src_total, n_rows, note FROM ann.ann_import_log
-           ORDER BY ann_date DESC LIMIT ?""", [days]).fetchall()
-    bad = [(r[0], r[1], r[3], r[2]) for r in rows if r[1] != "ok"]
-    n_ok = len(rows) - len(bad)
-    detail = f"最近 {len(rows)} 天：ok {n_ok}、异常 {len(bad)}（基准=库内最新日 {last}）"
+        """SELECT CAST(ann_date AS VARCHAR), status, src_total, n_rows, note
+           FROM ann.ann_import_log WHERE status <> 'ok' ORDER BY ann_date""").fetchall()
+    if not rows:
+        # ⚠️ **不许在这里提前返回**：账本里的"陈旧登记"恰恰只在**没有缺口**时才能被发现
+        # （2026-10-26 自检 ⑤ 当场抓到过这个 bug：全 ok 时直接 PASS ⇒ 陈旧条目永远没人清）。
+        lg0 = judge("ann", [])
+        if lg0["stale"]:
+            rep.add("A3", "逐日账本完整性", "WARN",
+                    f"全历史 {n_all:,} 天账本**全部 ok**，但缺口账本里有 **{len(lg0['stale'])} 条陈旧登记**"
+                    f"（{lg0['stale'][:6]}）—— 缺口已补上就**摘除**条目，"
+                    f"否则账本会变成永久静音开关")
+        else:
+            rep.add("A3", "逐日账本完整性", "PASS",
+                    f"全历史 {n_all:,} 天账本**全部 ok**（基准=库内最新日 {last}）")
+        return
+    today = time.strftime("%Y%m%d")
+    recover_lo = time.strftime("%Y%m%d", time.localtime(
+        time.mktime(time.strptime(today, "%Y%m%d")) - ANN_RECOVER_DAYS * 86400))
+
+    hard, soft = [], []          # hard = 物理不可回补（进账本）；soft = 可回补（WARN）
+    for d, st, src, n, note in rows:
+        d8 = str(d or "").replace("-", "")[:8]
+        miss = (int(src or 0) - int(n or 0)) if src is not None and n is not None else None
+        item = (d8, str(st), (n or 0), (src or 0), miss)
+        (hard if d8 and d8 < recover_lo else soft).append(item)
+    lg = judge("ann", [x[0] for x in hard])
+    bad = list(lg["unregistered"]) + list(lg["open"]) + [k for k, _ in lg["expired"]]
+    n_hard_miss = sum((x[4] or 0) for x in hard)
+    det = (f"全历史 {n_all:,} 天账本：ok {n_all - len(rows):,} / 非 ok {len(rows)}"
+           f"（其中**不可回补** {len(hard)} 天、合计缺 {n_hard_miss:,} 条；"
+           f"可回补 {len(soft)} 天）")
+    if soft:
+        det += ("；可回补（源侧窗口内，重跑 公告日更.py 对应窗口**真的**会自愈）："
+                + "、".join(f"{d}({n}/{s})" for d, _st, n, s, _m in soft[-5:]))
+    if lg["error"]:
+        det += f"；⚠ 缺口账本不可用（{lg['error']}）⇒ 按未登记处理"
     if bad:
+        rep.add("A3", "逐日账本完整性", "FAIL",
+                det + "；**不可回补且未登记/过期**：" + "、".join(bad[:8])
+                + f"（合计 {n_hard_miss:,} 条）—— 源侧只留 ~11 天，这些日子**补不回来**；"
+                  f"处置：① 若确认永久丢失 → 登记进 `_state\\缺口账本\\ann.json`（域 ann，键=公告日，"
+                  f"须填 理由/可回补窗口=不可回补/复核日/判据=公告质检A3）；"
+                  f"② 登记后 A3 只报数不判红；③ 缺口真被补上后**必须摘除**条目（否则 A3 报陈旧登记）")
+    elif lg["stale"]:
         rep.add("A3", "逐日账本完整性", "WARN",
-                detail + f"；异常日 {[f'{d}({s}:{n}/{t})' for d, s, n, t in bad[:5]]}"
-                + " —— 重跑 公告日更.py 对应窗口自愈")
+                det + f"；⚠ **陈旧登记** {len(lg['stale'])} 天（账本里有、本次不缺口）："
+                + "、".join(lg["stale"][:6]) + " —— 已补上就**摘除**该条目（否则账本变成永久静音开关）")
+    elif soft:
+        rep.add("A3", "逐日账本完整性", "WARN", det + " —— 重跑 公告日更.py 对应窗口自愈")
     else:
-        rep.add("A3", "逐日账本完整性", "PASS", detail)
+        rep.add("A3", "逐日账本完整性", "PASS",
+                det + "；" + summary(lg) + " —— 缺口已登记（登记不等于可修，见账本理由）")
 
 
 # ---------------------------------------------------------------- A4
@@ -241,7 +304,27 @@ def a5_derivation(con, rep: Report, days: int = 3) -> None:
             q1(con2, f"""SELECT count(*) FROM dv WHERE ann_date IN ({in_list})""")[0]
         if n_fin != n_dv:
             fail += 1
-            msgs.append(f"{table}: 行数不等（fin {n_fin} vs 投影 {n_dv}）—— 疑漏插或重复")
+            msgs.append(f"{table}: 行数不等（fin {n_fin:,} vs 投影 {n_dv:,}）—— 疑漏插或重复")
+        # 🔴 2026-10-26 新增（DEF-20261026-25）：**逐日行数表** —— 只给总数看不出
+        # "漂移集中在哪些日子"。漂移的典型成因是**增量派生**：`公告事件派生.py` 只重刷
+        # 「上次成功日-1 ~ 今天」，而 `ann_master` 会被后续回填改写旧日期 ⇒
+        # 旧日期的投影永远不刷新（本题的 139 行就是这么来的）。
+        # 逐日点名后，一眼能看出是"集中在老日子"（增量窗口没覆盖）还是"最新一天"（派生没跑）。
+        try:
+            fd = {str(r[0]): int(r[1]) for r in con2.execute(
+                f"SELECT CAST(ann_date AS VARCHAR), count(*) FROM fin.{table} "
+                f"WHERE ann_date IN ({in_list}) GROUP BY 1").fetchall()}
+            vd = {str(r[0]): int(r[1]) for r in con2.execute(
+                f"SELECT CAST(ann_date AS VARCHAR), count(*) FROM dv "
+                f"WHERE ann_date IN ({in_list}) GROUP BY 1").fetchall()}
+            diff_days = sorted(d for d in set(fd) | set(vd) if fd.get(d, 0) != vd.get(d, 0))
+            if diff_days:
+                msgs.append(f"{table}: 逐日不等 {len(diff_days)} 天（{ws}~{we}）"
+                            + "、".join(f"{d}(fin {fd.get(d, 0)}/投影 {vd.get(d, 0)})"
+                                        for d in diff_days[:6])
+                            + (" …" if len(diff_days) > 6 else ""))
+        except Exception as e:                                    # noqa: BLE001
+            msgs.append(f"{table}: 逐日行数表算不出（{type(e).__name__}: {str(e)[:60]}）")
         only_fin = q1(con2, f"""SELECT count(*) FROM fin.{table} f
             WHERE f.ann_date IN ({in_list})
               AND NOT EXISTS (SELECT 1 FROM dv d WHERE d.ts_code=f.ts_code
@@ -250,22 +333,37 @@ def a5_derivation(con, rep: Report, days: int = 3) -> None:
             WHERE d.ann_date IN ({in_list})
               AND NOT EXISTS (SELECT 1 FROM fin.{table} f WHERE f.ts_code=d.ts_code
                               AND f.ann_date=d.ann_date AND f.title=d.title)""")[0]
+        # 「fin 独有行」= **源侧重建不出来的残留**（投影 = ann_master 的纯函数，投影里没有
+        # 而有 ⇒ 那行不是任何一次重跑的产物）。除计数外**点名到行**，否则没法定位。
+        resid = ""
+        if only_fin:
+            try:
+                rs = con2.execute(f"""SELECT ts_code, CAST(ann_date AS VARCHAR), title
+                    FROM fin.{table} f WHERE f.ann_date IN ({in_list})
+                      AND NOT EXISTS (SELECT 1 FROM dv d WHERE d.ts_code=f.ts_code
+                                      AND d.ann_date=f.ann_date AND d.title=f.title)
+                    ORDER BY ann_date LIMIT 5""").fetchall()
+                resid = "；例：" + "、".join(f"{a}@{b}《{str(c)[:24]}》" for a, b, c in rs)
+            except Exception:                                     # noqa: BLE001
+                resid = ""
         con2.unregister("dv")
         if only_fin:
             fail += 1
-            msgs.append(f"{table}: fin 有 {only_fin} 行不在投影里（不可复现）")
+            msgs.append(f"{table}: fin 有 {only_fin} 行不在投影里（**不可复现残留**）{resid}")
         if only_dv:
             warn += 1
             msgs.append(f"{table}: 投影有 {only_dv} 行未派生进 fin")
     con2.close()
     scope = f"{ws}~{we} 已覆盖 {len(covered)} 天"
+    fix = ("修复：`%PY% scripts\\v2\\落地\\公告事件派生.py --full-window --json`（**全窗重投影**，"
+           "把 ann_master 的当前状态整段写回 fin；幂等，带覆盖门与写后读回）")
     if fail:
-        rep.add("A5", "派生一致性", "FAIL", f"{scope}：" + "；".join(msgs[:4]))
+        rep.add("A5", "派生一致性", "FAIL", f"{scope}：" + "；".join(msgs[:6]) + "；" + fix)
     elif warn:
         rep.add("A5", "派生一致性", "WARN",
-                f"{scope}：" + "；".join(msgs[:4]) + " —— 跑 落地\\公告事件派生.py")
+                f"{scope}：" + "；".join(msgs[:6]) + "；" + fix)
     else:
-        rep.add("A5", "派生一致性", "PASS", f"{scope}：三表与 ann_master 投影逐行一致")
+        rep.add("A5", "派生一致性", "PASS", f"{scope}：三表与 ann_master 投影**逐日逐行**一致")
 
 
 # ---------------------------------------------------------------- A6
@@ -348,6 +446,98 @@ def a7_registry(con, rep: Report) -> None:
         rep.add("A7b", "二进制认 ann（端到端）", "SKIP", "release 二进制不存在")
 
 
+# ---------------------------------------------------------------- 离线判据自证
+def _self_test() -> int:
+    """A3 的**能变红**回归（DEF-20261026-24）。内存 DuckDB + 临时账本，不连 lake、不联网、秒级。
+
+    负例化身（改回旧行为立刻红）：
+      · A3 改回 `LIMIT 30` ⇒ ① 的老日子（2026-01-05）被藏掉 ⇒ FAIL 变 PASS ⇒ ① 红；
+      · 去掉"不可回补 ⇒ 必须登记" 的分档 ⇒ ① 又变 PASS ⇒ ① 红；
+      · 账本过期不重新变红 ⇒ ③ 变 PASS ⇒ ③ 红；
+      · 登记了不再核对实际缺口（陈旧登记不报）⇒ ⑤ 变 PASS ⇒ ⑤ 红。
+    """
+    import json as _json
+    import tempfile
+
+    import duckdb
+
+    ok = True
+
+    def ck(name: str, cond: bool, extra: str = "") -> None:
+        nonlocal ok
+        print(("  [OK]   " if cond else "  [FAIL] ") + name + ("" if cond else f"  {extra}"))
+        ok = ok and cond
+
+    def _con(rows) -> "duckdb.DuckDBPyConnection":
+        c = duckdb.connect()
+        c.execute("CREATE SCHEMA ann")
+        c.execute("CREATE TABLE ann.ann_import_log (ann_date DATE, status VARCHAR, "
+                  "src_total BIGINT, n_rows BIGINT, note VARCHAR)")
+        for d, st, src, n in rows:
+            d = str(d)
+            d = f"{d[:4]}-{d[4:6]}-{d[6:]}" if len(d) == 8 and d.isdigit() else d
+            c.execute("INSERT INTO ann.ann_import_log VALUES (CAST(? AS DATE),?,?,?,NULL)",
+                      [d, st, src, n])
+        return c
+
+    def _run(rows, ledger_items=None, today=None) -> dict:
+        d = tempfile.mkdtemp(prefix="annlg_")
+        p = Path(d) / "ann.json"
+        p.write_text(_json.dumps({"items": ledger_items or []}, ensure_ascii=False),
+                     encoding="utf-8")
+        c = _con(rows)
+        rep = Report()
+        try:
+            # 打桩：a3_ledger 里的 judge 走 ADATA_STATE_DIR —— 这里直接换 path
+            import _缺口账本 as _lg
+            _orig = _lg.path_of
+            _lg.path_of = lambda dom: p                        # noqa: ARG005
+            try:
+                a3_ledger(c, rep)
+            finally:
+                _lg.path_of = _orig
+        finally:
+            c.close()
+        return rep.checks[0]
+
+    _old = ("2026-01-05", "partial", 6000, 5000)         # 远早于 14 天窗口 ⇒ 不可回补
+    _recent = (time.strftime("%Y%m%d"), "partial", 900, 850)   # 今天 ⇒ 可回补
+    _good = ("2026-01-06", "ok", 6000, 6000)
+
+    r1 = _run([_old, _good, _recent])
+    ck("①🔴 全历史：2026-01-05 的不可回补缺口**未登记** ⇒ FAIL 且点名（旧实现 LIMIT 30 会藏掉它）",
+       r1["status"] == "FAIL" and "20260105" in r1["detail"], f"{r1['status']}｜{r1['detail'][:120]}")
+
+    r2 = _run([_old, _good, _recent], ledger_items=[
+        {"键": "2026-01-05", "现象": "永久缺", "理由": "源侧窗口外", "可回补窗口": "不可回补",
+         "复核日": "2099-01-01", "判据": "公告质检A3", "状态": "known"}])
+    ck("② 同一条**已登记且复核期内** ⇒ 不再报红（只报数）",
+       r2["status"] != "FAIL" and "2026-01-05" not in str(r2["detail"].split("已登记")[-1]),
+       f"{r2['status']}｜{r2['detail'][:140]}")
+
+    r3 = _run([_old, _good], ledger_items=[
+        {"键": "2026-01-05", "现象": "永久缺", "理由": "r", "可回补窗口": "不可回补",
+         "复核日": "2020-01-01", "判据": "公告质检A3", "状态": "known"}])
+    ck("③🔴 登记**已过期**（复核日 2020-01-01）⇒ 到期重新变红（FAIL）",
+       r3["status"] == "FAIL", f"{r3['status']}｜{r3['detail'][:140]}")
+
+    r4 = _run([_good, _recent])
+    ck("④ 只有**可回补**缺口（今天）⇒ WARN 且文案仍是「重跑自愈」（这句此时是**真的**）",
+       r4["status"] == "WARN" and "重跑" in r4["detail"], f"{r4['status']}｜{r4['detail'][:140]}")
+
+    r5 = _run([_good], ledger_items=[
+        {"键": "2026-01-05", "现象": "永久缺", "理由": "r", "可回补窗口": "不可回补",
+         "复核日": "2099-01-01", "判据": "公告质检A3", "状态": "known"}])
+    ck("⑤ 缺口已消失而条目还在 ⇒ **陈旧登记** WARN 提示摘除（防账本变永久静音开关）",
+       r5["status"] == "WARN" and "陈旧登记" in r5["detail"], f"{r5['status']}｜{r5['detail'][:140]}")
+
+    r6 = _run([_good])
+    ck("⑥ 全 ok ⇒ PASS", r6["status"] == "PASS", f"{r6['status']}｜{r6['detail'][:100]}")
+
+    print("公告质检自检：%s" % ("通过（A3 六例）" if ok else "不通过"))
+    return 0 if ok else 1
+
+
 # ── 统一日志（2026-10-12 接入）：人读 print 照旧（_LOG.tee 先写原流），逐行同时落盘 logs\
 # 契约正本 .agents\docs\日志系统.md（一次进程运行 = 一个 logs\<日期>\<run_id>.jsonl）
 import os as _os_log, sys as _sys_log
@@ -358,6 +548,8 @@ _LOG.tee()          # 人读输出字节不变；逐行落盘（上限 20000 行
 
 
 def main(argv: list) -> int:
+    if "--self-test" in argv:
+        return _self_test()
     as_json = "--json" in argv
     days = int(argv[argv.index("--days") + 1]) if "--days" in argv else 30
     t0 = time.time()

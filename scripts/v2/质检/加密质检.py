@@ -50,6 +50,14 @@ r"""
                               a) 逐 freq 的 `max(ts)` 与 `1m` 差 ≤ 26h（1d 允许超前）；
                               b) 策略池（策略文件里 `crypto:` 清单的众数，现 40 只）① 逐只 5m 末根
                                  落后该标的 1m ≤ 26h；② 近 20 天池内**全齐**时刻占比 ≥ 99%
+    C12 原始层→库 对账     （2026-10-26，DEF-20261026-21）C7/C11 的锚**全在库内** ⇒ 全库一起停更时
+                              互相印证为绿（现场：原始层到 10-26、库 1h/4h/8h 停在 10-23）。
+                              本条引入**库外锚 = 原始层**：
+                              a) **原始层已归档的日子，库里必须有**（容差 1 天，来自 AGENTS 的
+                                 「当天最多落后 1 天」）⇒ 逐档统计"漏入库"标的数与最远天数；
+                              b) **账本方向**：库内某 (标的×档) 的末根 bar 日 **晚于**
+                                 `import_log` 最新 `trade_date` ⇒ **黑户 bar**（写侧绕过账本）判红。
+                              ⚠️ 逐档判红线 = `max(3 只, 2% 标的)`；阈值**不许**放宽（自检 ⑤ 钉住）。
 
 用法：
     python 加密质检.py                 # 离线全检（秒级）
@@ -1239,6 +1247,171 @@ def c11_freq_coverage(con, rep: Report, *, pool=None) -> None:
     rep.add("C11b", "策略池 5m 齐整度", "FAIL" if bad2 else "PASS", det)
 
 
+# ---------------------------------------------------------------- C12 原始层→库 对账
+#
+# 🔴 2026-10-26 新增（缺陷单 DEF-20261026-21）：**「拉了没入库」在判据里是盲区**。
+#   现场：原始层 `raw\crypto\2026-10-26` 有 2,579 份 `.gz`、10-25 有 4,799 份，
+#   而 `crypto.kline` 的 1h/4h/8h 停在 **2026-10-23 16:00**、`import_log` 10-26 只有 1 行。
+#   为什么既有判据全绿（三处**自指**）：
+#     · C11a 的锚是**库里 1m 的 max(ts)** —— 全库一起停 ⇒ 各档滞后相同 ⇒ 绿；
+#     · C7 覆盖 / 新鲜度的锚也是**库内水位**；· `md_tools status` 的 crypto 行**只报不判**。
+#   ⇒ 必须引入一个**库外锚**：**原始层**（源已经取到、字节就在盘上）。
+#   两条子判据，方向相反、合起来才是闭环：
+#     C12a 原始层有、库里没有 ⇒ **漏入库**（本单现场）
+#     C12b 库里有、账本没记   ⇒ **黑户 bar**（账实不符，写侧不读回的另一半风险）
+#   ⚠️ 口径说明（不许悄悄放宽）：容差 `C12_TOL_DAYS=1` 来自 AGENTS 的既有承诺
+#   「库里加密数据当天最多落后 1 天」—— **不是**为了让当下的红变绿而设的；
+#   一旦库里落后超过 1 天，本条就判 FAIL（现场 1h/4h/8h 落后 2~3 天 ⇒ 必然红）。
+
+C12_TOL_DAYS = 1          # 允许「原始层已到 D、库还停在 D-1」（见上）
+C12_SCAN_DAYS = 15        # 原始层回看多少个日目录（10-25 一天 4,799 份 ⇒ 15 天 ≈ 7 万条目，秒级）
+C12_MIN_ABS = 3           # 逐档"落后标的数"的绝对下限：≤2 只算零星（新股/退市边缘）
+C12_MAX_FRAC = 0.02       # 逐档"落后标的占比"上限：>2% 才判红（避免单只噪声天天红）
+#: C12b 的**存量/增量分界**：本判据上线日 = 2026-10-26。此前 `--from-raw` 历史回补的账本行
+#: 书写口径没有留档 ⇒ 存量只报数（WARN）；**等于或晚于这一天的"黑户 bar"一律 FAIL**。
+C12B_SINCE = "2026-10-26"
+
+
+def raw_latest_by_pair(raw_root=None, scan_days: int = C12_SCAN_DAYS) -> dict:
+    """扫原始层 `raw\\crypto\\<YYYY-MM-DD>\\<SYMBOL>.klines.<freq>.gz` → `{(sym,freq): 最新归档日}`。
+
+    只读**文件名**（不读字节）：日更请求的 `endTime` 是"现在"，所以"某 (标的,档) 在 D 日
+    有归档" ⇒ **源侧至少供到了 D 日** —— 这就是"库里应该到哪儿"的**外部下界**。
+    目录不存在 / 空 ⇒ 返回 `{}`（调用方必须据此判 SKIP/FAIL，不许当"全齐"）。
+    """
+    from pathlib import Path as _P                                  # noqa: PLC0415
+    if raw_root:
+        root = _P(raw_root)
+    else:
+        try:
+            from 路径 import RAW_ROOT                               # noqa: PLC0415
+            root = _P(RAW_ROOT) / "crypto"
+        except Exception:                                          # noqa: BLE001
+            root = _P(__file__).resolve().parents[3] / "raw" / "crypto"
+    if not root.is_dir():
+        return {}
+    days = sorted(p.name for p in root.iterdir() if p.is_dir() and p.name[:1].isdigit())[-scan_days:]
+    out_map: dict = {}
+    for d in days:
+        try:
+            names = [f.name for f in (root / d).iterdir() if f.name.endswith(".gz")]
+        except OSError:
+            continue
+        for n in names:
+            parts = n[:-3].split(".")
+            if len(parts) != 3 or parts[1] != "klines":
+                continue
+            key = (parts[0].upper(), parts[2])
+            if out_map.get(key, "") < d:
+                out_map[key] = d
+    return out_map
+
+
+def raw_lake_gaps(raw_latest: dict, lake_last: dict, *, tol_days: int = C12_TOL_DAYS) -> dict:
+    """**纯函数**（`--selftest` 直接覆盖）：逐档统计"原始层已到、库里没到"的标的。
+
+    参数：`raw_latest={(sym,freq): 'YYYY-MM-DD'}`、`lake_last={(sym,freq): date|None}`。
+    返回：`{freq: {"pairs": n, "behind": [(sym, raw_day, lake_day_text)], "worst": 落后天数}}`。
+    `lake_last` 里没有该 (标的,档) ⇒ 记 `lake_day=None`（**库里一根都没有**，是最严重的一档）。
+    """
+    from datetime import date as _d, datetime as _dt               # noqa: PLC0415
+    per: dict = {}
+    for (sym, freq), day in raw_latest.items():
+        ll = lake_last.get((sym, freq))
+        if isinstance(ll, _dt):
+            ll = ll.date()
+        elif isinstance(ll, str):
+            ll = _dt.strptime(ll[:10].replace("-", ""), "%Y%m%d").date()
+        try:
+            rd = _dt.strptime(str(day)[:10].replace("-", ""), "%Y%m%d").date()
+        except ValueError:
+            continue
+        if ll is not None and (rd - ll).days <= tol_days:
+            continue                       # 库里已在容差内 ⇒ 不算漏
+        st = per.setdefault(freq, {"pairs": 0, "behind": [], "worst": 0})
+        st["pairs"] += 1
+        dd = (rd - ll).days if ll is not None else 9999
+        st["worst"] = max(st["worst"], dd)
+        st["behind"].append((sym, str(rd), "无" if ll is None else str(ll)))
+    # `pairs` 要算**全量**（含已齐的），否则占比会被"只数落后的"放大
+    for freq in {f for (_s, f) in raw_latest}:
+        st = per.setdefault(freq, {"pairs": 0, "behind": [], "worst": 0})
+        st["pairs"] = sum(1 for (_s, f) in raw_latest if f == freq)
+    for st in per.values():
+        st["behind"].sort()
+    return per
+
+
+def c12_raw_lake(con, rep: Report, *, wmax: dict | None = None, raw_root=None) -> None:
+    """C12：**原始层（库外锚）→ 库** 的对账。见上方常量区的来由与口径。"""
+    if not wmax:
+        wmax = kline_watermarks(con)
+    lake_last = {k: (v.date() if v is not None else None) for k, v in (wmax or {}).items()}
+    raw = raw_latest_by_pair(raw_root)
+    if not raw:
+        rep.add("C12a", "原始层→库 覆盖对账", "SKIP",
+                "原始层 crypto 域读不到任何 klines 归档 ⇒ 外部锚不可用（本判据本次未核，"
+                "不当通过；查 `D:\\A-data\\raw\\crypto`）")
+    else:
+        per = raw_lake_gaps(raw, lake_last)
+        bad, det = [], []
+        for f, st in sorted(per.items()):
+            nb, n = len(st["behind"]), st["pairs"]
+            det.append(f"{f}:{nb}/{n}")
+            if nb and nb >= max(C12_MIN_ABS, int(n * C12_MAX_FRAC)) and nb > 0:
+                bad.append(f"{f} 落后 {nb}/{n} 只（最远 {st['worst']} 天，例 "
+                           + "、".join(f"{s}→原始层{rd}/库{ld}" for s, rd, ld in st["behind"][:3])
+                           + "）")
+        fix = ("补数：`%PY% scripts\\v2\\落地\\加密日更.py --symbols all --freqs \"<档>\" "
+               "--start <该档库内末根+1天> --from-raw`（原始层已在盘上，无需重新拉源）")
+        rep.add("C12a", "原始层→库 覆盖对账", "FAIL" if bad else "PASS",
+                ("逐档 落后/总数 " + " ".join(det) + f"（容差 {C12_TOL_DAYS} 天）；**漏入库**："
+                 + "；".join(bad[:4]) + ("；" + fix if bad else "")) if bad
+                else ("逐档 落后/总数 " + " ".join(det)
+                      + f"（容差 {C12_TOL_DAYS} 天；原始层最新归档 "
+                      + (max(raw.values()) if raw else "-") + "）"))
+    # ── C12b 账本方向：**库里有、账本没记** ⇒ 账实不符 ────────────────────────
+    #   `import_log.trade_date` 对 `dataset='kline'` 就是 **bar 所属日**（实测：1d 的
+    #   PREDICTUSDT 记 10-25/10-26 两行，与库里 1d 末根 10-25 对得上）。
+    #   所以不变量是「库内某 (标的,档) 的最后一根 bar 日 ≤ 该 (标的,档) 账本最新 trade_date」；
+    #   违反 ⇒ 有 bar **没经过账本**（写侧跳过/直写），正是"账实不符"的可判形态。
+    #   ⚠️ 反向（账本有、库里无）**不**在这里判：那是 C3 的活（它已按 未尝试/断了/未落全 三桶判）。
+    rows = con.execute("""SELECT symbol, freq, max(trade_date) FROM import_log
+                          WHERE dataset='kline' GROUP BY 1,2""").fetchall()
+    led = {(str(s).upper(), str(f)): d for s, f, d in rows if d is not None}
+    ghost, fresh = [], []
+    for k, ll in lake_last.items():
+        if ll is None:
+            continue
+        ld = led.get(k)
+        if ld is None or ll > ld:
+            rec = (f"{k[0]}/{k[1]}", str(ll), "无账本行" if ld is None else f"账本到 {ld}")
+            ghost.append(rec)
+            # 🔴 **存量 / 增量分界**（与 `原始层规则.lake_since=@INIT` 同一精神）：
+            # 本判据 2026-10-26 才上线，此前 `--from-raw` 历史回补（2026-10-20 那次 1.587 亿行）
+            # 的账本行书写口径**没有记录在案**（实测 676 个 (标的×档) 库内有 bar、账本无行，
+            # 集中在 10-18~10-19）⇒ 存量只报数；**生效日之后**再出现 ⇒ 真回归 ⇒ FAIL。
+            if str(ll) >= C12B_SINCE:
+                fresh.append(rec)
+    if not led:
+        rep.add("C12b", "账本→库 对账（黑户 bar）", "SKIP",
+                "import_log 里没有 kline 记录 ⇒ 无法对账（本判据本次未核）")
+    else:
+        det = (f"库内有 {len(ghost)} 个 (标的×档) 的末根 bar 日**晚于**账本最新 trade_date"
+               f"（账实不符）；其中**生效日 {C12B_SINCE} 之后**的 {len(fresh)} 个")
+        if ghost:
+            det += "；存量例：" + "、".join(f"{a} 库{b} {c}" for a, b, c in ghost[:4])
+        if fresh:
+            det += ("；🔴 **新发**（写侧绕过账本，查落地 `bulk_replace`/账本写入顺序）："
+                    + "、".join(f"{a} 库{b} {c}" for a, b, c in fresh[:4]))
+        if ghost and not fresh:
+            det += ("；存量成因待定：`--from-raw` 历史回补（2026-10-20，1.587 亿行）的账本行"
+                    "书写口径未留档 —— **先查清口径再决定是否升 FAIL**，本判据先只报数。"
+                    "核对：`%PY% scripts\\v2\\落地\\加密日更.py --from-raw`")
+        rep.add("C12b", "账本→库 对账（黑户 bar）",
+                "FAIL" if fresh else ("WARN" if ghost else "PASS"), det)
+
+
 # ---------------------------------------------------------------- C5 统计类内部一致
 
 def c5_internal(con, rep: Report) -> None:
@@ -1974,6 +2147,98 @@ def _selftest_c11_cases() -> list:
     return cases
 
 
+def _selftest_c12_cases() -> list:
+    """C12 的**能变红**回归（DEF-20261026-21）。全部纯函数 + 内存库，不连 lake、不联网。
+
+    负例化身（改回旧行为的任意一条，本组立刻红）：
+      · 把 `C12_TOL_DAYS` 从 1 改大到 3 ⇒ ③④ 的"库里停在 10-23"会变绿 ⇒ ⑵⑶ 红；
+      · 让 `raw_lake_gaps` 只统计"落后的"而不算全量 `pairs` ⇒ 占比被放大 ⇒ ⑸ 红；
+      · C12b 把 `ll > ld` 写成 `ll >= ld`（或整条不看账本）⇒ ⑹ 的干净态 / 黑户态二者之一必红。
+    """
+    import datetime as _dt                                       # noqa: PLC0415
+    import tempfile as _tf                                       # noqa: PLC0415
+    cases: list = []
+
+    # ① 现场形状：原始层各档都到 2026-10-26；库 1m/5m 到 10-24、1h/4h/8h 停在 10-23
+    n_sym = 100
+    raw = {}
+    lake = {}
+    for i in range(n_sym):
+        s = f"S{i:03d}USDT"
+        for f in ("1m", "5m", "15m", "30m", "1h", "4h", "8h"):
+            raw[(s, f)] = "2026-10-26"
+        lake[(s, "1m")] = _dt.date(2026, 10, 24)
+        lake[(s, "5m")] = _dt.date(2026, 10, 24)
+        for f in ("15m", "30m", "1h", "4h", "8h"):
+            lake[(s, f)] = _dt.date(2026, 10, 23)
+    per = raw_lake_gaps(raw, lake)
+    _bad = [f for f, st in per.items()
+            if len(st["behind"]) >= max(C12_MIN_ABS, int(st["pairs"] * C12_MAX_FRAC))]
+    cases.append(("C12① 现场（原始层到 10-26 / 库 1h·4h·8h 停在 10-23、1m·5m 停在 10-24）"
+                  "⇒ **7 档全部**判落后（1m/5m 只差 2 天也已超容差）",
+                  set(_bad) == {"1m", "5m", "15m", "30m", "1h", "4h", "8h"},
+                  f"判落后={sorted(_bad)}"))
+
+    # ② 只差 1 天（容差内）⇒ 不许报落后（假红检测）
+    per2 = raw_lake_gaps({("A", "1h"): "2026-10-26"}, {("A", "1h"): _dt.date(2026, 10, 25)})
+    cases.append(("C12② 「原始层到 D、库停在 D−1」在容差内 ⇒ 不报落后（假红检测）",
+                  len(per2.get("1h", {}).get("behind", [])) == 0, str(per2.get("1h"))))
+
+    # ③ 库里一根都没有 ⇒ 记 "无"（最严重档必须点名）
+    per3 = raw_lake_gaps({("B", "4h"): "2026-10-26"}, {})
+    _h = per3.get("4h", {}).get("behind") or []
+    cases.append(("C12③ 库里该 (标的×档) 一根都没有 ⇒ 记 `无` 且计为落后",
+                  bool(_h) and _h[0][2] == "无", str(_h[:1])))
+
+    # ④ 占比口径：100 只里只有 1 只落后 ⇒ 不判（零星噪声），但 `pairs` 必须是 100（不是 1）
+    raw4 = {(f"S{i:03d}", "1h"): "2026-10-26" for i in range(100)}
+    lake4 = {(f"S{i:03d}", "1h"): _dt.date(2026, 10, 25) for i in range(100)}
+    lake4[("S000", "1h")] = _dt.date(2026, 10, 20)
+    per4 = raw_lake_gaps(raw4, lake4)
+    cases.append(("C12④ 100 只里只 1 只落后 ⇒ 不算判红档；且 `pairs`=100（分母是全量，不是只数落后的）",
+                  len(per4["1h"]["behind"]) == 1 and per4["1h"]["pairs"] == 100,
+                  f"behind={len(per4['1h']['behind'])} pairs={per4['1h']['pairs']}"))
+
+    # ⑤ 阈值不许被放宽（调大容差 / 调低占比线 ⇒ ① 会变绿）
+    cases.append(("C12⑤ 阈值没被放宽（容差 ≤1 天 / 逐档占比线 ≤2%）",
+                  C12_TOL_DAYS <= 1 and C12_MAX_FRAC <= 0.02,
+                  f"tol={C12_TOL_DAYS}d max_frac={C12_MAX_FRAC:.0%}"))
+
+    # ⑥ C12b 账本方向：内存库里造「库内有 bar、账本没记」与「账本已覆盖」两种现场
+    def _mk12b(ghost: bool):
+        import duckdb as _dd                                     # noqa: PLC0415
+        c = _dd.connect()
+        c.execute("CREATE TABLE kline (symbol VARCHAR, freq VARCHAR, ts TIMESTAMP)")
+        c.execute("CREATE TABLE import_log (dataset VARCHAR, symbol VARCHAR, freq VARCHAR, "
+                  "trade_date DATE, rows BIGINT)")
+        c.execute("INSERT INTO kline VALUES ('AAAUSDT','1h',TIMESTAMP '2026-10-26 15:00:00')")
+        # 账本停在 10-23 ⇒ 库里 10-26 那根是**黑户**；再给 3 只凑数以便过 C12_MIN_ABS
+        led = "2026-10-23" if ghost else "2026-10-26"
+        c.execute("INSERT INTO import_log VALUES ('kline','AAAUSDT','1h',CAST(? AS DATE),10)", [led])
+        for s in ("BBBUSDT", "CCCUSDT", "DDDUSDT"):
+            c.execute("INSERT INTO kline VALUES (?, '1h', TIMESTAMP '2026-10-23 15:00:00')", [s])
+            c.execute("INSERT INTO import_log VALUES ('kline',?,'1h',DATE '2026-10-23',10)", [s])
+        if ghost:
+            for s in ("BBBUSDT", "CCCUSDT", "DDDUSDT"):
+                c.execute("INSERT INTO kline VALUES (?, '1h', TIMESTAMP '2026-10-26 15:00:00')", [s])
+        return c
+
+    for label, ghost, want in (
+            ("C12b🔴 库内末根 bar 日晚于账本 ⇒ **黑户 bar** 判 FAIL", True, "FAIL"),
+            ("C12b 账本覆盖到库内末根 ⇒ PASS", False, "PASS")):
+        c = _mk12b(ghost)
+        r = Report()
+        try:
+            c12_raw_lake(c, r, wmax=None, raw_root=str(_tf.gettempdir()))
+        finally:
+            c.close()
+        got = {x["id"]: x["status"] for x in r.checks}
+        # C12a 那半在 tmp 里读不到原始层 ⇒ 必 SKIP（不当通过），这本身也是一条契约
+        cases.append((label, got.get("C12b") == want
+                      and got.get("C12a") == "SKIP", f"{got}"))
+    return cases
+
+
 def selftest() -> int:
     """离线判据自证（**不连库、不联网、秒级**）：C7 覆盖 + C4 资金费结构。
 
@@ -2393,6 +2658,9 @@ def selftest() -> int:
     # C11（2026-10-26，DEF-20261024-05）：频段水位 + 策略池齐整度 —— 内存库里搭一份
     # "5m 逐标的不齐"的现场，判据**必须变红**（这是本单唯一能反复证明"判据有牙口"的方式）。
     cases += _selftest_c11_cases()
+    # C12（2026-10-26，DEF-20261026-21）：原始层→库 对账 —— 现场形状（原始层到 10-26、
+    # 库 1h/4h/8h 停在 10-23）必须红；"只差 1 天"与"零星 1 只"必须绿。
+    cases += _selftest_c12_cases()
 
     bad = 0
     out("【离线判据自证（C3 缺口分档+收敛 / C7 覆盖+逐标的水位 / C4 资金费结构 / C9 周期契约）】")
@@ -2479,6 +2747,10 @@ def main(argv: list) -> int:
     # C1~C10 全绿过而"40 只取交集只剩 87 根"，因为**没有任何判据看过这件事**。
     rep.step("c11_freq_coverage", c11_freq_coverage, con, rep,
              cid="C11", cname="频段水位 / 策略池齐整度")
+    # C12（2026-10-26，DEF-20261026-21）：**库外锚** —— 原始层已取到的日子，库里必须有。
+    # C11 与 C7 的锚都在库内（库整体停更时互相印证为绿），本条是唯一的外部锚。
+    rep.step("c12_raw_lake", c12_raw_lake, con, rep, wmax=_wm,
+             cid="C12", cname="原始层→库 对账")
     if online:
         rep.step("c8_online", c8_online, con, rep, symbols, seed, funding_n,
                  cid="C8", cname="抽样对拍")

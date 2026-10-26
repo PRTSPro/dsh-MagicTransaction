@@ -112,25 +112,34 @@ def cmd_help(argv: list[str]) -> int:
         cmds.sort(key=lambda c: (REG.DOMAINS.index(c["domain"]),
                                  REG.STABILITIES.index(c["stability"]), c["verb"]))
     st = REG.stats()
+    # 🔴 自洽校验（DEF-20261026-22）：`help` 是「可发现性契约」—— 条数不自洽就说明有命令
+    # 没被列出（2026-10-26 实测：`STABILITIES` 漏一档「实验」⇒ 本命令 rc=1 崩 3 天，
+    # 而过滤分支静默少 3 条、头行 99+54+6=159 ≠ 162）。**不自洽一律 rc=1**，不再"尽量打印"。
+    probs = REG.consistency()
     if as_json:
         print(json.dumps(dict(
-            schema=SCHEMA, ok=True, command="adata help",
+            schema=SCHEMA, ok=not probs, command="adata help",
             data=dict(
                 n=len(cmds), total=st["n"], domains=list(REG.DOMAINS),
                 by_domain=st["by_domain"], by_stability=st["by_stability"],
+                consistency=probs,
                 commands=[dict(domain=c["domain"], verb=c["verb"], kind=c["kind"],
                                stability=c["stability"], writes=c["writes"],
                                machine=c["machine"], dry=c["dry"],
                                target=(c["entry"] if c["kind"] != "rust" else "md_tools " + c["verb"]),
                                doc=c["doc"]) for c in cmds],
             )), ensure_ascii=False))
-        return 0
+        for p in probs:
+            print(f"✗ 注册表不自洽：{p}", file=sys.stderr)
+        return 1 if probs else 0
 
     print("用法：%PY% scripts\\v2\\adata.py <域> <动词> [参数…]   （参数原样透传；`adata help --json` 机器枚举）")
     doms = " · ".join(f"{d} {st['by_domain'][d]}" for d in REG.DOMAINS)
     tail = "，含一次性" if want_all else "，默认隐藏一次性；--all 看全部"
-    print(f"域：{doms}｜共 {st['n']} 条（稳定 {st['by_stability']['稳定']} / 工作台 "
-          f"{st['by_stability']['工作台']} / 一次性 {st['by_stability']['一次性']}{tail}）")
+    # 分档汇总**从 STABILITIES 派生**（不再硬编码三档）：写死的话补档那天就会静默少报
+    # （2026-10-26 事故就是这样：元组少一档 + 头行硬编码三档，两个错互相掩盖成 159）。
+    by_st = " / ".join(f"{s} {st['by_stability'].get(s, 0)}" for s in REG.STABILITIES)
+    print(f"域：{doms}｜共 {st['n']} 条（{by_st}{tail}）")
     print("列：稳定性 动词 标志(W=写数据 J=机器接口 D=支持 --dry-run) 说明")
     vw = min(26, max([_w(c["verb"]) for c in cmds] + [8]))
     cur = ""
@@ -141,7 +150,9 @@ def cmd_help(argv: list[str]) -> int:
             print("  稳定性 动词" + " " * max(1, vw - 4) + "标志  说明")
         print(_row(c, vw))
     print("\n提示：`adata which <域> <动词>` 打印真实命令；`adata <域> <动词> --help` 看该命令用法。")
-    return 0
+    for p in probs:                                  # DEF-20261026-22：人读路径同样 fail-closed
+        print(f"✗ 注册表不自洽：{p}", file=sys.stderr)
+    return 1 if probs else 0
 
 
 def cmd_which(domain: str, verb: str) -> int:

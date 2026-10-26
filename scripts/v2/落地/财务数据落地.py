@@ -705,29 +705,25 @@ def run_incremental(codes, apis, dry_run=False, ws=None, we=None):
 
 
 def register_views():
-    """把 parquet 注册为业务层 lake 视图(幂等;2026-09-28 起原 minute_v2.duckdb 已退役)"""
-    import duckdb
-    for api in FIELDS:
-        files = sorted((FACT_ROOT / api).glob("????.parquet"))
-        if not files:
-            log(f"[视图] {api}: 无 parquet,跳过")
-            continue
-        lst = ", ".join(f"'{p.as_posix()}'" for p in files)
-        try:
-            con = duckdb.connect()
-            con.execute("LOAD ducklake")
-            con.execute("LOAD sqlite")
-            con.execute("ATTACH 'ducklake:sqlite:E:/A-data/ducklake/catalog.db' "
-                        "AS bizck (DATA_PATH 'E:/A-data/ducklake/data')")
-            con.execute("USE bizck")
-            con.execute(f"CREATE OR REPLACE VIEW {api} AS "
-                        f"SELECT * FROM read_parquet([{lst}], union_by_name=true)")
-            n = con.execute(f"SELECT COUNT(*) FROM {api}").fetchone()[0]
-            con.close()
-            log(f"[视图] {api}: {len(files)} 个年文件,{n:,} 行 ✓")
-        except Exception as e:
-            log(f"[视图] {api}: 注册失败(lake 写入冲突?) {str(e)[:80]}")
-            return
+    """把 parquet 注册为业务层 lake 视图(幂等;2026-09-28 起原 minute_v2.duckdb 已退役)。
+
+    🔴 2026-10-26 改（DEF-20261026-39）：原实现是**冻结年列表**
+    （`glob("????.parquet")` → `read_parquet([...])`）⇒ 新一年文件落盘后视图永远读不到，
+    而本脚本**在链外**且 tushare 凭据双死（官方 40101 / 代理 2002）⇒ 没人能重铸。
+    现在委托 `落地\\财务视图重铸.py`（目录扫描 `read_parquet('dir/*.parquet')`，
+    新文件自动可见），并保留本函数作为历史入口（行为等价于 `财务视图重铸.py` 的真铸档）。
+    在役入口 = `财务免费源日更.py --重建视图`（挂日更链，不再依赖本脚本）。
+    """
+    import importlib.util as _ilu
+    _p = str(Path(__file__).with_name("财务视图重铸.py"))
+    _sp = _ilu.spec_from_file_location("_fv_landing", _p)
+    _fv = _ilu.module_from_spec(_sp)
+    _sp.loader.exec_module(_fv)
+    log("[视图] 委托 财务视图重铸.py（目录扫描；新一年文件自动可见）")
+    rc = _fv.apply()
+    if rc != 0:
+        log(f"[视图] 重铸未全部通过（rc={rc}），见上方明细")
+    return rc
 
 
 def arg(name, cast=str):

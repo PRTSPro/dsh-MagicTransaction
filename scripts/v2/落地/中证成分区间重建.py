@@ -39,6 +39,7 @@ ROOT = Path(r"E:\A-data")
 META = ROOT / "元数据" / "中证调样公告"
 sys.path.insert(0, str(ROOT / "scripts" / "v2"))
 from lakedb import LAKES, lake_attach, notify_backup                    # noqa: E402
+from _写后核对 import WriteVerifyError, commit_verified   # noqa: E402  DEF-20261026-32
 from _cli import _w as _disp_w          # 显示宽度（东亚宽字符算 2；硬性约定三），与 _cli 同源
 
 
@@ -793,6 +794,13 @@ def main():
             written[idx] = len(ins)
             print(f"落库 {idx}: {len(ins)} 段 (floor {floors.get(idx, floor)})")
         con.execute("COMMIT")
+        # 🔴 写后读回（DEF-20261026-32）：原先 COMMIT 后**没有任何 count**，报告里的
+        # `segments` 直接用**入参行数** `len(ins)` —— 部分落库时报告照样写着应有的段数。
+        # 这里按指数逐个回读实存段数并与入参对账（不符即抛，fail-closed）。
+        for idx, n_in in written.items():
+            commit_verified(con, "index_cons_history", where="index_code=?",
+                            where_params=[idx], expect=n_in, label=f"中证区间重建/{idx}")
+        print(f"  写后读回核对通过：{len(written)} 个指数逐段数一致")
         # 机器可读报告（供池资产台账/审计引用；含锚点日/floor/段数/守恒明细）
         rep = {
             "generated_at": date.today().isoformat(),

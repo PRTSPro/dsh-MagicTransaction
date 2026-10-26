@@ -2508,6 +2508,50 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
                     "meaning": "extreme 口径的成交价（bar 极值）与理论爆仓价的相对差；= liqprice 口径相对 extreme 少亏的比例",
                 },
             },
+            // 🔴 **目标敞口 vs 实际敞口**（DEF-20261023-03 的兜底观测，2026-10-26）：
+            //    缺陷单主体（"每日把账本重设到目标组合"）是**功能**，本轮不做（老板 2026-10-26
+            //    决策：不放宽 max_positions、红线③不自治）。这里只把"设计 100% 敞口、
+            //    账本只兑现 0.1%"这件事变成**可判读的数 + 告警位**，不改任何成交路径。
+            //    · `target_exposure` = `Σ|w|×notional_lev`（每个标的取**最近一次声明**的 weight）
+            //    · `actual_exposure`  = 末态 `Σ|size×mark| / 权益`
+            //    · `warning` = 实际/目标 落到 low(<0.5) 或 unusable(<0.2) 带
+            //    ⚠️ 只对**声明过 weight** 的决策有定义；`frac`/`qty` 决策没有"组合目标"，
+            //       整轮都没有 weight ⇒ `applicable=false`（不编数）。
+            "exposure": {
+                "applicable": s.exposure.applicable,
+                // **兑现率**（告警判级用它）：Σ成交开/加仓名义 ÷ Σ声明目标名义。
+                // 流量口径 ⇒ 时间出场型策略"跑完时恰好空仓"**不会**被误判成读数不可用
+                // （第一版拿末态敞口判级，实测在**正常 run** 上打出 target=7.125 /
+                //  actual=-0.0 / warning=true 的假警报 ⇒ 已改，理由见 engine_crypto::ExposureObs）。
+                "realization": sim_core::fmt::round_n(s.exposure.realization, 4),
+                "intent_notional": sim_core::fmt::round_n(s.exposure.intent_notional, 2),
+                "filled_notional": sim_core::fmt::round_n(s.exposure.filled_notional, 2),
+                // 末态敞口（**只作参考**，不参与判级）：目标 = Σ|w|×lev（每标的最近声明），
+                // 实际 = Σ|size×mark| / 权益 —— 回答"跑完时账本离目标组合差多少"。
+                "ending_target_exposure": sim_core::fmt::round_n(s.exposure.ending_target_exposure, 4),
+                "ending_actual_exposure": sim_core::fmt::round_n(s.exposure.ending_actual_exposure, 4),
+                "ending_ratio": sim_core::fmt::round_n(s.exposure.ending_ratio, 4),
+                "status": s.exposure.status,
+                "warning": s.exposure.warning,
+                "thresholds": {
+                    "low": sim_core::crypto::EXPOSURE_RATIO_LOW,
+                    "unusable": sim_core::crypto::EXPOSURE_RATIO_UNUSABLE,
+                    "meaning": "兑现率 realization < low ⇒ 偏低告警；< unusable ⇒ 读数不可用\
+                                （unusable 的 0.2 = 缺陷单 §5.3 原文阈值）",
+                },
+                "n_weight_decisions": s.exposure.n_weight_decisions as u64,
+                "n_intent_orders": s.exposure.n_intent_orders as u64,
+                "n_filled_opens": s.exposure.n_filled_opens as u64,
+                "n_positions": s.exposure.n_positions as u64,
+                "note": if !s.exposure.applicable {
+                    "本轮没有带 `weight` 的决策（或目标名义为 0）⇒ 无「目标组合」可言，本项不适用（不编数）"
+                } else if s.exposure.warning {
+                    "目标敞口没兑现：引擎按**目标方向协议逐笔**补仓，表达不了\
+                     「每日重设目标组合」（DEF-20261023-03）⇒ 横截面类策略的读数不可用"
+                } else {
+                    "目标敞口基本兑现（realization ∈ [low, +∞)）"
+                },
+            },
             // 🔴 **bar 内「强平 vs 开盘撮合」次序**（`--liq-order`，缺陷单 DEF-20261024-02，
             //    2026-10-24；**老板同日裁决把缺省改成 `fill_first`**）：
             //    出场 = "决策在 t 收盘 → 成交在 t+1 **开盘**" ⇒ 仓位在开盘就该已经平掉；

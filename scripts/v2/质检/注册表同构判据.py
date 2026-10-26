@@ -290,7 +290,10 @@ SOURCES: list[dict] = [
           ("scripts/v2/落地/日切片落地.py", "all_codes", "biz"),
           ("scripts/v2/落地/派生频率落地.py", "main", "biz"),
           ("scripts/v2/落地/财务数据落地.py", "all_codes", "biz"),
-          ("scripts/v2/落地/财务数据落地.py", "register_views", "biz"),
+          # 2026-10-26 摘除（DEF-20261026-39）：`register_views` 已改成委托
+          # `落地\财务视图重铸.py`（走 `lakedb.lake_attach` 统一挂载），子树里不再有
+          # lake 路径字面量 —— 判据的 on_absent=note 明确要求"收敛掉就摘表"。
+          # 重铸入口的等价登记改在 `落地/财务视图重铸.py::_con`（若将来它自己写死路径，D1 会当场抓到）。
           ("scripts/v2/质检/t4_因子表.py", "src_codes_from_universe", "biz"),
           ("scripts/v2/质检/健康检查.py", "main", "biz"),
           ("scripts/v2/质检/缺口归因.py", "main", "biz"),

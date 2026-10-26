@@ -79,6 +79,7 @@ import requests                                                 # noqa: E402
 sys.path.insert(0, r"E:\A-data\scripts\v2")
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # `_原始层助手` 与落地脚本同目录
 from lakedb import lake_attach, notify_backup                    # noqa: E402
+from _写后核对 import WriteVerifyError                           # noqa: E402
 from _原始层助手 import WriterRegistry                           # noqa: E402
 
 ROOT = Path(r"E:\A-data")
@@ -1072,6 +1073,8 @@ def do_markdown(con, days: list, scope: str, limit: int) -> dict:
     log(f"md 候选 {len(want)} 条（窗口内公告 {len(cand)} 条，范围外跳过 {out['skipped']}），"
         f"本次处理 {len(batch)}，积压 {out['backlog']}")
     md_status = {}
+    #: `{day: [ann_id…]}` —— 本次写过 `ann_md_index` 的键，供**写后读回**核对（DEF-20261026-32）
+    written: dict = {}
     try:
         for i, r in enumerate(batch, 1):
             day, aid = r["ann_date"], r["ann_id"]
@@ -1104,8 +1107,23 @@ def do_markdown(con, days: list, scope: str, limit: int) -> dict:
             con.execute("INSERT INTO ann_md_index VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                         [aid, r["ts_code"], day, r["title"][:200], str(path), nbytes, sha,
                          engine, status, err, time.strftime("%Y-%m-%d %H:%M:%S")])
+            written.setdefault(day, []).append(aid)
             if i % 20 == 0 or i == len(batch):
                 log(f"  md {i}/{len(batch)}（成功 {out['done']} 失败 {out['failed']}）")
+        # 🔴 写后读回（DEF-20261026-32）：`ann_md_index` 是**逐条 DELETE+INSERT**，原先没有任何核对
+        # ⇒ 某条 INSERT 静默丢掉时，索引少一行而 `_index.md` 与 A4 都照旧。逐条 count 会是
+        # N 次全扫（实测单日可达 2,000 条）⇒ 按日**一次 IN 列表核对**：
+        # 该日写过的 ann_id 必须**逐条存在且不重复**（`count(*) == count(DISTINCT) == 条数`）。
+        for _d, _ids in written.items():
+            _lit = ",".join("'" + str(a).replace("'", "''") + "'" for a in _ids)
+            _n, _nd = con.execute(
+                f"SELECT count(*), count(DISTINCT ann_id) FROM ann_md_index "
+                f"WHERE ann_date = ? AND ann_id IN ({_lit})", [_d]).fetchone()
+            if int(_n) != len(_ids) or int(_nd) != len(_ids):
+                raise WriteVerifyError(
+                    f"ann_md_index 写后读回不符（{_d}）：应存 {len(_ids):,} 条、"
+                    f"实存 {int(_n):,} 条（去重后 {int(_nd):,}）—— 逐条 DELETE+INSERT 有丢行/重复，"
+                    f"索引与 md 文件会不一致。**拒绝当作成功**")
     finally:
         # 🔴 索引重建放 finally（2026-10-06 修）：原先只在**整批跑完**之后做 ⇒
         # Ctrl-C / 批次被 kill 后，已落盘的 md 在索引里"不存在"（实测 22/80 天的

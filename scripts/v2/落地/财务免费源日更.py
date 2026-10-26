@@ -54,6 +54,7 @@ for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]:
 sys.path.insert(0, r"E:\A-data\scripts\v2")
 sys.path.insert(0, r"E:\A-data\scripts\v2\落地")     # `_原始层助手` 与落地脚本同目录
 from lakedb import LAKES, lake_attach, notify_backup                    # noqa: E402
+from _写后核对 import WriteVerifyError, commit_verified                 # noqa: E402
 from _原始层助手 import set_raw, raw_state                              # noqa: E402
 
 # 2026-09-29 DuckLake 化：财务库 = ducklake_fin（catalog.db + parquet 数据）；
@@ -384,10 +385,16 @@ def import_period(con, filename, filehash, force=False):
     con.execute(f"INSERT INTO src_gpcw ({cols}) SELECT {cols} FROM df_new")
     con.execute("COMMIT")
     con.unregister("df_new")
+    # 🔴 写后读回（DEF-20261026-32）：DuckLake 上「批量 INSERT 只落一部分」有前科
+    # （已知陷阱 5：`executemany` 甚至能静默不落库）⇒ 原先"COMMIT 完就记 ok、rows=len(df)"
+    # 等于**只信返回值**。这里回读该期实存行数，不符即抛 `WriteVerifyError`
+    # （由 main() 的每期 try 捕获 → 记 fail → 整轮 rc≠0）；账本 `rows` 一律写**回读值**。
+    n_back = commit_verified(con, "src_gpcw", where="period=?", where_params=[period],
+                             expect=len(df), label=filename)
     con.execute("INSERT INTO fin_import_log VALUES (?,?,?,?,?,now(),?)",
-                ("gpcw", filename, period, filehash or "", len(df), "ok"))
-    log(f"  {filename}: {len(df):,} 行,{time.time()-t0:.0f}s")
-    return len(df)
+                ("gpcw", filename, period, filehash or "", n_back, "ok"))
+    log(f"  {filename}: {n_back:,} 行（回读核对通过）,{time.time()-t0:.0f}s")
+    return n_back
 
 
 def rebuild_core_view(con):
@@ -604,12 +611,28 @@ def main() -> int:
         print(json.dumps(env, default=str), flush=True)
 
     if "--重建视图" in sys.argv:
-        rebuild_core_view(con)
+        rebuild_core_view(con)                 # fin 库内的 v_gpcw_core
         con.close()
+        # 🔴 2026-10-26（DEF-20261026-39）：**九张财务事实表 → biz 视图**的重铸也在这里。
+        # 原先唯一入口是 `财务数据落地.py::register_views()`，而那个脚本在**链外**且
+        # tushare 凭据双死 ⇒ 视图年列表冻结、新一年文件永远读不到、无人能重铸。
+        # 现在挂到**在役链**（本脚本的 --重建视图）上，且视图改**目录扫描**（新文件自动可见）。
+        _fv_rc = 0
+        try:
+            import importlib.util as _ilu
+            from pathlib import Path as _P
+            _p = str(_P(__file__).with_name("财务视图重铸.py"))
+            _sp = _ilu.spec_from_file_location("_fv_chain", _p)
+            _fv = _ilu.module_from_spec(_sp)
+            _sp.loader.exec_module(_fv)
+            _fv_rc = _fv.apply()
+        except Exception as _e:                                     # noqa: BLE001
+            log(f"[视图] 九表目录扫描视图重铸失败：{type(_e).__name__}: {str(_e)[:160]}")
+            _fv_rc = 1
         # 数据写方钩子：让 backup auto 判断要不要打快照（锚点变了才打）
         notify_backup()
-        emit(True, {"mode": "rebuild_view"})
-        return 0
+        emit(_fv_rc == 0, {"mode": "rebuild_view", "fact_views_rc": _fv_rc})
+        return 0 if _fv_rc == 0 else 1
 
     from mootdx.affair import Affair
 
@@ -638,22 +661,33 @@ def main() -> int:
     log(f"待处理 {len(todo)} 个(hash 未变的自动跳过)")
     n_new, n_skip, n_fail = 0, 0, 0
     n_forced = 0
+    n_vfail = 0                     # 写后读回不符的期数（DEF-20261026-32）
     for i, f in enumerate(todo, 1):
-        r = import_period(con, f["filename"], f.get("hash", ""),
-                          force=f["filename"] in forced)
-        if r < 0:
+        # 写后读回不符 ⇒ 记该期 fail 并继续（**不**中止整条链），整轮由 fail_total 决定 rc≠0
+        try:
+            r = import_period(con, f["filename"], f.get("hash", ""),
+                              force=f["filename"] in forced)
+        except WriteVerifyError as e:
+            _per = f["filename"].replace("gpcw", "").replace(".zip", "")
+            log(f"  ⛔ {f['filename']} 写后读回不符 ⇒ 记 fail：{str(e)[:180]}")
+            _record_period(con, f["filename"], _per, f.get("hash", "") or "", "fail")
+            n_vfail += 1
+            r = None
+        if r is None:
+            pass                                # 已记 fail，不并入 n_new
+        elif r < 0:
             n_skip += 1
         else:
             n_new += 1
             if f["filename"] in forced:
                 n_forced += 1
         if i % 20 == 0:
-            log(f"  进度 {i}/{len(todo)}(导入 {n_new} 跳过 {n_skip})")
+            log(f"  进度 {i}/{len(todo)}(导入 {n_new} 跳过 {n_skip} 读回不符 {n_vfail})")
     fail_total = con.execute(
         "SELECT COUNT(*) FROM fin_import_log WHERE status='fail'").fetchone()[0]
     unavail_total = con.execute(
         "SELECT COUNT(*) FROM fin_import_log WHERE status='unavailable'").fetchone()[0]
-    log(f"完成:导入 {n_new} 个(其中强制重导 {n_forced} 个),"
+    log(f"完成:导入 {n_new} 个(其中强制重导 {n_forced} 个、**写后读回不符 {n_vfail} 个**),"
         f"hash 跳过 {n_skip} 个(累计 fail {fail_total} 期待补；"
         f"源不可得 {unavail_total} 已登记、**不计失败**)")
     log(f"原始层 gpcw:新增 {RAW_STAT['new']} / 内容变化 {RAW_STAT['changed']} / "
@@ -671,6 +705,7 @@ def main() -> int:
     emit(not fail_total, {
         "mode": "rebuild_view" if "--重建视图" in sys.argv else "daily",
         "imported": n_new, "skipped": n_skip, "fail_total": fail_total,
+        "write_verify_failed": n_vfail,
         "unavailable_total": unavail_total,
         # 留痕（F-GW-03）：强制重导的计数与清单 —— 机器接口也要能看见"这次是强制重导"
         "forced": n_forced, "forced_files": sorted(forced),

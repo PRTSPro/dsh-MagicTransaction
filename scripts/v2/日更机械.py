@@ -146,6 +146,167 @@ def _key_of(phase: str, explicit: str | None = None) -> str:
     return PHASE_LOCK.get(phase or "", "global")
 
 
+# ══════════════════════════════════════════════════════════════════════════════
+# **步骤写集声明 + 跨域写闸门**（2026-10-26 新增；缺陷单 DEF-20261026-30）
+#
+# 🔴 问题（实测）：锁键是**按 phase 手写**的（`PHASE_LOCK`），与"这一步实际写哪些库"
+#    **完全脱钩**。最刺眼的一条是 `9b lake 维护`：`md_tools lake-maintain --key all` 在
+#    `lake.rs:129-132` 里会遍历 **LAKES 全部 9 个 spec**（`rewrite_data_files` = 写），
+#    而它挂在 `derive`（键 `ashare`）里 ⇒ 持 `ashare` 锁的进程会去写
+#    **crypto / fut / rep** 三个别的域的 catalog，而 `lockfile_holders()` 对域键只盯 `global`
+#    ⇒ 与 23:00 的 cryptonight / 17:40 的 futures / 22:40 的 research **不互斥**，
+#    真撞上就是 `database is locked`（历史已有 `-delete.parquet` 堆积先例）。
+#    而 `跨域写登记.py` 也看不见它 —— 那是子进程调 `md_tools`，登记表只静态解析 Python 调用点。
+#
+# 修法（**声明 → 判据 → 运行期闸门** 三层，判据就是"把 9b 打回原形会红"）：
+#   ① `STEP_WRITES`：逐 step 声明写集（`lake 名` / `"fact"` / `"raw"` / `"all"`）；
+#   ② `audit_step_writes(phase)`：声明 ⊉ 实际（从 argv 静态推导）即红；声明**超出**该 phase
+#      锁键覆盖面而该步又不在 `CROSS_DOMAIN_STEPS` 里 ⇒ 红（= "把 9b 改回普通步"判红）；
+#   ③ 运行期：`CROSS_DOMAIN_STEPS` 里的步在跑之前扫**所有**域键（`lockfile_holders("global")`,
+#      自己的 pid 天然排除），有别的域写者活着就**等**（`CROSS_WAIT_S`）→ 等不到就
+#      `skipped(跨域写方占用…)`（可见状态，不是静默写）。
+#
+# ⚠️ **为什么不是直接把 `derive` 的键改成 `global`**（缺陷单 §5① 的那条）：`main` 也含 9b，
+#    而 `main` 17:00 跑 ~30 分钟 —— 把它变 `global` 会让 17:40 的 futures / 22:40 的 research
+#    整段被挡或让路失败（rc=3）。**互斥面放大到"整条主链"不成比例**；所以按**步**收窄
+#    （闸门只包住那 5 秒），并把"per-step 锁升级"记为待评估方案（心跳 `LockHeartbeat` 绑在
+#    模块级 `LOCK` 上，中途换键会让心跳刷错文件 ⇒ 不能在本进程内换锁，要换只能起子进程）。
+STEP_WRITES: dict[str, tuple[str, ...]] = {
+    # —— main / ingest / derive（A 股侧）
+    "1":   ("fact",),          # ①分钟切片拉取 → 事实层
+    "3":   ("fact",),          # ③复权因子 xdxr → 事实层
+    "4":   ("biz",),           # ④build-biz --auto → ducklake_biz
+    "5":   ("biz",),           # ⑤派生频率落地 → ducklake_biz（5/15/30min 物化）
+    "6":   ("idx",),           # ⑥指数日线 → ducklake_idx
+    "6c":  ("fact",),          # ⑥c ETF 日线 → 事实层 fact/etf
+    "7":   ("ind",),           # ⑦build-ind day → ducklake_ind
+    "7b":  ("ind",),           # ⑦build-ind 30min → ducklake_ind
+    "8a":  ("fin",),           # ⑧财务免费源日更 → ducklake_fin
+    "8b":  ("fin",),           # ⑧财务指标工厂 → ducklake_fin
+    "8c":  ("ann",),           # ⑧公告日更 → ducklake_ann
+    "8d":  ("fin",),           # ⑧公告事件派生 → ducklake_fin（ann_master 投影）
+    "8e":  ("fin",),           # ⑧e 财务时点事件 → ducklake_fin
+    "9":   (),                 # ⑨backup auto → G 盘快照（不写任何 lake；备份目录不在 LAKES 里）
+    "9b":  ("all",),           # ⑨b lake-maintain --key all → **9 个 lake 全写**（本条即 DEF-30 主体）
+    # —— crypto（每小时只落原始层 / 23:00 cryptonight 入库）
+    "c1":  ("raw",),           # 加密日更 --raw-only → 原始层
+    "n1":  ("crypto",),        # 加密日更 --from-raw → ducklake_crypto
+    "n2":  ("crypto",),        # 加密归档源 → ducklake_crypto
+    # —— futures / research / pools
+    "f1":  ("fut",),           # 期货日更 → ducklake_fut
+    "r1":  ("rep",),           # 研报日更 → ducklake_rep
+    "r2":  ("rep",),           # 研报汇总 → ducklake_rep 派生表
+    "p2":  ("pools",),         # 刷真时点月度池 → ducklake_pools
+}
+
+#: **跨域写步**：这些步的声明写集**超出**它所在 phase 锁键的覆盖面 ⇒ 跑之前必须过闸门。
+CROSS_DOMAIN_STEPS: frozenset[str] = frozenset({"9b"})
+
+#: 闸门等待上限（秒）：等到别的域写者收工就正常跑；等不到记
+#: `skipped(跨域写方占用…)`。9b 实测 3.5~5.5s（2026-10-26 台账，5 轮），故 180s 足够宽。
+CROSS_WAIT_S = 180.0
+CROSS_POLL_S = 3.0
+
+#: 域键 → 它能覆盖的写集（`global` 覆盖一切）。**这就是"锁键是不是配得上写集"的判据表。**
+_KEY_COVERS: dict[str, frozenset[str]] = {
+    "ashare": frozenset({"biz", "fin", "idx", "pools", "ind", "ann", "fact"}),
+    "crypto": frozenset({"crypto", "raw"}),
+    "fut": frozenset({"fut"}),
+    "rep": frozenset({"rep"}),
+    "raw": frozenset({"fact", "raw"}),
+}
+
+#: `md_tools <子命令>` → 它会写的 lake（**静态口径**；改 md_tools 语义时要同步这张表）
+_MDT_WRITES: dict[str, tuple[str, ...]] = {
+    "build-biz": ("biz",),
+    "build-ind": ("ind",),
+    "lake-maintain": ("all",),          # 具体范围由 `--key` 决定，见 `step_actual_writes()`
+    "backup": (),                       # 写 G 盘快照，不写 lake
+    "archive-month": ("fact",),
+    "alpha": (),                        # 写因子产物（报告目录），不写 lake
+    "kb": (),                           # 知识库在 E:\投资知识库，不写 lake
+}
+
+
+def step_actual_writes(argv: list) -> set:
+    """从 argv **静态推导**这一步会写哪些库（认不出的命令返回空集 = 不判）。
+
+    只认两种确定形态，宁可少认也不乱认（误报会让判据失去信任）：
+      · `md_tools <子命令> …`        —— 查 `_MDT_WRITES`；`lake-maintain` 再看 `--key`；
+      · `<…>/md_tools.exe <子命令> …` —— 同上（编排器里 MDT 就是 exe 路径）。
+    """
+    a = [str(x) for x in argv]
+    if not a:
+        return set()
+    base = a[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if base != "md_tools" and base != "md_tools.exe":
+        return set()
+    if len(a) < 2:
+        return set()
+    sub = a[1]
+    if sub not in _MDT_WRITES:
+        return set()
+    if sub == "lake-maintain":
+        key = "all"
+        for i, x in enumerate(a):
+            if x == "--key" and i + 1 < len(a):
+                key = a[i + 1]
+        return {"all"} if key == "all" else {key}
+    return set(_MDT_WRITES[sub])
+
+
+def key_covers(key: str, writes: 'set | tuple') -> bool:
+    """该锁键能不能覆盖这份写集（`all` = 9 个 lake 全写，只有 `global` 覆盖得了）。"""
+    if key in ("global", "", None):
+        return True
+    if "all" in writes:
+        return False
+    return set(writes) <= set(_KEY_COVERS.get(key, frozenset()))
+
+
+def audit_step_writes(phase: str, steps: list, writes: 'dict | None' = None,
+                      cross: 'frozenset | set | None' = None) -> list:
+    """纯函数：返回写集声明的违规清单（空 = 通过）。判据 = `--self-test` ⑳。
+
+    V1 **md_tools 步必须声明**：argv 走 md_tools 却不在 `STEP_WRITES` 里 ⇒ 红
+       （否则"新加一步忘了声明"会静默回到 DEF-30 的老样子）；
+    V2 **声明 ⊇ 实际**：从 argv 推导出的写集必须是声明的子集；
+    V3 **锁键配得上写集**：声明超出该 phase 锁键覆盖面时，该步必须在 `CROSS_DOMAIN_STEPS` 里
+       （运行期闸门兜住），否则红 —— 这一条正是"把 9b 打回普通步/打回 ashare"能变红的地方。
+
+    `writes` / `cross` 是**为了负例自证**可注入的覆盖表（缺省 = 模块级真表）。
+    """
+    tbl = STEP_WRITES if writes is None else writes
+    crs = CROSS_DOMAIN_STEPS if cross is None else cross
+    out: list = []
+    key = _key_of(phase)
+    for st in steps:
+        sid, argv = st[0], list(st[2])
+        actual = step_actual_writes(argv)
+        declared = tbl.get(sid)
+        if actual and declared is None:
+            out.append(f"V1 [{phase}/{sid}] 走 md_tools 但未在 STEP_WRITES 声明写集（实际 {sorted(actual)}）")
+            continue
+        if declared is None:
+            continue
+        miss = actual - set(declared)
+        if miss:
+            out.append(f"V2 [{phase}/{sid}] 声明写集 {sorted(declared)} ⊉ 实际 {sorted(miss)}")
+        if not key_covers(key, declared) and sid not in crs:
+            out.append(f"V3 [{phase}/{sid}] 声明写集 {sorted(declared)} 超出锁键 [{key}] 的覆盖面 "
+                       f"{sorted(_KEY_COVERS.get(key) or [])}，且不在 CROSS_DOMAIN_STEPS "
+                       f"⇒ 会跨域写而不互斥（照 DEF-20261026-30）")
+    return out
+
+
+def cross_domain_blockers() -> list:
+    """跨域写闸门：返回**别的域**还活着的写者（`global` 例外语义下扫全部域键）。
+
+    ⚠️ 传 `"global"` 才扫 `LOCK_KEYS` 全部键；自己的 pid 在 `lockfile_holders` 里天然排除。
+    """
+    return lockfile_holders("global")
+
+
 def lockfile_holders(exclude_key: str) -> list:
     """**别的键**里活着的持有者 ⇒ 拼进 `check_external`（这就是"跨键互斥"的闸门）。
 
@@ -1972,6 +2133,41 @@ def _selftest() -> int:
     chk("⑱b r4 非 critical（因子对拍红了不该挡住研报派生）但失败仍进 failed_any",
         _r4[4] is False, _r4[4])
 
+    # ⑳ 步骤写集声明（2026-10-26，DEF-20261026-30）—— 9b 跨域写 9 个 lake 的机械判据。
+    #    负例化身（每条都能红）：删声明 ⇒ V1；argv 是 --key all 而声明 biz ⇒ V2；
+    #    把 9b 从 CROSS_DOMAIN_STEPS 挪走 ⇒ V3（= "把 9b 打回 ashare 普通步"）。
+    _all0, _audit = True, []
+    for _ph in PHASES:
+        _v = audit_step_writes(_ph, build_steps(_ph, "20260101", "2026-01-01"))
+        if _v:
+            _all0 = False
+            _audit += _v[:2]
+    chk("⑳ 全部 9 个 phase 的写集声明审计通过（声明⊇实际 且 锁键配得上写集）", _all0, _audit)
+    chk("⑳a 9b 声明 = 9 个 lake 全写（`all`）且列在 CROSS_DOMAIN_STEPS",
+        STEP_WRITES.get("9b") == ("all",) and "9b" in CROSS_DOMAIN_STEPS,
+        (STEP_WRITES.get("9b"), sorted(CROSS_DOMAIN_STEPS)))
+    _ds = build_steps("derive", "20260101", "2026-01-01")
+    _nowr = {k: v for k, v in STEP_WRITES.items() if k != "9b"}
+    chk("⑳b 删掉 9b 的写集声明 ⇒ V1 判红（md_tools 步必须声明）",
+        any("V1" in x for x in audit_step_writes("derive", _ds, writes=_nowr)),
+        audit_step_writes("derive", _ds, writes=_nowr)[:1])
+    _narrow = {**STEP_WRITES, "9b": ("biz",)}
+    chk("⑳c 声明写成只有 biz（而 argv 是 --key all）⇒ V2 判红（声明 ⊉ 实际）",
+        any("V2" in x for x in audit_step_writes("derive", _ds, writes=_narrow)),
+        audit_step_writes("derive", _ds, writes=_narrow)[:1])
+    chk("⑳d 把 9b 从跨域闸门名单挪走 ⇒ V3 判红（锁键 ashare 覆盖不了 9 lake）",
+        any("V3" in x for x in audit_step_writes("derive", _ds, cross=frozenset())),
+        audit_step_writes("derive", _ds, cross=frozenset())[:1])
+    chk("⑳e 键覆盖口径：global 覆盖 `all`，ashare 不覆盖 `all`，ashare 覆盖 biz",
+        key_covers("global", {"all"}) and not key_covers("ashare", {"all"})
+        and key_covers("ashare", {"biz"}) and not key_covers("fut", {"biz"}))
+    chk("⑳f argv 推导：`lake-maintain --key all` ⇒ {'all'}；`--key biz` ⇒ {'biz'}；"
+        "`build-biz --auto` ⇒ {'biz'}；非 md_tools 命令不推导",
+        step_actual_writes(["md_tools.exe", "lake-maintain", "--key", "all"]) == {"all"}
+        and step_actual_writes(["md_tools", "lake-maintain", "--key", "biz"]) == {"biz"}
+        and step_actual_writes(["md_tools", "build-biz", "--auto"]) == {"biz"}
+        and step_actual_writes(["python", "x.py"]) == set())
+
     # ④ 交易日解析（机械层所有 --date 的来源）
     d = latest_fact_day()
     chk("交易日为 8 位数字", len(d) == 8 and d.isdigit(), d)
@@ -2206,7 +2402,7 @@ def _selftest() -> int:
     chk("⑲ 「失败：3」**冒号形态** + 未跑(预算) ⇒ 判真失败（旧 `失败\\s*[1-9]` 拦不住）",
         classify_pending(_c1_budget.replace("失败 0", "失败：3"), 1) is False,
         f"实得 {classify_pending(_c1_budget.replace('失败 0', '失败：3'), 1)}")
-    chk("⑳ 「3 项失败」**后置数量**形态 ⇒ 判真失败（`加密日更.py:3214` 的真实收尾行）",
+    chk("⑲b 「3 项失败」**后置数量**形态 ⇒ 判真失败（`加密日更.py:3214` 的真实收尾行）",
         classify_pending(_c1_budget + "\n3 项失败（kline/funding/long_short）", 1) is False,
         f"实得 {classify_pending(_c1_budget + '3 项失败', 1)}")
     # ── ⑦c-5 2026-10-22（prod 验收 ⑥④）：**tail 3 行二次分类会把真失败洗成 PARTIAL** ──────────
@@ -2981,6 +3177,33 @@ def main() -> int:
             if crit:
                 failed.add(sid)
             continue
+        # ── 跨域写闸门（2026-10-26，DEF-20261026-30）──────────────────────────────
+        # 为什么必须在这里：`9b`（`lake-maintain --key all`）写 9 个 catalog，而本轮持的是
+        # `ashare` 键 —— `lockfile_holders()` 对域键只盯 `global`，所以它与 crypto/fut/rep
+        # **不互斥**（编排器的锁在 phase 层，命中不了"某一步跨域写"）。在步与步之间加一道
+        # **只读探测**：别的域写者还活着 ⇒ 等它（`CROSS_WAIT_S`），等不到就跳过并如实记账
+        # （`skipped(跨域写方占用…)` —— 不是 PASS、也不是静默写库）。
+        # ⚠️ 不在这里换锁：`LockHeartbeat` 绑在模块级 `LOCK` 上，换键会让心跳刷错文件
+        #    ⇒ 只能"等/跳过"，不能"升级"（升级方案见 STEP_WRITES 段注释）。
+        if sid in CROSS_DOMAIN_STEPS and not a.no_writer_guard:
+            _blk = cross_domain_blockers()
+            if _blk:
+                t_w = time.time()
+                print(f"\n⇄ 跨域写闸门 {sid}：别的域有写者 —— " +
+                      "；".join(f"{w[1]}(pid={w[0]})" for w in _blk[:3]) +
+                      f" ⇒ 最多等 {int(CROSS_WAIT_S)}s", flush=True)
+                while _blk and (time.time() - t_w) < CROSS_WAIT_S:
+                    time.sleep(CROSS_POLL_S)
+                    _blk = cross_domain_blockers()
+                if _blk:
+                    _why = "；".join(f"{w[1]}" for w in _blk[:3])
+                    results.append({"id": sid, "name": name, "rc": None,
+                                    "state": f"skipped(跨域写方占用：{_why})",
+                                    "elapsed_s": round(time.time() - t_w, 1), "tail": []})
+                    print(f"  ⏭ {sid} 跳过：等了 {int(time.time() - t_w)}s 仍被占用（{_why}）"
+                          f" ⇒ 台账记 skipped(跨域写方占用)；下一轮会重试，不会跨域抢写", flush=True)
+                    continue
+                print(f"  ✓ 闸门放行（等了 {int(time.time() - t_w)}s）", flush=True)
         print(f"\n▶ {sid} {name} …", flush=True)
         rc, el, tail, out = run_step(st, env)
         # 🔴 rc≠0 一律记 fail（**不再按 critical 降级成 warn**）—— 见 summarize() 的根因注释。

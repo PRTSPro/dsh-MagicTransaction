@@ -611,6 +611,160 @@ impl SizingStats {
     }
 }
 
+/// **目标敞口 vs 实际敞口**的观测（DEF-20261023-03 的**兜底观测**，2026-10-26）
+///
+/// ## 为什么要有它（缺陷单 §5.3 的兜底 ③ + 判据 ④）
+///
+/// 加密引擎的仓位语义是"目标方向 + 一个 frac/weight，动作只在信号边沿产生"，
+/// **没有**「每天把账本重设到目标组合」这条路径（那是缺陷单的主体，属功能单）。
+/// 于是一个"多 20 / 空 20、等权"的横截面策略在引擎里会退化成逐笔补仓：
+/// 实测总敞口只有 **0.1%**（设计 100%），而报告里一切正常 —— 这正是"假读数"。
+///
+/// 本轮**不放宽** `max_positions`、**不改任何成交路径**（老板 2026-10-26 决策：红线③不自治），
+/// 只把这件事变成**看得见的数** + 一个告警位。
+///
+/// ## 口径（两个数，别混）
+///
+/// **一、下单兑现率 `realization` = Σ实际开/加仓成交名义 ÷ Σ"要下单的"目标增量名义**
+/// （**告警看这个**）。逐条 weight 决策算 `delta = 权益×|w|×notional_lev − 当前同向持仓市值`，
+/// **只对 `delta > 0` 的（= 真要下单的）累加**；分子是该决策真正成交的 `open/increase` 名义。
+/// ⇒ "目标 10 只只成交 3 只" 直接读成 0.3；而"目标已满足、不需要下单"的重复决策**不进分母**
+/// （否则会被重复计目标 ⇒ 假告警）。
+///
+/// ⚠️ 为什么不用**末态持仓敞口**做判据（**第一版都踩了**，两次实测）：
+/// 其一，只比末态 ⇒ 时间出场型策略（`crypto_panic_rev_5m` 持有 12 根）在最后一根恰好空仓
+/// ⇒ `actual=-0.0` ⇒ 正常 run 被判"读数不可用"（实测 target=7.125/actual=-0.0/warning=true）。
+/// 其二，改成"Σ每标的最近声明 |w|"当目标 ⇒ 对**按笔定仓**的策略（weight = 单笔目标市值/权益，
+/// 不是组合权重）会把 40 只的最近声明相加得 5.7× ⇒ 又一次假告警（实测 status=low）。
+/// ⇒ 只有"要下单的增量 vs 真成交"这个比值对**两类策略都成立**。
+///
+/// **二、末态敞口 `ending_*`** —— 只作参考（`Σ|w|×lev` 的**每标的最近声明** vs `Σ|size×mark|/权益`），
+/// 能回答"这一轮结束时账本离目标组合差多少"，但**不参与告警判级**。
+#[derive(Debug, Clone, Default)]
+pub struct ExposureObs {
+    /// Σ "真要下单"的目标增量名义（只累加 `delta > 0` 的那部分）
+    sum_intent_notional: f64,
+    /// Σ 因这些决策真正成交的开/加仓名义
+    sum_filled_notional: f64,
+    /// 本轮出现过多少条带 `weight` 的决策（留痕用）
+    pub n_weight_decisions: usize,
+    /// 其中"真要下单"的条数（分母的笔数）
+    pub n_intent_orders: usize,
+    /// 其中真正成交（`open`/`increase`）的条数
+    pub n_filled_opens: usize,
+    /// 每个标的**最近一次声明的目标权重绝对值**（已乘 `notional_lev`）—— 末态敞口用
+    last_target_abs: BTreeMap<String, f64>,
+}
+
+impl ExposureObs {
+    /// 记一条决策声明的目标，以及它**要不要下单**（`delta = 目标市值 − 当前同向市值`）
+    fn note_target(&mut self, code: &str, w: f64, notional_lev: f64, eq: f64, cur: f64) {
+        if !w.is_finite() {
+            return;
+        }
+        self.n_weight_decisions += 1;
+        let abs = (w * notional_lev).abs();
+        if abs > 0.0 {
+            self.last_target_abs.insert(code.to_string(), abs);
+        } else {
+            self.last_target_abs.remove(code);
+        }
+        if eq.is_finite() && eq > 0.0 {
+            let delta = eq * abs - cur.max(0.0);
+            if delta > 0.0 {
+                self.sum_intent_notional += delta;
+                self.n_intent_orders += 1;
+            }
+        }
+    }
+
+    /// 记一笔由 weight 决策产生的开/加仓成交
+    fn note_fill(&mut self, notional: f64) {
+        if notional.is_finite() && notional > 0.0 {
+            self.sum_filled_notional += notional;
+            self.n_filled_opens += 1;
+        }
+    }
+
+    /// 末态目标总敞口 = `Σ|w|×notional_lev`（每个标的取**最近一次**声明值）
+    pub fn ending_target_exposure(&self) -> f64 {
+        self.last_target_abs.values().sum()
+    }
+}
+
+/// 敞口偏离的**告警阈值**（`crypto.exposure.status` 的判级边界）。
+///
+/// ⚠️ 真值在**口径层** `sim_core::crypto::{EXPOSURE_RATIO_UNUSABLE, EXPOSURE_RATIO_LOW}`
+/// —— 产物回显（`main.rs`）也要引用同一对数，写两处就会漂。这里只是本地别名，**不带数值**。
+use sim_core::crypto::{EXPOSURE_RATIO_LOW, EXPOSURE_RATIO_UNUSABLE};
+
+/// 敞口观测的**成品**（进 `CryptoSummary` → `--json` 的 `crypto.exposure`）
+#[derive(Debug, Clone, Default)]
+pub struct ExposureStats {
+    pub applicable: bool,
+    /// Σ "真要下单"的目标增量名义（元）
+    pub intent_notional: f64,
+    /// Σ 真正成交的开/加仓名义（元）
+    pub filled_notional: f64,
+    /// 下单兑现率 = filled / intent（**告警判级用它**）
+    pub realization: f64,
+    /// 末态目标敞口（`Σ|w|×lev`，每标的最近声明）
+    pub ending_target_exposure: f64,
+    /// 末态实际敞口（`Σ|size×mark|/权益`）
+    pub ending_actual_exposure: f64,
+    /// `ending_actual / ending_target`（只作参考，不判级）
+    pub ending_ratio: f64,
+    /// `not_applicable` / `ok` / `low` / `unusable`
+    pub status: &'static str,
+    /// `status ∈ {low, unusable}` ⇒ true（消费侧只读这一个布尔即可）
+    pub warning: bool,
+    pub n_weight_decisions: usize,
+    pub n_intent_orders: usize,
+    pub n_filled_opens: usize,
+    /// 末态持仓标的数（与 `open_positions` 同源，便于交叉核对）
+    pub n_positions: usize,
+}
+
+impl ExposureStats {
+    fn build(obs: &ExposureObs, ending_actual: f64, n_positions: usize) -> Self {
+        let ending_target = obs.ending_target_exposure();
+        let ending_ratio = if ending_target > 0.0 {
+            ending_actual / ending_target
+        } else {
+            0.0
+        };
+        let mut st = ExposureStats {
+            applicable: false,
+            intent_notional: obs.sum_intent_notional,
+            filled_notional: obs.sum_filled_notional,
+            realization: 0.0,
+            ending_target_exposure: ending_target,
+            ending_actual_exposure: ending_actual,
+            ending_ratio,
+            status: "not_applicable",
+            warning: false,
+            n_weight_decisions: obs.n_weight_decisions,
+            n_intent_orders: obs.n_intent_orders,
+            n_filled_opens: obs.n_filled_opens,
+            n_positions,
+        };
+        if obs.n_intent_orders == 0 || obs.sum_intent_notional <= 0.0 {
+            return st;
+        }
+        st.applicable = true;
+        st.realization = obs.sum_filled_notional / obs.sum_intent_notional;
+        st.status = if st.realization < EXPOSURE_RATIO_UNUSABLE {
+            "unusable"
+        } else if st.realization < EXPOSURE_RATIO_LOW {
+            "low"
+        } else {
+            "ok"
+        };
+        st.warning = matches!(st.status, "low" | "unusable");
+        st
+    }
+}
+
 /// 一笔加密成交（`qty` 为 f64 —— 这是与 A 股 `Trade` 不可共用的根因）
 #[derive(Debug, Clone)]
 pub struct CryptoTrade {
@@ -730,6 +884,9 @@ pub struct CryptoSummary {
     /// **量化误差的分布**（DEF-20261022-16）：`n` 笔被 step 取整的成交里，
     /// 单笔量子误差（`0.5×step×价/名义`）的中位与最大 bp —— 回答"这一轮的读数离连续量有多远"。
     pub quant: QuantStats,
+    /// **目标敞口 vs 实际敞口**（DEF-20261023-03 的兜底观测）：不改成交路径，只把
+    /// "设计要 100% 敞口、账本只有 0.1%"这件事变成可判读的数 + 告警位。
+    pub exposure: ExposureStats,
 }
 
 /// **量化误差统计**（`crypto.order_filters.quantization` 的引擎侧来源，DEF-20261022-16）。
@@ -1863,6 +2020,37 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
         )?);
     }
 
+    // 🔴 **目标敞口 vs 实际敞口**（DEF-20261023-03 兜底观测，2026-10-26）
+    //    实际敞口 = 末态 `Σ|size × mark| / 权益`（mark 取该标的已处理 bar 的收盘价；
+    //    从未有过 bar 的持仓回退 `entry_price`）。与 `open_positions` 同一时点、同一账本。
+    let final_eq = pf.equity(&marks);
+    let actual_exposure = if final_eq.is_finite() && final_eq > 0.0 {
+        pf.positions
+            .iter()
+            .map(|(code, p)| {
+                let px = marks.get(code).copied().unwrap_or(p.entry_price);
+                (p.size * px).abs()
+            })
+            .sum::<f64>()
+            / final_eq
+    } else {
+        0.0
+    };
+    let exposure_stats = ExposureStats::build(&ctr.exposure, actual_exposure, pf.positions.len());
+    if exposure_stats.warning {
+        // 显式播报（管线会转发引擎的 `WARN:` 行）：这条 run 的目标敞口没兑现，
+        // 任何"合格/不合格"的读数都不可用。**不改任何成交**，只是别让人拿它下结论。
+        eprintln!(
+            "WARN: 本 run 的下单兑现率 = {:.3}（要下单的目标增量名义 {:.0} / 实际开仓名义 {:.0}，status={}）\
+             —— 引擎按目标方向协议**逐笔**补仓，表达不了「每日重设目标组合」\
+             （DEF-20261023-03）；横截面类策略的读数**不可用**。",
+            exposure_stats.realization,
+            exposure_stats.intent_notional,
+            exposure_stats.filled_notional,
+            exposure_stats.status
+        );
+    }
+
     Ok(CryptoSummary {
         trades,
         rejects,
@@ -1920,6 +2108,7 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
         sizing: rules.sizing.clone(),
         liq_trigger: ctr.liq_trig,
         fill_slip: ctr.fill_slip,
+        exposure: exposure_stats,
         quant: {
             let mut v = rules.quant_err_bp.clone();
             v.sort_by(|a, b| a.total_cmp(b));
@@ -1971,6 +2160,8 @@ struct RunCounters {
     liq_stats: LiqStats,
     liq_trig: LiqTriggerStats,
     fill_slip: FillSlipExposure,
+    /// 目标敞口观测（DEF-20261023-03 兜底）：逐决策记"声明的目标"（不管最后成没成交）
+    exposure: ExposureObs,
 }
 
 /// **单条成交计划的执行上下文** —— ③/③b/③c 的**唯一**执行路径。
@@ -2020,6 +2211,27 @@ impl BarExec<'_> {
             });
             return Ok(());
         };
+        // 🔴 **目标敞口观测**（DEF-20261023-03 兜底，2026-10-26）：在这里记"这笔决策声明了什么目标、
+        //    以及它**真要下单多少**"，**在成交/拒单判定之前** —— 因为要回答的正是
+        //    "目标组合想要 N 只、账本只兑现了 M 只"，被拒的那几笔恰恰是最重要的证据。
+        //    只记账，不改任何执行路径（`ctr.exposure` 是纯累加器）。
+        if let Some(w) = d.weight {
+            // 目标名义用的是**决策时刻的权益**（与 `open_by_weight` 同一口径：`marks` 已含本根 close）；
+            // `cur` = 当前**同向**持仓市值（反向仓走"平旧"分支，不算目标增量）——
+            // `delta = 目标 − cur` 就是"这一笔**真要下单**多少名义"，只有它进分母。
+            let eq = self.pf.equity(self.marks);
+            let want_long = d.action == "buy";
+            let cur = self
+                .pf
+                .positions
+                .get(&d.ts_code)
+                .filter(|p| (p.direction > 0) == want_long)
+                .map(|p| p.size * dbar.exec_close())
+                .unwrap_or(0.0);
+            self.ctr
+                .exposure
+                .note_target(&d.ts_code, w, cfg.notional_lev, eq, cur);
+        }
         if self.blocked.contains(&d.ts_code) {
             self.rejects.push(CryptoReject {
                 decision_time: d.time.clone(),
@@ -2068,6 +2280,11 @@ impl BarExec<'_> {
                 {
                     // 目标权重**减仓**支产生的成交（`reduce`/`close`）—— 产物可见
                     self.ctr.rebalance_reduce_n += 1;
+                }
+                // 🔴 **兑现率的分子**（DEF-20261023-03 兜底观测）：这条 weight 决策真的开/加了仓
+                // ⇒ 把它成交的名义额累加进去。`reduce`/`close` 不计（那是减仓，不是"兑现目标"）。
+                if d.weight.is_some() && (tr.action == "open" || tr.action == "increase") {
+                    self.ctr.exposure.note_fill(tr.size * tr.price);
                 }
                 // **未建模滑点暴露度**（老板 2026-10-24）：只在"平/减仓成交"上统计
                 // （开/加仓的滑点不是这条口径的产物；强平单另有 `--liq-trigger` 口径）。
@@ -2955,6 +3172,187 @@ mod tests {
         let store2 = Store::open_ex(&b2, &d2, None).expect("open");
         let s = run(&store2, &cfg()).expect("契约列必须照常跑");
         assert_eq!(s.trades.len(), 1, "应恰好 1 笔成交：{:?}", s.trades);
+    }
+
+    /// **DEF-20261023-03 判据（兜底观测，端到端能变红）**：
+    /// 「目标 10 只、账本只兑现 3 只」⇒ `crypto.exposure` 必须给出
+    /// `target≈1.0 / actual≈0.3 / status=low / warning=true`；正常敞口 ⇒ `status=ok / warning=false`。
+    ///
+    /// 构造：本金 10 万、10 只各 `weight=0.1`（目标总敞口 = 1.0）、`max_positions=3`
+    /// ⇒ 后 7 只被「仓位已满」拒单（引擎按目标方向协议逐笔补仓，表达不了目标组合重设）。
+    ///
+    /// **能变红**：把 `ExposureStats::build` 的 `warning` 判据去掉（恒 false）⇒ 红；
+    /// 把 `note_target` 从 `BarExec::run` 里删掉（不记目标）⇒ `applicable=false` ⇒ 红。
+    #[test]
+    fn low_exposure_is_flagged_target_vs_actual() {
+        let n = 10usize;
+        let mut bars: Vec<String> = Vec::new();
+        let mut dec: Vec<String> = Vec::new();
+        for i in 0..n {
+            let s = format!("S{i}USDT");
+            bars.push(format!(
+                "'{s}','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0"
+            ));
+            bars.push(format!(
+                "'{s}','2026-10-01 00:01:00',100.0,100.0,100.0,100.0,0,0"
+            ));
+            dec.push(format!("'{s}','2026-10-01 00:00:00','buy',0.1"));
+        }
+        let br: Vec<&str> = bars.iter().map(|s| s.as_str()).collect();
+        let dr: Vec<&str> = dec.iter().map(|s| s.as_str()).collect();
+
+        // ① 槽位只给 3 ⇒ 目标 10 只只兑现 3 只
+        let (b, d) = fixture_dec_cols(&br, "ts_code, time, action, weight", &dr);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg();
+        c.max_positions = 3;
+        let s = run(&store, &c).expect("run");
+        assert_eq!(s.trades.len(), 3, "只该成交 3 笔：{:?}", s.trades);
+        assert!(
+            s.rejects.iter().any(|r| r.reason.contains("仓位已满")),
+            "应有 7 条「仓位已满」拒单：{:?}",
+            s.rejects
+        );
+        assert!(s.exposure.applicable, "有 weight 决策 ⇒ 本项必须适用");
+        assert!(
+            (s.exposure.n_weight_decisions == 10 && s.exposure.n_filled_opens == 3),
+            "10 条目标决策里应只有 3 笔开仓成交：{:?}",
+            (s.exposure.n_weight_decisions, s.exposure.n_filled_opens)
+        );
+        assert!(
+            (s.exposure.realization - 0.3).abs() < 0.02,
+            "兑现率应约 0.3（3 只 ÷ 10 只），实得 {}",
+            s.exposure.realization
+        );
+        assert!(
+            (s.exposure.intent_notional / 100_000.0 - 1.0).abs() < 0.02,
+            "要下单的目标增量名义应约 1.0×本金（10 只 × 10%），实得 {:.0}",
+            s.exposure.intent_notional
+        );
+        assert_eq!(s.exposure.status, "low", "{:?}", s.exposure);
+        assert!(s.exposure.warning, "目标 10 只只成交 3 只 ⇒ 必须告警");
+
+        // ② 对照：3 只各 weight=0.3（目标 0.9）、不限槽位 ⇒ 全部兑现 ⇒ 不告警
+        let mut bars3: Vec<String> = Vec::new();
+        let mut dec3: Vec<String> = Vec::new();
+        for i in 0..3 {
+            let sym = format!("T{i}USDT");
+            bars3.push(format!(
+                "'{sym}','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0"
+            ));
+            bars3.push(format!(
+                "'{sym}','2026-10-01 00:01:00',100.0,100.0,100.0,100.0,0,0"
+            ));
+            dec3.push(format!("'{sym}','2026-10-01 00:00:00','buy',0.3"));
+        }
+        let b3: Vec<&str> = bars3.iter().map(|s| s.as_str()).collect();
+        let d3: Vec<&str> = dec3.iter().map(|s| s.as_str()).collect();
+        let (b2, d2) = fixture_dec_cols(&b3, "ts_code, time, action, weight", &d3);
+        let store2 = Store::open_ex(&b2, &d2, None).expect("open");
+        let s2 = run(&store2, &cfg()).expect("run");
+        assert_eq!(s2.trades.len(), 3, "{:?}", s2.rejects);
+        assert!(
+            (s2.exposure.realization - 1.0).abs() < 0.02,
+            "全部兑现 ⇒ 兑现率应约 1.0，实得 {}",
+            s2.exposure.realization
+        );
+        assert_eq!(s2.exposure.status, "ok", "{:?}", s2.exposure);
+        assert!(!s2.exposure.warning, "正常敞口不该告警");
+
+        // ③ 无 weight 决策（只 frac）⇒ 本项**不适用**（不编数）
+        let (b4, d4) = fixture_frac(&b3[..2], &["'T0USDT','2026-10-01 00:00:00','buy',0.3"]);
+        let store3 = Store::open_ex(&b4, &d4, None).expect("open");
+        let s3 = run(&store3, &cfg()).expect("run");
+        assert!(!s3.exposure.applicable, "没有 weight 决策 ⇒ 不适用");
+        assert_eq!(s3.exposure.status, "not_applicable");
+        assert!(!s3.exposure.warning, "不适用时不得告警");
+    }
+
+    /// **DEF-20261023-03 判据（阈值分级，纯函数级）**：`ExposureStats::build` 的四档必须各归其位
+    /// —— `not_applicable` / `unusable(<0.2)` / `low(<0.5)` / `ok`，且 `warning` 只在后两档的前两档
+    /// （`unusable` 与 `low`）为 true。
+    ///
+    /// **能变红**：把 `EXPOSURE_RATIO_UNUSABLE` 改成 0.1（放宽）⇒ 0.15 那一档会从 unusable
+    /// 掉到 low ⇒ 本用例红；把 `warning` 恒置 true/false ⇒ 红。
+    #[test]
+    fn exposure_status_bands_are_exact() {
+        let mk = |target_notional: f64, filled_notional: f64, n_w: usize| {
+            let mut obs = ExposureObs::default();
+            obs.n_weight_decisions = n_w;
+            obs.sum_intent_notional = target_notional;
+            obs.sum_filled_notional = filled_notional;
+            if target_notional > 0.0 {
+                obs.n_intent_orders = 1;
+            }
+            if target_notional > 0.0 {
+                obs.last_target_abs
+                    .insert("X".into(), target_notional / 100.0);
+            }
+            ExposureStats::build(&obs, 0.0, 0)
+        };
+        // 无 weight 决策 ⇒ 不适用（哪怕有实际持仓）
+        let s = mk(0.0, 0.0, 0);
+        assert_eq!(
+            (s.status, s.warning, s.applicable),
+            ("not_applicable", false, false)
+        );
+
+        // 目标 1.0，成交 0.1 ⇒ unusable（缺陷单 §5.3 的原文阈值 0.2 之下）
+        let s = mk(1000.0, 100.0, 5);
+        assert_eq!((s.status, s.warning), ("unusable", true), "{s:?}");
+        assert!((s.realization - 0.1).abs() < 1e-12);
+
+        // 0.3 ⇒ low（>0.2 但 <0.5）
+        let s = mk(1000.0, 300.0, 10);
+        assert_eq!((s.status, s.warning), ("low", true), "{s:?}");
+
+        // 0.6 ⇒ ok
+        let s = mk(1000.0, 600.0, 10);
+        assert_eq!((s.status, s.warning), ("ok", false), "{s:?}");
+
+        // 边界：正好 0.2 ⇒ **不算** unusable（严格小于才判死），落在 low
+        let s = mk(1000.0, 200.0, 10);
+        assert_eq!(s.status, "low", "0.2 是 unusable 的开区间边界：{s:?}");
+        // 边界：正好 0.5 ⇒ ok
+        let s = mk(1000.0, 500.0, 10);
+        assert_eq!(s.status, "ok", "{s:?}");
+    }
+
+    /// **DEF-20261023-03 判据（`weight=0` 语义）**：`weight=0` 的决策表示"该标的**不在**目标组合里"
+    /// ⇒ 必须记成目标 0（从表里删掉），而不是留一个陈旧的正目标（那会把目标敞口算高、
+    /// 把 ratio 压低 ⇒ **假的告警**）。
+    ///
+    /// **能变红**：把 `note_target` 里"w<=0 时 remove"改成 insert(0) 或什么都不做 ⇒ 红。
+    #[test]
+    fn zero_weight_removes_symbol_from_the_target() {
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:02:00',100.0,100.0,100.0,100.0,0,0",
+        ];
+        let dec = [
+            "'BTCUSDT','2026-10-01 00:00:00','buy',0.5",
+            // 第二根再发一条 weight=0 ⇒ 目标组合里不再有 BTC
+            "'BTCUSDT','2026-10-01 00:01:00','sell',0.0",
+        ];
+        let (b, d) = fixture_dec_cols(&bars, "ts_code, time, action, weight", &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg();
+        c.weight_rebalance = true; // 让 weight=0 行真的走"平仓/减仓"语义
+        let s = run(&store, &c).expect("run");
+        assert!(
+            (s.exposure.ending_target_exposure).abs() < 1e-12,
+            "最后一条 weight=0 ⇒ **末态目标**敞口应归零，实得 {}",
+            s.exposure.ending_target_exposure
+        );
+        // 兑现率仍按流量口径：那条 weight=0 的决策目标名义为 0、也没有开仓成交
+        // ⇒ realization 只由第一条（0.5）决定 = 1.0 ⇒ 不告警
+        assert!(
+            (s.exposure.realization - 1.0).abs() < 0.02,
+            "兑现率应约 1.0（目标 50k / 成交 50k），实得 {}",
+            s.exposure.realization
+        );
+        assert!(!s.exposure.warning, "不该告警：{:?}", s.exposure);
     }
 
     /// 决策带**任意可选列**的 fixture（契约 v7 用）：`cols` 给定决策表的列名/列序，

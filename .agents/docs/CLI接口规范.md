@@ -366,6 +366,31 @@ cd apps && %PY% -m strategy bogus --help                     ⇒ rc=0 + 「未�
 
 ## 7. 统一入口 `adata`（2026-10-20 CLI 升级轮批 A）
 
+### 7.0 🔴 `help` 自洽 fail-closed（2026-10-26，DEF-20261026-22）
+
+**事故**：`STABILITIES` 少一档「实验」（注册表里有 3 条 `stability="实验"`）⇒
+`%PY% scripts\v2\adata.py help` **rc=1 崩了 3 天**（栈顶 `adata.py:113`
+`REG.STABILITIES.index(...)` → `ValueError: tuple.index(x): x not in tuple`），
+`help --json` 同崩；而 `help qc`（走过滤分支）rc=0、头行写「共 162 条（99/54/6）」= **159，静默少 3 条**。
+**为什么没人发现**：CLI体检只探每个脚本自己的 `--help`、契约兼容性只探 md_tools
+⇒ **没有任何判据执行过 `adata help`**（自指式假绿）。
+
+**现行契约（两条硬约束，都是 fail-closed）**：
+
+1. **注册表导入期校验**：`CLI注册表.py` 在 import 时校验每条命令的 `stability ∈ STABILITIES`
+   与 `(域, 动词)` 唯一，违规**直接抛错**（不是等某条代码路径撞上它）——
+   注册表是声明，声明坏了要在第一次被读时炸。
+2. **`adata help` 条数自洽**：`n == 分档求和 == 域求和 == len(COMMANDS)`，
+   任一处不等 ⇒ 人读路径与 `--json`（`ok:false` + `data.consistency=[…]`）**都 rc=1 并点名差在哪**。
+   分档汇总行**从 `STABILITIES` 派生**，不许再硬编码档名（事故里"元组少一档 + 头行写死三档"互相掩盖）。
+
+**判据**：门禁「CLI 统一入口」域 = `%PY% scripts\v2\adata.py help` 必须 rc=0（它自己判自洽）；
+负例自证 8/8 → `工作区\缺陷单清理_20261026\gov-gate\_DEF22_负例自证.py`
+（删掉「实验」档 ⇒ rc=1 且点名 `stability='实验'`；条目 stability 越界 ⇒ rc=1 且点名违规条目）。
+
+**口径提醒**：`实验` 是**如实展示**的一档（远端实盘 / 远端部署 / 实盘数据面），不是"稳定"的同义词；
+`adata help` 默认隐藏的仍只有 `一次性`。
+
 **问题**：Python 侧 129 个独立脚本 + Rust 侧 12 个子命令，此前只能靠"记住路径 / 翻目录"找命令，
 没有任何一处能回答「系统一共有哪些命令、哪些会改数据、哪些是一次性的」。
 

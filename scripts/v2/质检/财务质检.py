@@ -1,10 +1,15 @@
 # -*- coding: utf-8 -*-
 """
 ⑫ 财务质检(ducklake_fin 全链路巡检)
-用法：%PY% scripts\v2\质检\财务质检.py [--json]
+用法：%PY% scripts\v2\质检\财务质检.py [--json] [--self-test]
 ========================================
 检查项:T1 表齐全与行数水位 / T2 gpcw 期文件新鲜度 / T3 指标互验抽样
       (ind_calc vs tsh_* 冻结基线,跨源一致性) / T4 公告流新鲜度
+      **T6a 财务九视图年集合 ⊇ 事实层年份**（DEF-20261026-39：视图曾是**冻结年列表**，
+      唯一重铸入口在链外 + tushare 凭据双死 ⇒ 新一年文件落盘后永远读不到；
+      判据 + 重铸入口 = `落地\财务视图重铸.py`）
+      **T6b `tsh_*` 冻结基线必须登记**（`_state\财务\冻结基线.json`：库里有未登记的 `tsh_*`
+      ⇒ 红；登记水位与表内 `max(end_date)` 不符 ⇒ 红 —— 冻结表不许悄悄与活表并列）
 结果写 _state\财务\质检.json 并打印;任何 FAIL 退出码 1。
 """
 # ── stdout/stderr 编码兜底（2026-09-30 CLI 审计 P0-1）─────────────────────────
@@ -16,7 +21,123 @@ for _stream in (_sys_enc.stdout, _sys_enc.stderr):
         _stream.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
-_KNOWN_FLAGS = ("--json",)   # CLI 参数白名单（2026-09-30 审计 P0-2）
+_KNOWN_FLAGS = ("--json", "--self-test")   # CLI 参数白名单（2026-09-30 审计 P0-2）
+
+# ── T6 的纯函数（DEF-20261026-39）：放在连接之前，`--self-test` 才能不连库 ----------
+import sys as _sys_t6
+_sys_t6.path.insert(0, r"E:\A-data\scripts\v2\落地")
+FROZEN_REG = r"E:\A-data\_state\财务\冻结基线.json"
+
+
+def frozen_registry(path=FROZEN_REG) -> dict:
+    """读「冻结基线表登记册」（`_state\\财务\\冻结基线.json`）。
+
+    🔴 为什么要这张册（DEF-20261026-39）：`fin.tsh_*` 九表是 tushare 时代的**冻结基线**
+    （凭据双死），与**活的** `fin.src_gpcw` 并列暴露在同一库 —— 消费方读到 `tsh_income`
+    会以为是当期数据。改表名要写 lake 且会打断 `T3` 的既有对账（它**故意**拿冻结基线当 oracle）
+    ⇒ 改由"登记册 + 判据"表达：哪些是冻结的、冻到哪一期、能不能用于当期。
+    结构非法 ⇒ 抛（fail-closed，不许当成"没登记"或"全登记"）。
+    """
+    import json as _j
+    doc = _j.loads(open(path, encoding="utf-8").read())
+    if not isinstance(doc.get("tables"), list) or not doc["tables"]:
+        raise ValueError("冻结基线登记册缺 tables 或为空")
+    reg = {}
+    for i, it in enumerate(doc["tables"]):
+        t = str(it.get("表", "")).strip()
+        if not t:
+            raise ValueError(f"tables[{i}] 缺『表』")
+        if t in reg:
+            raise ValueError(f"『表』重复：{t}")
+        if not str(it.get("冻结到", "")).strip():
+            raise ValueError(f"{t} 缺『冻结到』（没有冻结水位的登记等于没说）")
+        reg[t] = it
+    return reg
+
+
+def tsh_marks(reg: dict, live: dict) -> list:
+    """**纯函数**：`{表: 登记项}` × `{表: (行数, max(end_date))}` → 逐表判读 `[(表, level, 文案)]`。
+
+    level：`frozen`（登记且水位一致 ⇒ 只在输出里标"冻结 勿用于当期"，**不判红**——
+    它是故意的历史基线）/ `drift`（登记水位与表内 max(end_date) 不符 ⇒ FAIL，
+    说明有人动过基线或登记过期）/ `unregistered`（库里有 `tsh_*` 却没登记 ⇒ FAIL，
+    不许有"没人声明的冻结表"偷偷与活表并列）/ `missing`（登记了但库里没有 ⇒ WARN）。
+    另外给出"落后活源"的年份差，供人一眼判断它还有没有当期价值。
+    """
+    out = []
+    for t, (n, mx) in sorted(live.items()):
+        it = reg.get(t)
+        if it is None:
+            out.append((t, "unregistered",
+                        f"库内有 {t}（{n:,} 行，max(end_date)={mx}）但**未在冻结基线登记册里登记** "
+                        f"—— 冻结表必须显式声明（否则与活表并列、消费方会当当期数据用）"))
+            continue
+        want = str(it.get("冻结到", "")).replace("-", "")[:8]
+        if str(mx or "") != want:
+            out.append((t, "drift", f"{t}: 登记『冻结到={want}』但表内 max(end_date)={mx} ⇒ "
+                                    f"**基线被动过或登记过期**，先确认再更新登记册"))
+        else:
+            out.append((t, "frozen", f"{t}: 冻结基线（冻结到 {want}，{n:,} 行）—— "
+                                     f"**勿用于当期**，活数据看 src_gpcw/ind_calc"))
+    for t in sorted(set(reg) - set(live)):
+        out.append((t, "missing", f"{t}: 登记册有、库里读不到（改名/删表 ⇒ 更新登记册）"))
+    return out
+
+
+def _self_test() -> int:
+    """T6 的**能变红**回归（DEF-20261026-39）。不连库、不联网。
+
+    负例化身：把 `tsh_marks` 的 `drift` 分支删掉 ⇒ ② 红；把 `unregistered` 分支删掉 ⇒ ③ 红；
+    让 `frozen_registry` 不问必填 ⇒ ④ 红。
+    """
+    import json as _j
+    import tempfile
+    from pathlib import Path
+
+    ok = True
+
+    def ck(name, cond, extra=""):
+        nonlocal ok
+        print(("  [OK]   " if cond else "  [FAIL] ") + name + ("" if cond else f"  {extra}"))
+        ok = ok and cond
+
+    reg = {"tsh_income": {"表": "tsh_income", "冻结到": "20260630"}}
+    live_ok = {"tsh_income": (417258, "20260630")}
+    m1 = tsh_marks(reg, live_ok)
+    ck("① 登记且水位一致 ⇒ frozen（不判红，只在输出里标『勿用于当期』）",
+       len(m1) == 1 and m1[0][1] == "frozen" and "勿用于当期" in m1[0][2], m1)
+    m2 = tsh_marks(reg, {"tsh_income": (417258, "20260930")})
+    ck("②🔴 表内水位 20260930 而登记 20260630 ⇒ drift（基线被动过/登记过期）",
+       m2[0][1] == "drift", m2)
+    m3 = tsh_marks(reg, {**live_ok, "tsh_newthing": (10, "20260101")})
+    ck("③🔴 库里有未被登记册声明的 tsh_* ⇒ unregistered（不许冻结表偷偷与活表并列）",
+       any(x[0] == "tsh_newthing" and x[1] == "unregistered" for x in m3), m3)
+    ck("④ 登记册有、库里没有 ⇒ missing（WARN 级，提示更新登记册）",
+       tsh_marks({**reg, "tsh_gone": {"表": "tsh_gone", "冻结到": "20260630"}},
+                 live_ok)[-1][1] == "missing", "missing")
+
+    def _raises(doc) -> bool:
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "reg.json"
+            p.write_text(_j.dumps(doc, ensure_ascii=False), encoding="utf-8")
+            try:
+                frozen_registry(p)
+            except ValueError:
+                return True
+        return False
+
+    ck("⑤ 坏登记册必须抛：缺 tables / 缺『冻结到』/ 表名重复",
+       _raises({"tables": []}) and _raises({"tables": [{"表": "x"}]})
+       and _raises({"tables": [{"表": "x", "冻结到": "1"}, {"表": "x", "冻结到": "1"}]}), "bad-reg")
+    # ⑥ 现网登记册本身必须可解析（否则 T6b 一上线就红，且分不清是谁的错）
+    try:
+        _reg = frozen_registry()
+        ck(f"⑥ 现网登记册可解析（{len(_reg)} 张冻结表）", len(_reg) >= 8, len(_reg))
+    except Exception as e:                                        # noqa: BLE001
+        ck("⑥ 现网登记册可解析", False, f"{type(e).__name__}: {e}")
+    print("财务质检自检：%s" % ("通过（6 例）" if ok else "不通过"))
+    return 0 if ok else 1
+
 
 # CLI 守卫（2026-09-30 CLI 审计 P0-2）：-h/--help 打印用法退出 0；未知旗标 bad_args 退出 2
 # （此前既不认 --help、也不拦未知参数，传 --help 会直接执行主流程）
@@ -25,6 +146,8 @@ _sys_cli.path.insert(0, _os_cli.path.dirname(_os_cli.path.dirname(_os_cli.path.a
 from _cli import guard_argv as _guard_argv
 _guard_argv(_KNOWN_FLAGS, __doc__, value_flags=(), command='财务质检',
             allow_positional=False)
+if "--self-test" in _sys_cli.argv:     # 判据自检：不连库、不联网（DEF-20261026-39）
+    _sys_cli.exit(_self_test())
 
 import os, sys, json, time
 from datetime import datetime, timedelta
@@ -176,6 +299,64 @@ n_null_lag = con.execute(
     "SELECT COUNT(*) FROM fin_ttm_ev WHERE ttm_lag IS NULL").fetchone()[0]
 note("T5.滞后缺失行", f"{n_null_lag:,} 行 ttm_lag 为 NULL（LEFT 语义下的正常缺期；"
                       f"inner 版本此数恒 0 = 可疑信号）")
+
+# ── T6 九张财务视图：**年集合必须 ⊇ 事实层实际年份**（DEF-20261026-39）───────────
+# 病灶：`biz` 里那 9 个视图是**冻结年列表**（`read_parquet(main.list_value('…2026.parquet'))`），
+# 而唯一的重铸入口 `落地\财务数据落地.py::register_views()` 在链外 + tushare 凭据双死 ⇒
+# 落一个新年的文件进事实层，视图**永远读不到**，且门禁「lake 视图路径」只判"路径是否存在"。
+# 判据两半：① 视图是**目录扫描**形态（新文件自动可见）；② 年集合 ⊇ 事实层年份。
+try:
+    import importlib.util as _ilu
+    _fv_p = r"E:\A-data\scripts\v2\落地\财务视图重铸.py"
+    _sp = _ilu.spec_from_file_location("_fv_t6", _fv_p)
+    _fv = _ilu.module_from_spec(_sp)
+    _sp.loader.exec_module(_fv)
+    lake_attach(con, "biz", alias="biz2", ro=True, use=False)
+    _vsql = {}
+    for _d, _sc, _n, _q in con.execute(
+            "SELECT database_name, schema_name, view_name, sql FROM duckdb_views() "
+            "WHERE database_name='biz2'").fetchall():
+        _vsql[_n] = _q
+    _gaps = _fv.year_gaps(_vsql)
+    _scan = [t for t in _fv.TABLES if _fv.is_dir_scan(_vsql.get(t, ""))]
+    check("T6a 财务九视图年集合 ⊇ 事实层年份", not _gaps,
+          f"目录扫描 {len(_scan)}/9 个视图"
+          + ("；**缺口**：" + "；".join(
+              f"{g['view']}[{g['mode']}] 缺 {g['missing'][:5]}" for g in _gaps[:4])
+             + f" ⇒ 重铸：`%PY% {_fv_p} --dry-run` 先看，再 `%PY% {_fv_p}`（写 biz lake catalog）"
+             if _gaps else ""))
+    if len(_scan) < len(_fv.TABLES):
+        note("T6a′ 仍用冻结年列表的视图", f"{[t for t in _fv.TABLES if t not in _scan]}"
+                                         f"（**今日**年集合齐全，但新一年文件落盘后不会再被读到 ——"
+                                         f"缺的这条判据是「年列表是否覆盖未来年」，结构上只能靠"
+                                         f"目录扫描消除；重铸命令见 T6a 的 detail）")
+except Exception as e:                                            # noqa: BLE001
+    check("T6a 财务九视图年集合 ⊇ 事实层年份", False,
+          f"判据自身异常（不许静默当通过）：{type(e).__name__}: {str(e)[:140]}")
+
+# ── T6b `tsh_*` 冻结基线必须有登记（DEF-20261026-39 第 2 条）────────────────────
+try:
+    _reg = frozen_registry()
+    _live = {}
+    for _t in [r[0] for r in con.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_catalog='fin' "
+            "AND table_name LIKE 'tsh_%' ORDER BY 1").fetchall()]:
+        try:
+            _n, _mx = con.execute(f"SELECT count(*), max(end_date) FROM {_t}").fetchone()
+            _live[_t] = (int(_n or 0), str(_mx or ""))
+        except Exception:                                         # noqa: BLE001
+            _live[_t] = (0, "无 end_date 列")
+    _marks = tsh_marks(_reg, _live)
+    _bad = [(t, lv, msg) for t, lv, msg in _marks if lv in ("unregistered", "drift")]
+    for _t, _lv, _msg in _marks:
+        if _lv == "frozen":
+            note(f"T6b.{_t}", _msg)
+    check("T6b tsh_* 冻结基线已登记且水位一致", not _bad,
+          "；".join(m for _t, _lv, m in _bad[:4]) if _bad
+          else f"{len(_reg)} 张冻结表全部已登记、水位一致（**勿用于当期**）")
+except Exception as e:                                            # noqa: BLE001
+    check("T6b tsh_* 冻结基线已登记且水位一致", False,
+          f"判据自身异常（不许静默当通过）：{type(e).__name__}: {str(e)[:140]}")
 
 con.close()
 os.makedirs(os.path.dirname(OUT), exist_ok=True)

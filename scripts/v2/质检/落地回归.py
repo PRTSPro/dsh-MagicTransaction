@@ -628,6 +628,78 @@ def case_C1m_engine_selection() -> list:
     ]
 
 
+def case_WV01_write_verified() -> list:
+    """WV-01 写后读回护栏（DEF-20261026-32）：公共模块自检 + **五个调用点真的接上了**。
+
+    这张单的病是"同一仓里各家自己决定读不读回"：研报/公告/加密/期货/ETF 主表都读回，
+    而 `财务免费源日更`（日更主链 ⑨ 步）/ `公告日更::ann_md_index` / `派生频率落地` /
+    `中证成分区间重建` / `指数成分月度落地` 都不读回 ⇒ 部分落库时账本写 ok、全链绿。
+
+    两半判据（缺一不可）：
+      ① **模块级**：`_写后核对.py --self-test` rc=0（含 4 条负例：只写一半 / 少插 /
+         COMMIT 后 count 与入参不符 / DELETE 护栏）。负例化身：把比对删掉只 count ⇒ rc≠0 ⇒ 本项红。
+      ② **接线级**（源码级）：五个调用点必须各自出现对应调用 —— 只建模块不接线
+         = 又一个"写了没人调用"的孤儿（本仓栽过四次）。
+    """
+    import subprocess
+
+    checks: list = []
+    wv = LANDING / "_写后核对.py"
+    checks.append(("WV-01a 公共护栏模块存在（落地\\_写后核对.py）", wv.exists(), str(wv)))
+    if not wv.exists():
+        return checks
+    p = subprocess.run([sys.executable, str(wv)], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", timeout=120)
+    checks.append(("WV-01b 模块自检 rc=0（7 例含 4 条负例：只写一半/少插/入参冒充实存/删不干净）",
+                   p.returncode == 0, f"rc={p.returncode} {(p.stdout or '')[-200:]}"))
+    # 接线级：每条只认**调用点**，光 import 不算
+    sites = [
+        ("财务免费源日更.py", 'commit_verified(con, "src_gpcw"'),
+        ("公告日更.py", "ann_md_index 写后读回不符"),
+        ("派生频率落地.py", "写后读回不符 —— 逐日"),
+        ("中证成分区间重建.py", 'commit_verified(con, "index_cons_history"'),
+        ("指数成分月度落地.py", 'commit_verified(con, "index_weight_monthly"'),
+    ]
+    for fn, needle in sites:
+        f = LANDING / fn
+        txt = f.read_text(encoding="utf-8", errors="replace") if f.exists() else ""
+        hit = needle in txt
+        checks.append((f"WV-01c {fn} 已接线（`{needle[:36]}…`）", hit,
+                       "已接线" if hit else ("文件缺失" if not txt else "**未命中：只建模块没接线**")))
+    return checks
+
+
+def case_FV01_finance_views() -> list:
+    """FV-01 财务九视图重铸入口（DEF-20261026-39）：目录扫描机制自检 + 冻结列表能红。
+
+    病：9 个视图是**冻结年列表**，而唯一重铸入口在链外 + tushare 凭据双死 ⇒
+    新一年文件落盘后视图读不到、且没有任何判据能看见（「lake 视图路径」只判路径存在）。
+    负例化身：把 `view_sql` 改回"年列表" ⇒ ② 红（新增一年不可见）；
+    把 `year_gaps` 的缺口分支删掉 ⇒ ③ 红。
+    """
+    checks: list = []
+    fv = LANDING / "财务视图重铸.py"
+    checks.append(("FV-01a 重铸入口存在（落地\\财务视图重铸.py，在役脚本可直接调）",
+                   fv.exists(), str(fv)))
+    if not fv.exists():
+        return checks
+    import subprocess
+    p = subprocess.run([sys.executable, str(fv), "--self-test"], capture_output=True,
+                       text=True, encoding="utf-8", errors="replace", timeout=120)
+    checks.append(("FV-01b 自检 rc=0（5 例：新增年自动可见 / 冻结列表报缺口 / 目录扫描不误报 / "
+                   "未注册点名 / 年解析不被路径干扰）", p.returncode == 0,
+                   f"rc={p.returncode} {(p.stdout or '')[-200:]}"))
+    # 服役侧接线：主链上的两个在役入口必须能调到它（`财务免费源日更 --重建视图` 与
+    # `财务数据落地::register_views` 都改成委托；此前 `--重建视图` 只重建 v_gpcw_core）
+    q = subprocess.run([sys.executable, str(fv), "--print-sql"], capture_output=True,
+                       text=True, encoding="utf-8", errors="replace", timeout=60)
+    out = (q.stdout or "")
+    checks.append(("FV-01c `--print-sql` 输出 9 条**目录扫描**建视图语句（`/*.parquet`）",
+                   out.count("CREATE OR REPLACE VIEW") == 9
+                   and out.count("/*.parquet") == 9, f"{out.count('CREATE OR REPLACE VIEW')} 条"))
+    return checks
+
+
 def case_C1_merge_readback_guard() -> list:
     """C-1b：判据自证 —— 写后读回不符时必须抛错（fail-closed），不许静默 rc=0。
 
@@ -2427,6 +2499,8 @@ CASES = {
     "CRYPTO-07 加密杠杆与下单规则（杠杆档位/下单过滤器生成器，自检）": case_CRYPTO07_leverage_rules_selftest,    "REP-01 研报域（类别·路径·NaN·反爬·派生列名·三脚本自检）": case_REP01_report_domain,
     "RT-SNAP-01 实时快照通道（单位/停牌/前缀/failover）": case_RT_SNAP01_snapshot_channel,
     "C-1 财务公告流四关键词共写": case_C1_ann_disclosure_multi_keyword,    "C-1b 写后读回核对判据自证": case_C1_merge_readback_guard,
+    "WV-01 写后读回护栏（公共模块自检 + 五调用点接线，DEF-20261026-32）": case_WV01_write_verified,
+    "FV-01 财务九视图重铸（目录扫描 / 年集合 ⊇ 事实层，DEF-20261026-39）": case_FV01_finance_views,
     "C-1c 公告翻页不看 totalpages（修前每日丢尾部）": case_C1c_ann_pagination,
     "C-1d 投影补「公司名：」前缀（下游无形契约）": case_C1d_projection_title_prefix,
     "C-1e md key 范围边界（真实数据标定）": case_C1e_md_scope_rules,
