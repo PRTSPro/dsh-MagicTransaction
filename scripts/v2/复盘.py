@@ -1784,6 +1784,29 @@ def cmd_台账(root: Path, a) -> int:
         else:
             print("%s → %s（%s）" % (tid, hit["status"], hit["note"][:60]))
         return 0
+    if act == "audit":
+        to = check_track_overdue(items, days=int(getattr(a, "days", 14) or 14))
+        sev = (getattr(a, "severity", "") or "").strip()
+        rows = [r for r in to["overdue"] if not sev or r["severity"] == sev]
+        if getattr(a, "json", False):
+            _env("复盘 台账 audit", True, {"threshold_days": to["days"], "n_track_open": to["n_track_open"],
+                                          "n_overdue": to["n_overdue"], "rate": round(to["rate"], 4),
+                                          "by_severity": to["by_severity"], "rows": rows})
+        else:
+            print("track 超期审计（阈值 >%d 天；**本命令只读数，不改台账**）" % to["days"])
+            print("  open track %d 条，其中超期 **%d** 条（%.0f%%）｜high %d / mid %d / low %d"
+                  % (to["n_track_open"], to["n_overdue"], to["rate"] * 100,
+                     to["by_severity"]["high"], to["by_severity"]["mid"], to["by_severity"]["low"]))
+            if rows:
+                print(_table([("id", False), ("登记", False), ("天", False), ("严重度", False),
+                              ("标题", False)],
+                             [[r["id"], r["date"], r["age"], r["severity"], r["title"]]
+                              for r in rows[: (getattr(a, "limit", 0) or 40)]]))
+            print("  逐条分类（**没有批量 drop 通道** —— 老板 2026-10-26 03:12 拍板）：")
+            print("    · 要做 ⇒ `台账 kind --id <id> --kind approved`（进当日收尾清单，跨天判红）")
+            print("    · 卡外部 ⇒ `台账 block --id <id> --why '理由 + 触发条件'`")
+            print("    · 确实不做 ⇒ `台账 drop --id <id> --why <逐条理由>`（按条写，不许一把清）")
+        return 0
     if act == "list":
         rows = [[x.get("id"), x.get("date"), x.get("mode"), x.get("severity") or "-",
                  x.get("kind") or "track", (x.get("title") or "")[:50], x.get("status")] for x in items]
@@ -1926,6 +1949,50 @@ def check_closeout(items: list, today=None) -> dict:
     return {"reds": reds, "warns": warns}
 
 
+def check_track_overdue(items: list, today=None, days: int = 14, stale_days: int = 3) -> dict:
+    r"""**track 超期率**（IMP-20261024-07 / 老板 2026-10-26 03:12 拍板）。
+
+    口径（老板选的那一档，**不是**"批量 drop"）：
+      · 台账 98 条 open 里 74 条逾期 ≥3 天、`approved` 恒为 0 ⇒「当天清零」判据**结构性空转**
+        （track 变成垃圾场：往里一丢就再也不会被追问）。
+      · 处置 = **track 超 `days`（14）天 ⇒ 必须逐条分类**：升 `approved`（= 进当日收尾清单，
+        会连着几天很重）或 `block --why '理由 + 触发条件'` 或 `drop --why`（**逐条、带理由**）。
+        ⚠️ **不提供批量 drop 通道** —— 那等于被约束者自己给自己清工单（红线①）。
+      · 本函数只**读数**（纯函数、不改台账），用它在门禁里**可见**。
+
+    ⚠️ **两个阈值都要报**（2026-10-26 实测踩到）：老板看到的"74 条逾期"是按 **3 天**算的，
+    而"升 approved"的规则是 **14 天** —— 台账最老一条是 10-14（12 天）⇒ 只看 14 天会得到
+    **0 条 / 0%** 的一片绿，正好把老板要治的那个现象**报成没事**。故：
+      `n_overdue`（>14，触发"逐条分类"）与 `n_stale`（>3，可见的"停滞面"）分别读数。
+    """
+    today = today or _today()
+    track_open, overdue, stale = [], [], 0
+    for x in items:
+        if (x.get("kind") or "track") != "track" or (x.get("status") or "open") != "open":
+            continue
+        track_open.append(x)
+        d = str(x.get("date") or "")
+        try:
+            age = (today - date.fromisoformat(d)).days if d else 0
+        except ValueError:
+            age = 0
+        if age > stale_days:
+            stale += 1
+        if age > days:
+            overdue.append({"id": x.get("id"), "date": d, "age": age,
+                            "severity": x.get("severity") or "mid",
+                            "title": (x.get("title") or "")[:60]})
+    overdue.sort(key=lambda r: (-{"high": 3, "mid": 2, "low": 1}.get(r["severity"], 0), -r["age"]))
+    n = len(track_open)
+    return {"days": days, "stale_days": stale_days, "n_track_open": n, "n_overdue": len(overdue),
+            "n_stale": stale,
+            "rate": (len(overdue) / n) if n else 0.0,
+            "stale_rate": (stale / n) if n else 0.0,
+            "by_severity": {s: sum(1 for r in overdue if r["severity"] == s)
+                            for s in ("high", "mid", "low")},
+            "overdue": overdue}
+
+
 def cmd_体检(root: Path, a, with_self_test: bool = True) -> int:
     days = int(getattr(a, "days", 3) or 3)
     fails, warns = [], []
@@ -1961,6 +2028,24 @@ def cmd_体检(root: Path, a, with_self_test: bool = True) -> int:
     co = check_closeout(items)
     fails += ["收尾未清（已批未实施跨天）：%s" % x for x in co["reds"]]
     warns += co["warns"]
+    # ④c **track 超期率**（IMP-20261024-07，老板 2026-10-26 03:12 拍板"不许批量 drop、
+    #    超 14 天强制升 approved + 门禁报超期率"）。只读数 + WARN，不判红：
+    #    超期本身可能是"还没排期"的正常状态，硬判红会把整片台账烧成红墙（同日志质检 O1 的取舍）；
+    #    但欠账必须**可见** —— 否则 track 就是垃圾场（实测 98 条 open / 74 条逾期 ≥3 天）。
+    to = check_track_overdue(items)
+    if to["n_overdue"]:
+        warns.append("track **超期 %d 条**（>%d 天，占 open track %.0f%%）：high %d / mid %d / low %d "
+                     "⇒ 必须**逐条**分类（升 approved / block --why / drop --why），看 `复盘.py 台账 audit`；"
+                     "**没有批量 drop 通道**（老板 2026-10-26 03:12 拍板）"
+                     % (to["n_overdue"], to["days"], to["rate"] * 100,
+                        to["by_severity"]["high"], to["by_severity"]["mid"], to["by_severity"]["low"]))
+    elif to["stale_rate"] >= 0.6 and to["n_track_open"] >= 20:
+        # 14 天口径还没咬到，但"停滞面"已经很大（2026-10-26 实测：最老一条 12 天 ⇒ 超期 0/107，
+        # 而 >3 天已是 74/107）⇒ 必须让这个数可见，否则老板要治的现象被报成"没事"。
+        warns.append("track 停滞面 %.0f%%（>%d 天 %d/%d 条；超期(>%d 天) %d 条）—— 台账正在变垃圾场，"
+                     "逐条分类见 `复盘.py 台账 audit`"
+                     % (to["stale_rate"] * 100, to["stale_days"], to["n_stale"], to["n_track_open"],
+                        to["days"], to["n_overdue"]))
     # ⑯ 工作树未提交（IMP-20261016-01；2026-10-19 复盘实测该判据此前是**空壳**：读取点存在、
     #    产出点从来没有 ⇒ 永远报 "0 项"）。只 WARN 不判红：正在开发中的当天改动不该判红，
     #    "过了夜还没提交"才是交付风险（本仓已复发 4 次：10-16 / 10-17 / 10-19 各一批）。
@@ -1981,7 +2066,10 @@ def cmd_体检(root: Path, a, with_self_test: bool = True) -> int:
             "git": {"available": gs.get("dirty_available"), "n_dirty": len(gs.get("dirty") or []),
                     "n_crossday": len(gs.get("dirty_crossday") or []),
                     "crossday": (gs.get("dirty_crossday") or [])[:10]},
-            "closeout": co, "activity_days_checked": days}
+            "closeout": co, "track_overdue": {k: to[k] for k in
+                                              ("days", "stale_days", "n_track_open", "n_overdue",
+                                               "n_stale", "rate", "stale_rate", "by_severity")},
+            "activity_days_checked": days}
     if getattr(a, "json", False):
         _env("复盘 体检", not fails, info, code="rejected", msg="；".join(fails[:3]))
     else:
@@ -1994,6 +2082,12 @@ def cmd_体检(root: Path, a, with_self_test: bool = True) -> int:
               % (len(items), n_open, n_appr, "OK" if not bad else "；".join(bad[:3])))
         print("  ④ 收尾：已批未实施跨天 %d 条（判红量）｜其余跨天未闭环 %d 条（WARN）"
               % (len(co["reds"]), len(co["warns"])))
+        print("  ④c track 停滞/超期：>%d 天 %d/%d 条（%.0f%%）｜**超期(>%d 天) %d 条**"
+              "（high %d / mid %d / low %d）%s"
+              % (to["stale_days"], to["n_stale"], to["n_track_open"], to["stale_rate"] * 100,
+                 to["days"], to["n_overdue"], to["by_severity"]["high"], to["by_severity"]["mid"],
+                 to["by_severity"]["low"],
+                 " ⇒ 逐条分类：`复盘.py 台账 audit`" if to["n_overdue"] or to["n_stale"] else ""))
         print("  ④b 工作树：%s" % (
             "不可用（%s）" % (gs.get("dirty_reason") or "-") if not gs.get("dirty_available")
             else "脏 %d 项，其中**跨天未提交 %d 项**" % (len(gs.get("dirty") or []),
@@ -2396,6 +2490,35 @@ def self_test() -> tuple:
             not any(x in " ".join(co["reds"]) for x in ("A2", "A5", "A3", "A4")), str(co["reds"]))
         chk("⑭ 老条目缺 kind ⇒ 按 track 处理（不追溯判红，防上线即红一片）",
             any("A6" in w for w in co["warns"]), str(co["warns"]))
+
+        # ⑭c track 超期读数（IMP-20261024-07，老板 2026-10-26 拍板"不许批量 drop、报超期率"）
+        #     夹具刻意用**两个阈值交叉**的形态：最老一条 20 天（>14 ⇒ 超期）、一条 10 天（>3 但 ≤14）。
+        #     负例化身：把 days 阈值调大到 30 ⇒ ⑭c-① 由真变假（超期 0），即"超期判据被调松"必红。
+        _ov = check_track_overdue([
+            {"id": "B1", "date": "2026-09-25", "status": "open", "kind": "track",
+             "severity": "high", "title": "最老一条"},
+            {"id": "B2", "date": "2026-10-05", "status": "open", "kind": "track",
+             "severity": "mid", "title": "停滞但未超期"},
+            {"id": "B3", "date": "2026-10-05", "status": "done", "kind": "track", "title": "做完了"},
+            {"id": "B4", "date": "2026-09-25", "status": "open", "kind": "approved", "title": "已批"},
+        ], today=T)
+        chk("⑭c 超期(>14天) 恰 1 条且指名 B1（done/approved 不算）",
+            _ov["n_overdue"] == 1 and _ov["overdue"][0]["id"] == "B1", str(_ov["overdue"]))
+        chk("⑭c 停滞面(>3天) 含 B1+B2 = 2 条（超期率与停滞率分开报）",
+            _ov["n_stale"] == 2 and _ov["n_track_open"] == 2, str(_ov["n_stale"]))
+        chk("⑭c 阈值调大到 30 天 ⇒ 超期 0（判据可被证明是活的，不是恒真）",
+            check_track_overdue([{"id": "B1", "date": "2026-09-25", "status": "open",
+                                  "kind": "track"}], today=T, days=30)["n_overdue"] == 0)
+        # ⑭c-④ **audit 必须只读**：台账文件字节级不变（它是"报欠账"的入口，
+        #       一旦它自己会改台账，"逐条分类"就变成脚本替人签字 —— 红线①）。
+        _lp = Path(ledger_path(root))
+        _before = _lp.read_bytes() if _lp.is_file() else b""
+        with contextlib.redirect_stdout(io.StringIO()):
+            _rc_audit = cmd_台账(root, argparse.Namespace(action="audit", days=14, severity="",
+                                                         limit=5, json=False))
+        _after = _lp.read_bytes() if _lp.is_file() else b""
+        chk("⑭c 台账 audit 只读（跑完台账字节不变）", _rc_audit == 0 and _before == _after,
+            "rc=%s changed=%s" % (_rc_audit, _before != _after))
 
         # ⑭b CLI：--kind approved 落盘；block 缺"触发条件"必须拒（否则等于把事藏起来）
         ns3 = argparse.Namespace(action="add", mode="dev", title="已批的活", action_txt="今天做完",
@@ -3250,6 +3373,12 @@ def main() -> int:
     q.add_argument("--json", action="store_true")
     q = nest.add_parser("list")
     q.add_argument("--open", dest="open_only", action="store_true")
+    q.add_argument("--limit", type=int, default=40)
+    q.add_argument("--json", action="store_true")
+    q = nest.add_parser("audit", help="track 超期审计（**只读数、不批量改**；超期项必须逐条分类）")
+    q.add_argument("--days", type=int, default=14, help="超期阈值（天，缺省 14）")
+    q.add_argument("--severity", default="", choices=["", "high", "mid", "low"],
+                   help="只看某一档严重度（缺省全看）")
     q.add_argument("--limit", type=int, default=40)
     q.add_argument("--json", action="store_true")
     q = nest.add_parser("block", help="卡在外部 ⇒ 挂起（**必须写理由 + 触发条件**，降级为 WARN 但仍可见）")

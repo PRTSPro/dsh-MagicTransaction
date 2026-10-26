@@ -365,10 +365,34 @@ def run_domain(con, name, a, quiet=False):
         con.execute("CREATE TABLE IF NOT EXISTS %s (freq VARCHAR, trade_date DATE, "
                     "n_rows BIGINT, digest VARCHAR, computed_at TIMESTAMP)" % table)
         if a.rebaseline:
+            # 🔴 2026-10-26（IMP-20261024-04 ③「指纹基线只增不改」）：
+            #    旧实现是**一句 DELETE 清空整个基线账本** ⇒ ① 丢掉了"曾经长什么样"的证据
+            #    （下一次源改历史就再也说不清是"改了"还是"本来就是"）；② 无理由、无留痕，
+            #    谁都可能顺手 `--rebaseline` 把告警洗掉。
+            #    改法 = **只增不改**：重置前把**全部旧行**追加进
+            #    `_state\判据\内容指纹_基线历史.jsonl`（一行一次重置事件，含 why/时间/FP_VER/旧行），
+            #    并且 `--rebaseline` **必须带 `--why`**（缺 ⇒ bad_args rc=2）。
+            why = (getattr(a, "why", "") or "").strip()
+            if not why:
+                print("bad_args: --rebaseline 必须带 --why（为什么重置基线）—— 基线只增不改，清空要留理由",
+                      file=sys.stderr)
+                return None
+            old_rows = con.execute("SELECT freq, trade_date, n_rows, digest, computed_at FROM %s"
+                                   % table).fetchall()
+            hist = ROOT / "_state" / "判据" / "内容指纹_基线历史.jsonl"
+            hist.parent.mkdir(parents=True, exist_ok=True)
+            with hist.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                                     "domain": name, "fp_ver": FP_VER, "why": why,
+                                     "n_rows_archived": len(old_rows),
+                                     "rows": [[str(x[0]), str(x[1]), x[2], x[3], str(x[4])]
+                                              for x in old_rows]},
+                                    ensure_ascii=False) + "\n")
             con.execute("BEGIN")
             con.execute("DELETE FROM %s" % table)
             con.execute("COMMIT")
-            print("  [%s] --rebaseline：账本已清空（FP_VER=%d）" % (name, FP_VER), flush=True)
+            print("  [%s] --rebaseline：旧账本 %d 行已**归档**到 %s，当前账本清空（FP_VER=%d，why=%s）"
+                  % (name, len(old_rows), hist.relative_to(ROOT), FP_VER, why[:40]), flush=True)
     days = [r[0] for r in con.execute(
         dom["days_sql"] + ("" if a.all else " LIMIT %d" % max(a.days, 1))).fetchall()]
     if dom.get("exclude_today"):
@@ -426,6 +450,8 @@ def main() -> int:
     ap.add_argument("--chunk", type=int, default=200, help="每块天数（可续跑/有进度）")
     ap.add_argument("--rebaseline", action="store_true",
                     help="先清空该域账本再建（改公式后用；旧行会全部失配）")
+    ap.add_argument("--why", default="",
+                    help="`--rebaseline` 必填：为什么重置基线（IMP-20261024-04 ③：基线只增不改，清空必须留理由）")
     ap.add_argument("--no-write", action="store_true",
                     help="只读校验（门禁用）：不落盘，只比对已存指纹")
     ap.add_argument("--accept-changed", action="store_true",
@@ -440,6 +466,13 @@ def main() -> int:
         return 0 if e.code in (0, None) else 2
     if a.chunk < 1:
         print("bad_args: --chunk 必须 >= 1")
+        return 2
+    # 🔴 2026-10-26（IMP-20261024-04 ③「基线只增不改」）：在**任何写库之前**拦住无理由重置。
+    #    放在 main() 而不是 run_domain()：`--no-write` 会整段跳过写库块 ⇒ 那里的守卫测不到，
+    #    而这里能保证"清空基线"这件事**一定**带着 why 落进 `_state\判据\内容指纹_基线历史.jsonl`。
+    if a.rebaseline and not (getattr(a, "why", "") or "").strip():
+        print("bad_args: --rebaseline 必须带 --why（为什么重置基线）—— "
+              "基线历史只增不改，清空整本账必须留理由（IMP-20261024-04）", file=sys.stderr)
         return 2
 
     # 🔴 2026-10-08 L7-02：判据自己也要被验牙 —— 自检不过 ⇒ 直接判红（不静默降级）。

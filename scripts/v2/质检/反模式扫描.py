@@ -90,6 +90,67 @@ RULES: list[tuple[str, re.Pattern, str]] = [
      "后者会被事实层的 `*.parquet` glob 视图读到半成品（`raw_adj_factor` 的已知隐患）"),
 ]
 
+#: 🔴 **授权措辞必须可核**（IMP-20261024-04 ①，2026-10-26 落）：
+#: 现场 = 2026-10-23 有一份被放弃的补丁，注释写着「老板拍板 选项A + IMP-20261023-12」，
+#: 而**那个 IMP id 根本不存在** ⇒ 改判据的人可以凭空给自己发授权。
+#: 判据只认**声明**（claim）：出现 `经老板授权 / 老板已批准 / 老板批准了`，或 `老板拍板`
+#: （**且前缀 10 字内没有「需/只能/必须/由/要/待/等/走」** —— 那是规则陈述，
+#: 例："放宽判据需老板拍板"，不是声明），必须在**同一行或前后 2 行**给出可核锚：
+#: `IMP-YYYYMMDD-NN` / `DEF-YYYYMMDD-NN` / `20YY-MM-DD`。找不到 ⇒ 判红。
+#: ⚠️ **规则陈述不算声明**是刻意的：把"需老板拍板"也判红，等于逼人删掉护栏说明。
+AUTH_RX = re.compile(r"经老板授权|老板已批准|老板批准了|老板拍板")
+AUTH_RULE_STATEMENT = ("需", "只能", "必须", "由", "要", "待", "等", "走")
+AUTH_ANCHOR_RX = re.compile(r"(?:IMP|DEF)-\d{8}-\d{2}|20\d\d-\d\d-\d\d")
+AUTH_ID_RX = re.compile(r"(?:IMP|DEF)-\d{8}-\d{2}")
+AUTH_DATE_RX = re.compile(r"20\d\d-\d\d-\d\d")
+
+
+def _known_ids() -> tuple[set[str], set[str]]:
+    """`(台账里真实存在的 IMP id, 缺陷单库里真实存在的 DEF id)` —— **存在性可核**的依据。
+
+    读不到就返回空集 ⇒ 任何 id 都「核不出来」⇒ 判红（fail-closed：宁红不假绿）。
+    """
+    imps: set[str] = set()
+    led = ROOT / "报告" / "复盘" / "改进台账.jsonl"
+    if led.is_file():
+        for ln in led.read_text(encoding="utf-8", errors="replace").splitlines():
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                rec = json.loads(ln)
+            except Exception:                             # noqa: BLE001
+                continue
+            if rec.get("id"):
+                imps.add(str(rec["id"]))
+    defs: set[str] = set()
+    base = ROOT / "工作区" / "缺陷单"
+    if base.is_dir():
+        for d in base.iterdir():
+            m = re.match(r"(\d{8})-(\d{2})$", d.name)
+            if m:
+                defs.add("DEF-%s-%s" % (m.group(1), m.group(2)))
+    return imps, defs
+
+
+def auth_anchor_ok(ctx: str, known: tuple[set[str], set[str]] | None = None) -> bool:
+    """`ctx` 里是否有一个**可核**的授权锚（纯函数；`--self-test` 覆盖真假两向）。
+
+    锚的强弱：**id 形**（`IMP-/DEF-`）必须**真实存在**（台账里 / 缺陷单库里）；
+    只有日期时算**弱锚**（放行，但只是"那天有这件事"级别的证据 —— 不追求一步到位）。
+    `known=None` ⇒ 现读（扫描主路径）；自检注入合成集合。
+    """
+    ids = AUTH_ID_RX.findall(ctx)
+    if ids:
+        imps, defs = known if known is not None else _known_ids()
+        for i in ids:
+            if i.startswith("IMP") and i not in imps:
+                return False
+            if i.startswith("DEF") and i not in defs:
+                return False
+        return True
+    return bool(AUTH_DATE_RX.search(ctx))
+
 #: 棘轮登记表：{rel, sha12, kind, reason}。**新增即红**；扫不到 ⇒ WARN 可收紧。
 ALLOW: list[dict] = [
     # 自检夹具里的"内存库/临时表"用法：DuckLake 的性能与静默失败风险都不适用。
@@ -155,6 +216,7 @@ def _skip_spans(p: Path, text: str) -> list[tuple[int, int]]:
 def scan() -> dict:
     hits: list[dict] = []
     n_files = 0
+    _KNOWN = _known_ids()          # 存在性可核：台账/缺陷单只读一次
     for d in SCAN_DIRS:
         base = ROOT / d
         if not base.is_dir():
@@ -187,7 +249,38 @@ def scan() -> dict:
                     src = text.split("\n")[line - 1].strip()[:140]
                     hits.append({"rel": rel, "line": line, "kind": kind,
                                  "sha12": _sha12(src), "src": src})
+            # ── 授权声明必须可核（IMP-20261024-04 ①）：见 AUTH_RX 的注释 ────────────
+            for line, src in auth_claims(text, skips, _KNOWN):
+                hits.append({"rel": rel, "line": line, "kind": "auth_claim",
+                             "sha12": _sha12(src), "src": src})
     return {"n_files": n_files, "hits": hits}
+
+
+def auth_claims(text: str, skips: list[tuple[int, int]] | None = None,
+                known: tuple[set[str], set[str]] | None = None) -> list[tuple[int, str]]:
+    r"""抽出**不可核的授权声明** → `[(line, src), …]`（纯函数，`--self-test` 直接覆盖）。
+
+    分清三种形态（这是本判据的全部难点）：
+      ①「**需**老板拍板 / **只能**老板拍板 / **由**老板拍板」= **规则陈述** ⇒ 放行（那是护栏说明）；
+      ②「老板拍板：默认改为 fill_first（DEF-20261024-02）」= **声明 + 可核锚** ⇒ 放行；
+      ③「老板拍板 选项A」= **声明但无锚** ⇒ **命中**（这就是 2026-10-23 那份被放弃补丁的形态）。
+    锚 = 本行或前后 2 行里的 `IMP-YYYYMMDD-NN` / `DEF-YYYYMMDD-NN` / `20YY-MM-DD`。
+    """
+    skips = skips or []
+    out: list[tuple[int, str]] = []
+    lines = text.split("\n")
+    for m in AUTH_RX.finditer(text):
+        line = text.count("\n", 0, m.start()) + 1
+        if any(a <= line <= b for a, b in skips):
+            continue
+        pre = text[max(0, m.start() - 10):m.start()]
+        if any(w in pre for w in AUTH_RULE_STATEMENT):
+            continue
+        ctx = "\n".join(lines[max(0, line - 3):min(len(lines), line + 2)])
+        if auth_anchor_ok(ctx, known):
+            continue
+        out.append((line, lines[line - 1].strip()[:140]))
+    return out
 
 
 def judge(facts: dict, allow: list[dict] | None = None) -> dict:
@@ -231,6 +324,23 @@ def _self_test() -> int:
 
     j = judge({"n_files": 1, "hits": []}, [])
     chk("① 无命中 ⇒ PASS", j["verdict"] == "PASS", j["verdict"])
+
+    # ── 授权声明必须可核（IMP-20261024-04 ①）：三形态各一例 + 一个"假锚"负例 ─────────
+    _kn = ({"IMP-20261024-04"}, {"DEF-20261024-02"})      # 合成"真实存在"的 id 集合
+    chk("①a 声明 + 无锚 ⇒ 命中（2026-10-23 那份补丁的形态）",
+        len(auth_claims("# 老板拍板 选项A：把 T5 放宽\nx = 1")) == 1)
+    chk("①b 声明 + **存在**的 IMP 锚（前后 2 行内）⇒ 放行",
+        not auth_claims("# 老板拍板 选项A（IMP-20261024-04）\nx = 1", known=_kn))
+    chk("①c 声明 + 日期锚 ⇒ 放行",
+        not auth_claims("# 2026-10-26 老板拍板：默认改为 fill_first\nx = 1"))
+    chk("①d 规则陈述（需/只能/必须老板拍板）⇒ **不**命中（否则会逼人删护栏说明）",
+        not auth_claims("# 放宽判据需老板拍板\n# 这类改动只能老板拍板\n# 必须老板拍板才行"))
+    chk("①e **形似 id 但台账里不存在** ⇒ 判红（存在性可核；这就是那份假补丁的形态）",
+        len(auth_claims("# 老板拍板 选项A（IMP-20261023-12）\nx = 1", known=_kn)) == 1)
+    chk("①e2 存在性检查也能放行 DEF 锚（缺陷单库里有这条）",
+        not auth_claims("# 老板拍板（DEF-20261024-02）\nx = 1", known=_kn))
+    chk("①f 注释块里的 `经老板授权` 无锚 ⇒ 命中",
+        len(auth_claims('"""口径对齐。经老板授权。"""')) == 1)
 
     j = judge({"n_files": 1, "hits": [hit("con.executemany(...)")]}, [])
     chk("② 未登记的 executemany ⇒ FAIL 且点名",
