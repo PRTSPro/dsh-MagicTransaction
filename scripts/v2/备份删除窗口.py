@@ -164,7 +164,8 @@ def other_md_running() -> bool:
     try:
         out = subprocess.run(["powershell", "-NoProfile", "-Command",
                               "(Get-Process md_tools -ErrorAction SilentlyContinue | Measure-Object).Count"],
-                             capture_output=True, text=True, timeout=60).stdout.strip()
+                             capture_output=True, text=True, encoding="utf-8",
+                             errors="replace", timeout=60).stdout.strip()
         return int(out or "0") > 0
     except Exception:  # noqa: BLE001
         return False

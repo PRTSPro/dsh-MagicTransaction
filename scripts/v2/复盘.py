@@ -42,6 +42,7 @@ r"""复盘日报 —— 把「今天一天的工作」按 **日 × 模式（开�
 from __future__ import annotations
 
 import argparse
+import ast
 import contextlib
 import io
 import json
@@ -669,6 +670,50 @@ def _classify_path(root: Path, p: str) -> tuple:
 
 
 # ---------------------------------------------------------------- ③ git / 机械层 / 目录活跃
+#: 独立本地仓（主仓 `.gitignore` 之外，各自一个仓；见 AGENTS.md「Git 与远端边界」）。
+#: 🔴 2026-10-27 加：工作树判据此前**只看主仓** ⇒ `apps/strategy` 5 项未提交（4 个新策略文件 +
+#: README 改 15 行，10-26 生产会话的交付）在 体检 ④b / 证据包 ⑥ / 会话收尾 ⑥ 里**全部不可见**，
+#: 三处异口同声报「脏 0 项」。主仓干净 ≠ 工作树干净 —— 这就是「空壳判据」的第 5 次复发形态：
+#: 判据不是没跑，是**分母缺了三个仓**。
+SUB_REPOS: tuple[str, ...] = ("apps/strategy", "apps/live", "apps/sim_train")
+
+
+def _sub_repo_lines(root: Path, timeout: int = 60) -> tuple[list, dict]:
+    """把三个独立仓的 `git status --porcelain` 并成与主仓同形的行（`XY 相对路径`）。
+
+    行的形态必须与主仓一致（`ln[:2] + " " + rel`），否则下游 `rel = ln[3:]` 解析会错位。
+    `safe.directory` 逐仓显式给（不动全局 .gitconfig，见 AGENTS.md 独立仓纪律）。
+    """
+    out: list = []
+    stat: dict = {}
+    for rel in SUB_REPOS:
+        repo = root / rel
+        if not (repo / ".git").exists():
+            stat[rel] = "缺失"
+            continue
+        try:
+            sp = subprocess.run(["git", "-C", str(repo),
+                                 "-c", "safe.directory=%s" % str(repo).replace("\\", "/"),
+                                 "-c", "core.quotepath=false",
+                                 "status", "--porcelain"],
+                                capture_output=True, text=True, encoding="utf-8",
+                                errors="replace", timeout=timeout)
+        except Exception as e:                                          # noqa: BLE001
+            stat[rel] = "失败：%s" % str(e)[:60]
+            continue
+        if sp.returncode != 0:
+            stat[rel] = "rc=%d" % sp.returncode
+            continue
+        n = 0
+        for ln in (sp.stdout or "").splitlines():
+            if not ln.strip() or len(ln) < 4:
+                continue
+            out.append("%s %s/%s" % (ln[:2], rel, ln[3:]))
+            n += 1
+        stat[rel] = n
+    return out, stat
+
+
 def git_dirty(root: Path, limit: int = 200, ref_day: str | None = None) -> dict:
     """工作树未提交项（IMP-20261016-01 的**取数**部分）。
 
@@ -689,7 +734,7 @@ def git_dirty(root: Path, limit: int = 200, ref_day: str | None = None) -> dict:
     """
     if not (root / ".git").exists():
         return {"available": False, "reason": "不是 git 仓（夹具/恢复场景）",
-                "items": [], "crossday": []}
+                "items": [], "crossday": [], "by_repo": {}}
     try:
         p = subprocess.run(["git", "-C", str(root), "-c", "core.quotepath=false",
                             "status", "--porcelain"],
@@ -697,11 +742,14 @@ def git_dirty(root: Path, limit: int = 200, ref_day: str | None = None) -> dict:
                            errors="replace", timeout=60)
     except Exception as e:                                              # noqa: BLE001
         return {"available": False, "reason": "git status 失败：%s" % e,
-                "items": [], "crossday": []}
+                "items": [], "crossday": [], "by_repo": {}}
     if p.returncode != 0:
         return {"available": False, "reason": (p.stderr or "").strip()[:200],
-                "items": [], "crossday": []}
+                "items": [], "crossday": [], "by_repo": {}}
     lines = [x for x in (p.stdout or "").splitlines() if x.strip()]
+    # 三个独立仓并进来（2026-10-27）：不带进来，主仓干净就把工作树判成干净。
+    _sub, _substat = _sub_repo_lines(root)
+    lines = lines + _sub
     today = datetime.now().strftime("%Y-%m-%d")
     ref = ref_day or today
     cross = []
@@ -723,7 +771,7 @@ def git_dirty(root: Path, limit: int = 200, ref_day: str | None = None) -> dict:
         hit = (mt != today) if ref == today else (ref <= mt <= today)
         if hit:
             cross.append("%s  ← mtime %s" % (ln, mt))
-    return {"available": True, "items": lines, "crossday": cross}
+    return {"available": True, "items": lines, "crossday": cross, "by_repo": _substat}
 
 
 def _with_dirty(out: dict, root: Path, ref_day: str | None = None) -> dict:
@@ -736,6 +784,51 @@ def _with_dirty(out: dict, root: Path, ref_day: str | None = None) -> dict:
     out.update({"dirty": gd["items"], "dirty_crossday": gd["crossday"],
                 "dirty_available": gd["available"], "dirty_reason": gd.get("reason", "")})
     return out
+
+
+def scan_text_encoding(root: Path) -> list:
+    """静态判据：`scripts/v2/**` 里 `subprocess.*(text=True)` **必须**显式给 `encoding=`。
+
+    机理（2026-10-26 实测，不是理论）：Windows 下 `text=True` 缺省按 **locale（cp936）** 解码子进程
+    输出；一旦子进程吐 UTF-8 中文，`subprocess` 的 `_readerthread` 抛 `UnicodeDecodeError`
+    —— 它发生在**旁路线程**里，主流程只看到 `p.stdout is None`，于是症状变成"读数莫名变空"而不是"报错"。
+    10-26 08:40~09:22 因此砸了 8 条 ERROR（源头是 `复盘.py` 自检里那条 `cmd /c mklink` 夹具），
+    而自检当时**仍报 PASS** ⇒ 典型的"日志里有错、判据全绿"。
+
+    为什么零容忍（当前计数 0 ⇒ 有任何一条就判红）：这类 bug 复发时不会挑同一个脚本，
+    而它的症状（读数变空）比报错更难发现。
+    """
+    base = root / "scripts" / "v2"
+    if not base.is_dir():
+        return []
+    bad = []
+    for p in sorted(base.rglob("*.py")):
+        try:
+            src = p.read_text(encoding="utf-8", errors="replace")
+            tree = ast.parse(src)
+        except (OSError, SyntaxError):
+            continue                    # 读不了/语法错的文件不在这里判（有别的域管）
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            fn = node.func
+            if isinstance(fn, ast.Attribute):
+                if not (isinstance(fn.value, ast.Name) and fn.value.id == "subprocess"):
+                    continue
+                name = fn.attr
+            elif isinstance(fn, ast.Name):          # from subprocess import run 的写法
+                name = fn.id
+            else:
+                continue
+            if name not in ("run", "Popen", "check_output", "call", "check_call"):
+                continue
+            kw = {k.arg: k.value for k in node.keywords if k.arg}
+            if "text" not in kw or "encoding" in kw:
+                continue
+            if isinstance(kw["text"], ast.Constant) and kw["text"].value is False:
+                continue                    # text=False ⇒ 走字节，无解码风险
+            bad.append("%s:%d" % (p.relative_to(root).as_posix(), node.lineno))
+    return bad
 
 
 def scan_git(root: Path, d: str) -> dict:
@@ -2054,10 +2147,18 @@ def cmd_体检(root: Path, a, with_self_test: bool = True) -> int:
     gs.update({"dirty": gs["items"], "dirty_crossday": gs["crossday"],
                "dirty_available": gs["available"]})
     if gs.get("dirty_available") and gs.get("dirty_crossday"):
-        warns.append("工作树有**跨天未提交** %d 项（共 %d 项脏，锚 %s）—— 先 `git diff` 确认是否已完成交付，"
+        warns.append("工作树有**跨天未提交** %d 项（共 %d 项脏，锚 %s；分仓 %s）—— 先 `git diff` 确认是否已完成交付，"
                      "是则提交；不是则写清下一步：%s"
                      % (len(gs["dirty_crossday"]), len(gs.get("dirty") or []), _ref or "-",
+                        gs.get("by_repo") or "-",
                         "｜".join(gs["dirty_crossday"][:3])))
+    # ⑱ 子进程文本编码反模式（2026-10-27 新增，零容忍棘轮）：见 scan_text_encoding() 的机理注释。
+    #    判红的理由：这类缺陷的症状是"读数变空"而非报错 ⇒ 只能靠静态判据咬住，且当前基线是 0。
+    enc_bad = scan_text_encoding(root)
+    if enc_bad:
+        fails.append("subprocess `text=True` 缺 `encoding=` 共 %d 处（locale 解码会在 _readerthread 里炸，"
+                     "主流程只看到空读数）：%s ⇒ 补 `encoding=\"utf-8\", errors=\"replace\"`"
+                     % (len(enc_bad), "｜".join(enc_bad[:5])))
     n_open = sum(1 for x in items if x.get("status") == "open")
     n_appr = sum(1 for x in items if (x.get("kind") or "track") == "approved" and x.get("status") == "open")
     info = {"root": str(root), "self_test": {"rc": st_rc, "fails": st_fail},
@@ -2065,7 +2166,9 @@ def cmd_体检(root: Path, a, with_self_test: bool = True) -> int:
                                         "bad": bad},
             "git": {"available": gs.get("dirty_available"), "n_dirty": len(gs.get("dirty") or []),
                     "n_crossday": len(gs.get("dirty_crossday") or []),
+                    "by_repo": gs.get("by_repo") or {},
                     "crossday": (gs.get("dirty_crossday") or [])[:10]},
+            "enc_antipattern": enc_bad[:10],
             "closeout": co, "track_overdue": {k: to[k] for k in
                                               ("days", "stale_days", "n_track_open", "n_overdue",
                                                "n_stale", "rate", "stale_rate", "by_severity")},
@@ -2090,8 +2193,11 @@ def cmd_体检(root: Path, a, with_self_test: bool = True) -> int:
                  " ⇒ 逐条分类：`复盘.py 台账 audit`" if to["n_overdue"] or to["n_stale"] else ""))
         print("  ④b 工作树：%s" % (
             "不可用（%s）" % (gs.get("dirty_reason") or "-") if not gs.get("dirty_available")
-            else "脏 %d 项，其中**跨天未提交 %d 项**" % (len(gs.get("dirty") or []),
-                                                     len(gs.get("dirty_crossday") or []))))
+            else "脏 %d 项，其中**跨天未提交 %d 项**（分仓：%s）" % (
+                len(gs.get("dirty") or []), len(gs.get("dirty_crossday") or []),
+                "，".join("%s=%s" % (k, v) for k, v in (gs.get("by_repo") or {}).items()) or "主仓 only")))
+        print("  ④d 子进程编码反模式（text=True 缺 encoding=）：%s" % (
+            "0 处" if not enc_bad else "**%d 处**：%s" % (len(enc_bad), "｜".join(enc_bad[:3]))))
         for f in fails:
             print("  ✗ " + f)
         for w in warns:
@@ -2317,9 +2423,13 @@ def self_test() -> tuple:
         _arc.mkdir(parents=True, exist_ok=True)
         (_arc / "old.md").write_text("# 归档证据\n", encoding="utf-8")
         _touch(_arc / "old.md", D, "16:10")
+        # 🔴 `encoding=` 必须显式给：Windows 下 `text=True` 缺省会按 locale（cp936）解码子进程输出，
+        #    而 `cmd /c mklink` 在 UTF-8 代码页下吐 UTF-8 中文 ⇒ `_readerthread` 抛 UnicodeDecodeError
+        #    （2026-10-26 08:40~09:22 实测 8 次，全部来自本行 ⇒ 每次跑自检都在日志里砸 ERROR）。
+        #    判据 = `scan_text_encoding()`（体检 ⑱），本条只是它的第 1 个现场。
         _jr = subprocess.run(["cmd", "/c", "mklink", "/J",
                               str(root / "工作区" / "已归档_演示"), str(_arc)],
-                             capture_output=True, text=True)
+                             capture_output=True, text=True, encoding="utf-8", errors="replace")
         ev = build_evidence(root, D, tmp / "vault")
         # ① 运行账本：rc≠0 与未收尾都被抓到
         chk("① rc≠0 必须进 failed", any(r.get("command") == "坏脚本" for r in ev["runs"]["failed"]),
@@ -2449,6 +2559,43 @@ def self_test() -> tuple:
             git_dirty(tmp)["available"] is False)
         chk("⑰ scan_git 的返回必带 dirty 三键（防某个分支漏字段又变空壳）",
             all(k in scan_git(tmp, D) for k in ("dirty", "dirty_crossday", "dirty_available")))
+
+        # ㉒ **子仓工作树**（2026-10-27 实测）：主仓干净 ≠ 工作树干净。10-26 全天 `apps/strategy`
+        #    有 5 项未提交（4 个新策略文件 + README 15 行 = 生产会话的交付），而 体检/证据包/会话收尾
+        #    三处**异口同声报 0 项** —— 判据没坏，是分母漏了三个独立仓。负例：退回"只扫主仓"这里必红。
+        gsub = tmp / "gitsub"
+        if shutil.which("git"):
+            sub = gsub / "apps" / "strategy"
+            sub.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "init", "-q", str(gsub)], capture_output=True, timeout=60)
+            subprocess.run(["git", "init", "-q", str(sub)], capture_output=True, timeout=60)
+            fu = sub / "crypto_new.py"
+            fu.write_text("k = 1\n", encoding="utf-8")
+            try:
+                _mt2 = (datetime.now() - timedelta(days=1)).timestamp()
+                os.utime(fu, (_mt2, _mt2))
+            except OSError:
+                pass
+            gd3 = git_dirty(gsub)
+            chk("㉒ 子仓（apps/strategy）的脏文件必须报出，且路径带仓前缀",
+                gd3["available"] and any("apps/strategy/crypto_new.py" in x for x in gd3["items"])
+                and gd3.get("by_repo", {}).get("apps/strategy", 0) >= 1, str(gd3)[:260])
+            chk("㉒ 子仓脏项也进「跨天未提交」（主仓干净时不能报 0）",
+                len(gd3["crossday"]) >= 1, str(gd3.get("crossday"))[:200])
+        else:
+            chk("㉒ git 不可用 ⇒ 跳过（不误报）", True, "no git")
+        # ㉓ 子进程文本编码反模式：正例必红、负例必绿（口径变了这里就红）
+        efix = tmp / "encfix" / "scripts" / "v2"
+        efix.mkdir(parents=True, exist_ok=True)
+        (efix / "bad.py").write_text(
+            "import subprocess\nsubprocess.run(['x'], capture_output=True, text=True)\n", encoding="utf-8")
+        (efix / "good.py").write_text(
+            "import subprocess\nsubprocess.run(['x'], text=True, encoding='utf-8', errors='replace')\n",
+            encoding="utf-8")
+        _hits = scan_text_encoding(tmp / "encfix")
+        chk("㉓ text=True 缺 encoding 的调用必须被抓（正例）",
+            len(_hits) == 1 and _hits[0].startswith("scripts/v2/bad.py"), str(_hits))
+        chk("㉓ 带 encoding 的调用不得误报（负例）", all("good.py" not in h for h in _hits), str(_hits))
 
         # ⑲ **会话收尾自己的 git 读数**（2026-10-22 复盘实测的第二个空壳判据）：
         #    `build_wrap` 原实现从 `证据.json` 取 `dev.git.dirty`，而口径顺序是
