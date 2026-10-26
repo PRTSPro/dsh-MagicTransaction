@@ -1582,10 +1582,19 @@ def build_steps(phase: str, day: str, today: str):
         #       **每轮重复回放同一批**（幂等但白跑），且把"窗口不一致"的病根藏住了 ——
         #       加密侧 `加密日更.py` 已把"窗外没取过"分流成 `unfetched`（不记 fail），
         #       根因（两链窗口不一致）必须在这里收口。
-        #    ⇒ 判据 = 自检 ⑬c'：n1 的 `--start`..`--end` 必须是 **1 天跨度且 end = 今天(UTC)**，
-        #       谁把它改回 7 天窗（或改成和 c1 一样的 1 天）当场红。
+        #    ③ 🔴 **end 必须是「已收线的 UTC 日」（2026-10-27 收口，实测机理）**：c1 若在 UTC 日
+        #       收线前写下分片，`.meta.partial=true`；而回放侧对 partial 是 **fail-closed**
+        #       （`RawMissingError`，`加密日更.py` 自检⑥「原始层标了 partial ⇒ RawMissingError」一字未松）。
+        #       23:00 / 02:10 跑 n1 时「UTC 今天」必然未收线（北京 02:10 = UTC 前一天 18:10）
+        #       ⇒ 每轮回放今天那段**必然**报"缺原始层"，台账上 cryptonight 恒 FAIL，与"真失败"混在一起。
+        #       实测（2026-10-27 02:26 那轮）：`raw\crypto\2026-10-26\*.meta` **237/237 全 partial**
+        #       ⇒ funding 逐标的刷 "原始层没取过 1 日"。⇒ 窗口整体后移一天，只回放已收线的
+        #       `[UTC 今天-2, UTC 今天-1]`。代价 = 0（今天那段本来就进不去库；"库当天最多落后
+        #       1 天"是刻意口径），收益 = 台账里 cryptonight 的 FAIL 恢复信息量。
+        #    ⇒ 判据 = 自检 ⑬c'：n1 的 `--start`..`--end` 必须是 **1 天跨度且 end = UTC 昨天**，
+        #       谁把它改回 7 天窗 / 改成 0 天 / 把 end 改回「今天(UTC)」当场红。
         _NIGHT_WINDOW_DAYS = 2
-        _end = datetime.now(timezone.utc).date()
+        _end = datetime.now(timezone.utc).date() - timedelta(days=1)
         _cs2 = (_end - timedelta(days=_NIGHT_WINDOW_DAYS - 1)).isoformat()
         _ALL_FREQS = "1m,5m,15m,30m,1h,4h,8h,1d"
         return [
@@ -2236,9 +2245,10 @@ def _selftest() -> int:
         len(_n1_freqs.split(",")) == 8
         and set(_n1_freqs.split(",")) == {f for g in CRYPTO_FREQ_ROTATION for f in g},
         f"n1 --freqs={_n1_freqs!r} 轮转并集={sorted({f for g in CRYPTO_FREQ_ROTATION for f in g})}")
-    # ⑬c' **n1 窗口与 c1 覆盖面对齐**（DEF-20261026-04，2026-10-26）：n1 只回放 [today-1, today]。
-    #   负例：改回 7 天窗（`_NIGHT_WINDOW_DAYS = 7`）⇒ 跨度 6 ≠ 1 ⇒ 红；改成只有 today
-    #   （跨度 0）⇒ 也红（跨 UTC 0 点落的那批永远不入库）。
+    # ⑬c' **n1 窗口与 c1 覆盖面对齐**（DEF-20261026-04，2026-10-26；2026-10-27 收口 end）
+    #   n1 只回放**已收线**的 UTC 日 `[今天-2, 今天-1]`：
+    #   负例①改回 7 天窗 ⇒ 跨度 6 ≠ 1 ⇒ 红；②缩成 0 天（只有昨天）⇒ 跨 UTC 0 点落的那批不入库 ⇒ 红；
+    #   ③把 end 改回「今天(UTC)」⇒ 未收线日必然 partial ⇒ 回放侧 fail-closed 每晚必报缺原始层 ⇒ 红。
     _n1_argv = _nst["n1"][2] if "n1" in _nst else []
     _n1_start = _n1_argv[_n1_argv.index("--start") + 1] if "--start" in _n1_argv else ""
     _n1_end = _n1_argv[_n1_argv.index("--end") + 1] if "--end" in _n1_argv else ""
@@ -2246,10 +2256,11 @@ def _selftest() -> int:
         _n1_span = (datetime.fromisoformat(_n1_end) - datetime.fromisoformat(_n1_start)).days
     except ValueError:
         _n1_span = -1
-    _today_utc = datetime.now(timezone.utc).date().isoformat()
-    chk("⑬c' n1 回放窗口 = today-1 → today（1 天跨度；改回 7 天窗或缩成 0 天都红）",
-        _n1_span == 1 and _n1_end == _today_utc,
-        f"n1 --start={_n1_start!r} --end={_n1_end!r} 跨度={_n1_span} 今天(UTC)={_today_utc}")
+    _utc_today = datetime.now(timezone.utc).date()
+    _end_want = (_utc_today - timedelta(days=1)).isoformat()
+    chk("⑬c' n1 回放窗口 = [UTC 今天-2, UTC 今天-1]（1 天跨度、end = UTC 昨天）",
+        _n1_span == 1 and _n1_end == _end_want,
+        f"n1 --start={_n1_start!r} --end={_n1_end!r} 跨度={_n1_span} 期望 end={_end_want}")
 
     # ⑫ 轮转表副本 vs 正本（**跨文件契约**）：`crypto_round_plan()` 在本文件里持有一份
     #    `CRYPTO_FREQ_ROTATION`（必须如此：两阶段要**同一组档位**，不能让子进程各按自己的启动时刻解析）。
