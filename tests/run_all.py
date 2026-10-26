@@ -234,6 +234,15 @@ SUITES = [
     # 减仓成交 + 零拒单 + 死区。判据能变红：引擎退回"Δ≤0 拒单" ⇒ 两组逐字相同。
     ("weight_rebalance", "test_weight_rebalance.py",
      "目标权重双向（DEF-20261022-18：开/关成交笔数必须不同 / 减仓生效不被买回 / 零拒单 / 死区）"),
+    # ================= 2026-10-25 缺陷单 DEF-20261025-02：bars 内存阀的覆盖口 ==============
+    # 病灶：`input.rs` 的 `BAR_ROWS_LIMIT = 15_000_000` 是**写死常量**，`main.rs` 的 intraday
+    # 又另写一份 ⇒ 加密 1m 全窗（40 只 × 990 天 = 57,024,000 行）只能 rejected。
+    # 修法 = **显式 opt-in** 的 `ADATA_BAR_ROWS_LIMIT`：缺省逐位不变、非法值 fail-closed、
+    # 生效可见（stderr + `data.bars_rows`）。判据全部**带对照运行**：同一 1200 行夹具
+    # 「缺省放行 vs 设 1000 被拒」⇒ 任何"两处都写死常量"的退化实现都必红（已用改造前的
+    # 二进制实测 36 FAIL 自证）；另含 intraday 阀同源、九种非法值、缺省留痕块。
+    ("bars_rows_limit", "test_bars_rows_limit.py",
+     "bars 内存阀覆盖口（DEF-20261025-02：缺省 15M 不变 / env 可调 / 非法值 fail-closed / 留痕）"),
 ]
 
 
