@@ -26,15 +26,16 @@ apps/live/tests/__pycache__
 apps/live_crypto/__pycache__
 apps/live_core/__pycache__
 apps/strategy/tests
-apps/sim_train_rs
+# 🔴 2026-10-26 修（DEF-20261026-06）：这里原本是裸 `apps/sim_train_rs` —— 它把白名单第 11 行的
+#    `!apps/sim_train_rs` **又排除了**（.dockerignore 后出现的模式胜），而 `docker/Dockerfile.rust`
+#    第 45~46 行要 `COPY apps/sim_train_rs/{Cargo.toml,src}` ⇒ **基础镜像自 2026-10-23 16:26 起
+#    根本重建不出来**（实测 `failed to calculate checksum ... "/apps/sim_train_rs/src": not found`）。
+#    只挡真正不需要的 tests/data，src 必须留（cargo 解析整个 workspace）。
+apps/sim_train_rs/tests
+apps/sim_train_rs/data
 scripts/md_tools/target
 
-# 🔴 ACL 锁死的遗留目录（2026-10-23 实测）：`scripts/v2/质检/` 下两个 `tmp*` 目录
-#    Permission denied（本会话 `takeown` 非 elevated 失败、容器内 rm 也删不掉）
-#    ⇒ **只要 build context 要读整个 scripts/v2，构建就直接失败**：
-#         `error from sender: open scripts\v2\质检\tmp6meah2a0: Access is denied`
-#    这里先挡住让构建可跑；**根治 = 管理员执行**：
-#         takeown /F <dir> /R /D Y && icacls <dir> /grant %USERNAME%:F /T && rd /s /q <dir>
-#    清理后请删掉这两行（判据：`门禁.py --only 仓根` 的 R1 变绿）。
-scripts/v2/质检/tmp*
+# ✅ 2026-10-26：`scripts/v2/质检/tmp*` 那两条 ACL 遗留排除已删除 —— 实测该目录**已不存在**
+#    （`ls scripts/v2/质检/tmp*` = No such file），原先的字面量排除没有对象了。
+#    ⚠️ 若将来再出现 ACL 锁死的目录，**先修 ACL**（takeown/icacls），不要再往这里加排除。
 
