@@ -48,6 +48,10 @@ SCHED = pathlib.Path(os.environ.get("USERPROFILE", "")) / ".dsh" / "storages" / 
 #    与 `SCHED` **两个来源都核**（原因见 ④ 段注释：只核一边会假红/假绿）。
 BOARD = pathlib.Path(os.environ.get("USERPROFILE", "")) / ".dsh" / "task-board" / "ledger-v2.json"
 
+#: **夜间/无人值守卡**（按 title 前缀认）—— ④c「夜间不阻塞」判据的作用域（老板 2026-10-26 令）。
+#: 这两张卡都在半夜跑（02:10 / 03:00），**不许**用 `ask_user_question` 等人回话。
+NIGHT_CARDS = ("A-data 每日复盘", "A-data 每日数据库质检")
+
 # 十步配方（.agents\skills\data-cli\references\日更十步.md）里出现的路径
 STEP_SCRIPTS = [
     r"scripts\v2\落地\分钟腾讯日更.py",
@@ -460,6 +464,22 @@ def _task_xml_flags(name: str) -> tuple[str, str, str]:
     return _g("LogonType"), _g("StartWhenAvailable"), _g("Enabled")
 
 
+def night_tag_ok(tags: list) -> bool:
+    r"""夜间卡是否带「**半夜禁问 + 写待拍板清单**」标签（纯函数，`--self-test` 覆盖）。
+
+    为什么要这条判据（老板 2026-10-26 原话）：「**你这个任务跑在半夜，你使用这种 grill 提问，
+    我半夜怎么可能给你做出回复呢？**」「半夜工作的时候，你 grill 之后直接按照你推荐的方向走，
+    我给予你授权。」⇒ 半夜的自走是**授权**，不是免责：分叉必须**写下来**（待拍板清单），
+    所以标签里两个词都要有 —— 只有"禁问"会让人就地静默不作声。
+
+    ⚠️ 为什么判据锚在 **tags** 而不是 prompt：`task_board_update` 改 prompt 会返回
+    `task has already been executed`（卡片首次执行后 prompt 即冻结）⇒ prompt 改不动，
+    而 tags 的 `promptPrefix` **每次运行都注入**且在 prompt 之前 —— 这就是现行正本。
+    """
+    blob = " ".join(str(p) for _n, p in (tags or []))
+    return ("禁止 ask_user_question" in blob) and ("待拍板清单" in blob)
+
+
 def self_test() -> int:
     """`judge_restartproof` / `judge_task_enabled` / `judge_xml_enabled` 的负例自检（纯函数，不碰 schtasks、不联网）。
 
@@ -517,6 +537,17 @@ def self_test() -> int:
     ck("⑯ XML→启用态：`<Enabled>false</Enabled>` ⇒ Disabled；缺席 ⇒ Enabled",
        _xml_enabled_state("<Enabled>false</Enabled>") == "Disabled"
        and _xml_enabled_state("<Triggers/>") == "Enabled")
+
+    # ── ⑰~⑲（2026-10-26 加）：**夜间不阻塞**标签判据（老板当天原话：「我半夜怎么可能给你做出回复」）──
+    #   现场：03:00 复盘卡在半夜用 ask_user_question 问老板，销路是"问了等于没问"。
+    #   正本只能落 tags（`task_board_update` 改 prompt 返回 `task has already been executed`
+    #   —— 卡片 prompt 在首次执行后即冻结）⇒ 必须有判据保证这些标签在。
+    ck("⑰ 夜间卡带「半夜禁问 + 待拍板清单」标签 ⇒ 合格",
+       night_tag_ok([("夜间不阻塞", "【半夜禁问】禁止 ask_user_question … 待拍板清单 …")]) is True)
+    ck("⑱ **只有『禁问』没有『待拍板清单』** ⇒ 判红（光禁问会让人就地静默）",
+       night_tag_ok([("x", "禁止 ask_user_question")]) is False)
+    ck("⑲ 只剩旧的『红线必须真问』标签 ⇒ 判红（那正是半夜阻塞的旧口径）",
+       night_tag_ok([("红线必须真问", "凡写需老板拍板必须真调 ask_user_question")]) is False)
     print(f"\n判据自检 {'全部通过' if ok else '有失败'}（{n} 例）")
     return 0 if ok else 1
 
@@ -592,6 +623,8 @@ def main() -> int:
                     "timeZone": sch.get("timeZone") or "Asia/Shanghai",
                     "scheduledAt": sch.get("nextRunAt"),
                     "prompt": t.get("prompt", ""),
+                    "tags": [(tg.get("name"), tg.get("promptPrefix"))
+                             for tg in (t.get("tags") or [])],
                     "_source": "task-board",
                 })
             tasks += _cards
@@ -628,6 +661,19 @@ def main() -> int:
             # ⇒ 判据必须认 daily，否则会把"挂上了"误报成"没挂"。
             if _spec_of(t) and not t.get("timeZone"):
                 fails.append("④ 周期任务「%s」缺 timeZone（cron 按本地时区解释，缺了会错点）"
+                             % t.get("title"))
+        # ④c **夜间不阻塞判据**（老板 2026-10-26 令）：两张夜间卡必须带「半夜禁问 + 待拍板清单」标签。
+        #    为什么：03:00/02:10 的任务**不可能**等到人回话；旧口径"红线必须真问"在这里等于静默死锁。
+        #    位置说明：卡片 `prompt` 自首次执行起**冻结**（`task_board_update` 返回
+        #    `task has already been executed`）⇒ 夜间口径只能靠 tags 的 promptPrefix（每次注入、
+        #    且在 prompt 之前）承载，故判据锚在 tags 上。删掉标签 ⇒ 本域判红（= 别让它悄悄退回去）。
+        for t in tasks:
+            if not str(t.get("title") or "").startswith(NIGHT_CARDS):
+                continue
+            if not night_tag_ok(t.get("tags") or []):
+                fails.append("④c 「%s」缺「夜间不阻塞」标签（半夜会等人回话 = 死锁）—— 补两个 tag："
+                             "【半夜禁问】禁止 ask_user_question + 写「待拍板清单」；"
+                             "【红线也自走】[night-auth] 留痕；【硬边界不自走】"
                              % t.get("title"))
     info["task_sources"] = _src_notes
     info["n_dsh_tasks"] = len(tasks)
