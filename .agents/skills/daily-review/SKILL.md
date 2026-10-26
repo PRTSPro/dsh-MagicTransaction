@@ -46,7 +46,7 @@ description: 'A-data「每日复盘」岗位手册(E:\A-data)：**凌晨 03:00**
 %PY% scripts\v2\复盘.py 会话收尾 [--date <D>]     # ①a 机械层「读→抽」（2026-10-17）：待办/错误面/技能面/收尾清单五节
 %PY% scripts\v2\复盘.py 日报 [--no-external]     # ①b 采证据 → 报告\复盘\<D>\证据.md + **对话索引.md**
                                                   # ② 判读：写 报告\复盘\<D>\复盘.md（九节，见 §2）
-%PY% scripts\v2\复盘.py 台账 add|list|close|block|kind|drop   # ③ 收尾闭环（参数见 `台账 --help`）
+%PY% scripts\v2\复盘.py 台账 add|list|audit|close|block|kind|drop   # ③ 收尾闭环（audit = track 超期读数，**无批量 drop**）
 
 > `kind`：老板批准/下达过的 ⇒ `approved`（跨天不清就判红）；自查的观察/优化项 ⇒ `track`（缺省）。
 
