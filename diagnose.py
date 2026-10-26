@@ -295,10 +295,20 @@ def _signals(run_dir: str) -> dict | None:
 def diagnose(run_dir: str, bars: str | None = None, top: int = 10, zombie_days: int = 40) -> dict:
     r = _read_run(run_dir)
     m = r["metrics"] or {}
+    bars_note = None
     if not bars:
         od = m.get("out_dir") or ""
         cand = Path(od) / "inputs" / "bars.day.parquet" if od else None
         bars = str(cand) if cand and cand.exists() else None
+        if bars is None and od:
+            # DEF-20261026-17 之后，成功 run 的 `inputs/` 缺省已被清理（可重建的大件）
+            # ⇒ ④ 权重结构这一节**没法算**。说清原因与出路，别让它静默缺一块。
+            pruned = (m.get("inputs_pruned") or {})
+            bars_note = (
+                "④ 权重结构未计算：该 run 的 bars 快照已按 DEF-20261026-17 清理"
+                + ("（inputs_pruned.reason=success）" if pruned.get("reason") == "success" else "")
+                + f"；需要这一节请用 `--bars <快照>` 显式指定（原路径 `{od}\\inputs\\bars.day.parquet` 已不存在）"
+            )
     return {
         "run_dir": r["run_dir"],
         "meta": {"strategy": m.get("strategy"), "start": (m.get("run") or {}).get("start"),
@@ -310,6 +320,7 @@ def diagnose(run_dir: str, bars: str | None = None, top: int = 10, zombie_days: 
         "residual": residual(r["equity"], r["bench"], top),
         "equity": equity_extremes(r["equity"]),
         "weights": weights(r["run_dir"], r["trades"], bars, top),
+        **({"weights_skip_reason": bars_note} if bars_note else {}),
     }
 
 

@@ -15,6 +15,26 @@ r"""**域分派单一来源**判据（task-3，2026-10-18）—— 「域知识�
   ③ **`market`-族变量被赋域字面量 == 0**（`market = "crypto"`）—— 改为 `market = dom.market`。
   ④ **spec 变量上的域字面量前缀判定 == 0**（`_spec.strip().lower().startswith("etf")`）
      —— 第二份判域实现（`live.feeds.gate` 就这么干的），改为 `resolve_domain(spec)`。
+  ⑤ **（2026-10-26 新增，DEF-20261026-11）表字段与域字面量的比较 == 0**
+     （`_rd.key == "crypto"` / `_rd.key != "crypto"` / `_rd.key not in ("ashare","etf")`）。
+
+## ⑤ 为什么必须单独一条（判据的盲区，缺陷单 DEF-20261026-11 的原话）
+
+规则②看管的是 `market|mkt` 族变量 —— 而域分派收进 `sources.DOMAINS` 之后，代码里剩下的
+域知识改用了**表字段比较**（`_rd.key == "crypto"`）。那种写法**一条规则都不命中**：
+判据报「0 处」= 绿，而 `pipeline.py` 里 4 处能力守卫（`exclude_symbols` / 杠杆 9 键 /
+`weight_rebalance` / `account_loop`）+ 5 段装配接线**仍然是函数体里的 if/else**。
+⇒ 判据看着绿、实际没守住。这条规则就是补那个盲区。
+
+**⑤ 的判红范围刻意收窄到「装配/分派文件」**（`KEY_CMP_RED_FILES` = `pipeline.py`）：
+`reports.py` / `live\report.py` 里的 `_md.key == "fut"` 判的是**渲染哪几段**
+（与既有 §信息项「payload 标签分派」同一口径）⇒ 只报计数、不判红。
+
+**待迁白名单**（`WIRING_PENDING`）：装配接线段还没搬进注册表（DEF-20261026-11 阶段 C），
+白名单里每条都写了「为什么暂时不迁」。🔴 白名单按 **源码片段 + 期望出现次数** 匹配
+（不是行号）：
+  · 计数**多于**声明 ⇒ 新加了一处表字段比较 ⇒ **判红**（防"照抄同款片段混进白名单"）；
+  · 计数**少于**声明 ⇒ 该处已迁走/已删 ⇒ **判红**（白名单不许留僵尸条目）。
 
 **不在判据范围内**（显式声明，免得被读成豁免）：
   · `is_intraday_lake_spec` / `is_lake_dual_spec`：判的是**源粒度/别名**而非**资产域**
@@ -70,6 +90,32 @@ MKT_VAR = re.compile(r"^(?:_?market|_?mkt)$")
 #: 不含这两个词，仍会正确地落到"信息项"桶里。
 SPEC_VAR = re.compile(r"(?i)(spec|bars)")
 
+#: **规则⑤**（DEF-20261026-11）判红的文件 = 「装配/分派层」。
+#: 只收 `pipeline.py`：`reports.py` / `live\report.py` 的 `_md.key == "fut"` 判的是**渲染哪几段**，
+#: 与既有 §信息项「payload 标签分派」同一口径（渲染按域分块是它的天然形态）⇒ 只报计数。
+KEY_CMP_RED_FILES = {"pipeline.py"}
+
+#: **规则⑤ 的待迁白名单**：装配接线段还没搬进注册表（DEF-20261026-11 阶段 C）。
+#: 键 = **归一化后的源码片段**（`ast.get_source_segment` 去首尾空白）；值 = (期望出现次数, 理由)。
+#: 🔴 按「片段 + 次数」而不是行号：
+#:   · 次数**多于**声明 ⇒ 新加了一处表字段比较 ⇒ 判红（照抄同款片段混不过去）；
+#:   · 次数**少于**声明 ⇒ 该处已迁走/已删 ⇒ 判红（白名单不许留僵尸条目）。
+#: 一旦阶段 C 落地，这里应清空（判据会自己报「白名单过期」）。
+WIRING_PENDING: dict[str, tuple[int, str]] = {
+    '_rd.key == "crypto"': (
+        1, "装配接线（加密段 ~195 行：maint_tiers/杠杆/强平/资金费旗标/权重再平衡）"
+           "搬表需四域逐位对拍，属 DEF-20261026-11 阶段 C（本轮只做能力守卫进表）"),
+    '_rd.key == "fut"': (
+        1, "装配接线（期货段：规格表/连续码/freq 一致性守卫）搬表待四域对拍"
+           "（DEF-20261026-11 阶段 C）"),
+    '_rd.key == "etf"': (
+        1, "装配接线（ETF 段：事实层 parquet 双视图 + etf_ind.sql）搬表待四域对拍"
+           "（DEF-20261026-11 阶段 C）"),
+    '_rd.key == "ashare"': (
+        1, "装配接线（A 股段：池/fin_sql/指标/xdxr/分钟快照）搬表待四域对拍"
+           "（DEF-20261026-11 阶段 C）"),
+}
+
 
 def _detect_names() -> set[str]:
     return {d.detect.__name__ for d in S.DOMAINS.values()}
@@ -114,6 +160,42 @@ def _is_spec_expr(node: ast.AST) -> bool:
     if isinstance(node, ast.Constant):
         return False
     return any(isinstance(n, ast.Name) and SPEC_VAR.search(n.id) for n in ast.walk(node))
+
+
+def _is_spec_field_attr(node: ast.AST) -> bool:
+    """`X.key` —— **表字段**访问（`_rd.key` / `_md.key` / `dom.key`）＝ 规则⑤ 的看管对象。
+
+    只认 `attr == "key"`：`DomainSpec.key` 是"这个声明属于哪个域"，拿它跟域字面量比
+    就是**域知识回流到函数体**（判据的靶子）。`d["key"]` 这类下标不算（不是表字段访问，
+    且本仓没有这种写法）；`.keys()` 也天然不匹配（attr 是 `keys`）。
+    """
+    return isinstance(node, ast.Attribute) and node.attr == "key"
+
+
+def scan_key_cmp(p: Path) -> list[tuple[str, str]]:
+    """规则⑤：`<expr>.key` 与域字面量的比较（`==` / `!=` / `in` / `not in`）。
+
+    返回 [(源码片段, "文件名:行号 片段")]。片段用于**待迁白名单**匹配。
+    """
+    if not p.exists():
+        return []
+    src = p.read_text(encoding="utf-8", errors="replace")
+    try:
+        tree = ast.parse(src, filename=str(p))
+    except SyntaxError:
+        return []
+    hits: list[tuple[str, str]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Compare):
+            continue
+        whole = [node.left] + list(node.comparators)
+        if not any(_is_spec_field_attr(x) for x in whole):
+            continue
+        if not any(_has_literal(x) for x in whole):
+            continue
+        seg = (_expr_src(src, node) or "").strip()
+        hits.append((seg, f"{p.name}:{node.lineno}  {seg[:88]}"))
+    return hits
 
 
 def scan_one(p: Path) -> dict[str, list[str]]:
@@ -212,6 +294,48 @@ def main() -> int:
             print(f"       {k} {h}")
     if outside == 0:
         print("   · （无）")
+
+    # ------------------------------------------------------------------ 规则⑤（DEF-20261026-11）
+    print("\n" + "-" * 78)
+    print("⑤ 表字段（`X.key`）与域字面量的比较 —— 域能力/装配知识不许回流到函数体")
+    print("-" * 78)
+    red5, info5, pending = 0, 0, 0
+    seen: dict[str, list[str]] = {}
+    for p in TARGETS + INFO_TARGETS:
+        for seg, rec in scan_key_cmp(p):
+            if p.name in KEY_CMP_RED_FILES:
+                seen.setdefault(seg, []).append(rec)
+            else:
+                info5 += 1
+                print(f"   （信息项·渲染层按域分块）{rec}")
+    for seg, recs in sorted(seen.items()):
+        want, why = WIRING_PENDING.get(seg, (0, ""))
+        if len(recs) > want:
+            red5 += len(recs) - want
+            for r in recs[want:]:
+                print(f"   ✗ [待收敛] {r}")
+                if not why:
+                    print("       （不在待迁白名单里：域能力请写成 sources.DOMAINS 字段）")
+        elif len(recs) < want:
+            # 数量变少 ⇒ 白名单条目已过期（该处迁走了/删了）⇒ 必须摘除，否则白名单会
+            # 永远给同一段代码开绿灯。
+            red5 += want - len(recs)
+            print(f"   ✗ [白名单过期] {seg!r} 声明 {want} 处、实际 {len(recs)} 处"
+                  f" —— 已迁走/已删，请从 WIRING_PENDING 摘除（理由原为：{why}）")
+        else:
+            pending += len(recs)
+            for r in recs:
+                print(f"   · [待迁·白名单] {r}")
+                print(f"       ↳ 为什么暂时不迁：{why}")
+    # 片段**整段消失**（一次都不再命中）同样是过期 —— 不摘除等于留了永久绿灯。
+    for seg, (want, why) in WIRING_PENDING.items():
+        if seg not in seen:
+            red5 += want
+            print(f"   ✗ [白名单过期] {seg!r} 声明 {want} 处、实际 0 处"
+                  f" —— 该片段已不存在，请从 WIRING_PENDING 摘除（理由原为：{why}）")
+    print(f"\n   小结：待迁白名单 {pending} 处 / 待收敛 或 过期共 {red5} 处 / "
+          f"渲染层信息项 {info5} 处")
+    red += red5
 
     print("\n" + "=" * 78)
     if red:

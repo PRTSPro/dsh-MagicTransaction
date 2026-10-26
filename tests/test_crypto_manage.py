@@ -721,5 +721,69 @@ else:
             print(f"     manage={mg}")
             print(f"     stats={res.get('stats')}")
 
+# ---------------------------------------------------------------- ⑥ ctx.pos / held 预索引
+# DEF-20261023-04（2026-10-26）：`pos()` 修前**每次调用**都对事件持仓表做
+# `["symbol"].astype(str) == symbol` 过滤（实测 **~1.8 ms/次**），而 manage 的常规写法是
+# `for sym in ctx.held: ctx.pos(sym)` ⇒ 调用次数 = 持仓数 × 事件数（实测一个 run 上
+# 178,940 次 / 319 s，占 manage 段 99%）。现在改成**事件级预索引**（`_pos_index`）。
+# 🔴 这一段的判据不是"更快"，而是 **只快不改行为** —— 四件事全钉住：
+#   ① 与"修前公式"（直接对 `_held` 过滤）**逐键逐值相等**（oracle 对拍，不写死常量）；
+#   ② 每次返回**新的 dict**（策略就地改返回值不许串到下一次调用 —— 缓存最容易破的语义）；
+#   ③ `held` == 持仓 symbol 的**升序**、且不含重复；
+#   ④ 同标的出现多行（脏数据）时取**第一行**（与修前 `iloc[0]` 一致）。
+print("\n== ⑥ ctx.pos / held 事件级预索引（DEF-20261023-04：只许更快，不许改行为）==")
+with tempfile.TemporaryDirectory() as td:
+    _rows = []
+    for i in range(24):
+        _rows.append({
+            "symbol": f"S{i:02d}USDT", "time": "2026-10-01 00:00:00", "date": "2026-10-01",
+            "size": 0.5 + i, "direction": "long" if i % 2 == 0 else "short",
+            "entry_price": 100.0 + i, "entry_time": "2026-09-30 00:00:00",
+            "leverage": 2.0 + i, "margin": 25.0 + i, "mark_price": 90.0 + i,
+            "unrealized": -5.0 - i})
+    # 同标的两行（脏数据）：修前 `iloc[0]` ⇒ 取**第一行**；这里放一个反例在末尾
+    _rows.append({**_rows[0], "size": 999.0, "mark_price": 999.0})
+    d = _mk_state(Path(td) / "idx", positions=pd.DataFrame(_rows))
+    st = CryptoTrialState.load(d)
+    ctx = CryptoManageCtx(st, "2026-10-01 00:00:00", st.held_at("2026-10-01 00:00:00"), {})
+
+    def _oracle(sym: str):
+        """**修前的实现**（每次 pandas 过滤 + iloc[0]）—— 逐键比对的参照物。"""
+        r = ctx._held.loc[ctx._held["symbol"].astype(str) == sym]      # noqa: SLF001
+        if r.empty:
+            return None
+        r = r.iloc[0]
+        return {"symbol": sym, "size": float(r["size"]), "direction": str(r["direction"]),
+                "entry_price": float(r["entry_price"]), "entry_time": str(r["entry_time"]),
+                "mark_price": float(r["mark_price"]), "unrealized": float(r["unrealized"]),
+                "leverage": float(r["leverage"]), "margin": float(r["margin"])}
+
+    _syms = sorted({r["symbol"] for r in _rows})
+    _bad = [s for s in _syms if ctx.pos(s) != _oracle(s)]
+    ok("① pos() 与修前公式**逐键逐值相等**（oracle 对拍）", not _bad, _bad[:4])
+    ok("① 未持有 ⇒ None", ctx.pos("NOPEUSDT") is None)
+    ok("④ 同标的多行取第一行（size=0.5，不是 999）",
+       (ctx.pos(_syms[0]) or {}).get("size") == 0.5, ctx.pos(_syms[0]))
+
+    p1 = ctx.pos(_syms[0])
+    p1["size"] = -12345.0                    # 就地改返回值
+    p2 = ctx.pos(_syms[0])
+    ok("② 返回的是**新 dict**：改上一次的返回值不串味",
+       (p2 or {}).get("size") == 0.5 and p1 is not p2, (p1, p2))
+
+    ok("③ held == 持仓 symbol 升序", ctx.held == _syms, ctx.held)
+    ok("③ held 不含重复（同标的多行只算一次）", len(ctx.held) == len(set(ctx.held)), ctx.held)
+
+    # ⑤ 规模判据（loose ceiling）：24 只 × 200 轮 = 4,800 次调用，修前 ~1.8 ms/次 ≈ 8.6 s；
+    #    预索引后应 << 1 s。留 20× 余量，避免机器负载造成假红。
+    import time as _t
+    _t0 = _t.perf_counter()
+    for _ in range(200):
+        for _s in _syms:
+            ctx.pos(_s)
+    _el = _t.perf_counter() - _t0
+    ok(f"⑤ 4,800 次 pos() 在 3 s 内（实测 {_el * 1000:.0f} ms；修前约 8.6 s）",
+       _el < 3.0, f"{_el:.2f}s")
+
 print(f"\n结果：PASS={PASS} FAIL={FAIL} SKIP=0")
 sys.exit(1 if FAIL else 0)

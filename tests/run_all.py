@@ -234,6 +234,36 @@ SUITES = [
     # 减仓成交 + 零拒单 + 死区。判据能变红：引擎退回"Δ≤0 拒单" ⇒ 两组逐字相同。
     ("weight_rebalance", "test_weight_rebalance.py",
      "目标权重双向（DEF-20261022-18：开/关成交笔数必须不同 / 减仓生效不被买回 / 零拒单 / 死区）"),
+    # ================= 2026-10-26 缺陷清理轮（strategy-py）：期货 manage 原语记账 ==========
+    # DEF-20261026-09：`FutManageResult` 原**没有** `primitives` 字段 ⇒ `pipeline` 的 D1/D2
+    # 两条 fail-closed 对期货是**死代码**（`getattr(mgr,"primitives",())` 恒空）、产物
+    # `manage.primitives_used` 恒 `[]`（假阴性：看着像"这条 run 很干净"）。
+    # 判据：单元（ctx.target/equity_now 记账、close/open 不记）+ 端到端（trial 锚点 + ctx.target
+    # ⇒ BadArgs；prev 不拒跑且产物看得见原语）+ 三处负对照。变异自证见
+    # `工作区\缺陷单清理_20261026\strategy-py\_mutate_fut_primitives.py`（去掉记账 ⇒ 端到端不再拒跑）。
+    ("fut_primitives", "test_fut_manage_primitives.py",
+     "期货 manage 原语记账（DEF-20261026-09：D1/D2 对期货不再是死代码 / 产物 primitives_used 非空）"),
+    # DEF-20261026-10：两种返回路径的 **interface 对等**。修前是两个手写 `res` 字典
+    # （单遍 18 键 / 两遍 19 键，共同键靠人肉同步）⇒ `corporate_actions` 只在单遍侧，
+    # 所有 manage 型 run 静默缺这一段且无判据会红。现 = 一个 `_build_result` + `extra`。
+    # 判据：结构层（两遍 ⊇ 单遍 + 两边都有 corporate_actions）+ 端到端（同域两 run 键集）
+    # + **负例自证**（测试内 monkeypatch 让两遍路径丢键 ⇒ ⊇ 断言必须变红）。
+    ("result_parity", "test_result_interface_parity.py",
+     "返回 interface 对等（DEF-20261026-10：两遍键集 ⊇ 单遍 + corporate_actions 两侧都在 + 负例自证）"),
+    # DEF-20261026-13 A（本轮只做"可观测"那一项）：manage 段偏慢/事件轴过大 ⇒ stderr 一行
+    # WARN + 产物 `manage.slow_warn`（**rc 不动、决策与绩效逐位不变**）。缓存那部分已拆到
+    # DEF-20261026-16（本单不再写缓存口径）。
+    # 判据：两条触发腿（events>20000 / seconds>60）+ 负对照（正常量级一句都不许有）
+    # + **阈值常量冻结 20000/60.0**（提阈值 = 放宽口径 = 红线）+ 端到端两次跑逐位一致。
+    ("manage_slow_warn", "test_manage_slow_warn.py",
+     "manage 慢告警（DEF-20261026-13A：events/seconds 两条触发腿 + 负对照 + 阈值冻结 + 不改读数）"),
+    # ================= 2026-10-26 缺陷单 DEF-20261026-17：run 目录生命周期 ==============
+    # 病灶：普通回测路径从不清理中间件（只有 sweep/stress 有 _clean_inputs），单 run 的
+    # `inputs/` 占 99%（A股日线 2 月 89.9 MB / 加密 1m 4.66 GB），731 个 run 积到 157 GB。
+    # 修法：成功 run 落盘后删**可重建**的 bars/ind/entries（decisions/manage_state 永不动），
+    # `--keep-inputs` 显式保留；另给 `strategy runs prune`（缺省 dry-run、--apply 先移归档区）。
+    ("run_inputs_pruned", "test_run_inputs_pruned.py",
+     "run 目录生命周期（DEF-20261026-17：删大件/留证据、keep-inputs 逃生口、prune dry-run 不动盘）"),
     # ================= 2026-10-25 缺陷单 DEF-20261025-02：bars 内存阀的覆盖口 ==============
     # 病灶：`input.rs` 的 `BAR_ROWS_LIMIT = 15_000_000` 是**写死常量**，`main.rs` 的 intraday
     # 又另写一份 ⇒ 加密 1m 全窗（40 只 × 990 天 = 57,024,000 行）只能 rejected。

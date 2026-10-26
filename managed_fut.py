@@ -125,6 +125,12 @@ class FutManageResult:
     #: 与另两域**接口兼容**：A 股的 `block_entries`/`entry_scale` 期货暂未实现。
     blocks: list[dict[str, Any]] = field(default_factory=list)
     scales: list[dict[str, Any]] = field(default_factory=list)
+    #: 本 run 里 manage **实际调用过**的状态反馈型原语（判据来源，DEF-20261026-09）。
+    #: 与 A 股 `ManageResult.primitives` / 加密 `CryptoManageResult.primitives` **同形同义**：
+    #: `pipeline` 的 D1/D2 两条 fail-closed 用 `getattr(mgr, "primitives", ())` 取，
+    #: 🔴 此前本类**没有这个字段** ⇒ 两条护栏对期货是死代码、产物 `primitives_used` 恒 `[]`
+    #: （看起来像"没用任何原语"，实际是"没记账"）。
+    primitives: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -143,6 +149,10 @@ class FutManageCtx:
     def __post_init__(self) -> None:
         self._decisions: list[dict[str, Any]] = []
         self._bars: dict[str, pd.DataFrame] | None = None
+        #: 只记名、不改行为；供 `run_manage_fut` 汇总进 `FutManageResult.primitives`（判据用）。
+        #: 名字取 `loader.TARGET_PRIMITIVES` / `FEEDBACK_PRIMITIVES` 里**已有**的键（不新造口径），
+        #: 否则 `pipeline` 的 `used_primitives & set(_TGT_PRIMS)` 交集恒空 = 护栏继续是死代码。
+        self.used_primitives: set[str] = set()
         #: 可执行时刻：本交易日的末根 bar 时刻（**不是** today 本身）
         self.at = self.state.time_of(self.today)
 
@@ -188,6 +198,41 @@ class FutManageCtx:
     @property
     def trades(self) -> pd.DataFrame:
         return self.state.trades
+
+    def equity_now(self, at: str | None = None) -> float:
+        """当前权益（`equity_state_dir` 的**交易日级**权益表；`at` 缺省 = `self.today`）。
+
+        DEF-20261026-09 同批补的只读原语：修前期货域**没有**这个入口，`fut_manage_demo.py`
+        只能自己 `eq.loc[eq["trading_day"]==ctx.today,"equity"].iloc[-1]` 手搓（手搓的等价写法
+        在参考态是幻想态时不会有任何提示）。
+
+        - `at` 只接受**交易日**（8 位 `YYYYMMDD`）：期货状态是交易日级（夜盘归下一交易日），
+          传时刻会静默取错日 ⇒ 直接拒绝（与 `field()` 同口径）；
+        - 取"≤ 该交易日"的**最后一行**权益（停更/无持仓日不返回空）；
+        - `at` 早于权益首行 ⇒ 用首行（返回 0 会让折算变成"清仓"）；
+        - 取不到 / 非正 / NaN ⇒ **bad_args**（不静默按 0 算）。
+
+        ⚠️ 分母口径：这是**当前轮/试跑**的权益（`equity_state_dir` 优先）。在 `trial` 锚点下
+        它就是 `--capital 1e9` 的**幻想权益** ⇒ 拿它算目标手数会得到幻想规模的下单量
+        （D2 拦的正是"目标原语 + 幻想参考态"这个组合；本方法只负责**把这件事记进
+        `used_primitives`**，不改变任何行为）。
+        """
+        self.used_primitives.add("equity_now")      # 判据用（DEF-20261026-09）
+        at = self.today if at is None else str(at)
+        if len(at) != 8 or not at.isdigit():
+            raise BadArgs(f"ctx.equity_now 的 at 须为 8 位交易日（如 20261013），实际 {at!r}")
+        src = self.equity
+        if src is None or len(src) == 0 or "equity" not in getattr(src, "columns", []):
+            raise BadArgs("ctx.equity_now 取不到权益（试算权益表为空）—— 目标手数/风控需要权益作分母")
+        s = src.copy()
+        s["_d"] = s["trading_day"].astype(str)
+        row = s.loc[s["_d"] <= at]
+        if row.empty:
+            row = s
+        v = float(row.iloc[-1]["equity"])
+        if not (v == v) or v <= 0:              # NaN 或非正
+            raise BadArgs(f"ctx.equity_now 的权益非正（{v!r}）—— 无法按权益折算目标手数")
+        return v
 
     # ---------- bars / 字段 ----------
 
@@ -318,9 +363,21 @@ class FutManageCtx:
         引擎是「每条决策朝目标走**一步**」（持多时 `sell` 只平多、不反手）⇒ 反手要
         **两条**决策。两条带 `step`（0=平旧、1=开新）—— **没有 `step` 这两条会在
         `merge` 的 `(time, ts_code, action)` 去重里被折叠成一条**，反手静默退化成平仓。
+
+        🔴 **记账（DEF-20261026-09）**：非 `flat` 的一律记 `target_qty` —— 这是期货域的
+        **目标仓位原语**，它的决策量（平旧手数、开仓手数/`frac`）全部由 `pos()` 读的
+        **冻结参考态**折出来 ⇒ 参考态是 `trial` 的幻想试跑态（`--capital 1e9`）时，
+        平仓手数与开仓规模都按幻想持仓算，与加密 `target_weight` 同一个病。
+        `flat` 只是 `close()` 的别名（只减不增、带 `reduce_only`）⇒ 与 `close()` 同口径，
+        **不记**原语（否则"只用 close 的止损 manage"会被 D1/D2 误伤 —— 见
+        `test_manage_anchor_failclosed.py` 的负对照④）。
+        名字取 `loader.TARGET_PRIMITIVES` 里**已有**的键：期货没有 weight/notional 口径的
+        目标原语（`frac` 是**开仓保证金占比**、不是目标权重）⇒ 不新造口径名，统一记 `target_qty`。
         """
         if direction not in ("long", "short", "flat"):
             raise BadArgs(f"ctx.target 的 direction 须为 'long'/'short'/'flat'，实际 {direction!r}")
+        if direction != "flat":
+            self.used_primitives.add("target_qty")     # 判据用（DEF-20261026-09）
         p = self.pos(symbol)
         cur = "flat" if p is None else p["side"]
         if cur == direction:
@@ -377,6 +434,8 @@ def run_manage_fut(strategy: LoadedStrategy, state_dir: str | os.PathLike,
     cache: dict[str, Any] = {}
     fields = list((strategy.requires or {}).get("fields") or [])
     decisions: list[dict[str, Any]] = []
+    #: 跨日**并集**：manage 实际调用过的状态反馈型原语（与另两域同形，判据来源）
+    used_primitives: set[str] = set()
     events = sorted(set(state.events()) | set(eq_state.events()))
     for day in events:
         ctx = FutManageCtx(state, day, state.held_at(day), st, bars_path=bars_path,
@@ -388,9 +447,11 @@ def run_manage_fut(strategy: LoadedStrategy, state_dir: str | os.PathLike,
         except Exception as e:  # noqa: BLE001 —— 策略代码错误归 bad_args（与 signals 同口径）
             raise BadArgs(f"manage(ctx) 执行失败 @ {day}：{type(e).__name__}: {e}"
                           + restricted_ns_hint(e)) from e
+        used_primitives |= ctx.used_primitives  # noqa: SLF001 —— 判据：用了哪些状态反馈原语
         decisions.extend(ctx._decisions)  # noqa: SLF001 —— 同一模块内的收集
     dec = pd.DataFrame(decisions,
                        columns=["ts_code", "time", "action", "qty", "frac", "note", "step",
                                 "reduce_only"])
     return FutManageResult(decisions=dec, events=len(events),
-                           seconds=time.perf_counter() - t0)
+                           seconds=time.perf_counter() - t0,
+                           primitives=used_primitives)

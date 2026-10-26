@@ -58,6 +58,14 @@ CRYPTO_WANT_FREQ = {
     "8h": "480min", "12h": "720min", "1d": "day",
 }
 
+#: manage 段的**慢/大告警阈值**（DEF-20261026-13 A，2026-10-26）。
+#: 依据 = 2026-10-25 对 2,380 个历史 manage run 的分布实测：`manage.seconds`
+#: 中位 0.2s / p90 2.1s / **max 284.1s**，>60s 只有 6 个；而 `manage.events`
+#: 是 bars 全段的事件轴（2 个月窗口也有 790 个）。⇒ 取 >60s 或 >20000 事件为"该看一眼"。
+#: ⚠️ 提阈值 = **放宽**告警口径（红线），本文件里不许自行调大。
+_MANAGE_SLOW_EVENTS = 20000
+_MANAGE_SLOW_SECS = 60.0
+
 
 def check_crypto_freq_guard(bars_freq: str, config_freq: Any) -> str:
     """守卫②：`CONFIG.freq` 与 `bars="crypto:<freq>"` 的粒度必须一致（纯函数，便于单测）。
@@ -321,6 +329,101 @@ def _eff_params(engine_json: dict, fill_mode: str, defer_max: str, sell_fill,
     }
 
 
+def _build_result(*, keep: dict, bars_intraday, decisions, decision_rows, signals,
+                  signal_seconds, bars_source, d: dict, fill_mode: str, defer_max,
+                  sell_fill, defaults_applied, rounds=None,
+                  extra: dict | None = None) -> dict:
+    r"""**两种路径共用的返回 interface**（DEF-20261026-10 的落点）。
+
+    修复前：单遍路径（L1604-1640）与两遍路径（L1984-2038）**各手写一份 `res` 字典**，
+    共同键 17 个靠人肉同步 ⇒ `corporate_actions` 只在单遍侧存在，两遍侧
+    （= 所有 manage 型 run）**静默缺这一段**，且没有任何判据会红。历史上同一形态已踩三次
+    （`crypto` 块、`fut` 块、拒单明细，见两遍路径处的注释）。
+
+    现口径：**一个 builder + 一个 `extra`**。
+    - `extra` 只放**路径专属块**：单遍 = 无；两遍 = `{"entries", "manage"}`。
+    - 其余键（含 `corporate_actions`）**两边都有**，加密/期货引擎不返回该键时值为 `None`
+      —— 显式带上"没有"比"键不存在"可判读：前者能区分"没有事件"与"没传上来"。
+    - 键序沿用单遍路径的原顺序 ⇒ 单遍 `metrics.json` 逐字节不变（两遍侧多一个键，属本次修复）。
+
+    判据：`tests\test_result_interface_parity.py`（两遍键集 ⊇ 单遍键集 + 负例自证）。
+    """
+    res = {
+        **keep,
+        "bars_intraday": bars_intraday,       # 物化后的实际路径（来源 spec 在 keep 里已被覆盖）
+        "decisions": decisions,
+        "decision_rows": decision_rows,
+        # 信号漏斗原始计数（2026-10-07）：产物层据此 + stats/manage 装配 funnel
+        "signals": signals,
+        "signal_seconds": round(signal_seconds, 3),
+        "bars_source": bars_source,
+        "perf": d["perf"],
+        "stats": d["stats"],
+        # 除权除息会计层可观测账（引擎 --json 的 corporate_actions；事件表关闭 / 异域引擎
+        # 不返回该键 ⇒ None）。🔴 **两遍路径也必须带**（修复前漏传 ⇒ manage 型 run 到不了产物）。
+        "corporate_actions": d.get("corporate_actions"),
+        # 加密专属摘要（引擎 --json 的 crypto；A 股路径下引擎不返回该键 → None）。
+        # 含 funding_mode/funding_paid/liquidations —— **资金费口径必须看得见**：
+        # real 与 fixed 的年化含义不同，藏起来就会把两种口径的结果当同一个数比较。
+        "crypto": d.get("crypto"),
+        # 期货专属摘要（引擎 `--json` 的 `fut`；A 股/加密路径下引擎不返回该键 → None）。
+        # 🔴 **不透传 = 报告里看不到期货的成本与未建模清单**（2026-10-14 实测：`metrics.json`
+        # 有 `crypto` 块却**没有** `fut` 块 ⇒ `roll_cost_total` / `unmodeled`（含本轮的换月
+        # 价差、涨跌停建不了模、滑点近似）**到不了产物**，看报告的人会以为期货成本已全建模）。
+        # 与 `crypto` 同权：**口径必须看得见**，藏起来就会把"记了"与"没记"当同一个数比较。
+        "fut": d.get("fut"),
+        # 观测项**必须透传**（DEF-20261024-02，老板 2026-10-24「三域都能生成」）：
+        # 引擎 `--json` 顶层 `fill_slippage_exposure` = 未建模滑点暴露度（加密域
+        # 另有 `crypto.fill_slippage_exposure`；A 股/期货是 `applicable=false` 占位块）。
+        # 漏传 ⇒ 产物里 `null`，判据④"三域都能生成"在产物层就断了（实测踩过一次）。
+        "fill_slippage_exposure": d.get("fill_slippage_exposure"),
+        # 🔴 **拒单明细必须透传**（2026-10-02 交付评估）：原先只留 `stats.rejects` 计数，
+        # 实测 manage run 有 **103 笔**"资金不足：可用 −41.81"被拒单却**看不到原因**
+        # （要绕过 pipeline 手搓 `strategy.exe backtest` 才能拿到明细）。
+        # 拒单是"策略被资金/规则挡住"的唯一可见信号，藏起来等于静默。
+        "rejects": d.get("rejects", []),
+        "trades_head": d["trades"][:5],
+        "trades_all": d["trades"],
+        "equity": d["equity"],
+        # 生效口径与缺省清单（MINE-01/PY-02）：产物记"实际生效"而非"传入"。
+        "effective_params": _eff_params(d, fill_mode, defer_max, sell_fill,
+                                        defaults_applied, rounds),
+    }
+    if extra:
+        # ⚠️ 只许放**路径专属**键（单遍 = 无；两遍 = entries / manage）。
+        # 往这里塞"两边都该有"的键 = 又回到"两份字典靠人同步"的老路。
+        res.update(extra)
+    return res
+
+
+def _manage_slow_warn(events: int, seconds: float) -> dict | None:
+    r"""manage 段的**慢/大**判据（DEF-20261026-13 A：可观测，**不改行为**）。
+
+    为什么需要它（2026-10-25 实测）：历史 2,380 个带 manage 的 run 里，`manage.seconds`
+    中位 0.2s / p90 2.1s / **max 284.1s**，>60s 的有 6 个 —— 而框架**没有任何超时或事件数
+    告警**：分钟级 + 重 manage 的策略会**静默**跑几分钟，人以为卡死；事后也只能从
+    `metrics.json` 的 `manage.seconds` 反查。
+
+    口径（刻意与产物字段同源，免得"告警说的数"与"产物记的数"是两个东西）：
+    - `events` = `FutManageResult/CryptoManageResult/ManageResult.events`（事件轴条数；
+      注意它按 **bars 全段** 而非回测窗口，2 个月窗口也有 790 个事件）；
+    - `seconds` = **末轮** manage 的墙钟（= 产物 `manage.seconds` 的同一个值）。
+    ⚠️ **rc 不动**：让慢 run 变红属口径变更（会红一批存量 run），须老板表态。
+    """
+    why: list[str] = []
+    if int(events) > _MANAGE_SLOW_EVENTS:
+        why.append(f"events={int(events)} > {_MANAGE_SLOW_EVENTS}")
+    if float(seconds) > _MANAGE_SLOW_SECS:
+        why.append(f"seconds={float(seconds):.1f} > {_MANAGE_SLOW_SECS:g}")
+    if not why:
+        return None
+    print(f"[warn] manage 段偏慢：{'；'.join(why)}（末轮）—— 事件轴按 bars 全段而非回测窗口，"
+          f"重 manage 的策略会静默跑很久。本告警**不改任何决策与绩效**（rc 仍 0），"
+          f"产物见 `manage.slow_warn`。", file=sys.stderr)
+    return {"events": int(events), "seconds": round(float(seconds), 3), "why": why,
+            "thresholds": {"events": _MANAGE_SLOW_EVENTS, "seconds": _MANAGE_SLOW_SECS}}
+
+
 def _emit_report(res: dict, *, strat, strategy_path: str, bars: str, out_dir, pl: dict,
                  start, end, fill_mode: str) -> None:
     r"""按规范落盘回测产物（正本 apps/strategy/reports.py）；`report_root=None` 显式跳过。
@@ -546,6 +649,79 @@ def _patch_report_note(run_dir: str | None, trace: dict) -> bool:
     except Exception as e:                           # noqa: BLE001 —— 提示失败不阻断产物
         print(f"[warn] report.md 溯源提示写入失败：{type(e).__name__}: {e}", file=sys.stderr)
         return False
+
+
+#: run 目录里**可重建的大中间件**前缀（basename 前缀匹配）—— 与 `sweep._clean_inputs` 同口径。
+_INPUT_BIG_PREFIXES = ("bars", "ind", "entries")
+
+
+def _prune_run_inputs(out_dir: str, pl: dict[str, Any], run_dir: str | None) -> dict[str, Any]:
+    r"""DEF-20261026-17（P1）：**成功** run 落盘后删可重建的大中间件。
+
+    为什么要有它
+    ------------
+    单 run 的 `inputs/` 占 99%（A 股日线 2 个月 89.9 MB；加密 1m 单次可达 4.66 GB），
+    而它**可从 lake 重新物化**（同 spec 重跑即得）。重放对拍（backtest-cli 铁律 5）需要的是
+    `decisions*` + `manage_state*`，**不是 bars** —— 所以删它是安全的、且不损可复现性。
+
+    三条纪律（缺一条就是事故）
+    ------------------------
+    1. **只在成功路径调用**（调用点保证）：失败 run 要留原始件供复盘；
+    2. `pl["keep_inputs"]`（CLI `--keep-inputs`）⇒ 一件不删（研究/归档场景）；
+    3. 只删 `bars*/ind*/entries*` 前缀的 `*.parquet`；`.source.json` 等小件**保留**（溯源用）。
+
+    顺序：必须在 `_emit_report` **之后**调用 —— 报告里要 `_sha256_file(bars)`，
+    先删就没法算 sha 了。
+
+    结果回填 `metrics.json` 的 `inputs_pruned`（**只增不改义**），让"这份 run 为什么没有 bars"
+    在产物里自解释，而不是让人去猜。
+    """
+    info: dict[str, Any] = {"removed_n": 0, "removed": [], "kept_n": 0, "reason": ""}
+    if pl.get("keep_inputs"):
+        info["reason"] = "keep-inputs"
+        return info
+
+    victims: list[tuple[str, int]] = []
+    kept: list[str] = []
+    for root, _dirs, files in os.walk(out_dir):
+        for name in files:
+            low = name.lower()
+            p = os.path.join(root, name)
+            rel = os.path.relpath(p, out_dir)
+            if low.endswith(".parquet") and low.startswith(_INPUT_BIG_PREFIXES):
+                try:
+                    victims.append((p, os.path.getsize(p)))
+                except OSError:
+                    kept.append(rel)
+            else:
+                kept.append(rel)
+
+    removed: list[str] = []
+    freed = 0
+    for p, size in victims:
+        try:
+            os.remove(p)
+            removed.append(os.path.relpath(p, out_dir))
+            freed += size
+        except OSError as e:                                 # noqa: BLE001 —— 删不掉不阻断交付
+            kept.append(os.path.relpath(p, out_dir))
+            print(f"[warn] 中间件删除失败（{type(e).__name__}）：{p}", file=sys.stderr)
+
+    info.update(removed=removed, removed_n=len(removed), kept_n=len(kept),
+                freed_mb=round(freed / 1024 / 1024, 1), reason="success")
+
+    if run_dir:
+        mp = Path(run_dir) / "metrics.json"
+        if mp.exists():
+            try:
+                d = json.loads(mp.read_text(encoding="utf-8"))
+                d["inputs_pruned"] = info
+                tmp = mp.with_suffix(mp.suffix + ".tmp")
+                tmp.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
+                os.replace(tmp, mp)
+            except Exception as e:                           # noqa: BLE001 —— 回填失败不阻断
+                print(f"[warn] inputs_pruned 回填失败：{type(e).__name__}: {e}", file=sys.stderr)
+    return info
 
 
 def _capital_effective(engine_json: dict) -> float | None:
@@ -1105,7 +1281,10 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     #    "这个域还不支持排除"）。守卫要 fail fast 且指出正确病灶。
     _excl_raw = (pl.get("exclude_symbols") or strat.config.get("exclude_symbols")
                  or (strat.params or {}).get("exclude_symbols"))
-    if _excl_raw and _rd.key != "crypto":
+    # ⚠️ 2026-10-26（DEF-20261026-11）：判据从 `_rd.key != "crypto"` 改为**读表字段**
+    # （`DomainSpec.supports_exclude_symbols`）—— 域能力是**声明**，不该写在函数体里；
+    # 而且 `_rd.key` 比较对当时的判据（只认 `market|mkt` 变量）**完全盲**。
+    if _excl_raw and not _rd.supports_exclude_symbols:
         raise BadArgs(
             f"exclude_symbols 目前只支持加密域（--market crypto），本轮回测是 "
             f"{_rd.key!r}；A 股/期货/ETF 的标的排除尚未实现（别让它静默失效）")
@@ -1120,7 +1299,7 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
                  # DEF-20261024-02（2026-10-24）：bar 内「强平 vs 开盘撮合」次序
                  # + 未建模滑点暴露度的阈值（观测项，不影响成交）
                  "liq_order", "violent_bar_threshold")
-    if _rd.key != "crypto":
+    if not _rd.supports_leverage_keys:          # 读表（DEF-20261026-11；原 `_rd.key != "crypto"`）
         _lev_hit = [k for k in _LEV_KEYS
                     if pl.get(k) is not None or strat.config.get(k) is not None
                     or (strat.params or {}).get(k) is not None]
@@ -1526,7 +1705,7 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
                      else (strat.params or {}).get("rebalance_tol")))
     _rt = float(_rt_raw) if _rt_raw is not None else 0.0
     if _wr_on:
-        if _rd.key != "crypto":
+        if not _rd.supports_weight_rebalance:   # 读表（DEF-20261026-11；原 `_rd.key != "crypto"`）
             raise BadArgs(
                 f"weight_rebalance 目前只支持加密域（--market crypto），本轮回测是 "
                 f"{_rd.key!r}；A 股/期货/ETF 的日频目标权重再平衡尚未实现（别让它静默失效）")
@@ -1601,46 +1780,18 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         if bars_intraday:                    # 双快照模式：成交 bar 查找走分钟快照
             size_extra = size_extra + ["--bars-intraday", bars_intraday]
         d = _run_exe(exe, bars, dec, fill_mode, defer_max, size_extra + crypto_extra)
-        res = {
-            **keep,
-            "bars_intraday": bars_intraday,   # 物化后的实际路径（来源 spec 在 keep 里已被覆盖）
-            "decisions": dec,
-            "decision_rows": info["rows"],
-            # 信号漏斗原始计数（2026-10-07）：产物层据此 + stats/manage 装配 funnel
-            "signals": signals_info,
-            "signal_seconds": round(info["seconds"], 3),
-            "bars_source": bars_src_meta,
-            "perf": d["perf"],
-            "stats": d["stats"],
-            # 除权除息会计层可观测账（引擎 --json 的 corporate_actions；事件表关闭时为 None）
-            "corporate_actions": d.get("corporate_actions"),
-            # 加密专属摘要（引擎 --json 的 crypto；A 股路径下引擎不返回该键 → None）。
-            # 含 funding_mode/funding_paid/liquidations —— **资金费口径必须看得见**：
-            # real 与 fixed 的年化含义不同，藏起来就会把两种口径的结果当同一个数比较。
-            "crypto": d.get("crypto"),
-            # 期货专属摘要（引擎 `--json` 的 `fut`；A 股/加密路径下引擎不返回该键 → None）。
-            # 🔴 **不透传 = 报告里看不到期货的成本与未建模清单**（2026-10-14 实测：`metrics.json`
-            # 有 `crypto` 块却**没有** `fut` 块 ⇒ `roll_cost_total` / `unmodeled`（含本轮的换月
-            # 价差、涨跌停建不了模、滑点近似）**到不了产物**，看报告的人会以为期货成本已全建模）。
-            # 与 `crypto` 同权：**口径必须看得见**，藏起来就会把"记了"与"没记"当同一个数比较。
-            "fut": d.get("fut"),
-            # 观测项同权透传（见两遍路径处的说明）：不传 ⇒ 产物里 `null`
-            "fill_slippage_exposure": d.get("fill_slippage_exposure"),
-            # 🔴 **拒单明细必须透传**（2026-10-02 交付评估）：原先只留 `stats.rejects` 计数，
-            # 实测 manage run 有 **103 笔**"资金不足：可用 −41.81"被拒单却**看不到原因**
-            # （要绕过 pipeline 手搓 `strategy.exe backtest` 才能拿到明细）。
-            # 拒单是"策略被资金/规则挡住"的唯一可见信号，藏起来等于静默。
-            "rejects": d.get("rejects", []),
-            "trades_head": d["trades"][:5],
-            "trades_all": d["trades"],
-            "equity": d["equity"],
-            # 生效口径与缺省清单（MINE-01/PY-02）：产物记"实际生效"而非"传入"。
-            "effective_params": _eff_params(d, fill_mode, defer_max, _sell_fill,
-                                           _defaults_applied, None),
-        }
+        # 单遍路径：`extra=None`（没有 `entries`/`manage` 块）。共同键全部由 `_build_result`
+        # 一处产出 —— 见该函数的 docstring（DEF-20261026-10）。
+        res = _build_result(
+            keep=keep, bars_intraday=bars_intraday, decisions=dec,
+            decision_rows=info["rows"], signals=signals_info,
+            signal_seconds=info["seconds"], bars_source=bars_src_meta, d=d,
+            fill_mode=fill_mode, defer_max=defer_max, sell_fill=_sell_fill,
+            defaults_applied=_defaults_applied)
         _attach_inputs(res)          # DEF-20261022-08：必须在落盘**之前**（要进 metrics.json）
         _emit_report(res, strat=strat, strategy_path=strategy_path, bars=bars, out_dir=out_dir,
                      pl=pl, start=start, end=end, fill_mode=fill_mode)
+        res["inputs_pruned"] = _prune_run_inputs(str(out_dir), pl, res.get("run_dir"))
         return res
 
     # ---------- 两遍路径（manage 契约 §4） ----------
@@ -1718,7 +1869,9 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     # opt-in：**不给 `account_loop` ⇒ 走下面既有的两遍路径，行为逐位不变**。
     # 只支持 A 股/ETF：续跑快照是 `Pf` 格式，加密/期货的账本是独立实现（引擎侧已 fail-closed）。
     if pl.get("account_loop"):
-        if _rd.key not in ("ashare", "etf"):
+        # 读表（DEF-20261026-11；原 `_rd.key not in ("ashare","etf")`）：
+        # `DomainSpec.supports_account_loop` 声明"这个域的续跑快照是 A 股 Pf 格式"。
+        if not _rd.supports_account_loop:
             raise BadArgs(
                 f"account_loop 目前只支持 A 股/ETF（当前域 {_rd.key}）：续跑快照是 Pf 格式，"
                 f"加密/期货的账本（PfCrypto/PfFut）是独立实现，快照不通用")
@@ -1981,62 +2134,49 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
                 f"DEF-20261022-12 直接拒跑。")
     else:
         res_converge_note = None
-    res = {
-        **keep,
-        "bars_intraday": bars_intraday,       # 物化后的实际路径（来源 spec 在 keep 里已被覆盖）
-        "decisions": final_path,
-        "entries": entries,
-        "decision_rows": info["rows"],
-        # 信号漏斗原始计数（2026-10-07）：产物层据此 + stats/manage 装配 funnel
-        "signals": signals_info,
-        "signal_seconds": round(info["seconds"], 3),
-        "bars_source": bars_src_meta,
-        "perf": d["perf"],
-        "stats": d["stats"],
-        # 🔴 两遍路径也要带 `crypto` 块（2026-10-02 全项目审查 SP-08/XD-04 修）：
-        # 单遍路径（L411）有 `"crypto": d.get("crypto")`，两遍路径原先**漏了**
-        # ⇒ 加密 manage run 的结果里看不到 `funding_mode` / `funding_paid` /
-        # `annual_days` 等口径标记，而报告与 `run.json` 都从这里取数
-        # ⇒ 加密报告只能按 A 股口径猜（曾无条件写「年化（244 日）」+ 挂沪深300基准）。
-        "crypto": d.get("crypto"),
-        # 期货块同权透传（见单遍路径处的长注释）：两遍路径**也必须**带，否则 manage 型期货 run
-        # 的产物里看不到成本与未建模清单 —— 与当年 `crypto` 在两遍路径漏传是同一个坑。
-        "fut": d.get("fut"),
-        # 观测项**必须透传**（DEF-20261024-02，老板 2026-10-24「三域都能生成」）：
-        # 引擎 `--json` 顶层 `fill_slippage_exposure` = 未建模滑点暴露度（加密域
-        # 另有 `crypto.fill_slippage_exposure`；A 股/期货是 `applicable=false` 占位块）。
-        # 漏传 ⇒ 产物里 `null`，判据④"三域都能生成"在产物层就断了（实测踩过一次）。
-        "fill_slippage_exposure": d.get("fill_slippage_exposure"),
-        # 拒单明细（与单遍路径同口径）：两遍路径原先也没有 → manage run 的拒单
-        # 只剩一个计数（实测 103 笔"资金不足"看不到原因，见单遍处的注释）。
-        "rejects": d.get("rejects", []),
-        "trades_head": d["trades"][:5],
-        "manage": {
-            "events": mgr.events,
-            "decisions": int(len(mgr.decisions)),
-            "blocks": len(mgr.blocks),
-            "scales": len(mgr.scales),
-            "rounds": len(rounds),
-            "rounds_detail": rounds,
-            "converged": converged,
-            # B6：未收敛的**原因**（打满上限 / 稳定但拒单未清零）；收敛时为 None
-            "converge_note": res_converge_note,
-            "manage_rejects": mr,
-            "state_dir": cur_state,
-            "seconds": round(mgr.seconds, 3),
-            # P3（2026-10-19）：参考态是不是真实账户 + 目标仓位原语的静默风险告警
-            "reference_state": "real" if _ref_is_real else _ref_mode,
-            "reference_warning": _ref_warn,
-            #: 本 run 里 manage **实际调用过**的状态反馈型原语（DEF-20261022-11/-12 的判据来源）：
-            #: 事后判读"这条读数有没有被参考态/收敛性污染"时先看它是否为空。
-            "primitives_used": sorted(used_primitives),
-        },
-        "trades_all": d["trades"],
-        "equity": d["equity"],
-        "effective_params": _eff_params(d, fill_mode, defer_max, _sell_fill,
-                                       _defaults_applied, len(rounds)),
+    # ---------- DEF-20261026-13 A（2026-10-26）：manage 段偏慢 ⇒ 出声（不改行为）----------
+    # 位置在收敛循环**之后**：`mgr` 是**末轮**的 manage 结果，`manage.seconds` 记的也是它 ⇒
+    # 告警说的数与该 run 产物里的数是**同一个**（免得读完告警还要换算）。
+    _slow_warn = _manage_slow_warn(mgr.events, mgr.seconds)
+    # ---------- 返回 interface（DEF-20261026-10）----------
+    # 共同键由 `_build_result` **一处**产出（单遍路径同一函数）；两遍路径只把自己的
+    # **路径专属块**（`entries` / `manage`）放进 `extra`。
+    # 🔴 修复前这里是第二份手写字典（17 键 vs 单遍 18 键）⇒ `corporate_actions`（除权除息
+    #    会计账）**只在单遍侧存在**，所有 manage 型 run 静默缺这一段，且没有判据会红。
+    #    同一形态历史上已踩三次（`crypto` 块 / `fut` 块 / 拒单明细）—— 现在结构上不会再分裂。
+    _manage_block = {
+        "events": mgr.events,
+        "decisions": int(len(mgr.decisions)),
+        "blocks": len(mgr.blocks),
+        "scales": len(mgr.scales),
+        "rounds": len(rounds),
+        "rounds_detail": rounds,
+        "converged": converged,
+        # B6：未收敛的**原因**（打满上限 / 稳定但拒单未清零）；收敛时为 None
+        "converge_note": res_converge_note,
+        "manage_rejects": mr,
+        "state_dir": cur_state,
+        "seconds": round(mgr.seconds, 3),
+        # DEF-20261026-13 A（2026-10-26）：manage 段偏慢/事件轴过大 ⇒ 非空 + stderr 一行
+        # WARN。**只出声不改行为**（rc 与全部决策/绩效逐位不变）；阈值的依据见模块常量
+        # `_MANAGE_SLOW_EVENTS` / `_MANAGE_SLOW_SECS`。
+        "slow_warn": _slow_warn,
+        # P3（2026-10-19）：参考态是不是真实账户 + 目标仓位原语的静默风险告警
+        "reference_state": "real" if _ref_is_real else _ref_mode,
+        "reference_warning": _ref_warn,
+        #: 本 run 里 manage **实际调用过**的状态反馈型原语（DEF-20261022-11/-12 的判据来源）：
+        #: 事后判读"这条读数有没有被参考态/收敛性污染"时先看它是否为空。
+        "primitives_used": sorted(used_primitives),
     }
+    res = _build_result(
+        keep=keep, bars_intraday=bars_intraday, decisions=final_path,
+        decision_rows=info["rows"], signals=signals_info,
+        signal_seconds=info["seconds"], bars_source=bars_src_meta, d=d,
+        fill_mode=fill_mode, defer_max=defer_max, sell_fill=_sell_fill,
+        defaults_applied=_defaults_applied, rounds=len(rounds),
+        extra={"entries": entries, "manage": _manage_block})
     _attach_inputs(res)              # DEF-20261022-08：必须在落盘**之前**（要进 metrics.json）
     _emit_report(res, strat=strat, strategy_path=strategy_path, bars=bars, out_dir=out_dir,
                  pl=pl, start=start, end=end, fill_mode=fill_mode)
+    res["inputs_pruned"] = _prune_run_inputs(str(out_dir), pl, res.get("run_dir"))
     return res

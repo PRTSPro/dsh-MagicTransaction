@@ -212,6 +212,28 @@ def main() -> int:
             ok("OOS 两端都跑（推荐组 + 峰顶组对照或同组对照）",
                r["oos"] and r["oos"].get("recommended") and r["oos"].get("verdict"), r.get("oos"))
 
+            # ---- DEF-20261023-08 ②：sweep 产物必须能反查**源策略文件**（此前整类断链）----
+            # sweep 自己写产物、不走 `_emit_report` 的溯源回填 ⇒ `strategy_file` /
+            # `artifact_dir` 在这类 run 上原先**一个都没有**（"从 metrics 反查源文件"查不到）。
+            ok("recommended.json 有 strategy_file（绝对路径，不是 basename）",
+               os.path.isabs(str(rec.get("strategy_file") or ""))
+               and rec["strategy_file"].endswith(".py"), rec.get("strategy_file"))
+            ok("recommended.json 有 artifact_dir（= 本批产物目录）",
+               os.path.abspath(str(rec.get("artifact_dir") or "")) == os.path.abspath(out),
+               (rec.get("artifact_dir"), out))
+            ok("recommended.json 有 strategy_name_mismatch（布尔，可机器判）",
+               isinstance(rec.get("strategy_name_mismatch"), bool),
+               rec.get("strategy_name_mismatch"))
+            _sj = json.loads(Path(arts["sweep"]).read_text(encoding="utf-8"))
+            ok("sweep.json 也带同一组溯源字段（trace 块）",
+               (_sj.get("trace") or {}).get("strategy_file") == rec.get("strategy_file"),
+               (_sj.get("trace") or {}).get("strategy_file"))
+            _grp = sorted(Path(out, "runs").glob("*/metrics.json")) if Path(out, "runs").is_dir() else []
+            _gj = json.loads(_grp[0].read_text(encoding="utf-8")) if _grp else {}
+            ok("单组 metrics.json 也带 strategy_file + artifact_dir",
+               str(_gj.get("strategy_file") or "").endswith(".py")
+               and bool(_gj.get("artifact_dir")), list(_gj)[:8])
+
             # ---- 2026-10-22（DEF-20261022-09）：段标注必须真的进管线、也落在单组产物 ----
             _roles = {role for role, _s in state["samples"]}
             ok("段标注进了管线：两组 role 都出现（train=in_sample / oos=out_of_sample）",

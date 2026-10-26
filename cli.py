@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 import time
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from .errors import BadArgs, StrategyError
@@ -58,6 +60,10 @@ strategy —— A-data 策略层 CLI（阶段 5：研发循环）
                               [--mode full|rolling|signal]      # ⚠ rolling 只是**目录标签**
                               [--bars lake] [--ind F] [--out-dir DIR] [--report-root DIR]
                               [--no-report] [--json]
+      🔴 `--strategy` **相对路径也可用**（2026-10-26，DEF-20261025-03）：解析顺序 =
+      ① 原样（绝对路径 / cwd 相对）→ ② 仓根 `E:\A-data` → ③ `E:\A-data\apps`
+      → ④ `E:\A-data\apps\strategy`（包目录，`examples\…` 就在这一层）。
+      都找不到时报错会**点名试过哪些基准**（"路径写错"与"相对路径不被支持"从此可区分）。
       🔴 `--mode rolling` 目前**只是目录标签**：不做滚动/多折回测（管线里**没有** rolling 分支，
       行为与 `--mode full` 完全一致）；要 IS/OOS 请用 `python -m strategy sweep`
       （口径见 .agents\docs\回测产物规范.md「★ 模式 rolling」节）。
@@ -683,6 +689,111 @@ def _get(data: list[str], key: str, i: int) -> str:
     return data[i + 1]
 
 
+def _resolve_strategy_path(raw: str) -> str:
+    """`--strategy` 路径解析 —— 绝对路径与**相对路径都收**（DEF-20261025-03，2026-10-26）。
+
+    修前：只 `os.path.exists(strategy)` —— 相对路径按 **cwd** 判，而本 CLI 的**标准工作目录是
+    `E:\\A-data\\apps`**（`python -m strategy` 必须在那儿跑），策略文件却在 `apps\\strategy\\examples\\…`
+    ⇒ 用户写 `examples\\crypto\\x.py`（cwd 相对）**必报「策略文件不存在」**，即使文件就在那里。
+    本轮实测：同一文件改绝对路径即 ok=true ⇒ 是**解析基准**问题，不是文件问题。
+
+    解析顺序（写进 `--help` 那种"文档即行为"的清单；**顺序固定**，别按心情改）：
+      ① 原样（绝对路径或 cwd 相对 —— **向后兼容**，历史上按 cwd 解析过的不受影响）
+      ② 仓根 `E:\\A-data\\`
+      ③ `E:\\A-data\\apps\\`
+      ④ `E:\\A-data\\apps\\strategy\\`（包目录 —— `examples\\…` 就在这一层，最常用的那个）
+    都找不到 ⇒ `BadArgs` 点名**试过哪些基准**（"路径写错"与"相对路径不被支持"从此可区分）。
+    """
+    p = Path(raw)
+    here = Path(__file__).resolve()                       # …/apps/strategy/cli.py
+    pkg = here.parent                                     # …/apps/strategy
+    cands = [p] if p.is_absolute() else [Path.cwd() / p, p]
+    cands += [pkg.parents[1] / p,                            # 仓根
+              pkg.parent / p,                                # apps
+              pkg / p]                                       # apps/strategy（包目录）
+    seen: list[str] = []
+    for c in cands:
+        s = str(c)
+        if s in seen:
+            continue
+        seen.append(s)
+        try:
+            if c.is_file():
+                return s
+        except OSError:
+            continue
+    raise BadArgs(f"策略文件不存在：{raw}（已尝试：{'; '.join(seen[:5])}）")
+
+
+# ── 子命令级 `--help`（DEF-20261023-05 C'，2026-10-26）────────────────────────────# 修前：`python -m strategy backtest --help` ⇒ **rc=2「未知参数 --help」**
+#   —— 用户/Agent 用最常规的动作问帮助，拿到的是"你参数敲错了"，且**没有任何出路提示**。
+# 修法：`--help` 在**任何位置**都 rc=0，并把作用域收窄到该子命令。
+# 🔴 为什么不硬编码一份子命令帮助：那会与 `USAGE` 变成**两份真相**（本仓最贵的病）。
+#   这里从 `USAGE` **机械抽取**该子命令的用法块（含紧随的缩进说明行）+
+#   该块上方的中文标签行 ⇒ 改 USAGE 即改子命令帮助，**物理上不可能漂移**。
+KNOWN_SUBCOMMANDS = ("paper", "backtest", "diagnose", "gates", "sweep", "stress",
+                     "snapshot", "returns", "runs", "study", "verify", "loop")
+_TWO_WORD = ("loop", "runs", "study", "verify")
+
+
+def _resolve_sub(argv: list[str]) -> str:
+    """argv → 子命令名（`loop step` 这类两词命令按两词取；首个非旗标词即命令）。"""
+    words = [a for a in argv if not a.startswith("-")]
+    if not words:
+        return ""
+    if words[0] in _TWO_WORD and len(words) >= 2:
+        return words[0] + " " + words[1]
+    return words[0]
+
+
+def _sub_usage(cmd: str) -> tuple[str, str]:
+    """从 `USAGE` 抽取 `cmd` 的用法块 → `(标签行, 用法块)`；抽不到返回空（上层降级）。"""
+    lines = USAGE.splitlines()
+    head = f"python -m strategy {cmd}"
+    start = -1
+    for i, ln in enumerate(lines):
+        if ln.strip().startswith(head):
+            start = i
+            break
+    if start < 0:
+        return "", ""
+    block: list[str] = []
+    for ln in lines[start:]:
+        s = ln.strip()
+        if not s:                                        # 空行 = 本块结束
+            break
+        if block and s.startswith("python -m strategy"):
+            break
+        block.append(ln.rstrip())
+    label = ""
+    for ln in reversed(lines[:start]):
+        if ln.strip():
+            if not ln.strip().startswith("python -m strategy"):
+                label = ln.strip()
+            break
+    return label, "\n".join(block)
+
+
+def _print_sub_help(argv: list[str]) -> int:
+    """子命令级帮助。⚠️ **一律 rc=0**：`--help` 是请求，不是用法错误。"""
+    cmd = _resolve_sub(argv)
+    label, block = _sub_usage(cmd)
+    if cmd and block:
+        print(f"strategy {cmd}" + (f" —— {label}" if label else ""))
+        print("\n用法：")
+        print(block)
+        print("\n退出码：0 成功 / 1 业务拒绝 / 2 用法错误 / 3 内部错误"
+              "    （--json 时错误信封走 stdout）")
+        print("全局用法（各子命令一览）：python -m strategy --help")
+        return 0
+    if cmd:
+        print(f"未知子命令 {cmd} —— 没有它的帮助。已知：{', '.join(KNOWN_SUBCOMMANDS)}")
+        print("全局用法：python -m strategy --help")
+        return 0
+    print(USAGE)
+    return 0
+
+
 def _setup_stdio() -> None:
     """人机双接口的编码兜底（2026-10-01，全项目 review 发现）。
 
@@ -713,6 +824,10 @@ def main(argv: list[str] | None = None) -> int:
     if not argv or argv[0] in {"-h", "--help", "help"}:
         print(USAGE)
         return 0 if argv else 2
+
+    # 子命令级 `--help`（DEF-20261023-05 C'）：**任何位置**都 rc=0、作用域收窄
+    if "--help" in argv or "-h" in argv:
+        return _print_sub_help(argv)
 
     cmd = (" ".join(argv[:2]) if len(argv) >= 2 and argv[0] in ("loop", "runs", "study", "verify")
            else (argv[0] if argv else ""))
@@ -807,8 +922,7 @@ def _paper(args: list[str], cmd: str, as_json: bool) -> int:
     strategy = strs["--strategy"]
     if not strategy:
         raise BadArgs("paper 缺少 --strategy <策略文件路径>")
-    if not os.path.exists(strategy):
-        raise BadArgs(f"策略文件不存在：{strategy}")
+    strategy = _resolve_strategy_path(strategy)
     if strs["--crypto-anchor"]:
         _v = strs["--crypto-anchor"]
         if _v not in ("trial", "prev"):
@@ -952,6 +1066,11 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
         elif k == "--no-report":
             given.add(k)
             i += 1
+        elif k == "--keep-inputs":
+            # DEF-20261026-17：缺省**不保留** run 目录里可重建的大中间件（bars/ind/entries）；
+            # 该旗标显式保留（研究/归档/要拿原始 bars 复现时用）。
+            given.add(k)
+            i += 1
         elif k == "--liq-partial":
             given.add(k)
             i += 1
@@ -963,8 +1082,7 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
     strategy = strs["--strategy"]
     if not strategy:
         raise BadArgs("backtest 缺少 --strategy <策略文件路径>（python -m strategy --help）")
-    if not os.path.exists(strategy):
-        raise BadArgs(f"策略文件不存在：{strategy}")
+    strategy = _resolve_strategy_path(strategy)
     start = strs["--start"].replace("-", "")
     end = strs["--end"].replace("-", "")
     for _v, _n in ((start, "--start"), (end, "--end")):
@@ -1015,6 +1133,12 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
             from .loader import load as _load_probe0
             _eff_bars_for_domain = str(
                 (_load_probe0(strategy).config or {}).get("bars") or "lake")
+        except BadArgs:
+            # 🔴 DEF-20261025-06：策略**自身**的校验错误（非法 universe 符号等）**不许吞**。
+            # 原实现 `except Exception` 把它换成 "lake" ⇒ 判域退化成 ashare ⇒ 下游报
+            # 「--taker-rate 只对加密域生效」这种**指向错误方向**的文案，而加载期那条
+            # 本来会点名非法符号。这里直接上抛，让用户看到真正的原因。
+            raise
         except Exception:  # noqa: BLE001
             _eff_bars_for_domain = "lake"
     fill_mode = strs["--fill-mode"] or "next_open"
@@ -1210,6 +1334,9 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
     elif strs["--report-root"]:
         pl["report_root"] = strs["--report-root"]
     # 都不给 → 不设该键，reports 用 DEFAULT_ROOT（E:\A-data\报告\回测）
+    if "--keep-inputs" in given:
+        # DEF-20261026-17：显式保留 run 目录里可重建的大中间件（缺省删，见 pipeline._prune_run_inputs）
+        pl["keep_inputs"] = True
 
     from .pipeline import run_backtest_pipeline
     t0 = time.time()
@@ -1358,6 +1485,7 @@ def _gates(args: list[str], cmd: str, as_json: bool) -> int:
             raise BadArgs(f"未知参数 {k}")
     if not strat:
         raise BadArgs("gates 缺少 --strategy <策略文件>（python -m strategy --help）")
+    strat = _resolve_strategy_path(strat)          # DEF-20261025-03：相对路径同一套解析
     from .gates import gates
     r = gates(strat, report_root=(root or None))
     _rc = 0 if not r["summary"]["fail"] and not r["summary"]["missing"] else 1
@@ -1725,6 +1853,122 @@ def _run_trace(root_abs: str, rec: dict) -> dict:
     return out
 
 
+def _runs_prune(args: list[str], cmd: str, as_json: bool) -> int:
+    r"""DEF-20261026-17（P1）：`工作区\回测\runs` 里旧 run 的**回收入口**。
+
+    为什么需要：普通回测路径原先从不清理（`sweep`/`stress` 才有 `_clean_inputs`），
+    而归档规则又把整个 `回测` 当"在役落点"保护 ⇒ 临时中间件区事实上变成永久区
+    （2026-10-26 实测 731 个目录 / 157 GB）。
+
+    三条纪律：
+    - **`--plan` 是缺省行为**（不删任何东西，只列候选 + 可回收量）；
+    - `--apply` **先移到归档区再删源**（`G:\A-data_archive\回测runs_pruned\<日期>\`），可回滚；
+    - 排序键优先 `metrics.json` 的 `created_at`，没有就退回目录 mtime（不猜内容）。
+    """
+    root = os.path.join(_REPO_ROOT, "工作区", "回测", "runs")
+    older_than = 14.0
+    keep_last = 20
+    per_strategy = False
+    apply_ = False
+    i = 0
+    while i < len(args):
+        k = args[i]
+        if k == "--root":
+            root = _get(args, "--root", i); i += 2
+        elif k == "--older-than":
+            older_than = float(_get(args, "--older-than", i)); i += 2
+        elif k == "--keep-last":
+            keep_last = int(_get(args, "--keep-last", i)); i += 2
+        elif k == "--per-strategy":
+            per_strategy = True; i += 1
+        elif k == "--apply":
+            apply_ = True; i += 1
+        elif k == "--plan":
+            i += 1
+        elif k.startswith("-"):
+            raise BadArgs(f"未知参数 {k}")
+        else:
+            raise BadArgs(f"多余的位置参数 {k!r}")
+    if not os.path.isdir(root):
+        raise BadArgs(f"runs 目录不存在：{root}")
+
+    def _created(p: str) -> float:
+        mp = os.path.join(p, "metrics.json")
+        if os.path.exists(mp):
+            try:
+                with open(mp, encoding="utf-8") as f:
+                    c = json.load(f).get("created_at")
+                if c:
+                    return datetime.fromisoformat(str(c).replace("Z", "+00:00")).timestamp()
+            except Exception:                                   # noqa: BLE001
+                pass
+        return os.path.getmtime(p)
+
+    def _stem(name: str) -> str:
+        """`<策略>_<YYYYMMDD>_<HHMMSS>` → `<策略>`（per-strategy 分组用）。"""
+        parts = name.rsplit("_", 2)
+        return parts[0] if len(parts) == 3 and parts[1].isdigit() else name
+
+    rows = []
+    with os.scandir(root) as it:
+        for e in it:
+            if e.is_dir(follow_symlinks=False):
+                rows.append({"name": e.name, "path": e.path, "ts": _created(e.path)})
+    rows.sort(key=lambda r: r["ts"], reverse=True)
+
+    keep: set[str] = set()
+    if per_strategy:
+        seen: dict[str, int] = {}
+        for r in rows:
+            s = _stem(r["name"])
+            if seen.get(s, 0) < keep_last:
+                keep.add(r["name"]); seen[s] = seen.get(s, 0) + 1
+    else:
+        keep = {r["name"] for r in rows[:keep_last]}
+    cutoff = datetime.now().timestamp() - older_than * 86400
+    cand = [r for r in rows if r["name"] not in keep and r["ts"] < cutoff]
+
+    total_mb = 0.0
+    for r in cand:
+        try:
+            for dp, _dn, fs in os.walk(r["path"]):
+                for f in fs:
+                    try:
+                        total_mb += os.path.getsize(os.path.join(dp, f)) / 1024 / 1024
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+
+    payload = {"root": root, "apply": apply_, "older_than_days": older_than,
+               "keep_last": keep_last, "per_strategy": per_strategy,
+               "runs_total": len(rows), "candidates": len(cand),
+               "reclaim_mb": round(total_mb, 1),
+               "top": [{"name": r["name"],
+                        "age_days": round((datetime.now().timestamp() - r["ts"]) / 86400, 1)}
+                       for r in cand[:20]]}
+    if not apply_:
+        _ok(cmd, payload, as_json)
+        if not as_json:
+            print(f"  （dry-run：未移动任何东西。执行加 --apply）")
+        return 0
+
+    # 归档根可覆盖（测试用临时目录；生产缺省 G 盘）—— 与 `ADATA_*` 家族同风格
+    _arch_root = os.environ.get("ADATA_ARCHIVE_ROOT") or r"G:\A-data_archive"
+    dest_root = os.path.join(_arch_root, f"回测runs_pruned_{datetime.now():%Y%m%d}")
+    os.makedirs(dest_root, exist_ok=True)
+    moved, failed = 0, []
+    for r in cand:
+        try:
+            shutil.move(r["path"], os.path.join(dest_root, r["name"]))
+            moved += 1
+        except Exception as e:                                   # noqa: BLE001
+            failed.append(f"{r['name']}: {type(e).__name__}: {e}")
+    payload.update(moved=moved, failed=failed[:10], archive=dest_root)
+    _ok(cmd, payload, as_json)
+    return 0 if not failed else 1
+
+
 def _runs(args: list[str], cmd: str, as_json: bool) -> int:
     """runs 命令组：list（产物区检索；命名与落盘正本见 apps/strategy/reports.py）。
 
@@ -1733,8 +1977,10 @@ def _runs(args: list[str], cmd: str, as_json: bool) -> int:
     并加 `--file <子串>` 按源文件筛（`--json` 里可直接读）。动机：变体沿用 `CONFIG.name`
     时会与基线**共用同一个产物目录**，只能靠源文件字段分辨"这条 run 是哪个文件跑的"。
     """
+    if args and args[0] == "prune":
+        return _runs_prune(args[1:], "runs prune", as_json)
     if not args or args[0] != "list":
-        raise BadArgs("runs 缺少子命令（list）")
+        raise BadArgs("runs 缺少子命令（list | prune）")
     name, root, want_file = "", "", ""
     i = 1
     while i < len(args):

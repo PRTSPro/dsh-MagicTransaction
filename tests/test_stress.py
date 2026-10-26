@@ -152,6 +152,23 @@ def main() -> int:
             ok("stress.json 可解析且含 base_fees_source",
                js["base_fees_source"] and len(js["rows"]) == 7, list(js)[:6])
 
+            # ---- DEF-20261023-08 ②：stress 产物必须能反查源（策略文件 + 被重放的 run）----
+            # stress 自己写产物、不走 `_emit_report`，所以 backtest 那三件溯源字段
+            # 在这一类 run 上原先**一个都没有**。压力测试的"源"有两个，两个都必须在产物里。
+            _tr = js.get("trace") or {}
+            ok("stress.json 有 strategy_file（绝对路径）",
+               os.path.isabs(str(_tr.get("strategy_file") or ""))
+               and _tr["strategy_file"].endswith(".py"), _tr.get("strategy_file"))
+            ok("stress.json 有 artifact_dir（= 本批产物目录）",
+               os.path.abspath(str(_tr.get("artifact_dir") or "")) == os.path.abspath(out),
+               (_tr.get("artifact_dir"), out))
+            ok("stress.json 有 source_run（被重放的那个 run 目录）",
+               os.path.abspath(str(_tr.get("source_run") or "")) == os.path.abspath(d),
+               (_tr.get("source_run"), d))
+            ok("stress.json 有 strategy_name_mismatch（布尔）",
+               isinstance(_tr.get("strategy_name_mismatch"), bool),
+               _tr.get("strategy_name_mismatch"))
+
             # only / customs
             calls["n"] = 0
             r2 = S.stress(d, only=["base", "worst"], out_root=out + "_2")

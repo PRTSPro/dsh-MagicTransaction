@@ -499,24 +499,133 @@ def _derived_cols() -> None:
     finally:
         con.close()
 
-    # ---- 5c.6 关开关：列契约 + 冻结 sha256（既有 run 逐位不变）----
-    off = TMP / "dcols_off"
-    b1, m1 = materialize_bars_crypto(
-        _Strat(period=["20250101", "20251001"], universe=["crypto:BTCUSDT,ETHUSDT"]),
-        off, freq="1d")
-    b2, m2 = materialize_bars_crypto(
-        _Strat(period=["20250101", "20251001"], universe=["crypto:BTCUSDT,ETHUSDT"],
-               crypto_columns=[]), off, freq="1d")
+    # ---- 5c.6 关开关：列契约 + **合成夹具上的**冻结基线（既有 run 逐位不变）----
+    #
+    # 🔴 2026-10-26（缺陷单 DEF-20261026-03）：本节原先直接对**真库**（ducklake_crypto）
+    #    装配并断言 parquet 的 sha256 == 2026-10-16 冻的那一版，结果 10-24 起持续红。
+    #    定性（证据 → `工作区\缺陷单清理_20261026\strategy-py\`）：
+    #      · 用 `git archive eea944e`（10-16 的**旧代码**）跑**当前数据** ⇒ sha 与现行代码
+    #        **逐位相同**（都是 b60a5dc0…）⇒ **代码侧没变**（10-23 提交"预热前伸"的承诺成立）；
+    #      · 10-16 那个基线值是「旧代码 + 10-16 数据」的产物 ⇒ 差异只能来自**数据侧推进**；
+    #      · `ducklake_crypto` 不进备份、catalog 快照只留到 10-25 ⇒ 10-16 的数据快照**已不可得**，
+    #        那条断言**永远无法再复现**，结局只能是一直红、或被"为了绿而删掉"（后者才是真损失）。
+    #    ⇒ 按缺陷单 §5.3 的建议换成**合成夹具**：输入确定 ⇒ 判据只对"代码改了产物"变红，
+    #      不再随生产数据漂移。判据强度不降：
+    #        ① 开关开/关两个产物的 sha256 必须相等（原有判据，保留）；
+    #        ② 合成夹具产物的**内容 digest** == 冻结值（含列序/行序/值）；
+    #        ③ 负对照1：价格改 1bp ⇒ digest 必变（证明它是内容哈希，不是常量）；
+    #        ④ 负对照2：列序反转 ⇒ digest 必变（对上验收判据"改一处 SQL 列序 ⇒ 必须判红"）。
+    #    生产数据上的"既有 run 逐位不变"由**产物自带的 `bars_sha256` + 重放对拍**守
+    #    （那才是它该在的地方）；本条只管代码。
+    import hashlib
+    import shutil
+    import tempfile
+
+    import pandas as pd
     import pyarrow.parquet as pq
-    ok("关开关：列 = 原 15 列（无派生列）",
-       pq.read_schema(b1).names == ["ts_code", "time", "d8", "open", "high", "low", "close",
-                                    "raw_open", "raw_high", "raw_low", "raw_close", "close_raw",
-                                    "adj_factor", "vol", "amount"], pq.read_schema(b1).names)
-    ok("关开关：meta 无 extra_cols（不新增键）", "extra_cols" not in m1, sorted(m1))
-    # 冻结基线（2026-10-16 实测值）：**改到旧分支的 SQL/列序/行序 ⇒ 这条必红**
-    ok("🔴 关开关：产物 sha256 == 冻结基线（既有 run 逐位不变）",
-       m1["sha256"] == "93ce4aaee481861497cc6030a51691351f838c378fcdf05d32ce10dff46f4fa5"
-       and m2["sha256"] == m1["sha256"], (m1["sha256"], m2["sha256"]))
+
+    import strategy.dblink as _dblink
+
+    #: 合成夹具的**冻结内容摘要**（2026-10-26 首次冻结；改装配 SQL/列序/行序 ⇒ 必红）
+    FROZEN_DIGEST = "659bce58e8c674617d60c4535bf9a7d1a916440998c060e242a3a018d747d7a5"
+
+    def _digest(path) -> str:
+        df = pd.read_parquet(path)
+        csv = df.to_csv(index=False, float_format="%.12g", lineterminator="\n")
+        return hashlib.sha256(csv.encode("utf-8")).hexdigest()
+
+    def _mk_lake(root: Path, price_scale: float = 1.0):
+        """确定性合成 crypto lake：2 只 × 60 根 1d（价格是等比序列，与真库无关）。"""
+        import duckdb
+        import lakedb
+        root.mkdir(parents=True, exist_ok=True)
+        cat, dat = root / "catalog.db", root / "data"
+        if cat.exists():
+            cat.unlink()
+        if dat.exists():
+            shutil.rmtree(dat)
+        rows = []
+        for k, sym in enumerate(("BTCUSDT", "ETHUSDT")):
+            px = (100.0 if k == 0 else 10.0) * price_scale
+            for i in range(60):
+                px *= 1.0 + 0.003 * (1 if i % 2 == 0 else -1)
+                ts = pd.Timestamp("2025-12-10") + pd.Timedelta(days=i)
+                rows.append((sym, "1d", ts.strftime("%Y-%m-%d 00:00:00"),
+                             px, px * 1.01, px * 0.99, px,
+                             1000.0, px * 1000.0, 10, 400.0, px * 400.0, "synthetic"))
+        con = duckdb.connect()
+        try:
+            lakedb.lake_attach(con, "crypto", ro=False, create=True,
+                               catalog_override=cat, data_override=dat)
+            con.execute(
+                "CREATE TABLE IF NOT EXISTS kline (symbol VARCHAR, freq VARCHAR, ts TIMESTAMP,"
+                " open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, volume DOUBLE,"
+                " quote_volume DOUBLE, trades BIGINT, taker_buy_volume DOUBLE,"
+                " taker_buy_quote_volume DOUBLE, source VARCHAR)")
+            df = pd.DataFrame(rows, columns=[
+                "symbol", "freq", "ts", "open", "high", "low", "close", "volume",
+                "quote_volume", "trades", "taker_buy_volume", "taker_buy_quote_volume", "source"])
+            con.register("_df", df)
+            try:
+                con.execute("INSERT INTO kline SELECT * FROM _df")
+            finally:
+                con.unregister("_df")
+        finally:
+            con.close()
+        return cat, dat
+
+    def _patch_attach(cat: Path, dat: Path):
+        real = _dblink.attach_crypto
+
+        def _fake(con, alias: str = "crypto", use: bool = False):
+            import lakedb
+            if not _dblink._attached(con, alias):
+                lakedb.lake_attach(con, "crypto", alias=alias, ro=True,
+                                   catalog_override=cat, data_override=dat)
+            if use:
+                con.execute(f"USE {alias}")
+            return alias
+
+        _dblink.attach_crypto = _fake
+        return real
+
+    syn_root = Path(tempfile.mkdtemp(prefix="_adata_dcols_"))
+    cat, dat = _mk_lake(syn_root / "lake")
+    _real_attach = _patch_attach(cat, dat)
+    try:
+        off = syn_root / "dcols_off"
+        _syn = dict(period=["20260101", "20260120"],
+                    universe=["crypto:BTCUSDT,ETHUSDT"])
+        b1, m1 = materialize_bars_crypto(_Strat(**_syn), off, freq="1d")
+        b2, m2 = materialize_bars_crypto(_Strat(**_syn, crypto_columns=[]), off, freq="1d")
+        ok("关开关：列 = 原 15 列（无派生列）",
+           pq.read_schema(b1).names == ["ts_code", "time", "d8", "open", "high", "low", "close",
+                                        "raw_open", "raw_high", "raw_low", "raw_close", "close_raw",
+                                        "adj_factor", "vol", "amount"], pq.read_schema(b1).names)
+        ok("关开关：meta 无 extra_cols（不新增键）", "extra_cols" not in m1, sorted(m1))
+        ok("🔴 关开关：产物 sha256 与开关打开时逐位相同（既有 run 逐位不变）",
+           m2["sha256"] == m1["sha256"], (m1["sha256"], m2["sha256"]))
+        _d = _digest(b1)
+        ok("🔴 关开关：产物**内容** digest == 冻结基线（合成夹具 ⇒ 不随生产数据漂移）",
+           _d == FROZEN_DIGEST, _d)
+        # 负对照1：改一个价格 ⇒ digest 必变（它不是常量）
+        cat2, dat2 = _mk_lake(syn_root / "lake_pert", price_scale=1.0001)
+        # ⚠️ `_patch_attach` 会**返回原函数**（供 finally 还原）⇒ 这里**不能**把返回值赋回
+        #    `_dblink.attach_crypto`（那等于把刚打的新补丁立刻覆盖成旧补丁 —— 实测踩到：
+        #    两次跑出同一个 digest，负对照恒绿）。
+        _patch_attach(cat2, dat2)
+        b3, m3 = materialize_bars_crypto(_Strat(**_syn), syn_root / "dcols_pert", freq="1d")
+        ok("负对照1：价格改 1bp ⇒ digest 必变（判据不是常量）",
+           _digest(b3) != _d and m3["sha256"] != m1["sha256"], _digest(b3))
+        # 负对照2：列序倒过来 ⇒ digest 必变（= "改一处 SQL 列序 ⇒ 必红"）
+        _df = pd.read_parquet(b1)
+        _csv_rev = _df[_df.columns[::-1]].to_csv(
+            index=False, float_format="%.12g", lineterminator="\n")
+        ok("负对照2：列序反转 ⇒ digest 必变（digest 含列序）",
+           hashlib.sha256(_csv_rev.encode("utf-8")).hexdigest() != _d)
+    finally:
+        _dblink.attach_crypto = _real_attach
+        shutil.rmtree(syn_root, ignore_errors=True)
 
 
 def main() -> int:

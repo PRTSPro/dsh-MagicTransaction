@@ -54,6 +54,32 @@ PASS = FAIL = 0
 SKIP = 0        # 2026-10-21（D3）：依赖前一步的断言不可执行时**计数**（原为裸 `print('[SKIP] …')`
                 # ⇒ 汇总行看不见"有判据没跑"，与 test_d7_spill.py 同一口径）
 
+#: 正式产物区（`报告\回测`）—— 本套件**一个目录都不许往这里添**（DEF-20261023-08 ①）。
+#: 修复前：[3]/[6] 那几处只传了 `--out-dir`（临时）而**没传 `--report-root`** ⇒
+#: `reports.write_run_artifacts` 走缺省根，往真产物区写 `t_cli_managed` / `t_cli_sizing_ref`，
+#: 实测一次套件新增 16 个目录；而 `报告\回测` 正是"正式交付产物"的检索面 ⇒
+#: 任何"取最新 run"的脚本都可能取到测试产物，**读数错且方向随机**。
+PROD_ROOT = os.path.abspath(os.path.join(HERE, "..", "..", "..", "报告", "回测"))
+
+
+def _prod_dirs() -> set[str]:
+    """`报告\回测` 下的**递归目录相对路径**集合（不存在 ⇒ 空集，不报错）。
+
+    ⚠️ **必须递归**：只数一级目录是不够的 —— 首次污染已经建出 `t_cli_managed/` 之后，
+    后续每次跑都往**同一个一级目录**里新增 `<时刻>_<区间>_full/` 子目录 ⇒ 一级计数不变、
+    判据恒绿（实测：只用一级目录集时，把 4 处 `--report-root` 全去掉这条仍 PASS）。
+    递归集合能抓到每次新增的那个 run 目录。
+    """
+    out: set[str] = set()
+    try:
+        for root, dirs, _files in os.walk(PROD_ROOT):
+            rel = os.path.relpath(root, PROD_ROOT)
+            if rel != ".":
+                out.add(rel)
+    except OSError:
+        return out
+    return out
+
 
 def ok(desc: str, cond: bool, detail: object = '') -> None:
     global PASS, FAIL
@@ -88,6 +114,10 @@ def _env(out: str) -> dict:
 
 
 def main() -> int:
+    # DEF-20261023-08 ①：**跑前快照**真产物区的一级目录集；末尾比对 ⇒ 一处不漏地钉住
+    # "测试不许往 `报告\回测` 里添目录"（比逐个调用点加 `--report-root` 更抗回归：
+    # 以后新加一个忘记传参的用例，这条立刻红）。
+    _prod_before = _prod_dirs()
     print('[1] CLI 门面：参数校验 / 退出码 / envelope / help')
     rc, _ = run_cli(['backtest', '--json'])
     ok('缺 --strategy → rc=2', rc == 2, rc)
@@ -345,7 +375,11 @@ def main() -> int:
         print('[3] manage 两遍路径：管线自建 ind 快照（消灭调用侧 prep_ind）')
         out1 = os.path.join(root, 'w_auto')
         rc, out = run_cli(['backtest', '--strategy', MANAGED, '--start', '20260901',
-                           '--end', '20260930', '--out-dir', out1, '--json'])
+                           '--end', '20260930', '--out-dir', out1,
+                           # 🔴 DEF-20261023-08 ①：**必须**显式给 `--report-root`。
+                           # 只传 `--out-dir`（临时）时，产物落盘走 `reports` 的缺省根
+                           # = 真产物区 `报告\回测\t_cli_managed\` ⇒ 污染正式交付检索面。
+                           '--report-root', os.path.join(root, 'rep_auto'), '--json'])
         ok('manage 策略不给 --ind 也能跑（ind 由管线自建）', rc == 0, out.strip()[-400:])
         if rc != 0:
             skip('[3]/[4] 依赖端到端，已跳过')
@@ -355,6 +389,7 @@ def main() -> int:
             d1 = _env(out).get('data') or {}
             rc2, out2 = run_cli(['backtest', '--strategy', MANAGED, '--start', '20260901',
                                  '--end', '20260930', '--out-dir', os.path.join(root, 'w_explicit'),
+                                 '--report-root', os.path.join(root, 'rep_explicit'),
                                  '--ind', ind_auto, '--json'])
             ok('显式 --ind 同样 rc=0', rc2 == 0, out2.strip()[-300:])
             d2 = _env(out2).get('data') or {}
@@ -397,6 +432,7 @@ def main() -> int:
         SR = os.path.join(HERE, 'fixtures', 't_cli_sizing_ref.py')
         rc, out = run_cli(['backtest', '--strategy', SR, '--start', '20260901', '--end', '20260930',
                            '--out-dir', os.path.join(root2, 'w_sr'),
+                           '--report-root', os.path.join(root2, 'rep_sr'),
                            '--sizing-ref-rounds', '2', '--json'])
         ok('声明 sizing_ref 的策略可跑（rc=0）', rc == 0, out.strip()[-300:])
         if rc == 0:
@@ -415,6 +451,7 @@ def main() -> int:
                bool(rj.get('sizing_ref')), list(rj.keys())[:6])
         rc, out = run_cli(['backtest', '--strategy', SR, '--start', '20260901', '--end', '20260930',
                            '--out-dir', os.path.join(root2, 'w_sr1'),
+                           '--report-root', os.path.join(root2, 'rep_sr1'),
                            '--sizing-ref-rounds', '1', '--json'])
         ok('--sizing-ref-rounds 1 ⇒ 机制完全不介入（无 sizing_ref，既有 run 逐位不变）',
            rc == 0 and (_env(out).get('data') or {}).get('sizing_ref') is None, out.strip()[-200:])
@@ -818,6 +855,14 @@ def main() -> int:
            and (m3.get('perf') or {}).get('total_return') != (m1.get('perf') or {}).get('total_return'),
            f'frac={s3}｜bysym={(m3.get("perf") or {}).get("total_return")}｜'
            f'const={(m1.get("perf") or {}).get("total_return")}｜bits={b3}')
+
+    # ---- DEF-20261023-08 ①：本套件跑完，正式产物区**一个目录都不许多** ----
+    _prod_after = _prod_dirs()
+    _added = sorted(_prod_after - _prod_before)
+    ok('🔴 产物区未被污染：跑完 `报告\\回测` **递归目录集**不变'
+       '（负例：去掉任一处 --report-root ⇒ 这里必红）',
+       not _added, f'新增 {len(_added)} 个目录：{_added[:6]}'
+                   f'（产物区 {PROD_ROOT}）')
 
     print(f'\n结果：PASS={PASS} FAIL={FAIL} SKIP={SKIP}')
     return 1 if FAIL else 0

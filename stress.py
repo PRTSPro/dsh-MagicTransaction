@@ -164,6 +164,9 @@ def stress(run_dir: str, *, strategy: str = "", only: list[str] | None = None,
 
     strat = resolve_strategy(str(meta.get("strategy") or ""), strategy)
     name = os.path.splitext(os.path.basename(strat))[0]
+    #: 溯源身份（与 backtest 的 run.json 同源函数）—— 落进 stress.json（DEF-20261023-08 ②）
+    from .pipeline import _trace_identity
+    trace = _trace_identity(strat, name)
     batch = datetime.now().strftime("%Y%m%d_%H%M%S")
     out_root = out_root or os.path.join(DEFAULT_ROOT, name, "_stress", batch)
 
@@ -211,6 +214,13 @@ def stress(run_dir: str, *, strategy: str = "", only: list[str] | None = None,
         "base_fees": base_fees, "base_fees_source": meta["_fees_source"],
         "rows": rows, "verdict": verdict, "seconds": seconds, "out_root": out_root,
         "params_source": "run.json 的 params（逐字重放）",
+        # 🔴 溯源字段（DEF-20261023-08 ②）：stress 自己写产物、不走 `_emit_report`，
+        # 所以 backtest 那三件（`strategy_file`/`strategy_name`/`strategy_name_mismatch`）
+        # 在这一类 run 上**原先不存在**。取值与 backtest **同源**（`pipeline._trace_identity`），
+        # 外加 `artifact_dir`（本批产物目录）+ `source_run`（被重放的那个 run 目录）——
+        # 压力测试的"源"有两个（策略文件 + 被重放的 run），两个都得在产物里。
+        "trace": {**trace, "artifact_dir": os.path.abspath(out_root),
+                  "source_run": os.path.abspath(run_dir)},
     }
     payload["artifacts"] = _write(out_root, payload)
     return payload

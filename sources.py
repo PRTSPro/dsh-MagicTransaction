@@ -2135,6 +2135,25 @@ class DomainSpec:
     #: **本域的缺省 spec**：调用侧完全没声明数据源时要用的源名（A 股 = `"lake"`）。
     #: None = 本域**没有**缺省源（必须显式声明才可能落到本域）—— 只有缺省域该有值。
     spec_default: str | None = None
+    # ---------------- 能力守卫（DEF-20261026-11，2026-10-26）----------------
+    # 为什么要有这四项：修前 `pipeline.py` 用 **4 处 `_rd.key != "crypto"` / `not in (...)`**
+    # 判断"这个域支不支持某个 opt-in 能力"。那是**域知识写在函数体里**：加一个域要改函数、
+    # 而且判据（`check_dispatch_single_source.py`）当时只认 `market|mkt` 变量，对 `_rd.key`
+    # **完全盲**（报绿但没守住）。现在改成表字段：**能/不能由声明说**，守卫只读表。
+    #: 是否支持 `exclude_symbols`（标的排除）。**加密 True**：符号在装配层
+    #: （`materialize_bars_crypto`）剔除；其余域 False ⇒ 声明即 fail-closed（不静默忽略）。
+    supports_exclude_symbols: bool = False
+    #: 是否吃**杠杆/强平口径加固**的 9 个键（`notional_lev` / `liq_*` / `leverage_brackets` /
+    #: `symbol_filters` / `violent_bar_threshold` …）。**只有加密 True**（逐标的档位与保险清算费
+    #: 是加密引擎的语义）；异域声明 ⇒ fail-closed。
+    supports_leverage_keys: bool = False
+    #: 是否支持**日频目标权重再平衡**（`weight_rebalance` + `rebalance_tol`，引擎
+    #: `--weight-rebalance`）。**只有加密 True**（A 股/期货/ETF 尚未实现 ⇒ 声明即拒跑）。
+    supports_weight_rebalance: bool = False
+    #: 是否支持 **P3 段间编排**（`account_loop`：续跑快照 + 分段拼接）。
+    #: **A 股/ETF True** —— 续跑快照是 `Pf` 格式；加密/期货的账本（PfCrypto/PfFut）是独立实现
+    #: ⇒ 快照不通用，声明即拒跑。
+    supports_account_loop: bool = False
     #: **本域 bars 装配读哪个 lake**（`lakedb.LAKES` 的键；None = 不读 lake）。
     #: 用途（2026-10-22，缺陷单 DEF-20261022-08）：装配前后各取一次该 lake 的
     #: `ducklake_snapshot.max(snapshot_id)` ⇒ 若跑动期间有提交落地，产物记
@@ -2174,6 +2193,12 @@ DOMAINS: dict[str, DomainSpec] = {
         trial_entry_by_note=False,
         spec_default="lake",                  # 调用侧没声明 bars 时的缺省源（唯一有缺省源的域）
         lake="biz",                           # 装配读 ducklake（业务层 A 股）
+        # 能力守卫（DEF-20261026-11）：无标的排除 / 无杠杆档位 / 无日频再平衡；
+        # **有**段间编排（account_loop 的续跑快照是 Pf 格式 = A 股账本）。
+        supports_exclude_symbols=False,
+        supports_leverage_keys=False,
+        supports_weight_rebalance=False,
+        supports_account_loop=True,
         manage_ref="managed:run_manage",
         note="业务层 day_adj × raw_adj_factor 双视图（后复权信号 / 原始价撮合）；池 + fin_sql + 指标 + 除权除息会计",
     ),
@@ -2205,6 +2230,12 @@ DOMAINS: dict[str, DomainSpec] = {
                                     '标的用 CONFIG.crypto_symbols 显式声明'),
         anchor_pl_keys=("crypto_anchor",),    # 锚点式 manage（只有加密轨迹有这一个键）
         manage_state_mode_applies=False,      # 加密用 crypto_anchor，不看 manage_state_mode
+        # 能力守卫（DEF-20261026-11）：加密是**唯一**支持这四项的域（符号排除 / 杠杆与强平
+        # 口径 9 键 / 日频目标权重再平衡）；段间编排不支持（续跑快照是 PfCrypto，与 A 股 Pf 不通用）。
+        supports_exclude_symbols=True,
+        supports_leverage_keys=True,
+        supports_weight_rebalance=True,
+        supports_account_loop=False,
         manage_ref="managed_crypto:run_manage_crypto",
         lake="crypto",                        # 装配读 ducklake_crypto（输入并发写探测用）
         note="crypto.kline 快照；恒等双视图（adj_factor=1.0）；资金费/杠杆/清算；双向目标方向协议",
@@ -2232,6 +2263,12 @@ DOMAINS: dict[str, DomainSpec] = {
         trial_entry_by_note=False,            # ⚠️ 既有行为就是 buy 分支（见字段注释）
         supports_defer_max=False,             # A 股专属旗标（期货无涨跌停/停牌推迟概念）
         anchor_pl_keys=("fut_anchor", "crypto_anchor"),   # 既有写法认两个键
+        # 能力守卫（DEF-20261026-11）：期货**四项都不支持**（无符号排除 / 无杠杆档位 /
+        # 无日频再平衡 / 无段间编排 —— 续跑快照是 PfFut，与 A 股 Pf 不通用）。
+        supports_exclude_symbols=False,
+        supports_leverage_keys=False,
+        supports_weight_rebalance=False,
+        supports_account_loop=False,
         manage_ref="managed_fut:run_manage_fut",
         lake="fut",                           # 装配读 ducklake_fut（输入并发写探测用）
         note="ducklake_fut；bars 带 trading_day + in_universe + 独立 specs.parquet；整手/保证金/三档手续费/换月",
@@ -2255,6 +2292,12 @@ DOMAINS: dict[str, DomainSpec] = {
         ind_snapshot=True,                    # 走 materialize_ind_lake（fin_sql = etf_ind.sql）
         ca_events=FACT_ROOT / "etf" / "etf_ca.parquet",   # 未挂时 8 只组合 10.7 年少算约 130pct
         trial_entry_by_note=False,
+        # 能力守卫（DEF-20261026-11）：ETF 与 A 股同源（同一引擎/manage）⇒ 同样**支持**
+        # 段间编排；排除/杠杆/再平衡三项与 A 股一样不支持。
+        supports_exclude_symbols=False,
+        supports_leverage_keys=False,
+        supports_weight_rebalance=False,
+        supports_account_loop=True,
         manage_ref="managed:run_manage",
         lake=None,                            # ETF 走事实层 parquet（D:\A-datafact\etf），无 lake 可探
         note="parquet_v2/etf 双视图（CHESHI 迁移 + 腾讯日更）；仅支持 freq=day；逐日成分 in_universe",
@@ -2269,6 +2312,12 @@ DOMAINS: dict[str, DomainSpec] = {
         day_offset_s=15 * 3600,
         retired_msg=KLINE_RETIRED_MSG,
         retired_intraday_msg=INTRADAY_KLINE_RETIRED_MSG,
+        # 能力守卫（DEF-20261026-11）：退役域四项一律 False —— 判定保留、入口 fail-fast，
+        # 走到能力守卫之前的 `retired_msg` 已经拒跑了；这里写死只为"每个域都显式声明"。
+        supports_exclude_symbols=False,
+        supports_leverage_keys=False,
+        supports_weight_rebalance=False,
+        supports_account_loop=False,
         note="冻结库 ducklake_bt 已退役（2026-09-29）：判定函数保留，入口一律 bad_args fail-fast",
     ),
 }

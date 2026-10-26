@@ -218,10 +218,55 @@ class CryptoManageCtx:
 
     # ---------- 只读视图 ----------
 
+    #: 🔴 **性能热点（DEF-20261023-04，2026-10-26 实测定位）**：`held` / `pos()` 修前
+    #: **每次调用**都对 `self._held`（一个事件的持仓表，实盘 run 上 ~102 行）做
+    #: `["symbol"].astype(str) == symbol` 过滤 —— 单次 **~1.8 ms**；而 manage 的写法是
+    #: `for sym in ctx.held: ctx.pos(sym)` ⇒ 调用次数 = **持仓数 × 事件数**。
+    #: 实测（`crypto_funding_xs` 带 `stop_pct=0.08` 的 IS run，状态三件套 65,201 行 /
+    #: 1,535 事件）：`pos()` 被调 **178,940 次**、合计 **319 s**，占 manage 段 99%
+    #: （同一状态、`stop_pct=0` 的 run 只花 **0.47 s** —— 差别只在"有没有 has 判断"）。
+    #: ⇒ 事件级**预索引一次**（每事件 ≤102 条，~1 ms），`pos()` 退化为字典查表。
+    #: ⚠️ 语义必须逐位不变：返回**新的 dict**（策略可能就地改它），键与类型与修前一致。
+    def _pos_index(self) -> dict[str, dict[str, Any]]:
+        """本事件的持仓索引 `{symbol: 行 dict}`（惰性构建一次，之后 O(1) 查）。"""
+        idx = self.__dict__.get("_pos_idx")
+        if idx is not None:
+            return idx
+        idx = {}
+        df = self._held
+        if df is not None and len(df):
+            syms = df["symbol"].astype(str).tolist()
+            # `itertuples` 比逐行 `.loc` 快一个量级；字段与 `pos()` 的返回键一一对应
+            for sym, size, direc, ep, et, mp, un, lev, mg in zip(
+                    syms, df["size"].tolist(), df["direction"].tolist(),
+                    df["entry_price"].tolist(), df["entry_time"].tolist(),
+                    df["mark_price"].tolist(), df["unrealized"].tolist(),
+                    df["leverage"].tolist(), df["margin"].tolist()):
+                if sym in idx:                     # 同标的多行（历史脏数据）⇒ 取第一行，与修前一致
+                    continue
+                idx[sym] = {
+                    "symbol": sym,
+                    "size": float(size),
+                    "direction": str(direc),
+                    "entry_price": float(ep),
+                    "entry_time": str(et),
+                    "mark_price": float(mp),
+                    "unrealized": float(un),
+                    "leverage": float(lev),
+                    "margin": float(mg),
+                }
+        self.__dict__["_pos_idx"] = idx
+        self.__dict__["_held_syms"] = sorted(idx)
+        return idx
+
     @property
     def held(self) -> list[str]:
-        """当前持有标的（symbol 列表）。"""
-        return sorted(self._held["symbol"].astype(str).tolist())
+        """当前持有标的（symbol 列表，升序）。
+
+        ⚠️ 与 `pos()` 共用同一份事件级索引（修前每次都重建 + 排序，实测 0.28 ms/次）。
+        """
+        self._pos_index()
+        return list(self.__dict__["_held_syms"])
 
     def pos(self, symbol: str) -> dict[str, Any] | None:
         """单个持仓明细；未持有返回 None。
@@ -230,21 +275,9 @@ class CryptoManageCtx:
         （与引擎账本同公式 `direction × size × (mark − entry)`）。
         ⚠️ 止损/止盈判定**必须带 `direction`**：多头亏在价跌、空头亏在价涨。
         """
-        r = self._held.loc[self._held["symbol"].astype(str) == symbol]
-        if r.empty:
-            return None
-        r = r.iloc[0]
-        return {
-            "symbol": symbol,
-            "size": float(r["size"]),
-            "direction": str(r["direction"]),
-            "entry_price": float(r["entry_price"]),
-            "entry_time": str(r["entry_time"]),
-            "mark_price": float(r["mark_price"]),
-            "unrealized": float(r["unrealized"]),
-            "leverage": float(r["leverage"]),
-            "margin": float(r["margin"]),
-        }
+        d = self._pos_index().get(str(symbol))
+        # 🔴 必须返回**拷贝**：修前每次都是新建 dict，策略里就地改返回值不会串到下一个事件
+        return None if d is None else dict(d)
 
     def positions(self) -> pd.DataFrame:
         """当前持仓表（加密列，见 `REQUIRED_COLS`）。"""

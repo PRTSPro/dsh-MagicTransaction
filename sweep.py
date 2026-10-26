@@ -39,6 +39,19 @@ from typing import Any
 
 from .errors import BadArgs, Rejected, StrategyError   # Rejected：业务拒绝（rc=1，如全体组合失败）
 
+
+def _trace(strategy_path: str, strategy_name: str) -> dict[str, Any]:
+    """溯源身份（**与 backtest 的 run.json 同源**：`pipeline._trace_identity`）。
+
+    DEF-20261023-08 ②：sweep / stress 自己写产物、不走 `_emit_report` 的溯源回填
+    ⇒ 那三个字段（`strategy_file` / `strategy_name` / `strategy_name_mismatch`）
+    在这一类 run 上**根本不存在**，事后无法从产物反查源策略文件。
+    延迟 import：`pipeline` 会回来 import `sweep`（模块级 import 会成环）。
+    """
+    from .pipeline import _trace_identity
+    return _trace_identity(strategy_path, strategy_name)
+
+
 DEFAULT_METRIC = "window_sharpe"
 # 可选排序指标（metric → 取值路径说明，全部来自单组回测的返回值）
 METRICS = {
@@ -530,6 +543,11 @@ def _write_group_metrics(out_dir: str, *, sample: dict, period: dict, res: dict,
         "perf": res.get("perf"),
         "metrics": metrics,
         "effective_params": res.get("effective_params"),
+        # 🔴 溯源（DEF-20261023-08 ②）：单组产物同样要能反查到源策略文件与所在目录
+        # （整批目录 + 单组目录都记：前者是交付物落点，后者是这份 metrics 自己的落点）。
+        **{k: v for k, v in _trace(str(strategy), os.path.splitext(os.path.basename(strategy))[0])
+           .items() if k != "strategy_name"},
+        "artifact_dir": os.path.abspath(str(out_dir)),
     }
     p = Path(out_dir) / "metrics.json"
     # 自己建目录：产物是**本模块**的东西，不该依赖管线是否已建 out_dir
@@ -744,6 +762,15 @@ def _write_artifacts(out_root: str, payload: dict[str, Any]) -> dict[str, str]:
         "combos_total": payload.get("combos_total"),
         "grid_scanned": payload.get("grid_scanned"),
         "strategy": payload["plan"]["strategy"], "batch": payload["batch"],
+        # 🔴 溯源字段（DEF-20261023-08 ②）：sweep **不走** `_emit_report` 的溯源回填，所以
+        # backtest 那三件（`strategy_file` / `strategy_name_mismatch` / `artifact_dir`）
+        # 原先在这一类 run 上**断链**（"从 metrics 反查源文件"查不到）。
+        # 这里显式带上同名字段，取值走**同一个函数** `pipeline._trace_identity`
+        # （避免两套口径）：
+        #   · `strategy_file` = 源策略文件**绝对路径**（不是 basename ⇒ 变体可区分）；
+        #   · `artifact_dir`  = 本批产物目录（这份 recommended.json 自己就在里面）；
+        #   · `strategy_name_mismatch` = CONFIG.name 与文件名 stem 是否漂移。
+        **payload["trace"],
         # 生效数据源（DEF-20261022-06）：按这份 recommended.json 复现时必须知道该用哪个 bars，
         # 以及它是**显式给的**还是从策略 CONFIG 继承来的（`bars_source`）。
         "bars": payload.get("bars"), "bars_source": payload.get("bars_source"),
@@ -906,6 +933,12 @@ def sweep(spec_path: str, *, limit: int | None = None, dry_run: bool = False,
         "e1": e1,
         "seconds": round(time.time() - t_all, 2),
         "out_root": out_root,
+        # 🔴 溯源字段（DEF-20261023-08 ②）：与 `recommended.json` / backtest 的 run.json
+        # **同名同源**（`pipeline._trace_identity`），外加 `artifact_dir`。
+        # 为什么 sweep 也要有：sweep 自己调 `write_run_artifacts` 的老口径早废了（现在每组
+        # `report_root=None`、整批一批目录），于是"从产物反查源策略文件"在这类 run 上断链。
+        "trace": {**_trace(str(spec["strategy"]), plan["strategy_name"]),
+                  "artifact_dir": os.path.abspath(out_root)},
     }
     payload["artifacts"] = _write_artifacts(out_root, payload)
     return payload

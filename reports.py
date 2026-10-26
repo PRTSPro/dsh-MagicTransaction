@@ -18,6 +18,14 @@
                             + 指数收盘归一（指数日线库 ducklake_idx，2026-09-29 由
                             index.duckdb 迁入，旧库留作回滚；缺省沪深300；价格指数不含分红），
                             文件头注明）
+                            🔴 **列语义（DEF-20261025-05）**：`equal_weight`（无指数库时列名
+                            沿用历史兼容名 `return`）是**「区间首日归一的累计收益」**
+                            = 该行同池等权净值 − 1，**不是逐行收益、不可连乘**
+                            （`(1+列).cumprod()` 会算出 inf / 51 万倍这种假数）。
+                            画图/比较直接用该列；算日收益先还原成净值再两两相除
+                            （`diagnose.residual` / `verify` 已按此还原）。
+                            文件头第 1 行即写明该语义（判据钉在
+                            `工作区\\缺陷单清理_20261026\\bench-fix\\判据_基准口径.py`）。
     performance.png         绩效曲线图（策略 vs 基准，区间首日归一；matplotlib 缺失则跳过）
     decisions_final.parquet 决策序列（复核核心；含 qty/frac/note）
     state/                  试跑/终跑状态三件套（manage 审计：trades/positions/equity）
@@ -198,7 +206,8 @@ def _benchmark_curve(bars_path: str, start: str, end: str) -> tuple[list[tuple[s
     return [(r[0][:10], round(float(r[1]), 6)) for r in rows], basis
 
 
-def _benchmark_daily_ew(bars_path: str, start: str, end: str) -> tuple[float | None, str]:
+def _benchmark_daily_ew(bars_path: str, start: str, end: str,
+                        gran: dict | None = None) -> tuple[float | None, str]:
     """**第二基准**：当日成分的**日度等权再平衡**（2026-10-11 新增；与 buy&hold 并列，不是替代）。
 
     为什么需要（本轮两次踩到）：`_benchmark_curve` 的 buy&hold 口径是"窗口内**首次成为成员时**
@@ -257,7 +266,307 @@ def _benchmark_daily_ew(bars_path: str, start: str, end: str) -> tuple[float | N
         con.close()
     basis = ("当日成分日度等权再平衡（逐日成分 in_universe）" if daily
              else "当日成分日度等权再平衡（bars 全量/并集）")
+    # 🔴 DEF-20261023-09（2026-10-26）：**本函数的 lag/GROUP BY 走的是 bar 粒度**，
+    #    所以"日度"这三个字只在**日线 bars** 上成立。分钟级 bars 上它等价于
+    #    「逐 bar 横截面等权再平衡 × bars/日 次」（实测 5m：−35.48% vs 按日归并 −43.93%，
+    #    差 8.45pct）—— 文案必须随粒度变，否则消费方会把它当日度基准直接用。
+    #    **读数在本轮一个都没动**（换算法 = 历史结论不可比，须老板拍板）：
+    #    这里只改措辞 + 另给按日归并的新字段 `pool_equal_weight_daily_true`。
+    if _gran_of(gran, bars_path, start, end)["sub_daily"]:
+        _g = _gran_of(gran, bars_path, start, end)
+        basis = ("当日成分**逐 bar** 横截面等权再平衡（"
+                 + ("逐日成分 in_universe" if daily else "bars 全量/并集")
+                 + f"；bars 粒度≈{_g['bars_per_day']:g} 根/标的/日 ⇒ **非日度口径**，"
+                 "跨 run 不可与日度基准比较；日度口径见 pool_equal_weight_daily_true）")
     return (round(float(v[0]), 6) if v and v[0] is not None else None), basis
+
+
+#: 基准「可信度」标注的阈值（DEF-20261023-02，2026-10-26）。
+#:
+#: 🔴 **只标注、不改算**：基准是结论尺子（老板的三条数值线全靠它），换算法 ⇒ 历史结论不可比。
+#: 所以这里只回答两个原本无解的问题：① 曲线的一行是**几个**标的平均出来的？
+#: ② 有没有哪一行是**单只/少数标的**把整个等权值拉出来的？读数一行都不动。
+BENCH_MIN_SYMBOLS = 5          # 一行参与等权的有效标的数低于它 ⇒ 标「样本不足」
+BENCH_STEP_OUTLIER = 0.50      # 相邻两行净值换算出的**真实单行收益**超过它 ⇒ 标异常
+BENCH_OUTLIER_MAX = 20         # 明细最多列这么多行（报错是给人定位用的，不是把曲线再印一遍）
+
+
+def _bars_granularity(bars_path: str, start: str, end: str) -> dict:
+    """bars 的**粒度画像**（DEF-20261023-09）：这份 bars 是日线还是"日内多根"。
+
+    为什么需要：`_benchmark_daily_ew`（以及 `_benchmark_curve`）的 SQL 都是"按 `time` 分组"
+    —— 在日线 bars 上 `time` 就是"日"，在 5m/1m bars 上 `time` 是"分钟" ⇒ 同一个函数算出
+    两个**不同口径**的数，而字段名与文案都写"日度"。判据就是这里：**当日是否出现多种时刻**。
+
+    返回 `{'sub_daily', 'bars_per_day', 'days', 'codes', 'tods', 'rows'}`：
+      · `sub_daily`：窗口内 `HH:MM:SS` 去重数 > 1（日线 bars 恒为 1，A 股/加密/期货日线都是）；
+      · `bars_per_day`：**每标的**每个交易日的行数（= 行数 / 交易日数 / 标的数）——
+        日线 bars = 1，5m = 288，1m = 1440。文案里的"≈N 根/日"直接用它（不拿总行数糊人）。
+    """
+    import duckdb
+    start, end = _norm_iso(start), _norm_iso(end)
+    bp = bars_path.replace(chr(39), chr(39) * 2)
+    con = duckdb.connect(":memory:")
+    try:
+        r = con.execute(
+            f"""SELECT count(*), count(DISTINCT CAST(time AS DATE)),
+                       count(DISTINCT ts_code),
+                       count(DISTINCT substr(CAST(time AS VARCHAR), 12, 8))
+                FROM read_parquet('{bp}')
+                WHERE substr(CAST(time AS VARCHAR), 1, 10) >= '{start}'
+                  AND substr(CAST(time AS VARCHAR), 1, 10) <= '{end}'""").fetchone()
+    finally:
+        con.close()
+    n, days, codes, tods = (int(x or 0) for x in r)
+    _bpd = (n / days / codes) if (days and codes) else 0.0
+    return {"sub_daily": tods > 1, "bars_per_day": _bpd,
+            "days": days, "codes": codes, "tods": tods, "rows": n}
+
+
+def _gran_of(gran: dict | None, bars_path: str, start: str, end: str) -> dict:
+    """取粒度画像：调用方已算过就复用（一次 run 只查一次），否则现算（直调/测试路径）。"""
+    return gran if gran is not None else _bars_granularity(bars_path, start, end)
+
+
+def _benchmark_daily_ew_true(bars_path: str, start: str, end: str,
+                             gran: dict | None = None) -> tuple[float | None, str]:
+    """**按日归并**后的"当日成分日度等权再平衡"（DEF-20261023-09，2026-10-26 新增）。
+
+    与 `_benchmark_daily_ew` 的**唯一**差别：先按 `(ts_code, 自然日)` 归并取**当日末价**，
+    再在**日**粒度上做 `lag` / 横截面平均。所以：
+      · **日线 bars 上两者逐位相同**（每标的每日只有一行）—— 判据钉住（不许出现"修口径
+        把日线 run 也改了"的连坐）；
+      · **分钟级 bars 上不同**：旧实现是逐 bar 再平衡（一天 288 次），本函数才是承诺的"日度"。
+
+    ⚠️ 为什么**保留旧字段不动**：基准是结论尺子，换算法 = 历史 run 的读数变了（老板三条
+    数值线全靠它）。本轮只**新增**本字段 + 改文案，读数切换须老板拍板（缺陷单 §建议动作
+    给的就是"第三字段"这条兼容路径）。
+    """
+    import duckdb
+    start, end = _norm_iso(start), _norm_iso(end)
+    bp = bars_path.replace(chr(39), chr(39) * 2)
+    con = duckdb.connect(":memory:")
+    try:
+        cols = [r[0] for r in con.execute(
+            f"DESCRIBE SELECT * FROM read_parquet('{bp}')").fetchall()]
+        daily = "in_universe" in cols
+        # 成员条件同样**只能用在取 lag 之后**（同 `_benchmark_daily_ew` 的教训）：
+        # 日内若该列有抖动，按"当日曾经是成员"归并（bool_or）—— 成员是按日定义的量。
+        _uni_agg = "bool_or(in_universe) AS u" if daily else "TRUE AS u"
+        flt_d = "AND u" if daily else ""
+        v = con.execute(
+            f"""WITH x AS (
+                    SELECT ts_code, CAST(time AS DATE) d,
+                           arg_max(close, time) AS c,          -- 当日**末价**（日线 bars 上就=close）
+                           {_uni_agg}
+                    FROM read_parquet('{bp}')
+                    WHERE close IS NOT NULL
+                    GROUP BY 1, 2
+                ), y AS (
+                    SELECT ts_code, d, c, u,
+                           lag(c) OVER (PARTITION BY ts_code ORDER BY d) AS p
+                    FROM x
+                ), z AS (
+                    SELECT d, avg(c / nullif(p, 0) - 1.0) AS r
+                    FROM y WHERE p IS NOT NULL AND c IS NOT NULL {flt_d}
+                    GROUP BY 1
+                ), w AS (   -- 先按窗口过滤**再**累计（bars 可能带预热段；同 P0-1b 的教训）
+                    SELECT d, r FROM z
+                    WHERE d >= CAST('{start}' AS DATE) AND d <= CAST('{end}' AS DATE)
+                ), cm AS (
+                    SELECT d, exp(sum(ln(greatest(1.0 + r, 0.000001)))
+                                  OVER (ORDER BY d)) AS cum FROM w
+                )
+                -- 区间收益 = 曲线末值（不是峰值；2026-10-16 P0-1 的口径）
+                SELECT cum - 1.0 FROM cm ORDER BY d DESC LIMIT 1""").fetchone()
+    finally:
+        con.close()
+    _g = _gran_of(gran, bars_path, start, end)
+    _mem = "逐日成分 in_universe" if daily else "bars 全量/并集"
+    basis = (f"当日成分日度等权再平衡（**按日归并** bars：取当日末价；"
+             f"bars 粒度≈{_g['bars_per_day']:g} 根/标的/日；{_mem}）")
+    return (round(float(v[0]), 6) if v and v[0] is not None else None), basis
+
+
+def _benchmark_curve_quality(bars_path: str, start: str, end: str,
+                             rows: list) -> dict | None:
+    """基准曲线的**可信度标注**（DEF-20261023-02，2026-10-26）—— 只增字段，不动读数。
+
+    缺陷单的现象描述（"2024-03-13 单日 +100.86%、累计 51 万倍"）实测是**列语义误读**
+    （`return` 列是首日归一累计收益，见 DEF-20261025-05）：按净值换算后该 run 的真实单日
+    收益最大 **+49.15%**、全段连乘 **−17.65%**（= `metrics.benchmarks` 的末值），并不存在
+    "+100%/日"。但缺陷单指出的**信息缺口是真的**：曲线不告诉你"这一行是几个标的平均出来的"
+    ⇒ 池很小/标的缺失时单只主导**看不出来**。所以这里补的就是这件事：
+
+      · `n_symbols_*`：每行参与等权的**有效标的数**（`count(close)`，与曲线同窗口同成员过滤）
+        的 min / median / p10；
+      · `rows_below_threshold` / `single_symbol_rows`：样本不足（<`BENCH_MIN_SYMBOLS`）与
+        只有 1 只标的的行数 —— "同池标的极少"的直接判据；
+      · `outliers`：相邻两行净值换算出的**真实单行收益** |r| > `BENCH_STEP_OUTLIER` 的行，
+        附"该行所在自然日的标的数"与"贡献最大偏离的标的"（当日相对行均值偏离最大的那只）。
+        这是缺陷单"单日 |return| > 50% 告警 + 当日标的数与贡献最大的标的"的落地形态 ——
+        ⚠️ 阈值作用在**换算后的单行收益**上，不是作用在累计列上（否则每次累计过 100% 都误报）。
+        ⚠️ 归因是**按自然日**做的：分钟级曲线的一行没有单独的 time 可用（
+        `_benchmark_curve` 输出的键是 `YYYY-MM-DD`，一天 288 行），所以明细里的
+        `n_symbols` / `row_avg_cum` / `top_symbol_cum` 都是**当日**口径（日线曲线上两者等价）。
+
+    返回 `None`（rows 为空）或 dict；**任何失败都只体现在返回值的 `error` 键上**，
+    绝不阻断产物（这是诊断信息，不是判据）。
+    """
+    if not rows:
+        return None
+    import duckdb
+    start, end = _norm_iso(start), _norm_iso(end)
+    bp = bars_path.replace(chr(39), chr(39) * 2)
+    out: dict = {"rows": len(rows), "n_symbols_threshold": BENCH_MIN_SYMBOLS,
+                 "step_return_threshold": BENCH_STEP_OUTLIER}
+    # ⚠️ **不许把逐行标的数拉回 Python**：分钟级 run 的曲线动辄 70 万行（1m×长窗口可到千万行），
+    # 把 `(time, n)` 全量取回就是几百 MB~GB 的内存尖峰（红线 85%）。所以：
+    #   ① 样本数指标全在 **SQL 内聚合**（min/median/p10/计数），只回一行；
+    #   ② 单行收益的跳变在 Python 里用**已有的** `rows` 算（不新增数据）；
+    #   ③ 只对**被标记的少数行**再回查（n_symbols + 逐标的分位），其余一行不取。
+    try:
+        con = duckdb.connect(":memory:")
+        try:
+            cols = [r[0] for r in con.execute(
+                f"DESCRIBE SELECT * FROM read_parquet('{bp}')").fetchall()]
+            flt = "AND in_universe" if "in_universe" in cols else ""
+            per = (f"SELECT CAST(time AS VARCHAR) t, count(close) n "
+                   f"FROM read_parquet('{bp}') "
+                   f"WHERE substr(CAST(time AS VARCHAR), 1, 10) >= '{start}' "
+                   f"  AND substr(CAST(time AS VARCHAR), 1, 10) <= '{end}' {flt} "
+                   f"GROUP BY 1")
+            a = con.execute(
+                f"""WITH p AS ({per})
+                    SELECT count(*), min(n), median(n), quantile_cont(n, 0.10),
+                           count(*) FILTER (WHERE n < {BENCH_MIN_SYMBOLS}),
+                           count(*) FILTER (WHERE n = 1),
+                           count(*) FILTER (WHERE n IS NULL OR n = 0)
+                    FROM p""").fetchone()
+            out["rows_with_symbols"] = int(a[0] or 0)
+            out["n_symbols_min"] = int(a[1] or 0)
+            out["n_symbols_median"] = (float(a[2]) if a[2] is not None else None)
+            out["n_symbols_p10"] = (float(a[3]) if a[3] is not None else None)
+            out["rows_below_threshold"] = int(a[4] or 0)
+            out["single_symbol_rows"] = int(a[5] or 0)
+            if int(a[6] or 0):
+                out["rows_without_symbols"] = int(a[6])
+            # 相邻两行净值（曲线值是**累计收益**，先还原净值再两两相除 —— 直接差减是错的）
+            nav = [1.0 + float(r[1]) for r in rows]
+            best_i, best_s = None, 0.0
+            flags: list[tuple[int, float]] = []
+            for i in range(1, len(nav)):
+                if not nav[i - 1]:
+                    continue
+                s = nav[i] / nav[i - 1] - 1.0
+                if abs(s) > abs(best_s):
+                    best_i, best_s = i, s
+                if abs(s) > BENCH_STEP_OUTLIER:
+                    flags.append((i, s))
+            if best_i is not None:
+                out["max_abs_step_return"] = round(best_s, 6)
+                out["max_abs_step_return_date"] = str(rows[best_i][0])[:10]
+            flags.sort(key=lambda x: -abs(x[1]))
+            if flags:
+                # 同一自然日里可能有多行被标记（分钟级）⇒ 按日去重后再回查。
+                # ⚠️ 日期**按需取**（`rows[i][0][:10]`），不预先把百万行截成字符串列表。
+                _days = list(dict.fromkeys(str(rows[i][0])[:10]
+                                           for i, _ in flags))[:BENCH_OUTLIER_MAX]
+                _detail = _day_dev_symbols(con, bp, _days, start, end, flt)
+                out["outlier_rows"] = [
+                    {"date": str(rows[i][0])[:10], "step_return": round(s, 6),
+                     **_detail.get(str(rows[i][0])[:10], {})}
+                    for i, s in flags[:BENCH_OUTLIER_MAX]]
+                if len(flags) > BENCH_OUTLIER_MAX:
+                    out["outlier_rows_truncated"] = len(flags) - BENCH_OUTLIER_MAX
+        finally:
+            con.close()
+    except Exception as e:                       # noqa: BLE001 —— 诊断块失败不阻断产物
+        out["error"] = f"{type(e).__name__}: {e}"
+    return out
+
+
+def _day_dev_symbols(con, bp: str, days: list[str], start: str, end: str,
+                     flt: str) -> dict:
+    """给定若干自然日，回查每天的**行均值**与"偏离最大"的标的（一次扫描，别一天一查）。
+
+    贡献口径：该标的**自己的**累计收益（首日归一）与当日行均值的差的绝对值最大 ——
+    等权平均里，"把行均值拉走"的就是它。口径与 `_benchmark_curve` **逐字同源**：
+    同一窗口 + 同一成员过滤 + 同一 `first(close) OVER (PARTITION BY ts_code ORDER BY time)`
+    （⚠️ 窗口过滤必须在窗口函数**之前**，否则 first_close 会取到 bars 文件的预热段，
+    算出来的"累计"与曲线上的那一行不是一个数）。
+    返回 `{day: {'n_symbols':…, 'row_avg_cum':…, 'top_symbol':…, 'top_symbol_cum':…}}`。
+    """
+    if not days:
+        return {}
+    _in = ", ".join("'" + str(d).replace("'", "''") + "'" for d in days)
+    try:
+        r = con.execute(
+            f"""WITH s AS (
+                    SELECT ts_code, time, close
+                    FROM read_parquet('{bp}')
+                    WHERE substr(CAST(time AS VARCHAR), 1, 10) >= '{start}'
+                      AND substr(CAST(time AS VARCHAR), 1, 10) <= '{end}' {flt}
+                ), w AS (
+                    SELECT ts_code, time, close,
+                           first(close) OVER (PARTITION BY ts_code ORDER BY time) AS fc
+                    FROM s
+                )
+                SELECT substr(CAST(time AS VARCHAR), 1, 10) d, ts_code,
+                       close / nullif(fc, 0) - 1.0 AS cum
+                FROM w
+                WHERE substr(CAST(time AS VARCHAR), 1, 10) IN ({_in})
+                  AND close IS NOT NULL""").fetchall()
+    except Exception as e:                       # noqa: BLE001
+        return {d: {"top_symbol_error": f"{type(e).__name__}: {e}"} for d in days}
+    by_day: dict[str, list[tuple[str, float]]] = {}
+    for d, sym, cum in r:
+        if cum is None:
+            continue
+        by_day.setdefault(str(d), []).append((sym, float(cum)))
+    out: dict = {}
+    for d in days:
+        arr = by_day.get(d) or []
+        if not arr:
+            out[d] = {"n_symbols": 0}
+            continue
+        avg = sum(x[1] for x in arr) / len(arr)
+        # 「贡献最大」= 相对行均值偏离**绝对值**最大的那只；**同样偏离时取更极端的那只**
+        # （两只标的、一只 +300% 一只 0% 时两者偏离都是 150pp，但"把均值拉上去"的是 +300% 那只
+        #  —— 只按 |偏离| 排序会在同分时随行序随机点名，实测就把平淡的那只报成"贡献最大"）。
+        sym, cum = max(arr, key=lambda x: (abs(x[1] - avg), abs(x[1])))
+        out[d] = {"n_symbols": len(arr), "row_avg_cum": round(avg, 6),
+                  "top_symbol": sym, "top_symbol_cum": round(cum, 6)}
+    return out
+
+
+def _bench_quality_warnings(q: dict | None, *, where: str = "基准曲线") -> list[str]:
+    """把 `_benchmark_curve_quality` 的结果翻成人读告警（报告顶部 + 章节共用一份措辞）。"""
+    if not q:
+        return []
+    if q.get("error"):
+        return [f"> ⚠️ {where}的可信度标注没算出来（{q['error']}）—— "
+                "本节缺读数不等于基准没问题。", ""]
+    out: list[str] = []
+    for o in (q.get("outlier_rows") or []):
+        _n = o.get("n_symbols")
+        _extra = ""
+        if o.get("top_symbol"):
+            _extra = (f"；偏离最大的标的 **{o['top_symbol']}**"
+                      f"（该行累计 {o['top_symbol_cum']:+.4f} vs 行均值 {o['row_avg_cum']:+.4f}）")
+        out.append(f"> ⚠️ {where}在 **{o['date']}** 的真实单行净变化是 "
+                   f"**{o['step_return']:+.2%}**，该行（自然日）参与等权的标的数 **n={_n}**{_extra}"
+                   " ⇒ **单只主导**风险：这一行不能当「整个池的基准」。")
+    if q.get("rows_below_threshold"):
+        out.append(f"> ⚠️ {where}有 **{q['rows_below_threshold']}/{q['rows']}** 行参与等权的标的数"
+                   f" < {q['n_symbols_threshold']}（最少 n={q.get('n_symbols_min')}）；"
+                   "池小/标的缺数据时，等权值会被单只拉走 —— 引用前先看 `n_symbols_*`。")
+    elif q.get("single_symbol_rows"):
+        out.append(f"> ⚠️ {where}有 **{q['single_symbol_rows']}** 行只由 **1 只**标的构成"
+                   "（n=1）—— 那些行不是「池的等权」，是单只的走势。")
+    if out:
+        out.append("")
+    return out
 
 
 def _render_chart(eq: list, bc: list, out_path: Path, strategy: str,
@@ -667,6 +976,17 @@ def write_run_artifacts(
     #    ① **把已经算成功的同池等权一起清空**（连坐）；② 没有任何 `benchmark_error` 字段
     #    （对照 `pool_error` 早有先例）⇒ 报告里"没有基准"与"基准算炸了"长得一模一样。
     bench_errors: list[str] = []
+    # 粒度画像（DEF-20261023-09）：一次 run 只查一次，`_benchmark_daily_ew` / `_true` 共用。
+    # 查询失败不影响产物（`gran=None` 时两个函数会各自现算，仍拿不到就按日线口径处理）。
+    _gran: dict | None = None
+    if bars_path and os.path.exists(bars_path):
+        try:
+            _gran = _bars_granularity(bars_path, run_start, run_end)
+        except Exception as e:                       # noqa: BLE001
+            print(f"[warn] bars 粒度探测失败（按日线口径继续）：{type(e).__name__}: {e}",
+                  file=sys.stderr)
+    # 基准可信度标注（DEF-20261023-02）：只增 `quality` 子块，读数一行都不动
+    bc_quality: dict | None = None
     # 🔴 **加密 run 不挂沪深300基准**（2026-10-02 全项目审查 SP-08/XD-04 修）：
     # 原先无条件 `_index_curve(index_db, "000300.SH", …)` ⇒ 加密回测的报告里出现
     # 「指数 000300.SH」曲线与 `index_000300.SH` 列 —— **A 股基准挂在 7×24 的加密策略上**，
@@ -687,22 +1007,42 @@ def write_run_artifacts(
                 bench_errors.append(f"index_{index_code}: {type(e).__name__}: {e}")
                 print(f"[warn] 指数基准计算失败（不阻断产物）：{type(e).__name__}: {e}",
                       file=sys.stderr)
+        if bc:
+            # 可信度标注（DEF-20261023-02）：诊断块，失败也只在块里留痕（不进 benchmark_error）
+            try:
+                bc_quality = _benchmark_curve_quality(bars_path, run_start, run_end, bc)
+            except Exception as e:                   # noqa: BLE001
+                bc_quality = {"error": f"{type(e).__name__}: {e}", "rows": len(bc)}
         if bc or ic:
             try:
                 lines = []
                 # 表头真行必须有:此前表头只在 # 注释行里,read_csv(comment='#') 会把
                 # 首个数据行当表头,静默错位一行(2026-09-26 审查 P0-7)
+                # 🔴 DEF-20261025-05（2026-10-26）：文件头**必须**写明"这一列是累计收益"。
+                # 缺陷证据：有人把 `return` 列当收益连乘 ⇒ (1+r).cumprod() = inf / 51 万倍，
+                # 据此转述成"基准单日 +100%"（同一份数据按净值换算后真实单日最大 +49.15%）。
+                # **列名不改**（`return` 是历史兼容名，diagnose/verify 与既有脚本按它取第一列），
+                # 只在文件头把语义钉死 —— 这是"接口/文档"缺陷的修法，不动数值。
+                _col_note = ("# 🔴 列语义：下面这一列是**区间首日归一的累计收益**（= 当日同池等权"
+                             "净值 − 1），\n"
+                             "#    **不是逐行收益、不可连乘**（`(1+列).cumprod()` 会算出 inf/天文数字）；\n"
+                             "#    画图直接当净值−1 用；算日收益先还原净值再两两相除。\n")
+                if _gran and _gran.get("sub_daily"):
+                    _col_note += (f"#    粒度：本文件按 **bar** 出行（≈{_gran['bars_per_day']:g} 根"
+                                  "/标的/日），不是日频 —— 末值即区间同池等权 buy&hold 收益。\n")
                 if ic:
                     lines.append(
                         "# 两列基准：equal_weight=同池等权 buy&hold（首日归一，后复权含分红）；\n"
                         f"# index_{index_code}=指数收盘归一（价格指数，不含分红）\n")
+                    lines.append(_col_note)
                     lines.append(f"date,equal_weight,index_{index_code}\n")
                     m = dict(ic)
                     for d, v in bc:
                         lines.append(f"{d},{v},{m.get(d, '')}\n")
                 else:
-                    lines.append("# 口径：同池等权 buy&hold（池内标的等权、区间首日归一），非指数\n"
-                                 "date,return\n")
+                    lines.append("# 口径：同池等权 buy&hold（池内标的等权、区间首日归一），非指数\n")
+                    lines.append(_col_note)
+                    lines.append("date,return\n")
                     for d, v in bc:
                         lines.append(f"{d},{v}\n")
                 _write_text_atomic(run_dir / "benchmark_curve.csv", "".join(lines))
@@ -715,9 +1055,14 @@ def write_run_artifacts(
         benchmarks["pool_equal_weight"] = {
             "return": _curve_final(bc), "basis": bc_basis or None,
             "start": bc[0][0], "end": bc[-1][0]}
+        # DEF-20261023-02：**只增** `quality` 子块（n_symbols min/median/p10 + 异常行明细）。
+        # 位置在 pool_equal_weight 里 = 缺陷单 §5 建议动作 3「metrics.benchmarks 里同时给
+        # n_symbols_min/median，让人一眼看出基准可不可信」。读数一个不改。
+        if bc_quality:
+            benchmarks["pool_equal_weight"]["quality"] = bc_quality
     # 第二基准（2026-10-11）：**当日成分日度等权再平衡** —— 与 buy&hold 并列，防"换基准就翻案"
     try:
-        _ew, _ew_basis = _benchmark_daily_ew(bars_path, run_start, run_end)
+        _ew, _ew_basis = _benchmark_daily_ew(bars_path, run_start, run_end, gran=_gran)
         if _ew is not None:
             benchmarks["pool_equal_weight_daily"] = {
                 "return": _ew, "basis": _ew_basis, "start": run_start, "end": run_end}
@@ -726,6 +1071,24 @@ def write_run_artifacts(
         bench_errors.append(f"pool_equal_weight_daily: {type(e).__name__}: {e}")
         print(f"[warn] 日度等权基准计算失败（不阻断产物）：{type(e).__name__}: {e}",
               file=sys.stderr)
+    # 第三基准（DEF-20261023-09，2026-10-26）：**按日归并**后的日度等权再平衡。
+    # 🔴 只在 **bars 粒度细于日** 时输出：日线 bars 上它与 `pool_equal_weight_daily`
+    #    **逐位相同**（每标的每日只有一行），再输出一遍纯属让 schema 变复杂；
+    #    分钟级 bars 上它才是"日度"的真实语义（旧字段是逐 bar 口径，文案已如实标注）。
+    # 读数切换（让旧字段改走本算法）**不在本轮**：换算法 = 历史 run 不可比，须老板拍板。
+    if bc and _gran and _gran.get("sub_daily"):
+        try:
+            _ewt, _ewt_basis = _benchmark_daily_ew_true(bars_path, run_start, run_end, gran=_gran)
+            if _ewt is not None:
+                benchmarks["pool_equal_weight_daily_true"] = {
+                    "return": _ewt, "basis": _ewt_basis,
+                    "start": run_start, "end": run_end,
+                    "note": ("按日归并的真实日度口径；`pool_equal_weight_daily` 在本 run 上是"
+                             "逐 bar 口径（见其 basis）⇒ 两者不可混用/不可互相替代。")}
+        except Exception as e:  # noqa: BLE001 —— 新基准失败不阻断产物
+            bench_errors.append(f"pool_equal_weight_daily_true: {type(e).__name__}: {e}")
+            print(f"[warn] 按日归并的日度等权基准计算失败（不阻断产物）：{type(e).__name__}: {e}",
+                  file=sys.stderr)
     if ic:
         benchmarks[f"index_{index_code}"] = {
             "return": _curve_final(ic), "basis": "指数收盘（价格指数，不含分红）",
@@ -794,6 +1157,9 @@ def write_run_artifacts(
                     f"{_inp.get('snapshot_after')} ⇒ 本次 run 的输入可能与其他 run 不是同一份快照，"
                     "**横向对比前先核对 `inputs.bars.sha256`**（`runs list` 里也标了 ⚠输入并发写）。",
                     ""] if _dirty else [])
+    # 🔴 基准可信度告警（DEF-20261023-02）：**顶格** —— 它决定"这一列能不能当基准用"。
+    # 只有真有问题（异常行 / 样本不足 / 单只成行）才出声，正常的 run 报告**逐字不变**。
+    _bench_q_note = _bench_quality_warnings(bc_quality, where="同池等权基准曲线")
     lines = [
         f"# 回测报告：{strategy_name}", "",
         f"> 生成时间: {run_meta['created_at']}　区间: {run_start} ~ {run_end}　模式: {mode}",
@@ -804,7 +1170,10 @@ def write_run_artifacts(
         # 段标注**顶格**（DEF-20261022-09）：读者先看到"这段是不是验证数据"，再看绩效表。
         *_sample_banner(sample_block),
         # 输入并发写告警（DEF-20261022-08）：同样是顶格 —— 它决定"这个读数能不能横向比"。
-        *_dirty_note, "",
+        *_dirty_note,
+        # 基准可信度（DEF-20261023-02）：单只主导/样本不足时，基准列本身就不可引用。
+        # 空 ⇒ 补回原来那一个空行（正常 run 的报告**逐字不变**）；非空 ⇒ 告警自带尾空行。
+        *(_bench_q_note or [""]),
         # 穿零告示**顶格**（仅 bankrupt=True 时插入）：放在「## 绩效摘要」之前，
         # 让读者**先看到"这些比值不可解释"**，再去看那些垃圾数（CE-CR-02）。
         *_bankrupt_note,
@@ -851,10 +1220,17 @@ def write_run_artifacts(
                   f"| **策略（本 run）** | {pct(_wp.get('total_return'))} | 窗口口径 |"]
         for _bk, _bv in benchmarks.items():
             _bl = {"pool_equal_weight": "同池等权 buy&hold（锚定首日成分）",
-                   "pool_equal_weight_daily": "同池等权**日度再平衡**"}.get(
+                   "pool_equal_weight_daily": "同池等权**日度再平衡**",
+                   # DEF-20261023-09：分钟级 run 上旧字段是**逐 bar**口径，这个才是日度
+                   "pool_equal_weight_daily_true": "同池等权**日度再平衡（按日归并）**"}.get(
                        _bk, f"指数 {_bk.replace('index_', '')}")
             lines += [f"| {_bl} | {pct(_bv.get('return'))} | {_bv.get('basis') or '—'} |"]
-        lines += [""]
+        # DEF-20261025-05：列语义就地写清（与 benchmark_curve.csv 文件头同一句话）。
+        # 空行必须留：表格后紧跟 blockquote 时 GitHub 风味渲染会把引用并进表格。
+        lines += ["",
+                  "> `benchmark_curve.csv` 的 `equal_weight`/`return` 列是**区间首日归一的"
+                  "累计收益**（净值−1），**不是逐行收益、不可连乘**；要日收益请先还原净值再相除。",
+                  ""]
     if funnel:
         _fl = funnel
         _sig_n = _fl.get("buy_edges")
